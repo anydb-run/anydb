@@ -1,0 +1,578 @@
+//! Per-core engine wiring: catalog, auto-increment cache and executor state.
+
+mod acl;
+mod catalog_view;
+mod directory;
+mod directory_db;
+mod id;
+mod invalidation;
+mod lazy;
+mod persist;
+mod runtime;
+mod sequence;
+mod subscription;
+mod table;
+mod tenant;
+mod util;
+
+use core::cell::{Cell, RefCell};
+use std::{
+  collections::BTreeMap,
+  rc::{Rc, Weak},
+  time::Instant,
+};
+
+pub(crate) use acl::{
+  DefaultAclKey, DefaultAclPayload, LoadedAclState, PRIV_ALL_TABLE, PRIV_DELETE, PRIV_INSERT,
+  PRIV_REFERENCES, PRIV_SELECT, PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE, PUBLIC_ROLE_ID,
+  PgAclState, RoleDefaultPayload, TableAclPayload,
+};
+use anydb_autoid::{
+  AutoIdErr, AutoIdKey, AutoIdKind, BoundedAutoIdCache, SysIdAllocator, TiKvAutoIdStore,
+};
+use anydb_base::{
+  AuthCredential, ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, NodeId,
+  RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
+  TimeoutCeiling, UsageSlice, now_ms,
+};
+use anydb_catalog::{
+  AdvisoryLockManager, CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta,
+  DatabaseMeta, EnumTypeMeta, FIRST_USER_OID, IndexMeta, MeshLockWake, MetaKind, ReplicaIdentity,
+  SchemaFence, SchemaValidator, TableExtList, TableMeta, TenantPolicy,
+};
+use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
+use anydb_exec::AutoIdCache;
+use anydb_expr::{CastContext, can_cast};
+use anydb_index::{KvHnsw, KvHnswIndex};
+#[cfg(feature = "mock")]
+use anydb_kv::KvError;
+#[cfg(feature = "mock")]
+use anydb_kv::TsoBatcher;
+use anydb_kv::{
+  CoprClient, KeyspaceCodec, KvBackend, KvResult, LocalRegionCache, PdClient, TiKvClient,
+  TiKvTransport, connect_transport, resolve_keyspace,
+};
+#[cfg(feature = "mock")]
+use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_pg_server::pid_core;
+use anydb_plan::{
+  CatalogView, ForeignKey, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta, resolve_role_member,
+};
+use anydb_plugin::builtin_plugin_set;
+use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
+use anydb_runtime::{AnyDbConfig, Error, Result, RuntimeMetric, SqlRuntimeEnv};
+use anydb_sql_dialect::PgDialect;
+use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
+use anydb_sysview::{
+  AdvisoryRemote, BackendSignal, Error as AnydbSysviewError, PublicationMeta, PublicationTableMeta,
+  ReplicationSlotMeta, SequenceRefillHook, SequenceState, SetvalRequest, SubscriptionMeta,
+  TriggerMeta,
+};
+use anydb_tenant::{
+  EnabledEngineSet, EngineAllocation, RoleMember, TenantInvalidation, TenantMeta, TenantRole,
+  TiKvTenantStore,
+};
+use anydb_trigger::{Event, Level, Timing};
+use anydb_usage::{TiKvUsageStore, UsageSink};
+pub(crate) use catalog_view::EmbedCatalog;
+use hio::chan::{MAsyncTx, mpmc};
+use hio_sync::{AbortSource, AbortToken};
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashSet, hash64};
+pub use invalidation::RuntimeInvalidation;
+pub use util::seed_id;
+#[cfg(feature = "mock")]
+pub(crate) use util::{mock_backend, resolve_mock_keyspace};
+pub(crate) use util::{overload_match_score, seed_oid};
+
+use crate::{
+  auth::{EmbedTenantPlane, TenantSnapshot},
+  catalog_store::{self, LoadedDb},
+  cluster::{ClusterViewState, IdleDbHookFn, PeerDbHookFn, SessionActivity},
+  plugin_host::EmbedPluginHost,
+  repl::EmbedReplBackend,
+  sql::EmbedTable,
+  tier2::{GinEntrySnapshot, HnswEntrySnapshot, PartEntrySnapshot, SqlRoutine, Tier2State},
+};
+
+/// Lease lifetime granted to one advisory-lock holder, in milliseconds.
+pub(crate) const ADVISORY_LOCK_TTL_MS: u64 = 60_000;
+
+/// Lifetime of one locally verified descriptor proof, in milliseconds.
+///
+/// The proof only skips the commit-time catalog read; it never weakens the
+/// durable fence, which a live lease still rechecks on expiry.
+pub(crate) const SCHEMA_VALIDATOR_TTL_MS: u64 = 200;
+
+/// Logical identifier of the default `public` schema.
+pub const PUBLIC_SCHEMA_ID: u64 = 1;
+/// Default schema identifier used by embedded DDL.
+pub const DEFAULT_SCHEMA_ID: SchemaId = SchemaId::new(1);
+
+/// Registered view or materialized view inside one database.
+#[derive(Debug, Clone)]
+pub struct ViewEntry {
+  /// Planner-facing view metadata.
+  pub meta: ViewMeta,
+  /// Defining `SELECT` query SQL.
+  pub query_sql: String,
+  /// Whether this entry is a `MATERIALIZED VIEW`.
+  pub materialized: bool,
+  /// Backing physical table identifier when materialized.
+  pub backing_table: Option<TableId>,
+  /// Whether the materialized view has been populated.
+  pub populated: bool,
+  /// Durable monotonic refresh epoch.
+  pub refresh_epoch: u64,
+  /// Exclusive per-view refresh fence token while a concurrent refresh runs.
+  pub refresh_fence: Option<u64>,
+}
+
+/// Sequence state registered in one database.
+#[derive(Debug, Clone)]
+pub struct SequenceEntry {
+  /// Planner-facing sequence metadata.
+  pub meta: SequenceMeta,
+  /// Last allocated value (`nextval`).
+  pub current_val: i64,
+  /// Increment step.
+  pub increment_by: i64,
+  /// Minimum inclusive value.
+  pub min_value: i64,
+  /// Maximum inclusive value.
+  pub max_value: i64,
+  /// Whether `nextval` has already advanced once.
+  pub called: bool,
+}
+
+/// Logical replication publication registered in one database.
+#[derive(Debug, Clone)]
+pub struct PublicationEntry {
+  /// Persisted PostgreSQL object identifier (`SYS_META_PUB`).
+  pub pg_oid: u32,
+  /// Publication name.
+  pub name: String,
+  /// Whether `FOR ALL TABLES` was specified.
+  pub all_table: bool,
+  /// Explicit table names when not `FOR ALL TABLES`.
+  pub table_name_li: Vec<String>,
+}
+
+/// Logical replication subscription registered in one database.
+#[derive(Debug, Clone)]
+pub struct SubscriptionEntry {
+  /// Persisted PostgreSQL object identifier (`SYS_META_SUB`).
+  pub pg_oid: u32,
+  /// Subscription name.
+  pub name: String,
+  /// Connection string supplied to `CREATE SUBSCRIPTION`.
+  pub conninfo: String,
+  /// Subscribed publication names.
+  pub pub_li: Vec<String>,
+  /// Whether replication is enabled.
+  pub enabled: bool,
+  /// Whether `binary = true` was requested.
+  pub binary: bool,
+  /// Whether initial `COPY` (`copy_data = true`) was requested.
+  pub copy_data: bool,
+  /// Whether slot creation (`create_slot = true`) was requested.
+  pub create_slot: bool,
+  /// Logical replication slot name on the remote publisher.
+  pub slot_name: String,
+}
+
+/// Four-level key of one schema-qualified directory object.
+type SchemaObjectKey = (TenantId, DatabaseId, SchemaId, LocalHipStr<'static>);
+/// Three-level key indexing one table identifier.
+type TableIdKey = (TenantId, DatabaseId, TableId);
+/// Schema plus unqualified name of one table.
+type TableName = (SchemaId, LocalHipStr<'static>);
+
+/// Allocation policy signature of a sequence.
+///
+/// Comparing these fields of the resident entry with a freshly loaded one
+/// detects remote `ALTER SEQUENCE` and `setval` changes without a parallel
+/// signature cache. The local allocation cursor is deliberately excluded: it
+/// advances without being persisted, so comparing it would drop healthy
+/// `AutoIdCache` windows after every local `nextval`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SequenceSpecSig {
+  pub pg_oid: u32,
+  pub start: i64,
+  pub increment_by: i64,
+  pub min_value: i64,
+  pub max_value: i64,
+}
+
+impl SequenceSpecSig {
+  pub(crate) fn from_entry(entry: &SequenceEntry) -> Self {
+    Self {
+      pg_oid: entry.meta.pg_oid,
+      start: entry.meta.start,
+      increment_by: entry.increment_by,
+      min_value: entry.min_value,
+      max_value: entry.max_value,
+    }
+  }
+}
+
+/// Lazily populated per-database catalog view of one core.
+///
+/// The catalog keys tenants and databases by id, while a login names them. This
+/// view holds only the databases a session actually touched; every entry is
+/// loaded on demand from [`catalog_store::load_database`]. A scope-local
+/// invalidation only marks the scope stale, so the resident rows stay readable
+/// until the next entry point replaces them atomically.
+#[derive(Debug, Default)]
+pub struct TenantCatalog {
+  tenant_by_name: HashMap<LocalHipStr<'static>, TenantId>,
+  tenant_name: HashMap<TenantId, LocalHipStr<'static>>,
+  db_by_name: HashMap<(TenantId, LocalHipStr<'static>), DatabaseId>,
+  db_name: HashMap<(TenantId, DatabaseId), LocalHipStr<'static>>,
+  db_meta: HashMap<(TenantId, DatabaseId), DatabaseMeta>,
+  schema_map: HashMap<(TenantId, DatabaseId, SchemaId), SchemaMeta>,
+  schema_by_name: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SchemaId>,
+  table_by_name: HashMap<SchemaObjectKey, EmbedTable>,
+  table_id_index: HashMap<TableIdKey, TableName>,
+  view_map: HashMap<SchemaObjectKey, ViewEntry>,
+  sequence_map: HashMap<SchemaObjectKey, SequenceEntry>,
+  enum_map: HashMap<SchemaObjectKey, EnumTypeMeta>,
+  publication_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), PublicationEntry>,
+  subscription_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SubscriptionEntry>,
+  /// Tenants whose complete database list has been loaded into this view.
+  ///
+  /// A single lazy `ensure_db_loaded` inserts one database row without proving
+  /// that the tenant's whole list is resident, so the marker is the only sound
+  /// signal for [`EngineCtx::ensure_tenant_dbs_loaded`].
+  tenant_dbs_loaded: HashSet<TenantId>,
+}
+
+/// Catalog descriptor of one embedded `CREATE TABLE`.
+pub struct CreateTableSpec {
+  /// Target schema.
+  pub schema_id: SchemaId,
+  /// Relation name.
+  pub name: String,
+  /// Column descriptors.
+  pub column_li: Vec<ColumnMeta>,
+  /// Constraint descriptors.
+  pub constraint_li: Vec<ConstraintMeta>,
+  /// Secondary indexes.
+  pub index_li: Vec<IndexMeta>,
+  /// Owning role written into the catalog row.
+  pub owner: RoleId,
+  /// Whether this is a session-private temporary table.
+  pub temporary: bool,
+  /// Whether the table is unlogged.
+  pub unlogged: bool,
+}
+
+/// Fully-qualified name of one relation inside a tenant database.
+#[derive(Clone, Copy)]
+pub(crate) struct TableRef<'a> {
+  /// Owning tenant.
+  pub tenant_id: TenantId,
+  /// Owning database.
+  pub db_id: DatabaseId,
+  /// Owning schema.
+  pub schema_id: SchemaId,
+  /// Relation name.
+  pub name: &'a str,
+}
+
+/// Optional embedded extensions of one table descriptor.
+pub struct TableExt<'a> {
+  /// Identity column, when the table declares one.
+  pub identity_col: Option<ColId>,
+  /// Foreign-key constraints.
+  pub fk_li: &'a [ForeignKey],
+}
+
+/// Login role fields of one `CREATE ROLE`.
+pub struct CreateRoleSpec<'a> {
+  /// Owning tenant.
+  pub tenant_id: TenantId,
+  /// Database the role may connect to, when the catalog grants one up front.
+  pub allowed_db_id: Option<DatabaseId>,
+  /// Role name.
+  pub name: &'a str,
+  /// Privilege scope.
+  pub scope: RoleScope,
+  /// Whether the role may log in.
+  pub can_login: bool,
+  /// `rolcreatedb` equivalent.
+  pub can_create_db: bool,
+  /// `rolcreaterole` equivalent.
+  pub can_create_role: bool,
+  /// `rolbypassrls` equivalent.
+  pub bypass_rls: bool,
+  /// `rolreplication` equivalent.
+  pub can_replicate: bool,
+  /// SCRAM verifier, when the role can log in.
+  pub scram_verifier: Option<Vec<u8>>,
+}
+
+/// Builds the shared distributed identity of one serial column.
+///
+/// Embedded tables carry 56-bit seeded logical ids, which cannot share the
+/// 31-bit table domain of a column key. Their physical table id is unique per
+/// storage table, so it is the stable key component in that case.
+pub(crate) fn auto_id_key_for_column(
+  table: &TableMeta,
+  col: ColId,
+) -> Result<(AutoIdKey, AutoIdKind)> {
+  let kind = table
+    .column(col)
+    .map_or(AutoIdKind::Int8, |meta| match meta.pg_type {
+      SqlType::Int4 => AutoIdKind::Int4,
+      _ => AutoIdKind::Int8,
+    });
+  let logical_id = table.table_id.get();
+  let table_key = if logical_id <= AutoIdKey::MAX_COLUMN_TABLE_ID {
+    logical_id
+  } else {
+    u64::try_from(table.phys_table_id)
+      .map_err(|_| Error::Session(String::from("physical table id must be positive")))?
+  };
+  let key = AutoIdKey::column(
+    table.tenant_id.get(),
+    table.db_id.get(),
+    table_key,
+    col.get(),
+  )?;
+  Ok((key, kind))
+}
+
+pub(crate) use sequence::{SequenceEvalGuard, SequenceRuntime};
+
+/// One core's engine handles.
+type UsageBucketMap = BTreeMap<(u64, u64), UsageSlice>;
+/// Cached login snapshot of one tenant.
+type TenantSnapshotMap = HashMap<TenantId, Rc<TenantSnapshot>>;
+/// Local DDL invalidation producer forwarded to the Infra core.
+type InvalidationTx = MAsyncTx<mpmc::Ring<CatalogInvalidation>>;
+/// Lazy load state of every database a session touched.
+type DbStateMap = HashMap<(TenantId, DatabaseId), DbState>;
+type SubAbortMap = HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), (u64, AbortSource)>;
+type LocalAbortHook = RefCell<Option<Rc<dyn Fn(u32)>>>;
+type LocalIdleDbHook = RefCell<Option<IdleDbHookFn>>;
+type PeerDbHook = RefCell<Option<PeerDbHookFn>>;
+
+/// Lazy load state and invalidation epochs of one `(tenant_id, db_id)`.
+#[derive(Debug, Clone, Copy, Default)]
+struct DbState {
+  /// Monotonic epoch bumped by every scoped invalidation.
+  epoch: u64,
+  /// Monotonic generation bumped by every invalidation of this database.
+  ///
+  /// A loader captures the generation before its storage read and only marks
+  /// the scope loaded when the generation is unchanged, so an invalidation
+  /// arriving across the read is never lost.
+  inv_gen: u64,
+  /// Generation whose snapshot was last written to the resident view.
+  ///
+  /// A load that finishes after a newer generation already applied is skipped
+  /// instead of rolling the resident view back to its older snapshot.
+  applied_inv_gen: Option<u64>,
+  /// Whether the resident objects match the latest committed catalog.
+  loaded: bool,
+}
+
+/// One local backend registered for cross-node cancellation.
+pub(crate) struct CancelReg {
+  /// Abort source observed by the owning session.
+  pub source: Rc<AbortSource>,
+  /// Secret a `CancelAuth::WireSecret` signal must reproduce, if any.
+  pub wire_secret: Option<Vec<u8>>,
+}
+pub struct EngineCtx {
+  /// Node identifier stamped into usage messages.
+  pub node_id: u32,
+  /// Worker core index of this engine inside its compute node.
+  ///
+  /// Sibling cores share `node_id` but differ here, so a cluster listener can
+  /// suppress only the echo of its own core while still delivering a notice
+  /// published on another core of the same node.
+  pub core_id: Cell<usize>,
+  /// Catalog bound to this core's TiKV client.
+  pub catalog: Rc<Catalog<KvBackend>>,
+  /// Per-core auto-increment windows.
+  pub auto_id: Rc<AutoIdCache>,
+  /// Cluster-global identifier allocator over `SYS_AUTOID`.
+  pub sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<KvBackend>>>,
+  /// Protocol-neutral SQL runtime shared by statements of this core.
+  pub sql: SqlRuntimeEnv<PgDialect>,
+  /// Lazily loaded per-database catalog view of this core.
+  pub dir: Rc<RefCell<TenantCatalog>>,
+  /// Per-core PostgreSQL table ACL, default-privilege, and default-role table.
+  pub acl: RefCell<PgAclState>,
+  /// Active storage backend of this core.
+  ///
+  /// The single handle is either a real TiKV client or the deterministic mock
+  /// simulator selected at construction; every engine path reads it directly
+  /// instead of branching on a compile-time feature.
+  pub backend: KvBackend,
+  /// Shared per-core transport behind every real TiKV client.
+  pub real_transport: Option<TiKvTransport>,
+  /// Shared per-core coprocessor client (populated when targeting real TiKV).
+  pub copr_client: Option<Rc<CoprClient<KvBackend>>>,
+  /// Real PD client when the engine targets a cluster.
+  pub real_pd: Option<Rc<PdClient>>,
+  /// Resolved keyspace.
+  pub keyspace: KeyspaceCodec,
+  /// Creation-time template for `CREATE TENANT`.
+  pub default_tenant_timeout: TimeoutCeiling,
+  /// Allocate a conflict identity only after the arbiter probe.
+  pub on_conflict_defer_autoid: bool,
+  /// Whether READ COMMITTED checks the commit timestamp of each read.
+  pub enable_rc_check_ts: bool,
+  /// Per-core region routing cache.
+  pub region_cache: LocalRegionCache,
+  /// Timestamp source of this core, mock or transport-backed.
+  pub tso: EmbedTso,
+  /// Table stores opened by DDL and DML of this core.
+  pub table_store: RefCell<HashMap<TableId, TableStore>>,
+  /// Zero-RPC, lease-backed descriptor version proof of this node.
+  pub(crate) schema_validator: Option<Rc<SchemaValidator>>,
+  /// Worker counters exposed by `/metrics`.
+  pub metric: Rc<RuntimeMetric>,
+  /// Worker sink forwarding usage slices to the Infra core.
+  pub usage_sink: RefCell<Option<UsageSink>>,
+  /// Local DDL invalidations forwarded to the Infra core for cross-worker fan-out.
+  inv_tx: RefCell<Option<InvalidationTx>>,
+  /// Per-database lazy load state and invalidation epochs.
+  db_state: RefCell<DbStateMap>,
+  /// Per-tenant role, membership and database snapshot used by login.
+  pub(crate) tenant_cache: RefCell<TenantSnapshotMap>,
+  /// Pending dropped table ranges queued for GC safe-point drain.
+  gc_queue: RefCell<GcQueue>,
+  /// Shared online DDL executor of this core, created on first use.
+  ddl_exec: RefCell<Option<Rc<DdlExecutor<KvBackend>>>>,
+  /// Compacted usage totals indexed by `(tenant_id, db_id)`.
+  usage_committed: RefCell<UsageBucketMap>,
+  /// PL/pgSQL, trigger, partition, row-security and `NOTIFY` state of this core.
+  pub tier2: Tier2State,
+  /// Per-core advisory-lease manager for sessions of this core.
+  ///
+  /// The durable authority is `SYS_ADVISORY_LOCK` arbitrated through TiKV CAS;
+  /// this handle only tracks the leases those sessions currently hold.
+  pub advisory: Rc<AdvisoryLockManager<KvBackend>>,
+  /// Local release signal woken by every advisory unlock of this process.
+  pub(crate) lock_wake: Rc<MeshLockWake>,
+  /// Cached cluster activity and replication rows.
+  pub cluster_view: RefCell<ClusterViewState>,
+  /// Backend signals staged for the asynchronous catalog writer.
+  pub signal_li: Rc<RefCell<Vec<BackendSignal>>>,
+  /// Local backend activity exposed by `pg_stat_activity`.
+  pub activity_map: RefCell<HashMap<u32, SessionActivity>>,
+  /// Local backends that a cross-node cancel signal can abort, together with
+  /// the wire cancel secret a remote node must present.
+  pub(crate) cancel_map: RefCell<HashMap<u32, CancelReg>>,
+  /// Reason of the latest cancel signal delivered to each local backend.
+  pub(crate) cancel_reason_map: RefCell<HashMap<u32, CancelReason>>,
+  /// Wire-level abort callback notifying the host server's cancel registry.
+  pub(crate) local_abort_hook: LocalAbortHook,
+  /// Wire-level callback counting or terminating parked idle DB connections.
+  pub(crate) local_idle_db_hook: LocalIdleDbHook,
+  /// Multi-core callback counting or terminating sibling-core DB sessions.
+  pub(crate) peer_db_hook: PeerDbHook,
+  /// Core count of the cancel hub that allocated this node's wire pids.
+  ///
+  /// Zero means sessions use the embedded pid layout instead of a server
+  /// allocator, so node ownership is decoded from the high bits.
+  pid_route_core_cnt: Cell<usize>,
+  /// Per-core replay buffer shared by every session of this core.
+  ///
+  /// Values are reserved from the cluster-global `SYS_AUTOID` allocator; the
+  /// buffer only replays values already reserved by a retryable evaluation and
+  /// never mints an authoritative sequence value on its own.
+  pub sequence: Rc<RefCell<SequenceState>>,
+  /// Active background inbound subscription abort handles keyed by `(tenant, db, name)`.
+  pub(crate) sub_abort: Rc<RefCell<SubAbortMap>>,
+  /// Monotonic id generator for inbound subscription worker registrations.
+  next_sub_id: Cell<u64>,
+  /// Per-core PostgreSQL extension function, operator, type, and GUC registry.
+  pub plugin_reg: Rc<RefCell<PluginRegistry>>,
+  /// Per-core plugin lifecycle and optional native C-ABI host.
+  pub(crate) plugin_host: Rc<EmbedPluginHost>,
+  /// Weak handles of every tenant plane registered on this core.
+  tenant_plane_li: RefCell<Vec<Weak<EmbedTenantPlane>>>,
+}
+
+/// Whether the lease map still holds a verification younger than the lease.
+impl EngineCtx {
+  /// Whether the node-local lease proof accepts `fence` at `now`.
+  ///
+  /// The validator is zero-RPC: a live lease whose applied version equals the
+  /// planned descriptor version skips the commit-time catalog read entirely.
+  pub fn is_schema_fence_fresh(&self, fence: &SchemaFence, _now: Instant) -> bool {
+    self
+      .schema_validator
+      .as_ref()
+      .is_some_and(|validator| validator.check(fence, now_ms()).is_ok())
+  }
+
+  /// Records one successful commit-time verification of `fence`.
+  ///
+  /// The proof is a short-lived node lease carrying the verified version, so a
+  /// later commit can reuse it until the TTL elapses or an invalidation raises
+  /// the applied floor.
+  pub fn record_schema_fence_verified(&self, fence: &SchemaFence, _now: Instant) {
+    let Some(validator) = &self.schema_validator else {
+      return;
+    };
+    let now = now_ms();
+    let _ = validator.record_table_verified(
+      LeaseOwnerId::new(self.node_owner_raw()),
+      fence,
+      now,
+      now.saturating_add(SCHEMA_VALIDATOR_TTL_MS),
+    );
+  }
+
+  /// Whether the node-local schema proof lease is still live.
+  #[doc(hidden)]
+  pub fn schema_validator_live(&self) -> bool {
+    self
+      .schema_validator
+      .as_ref()
+      .is_some_and(|validator| validator.lease_live(now_ms()))
+  }
+
+  /// Attaches the current node-local fence proof to a transaction.
+  pub(crate) fn attach_schema_validator(&self, txn: &mut SqlTxn) {
+    if let Some(validator) = &self.schema_validator {
+      txn.attach_schema_validator(Rc::clone(validator));
+    }
+  }
+}
+
+fn init_plugin_set() -> (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>) {
+  let set = builtin_plugin_set();
+  let mut reg = PluginRegistry::new();
+  let host = EmbedPluginHost::new();
+  host.configure_from_set(&set);
+  let _ = set.populate(&mut reg);
+  (Rc::new(RefCell::new(reg)), Rc::new(host))
+}
+
+/// Timestamp source of one embedded engine.
+#[derive(Clone)]
+pub enum EmbedTso {
+  /// Deterministic mock cluster behind its own micro-batcher.
+  #[cfg(feature = "mock")]
+  Mock(TsoBatcher<MockCluster>),
+  /// Shared real transport and its single TSO micro-batcher.
+  Real(TiKvTransport),
+}
+
+impl EmbedTso {
+  /// Allocates one timestamp from the active source.
+  pub async fn tso(&self) -> KvResult<u64> {
+    match self {
+      #[cfg(feature = "mock")]
+      Self::Mock(batcher) => batcher.tso().await,
+      Self::Real(transport) => transport.tso().await,
+    }
+  }
+}

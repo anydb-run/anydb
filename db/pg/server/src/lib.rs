@@ -56,7 +56,7 @@ pub use error::{Error, Result};
 pub use idle::{OVERLAY_INITIAL_CAPACITY, PgIdleSession};
 #[doc(hidden)]
 pub use query::{PrepEntry, PrepTable};
-pub use server::{Server, SessionOpenSpi};
+pub use server::{PgHandler, PgHook, Server, SessionOpenSpi};
 #[doc(hidden)]
 pub use session::ActiveSession;
 #[doc(hidden)]

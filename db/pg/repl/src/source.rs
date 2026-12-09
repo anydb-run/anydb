@@ -8,6 +8,7 @@
 
 use anydb_base::{EngineKind, Error as BaseError, Result as BaseResult};
 use anydb_engine_spi::{ReplSourceSpi, ReplicaTag};
+use anydb_pg_proto::PgOutputVersion;
 use hio_sync::AbortToken;
 
 use crate::{
@@ -98,6 +99,68 @@ impl<'p, S: InboundSink> ReplSourceSpi for PgReplSource<'p, S> {
     // Only a durable commit advances the decoder position; a batch that ends in
     // an open `Begin` must not checkpoint past it.
     self.checkpoint = self.state.applied_lsn().max(self.checkpoint);
+    Ok(self.checkpoint)
+  }
+
+  #[inline]
+  fn checkpoint(&self) -> u64 {
+    self.checkpoint
+  }
+}
+
+/// Owned inbound applier with no borrow of a foreign decoding state.
+///
+/// [`PgReplSource`] borrows both the decoding state and the sink for the
+/// lifetime of one batch. A static module association such as
+/// `EngineModuleSpi::ReplSource` needs a self-contained value instead, so this
+/// wrapper owns the state, the sink and the durable checkpoint and delegates
+/// every batch to a short-lived [`PgReplSource`].
+pub struct PgOwnedReplSource<S: InboundSink> {
+  state: InboundState,
+  sink: S,
+  checkpoint: u64,
+}
+
+impl<S: InboundSink> PgOwnedReplSource<S> {
+  /// Creates an owned applier resumed at `resume_lsn`.
+  ///
+  /// The resume position is seeded from the subscriber's
+  /// `confirmed_flush_lsn`, so an empty stream never reports a checkpoint
+  /// ahead of what the upstream publisher already acknowledged.
+  #[must_use]
+  pub fn new(sink: S, resume_lsn: u64) -> Self {
+    Self {
+      state: InboundState::with_applied_lsn(PgOutputVersion::V4, resume_lsn),
+      sink,
+      checkpoint: resume_lsn,
+    }
+  }
+
+  /// Last durably applied upstream position.
+  #[inline]
+  pub const fn applied_lsn(&self) -> u64 {
+    self.state.applied_lsn()
+  }
+}
+
+impl<S: InboundSink> ReplSourceSpi for PgOwnedReplSource<S> {
+  const ENGINE: EngineKind = EngineKind::Pg;
+  type Batch<'b> = PgReplBatch<'b>;
+  type Checkpoint = u64;
+
+  #[inline]
+  fn txn_source_tag(&self) -> ReplicaTag {
+    ReplicaTag::MIN
+  }
+
+  async fn apply_batch<'b>(
+    &mut self,
+    batch: &'b PgReplBatch<'b>,
+    abort: &'b AbortToken,
+  ) -> BaseResult<u64> {
+    self.checkpoint = PgReplSource::new(&mut self.state, &mut self.sink)
+      .apply_batch(batch, abort)
+      .await?;
     Ok(self.checkpoint)
   }
 

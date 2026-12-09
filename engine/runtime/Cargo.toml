@@ -1,0 +1,56 @@
+[package]
+name = "anydb_runtime"
+description = "Protocol-neutral per-core cluster runtime: keyspaces, catalog, tenants, usage, CDC, GC and safe points"
+keywords = ["anydb", "runtime", "tikv", "keyspace", "thread-per-core"]
+categories = ["database", "asynchronous"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Deterministic in-process TiKV/PD simulator. Release builds never enable it.
+mock = ["anydb_kv/mock", "anydb_store/mock"]
+# Protocol-neutral SQL base shared by the PostgreSQL, MariaDB and Oracle
+# executors: the execution context, dialect policy, FTS, partitioning and tuple
+# keys. Wire protocols never enter this crate.
+sql = [
+  "dep:anydb_sql_dialect",
+  "dep:anydb_exec",
+  "dep:anydb_fts",
+  "dep:anydb_fts_core",
+  "dep:anydb_partition",
+  "dep:anydb_tuple"
+]
+
+[dependencies]
+hio = { workspace = true, features = ["chan", "fs", "sync", "mesh"] }
+hio_mesh.workspace = true
+hio_sync.workspace = true
+hipstr = "0.8.2"
+ihash = "0.2.5"
+log = "0.4.35"
+thiserror = "2.0.21"
+anydb_autoid.workspace = true
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_cdc.workspace = true
+anydb_ddl.workspace = true
+anydb_exec = { workspace = true, optional = true }
+anydb_fts = { workspace = true, optional = true }
+anydb_fts_core = { workspace = true, optional = true }
+anydb_grpc.workspace = true
+anydb_kv.workspace = true
+anydb_net.workspace = true
+anydb_partition = { workspace = true, optional = true }
+anydb_sql_dialect = { workspace = true, optional = true }
+anydb_store.workspace = true
+anydb_tenant.workspace = true
+anydb_tuple = { workspace = true, optional = true }
+anydb_usage.workspace = true

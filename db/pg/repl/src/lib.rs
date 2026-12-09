@@ -55,7 +55,9 @@ pub use slot::{
   MAX_IDENT_LEN, SlotState, safe_point, service_id, slot_id, slot_key, validate_ident,
 };
 pub use snapshot::{SnapshotAction, SnapshotRecord, snapshot_key};
-pub use source::{PgReplBatch, PgReplSource, REPL_INBOUND_SOURCE, REPL_SOURCE_TAG};
+pub use source::{
+  PgOwnedReplSource, PgReplBatch, PgReplSource, REPL_INBOUND_SOURCE, REPL_SOURCE_TAG,
+};
 pub use subscriber::{
   cfg::{SslMode, SubscriberCfg},
   client::{PgReplSubscriber, SlotCreated, SystemIdentity, standby_status},

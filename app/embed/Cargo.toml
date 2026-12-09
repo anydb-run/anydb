@@ -18,74 +18,20 @@ default = ["all"]
 all = ["pg", "mariadb", "oracle", "valkey", "builtin_all", "pg_abi"]
 # Deterministic in-process TiKV/PD simulator. The daemon disables defaults, so
 # release builds of `anydb_srv` never compile the mock cluster.
-mock = ["anydb_kv/mock", "anydb_store/mock", "anydb_mariadb_server?/mock"]
+mock = [
+  "anydb_runtime/mock",
+  "anydb_pg_engine?/mock",
+  "anydb_mariadb_server?/mock",
+  "anydb_valkey_server?/mock"
+]
 # Protocol-neutral SQL base shared by the PostgreSQL, MariaDB and Oracle
-# executors: the execution context, dialect policy, FTS, partitioning and tuple
-# keys. The PostgreSQL-only parser, planner, code generator, routine VM,
-# triggers, index maintenance, system views and PL/pgSQL crates stay behind
-# `pg`, so the other engines never link a ghost dependency.
-sql = [
-  "dep:anydb_sql_dialect",
-  "dep:anydb_exec",
-  "dep:anydb_fts",
-  "dep:anydb_fts_core",
-  "dep:anydb_partition",
-  "dep:anydb_tuple"
-]
-pg = [
-  "sql",
-  "dep:anydb_plan",
-  "dep:anydb_gen",
-  "dep:anydb_expr",
-  "dep:anydb_sql_ir",
-  "dep:anydb_sql_vm",
-  "dep:anydb_trigger",
-  "dep:anydb_index",
-  "dep:anydb_kv_proto",
-  "dep:itoa",
-  "dep:zmij",
-  "dep:anydb_parser",
-  "dep:anydb_sysview",
-  "dep:anydb_plpgsql",
-  "dep:anydb_pg_err",
-  "dep:anydb_pg_proto",
-  "dep:anydb_pg_repl",
-  "dep:anydb_pg_binder",
-  "dep:anydb_pg_server",
-  "dep:anydb_plugin",
-  "dep:anydb_plugin_spi",
-  "anydb_expr?/pg"
-]
-mariadb = [
-  "sql",
-  "dep:anydb_mariadb_err",
-  "dep:anydb_mariadb_proto",
-  "dep:anydb_mariadb_parser",
-  "dep:anydb_mariadb_sysview",
-  "dep:anydb_mariadb_psm",
-  "dep:anydb_mariadb_repl",
-  "dep:anydb_mariadb_server"
-]
-oracle = [
-  "sql",
-  "dep:anydb_oracle_err",
-  "dep:anydb_oracle_parser",
-  "dep:anydb_oracle_plsql",
-  "dep:anydb_oracle_proto",
-  "dep:anydb_oracle_repl",
-  "dep:anydb_oracle_server",
-  "dep:anydb_oracle_sysview"
-]
-valkey = [
-  "dep:anydb_valkey_json",
-  "dep:anydb_valkey_lua",
-  "dep:anydb_valkey_proto",
-  "dep:anydb_valkey_queue",
-  "dep:anydb_valkey_repl",
-  "dep:anydb_valkey_search",
-  "dep:anydb_valkey_server",
-  "dep:anydb_valkey_store"
-]
+# executors. PostgreSQL-only crates stay behind `pg`, so the other engines never
+# link a ghost dependency.
+sql = ["anydb_runtime/sql"]
+pg = ["sql", "dep:anydb_pg_engine"]
+mariadb = ["sql", "dep:anydb_mariadb_server"]
+oracle = ["sql", "dep:anydb_oracle_server"]
+valkey = ["dep:anydb_valkey_server"]
 builtin_all = [
   "pg_trgm",
   "pgcrypto",
@@ -97,256 +43,39 @@ builtin_all = [
   "hstore"
 ]
 # Weak activation: these extensions only exist on the PostgreSQL path, so they
-# must not pull `anydb_plugin` in when `pg` is disabled.
-pg_abi = ["dep:anydb_pg_abi", "anydb_plugin?/pg_abi"]
-pg_trgm = ["anydb_plugin?/pg_trgm"]
-pgcrypto = ["anydb_plugin?/pgcrypto"]
-uuid_ossp = ["anydb_plugin?/uuid_ossp"]
-citext = ["anydb_plugin?/citext"]
-unaccent = ["anydb_plugin?/unaccent"]
-fuzzystrmatch = ["anydb_plugin?/fuzzystrmatch"]
-pgvector = ["anydb_plugin?/pgvector"]
-hstore = ["anydb_plugin?/hstore"]
+# must not pull `anydb_pg_engine` in when `pg` is disabled.
+pg_abi = ["anydb_pg_engine?/pg_abi"]
+pg_trgm = ["anydb_pg_engine?/pg_trgm"]
+pgcrypto = ["anydb_pg_engine?/pgcrypto"]
+uuid_ossp = ["anydb_pg_engine?/uuid_ossp"]
+citext = ["anydb_pg_engine?/citext"]
+unaccent = ["anydb_pg_engine?/unaccent"]
+fuzzystrmatch = ["anydb_pg_engine?/fuzzystrmatch"]
+pgvector = ["anydb_pg_engine?/pgvector"]
+hstore = ["anydb_pg_engine?/hstore"]
 
 [dependencies]
-# `hio_time` has no standalone crate: the facade exposes the clock and timers
-# as `hio::time`.
-hio = { workspace = true, default-features = false, features = ["chan", "fs", "sync", "mesh"] }
-hio_mesh.workspace = true
-hio_sync.workspace = true
-hipstr = "0.8.2"
-ihash = "0.2.5"
-itoa = { version = "1.0.19", optional = true }
-log = "0.4.35"
-zmij = { version = "1.0.23", optional = true }
-anydb_autoid.workspace = true
 anydb_base.workspace = true
-anydb_catalog.workspace = true
-anydb_tuple = { workspace = true, optional = true }
-anydb_cdc.workspace = true
-anydb_ddl.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
-anydb_exec = { workspace = true, optional = true }
-anydb_expr = { workspace = true, optional = true }
-anydb_fts = { workspace = true, optional = true }
-anydb_fts_core = { workspace = true, optional = true }
-anydb_gen = { workspace = true, optional = true }
-anydb_grpc.workspace = true
-anydb_index = { workspace = true, optional = true }
-anydb_kv.workspace = true
-anydb_kv_proto = { workspace = true, optional = true }
-anydb_mariadb_err = { workspace = true, optional = true }
-anydb_mariadb_parser = { workspace = true, optional = true }
-anydb_mariadb_proto = { workspace = true, optional = true }
-anydb_mariadb_psm = { workspace = true, optional = true }
-anydb_mariadb_repl = { workspace = true, optional = true }
+anydb_runtime.workspace = true
 anydb_mariadb_server = { workspace = true, optional = true, default-features = false }
-anydb_mariadb_sysview = { workspace = true, optional = true }
-anydb_valkey_json = { workspace = true, optional = true }
-anydb_valkey_lua = { workspace = true, optional = true }
-anydb_valkey_proto = { workspace = true, optional = true }
-anydb_valkey_queue = { workspace = true, optional = true }
-anydb_valkey_repl = { workspace = true, optional = true }
-anydb_valkey_search = { workspace = true, optional = true }
-anydb_valkey_server = { workspace = true, optional = true }
-anydb_valkey_store = { workspace = true, optional = true }
-anydb_net.workspace = true
-anydb_oracle_err = { workspace = true, optional = true }
-anydb_oracle_parser = { workspace = true, optional = true }
-anydb_oracle_plsql = { workspace = true, optional = true }
-anydb_oracle_proto = { workspace = true, optional = true }
-anydb_oracle_repl = { workspace = true, optional = true }
 anydb_oracle_server = { workspace = true, optional = true }
-anydb_oracle_sysview = { workspace = true, optional = true }
-anydb_parser = { workspace = true, optional = true }
-anydb_partition = { workspace = true, optional = true }
-anydb_pg_abi = { workspace = true, optional = true }
-anydb_pg_err = { workspace = true, optional = true }
-anydb_pg_binder = { workspace = true, optional = true }
-anydb_pg_server = { workspace = true, optional = true }
-anydb_sql_dialect = { workspace = true, optional = true }
-anydb_sql_ir = { workspace = true, optional = true }
-anydb_pg_proto = { workspace = true, optional = true }
-anydb_pg_repl = { workspace = true, optional = true }
-anydb_plan = { workspace = true, optional = true }
-anydb_plugin = { workspace = true, default-features = false, optional = true }
-anydb_plugin_spi = { workspace = true, optional = true }
-anydb_plpgsql = { workspace = true, optional = true }
-anydb_sql_vm = { workspace = true, optional = true }
-anydb_store.workspace = true
-anydb_sysview = { workspace = true, optional = true }
-anydb_tenant.workspace = true
-anydb_trigger = { workspace = true, optional = true }
-anydb_usage.workspace = true
-thiserror = "2.0.21"
+anydb_pg_engine = { workspace = true, optional = true, default-features = false }
+anydb_valkey_server = { workspace = true, optional = true }
 
 [dev-dependencies]
-# The keyspace lifecycle tests seed a disabled keyspace through the mock
-# control plane, whose state enum lives in the protocol crate.
+anydb_autoid.workspace = true
+anydb_catalog.workspace = true
+anydb_cdc.workspace = true
+anydb_ddl.workspace = true
+anydb_kv = { workspace = true, features = ["mock"] }
 anydb_kv_proto.workspace = true
+anydb_mariadb_proto.workspace = true
+anydb_net.workspace = true
+anydb_partition.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_tenant.workspace = true
 hio = { workspace = true, features = ["mock", "net", "tcp", "sync"] }
-
-# The embedded engine surface only exists behind the PostgreSQL feature, so the
-# integration suites that drive it must not build under mariadb/oracle/valkey.
-[[test]]
-name = "session_lifecycle_test"
-path = "tests/session_lifecycle_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "auth_test"
-path = "tests/auth_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "instance_test"
-path = "tests/instance_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "multi_db_test"
-path = "tests/multi_db_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue44_unification_test"
-path = "tests/issue44_unification_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue49_oltp_test"
-path = "tests/issue49_oltp_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue50_olap_fts_test"
-path = "tests/issue50_olap_fts_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "plugin_ext_test"
-path = "tests/plugin_ext_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "plugin_txn_test"
-path = "tests/plugin_txn_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "portal_test"
-path = "tests/portal_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "rc_lock_and_gin_cfg_test"
-path = "tests/rc_lock_and_gin_cfg_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "gin_mvcc_elision_test"
-path = "tests/gin_mvcc_elision_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "repl_test"
-path = "tests/repl_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "sql_test"
-path = "tests/sql_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "tier2_test"
-path = "tests/tier2_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "routine_txn_test"
-path = "tests/routine_txn_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "pgadmin_compat_test"
-path = "tests/pgadmin_compat_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "base0_pg_compat_test"
-path = "tests/base0_pg_compat_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "compile_ops"
-path = "tests/compile_ops.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "copy_in"
-path = "tests/copy_in.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "engine_module_test"
-path = "tests/engine_module_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue06_sql_udf_jsonb_advisory_test"
-path = "tests/issue06_sql_udf_jsonb_advisory_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "schema_enum_test"
-path = "tests/schema_enum_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "unique_key_type_test"
-path = "tests/unique_key_type_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "app_compat_test"
-path = "tests/app_compat_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue07f_river"
-path = "tests/issue07f_river.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "multi_node_test"
-path = "tests/multi_node_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "session_guc_test"
-path = "tests/session_guc_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "cdc_invalidation_test"
-path = "tests/cdc_invalidation_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "stage5_sql_seal_test"
-path = "tests/stage5_sql_seal_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "ddl_gc_task_test"
-path = "tests/ddl_gc_task_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "on_conflict_arbiter_test"
-path = "tests/on_conflict_arbiter_test.rs"
-required-features = ["pg", "mock"]
 
 # The configuration surface is protocol-agnostic, so this suite builds under
 # every feature combination.
@@ -354,144 +83,19 @@ required-features = ["pg", "mock"]
 name = "config_test"
 path = "tests/config_test.rs"
 
-[[test]]
-name = "cluster_seal_test"
-path = "tests/cluster_seal_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "cluster_advisory_test"
-path = "tests/cluster_advisory_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "mariadb_wire_test"
-path = "tests/mariadb_wire_test.rs"
-required-features = ["mariadb", "mock"]
-
-[[test]]
-name = "ddl_invalidation_reload_test"
-path = "tests/ddl_invalidation_reload_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "ddl_unification_test"
-path = "tests/ddl_unification_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "exec_bridge_review_test"
-path = "tests/exec_bridge_review_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "index_ddl_unification_test"
-path = "tests/index_ddl_unification_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "infra_wakeup_test"
-path = "tests/infra_wakeup_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue07e_review_test"
-path = "tests/issue07e_review_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue07f0_review_test"
-path = "tests/issue07f0_review_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue07f0_test"
-path = "tests/issue07f0_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue07f1_review_test"
-path = "tests/issue07f1_review_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue07f3d_review_test"
-path = "tests/issue07f3d_review_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue07f3e2_pl_host_test"
-path = "tests/issue07f3e2_pl_host_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue07f3e3_acl_seq_opener_test"
-path = "tests/issue07f3e3_acl_seq_opener_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue08a4b_point_fastpath"
-path = "tests/issue08a4b_point_fastpath.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue09c2a_collapse_test"
-path = "tests/issue09c2a_collapse_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue09c2b3_copy_stream_test"
-path = "tests/issue09c2b3_copy_stream_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue09c2b3_dml_host_test"
-path = "tests/issue09c2b3_dml_host_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue09c2b3_dml_partition_test"
-path = "tests/issue09c2b3_dml_partition_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue09c2b3_edge2_hnsw_test"
-path = "tests/issue09c2b3_edge2_hnsw_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue09c2b3_edge2_test"
-path = "tests/issue09c2b3_edge2_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "issue09c2b3_edge_test"
-path = "tests/issue09c2b3_edge_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "partition_host_cas_test"
-path = "tests/partition_host_cas_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "pl_host_review_test"
-path = "tests/pl_host_review_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "point_fast_autocommit_test"
-path = "tests/point_fast_autocommit_test.rs"
-required-features = ["pg", "mock"]
-
-[[test]]
-name = "schema_fence_lease_test"
-path = "tests/schema_fence_lease_test.rs"
-required-features = ["pg", "mock"]
-
 # Protocol-neutral cluster runtime: no PostgreSQL (or any engine) feature is
 # required, so the same suite must build under mariadb, oracle, valkey and pg.
 [[test]]
 name = "core_cluster_runtime_test"
 path = "tests/core_cluster_runtime_test.rs"
 required-features = ["mock"]
+
+[[test]]
+name = "engine_module_test"
+path = "tests/engine_module_test.rs"
+required-features = ["pg"]
+
+[[test]]
+name = "mariadb_wire_test"
+path = "tests/mariadb_wire_test.rs"
+required-features = ["mariadb", "mock"]
