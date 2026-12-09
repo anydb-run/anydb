@@ -52,13 +52,16 @@ pub(super) fn extract_single_pk_bound(
       continue;
     }
     if is_int_pk && let Some(num) = datum_to_i64(val) {
-      has_range = true;
+      // Only an actually emitted bound counts as a range: an overflowing
+      // `>` / `<=` produces nothing, so it must not block the `IN` list or the
+      // secondary-index choice.
       match op {
         BinaryOp::Ge => {
           let bound = Handle::Int(num).encode_handle();
           if start.as_ref().is_none_or(|prev| bound > *prev) {
             start = Some(bound);
           }
+          has_range = true;
         }
         BinaryOp::Gt => {
           if let Some(next) = num.checked_add(1) {
@@ -66,6 +69,7 @@ pub(super) fn extract_single_pk_bound(
             if start.as_ref().is_none_or(|prev| bound > *prev) {
               start = Some(bound);
             }
+            has_range = true;
           } else {
             every_bound_exact = false;
           }
@@ -75,6 +79,7 @@ pub(super) fn extract_single_pk_bound(
           if stop.as_ref().is_none_or(|prev| bound < *prev) {
             stop = Some(bound);
           }
+          has_range = true;
         }
         BinaryOp::Le => {
           if let Some(next) = num.checked_add(1) {
@@ -82,6 +87,7 @@ pub(super) fn extract_single_pk_bound(
             if stop.as_ref().is_none_or(|prev| bound < *prev) {
               stop = Some(bound);
             }
+            has_range = true;
           } else {
             every_bound_exact = false;
           }

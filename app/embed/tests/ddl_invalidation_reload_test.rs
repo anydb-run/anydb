@@ -7,6 +7,7 @@ use std::{
   rc::Rc,
   str::from_utf8,
   task::Poll,
+  time::Duration,
 };
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation};
@@ -14,7 +15,7 @@ use anydb_base::{DatabaseId, EngineKind, SchemaId, TenantId, TimeoutBudget, Time
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
-use hio::MockRuntime;
+use hio::{MockRuntime, join, time::sleep};
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), String>;
@@ -279,6 +280,33 @@ async fn seed_engine(
   let identity = login(&auth, tenant_name, "admin", "app_db").await?;
   let admin = EmbedSqlSession::new(Rc::clone(&engine), identity);
   Ok((engine, tenant.tenant_id, db.db_id, auth, admin))
+}
+
+/// Deletes one database descriptor and every dependent catalog row.
+async fn delete_stored_database(
+  engine: &EngineCtx,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+) -> Result<(), String> {
+  engine
+    .catalog
+    .delete_database(tenant_id, db_id, TimeoutBudget::empty())
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Deletes one database from catalog storage and evicts its resident scope.
+async fn drop_stored_database(
+  engine: &EngineCtx,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+) -> Result<(), String> {
+  delete_stored_database(engine, tenant_id, db_id).await?;
+  let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+    InvalidationKey::DatabaseDropped { tenant_id, db_id },
+    Tso::new(100),
+  ));
+  Ok(())
 }
 
 /// A cold load suspended before publication must observe `All`, `Tenant` and
@@ -655,5 +683,71 @@ fn tenant_database_index_refreshes_after_invalidation() -> TestResult {
       Some(db_id)
     );
     Ok(())
+  })
+}
+
+#[test]
+fn call_after_stored_delete_reports_undefined_database() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(async {
+    let (engine, tenant_id, db_id, .., mut admin) = seed_engine("ddl_inv_call").await?;
+    exec_all(
+      &mut admin,
+      "CREATE PROCEDURE keep_alive() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$",
+    )
+    .await?;
+    drop_stored_database(&engine, tenant_id, db_id).await?;
+
+    let abort = AbortSource::new();
+    let err = sql(
+      admin
+        .execute_simple("CALL keep_alive()", TimeoutBudget::empty(), &abort.token())
+        .await,
+    )
+    .expect_err("a deleted database must not be reported as a missing procedure");
+    assert!(err.contains("3D000"), "unexpected error: {err}");
+    assert!(!err.contains("42883"), "unexpected error: {err}");
+    Ok::<(), String>(())
+  })
+}
+
+#[test]
+fn routine_host_after_stored_delete_reports_undefined_database() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(async {
+    let (engine, tenant_id, db_id, auth, mut admin) = seed_engine("ddl_inv_host").await?;
+    exec_all(&mut admin, "CREATE TABLE host_probe(id int4 PRIMARY KEY)").await?;
+
+    // The holder keeps the advisory lock so the routine suspends after its
+    // host is live but before the dynamic statement runs.
+    let holder_id = login(&auth, "ddl_inv_host", "admin", "app_db").await?;
+    let mut holder = EmbedSqlSession::new(Rc::clone(&engine), holder_id);
+    exec_all(&mut holder, "BEGIN; SELECT pg_advisory_xact_lock(90210)").await?;
+
+    let engine_rc = Rc::clone(&engine);
+    let routine = async {
+      exec_all(
+        &mut admin,
+        "DO $$ BEGIN PERFORM pg_advisory_lock(90210); EXECUTE 'SELECT 1'; END $$",
+      )
+      .await
+    };
+    let deleter = async {
+      sleep(Duration::from_millis(20)).await;
+      delete_stored_database(&engine_rc, tenant_id, db_id).await?;
+      // Marking the scope stale lets the resumed host re-enter the loader,
+      // which finds no stored descriptor and evicts the resident view.
+      engine_rc.mark_db_stale(tenant_id, db_id, 0, None);
+      // Rolling back the holder releases the transaction-class lock without
+      // touching the deleted catalog.
+      exec_all(&mut holder, "ROLLBACK").await?;
+      Ok::<(), String>(())
+    };
+    let (routine_res, drop_res) = join(routine, deleter).await;
+    drop_res?;
+    let err = routine_res.expect_err("the live routine host must report the deleted database");
+    assert!(err.contains("3D000"), "unexpected error: {err}");
+    assert!(!err.contains("42883"), "unexpected error: {err}");
+    Ok::<(), String>(())
   })
 }

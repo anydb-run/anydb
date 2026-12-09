@@ -416,6 +416,149 @@ fn gin_pushdown_handles_negative_sparse_text_pk_and_stored_tsvector() -> TestRes
 }
 
 #[test]
+fn strict_key_bounds_reject_invalid_literals() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session) = new_session().await?;
+    let budget = TimeoutBudget::empty();
+
+    run_sql(
+      &mut session,
+      "CREATE TABLE bound_i4 (id int4 PRIMARY KEY, v text)",
+      budget,
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "INSERT INTO bound_i4 VALUES (1, 'a'), (2, 'b')",
+      budget,
+    )
+    .await?;
+
+    // A numeric literal beyond INT4 compares as a wider integer and matches no
+    // stored row; it must not become an ill-typed key bound.
+    let overflow = run_sql(
+      &mut session,
+      "SELECT count(*) FROM bound_i4 WHERE id = 9999999999999",
+      budget,
+    )
+    .await?;
+    let Some(ExecOutput::RowSet(overflow_batch)) = overflow.first() else {
+      return Err("expected RowSet for the wider INT4 comparison".into());
+    };
+    assert_eq!(overflow_batch.row_li[0][0], Some(b"0".as_slice()));
+
+    // One invalid IN member must surface the cast error instead of being
+    // silently dropped from the key range.
+    let in_err = run_sql(
+      &mut session,
+      "SELECT count(*) FROM bound_i4 WHERE id IN (1, 'not_a_number')",
+      budget,
+    )
+    .await
+    .expect_err("an invalid IN member must be rejected");
+    assert!(
+      in_err.to_string().contains("22P02"),
+      "unexpected error: {in_err}"
+    );
+
+    // The leading component of a composite primary key is valid, so only the
+    // strict encoding of the trailing component can catch the bad literal.
+    run_sql(
+      &mut session,
+      "CREATE TABLE bound_comp (a int4, b int4, v text, PRIMARY KEY (a, b))",
+      budget,
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "INSERT INTO bound_comp VALUES (1, 2, 'x'), (1, 3, 'y')",
+      budget,
+    )
+    .await?;
+    let comp_err = run_sql(
+      &mut session,
+      "SELECT count(*) FROM bound_comp WHERE a = 1 AND b = 'not_a_number'",
+      budget,
+    )
+    .await
+    .expect_err("an invalid composite key component must be rejected");
+    assert!(
+      comp_err.to_string().contains("22P02"),
+      "unexpected error: {comp_err}"
+    );
+
+    // A secondary index key column follows the same strict conversion.
+    run_sql(
+      &mut session,
+      "CREATE TABLE bound_idx (id int4 PRIMARY KEY, code int4)",
+      budget,
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE INDEX bound_idx_code ON bound_idx (code)",
+      budget,
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "INSERT INTO bound_idx VALUES (1, 10), (2, 20)",
+      budget,
+    )
+    .await?;
+    let idx_err = run_sql(
+      &mut session,
+      "SELECT count(*) FROM bound_idx WHERE code = 'not_a_number'",
+      budget,
+    )
+    .await
+    .expect_err("an invalid secondary-index literal must be rejected");
+    assert!(
+      idx_err.to_string().contains("22P02"),
+      "unexpected error: {idx_err}"
+    );
+
+    // `id > i64::MAX` overflows the exclusive bound: no bound is emitted, so
+    // the scan stays correct instead of narrowing to an empty invented range.
+    run_sql(
+      &mut session,
+      "CREATE TABLE bound_i8 (id int8 PRIMARY KEY, v text)",
+      budget,
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "INSERT INTO bound_i8 VALUES (1, 'a'), (2, 'b')",
+      budget,
+    )
+    .await?;
+    let gt = run_sql(
+      &mut session,
+      "SELECT count(*) FROM bound_i8 WHERE id > 9223372036854775807",
+      budget,
+    )
+    .await?;
+    let Some(ExecOutput::RowSet(gt_batch)) = gt.first() else {
+      return Err("expected RowSet for the overflowed lower bound".into());
+    };
+    assert_eq!(gt_batch.row_li[0][0], Some(b"0".as_slice()));
+    let le = run_sql(
+      &mut session,
+      "SELECT count(*) FROM bound_i8 WHERE id <= 9223372036854775807",
+      budget,
+    )
+    .await?;
+    let Some(ExecOutput::RowSet(le_batch)) = le.first() else {
+      return Err("expected RowSet for the overflowed upper bound".into());
+    };
+    assert_eq!(le_batch.row_li[0][0], Some(b"2".as_slice()));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn unencodable_primary_key_constant_keeps_filter_semantics() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

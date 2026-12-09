@@ -360,6 +360,147 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
 }
 
 #[test]
+fn inbound_composite_pk_missing_or_null_part_is_a_hook_error() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let (tenant, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(tenant.clone(), database.clone(), role)
+      .identity
+      .clone();
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    run_sql(
+      &mut session,
+      "CREATE TABLE repl_comp (k1 int4, k2 int4, v text, PRIMARY KEY (k1, k2))",
+    )
+    .await?;
+
+    let mut sink = EmbedInboundSink::new(
+      InboundSinkStorage {
+        cluster: engine.cluster.clone(),
+        real_client: None,
+        keyspace: engine.keyspace.clone(),
+      },
+      Rc::clone(&engine.dir),
+      tenant.tenant_id,
+      database.db_id,
+      Rc::clone(&engine.auto_id),
+    );
+    let mut state = InboundState::new(PgOutputVersion::V4);
+    state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::Begin {
+          final_lsn: 100,
+          commit_time: 1,
+          xid: 30,
+        }),
+        &mut sink,
+      )
+      .await?;
+    // Only the leading primary-key column is published as a key column, so a
+    // key-only delete cannot address the trailing component.
+    state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::Relation {
+          stream_xid: None,
+          rel_id: 52,
+          nspname: "public",
+          relname: "repl_comp",
+          replica_identity: b'd',
+          col_li: vec![
+            PgOutputColumn {
+              flag: COLUMN_FLAG_PART_OF_KEY,
+              name: "k1",
+              data_type: 23,
+              type_modifier: -1,
+            },
+            PgOutputColumn {
+              flag: 0,
+              name: "k2",
+              data_type: 23,
+              type_modifier: -1,
+            },
+            PgOutputColumn {
+              flag: 0,
+              name: "v",
+              data_type: 25,
+              type_modifier: -1,
+            },
+          ],
+        }),
+        &mut sink,
+      )
+      .await?;
+
+    // A NULL key component must never be replaced by a single-column handle.
+    let null_err = state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::Insert {
+          stream_xid: None,
+          rel_id: 52,
+          tuple: TupleData {
+            col_li: vec![
+              TupleValue::Text(b"1"),
+              TupleValue::Null,
+              TupleValue::Text(b"x"),
+            ],
+          },
+        }),
+        &mut sink,
+      )
+      .await
+      .expect_err("a NULL composite key component must fail");
+    assert!(
+      null_err
+        .to_string()
+        .contains("cannot be encoded into a row handle"),
+      "unexpected error: {null_err}"
+    );
+
+    state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::Insert {
+          stream_xid: None,
+          rel_id: 52,
+          tuple: TupleData {
+            col_li: vec![
+              TupleValue::Text(b"1"),
+              TupleValue::Text(b"2"),
+              TupleValue::Text(b"ok"),
+            ],
+          },
+        }),
+        &mut sink,
+      )
+      .await?;
+
+    // A key tuple missing the trailing component must fail the same way.
+    let missing_err = state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::Delete {
+          stream_xid: None,
+          rel_id: 52,
+          old: OldTuple::Key(TupleData {
+            col_li: vec![TupleValue::Text(b"1")],
+          }),
+        }),
+        &mut sink,
+      )
+      .await
+      .expect_err("a partial composite key must fail");
+    assert!(
+      missing_err
+        .to_string()
+        .contains("cannot be encoded into a row handle"),
+      "unexpected error: {missing_err}"
+    );
+    Ok(())
+  })
+}
+
+#[test]
 fn inbound_null_handle_column_is_a_hook_error() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

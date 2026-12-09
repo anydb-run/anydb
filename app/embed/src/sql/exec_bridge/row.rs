@@ -108,45 +108,16 @@ pub(crate) fn pk_col_li(meta: &TableMeta) -> Option<&[ColId]> {
 }
 
 /// Encodes a single column value into memcomparable key bytes matching `col_ty`.
+///
+/// The declared column type decides the representation. A literal it cannot
+/// represent is rejected instead of falling back to its raw or text bytes:
+/// callers drop the bound and let the residual filter report the real error.
 pub(crate) fn encode_pk_col_byte_li(
   val: &OwnedDatum,
   col_ty: SqlType,
   out: &mut IndexKeyBuf,
 ) -> Option<()> {
-  if val.is_null() {
-    return encode_key_col_into(Datum::Null, out).ok();
-  }
-  let raw_datum = val.as_datum();
-  let coerced = match col_ty {
-    SqlType::Bool => match datum_to_i64(val) {
-      Some(v) => Datum::Bool(v != 0),
-      None => raw_datum,
-    },
-    SqlType::Float4 | SqlType::Float8 => match raw_datum {
-      Datum::Float4(v) => Datum::Float8(f64::from(v)),
-      Datum::Int1(v) => Datum::Float8(f64::from(v)),
-      Datum::Int2(v) => Datum::Float8(f64::from(v)),
-      Datum::Int4(v) => Datum::Float8(f64::from(v)),
-      Datum::Int8(v) => Datum::Float8(v as f64),
-      _ => raw_datum,
-    },
-    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Oid => {
-      match datum_to_i64(val) {
-        Some(v) if v >= 0 => Datum::Uint8(v as u64),
-        _ => raw_datum,
-      }
-    }
-    SqlType::Date => match raw_datum {
-      Datum::Int4(v) => Datum::Date(v),
-      _ => raw_datum,
-    },
-    _ => raw_datum,
-  };
-  if encode_key_col_into(coerced, out).is_ok() {
-    return Some(());
-  }
-  let text = datum_text(val)?;
-  encode_key_col_into(Datum::Bytea(&text), out).ok()
+  anydb_exec::encode_pk_col_bytes(val, col_ty, out)
 }
 
 /// Encodes the declared primary-key tuple into a storage [`Handle`], or `None` when PK-less.
