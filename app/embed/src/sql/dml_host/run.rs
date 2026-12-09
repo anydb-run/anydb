@@ -47,6 +47,8 @@ pub(super) struct DmlExecCtx<'a> {
   pub(super) bridge: &'a BridgeCtx<'a>,
   pub(super) plan: &'a PlanIr,
   pub(super) plan_ref: &'a PlanRef<'a>,
+  /// Plan node of the DML statement being executed (top-level or CTE).
+  pub(super) root: PlanId,
   pub(super) slot: &'a SlotValue,
   pub(super) sys_host: Option<Rc<PgHost>>,
   pub(super) param_li: &'a [OwnedDatum],
@@ -176,6 +178,7 @@ async fn run_dml_inner(req: DmlRunReq<'_>, cte_state: &CteStateMap) -> PgResult<
     bridge,
     plan,
     plan_ref: &plan_ref,
+    root,
     slot: &slot,
     sys_host,
     param_li,
@@ -443,15 +446,6 @@ pub(super) async fn reserve_row_id_li(
     );
   }
   Ok(out)
-}
-
-/// Whether any expression of `expr_li` reads an enclosing DML row.
-pub(super) fn uses_outer(plan_ref: &PlanRef<'_>, expr_li: &[ExprId]) -> bool {
-  expr_li.iter().any(|&expr| {
-    expr_subquery_li(plan_ref, expr)
-      .iter()
-      .any(|reference| plan_uses_outer(plan_ref, reference.plan))
-  })
 }
 
 /// Converts one PL/pgSQL expression failure into its PostgreSQL diagnostic.

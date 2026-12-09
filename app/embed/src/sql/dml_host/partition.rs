@@ -72,6 +72,25 @@ pub(super) fn resolve_target_partition(
     let mut tuple: Vec<PartValue> = Vec::with_capacity(key_col_li.len());
     for cid in key_col_li {
       let val = col_value(&current_row, cid);
+      // A NOT NULL partition key must report the column violation instead of
+      // failing the route as a check violation. PostgreSQL reports `23502`
+      // before it tries to place the row.
+      if val.is_null()
+        && let Some(column) = current_meta.column(cid)
+        && column.not_null
+      {
+        return Err(Box::new(
+          PgDiag::new(
+            SQLSTATE_NOT_NULL_VIOLATION,
+            format!(
+              "null value in column \"{}\" violates not-null constraint",
+              column.name.as_str()
+            ),
+          )
+          .with_table(current_meta.name.as_str())
+          .with_column(column.name.as_str()),
+        ));
+      }
       let pv = datum_to_part_value(&val).ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_CHECK_VIOLATION,
