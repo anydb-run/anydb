@@ -481,7 +481,7 @@ fn local_catalog_bump_advances_the_schema_proof() -> TestResult {
 }
 
 #[test]
-fn tenant_invalidation_keeps_resident_objects_and_restores_db_meta() -> TestResult {
+fn tenant_invalidation_keeps_resident_objects_until_reload() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
@@ -501,22 +501,28 @@ fn tenant_invalidation_keeps_resident_objects_and_restores_db_meta() -> TestResu
       },
       Tso::ZERO,
     ));
-    assert!(engine.db_loaded(tenant.tenant_id, db.db_id));
+    assert!(
+      !engine.db_loaded(tenant.tenant_id, db.db_id),
+      "a tenant invalidation must mark the resident databases stale"
+    );
     assert!(
       engine
         .dir
         .borrow()
-        .database_name(tenant.tenant_id, db.db_id)
-        .is_none()
+        .database_meta(tenant.tenant_id, db.db_id)
+        .is_some(),
+      "a tenant invalidation must keep the resident database descriptor"
+    );
+    assert_eq!(
+      engine.dir.borrow().table_id_li(tenant.tenant_id, db.db_id),
+      table_id_li,
+      "a tenant invalidation must keep resident object rows readable"
     );
 
     let reloaded = engine
       .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
       .await?;
-    assert!(
-      !reloaded,
-      "resident object rows must not trigger full reload"
-    );
+    assert!(reloaded, "a stale database must reload on the next entry");
     assert_eq!(
       engine
         .dir

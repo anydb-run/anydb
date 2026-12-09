@@ -69,10 +69,6 @@ pub(super) async fn exec_alter_default_priv(
     }
   }
   mark_db_acl_strict(engine, auth.tenant_id, auth.db_id, budget).await?;
-  engine
-    .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
-    .await
-    .map_err(store_diag)?;
   let bits = if parsed.obj_kind == 0 {
     parse_table_priv_bits(&parsed.priv_li)
   } else {

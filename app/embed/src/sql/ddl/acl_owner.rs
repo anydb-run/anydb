@@ -157,10 +157,6 @@ pub(super) async fn exec_grant_stmt(
       grantee_id_li.push(role.role_id);
     }
   }
-  engine
-    .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
-    .await
-    .map_err(store_diag)?;
 
   let raw_stmt = grant.span.slice(sql).to_ascii_lowercase();
   let priv_li = collect_name_li(arena, grant.privilege_li);
@@ -455,14 +451,7 @@ pub(super) async fn resolve_owner_target(
   target: &str,
   budget: TimeoutBudget,
 ) -> PgResult<RoleId> {
-  let role_id = resolve_role_by_name_or_session(engine, auth, target, budget).await?;
-  // Delayed CDC invalidations from earlier DDL may evict dir/tier2 while
-  // resolving the role against storage; restore residency before reading them.
-  engine
-    .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
-    .await
-    .map_err(store_diag)?;
-  Ok(role_id)
+  resolve_role_by_name_or_session(engine, auth, target, budget).await
 }
 
 pub(super) async fn resolve_role_by_name_or_session(

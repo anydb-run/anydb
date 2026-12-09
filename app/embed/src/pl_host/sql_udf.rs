@@ -112,7 +112,7 @@ impl SqlUdfEval {
     });
     let mut def_map = HashMap::default();
     let tier2_li = engine.tier2.sql_function_li(auth.tenant_id, auth.db_id);
-    for routine in tier2_li.iter().chain(&catalog.sql_func_li) {
+    for routine in &tier2_li {
       let key = routine.runtime_key();
       if def_map.contains_key(&key) {
         continue;

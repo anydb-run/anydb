@@ -182,19 +182,15 @@ impl EngineCtx {
           new_epoch,
         };
         self.apply_catalog_invalidation(inv);
-        if new_epoch == 0 {
-          self.evict_table_scope(tenant_id, db_id, table_id);
-        } else {
-          self.evict_table_metadata(tenant_id, db_id, table_id);
-        }
-        self.advance_db_epoch(tenant_id, db_id, new_epoch)
+        // A dropped table (`new_epoch == 0`) must not keep minting identifiers.
+        let drop_autoid = (new_epoch == 0).then_some(table_id);
+        self.mark_db_stale(tenant_id, db_id, new_epoch, drop_autoid)
       }
       InvalidationKey::Database { tenant_id, db_id } => {
         self
           .apply_catalog_invalidation(CatalogInvalidation::database(tenant_id.get(), db_id.get()));
-        self.evict_db_keep_autoid(tenant_id, db_id);
         self.dir.borrow_mut().clear_tenant_dbs_loaded(tenant_id);
-        self.advance_db_epoch(tenant_id, db_id, 0)
+        self.mark_db_stale(tenant_id, db_id, 0, None)
       }
       InvalidationKey::DatabaseDropped { tenant_id, db_id } => {
         self
@@ -213,15 +209,15 @@ impl EngineCtx {
           db_id.get(),
           schema_id.get(),
         ));
-        // Evicting the database is a superset of one schema and still stays
-        // inside the named scope; keep live AutoId windows unless reload
-        // observes a changed or removed sequence spec.
-        self.evict_db_metadata(tenant_id, db_id);
-        self.advance_db_epoch(tenant_id, db_id, 0)
+        // A schema change is a superset of its objects, so the whole database
+        // is reloaded at the next entry point while every resident object stays
+        // readable meanwhile.
+        self.mark_db_stale(tenant_id, db_id, 0, None)
       }
       InvalidationKey::Tenant { tenant_id } => {
         // A tenant-plane change covers role, membership and database rows, so
-        // only this tenant's identity caches are dropped.
+        // only this tenant's identity caches are dropped. Resident database
+        // descriptors stay until a reload or `apply_tenant_dbs` replaces them.
         let _ = self.catalog.cache().remove_tenant(tenant_id.get());
         self.dir.borrow_mut().evict_tenant(tenant_id);
         self.invalidate_tenant_cache(tenant_id);
@@ -232,10 +228,9 @@ impl EngineCtx {
           .filter_map(|(tenant, db)| (*tenant == tenant_id).then_some(*db))
           .collect();
         for db_id in db_li {
-          self.advance_db_epoch(tenant_id, db_id, 0);
+          self.mark_db_stale(tenant_id, db_id, 0, None);
         }
         self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, ts));
-        let _ = self.tier2.invalidate_partition_tenant(tenant_id);
         self.lock_wake.signal();
         0
       }
@@ -266,8 +261,7 @@ impl EngineCtx {
           .catalog
           .cache()
           .remove_table_id(tenant_id, db_id, table_id);
-        self.evict_table_scope(tenant_id, db_id, table_id);
-        self.advance_db_epoch(tenant_id, db_id, 0)
+        self.mark_db_stale(tenant_id, db_id, 0, Some(table_id))
       }
       InvalidationKey::Advisory => {
         // A peer released an advisory lease. No descriptor is stale, so the
@@ -298,20 +292,21 @@ impl EngineCtx {
   }
 
   /// Clears every metadata cache after a full invalidation.
+  ///
+  /// The resident views of every known database are only marked stale; their
+  /// objects stay readable until the next entry point replaces them.
   fn clear_metadata(&self, new_epoch: u64, commit_ts: Tso) {
     let inv = CatalogInvalidation::All { new_epoch };
     self.catalog.cache().apply_invalidation(inv);
     self.observe_schema_invalidation(inv);
     let db_li: Vec<(TenantId, DatabaseId)> = self.db_state.borrow().keys().copied().collect();
     for (tenant_id, db_id) in db_li {
-      self.evict_db_scope(tenant_id, db_id);
-      self.advance_db_epoch(tenant_id, db_id, new_epoch);
+      self.mark_db_stale(tenant_id, db_id, new_epoch, None);
     }
     self.tenant_cache.borrow_mut().clear();
     self.dir.borrow_mut().clear_all_tenant_dbs_loaded();
     self.invalidate_tenant_plane_li(TenantInvalidation::all(commit_ts));
     self.clear_auto_id();
-    let _ = self.tier2.clear_partition();
     self.lock_wake.signal();
   }
 

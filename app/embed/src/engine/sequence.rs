@@ -1,6 +1,6 @@
-//! Distributed sequence allocation and evicted-catalog fallback.
+//! Distributed sequence allocation over the resident catalog view.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, future::Future};
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
@@ -122,48 +122,16 @@ impl SequenceRuntime {
     }
   }
 
-  /// Resolves `(table_id, col_id)` from durable catalog storage when a
-  /// concurrent metadata invalidation evicted `dir` before async refill.
-  async fn auto_key_from_catalog(
+  /// Resolves one sequence entry and its distributed AutoId key.
+  ///
+  /// The caller ensures the database is resident before this runs, so the
+  /// resident view is the single source of truth; a stale invalidation never
+  /// empties it and therefore needs no catalog fallback.
+  fn resolve_sequence_and_key(
     &self,
     target: SequenceTarget<'_>,
-    pg_oid: u32,
-    budget: TimeoutBudget,
-  ) -> Result<(AutoIdKey, AutoIdKind)> {
-    let table_li = self
-      .catalog
-      .list_table_with_ext_li(target.tenant_id, target.db_id, budget)
-      .await?;
-    for (meta, ext_li) in table_li {
-      if meta.schema_id != target.schema_id {
-        continue;
-      }
-      let decoded = catalog_store::decode_table_ext(&meta, &ext_li)?;
-      let Some(col_id) = decoded.identity_col else {
-        continue;
-      };
-      let Some(col) = meta.column(col_id) else {
-        continue;
-      };
-      let expected = format!("{}_{}_seq", meta.name.as_str(), col.name.as_str());
-      if expected.eq_ignore_ascii_case(target.name) {
-        return auto_id_key_for_column(&meta, col_id);
-      }
-    }
-    Ok((
-      AutoIdKey::column(target.tenant_id.get(), target.db_id.get(), 0, pg_oid)?,
-      AutoIdKind::Int8,
-    ))
-  }
-
-  /// Resolves one sequence entry and its distributed AutoId key, falling back to
-  /// durable catalog storage when an intervening invalidation cleared `dir`.
-  async fn resolve_sequence_and_key(
-    &self,
-    target: SequenceTarget<'_>,
-    budget: TimeoutBudget,
-  ) -> Result<(SequenceEntry, AutoIdKey, AutoIdKind, bool)> {
-    let cached = self
+  ) -> Result<(SequenceEntry, AutoIdKey, AutoIdKind)> {
+    let entry = self
       .dir
       .borrow()
       .sequence_in(
@@ -172,39 +140,16 @@ impl SequenceRuntime {
         target.schema_id,
         target.name,
       )
-      .cloned();
-    if let Some(entry) = cached {
-      let (key, kind) = self.auto_key(
-        target.tenant_id,
-        target.db_id,
-        target.schema_id,
-        target.name,
-        entry.meta.pg_oid,
-      )?;
-      return Ok((entry, key, kind, true));
-    }
-    let obj_li = self
-      .catalog
-      .list_seq_li(target.tenant_id, target.db_id, target.schema_id, budget)
-      .await?;
-    let mut found = None;
-    for obj in obj_li {
-      let entry = catalog_store::decode_sequence_entry(&obj)?;
-      if entry.meta.name.as_str().eq_ignore_ascii_case(target.name) {
-        found = Some(entry);
-        break;
-      }
-    }
-    let Some(entry) = found else {
-      return Err(Error::Session(format!(
-        "sequence \"{}\" does not exist",
-        target.name
-      )));
-    };
-    let (key, kind) = self
-      .auto_key_from_catalog(target, entry.meta.pg_oid, budget)
-      .await?;
-    Ok((entry, key, kind, false))
+      .cloned()
+      .ok_or_else(|| Error::Session(format!("sequence \"{}\" does not exist", target.name)))?;
+    let (key, kind) = self.auto_key(
+      target.tenant_id,
+      target.db_id,
+      target.schema_id,
+      target.name,
+      entry.meta.pg_oid,
+    )?;
+    Ok((entry, key, kind))
   }
 
   /// Reserves the next value of one sequence from the distributed allocator.
@@ -222,7 +167,7 @@ impl SequenceRuntime {
       schema_id,
       name,
     };
-    let (entry, key, kind, _) = self.resolve_sequence_and_key(target, budget).await?;
+    let (entry, key, kind) = self.resolve_sequence_and_key(target)?;
     if entry.increment_by <= 0 {
       return Err(Error::Session(format!(
         "sequence \"{name}\" requires a positive increment"
@@ -274,8 +219,7 @@ impl SequenceRuntime {
       schema_id: req.schema_id,
       name: &req.name,
     };
-    let (mut entry, key, kind, was_resident) =
-      self.resolve_sequence_and_key(target, budget).await?;
+    let (mut entry, key, kind) = self.resolve_sequence_and_key(target)?;
     if req.value < entry.min_value || req.value > entry.max_value {
       return Err(Error::Session(format!(
         "setval: value {} is out of bounds for sequence \"{}\" ({}..{})",
@@ -287,17 +231,10 @@ impl SequenceRuntime {
     entry.called = req.is_called;
     catalog_store::persist_sequence_row(&self.catalog, req.tenant_id, req.db_id, &entry, budget)
       .await?;
-    if was_resident {
-      self
-        .dir
-        .borrow_mut()
-        .insert_sequence(req.tenant_id, req.db_id, entry.clone());
-    } else {
-      self
-        .dir
-        .borrow_mut()
-        .update_persisted_seq_sig(req.tenant_id, req.db_id, &entry);
-    }
+    self
+      .dir
+      .borrow_mut()
+      .insert_sequence(req.tenant_id, req.db_id, entry.clone());
     let watermark = if req.is_called {
       req
         .value
@@ -324,13 +261,23 @@ impl SequenceRuntime {
   }
 
   /// Reserves every value requested since the last refill round.
-  pub(crate) async fn refill_pending(&self, budget: TimeoutBudget) -> Result<()> {
+  ///
+  /// `ensure` brings the scope of each queued request resident before it is
+  /// resolved. It returns a boxed future so the large load state machine never
+  /// inflates the caller's stack frame.
+  pub(crate) async fn refill_pending<F, Fut>(&self, ensure: F, budget: TimeoutBudget) -> Result<()>
+  where
+    F: Fn(TenantId, DatabaseId) -> Fut,
+    Fut: Future<Output = Result<()>>,
+  {
     let setval_li = self.sequence.borrow_mut().take_setval_li();
     for req in setval_li {
+      ensure(req.tenant_id, req.db_id).await?;
       self.apply_setval(&req, budget).await?;
     }
     let request_li = self.sequence.borrow_mut().take_request_li();
     for request in request_li {
+      ensure(request.tenant_id, request.db_id).await?;
       let value = self
         .alloc_nextval(
           request.tenant_id,

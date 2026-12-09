@@ -539,11 +539,36 @@ fn add_column_if_not_exists_re_adds_dropped_column() -> TestResult {
   })
 }
 
+/// Asserts that a non-drop invalidation left the resident view readable.
+fn assert_dir_resident(
+  engine: &EngineCtx,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  schema_id: SchemaId,
+  label: &str,
+) {
+  let dir = engine.dir.borrow();
+  assert!(
+    dir.sequence_in(tenant_id, db_id, schema_id, "s1").is_some(),
+    "{label} invalidation must keep the resident sequence cache"
+  );
+  assert!(
+    dir
+      .sequence_in(tenant_id, db_id, schema_id, "t1_id_seq")
+      .is_some(),
+    "{label} invalidation must keep the resident owned sequence cache"
+  );
+  assert!(
+    dir.database_meta(tenant_id, db_id).is_some(),
+    "{label} invalidation must keep the resident database descriptor"
+  );
+}
+
 #[test]
-fn sequence_refill_survives_concurrent_dir_eviction() -> TestResult {
+fn sequence_refill_survives_concurrent_dir_invalidation() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let mut f = build("rev07f3e3_seq_evict").await?;
+    let mut f = build("rev07f3e3_seq_stale").await?;
     exec_all(
       &mut f.admin,
       r#"
@@ -565,31 +590,45 @@ fn sequence_refill_survives_concurrent_dir_eviction() -> TestResult {
       Some("1")
     );
 
+    let tenant_id = f.tenant_id;
+    let db_id = f.db_id;
     let schema_id = SchemaId::new(1);
-    f.engine.apply_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::Schema {
-        tenant_id: f.tenant_id,
-        db_id: f.db_id,
-        schema_id,
-      },
-      Tso::ZERO,
-    ));
-    assert!(
+    let mut inv_gen = f.engine.db_inv_gen(tenant_id, db_id);
+    for (label, key) in [
+      ("database", InvalidationKey::Database { tenant_id, db_id }),
+      ("tenant", InvalidationKey::Tenant { tenant_id }),
+      ("all", InvalidationKey::All),
+      (
+        "schema",
+        InvalidationKey::Schema {
+          tenant_id,
+          db_id,
+          schema_id,
+        },
+      ),
+    ] {
       f.engine
-        .dir
-        .borrow()
-        .sequence_in(f.tenant_id, f.db_id, schema_id, "s1")
-        .is_none(),
-      "schema invalidation must clear resident sequence cache"
-    );
+        .apply_invalidation(RuntimeInvalidation::from_key(key, Tso::ZERO));
+      assert!(
+        !f.engine.db_loaded(tenant_id, db_id),
+        "{label} invalidation must mark the database stale"
+      );
+      let next = f.engine.db_inv_gen(tenant_id, db_id);
+      assert!(
+        next > inv_gen,
+        "{label} invalidation must advance the invalidation generation"
+      );
+      inv_gen = next;
+      assert_dir_resident(&f.engine, tenant_id, db_id, schema_id, label);
+    }
 
-    // Simulate the exact race where catalog_snapshot() reloads or holds an old
-    // sequence descriptor and an async refill/setval fires while `dir` is evicted.
+    // The next entry point reloads in place; the resident sequence state is
+    // replaced atomically and never becomes empty for a concurrent reader.
     f.engine
       .reset_sequence(
         &SetvalRequest {
-          tenant_id: f.tenant_id,
-          db_id: f.db_id,
+          tenant_id,
+          db_id,
           schema_id,
           name: String::from("s1"),
           value: 42,
@@ -599,20 +638,22 @@ fn sequence_refill_survives_concurrent_dir_eviction() -> TestResult {
       )
       .await
       .map_err(|err| err.to_string())?;
-    assert!(
+    assert!(f.engine.db_loaded(tenant_id, db_id));
+    assert_dir_resident(&f.engine, tenant_id, db_id, schema_id, "reload");
+    assert_eq!(
       f.engine
         .dir
         .borrow()
-        .sequence_in(f.tenant_id, f.db_id, schema_id, "s1")
-        .is_none(),
-      "setval fallback on an evicted db must not leave a partially loaded dir"
+        .sequence_in(tenant_id, db_id, schema_id, "s1")
+        .map(|entry| entry.current_val),
+      Some(42)
     );
     assert!(
       matches!(
         f.engine
           .sequence
           .borrow_mut()
-          .nextval(f.tenant_id, f.db_id, schema_id, "s1"),
+          .nextval(tenant_id, db_id, schema_id, "s1"),
         Err(Error::SequenceRefill)
       ),
       "unbuffered nextval must stage a refill request"
@@ -625,25 +666,27 @@ fn sequence_refill_survives_concurrent_dir_eviction() -> TestResult {
       f.engine
         .sequence
         .borrow_mut()
-        .nextval(f.tenant_id, f.db_id, schema_id, "s1")
+        .nextval(tenant_id, db_id, schema_id, "s1")
         .map_err(|err| err.to_string())?,
       42
     );
 
-    // Same evicted-directory fallback for an owned SERIAL sequence (`t1_id_seq`).
+    // Same stale-window path for an owned SERIAL sequence (`t1_id_seq`).
     f.engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::Schema {
-        tenant_id: f.tenant_id,
-        db_id: f.db_id,
+        tenant_id,
+        db_id,
         schema_id,
       },
       Tso::ZERO,
     ));
+    assert!(!f.engine.db_loaded(tenant_id, db_id));
+    assert_dir_resident(&f.engine, tenant_id, db_id, schema_id, "schema");
     f.engine
       .reset_sequence(
         &SetvalRequest {
-          tenant_id: f.tenant_id,
-          db_id: f.db_id,
+          tenant_id,
+          db_id,
           schema_id,
           name: String::from("t1_id_seq"),
           value: 10,
@@ -653,6 +696,7 @@ fn sequence_refill_survives_concurrent_dir_eviction() -> TestResult {
       )
       .await
       .map_err(|err| err.to_string())?;
+    assert!(f.engine.db_loaded(tenant_id, db_id));
 
     assert_eq!(
       cell_str(&mut f.admin, "SELECT nextval('s1')")

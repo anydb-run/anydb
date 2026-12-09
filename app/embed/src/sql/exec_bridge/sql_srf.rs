@@ -109,13 +109,6 @@ pub(super) fn eval_sql_srf_map<'a>(
     for routine in routine_li {
       routine_map.insert(routine.runtime_key(), routine);
     }
-    if let Some(catalog) = ctx.catalog.as_deref() {
-      for routine in &catalog.sql_func_li {
-        routine_map
-          .entry(routine.runtime_key())
-          .or_insert_with(|| routine.clone());
-      }
-    }
     if routine_map.is_empty() {
       return Ok(HashMap::default());
     }

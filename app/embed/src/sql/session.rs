@@ -633,15 +633,6 @@ impl EmbedSqlSession {
         inactive_since: None,
       })
       .collect();
-    // Re-ensure the database stays resident after the storage awaits above;
-    // an asynchronous CDC invalidation arriving across those awaits can evict
-    // `dir` for `(tenant_id, db_id)` and would otherwise produce an empty
-    // catalog snapshot.
-    self
-      .engine
-      .ensure_db_loaded(tenant_id, db_id, budget)
-      .await
-      .map_err(store_diag)?;
     let built_epoch = self.engine.db_epoch(tenant_id, db_id);
     let mut built =
       self

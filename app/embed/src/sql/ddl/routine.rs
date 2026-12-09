@@ -166,10 +166,6 @@ pub(crate) async fn persist_routine_obj(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let schema_name = sig_text.split('.').next().unwrap_or("public");
-  engine
-    .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
-    .await
-    .map_err(store_diag)?;
   let schema_id = schema_id_for_name(engine, auth, schema_name)?;
   let existing = engine
     .tier2

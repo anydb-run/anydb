@@ -4,7 +4,7 @@
 use std::{rc::Rc, str::from_utf8};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation};
-use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{DatabaseId, EngineKind, SchemaId, TenantId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
@@ -73,11 +73,99 @@ async fn login(
     .map_err(|err| format!("{err:?}"))
 }
 
+/// Applies a non-drop database invalidation and asserts the resident view stays
+/// readable until the next entry point replaces it atomically.
 fn evict_db(engine: &EngineCtx, tenant_id: TenantId, db_id: DatabaseId) {
+  let before = engine.db_inv_gen(tenant_id, db_id);
   let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
     InvalidationKey::Database { tenant_id, db_id },
     Tso::new(100),
   ));
+  assert!(
+    !engine.db_loaded(tenant_id, db_id),
+    "a non-drop invalidation must mark the database stale"
+  );
+  assert!(
+    engine.db_inv_gen(tenant_id, db_id) > before,
+    "a non-drop invalidation must advance the invalidation generation"
+  );
+  let dir = engine.dir.borrow();
+  assert!(
+    dir.database_meta(tenant_id, db_id).is_some(),
+    "a non-drop invalidation must keep the resident database descriptor"
+  );
+  assert!(
+    dir.table(tenant_id, db_id, "items").is_some(),
+    "a non-drop invalidation must keep resident tables readable"
+  );
+}
+
+#[test]
+fn database_invalidation_keeps_resident_view_until_atomic_reload() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|e| e.to_string())?);
+    let (tenant, db, ..) = engine
+      .seed("ddl_inv_res", "app_db", "admin", TimeoutCeiling::default())
+      .await
+      .map_err(|e| e.to_string())?;
+    let auth =
+      PgTenantAuth::new(Rc::clone(&engine), 0, Some("ddl_inv_res")).map_err(|e| e.to_string())?;
+    let admin_id = login(&auth, "ddl_inv_res", "admin", "app_db").await?;
+    let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
+
+    exec_all(
+      &mut admin,
+      "CREATE TABLE items(id bigint PRIMARY KEY);
+       CREATE SEQUENCE items_seq;
+       CREATE FUNCTION uid_get() RETURNS bigint LANGUAGE sql AS $$ SELECT 42 $$;",
+    )
+    .await?;
+    assert_eq!(
+      cell_str(&mut admin, "SELECT uid_get()").await?,
+      Some(String::from("42"))
+    );
+
+    evict_db(&engine, tenant.tenant_id, db.db_id);
+    assert!(
+      engine
+        .dir
+        .borrow()
+        .sequence_in(tenant.tenant_id, db.db_id, SchemaId::new(1), "items_seq")
+        .is_some(),
+      "a non-drop invalidation must keep the resident sequence cache"
+    );
+    assert!(
+      engine
+        .tier2
+        .sql_function(tenant.tenant_id, db.db_id, "uid_get")
+        .is_some(),
+      "a non-drop invalidation must keep the resident routine cache"
+    );
+
+    assert!(
+      engine
+        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await
+        .map_err(|e| e.to_string())?,
+      "the next entry point must reload a stale database"
+    );
+    assert!(engine.db_loaded(tenant.tenant_id, db.db_id));
+    assert!(
+      engine
+        .dir
+        .borrow()
+        .sequence_in(tenant.tenant_id, db.db_id, SchemaId::new(1), "items_seq")
+        .is_some(),
+      "the atomic reload must leave the sequence resident"
+    );
+    assert_eq!(
+      cell_str(&mut admin, "SELECT uid_get()").await?,
+      Some(String::from("42"))
+    );
+    Ok::<(), String>(())
+  })
 }
 
 #[test]

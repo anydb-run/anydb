@@ -191,18 +191,20 @@ type TableIdKey = (TenantId, DatabaseId, TableId);
 /// Schema plus unqualified name of one table.
 type TableName = (SchemaId, LocalHipStr<'static>);
 
-/// Persisted specification signature of a sequence used to detect remote
-/// `ALTER SEQUENCE` / `setval` changes across `reload_catalog` without
-/// invalidating unchanged cached `AutoIdCache` windows.
+/// Allocation policy signature of a sequence.
+///
+/// Comparing these fields of the resident entry with a freshly loaded one
+/// detects remote `ALTER SEQUENCE` and `setval` changes without a parallel
+/// signature cache. The local allocation cursor is deliberately excluded: it
+/// advances without being persisted, so comparing it would drop healthy
+/// `AutoIdCache` windows after every local `nextval`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SequenceSpecSig {
   pub pg_oid: u32,
   pub start: i64,
-  pub current_val: i64,
   pub increment_by: i64,
   pub min_value: i64,
   pub max_value: i64,
-  pub called: bool,
 }
 
 impl SequenceSpecSig {
@@ -210,11 +212,9 @@ impl SequenceSpecSig {
     Self {
       pg_oid: entry.meta.pg_oid,
       start: entry.meta.start,
-      current_val: entry.current_val,
       increment_by: entry.increment_by,
       min_value: entry.min_value,
       max_value: entry.max_value,
-      called: entry.called,
     }
   }
 }
@@ -223,8 +223,9 @@ impl SequenceSpecSig {
 ///
 /// The catalog keys tenants and databases by id, while a login names them. This
 /// view holds only the databases a session actually touched; every entry is
-/// loaded on demand from [`catalog_store::load_database`] and evicted with a
-/// scope-local invalidation, so one tenant never pays for a peer's metadata.
+/// loaded on demand from [`catalog_store::load_database`]. A scope-local
+/// invalidation only marks the scope stale, so the resident rows stay readable
+/// until the next entry point replaces them atomically.
 #[derive(Debug, Default)]
 pub struct TenantCatalog {
   tenant_by_name: HashMap<LocalHipStr<'static>, TenantId>,
@@ -238,7 +239,6 @@ pub struct TenantCatalog {
   table_id_index: HashMap<TableIdKey, TableName>,
   view_map: HashMap<SchemaObjectKey, ViewEntry>,
   sequence_map: HashMap<SchemaObjectKey, SequenceEntry>,
-  persisted_seq_map: HashMap<SchemaObjectKey, SequenceSpecSig>,
   enum_map: HashMap<SchemaObjectKey, EnumTypeMeta>,
   publication_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), PublicationEntry>,
   subscription_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SubscriptionEntry>,
@@ -361,12 +361,18 @@ type LocalAbortHook = RefCell<Option<Rc<dyn Fn(u32)>>>;
 type LocalIdleDbHook = RefCell<Option<IdleDbHookFn>>;
 type PeerDbHook = RefCell<Option<PeerDbHookFn>>;
 
-/// Lazy load state and invalidation epoch of one `(tenant_id, db_id)`.
+/// Lazy load state and invalidation epochs of one `(tenant_id, db_id)`.
 #[derive(Debug, Clone, Copy, Default)]
 struct DbState {
   /// Monotonic epoch bumped by every scoped invalidation.
   epoch: u64,
-  /// Whether the database objects are resident in the tenant catalog.
+  /// Monotonic generation bumped by every invalidation of this database.
+  ///
+  /// A loader captures the generation before its storage read and only marks
+  /// the scope loaded when the generation is unchanged, so an invalidation
+  /// arriving across the read is never lost.
+  inv_gen: u64,
+  /// Whether the resident objects match the latest committed catalog.
   loaded: bool,
 }
 
