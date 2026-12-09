@@ -262,6 +262,7 @@ impl EmbedSqlSession {
             catalog.as_ref(),
             bridge_owned.as_ref(),
             text,
+            explicit,
           ))
           .await
         };

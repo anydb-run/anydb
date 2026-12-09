@@ -43,6 +43,7 @@ pub(crate) async fn try_exec_ddl(
   catalog: &EmbedCatalog,
   bridge: Option<&BridgeCtx<'_>>,
   sql: &str,
+  explicit_txn: bool,
 ) -> PgResult<Option<String>> {
   Box::pin(async move {
     let PluginDdl {
@@ -146,7 +147,7 @@ pub(crate) async fn try_exec_ddl(
           Some(String::from("CREATE TABLE"))
         }
         CreateObject::Index(def) => {
-          pinned(|| exec_create_index(&ctx, txn, def)).await?;
+          pinned(|| exec_create_index(&ctx, txn, def, explicit_txn)).await?;
           Some(String::from("CREATE INDEX"))
         }
         CreateObject::View(def) => {

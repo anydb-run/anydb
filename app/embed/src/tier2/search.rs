@@ -185,17 +185,6 @@ impl Tier2State {
       .retain(|(t, _), _| *t != table_id);
   }
 
-  /// Returns registered `(col_id, delta_len)` pairs for HNSW indexes on `table_id`.
-  pub fn hnsw_info_li(&self, table_id: u64) -> Vec<(ColId, usize)> {
-    self
-      .hnsw_map
-      .borrow()
-      .iter()
-      .filter(|((t, _), _)| *t == table_id)
-      .map(|(_, entry)| (entry.col_id, entry.index.delta_len()))
-      .collect()
-  }
-
   /// Restores the Tier-2 state of exactly one database.
   ///
   /// Only entries owned by `(tenant_id, db_id)` and by the table ids of that

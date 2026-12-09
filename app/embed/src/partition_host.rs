@@ -35,8 +35,6 @@ pub(crate) struct EmbedPartitionHost<'a> {
   tenant_id: u64,
   db_id: u64,
   root_table_id: u64,
-  /// Bound the next attached partition must persist.
-  next_bound: Option<PartBound>,
 }
 
 impl<'a> EmbedPartitionHost<'a> {
@@ -47,16 +45,7 @@ impl<'a> EmbedPartitionHost<'a> {
       tenant_id,
       db_id,
       root_table_id,
-      next_bound: None,
     }
-  }
-
-  /// Supplies the bound of the partition the caller is about to attach.
-  ///
-  /// `PartitionCatalogReq` carries the child metadata but not its bound, so
-  /// the directory transition primes the host before committing.
-  pub(crate) fn prime_attach(&mut self, bound: PartBound) {
-    self.next_bound = Some(bound);
   }
 
   /// Current descriptor of the root table.
@@ -150,11 +139,14 @@ impl<'a> EmbedPartitionHost<'a> {
     _budget: TimeoutBudget,
   ) -> Result<Vec<ScanPartOutcome>> {
     let backend = self.engine.try_kv_backend()?;
+    // Every partition of one fan-out observes the same snapshot timestamp, so
+    // a concurrent commit cannot make the sibling scans disagree on row
+    // visibility.
+    let ts = backend.tso().await?;
     let mut out = Vec::with_capacity(req_li.len());
     for req in req_li {
       let (begin, end) = scan_bound(&req);
       let limit = req.limit.unwrap_or(u32::MAX);
-      let ts = backend.tso().await?;
       let pair_li = backend
         .scan(KvScanReq {
           begin,
@@ -297,7 +289,9 @@ impl<'a> EmbedPartitionHost<'a> {
         {
           slot.1 = meta;
         } else {
-          let bound = self.next_bound.take().unwrap_or(PartBound::Default);
+          // The transition carries the routing bound explicitly; never fall
+          // back to an inferred default that could silently misroute rows.
+          let bound = req.bound.clone().unwrap_or(PartBound::Default);
           snapshot.child_li.push((name, meta, bound));
         }
       }

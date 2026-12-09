@@ -270,7 +270,17 @@ pub(super) async fn run_extension_script_li(
     if upper.starts_with("COMMENT ") || upper.starts_with("SET ") || upper.starts_with("GRANT ") {
       continue;
     }
-    let _ = Box::pin(try_exec_ddl(plugin, txn.clone(), catalog, bridge, trimmed)).await?;
+    // Extension scripts run inside the creating statement's transaction, so
+    // they keep the in-transaction index build path.
+    let _ = Box::pin(try_exec_ddl(
+      plugin,
+      txn.clone(),
+      catalog,
+      bridge,
+      trimmed,
+      true,
+    ))
+    .await?;
   }
   Ok(())
 }

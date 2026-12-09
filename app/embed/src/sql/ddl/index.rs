@@ -18,6 +18,7 @@ pub(super) async fn exec_create_index(
   ctx: &DdlCtx<'_, '_>,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   def: &IndexDef,
+  explicit_txn: bool,
 ) -> PgResult<()> {
   let DdlCtx {
     engine,
@@ -288,9 +289,18 @@ pub(super) async fn exec_create_index(
   };
   // In autocommit mode the rows are committed, so the engine can run the
   // canonical five-state online build. Inside an explicit transaction the
-  // uncommitted rows are visible only to the caller, so the executor keeps
-  // the existing in-transaction backfill path below.
-  let use_ddl_executor = !is_gin && !is_hnsw && txn.is_none();
+  // uncommitted rows are visible only to the caller, so the executor keeps the
+  // existing in-transaction backfill path below. The session always opens a
+  // statement transaction for DDL, so the distinction is the caller's
+  // transaction state, not whether a handle exists.
+  // The executor builds plain B-tree indexes; an expression or partial
+  // predicate is stored as raw SQL and has no compiled form for its backfill,
+  // so those indexes keep the in-transaction backfill below.
+  let use_ddl_executor = !is_gin
+    && !is_hnsw
+    && new_index.pred_raw.is_none()
+    && new_index.expr_raw.is_none()
+    && !explicit_txn;
 
   // The online executor streams its own bounded backfill and validates unique
   // keys batch by batch, so the in-memory scan below is only for the GIN,
@@ -634,7 +644,7 @@ pub(super) async fn exec_create_index(
       } else {
         remap_index_for_child(&table_meta, &target_meta, &new_index)
       };
-      let report = executor
+      let report = match executor
         .create_index(
           &target_meta,
           target_idx,
@@ -643,7 +653,17 @@ pub(super) async fn exec_create_index(
           call,
         )
         .await
-        .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+      {
+        Ok(report) => report,
+        Err(err) => {
+          // A failed online build may have persisted an intermediate state and
+          // bumped the descriptor version before rolling back. Refresh this
+          // core's catalog view so a retry does not run against a stale
+          // version and report a spurious concurrent-DDL conflict.
+          let _ = engine.reload_db(auth.tenant_id, auth.db_id, budget).await;
+          return Err(pg_error(err.sqlstate(), err.to_string()));
+        }
+      };
       if let Some(embed) = engine.dir.borrow_mut().table_mut_in(
         auth.tenant_id,
         auth.db_id,
