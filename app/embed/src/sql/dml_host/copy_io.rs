@@ -1,5 +1,6 @@
 //! `COPY TO STDOUT` / `COPY FROM STDIN` framing.
 
+use anydb_catalog::SchemaFence;
 use anydb_exec::{
   CopyFormat, CopyToExec, InsertCfg, InsertExec, PhysExec, ScanExec, TableScanExec, ValuesExec,
 };
@@ -49,7 +50,7 @@ pub(super) async fn run_copy(
         table_id,
         col_li: projection.clone(),
         col_ty_li,
-        fence: anydb_catalog::SchemaFence::from_meta(&table),
+        fence: SchemaFence::from_meta(&table),
         format,
         delimiter,
         binary: format == CopyFormat::Binary,
