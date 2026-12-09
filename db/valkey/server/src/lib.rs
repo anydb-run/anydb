@@ -43,7 +43,7 @@ pub use auth::{
 };
 #[cfg(feature = "mock")]
 pub use backend::SharedMockValkey;
-pub use backend::{ActiveSessionTable, TiKvClient, ValkeyTikvCfg, connect_tikv};
+pub use backend::{ActiveSessionTable, TiKvClient, ValkeyTikvCfg, ValkeyTikvConn, connect_tikv};
 pub use command::SessionControl;
 pub use error::{Error, Result};
 pub use module::{LISTEN_PORT, ValkeyCore, ValkeyModule};

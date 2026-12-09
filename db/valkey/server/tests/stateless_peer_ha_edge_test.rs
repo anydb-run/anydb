@@ -9,10 +9,16 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{AuthCredential, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso};
+use anydb_base::{
+  AuthCredential, EngineKind, RoleId, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling, Tso,
+};
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::KvError;
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
-use anydb_tenant::{EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot};
+use anydb_tenant::{
+  ConnLeaseScope, EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot,
+  worker_node_id,
+};
 use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
 use anydb_valkey_server::{
   AclPolicy, AclUserRecord, ActiveSessionTable, SharedMockValkey, ValkeyAuth, ValkeyServer,
@@ -26,6 +32,7 @@ use hio::{
   spawn_local,
   tcp::TcpStream,
 };
+use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
 
 fn encode_command(arg_li: &[&[u8]]) -> Vec<u8> {
@@ -129,8 +136,15 @@ fn spawn_multi_tenant_peer(shared: &SharedMockValkey, node_id: u64) -> (SocketAd
   let addr = listener.tcp_addr().expect("tcp addr");
   let stop = Shutdown::new();
 
-  let auth = ValkeyAuth::with_tikv_default(16, shared.tenant_store("valkey"), "default", None)
-    .expect("local auth");
+  let auth = ValkeyAuth::with_tikv_default(
+    16,
+    shared.tenant_store("valkey"),
+    "default",
+    None,
+    u32::try_from(node_id).unwrap_or(1),
+    0,
+  )
+  .expect("local auth");
   install_tenant(&auth, 2, "acme");
   let active = ActiveSessionTable::new();
   let server = ValkeyServer::from_shared(Rc::new(auth))
@@ -469,4 +483,130 @@ fn meta_codec_rejects_corrupt_trailing_and_max_tenant() {
   let mut bad_ver = encoded;
   bad_ver[0] = 2;
   assert!(decode_acl_user(TenantId::new(1), "default", "u", &bad_ver).is_err());
+}
+
+/// One credential-free snapshot with an explicit tenant connection cap.
+fn cold_snapshot(max_conn: u32) -> TenantSnapshot {
+  let tenant_id = TenantId::new(21);
+  let mut enabled = EnabledEngineSet::NONE;
+  enabled.insert(EngineKind::Valkey);
+  TenantSnapshot {
+    meta: TenantMeta {
+      tenant_id,
+      name: LocalHipStr::from("cold"),
+      timeout_ceiling: TimeoutCeiling::default(),
+      max_conn,
+      require_tls: false,
+      enabled_engine_set: enabled,
+    },
+    commit_ts: Tso::ZERO,
+    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
+    role_li: vec![TenantRole {
+      tenant_id,
+      engine: EngineKind::Valkey,
+      role_id: RoleId::new(1),
+      pg_oid: 10,
+      name: LocalHipStr::from("default"),
+      scope: RoleScope::TenantAdmin,
+      allowed_db_id: None,
+      can_create_db: false,
+      can_create_role: false,
+      can_replicate: false,
+      credential: AuthCredential::None,
+      bypass_rls: false,
+      can_login: true,
+      timeout_ceiling: TimeoutCeiling::default(),
+      conn_limit: -1,
+      valid_until_us: None,
+    }],
+    acl_li: Vec::new(),
+    binding_li: Vec::new(),
+  }
+}
+
+#[hio::test]
+async fn cold_kv_snapshot_load_enforces_max_conn_across_nodes() {
+  let shared = SharedMockValkey::new();
+  let store = shared.tenant_store("valkey");
+  store
+    .put_snapshot(&cold_snapshot(2), TimeoutBudget::empty())
+    .await
+    .expect("persist snapshot");
+
+  // Neither plane installs the snapshot in memory, so both logins must load it
+  // from `<prefix>_sys` through `load_by_name` on a cold cache.
+  let auth_a = ValkeyAuth::with_tikv_node(8, store.clone(), 11, 0).expect("node a auth");
+  let auth_b = ValkeyAuth::with_tikv_node(8, store, 12, 0).expect("node b auth");
+  assert_eq!(auth_a.plane().cached_tenant_cnt(), 0);
+  assert_eq!(auth_b.plane().cached_tenant_cnt(), 0);
+
+  let source = AbortSource::new();
+  let req = EngineLoginReq {
+    engine: EngineKind::Valkey,
+    role_name: "default",
+    database_name: "0",
+    tenant_hint: Some("cold"),
+    sni_host: None,
+    is_tls: false,
+    default_tenant: None,
+  };
+  let lookup_a = auth_a
+    .resolve_auth(&req, TimeoutBudget::empty(), &source.token())
+    .await
+    .expect("cold login on node a");
+  let lookup_b = auth_b
+    .resolve_auth(&req, TimeoutBudget::empty(), &source.token())
+    .await
+    .expect("cold login on node b");
+  assert_eq!(lookup_a.tenant_id(), TenantId::new(21));
+  assert_eq!(auth_a.plane().cached_tenant_cnt(), 1);
+
+  let lease_a1 = auth_a
+    .acquire_conn_lease(&lookup_a, TimeoutBudget::empty(), &source.token())
+    .await
+    .expect("first slot on node a");
+  let lease_a2 = auth_a
+    .acquire_conn_lease(&lookup_a, TimeoutBudget::empty(), &source.token())
+    .await
+    .expect("second slot on node a");
+
+  // `max_conn = 2` is a cluster-wide cap, so node b cannot reserve a third slot.
+  assert!(
+    auth_b
+      .acquire_conn_lease(&lookup_b, TimeoutBudget::empty(), &source.token())
+      .await
+      .is_err(),
+    "the tenant cap must be shared across node slices"
+  );
+
+  // Each node writes its own `SYS_CONN_LEASE` slice under its own `NodeId`.
+  let scope = ConnLeaseScope::Tenant {
+    tenant_id: TenantId::new(21),
+  };
+  let slice_a = auth_a.plane().lease_slice(scope).expect("node a slice");
+  assert_eq!(slice_a.node_id, worker_node_id(11, 0).expect("node a id"));
+  assert!(slice_a.granted > 0);
+  assert!(auth_b.plane().lease_slice(scope).is_none());
+
+  // Releasing every connection frees the slice immediately, so the peer can
+  // reserve the quota that node a just returned.
+  auth_a.plane().set_disconnect_grace_ms(0);
+  auth_a
+    .release_conn_lease(lease_a1)
+    .await
+    .expect("release first slot");
+  auth_a
+    .release_conn_lease(lease_a2)
+    .await
+    .expect("release second slot");
+  assert!(auth_a.plane().lease_slice(scope).is_none());
+  let lease_b = auth_b
+    .acquire_conn_lease(&lookup_b, TimeoutBudget::empty(), &source.token())
+    .await
+    .expect("peer reuses the released quota");
+  assert_eq!(lease_b.tenant_id(), TenantId::new(21));
+  auth_b
+    .release_conn_lease(lease_b)
+    .await
+    .expect("release peer slot");
 }

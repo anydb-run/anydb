@@ -8,7 +8,7 @@ use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{auth, auth_two_tenant},
+  snapshot::{auth, auth_two_tenant, server},
 };
 
 fn session() -> ValkeySession {
@@ -33,7 +33,7 @@ fn run(
 
 #[test]
 fn replication_commands_obey_the_authentication_gate() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session();
   let (out, _) = run(&server, &mut session, &["ROLE"]);
   assert_eq!(out, "*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n");
@@ -104,7 +104,7 @@ fn info_replication_reports_ascii_zero_id_before_full_resync() {
 
 #[test]
 fn role_rejects_trailing_arguments() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session();
   let (out, _) = run(&server, &mut session, &["ROLE", "extra"]);
   assert!(out.starts_with("-ERR"), "expected arity error, got {out}");

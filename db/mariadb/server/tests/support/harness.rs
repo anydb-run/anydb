@@ -66,7 +66,7 @@ pub fn tenant_store() -> MariaDbTenantStore {
 /// Builds a bare auth plane over a fresh mock tenant store.
 #[must_use]
 pub fn auth_plane() -> MariaDbAuth {
-  MariaDbAuth::with_tikv_store(8, tenant_store()).expect("auth plane")
+  MariaDbAuth::with_tikv_node(8, tenant_store(), 1, 0).expect("auth plane")
 }
 
 /// Builds an auth plane serving one account snapshot.

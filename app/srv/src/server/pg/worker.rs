@@ -249,7 +249,8 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
   }
 
   // Every other enabled engine shares this worker core's event loop.
-  match spawn_module_listener_li(&cfg, &stop).await {
+  let core_id = u32::try_from(engine.core_id.get()).unwrap_or(0);
+  match spawn_module_listener_li(&cfg, core_id, &stop).await {
     Ok(handle_li_extra) => handle_li.extend(handle_li_extra),
     Err(err) => {
       stop.trigger();

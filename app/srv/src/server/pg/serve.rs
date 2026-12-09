@@ -65,9 +65,9 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
     .await?;
   let engine = instance.engine_handle();
   let usage_rollup = instance.usage_rollup();
-  // The embedded instance seeds the default tenant, database and role for
-  // every mode; the SCRAM verifier must exist before the listener accepts
-  // logins even when the instance targets a real TiKV cluster.
+  // Only the `mock` feature installs a known default password, and only for
+  // local debugging: a production build authenticates against the verifiers
+  // already stored in `<prefix>_sys` and never seeds one here.
   #[cfg(feature = "mock")]
   seed_mock_password(&engine).await?;
   let worker_cnt = instance.worker_core_cnt().max(1);

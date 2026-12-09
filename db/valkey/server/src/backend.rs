@@ -198,28 +198,55 @@ pub struct ValkeyTikvCfg {
   pub grpc_accept_encoding: bool,
 }
 
-/// Connects one real single-core [`TiKvClient`] and resolves the Valkey keyspace.
+/// Control-plane and data-plane clients sharing one PD/TiKV transport.
+///
+/// The control plane owns `<prefix>_sys`, so tenant metadata and cluster-wide
+/// `SYS_CONN_LEASE` rows never land in the Valkey data keyspace; the data plane
+/// owns `<prefix>_valkey` and serves store commands and Lua `redis.call`.
+#[derive(Clone)]
+pub struct ValkeyTikvConn {
+  /// Client bound to the `<prefix>_sys` control plane.
+  pub sys_client: TiKvClient,
+  /// Client bound to the `<prefix>_valkey` data plane.
+  pub data_client: TiKvClient,
+  /// Resolved Valkey data keyspace identifier.
+  pub keyspace_id: KeyspaceId,
+  /// Resolved Valkey data keyspace name.
+  pub prefix: String,
+}
+
+/// Connects one real single-core transport and resolves both Valkey keyspaces.
+///
+/// A caller-provided `keyspace_id` selects one explicit keyspace for both
+/// planes; otherwise the control plane resolves `<prefix>_sys` and the data
+/// plane resolves `<prefix>_valkey`.
 ///
 /// # Errors
 ///
 /// Returns connection, keyspace resolution, or transport initialization errors.
-pub async fn connect_tikv(cfg: &ValkeyTikvCfg) -> Result<(TiKvClient, KeyspaceId, String)> {
+pub async fn connect_tikv(cfg: &ValkeyTikvCfg) -> Result<ValkeyTikvConn> {
   if cfg.pd_endpoint_li.is_empty() {
     return Err(Error::Protocol("pd_endpoint_li must not be empty"));
   }
   let pd = PdClient::connect_li(cfg.pd_endpoint_li.clone(), Default::default())
     .await
     .map_err(|_| Error::Protocol("valkey PD connection failed"))?;
-  let scope = match cfg.keyspace_id {
-    Some(id) => RootScope::Id(id),
+  let (sys_scope, data_scope) = match cfg.keyspace_id {
+    Some(id) => (RootScope::Id(id), RootScope::Id(id)),
     None => {
-      let ks_name = KeyspaceLayout::new(&cfg.keyspace)
-        .map_err(Error::Base)?
-        .engine_name(EngineKind::Valkey);
-      RootScope::named(ks_name.as_str()).map_err(Error::Base)?
+      let layout = KeyspaceLayout::new(&cfg.keyspace).map_err(Error::Base)?;
+      let sys_name = layout.sys_name();
+      let data_name = layout.engine_name(EngineKind::Valkey);
+      (
+        RootScope::named(sys_name.as_str()).map_err(Error::Base)?,
+        RootScope::named(data_name.as_str()).map_err(Error::Base)?,
+      )
     }
   };
-  let keyspace = resolve_keyspace(&pd, &scope, cfg.auto_create_keyspace)
+  let sys_keyspace = resolve_keyspace(&pd, &sys_scope, cfg.auto_create_keyspace)
+    .await
+    .map_err(|_| Error::Protocol("valkey sys keyspace resolution failed"))?;
+  let data_keyspace = resolve_keyspace(&pd, &data_scope, cfg.auto_create_keyspace)
     .await
     .map_err(|_| Error::Protocol("valkey keyspace resolution failed"))?;
   let compression = GrpcCompressionCfg {
@@ -234,9 +261,22 @@ pub async fn connect_tikv(cfg: &ValkeyTikvCfg) -> Result<(TiKvClient, KeyspaceId
   let transport = connect_transport(Rc::new(pd), compression)
     .await
     .map_err(|_| Error::Protocol("valkey TiKV transport failed"))?;
-  transport.register_keyspace(KeyspaceSlot::Engine(EngineKind::Valkey), keyspace.clone());
-  let client = transport.client_for(keyspace.clone());
-  Ok((client, keyspace.id(), keyspace.name().to_owned()))
+  transport.register_keyspace(KeyspaceSlot::Sys, sys_keyspace.clone());
+  transport.register_keyspace(
+    KeyspaceSlot::Engine(EngineKind::Valkey),
+    data_keyspace.clone(),
+  );
+  let sys_client = transport.client_for_slot_with(KeyspaceSlot::Sys, sys_keyspace);
+  let data_client = transport.client_for_slot_with(
+    KeyspaceSlot::Engine(EngineKind::Valkey),
+    data_keyspace.clone(),
+  );
+  Ok(ValkeyTikvConn {
+    sys_client,
+    data_client,
+    keyspace_id: data_keyspace.id(),
+    prefix: data_keyspace.name().to_owned(),
+  })
 }
 
 /// Physical key-value client driving [`ValkeyStore`] commands.

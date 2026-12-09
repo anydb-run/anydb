@@ -367,119 +367,119 @@ required-features = ["mariadb", "mock"]
 [[test]]
 name = "ddl_invalidation_reload_test"
 path = "tests/ddl_invalidation_reload_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "ddl_unification_test"
 path = "tests/ddl_unification_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "exec_bridge_review_test"
 path = "tests/exec_bridge_review_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "index_ddl_unification_test"
 path = "tests/index_ddl_unification_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "infra_wakeup_test"
 path = "tests/infra_wakeup_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue07e_review_test"
 path = "tests/issue07e_review_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue07f0_review_test"
 path = "tests/issue07f0_review_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue07f0_test"
 path = "tests/issue07f0_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue07f1_review_test"
 path = "tests/issue07f1_review_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue07f3d_review_test"
 path = "tests/issue07f3d_review_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue07f3e2_pl_host_test"
 path = "tests/issue07f3e2_pl_host_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue07f3e3_acl_seq_opener_test"
 path = "tests/issue07f3e3_acl_seq_opener_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue08a4b_point_fastpath"
 path = "tests/issue08a4b_point_fastpath.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue09c2a_collapse_test"
 path = "tests/issue09c2a_collapse_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue09c2b3_copy_stream_test"
 path = "tests/issue09c2b3_copy_stream_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue09c2b3_dml_host_test"
 path = "tests/issue09c2b3_dml_host_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue09c2b3_dml_partition_test"
 path = "tests/issue09c2b3_dml_partition_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue09c2b3_edge2_hnsw_test"
 path = "tests/issue09c2b3_edge2_hnsw_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue09c2b3_edge2_test"
 path = "tests/issue09c2b3_edge2_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "issue09c2b3_edge_test"
 path = "tests/issue09c2b3_edge_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "partition_host_cas_test"
 path = "tests/partition_host_cas_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "pl_host_review_test"
 path = "tests/pl_host_review_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "point_fast_autocommit_test"
 path = "tests/point_fast_autocommit_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "schema_fence_lease_test"
 path = "tests/schema_fence_lease_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "mock"]

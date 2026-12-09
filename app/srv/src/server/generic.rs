@@ -8,6 +8,8 @@
 #[cfg(not(feature = "pg"))]
 use core::cell::RefCell;
 use std::net::SocketAddr;
+#[cfg(any(feature = "valkey", all(feature = "mariadb", feature = "mock")))]
+use std::process;
 #[cfg(not(feature = "pg"))]
 use std::rc::Rc;
 
@@ -46,6 +48,15 @@ mod valkey;
 
 /// One spawned listener task and the description it serves.
 type ListenerHandle = JoinHandle<Result<()>>;
+
+/// Cluster node identifier stamped into durable quota slices.
+///
+/// An explicit `node_id` wins. Otherwise a process-wide non-zero value keeps
+/// independent compute nodes from silently sharing the default identity.
+#[cfg(any(feature = "valkey", all(feature = "mariadb", feature = "mock")))]
+pub(super) fn cluster_node_id(cfg: &DaemonCfg) -> u32 {
+  cfg.engine.node_id.unwrap_or_else(|| process::id().max(1))
+}
 
 /// Binds one placeholder listener on its protocol port.
 pub(crate) fn spawn_listener(addr: SocketAddr, stop: &Shutdown) -> Result<ListenerHandle> {
@@ -136,8 +147,11 @@ pub(crate) fn tls_acceptor(
 /// because its wire server owns that port.
 pub(crate) async fn spawn_module_listener_li(
   cfg: &DaemonCfg,
+  core_id: u32,
   stop: &Shutdown,
 ) -> Result<Vec<ListenerHandle>> {
+  #[cfg(not(any(feature = "mariadb", feature = "valkey")))]
+  let _ = core_id;
   let mut handle_li = Vec::new();
   let mut tls_slot: Option<TlsAcceptorSlot> = None;
   for desc in module_li() {
@@ -156,13 +170,15 @@ pub(crate) async fn spawn_module_listener_li(
         cfg,
         engine_cfg,
         &mut tls_slot,
+        core_id,
         stop,
       )?);
       continue;
     }
     #[cfg(feature = "valkey")]
     if desc.kind == EngineKind::Valkey {
-      handle_li.extend(valkey::spawn_listener_li(cfg, engine_cfg, &mut tls_slot, stop).await?);
+      handle_li
+        .extend(valkey::spawn_listener_li(cfg, engine_cfg, &mut tls_slot, core_id, stop).await?);
       continue;
     }
     handle_li.push(spawn_listener(engine_cfg.plain_listen, stop)?);
@@ -177,8 +193,8 @@ pub(crate) async fn spawn_module_listener_li(
 #[cfg(not(feature = "pg"))]
 /// Binds one `SO_REUSEPORT` listener per enabled engine and serves them until
 /// `stop` becomes hit.
-async fn serve_core(cfg: &DaemonCfg, stop: &Shutdown) -> Result<()> {
-  let handle_li = match spawn_module_listener_li(cfg, stop).await {
+async fn serve_core(cfg: &DaemonCfg, core_id: u32, stop: &Shutdown) -> Result<()> {
+  let handle_li = match spawn_module_listener_li(cfg, core_id, stop).await {
     Ok(handle_li) => handle_li,
     Err(err) => {
       stop.trigger();
@@ -245,12 +261,18 @@ pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
   let worker_cnt = cfg.engine.worker_core_cnt.max(1);
   let failure = Rc::new(RefCell::new(None));
   let mut handle_li = Vec::with_capacity(worker_cnt);
-  for _ in 0..worker_cnt {
+  for core_idx in 0..worker_cnt {
     let worker_cfg = cfg.clone();
     let worker_stop = stop.clone();
     let worker_failure = Rc::clone(&failure);
     handle_li.push(spawn_local(async move {
-      if let Err(err) = serve_core(&worker_cfg, &worker_stop).await {
+      if let Err(err) = serve_core(
+        &worker_cfg,
+        u32::try_from(core_idx).unwrap_or(0),
+        &worker_stop,
+      )
+      .await
+      {
         worker_stop.trigger();
         let mut slot = worker_failure.borrow_mut();
         if slot.is_none() {
@@ -372,7 +394,7 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
         drop(stat_rx);
       }
       spawn_stat_reporter(ctx.core_idx + 1, &metrics, &stat_li, stat_tx, &stop);
-      let result = serve_core(&worker_cfg, &stop).await;
+      let result = serve_core(&worker_cfg, u32::try_from(ctx.core_idx).unwrap_or(0), &stop).await;
       if result.is_err() {
         for tx in &signal_tx_li {
           let _ = tx.try_send(());

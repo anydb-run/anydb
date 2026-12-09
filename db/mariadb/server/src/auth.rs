@@ -10,8 +10,7 @@
 use core::{cell::RefCell, fmt, result::Result as CoreResult};
 
 use anydb_base::{
-  AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, NodeId, RoleId, TenantId,
-  TimeoutBudget,
+  AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, TenantId, TimeoutBudget,
 };
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
 use anydb_kv::KvBackend;
@@ -61,15 +60,29 @@ pub struct MariaDbAuth<L = MariaDbTenantStore, S = MariaDbTenantStore> {
 }
 
 impl MariaDbAuth<MariaDbTenantStore, MariaDbTenantStore> {
-  /// Creates a plane over one shared TiKV-backed tenant store.
+  /// Creates a plane over one shared TiKV-backed tenant store with a per-worker identity.
+  ///
+  /// `cluster_node_id` is assigned once per compute node and `core_id` must be
+  /// unique within the process, so two worker cores never share one
+  /// `SYS_CONN_LEASE` slice key.
   ///
   /// # Errors
   ///
   /// Returns the tenant cache or worker identity construction failure.
-  pub fn with_tikv_store(cap: usize, store: MariaDbTenantStore) -> Result<Self> {
-    let node_id = NodeId::new(1).ok_or(BaseError::Protocol("invalid worker id"))?;
-    let plane =
-      TenantPlane::with_store(cap, store.clone(), store, node_id, LeaseOwnerId::generate())?;
+  pub fn with_tikv_node(
+    cap: usize,
+    store: MariaDbTenantStore,
+    cluster_node_id: u32,
+    core_id: u32,
+  ) -> Result<Self> {
+    let plane = TenantPlane::with_node(
+      cap,
+      store.clone(),
+      store,
+      cluster_node_id.max(1),
+      core_id,
+      LeaseOwnerId::generate(),
+    )?;
     Ok(Self::new(plane))
   }
 }
