@@ -477,16 +477,21 @@ impl EmbedSqlSession {
     if arg_text_li.is_empty() {
       return Ok(Vec::new());
     }
-    if arg_text_li
-      .iter()
-      .all(|arg| looks_literal(arg) || param_slot_index(arg).is_some())
-      && let Some(resolved_li) = simple_arg_li(&arg_text_li, param_li)
-    {
-      return Ok(resolved_li);
+    let mut out = vec![OwnedDatum::Null; arg_text_li.len()];
+    let mut expr_li: Vec<(usize, &str)> = Vec::new();
+    for (idx, arg) in arg_text_li.iter().enumerate() {
+      if let Some(val) = simple_arg_datum(arg, param_li) {
+        out[idx] = val;
+      } else {
+        expr_li.push((idx, *arg));
+      }
+    }
+    if expr_li.is_empty() {
+      return Ok(out);
     }
     let mut sql = String::from("SELECT ");
-    for (idx, arg) in arg_text_li.iter().enumerate() {
-      if idx != 0 {
+    for (pos, (_, arg)) in expr_li.iter().enumerate() {
+      if pos != 0 {
         sql.push_str(", ");
       }
       sql.push_str(arg);
@@ -506,7 +511,11 @@ impl EmbedSqlSession {
       self.reset_output();
       return Err(err);
     }
-    Ok(self.take_eval_output())
+    let eval_li = self.take_eval_output();
+    for ((idx, _), val) in expr_li.into_iter().zip(eval_li) {
+      out[idx] = val;
+    }
+    Ok(out)
   }
 
   /// Converts the first row left by [`Self::eval_routine_arg_li`] into datums.

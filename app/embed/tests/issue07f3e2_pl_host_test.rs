@@ -749,38 +749,22 @@ fn extended_query_sql_routine_params_binary_and_table_srf() -> TestResult {
     assert_eq!(rows, vec![vec![None]]);
 
     // 5. Modifying-CTE EXISTS scalar `LANGUAGE sql` must evaluate `false`, never `NULL`.
-    exec_all(
-      &mut f.admin,
-      r#"
+    exec_all(&mut f.admin, r#"
       CREATE FUNCTION public.del_item(p_id int8) RETURNS bool LANGUAGE sql AS $$
         WITH r AS (DELETE FROM public.ext_item WHERE id = $1 RETURNING 1)
         SELECT EXISTS(SELECT 1 FROM r);
       $$;
-      "#,
-    )
-    .await?;
-    let (oid_li, rows) = ext_rowset(
-      &mut f.admin,
-      "SELECT public.del_item($1)",
-      &[Oid::new(20)],
-      &[1],
-      &[Some(999_i64.to_be_bytes().to_vec())],
-      &[1],
-    )
-    .await?;
-    assert_eq!(oid_li, vec![16]);
-    assert_eq!(rows, vec![vec![Some(vec![0])]]);
-    let (oid_li, rows) = ext_rowset(
-      &mut f.admin,
-      "SELECT public.del_item($1)",
-      &[Oid::new(20)],
-      &[1],
-      &[Some(11_i64.to_be_bytes().to_vec())],
-      &[1],
-    )
-    .await?;
-    assert_eq!(oid_li, vec![16]);
-    assert_eq!(rows, vec![vec![Some(vec![1])]]);
+      CREATE FUNCTION public.mixed_log(p_id u64, p_zero u64, p_tag text, p_ip inet, p_val bytea) RETURNS int8 LANGUAGE sql AS $$
+        INSERT INTO public.ext_item (id, tag) VALUES ((p_id + p_zero)::int8, p_tag || ':' || p_ip::text || ':' || octet_length(p_val)::text) RETURNING id;
+      $$;
+    "#).await?;
+    let (oid_li, rows) = ext_rowset(&mut f.admin, "SELECT public.del_item($1)", &[Oid::new(20)], &[1], &[Some(999_i64.to_be_bytes().to_vec())], &[1]).await?;
+    assert_eq!((oid_li, rows), (vec![16], vec![vec![Some(vec![0])]]));
+    let (oid_li, rows) = ext_rowset(&mut f.admin, "SELECT public.del_item($1)", &[Oid::new(20)], &[1], &[Some(11_i64.to_be_bytes().to_vec())], &[1]).await?;
+    assert_eq!((oid_li, rows), (vec![16], vec![vec![Some(vec![1])]]));
+    // 6. Mixed bare `$1` + typed casts (`::u64`, `::inet`, `::bytea`) must preserve `$1`'s type.
+    let (oid_li, rows) = ext_rowset(&mut f.admin, "SELECT public.mixed_log($1, 0::u64, 'smoke', '203.0.113.1'::inet, 'ok'::bytea)", &[Oid::new(20)], &[1], &[Some(77_i64.to_be_bytes().to_vec())], &[1]).await?;
+    assert_eq!((oid_li, rows), (vec![20], vec![vec![Some(77_i64.to_be_bytes().to_vec())]]));
     Ok::<(), String>(())
   })?;
   Ok(())

@@ -240,7 +240,18 @@ fn score_arg_type_match(
   let is_int = |t: SqlType| {
     matches!(
       t,
-      SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Oid | SqlType::Xid
+      SqlType::Int1
+        | SqlType::Int2
+        | SqlType::Int4
+        | SqlType::Int8
+        | SqlType::Int128
+        | SqlType::Uint1
+        | SqlType::Uint2
+        | SqlType::Uint4
+        | SqlType::Uint8
+        | SqlType::Uint128
+        | SqlType::Oid
+        | SqlType::Xid
     )
   };
   let is_float = |t: SqlType| matches!(t, SqlType::Float4 | SqlType::Float8 | SqlType::Numeric);
@@ -275,6 +286,8 @@ fn score_arg_type_match(
         | SqlType::TimestampTz
         | SqlType::Interval
         | SqlType::Bytea
+        | SqlType::Inet
+        | SqlType::Cidr
     )
   {
     return Some(2);

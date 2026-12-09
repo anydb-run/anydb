@@ -32,16 +32,6 @@ pub(super) fn routine_arg_text_li(text: &str) -> Vec<&str> {
     .collect()
 }
 
-/// Whether an argument expression is a literal the parser can fold directly.
-pub(super) fn looks_literal(arg: &str) -> bool {
-  let text = arg.trim();
-  text.eq_ignore_ascii_case("null")
-    || text.eq_ignore_ascii_case("true")
-    || text.eq_ignore_ascii_case("false")
-    || quoted_literal_text(text).is_some()
-    || is_numeric_literal(text)
-}
-
 /// Whether `text` is a numeric literal rather than a bare identifier.
 ///
 /// `f64::from_str` accepts `nan`, `inf` and `infinity`, but PostgreSQL treats
@@ -102,21 +92,13 @@ pub(super) fn param_slot_index(arg: &str) -> Option<usize> {
   digits.parse::<usize>().ok()?.checked_sub(1)
 }
 
-/// Materializes literal and positional `$N` argument expressions without SQL planning.
-pub(super) fn simple_arg_li(
-  arg_text_li: &[&str],
-  param_li: &[OwnedDatum],
-) -> Option<Vec<OwnedDatum>> {
-  arg_text_li
-    .iter()
-    .map(|arg| {
-      if let Some(idx) = param_slot_index(arg) {
-        param_li.get(idx).cloned()
-      } else {
-        literal_text_datum(arg)
-      }
-    })
-    .collect()
+/// Materializes a bare `$N` positional parameter or textual literal without SQL planning.
+pub(super) fn simple_arg_datum(arg: &str, param_li: &[OwnedDatum]) -> Option<OwnedDatum> {
+  if let Some(idx) = param_slot_index(arg) {
+    param_li.get(idx).cloned()
+  } else {
+    literal_text_datum(arg)
+  }
 }
 
 /// Evaluates one textual literal; anything else yields `None`.
