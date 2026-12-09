@@ -203,8 +203,9 @@ impl EngineCtx {
           schema_id.get(),
         ));
         // Evicting the database is a superset of one schema and still stays
-        // inside the named scope.
-        self.evict_db_scope(tenant_id, db_id);
+        // inside the named scope; keep live AutoId windows unless reload
+        // observes a changed or removed sequence spec.
+        self.evict_db_metadata(tenant_id, db_id);
         self.advance_db_epoch(tenant_id, db_id, 0)
       }
       InvalidationKey::Tenant { tenant_id } => {

@@ -203,30 +203,40 @@ impl EngineCtx {
     db_id: DatabaseId,
     loaded: &LoadedDb,
   ) -> bool {
-    let dir = self.dir.borrow();
-    let prev_li: Vec<SequenceSpecSig> = dir
-      .sequence_li(tenant_id, db_id)
-      .map(SequenceSpecSig::from_entry)
-      .collect();
-    drop(dir);
-    if prev_li.len() != loaded.sequence_li.len() {
-      return true;
+    let prev_li = self.dir.borrow().persisted_seq_sig_li(tenant_id, db_id);
+    if prev_li.is_empty() {
+      return false;
     }
-    let mut next_li: Vec<SequenceSpecSig> = loaded
+    let next_li: Vec<SequenceSpecSig> = loaded
       .sequence_li
       .iter()
       .map(SequenceSpecSig::from_entry)
       .collect();
-    next_li.sort_by_key(|sig| (sig.pg_oid, sig.current_val));
-    let mut prev_sorted = prev_li;
-    prev_sorted.sort_by_key(|sig| (sig.pg_oid, sig.current_val));
-    prev_sorted != next_li
+    prev_li.iter().any(|prev| !next_li.contains(prev))
+  }
+
+  /// Evicts schema/object metadata of one database without dropping live AutoId
+  /// windows (used for `InvalidationKey::Schema` where sequence spec diffs are
+  /// checked on reload).
+  pub(crate) fn evict_db_metadata(&self, tenant_id: TenantId, db_id: DatabaseId) {
+    self.evict_db_inner(tenant_id, db_id, false);
   }
 
   /// Evicts one database from every per-core cache and marks it cold.
   pub(crate) fn evict_db_scope(&self, tenant_id: TenantId, db_id: DatabaseId) {
+    self.evict_db_inner(tenant_id, db_id, true);
+  }
+
+  fn evict_db_inner(&self, tenant_id: TenantId, db_id: DatabaseId, drop_autoid: bool) {
     let table_id_li = self.dir.borrow().table_id_li(tenant_id, db_id);
-    self.dir.borrow_mut().evict_db(tenant_id, db_id);
+    {
+      let mut dir = self.dir.borrow_mut();
+      if drop_autoid {
+        dir.evict_db(tenant_id, db_id);
+      } else {
+        dir.evict_db_metadata(tenant_id, db_id);
+      }
+    }
     {
       let mut store = self.table_store.borrow_mut();
       for table_id in &table_id_li {
@@ -246,8 +256,10 @@ impl EngineCtx {
         .plugin_host
         .restore_db_ext_li(tenant_id, db_id, &[], &[], &mut reg);
     }
-    self.auto_id.0.invalidate_db(tenant_id.get(), db_id.get());
-    let _ = self.sys_id.invalidate_db(tenant_id.get(), db_id.get());
+    if drop_autoid {
+      self.auto_id.0.invalidate_db(tenant_id.get(), db_id.get());
+      let _ = self.sys_id.invalidate_db(tenant_id.get(), db_id.get());
+    }
     let mut state = self.db_state.borrow_mut();
     let entry = state.entry((tenant_id, db_id)).or_default();
     entry.loaded = false;

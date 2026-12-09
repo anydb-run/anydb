@@ -8,7 +8,7 @@ impl TenantCatalog {
   /// Rows of sibling databases are never touched, so a scoped reload of
   /// `(tenant_id, db_id)` leaves every other resident database byte-identical.
   pub(crate) fn apply_db_loaded(&mut self, tenant_id: TenantId, db_id: DatabaseId, img: &LoadedDb) {
-    self.remove_db_rows(tenant_id, db_id);
+    self.remove_db_rows(tenant_id, db_id, true);
     self.insert_database_meta(tenant_id, img.db.clone());
     for schema in &img.schema_li {
       self.insert_schema(tenant_id, schema.clone());
@@ -34,7 +34,12 @@ impl TenantCatalog {
   }
 
   /// Drops every object row of one database, keeping its name and descriptor.
-  fn remove_db_rows(&mut self, tenant_id: TenantId, db_id: DatabaseId) {
+  fn remove_db_rows(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    drop_persisted_seq: bool,
+  ) {
     self
       .schema_map
       .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
@@ -53,9 +58,11 @@ impl TenantCatalog {
     self
       .sequence_map
       .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
-    self
-      .persisted_seq_map
-      .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
+    if drop_persisted_seq {
+      self
+        .persisted_seq_map
+        .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
+    }
     self
       .enum_map
       .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
@@ -67,9 +74,28 @@ impl TenantCatalog {
       .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
   }
 
+  /// Drops loaded schema objects of one database while preserving its
+  /// descriptor and persisted sequence specs for the next reload check.
+  pub(crate) fn evict_db_metadata(&mut self, tenant_id: TenantId, db_id: DatabaseId) {
+    self.remove_db_rows(tenant_id, db_id, false);
+  }
+
+  /// Persisted sequence spec snapshots recorded when `db_id` was last loaded.
+  pub(crate) fn persisted_seq_sig_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> Vec<SequenceSpecSig> {
+    self
+      .persisted_seq_map
+      .iter()
+      .filter_map(|((tenant, db, ..), sig)| (*tenant == tenant_id && *db == db_id).then_some(*sig))
+      .collect()
+  }
+
   /// Evicts one database and every object row it owns.
   pub(crate) fn evict_db(&mut self, tenant_id: TenantId, db_id: DatabaseId) {
-    self.remove_db_rows(tenant_id, db_id);
+    self.remove_db_rows(tenant_id, db_id, true);
     self.db_meta.remove(&(tenant_id, db_id));
     if let Some(name) = self.db_name.remove(&(tenant_id, db_id)) {
       self.db_by_name.remove(&(tenant_id, name));
