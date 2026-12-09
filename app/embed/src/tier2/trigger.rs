@@ -108,7 +108,8 @@ impl Tier2State {
       return Ok(0);
     }
     let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
-    let _eval_guard = SequenceEvalGuard::new(Rc::clone(&engine.sequence));
+    let seq = Rc::clone(&host.sequence);
+    let _eval_guard = SequenceEvalGuard::new(Rc::clone(&seq));
     let outcome = loop {
       let notice_cnt = host.notice_li.len();
       host.push_live_sp().await.map_err(|err| err.to_string())?;
@@ -144,10 +145,10 @@ impl Tier2State {
           if !matches!(err, Tier2Error::SequenceRefill) {
             break Err(err);
           }
-          if let Err(refill) = engine.refill_sequence_pending(budget).await {
+          if let Err(refill) = engine.refill_sequence_pending_for(&seq, budget).await {
             break Err(Tier2Error::message(refill.to_string()));
           }
-          engine.sequence.borrow_mut().reset_eval_cursor();
+          seq.borrow_mut().reset_eval_cursor();
         }
       }
     };
@@ -176,7 +177,8 @@ impl Tier2State {
       .unwrap_or_default();
     let has_trigger = !trigger_li.is_empty();
     let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
-    let _eval_guard = SequenceEvalGuard::new(Rc::clone(&engine.sequence));
+    let seq = Rc::clone(&host.sequence);
+    let _eval_guard = SequenceEvalGuard::new(Rc::clone(&seq));
     let outcome = loop {
       let notice_cnt = host.notice_li.len();
       host.push_live_sp().await.map_err(|err| err.to_string())?;
@@ -227,10 +229,10 @@ impl Tier2State {
           if !matches!(err, Tier2Error::SequenceRefill) {
             break Err(err);
           }
-          if let Err(refill) = engine.refill_sequence_pending(budget).await {
+          if let Err(refill) = engine.refill_sequence_pending_for(&seq, budget).await {
             break Err(Tier2Error::message(refill.to_string()));
           }
-          engine.sequence.borrow_mut().reset_eval_cursor();
+          seq.borrow_mut().reset_eval_cursor();
         }
       }
     };
@@ -263,7 +265,8 @@ impl Tier2State {
       return Ok(());
     }
     let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
-    let _eval_guard = SequenceEvalGuard::new(Rc::clone(&engine.sequence));
+    let seq = Rc::clone(&host.sequence);
+    let _eval_guard = SequenceEvalGuard::new(Rc::clone(&seq));
     let outcome = loop {
       let notice_cnt = host.notice_li.len();
       host.push_live_sp().await.map_err(|err| err.to_string())?;
@@ -309,10 +312,10 @@ impl Tier2State {
           if !matches!(err, Tier2Error::SequenceRefill) {
             break Err(err);
           }
-          if let Err(refill) = engine.refill_sequence_pending(budget).await {
+          if let Err(refill) = engine.refill_sequence_pending_for(&seq, budget).await {
             break Err(Tier2Error::message(refill.to_string()));
           }
-          engine.sequence.borrow_mut().reset_eval_cursor();
+          seq.borrow_mut().reset_eval_cursor();
         }
       }
     };

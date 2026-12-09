@@ -59,6 +59,8 @@ pub(crate) struct SequenceRuntime {
   catalog: Rc<Catalog<KvBackend>>,
   dir: Rc<RefCell<TenantCatalog>>,
   sequence: Rc<RefCell<SequenceState>>,
+  /// Core-level sequence telemetry mirror updated alongside per-session state.
+  core_sequence: Option<Rc<RefCell<SequenceState>>>,
 }
 
 impl SequenceRuntime {
@@ -74,7 +76,14 @@ impl SequenceRuntime {
       catalog,
       dir,
       sequence,
+      core_sequence: None,
     }
+  }
+
+  /// Attaches the core-wide sequence map to mirror `last_val` telemetry on allocation/setval.
+  pub(crate) fn with_core_sequence(mut self, core_sequence: Rc<RefCell<SequenceState>>) -> Self {
+    self.core_sequence = Some(core_sequence);
+    self
   }
 
   /// Resolves the distributed key of one sequence.
@@ -245,6 +254,11 @@ impl SequenceRuntime {
       .sequence
       .borrow_mut()
       .setval_local(tenant_id, db_id, schema_id, name, value);
+    if let Some(core) = &self.core_sequence {
+      core
+        .borrow_mut()
+        .setval_local(tenant_id, db_id, schema_id, name, value);
+    }
     Ok(value)
   }
 
@@ -297,6 +311,15 @@ impl SequenceRuntime {
       .await
       .map_err(|err| Error::Session(err.to_string()))?;
     self.sequence.borrow_mut().push_setval_done(req.clone());
+    if let Some(core) = &self.core_sequence {
+      core.borrow_mut().setval_local(
+        req.tenant_id,
+        req.db_id,
+        req.schema_id,
+        &req.name,
+        req.value,
+      );
+    }
     Ok(())
   }
 

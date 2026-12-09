@@ -20,4 +20,4 @@ pub(crate) use eval::{EmbedRowEval, RowEvalHost};
 pub(crate) use host::{EmbedRoutineHost, HostReq};
 pub(crate) use spi::SpiCache;
 pub(crate) use sql_udf::{SqlUdfEval, SqlUdfReq, build_udf_def};
-pub(crate) use util::{ColumnDesc, SqlOutcome, static_sqlstate};
+pub(crate) use util::{SqlOutcome, static_sqlstate};

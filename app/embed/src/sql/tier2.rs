@@ -365,7 +365,7 @@ impl EmbedSqlSession {
       .build_routine_host(txn_rc, routine_auth, routine_bypass, budget, abort)
       .await?;
     let cfg = CallCfg::top_level_call(explicit);
-    let eval_guard = SequenceEvalGuard::new(Rc::clone(&self.engine.sequence));
+    let eval_guard = SequenceEvalGuard::new(Rc::clone(&self.sequence));
     let scalar = loop {
       let res = match &resolved_routine {
         Some((_, compiled)) => self
@@ -384,10 +384,14 @@ impl EmbedSqlSession {
       match res {
         Ok(scalar) => break scalar,
         Err(Tier2Error::SequenceRefill) => {
-          if let Err(err) = self.engine.refill_sequence_pending(budget).await {
+          if let Err(err) = self
+            .engine
+            .refill_sequence_pending_for(&self.sequence, budget)
+            .await
+          {
             return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()));
           }
-          self.engine.sequence.borrow_mut().reset_eval_cursor();
+          self.sequence.borrow_mut().reset_eval_cursor();
         }
         Err(err) => return Err(Box::new(err.to_diag())),
       }
@@ -565,6 +569,7 @@ impl EmbedSqlSession {
       catalog,
       txn: txn_rc,
       gin_pending: Rc::clone(&self.gin_pending),
+      sequence: Rc::clone(&self.sequence),
       guc: self.guc.clone(),
       guc_update_li: Rc::new(RefCell::new(Vec::new())),
       effect: Rc::new(RefCell::new(EvalEffect::default())),

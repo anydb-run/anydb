@@ -111,12 +111,22 @@ impl EngineCtx {
 
   /// Builds the shared sequence allocation handles of this core.
   fn sequence_runtime(&self) -> SequenceRuntime {
-    SequenceRuntime::new(
+    self.sequence_runtime_for(Rc::clone(&self.sequence))
+  }
+
+  /// Builds sequence allocation handles targeting a caller-provided sequence state.
+  fn sequence_runtime_for(&self, sequence: Rc<RefCell<SequenceState>>) -> SequenceRuntime {
+    let runtime = SequenceRuntime::new(
       Rc::clone(&self.auto_id),
       Rc::clone(&self.catalog),
       Rc::clone(&self.dir),
-      Rc::clone(&self.sequence),
-    )
+      Rc::clone(&sequence),
+    );
+    if Rc::ptr_eq(&sequence, &self.sequence) {
+      runtime
+    } else {
+      runtime.with_core_sequence(Rc::clone(&self.sequence))
+    }
   }
 
   /// Resolves the distributed key of one sequence.
@@ -133,18 +143,28 @@ impl EngineCtx {
       .auto_key(tenant_id, db_id, schema_id, name, pg_oid)
   }
 
-  /// Reserves the next value of one sequence from the distributed allocator.
-  pub(crate) async fn alloc_sequence_nextval(
+  /// Reserves the next value of one sequence into a session-scoped sequence state.
+  pub(crate) async fn alloc_sequence_nextval_for(
     &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    schema_id: SchemaId,
-    name: &str,
+    sequence: &Rc<RefCell<SequenceState>>,
+    key: (TenantId, DatabaseId, SchemaId, &str),
     budget: TimeoutBudget,
   ) -> Result<i64> {
     self
-      .sequence_runtime()
-      .alloc_nextval(tenant_id, db_id, schema_id, name, budget)
+      .sequence_runtime_for(Rc::clone(sequence))
+      .alloc_nextval(key.0, key.1, key.2, key.3, budget)
+      .await
+  }
+
+  /// Reserves every sequence value requested by a failed synchronous `nextval` on `sequence`.
+  pub(crate) async fn refill_sequence_pending_for(
+    &self,
+    sequence: &Rc<RefCell<SequenceState>>,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self
+      .sequence_runtime_for(Rc::clone(sequence))
+      .refill_pending(budget)
       .await
   }
 
@@ -244,8 +264,12 @@ impl EngineCtx {
   }
 
   /// Builds the callback a system-function host uses to reserve sequence values.
-  pub(crate) fn sequence_refill_hook(&self, budget: TimeoutBudget) -> SequenceRefillHook {
-    let runtime = self.sequence_runtime();
+  pub(crate) fn sequence_refill_hook_for(
+    &self,
+    sequence: &Rc<RefCell<SequenceState>>,
+    budget: TimeoutBudget,
+  ) -> SequenceRefillHook {
+    let runtime = self.sequence_runtime_for(Rc::clone(sequence));
     SequenceRefillHook::new(Rc::new(move || {
       let runtime = runtime.clone();
       Box::pin(async move {

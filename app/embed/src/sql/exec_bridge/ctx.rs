@@ -2,7 +2,7 @@
 
 use core::cell::{Cell, OnceCell};
 
-use anydb_sysview::GucWrite;
+use anydb_sysview::{GucWrite, SequenceState};
 
 use super::{
   prelude::*,
@@ -49,6 +49,8 @@ pub(crate) struct BridgeCtx<'a> {
   pub stmt_now_micro: i64,
   /// GIN mutations staged by the current transaction.
   pub gin_pending: Rc<RefCell<GinPending>>,
+  /// Per-session sequence state for `nextval`, `setval`, and `currval`.
+  pub sequence: Rc<RefCell<SequenceState>>,
   /// Whether the GIN index is consistent with this statement's snapshot.
   pub gin_pushdown_ok: bool,
   pub catalog: Option<Rc<EmbedCatalog>>,

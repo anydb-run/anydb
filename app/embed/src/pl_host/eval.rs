@@ -1,5 +1,6 @@
 //! Row-expression evaluation and typed host operations.
 
+use core::cell::RefCell;
 use std::rc::Rc;
 
 use anydb_base::{OwnedDatum, SqlArray, SqlType, TimeoutBudget};
@@ -11,6 +12,7 @@ use anydb_plan::{BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext};
 use anydb_plpgsql::{Error as PlError, Result as PlResult};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::HostOp;
+use anydb_sysview::SequenceState;
 use anydb_trigger::RowImage;
 use hipstr::LocalHipStr;
 use ihash::HashMap;
@@ -32,6 +34,7 @@ pub(crate) struct RowEvalHost {
   pub(crate) engine: Rc<EngineCtx>,
   pub(crate) auth: SessionIdentity,
   pub(crate) catalog: Rc<EmbedCatalog>,
+  pub(crate) sequence: Rc<RefCell<SequenceState>>,
   pub(crate) guc: HashMap<String, String>,
   pub(crate) listening_channel_li: Vec<String>,
   pub(crate) backend_pid: i32,
@@ -72,6 +75,7 @@ impl EmbedRowEval {
       engine: Rc::clone(&req.engine),
       auth: &req.auth,
       catalog: Rc::clone(&req.catalog),
+      sequence: &req.sequence,
       guc: &req.guc,
       listening_channel_li: &req.listening_channel_li,
       backend_pid: req.backend_pid,
@@ -82,6 +86,7 @@ impl EmbedRowEval {
       engine: req.engine.as_ref(),
       auth: &req.auth,
       catalog: req.catalog.as_ref(),
+      sequence: &req.sequence,
       guc: &req.guc,
       backend_pid: req.backend_pid,
       budget: req.budget,

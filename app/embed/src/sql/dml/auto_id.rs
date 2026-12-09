@@ -36,6 +36,13 @@ pub(super) async fn alloc_auto_id(
       )
       .is_some()
     {
+      bridge.sequence.borrow_mut().setval_local(
+        bridge.auth.tenant_id,
+        bridge.auth.db_id,
+        table.schema_id,
+        &seq_name,
+        value,
+      );
       bridge.engine.sequence.borrow_mut().setval_local(
         bridge.auth.tenant_id,
         bridge.auth.db_id,

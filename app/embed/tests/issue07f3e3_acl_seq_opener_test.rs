@@ -5,6 +5,7 @@
 //! - Cleanup of `SYS_META_EXT` `acl:t:*` entries on `DROP TABLE` and multi-target `GRANT` `search_path` resolution
 //! - Synchronous local `pg_cancel_backend` skipping unnecessary `SYS_CANCEL_SIGNAL` KV writes
 
+use core::time::Duration;
 use std::{rc::Rc, str::from_utf8};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation};
@@ -14,7 +15,7 @@ use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_sysview::SetvalRequest;
-use hio::MockRuntime;
+use hio::{MockRuntime, join, time::sleep};
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), String>;
@@ -663,6 +664,50 @@ fn sequence_refill_survives_concurrent_dir_eviction() -> TestResult {
         .as_deref(),
       Some("10")
     );
+    Ok::<(), String>(())
+  })
+}
+
+#[test]
+fn concurrent_advisory_waiter_never_replays_sibling_session_sequence_values() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(async {
+    let f = build("seq_conc_t").await?;
+    let mut holder = f.admin;
+    holder.set_backend_pid(101);
+    let admin_id = login(&f.auth, "seq_conc_t", "admin", "main_db").await?;
+    let mut waiter = EmbedSqlSession::new(Rc::clone(&f.engine), admin_id.clone());
+    waiter.set_backend_pid(102);
+    let mut writer = EmbedSqlSession::new(Rc::clone(&f.engine), admin_id);
+    writer.set_backend_pid(103);
+
+    exec_all(
+      &mut holder,
+      "CREATE TABLE tag_item (id SERIAL PRIMARY KEY, tag TEXT NOT NULL);\
+       CREATE FUNCTION ins_tag(t TEXT) RETURNS INT LANGUAGE sql AS $$\
+         SELECT pg_advisory_xact_lock(777);\
+         INSERT INTO tag_item(tag) VALUES ($1) RETURNING id;\
+       $$;",
+    )
+    .await?;
+
+    exec_all(&mut holder, "SELECT pg_advisory_lock(4242)").await?;
+
+    let wait_fut =
+      async { cell_str(&mut waiter, "SELECT 1::bigint FROM pg_advisory_lock(4242)").await };
+    let write_and_unlock_fut = async {
+      sleep(Duration::from_millis(20)).await;
+      let first = cell_str(&mut writer, "SELECT ins_tag('a')").await?;
+      let second = cell_str(&mut writer, "SELECT ins_tag('b')").await?;
+      assert_eq!(first.as_deref(), Some("1"));
+      assert_eq!(second.as_deref(), Some("2"));
+      let unlocked = cell_str(&mut holder, "SELECT pg_advisory_unlock(4242)").await?;
+      assert_eq!(unlocked.as_deref(), Some("t"));
+      Ok::<(), String>(())
+    };
+    let (wait_res, write_res) = join(wait_fut, write_and_unlock_fut).await;
+    write_res?;
+    assert_eq!(wait_res?.as_deref(), Some("1"));
     Ok::<(), String>(())
   })
 }

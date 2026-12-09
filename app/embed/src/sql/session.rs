@@ -142,6 +142,7 @@ impl EmbedSqlSession {
       cancel,
       notify_buf: NotifyBuffer::new(),
       gin_pending: Rc::new(RefCell::new(GinPending::default())),
+      sequence: Rc::new(RefCell::new(SequenceState::new())),
       local_guc_undo_li: Vec::new(),
       guc_savepoint_li: Vec::new(),
       plugin_txn: None,

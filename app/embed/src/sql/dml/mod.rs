@@ -51,7 +51,7 @@ use anydb_plan::{
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{SqlTxn, TableStore};
-use anydb_sysview::PgSysViewProvider;
+use anydb_sysview::{PgSysViewProvider, SequenceState};
 use anydb_trigger::{Action, Event, RowImage, Timing, TransitionCapture};
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashSet, HashSetExt};

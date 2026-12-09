@@ -123,16 +123,14 @@ async fn prefetch_default_nextval_li(bridge: &BridgeCtx<'_>, expr: &str) -> PgRe
       continue;
     };
     let value = engine
-      .alloc_sequence_nextval(
-        auth.tenant_id,
-        auth.db_id,
-        schema_id,
-        &seq_name,
+      .alloc_sequence_nextval_for(
+        &bridge.sequence,
+        (auth.tenant_id, auth.db_id, schema_id, &seq_name),
         bridge.budget,
       )
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    engine.sequence.borrow_mut().push_allocated(
+    bridge.sequence.borrow_mut().push_allocated(
       auth.tenant_id,
       auth.db_id,
       schema_id,

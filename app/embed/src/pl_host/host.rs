@@ -13,20 +13,22 @@ use anydb_engine_spi::SessionIdentity;
 use anydb_exec::DataRow;
 use anydb_expr::EvalEffect;
 use anydb_pg_binder::bind_sql;
-use anydb_pg_err::OidMap;
 use anydb_pg_proto::PgResult;
 use anydb_plan::{BindContext, PlanIr, RoleContext, StmtKind, TableSnapshot};
 use anydb_plpgsql::{Error as PlError, NoticeLevel, Result as PlResult};
 use anydb_sql_dialect::PgDialect;
-use anydb_sql_vm::{Diagnostic, Error, HostOp, Result as VmResult, RoutineHostSpi};
+use anydb_sql_vm::{Diagnostic, HostOp, Result as VmResult, RoutineHostSpi};
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg};
-use anydb_sysview::GucWrite;
+use anydb_sysview::{GucWrite, SequenceState};
 use hio::sync::Mutex;
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
-use super::{ColumnDesc, EmbedCursor, EmbedRowEval, RowEvalHost, SqlOutcome};
+use super::{
+  EmbedCursor, EmbedRowEval, RowEvalHost, SqlOutcome,
+  util::{bind_context, column_desc, is_pl_utility_ddl, pl_diag, vm_error},
+};
 use crate::{
   engine::{DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx},
   sql::{
@@ -36,7 +38,6 @@ use crate::{
       BridgeCtx, StreamInit, TransitionTableMap, execute_query_plan_rc, prepare_query_stream_rc,
       store_diag,
     },
-    util::effective_search_path,
   },
   tier2::GinPending,
 };
@@ -50,6 +51,7 @@ pub(crate) struct HostReq {
   pub(crate) catalog: Rc<EmbedCatalog>,
   pub(crate) txn: Rc<Mutex<SqlTxn>>,
   pub(crate) gin_pending: Rc<RefCell<GinPending>>,
+  pub(crate) sequence: Rc<RefCell<SequenceState>>,
   pub(crate) guc: HashMap<String, String>,
   pub(crate) guc_update_li: Rc<RefCell<Vec<GucWrite>>>,
   pub(crate) effect: Rc<RefCell<EvalEffect>>,
@@ -75,6 +77,7 @@ impl HostReq {
       catalog: ctx.catalog.clone()?,
       txn: Rc::clone(&ctx.txn),
       gin_pending: Rc::clone(&ctx.gin_pending),
+      sequence: Rc::clone(&ctx.sequence),
       guc: ctx.guc.clone(),
       guc_update_li: Rc::clone(&ctx.guc_update_li),
       effect: Rc::clone(&ctx.effect),
@@ -115,6 +118,7 @@ pub(crate) struct EmbedRoutineHost {
   pub(crate) role_ctx: RoleContext,
   pub(crate) txn: Rc<Mutex<SqlTxn>>,
   pub(crate) gin_pending: Rc<RefCell<GinPending>>,
+  pub(crate) sequence: Rc<RefCell<SequenceState>>,
   pub(crate) guc: HashMap<String, String>,
   pub(crate) guc_update_li: Rc<RefCell<Vec<GucWrite>>>,
   pub(crate) effect: Rc<RefCell<EvalEffect>>,
@@ -158,6 +162,7 @@ impl EmbedRoutineHost {
       engine: Rc::clone(&req.engine),
       auth: req.auth.clone(),
       catalog: Rc::clone(&req.catalog),
+      sequence: Rc::clone(&req.sequence),
       guc: req.guc.clone(),
       listening_channel_li: req.listening_channel_li.clone(),
       backend_pid: req.backend_pid,
@@ -175,6 +180,7 @@ impl EmbedRoutineHost {
       role_ctx,
       txn: req.txn,
       gin_pending: req.gin_pending,
+      sequence: req.sequence,
       guc: req.guc,
       guc_update_li: req.guc_update_li,
       effect: req.effect,
@@ -216,6 +222,7 @@ impl EmbedRoutineHost {
       txn_start_ts: self.txn_start_ts,
       stmt_now_micro: self.stmt_now_micro,
       gin_pending: Rc::clone(&self.gin_pending),
+      sequence: Rc::clone(&self.sequence),
       gin_pushdown_ok: false,
       catalog: Some(Rc::clone(&self.catalog)),
       transition_table_map: self.transition_table_map.clone(),
@@ -622,10 +629,10 @@ impl EmbedRoutineHost {
   pub(crate) async fn refill_sequence_pending(&self) -> PlResult<()> {
     self
       .engine
-      .refill_sequence_pending(self.budget)
+      .refill_sequence_pending_for(&self.sequence, self.budget)
       .await
       .map_err(|err| PlError::raise("XX000", err.to_string()))?;
-    self.engine.sequence.borrow_mut().reset_eval_cursor();
+    self.sequence.borrow_mut().reset_eval_cursor();
     Ok(())
   }
 }
@@ -736,63 +743,4 @@ impl RoutineHostSpi for EmbedRoutineHost {
     }
     Ok(())
   }
-}
-
-fn bind_context(auth: &SessionIdentity, guc: &HashMap<String, String>) -> BindContext<PgDialect> {
-  let search_li = effective_search_path(Some(guc));
-  let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
-  let tz = guc.get("timezone").map_or("UTC", String::as_str);
-  BindContext::new(
-    auth.tenant_id,
-    auth.db_id,
-    auth.db_name.as_str(),
-    auth.role_name.as_str(),
-  )
-  .with_search_path(&path_ref_li)
-  .with_time_zone(tz)
-}
-
-fn column_desc(
-  output_li: &[anydb_plan::OutputCol],
-  name_li: &[LocalHipStr<'static>],
-) -> Vec<ColumnDesc> {
-  output_li
-    .iter()
-    .map(|out| ColumnDesc {
-      name: name_li
-        .get(out.name_id as usize)
-        .map_or_else(String::new, |name| name.as_str().to_owned()),
-      type_oid: OidMap::oid(out.sql_type).get(),
-    })
-    .collect()
-}
-
-fn pl_diag(diag: Box<anydb_pg_err::PgDiag>) -> PlError {
-  PlError::raise(diag.sqlstate, diag.message.to_string())
-}
-
-fn vm_error(error: PlError) -> anydb_sql_vm::Error {
-  match error {
-    PlError::SequenceRefill => Error::Raised(Box::new(Diagnostic::new(
-      "25P04",
-      LocalHipStr::from("sequence refill required"),
-    ))),
-    other => Error::Raised(Box::new(other.to_diag())),
-  }
-}
-
-/// Whether `sql` starts a statement the DDL dispatcher owns.
-fn is_pl_utility_ddl(sql: &str) -> bool {
-  let trimmed = sql.trim_start_matches(|ch: char| ch.is_whitespace());
-  let kw_end = trimmed
-    .as_bytes()
-    .iter()
-    .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
-    .unwrap_or(trimmed.len());
-  let kw = &trimmed[..kw_end];
-  [
-    "create", "alter", "drop", "grant", "revoke", "reassign", "truncate", "comment", "refresh",
-  ]
-  .iter()
-  .any(|keyword| kw.eq_ignore_ascii_case(keyword))
 }

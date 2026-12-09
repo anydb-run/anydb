@@ -318,7 +318,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
             ),
           ));
         }
-        let value = eval_expr_with_refill(bridge.engine, bridge.budget, || {
+        let value = eval_expr_with_refill(bridge.engine, &bridge.sequence, bridge.budget, || {
           eval_expr_env(
             plan_ref,
             assignment.value,

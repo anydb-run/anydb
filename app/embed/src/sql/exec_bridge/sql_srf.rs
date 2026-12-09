@@ -185,13 +185,7 @@ pub(super) fn eval_sql_srf_map<'a>(
       let row_li = if routine.strict && eval_arg_li.iter().any(OwnedDatum::is_null) {
         Vec::new()
       } else {
-        exec_sql_srf_body(
-          &mut host,
-          &ctx.engine.sequence,
-          &routine.exec_body,
-          &eval_arg_li,
-        )
-        .await?
+        exec_sql_srf_body(&mut host, &ctx.sequence, &routine.exec_body, &eval_arg_li).await?
       };
       out_map.insert(
         plan_id,

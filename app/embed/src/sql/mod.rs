@@ -71,7 +71,7 @@ use anydb_plan::{
 use anydb_plpgsql::{ExprAst as PlExprAst, Stmt as PlStmt};
 use anydb_plugin_spi::PluginScope;
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOutcome};
-use anydb_sysview::{GucWrite, ReplicationSlotMeta};
+use anydb_sysview::{GucWrite, ReplicationSlotMeta, SequenceState};
 use anydb_usage::UsageSink;
 use hio::{
   Either, select, spawn_local,
@@ -600,6 +600,8 @@ pub struct EmbedSqlSession {
   notify_buf: NotifyBuffer,
   /// GIN mutations staged until the current transaction commits.
   gin_pending: Rc<RefCell<GinPending>>,
+  /// Per-session sequence state isolating `eval_depth`, replay buffers, and `currval`.
+  pub(super) sequence: Rc<RefCell<SequenceState>>,
   /// Session state saved by `SET LOCAL`, restored when the transaction ends.
   local_guc_undo_li: Vec<LocalGucUndo>,
   /// Undo-log length at each open savepoint, keyed by savepoint name.

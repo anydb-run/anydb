@@ -1,8 +1,8 @@
 //! System-view and plugin hosts built from session state.
 
-use core::time::Duration;
+use core::{cell::RefCell, time::Duration};
 
-use anydb_sysview::GucWrite;
+use anydb_sysview::{GucWrite, SequenceState};
 
 use super::{prelude::*, *};
 use crate::pl_host::{SqlUdfEval, SqlUdfReq, build_udf_def};
@@ -67,8 +67,12 @@ impl BridgeCtx<'_> {
         advisory_session_of(self.backend_pid),
         advisory_budget,
       ))
-      .with_sequence(Rc::clone(&self.engine.sequence))
-      .with_sequence_refill(self.engine.sequence_refill_hook(self.budget))
+      .with_sequence(Rc::clone(&self.sequence))
+      .with_sequence_refill(
+        self
+          .engine
+          .sequence_refill_hook_for(&self.sequence, self.budget),
+      )
   }
 }
 
@@ -409,6 +413,7 @@ pub(crate) struct PartSysHostReq<'a> {
   pub(crate) engine: &'a EngineCtx,
   pub(crate) auth: &'a SessionIdentity,
   pub(crate) catalog: &'a EmbedCatalog,
+  pub(crate) sequence: &'a Rc<RefCell<SequenceState>>,
   pub(crate) guc: &'a HashMap<String, String>,
   pub(crate) backend_pid: i32,
   pub(crate) budget: TimeoutBudget,
@@ -426,6 +431,7 @@ pub(crate) fn build_sys_host_for_part(req: PartSysHostReq<'_>) -> Rc<PgHost> {
     engine,
     auth,
     catalog,
+    sequence,
     guc,
     backend_pid,
     budget,
@@ -464,8 +470,8 @@ pub(crate) fn build_sys_host_for_part(req: PartSysHostReq<'_>) -> Rc<PgHost> {
       advisory_session_of(backend_pid),
       budget,
     ))
-    .with_sequence(Rc::clone(&engine.sequence))
-    .with_sequence_refill(engine.sequence_refill_hook(budget));
+    .with_sequence(Rc::clone(sequence))
+    .with_sequence_refill(engine.sequence_refill_hook_for(sequence, budget));
   let host_guc = Rc::clone(&engine.plugin_host);
   let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {
     host_guc.sync_guc_to_abi(name, value);
@@ -487,6 +493,7 @@ pub(super) fn build_sys_host_with_pl(
     engine: Rc::clone(&ctx.engine_rc),
     auth: ctx.auth,
     catalog: Rc::clone(&catalog),
+    sequence: &ctx.sequence,
     guc: ctx.guc,
     listening_channel_li: &ctx.listening_channel_li,
     backend_pid: ctx.backend_pid,

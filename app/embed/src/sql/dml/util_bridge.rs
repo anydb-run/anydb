@@ -9,15 +9,16 @@ use super::*;
 /// Evaluates one expression, reserving distributed sequence values on demand.
 pub(super) async fn eval_expr_with_refill(
   engine: &EngineCtx,
+  sequence: &Rc<RefCell<SequenceState>>,
   budget: TimeoutBudget,
   mut eval_fn: impl FnMut() -> Result<OwnedDatum, AnyDbExecError>,
 ) -> Result<OwnedDatum, AnyDbExecError> {
-  engine.sequence.borrow_mut().begin_eval();
+  sequence.borrow_mut().begin_eval();
   let outcome = loop {
     match eval_fn() {
       Ok(value) => break Ok(value),
       Err(AnyDbExecError::SequenceRefill) => {
-        if let Err(err) = engine.refill_sequence_pending(budget).await {
+        if let Err(err) = engine.refill_sequence_pending_for(sequence, budget).await {
           break Err(AnyDbExecError::SysView {
             sqlstate: "XX000",
             message: err.to_string(),
@@ -25,12 +26,12 @@ pub(super) async fn eval_expr_with_refill(
         }
         // The retried expression replays the values already handed out, so
         // `nextval('s') + nextval('s')` consumes one fresh value per call.
-        engine.sequence.borrow_mut().reset_eval_cursor();
+        sequence.borrow_mut().reset_eval_cursor();
       }
       Err(err) => break Err(err),
     }
   };
-  engine.sequence.borrow_mut().finish_eval();
+  sequence.borrow_mut().finish_eval();
   outcome
 }
 
@@ -84,7 +85,7 @@ pub(super) async fn value_row_li(
       };
       if let Some(inner) = srf {
         has_srf = true;
-        let value = eval_expr_with_refill(bridge.engine, bridge.budget, || {
+        let value = eval_expr_with_refill(bridge.engine, &bridge.sequence, bridge.budget, || {
           eval_expr_with_env(plan_ref, inner, &[], &value_slot, &mut scratch, env)
         })
         .await
@@ -94,7 +95,7 @@ pub(super) async fn value_row_li(
         column_li.push(InsertColumn::Spread(item_li));
         continue;
       }
-      let value = eval_expr_with_refill(bridge.engine, bridge.budget, || {
+      let value = eval_expr_with_refill(bridge.engine, &bridge.sequence, bridge.budget, || {
         eval_expr_with_env(plan_ref, *expr, &[], &value_slot, &mut scratch, env)
       })
       .await

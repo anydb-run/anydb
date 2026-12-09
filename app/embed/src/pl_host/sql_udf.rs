@@ -4,7 +4,8 @@
 //! pre-bound plan through `core/expr` instead of opening a transaction. Bodies
 //! that read tables are rejected: those belong to the asynchronous host path.
 
-use std::{borrow::Cow, cell::Cell, rc::Rc};
+use core::cell::{Cell, RefCell};
+use std::{borrow::Cow, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_engine_spi::SessionIdentity;
@@ -19,6 +20,7 @@ use anydb_plugin_spi::{
   Result as PluginResult, plugin_err,
 };
 use anydb_sql_dialect::PgDialect;
+use anydb_sysview::SequenceState;
 use ihash::HashMap;
 
 use crate::{
@@ -41,6 +43,7 @@ pub(crate) struct SqlUdfReq<'a> {
   pub(crate) engine: Rc<EngineCtx>,
   pub(crate) auth: &'a SessionIdentity,
   pub(crate) catalog: Rc<EmbedCatalog>,
+  pub(crate) sequence: &'a Rc<RefCell<SequenceState>>,
   pub(crate) guc: &'a HashMap<String, String>,
   pub(crate) listening_channel_li: &'a [String],
   pub(crate) backend_pid: i32,
@@ -70,6 +73,7 @@ impl SqlUdfEval {
       engine,
       auth,
       catalog,
+      sequence,
       guc,
       listening_channel_li,
       backend_pid,
@@ -99,6 +103,7 @@ impl SqlUdfEval {
       engine: engine.as_ref(),
       auth,
       catalog: catalog.as_ref(),
+      sequence,
       guc,
       backend_pid,
       budget,

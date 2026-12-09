@@ -141,6 +141,7 @@ impl EmbedSqlSession {
         txn_start_ts,
         stmt_now_micro: self.stmt_now_micro,
         gin_pending: Rc::clone(&self.gin_pending),
+        sequence: Rc::clone(&self.sequence),
         gin_pushdown_ok,
         catalog: Some(Rc::clone(&catalog)),
         transition_table_map: None,

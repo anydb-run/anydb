@@ -377,7 +377,7 @@ impl EmbedSqlSession {
       }
       let mut last_datum = OwnedDatum::Null;
       let mut exec_err = None;
-      let _eval_guard = SequenceEvalGuard::new(Rc::clone(&self.engine.sequence));
+      let _eval_guard = SequenceEvalGuard::new(Rc::clone(&self.sequence));
       for stmt in util::split_sql_stmt_li(&routine.exec_body) {
         let trimmed = stmt.trim();
         if trimmed.is_empty() {

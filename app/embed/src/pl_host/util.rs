@@ -1,6 +1,16 @@
 //! Shared result and diagnostic helpers for the live PL/pgSQL host.
 
 use anydb_base::OwnedDatum;
+use anydb_engine_spi::SessionIdentity;
+use anydb_pg_err::OidMap;
+use anydb_plan::BindContext;
+use anydb_plpgsql::Error as PlError;
+use anydb_sql_dialect::PgDialect;
+use anydb_sql_vm::{Diagnostic, Error};
+use hipstr::LocalHipStr;
+use ihash::HashMap;
+
+use crate::sql::util::effective_search_path;
 
 /// One column returned by an embedded SQL statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,4 +111,66 @@ pub(crate) fn static_sqlstate(code: &str) -> &'static str {
     "XXA01" => "XXA01",
     _ => "XX000",
   }
+}
+
+pub(super) fn bind_context(
+  auth: &SessionIdentity,
+  guc: &HashMap<String, String>,
+) -> BindContext<PgDialect> {
+  let search_li = effective_search_path(Some(guc));
+  let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
+  let tz = guc.get("timezone").map_or("UTC", String::as_str);
+  BindContext::new(
+    auth.tenant_id,
+    auth.db_id,
+    auth.db_name.as_str(),
+    auth.role_name.as_str(),
+  )
+  .with_search_path(&path_ref_li)
+  .with_time_zone(tz)
+}
+
+pub(super) fn column_desc(
+  output_li: &[anydb_plan::OutputCol],
+  name_li: &[LocalHipStr<'static>],
+) -> Vec<ColumnDesc> {
+  output_li
+    .iter()
+    .map(|out| ColumnDesc {
+      name: name_li
+        .get(out.name_id as usize)
+        .map_or_else(String::new, |name| name.as_str().to_owned()),
+      type_oid: OidMap::oid(out.sql_type).get(),
+    })
+    .collect()
+}
+
+pub(super) fn pl_diag(diag: Box<anydb_pg_err::PgDiag>) -> PlError {
+  PlError::raise(diag.sqlstate, diag.message.to_string())
+}
+
+pub(super) fn vm_error(error: PlError) -> Error {
+  match error {
+    PlError::SequenceRefill => Error::Raised(Box::new(Diagnostic::new(
+      "25P04",
+      LocalHipStr::from("sequence refill required"),
+    ))),
+    other => Error::Raised(Box::new(other.to_diag())),
+  }
+}
+
+/// Whether `sql` starts a statement the DDL dispatcher owns.
+pub(super) fn is_pl_utility_ddl(sql: &str) -> bool {
+  let trimmed = sql.trim_start_matches(|ch: char| ch.is_whitespace());
+  let kw_end = trimmed
+    .as_bytes()
+    .iter()
+    .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+    .unwrap_or(trimmed.len());
+  let kw = &trimmed[..kw_end];
+  [
+    "create", "alter", "drop", "grant", "revoke", "reassign", "truncate", "comment", "refresh",
+  ]
+  .iter()
+  .any(|keyword| kw.eq_ignore_ascii_case(keyword))
 }
