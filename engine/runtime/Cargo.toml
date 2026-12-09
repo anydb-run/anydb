@@ -21,6 +21,7 @@ mock = ["anydb_kv/mock", "anydb_store/mock"]
 # executors: the execution context, dialect policy, FTS, partitioning and tuple
 # keys. Wire protocols never enter this crate.
 sql = [
+  "dep:hipstr",
   "dep:anydb_sql_dialect",
   "dep:anydb_exec",
   "dep:anydb_fts",
@@ -30,10 +31,10 @@ sql = [
 ]
 
 [dependencies]
-hio = { workspace = true, features = ["chan", "fs", "sync", "mesh"] }
+hio = { workspace = true, features = ["chan", "sync", "mesh"] }
 hio_mesh.workspace = true
 hio_sync.workspace = true
-hipstr = "0.8.2"
+hipstr = { version = "0.8.2", optional = true }
 ihash = "0.2.5"
 log = "0.4.35"
 thiserror = "2.0.21"

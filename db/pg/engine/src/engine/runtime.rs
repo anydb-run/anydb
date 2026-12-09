@@ -1,6 +1,6 @@
 //! Engine construction and core runtime plumbing.
 
-use anydb_runtime::{compression_cfg, unique_node_id};
+use anydb_runtime::runtime::{compression_cfg, unique_node_id};
 
 use super::*;
 

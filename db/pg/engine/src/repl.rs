@@ -25,7 +25,7 @@ use anydb_kv::{
 #[cfg(feature = "mock")]
 use anydb_kv::{CdcSource, MockCluster};
 use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState};
-use anydb_runtime::{delete_gc_barrier, set_gc_barrier};
+use anydb_runtime::runtime::{delete_gc_barrier, set_gc_barrier};
 use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
 use hio::time::sleep;
 

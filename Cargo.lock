@@ -816,7 +816,6 @@ dependencies = [
  "ihash",
  "itoa",
  "log",
- "thiserror",
  "zmij",
 ]
 

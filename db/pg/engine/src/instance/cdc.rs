@@ -7,7 +7,7 @@
 
 use anydb_base::Tso;
 use anydb_cdc::InvalidationKey;
-use anydb_runtime::{AnyDbConfig, Error, RuntimeCdcFeed, sys_meta_cfg};
+use anydb_runtime::{AnyDbConfig, Error, RuntimeCdcFeed, runtime::sys_meta_cfg};
 
 use super::AnyDbInstance;
 use crate::engine::{EngineCtx, RuntimeInvalidation};
