@@ -716,16 +716,12 @@ impl EngineCtx {
       return;
     };
     let now = now_ms();
-    let lease = anydb_catalog::NodeLease {
-      node_id: validator.node_id(),
-      owner_id: LeaseOwnerId::new(self.node_owner_raw()),
-      expire_ts_ms: now.saturating_add(SCHEMA_VALIDATOR_TTL_MS),
-      applied_schema_ver: fence.version,
-      oldest_active_start_ts: 0,
-    };
-    if validator.observe_lease(&lease, now) {
-      validator.apply_ver(fence.version);
-    }
+    let _ = validator.record_table_verified(
+      LeaseOwnerId::new(self.node_owner_raw()),
+      fence,
+      now,
+      now.saturating_add(SCHEMA_VALIDATOR_TTL_MS),
+    );
   }
 
   /// Whether the node-local schema proof lease is still live.

@@ -513,16 +513,25 @@ fn tenant_invalidation_keeps_resident_objects_and_restores_db_meta() -> TestResu
     let reloaded = engine
       .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
       .await?;
-    assert!(!reloaded, "resident object rows must not trigger full reload");
+    assert!(
+      !reloaded,
+      "resident object rows must not trigger full reload"
+    );
     assert_eq!(
-      engine.dir.borrow().database_name(tenant.tenant_id, db.db_id),
+      engine
+        .dir
+        .borrow()
+        .database_name(tenant.tenant_id, db.db_id),
       Some("tinv_db")
     );
     assert_eq!(
       engine.dir.borrow().table_id_li(tenant.tenant_id, db.db_id),
       table_id_li
     );
-    assert_eq!(query_text(&mut session, "SELECT id FROM keep_tbl").await?, "42");
+    assert_eq!(
+      query_text(&mut session, "SELECT id FROM keep_tbl").await?,
+      "42"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())

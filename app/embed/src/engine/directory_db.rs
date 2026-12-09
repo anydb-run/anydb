@@ -34,12 +34,7 @@ impl TenantCatalog {
   }
 
   /// Drops every object row of one database, keeping its name and descriptor.
-  fn remove_db_rows(
-    &mut self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    drop_persisted_seq: bool,
-  ) {
+  fn remove_db_rows(&mut self, tenant_id: TenantId, db_id: DatabaseId, drop_persisted_seq: bool) {
     self
       .schema_map
       .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);

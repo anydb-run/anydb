@@ -11,7 +11,9 @@
 //! node lease has expired is treated as gone: the manager takes the lock over
 //! and [`AdvisoryLockManager::sweep_expired_holder`] deletes its stale rows.
 
-use core::{cell::RefCell, future::Future};
+mod state;
+
+use core::cell::RefCell;
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
@@ -20,276 +22,25 @@ use anydb_base::{
 use anydb_kv::{KvClient, KvError};
 use hio::{sync::Notify, time::timeout};
 use ihash::{HashMap, HashSet};
+use state::{ClearClass, HeldKey, HeldLock};
+pub use state::{LockMode, LockReq, LockWake};
 
 use crate::{AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, Error, Result};
 
-/// Acquisition class of one advisory lock.
-///
-/// The class decides when the acquisition count is released: at the end of the
-/// session, at `COMMIT`, or through the engine-specific named/user facade.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LockMode {
-  /// PostgreSQL session-level lock released by the session.
-  Session,
-  /// PostgreSQL transaction-level lock released by `COMMIT`/`ROLLBACK`.
-  Transaction,
-  /// MariaDB `GET_LOCK` named lock released by the session.
-  Named,
-  /// Oracle `DBMS_LOCK` user lock released by commit or session end.
-  User,
+/// Action derived under `KeyGuard` to complete an unlock against the durable store.
+enum ReleaseAction {
+  /// The last local holder left; delete the durable lease if recorded.
+  Delete(Option<LeaseOwnerId>),
+  /// Other local holders remain; renew the lease without removing the entry.
+  Renew(LeaseOwnerId),
 }
-
-impl LockMode {
-  /// Whether an acquisition of this class belongs to the transaction count.
-  #[inline]
-  pub const fn is_transaction(self) -> bool {
-    matches!(self, Self::Transaction | Self::User)
-  }
-}
-
-/// Acquisition class cleared at one session boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClearClass {
-  /// Transaction-class acquisitions only.
-  Xact,
-  /// Session-class acquisitions only.
-  Session,
-  /// Both classes.
-  All,
-}
-
-/// Key and acquisition class of one advisory-lock operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LockReq {
-  /// Tenant owning the key.
-  pub tenant_id: u64,
-  /// Database owning the key.
-  pub db_id: u64,
-  /// Durable advisory key.
-  pub id: AdvisoryLockId,
-  /// Release class of the acquisition.
-  pub mode: LockMode,
-  /// Owning session.
-  pub session: u64,
-  /// Whether the acquisition is shared rather than exclusive.
-  pub shared: bool,
-}
-
-impl LockReq {
-  /// Builds one fully-qualified exclusive request.
-  #[inline]
-  pub const fn new(
-    tenant_id: u64,
-    db_id: u64,
-    id: AdvisoryLockId,
-    mode: LockMode,
-    session: u64,
-  ) -> Self {
-    Self {
-      tenant_id,
-      db_id,
-      id,
-      mode,
-      session,
-      shared: false,
-    }
-  }
-
-  /// Builds one fully-qualified shared request.
-  #[inline]
-  pub const fn shared(
-    tenant_id: u64,
-    db_id: u64,
-    id: AdvisoryLockId,
-    mode: LockMode,
-    session: u64,
-  ) -> Self {
-    Self {
-      tenant_id,
-      db_id,
-      id,
-      mode,
-      session,
-      shared: true,
-    }
-  }
-
-  /// Identity of the held entry.
-  #[inline]
-  const fn held_key(self) -> HeldKey {
-    (self.tenant_id, self.db_id, self.id)
-  }
-}
-
-/// Wakeup seam of one blocking advisory-lock waiter.
-///
-/// The production implementation awaits one `engine/cdc` watch event; tests
-/// bind a deterministic stand-in and never sleep.
-pub trait LockWake {
-  /// Resolves `true` once the watched prefix may have changed, or `false` when
-  /// the watcher closed and a wait can never make progress again.
-  fn wait_for_change(&self) -> impl Future<Output = bool>;
-}
-
-impl LockWake for anydb_cdc::WatchWorker {
-  async fn wait_for_change(&self) -> bool {
-    self.recv().await.is_ok()
-  }
-}
-
-/// Acquisition counts of one session inside a held lease.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct SessionCount {
-  /// Session-class acquisition count.
-  session_cnt: u32,
-  /// Transaction-class acquisition count.
-  xact_cnt: u32,
-}
-
-impl SessionCount {
-  /// Whether no acquisition remains.
-  #[inline]
-  fn is_empty(self) -> bool {
-    self.session_cnt == 0 && self.xact_cnt == 0
-  }
-}
-
-/// Local holders of one durable advisory lease.
-///
-/// The 33-byte durable row still records a single owner, so every local holder
-/// of one key shares that owner. The table below distinguishes the sessions and
-/// the shared/exclusive classes that the durable row cannot express.
-#[derive(Debug, Default)]
-struct HeldLock {
-  /// Durable owner while this core holds the lease.
-  owner_id: Option<LeaseOwnerId>,
-  /// Exclusive session counts; PostgreSQL allows one exclusive holder.
-  excl: Option<(u64, SessionCount)>,
-  /// Shared holders keyed by session.
-  shared: HashMap<u64, SessionCount>,
-}
-
-impl HeldLock {
-  /// Whether no acquisition remains.
-  #[inline]
-  fn is_empty(&self) -> bool {
-    self.excl.is_none() && self.shared.is_empty()
-  }
-
-  /// Whether `session` still holds an acquisition of this lease.
-  #[inline]
-  fn holds(&self, session: u64) -> bool {
-    self.excl.is_some_and(|(owner, _)| owner == session) || self.shared.contains_key(&session)
-  }
-
-  /// Whether a request of `session` conflicts with another local holder.
-  fn compatible(&self, session: u64, shared: bool) -> bool {
-    if self.excl.is_some_and(|(owner, _)| owner != session) {
-      return false;
-    }
-    shared || !self.shared.keys().any(|other| *other != session)
-  }
-
-  /// Records one acquisition count.
-  fn record(&mut self, session: u64, shared: bool, xact: bool) {
-    if shared {
-      let count = self.shared.entry(session).or_default();
-      if xact {
-        count.xact_cnt = count.xact_cnt.saturating_add(1);
-      } else {
-        count.session_cnt = count.session_cnt.saturating_add(1);
-      }
-      return;
-    }
-    match &mut self.excl {
-      Some((owner, count)) if *owner == session => {
-        if xact {
-          count.xact_cnt = count.xact_cnt.saturating_add(1);
-        } else {
-          count.session_cnt = count.session_cnt.saturating_add(1);
-        }
-      }
-      slot => {
-        *slot = Some((
-          session,
-          SessionCount {
-            session_cnt: u32::from(!xact),
-            xact_cnt: u32::from(xact),
-          },
-        ));
-      }
-    }
-  }
-
-  /// Clears one session's counts of the selected acquisition class.
-  fn clear(&mut self, session: u64, xact: bool, both: bool) {
-    let clear_count = |count: &mut SessionCount| {
-      if both || xact {
-        count.xact_cnt = 0;
-      }
-      if both || !xact {
-        count.session_cnt = 0;
-      }
-    };
-    if let Some((owner, count)) = &mut self.excl
-      && *owner == session
-    {
-      clear_count(count);
-      if count.is_empty() {
-        self.excl = None;
-      }
-    }
-    if let Some(count) = self.shared.get_mut(&session) {
-      clear_count(count);
-      if count.is_empty() {
-        self.shared.remove(&session);
-      }
-    }
-  }
-}
-
-/// Decrements one acquisition count of `session`, returning whether it existed.
-fn take_one(entry: &mut HeldLock, session: u64, shared: bool, xact: bool) -> bool {
-  let count = if shared {
-    entry.shared.get_mut(&session)
-  } else {
-    entry
-      .excl
-      .as_mut()
-      .filter(|(owner, _)| *owner == session)
-      .map(|(_, count)| count)
-  };
-  let Some(count) = count else {
-    return false;
-  };
-  let slot = if xact {
-    &mut count.xact_cnt
-  } else {
-    &mut count.session_cnt
-  };
-  if *slot == 0 {
-    return false;
-  }
-  *slot -= 1;
-  if count.is_empty() {
-    if shared {
-      entry.shared.remove(&session);
-    } else {
-      entry.excl = None;
-    }
-  }
-  true
-}
-
-/// Identity of one held advisory lock.
-type HeldKey = (u64, u64, AdvisoryLockId);
 
 /// Exclusive in-flight slot of one [`HeldKey`].
 ///
-/// The manager is single-core but not single-task: `release` suspends inside
-/// its durable CAS while another task may inspect `held`. Every async operation
-/// on one key owns this guard across all its awaits, so a peer never observes
-/// or mutates a half-updated entry of the same key.
+/// The manager is single-core but not single-task: `release` or `flush_pending`
+/// suspends inside its durable CAS while another task may inspect `held`. Every
+/// async operation on one key owns this guard across all its awaits, so a peer
+/// never observes or mutates a half-updated entry of the same key.
 struct KeyGuard<'a, B: KvClient> {
   mgr: &'a AdvisoryLockManager<B>,
   key: HeldKey,
@@ -312,9 +63,9 @@ pub struct AdvisoryLockManager<B: KvClient> {
   held: RefCell<HashMap<HeldKey, HeldLock>>,
   /// One in-flight operation per key, used to serialize same-key awaits.
   in_flight: RefCell<HashMap<HeldKey, Rc<Notify>>>,
-  /// Leases a disconnected session released synchronously, flushed before the
-  /// next advisory operation so a reconnecting client never observes them.
-  pending: RefCell<Vec<(HeldKey, LeaseOwnerId)>>,
+  /// Leases a disconnected session released synchronously, keyed so repeated
+  /// disconnects or a same-core re-acquire never race a queued release.
+  pending: RefCell<HashMap<HeldKey, LeaseOwnerId>>,
 }
 
 impl<B: KvClient> AdvisoryLockManager<B> {
@@ -347,7 +98,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       ttl_ms,
       held: RefCell::new(HashMap::default()),
       in_flight: RefCell::new(HashMap::default()),
-      pending: RefCell::new(Vec::new()),
+      pending: RefCell::new(HashMap::default()),
     }
   }
 
@@ -401,7 +152,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       entry.clear(session, false, true);
       if entry.is_empty() {
         if let Some(owner) = entry.owner_id {
-          pending.push((*key, owner));
+          pending.insert(*key, owner);
         }
         remove_li.push(*key);
       }
@@ -411,14 +162,37 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     }
   }
 
+  /// Flushes a single pending disconnect release while holding `KeyGuard` for `key`.
+  ///
+  /// A concurrent task on this core may already have re-acquired `key` between
+  /// `stage_release_all` and `lock_key(key)`: in that case `self.held` already
+  /// owns the durable lease again and this method must not delete it.
+  async fn flush_key_locked(&self, key: HeldKey, budget: TimeoutBudget) -> Result<()> {
+    let Some(owner) = self.pending.borrow_mut().remove(&key) else {
+      return Ok(());
+    };
+    if self.held.borrow().contains_key(&key) {
+      return Ok(());
+    }
+    if let Err(err) = self
+      .catalog
+      .release_advisory_lock(key.0, key.1, key.2, owner, budget)
+      .await
+    {
+      if !self.held.borrow().contains_key(&key) {
+        self.pending.borrow_mut().entry(key).or_insert(owner);
+      }
+      return Err(err);
+    }
+    Ok(())
+  }
+
   /// Deletes every staged release from the durable lease store.
   pub async fn flush_pending(&self, budget: TimeoutBudget) -> Result<()> {
-    let pending_li: Vec<(HeldKey, LeaseOwnerId)> = self.pending.borrow_mut().drain(..).collect();
-    for ((tenant_id, db_id, id), owner) in pending_li {
-      self
-        .catalog
-        .release_advisory_lock(tenant_id, db_id, id, owner, budget)
-        .await?;
+    let key_li: Vec<HeldKey> = self.pending.borrow().keys().copied().collect();
+    for key in key_li {
+      let _guard = self.lock_key(key).await;
+      self.flush_key_locked(key, budget).await?;
     }
     Ok(())
   }
@@ -453,6 +227,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     self.flush_pending(budget).await?;
     let key = req.held_key();
     let _guard = self.lock_key(key).await;
+    self.flush_key_locked(key, budget).await?;
     let (local_ok, need_lease) = {
       let held = self.held.borrow();
       match held.get(&key) {
@@ -574,24 +349,65 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     }
   }
 
+  /// Completes a durable release or renewal after mutating `self.held` in place.
+  async fn apply_release_action(
+    &self,
+    key: HeldKey,
+    action: ReleaseAction,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    match action {
+      ReleaseAction::Delete(Some(owner)) => {
+        self
+          .catalog
+          .release_advisory_lock(key.0, key.1, key.2, owner, budget)
+          .await?;
+      }
+      ReleaseAction::Delete(None) => {}
+      ReleaseAction::Renew(owner) => {
+        let template = AdvisoryLock {
+          owner_id: owner,
+          expire_ts_ms: 0,
+          kind: key.2.kind,
+          lock_id: key.2.value,
+        };
+        if self
+          .catalog
+          .renew_advisory_lock(key.0, key.1, template, self.ttl_ms, budget)
+          .await?
+          .is_none()
+        {
+          self.held.borrow_mut().remove(&key);
+          return Err(Error::CorruptValue);
+        }
+      }
+    }
+    Ok(())
+  }
+
   /// Releases one acquisition of `req.mode` for `req.session`.
   pub async fn release(&self, req: LockReq, budget: TimeoutBudget) -> Result<bool> {
     self.flush_pending(budget).await?;
     let key = req.held_key();
     let _guard = self.lock_key(key).await;
-    let Some(mut entry) = self.held.borrow_mut().remove(&key) else {
-      return Ok(false);
+    self.flush_key_locked(key, budget).await?;
+    let action = {
+      let mut held = self.held.borrow_mut();
+      let Some(entry) = held.get_mut(&key) else {
+        return Ok(false);
+      };
+      if !entry.take_one(req.session, req.shared, req.mode.is_transaction()) {
+        return Ok(false);
+      }
+      if entry.is_empty() {
+        let owner = entry.owner_id;
+        held.remove(&key);
+        ReleaseAction::Delete(owner)
+      } else {
+        ReleaseAction::Renew(entry.owner_id.ok_or(Error::CorruptValue)?)
+      }
     };
-    if !take_one(
-      &mut entry,
-      req.session,
-      req.shared,
-      req.mode.is_transaction(),
-    ) {
-      self.held.borrow_mut().insert(key, entry);
-      return Ok(false);
-    }
-    self.commit_count(req, key, entry, budget).await?;
+    self.apply_release_action(key, action, budget).await?;
     Ok(true)
   }
 
@@ -658,17 +474,25 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     };
     for key in key_li {
       let _guard = self.lock_key(key).await;
-      let Some(mut entry) = self.held.borrow_mut().remove(&key) else {
-        continue;
+      self.flush_key_locked(key, budget).await?;
+      let action = {
+        let mut held = self.held.borrow_mut();
+        let Some(entry) = held.get_mut(&key) else {
+          continue;
+        };
+        if !entry.holds(session) {
+          continue;
+        }
+        entry.clear(session, xact, both);
+        if entry.is_empty() {
+          let owner = entry.owner_id;
+          held.remove(&key);
+          ReleaseAction::Delete(owner)
+        } else {
+          ReleaseAction::Renew(entry.owner_id.ok_or(Error::CorruptValue)?)
+        }
       };
-      entry.clear(session, xact, both);
-      let mode = if xact {
-        LockMode::Transaction
-      } else {
-        LockMode::Session
-      };
-      let req = LockReq::new(key.0, key.1, key.2, mode, session);
-      self.commit_count(req, key, entry, budget).await?;
+      self.apply_release_action(key, action, budget).await?;
     }
     Ok(())
   }
@@ -718,46 +542,6 @@ impl<B: KvClient> AdvisoryLockManager<B> {
         self.held.borrow_mut().remove(&key);
       }
     }
-    Ok(())
-  }
-
-  /// Applies one updated count record, deleting the lease when it is empty.
-  async fn commit_count(
-    &self,
-    req: LockReq,
-    key: HeldKey,
-    entry: HeldLock,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    if entry.is_empty() {
-      if let Some(owner) = entry.owner_id {
-        self
-          .catalog
-          .release_advisory_lock(req.tenant_id, req.db_id, req.id, owner, budget)
-          .await?;
-      }
-      self.held.borrow_mut().remove(&key);
-      return Ok(());
-    }
-    let Some(owner) = entry.owner_id else {
-      return Err(Error::CorruptValue);
-    };
-    let template = AdvisoryLock {
-      owner_id: owner,
-      expire_ts_ms: 0,
-      kind: req.id.kind,
-      lock_id: req.id.value,
-    };
-    if self
-      .catalog
-      .renew_advisory_lock(req.tenant_id, req.db_id, template, self.ttl_ms, budget)
-      .await?
-      .is_none()
-    {
-      self.held.borrow_mut().remove(&key);
-      return Err(Error::CorruptValue);
-    }
-    self.held.borrow_mut().insert(key, entry);
     Ok(())
   }
 

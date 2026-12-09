@@ -309,3 +309,146 @@ fn release_keeps_a_concurrent_acquisition_lease() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn flush_pending_does_not_delete_a_reacquired_durable_lease() -> TestResult {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(async {
+    let cluster = MockCluster::new();
+    let armed = Rc::new(Cell::new(false));
+    let entered = Rc::new(Notify::new());
+    let resume = Rc::new(Notify::new());
+    let tenant_id = 1_u64;
+    let db_id = 2_u64;
+    let id = AdvisoryLockId::new(AdvisoryKind::Big, 105);
+    let manager = Rc::new(manager(
+      &cluster,
+      &armed,
+      &entered,
+      &resume,
+      advisory_lock_key(tenant_id, db_id, id),
+    )?);
+    let peer = AdvisoryLockManager::new(
+      Catalog::new(MockTiKvClient::new(
+        cluster.clone(),
+        cluster.codec("anydb")?,
+      ))?,
+      NodeId::new(5).ok_or("non-zero peer node")?,
+      owner(5),
+      60_000,
+    );
+    let budget = TimeoutBudget::empty();
+    let first = LockReq::new(tenant_id, db_id, id, LockMode::Session, 1);
+    let second = LockReq::new(tenant_id, db_id, id, LockMode::Session, 2);
+    assert!(manager.try_acquire(first, budget).await?);
+
+    // Session 1 drops synchronously and stages its disconnect release.
+    manager.stage_release_all(tenant_id, db_id, 1);
+    assert_eq!(manager.held_cnt(), 0);
+
+    // Pause flush_pending inside release_advisory_lock while a reconnecting
+    // session tries to acquire the exact same lock on the same core.
+    armed.set(true);
+    let flush_mgr = Rc::clone(&manager);
+    let flush_task = hio::spawn_local(async move { flush_mgr.flush_pending(budget).await });
+    entered.notified().await;
+
+    let acquire_mgr = Rc::clone(&manager);
+    let acquire_task =
+      hio::spawn_local(async move { acquire_mgr.try_acquire(second, budget).await });
+    sleep(Duration::from_millis(1)).await;
+    resume.notify_one();
+
+    flush_task.await.expect("join")?;
+    let acquired = acquire_task.await.expect("join")?;
+    assert!(!armed.get(), "flush_pending must hit the gate");
+    assert!(acquired);
+    assert!(manager.session_holds(tenant_id, db_id, 2));
+    assert!(
+      manager
+        .catalog()
+        .get_advisory_lock(tenant_id, db_id, id, budget)
+        .await?
+        .is_some(),
+      "flush_pending must not delete the newly acquired durable lease"
+    );
+    assert!(
+      !peer
+        .try_acquire(
+          LockReq::new(tenant_id, db_id, id, LockMode::Session, 9),
+          budget
+        )
+        .await?,
+      "peer node must be rejected while session 2 holds the durable lease"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn staged_sibling_pending_stays_isolated_across_concurrent_flush() -> TestResult {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(async {
+    let cluster = MockCluster::new();
+    let armed = Rc::new(Cell::new(false));
+    let entered = Rc::new(Notify::new());
+    let resume = Rc::new(Notify::new());
+    let tenant_id = 1_u64;
+    let db_id = 2_u64;
+    let key_one = AdvisoryLockId::new(AdvisoryKind::Big, 201);
+    let key_two = AdvisoryLockId::new(AdvisoryKind::Big, 202);
+    let manager = Rc::new(manager(
+      &cluster,
+      &armed,
+      &entered,
+      &resume,
+      advisory_lock_key(tenant_id, db_id, key_one),
+    )?);
+    let budget = TimeoutBudget::empty();
+    let s1_k1 = LockReq::new(tenant_id, db_id, key_one, LockMode::Session, 1);
+    let s2_k2 = LockReq::new(tenant_id, db_id, key_two, LockMode::Session, 2);
+    let s3_k2 = LockReq::new(tenant_id, db_id, key_two, LockMode::Session, 3);
+    assert!(manager.try_acquire(s1_k1, budget).await?);
+    assert!(manager.try_acquire(s2_k2, budget).await?);
+
+    // Stage key_one first and suspend inside its durable release; stage
+    // key_two afterward so an upfront drain would have lost key_two or skipped
+    // the KeyGuard barrier.
+    manager.stage_release_all(tenant_id, db_id, 1);
+    armed.set(true);
+    let flush_mgr = Rc::clone(&manager);
+    let flush_task = hio::spawn_local(async move { flush_mgr.flush_pending(budget).await });
+    entered.notified().await;
+
+    manager.stage_release_all(tenant_id, db_id, 2);
+    let acquire_mgr = Rc::clone(&manager);
+    let acquire_task =
+      hio::spawn_local(async move { acquire_mgr.try_acquire(s3_k2, budget).await });
+    sleep(Duration::from_millis(1)).await;
+    resume.notify_one();
+
+    flush_task.await.expect("join")?;
+    let acquired = acquire_task.await.expect("join")?;
+    assert!(!armed.get());
+    assert!(acquired);
+    assert!(
+      manager
+        .catalog()
+        .get_advisory_lock(tenant_id, db_id, key_one, budget)
+        .await?
+        .is_none(),
+      "key_one disconnect release must complete"
+    );
+    assert!(
+      manager
+        .catalog()
+        .get_advisory_lock(tenant_id, db_id, key_two, budget)
+        .await?
+        .is_some(),
+      "key_two must hold its fresh durable lease"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

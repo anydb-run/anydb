@@ -7,11 +7,15 @@
 //! version. An expired lease invalidates the local proof, so the caller must
 //! renew the node lease before it may skip the commit-time fence again.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 
 use anydb_base::{LeaseOwnerId, NodeId};
+use ihash::HashMap;
 
-use crate::{CatalogInvalidation, Error, Result, SchemaFence, lease::NodeLease};
+use crate::{CatalogInvalidation, Error, Result, SchemaFence, lease::NodeLease, model::TableKey};
+
+/// Maximum per-table fence proofs retained inside one core's validator.
+const MAX_TABLE_PROOF_CNT: usize = 16_384;
 
 /// One node's local, lease-backed schema version proof.
 #[derive(Debug)]
@@ -21,18 +25,22 @@ pub struct SchemaValidator {
   applied_ver: Cell<u64>,
   lease_expire_ms: Cell<u64>,
   epoch_floor: Cell<u64>,
+  node_lease_seen: Cell<bool>,
+  table_ver: RefCell<HashMap<TableKey, u64>>,
 }
 
 impl SchemaValidator {
   /// Builds a validator with no applied version and no live lease.
   #[inline]
-  pub const fn new(node_id: NodeId, owner_id: LeaseOwnerId) -> Self {
+  pub fn new(node_id: NodeId, owner_id: LeaseOwnerId) -> Self {
     Self {
       node_id,
       owner_id,
       applied_ver: Cell::new(0),
       lease_expire_ms: Cell::new(0),
       epoch_floor: Cell::new(0),
+      node_lease_seen: Cell::new(false),
+      table_ver: RefCell::new(HashMap::default()),
     }
   }
 
@@ -64,9 +72,11 @@ impl SchemaValidator {
     }
     if !lease.is_live(now_ms) {
       self.lease_expire_ms.set(0);
+      self.table_ver.borrow_mut().clear();
       return false;
     }
     self.lease_expire_ms.set(lease.expire_ts_ms);
+    self.node_lease_seen.set(true);
     self.apply_ver(lease.applied_schema_ver);
     true
   }
@@ -75,6 +85,37 @@ impl SchemaValidator {
   #[inline]
   pub fn expire_lease(&self) {
     self.lease_expire_ms.set(0);
+    self.table_ver.borrow_mut().clear();
+  }
+
+  /// Records one commit-time verification of a single table descriptor version.
+  ///
+  /// Each table retains its own verified version without overwriting sibling
+  /// tables or lowering the cluster invalidation floor for unaffected tables.
+  pub fn record_table_verified(
+    &self,
+    owner_id: LeaseOwnerId,
+    fence: &SchemaFence,
+    now_ms: u64,
+    expire_ts_ms: u64,
+  ) -> bool {
+    if owner_id != self.owner_id || expire_ts_ms <= now_ms {
+      return false;
+    }
+    let next_expire = self.lease_expire_ms.get().max(expire_ts_ms);
+    self.lease_expire_ms.set(next_expire);
+    let key = TableKey::new(
+      fence.tenant_id,
+      fence.db_id,
+      fence.schema_id,
+      fence.table_id,
+    );
+    let mut table_ver = self.table_ver.borrow_mut();
+    if table_ver.len() >= MAX_TABLE_PROOF_CNT && !table_ver.contains_key(&key) {
+      table_ver.clear();
+    }
+    table_ver.insert(key, fence.version);
+    true
   }
 
   /// Advances the applied version monotonically.
@@ -86,19 +127,51 @@ impl SchemaValidator {
 
   /// Applies one CDC invalidation to the local version fence.
   ///
-  /// A targeted database or table invalidation carries no version, so it only
-  /// advances the epoch floor; a schema-version row delivers the real value
-  /// through [`Self::apply_ver`].
+  /// Targeted invalidations evict only matching per-table proofs so sibling
+  /// tables with unchanged descriptor versions keep their local proof.
   pub fn apply_invalidation(&self, msg: CatalogInvalidation) {
     match msg {
-      CatalogInvalidation::All { new_epoch } | CatalogInvalidation::Table { new_epoch, .. } => {
+      CatalogInvalidation::All { new_epoch } => {
         let next = self.epoch_floor.get().max(new_epoch);
         self.epoch_floor.set(next);
+        self.table_ver.borrow_mut().clear();
       }
-      CatalogInvalidation::Schema { .. } | CatalogInvalidation::Database { .. } => {
+      CatalogInvalidation::Table {
+        tenant_id,
+        db_id,
+        schema_id,
+        table_id,
+        new_epoch,
+      } => {
+        let next = self.epoch_floor.get().max(new_epoch);
+        self.epoch_floor.set(next);
+        self.table_ver.borrow_mut().remove(&TableKey {
+          tenant_id,
+          db_id,
+          schema_id,
+          table_id,
+        });
+      }
+      CatalogInvalidation::Schema {
+        tenant_id,
+        db_id,
+        schema_id,
+      } => {
         self
           .epoch_floor
           .set(self.epoch_floor.get().saturating_add(1));
+        self.table_ver.borrow_mut().retain(|key, _| {
+          key.tenant_id != tenant_id || key.db_id != db_id || key.schema_id != schema_id
+        });
+      }
+      CatalogInvalidation::Database { tenant_id, db_id } => {
+        self
+          .epoch_floor
+          .set(self.epoch_floor.get().saturating_add(1));
+        self
+          .table_ver
+          .borrow_mut()
+          .retain(|key, _| key.tenant_id != tenant_id || key.db_id != db_id);
       }
     }
   }
@@ -111,15 +184,35 @@ impl SchemaValidator {
 
   /// Validates one statement fence without any remote round trip.
   ///
-  /// `Ok(())` means the statement may commit at exactly the applied version.
-  /// Both a stale plan (`fence.version < applied`) and a future plan
-  /// (`fence.version > applied`) are rejected, as is an applied version below
-  /// the invalidation floor. A stale or ahead plan must reload its descriptor
-  /// before it can commit.
+  /// `Ok(())` means the statement matches either a validated per-table proof or
+  /// a live cluster-wide node lease at or above the invalidation floor.
   pub fn check(&self, fence: &SchemaFence, now_ms: u64) -> Result<()> {
     if !self.lease_live(now_ms) {
       return Err(Error::SchemaLeaseExpired {
         node_id: self.node_id.get(),
+      });
+    }
+    let key = TableKey::new(
+      fence.tenant_id,
+      fence.db_id,
+      fence.schema_id,
+      fence.table_id,
+    );
+    if let Some(&ver) = self.table_ver.borrow().get(&key) {
+      if fence.version == ver {
+        return Ok(());
+      }
+      return Err(Error::SchemaFence {
+        table_id: fence.table_id,
+        expected: fence.version,
+        actual: ver,
+      });
+    }
+    if !self.node_lease_seen.get() {
+      return Err(Error::SchemaFence {
+        table_id: fence.table_id,
+        expected: fence.version,
+        actual: self.epoch_floor.get(),
       });
     }
     let applied = self.applied_ver.get();
