@@ -243,33 +243,8 @@ impl Tier2State {
     }
 
     for part in &state.part_li {
-      let root = PartitionRoot {
-        tenant_id,
-        db_id,
-        table: &part.parent,
-        root_table_id: part.root_table_id,
-        root_phys_table_id: part.root_phys_table_id,
-      };
-      if self
-        .create_partition_scheme(
-          root,
-          part.key_col_li.clone(),
-          part.key_kind_li.clone(),
-          part.strategy,
-        )
-        .is_ok()
-      {
-        for (child_name, meta, bound) in &part.child_li {
-          let _ = self.attach_partition(
-            root,
-            PartitionChild {
-              name: child_name.clone(),
-              table_id: meta.table_id,
-              phys_table_id: meta.phys_table_id,
-              bound: bound.clone(),
-            },
-          );
-        }
+      if let Err(err) = self.restore_partition_snapshot(tenant_id, db_id, part) {
+        log::warn!("failed to restore partition scheme {}: {err}", part.parent);
       }
     }
 

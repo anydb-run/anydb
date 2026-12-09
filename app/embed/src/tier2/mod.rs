@@ -71,6 +71,7 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 use itoa::Buffer as ItoaBuffer;
 pub use model::*;
+pub use partition::key_kind_li_for;
 pub(crate) use partition::*;
 pub(crate) use search::RestoreHooks;
 pub use spill::*;

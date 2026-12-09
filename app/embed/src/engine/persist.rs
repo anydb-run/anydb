@@ -34,15 +34,8 @@ impl EngineCtx {
       &hnsw_li,
     );
     self
-      .catalog
-      .put_table_with_ext(
-        &embed.meta,
-        self.db_epoch(embed.meta.tenant_id, embed.meta.db_id),
-        &ext_li,
-        budget,
-      )
+      .persist_table_ext_with_gc(&embed.meta, &ext_li, None, Vec::new(), budget)
       .await?;
-    self.table_store.borrow_mut().remove(&embed.meta.table_id);
     Ok(())
   }
 
@@ -75,15 +68,8 @@ impl EngineCtx {
       &hnsw_li,
     );
     self
-      .catalog
-      .put_table_with_ext(
-        &embed.meta,
-        self.db_epoch(embed.meta.tenant_id, embed.meta.db_id),
-        &ext_li,
-        budget,
-      )
+      .persist_table_ext_with_gc(&embed.meta, &ext_li, None, Vec::new(), budget)
       .await?;
-    self.table_store.borrow_mut().remove(&embed.meta.table_id);
     Ok(())
   }
 
@@ -119,15 +105,8 @@ impl EngineCtx {
       hnsw_li,
     );
     self
-      .catalog
-      .put_table_with_ext(
-        meta,
-        self.db_epoch(embed.meta.tenant_id, embed.meta.db_id),
-        &ext_li,
-        budget,
-      )
+      .persist_table_ext_with_gc(meta, &ext_li, None, Vec::new(), budget)
       .await?;
-    self.table_store.borrow_mut().remove(&meta.table_id);
     Ok(())
   }
 
@@ -159,15 +138,8 @@ impl EngineCtx {
       &hnsw_li,
     );
     self
-      .catalog
-      .put_table_with_ext(
-        meta,
-        self.db_epoch(embed.meta.tenant_id, embed.meta.db_id),
-        &ext_li,
-        budget,
-      )
+      .persist_table_ext_with_gc(meta, &ext_li, None, Vec::new(), budget)
       .await?;
-    self.table_store.borrow_mut().remove(&meta.table_id);
     Ok(())
   }
 
@@ -201,7 +173,39 @@ impl EngineCtx {
       &hnsw_li,
     );
     self
-      .persist_table_ext_with_gc(meta, &ext_li, task_li, budget)
+      .persist_table_ext_with_gc(meta, &ext_li, None, task_li, budget)
+      .await
+  }
+
+  /// Commits a partition descriptor transition with strict expected-version CAS,
+  /// schema version fence publication, and any open GC tasks in one transaction.
+  pub(crate) async fn persist_table_meta_with_part_and_gc_cas(
+    &self,
+    meta: &TableMeta,
+    expected_table_version: u64,
+    part_entry: Option<&PartEntrySnapshot>,
+    task_li: Vec<GcTask>,
+    budget: TimeoutBudget,
+  ) -> Result<u64> {
+    let Some(embed) = self
+      .dir
+      .borrow()
+      .table_by_id(meta.tenant_id, meta.db_id, meta.table_id)
+      .cloned()
+    else {
+      return Ok(0);
+    };
+    let gin_li = self.tier2.gin_snapshot_li_for_table(meta.table_id.get());
+    let hnsw_li = self.tier2.hnsw_snapshot_li_for_table(meta.table_id.get());
+    let ext_li = catalog_store::encode_table_ext(
+      embed.identity_col,
+      &embed.fk_li,
+      part_entry,
+      &gin_li,
+      &hnsw_li,
+    );
+    self
+      .persist_table_ext_with_gc(meta, &ext_li, Some(expected_table_version), task_li, budget)
       .await
   }
 
@@ -234,7 +238,7 @@ impl EngineCtx {
       hnsw_li,
     );
     self
-      .persist_table_ext_with_gc(meta, &ext_li, task_li, budget)
+      .persist_table_ext_with_gc(meta, &ext_li, None, task_li, budget)
       .await
   }
 
@@ -243,15 +247,20 @@ impl EngineCtx {
     &self,
     meta: &TableMeta,
     ext_li: &TableExtList,
+    expected_table_version: Option<u64>,
     task_li: Vec<GcTask>,
     budget: TimeoutBudget,
   ) -> Result<u64> {
     let (commit_ts, committed_li) = catalog_store::put_table_with_gc(
       &self.catalog,
-      meta,
-      self.db_epoch(meta.tenant_id, meta.db_id),
-      ext_li,
-      task_li,
+      catalog_store::PutTableGcReq {
+        meta,
+        catalog_epoch: self.db_epoch(meta.tenant_id, meta.db_id),
+        ext_li,
+        expected_table_version,
+        bump_schema_ver: expected_table_version.is_some(),
+        task_li,
+      },
       budget,
     )
     .await?;

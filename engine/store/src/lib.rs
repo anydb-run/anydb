@@ -22,7 +22,7 @@ pub use datum::{
 };
 pub use error::{Error, Result, SQLSTATE_READ_ONLY_TXN};
 pub use scope::{decode_epoch, index_scope_range, row_prefix, row_scope_range, ssi_epoch_key};
-pub use store::TableStore;
+pub use store::{MoveDestImage, MoveIndexEntry, SourceIndexKeyLi, TableStore};
 pub use txn::{
   SqlTxn,
   types::{

@@ -194,8 +194,9 @@ pub struct SchemeCfg {
   pub key_col_li: Vec<ColId>,
   /// Declared value family of every key column.
   ///
-  /// An empty list keeps the legacy inference from attached bounds; a declared
-  /// list enforces the type even for `HASH` and fully detached schemes.
+  /// Supplied via [`SchemeCfg::with_key_kind_li`]; must match
+  /// [`SchemeCfg::key_col_li`] in length so even `HASH` and empty schemes know
+  /// their key column families.
   pub key_kind_li: Vec<ValueKind>,
   /// Strategy of this level.
   pub strategy: PartitionStrategy,
@@ -208,7 +209,7 @@ pub struct SchemeCfg {
 }
 
 impl SchemeCfg {
-  /// Builds a scheme with inferred key types.
+  /// Builds a scheme configuration with empty [`SchemeCfg::key_kind_li`].
   pub fn new(
     name: impl Into<LocalHipStr<'static>>,
     root_table_id: u64,

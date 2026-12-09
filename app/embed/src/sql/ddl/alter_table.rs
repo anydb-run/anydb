@@ -12,7 +12,7 @@ use super::{
   database_role::require_table_owner,
   parse_table::{bit_typmod, bit_typmod_from_str, ident_in_text},
   parse_util::{column_type, extract_add_col_type, node_list_name},
-  partition_spec::{parse_added_col_name, parse_part_bound, strip_partition_by},
+  partition_spec::{parse_added_col_name, parse_part_bound_for, strip_partition_by},
   prelude::*,
   storage::index_gc_range,
 };
@@ -486,7 +486,12 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
             meta.table_version = meta.table_version.saturating_add(1);
             meta
           };
-          let bound = parse_part_bound(strip_partition_by(&bound_raw))?;
+          let key_kind_li = engine
+            .tier2
+            .part_snapshot_for_table(auth.tenant_id, auth.db_id, parent_meta.table_id.get())
+            .map(|snap| snap.key_kind_li)
+            .unwrap_or_default();
+          let bound = parse_part_bound_for(strip_partition_by(&bound_raw), &key_kind_li)?;
           // Persist the child descriptor before registering the attachment.
           let child_part = engine.tier2.part_snapshot_for_table(
             auth.tenant_id,

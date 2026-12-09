@@ -24,6 +24,37 @@ use crate::{
 /// Inline capacity of the value pairs one row rebuilds from.
 const ROW_VALUE_INLINE: usize = 16;
 
+/// One encoded index entry prepared for cross-partition row movement.
+pub struct MoveIndexEntry {
+  /// Catalog index identifier.
+  pub index_id: i64,
+  /// Fully encoded physical index key.
+  pub key: Vec<u8>,
+  /// Encoded index value.
+  pub value: Vec<u8>,
+  /// Whether any key column is SQL `NULL`.
+  pub has_null: bool,
+  /// Whether the index enforces uniqueness.
+  pub unique: bool,
+  /// Key columns in declaration order.
+  pub key_col_li: Vec<ColId>,
+  /// Whether SQL `NULL`s compare equal in this index.
+  pub nulls_not_distinct: bool,
+}
+
+/// Old `(index_id, key)` pairs deleted during cross-partition row movement.
+pub type SourceIndexKeyLi = Vec<(i64, Vec<u8>)>;
+
+/// Prepared destination row payload and secondary-index entries for a move.
+pub struct MoveDestImage {
+  /// Encoded destination physical row key.
+  pub row_key: Vec<u8>,
+  /// Encoded destination Row v2 payload.
+  pub raw: Vec<u8>,
+  /// Maintained index entries to write into the destination partition.
+  pub index_li: Vec<MoveIndexEntry>,
+}
+
 impl TableStore {
   /// Writes one already-encoded row without touching secondary indexes.
   pub fn put_row(
@@ -255,6 +286,76 @@ impl TableStore {
       row_write_cnt: 1,
     });
     Ok(true)
+  }
+
+  /// Decodes old secondary-index keys that a cross-partition move must delete.
+  pub fn move_source_index_li(&self, old_raw: &[u8], handle: &Handle) -> Result<SourceIndexKeyLi> {
+    self.check_writable()?;
+    if self.maintain_pos_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let row = Row::from_field_li(self.decode(old_raw, &self.delete_projection)?);
+    let mut out = Vec::with_capacity(self.maintain_pos_li.len());
+    for &pos in &self.maintain_pos_li {
+      let Some((spec, state)) = self.maintain_spec(pos) else {
+        continue;
+      };
+      if !state.maintains_delete() {
+        continue;
+      }
+      if let Some(key) = spec.key_of(&row, handle)? {
+        let index_id = i64::try_from(spec.index_id.get()).unwrap_or(i64::MAX);
+        out.push((index_id, key));
+      }
+    }
+    Ok(out)
+  }
+
+  /// Materializes the destination Row v2 payload and index entries for a move.
+  pub fn move_dest_image(
+    &self,
+    txn: &SqlTxn,
+    handle: &Handle,
+    value_li: &[(ColId, OwnedDatum)],
+  ) -> Result<MoveDestImage> {
+    self.check_writable()?;
+    let row = self.build_row(value_li);
+    let raw = encode_row_xmin(row.field_li(), write_xmin(txn))?;
+    let row_key = self.row_key(handle);
+    let mut index_li = Vec::with_capacity(self.maintain_pos_li.len());
+    for &pos in &self.maintain_pos_li {
+      let Some((spec, state)) = self.maintain_spec(pos) else {
+        continue;
+      };
+      if !state.maintains_write() {
+        continue;
+      }
+      let Some(mutation) = Maintainer::with_state(spec, state).on_insert(&row, handle)? else {
+        continue;
+      };
+      let Some(value) = mutation.value else {
+        continue;
+      };
+      let strict =
+        strict_unique_assertion(spec, &KvMutation::put(mutation.key.clone(), value.clone()))
+          .is_some();
+      let has_null = spec.unique && !spec.nulls_not_distinct && !strict;
+      let index_id = i64::try_from(spec.index_id.get()).unwrap_or(i64::MAX);
+      index_li.push(MoveIndexEntry {
+        index_id,
+        key: mutation.key,
+        value,
+        has_null,
+        unique: spec.unique,
+        key_col_li: spec.key_col_li.clone(),
+        nulls_not_distinct: spec.nulls_not_distinct,
+      });
+    }
+    Ok(MoveDestImage {
+      row_key,
+      raw,
+      index_li,
+    })
   }
 
   /// Builds the reusable backfill specification of one index.

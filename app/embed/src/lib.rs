@@ -36,7 +36,9 @@ pub mod engine;
 #[cfg(feature = "pg")]
 pub mod instance;
 #[cfg(feature = "pg")]
-pub(crate) mod partition_host;
+pub mod partition_host;
+#[cfg(feature = "pg")]
+pub(crate) mod partition_move;
 #[cfg(feature = "pg")]
 pub(crate) mod pl_host;
 #[cfg(feature = "pg")]

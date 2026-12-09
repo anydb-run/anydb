@@ -3,6 +3,7 @@
 use core::mem::take;
 
 use super::*;
+use crate::partition_move::{PartitionMoveReq, move_partitioned_row};
 
 struct UpdateRow {
   part_name: String,
@@ -484,7 +485,24 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
           ));
         }
       }
-      if moved || new_key != old_key {
+      if moved && is_partitioned {
+        move_partitioned_row(PartitionMoveReq {
+          engine: bridge.engine,
+          auth: bridge.auth,
+          budget: bridge.budget,
+          txn: &mut txn,
+          parent_meta: &table,
+          old_store: &old_store,
+          old_handle: &old_key,
+          old_val_li: &value_li,
+          old_raw_opt: fresh_raw_opt.as_deref(),
+          dest_store,
+          new_handle: &new_key,
+          dest_row: &dest_row,
+          new_val_li: &new_value_li,
+        })
+        .await?;
+      } else if moved || new_key != old_key {
         old_store
           .delete_with_old(&mut txn, &old_key, fresh_raw_opt.as_deref())
           .await

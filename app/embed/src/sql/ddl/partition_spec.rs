@@ -1,6 +1,9 @@
 //! Partition clause and bound parsing.
 
+use anydb_partition::{FloatKey, ValueKind};
+
 use super::prelude::*;
+use crate::tier2::parse_decimal_key;
 
 pub(super) fn strip_partition_by(raw: &str) -> &str {
   let upper = raw.to_ascii_uppercase();
@@ -69,7 +72,7 @@ pub(super) fn parse_partition_of(raw: &str) -> Option<(String, String, String)> 
   Some((child_name, parent_name, bound_part.trim().to_owned()))
 }
 
-pub(super) fn parse_part_bound(raw: &str) -> PgResult<PartBound> {
+pub(super) fn parse_part_bound_for(raw: &str, key_kind_li: &[ValueKind]) -> PgResult<PartBound> {
   let upper = raw.to_ascii_uppercase();
   if upper.trim() == "DEFAULT" {
     return Ok(PartBound::Default);
@@ -79,7 +82,8 @@ pub(super) fn parse_part_bound(raw: &str) -> PgResult<PartBound> {
       .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "missing IN (...)"))?;
     let mut tuple_li = Vec::new();
     for tok in inner.split(',') {
-      tuple_li.push(vec![parse_part_value(tok)?]);
+      let kind = key_kind_li.first().copied();
+      tuple_li.push(vec![parse_part_value_for(tok, kind)?]);
     }
     return Ok(PartBound::List { value_li: tuple_li });
   }
@@ -91,12 +95,20 @@ pub(super) fn parse_part_bound(raw: &str) -> PgResult<PartBound> {
       .find("TO")
       .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "TO"))?;
     let lower_raw = raw[from_pos + 4..to_pos].trim();
-    let lower_tok = balanced_paren_inner(lower_raw).unwrap_or(lower_raw).trim();
+    let lower_inner = balanced_paren_inner(lower_raw).unwrap_or(lower_raw).trim();
     let upper_raw = raw[to_pos + 2..].trim();
-    let upper_tok = balanced_paren_inner(upper_raw).unwrap_or(upper_raw).trim();
+    let upper_inner = balanced_paren_inner(upper_raw).unwrap_or(upper_raw).trim();
+    let mut lower = Vec::new();
+    for (idx, tok) in lower_inner.split(',').enumerate() {
+      lower.push(parse_bound_value_for(tok, key_kind_li.get(idx).copied())?);
+    }
+    let mut upper_val = Vec::new();
+    for (idx, tok) in upper_inner.split(',').enumerate() {
+      upper_val.push(parse_bound_value_for(tok, key_kind_li.get(idx).copied())?);
+    }
     return Ok(PartBound::Range {
-      lower: vec![parse_bound_value(lower_tok)?],
-      upper: vec![parse_bound_value(upper_tok)?],
+      lower,
+      upper: upper_val,
     });
   }
   if upper.contains("WITH") && upper.contains("MODULUS") && upper.contains("REMAINDER") {
@@ -120,18 +132,76 @@ pub(super) fn parse_part_bound(raw: &str) -> PgResult<PartBound> {
   ))
 }
 
-pub(super) fn parse_part_value(tok: &str) -> PgResult<PartValue> {
+pub(super) fn parse_part_value_for(tok: &str, kind: Option<ValueKind>) -> PgResult<PartValue> {
   let t = tok.trim();
-  if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
-    return Ok(PartValue::Text(LocalHipStr::from(&t[1..t.len() - 1])));
+  let quoted = t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2;
+  let unquoted = if quoted { &t[1..t.len() - 1] } else { t };
+  if !quoted && unquoted.eq_ignore_ascii_case("NULL") {
+    return Ok(PartValue::Null);
   }
-  if let Ok(n) = t.parse::<i64>() {
-    return Ok(PartValue::Int(n));
+  match kind {
+    Some(ValueKind::Bool) => {
+      if unquoted.eq_ignore_ascii_case("TRUE") || unquoted.eq_ignore_ascii_case("T") {
+        return Ok(PartValue::Bool(true));
+      }
+      if unquoted.eq_ignore_ascii_case("FALSE") || unquoted.eq_ignore_ascii_case("F") {
+        return Ok(PartValue::Bool(false));
+      }
+      Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        format!("invalid boolean partition bound literal \"{t}\""),
+      ))
+    }
+    Some(ValueKind::Int) => unquoted.parse::<i64>().map(PartValue::Int).map_err(|_| {
+      pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        format!("invalid integer partition bound literal \"{t}\""),
+      )
+    }),
+    Some(ValueKind::Uint) => unquoted.parse::<u64>().map(PartValue::Uint).map_err(|_| {
+      pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        format!("invalid unsigned integer partition bound literal \"{t}\""),
+      )
+    }),
+    Some(ValueKind::Float) => unquoted
+      .parse::<f64>()
+      .map(|v| PartValue::Float(FloatKey::new(v)))
+      .map_err(|_| {
+        pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          format!("invalid float partition bound literal \"{t}\""),
+        )
+      }),
+    Some(ValueKind::Decimal) => parse_decimal_key(unquoted)
+      .map(PartValue::Decimal)
+      .ok_or_else(|| {
+        pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          format!("invalid decimal partition bound literal \"{t}\""),
+        )
+      }),
+    Some(ValueKind::Text) => Ok(PartValue::Text(LocalHipStr::from(unquoted))),
+    Some(ValueKind::Bytes) => Ok(PartValue::Bytes(unquoted.as_bytes().to_vec().into())),
+    Some(ValueKind::Null) | None => {
+      if quoted {
+        return Ok(PartValue::Text(LocalHipStr::from(unquoted)));
+      }
+      if t.eq_ignore_ascii_case("TRUE") {
+        return Ok(PartValue::Bool(true));
+      }
+      if t.eq_ignore_ascii_case("FALSE") {
+        return Ok(PartValue::Bool(false));
+      }
+      if let Ok(n) = t.parse::<i64>() {
+        return Ok(PartValue::Int(n));
+      }
+      Ok(PartValue::Text(LocalHipStr::from(t.trim_matches('\''))))
+    }
   }
-  Ok(PartValue::Text(LocalHipStr::from(t.trim_matches('\''))))
 }
 
-pub(super) fn parse_bound_value(tok: &str) -> PgResult<BoundValue> {
+pub(super) fn parse_bound_value_for(tok: &str, kind: Option<ValueKind>) -> PgResult<BoundValue> {
   let t = tok.trim();
   if t.eq_ignore_ascii_case("MINVALUE") {
     return Ok(BoundValue::Min);
@@ -139,7 +209,7 @@ pub(super) fn parse_bound_value(tok: &str) -> PgResult<BoundValue> {
   if t.eq_ignore_ascii_case("MAXVALUE") {
     return Ok(BoundValue::Max);
   }
-  Ok(BoundValue::Value(parse_part_value(t)?))
+  Ok(BoundValue::Value(parse_part_value_for(t, kind)?))
 }
 
 pub(super) fn parse_added_col_name(lower: &str) -> String {

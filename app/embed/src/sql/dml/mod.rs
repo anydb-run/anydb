@@ -104,8 +104,8 @@ use default::{
   reject_generated_update_col,
 };
 use delete::run_delete;
-pub(crate) use encode::{coerce_for_column, col_pos_map, remap_row_if_needed};
-use encode::{col_set, col_value, full_row, remap_col_li, row_value_li, same_col_set};
+pub(crate) use encode::{coerce_for_column, col_pos_map, col_value, remap_row_if_needed};
+use encode::{col_set, full_row, remap_col_li, row_value_li, same_col_set};
 use insert::{InsertReq, run_insert};
 use merge::run_merge;
 use partition::{collect_target_store_li, resolve_target_partition};

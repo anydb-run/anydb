@@ -27,7 +27,7 @@ pub(crate) use self::{
     persist_role_default_role, persist_table_acl,
   },
   codec::{decode_table_ext, encode_policy_payload, encode_table_ext, encode_trigger_payload},
-  txn::{delete_table_with_gc, put_table_with_gc},
+  txn::{PutTableGcReq, delete_table_with_gc, put_table_with_gc},
 };
 use crate::{
   engine::{

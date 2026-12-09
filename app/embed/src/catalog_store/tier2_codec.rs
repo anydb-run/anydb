@@ -6,8 +6,8 @@ use anydb_base::{
 use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
 use anydb_partition::{
-  BoundValue, DecimalKey, FloatKey, PartBound, PartValue, PartitionMeta, PartitionStrategy,
-  ValueKind,
+  BoundValue, DecimalKey, FloatKey, PartBound, PartValue, PartitionMeta, PartitionState,
+  PartitionStrategy, ValueKind,
 };
 use anydb_plan::{
   ForeignKey, PolicyMeta,
@@ -408,12 +408,14 @@ pub(crate) fn encode_part_snapshot(w: &mut Vec<u8>, part: &PartEntrySnapshot) {
       put_u32(w, modulus);
     }
   }
+  put_u64(w, part.schema_epoch);
   put_len(w, part.child_li.len());
   for (child_name, meta, bound) in &part.child_li {
     put_str(w, child_name);
     put_u64(w, meta.table_id);
     put_i64(w, meta.phys_table_id);
     put_opt_tier(w, meta.tier_policy);
+    encode_part_state(w, meta.state);
     encode_part_bound(w, bound);
   }
 }
@@ -438,17 +440,20 @@ pub(crate) fn decode_part_snapshot(r: &mut Reader<'_>) -> Result<PartEntrySnapsh
     2 => PartitionStrategy::Hash { modulus: r.u32()? },
     _ => return Err(corrupt("invalid partition strategy")),
   };
-  let child_cnt = r.bounded_len(22)?;
+  let schema_epoch = r.u64()?;
+  let child_cnt = r.bounded_len(23)?;
   let mut child_li = Vec::with_capacity(child_cnt);
   for _ in 0..child_cnt {
     let child_name = r.string()?;
     let table_id = r.u64()?;
     let phys_table_id = r.i64()?;
     let tier_policy = decode_opt_tier(r)?;
+    let state = decode_part_state(r)?;
     let mut meta = PartitionMeta::new(child_name.clone(), table_id, phys_table_id);
     if let Some(policy) = tier_policy {
       meta = meta.with_tier_policy(policy);
     }
+    meta.state = state;
     let bound = decode_part_bound(r)?;
     child_li.push((child_name, meta, bound));
   }
@@ -459,9 +464,29 @@ pub(crate) fn decode_part_snapshot(r: &mut Reader<'_>) -> Result<PartEntrySnapsh
     key_col_li,
     key_kind_li,
     strategy,
-    schema_epoch: 0,
+    schema_epoch,
     child_li,
   })
+}
+
+fn encode_part_state(w: &mut Vec<u8>, state: PartitionState) {
+  match state {
+    PartitionState::Attached => w.push(0),
+    PartitionState::PendingDetach { fence_ts } => {
+      w.push(1);
+      put_u64(w, fence_ts);
+    }
+    PartitionState::Detached => w.push(2),
+  }
+}
+
+fn decode_part_state(r: &mut Reader<'_>) -> Result<PartitionState> {
+  match r.u8()? {
+    0 => Ok(PartitionState::Attached),
+    1 => Ok(PartitionState::PendingDetach { fence_ts: r.u64()? }),
+    2 => Ok(PartitionState::Detached),
+    _ => Err(corrupt("invalid partition state")),
+  }
 }
 
 /// Stable byte tag of one partition key value family.

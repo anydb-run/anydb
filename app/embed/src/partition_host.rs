@@ -10,16 +10,17 @@
 use std::time::Instant;
 
 use anydb_base::{
-  ColId, DatabaseId, KeyBound, TableId, TenantId, TimeoutBudget, strinc, tso_physical_ms,
+  ColId, DatabaseId, KeyBound, TableId, TenantId, TimeoutBudget, TimeoutKind, strinc,
+  tso_physical_ms,
 };
 use anydb_catalog::{NodeLease, TableMeta, node_lease_prefix};
-use anydb_ddl::{GcQueue, GcTask, physical_range_li};
+use anydb_ddl::{Error as DdlError, GcQueue, GcTask, physical_range_li};
 use anydb_kv::{KvClient, ReadMode, ScanReq as KvScanReq};
 use anydb_partition::{
   DestroyHost, Error as AnydbPartitionError, PartBound, PartitionCatalogReq, PartitionHost,
   PartitionState, ScanPartOutcome, ScanReq, ScanRow,
 };
-use anydb_store::TableStore;
+use anydb_store::{Error as StoreError, TableStore};
 use hipstr::LocalHipStr;
 
 use crate::{
@@ -29,8 +30,11 @@ use crate::{
   tier2::datum_to_part_value,
 };
 
+/// Bounded page size when scanning a default partition during attach validation.
+const MATCH_SCAN_PAGE: u32 = 1_024;
+
 /// Host implementation bound to one root table of one embedded engine.
-pub(crate) struct EmbedPartitionHost<'a> {
+pub struct EmbedPartitionHost<'a> {
   engine: &'a EngineCtx,
   tenant_id: u64,
   db_id: u64,
@@ -39,7 +43,7 @@ pub(crate) struct EmbedPartitionHost<'a> {
 
 impl<'a> EmbedPartitionHost<'a> {
   /// Binds the host to one logical root table.
-  pub(crate) fn new(engine: &'a EngineCtx, tenant_id: u64, db_id: u64, root_table_id: u64) -> Self {
+  pub fn new(engine: &'a EngineCtx, tenant_id: u64, db_id: u64, root_table_id: u64) -> Self {
     Self {
       engine,
       tenant_id,
@@ -78,14 +82,13 @@ impl<'a> EmbedPartitionHost<'a> {
   fn key_col_li_of(&self, phys_table_id: i64) -> Option<Vec<ColId>> {
     let tenant = TenantId::new(self.tenant_id);
     let db = DatabaseId::new(self.db_id);
-    let table_id_li: Vec<u64> = self
-      .engine
-      .dir
-      .borrow()
-      .table_li(tenant, db)
-      .map(|(_, embed)| embed.meta.table_id.get())
-      .collect();
-    for table_id in table_id_li {
+    let mut stack = vec![self.root_table_id];
+    let mut steps = 0_usize;
+    while let Some(table_id) = stack.pop() {
+      steps = steps.saturating_add(1);
+      if steps > 1_024 {
+        break;
+      }
       let Some(snapshot) = self
         .engine
         .tier2
@@ -93,12 +96,16 @@ impl<'a> EmbedPartitionHost<'a> {
       else {
         continue;
       };
-      if snapshot
-        .child_li
-        .iter()
-        .any(|(_, meta, _)| meta.phys_table_id == phys_table_id)
+      if snapshot.root_phys_table_id == phys_table_id
+        || snapshot
+          .child_li
+          .iter()
+          .any(|(_, meta, _)| meta.phys_table_id == phys_table_id)
       {
         return Some(snapshot.key_col_li);
+      }
+      for (_, meta, _) in snapshot.child_li {
+        stack.push(meta.table_id);
       }
     }
     None
@@ -203,29 +210,42 @@ impl<'a> EmbedPartitionHost<'a> {
       return Ok(0);
     }
     let store = TableStore::new(meta.clone(), handle_col(&meta))?;
-    let projection = store.full_projection();
     let mut txn = self.engine.begin_aux_txn(budget).await?;
-    let row_li = store
-      .scan(&mut txn, None, None, u32::MAX, &projection)
-      .await?;
+    let (mut cursor, stop) = store.row_span(None, None);
     let mut matched = 0_u64;
-    for (_, val_li) in row_li {
-      let mut tuple = Vec::with_capacity(key_col_li.len());
-      let mut complete = true;
-      for col_id in &key_col_li {
-        let Some((_, datum)) = val_li.iter().find(|(id, _)| id == col_id) else {
-          complete = false;
-          break;
-        };
-        let Some(value) = datum_to_part_value(datum) else {
-          complete = false;
-          break;
-        };
-        tuple.push(value);
+    loop {
+      let pair_li = txn.scan(&cursor, &stop, MATCH_SCAN_PAGE).await?;
+      let page_len = pair_li.len();
+      let Some(mut last_key) = pair_li.last().map(|(key, _)| key.clone()) else {
+        break;
+      };
+      for (_, raw) in pair_li {
+        let val_li = store.decode(&raw, &key_col_li)?;
+        let mut tuple = Vec::with_capacity(key_col_li.len());
+        let mut complete = true;
+        for col_id in &key_col_li {
+          let Some((_, datum)) = val_li.iter().find(|(id, _)| id == col_id) else {
+            complete = false;
+            break;
+          };
+          let Some(value) = datum_to_part_value(datum) else {
+            complete = false;
+            break;
+          };
+          tuple.push(value);
+        }
+        if complete && bound_li.iter().any(|bound| bound.matches(&tuple)) {
+          matched = matched.saturating_add(1);
+        }
       }
-      if complete && bound_li.iter().any(|bound| bound.matches(&tuple)) {
-        matched = matched.saturating_add(1);
+      if page_len < MATCH_SCAN_PAGE as usize {
+        break;
       }
+      last_key.push(0);
+      if !stop.is_empty() && last_key >= stop {
+        break;
+      }
+      cursor = last_key;
     }
     Ok(matched)
   }
@@ -264,33 +284,32 @@ impl<'a> EmbedPartitionHost<'a> {
     &mut self,
     req: PartitionCatalogReq<'_>,
     budget: TimeoutBudget,
-  ) -> Result<u64> {
+  ) -> anydb_partition::Result<u64> {
     if req.tenant_id != self.tenant_id || req.db_id != self.db_id {
-      return Err(Error::Session(String::from(
+      return Err(AnydbPartitionError::Host(
         "partition transition escaped its database",
-      )));
+      ));
     }
+    let tenant = TenantId::new(self.tenant_id);
+    let db = DatabaseId::new(self.db_id);
     let mut snapshot = self
       .engine
       .tier2
-      .part_snapshot_for_table(
-        TenantId::new(self.tenant_id),
-        DatabaseId::new(self.db_id),
-        self.root_table_id,
-      )
-      .ok_or_else(|| Error::Session(String::from("partition scheme disappeared")))?;
+      .part_snapshot_for_table(tenant, db, self.root_table_id)
+      .ok_or(AnydbPartitionError::Host("partition scheme disappeared"))?;
     if snapshot.schema_epoch != req.expected_schema_epoch {
-      return Err(Error::Session(String::from(
-        "concurrent partition ddl changed the scheme epoch",
-      )));
+      return Err(AnydbPartitionError::CatalogEpochChanged {
+        expected: req.expected_schema_epoch,
+        actual: snapshot.schema_epoch,
+      });
     }
     snapshot.schema_epoch = req.schema_epoch;
     match req.state {
       PartitionState::Attached | PartitionState::PendingDetach { .. } => {
         let Some(mut meta) = req.partition_meta else {
-          return Err(Error::Session(String::from(
+          return Err(AnydbPartitionError::InvalidBound(
             "partition transition is missing its descriptor",
-          )));
+          ));
         };
         meta.state = req.state;
         let name = meta.name.to_string();
@@ -301,9 +320,11 @@ impl<'a> EmbedPartitionHost<'a> {
         {
           slot.1 = meta;
         } else {
-          // The transition carries the routing bound explicitly; never fall
-          // back to an inferred default that could silently misroute rows.
-          let bound = req.bound.clone().unwrap_or(PartBound::Default);
+          let Some(bound) = req.bound.clone() else {
+            return Err(AnydbPartitionError::InvalidBound(
+              "partition transition is missing its routing bound",
+            ));
+          };
           snapshot.child_li.push((name, meta, bound));
         }
       }
@@ -325,33 +346,17 @@ impl<'a> EmbedPartitionHost<'a> {
         }
       }
     }
-    let mut meta = self.root_meta()?;
-    meta.table_version = meta.table_version.saturating_add(1);
-    // Re-read the durable root descriptor before committing. The version CAS in
-    // `put_table_with_gc` is the final authority, but checking here reports a
-    // concurrent partition DDL as such instead of as a generic commit conflict,
-    // and rejects a transition whose expected catalog version is already behind
-    // the durable descriptor.
-    let backend = self.engine.try_kv_backend()?;
-    let fresh = anydb_ddl::load_table(
-      &backend,
-      self.tenant_id,
-      self.db_id,
-      meta.schema_id.get(),
-      meta.table_id.get(),
-      budget,
-    )
-    .await
-    .map_err(Error::Ddl)?;
-    if fresh.is_none_or(|current| current.table_version.checked_add(1) != Some(meta.table_version))
-    {
-      return Err(Error::Session(String::from(
-        "concurrent partition ddl changed the table version",
-      )));
-    }
+    let mut meta = self.root_meta().map_err(part_err)?;
+    let prev_version = meta.table_version;
+    meta.table_version = prev_version.saturating_add(1);
     let mut task_li = Vec::with_capacity(req.destroy_phys_li.len());
     for phys in &req.destroy_phys_li {
-      let task_id = self.engine.tso.tso().await?;
+      let task_id = self
+        .engine
+        .tso
+        .tso()
+        .await
+        .map_err(AnydbPartitionError::Kv)?;
       task_li.push(GcTask::new(
         task_id,
         self.tenant_id,
@@ -363,21 +368,33 @@ impl<'a> EmbedPartitionHost<'a> {
     }
     let commit_ts = self
       .engine
-      .persist_table_meta_with_part_and_gc(&meta, Some(&snapshot), task_li, budget)
-      .await?;
-    // A two-phase transition commits twice; the next CAS must observe the
-    // epoch this commit published.
-    self.engine.tier2.set_partition_schema_epoch(
-      TenantId::new(self.tenant_id),
-      DatabaseId::new(self.db_id),
-      meta.name.as_str(),
-      req.schema_epoch,
-    );
-    if let Some(embed) = self.engine.dir.borrow_mut().table_mut(
-      TenantId::new(self.tenant_id),
-      DatabaseId::new(self.db_id),
-      meta.name.as_str(),
-    ) {
+      .persist_table_meta_with_part_and_gc_cas(
+        &meta,
+        prev_version,
+        Some(&snapshot),
+        task_li,
+        budget,
+      )
+      .await
+      .map_err(part_err)?;
+    // Refresh both schema_epoch and child states in tier2 after storage accepts
+    // the CAS commit so subsequent multi-step transitions observe them.
+    if let Err(err) = self
+      .engine
+      .tier2
+      .restore_partition_snapshot(tenant, db, &snapshot)
+    {
+      log::warn!(
+        "failed to refresh partition snapshot {}: {err}",
+        snapshot.parent
+      );
+    }
+    if let Some(embed) = self
+      .engine
+      .dir
+      .borrow_mut()
+      .table_mut(tenant, db, meta.name.as_str())
+    {
       embed.meta = meta;
     }
     Ok(commit_ts)
@@ -437,10 +454,7 @@ impl PartitionHost for EmbedPartitionHost<'_> {
     req: PartitionCatalogReq<'_>,
     budget: TimeoutBudget,
   ) -> anydb_partition::Result<u64> {
-    self
-      .commit_catalog_inner(req, budget)
-      .await
-      .map_err(part_err)
+    self.commit_catalog_inner(req, budget).await
   }
 }
 
@@ -449,6 +463,31 @@ fn part_err(err: Error) -> anydb_partition::Error {
   match err {
     Error::Catalog(cause) => AnydbPartitionError::Catalog(cause),
     Error::Kv(cause) => AnydbPartitionError::Kv(cause),
+    Error::Store(cause) => match cause {
+      StoreError::Kv(kv) => AnydbPartitionError::Kv(kv),
+      StoreError::Catalog(cat) => AnydbPartitionError::Catalog(cat),
+      StoreError::Tuple(tup) => AnydbPartitionError::Tuple(tup),
+      StoreError::Base(base) => AnydbPartitionError::Base(base),
+      StoreError::Serialization(_) => AnydbPartitionError::Host("store serialization conflict"),
+      StoreError::LockUnavailable(_) => AnydbPartitionError::Host("row lock is unavailable"),
+      _ => AnydbPartitionError::Host("embedded table store operation failed"),
+    },
+    Error::Ddl(cause) => match cause {
+      DdlError::Kv(kv) => AnydbPartitionError::Kv(kv),
+      DdlError::Catalog(cat) => AnydbPartitionError::Catalog(cat),
+      DdlError::Timeout(kind) => AnydbPartitionError::Timeout(kind),
+      DdlError::UniqueViolation(idx) => {
+        AnydbPartitionError::UniqueViolation(i64::try_from(idx).unwrap_or(i64::MAX))
+      }
+      _ => AnydbPartitionError::Host("embedded ddl operation failed"),
+    },
+    Error::Session(msg) => {
+      if msg.contains("timeout") || msg.contains("expired") {
+        AnydbPartitionError::Timeout(TimeoutKind::Statement)
+      } else {
+        AnydbPartitionError::Host("embedded session state mismatch")
+      }
+    }
     _ => AnydbPartitionError::Host("embedded partition host operation failed"),
   }
 }

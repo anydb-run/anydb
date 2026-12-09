@@ -17,6 +17,7 @@ use anydb_base::{ColId, KeyBound, KeyRange, OwnedDatum, ScopeId, SqlType, strinc
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, TableMeta};
 use anydb_index::{EXPR_MAGIC, Handle, IndexSpec, compile_expr, index_range};
 use smallvec::SmallVec;
+pub use write::{MoveDestImage, MoveIndexEntry, SourceIndexKeyLi};
 
 use crate::{
   datum::{

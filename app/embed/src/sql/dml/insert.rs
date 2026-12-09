@@ -1,6 +1,7 @@
 //! `INSERT ... [ON CONFLICT ...] [RETURNING ...]` execution.
 
 use super::*;
+use crate::partition_move::{PartitionMoveReq, move_partitioned_row};
 
 /// Inputs of one `INSERT` execution.
 pub(super) struct InsertReq<'a> {
@@ -528,7 +529,24 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
             })
             .await?;
           }
-          if moved || updated_key != existing_handle {
+          if moved && is_partitioned {
+            move_partitioned_row(PartitionMoveReq {
+              engine: bridge.engine,
+              auth: bridge.auth,
+              budget: bridge.budget,
+              txn: &mut txn,
+              parent_meta: &table,
+              old_store: target_store,
+              old_handle: &existing_handle,
+              old_val_li: &existing_parent,
+              old_raw_opt: None,
+              dest_store,
+              new_handle: &updated_key,
+              dest_row: &target_updated,
+              new_val_li: &updated_parent,
+            })
+            .await?;
+          } else if moved || updated_key != existing_handle {
             target_store
               .delete(&mut txn, &existing_handle)
               .await

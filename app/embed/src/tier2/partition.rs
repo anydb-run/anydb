@@ -107,8 +107,10 @@ impl Tier2State {
       }
     }
     for parent in touched {
-      if let Some(entry) = map.get_mut(&(tenant_id, db_id, parent.clone())) {
-        let _ = rebuild_partition_dir(&parent, entry);
+      if let Some(entry) = map.get_mut(&(tenant_id, db_id, parent.clone()))
+        && let Err(err) = rebuild_partition_dir(&parent, entry)
+      {
+        log::warn!("failed to rebuild partition directory for {parent}: {err}");
       }
     }
     let _ = map.remove(&(tenant_id, db_id, lower));
@@ -147,10 +149,64 @@ impl Tier2State {
       }
     }
     for parent in touched {
-      if let Some(entry) = map.get_mut(&(tenant_id, db_id, parent.clone())) {
-        let _ = rebuild_partition_dir(&parent, entry);
+      if let Some(entry) = map.get_mut(&(tenant_id, db_id, parent.clone()))
+        && let Err(err) = rebuild_partition_dir(&parent, entry)
+      {
+        log::warn!("failed to rebuild partition directory for {parent}: {err}");
       }
     }
+  }
+
+  /// Restores a persisted partition snapshot losslessly, preserving `schema_epoch`,
+  /// `PartitionState`, `TierPolicy`, and `key_kind_li`.
+  pub(crate) fn restore_partition_snapshot(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    part: &PartEntrySnapshot,
+  ) -> Result<(), String> {
+    let part_li: Vec<Partition> = part
+      .child_li
+      .iter()
+      .map(|(_, meta, bound)| Partition::new(meta.clone(), bound.clone()))
+      .collect();
+    let cfg = SchemeCfg::new(
+      part.parent.as_str(),
+      part.root_table_id,
+      part.root_phys_table_id,
+      part.key_col_li.clone(),
+      part.strategy,
+    )
+    .with_owner(tenant_id.get(), db_id.get())
+    .with_key_kind_li(part.key_kind_li.clone());
+    let mut scheme = PartitionScheme::new(cfg, part_li).map_err(|err| err.to_string())?;
+    scheme.schema_epoch = part.schema_epoch;
+    self.part_map.borrow_mut().insert(
+      part_key(tenant_id, db_id, &part.parent),
+      PartitionEntry {
+        dir: PartitionDirectory::new(scheme),
+        tenant_id: tenant_id.get(),
+        db_id: db_id.get(),
+        root_table_id: part.root_table_id,
+        root_phys_table_id: part.root_phys_table_id,
+        key_col_li: part.key_col_li.clone(),
+        key_kind_li: part.key_kind_li.clone(),
+        strategy: part.strategy,
+        child_li: part.child_li.clone(),
+      },
+    );
+    Ok(())
+  }
+
+  /// Clones the full multi-level partition directory rooted at `parent`.
+  pub(crate) fn partition_tree(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    parent: &str,
+  ) -> Option<PartitionDirectory> {
+    let map = self.part_map.borrow();
+    build_scheme_tree(&map, tenant_id, db_id, parent, 0).map(PartitionDirectory::new)
   }
 
   /// Clones the routing directory of one registered partition scheme.
@@ -165,41 +221,6 @@ impl Tier2State {
       .borrow()
       .get(&part_key(tenant_id, db_id, parent))
       .map(|entry| entry.dir.clone())
-  }
-
-  /// Publishes a durable scheme epoch without changing the routing children.
-  ///
-  /// A multi-step transition (`begin_detach` then `poll_detach`) commits twice;
-  /// the second CAS must observe the epoch the first commit published.
-  pub(crate) fn set_partition_schema_epoch(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    parent: &str,
-    schema_epoch: u64,
-  ) {
-    let mut map = self.part_map.borrow_mut();
-    let Some(entry) = map.get_mut(&part_key(tenant_id, db_id, parent)) else {
-      return;
-    };
-    let part_li: Vec<Partition> = entry
-      .child_li
-      .iter()
-      .map(|(_, meta, bound)| Partition::new(meta.clone(), bound.clone()))
-      .collect();
-    let cfg = SchemeCfg::new(
-      parent,
-      entry.root_table_id,
-      entry.root_phys_table_id,
-      entry.key_col_li.clone(),
-      entry.strategy,
-    )
-    .with_owner(entry.tenant_id, entry.db_id)
-    .with_key_kind_li(entry.key_kind_li.clone());
-    if let Ok(mut scheme) = PartitionScheme::new(cfg, part_li) {
-      scheme.schema_epoch = schema_epoch;
-      entry.dir = PartitionDirectory::new(scheme);
-    }
   }
 
   /// Stores one routing transition and mirrors its children into the snapshot.
@@ -425,7 +446,42 @@ pub(crate) fn part_key(
   (tenant_id, db_id, table.to_ascii_lowercase())
 }
 
+fn build_scheme_tree(
+  map: &HashMap<(TenantId, DatabaseId, String), PartitionEntry>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  parent: &str,
+  depth: usize,
+) -> Option<PartitionScheme> {
+  const MAX_PART_DEPTH: usize = 16;
+  if depth >= MAX_PART_DEPTH {
+    return None;
+  }
+  let entry = map.get(&part_key(tenant_id, db_id, parent))?;
+  let mut part_li = Vec::with_capacity(entry.child_li.len());
+  for (child_name, meta, bound) in &entry.child_li {
+    let mut part = Partition::new(meta.clone(), bound.clone());
+    if let Some(sub) = build_scheme_tree(map, tenant_id, db_id, child_name, depth + 1) {
+      part = part.with_sub(sub);
+    }
+    part_li.push(part);
+  }
+  let cfg = SchemeCfg::new(
+    parent,
+    entry.root_table_id,
+    entry.root_phys_table_id,
+    entry.key_col_li.clone(),
+    entry.strategy,
+  )
+  .with_owner(entry.tenant_id, entry.db_id)
+  .with_key_kind_li(entry.key_kind_li.clone());
+  let mut scheme = PartitionScheme::new(cfg, part_li).ok()?;
+  scheme.schema_epoch = entry.dir.root().schema_epoch;
+  Some(scheme)
+}
+
 fn rebuild_partition_dir(parent: &str, entry: &mut PartitionEntry) -> Result<(), String> {
+  let epoch = entry.dir.root().schema_epoch;
   let part_li: Vec<Partition> = entry
     .child_li
     .iter()
@@ -440,7 +496,8 @@ fn rebuild_partition_dir(parent: &str, entry: &mut PartitionEntry) -> Result<(),
   )
   .with_owner(entry.tenant_id, entry.db_id)
   .with_key_kind_li(entry.key_kind_li.clone());
-  let scheme = PartitionScheme::new(cfg, part_li).map_err(|err| err.to_string())?;
+  let mut scheme = PartitionScheme::new(cfg, part_li).map_err(|err| err.to_string())?;
+  scheme.schema_epoch = epoch;
   entry.dir = PartitionDirectory::new(scheme);
   Ok(())
 }
@@ -450,10 +507,7 @@ fn rebuild_partition_dir(parent: &str, entry: &mut PartitionEntry) -> Result<(),
 /// The family must match what [`datum_to_part_value`] produces at routing
 /// time; an unsupported key type is rejected instead of silently falling back
 /// to bound inference.
-pub(crate) fn key_kind_li_for(
-  meta: &TableMeta,
-  key_col_li: &[ColId],
-) -> Result<Vec<ValueKind>, String> {
+pub fn key_kind_li_for(meta: &TableMeta, key_col_li: &[ColId]) -> Result<Vec<ValueKind>, String> {
   key_col_li
     .iter()
     .map(|col_id| {
@@ -461,15 +515,9 @@ pub(crate) fn key_kind_li_for(
         .column(*col_id)
         .ok_or_else(|| format!("partition key column {col_id:?} does not exist"))?;
       let kind = match col.pg_type {
-        SqlType::Bool
-        | SqlType::Int1
-        | SqlType::Int2
-        | SqlType::Int4
-        | SqlType::Int8
-        | SqlType::Int128 => ValueKind::Int,
-        SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128 => {
-          ValueKind::Uint
-        }
+        SqlType::Bool => ValueKind::Bool,
+        SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 => ValueKind::Int,
+        SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 => ValueKind::Uint,
         SqlType::Float4 | SqlType::Float8 => ValueKind::Float,
         SqlType::Numeric | SqlType::Money => ValueKind::Decimal,
         SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Char | SqlType::Name => {

@@ -3,7 +3,9 @@
 use super::{
   context::{DdlCtx, enum_oid_of, node_list_part_li, resolve_create_schema},
   parse_table::{like_source_name, parse_table_def, replace_ident},
-  partition_spec::{parse_part_bound, parse_partition_by, parse_partition_of, strip_partition_by},
+  partition_spec::{
+    parse_part_bound_for, parse_partition_by, parse_partition_of, strip_partition_by,
+  },
   prelude::*,
 };
 use crate::engine::TableAclPayload;
@@ -416,7 +418,12 @@ pub(super) async fn create_partition_child(
     })?;
   let sub_part = parse_partition_by(bound_raw);
   let bound_clean = strip_partition_by(bound_raw);
-  let bound = parse_part_bound(bound_clean)?;
+  let key_kind_li = engine
+    .tier2
+    .part_snapshot_for_table(auth.tenant_id, auth.db_id, parent_meta.table_id.get())
+    .map(|snap| snap.key_kind_li)
+    .unwrap_or_default();
+  let bound = parse_part_bound_for(bound_clean, &key_kind_li)?;
   let child_meta = create_table_from_parent(engine, auth, child_name, &parent_meta, budget).await?;
   engine
     .tier2

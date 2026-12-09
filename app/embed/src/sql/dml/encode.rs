@@ -389,7 +389,7 @@ pub(super) fn row_value_li(row: &[(ColId, OwnedDatum)]) -> Vec<OwnedDatum> {
 }
 
 /// Reads one column value out of a column-id keyed row.
-pub(super) fn col_value(row: &[(ColId, OwnedDatum)], col: ColId) -> OwnedDatum {
+pub(crate) fn col_value(row: &[(ColId, OwnedDatum)], col: ColId) -> OwnedDatum {
   row
     .iter()
     .find(|(id, _)| *id == col)
