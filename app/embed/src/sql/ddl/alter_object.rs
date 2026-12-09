@@ -488,8 +488,8 @@ pub(super) fn remap_index_for_child(
   // is the single registrable definition.
   out.kind = match &index.kind {
     IndexKind::Gin { raw } => {
-      let tokenizer = catalog_store::decode_gin_kind_raw(raw)
-        .map_or(TsConfig::Auto, |(_, tokenizer)| tokenizer);
+      let tokenizer =
+        catalog_store::decode_gin_kind_raw(raw).map_or(TsConfig::Auto, |(_, tokenizer)| tokenizer);
       IndexKind::Gin {
         raw: catalog_store::encode_gin_kind_raw(false, tokenizer),
       }

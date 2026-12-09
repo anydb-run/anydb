@@ -11,10 +11,7 @@ use anydb_fts::{GinConfig, GinDocAlloc, GinDocKey, GinWriteKey, ShardedGin, TiKv
 use anydb_fts_core::{TsConfig, TsVector, parse_or_tokenize_vector};
 use hio::sync::AbortToken;
 
-use crate::{
-  engine::EngineCtx,
-  error::Error as EmbedError,
-};
+use crate::{engine::EngineCtx, error::Error as EmbedError};
 
 /// Catalog and clock facts of one GIN build.
 pub(super) struct EmbedGinCfg {
@@ -46,17 +43,9 @@ pub(super) struct EmbedGinHost<'a, A: GinDocAlloc> {
 
 impl<'a, A: GinDocAlloc> EmbedGinHost<'a, A> {
   /// Builds a host over one index definition.
-  pub(super) fn new(
-    engine: &'a EngineCtx,
-    cfg: EmbedGinCfg,
-    alloc: &'a A,
-  ) -> DdlResult<Self> {
-    let gin_cfg = GinConfig::new(
-      cfg.phys_table_id,
-      IndexId::new(cfg.index_id),
-      cfg.scope_id,
-    )
-    .with_tokenizer(cfg.tokenizer);
+  pub(super) fn new(engine: &'a EngineCtx, cfg: EmbedGinCfg, alloc: &'a A) -> DdlResult<Self> {
+    let gin_cfg = GinConfig::new(cfg.phys_table_id, IndexId::new(cfg.index_id), cfg.scope_id)
+      .with_tokenizer(cfg.tokenizer);
     let gin = ShardedGin::new(gin_cfg)?;
     Ok(Self {
       engine,
@@ -109,11 +98,7 @@ impl<A: GinDocAlloc> GinBackfillHost for EmbedGinHost<'_, A> {
     // Postings must be durable before the executor publishes `Public`, so the
     // host owns and commits its own transaction instead of borrowing the
     // statement one.
-    let mut txn = self
-      .engine
-      .begin_aux_txn(budget)
-      .await
-      .map_err(embed_err)?;
+    let mut txn = self.engine.begin_aux_txn(budget).await.map_err(embed_err)?;
     let mut store = TiKvGinStore::new(&mut txn);
     let mut applied = 0;
     for (key, value) in page.row_li {
@@ -134,7 +119,6 @@ impl<A: GinDocAlloc> GinBackfillHost for EmbedGinHost<'_, A> {
       }
       applied += 1;
     }
-    drop(store);
     txn.commit().await?;
     Ok(applied)
   }

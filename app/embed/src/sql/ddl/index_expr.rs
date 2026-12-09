@@ -6,7 +6,7 @@ use core::ops::Range;
 use anydb_base::{ColId, OwnedDatum};
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_index::{compile_expr, encode_expr_with_params, remap_expr_slots};
-use anydb_plan::{PlanNode, Slot};
+use anydb_plan::{BoundValue, PlanNode, Slot};
 use hipstr::{LocalHipByt, LocalHipStr};
 
 use super::prelude::*;
@@ -250,11 +250,7 @@ impl ExprCloner<'_> {
       ExprNode::NullIf(left, right) => {
         ExprNode::NullIf(self.map_node(left)?, self.map_node(right)?)
       }
-      ExprNode::Cast {
-        arg,
-        to,
-        type_mod,
-      } => ExprNode::Cast {
+      ExprNode::Cast { arg, to, type_mod } => ExprNode::Cast {
         arg: self.map_node(arg)?,
         to,
         type_mod,
@@ -287,10 +283,10 @@ impl ExprCloner<'_> {
   /// Lowers a `Text` or `Bytea` literal slot into an owned parameter.
   fn param_value(&self, slot: u32) -> Option<OwnedDatum> {
     match self.slot_li.get(slot as usize)? {
-      Slot::Literal(anydb_plan::BoundValue::Text(text)) => {
+      Slot::Literal(BoundValue::Text(text)) => {
         Some(OwnedDatum::Text(LocalHipStr::from(text.as_str())))
       }
-      Slot::Literal(anydb_plan::BoundValue::Bytea(raw)) => {
+      Slot::Literal(BoundValue::Bytea(raw)) => {
         Some(OwnedDatum::Bytea(LocalHipByt::from(raw.as_slice())))
       }
       _ => None,

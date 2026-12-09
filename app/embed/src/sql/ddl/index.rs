@@ -35,8 +35,12 @@ pub(super) async fn exec_create_index(
     budget,
   } = *ctx;
   let table_part_li = node_list_part_li(arena, def.table);
-  let (schema_id, object_name) =
-    resolve_object_schema(engine, auth, &table_part_li, search_li, |schema_id, name| {
+  let (schema_id, object_name) = resolve_object_schema(
+    engine,
+    auth,
+    &table_part_li,
+    search_li,
+    |schema_id, name| {
       let dir = engine.dir.borrow();
       dir
         .table_in(auth.tenant_id, auth.db_id, schema_id, name)
@@ -44,16 +48,17 @@ pub(super) async fn exec_create_index(
         || dir
           .view_in(auth.tenant_id, auth.db_id, schema_id, name)
           .is_some_and(|entry| entry.materialized && entry.backing_table.is_some())
-    })
-    .ok_or_else(|| {
-      PgDiag::new(
-        SQLSTATE_UNDEFINED_TABLE,
-        format!(
-          "relation \"{}\" does not exist",
-          table_part_li.last().cloned().unwrap_or_default()
-        ),
-      )
-    })?;
+    },
+  )
+  .ok_or_else(|| {
+    PgDiag::new(
+      SQLSTATE_UNDEFINED_TABLE,
+      format!(
+        "relation \"{}\" does not exist",
+        table_part_li.last().cloned().unwrap_or_default()
+      ),
+    )
+  })?;
   // A materialized view stores its rows in a backing table. Indexing the view
   // attaches the index to that backing table, which is what `REFRESH ...
   // CONCURRENTLY` requires for its unique index.
@@ -340,9 +345,8 @@ pub(super) async fn exec_create_index(
   // expression or predicate still stored as SQL text keeps the in-memory
   // backfill too.
   let family_in_memory = is_hnsw && is_partitioned;
-  let use_ddl_executor = !is_only_part && !explicit_txn && !family_in_memory
-    && expr_binary
-    && pred_binary;
+  let use_ddl_executor =
+    !is_only_part && !explicit_txn && !family_in_memory && expr_binary && pred_binary;
 
   // A fallback HNSW build writes its graph nodes before the descriptor is
   // published, so the same object is registered after backfill.
@@ -629,33 +633,46 @@ pub(super) async fn exec_create_index(
         index: hnsw,
       });
     }
-    persist_fallback_index(
+    persist_fallback_index(FallbackPersistReq {
       engine,
       auth,
-      &table_meta,
-      &target_meta_li,
-      &new_index,
+      table_meta: &table_meta,
+      target_meta_li: &target_meta_li,
+      new_index: &new_index,
       is_only_part,
       is_partitioned,
       budget,
-    )
+    })
     .await?;
   }
 
   Ok(())
 }
 
-/// Persists the parent and child descriptors of one fallback index build.
-async fn persist_fallback_index(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  table_meta: &TableMeta,
-  target_meta_li: &[TableMeta],
-  new_index: &IndexMeta,
+/// Inputs of one fallback descriptor publish.
+struct FallbackPersistReq<'a> {
+  engine: &'a EngineCtx,
+  auth: &'a SessionIdentity,
+  table_meta: &'a TableMeta,
+  target_meta_li: &'a [TableMeta],
+  new_index: &'a IndexMeta,
   is_only_part: bool,
   is_partitioned: bool,
   budget: TimeoutBudget,
-) -> PgResult<()> {
+}
+
+/// Persists the parent and child descriptors of one fallback index build.
+async fn persist_fallback_index(req: FallbackPersistReq<'_>) -> PgResult<()> {
+  let FallbackPersistReq {
+    engine,
+    auth,
+    table_meta,
+    target_meta_li,
+    new_index,
+    is_only_part,
+    is_partitioned,
+    budget,
+  } = req;
   let Some(mut parent_embed) = engine
     .dir
     .borrow()

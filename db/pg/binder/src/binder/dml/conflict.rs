@@ -497,10 +497,9 @@ fn canonical_index_expr_li(
       return None;
     };
     let expr_key = canonical_index_expr(&parsed.arena, target.expr);
-    let (coll, opclass) = index
-      .key_attr_li
-      .first()
-      .map_or(("", ""), |attr| (attr.collation.as_str(), attr.opclass.as_str()));
+    let (coll, opclass) = index.key_attr_li.first().map_or(("", ""), |attr| {
+      (attr.collation.as_str(), attr.opclass.as_str())
+    });
     return Some(vec![format!("{expr_key}\x1f{coll}\x1f{opclass}")]);
   }
   let raw_str = from_utf8(raw).ok()?;

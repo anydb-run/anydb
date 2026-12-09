@@ -146,11 +146,13 @@ pub(super) async fn find_conflict(
     };
     let Some((found_handle, value_li)) = probe_spec_conflict(
       &spec,
-      store,
-      projection,
+      SpecProbe {
+        store,
+        projection,
+        handle,
+      },
       &index_row,
       &probe_handle,
-      handle,
       txn,
     )
     .await?
@@ -199,16 +201,26 @@ fn compile_binary_spec(table: &TableMeta, index: &IndexMeta) -> PgResult<Option<
   .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
 }
 
+/// Row and handle facts shared by one compiled-index probe.
+struct SpecProbe<'a> {
+  store: &'a TableStore,
+  projection: &'a [ColId],
+  handle: Option<&'a Handle>,
+}
+
 /// Probes one compiled unique index for the row that a new write would hit.
 async fn probe_spec_conflict(
   spec: &IndexSpec,
-  store: &TableStore,
-  projection: &[ColId],
+  probe: SpecProbe<'_>,
   index_row: &IndexRow,
   probe_handle: &Handle,
-  handle: Option<&Handle>,
   txn: &mut SqlTxn,
 ) -> PgResult<Option<(Handle, Vec<(ColId, OwnedDatum)>)>> {
+  let SpecProbe {
+    store,
+    projection,
+    handle,
+  } = probe;
   let Some(entry) = spec.entry(index_row, probe_handle).map_err(store_diag)? else {
     return Ok(None);
   };

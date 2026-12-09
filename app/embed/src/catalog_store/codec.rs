@@ -2,10 +2,9 @@
 
 use anydb_base::{ColId, DatabaseId, Oid, RoleId, SchemaId, SqlType, TableId};
 use anydb_catalog::{
-  EnumLabelMeta, EnumTypeMeta, MetaObject, PartitionMeta, PgTableExt, TableExt, TableExtList,
-  TableMeta,
+  EnumLabelMeta, EnumTypeMeta, IndexKind, MetaObject, PartitionMeta, PgTableExt, TableExt,
+  TableExtList, TableMeta,
 };
-use anydb_catalog::IndexKind;
 use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
 use anydb_partition::PartitionStrategy;

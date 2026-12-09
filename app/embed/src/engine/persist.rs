@@ -1,5 +1,7 @@
 //! Catalog persistence for tables and their extensions.
 
+use anydb_catalog::TableKey;
+
 use super::*;
 
 impl EngineCtx {
@@ -8,7 +10,7 @@ impl EngineCtx {
   /// DDL that persists a descriptor through the online executor must drop the
   /// pre-DDL snapshot so the next access reloads the new version.
   pub(crate) fn evict_table_store(&self, meta: &TableMeta) {
-    self.catalog.cache().remove(anydb_catalog::TableKey::new(
+    self.catalog.cache().remove(TableKey::new(
       meta.tenant_id,
       meta.db_id,
       meta.schema_id,

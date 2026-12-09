@@ -157,7 +157,7 @@ where
     ExprNode::Case { when_li, default } => {
       let args = arg_slice(plan, when_li.start, when_li.end)?;
       out.push_str("CASE");
-      for pair in args.chunks_exact(2) {
+      for pair in args.as_chunks::<2>().0 {
         out.push_str(" WHEN ");
         write_node(plan, pair[0], col_name, out)?;
         out.push_str(" THEN ");
@@ -369,15 +369,12 @@ fn write_uuid(bytes: &[u8; 16], out: &mut String) {
 
 fn write_ident(ident: &str, out: &mut String) {
   let plain = !ident.is_empty()
-    && ident
-      .bytes()
-      .enumerate()
-      .all(|(i, b)| match (i, b) {
-        (0, b'a'..=b'z' | b'_') => true,
-        (0, _) => false,
-        (_, b'a'..=b'z' | b'0'..=b'9' | b'_') => true,
-        _ => false,
-      });
+    && ident.bytes().enumerate().all(|(i, b)| match (i, b) {
+      (0, b'a'..=b'z' | b'_') => true,
+      (0, _) => false,
+      (_, b'a'..=b'z' | b'0'..=b'9' | b'_') => true,
+      _ => false,
+    });
   if plain {
     out.push_str(ident);
     return;

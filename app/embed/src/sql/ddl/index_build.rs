@@ -56,6 +56,7 @@ pub(super) fn register_gin_index(
       table_id: table_meta.table_id.get(),
       index_id: new_index.index_id.get(),
       phys_table_id: table_meta.phys_table_id,
+      scope_id: table_meta.scope_id,
       col_id,
       tokenizer,
       expression,

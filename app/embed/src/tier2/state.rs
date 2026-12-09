@@ -299,6 +299,8 @@ pub(crate) struct GinSpec {
   pub index_id: u64,
   /// Physical table identifier.
   pub phys_table_id: i64,
+  /// Mode A isolation scope of the owning table.
+  pub scope_id: Option<ScopeId>,
   /// Indexed column identifier.
   pub col_id: ColId,
   /// Tokenizer configuration.

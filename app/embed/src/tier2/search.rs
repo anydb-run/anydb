@@ -26,6 +26,7 @@ impl Tier2State {
       table_id,
       index_id,
       phys_table_id,
+      scope_id: None,
       col_id,
       tokenizer,
       expression: true,
@@ -35,8 +36,12 @@ impl Tier2State {
 
   /// Registers a named Sharded GIN index from [`GinSpec`].
   pub(crate) fn register_gin_named(&self, spec: GinSpec) -> Result<(), String> {
-    let cfg = GinConfig::new(spec.phys_table_id, IndexId::new(spec.index_id), None)
-      .with_tokenizer(spec.tokenizer);
+    let cfg = GinConfig::new(
+      spec.phys_table_id,
+      IndexId::new(spec.index_id),
+      spec.scope_id,
+    )
+    .with_tokenizer(spec.tokenizer);
     let gin = Rc::new(ShardedGin::new(cfg).map_err(|err| err.to_string())?);
     self.gin_map.borrow_mut().insert(
       (spec.table_id, spec.index_id),
@@ -250,10 +255,16 @@ impl Tier2State {
 
     for gin in &state.gin_li {
       let expression = (hooks.expression_of)(gin.table_id, gin.col_id);
+      let scope_id = state
+        .table_li
+        .iter()
+        .find(|(_, table)| table.meta.table_id.get() == gin.table_id)
+        .and_then(|(_, table)| table.meta.scope_id);
       let _ = self.register_gin_named(GinSpec {
         table_id: gin.table_id,
         index_id: gin.index_id,
         phys_table_id: gin.phys_table_id,
+        scope_id,
         col_id: gin.col_id,
         tokenizer: gin.tokenizer,
         expression,

@@ -534,6 +534,7 @@ async fn rebind_ext_after_truncate(
         table_id: tid,
         index_id: gin.index_id,
         phys_table_id: meta.phys_table_id,
+        scope_id: meta.scope_id,
         col_id: gin.col_id,
         tokenizer: gin.tokenizer,
         expression,

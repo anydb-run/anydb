@@ -252,6 +252,31 @@ pub(super) async fn exec_drop(
           let _ = engine.tier2.drop_hnsw_by_name(idx_name, owned);
         }
       }
+      // Remove the dropped definitions from the legacy extension payload too.
+      // The descriptor drop already queued their index range, so this writes
+      // the snapshot without a second GC task.
+      let mut plain_tid_li: Vec<u64> = Vec::new();
+      for (_, tid, _) in &tier2_evict_li {
+        if !plain_tid_li.contains(tid) {
+          plain_tid_li.push(*tid);
+        }
+      }
+      for tid in plain_tid_li {
+        let meta = engine
+          .dir
+          .borrow()
+          .table_by_id(auth.tenant_id, auth.db_id, TableId::new(tid))
+          .map(|embed| embed.meta.clone());
+        let Some(meta) = meta else {
+          continue;
+        };
+        let gin_li = engine.tier2.gin_snapshot_li_for_table(tid);
+        let hnsw_li = engine.tier2.hnsw_snapshot_li_for_table(tid);
+        engine
+          .persist_table_index_ext(&meta, &gin_li, &hnsw_li, budget)
+          .await
+          .map_err(store_diag)?;
+      }
       // Commit each legacy extension snapshot with the index ranges it
       // orphaned, then evict those Tier-2 registry entries.
       let mut ext_tid_li: Vec<u64> = Vec::new();

@@ -76,17 +76,22 @@ pub(super) async fn run_index_exec(req: IndexExecReq<'_>) -> PgResult<()> {
         continue;
       }
       let target_idx = remap_index_for_child(table_meta, target_meta, new_index);
-      let report = build_one(
+      let gin_col_id = target_idx
+        .key_col_li
+        .first()
+        .copied()
+        .unwrap_or(ColId::new(1));
+      let report = build_one(BuildReq {
         engine,
         auth,
-        &executor,
-        gin_alloc.as_ref(),
+        executor: executor.as_ref(),
+        gin_alloc: gin_alloc.as_ref(),
         call,
-        target_meta,
-        target_idx,
+        meta: target_meta,
+        index: target_idx,
         // Postings and graph rows of a partitioned family are rooted at the
         // parent physical table, so every leaf build shares that key space.
-        EmbedGinCfg {
+        gin_cfg: EmbedGinCfg {
           phys_table_id: table_meta.phys_table_id,
           index_id: new_index.index_id.get(),
           tokenizer: gin_cfg,
@@ -95,11 +100,11 @@ pub(super) async fn run_index_exec(req: IndexExecReq<'_>) -> PgResult<()> {
           db_id: auth.db_id.get(),
           scope_id: table_meta.scope_id,
           registrable: gin_registrable,
-          col_id: new_index.key_col_li.first().copied().unwrap_or(ColId::new(1)),
+          col_id: gin_col_id,
           now_ms: gin_now_ms,
         },
         is_gin,
-      )
+      })
       .await?;
       if let Some(embed) = engine.dir.borrow_mut().table_mut_in(
         auth.tenant_id,
@@ -141,12 +146,17 @@ pub(super) async fn run_index_exec(req: IndexExecReq<'_>) -> PgResult<()> {
     {
       parent_meta.index_li.push(new_index.clone());
     }
-    let Some(mut parent_embed) = engine.dir.borrow().table_in(
-      auth.tenant_id,
-      auth.db_id,
-      parent_meta.schema_id,
-      parent_meta.name.as_str(),
-    ).cloned() else {
+    let Some(mut parent_embed) = engine
+      .dir
+      .borrow()
+      .table_in(
+        auth.tenant_id,
+        auth.db_id,
+        parent_meta.schema_id,
+        parent_meta.name.as_str(),
+      )
+      .cloned()
+    else {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_TABLE,
         format!("relation \"{}\" does not exist", table_meta.name),
@@ -176,15 +186,15 @@ pub(super) async fn run_index_exec(req: IndexExecReq<'_>) -> PgResult<()> {
     return Ok(());
   }
 
-  let report = build_one(
+  let report = build_one(BuildReq {
     engine,
     auth,
-    &executor,
-    gin_alloc.as_ref(),
+    executor: executor.as_ref(),
+    gin_alloc: gin_alloc.as_ref(),
     call,
-    table_meta,
-    new_index.clone(),
-    EmbedGinCfg {
+    meta: table_meta,
+    index: new_index.clone(),
+    gin_cfg: EmbedGinCfg {
       phys_table_id: table_meta.phys_table_id,
       index_id: new_index.index_id.get(),
       tokenizer: gin_cfg,
@@ -193,11 +203,15 @@ pub(super) async fn run_index_exec(req: IndexExecReq<'_>) -> PgResult<()> {
       db_id: auth.db_id.get(),
       scope_id: table_meta.scope_id,
       registrable: gin_registrable,
-      col_id: new_index.key_col_li.first().copied().unwrap_or(ColId::new(1)),
+      col_id: new_index
+        .key_col_li
+        .first()
+        .copied()
+        .unwrap_or(ColId::new(1)),
       now_ms: gin_now_ms,
     },
     is_gin,
-  )
+  })
   .await?;
   if let Some(embed) = engine.dir.borrow_mut().table_mut_in(
     auth.tenant_id,
@@ -247,18 +261,32 @@ pub(super) async fn run_index_exec(req: IndexExecReq<'_>) -> PgResult<()> {
   Ok(())
 }
 
-/// Builds one index on one target descriptor.
-async fn build_one(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  executor: &DdlExecutor<KvBackend>,
-  gin_alloc: Option<&GinDocAllocator>,
-  call: DdlCall<'_>,
-  meta: &TableMeta,
+/// One executor build bound to a target descriptor.
+struct BuildReq<'a> {
+  engine: &'a EngineCtx,
+  auth: &'a SessionIdentity,
+  executor: &'a DdlExecutor<KvBackend>,
+  gin_alloc: Option<&'a GinDocAllocator<'a>>,
+  call: DdlCall<'a>,
+  meta: &'a TableMeta,
   index: IndexMeta,
   gin_cfg: EmbedGinCfg,
   is_gin: bool,
-) -> PgResult<anydb_ddl::CreateIndexReport> {
+}
+
+/// Builds one index on one target descriptor.
+async fn build_one(req: BuildReq<'_>) -> PgResult<anydb_ddl::CreateIndexReport> {
+  let BuildReq {
+    engine,
+    auth,
+    executor,
+    gin_alloc,
+    call,
+    meta,
+    index,
+    gin_cfg,
+    is_gin,
+  } = req;
   let build = if is_gin {
     let alloc = gin_alloc.ok_or_else(|| {
       pg_error(
@@ -292,7 +320,9 @@ async fn build_one(
       // bumped the descriptor version before rolling back. Refresh this
       // core's catalog view so a retry does not run against a stale version
       // and report a spurious concurrent-DDL conflict.
-      let _ = engine.reload_db(auth.tenant_id, auth.db_id, call.budget).await;
+      let _ = engine
+        .reload_db(auth.tenant_id, auth.db_id, call.budget)
+        .await;
       return Err(pg_error(err.sqlstate(), err.to_string()));
     }
   };
