@@ -61,8 +61,8 @@ impl HostReq {
   /// Copies the live execution inputs of one bridge context.
   pub(crate) fn from_bridge(ctx: &BridgeCtx<'_>) -> Option<Self> {
     Some(Self {
-      engine: Rc::clone(&ctx.engine),
-      auth: ctx.auth.clone(),
+      engine: Rc::clone(&ctx.engine_rc),
+      auth: ctx.auth_clone.clone(),
       login_role_name: ctx.login_role_name.to_owned(),
       bypass_rls: ctx.bypass_rls,
       catalog: ctx.catalog.clone()?,
@@ -186,8 +186,10 @@ impl EmbedRoutineHost {
   /// Borrows this host as a statement execution bridge.
   pub(crate) fn bridge(&self) -> BridgeCtx<'_> {
     BridgeCtx {
-      engine: Rc::clone(&self.engine),
-      auth: self.auth.clone(),
+      engine: self.engine.as_ref(),
+      engine_rc: Rc::clone(&self.engine),
+      auth: &self.auth,
+      auth_clone: self.auth.clone(),
       login_role_name: self.login_role_name.as_str(),
       bypass_rls: self.bypass_rls,
       txn: Rc::clone(&self.txn),
@@ -261,10 +263,9 @@ impl EmbedRoutineHost {
         let output_li = plan.output_li().to_vec();
         let name_li = plan.name_li().to_vec();
         let plan_rc = Rc::new(plan);
-        let row_li =
-          execute_query_plan_rc(&ctx, plan_rc, param_li.to_vec(), None)
-            .await
-            .map_err(pl_diag)?;
+        let row_li = execute_query_plan_rc(&ctx, plan_rc, param_li.to_vec(), None)
+          .await
+          .map_err(pl_diag)?;
         let column_li = column_desc(&output_li, &name_li);
         let tag = format!("SELECT {}", row_li.len());
         Ok(SqlOutcome {
@@ -409,8 +410,20 @@ impl EmbedRoutineHost {
         })
         .collect::<Vec<_>>(),
     );
-    let col_ty_li = Rc::new(plan.output_li().iter().map(|out| out.sql_type).collect::<Vec<_>>());
-    let col_tymod_li = Rc::new(plan.output_li().iter().map(|out| out.type_mod).collect::<Vec<_>>());
+    let col_ty_li = Rc::new(
+      plan
+        .output_li()
+        .iter()
+        .map(|out| out.sql_type)
+        .collect::<Vec<_>>(),
+    );
+    let col_tymod_li = Rc::new(
+      plan
+        .output_li()
+        .iter()
+        .map(|out| out.type_mod)
+        .collect::<Vec<_>>(),
+    );
     let ctx = self.bridge();
     let stream = prepare_query_stream_rc(
       &ctx,
@@ -508,20 +521,22 @@ impl EmbedRoutineHost {
       .with_rc_check_ts(self.engine.enable_rc_check_ts);
     #[cfg(feature = "mock")]
     let mut txn = match &self.engine.real_client {
-      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg).await.map_err(store_diag)?,
-      None => {
-        SqlTxn::begin_mock(
-          self.engine.cluster.clone(),
-          self.engine.keyspace.clone(),
-          cfg,
-        )
+      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
         .await
-        .map_err(store_diag)?
-      }
+        .map_err(store_diag)?,
+      None => SqlTxn::begin_mock(
+        self.engine.cluster.clone(),
+        self.engine.keyspace.clone(),
+        cfg,
+      )
+      .await
+      .map_err(store_diag)?,
     };
     #[cfg(not(feature = "mock"))]
     let mut txn = match &self.engine.real_client {
-      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg).await.map_err(store_diag)?,
+      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
+        .await
+        .map_err(store_diag)?,
       None => {
         return Err(crate::sql::exec_bridge::internal(
           "no TiKV client is attached to this engine",
@@ -608,7 +623,9 @@ impl RoutineHostSpi for EmbedRoutineHost {
 
   async fn emit_notice(&mut self, diagnostic: Diagnostic) -> VmResult<()> {
     let level = anydb_plpgsql::notice_level(diagnostic.sqlstate.to_string().as_str());
-    self.notice_li.push((level, diagnostic.message.as_str().to_owned()));
+    self
+      .notice_li
+      .push((level, diagnostic.message.as_str().to_owned()));
     Ok(())
   }
 

@@ -11,19 +11,14 @@ use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{EvalEnv, SlotValue, dialect_policy, eval_expr_env};
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_pg_binder::bind_sql;
-use anydb_plan::{
-  AggFunc, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, TableFunc,
-};
+use anydb_plan::{AggFunc, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, TableFunc};
 use anydb_plugin_spi::{
   PluginFuncDef, PluginHost, PluginSqlResult, Result as PluginResult, plugin_err,
 };
 use anydb_sql_dialect::PgDialect;
 use ihash::HashMap;
 
-use crate::{
-  engine::EngineCtx,
-  tier2::SqlRoutine,
-};
+use crate::{engine::EngineCtx, tier2::SqlRoutine};
 
 /// Depth limit shared by nested `LANGUAGE sql` calls.
 const SQL_UDF_DEPTH: u8 = 32;
@@ -89,7 +84,12 @@ impl SqlUdfEval {
     );
     let mut def_map = HashMap::default();
     for routine in engine.tier2.sql_function_li(auth.tenant_id, auth.db_id) {
-      if let Ok(plan) = bind_sql(catalog.as_ref(), bind_ctx.clone(), role_ctx, &routine.exec_body) {
+      if let Ok(plan) = bind_sql(
+        catalog.as_ref(),
+        bind_ctx.clone(),
+        role_ctx,
+        &routine.exec_body,
+      ) {
         def_map.insert(
           routine.runtime_key(),
           SqlUdfDef {
@@ -113,11 +113,7 @@ impl SqlUdfEval {
   }
 
   /// Evaluates one routine body for a scalar callback.
-  pub(crate) fn eval_scalar(
-    &self,
-    key: &str,
-    arg_li: &[OwnedDatum],
-  ) -> PluginResult<OwnedDatum> {
+  pub(crate) fn eval_scalar(&self, key: &str, arg_li: &[OwnedDatum]) -> PluginResult<OwnedDatum> {
     let row_li = self.eval_def(key, arg_li)?;
     Ok(
       row_li
@@ -146,7 +142,10 @@ impl SqlUdfEval {
       ));
     }
     let Some(def) = self.def_map.get(key) else {
-      return Err(plugin_err("42883", format!("function \"{key}\" does not exist")));
+      return Err(plugin_err(
+        "42883",
+        format!("function \"{key}\" does not exist"),
+      ));
     };
     self.depth.set(depth.saturating_add(1));
     let res = self.eval_plan(def, arg_li);
@@ -183,7 +182,10 @@ impl SqlUdfEval {
     slot: &SlotValue,
   ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
     let Some(node) = plan.node(id) else {
-      return Err(plugin_err("XX000", "SQL UDF plan node is missing".to_owned()));
+      return Err(plugin_err(
+        "XX000",
+        "SQL UDF plan node is missing".to_owned(),
+      ));
     };
     match node {
       PlanNode::SingleRow => Ok(vec![Vec::new()]),
@@ -222,13 +224,20 @@ impl SqlUdfEval {
         let row_li = self.eval_node(plan, *input, slot)?;
         let mut out = Vec::with_capacity(row_li.len());
         for row in row_li {
-          if matches!(self.eval_expr(plan, *pred, &row, slot)?, OwnedDatum::Bool(true)) {
+          if matches!(
+            self.eval_expr(plan, *pred, &row, slot)?,
+            OwnedDatum::Bool(true)
+          ) {
             out.push(row);
           }
         }
         Ok(out)
       }
-      PlanNode::Limit { input, limit, offset } => {
+      PlanNode::Limit {
+        input,
+        limit,
+        offset,
+      } => {
         let row_li = self.eval_node(plan, *input, slot)?;
         let off = self.limit_of(plan, *offset, slot)?.unwrap_or(0);
         let lim = self.limit_of(plan, *limit, slot)?.unwrap_or(usize::MAX);
@@ -254,7 +263,8 @@ impl SqlUdfEval {
                 Some(expr) => row_li
                   .iter()
                   .filter(|row| {
-                    self.eval_expr(plan, expr, row, slot)
+                    self
+                      .eval_expr(plan, expr, row, slot)
                       .is_ok_and(|value| !value.is_null())
                   })
                   .count(),
@@ -304,18 +314,14 @@ impl SqlUdfEval {
         .iter()
         .map(crate::sql::exec_bridge::datum_element_li)
         .collect(),
-      TableFunc::JsonbEach | TableFunc::JsonbEachText => crate::sql::exec_bridge::jsonb_each_col_li(
-        func.func,
-        arg_val_li.first().cloned(),
-      )
-      .map_err(|err| plugin_err("XX000", err.to_string()))?,
+      TableFunc::JsonbEach | TableFunc::JsonbEachText => {
+        crate::sql::exec_bridge::jsonb_each_col_li(func.func, arg_val_li.first().cloned())
+          .map_err(|err| plugin_err("XX000", err.to_string()))?
+      }
       TableFunc::JsonbArrayElements | TableFunc::JsonbArrayElementsText => {
         vec![
-          crate::sql::exec_bridge::jsonb_array_element_li(
-            func.func,
-            arg_val_li.first().cloned(),
-          )
-          .map_err(|err| plugin_err("XX000", err.to_string()))?,
+          crate::sql::exec_bridge::jsonb_array_element_li(func.func, arg_val_li.first().cloned())
+            .map_err(|err| plugin_err("XX000", err.to_string()))?,
         ]
       }
       TableFunc::JsonbObjectKeys => vec![
@@ -414,7 +420,10 @@ impl SqlUdfEval {
       ExprNode::Case { when_li, default } => {
         let range = plan.expr.arg_slice(when_li).unwrap_or(&[]).to_vec();
         for &[cond, then] in range.as_chunks::<2>().0 {
-          if matches!(self.eval_expr(plan, cond, row, slot)?, OwnedDatum::Bool(true)) {
+          if matches!(
+            self.eval_expr(plan, cond, row, slot)?,
+            OwnedDatum::Bool(true)
+          ) {
             return self.eval_expr(plan, then, row, slot);
           }
         }
@@ -480,12 +489,7 @@ impl SqlUdfEval {
     }
   }
 
-  fn eval_synth(
-    &self,
-    synth: &PlanIr,
-    root: ExprId,
-    slot: &SlotValue,
-  ) -> PluginResult<OwnedDatum> {
+  fn eval_synth(&self, synth: &PlanIr, root: ExprId, slot: &SlotValue) -> PluginResult<OwnedDatum> {
     let synth_ref = PlanIr::as_ref(synth);
     let env = EvalEnv {
       host: Some(self.sys_host.as_ref()),
@@ -522,7 +526,12 @@ struct UdfPluginCtx {
 }
 
 impl PluginHost for UdfPluginCtx {
-  fn exec_sql(&mut self, _sql: &str, _read_only: bool, _max_row: u64) -> PluginResult<PluginSqlResult> {
+  fn exec_sql(
+    &mut self,
+    _sql: &str,
+    _read_only: bool,
+    _max_row: u64,
+  ) -> PluginResult<PluginSqlResult> {
     Err(plugin_err(
       "0A000",
       "SQL execution is not available inside a LANGUAGE sql body".to_owned(),
@@ -598,7 +607,7 @@ fn rebuild_node(node: ExprNode, param_li: &[ExprId]) -> ExprNode {
       right: param_li.get(1).copied().unwrap_or(0),
       negated,
     },
-    ExprNode::NullIf(_, _) => ExprNode::NullIf(
+    ExprNode::NullIf(..) => ExprNode::NullIf(
       param_li.first().copied().unwrap_or(0),
       param_li.get(1).copied().unwrap_or(0),
     ),
@@ -643,10 +652,7 @@ fn expr_has_ext(plan: &PlanRef<'_>, root: ExprId) -> bool {
 }
 
 /// Builds one scalar `LANGUAGE sql` plugin definition.
-pub(crate) fn build_udf_def(
-  routine: &SqlRoutine,
-  eval: Rc<SqlUdfEval>,
-) -> PluginFuncDef {
+pub(crate) fn build_udf_def(routine: &SqlRoutine, eval: Rc<SqlUdfEval>) -> PluginFuncDef {
   let vol = match routine.volatile {
     'i' => anydb_plugin_spi::PluginVolatility::Immutable,
     's' => anydb_plugin_spi::PluginVolatility::Stable,
@@ -678,4 +684,3 @@ pub(crate) fn build_udf_def(
     .with_volatility(vol)
   }
 }
-

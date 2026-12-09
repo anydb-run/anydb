@@ -91,29 +91,28 @@ impl RoutineCursorSpi for EmbedCursor {
         fetched,
         done,
         ..
-      } => {
-        loop {
-          if let Some(row) = buf.pop_front() {
-            *fetched = fetched.saturating_add(1);
-            return Ok(Some(row));
+      } => loop {
+        if let Some(row) = buf.pop_front() {
+          *fetched = fetched.saturating_add(1);
+          return Ok(Some(row));
+        }
+        if *done {
+          return Ok(None);
+        }
+        match pull_portal_fut(&mut stream.exec, &mut stream.exec_ctx).await {
+          Ok(Some(chunk)) => {
+            buf.extend(chunk.into_row_li());
           }
-          if *done {
-            return Ok(None);
-          }
-          match pull_portal_fut(&mut stream.exec, &mut stream.exec_ctx).await {
-            Ok(Some(chunk)) => {
-              buf.extend(chunk.into_row_li());
-            }
-            Ok(None) => *done = true,
-            Err(err) => {
-              let diag = err.to_diag();
-              return Err(anydb_sql_vm::Error::Raised(Box::new(
-                Diagnostic::new(diag.sqlstate, diag.message),
-              )));
-            }
+          Ok(None) => *done = true,
+          Err(err) => {
+            let diag = err.to_diag();
+            return Err(anydb_sql_vm::Error::Raised(Box::new(Diagnostic::new(
+              diag.sqlstate,
+              diag.message,
+            ))));
           }
         }
-      }
+      },
     }
   }
 

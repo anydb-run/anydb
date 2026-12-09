@@ -62,8 +62,8 @@ use super::{
   exec_bridge::{
     BridgeCtx, PgHost, assignment_li, build_sys_host_for_part, col_ref_li, encode_pk_handle,
     exec_diag, execute_query_plan, execute_query_plan_outer, expr_ref_li, extract_dml_pk_range_li,
-    extract_pk_point_handle_li, flush_exec_host, from_row_image, handle_col, internal, pk_col_li,
-    prepare_exec_host, row_handle_for_insert, select_dml_secondary_index, store_diag, to_row_image,
+    extract_pk_point_handle_li, from_row_image, handle_col, internal, pk_col_li, prepare_exec_host,
+    row_handle_for_insert, select_dml_secondary_index, store_diag, to_row_image,
   },
   pinned, util,
 };

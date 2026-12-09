@@ -237,8 +237,10 @@ impl EmbedSqlSession {
           }
           let ddl_effect = Rc::new(RefCell::new(EvalEffect::default()));
           let bridge_owned = txn_rc.as_ref().map(|rc| BridgeCtx {
-            engine: Rc::clone(&self.engine),
-            auth: self.auth.clone(),
+            engine: self.engine.as_ref(),
+            engine_rc: Rc::clone(&self.engine),
+            auth: &self.auth,
+            auth_clone: self.auth.clone(),
             login_role_name: self.login_auth.role_name.as_str(),
             bypass_rls: self.bypass_rls,
             txn: Rc::clone(rc),

@@ -102,7 +102,10 @@ impl EmbedRowEval {
           .get(item_li.start as usize..item_li.end as usize)
           .and_then(|slice| slice.first())
         else {
-          return Err(PlError::raise("XX000", "row expression projection is empty"));
+          return Err(PlError::raise(
+            "XX000",
+            "row expression projection is empty",
+          ));
         };
         eval_expr_env(&plan_ref, item.expr, &row, &slot, env)
           .map_err(|err| PlError::raise("XX000", err.to_string()))
@@ -438,10 +441,7 @@ fn eval_array_append(arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
 }
 
 /// Extracts the element list and element type of one array or `NULL` value.
-fn array_items(
-  array: &OwnedDatum,
-  fallback: &OwnedDatum,
-) -> PlResult<(Vec<OwnedDatum>, SqlType)> {
+fn array_items(array: &OwnedDatum, fallback: &OwnedDatum) -> PlResult<(Vec<OwnedDatum>, SqlType)> {
   match array {
     OwnedDatum::Null => Ok((Vec::new(), fallback.sql_type().unwrap_or(SqlType::Text))),
     OwnedDatum::Array(array) => {

@@ -89,7 +89,7 @@ pub(super) fn make_leaf_fn(
     }
   }
   let catalog_opt = has_view_or_sys_scan
-    .then_some(ctx.catalog)
+    .then_some(ctx.catalog.as_ref())
     .flatten()
     .cloned();
   let view_li: Vec<ViewEntry> = if has_view_or_sys_scan {

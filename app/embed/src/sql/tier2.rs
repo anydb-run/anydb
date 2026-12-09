@@ -317,7 +317,6 @@ impl EmbedSqlSession {
           self.engine.sequence.borrow_mut().reset_eval_cursor();
         }
         Err(err) => return Err(Box::new(err.to_diag())),
-
       }
     };
     drop(eval_guard);

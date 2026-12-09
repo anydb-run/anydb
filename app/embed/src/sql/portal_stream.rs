@@ -130,8 +130,10 @@ impl EmbedSqlSession {
     let guc_update_li = Rc::new(RefCell::new(Vec::new()));
     let stream_res = {
       let bridge = BridgeCtx {
-        engine: Rc::clone(&self.engine),
-        auth: self.auth.clone(),
+        engine: self.engine.as_ref(),
+        engine_rc: Rc::clone(&self.engine),
+        auth: &self.auth,
+        auth_clone: self.auth.clone(),
         login_role_name: self.login_auth.role_name.as_str(),
         bypass_rls: self.bypass_rls,
         txn: txn_rc,

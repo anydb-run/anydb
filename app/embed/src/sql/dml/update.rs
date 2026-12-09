@@ -82,31 +82,10 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
     && !has_partial_unique;
   let need_pl_session = has_trigger || has_check || has_generated || has_partial_unique;
   let store_li = collect_target_store_li(bridge, &table, handle)?;
-  let loaded_name_li = if has_trigger {
-    store_li
-      .iter()
-      .map(|(name, ..)| name.to_ascii_lowercase())
-      .collect()
+  let mut pl_host = if need_pl_session {
+    bridge.routine_host()
   } else {
-    Vec::new()
-  };
-  let (mut pl_host, pl_base) = if need_pl_session {
-    let (host, baseline) = build_pl_host_scoped(PlHostBuildReq {
-      engine: bridge.engine,
-      auth: bridge.auth,
-      bypass_rls: bridge.bypass_rls,
-      txn: &mut txn,
-      budget: bridge.budget,
-      guc: bridge.guc,
-      now_micro: bridge.stmt_now_micro,
-      loaded_name_li: &loaded_name_li,
-      all_table_meta: has_trigger,
-      trigger_table_id: has_trigger.then(|| table.table_id.get()),
-    })
-    .await?;
-    (Some(host), baseline)
-  } else {
-    (None, PlHostBaseline::default())
+    None
   };
   let mut capture = if has_trigger {
     TransitionCapture::new(true, true, bridge.engine.exec.work_mem)
@@ -116,7 +95,8 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
   let mut spill = HioSpill::default();
 
   if has_trigger && let Some(host) = pl_host.as_mut() {
-    bridge
+    drop(txn);
+    let trigger_res = bridge
       .engine
       .tier2
       .fire_statement_with_host(StmtTriggerReq {
@@ -131,8 +111,9 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
         budget: bridge.budget,
         abort: bridge.abort,
       })
-      .await
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+      .await;
+    txn = bridge.txn.lock().await;
+    trigger_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
 
   let target_col_li: Vec<ColId> = assignment_li.iter().map(|a| a.col_id).collect();
@@ -377,7 +358,8 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
         && let Some(img) = new_img.take()
       {
         let old_img = to_row_image(&table, &value_li);
-        let before_act = bridge
+        drop(txn);
+        let before_res = bridge
           .engine
           .tier2
           .fire_before_row(BeforeRowReq {
@@ -392,8 +374,9 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
             budget: bridge.budget,
             abort: bridge.abort,
           })
-          .await
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+          .await;
+        txn = bridge.txn.lock().await;
+        let before_act = before_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
         match before_act.action {
           Action::Skip => continue,
           Action::Proceed(rewritten) => {
@@ -575,47 +558,43 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
   }
 
   if has_trigger && let Some(host) = pl_host.as_mut() {
-    flush_after_row_li(
-      bridge,
-      &table,
-      &after_row_li,
-      host,
-      &mut capture,
-      &mut spill,
-    )
-    .await?;
-    bridge
-      .engine
-      .tier2
-      .fire_statement_with_host(StmtTriggerReq {
-        table_id: table.table_id.get(),
-        meta: &table,
-        event: Event::Update,
-        timing: Timing::After,
+    drop(txn);
+    let after_res = async {
+      flush_after_row_li(
+        bridge,
+        &table,
+        &after_row_li,
         host,
-        capture: Some(&mut capture),
-        spill: &mut spill,
-        engine: bridge.engine,
-        budget: bridge.budget,
-        abort: bridge.abort,
-      })
-      .await
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+        &mut capture,
+        &mut spill,
+      )
+      .await?;
+      bridge
+        .engine
+        .tier2
+        .fire_statement_with_host(StmtTriggerReq {
+          table_id: table.table_id.get(),
+          meta: &table,
+          event: Event::Update,
+          timing: Timing::After,
+          host,
+          capture: Some(&mut capture),
+          spill: &mut spill,
+          engine: bridge.engine,
+          budget: bridge.budget,
+          abort: bridge.abort,
+        })
+        .await
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+      Ok::<(), Box<PgDiag>>(())
+    }
+    .await;
+    txn = bridge.txn.lock().await;
+    after_res?;
     capture
       .clear(&mut spill)
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-  }
-  if let Some(host) = pl_host.as_mut() {
-    flush_pl_host_scoped(
-      bridge.engine,
-      host,
-      &mut txn,
-      &bridge.gin_pending,
-      bridge.budget,
-      &pl_base,
-    )
-    .await?;
   }
 
   Ok(DmlOut {

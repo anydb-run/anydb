@@ -399,10 +399,10 @@ pub(super) fn build_sys_host_with_pl(
   spi_cb: Option<SpiExecFn>,
 ) -> Option<Rc<PgHost>> {
   let catalog = ctx.catalog.clone()?;
-  let source = build_snapshot_source(ctx.engine.as_ref(), &ctx.auth, catalog.as_ref());
+  let source = build_snapshot_source(ctx.engine, ctx.auth, catalog.as_ref());
   let udf_eval = crate::pl_host::SqlUdfEval::new(
-    Rc::clone(&ctx.engine),
-    &ctx.auth,
+    Rc::clone(&ctx.engine_rc),
+    ctx.auth,
     Rc::clone(&catalog),
     ctx.guc,
     &ctx.listening_channel_li,
@@ -423,7 +423,7 @@ pub(super) fn build_sys_host_with_pl(
     host_guc.sync_guc_to_abi(name, value);
   });
   let plugin_reg = build_plugin_reg_for_query(
-    ctx.engine.as_ref(),
+    ctx.engine,
     ctx.auth.tenant_id,
     ctx.auth.db_id,
     Some(&udf_eval),

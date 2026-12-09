@@ -21,8 +21,12 @@ pub(crate) type GucUpdateLi = Rc<RefCell<Vec<GucWrite>>>;
 
 /// Shared execution inputs passed from the session into query compilation.
 pub(crate) struct BridgeCtx<'a> {
-  pub engine: Rc<EngineCtx>,
-  pub auth: SessionIdentity,
+  pub engine: &'a EngineCtx,
+  /// Shared engine handle used to build detached routine hosts.
+  pub engine_rc: Rc<EngineCtx>,
+  pub auth: &'a SessionIdentity,
+  /// Owned identity snapshot used to build detached routine hosts.
+  pub auth_clone: SessionIdentity,
   /// Immutable login role name exposed as `session_user` after `SET ROLE`.
   pub login_role_name: &'a str,
   pub bypass_rls: bool,
@@ -199,11 +203,15 @@ pub(crate) async fn execute_query_plan_outer(
 pub(crate) async fn prepare_exec_host(
   ctx: &BridgeCtx<'_>,
   plan: &PlanRef<'_>,
-) -> PgResult<(Option<Rc<PgHost>>, Option<Rc<RefCell<crate::pl_host::SpiCache>>>)> {
+) -> PgResult<(
+  Option<Rc<PgHost>>,
+  Option<Rc<RefCell<crate::pl_host::SpiCache>>>,
+)> {
   let spi_cache = plan_uses_ext(plan).then(|| {
     Rc::new(RefCell::new(crate::pl_host::SpiCache::new(
       ctx.auth.clone(),
-      ctx.catalog
+      ctx
+        .catalog
         .clone()
         .unwrap_or_else(|| Rc::new(crate::engine::EmbedCatalog::default())),
       ctx.guc.clone(),

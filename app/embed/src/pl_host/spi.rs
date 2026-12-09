@@ -10,9 +10,7 @@ use std::rc::Rc;
 use anydb_base::{OwnedDatum, SqlType, TableId, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
-use anydb_exec::{
-  DataRow, EvalEnv, SlotValue, dialect_policy, eval_expr_env, predicate_holds_env,
-};
+use anydb_exec::{DataRow, EvalEnv, SlotValue, dialect_policy, eval_expr_env, predicate_holds_env};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::OidMap;
 use anydb_plan::{AggFunc, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext};
@@ -84,13 +82,18 @@ impl SpiCache {
     if self.table_map.contains_key(&table_id) {
       return Ok(());
     }
-    let Some(meta) = self.catalog.table_by_id(table_id).map(|snap| snap.meta.clone()) else {
+    let Some(meta) = self
+      .catalog
+      .table_by_id(table_id)
+      .map(|snap| snap.meta.clone())
+    else {
       return Err(crate::sql::exec_bridge::internal(
         "SPI relation is not in the catalog",
       ));
     };
-    let store = anydb_store::TableStore::new(meta.clone(), crate::sql::exec_bridge::handle_col(&meta))
-      .map_err(crate::sql::exec_bridge::store_diag)?;
+    let store =
+      anydb_store::TableStore::new(meta.clone(), crate::sql::exec_bridge::handle_col(&meta))
+        .map_err(crate::sql::exec_bridge::store_diag)?;
     let full_proj = store.full_projection();
     let pair_li = store
       .scan(txn, None, None, u32::MAX, &full_proj)
@@ -108,7 +111,9 @@ impl SpiCache {
       }
       row_li.push(row);
     }
-    self.table_map.insert(table_id, CachedTable { meta, row_li });
+    self
+      .table_map
+      .insert(table_id, CachedTable { meta, row_li });
     Ok(())
   }
 
@@ -273,7 +278,11 @@ impl SpiCache {
         }
         Ok(out)
       }
-      PlanNode::Limit { input, limit, offset } => {
+      PlanNode::Limit {
+        input,
+        limit,
+        offset,
+      } => {
         let row_li = self.eval_node(plan, *input, slot)?;
         let off = limit_arg(plan, *offset, slot, env)?.unwrap_or(0);
         let lim = limit_arg(plan, *limit, slot, env)?.unwrap_or(usize::MAX);
@@ -305,8 +314,7 @@ impl SpiCache {
                 Some(expr) => row_li
                   .iter()
                   .filter(|row| {
-                    eval_expr_env(plan, expr, row, slot, env)
-                      .is_ok_and(|value| !value.is_null())
+                    eval_expr_env(plan, expr, row, slot, env).is_ok_and(|value| !value.is_null())
                   })
                   .count(),
               };
