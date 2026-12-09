@@ -113,11 +113,11 @@ fn sql_routine_from_def(
   })
 }
 
-pub(crate) fn pl_sig_key(func: &CompiledFunction) -> FuncSigKey {
+pub(crate) fn pl_sig_key_in(func: &CompiledFunction, default_schema: &str) -> FuncSigKey {
   let lower = func.name.to_ascii_lowercase();
   let (schema, name) = match lower.split_once('.') {
     Some((s, n)) => (s.to_owned(), n.to_owned()),
-    None => (String::from("public"), lower),
+    None => (default_schema.to_ascii_lowercase(), lower),
   };
   let arg_ty_li = func
     .param_li
@@ -130,6 +130,95 @@ pub(crate) fn pl_sig_key(func: &CompiledFunction) -> FuncSigKey {
     name,
     arg_ty_li,
   }
+}
+
+/// Picks the closest matching PL/pgSQL overload for `arg_li`.
+pub(crate) fn pick_best_pl_overload(
+  cand_li: &[(&FuncSigKey, &CompiledFunction)],
+  arg_li: &[OwnedDatum],
+) -> Option<(FuncSigKey, CompiledFunction)> {
+  let mut best: Option<(u32, FuncSigKey, CompiledFunction)> = None;
+  for &(key, func) in cand_li {
+    let Some(score) = score_pl_overload(key, func, arg_li) else {
+      continue;
+    };
+    if best.as_ref().is_none_or(|(best_score, ..)| score > *best_score) {
+      best = Some((score, key.clone(), func.clone()));
+    }
+  }
+  best.map(|(_, key, func)| (key, func))
+}
+
+fn score_pl_overload(key: &FuncSigKey, func: &CompiledFunction, arg_li: &[OwnedDatum]) -> Option<u32> {
+  let req = func.required_cnt();
+  let max = func.input_cnt();
+  if arg_li.len() < req || arg_li.len() > max {
+    return None;
+  }
+  let mut score = if arg_li.len() == max { 10_u32 } else { 0_u32 };
+  for (arg, (param_ty, elem_ty)) in arg_li.iter().zip(key.arg_ty_li.iter()) {
+    let part = score_arg_type_match(arg, *param_ty, *elem_ty)?;
+    score = score.saturating_add(part);
+  }
+  Some(score)
+}
+
+fn score_arg_type_match(arg: &OwnedDatum, param_ty: SqlType, elem_ty: Option<SqlType>) -> Option<u32> {
+  if arg.is_null() {
+    return Some(1);
+  }
+  if let OwnedDatum::Array(arr) = arg {
+    if param_ty != SqlType::AnyArray && param_ty != SqlType::Any {
+      return None;
+    }
+    return Some(match elem_ty {
+      Some(elem) if elem == arr.as_ref().elem_type() => 4,
+      Some(_) => 2,
+      None => 3,
+    });
+  }
+  let Some(arg_ty) = arg.sql_type() else {
+    return (param_ty == SqlType::Any || param_ty == SqlType::Unknown).then_some(1);
+  };
+  if arg_ty == param_ty {
+    return Some(4);
+  }
+  if matches!(param_ty, SqlType::Any | SqlType::Unknown | SqlType::AnyElement | SqlType::AnyNonArray) {
+    return Some(1);
+  }
+  let is_int = |t: SqlType| matches!(t, SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Oid | SqlType::Xid);
+  let is_float = |t: SqlType| matches!(t, SqlType::Float4 | SqlType::Float8 | SqlType::Numeric);
+  let is_text = |t: SqlType| matches!(t, SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar | SqlType::Name);
+  if is_int(arg_ty) && is_int(param_ty) {
+    return Some(3);
+  }
+  if is_float(arg_ty) && is_float(param_ty) {
+    return Some(3);
+  }
+  if is_int(arg_ty) && is_float(param_ty) {
+    return Some(2);
+  }
+  if is_text(arg_ty) && is_text(param_ty) {
+    return Some(3);
+  }
+  if is_text(arg_ty)
+    && matches!(
+      param_ty,
+      SqlType::Json
+        | SqlType::Jsonb
+        | SqlType::Uuid
+        | SqlType::Date
+        | SqlType::Time
+        | SqlType::TimeTz
+        | SqlType::Timestamp
+        | SqlType::TimestampTz
+        | SqlType::Interval
+        | SqlType::Bytea
+    )
+  {
+    return Some(2);
+  }
+  None
 }
 
 pub(crate) fn sig_args_match(

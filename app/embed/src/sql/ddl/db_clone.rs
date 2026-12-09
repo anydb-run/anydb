@@ -560,12 +560,13 @@ async fn clone_routine_li(
   dst_db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  for (_, src) in engine.tier2.pl_function_src_li(tenant_id, src_db_id) {
-    let sig_text = engine
+  for (sig_text, src) in engine.tier2.pl_function_src_li(tenant_id, src_db_id) {
+    let schema_name = sig_text.split('.').next().unwrap_or("public");
+    let registered_sig = engine
       .tier2
-      .register_function_sig(tenant_id, dst_db_id, &src, true)
+      .register_function_sig_in(tenant_id, dst_db_id, &src, schema_name, true)
       .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
-    persist_routine_obj(engine, dst_auth, &sig_text, &src, budget).await?;
+    persist_routine_obj(engine, dst_auth, &registered_sig, &src, budget).await?;
   }
   for routine in engine.tier2.sql_function_li(tenant_id, src_db_id) {
     let src = routine.src.clone();

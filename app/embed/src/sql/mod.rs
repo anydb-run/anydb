@@ -635,6 +635,8 @@ struct PendingRoutine {
   text: String,
   /// Canonical routine signature.
   sig_text: String,
+  /// Schema name resolved from creation SQL or session `search_path`.
+  schema_name: String,
   /// Schema owning the routine.
   schema_id: SchemaId,
   /// Catalog identity persisted by another node, reused when replacing.

@@ -34,5 +34,8 @@ pub(crate) use self::{
   context::PluginDdl,
   dispatch::try_exec_ddl,
   preflight::preflight_ddl_li,
-  routine::{persist_routine_obj, schema_id_for_name},
+  routine::{
+    default_routine_schema, persist_routine_obj, require_routine_replace_owner,
+    require_schema_create, schema_id_for_name,
+  },
 };

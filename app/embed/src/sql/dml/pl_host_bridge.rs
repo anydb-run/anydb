@@ -5,7 +5,13 @@
 //! snapshots stay reserved for the PL routine and SPI entry points, which can
 //! reference any table by construction.
 
+use anydb_base::RoleId;
+
 use super::*;
+use crate::{
+  engine::{EmbedCatalog, PUBLIC_ROLE_ID},
+  pl_host::PlTableAcl,
+};
 
 /// Builds a synchronous [`PlSessionHost`] populated from current transaction state.
 pub(crate) async fn build_pl_host(
@@ -111,7 +117,27 @@ pub(super) async fn build_pl_host_scoped(
     is_template: false,
     allow_connections: true,
   });
-  let catalog = engine.build_catalog_snapshot(auth.tenant_id, auth.db_id, catalog_db, auth.role_id);
+  let snapshot = pinned(|| engine.tenant_snapshot(auth.tenant_id, budget))
+    .await
+    .map_err(store_diag)?;
+  let role_li = snapshot.role_li.clone();
+  let mut role_name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
+  for role in &role_li {
+    role_name_by_id.insert(role.role_id, role.name.clone());
+  }
+  let role_member_li = snapshot
+    .role_member_li
+    .iter()
+    .filter_map(|member| {
+      let grant_name = role_name_by_id.get(&member.role_id)?.clone();
+      let member_name = role_name_by_id.get(&member.member_id)?.clone();
+      Some((grant_name, member_name))
+    })
+    .collect();
+  let mut catalog = engine.build_catalog_snapshot(auth.tenant_id, auth.db_id, catalog_db, auth.role_id);
+  catalog.role_li = role_li;
+  catalog.role_member_li = role_member_li;
+  let table_acl = build_pl_table_acl(engine, auth, &catalog);
   let search_li = util::effective_search_path(Some(guc));
   let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
   let tz = guc.get("timezone").map_or("UTC", String::as_str);
@@ -169,9 +195,56 @@ pub(super) async fn build_pl_host_scoped(
   }
   let sys_host = build_sys_host_for_part(engine, auth, &catalog, guc, 0, budget);
   let host = PlSessionHost::new(catalog, bind_ctx, role_ctx, table_map)
+    .with_table_acl(table_acl)
     .with_sys_host(Some(sys_host))
     .with_now_micro(now_micro);
   Ok((host, baseline))
+}
+
+/// Captures the effective table ACL bitmasks for one synchronous PL host session.
+fn build_pl_table_acl(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  catalog: &EmbedCatalog,
+) -> PlTableAcl {
+  let acl = engine.acl.borrow();
+  let strict = acl.is_db_acl_strict(auth.tenant_id, auth.db_id);
+  if !strict || auth.is_superuser {
+    return PlTableAcl {
+      strict,
+      effective_role_set: HashSet::default(),
+      grant_map: HashMap::default(),
+    };
+  }
+  let mut effective_role_set = HashSet::default();
+  effective_role_set.insert(auth.role_id);
+  for role in &catalog.role_li {
+    if role.role_id != auth.role_id
+      && anydb_plan::resolve_role_member(
+        &catalog.role_member_li,
+        auth.role_name.as_str(),
+        role.name.as_str(),
+      )
+    {
+      effective_role_set.insert(role.role_id);
+    }
+  }
+  let mut grant_map = HashMap::default();
+  for snap in &catalog.table_li {
+    let tid = snap.meta.table_id;
+    let mut granted = acl.table_priv_bits(auth.tenant_id, auth.db_id, tid, PUBLIC_ROLE_ID);
+    for &role_id in &effective_role_set {
+      granted |= acl.table_priv_bits(auth.tenant_id, auth.db_id, tid, role_id);
+    }
+    if granted != 0 {
+      grant_map.insert(tid, granted);
+    }
+  }
+  PlTableAcl {
+    strict,
+    effective_role_set,
+    grant_map,
+  }
 }
 
 /// Returns every non-partitioned table name in the current database.

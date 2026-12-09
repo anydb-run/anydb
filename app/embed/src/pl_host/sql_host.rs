@@ -143,10 +143,99 @@ impl PlSessionHost {
     Ok(id)
   }
 
+  fn check_plan_table_priv(&self, plan: &PlanIr) -> PlResult<()> {
+    if self.role_ctx.is_superuser || !self.table_acl.strict {
+      return Ok(());
+    }
+    for node in PlanIr::as_ref(plan).node_li {
+      match node {
+        PlanNode::Scan(scan) => self.check_table_id_priv(scan.table_id, PRIV_SELECT)?,
+        PlanNode::IndexScan(scan) => self.check_table_id_priv(scan.table_id, PRIV_SELECT)?,
+        PlanNode::Insert(insert) => {
+          let mut req = PRIV_INSERT;
+          if let Some(oc) = insert.on_conflict.as_ref() {
+            match oc.action {
+              ConflictAction::Update { .. } => req |= PRIV_SELECT | PRIV_UPDATE,
+              ConflictAction::Select { lock_mode, .. } => {
+                req |= PRIV_SELECT;
+                if lock_mode.is_some() {
+                  req |= PRIV_UPDATE;
+                }
+              }
+              ConflictAction::Nothing => {}
+            }
+          }
+          if !insert.returning_li.is_empty() {
+            req |= PRIV_SELECT;
+          }
+          self.check_table_id_priv(insert.table_id, req)?;
+        }
+        PlanNode::Update(update) => {
+          let mut req = PRIV_UPDATE;
+          if update.filter.is_some() || !update.returning_li.is_empty() {
+            req |= PRIV_SELECT;
+          }
+          self.check_table_id_priv(update.table_id, req)?;
+        }
+        PlanNode::Delete(delete) => {
+          let mut req = PRIV_DELETE;
+          if delete.filter.is_some() || !delete.returning_li.is_empty() {
+            req |= PRIV_SELECT;
+          }
+          self.check_table_id_priv(delete.table_id, req)?;
+        }
+        PlanNode::Copy(copy) => {
+          if let Some(table_id) = copy.table_id {
+            let req = if copy.from_stdin {
+              PRIV_INSERT
+            } else {
+              PRIV_SELECT
+            };
+            self.check_table_id_priv(table_id, req)?;
+          }
+        }
+        PlanNode::Merge(merge) => {
+          self.check_table_id_priv(
+            merge.table_id,
+            PRIV_SELECT | PRIV_INSERT | PRIV_UPDATE | PRIV_DELETE,
+          )?;
+        }
+        _ => {}
+      }
+    }
+    Ok(())
+  }
+
+  fn check_table_id_priv(&self, table_id: TableId, required: u16) -> PlResult<()> {
+    if required == 0 || self.transition_table_id_set.contains(&table_id) {
+      return Ok(());
+    }
+    let Some(snap) = self.catalog.table_by_id(table_id) else {
+      return Ok(());
+    };
+    if self.table_acl.effective_role_set.contains(&snap.meta.owner) {
+      return Ok(());
+    }
+    let granted = self
+      .table_acl
+      .grant_map
+      .get(&table_id)
+      .copied()
+      .unwrap_or(0);
+    if (granted & required) == required {
+      return Ok(());
+    }
+    Err(PlError::raise(
+      "42501",
+      format!("permission denied for table {}", snap.meta.name.as_str()),
+    ))
+  }
+
   pub(crate) fn execute(&mut self, plan_id: u32, param_li: &[OwnedDatum]) -> PlResult<SqlOutcome> {
     let Some(plan) = self.plan_li.get(plan_id as usize).cloned() else {
       return Err(PlError::raise("XX000", "unknown PL/pgSQL prepared plan"));
     };
+    self.check_plan_table_priv(&plan)?;
     let plan_ref = PlanIr::as_ref(&plan);
     let mut slot = SlotValue {
       param_li: param_li.to_vec(),
@@ -166,23 +255,23 @@ impl PlSessionHost {
     self.cte_stack.push(HashMap::default());
     let dml_id_li: Vec<PlanId> = plan.dml_cte_li.iter().map(|&(id, _)| id).collect();
     let res = (|| {
+      let mut evaluated_sub = HashSet::default();
       if dml_id_li.is_empty() {
         slot.subquery_li = self.eval_subquery_li(&plan_ref, &slot)?;
       } else {
-        slot.subquery_li =
-          self.eval_subquery_li_filtered(&plan_ref, None, &slot, Vec::new(), |sub| {
-            !nested::plan_uses_any_id(&plan_ref, sub, &dml_id_li)
-          })?;
-        for &cte_plan in &dml_id_li {
+        self.eval_ready_subquery_li(&plan_ref, &mut slot, &mut evaluated_sub, &dml_id_li)?;
+        for (idx, &cte_plan) in dml_id_li.iter().enumerate() {
           let (_, row_li) = self.eval_node(&plan_ref, cte_plan, &slot)?;
           if let Some(frame) = self.cte_stack.last_mut() {
             frame.insert(cte_plan, row_li);
           }
+          self.eval_ready_subquery_li(
+            &plan_ref,
+            &mut slot,
+            &mut evaluated_sub,
+            &dml_id_li[idx + 1..],
+          )?;
         }
-        let prev = take(&mut slot.subquery_li);
-        slot.subquery_li = self.eval_subquery_li_filtered(&plan_ref, None, &slot, prev, |sub| {
-          nested::plan_uses_any_id(&plan_ref, sub, &dml_id_li)
-        })?;
       }
       self.eval_node(&plan_ref, plan.root(), &slot)
     })();

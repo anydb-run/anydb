@@ -39,11 +39,22 @@ impl EmbedSqlSession {
         || util::has_kw_prefix(text, &["CREATE", "OR", "REPLACE", "PROCEDURE"]))
       && is_plpgsql_routine(text);
     if is_fn || is_proc {
+      let search_li = util::effective_search_path(Some(&self.guc));
+      let default_schema = ddl::default_routine_schema(&self.engine, &self.auth, &search_li);
       let (sig_text, sig) = self
         .engine
         .tier2
-        .function_sig_key(text)
+        .function_sig_key_in(text, &default_schema)
         .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
+      let routine_schema_id = ddl::schema_id_for_name(&self.engine, &self.auth, &sig.schema)?;
+      ddl::require_schema_create(
+        &self.engine,
+        &self.auth,
+        routine_schema_id,
+        &sig.schema,
+        budget,
+      )
+      .await?;
       let pending_exists = self
         .pending_routine_li
         .iter()
@@ -53,7 +64,6 @@ impl EmbedSqlSession {
           .engine
           .tier2
           .routine_sig_exists(self.auth.tenant_id, self.auth.db_id, &sig);
-      let routine_schema_id = ddl::schema_id_for_name(&self.engine, &self.auth, &sig.schema)?;
       // Another node may have persisted this signature in `SYS_META_EXT`
       // without this core observing the invalidation yet.
       let live_object_id = if local_exists {
@@ -78,11 +88,15 @@ impl EmbedSqlSession {
           format!("function \"{sig_text}\" already exists"),
         ));
       }
+      if replace && (local_exists || live_object_id.is_some()) {
+        ddl::require_routine_replace_owner(&self.engine, &self.auth, &sig_text, budget).await?;
+      }
       // Appending keeps savepoint truncation exact: rolling back to a mark
       // before an `OR REPLACE` restores the definition staged before it.
       let entry = PendingRoutine {
         text: text.to_owned(),
         sig_text,
+        schema_name: sig.schema,
         schema_id: routine_schema_id,
         live_object_id,
       };
@@ -108,13 +122,15 @@ impl EmbedSqlSession {
       return Ok(true);
     }
     if starts_with_kw(text, "CALL") {
-      let name = routine_name(text)
+      let name = qualified_routine_name(text)
         .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "missing routine name"))?;
-      if !self
-        .engine
-        .tier2
-        .has_function(self.auth.tenant_id, self.auth.db_id, &name)
-      {
+      let search_path = self.expanded_search_path();
+      if !self.engine.tier2.has_function_in(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        &name,
+        &search_path,
+      ) {
         return Err(pg_error(
           SQLSTATE_UNDEFINED_FUNCTION,
           format!("procedure \"{name}\" does not exist"),
@@ -127,24 +143,29 @@ impl EmbedSqlSession {
       return Ok(true);
     }
     if is_simple_select_call(text)
-      && let Some(name) = routine_name(text)
-      && self
-        .engine
-        .tier2
-        .has_function(self.auth.tenant_id, self.auth.db_id, &name)
+      && let Some(name) = qualified_routine_name(text)
     {
-      let scalar = self
-        .run_pl_routine(text, Some(&name), budget, abort)
-        .await?;
-      let value = scalar.unwrap_or(OwnedDatum::Null);
-      let ty = value_type(&value);
-      self.col_name_li = vec![name];
-      self.col_ty_li = vec![ty];
-      self.col_tymod_li = vec![-1];
-      self.col_fmt_li = vec![FormatCode::Text];
-      self.out_row_li = vec![vec![datum_text(&value)]];
-      self.out_tag = String::from("SELECT 1");
-      return Ok(true);
+      let search_path = self.expanded_search_path();
+      if self.engine.tier2.has_function_in(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        &name,
+        &search_path,
+      ) {
+        let scalar = self
+          .run_pl_routine(text, Some(&name), budget, abort)
+          .await?;
+        let value = scalar.unwrap_or(OwnedDatum::Null);
+        let ty = value_type(&value);
+        let col_label = name.rsplit('.').next().unwrap_or(&name).to_owned();
+        self.col_name_li = vec![col_label];
+        self.col_ty_li = vec![ty];
+        self.col_tymod_li = vec![-1];
+        self.col_fmt_li = vec![FormatCode::Text];
+        self.out_row_li = vec![vec![datum_text(&value)]];
+        self.out_tag = String::from("SELECT 1");
+        return Ok(true);
+      }
     }
     if starts_with_kw(text, "LISTEN") {
       let channel = ident_after(text, "LISTEN")
@@ -236,19 +257,31 @@ impl EmbedSqlSession {
     let Some(txn_rc) = self.txn.clone() else {
       return Err(internal("transaction was not started"));
     };
-    // `SECURITY DEFINER` routines execute with the schema owner's privileges
-    // instead of the caller's. The catalog records ownership per schema, which
-    // is the definer boundary this engine can resolve without a per-routine
-    // owner row.
-    let (routine_auth, routine_bypass) = match routine {
-      Some(name)
-        if self.engine.tier2.function_is_security_definer(
+    // Resolve the overloaded PL/pgSQL routine before opening the host so
+    // `SECURITY DEFINER` executes strictly under its persisted creator role.
+    let resolved_routine = match routine {
+      Some(name) => {
+        let search_path = self.expanded_search_path();
+        let found = self.engine.tier2.resolve_pl_call(
           self.auth.tenant_id,
           self.auth.db_id,
           name,
-        ) =>
-      {
-        self.definer_identity(name, budget).await?
+          &search_path,
+          &arg_li,
+        );
+        let Some((sig_key, compiled)) = found else {
+          return Err(pg_error(
+            SQLSTATE_UNDEFINED_FUNCTION,
+            format!("function \"{name}\" does not exist"),
+          ));
+        };
+        Some((sig_key, compiled))
+      }
+      None => None,
+    };
+    let (routine_auth, routine_bypass) = match &resolved_routine {
+      Some((sig_key, compiled)) if compiled.security_definer => {
+        self.definer_identity(&sig_key.sig_text(), budget).await?
       }
       _ => (self.auth.clone(), self.bypass_rls),
     };
@@ -269,23 +302,12 @@ impl EmbedSqlSession {
       .await?;
       let eval_guard = SequenceEvalGuard::new(Rc::clone(&self.engine.sequence));
       let scalar = loop {
-        let res = match routine {
-          Some(name) => self
+        let res = match &resolved_routine {
+          Some((_, compiled)) => self
             .engine
             .tier2
-            .invoke_function_with_host(
-              self.auth.tenant_id,
-              self.auth.db_id,
-              name,
-              &arg_li,
-              &mut host,
-            )
+            .invoke_compiled_with_host(compiled, &arg_li, &mut host)
             .await
-            .unwrap_or_else(|| {
-              Err(Tier2Error::message(format!(
-                "function \"{name}\" does not exist"
-              )))
-            })
             .map(|cr| cr.scalar),
           None => self
             .engine
@@ -317,7 +339,7 @@ impl EmbedSqlSession {
             )
             .await?;
           }
-          Err(err) => return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string())),
+          Err(err) => return Err(pg_error(err.sqlstate_code(), err.to_string())),
         }
       };
       drop(eval_guard);
@@ -514,25 +536,32 @@ impl EmbedSqlSession {
     out
   }
 
+  /// Returns the effective session `search_path`, expanding `$user` to the role name.
+  fn expanded_search_path(&self) -> Vec<String> {
+    util::effective_search_path(Some(&self.guc))
+      .into_iter()
+      .map(|entry| {
+        if entry == "$user" {
+          self.auth.role_name.as_str().to_owned()
+        } else {
+          entry
+        }
+      })
+      .collect()
+  }
+
   /// Resolves the effective identity and bypass flag of a `SECURITY DEFINER`
-  /// routine from the owner of the schema that stores it.
+  /// routine strictly from its persisted creator `owner_role_id`.
   async fn definer_identity(
     &self,
-    name: &str,
+    sig_text: &str,
     budget: TimeoutBudget,
   ) -> PgResult<(SessionIdentity, bool)> {
-    let schema_name = self
+    let Some(owner) = self
       .engine
       .tier2
-      .function_schema_name(self.auth.tenant_id, self.auth.db_id, name)
-      .unwrap_or_else(|| String::from("public"));
-    let owner = {
-      let dir = self.engine.dir.borrow();
-      dir
-        .schema(self.auth.tenant_id, self.auth.db_id, &schema_name)
-        .map(|schema| schema.owner_role_id)
-    };
-    let Some(owner) = owner else {
+      .routine_owner_of(self.auth.tenant_id, self.auth.db_id, sig_text)
+    else {
       return Ok((self.auth.clone(), self.bypass_rls));
     };
     let Some(role) = self
@@ -699,81 +728,4 @@ impl EmbedSqlSession {
       });
     Ok(matches!(cell, Some(b"t" | b"true" | b"TRUE" | b"1")))
   }
-}
-/// One `DO` block executed through the session statement dispatcher.
-pub(super) struct DoPlan {
-  body_src: String,
-  stmt_li: Vec<PlStmt>,
-}
-
-/// Parses a `DO` block that the session dispatcher can run directly.
-///
-/// Only declaration-free blocks built from `IF` and plain SQL statements are
-/// eligible, and at least one SQL statement must be a utility command. Every
-/// other block goes through the synchronous PL/pgSQL host unchanged.
-pub(super) fn do_session_plan(text: &str) -> Option<DoPlan> {
-  let func = parse_do(text).ok()?;
-  if func.kind != PlFunctionKind::Do
-    || !func.body.decl_li.is_empty()
-    || !func.body.handler_li.is_empty()
-    || !do_stmt_supported(&func.body.stmt_li)
-    || !do_stmt_has_ddl(&func.body.stmt_li)
-  {
-    return None;
-  }
-  Some(DoPlan {
-    body_src: func.body_src,
-    stmt_li: func.body.stmt_li,
-  })
-}
-
-/// Whether every statement is an `IF` or a plain SQL statement without `INTO`.
-pub(super) fn do_stmt_supported(stmt_li: &[PlStmt]) -> bool {
-  stmt_li.iter().all(|stmt| match stmt {
-    PlStmt::Null => true,
-    PlStmt::Sql(sql) => sql.into.is_none(),
-    PlStmt::If { branch_li, else_li } => {
-      branch_li.iter().all(|(_, body)| do_stmt_supported(body)) && do_stmt_supported(else_li)
-    }
-    _ => false,
-  })
-}
-
-/// Whether any reachable statement is a utility command.
-pub(super) fn do_stmt_has_ddl(stmt_li: &[PlStmt]) -> bool {
-  stmt_li.iter().any(|stmt| match stmt {
-    PlStmt::Sql(sql) => do_sql_is_utility(&do_sql_text(sql)),
-    PlStmt::If { branch_li, else_li } => {
-      branch_li.iter().any(|(_, body)| do_stmt_has_ddl(body)) || do_stmt_has_ddl(else_li)
-    }
-    _ => false,
-  })
-}
-
-/// Renders one PL/pgSQL SQL statement with its original token spelling.
-pub(super) fn do_sql_text(sql: &PlSqlAst) -> String {
-  let mut out = String::new();
-  for piece in &sql.piece_li {
-    let raw = match piece {
-      PlSqlPiece::Raw(raw) => raw.as_str(),
-      PlSqlPiece::Var { text, .. } => text.as_str(),
-    };
-    if raw.is_empty() {
-      continue;
-    }
-    if !out.is_empty() {
-      out.push(' ');
-    }
-    out.push_str(raw);
-  }
-  out
-}
-
-/// Whether SQL text starts a utility command.
-pub(super) fn do_sql_is_utility(text: &str) -> bool {
-  [
-    "CREATE", "ALTER", "DROP", "GRANT", "REVOKE", "REASSIGN", "TRUNCATE",
-  ]
-  .iter()
-  .any(|kw| util::has_kw_prefix(text, &[*kw]))
 }

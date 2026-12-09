@@ -35,18 +35,20 @@ impl TriggerHostImpl<'_> {
     old: Option<&RowImage>,
     new: Option<&RowImage>,
   ) -> Result<Option<RowImage>, Tier2Error> {
-    let func_name = trigger.function.as_str().to_ascii_lowercase();
     let func = {
       let func_li = self.func_li.borrow();
-      func_li
-        .get(&(self.meta.tenant_id, self.meta.db_id, func_name))
-        .cloned()
-        .ok_or_else(|| {
-          Tier2Error::message(format!(
-            "trigger function \"{}\" does not exist",
-            trigger.function
-          ))
-        })?
+      find_trigger_func(
+        &func_li,
+        self.meta.tenant_id,
+        self.meta.db_id,
+        trigger.function.as_str(),
+      )
+      .ok_or_else(|| {
+        Tier2Error::message(format!(
+          "trigger function \"{}\" does not exist",
+          trigger.function
+        ))
+      })?
     };
     let cfg = CallCfg {
       top_level: false,
@@ -131,18 +133,20 @@ impl TriggerHost for TriggerHostImpl<'_> {
     _event: Event,
     transition: Option<&TransitionTable<'_, S>>,
   ) -> Result<(), Self::Error> {
-    let func_name = trigger.function.as_str().to_ascii_lowercase();
     let func = {
       let func_li = self.func_li.borrow();
-      func_li
-        .get(&(self.meta.tenant_id, self.meta.db_id, func_name))
-        .cloned()
-        .ok_or_else(|| {
-          Tier2Error::message(format!(
-            "trigger function \"{}\" does not exist",
-            trigger.function
-          ))
-        })?
+      find_trigger_func(
+        &func_li,
+        self.meta.tenant_id,
+        self.meta.db_id,
+        trigger.function.as_str(),
+      )
+      .ok_or_else(|| {
+        Tier2Error::message(format!(
+          "trigger function \"{}\" does not exist",
+          trigger.function
+        ))
+      })?
     };
     let cfg = CallCfg {
       top_level: false,
@@ -293,4 +297,42 @@ pub(crate) fn record_to_row_image(
     val_li[ord] = val;
   }
   RowImage::new(val_li)
+}
+
+fn find_trigger_func(
+  func_map: &FuncMap,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  name: &str,
+) -> Option<CompiledFunction> {
+  let lower = name.to_ascii_lowercase();
+  let (qual, routine) = match lower.rsplit_once('.') {
+    Some((s, r)) => (Some(s), r),
+    None => (None, lower.as_str()),
+  };
+  let mut best: Option<(&FuncSigKey, &CompiledFunction)> = None;
+  for ((tid, db, key), func) in func_map {
+    if *tid != tenant_id || *db != db_id || key.name != routine {
+      continue;
+    }
+    if let Some(s) = qual
+      && key.schema != s
+    {
+      continue;
+    }
+    let replace = match best {
+      None => true,
+      Some((b_key, b_func)) => {
+        let is_trig = func.ret == RetKind::Trigger && b_func.ret != RetKind::Trigger;
+        let same_trig = (func.ret == RetKind::Trigger) == (b_func.ret == RetKind::Trigger);
+        is_trig
+          || (same_trig && qual.is_none() && key.schema == "public" && b_key.schema != "public")
+          || (same_trig && key.arg_ty_li.is_empty() && !b_key.arg_ty_li.is_empty())
+      }
+    };
+    if replace {
+      best = Some((key, func));
+    }
+  }
+  best.map(|(_, func)| func.clone())
 }

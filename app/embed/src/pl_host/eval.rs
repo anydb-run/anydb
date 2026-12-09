@@ -27,16 +27,20 @@ impl PlSessionHost {
     match node {
       PlanNode::SingleRow => Ok((String::from("SELECT 1"), vec![Vec::new()])),
       PlanNode::CteRef(inner) => {
-        if let Some(cached) = self
-          .cte_stack
-          .last()
-          .and_then(|frame| frame.get(inner))
-          .cloned()
+        let correlated = anydb_exec::plan_uses_outer(plan, *inner);
+        if !correlated
+          && let Some(cached) = self
+            .cte_stack
+            .last()
+            .and_then(|frame| frame.get(inner))
+            .cloned()
         {
           return Ok((format!("SELECT {}", cached.len()), cached));
         }
         let (tag, row_li) = self.eval_node(plan, *inner, slot)?;
-        if let Some(frame) = self.cte_stack.last_mut() {
+        if !correlated
+          && let Some(frame) = self.cte_stack.last_mut()
+        {
           frame.insert(*inner, row_li.clone());
         }
         Ok((tag, row_li))
@@ -438,16 +442,26 @@ impl PlSessionHost {
           };
           let mut next_row = old_row.clone();
           for assign in &assign_li {
-            let val = self.eval_expr_in_host(plan, assign.value, &eval_row, slot)?;
             if let Some((ord, col_meta)) = meta
               .column_li
               .iter()
               .enumerate()
               .find(|(_, c)| !c.dropped && c.col_id == assign.col_id)
             {
+              if col_meta.attgenerated != GeneratedKind::None {
+                return Err(PlError::raise(
+                  "428C9",
+                  format!(
+                    "column \"{}\" can only be updated to DEFAULT",
+                    col_meta.name.as_str()
+                  ),
+                ));
+              }
+              let val = self.eval_expr_in_host(plan, assign.value, &eval_row, slot)?;
               next_row[ord] = coerce_col_datum(col_meta, val)?;
             }
           }
+          self.recompute_generated_row(&meta, &mut next_row)?;
           // An updated row must satisfy the same NOT NULL and unique
           // constraints as an inserted one; the old row itself is excluded
           // from the uniqueness comparison.

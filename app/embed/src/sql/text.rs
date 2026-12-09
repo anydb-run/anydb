@@ -437,20 +437,6 @@ pub(super) fn is_query_or_dml_plan(plan: &PlanIr) -> bool {
   )
 }
 
-pub(super) fn routine_name(text: &str) -> Option<String> {
-  let rest = if starts_with_ci(text, "CALL ") {
-    &text[5..]
-  } else if starts_with_ci(text, "SELECT ") {
-    &text[7..]
-  } else {
-    return None;
-  };
-  let rest = rest.trim().trim_end_matches(';').trim();
-  let head = rest.split('(').next().unwrap_or("");
-  let name = clean_ident(head.split_ascii_whitespace().next().unwrap_or(""));
-  (!name.is_empty()).then_some(name)
-}
-
 pub(super) fn is_simple_select_call(text: &str) -> bool {
   let body = text.trim().trim_end_matches(';').trim();
   let Some(rest) = body.get(..7).filter(|h| h.eq_ignore_ascii_case("select ")) else {

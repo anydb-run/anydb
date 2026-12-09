@@ -74,7 +74,7 @@ use crate::{
   engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
   pl_host::{PlSessionHost, SqlOutcome},
   sql::dml::{PlHostCfg, build_pl_host, flush_pl_host, run_dml},
-  tier2::{GinPending, GinSearchReq, SqlRoutine, Tier2State, pl_sig_key, type_pg_oid},
+  tier2::{GinPending, GinSearchReq, SqlRoutine, Tier2State, type_pg_oid},
 };
 
 mod analyze;

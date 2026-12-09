@@ -19,20 +19,20 @@ impl Tier2State {
     replace: bool,
   ) -> Result<String, String> {
     self
-      .register_function_inner(tenant_id, db_id, src, replace)
+      .register_function_inner(tenant_id, db_id, src, "public", replace)
       .map(|(name, _)| name)
   }
 
-  /// Compiles and registers one PL/pgSQL routine, returning its canonical `sig_text`.
-  pub(crate) fn register_function_sig(
+  pub(crate) fn register_function_sig_in(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     src: &str,
+    default_schema: &str,
     replace: bool,
   ) -> Result<String, String> {
     self
-      .register_function_inner(tenant_id, db_id, src, replace)
+      .register_function_inner(tenant_id, db_id, src, default_schema, replace)
       .map(|(_, sig_text)| sig_text)
   }
 
@@ -41,23 +41,24 @@ impl Tier2State {
     tenant_id: TenantId,
     db_id: DatabaseId,
     src: &str,
+    default_schema: &str,
     replace: bool,
   ) -> Result<(String, String), String> {
     let compiled = anydb_plpgsql::compile_create(src).map_err(|err| err.to_string())?;
-    let name = compiled.name.to_ascii_lowercase();
-    let sig = pl_sig_key(&compiled);
+    let sig = pl_sig_key_in(&compiled, default_schema);
     let sig_text = sig.sig_text();
+    let name = sig.name.clone();
+    let key = (tenant_id, db_id, sig);
     let mut map = self.func_map.borrow_mut();
     let mut sql_map = self.sql_func_map.borrow_mut();
-    let sql_key = (tenant_id, db_id, sig.clone());
-    let sql_collides = sql_map.contains_key(&sql_key);
-    if !replace && (map.contains_key(&(tenant_id, db_id, name.clone())) || sql_collides) {
-      return Err(format!("function \"{name}\" already exists"));
+    let sql_collides = sql_map.contains_key(&key);
+    if !replace && (map.contains_key(&key) || sql_collides) {
+      return Err(format!("function \"{sig_text}\" already exists"));
     }
     if sql_collides {
-      sql_map.remove(&sql_key);
+      sql_map.remove(&key);
     }
-    map.insert((tenant_id, db_id, name.clone()), compiled);
+    map.insert(key, compiled);
     self
       .func_src_map
       .borrow_mut()
@@ -104,19 +105,17 @@ impl Tier2State {
   ) -> Result<(String, String), String> {
     let sig = routine.sig_key();
     let sig_text = sig.sig_text();
+    let key = (tenant_id, db_id, sig);
     let mut map = self.sql_func_map.borrow_mut();
     let mut pl_map = self.func_map.borrow_mut();
-    let pl_key = pl_map
-      .iter()
-      .find(|((tid, db, _), func)| *tid == tenant_id && *db == db_id && pl_sig_key(func) == sig)
-      .map(|(key, _)| key.clone());
-    if !replace && (map.contains_key(&(tenant_id, db_id, sig.clone())) || pl_key.is_some()) {
+    let pl_collides = pl_map.contains_key(&key);
+    if !replace && (map.contains_key(&key) || pl_collides) {
       return Err(format!(
         "function \"{}\" already exists with same argument types",
         routine.name
       ));
     }
-    if let Some(key) = pl_key {
+    if pl_collides {
       pl_map.remove(&key);
       self
         .func_src_map
@@ -128,7 +127,7 @@ impl Tier2State {
       .func_src_map
       .borrow_mut()
       .insert((tenant_id, db_id, sig_text.clone()), routine.src.clone());
-    map.insert((tenant_id, db_id, sig), routine);
+    map.insert(key, routine);
     Ok((name, sig_text))
   }
 
@@ -188,6 +187,21 @@ impl Tier2State {
       .collect()
   }
 
+  /// Every PL/pgSQL routine registered in one database alongside its signature key.
+  pub(crate) fn pl_function_entry_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> Vec<(FuncSigKey, CompiledFunction)> {
+    self
+      .func_map
+      .borrow()
+      .iter()
+      .filter(|((tid, db, _), _)| *tid == tenant_id && *db == db_id)
+      .map(|((_, _, sig), func)| (sig.clone(), func.clone()))
+      .collect()
+  }
+
   /// Every PL/pgSQL routine signature and source text registered in one database.
   pub fn pl_function_src_li(
     &self,
@@ -198,10 +212,10 @@ impl Tier2State {
     self
       .func_map
       .borrow()
-      .iter()
-      .filter(|((tid, db, _), _)| *tid == tenant_id && *db == db_id)
-      .filter_map(|(_, func)| {
-        let sig = pl_sig_key(func).sig_text();
+      .keys()
+      .filter(|(tid, db, _)| *tid == tenant_id && *db == db_id)
+      .filter_map(|(_, _, key)| {
+        let sig = key.sig_text();
         src_map
           .get(&(tenant_id, db_id, sig.clone()))
           .map(|src| (sig, src.clone()))
@@ -250,11 +264,10 @@ impl Tier2State {
       })
       .map(|((_, _, key), _)| key.sig_text())
       .collect();
-    for ((tid, db, _), func) in self.func_map.borrow().iter() {
+    for (tid, db, sig) in self.func_map.borrow().keys() {
       if *tid != tenant_id || *db != db_id {
         continue;
       }
-      let sig = pl_sig_key(func);
       if sig.name == lower_name
         && lower_schema.as_deref().is_none_or(|s| sig.schema == s)
         && arg_ty_li.is_none_or(|args| sig_args_match(&sig.arg_ty_li, args))
@@ -294,18 +307,16 @@ impl Tier2State {
       })
       .cloned()
       .collect();
-    let pl_match_li: Vec<(ScopeKey, FuncSigKey)> = pl_map
-      .iter()
-      .filter_map(|(k, func)| {
-        if k.0 != tenant_id || k.1 != db_id {
-          return None;
-        }
-        let sig = pl_sig_key(func);
-        let match_ok = sig.name == lower_name
+    let pl_match_li: Vec<(TenantId, DatabaseId, FuncSigKey)> = pl_map
+      .keys()
+      .filter(|(tid, db, sig)| {
+        *tid == tenant_id
+          && *db == db_id
+          && sig.name == lower_name
           && lower_schema.as_deref().is_none_or(|s| sig.schema == s)
-          && arg_ty_li.is_none_or(|args| sig_args_match(&sig.arg_ty_li, args));
-        match_ok.then(|| (k.clone(), sig))
+          && arg_ty_li.is_none_or(|args| sig_args_match(&sig.arg_ty_li, args))
       })
+      .cloned()
       .collect();
 
     let total = sql_match_li.len() + pl_match_li.len();
@@ -317,16 +328,19 @@ impl Tier2State {
     }
     let mut removed = Vec::with_capacity(total);
     let mut src_map = self.func_src_map.borrow_mut();
+    let mut owner_map = self.routine_owner_map.borrow_mut();
     for (tid, db, key) in sql_match_li {
       let sig_text = key.sig_text();
       src_map.remove(&(tid, db, sig_text.clone()));
+      owner_map.remove(&(tid, db, sig_text.clone()));
       sql_map.remove(&(tid, db, key));
       removed.push(sig_text);
     }
-    for ((tid, db, pl_key), sig) in pl_match_li {
+    for (tid, db, sig) in pl_match_li {
       let sig_text = sig.sig_text();
       src_map.remove(&(tid, db, sig_text.clone()));
-      pl_map.remove(&(tid, db, pl_key));
+      owner_map.remove(&(tid, db, sig_text.clone()));
+      pl_map.remove(&(tid, db, sig));
       removed.push(sig_text);
     }
     Ok(removed)
@@ -406,17 +420,45 @@ impl Tier2State {
       .map(|((_, _, sig), _)| sig.clone())
       .collect();
     let mut meta_map = self.routine_meta_map.borrow_mut();
+    let mut owner_map = self.routine_owner_map.borrow_mut();
     let mut src_map = self.func_src_map.borrow_mut();
     let mut sql_map = self.sql_func_map.borrow_mut();
     let mut pl_map = self.func_map.borrow_mut();
     for sig in sig_li {
       meta_map.remove(&(tenant_id, db_id, sig.clone()));
+      owner_map.remove(&(tenant_id, db_id, sig.clone()));
       src_map.remove(&(tenant_id, db_id, sig.clone()));
       sql_map.retain(|(tid, db, k), _| *tid != tenant_id || *db != db_id || k.sig_text() != sig);
-      pl_map.retain(|(tid, db, _), f| {
-        *tid != tenant_id || *db != db_id || pl_sig_key(f).sig_text() != sig
-      });
+      pl_map.retain(|(tid, db, k), _| *tid != tenant_id || *db != db_id || k.sig_text() != sig);
     }
+  }
+
+  /// Records creator `owner_role_id` of one persisted routine signature.
+  pub(crate) fn record_routine_owner(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    sig_text: &str,
+    owner_role_id: RoleId,
+  ) {
+    self
+      .routine_owner_map
+      .borrow_mut()
+      .insert((tenant_id, db_id, sig_text.to_owned()), owner_role_id);
+  }
+
+  /// Returns creator `owner_role_id` of one persisted routine signature.
+  pub(crate) fn routine_owner_of(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    sig_text: &str,
+  ) -> Option<RoleId> {
+    self
+      .routine_owner_map
+      .borrow()
+      .get(&(tenant_id, db_id, sig_text.to_owned()))
+      .copied()
   }
 
   /// Removes one registered routine by name.
@@ -426,36 +468,92 @@ impl Tier2State {
       .unwrap_or(false)
   }
 
-  /// Whether a PL/pgSQL routine with `name` is registered in one database.
-  pub(crate) fn has_function(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> bool {
-    self
-      .func_map
-      .borrow()
-      .contains_key(&(tenant_id, db_id, name.to_ascii_lowercase()))
-  }
-
-  /// Whether one registered routine was declared `SECURITY DEFINER`.
-  pub(crate) fn function_is_security_definer(
+  /// Whether any PL/pgSQL routine matches optional `schema.name` along `search_path`.
+  pub(crate) fn has_function_in(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     name: &str,
+    search_path: &[String],
   ) -> bool {
-    self
-      .func_map
-      .borrow()
-      .get(&(tenant_id, db_id, name.to_ascii_lowercase()))
-      .is_some_and(|func| func.security_definer)
+    let lower = name.to_ascii_lowercase();
+    let (qual, routine) = match lower.rsplit_once('.') {
+      Some((s, r)) => (Some(s), r),
+      None => (None, lower.as_str()),
+    };
+    let map = self.func_map.borrow();
+    if let Some(schema) = qual {
+      return map.keys().any(|(tid, db, key)| {
+        *tid == tenant_id && *db == db_id && key.schema == schema && key.name == routine
+      });
+    }
+    if !search_path.is_empty() {
+      for schema in search_path {
+        let s = schema.to_ascii_lowercase();
+        if map.keys().any(|(tid, db, key)| {
+          *tid == tenant_id && *db == db_id && key.schema == s && key.name == routine
+        }) {
+          return true;
+        }
+      }
+      return false;
+    }
+    map
+      .keys()
+      .any(|(tid, db, key)| *tid == tenant_id && *db == db_id && key.name == routine)
   }
 
-  /// Schema recorded for one registered routine, resolved from its signature.
-  pub(crate) fn function_schema_name(
+  /// Resolves the best-matching PL/pgSQL overload for `name`, `search_path`, and `arg_li`.
+  pub(crate) fn resolve_pl_call(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     name: &str,
-  ) -> Option<String> {
-    self.function_schema_name_in(tenant_id, db_id, name, None)
+    search_path: &[String],
+    arg_li: &[OwnedDatum],
+  ) -> Option<(FuncSigKey, CompiledFunction)> {
+    let lower = name.to_ascii_lowercase();
+    let (qual, routine) = match lower.rsplit_once('.') {
+      Some((s, r)) => (Some(s), r),
+      None => (None, lower.as_str()),
+    };
+    let map = self.func_map.borrow();
+    if let Some(schema) = qual {
+      let cand_li: Vec<(&FuncSigKey, &CompiledFunction)> = map
+        .iter()
+        .filter(|((tid, db, key), _)| {
+          *tid == tenant_id && *db == db_id && key.schema == schema && key.name == routine
+        })
+        .map(|((_, _, key), func)| (key, func))
+        .collect();
+      return pick_best_pl_overload(&cand_li, arg_li);
+    }
+    let path_li: Vec<String> = if search_path.is_empty() {
+      vec![String::from("public")]
+    } else {
+      search_path.iter().map(|s| s.to_ascii_lowercase()).collect()
+    };
+    for schema in &path_li {
+      let cand_li: Vec<(&FuncSigKey, &CompiledFunction)> = map
+        .iter()
+        .filter(|((tid, db, key), _)| {
+          *tid == tenant_id && *db == db_id && key.schema == *schema && key.name == routine
+        })
+        .map(|((_, _, key), func)| (key, func))
+        .collect();
+      if let Some(best) = pick_best_pl_overload(&cand_li, arg_li) {
+        return Some(best);
+      }
+    }
+    if search_path.is_empty() {
+      let cand_li: Vec<(&FuncSigKey, &CompiledFunction)> = map
+        .iter()
+        .filter(|((tid, db, key), _)| *tid == tenant_id && *db == db_id && key.name == routine)
+        .map(|((_, _, key), func)| (key, func))
+        .collect();
+      return pick_best_pl_overload(&cand_li, arg_li);
+    }
+    None
   }
 
   /// Schema recorded for one registered routine matching the optional
@@ -489,11 +587,15 @@ impl Tier2State {
       })
   }
 
-  /// Compiles one PL/pgSQL routine and returns its canonical signature without
-  /// registering it, so callers can persist before mutating the registry.
-  pub(crate) fn function_sig_key(&self, src: &str) -> Result<(String, FuncSigKey), String> {
+  /// Compiles one PL/pgSQL routine and returns its canonical signature, defaulting
+  /// unqualified routine names to `default_schema`.
+  pub(crate) fn function_sig_key_in(
+    &self,
+    src: &str,
+    default_schema: &str,
+  ) -> Result<(String, FuncSigKey), String> {
     let compiled = anydb_plpgsql::compile_create(src).map_err(|err| err.to_string())?;
-    let sig = pl_sig_key(&compiled);
+    let sig = pl_sig_key_in(&compiled, default_schema);
     Ok((sig.sig_text(), sig))
   }
 
@@ -504,27 +606,12 @@ impl Tier2State {
     db_id: DatabaseId,
     sig: &FuncSigKey,
   ) -> bool {
-    if self
-      .sql_func_map
-      .borrow()
-      .contains_key(&(tenant_id, db_id, sig.clone()))
-    {
-      return true;
-    }
-    self
-      .func_map
-      .borrow()
-      .iter()
-      .any(|((tid, db, _), func)| *tid == tenant_id && *db == db_id && pl_sig_key(func) == *sig)
+    let key = (tenant_id, db_id, sig.clone());
+    self.sql_func_map.borrow().contains_key(&key) || self.func_map.borrow().contains_key(&key)
   }
 
   /// Registers one stored routine, defaulting an unqualified name to
   /// `default_schema`, returning its canonical `sig_text`.
-  ///
-  /// SQL routines are parsed with `default_schema` directly. PL/pgSQL dispatch
-  /// is keyed by the compiled name, so the source is registered unchanged and
-  /// the caller records the schema it was created in through the routine
-  /// metadata map.
   pub(crate) fn register_source_sig_in(
     &self,
     tenant_id: TenantId,
@@ -536,7 +623,19 @@ impl Tier2State {
     if let Some(routine) = sql_routine_from_source_in(src, default_schema) {
       return self.register_sql_function_sig(tenant_id, db_id, routine, replace);
     }
-    self.register_function_sig(tenant_id, db_id, src, replace)
+    self.register_function_sig_in(tenant_id, db_id, src, default_schema, replace)
+  }
+
+  /// Invokes an already-resolved compiled PL/pgSQL routine using an explicit session SQL host.
+  pub(crate) async fn invoke_compiled_with_host(
+    &self,
+    func: &CompiledFunction,
+    arg_li: &[OwnedDatum],
+    host: &mut PlSessionHost,
+  ) -> Result<CallResult, Tier2Error> {
+    invoke_async(func, host, arg_li, CallCfg::nested())
+      .await
+      .map_err(Tier2Error::from_pl)
   }
 
   /// Invokes one registered routine using an explicit session SQL host.
@@ -548,16 +647,8 @@ impl Tier2State {
     arg_li: &[OwnedDatum],
     host: &mut PlSessionHost,
   ) -> Option<Result<CallResult, Tier2Error>> {
-    let func = self
-      .func_map
-      .borrow()
-      .get(&(tenant_id, db_id, name.to_ascii_lowercase()))
-      .cloned()?;
-    Some(
-      invoke_async(&func, host, arg_li, CallCfg::nested())
-        .await
-        .map_err(Tier2Error::from_pl),
-    )
+    let (_, func) = self.resolve_pl_call(tenant_id, db_id, name, &[], arg_li)?;
+    Some(self.invoke_compiled_with_host(&func, arg_li, host).await)
   }
 
   /// Invokes one registered routine; `None` when the name is unknown.

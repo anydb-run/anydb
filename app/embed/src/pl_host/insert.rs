@@ -144,16 +144,26 @@ impl PlSessionHost {
               .to_vec();
             let mut next_row = existing_row.clone();
             for assign in &assign_li {
-              let val = self.eval_expr_in_host(plan, assign.value, &combined, slot)?;
               if let Some((col_idx, col_meta)) = meta
                 .column_li
                 .iter()
                 .enumerate()
                 .find(|(_, col)| !col.dropped && col.col_id == assign.col_id)
               {
+                if col_meta.attgenerated != GeneratedKind::None {
+                  return Err(PlError::raise(
+                    "428C9",
+                    format!(
+                      "column \"{}\" can only be updated to DEFAULT",
+                      col_meta.name.as_str()
+                    ),
+                  ));
+                }
+                let val = self.eval_expr_in_host(plan, assign.value, &combined, slot)?;
                 next_row[col_idx] = coerce_col_datum(col_meta, val)?;
               }
             }
+            self.recompute_generated_row(&meta, &mut next_row)?;
             validate_not_null(&meta, &next_row)?;
             let dup = {
               let row_li = self
@@ -260,6 +270,15 @@ impl PlSessionHost {
         continue;
       }
       if let Some(pos) = target_col_li.iter().rposition(|cid| *cid == col.col_id) {
+        if col.attgenerated != GeneratedKind::None {
+          return Err(PlError::raise(
+            "428C9",
+            format!(
+              "cannot insert a non-DEFAULT value into column \"{}\"",
+              col.name.as_str()
+            ),
+          ));
+        }
         let raw = src.get(pos).cloned().unwrap_or(OwnedDatum::Null);
         full_row.push(coerce_col_datum(col, raw)?);
         continue;
@@ -280,20 +299,39 @@ impl PlSessionHost {
       full_row.push(val);
     }
     if has_generated {
-      let img = RowImage {
-        val_li: full_row.clone(),
-      };
-      for (idx, col) in meta.column_li.iter().enumerate() {
-        if col.dropped || col.attgenerated == GeneratedKind::None {
-          continue;
-        }
-        if let Some(OwnedDatum::Text(gen_sql)) = col.default_val.as_ref() {
-          let raw = self.eval_row_expr(meta, gen_sql.as_str(), None, Some(&img))?;
-          full_row[idx] = coerce_col_datum(col, raw)?;
+      self.recompute_generated_row(meta, &mut full_row)?;
+    }
+    Ok(full_row)
+  }
+
+  /// Recomputes every stored generated column on `row` after base column mutations.
+  pub(super) fn recompute_generated_row(
+    &mut self,
+    meta: &TableMeta,
+    row: &mut DataRow,
+  ) -> PlResult<()> {
+    let has_generated = meta
+      .column_li
+      .iter()
+      .any(|col| !col.dropped && col.attgenerated != GeneratedKind::None);
+    if !has_generated {
+      return Ok(());
+    }
+    let img = RowImage {
+      val_li: row.clone(),
+    };
+    for (idx, col) in meta.column_li.iter().enumerate() {
+      if col.dropped || col.attgenerated == GeneratedKind::None {
+        continue;
+      }
+      if let Some(OwnedDatum::Text(gen_sql)) = col.default_val.as_ref() {
+        let raw = self.eval_row_expr(meta, gen_sql.as_str(), None, Some(&img))?;
+        if let Some(slot) = row.get_mut(idx) {
+          *slot = coerce_col_datum(col, raw)?;
         }
       }
     }
-    Ok(full_row)
+    Ok(())
   }
 
   fn eval_insert_returning(&mut self, req: InsertReturningReq<'_>) -> PlResult<DataRow> {

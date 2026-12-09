@@ -1,5 +1,7 @@
 //! Function and routine DDL.
 
+use ihash::HashMap;
+
 use super::{
   context::{DdlCtx, PluginDdl, node_id_part_li, node_list_part_li, resolve_create_schema},
   extension::record_c_func_meta_scope,
@@ -24,7 +26,7 @@ pub(super) fn expr_unquoted_text(
   )
 }
 
-pub(super) fn default_routine_schema(
+pub(crate) fn default_routine_schema(
   engine: &EngineCtx,
   auth: &SessionIdentity,
   search_li: &[String],
@@ -62,6 +64,100 @@ pub(super) fn parse_drop_func_sig(raw: &str) -> Option<Vec<SigArgTy>> {
   Some(out)
 }
 
+/// Requires the caller to hold schema creation privileges (`owner` or superuser).
+pub(crate) async fn require_schema_create(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  schema_id: SchemaId,
+  schema_name: &str,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  if auth.is_superuser {
+    return Ok(());
+  }
+  let owner_id = engine
+    .dir
+    .borrow()
+    .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
+    .map(|schema| schema.owner_role_id);
+  if owner_id == Some(auth.role_id) {
+    return Ok(());
+  }
+  if let Some(owner_id) = owner_id
+    && role_inherits_owner(engine, auth, owner_id, budget).await?
+  {
+    return Ok(());
+  }
+  Err(pg_error(
+    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+    format!("permission denied for schema {schema_name}"),
+  ))
+}
+
+/// Requires caller ownership before `CREATE OR REPLACE` overwrites an existing routine.
+pub(crate) async fn require_routine_replace_owner(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  sig_text: &str,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  if auth.is_superuser {
+    return Ok(());
+  }
+  let Some(owner_id) = engine
+    .tier2
+    .routine_owner_of(auth.tenant_id, auth.db_id, sig_text)
+  else {
+    return Ok(());
+  };
+  if owner_id == auth.role_id || role_inherits_owner(engine, auth, owner_id, budget).await? {
+    return Ok(());
+  }
+  Err(pg_error(
+    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+    format!("must be owner of function {sig_text}"),
+  ))
+}
+
+async fn role_inherits_owner(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  owner_id: RoleId,
+  budget: TimeoutBudget,
+) -> PgResult<bool> {
+  let snapshot = engine
+    .tenant_snapshot(auth.tenant_id, budget)
+    .await
+    .map_err(store_diag)?;
+  let Some(owner_name) = snapshot
+    .role_li
+    .iter()
+    .find(|r| r.role_id == owner_id)
+    .map(|r| r.name.clone())
+  else {
+    return Ok(false);
+  };
+  let mut name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
+  for role in &snapshot.role_li {
+    name_by_id.insert(role.role_id, role.name.clone());
+  }
+  let member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)> = snapshot
+    .role_member_li
+    .iter()
+    .filter_map(|edge| {
+      Some((
+        name_by_id.get(&edge.role_id)?.clone(),
+        name_by_id.get(&edge.member_id)?.clone(),
+      ))
+    })
+    .collect();
+  Ok(anydb_plan::resolve_role_member(
+    &member_li,
+    auth.role_name.as_str(),
+    owner_name.as_str(),
+  ))
+}
+
 pub(crate) async fn persist_routine_obj(
   engine: &EngineCtx,
   auth: &SessionIdentity,
@@ -84,12 +180,15 @@ pub(crate) async fn persist_routine_obj(
     ),
   };
   let obj = catalog_store::routine_object(
-    auth.tenant_id,
-    auth.db_id,
-    schema_id,
-    object_id,
+    catalog_store::MetaKey {
+      tenant_id: auth.tenant_id,
+      db_id: auth.db_id,
+      schema_id,
+      object_id,
+    },
     sig_text,
     src,
+    Some(auth.role_id),
   );
   match existing {
     Some((old_schema, _)) if old_schema != schema_id => {
@@ -110,6 +209,9 @@ pub(crate) async fn persist_routine_obj(
   engine
     .tier2
     .record_routine_meta(auth.tenant_id, auth.db_id, sig_text, schema_id, object_id);
+  engine
+    .tier2
+    .record_routine_owner(auth.tenant_id, auth.db_id, sig_text, auth.role_id);
   Ok(())
 }
 
@@ -263,6 +365,7 @@ pub(super) async fn exec_create_function(
     .tier2
     .routine_sig_exists(auth.tenant_id, auth.db_id, &sig);
   let routine_schema_id = schema_id_for_name(engine, auth, &routine.schema)?;
+  require_schema_create(engine, auth, routine_schema_id, &routine.schema, budget).await?;
   let live_object_id = if local_exists {
     None
   } else {
@@ -284,6 +387,9 @@ pub(super) async fn exec_create_function(
       "42723",
       format!("function \"{}\" already exists", routine.name),
     ));
+  }
+  if replace && (local_exists || live_object_id.is_some()) {
+    require_routine_replace_owner(engine, auth, &sig_text, budget).await?;
   }
   if let Some(object_id) = live_object_id {
     engine.tier2.record_routine_meta(
@@ -336,6 +442,12 @@ pub(super) async fn exec_create_c_function(
   }
   let parts = node_list_part_li(arena, def.name);
   let (schema_id, sql_name) = resolve_create_schema(engine, auth, &parts, search_li)?;
+  let schema_name = engine
+    .dir
+    .borrow()
+    .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
+    .map_or_else(|| String::from("public"), |s| s.name.to_string());
+  require_schema_create(engine, auth, schema_id, &schema_name, budget).await?;
   let module_path = expr_unquoted_text(arena, def.body, sql).ok_or_else(|| {
     PgDiag::new(
       SQLSTATE_INVALID_OBJECT_DEFINITION,

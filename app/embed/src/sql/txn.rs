@@ -264,10 +264,11 @@ impl EmbedSqlSession {
       // The catalog row is durable now, so the epoch must advance even if a
       // later routine in this batch fails to register.
       registered = true;
-      if let Err(err) = self.engine.tier2.register_function_sig(
+      if let Err(err) = self.engine.tier2.register_function_sig_in(
         self.auth.tenant_id,
         self.auth.db_id,
         &item.text,
+        &item.schema_name,
         true,
       ) {
         result = Err(pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err));

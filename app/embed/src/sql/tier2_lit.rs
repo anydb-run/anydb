@@ -3,7 +3,7 @@
 use anydb_base::OwnedDatum;
 use hipstr::LocalHipStr;
 
-use super::util;
+use super::{PlFunctionKind, PlSqlAst, PlSqlPiece, PlStmt, parse_do, prelude::starts_with_ci, util};
 
 /// Splits the argument list of one `CALL` / `SELECT fn(...)` call.
 pub(super) fn routine_arg_text_li(text: &str) -> Vec<&str> {
@@ -121,4 +121,107 @@ fn literal_text_datum(raw: &str) -> Option<OwnedDatum> {
     .map(OwnedDatum::Int8)
     .ok()
     .or_else(|| cleaned.parse::<f64>().ok().map(OwnedDatum::Float8))
+}
+
+/// Parses `CALL` or `SELECT fn(...)` routine names while keeping any schema qualifier.
+pub(super) fn qualified_routine_name(text: &str) -> Option<String> {
+  let trimmed = text.trim();
+  let rest = if starts_with_ci(trimmed, "CALL ") {
+    &trimmed[5..]
+  } else if starts_with_ci(trimmed, "SELECT ") {
+    &trimmed[7..]
+  } else {
+    return None;
+  };
+  let rest = rest.trim().trim_end_matches(';').trim();
+  let head = rest.split('(').next().unwrap_or("");
+  let raw = head.split_ascii_whitespace().next().unwrap_or("").trim();
+  if raw.is_empty() {
+    return None;
+  }
+  let normalized = raw
+    .split('.')
+    .map(|seg| seg.trim().trim_matches('"'))
+    .filter(|seg| !seg.is_empty())
+    .collect::<Vec<_>>()
+    .join(".");
+  (!normalized.is_empty()).then_some(normalized)
+}
+
+/// One `DO` block executed through the session statement dispatcher.
+pub(super) struct DoPlan {
+  pub(super) body_src: String,
+  pub(super) stmt_li: Vec<PlStmt>,
+}
+
+/// Parses a `DO` block that the session dispatcher can run directly.
+///
+/// Only declaration-free blocks built from `IF` and plain SQL statements are
+/// eligible, and at least one SQL statement must be a utility command. Every
+/// other block goes through the synchronous PL/pgSQL host unchanged.
+pub(super) fn do_session_plan(text: &str) -> Option<DoPlan> {
+  let func = parse_do(text).ok()?;
+  if func.kind != PlFunctionKind::Do
+    || !func.body.decl_li.is_empty()
+    || !func.body.handler_li.is_empty()
+    || !do_stmt_supported(&func.body.stmt_li)
+    || !do_stmt_has_ddl(&func.body.stmt_li)
+  {
+    return None;
+  }
+  Some(DoPlan {
+    body_src: func.body_src,
+    stmt_li: func.body.stmt_li,
+  })
+}
+
+/// Whether every statement is an `IF` or a plain SQL statement without `INTO`.
+fn do_stmt_supported(stmt_li: &[PlStmt]) -> bool {
+  stmt_li.iter().all(|stmt| match stmt {
+    PlStmt::Null => true,
+    PlStmt::Sql(sql) => sql.into.is_none(),
+    PlStmt::If { branch_li, else_li } => {
+      branch_li.iter().all(|(_, body)| do_stmt_supported(body)) && do_stmt_supported(else_li)
+    }
+    _ => false,
+  })
+}
+
+/// Whether any reachable statement is a utility command.
+fn do_stmt_has_ddl(stmt_li: &[PlStmt]) -> bool {
+  stmt_li.iter().any(|stmt| match stmt {
+    PlStmt::Sql(sql) => do_sql_is_utility(&do_sql_text(sql)),
+    PlStmt::If { branch_li, else_li } => {
+      branch_li.iter().any(|(_, body)| do_stmt_has_ddl(body)) || do_stmt_has_ddl(else_li)
+    }
+    _ => false,
+  })
+}
+
+/// Renders one PL/pgSQL SQL statement with its original token spelling.
+pub(super) fn do_sql_text(sql: &PlSqlAst) -> String {
+  let mut out = String::new();
+  for piece in &sql.piece_li {
+    let raw = match piece {
+      PlSqlPiece::Raw(raw) => raw.as_str(),
+      PlSqlPiece::Var { text, .. } => text.as_str(),
+    };
+    if raw.is_empty() {
+      continue;
+    }
+    if !out.is_empty() {
+      out.push(' ');
+    }
+    out.push_str(raw);
+  }
+  out
+}
+
+/// Whether SQL text starts a utility command.
+fn do_sql_is_utility(text: &str) -> bool {
+  [
+    "CREATE", "ALTER", "DROP", "GRANT", "REVOKE", "REASSIGN", "TRUNCATE",
+  ]
+  .iter()
+  .any(|kw| util::has_kw_prefix(text, &[*kw]))
 }

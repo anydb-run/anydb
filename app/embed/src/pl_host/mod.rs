@@ -30,9 +30,9 @@ use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::OidMap;
 use anydb_plan::{
-  AggFunc, AggregateNode, BindContext, CatalogView, ConflictAction, ExprTy, PlanId, PlanIr,
+  AggFunc, BindContext, CatalogView, ConflictAction, ExprTy, MergeActionPlan, PlanId, PlanIr,
   PlanNode, PlanRef, RoleContext, Slot, StmtKind, SubqueryKind, SubqueryRef, TableFunc,
-  TableSnapshot, WindowNode,
+  TableSnapshot,
 };
 use anydb_plpgsql::{Error as PlError, NoticeLevel, Result as PlResult};
 use anydb_plugin_spi::LocalPluginCallCtx;
@@ -41,7 +41,7 @@ use anydb_sql_ir::{JoinKind, SortDir};
 use anydb_sysview::{PgSysViewProvider, RELATION_LI};
 use anydb_trigger::RowImage;
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashMapExt, HashSet};
 
 use crate::{
   engine::{

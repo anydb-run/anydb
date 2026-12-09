@@ -1,0 +1,568 @@
+//! Regression coverage for Issue 07f3e2:
+//! - Table-level ACL enforcement inside `PlSessionHost` (`DO`, PL/pgSQL, `LANGUAGE sql` UDF)
+//! - Persisted routine `owner_role_id`, schema `CREATE` gate, and non-escalating `SECURITY DEFINER`
+//! - Modifying CTE nested `Slot::Subquery` & chained DML CTE scheduling
+//! - Correlated `CteRef` per-outer-row re-evaluation
+//! - Overloaded PL/pgSQL routines, `search_path` dispatch, and `TEMPLATE` cloning
+//! - `GENERATED ALWAYS` update rejection (`428C9`) and recomputation inside `PlSessionHost`
+
+use std::{rc::Rc, str::from_utf8};
+
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
+use hio::MockRuntime;
+use hio_sync::AbortSource;
+
+type TestResult = Result<(), String>;
+
+fn sql<T>(out: PgResult<T>) -> Result<T, String> {
+  out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
+}
+
+async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), String> {
+  let abort = AbortSource::new();
+  let token = abort.token();
+  let _ = sql(
+    session
+      .execute_simple(batch, TimeoutBudget::empty(), &token)
+      .await,
+  )?;
+  Ok(())
+}
+
+async fn exec_err(session: &mut EmbedSqlSession, text: &str) -> Result<String, String> {
+  let abort = AbortSource::new();
+  let token = abort.token();
+  match session
+    .execute_simple(text, TimeoutBudget::empty(), &token)
+    .await
+  {
+    Ok(_) => Err(format!("expected failure: {text}")),
+    Err(diag) => Ok(diag.sqlstate.to_owned()),
+  }
+}
+
+async fn cell_str(session: &mut EmbedSqlSession, query: &str) -> Result<Option<String>, String> {
+  let abort = AbortSource::new();
+  let token = abort.token();
+  let mut out = sql(
+    session
+      .execute_simple(query, TimeoutBudget::empty(), &token)
+      .await,
+  )?;
+  let Some(ExecOutput::RowSet(batch)) = out.pop() else {
+    return Ok(None);
+  };
+  Ok(
+    batch
+      .row_li
+      .first()
+      .and_then(|row| row.first())
+      .and_then(|cell| cell.as_ref())
+      .and_then(|raw| from_utf8(raw).ok())
+      .map(str::to_owned),
+  )
+}
+
+async fn login(
+  auth: &PgTenantAuth,
+  tenant: &str,
+  role: &str,
+  db: &str,
+) -> Result<SessionIdentity, String> {
+  let abort = AbortSource::new();
+  let req = EngineLoginReq {
+    engine: EngineKind::Pg,
+    role_name: role,
+    database_name: db,
+    tenant_hint: Some(tenant),
+    sni_host: None,
+    is_tls: false,
+    default_tenant: Some(tenant),
+  };
+  auth
+    .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
+    .await
+    .map(|lookup| lookup.identity)
+    .map_err(|err| format!("{err:?}"))
+}
+
+struct Fixture {
+  engine: Rc<EngineCtx>,
+  auth: PgTenantAuth,
+  admin: EmbedSqlSession,
+  db_id: anydb_base::DatabaseId,
+  tenant_id: anydb_base::TenantId,
+}
+
+async fn build() -> Result<Fixture, String> {
+  let cfg = AnyDbConfig::default();
+  let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|e| e.to_string())?);
+  let (tenant, db, ..) = engine
+    .seed("review07f3e2", "main_db", "admin", TimeoutCeiling::default())
+    .await
+    .map_err(|e| e.to_string())?;
+  let auth =
+    PgTenantAuth::new(Rc::clone(&engine), 0, Some("review07f3e2")).map_err(|e| e.to_string())?;
+  let admin_id = login(&auth, "review07f3e2", "admin", "main_db").await?;
+  Ok(Fixture {
+    engine: Rc::clone(&engine),
+    auth,
+    admin: EmbedSqlSession::new(engine, admin_id),
+    db_id: db.db_id,
+    tenant_id: tenant.tenant_id,
+  })
+}
+
+#[test]
+fn pl_host_enforces_table_acl_for_do_proc_and_sql_udf() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      r#"
+      CREATE ROLE ro_user LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      GRANT CONNECT ON DATABASE main_db TO ro_user;
+      CREATE TABLE t_secret (id int8 PRIMARY KEY, val text);
+      INSERT INTO t_secret VALUES (1, 'init');
+      GRANT USAGE ON SCHEMA public TO ro_user;
+      GRANT SELECT ON TABLE t_secret TO ro_user;
+
+      CREATE PROCEDURE public.bump_secret() LANGUAGE plpgsql AS $$
+      BEGIN
+        INSERT INTO public.t_secret VALUES (2, 'pwn');
+      END
+      $$;
+      CREATE FUNCTION public.del_secret() RETURNS int8 LANGUAGE plpgsql AS $$
+      BEGIN
+        DELETE FROM public.t_secret WHERE id = 1;
+        RETURN 1;
+      END
+      $$;
+      CREATE FUNCTION public.ins_sql_udf() RETURNS text LANGUAGE sql AS $$
+        INSERT INTO public.t_secret VALUES (9, 'udf') RETURNING val;
+      $$;
+      CREATE FUNCTION public.read_sql_udf() RETURNS text LANGUAGE sql AS $$
+        SELECT val FROM public.t_secret WHERE id = 1;
+      $$;
+      "#,
+    )
+    .await?;
+
+    let ro_id = login(&f.auth, "review07f3e2", "ro_user", "main_db").await?;
+    let mut ro = EmbedSqlSession::new(Rc::clone(&f.engine), ro_id);
+
+    for bad_sql in [
+      "DO $$ BEGIN INSERT INTO public.t_secret VALUES (2, 'bad'); END $$;",
+      "DO $$ BEGIN UPDATE public.t_secret SET val = 'hack' WHERE id = 1; END $$;",
+      "DO $$ BEGIN DELETE FROM public.t_secret WHERE id = 1; END $$;",
+      "CALL public.bump_secret();",
+      "SELECT public.del_secret();",
+      "SELECT public.ins_sql_udf();",
+    ] {
+      assert_eq!(exec_err(&mut ro, bad_sql).await?, "42501", "sql: {bad_sql}");
+    }
+
+    assert_eq!(
+      cell_str(&mut ro, "SELECT public.read_sql_udf();")
+        .await?
+        .as_deref(),
+      Some("init")
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT count(*) FROM public.t_secret;")
+        .await?
+        .as_deref(),
+      Some("1")
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT val FROM public.t_secret WHERE id = 1;")
+        .await?
+        .as_deref(),
+      Some("init")
+    );
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn security_definer_persists_real_owner_and_blocks_schema_create() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let f = build().await?;
+    let mut admin = f.admin;
+    exec_all(
+      &mut admin,
+      r#"
+      CREATE ROLE alice LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      CREATE ROLE bob LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      GRANT CONNECT ON DATABASE main_db TO alice, bob;
+      CREATE TABLE priv_vault (id int8 PRIMARY KEY, secret text);
+      INSERT INTO priv_vault VALUES (1, 'top-secret');
+      GRANT SELECT ON TABLE priv_vault TO admin;
+      CREATE SCHEMA alice_s;
+      ALTER SCHEMA alice_s OWNER TO alice;
+      CREATE SCHEMA admin_s;
+      "#,
+    )
+    .await?;
+
+    let alice_id = login(&f.auth, "review07f3e2", "alice", "main_db").await?;
+    let bob_id = login(&f.auth, "review07f3e2", "bob", "main_db").await?;
+    let mut alice = EmbedSqlSession::new(Rc::clone(&f.engine), alice_id);
+    let mut bob = EmbedSqlSession::new(Rc::clone(&f.engine), bob_id.clone());
+
+    for denied_create in [
+      "CREATE FUNCTION public.esc_pl() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN 'x'; END $$;",
+      "CREATE FUNCTION admin_s.esc_pl() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN 'x'; END $$;",
+      "CREATE FUNCTION public.esc_sql() RETURNS text LANGUAGE sql AS $$ SELECT 'x'; $$;",
+    ] {
+      assert_eq!(
+        exec_err(&mut alice, denied_create).await?,
+        "42501",
+        "sql: {denied_create}"
+      );
+    }
+
+    exec_all(
+      &mut alice,
+      r#"
+      CREATE TABLE alice_s.alice_box (id int8 PRIMARY KEY, val text);
+      INSERT INTO alice_s.alice_box VALUES (1, 'from-alice');
+      CREATE FUNCTION alice_s.read_alice_box() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$
+      DECLARE
+        out_v text;
+      BEGIN
+        SELECT val INTO out_v FROM alice_s.alice_box WHERE id = 1;
+        RETURN out_v;
+      END
+      $$;
+      CREATE FUNCTION alice_s.probe_admin() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$
+      DECLARE
+        out_v text;
+      BEGIN
+        SELECT secret INTO out_v FROM public.priv_vault WHERE id = 1;
+        RETURN out_v;
+      END
+      $$;
+      "#,
+    )
+    .await?;
+
+    assert_eq!(
+      exec_err(
+        &mut bob,
+        "CREATE OR REPLACE FUNCTION alice_s.read_alice_box() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'hijack'; END $$;",
+      )
+      .await?,
+      "42501"
+    );
+    assert_eq!(
+      cell_str(&mut bob, "SELECT alice_s.read_alice_box();")
+        .await?
+        .as_deref(),
+      Some("from-alice")
+    );
+    assert_eq!(
+      exec_err(&mut bob, "SELECT alice_s.probe_admin();").await?,
+      "42501"
+    );
+
+    // Second independent node reloads from `SYS_META_EXT` and keeps creator `owner_role_id`
+    // even if schema ownership later transfers to `admin`.
+    exec_all(&mut admin, "ALTER SCHEMA alice_s OWNER TO admin;").await?;
+    let node_b = Rc::new(f.engine.clone_mock(&cfg).map_err(|e| e.to_string())?);
+    node_b
+      .reload_db(f.tenant_id, f.db_id, TimeoutBudget::empty())
+      .await
+      .map_err(|e| e.to_string())?;
+    let mut bob_b = EmbedSqlSession::new(node_b, bob_id);
+    assert_eq!(
+      cell_str(&mut bob_b, "SELECT alice_s.read_alice_box();")
+        .await?
+        .as_deref(),
+      Some("from-alice")
+    );
+    assert_eq!(
+      exec_err(&mut bob_b, "SELECT alice_s.probe_admin();").await?,
+      "42501"
+    );
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn modifying_cte_nested_subquery_and_chained_dml_cte() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      r#"
+      CREATE TABLE public.src_item (id int8 PRIMARY KEY, val int8);
+      CREATE TABLE public.dst_log (id int8 PRIMARY KEY, total int8);
+
+      DO $$
+      DECLARE
+        v_id int8;
+        v_total int8;
+        v_step int8;
+      BEGIN
+        WITH ins AS (
+          INSERT INTO public.src_item VALUES (1, 10), (2, 20)
+          RETURNING id, val
+        )
+        SELECT
+          (SELECT max(id) FROM ins),
+          (SELECT (SELECT sum(val) FROM ins))
+        INTO v_id, v_total;
+        INSERT INTO public.dst_log VALUES (v_id, v_total);
+
+        WITH
+          c1 AS (
+            INSERT INTO public.src_item VALUES (3, 40)
+            RETURNING val
+          ),
+          c2 AS (
+            INSERT INTO public.dst_log VALUES (3, (SELECT sum(val) + 5 FROM c1))
+            RETURNING total
+          )
+        SELECT sum(total) INTO v_step FROM c2;
+        INSERT INTO public.dst_log VALUES (4, v_step);
+      END
+      $$;
+      "#,
+    )
+    .await?;
+
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT total FROM public.dst_log WHERE id = 2;")
+        .await?
+        .as_deref(),
+      Some("30")
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT total FROM public.dst_log WHERE id = 3;")
+        .await?
+        .as_deref(),
+      Some("45")
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT total FROM public.dst_log WHERE id = 4;")
+        .await?
+        .as_deref(),
+      Some("45")
+    );
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn correlated_cte_inside_pl_host_reevaluates_per_outer_row() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      r#"
+      CREATE TABLE public.outer_item (id int8 PRIMARY KEY, weight int8);
+      CREATE TABLE public.cor_out (id int8 PRIMARY KEY, scaled int8);
+      INSERT INTO public.outer_item VALUES (1, 5), (2, 12), (3, 25);
+
+      DO $$
+      BEGIN
+        INSERT INTO public.cor_out
+        SELECT
+          o.id,
+          (WITH c AS (SELECT o.weight * 10 AS w) SELECT w FROM c)
+        FROM public.outer_item o
+        ORDER BY o.id;
+      END
+      $$;
+      "#,
+    )
+    .await?;
+
+    for (id, expected) in [(1, "50"), (2, "120"), (3, "250")] {
+      let query = format!("SELECT scaled FROM public.cor_out WHERE id = {id};");
+      assert_eq!(cell_str(&mut f.admin, &query).await?.as_deref(), Some(expected));
+    }
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn overloaded_pl_functions_search_path_and_template_clone() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      r#"
+      CREATE SCHEMA custom_s;
+      SET search_path = custom_s, public;
+
+      CREATE FUNCTION over_fn(x int8) RETURNS text LANGUAGE plpgsql AS $$
+      BEGIN
+        RETURN 'int:' || x::text;
+      END
+      $$;
+
+      CREATE FUNCTION over_fn(x text) RETURNS text LANGUAGE plpgsql AS $$
+      BEGIN
+        RETURN 'text:' || x;
+      END
+      $$;
+      "#,
+    )
+    .await?;
+
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT over_fn(7);").await?.as_deref(),
+      Some("int:7")
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT over_fn('hi');")
+        .await?
+        .as_deref(),
+      Some("text:hi")
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT custom_s.over_fn(9);")
+        .await?
+        .as_deref(),
+      Some("int:9")
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT custom_s.over_fn('ok');")
+        .await?
+        .as_deref(),
+      Some("text:ok")
+    );
+    assert_eq!(
+      cell_str(
+        &mut f.admin,
+        "SELECT count(*) FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'custom_s' AND p.proname = 'over_fn';"
+      )
+      .await?
+      .as_deref(),
+      Some("2")
+    );
+
+    exec_all(&mut f.admin, "CREATE DATABASE cloned_db TEMPLATE main_db;").await?;
+    let cloned_auth = login(&f.auth, "review07f3e2", "admin", "cloned_db").await?;
+    let mut cloned = EmbedSqlSession::new(Rc::clone(&f.engine), cloned_auth);
+    assert_eq!(
+      cell_str(&mut cloned, "SELECT custom_s.over_fn(7);")
+        .await?
+        .as_deref(),
+      Some("int:7")
+    );
+    assert_eq!(
+      cell_str(&mut cloned, "SELECT custom_s.over_fn('hi');")
+        .await?
+        .as_deref(),
+      Some("text:hi")
+    );
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn pl_host_update_generated_always_rejects_and_recomputes() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      r#"
+      CREATE TABLE public.gen_tbl (
+        id int8 PRIMARY KEY,
+        base int8,
+        doubled int8 GENERATED ALWAYS AS (base * 2) STORED NOT NULL
+      );
+      INSERT INTO public.gen_tbl (id, base) VALUES (1, 10);
+      "#,
+    )
+    .await?;
+
+    assert_eq!(
+      exec_err(
+        &mut f.admin,
+        "DO $$ BEGIN UPDATE public.gen_tbl SET doubled = 99 WHERE id = 1; END $$;",
+      )
+      .await?,
+      "428C9"
+    );
+    assert_eq!(
+      exec_err(
+        &mut f.admin,
+        "DO $$ BEGIN INSERT INTO public.gen_tbl (id, base, doubled) VALUES (2, 10, 99); END $$;",
+      )
+      .await?,
+      "428C9"
+    );
+    assert_eq!(
+      exec_err(
+        &mut f.admin,
+        "DO $$ BEGIN INSERT INTO public.gen_tbl (id, base) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET doubled = 99; END $$;",
+      )
+      .await?,
+      "428C9"
+    );
+
+    exec_all(
+      &mut f.admin,
+      r#"
+      CREATE TABLE public.gen_ret (doubled int8);
+      DO $$
+      DECLARE
+        v_doubled int8;
+      BEGIN
+        WITH u AS (
+          UPDATE public.gen_tbl SET base = 25 WHERE id = 1 RETURNING doubled
+        )
+        SELECT doubled INTO v_doubled FROM u;
+        INSERT INTO public.gen_ret VALUES (v_doubled);
+      END
+      $$;
+      "#,
+    )
+    .await?;
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT doubled FROM public.gen_ret;")
+        .await?
+        .as_deref(),
+      Some("50")
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT doubled FROM public.gen_tbl WHERE id = 1;")
+        .await?
+        .as_deref(),
+      Some("50")
+    );
+
+    exec_all(
+      &mut f.admin,
+      "DO $$ BEGIN INSERT INTO public.gen_tbl (id, base) VALUES (1, 30) ON CONFLICT (id) DO UPDATE SET base = 40; END $$;",
+    )
+    .await?;
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT doubled FROM public.gen_tbl WHERE id = 1;")
+        .await?
+        .as_deref(),
+      Some("80")
+    );
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
