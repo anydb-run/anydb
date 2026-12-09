@@ -1,6 +1,11 @@
 //! Template database cloning for `CREATE DATABASE ... TEMPLATE ...`.
 
+use std::time::Instant;
+
+use anydb_autoid::AutoIdKey;
 use anydb_base::{DatabaseId, EngineKind, IndexId, TableId, TenantId};
+use anydb_catalog::autoid_key;
+use anydb_kv::{GetReq, KvClient, ReadMode};
 use ihash::{HashMap, HashMapExt};
 
 use super::{
@@ -12,7 +17,7 @@ use super::{
 #[cfg(not(feature = "mock"))]
 use crate::error::Error as EmbedError;
 use crate::{
-  engine::{DefaultAclKey, DefaultAclPayload, TableAclPayload},
+  engine::{DefaultAclKey, DefaultAclPayload, TableAclPayload, auto_id_key_for_column},
   sql::exec_bridge::row_handle_for_insert,
 };
 
@@ -213,17 +218,34 @@ async fn clone_sequence_li(
     .cloned()
     .collect();
   for mut entry in seq_li {
-    // `nextval` advances the in-memory cursor without writing every tick to
-    // the catalog, so a live `called` cursor is newer than the persisted row.
-    // Adopt the durable state only when this process has not allocated a value
-    // yet (for example after `setval` on another node); never replace a live
-    // cursor with a stale `called = false` payload.
+    // `nextval` advances the live cursor without updating the catalog row on
+    // every tick; when this core has not observed any `nextval` yet (`!called`),
+    // reconcile both the persisted catalog row and the durable `AutoId` KV
+    // watermark so cold/peer clones never reset below an allocated batch.
     if !entry.called
       && let Some(persisted) =
         persisted_sequence_entry(engine, tenant_id, src_db_id, &entry, budget).await?
     {
       entry.current_val = persisted.current_val;
       entry.called = persisted.called;
+    }
+    if !entry.called {
+      let (src_key, _) = engine
+        .sequence_auto_key(
+          tenant_id,
+          src_db_id,
+          entry.meta.schema_id,
+          entry.meta.name.as_str(),
+          entry.meta.pg_oid,
+        )
+        .map_err(store_diag)?;
+      if let Some(wm) = read_autoid_watermark(engine, src_key, budget).await?
+        && ((entry.increment_by >= 0 && wm >= entry.current_val)
+          || (entry.increment_by < 0 && wm <= entry.current_val))
+      {
+        entry.current_val = wm;
+        entry.called = true;
+      }
     }
     let base_val = if entry.called {
       entry
@@ -259,6 +281,37 @@ async fn clone_sequence_li(
       .insert_sequence(tenant_id, dst_db_id, entry);
   }
   Ok(())
+}
+
+/// Reads the durable KV `AutoId` watermark of one sequence or identity key.
+async fn read_autoid_watermark(
+  engine: &EngineCtx,
+  key: AutoIdKey,
+  budget: TimeoutBudget,
+) -> PgResult<Option<i64>> {
+  let kv = engine.try_kv_backend().map_err(store_diag)?;
+  let ts = kv
+    .tso()
+    .await
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+  let raw_key = autoid_key(key.tenant_id(), key.db_id(), key.seq_id());
+  let val_li = kv
+    .get(GetReq {
+      key_li: vec![raw_key],
+      ts,
+      mode: ReadMode::Leader,
+      budget,
+      now: Instant::now(),
+      request_source: Some("db_clone_autoid".into()),
+    })
+    .await
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+  Ok(
+    val_li
+      .first()
+      .and_then(|val| val.as_deref())
+      .and_then(|raw| raw.try_into().ok().map(i64::from_be_bytes)),
+  )
 }
 
 /// Reads the durable state behind one in-memory sequence, when a row exists.
@@ -357,6 +410,20 @@ async fn clone_table_li(
     id_map.insert(embed.meta.table_id, dst_meta.table_id);
 
     copy_table_rows(engine, &mut txn, &embed.meta, &dst_meta, budget).await?;
+
+    if let Some(col_id) = embed.identity_col {
+      let (src_key, _) = auto_id_key_for_column(&embed.meta, col_id).map_err(store_diag)?;
+      let (dst_key, kind) = auto_id_key_for_column(&dst_meta, col_id).map_err(store_diag)?;
+      if let Some(wm) = read_autoid_watermark(engine, src_key, budget).await?
+        && wm > 0
+      {
+        engine
+          .auto_id
+          .force_rebase_budget(dst_key, kind, wm, budget)
+          .await
+          .map_err(store_diag)?;
+      }
+    }
 
     let policy_li =
       clone_table_policy_li(engine, tenant_id, dst_db_id, &dst_meta, &embed, budget).await?;

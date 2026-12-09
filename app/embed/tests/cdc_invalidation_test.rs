@@ -640,3 +640,63 @@ fn table_invalidation_and_do_ddl_loop_reload_evicted_scope() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn cross_core_template_clone_inherits_durable_sequence_watermark() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+    let (tenant, site0_db, role) = node_a
+      .seed("wm_t", "site0", "admin", TimeoutCeiling::default())
+      .await?;
+    let tpl_db = node_a
+      .create_database(tenant.tenant_id, "tpl_seq", role.role_id)
+      .await
+      .map_err(|err| err.to_string())?;
+    let mut tpl_sess = EmbedSqlSession::new(
+      Rc::clone(&node_a),
+      auth_lookup(tenant.clone(), tpl_db, role.clone()).identity,
+    );
+    exec(&mut tpl_sess, "CREATE SEQUENCE public.mig_id_seq").await?;
+    exec(
+      &mut tpl_sess,
+      "CREATE TABLE public.mig (id int8 PRIMARY KEY DEFAULT nextval('mig_id_seq'), ver int4)",
+    )
+    .await?;
+    exec(&mut tpl_sess, "INSERT INTO public.mig (ver) VALUES (1)").await?;
+
+    // Clone on a fresh core whose in-memory SequenceEntry still starts at called=false.
+    let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+    let mut clone_sess = EmbedSqlSession::new(
+      Rc::clone(&node_b),
+      auth_lookup(tenant.clone(), site0_db, role.clone()).identity,
+    );
+    exec(&mut clone_sess, "CREATE DATABASE dst_seq TEMPLATE tpl_seq").await?;
+    let dst_db = node_b
+      .catalog
+      .list_database_li(tenant.tenant_id, TimeoutBudget::empty())
+      .await?
+      .into_iter()
+      .find(|db| db.name.as_str() == "dst_seq")
+      .ok_or("missing cloned dst_seq")?;
+    let mut dst_sess = EmbedSqlSession::new(
+      Rc::clone(&node_b),
+      auth_lookup(tenant, dst_db, role).identity,
+    );
+    let inserted_id: i64 = scalar(
+      &exec(
+        &mut dst_sess,
+        "INSERT INTO public.mig (ver) VALUES (2) RETURNING id",
+      )
+      .await?,
+    )
+    .parse()?;
+    assert!(
+      inserted_id > 1,
+      "cloned sequence must start above durable template watermark (got {inserted_id})"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
