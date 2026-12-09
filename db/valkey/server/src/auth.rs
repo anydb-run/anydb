@@ -690,7 +690,10 @@ fn validate_clause_li(clause_li: &[Vec<u8>]) -> CoreResult<(), Error> {
   Ok(())
 }
 
-fn apply_user_clause_li(record: &mut AclUserRecord, clause_li: &[Vec<u8>]) -> CoreResult<(), Error> {
+fn apply_user_clause_li(
+  record: &mut AclUserRecord,
+  clause_li: &[Vec<u8>],
+) -> CoreResult<(), Error> {
   for clause in clause_li {
     if clause.eq_ignore_ascii_case(b"on") {
       record.enabled = true;

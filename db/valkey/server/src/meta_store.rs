@@ -62,7 +62,12 @@ impl ValkeyServer {
       .sync_tenant_entry_li(FNE_PREFIX, FNL_PREFIX, tenant_id, local_epoch)
       .await?
     else {
-      self.lua.borrow_mut().entry(tenant_id).or_default().last_sync_ms = now;
+      self
+        .lua
+        .borrow_mut()
+        .entry(tenant_id)
+        .or_default()
+        .last_sync_ms = now;
       return Ok(false);
     };
     let mut fresh = FunctionRegistry::new();
@@ -262,7 +267,9 @@ impl ValkeyServer {
       record_li.push(decode_acl_user(tenant_id, tenant_name, name, &payload)?);
     }
     self.auth().replace_tenant_user_li(tenant_name, record_li);
-    self.acl_epoch.record_sync(tenant_id, remote_epoch, now, true);
+    self
+      .acl_epoch
+      .record_sync(tenant_id, remote_epoch, now, true);
     Ok(true)
   }
 
@@ -287,7 +294,9 @@ impl ValkeyServer {
     for _ in 0..META_CAS_MAX_RETRY {
       self.sync_acl_if_stale(tenant_id, tenant_name, true).await?;
       let (local_epoch, _) = self.acl_epoch.epoch_and_last(tenant_id);
-      let updated = self.auth().preview_set_user(tenant_name, user_name, clause_li)?;
+      let updated = self
+        .auth()
+        .preview_set_user(tenant_name, user_name, clause_li)?;
       let payload = encode_acl_user(tenant_id, &updated)?;
       let item_key = entry_key(ACU_PREFIX, tenant_id, user_name.as_bytes());
       let mutation_li = [MutationEntry::put(&item_key, &payload)];
@@ -301,7 +310,9 @@ impl ValkeyServer {
         } => {
           if prev_epoch == local_epoch {
             self.auth().upsert_user(updated);
-            self.acl_epoch.record_sync(tenant_id, next_epoch, now_ms(), true);
+            self
+              .acl_epoch
+              .record_sync(tenant_id, next_epoch, now_ms(), true);
           } else {
             self.sync_acl_if_stale(tenant_id, tenant_name, true).await?;
           }
@@ -376,7 +387,9 @@ impl ValkeyServer {
             for name in existing_li {
               let _ = self.auth().del_user(tenant_name, name);
             }
-            self.acl_epoch.record_sync(tenant_id, next_epoch, now_ms(), true);
+            self
+              .acl_epoch
+              .record_sync(tenant_id, next_epoch, now_ms(), true);
           } else {
             self.sync_acl_if_stale(tenant_id, tenant_name, true).await?;
           }
@@ -438,7 +451,9 @@ impl ValkeyServer {
         return retried;
       }
     }
-    self.acl_epoch.record_neg_user(tenant_id, role_name, now_ms());
+    self
+      .acl_epoch
+      .record_neg_user(tenant_id, role_name, now_ms());
     res
   }
 
@@ -467,7 +482,9 @@ impl ValkeyServer {
       .unwrap_or(false);
     *session_stamp = Some((tenant_id, now_ms()));
     if !changed {
-      self.acl_epoch.record_neg_user(tenant_id, role_name, now_ms());
+      self
+        .acl_epoch
+        .record_neg_user(tenant_id, role_name, now_ms());
       return None;
     }
     self
@@ -479,7 +496,9 @@ impl ValkeyServer {
 
   /// Caches an authentication credential mismatch for one user until cooldown/epoch change.
   pub(crate) fn record_auth_neg(&self, tenant_id: TenantId, role_name: &str) {
-    self.acl_epoch.record_neg_user(tenant_id, role_name, now_ms());
+    self
+      .acl_epoch
+      .record_neg_user(tenant_id, role_name, now_ms());
   }
 }
 

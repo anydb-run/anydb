@@ -17,9 +17,7 @@ use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
 use anydb_valkey_server::{
   AclPolicy, AclUserRecord, ActiveSessionTable, SharedMockValkey, ValkeyAuth, ValkeyServer,
   core_cfg,
-  meta_codec::{
-    ACU_PREFIX, decode_acl_user, decode_epoch, encode_acl_user, tenant_prefix_range,
-  },
+  meta_codec::{ACU_PREFIX, decode_acl_user, decode_epoch, encode_acl_user, tenant_prefix_range},
   sha256,
 };
 use hio::{
@@ -159,9 +157,13 @@ async fn resolve_login_synced_tenant_suffix_host_and_default_off() {
     .expect("dial node_a");
   let mut admin_buf = Vec::new();
   assert_eq!(
-    call_tcp(&mut admin_acme, &mut admin_buf, &[b"AUTH", b"default@acme", b""])
-      .await
-      .expect("auth default@acme"),
+    call_tcp(
+      &mut admin_acme,
+      &mut admin_buf,
+      &[b"AUTH", b"default@acme", b""]
+    )
+    .await
+    .expect("auth default@acme"),
     b"+OK\r\n"
   );
   assert_eq!(
@@ -231,9 +233,13 @@ async fn resolve_login_synced_tenant_suffix_host_and_default_off() {
     b"+OK\r\n"
   );
   assert_eq!(
-    call_tcp(&mut peer_alice, &mut alice_buf, &[b"SET", b"tenant:k", b"v"])
-      .await
-      .expect("alice set"),
+    call_tcp(
+      &mut peer_alice,
+      &mut alice_buf,
+      &[b"SET", b"tenant:k", b"v"]
+    )
+    .await
+    .expect("alice set"),
     b"+OK\r\n"
   );
 
@@ -255,7 +261,14 @@ async fn resolve_login_synced_tenant_suffix_host_and_default_off() {
     call_tcp(
       &mut admin_acme,
       &mut admin_buf,
-      &[b"ACL", b"SETUSER", b"default", b"reset", b"on", b"resetpass"],
+      &[
+        b"ACL",
+        b"SETUSER",
+        b"default",
+        b"reset",
+        b"on",
+        b"resetpass"
+      ],
     )
     .await
     .expect("resetpass default"),
@@ -295,7 +308,9 @@ async fn binary_safe_lua_library_cross_node() {
     .expect("dial node_b");
   let mut buf_b = Vec::new();
 
-  let mut bin_lib = b"#!lua name=binlib\nredis.register_function('bin_echo', function(keys, args)\n  return '".to_vec();
+  let mut bin_lib =
+    b"#!lua name=binlib\nredis.register_function('bin_echo', function(keys, args)\n  return '"
+      .to_vec();
   bin_lib.extend_from_slice(b"hdr\0\xff\xfetail");
   bin_lib.extend_from_slice(b"' .. args[1]\nend)\n");
 
@@ -344,7 +359,9 @@ async fn cas_conflict_retry_and_hard_failure_no_divergence() {
     call_tcp(
       &mut node_a,
       &mut buf_a,
-      &[b"ACL", b"SETUSER", b"retryu", b"reset", b"on", b">pw", b"allkeys", b"+@all"],
+      &[
+        b"ACL", b"SETUSER", b"retryu", b"reset", b"on", b">pw", b"allkeys", b"+@all"
+      ],
     )
     .await
     .expect("acl setuser retry"),
@@ -359,7 +376,8 @@ async fn cas_conflict_retry_and_hard_failure_no_divergence() {
   for _ in 0..8 {
     shared.cluster().inject_prewrite_error(KvError::Conflict);
   }
-  let lib_fail = b"#!lua name=phantomlib\nredis.register_function('pfn', function() return 1 end)\n";
+  let lib_fail =
+    b"#!lua name=phantomlib\nredis.register_function('pfn', function() return 1 end)\n";
   let fail_load = call_tcp(&mut node_a, &mut buf_a, &[b"FUNCTION", b"LOAD", lib_fail])
     .await
     .expect("load phantomlib");
@@ -375,7 +393,16 @@ async fn cas_conflict_retry_and_hard_failure_no_divergence() {
   let fail_acl = call_tcp(
     &mut node_a,
     &mut buf_a,
-    &[b"ACL", b"SETUSER", b"phantomu", b"reset", b"on", b">pw", b"allkeys", b"+@all"],
+    &[
+      b"ACL",
+      b"SETUSER",
+      b"phantomu",
+      b"reset",
+      b"on",
+      b">pw",
+      b"allkeys",
+      b"+@all",
+    ],
   )
   .await
   .expect("setuser phantomu");

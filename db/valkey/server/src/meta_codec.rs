@@ -196,8 +196,8 @@ pub fn decode_epoch(raw: Option<&[u8]>) -> Result<u64> {
   let Some(slice) = raw else {
     return Ok(0);
   };
-  let val =
-    EpochVal::ref_from_bytes(slice).map_err(|_| Error::Protocol("corrupt valkey metadata epoch"))?;
+  let val = EpochVal::ref_from_bytes(slice)
+    .map_err(|_| Error::Protocol("corrupt valkey metadata epoch"))?;
   Ok(val.epoch.get())
 }
 

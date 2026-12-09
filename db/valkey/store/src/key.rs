@@ -8,9 +8,7 @@
 
 use anydb_base::{DatabaseId, TenantId};
 use ihash::hash64;
-use zerocopy::{
-  FromBytes, Immutable, KnownLayout, Unaligned, byteorder::big_endian::U64,
-};
+use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned, byteorder::big_endian::U64};
 
 /// Meta key tag.
 pub(crate) const META_TAG: u8 = b'M';

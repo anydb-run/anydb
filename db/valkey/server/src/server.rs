@@ -474,7 +474,11 @@ impl ValkeyServer {
   }
 
   /// Parks one connection at a clean boundary.
-  pub(crate) fn park_conn(&self, mut conn: ValkeyConn, abort: AbortToken) -> RunOutcome<ValkeyIdle> {
+  pub(crate) fn park_conn(
+    &self,
+    mut conn: ValkeyConn,
+    abort: AbortToken,
+  ) -> RunOutcome<ValkeyIdle> {
     self.active.remove(conn.session.client_id);
     conn.session.flush_usage();
     if let Some(lease) = conn.session.lease.take() {

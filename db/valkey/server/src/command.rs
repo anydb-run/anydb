@@ -317,7 +317,9 @@ impl ValkeyServer {
         }
         session.select(arg.db);
         if let Some(backend) = &self.backend {
-          backend.record_db_kv(session.tenant_id(), session.db_id).await;
+          backend
+            .record_db_kv(session.tenant_id(), session.db_id)
+            .await;
         }
         session.in_multi = false;
         session.txn.clear();
@@ -597,7 +599,9 @@ impl ValkeyServer {
       put_noperm_reply(out, name)?;
       return Ok(SessionControl::Continue);
     }
-    backend.record_db_kv(session.tenant_id(), session.db_id).await;
+    backend
+      .record_db_kv(session.tenant_id(), session.db_id)
+      .await;
     let arg_li: Vec<Vec<u8>> = list
       .rest()
       .iter()

@@ -370,9 +370,13 @@ async fn acl_setuser_partial_update_preserves_peer_rules_and_password() {
 
   // Node B never saw u1 locally; a partial SETUSER must load u1 first instead of wiping pw_a/db.
   assert_eq!(
-    call_tcp(&mut node_b, &mut buf_b, &[b"ACL", b"SETUSER", b"u1", b"~b:*"])
-      .await
-      .expect("partial setuser b"),
+    call_tcp(
+      &mut node_b,
+      &mut buf_b,
+      &[b"ACL", b"SETUSER", b"u1", b"~b:*"]
+    )
+    .await
+    .expect("partial setuser b"),
     b"+OK\r\n"
   );
 
@@ -454,7 +458,9 @@ async fn acl_multi_deluser_single_txn() {
       call_tcp(
         &mut node_a,
         &mut buf_a,
-        &[b"ACL", b"SETUSER", name, b"reset", b"on", b">pw", b"allkeys", b"+@all"],
+        &[
+          b"ACL", b"SETUSER", name, b"reset", b"on", b">pw", b"allkeys", b"+@all"
+        ],
       )
       .await
       .expect("setuser"),
