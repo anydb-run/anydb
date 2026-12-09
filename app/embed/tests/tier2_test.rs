@@ -632,7 +632,7 @@ fn pg_listening_channels_and_sequence_refill_inside_exception_block() -> TestRes
     );
 
     sql(session.execute("CREATE SEQUENCE pl_exc_seq").await)?;
-    let seq_out = sql(
+    sql(
       session
         .execute(
           r#"
@@ -646,11 +646,11 @@ fn pg_listening_channels_and_sequence_refill_inside_exception_block() -> TestRes
             RETURN -1;
           END
           $$;
-          SELECT next_seq_safe();
           "#,
         )
         .await,
     )?;
+    let seq_out = sql(session.execute("SELECT next_seq_safe()").await)?;
     assert_eq!(
       seq_out
         .row_li

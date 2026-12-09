@@ -582,12 +582,12 @@ fn full_worker_ring_degrades_to_a_full_invalidation() -> TestResult {
       table_id: 4,
       new_epoch: 5,
     };
-    // Fill the 256-slot worker ring and keep publishing past it.
-    for _ in 0..300 {
+    // Fill the 2048-slot worker ring and keep publishing past it.
+    for _ in 0..2100 {
       let _ = instance.broadcast_invalidation(msg);
     }
     let first_li = instance.drain_invalidation(1);
-    assert_eq!(first_li.len(), 256);
+    assert_eq!(first_li.len(), 2048);
     assert!(first_li.iter().all(|key| *key != InvalidationKey::All));
     // The next publication first flushes the merged full-invalidation mark.
     let _ = instance.broadcast_invalidation(msg);
