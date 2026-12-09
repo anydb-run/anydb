@@ -155,6 +155,16 @@ impl EmbedSqlSession {
     Ok(())
   }
 
+  /// Discards an abandoned `COPY TO STDOUT` cursor before a new statement.
+  ///
+  /// A client may stop pulling the stream and issue another command; the open
+  /// scan cursor and the autocommit transaction it owns must not outlive it.
+  pub(super) async fn reap_copy_out(&mut self, budget: TimeoutBudget) {
+    if self.copy_out_stream.is_some() {
+      self.discard_copy_out(budget).await;
+    }
+  }
+
   /// Drops an interrupted `COPY TO STDOUT` cursor and rolls its transaction back.
   pub(super) async fn discard_copy_out(&mut self, budget: TimeoutBudget) {
     let owns_txn = self

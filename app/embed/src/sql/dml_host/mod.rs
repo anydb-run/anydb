@@ -54,15 +54,14 @@ use anydb_store::{SqlTxn, TableStore};
 use anydb_sysview::{PgSysViewProvider, SequenceState};
 use anydb_trigger::{Action, Event, RowImage, Timing, TransitionCapture};
 use ihash::{HashSet, HashSetExt};
-use itoa::Buffer;
 use zmij::Buffer as ZmijBuffer;
 
 use super::{
   exec_bridge::{
     BridgeCtx, PgHost, assignment_li, build_dml_correlated, col_ref_li, compile_dml_input,
-    encode_pk_handle, exec_diag, execute_query_plan, execute_query_plan_with_cte, expr_ref_li,
-    extract_dml_pk_range_li, extract_pk_point_handle_li, handle_col, internal, pk_col_li,
-    prepare_exec_host, select_dml_secondary_index,
+    encode_pk_handle, exec_diag, execute_query_plan_with_cte, expr_ref_li, extract_dml_pk_range_li,
+    extract_pk_point_handle_li, handle_col, internal, pk_col_li, prepare_exec_host,
+    select_dml_secondary_index,
   },
   pinned,
 };
@@ -102,7 +101,8 @@ fn error_diag(err: impl Display) -> Box<PgDiag> {
 }
 
 pub(crate) use constraint::validate_fast_update_row;
-pub(crate) use copy_io::{run_copy, run_copy_from, split_record_li};
+use copy_io::run_copy;
+pub(crate) use copy_io::{run_copy_from, split_record_li};
 pub(crate) use default::{nextval_name_li, prefetch_default_nextval_li};
 pub(crate) use encode::{
   coerce_for_column, col_pos_map, col_value, remap_row_if_needed, same_col_set,

@@ -25,7 +25,7 @@ use std::{
 use anydb::{EmbedSqlSession, QueryOutcome, own_output};
 use anydb_base::TimeoutBudget;
 use anydb_pg_err::PgDiag;
-use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
+use anydb_pg_proto::{CopyOutStep, ExecOutput, PgResult, SqlSessionSpi};
 use hio::sync::AbortSource;
 
 /// Version string the embedded engine reports through `SHOW server_version`.
@@ -137,20 +137,21 @@ pub async fn execute(session: &mut EmbedSqlSession, sql: &str) -> PgResult<Query
   match out_li.into_iter().next() {
     Some(ExecOutput::CopyOut(start)) => {
       let binary = start.binary;
-      let tag = start.cmd_tag.into_owned();
       let mut row_li = Vec::new();
-      loop {
-        let Some(mut chunk) = session
+      let tag = loop {
+        match session
           .next_copy_out(TimeoutBudget::empty(), &token)
           .await?
-        else {
-          break;
-        };
-        if !binary && chunk.last() == Some(&b'\n') {
-          chunk.pop();
+        {
+          CopyOutStep::Chunk(mut chunk) => {
+            if !binary && chunk.last() == Some(&b'\n') {
+              chunk.pop();
+            }
+            row_li.push(vec![Some(chunk)]);
+          }
+          CopyOutStep::Done(tag) => break tag,
         }
-        row_li.push(vec![Some(chunk)]);
-      }
+      };
       Ok(QueryOutcome {
         col_li: vec![String::from("COPY")],
         row_li,

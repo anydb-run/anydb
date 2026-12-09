@@ -5,7 +5,7 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EffectiveTimeout, RoleId, TenantId, TimeoutCfg};
 use anydb_engine_spi::SessionIdentity;
-use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi, TransactionStatus};
+use anydb_pg_proto::{CopyOutStep, ExecOutput, PgResult, SqlSessionSpi, TransactionStatus};
 use anydb_plan::rls::Cmd as RlsCmd;
 use hio_sync::AbortSource;
 
@@ -39,10 +39,10 @@ pub fn own_output(out: ExecOutput<'_>) -> QueryOutcome {
       tag: String::from("COPY 0"),
       suspended: false,
     },
-    ExecOutput::CopyOut(start) => QueryOutcome {
+    ExecOutput::CopyOut(_) => QueryOutcome {
       col_li: vec![String::from("COPY")],
       row_li: Vec::new(),
-      tag: start.cmd_tag.into_owned(),
+      tag: String::from("COPY 0"),
       suspended: false,
     },
   }
@@ -173,17 +173,18 @@ impl SessionHandle {
       match out.into_iter().next() {
         Some(ExecOutput::CopyOut(start)) => {
           let binary = start.binary;
-          let tag = start.cmd_tag.into_owned();
           let mut row_li = Vec::new();
-          loop {
-            let Some(mut chunk) = self.session.next_copy_out(budget, &token).await? else {
-              break;
-            };
-            if !binary && chunk.last() == Some(&b'\n') {
-              chunk.pop();
+          let tag = loop {
+            match self.session.next_copy_out(budget, &token).await? {
+              CopyOutStep::Chunk(mut chunk) => {
+                if !binary && chunk.last() == Some(&b'\n') {
+                  chunk.pop();
+                }
+                row_li.push(vec![Some(chunk)]);
+              }
+              CopyOutStep::Done(tag) => break tag,
             }
-            row_li.push(vec![Some(chunk)]);
-          }
+          };
           Ok(QueryOutcome {
             col_li: vec![String::from("COPY")],
             row_li,

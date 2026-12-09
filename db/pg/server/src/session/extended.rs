@@ -384,18 +384,18 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     match raced {
       timeout::Race::Done(Ok(out)) => {
         encode::send_extended_output(&mut self.conn, &out)?;
-        let copy_tag = match &out {
+        let copy_out = match &out {
           ExecOutput::CopyIn { .. } => {
             self.copy_in = Some(true);
-            None
+            false
           }
-          ExecOutput::CopyOut(start) => Some(start.cmd_tag.to_string()),
-          ExecOutput::RowSet(_) | ExecOutput::Command { .. } => None,
+          ExecOutput::CopyOut(_) => true,
+          ExecOutput::RowSet(_) | ExecOutput::Command { .. } => false,
         };
         let syncs_guc = maybe_guc || output_syncs_guc(&out);
         drop(out);
-        if let Some(tag) = copy_tag {
-          let control = match self.stream_copy_out(&tag, budget, &abort).await {
+        if copy_out {
+          let control = match self.stream_copy_out(budget, &abort).await {
             Ok(control) => control,
             Err(err) => {
               // An extended-protocol COPY failure must discard every later

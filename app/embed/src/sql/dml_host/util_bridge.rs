@@ -139,11 +139,3 @@ pub(super) fn table_fk_li(
     .map(|table| table.fk_li.clone())
     .unwrap_or_default()
 }
-
-pub(super) fn command_tag(prefix: &str, count: usize) -> String {
-  let mut tag = String::with_capacity(prefix.len() + 8);
-  tag.push_str(prefix);
-  tag.push(' ');
-  tag.push_str(Buffer::new().format(count));
-  tag
-}

@@ -273,6 +273,8 @@ pub struct CopyParser<'a> {
   data: &'a [u8],
   pos: usize,
   format: CopyFormat,
+  /// Field delimiter parsed from the `COPY` options.
+  delimiter: u8,
   col_ty: &'a [SqlType],
 }
 
@@ -286,8 +288,16 @@ impl<'a> CopyParser<'a> {
       data,
       pos: 0,
       format,
+      delimiter: format.delimiter(),
       col_ty,
     })
+  }
+
+  /// Overrides the field delimiter parsed from the `COPY` options.
+  #[must_use]
+  pub fn with_delimiter(mut self, delimiter: u8) -> Self {
+    self.delimiter = delimiter;
+    self
   }
 
   /// Bytes consumed so far.
@@ -333,19 +343,27 @@ impl<'a> CopyParser<'a> {
       return Ok(None);
     }
     let field_li = match self.format {
-        CopyFormat::Csv => self.csv_row()?,
-        CopyFormat::Text => self.text_row()?,
-        CopyFormat::Binary => return Err(Error::Unsupported("binary COPY FROM")),
-      };
-      if field_li.len() != self.col_ty.len() {
-        return Err(Error::Invalid(
-          "COPY field count does not match the column list",
-        ));
+      CopyFormat::Csv => {
+        let (field_li, open_quote) = self.csv_row()?;
+        // Reaching the end of the buffer inside a quoted field means the
+        // client closed the stream before the record was complete.
+        if open_quote {
+          return Err(Error::Invalid("unterminated CSV quoted field"));
+        }
+        field_li
       }
-      let mut row = Vec::with_capacity(self.col_ty.len());
-      for (field, ty) in field_li.into_iter().zip(self.col_ty) {
-        row.push(parse_field(field, *ty)?);
-      }
+      CopyFormat::Text => self.text_row()?,
+      CopyFormat::Binary => return Err(Error::Unsupported("binary COPY FROM")),
+    };
+    if field_li.len() != self.col_ty.len() {
+      return Err(Error::Invalid(
+        "COPY field count does not match the column list",
+      ));
+    }
+    let mut row = Vec::with_capacity(self.col_ty.len());
+    for (field, ty) in field_li.into_iter().zip(self.col_ty) {
+      row.push(parse_field(field, *ty)?);
+    }
     Ok(Some(row))
   }
 
@@ -354,7 +372,7 @@ impl<'a> CopyParser<'a> {
     if self.format == CopyFormat::Text {
       return self.data[self.pos..].contains(&b'\n');
     }
-    let delimiter = self.format.delimiter();
+    let delimiter = self.delimiter;
     let mut quoted = false;
     let mut field_empty = true;
     let mut was_quoted = false;
@@ -388,7 +406,7 @@ impl<'a> CopyParser<'a> {
   }
 
   fn text_row(&mut self) -> Result<Vec<CopyField>> {
-    let delimiter = self.format.delimiter();
+    let delimiter = self.delimiter;
     let mut field_li = Vec::new();
     let mut field: Vec<u8> = Vec::new();
     let mut has_content = false;
@@ -426,6 +444,42 @@ impl<'a> CopyParser<'a> {
             b'f' => field.push(12),
             b'v' => field.push(11),
             b'\\' => field.push(b'\\'),
+            // PostgreSQL text `COPY` accepts one or two hexadecimal digits.
+            b'x' => {
+              let mut value = 0_u8;
+              let mut digit_cnt = 0_usize;
+              while digit_cnt < 2 {
+                let Some(&raw) = self.data.get(self.pos) else {
+                  break;
+                };
+                let Some(digit) = hex_digit(raw) else {
+                  break;
+                };
+                value = (value << 4) | digit;
+                self.pos += 1;
+                digit_cnt += 1;
+              }
+              // A bare `\x` with no digit is the literal character.
+              field.push(if digit_cnt == 0 { b'x' } else { value });
+            }
+            // One to three octal digits encode one byte.
+            value @ b'0'..=b'7' => {
+              let mut byte = u32::from(value - b'0');
+              let mut digit_cnt = 1_usize;
+              while digit_cnt < 3 {
+                let Some(&raw) = self.data.get(self.pos) else {
+                  break;
+                };
+                if !(b'0'..=b'7').contains(&raw) {
+                  break;
+                }
+                byte = (byte << 3) | u32::from(raw - b'0');
+                self.pos += 1;
+                digit_cnt += 1;
+              }
+              // PostgreSQL truncates an out-of-range code to one byte.
+              field.push((byte & 0xff) as u8);
+            }
             other => field.push(other),
           }
           has_content = true;
@@ -450,33 +504,66 @@ impl<'a> CopyParser<'a> {
     Ok(field_li)
   }
 
-  fn csv_row(&mut self) -> Result<Vec<CopyField>> {
-    let delimiter = self.format.delimiter();
+  /// Parses one CSV record.
+  ///
+  /// The returned flag reports whether the buffer ended inside a quoted field,
+  /// so the caller can reject an unterminated record. A closed quote only
+  /// accepts a delimiter, CR/LF or the end of the buffer.
+  fn csv_row(&mut self) -> Result<(Vec<CopyField>, bool)> {
+    let delimiter = self.delimiter;
     let mut field_li = Vec::new();
     let mut field: Vec<u8> = Vec::new();
     let mut quoted = false;
     let mut was_quoted = false;
+    let mut after_quote = false;
     while let Some(byte) = self.data.get(self.pos).copied() {
       self.pos += 1;
-      match byte {
-        b'"' if quoted => {
-          if self.data.get(self.pos) == Some(&b'"') {
-            self.pos += 1;
-            field.push(b'"');
-          } else {
-            quoted = false;
+      if quoted {
+        match byte {
+          b'"' => {
+            if self.data.get(self.pos) == Some(&b'"') {
+              self.pos += 1;
+              field.push(b'"');
+            } else {
+              quoted = false;
+              after_quote = true;
+            }
+          }
+          value => field.push(value),
+        }
+        continue;
+      }
+      if after_quote {
+        match byte {
+          b'\n' => {
+            field_li.push(finish_csv_field(&mut field, was_quoted)?);
+            return Ok((field_li, false));
+          }
+          b'\r' => {}
+          value if value == delimiter => {
+            field_li.push(finish_csv_field(&mut field, was_quoted)?);
+            was_quoted = false;
+            after_quote = false;
+          }
+          _ => {
+            return Err(Error::Invalid(
+              "CSV field has data after the closing quote",
+            ));
           }
         }
+        continue;
+      }
+      match byte {
         b'"' if field.is_empty() && !was_quoted => {
           quoted = true;
           was_quoted = true;
         }
-        b'\n' if !quoted => {
+        b'\n' => {
           field_li.push(finish_csv_field(&mut field, was_quoted)?);
-          return Ok(field_li);
+          return Ok((field_li, false));
         }
-        b'\r' if !quoted => {}
-        value if value == delimiter && !quoted => {
+        b'\r' => {}
+        value if value == delimiter => {
           field_li.push(finish_csv_field(&mut field, was_quoted)?);
           was_quoted = false;
         }
@@ -484,7 +571,7 @@ impl<'a> CopyParser<'a> {
       }
     }
     field_li.push(finish_csv_field(&mut field, was_quoted)?);
-    Ok(field_li)
+    Ok((field_li, quoted))
   }
 }
 

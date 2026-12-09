@@ -54,11 +54,11 @@ use anydb_pg_err::{
   SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_proto::{
-  BindReq, CLIENT_ENCODING, CopyOutStart, DATE_STYLE, DecodeBuf, ExecOutput, FieldDescription,
-  FormatCode, GucDelta, GucSetting, INTEGER_DATETIMES, NotificationItem, PgResult, RowBatch,
-  SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM, STANDARD_CONFORMING_STRINGS, SqlSessionSpi,
-  StmtDescription, TIME_ZONE, TransactionStatus, decode_pg_array_binary_with, decode_pg_array_text,
-  encode_datum_text, encode_datum_typed,
+  BindReq, CLIENT_ENCODING, CopyOutStart, CopyOutStep, DATE_STYLE, DecodeBuf, ExecOutput,
+  FieldDescription, FormatCode, GucDelta, GucSetting, INTEGER_DATETIMES, NotificationItem,
+  PgResult, RowBatch, SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM,
+  STANDARD_CONFORMING_STRINGS, SqlSessionSpi, StmtDescription, TIME_ZONE, TransactionStatus,
+  decode_pg_array_binary_with, decode_pg_array_text, encode_datum_text, encode_datum_typed,
 };
 use anydb_pg_repl::{SnapshotRecord, snapshot_key};
 use anydb_pg_server::notify::{
@@ -249,7 +249,6 @@ fn render_output_slice<'a>(
     return ExecOutput::CopyOut(CopyOutStart {
       binary: copy.binary,
       col_format_li: Cow::Borrowed(copy.col_format_li.as_slice()),
-      cmd_tag: Cow::Borrowed(out.tag.as_str()),
     });
   }
   if let Some(copy) = &out.copy_in {

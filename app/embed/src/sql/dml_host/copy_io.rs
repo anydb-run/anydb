@@ -4,17 +4,22 @@ use anydb_exec::{
   CopyFormat, CopyToExec, InsertCfg, InsertExec, PhysExec, ScanExec, TableScanExec, ValuesExec,
 };
 
-use super::{util_bridge::command_tag, *};
+use super::*;
 use crate::sql::copy_stream::CopyOutStream;
 
-pub(crate) async fn run_copy(
-  bridge: &BridgeCtx<'_>,
-  plan: &PlanIr,
-  plan_ref: &PlanRef<'_>,
-  param_li: &[OwnedDatum],
+pub(super) async fn run_copy(
+  ctx: &DmlExecCtx<'_>,
   copy: &CopyNode,
   raw_sql: &str,
 ) -> PgResult<DmlOut> {
+  let DmlExecCtx {
+    bridge,
+    plan,
+    plan_ref,
+    param_li,
+    cte_state,
+    ..
+  } = *ctx;
   let (format, delimiter) = parse_copy_wire_format(raw_sql)?;
   if copy.from_stdin {
     let Some(table_id) = copy.table_id else {
@@ -46,6 +51,7 @@ pub(crate) async fn run_copy(
         col_ty_li,
         fence: anydb_catalog::SchemaFence::from_meta(&table),
         format,
+        delimiter,
         binary: format == CopyFormat::Binary,
         col_cnt: projection.len(),
       }),
@@ -53,33 +59,25 @@ pub(crate) async fn run_copy(
     });
   }
 
-  let (col_cnt, input, row_cnt) = if let Some(query) = copy.query {
-    let row_li = execute_query_plan(bridge, plan, param_li.to_vec(), Some(query), None).await?;
-    let col_cnt = row_li
-      .first()
-      .map_or_else(|| plan.output_li().len(), Vec::len)
-      .max(1);
-    let row_cnt = row_li.len();
-    let input: Box<PhysExec> = Box::new(PhysExec::Values(ValuesExec::new(
-      vec![SqlType::Unknown; col_cnt],
-      row_li,
-    )));
-    (col_cnt, input, row_cnt)
+  // Both source shapes stay streaming: a `COPY (query)` compiles the query
+  // subtree into the same pull pipeline the table scan uses, so no statement
+  // materializes its rows before the first `CopyData` frame reaches the wire.
+  let (col_cnt, input) = if let Some(query) = copy.query {
+    let input = compile_dml_input(bridge, plan, query, param_li, cte_state).await?;
+    let col_cnt = input.schema().len().max(1);
+    (col_cnt, input)
   } else if let Some(table_id) = copy.table_id {
     let table = bridge.table_meta(table_id)?;
     let projection = col_ref_li(plan_ref, copy.col_li.clone())?;
     let col_cnt = projection.len().max(1);
-    let row_cnt = count_table_rows(bridge, &table).await?;
     (
       col_cnt,
       Box::new(table_scan_exec(bridge, &table, &projection)?),
-      row_cnt,
     )
   } else {
     (
       1,
       Box::new(PhysExec::Values(ValuesExec::new(Vec::new(), Vec::new()))),
-      0,
     )
   };
   // The scan streams one chunk per pull; only the wire header is built here.
@@ -95,9 +93,9 @@ pub(crate) async fn run_copy(
     CopyFormat::Text | CopyFormat::Csv => vec![FormatCode::Text; col_cnt],
   };
   Ok(DmlOut {
-    affected_cnt: row_cnt,
+    affected_cnt: 0,
     row_li: Vec::new(),
-    tag: command_tag("COPY", row_cnt),
+    tag: String::new(),
     auto_id_fetch_cnt: 0,
     copy_in: None,
     copy_out: Some(CopyOutPlan {
@@ -108,40 +106,6 @@ pub(crate) async fn run_copy(
       stream: CopyOutStream::new(exec, format, !bridge.explicit_txn),
     }),
   })
-}
-
-/// Counts the rows of one relation without materializing them.
-///
-/// The tag of a `COPY TO` stream carries the row count, and the wire protocol
-/// sends it before the first chunk. The bounded page scan keeps that contract
-/// without retaining a single formatted byte.
-async fn count_table_rows(bridge: &BridgeCtx<'_>, table: &TableMeta) -> PgResult<usize> {
-  const PAGE: u32 = 1024;
-  let handle = handle_col(table);
-  let store_li = super::partition::collect_target_store_li(bridge, table, handle)?;
-  let mut txn = bridge.txn.lock().await;
-  let mut total = 0_usize;
-  for (_, _, store) in store_li {
-    let mut start: Option<Vec<u8>> = None;
-    loop {
-      let page = store
-        .scan(&mut txn, start.as_deref(), None, PAGE, &[])
-        .await
-        .map_err(store_error_diag)?;
-      let page_len = page.len();
-      total = total.saturating_add(page_len);
-      if page_len < PAGE as usize {
-        break;
-      }
-      start = page
-        .last()
-        .and_then(|(raw_key, _)| super::scan::next_handle_start(&store, raw_key));
-      if start.is_none() {
-        break;
-      }
-    }
-  }
-  Ok(total)
 }
 
 /// Builds the leaf-partition scan that feeds one `COPY TO` stream.

@@ -10,7 +10,7 @@ use anydb::{
   AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup,
 };
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
+use anydb_pg_proto::{CopyOutStep, ExecOutput, PgResult, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -127,8 +127,14 @@ async fn collect_copy_out(
   assert!(matches!(out.as_slice(), [ExecOutput::CopyOut(_)]));
   drop(out);
   let mut chunk_li = Vec::new();
-  while let Some(chunk) = session.next_copy_out(budget, &token).await.map_err(diag)? {
-    chunk_li.push(chunk);
+  loop {
+    match session.next_copy_out(budget, &token).await.map_err(diag)? {
+      CopyOutStep::Chunk(chunk) => chunk_li.push(chunk),
+      CopyOutStep::Done(tag) => {
+        assert_eq!(tag, format!("COPY {}", chunk_li.len()));
+        break;
+      }
+    }
   }
   Ok(chunk_li)
 }

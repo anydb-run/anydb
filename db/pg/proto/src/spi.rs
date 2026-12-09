@@ -157,8 +157,18 @@ pub struct CopyOutStart<'a> {
   pub binary: bool,
   /// Per-column wire format codes advertised in `CopyOutResponse`.
   pub col_format_li: Cow<'a, [crate::FormatCode]>,
-  /// Completion tag, for example `COPY 3`.
-  pub cmd_tag: Cow<'a, str>,
+}
+
+/// One step of a `COPY ... TO STDOUT` stream.
+///
+/// The row count is only known once the stream ends, so the completion tag
+/// travels with the final [`CopyOutStep::Done`] instead of the response header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyOutStep {
+  /// The next bounded `CopyData` frame.
+  Chunk(Vec<u8>),
+  /// End of the stream and its `COPY <row_cnt>` completion tag.
+  Done(String),
 }
 
 /// One result produced by a statement.
@@ -299,15 +309,15 @@ pub trait SqlSessionSpi {
     abort: &AbortToken,
   ) -> impl Future<Output = PgResult<ExecOutput<'s>>>;
 
-  /// Pulls the next bounded `CopyData` chunk of the active `COPY TO STDOUT`.
+  /// Pulls the next bounded step of the active `COPY TO STDOUT`.
   ///
-  /// Returns `None` once the stream is exhausted; the server then sends
-  /// `CopyDone` and the command tag from [`CopyOutStart`].
+  /// The final step carries the real `COPY <row_cnt>` tag, which is only known
+  /// after the stream has been fully scanned.
   fn next_copy_out(
     &mut self,
     timeout: TimeoutBudget,
     abort: &AbortToken,
-  ) -> impl Future<Output = PgResult<Option<Vec<u8>>>>;
+  ) -> impl Future<Output = PgResult<CopyOutStep>>;
 
   /// Feeds one `CopyData` payload of a `COPY ... FROM STDIN` stream.
   ///

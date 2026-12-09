@@ -47,6 +47,8 @@ pub(crate) struct CopyInPayload {
   pub fence: anydb_catalog::SchemaFence,
   /// Wire format of the stream.
   pub format: anydb_exec::CopyFormat,
+  /// Field delimiter parsed from the `COPY` options.
+  pub delimiter: u8,
   /// Whether the client sends a binary `PGCOPY` stream.
   pub binary: bool,
   /// Number of input columns.
@@ -211,17 +213,7 @@ async fn run_dml_inner(req: DmlRunReq<'_>, cte_state: &CteStateMap) -> PgResult<
     PlanNode::Update(update) => Box::pin(run_update(ctx, &update)).await,
     PlanNode::Delete(delete) => Box::pin(run_delete(ctx, &delete)).await,
     PlanNode::Merge(merge) => Box::pin(run_merge(ctx, &merge)).await,
-    PlanNode::Copy(copy) => {
-      Box::pin(run_copy(
-        ctx.bridge,
-        ctx.plan,
-        ctx.plan_ref,
-        ctx.param_li,
-        &copy,
-        raw_sql,
-      ))
-      .await
-    }
+    PlanNode::Copy(copy) => Box::pin(run_copy(&ctx, &copy, raw_sql)).await,
     _ => Err(internal("unexpected DML node")),
   }
 }

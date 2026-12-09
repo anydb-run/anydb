@@ -7,7 +7,7 @@ use std::{error, rc::Rc, thread::Builder};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
+use anydb_pg_proto::{CopyOutStep, ExecOutput, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -32,6 +32,20 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
 
 async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
   let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+  let (tenant, database, role) = engine
+    .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+    .await?;
+  let auth = auth_lookup(tenant, database, role).identity.clone();
+  Ok(EmbedSqlSession::new(engine, auth))
+}
+
+/// Opens one session whose `work_mem` bounds the `COPY FROM STDIN` buffer.
+async fn new_session_work_mem(work_mem: usize) -> Result<EmbedSqlSession, Box<dyn error::Error>> {
+  let cfg = AnyDbConfig {
+    work_mem,
+    ..AnyDbConfig::default()
+  };
+  let engine = Rc::new(EngineCtx::new_mock(&cfg)?);
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
@@ -68,8 +82,14 @@ async fn copy_out(
   }
   drop(out);
   let mut frame_li = Vec::new();
-  while let Some(chunk) = session.next_copy_out(budget, &token).await.map_err(diag)? {
-    frame_li.push(String::from_utf8_lossy(&chunk).into_owned());
+  loop {
+    match session.next_copy_out(budget, &token).await.map_err(diag)? {
+      CopyOutStep::Chunk(chunk) => frame_li.push(String::from_utf8_lossy(&chunk).into_owned()),
+      CopyOutStep::Done(tag) => {
+        assert_eq!(tag, format!("COPY {}", frame_li.len()));
+        break;
+      }
+    }
   }
   Ok(frame_li)
 }
@@ -95,8 +115,14 @@ async fn copy_out_binary(
   }
   drop(out);
   let mut stream = Vec::new();
-  while let Some(chunk) = session.next_copy_out(budget, &token).await.map_err(diag)? {
-    stream.extend_from_slice(&chunk);
+  loop {
+    match session.next_copy_out(budget, &token).await.map_err(diag)? {
+      CopyOutStep::Chunk(chunk) => stream.extend_from_slice(&chunk),
+      CopyOutStep::Done(tag) => {
+        assert!(tag.starts_with("COPY "));
+        break;
+      }
+    }
   }
   Ok(stream)
 }
@@ -306,6 +332,260 @@ fn copy_rejects_multibyte_delimiter_and_unknown_format() -> TestResult {
         .await;
       let err = err.expect_err("an unknown format must be rejected");
       assert_eq!(err.sqlstate, "0A000");
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+/// Runs one `COPY FROM STDIN` statement over a fixed payload.
+async fn copy_in(
+  session: &mut EmbedSqlSession,
+  sql: &str,
+  payload: &[u8],
+) -> Result<u64, Box<dyn error::Error>> {
+  let budget = TimeoutBudget::empty();
+  session
+    .execute_simple(sql, budget, &AbortSource::new().token())
+    .await
+    .map_err(diag)?;
+  session
+    .copy_in_data(payload, budget, &AbortSource::new().token())
+    .await
+    .map_err(diag)?;
+  session
+    .copy_in_finish(budget, &AbortSource::new().token())
+    .await
+    .map_err(diag)
+}
+
+/// Renders every cell of one query as text.
+async fn select_row_li(
+  session: &mut EmbedSqlSession,
+  sql: &str,
+) -> Result<Vec<Vec<String>>, Box<dyn error::Error>> {
+  let out = session
+    .execute_simple(sql, TimeoutBudget::empty(), &AbortSource::new().token())
+    .await
+    .map_err(diag)?;
+  let [ExecOutput::RowSet(batch)] = out.as_slice() else {
+    return Err("row set expected".into());
+  };
+  Ok(
+    batch
+      .row_li
+      .iter()
+      .map(|row| {
+        row
+          .iter()
+          .map(|cell| {
+            cell.as_ref().map_or_else(
+              || String::from("NULL"),
+              |raw| String::from_utf8_lossy(raw).into_owned(),
+            )
+          })
+          .collect()
+      })
+      .collect(),
+  )
+}
+
+#[test]
+fn copy_from_stdin_honors_a_custom_text_delimiter() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let mut session = new_session().await?;
+      run(&mut session, "CREATE TABLE cp_pipe (id int, tag text)").await?;
+      let row_cnt = copy_in(
+        &mut session,
+        "COPY cp_pipe FROM STDIN (DELIMITER '|')",
+        b"1|alpha\n2|beta\n",
+      )
+      .await?;
+      assert_eq!(row_cnt, 2);
+      let row_li = select_row_li(&mut session, "SELECT id, tag FROM cp_pipe ORDER BY id").await?;
+      assert_eq!(
+        row_li,
+        vec![
+          vec![String::from("1"), String::from("alpha")],
+          vec![String::from("2"), String::from("beta")],
+        ]
+      );
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn copy_from_stdin_honors_a_custom_csv_delimiter() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let mut session = new_session().await?;
+      run(&mut session, "CREATE TABLE cp_scsv (id int, tag text)").await?;
+      let row_cnt = copy_in(
+        &mut session,
+        "COPY cp_scsv FROM STDIN (FORMAT csv, DELIMITER ';')",
+        b"1;plain\n2;\"a;b\"\n",
+      )
+      .await?;
+      assert_eq!(row_cnt, 2);
+      let row_li = select_row_li(&mut session, "SELECT id, tag FROM cp_scsv ORDER BY id").await?;
+      assert_eq!(
+        row_li,
+        vec![
+          vec![String::from("1"), String::from("plain")],
+          vec![String::from("2"), String::from("a;b")],
+        ]
+      );
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn copy_text_decodes_hex_and_octal_escapes() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let mut session = new_session().await?;
+      run(&mut session, "CREATE TABLE cp_esc (v text)").await?;
+      // `\x41` and `\101` both encode `A`.
+      let row_cnt = copy_in(&mut session, "COPY cp_esc FROM STDIN", b"\\x41\\101\n").await?;
+      assert_eq!(row_cnt, 1);
+      let row_li = select_row_li(&mut session, "SELECT v FROM cp_esc").await?;
+      assert_eq!(row_li, vec![vec![String::from("AA")]]);
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn copy_csv_rejects_malformed_quoted_fields() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let mut session = new_session().await?;
+      let budget = TimeoutBudget::empty();
+      run(&mut session, "CREATE TABLE cp_bad_csv (id int, tag text)").await?;
+
+      session
+        .execute_simple(
+          "COPY cp_bad_csv FROM STDIN (FORMAT csv)",
+          budget,
+          &AbortSource::new().token(),
+        )
+        .await
+        .map_err(diag)?;
+      session
+        .copy_in_data(b"1,\"abc\n", budget, &AbortSource::new().token())
+        .await
+        .map_err(diag)?;
+      let err = session
+        .copy_in_finish(budget, &AbortSource::new().token())
+        .await
+        .expect_err("an unterminated quoted field is rejected");
+      assert_eq!(err.sqlstate, "22P04");
+
+      session
+        .execute_simple(
+          "COPY cp_bad_csv FROM STDIN (FORMAT csv)",
+          budget,
+          &AbortSource::new().token(),
+        )
+        .await
+        .map_err(diag)?;
+      session
+        .copy_in_data(b"1,\"abc\"extra\n", budget, &AbortSource::new().token())
+        .await
+        .map_err(diag)?;
+      let err = session
+        .copy_in_finish(budget, &AbortSource::new().token())
+        .await
+        .expect_err("data after the closing quote is rejected");
+      assert_eq!(err.sqlstate, "22P04");
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn copy_in_decoder_rejects_a_stream_over_work_mem() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let mut session = new_session_work_mem(4_096).await?;
+      let budget = TimeoutBudget::empty();
+      run(&mut session, "CREATE TABLE cp_big (v text)").await?;
+      session
+        .execute_simple(
+          "COPY cp_big FROM STDIN",
+          budget,
+          &AbortSource::new().token(),
+        )
+        .await
+        .map_err(diag)?;
+      let mut payload = vec![b'a'; 8_192];
+      payload.push(b'\n');
+      let err = session
+        .copy_in_data(&payload, budget, &AbortSource::new().token())
+        .await
+        .expect_err("the retained buffer exceeds work_mem");
+      assert_eq!(err.sqlstate, "54000");
+      // The failed stream is closed and the session still runs statements.
+      let row_li = select_row_li(&mut session, "SELECT count(*) FROM cp_big").await?;
+      assert_eq!(row_li, vec![vec![String::from("0")]]);
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn abandoned_copy_out_stream_is_reaped_by_the_next_statement() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let mut session = new_session().await?;
+      let budget = TimeoutBudget::empty();
+      let abort = AbortSource::new();
+      let token = abort.token();
+      run(
+        &mut session,
+        "CREATE TABLE cp_aband (id int); INSERT INTO cp_aband VALUES (1), (2)",
+      )
+      .await?;
+      let out = session
+        .execute_simple(
+          "COPY (SELECT id FROM cp_aband ORDER BY id) TO STDOUT",
+          budget,
+          &token,
+        )
+        .await
+        .map_err(diag)?;
+      assert!(matches!(out.as_slice(), [ExecOutput::CopyOut(_)]));
+      // The cursor is left unread: the next statement must discard it and its
+      // autocommit transaction before running.
+      drop(out);
+      let row_li = select_row_li(&mut session, "SELECT count(*) FROM cp_aband").await?;
+      assert_eq!(row_li, vec![vec![String::from("2")]]);
+      let frame_li = copy_out(
+        &mut session,
+        "COPY (SELECT id FROM cp_aband ORDER BY id) TO STDOUT",
+      )
+      .await?;
+      assert_eq!(frame_li.concat(), String::from("1\n2\n"));
       Ok::<(), Box<dyn error::Error>>(())
     })
     .map_err(|err| err.to_string())?;

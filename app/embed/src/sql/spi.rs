@@ -35,6 +35,9 @@ impl SqlSessionSpi for EmbedSqlSession {
   ) -> PgResult<Vec<ExecOutput<'s>>> {
     Box::pin(async move {
       self.stmt_now_micro = now_us();
+      // A new statement supersedes any `COPY TO STDOUT` cursor the client left
+      // unread, whose scan and autocommit transaction must end first.
+      self.reap_copy_out(timeout).await;
       let metric = Rc::clone(&self.metric);
       let _active = metric.enter_active();
       let engine = Rc::clone(&self.engine);
@@ -468,6 +471,9 @@ impl SqlSessionSpi for EmbedSqlSession {
   ) -> PgResult<ExecOutput<'s>> {
     Box::pin(async move {
       self.stmt_now_micro = now_us();
+      // An abandoned `COPY TO STDOUT` cursor must not outlive the statement
+      // that started it; its scan and autocommit transaction end first.
+      self.reap_copy_out(timeout).await;
       let metric = Rc::clone(&self.metric);
       let _active = metric.enter_active();
       let engine = Rc::clone(&self.engine);
@@ -512,7 +518,13 @@ impl SqlSessionSpi for EmbedSqlSession {
         "COPY data outside COPY FROM STDIN",
       ));
     };
-    state.decoder.push(data)?;
+    // An over-budget payload already dropped the decoder state, so drop the
+    // stream wrapper too instead of leaving a half-consumed copy behind.
+    let pushed = state.decoder.push(data);
+    if let Err(diag) = pushed {
+      self.copy_in_state = None;
+      return Err(diag);
+    }
     Ok(())
   }
 
@@ -520,20 +532,28 @@ impl SqlSessionSpi for EmbedSqlSession {
     &mut self,
     timeout: TimeoutBudget,
     abort: &AbortToken,
-  ) -> PgResult<Option<Vec<u8>>> {
+  ) -> PgResult<CopyOutStep> {
     if abort.is_aborted() {
       self.discard_copy_out(timeout).await;
       return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
     }
-    let Some(stream) = self.copy_out_stream.as_mut() else {
-      return Ok(None);
+    let stepped = {
+      let Some(stream) = self.copy_out_stream.as_mut() else {
+        return Ok(CopyOutStep::Done(String::from("COPY 0")));
+      };
+      let now_micro = self.stmt_now_micro;
+      match stream.next(timeout, abort, now_micro).await {
+        Ok(Some(chunk)) => Ok(CopyOutStep::Chunk(chunk)),
+        Ok(None) => Ok(CopyOutStep::Done(command_tag("COPY", stream.row_cnt()))),
+        Err(diag) => Err(diag),
+      }
     };
-    let now_micro = self.stmt_now_micro;
-    match stream.next(timeout, abort, now_micro).await {
-      Ok(Some(chunk)) => Ok(Some(chunk)),
-      Ok(None) => {
-        self.finish_copy_out(timeout).await?;
-        Ok(None)
+    match stepped {
+      Ok(step) => {
+        if matches!(step, CopyOutStep::Done(_)) {
+          self.finish_copy_out(timeout).await?;
+        }
+        Ok(step)
       }
       Err(diag) => {
         self.discard_copy_out(timeout).await;
