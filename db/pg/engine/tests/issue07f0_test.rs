@@ -5,9 +5,7 @@ use std::{error, fmt::Display, rc::Rc, str::from_utf8};
 use anydb_base::{EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_err::PgDiag;
-use anydb_pg_proto::{
-  BindReq, ExecOutput, SqlSessionSpi, TransactionStatus, borrowed_param_li, format_code_li,
-};
+use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, TransactionStatus};
 use anydb_runtime::AnyDbConfig;
 use anydb_tenant::RoleMember;
 use hio::MockRuntime;
@@ -154,9 +152,9 @@ async fn portal_tag(
     .bind(BindReq {
       portal: name,
       stmt: name,
-      param_format_li: &format_code_li(&[]),
-      param_val_li: &borrowed_param_li(&[]),
-      result_format_li: &format_code_li(&[]),
+      param_format_li: &[],
+      param_val_li: &[],
+      result_format_li: &[],
     })
     .await
     .map_err(diag)?;
@@ -227,9 +225,9 @@ fn extended_protocol_rollback_recovers_from_failed_transaction() -> TestResult {
       .bind(BindReq {
         portal: "s2",
         stmt: "s2",
-        param_format_li: &format_code_li(&[]),
-        param_val_li: &borrowed_param_li(&[]),
-        result_format_li: &format_code_li(&[]),
+        param_format_li: &[],
+        param_val_li: &[],
+        result_format_li: &[],
       })
       .await
       .map_err(diag)?;

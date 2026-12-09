@@ -106,7 +106,7 @@ fn dml_from_using_pk_returning_constraints_and_binary_portal() -> TestResult {
       .map_err(diag)?;
     let bin_param = 99_i64.to_be_bytes().to_vec();
     session
-      .bind(BindReq { portal: "p_bin", stmt: "q_bin", param_format_li: &format_code_li(&[1]), param_val_li: &borrowed_param_li(&[Some(bin_param)]), result_format_li: &format_code_li(&[1, 0]) })
+      .bind(BindReq { portal: "p_bin", stmt: "q_bin", param_format_li: &[FormatCode::Binary], param_val_li: &[Some(bin_param.as_slice())], result_format_li: &[FormatCode::Binary, FormatCode::Text] })
       .await
       .map_err(diag)?;
     let abort = AbortSource::new();

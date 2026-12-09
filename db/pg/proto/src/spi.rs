@@ -28,7 +28,7 @@ use anydb_pg_err::{PgDiag, SQLSTATE_TOO_MANY_CONNECTIONS};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 
-use crate::{FormatCode, TransactionStatus};
+use crate::TransactionStatus;
 
 /// Result carrying the boxed PostgreSQL wire diagnostic.
 ///
@@ -529,29 +529,4 @@ pub trait ReplHandlerSpi {
   fn cleanup(&mut self) -> impl Future<Output = ()> {
     async {}
   }
-}
-
-/// Converts legacy `i16` wire format codes to typed [`crate::FormatCode`] values.
-///
-/// Boundary callers that already hold typed codes do not need this helper; it
-/// keeps fixture clients that still carry raw `0`/`1` literals on the same
-/// zero-copy [`BindReq`] path.
-#[must_use]
-pub fn format_code_li(src: &[i16]) -> Vec<crate::FormatCode> {
-  src
-    .iter()
-    .map(|&code| {
-      if code == 1 {
-        FormatCode::Binary
-      } else {
-        FormatCode::Text
-      }
-    })
-    .collect()
-}
-
-/// Borrows owned parameter payloads as the zero-copy [`BindReq`] view.
-#[must_use]
-pub fn borrowed_param_li(src: &[Option<Vec<u8>>]) -> Vec<Option<&[u8]>> {
-  src.iter().map(|value| value.as_deref()).collect()
 }

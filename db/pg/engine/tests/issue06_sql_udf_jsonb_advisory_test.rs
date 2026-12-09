@@ -440,7 +440,7 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
 
   use anydb_base::{Oid, SqlType, TimeoutBudget, TimeoutCeiling};
   use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-  use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, borrowed_param_li, format_code_li};
+  use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
   use hio_sync::AbortSource;
 
   struct SimpleRes {
@@ -618,7 +618,7 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
       .await
       .map_err(|d| d.message.to_string())?;
     session
-      .bind(BindReq { portal: "b_bump", stmt: "p_bump", param_format_li: &format_code_li(&[0]), param_val_li: &borrowed_param_li(&[Some(b"10".to_vec())]), result_format_li: &format_code_li(&[0]) })
+      .bind(BindReq { portal: "b_bump", stmt: "p_bump", param_format_li: &[FormatCode::Text], param_val_li: &[Some(b"10".as_slice())], result_format_li: &[FormatCode::Text] })
       .await
       .map_err(|d| d.message.to_string())?;
     let abort = AbortSource::new();

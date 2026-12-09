@@ -22,6 +22,7 @@ use anydb_pg_proto::{
   FieldDescription, FormatCode, PROTOCOL_VERSION_3, ReplFrame, ReplHandlerSpi, ReplOutcome,
   ReplStreamSpi, Severity, SqlSessionSpi, StatementOrPortal, TransactionStatus,
 };
+use anydb_sql_dialect::{PgDialect, SessionVarStore};
 use hio::{
   Either,
   net::AsyncReadable,
@@ -37,7 +38,7 @@ use crate::{
   cancel::{CancelSecret, IdleCancel, IdleCancelMap, idle_cancel_map, reregister},
   encode,
   error::{Error, Result},
-  guc::{self, GUC_OFF, GUC_ON, GucCmd, GucState, ON_CONFLICT_DEFER_AUTOID},
+  guc::{self, GUC_OFF, GUC_ON, GucCmd, ON_CONFLICT_DEFER_AUTOID},
   idle::PgIdleSession,
   query::{self, PrepTable},
   timeout::{self, TimeoutState},
@@ -79,10 +80,8 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   registry: CancelRegistry,
   /// Resolved deadlines.
   timeout: TimeoutState,
-  /// Server-owned GUCs.
-  guc: GucState,
-  /// Last `ParameterStatus` value sent for each tracked session parameter.
-  param_status: Vec<(String, String)>,
+  /// Protocol front-end GUCs and the server-owned auto-id policy.
+  guc: SessionVarStore<PgDialect>,
   /// Prepared statements.
   prep: PrepTable,
   /// Restored statements the executor has not parsed again yet.
@@ -168,7 +167,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       auth.db_ceiling,
       auth.role_ceiling,
     );
-    let param_status = guc::param_status_snapshot(&session, &auth);
     Self {
       conn,
       auth,
@@ -182,7 +180,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       registry,
       timeout,
       guc,
-      param_status,
       prep,
       pending_parse,
       portal_stmt: HashMap::default(),
@@ -212,6 +209,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   pub fn for_gate(conn: Conn, auth: SessionIdentity, session: S) -> Result<Self> {
     let bypass_rls = auth.is_superuser;
     let registry = CancelRegistry::new().map_err(|_| Error::State("OS CSPRNG unavailable"))?;
+    let guc = guc::store_from_session(&auth, &session);
     Ok(Self::new(SessionSeed {
       conn,
       auth: Rc::new(auth),
@@ -232,7 +230,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       idle_park_delay: Duration::ZERO,
       shutting_down: Rc::new(Cell::new(false)),
       resumed: false,
-      guc: GucState::new(),
+      guc,
       prep: PrepTable::default(),
       pending_parse: HashSet::default(),
       idle_cancel: idle_cancel_map(),
@@ -732,34 +730,29 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     );
   }
 
-  /// Mirrors the executor value of the server-owned GUC into the front end and
-  /// emits `ParameterStatus` for every tracked parameter that changed.
+  /// Mirrors the executor GUCs into the wire store and emits `ParameterStatus`
+  /// for every tracked parameter whose advertised value changed.
   fn sync_guc_from_session(&mut self) -> Result<()> {
-    self.guc.on_conflict_defer_autoid = !matches!(
-      self.session.get_guc(ON_CONFLICT_DEFER_AUTOID).as_deref(),
-      Some(GUC_OFF)
-    );
-    for &(wire, _) in &guc::PARAM_STATUS_KEY_LI {
-      let Some(value) = guc::live_or_default(&self.session, wire, &self.auth) else {
-        continue;
-      };
-      let changed = match self.param_status.iter_mut().find(|(name, _)| name == wire) {
-        Some((_, last)) => {
-          if *last == value {
-            false
-          } else {
-            last.clone_from(&value);
-            true
-          }
+    for &(wire, key) in &guc::PARAM_STATUS_KEY_LI {
+      let current = self.guc.get_str(key).map(str::to_owned);
+      let value = match self.session.get_guc(key).filter(|value| !value.is_empty()) {
+        Some(value) => {
+          let value = value.into_owned();
+          self.guc.set_session(key, value.as_str());
+          value
         }
         None => {
-          self.param_status.push((wire.to_owned(), value.clone()));
-          true
+          self.guc.reset_session(key);
+          self.guc.get_str(key).unwrap_or_default().to_owned()
         }
       };
-      if changed {
+      if current.as_deref() != Some(value.as_str()) {
         encode::send_parameter(&mut self.conn, wire, &value)?;
       }
+    }
+    match self.session.get_guc(ON_CONFLICT_DEFER_AUTOID).as_deref() {
+      Some(GUC_OFF) => guc::set_defer_autoid(&mut self.guc, false),
+      _ => guc::reset_defer_autoid(&mut self.guc),
     }
     Ok(())
   }

@@ -7,13 +7,13 @@ use anydb_base::TimeoutKind;
 use anydb_engine_spi::{IdleParkReq, SessionIdentity};
 use anydb_net::CancelRegistry;
 use anydb_pg_net::Conn;
+use anydb_sql_dialect::{PgDialect, SessionVarStore};
 use hio::sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::HashSet;
 
 use crate::{
   cancel::{CancelSecret, IdleCancelMap},
-  guc::GucState,
   idle::PgIdleSession,
   query::PrepTable,
 };
@@ -75,8 +75,8 @@ pub struct SessionSeed<S, R> {
   pub shutting_down: Rc<Cell<bool>>,
   /// Whether this run was rehydrated from the idle set.
   pub resumed: bool,
-  /// Server-owned GUC values restored from the idle overlay.
-  pub guc: GucState,
+  /// Protocol front-end GUC values restored from the idle overlay.
+  pub guc: SessionVarStore<PgDialect>,
   /// Prepared statements restored from the idle overlay.
   pub prep: PrepTable,
   /// Restored statements still awaiting their lazy re-parse.

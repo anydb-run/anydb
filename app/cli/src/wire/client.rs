@@ -2,7 +2,7 @@
 
 use core::{fmt, str::from_utf8};
 
-use anydb_net::IoStream;
+use anydb_net::{IoStream, tls_connector};
 use anydb_pg_net::{Endpoint, Error as NetError, PgStream, StreamCfg, dial};
 use anydb_pg_proto::{
   BeMessage, ClientExchange, ErrorResponse, FeMessage, FeStartupPacket, FieldDescription,
@@ -15,7 +15,6 @@ use crate::{
   cfg::{GlobalCfg, SslMode, Target},
   error::{Error, Result, ServerError},
   format::{Column, ResultSet, Row},
-  wire::tls::tls_connector,
 };
 
 /// Application name reported in the startup packet.
@@ -480,7 +479,7 @@ async fn dial_stream(cfg: &ClientCfg, tls_attempt: TlsAttempt) -> Result<PgStrea
       "TLS upgrade requires a TCP transport",
     )));
   };
-  let connector = tls_connector(cfg.ssl)?;
+  let connector = tls_connector(cfg.ssl.tls_client_mode())?;
   let tls = connector.connect(cfg.host.as_str(), tcp).await?;
   let pool = current_net_core().shared_pool();
   Ok(PgStream::with_pool(

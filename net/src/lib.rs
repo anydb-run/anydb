@@ -5,6 +5,7 @@
 
 mod buf;
 mod cancel;
+mod client_tls;
 mod dial;
 mod error;
 mod framed;
@@ -22,6 +23,7 @@ pub use cancel::{
   CANCEL_KEY_LEN, CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq,
   MAX_CANCEL_SECRET_LEN, MIN_CANCEL_SECRET_LEN, derive_cancel_secret, serve_cancel,
 };
+pub use client_tls::{TlsClientMode, tls_connector};
 pub use dial::{Endpoint, connect_tcp, connect_uds, dial};
 pub use error::{Error, Result};
 pub use framed::{

@@ -35,11 +35,5 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_nt = "0.2.2"
 sonic-rs = "0.5.12"
 thiserror = "2.0.21"
-rustls = { version = "0.23.48", default-features = false, features = [
-  "ring",
-  "std",
-  "tls12"
-] }
-rustls-pemfile = "2.2.0"
 ihash = "0.2.5"
 anydb_net.workspace = true

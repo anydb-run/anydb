@@ -55,7 +55,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     registry.remove(pid);
     drop(repl);
     let mut guc_delta = session.guc_delta();
-    if !guc.on_conflict_defer_autoid {
+    if !guc::defer_autoid_enabled(&guc) {
       guc::push_setting(&mut guc_delta, ON_CONFLICT_DEFER_AUTOID, GUC_OFF);
     }
     drop(session);

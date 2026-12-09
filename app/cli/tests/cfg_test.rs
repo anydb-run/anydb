@@ -6,7 +6,25 @@ use anydb_cli::{
   cfg::{CliFileCfg, OutputFormat, SslMode, Target, parse_duration_ms, split_user_tenant},
   cli::{build_cfg, configure_cmd, load_file_cfg},
 };
+use anydb_net::TlsClientMode;
 use clap_args::clap::{ArgMatches, Command};
+
+#[test]
+fn ssl_mode_selects_connector_verification() {
+  assert_eq!(
+    SslMode::VerifyFull.tls_client_mode(),
+    TlsClientMode::VerifyFull
+  );
+  assert_eq!(SslMode::VerifyCa.tls_client_mode(), TlsClientMode::VerifyCa);
+  for mode in [
+    SslMode::Disable,
+    SslMode::Allow,
+    SslMode::Prefer,
+    SslMode::Require,
+  ] {
+    assert_eq!(mode.tls_client_mode(), TlsClientMode::NoVerify);
+  }
+}
 
 fn parse_match(arg_li: &[&str]) -> ArgMatches {
   let mut full = vec!["anydb"];

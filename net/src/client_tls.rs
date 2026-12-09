@@ -1,4 +1,9 @@
 //! Client-side TLS connector, trust-store loading and certificate verifiers.
+//!
+//! rustls owns its configuration behind a shared handle. The `From` and `Into`
+//! conversions keep that handle at this boundary, so no banned synchronization
+//! type is named elsewhere in the crate. The custom verifiers are handed to
+//! rustls as trait objects, which is the shape its verifier API requires.
 
 use core::{fmt, result::Result as StdResult};
 use std::{env, fs, io, path::Path};
@@ -17,10 +22,7 @@ use rustls::{
   server::ParsedCertificate,
 };
 
-use crate::{
-  cfg::SslMode,
-  error::{Error, Result},
-};
+use crate::error::{Error, Result};
 
 /// Default TLS certificate bundles probed by the verifying modes.
 const DEFAULT_CA_FILE_LI: &[&str] = &[
@@ -30,12 +32,27 @@ const DEFAULT_CA_FILE_LI: &[&str] = &[
   "/etc/ssl/ca-bundle.pem",
 ];
 
+/// Certificate verification policy of one outbound TLS connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsClientMode {
+  /// Encrypt without verifying the server certificate.
+  NoVerify,
+  /// Verify the certificate chain but not the host name.
+  VerifyCa,
+  /// Verify both the certificate chain and the host name.
+  VerifyFull,
+}
+
 /// Builds the connector for one verifying or non-verifying mode.
 ///
-/// rustls owns its configuration behind a shared handle. The `From` and
-/// `Into` conversions keep that handle at this boundary, so no banned
-/// synchronization type is named elsewhere in the crate.
-pub(crate) fn tls_connector(mode: SslMode) -> Result<TlsConnector> {
+/// `SSL_CERT_FILE` and `SSL_CERT_DIR` take precedence over the system bundles
+/// for the two verifying modes.
+///
+/// # Errors
+///
+/// Returns [`Error::TlsTrust`] when a verifying mode finds no usable trust
+/// anchor, or [`Error::Tls`] when rustls rejects the configuration.
+pub fn tls_connector(mode: TlsClientMode) -> Result<TlsConnector> {
   // Resolve the process-default provider once. `ClientConfig::builder()`
   // installs the provider selected by the enabled rustls crate features, which
   // replaces the deprecated ring-specific constructor.
@@ -48,10 +65,10 @@ pub(crate) fn tls_connector(mode: SslMode) -> Result<TlsConnector> {
     |provider| provider.signature_verification_algorithms,
   );
   let config = match mode {
-    SslMode::VerifyFull => ClientConfig::builder()
+    TlsClientMode::VerifyFull => ClientConfig::builder()
       .with_root_certificates(load_root_store()?)
       .with_no_client_auth(),
-    SslMode::VerifyCa => {
+    TlsClientMode::VerifyCa => {
       let verifier = VerifyChain {
         root: load_root_store()?,
         alg,
@@ -61,7 +78,7 @@ pub(crate) fn tls_connector(mode: SslMode) -> Result<TlsConnector> {
         .with_custom_certificate_verifier(verifier_box(verifier).into())
         .with_no_client_auth()
     }
-    _ => ClientConfig::builder()
+    TlsClientMode::NoVerify => ClientConfig::builder()
       .dangerous()
       .with_custom_certificate_verifier(verifier_box(NoVerify { alg }).into())
       .with_no_client_auth(),
@@ -147,7 +164,7 @@ fn add_parsable(cert_li: Vec<CertificateDer<'static>>, label: &str) -> Result<Ro
   Ok(store)
 }
 
-/// Certificate verifier used by the non-verifying TLS modes.
+/// Certificate verifier used by the non-verifying TLS mode.
 struct NoVerify {
   /// Signature algorithms accepted by the process crypto provider.
   alg: WebPkiSupportedAlgorithms,
@@ -194,7 +211,7 @@ impl ServerCertVerifier for NoVerify {
   }
 }
 
-/// Chain-only verifier used by `sslmode=verify-ca`.
+/// Chain-only verifier used by `TlsClientMode::VerifyCa`.
 struct VerifyChain {
   /// Trust anchors loaded from the configured bundle.
   root: RootCertStore,

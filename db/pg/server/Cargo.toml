@@ -36,6 +36,7 @@ anydb_pg_err.workspace = true
 anydb_pg_net.workspace = true
 anydb_pg_proto.workspace = true
 thiserror = "2.0.21"
+anydb_sql_dialect.workspace = true
 
 [dev-dependencies]
 anydb_tenant.workspace = true

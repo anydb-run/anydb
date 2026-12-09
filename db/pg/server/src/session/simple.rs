@@ -260,7 +260,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           encode::send_error(&mut self.conn, &diag)?;
           return Ok(Control::StopBatch);
         }
-        self.guc.apply(cmd);
+        guc::set_defer_autoid(&mut self.guc, value);
         self.refresh_timeout();
         encode::send_command(&mut self.conn, cmd.tag())?;
       }
@@ -273,7 +273,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           encode::send_error(&mut self.conn, &diag)?;
           return Ok(Control::StopBatch);
         }
-        self.guc.apply(cmd);
+        guc::reset_defer_autoid(&mut self.guc);
         self.refresh_timeout();
         encode::send_command(&mut self.conn, cmd.tag())?;
       }
@@ -285,7 +285,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   pub(super) fn send_show_guc(&mut self) -> Result<()> {
     let field = FieldDescription::new(ON_CONFLICT_DEFER_AUTOID, SqlType::Text, FormatCode::Text);
     encode::send_row_description(&mut self.conn, slice::from_ref(&field))?;
-    let value = self.guc.defer_autoid_text();
+    let value = guc::defer_autoid_text(&self.guc);
     let field_li = [Some(value.as_bytes())];
     let row: DataRowFieldList<'_> = Cow::Borrowed(&field_li);
     encode::send_row_list(&mut self.conn, slice::from_ref(&row))?;

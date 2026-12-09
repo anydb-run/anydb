@@ -4,10 +4,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_pg_proto::{
-  BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus, borrowed_param_li,
-  format_code_li,
-};
+use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
 use anydb_plugin_spi::{PgPlugin, PluginFuncDef, PluginHost, PluginManifest};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -99,9 +96,9 @@ fn portal_stream_errors_and_extension_spi_keep_txn_clean() -> TestResult {
         .bind(BindReq {
           portal: "p_spi",
           stmt: "s_spi",
-          param_format_li: &format_code_li(&[]),
-          param_val_li: &borrowed_param_li(&[]),
-          result_format_li: &format_code_li(&[]),
+          param_format_li: &[],
+          param_val_li: &[],
+          result_format_li: &[],
         })
         .await,
     )?;
@@ -134,9 +131,9 @@ fn portal_stream_errors_and_extension_spi_keep_txn_clean() -> TestResult {
         .bind(BindReq {
           portal: "p_bad_auto",
           stmt: "s_bad_notify",
-          param_format_li: &format_code_li(&[]),
-          param_val_li: &borrowed_param_li(&[]),
-          result_format_li: &format_code_li(&[]),
+          param_format_li: &[],
+          param_val_li: &[],
+          result_format_li: &[],
         })
         .await,
     )?;
@@ -164,9 +161,9 @@ fn portal_stream_errors_and_extension_spi_keep_txn_clean() -> TestResult {
         .bind(BindReq {
           portal: "p_bad_explicit",
           stmt: "s_bad_notify",
-          param_format_li: &format_code_li(&[]),
-          param_val_li: &borrowed_param_li(&[]),
-          result_format_li: &format_code_li(&[]),
+          param_format_li: &[],
+          param_val_li: &[],
+          result_format_li: &[],
         })
         .await,
     )?;
@@ -207,8 +204,8 @@ fn portal_stream_errors_and_extension_spi_keep_txn_clean() -> TestResult {
           portal: "p_bad_param",
           stmt: "s_param",
           param_format_li: &[FormatCode::Binary],
-          param_val_li: &borrowed_param_li(&[Some(vec![1, 2])]),
-          result_format_li: &format_code_li(&[]),
+          param_val_li: &[Some([1_u8, 2].as_slice())],
+          result_format_li: &[],
         })
         .await,
     )?;
@@ -256,9 +253,9 @@ fn zero_max_row_means_unlimited_not_empty() -> TestResult {
         .bind(BindReq {
           portal: "p",
           stmt: "s",
-          param_format_li: &format_code_li(&[]),
-          param_val_li: &borrowed_param_li(&[]),
-          result_format_li: &format_code_li(&[]),
+          param_format_li: &[],
+          param_val_li: &[],
+          result_format_li: &[],
         })
         .await,
     )?;
@@ -357,9 +354,9 @@ fn portal_streams_incrementally_and_sync_respects_explicit_txn() -> TestResult {
         .bind(BindReq {
           portal: "p_stream",
           stmt: "s_stream",
-          param_format_li: &format_code_li(&[]),
-          param_val_li: &borrowed_param_li(&[]),
-          result_format_li: &format_code_li(&[]),
+          param_format_li: &[],
+          param_val_li: &[],
+          result_format_li: &[],
         })
         .await,
     )?;
