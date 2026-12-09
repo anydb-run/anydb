@@ -13,37 +13,33 @@ use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, TenantId, TimeoutBudget,
 };
 use anydb_engine_spi::{
-  ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq,
-  IdleSessionSpi, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
+  ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq, IdleParkReq, IdleSessionSpi,
+  RawConn, RunOutcome,
 };
 #[cfg(feature = "mock")]
 use anydb_kv::MockTiKvClient;
 use anydb_kv::TiKvClient;
-use anydb_net::{CoreCfg, CoreHook, TlsAcceptorSlot};
+use anydb_net::TlsAcceptorSlot;
 use anydb_usage::UsageSender;
-use anydb_valkey_proto::{CmdArgList, Request, RequestDecoder, RespVersion, put_pong};
+use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::ValkeyKeyspace;
 use getrandom::fill as fill_random;
-use hio::{
-  Either, select,
-  sync::{AbortSource, AbortToken, Notify},
-  time::timeout,
-};
+use hio::sync::{AbortToken, Notify};
 use hio_buf::LocalBufMut;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
   auth::ValkeyAuth,
-  backend::{ActiveSessionTable, TenantLuaState, ValkeyBackend, await_either_abort},
-  command::SessionControl,
+  backend::{ActiveSessionTable, TenantLuaState, ValkeyBackend},
   error::{Error, Result},
-  meta_store::AclEpochMap,
+  meta_kv::AclEpochMap,
   pubsub_hub::{PubSubHub, PubSubInbox},
   repl_command::ReplPlane,
+  server_spi::ValkeyHook,
   session::{OVERLAY_MAX_BYTE, ValkeySession},
   txn::WatchStore,
-  wire::{MAX_INLINE_LINE, ValkeyIo, ValkeyWire},
+  wire::{ValkeyIo, ValkeyWire},
 };
 
 const _: () = assert!(size_of::<ValkeyIdle>() <= OVERLAY_MAX_BYTE);
@@ -51,10 +47,10 @@ const _: () = assert!(size_of::<ValkeyIdle>() <= OVERLAY_MAX_BYTE);
 /// Bound on one complete login negotiation.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bytes of the per-connection cancel secret.
-const CANCEL_SECRET_BYTE: usize = 16;
+pub(crate) const CANCEL_SECRET_BYTE: usize = 16;
 
 /// Cancel secret of every live driver connection.
-type CancelMap = HashMap<u64, [u8; CANCEL_SECRET_BYTE]>;
+pub(crate) type CancelMap = HashMap<u64, [u8; CANCEL_SECRET_BYTE]>;
 
 /// Active Valkey session transport and state.
 pub struct ValkeyConn {
@@ -152,7 +148,7 @@ pub struct ValkeyServer {
   /// Login resolver and connection-slot accounting.
   auth: Rc<ValkeyAuth>,
   /// Reserved connection slot of every live driver identifier.
-  guard: Rc<RefCell<HashMap<u64, ConnLease>>>,
+  pub(crate) guard: Rc<RefCell<HashMap<u64, ConnLease>>>,
   /// Per-connection cancel secret of every live driver identifier.
   cancel: Rc<RefCell<CancelMap>>,
   /// TLS acceptor of this listener, when the daemon configured one.
@@ -292,6 +288,13 @@ impl ValkeyServer {
     self
   }
 
+  /// Sets the minimum interval between metadata epoch probes when stale checks run.
+  #[must_use]
+  pub fn with_meta_sync_cooldown_ms(self, cooldown_ms: u64) -> Self {
+    self.acl_epoch.set_cooldown_ms(cooldown_ms);
+    self
+  }
+
   /// Builds the driver hook that releases parked connection slots.
   #[must_use]
   pub fn hook(&self) -> ValkeyHook {
@@ -345,7 +348,7 @@ impl ValkeyServer {
   }
 
   /// Negotiates one accepted transport into an authenticated connection.
-  async fn login(&self, raw: RawConn, abort: AbortToken) -> Result<ValkeyConn> {
+  pub(crate) async fn login(&self, raw: RawConn, abort: AbortToken) -> Result<ValkeyConn> {
     if abort.is_aborted() {
       return Err(Error::Base(BaseError::Canceled));
     }
@@ -402,7 +405,13 @@ impl ValkeyServer {
       .map(|addr| addr.ip().to_canonical().to_string());
     let budget = TimeoutBudget::new(Some(Instant::now() + STARTUP_TIMEOUT), None, None);
     let Ok(lookup) = self
-      .resolve_login_synced(&req, peer_host.as_deref(), budget, abort)
+      .resolve_login_synced(
+        &req,
+        peer_host.as_deref(),
+        budget,
+        abort,
+        &mut conn.session.acl_sync_stamp,
+      )
       .await
     else {
       // The deployment default user is not usable for this peer, so the
@@ -446,7 +455,7 @@ impl ValkeyServer {
   }
 
   /// Releases the reserved slot of one closed connection.
-  async fn close_conn(&self, mut conn: ValkeyConn) {
+  pub(crate) async fn close_conn(&self, mut conn: ValkeyConn) {
     self.active.remove(conn.session.client_id);
     conn.session.flush_usage();
     if let Some(lease) = conn.lease.take() {
@@ -467,7 +476,7 @@ impl ValkeyServer {
   }
 
   /// Parks one connection at a clean boundary.
-  fn park_conn(&self, mut conn: ValkeyConn, abort: AbortToken) -> RunOutcome<ValkeyIdle> {
+  pub(crate) fn park_conn(&self, mut conn: ValkeyConn, abort: AbortToken) -> RunOutcome<ValkeyIdle> {
     self.active.remove(conn.session.client_id);
     conn.session.flush_usage();
     if let Some(lease) = conn.session.lease.take() {
@@ -498,7 +507,7 @@ impl ValkeyServer {
   ///
   /// Returns `false` when the reply or the outbox encoding failed, so the
   /// caller closes the connection instead of dropping the frame silently.
-  async fn flush_push(&self, conn: &mut ValkeyConn) -> bool {
+  pub(crate) async fn flush_push(&self, conn: &mut ValkeyConn) -> bool {
     let mut out = LocalBufMut::new();
     if self.take_push(&mut conn.session, &mut out).is_err() {
       return false;
@@ -511,287 +520,4 @@ impl ValkeyServer {
     conn.session.add_usage(reply_byte, 0, 0, 0);
     write.is_ok()
   }
-}
-
-/// Driver hook that releases the connection slot of a parked socket.
-pub struct ValkeyHook {
-  /// Shared per-core login resolver.
-  auth: Rc<ValkeyAuth>,
-  /// Reserved connection slot of every live driver identifier.
-  guard: Rc<RefCell<HashMap<u64, ConnLease>>>,
-  /// Cancel secret of every live driver identifier.
-  cancel: Rc<RefCell<CancelMap>>,
-}
-
-impl CoreHook<ValkeyServer> for ValkeyHook {
-  fn conn_started(&self, id: u64, conn: &mut ValkeyConn) {
-    conn.id = id;
-    conn.session.driver_id = id;
-    self.cancel.borrow_mut().insert(id, conn.session.token);
-    if let Some(lease) = conn.lease.take() {
-      self.guard.borrow_mut().insert(id, lease);
-    }
-  }
-
-  async fn conn_closed(&self, id: u64) {
-    self.cancel.borrow_mut().remove(&id);
-    let lease = self.guard.borrow_mut().remove(&id);
-    if let Some(lease) = lease {
-      let _ = self.auth.release_conn_lease(lease).await;
-    }
-  }
-}
-
-impl ProtocolServerSpi for ValkeyServer {
-  type Conn = ValkeyConn;
-  type Idle = ValkeyIdle;
-
-  async fn handshake(
-    &self,
-    raw: RawConn,
-    abort: AbortToken,
-  ) -> CoreResult<HandshakeOutcome<Self::Conn>, BaseError> {
-    self
-      .login(raw, abort)
-      .await
-      .map(HandshakeOutcome::Conn)
-      .map_err(BaseError::from)
-  }
-
-  async fn run_active(
-    &self,
-    conn: Self::Conn,
-    abort: AbortToken,
-    idle_park_delay: Duration,
-  ) -> RunOutcome<Self::Idle> {
-    let mut conn = conn;
-    let kill_src = AbortSource::new();
-    let kill_tok = kill_src.token();
-    self.active.register(&conn.session, kill_src);
-    let mut handled = false;
-    loop {
-      if abort.is_aborted() || kill_tok.is_aborted() {
-        self.close_conn(conn).await;
-        return RunOutcome::Closed;
-      }
-      // The flush is unconditional because the connection that drained the
-      // mesh inbox may have unsubscribed between the wake and this boundary;
-      // its drain still has to deliver to every local subscriber.
-      if !self.flush_push(&mut conn).await {
-        self.close_conn(conn).await;
-        return RunOutcome::Closed;
-      }
-      let clean = conn.is_clean_idle();
-      if handled && clean && idle_park_delay.is_zero() {
-        return self.park_conn(conn, abort);
-      }
-      let read = if handled && clean {
-        // A targeted `CLIENT KILL` must interrupt a parked read immediately,
-        // instead of waiting for the idle delay to expire or for one more
-        // command to arrive before `kill_tok` is checked again.
-        match select(
-          await_either_abort(&abort, &kill_tok),
-          timeout(idle_park_delay, conn.wire.read_command()),
-        )
-        .await
-        {
-          Either::Left(()) => {
-            self.close_conn(conn).await;
-            return RunOutcome::Closed;
-          }
-          Either::Right(Ok(result)) => result,
-          Either::Right(Err(_)) if conn.wire.is_clean_idle() => {
-            return self.park_conn(conn, abort);
-          }
-          Either::Right(Err(_)) => match select(
-            await_either_abort(&abort, &kill_tok),
-            conn.wire.read_command(),
-          )
-          .await
-          {
-            Either::Left(()) => {
-              self.close_conn(conn).await;
-              return RunOutcome::Closed;
-            }
-            Either::Right(result) => result,
-          },
-        }
-      } else if conn.session.subscribed {
-        // A subscribed connection is never a clean idle one, so a publish that
-        // targets it has to interrupt the read instead of waiting for the next
-        // command, otherwise the push would sit in the outbox forever.
-        let wake = self.await_push(&conn.session);
-        match select(
-          await_either_abort(&abort, &kill_tok),
-          select(conn.wire.read_command(), wake),
-        )
-        .await
-        {
-          Either::Left(()) => {
-            self.close_conn(conn).await;
-            return RunOutcome::Closed;
-          }
-          Either::Right(Either::Left(result)) => result,
-          Either::Right(Either::Right(())) => continue,
-        }
-      } else {
-        match select(
-          await_either_abort(&abort, &kill_tok),
-          conn.wire.read_command(),
-        )
-        .await
-        {
-          Either::Left(()) => {
-            self.close_conn(conn).await;
-            return RunOutcome::Closed;
-          }
-          Either::Right(result) => result,
-        }
-      };
-      let arg_li = match read {
-        Ok(Some(arg_li)) => arg_li,
-        Ok(None) | Err(_) => {
-          self.close_conn(conn).await;
-          return RunOutcome::Closed;
-        }
-      };
-      handled = true;
-      let started = Instant::now();
-      let mut out = LocalBufMut::new();
-      let control = match self
-        .execute(&mut conn.session, &arg_li, &mut out, &abort)
-        .await
-      {
-        Ok(control) => control,
-        Err(_) => {
-          self.close_conn(conn).await;
-          return RunOutcome::Closed;
-        }
-      };
-      self.active.sync(&conn.session);
-      if let Some(lease) = conn.session.lease.take() {
-        if conn.id != 0 {
-          self.guard.borrow_mut().insert(conn.id, lease);
-        } else {
-          conn.lease = Some(lease);
-        }
-      }
-      let write = conn.wire.write_reply(&mut out).await;
-      let reply_byte = conn.wire.take_tx_byte();
-      let request_byte = arg_li.iter().fold(0_u64, |acc, arg| {
-        acc.saturating_add(u64::try_from(arg.len()).unwrap_or(u64::MAX))
-      });
-      let cpu_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-      conn
-        .session
-        .add_usage(request_byte.saturating_add(reply_byte), 0, 0, cpu_us);
-      if write.is_err() || control == SessionControl::Close {
-        self.close_conn(conn).await;
-        return RunOutcome::Closed;
-      }
-      conn.session.buffered_byte = conn.wire.buffered_byte();
-      conn.session.partial_frame = conn.session.buffered_byte > 0;
-    }
-  }
-
-  async fn resume(
-    &self,
-    idle: ResumedConn<Self::Idle>,
-    abort: AbortToken,
-  ) -> CoreResult<Self::Conn, BaseError> {
-    if abort.is_aborted() {
-      return Err(BaseError::Canceled);
-    }
-    let ResumedConn {
-      io,
-      tls,
-      session,
-      rx_prefix,
-      ..
-    } = idle;
-    let ValkeyIdle { session, peer, .. } = session;
-    let Some(session) = session else {
-      return Err(BaseError::Protocol("Valkey idle session state is gone"));
-    };
-    Ok(ValkeyConn {
-      wire: ValkeyWire::with_prefix(ValkeyIo::from_idle(io, tls), peer, &rx_prefix),
-      session,
-      lease: None,
-      id: 0,
-    })
-  }
-
-  fn try_inline_idle(
-    &self,
-    slot: &mut Self::Idle,
-    rx_buf: &[u8],
-    tx_buf: &mut Vec<u8>,
-  ) -> InlineOutcome {
-    let Some(session) = slot.session.as_deref() else {
-      return InlineOutcome::Close;
-    };
-    if !session.authenticated() {
-      return InlineOutcome::Unpark;
-    }
-    let mut decoder = RequestDecoder::new(rx_buf);
-    let request = match decoder.next_request() {
-      Ok(Some(request)) => request,
-      Ok(None) | Err(_) => return InlineOutcome::Unpark,
-    };
-    let consumed = decoder.position();
-    if consumed > MAX_INLINE_LINE && matches!(&request, Request::Inline(_)) {
-      return InlineOutcome::Close;
-    }
-    let arg_li = match request {
-      Request::Frame(frame) => match CmdArgList::from_frame(&frame) {
-        Ok(list) => list
-          .arg_li()
-          .iter()
-          .map(|arg| arg.as_bytes().to_vec())
-          .collect::<Vec<_>>(),
-        Err(_) => return InlineOutcome::Unpark,
-      },
-      Request::Inline(arg_li) => arg_li.iter().map(|arg| arg.as_bytes().to_vec()).collect(),
-    };
-    let Some(name) = arg_li.first() else {
-      return InlineOutcome::Unpark;
-    };
-    if !name.eq_ignore_ascii_case(b"PING")
-      || arg_li.len() != 1
-      || !session.policy.allows_command(b"PING")
-    {
-      // A message argument or a denied PING must reach the normal handler so
-      // the echo and the ACL verdict stay identical to the active path.
-      return InlineOutcome::Unpark;
-    }
-    let mut out = LocalBufMut::new();
-    if put_pong(&mut out).is_err() {
-      return InlineOutcome::Close;
-    }
-    tx_buf.extend_from_slice(out.as_slice());
-    InlineOutcome::Handled { consumed }
-  }
-
-  fn handle_cancel(&self, id: u64, secret: &[u8]) -> bool {
-    let Some(expected) = self.cancel.borrow().get(&id).copied() else {
-      return false;
-    };
-    secret_match(secret, &expected)
-  }
-}
-
-/// Constant-time match of one cancel secret.
-fn secret_match(raw: &[u8], expected: &[u8; CANCEL_SECRET_BYTE]) -> bool {
-  raw.len() == expected.len()
-    && raw
-      .iter()
-      .zip(expected)
-      .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
-      == 0
-}
-
-/// Network tunables a Valkey core listener starts with.
-#[must_use]
-pub fn core_cfg() -> CoreCfg {
-  CoreCfg::default()
 }
