@@ -1,38 +1,6 @@
 //! Row encoding, column remapping and value coercion shared by every DML path.
 
 use super::*;
-
-/// Builds the full projection-order row from supplied columns, filling omitted
-/// columns from their stored default expression text.
-pub(super) fn full_row(
-  table: &TableMeta,
-  projection: &[ColId],
-  supplied: &[(ColId, OwnedDatum)],
-) -> PgResult<Vec<(ColId, OwnedDatum)>> {
-  let mut row = Vec::with_capacity(projection.len());
-  for col in projection {
-    let value = if let Some(raw) = supplied
-      .iter()
-      .rev()
-      .find(|(id, _)| id == col)
-      .map(|(_, value)| value.clone())
-    {
-      if let Some(meta) = table.column(*col) {
-        coerce_for_column(meta, raw)?
-      } else {
-        raw
-      }
-    } else {
-      table
-        .column(*col)
-        .and_then(|meta| meta.default_val.clone())
-        .unwrap_or(OwnedDatum::Null)
-    };
-    row.push((*col, value));
-  }
-  Ok(row)
-}
-
 /// Coerces one value to the storage representation of `col`.
 pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult<OwnedDatum> {
   if value.is_null() {
@@ -383,11 +351,6 @@ pub(crate) fn remap_row_if_needed(
   out
 }
 
-/// Projects a column-id keyed row into its dense value list.
-pub(super) fn row_value_li(row: &[(ColId, OwnedDatum)]) -> Vec<OwnedDatum> {
-  row.iter().map(|(_, value)| value.clone()).collect()
-}
-
 /// Reads one column value out of a column-id keyed row.
 pub(crate) fn col_value(row: &[(ColId, OwnedDatum)], col: ColId) -> OwnedDatum {
   row
@@ -397,36 +360,9 @@ pub(crate) fn col_value(row: &[(ColId, OwnedDatum)], col: ColId) -> OwnedDatum {
 }
 
 /// Whether two column lists name the same set of columns.
-pub(super) fn same_col_set(left: &[ColId], right: &[ColId]) -> bool {
+pub(crate) fn same_col_set(left: &[ColId], right: &[ColId]) -> bool {
   left.len() == right.len() && left.iter().all(|col| right.contains(col))
 }
-
-/// Sorted, deduplicated column set used to match an arbiter target.
-pub(super) fn col_set(col_li: &[ColId]) -> Vec<ColId> {
-  let mut out = col_li.to_vec();
-  out.sort_unstable();
-  out.dedup();
-  out
-}
-
-/// Remaps a column list from the bound table onto a partition child by name.
-pub(super) fn remap_col_li(src: &TableMeta, dst: &TableMeta, col_li: &[ColId]) -> Vec<ColId> {
-  if src.table_id == dst.table_id {
-    return col_li.to_vec();
-  }
-  col_li
-    .iter()
-    .filter_map(|col| {
-      let name = src.column(*col)?.name.as_str();
-      dst
-        .column_li
-        .iter()
-        .find(|dcol| !dcol.dropped && dcol.name.as_str().eq_ignore_ascii_case(name))
-        .map(|dcol| dcol.col_id)
-    })
-    .collect()
-}
-
 /// Maps every live column id to its ordinal in `meta.column_li`.
 pub(crate) fn col_pos_map(table: &TableMeta) -> Vec<(ColId, usize)> {
   table

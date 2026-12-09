@@ -16,7 +16,7 @@ use crate::{
   config::DEFAULT_USAGE_FLUSH_MS,
 };
 pub(crate) mod ddl;
-pub(crate) mod dml;
+pub(crate) mod dml_host;
 pub(crate) mod exec_bridge;
 mod portal_stream;
 mod repl_pub;
@@ -90,7 +90,7 @@ use zmij::Buffer as ZmijBuffer;
 
 use self::{
   ddl::try_exec_ddl,
-  dml::{CopyInPayload, CopyOutPayload, run_dml},
+  dml_host::{CopyInPayload, CopyOutPayload, run_dml},
   exec_bridge::{
     AnalyzeTarget, BridgeCtx, FastFence, PointSelectFastPlan, PointUpdateFastPlan, PortalStream,
     StreamInit, check_plan_table_priv, execute_analyze, execute_explain,

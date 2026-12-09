@@ -3,7 +3,7 @@
 use anydb_kv::{KvClient, ReadMode, ScanReq};
 
 use super::{parse_table::ident_in_text, prelude::*};
-use crate::sql::dml::{
+use crate::sql::dml_host::{
   coerce_for_column, nextval_name_li, pl_diag_err, prefetch_default_nextval_li,
 };
 

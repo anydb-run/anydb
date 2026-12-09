@@ -227,28 +227,6 @@ pub(crate) fn typed_handle_of(value: &OwnedDatum, col_ty: SqlType) -> Handle {
   anydb_exec::pk_handle_of_value(value, col_ty).unwrap_or_else(|_| handle_of(value))
 }
 
-/// Converts a row into a full [`RowImage`] ordered by `meta.column_li`.
-pub(crate) fn to_row_image(meta: &TableMeta, row: &[(ColId, OwnedDatum)]) -> RowImage {
-  let mut val_li = Vec::with_capacity(meta.column_li.len());
-  for col in &meta.column_li {
-    let val = row
-      .iter()
-      .find(|(id, _)| *id == col.col_id)
-      .map_or(OwnedDatum::Null, |(_, v)| v.clone());
-    val_li.push(val);
-  }
-  RowImage::new(val_li)
-}
-
-/// Applies [`RowImage`] modifications back into `(ColId, OwnedDatum)` slice order.
-pub(crate) fn from_row_image(meta: &TableMeta, image: &RowImage, out: &mut [(ColId, OwnedDatum)]) {
-  for (cid, val) in out.iter_mut() {
-    if let Some(updated) = image.get(meta, *cid) {
-      *val = updated.clone();
-    }
-  }
-}
-
 pub(crate) fn col_ref_li(plan: &PlanRef<'_>, range: Range<u32>) -> PgResult<Vec<ColId>> {
   plan
     .col_ref_li

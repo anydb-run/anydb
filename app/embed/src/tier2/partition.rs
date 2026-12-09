@@ -198,17 +198,6 @@ impl Tier2State {
     Ok(())
   }
 
-  /// Clones the full multi-level partition directory rooted at `parent`.
-  pub(crate) fn partition_tree(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    parent: &str,
-  ) -> Option<PartitionDirectory> {
-    let map = self.part_map.borrow();
-    build_scheme_tree(&map, tenant_id, db_id, parent, 0).map(PartitionDirectory::new)
-  }
-
   /// Clones the routing directory of one registered partition scheme.
   pub(crate) fn partition_directory(
     &self,
@@ -444,40 +433,6 @@ pub(crate) fn part_key(
   table: &str,
 ) -> (TenantId, DatabaseId, String) {
   (tenant_id, db_id, table.to_ascii_lowercase())
-}
-
-fn build_scheme_tree(
-  map: &HashMap<(TenantId, DatabaseId, String), PartitionEntry>,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  parent: &str,
-  depth: usize,
-) -> Option<PartitionScheme> {
-  const MAX_PART_DEPTH: usize = 16;
-  if depth >= MAX_PART_DEPTH {
-    return None;
-  }
-  let entry = map.get(&part_key(tenant_id, db_id, parent))?;
-  let mut part_li = Vec::with_capacity(entry.child_li.len());
-  for (child_name, meta, bound) in &entry.child_li {
-    let mut part = Partition::new(meta.clone(), bound.clone());
-    if let Some(sub) = build_scheme_tree(map, tenant_id, db_id, child_name, depth + 1) {
-      part = part.with_sub(sub);
-    }
-    part_li.push(part);
-  }
-  let cfg = SchemeCfg::new(
-    parent,
-    entry.root_table_id,
-    entry.root_phys_table_id,
-    entry.key_col_li.clone(),
-    entry.strategy,
-  )
-  .with_owner(entry.tenant_id, entry.db_id)
-  .with_key_kind_li(entry.key_kind_li.clone());
-  let mut scheme = PartitionScheme::new(cfg, part_li).ok()?;
-  scheme.schema_epoch = entry.dir.root().schema_epoch;
-  Some(scheme)
 }
 
 fn rebuild_partition_dir(parent: &str, entry: &mut PartitionEntry) -> Result<(), String> {

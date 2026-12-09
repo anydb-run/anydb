@@ -86,7 +86,7 @@ use crate::{
   engine::{EngineCtx, SequenceEvalGuard},
   pl_host::EmbedRoutineHost,
   sql::{
-    dml::coerce_for_column,
+    dml_host::coerce_for_column,
     resolve_type_and_elem,
     util::{parse_dollar_tag, split_top_level},
   },

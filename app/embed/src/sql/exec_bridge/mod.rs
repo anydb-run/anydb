@@ -61,7 +61,6 @@ use anydb_sysview::{
   SessionAuth as AnyDbSysviewSessionIdentity, SnapshotSource, SysContext, UsageCounter,
   UsageSnapshot, is_billing_view, relation_by_oid, schema_pg_oid,
 };
-use anydb_trigger::RowImage;
 use anydb_tuple::{INT_HANDLE_LEN, INT_TAG};
 use hio::sync::Mutex;
 use hipstr::LocalHipStr;
@@ -106,8 +105,8 @@ pub(crate) use self::{
   host::{PartSysHostReq, build_sys_host_for_part, plan_uses_ext},
   pk::{extract_dml_pk_range_li, extract_pk_point_handle_li, select_dml_secondary_index},
   row::{
-    assignment_li, build_usage_snapshot, col_ref_li, encode_pk_handle, expr_ref_li, from_row_image,
-    handle_col, handle_of, pk_col_li, row_handle_for_insert, to_row_image,
+    assignment_li, build_usage_snapshot, col_ref_li, encode_pk_handle, expr_ref_li, handle_col,
+    handle_of, pk_col_li, row_handle_for_insert,
   },
   srf::{
     datum_element_li, generate_series, jsonb_array_element_li, jsonb_each_col_li,

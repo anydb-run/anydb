@@ -32,7 +32,7 @@ use log::{debug, warn};
 use crate::{
   engine::{EngineCtx, SubscriptionEntry, TenantCatalog},
   sql::{
-    dml::{coerce_for_column, col_pos_map, remap_row_if_needed},
+    dml_host::{coerce_for_column, col_pos_map, remap_row_if_needed},
     exec_bridge::{encode_pk_handle, handle_col, handle_of},
     util::unix_now_ms,
   },

@@ -67,7 +67,7 @@ impl TriggerHostImpl<'_> {
       return Ok(
         result
           .record
-          .map(|rec| record_to_row_image(self.meta, new.or(old), rec)),
+          .map(|rec| record_image(self.meta, new.or(old), rec)),
       );
     }
     let result = Box::pin(invoke_async(&func, self.host, &[], cfg))
@@ -278,11 +278,7 @@ pub(crate) fn row_image_to_record(meta: &TableMeta, img: &RowImage) -> Record {
   }
 }
 
-pub(crate) fn record_to_row_image(
-  meta: &TableMeta,
-  base: Option<&RowImage>,
-  rec: Record,
-) -> RowImage {
+pub(crate) fn record_image(meta: &TableMeta, base: Option<&RowImage>, rec: Record) -> RowImage {
   let mut val_li = base
     .map(|img| img.val_li.clone())
     .unwrap_or_else(|| vec![OwnedDatum::Null; meta.column_li.len()]);

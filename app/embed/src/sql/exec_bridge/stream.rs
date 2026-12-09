@@ -9,7 +9,7 @@ use super::{
   sql_srf::eval_sql_srf_map,
   *,
 };
-use crate::sql::{GucWrite, dml::run_dml_cte};
+use crate::sql::{GucWrite, dml_host::run_dml_cte};
 
 /// Ownable incremental query state held inside an extended-protocol portal.
 pub(crate) struct PortalStream {

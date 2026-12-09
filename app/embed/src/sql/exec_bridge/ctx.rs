@@ -12,7 +12,7 @@ use super::{
 use crate::{
   engine::EmbedCatalog,
   pl_host::{EmbedRoutineHost, HostReq, SpiCache},
-  sql::dml::run_dml_cte,
+  sql::dml_host::run_dml_cte,
 };
 
 /// System-view host provider used by embedded execution.

@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// Rejects explicit updates to a `GENERATED ALWAYS` column.
+pub(super) fn reject_generated_update_col(table: &TableMeta, col_id: ColId) -> PgResult<()> {
+  if let Some(col) = table.column(col_id)
+    && col.attgenerated != GeneratedKind::None
+  {
+    return Err(pg_error(
+      "428C9",
+      format!(
+        "column \"{}\" can only be updated to DEFAULT",
+        col.name.as_str()
+      ),
+    ));
+  }
+  Ok(())
+}
+
 /// Rejects explicit `INSERT` target lists naming `GENERATED ALWAYS` columns.
 pub(super) fn reject_generated_insert(table: &TableMeta, target_col_li: &[ColId]) -> PgResult<()> {
   for col_id in target_col_li {
@@ -19,77 +35,6 @@ pub(super) fn reject_generated_insert(table: &TableMeta, target_col_li: &[ColId]
   }
   Ok(())
 }
-
-/// Rejects explicit updates to a `GENERATED ALWAYS` column.
-pub(super) fn reject_generated_update_col(table: &TableMeta, col_id: ColId) -> PgResult<()> {
-  if let Some(col) = table.column(col_id)
-    && col.attgenerated != GeneratedKind::None
-  {
-    return Err(pg_error(
-      "428C9",
-      format!(
-        "column \"{}\" can only be updated to DEFAULT",
-        col.name.as_str()
-      ),
-    ));
-  }
-  Ok(())
-}
-
-/// Recomputes `GENERATED ALWAYS` columns on `row` and refreshes `img_out` when needed.
-pub(super) fn recompute_generated_row_li(
-  table: &TableMeta,
-  row: &mut [(ColId, OwnedDatum)],
-  img_out: &mut Option<RowImage>,
-  keep_img: bool,
-  host: &mut EmbedRoutineHost,
-) -> PgResult<()> {
-  let mut img = to_row_image(table, row);
-  recompute_generated_with_host(table, &mut img, host).map_err(tier2_diag)?;
-  from_row_image(table, &img, row);
-  if keep_img {
-    *img_out = Some(img);
-  }
-  Ok(())
-}
-
-/// Evaluates every omitted column default for one insert row.
-///
-/// `full_row` fills omitted columns with the stored expression text so catalog
-/// introspection sees the source. Before triggers, constraints or storage run,
-/// replace those placeholders with the value PostgreSQL would compute, which
-/// keeps volatile defaults such as `now()` per row.
-pub(super) async fn apply_default_li(
-  bridge: &BridgeCtx<'_>,
-  table: &TableMeta,
-  supplied: &[(ColId, OwnedDatum)],
-  row: &mut [(ColId, OwnedDatum)],
-  host: &mut EmbedRoutineHost,
-) -> PgResult<()> {
-  for (col_id, value) in row.iter_mut() {
-    if supplied.iter().any(|(id, _)| id == col_id) {
-      continue;
-    }
-    let Some(meta) = table.column(*col_id) else {
-      continue;
-    };
-    if meta.attgenerated != GeneratedKind::None {
-      continue;
-    }
-    let Some(OwnedDatum::Text(expr)) = &meta.default_val else {
-      continue;
-    };
-    // The PL/pgSQL host evaluates defaults synchronously, so reserve every
-    // `nextval` value the expression mentions before entering it.
-    prefetch_default_nextval_li(bridge, expr.as_str()).await?;
-    let raw = host
-      .eval_row_expr(table, expr.as_str(), None, None)
-      .map_err(pl_diag_err)?;
-    *value = coerce_for_column(meta, raw)?;
-  }
-  Ok(())
-}
-
 /// Reserves one value for every `nextval('...')` call in a default expression.
 pub(crate) async fn prefetch_default_nextval_li(
   bridge: &BridgeCtx<'_>,

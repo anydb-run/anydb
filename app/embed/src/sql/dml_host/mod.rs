@@ -1,0 +1,184 @@
+//! Embedded DML front end over the shared `anydb_exec` data-modifying
+//! operators.
+//!
+//! The execution loops, conflict probes and `RETURNING` projection live in
+//! `sql/exec`; this module only adapts the embedded engine's catalog,
+//! transaction, trigger, partition, GIN and identity services through
+//! [`EmbedDmlHost`]. `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `COPY` all route
+//! through the shared operators instead of a second hand-written executor.
+
+use core::{
+  cell::RefCell,
+  cmp::Ordering,
+  ops::Range,
+  str::{FromStr, from_utf8},
+};
+use std::rc::Rc;
+
+use anydb_base::{
+  ColId, OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType, TableId, TimeoutBudget, strinc,
+};
+use anydb_catalog::{
+  ColumnMeta, ConstraintKind, EnumTypeMeta, GeneratedKind, IndexKind, SchemaFence, TableMeta,
+};
+use anydb_engine_spi::SessionIdentity;
+use anydb_exec::{
+  CteStateMap, DataRow, DmlEvent, Error as AnyDbExecError, EvalEnv, EvalScratch, SlotValue,
+  cmp_datum, copy_to_text_row_li, dialect_policy, eval_expr_env, eval_expr_with_env,
+  expr_subquery_li, plan_uses_outer, predicate_holds_env,
+};
+use anydb_expr::{Error as AnyDbExprError, ExprId, ExprNode, FuncId};
+use anydb_index::{
+  Handle, IndexEntry, IndexKeyBuf, IndexSpec, encode_key_col_into, index_prefix_into,
+};
+use anydb_parser::{CopyOption, CopyValue, Node, Stmt, parse};
+use anydb_partition::PartValue;
+use anydb_pg_err::{
+  PgDiag, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_CHECK_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_STRING_DATA_LENGTH_MISMATCH,
+  SQLSTATE_STRING_DATA_RIGHT_TRUNCATION, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
+};
+use anydb_pg_proto::{
+  DecodeBuf, FormatCode, PgResult, datum_matches, decode_pg_array_text, encode_datum_binary,
+  pg_error,
+};
+use anydb_plan::{
+  ConflictAction, CopyNode, DeleteNode, ForeignKey, InsertNode, MergeNode, PlanId, PlanIr,
+  PlanNode, PlanRef, ReturningOldNew, SubqueryKind, SystemColumn, UpdateNode,
+};
+use anydb_sql_dialect::PgDialect;
+use anydb_store::{SqlTxn, TableStore};
+use anydb_sysview::{PgSysViewProvider, SequenceState};
+use anydb_trigger::{Action, Event, RowImage, Timing, TransitionCapture};
+use ihash::{HashSet, HashSetExt};
+use itoa::Buffer;
+
+use super::{
+  exec_bridge::{
+    BridgeCtx, PgHost, assignment_li, col_ref_li, encode_pk_handle, exec_diag, execute_query_plan,
+    execute_query_plan_with_cte, expr_ref_li, extract_dml_pk_range_li, extract_pk_point_handle_li,
+    handle_col, internal, pk_col_li, prepare_exec_host, select_dml_secondary_index, store_diag,
+  },
+  pinned,
+};
+use crate::{
+  engine::{DEFAULT_SCHEMA_ID, EngineCtx},
+  pl_host::EmbedRoutineHost,
+  tier2::{
+    AfterRowReq, BeforeRowReq, HioSpill, StmtTriggerReq, Tier2Error, Tier2State,
+    datum_to_part_value, recompute_generated_with_host,
+  },
+};
+
+mod constraint;
+mod copy_io;
+mod default;
+mod encode;
+mod host;
+mod image;
+mod mutate;
+mod partial_unique;
+mod partition;
+mod run;
+mod scan;
+mod trigger;
+mod util_bridge;
+
+const SCAN_LIMIT: u32 = u32::MAX;
+
+pub(crate) use constraint::validate_fast_update_row;
+pub(crate) use copy_io::run_copy;
+pub(crate) use default::{nextval_name_li, prefetch_default_nextval_li};
+pub(crate) use encode::{
+  coerce_for_column, col_pos_map, col_value, remap_row_if_needed, same_col_set,
+};
+pub(crate) use run::{CopyInPayload, CopyOutPayload, pl_diag_err, run_dml, run_dml_cte};
+use run::{
+  DmlExecCtx, DmlOut, bound_expr, bound_pred, exec_context, input_type_li, pull_exec,
+  reserve_row_id_li, returning_out_ty, returning_spec, tier2_diag, uses_outer, values_exec,
+};
+
+/// Scans every expression of a DML clause and materializes its uncorrelated
+/// subqueries into one statement slot.
+async fn subquery_slot(
+  ctx: &DmlExecCtx<'_>,
+  expr_li: &[ExprId],
+  outer_row: Option<&[OwnedDatum]>,
+) -> PgResult<Vec<OwnedDatum>> {
+  let mut out: Vec<OwnedDatum> = Vec::new();
+  for &expr in expr_li {
+    for reference in expr_subquery_li(ctx.plan_ref, expr) {
+      if outer_row.is_none() && plan_uses_outer(ctx.plan_ref, reference.plan) {
+        continue;
+      }
+      let row_li = execute_query_plan_with_cte(
+        ctx.bridge,
+        ctx.plan,
+        ctx.param_li.to_vec(),
+        Some(reference.plan),
+        outer_row.map(<[OwnedDatum]>::to_vec),
+        Some(ctx.cte_state),
+      )
+      .await?;
+      let value = match reference.kind {
+        SubqueryKind::Scalar => {
+          if row_li.len() > 1 {
+            return Err(pg_error(
+              SQLSTATE_CARDINALITY_VIOLATION,
+              "more than one row returned by a subquery used as an expression",
+            ));
+          }
+          row_li
+            .first()
+            .and_then(|row| row.first())
+            .cloned()
+            .unwrap_or(OwnedDatum::Null)
+        }
+        SubqueryKind::Exists => OwnedDatum::Bool(!row_li.is_empty()),
+        SubqueryKind::Array => {
+          let item_li: Vec<OwnedDatum> = row_li
+            .iter()
+            .map(|row| row.first().cloned().unwrap_or(OwnedDatum::Null))
+            .collect();
+          OwnedDatum::Array(
+            SqlArray::from_owned_slice(reference.elem_ty, &item_li)
+              .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "cannot build subquery array"))?,
+          )
+        }
+        _ => {
+          return Err(pg_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "subquery form in a DML clause",
+          ));
+        }
+      };
+      let index = reference.plan.index();
+      if out.len() <= index {
+        out.resize(index.saturating_add(1), OwnedDatum::Null);
+      }
+      out[index] = value;
+    }
+  }
+  Ok(out)
+}
+
+/// Builds the evaluation slot shared by every expression of one DML statement.
+async fn statement_slot(ctx: &DmlExecCtx<'_>, expr_li: &[ExprId]) -> PgResult<SlotValue> {
+  let mut out = ctx.slot.clone();
+  let subquery_li = subquery_slot(ctx, expr_li, None).await?;
+  if !subquery_li.is_empty() {
+    out.subquery_li = subquery_li;
+  }
+  Ok(out)
+}
+
+/// Builds one per-row slot for a correlated filter clause.
+async fn outer_slot(
+  ctx: &DmlExecCtx<'_>,
+  expr_li: &[ExprId],
+  row: &[OwnedDatum],
+) -> PgResult<SlotValue> {
+  let mut out = ctx.slot.clone();
+  out.subquery_li = subquery_slot(ctx, expr_li, Some(row)).await?;
+  Ok(out)
+}

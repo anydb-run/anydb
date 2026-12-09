@@ -1,0 +1,439 @@
+//! Data-modifying statement dispatch over the shared `anydb_exec` operators.
+
+use anydb_base::IndexId;
+use anydb_exec::{
+  ConflictActionSpec, ConflictSpec, DataRow, DeleteExec, DmlEvent, ExecContext, InsertCfg,
+  InsertExec, MergeExec, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateCfg, UpdateExec,
+  ValuesExec, deferred_auto_id,
+};
+use ihash::HashMap;
+
+use super::*;
+use crate::{
+  engine::auto_id_key_for_column,
+  sql::dml_host::{
+    host::EmbedDmlHost,
+    mutate::{run_delete, run_merge, run_update},
+  },
+};
+
+/// Framed `COPY TO STDOUT` byte stream carried out of DML execution.
+#[derive(Debug, Clone)]
+pub(crate) struct CopyOutPayload {
+  pub binary: bool,
+  pub col_format_li: Vec<FormatCode>,
+  pub chunk_li: Vec<Vec<u8>>,
+}
+
+/// Pending `COPY FROM STDIN` input stream.
+#[derive(Debug, Clone)]
+pub(crate) struct CopyInPayload {
+  /// Parameterized `INSERT` that consumes one decoded source row.
+  pub insert_sql: String,
+  /// Whether the client sends a binary `PGCOPY` stream.
+  pub binary: bool,
+  /// Text field separator; unused for binary streams.
+  pub delimiter: u8,
+  /// Number of input columns.
+  pub col_cnt: usize,
+}
+
+/// Mutable execution inputs of one DML or `COPY` plan node.
+#[derive(Clone, Copy)]
+pub(super) struct DmlExecCtx<'a> {
+  pub(super) bridge: &'a BridgeCtx<'a>,
+  pub(super) plan: &'a PlanIr,
+  pub(super) plan_ref: &'a PlanRef<'a>,
+  pub(super) slot: &'a SlotValue,
+  pub(super) sys_host: Option<&'a PgHost>,
+  pub(super) param_li: &'a [OwnedDatum],
+  pub(super) cte_state: &'a CteStateMap,
+}
+
+/// Output of one DML or `COPY` execution.
+#[derive(Default)]
+pub(crate) struct DmlOut {
+  pub row_li: Vec<DataRow>,
+  pub affected_cnt: usize,
+  pub tag: String,
+  pub auto_id_fetch_cnt: u64,
+  pub copy_out: Option<CopyOutPayload>,
+  pub copy_in: Option<CopyInPayload>,
+}
+
+struct DmlRunReq<'a> {
+  bridge: &'a BridgeCtx<'a>,
+  plan: &'a PlanIr,
+  root: PlanId,
+  param_li: &'a [OwnedDatum],
+  defer_autoid: bool,
+  raw_sql: &'a str,
+}
+
+/// Executes `INSERT`, `UPDATE`, `DELETE`, `MERGE`, or `COPY` plans.
+pub(crate) async fn run_dml(
+  bridge: &BridgeCtx<'_>,
+  plan: &PlanIr,
+  root: PlanId,
+  param_li: &[OwnedDatum],
+  defer_autoid: bool,
+  raw_sql: &str,
+) -> PgResult<DmlOut> {
+  let empty = HashMap::default();
+  run_dml_inner(
+    DmlRunReq {
+      bridge,
+      plan,
+      root,
+      param_li,
+      defer_autoid,
+      raw_sql,
+    },
+    &empty,
+  )
+  .await
+}
+
+/// Executes one DML plan node with materialized data-modifying CTE state.
+pub(crate) async fn run_dml_cte(
+  bridge: &BridgeCtx<'_>,
+  plan: &PlanIr,
+  root: PlanId,
+  param_li: &[OwnedDatum],
+  cte_state: &CteStateMap,
+) -> PgResult<DmlOut> {
+  run_dml_inner(
+    DmlRunReq {
+      bridge,
+      plan,
+      root,
+      param_li,
+      defer_autoid: false,
+      raw_sql: "",
+    },
+    cte_state,
+  )
+  .await
+}
+
+async fn run_dml_inner(req: DmlRunReq<'_>, cte_state: &CteStateMap) -> PgResult<DmlOut> {
+  let DmlRunReq {
+    bridge,
+    plan,
+    root,
+    param_li,
+    defer_autoid,
+    raw_sql,
+  } = req;
+  if root == plan.root() {
+    super::super::exec_bridge::check_plan_table_priv(
+      bridge.engine,
+      bridge.auth,
+      bridge.catalog.as_deref(),
+      plan,
+    )?;
+  }
+  let Some(node) = plan.node(root).cloned() else {
+    return Err(internal("plan node is missing"));
+  };
+  let mut local_cte = cte_state.clone();
+  if root == plan.root() {
+    for &(cte_plan, _) in &plan.dml_cte_li {
+      if cte_plan == root {
+        continue;
+      }
+      let out = Box::pin(run_dml_cte(bridge, plan, cte_plan, param_li, &local_cte)).await?;
+      local_cte.insert(cte_plan, Rc::new(RefCell::new(Some(out.row_li))));
+    }
+  }
+  let plan_ref = PlanIr::as_ref(plan);
+  let slot = SlotValue {
+    param_li: param_li.to_vec(),
+    ..SlotValue::default()
+  };
+  let (sys_host, _spi_cache) = pinned(|| prepare_exec_host(bridge, &plan_ref)).await?;
+  let ctx = DmlExecCtx {
+    bridge,
+    plan,
+    plan_ref: &plan_ref,
+    slot: &slot,
+    sys_host: sys_host.as_deref(),
+    param_li,
+    cte_state: &local_cte,
+  };
+  match node {
+    PlanNode::Insert(insert) => Box::pin(run_insert(ctx, &insert, defer_autoid)).await,
+    PlanNode::Update(update) => Box::pin(run_update(ctx, &update)).await,
+    PlanNode::Delete(delete) => Box::pin(run_delete(ctx, &delete)).await,
+    PlanNode::Merge(merge) => Box::pin(run_merge(ctx, &merge)).await,
+    PlanNode::Copy(copy) => {
+      Box::pin(run_copy(
+        ctx.bridge,
+        ctx.plan,
+        ctx.plan_ref,
+        ctx.param_li,
+        &copy,
+        raw_sql,
+      ))
+      .await
+    }
+    _ => Err(internal("unexpected DML node")),
+  }
+}
+
+/// Builds a bound scalar expression over `plan`.
+pub(super) fn bound_expr(plan: &Rc<PlanIr>, expr: ExprId, slot: &SlotValue) -> ScalarExpr {
+  ScalarExpr::Bound {
+    plan: Rc::clone(plan),
+    expr,
+    slot: slot.clone(),
+  }
+}
+
+/// Builds a bound predicate over `plan`.
+pub(super) fn bound_pred(plan: &Rc<PlanIr>, expr: ExprId, slot: &SlotValue) -> Predicate {
+  Predicate::Bound(bound_expr(plan, expr, slot))
+}
+
+/// Builds the evaluation-only execution context used by one DML operator.
+pub(super) fn exec_context(
+  bridge: &BridgeCtx<'_>,
+  sys_host: Option<&Rc<PgHost>>,
+) -> ExecContext<PgDialect, PgSysViewProvider> {
+  let mut ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(bridge.budget)
+    .with_abort(bridge.abort.clone())
+    .with_effect(Rc::clone(&bridge.effect));
+  ctx.now_micro = bridge.stmt_now_micro;
+  if let Some(host) = sys_host {
+    ctx = ctx.with_sys_host(Rc::clone(host));
+  }
+  ctx
+}
+
+/// Pulls one operator to completion through an explicit host.
+pub(super) async fn pull_exec<H: anydb_exec::DmlHostSpi>(
+  exec: &mut impl PullHost,
+  host: &mut H,
+  ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
+) -> PgResult<Vec<DataRow>> {
+  let chunk = exec.pull(host, ctx).await.map_err(exec_diag)?;
+  Ok(
+    chunk
+      .map(anydb_exec::DataChunk::into_row_li)
+      .unwrap_or_default(),
+  )
+}
+
+/// One operator that can be pulled with an explicit host.
+pub(super) trait PullHost {
+  async fn pull<H: anydb_exec::DmlHostSpi>(
+    &mut self,
+    host: &mut H,
+    ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
+  ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>>;
+}
+
+impl PullHost for InsertExec {
+  async fn pull<H: anydb_exec::DmlHostSpi>(
+    &mut self,
+    host: &mut H,
+    ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
+  ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>> {
+    self.next_chunk_with_host(ctx, host).await
+  }
+}
+
+impl PullHost for UpdateExec {
+  async fn pull<H: anydb_exec::DmlHostSpi>(
+    &mut self,
+    host: &mut H,
+    ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
+  ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>> {
+    self.next_chunk_with_host(ctx, host).await
+  }
+}
+
+impl PullHost for DeleteExec {
+  async fn pull<H: anydb_exec::DmlHostSpi>(
+    &mut self,
+    host: &mut H,
+    ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
+  ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>> {
+    self.next_chunk_with_host(ctx, host).await
+  }
+}
+
+impl PullHost for MergeExec {
+  async fn pull<H: anydb_exec::DmlHostSpi>(
+    &mut self,
+    host: &mut H,
+    ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
+  ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>> {
+    self.next_chunk_with_host(ctx, host).await
+  }
+}
+
+/// Output width of one `RETURNING` projection.
+pub(super) fn returning_out_ty(ctx: &DmlExecCtx<'_>, range: Range<u32>) -> PgResult<Vec<SqlType>> {
+  let cnt = expr_ref_li(ctx.plan_ref, range)?.len();
+  Ok(vec![SqlType::Unknown; cnt])
+}
+
+/// Builds a `VALUES` operator over already materialized rows.
+pub(super) fn values_exec(out_ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+  Box::new(PhysExec::Values(ValuesExec::new(out_ty, row_li)))
+}
+
+/// Column types of one projected row.
+pub(super) fn input_type_li(meta: &TableMeta, projection: &[ColId]) -> Vec<SqlType> {
+  projection
+    .iter()
+    .map(|col| {
+      meta
+        .column(*col)
+        .map_or(SqlType::Unknown, |column| column.pg_type)
+    })
+    .collect()
+}
+
+/// Builds the `RETURNING` projection of one statement.
+pub(super) fn returning_spec(
+  ctx: &DmlExecCtx<'_>,
+  plan: &Rc<PlanIr>,
+  range: Range<u32>,
+  old_new: Option<&ReturningOldNew>,
+  sys_col_li: &[SystemColumn],
+  slot: &SlotValue,
+) -> PgResult<ReturningSpec> {
+  let expr_li = expr_ref_li(ctx.plan_ref, range)?;
+  Ok(ReturningSpec {
+    item_li: expr_li
+      .into_iter()
+      .map(|expr| bound_expr(plan, expr, slot))
+      .collect(),
+    old_new: old_new.is_some_and(|cfg| cfg.explicit),
+    sys_col_li: sys_col_li.to_vec(),
+  })
+}
+
+/// Builds the `ON CONFLICT` specification of one insert plan.
+type ConflictParts = (ConflictSpec, Vec<ColId>, Vec<IndexId>);
+
+fn conflict_spec(
+  ctx: &DmlExecCtx<'_>,
+  plan: &Rc<PlanIr>,
+  full: &[ColId],
+  conflict: &anydb_plan::OnConflictPlan,
+  slot: &SlotValue,
+) -> PgResult<ConflictParts> {
+  let action = match &conflict.action {
+    ConflictAction::Nothing => ConflictActionSpec::Nothing,
+    ConflictAction::Update {
+      set_li,
+      where_clause,
+    } => {
+      let assignment_li = assignment_li(ctx.plan_ref, set_li.clone())?;
+      let set_li = assignment_li
+        .into_iter()
+        .filter_map(|assignment| {
+          let position = full.iter().position(|col| *col == assignment.col_id)?;
+          Some((position, bound_expr(plan, assignment.value, slot)))
+        })
+        .collect();
+      ConflictActionSpec::Update {
+        set_li,
+        where_clause: where_clause.map(|expr| bound_pred(plan, expr, slot)),
+      }
+    }
+    ConflictAction::Select {
+      lock_mode,
+      where_clause,
+    } => ConflictActionSpec::Select {
+      lock: *lock_mode,
+      where_clause: where_clause.map(|expr| bound_pred(plan, expr, slot)),
+    },
+  };
+  Ok((
+    ConflictSpec {
+      action,
+      using_filter: conflict
+        .using_filter
+        .map(|expr| bound_pred(plan, expr, slot)),
+      check: conflict.check.map(|expr| bound_pred(plan, expr, slot)),
+      skip_unchanged_update: false,
+      allow_repeat_update: false,
+    },
+    col_ref_li(ctx.plan_ref, conflict.target_li.clone())?,
+    conflict.arbiter_index_li.clone(),
+  ))
+}
+
+/// Builds the deferred identity descriptor of one table.
+fn deferred_identity(
+  bridge: &BridgeCtx<'_>,
+  table: &TableMeta,
+  full: &[ColId],
+  defer_autoid: bool,
+) -> PgResult<Option<anydb_exec::DeferredAutoId>> {
+  let Some(col) = table.identity_col else {
+    return Ok(None);
+  };
+  let Some(position) = full.iter().position(|item| *item == col) else {
+    return Ok(None);
+  };
+  let (key, kind) =
+    auto_id_key_for_column(table, col).map_err(|err| pg_error("XX000", err.to_string()))?;
+  let column = table
+    .column(col)
+    .ok_or_else(|| internal("identity column is missing from the table"))?;
+  Ok(Some(
+    deferred_auto_id(
+      Rc::clone(&bridge.engine.auto_id),
+      key,
+      kind,
+      position,
+      defer_autoid,
+    )
+    .with_sql_type(column.pg_type),
+  ))
+}
+
+/// Reserves `cnt` synthetic row handles for a primary-key-less write.
+pub(super) async fn reserve_row_id_li(
+  bridge: &BridgeCtx<'_>,
+  table: &TableMeta,
+  cnt: usize,
+) -> PgResult<Vec<i64>> {
+  let mut out = Vec::with_capacity(cnt);
+  for _ in 0..cnt {
+    out.push(
+      bridge
+        .engine
+        .alloc_row_id(table.tenant_id, table.db_id, bridge.budget)
+        .await
+        .map_err(store_diag)?,
+    );
+  }
+  Ok(out)
+}
+
+/// Whether any expression of `expr_li` reads an enclosing DML row.
+pub(super) fn uses_outer(plan_ref: &PlanRef<'_>, expr_li: &[ExprId]) -> bool {
+  expr_li.iter().any(|&expr| {
+    expr_subquery_li(plan_ref, expr)
+      .iter()
+      .any(|reference| plan_uses_outer(plan_ref, reference.plan))
+  })
+}
+
+/// Converts one PL/pgSQL expression failure into its PostgreSQL diagnostic.
+pub(crate) fn pl_diag_err(err: anydb_plpgsql::Error) -> Box<PgDiag> {
+  tier2_diag(Tier2Error::from_pl(err))
+}
+
+/// Converts a Tier-2 host/trigger failure into its diagnostic while keeping SQLSTATE.
+pub(super) fn tier2_diag(err: Tier2Error) -> Box<PgDiag> {
+  Box::new(err.to_diag())
+}
+
+include!("run_insert.rs");
