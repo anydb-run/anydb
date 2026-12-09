@@ -259,6 +259,7 @@ async fn run_insert(
   let affected_cnt = exec
     .inserted_cnt()
     .saturating_add(exec.updated_cnt())
+    .saturating_add(exec.selected_cnt())
     .saturating_add(extra_affected)
     .max(host.affected_cnt());
   row_li.splice(0..0, extra_row_li);

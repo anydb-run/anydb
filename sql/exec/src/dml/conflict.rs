@@ -111,6 +111,8 @@ pub struct InsertExec {
   inserted_cnt: usize,
   /// Rows replaced by the conflict action of the statement.
   updated_cnt: usize,
+  /// Rows returned by an `ON CONFLICT DO SELECT` action.
+  selected_cnt: usize,
   /// First generated identifier that reached the target as a new row.
   first_inserted_auto: Option<i64>,
   done: bool,
@@ -417,10 +419,10 @@ impl InsertExec {
         // a later conflicting input; PostgreSQL reports it as a second update.
         // MariaDB's `ON DUPLICATE KEY UPDATE` explicitly allows that repeat.
         if !conflict.allow_repeat_update && self.written.contains(&key) {
-          return Err(Error::MultipleUpdateMatch);
+          return Err(Error::ConflictUpdateTwice);
         }
         if !conflict.allow_repeat_update && !self.touched.insert(key) {
-          return Err(Error::DuplicateConflictRow);
+          return Err(Error::ConflictUpdateTwice);
         }
         let mut updated = existing_row.to_vec();
         for (col, expr) in set_li {
@@ -600,7 +602,7 @@ impl InsertExec {
         // A locked `DO SELECT` that reaches a row this statement already
         // inserted affects it twice, exactly like `DO UPDATE`.
         if lock.is_some() && !conflict.allow_repeat_update && self.written.contains(&key) {
-          return Err(Error::MultipleUpdateMatch);
+          return Err(Error::DuplicateConflictRow);
         }
         if let Some(strength) = lock {
           let key_li = from_ref(&key);
@@ -631,7 +633,9 @@ impl InsertExec {
           },
           ctx,
         )
-        .await
+        .await?;
+        self.selected_cnt = self.selected_cnt.saturating_add(1);
+        Ok(())
       }
     }
   }

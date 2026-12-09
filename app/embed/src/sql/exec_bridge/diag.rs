@@ -38,8 +38,7 @@ pub(crate) fn exec_diag(err: ExecError) -> Box<PgDiag> {
     let diag = PgDialect::map_error(base);
     return pg_error(diag.code, diag.message);
   }
-  let diag = err.to_diag();
-  pg_error(diag.sqlstate, diag.message)
+  Box::new(err.to_diag())
 }
 
 pub(crate) fn store_diag(err: impl fmt::Display) -> Box<PgDiag> {

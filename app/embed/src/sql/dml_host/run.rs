@@ -2,9 +2,9 @@
 
 use anydb_base::IndexId;
 use anydb_exec::{
-  ConflictActionSpec, ConflictSpec, DataRow, DeleteExec, DmlEvent, ExecContext, InsertCfg,
-  InsertExec, MergeExec, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateCfg, UpdateExec,
-  ValuesExec, deferred_auto_id,
+  ConflictActionSpec, ConflictSpec, DataChunk, DataRow, DeleteExec, DmlEvent, ExecContext,
+  InsertCfg, InsertExec, MergeExec, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateCfg,
+  UpdateExec, ValuesExec, deferred_auto_id,
 };
 use ihash::HashMap;
 
@@ -217,11 +217,7 @@ pub(super) async fn pull_exec<H: anydb_exec::DmlHostSpi>(
   ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
 ) -> PgResult<Vec<DataRow>> {
   let chunk = exec.pull(host, ctx).await.map_err(exec_diag)?;
-  Ok(
-    chunk
-      .map(anydb_exec::DataChunk::into_row_li)
-      .unwrap_or_default(),
-  )
+  Ok(chunk.map(DataChunk::into_row_li).unwrap_or_default())
 }
 
 /// One operator that can be pulled with an explicit host.

@@ -51,6 +51,13 @@ pub(super) async fn clone_database_from_template(
     ..auth.clone()
   };
 
+  // Load the destination before the clone steps register routines and
+  // extensions in memory. A cold load triggered later would evict those
+  // registrations, leaving the clone partially populated until a reload.
+  engine
+    .ensure_db_loaded(tenant_id, dst_db_id, budget)
+    .await
+    .map_err(store_diag)?;
   reload_src_db(engine, tenant_id, src_db_id, budget).await?;
 
   clone_schema_li(

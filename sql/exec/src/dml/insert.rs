@@ -28,6 +28,7 @@ impl InsertExec {
       correlated: None,
       inserted_cnt: 0,
       updated_cnt: 0,
+      selected_cnt: 0,
       first_inserted_auto: None,
       done: false,
     })
@@ -82,6 +83,12 @@ impl InsertExec {
   #[inline]
   pub const fn updated_cnt(&self) -> usize {
     self.updated_cnt
+  }
+
+  /// Rows this statement selected through `ON CONFLICT DO SELECT`.
+  #[inline]
+  pub const fn selected_cnt(&self) -> usize {
+    self.selected_cnt
   }
 
   /// First generated identifier that was actually inserted as a new row.

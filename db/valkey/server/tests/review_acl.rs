@@ -1,5 +1,6 @@
 //! Regression tests for the ACL command catalogue and password resets.
 
+use anydb_base::{AuthCredential, RoleId, TenantId};
 mod support;
 
 use anydb_valkey_proto::RespVersion;
@@ -170,9 +171,9 @@ fn acl_channel_clauses_and_getuser_render_match_valkey() {
   let all_again = policy(&[b"resetchannels", b"allchannels"]);
   assert!(all_again.allows_channel(b"anything"));
 
-  let tenant = anydb_base::TenantId::new(1);
-  let role = anydb_base::RoleId::new(2);
-  let cred = anydb_base::AuthCredential::None;
+  let tenant = TenantId::new(1);
+  let role = RoleId::new(2);
+  let cred = AuthCredential::None;
   let rec_li = restricted.record_li(tenant, role, &cred);
   let decoded = AclPolicy::try_from_record_li(&rec_li).expect("roundtrip channel ACL");
   assert_eq!(decoded, restricted);

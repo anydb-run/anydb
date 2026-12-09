@@ -6,7 +6,7 @@ use core::{
 };
 
 use anydb_exec::{
-  BeforeOutcome, DmlHostSpi, Error as ExecError, PartitionTarget, Result as ExecResult,
+  BeforeOutcome, DmlHost, DmlHostSpi, Error as ExecError, PartitionTarget, Result as ExecResult,
 };
 
 use super::*;
@@ -330,7 +330,21 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
         ));
       };
       if value.is_null() {
-        return self.next_row_id();
+        // A primary key column is implicitly `NOT NULL`. Reporting it here
+        // keeps the conflict probe from allocating a synthetic row id for a
+        // row that can never be stored.
+        let name = self
+          .table
+          .column(*col)
+          .map_or("?", |column| column.name.as_str());
+        return Err(ExecError::Diag(Box::new(
+          PgDiag::new(
+            SQLSTATE_NOT_NULL_VIOLATION,
+            format!("null value in column \"{name}\" violates not-null constraint"),
+          )
+          .with_table(self.table.name.as_str())
+          .with_column(name),
+        )));
       }
       values.push(value.clone());
     }
@@ -367,8 +381,7 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
     self.defer_autoid
       && !self.has_trigger
       && !self.is_partitioned()
-      && anydb_exec::DmlHost::new(&self.store)
-        .defer_default(conflict, target, projection, pk_col_li, col_id)
+      && DmlHost::new(&self.store).defer_default(conflict, target, projection, pk_col_li, col_id)
   }
 
   async fn eval_default(&mut self, expr: &str) -> ExecResult<Option<OwnedDatum>> {

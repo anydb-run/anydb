@@ -22,6 +22,9 @@ pub const SQLSTATE_READ_ONLY_TXN: &str = "25006";
 /// `undefined_column`.
 pub const SQLSTATE_UNDEFINED_COLUMN: &str = "42703";
 
+/// PostgreSQL hint attached when one `ON CONFLICT` target row is reached twice.
+const CONFLICT_DUPLICATE_HINT: &str = "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.";
+
 /// Result alias carrying [`Error`].
 pub type Result<T> = result::Result<T, Error>;
 
@@ -100,6 +103,10 @@ pub enum Error {
   /// A conflicting row was touched twice by one `ON CONFLICT DO SELECT`.
   #[error("ON CONFLICT DO SELECT command cannot affect row a second time")]
   DuplicateConflictRow,
+
+  /// A conflicting row was touched twice by one `ON CONFLICT DO UPDATE`.
+  #[error("ON CONFLICT DO UPDATE command cannot affect row a second time")]
+  ConflictUpdateTwice,
 
   /// One target row was matched by more than one `MERGE` source row.
   #[error("MERGE command cannot affect row a second time")]
@@ -220,6 +227,7 @@ impl Error {
       Self::Canceled => SQLSTATE_QUERY_CANCELED,
       Self::Timeout(kind) => kind.sqlstate(),
       Self::DuplicateConflictRow
+      | Self::ConflictUpdateTwice
       | Self::MultipleMergeMatch
       | Self::MultipleUpdateMatch
       | Self::CardinalityViolation(_) => SQLSTATE_CARDINALITY_VIOLATION,
@@ -252,6 +260,9 @@ impl Error {
     let diag = SqlDiag::new(self.sqlstate(), self.to_string());
     match self {
       Self::Timeout(kind @ TimeoutKind::Transaction) => diag.with_detail(kind.message()),
+      Self::DuplicateConflictRow | Self::ConflictUpdateTwice => {
+        diag.with_hint(CONFLICT_DUPLICATE_HINT)
+      }
       _ => diag,
     }
   }
