@@ -1,0 +1,405 @@
+//! Deterministic SQL rendering and partition-column remapping for
+//! serialized [`ExprPlan`](crate::ExprPlan) payloads.
+
+use core::fmt::Write as _;
+
+use anydb_base::{ColId, OwnedDatum, SqlType};
+use anydb_expr::{BinaryOp, ExprId, ExprNode, UnaryOp};
+
+use crate::{
+  error::{Error, Result},
+  expr::{ExprPlan, compile_expr},
+};
+
+/// Remaps serialized `EXPR_MAGIC` expression bytes from a parent table's column
+/// layout into a child partition's column layout.
+pub fn remap_expr_slots(
+  raw: &[u8],
+  src_slot_col_li: &[ColId],
+  src_to_dst: &[(ColId, ColId)],
+  dst_slot_col_li: &[ColId],
+) -> Result<Vec<u8>> {
+  let plan = compile_expr(raw, src_slot_col_li.to_vec())?;
+  let mut node_li = plan.node_li().to_vec();
+  let ref_li = plan.referenced_col_li();
+  for node in &mut node_li {
+    let ExprNode::Column(slot) = node else {
+      continue;
+    };
+    let &src_col = ref_li
+      .get(*slot as usize)
+      .ok_or(Error::InvalidSpec("column slot is out of range"))?;
+    let dst_col = src_to_dst
+      .iter()
+      .find(|(s, _)| *s == src_col)
+      .map(|(_, d)| *d)
+      .ok_or(Error::InvalidSpec("partition column mapping missing"))?;
+    let dst_slot = dst_slot_col_li
+      .iter()
+      .position(|&c| c == dst_col)
+      .ok_or(Error::InvalidSpec("partition destination column missing"))?;
+    *slot = u32::try_from(dst_slot).map_err(|_| Error::IdOverflow)?;
+  }
+  plan.encode_nodes(&node_li)
+}
+
+/// Renders a compiled [`ExprPlan`] back into SQL text using `col_name` to
+/// resolve each referenced [`ColId`].
+pub fn deparse_expr<F>(plan: &ExprPlan, col_name: F) -> Result<String>
+where
+  F: Fn(ColId) -> Option<String>,
+{
+  let mut out = String::with_capacity(64);
+  write_node(plan, plan.root(), &col_name, &mut out)?;
+  Ok(out)
+}
+
+fn write_node<F>(plan: &ExprPlan, id: ExprId, col_name: &F, out: &mut String) -> Result<()>
+where
+  F: Fn(ColId) -> Option<String>,
+{
+  let node = plan
+    .node_li()
+    .get(id.0 as usize)
+    .ok_or(Error::InvalidSpec("expression node out of range"))?;
+  match node {
+    ExprNode::Null => out.push_str("NULL"),
+    ExprNode::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+    ExprNode::Int1(v) => {
+      let _ = write!(out, "{v}");
+    }
+    ExprNode::Uint1(v) => {
+      let _ = write!(out, "{v}");
+    }
+    ExprNode::Int2(v) => {
+      let _ = write!(out, "{v}");
+    }
+    ExprNode::Uint2(v) => {
+      let _ = write!(out, "{v}");
+    }
+    ExprNode::Int4(v) => {
+      let _ = write!(out, "{v}");
+    }
+    ExprNode::Uint4(v) => {
+      let _ = write!(out, "{v}");
+    }
+    ExprNode::Int8(v) => {
+      let _ = write!(out, "{v}");
+    }
+    ExprNode::Uint8(v) => {
+      let _ = write!(out, "{v}");
+    }
+    ExprNode::Int128(v) => {
+      let _ = write!(out, "{}", v.get());
+    }
+    ExprNode::Uint128(v) => {
+      let _ = write!(out, "{}", v.get());
+    }
+    ExprNode::Float4(v) => write_float(f64::from(*v), out),
+    ExprNode::Float8(v) => write_float(*v, out),
+    ExprNode::Text(text) => write_sql_str(text, out),
+    ExprNode::Bytea(raw) => write_bytea(raw, out),
+    ExprNode::Uuid(bytes) => write_uuid(bytes, out),
+    ExprNode::Column(slot) => {
+      let col_id = plan
+        .referenced_col_li()
+        .get(*slot as usize)
+        .copied()
+        .ok_or(Error::InvalidSpec("column slot out of range"))?;
+      match col_name(col_id) {
+        Some(name) => write_ident(&name, out),
+        None => {
+          let _ = write!(out, "att{}", col_id.get());
+        }
+      }
+    }
+    ExprNode::Param(slot) => match plan.param_li().get(*slot as usize) {
+      Some(OwnedDatum::Text(text)) => write_sql_str(text.as_str(), out),
+      Some(OwnedDatum::Bytea(raw)) => write_bytea(raw, out),
+      _ => return Err(Error::InvalidSpec("unexpected parameter slot")),
+    },
+    ExprNode::Unary { op, arg } => write_unary(plan, *op, *arg, col_name, out)?,
+    ExprNode::Binary { op, left, right } => write_binary(plan, *op, *left, *right, col_name, out)?,
+    ExprNode::And(left, right) => {
+      out.push('(');
+      write_node(plan, *left, col_name, out)?;
+      out.push_str(" AND ");
+      write_node(plan, *right, col_name, out)?;
+      out.push(')');
+    }
+    ExprNode::Or(left, right) => {
+      out.push('(');
+      write_node(plan, *left, col_name, out)?;
+      out.push_str(" OR ");
+      write_node(plan, *right, col_name, out)?;
+      out.push(')');
+    }
+    ExprNode::Not(arg) => {
+      out.push_str("(NOT ");
+      write_node(plan, *arg, col_name, out)?;
+      out.push(')');
+    }
+    ExprNode::IsDistinct {
+      left,
+      right,
+      negated,
+    } => {
+      out.push('(');
+      write_node(plan, *left, col_name, out)?;
+      out.push_str(if *negated {
+        " IS NOT DISTINCT FROM "
+      } else {
+        " IS DISTINCT FROM "
+      });
+      write_node(plan, *right, col_name, out)?;
+      out.push(')');
+    }
+    ExprNode::Case { when_li, default } => {
+      let args = arg_slice(plan, when_li.start, when_li.end)?;
+      out.push_str("CASE");
+      for pair in args.chunks_exact(2) {
+        out.push_str(" WHEN ");
+        write_node(plan, pair[0], col_name, out)?;
+        out.push_str(" THEN ");
+        write_node(plan, pair[1], col_name, out)?;
+      }
+      if !matches!(plan.node_li().get(default.0 as usize), Some(ExprNode::Null)) {
+        out.push_str(" ELSE ");
+        write_node(plan, *default, col_name, out)?;
+      }
+      out.push_str(" END");
+    }
+    ExprNode::Coalesce(range) => {
+      let args = arg_slice(plan, range.start, range.end)?;
+      out.push_str("COALESCE(");
+      write_arg_li(plan, args, col_name, out)?;
+      out.push(')');
+    }
+    ExprNode::NullIf(left, right) => {
+      out.push_str("NULLIF(");
+      write_node(plan, *left, col_name, out)?;
+      out.push_str(", ");
+      write_node(plan, *right, col_name, out)?;
+      out.push(')');
+    }
+    ExprNode::Cast { arg, to, .. } => {
+      out.push_str("CAST(");
+      write_node(plan, *arg, col_name, out)?;
+      out.push_str(" AS ");
+      out.push_str(sql_cast_type(*to));
+      out.push(')');
+    }
+    ExprNode::FuncCall { id, arg_li } => {
+      let args = arg_slice(plan, arg_li.start, arg_li.end)?;
+      out.push_str(id.sql_name());
+      out.push('(');
+      write_arg_li(plan, args, col_name, out)?;
+      out.push(')');
+    }
+  }
+  Ok(())
+}
+
+fn write_arg_li<F>(plan: &ExprPlan, args: &[ExprId], col_name: &F, out: &mut String) -> Result<()>
+where
+  F: Fn(ColId) -> Option<String>,
+{
+  for (i, arg) in args.iter().enumerate() {
+    if i > 0 {
+      out.push_str(", ");
+    }
+    write_node(plan, *arg, col_name, out)?;
+  }
+  Ok(())
+}
+
+fn arg_slice(plan: &ExprPlan, start: u32, end: u32) -> Result<&[ExprId]> {
+  plan
+    .arg_li()
+    .get(start as usize..end as usize)
+    .ok_or(Error::InvalidSpec("argument range out of bounds"))
+}
+
+fn write_unary<F>(
+  plan: &ExprPlan,
+  op: UnaryOp,
+  arg: ExprId,
+  col_name: &F,
+  out: &mut String,
+) -> Result<()>
+where
+  F: Fn(ColId) -> Option<String>,
+{
+  match op {
+    UnaryOp::Neg => {
+      out.push_str("(-");
+      write_node(plan, arg, col_name, out)?;
+      out.push(')');
+    }
+    UnaryOp::Not => {
+      out.push_str("(NOT ");
+      write_node(plan, arg, col_name, out)?;
+      out.push(')');
+    }
+    UnaryOp::BitNot => {
+      out.push_str("(~");
+      write_node(plan, arg, col_name, out)?;
+      out.push(')');
+    }
+    UnaryOp::Abs => {
+      out.push_str("abs(");
+      write_node(plan, arg, col_name, out)?;
+      out.push(')');
+    }
+    UnaryOp::IsNull => write_postfix(plan, arg, " IS NULL", col_name, out)?,
+    UnaryOp::IsNotNull => write_postfix(plan, arg, " IS NOT NULL", col_name, out)?,
+    UnaryOp::IsTrue => write_postfix(plan, arg, " IS TRUE", col_name, out)?,
+    UnaryOp::IsFalse => write_postfix(plan, arg, " IS FALSE", col_name, out)?,
+    UnaryOp::IsUnknown => write_postfix(plan, arg, " IS UNKNOWN", col_name, out)?,
+  }
+  Ok(())
+}
+
+fn write_postfix<F>(
+  plan: &ExprPlan,
+  arg: ExprId,
+  suffix: &str,
+  col_name: &F,
+  out: &mut String,
+) -> Result<()>
+where
+  F: Fn(ColId) -> Option<String>,
+{
+  out.push('(');
+  write_node(plan, arg, col_name, out)?;
+  out.push_str(suffix);
+  out.push(')');
+  Ok(())
+}
+
+fn write_binary<F>(
+  plan: &ExprPlan,
+  op: BinaryOp,
+  left: ExprId,
+  right: ExprId,
+  col_name: &F,
+  out: &mut String,
+) -> Result<()>
+where
+  F: Fn(ColId) -> Option<String>,
+{
+  let sym = match op {
+    BinaryOp::Add => "+",
+    BinaryOp::Sub => "-",
+    BinaryOp::Mul => "*",
+    BinaryOp::Div => "/",
+    BinaryOp::Mod => "%",
+    BinaryOp::BitAnd => "&",
+    BinaryOp::BitOr => "|",
+    BinaryOp::BitXor => "#",
+    BinaryOp::Shl => "<<",
+    BinaryOp::Shr => ">>",
+    BinaryOp::Concat => "||",
+    BinaryOp::Eq => "=",
+    BinaryOp::Ne => "<>",
+    BinaryOp::Lt => "<",
+    BinaryOp::Le => "<=",
+    BinaryOp::Gt => ">",
+    BinaryOp::Ge => ">=",
+    BinaryOp::Like => "LIKE",
+    BinaryOp::LikeInsensitive => "ILIKE",
+    BinaryOp::SimilarTo => "SIMILAR TO",
+    BinaryOp::RegexMatch => "~",
+    BinaryOp::RegexMatchInsensitive => "~*",
+  };
+  out.push('(');
+  write_node(plan, left, col_name, out)?;
+  out.push(' ');
+  out.push_str(sym);
+  out.push(' ');
+  write_node(plan, right, col_name, out)?;
+  out.push(')');
+  Ok(())
+}
+
+fn write_float(v: f64, out: &mut String) {
+  if v.is_nan() {
+    out.push_str("'NaN'::float8");
+  } else if v.is_infinite() {
+    out.push_str(if v.is_sign_negative() {
+      "'-Infinity'::float8"
+    } else {
+      "'Infinity'::float8"
+    });
+  } else {
+    let _ = write!(out, "{v}");
+  }
+}
+
+fn write_sql_str(text: &str, out: &mut String) {
+  out.push('\'');
+  for ch in text.chars() {
+    if ch == '\'' {
+      out.push_str("''");
+    } else {
+      out.push(ch);
+    }
+  }
+  out.push('\'');
+}
+
+fn write_bytea(raw: &[u8], out: &mut String) {
+  out.push_str("'\\x");
+  for b in raw {
+    let _ = write!(out, "{b:02x}");
+  }
+  out.push_str("'::bytea");
+}
+
+fn write_uuid(bytes: &[u8; 16], out: &mut String) {
+  out.push('\'');
+  for (i, b) in bytes.iter().enumerate() {
+    if matches!(i, 4 | 6 | 8 | 10) {
+      out.push('-');
+    }
+    let _ = write!(out, "{b:02x}");
+  }
+  out.push_str("'::uuid");
+}
+
+fn write_ident(ident: &str, out: &mut String) {
+  let plain = !ident.is_empty()
+    && ident
+      .bytes()
+      .enumerate()
+      .all(|(i, b)| match (i, b) {
+        (0, b'a'..=b'z' | b'_') => true,
+        (0, _) => false,
+        (_, b'a'..=b'z' | b'0'..=b'9' | b'_') => true,
+        _ => false,
+      });
+  if plain {
+    out.push_str(ident);
+    return;
+  }
+  out.push('"');
+  for ch in ident.chars() {
+    if ch == '"' {
+      out.push_str("\"\"");
+    } else {
+      out.push(ch);
+    }
+  }
+  out.push('"');
+}
+
+fn sql_cast_type(ty: SqlType) -> &'static str {
+  match ty {
+    SqlType::Int1 => "smallint",
+    SqlType::Uint1 => "smallint",
+    SqlType::Uint2 => "integer",
+    SqlType::Uint4 => "bigint",
+    SqlType::Uint8 | SqlType::Int128 | SqlType::Uint128 => "numeric",
+    other => other.name(),
+  }
+}

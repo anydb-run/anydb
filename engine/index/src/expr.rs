@@ -108,6 +108,12 @@ impl ExprPlan {
     &self.slot_col_li
   }
 
+  /// Literal parameter values (`Text` / `Bytea`) referenced by `ExprNode::Param`.
+  #[inline]
+  pub fn param_li(&self) -> &[OwnedDatum] {
+    &self.param_li
+  }
+
   /// Dialect policy attached to evaluation.
   #[inline]
   pub const fn policy(&self) -> EvalPolicy {
@@ -120,6 +126,11 @@ impl ExprPlan {
   pub const fn with_policy(mut self, policy: EvalPolicy) -> Self {
     self.policy = policy;
     self
+  }
+
+  /// Serializes `node_li` using this plan's arguments, root, and owned literals.
+  pub fn encode_nodes(&self, node_li: &[ExprNode]) -> Result<Vec<u8>> {
+    encode_expr_impl(node_li, &self.arg_li, self.root, &self.param_li)
   }
 
   /// Rejects a plan with out-of-range node, argument or literal indices.
@@ -303,6 +314,26 @@ pub fn compile_expr(raw: &[u8], slot_col_li: Vec<ColId>) -> Result<ExprPlan> {
 
 /// Serializes a node slice, argument slice and root into [`compile_expr`] input.
 pub fn encode_expr(node_li: &[ExprNode], arg_li: &[ExprId], root: ExprId) -> Result<Vec<u8>> {
+  encode_expr_impl(node_li, arg_li, root, &[])
+}
+
+/// Serializes an expression tree together with owned literal parameters
+/// (`Text`/`Bytea`) referenced by `ExprNode::Param`.
+pub fn encode_expr_with_params(
+  node_li: &[ExprNode],
+  arg_li: &[ExprId],
+  root: ExprId,
+  param_li: &[OwnedDatum],
+) -> Result<Vec<u8>> {
+  encode_expr_impl(node_li, arg_li, root, param_li)
+}
+
+fn encode_expr_impl(
+  node_li: &[ExprNode],
+  arg_li: &[ExprId],
+  root: ExprId,
+  param_li: &[OwnedDatum],
+) -> Result<Vec<u8>> {
   require_node(root, node_li.len())?;
   let mut w = Writer::new();
   w.u16(EXPR_MAGIC);
@@ -310,7 +341,11 @@ pub fn encode_expr(node_li: &[ExprNode], arg_li: &[ExprId], root: ExprId) -> Res
   w.u32(u32::try_from(node_li.len()).map_err(|_| Error::IdOverflow)?);
   w.u32(u32::try_from(arg_li.len()).map_err(|_| Error::IdOverflow)?);
   for node in node_li {
-    w.node(node)?;
+    if let ExprNode::Param(slot) = node {
+      w.param_datum(param_li.get(*slot as usize))?;
+    } else {
+      w.node(node)?;
+    }
   }
   for arg in arg_li {
     w.u32(arg.0);
@@ -345,6 +380,22 @@ impl Writer {
     self.u32(u32::try_from(raw.len()).map_err(|_| Error::IdOverflow)?);
     self.buf.extend_from_slice(raw);
     Ok(())
+  }
+
+  fn param_datum(&mut self, datum: Option<&OwnedDatum>) -> Result<()> {
+    match datum {
+      Some(OwnedDatum::Text(text)) => {
+        self.u8(tag::TEXT);
+        self.raw(text.as_bytes())
+      }
+      Some(OwnedDatum::Bytea(bytes)) => {
+        self.u8(tag::BYTEA);
+        self.raw(bytes)
+      }
+      _ => Err(Error::InvalidSpec(
+        "index expression cannot contain parameters",
+      )),
+    }
   }
 
   fn range(&mut self, range: &Range<u32>) {

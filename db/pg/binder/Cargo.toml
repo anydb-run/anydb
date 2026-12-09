@@ -17,6 +17,7 @@ workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_expr = { workspace = true, features = ["pg"] }
+anydb_index.workspace = true
 anydb_parser.workspace = true
 anydb_plan.workspace = true
 anydb_plugin_spi.workspace = true

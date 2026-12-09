@@ -8,6 +8,7 @@
 use core::str::from_utf8;
 
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, IndexMeta, TableMeta};
+use anydb_index::{EXPR_MAGIC, compile_expr, deparse_expr};
 use anydb_parser::{ErrorKind, Node, SetExpr, Stmt, parse, parse_expression};
 
 use crate::{
@@ -226,6 +227,25 @@ fn write_expr_sql(text: &str, out: &mut SqlWriter) -> Result<()> {
   write_expr(&arena, expr, out)
 }
 
+/// Appends stored index expression or predicate bytes (either `EXPR_MAGIC`
+/// binary or UTF-8 SQL text) to `out`.
+fn write_index_expr_bytes(table: &TableMeta, raw: &[u8], out: &mut SqlWriter) -> Result<()> {
+  if raw.starts_with(&EXPR_MAGIC.to_le_bytes()) {
+    let slot_col_li = table
+      .column_li
+      .iter()
+      .filter(|col| !col.dropped)
+      .map(|col| col.col_id)
+      .collect();
+    let plan = compile_expr(raw, slot_col_li).map_err(|_| Error::InvalidExpression)?;
+    let sql = deparse_expr(&plan, |col_id| column_name(table, col_id).map(String::from))
+      .map_err(|_| Error::InvalidExpression)?;
+    return write_expr_sql(&sql, out);
+  }
+  let text = from_utf8(raw).map_err(|_| Error::InvalidExpression)?;
+  write_expr_sql(text, out)
+}
+
 /// `pg_get_expr(expr_raw, rel_oid, pretty)`.
 ///
 /// Stored expression bytes are UTF-8 SQL text; the text is re-parsed and
@@ -291,8 +311,7 @@ pub fn pg_get_indexdef(
   out.push_str(" USING btree (");
   let key_len = index.key_col_li.len();
   if let Some(raw) = &index.expr_raw {
-    let text = from_utf8(raw).map_err(|_| Error::InvalidExpression)?;
-    write_expr_sql(text, &mut out)?;
+    write_index_expr_bytes(table, raw, &mut out)?;
     if key_len > 1 {
       write_key_column_li(table, index, 1, &mut out, true);
     }
@@ -313,9 +332,8 @@ pub fn pg_get_indexdef(
     out.push_char(')');
   }
   if let Some(raw) = &index.pred_raw {
-    let text = from_utf8(raw).map_err(|_| Error::InvalidExpression)?;
     out.push_str(" WHERE ");
-    write_expr_sql(text, &mut out)?;
+    write_index_expr_bytes(table, raw, &mut out)?;
   }
   let mut text = out.finish();
   if pretty {
