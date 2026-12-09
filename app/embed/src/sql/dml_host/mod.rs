@@ -31,8 +31,7 @@ use anydb_exec::{
 };
 use anydb_expr::{Error as AnyDbExprError, ExprId, ExprNode, FuncId};
 use anydb_index::{
-  Error as HnswError, Handle, IndexEntry, IndexKeyBuf, IndexSpec, encode_key_col_into,
-  index_prefix_into,
+  Handle, IndexEntry, IndexKeyBuf, IndexSpec, encode_key_col_into, index_prefix_into,
 };
 use anydb_parser::{CopyOption, CopyValue, Node, Stmt, parse};
 use anydb_partition::PartValue;
@@ -44,8 +43,7 @@ use anydb_pg_err::{
   SQLSTATE_STRING_DATA_RIGHT_TRUNCATION, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_proto::{
-  DecodeBuf, FormatCode, PgResult, datum_matches, decode_pg_array_text, encode_datum_binary,
-  pg_error,
+  DecodeBuf, FormatCode, PgResult, datum_matches, decode_pg_array_text, pg_error,
 };
 use anydb_plan::{
   ConflictAction, CopyNode, DeleteNode, ForeignKey, InsertNode, MergeNode, PlanId, PlanIr,
@@ -55,7 +53,7 @@ use anydb_sql_dialect::PgDialect;
 use anydb_store::{SqlTxn, TableStore};
 use anydb_sysview::{PgSysViewProvider, SequenceState};
 use anydb_trigger::{Action, Event, RowImage, Timing, TransitionCapture};
-use ihash::{HashSet, HashSetExt, hash64};
+use ihash::{HashSet, HashSetExt};
 use itoa::Buffer;
 use zmij::Buffer as ZmijBuffer;
 
@@ -104,12 +102,15 @@ fn error_diag(err: impl Display) -> Box<PgDiag> {
 }
 
 pub(crate) use constraint::validate_fast_update_row;
-pub(crate) use copy_io::run_copy;
+pub(crate) use copy_io::{run_copy, run_copy_from, split_record_li};
 pub(crate) use default::{nextval_name_li, prefetch_default_nextval_li};
 pub(crate) use encode::{
   coerce_for_column, col_pos_map, col_value, remap_row_if_needed, same_col_set,
 };
-pub(crate) use run::{CopyInPayload, CopyOutPayload, pl_diag_err, run_dml, run_dml_cte};
+pub(crate) use hnsw::{HnswBuffer, flush_hnsw};
+pub(crate) use run::{
+  CopyInPayload, CopyOutPayload, CopyOutPlan, pl_diag_err, run_dml, run_dml_cte,
+};
 use run::{
   DmlExecCtx, DmlOut, bound_expr, bound_pred, exec_context, input_type_li, pull_exec,
   reserve_row_id_li, returning_out_ty, returning_spec, tier2_diag, values_exec,

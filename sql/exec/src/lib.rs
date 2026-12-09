@@ -48,8 +48,8 @@ pub use compile::{
 };
 pub use context::{ExecContext, UsageAccumulator, UsageDelta, dialect_policy};
 pub use copy::{
-  CopyCfg, CopyFormat, CopyFromExec, CopyReport, CopyToExec, copy_to_text, copy_to_text_row_li,
-  parse_copy, reject_copy_from_system,
+  CopyCfg, CopyFormat, CopyFromExec, CopyParser, CopyReport, CopyToExec, copy_to_text,
+  copy_to_text_row_li, parse_copy, reject_copy_from_system,
 };
 pub use ddl::{ddl_implicit_commit, ddl_post_commit, ddl_pre_commit, txn_ddl_policy};
 pub use dml::{

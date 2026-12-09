@@ -12,6 +12,7 @@ impl SqlSessionSpi for EmbedSqlSession {
   fn can_dehydrate(&self) -> bool {
     self.txn_state == TransactionStatus::Idle
       && self.copy_in_state.is_none()
+      && self.copy_out_stream.is_none()
       && !self.engine.tier2.is_listening(self.tier2_id)
       && self.cursor.is_empty()
       && !self.engine.advisory.session_holds(
@@ -89,6 +90,7 @@ impl SqlSessionSpi for EmbedSqlSession {
       if let Some(txn_rc) = self.txn.take() {
         let dirty = !self.notify_buf.is_empty()
           || !self.gin_pending.borrow().is_empty()
+          || !self.hnsw_pending.borrow().is_empty()
           || !self.pending_routine_li.is_empty();
         let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
         if !pristine && let Err(err) = self.commit_txn(txn_rc, self.simple_batch_budget).await {
@@ -510,32 +512,34 @@ impl SqlSessionSpi for EmbedSqlSession {
         "COPY data outside COPY FROM STDIN",
       ));
     };
-    if state.buf.len().saturating_add(data.len()) > COPY_IN_BUF_CAP {
-      self.copy_in_state = None;
-      return Err(pg_error(
-        "54000",
-        "COPY FROM STDIN input exceeds the buffered limit",
-      ));
-    }
-    state.buf.extend_from_slice(data);
+    state.decoder.push(data)?;
     Ok(())
   }
 
   async fn next_copy_out(
     &mut self,
-    _timeout: TimeoutBudget,
+    timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<Option<Vec<u8>>> {
     if abort.is_aborted() {
-      self.active_copy_out.clear();
-      self.copy_out_off = 0;
+      self.discard_copy_out(timeout).await;
       return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
     }
-    let Some(chunk) = self.active_copy_out.get_mut(self.copy_out_off) else {
+    let Some(stream) = self.copy_out_stream.as_mut() else {
       return Ok(None);
     };
-    self.copy_out_off = self.copy_out_off.saturating_add(1);
-    Ok(Some(take(chunk)))
+    let now_micro = self.stmt_now_micro;
+    match stream.next(timeout, abort, now_micro).await {
+      Ok(Some(chunk)) => Ok(Some(chunk)),
+      Ok(None) => {
+        self.finish_copy_out(timeout).await?;
+        Ok(None)
+      }
+      Err(diag) => {
+        self.discard_copy_out(timeout).await;
+        Err(diag)
+      }
+    }
   }
 
   async fn wait_notification(&mut self, abort: &AbortToken) {
@@ -545,23 +549,16 @@ impl SqlSessionSpi for EmbedSqlSession {
 
   async fn copy_in_finish(&mut self, timeout: TimeoutBudget, abort: &AbortToken) -> PgResult<u64> {
     Box::pin(async move {
-      let Some(state) = self.copy_in_state.take() else {
+      let Some(mut state) = self.copy_in_state.take() else {
         return Err(pg_error(
           SQLSTATE_PROTOCOL_VIOLATION,
           "COPY FROM STDIN is not active",
         ));
       };
       let outcome = async {
-        let binary = state.payload.binary;
-        let row_li = if binary {
-          decode_copy_binary(&state.buf, state.payload.col_cnt)?
-        } else if state.payload.csv {
-          super::copy::decode_copy_csv(&state.buf, state.payload.delimiter, state.payload.col_cnt)?
-        } else {
-          decode_copy_text(&state.buf, state.payload.delimiter, state.payload.col_cnt)?
-        };
+        let row_li = state.decoder.finish()?;
         self
-          .insert_copy_row_li(&state.payload.insert_sql, binary, &row_li, timeout, abort)
+          .copy_in_execute(&state.payload, row_li, timeout, abort)
           .await
       }
       .await;

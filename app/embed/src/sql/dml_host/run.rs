@@ -13,6 +13,7 @@ use crate::{
   engine::auto_id_key_for_column,
   sql::{
     ON_CONFLICT_DEFER_AUTOID,
+    copy_stream::CopyOutStream,
     dml_host::{
       host::EmbedDmlHost,
       mutate::{run_delete, run_merge, run_update},
@@ -20,25 +21,34 @@ use crate::{
   },
 };
 
-/// Framed `COPY TO STDOUT` byte stream carried out of DML execution.
+/// Header of one `COPY TO STDOUT` stream.
 #[derive(Debug, Clone)]
 pub(crate) struct CopyOutPayload {
   pub binary: bool,
   pub col_format_li: Vec<FormatCode>,
-  pub chunk_li: Vec<Vec<u8>>,
+}
+
+/// One live `COPY TO STDOUT` stream and its wire header.
+pub(crate) struct CopyOutPlan {
+  pub payload: CopyOutPayload,
+  pub stream: CopyOutStream,
 }
 
 /// Pending `COPY FROM STDIN` input stream.
 #[derive(Debug, Clone)]
 pub(crate) struct CopyInPayload {
-  /// Parameterized `INSERT` that consumes one decoded source row.
-  pub insert_sql: String,
+  /// Target relation.
+  pub table_id: TableId,
+  /// Target columns in input order.
+  pub col_li: Vec<ColId>,
+  /// Types of those columns, in input order.
+  pub col_ty_li: Vec<SqlType>,
+  /// Descriptor version the target was resolved against.
+  pub fence: anydb_catalog::SchemaFence,
+  /// Wire format of the stream.
+  pub format: anydb_exec::CopyFormat,
   /// Whether the client sends a binary `PGCOPY` stream.
   pub binary: bool,
-  /// Whether the text stream follows RFC 4180 CSV quoting rules.
-  pub csv: bool,
-  /// Text field separator; unused for binary streams.
-  pub delimiter: u8,
   /// Number of input columns.
   pub col_cnt: usize,
 }
@@ -64,7 +74,7 @@ pub(crate) struct DmlOut {
   pub affected_cnt: usize,
   pub tag: String,
   pub auto_id_fetch_cnt: u64,
-  pub copy_out: Option<CopyOutPayload>,
+  pub copy_out: Option<CopyOutPlan>,
   pub copy_in: Option<CopyInPayload>,
 }
 
@@ -412,7 +422,7 @@ fn conflict_spec(
 }
 
 /// Builds the deferred identity descriptor of one table.
-fn deferred_identity(
+pub(super) fn deferred_identity(
   bridge: &BridgeCtx<'_>,
   table: &TableMeta,
   full: &[ColId],

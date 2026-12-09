@@ -15,7 +15,7 @@ use hio::yield_now;
 
 use super::host::{EmbedRoutineHost, SpMark};
 use crate::{
-  sql::{exec_bridge::store_diag, util::unix_now_ms},
+  sql::{dml_host::flush_hnsw, exec_bridge::store_diag, util::unix_now_ms},
   tier2::{GinDocAllocator, GinOp, GinWriteCtx},
 };
 
@@ -29,6 +29,7 @@ impl EmbedRoutineHost {
       guard.savepoint(&name).map_err(store_pl)?;
     }
     self.gin_pending.borrow_mut().savepoint(&name);
+    self.hnsw_pending.borrow_mut().savepoint(&name);
     self.savepoint_li.push(SpMark {
       name,
       notice_len: self.notice_li.len(),
@@ -46,6 +47,7 @@ impl EmbedRoutineHost {
       guard.release_savepoint(&mark.name).map_err(store_pl)?;
     }
     self.gin_pending.borrow_mut().release(&mark.name);
+    self.hnsw_pending.borrow_mut().release(&mark.name);
     Ok(())
   }
 
@@ -62,6 +64,7 @@ impl EmbedRoutineHost {
         .map_err(store_pl)?;
     }
     self.gin_pending.borrow_mut().rollback_to(&mark.name);
+    self.hnsw_pending.borrow_mut().rollback_to(&mark.name);
     self.notice_li.truncate(mark.notice_len);
     Ok(())
   }
@@ -119,6 +122,11 @@ impl EmbedRoutineHost {
     if inflight.is_some() {
       yield_now().await;
     }
+    // Graph nodes live outside the transaction, so they reach the index only
+    // after the durable commit.
+    flush_hnsw(self.engine.as_ref(), &self.hnsw_pending, self.budget)
+      .await
+      .map_err(|err| PlError::raise("XX000", err.message.to_string()))?;
     let gin_op_li = self.gin_pending.borrow_mut().take();
     if let Some(inflight) = inflight
       && (gin_op_li.is_empty() || self.apply_live_gin(gin_op_li).await.is_ok())
@@ -145,6 +153,7 @@ impl EmbedRoutineHost {
       guard.rollback().await.map_err(store_pl)?;
     }
     self.gin_pending.borrow_mut().clear();
+    self.hnsw_pending.borrow_mut().clear();
     {
       let mut effect = self.effect.borrow_mut();
       effect.notify_li.clear();

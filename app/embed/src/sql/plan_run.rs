@@ -184,6 +184,7 @@ impl EmbedSqlSession {
         txn_start_ts,
         stmt_now_micro: self.stmt_now_micro,
         gin_pending: Rc::clone(&self.gin_pending),
+        hnsw_pending: Rc::clone(&self.hnsw_pending),
         sequence: Rc::clone(&self.sequence),
         gin_pushdown_ok,
         catalog: Some(Rc::clone(&catalog)),
@@ -372,6 +373,9 @@ impl EmbedSqlSession {
 
       match outcome {
         Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out, copy_in)) => {
+          // A `COPY TO STDOUT` statement keeps its transaction open until the
+          // cursor is drained, so the scan reads a stable snapshot.
+          let streaming_copy = copy_out.is_some();
           if !explicit {
             // `SET LOCAL` / `set_config(..., true)` is scoped to the statement
             // transaction, which ends here, so it must not leak into the
@@ -391,7 +395,7 @@ impl EmbedSqlSession {
               self.txn_state = TransactionStatus::Idle;
               return Err(err);
             }
-            if let Some(txn_rc) = self.txn.take() {
+            if !streaming_copy && let Some(txn_rc) = self.txn.take() {
               // A read-only autocommit statement has no storage state to
               // finish, so dropping it avoids a commit round-trip that would
               // only roll an empty transaction back. Pending notifications,
@@ -400,6 +404,7 @@ impl EmbedSqlSession {
               // committed the transaction itself.
               let dirty = !self.notify_buf.is_empty()
                 || !self.gin_pending.borrow().is_empty()
+                || !self.hnsw_pending.borrow().is_empty()
                 || !self.pending_routine_li.is_empty();
               let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
               if !fast_committed.get()
@@ -425,17 +430,19 @@ impl EmbedSqlSession {
                   .record_schema_fence_verified(&fence, Instant::now());
               }
             }
-            if self.engine.advisory.held_cnt() > 0 {
-              self.release_xact_advisory().await;
-            }
-            if !self.notify_buf.is_empty() {
-              let committed = self.notify_buf.commit();
-              self.engine.tier2.deliver_from(
-                u32::try_from(self.backend_pid()).unwrap_or(0),
-                self.auth.tenant_id,
-                self.auth.db_id,
-                &committed,
-              );
+            if !streaming_copy {
+              if self.engine.advisory.held_cnt() > 0 {
+                self.release_xact_advisory().await;
+              }
+              if !self.notify_buf.is_empty() {
+                let committed = self.notify_buf.commit();
+                self.engine.tier2.deliver_from(
+                  u32::try_from(self.backend_pid()).unwrap_or(0),
+                  self.auth.tenant_id,
+                  self.auth.db_id,
+                  &committed,
+                );
+              }
             }
           } else {
             self.apply_guc_write_li(guc_write_li, budget).await?;
@@ -444,14 +451,15 @@ impl EmbedSqlSession {
           self.metric.record_auto_id(auto_id_fetch_cnt);
           self.auto_id_fetch_cnt = self.auto_id_fetch_cnt.saturating_add(auto_id_fetch_cnt);
           if let Some(copy) = copy_out {
-            self.out_copy = Some(copy);
+            self.copy_out_stream = Some(copy.stream);
+            self.out_copy = Some(copy.payload);
             self.out_tag = tag;
             return Ok(());
           }
           if let Some(copy) = copy_in {
             self.copy_in_state = Some(CopyInState {
+              decoder: copy_stream::CopyInDecoder::new(copy.format, copy.col_ty_li.clone()),
               payload: copy.clone(),
-              buf: Vec::new(),
             });
             self.out_copy_in = Some(copy);
             return Ok(());

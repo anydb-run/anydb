@@ -99,7 +99,7 @@ impl CopyFromExec {
     let probe_li = compile_probe_li(&self.store, &projection)?;
     let mut parser = CopyParser::new(data, self.format, &self.cfg.col_ty)?;
     let mut pending = 0usize;
-    while let Some(input_row) = parser.next_row()? {
+    while let Some(input_row) = parser.next_row_final()? {
       ctx.checkpoint().await?;
       let value_li: Vec<(ColId, OwnedDatum)> =
         self.cfg.col_li.iter().copied().zip(input_row).collect();
@@ -246,7 +246,7 @@ pub fn reject_copy_from_system<P: SysViewHostSpi>(
 pub fn parse_copy(data: &[u8], format: CopyFormat, col_ty: &[SqlType]) -> Result<Vec<DataRow>> {
   let mut parser = CopyParser::new(data, format, col_ty)?;
   let mut out = Vec::new();
-  while let Some(row) = parser.next_row()? {
+  while let Some(row) = parser.next_row_final()? {
     out.push(row);
   }
   Ok(out)
@@ -266,7 +266,10 @@ enum CopyField {
 /// CSV fields may be quoted, contain the delimiter and span several lines;
 /// `""` inside a quoted field is one literal double quote. A NULL token is an
 /// unescaped `\N` in text mode or an unquoted empty field in CSV mode.
-struct CopyParser<'a> {
+///
+/// The parser is exposed so a session can feed a `COPY FROM STDIN` stream as
+/// it arrives instead of buffering the whole payload first.
+pub struct CopyParser<'a> {
   data: &'a [u8],
   pos: usize,
   format: CopyFormat,
@@ -274,7 +277,8 @@ struct CopyParser<'a> {
 }
 
 impl<'a> CopyParser<'a> {
-  fn new(data: &'a [u8], format: CopyFormat, col_ty: &'a [SqlType]) -> Result<Self> {
+  /// Creates a parser over one input buffer.
+  pub fn new(data: &'a [u8], format: CopyFormat, col_ty: &'a [SqlType]) -> Result<Self> {
     if format == CopyFormat::Binary {
       return Err(Error::Unsupported("binary COPY FROM"));
     }
@@ -286,13 +290,49 @@ impl<'a> CopyParser<'a> {
     })
   }
 
-  fn next_row(&mut self) -> Result<Option<DataRow>> {
-    while self.pos < self.data.len() {
-      if self.data.get(self.pos) == Some(&b'\n') {
-        self.pos += 1;
-        continue;
-      }
-      let field_li = match self.format {
+  /// Bytes consumed so far.
+  #[inline]
+  pub const fn consumed(&self) -> usize {
+    self.pos
+  }
+
+  /// Returns the next complete record and leaves a partial trailing record
+  /// unconsumed.
+  pub fn next_row(&mut self) -> Result<Option<DataRow>> {
+    self.step(false)
+  }
+
+  /// Returns the next record, accepting the end of the buffer as a terminator.
+  ///
+  /// The caller uses this once the peer signalled `CopyDone`, so a final row
+  /// without a trailing newline is still decoded.
+  pub fn next_row_final(&mut self) -> Result<Option<DataRow>> {
+    self.step(true)
+  }
+
+  fn step(&mut self, final_chunk: bool) -> Result<Option<DataRow>> {
+    while self.data.get(self.pos) == Some(&b'\n') {
+      self.pos += 1;
+    }
+    if self.pos >= self.data.len() {
+      return Ok(None);
+    }
+    let rest = &self.data[self.pos..];
+    let ends_stream = match rest.get(2) {
+      None => final_chunk,
+      Some(b'\n') => true,
+      Some(b'\r') => final_chunk || rest.get(3) == Some(&b'\n'),
+      _ => false,
+    };
+    if rest.starts_with(b"\\.") && ends_stream {
+      // `\.` on its own line terminates the stream.
+      self.pos = self.data.len();
+      return Ok(None);
+    }
+    if !final_chunk && !self.has_record_end() {
+      return Ok(None);
+    }
+    let field_li = match self.format {
         CopyFormat::Csv => self.csv_row()?,
         CopyFormat::Text => self.text_row()?,
         CopyFormat::Binary => return Err(Error::Unsupported("binary COPY FROM")),
@@ -306,9 +346,45 @@ impl<'a> CopyParser<'a> {
       for (field, ty) in field_li.into_iter().zip(self.col_ty) {
         row.push(parse_field(field, *ty)?);
       }
-      return Ok(Some(row));
+    Ok(Some(row))
+  }
+
+  /// Whether the unchecked tail contains an unquoted record terminator.
+  fn has_record_end(&self) -> bool {
+    if self.format == CopyFormat::Text {
+      return self.data[self.pos..].contains(&b'\n');
     }
-    Ok(None)
+    let delimiter = self.format.delimiter();
+    let mut quoted = false;
+    let mut field_empty = true;
+    let mut was_quoted = false;
+    let mut idx = self.pos;
+    while let Some(&byte) = self.data.get(idx) {
+      if quoted {
+        if byte == b'"' {
+          if self.data.get(idx + 1) == Some(&b'"') {
+            idx += 1;
+          } else {
+            quoted = false;
+          }
+        }
+      } else {
+        match byte {
+          b'"' if field_empty && !was_quoted => {
+            quoted = true;
+            was_quoted = true;
+          }
+          b'\n' => return true,
+          value if value == delimiter => {
+            field_empty = true;
+            was_quoted = false;
+          }
+          _ => field_empty = false,
+        }
+      }
+      idx += 1;
+    }
+    false
   }
 
   fn text_row(&mut self) -> Result<Vec<CopyField>> {

@@ -3,6 +3,7 @@
 use super::{prelude::*, *};
 #[cfg(not(feature = "mock"))]
 use crate::error::Error as EmbedError;
+use crate::sql::dml_host::flush_hnsw;
 
 impl EmbedSqlSession {
   pub(super) async fn release_xact_advisory(&self) {
@@ -196,6 +197,7 @@ impl EmbedSqlSession {
         if let Some(guard) = guard {
           guard.abort();
         }
+        self.hnsw_pending.borrow_mut().clear();
         return Err(store_error_diag(err));
       }
     }
@@ -210,9 +212,14 @@ impl EmbedSqlSession {
         if is_schema_fence_err(&err) {
           self.stale_schema_hit = true;
         }
+        self.hnsw_pending.borrow_mut().clear();
         return Err(store_error_diag(err));
       }
     };
+    // HNSW nodes are written outside `SqlTxn`, so they reach the graph only
+    // after the base-table commit is durable. A rollback or a commit conflict
+    // therefore leaves the graph untouched.
+    Box::pin(flush_hnsw(self.engine.as_ref(), &self.hnsw_pending, budget)).await?;
     if guard.is_some() {
       // Hand the core to concurrent readers before the index catches up.
       yield_now().await;
@@ -351,9 +358,13 @@ impl EmbedSqlSession {
     Ok(())
   }
 
-  /// Drops staged GIN mutations after a rollback or statement failure.
+  /// Drops every staged index mutation after a rollback or statement failure.
+  ///
+  /// GIN and HNSW both keep transaction-scoped buffers, so one helper keeps
+  /// them from leaking into the next transaction.
   pub(super) fn gin_discard(&self) {
     self.gin_pending.borrow_mut().clear();
+    self.hnsw_pending.borrow_mut().clear();
   }
 
   /// Starts or keeps the transaction of an explicit `BEGIN` block.
@@ -398,6 +409,7 @@ impl EmbedSqlSession {
       .savepoint(name)
       .map_err(store_error_diag)?;
     self.gin_pending.borrow_mut().savepoint(name);
+    self.hnsw_pending.borrow_mut().savepoint(name);
     self
       .notify_buf
       .savepoint(name)
@@ -429,6 +441,7 @@ impl EmbedSqlSession {
       .release_savepoint(name)
       .map_err(store_error_diag)?;
     self.gin_pending.borrow_mut().release(name);
+    self.hnsw_pending.borrow_mut().release(name);
     self
       .notify_buf
       .release_savepoint(name)
@@ -472,6 +485,7 @@ impl EmbedSqlSession {
       .await
       .map_err(store_error_diag)?;
     self.gin_pending.borrow_mut().rollback_to(name);
+    self.hnsw_pending.borrow_mut().rollback_to(name);
     self
       .notify_buf
       .rollback_to_savepoint(name)

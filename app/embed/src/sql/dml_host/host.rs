@@ -71,7 +71,6 @@ pub(super) struct EmbedDmlHost<'a> {
   capture: TransitionCapture,
   spill: HioSpill,
   after_row_li: Vec<trigger::AfterRowPending>,
-  pub(super) hnsw_pending_li: Vec<hnsw::HnswPending>,
 }
 
 impl<'a> EmbedDmlHost<'a> {
@@ -140,7 +139,6 @@ impl<'a> EmbedDmlHost<'a> {
       capture,
       spill: HioSpill::default(),
       after_row_li: Vec::new(),
-      hnsw_pending_li: Vec::new(),
     }
   }
 
@@ -633,9 +631,7 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
 
   async fn after_stmt(&mut self, event: DmlEvent) -> ExecResult<()> {
     if !self.has_trigger {
-      // Every row of the statement was accepted, so the staged graph changes
-      // may now reach the index.
-      return self.flush_hnsw().await.map_err(ExecError::Diag);
+      return Ok(());
     }
     let Some(mut host) = self.take_host() else {
       return Ok(());
@@ -676,9 +672,6 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
           err.to_string(),
         )))
       })?;
-      // Trigger processing succeeded, so the staged graph changes are safe to
-      // apply.
-      self.flush_hnsw().await.map_err(ExecError::Diag)?;
       Ok::<(), ExecError>(())
     }
     .await;

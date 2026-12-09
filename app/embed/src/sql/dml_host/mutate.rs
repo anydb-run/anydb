@@ -9,7 +9,7 @@ use anydb_plan::MergeActionPlan;
 use super::*;
 use crate::sql::dml_host::{
   host::{EmbedDmlHost, HostCfg, HostKind},
-  scan::{TargetFetchReq, load_dml_target_row_li},
+  scan::{TargetFetchReq, load_dml_target_row_li, target_input_exec, target_input_row_li},
 };
 
 /// Compiles the `FROM`/`USING` relations into one streaming cross product.
@@ -58,19 +58,10 @@ fn joined_input_exec(target: Box<PhysExec>, extra: Option<Box<PhysExec>>) -> Box
   ))))
 }
 
-/// Converts one storage handle into the raw handle datum carried by a scan.
-fn handle_datum(handle: &Handle) -> OwnedDatum {
-  match handle {
-    Handle::Int(value) => OwnedDatum::Int8(*value),
-    Handle::Common(raw) => OwnedDatum::Bytea(raw.clone().into()),
-  }
-}
-
-/// Materializes the target rows one `UPDATE`/`DELETE`/`MERGE` scans.
+/// Materializes the target rows one `MERGE` scans.
 ///
-/// `filter_opt` enables primary-key point/range and secondary-index
-/// pushdown; `None` keeps the full leaf scan for statements whose filter is
-/// evaluated by the executor (`MERGE`).
+/// A `MERGE` pairs the whole target with its source, so the target is
+/// materialized once by the shared operator itself.
 async fn target_row_li(
   ctx: &DmlExecCtx<'_>,
   table: &TableMeta,
@@ -92,23 +83,6 @@ async fn target_row_li(
     },
   )
   .await
-}
-
-/// Materializes the scan rows into the target side of the DML input.
-fn target_input_row_li(target_li: &[scan::DmlTargetRow], has_handle_slot: bool) -> Vec<DataRow> {
-  let mut out = Vec::with_capacity(target_li.len());
-  for target in target_li {
-    let mut row: DataRow = target
-      .val_li
-      .iter()
-      .map(|(_, value)| value.clone())
-      .collect();
-    if has_handle_slot {
-      row.push(handle_datum(&target.handle));
-    }
-    out.push(row);
-  }
-  out
 }
 
 /// Executes one `UPDATE ... [FROM ...]`.
@@ -144,7 +118,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
     .map(<[PlanId]>::to_vec)
     .unwrap_or_default();
   let extra_exec = extra_input_exec(&ctx, &from_plan_id_li).await?;
-  let target_li = target_row_li(&ctx, &table, handle, update.filter).await?;
+  let (target_input, row_id_cnt) = target_input_exec(&ctx, &table, handle, update.filter).await?;
   let mut expr_li: Vec<ExprId> = assign_li.iter().map(|item| item.value).collect();
   if let Some(filter) = update.filter {
     expr_li.push(filter);
@@ -180,17 +154,9 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       .map(|expr| bound_pred(&plan_rc, expr, ctx.slot)),
   };
   if pk_col_li.is_empty() {
-    let row_id_li = reserve_row_id_li(bridge, &table, target_li.len()).await?;
+    let row_id_li = reserve_row_id_li(bridge, &table, row_id_cnt).await?;
     host.set_row_id_li(row_id_li);
   }
-  let mut input_ty = input_type_li(&table, &full);
-  if pk_col_li.is_empty() {
-    input_ty.push(SqlType::Int8);
-  }
-  let target_input = values_exec(
-    input_ty,
-    target_input_row_li(&target_li, pk_col_li.is_empty()),
-  );
   let input = joined_input_exec(target_input, extra_exec);
   let mut exec = UpdateExec::new(
     TableStore::new(table.clone(), handle).map_err(store_error_diag)?,
@@ -256,7 +222,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
     .map(<[PlanId]>::to_vec)
     .unwrap_or_default();
   let extra_exec = extra_input_exec(&ctx, &using_plan_id_li).await?;
-  let target_li = target_row_li(&ctx, &table, handle, delete.filter).await?;
+  let (target_input, _) = target_input_exec(&ctx, &table, handle, delete.filter).await?;
   let mut expr_li = Vec::new();
   if let Some(filter) = delete.filter {
     expr_li.push(filter);
@@ -281,14 +247,6 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
       .filter
       .map(|expr| bound_pred(&plan_rc, expr, ctx.slot)),
   };
-  let mut input_ty = input_type_li(&table, &full);
-  if pk_col_li.is_empty() {
-    input_ty.push(SqlType::Int8);
-  }
-  let target_input = values_exec(
-    input_ty,
-    target_input_row_li(&target_li, pk_col_li.is_empty()),
-  );
   let input = joined_input_exec(target_input, extra_exec);
   let mut exec = DeleteExec::new(
     TableStore::new(table.clone(), handle).map_err(store_error_diag)?,
@@ -440,7 +398,9 @@ pub(super) async fn run_merge(ctx: DmlExecCtx<'_>, merge: &MergeNode) -> PgResul
   // A partitioned target keeps no rows in the parent store, so the scan walks
   // every leaf and remaps each child row into the parent column order.
   let scanned_li = target_row_li(&ctx, &table, handle, None).await?;
-  let mut target_pair_li = Vec::with_capacity(scanned_li.len());
+  let target_input = target_input_row_li(&scanned_li, pk_col_li.is_empty());
+  let target_cnt = scanned_li.len();
+  let mut target_pair_li = Vec::with_capacity(target_cnt);
   for target in scanned_li {
     target_pair_li.push((target.handle, target.val_li));
   }
@@ -463,18 +423,10 @@ pub(super) async fn run_merge(ctx: DmlExecCtx<'_>, merge: &MergeNode) -> PgResul
     let row_id_li = reserve_row_id_li(
       bridge,
       &table,
-      source_row_li.len().saturating_add(target_pair_li.len()),
+      source_row_li.len().saturating_add(target_cnt),
     )
     .await?;
     host.set_row_id_li(row_id_li);
-  }
-  let mut target_input = Vec::with_capacity(target_pair_li.len());
-  for (key, value_li) in &target_pair_li {
-    let mut row: DataRow = value_li.iter().map(|(_, value)| value.clone()).collect();
-    if pk_col_li.is_empty() {
-      row.push(handle_datum(key));
-    }
-    target_input.push(row);
   }
   let target_ty = {
     let mut ty = input_type_li(&table, &full);

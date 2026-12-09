@@ -1,12 +1,11 @@
 //! `COPY TO STDOUT` / `COPY FROM STDIN` framing.
 
-use core::fmt::Write as _;
-
 use anydb_exec::{
-  CopyFormat, CopyToExec, ExecContext, PhysExec, ScanExec, TableScanExec, ValuesExec,
+  CopyFormat, CopyToExec, InsertCfg, InsertExec, PhysExec, ScanExec, TableScanExec, ValuesExec,
 };
 
 use super::{util_bridge::command_tag, *};
+use crate::sql::copy_stream::CopyOutStream;
 
 pub(crate) async fn run_copy(
   bridge: &BridgeCtx<'_>,
@@ -32,54 +31,64 @@ pub(crate) async fn run_copy(
         "COPY FROM STDIN requires at least one column",
       ));
     }
-    let schema = bridge
-      .engine
-      .dir
-      .borrow()
-      .schema_by_id(table.tenant_id, table.db_id, table.schema_id)
-      .map(|schema| schema.name.as_str().to_owned());
+    let col_ty_li = projection
+      .iter()
+      .map(|col| {
+        table
+          .column(*col)
+          .map_or(SqlType::Unknown, |column| column.pg_type)
+      })
+      .collect();
     return Ok(DmlOut {
       copy_in: Some(CopyInPayload {
-        insert_sql: copy_insert_sql(&table, schema.as_deref(), &projection)?,
+        table_id,
+        col_li: projection.clone(),
+        col_ty_li,
+        fence: anydb_catalog::SchemaFence::from_meta(&table),
+        format,
         binary: format == CopyFormat::Binary,
-        csv: format == CopyFormat::Csv,
-        delimiter,
         col_cnt: projection.len(),
       }),
       ..DmlOut::default()
     });
   }
 
-  let (col_cnt, input) = if let Some(query) = copy.query {
+  let (col_cnt, input, row_cnt) = if let Some(query) = copy.query {
     let row_li = execute_query_plan(bridge, plan, param_li.to_vec(), Some(query), None).await?;
     let col_cnt = row_li
       .first()
       .map_or_else(|| plan.output_li().len(), Vec::len)
       .max(1);
+    let row_cnt = row_li.len();
     let input: Box<PhysExec> = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Unknown; col_cnt],
       row_li,
     )));
-    (col_cnt, input)
+    (col_cnt, input, row_cnt)
   } else if let Some(table_id) = copy.table_id {
     let table = bridge.table_meta(table_id)?;
     let projection = col_ref_li(plan_ref, copy.col_li.clone())?;
     let col_cnt = projection.len().max(1);
+    let row_cnt = count_table_rows(bridge, &table).await?;
     (
       col_cnt,
       Box::new(table_scan_exec(bridge, &table, &projection)?),
+      row_cnt,
     )
   } else {
     (
       1,
       Box::new(PhysExec::Values(ValuesExec::new(Vec::new(), Vec::new()))),
+      0,
     )
   };
-  let mut exec_ctx = exec_context(bridge, None);
-  let (row_cnt, chunk_li) = if format == CopyFormat::Binary {
-    pull_binary_chunk_li(*input, &mut exec_ctx, col_cnt).await?
+  // The scan streams one chunk per pull; only the wire header is built here.
+  let exec: PhysExec = if format == CopyFormat::Binary {
+    *input
   } else {
-    pull_formatted_chunk_li(*input, format, delimiter, &mut exec_ctx).await?
+    PhysExec::CopyTo(Box::new(
+      CopyToExec::new(input, format).with_delimiter(delimiter),
+    ))
   };
   let col_format_li = match format {
     CopyFormat::Binary => vec![FormatCode::Binary; col_cnt],
@@ -91,12 +100,48 @@ pub(crate) async fn run_copy(
     tag: command_tag("COPY", row_cnt),
     auto_id_fetch_cnt: 0,
     copy_in: None,
-    copy_out: Some(CopyOutPayload {
-      binary: format == CopyFormat::Binary,
-      col_format_li,
-      chunk_li,
+    copy_out: Some(CopyOutPlan {
+      payload: CopyOutPayload {
+        binary: format == CopyFormat::Binary,
+        col_format_li,
+      },
+      stream: CopyOutStream::new(exec, format, !bridge.explicit_txn),
     }),
   })
+}
+
+/// Counts the rows of one relation without materializing them.
+///
+/// The tag of a `COPY TO` stream carries the row count, and the wire protocol
+/// sends it before the first chunk. The bounded page scan keeps that contract
+/// without retaining a single formatted byte.
+async fn count_table_rows(bridge: &BridgeCtx<'_>, table: &TableMeta) -> PgResult<usize> {
+  const PAGE: u32 = 1024;
+  let handle = handle_col(table);
+  let store_li = super::partition::collect_target_store_li(bridge, table, handle)?;
+  let mut txn = bridge.txn.lock().await;
+  let mut total = 0_usize;
+  for (_, _, store) in store_li {
+    let mut start: Option<Vec<u8>> = None;
+    loop {
+      let page = store
+        .scan(&mut txn, start.as_deref(), None, PAGE, &[])
+        .await
+        .map_err(store_error_diag)?;
+      let page_len = page.len();
+      total = total.saturating_add(page_len);
+      if page_len < PAGE as usize {
+        break;
+      }
+      start = page
+        .last()
+        .and_then(|(raw_key, _)| super::scan::next_handle_start(&store, raw_key));
+      if start.is_none() {
+        break;
+      }
+    }
+  }
+  Ok(total)
 }
 
 /// Builds the leaf-partition scan that feeds one `COPY TO` stream.
@@ -127,36 +172,12 @@ fn table_scan_exec(
   Ok(PhysExec::Scan(Box::new(ScanExec::Table(scan))))
 }
 
-/// Pulls one scan through `COPY TO` formatting, one input chunk at a time.
-async fn pull_formatted_chunk_li(
-  scan: PhysExec,
-  format: CopyFormat,
-  delimiter: u8,
-  exec_ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
-) -> PgResult<(usize, Vec<Vec<u8>>)> {
-  let copy = CopyToExec::new(Box::new(scan), format).with_delimiter(delimiter);
-  let mut exec = PhysExec::CopyTo(Box::new(copy));
-  let mut row_cnt = 0_usize;
-  let mut chunk_li = Vec::new();
-  while let Some(chunk) = exec.next_chunk(exec_ctx).await.map_err(exec_diag)? {
-    for row in chunk.into_row_li() {
-      if let Some(OwnedDatum::Text(payload)) = row.into_iter().next() {
-        for record in split_record_li(payload.as_str().as_bytes(), format) {
-          row_cnt = row_cnt.saturating_add(1);
-          chunk_li.push(record);
-        }
-      }
-    }
-  }
-  Ok((row_cnt, chunk_li))
-}
-
 /// Splits one `COPY TO` payload into one frame per record.
 ///
 /// Text records escape embedded newlines, so every newline terminates one
 /// record. CSV fields may contain quoted newlines, so only unquoted newlines
 /// terminate a record.
-fn split_record_li(payload: &[u8], format: CopyFormat) -> Vec<Vec<u8>> {
+pub(crate) fn split_record_li(payload: &[u8], format: CopyFormat) -> Vec<Vec<u8>> {
   let mut out = Vec::new();
   let mut start = 0_usize;
   let mut quoted = false;
@@ -175,111 +196,6 @@ fn split_record_li(payload: &[u8], format: CopyFormat) -> Vec<Vec<u8>> {
     out.push(payload[start..].to_vec());
   }
   out
-}
-
-/// Pulls one scan and encodes PostgreSQL binary `COPY` frames per chunk.
-async fn pull_binary_chunk_li(
-  mut scan: PhysExec,
-  exec_ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
-  col_cnt: usize,
-) -> PgResult<(usize, Vec<Vec<u8>>)> {
-  let mut row_cnt = 0_usize;
-  let mut chunk_li = Vec::new();
-  let mut header = Some({
-    let mut buf = Vec::with_capacity(19);
-    buf.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
-    buf.extend_from_slice(&0_u32.to_be_bytes());
-    buf.extend_from_slice(&0_u32.to_be_bytes());
-    buf
-  });
-  while let Some(chunk) = scan.next_chunk(exec_ctx).await.map_err(exec_diag)? {
-    let row_li = chunk.into_row_li();
-    if row_li.is_empty() {
-      continue;
-    }
-    let mut frame = Vec::with_capacity(row_li.len() * col_cnt * 12);
-    let mut field_buf = Vec::with_capacity(64);
-    for row in &row_li {
-      let ncol = i16::try_from(row.len())
-        .map_err(|_| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "too many COPY columns"))?;
-      frame.extend_from_slice(&ncol.to_be_bytes());
-      for cell in row {
-        if cell.is_null() {
-          frame.extend_from_slice(&(-1_i32).to_be_bytes());
-          continue;
-        }
-        field_buf.clear();
-        encode_datum_binary(cell.as_datum(), &mut field_buf)
-          .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
-        let len = i32::try_from(field_buf.len())
-          .map_err(|_| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "COPY field exceeds i32"))?;
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(&field_buf);
-      }
-    }
-    row_cnt = row_cnt.saturating_add(row_li.len());
-    if let Some(header) = header.take() {
-      let mut first = header;
-      first.extend_from_slice(&frame);
-      chunk_li.push(first);
-    } else {
-      chunk_li.push(frame);
-    }
-  }
-  if let Some(header) = header {
-    chunk_li.push(header);
-  }
-  chunk_li.push((-1_i16).to_be_bytes().to_vec());
-  Ok((row_cnt, chunk_li))
-}
-
-/// Builds the parameterized `INSERT` that consumes one `COPY FROM STDIN` row.
-fn copy_insert_sql(
-  table: &TableMeta,
-  schema: Option<&str>,
-  projection: &[ColId],
-) -> PgResult<String> {
-  let mut sql = String::with_capacity(32 + projection.len() * 16);
-  sql.push_str("INSERT INTO ");
-  if let Some(schema) = schema {
-    push_quoted_ident(&mut sql, schema);
-    sql.push('.');
-  }
-  push_quoted_ident(&mut sql, table.name.as_str());
-  sql.push_str(" (");
-  for (idx, col_id) in projection.iter().enumerate() {
-    let Some(col) = table.column(*col_id) else {
-      return Err(pg_error(
-        SQLSTATE_INVALID_PARAMETER_VALUE,
-        "COPY column does not exist",
-      ));
-    };
-    if idx > 0 {
-      sql.push_str(", ");
-    }
-    push_quoted_ident(&mut sql, col.name.as_str());
-  }
-  sql.push_str(") VALUES (");
-  for idx in 0..projection.len() {
-    if idx > 0 {
-      sql.push_str(", ");
-    }
-    let _ = write!(sql, "${}", idx + 1);
-  }
-  sql.push(')');
-  Ok(sql)
-}
-
-/// Appends one identifier quoted with the PostgreSQL double-quote rule.
-fn push_quoted_ident(out: &mut String, name: &str) {
-  out.push('"');
-  for ch in name.chars() {
-    if ch == '"' {
-      out.push('"');
-    }
-    out.push(ch);
-  }
-  out.push('"');
 }
 
 /// Parses the wire format options of one `COPY` statement.
@@ -369,4 +285,133 @@ fn validate_delimiter(text: &str, format: CopyFormat) -> PgResult<u8> {
     ));
   }
   Ok(byte)
+}
+
+/// Inserts every decoded `COPY FROM STDIN` row through the shared insert
+/// operator.
+///
+/// One `InsertExec` consumes the whole payload, so statement-level
+/// `BEFORE`/`AFTER INSERT` triggers fire once regardless of the row count.
+/// Partition routing, defaults, generated columns, constraints, identity
+/// allocation and the GIN/HNSW hooks stay on their normal path.
+pub(crate) async fn run_copy_from(
+  bridge: &BridgeCtx<'_>,
+  payload: &CopyInPayload,
+  source_row_li: Vec<DataRow>,
+) -> PgResult<u64> {
+  if source_row_li.is_empty() {
+    return Ok(0);
+  }
+  let table = bridge.table_meta(payload.table_id)?;
+  // A concurrent descriptor change between the COPY statement and its data
+  // stream must reject the commit instead of writing under a stale schema.
+  bridge.txn.lock().await.set_schema_fence(payload.fence);
+  let target_col_li = payload.col_li.clone();
+  super::default::reject_generated_insert(&table, &target_col_li)?;
+  let handle = handle_col(&table);
+  let store = TableStore::new(table.clone(), handle).map_err(store_error_diag)?;
+  let full = store.full_projection();
+  let mut cfg_col_li = target_col_li.clone();
+  let mut default_col_li = Vec::new();
+  for col in &full {
+    if target_col_li.contains(col) || Some(*col) == table.identity_col {
+      continue;
+    }
+    let Some(column) = table.column(*col) else {
+      continue;
+    };
+    if column.attgenerated != GeneratedKind::None {
+      continue;
+    }
+    if let Some(OwnedDatum::Text(expr)) = &column.default_val
+      && !super::run::is_nextval_expr(expr.as_str())
+    {
+      cfg_col_li.push(*col);
+      default_col_li.push((*col, expr.to_string()));
+    }
+  }
+  let pk_col_li = pk_col_li(&table).map_or_else(Vec::new, <[ColId]>::to_vec);
+  let row_id_li = if pk_col_li.is_empty() {
+    reserve_row_id_li(bridge, &table, source_row_li.len()).await?
+  } else {
+    Vec::new()
+  };
+  let mut host = super::host::EmbedDmlHost::new(
+    bridge,
+    super::host::HostCfg {
+      table: table.clone(),
+      store,
+      kind: super::host::HostKind::Insert,
+      target_col_li: target_col_li.clone(),
+      conflict_update_col_li: Vec::new(),
+      row_id_li,
+      defer_autoid: false,
+    },
+  );
+  host.fire_before_stmt(DmlEvent::Insert).await?;
+  let mut default_host = if default_col_li.is_empty() {
+    None
+  } else {
+    bridge.routine_host()
+  };
+  let mut input_row_li = Vec::with_capacity(source_row_li.len());
+  for source_row in source_row_li {
+    let mut supplied = Vec::with_capacity(target_col_li.len());
+    for (&col, value) in target_col_li.iter().zip(source_row) {
+      let value = match table.column(col) {
+        Some(column) => coerce_for_column(column, value)?,
+        None => value,
+      };
+      supplied.push((col, value));
+    }
+    let mut row = Vec::with_capacity(cfg_col_li.len());
+    for col in &cfg_col_li {
+      if let Some((_, value)) = supplied.iter().rev().find(|(id, _)| id == col) {
+        row.push(value.clone());
+        continue;
+      }
+      let Some((_, expr)) = default_col_li.iter().find(|(id, _)| id == col) else {
+        row.push(OwnedDatum::Null);
+        continue;
+      };
+      let value = match default_host.as_mut() {
+        Some(default_host) => {
+          prefetch_default_nextval_li(bridge, expr).await?;
+          let raw = default_host
+            .eval_row_expr(&table, expr.as_str(), None, None)
+            .map_err(pl_diag_err)?;
+          coerce_for_column(
+            table
+              .column(*col)
+              .ok_or_else(|| internal("default column is missing"))?,
+            raw,
+          )?
+        }
+        None => OwnedDatum::Null,
+      };
+      row.push(value);
+    }
+    input_row_li.push(row);
+  }
+  let input = values_exec(input_type_li(&table, &cfg_col_li), input_row_li);
+  let cfg = InsertCfg {
+    col_li: cfg_col_li,
+    table_col_li: full.clone(),
+    pk_col_li,
+    out_ty: Vec::new(),
+    where_pred: None,
+  };
+  let mut exec = InsertExec::new(
+    TableStore::new(table.clone(), handle).map_err(store_error_diag)?,
+    Rc::clone(&bridge.txn),
+    input,
+    cfg,
+  )
+  .map_err(exec_diag)?;
+  if let Some(auto_id) = super::run::deferred_identity(bridge, &table, &full, false)? {
+    exec = exec.with_auto_id(auto_id);
+  }
+  let mut exec_ctx = exec_context(bridge, None);
+  Box::pin(pull_exec(&mut exec, &mut host, &mut exec_ctx)).await?;
+  Ok(exec.inserted_cnt().max(host.affected_cnt()) as u64)
 }
