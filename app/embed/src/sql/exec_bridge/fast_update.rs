@@ -212,7 +212,7 @@ pub(crate) async fn execute_point_update_fast(
   super::analyze::check_one_table_priv(
     ctx.engine,
     ctx.auth,
-    ctx.catalog,
+    ctx.catalog.as_deref(),
     fast.store.meta(),
     PRIV_UPDATE | PRIV_SELECT,
   )?;

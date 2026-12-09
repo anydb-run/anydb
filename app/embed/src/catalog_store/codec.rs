@@ -585,7 +585,9 @@ pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> 
     }
     EXT_TAG_ROUTINE => {
       let src = r.string()?;
-      let owner_role_id = (r.remaining() >= 8).then(|| r.u64().map(RoleId::new)).transpose()?;
+      let owner_role_id = (r.remaining() >= 8)
+        .then(|| r.u64().map(RoleId::new))
+        .transpose()?;
       DecodedExtPayload::Routine { src, owner_role_id }
     }
     EXT_TAG_TABLE_ACL => {

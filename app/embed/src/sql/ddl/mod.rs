@@ -20,7 +20,6 @@ mod parse_table;
 mod parse_util;
 mod partition_spec;
 mod policy_trigger;
-mod preflight;
 mod prelude;
 mod pubsub;
 mod role_sql;
@@ -33,6 +32,5 @@ mod view;
 pub(crate) use self::{
   context::PluginDdl,
   dispatch::try_exec_ddl,
-  preflight::preflight_ddl_li,
   routine::{persist_routine_obj, schema_id_for_name},
 };

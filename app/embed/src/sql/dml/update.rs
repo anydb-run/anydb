@@ -589,7 +589,6 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       Ok::<(), Box<PgDiag>>(())
     }
     .await;
-    txn = bridge.txn.lock().await;
     after_res?;
     capture
       .clear(&mut spill)

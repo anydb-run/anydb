@@ -1,9 +1,13 @@
 //! Live `RoutineHostSpi` implementation over the session transaction.
 
-use core::cell::Cell;
-use std::rc::Rc;
+use core::{
+  cell::{Cell, OnceCell},
+  future::Future,
+  pin::Pin,
+};
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_base::{OwnedDatum, TimeoutBudget};
+use anydb_base::{OwnedDatum, TableId, TimeoutBudget};
 use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::DataRow;
@@ -11,10 +15,10 @@ use anydb_expr::EvalEffect;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::OidMap;
 use anydb_pg_proto::PgResult;
-use anydb_plan::{BindContext, PlanIr, RoleContext, StmtKind};
+use anydb_plan::{BindContext, PlanIr, RoleContext, StmtKind, TableSnapshot};
 use anydb_plpgsql::{Error as PlError, NoticeLevel, Result as PlResult};
 use anydb_sql_dialect::PgDialect;
-use anydb_sql_vm::{Diagnostic, HostOp, Result as VmResult, RoutineHostSpi};
+use anydb_sql_vm::{Diagnostic, Error, HostOp, Result as VmResult, RoutineHostSpi};
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg};
 use anydb_sysview::GucWrite;
 use hio::sync::Mutex;
@@ -24,12 +28,15 @@ use ihash::{HashMap, HashMapExt};
 
 use super::{ColumnDesc, EmbedCursor, EmbedRowEval, RowEvalHost, SqlOutcome};
 use crate::{
-  engine::EngineCtx,
+  engine::{DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx},
   sql::{
+    ddl::{PluginDdl, try_exec_ddl},
+    dml::run_dml,
     exec_bridge::{
-      BridgeCtx, StreamInit, execute_query_plan_rc, prepare_query_stream_rc, store_diag,
+      BridgeCtx, StreamInit, TransitionTableMap, execute_query_plan_rc, prepare_query_stream_rc,
+      store_diag,
     },
-    util::split_sql_stmt_li,
+    util::effective_search_path,
   },
   tier2::GinPending,
 };
@@ -40,12 +47,12 @@ pub(crate) struct HostReq {
   pub(crate) auth: SessionIdentity,
   pub(crate) login_role_name: String,
   pub(crate) bypass_rls: bool,
-  pub(crate) catalog: Rc<crate::engine::EmbedCatalog>,
+  pub(crate) catalog: Rc<EmbedCatalog>,
   pub(crate) txn: Rc<Mutex<SqlTxn>>,
-  pub(crate) gin_pending: Rc<std::cell::RefCell<GinPending>>,
+  pub(crate) gin_pending: Rc<RefCell<GinPending>>,
   pub(crate) guc: HashMap<String, String>,
-  pub(crate) guc_update_li: Rc<std::cell::RefCell<Vec<GucWrite>>>,
-  pub(crate) effect: Rc<std::cell::RefCell<EvalEffect>>,
+  pub(crate) guc_update_li: Rc<RefCell<Vec<GucWrite>>>,
+  pub(crate) effect: Rc<RefCell<EvalEffect>>,
   pub(crate) listening_channel_li: Vec<String>,
   pub(crate) backend_pid: i32,
   pub(crate) tier2_id: u64,
@@ -97,14 +104,15 @@ pub(crate) struct EmbedRoutineHost {
   pub(crate) auth: SessionIdentity,
   pub(crate) login_role_name: String,
   pub(crate) bypass_rls: bool,
-  pub(crate) catalog: Rc<crate::engine::EmbedCatalog>,
+  pub(crate) base_catalog: Rc<EmbedCatalog>,
+  pub(crate) catalog: Rc<EmbedCatalog>,
   pub(crate) bind_ctx: BindContext<PgDialect>,
   pub(crate) role_ctx: RoleContext,
   pub(crate) txn: Rc<Mutex<SqlTxn>>,
-  pub(crate) gin_pending: Rc<std::cell::RefCell<GinPending>>,
+  pub(crate) gin_pending: Rc<RefCell<GinPending>>,
   pub(crate) guc: HashMap<String, String>,
-  pub(crate) guc_update_li: Rc<std::cell::RefCell<Vec<GucWrite>>>,
-  pub(crate) effect: Rc<std::cell::RefCell<EvalEffect>>,
+  pub(crate) guc_update_li: Rc<RefCell<Vec<GucWrite>>>,
+  pub(crate) effect: Rc<RefCell<EvalEffect>>,
   pub(crate) listening_channel_li: Vec<String>,
   pub(crate) backend_pid: i32,
   pub(crate) tier2_id: u64,
@@ -122,9 +130,10 @@ pub(crate) struct EmbedRoutineHost {
   pub(crate) txn_rollback: bool,
   /// Transition tables mounted by the active trigger invocation.
   pub(crate) transition_map: HashMap<String, (TableMeta, Vec<DataRow>)>,
+  pub(crate) transition_table_map: Option<Rc<TransitionTableMap>>,
+  pub(crate) next_transition_id: u64,
   pub(crate) plan_cache: HashMap<String, usize>,
   pub(crate) plan_li: Vec<PlanIr>,
-  pub(crate) sql_call_depth: u8,
   pub(crate) row_eval: EmbedRowEval,
 }
 
@@ -153,6 +162,7 @@ impl EmbedRoutineHost {
       auth: req.auth,
       login_role_name: req.login_role_name,
       bypass_rls: req.bypass_rls,
+      base_catalog: Rc::clone(&req.catalog),
       catalog: req.catalog,
       bind_ctx,
       role_ctx,
@@ -176,9 +186,10 @@ impl EmbedRoutineHost {
       txn_commit: false,
       txn_rollback: false,
       transition_map: HashMap::new(),
+      transition_table_map: None,
+      next_transition_id: u64::MAX - 1,
       plan_cache: HashMap::new(),
       plan_li: Vec::new(),
-      sql_call_depth: 0,
       row_eval,
     }
   }
@@ -199,6 +210,7 @@ impl EmbedRoutineHost {
       gin_pending: Rc::clone(&self.gin_pending),
       gin_pushdown_ok: false,
       catalog: Some(Rc::clone(&self.catalog)),
+      transition_table_map: self.transition_table_map.clone(),
       guc: &self.guc,
       guc_update_li: Rc::clone(&self.guc_update_li),
       budget: self.budget,
@@ -206,7 +218,7 @@ impl EmbedRoutineHost {
       abort: &self.abort,
       backend_pid: self.backend_pid,
       pending_sql_cpu_us: 0,
-      usage_snapshot: core::cell::OnceCell::new(),
+      usage_snapshot: OnceCell::new(),
       effect: Rc::clone(&self.effect),
       stale_schema: Cell::new(false),
       listening_channel_li: self.listening_channel_li.clone(),
@@ -215,8 +227,9 @@ impl EmbedRoutineHost {
   }
 
   /// Refreshes the bound catalog after a DDL statement.
-  pub(crate) fn refresh_catalog(&mut self, catalog: Rc<crate::engine::EmbedCatalog>) {
-    self.catalog = catalog;
+  pub(crate) fn refresh_catalog(&mut self, catalog: Rc<EmbedCatalog>) {
+    self.base_catalog = catalog;
+    self.rebuild_transition_catalog();
     self.plan_cache.clear();
     self.plan_li.clear();
   }
@@ -257,56 +270,60 @@ impl EmbedRoutineHost {
     plan: PlanIr,
     param_li: &[OwnedDatum],
   ) -> PlResult<SqlOutcome> {
-    let ctx = self.bridge();
-    match plan.stmt_kind() {
-      StmtKind::Select => {
-        let output_li = plan.output_li().to_vec();
-        let name_li = plan.name_li().to_vec();
-        let plan_rc = Rc::new(plan);
-        let row_li = execute_query_plan_rc(&ctx, plan_rc, param_li.to_vec(), None)
-          .await
-          .map_err(pl_diag)?;
-        let column_li = column_desc(&output_li, &name_li);
-        let tag = format!("SELECT {}", row_li.len());
-        Ok(SqlOutcome {
-          tag,
-          column_li,
-          row_li,
-        })
+    type ExecBoundFut<'a> = Pin<Box<dyn Future<Output = PlResult<SqlOutcome>> + 'a>>;
+    let fut: ExecBoundFut<'_> = Box::pin(async move {
+      let ctx = self.bridge();
+      match plan.stmt_kind() {
+        StmtKind::Select => {
+          let output_li = plan.output_li().to_vec();
+          let name_li = plan.name_li().to_vec();
+          let plan_rc = Rc::new(plan);
+          let row_li = execute_query_plan_rc(&ctx, plan_rc, param_li.to_vec(), None)
+            .await
+            .map_err(pl_diag)?;
+          let column_li = column_desc(&output_li, &name_li);
+          let tag = format!("SELECT {}", row_li.len());
+          Ok(SqlOutcome {
+            tag,
+            column_li,
+            row_li,
+          })
+        }
+        StmtKind::Insert | StmtKind::Update | StmtKind::Delete | StmtKind::Merge => {
+          let root = plan.root();
+          let raw = String::new();
+          let out = run_dml(&ctx, &plan, root, param_li, false, &raw)
+            .await
+            .map_err(pl_diag)?;
+          let column_li = column_desc(plan.output_li(), plan.name_li());
+          let tag = match plan.stmt_kind() {
+            StmtKind::Insert => format!("INSERT 0 {}", out.affected_cnt),
+            StmtKind::Update => format!("UPDATE {}", out.affected_cnt),
+            StmtKind::Delete => format!("DELETE {}", out.affected_cnt),
+            StmtKind::Merge => format!("MERGE {}", out.affected_cnt),
+            _ => out.tag,
+          };
+          Ok(SqlOutcome {
+            tag,
+            column_li,
+            row_li: out.row_li,
+          })
+        }
+        StmtKind::Ddl => Err(PlError::raise(
+          "0A000",
+          "DDL plan reached the routine execution path",
+        )),
+        StmtKind::Explain => Err(PlError::raise(
+          "0A000",
+          "EXPLAIN is not supported inside a routine",
+        )),
+        StmtKind::Copy => Err(PlError::raise(
+          "0A000",
+          "COPY is not supported inside a routine",
+        )),
       }
-      StmtKind::Insert | StmtKind::Update | StmtKind::Delete | StmtKind::Merge => {
-        let root = plan.root();
-        let raw = String::new();
-        let out = crate::sql::dml::run_dml(&ctx, &plan, root, param_li, false, &raw)
-          .await
-          .map_err(pl_diag)?;
-        let column_li = column_desc(&plan.output_li().to_vec(), &plan.name_li().to_vec());
-        let tag = match plan.stmt_kind() {
-          StmtKind::Insert => format!("INSERT 0 {}", out.affected_cnt),
-          StmtKind::Update => format!("UPDATE {}", out.affected_cnt),
-          StmtKind::Delete => format!("DELETE {}", out.affected_cnt),
-          StmtKind::Merge => format!("MERGE {}", out.affected_cnt),
-          _ => out.tag,
-        };
-        Ok(SqlOutcome {
-          tag,
-          column_li,
-          row_li: out.row_li,
-        })
-      }
-      StmtKind::Ddl => Err(PlError::raise(
-        "0A000",
-        "DDL plan reached the routine execution path",
-      )),
-      StmtKind::Explain => Err(PlError::raise(
-        "0A000",
-        "EXPLAIN is not supported inside a routine",
-      )),
-      StmtKind::Copy => Err(PlError::raise(
-        "0A000",
-        "COPY is not supported inside a routine",
-      )),
-    }
+    });
+    fut.await
   }
 
   /// Executes one SQL statement, including utility commands.
@@ -325,13 +342,13 @@ impl EmbedRoutineHost {
   /// Executes one DDL/utility statement through the shared DDL dispatcher.
   async fn execute_ddl(&mut self, sql: &str) -> PlResult<SqlOutcome> {
     let ctx = self.bridge();
-    let plugin = crate::sql::ddl::PluginDdl {
+    let plugin = PluginDdl {
       engine: self.engine.as_ref(),
       auth: &self.auth,
       txn: None,
       budget: self.budget,
     };
-    let tag = crate::sql::ddl::try_exec_ddl(
+    let tag = try_exec_ddl(
       plugin,
       Some(Rc::clone(&self.txn)),
       self.catalog.as_ref(),
@@ -351,7 +368,7 @@ impl EmbedRoutineHost {
   }
 
   /// Rebuilds the binder catalog from the live directory.
-  async fn reload_catalog(&self) -> PgResult<Rc<crate::engine::EmbedCatalog>> {
+  async fn reload_catalog(&self) -> PgResult<Rc<EmbedCatalog>> {
     let db = self
       .engine
       .catalog
@@ -437,7 +454,7 @@ impl EmbedRoutineHost {
         col_name_li: Rc::clone(&col_name_li),
         col_ty_li,
         col_tymod_li,
-        started: std::time::Instant::now(),
+        started: Instant::now(),
       },
     )
     .await
@@ -473,33 +490,50 @@ impl EmbedRoutineHost {
     row_li: Vec<DataRow>,
   ) {
     let lower = alias.to_ascii_lowercase();
+    let table_id = if let Some((existing, _)) = self.transition_map.get(&lower) {
+      existing.table_id
+    } else {
+      let id = TableId::new(self.next_transition_id);
+      self.next_transition_id = self.next_transition_id.saturating_sub(1);
+      id
+    };
     let mut meta = base_meta.clone();
     meta.name = LocalHipStr::from(lower.as_str());
+    meta.schema_id = DEFAULT_SCHEMA_ID;
+    meta.table_id = table_id;
     self.transition_map.insert(lower, (meta, row_li));
+    self.rebuild_transition_catalog();
     self.plan_cache.clear();
+    self.plan_li.clear();
   }
 
   /// Removes one transition alias.
   pub(crate) fn unmount_transition_table(&mut self, alias: &str) {
     self.transition_map.remove(&alias.to_ascii_lowercase());
+    self.rebuild_transition_catalog();
     self.plan_cache.clear();
+    self.plan_li.clear();
   }
 
-  /// Executes a nested `LANGUAGE sql` body with a recursion guard.
-  pub(crate) fn run_nested_sql_routine(
-    &mut self,
-    _body: &str,
-    _arg_li: &[OwnedDatum],
-  ) -> PlResult<Vec<DataRow>> {
-    Err(PlError::raise(
-      "0A000",
-      "LANGUAGE sql body requires the expression evaluator",
-    ))
-  }
-
-  /// Runs every statement of a SQL body synchronously against the SPI cache.
-  pub(crate) fn split_body(body: &str) -> Vec<&str> {
-    split_sql_stmt_li(body)
+  fn rebuild_transition_catalog(&mut self) {
+    if self.transition_map.is_empty() {
+      self.catalog = Rc::clone(&self.base_catalog);
+      self.transition_table_map = None;
+      return;
+    }
+    let mut next_catalog = (*self.base_catalog).clone();
+    let mut table_map = HashMap::default();
+    for (meta, row_li) in self.transition_map.values() {
+      next_catalog
+        .table_li
+        .retain(|snap| snap.meta.table_id != meta.table_id);
+      next_catalog
+        .table_li
+        .push(TableSnapshot::from_meta(meta.clone()));
+      table_map.insert(meta.table_id, (meta.clone(), row_li.clone()));
+    }
+    self.catalog = Rc::new(next_catalog);
+    self.transition_table_map = Some(Rc::new(table_map));
   }
 
   /// Replaces the live transaction with a fresh one after `COMMIT`/`ROLLBACK`.
@@ -507,7 +541,7 @@ impl EmbedRoutineHost {
     let fresh = self
       .begin_txn()
       .await
-      .map_err(|err| PlError::raise("XX000", err.to_string()))?;
+      .map_err(|err| PlError::raise("XX000", err.message.clone()))?;
     let mut guard = self.txn.lock().await;
     *guard = fresh;
     Ok(())
@@ -641,7 +675,7 @@ impl RoutineHostSpi for EmbedRoutineHost {
 }
 
 fn bind_context(auth: &SessionIdentity, guc: &HashMap<String, String>) -> BindContext<PgDialect> {
-  let search_li = crate::sql::util::effective_search_path(Some(guc));
+  let search_li = effective_search_path(Some(guc));
   let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
   let tz = guc.get("timezone").map_or("UTC", String::as_str);
   BindContext::new(
@@ -675,11 +709,11 @@ fn pl_diag(diag: Box<anydb_pg_err::PgDiag>) -> PlError {
 
 fn vm_error(error: PlError) -> anydb_sql_vm::Error {
   match error {
-    PlError::SequenceRefill => anydb_sql_vm::Error::Raised(Box::new(Diagnostic::new(
+    PlError::SequenceRefill => Error::Raised(Box::new(Diagnostic::new(
       "25P04",
       LocalHipStr::from("sequence refill required"),
     ))),
-    other => anydb_sql_vm::Error::Raised(Box::new(other.to_diag())),
+    other => Error::Raised(Box::new(other.to_diag())),
   }
 }
 

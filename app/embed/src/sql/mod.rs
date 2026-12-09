@@ -15,11 +15,12 @@ use crate::{
   cluster::{SessionActivity, SessionCancel, embedded_pid},
   config::DEFAULT_USAGE_FLUSH_MS,
 };
-mod ddl;
+pub(crate) mod ddl;
 pub(crate) mod dml;
 pub(crate) mod exec_bridge;
 mod portal_stream;
 mod repl_pub;
+pub(crate) use tier2::SessionStmtTriggerReq;
 pub(crate) mod util;
 
 use core::{
@@ -67,10 +68,7 @@ use anydb_plan::{
   BindContext, CatalogView, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta,
   RoleContext, StmtKind, opt::prune_columns, resolve_role_member,
 };
-use anydb_plpgsql::{
-  ExprAst as PlExprAst, FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece,
-  Stmt as PlStmt, parse_do,
-};
+use anydb_plpgsql::{ExprAst as PlExprAst, Stmt as PlStmt};
 use anydb_plugin_spi::PluginScope;
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOutcome};
 use anydb_sysview::{GucWrite, ReplicationSlotMeta};

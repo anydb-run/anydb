@@ -11,7 +11,7 @@ use hio_sync::AbortSource;
 
 use crate::{
   engine::EngineCtx,
-  sql::{EmbedSqlSession, QueryOutcome},
+  sql::{EmbedSqlSession, QueryOutcome, SessionStmtTriggerReq},
 };
 
 /// Builds one owned query outcome from a borrowed executor output.
@@ -129,6 +129,34 @@ impl SessionHandle {
     pred_li: &[(&str, bool)],
   ) -> Option<CoreResult<bool, String>> {
     self.session.rls_visible(table, cmd, pred_li)
+  }
+
+  /// Fires statement triggers of `event` and `timing` against this session.
+  ///
+  /// # Errors
+  ///
+  /// Returns the trigger-engine or routine failure.
+  pub async fn fire_statement(
+    &mut self,
+    table_id: u64,
+    meta: &anydb_catalog::TableMeta,
+    event: anydb_trigger::Event,
+    timing: anydb_trigger::Timing,
+  ) -> CoreResult<u64, String> {
+    let budget = self.session.budget_at(Instant::now());
+    let abort = AbortSource::new();
+    let token = abort.token();
+    self
+      .session
+      .fire_statement(SessionStmtTriggerReq {
+        table_id,
+        meta,
+        event,
+        timing,
+        budget,
+        abort: &token,
+      })
+      .await
   }
 
   /// Executes one statement and owns its result.

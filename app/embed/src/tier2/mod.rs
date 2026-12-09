@@ -64,8 +64,9 @@ use anydb_trigger::{
   Timing, TransitionCapture, TransitionName, TransitionSpill, TransitionTable, TriggerHost,
   TriggerMeta, TriggerRunner, TriggerSet,
 };
+pub(crate) use function::InvokePlReq;
 use hio::fs as hio_fs;
-use hio_sync::{AbortSource, AbortToken, Notify};
+use hio_sync::{AbortToken, Notify};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 use itoa::Buffer as ItoaBuffer;

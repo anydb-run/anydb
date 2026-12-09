@@ -1,7 +1,6 @@
 //! Shared SQL helper utilities reused across embedded execution, DDL, DML, and Tier-2 modules.
 
 use anydb_base::now_ms;
-use anydb_parser::parse;
 use anydb_pg_err::SQLSTATE_INVALID_PARAMETER_VALUE;
 use anydb_pg_proto::{PgResult, pg_error};
 use ihash::HashMap;
@@ -275,33 +274,6 @@ fn skip_double_quoted(byte_li: &[u8], mut idx: usize) -> usize {
     idx += 1;
   }
   byte_li.len()
-}
-
-/// Splits a multi-statement SQL string into trimmed non-empty statements.
-pub(crate) fn split_sql_stmt_li(sql: &str) -> Vec<&str> {
-  if let Ok(parsed) = parse(sql)
-    && !parsed.stmt_li.is_empty()
-  {
-    let mut out: Vec<&str> = parsed
-      .stmt_li
-      .iter()
-      .map(|id| parsed.stmt(*id).span().slice(sql).trim())
-      .filter(|text| !text.is_empty())
-      .collect();
-    if out.is_empty() {
-      out.push("");
-    }
-    return out;
-  }
-  let mut out: Vec<&str> = split_top_level(sql, ';')
-    .into_iter()
-    .map(str::trim)
-    .filter(|text| !text.is_empty())
-    .collect();
-  if out.is_empty() {
-    out.push("");
-  }
-  out
 }
 
 /// Current wall-clock timestamp in milliseconds since the Unix epoch.

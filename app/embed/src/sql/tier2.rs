@@ -1,11 +1,23 @@
 //! PL/pgSQL routines, `DO` blocks and Tier-2 statements.
 
-use core::mem::replace;
-
 use anydb_base::EngineKind;
+use anydb_plpgsql::CallCfg;
 
 use super::{param::datum_from_text, prelude::*, tier2_lit::*, *};
-use crate::pl_host::{EmbedRoutineHost, HostReq};
+use crate::{
+  pl_host::{EmbedRoutineHost, HostReq},
+  tier2::{HioSpill, InvokePlReq, StmtTriggerReq},
+};
+
+/// Inputs to fire a statement trigger phase from an embedded session.
+pub(crate) struct SessionStmtTriggerReq<'a> {
+  pub(crate) table_id: u64,
+  pub(crate) meta: &'a TableMeta,
+  pub(crate) event: anydb_trigger::Event,
+  pub(crate) timing: anydb_trigger::Timing,
+  pub(crate) budget: TimeoutBudget,
+  pub(crate) abort: &'a AbortToken,
+}
 
 impl EmbedSqlSession {
   /// Runs Tier-2 PL/pgSQL, `LISTEN`/`NOTIFY` and function/procedure registration.
@@ -253,32 +265,9 @@ impl EmbedSqlSession {
       }
       _ => (self.auth.clone(), self.bypass_rls),
     };
-    let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
-    let mut host = EmbedRoutineHost::new(HostReq {
-      engine: Rc::clone(&self.engine),
-      auth: routine_auth.clone(),
-      login_role_name: self.login_auth.role_name.to_string(),
-      bypass_rls: routine_bypass,
-      catalog,
-      txn: Rc::clone(&txn_rc),
-      gin_pending: Rc::clone(&self.gin_pending),
-      guc: self.guc.clone(),
-      guc_update_li: Rc::new(RefCell::new(Vec::new())),
-      effect: Rc::new(RefCell::new(EvalEffect::default())),
-      listening_channel_li: self.engine.tier2.listening_channel_li(
-        self.tier2_id,
-        self.auth.tenant_id,
-        self.auth.db_id,
-      ),
-      backend_pid: self.backend_pid(),
-      tier2_id: self.tier2_id,
-      stmt_now_micro: self.stmt_now_micro,
-      budget,
-      abort: abort.clone(),
-      lock_timeout_ms: self.effective_timeout().lock_ms,
-      txn_start_ts: 0,
-      overlay_empty: false,
-    });
+    let mut host = self
+      .build_routine_host(txn_rc, routine_auth, routine_bypass, budget, abort)
+      .await?;
     let cfg = CallCfg::top_level_call(explicit);
     let eval_guard = SequenceEvalGuard::new(Rc::clone(&self.engine.sequence));
     let scalar = loop {
@@ -286,14 +275,14 @@ impl EmbedSqlSession {
         Some(name) => self
           .engine
           .tier2
-          .invoke_function_with_host(
-            self.auth.tenant_id,
-            self.auth.db_id,
+          .invoke_function_with_host(InvokePlReq {
+            tenant_id: self.auth.tenant_id,
+            db_id: self.auth.db_id,
             name,
-            &arg_li,
-            &mut host,
+            arg_li: &arg_li,
+            host: &mut host,
             cfg,
-          )
+          })
           .await
           .unwrap_or_else(|| {
             Err(Tier2Error::message(format!(
@@ -451,24 +440,126 @@ impl EmbedSqlSession {
     out
   }
 
+  /// Builds a live routine host over `txn_rc`.
+  async fn build_routine_host(
+    &mut self,
+    txn_rc: Rc<Mutex<SqlTxn>>,
+    auth: SessionIdentity,
+    bypass_rls: bool,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<EmbedRoutineHost> {
+    let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+    Ok(EmbedRoutineHost::new(HostReq {
+      engine: Rc::clone(&self.engine),
+      auth,
+      login_role_name: self.login_auth.role_name.to_string(),
+      bypass_rls,
+      catalog,
+      txn: txn_rc,
+      gin_pending: Rc::clone(&self.gin_pending),
+      guc: self.guc.clone(),
+      guc_update_li: Rc::new(RefCell::new(Vec::new())),
+      effect: Rc::new(RefCell::new(EvalEffect::default())),
+      listening_channel_li: self.engine.tier2.listening_channel_li(
+        self.tier2_id,
+        self.auth.tenant_id,
+        self.auth.db_id,
+      ),
+      backend_pid: self.backend_pid(),
+      tier2_id: self.tier2_id,
+      stmt_now_micro: self.stmt_now_micro,
+      budget,
+      abort: abort.clone(),
+      lock_timeout_ms: self.effective_timeout().lock_ms,
+      txn_start_ts: 0,
+      overlay_empty: false,
+    }))
+  }
+
+  /// Fires statement triggers of `event` and `timing` against a live session transaction.
+  pub(crate) async fn fire_statement(
+    &mut self,
+    req: SessionStmtTriggerReq<'_>,
+  ) -> Result<u64, String> {
+    let SessionStmtTriggerReq {
+      table_id,
+      meta,
+      event,
+      timing,
+      budget,
+      abort,
+    } = req;
+    let explicit = self.txn_state == TransactionStatus::InTransaction;
+    if self.txn.is_none() {
+      let txn = self
+        .begin_txn_with(budget, self.default_isolation_level())
+        .await
+        .map_err(|err| err.message)?;
+      self.txn = Some(Rc::new(Mutex::new(txn)));
+    }
+    let Some(txn_rc) = self.txn.clone() else {
+      return Err(String::from("transaction was not started"));
+    };
+    let mut host = self
+      .build_routine_host(txn_rc, self.auth.clone(), self.bypass_rls, budget, abort)
+      .await
+      .map_err(|err| err.message)?;
+    let mut spill = HioSpill::default();
+    let res = self
+      .engine
+      .tier2
+      .fire_statement_with_host(StmtTriggerReq {
+        table_id,
+        meta,
+        event,
+        timing,
+        host: &mut host,
+        capture: None,
+        spill: &mut spill,
+        engine: &self.engine,
+        budget,
+        abort,
+      })
+      .await;
+    if !explicit && let Some(rc) = self.txn.take() {
+      if res.is_ok() {
+        self
+          .commit_txn(rc, budget)
+          .await
+          .map_err(|err| err.message)?;
+      } else {
+        let _ = rc.lock().await.rollback().await;
+        self.gin_discard();
+      }
+      self.txn_start = None;
+      self.txn_state = TransactionStatus::Idle;
+    }
+    res
+  }
+
   /// Resolves the effective identity and bypass flag of a `SECURITY DEFINER`
-  /// routine from the owner of the schema that stores it.
+  /// routine from its recorded creator or the schema owner.
   async fn definer_identity(
     &self,
     name: &str,
     budget: TimeoutBudget,
   ) -> PgResult<(SessionIdentity, bool)> {
-    let schema_name = self
+    let owner = self
       .engine
       .tier2
-      .function_schema_name(self.auth.tenant_id, self.auth.db_id, name)
-      .unwrap_or_else(|| String::from("public"));
-    let owner = {
-      let dir = self.engine.dir.borrow();
-      dir
-        .schema(self.auth.tenant_id, self.auth.db_id, &schema_name)
-        .map(|schema| schema.owner_role_id)
-    };
+      .routine_owner_of(self.auth.tenant_id, self.auth.db_id, name)
+      .or_else(|| {
+        let schema_name = self
+          .engine
+          .tier2
+          .function_schema_name(self.auth.tenant_id, self.auth.db_id, name)
+          .unwrap_or_else(|| String::from("public"));
+        let dir = self.engine.dir.borrow();
+        dir
+          .schema(self.auth.tenant_id, self.auth.db_id, &schema_name)
+          .map(|schema| schema.owner_role_id)
+      });
     let Some(owner) = owner else {
       return Ok((self.auth.clone(), self.bypass_rls));
     };
@@ -636,81 +727,4 @@ impl EmbedSqlSession {
       });
     Ok(matches!(cell, Some(b"t" | b"true" | b"TRUE" | b"1")))
   }
-}
-/// One `DO` block executed through the session statement dispatcher.
-pub(super) struct DoPlan {
-  body_src: String,
-  stmt_li: Vec<PlStmt>,
-}
-
-/// Parses a `DO` block that the session dispatcher can run directly.
-///
-/// Only declaration-free blocks built from `IF` and plain SQL statements are
-/// eligible, and at least one SQL statement must be a utility command. Every
-/// other block goes through the synchronous PL/pgSQL host unchanged.
-pub(super) fn do_session_plan(text: &str) -> Option<DoPlan> {
-  let func = parse_do(text).ok()?;
-  if func.kind != PlFunctionKind::Do
-    || !func.body.decl_li.is_empty()
-    || !func.body.handler_li.is_empty()
-    || !do_stmt_supported(&func.body.stmt_li)
-    || !do_stmt_has_ddl(&func.body.stmt_li)
-  {
-    return None;
-  }
-  Some(DoPlan {
-    body_src: func.body_src,
-    stmt_li: func.body.stmt_li,
-  })
-}
-
-/// Whether every statement is an `IF` or a plain SQL statement without `INTO`.
-pub(super) fn do_stmt_supported(stmt_li: &[PlStmt]) -> bool {
-  stmt_li.iter().all(|stmt| match stmt {
-    PlStmt::Null => true,
-    PlStmt::Sql(sql) => sql.into.is_none(),
-    PlStmt::If { branch_li, else_li } => {
-      branch_li.iter().all(|(_, body)| do_stmt_supported(body)) && do_stmt_supported(else_li)
-    }
-    _ => false,
-  })
-}
-
-/// Whether any reachable statement is a utility command.
-pub(super) fn do_stmt_has_ddl(stmt_li: &[PlStmt]) -> bool {
-  stmt_li.iter().any(|stmt| match stmt {
-    PlStmt::Sql(sql) => do_sql_is_utility(&do_sql_text(sql)),
-    PlStmt::If { branch_li, else_li } => {
-      branch_li.iter().any(|(_, body)| do_stmt_has_ddl(body)) || do_stmt_has_ddl(else_li)
-    }
-    _ => false,
-  })
-}
-
-/// Renders one PL/pgSQL SQL statement with its original token spelling.
-pub(super) fn do_sql_text(sql: &PlSqlAst) -> String {
-  let mut out = String::new();
-  for piece in &sql.piece_li {
-    let raw = match piece {
-      PlSqlPiece::Raw(raw) => raw.as_str(),
-      PlSqlPiece::Var { text, .. } => text.as_str(),
-    };
-    if raw.is_empty() {
-      continue;
-    }
-    if !out.is_empty() {
-      out.push(' ');
-    }
-    out.push_str(raw);
-  }
-  out
-}
-
-/// Whether SQL text starts a utility command.
-pub(super) fn do_sql_is_utility(text: &str) -> bool {
-  [
-    "CREATE", "ALTER", "DROP", "GRANT", "REVOKE", "REASSIGN", "TRUNCATE",
-  ]
-  .iter()
-  .any(|kw| util::has_kw_prefix(text, &[*kw]))
 }

@@ -250,6 +250,7 @@ impl EmbedSqlSession {
             gin_pending: Rc::clone(&self.gin_pending),
             gin_pushdown_ok: false,
             catalog: Some(Rc::clone(&catalog)),
+            transition_table_map: None,
             guc: &self.guc,
             guc_update_li: Rc::clone(&ddl_guc_update_li),
             budget,

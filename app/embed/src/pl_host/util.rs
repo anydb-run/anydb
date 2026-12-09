@@ -1,7 +1,6 @@
 //! Shared result and diagnostic helpers for the live PL/pgSQL host.
 
 use anydb_base::OwnedDatum;
-use anydb_plpgsql::NoticeLevel;
 
 /// One column returned by an embedded SQL statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,9 +100,4 @@ pub(crate) fn static_sqlstate(code: &str) -> &'static str {
     "XXA01" => "XXA01",
     _ => "XX000",
   }
-}
-
-/// Maps one notice SQLSTATE into its client-visible severity.
-pub(crate) fn notice_level(code: &str) -> NoticeLevel {
-  anydb_plpgsql::notice_level(code)
 }

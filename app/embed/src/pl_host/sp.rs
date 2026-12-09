@@ -1,8 +1,10 @@
 //! Transaction and savepoint control for the live routine host.
 
+use std::fmt;
+
 use anydb_plpgsql::{Error as PlError, Result as PlResult};
 
-use super::{EmbedRoutineHost, SpMark};
+use super::host::{EmbedRoutineHost, SpMark};
 
 impl EmbedRoutineHost {
   /// Opens a real transaction savepoint plus its staging counterparts.
@@ -78,6 +80,6 @@ impl EmbedRoutineHost {
   }
 }
 
-fn store_pl(err: impl std::fmt::Display) -> PlError {
+fn store_pl(err: impl fmt::Display) -> PlError {
   PlError::raise("XX000", err.to_string())
 }

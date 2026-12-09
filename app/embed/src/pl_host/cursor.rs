@@ -1,10 +1,10 @@
 //! Forward-only cursors over live executor streams.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::OwnedDatum;
 use anydb_exec::DataRow;
-use anydb_sql_vm::{Diagnostic, Result as VmResult, RoutineCursorSpi};
+use anydb_sql_vm::{Diagnostic, Error, Result as VmResult, RoutineCursorSpi};
 use hipstr::LocalHipStr;
 
 use super::SqlOutcome;
@@ -52,7 +52,7 @@ impl EmbedCursor {
   }
 
   /// Builds a cursor over one incremental portal stream.
-  pub(crate) fn stream(stream: PortalStream, col_name_li: std::rc::Rc<Vec<String>>) -> Self {
+  pub(crate) fn stream(stream: PortalStream, col_name_li: Rc<Vec<String>>) -> Self {
     let col_li = col_name_li
       .iter()
       .map(|name| LocalHipStr::from(name.clone()))
@@ -106,7 +106,7 @@ impl RoutineCursorSpi for EmbedCursor {
           Ok(None) => *done = true,
           Err(err) => {
             let diag = err.to_diag();
-            return Err(anydb_sql_vm::Error::Raised(Box::new(Diagnostic::new(
+            return Err(Error::Raised(Box::new(Diagnostic::new(
               diag.sqlstate,
               diag.message,
             ))));

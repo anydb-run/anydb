@@ -1,6 +1,6 @@
 //! Trigger host adapter and row bridge helpers.
 
-use super::*;
+use super::{function::resolve_pl_func, *};
 
 /// Extracts the host failure from one trigger-runner failure.
 pub(crate) fn trigger_host_error(err: TriggerError<Tier2Error>) -> Tier2Error {
@@ -35,18 +35,30 @@ impl TriggerHostImpl<'_> {
     old: Option<&RowImage>,
     new: Option<&RowImage>,
   ) -> Result<Option<RowImage>, Tier2Error> {
-    let func_name = trigger.function.as_str().to_ascii_lowercase();
     let func = {
       let func_li = self.func_li.borrow();
-      func_li
-        .get(&(self.meta.tenant_id, self.meta.db_id, func_name))
-        .cloned()
-        .ok_or_else(|| {
-          Tier2Error::message(format!(
-            "trigger function \"{}\" does not exist",
-            trigger.function
-          ))
-        })?
+      resolve_pl_func(
+        &func_li,
+        self.meta.tenant_id,
+        self.meta.db_id,
+        trigger.function.as_str(),
+        Some(&[]),
+      )
+      .or_else(|| {
+        resolve_pl_func(
+          &func_li,
+          self.meta.tenant_id,
+          self.meta.db_id,
+          trigger.function.as_str(),
+          None,
+        )
+      })
+      .ok_or_else(|| {
+        Tier2Error::message(format!(
+          "trigger function \"{}\" does not exist",
+          trigger.function
+        ))
+      })?
     };
     let cfg = CallCfg {
       top_level: false,
@@ -131,18 +143,30 @@ impl TriggerHost for TriggerHostImpl<'_> {
     _event: Event,
     transition: Option<&TransitionTable<'_, S>>,
   ) -> Result<(), Self::Error> {
-    let func_name = trigger.function.as_str().to_ascii_lowercase();
     let func = {
       let func_li = self.func_li.borrow();
-      func_li
-        .get(&(self.meta.tenant_id, self.meta.db_id, func_name))
-        .cloned()
-        .ok_or_else(|| {
-          Tier2Error::message(format!(
-            "trigger function \"{}\" does not exist",
-            trigger.function
-          ))
-        })?
+      resolve_pl_func(
+        &func_li,
+        self.meta.tenant_id,
+        self.meta.db_id,
+        trigger.function.as_str(),
+        Some(&[]),
+      )
+      .or_else(|| {
+        resolve_pl_func(
+          &func_li,
+          self.meta.tenant_id,
+          self.meta.db_id,
+          trigger.function.as_str(),
+          None,
+        )
+      })
+      .ok_or_else(|| {
+        Tier2Error::message(format!(
+          "trigger function \"{}\" does not exist",
+          trigger.function
+        ))
+      })?
     };
     let cfg = CallCfg {
       top_level: false,

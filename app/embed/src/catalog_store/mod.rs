@@ -6,7 +6,7 @@ mod tier2_codec;
 mod txn;
 mod wire;
 
-use anydb_base::{DatabaseId, SchemaId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, RoleId, SchemaId, TenantId, TimeoutBudget};
 use anydb_catalog::{Catalog, DatabaseMeta, EnumTypeMeta, MetaKind, MetaObject};
 use anydb_kv::KvBackend;
 use anydb_pg_binder::rls::RlsPolicy;
@@ -67,6 +67,9 @@ pub(crate) struct LoadedPolicy {
 /// Loading is lazy and database-scoped: a core never enumerates the cluster to
 /// build this value, so one cold database cannot touch the caches of a peer
 /// tenant or database.
+/// Stored routine descriptor `(schema_id, object_id, source, owner_role_id)`.
+pub(crate) type LoadedRoutine = (SchemaId, u64, String, Option<RoleId>);
+
 pub(crate) struct LoadedDb {
   /// Database descriptor of the loaded scope.
   pub db: DatabaseMeta,
@@ -85,7 +88,7 @@ pub(crate) struct LoadedDb {
   /// Persisted HNSW index definitions.
   pub hnsw_li: Vec<HnswEntrySnapshot>,
   /// Stored routine sources scoped to their owning schema.
-  pub routine_li: Vec<(SchemaId, u64, String, Option<RoleId>)>,
+  pub routine_li: Vec<LoadedRoutine>,
   pub extension_li: Vec<(SchemaId, u64, PersistedExtension)>,
   pub c_func_li: Vec<(SchemaId, u64, PersistedCFunc)>,
   pub acl: LoadedAclState,

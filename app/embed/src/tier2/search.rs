@@ -209,10 +209,13 @@ impl Tier2State {
     self.evict_table_li(&table_set);
     self.evict_db_scope(tenant_id, db_id);
 
-    for (schema_id, object_id, src) in &state.routine_li {
+    for (schema_id, object_id, src, owner_role_id) in &state.routine_li {
       let schema_name = (hooks.resolve_schema)(*schema_id);
       if let Ok(sig_text) = self.register_source_sig_in(tenant_id, db_id, src, &schema_name, true) {
         self.record_routine_meta(tenant_id, db_id, &sig_text, *schema_id, *object_id);
+        if let Some(owner) = owner_role_id {
+          self.record_routine_owner(tenant_id, db_id, &sig_text, *owner);
+        }
       }
     }
 
@@ -313,6 +316,10 @@ impl Tier2State {
       .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
     self
       .routine_meta_map
+      .borrow_mut()
+      .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
+    self
+      .routine_owner_map
       .borrow_mut()
       .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
     self

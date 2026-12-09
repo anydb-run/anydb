@@ -436,12 +436,3 @@ pub(crate) fn col_pos_map(table: &TableMeta) -> Vec<(ColId, usize)> {
     .map(|(ord, col)| (col.col_id, ord))
     .collect()
 }
-
-/// Whether two dense value rows compare equal column by column.
-pub(super) fn value_row_eq(left: &[OwnedDatum], right: &[OwnedDatum]) -> bool {
-  left.len() == right.len()
-    && left
-      .iter()
-      .zip(right)
-      .all(|(l, r)| cmp_datum(l, r) == Ordering::Equal)
-}

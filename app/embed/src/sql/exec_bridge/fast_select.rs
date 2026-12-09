@@ -267,7 +267,7 @@ pub(crate) async fn execute_point_select_fast(
   super::analyze::check_one_table_priv(
     ctx.engine,
     ctx.auth,
-    ctx.catalog,
+    ctx.catalog.as_deref(),
     fast.store.meta(),
     PRIV_SELECT,
   )?;

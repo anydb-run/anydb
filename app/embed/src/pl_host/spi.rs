@@ -7,16 +7,27 @@
 
 use std::rc::Rc;
 
-use anydb_base::{OwnedDatum, SqlType, TableId, TimeoutBudget};
-use anydb_catalog::{ColumnMeta, TableMeta};
+use anydb_base::{OwnedDatum, SqlType, TableId};
+use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{DataRow, EvalEnv, SlotValue, dialect_policy, eval_expr_env, predicate_holds_env};
 use anydb_pg_binder::bind_sql;
-use anydb_pg_err::OidMap;
-use anydb_plan::{AggFunc, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext};
+use anydb_plan::{
+  AggFunc, BindContext, CatalogView, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
+};
 use anydb_plugin_spi::{PluginSqlResult, PluginSqlRow, Result as PluginResult, plugin_err};
 use anydb_sql_dialect::PgDialect;
+use anydb_store::TableStore;
+use anydb_sysview::PgSysViewProvider;
 use ihash::HashMap;
+
+use crate::{
+  engine::EmbedCatalog,
+  sql::{
+    exec_bridge::{handle_col, internal, store_diag},
+    util::effective_search_path,
+  },
+};
 
 /// One result of a synchronous `SPI_execute` call.
 pub(crate) type SpiOutcome = PluginSqlResult;
@@ -30,9 +41,8 @@ struct CachedTable {
 /// Session-scoped cache backing synchronous `SPI_execute`.
 pub(crate) struct SpiCache {
   auth: SessionIdentity,
-  catalog: Rc<crate::engine::EmbedCatalog>,
+  catalog: Rc<EmbedCatalog>,
   guc: HashMap<String, String>,
-  budget: TimeoutBudget,
   now_micro: i64,
   table_map: HashMap<TableId, CachedTable>,
   missing: Vec<TableId>,
@@ -42,16 +52,14 @@ impl SpiCache {
   /// Builds one cache bound to the session identity and catalog.
   pub(crate) fn new(
     auth: SessionIdentity,
-    catalog: Rc<crate::engine::EmbedCatalog>,
+    catalog: Rc<EmbedCatalog>,
     guc: HashMap<String, String>,
-    budget: TimeoutBudget,
     now_micro: i64,
   ) -> Self {
     Self {
       auth,
       catalog,
       guc,
-      budget,
       now_micro,
       table_map: HashMap::default(),
       missing: Vec::new(),
@@ -61,6 +69,16 @@ impl SpiCache {
   /// Relations whose rows the next async replay must load.
   pub(crate) fn missing_table_li(&self) -> Vec<TableId> {
     self.missing.clone()
+  }
+
+  /// Whether `table_id` is already cached.
+  pub(crate) fn has_table(&self, table_id: TableId) -> bool {
+    self.table_map.contains_key(&table_id)
+  }
+
+  /// Catalog snapshot shared by this cache.
+  pub(crate) fn catalog(&self) -> Rc<EmbedCatalog> {
+    Rc::clone(&self.catalog)
   }
 
   /// Whether any call recorded a relation that still needs loading.
@@ -73,32 +91,21 @@ impl SpiCache {
     self.missing.clear();
   }
 
-  /// Loads one referenced relation from the live transaction.
-  pub(crate) async fn load_table(
-    &mut self,
+  /// Fetches one relation from the live transaction without holding any cache borrow.
+  pub(crate) async fn fetch_table(
+    catalog: &EmbedCatalog,
     txn: &mut anydb_store::SqlTxn,
     table_id: TableId,
-  ) -> anydb_pg_proto::PgResult<()> {
-    if self.table_map.contains_key(&table_id) {
-      return Ok(());
-    }
-    let Some(meta) = self
-      .catalog
-      .table_by_id(table_id)
-      .map(|snap| snap.meta.clone())
-    else {
-      return Err(crate::sql::exec_bridge::internal(
-        "SPI relation is not in the catalog",
-      ));
+  ) -> anydb_pg_proto::PgResult<(TableMeta, Vec<DataRow>)> {
+    let Some(meta) = catalog.table_by_id(table_id).map(|snap| snap.meta.clone()) else {
+      return Err(internal("SPI relation is not in the catalog"));
     };
-    let store =
-      anydb_store::TableStore::new(meta.clone(), crate::sql::exec_bridge::handle_col(&meta))
-        .map_err(crate::sql::exec_bridge::store_diag)?;
+    let store = TableStore::new(meta.clone(), handle_col(&meta)).map_err(store_diag)?;
     let full_proj = store.full_projection();
     let pair_li = store
       .scan(txn, None, None, u32::MAX, &full_proj)
       .await
-      .map_err(crate::sql::exec_bridge::store_diag)?;
+      .map_err(store_diag)?;
     let mut row_li = Vec::with_capacity(pair_li.len());
     for (_, value_li) in pair_li {
       let mut row = Vec::with_capacity(meta.column_li.len());
@@ -111,10 +118,14 @@ impl SpiCache {
       }
       row_li.push(row);
     }
+    Ok((meta, row_li))
+  }
+
+  /// Inserts one fetched relation into this cache.
+  pub(crate) fn insert_table(&mut self, table_id: TableId, meta: TableMeta, row_li: Vec<DataRow>) {
     self
       .table_map
       .insert(table_id, CachedTable { meta, row_li });
-    Ok(())
   }
 
   /// Executes one `SPI_execute` query against the warm cache.
@@ -261,16 +272,42 @@ impl SpiCache {
       }
       PlanNode::Project { input, item_li } => {
         let row_li = self.eval_node(plan, *input, slot)?;
+        let agg_lane = match plan.node(*input) {
+          Some(PlanNode::Aggregate(agg)) => Some(
+            plan
+              .agg_ref_li
+              .get(agg.agg_li.start as usize..agg.agg_li.end as usize)
+              .map(<[_]>::to_vec)
+              .unwrap_or_default(),
+          ),
+          _ => None,
+        };
         let item_li = plan
           .project_item_li
           .get(item_li.start as usize..item_li.end as usize)
           .unwrap_or_default();
         let mut out = Vec::with_capacity(row_li.len());
         for row in row_li {
+          let row_slot_opt = agg_lane.as_ref().map(|ref_li| {
+            let agg_base = row.len().saturating_sub(ref_li.len());
+            let mut row_slot = slot.clone();
+            for (offset, &agg_idx) in ref_li.iter().enumerate() {
+              let idx = agg_idx as usize;
+              if row_slot.agg_li.len() <= idx {
+                row_slot.agg_li.resize(idx + 1, OwnedDatum::Null);
+              }
+              row_slot.agg_li[idx] = row
+                .get(agg_base.saturating_add(offset))
+                .cloned()
+                .unwrap_or(OwnedDatum::Null);
+            }
+            row_slot
+          });
+          let eval_slot = row_slot_opt.as_ref().unwrap_or(slot);
           let mut projected = Vec::with_capacity(item_li.len());
           for item in item_li {
             projected.push(
-              eval_expr_env(plan, item.expr, &row, slot, env)
+              eval_expr_env(plan, item.expr, &row, eval_slot, env)
                 .map_err(|err| spi_error(&err.to_string()))?,
             );
           }
@@ -330,10 +367,10 @@ impl SpiCache {
     }
   }
 
-  fn env(&self) -> EvalEnv<'_, crate::sql::exec_bridge::PgHost> {
+  fn env(&self) -> EvalEnv<'_, PgSysViewProvider> {
     // Fixture SPI statements are pure scans/aggregates; the system host is not
     // needed and a borrowed one cannot outlive this call.
-    EvalEnv::<crate::sql::exec_bridge::PgHost> {
+    EvalEnv::<PgSysViewProvider> {
       host: None,
       policy: dialect_policy::<PgDialect>(),
       now_micro: Some(self.now_micro),
@@ -346,7 +383,7 @@ fn limit_arg(
   plan: &PlanRef<'_>,
   expr: Option<anydb_expr::ExprId>,
   slot: &SlotValue,
-  env: EvalEnv<'_, crate::sql::exec_bridge::PgHost>,
+  env: EvalEnv<'_, PgSysViewProvider>,
 ) -> PluginResult<Option<usize>> {
   let Some(expr) = expr else {
     return Ok(None);
@@ -359,7 +396,7 @@ fn limit_arg(
 }
 
 fn bind_context(auth: &SessionIdentity, guc: &HashMap<String, String>) -> BindContext<PgDialect> {
-  let search_li = crate::sql::util::effective_search_path(Some(guc));
+  let search_li = effective_search_path(Some(guc));
   let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
   let tz = guc.get("timezone").map_or("UTC", String::as_str);
   BindContext::new(

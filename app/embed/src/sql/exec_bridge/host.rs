@@ -1,9 +1,9 @@
 //! System-view and plugin hosts built from session state.
 
-use anydb_plpgsql::Error;
 use anydb_sysview::GucWrite;
 
 use super::{prelude::*, *};
+use crate::pl_host::{SqlUdfEval, SqlUdfReq, build_udf_def};
 
 pub(crate) fn plan_uses_ext(plan: &PlanRef<'_>) -> bool {
   plan
@@ -284,7 +284,7 @@ pub(super) fn build_plugin_reg_for_query(
   engine: &EngineCtx,
   tenant_id: TenantId,
   db_id: DatabaseId,
-  udf_eval: Option<&Rc<crate::pl_host::SqlUdfEval>>,
+  udf_eval: Option<&Rc<SqlUdfEval>>,
   guc: &HashMap<String, String>,
 ) -> Rc<RefCell<PluginRegistry>> {
   let scope = PluginScope::new(tenant_id, db_id);
@@ -307,10 +307,10 @@ pub(super) fn build_plugin_reg_for_query(
 
 pub(super) fn build_sql_udf_plugin_def(
   routine: &SqlRoutine,
-  udf_eval: Option<Rc<crate::pl_host::SqlUdfEval>>,
+  udf_eval: Option<Rc<SqlUdfEval>>,
 ) -> PluginFuncDef {
   match udf_eval {
-    Some(eval) => crate::pl_host::build_udf_def(routine, eval),
+    Some(eval) => build_udf_def(routine, eval),
     None => {
       let runtime_key = routine.runtime_key();
       let vol = match routine.volatile {
@@ -335,20 +335,32 @@ pub(super) fn build_sql_udf_plugin_def(
   }
 }
 
+/// Inputs to construct a standalone system-function host without a bridge.
+pub(crate) struct PartSysHostReq<'a> {
+  pub(crate) engine: &'a EngineCtx,
+  pub(crate) auth: &'a SessionIdentity,
+  pub(crate) catalog: &'a EmbedCatalog,
+  pub(crate) guc: &'a HashMap<String, String>,
+  pub(crate) backend_pid: i32,
+  pub(crate) budget: TimeoutBudget,
+  pub(crate) listening_channel_li: &'a [String],
+}
+
 /// Builds a system function host from explicit session inputs, without a `BridgeCtx`.
 ///
 /// PL/pgSQL, trigger and check evaluation call this so `current_database()`,
 /// `pg_backend_pid()` and other session functions work without a live
 /// transaction bridge.
-pub(crate) fn build_sys_host_for_part(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  catalog: &EmbedCatalog,
-  guc: &HashMap<String, String>,
-  backend_pid: i32,
-  budget: TimeoutBudget,
-  listening_channel_li: &[String],
-) -> Rc<PgHost> {
+pub(crate) fn build_sys_host_for_part(req: PartSysHostReq<'_>) -> Rc<PgHost> {
+  let PartSysHostReq {
+    engine,
+    auth,
+    catalog,
+    guc,
+    backend_pid,
+    budget,
+    listening_channel_li,
+  } = req;
   let source = build_snapshot_source(engine, auth, catalog);
   let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
     auth.tenant_id,
@@ -400,16 +412,16 @@ pub(super) fn build_sys_host_with_pl(
 ) -> Option<Rc<PgHost>> {
   let catalog = ctx.catalog.clone()?;
   let source = build_snapshot_source(ctx.engine, ctx.auth, catalog.as_ref());
-  let udf_eval = crate::pl_host::SqlUdfEval::new(
-    Rc::clone(&ctx.engine_rc),
-    ctx.auth,
-    Rc::clone(&catalog),
-    ctx.guc,
-    &ctx.listening_channel_li,
-    ctx.backend_pid,
-    ctx.budget,
-    ctx.stmt_now_micro,
-  );
+  let udf_eval = SqlUdfEval::new(SqlUdfReq {
+    engine: Rc::clone(&ctx.engine_rc),
+    auth: ctx.auth,
+    catalog: Rc::clone(&catalog),
+    guc: ctx.guc,
+    listening_channel_li: &ctx.listening_channel_li,
+    backend_pid: ctx.backend_pid,
+    budget: ctx.budget,
+    now_micro: ctx.stmt_now_micro,
+  });
   let host_guc = Rc::clone(&ctx.engine.plugin_host);
   let staged_guc = Rc::clone(&ctx.guc_update_li);
   let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {

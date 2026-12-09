@@ -2,14 +2,12 @@
 //! constraints, pessimistic row locking, triggers, partition routing & GIN sync.
 
 use core::{
-  cell::RefCell,
   cmp::Ordering,
   fmt::Write as _,
   ops::Range,
   slice::from_ref,
   str::{FromStr, from_utf8},
 };
-use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{
@@ -17,8 +15,8 @@ use anydb_base::{
   OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType, TableId, TimeoutBudget, Tso, strinc,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, DatabaseMeta, EnumTypeMeta, GeneratedKind, IndexKind, IndexMeta,
-  SchemaFence, TableMeta,
+  ColumnMeta, ConstraintKind, EnumTypeMeta, GeneratedKind, IndexKind, IndexMeta, SchemaFence,
+  TableMeta,
 };
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
@@ -44,35 +42,34 @@ use anydb_pg_proto::{
   pg_error,
 };
 use anydb_plan::{
-  BindContext, ConflictAction, CopyNode, DeleteNode, ForeignKey, InsertNode, MergeActionPlan,
-  MergeNode, MergeWhenPlan, PlanId, PlanIr, PlanNode, PlanRef, ReturningOldNew, RoleContext,
-  SubqueryKind, SystemColumn, UpdateNode,
+  ConflictAction, CopyNode, DeleteNode, ForeignKey, InsertNode, MergeActionPlan, MergeNode,
+  MergeWhenPlan, PlanId, PlanIr, PlanNode, PlanRef, ReturningOldNew, SubqueryKind, SystemColumn,
+  UpdateNode,
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::MergeMatch;
-use anydb_store::{SqlTxn, TableStore, encode_row};
+use anydb_store::{SqlTxn, TableStore};
 use anydb_sysview::PgSysViewProvider;
-use anydb_trigger::{Action, Event, RowImage, Timing, TransitionCapture, TriggerMeta};
+use anydb_trigger::{Action, Event, RowImage, Timing, TransitionCapture};
 use hio_sync::AbortToken;
-use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashSet, HashSetExt};
 use itoa::Buffer;
 
 use super::{
   exec_bridge::{
-    BridgeCtx, PgHost, assignment_li, build_sys_host_for_part, col_ref_li, encode_pk_handle,
-    exec_diag, execute_query_plan, execute_query_plan_outer, expr_ref_li, extract_dml_pk_range_li,
-    extract_pk_point_handle_li, from_row_image, handle_col, internal, pk_col_li, prepare_exec_host,
-    row_handle_for_insert, select_dml_secondary_index, store_diag, to_row_image,
+    BridgeCtx, PgHost, assignment_li, col_ref_li, encode_pk_handle, exec_diag, execute_query_plan,
+    execute_query_plan_outer, expr_ref_li, extract_dml_pk_range_li, extract_pk_point_handle_li,
+    from_row_image, handle_col, internal, pk_col_li, prepare_exec_host, row_handle_for_insert,
+    select_dml_secondary_index, store_diag, to_row_image,
   },
-  pinned, util,
+  pinned,
 };
 use crate::{
   engine::{DEFAULT_SCHEMA_ID, EngineCtx, auto_id_key_for_column},
   pl_host::EmbedRoutineHost,
   tier2::{
-    AfterRowReq, BeforeRowReq, GinPending, HioSpill, StmtTriggerReq, Tier2State,
-    datum_to_part_value, recompute_generated_with_host,
+    AfterRowReq, BeforeRowReq, HioSpill, StmtTriggerReq, Tier2State, datum_to_part_value,
+    recompute_generated_with_host,
   },
 };
 
@@ -103,13 +100,10 @@ use copy::run_copy;
 use default::apply_default_li;
 use delete::run_delete;
 pub(crate) use encode::{coerce_for_column, col_pos_map, remap_row_if_needed};
-use encode::{
-  col_set, col_value, full_row, remap_col_li, row_value_li, same_col_set, value_row_eq,
-};
+use encode::{col_set, col_value, full_row, remap_col_li, row_value_li, same_col_set};
 use insert::{InsertReq, run_insert};
 use merge::run_merge;
 use partition::{collect_target_store_li, resolve_target_partition};
-pub(crate) use returning::append_sys_col;
 use returning::{ReturningReq, combine_extra_row_li, returning_row};
 use target::{LockRefreshReq, TargetFetchReq, load_dml_target_row_li, lock_and_refresh_dml_row};
 use trigger::{AfterRowPending, flush_after_row_li};
@@ -199,7 +193,12 @@ pub(crate) async fn run_dml(
   raw_sql: &str,
 ) -> PgResult<DmlOut> {
   if root == plan.root() {
-    super::exec_bridge::check_plan_table_priv(bridge.engine, bridge.auth, bridge.catalog, plan)?;
+    super::exec_bridge::check_plan_table_priv(
+      bridge.engine,
+      bridge.auth,
+      bridge.catalog.as_deref(),
+      plan,
+    )?;
   }
   let Some(node) = plan.node(root).cloned() else {
     return Err(internal("plan node is missing"));

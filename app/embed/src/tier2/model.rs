@@ -1,6 +1,9 @@
 //! Type definitions shared by Tier-2 modules.
 
+use anydb_pg_err::PgDiag;
+
 use super::*;
+use crate::pl_host::static_sqlstate;
 
 /// Messages raised by one `DO` block.
 pub type NoticeList = Vec<(NoticeLevel, String)>;
@@ -53,7 +56,7 @@ impl Tier2Error {
     match error {
       Error::SequenceRefill => Self::SequenceRefill,
       other => {
-        let sqlstate = crate::pl_host::static_sqlstate(&other.sqlstate());
+        let sqlstate = static_sqlstate(&other.sqlstate());
         Self::sql(sqlstate, other.to_string())
       }
     }
@@ -62,11 +65,9 @@ impl Tier2Error {
   /// Converts this failure into one client diagnostic.
   pub(crate) fn to_diag(&self) -> anydb_pg_err::PgDiag {
     match self {
-      Self::Message(message) => anydb_pg_err::PgDiag::new("XX000", message.clone()),
-      Self::Sql { sqlstate, message } => anydb_pg_err::PgDiag::new(sqlstate, message.clone()),
-      Self::SequenceRefill => {
-        anydb_pg_err::PgDiag::new("25P04", String::from("sequence refill required"))
-      }
+      Self::Message(message) => PgDiag::new("XX000", message.clone()),
+      Self::Sql { sqlstate, message } => PgDiag::new(sqlstate, message.clone()),
+      Self::SequenceRefill => PgDiag::new("25P04", String::from("sequence refill required")),
     }
   }
 }

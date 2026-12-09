@@ -306,45 +306,42 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
   }
 
   if has_trigger && let Some(host) = pl_host.as_mut() {
-    flush_after_row_li(
-      bridge,
-      &table,
-      &after_row_li,
-      host,
-      &mut capture,
-      &mut spill,
-    )
-    .await?;
-    bridge
-      .engine
-      .tier2
-      .fire_statement_with_host(StmtTriggerReq {
-        table_id: table.table_id.get(),
-        meta: &table,
-        event: Event::Delete,
-        timing: Timing::After,
+    drop(txn);
+    let after_res = async {
+      flush_after_row_li(
+        bridge,
+        &table,
+        &after_row_li,
         host,
-        capture: Some(&mut capture),
-        spill: &mut spill,
-        engine: bridge.engine,
-        budget: bridge.budget,
-        abort: bridge.abort,
-      })
-      .await
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+        &mut capture,
+        &mut spill,
+      )
+      .await?;
+      bridge
+        .engine
+        .tier2
+        .fire_statement_with_host(StmtTriggerReq {
+          table_id: table.table_id.get(),
+          meta: &table,
+          event: Event::Delete,
+          timing: Timing::After,
+          host,
+          capture: Some(&mut capture),
+          spill: &mut spill,
+          engine: bridge.engine,
+          budget: bridge.budget,
+          abort: bridge.abort,
+        })
+        .await
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+      Ok::<(), Box<PgDiag>>(())
+    }
+    .await;
+    after_res?;
     capture
       .clear(&mut spill)
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    flush_pl_host_scoped(
-      bridge.engine,
-      host,
-      &mut txn,
-      &bridge.gin_pending,
-      bridge.budget,
-      &pl_base,
-    )
-    .await?;
   }
 
   Ok(DmlOut {

@@ -64,6 +64,7 @@ pub(super) fn make_leaf_fn(
   let pushdown_clone = pushdown.clone();
   let dir = Rc::clone(&ctx.engine.dir);
   let tier2_snapshot = &ctx.engine.tier2;
+  let transition_table_map = ctx.transition_table_map.clone();
 
   // Pre-collect only referenced tables and (when needed) views so OLTP queries
   // do not clone unrelated catalog descriptors on every execution.
@@ -152,6 +153,12 @@ pub(super) fn make_leaf_fn(
     };
     match node {
       PlanNode::Scan(scan) => {
+        if let Some(map) = &transition_table_map
+          && let Some(exec) =
+            ctx::transition_scan_exec(map, &plan_for_leaf, &param_owned, plan, scan)?
+        {
+          return Ok(Some(exec));
+        }
         let Some(meta) = table_map.get(&scan.table_id).cloned() else {
           return Err(ExecError::Invalid("scanned relation is not in catalog"));
         };
@@ -720,7 +727,7 @@ pub(super) fn make_leaf_fn(
             bypass_rls,
             scope: auth.scope,
           };
-          let mut sub_plan = bind_sql(catalog, bind_ctx, role_ctx, &entry.query_sql)
+          let mut sub_plan = bind_sql(catalog.as_ref(), bind_ctx, role_ctx, &entry.query_sql)
             .map_err(|_err| ExecError::Unsupported("view definition could not bind"))?;
           let _ = prune_columns(&mut sub_plan);
           let sub_rc = Rc::new(sub_plan);

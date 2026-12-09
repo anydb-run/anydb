@@ -1,6 +1,10 @@
 //! Literal argument parsing and folding for direct SQL routine invocations.
 
 use anydb_base::OwnedDatum;
+use anydb_plpgsql::{
+  FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece, Stmt as PlStmt,
+  parse_do,
+};
 use hipstr::LocalHipStr;
 
 use super::util;
@@ -121,4 +125,78 @@ fn literal_text_datum(raw: &str) -> Option<OwnedDatum> {
     .map(OwnedDatum::Int8)
     .ok()
     .or_else(|| cleaned.parse::<f64>().ok().map(OwnedDatum::Float8))
+}
+
+/// One `DO` block executed through the session statement dispatcher.
+pub(super) struct DoPlan {
+  pub(super) body_src: String,
+  pub(super) stmt_li: Vec<PlStmt>,
+}
+
+/// Parses a `DO` block that the session dispatcher can run directly.
+pub(super) fn do_session_plan(text: &str) -> Option<DoPlan> {
+  let func = parse_do(text).ok()?;
+  if func.kind != PlFunctionKind::Do
+    || !func.body.decl_li.is_empty()
+    || !func.body.handler_li.is_empty()
+    || !do_stmt_supported(&func.body.stmt_li)
+    || !do_stmt_has_ddl(&func.body.stmt_li)
+  {
+    return None;
+  }
+  Some(DoPlan {
+    body_src: func.body_src,
+    stmt_li: func.body.stmt_li,
+  })
+}
+
+/// Whether every statement is an `IF` or a plain SQL statement without `INTO`.
+pub(super) fn do_stmt_supported(stmt_li: &[PlStmt]) -> bool {
+  stmt_li.iter().all(|stmt| match stmt {
+    PlStmt::Null => true,
+    PlStmt::Sql(sql) => sql.into.is_none(),
+    PlStmt::If { branch_li, else_li } => {
+      branch_li.iter().all(|(_, body)| do_stmt_supported(body)) && do_stmt_supported(else_li)
+    }
+    _ => false,
+  })
+}
+
+/// Whether any reachable statement is a utility command.
+pub(super) fn do_stmt_has_ddl(stmt_li: &[PlStmt]) -> bool {
+  stmt_li.iter().any(|stmt| match stmt {
+    PlStmt::Sql(sql) => do_sql_is_utility(&do_sql_text(sql)),
+    PlStmt::If { branch_li, else_li } => {
+      branch_li.iter().any(|(_, body)| do_stmt_has_ddl(body)) || do_stmt_has_ddl(else_li)
+    }
+    _ => false,
+  })
+}
+
+/// Renders one PL/pgSQL SQL statement with its original token spelling.
+pub(super) fn do_sql_text(sql: &PlSqlAst) -> String {
+  let mut out = String::new();
+  for piece in &sql.piece_li {
+    let raw = match piece {
+      PlSqlPiece::Raw(raw) => raw.as_str(),
+      PlSqlPiece::Var { text, .. } => text.as_str(),
+    };
+    if raw.is_empty() {
+      continue;
+    }
+    if !out.is_empty() {
+      out.push(' ');
+    }
+    out.push_str(raw);
+  }
+  out
+}
+
+/// Whether SQL text starts a utility command.
+pub(super) fn do_sql_is_utility(text: &str) -> bool {
+  [
+    "CREATE", "ALTER", "DROP", "GRANT", "REVOKE", "REASSIGN", "TRUNCATE",
+  ]
+  .iter()
+  .any(|kw| util::has_kw_prefix(text, &[*kw]))
 }

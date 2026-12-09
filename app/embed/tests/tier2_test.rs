@@ -250,16 +250,14 @@ fn statement_trigger_fires_once_per_timing() -> TestResult {
     // One phase per call: the old implementation fired both phases from a
     // single invocation, so the counter jumped by two.
     assert_eq!(
-      engine
-        .tier2
+      session
         .fire_statement(table_id, &meta, TriggerEvent::Insert, TriggerTiming::Before)
         .await
         .expect("before phase"),
       1
     );
     assert_eq!(
-      engine
-        .tier2
+      session
         .fire_statement(table_id, &meta, TriggerEvent::Insert, TriggerTiming::After)
         .await
         .expect("after phase"),

@@ -97,7 +97,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
         host,
         capture: None,
         spill: &mut spill,
-        engine: bridge.engine.as_ref(),
+        engine: bridge.engine,
         budget: bridge.budget,
         abort: bridge.abort,
       })
@@ -196,7 +196,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
           new: img.clone(),
           target_col_li: &target_col_li,
           host,
-          engine: bridge.engine.as_ref(),
+          engine: bridge.engine,
           budget: bridge.budget,
           abort: bridge.abort,
         })
@@ -429,7 +429,8 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
             && let Some(img) = upd_img.take()
           {
             let old_parent_img = to_row_image(&table, &existing_parent);
-            let before_upd = bridge
+            drop(txn);
+            let before_res = bridge
               .engine
               .tier2
               .fire_before_row(BeforeRowReq {
@@ -444,8 +445,9 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
                 budget: bridge.budget,
                 abort: bridge.abort,
               })
-              .await
-              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+              .await;
+            txn = bridge.txn.lock().await;
+            let before_upd = before_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
             match before_upd.action {
               Action::Skip => continue,
               Action::Proceed(rewritten) => {
@@ -741,7 +743,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
           host,
           capture: Some(&mut capture),
           spill: &mut spill,
-          engine: bridge.engine.as_ref(),
+          engine: bridge.engine,
           budget: bridge.budget,
           abort: bridge.abort,
         })
@@ -750,7 +752,6 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
       Ok::<(), Box<PgDiag>>(())
     }
     .await;
-    txn = bridge.txn.lock().await;
     after_res?;
     capture
       .clear(&mut spill)

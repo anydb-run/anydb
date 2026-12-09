@@ -11,32 +11,53 @@ use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{EvalEnv, SlotValue, dialect_policy, eval_expr_env};
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_pg_binder::bind_sql;
-use anydb_plan::{AggFunc, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, TableFunc};
+use anydb_plan::{
+  AggFunc, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, Slot, TableFunc,
+};
 use anydb_plugin_spi::{
-  PluginFuncDef, PluginHost, PluginSqlResult, Result as PluginResult, plugin_err,
+  PluginCatalogView, PluginFuncDef, PluginHost, PluginSqlResult, PluginVolatility,
+  Result as PluginResult, plugin_err,
 };
 use anydb_sql_dialect::PgDialect;
 use ihash::HashMap;
 
-use crate::{engine::EngineCtx, tier2::SqlRoutine};
+use crate::{
+  engine::{EmbedCatalog, EngineCtx},
+  sql::{
+    exec_bridge::{
+      PartSysHostReq, PgHost, build_sys_host_for_part, datum_element_li, generate_series,
+      jsonb_array_element_li, jsonb_each_col_li, jsonb_object_key_li,
+    },
+    util::effective_search_path,
+  },
+  tier2::SqlRoutine,
+};
 
 /// Depth limit shared by nested `LANGUAGE sql` calls.
 const SQL_UDF_DEPTH: u8 = 32;
+
+/// Inputs to construct one synchronous `LANGUAGE sql` routine evaluator.
+pub(crate) struct SqlUdfReq<'a> {
+  pub(crate) engine: Rc<EngineCtx>,
+  pub(crate) auth: &'a SessionIdentity,
+  pub(crate) catalog: Rc<EmbedCatalog>,
+  pub(crate) guc: &'a HashMap<String, String>,
+  pub(crate) listening_channel_li: &'a [String],
+  pub(crate) backend_pid: i32,
+  pub(crate) budget: anydb_base::TimeoutBudget,
+  pub(crate) now_micro: i64,
+}
 
 /// One pre-bound `LANGUAGE sql` routine.
 struct SqlUdfDef {
   plan: PlanIr,
   returns_set: bool,
   out_col_li: Vec<(String, SqlType)>,
-  ret_ty: SqlType,
 }
 
 /// Registry and evaluator of every `LANGUAGE sql` routine in one database.
 pub(crate) struct SqlUdfEval {
-  bind_ctx: BindContext<PgDialect>,
-  role_ctx: RoleContext,
-  catalog: Rc<crate::engine::EmbedCatalog>,
-  sys_host: Rc<crate::sql::exec_bridge::PgHost>,
+  sys_host: Rc<PgHost>,
   def_map: HashMap<String, SqlUdfDef>,
   depth: Cell<u8>,
   now_micro: i64,
@@ -44,17 +65,18 @@ pub(crate) struct SqlUdfEval {
 
 impl SqlUdfEval {
   /// Binds every registered SQL routine and builds its base system host.
-  pub(crate) fn new(
-    engine: Rc<EngineCtx>,
-    auth: &SessionIdentity,
-    catalog: Rc<crate::engine::EmbedCatalog>,
-    guc: &HashMap<String, String>,
-    listening_channel_li: &[String],
-    backend_pid: i32,
-    budget: anydb_base::TimeoutBudget,
-    now_micro: i64,
-  ) -> Rc<Self> {
-    let search_li = crate::sql::util::effective_search_path(Some(guc));
+  pub(crate) fn new(req: SqlUdfReq<'_>) -> Rc<Self> {
+    let SqlUdfReq {
+      engine,
+      auth,
+      catalog,
+      guc,
+      listening_channel_li,
+      backend_pid,
+      budget,
+      now_micro,
+    } = req;
+    let search_li = effective_search_path(Some(guc));
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let tz = guc.get("timezone").map_or("UTC", String::as_str);
     let bind_ctx = BindContext::new(
@@ -73,15 +95,15 @@ impl SqlUdfEval {
     };
     // The base host deliberately omits SQL UDF registration to break the
     // `host -> registry -> callback -> host` cycle.
-    let sys_host = crate::sql::exec_bridge::build_sys_host_for_part(
-      engine.as_ref(),
+    let sys_host = build_sys_host_for_part(PartSysHostReq {
+      engine: engine.as_ref(),
       auth,
-      catalog.as_ref(),
+      catalog: catalog.as_ref(),
       guc,
       backend_pid,
       budget,
       listening_channel_li,
-    );
+    });
     let mut def_map = HashMap::default();
     for routine in engine.tier2.sql_function_li(auth.tenant_id, auth.db_id) {
       if let Ok(plan) = bind_sql(
@@ -96,15 +118,11 @@ impl SqlUdfEval {
             plan,
             returns_set: routine.returns_set,
             out_col_li: routine.out_col_li.clone(),
-            ret_ty: routine.ret_ty,
           },
         );
       }
     }
     Rc::new(Self {
-      bind_ctx,
-      role_ctx,
-      catalog,
       sys_host,
       def_map,
       depth: Cell::new(0),
@@ -305,27 +323,21 @@ impl SqlUdfEval {
     }
     let col_li: Vec<Vec<OwnedDatum>> = match func.func {
       TableFunc::GenerateSeries => {
-        vec![
-          crate::sql::exec_bridge::generate_series(&arg_val_li)
-            .map_err(|err| plugin_err("XX000", err.to_string()))?,
-        ]
+        vec![generate_series(&arg_val_li).map_err(|err| plugin_err("XX000", err.to_string()))?]
       }
-      TableFunc::Unnest | TableFunc::RowsFrom => arg_val_li
-        .iter()
-        .map(crate::sql::exec_bridge::datum_element_li)
-        .collect(),
+      TableFunc::Unnest | TableFunc::RowsFrom => arg_val_li.iter().map(datum_element_li).collect(),
       TableFunc::JsonbEach | TableFunc::JsonbEachText => {
-        crate::sql::exec_bridge::jsonb_each_col_li(func.func, arg_val_li.first().cloned())
+        jsonb_each_col_li(func.func, arg_val_li.first().cloned())
           .map_err(|err| plugin_err("XX000", err.to_string()))?
       }
       TableFunc::JsonbArrayElements | TableFunc::JsonbArrayElementsText => {
         vec![
-          crate::sql::exec_bridge::jsonb_array_element_li(func.func, arg_val_li.first().cloned())
+          jsonb_array_element_li(func.func, arg_val_li.first().cloned())
             .map_err(|err| plugin_err("XX000", err.to_string()))?,
         ]
       }
       TableFunc::JsonbObjectKeys => vec![
-        crate::sql::exec_bridge::jsonb_object_key_li(arg_val_li.first().cloned())
+        jsonb_object_key_li(arg_val_li.first().cloned())
           .map_err(|err| plugin_err("XX000", err.to_string()))?,
       ],
       TableFunc::ExtSrf => {
@@ -507,7 +519,7 @@ impl SqlUdfEval {
       .plugin_reg
       .as_ref()
       .and_then(|reg| {
-        anydb_plugin_spi::PluginCatalogView::new(&reg.borrow())
+        PluginCatalogView::new(&reg.borrow())
           .resolve_func(name, arg_li.len())
           .cloned()
       })
@@ -565,7 +577,7 @@ fn synth_expr(
     let sql_type = value.sql_type().unwrap_or(SqlType::Unknown);
     let slot_idx = u32::try_from(idx).unwrap_or(0);
     let slot = synth
-      .push_slot(anydb_plan::Slot::Param(slot_idx))
+      .push_slot(Slot::Param(slot_idx))
       .map_err(|err| plugin_err("XX000", err.to_string()))?;
     let param = synth
       .push_expr(
@@ -586,30 +598,31 @@ fn synth_expr(
 }
 
 fn rebuild_node(node: ExprNode, param_li: &[ExprId]) -> ExprNode {
+  let zero = anydb_expr::ExprId(0);
   match node {
     ExprNode::Unary { op, .. } => ExprNode::Unary {
       op,
-      arg: param_li.first().copied().unwrap_or(0),
+      arg: param_li.first().copied().unwrap_or(zero),
     },
-    ExprNode::Not(_) => ExprNode::Not(param_li.first().copied().unwrap_or(0)),
+    ExprNode::Not(_) => ExprNode::Not(param_li.first().copied().unwrap_or(zero)),
     ExprNode::Cast { to, type_mod, .. } => ExprNode::Cast {
-      arg: param_li.first().copied().unwrap_or(0),
+      arg: param_li.first().copied().unwrap_or(zero),
       to,
       type_mod,
     },
     ExprNode::Binary { op, .. } => ExprNode::Binary {
       op,
-      left: param_li.first().copied().unwrap_or(0),
-      right: param_li.get(1).copied().unwrap_or(0),
+      left: param_li.first().copied().unwrap_or(zero),
+      right: param_li.get(1).copied().unwrap_or(zero),
     },
     ExprNode::IsDistinct { negated, .. } => ExprNode::IsDistinct {
-      left: param_li.first().copied().unwrap_or(0),
-      right: param_li.get(1).copied().unwrap_or(0),
+      left: param_li.first().copied().unwrap_or(zero),
+      right: param_li.get(1).copied().unwrap_or(zero),
       negated,
     },
     ExprNode::NullIf(..) => ExprNode::NullIf(
-      param_li.first().copied().unwrap_or(0),
-      param_li.get(1).copied().unwrap_or(0),
+      param_li.first().copied().unwrap_or(zero),
+      param_li.get(1).copied().unwrap_or(zero),
     ),
     other => other,
   }
@@ -654,9 +667,9 @@ fn expr_has_ext(plan: &PlanRef<'_>, root: ExprId) -> bool {
 /// Builds one scalar `LANGUAGE sql` plugin definition.
 pub(crate) fn build_udf_def(routine: &SqlRoutine, eval: Rc<SqlUdfEval>) -> PluginFuncDef {
   let vol = match routine.volatile {
-    'i' => anydb_plugin_spi::PluginVolatility::Immutable,
-    's' => anydb_plugin_spi::PluginVolatility::Stable,
-    _ => anydb_plugin_spi::PluginVolatility::Volatile,
+    'i' => PluginVolatility::Immutable,
+    's' => PluginVolatility::Stable,
+    _ => PluginVolatility::Volatile,
   };
   let key = routine.runtime_key();
   if routine.returns_set {

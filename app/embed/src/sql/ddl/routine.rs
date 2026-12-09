@@ -84,12 +84,15 @@ pub(crate) async fn persist_routine_obj(
     ),
   };
   let obj = catalog_store::routine_object(
-    auth.tenant_id,
-    auth.db_id,
-    schema_id,
-    object_id,
+    catalog_store::MetaKey {
+      tenant_id: auth.tenant_id,
+      db_id: auth.db_id,
+      schema_id,
+      object_id,
+    },
     sig_text,
     src,
+    Some(auth.role_id),
   );
   match existing {
     Some((old_schema, _)) if old_schema != schema_id => {
@@ -110,6 +113,9 @@ pub(crate) async fn persist_routine_obj(
   engine
     .tier2
     .record_routine_meta(auth.tenant_id, auth.db_id, sig_text, schema_id, object_id);
+  engine
+    .tier2
+    .record_routine_owner(auth.tenant_id, auth.db_id, sig_text, auth.role_id);
   Ok(())
 }
 

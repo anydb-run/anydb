@@ -7,7 +7,7 @@ use anydb_catalog::{ColumnMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{EvalEnv, SlotValue, dialect_policy, eval_expr_env};
 use anydb_pg_binder::bind_sql;
-use anydb_plan::{BindContext, PlanIr, PlanNode, RoleContext};
+use anydb_plan::{BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext};
 use anydb_plpgsql::{Error as PlError, Result as PlResult};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::HostOp;
@@ -16,12 +16,22 @@ use hipstr::LocalHipStr;
 use ihash::HashMap;
 
 use super::EmbedRoutineHost;
+use crate::{
+  engine::{EmbedCatalog, EngineCtx},
+  sql::{
+    exec_bridge::{PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part},
+    util::effective_search_path,
+  },
+};
+
+/// Bound row expression plan paired with its row values and parameter slots.
+type BoundRowExpr = (PlanIr, Vec<OwnedDatum>, SlotValue);
 
 /// Evaluation inputs shared by every row expression of one host.
 pub(crate) struct RowEvalHost {
-  pub(crate) engine: Rc<crate::engine::EngineCtx>,
+  pub(crate) engine: Rc<EngineCtx>,
   pub(crate) auth: SessionIdentity,
-  pub(crate) catalog: Rc<crate::engine::EmbedCatalog>,
+  pub(crate) catalog: Rc<EmbedCatalog>,
   pub(crate) guc: HashMap<String, String>,
   pub(crate) listening_channel_li: Vec<String>,
   pub(crate) backend_pid: i32,
@@ -31,17 +41,17 @@ pub(crate) struct RowEvalHost {
 
 /// Synchronous row-expression evaluator bound to one session catalog.
 pub(crate) struct EmbedRowEval {
-  catalog: Rc<crate::engine::EmbedCatalog>,
+  catalog: Rc<EmbedCatalog>,
   bind_ctx: BindContext<PgDialect>,
   role_ctx: RoleContext,
-  sys_host: Rc<crate::sql::exec_bridge::PgHost>,
+  sys_host: Rc<PgHost>,
   now_micro: i64,
 }
 
 impl EmbedRowEval {
   /// Builds the evaluator and its system-function host.
   pub(crate) fn new(req: RowEvalHost) -> Self {
-    let search_li = crate::sql::util::effective_search_path(Some(&req.guc));
+    let search_li = effective_search_path(Some(&req.guc));
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let tz = req.guc.get("timezone").map_or("UTC", String::as_str);
     let bind_ctx = BindContext::new(
@@ -58,15 +68,15 @@ impl EmbedRowEval {
       bypass_rls: false,
       scope: req.auth.scope,
     };
-    let sys_host = crate::sql::exec_bridge::build_sys_host_for_part(
-      req.engine.as_ref(),
-      &req.auth,
-      req.catalog.as_ref(),
-      &req.guc,
-      req.backend_pid,
-      req.budget,
-      &req.listening_channel_li,
-    );
+    let sys_host = build_sys_host_for_part(PartSysHostReq {
+      engine: req.engine.as_ref(),
+      auth: &req.auth,
+      catalog: req.catalog.as_ref(),
+      guc: &req.guc,
+      backend_pid: req.backend_pid,
+      budget: req.budget,
+      listening_channel_li: &req.listening_channel_li,
+    });
     Self {
       catalog: req.catalog,
       bind_ctx,
@@ -86,38 +96,63 @@ impl EmbedRowEval {
   ) -> PlResult<OwnedDatum> {
     let (plan, row, slot) = self.bind_row_expr(meta, expr_sql, old, new)?;
     let plan_ref = PlanIr::as_ref(&plan);
-    let Some(root) = plan.node(plan.root()).cloned() else {
-      return Err(PlError::raise("XX000", "row expression plan is empty"));
-    };
     let env = EvalEnv {
       host: Some(self.sys_host.as_ref()),
       policy: dialect_policy::<PgDialect>(),
       now_micro: Some(self.now_micro),
       effect: self.sys_host.effect(),
     };
-    match root {
-      PlanNode::Project { item_li, .. } => {
-        let Some(item) = plan
+    let val_li = self.eval_row_plan(&plan_ref, plan.root(), &row, &slot, env)?;
+    Ok(val_li.into_iter().next().unwrap_or(OwnedDatum::Null))
+  }
+
+  fn eval_row_plan(
+    &self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+    row: &[OwnedDatum],
+    slot: &SlotValue,
+    env: EvalEnv<'_, PgHostProvider>,
+  ) -> PlResult<Vec<OwnedDatum>> {
+    let Some(node) = plan.node(id) else {
+      return Err(PlError::raise("XX000", "row expression plan is empty"));
+    };
+    match node {
+      PlanNode::SingleRow => Ok(row.to_vec()),
+      PlanNode::Values(values) => {
+        let range = values.item_li.start as usize..values.item_li.end as usize;
+        let expr_li = plan.expr_ref_li.get(range).unwrap_or_default();
+        let mut out = Vec::with_capacity(expr_li.len());
+        for &expr in expr_li {
+          out.push(
+            eval_expr_env(plan, expr, &[], slot, env)
+              .map_err(|err| PlError::raise("XX000", err.to_string()))?,
+          );
+        }
+        Ok(out)
+      }
+      PlanNode::Join(join) => {
+        let mut combined = self.eval_row_plan(plan, join.left, row, slot, env)?;
+        combined.extend(self.eval_row_plan(plan, join.right, row, slot, env)?);
+        Ok(combined)
+      }
+      PlanNode::Project { input, item_li } => {
+        let input_row = self.eval_row_plan(plan, *input, row, slot, env)?;
+        let slice = plan
           .project_item_li
           .get(item_li.start as usize..item_li.end as usize)
-          .and_then(|slice| slice.first())
-        else {
-          return Err(PlError::raise(
-            "XX000",
-            "row expression projection is empty",
-          ));
-        };
-        eval_expr_env(&plan_ref, item.expr, &row, &slot, env)
-          .map_err(|err| PlError::raise("XX000", err.to_string()))
+          .ok_or_else(|| PlError::raise("XX000", "row expression projection is empty"))?;
+        let mut out = Vec::with_capacity(slice.len());
+        for item in slice {
+          out.push(
+            eval_expr_env(plan, item.expr, &input_row, slot, env)
+              .map_err(|err| PlError::raise("XX000", err.to_string()))?,
+          );
+        }
+        Ok(out)
       }
-      PlanNode::Values(values) => {
-        let expr = plan
-          .expr_ref_li
-          .get(values.item_li.start as usize)
-          .copied()
-          .ok_or_else(|| PlError::raise("XX000", "row expression value is empty"))?;
-        eval_expr_env(&plan_ref, expr, &[], &slot, env)
-          .map_err(|err| PlError::raise("XX000", err.to_string()))
+      PlanNode::Filter { input, .. } | PlanNode::CteRef(input) => {
+        self.eval_row_plan(plan, *input, row, slot, env)
       }
       _ => Err(PlError::raise(
         "0A000",
@@ -133,7 +168,7 @@ impl EmbedRowEval {
     expr_sql: &str,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
-  ) -> PlResult<(PlanIr, Vec<OwnedDatum>, SlotValue)> {
+  ) -> PlResult<BoundRowExpr> {
     let alias_li: Vec<&str> = match (old, new) {
       (Some(_), Some(_)) => vec!["old", "new"],
       (Some(_), None) => vec!["old"],
@@ -155,7 +190,7 @@ impl EmbedRowEval {
       let Some(img) = img else {
         return Err(PlError::raise("XX000", "row image is missing"));
       };
-      text.push_str(&self.row_relation(alias, meta, img, &mut value_li));
+      text.push_str(&self.row_relation(alias, meta, img, &mut value_li)?);
     }
     let slot = SlotValue {
       param_li: value_li,
@@ -263,7 +298,7 @@ const fn sql_type_keyword(ty: SqlType) -> &'static str {
     SqlType::Date => "date",
     SqlType::Time => "time",
     SqlType::Timestamp => "timestamp",
-    SqlType::Timestamptz => "timestamptz",
+    SqlType::TimestampTz => "timestamptz",
     SqlType::Interval => "interval",
     SqlType::Uuid => "uuid",
     SqlType::Jsonb => "jsonb",

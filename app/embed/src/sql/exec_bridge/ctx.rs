@@ -6,9 +6,17 @@ use std::time::Duration;
 use anydb_sysview::GucWrite;
 
 use super::{prelude::*, *};
+use crate::{
+  engine::EmbedCatalog,
+  pl_host::{EmbedRoutineHost, HostReq, SpiCache},
+};
 
+/// System-view host provider used by embedded execution.
+pub(crate) type PgHostProvider = PgSysViewProvider;
 /// System-view host used by the embedded PostgreSQL engine.
 pub(crate) type PgHost = SysEvalHost<PgSysViewProvider>;
+/// Mounted trigger transition tables keyed by their synthetic [`TableId`].
+pub(crate) type TransitionTableMap = HashMap<TableId, (TableMeta, Vec<DataRow>)>;
 
 /// One half-open storage key span.
 pub(super) type KeySpan = (Vec<u8>, Vec<u8>);
@@ -40,6 +48,8 @@ pub(crate) struct BridgeCtx<'a> {
   /// Whether the GIN index is consistent with this statement's snapshot.
   pub gin_pushdown_ok: bool,
   pub catalog: Option<Rc<EmbedCatalog>>,
+  /// Mounted trigger transition tables visible inside routine/trigger queries.
+  pub transition_table_map: Option<Rc<TransitionTableMap>>,
   pub guc: &'a HashMap<String, String>,
   /// Session GUC writes staged by plugins during this statement.
   pub guc_update_li: GucUpdateLi,
@@ -73,8 +83,8 @@ pub(crate) struct BridgeCtx<'a> {
 
 impl BridgeCtx<'_> {
   /// Builds a live routine host over this bridge when a catalog is available.
-  pub(crate) fn routine_host(&self) -> Option<crate::pl_host::EmbedRoutineHost> {
-    crate::pl_host::HostReq::from_bridge(self).map(crate::pl_host::EmbedRoutineHost::new)
+  pub(crate) fn routine_host(&self) -> Option<EmbedRoutineHost> {
+    HostReq::from_bridge(self).map(EmbedRoutineHost::new)
   }
 
   pub fn table_meta(&self, table_id: TableId) -> PgResult<TableMeta> {
@@ -203,19 +213,15 @@ pub(crate) async fn execute_query_plan_outer(
 pub(crate) async fn prepare_exec_host(
   ctx: &BridgeCtx<'_>,
   plan: &PlanRef<'_>,
-) -> PgResult<(
-  Option<Rc<PgHost>>,
-  Option<Rc<RefCell<crate::pl_host::SpiCache>>>,
-)> {
+) -> PgResult<(Option<Rc<PgHost>>, Option<Rc<RefCell<SpiCache>>>)> {
   let spi_cache = plan_uses_ext(plan).then(|| {
-    Rc::new(RefCell::new(crate::pl_host::SpiCache::new(
+    Rc::new(RefCell::new(SpiCache::new(
       ctx.auth.clone(),
       ctx
         .catalog
         .clone()
-        .unwrap_or_else(|| Rc::new(crate::engine::EmbedCatalog::default())),
+        .unwrap_or_else(|| Rc::new(EmbedCatalog::default())),
       ctx.guc.clone(),
-      ctx.budget,
       ctx.stmt_now_micro,
     )))
   });
@@ -320,10 +326,16 @@ async fn execute_query_plan_rc_outer(
       if let Some(cache) = &spi_cache
         && cache.borrow().needs_reload()
       {
-        let missing = cache.borrow().missing_table_li();
+        let (missing, catalog) = {
+          let guard_cache = cache.borrow();
+          (guard_cache.missing_table_li(), guard_cache.catalog())
+        };
         let mut guard = ctx.txn.lock().await;
         for table_id in missing {
-          cache.borrow_mut().load_table(&mut guard, table_id).await?;
+          if !cache.borrow().has_table(table_id) {
+            let (meta, row_li) = SpiCache::fetch_table(&catalog, &mut guard, table_id).await?;
+            cache.borrow_mut().insert_table(table_id, meta, row_li);
+          }
         }
         drop(guard);
         cache.borrow_mut().clear_missing();
@@ -336,41 +348,67 @@ async fn execute_query_plan_rc_outer(
   .await
 }
 
-pub(super) fn sql_outcome_to_plugin(outcome: SqlOutcome, max_row: u64) -> PluginSqlResult {
-  let limit = if max_row == 0 {
-    outcome.row_li.len()
-  } else {
-    usize::try_from(max_row).unwrap_or(usize::MAX)
+/// Executes a scan over an ephemeral mounted trigger transition table.
+pub(super) fn transition_scan_exec(
+  map: &TransitionTableMap,
+  plan_rc: &Rc<PlanIr>,
+  param_owned: &[OwnedDatum],
+  plan: &PlanRef<'_>,
+  scan: &anydb_plan::ScanNode,
+) -> Result<Option<Box<PhysExec>>, ExecError> {
+  let Some((meta, row_li)) = map.get(&scan.table_id) else {
+    return Ok(None);
   };
-  let col_name_li = outcome
-    .column_li
+  let projection = extract_col_ref_li(plan, scan.col_li.clone())?;
+  let mut out_ty: Vec<SqlType> = projection
     .iter()
-    .map(|col| col.name.clone())
+    .map(|cid| {
+      meta
+        .column(*cid)
+        .map_or(SqlType::Unknown, |col| col.pg_type)
+    })
     .collect();
-  let col_ty_li = outcome
-    .column_li
-    .iter()
-    .map(|col| OidMap::from_oid(Oid::new(col.type_oid)).unwrap_or(SqlType::Unknown))
-    .collect();
-  let total = u64::try_from(outcome.row_li.len()).unwrap_or(u64::MAX);
-  let row_li = outcome
-    .row_li
-    .into_iter()
-    .take(limit)
-    .map(|value_li| PluginSqlRow { value_li })
-    .collect();
-  let affected_row_cnt = outcome
-    .tag
-    .split_whitespace()
-    .last()
-    .and_then(|word| word.parse::<u64>().ok())
-    .unwrap_or(total);
-  PluginSqlResult {
-    col_name_li,
-    col_ty_li,
-    row_li,
-    affected_row_cnt,
+  for sys in &scan.sys_col_li {
+    out_ty.push(sys.sql_type());
   }
+  let idx_li: Vec<Option<usize>> = projection
+    .iter()
+    .map(|cid| {
+      meta
+        .column_li
+        .iter()
+        .position(|c| !c.dropped && c.col_id == *cid)
+    })
+    .collect();
+  let mut projected = Vec::with_capacity(row_li.len());
+  for raw in row_li {
+    let mut row = Vec::with_capacity(out_ty.len());
+    for pos in &idx_li {
+      row.push(
+        pos
+          .and_then(|i| raw.get(i))
+          .cloned()
+          .unwrap_or(OwnedDatum::Null),
+      );
+    }
+    for _ in &scan.sys_col_li {
+      row.push(OwnedDatum::Null);
+    }
+    projected.push(row);
+  }
+  let mut exec = PhysExec::Values(ValuesExec::new(out_ty.clone(), projected));
+  if let Some(expr) = scan.filter {
+    let pred = Predicate::Bound(ScalarExpr::Bound {
+      plan: Rc::clone(plan_rc),
+      expr,
+      slot: SlotValue {
+        param_li: param_owned.to_vec(),
+        ..SlotValue::default()
+      },
+    });
+    exec = PhysExec::Filter(FilterExec::new(Box::new(exec), pred, out_ty));
+  }
+  Ok(Some(Box::new(exec)))
 }
 
 /// Compiles `plan_rc` into a [`PhysExec`] tree backed by live `EngineCtx` leaves.
@@ -402,7 +440,7 @@ pub(super) fn compile_plan_rc_with_spi(
     outer,
   } = cfg;
   check_billing_privilege(&plan_rc, ctx.auth)?;
-  check_plan_table_priv(ctx.engine, ctx.auth, ctx.catalog, &plan_rc)?;
+  check_plan_table_priv(ctx.engine, ctx.auth, ctx.catalog.as_deref(), &plan_rc)?;
   // A covering GIN index answers its expression predicate exactly, so drop
   // that conjunct from the residual filter before compilation.
   let plan_rc = if gin.cover_li.is_empty() {
