@@ -1,28 +1,14 @@
-//! Admin endpoint and usage retention of one PostgreSQL topology.
+//! Usage forwarding and retention of one PostgreSQL topology.
 
-use core::{cell::RefCell, net::SocketAddr, time::Duration};
+use core::{cell::RefCell, time::Duration};
 use std::rc::Rc;
 
-use anydb::EngineCtx;
 use anydb_base::{TimeoutBudget, now_ms};
-use anydb_net::{CoreStat as ServerStat, Shutdown};
+use anydb_net::Shutdown;
 use anydb_usage::{UsageReceiver, UsageRollup};
-use hio::{
-  Either,
-  chan::{MAsyncRx, mpmc},
-  select, spawn_local,
-  sync::AbortSource,
-  time::sleep,
-};
+use hio::{Either, select, spawn_local, sync::AbortSource, time::sleep};
 
-use crate::{
-  admin::{
-    CoreStatReport, MetricsSnapshot,
-    http::{AdminState, serve_with_report_and_usage},
-  },
-  config::DaemonCfg,
-  error::Error,
-};
+use crate::config::DaemonCfg;
 
 /// Interval between in-memory usage bucket prunes.
 const USAGE_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
@@ -30,25 +16,6 @@ const USAGE_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 const HOUR_MS: u64 = 3_600_000;
 /// Milliseconds in one day.
 const DAY_MS: u64 = 86_400_000;
-
-/// Builds the admin metrics snapshot of one topology.
-pub(super) fn admin_snapshot(
-  cfg: &DaemonCfg,
-  engine: &Rc<EngineCtx>,
-  infra_core_cnt: usize,
-  worker_core_cnt: usize,
-) -> Rc<RefCell<MetricsSnapshot>> {
-  Rc::new(RefCell::new(MetricsSnapshot {
-    node_id: engine.node_id,
-    infra_core_cnt,
-    worker_core_cnt,
-    default_tenant_timeout_ms: {
-      let ms = cfg.engine.default_tenant_timeout.statement_ms;
-      (ms != 0).then_some(ms)
-    },
-    ..MetricsSnapshot::default()
-  }))
-}
 
 /// Spawns the usage forwarding and retention tasks of the first worker core.
 ///
@@ -96,51 +63,4 @@ pub(super) fn spawn_usage_rollup_task(
     }
   });
   usage_rollup
-}
-
-/// Inputs of the per-topology admin task.
-pub(super) struct AdminCtx {
-  /// Admin listener address.
-  pub(super) admin_addr: SocketAddr,
-  /// Metrics snapshot of the topology.
-  pub(super) snapshot: Rc<RefCell<MetricsSnapshot>>,
-  /// Engine of the first worker core.
-  pub(super) engine: Rc<EngineCtx>,
-  /// Per-core connection counters.
-  pub(super) stat_li: Rc<RefCell<Vec<ServerStat>>>,
-  /// Cross-core stat reports.
-  pub(super) report_rx: MAsyncRx<mpmc::Ring<CoreStatReport>>,
-  /// Live usage rollup served by `/v1/usage` and `/metrics`.
-  pub(super) usage_rollup: Rc<RefCell<UsageRollup>>,
-  /// Shutdown latch shared with the workers.
-  pub(super) stop: Shutdown,
-  /// First fatal admin failure, observed by the owning worker.
-  pub(super) error: Rc<RefCell<Option<Error>>>,
-}
-
-/// Spawns the admin endpoint and records its first fatal failure.
-pub(super) fn spawn_admin(ctx: AdminCtx) {
-  spawn_local(async move {
-    if let Err(err) = serve_with_report_and_usage(
-      ctx.admin_addr,
-      AdminState::new(
-        ctx.snapshot,
-        Some(Rc::clone(&ctx.engine.metric)),
-        Some(ctx.stat_li),
-        Some(ctx.report_rx),
-        Some(ctx.usage_rollup),
-      ),
-      ctx.stop.clone(),
-    )
-    .await
-    {
-      {
-        let mut slot = ctx.error.borrow_mut();
-        if slot.is_none() {
-          *slot = Some(err);
-        }
-      }
-      ctx.stop.trigger();
-    }
-  });
 }

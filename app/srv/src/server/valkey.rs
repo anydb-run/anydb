@@ -1,38 +1,34 @@
 //! Valkey listener assembly for one worker core.
 //!
 //! Each enabled listener binds its configured address and runs the generic
-//! [`CoreServer`] over [`ValkeyServer`]. A plaintext listener carries an
-//! immediate TLS acceptor only when the daemon enables TLS and supplies both
-//! the certificate and the key; Valkey has no in-band TLS upgrade frame, so a
-//! listener is either plain or encrypted for its whole lifetime.
+//! [`CoreServer`] over [`ValkeyServer`]. The control plane and data plane are
+//! assembled once per core through [`CoreClusterRuntime`], so the API v2
+//! keyspace layout, an explicit `keyspace_id` and the TiKV clients follow the
+//! same resolution as every other engine instead of a private copy. A plaintext
+//! listener carries an immediate TLS acceptor only when the daemon enables TLS
+//! and supplies both the certificate and the key; Valkey has no in-band TLS
+//! upgrade frame, so a listener is either plain or encrypted for its lifetime.
 
 #[cfg(feature = "mock")]
 use std::env::var;
-use std::{
-  cell::RefCell,
-  net::SocketAddr,
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use std::{cell::RefCell, net::SocketAddr, rc::Rc};
 
-use anydb::GrpcCompression;
-use anydb_base::{EngineKind, TimeoutBudget};
-use anydb_kv::KvBackend;
+use anydb::CoreClusterRuntime;
+use anydb_base::{EngineKind, KeyspaceId};
 use anydb_net::{CoreServer, NetListener, Shutdown, TlsAcceptorSlot, TlsMode};
-use anydb_tenant::{LEASE_RENEW_MARGIN_MS, TiKvTenantStore};
 #[cfg(feature = "mock")]
 use anydb_valkey_server::SharedMockValkey;
 use anydb_valkey_server::{
-  ActiveSessionTable, ValkeyAuth, ValkeyServer, ValkeyTenantStore, ValkeyTikvCfg, ValkeyTikvConn,
-  connect_tikv, core_cfg,
+  ActiveSessionTable, TiKvClient, ValkeyAuth, ValkeyServer, ValkeyTenantStore, core_cfg,
 };
-use hio::{JoinHandle, net::current_net_core, select, spawn_local, sync::AbortSource, time::sleep};
+use hio::{net::current_net_core, spawn_local};
 
 use super::{lease_core_id, tls_acceptor};
 use crate::{
   config::{DaemonCfg, EngineCfg},
   error::{Error, Result},
   net_tune::listener_cfg,
+  server::{bootstrap::ListenerHandle, lease::spawn_lease_renew_task},
 };
 
 /// Resident tenants one worker core keeps for Valkey logins.
@@ -40,11 +36,6 @@ const AUTH_TENANT_CAP: usize = 64;
 /// Default tenant seeded for standalone Valkey listeners.
 #[cfg(feature = "mock")]
 const DEFAULT_VK_TENANT: &str = "anydb";
-/// Interval between durable connection lease renewals.
-const LEASE_RENEW_STEP: Duration = Duration::from_millis(LEASE_RENEW_MARGIN_MS / 2);
-
-/// One spawned Valkey listener task.
-type Handle = JoinHandle<Result<()>>;
 
 /// Core-local (thread-local) shared mock cluster handle for this worker core.
 #[cfg(feature = "mock")]
@@ -60,9 +51,23 @@ fn shared_mock_valkey() -> SharedMockValkey {
   })
 }
 
-type ValkeyRuntimeState = (Rc<ValkeyAuth>, Rc<ActiveSessionTable>);
+/// Data-plane client and resolved keyspace of one core-local Valkey runtime.
+#[derive(Clone)]
+struct ValkeyData {
+  client: TiKvClient,
+  keyspace_id: KeyspaceId,
+  prefix: String,
+}
 
-/// Core-local (thread-local) shared auth plane and active-session registry for sibling listeners.
+/// Auth plane, active-session registry and optional data plane of one core.
+#[derive(Clone)]
+struct ValkeyRuntime {
+  auth: Rc<ValkeyAuth>,
+  active: Rc<ActiveSessionTable>,
+  data: Option<ValkeyData>,
+}
+
+/// Core-local shared auth plane and active-session registry for sibling listeners.
 ///
 /// The lease task is started only while the runtime is first installed, so a
 /// single-threaded daemon with several worker cores never derives duplicate
@@ -72,16 +77,16 @@ async fn shared_valkey_runtime(
   cluster_node_id: u32,
   lease_slot: u32,
   stop: &Shutdown,
-) -> Result<ValkeyRuntimeState> {
+) -> Result<ValkeyRuntime> {
   thread_local! {
-    static VK_RUNTIME: RefCell<Option<ValkeyRuntimeState>> = const { RefCell::new(None) };
+    static VK_RUNTIME: RefCell<Option<ValkeyRuntime>> = const { RefCell::new(None) };
   }
   if let Some(existing) = VK_RUNTIME.with(|slot| slot.borrow().clone()) {
     return Ok(existing);
   }
-  let store = valkey_tenant_store(cfg).await?;
+  let (store, data) = valkey_plane(cfg).await?;
   #[cfg(feature = "mock")]
-  let auth = if cfg.engine.pd_endpoint_li.is_empty() {
+  let auth = if data.is_none() {
     let passwd = var("ANYDB_VALKEY_PASSWORD").ok();
     ValkeyAuth::with_tikv_default(
       AUTH_TENANT_CAP,
@@ -97,19 +102,47 @@ async fn shared_valkey_runtime(
   #[cfg(not(feature = "mock"))]
   let auth = ValkeyAuth::with_tikv_node(AUTH_TENANT_CAP, store, cluster_node_id, lease_slot);
   let auth = auth.map_err(|err| Error::Server(err.to_string()))?;
-  let pair = (Rc::new(auth), Rc::new(ActiveSessionTable::new()));
-  spawn_lease_task(Rc::clone(&pair.0), stop);
+  let runtime = ValkeyRuntime {
+    auth: Rc::new(auth),
+    active: Rc::new(ActiveSessionTable::new()),
+    data,
+  };
+  spawn_lease_renew_task(Rc::clone(&runtime.auth), "valkey", stop);
   VK_RUNTIME.with(|slot| {
-    *slot.borrow_mut() = Some(pair.clone());
+    *slot.borrow_mut() = Some(runtime.clone());
   });
-  Ok(pair)
+  Ok(runtime)
 }
 
-/// Builds the tenant control-plane store over the configured backend.
-async fn valkey_tenant_store(cfg: &DaemonCfg) -> Result<ValkeyTenantStore> {
-  if let Some(tikv_cfg) = tikv_cfg_of(cfg) {
-    let conn = shared_tikv_valkey(&tikv_cfg).await?;
-    return Ok(TiKvTenantStore::new(KvBackend::TiKv(conn.sys_client)));
+/// Resolves the control-plane store and optional data plane once per core.
+///
+/// A real deployment reuses [`CoreClusterRuntime`] for the keyspace layout and
+/// the TiKV clients. The deterministic simulator keeps its thread-local store
+/// so a standalone `--mock` listener never allocates a cluster runtime.
+async fn valkey_plane(cfg: &DaemonCfg) -> Result<(ValkeyTenantStore, Option<ValkeyData>)> {
+  if !cfg.engine.pd_endpoint_li.is_empty() {
+    let runtime = shared_cluster_runtime(cfg).await?;
+    let store = runtime.sys_tenant_store().map_err(Error::Engine)?;
+    let backend = runtime
+      .keyspace()
+      .engine(EngineKind::Valkey)
+      .ok_or_else(|| Error::Server(String::from("the valkey data keyspace was not resolved")))?;
+    let client = backend
+      .tikv_client()
+      .ok_or_else(|| Error::Server(String::from("the valkey data plane is not cluster-backed")))?
+      .clone();
+    let codec = runtime
+      .keyspace()
+      .engine_codec(EngineKind::Valkey)
+      .ok_or_else(|| Error::Server(String::from("the valkey keyspace codec is missing")))?;
+    return Ok((
+      store,
+      Some(ValkeyData {
+        client,
+        keyspace_id: codec.id(),
+        prefix: codec.name().to_owned(),
+      }),
+    ));
   }
   #[cfg(feature = "mock")]
   {
@@ -118,7 +151,7 @@ async fn valkey_tenant_store(cfg: &DaemonCfg) -> Result<ValkeyTenantStore> {
     } else {
       cfg.engine.keyspace.as_str()
     };
-    Ok(shared_mock_valkey().tenant_store(prefix))
+    Ok((shared_mock_valkey().tenant_store(prefix), None))
   }
   #[cfg(not(feature = "mock"))]
   {
@@ -128,76 +161,23 @@ async fn valkey_tenant_store(cfg: &DaemonCfg) -> Result<ValkeyTenantStore> {
   }
 }
 
-/// Core-local (thread-local) shared control-plane and data-plane clients.
-async fn shared_tikv_valkey(cfg: &ValkeyTikvCfg) -> Result<ValkeyTikvConn> {
+/// Core-local shared cluster runtime reused by every Valkey listener.
+async fn shared_cluster_runtime(cfg: &DaemonCfg) -> Result<Rc<CoreClusterRuntime>> {
   thread_local! {
-    static VK_TIKV: RefCell<Option<ValkeyTikvConn>> = const { RefCell::new(None) };
+    static VK_CLUSTER: RefCell<Option<Rc<CoreClusterRuntime>>> = const { RefCell::new(None) };
   }
-  if let Some(existing) = VK_TIKV.with(|slot| slot.borrow().clone()) {
+  if let Some(existing) = VK_CLUSTER.with(|slot| slot.borrow().clone()) {
     return Ok(existing);
   }
-  let handle = connect_tikv(cfg)
-    .await
-    .map_err(|err| Error::Server(err.to_string()))?;
-  let out = VK_TIKV.with(|slot| {
-    let mut guard = slot.borrow_mut();
-    guard.get_or_insert_with(|| handle).clone()
+  let runtime = Rc::new(
+    CoreClusterRuntime::connect_real(&cfg.engine, &[EngineKind::Valkey])
+      .await
+      .map_err(Error::Engine)?,
+  );
+  VK_CLUSTER.with(|slot| {
+    *slot.borrow_mut() = Some(Rc::clone(&runtime));
   });
-  Ok(out)
-}
-
-/// Builds the Valkey PD/TiKV connection config when `pd_endpoint_li` is non-empty.
-fn tikv_cfg_of(cfg: &DaemonCfg) -> Option<ValkeyTikvCfg> {
-  if cfg.engine.pd_endpoint_li.is_empty() {
-    return None;
-  }
-  Some(ValkeyTikvCfg {
-    pd_endpoint_li: cfg.engine.pd_endpoint_li.clone(),
-    keyspace: cfg.engine.keyspace.clone(),
-    keyspace_id: cfg.engine.keyspace_id,
-    auto_create_keyspace: cfg.engine.auto_create_keyspace,
-    grpc_gzip: cfg.engine.grpc_compression.mode == GrpcCompression::Gzip,
-    grpc_gzip_level: cfg.engine.grpc_compression.gzip_level,
-    grpc_compress_min_byte: cfg.engine.grpc_compression.compress_min_byte,
-    grpc_max_decode_byte: cfg.engine.grpc_compression.max_decode_byte,
-    grpc_accept_encoding: cfg.engine.grpc_compression.accept_encoding,
-  })
-}
-
-/// Renews active quota slices and expires disconnect-grace rows of one core.
-fn spawn_lease_task(auth: Rc<ValkeyAuth>, stop: &Shutdown) {
-  let abort_src = AbortSource::new();
-  let abort_tok = abort_src.token();
-  let renew_stop = stop.clone();
-  spawn_local(async move {
-    select(
-      async {
-        loop {
-          sleep(LEASE_RENEW_STEP).await;
-          let budget = TimeoutBudget::new(Some(Instant::now() + LEASE_RENEW_STEP), None, None);
-          if auth.plane().active_lease_cnt() > 0
-            && let Err(err) = auth.plane().renew_active_lease_li(budget, &abort_tok).await
-          {
-            log::debug!("anydbd: valkey connection lease renewal failed: {err}");
-          }
-          // Expire slices kept for the disconnect grace even when no active
-          // lease remains, so an idle core returns its quota instead of pinning it.
-          if let Err(err) = auth
-            .plane()
-            .flush_disconnect_grace(budget, &abort_tok)
-            .await
-          {
-            log::debug!("anydbd: valkey disconnect grace flush failed: {err}");
-          }
-        }
-      },
-      async {
-        renew_stop.wait().await;
-        abort_src.abort();
-      },
-    )
-    .await;
-  });
+  Ok(runtime)
 }
 
 /// Binds the plaintext and TLS listeners of the Valkey engine.
@@ -208,13 +188,12 @@ pub(crate) async fn spawn_listener_li(
   cluster_node_id: u32,
   core_id: u32,
   stop: &Shutdown,
-) -> Result<Vec<Handle>> {
+) -> Result<Vec<ListenerHandle>> {
   let mut handle_li = Vec::new();
   let node_id = u64::from(cfg.engine.node_id.unwrap_or(0));
-  let tikv_cfg = tikv_cfg_of(cfg);
   let lease_slot = lease_core_id(core_id, EngineKind::Valkey)?;
-  let (auth, active) = shared_valkey_runtime(cfg, cluster_node_id, lease_slot, stop).await?;
-  let plain_server = attach_mock_backend(build_server(&auth, &active, node_id), cfg);
+  let runtime = shared_valkey_runtime(cfg, cluster_node_id, lease_slot, stop).await?;
+  let plain_server = attach_planes(build_server(&runtime, node_id), &runtime, cfg);
   let plain_server = if cfg.engine.tls_mode == TlsMode::Require
     && cfg.engine.tls_cert.is_some()
     && cfg.engine.tls_key.is_some()
@@ -224,29 +203,29 @@ pub(crate) async fn spawn_listener_li(
   } else {
     plain_server
   };
-  handle_li.push(spawn_listener(
-    engine_cfg.plain_listen,
-    plain_server,
-    tikv_cfg.clone(),
-    stop,
-  )?);
+  handle_li.push(spawn_listener(engine_cfg.plain_listen, plain_server, stop)?);
   if let Some(addr) = engine_cfg.tls_listen {
     let slot = tls_acceptor(cfg, tls_slot)?;
-    let tls_server = attach_mock_backend(build_server(&auth, &active, node_id), cfg).with_tls(slot);
-    handle_li.push(spawn_listener(addr, tls_server, tikv_cfg, stop)?);
+    let tls_server = attach_planes(build_server(&runtime, node_id), &runtime, cfg).with_tls(slot);
+    handle_li.push(spawn_listener(addr, tls_server, stop)?);
   }
   Ok(handle_li)
 }
 
 /// Builds one server sharing the core-local auth plane and active-session registry.
-fn build_server(
-  auth: &Rc<ValkeyAuth>,
-  active: &Rc<ActiveSessionTable>,
-  node_id: u64,
-) -> ValkeyServer {
-  ValkeyServer::from_shared(Rc::clone(auth))
-    .with_shared_active_table(Rc::clone(active))
+fn build_server(runtime: &ValkeyRuntime, node_id: u64) -> ValkeyServer {
+  ValkeyServer::from_shared(Rc::clone(&runtime.auth))
+    .with_shared_active_table(Rc::clone(&runtime.active))
     .with_node_id(node_id)
+}
+
+/// Attaches the resolved data plane and the standalone mock store, if any.
+fn attach_planes(server: ValkeyServer, runtime: &ValkeyRuntime, cfg: &DaemonCfg) -> ValkeyServer {
+  let server = match &runtime.data {
+    Some(data) => server.with_tikv_prefix(data.client.clone(), data.keyspace_id, &data.prefix),
+    None => server,
+  };
+  attach_mock_backend(server, cfg)
 }
 
 /// Attaches the in-memory store of a standalone `--mock` listener without PD.
@@ -273,24 +252,13 @@ fn attach_mock_backend(server: ValkeyServer, _cfg: &DaemonCfg) -> ValkeyServer {
 /// Serves one bound Valkey listener until shutdown.
 fn spawn_listener(
   addr: SocketAddr,
-  mut server: ValkeyServer,
-  tikv_cfg: Option<ValkeyTikvCfg>,
+  server: ValkeyServer,
   stop: &Shutdown,
-) -> Result<Handle> {
+) -> Result<ListenerHandle> {
   let core = current_net_core();
   let listener = NetListener::bind_tcp(core, addr, listener_cfg()).map_err(Error::Net)?;
   let worker_stop = stop.clone();
   Ok(spawn_local(async move {
-    if let Some(cfg) = tikv_cfg {
-      let conn = match shared_tikv_valkey(&cfg).await {
-        Ok(conn) => conn,
-        Err(err) => {
-          worker_stop.trigger();
-          return Err(err);
-        }
-      };
-      server = server.with_tikv_prefix(conn.data_client, conn.keyspace_id, &conn.prefix);
-    }
     let hook = server.hook();
     let mut core = CoreServer::with_hook(listener, server, hook, core_cfg(), worker_stop.clone())
       .map_err(Error::Net)?;
