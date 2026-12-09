@@ -52,7 +52,8 @@ fn nested_part(
   leaf_phys: i64,
 ) -> PartResult<Partition> {
   let sub = PartitionScheme::new(
-    SchemeCfg::new("sub", 2, 2, vec![ColId::new(1)], PartitionStrategy::List),
+    SchemeCfg::new("sub", 2, 2, vec![ColId::new(1)], PartitionStrategy::List)
+      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
     vec![Partition::new(
       PartitionMeta::new(leaf_name, leaf_table_id, leaf_phys),
       PartBound::List {
@@ -78,7 +79,8 @@ fn range_scheme(part_li: Vec<Partition>, with_default: bool) -> PartResult<Parti
     part_li.push(default_part("d", 99, 9_999));
   }
   PartitionScheme::new(
-    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range),
+    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range)
+      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
     part_li,
   )
 }
@@ -89,7 +91,8 @@ fn list_scheme(part_li: Vec<Partition>, with_default: bool) -> PartResult<Partit
     part_li.push(default_part("d", 99, 9_999));
   }
   PartitionScheme::new(
-    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::List),
+    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::List)
+      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
     part_li,
   )
 }
@@ -199,7 +202,8 @@ fn attach_validation_rejects_invalid_candidates_before_commit() -> TestResult {
   ));
 
   let detached_child = PartitionScheme::new(
-    SchemeCfg::new("sub", 2, 2, vec![ColId::new(1)], PartitionStrategy::List),
+    SchemeCfg::new("sub", 2, 2, vec![ColId::new(1)], PartitionStrategy::List)
+      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
     vec![Partition::new(
       PartitionMeta {
         state: PartitionState::Detached,
@@ -224,7 +228,8 @@ fn attach_validation_rejects_invalid_candidates_before_commit() -> TestResult {
   ));
 
   let empty_sub = PartitionScheme::new(
-    SchemeCfg::new("sub", 2, 2, vec![ColId::new(1)], PartitionStrategy::List),
+    SchemeCfg::new("sub", 2, 2, vec![ColId::new(1)], PartitionStrategy::List)
+      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
     Vec::new(),
   )?;
   let nested = Partition::new(

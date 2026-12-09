@@ -114,7 +114,8 @@ pub fn pk_point_col_li<'a>(meta: &'a TableMeta, pred_li: &[IndexPredicate]) -> O
 /// column by column, so the selector skips them instead of guessing a key
 /// layout.
 pub fn is_plain_btree(index: &IndexMeta) -> bool {
-  index.state.is_public()
+  index.is_btree()
+    && index.state.is_public()
     && index.pred_raw.is_none()
     && index.expr_raw.is_none()
     && index.key_attr_li.iter().all(IndexKeyAttr::is_default)

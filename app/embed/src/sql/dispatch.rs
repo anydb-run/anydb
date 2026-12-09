@@ -139,22 +139,6 @@ impl EmbedSqlSession {
       if command_starts(text, "ANALYZE") || command_starts(text, "ANALYSE") {
         return pinned(|| self.exec_analyze(text, budget, abort)).await;
       }
-      // These commands are accepted for protocol compatibility. `VACUUM`,
-      // `REINDEX` and `CLUSTER` are no-ops: TiKV MVCC garbage collection and
-      // index maintenance run automatically, so there is no local heap to
-      // rewrite. `COMMENT` is parsed but the embedded catalog stores no
-      // comments, so the tag is returned without a catalog write.
-      for (kw, tag) in [
-        ("REINDEX", "REINDEX"),
-        ("VACUUM", "VACUUM"),
-        ("CLUSTER", "CLUSTER"),
-        ("COMMENT", "COMMENT"),
-      ] {
-        if command_starts(text, kw) {
-          self.out_tag = String::from(tag);
-          return Ok(());
-        }
-      }
       if eq_kw(text, "BEGIN")
         || starts_with_kw(text, "BEGIN")
         || util::has_kw_prefix(text, &["START", "TRANSACTION"])
@@ -178,22 +162,6 @@ impl EmbedSqlSession {
       }
       if starts_with_kw(text, "CLOSE") {
         return self.exec_close(text);
-      }
-
-      if starts_with_kw(text, "WITH")
-        && pinned(|| {
-          self.exec_cte_dml(CteDmlReq {
-            text,
-            budget,
-            abort,
-            max_row,
-            param_li: param_li.clone(),
-            result_fmt_li,
-          })
-        })
-        .await?
-      {
-        return Ok(());
       }
 
       if is_tier2_candidate(text) {

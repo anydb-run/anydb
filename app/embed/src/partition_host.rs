@@ -141,35 +141,47 @@ impl<'a> EmbedPartitionHost<'a> {
     let backend = self.engine.try_kv_backend()?;
     // Every partition of one fan-out observes the same snapshot timestamp, so
     // a concurrent commit cannot make the sibling scans disagree on row
-    // visibility.
+    // visibility. Sibling scans run as independent core-local tasks so the
+    // fan-out latency is the slowest partition instead of their sum.
     let ts = backend.tso().await?;
-    let mut out = Vec::with_capacity(req_li.len());
+    let mut handle_li = Vec::with_capacity(req_li.len());
     for req in req_li {
-      let (begin, end) = scan_bound(&req);
-      let limit = req.limit.unwrap_or(u32::MAX);
-      let pair_li = backend
-        .scan(KvScanReq {
-          begin,
-          end,
-          limit,
-          ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: LocalHipStr::borrowed("internal_partition"),
-          budget: req.budget,
-          now: Instant::now(),
+      let backend = backend.clone();
+      handle_li.push(hio::spawn_local(async move {
+        let (begin, end) = scan_bound(&req);
+        let limit = req.limit.unwrap_or(u32::MAX);
+        let pair_li = backend
+          .scan(KvScanReq {
+            begin,
+            end,
+            limit,
+            ts,
+            mode: ReadMode::Leader,
+            busy_threshold_ms: 0,
+            not_fill_cache: true,
+            request_source: LocalHipStr::borrowed("internal_partition"),
+            budget: req.budget,
+            now: Instant::now(),
+          })
+          .await?;
+        let exhausted = pair_li.len() < limit as usize;
+        Ok::<_, anydb_kv::KvError>(ScanPartOutcome {
+          phys_table_id: req.phys_table_id,
+          row_li: pair_li
+            .into_iter()
+            .map(|(key, value)| ScanRow { key, value })
+            .collect(),
+          exhausted,
         })
-        .await?;
-      let exhausted = pair_li.len() < limit as usize;
-      out.push(ScanPartOutcome {
-        phys_table_id: req.phys_table_id,
-        row_li: pair_li
-          .into_iter()
-          .map(|(key, value)| ScanRow { key, value })
-          .collect(),
-        exhausted,
-      });
+      }));
+    }
+    let mut out = Vec::with_capacity(handle_li.len());
+    for handle in handle_li {
+      out.push(
+        handle
+          .await
+          .map_err(|err| Error::Session(err.to_string()))??,
+      );
     }
     Ok(out)
   }
@@ -315,6 +327,28 @@ impl<'a> EmbedPartitionHost<'a> {
     }
     let mut meta = self.root_meta()?;
     meta.table_version = meta.table_version.saturating_add(1);
+    // Re-read the durable root descriptor before committing. The version CAS in
+    // `put_table_with_gc` is the final authority, but checking here reports a
+    // concurrent partition DDL as such instead of as a generic commit conflict,
+    // and rejects a transition whose expected catalog version is already behind
+    // the durable descriptor.
+    let backend = self.engine.try_kv_backend()?;
+    let fresh = anydb_ddl::load_table(
+      &backend,
+      self.tenant_id,
+      self.db_id,
+      meta.schema_id.get(),
+      meta.table_id.get(),
+      budget,
+    )
+    .await
+    .map_err(Error::Ddl)?;
+    if fresh.is_none_or(|current| current.table_version.checked_add(1) != Some(meta.table_version))
+    {
+      return Err(Error::Session(String::from(
+        "concurrent partition ddl changed the table version",
+      )));
+    }
     let mut task_li = Vec::with_capacity(req.destroy_phys_li.len());
     for phys in &req.destroy_phys_li {
       let task_id = self.engine.tso.tso().await?;

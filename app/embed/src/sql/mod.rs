@@ -5,7 +5,7 @@
 //! partition routing + GIN maintenance, and DDL mutates `EngineCtx` catalog
 //! while invalidating cached snapshots and plans via `catalog_epoch`.
 
-use anydb_parser::{CreateObject, Node, NodeId};
+use anydb_parser::{CreateObject, Node};
 use anydb_pg_proto::pg_error;
 
 use crate::{
@@ -25,7 +25,6 @@ pub(crate) mod util;
 
 use core::{
   cell::{OnceCell, RefCell},
-  fmt::Write as _,
   future::Future,
   mem::take,
   pin::Pin,
@@ -39,13 +38,13 @@ use anydb_base::{
   SqlType, TenantId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso, UsageSlice,
   now_us,
 };
-use anydb_catalog::{BoundedLru, DatabaseMeta, SchemaFence, TableMeta};
+use anydb_catalog::{DatabaseMeta, SchemaFence, TableMeta};
 use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
 use anydb_exec::UsageAccumulator;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
 use anydb_fts::TiKvGinStore;
-use anydb_parser::{CopyDirection, Expr, Parsed, Span, Stmt, StmtId, WithClause, parse};
-use anydb_pg_binder::{bind_sql, rls::Cmd as RlsCmd};
+use anydb_parser::{CopyDirection, Expr, Parsed, Stmt, StmtId, parse};
+use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
   OidMap, PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
@@ -66,7 +65,11 @@ use anydb_pg_server::notify::{
 };
 use anydb_plan::{
   BindContext, CatalogView, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta,
-  RoleContext, StmtKind, opt::prune_columns, resolve_role_member,
+  RoleContext, StmtKind,
+  opt::prune_columns,
+  plan_cache::{PlanKey, PlanScope, SharedPlanCache, shared_plan_cache},
+  resolve_role_member,
+  rls::Cmd as RlsCmd,
 };
 use anydb_plpgsql::{ExprAst as PlExprAst, Stmt as PlStmt};
 use anydb_plugin_spi::PluginScope;
@@ -553,8 +556,7 @@ pub struct EmbedSqlSession {
   cached_epoch: u64,
   cached_catalog: Option<Rc<EmbedCatalog>>,
   plan_cache_epoch: u64,
-  plan_cache: Option<BoundedLru<String, Rc<CachedPlanEntry>>>,
-  plan_key_buf: String,
+  plan_cache: Option<SharedPlanCache<CachedPlanEntry>>,
   col_name_li: Vec<String>,
   col_ty_li: Vec<SqlType>,
   col_tymod_li: Vec<i32>,
@@ -690,29 +692,8 @@ struct DispatchReq<'a> {
   result_fmt_li: &'a [FormatCode],
 }
 
-/// One data-modifying CTE statement plus its execution budget.
-struct CteDmlReq<'a> {
-  text: &'a str,
-  budget: TimeoutBudget,
-  abort: &'a AbortToken,
-  max_row: Option<usize>,
-  param_li: Vec<OwnedDatum>,
-  result_fmt_li: &'a [FormatCode],
-}
-
-/// Materialized result of one modifying CTE.
-struct CteOutput<'a> {
-  col_name_li: &'a [String],
-  col_ty_li: &'a [SqlType],
-  buf: &'a [u8],
-  span_li: &'a [(u32, u32)],
-  row_cnt: usize,
-  col_cnt: usize,
-}
-
 // Submodules split from this facade by responsibility.
 mod copy;
-mod cte;
 mod cursor_exec;
 mod diag;
 mod dispatch;

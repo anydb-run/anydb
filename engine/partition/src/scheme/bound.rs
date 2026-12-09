@@ -360,15 +360,14 @@ pub(crate) fn observe_kind(
     return Err(Error::InvalidBound("partition bound has too many columns"));
   };
   match slot {
-    None => {
-      *slot = Some(actual);
-      Ok(())
-    }
     Some(expected) if *expected == actual => Ok(()),
     Some(expected) => Err(Error::PartitionKeyType {
       column: position + 1,
       expected: expected.name(),
       actual: actual.name(),
     }),
+    None => Err(Error::InvalidBound(
+      "partition bound refers to a key column without a declared value family",
+    )),
   }
 }

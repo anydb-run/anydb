@@ -20,7 +20,8 @@ pub fn range_part(name: &str, table_id: u64, phys: i64, lower: i64, upper: i64) 
 /// Builds a one-column range scheme.
 pub fn range_scheme(part_li: Vec<Partition>) -> Result<PartitionScheme> {
   PartitionScheme::new(
-    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range),
+    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range)
+      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
     part_li,
   )
 }

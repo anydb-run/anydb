@@ -6,9 +6,10 @@ use anydb_catalog::{
   TableMeta,
 };
 use anydb_partition::PartitionStrategy;
-use anydb_pg_binder::rls::RlsPolicy;
 use anydb_pg_err::OidMap;
-use anydb_plan::{ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta};
+use anydb_plan::{
+  ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta, rls::RlsPolicy,
+};
 use anydb_trigger::TriggerMeta;
 
 use super::{

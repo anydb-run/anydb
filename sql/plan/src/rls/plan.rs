@@ -4,8 +4,8 @@ use anydb_base::{RoleId, SQLSTATE_INSUFFICIENT_PRIVILEGE, ScopeId};
 use ihash::HashMap;
 
 use super::{
-  CheckBranch, Cmd, PlanCacheKey, PolicyCmd, RlsError, RlsExpr, RlsResult, SecurityBarrier,
-  SecurityMode,
+  CheckBranch, Cmd, PlanCacheKey, PolicyCmd, RlsError, RlsExpr, RlsResult, RlsSecurity,
+  SecurityBarrier,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +31,7 @@ pub struct RlsPlan {
   /// Whether row policies were bypassed by privilege, ownership or `rls_enabled=false`.
   pub bypassed: bool,
   /// View security context.
-  pub security: SecurityMode,
+  pub security: RlsSecurity,
   /// Error reported when the combined check rejects a row.
   pub(super) check_err: Option<RlsError>,
 }

@@ -5,8 +5,8 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EffectiveTimeout, RoleId, TenantId, TimeoutCfg};
 use anydb_engine_spi::SessionIdentity;
-use anydb_pg_binder::rls::Cmd as RlsCmd;
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi, TransactionStatus};
+use anydb_plan::rls::Cmd as RlsCmd;
 use hio_sync::AbortSource;
 
 use crate::{

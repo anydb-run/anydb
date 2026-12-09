@@ -157,7 +157,8 @@ fn default_part(name: &str, table_id: u64, phys: i64) -> Partition {
 
 fn scheme() -> PartResult<PartitionDirectory> {
   Ok(PartitionDirectory::new(PartitionScheme::new(
-    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range),
+    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range)
+      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
     vec![
       range_part("p1", 11, 101, 1, 10),
       default_part("d", 99, 9_999),

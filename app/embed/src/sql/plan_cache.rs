@@ -1,11 +1,13 @@
-//! Bound plan cache and plan lookup.
+//! Bound plan cache and plan lookup over the shared `anydb_plan` cache.
+
+use anydb_base::EngineKind;
 
 use super::{prelude::*, *};
 
 impl EmbedSqlSession {
   pub(super) fn ensure_plan_cache(&mut self, epoch: u64) {
     if self.plan_cache_epoch != epoch {
-      self.plan_cache = BoundedLru::new(PLAN_CACHE_CAP).ok();
+      self.plan_cache = Some(shared_plan_cache(PLAN_CACHE_CAP));
       self.plan_cache_epoch = epoch;
     }
   }
@@ -18,31 +20,36 @@ impl EmbedSqlSession {
       .unwrap_or_else(|| self.default_guc("timezone"))
   }
 
-  pub(super) fn format_plan_key(&mut self, sql: &str) {
-    self.plan_key_buf.clear();
+  /// Session facts that make a cached plan invalid when they change.
+  fn plan_scope(&self, epoch: u64) -> PlanScope {
     let search_path = self
       .guc
       .get("search_path")
       .map_or("\"$user\", public", String::as_str);
     let tz = self.guc.get("timezone").map_or(TIME_ZONE, String::as_str);
-    let _ = write!(
-      self.plan_key_buf,
-      "{}:{}:{}:{}:{}",
-      self.auth.role_id.get(),
-      u8::from(self.bypass_rls),
-      search_path,
-      tz,
-      sql
-    );
+    PlanScope::new(
+      EngineKind::Pg,
+      epoch,
+      self.auth.tenant_id,
+      self.auth.db_id,
+      self.auth.role_id,
+      self.bypass_rls,
+    )
+    .with_path(search_path)
+    .with_time_zone(tz)
+  }
+
+  fn plan_key(&self, epoch: u64, sql: &str) -> PlanKey {
+    PlanKey::new(self.plan_scope(epoch), Vec::new(), sql)
   }
 
   pub(super) fn lookup_plan_cache(&mut self, epoch: u64, sql: &str) -> Option<Rc<CachedPlanEntry>> {
     self.ensure_plan_cache(epoch);
-    self.format_plan_key(sql);
+    let key = self.plan_key(epoch, sql);
     self
       .plan_cache
       .as_ref()
-      .and_then(|cache| cache.get(&self.plan_key_buf))
+      .and_then(|cache| cache.borrow_mut().get(&key))
   }
 
   pub(super) fn build_cached_entry(
@@ -121,13 +128,16 @@ impl EmbedSqlSession {
     let rewritten = rewrite_session_user(sql);
     let mut raw_plan = bind_sql(catalog, ctx, role, rewritten.as_ref()).map_err(plan_diag)?;
     let _ = prune_columns(&mut raw_plan);
+    util::fold_literal_cast(&mut raw_plan);
     let plan = Rc::new(raw_plan);
     let can_fast_exec = is_query_or_dml_plan(&plan)
       && !is_simple_select_call(sql)
       && try_exec_repl_pub_query(&self.engine, &self.auth, sql).is_none();
     let entry = self.build_cached_entry(sql, plan, can_fast_exec, catalog);
     if let Some(cache) = self.plan_cache.as_ref() {
-      cache.insert(self.plan_key_buf.clone(), Rc::clone(&entry));
+      cache
+        .borrow_mut()
+        .insert(self.plan_key(epoch, sql), Rc::clone(&entry));
     }
     Ok(entry)
   }

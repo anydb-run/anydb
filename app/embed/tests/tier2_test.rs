@@ -7,9 +7,9 @@ use anydb::{
   tier2::{PartitionRoot, Tier2State},
 };
 use anydb_base::{DatabaseId, TenantId};
-use anydb_pg_binder::rls::{Cmd as RlsCmd, PolicyCmd, RlsExpr, RlsPolicy};
 use anydb_pg_proto::PgResult;
 use anydb_pg_server::notify::Notification;
+use anydb_plan::rls::{Cmd as RlsCmd, PolicyCmd, RlsExpr, RlsPolicy};
 use anydb_trigger::{Event as TriggerEvent, Timing as TriggerTiming};
 use hio::MockRuntime;
 

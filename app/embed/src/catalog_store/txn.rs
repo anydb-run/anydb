@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use anydb_base::TimeoutBudget;
 use anydb_catalog::{
-  Catalog, Error as AnydbCatalogError, MetaKind, TableExtList, TableKey, TableMeta,
+  Catalog, Error as AnydbCatalogError, MetaKind, ObjHeader, TableExtList, TableKey, TableMeta,
   commit_mutation_li_at, db_key, gc_task_key, meta_object_key, obj_key, oid_key, oid_value,
 };
 use anydb_ddl::GcTask;
@@ -94,20 +94,31 @@ pub(crate) async fn put_table_with_gc(
     task.drop_start_ts = start_ts;
   }
   let db_row_key = db_key(meta.tenant_id.get(), meta.db_id.get());
-  let raw = backend
+  let obj = obj_key(
+    meta.tenant_id.get(),
+    meta.db_id.get(),
+    meta.schema_id.get(),
+    meta.table_id.get(),
+  );
+  // Read the database row and the current descriptor at the transaction start
+  // timestamp. The descriptor version and catalog epoch give the commit an
+  // explicit CAS instead of relying only on optimistic write-write detection,
+  // which cannot see a concurrent writer that touched the same key before this
+  // transaction started.
+  let raw_li = backend
     .get(GetReq {
-      key_li: vec![db_row_key.clone()],
+      key_li: vec![db_row_key.clone(), obj.clone()],
       ts: start_ts,
       mode: ReadMode::Leader,
       budget,
       now: Instant::now(),
       request_source: Some("internal_ddl".into()),
     })
-    .await?
-    .into_iter()
-    .next()
-    .flatten();
-  if raw.is_none() {
+    .await?;
+  let mut raw_iter = raw_li.into_iter();
+  let db_raw = raw_iter.next().flatten();
+  let obj_raw = raw_iter.next().flatten();
+  if db_raw.is_none() {
     return Err(Error::Catalog(AnydbCatalogError::DatabaseNotFound {
       tenant_id: meta.tenant_id,
       db_id: meta.db_id,
@@ -115,15 +126,37 @@ pub(crate) async fn put_table_with_gc(
   }
   let key = TableKey::new(meta.tenant_id, meta.db_id, meta.schema_id, meta.table_id);
   let observed = catalog.cache().observed_epoch(key);
-  let obj = obj_key(
-    meta.tenant_id.get(),
-    meta.db_id.get(),
-    meta.schema_id.get(),
-    meta.table_id.get(),
-  );
+  let assertion = match obj_raw.as_deref().map(ObjHeader::decode).transpose()? {
+    Some(header) => {
+      // A descriptor version never moves backwards. A multi-action
+      // `ALTER TABLE` may bump it by more than one before persisting, and an
+      // extension snapshot rewrite commits at the version the descriptor
+      // already reached, so allow any non-regressing version.
+      if header.table_version > meta.table_version {
+        return Err(Error::Catalog(AnydbCatalogError::InvalidTable {
+          reason: "concurrent ddl changed the table descriptor",
+        }));
+      }
+      if header.catalog_epoch > catalog_epoch {
+        return Err(Error::Catalog(AnydbCatalogError::InvalidTable {
+          reason: "catalog epoch regressed",
+        }));
+      }
+      Assertion::Exist
+    }
+    None => {
+      if meta.table_version > 1 {
+        return Err(Error::Catalog(AnydbCatalogError::InvalidTable {
+          reason: "table descriptor disappeared before its update",
+        }));
+      }
+      Assertion::NotExist
+    }
+  };
   let mut mutation_li = vec![
     MutationEntry::lock(&db_row_key),
-    MutationEntry::put(&obj, &meta.encode_with_ext(catalog_epoch, ext_li)?),
+    MutationEntry::put(&obj, &meta.encode_with_ext(catalog_epoch, ext_li)?)
+      .with_assertion(assertion),
   ];
   if meta.pg_oid != 0 {
     mutation_li.push(MutationEntry::put(

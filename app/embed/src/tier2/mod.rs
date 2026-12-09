@@ -47,11 +47,11 @@ use anydb_parser::{
 };
 use anydb_partition::{
   PartBound, PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
-  PartitionStrategy, SchemeCfg,
+  PartitionStrategy, SchemeCfg, ValueKind,
 };
-use anydb_pg_binder::rls::{Cmd as RlsCmd, RlsPlan, RlsPlanner, RlsPolicy, RlsRequest, RlsRow};
 use anydb_pg_err::OidMap;
 use anydb_pg_server::notify::Notification;
+use anydb_plan::rls::{Cmd as RlsCmd, RlsPlan, RlsPlanner, RlsPolicy, RlsRequest, RlsRow};
 use anydb_plpgsql::{
   CallCfg, CallResult, CompiledFunction, Error, NoticeLevel, Record, RetKind, compile_do_block,
   invoke_async, invoke_trigger_async,

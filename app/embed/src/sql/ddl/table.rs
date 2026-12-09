@@ -85,7 +85,13 @@ pub(super) async fn exec_create_table(ctx: &DdlCtx<'_, '_>, def: &TableDef) -> P
   }
   parsed.name = table_name;
   if parsed.column_li.is_empty() && def.query.is_some() {
-    parsed.column_li = vec![ColumnMeta::new(ColId::new(1), "val", SqlType::Int8)];
+    // `CREATE TABLE ... AS SELECT` must materialize the query's output
+    // columns; inventing one placeholder column would silently drop every
+    // selected value.
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "CREATE TABLE AS SELECT is not supported",
+    ));
   }
   let exists_in_dir = engine
     .dir
@@ -275,7 +281,9 @@ pub(super) async fn register_partition_scheme(args: RegisterPartitionReq<'_>) ->
           root_table_id: meta.table_id.get(),
           root_phys_table_id: meta.phys_table_id,
         },
-        key_col_li,
+        key_col_li.clone(),
+        key_kind_li_for(meta, &key_col_li)
+          .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?,
         PartitionStrategy::Hash { modulus: part_cnt },
       )
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -324,7 +332,9 @@ pub(super) async fn register_partition_scheme(args: RegisterPartitionReq<'_>) ->
           root_table_id: meta.table_id.get(),
           root_phys_table_id: meta.phys_table_id,
         },
-        key_col_li,
+        key_col_li.clone(),
+        key_kind_li_for(meta, &key_col_li)
+          .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?,
         strategy,
       )
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;

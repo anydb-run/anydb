@@ -13,8 +13,6 @@ use std::rc::Rc;
 use anydb_base::{DatabaseId, EngineKind, RoleId, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt};
 
-use crate::ir::PlanIr;
-
 /// Everything that makes a cached plan invalid when it changes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PlanKey {
@@ -130,17 +128,17 @@ impl PlanKey {
   }
 }
 
-/// One cached plan and its CLOCK reference bit.
+/// One cached value and its CLOCK reference bit.
 #[derive(Debug)]
-struct Entry {
-  plan: Rc<PlanIr>,
+struct Entry<V> {
+  value: Rc<V>,
   referenced: bool,
 }
 
 /// Bounded cache with CLOCK eviction.
 #[derive(Debug)]
-pub struct PlanCache {
-  entry_li: HashMap<PlanKey, Entry>,
+pub struct PlanCache<V> {
+  entry_li: HashMap<PlanKey, Entry<V>>,
   ring: Vec<PlanKey>,
   hand: usize,
   capacity: usize,
@@ -148,7 +146,7 @@ pub struct PlanCache {
   miss_cnt: u64,
 }
 
-impl PlanCache {
+impl<V> PlanCache<V> {
   /// Builds a cache holding at most `capacity` plans.
   pub fn new(capacity: usize) -> Self {
     Self {
@@ -200,13 +198,13 @@ impl PlanCache {
     self.hit_cnt as f64 / total as f64
   }
 
-  /// Looks up one plan and marks its entry referenced.
-  pub fn get(&mut self, key: &PlanKey) -> Option<Rc<PlanIr>> {
+  /// Looks up one value and marks its entry referenced.
+  pub fn get(&mut self, key: &PlanKey) -> Option<Rc<V>> {
     match self.entry_li.get_mut(key) {
       Some(entry) => {
         entry.referenced = true;
         self.hit_cnt = self.hit_cnt.saturating_add(1);
-        Some(Rc::clone(&entry.plan))
+        Some(Rc::clone(&entry.value))
       }
       None => {
         self.miss_cnt = self.miss_cnt.saturating_add(1);
@@ -222,20 +220,20 @@ impl PlanCache {
   pub fn get_or_insert(
     &mut self,
     key: PlanKey,
-    build: impl FnOnce(&PlanKey) -> Option<Rc<PlanIr>>,
-  ) -> Option<Rc<PlanIr>> {
-    if let Some(plan) = self.get(&key) {
-      return Some(plan);
+    build: impl FnOnce(&PlanKey) -> Option<Rc<V>>,
+  ) -> Option<Rc<V>> {
+    if let Some(value) = self.get(&key) {
+      return Some(value);
     }
-    let plan = build(&key)?;
-    self.insert(key, Rc::clone(&plan));
-    Some(plan)
+    let value = build(&key)?;
+    self.insert(key, Rc::clone(&value));
+    Some(value)
   }
 
-  /// Stores one plan, evicting the first unreferenced CLOCK slot when full.
-  pub fn insert(&mut self, key: PlanKey, plan: Rc<PlanIr>) {
+  /// Stores one value, evicting the first unreferenced CLOCK slot when full.
+  pub fn insert(&mut self, key: PlanKey, value: Rc<V>) {
     if let Some(entry) = self.entry_li.get_mut(&key) {
-      entry.plan = plan;
+      entry.value = value;
       entry.referenced = true;
       return;
     }
@@ -249,7 +247,7 @@ impl PlanCache {
     self.entry_li.insert(
       key,
       Entry {
-        plan,
+        value,
         referenced: false,
       },
     );
@@ -288,9 +286,9 @@ impl PlanCache {
 }
 
 /// Handle shared by every session on one reactor.
-pub type SharedPlanCache = Rc<RefCell<PlanCache>>;
+pub type SharedPlanCache<V> = Rc<RefCell<PlanCache<V>>>;
 
 /// Builds a per-core shared plan cache.
-pub fn shared_plan_cache(capacity: usize) -> SharedPlanCache {
+pub fn shared_plan_cache<V>(capacity: usize) -> SharedPlanCache<V> {
   Rc::new(RefCell::new(PlanCache::new(capacity)))
 }

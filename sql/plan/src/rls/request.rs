@@ -2,7 +2,7 @@
 
 use anydb_base::{RoleId, ScopeId};
 
-use super::{Cmd, RlsPolicy, SecurityMode};
+use super::{Cmd, RlsPolicy, RlsSecurity};
 
 #[derive(Debug, Clone)]
 pub struct RlsRequest<'a> {
@@ -23,7 +23,7 @@ pub struct RlsRequest<'a> {
   /// Statement shape.
   pub cmd: Cmd,
   /// View security context.
-  pub security: SecurityMode,
+  pub security: RlsSecurity,
   /// Catalog version of the policy set.
   pub policy_version: u64,
   /// Version of the effective role's membership set.
@@ -51,7 +51,7 @@ impl<'a> RlsRequest<'a> {
       rls_enabled: true,
       mode_a_scope: None,
       cmd,
-      security: SecurityMode::Invoker,
+      security: RlsSecurity::Invoker,
       policy_version: 0,
       role_member_version: 0,
       invoker_role_member_li: &[],
@@ -98,7 +98,7 @@ impl<'a> RlsRequest<'a> {
 
   /// Selects the view security context.
   #[inline]
-  pub const fn with_security(mut self, security: SecurityMode) -> Self {
+  pub const fn with_security(mut self, security: RlsSecurity) -> Self {
     self.security = security;
     self
   }
@@ -142,8 +142,8 @@ impl<'a> RlsRequest<'a> {
   #[inline]
   pub(super) fn effective_member_li(&self) -> &[RoleId] {
     match self.security {
-      SecurityMode::Invoker => self.invoker_role_member_li,
-      SecurityMode::Definer { .. } => self.owner_role_member_li,
+      RlsSecurity::Invoker => self.invoker_role_member_li,
+      RlsSecurity::Definer { .. } => self.owner_role_member_li,
     }
   }
 }

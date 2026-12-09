@@ -224,10 +224,7 @@ impl SqlSessionSpi for EmbedSqlSession {
       })
     };
     let mut catalog = self.catalog_snapshot(timeout).await?;
-    let describe_opt = match self.cte_dml_describe(&catalog, text).await? {
-      Some(desc) => Some(desc),
-      None => self.pl_select_describe(text),
-    };
+    let describe_opt = self.pl_select_describe(text);
     if let Some((inferred_param_li, col_name_li, col_ty_li)) = describe_opt {
       let col_tymod_li = Rc::new(vec![-1; col_ty_li.len()]);
       let slot = Prepared {

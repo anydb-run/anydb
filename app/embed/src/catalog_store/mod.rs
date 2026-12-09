@@ -9,8 +9,7 @@ mod wire;
 use anydb_base::{DatabaseId, RoleId, SchemaId, TenantId, TimeoutBudget};
 use anydb_catalog::{Catalog, DatabaseMeta, EnumTypeMeta, MetaKind, MetaObject};
 use anydb_kv::KvBackend;
-use anydb_pg_binder::rls::RlsPolicy;
-use anydb_plan::{PolicyMeta, SchemaMeta};
+use anydb_plan::{PolicyMeta, SchemaMeta, rls::RlsPolicy};
 use anydb_trigger::TriggerMeta;
 use hipstr::LocalHipStr;
 
