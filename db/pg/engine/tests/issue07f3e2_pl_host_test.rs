@@ -592,7 +592,7 @@ async fn ext_rowset(
   sql_text: &str,
   param_oid_li: &[Oid],
   param_fmt_li: &[FormatCode],
-  param_val_li: &[Option<Vec<u8>>],
+  param_val_li: &[Option<&[u8]>],
   result_fmt_li: &[FormatCode],
 ) -> Result<(Vec<u32>, Vec<Vec<Option<Vec<u8>>>>), String> {
   let abort = AbortSource::new();
@@ -607,14 +607,13 @@ async fn ext_rowset(
       )
       .await,
   )?;
-  let param_li: Vec<Option<&[u8]>> = param_val_li.iter().map(Option::as_deref).collect();
   sql(
     session
       .bind(BindReq {
         portal: "p_ext",
         stmt: "s_ext",
         param_format_li: param_fmt_li,
-        param_val_li: &param_li,
+        param_val_li,
         result_format_li: result_fmt_li,
       })
       .await,
@@ -667,12 +666,13 @@ fn extended_query_sql_routine_params_binary_and_table_srf() -> TestResult {
     .await?;
 
     // 1. DML LANGUAGE sql scalar via extended query with binary param and binary output.
+    let item_id = 11_i64.to_be_bytes();
     let (oid_li, rows) = ext_rowset(
       &mut f.admin,
       "SELECT public.ins_item($1, $2)",
       &[Oid::new(20), Oid::new(25)],
       &[FormatCode::Binary, FormatCode::Text],
-      &[Some(11_i64.to_be_bytes().to_vec()), Some(b"alpha".to_vec())],
+      &[Some(item_id.as_slice()), Some(b"alpha".as_slice())],
       &[FormatCode::Binary],
     )
     .await?;
@@ -683,12 +683,13 @@ fn extended_query_sql_routine_params_binary_and_table_srf() -> TestResult {
     );
 
     // 2. PL/pgSQL scalar via extended query with binary param and binary output.
+    let add_arg = 35_i64.to_be_bytes();
     let (oid_li, rows) = ext_rowset(
       &mut f.admin,
       "SELECT public.pl_add($1)",
       &[Oid::new(20)],
       &[FormatCode::Binary],
-      &[Some(35_i64.to_be_bytes().to_vec())],
+      &[Some(add_arg.as_slice())],
       &[FormatCode::Binary],
     )
     .await?;
@@ -705,12 +706,13 @@ fn extended_query_sql_routine_params_binary_and_table_srf() -> TestResult {
         .as_deref(),
       Some("alpha")
     );
+    let get_id = 11_i64.to_be_bytes();
     let (oid_li, rows) = ext_rowset(
       &mut f.admin,
       "SELECT id, tag FROM public.get_item($1)",
       &[Oid::new(20)],
       &[FormatCode::Binary],
-      &[Some(11_i64.to_be_bytes().to_vec())],
+      &[Some(get_id.as_slice())],
       &[FormatCode::Binary, FormatCode::Text],
     )
     .await?;
@@ -735,12 +737,13 @@ fn extended_query_sql_routine_params_binary_and_table_srf() -> TestResult {
     assert_eq!(rows.len(), 1);
 
     // 4. NULL-returning DML/table LANGUAGE sql scalar preserves declared type OID.
+    let null_id = 11_i64.to_be_bytes();
     let (oid_li, rows) = ext_rowset(
       &mut f.admin,
       "SELECT public.null_item($1)",
       &[Oid::new(20)],
       &[FormatCode::Binary],
-      &[Some(11_i64.to_be_bytes().to_vec())],
+      &[Some(null_id.as_slice())],
       &[FormatCode::Binary],
     )
     .await?;
@@ -757,12 +760,39 @@ fn extended_query_sql_routine_params_binary_and_table_srf() -> TestResult {
         INSERT INTO public.ext_item (id, tag) VALUES ((p_id + p_zero)::int8, p_tag || ':' || p_ip::text || ':' || octet_length(p_val)::text) RETURNING id;
       $$;
     "#).await?;
-    let (oid_li, rows) = ext_rowset(&mut f.admin, "SELECT public.del_item($1)", &[Oid::new(20)] , &[FormatCode::Binary], &[Some(999_i64.to_be_bytes().to_vec())], &[FormatCode::Binary]).await?;
+    let missing_id = 999_i64.to_be_bytes();
+    let (oid_li, rows) = ext_rowset(
+      &mut f.admin,
+      "SELECT public.del_item($1)",
+      &[Oid::new(20)],
+      &[FormatCode::Binary],
+      &[Some(missing_id.as_slice())],
+      &[FormatCode::Binary],
+    )
+    .await?;
     assert_eq!((oid_li, rows), (vec![16], vec![vec![Some(vec![0])]]));
-    let (oid_li, rows) = ext_rowset(&mut f.admin, "SELECT public.del_item($1)", &[Oid::new(20)] , &[FormatCode::Binary], &[Some(11_i64.to_be_bytes().to_vec())], &[FormatCode::Binary]).await?;
+    let present_id = 11_i64.to_be_bytes();
+    let (oid_li, rows) = ext_rowset(
+      &mut f.admin,
+      "SELECT public.del_item($1)",
+      &[Oid::new(20)],
+      &[FormatCode::Binary],
+      &[Some(present_id.as_slice())],
+      &[FormatCode::Binary],
+    )
+    .await?;
     assert_eq!((oid_li, rows), (vec![16], vec![vec![Some(vec![1])]]));
     // 6. Mixed bare `$1` + typed casts (`::u64`, `::inet`, `::bytea`) must preserve `$1`'s type.
-    let (oid_li, rows) = ext_rowset(&mut f.admin, "SELECT public.mixed_log($1, 0::u64, 'smoke', '203.0.113.1'::inet, 'ok'::bytea)", &[Oid::new(20)] , &[FormatCode::Binary], &[Some(77_i64.to_be_bytes().to_vec())], &[FormatCode::Binary]).await?;
+    let mixed_id = 77_i64.to_be_bytes();
+    let (oid_li, rows) = ext_rowset(
+      &mut f.admin,
+      "SELECT public.mixed_log($1, 0::u64, 'smoke', '203.0.113.1'::inet, 'ok'::bytea)",
+      &[Oid::new(20)],
+      &[FormatCode::Binary],
+      &[Some(mixed_id.as_slice())],
+      &[FormatCode::Binary],
+    )
+    .await?;
     assert_eq!((oid_li, rows), (vec![20], vec![vec![Some(77_i64.to_be_bytes().to_vec())]]));
     Ok::<(), String>(())
   })?;

@@ -479,6 +479,41 @@ async fn slow_scram_handshake_does_not_stall_another_login() {
 }
 
 #[hio::test]
+async fn startup_option_syncs_the_server_owned_guc() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login_with(
+        &[
+          ("user", USER),
+          ("database", "appdb"),
+          ("options", "-c anydb.on_conflict_defer_autoid=false"),
+        ],
+        PASSWORD,
+        0x0003_0000,
+      )
+      .await
+      .expect("login with -c option");
+
+    client
+      .query("SHOW anydb.on_conflict_defer_autoid")
+      .await
+      .expect("show");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "off");
+    assert_eq!(expect_command(&mut client).await, "SHOW");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
 async fn parameter_status_reports_live_session_values() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");

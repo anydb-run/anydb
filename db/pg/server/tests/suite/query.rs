@@ -230,6 +230,16 @@ async fn close_and_guc_command() {
     assert_eq!(expect_command(&mut client).await, "RESET");
     assert_eq!(expect_ready(&mut client).await, b'I');
 
+    // `RESET` drops the session override, so `SHOW` must report the default.
+    client
+      .query("SHOW anydb.on_conflict_defer_autoid")
+      .await
+      .expect("show after reset");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "on");
+    assert_eq!(expect_command(&mut client).await, "SHOW");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
     let mut batch = Vec::new();
     batch.extend_from_slice(&parse_frame("s", "SELECT 1", &[]));
     batch.extend_from_slice(&close_frame(StatementOrPortal::Statement, "s"));
@@ -456,6 +466,30 @@ async fn extended_set_syncs_the_server_guc_state() {
       .expect("show on");
     assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
     assert_eq!(expect_value(&mut client).await, "on");
+    assert_eq!(expect_command(&mut client).await, "SHOW");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    // A PostgreSQL boolean spelling other than `off` must also reach the wire
+    // store through the extended protocol.
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&parse_frame(
+      "u",
+      "SET anydb.on_conflict_defer_autoid = false",
+      &[],
+    ));
+    batch.extend_from_slice(&bind_frame("r", "u"));
+    batch.extend_from_slice(&execute_frame("r", 0));
+    batch.extend_from_slice(&sync_frame());
+    client.write(&batch).await.expect("extended false");
+    let frame_li = client.until_ready().await.expect("extended false result");
+    assert_eq!(frame_li.last().map(|frame| frame.tag()), Some(b'Z'));
+
+    client
+      .query("SHOW anydb.on_conflict_defer_autoid")
+      .await
+      .expect("show false");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "off");
     assert_eq!(expect_command(&mut client).await, "SHOW");
     assert_eq!(expect_ready(&mut client).await, b'I');
 
