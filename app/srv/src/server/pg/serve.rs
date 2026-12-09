@@ -25,7 +25,12 @@ use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
   error::{Error, Result},
-  server::{bootstrap::ServerBootstrap, lease::spawn_lease_renew_task, lease_core_id},
+  server::{
+    bootstrap::{ServerBootstrap, finish_serve},
+    lease::spawn_lease_renew_task,
+    lease_core_id,
+    scope::ModuleScope,
+  },
 };
 
 /// Serves PostgreSQL and the admin endpoint applying `plugin_set` until `stop` hits.
@@ -134,6 +139,10 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
 
   let failure = boot.failure_handle();
   let stat_li = Rc::clone(boot.stat_li());
+  // The workers of this event loop share one module scope, so the TLS
+  // certificate and the Valkey runtime are resolved once and released when the
+  // serve call returns.
+  let scope = Rc::new(ModuleScope::new());
   // Every worker of this instance shares one engine context, so their
   // listeners must share one cancel registry and one notification pipeline.
   let registry = CancelRegistry::new().map_err(|err| Error::Server(err.to_string()))?;
@@ -147,6 +156,7 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
     let worker_stop = boot.stop().clone();
     let worker_stat = Rc::clone(&stat_li);
     let worker_failure = Rc::clone(&failure);
+    let worker_scope = Rc::clone(&scope);
     let worker_net = net.clone();
     let worker_tls = tls_cfg.clone();
     handle_li.push(spawn_local(async move {
@@ -164,6 +174,7 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
             tls_cfg: worker_tls,
             cancel,
             registry: worker_registry,
+            scope: worker_scope,
             // All workers share one engine, so only the first owns the pipeline.
             notify: local == 0,
             stop: worker_stop.clone(),
@@ -196,11 +207,5 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
   if let Some(inst) = taken {
     inst.shutdown().await?;
   }
-  if let Some(err) = boot.take_admin_error() {
-    return Err(err);
-  }
-  match boot.take_failure() {
-    Some(err) => Err(err),
-    None => Ok(()),
-  }
+  finish_serve(&boot)
 }

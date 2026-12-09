@@ -8,6 +8,8 @@
 //!
 //! [`ServerBootstrap`]: bootstrap::ServerBootstrap
 
+#[cfg(feature = "pg")]
+use anydb_base::EngineKind;
 use anydb_net::Shutdown;
 #[cfg(feature = "pg")]
 use anydb_plugin::builtin_plugin_set;
@@ -27,6 +29,7 @@ mod generic;
 pub(crate) mod lease;
 #[cfg(feature = "pg")]
 mod pg;
+mod scope;
 pub(crate) mod stat;
 pub use generic::lease_core_id;
 #[cfg(feature = "pg")]
@@ -88,13 +91,24 @@ pub fn run_topology_with_plugin_set(cfg: DaemonCfg, plugin_set: &PluginSet) -> R
 pub fn run_topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> Result<()> {
   #[cfg(feature = "pg")]
   {
-    let plugin_set = builtin_plugin_set();
-    run_topology_until_with_plugin_set(cfg, &plugin_set, stop_rx)
+    if pg_listener_enabled(&cfg) {
+      let plugin_set = builtin_plugin_set();
+      return run_topology_until_with_plugin_set(cfg, &plugin_set, stop_rx);
+    }
+    generic::topology_until(cfg, stop_rx)
   }
   #[cfg(not(feature = "pg"))]
   {
     generic::topology_until(cfg, stop_rx)
   }
+}
+
+/// Whether this build and configuration should assemble the PostgreSQL path.
+#[cfg(feature = "pg")]
+fn pg_listener_enabled(cfg: &DaemonCfg) -> bool {
+  cfg
+    .engine_cfg(EngineKind::Pg)
+    .is_some_and(|cfg| cfg.enabled)
 }
 
 /// Boots the pinned topology with `plugin_set` and shuts down when `stop_rx` closes or a signal hits.
@@ -119,7 +133,10 @@ pub fn run_topology_until_with_plugin_set(
 pub async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
   #[cfg(feature = "pg")]
   {
-    serve_with_plugin_set(cfg, builtin_plugin_set(), stop).await
+    if pg_listener_enabled(&cfg) {
+      return serve_with_plugin_set(cfg, builtin_plugin_set(), stop).await;
+    }
+    generic::serve(cfg, stop).await
   }
   #[cfg(not(feature = "pg"))]
   {

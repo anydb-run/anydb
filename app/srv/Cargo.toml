@@ -126,3 +126,8 @@ required-features = ["pg", "mock"]
 name = "generic_engine_test"
 path = "tests/generic_engine_test.rs"
 required-features = ["mock"]
+
+[[test]]
+name = "valkey_real_test"
+path = "tests/valkey_real_test.rs"
+required-features = ["valkey"]
