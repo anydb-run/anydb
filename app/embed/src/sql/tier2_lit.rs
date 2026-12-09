@@ -255,8 +255,22 @@ pub(super) struct SqlRoutineCallReq<'a> {
   pub(super) result_fmt_li: &'a [FormatCode],
 }
 
+fn is_pure_sql_udf_node(node: &PlanNode) -> bool {
+  match node {
+    PlanNode::SingleRow
+    | PlanNode::Values(_)
+    | PlanNode::Project { .. }
+    | PlanNode::Filter { .. }
+    | PlanNode::Limit { .. }
+    | PlanNode::Aggregate(_) => true,
+    PlanNode::TableFunc(tf) => tf.func != anydb_plan::TableFunc::ExtSrf,
+    _ => false,
+  }
+}
+
 impl EmbedSqlSession {
-  /// Returns whether a scalar `LANGUAGE sql` routine accesses relations or mutates data.
+  /// Returns whether a scalar `LANGUAGE sql` routine accesses relations, runs
+  /// multiple statements, or uses planner nodes outside synchronous `SqlUdfEval`.
   pub(super) async fn sql_routine_needs_live_host(
     &mut self,
     routine: &SqlRoutine,
@@ -283,30 +297,29 @@ impl EmbedSqlSession {
       bypass_rls: self.bypass_rls,
       scope: self.auth.scope,
     };
+    let mut stmt_cnt = 0_usize;
     for stmt in util::split_sql_stmt_li(&routine.exec_body) {
       let trimmed = stmt.trim();
       if trimmed.is_empty() {
         continue;
       }
+      stmt_cnt += 1;
+      if stmt_cnt > 1 {
+        return Ok(true);
+      }
       let Ok(plan) = bind_sql(catalog.as_ref(), bind_ctx.clone(), role_ctx, trimmed) else {
         return Ok(true);
       };
-      if plan.stmt_kind() != StmtKind::Select {
-        return Ok(true);
-      }
-      if plan.node_li.iter().any(|node| {
-        matches!(
-          node,
-          PlanNode::Scan(_)
-            | PlanNode::IndexScan(_)
-            | PlanNode::ViewScan(_)
-            | PlanNode::SysViewScan(_)
-            | PlanNode::TableFunc(anydb_plan::TableFuncNode {
-              func: anydb_plan::TableFunc::ExtSrf,
-              ..
-            })
-        )
-      }) {
+      if plan.stmt_kind() != StmtKind::Select
+        || !plan.dml_cte_li.is_empty()
+        || plan.slot_li.iter().any(|slot| {
+          matches!(
+            slot,
+            anydb_plan::Slot::Subquery(_) | anydb_plan::Slot::Window(_)
+          )
+        })
+        || !plan.node_li.iter().all(is_pure_sql_udf_node)
+      {
         return Ok(true);
       }
     }

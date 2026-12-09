@@ -747,6 +747,40 @@ fn extended_query_sql_routine_params_binary_and_table_srf() -> TestResult {
     .await?;
     assert_eq!(oid_li, vec![23]);
     assert_eq!(rows, vec![vec![None]]);
+
+    // 5. Modifying-CTE EXISTS scalar `LANGUAGE sql` must evaluate `false`, never `NULL`.
+    exec_all(
+      &mut f.admin,
+      r#"
+      CREATE FUNCTION public.del_item(p_id int8) RETURNS bool LANGUAGE sql AS $$
+        WITH r AS (DELETE FROM public.ext_item WHERE id = $1 RETURNING 1)
+        SELECT EXISTS(SELECT 1 FROM r);
+      $$;
+      "#,
+    )
+    .await?;
+    let (oid_li, rows) = ext_rowset(
+      &mut f.admin,
+      "SELECT public.del_item($1)",
+      &[Oid::new(20)],
+      &[1],
+      &[Some(999_i64.to_be_bytes().to_vec())],
+      &[1],
+    )
+    .await?;
+    assert_eq!(oid_li, vec![16]);
+    assert_eq!(rows, vec![vec![Some(vec![0])]]);
+    let (oid_li, rows) = ext_rowset(
+      &mut f.admin,
+      "SELECT public.del_item($1)",
+      &[Oid::new(20)],
+      &[1],
+      &[Some(11_i64.to_be_bytes().to_vec())],
+      &[1],
+    )
+    .await?;
+    assert_eq!(oid_li, vec![16]);
+    assert_eq!(rows, vec![vec![Some(vec![1])]]);
     Ok::<(), String>(())
   })?;
   Ok(())
