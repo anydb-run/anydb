@@ -11,7 +11,7 @@ use super::{
     index_row_from_val_li, new_kv_hnsw, ordered_parent_val_li, register_gin_index,
   },
   index_exec::{IndexExecReq, run_index_exec},
-  index_expr::{compile_index_expr_bytes, is_binary_expr},
+  index_expr::compile_index_expr_bytes,
   parse_table::{index_key_supported, unsupported_unique_key},
   parse_util::{collect_ident_list, node_list_name},
   prelude::*,

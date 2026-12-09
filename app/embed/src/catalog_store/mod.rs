@@ -28,9 +28,8 @@ pub(crate) use self::{
     persist_role_default_role, persist_table_acl,
   },
   codec::{
-    GIN_KIND_MAGIC, GIN_OPAQUE_MAGIC, HNSW_CHILD_MAGIC, HNSW_KIND_MAGIC, decode_gin_kind_raw,
-    decode_hnsw_kind_raw, decode_table_ext, encode_gin_kind_raw, encode_hnsw_kind_raw,
-    encode_policy_payload, encode_table_ext, encode_trigger_payload,
+    decode_gin_kind_raw, decode_hnsw_kind_raw, decode_table_ext, encode_gin_kind_raw,
+    encode_hnsw_kind_raw, encode_policy_payload, encode_table_ext, encode_trigger_payload,
   },
   matview::{
     ViewRefreshFence, abort_view_refresh, claim_view_refresh, finish_view_refresh,

@@ -1,6 +1,7 @@
 //! Index key extraction and GIN/HNSW registration helpers.
 
 use anydb_index::compile_expr;
+use anydb_kv::KvBackend;
 
 use super::{
   index_expr::is_binary_expr,
@@ -85,7 +86,7 @@ pub(super) fn new_kv_hnsw(
   meta: &TableMeta,
   index: &IndexMeta,
   metric: VectorMetric,
-) -> PgResult<KvHnswIndex> {
+) -> PgResult<KvHnswIndex<KvBackend>> {
   let spec = KvHnsw {
     phys_table_id: meta.phys_table_id,
     index_id: index.index_id,

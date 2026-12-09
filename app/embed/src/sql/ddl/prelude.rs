@@ -91,7 +91,7 @@ pub(super) use crate::{
     },
   },
   tier2::{
-    GinDocAllocator, GinEntrySnapshot, GinSpec, GinWriteCtx, HnswBuiltReq, HnswEntrySnapshot,
+    GinDocAllocator, GinSpec, GinWriteCtx, HnswBuiltReq,
     PartitionChild, PartitionRoot, SigArgTy, TriggerSpec, build_trigger_spec, key_kind_li_for,
     sql_routine_from_source_in,
   },

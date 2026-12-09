@@ -224,6 +224,7 @@ pub(super) async fn exec_drop(
               .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
             meta = report.meta;
           }
+          engine.evict_table_store(&meta);
           if let Some(embed) = engine.dir.borrow_mut().table_mut_in(
             auth.tenant_id,
             auth.db_id,
@@ -232,7 +233,6 @@ pub(super) async fn exec_drop(
           ) {
             embed.meta = meta;
           }
-          engine.evict_table_store(&meta);
         }
       }
       // Evict the in-memory state of GIN/HNSW descriptors that the executor

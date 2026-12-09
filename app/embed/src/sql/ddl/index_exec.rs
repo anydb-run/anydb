@@ -6,6 +6,7 @@
 
 use anydb_ddl::DdlExecutor;
 use anydb_kv::KvBackend;
+use anydb_plan::CatalogView;
 
 use super::{
   alter_col::flush_alter_table_ext,
