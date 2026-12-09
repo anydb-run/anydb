@@ -5,8 +5,6 @@
 //! event loop. Protocol handling is supplied by the engine's own server crate in
 //! a later wave; this assembly keeps the static module registration executable.
 
-#[cfg(not(feature = "pg"))]
-use core::cell::RefCell;
 use std::net::SocketAddr;
 #[cfg(not(feature = "pg"))]
 use std::process;
@@ -17,10 +15,8 @@ use std::rc::Rc;
 use anydb::RuntimeMetric;
 use anydb::module_li;
 use anydb_base::EngineKind;
-#[cfg(not(feature = "pg"))]
-use anydb_net::CoreStat as ServerStat;
 use anydb_net::{ListenerCfg, NetListener, Shutdown, TlsAcceptorSlot, TlsSource};
-use hio::{Either, JoinHandle, net::current_net_core, select, spawn_local};
+use hio::{Either, net::current_net_core, select, spawn_local};
 #[cfg(not(feature = "pg"))]
 use hio::{
   chan::{MAsyncRx, mpmc},
@@ -29,13 +25,17 @@ use hio::{
 
 #[cfg(not(feature = "pg"))]
 use crate::{
-  admin::{self, CoreStatReport, MetricsSnapshot},
-  server::stat::spawn_stat_reporter,
+  admin::{CoreStatReport, http::AdminState},
+  server::{
+    bootstrap::{ServerBootstrap, spawn_signal_fanout, spawn_stop_bridge},
+    stat::spawn_stat_reporter,
+  },
 };
 use crate::{
   config::DaemonCfg,
   error::{Error, Result},
   net_tune::listener_cfg,
+  server::bootstrap::ListenerHandle,
 };
 
 #[cfg(feature = "mariadb")]
@@ -45,9 +45,6 @@ mod mariadb;
 #[cfg(feature = "valkey")]
 #[path = "valkey.rs"]
 mod valkey;
-
-/// One spawned listener task and the description it serves.
-type ListenerHandle = JoinHandle<Result<()>>;
 
 /// Number of per-engine lease slots reserved for one worker core.
 const LEASE_SLOT_CNT: u32 = 4;
@@ -239,24 +236,7 @@ async fn serve_core(cfg: &DaemonCfg, core_id: u32, stop: &Shutdown) -> Result<()
       return Err(err);
     }
   };
-  let mut failure = None;
-  for handle in handle_li {
-    match handle.await {
-      Ok(Ok(())) => {}
-      Ok(Err(err)) => {
-        stop.trigger();
-        failure.get_or_insert(err);
-      }
-      Err(err) => {
-        stop.trigger();
-        failure.get_or_insert_with(|| Error::Server(err.to_string()));
-      }
-    }
-  }
-  match failure {
-    Some(err) => Err(err),
-    None => Ok(()),
-  }
+  crate::server::bootstrap::await_listener_li(stop, handle_li).await
 }
 
 #[cfg(not(feature = "pg"))]
@@ -265,41 +245,20 @@ async fn serve_core(cfg: &DaemonCfg, core_id: u32, stop: &Shutdown) -> Result<()
 /// Each configured worker core gets its own `SO_REUSEPORT` listener per
 /// protocol, mirroring the PostgreSQL worker layout.
 pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
-  let metrics = Rc::new(RuntimeMetric::new());
-  let stat_li = Rc::new(RefCell::new(Vec::new()));
-  let snapshot = Rc::new(RefCell::new(MetricsSnapshot {
-    node_id: cfg.engine.node_id.unwrap_or(0),
-    worker_core_cnt: cfg.engine.worker_core_cnt.max(1),
-    default_tenant_timeout_ms: {
-      let ms = cfg.engine.default_tenant_timeout.statement_ms;
-      (ms != 0).then_some(ms)
-    },
-    ..MetricsSnapshot::default()
-  }));
-  let admin_error = Rc::new(RefCell::new(None));
-  let admin_stop = stop.clone();
-  let admin_err = Rc::clone(&admin_error);
-  spawn_local(async move {
-    if let Err(err) = admin::http::serve_with_report_and_usage(
-      cfg.admin_listen,
-      admin::http::AdminState::new(snapshot, Some(metrics), Some(stat_li), None, None),
-      admin_stop.clone(),
-    )
-    .await
-    {
-      {
-        let mut slot = admin_err.borrow_mut();
-        if slot.is_none() {
-          *slot = Some(err);
-        }
-      }
-      admin_stop.trigger();
-    }
-  });
-  let worker_cnt = cfg.engine.worker_core_cnt.max(1);
-  let failure = Rc::new(RefCell::new(None));
-  let mut handle_li = Vec::with_capacity(worker_cnt);
-  for core_idx in 0..worker_cnt {
+  let boot = ServerBootstrap::new(&cfg, stop.clone(), Rc::new(RuntimeMetric::new()));
+  boot.spawn_admin(
+    cfg.admin_listen,
+    AdminState::new(
+      boot.snapshot(cfg.engine.node_id.unwrap_or(0), 0),
+      Some(Rc::clone(boot.metric())),
+      Some(Rc::clone(boot.stat_li())),
+      None,
+      None,
+    ),
+  );
+  let failure = boot.failure_handle();
+  let mut handle_li = Vec::with_capacity(boot.worker_cnt());
+  for core_idx in 0..boot.worker_cnt() {
     let worker_cfg = cfg.clone();
     let worker_stop = stop.clone();
     let worker_failure = Rc::clone(&failure);
@@ -319,19 +278,11 @@ pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
       }
     }));
   }
-  for handle in handle_li {
-    if let Err(err) = handle.await {
-      stop.trigger();
-      let mut slot = failure.borrow_mut();
-      if slot.is_none() {
-        *slot = Some(Error::Server(err.to_string()));
-      }
-    }
-  }
-  if let Some(err) = failure.borrow_mut().take() {
+  boot.drain_under_grace(handle_li).await;
+  if let Some(err) = boot.take_failure() {
     return Err(err);
   }
-  match admin_error.borrow_mut().take() {
+  match boot.take_admin_error() {
     Some(err) => Err(err),
     None => Ok(()),
   }
@@ -367,78 +318,44 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
     let stat_tx = stat_tx.clone();
     let stat_rx = stat_rx.clone();
     async move {
-      let stop = Shutdown::new();
+      let boot = ServerBootstrap::new(&worker_cfg, Shutdown::new(), Rc::new(RuntimeMetric::new()));
       if ctx.core_idx == 0 {
-        let tx_li = signal_tx_li.clone();
-        spawn_local(async move {
-          let signal = Shutdown::new();
-          if !signal.arm() {
-            log::warn!("anydbd: no signal driver; SIGTERM handling is unavailable");
-          }
-          signal.wait().await;
-          for tx in &tx_li {
-            let _ = tx.try_send(());
-          }
-        });
-      }
-      let local = stop.clone();
-      spawn_local(async move {
-        let external = external_rx;
-        let internal = my_rx;
-        select(internal.recv(), async {
-          let _ = external.recv().await;
-        })
-        .await;
-        local.trigger();
-      });
-      let stat_li: Rc<RefCell<Vec<ServerStat>>> = Rc::new(RefCell::new(Vec::new()));
-      let metrics = Rc::new(RuntimeMetric::new());
-      let mut admin_error = None;
-      if ctx.core_idx == 0 {
-        let snapshot = Rc::new(RefCell::new(MetricsSnapshot {
-          node_id: worker_cfg.engine.node_id.unwrap_or(0),
-          worker_core_cnt: worker_cnt,
-          default_tenant_timeout_ms: {
-            let ms = worker_cfg.engine.default_tenant_timeout.statement_ms;
-            (ms != 0).then_some(ms)
-          },
-          ..MetricsSnapshot::default()
-        }));
-        let error = Rc::new(RefCell::new(None));
-        let admin_stop = stop.clone();
-        let admin_err = Rc::clone(&error);
-        let admin_addr = worker_cfg.admin_listen;
-        spawn_local(async move {
-          if let Err(err) = admin::http::serve_with_report_and_usage(
-            admin_addr,
+        spawn_signal_fanout(signal_tx_li.clone());
+        boot.spawn_admin(
+          worker_cfg.admin_listen,
+          AdminState::new(
             // The admin core renders the reports published by every worker,
             // so it needs neither a private metric nor a private stat list.
-            admin::http::AdminState::new(snapshot, None, None, Some(stat_rx), None),
-            admin_stop.clone(),
-          )
-          .await
-          {
-            {
-              let mut slot = admin_err.borrow_mut();
-              if slot.is_none() {
-                *slot = Some(err);
-              }
-            }
-            admin_stop.trigger();
-          }
-        });
-        admin_error = Some(error);
+            boot.snapshot(worker_cfg.engine.node_id.unwrap_or(0), 0),
+            None,
+            None,
+            Some(stat_rx),
+            None,
+          ),
+        );
       } else {
         drop(stat_rx);
       }
-      spawn_stat_reporter(ctx.core_idx + 1, &metrics, &stat_li, stat_tx, &stop);
-      let result = serve_core(&worker_cfg, u32::try_from(ctx.core_idx).unwrap_or(0), &stop).await;
+      spawn_stop_bridge(boot.stop().clone(), Some(my_rx), external_rx);
+      spawn_stat_reporter(
+        ctx.core_idx + 1,
+        boot.metric(),
+        boot.stat_li(),
+        stat_tx,
+        boot.stop(),
+      );
+      let result = serve_core(
+        &worker_cfg,
+        u32::try_from(ctx.core_idx).unwrap_or(0),
+        boot.stop(),
+      )
+      .await;
       if result.is_err() {
         for tx in &signal_tx_li {
           let _ = tx.try_send(());
         }
       }
-      let admin_failure = admin_error.and_then(|slot| slot.borrow_mut().take());
+      let admin_failure = boot.take_admin_error();
       match (result, admin_failure) {
         (Err(err), _) => Err(err.to_string()),
         (Ok(()), Some(err)) => Err(err.to_string()),

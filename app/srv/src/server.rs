@@ -1,10 +1,12 @@
 //! Per-core daemon assembly: engine listeners, admin endpoint and drain.
 //!
-//! The public entry points live here for every feature set. The PostgreSQL
-//! feature adds the wire server in [`pg`], while [`generic`] binds the remaining
-//! enabled engine module descriptors on their default ports so a `pg,valkey`
-//! (or fully enabled) build serves every protocol from one shared `hio` event
-//! loop.
+//! The public entry points live here for every feature set. Every engine
+//! combination shares one [`ServerBootstrap`] lifecycle: the PostgreSQL feature
+//! adds the wire server in [`pg`], while [`generic`] binds the remaining enabled
+//! engine module descriptors on their default ports so a `pg,valkey` (or fully
+//! enabled) build serves every protocol from one shared `hio` event loop.
+//!
+//! [`ServerBootstrap`]: bootstrap::ServerBootstrap
 
 use anydb_net::Shutdown;
 #[cfg(feature = "pg")]
@@ -15,7 +17,14 @@ use hio::chan::{MAsyncRx, mpmc};
 
 use crate::{config::DaemonCfg, error::Result};
 
+pub(crate) mod bootstrap;
 mod generic;
+#[cfg(any(
+  feature = "pg",
+  feature = "valkey",
+  all(feature = "mariadb", feature = "mock")
+))]
+pub(crate) mod lease;
 #[cfg(feature = "pg")]
 mod pg;
 pub(crate) mod stat;
@@ -29,18 +38,11 @@ pub use pg::TikvOpener;
 ///
 /// Returns the first listener or server failure.
 pub async fn run(cfg: DaemonCfg) -> Result<()> {
-  #[cfg(feature = "pg")]
-  {
-    run_with_plugin_set(cfg, builtin_plugin_set()).await
+  let stop = Shutdown::new();
+  if !install_control(stop.clone()) {
+    log::warn!("anydbd: no signal driver; SIGTERM handling is unavailable");
   }
-  #[cfg(not(feature = "pg"))]
-  {
-    let stop = Shutdown::new();
-    if !install_control(stop.clone()) {
-      log::warn!("anydbd: no signal driver; SIGTERM handling is unavailable");
-    }
-    generic::serve(cfg, stop).await
-  }
+  serve(cfg, stop).await
 }
 
 /// Runs the daemon until a shutdown signal or manual trigger with custom `plugin_set`.
@@ -63,16 +65,8 @@ pub async fn run_with_plugin_set(cfg: DaemonCfg, plugin_set: PluginSet) -> Resul
 ///
 /// Returns a topology, listener, server or admin failure.
 pub fn run_topology(cfg: DaemonCfg) -> Result<()> {
-  #[cfg(feature = "pg")]
-  {
-    let plugin_set = builtin_plugin_set();
-    run_topology_with_plugin_set(cfg, &plugin_set)
-  }
-  #[cfg(not(feature = "pg"))]
-  {
-    let (_stop_close, stop_rx) = mpmc::null_async();
-    generic::topology_until(cfg, stop_rx)
-  }
+  let (_stop_close, stop_rx) = mpmc::null_async();
+  run_topology_until(cfg, stop_rx)
 }
 
 /// Boots the non-mock daemon on the pinned topology applying `plugin_set` per worker core.

@@ -7,15 +7,10 @@
 //! configured.
 
 #[cfg(feature = "mock")]
-use std::net::SocketAddr;
-#[cfg(feature = "mock")]
-use std::{
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use std::{net::SocketAddr, rc::Rc};
 
 #[cfg(feature = "mock")]
-use anydb_base::{EngineKind, TimeoutBudget};
+use anydb_base::EngineKind;
 #[cfg(feature = "mock")]
 use anydb_mariadb_server::{MariaDbAuth, engine::MariaDbEngine};
 #[cfg(feature = "mock")]
@@ -24,29 +19,28 @@ use anydb_mariadb_server::{MariaDbServer, core_cfg};
 use anydb_net::{CoreServer, NetListener, TlsMode};
 use anydb_net::{Shutdown, TlsAcceptorSlot};
 #[cfg(feature = "mock")]
-use anydb_tenant::{LEASE_RENEW_MARGIN_MS, TiKvTenantStore};
-use hio::JoinHandle;
+use anydb_tenant::TiKvTenantStore;
 #[cfg(feature = "mock")]
-use hio::{net::current_net_core, select, spawn_local, sync::AbortSource, time::sleep};
+use hio::{net::current_net_core, spawn_local};
 
 #[cfg(feature = "mock")]
 use super::{lease_core_id, tls_acceptor};
 #[cfg(feature = "mock")]
 use crate::net_tune::listener_cfg;
+#[cfg(feature = "mock")]
+use crate::server::lease::spawn_lease_renew_task;
 use crate::{
   config::{DaemonCfg, EngineCfg},
   error::{Error, Result},
+  server::bootstrap::ListenerHandle,
 };
 
 /// Resident tenants one worker core keeps for MariaDB logins.
 #[cfg(feature = "mock")]
 const AUTH_TENANT_CAP: usize = 64;
-/// Interval between durable connection lease renewals.
-#[cfg(feature = "mock")]
-const LEASE_RENEW_STEP: Duration = Duration::from_millis(LEASE_RENEW_MARGIN_MS / 2);
 
 /// One spawned MariaDB listener task.
-type Handle = JoinHandle<Result<()>>;
+type Handle = ListenerHandle;
 
 /// Binds the plaintext and TLS listeners of the MariaDB engine.
 #[cfg(feature = "mock")]
@@ -70,7 +64,7 @@ pub(crate) fn spawn_listener_li(
     MariaDbAuth::with_tikv_node(AUTH_TENANT_CAP, store, cluster_node_id, lease_slot)
       .map_err(|err| Error::Server(err.to_string()))?,
   );
-  spawn_lease_task(Rc::clone(&auth), stop);
+  spawn_lease_renew_task(Rc::clone(&auth), "mariadb", stop);
   // The plaintext listener upgrades on an explicit `SslRequest` whenever TLS
   // is enabled and certificate material is present, so clients can request TLS
   // on the plain port.
@@ -108,43 +102,6 @@ pub(crate) fn spawn_listener_li(
   Err(Error::Invalid(String::from(
     "MariaDB requires the mock feature in this build",
   )))
-}
-
-/// Renews active quota slices and expires disconnect-grace rows of one core.
-#[cfg(feature = "mock")]
-fn spawn_lease_task(auth: Rc<MariaDbAuth>, stop: &Shutdown) {
-  let abort_src = AbortSource::new();
-  let abort_tok = abort_src.token();
-  let renew_stop = stop.clone();
-  spawn_local(async move {
-    select(
-      async {
-        loop {
-          sleep(LEASE_RENEW_STEP).await;
-          let budget = TimeoutBudget::new(Some(Instant::now() + LEASE_RENEW_STEP), None, None);
-          if auth.plane().active_lease_cnt() > 0
-            && let Err(err) = auth.plane().renew_active_lease_li(budget, &abort_tok).await
-          {
-            log::debug!("anydbd: MariaDB connection lease renewal failed: {err}");
-          }
-          // Expire slices kept for the disconnect grace even when no active
-          // lease remains, so an idle core returns its quota instead of pinning it.
-          if let Err(err) = auth
-            .plane()
-            .flush_disconnect_grace(budget, &abort_tok)
-            .await
-          {
-            log::debug!("anydbd: MariaDB disconnect grace flush failed: {err}");
-          }
-        }
-      },
-      async {
-        renew_stop.wait().await;
-        abort_src.abort();
-      },
-    )
-    .await;
-  });
 }
 
 /// Builds one MariaDB server sharing the core-local engine and auth plane.

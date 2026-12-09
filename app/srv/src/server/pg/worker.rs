@@ -1,14 +1,14 @@
 //! One SQL worker core: PostgreSQL listeners, cancel plan and Unix socket.
 
 use core::{cell::RefCell, time::Duration};
-use std::{path::PathBuf, rc::Rc, time::Instant};
+use std::{path::PathBuf, rc::Rc};
 
 use anydb::{
   EmbedReplBackend, EmbedSqlSession, EngineCtx, PgTenantAuth,
   cluster::{EmbedClusterHook, IdleDbAction},
   instance::{DEFAULT_TENANT, InvalidationRx},
 };
-use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, EngineKind, TenantId};
 use anydb_net::{
   CancelRegistry, CoreStat as ServerStat, Shutdown, TlsAcceptorSlot, TlsMode, TlsSource,
 };
@@ -17,13 +17,11 @@ use anydb_pg_repl::PgReplService;
 use anydb_pg_server::{
   CancelCfg, IdleCancelMap, IdleSweepSlot, Server, ServerCfg, idle_cancel_map,
 };
-use anydb_tenant::LEASE_RENEW_MARGIN_MS;
 use hio::{
   Either,
   chan::{MAsyncRx, MAsyncTx, mpmc},
   net::current_net_core,
   select, spawn_local,
-  sync::AbortSource,
   time::sleep,
 };
 
@@ -32,13 +30,11 @@ use crate::{
   config::DaemonCfg,
   error::{Error, Result},
   net_tune::tune_tcp,
-  server::generic::spawn_module_listener_li,
+  server::{bootstrap::await_listener_li, generic::spawn_module_listener_li},
 };
 
 /// Direct TLS ALPN identifier mandated by PostgreSQL 17 and later.
 const POSTGRES_ALPN: &[u8] = b"postgresql";
-/// Interval between durable connection lease renewals.
-const LEASE_RENEW_STEP: Duration = Duration::from_millis(LEASE_RENEW_MARGIN_MS / 2);
 
 /// Concrete session server of one SQL worker core.
 type TikvServer = Server<EmbedSqlSession, PgReplService<EmbedReplBackend>, PgTenantAuth>;
@@ -341,24 +337,7 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     }));
   }
 
-  let mut failure = None;
-  for handle in handle_li {
-    match handle.await {
-      Ok(Ok(())) => {}
-      Ok(Err(err)) => {
-        stop.trigger();
-        failure.get_or_insert(err);
-      }
-      Err(err) => {
-        stop.trigger();
-        failure.get_or_insert_with(|| Error::Server(err.to_string()));
-      }
-    }
-  }
-  match failure {
-    Some(err) => Err(err),
-    None => Ok(()),
-  }
+  await_listener_li(&stop, handle_li).await
 }
 
 /// Inputs of the optional PostgreSQL Unix-socket server.
@@ -431,38 +410,6 @@ async fn serve_uds(ctx: UdsCtx) -> Result<()> {
 pub(super) fn auth_of(engine: &Rc<EngineCtx>, core_id: u32) -> Result<PgTenantAuth> {
   PgTenantAuth::new(Rc::clone(engine), core_id, Some(DEFAULT_TENANT))
     .map_err(|err| Error::Server(err.to_string()))
-}
-
-/// Renews the durable connection slices of one core until `stop` latches.
-pub(super) fn spawn_lease_renew_task(auth: PgTenantAuth, stop: &Shutdown) {
-  let abort_src = AbortSource::new();
-  let abort_tok = abort_src.token();
-  let renew_stop = stop.clone();
-  spawn_local(async move {
-    select(
-      async {
-        loop {
-          sleep(LEASE_RENEW_STEP).await;
-          let budget = TimeoutBudget::new(Some(Instant::now() + LEASE_RENEW_STEP), None, None);
-          if auth.active_lease_cnt() > 0
-            && let Err(err) = auth.renew_active_lease_li(budget, &abort_tok).await
-          {
-            log::debug!("anydbd: connection lease renewal failed: {err}");
-          }
-          // Expire slices kept for the disconnect grace even when no active
-          // lease remains, so an idle core returns its quota instead of pinning it.
-          if let Err(err) = auth.flush_disconnect_grace(budget, &abort_tok).await {
-            log::debug!("anydbd: disconnect grace flush failed: {err}");
-          }
-        }
-      },
-      async {
-        renew_stop.wait().await;
-        abort_src.abort();
-      },
-    )
-    .await;
-  });
 }
 
 /// Builds the session-server policy from the daemon configuration.

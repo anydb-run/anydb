@@ -1,6 +1,5 @@
 //! Pinned `N + 1` topology: one Infra core plus PostgreSQL SQL workers.
 
-use core::cell::RefCell;
 use std::rc::Rc;
 
 use anydb_base::EngineKind;
@@ -9,23 +8,22 @@ use anydb_net::{CancelHub, CancelPort, CancelRegistry, Shutdown};
 use anydb_pg_server::CancelCfg;
 use anydb_plugin_spi::PluginSet;
 use anydb_usage::{UsageReceiver, channel_pair};
-use hio::{
-  chan::{MAsyncRx, mpmc},
-  select, spawn_local,
-};
+use hio::chan::{MAsyncRx, mpmc};
 
 use super::{
-  report::{AdminCtx, admin_snapshot, spawn_admin, spawn_usage_rollup_task},
-  worker::{
-    PeerDbBus, PeerDbReq, WorkerCtx, auth_of, net_cfg, serve_worker, spawn_lease_renew_task,
-    tls_listener_cfg,
-  },
+  report::spawn_usage_rollup_task,
+  worker::{PeerDbBus, PeerDbReq, WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
 use crate::{
-  admin::CoreStatReport,
+  admin::{CoreStatReport, http::AdminState},
   config::DaemonCfg,
   error::{Error, Result},
-  server::{lease_core_id, stat::spawn_stat_reporter},
+  server::{
+    bootstrap::{ServerBootstrap, spawn_signal_fanout, spawn_stop_bridge},
+    lease::spawn_lease_renew_task,
+    lease_core_id,
+    stat::spawn_stat_reporter,
+  },
 };
 
 /// Cancel port layout of one SQL worker core.
@@ -219,37 +217,12 @@ pub(crate) fn topology_until_with_plugin_set(
       let my_stop_rx = stop_rx_li.get(idx.saturating_sub(1)).cloned();
       let stop_tx_li = stop_tx_share.clone();
       async move {
-        let stop = Shutdown::new();
+        let boot = ServerBootstrap::new(&worker_cfg, Shutdown::new(), Rc::clone(&engine.metric));
+        let stop = boot.stop().clone();
         if idx == 1 {
-          let tx_li = stop_tx_li.clone();
-          spawn_local(async move {
-            let signal = Shutdown::new();
-            if !signal.arm() {
-              log::warn!("anydbd: core {idx} could not arm the shutdown signal");
-            }
-            signal.wait().await;
-            for tx in &tx_li {
-              let _ = tx.try_send(());
-            }
-          });
+          spawn_signal_fanout(stop_tx_li.clone());
         }
-        let local_stop = stop.clone();
-        let mut internal = my_stop_rx;
-        let external = external_rx;
-        spawn_local(async move {
-          select(
-            async {
-              if let Some(rx) = internal.as_mut() {
-                let _ = rx.recv().await;
-              }
-            },
-            async {
-              let _ = external.recv().await;
-            },
-          )
-          .await;
-          local_stop.trigger();
-        });
+        spawn_stop_bridge(stop.clone(), my_stop_rx, external_rx);
         // Only the first SQL worker owns the admin endpoint, so only that core
         // consumes the single-slot usage receiver.
         let usage_receiver = if idx == 1 {
@@ -287,9 +260,7 @@ pub(crate) fn topology_until_with_plugin_set(
               };
               let worker_core_id = u32::try_from(local).unwrap_or(0);
               let auth = auth_of(&engine, lease_core_id(worker_core_id, EngineKind::Pg)?)?;
-              spawn_lease_renew_task(auth.clone(), &stop);
-              let stat_li = Rc::new(RefCell::new(Vec::new()));
-              let mut admin_error = None;
+              spawn_lease_renew_task(Rc::new(auth.clone()), "pg", &stop);
               if local == 0 {
                 let receiver = usage_receiver.ok_or_else(|| {
                   Error::Server(String::from(
@@ -297,22 +268,20 @@ pub(crate) fn topology_until_with_plugin_set(
                   ))
                 })?;
                 let usage_rollup = spawn_usage_rollup_task(&worker_cfg, receiver, &stop);
-                let error = Rc::new(RefCell::new(None));
-                spawn_admin(AdminCtx {
-                  admin_addr: worker_cfg.admin_listen,
-                  snapshot: admin_snapshot(&worker_cfg, &engine, 1, worker_cnt),
-                  engine: Rc::clone(&engine),
-                  stat_li: Rc::clone(&stat_li),
-                  report_rx: stat_rx,
-                  usage_rollup,
-                  stop: stop.clone(),
-                  error: Rc::clone(&error),
-                });
-                admin_error = Some(error);
+                boot.spawn_admin(
+                  worker_cfg.admin_listen,
+                  AdminState::new(
+                    boot.snapshot(engine.node_id, 1),
+                    None,
+                    None,
+                    Some(stat_rx),
+                    Some(usage_rollup),
+                  ),
+                );
               } else {
                 drop(stat_rx);
               }
-              spawn_stat_reporter(local + 1, &engine.metric, &stat_li, stat_tx, &stop);
+              spawn_stat_reporter(local + 1, boot.metric(), boot.stat_li(), stat_tx, &stop);
               let stop_engine = Rc::clone(&engine);
               let result = serve_worker(WorkerCtx {
                 cfg: worker_cfg,
@@ -326,7 +295,7 @@ pub(crate) fn topology_until_with_plugin_set(
                 // Each worker core owns a distinct engine context here.
                 notify: true,
                 stop: stop.clone(),
-                stat_li,
+                stat_li: Rc::clone(boot.stat_li()),
                 inv: Some(inv),
                 peer_db: peer_db_slot_li.get(local).and_then(|rx| rx.try_recv().ok()),
                 is_first: local == 0,
@@ -335,7 +304,7 @@ pub(crate) fn topology_until_with_plugin_set(
               // The worker owns this engine, so its subscriptions stop once
               // its listeners have drained.
               stop_engine.stop_all_subscription();
-              let admin_failure = admin_error.and_then(|slot| slot.borrow_mut().take());
+              let admin_failure = boot.take_admin_error();
               match (result, admin_failure) {
                 (Err(err), _) => Err(err),
                 (Ok(()), Some(err)) => Err(err),
