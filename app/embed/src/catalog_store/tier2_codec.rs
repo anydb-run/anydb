@@ -7,9 +7,12 @@ use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
 use anydb_partition::{
   BoundValue, DecimalKey, FloatKey, PartBound, PartValue, PartitionMeta, PartitionStrategy,
+  ValueKind,
 };
-use anydb_pg_binder::rls::{PolicyCmd, RlsExpr, RlsPolicy, RlsPred};
-use anydb_plan::{ForeignKey, PolicyMeta};
+use anydb_plan::{
+  ForeignKey, PolicyMeta,
+  rls::{PolicyCmd, RlsExpr, RlsPolicy, RlsPred},
+};
 use anydb_sql_ir::PolicyCommand;
 use anydb_trigger::{Enable, Event, EventSet, Level, Timing, TransitionName, TriggerMeta};
 use hipstr::LocalHipStr;
@@ -393,6 +396,10 @@ pub(crate) fn encode_part_snapshot(w: &mut Vec<u8>, part: &PartEntrySnapshot) {
   for cid in &part.key_col_li {
     put_u32(w, cid.get());
   }
+  put_len(w, part.key_kind_li.len());
+  for kind in &part.key_kind_li {
+    w.push(value_kind_tag(*kind));
+  }
   match part.strategy {
     PartitionStrategy::Range => w.push(0),
     PartitionStrategy::List => w.push(1),
@@ -420,6 +427,11 @@ pub(crate) fn decode_part_snapshot(r: &mut Reader<'_>) -> Result<PartEntrySnapsh
   for _ in 0..key_cnt {
     key_col_li.push(ColId::new(r.u32()?));
   }
+  let kind_cnt = r.bounded_len(8)?;
+  let mut key_kind_li = Vec::with_capacity(kind_cnt);
+  for _ in 0..kind_cnt {
+    key_kind_li.push(decode_value_kind(r.u8()?)?);
+  }
   let strategy = match r.u8()? {
     0 => PartitionStrategy::Range,
     1 => PartitionStrategy::List,
@@ -445,10 +457,40 @@ pub(crate) fn decode_part_snapshot(r: &mut Reader<'_>) -> Result<PartEntrySnapsh
     root_table_id,
     root_phys_table_id,
     key_col_li,
+    key_kind_li,
     strategy,
     schema_epoch: 0,
     child_li,
   })
+}
+
+/// Stable byte tag of one partition key value family.
+const fn value_kind_tag(kind: ValueKind) -> u8 {
+  match kind {
+    ValueKind::Null => 0,
+    ValueKind::Bool => 1,
+    ValueKind::Int => 2,
+    ValueKind::Uint => 3,
+    ValueKind::Float => 4,
+    ValueKind::Decimal => 5,
+    ValueKind::Text => 6,
+    ValueKind::Bytes => 7,
+  }
+}
+
+/// Decodes one partition key value family tag.
+fn decode_value_kind(tag: u8) -> Result<ValueKind> {
+  match tag {
+    0 => Ok(ValueKind::Null),
+    1 => Ok(ValueKind::Bool),
+    2 => Ok(ValueKind::Int),
+    3 => Ok(ValueKind::Uint),
+    4 => Ok(ValueKind::Float),
+    5 => Ok(ValueKind::Decimal),
+    6 => Ok(ValueKind::Text),
+    7 => Ok(ValueKind::Bytes),
+    _ => Err(corrupt("invalid partition key value kind")),
+  }
 }
 
 fn put_opt_tier(w: &mut Vec<u8>, policy: Option<TierPolicy>) {

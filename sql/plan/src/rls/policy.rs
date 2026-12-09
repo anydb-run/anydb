@@ -118,7 +118,7 @@ impl RlsPolicy {
 /// View security context: `SECURITY INVOKER` runs as the caller, while
 /// `SECURITY DEFINER` runs as the view owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SecurityMode {
+pub enum RlsSecurity {
   /// `SECURITY INVOKER`.
   #[default]
   Invoker,
@@ -133,7 +133,7 @@ pub enum SecurityMode {
   },
 }
 
-impl SecurityMode {
+impl RlsSecurity {
   /// Builds a `SECURITY DEFINER` context from the owner's privilege flags.
   #[inline]
   pub const fn definer(owner: RoleId, owner_bypass_rls: bool, owner_is_owner: bool) -> Self {

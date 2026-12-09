@@ -9,7 +9,6 @@
 
 mod binder;
 mod ddl;
-pub mod rls;
 mod type_name;
 
 pub use binder::{

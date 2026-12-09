@@ -17,7 +17,7 @@ impl EmbedSqlSession {
     let usage_sink = engine.usage_sink.borrow().clone();
     let tier2_id = engine.tier2.new_session();
     let notify_wake = engine.tier2.wake_handle(tier2_id);
-    let plan_cache = BoundedLru::new(PLAN_CACHE_CAP).ok();
+    let plan_cache = Some(shared_plan_cache(PLAN_CACHE_CAP));
     let mut bypass_rls = auth.is_superuser;
     let login_auth = auth.clone();
     let session_pid = embedded_pid(engine.node_id, tier2_id);
@@ -110,7 +110,6 @@ impl EmbedSqlSession {
       cached_catalog: None,
       plan_cache_epoch: 0,
       plan_cache,
-      plan_key_buf: String::with_capacity(256),
       col_name_li: Vec::new(),
       col_ty_li: Vec::new(),
       col_tymod_li: Vec::new(),

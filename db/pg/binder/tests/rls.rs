@@ -2,9 +2,9 @@
 //! barrier and Mode A scope isolation.
 
 use anydb_base::{RoleId, ScopeId};
-use anydb_pg_binder::rls::{
+use anydb_plan::rls::{
   Cmd, PlanCacheKey, PolicyCmd, RlsError, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow,
-  SecurityMode,
+  RlsSecurity,
 };
 
 const TABLE: u64 = 100;
@@ -471,7 +471,7 @@ fn security_definer_uses_the_view_owner() {
   );
 
   let definer = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li)
-    .with_security(SecurityMode::definer(RoleId(2), false, false))
+    .with_security(RlsSecurity::definer(RoleId(2), false, false))
     .with_owner_role_member_li(&owner_member_li);
   let plan = RlsPlanner::compile(&definer).expect("compile");
   assert_eq!(plan.effective_role, RoleId(2));
@@ -488,7 +488,7 @@ fn security_definer_uses_the_view_owner() {
       .with_role_li(vec![RoleId(10)]),
   ];
   let definer = RlsRequest::new(TABLE, ROLE, Cmd::Select, &group_policy)
-    .with_security(SecurityMode::definer(RoleId(2), false, false))
+    .with_security(RlsSecurity::definer(RoleId(2), false, false))
     .with_role_member_li(&[RoleId(10)])
     .with_owner_role_member_li(&owner_member_li);
   let plan = RlsPlanner::compile(&definer).expect("compile");
@@ -506,20 +506,20 @@ fn security_definer_uses_owner_privileges_not_invoker() {
   let req = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li)
     .with_bypass(true)
     .with_owner(true)
-    .with_security(SecurityMode::definer(RoleId(2), false, false));
+    .with_security(RlsSecurity::definer(RoleId(2), false, false));
   let plan = RlsPlanner::compile(&req).expect("compile");
   assert!(!plan.bypassed);
   assert!(!plan.cache_key.bypass_rls);
   assert_eq!(plan.applied_policy_li, [1]);
 
   let req = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li)
-    .with_security(SecurityMode::definer(RoleId(2), true, false));
+    .with_security(RlsSecurity::definer(RoleId(2), true, false));
   let plan = RlsPlanner::compile(&req).expect("compile");
   assert!(plan.bypassed);
   assert!(plan.applied_policy_li.is_empty());
 
   let req = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li)
-    .with_security(SecurityMode::definer(RoleId(2), false, true));
+    .with_security(RlsSecurity::definer(RoleId(2), false, true));
   assert!(RlsPlanner::compile(&req).expect("compile").bypassed);
   let forced = req.with_force_rls(true);
   assert!(!RlsPlanner::compile(&forced).expect("compile").bypassed);

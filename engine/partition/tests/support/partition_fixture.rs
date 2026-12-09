@@ -52,7 +52,8 @@ pub fn range_scheme(part_li: Vec<Partition>, default: bool) -> Result<PartitionS
     part_li.push(default_part("d", 99, 9_999));
   }
   PartitionScheme::new(
-    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range),
+    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range)
+      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
     part_li,
   )
 }
@@ -64,7 +65,8 @@ pub fn list_scheme(part_li: Vec<Partition>, default: bool) -> Result<PartitionSc
     part_li.push(default_part("d", 99, 9_999));
   }
   PartitionScheme::new(
-    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::List),
+    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::List)
+      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
     part_li,
   )
 }
@@ -78,7 +80,8 @@ pub fn hash_scheme(part_li: Vec<Partition>, modulus: u32) -> Result<PartitionSch
       1,
       vec![ColId::new(1)],
       PartitionStrategy::Hash { modulus },
-    ),
+    )
+    .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
     part_li,
   )
 }

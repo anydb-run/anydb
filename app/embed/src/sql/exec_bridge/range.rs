@@ -35,14 +35,6 @@ pub(super) fn prefix_next(byte_li: &[u8]) -> Option<Vec<u8>> {
   Some(out)
 }
 
-pub(super) fn is_plain_btree_index(index: &IndexMeta) -> bool {
-  index.state.is_public()
-    && index.pred_raw.is_none()
-    && index.expr_raw.is_none()
-    && index.key_attr_li.iter().all(IndexKeyAttr::is_default)
-    && !index.key_col_li.is_empty()
-}
-
 /// Whether the index key encoding preserves PostgreSQL ordering.
 ///
 /// JSONB keys use canonical text, which is exact for equality but not for
@@ -595,6 +587,29 @@ pub(super) fn extract_pk_range_and_limit_ctx(ctx: &ScanHintCtx<'_>) -> RangeLimi
   } else {
     build_composite_key_bound(&[], pk_key_li, ctx.meta, ctx.pred_ctx, true)
   };
+  // The shared optimizer proves a predicate unsatisfiable when it returns no
+  // range while every conjunct was SARGable. A zero-row limit then skips the
+  // storage scan instead of re-deriving the contradiction locally.
+  if let Some(first_pk) = pk_key_li.first()
+    && let Some(slot) = ctx.projection.iter().position(|col| col == first_pk)
+    && let Ok(slot) = u32::try_from(slot)
+  {
+    for filter in &ctx.pred_ctx.direct_pred_li {
+      if let Ok(pruned) = OptimizerPipeline::<NoStatsCatalog, PgDialect>::scan_range(
+        ctx.plan,
+        Some(*filter),
+        slot,
+        ctx.meta.scope_id,
+      ) && pruned.full
+        && pruned.range_li.is_empty()
+      {
+        return RangeLimitHint {
+          limit: Some(0),
+          ..RangeLimitHint::default()
+        };
+      }
+    }
+  }
   if bound.eq_prefix_len == 0
     && !bound.has_range
     && bound.range_li.is_empty()
@@ -687,7 +702,7 @@ pub(super) fn select_best_secondary_index(
   );
   let mut best: Option<(IndexScore, SecondaryIndexPick)> = None;
   for index in &ctx.meta.index_li {
-    if !is_plain_btree_index(index) {
+    if !is_plain_btree(index) {
       continue;
     }
     let Ok(base_prefix) = index_prefix(ctx.meta.phys_table_id, index.index_id, ctx.meta.scope_id)
@@ -734,6 +749,28 @@ pub(super) fn select_best_secondary_index(
       .is_none_or(|(best_score, _)| score > *best_score)
     {
       best = Some((score, pick));
+    }
+  }
+  if best.is_none() && !ctx.pred_ctx.eq_li.is_empty() {
+    // The local scorer only compares predicate prefixes. When it finds no
+    // candidate, let the shared optimizer pipeline score covering, ordered and
+    // single-range access paths the same way the planner does.
+    let mut pred_li = Vec::with_capacity(ctx.pred_ctx.eq_li.len() + ctx.pred_ctx.range_li.len());
+    for (col_id, _) in &ctx.pred_ctx.eq_li {
+      pred_li.push(IndexPredicate::eq(*col_id));
+    }
+    for (col_id, ..) in &ctx.pred_ctx.range_li {
+      pred_li.push(IndexPredicate::range(*col_id));
+    }
+    let probe = IndexProbe {
+      pred_li: &pred_li,
+      projection_li: ctx.projection,
+      order_col_li: &[],
+    };
+    if let Some(choice) =
+      OptimizerPipeline::<NoStatsCatalog, PgDialect>::select_index(ctx.meta, &probe)
+    {
+      return build_index_lookup_hint(ctx, choice.index);
     }
   }
   best.map(|(_, pick)| pick)

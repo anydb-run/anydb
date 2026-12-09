@@ -43,11 +43,12 @@ use anydb_pg_err::{
 };
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::{
-  Assignment, BindContext, Error as PlanError, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
-  ScanRoute, Slot, SysViewScanNode, SystemColumn, TableFunc, TableFuncNode,
+  Assignment, BindContext, Error as PlanError, NoStatsCatalog, PlanId, PlanIr, PlanNode, PlanRef,
+  RoleContext, ScanRoute, Slot, SysViewScanNode, SystemColumn, TableFunc, TableFuncNode,
   opt::{
-    AnalyzePlan, DagRuntimeStat, LocalExec, PushdownPlan, ReadStrategy, ReplicaRead, SplitterCtx,
-    StaleRead, TiKvExec, TiKvPushdownSplitter, elide_conjunct, prune_columns, scope_prefix,
+    AnalyzePlan, DagRuntimeStat, IndexPredicate, IndexProbe, LeafPushdown, LocalExec,
+    OptimizerPipeline, PushdownPlan, ReadStrategy, ReplicaRead, SplitterCtx, StaleRead, TiKvExec,
+    TiKvPushdownSplitter, elide_conjunct, is_plain_btree, prune_columns, scope_prefix,
   },
 };
 use anydb_plpgsql::{FunctionKind, RetKind, Volatility};
@@ -87,6 +88,7 @@ mod pred;
 mod prelude;
 mod range;
 mod row;
+mod splitter_ctx;
 mod sql_srf;
 mod srf;
 mod stream;

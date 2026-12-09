@@ -14,10 +14,10 @@ use super::{
 pub(super) struct LeafPlan<'a> {
   /// Bound plan the leaf builder resolves nodes against.
   pub(super) plan_rc: &'a Rc<PlanIr>,
-  /// Splitter output for this query.
-  pub(super) pushdown: &'a PushdownPlan,
-  /// Precompiled DAG of the pushed scan pipeline, when it is safe to run.
-  pub(super) scan_dag: Option<(PlanId, CompiledDag)>,
+  /// Splitter output of every join leaf, keyed by its plan node.
+  pub(super) pushdown_map: HashMap<PlanId, PushdownPlan>,
+  /// Precompiled DAG of every pushable leaf, keyed by its scan node.
+  pub(super) scan_dag_map: HashMap<PlanId, CompiledDag>,
   /// Pre-evaluated async `LANGUAGE sql` SRF outputs keyed by `TableFunc` node ID.
   pub(super) sql_srf: sql_srf::SqlSrfMap,
 }
@@ -52,15 +52,12 @@ pub(super) fn make_leaf_fn(
 ) -> Rc<RefCell<impl LeafBuilder + 'static>> {
   let LeafPlan {
     plan_rc,
-    pushdown,
-    scan_dag,
+    pushdown_map,
+    scan_dag_map,
     sql_srf,
   } = leaf_plan;
   let dag_backend = ctx.engine.try_kv_backend().ok();
   let copr_client = ctx.engine.copr_client.clone();
-  // A mock-backed engine truncates the pushed pipeline before its `Selection`,
-  // so a scan-filter predicate must be reapplied locally above the DAG.
-  let dag_omits_selection = ctx.engine.real_client.is_none();
   let txn_start_ts = ctx.txn_start_ts;
   let txn = Rc::clone(&ctx.txn);
   let auth = ctx.auth.clone();
@@ -69,7 +66,6 @@ pub(super) fn make_leaf_fn(
   let param_owned = param_li.to_vec();
   let stmt_now_micro = ctx.stmt_now_micro;
   let plan_for_leaf = Rc::clone(plan_rc);
-  let pushdown_clone = pushdown.clone();
   let dir = Rc::clone(&ctx.engine.dir);
   let tier2_snapshot = &ctx.engine.tier2;
   let transition_table_map = ctx.transition_table_map.clone();
@@ -318,15 +314,14 @@ pub(super) fn make_leaf_fn(
         }
 
         // 4. Real TiKV coprocessor DAG compiled once from the splitter output.
-        if let Some((dag_scan_id, compiled)) = &scan_dag
-          && *dag_scan_id == id
+        if let (Some(compiled), Some(pushdown)) = (scan_dag_map.get(&id), pushdown_map.get(&id))
           && !is_partitioned
           && scan_lock.is_none()
         {
           // Consume the splitter's pruned ranges wherever the storage handle
           // form is known; the locally derived bound cover the remaining
           // shapes (for example a key bound that cannot be proven).
-          let dag_range_li = match pushdown_row_span_li(&store, &meta, &pushdown_clone.range_li) {
+          let dag_range_li = match pushdown_row_span_li(&store, &meta, &pushdown.range_li) {
             Some(range_li) if !range_li.is_empty() => range_li,
             _ => {
               if !range_hint.range_li.is_empty() {
@@ -362,8 +357,8 @@ pub(super) fn make_leaf_fn(
           } else {
             0
           };
-          let read_mode = dag_read_mode(pushdown_clone.read);
-          let busy_ms = u32::try_from(pushdown_clone.read.busy_threshold_ms).unwrap_or(u32::MAX);
+          let read_mode = dag_read_mode(pushdown.read);
+          let busy_ms = u32::try_from(pushdown.read.busy_threshold_ms).unwrap_or(u32::MAX);
           let mut dag = TiKvDagExec::new(
             dag_backend.clone().ok_or(ExecError::Unsupported(
               "no TiKV client is attached to this engine",
@@ -375,7 +370,7 @@ pub(super) fn make_leaf_fn(
             out_ty.clone(),
           )
           .with_range_li(dag_range_li)
-          .with_cop_cache(pushdown_clone.read.cop_cache)
+          .with_cop_cache(pushdown.read.cop_cache)
           .with_read_mode(read_mode)
           .with_busy_threshold_ms(busy_ms)
           .with_paging_size(paging_size)
@@ -384,11 +379,10 @@ pub(super) fn make_leaf_fn(
             dag = dag.with_client(Rc::clone(shared_copr));
           }
           let exec: Box<PhysExec> = Box::new(PhysExec::Scan(Box::new(ScanExec::Dag(dag))));
-          let needs_local_filter = dag_omits_selection
-            || pushdown_clone
-              .local_li
-              .iter()
-              .any(|local| matches!(local, LocalExec::LocalFilter { .. }));
+          let needs_local_filter = pushdown
+            .local_li
+            .iter()
+            .any(|local| matches!(local, LocalExec::LocalFilter { .. }));
           if needs_local_filter && let Some(pred) = residual {
             return Ok(Some(Box::new(PhysExec::Filter(FilterExec::new(
               exec, pred, out_ty,
@@ -503,8 +497,10 @@ pub(super) fn make_leaf_fn(
           if let Some(shared_copr) = &copr_client {
             lookup = lookup.with_copr(Rc::clone(shared_copr));
           }
-          if let Some((start, stop)) = pushdown_index_range(&meta, &index, &pushdown_clone.range_li)
-          {
+          let pushdown_range_li = pushdown_map
+            .get(&id)
+            .map_or(&[][..], |pushdown| pushdown.range_li.as_slice());
+          if let Some((start, stop)) = pushdown_index_range(&meta, &index, pushdown_range_li) {
             lookup = lookup.with_range(start, stop);
           }
           let hint_ctx = ScanHintCtx {

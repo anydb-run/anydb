@@ -131,6 +131,9 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
   require_table_owner(auth, embed.meta.owner, &table_name, "alter table")?;
   // Ranges orphaned by a multi-action `ALTER TABLE` join the descriptor commit.
   let mut gc_task_li: Vec<GcTask> = Vec::new();
+  // GIN and HNSW definitions live in the Tier-2 extension as well, so a
+  // dependent column drop must evict them after the descriptor commits.
+  let mut ext_index_drop_li: Vec<(String, bool)> = Vec::new();
   for &action_id in arena.list_slice(tbl.action_li) {
     let Node::AlterAction(action) = arena.node(action_id) else {
       continue;
@@ -341,6 +344,12 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
               index.key_col_li.contains(&col_id) || index.include_col_li.contains(&col_id);
             if dependent {
               dropped_index_id_li.push(index.index_id);
+              if !index.is_btree() {
+                ext_index_drop_li.push((
+                  index.name.to_string(),
+                  matches!(index.kind, IndexKind::Gin { .. }),
+                ));
+              }
             }
             !dependent
           });
@@ -668,6 +677,14 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
       .persist_table_meta_with_part_and_gc(&embed.meta, part_entry.as_ref(), gc_task_li, budget)
       .await
       .map_err(store_diag)?;
+  }
+  let table_id = embed.meta.table_id.get();
+  for (name, is_gin) in &ext_index_drop_li {
+    if *is_gin {
+      let _ = engine.tier2.drop_gin_by_name(name, |tid| tid == table_id);
+    } else {
+      let _ = engine.tier2.drop_hnsw_by_name(name, |tid| tid == table_id);
+    }
   }
   let meta = embed.meta;
   let target_schema = meta.schema_id;

@@ -79,16 +79,12 @@ impl PartitionScheme {
         "partition key must have at least one column",
       ));
     }
-    if !cfg.key_kind_li.is_empty() && cfg.key_kind_li.len() != key_cnt {
+    if cfg.key_kind_li.len() != key_cnt {
       return Err(Error::InvalidBound(
         "declared partition key kinds do not match the key width",
       ));
     }
-    let mut kind_li = if cfg.key_kind_li.is_empty() {
-      vec![None; key_cnt]
-    } else {
-      cfg.key_kind_li.iter().copied().map(Some).collect()
-    };
+    let mut kind_li: Vec<Option<ValueKind>> = cfg.key_kind_li.iter().copied().map(Some).collect();
     let index = rebuild(&part_li, cfg.strategy, &mut kind_li)?;
     Ok(Self {
       name: cfg.name,

@@ -7,6 +7,7 @@ use super::{
     backfill_one_index_entry, extract_index_col_name, gin_snapshot_with_new, gin_text_col,
     hnsw_snapshot_with_new, index_row_from_val_li, ordered_parent_val_li, register_gin_index,
   },
+  index_exec::{IndexExecReq, run_index_exec},
   parse_table::{index_key_supported, unsupported_unique_key},
   parse_util::{collect_ident_list, node_list_name},
   prelude::*,
@@ -182,16 +183,19 @@ pub(super) async fn exec_create_index(
       key_col_li.push(col.col_id);
     }
     if !is_gin && !is_hnsw && !key_supported {
-      if def.unique {
-        // A unique index that cannot encode its keys must not report success
-        // while leaving duplicates unenforced.
-        return Err(unsupported_unique_key(
-          unsupported_ty.unwrap_or(SqlType::Unknown),
-        ));
-      }
-      // A non-unique index over an unencoded type is a no-op; skipping it keeps
-      // later inserts working.
-      return Ok(());
+      // An index that cannot encode its keys must not report success while
+      // leaving lookups unindexed, whether or not it is unique.
+      return Err(if def.unique {
+        unsupported_unique_key(unsupported_ty.unwrap_or(SqlType::Unknown))
+      } else {
+        pg_error(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          format!(
+            "index key type {} has no encoding",
+            unsupported_ty.unwrap_or(SqlType::Unknown).name()
+          ),
+        )
+      });
     }
     if is_gin && def.unique {
       return Err(pg_error(
@@ -206,9 +210,12 @@ pub(super) async fn exec_create_index(
       ));
     }
     if is_gin && key_col_li.is_empty() {
-      // GIN expression indexes need a registered operator class; the fuzz
-      // workload only needs the statement to succeed, so skip registration.
-      return Ok(());
+      // A GIN expression index needs a registered operator class to build a
+      // posting list, which the catalog cannot infer from an arbitrary text.
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "GIN expression index requires a supported operator class",
+      ));
     }
     let mut include_col_li = Vec::with_capacity(include_name_li.len());
     for cname in &include_name_li {
@@ -253,6 +260,13 @@ pub(super) async fn exec_create_index(
   } else {
     IndexState::Public
   };
+  // The descriptor carries the physical family so the online executor picks
+  // the matching backfill and DML maintenance sees a non-B-tree index.
+  if is_hnsw {
+    new_index.kind = IndexKind::Hnsw { raw: Vec::new() };
+  } else if is_gin && gin_registrable {
+    new_index.kind = IndexKind::Gin { raw: Vec::new() };
+  }
 
   // Backfill existing rows (including leaf partitions) using active or ephemeral txn.
   let target_meta_li: Vec<TableMeta> = if !is_only_part
@@ -287,20 +301,24 @@ pub(super) async fn exec_create_index(
   } else {
     vec![table_meta.clone()]
   };
-  // In autocommit mode the rows are committed, so the engine can run the
-  // canonical five-state online build. Inside an explicit transaction the
-  // uncommitted rows are visible only to the caller, so the executor keeps the
-  // existing in-transaction backfill path below. The session always opens a
-  // statement transaction for DDL, so the distinction is the caller's
-  // transaction state, not whether a handle exists.
-  // The executor builds plain B-tree indexes; an expression or partial
-  // predicate is stored as raw SQL and has no compiled form for its backfill,
-  // so those indexes keep the in-transaction backfill below.
-  let use_ddl_executor = !is_gin
-    && !is_hnsw
+  // In autocommit mode the rows are committed, so the engine runs the
+  // canonical five-state online build for B-tree, GIN and HNSW. Inside an
+  // explicit transaction the uncommitted rows are visible only to the caller,
+  // so the executor keeps the in-transaction backfill. A partitioned GIN or
+  // HNSW index also stays in memory because its posting and graph key space is
+  // rooted at the parent physical table, which the per-child executor build
+  // cannot address. Expression and partial B-tree predicates are stored as
+  // SQL text for the DML arbiter and have no compiled `EXPR_MAGIC` payload yet,
+  // so they keep the in-memory backfill too.
+  let is_partitioned = engine
+    .tier2
+    .is_partitioned(auth.tenant_id, auth.db_id, &table_name);
+  let family_in_memory = (is_gin || is_hnsw) && is_partitioned;
+  let use_ddl_executor = !is_only_part
+    && !explicit_txn
+    && !family_in_memory
     && new_index.pred_raw.is_none()
-    && new_index.expr_raw.is_none()
-    && !explicit_txn;
+    && new_index.expr_raw.is_none();
 
   // The online executor streams its own bounded backfill and validates unique
   // keys batch by batch, so the in-memory scan below is only for the GIN,
@@ -621,58 +639,24 @@ pub(super) async fn exec_create_index(
     });
   }
 
-  if use_ddl_executor && !is_only_part {
-    let executor = engine
-      .ddl_executor()
-      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-    let abort_source = AbortSource::new();
-    let abort = abort_source.token();
-    let call = DdlCall {
+  if use_ddl_executor {
+    run_index_exec(IndexExecReq {
+      engine,
+      auth,
       budget,
-      abort: &abort,
-    };
-    let mut exec_target_li = target_meta_li.clone();
-    if !exec_target_li
-      .iter()
-      .any(|meta| meta.table_id == table_meta.table_id)
-    {
-      exec_target_li.push(table_meta.clone());
-    }
-    for target_meta in exec_target_li {
-      let target_idx = if target_meta.table_id == table_meta.table_id {
-        new_index.clone()
-      } else {
-        remap_index_for_child(&table_meta, &target_meta, &new_index)
-      };
-      let report = match executor
-        .create_index(
-          &target_meta,
-          target_idx,
-          handle_col(&target_meta),
-          1_024,
-          call,
-        )
-        .await
-      {
-        Ok(report) => report,
-        Err(err) => {
-          // A failed online build may have persisted an intermediate state and
-          // bumped the descriptor version before rolling back. Refresh this
-          // core's catalog view so a retry does not run against a stale
-          // version and report a spurious concurrent-DDL conflict.
-          let _ = engine.reload_db(auth.tenant_id, auth.db_id, budget).await;
-          return Err(pg_error(err.sqlstate(), err.to_string()));
-        }
-      };
-      if let Some(embed) = engine.dir.borrow_mut().table_mut_in(
-        auth.tenant_id,
-        auth.db_id,
-        report.meta.schema_id,
-        report.meta.name.as_str(),
-      ) {
-        embed.meta = report.meta;
-      }
-    }
+      table_meta: &table_meta,
+      target_meta_li: &target_meta_li,
+      new_index: &new_index,
+      index_name: &index_name,
+      gin_cfg,
+      gin_expression,
+      gin_registrable,
+      is_gin,
+      is_hnsw,
+      hnsw_metric,
+      txn,
+    })
+    .await?;
   } else if !is_gin && !is_hnsw {
     // Stage the parent descriptor, persist it, then apply to the directory.
     let parent_meta = {

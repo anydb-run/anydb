@@ -143,6 +143,19 @@ pub(super) fn extract_pk_point_handle_li_with_prefix(
     .filter(|(cid, _)| pk_li.contains(cid))
     .cloned()
     .collect();
+  // A prefix that already pins every primary-key column is a point lookup by
+  // construction; ask the shared optimizer so the local extractor and the
+  // planner agree on what a composite point key is.
+  let prefix_pred_li: Vec<IndexPredicate> = filtered_prefix
+    .iter()
+    .map(|(col_id, _)| IndexPredicate::eq(*col_id))
+    .collect();
+  if OptimizerPipeline::<NoStatsCatalog, PgDialect>::pk_point_col_li(meta, &prefix_pred_li)
+    .is_some()
+    && let Some(handle) = encode_pk_handle(meta, &filtered_prefix)
+  {
+    return Some(vec![handle]);
+  }
   let mut handle_li = Vec::new();
   if !collect_pk_handle_branch_li(&ctx, pred_li, &filtered_prefix, &mut handle_li)
     || handle_li.is_empty()
@@ -381,7 +394,7 @@ pub(crate) fn select_dml_secondary_index(
   let pred_ctx = collect_dml_pred_ctx(plan, filter, meta, slot, now_micro);
   let mut best: Option<(DmlIndexScore, DmlSecondaryIndex)> = None;
   for index in &meta.index_li {
-    if !is_plain_btree_index(index) {
+    if !is_plain_btree(index) {
       continue;
     }
     let Ok(base_prefix) = index_prefix(meta.phys_table_id, index.index_id, meta.scope_id) else {

@@ -251,7 +251,12 @@ impl Tier2State {
         root_phys_table_id: part.root_phys_table_id,
       };
       if self
-        .create_partition_scheme(root, part.key_col_li.clone(), part.strategy)
+        .create_partition_scheme(
+          root,
+          part.key_col_li.clone(),
+          part.key_kind_li.clone(),
+          part.strategy,
+        )
         .is_ok()
       {
         for (child_name, meta, bound) in &part.child_li {

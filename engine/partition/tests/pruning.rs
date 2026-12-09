@@ -28,7 +28,8 @@ fn list_scheme(part_li: Vec<Partition>, with_default: bool) -> PartResult<Partit
     part_li.push(default_part("d", 99, 9_999));
   }
   PartitionScheme::new(
-    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::List),
+    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::List)
+      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
     part_li,
   )
 }
@@ -42,7 +43,8 @@ fn multi_column_range_null_never_enters_a_maxvalue_bound() -> TestResult {
       1,
       vec![ColId::new(1), ColId::new(2)],
       PartitionStrategy::Range,
-    ),
+    )
+    .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 2]),
     vec![
       Partition::new(
         PartitionMeta::new("p1", 11, 101),
@@ -73,6 +75,7 @@ fn null_route_places_nulls_inside_sentinel_ranges() -> TestResult {
   let build = |route| {
     PartitionScheme::new(
       SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range)
+        .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1])
         .with_null_route(route),
       vec![
         Partition::new(
@@ -110,7 +113,8 @@ fn null_route_places_nulls_inside_sentinel_ranges() -> TestResult {
 #[test]
 fn maxvalue_upper_covers_the_query_without_scanning_default() -> TestResult {
   let scheme = PartitionScheme::new(
-    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range),
+    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range)
+      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
     vec![
       Partition::new(
         PartitionMeta::new("all", 11, 101),

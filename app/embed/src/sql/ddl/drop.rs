@@ -133,6 +133,15 @@ pub(super) async fn exec_drop(
             {
               index_id_li.push(index.index_id);
               found_name_li.push(index.name.as_str().to_ascii_lowercase());
+              // GIN and HNSW definitions also live in the Tier-2 extension, so
+              // the descriptor drop and the snapshot eviction must both run.
+              if !index.is_btree() {
+                ext_index_drop_li.push((
+                  index.name.as_str().to_owned(),
+                  embed.meta.table_id.get(),
+                  matches!(index.kind, IndexKind::Gin { .. }),
+                ));
+              }
             }
           }
           if !index_id_li.is_empty() {

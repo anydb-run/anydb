@@ -1,9 +1,11 @@
 //! Shared SQL helper utilities reused across embedded execution, DDL, DML, and Tier-2 modules.
 
-use anydb_base::now_ms;
+use anydb_base::{SqlType, now_ms};
+use anydb_expr::ExprNode;
 use anydb_parser::parse;
 use anydb_pg_err::SQLSTATE_INVALID_PARAMETER_VALUE;
 use anydb_pg_proto::{PgResult, pg_error};
+use anydb_plan::PlanIr;
 use ihash::HashMap;
 
 /// Split one rendered `search_path` value into schema names.
@@ -347,5 +349,33 @@ pub(crate) fn pg_config_name(raw: &str) -> &str {
   match name.as_bytes().get(..11) {
     Some(prefix) if prefix.eq_ignore_ascii_case(b"pg_catalog.") => &name[11..],
     _ => name,
+  }
+}
+
+/// Folds integer literal casts so both the local plan and a pushed DAG see the
+/// literal in the column's own width.
+///
+/// Coercing `id int8 <= 2` wraps the `int4` literal in a widening cast. The
+/// fold is semantic-preserving and removes a node that a deterministic
+/// coprocessor would otherwise have to evaluate for every row.
+pub(super) fn fold_literal_cast(plan: &mut PlanIr) {
+  for index in 0..plan.expr_node_li.len() {
+    let Some(ExprNode::Cast { arg, to, .. }) = plan.expr_node_li.get(index) else {
+      continue;
+    };
+    let Some(ExprNode::Int4(value)) = plan.expr_node_li.get(arg.index()) else {
+      continue;
+    };
+    let folded = match to {
+      SqlType::Int2 => i16::try_from(*value).ok().map(ExprNode::Int2),
+      SqlType::Int4 => Some(ExprNode::Int4(*value)),
+      SqlType::Int8 => Some(ExprNode::Int8(i64::from(*value))),
+      _ => None,
+    };
+    if let Some(folded) = folded
+      && let Some(slot) = plan.expr_node_li.get_mut(index)
+    {
+      *slot = folded;
+    }
   }
 }

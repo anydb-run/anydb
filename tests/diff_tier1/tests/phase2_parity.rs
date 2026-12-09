@@ -14,8 +14,8 @@ use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
 use anydb_engine_spi::SessionIdentity;
 use anydb_kv::{MockCluster, MockTiKvClient};
-use anydb_pg_binder::rls::{RlsExpr, SecurityBarrier};
 use anydb_pg_proto::{AuthLookup, DecodeBuf, FormatCode, encode_datum_typed};
+use anydb_plan::rls::{RlsExpr, SecurityBarrier};
 use hio::MockRuntime;
 use test_support::TestError;
 

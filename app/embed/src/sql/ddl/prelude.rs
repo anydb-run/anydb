@@ -13,9 +13,11 @@ pub(super) use anydb_base::{
 };
 pub(super) use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,
-  IndexKeyAttr, IndexMeta, IndexState, MetaKind, SchemaFence, TableKey, TableMeta,
+  IndexKeyAttr, IndexKind, IndexMeta, IndexState, MetaKind, SchemaFence, TableKey, TableMeta,
 };
-pub(super) use anydb_ddl::{DdlCall, GcQueue, GcTask, physical_range_li, scope_range_li};
+pub(super) use anydb_ddl::{
+  DdlCall, GcQueue, GcTask, IndexBuildReq, physical_range_li, scope_range_li,
+};
 pub(super) use anydb_engine_spi::SessionIdentity;
 pub(super) use anydb_exec::DataRow;
 pub(super) use anydb_fts::TiKvGinStore;
@@ -42,7 +44,6 @@ pub(super) use anydb_pg_abi::AbiScope;
 pub(super) use anydb_pg_abi::parse_created_type_def;
 pub(super) use anydb_pg_binder::{
   bind_sql, canonical_index_elem, encode_index_expr_raw, index_elem_attr,
-  rls::{PolicyCmd, RlsPolicy},
 };
 pub(super) use anydb_pg_err::{
   PgDiag, SQLSTATE_DUPLICATE_DATABASE, SQLSTATE_DUPLICATE_TABLE, SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -55,6 +56,7 @@ pub(super) use anydb_pg_err::{
 pub(super) use anydb_pg_proto::{PgResult, pg_error};
 pub(super) use anydb_plan::{
   BindContext, ForeignKey, PolicyMeta, RoleContext, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta,
+  rls::{PolicyCmd, RlsPolicy},
 };
 #[cfg(feature = "pg_abi")]
 pub(super) use anydb_plugin_spi::{FuncSig, InstalledExtension, PluginTypeDef};
@@ -94,7 +96,7 @@ pub(super) use crate::{
   },
   tier2::{
     GinDocAllocator, GinEntrySnapshot, GinSpec, GinWriteCtx, HnswBuiltReq, HnswEntrySnapshot,
-    PartitionChild, PartitionRoot, SigArgTy, TriggerSpec, build_trigger_spec,
+    PartitionChild, PartitionRoot, SigArgTy, TriggerSpec, build_trigger_spec, key_kind_li_for,
     sql_routine_from_source_in,
   },
 };

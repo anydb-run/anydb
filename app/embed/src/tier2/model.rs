@@ -108,6 +108,7 @@ pub(crate) struct PartitionEntry {
   pub(crate) root_table_id: u64,
   pub(crate) root_phys_table_id: i64,
   pub(crate) key_col_li: Vec<ColId>,
+  pub(crate) key_kind_li: Vec<ValueKind>,
   pub(crate) strategy: PartitionStrategy,
   pub(crate) child_li: Vec<(String, PartitionMeta, PartBound)>,
 }
@@ -144,6 +145,8 @@ pub(crate) struct PartEntrySnapshot {
   pub root_table_id: u64,
   pub root_phys_table_id: i64,
   pub key_col_li: Vec<ColId>,
+  /// Declared value family of every key column.
+  pub key_kind_li: Vec<ValueKind>,
   pub strategy: PartitionStrategy,
   pub schema_epoch: u64,
   pub child_li: Vec<(String, PartitionMeta, PartBound)>,

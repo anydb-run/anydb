@@ -1,4 +1,11 @@
-//! Row-level security policy composition and the `LEAKPROOF` pushdown barrier.
+//! Row-security policy selection, compilation and the `LEAKPROOF` barrier.
+//!
+//! The module owns both layers used by the SQL front ends:
+//!
+//! - [`select`] selects catalog [`PolicyMeta`](crate::catalog::PolicyMeta) rows
+//!   against a statement command and a caller identity;
+//! - the typed [`RlsPolicy`] compiler turns the same catalog facts into a
+//!   [`RlsPlan`] whose leaf predicates the executor evaluates.
 //!
 //! PostgreSQL evaluates permissive policies with `OR`, restrictive policies
 //! with `AND`, and then `AND`s the two groups. A command without any
@@ -22,14 +29,20 @@ mod plan;
 mod planner;
 mod policy;
 mod request;
+mod select;
 
 pub use barrier::{CheckBranch, FilterPlan, SecurityBarrier};
 pub use expr::RlsExpr;
 pub use plan::{RlsPlan, RlsRow};
 pub use planner::RlsPlanner;
-pub use policy::{RlsPolicy, SecurityMode};
+pub use policy::{RlsPolicy, RlsSecurity};
 pub use request::{PlanCacheKey, RlsRequest};
+pub use select::{
+  PolicyOp, PolicyRequest, PolicySelection, PolicySet, PolicyState, SecurityMode, evaluate_policy,
+  policy_applies, select_check_policy, select_policy, select_using_policy,
+};
 
+/// Result of one row-security compilation or evaluation.
 pub type RlsResult<T> = CoreResult<T, RlsError>;
 
 /// Failure raised while compiling or enforcing a row-security policy.
@@ -62,6 +75,8 @@ impl RlsError {
     SQLSTATE_INSUFFICIENT_PRIVILEGE
   }
 }
+
+/// Policy command stored in one catalog policy row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PolicyCmd {
   /// Every command.
@@ -95,6 +110,8 @@ impl PolicyCmd {
     }
   }
 }
+
+/// Statement shape used to select policies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Cmd {
   /// `SELECT`.
@@ -168,6 +185,8 @@ impl Cmd {
     }
   }
 }
+
+/// One named predicate leaf referenced by a policy expression.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RlsPred {
   /// Stable predicate name, unique inside one policy plan.

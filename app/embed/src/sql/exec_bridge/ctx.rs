@@ -411,18 +411,25 @@ pub(super) fn compile_plan_rc_with_spi(
     Rc::new(rewritten)
   };
   let plan_ref = PlanIr::as_ref(&plan_rc);
-  let splitter_ctx = build_splitter_ctx(ctx, &plan_ref);
-  let pushdown = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, splitter_ctx)
-    .split(plan_rc.root())
+  let leaf_li = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
+    .split_per_leaf_with(plan_rc.root(), |leaf| {
+      build_splitter_ctx_for_leaf(ctx, &plan_ref, leaf)
+    })
     .map_err(plan_diag_err)?;
-  let scan_dag = build_scan_dag(ctx, &plan_rc, &pushdown)?;
+  let mut pushdown_map = HashMap::with_capacity(leaf_li.len());
+  for leaf in &leaf_li {
+    if let Some(scan_id) = leaf.plan.scan_plan_id {
+      pushdown_map.insert(scan_id, leaf.plan.clone());
+    }
+  }
+  let scan_dag_map = build_scan_dag_map(ctx, &plan_rc, &leaf_li)?;
 
   let leaf = make_leaf_fn(
     ctx,
     LeafPlan {
       plan_rc: &plan_rc,
-      pushdown: &pushdown,
-      scan_dag,
+      pushdown_map,
+      scan_dag_map,
       sql_srf,
     },
     param_li,
@@ -454,7 +461,22 @@ pub(super) fn compile_plan_rc_with_spi(
 /// shape-changing `Projection` or a `PartialAgg` ends the pushed prefix: the
 /// scan, predicates and any earlier operator still reach TiKV, while the local
 /// operator keeps producing the final shape.
-pub(super) fn build_scan_dag(
+pub(super) fn build_scan_dag_map(
+  ctx: &BridgeCtx<'_>,
+  plan_rc: &Rc<PlanIr>,
+  leaf_li: &[LeafPushdown],
+) -> PgResult<HashMap<PlanId, CompiledDag>> {
+  let mut out = HashMap::with_capacity(leaf_li.len());
+  for leaf in leaf_li {
+    if let Some((scan_id, compiled)) = build_scan_dag(ctx, plan_rc, &leaf.plan)? {
+      out.insert(scan_id, compiled);
+    }
+  }
+  Ok(out)
+}
+
+/// Compiles the splitter's DAG of one leaf when its pushed pipeline is safe.
+fn build_scan_dag(
   ctx: &BridgeCtx<'_>,
   plan_rc: &Rc<PlanIr>,
   pushdown: &PushdownPlan,
@@ -497,24 +519,11 @@ pub(super) fn build_scan_dag(
   {
     return Ok(None);
   }
-  let Some((exec_li, mut logical_cnt)) = dag_prefix_exec_li(&plan, pushdown, scan_col_cnt) else {
+  let Some((exec_li, logical_cnt)) = dag_prefix_exec_li(&plan, pushdown, scan_col_cnt) else {
     return Ok(None);
   };
   let mut prefix = pushdown.clone();
   prefix.exec_li = exec_li;
-  // The deterministic coprocessor does not implement every scalar cast the DAG
-  // compiler can emit, so a mock-backed engine keeps predicates local: the
-  // scan and its pruned range still reach TiKV, while the local plan reapplies
-  // every filter and any operator above it.
-  if ctx.engine.real_client.is_none()
-    && let Some(pos) = prefix
-      .exec_li
-      .iter()
-      .position(|op| matches!(op, TiKvExec::Selection { .. }))
-  {
-    prefix.exec_li.truncate(pos);
-    logical_cnt = scan_col_cnt;
-  }
   prefix.output_offset_li = (0..u32::try_from(logical_cnt).unwrap_or(u32::MAX)).collect();
   // A descending table scan has no TiKV DAG shape; an ascending scan is
   // equivalent when a local `Sort` or a pushed `TopN` re-establishes the
@@ -750,18 +759,4 @@ pub(super) fn index_key_suffix<'a>(meta: &TableMeta, key: &'a [u8]) -> Option<&'
     Some(scope) => key.strip_prefix(scope_prefix(scope).as_slice()),
     None => Some(key),
   }
-}
-
-pub(super) fn build_splitter_ctx(ctx: &BridgeCtx<'_>, plan: &PlanRef<'_>) -> SplitterCtx {
-  let mut out = SplitterCtx::default();
-  for node in plan.node_li {
-    if let PlanNode::Scan(scan) = node
-      && let Ok(meta) = ctx.table_meta(scan.table_id)
-    {
-      out.tier_policy = meta.tier_policy;
-      out.index_meta = meta.index_li.first().cloned();
-      break;
-    }
-  }
-  out
 }

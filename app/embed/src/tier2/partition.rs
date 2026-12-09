@@ -8,6 +8,7 @@ impl Tier2State {
     &self,
     root: PartitionRoot<'_>,
     key_col_li: Vec<ColId>,
+    key_kind_li: Vec<ValueKind>,
     strategy: PartitionStrategy,
   ) -> Result<(), String> {
     let PartitionRoot {
@@ -24,7 +25,8 @@ impl Tier2State {
       key_col_li.clone(),
       strategy,
     )
-    .with_owner(tenant_id.get(), db_id.get());
+    .with_owner(tenant_id.get(), db_id.get())
+    .with_key_kind_li(key_kind_li.clone());
     let scheme = PartitionScheme::new(cfg, Vec::new()).map_err(|err| err.to_string())?;
     self.part_map.borrow_mut().insert(
       part_key(tenant_id, db_id, table),
@@ -35,6 +37,7 @@ impl Tier2State {
         root_table_id,
         root_phys_table_id,
         key_col_li,
+        key_kind_li,
         strategy,
         child_li: Vec::new(),
       },
@@ -191,7 +194,8 @@ impl Tier2State {
       entry.key_col_li.clone(),
       entry.strategy,
     )
-    .with_owner(entry.tenant_id, entry.db_id);
+    .with_owner(entry.tenant_id, entry.db_id)
+    .with_key_kind_li(entry.key_kind_li.clone());
     if let Ok(mut scheme) = PartitionScheme::new(cfg, part_li) {
       scheme.schema_epoch = schema_epoch;
       entry.dir = PartitionDirectory::new(scheme);
@@ -243,6 +247,7 @@ impl Tier2State {
         root_table_id: entry.root_table_id,
         root_phys_table_id: entry.root_phys_table_id,
         key_col_li: entry.key_col_li.clone(),
+        key_kind_li: entry.key_kind_li.clone(),
         strategy: entry.strategy,
         schema_epoch: entry.dir.root().schema_epoch,
         child_li: entry.child_li.clone(),
@@ -269,6 +274,7 @@ impl Tier2State {
     self.create_partition_scheme(
       root,
       vec![ColId::new(1)],
+      vec![ValueKind::Int],
       PartitionStrategy::Hash { modulus },
     )?;
     for remainder in 0..modulus {
@@ -432,8 +438,53 @@ fn rebuild_partition_dir(parent: &str, entry: &mut PartitionEntry) -> Result<(),
     entry.key_col_li.clone(),
     entry.strategy,
   )
-  .with_owner(entry.tenant_id, entry.db_id);
+  .with_owner(entry.tenant_id, entry.db_id)
+  .with_key_kind_li(entry.key_kind_li.clone());
   let scheme = PartitionScheme::new(cfg, part_li).map_err(|err| err.to_string())?;
   entry.dir = PartitionDirectory::new(scheme);
   Ok(())
+}
+
+/// Declared value family of every partition key column.
+///
+/// The family must match what [`datum_to_part_value`] produces at routing
+/// time; an unsupported key type is rejected instead of silently falling back
+/// to bound inference.
+pub(crate) fn key_kind_li_for(
+  meta: &TableMeta,
+  key_col_li: &[ColId],
+) -> Result<Vec<ValueKind>, String> {
+  key_col_li
+    .iter()
+    .map(|col_id| {
+      let col = meta
+        .column(*col_id)
+        .ok_or_else(|| format!("partition key column {col_id:?} does not exist"))?;
+      let kind = match col.pg_type {
+        SqlType::Bool
+        | SqlType::Int1
+        | SqlType::Int2
+        | SqlType::Int4
+        | SqlType::Int8
+        | SqlType::Int128 => ValueKind::Int,
+        SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128 => {
+          ValueKind::Uint
+        }
+        SqlType::Float4 | SqlType::Float8 => ValueKind::Float,
+        SqlType::Numeric | SqlType::Money => ValueKind::Decimal,
+        SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Char | SqlType::Name => {
+          ValueKind::Text
+        }
+        SqlType::Bytea => ValueKind::Bytes,
+        other => {
+          return Err(format!(
+            "partition key column \"{}\" has unsupported type {}",
+            col.name.as_str(),
+            other.name()
+          ));
+        }
+      };
+      Ok(kind)
+    })
+    .collect()
 }

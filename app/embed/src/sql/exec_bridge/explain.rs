@@ -24,7 +24,7 @@ pub(crate) async fn execute_explain(
     let mut inner_plan = plan.clone().with_root(inner_root);
     let _ = prune_columns(&mut inner_plan);
     let inner_ref = PlanIr::as_ref(&inner_plan);
-    let split_ctx = build_splitter_ctx(ctx, &inner_ref);
+    let split_ctx = build_splitter_ctx_for_leaf(ctx, &inner_ref, inner_root);
     let pushdown = TiKvPushdownSplitter::<PgDialect>::new(inner_ref, split_ctx)
       .split(inner_root)
       .map_err(plan_diag_err)?;

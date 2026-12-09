@@ -2,10 +2,7 @@
 
 pub(super) use super::{
   analyze::check_billing_privilege,
-  ctx::{
-    BridgeCtx, PgHost, build_splitter_ctx, execute_query_plan, pushdown_index_range,
-    pushdown_row_span_li,
-  },
+  ctx::{BridgeCtx, PgHost, execute_query_plan, pushdown_index_range, pushdown_row_span_li},
   diag::{exec_diag, internal, is_schema_fence_err, now_sec, plan_diag_err, store_diag},
   explain::{collect_expr_col, compute_scan_used_slot_li, unique_plan_parent},
   gin::{GinPushdown, build_gin_pushdown, eval_slot_val, plan_has_tsvector_match},
@@ -27,12 +24,13 @@ pub(super) use super::{
   range::{
     DmlIndexScore, DmlSecondaryIndex, RangeLimitHint, ScanHintCtx, build_composite_key_bound,
     build_index_lookup_hint, datum_to_i64, extract_pk_range_and_limit_ctx, extract_single_pk_bound,
-    is_plain_btree_index, select_best_secondary_index,
+    select_best_secondary_index,
   },
   row::{
     encode_pk_col_byte_li, encode_pk_handle, extract_col_ref_li, extract_expr_ref_li, handle_col,
     handle_of, pk_col_li, table_meta_for,
   },
+  splitter_ctx::build_splitter_ctx_for_leaf,
   srf::{
     datum_element_li, generate_series, jsonb_array_element_li, jsonb_each_col_li,
     jsonb_object_key_li,
