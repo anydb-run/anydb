@@ -9,7 +9,10 @@ use anydb_plpgsql::{
 use hipstr::LocalHipStr;
 
 use super::{exec_bridge::internal, prelude::value_type, text::starts_with_ci, *};
-use crate::tier2::{SqlCallArgs, SqlRoutine};
+use crate::{
+  pl_host::EmbedRoutineHost,
+  tier2::{SqlCallArgs, SqlRoutine},
+};
 
 /// Splits the argument list of one `CALL` / `SELECT fn(...)` call.
 pub(super) fn routine_arg_text_li(text: &str) -> Vec<&str> {
@@ -614,5 +617,47 @@ impl EmbedSqlSession {
           .and_then(|value| value.as_deref())
       });
     Ok(matches!(cell, Some(b"t" | b"true" | b"TRUE" | b"1")))
+  }
+
+  /// Applies catalog invalidation, notifications, sleep and GUC writes from `host`.
+  pub(super) async fn finish_host_effects(
+    &mut self,
+    host: &EmbedRoutineHost,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+    allow_local_guc: bool,
+  ) -> PgResult<()> {
+    if host.ddl_changed {
+      self
+        .engine
+        .bump_catalog_epoch(self.auth.tenant_id, self.auth.db_id, None);
+      self.cached_catalog = None;
+    }
+    let effect = take(&mut *host.effect.borrow_mut());
+    self.stage_eval_notify(&effect)?;
+    plan_run::delay_abortable(effect.sleep_sec, abort).await?;
+    let mut guc_write_li = take(&mut *host.guc_update_li.borrow_mut());
+    if !allow_local_guc {
+      guc_write_li.retain(|write| !write.is_local);
+    }
+    self.apply_guc_write_li(guc_write_li, budget).await
+  }
+
+  /// Rolls back an active routine/autocommit transaction and resets session state.
+  pub(super) async fn cleanup_aborted_routine_txn(&mut self, budget: TimeoutBudget) {
+    if let Some(rc) = self.txn.take() {
+      let _ = rc.lock().await.rollback().await;
+    }
+    self.release_xact_advisory().await;
+    self.gin_discard();
+    self.clear_pending_routine();
+    self.notify_buf.rollback();
+    self.restore_local_guc();
+    self.finish_plugin_txn(false, budget).await;
+    self.txn_read_only = false;
+    self.explicit_txn = false;
+    self.cursor.clear();
+    self.txn_start = None;
+    self.txn_state = TransactionStatus::Idle;
   }
 }
