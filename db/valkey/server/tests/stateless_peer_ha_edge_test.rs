@@ -1,0 +1,442 @@
+//! Multi-tenant routing, binary Lua payloads, CAS conflict recovery, and codec validation tests.
+
+#![cfg(feature = "mock")]
+
+use core::time::Duration;
+use std::{
+  io,
+  net::{Ipv4Addr, SocketAddr},
+  rc::Rc,
+};
+
+use anydb_base::{AuthCredential, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso};
+use anydb_kv::KvError;
+use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
+use anydb_tenant::{EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot};
+use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
+use anydb_valkey_server::{
+  AclPolicy, AclUserRecord, ActiveSessionTable, SharedMockValkey, ValkeyAuth, ValkeyServer,
+  core_cfg,
+  meta_codec::{
+    ACU_PREFIX, decode_acl_user, decode_epoch, encode_acl_user, tenant_prefix_range,
+  },
+  sha256,
+};
+use hio::{
+  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
+  net::current_net_core,
+  spawn_local,
+  tcp::TcpStream,
+};
+use hipstr::LocalHipStr;
+
+fn encode_command(arg_li: &[&[u8]]) -> Vec<u8> {
+  let mut out = format!("*{}\r\n", arg_li.len()).into_bytes();
+  for arg in arg_li {
+    out.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+    out.extend_from_slice(arg);
+    out.extend_from_slice(b"\r\n");
+  }
+  out
+}
+
+fn decode_one(raw: &[u8]) -> RespFrame<'_> {
+  let mut decoder = RespDecoder::new(raw);
+  decoder
+    .next_frame()
+    .expect("valid resp frame")
+    .expect("complete resp frame")
+}
+
+async fn recv_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<Vec<u8>> {
+  loop {
+    let (decoded, pos) = {
+      let mut decoder = RespDecoder::new(buf);
+      let decoded = decoder.next_frame();
+      (decoded, decoder.position())
+    };
+    match decoded {
+      Ok(Some(_)) => {
+        let out = buf[..pos].to_vec();
+        buf.drain(..pos);
+        return Ok(out);
+      }
+      Ok(None) | Err(RespError::Incomplete) => {}
+      Err(err) => return Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string())),
+    }
+    let (res, chunk) = stream.read(vec![0_u8; 4096]).await;
+    let cnt = res?;
+    if cnt == 0 {
+      return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    buf.extend_from_slice(&chunk[..cnt]);
+  }
+}
+
+async fn call_tcp(
+  stream: &mut TcpStream,
+  read_buf: &mut Vec<u8>,
+  arg_li: &[&[u8]],
+) -> io::Result<Vec<u8>> {
+  let payload = encode_command(arg_li);
+  stream.write_all(payload).await.0?;
+  stream.flush().await?;
+  recv_frame(stream, read_buf).await
+}
+
+fn install_tenant(auth: &ValkeyAuth, tenant_id: u64, name: &str) {
+  let tid = TenantId::new(tenant_id);
+  let mut enabled = EnabledEngineSet::NONE;
+  enabled.insert(EngineKind::Valkey);
+  auth.install_snapshot(TenantSnapshot {
+    meta: TenantMeta {
+      tenant_id: tid,
+      name: LocalHipStr::from(name.to_owned()),
+      timeout_ceiling: TimeoutCeiling::default(),
+      max_conn: 0,
+      require_tls: false,
+      enabled_engine_set: enabled,
+    },
+    commit_ts: Tso::ZERO,
+    allocation_li: vec![EngineAllocation::new(tid, EngineKind::Valkey, 1, 0)],
+    role_li: vec![TenantRole {
+      tenant_id: tid,
+      engine: EngineKind::Valkey,
+      role_id: RoleId::new(1),
+      pg_oid: 10,
+      name: LocalHipStr::from("default"),
+      scope: RoleScope::TenantAdmin,
+      allowed_db_id: None,
+      can_create_db: false,
+      can_create_role: false,
+      can_replicate: false,
+      credential: AuthCredential::None,
+      bypass_rls: false,
+      can_login: true,
+      timeout_ceiling: TimeoutCeiling::default(),
+      conn_limit: -1,
+      valid_until_us: None,
+    }],
+    acl_li: Vec::new(),
+    binding_li: Vec::new(),
+  });
+}
+
+fn spawn_multi_tenant_peer(shared: &SharedMockValkey, node_id: u64) -> (SocketAddr, Shutdown) {
+  let core = current_net_core();
+  let listener = NetListener::bind_tcp(core, (Ipv4Addr::LOCALHOST, 0), ListenerCfg::default())
+    .expect("bind loopback");
+  let addr = listener.tcp_addr().expect("tcp addr");
+  let stop = Shutdown::new();
+
+  let auth = ValkeyAuth::local_default(16, "default", None).expect("local auth");
+  install_tenant(&auth, 2, "acme");
+  let active = ActiveSessionTable::new();
+  let server = ValkeyServer::from_shared(Rc::new(auth))
+    .with_shared_active_table(Rc::new(active))
+    .with_node_id(node_id)
+    .with_shared_mock(shared, "valkey");
+
+  let hook = server.hook();
+  let mut cfg = core_cfg();
+  cfg.idle_park_delay = Duration::from_secs(5);
+  let mut core_srv =
+    CoreServer::with_hook(listener, server, hook, cfg, stop.clone()).expect("core server");
+  spawn_local(async move {
+    let _ = core_srv.run().await;
+  });
+  (addr, stop)
+}
+
+#[hio::test]
+async fn resolve_login_synced_tenant_suffix_host_and_default_off() {
+  let shared = SharedMockValkey::new();
+  let (addr_a, stop_a) = spawn_multi_tenant_peer(&shared, 1);
+  let (addr_b, stop_b) = spawn_multi_tenant_peer(&shared, 2);
+
+  let mut admin_acme = TcpStream::connect(current_net_core(), addr_a)
+    .await
+    .expect("dial node_a");
+  let mut admin_buf = Vec::new();
+  assert_eq!(
+    call_tcp(&mut admin_acme, &mut admin_buf, &[b"AUTH", b"default@acme", b""])
+      .await
+      .expect("auth default@acme"),
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(
+      &mut admin_acme,
+      &mut admin_buf,
+      &[
+        b"ACL",
+        b"SETUSER",
+        b"alice",
+        b"reset",
+        b"on",
+        b">secret_acme",
+        b"allkeys",
+        b"+@all",
+        b"host:127.0.0.1",
+      ],
+    )
+    .await
+    .expect("setuser alice"),
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(
+      &mut admin_acme,
+      &mut admin_buf,
+      &[
+        b"ACL",
+        b"SETUSER",
+        b"blocked",
+        b"reset",
+        b"on",
+        b">secret_blk",
+        b"allkeys",
+        b"+@all",
+        b"host:10.0.0.1",
+      ],
+    )
+    .await
+    .expect("setuser blocked"),
+    b"+OK\r\n"
+  );
+  // Restricting `default` (`off` + foreign host) must not stop `alice@acme` from syncing on peer B.
+  assert_eq!(
+    call_tcp(
+      &mut admin_acme,
+      &mut admin_buf,
+      &[b"ACL", b"SETUSER", b"default", b"off", b"host:10.0.0.1"],
+    )
+    .await
+    .expect("disable default"),
+    b"+OK\r\n"
+  );
+
+  let mut peer_alice = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial node_b alice");
+  let mut alice_buf = Vec::new();
+  assert_eq!(
+    call_tcp(
+      &mut peer_alice,
+      &mut alice_buf,
+      &[b"AUTH", b"alice@acme", b"secret_acme"],
+    )
+    .await
+    .expect("auth alice@acme on peer b"),
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(&mut peer_alice, &mut alice_buf, &[b"SET", b"tenant:k", b"v"])
+      .await
+      .expect("alice set"),
+    b"+OK\r\n"
+  );
+
+  let mut peer_blk = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial node_b blocked");
+  let mut blk_buf = Vec::new();
+  let blk_reply = call_tcp(
+    &mut peer_blk,
+    &mut blk_buf,
+    &[b"AUTH", b"blocked@acme", b"secret_blk"],
+  )
+  .await
+  .expect("auth blocked@acme");
+  assert!(String::from_utf8_lossy(&blk_reply).starts_with("-WRONGPASS"));
+
+  // Also check `default on resetpass` does not block `alice@acme`.
+  assert_eq!(
+    call_tcp(
+      &mut admin_acme,
+      &mut admin_buf,
+      &[b"ACL", b"SETUSER", b"default", b"reset", b"on", b"resetpass"],
+    )
+    .await
+    .expect("resetpass default"),
+    b"+OK\r\n"
+  );
+  let mut peer_alice2 = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial node_b alice2");
+  let mut alice2_buf = Vec::new();
+  assert_eq!(
+    call_tcp(
+      &mut peer_alice2,
+      &mut alice2_buf,
+      &[b"AUTH", b"alice@acme", b"secret_acme"],
+    )
+    .await
+    .expect("auth alice@acme after default resetpass"),
+    b"+OK\r\n"
+  );
+
+  stop_a.trigger();
+  stop_b.trigger();
+}
+
+#[hio::test]
+async fn binary_safe_lua_library_cross_node() {
+  let shared = SharedMockValkey::new();
+  let (addr_a, stop_a) = spawn_multi_tenant_peer(&shared, 1);
+  let (addr_b, stop_b) = spawn_multi_tenant_peer(&shared, 2);
+
+  let mut node_a = TcpStream::connect(current_net_core(), addr_a)
+    .await
+    .expect("dial node_a");
+  let mut buf_a = Vec::new();
+  let mut node_b = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial node_b");
+  let mut buf_b = Vec::new();
+
+  let mut bin_lib = b"#!lua name=binlib\nredis.register_function('bin_echo', function(keys, args)\n  return '".to_vec();
+  bin_lib.extend_from_slice(b"hdr\0\xff\xfetail");
+  bin_lib.extend_from_slice(b"' .. args[1]\nend)\n");
+
+  let loaded = call_tcp(&mut node_a, &mut buf_a, &[b"FUNCTION", b"LOAD", &bin_lib])
+    .await
+    .expect("load binary lib");
+  assert_eq!(decode_one(&loaded), RespFrame::Bulk(Some(b"binlib")));
+
+  let arg = b"\0\x01\xff";
+  let out = call_tcp(&mut node_b, &mut buf_b, &[b"FCALL", b"bin_echo", b"0", arg])
+    .await
+    .expect("fcall binary lib on b");
+  let mut expected = b"hdr\0\xff\xfetail".to_vec();
+  expected.extend_from_slice(arg);
+  assert_eq!(decode_one(&out), RespFrame::Bulk(Some(expected.as_slice())));
+
+  stop_a.trigger();
+  stop_b.trigger();
+}
+
+#[hio::test]
+async fn cas_conflict_retry_and_hard_failure_no_divergence() {
+  let shared = SharedMockValkey::new();
+  let (addr_a, stop_a) = spawn_multi_tenant_peer(&shared, 1);
+  let (addr_b, stop_b) = spawn_multi_tenant_peer(&shared, 2);
+
+  let mut node_a = TcpStream::connect(current_net_core(), addr_a)
+    .await
+    .expect("dial node_a");
+  let mut buf_a = Vec::new();
+  let mut node_b = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial node_b");
+  let mut buf_b = Vec::new();
+
+  // Single conflict triggers bounded CAS retry and still succeeds.
+  shared.cluster().inject_prewrite_conflict();
+  let lib_ok = b"#!lua name=retryok\nredis.register_function('okfn', function() return 'ok' end)\n";
+  let loaded = call_tcp(&mut node_a, &mut buf_a, &[b"FUNCTION", b"LOAD", lib_ok])
+    .await
+    .expect("load retryok");
+  assert_eq!(decode_one(&loaded), RespFrame::Bulk(Some(b"retryok")));
+
+  shared.cluster().inject_prewrite_conflict();
+  assert_eq!(
+    call_tcp(
+      &mut node_a,
+      &mut buf_a,
+      &[b"ACL", b"SETUSER", b"retryu", b"reset", b"on", b">pw", b"allkeys", b"+@all"],
+    )
+    .await
+    .expect("acl setuser retry"),
+    b"+OK\r\n"
+  );
+  let fcall_b = call_tcp(&mut node_b, &mut buf_b, &[b"FCALL", b"okfn", b"0"])
+    .await
+    .expect("fcall on b");
+  assert_eq!(decode_one(&fcall_b), RespFrame::Bulk(Some(b"ok")));
+
+  // Exhausting 8 CAS retries must return an error AND keep local memory free of phantom entries.
+  for _ in 0..8 {
+    shared.cluster().inject_prewrite_error(KvError::Conflict);
+  }
+  let lib_fail = b"#!lua name=phantomlib\nredis.register_function('pfn', function() return 1 end)\n";
+  let fail_load = call_tcp(&mut node_a, &mut buf_a, &[b"FUNCTION", b"LOAD", lib_fail])
+    .await
+    .expect("load phantomlib");
+  assert!(String::from_utf8_lossy(&fail_load).starts_with("-ERR"));
+  let fcall_phantom = call_tcp(&mut node_a, &mut buf_a, &[b"FCALL", b"pfn", b"0"])
+    .await
+    .expect("call phantom");
+  assert!(String::from_utf8_lossy(&fcall_phantom).starts_with("-ERR"));
+
+  for _ in 0..8 {
+    shared.cluster().inject_prewrite_error(KvError::Conflict);
+  }
+  let fail_acl = call_tcp(
+    &mut node_a,
+    &mut buf_a,
+    &[b"ACL", b"SETUSER", b"phantomu", b"reset", b"on", b">pw", b"allkeys", b"+@all"],
+  )
+  .await
+  .expect("setuser phantomu");
+  assert!(String::from_utf8_lossy(&fail_acl).starts_with("-ERR"));
+
+  let mut c = TcpStream::connect(current_net_core(), addr_a)
+    .await
+    .expect("dial phantomu");
+  let mut c_buf = Vec::new();
+  let auth_phantom = call_tcp(&mut c, &mut c_buf, &[b"AUTH", b"phantomu", b"pw"])
+    .await
+    .expect("auth phantomu");
+  assert!(String::from_utf8_lossy(&auth_phantom).starts_with("-WRONGPASS"));
+
+  stop_a.trigger();
+  stop_b.trigger();
+}
+
+#[test]
+fn meta_codec_rejects_corrupt_trailing_and_max_tenant() {
+  let (start, end) = tenant_prefix_range(ACU_PREFIX, TenantId::new(u64::MAX));
+  assert!(start < end, "u64::MAX tenant range must remain non-empty");
+
+  assert_eq!(decode_epoch(None).expect("absent epoch"), 0);
+  assert!(decode_epoch(Some(&[1, 2, 3])).is_err());
+
+  let bad_rec = AclUserRecord {
+    tenant_name: LocalHipStr::from("default"),
+    name: LocalHipStr::from("scram"),
+    enabled: true,
+    policy: AclPolicy::default(),
+    credential: Some(AuthCredential::ScramSha256(vec![1, 2, 3])),
+    pass_reset: false,
+  };
+  assert!(encode_acl_user(TenantId::new(1), &bad_rec).is_err());
+
+  let mut policy = AclPolicy::default();
+  policy.apply_clause(b"~k:*").expect("clause");
+  let rec = AclUserRecord {
+    tenant_name: LocalHipStr::from("default"),
+    name: LocalHipStr::from("u"),
+    enabled: true,
+    policy,
+    credential: Some(AuthCredential::ValkeySha256(sha256(b"pw"))),
+    pass_reset: false,
+  };
+  let encoded = encode_acl_user(TenantId::new(1), &rec).expect("encode acl");
+  assert!(decode_acl_user(TenantId::new(1), "default", "u", &encoded).is_ok());
+
+  let mut trailing = encoded.clone();
+  trailing.push(0);
+  assert!(decode_acl_user(TenantId::new(1), "default", "u", &trailing).is_err());
+
+  let truncated = &encoded[..encoded.len() - 1];
+  assert!(decode_acl_user(TenantId::new(1), "default", "u", truncated).is_err());
+
+  let mut bad_cred = encoded.clone();
+  bad_cred[2] = 99;
+  assert!(decode_acl_user(TenantId::new(1), "default", "u", &bad_cred).is_err());
+
+  let mut bad_ver = encoded;
+  bad_ver[0] = 2;
+  assert!(decode_acl_user(TenantId::new(1), "default", "u", &bad_ver).is_err());
+}

@@ -331,3 +331,227 @@ async fn stateless_peer_ha_kv_lua_acl_failover() {
 
   stop_b.trigger();
 }
+
+#[hio::test]
+async fn acl_setuser_partial_update_preserves_peer_rules_and_password() {
+  let shared = SharedMockValkey::new();
+  let (addr_a, stop_a) = spawn_peer_node(&shared, 1);
+  let (addr_b, stop_b) = spawn_peer_node(&shared, 2);
+
+  let mut node_a = TcpStream::connect(current_net_core(), addr_a)
+    .await
+    .expect("dial node_a");
+  let mut buf_a = Vec::new();
+  let mut node_b = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial node_b");
+  let mut buf_b = Vec::new();
+
+  assert_eq!(
+    call_tcp(
+      &mut node_a,
+      &mut buf_a,
+      &[
+        b"ACL",
+        b"SETUSER",
+        b"u1",
+        b"reset",
+        b"on",
+        b">pw_a",
+        b"~a:*",
+        b"db=1000000",
+        b"+@all",
+      ],
+    )
+    .await
+    .expect("setuser a"),
+    b"+OK\r\n"
+  );
+
+  // Node B never saw u1 locally; a partial SETUSER must load u1 first instead of wiping pw_a/db.
+  assert_eq!(
+    call_tcp(&mut node_b, &mut buf_b, &[b"ACL", b"SETUSER", b"u1", b"~b:*"])
+      .await
+      .expect("partial setuser b"),
+    b"+OK\r\n"
+  );
+
+  let mut u1_a = TcpStream::connect(current_net_core(), addr_a)
+    .await
+    .expect("dial u1 a");
+  let mut u1_buf_a = Vec::new();
+  assert_eq!(
+    call_tcp(&mut u1_a, &mut u1_buf_a, &[b"AUTH", b"u1", b"pw_a"])
+      .await
+      .expect("auth u1 a"),
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(&mut u1_a, &mut u1_buf_a, &[b"SELECT", b"1000000"])
+      .await
+      .expect("select 1m"),
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(&mut u1_a, &mut u1_buf_a, &[b"SET", b"a:1", b"va"])
+      .await
+      .expect("set a:1"),
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(&mut u1_a, &mut u1_buf_a, &[b"SET", b"b:1", b"vb"])
+      .await
+      .expect("set b:1"),
+    b"+OK\r\n"
+  );
+  let denied_key = call_tcp(&mut u1_a, &mut u1_buf_a, &[b"SET", b"c:1", b"vc"])
+    .await
+    .expect("set c:1");
+  assert!(String::from_utf8_lossy(&denied_key).starts_with("-NOPERM"));
+  let denied_db = call_tcp(&mut u1_a, &mut u1_buf_a, &[b"SELECT", b"0"])
+    .await
+    .expect("select 0");
+  assert!(String::from_utf8_lossy(&denied_db).starts_with("-NOPERM"));
+
+  let mut u1_b = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial u1 b");
+  let mut u1_buf_b = Vec::new();
+  assert_eq!(
+    call_tcp(&mut u1_b, &mut u1_buf_b, &[b"AUTH", b"u1", b"pw_a"])
+      .await
+      .expect("auth u1 b"),
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(&mut u1_b, &mut u1_buf_b, &[b"SELECT", b"1000000"])
+      .await
+      .expect("select 1m b"),
+    b"+OK\r\n"
+  );
+  let got = call_tcp(&mut u1_b, &mut u1_buf_b, &[b"GET", b"b:1"])
+    .await
+    .expect("get b:1");
+  assert_eq!(decode_one(&got), RespFrame::Bulk(Some(b"vb")));
+
+  stop_a.trigger();
+  stop_b.trigger();
+}
+
+#[hio::test]
+async fn acl_multi_deluser_single_txn() {
+  let shared = SharedMockValkey::new();
+  let (addr_a, stop_a) = spawn_peer_node(&shared, 1);
+  let (addr_b, stop_b) = spawn_peer_node(&shared, 2);
+
+  let mut node_a = TcpStream::connect(current_net_core(), addr_a)
+    .await
+    .expect("dial node_a");
+  let mut buf_a = Vec::new();
+
+  for name in [b"del_a".as_slice(), b"del_b".as_slice()] {
+    assert_eq!(
+      call_tcp(
+        &mut node_a,
+        &mut buf_a,
+        &[b"ACL", b"SETUSER", name, b"reset", b"on", b">pw", b"allkeys", b"+@all"],
+      )
+      .await
+      .expect("setuser"),
+      b"+OK\r\n"
+    );
+  }
+
+  let prewrite_before = shared.cluster().prewrite_call_cnt();
+  let del_reply = call_tcp(
+    &mut node_a,
+    &mut buf_a,
+    &[b"ACL", b"DELUSER", b"del_a", b"del_b", b"del_a"],
+  )
+  .await
+  .expect("multi deluser");
+  assert_eq!(decode_one(&del_reply), RespFrame::Integer(2));
+  let prewrite_after = shared.cluster().prewrite_call_cnt();
+  assert_eq!(
+    prewrite_after,
+    prewrite_before + 1,
+    "ACL DELUSER must batch deletions into one KV transaction"
+  );
+
+  for name in [b"del_a".as_slice(), b"del_b".as_slice()] {
+    let mut c = TcpStream::connect(current_net_core(), addr_b)
+      .await
+      .expect("dial node_b");
+    let mut c_buf = Vec::new();
+    let res = call_tcp(&mut c, &mut c_buf, &[b"AUTH", name, b"pw"])
+      .await
+      .expect("auth deleted user");
+    assert!(String::from_utf8_lossy(&res).starts_with("-WRONGPASS"));
+  }
+
+  stop_a.trigger();
+  stop_b.trigger();
+}
+
+#[hio::test]
+async fn cross_node_sparse_flushall() {
+  let shared = SharedMockValkey::new();
+  let (addr_a, stop_a) = spawn_peer_node(&shared, 1);
+  let (addr_b, stop_b) = spawn_peer_node(&shared, 2);
+
+  let mut node_a = TcpStream::connect(current_net_core(), addr_a)
+    .await
+    .expect("dial node_a");
+  let mut buf_a = Vec::new();
+  let mut node_b = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial node_b");
+  let mut buf_b = Vec::new();
+
+  for (db, key) in [
+    (b"0".as_slice(), b"k0".as_slice()),
+    (b"1000000".as_slice(), b"k1m".as_slice()),
+    (b"9999999".as_slice(), b"k9m".as_slice()),
+  ] {
+    assert_eq!(
+      call_tcp(&mut node_a, &mut buf_a, &[b"SELECT", db])
+        .await
+        .expect("select a"),
+      b"+OK\r\n"
+    );
+    assert_eq!(
+      call_tcp(&mut node_a, &mut buf_a, &[b"SET", key, b"val"])
+        .await
+        .expect("set a"),
+      b"+OK\r\n"
+    );
+  }
+
+  // Node B never selected db 1000000 or 9999999, yet FLUSHALL must wipe all of them.
+  assert_eq!(
+    call_tcp(&mut node_b, &mut buf_b, &[b"FLUSHALL"])
+      .await
+      .expect("flushall b"),
+    b"+OK\r\n"
+  );
+
+  for (db, key) in [
+    (b"0".as_slice(), b"k0".as_slice()),
+    (b"1000000".as_slice(), b"k1m".as_slice()),
+    (b"9999999".as_slice(), b"k9m".as_slice()),
+  ] {
+    assert_eq!(
+      call_tcp(&mut node_a, &mut buf_a, &[b"SELECT", db])
+        .await
+        .expect("select verify a"),
+      b"+OK\r\n"
+    );
+    let got = call_tcp(&mut node_a, &mut buf_a, &[b"GET", key])
+      .await
+      .expect("get after flushall");
+    assert_eq!(decode_one(&got), RespFrame::Bulk(None));
+  }
+
+  stop_a.trigger();
+  stop_b.trigger();
+}

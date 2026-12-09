@@ -59,3 +59,8 @@ required-features = ["mock"]
 name = "stateless_peer_ha_test"
 path = "tests/stateless_peer_ha_test.rs"
 required-features = ["mock"]
+
+[[test]]
+name = "stateless_peer_ha_edge_test"
+path = "tests/stateless_peer_ha_edge_test.rs"
+required-features = ["mock"]

@@ -21,6 +21,16 @@ use crate::{
   server::ValkeyServer,
 };
 
+/// Lookup inputs for refreshing ACL state after a credential mismatch.
+pub(crate) struct AuthRefreshCtx<'a> {
+  pub(crate) req: &'a EngineLoginReq<'a>,
+  pub(crate) peer_host: Option<&'a str>,
+  pub(crate) budget: TimeoutBudget,
+  pub(crate) abort: &'a AbortToken,
+  pub(crate) tenant_id: TenantId,
+  pub(crate) tenant_name: &'a str,
+}
+
 impl ValkeyServer {
   /// Synchronizes `tenant_id`'s local [`FunctionRegistry`] from KV if its epoch changed.
   ///
@@ -118,12 +128,9 @@ impl ValkeyServer {
         .cas_mutate_epoch(FNE_PREFIX, tenant_id, Some(local_epoch), &mutation_li)
         .await
       {
-        Ok(CasOutcome::Committed {
-          prev_epoch,
-          next_epoch,
-        }) => {
+        Ok(outcome @ CasOutcome::Committed { .. }) => {
           self
-            .finish_func_cas(tenant_id, local_epoch, prev_epoch, next_epoch, candidate, abort)
+            .finish_func_cas(tenant_id, local_epoch, outcome, candidate, abort)
             .await?;
           return Ok(lib_name);
         }
@@ -164,12 +171,9 @@ impl ValkeyServer {
         .cas_mutate_epoch(FNE_PREFIX, tenant_id, Some(local_epoch), &mutation_li)
         .await
       {
-        Ok(CasOutcome::Committed {
-          prev_epoch,
-          next_epoch,
-        }) => {
+        Ok(outcome @ CasOutcome::Committed { .. }) => {
           return self
-            .finish_func_cas(tenant_id, local_epoch, prev_epoch, next_epoch, candidate, abort)
+            .finish_func_cas(tenant_id, local_epoch, outcome, candidate, abort)
             .await;
         }
         Ok(CasOutcome::StaleEpoch) => continue,
@@ -183,11 +187,17 @@ impl ValkeyServer {
     &self,
     tenant_id: TenantId,
     local_epoch: u64,
-    prev_epoch: u64,
-    next_epoch: u64,
+    outcome: CasOutcome,
     candidate: FunctionRegistry,
     abort: &AbortToken,
   ) -> CoreResult<(), LuaError> {
+    let CasOutcome::Committed {
+      prev_epoch,
+      next_epoch,
+    } = outcome
+    else {
+      return Ok(());
+    };
     if prev_epoch == local_epoch {
       let mut map = self.lua.borrow_mut();
       let state = map.entry(tenant_id).or_default();
@@ -435,17 +445,18 @@ impl ValkeyServer {
   /// Refreshes ACL overrides once after a password verification miss and caches negative hits.
   pub(crate) async fn refresh_acl_after_auth_miss(
     &self,
-    req: &EngineLoginReq<'_>,
-    peer_host: Option<&str>,
-    timeout: TimeoutBudget,
-    abort: &AbortToken,
-    tenant_id: TenantId,
-    tenant_name: &str,
+    ctx: AuthRefreshCtx<'_>,
     session_stamp: &mut Option<(TenantId, u64)>,
   ) -> Option<ValkeyAclUser> {
-    if self.backend.is_none() {
-      return None;
-    }
+    self.backend.as_ref()?;
+    let AuthRefreshCtx {
+      req,
+      peer_host,
+      budget,
+      abort,
+      tenant_id,
+      tenant_name,
+    } = ctx;
     let role_name = req.resolve().role_name;
     if self.acl_epoch.is_neg_cached(tenant_id, role_name, now_ms()) {
       return None;
@@ -461,7 +472,7 @@ impl ValkeyServer {
     }
     self
       .auth()
-      .resolve_with_host(req, peer_host, timeout, abort)
+      .resolve_with_host(req, peer_host, budget, abort)
       .await
       .ok()
   }

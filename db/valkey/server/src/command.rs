@@ -32,6 +32,7 @@ use crate::{
   command_store::exec_data_cmd,
   error::Result,
   key_meta::keys_allowed,
+  meta_store::AuthRefreshCtx,
   pubsub_command::{is_allowed_in_subscribed_mode, is_pubsub_command, put_subscribed_error},
   server::ValkeyServer,
   session::ValkeySession,
@@ -516,12 +517,14 @@ impl ValkeyServer {
       let tenant_name = lookup.auth.identity.tenant_name.clone();
       if let Some(refreshed) = self
         .refresh_acl_after_auth_miss(
-          &req,
-          peer_host.as_deref(),
-          budget,
-          abort,
-          tenant_id,
-          tenant_name.as_str(),
+          AuthRefreshCtx {
+            req: &req,
+            peer_host: peer_host.as_deref(),
+            budget,
+            abort,
+            tenant_id,
+            tenant_name: tenant_name.as_str(),
+          },
           &mut session.acl_sync_stamp,
         )
         .await
