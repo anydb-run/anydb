@@ -37,6 +37,7 @@ use crate::{
   analyze::AnalyzeExec,
   chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem, take_row_slice},
   context::ExecContext,
+  copy::CopyToExec,
   dml::{DeleteExec, InsertExec, MergeExec, UpdateExec},
   error::{Error, Result},
   eval::{OuterRowCell, SubqueryCell, SysViewHostSpi, eval_row_async},

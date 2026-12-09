@@ -102,7 +102,7 @@ impl DmlHostSpi for RecordHost<'_> {
     &self,
     _event: DmlEvent,
     _row: &[OwnedDatum],
-  ) -> ExecResult<Option<TableStore>> {
+  ) -> ExecResult<Option<PartitionTarget>> {
     self.push("route");
     Ok(None)
   }
@@ -110,6 +110,8 @@ impl DmlHostSpi for RecordHost<'_> {
   fn maintain_custom_index(
     &mut self,
     _event: DmlEvent,
+    _handle: &Handle,
+    _store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
   ) -> impl Future<Output = ExecResult<()>> {
@@ -410,14 +412,22 @@ impl DmlHostSpi for ReadOnlyRouteHost<'_> {
     &self,
     _event: DmlEvent,
     _row: &[OwnedDatum],
-  ) -> ExecResult<Option<TableStore>> {
+  ) -> ExecResult<Option<PartitionTarget>> {
     self.log.borrow_mut().push("route");
-    Ok(Some(TableStore::new(self.target.clone(), ColId::new(1))?))
+    let store = TableStore::new(self.target.clone(), ColId::new(1))?;
+    let projection = store.full_projection();
+    Ok(Some(PartitionTarget {
+      store,
+      projection,
+      fence: SchemaFence::from_meta(&self.target),
+    }))
   }
 
   fn maintain_custom_index(
     &mut self,
     _event: DmlEvent,
+    _handle: &Handle,
+    _store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
   ) -> impl Future<Output = ExecResult<()>> {

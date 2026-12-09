@@ -13,7 +13,7 @@ use hio::sync::Mutex;
 use jiff::Timestamp;
 
 use crate::{
-  chunk::DataRow,
+  chunk::{DataChunk, DataRow},
   context::ExecContext,
   dml::{
     ConflictProbe, compile_probe_li, fresh_row, handle_of_row, unique_conflict, unique_probe_key_li,
@@ -21,6 +21,7 @@ use crate::{
   error::{Error, Result},
   eval::SysViewHostSpi,
   expr::{Predicate, datum_text},
+  operator::{ExecutorMeta, PhysExec, next_boxed},
 };
 
 include!("copy/format.rs");

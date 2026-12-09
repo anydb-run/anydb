@@ -1,6 +1,6 @@
 //! Table reads: point probes, batched probes and scoped scans.
 
-use anydb_base::{ColId, OwnedDatum};
+use anydb_base::{ColId, LockStrength, LockWait, OwnedDatum};
 use anydb_catalog::IndexMeta;
 use anydb_index::Handle;
 
@@ -62,6 +62,47 @@ impl TableStore {
       .map(|handle| self.row_key(handle))
       .collect();
     let raw_li = txn.batch_get(&key_li).await?;
+    let mut out = Vec::with_capacity(raw_li.len());
+    for raw in raw_li {
+      out.push(
+        raw
+          .as_deref()
+          .map(|raw| self.decode(raw, projection))
+          .transpose()?,
+      );
+    }
+    Ok(out)
+  }
+
+  /// Locks several rows by handle and returns their latest committed values.
+  ///
+  /// A conflict probe locks the proposed primary key together with every
+  /// maintained unique key in one pessimistic round, so a concurrent writer
+  /// is either waited for or revealed by its committed payload before the
+  /// probe decides whether the statement conflicts.
+  pub async fn batch_get_for_update(
+    &self,
+    txn: &mut SqlTxn,
+    handle_li: &[Handle],
+    projection: &[ColId],
+  ) -> Result<Vec<Option<Vec<(ColId, OwnedDatum)>>>> {
+    if let [handle] = handle_li {
+      let key = self.row_key(handle);
+      let Some(raw) = txn
+        .get_for_update(&key, LockStrength::Update, LockWait::Block)
+        .await?
+      else {
+        return Ok(vec![None]);
+      };
+      return Ok(vec![Some(self.decode(&raw, projection)?)]);
+    }
+    let key_li: Vec<Vec<u8>> = handle_li
+      .iter()
+      .map(|handle| self.row_key(handle))
+      .collect();
+    let raw_li = txn
+      .batch_get_for_update(&key_li, LockStrength::Update, LockWait::Block)
+      .await?;
     let mut out = Vec::with_capacity(raw_li.len());
     for raw in raw_li {
       out.push(

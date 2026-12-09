@@ -218,6 +218,127 @@ impl SqlTxn {
     Ok(val_li.pop().flatten())
   }
 
+  /// Locks several keys and returns their latest committed values.
+  ///
+  /// The overlay wins over the snapshot for every key, and the remaining keys
+  /// are fetched in one batched lock round, so a conflict probe that must
+  /// inspect a primary key plus every maintained unique key pays one round
+  /// trip. `SKIP LOCKED` falls back to one probe per key because a skipped key
+  /// has no value while its neighbours in the same batch still lock normally.
+  pub async fn batch_get_for_update(
+    &mut self,
+    key_li: &[Vec<u8>],
+    strength: LockStrength,
+    policy: LockWait,
+  ) -> Result<Vec<Option<Vec<u8>>>> {
+    if key_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let shared = is_shared(strength);
+    self.guard()?;
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; key_li.len()];
+    let mut fetch_idx_li = Vec::with_capacity(key_li.len());
+    let mut fetch_key_li = Vec::with_capacity(key_li.len());
+    for (idx, key) in key_li.iter().enumerate() {
+      if self.overlay.contains_key(key.as_slice()) {
+        let single = [key.clone()];
+        let acquired = self.lock_key_li(&single, strength, policy).await?;
+        if !acquired.is_empty() {
+          out[idx] = self
+            .overlay
+            .get(key.as_slice())
+            .and_then(|stack| stack.last())
+            .and_then(|entry| entry.value.clone());
+        }
+        continue;
+      }
+      fetch_idx_li.push(idx);
+      fetch_key_li.push(key.clone());
+    }
+    if fetch_key_li.is_empty() {
+      return Ok(out);
+    }
+    let Some(first) = fetch_key_li.first() else {
+      return Ok(out);
+    };
+    self.txn.ensure_primary(first);
+    let before = self.txn.state().for_update_ts;
+    let value_li = match policy {
+      LockWait::Block => {
+        let lock_guard = LockBudgetGuard::arm(&mut self.txn, self.budget, self.lock_wait_ms);
+        let result = lock_guard
+          .txn
+          .lock_and_fetch_li(&fetch_key_li, false, shared)
+          .await
+          .map_err(lock_error);
+        drop(lock_guard);
+        match result {
+          Ok(value_li) => value_li,
+          Err(err) => {
+            self.txn.refresh_primary();
+            self.note_lock_failure(&fetch_key_li, true);
+            self.state = TxnStateTag::Failed;
+            return Err(err);
+          }
+        }
+      }
+      LockWait::NoWait => match self
+        .txn
+        .lock_and_fetch_li(&fetch_key_li, true, shared)
+        .await
+      {
+        Ok(value_li) => value_li,
+        Err(err) => {
+          self.txn.refresh_primary();
+          self.note_lock_failure(&fetch_key_li, false);
+          self.state = TxnStateTag::Failed;
+          return Err(lock_error(err));
+        }
+      },
+      LockWait::SkipLocked => {
+        let mut value_li = Vec::with_capacity(fetch_key_li.len());
+        for key in &fetch_key_li {
+          let single = from_ref(key);
+          self.txn.ensure_primary(key);
+          match self.txn.lock_and_fetch_li(single, true, shared).await {
+            Ok(value) => {
+              self.mark_locked(single, shared);
+              value_li.push(value.into_iter().next().flatten());
+            }
+            Err(KvError::KeyLocked(_)) => {
+              self.txn.refresh_primary();
+              value_li.push(None);
+            }
+            Err(err) => {
+              self.txn.refresh_primary();
+              self.note_lock_failure(single, false);
+              self.state = TxnStateTag::Failed;
+              return Err(lock_error(err));
+            }
+          }
+        }
+        self.reject_force_conflict(before)?;
+        for ((idx, value), key) in fetch_idx_li.into_iter().zip(value_li).zip(fetch_key_li) {
+          if self.isolation.is_serializable() {
+            self.read_key_li.insert(KeyBuf::from_slice(&key));
+          }
+          out[idx] = value;
+        }
+        return Ok(out);
+      }
+    };
+    self.mark_locked(&fetch_key_li, shared);
+    self.txn.refresh_primary();
+    self.reject_force_conflict(before)?;
+    for ((idx, value), key) in fetch_idx_li.into_iter().zip(value_li).zip(fetch_key_li) {
+      if self.isolation.is_serializable() {
+        self.read_key_li.insert(KeyBuf::from_slice(&key));
+      }
+      out[idx] = value;
+    }
+    Ok(out)
+  }
+
   /// Opens a savepoint at a new depth.
   pub fn savepoint(&mut self, name: &str) -> Result<u16> {
     self.guard()?;

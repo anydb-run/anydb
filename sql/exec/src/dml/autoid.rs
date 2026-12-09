@@ -208,6 +208,16 @@ pub(crate) struct ConflictProbe<'a> {
   pub row: (&'a [OwnedDatum], &'a [ColId]),
   /// Whether every probe key is already locked by the caller.
   pub locked: bool,
+  /// Values already fetched under one batched pessimistic lock.
+  pub prefetch: Option<&'a PrefetchedKeyLi<'a>>,
+}
+
+/// Values fetched by one batched conflict prefetch, aligned with their keys.
+pub(crate) struct PrefetchedKeyLi<'a> {
+  /// Probe keys in the order they were locked.
+  pub key_li: &'a [Vec<u8>],
+  /// Latest committed value of each key.
+  pub raw_li: &'a [Option<Vec<u8>>],
 }
 
 pub(crate) async fn unique_conflict<D: SqlDialect, P: SysViewHostSpi>(
@@ -268,6 +278,7 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
     own_handle,
     row,
     locked,
+    prefetch,
   } = probe;
   if probe_li.is_empty() {
     return Ok(None);
@@ -290,7 +301,7 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
     let Some(entry) = probe.spec.entry(&index_row, &probe_handle)? else {
       continue;
     };
-    let Some(raw) = probe_key_get(txn, &entry.key, locked, ctx).await? else {
+    let Some(raw) = probe_key_get(txn, &entry.key, locked, prefetch, ctx).await? else {
       continue;
     };
     let decoded = probe.spec.decode(&IndexEntry {
@@ -317,8 +328,14 @@ async fn probe_key_get<D: SqlDialect, P: SysViewHostSpi>(
   txn: &mut SqlTxn,
   key: &[u8],
   locked: bool,
+  prefetch: Option<&PrefetchedKeyLi<'_>>,
   ctx: &mut ExecContext<D, P>,
 ) -> Result<Option<Vec<u8>>> {
+  if let Some(prefetch) = prefetch
+    && let Some(position) = prefetch.key_li.iter().position(|item| item == key)
+  {
+    return Ok(prefetch.raw_li.get(position).cloned().flatten());
+  }
   let value = if locked || txn.can_pipeline() {
     ctx.race(txn.get(key)).await?
   } else {
@@ -377,6 +394,8 @@ pub struct ReturningSpec {
   /// The binder lays `NEW` out one table width after `OLD`, so each item
   /// selects exactly one side; plain `RETURNING` leaves this `false`.
   pub old_new: bool,
+  /// Implicit system columns appended after the user columns.
+  pub sys_col_li: Vec<SystemColumn>,
 }
 
 /// Static schema of one `INSERT` target.
@@ -402,6 +421,17 @@ pub(crate) struct FreshRow {
   pub value_li: Vec<(ColId, OwnedDatum)>,
   /// Dense projection-order values.
   pub row: DataRow,
+}
+
+/// Decodes one payload already fetched under the write lock.
+pub(crate) fn fresh_from_raw(
+  store: &TableStore,
+  raw: Vec<u8>,
+  projection: &[ColId],
+) -> Result<FreshRow> {
+  let value_li = store.decode(&raw, projection).map_err(Error::Store)?;
+  let row = project_row(&value_li, projection);
+  Ok(FreshRow { raw, value_li, row })
 }
 
 /// Reads one row under a write lock, returning the latest committed payload.

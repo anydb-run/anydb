@@ -7,7 +7,7 @@
 // foreign keys and secondary-index maintenance. The executor sequences the
 // operations and never names a `db/*` type.
 
-use anydb_catalog::{ConstraintKind, GeneratedKind, TableMeta};
+use anydb_catalog::{ConstraintKind, GeneratedKind, SchemaFence, TableMeta};
 use anydb_plan::PlanIr;
 
 use crate::compile::expr_reads_col;
@@ -30,6 +30,21 @@ pub enum BeforeOutcome {
   Keep,
   /// A `BEFORE ROW` trigger returned `NULL`; the row is skipped.
   Skip,
+}
+
+/// Destination partition of one written row.
+///
+/// `projection` remaps the parent column identifiers into the target child, in
+/// the same row order, so the executor can encode the handle and the stored
+/// payload against the child descriptor without a per-row catalog lookup.
+/// `fence` pins the child descriptor version the statement wrote through.
+pub struct PartitionTarget {
+  /// Destination store.
+  pub store: TableStore,
+  /// Target column identifiers aligned with the parent row order.
+  pub projection: Vec<ColId>,
+  /// Descriptor fence the transaction validates at commit.
+  pub fence: SchemaFence,
 }
 
 /// Per-statement host services borrowed by the DML executors.
@@ -133,17 +148,40 @@ pub trait DmlHostSpi {
     async { Ok(()) }
   }
 
-  /// Returns the target partition store when the row routes to another one.
+  /// Returns the target partition when the row routes away from its parent.
+  ///
+  /// The projection remaps the parent column identifiers into the child so a
+  /// child whose `ColId`s differ from the parent still encodes the right
+  /// handle, and the fence pins the child descriptor at commit.
   fn route_partition(
     &self,
     _event: DmlEvent,
     _row: &[OwnedDatum],
-  ) -> Result<Option<TableStore>> {
+  ) -> Result<Option<PartitionTarget>> {
     Ok(None)
   }
 
   /// Maintains GIN, HNSW and secondary indexes for one written row.
+  ///
+  /// `handle` identifies the stored row and `store` is the target that owns
+  /// it, so a routed child or a clustered handle never has to be re-encoded
+  /// from the row values. `new_row` is aligned with `store.full_projection()`.
   fn maintain_custom_index(
+    &mut self,
+    _event: DmlEvent,
+    _handle: &Handle,
+    _store: &TableStore,
+    _old_row: Option<&[OwnedDatum]>,
+    _new_row: &[OwnedDatum],
+  ) -> impl Future<Output = Result<()>> {
+    async { Ok(()) }
+  }
+
+  /// Captures one row into `OLD TABLE` / `NEW TABLE` transition relations.
+  ///
+  /// The host owns the spill-backed `TransitionCapture`, so a statement-level
+  /// trigger observes every row without the executor knowing a trigger exists.
+  fn capture_transition_row(
     &mut self,
     _event: DmlEvent,
     _old_row: Option<&[OwnedDatum]>,

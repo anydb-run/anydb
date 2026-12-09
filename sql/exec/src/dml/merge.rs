@@ -258,6 +258,10 @@ impl MergeExec {
     host: &mut H,
   ) -> Result<()> {
     let check = row.check;
+    let cur_xid = {
+      let txn = ctx.race(self.txn.lock()).await?;
+      txn_xid(&txn)
+    };
     match action {
       MergeActionSpec::Nothing => {}
       MergeActionSpec::Update { set_li } => {
@@ -333,13 +337,13 @@ impl MergeExec {
         }
         host.validate_row(&self.cfg.target_projection, &new_row)?;
         if let Some(check) = check
-          && !check.matches_in(&new_row, ctx)?
+          && !eval_pred_row(ctx, check, &new_row).await?
         {
           return Err(Error::PolicyViolation);
         }
-        let target_store = host.route_partition(DmlEvent::Update, &new_row)?;
+        let route = host.route_partition(DmlEvent::Update, &new_row)?;
         let default_store: &TableStore = &self.store;
-        let store = target_store.as_ref().unwrap_or(default_store);
+        let store = route.as_ref().map_or(default_store, |target| &target.store);
         host
           .validate_fk(DmlEvent::Update, Some(&fresh_target), &new_row)
           .await?;
@@ -350,7 +354,7 @@ impl MergeExec {
           if let Some(source) = row.source {
             post.extend(source.iter().cloned());
           }
-          if delete_where.matches_in(&post, ctx)? {
+          if eval_pred_row(ctx, delete_where, &post).await? {
             let deleted = {
               let mut txn = ctx.race(self.txn.lock()).await?;
               ctx
@@ -360,7 +364,16 @@ impl MergeExec {
             };
             if deleted {
               host
-                .maintain_custom_index(DmlEvent::Delete, Some(&fresh_target), &new_row)
+                .maintain_custom_index(
+                  DmlEvent::Delete,
+                  &old_handle,
+                  store,
+                  Some(&fresh_target),
+                  &new_row,
+                )
+                .await?;
+              host
+                .capture_transition_row(DmlEvent::Delete, Some(&fresh_target), &new_row)
                 .await?;
               let null_row = vec![OwnedDatum::Null; new_row.len()];
               push_returning_row(
@@ -368,9 +381,17 @@ impl MergeExec {
                 self.returning.as_deref(),
                 &fresh_target,
                 &null_row,
-                BareSide::Old,
+                ReturningTail::new(
+                  BareSide::Old,
+                  ReturningSys {
+                    table_oid: store.meta().pg_oid,
+                    xmin: cur_xid,
+                    xmax: cur_xid,
+                  },
+                ),
                 ctx,
-              )?;
+              )
+              .await?;
             }
             return Ok(());
           }
@@ -395,8 +416,27 @@ impl MergeExec {
         if !updated {
           return Ok(());
         }
+        let stored_handle = if self.cfg.pk_col_li.is_empty() {
+          old_handle.clone()
+        } else {
+          handle_of_row(
+            &self.store,
+            &self.cfg.target_projection,
+            &new_row,
+            &self.cfg.pk_col_li,
+          )?
+        };
         host
-          .maintain_custom_index(DmlEvent::Update, Some(&fresh_target), &new_row)
+          .maintain_custom_index(
+            DmlEvent::Update,
+            &stored_handle,
+            store,
+            Some(&fresh_target),
+            &new_row,
+          )
+          .await?;
+        host
+          .capture_transition_row(DmlEvent::Update, Some(&fresh_target), &new_row)
           .await?;
         host
           .after_row(DmlEvent::Update, Some(&fresh_target), &new_row)
@@ -406,9 +446,17 @@ impl MergeExec {
           self.returning.as_deref(),
           &fresh_target,
           &new_row,
-          BareSide::New,
+          ReturningTail::new(
+            BareSide::New,
+            ReturningSys {
+              table_oid: store.meta().pg_oid,
+              xmin: cur_xid,
+              xmax: cur_xid,
+            },
+          ),
           ctx,
-        )?;
+        )
+        .await?;
       }
       MergeActionSpec::Delete => {
         let Some(old_row) = row.target else {
@@ -472,14 +520,17 @@ impl MergeExec {
         {
           return Err(Error::Invalid("check constraint violated"));
         }
-        let target_store = host.route_partition(DmlEvent::Delete, &delete_row)?;
+        let route = host.route_partition(DmlEvent::Delete, &delete_row)?;
         let default_store: &TableStore = &self.store;
-        let store = target_store.as_ref().unwrap_or(default_store);
+        let store = route.as_ref().map_or(default_store, |target| &target.store);
         host
           .validate_fk(DmlEvent::Delete, Some(&fresh_target), &delete_row)
           .await?;
         let deleted = {
           let mut txn = ctx.race(self.txn.lock()).await?;
+          if let Some(target) = &route {
+            txn.set_schema_fence(target.fence);
+          }
           ctx
             .race(store.delete_with_old(&mut txn, &handle, Some(&fresh.raw)))
             .await?
@@ -487,7 +538,16 @@ impl MergeExec {
         };
         if deleted {
           host
-            .maintain_custom_index(DmlEvent::Delete, Some(&fresh_target), &delete_row)
+            .maintain_custom_index(
+              DmlEvent::Delete,
+              &handle,
+              store,
+              Some(&fresh_target),
+              &delete_row,
+            )
+            .await?;
+          host
+            .capture_transition_row(DmlEvent::Delete, Some(&fresh_target), &delete_row)
             .await?;
         }
         host
@@ -499,9 +559,17 @@ impl MergeExec {
           self.returning.as_deref(),
           &fresh_target,
           &new_row,
-          BareSide::Old,
+          ReturningTail::new(
+            BareSide::Old,
+            ReturningSys {
+              table_oid: store.meta().pg_oid,
+              xmin: cur_xid,
+              xmax: cur_xid,
+            },
+          ),
           ctx,
-        )?;
+        )
+        .await?;
       }
       MergeActionSpec::Insert { col_li, value_li } => {
         // Values were bound against `target ++ source`; for an absent target
@@ -563,9 +631,9 @@ impl MergeExec {
           .copied()
           .zip(new_row.iter().cloned())
           .collect();
-        let target_store = host.route_partition(DmlEvent::Insert, &new_row)?;
+        let route = host.route_partition(DmlEvent::Insert, &new_row)?;
         let default_store: &TableStore = &self.store;
-        let store = target_store.as_ref().unwrap_or(default_store);
+        let store = route.as_ref().map_or(default_store, |target| &target.store);
         host.validate_fk(DmlEvent::Insert, None, &new_row).await?;
         let handle = handle_of_row(
           store,
@@ -602,6 +670,7 @@ impl MergeExec {
               own_handle: None,
               row: (&new_row, &self.cfg.target_projection),
               locked: false,
+              prefetch: None,
             },
             ctx,
           )
@@ -615,7 +684,10 @@ impl MergeExec {
             .map_err(Error::Store)?;
         }
         host
-          .maintain_custom_index(DmlEvent::Insert, None, &new_row)
+          .maintain_custom_index(DmlEvent::Insert, &handle, store, None, &new_row)
+          .await?;
+        host
+          .capture_transition_row(DmlEvent::Insert, None, &new_row)
           .await?;
         host.after_row(DmlEvent::Insert, None, &new_row).await?;
         let old_row = vec![OwnedDatum::Null; new_row.len()];
@@ -624,9 +696,17 @@ impl MergeExec {
           self.returning.as_deref(),
           &old_row,
           &new_row,
-          BareSide::New,
+          ReturningTail::new(
+            BareSide::New,
+            ReturningSys {
+              table_oid: store.meta().pg_oid,
+              xmin: cur_xid,
+              xmax: 0,
+            },
+          ),
           ctx,
-        )?;
+        )
+        .await?;
       }
     }
     Ok(())

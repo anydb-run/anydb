@@ -127,6 +127,7 @@ fn insert_fills_omitted_columns_from_the_catalog_default() -> TestResult {
       .with_returning(ReturningSpec {
         item_li: vec![ScalarExpr::Col(2)],
         old_new: false,
+        sys_col_li: Vec::new(),
       }),
     ));
     let row_li = collect(&mut exec).await?;
@@ -300,6 +301,7 @@ fn on_conflict_do_select_supports_share_lock() -> TestResult {
         .with_returning(ReturningSpec {
           item_li: vec![ScalarExpr::Col(0)],
           old_new: false,
+          sys_col_li: Vec::new(),
         }),
     ));
     let row_li = collect(&mut exec).await?;
@@ -459,6 +461,7 @@ fn on_conflict_do_update_reads_the_excluded_row() -> TestResult {
       .with_returning(ReturningSpec {
         item_li: vec![ScalarExpr::Col(1)],
         old_new: false,
+        sys_col_li: Vec::new(),
       }),
     ));
     let row_li = collect(&mut exec).await?;
