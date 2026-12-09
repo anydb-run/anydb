@@ -1,14 +1,22 @@
 //! Regression coverage for the scoped lazy catalog and unified advisory locks.
 
 use std::{
+  cell::Cell,
   error,
   rc::Rc,
   time::{Duration, Instant},
 };
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
-use anydb_base::{RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_engine_spi::SessionIdentity;
+use anydb::{
+  AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, PgTenantAuth, QueryOutcome,
+  RuntimeInvalidation, auth::auth_lookup,
+};
+use anydb_base::{
+  DatabaseId, EngineKind, RoleScope, SchemaId, TableId, TenantId, TimeoutBudget, TimeoutCeiling,
+  Tso,
+};
+use anydb_cdc::{InvalidationKey, WatchEvent};
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use hio::{MockRuntime, time::sleep};
@@ -55,6 +63,67 @@ async fn query_text(
 
 fn session_for(engine: &Rc<EngineCtx>, auth: &SessionIdentity) -> EmbedSqlSession {
   EmbedSqlSession::new(Rc::clone(engine), auth.clone())
+}
+
+/// Drains every virtual worker in publication order.
+fn drain_events(instance: &AnyDbInstance) -> Vec<(usize, WatchEvent)> {
+  let mut out_li = Vec::new();
+  for core in 1..instance.core_cnt() {
+    out_li.extend(
+      instance
+        .drain_watch(core)
+        .into_iter()
+        .map(|event| (core, event)),
+    );
+  }
+  out_li
+}
+
+/// Polls the Infra core until it stops producing invalidations.
+async fn drain_after_commit(
+  instance: &mut AnyDbInstance,
+) -> Result<Vec<(usize, WatchEvent)>, Box<dyn error::Error>> {
+  let mut out_li = Vec::new();
+  let mut idle = 0_u32;
+  for _ in 0..64 {
+    instance.infra_tick().await?;
+    let batch = drain_events(instance);
+    if batch.is_empty() {
+      idle += 1;
+      if idle >= 3 {
+        break;
+      }
+    } else {
+      idle = 0;
+      out_li.extend(batch);
+    }
+  }
+  Ok(out_li)
+}
+
+async fn lookup(
+  auth: &PgTenantAuth,
+  role: &str,
+  database: &str,
+  tenant: &str,
+) -> Result<anydb_pg_proto::AuthLookup, anydb_base::Error> {
+  let abort = AbortSource::new();
+  let token = abort.token();
+  auth
+    .resolve_auth(
+      &EngineLoginReq {
+        engine: EngineKind::Pg,
+        role_name: role,
+        database_name: database,
+        tenant_hint: Some(tenant),
+        sni_host: None,
+        is_tls: false,
+        default_tenant: Some(tenant),
+      },
+      TimeoutBudget::empty(),
+      &token,
+    )
+    .await
 }
 
 #[test]
@@ -224,6 +293,183 @@ fn blocking_shared_advisory_acquire_wakes_without_polling() -> TestResult {
     release_res?;
     acquire_res?;
     assert_eq!(engine.advisory.held_cnt(), 0);
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn peer_node_advisory_release_wakes_a_separate_process() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let mut instance = AnyDbInstance::new(cfg.clone()).await?;
+    let node_a = instance.engine_handle();
+    // A separate process shares the cluster but owns its own release signal.
+    let node_b = Rc::new(node_a.clone_mock_node(&cfg)?);
+    let (tenant, db, role) = node_a
+      .seed("peer_t", "peer_db", "peer_u", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(tenant, db, role).identity;
+    let mut holder = session_for(&node_a, &auth);
+    let mut waiter = session_for(&node_b, &auth);
+
+    exec(&mut holder, "SELECT pg_advisory_lock(71)").await?;
+    // Start the driver from a quiet feed so only the release can wake the peer.
+    let _ = drain_after_commit(&mut instance).await?;
+
+    let done = Rc::new(Cell::new(false));
+    let acquire = {
+      let done = Rc::clone(&done);
+      async move {
+        exec(&mut waiter, "SELECT pg_advisory_lock(71)").await?;
+        exec(&mut waiter, "SELECT pg_advisory_unlock(71)").await?;
+        done.set(true);
+        Ok::<(), Box<dyn error::Error>>(())
+      }
+    };
+    let release = async {
+      sleep(Duration::from_millis(10)).await;
+      exec(&mut holder, "SELECT pg_advisory_unlock(71)").await?;
+      Ok::<(), Box<dyn error::Error>>(())
+    };
+    let drive = async {
+      for _ in 0..500 {
+        instance.infra_tick().await?;
+        let batch = drain_events(&instance);
+        let applied = !batch.is_empty();
+        for (_, event) in batch {
+          let _ = node_b.apply_invalidation(event);
+        }
+        if done.get() && !applied {
+          break;
+        }
+        sleep(Duration::from_millis(1)).await;
+      }
+      Ok::<(), Box<dyn error::Error>>(())
+    };
+    let (release_res, (acquire_res, drive_res)) =
+      hio::join(release, hio::join(acquire, drive)).await;
+    release_res?;
+    acquire_res?;
+    drive_res?;
+    assert!(
+      done.get(),
+      "the peer must wake from the CDC notification after the release"
+    );
+    assert_eq!(node_a.advisory.held_cnt(), 0);
+    assert_eq!(node_b.advisory.held_cnt(), 0);
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn database_allow_connections_false_reaches_peer_login() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let mut instance = AnyDbInstance::new(cfg.clone()).await?;
+    let node_a = instance.engine_handle();
+    let (tenant, db, role) = node_a
+      .seed("conn_t", "conn_db", "conn_u", TimeoutCeiling::default())
+      .await?;
+    let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+    let auth = PgTenantAuth::new(Rc::clone(&node_b), 1, Some("conn_t"))?;
+
+    // A successful login primes B's tenant snapshot.
+    let _ = lookup(&auth, "conn_u", "conn_db", "conn_t").await?;
+
+    let mut session_a = session_for(&node_a, &auth_lookup(tenant, db, role).identity);
+    exec(
+      &mut session_a,
+      "ALTER DATABASE \"conn_db\" ALLOW_CONNECTIONS = false",
+    )
+    .await?;
+    let event_li = drain_after_commit(&mut instance).await?;
+    for (_, event) in &event_li {
+      let _ = node_b.apply_invalidation(event.clone());
+    }
+
+    let err = lookup(&auth, "conn_u", "conn_db", "conn_t")
+      .await
+      .expect_err("the peer login must observe ALLOW_CONNECTIONS = false");
+    assert_eq!(err.sqlstate(), "28000");
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn sibling_database_survives_one_database_lazy_load() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let (tenant, db_a, role) = engine
+      .seed("sib_t", "sib_a", "sib_u", TimeoutCeiling::default())
+      .await?;
+    let _db_b = engine
+      .ensure_database(tenant.tenant_id, "sib_b", role.role_id)
+      .await?;
+
+    // Drop the tenant view without touching the per-database load state, so the
+    // next statement loads exactly one database before listing the tenant.
+    engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::Tenant {
+        tenant_id: tenant.tenant_id,
+      },
+      Tso::new(1),
+    ));
+
+    let mut session = session_for(&engine, &auth_lookup(tenant, db_a, role).identity);
+    let out = try_exec(
+      &mut session,
+      "SELECT datname FROM pg_database ORDER BY datname",
+    )
+    .await
+    .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+    let name_li: Vec<String> = out
+      .row_li
+      .iter()
+      .filter_map(|row| {
+        row
+          .first()
+          .and_then(|cell| cell.as_ref())
+          .map(|raw| String::from_utf8_lossy(raw).into_owned())
+      })
+      .collect();
+    assert!(name_li.iter().any(|name| name == "sib_a"));
+    assert!(
+      name_li.iter().any(|name| name == "sib_b"),
+      "loading one database must still list its sibling: {name_li:?}"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn local_catalog_bump_advances_the_schema_proof() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let engine = EngineCtx::new_mock(&AnyDbConfig::default())?;
+    let fence = anydb_catalog::SchemaFence {
+      tenant_id: TenantId::new(1),
+      db_id: DatabaseId::new(1),
+      schema_id: SchemaId::new(1),
+      table_id: TableId::new(7),
+      version: 0,
+    };
+    engine.record_schema_fence_verified(&fence, Instant::now());
+    assert!(engine.is_schema_fence_fresh(&fence, Instant::now()));
+
+    // The issuing core applies its own invalidation, so a stale retry inside
+    // the lease window can no longer pass the local proof.
+    engine.bump_catalog_epoch(fence.tenant_id, fence.db_id, None);
+    assert!(
+      !engine.is_schema_fence_fresh(&fence, Instant::now()),
+      "a local catalog bump must raise the local schema floor"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())

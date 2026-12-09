@@ -140,6 +140,30 @@ impl TenantCatalog {
       .filter_map(move |((tenant, name), db_id)| (*tenant == tenant_id).then_some((name, *db_id)))
   }
 
+  /// Whether the complete database list of one tenant is already resident.
+  #[inline]
+  pub(crate) fn tenant_dbs_loaded(&self, tenant_id: TenantId) -> bool {
+    self.tenant_dbs_loaded.contains(&tenant_id)
+  }
+
+  /// Marks the complete database list of one tenant as resident.
+  #[inline]
+  pub(crate) fn mark_tenant_dbs_loaded(&mut self, tenant_id: TenantId) {
+    self.tenant_dbs_loaded.insert(tenant_id);
+  }
+
+  /// Drops the residency mark of one tenant after a database-list change.
+  #[inline]
+  pub(crate) fn clear_tenant_dbs_loaded(&mut self, tenant_id: TenantId) {
+    self.tenant_dbs_loaded.remove(&tenant_id);
+  }
+
+  /// Drops every tenant residency mark after a full invalidation.
+  #[inline]
+  pub(crate) fn clear_all_tenant_dbs_loaded(&mut self) {
+    self.tenant_dbs_loaded.clear();
+  }
+
   /// Removes one database and every directory object it owns.
   ///
   /// Returns the dropped database name, or `None` when the identifier is not

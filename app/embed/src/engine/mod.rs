@@ -76,7 +76,7 @@ pub(crate) use catalog_view::EmbedCatalog;
 use hio::chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken};
 use hipstr::LocalHipStr;
-use ihash::{HashMap, hash64};
+use ihash::{HashMap, HashSet, hash64};
 pub use invalidation::RuntimeInvalidation;
 pub use util::seed_id;
 #[cfg(feature = "mock")]
@@ -235,6 +235,12 @@ pub struct TenantCatalog {
   enum_map: HashMap<SchemaObjectKey, EnumTypeMeta>,
   publication_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), PublicationEntry>,
   subscription_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SubscriptionEntry>,
+  /// Tenants whose complete database list has been loaded into this view.
+  ///
+  /// A single lazy `ensure_db_loaded` inserts one database row without proving
+  /// that the tenant's whole list is resident, so the marker is the only sound
+  /// signal for [`EngineCtx::ensure_tenant_dbs_loaded`].
+  tenant_dbs_loaded: HashSet<TenantId>,
 }
 
 /// Catalog descriptor of one embedded `CREATE TABLE`.

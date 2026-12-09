@@ -127,6 +127,11 @@ pub enum InvalidationKey {
     /// Changed table.
     table_id: TableId,
   },
+  /// One advisory-lock lease row was released on some node.
+  ///
+  /// The payload carries no identity: every core only needs to re-check its
+  /// blocking waiters, never to invalidate a cached descriptor.
+  Advisory,
 }
 
 /// Payload routed to one subscribed core.

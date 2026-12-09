@@ -8,8 +8,8 @@
 
 use anydb_base::{DatabaseId, EngineKind, SchemaId, TableId, TenantId, Tso};
 use anydb_catalog::{
-  CatalogInvalidation, MetaStream, SYS_AUTOID, SYS_META_DB, is_system_key, parse_autoid_key,
-  table_boundary,
+  CatalogInvalidation, MetaStream, SYS_AUTOID, SYS_META_DB, is_advisory_key, is_system_key,
+  parse_autoid_key, table_boundary,
 };
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
@@ -202,6 +202,16 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
   // their reserved-table id keeps the three metadata decoders off the data
   // path, so a YCSB row write cannot reach `reload_catalog`.
   if !is_system_key(key) {
+    return;
+  }
+  // The advisory-lock table sits outside the metadata window on purpose: its
+  // lease churn must wake blocking waiters on peers without clearing any cached
+  // descriptor. A release deletes the durable row, so only that delete can
+  // unblock a peer.
+  if is_advisory_key(key) {
+    if change.value.is_none() {
+      out_li.push(InvalidationKey::Advisory);
+    }
     return;
   }
   if let Some(msg) = TenantStream::invalidation(key, change.commit_ts) {

@@ -194,6 +194,16 @@ pub fn is_meta_key(key: &[u8]) -> bool {
   table_id_of(key).is_some_and(is_meta_table)
 }
 
+/// Whether `key` addresses one cross-node advisory-lock lease row.
+///
+/// The table sits above [`META_STREAM_END`] because lock churn must not clear
+/// any cached descriptor, but every committed lease change still has to reach
+/// the blocking waiters of every node.
+#[inline]
+pub fn is_advisory_key(key: &[u8]) -> bool {
+  table_id_of(key) == Some(SYS_ADVISORY_LOCK)
+}
+
 /// Whether `key` belongs to any reserved system table below user tables.
 pub fn is_system_key(key: &[u8]) -> bool {
   let Some(table_id) = table_id_of(key) else {

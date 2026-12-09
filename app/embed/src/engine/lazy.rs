@@ -59,6 +59,9 @@ impl EngineCtx {
       None => CatalogInvalidation::database(tenant_id.get(), db_id.get()),
     };
     let next = self.advance_db_epoch(tenant_id, db_id, 0);
+    // The issuing core must apply its own invalidation as well: a retry that
+    // still holds the short-lived lease proof must not pass the fence locally.
+    self.observe_schema_invalidation(msg);
     if let Some(tx) = self.inv_tx.borrow().as_ref() {
       let _ = tx.try_send(msg);
     }
@@ -105,7 +108,7 @@ impl EngineCtx {
     tenant_id: TenantId,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    if self.dir.borrow().database_li(tenant_id).next().is_some() {
+    if self.dir.borrow().tenant_dbs_loaded(tenant_id) {
       return Ok(());
     }
     let db_li = self.catalog.list_database_li(tenant_id, budget).await?;
@@ -113,6 +116,7 @@ impl EngineCtx {
     for db in db_li {
       dir.insert_database_meta(tenant_id, db);
     }
+    dir.mark_tenant_dbs_loaded(tenant_id);
     Ok(())
   }
 

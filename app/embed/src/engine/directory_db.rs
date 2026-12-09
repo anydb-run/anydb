@@ -91,6 +91,7 @@ impl TenantCatalog {
   /// Object rows stay resident: a tenant control-plane change does not rewrite
   /// the objects of its databases, and evicting them would break live sessions.
   pub(crate) fn evict_tenant(&mut self, tenant_id: TenantId) {
+    self.tenant_dbs_loaded.remove(&tenant_id);
     self.tenant_name.remove(&tenant_id);
     self.tenant_by_name.retain(|_, id| *id != tenant_id);
     let db_li: Vec<DatabaseId> = self

@@ -211,7 +211,7 @@ impl EngineCtx {
         // only this tenant's identity caches are dropped.
         let _ = self.catalog.cache().remove_tenant(tenant_id.get());
         self.dir.borrow_mut().evict_tenant(tenant_id);
-        self.tenant_cache.borrow_mut().remove(&tenant_id);
+        self.invalidate_tenant_cache(tenant_id);
         let db_li: Vec<DatabaseId> = self
           .db_state
           .borrow()
@@ -256,31 +256,46 @@ impl EngineCtx {
         self.evict_table_scope(tenant_id, db_id, table_id);
         self.advance_db_epoch(tenant_id, db_id, 0)
       }
+      InvalidationKey::Advisory => {
+        // A peer released an advisory lease. No descriptor is stale, so the
+        // only action is to re-check local blocking waiters.
+        self.lock_wake.signal();
+        0
+      }
     }
   }
 
   /// Applies one catalog invalidation to the L1 cache and the local proof.
   fn apply_catalog_invalidation(&self, msg: CatalogInvalidation) {
     self.catalog.cache().apply_invalidation(msg);
+    self.observe_schema_invalidation(msg);
+    if let CatalogInvalidation::Database { tenant_id, .. } = msg {
+      // A database row change also changes the tenant's login snapshot and
+      // database list, so a peer login observes it immediately.
+      self.invalidate_tenant_cache(TenantId::new(tenant_id));
+    }
+    self.lock_wake.signal();
+  }
+
+  /// Advances the local schema proof with one committed invalidation.
+  pub(crate) fn observe_schema_invalidation(&self, msg: CatalogInvalidation) {
     if let Some(validator) = &self.schema_validator {
       validator.apply_invalidation(msg);
     }
-    self.lock_wake.signal();
   }
 
   /// Clears every metadata cache after a full invalidation.
   fn clear_metadata(&self, new_epoch: u64, commit_ts: Tso) {
     let inv = CatalogInvalidation::All { new_epoch };
     self.catalog.cache().apply_invalidation(inv);
-    if let Some(validator) = &self.schema_validator {
-      validator.apply_invalidation(inv);
-    }
+    self.observe_schema_invalidation(inv);
     let db_li: Vec<(TenantId, DatabaseId)> = self.db_state.borrow().keys().copied().collect();
     for (tenant_id, db_id) in db_li {
       self.evict_db_scope(tenant_id, db_id);
       self.advance_db_epoch(tenant_id, db_id, new_epoch);
     }
     self.tenant_cache.borrow_mut().clear();
+    self.dir.borrow_mut().clear_all_tenant_dbs_loaded();
     self.invalidate_tenant_plane_li(TenantInvalidation::all(commit_ts));
     self.clear_auto_id();
     let _ = self.tier2.clear_partition();

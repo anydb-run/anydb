@@ -18,7 +18,7 @@ use anydb_base::{
   Error as AnydbBaseError, LeaseOwnerId, NodeId, TimeoutBudget, TimeoutKind, tso_physical_ms,
 };
 use anydb_kv::{KvClient, KvError};
-use hio::time::timeout;
+use hio::{sync::Notify, time::timeout};
 use ihash::{HashMap, HashSet};
 
 use crate::{AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, Error, Result};
@@ -193,20 +193,20 @@ impl HeldLock {
   /// Records one acquisition count.
   fn record(&mut self, session: u64, shared: bool, xact: bool) {
     if shared {
-      let counts = self.shared.entry(session).or_default();
+      let count = self.shared.entry(session).or_default();
       if xact {
-        counts.xact_cnt = counts.xact_cnt.saturating_add(1);
+        count.xact_cnt = count.xact_cnt.saturating_add(1);
       } else {
-        counts.session_cnt = counts.session_cnt.saturating_add(1);
+        count.session_cnt = count.session_cnt.saturating_add(1);
       }
       return;
     }
     match &mut self.excl {
-      Some((owner, counts)) if *owner == session => {
+      Some((owner, count)) if *owner == session => {
         if xact {
-          counts.xact_cnt = counts.xact_cnt.saturating_add(1);
+          count.xact_cnt = count.xact_cnt.saturating_add(1);
         } else {
-          counts.session_cnt = counts.session_cnt.saturating_add(1);
+          count.session_cnt = count.session_cnt.saturating_add(1);
         }
       }
       slot => {
@@ -223,25 +223,25 @@ impl HeldLock {
 
   /// Clears one session's counts of the selected acquisition class.
   fn clear(&mut self, session: u64, xact: bool, both: bool) {
-    let clear_count = |counts: &mut SessionCount| {
+    let clear_count = |count: &mut SessionCount| {
       if both || xact {
-        counts.xact_cnt = 0;
+        count.xact_cnt = 0;
       }
       if both || !xact {
-        counts.session_cnt = 0;
+        count.session_cnt = 0;
       }
     };
-    if let Some((owner, counts)) = &mut self.excl
+    if let Some((owner, count)) = &mut self.excl
       && *owner == session
     {
-      clear_count(counts);
-      if counts.is_empty() {
+      clear_count(count);
+      if count.is_empty() {
         self.excl = None;
       }
     }
-    if let Some(counts) = self.shared.get_mut(&session) {
-      clear_count(counts);
-      if counts.is_empty() {
+    if let Some(count) = self.shared.get_mut(&session) {
+      clear_count(count);
+      if count.is_empty() {
         self.shared.remove(&session);
       }
     }
@@ -250,28 +250,28 @@ impl HeldLock {
 
 /// Decrements one acquisition count of `session`, returning whether it existed.
 fn take_one(entry: &mut HeldLock, session: u64, shared: bool, xact: bool) -> bool {
-  let counts = if shared {
+  let count = if shared {
     entry.shared.get_mut(&session)
   } else {
     entry
       .excl
       .as_mut()
       .filter(|(owner, _)| *owner == session)
-      .map(|(_, counts)| counts)
+      .map(|(_, count)| count)
   };
-  let Some(counts) = counts else {
+  let Some(count) = count else {
     return false;
   };
   let slot = if xact {
-    &mut counts.xact_cnt
+    &mut count.xact_cnt
   } else {
-    &mut counts.session_cnt
+    &mut count.session_cnt
   };
   if *slot == 0 {
     return false;
   }
   *slot -= 1;
-  if counts.is_empty() {
+  if count.is_empty() {
     if shared {
       entry.shared.remove(&session);
     } else {
@@ -284,6 +284,25 @@ fn take_one(entry: &mut HeldLock, session: u64, shared: bool, xact: bool) -> boo
 /// Identity of one held advisory lock.
 type HeldKey = (u64, u64, AdvisoryLockId);
 
+/// Exclusive in-flight slot of one [`HeldKey`].
+///
+/// The manager is single-core but not single-task: `release` suspends inside
+/// its durable CAS while another task may inspect `held`. Every async operation
+/// on one key owns this guard across all its awaits, so a peer never observes
+/// or mutates a half-updated entry of the same key.
+struct KeyGuard<'a, B: KvClient> {
+  mgr: &'a AdvisoryLockManager<B>,
+  key: HeldKey,
+  notify: Rc<Notify>,
+}
+
+impl<B: KvClient> Drop for KeyGuard<'_, B> {
+  fn drop(&mut self) {
+    self.mgr.in_flight.borrow_mut().remove(&self.key);
+    self.notify.notify_waiter_li();
+  }
+}
+
 /// Per-core cluster advisory lock manager.
 pub struct AdvisoryLockManager<B: KvClient> {
   catalog: Rc<Catalog<B>>,
@@ -291,6 +310,8 @@ pub struct AdvisoryLockManager<B: KvClient> {
   owner_id: LeaseOwnerId,
   ttl_ms: u64,
   held: RefCell<HashMap<HeldKey, HeldLock>>,
+  /// One in-flight operation per key, used to serialize same-key awaits.
+  in_flight: RefCell<HashMap<HeldKey, Rc<Notify>>>,
   /// Leases a disconnected session released synchronously, flushed before the
   /// next advisory operation so a reconnecting client never observes them.
   pending: RefCell<Vec<(HeldKey, LeaseOwnerId)>>,
@@ -325,6 +346,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       owner_id,
       ttl_ms,
       held: RefCell::new(HashMap::default()),
+      in_flight: RefCell::new(HashMap::default()),
       pending: RefCell::new(Vec::new()),
     }
   }
@@ -401,6 +423,28 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     Ok(())
   }
 
+  /// Waits until no other operation owns `key`, then reserves its slot.
+  ///
+  /// The map probe yields the exact notifier the current owner broadcasts on. A
+  /// single-core executor has no suspension point between the probe and the
+  /// first poll of `notified`, so a completion cannot slip into that window.
+  async fn lock_key(&self, key: HeldKey) -> KeyGuard<'_, B> {
+    loop {
+      let wait = self.in_flight.borrow().get(&key).map(Rc::clone);
+      match wait {
+        Some(notify) => notify.notified().await,
+        None => break,
+      }
+    }
+    let notify = Rc::new(Notify::new());
+    self.in_flight.borrow_mut().insert(key, Rc::clone(&notify));
+    KeyGuard {
+      mgr: self,
+      key,
+      notify,
+    }
+  }
+
   /// Attempts one non-blocking acquisition.
   ///
   /// A live durable lease held by another owner is denied. A lease past its TTL
@@ -408,6 +452,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   pub async fn try_acquire(&self, req: LockReq, budget: TimeoutBudget) -> Result<bool> {
     self.flush_pending(budget).await?;
     let key = req.held_key();
+    let _guard = self.lock_key(key).await;
     let (local_ok, need_lease) = {
       let held = self.held.borrow();
       match held.get(&key) {
@@ -533,6 +578,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   pub async fn release(&self, req: LockReq, budget: TimeoutBudget) -> Result<bool> {
     self.flush_pending(budget).await?;
     let key = req.held_key();
+    let _guard = self.lock_key(key).await;
     let Some(mut entry) = self.held.borrow_mut().remove(&key) else {
       return Ok(false);
     };
@@ -611,6 +657,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
         .collect()
     };
     for key in key_li {
+      let _guard = self.lock_key(key).await;
       let Some(mut entry) = self.held.borrow_mut().remove(&key) else {
         continue;
       };
@@ -649,6 +696,13 @@ impl<B: KvClient> AdvisoryLockManager<B> {
         .collect()
     };
     for ((tenant_id, db_id, id), owner) in scope_li {
+      let key = (tenant_id, db_id, id);
+      let _guard = self.lock_key(key).await;
+      // A concurrent release may have dropped this entry before the guard was
+      // granted, so the snapshot is only a candidate list.
+      if !self.held.borrow().contains_key(&key) {
+        continue;
+      }
       let template = AdvisoryLock {
         owner_id: owner,
         expire_ts_ms: 0,
@@ -661,7 +715,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
         .await?
         .is_none()
       {
-        self.held.borrow_mut().remove(&(tenant_id, db_id, id));
+        self.held.borrow_mut().remove(&key);
       }
     }
     Ok(())

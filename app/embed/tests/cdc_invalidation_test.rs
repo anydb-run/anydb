@@ -157,7 +157,8 @@ fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
         Some(InvalidationKey::All) | Some(InvalidationKey::Table { .. }) | None => {}
         Some(InvalidationKey::Database { .. })
         | Some(InvalidationKey::Schema { .. })
-        | Some(InvalidationKey::Partition { .. }) => {}
+        | Some(InvalidationKey::Partition { .. })
+        | Some(InvalidationKey::Advisory) => {}
       }
     }
     assert!(

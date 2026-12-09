@@ -243,6 +243,25 @@ impl EngineCtx {
   /// Returns a catalog or auto-increment configuration failure.
   #[cfg(feature = "mock")]
   pub fn clone_mock(&self, cfg: &AnyDbConfig) -> Result<Self> {
+    self.clone_mock_with_wake(cfg, Rc::clone(&self.lock_wake))
+  }
+
+  /// Creates a fresh mock context modeling one independent compute node.
+  ///
+  /// The node shares the storage cluster with this one but owns its own advisory
+  /// release signal, exactly like a separate process. Use [`Self::clone_mock`]
+  /// for another core of the same process, which shares that signal.
+  ///
+  /// # Errors
+  ///
+  /// Returns a catalog or auto-increment configuration failure.
+  #[cfg(feature = "mock")]
+  pub fn clone_mock_node(&self, cfg: &AnyDbConfig) -> Result<Self> {
+    self.clone_mock_with_wake(cfg, Rc::new(LocalLockWake::new()))
+  }
+
+  #[cfg(feature = "mock")]
+  fn clone_mock_with_wake(&self, cfg: &AnyDbConfig, lock_wake: Rc<LocalLockWake>) -> Result<Self> {
     let (plugin_reg, plugin_host) = init_plugin_set();
     // Each cloned context models an independent compute node sharing the
     // same storage cluster, so it must carry its own node identity.
@@ -301,7 +320,7 @@ impl EngineCtx {
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
       advisory,
-      lock_wake: Rc::clone(&self.lock_wake),
+      lock_wake,
       cluster_view: RefCell::new(ClusterViewState::default()),
       signal_li: Rc::new(RefCell::new(Vec::new())),
       activity_map: RefCell::new(HashMap::default()),

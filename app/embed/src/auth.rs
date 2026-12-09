@@ -206,8 +206,13 @@ impl EngineCtx {
   }
 
   /// Drops the cached tenant snapshot after a database DDL of that tenant.
+  ///
+  /// A database create, drop or `ALLOW_CONNECTIONS` change also changes the
+  /// tenant's database list, so the complete-list residency mark is cleared
+  /// with the snapshot.
   pub fn invalidate_tenant_cache(&self, tenant_id: TenantId) {
     self.tenant_cache.borrow_mut().remove(&tenant_id);
+    self.dir.borrow_mut().clear_tenant_dbs_loaded(tenant_id);
   }
 }
 
