@@ -38,7 +38,7 @@ pub(super) async fn flush_after_row_li(
         abort: bridge.abort,
       })
       .await
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+      .map_err(tier2_diag)?;
   }
   Ok(())
 }

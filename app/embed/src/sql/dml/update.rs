@@ -116,7 +116,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       })
       .await;
     txn = bridge.txn.lock().await;
-    trigger_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+    trigger_res.map_err(tier2_diag)?;
   }
 
   let target_col_li: Vec<ColId> = assignment_li.iter().map(|a| a.col_id).collect();
@@ -370,7 +370,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
           })
           .await;
         txn = bridge.txn.lock().await;
-        let before_act = before_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+        let before_act = before_res.map_err(tier2_diag)?;
         match before_act.action {
           Action::Skip => continue,
           Action::Proceed(rewritten) => {
@@ -385,8 +385,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
 
       if has_generated && let Some(host) = pl_host.as_mut() {
         let mut img = to_row_image(&table, &new_value_li);
-        recompute_generated_with_host(&table, &mut img, host)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        recompute_generated_with_host(&table, &mut img, host).map_err(tier2_diag)?;
         from_row_image(&table, &img, &mut new_value_li);
         if has_trigger || has_gin || has_check {
           new_img = Some(img);
@@ -579,7 +578,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
           abort: bridge.abort,
         })
         .await
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+        .map_err(tier2_diag)?;
       Ok::<(), Box<PgDiag>>(())
     }
     .await;

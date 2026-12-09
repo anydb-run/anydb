@@ -43,6 +43,7 @@ struct CachedTable {
 pub(crate) struct SpiCache {
   engine: Rc<EngineCtx>,
   auth: SessionIdentity,
+  bypass_rls: bool,
   catalog: Rc<EmbedCatalog>,
   guc: HashMap<String, String>,
   now_micro: i64,
@@ -55,6 +56,7 @@ impl SpiCache {
   pub(crate) fn new(
     engine: Rc<EngineCtx>,
     auth: SessionIdentity,
+    bypass_rls: bool,
     catalog: Rc<EmbedCatalog>,
     guc: HashMap<String, String>,
     now_micro: i64,
@@ -62,6 +64,7 @@ impl SpiCache {
     Self {
       engine,
       auth,
+      bypass_rls,
       catalog,
       guc,
       now_micro,
@@ -142,7 +145,7 @@ impl SpiCache {
     let plan = bind_sql(
       self.catalog.as_ref(),
       bind_context(&self.auth, &self.guc),
-      role_context(&self.auth),
+      role_context(&self.auth, self.bypass_rls),
       sql,
     )
     .map_err(|err| plugin_err(err.sqlstate(), err.to_string()))?;
@@ -415,11 +418,11 @@ fn bind_context(auth: &SessionIdentity, guc: &HashMap<String, String>) -> BindCo
   .with_time_zone(tz)
 }
 
-fn role_context(auth: &SessionIdentity) -> RoleContext {
+fn role_context(auth: &SessionIdentity, bypass_rls: bool) -> RoleContext {
   RoleContext {
     role_id: auth.role_id,
     is_superuser: auth.is_superuser,
-    bypass_rls: auth.is_superuser,
+    bypass_rls,
     scope: auth.scope,
   }
 }

@@ -84,7 +84,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
       })
       .await;
     txn = bridge.txn.lock().await;
-    trigger_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+    trigger_res.map_err(tier2_diag)?;
   }
 
   for (_, meta, _) in &store_li {
@@ -248,7 +248,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
             })
             .await;
           txn = bridge.txn.lock().await;
-          let before_act = before_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+          let before_act = before_res.map_err(tier2_diag)?;
           if matches!(before_act.action, Action::Skip) {
             continue;
           }
@@ -330,7 +330,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
           abort: bridge.abort,
         })
         .await
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+        .map_err(tier2_diag)?;
       Ok::<(), Box<PgDiag>>(())
     }
     .await;

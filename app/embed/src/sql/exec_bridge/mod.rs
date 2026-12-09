@@ -101,7 +101,7 @@ pub(crate) use self::{
   explain::execute_explain,
   fast_select::{PointSelectFastPlan, execute_point_select_autocommit, execute_point_select_fast},
   fast_update::{FastFence, PointUpdateFastPlan, execute_point_update_fast},
-  host::{PartSysHostReq, build_sys_host_for_part},
+  host::{PartSysHostReq, build_sys_host_for_part, plan_uses_ext},
   pk::{extract_dml_pk_range_li, extract_pk_point_handle_li, select_dml_secondary_index},
   row::{
     assignment_li, build_usage_snapshot, col_ref_li, encode_pk_handle, expr_ref_li, from_row_image,

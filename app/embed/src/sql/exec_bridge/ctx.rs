@@ -165,6 +165,7 @@ pub(crate) async fn prepare_exec_host(
     Rc::new(RefCell::new(SpiCache::new(
       Rc::clone(&ctx.engine_rc),
       ctx.auth.clone(),
+      ctx.bypass_rls,
       ctx
         .catalog
         .clone()

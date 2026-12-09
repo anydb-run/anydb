@@ -193,8 +193,7 @@ pub(super) async fn run_merge(ctx: DmlExecCtx<'_>, merge: &MergeNode) -> PgResul
             merge_updated_li(plan_ref, eval, &projection, target_row, action, &combined)?;
           let mut img = to_row_image(&table, &updated);
           if has_generated && let Some(host) = pl_host.as_mut() {
-            recompute_generated_with_host(&table, &mut img, host)
-              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+            recompute_generated_with_host(&table, &mut img, host).map_err(tier2_diag)?;
           }
           from_row_image(&table, &img, &mut updated);
           if let Some(check) = when.check
@@ -277,8 +276,7 @@ pub(super) async fn run_merge(ctx: DmlExecCtx<'_>, merge: &MergeNode) -> PgResul
             merge_insert_row(plan_ref, eval, &projection, &table, action, &combined)?;
           let mut img = to_row_image(&table, &inserted);
           if has_generated && let Some(host) = pl_host.as_mut() {
-            recompute_generated_with_host(&table, &mut img, host)
-              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+            recompute_generated_with_host(&table, &mut img, host).map_err(tier2_diag)?;
           }
           from_row_image(&table, &img, &mut inserted);
           if let Some(check) = when.check
@@ -355,8 +353,7 @@ pub(super) async fn run_merge(ctx: DmlExecCtx<'_>, merge: &MergeNode) -> PgResul
           merge_insert_row(plan_ref, eval, &projection, &table, &when.action, &combined)?;
         let mut img = to_row_image(&table, &inserted);
         if has_generated && let Some(host) = pl_host.as_mut() {
-          recompute_generated_with_host(&table, &mut img, host)
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+          recompute_generated_with_host(&table, &mut img, host).map_err(tier2_diag)?;
         }
         from_row_image(&table, &img, &mut inserted);
         if let Some(check) = when.check
@@ -497,8 +494,7 @@ pub(super) async fn run_merge(ctx: DmlExecCtx<'_>, merge: &MergeNode) -> PgResul
           merge_updated_li(plan_ref, eval, &projection, target_row, action, &combined)?;
         let mut img = to_row_image(&table, &updated);
         if has_generated && let Some(host) = pl_host.as_mut() {
-          recompute_generated_with_host(&table, &mut img, host)
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+          recompute_generated_with_host(&table, &mut img, host).map_err(tier2_diag)?;
         }
         from_row_image(&table, &img, &mut updated);
         if let Some(check) = when.check

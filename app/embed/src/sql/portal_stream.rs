@@ -4,7 +4,12 @@ use core::cell::Cell;
 
 use anydb_exec::Error;
 
-use super::{exec_bridge::exec_diag, plan_run::delay_abortable, prelude::*, *};
+use super::{
+  exec_bridge::{exec_diag, plan_uses_ext},
+  plan_run::delay_abortable,
+  prelude::*,
+  *,
+};
 
 /// Outcome of pulling one batch from a [`PortalStream`].
 pub(super) struct StreamPull {
@@ -31,7 +36,8 @@ impl EmbedSqlSession {
           | PlanNode::Merge(_)
           | PlanNode::Copy(_)
       )
-    ) {
+    ) || plan_uses_ext(&PlanIr::as_ref(plan))
+    {
       return false;
     }
     let explicit = self.txn_state == TransactionStatus::InTransaction;
@@ -281,8 +287,18 @@ impl EmbedSqlSession {
       let effect = eval_effect.borrow();
       (self.stage_eval_notify(&effect), effect.sleep_sec)
     };
-    staged?;
-    delay_abortable(sleep_sec, &abort).await?;
+    let pre_commit_res = match staged {
+      Ok(()) => delay_abortable(sleep_sec, &abort).await,
+      Err(err) => Err(err),
+    };
+    if let Err(err) = pre_commit_res {
+      if explicit {
+        self.txn_state = TransactionStatus::FailedTransaction;
+      } else {
+        self.discard_idle_txn(budget).await;
+      }
+      return Err(err);
+    }
     let mut guc_write_li = guc_update_li.borrow_mut().drain(..).collect::<Vec<_>>();
     if !explicit {
       guc_write_li.retain(|write| !write.is_local);
@@ -296,10 +312,7 @@ impl EmbedSqlSession {
           || !self.pending_routine_li.is_empty();
         let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
         if !pristine && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await {
-          self.release_xact_advisory().await;
-          self.gin_discard();
-          self.clear_pending_routine();
-          self.notify_buf.rollback();
+          self.discard_idle_txn(budget).await;
           return Err(err);
         }
         if fence_armed
@@ -325,8 +338,9 @@ impl EmbedSqlSession {
       }
       self.txn_start = None;
       self.txn_state = TransactionStatus::Idle;
-    } else {
-      self.apply_guc_write_li(guc_write_li, budget).await?;
+    } else if let Err(err) = self.apply_guc_write_li(guc_write_li, budget).await {
+      self.txn_state = TransactionStatus::FailedTransaction;
+      return Err(err);
     }
     self.metric.record_request();
     Ok(command_tag("SELECT", row_cnt))

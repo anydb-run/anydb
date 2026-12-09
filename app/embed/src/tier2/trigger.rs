@@ -85,7 +85,7 @@ impl Tier2State {
   pub(crate) async fn fire_statement_with_host(
     &self,
     req: StmtTriggerReq<'_>,
-  ) -> Result<u64, String> {
+  ) -> Result<u64, Tier2Error> {
     let StmtTriggerReq {
       table_id,
       meta,
@@ -107,12 +107,12 @@ impl Tier2State {
     if trigger_li.is_empty() {
       return Ok(0);
     }
-    let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
+    let set = TriggerSet::new(trigger_li).map_err(|err| Tier2Error::message(err.to_string()))?;
     let seq = Rc::clone(&host.sequence);
     let _eval_guard = SequenceEvalGuard::new(Rc::clone(&seq));
-    let outcome = loop {
+    loop {
       let notice_cnt = host.notice_li.len();
-      host.push_live_sp().await.map_err(|err| err.to_string())?;
+      host.push_live_sp().await.map_err(Tier2Error::from_pl)?;
       // The savepoint discards the whole phase, so rerunning every trigger in
       // it cannot duplicate an earlier trigger's staged writes.
       let attempt = self
@@ -130,33 +130,29 @@ impl Tier2State {
         .await;
       match attempt {
         Ok(fired) => {
-          host
-            .release_live_sp()
-            .await
-            .map_err(|err| err.to_string())?;
-          break Ok(fired);
+          host.release_live_sp().await.map_err(Tier2Error::from_pl)?;
+          return Ok(fired);
         }
         Err(err) => {
-          host
-            .rollback_live_sp()
-            .await
-            .map_err(|rollback| rollback.to_string())?;
+          host.rollback_live_sp().await.map_err(Tier2Error::from_pl)?;
           host.notice_li.truncate(notice_cnt);
           if !matches!(err, Tier2Error::SequenceRefill) {
-            break Err(err);
+            return Err(err);
           }
           if let Err(refill) = engine.refill_sequence_pending_for(&seq, budget).await {
-            break Err(Tier2Error::message(refill.to_string()));
+            return Err(Tier2Error::message(refill.to_string()));
           }
           seq.borrow_mut().reset_eval_cursor();
         }
       }
-    };
-    outcome.map_err(|err| err.to_string())
+    }
   }
 
   /// Fires `BEFORE INSERT` / `BEFORE UPDATE` row triggers and returns the [`RowAction`].
-  pub(crate) async fn fire_before_row(&self, req: BeforeRowReq<'_>) -> Result<RowAction, String> {
+  pub(crate) async fn fire_before_row(
+    &self,
+    req: BeforeRowReq<'_>,
+  ) -> Result<RowAction, Tier2Error> {
     let BeforeRowReq {
       table_id,
       meta,
@@ -176,12 +172,12 @@ impl Tier2State {
       .cloned()
       .unwrap_or_default();
     let has_trigger = !trigger_li.is_empty();
-    let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
+    let set = TriggerSet::new(trigger_li).map_err(|err| Tier2Error::message(err.to_string()))?;
     let seq = Rc::clone(&host.sequence);
     let _eval_guard = SequenceEvalGuard::new(Rc::clone(&seq));
-    let outcome = loop {
+    loop {
       let notice_cnt = host.notice_li.len();
-      host.push_live_sp().await.map_err(|err| err.to_string())?;
+      host.push_live_sp().await.map_err(Tier2Error::from_pl)?;
       let attempt = if !has_trigger {
         let mut img = new.clone();
         recompute_generated_with_host(meta, &mut img, host)
@@ -214,33 +210,26 @@ impl Tier2State {
       };
       match attempt {
         Ok(action) => {
-          host
-            .release_live_sp()
-            .await
-            .map_err(|err| err.to_string())?;
-          break Ok(action);
+          host.release_live_sp().await.map_err(Tier2Error::from_pl)?;
+          return Ok(action);
         }
         Err(err) => {
-          host
-            .rollback_live_sp()
-            .await
-            .map_err(|rollback| rollback.to_string())?;
+          host.rollback_live_sp().await.map_err(Tier2Error::from_pl)?;
           host.notice_li.truncate(notice_cnt);
           if !matches!(err, Tier2Error::SequenceRefill) {
-            break Err(err);
+            return Err(err);
           }
           if let Err(refill) = engine.refill_sequence_pending_for(&seq, budget).await {
-            break Err(Tier2Error::message(refill.to_string()));
+            return Err(Tier2Error::message(refill.to_string()));
           }
           seq.borrow_mut().reset_eval_cursor();
         }
       }
-    };
-    outcome.map_err(|err| err.to_string())
+    }
   }
 
   /// Fires `AFTER` row triggers for an affected tuple.
-  pub(crate) async fn fire_after_row(&self, req: AfterRowReq<'_>) -> Result<(), String> {
+  pub(crate) async fn fire_after_row(&self, req: AfterRowReq<'_>) -> Result<(), Tier2Error> {
     let AfterRowReq {
       table_id,
       meta,
@@ -264,12 +253,12 @@ impl Tier2State {
     if trigger_li.is_empty() {
       return Ok(());
     }
-    let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
+    let set = TriggerSet::new(trigger_li).map_err(|err| Tier2Error::message(err.to_string()))?;
     let seq = Rc::clone(&host.sequence);
     let _eval_guard = SequenceEvalGuard::new(Rc::clone(&seq));
-    let outcome = loop {
+    loop {
       let notice_cnt = host.notice_li.len();
-      host.push_live_sp().await.map_err(|err| err.to_string())?;
+      host.push_live_sp().await.map_err(Tier2Error::from_pl)?;
       let attempt = {
         let mut trig_host = TriggerHostImpl {
           func_li: &self.func_map,
@@ -297,29 +286,22 @@ impl Tier2State {
       };
       match attempt {
         Ok(()) => {
-          host
-            .release_live_sp()
-            .await
-            .map_err(|err| err.to_string())?;
-          break Ok(());
+          host.release_live_sp().await.map_err(Tier2Error::from_pl)?;
+          return Ok(());
         }
         Err(err) => {
-          host
-            .rollback_live_sp()
-            .await
-            .map_err(|rollback| rollback.to_string())?;
+          host.rollback_live_sp().await.map_err(Tier2Error::from_pl)?;
           host.notice_li.truncate(notice_cnt);
           if !matches!(err, Tier2Error::SequenceRefill) {
-            break Err(err);
+            return Err(err);
           }
           if let Err(refill) = engine.refill_sequence_pending_for(&seq, budget).await {
-            break Err(Tier2Error::message(refill.to_string()));
+            return Err(Tier2Error::message(refill.to_string()));
           }
           seq.borrow_mut().reset_eval_cursor();
         }
       }
-    };
-    outcome.map_err(|err| err.to_string())
+    }
   }
 
   /// Captures one affected row's `OLD`/`NEW` image into `capture` for transition tables.

@@ -62,6 +62,7 @@ pub(crate) struct HostReq {
   pub(crate) budget: TimeoutBudget,
   pub(crate) abort: AbortToken,
   pub(crate) lock_timeout_ms: u64,
+  pub(crate) isolation: IsolationLevel,
   pub(crate) txn_start_ts: u64,
   pub(crate) overlay_empty: bool,
 }
@@ -88,6 +89,7 @@ impl HostReq {
       budget: ctx.budget,
       abort: ctx.abort.clone(),
       lock_timeout_ms: ctx.lock_timeout_ms,
+      isolation: IsolationLevel::ReadCommitted,
       txn_start_ts: ctx.txn_start_ts,
       overlay_empty: ctx.overlay_empty,
     })
@@ -129,14 +131,14 @@ pub(crate) struct EmbedRoutineHost {
   pub(crate) budget: TimeoutBudget,
   pub(crate) abort: AbortToken,
   pub(crate) lock_timeout_ms: u64,
+  pub(crate) isolation: IsolationLevel,
   /// Statement timestamp at host construction, forwarded to every bridge.
   pub(crate) txn_start_ts: u64,
   pub(crate) overlay_empty: bool,
   pub(crate) notice_li: Vec<(NoticeLevel, String)>,
   pub(crate) savepoint_li: Vec<SpMark>,
   pub(crate) next_sp_id: u32,
-  pub(crate) txn_commit: bool,
-  pub(crate) txn_rollback: bool,
+  pub(crate) txn_ended: bool,
   /// Whether any utility DDL executed through this host invalidated cached snapshots.
   pub(crate) ddl_changed: bool,
   /// Transition tables mounted by the active trigger invocation.
@@ -191,13 +193,13 @@ impl EmbedRoutineHost {
       budget: req.budget,
       abort: req.abort,
       lock_timeout_ms: req.lock_timeout_ms,
+      isolation: req.isolation,
       txn_start_ts: req.txn_start_ts,
       overlay_empty: req.overlay_empty,
       notice_li: Vec::new(),
       savepoint_li: Vec::new(),
       next_sp_id: 0,
-      txn_commit: false,
-      txn_rollback: false,
+      txn_ended: false,
       ddl_changed: false,
       transition_map: HashMap::new(),
       transition_table_map: None,
@@ -590,7 +592,7 @@ impl EmbedRoutineHost {
     let cfg = SqlTxnCfg::new()
       .with_budget(self.budget)
       .with_lock_wait_ms(self.lock_timeout_ms)
-      .with_isolation(IsolationLevel::ReadCommitted)
+      .with_isolation(self.isolation)
       .with_rc_check_ts(self.engine.enable_rc_check_ts);
     #[cfg(feature = "mock")]
     let mut txn = match &self.engine.real_client {

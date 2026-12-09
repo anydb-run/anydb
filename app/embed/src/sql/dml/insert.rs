@@ -97,7 +97,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
       })
       .await;
     txn = bridge.txn.lock().await;
-    trigger_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+    trigger_res.map_err(tier2_diag)?;
   }
 
   let mut out = Vec::new();
@@ -196,7 +196,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
         })
         .await;
       txn = bridge.txn.lock().await;
-      let before_act = before_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+      let before_act = before_res.map_err(tier2_diag)?;
       match before_act.action {
         Action::Skip => continue,
         Action::Proceed(rewritten) => {
@@ -213,8 +213,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
     // constraint, index or handle uses the row.
     if has_generated && let Some(host) = pl_host.as_mut() {
       let mut img = to_row_image(&table, &row);
-      recompute_generated_with_host(&table, &mut img, host)
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      recompute_generated_with_host(&table, &mut img, host).map_err(tier2_diag)?;
       from_row_image(&table, &img, &mut row);
       if has_trigger || has_gin {
         row_image = Some(img);
@@ -447,7 +446,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
               })
               .await;
             txn = bridge.txn.lock().await;
-            let before_upd = before_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+            let before_upd = before_res.map_err(tier2_diag)?;
             match before_upd.action {
               Action::Skip => continue,
               Action::Proceed(rewritten) => {
@@ -609,8 +608,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
       }
       if has_generated && let Some(host) = pl_host.as_mut() {
         let mut img = to_row_image(&table, &row);
-        recompute_generated_with_host(&table, &mut img, host)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        recompute_generated_with_host(&table, &mut img, host).map_err(tier2_diag)?;
         from_row_image(&table, &img, &mut row);
         if has_trigger || has_gin {
           row_image = Some(img);
@@ -757,7 +755,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
           abort: bridge.abort,
         })
         .await
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+        .map_err(tier2_diag)?;
       Ok::<(), Box<PgDiag>>(())
     }
     .await;

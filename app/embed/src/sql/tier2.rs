@@ -393,72 +393,58 @@ impl EmbedSqlSession {
           }
           self.sequence.borrow_mut().reset_eval_cursor();
         }
-        Err(err) => return Err(Box::new(err.to_diag())),
+        Err(err) => {
+          if host.ddl_changed {
+            self
+              .engine
+              .bump_catalog_epoch(self.auth.tenant_id, self.auth.db_id, None);
+            self.cached_catalog = None;
+          }
+          if host.txn_ended || !explicit {
+            self.cleanup_aborted_routine_txn(budget).await;
+          }
+          return Err(Box::new(err.to_diag()));
+        }
       }
     };
     drop(eval_guard);
-    if host.ddl_changed {
-      self
-        .engine
-        .bump_catalog_epoch(self.auth.tenant_id, self.auth.db_id, None);
-      self.cached_catalog = None;
-    }
-    let host_commit = host.txn_commit;
-    let host_rollback = host.txn_rollback;
-    let res = Ok(scalar);
-    if host_rollback {
-      if let Some(rc) = self.txn.take() {
-        let _ = rc.lock().await.rollback().await;
+    let host_ended = host.txn_ended;
+    if let Err(err) = self
+      .finish_host_effects(&host, budget, abort, explicit && !host_ended)
+      .await
+    {
+      if host_ended || !explicit {
+        self.cleanup_aborted_routine_txn(budget).await;
       }
+      return Err(err);
+    }
+    if host_ended || !explicit {
+      if let Some(rc) = self.txn.take()
+        && let Err(err) = self.commit_txn(rc, budget).await
+      {
+        self.cleanup_aborted_routine_txn(budget).await;
+        return Err(err);
+      }
+      // Transaction-level locks are released only once the commit is durable.
       self.release_xact_advisory().await;
-      self.gin_discard();
-      self.clear_pending_routine();
-      self.notify_buf.rollback();
+      self.finish_plugin_txn(true, budget).await;
+      if !self.notify_buf.is_empty() {
+        let committed = self.notify_buf.commit();
+        self.engine.tier2.deliver_from(
+          u32::try_from(self.backend_pid()).unwrap_or(0),
+          self.auth.tenant_id,
+          self.auth.db_id,
+          &committed,
+        );
+      }
       self.restore_local_guc();
-      self.finish_plugin_txn(false, budget).await;
       self.txn_read_only = false;
       self.explicit_txn = false;
       self.cursor.clear();
       self.txn_start = None;
       self.txn_state = TransactionStatus::Idle;
-    } else if host_commit || !explicit {
-      if let Some(rc) = self.txn.take()
-        && let Err(err) = self.commit_txn(rc, budget).await
-      {
-        self.release_xact_advisory().await;
-        self.gin_discard();
-        self.clear_pending_routine();
-        self.notify_buf.rollback();
-        self.restore_local_guc();
-        self.finish_plugin_txn(false, budget).await;
-        self.txn_read_only = false;
-        self.explicit_txn = false;
-        self.cursor.clear();
-        self.txn_start = None;
-        self.txn_state = TransactionStatus::Idle;
-        return Err(err);
-      }
-      // Transaction-level locks are released only once the commit is durable.
-      self.release_xact_advisory().await;
-      if host_commit || !explicit {
-        if host_commit {
-          let committed = self.notify_buf.commit();
-          self.engine.tier2.deliver_from(
-            u32::try_from(self.backend_pid()).unwrap_or(0),
-            self.auth.tenant_id,
-            self.auth.db_id,
-            &committed,
-          );
-        }
-        self.restore_local_guc();
-        self.txn_read_only = false;
-        self.explicit_txn = false;
-        self.cursor.clear();
-        self.txn_start = None;
-        self.txn_state = TransactionStatus::Idle;
-      }
     }
-    res
+    Ok(scalar)
   }
 
   /// Evaluates the argument expressions of one `CALL` / `SELECT fn(...)`.
@@ -593,9 +579,52 @@ impl EmbedSqlSession {
       budget,
       abort: abort.clone(),
       lock_timeout_ms: self.effective_timeout().lock_ms,
+      isolation: self.default_isolation_level(),
       txn_start_ts: 0,
       overlay_empty: false,
     }))
+  }
+
+  /// Applies catalog invalidation, notifications, sleep and GUC writes from `host`.
+  pub(super) async fn finish_host_effects(
+    &mut self,
+    host: &EmbedRoutineHost,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+    allow_local_guc: bool,
+  ) -> PgResult<()> {
+    if host.ddl_changed {
+      self
+        .engine
+        .bump_catalog_epoch(self.auth.tenant_id, self.auth.db_id, None);
+      self.cached_catalog = None;
+    }
+    let effect = take(&mut *host.effect.borrow_mut());
+    self.stage_eval_notify(&effect)?;
+    plan_run::delay_abortable(effect.sleep_sec, abort).await?;
+    let mut guc_write_li = take(&mut *host.guc_update_li.borrow_mut());
+    if !allow_local_guc {
+      guc_write_li.retain(|write| !write.is_local);
+    }
+    self.apply_guc_write_li(guc_write_li, budget).await
+  }
+
+  /// Rolls back an active routine/autocommit transaction and resets session state.
+  pub(super) async fn cleanup_aborted_routine_txn(&mut self, budget: TimeoutBudget) {
+    if let Some(rc) = self.txn.take() {
+      let _ = rc.lock().await.rollback().await;
+    }
+    self.release_xact_advisory().await;
+    self.gin_discard();
+    self.clear_pending_routine();
+    self.notify_buf.rollback();
+    self.restore_local_guc();
+    self.finish_plugin_txn(false, budget).await;
+    self.txn_read_only = false;
+    self.explicit_txn = false;
+    self.cursor.clear();
+    self.txn_start = None;
+    self.txn_state = TransactionStatus::Idle;
   }
 
   /// Fires statement triggers of `event` and `timing` against a live session transaction.
@@ -643,26 +672,54 @@ impl EmbedSqlSession {
         abort,
       })
       .await;
-    if host.ddl_changed {
-      self
-        .engine
-        .bump_catalog_epoch(self.auth.tenant_id, self.auth.db_id, None);
-      self.cached_catalog = None;
+    let cnt = match res {
+      Ok(cnt) => cnt,
+      Err(err) => {
+        if host.ddl_changed {
+          self
+            .engine
+            .bump_catalog_epoch(self.auth.tenant_id, self.auth.db_id, None);
+          self.cached_catalog = None;
+        }
+        if !explicit {
+          self.cleanup_aborted_routine_txn(budget).await;
+        }
+        return Err(err.to_string());
+      }
+    };
+    if let Err(err) = self
+      .finish_host_effects(&host, budget, abort, explicit)
+      .await
+    {
+      if !explicit {
+        self.cleanup_aborted_routine_txn(budget).await;
+      }
+      return Err(err.message.to_string());
     }
     if !explicit && let Some(rc) = self.txn.take() {
-      if res.is_ok() {
-        self
-          .commit_txn(rc, budget)
-          .await
-          .map_err(|err| err.message)?;
-      } else {
-        let _ = rc.lock().await.rollback().await;
-        self.gin_discard();
+      if let Err(err) = self.commit_txn(rc, budget).await {
+        self.cleanup_aborted_routine_txn(budget).await;
+        return Err(err.message.to_string());
       }
+      self.release_xact_advisory().await;
+      self.finish_plugin_txn(true, budget).await;
+      if !self.notify_buf.is_empty() {
+        let committed = self.notify_buf.commit();
+        self.engine.tier2.deliver_from(
+          u32::try_from(self.backend_pid()).unwrap_or(0),
+          self.auth.tenant_id,
+          self.auth.db_id,
+          &committed,
+        );
+      }
+      self.restore_local_guc();
+      self.txn_read_only = false;
+      self.explicit_txn = false;
+      self.cursor.clear();
       self.txn_start = None;
       self.txn_state = TransactionStatus::Idle;
     }
-    res
+    Ok(cnt)
   }
 
   /// Resolves the effective identity and bypass flag of a `SECURITY DEFINER`

@@ -70,8 +70,8 @@ use crate::{
   engine::{DEFAULT_SCHEMA_ID, EngineCtx, auto_id_key_for_column},
   pl_host::EmbedRoutineHost,
   tier2::{
-    AfterRowReq, BeforeRowReq, HioSpill, StmtTriggerReq, Tier2State, datum_to_part_value,
-    recompute_generated_with_host,
+    AfterRowReq, BeforeRowReq, HioSpill, StmtTriggerReq, Tier2Error, Tier2State,
+    datum_to_part_value, recompute_generated_with_host,
   },
 };
 
@@ -443,6 +443,16 @@ pub(super) async fn slot_with_outer_row(
   let mut out = base.clone();
   out.subquery_li = subquery_value_li(ctx, expr_li, Some(outer_row)).await?;
   Ok(out)
+}
+
+/// Converts a Tier-2 host/trigger failure into its diagnostic while keeping SQLSTATE.
+pub(super) fn tier2_diag(err: Tier2Error) -> Box<PgDiag> {
+  Box::new(err.to_diag())
+}
+
+/// Converts a synchronous PL row-expression failure into its diagnostic while keeping SQLSTATE.
+pub(super) fn pl_diag_err(err: anydb_plpgsql::Error) -> Box<PgDiag> {
+  Box::new(Tier2Error::from_pl(err).to_diag())
 }
 
 /// Whether any subquery reachable from `expr_li` reads an enclosing row.

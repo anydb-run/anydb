@@ -378,7 +378,7 @@ fn predicate_holds(
 ) -> PgResult<bool> {
   let value = pl_host
     .eval_row_expr(table, pred_sql, None, Some(row_img))
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    .map_err(pl_diag_err)?;
   Ok(matches!(value, OwnedDatum::Bool(true)))
 }
 

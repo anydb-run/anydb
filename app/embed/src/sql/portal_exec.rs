@@ -11,6 +11,13 @@ struct StreamOutMeta<'a> {
 }
 
 impl EmbedSqlSession {
+  async fn abort_if_in_txn<T>(&mut self, res: PgResult<T>) -> PgResult<T> {
+    if res.is_err() && self.txn_state == TransactionStatus::InTransaction {
+      let _ = self.abort_statement().await;
+    }
+    res
+  }
+
   /// Decodes a portal's flat-buffered parameters without cloning raw byte buffers.
   fn decode_bound_param_li(
     &self,
@@ -147,7 +154,7 @@ impl EmbedSqlSession {
         } else {
           (self.finish_portal_stream(stream).await?, None)
         };
-        let built = self.build_stream_cache(
+        let cache_res = self.build_stream_cache(
           &mut pull,
           StreamOutMeta {
             name_li: col_name_li,
@@ -156,7 +163,8 @@ impl EmbedSqlSession {
             fmt_li: &result_fmt_li,
             tag,
           },
-        )?;
+        );
+        let built = self.abort_if_in_txn(cache_res).await?;
         if let Some(bound) = self.portal.get_mut(portal) {
           bound.row_off = 0;
           bound.stream = kept_stream;
@@ -170,7 +178,10 @@ impl EmbedSqlSession {
         .cache
         .is_none()
       {
-        let catalog = self.catalog_snapshot(budget).await?;
+        let catalog = {
+          let snap = self.catalog_snapshot(budget).await;
+          self.abort_if_in_txn(snap).await?
+        };
         let (
           stmt_name,
           trimmed_sql,
@@ -229,7 +240,10 @@ impl EmbedSqlSession {
           let (plan, point_fast, point_update) = match cached_plan {
             Some((hit, fast, update)) => (hit, fast, update),
             None => {
-              let entry = self.bind_cached(&catalog, &trimmed_sql)?;
+              let entry = {
+                let bound = self.bind_cached(&catalog, &trimmed_sql);
+                self.abort_if_in_txn(bound).await?
+              };
               let bound_plan = Rc::clone(&entry.plan);
               let fast = entry.point_fast.clone();
               let update = entry.point_update.clone();
@@ -247,13 +261,16 @@ impl EmbedSqlSession {
               (bound_plan, fast, update)
             }
           };
-          let param_li = self.decode_bound_param_li(
-            portal,
-            &catalog,
-            Some(&plan),
-            &param_oid_li,
-            &param_fmt_li,
-          )?;
+          let param_li = {
+            let decoded = self.decode_bound_param_li(
+              portal,
+              &catalog,
+              Some(&plan),
+              &param_oid_li,
+              &param_fmt_li,
+            );
+            self.abort_if_in_txn(decoded).await?
+          };
 
           if self.is_streamable_select(&plan, point_fast.as_deref(), max_row) {
             let stream_res = async {
@@ -378,7 +395,7 @@ impl EmbedSqlSession {
             } else {
               (self.finish_portal_stream(stream).await?, None)
             };
-            let built = self.build_stream_cache(
+            let cache_res = self.build_stream_cache(
               &mut pull,
               StreamOutMeta {
                 name_li: out_name_li,
@@ -387,7 +404,8 @@ impl EmbedSqlSession {
                 fmt_li: &result_fmt_li,
                 tag,
               },
-            )?;
+            );
+            let built = self.abort_if_in_txn(cache_res).await?;
             if let Some(bound) = self.portal.get_mut(portal) {
               bound.row_off = 0;
               bound.stream = kept_stream;
@@ -504,13 +522,16 @@ impl EmbedSqlSession {
                 .ok()
                 .map(|entry| Rc::clone(&entry.plan))
             });
-          let param_li = self.decode_bound_param_li(
-            portal,
-            &catalog,
-            bound_entry.as_deref(),
-            &param_oid_li,
-            &param_fmt_li,
-          )?;
+          let param_li = {
+            let decoded = self.decode_bound_param_li(
+              portal,
+              &catalog,
+              bound_entry.as_deref(),
+              &param_oid_li,
+              &param_fmt_li,
+            );
+            self.abort_if_in_txn(decoded).await?
+          };
           let result = match self.cancel_token() {
             Some(token) => {
               match select(

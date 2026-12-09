@@ -1,5 +1,6 @@
 //! Literal argument parsing and folding for direct SQL routine invocations.
 
+use anydb_expr::{ExprNode, FuncId};
 use anydb_plpgsql::{
   Error as PlError, FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece,
   parse_do,
@@ -301,6 +302,13 @@ impl EmbedSqlSession {
           )
         })
         || !plan.node_li.iter().all(is_pure_sql_udf_node)
+        || plan.expr_node_li.iter().any(|node| {
+          matches!(
+            node,
+            ExprNode::FuncCall { id, .. }
+              if matches!(id, FuncId::Notify | FuncId::Sleep) || id.is_sys_func()
+          )
+        })
       {
         return Ok(true);
       }
@@ -357,9 +365,9 @@ impl EmbedSqlSession {
           .await
           .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
       }
+      let eval_guard = SequenceEvalGuard::new(Rc::clone(&self.sequence));
       let mut last_datum = OwnedDatum::Null;
       let mut exec_err = None;
-      let _eval_guard = SequenceEvalGuard::new(Rc::clone(&self.sequence));
       for stmt in util::split_sql_stmt_li(&routine.exec_body) {
         let trimmed = stmt.trim();
         if trimmed.is_empty() {
@@ -387,22 +395,18 @@ impl EmbedSqlSession {
           break;
         }
       }
+      drop(eval_guard);
       if let Some(diag) = exec_err {
+        if host.ddl_changed {
+          self
+            .engine
+            .bump_catalog_epoch(self.auth.tenant_id, self.auth.db_id, None);
+          self.cached_catalog = None;
+        }
         if explicit {
           let _ = host.rollback_live_sp().await;
-        } else if let Some(rc) = self.txn.take() {
-          let _ = rc.lock().await.rollback().await;
-          self.release_xact_advisory().await;
-          self.gin_discard();
-          self.clear_pending_routine();
-          self.notify_buf.rollback();
-          self.restore_local_guc();
-          self.finish_plugin_txn(false, budget).await;
-          self.txn_read_only = false;
-          self.explicit_txn = false;
-          self.cursor.clear();
-          self.txn_start = None;
-          self.txn_state = TransactionStatus::Idle;
+        } else {
+          self.cleanup_aborted_routine_txn(budget).await;
         }
         return Err(diag);
       }
@@ -410,30 +414,35 @@ impl EmbedSqlSession {
         host
           .release_live_sp()
           .await
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+          .map_err(|err| Box::new(Tier2Error::from_pl(err).to_diag()))?;
       }
-      if host.ddl_changed {
-        self
-          .engine
-          .bump_catalog_epoch(self.auth.tenant_id, self.auth.db_id, None);
-        self.cached_catalog = None;
+      if let Err(err) = self
+        .finish_host_effects(&host, budget, abort, explicit)
+        .await
+      {
+        if explicit {
+          let _ = host.rollback_live_sp().await;
+        } else {
+          self.cleanup_aborted_routine_txn(budget).await;
+        }
+        return Err(err);
       }
       if !explicit && let Some(rc) = self.txn.take() {
         if let Err(err) = self.commit_txn(rc, budget).await {
-          self.release_xact_advisory().await;
-          self.gin_discard();
-          self.clear_pending_routine();
-          self.notify_buf.rollback();
-          self.restore_local_guc();
-          self.finish_plugin_txn(false, budget).await;
-          self.txn_read_only = false;
-          self.explicit_txn = false;
-          self.cursor.clear();
-          self.txn_start = None;
-          self.txn_state = TransactionStatus::Idle;
+          self.cleanup_aborted_routine_txn(budget).await;
           return Err(err);
         }
         self.release_xact_advisory().await;
+        self.finish_plugin_txn(true, budget).await;
+        if !self.notify_buf.is_empty() {
+          let committed = self.notify_buf.commit();
+          self.engine.tier2.deliver_from(
+            u32::try_from(self.backend_pid()).unwrap_or(0),
+            self.auth.tenant_id,
+            self.auth.db_id,
+            &committed,
+          );
+        }
         self.restore_local_guc();
         self.txn_read_only = false;
         self.explicit_txn = false;
@@ -511,6 +520,9 @@ impl EmbedSqlSession {
       }
       Err(diag) => {
         if !explicit {
+          // Restore Idle before aborting so an autocommit DO failure rolls
+          // back instead of trapping the session in FailedTransaction.
+          self.txn_state = TransactionStatus::Idle;
           let _ = pinned(|| self.abort_statement()).await;
         }
         Err(diag)

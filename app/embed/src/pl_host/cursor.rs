@@ -3,12 +3,12 @@
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::OwnedDatum;
-use anydb_exec::DataRow;
+use anydb_exec::{DataRow, Error as ExecError};
 use anydb_sql_vm::{Diagnostic, Error, Result as VmResult, RoutineCursorSpi};
 use hipstr::LocalHipStr;
 
 use super::SqlOutcome;
-use crate::sql::exec_bridge::{PortalStream, pull_portal_fut};
+use crate::sql::exec_bridge::{PortalStream, exec_diag, pull_portal_fut};
 
 /// Forward-only cursor returned by [`super::EmbedRoutineHost`].
 pub(crate) enum EmbedCursor {
@@ -104,11 +104,17 @@ impl RoutineCursorSpi for EmbedCursor {
             buf.extend(chunk.into_row_li());
           }
           Ok(None) => *done = true,
+          Err(ExecError::SequenceRefill) => {
+            return Err(Error::Raised(Box::new(Diagnostic::new(
+              "25P04",
+              LocalHipStr::from("sequence refill required"),
+            ))));
+          }
           Err(err) => {
-            let diag = err.to_diag();
+            let diag = exec_diag(err);
             return Err(Error::Raised(Box::new(Diagnostic::new(
               diag.sqlstate,
-              diag.message,
+              LocalHipStr::from(diag.message),
             ))));
           }
         }

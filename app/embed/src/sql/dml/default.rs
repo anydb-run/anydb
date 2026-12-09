@@ -45,8 +45,7 @@ pub(super) fn recompute_generated_row_li(
   host: &mut EmbedRoutineHost,
 ) -> PgResult<()> {
   let mut img = to_row_image(table, row);
-  recompute_generated_with_host(table, &mut img, host)
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+  recompute_generated_with_host(table, &mut img, host).map_err(tier2_diag)?;
   from_row_image(table, &img, row);
   if keep_img {
     *img_out = Some(img);
@@ -85,7 +84,7 @@ pub(super) async fn apply_default_li(
     prefetch_default_nextval_li(bridge, expr.as_str()).await?;
     let raw = host
       .eval_row_expr(table, expr.as_str(), None, None)
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      .map_err(pl_diag_err)?;
     *value = coerce_for_column(meta, raw)?;
   }
   Ok(())

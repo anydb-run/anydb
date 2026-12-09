@@ -77,7 +77,7 @@ pub(super) async fn validate_row_constraint(req: ValidateReq<'_>) -> PgResult<()
           };
           let ok = host
             .eval_row_expr(table, expr_sql, None, Some(check_img))
-            .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
+            .map_err(pl_diag_err)?;
           if matches!(ok, OwnedDatum::Bool(false)) {
             return Err(Box::new(
               PgDiag::new(
