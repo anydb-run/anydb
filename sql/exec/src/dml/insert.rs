@@ -330,9 +330,17 @@ impl InsertExec {
       }
       self.written.insert(store.row_key(&handle));
       // Secondary indexes are maintained only after the storage write
-      // succeeds, so a rejected insert never pollutes index state.
+      // succeeds, so a rejected insert never pollutes index state. A routed
+      // child observes its physical full-projection order.
+      let index_row;
+      let hook_row: &[OwnedDatum] = if routed.is_some() {
+        index_row = project_into(&store.full_projection(), target_proj, &full_row, store);
+        &index_row
+      } else {
+        &full_row
+      };
       host
-        .maintain_custom_index(DmlEvent::Insert, &handle, store, None, &full_row)
+        .maintain_custom_index(DmlEvent::Insert, &handle, store, None, hook_row)
         .await?;
       host
         .capture_transition_row(DmlEvent::Insert, None, &full_row)

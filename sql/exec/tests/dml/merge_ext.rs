@@ -400,6 +400,202 @@ fn merge_update_routes_a_partitioned_target_to_its_child() -> TestResult {
   Ok(())
 }
 
+/// Row images recorded by one `MERGE ... INSERT` hook.
+type MergeHookLog = Rc<RefCell<Vec<DataRow>>>;
+
+/// Host that routes an insert into a child whose physical column order differs
+/// from the parent projection and records every row handed to an insert hook.
+struct ReorderedMergeHost<'a> {
+  inner: DmlHost<'a>,
+  target: TableMeta,
+  validate_fk_li: MergeHookLog,
+  capture_li: MergeHookLog,
+  after_li: MergeHookLog,
+  index_li: MergeHookLog,
+}
+
+impl DmlHostSpi for ReorderedMergeHost<'_> {
+  fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
+    self.inner.validate_row(projection, row)
+  }
+
+  fn resolve_handle(
+    &self,
+    projection: &[ColId],
+    row: &[OwnedDatum],
+    pk_col_li: &[ColId],
+  ) -> ExecResult<Handle> {
+    self.inner.resolve_handle(projection, row, pk_col_li)
+  }
+
+  fn target_meta(&self) -> Option<&TableMeta> {
+    self.inner.target_meta()
+  }
+
+  fn route_partition(
+    &self,
+    _event: DmlEvent,
+    _row: &[OwnedDatum],
+  ) -> ExecResult<Option<PartitionTarget>> {
+    let store = TableStore::new(self.target.clone(), ColId::new(11))?;
+    Ok(Some(PartitionTarget {
+      store,
+      projection: vec![ColId::new(11), ColId::new(12), ColId::new(13)],
+      fence: SchemaFence::from_meta(&self.target),
+    }))
+  }
+
+  fn validate_fk(
+    &mut self,
+    _event: DmlEvent,
+    _old_row: Option<&[OwnedDatum]>,
+    new_row: &[OwnedDatum],
+  ) -> impl Future<Output = ExecResult<()>> {
+    self.validate_fk_li.borrow_mut().push(new_row.to_vec());
+    async { Ok(()) }
+  }
+
+  fn capture_transition_row(
+    &mut self,
+    _event: DmlEvent,
+    _old_row: Option<&[OwnedDatum]>,
+    new_row: &[OwnedDatum],
+  ) -> impl Future<Output = ExecResult<()>> {
+    self.capture_li.borrow_mut().push(new_row.to_vec());
+    async { Ok(()) }
+  }
+
+  fn after_row(
+    &mut self,
+    _event: DmlEvent,
+    _old_row: Option<&[OwnedDatum]>,
+    new_row: &[OwnedDatum],
+  ) -> impl Future<Output = ExecResult<()>> {
+    self.after_li.borrow_mut().push(new_row.to_vec());
+    async { Ok(()) }
+  }
+
+  fn maintain_custom_index(
+    &mut self,
+    _event: DmlEvent,
+    _handle: &Handle,
+    _store: &TableStore,
+    _old_row: Option<&[OwnedDatum]>,
+    new_row: &[OwnedDatum],
+  ) -> impl Future<Output = ExecResult<()>> {
+    self.index_li.borrow_mut().push(new_row.to_vec());
+    async { Ok(()) }
+  }
+}
+
+#[test]
+fn merge_insert_remaps_a_reordered_child_pk_and_hook_rows() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
+    // Physical child order `seq, id, name` differs from the parent
+    // projection `id, name, seq`.
+    let mut child_meta = table_meta();
+    child_meta.phys_table_id = 2048;
+    child_meta.column_li = vec![
+      ColumnMeta::new(ColId::new(13), "seq", SqlType::Int8),
+      ColumnMeta::new(ColId::new(11), "id", SqlType::Int8),
+      ColumnMeta::new(ColId::new(12), "name", SqlType::Text),
+    ];
+    let child_store = TableStore::new(child_meta.clone(), ColId::new(11))?;
+    let target = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
+      Vec::new(),
+    )));
+    let source = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
+      vec![vec![int(7), text("a"), int(42)]],
+    )));
+    let when = vec![MergeWhen {
+      matched: MergeMatch::NotMatchedByTarget,
+      condition: None,
+      using_filter: None,
+      check: None,
+      delete_where: None,
+      action: MergeActionSpec::Insert {
+        col_li: vec![0, 1, 2],
+        value_li: vec![
+          ScalarExpr::Col(3),
+          ScalarExpr::Col(4),
+          ScalarExpr::Col(5),
+        ],
+      },
+    }];
+    let cfg = MergeCfg {
+      target_projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
+      // The declared key is the third projected column, so a positional
+      // parent-to-child remap must not select the child's third column.
+      pk_col_li: vec![ColId::new(3)],
+      out_ty: Vec::new(),
+      where_pred: None,
+    };
+    let mut exec = MergeExec::new(
+      TableStore::new(table_meta(), ColId::new(1))?,
+      Rc::clone(&txn),
+      target,
+      source,
+      Predicate::Eq(ScalarExpr::Col(0), ScalarExpr::Col(3)),
+      cfg,
+    )
+    .with_when_li(when);
+    let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
+    let validate_fk_li = Rc::new(RefCell::new(Vec::new()));
+    let capture_li = Rc::new(RefCell::new(Vec::new()));
+    let after_li = Rc::new(RefCell::new(Vec::new()));
+    let index_li = Rc::new(RefCell::new(Vec::new()));
+    let mut host = ReorderedMergeHost {
+      inner: DmlHost::new(&parent_store),
+      target: child_meta,
+      validate_fk_li: Rc::clone(&validate_fk_li),
+      capture_li: Rc::clone(&capture_li),
+      after_li: Rc::clone(&after_li),
+      index_li: Rc::clone(&index_li),
+    };
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    exec.next_chunk_with_host(&mut ctx, &mut host).await?;
+    let parent_order_li = vec![vec![int(7), text("a"), int(42)]];
+    let child_order_li = vec![vec![int(42), int(7), text("a")]];
+    assert_eq!(
+      validate_fk_li.borrow().as_slice(),
+      parent_order_li.as_slice(),
+      "foreign-key validation must see the parent column order"
+    );
+    assert_eq!(
+      capture_li.borrow().as_slice(),
+      parent_order_li.as_slice(),
+      "transition capture must see the parent column order"
+    );
+    assert_eq!(
+      after_li.borrow().as_slice(),
+      parent_order_li.as_slice(),
+      "the after trigger must see the parent column order"
+    );
+    assert_eq!(
+      index_li.borrow().as_slice(),
+      child_order_li.as_slice(),
+      "index maintenance must see the child full-projection order"
+    );
+    let mut guard = txn.lock().await;
+    let row = child_store
+      .get_projected_row(
+        &mut guard,
+        &Handle::Int(42),
+        &[ColId::new(11), ColId::new(12), ColId::new(13)],
+      )
+      .await?
+      .ok_or("the child must own the merged row under the seq handle")?;
+    assert_eq!(row, vec![int(7), text("a"), int(42)]);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
 #[test]
 fn merge_delete_routes_a_partitioned_target_to_its_child() -> TestResult {
   let rt = MockRuntime::new()?;

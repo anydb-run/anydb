@@ -640,19 +640,25 @@ impl MergeExec {
           .map_or(default_store, |target| &target.store);
         let dest_full = store.full_projection();
         let source_proj = self.cfg.target_projection.as_slice();
-        let (store_proj_owned, store_row): (Vec<ColId>, DataRow) = match route.as_ref() {
+        // `route_proj` maps each parent slot to its child column identifier,
+        // while `store_row` follows the child's physical projection order.
+        let (route_proj, store_row): (&[ColId], DataRow) = match route.as_ref() {
           Some(target) => (
-            dest_full.clone(),
+            target.projection.as_slice(),
             project_into(&dest_full, &target.projection, &new_row, store),
           ),
-          None => (self.cfg.target_projection.clone(), new_row.clone()),
+          None => (source_proj, new_row.clone()),
         };
-        let store_proj = store_proj_owned.as_slice();
+        let store_proj = if route.is_some() {
+          dest_full.as_slice()
+        } else {
+          source_proj
+        };
         // Constraints live on the parent `TableMeta`, so validation always
         // sees the parent column identifiers and row order.
         host.validate_row(&self.cfg.target_projection, &new_row)?;
-        host.validate_fk(DmlEvent::Insert, None, &store_row).await?;
-        let store_pk = remap_pk_col_li(source_proj, store_proj, &self.cfg.pk_col_li);
+        host.validate_fk(DmlEvent::Insert, None, &new_row).await?;
+        let store_pk = remap_pk_col_li(source_proj, route_proj, &self.cfg.pk_col_li);
         let handle = if store_pk.is_empty() {
           host.resolve_handle(store_proj, &store_row, &store_pk)?
         } else {
@@ -713,9 +719,9 @@ impl MergeExec {
           .maintain_custom_index(DmlEvent::Insert, &handle, store, None, &store_row)
           .await?;
         host
-          .capture_transition_row(DmlEvent::Insert, None, &store_row)
+          .capture_transition_row(DmlEvent::Insert, None, &new_row)
           .await?;
-        host.after_row(DmlEvent::Insert, None, &store_row).await?;
+        host.after_row(DmlEvent::Insert, None, &new_row).await?;
         let old_row = vec![OwnedDatum::Null; new_row.len()];
         push_returning_row(
           out,

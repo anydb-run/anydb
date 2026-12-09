@@ -380,6 +380,46 @@ fn insert_on_conflict_probes_a_reordered_child_partition() -> TestResult {
   Ok(())
 }
 
+#[test]
+fn insert_routed_child_passes_full_projection_order_to_custom_index() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
+    let child_meta = reordered_child_meta();
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(1), text("a")]],
+    )));
+    let mut exec = InsertExec::new(
+      TableStore::new(table_meta(), ColId::new(1))?,
+      Rc::clone(&txn),
+      input,
+      insert_cfg(Vec::new()),
+    )?;
+    let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
+    let hook_li = Rc::new(RefCell::new(Vec::new()));
+    let mut host = ReorderedRouteHost {
+      inner: DmlHost::new(&parent_store),
+      target: child_meta,
+      projection: vec![ColId::new(11), ColId::new(12), ColId::new(13)],
+      hook_li: Rc::clone(&hook_li),
+    };
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    exec.next_chunk_with_host(&mut ctx, &mut host).await?;
+    let hook_li = hook_li.borrow();
+    let (old_row, new_row) = hook_li.first().ok_or("missing index maintenance")?;
+    assert!(old_row.is_none(), "a plain insert has no old row");
+    assert_eq!(
+      new_row.as_slice(),
+      [text("a"), int(1), OwnedDatum::Null],
+      "index maintenance must see the child full-projection order"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
 /// Host that records the projection passed to `validate_row` and routes into
 /// a child whose column identifiers differ from the parent.
 struct ValidateRecordHost<'a> {
