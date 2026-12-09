@@ -16,9 +16,9 @@ use std::{
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
 use anydb_plan::{
-  AggFunc, AggregateNode, FrameBoundKind, HierarchyPlan, JoinNode, PlanId, PlanIr, PlanNode,
-  PlanRef, SequencePlan, Slot, SortKey, SubqueryKind, SubqueryRef, WindowFrame, WindowFunc,
-  WindowItem, WindowNode, opt::DagRuntimeStat,
+  AggFunc, AggregateNode, ConflictAction, FrameBoundKind, HierarchyPlan, JoinNode, MergeActionPlan,
+  PlanId, PlanIr, PlanNode, PlanRef, SequencePlan, Slot, SortKey, SubqueryKind, SubqueryRef,
+  WindowFrame, WindowFunc, WindowItem, WindowNode, opt::DagRuntimeStat,
 };
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{JoinKind as AstJoinKind, NullOrder, SetOpKind};

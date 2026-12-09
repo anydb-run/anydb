@@ -78,6 +78,8 @@ pub enum PhysExec {
   Delete(Box<DeleteExec>),
   /// `MERGE`.
   Merge(Box<MergeExec>),
+  /// `COPY TO` text payload.
+  CopyTo(Box<CopyToExec>),
   /// `ANALYZE`.
   Analyze(Box<AnalyzeExec>),
   /// `START WITH ... CONNECT BY` traversal.
@@ -169,6 +171,7 @@ impl PhysExec {
       Self::Update(exec) => exec.next_chunk(ctx).await,
       Self::Delete(exec) => exec.next_chunk(ctx).await,
       Self::Merge(exec) => exec.next_chunk(ctx).await,
+      Self::CopyTo(exec) => exec.next_chunk(ctx).await,
       Self::Analyze(exec) => exec.next_chunk(ctx).await,
       Self::Hierarchy(exec) => exec.next_chunk(ctx).await,
       Self::Sequence(exec) => exec.next_chunk(ctx).await,

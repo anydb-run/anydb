@@ -14,19 +14,19 @@ use anydb_base::{
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, GeneratedKind, IndexMeta,
-  ReplicaIdentity, TableMeta,
+  ReplicaIdentity, SchemaFence, TableMeta,
 };
 use anydb_exec::{
   AnalyzeExec, AutoIdCache, BeforeOutcome, ConflictActionSpec, ConflictSpec, CopyCfg, CopyFormat,
-  CopyFromExec, DataRow, DeleteCfg, DeleteExec, DmlEvent, DmlHost, DmlHostSpi, ExecContext,
-  InsertCfg, InsertExec, MergeActionSpec, MergeCfg, MergeExec, MergeWhen, NoSysViewProvider,
-  PhysExec, Predicate, Result as ExecResult, ReturningSpec, ScalarExpr, UpdateCfg, UpdateExec,
-  ValuesExec, copy_to_text, decode_analyze_resp, deferred_auto_id, encode_pk_handle_for_col_li,
-  parse_copy, pk_handle_of_value, stats_key,
+  CopyFromExec, CopyToExec, DataRow, DeleteCfg, DeleteExec, DmlEvent, DmlHost, DmlHostSpi,
+  ExecContext, InsertCfg, InsertExec, MergeActionSpec, MergeCfg, MergeExec, MergeWhen,
+  NoSysViewProvider, PartitionTarget, PhysExec, Predicate, Result as ExecResult, ReturningSpec,
+  ScalarExpr, UpdateCfg, UpdateExec, ValuesExec, copy_to_text, decode_analyze_resp,
+  deferred_auto_id, encode_pk_handle_for_col_li, parse_copy, pk_handle_of_value, stats_key,
 };
 use anydb_index::Handle;
 use anydb_kv::{KvBackend, MockCluster, MockTiKvClient, TxnCfg, TxnMode};
-use anydb_plan::opt::AnalyzePlan;
+use anydb_plan::{SystemColumn, opt::AnalyzePlan};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
@@ -108,3 +108,5 @@ include!("dml/nextval.rs");
 include!("dml/locking.rs");
 
 include!("dml/host_spi.rs");
+
+include!("dml/host_ext.rs");

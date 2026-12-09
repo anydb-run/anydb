@@ -157,6 +157,7 @@ impl CopyFromExec {
             own_handle: None,
             row: (&full_row, &projection),
             locked: false,
+            prefetch: None,
           },
           ctx,
         )
@@ -219,6 +220,71 @@ impl CopyFromExec {
       full_row,
       &self.cfg.pk_col_li,
     )
+  }
+}
+
+/// `COPY TO` operator: formats the child pipeline as one text payload.
+///
+/// The whole stream is drained before the single payload row is emitted, so a
+/// consumer sees the exact `COPY` text a front end writes to the wire.
+pub struct CopyToExec {
+  input: Box<PhysExec>,
+  format: CopyFormat,
+  delimiter: u8,
+  out_ty: Vec<SqlType>,
+  done: bool,
+}
+
+impl CopyToExec {
+  /// Creates a `COPY TO` operator over one child pipeline.
+  pub fn new(input: Box<PhysExec>, format: CopyFormat) -> Self {
+    Self {
+      input,
+      format,
+      delimiter: format.delimiter(),
+      out_ty: vec![SqlType::Text],
+      done: false,
+    }
+  }
+
+  /// Overrides the field delimiter.
+  pub const fn with_delimiter(mut self, delimiter: u8) -> Self {
+    self.delimiter = delimiter;
+    self
+  }
+}
+
+impl CopyToExec {
+  /// Pulls the whole child pipeline and returns the formatted payload.
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Option<DataChunk>> {
+    if self.done {
+      return Ok(None);
+    }
+    self.done = true;
+    if self.format == CopyFormat::Binary {
+      return Err(Error::Invalid("COPY TO BINARY is not supported"));
+    }
+    let mut row_li = Vec::new();
+    while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
+      row_li.extend(chunk.into_row_li());
+    }
+    let payload = copy_to_text(&row_li, char::from(self.delimiter));
+    Ok(Some(DataChunk::from_row_li(
+      self.out_ty.clone(),
+      vec![vec![OwnedDatum::Text(payload.into())]],
+    )?))
+  }
+}
+
+impl ExecutorMeta for CopyToExec {
+  fn name(&self) -> &'static str {
+    "CopyTo"
+  }
+  fn out_ty(&self) -> &[SqlType] {
+    &self.out_ty
   }
 }
 

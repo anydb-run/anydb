@@ -27,6 +27,7 @@ fn on_conflict_do_update_returning_old_and_new() -> TestResult {
         ScalarExpr::Col(4),
       ],
       old_new: true,
+      sys_col_li: Vec::new(),
     };
     let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(
@@ -258,6 +259,7 @@ fn update_streams_returning_with_old_and_new() -> TestResult {
           ScalarExpr::Col(4),
         ],
         old_new: true,
+        sys_col_li: Vec::new(),
       });
     let mut exec = PhysExec::Update(Box::new(exec));
     let row_li = collect(&mut exec).await?;
@@ -424,6 +426,7 @@ fn delete_streams_returning_and_rejects_read_only_tier() -> TestResult {
         ScalarExpr::Col(4),
       ],
       old_new: true,
+      sys_col_li: Vec::new(),
     });
     let mut exec = PhysExec::Delete(Box::new(exec));
     let row_li = collect(&mut exec).await?;
@@ -543,6 +546,7 @@ fn merge_updates_inserts_and_reports_cardinality() -> TestResult {
           ScalarExpr::Col(3),
         ],
         old_new: true,
+        sys_col_li: Vec::new(),
       });
     let mut exec = PhysExec::Merge(Box::new(exec));
     let row_li = collect(&mut exec).await?;
@@ -634,6 +638,7 @@ fn merge_matched_delete_returns_the_old_row() -> TestResult {
             ScalarExpr::Col(3),
           ],
           old_new: true,
+          sys_col_li: Vec::new(),
         }),
     ));
     let row_li = collect(&mut exec).await?;

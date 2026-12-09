@@ -362,14 +362,174 @@ fn visit_plan_node(
       stack.push(*left);
       stack.push(*right);
     }
-    PlanNode::SingleRow
-    | PlanNode::Insert(_)
-    | PlanNode::Update(_)
-    | PlanNode::Delete(_)
-    | PlanNode::Merge(_)
-    | PlanNode::Copy(_)
-    | PlanNode::Ddl(_)
-    | PlanNode::Explain(_) => {}
+    PlanNode::Insert(insert) => {
+      if let Some(expr) = insert.check {
+        on_expr(expr);
+      }
+      if let Some(slice) = plan
+        .expr_ref_li
+        .get(insert.source_li.start as usize..insert.source_li.end as usize)
+      {
+        for &expr in slice {
+          on_expr(expr);
+        }
+      }
+      if let Some(slice) = plan
+        .expr_ref_li
+        .get(insert.returning_li.start as usize..insert.returning_li.end as usize)
+      {
+        for &expr in slice {
+          on_expr(expr);
+        }
+      }
+      if let Some(source) = insert.source_plan {
+        stack.push(source);
+      }
+      if let Some(conflict) = &insert.on_conflict {
+        if let Some(expr) = conflict.where_clause {
+          on_expr(expr);
+        }
+        if let Some(expr) = conflict.using_filter {
+          on_expr(expr);
+        }
+        if let Some(expr) = conflict.check {
+          on_expr(expr);
+        }
+        match &conflict.action {
+          ConflictAction::Update {
+            set_li,
+            where_clause,
+          } => {
+            if let Some(slice) = plan
+              .assignment_li
+              .get(set_li.start as usize..set_li.end as usize)
+            {
+              for entry in slice {
+                on_expr(entry.value);
+              }
+            }
+            if let Some(expr) = where_clause {
+              on_expr(*expr);
+            }
+          }
+          ConflictAction::Select { where_clause, .. } => {
+            if let Some(expr) = where_clause {
+              on_expr(*expr);
+            }
+          }
+          ConflictAction::Nothing => {}
+        }
+      }
+    }
+    PlanNode::Update(update) => {
+      if let Some(expr) = update.filter {
+        on_expr(expr);
+      }
+      if let Some(expr) = update.check {
+        on_expr(expr);
+      }
+      if let Some(slice) = plan
+        .assignment_li
+        .get(update.assignment_li.start as usize..update.assignment_li.end as usize)
+      {
+        for entry in slice {
+          on_expr(entry.value);
+        }
+      }
+      if let Some(slice) = plan
+        .expr_ref_li
+        .get(update.returning_li.start as usize..update.returning_li.end as usize)
+      {
+        for &expr in slice {
+          on_expr(expr);
+        }
+      }
+      if let Some(slice) = plan
+        .plan_ref_li
+        .get(update.from_plan_li.start as usize..update.from_plan_li.end as usize)
+      {
+        stack.extend_from_slice(slice);
+      }
+    }
+    PlanNode::Delete(delete) => {
+      if let Some(expr) = delete.filter {
+        on_expr(expr);
+      }
+      if let Some(slice) = plan
+        .expr_ref_li
+        .get(delete.returning_li.start as usize..delete.returning_li.end as usize)
+      {
+        for &expr in slice {
+          on_expr(expr);
+        }
+      }
+      if let Some(slice) = plan
+        .plan_ref_li
+        .get(delete.using_plan_li.start as usize..delete.using_plan_li.end as usize)
+      {
+        stack.extend_from_slice(slice);
+      }
+    }
+    PlanNode::Merge(merge) => {
+      on_expr(merge.on);
+      if let Some(expr) = merge.using_filter {
+        on_expr(expr);
+      }
+      if let Some(slice) = plan
+        .expr_ref_li
+        .get(merge.returning_li.start as usize..merge.returning_li.end as usize)
+      {
+        for &expr in slice {
+          on_expr(expr);
+        }
+      }
+      if let Some(slice) = plan
+        .merge_when_li
+        .get(merge.when_li.start as usize..merge.when_li.end as usize)
+      {
+        for when in slice {
+          if let Some(expr) = when.condition {
+            on_expr(expr);
+          }
+          if let Some(expr) = when.using_filter {
+            on_expr(expr);
+          }
+          if let Some(expr) = when.check {
+            on_expr(expr);
+          }
+          match &when.action {
+            MergeActionPlan::Update { assignment_li } => {
+              if let Some(entry_li) = plan
+                .assignment_li
+                .get(assignment_li.start as usize..assignment_li.end as usize)
+              {
+                for entry in entry_li {
+                  on_expr(entry.value);
+                }
+              }
+            }
+            MergeActionPlan::Insert { value_li, .. } => {
+              if let Some(expr_li) = plan
+                .expr_ref_li
+                .get(value_li.start as usize..value_li.end as usize)
+              {
+                for &expr in expr_li {
+                  on_expr(expr);
+                }
+              }
+            }
+            MergeActionPlan::Nothing | MergeActionPlan::Delete => {}
+          }
+        }
+      }
+      stack.push(merge.source);
+    }
+    PlanNode::Copy(copy) => {
+      if let Some(query) = copy.query {
+        stack.push(query);
+      }
+    }
+    PlanNode::SingleRow | PlanNode::Ddl(_) | PlanNode::Explain(_) => {}
   }
 }
 
