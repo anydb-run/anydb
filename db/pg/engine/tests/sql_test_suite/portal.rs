@@ -52,9 +52,9 @@ fn extended_query_parameter_binds_text_value() -> TestResult {
         .bind(BindReq {
           portal: "p",
           stmt: "s",
-          param_format_li: &format_code_li(&[]),
-          param_val_li: &borrowed_param_li(&[Some(b"1".to_vec())]),
-          result_format_li: &format_code_li(&[]),
+          param_format_li: &[],
+          param_val_li: &[Some(b"1".as_slice())],
+          result_format_li: &[],
         })
         .await,
     )?;
@@ -101,9 +101,9 @@ fn suspended_portal_never_replays_the_dml() -> TestResult {
       .bind(BindReq {
         portal: "p",
         stmt: "s",
-        param_format_li: &format_code_li(&[]),
-        param_val_li: &borrowed_param_li(&[]),
-        result_format_li: &format_code_li(&[]),
+        param_format_li: &[],
+        param_val_li: &[],
+        result_format_li: &[],
       })
       .await
       .map_err(diag)?;
@@ -158,9 +158,9 @@ fn portal_timeout_is_checked_before_binding() -> TestResult {
       .bind(BindReq {
         portal: "p",
         stmt: "s",
-        param_format_li: &format_code_li(&[]),
-        param_val_li: &borrowed_param_li(&[]),
-        result_format_li: &format_code_li(&[]),
+        param_format_li: &[],
+        param_val_li: &[],
+        result_format_li: &[],
       })
       .await
       .map_err(diag)?;

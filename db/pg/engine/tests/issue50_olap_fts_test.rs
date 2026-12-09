@@ -5,7 +5,7 @@ use std::error;
 
 use anydb_base::{Oid, TimeoutBudget};
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, QueryOutcome};
-use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, borrowed_param_li};
+use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::{MockRuntime, sync::AbortSource};
 
@@ -209,7 +209,7 @@ fn multilingual_fts_gin_pushdown_matches_seq_scan_with_params_and_self_join() ->
           portal: "p_gin",
           stmt: "s_gin",
           param_format_li: &[],
-          param_val_li: &borrowed_param_li(&[Some("全文索引".as_bytes().to_vec())]),
+          param_val_li: &[Some("全文索引".as_bytes())],
           result_format_li: &[],
         })
         .await,
@@ -238,7 +238,7 @@ fn multilingual_fts_gin_pushdown_matches_seq_scan_with_params_and_self_join() ->
           portal: "p_seq",
           stmt: "s_seq",
           param_format_li: &[],
-          param_val_li: &borrowed_param_li(&[Some("全文索引".as_bytes().to_vec())]),
+          param_val_li: &[Some("全文索引".as_bytes())],
           result_format_li: &[],
         })
         .await,
@@ -363,14 +363,14 @@ fn composite_pk_disjunctive_tuple_in_and_dml_ranges() -> TestResult {
           portal: "p_tuple_in",
           stmt: "s_tuple_in",
           param_format_li: &[],
-          param_val_li: &borrowed_param_li(&[
-            Some(b"1".to_vec()),
-            Some(b"1".to_vec()),
-            Some(b"10".to_vec()),
-            Some(b"1".to_vec()),
-            Some(b"2".to_vec()),
-            Some(b"20".to_vec()),
-          ]),
+          param_val_li: &[
+            Some(b"1".as_slice()),
+            Some(b"1".as_slice()),
+            Some(b"10".as_slice()),
+            Some(b"1".as_slice()),
+            Some(b"2".as_slice()),
+            Some(b"20".as_slice()),
+          ],
           result_format_li: &[],
         })
         .await,

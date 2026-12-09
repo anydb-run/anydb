@@ -66,8 +66,7 @@ pub use scram::{
 pub use spi::{
   AuthLookup, BindReq, CopyOutStart, CopyOutStep, ExecOutput, GucDelta, GucSetting,
   NotificationItem, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, RowBatch,
-  SqlSessionSpi, StmtDescription, borrowed_param_li, conn_limit_exceeded, format_code_li,
-  is_repl_cmd, pg_error,
+  SqlSessionSpi, StmtDescription, conn_limit_exceeded, is_repl_cmd, pg_error,
 };
 pub use sqlstate::SqlState;
 pub use startup::{

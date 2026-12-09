@@ -4,7 +4,7 @@ use std::{error, rc::Rc, thread::Builder};
 
 use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, borrowed_param_li, format_code_li};
+use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -236,13 +236,14 @@ fn client_parameter_oid_is_cast_to_plan_type() -> TestResult {
         )
         .await
         .map_err(diag)?;
+      let param = 2_i16.to_be_bytes();
       session
         .bind(BindReq {
           portal: "p",
           stmt: "s",
-          param_format_li: &format_code_li(&[1]),
-          param_val_li: &borrowed_param_li(&[Some(2_i16.to_be_bytes().to_vec())]),
-          result_format_li: &format_code_li(&[]),
+          param_format_li: &[FormatCode::Binary],
+          param_val_li: &[Some(param.as_slice())],
+          result_format_li: &[],
         })
         .await
         .map_err(diag)?;

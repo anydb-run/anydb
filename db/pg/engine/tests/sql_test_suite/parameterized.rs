@@ -107,7 +107,7 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
     )?;
     sql(
       session
-        .bind(BindReq { portal: "p_sel", stmt: "pk_sel", param_format_li: &format_code_li(&[0]), param_val_li: &borrowed_param_li(&[Some(b"user0003".to_vec())]), result_format_li: &format_code_li(&[0, 0]) })
+        .bind(BindReq { portal: "p_sel", stmt: "pk_sel", param_format_li: &[FormatCode::Text], param_val_li: &[Some(b"user0003".as_slice())], result_format_li: &[FormatCode::Text, FormatCode::Text] })
         .await,
     )?;
     let sel_out = sql(session.execute_portal("p_sel", 0, budget, &token).await)?;
@@ -125,7 +125,7 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
     )?;
     sql(
       session
-        .bind(BindReq { portal: "p_sys_sel", stmt: "pk_sys_sel", param_format_li: &format_code_li(&[0]), param_val_li: &borrowed_param_li(&[Some(b"user0003".to_vec())]), result_format_li: &format_code_li(&[0, 0, 0, 0]) })
+        .bind(BindReq { portal: "p_sys_sel", stmt: "pk_sys_sel", param_format_li: &[FormatCode::Text], param_val_li: &[Some(b"user0003".as_slice())], result_format_li: &[FormatCode::Text, FormatCode::Text, FormatCode::Text, FormatCode::Text] })
         .await,
     )?;
     let sys_out = sql(session.execute_portal("p_sys_sel", 0, budget, &token).await)?;
@@ -152,7 +152,7 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
     )?;
     sql(
       session
-        .bind(BindReq { portal: "p_upd", stmt: "pk_upd", param_format_li: &format_code_li(&[0, 0]), param_val_li: &borrowed_param_li(&[Some(b"c2".to_vec()), Some(b"user0003".to_vec())]), result_format_li: &format_code_li(&[]) })
+        .bind(BindReq { portal: "p_upd", stmt: "pk_upd", param_format_li: &[FormatCode::Text, FormatCode::Text], param_val_li: &[Some(b"c2".as_slice()), Some(b"user0003".as_slice())], result_format_li: &[] })
         .await,
     )?;
     let upd_out = sql(session.execute_portal("p_upd", 0, budget, &token).await)?;
@@ -168,7 +168,7 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
     )?;
     sql(
       session
-        .bind(BindReq { portal: "p_rng", stmt: "pk_rng", param_format_li: &format_code_li(&[0, 0]), param_val_li: &borrowed_param_li(&[Some(b"user0003".to_vec()), Some(b"2".to_vec())]), result_format_li: &format_code_li(&[0, 0]) })
+        .bind(BindReq { portal: "p_rng", stmt: "pk_rng", param_format_li: &[FormatCode::Text, FormatCode::Text], param_val_li: &[Some(b"user0003".as_slice()), Some(b"2".as_slice())], result_format_li: &[FormatCode::Text, FormatCode::Text] })
         .await,
     )?;
     let rng_out = sql(session.execute_portal("p_rng", 0, budget, &token).await)?;
@@ -189,7 +189,7 @@ fn parameterized_pk_point_get_range_limit_and_batch_values_work() -> TestResult 
     )?;
     sql(
       session
-        .bind(BindReq { portal: "p_del", stmt: "pk_del", param_format_li: &format_code_li(&[0]), param_val_li: &borrowed_param_li(&[Some(b"user0004".to_vec())]), result_format_li: &format_code_li(&[]) })
+        .bind(BindReq { portal: "p_del", stmt: "pk_del", param_format_li: &[FormatCode::Text], param_val_li: &[Some(b"user0004".as_slice())], result_format_li: &[] })
         .await,
     )?;
     let del_out = sql(session.execute_portal("p_del", 0, budget, &token).await)?;

@@ -5,89 +5,43 @@
 //! them: it gates whether an `AUTOINCREMENT` value is deferred until the
 //! conflicting row is resolved. The server therefore answers `SET`, `SHOW` and
 //! `RESET` for that name directly instead of forwarding them to the executor.
+//!
+//! The wire store is a [`SessionVarStore<PgDialect>`]: its global layer holds the
+//! PostgreSQL 19 defaults, its session layer mirrors the executor values, and
+//! `RESET` only drops the session layer so the default remains. Tracking the
+//! advertised values and the server-owned GUC in one store keeps `SHOW`,
+//! `ParameterStatus` and idle dehydration consistent.
 
 use core::str::from_utf8;
 
 use anydb_engine_spi::SessionIdentity;
 use anydb_parser::{AstArena, Expr, Literal, Node, NodeId, NodeList, Stmt, parse};
-use anydb_pg_proto::{GucDelta, GucSetting, SqlSessionSpi};
+use anydb_pg_proto::{
+  CLIENT_ENCODING, DATE_STYLE, GucDelta, GucSetting, STANDARD_CONFORMING_STRINGS, SqlSessionSpi,
+  TIME_ZONE,
+};
+use anydb_sql_dialect::{PgDialect, SessionVarStore, VarValue};
 use hipstr::LocalHipStr;
 
-/// Wire parameter names that mirror a live session GUC.
+/// Wire parameter names in PostgreSQL 19 login `ParameterStatus` order.
 ///
 /// The first element is the exact `ParameterStatus` name sent to the client;
-/// the second is the lower-case key the executor overlay uses.
+/// the second is the lower-case key the store and the executor overlay use.
+/// Only the parameters a session may change are tracked, in the same relative
+/// order as the login burst.
 pub const PARAM_STATUS_KEY_LI: [(&str, &str); 8] = [
-  ("DateStyle", "datestyle"),
-  ("IntervalStyle", "intervalstyle"),
-  ("TimeZone", "timezone"),
   ("client_encoding", "client_encoding"),
+  ("DateStyle", "datestyle"),
+  ("TimeZone", "timezone"),
   ("standard_conforming_strings", "standard_conforming_strings"),
+  ("IntervalStyle", "intervalstyle"),
   ("application_name", "application_name"),
   ("is_superuser", "is_superuser"),
   ("session_authorization", "session_authorization"),
 ];
 
-/// Reads the live value of one tracked `ParameterStatus` parameter.
-#[must_use]
-pub fn live_parameter<S: SqlSessionSpi>(session: &S, wire_name: &str) -> Option<String> {
-  let key = PARAM_STATUS_KEY_LI
-    .iter()
-    .find(|(wire, _)| wire.eq_ignore_ascii_case(wire_name))?
-    .1;
-  session
-    .get_guc(key)
-    .map(|value| value.into_owned())
-    .filter(|value| !value.is_empty())
-}
-
-/// Built-in fallback for one tracked `ParameterStatus` parameter.
-///
-/// Used when an executor does not retain a value after `RESET`.
-#[must_use]
-pub fn default_parameter(wire_name: &str) -> Option<&'static str> {
-  Some(match wire_name {
-    "DateStyle" => "ISO, MDY",
-    "IntervalStyle" => "postgres",
-    "TimeZone" => "UTC",
-    "client_encoding" => "UTF8",
-    "standard_conforming_strings" => "on",
-    "application_name" => "",
-    _ => return None,
-  })
-}
-
-/// Live value of one tracked parameter, falling back to the login burst
-/// values when the executor does not retain the setting.
-#[must_use]
-pub fn live_or_default<S: SqlSessionSpi>(
-  session: &S,
-  wire_name: &str,
-  auth: &SessionIdentity,
-) -> Option<String> {
-  live_parameter(session, wire_name).or_else(|| match wire_name {
-    "is_superuser" => Some(if auth.is_superuser { "on" } else { "off" }.to_owned()),
-    "session_authorization" => Some(auth.role_name.to_string()),
-    _ => default_parameter(wire_name).map(str::to_owned),
-  })
-}
-
-/// Captures the tracked parameters already advertised at login.
-///
-/// Mirroring the startup burst exactly lets the first `SET` report only the
-/// parameters that really changed.
-#[must_use]
-pub fn param_status_snapshot<S: SqlSessionSpi>(
-  session: &S,
-  auth: &SessionIdentity,
-) -> Vec<(String, String)> {
-  PARAM_STATUS_KEY_LI
-    .iter()
-    .filter_map(|&(wire, _)| {
-      live_or_default(session, wire, auth).map(|value| (wire.to_owned(), value))
-    })
-    .collect()
-}
+/// Default `IntervalStyle` of the PostgreSQL 19 login burst.
+pub const INTERVAL_STYLE: &str = "postgres";
 
 /// Deferred auto-id behaviour exposed as a session GUC.
 pub const ON_CONFLICT_DEFER_AUTOID: &str = "anydb.on_conflict_defer_autoid";
@@ -95,6 +49,93 @@ pub const ON_CONFLICT_DEFER_AUTOID: &str = "anydb.on_conflict_defer_autoid";
 pub const GUC_ON: &str = "on";
 /// Value reported by `SHOW` for a boolean GUC that is disabled.
 pub const GUC_OFF: &str = "off";
+
+/// Builds the wire store seeded with the PostgreSQL 19 defaults and login facts.
+#[must_use]
+pub fn store_new(auth: &SessionIdentity) -> SessionVarStore<PgDialect> {
+  let mut store = SessionVarStore::new(auth.tenant_id, auth.db_id);
+  store.set_global("datestyle", DATE_STYLE);
+  store.set_global("intervalstyle", INTERVAL_STYLE);
+  store.set_global("timezone", TIME_ZONE);
+  store.set_global("client_encoding", CLIENT_ENCODING);
+  store.set_global("standard_conforming_strings", STANDARD_CONFORMING_STRINGS);
+  store.set_global("application_name", "");
+  store.set_global(
+    "is_superuser",
+    if auth.is_superuser { GUC_ON } else { GUC_OFF },
+  );
+  store.set_global("session_authorization", auth.role_name.as_str());
+  store.set_global(ON_CONFLICT_DEFER_AUTOID, true);
+  store
+}
+
+/// Builds the wire store that mirrors one executor's current GUC state.
+#[must_use]
+pub fn store_from_session<S: SqlSessionSpi>(
+  auth: &SessionIdentity,
+  session: &S,
+) -> SessionVarStore<PgDialect> {
+  let mut store = store_new(auth);
+  sync_from_session(&mut store, session);
+  store
+}
+
+/// Mirrors every tracked executor GUC into the wire store.
+///
+/// A value the executor no longer retains falls back to the store's global
+/// default, which is exactly what `RESET` must advertise.
+pub fn sync_from_session<S: SqlSessionSpi>(store: &mut SessionVarStore<PgDialect>, session: &S) {
+  for &(_, key) in &PARAM_STATUS_KEY_LI {
+    match session.get_guc(key) {
+      Some(value) if !value.is_empty() => store.set_session(key, value.as_ref()),
+      _ => store.reset_session(key),
+    }
+  }
+  if session.get_guc(ON_CONFLICT_DEFER_AUTOID).as_deref() == Some(GUC_OFF) {
+    store.set_session(ON_CONFLICT_DEFER_AUTOID, false);
+  } else {
+    store.reset_session(ON_CONFLICT_DEFER_AUTOID);
+  }
+}
+
+/// Wire value of one tracked parameter, or `None` for an untracked name.
+#[must_use]
+pub fn parameter<'a>(store: &'a SessionVarStore<PgDialect>, wire_name: &str) -> Option<&'a str> {
+  let key = PARAM_STATUS_KEY_LI
+    .iter()
+    .find(|(wire, _)| wire.eq_ignore_ascii_case(wire_name))?
+    .1;
+  store.get_str(key)
+}
+
+/// Whether `ON CONFLICT` defers the auto-id allocation.
+#[must_use]
+pub fn defer_autoid_enabled(store: &SessionVarStore<PgDialect>) -> bool {
+  store
+    .get(ON_CONFLICT_DEFER_AUTOID)
+    .and_then(VarValue::as_bool)
+    .unwrap_or(true)
+}
+
+/// Value of `anydb.on_conflict_defer_autoid` as wire text.
+#[must_use]
+pub fn defer_autoid_text(store: &SessionVarStore<PgDialect>) -> &'static str {
+  if defer_autoid_enabled(store) {
+    GUC_ON
+  } else {
+    GUC_OFF
+  }
+}
+
+/// Writes the `ON CONFLICT` auto-id policy to the store's session layer.
+pub fn set_defer_autoid(store: &mut SessionVarStore<PgDialect>, enabled: bool) {
+  store.set_session(ON_CONFLICT_DEFER_AUTOID, enabled);
+}
+
+/// Drops the session policy so the default (`on`) applies again.
+pub fn reset_defer_autoid(store: &mut SessionVarStore<PgDialect>) {
+  store.reset_session(ON_CONFLICT_DEFER_AUTOID);
+}
 
 /// One server-owned GUC command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,64 +156,6 @@ impl GucCmd {
       Self::Set(_) => "SET",
       Self::Show => "SHOW",
       Self::Reset => "RESET",
-    }
-  }
-}
-
-/// Values the wire front end remembers between statements.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GucState {
-  /// Whether `ON CONFLICT` defers the auto-id allocation.
-  pub on_conflict_defer_autoid: bool,
-}
-
-impl Default for GucState {
-  #[inline]
-  fn default() -> Self {
-    Self {
-      on_conflict_defer_autoid: true,
-    }
-  }
-}
-
-impl GucState {
-  /// Creates the default state, in which deferred auto-ids are enabled.
-  #[inline]
-  pub const fn new() -> Self {
-    Self {
-      on_conflict_defer_autoid: true,
-    }
-  }
-
-  /// Applies a server-owned command and returns the value for `SHOW`.
-  #[inline]
-  pub fn apply(&mut self, cmd: GucCmd) -> &'static str {
-    match cmd {
-      GucCmd::Set(value) => {
-        self.on_conflict_defer_autoid = value;
-        if value { GUC_ON } else { GUC_OFF }
-      }
-      GucCmd::Reset => {
-        self.on_conflict_defer_autoid = true;
-        GUC_ON
-      }
-      GucCmd::Show => {
-        if self.on_conflict_defer_autoid {
-          GUC_ON
-        } else {
-          GUC_OFF
-        }
-      }
-    }
-  }
-
-  /// Value of `anydb.on_conflict_defer_autoid` as wire text.
-  #[inline]
-  pub const fn defer_autoid_text(self) -> &'static str {
-    if self.on_conflict_defer_autoid {
-      GUC_ON
-    } else {
-      GUC_OFF
     }
   }
 }

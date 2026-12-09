@@ -10,9 +10,7 @@ use std::{
 use anydb_base::{Oid, RoleScope, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_err::OidMap;
-use anydb_pg_proto::{
-  BindReq, ExecOutput, SqlSessionSpi, TransactionStatus, borrowed_param_li, format_code_li,
-};
+use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;

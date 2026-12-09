@@ -44,7 +44,7 @@ use crate::{
   cluster::{CancelListenerSpi, ClusterHookSpi, NoClusterHook, NotifyListenerSpi},
   encode,
   error::{Error, Result},
-  guc::{GUC_OFF, GucState, ON_CONFLICT_DEFER_AUTOID},
+  guc,
   idle::PgIdleSession,
   query::PrepTable,
   session::{
@@ -111,7 +111,7 @@ const PARAM_BURST: [(&str, &str); 11] = [
   ("standard_conforming_strings", STANDARD_CONFORMING_STRINGS),
   ("default_transaction_read_only", "off"),
   ("in_hot_standby", "off"),
-  ("IntervalStyle", "postgres"),
+  ("IntervalStyle", guc::INTERVAL_STYLE),
 ];
 
 /// SCRAM iteration count reported in `ParameterStatus`.

@@ -5,7 +5,7 @@ use std::{error, fmt::Display, rc::Rc, str::from_utf8};
 use anydb_base::{EngineKind, Oid, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_err::PgDiag;
-use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, borrowed_param_li, format_code_li};
+use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use anydb_tenant::RoleMember;
 use hio::MockRuntime;
@@ -152,9 +152,9 @@ async fn portal_tag(
     .bind(BindReq {
       portal: name,
       stmt: name,
-      param_format_li: &format_code_li(&[]),
-      param_val_li: &borrowed_param_li(&[]),
-      result_format_li: &format_code_li(&[]),
+      param_format_li: &[],
+      param_val_li: &[],
+      result_format_li: &[],
     })
     .await
     .map_err(diag)?;
@@ -414,14 +414,14 @@ fn custom_enum_wire_oids_decode_arrays() -> TestResult {
       )
       .await
       .map_err(diag)?;
-    let param_val_li = vec![Some(b"{happy,sad}".to_vec())];
+    let param_val_li = [Some(b"{happy,sad}".as_slice())];
     session
       .bind(BindReq {
         portal: "enum_arr",
         stmt: "enum_arr",
-        param_format_li: &format_code_li(&[]),
-        param_val_li: &borrowed_param_li(&param_val_li),
-        result_format_li: &format_code_li(&[]),
+        param_format_li: &[],
+        param_val_li: &param_val_li,
+        result_format_li: &[],
       })
       .await
       .map_err(diag)?;

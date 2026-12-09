@@ -38,6 +38,10 @@ pub enum Error {
   #[error("TLS certificate or key is missing")]
   TlsMaterial,
 
+  /// No usable trust anchor is available for a verifying TLS client mode.
+  #[error("TLS trust anchors are unavailable: {0}")]
+  TlsTrust(String),
+
   /// The listener or stream is a local socket, not a TCP connection.
   #[error("transport is not TCP")]
   NotTcp,
@@ -93,7 +97,9 @@ impl Error {
     match self {
       Self::Io(err) => err.kind(),
       Self::Base(_) => io::ErrorKind::Other,
-      Self::Tls(_) | Self::TlsMaterial | Self::State(_) => io::ErrorKind::InvalidData,
+      Self::Tls(_) | Self::TlsMaterial | Self::TlsTrust(_) | Self::State(_) => {
+        io::ErrorKind::InvalidData
+      }
       Self::Signal(_) => io::ErrorKind::Other,
       Self::NotTcp => io::ErrorKind::InvalidInput,
       Self::IdleWouldBlock => io::ErrorKind::WouldBlock,
@@ -114,6 +120,7 @@ impl Error {
       Self::Signal(_) => "signal",
       Self::IdleWouldBlock => "idle buffer",
       Self::TlsMaterial => "tls material",
+      Self::TlsTrust(_) => "tls trust",
       Self::NotTcp => "not tcp",
       Self::State(label) => label,
       Self::FrameLength { .. } => "frame length",

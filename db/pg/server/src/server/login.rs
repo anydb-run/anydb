@@ -4,6 +4,7 @@ use anydb_base::EngineKind;
 use anydb_engine_spi::EngineLoginReq;
 use anydb_pg_net::StreamCfg;
 use anydb_pg_proto::ProtocolVersion;
+use anydb_sql_dialect::{PgDialect, SessionVarStore};
 use hio::net::current_net_core;
 use ihash::HashSet;
 
@@ -373,20 +374,21 @@ where
     };
 
     // The client is only told the login succeeded after the session, its GUCs
-    // and the replication handler are all live.
+    // and the replication handler are all live. The wire store starts from the
+    // PostgreSQL 19 defaults and mirrors every value the startup packet set.
+    let mut guc = guc::store_new(&session_auth);
+    guc::sync_from_session(&mut guc, &session);
+    if guc::parameter(&guc, "application_name").is_none_or(str::is_empty)
+      && let Some(name) = facts.application_name.as_deref()
+    {
+      guc.set_session("application_name", name);
+    }
     let rem = deadline.saturating_duration_since(Instant::now());
     match timeout(
       rem,
       race_cancel(
         abort,
-        write_startup_done(
-          &mut conn,
-          &session_auth,
-          &session,
-          facts.application_name.as_deref(),
-          pid,
-          secret.as_bytes(),
-        ),
+        write_startup_done(&mut conn, &guc, pid, secret.as_bytes()),
       ),
     )
     .await
@@ -429,7 +431,7 @@ where
       idle_park_delay: self.cfg.idle_park_delay,
       shutting_down: Rc::clone(&self.shutting_down),
       resumed: false,
-      guc: GucState::new(),
+      guc,
       prep: PrepTable::default(),
       pending_parse: HashSet::default(),
       idle_cancel: Rc::clone(&self.idle_cancel),
@@ -539,10 +541,7 @@ where
     } else {
       None
     };
-    let mut server_guc = GucState::new();
-    if exec.get_guc(ON_CONFLICT_DEFER_AUTOID).as_deref() == Some(GUC_OFF) {
-      server_guc.on_conflict_defer_autoid = false;
-    }
+    let guc = guc::store_from_session(&session_auth, &exec);
     let token = cancel::reregister(&self.registry, pid, conn_epoch, proto_ver, secret);
     Ok(SessionSeed {
       conn,
@@ -561,7 +560,7 @@ where
       idle_park_delay: self.cfg.idle_park_delay,
       shutting_down: Rc::clone(&self.shutting_down),
       resumed: true,
-      guc: server_guc,
+      guc,
       prep,
       pending_parse,
       idle_cancel: Rc::clone(&self.idle_cancel),
@@ -632,30 +631,25 @@ fn lease_error_diag(err: BaseError) -> PgDiag {
 }
 
 /// Sends the parameter burst, cancel key and first `ReadyForQuery`.
-async fn write_startup_done<S: SqlSessionSpi>(
+async fn write_startup_done(
   conn: &mut Conn,
-  auth: &SessionIdentity,
-  session: &S,
-  application_name: Option<&str>,
+  guc: &SessionVarStore<PgDialect>,
   pid: u32,
   secret: &[u8],
 ) -> Result<()> {
-  // Report the live values installed by the startup packet and `options -c`,
-  // not the compiled-in defaults.
+  // Report the live values installed by the startup packet and `options -c`;
+  // parameters the store does not track use the compiled-in burst value.
   for (name, fallback) in PARAM_BURST {
-    let value = guc::live_parameter(session, name).unwrap_or_else(|| fallback.to_owned());
-    encode::send_parameter(conn, name, &value)?;
+    let value = guc::parameter(guc, name).unwrap_or(fallback);
+    encode::send_parameter(conn, name, value)?;
   }
-  let app_name = guc::live_parameter(session, "application_name")
-    .unwrap_or_else(|| application_name.unwrap_or("").to_owned());
-  encode::send_parameter(conn, "application_name", &app_name)?;
-  let superuser = guc::live_parameter(session, "is_superuser")
-    .unwrap_or_else(|| if auth.is_superuser { "on" } else { "off" }.to_owned());
-  encode::send_parameter(conn, "is_superuser", &superuser)?;
+  let app_name = guc::parameter(guc, "application_name").unwrap_or_default();
+  encode::send_parameter(conn, "application_name", app_name)?;
+  let superuser = guc::parameter(guc, "is_superuser").unwrap_or(guc::GUC_OFF);
+  encode::send_parameter(conn, "is_superuser", superuser)?;
   encode::send_parameter(conn, "scram_iterations", SCRAM_ITERATION_CNT)?;
-  let session_auth = guc::live_parameter(session, "session_authorization")
-    .unwrap_or_else(|| auth.role_name.to_string());
-  encode::send_parameter(conn, "session_authorization", &session_auth)?;
+  let session_auth = guc::parameter(guc, "session_authorization").unwrap_or_default();
+  encode::send_parameter(conn, "session_authorization", session_auth)?;
   encode::send_be(
     conn,
     &BeMessage::BackendKeyData {

@@ -11,8 +11,7 @@ use std::{
 use anydb_base::{Oid, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{
-  AuthLookup, BindReq, CopyOutStep, ExecOutput, SqlSessionSpi, TransactionStatus,
-  borrowed_param_li, format_code_li,
+  AuthLookup, BindReq, CopyOutStep, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus,
 };
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
