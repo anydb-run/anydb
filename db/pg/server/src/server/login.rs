@@ -377,7 +377,7 @@ where
     // and the replication handler are all live. The wire store starts from the
     // PostgreSQL 19 defaults and mirrors every value the startup packet set.
     let mut guc = guc::store_new(&session_auth);
-    guc::sync_from_session(&mut guc, &session);
+    guc::sync_from_session(&mut guc, &session, &session_auth)?;
     if guc::parameter(&guc, "application_name").is_none_or(str::is_empty)
       && let Some(name) = facts.application_name.as_deref()
     {
@@ -541,7 +541,7 @@ where
     } else {
       None
     };
-    let guc = guc::store_from_session(&session_auth, &exec);
+    let guc = guc::store_from_session(&session_auth, &exec)?;
     let token = cancel::reregister(&self.registry, pid, conn_epoch, proto_ver, secret);
     Ok(SessionSeed {
       conn,

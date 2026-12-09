@@ -95,20 +95,22 @@ where
 }
 
 /// Loads trust anchors from `SSL_CERT_FILE`, `SSL_CERT_DIR`, then the OS bundle.
+///
+/// `SSL_CERT_DIR` is a colon-separated list; every entry that yields a usable
+/// certificate contributes to the same store, so two split bundles authenticate
+/// each other's peers.
 fn load_root_store() -> Result<RootCertStore> {
   if let Some(path) = env::var_os("SSL_CERT_FILE") {
     return load_pem_file(Path::new(&path));
   }
   if let Some(dir_li) = env::var_os("SSL_CERT_DIR") {
     let text = dir_li.to_string_lossy();
+    let mut cert_li = Vec::new();
     for dir in text.split(':').filter(|item| !item.is_empty()) {
-      if let Ok(store) = load_pem_dir(Path::new(dir)) {
-        return Ok(store);
-      }
+      collect_pem_dir(Path::new(dir), &mut cert_li);
     }
-    return Err(Error::TlsTrust(format!(
-      "SSL_CERT_DIR `{text}` contains no usable trust anchor"
-    )));
+    let label = format!("SSL_CERT_DIR `{text}`");
+    return add_parsable(cert_li, &label);
   }
   for path in DEFAULT_CA_FILE_LI {
     if let Ok(store) = load_pem_file(Path::new(path)) {
@@ -130,10 +132,14 @@ fn load_pem_file(path: &Path) -> Result<RootCertStore> {
   add_parsable(cert_li, &path.display().to_string())
 }
 
-fn load_pem_dir(dir: &Path) -> Result<RootCertStore> {
-  let entry_li =
-    fs::read_dir(dir).map_err(|error| Error::TlsTrust(format!("{}: {error}", dir.display())))?;
-  let mut cert_li = Vec::new();
+/// Appends every certificate of one directory entry to `cert_li`.
+///
+/// Only regular files are read; unreadable entries and non-certificate files
+/// are skipped so one stray file cannot invalidate a whole bundle.
+fn collect_pem_dir(dir: &Path, cert_li: &mut Vec<CertificateDer<'static>>) {
+  let Ok(entry_li) = fs::read_dir(dir) else {
+    return;
+  };
   for entry in entry_li.flatten() {
     let path = entry.path();
     if !path.is_file() {
@@ -143,13 +149,10 @@ fn load_pem_dir(dir: &Path) -> Result<RootCertStore> {
       continue;
     };
     let mut reader = io::BufReader::new(file);
-    let Ok(file_cert_li) = rustls_pemfile::certs(&mut reader).collect::<StdResult<Vec<_>, _>>()
-    else {
-      continue;
-    };
-    cert_li.extend(file_cert_li);
+    if let Ok(file_cert_li) = rustls_pemfile::certs(&mut reader).collect::<StdResult<Vec<_>, _>>() {
+      cert_li.extend(file_cert_li);
+    }
   }
-  add_parsable(cert_li, &dir.display().to_string())
 }
 
 /// Adds every parseable certificate and fails only when none was usable.

@@ -1,9 +1,10 @@
 //! Authentication negotiation and startup packet contents.
 
-use std::{borrow::Cow, io, str::from_utf8};
+use std::{borrow::Cow, env, ffi::OsString, io, str::from_utf8};
 
 use anydb_cli::{
   cfg::SslMode,
+  error::Error as CliError,
   wire::{ClientCfg, PgClient},
 };
 use anydb_pg_net::{Error as NetError, Incoming};
@@ -11,7 +12,7 @@ use anydb_pg_proto::{BeMessage, SCRAM_SHA_256, ServerExchange, ServerSecret, Tra
 
 use super::mock::{
   Auth, StartupExpect, accept_one, base_arg_li, listener, next_frame, parse, sasl_initial, send_be,
-  serve, tls_listener, to_io,
+  serve, tls_listener, tls_listener_with, to_io,
 };
 
 #[hio::test]
@@ -159,6 +160,156 @@ async fn scram_without_sasl_final_is_rejected() -> io::Result<()> {
     Ok::<(), io::Error>(())
   };
   hio::try_join(server, client).await?;
+  Ok(())
+}
+
+/// Restores the trust-store environment variables when the TLS suite finishes.
+struct EnvGuard {
+  /// Previous `SSL_CERT_FILE`.
+  file: Option<OsString>,
+  /// Previous `SSL_CERT_DIR`.
+  dir: Option<OsString>,
+}
+
+impl EnvGuard {
+  fn new() -> Self {
+    Self {
+      file: env::var_os("SSL_CERT_FILE"),
+      dir: env::var_os("SSL_CERT_DIR"),
+    }
+  }
+
+  fn set_file(&self, path: &str) {
+    // SAFETY: this is the only test in the binary that touches the trust-store
+    // variables, and it runs its cases in order on one thread.
+    unsafe {
+      env::set_var("SSL_CERT_FILE", path);
+      env::remove_var("SSL_CERT_DIR");
+    }
+  }
+}
+
+impl Drop for EnvGuard {
+  fn drop(&mut self) {
+    // SAFETY: no other test reads these variables; the guard runs while the
+    // test thread is still unwinding alone.
+    unsafe {
+      match &self.file {
+        Some(value) => env::set_var("SSL_CERT_FILE", value),
+        None => env::remove_var("SSL_CERT_FILE"),
+      }
+      match &self.dir {
+        Some(value) => env::set_var("SSL_CERT_DIR", value),
+        None => env::remove_var("SSL_CERT_DIR"),
+      }
+    }
+  }
+}
+
+fn client_cfg(port: u16, ssl: SslMode) -> ClientCfg {
+  ClientCfg {
+    host: String::from("127.0.0.1"),
+    port,
+    user: String::from("alice"),
+    password: String::from("secret"),
+    database: None,
+    tenant: None,
+    keyspace: None,
+    application_name: String::from("anydb_test"),
+    ssl,
+  }
+}
+
+/// Asserts one verifying mode connects and runs a statement end to end.
+async fn connect_verified(ssl: SslMode, cert: &'static str, key: &'static str) -> io::Result<()> {
+  let (listener, port) = tls_listener_with(cert, key)?;
+  let server = accept_one(listener, Auth::Cleartext, Some("SELECT 1"), None, None);
+  let client = async move {
+    let mut client = PgClient::connect(&client_cfg(port, ssl))
+      .await
+      .map_err(to_io)?;
+    let set = client.query("SELECT 1").await.map_err(to_io)?;
+    assert_eq!(set.row_cnt(), 1);
+    client.close().await;
+    Ok::<(), io::Error>(())
+  };
+  hio::try_join(server, client).await.map(|_| ())
+}
+
+/// Asserts one verifying mode rejects the presented certificate.
+async fn connect_rejected(ssl: SslMode, cert: &'static str, key: &'static str) -> CliError {
+  let (listener, port) = tls_listener_with(cert, key).expect("tls listener");
+  let server = async move {
+    // The client aborts the handshake, so the accept failure is expected.
+    let _ = accept_one(listener, Auth::Cleartext, None, None, None).await;
+  };
+  let client = async move { PgClient::connect(&client_cfg(port, ssl)).await.err() };
+  let ((), error) = hio::join(server, client).await;
+  error.expect("the client must reject the server certificate")
+}
+
+#[hio::test]
+async fn verifying_ssl_modes_enforce_certificates() -> io::Result<()> {
+  let guard = EnvGuard::new();
+  let ca_cert = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/tls_ca_cert.pem");
+  let other_ca = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/data/tls_other_ca_cert.pem"
+  );
+  let server_cert = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/data/tls_server_cert.pem"
+  );
+  let server_key = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/tls_server_key.pem");
+  let mismatch_cert = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/data/tls_mismatch_cert.pem"
+  );
+  let mismatch_key = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/data/tls_mismatch_key.pem"
+  );
+
+  guard.set_file(ca_cert);
+  for ssl in [SslMode::VerifyCa, SslMode::VerifyFull] {
+    connect_verified(ssl, server_cert, server_key).await?;
+  }
+
+  guard.set_file(other_ca);
+  for ssl in [SslMode::VerifyCa, SslMode::VerifyFull] {
+    let error = connect_rejected(ssl, server_cert, server_key).await;
+    assert!(matches!(error, CliError::Tls(_)), "{ssl}: {error}");
+  }
+
+  guard.set_file(ca_cert);
+  // The chain is trusted in both modes; only `VerifyFull` enforces the name.
+  connect_verified(SslMode::VerifyCa, mismatch_cert, mismatch_key).await?;
+  let error = connect_rejected(SslMode::VerifyFull, mismatch_cert, mismatch_key).await;
+  assert!(matches!(error, CliError::Tls(_)), "host mismatch: {error}");
+
+  // `Require` never downgrades to plaintext when the server declines TLS.
+  let (listener, port) = listener()?;
+  let server = async move {
+    let _ = accept_one(listener, Auth::Cleartext, None, None, None).await;
+  };
+  let client = async move {
+    PgClient::connect(&client_cfg(port, SslMode::Require))
+      .await
+      .err()
+  };
+  let ((), error) = hio::join(server, client).await;
+  let error = error.expect("Require must not fall back to plaintext");
+  assert!(matches!(error, CliError::TlsDeclined), "{error}");
+
+  // A missing trust bundle is reported before the handshake starts.
+  guard.set_file(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/data/absent_ca.pem"
+  ));
+  for ssl in [SslMode::VerifyCa, SslMode::VerifyFull] {
+    let error = connect_rejected(ssl, server_cert, server_key).await;
+    assert!(matches!(error, CliError::TlsSetup(_)), "{ssl}: {error}");
+  }
   Ok(())
 }
 

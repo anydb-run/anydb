@@ -23,6 +23,8 @@ use anydb_pg_proto::{
 use anydb_sql_dialect::{PgDialect, SessionVarStore, VarValue};
 use hipstr::LocalHipStr;
 
+use crate::error::Result;
+
 /// Wire parameter names in PostgreSQL 19 login `ParameterStatus` order.
 ///
 /// The first element is the exact `ParameterStatus` name sent to the client;
@@ -54,47 +56,115 @@ pub const GUC_OFF: &str = "off";
 #[must_use]
 pub fn store_new(auth: &SessionIdentity) -> SessionVarStore<PgDialect> {
   let mut store = SessionVarStore::new(auth.tenant_id, auth.db_id);
-  store.set_global("datestyle", DATE_STYLE);
-  store.set_global("intervalstyle", INTERVAL_STYLE);
-  store.set_global("timezone", TIME_ZONE);
-  store.set_global("client_encoding", CLIENT_ENCODING);
-  store.set_global("standard_conforming_strings", STANDARD_CONFORMING_STRINGS);
-  store.set_global("application_name", "");
-  store.set_global(
-    "is_superuser",
-    if auth.is_superuser { GUC_ON } else { GUC_OFF },
-  );
-  store.set_global("session_authorization", auth.role_name.as_str());
+  for &(_, key) in &PARAM_STATUS_KEY_LI {
+    store.set_global(key, default_parameter(auth, key));
+  }
   store.set_global(ON_CONFLICT_DEFER_AUTOID, true);
   store
 }
 
 /// Builds the wire store that mirrors one executor's current GUC state.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns the failure of the change callback; this variant passes an
+/// infallible one, so it never fails.
 pub fn store_from_session<S: SqlSessionSpi>(
   auth: &SessionIdentity,
   session: &S,
-) -> SessionVarStore<PgDialect> {
+) -> Result<SessionVarStore<PgDialect>> {
   let mut store = store_new(auth);
-  sync_from_session(&mut store, session);
-  store
+  sync_from_session(&mut store, session, auth)?;
+  Ok(store)
+}
+
+/// Mirrors every tracked executor GUC into the wire store.
+///
+/// # Errors
+///
+/// Returns the failure of the change callback; this variant passes an
+/// infallible one, so it never fails.
+pub fn sync_from_session<S: SqlSessionSpi>(
+  store: &mut SessionVarStore<PgDialect>,
+  session: &S,
+  auth: &SessionIdentity,
+) -> Result<()> {
+  sync_from_session_with(store, session, auth, |_, _| Ok(()))
 }
 
 /// Mirrors every tracked executor GUC into the wire store.
 ///
 /// A value the executor no longer retains falls back to the store's global
-/// default, which is exactly what `RESET` must advertise.
-pub fn sync_from_session<S: SqlSessionSpi>(store: &mut SessionVarStore<PgDialect>, session: &S) {
-  for &(_, key) in &PARAM_STATUS_KEY_LI {
-    match session.get_guc(key) {
-      Some(value) if !value.is_empty() => store.set_session(key, value.as_ref()),
-      _ => store.reset_session(key),
+/// default, which is exactly what `RESET` must advertise. A parameter whose
+/// advertised value is unchanged neither rewrites the store nor reports a
+/// change, so a steady state costs one lookup per parameter.
+///
+/// # Errors
+///
+/// Returns the first failure of `on_change`.
+pub fn sync_from_session_with<S, F>(
+  store: &mut SessionVarStore<PgDialect>,
+  session: &S,
+  auth: &SessionIdentity,
+  mut on_change: F,
+) -> Result<()>
+where
+  S: SqlSessionSpi,
+  F: FnMut(&str, &str) -> Result<()>,
+{
+  for &(wire, key) in &PARAM_STATUS_KEY_LI {
+    let value = session.get_guc(key).filter(|value| !value.is_empty());
+    match value {
+      Some(value) => {
+        if store.get_str(key) == Some(value.as_ref()) {
+          continue;
+        }
+        store.set_session(key, value.as_ref());
+        on_change(wire, value.as_ref())?;
+      }
+      None => {
+        let default = default_parameter(auth, key);
+        if store.get_str(key) == Some(default) {
+          continue;
+        }
+        store.reset_session(key);
+        on_change(wire, default)?;
+      }
     }
   }
-  if session.get_guc(ON_CONFLICT_DEFER_AUTOID).as_deref() == Some(GUC_OFF) {
-    store.set_session(ON_CONFLICT_DEFER_AUTOID, false);
-  } else {
-    store.reset_session(ON_CONFLICT_DEFER_AUTOID);
+  // The server-owned policy is not advertised through `ParameterStatus`; only
+  // an explicit falsy executor value overrides the global default.
+  let enabled = session
+    .get_guc(ON_CONFLICT_DEFER_AUTOID)
+    .is_none_or(|value| boolean_value(value.as_ref()) != Some(false));
+  if enabled != defer_autoid_enabled(store) {
+    if enabled {
+      reset_defer_autoid(store);
+    } else {
+      set_defer_autoid(store, false);
+    }
+  }
+  Ok(())
+}
+
+/// Default value of one tracked parameter, matching [`store_new`].
+fn default_parameter<'a>(auth: &'a SessionIdentity, key: &str) -> &'a str {
+  match key {
+    "client_encoding" => CLIENT_ENCODING,
+    "datestyle" => DATE_STYLE,
+    "timezone" => TIME_ZONE,
+    "standard_conforming_strings" => STANDARD_CONFORMING_STRINGS,
+    "intervalstyle" => INTERVAL_STYLE,
+    "application_name" => "",
+    "is_superuser" => {
+      if auth.is_superuser {
+        GUC_ON
+      } else {
+        GUC_OFF
+      }
+    }
+    "session_authorization" => auth.role_name.as_str(),
+    _ => "",
   }
 }
 

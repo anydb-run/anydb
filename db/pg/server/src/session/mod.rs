@@ -209,7 +209,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   pub fn for_gate(conn: Conn, auth: SessionIdentity, session: S) -> Result<Self> {
     let bypass_rls = auth.is_superuser;
     let registry = CancelRegistry::new().map_err(|_| Error::State("OS CSPRNG unavailable"))?;
-    let guc = guc::store_from_session(&auth, &session);
+    let guc = guc::store_from_session(&auth, &session)?;
     Ok(Self::new(SessionSeed {
       conn,
       auth: Rc::new(auth),
@@ -733,28 +733,16 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Mirrors the executor GUCs into the wire store and emits `ParameterStatus`
   /// for every tracked parameter whose advertised value changed.
   fn sync_guc_from_session(&mut self) -> Result<()> {
-    for &(wire, key) in &guc::PARAM_STATUS_KEY_LI {
-      let current = self.guc.get_str(key).map(str::to_owned);
-      let value = match self.session.get_guc(key).filter(|value| !value.is_empty()) {
-        Some(value) => {
-          let value = value.into_owned();
-          self.guc.set_session(key, value.as_str());
-          value
-        }
-        None => {
-          self.guc.reset_session(key);
-          self.guc.get_str(key).unwrap_or_default().to_owned()
-        }
-      };
-      if current.as_deref() != Some(value.as_str()) {
-        encode::send_parameter(&mut self.conn, wire, &value)?;
-      }
-    }
-    match self.session.get_guc(ON_CONFLICT_DEFER_AUTOID).as_deref() {
-      Some(GUC_OFF) => guc::set_defer_autoid(&mut self.guc, false),
-      _ => guc::reset_defer_autoid(&mut self.guc),
-    }
-    Ok(())
+    let Self {
+      conn,
+      auth,
+      session,
+      guc,
+      ..
+    } = self;
+    guc::sync_from_session_with(guc, session, auth, |wire, value| {
+      encode::send_parameter(conn, wire, value)
+    })
   }
 
   /// Refreshes the transaction state from the executor.

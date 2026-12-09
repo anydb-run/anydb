@@ -104,7 +104,7 @@ fn dml_from_using_pk_returning_constraints_and_binary_portal() -> TestResult {
       .parse("q_bin", "SELECT id, tag FROM items WHERE id = $1", &[Oid::new(20)], TimeoutBudget::empty(), &AbortSource::new().token())
       .await
       .map_err(diag)?;
-    let bin_param = 99_i64.to_be_bytes().to_vec();
+    let bin_param = 99_i64.to_be_bytes();
     session
       .bind(BindReq { portal: "p_bin", stmt: "q_bin", param_format_li: &[FormatCode::Binary], param_val_li: &[Some(bin_param.as_slice())], result_format_li: &[FormatCode::Binary, FormatCode::Text] })
       .await

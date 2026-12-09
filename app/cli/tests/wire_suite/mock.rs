@@ -400,11 +400,19 @@ pub(crate) fn listener() -> io::Result<(Listener, u16)> {
 
 /// Binds a loopback listener that rejects every plaintext startup with `28000`.
 pub(crate) fn tls_listener() -> io::Result<(Listener, u16)> {
-  let cert = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/tls_cert.pem");
-  let key = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/tls_key.pem");
-  let slot =
-    TlsAcceptorSlot::with_pool(TlsSource::pem(cert, key), current_net_core().shared_pool())
-      .map_err(|error| io::Error::other(error.to_string()))?;
+  tls_listener_with(
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/tls_cert.pem"),
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/tls_key.pem"),
+  )
+}
+
+/// Binds a loopback listener serving the given certificate and key.
+pub(crate) fn tls_listener_with(cert: &str, key: &str) -> io::Result<(Listener, u16)> {
+  let slot = TlsAcceptorSlot::with_pool(
+    TlsSource::pem(cert.to_owned(), key.to_owned()),
+    current_net_core().shared_pool(),
+  )
+  .map_err(|error| io::Error::other(error.to_string()))?;
   let cfg = NetCfg {
     tls: Some(slot),
     tls_mode: TlsMode::Require,

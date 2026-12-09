@@ -6,7 +6,7 @@ use std::{rc::Rc, time::Duration};
 use anydb_base::{DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling};
 use anydb_engine_spi::{IdleSessionSpi, SessionIdentity};
 use anydb_net::Shutdown;
-use anydb_pg_proto::{GucDelta, GucSetting, PgResult};
+use anydb_pg_proto::{BeMessage, GucDelta, GucSetting, PgResult};
 use anydb_pg_server::{
   CancelSecret, OVERLAY_INITIAL_CAPACITY, PgIdleSession, Server, SessionOpenSpi,
 };
@@ -159,6 +159,47 @@ async fn idle_set_rehydrates_and_restores_guc() {
     assert_eq!(expect_value(&mut client).await, "off");
     assert_eq!(expect_command(&mut client).await, "SHOW");
     assert_eq!(expect_ready(&mut client).await, b'I');
+
+    // A value set before parking survives the overlay round trip, so the reset
+    // below proves the restored session still advertises the default.
+    client
+      .query("SET TimeZone = 'Europe/Paris'")
+      .await
+      .expect("set timezone");
+    let frame_li = client.until_ready().await.expect("set timezone frames");
+    assert!(
+      frame_li.iter().any(|frame| matches!(
+        frame.be(),
+        BeMessage::ParameterStatus {
+          name: "TimeZone",
+          value: "Europe/Paris"
+        }
+      )),
+      "SET must advertise the new TimeZone"
+    );
+
+    sleep(Duration::from_millis(40)).await;
+    client.query("SELECT 1").await.expect("select after park");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    client
+      .query("RESET TimeZone")
+      .await
+      .expect("reset timezone");
+    let frame_li = client.until_ready().await.expect("reset timezone frames");
+    assert!(
+      frame_li.iter().any(|frame| matches!(
+        frame.be(),
+        BeMessage::ParameterStatus {
+          name: "TimeZone",
+          value: "UTC"
+        }
+      )),
+      "RESET must restore the default TimeZone ParameterStatus"
+    );
     client_stop.trigger();
   };
   hio::join(server_task, client).await;
