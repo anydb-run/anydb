@@ -15,13 +15,17 @@ use super::{
   worker::{PeerDbBus, PeerDbReq, WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
 use crate::{
-  admin::{CoreStatReport, http::AdminState},
+  admin::http::AdminState,
   config::DaemonCfg,
   error::{Error, Result},
   server::{
-    bootstrap::{ServerBootstrap, spawn_signal_fanout, spawn_stop_bridge},
+    bootstrap::{
+      ServerBootstrap, finalize_core_outcome, spawn_signal_fanout, spawn_stop_bridge, stat_bus,
+      stop_bus,
+    },
     lease::spawn_lease_renew_task,
     lease_core_id,
+    scope::ModuleScope,
     stat::spawn_stat_reporter,
   },
 };
@@ -183,17 +187,10 @@ pub(crate) fn topology_until_with_plugin_set(
   }
   // One stop bus per worker: a failure on any core wakes every sibling without
   // registering a signal watch on each of them.
-  let mut stop_tx_li = Vec::with_capacity(worker_cnt);
-  let mut stop_rx_li = Vec::with_capacity(worker_cnt);
-  for _ in 0..worker_cnt {
-    let (tx, rx) = mpmc::bounded_async::<()>(1);
-    stop_tx_li.push(tx);
-    stop_rx_li.push(rx);
-  }
+  let (stop_tx_li, stop_rx_li) = stop_bus(worker_cnt);
   let stop_tx_share = stop_tx_li.clone();
   let (src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(64);
-  let (stat_tx, stat_rx) =
-    mpmc::bounded_async::<CoreStatReport>(worker_cnt.saturating_mul(16).max(16));
+  let (stat_tx, stat_rx) = stat_bus(worker_cnt);
   let (usage_sender, usage_receiver) = channel_pair(4096);
   let (usage_recv_tx, usage_recv_rx) = mpmc::bounded_async::<UsageReceiver>(1);
   let _ = usage_recv_tx.try_send(usage_receiver);
@@ -220,7 +217,7 @@ pub(crate) fn topology_until_with_plugin_set(
         let boot = ServerBootstrap::new(&worker_cfg, Shutdown::new(), Rc::clone(&engine.metric));
         let stop = boot.stop().clone();
         if idx == 1 {
-          spawn_signal_fanout(stop_tx_li.clone());
+          spawn_signal_fanout(stop.clone(), stop_tx_li.clone());
         }
         spawn_stop_bridge(stop.clone(), my_stop_rx, external_rx);
         // Only the first SQL worker owns the admin endpoint, so only that core
@@ -230,6 +227,7 @@ pub(crate) fn topology_until_with_plugin_set(
         } else {
           None
         };
+        let core_stop_tx_li = stop_tx_li.clone();
         let result = match idx.checked_sub(1) {
           Some(local) => {
             async move {
@@ -283,6 +281,9 @@ pub(crate) fn topology_until_with_plugin_set(
               }
               spawn_stat_reporter(local + 1, boot.metric(), boot.stat_li(), stat_tx, &stop);
               let stop_engine = Rc::clone(&engine);
+              // This core runs on its own pinned event loop, so its module
+              // scope is released when the worker returns.
+              let scope = Rc::new(ModuleScope::new());
               let result = serve_worker(WorkerCtx {
                 cfg: worker_cfg,
                 engine,
@@ -292,6 +293,7 @@ pub(crate) fn topology_until_with_plugin_set(
                 tls_cfg: tls,
                 cancel,
                 registry,
+                scope,
                 // Each worker core owns a distinct engine context here.
                 notify: true,
                 stop: stop.clone(),
@@ -304,12 +306,7 @@ pub(crate) fn topology_until_with_plugin_set(
               // The worker owns this engine, so its subscriptions stop once
               // its listeners have drained.
               stop_engine.stop_all_subscription();
-              let admin_failure = boot.take_admin_error();
-              match (result, admin_failure) {
-                (Err(err), _) => Err(err),
-                (Ok(()), Some(err)) => Err(err),
-                (Ok(()), None) => Ok(()),
-              }
+              finalize_core_outcome(&boot, result, &core_stop_tx_li)
             }
             .await
           }

@@ -32,7 +32,12 @@ pg = [
 ]
 mariadb = ["anydb/mariadb", "dep:anydb_mariadb_server", "dep:anydb_tenant"]
 oracle = ["anydb/oracle"]
-valkey = ["anydb/valkey", "dep:anydb_valkey_server", "dep:anydb_tenant", "dep:anydb_kv"]
+valkey = [
+  "anydb/valkey",
+  "dep:anydb_valkey_server",
+  "dep:anydb_tenant",
+  "dep:anydb_kv"
+]
 builtin_all = [
   "pg_trgm",
   "pgcrypto",
@@ -126,3 +131,8 @@ required-features = ["pg", "mock"]
 name = "generic_engine_test"
 path = "tests/generic_engine_test.rs"
 required-features = ["mock"]
+
+[[test]]
+name = "valkey_real_test"
+path = "tests/valkey_real_test.rs"
+required-features = ["valkey"]
