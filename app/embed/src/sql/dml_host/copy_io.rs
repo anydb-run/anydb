@@ -1,8 +1,10 @@
 //! `COPY TO STDOUT` / `COPY FROM STDIN` framing.
 
-use super::*;
+use core::fmt::Write as _;
 
-pub(super) async fn run_copy(
+use super::{util_bridge::command_tag, *};
+
+pub(crate) async fn run_copy(
   bridge: &BridgeCtx<'_>,
   plan: &PlanIr,
   plan_ref: &PlanRef<'_>,

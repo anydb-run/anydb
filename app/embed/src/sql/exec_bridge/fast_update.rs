@@ -21,7 +21,7 @@ use crate::{
   engine::{PRIV_SELECT, PRIV_UPDATE},
   sql::{
     diag::store_error_diag,
-    dml::{coerce_for_column, validate_fast_update_row},
+    dml_host::{coerce_for_column, validate_fast_update_row},
   },
 };
 type RowValueLi = Vec<(ColId, OwnedDatum)>;

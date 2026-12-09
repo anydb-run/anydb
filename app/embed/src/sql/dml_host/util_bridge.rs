@@ -61,9 +61,7 @@ pub(super) async fn value_row_li(
     now_micro: Some(bridge.stmt_now_micro),
     effect: sys_host.and_then(|host| host.effect()),
   };
-  let subquery_li = subquery_value_li(ctx, &expr_li, None).await?;
-  let mut value_slot = slot.clone();
-  value_slot.subquery_li = subquery_li;
+  let value_slot = slot.clone();
   for chunk in expr_li.chunks(width) {
     let mut column_li: Vec<InsertColumn> = Vec::with_capacity(chunk.len());
     let mut has_srf = false;
@@ -129,38 +127,6 @@ enum InsertColumn {
   Scalar(OwnedDatum),
   Spread(Vec<OwnedDatum>),
 }
-
-pub(super) fn store_lock_strength(strength: ParserLockStrength) -> StoreLockStrength {
-  match strength {
-    ParserLockStrength::Update | ParserLockStrength::NoKeyUpdate => StoreLockStrength::Update,
-    ParserLockStrength::Share | ParserLockStrength::KeyShare => StoreLockStrength::Share,
-  }
-}
-
-pub(super) fn check_abort(abort: &AbortToken) -> PgResult<()> {
-  if abort.is_aborted() {
-    Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"))
-  } else {
-    Ok(())
-  }
-}
-
-pub(super) fn needs_pl_host(engine: &EngineCtx, table: &TableMeta) -> bool {
-  engine.tier2.has_trigger(table.table_id.get())
-}
-
-pub(super) fn table_identity(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  table_id: TableId,
-) -> Option<ColId> {
-  engine
-    .dir
-    .borrow()
-    .table_by_id(auth.tenant_id, auth.db_id, table_id)
-    .and_then(|table| table.identity_col)
-}
-
 pub(super) fn table_fk_li(
   engine: &EngineCtx,
   auth: &SessionIdentity,

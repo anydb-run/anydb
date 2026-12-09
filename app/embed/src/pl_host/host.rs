@@ -33,7 +33,7 @@ use crate::{
   engine::{DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx},
   sql::{
     ddl::{PluginDdl, try_exec_ddl},
-    dml::run_dml,
+    dml_host::run_dml,
     exec_bridge::{
       BridgeCtx, StreamInit, TransitionTableMap, execute_query_plan_rc, prepare_query_stream_rc,
       store_diag,
