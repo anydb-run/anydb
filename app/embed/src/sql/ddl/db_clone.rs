@@ -666,17 +666,14 @@ pub(super) async fn resolve_database_id(
   name: &str,
   budget: TimeoutBudget,
 ) -> PgResult<Option<DatabaseId>> {
-  if let Some(db_id) = engine.dir.borrow().database(tenant_id, name) {
-    return Ok(Some(db_id));
-  }
-  let db_li = engine
-    .catalog
-    .list_database_li(tenant_id, budget)
+  // A `Database`/`Tenant`/`All` invalidation keeps the resident name index
+  // readable but drops the residency mark. Refresh the whole tenant list first,
+  // so a renamed or removed database never resolves through a stale entry.
+  engine
+    .ensure_tenant_dbs_loaded(tenant_id, budget)
     .await
     .map_err(store_diag)?;
-  let mut dir = engine.dir.borrow_mut();
-  dir.apply_tenant_dbs(tenant_id, db_li);
-  Ok(dir.database(tenant_id, name))
+  Ok(engine.dir.borrow().database(tenant_id, name))
 }
 
 /// Ensures `tenant_store` has a role record using the engine kind constant.

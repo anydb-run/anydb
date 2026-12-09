@@ -35,6 +35,18 @@ impl EngineCtx {
       .map_or(0, |state| state.inv_gen)
   }
 
+  /// Registers an in-flight load of one scope and returns its generation.
+  ///
+  /// A cold scope has no `db_state` entry yet, so a concurrent full or tenant
+  /// invalidation would miss it and leave the generation at zero. Registering
+  /// the entry before the catalog read makes that invalidation bump this scope,
+  /// so the finished snapshot is never published as current.
+  #[inline]
+  fn begin_db_load(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+    let mut state = self.db_state.borrow_mut();
+    state.entry((tenant_id, db_id)).or_default().inv_gen
+  }
+
   /// Whether one database is already resident in the tenant catalog.
   #[inline]
   pub fn db_loaded(&self, tenant_id: TenantId, db_id: DatabaseId) -> bool {
@@ -98,11 +110,14 @@ impl EngineCtx {
     if self.db_loaded(tenant_id, db_id) {
       return Ok(false);
     }
-    let start_inv_gen = self.db_inv_gen(tenant_id, db_id);
-    let Some(loaded) =
-      catalog_store::load_database(&self.catalog, tenant_id, db_id, budget).await?
-    else {
-      self.evict_db_scope(tenant_id, db_id);
+    let start_inv_gen = self.begin_db_load(tenant_id, db_id);
+    let loaded = catalog_store::load_database(&self.catalog, tenant_id, db_id, budget).await?;
+    // Hand the core to concurrent tasks before publishing: an invalidation
+    // delivered while this snapshot was in flight must be observed by the
+    // generation fence instead of being overwritten by the stale read.
+    hio::yield_now().await;
+    let Some(loaded) = loaded else {
+      self.finish_missing_db(tenant_id, db_id, start_inv_gen);
       return Ok(false);
     };
     self.apply_loaded_db(tenant_id, db_id, loaded, start_inv_gen);
@@ -119,15 +134,34 @@ impl EngineCtx {
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let start_inv_gen = self.db_inv_gen(tenant_id, db_id);
-    let Some(loaded) =
-      catalog_store::load_database(&self.catalog, tenant_id, db_id, budget).await?
-    else {
-      self.evict_db_scope(tenant_id, db_id);
+    let start_inv_gen = self.begin_db_load(tenant_id, db_id);
+    let loaded = catalog_store::load_database(&self.catalog, tenant_id, db_id, budget).await?;
+    // Same publication barrier as [`Self::ensure_db_loaded`]: a newer
+    // generation may already be waiting to replace this snapshot.
+    hio::yield_now().await;
+    let Some(loaded) = loaded else {
+      self.finish_missing_db(tenant_id, db_id, start_inv_gen);
       return Ok(false);
     };
     self.apply_loaded_db(tenant_id, db_id, loaded, start_inv_gen);
     Ok(true)
+  }
+
+  /// Evicts a scope whose storage read found no database row.
+  ///
+  /// A drop that happened across the read already evicted the scope and
+  /// advanced its generation. Evicting again would destroy a database that a
+  /// newer generation recreated, so the eviction only runs when the captured
+  /// generation is still current.
+  fn finish_missing_db(&self, tenant_id: TenantId, db_id: DatabaseId, start_inv_gen: u64) {
+    let current = self
+      .db_state
+      .borrow()
+      .get(&(tenant_id, db_id))
+      .is_some_and(|state| state.inv_gen == start_inv_gen);
+    if current {
+      self.evict_db_scope(tenant_id, db_id);
+    }
   }
 
   /// Populates the tenant database name index used by `pg_database`.
@@ -160,6 +194,20 @@ impl EngineCtx {
     loaded: LoadedDb,
     start_inv_gen: u64,
   ) {
+    {
+      let state = self.db_state.borrow();
+      let Some(entry) = state.get(&(tenant_id, db_id)) else {
+        // A drop evicted the scope while the snapshot was in flight.
+        return;
+      };
+      if entry
+        .applied_inv_gen
+        .is_some_and(|applied| start_inv_gen < applied)
+      {
+        // A newer generation already published its own snapshot first.
+        return;
+      }
+    }
     let old_table_id_li: Vec<u64> = self
       .dir
       .borrow()
@@ -240,6 +288,7 @@ impl EngineCtx {
     let mut state = self.db_state.borrow_mut();
     let entry = state.entry((tenant_id, db_id)).or_default();
     entry.epoch = entry.epoch.max(epoch);
+    entry.applied_inv_gen = Some(start_inv_gen);
     entry.loaded = entry.inv_gen == start_inv_gen;
   }
 
@@ -257,14 +306,22 @@ impl EngineCtx {
     if dir.sequence_li(tenant_id, db_id).next().is_none() {
       return Vec::new();
     }
-    let next_li: Vec<SequenceSpecSig> = loaded
-      .sequence_li
-      .iter()
-      .map(SequenceSpecSig::from_entry)
-      .collect();
+    // Key the fresh specs by schema and name: a rename or a cross-schema move
+    // is a miss here even though every numeric field kept its old value.
+    let mut next_map: HashMap<(SchemaId, &str), SequenceSpecSig> = HashMap::default();
+    for entry in &loaded.sequence_li {
+      next_map.insert(
+        (entry.meta.schema_id, entry.meta.name.as_str()),
+        SequenceSpecSig::from_entry(entry),
+      );
+    }
     dir
       .sequence_li(tenant_id, db_id)
-      .filter(|entry| !next_li.contains(&SequenceSpecSig::from_entry(entry)))
+      .filter(|entry| {
+        next_map
+          .get(&(entry.meta.schema_id, entry.meta.name.as_str()))
+          .is_none_or(|next| *next != SequenceSpecSig::from_entry(entry))
+      })
       .map(|entry| (entry.meta.schema_id, entry.meta.name.clone()))
       .collect()
   }
@@ -275,8 +332,11 @@ impl EngineCtx {
   /// to the L1 cache and the schema proof. Resident `dir`, `tier2`,
   /// `plugin_reg`, `table_store` and `sequence` state stays untouched: the next
   /// entry point replaces it atomically, so an in-flight statement never sees an
-  /// empty directory. Only `drop_autoid` windows are dropped eagerly because a
-  /// removed or repartitioned table must not keep minting identifiers.
+  /// empty directory. `applied_inv_gen` stays unchanged: an in-flight load may
+  /// still publish its older snapshot, which is a valid view to read, while the
+  /// advanced `inv_gen` keeps the scope stale for the next entry point. Only
+  /// `drop_autoid` windows are dropped eagerly because a removed or repartitioned
+  /// table must not keep minting identifiers.
   pub(crate) fn mark_db_stale(
     &self,
     tenant_id: TenantId,
@@ -312,6 +372,7 @@ impl EngineCtx {
   pub(crate) fn evict_db_scope(&self, tenant_id: TenantId, db_id: DatabaseId) {
     let table_id_li = self.dir.borrow().table_id_li(tenant_id, db_id);
     self.dir.borrow_mut().evict_db(tenant_id, db_id);
+    self.acl.borrow_mut().clear_db(tenant_id, db_id);
     {
       let mut store = self.table_store.borrow_mut();
       for table_id in &table_id_li {
@@ -335,6 +396,10 @@ impl EngineCtx {
     let mut state = self.db_state.borrow_mut();
     let entry = state.entry((tenant_id, db_id)).or_default();
     entry.inv_gen = entry.inv_gen.saturating_add(1);
+    // The eviction, not an older in-flight snapshot, is the newest state of
+    // this generation. Fencing `applied_inv_gen` here stops a load that began
+    // before the drop from resurrecting the scope.
+    entry.applied_inv_gen = Some(entry.inv_gen);
     entry.loaded = false;
   }
 }
