@@ -211,3 +211,106 @@ fn resp3_aggregates_and_cjson_null_keep_their_shape() {
       .contains("RESP version must be 2 or 3.")
   );
 }
+
+#[test]
+fn setresp_switches_both_ways_and_accepts_numeric_text() {
+  use anydb_valkey_lua::LuaVm;
+  use hio_sync::AbortSource;
+
+  let abort = AbortSource::new();
+  let mut vm = LuaVm::new();
+  let row = vm
+    .eval(
+      b"redis.setresp(3) redis.setresp(2) return {true, false}",
+      &abort.token(),
+    )
+    .expect("downgrade inside one call");
+  assert_eq!(vm.resp_version(), RespVersion::Resp2);
+  assert_eq!(
+    row.to_reply(vm.resp_version()),
+    ScriptReply::Array(vec![ScriptReply::Integer(1), ScriptReply::NullBulk])
+  );
+
+  let flag = vm
+    .eval(
+      b"server.setresp(2) server.setresp(3) return true",
+      &abort.token(),
+    )
+    .expect("upgrade inside one call");
+  assert_eq!(vm.resp_version(), RespVersion::Resp3);
+  assert_eq!(flag.to_reply(vm.resp_version()), ScriptReply::Bool(true));
+
+  // Numeric text follows `script_lua.c:1490` and switches like a number.
+  vm.eval(b"redis.setresp('3') return 1", &abort.token())
+    .expect("numeric text upgrade");
+  assert_eq!(vm.resp_version(), RespVersion::Resp3);
+  vm.eval(b"server.setresp('2') return 1", &abort.token())
+    .expect("numeric text downgrade");
+  assert_eq!(vm.resp_version(), RespVersion::Resp2);
+}
+
+#[test]
+fn multi_line_status_error_and_big_number_are_cleaned() {
+  use anydb_valkey_lua::LuaVm;
+  use hio_sync::AbortSource;
+
+  let abort = AbortSource::new();
+  let mut vm = LuaVm::new();
+  let ok = vm
+    .eval(b"return { ok = 'a\\r\\nb' }", &abort.token())
+    .expect("ok table");
+  assert_eq!(
+    ok.to_reply(vm.resp_version()),
+    ScriptReply::Simple(b"a  b".to_vec())
+  );
+  let err = vm
+    .eval(b"return { err = 'c\\nd' }", &abort.token())
+    .expect("err table");
+  assert_eq!(
+    err.to_reply(vm.resp_version()),
+    ScriptReply::Error(b"c d".to_vec())
+  );
+  let big = vm
+    .eval(
+      b"redis.setresp(3) return { big_number = '1\\r\\n2' }",
+      &abort.token(),
+    )
+    .expect("big number table");
+  assert_eq!(
+    big.to_reply(vm.resp_version()),
+    ScriptReply::BigNumber(b"1  2".to_vec())
+  );
+}
+
+#[test]
+fn integer_and_boolean_keys_round_trip_through_map_and_set() {
+  let map = ScriptReply::Map(vec![
+    (ScriptReply::Bool(true), ScriptReply::Integer(1)),
+    (ScriptReply::Integer(7), ScriptReply::Integer(2)),
+    (ScriptReply::Bulk(b"k".to_vec()), ScriptReply::Integer(3)),
+  ]);
+  let ScriptReply::Map(pair_li) =
+    LuaValue::from_reply(&map, RespVersion::Resp3).to_reply(RespVersion::Resp3)
+  else {
+    panic!("map must stay a map");
+  };
+  // The Lua table is unordered, so compare entries without relying on order.
+  assert_eq!(pair_li.len(), 3);
+  for pair in [
+    (ScriptReply::Bool(true), ScriptReply::Integer(1)),
+    (ScriptReply::Integer(7), ScriptReply::Integer(2)),
+    (ScriptReply::Bulk(b"k".to_vec()), ScriptReply::Integer(3)),
+  ] {
+    assert!(pair_li.contains(&pair), "missing map entry {pair:?}");
+  }
+
+  let set = ScriptReply::Set(vec![ScriptReply::Integer(7), ScriptReply::Bool(false)]);
+  let ScriptReply::Set(item_li) =
+    LuaValue::from_reply(&set, RespVersion::Resp3).to_reply(RespVersion::Resp3)
+  else {
+    panic!("set must stay a set");
+  };
+  assert_eq!(item_li.len(), 2);
+  assert!(item_li.contains(&ScriptReply::Integer(7)));
+  assert!(item_li.contains(&ScriptReply::Bool(false)));
+}

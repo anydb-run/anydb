@@ -87,6 +87,66 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvTenantStore<B> {
     Ok(Tso::new(commit_ts))
   }
 
+  /// Inserts one tenant primary row and its routing-name index only when the
+  /// tenant does not exist yet.
+  ///
+  /// Both rows are read at one snapshot, so a sibling bootstrap that already
+  /// created the tenant is returned untouched instead of being overwritten.
+  /// Both writes carry `Assertion::NotExist`, so a concurrent claim on either
+  /// row fails the commit instead of replacing an operator policy
+  /// (`timeout_ceiling`, `max_conn`, `require_tls`, `enabled_engine_set`).
+  /// Child allocation, role, ACL and binding prefixes are never scanned.
+  pub async fn ensure_tenant(
+    &self,
+    meta: &TenantMeta,
+    budget: TimeoutBudget,
+  ) -> Result<TenantMeta> {
+    let tenant_id = meta.tenant_id;
+    let main_key = tenant_key(tenant_id);
+    let name_key = tenant_name_key(meta.name.as_str());
+    let start_ts = self.backend.tso().await?;
+    let main_raw = self.get_one(&main_key, start_ts, budget).await?;
+    let name_owner = self
+      .get_one(&name_key, start_ts, budget)
+      .await?
+      .map(|raw| decode_u64_be(&raw))
+      .transpose()?;
+    if let Some(raw) = main_raw {
+      let row = TenantMetaRow::decode(&raw)?;
+      if row.meta.tenant_id != tenant_id {
+        return Err(Error::CorruptKey);
+      }
+      if let Some(owner) = name_owner
+        && owner != tenant_id.get()
+      {
+        return Err(Error::TenantNameTaken {
+          name: meta.name.to_string(),
+          owner_id: TenantId::new(owner),
+        });
+      }
+      return Ok(row.meta);
+    }
+    if let Some(owner) = name_owner {
+      return Err(Error::TenantNameTaken {
+        name: meta.name.to_string(),
+        owner_id: TenantId::new(owner),
+      });
+    }
+    let row = TenantMetaRow {
+      meta: meta.clone(),
+      commit_ts: Tso::ZERO,
+    };
+    let mutation_li = vec![
+      MutationEntry::put(&main_key, &row.encode()?).with_assertion(Assertion::NotExist),
+      MutationEntry::put(&name_key, &tenant_id.get().to_be_bytes())
+        .with_assertion(Assertion::NotExist),
+    ];
+    self
+      .mutate(start_ts, mutation_li, &main_key, budget)
+      .await?;
+    Ok(meta.clone())
+  }
+
   /// Loads one tenant descriptor.
   pub async fn get_tenant(
     &self,

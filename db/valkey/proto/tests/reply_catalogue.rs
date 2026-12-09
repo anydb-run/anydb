@@ -5,7 +5,7 @@ use anydb_valkey_proto::{
   put_bignum, put_blob_error, put_bool, put_bulk, put_busy, put_busygroup, put_busykey, put_double,
   put_err_code, put_err_msg, put_err_reply, put_error, put_integer, put_loading, put_map_len,
   put_misconf, put_noauth, put_noperm, put_noproto, put_null, put_ok, put_pong, put_push_len,
-  put_queued, put_set_len, put_simple, put_verbatim, put_wrongtype,
+  put_queued, put_reply_frame, put_set_len, put_simple, put_verbatim, put_wrongtype,
 };
 use hio_buf::LocalBufMut;
 
@@ -305,6 +305,78 @@ fn blob_error_resp2_sanitizes_line_breaks() {
     wire(|out| put_blob_error(out, RespVersion::Resp3, b"ERR bad\r\n")).as_slice(),
     b"!9\r\nERR bad\r\n\r\n"
   );
+}
+
+#[test]
+fn reply_frame_downgrades_nested_aggregates() {
+  let nested = RespFrame::Map(Some(vec![
+    (
+      RespFrame::Bulk(Some(b"m")),
+      RespFrame::Map(Some(vec![(
+        RespFrame::Bulk(Some(b"k")),
+        RespFrame::Bool(true),
+      )])),
+    ),
+    (
+      RespFrame::Bulk(Some(b"s")),
+      RespFrame::Set(Some(vec![RespFrame::Integer(1), RespFrame::Integer(2)])),
+    ),
+    (
+      RespFrame::Bulk(Some(b"p")),
+      RespFrame::Push(vec![RespFrame::Bulk(Some(b"msg"))]),
+    ),
+  ]));
+  assert_eq!(
+    wire(|out| put_reply_frame(out, &nested, RespVersion::Resp3)).as_slice(),
+    b"%3\r\n$1\r\nm\r\n%1\r\n$1\r\nk\r\n#t\r\n$1\r\ns\r\n~2\r\n:1\r\n:2\r\n$1\r\np\r\n>1\r\n$3\r\nmsg\r\n"
+  );
+  // RESP2 flattens the map to a six-element array and downgrades set/push/bool.
+  assert_eq!(
+    wire(|out| put_reply_frame(out, &nested, RespVersion::Resp2)).as_slice(),
+    b"*6\r\n$1\r\nm\r\n*2\r\n$1\r\nk\r\n:1\r\n$1\r\ns\r\n*2\r\n:1\r\n:2\r\n$1\r\np\r\n*1\r\n$3\r\nmsg\r\n"
+  );
+}
+
+#[test]
+fn reply_frame_skips_attributes_under_resp2() {
+  let attribute =
+    RespFrame::Attribute(vec![(RespFrame::Bulk(Some(b"ttl")), RespFrame::Integer(5))]);
+  assert!(wire(|out| put_reply_frame(out, &attribute, RespVersion::Resp2)).is_empty());
+  assert_eq!(
+    wire(|out| put_reply_frame(out, &attribute, RespVersion::Resp3)).as_slice(),
+    b"|1\r\n$3\r\nttl\r\n:5\r\n"
+  );
+}
+
+#[test]
+fn reply_frame_verbatim_strips_the_format_header_under_resp2() {
+  let frame = RespFrame::Verbatim(b"txt:body");
+  assert_eq!(
+    wire(|out| put_reply_frame(out, &frame, RespVersion::Resp2)).as_slice(),
+    b"$4\r\nbody\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_reply_frame(out, &frame, RespVersion::Resp3)).as_slice(),
+    b"=8\r\ntxt:body\r\n"
+  );
+}
+
+#[test]
+fn reply_frame_downgrades_scalars_under_resp2() {
+  let case_li = [
+    (RespFrame::Double(2.5), b"$3\r\n2.5\r\n".as_slice()),
+    (RespFrame::BigNumber(b"123"), b"$3\r\n123\r\n"),
+    (
+      RespFrame::BlobError(b"ERR bad\r\n+INJECTED"),
+      b"-ERR bad  +INJECTED\r\n",
+    ),
+  ];
+  for (frame, expected) in case_li {
+    assert_eq!(
+      wire(|out| put_reply_frame(out, &frame, RespVersion::Resp2)).as_slice(),
+      expected
+    );
+  }
 }
 
 #[test]

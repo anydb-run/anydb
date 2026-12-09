@@ -136,3 +136,120 @@ async fn lua_eval_and_fcall_isolate_per_call_resp_version_for_resp2_and_resp3_cl
   .await;
   assert_eq!(ro_ok, b"#t\r\n");
 }
+
+#[hio::test]
+async fn lua_setresp_accepts_numeric_text_and_switches_both_ways() {
+  let server = mock_server();
+  let mut resp3 = authed_session(&server, RespVersion::Resp3, 3).await;
+  let upgraded = run_ok(
+    &server,
+    &mut resp3,
+    &["EVAL", "redis.setresp('3') return true", "0"],
+  )
+  .await;
+  assert_eq!(upgraded, b"#t\r\n");
+  let downgraded = run_ok(
+    &server,
+    &mut resp3,
+    &[
+      "EVAL",
+      "server.setresp(3) server.setresp('2') return true",
+      "0",
+    ],
+  )
+  .await;
+  assert_eq!(downgraded, b":1\r\n");
+}
+
+#[hio::test]
+async fn lua_multi_line_text_and_raised_errors_stay_single_line() {
+  let server = mock_server();
+  let mut session = authed_session(&server, RespVersion::Resp3, 4).await;
+  assert_eq!(
+    run_ok(
+      &server,
+      &mut session,
+      &["EVAL", "return { ok = 'a\\r\\nb' }", "0"]
+    )
+    .await,
+    b"+a  b\r\n"
+  );
+  assert_eq!(
+    run_ok(
+      &server,
+      &mut session,
+      &["EVAL", "return { err = 'c\\nd' }", "0"]
+    )
+    .await,
+    b"-c d\r\n"
+  );
+  assert_eq!(
+    run_ok(
+      &server,
+      &mut session,
+      &[
+        "EVAL",
+        "redis.setresp(3) return { big_number = '1\\r\\n2' }",
+        "0",
+      ],
+    )
+    .await,
+    b"(1  2\r\n"
+  );
+
+  // A raised error carrying a newline must stay one frame, not break the stream.
+  let raised = run_ok(
+    &server,
+    &mut session,
+    &["EVAL", "error('line1\\nline2')", "0"],
+  )
+  .await;
+  assert!(
+    raised.starts_with(b"-ERR "),
+    "unexpected raised reply: {:?}",
+    String::from_utf8_lossy(&raised)
+  );
+  assert_eq!(raised.iter().filter(|byte| **byte == b'\n').count(), 1);
+  assert!(raised.ends_with(b"\r\n"));
+}
+
+#[hio::test]
+async fn lua_map_and_set_keep_integer_and_boolean_keys() {
+  let server = mock_server();
+  let mut session = authed_session(&server, RespVersion::Resp3, 5).await;
+  let map = run_ok(
+    &server,
+    &mut session,
+    &[
+      "EVAL",
+      "redis.setresp(3) return { map = { [true] = 'yes', [7] = 'seven' } }",
+      "0",
+    ],
+  )
+  .await;
+  let map_text = String::from_utf8_lossy(&map);
+  assert!(
+    map_text.starts_with("%2\r\n"),
+    "unexpected map: {map_text:?}"
+  );
+  assert!(map_text.contains("#t\r\n$3\r\nyes\r\n"));
+  assert!(map_text.contains(":7\r\n$5\r\nseven\r\n"));
+
+  let set = run_ok(
+    &server,
+    &mut session,
+    &[
+      "EVAL",
+      "redis.setresp(3) return { set = { [true] = true, [7] = true } }",
+      "0",
+    ],
+  )
+  .await;
+  let set_text = String::from_utf8_lossy(&set);
+  assert!(
+    set_text.starts_with("~2\r\n"),
+    "unexpected set: {set_text:?}"
+  );
+  assert!(set_text.contains("#t\r\n"));
+  assert!(set_text.contains(":7\r\n"));
+}

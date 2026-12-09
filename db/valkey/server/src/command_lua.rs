@@ -6,7 +6,7 @@ use std::{rc::Rc, time::Instant};
 use anydb_base::{DatabaseId, Error, TenantId};
 use anydb_valkey_lua::{
   AsyncLuaHostSpi, Error as LuaError, FcallArgs, FunctionRegistry, LuaKey, LuaTable, LuaValue,
-  LuaVm, Result as LuaResult, ScriptReply, ScriptStore,
+  LuaVm, Result as LuaResult, ScriptReply, ScriptStore, clean_line,
 };
 use anydb_valkey_proto::{CmdArg, RespVersion};
 use hio::sync::AbortToken;
@@ -459,18 +459,19 @@ fn lua_cmd_err(is_pcall: bool, msg: &[u8]) -> LuaResult<LuaValue> {
 }
 
 fn lua_err_reply(err: &LuaError) -> ScriptReply {
-  match err {
+  let body = match err {
     LuaError::Raised(msg) => {
       if msg.starts_with("NOPERM ") || msg.starts_with("ERR ") || msg.starts_with("WRONGTYPE ") {
-        ScriptReply::Error(msg.as_bytes().to_vec())
+        msg.as_bytes().to_vec()
       } else {
-        ScriptReply::Error(format!("ERR {msg}").into_bytes())
+        format!("ERR {msg}").into_bytes()
       }
     }
-    LuaError::NoScript => ScriptReply::error(b"NOSCRIPT No matching script. Please use EVAL."),
-    LuaError::Runtime("function not found") => ScriptReply::error(b"ERR Function not found"),
-    other => ScriptReply::Error(format!("ERR {other}").into_bytes()),
-  }
+    LuaError::NoScript => b"NOSCRIPT No matching script. Please use EVAL.".to_vec(),
+    LuaError::Runtime("function not found") => b"ERR Function not found".to_vec(),
+    other => format!("ERR {other}").into_bytes(),
+  };
+  ScriptReply::Error(clean_line(&body))
 }
 
 fn format_function_list(
