@@ -29,8 +29,8 @@ pub use reply::{
   ErrReply, put_array_len, put_attribute_len, put_bignum, put_blob_error, put_bool, put_bulk,
   put_busy, put_busygroup, put_busykey, put_double, put_err_code, put_err_msg, put_err_reply,
   put_error, put_integer, put_loading, put_map_len, put_misconf, put_noauth, put_noperm,
-  put_noproto, put_null, put_ok, put_pong, put_push_len, put_queued, put_set_len, put_simple,
-  put_verbatim, put_wrongtype,
+  put_noproto, put_null, put_ok, put_pong, put_push_len, put_queued, put_reply_frame, put_set_len,
+  put_simple, put_verbatim, put_wrongtype,
 };
 
 /// Default Valkey listener port (`6379`).

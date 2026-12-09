@@ -4,6 +4,8 @@
 //! runtime materializes this owned tree and lets the session encoder copy it
 //! into the connection buffer.
 
+use core::str::from_utf8;
+
 use anydb_valkey_proto::{RespFrame, RespVersion};
 
 use crate::{
@@ -90,50 +92,117 @@ impl ScriptReply {
 }
 
 impl LuaValue {
-  /// Projects one script value onto its RESP reply.
+  /// Projects one script value onto its RESP reply under `version`.
   #[must_use]
   pub fn to_reply(&self, version: RespVersion) -> ScriptReply {
     match self {
-      Self::Nil | Self::Bool(false) => null_bulk(version),
-      Self::Bool(true) => ScriptReply::Integer(1),
+      Self::Nil | Self::Null => null_bulk(version),
+      Self::Bool(false) => match version {
+        RespVersion::Resp2 => ScriptReply::NullBulk,
+        RespVersion::Resp3 => ScriptReply::Bool(false),
+      },
+      Self::Bool(true) => match version {
+        RespVersion::Resp2 => ScriptReply::Integer(1),
+        RespVersion::Resp3 => ScriptReply::Bool(true),
+      },
       Self::Number(raw) => ScriptReply::Integer(*raw as i64),
       Self::Str(raw) => ScriptReply::Bulk(raw.to_vec()),
       Self::Table(table) => table_reply(table, version),
     }
   }
 
-  /// Converts one RESP reply into the value a script observes.
+  /// Converts one RESP reply into the Lua value observed at `version`.
   #[must_use]
   pub fn from_reply(reply: &ScriptReply, version: RespVersion) -> Self {
     match reply {
-      ScriptReply::Null | ScriptReply::NullBulk | ScriptReply::NullArray => Self::Bool(false),
+      ScriptReply::Null | ScriptReply::NullBulk | ScriptReply::NullArray => match version {
+        RespVersion::Resp2 => Self::Bool(false),
+        RespVersion::Resp3 => Self::Nil,
+      },
       ScriptReply::Bool(raw) => match version {
         RespVersion::Resp2 => Self::Number(if *raw { 1.0 } else { 0.0 }),
         RespVersion::Resp3 => Self::Bool(*raw),
       },
       ScriptReply::Integer(raw) => Self::Number(*raw as f64),
-      ScriptReply::Double(raw) => Self::Number(*raw),
-      ScriptReply::Bulk(raw) | ScriptReply::BigNumber(raw) | ScriptReply::Verbatim(raw) => {
-        Self::bytes(raw)
-      }
+      ScriptReply::Double(raw) => match version {
+        RespVersion::Resp2 => Self::bytes(number_text(*raw).as_bytes()),
+        RespVersion::Resp3 => field_table(b"double", Self::Number(*raw)),
+      },
+      ScriptReply::BigNumber(raw) => match version {
+        RespVersion::Resp2 => Self::bytes(raw),
+        RespVersion::Resp3 => field_table(b"big_number", Self::bytes(raw)),
+      },
+      ScriptReply::Verbatim(raw) => verbatim_to_lua(raw, version),
+      ScriptReply::Bulk(raw) => Self::bytes(raw),
       ScriptReply::Simple(raw) => status_table(raw),
       ScriptReply::Error(raw) | ScriptReply::BlobError(raw) => error_table(raw),
-      ScriptReply::Array(item_li) | ScriptReply::Set(item_li) => Self::Table(Box::new(
-        LuaTable::from_array(item_li.iter().map(|item| Self::from_reply(item, version))),
-      )),
-      ScriptReply::Map(pair_li) => {
-        let mut table = LuaTable::new();
-        for (key, value) in pair_li {
-          let key = match Self::from_reply(key, version) {
-            Self::Str(raw) => LuaKey::Str(raw),
-            Self::Number(raw) => LuaKey::number(raw),
-            Self::Bool(raw) => LuaKey::Bool(raw),
-            Self::Nil | Self::Table(_) => continue,
-          };
-          table.set_key(key, Self::from_reply(value, version));
+      ScriptReply::Array(item_li) => Self::Table(Box::new(LuaTable::from_array(
+        item_li.iter().map(|item| Self::from_reply(item, version)),
+      ))),
+      ScriptReply::Set(item_li) => match version {
+        RespVersion::Resp2 => Self::Table(Box::new(LuaTable::from_array(
+          item_li.iter().map(|item| Self::from_reply(item, version)),
+        ))),
+        RespVersion::Resp3 => {
+          let mut set = LuaTable::new();
+          for item in item_li {
+            if let Some(key) = lua_key_from_reply(item, version) {
+              set.set_key(key, Self::Bool(true));
+            }
+          }
+          field_table(b"set", Self::Table(Box::new(set)))
         }
-        Self::Table(Box::new(table))
-      }
+      },
+      ScriptReply::Map(pair_li) => match version {
+        RespVersion::Resp2 => {
+          let mut flat = Vec::with_capacity(pair_li.len() * 2);
+          for (key, value) in pair_li {
+            flat.push(Self::from_reply(key, version));
+            flat.push(Self::from_reply(value, version));
+          }
+          Self::Table(Box::new(LuaTable::from_array(flat)))
+        }
+        RespVersion::Resp3 => {
+          let mut map = LuaTable::new();
+          for (key, value) in pair_li {
+            if let Some(lua_key) = lua_key_from_reply(key, version) {
+              map.set_key(lua_key, Self::from_reply(value, version));
+            }
+          }
+          field_table(b"map", Self::Table(Box::new(map)))
+        }
+      },
+    }
+  }
+}
+
+fn field_table(name: &[u8], value: LuaValue) -> LuaValue {
+  let mut table = LuaTable::new();
+  table.set_key(LuaKey::text(name), value);
+  LuaValue::Table(Box::new(table))
+}
+
+fn lua_key_from_reply(reply: &ScriptReply, version: RespVersion) -> Option<LuaKey> {
+  match LuaValue::from_reply(reply, version) {
+    LuaValue::Str(raw) => Some(LuaKey::Str(raw)),
+    LuaValue::Number(raw) => Some(LuaKey::number(raw)),
+    LuaValue::Bool(raw) => Some(LuaKey::Bool(raw)),
+    LuaValue::Nil | LuaValue::Null | LuaValue::Table(_) => None,
+  }
+}
+
+fn verbatim_to_lua(raw: &[u8], version: RespVersion) -> LuaValue {
+  if raw.len() < 4 || raw[3] != b':' {
+    return LuaValue::bytes(raw);
+  }
+  let (fmt, body) = (&raw[..3], &raw[4..]);
+  match version {
+    RespVersion::Resp2 => LuaValue::bytes(body),
+    RespVersion::Resp3 => {
+      let mut inner = LuaTable::new();
+      inner.set_key(LuaKey::text(b"format"), LuaValue::bytes(fmt));
+      inner.set_key(LuaKey::text(b"string"), LuaValue::bytes(body));
+      field_table(b"verbatim_string", LuaValue::Table(Box::new(inner)))
     }
   }
 }
@@ -161,6 +230,14 @@ fn null_bulk(version: RespVersion) -> ScriptReply {
   }
 }
 
+fn key_to_bulk(key: &LuaKey) -> ScriptReply {
+  match key {
+    LuaKey::Bool(raw) => ScriptReply::Bulk(raw.to_string().into_bytes()),
+    LuaKey::Number(raw) => ScriptReply::Bulk(number_text(*raw).into_bytes()),
+    LuaKey::Str(raw) => ScriptReply::Bulk(raw.to_vec()),
+  }
+}
+
 fn table_reply(table: &LuaTable, version: RespVersion) -> ScriptReply {
   if let Some(LuaValue::Str(raw)) = table.get_key(&LuaKey::text(b"err")) {
     return ScriptReply::Error(raw.to_vec());
@@ -168,20 +245,50 @@ fn table_reply(table: &LuaTable, version: RespVersion) -> ScriptReply {
   if let Some(LuaValue::Str(raw)) = table.get_key(&LuaKey::text(b"ok")) {
     return ScriptReply::Simple(raw.to_vec());
   }
-  if let Some(LuaValue::Table(map)) = table.get_key(&LuaKey::text(b"map")) {
-    return ScriptReply::Map(
-      map
-        .entry_li()
-        .map(|(key, value)| {
-          let key_reply = match key {
-            LuaKey::Bool(raw) => ScriptReply::Bulk(raw.to_string().into_bytes()),
-            LuaKey::Number(raw) => ScriptReply::Bulk(number_text(*raw).into_bytes()),
-            LuaKey::Str(raw) => ScriptReply::Bulk(raw.to_vec()),
-          };
-          (key_reply, value.to_reply(version))
-        })
-        .collect(),
-    );
+  if version == RespVersion::Resp3 {
+    if let Some(double_val) = table.get_key(&LuaKey::text(b"double")) {
+      if let Some(raw) = double_val.as_number() {
+        return ScriptReply::Double(raw);
+      }
+      if let Some(text) = double_val.as_bytes().and_then(|raw| from_utf8(raw).ok())
+        && let Ok(parsed) = text.trim().parse::<f64>()
+      {
+        return ScriptReply::Double(parsed);
+      }
+    }
+    if let Some(LuaValue::Str(raw)) = table.get_key(&LuaKey::text(b"big_number")) {
+      return ScriptReply::BigNumber(raw.to_vec());
+    }
+    if let Some(LuaValue::Table(verb)) = table.get_key(&LuaKey::text(b"verbatim_string"))
+      && let (Some(LuaValue::Str(fmt)), Some(LuaValue::Str(body))) = (
+        verb.get_key(&LuaKey::text(b"format")),
+        verb.get_key(&LuaKey::text(b"string")),
+      )
+      && fmt.len() == 3
+    {
+      let mut out = Vec::with_capacity(fmt.len() + 1 + body.len());
+      out.extend_from_slice(fmt);
+      out.push(b':');
+      out.extend_from_slice(body);
+      return ScriptReply::Verbatim(out);
+    }
+    if let Some(LuaValue::Table(map)) = table.get_key(&LuaKey::text(b"map")) {
+      return ScriptReply::Map(
+        map
+          .entry_li()
+          .map(|(key, value)| (key_to_bulk(key), value.to_reply(version)))
+          .collect(),
+      );
+    }
+    if let Some(LuaValue::Table(set)) = table.get_key(&LuaKey::text(b"set")) {
+      return ScriptReply::Set(
+        set
+          .entry_li()
+          .filter(|(_, value)| value.truthy())
+          .map(|(key, _)| key_to_bulk(key))
+          .collect(),
+      );
+    }
   }
   let len = table.array_len();
   let mut item_li = Vec::with_capacity(len);

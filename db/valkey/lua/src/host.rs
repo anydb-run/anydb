@@ -11,6 +11,8 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
+use anydb_valkey_proto::RespVersion;
+
 use crate::{Error, Result, value::LuaValue};
 
 /// One command suspended on the async host.
@@ -44,6 +46,8 @@ pub trait AsyncLuaHostSpi {
   ) -> impl Future<Output = Result<LuaValue>> + '_;
   /// Records one script log line.
   fn log(&mut self, level: i32, msg: &[u8]);
+  /// Updates the active RESP dialect requested by `redis.setresp` / `server.setresp`.
+  fn set_resp(&mut self, _version: RespVersion) {}
 }
 
 /// Host used when a script does not need engine callbacks.

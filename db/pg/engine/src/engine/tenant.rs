@@ -474,11 +474,11 @@ impl EngineCtx {
       .borrow()
       .database(tenant_id, name)
       .unwrap_or_else(|| DatabaseId::new(seed_id(&format!("{}.db", tenant_id.get()), name)));
-    if let Some(meta) = self
+    let (meta_opt, read_ts) = self
       .catalog
-      .get_database(tenant_id, candidate_id, TimeoutBudget::empty())
-      .await?
-    {
+      .get_database_with_ts(tenant_id, candidate_id, TimeoutBudget::empty())
+      .await?;
+    if let Some(meta) = meta_opt {
       let public_schema = SchemaMeta {
         schema_id: DEFAULT_SCHEMA_ID,
         db_id: meta.db_id,
@@ -508,6 +508,7 @@ impl EngineCtx {
         .dir
         .borrow_mut()
         .insert_database_meta(tenant_id, meta.clone());
+      self.record_db_created(tenant_id, meta.db_id, read_ts);
       self.invalidate_tenant_cache(tenant_id);
       return Ok(meta);
     }
@@ -559,9 +560,9 @@ impl EngineCtx {
       .get_tenant(tenant_id, budget)
       .await?
       .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
-    self
+    let create_ts = self
       .catalog
-      .register_database(tenant_id, &meta, tenant, budget)
+      .register_database_ts(tenant_id, &meta, tenant, budget)
       .await?;
     let public_schema = SchemaMeta {
       schema_id: DEFAULT_SCHEMA_ID,
@@ -575,6 +576,7 @@ impl EngineCtx {
       dir.insert_database_meta(tenant_id, meta.clone());
       dir.insert_schema(tenant_id, public_schema);
     }
+    self.record_db_created(tenant_id, db_id, create_ts);
     self.invalidate_tenant_cache(tenant_id);
     let _ = self.bump_catalog_epoch(tenant_id, db_id, None);
     Ok(meta)

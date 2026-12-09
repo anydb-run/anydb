@@ -96,6 +96,29 @@ impl EngineCtx {
     next
   }
 
+  /// Records the storage TSO proving `(tenant_id, db_id)` exists.
+  pub(crate) fn record_db_created(&self, tenant_id: TenantId, db_id: DatabaseId, create_ts: Tso) {
+    let mut state = self.db_state.borrow_mut();
+    let entry = state.entry((tenant_id, db_id)).or_default();
+    entry.exist_ts = entry.exist_ts.max(create_ts);
+  }
+
+  /// Whether a `DatabaseDropped` invalidation at `drop_ts` is causally older
+  /// than a recreation already observed in storage.
+  pub(crate) fn is_stale_db_drop(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    drop_ts: Tso,
+  ) -> bool {
+    drop_ts != Tso::ZERO
+      && self
+        .db_state
+        .borrow()
+        .get(&(tenant_id, db_id))
+        .is_some_and(|state| state.exist_ts >= drop_ts)
+  }
+
   /// Loads one database on demand, returning whether it was cold.
   ///
   /// The caller must own no `dir` borrow across the await. The resident view is
@@ -111,13 +134,14 @@ impl EngineCtx {
       return Ok(false);
     }
     let start_inv_gen = self.begin_db_load(tenant_id, db_id);
-    let loaded = catalog_store::load_database(&self.catalog, tenant_id, db_id, budget).await?;
+    let (loaded, read_ts) =
+      catalog_store::load_database(&self.catalog, tenant_id, db_id, budget).await?;
     // Hand the core to concurrent tasks before publishing: an invalidation
     // delivered while this snapshot was in flight must be observed by the
     // generation fence instead of being overwritten by the stale read.
     hio::yield_now().await;
     let Some(loaded) = loaded else {
-      self.finish_missing_db(tenant_id, db_id, start_inv_gen);
+      self.finish_missing_db(tenant_id, db_id, start_inv_gen, read_ts);
       return Ok(false);
     };
     self.apply_loaded_db(tenant_id, db_id, loaded, start_inv_gen);
@@ -129,15 +153,23 @@ impl EngineCtx {
   /// A drop that happened across the read already evicted the scope and
   /// advanced its generation. Evicting again would destroy a database that a
   /// newer generation recreated, so the eviction only runs when the captured
-  /// generation is still current.
-  fn finish_missing_db(&self, tenant_id: TenantId, db_id: DatabaseId, start_inv_gen: u64) {
-    let current = self
+  /// generation is still current and no newer existence TSO was recorded.
+  fn finish_missing_db(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    start_inv_gen: u64,
+    missing_ts: Tso,
+  ) {
+    let should_evict = self
       .db_state
       .borrow()
       .get(&(tenant_id, db_id))
-      .is_some_and(|state| state.inv_gen == start_inv_gen);
-    if current {
-      self.evict_db_scope(tenant_id, db_id);
+      .is_some_and(|state| {
+        state.inv_gen == start_inv_gen && (missing_ts == Tso::ZERO || state.exist_ts < missing_ts)
+      });
+    if should_evict {
+      self.evict_db_scope_at(tenant_id, db_id, missing_ts);
     }
   }
 
@@ -182,6 +214,14 @@ impl EngineCtx {
         .is_some_and(|applied| start_inv_gen < applied)
       {
         // A newer generation already published its own snapshot first.
+        return;
+      }
+      if entry
+        .evicted_inv_gen
+        .is_some_and(|evicted| start_inv_gen < evicted)
+        && (entry.dropped_ts == Tso::ZERO || loaded.read_ts <= entry.dropped_ts)
+      {
+        // A drop at or after this snapshot's read TSO evicted the scope; block resurrection.
         return;
       }
     }
@@ -263,6 +303,7 @@ impl EngineCtx {
     let entry = state.entry((tenant_id, db_id)).or_default();
     entry.epoch = entry.epoch.max(epoch);
     entry.applied_inv_gen = Some(start_inv_gen);
+    entry.exist_ts = entry.exist_ts.max(loaded.read_ts);
     entry.loaded = entry.inv_gen == start_inv_gen;
   }
 
@@ -348,6 +389,11 @@ impl EngineCtx {
   /// Only a dropped database may destroy resident memory. The generation bump
   /// prevents a loader that started before the drop from resurrecting it.
   pub(crate) fn evict_db_scope(&self, tenant_id: TenantId, db_id: DatabaseId) {
+    self.evict_db_scope_at(tenant_id, db_id, Tso::ZERO);
+  }
+
+  /// Evicts one database at storage timestamp `drop_ts` and fences older reads.
+  pub(crate) fn evict_db_scope_at(&self, tenant_id: TenantId, db_id: DatabaseId, drop_ts: Tso) {
     let table_id_li = self.dir.borrow().table_id_li(tenant_id, db_id);
     self.dir.borrow_mut().evict_db(tenant_id, db_id);
     self.acl.borrow_mut().clear_db(tenant_id, db_id);
@@ -374,10 +420,13 @@ impl EngineCtx {
     let mut state = self.db_state.borrow_mut();
     let entry = state.entry((tenant_id, db_id)).or_default();
     entry.inv_gen = entry.inv_gen.saturating_add(1);
-    // The eviction, not an older in-flight snapshot, is the newest state of
-    // this generation. Fencing `applied_inv_gen` here stops a load that began
-    // before the drop from resurrecting the scope.
-    entry.applied_inv_gen = Some(entry.inv_gen);
+    entry.evicted_inv_gen = Some(entry.inv_gen);
+    entry.dropped_ts = if drop_ts == Tso::ZERO {
+      Tso::ZERO
+    } else {
+      entry.dropped_ts.max(drop_ts)
+    };
+    entry.exist_ts = Tso::ZERO;
     entry.loaded = false;
   }
 }

@@ -33,7 +33,7 @@ use anydb_autoid::{
 use anydb_base::{
   AuthCredential, ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, NodeId,
   RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
-  TimeoutCeiling, UsageSlice, now_ms,
+  TimeoutCeiling, Tso, UsageSlice, now_ms,
 };
 use anydb_catalog::{
   AdvisoryLockManager, CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta,
@@ -374,6 +374,12 @@ struct DbState {
   /// A load that finishes after a newer generation already applied is skipped
   /// instead of rolling the resident view back to its older snapshot.
   applied_inv_gen: Option<u64>,
+  /// Generation at which `evict_db_scope_at` evicted this scope.
+  evicted_inv_gen: Option<u64>,
+  /// Highest storage TSO that observed this database existing in TiKV.
+  exist_ts: Tso,
+  /// Highest `DatabaseDropped` commit TSO applied to this scope.
+  dropped_ts: Tso,
   /// Whether the resident objects match the latest committed catalog.
   loaded: bool,
 }

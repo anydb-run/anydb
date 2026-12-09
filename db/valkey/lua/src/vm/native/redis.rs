@@ -2,6 +2,8 @@
 
 use std::rc::Rc;
 
+use anydb_valkey_proto::RespVersion;
+
 use super::{arg, bytes_arg, err_table, number_arg};
 use crate::{
   Error, Result,
@@ -77,7 +79,10 @@ pub(super) fn invoke<H: AsyncLuaHostSpi>(
     }
     Native::RedisErrorReply => vec![reply_table(b"err", &bytes_arg(arg_li, 0)?)],
     Native::RedisStatusReply => vec![reply_table(b"ok", &bytes_arg(arg_li, 0)?)],
-    Native::RedisSetResp => Vec::new(),
+    Native::RedisSetResp => {
+      set_resp(ctx, arg_li)?;
+      Vec::new()
+    }
     Native::RedisReplicateCommands => vec![Value::Bool(true)],
     Native::RedisSetRepl => Vec::new(),
     Native::RedisRegisterFunction => {
@@ -115,6 +120,19 @@ fn call_host<H: AsyncLuaHostSpi>(
       }
     }
   }
+}
+
+fn set_resp<H: AsyncLuaHostSpi>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<()> {
+  let [arg_val] = arg_li else {
+    return Err(Error::Runtime("server.setresp() requires one argument."));
+  };
+  let version = match arg_val {
+    Value::Number(raw) if *raw == 2.0 => RespVersion::Resp2,
+    Value::Number(raw) if *raw == 3.0 => RespVersion::Resp3,
+    _ => return Err(Error::Runtime("RESP version must be 2 or 3.")),
+  };
+  ctx.set_resp_version(version);
+  Ok(())
 }
 
 fn reply_table(field: &[u8], raw: &[u8]) -> Value {

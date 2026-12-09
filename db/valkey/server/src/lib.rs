@@ -13,6 +13,7 @@ mod acl_category;
 mod acl_host;
 mod auth;
 mod backend;
+mod bootstrap;
 mod command;
 mod command_acl;
 mod command_admin;
@@ -44,6 +45,7 @@ pub use auth::{
 #[cfg(feature = "mock")]
 pub use backend::SharedMockValkey;
 pub use backend::{ActiveSessionTable, TiKvClient, ValkeyTikvCfg, ValkeyTikvConn, connect_tikv};
+pub use bootstrap::{ValkeyBootstrapReq, bootstrap_default_valkey};
 pub use command::SessionControl;
 pub use error::{Error, Result};
 pub use module::{LISTEN_PORT, ValkeyCore, ValkeyModule};

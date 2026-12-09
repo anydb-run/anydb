@@ -13,6 +13,7 @@ use std::{
 use anydb_base::{DatabaseId, EngineKind, SchemaId, TenantId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_kv::KvClient;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -302,10 +303,14 @@ async fn drop_stored_database(
   tenant_id: TenantId,
   db_id: DatabaseId,
 ) -> Result<(), String> {
-  delete_stored_database(engine, tenant_id, db_id).await?;
+  let drop_ts = engine
+    .catalog
+    .delete_database_ts(tenant_id, db_id, TimeoutBudget::empty())
+    .await
+    .map_err(|e| e.to_string())?;
   let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
     InvalidationKey::DatabaseDropped { tenant_id, db_id },
-    Tso::new(100),
+    drop_ts,
   ));
   Ok(())
 }
@@ -383,9 +388,10 @@ fn dropped_database_during_reload_is_not_resurrected() -> TestResult {
     engine.mark_db_stale(tenant_id, db_id, 0, None);
     let mut load = pin!(engine.ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty()));
     assert!(poll_once(load.as_mut()).await.is_pending());
+    let drop_ts = Tso::new(engine.kv_backend().tso().await.map_err(|e| e.to_string())?);
     let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::DatabaseDropped { tenant_id, db_id },
-      Tso::new(100),
+      drop_ts,
     ));
     assert!(!engine.db_loaded(tenant_id, db_id));
     assert!(
@@ -558,9 +564,10 @@ fn evict_db_scope_clears_database_acl() -> TestResult {
         .is_some()
     );
 
+    let drop_ts = Tso::new(engine.kv_backend().tso().await.map_err(|e| e.to_string())?);
     let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::DatabaseDropped { tenant_id, db_id },
-      Tso::new(100),
+      drop_ts,
     ));
     assert!(
       !engine.db_acl_strict(tenant_id, db_id),

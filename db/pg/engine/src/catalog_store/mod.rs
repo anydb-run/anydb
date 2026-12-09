@@ -7,7 +7,7 @@ mod tier2_codec;
 mod txn;
 mod wire;
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, RoleId, SchemaId, TenantId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, DatabaseMeta, EnumTypeMeta, MetaKind, MetaObject};
 use anydb_kv::KvBackend;
 use anydb_plan::{PolicyMeta, SchemaMeta, rls::RlsPolicy};
@@ -83,6 +83,8 @@ pub(crate) type LoadedRoutine = (SchemaId, u64, String, Option<RoleId>);
 pub(crate) struct LoadedDb {
   /// Database descriptor of the loaded scope.
   pub db: DatabaseMeta,
+  /// Storage snapshot timestamp observed when `db` was read.
+  pub read_ts: Tso,
   pub schema_li: Vec<SchemaMeta>,
   pub table_li: Vec<(String, EmbedTable)>,
   pub view_li: Vec<ViewEntry>,
@@ -614,12 +616,16 @@ pub(crate) async fn load_database(
   tenant_id: TenantId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
-) -> Result<Option<LoadedDb>> {
-  let Some(db) = catalog.get_database(tenant_id, db_id, budget).await? else {
-    return Ok(None);
+) -> Result<(Option<LoadedDb>, Tso)> {
+  let (db, read_ts) = catalog
+    .get_database_with_ts(tenant_id, db_id, budget)
+    .await?;
+  let Some(db) = db else {
+    return Ok((None, read_ts));
   };
   let mut loaded = LoadedDb {
     db,
+    read_ts,
     schema_li: Vec::new(),
     table_li: Vec::new(),
     view_li: Vec::new(),
@@ -768,5 +774,5 @@ pub(crate) async fn load_database(
   for entry in load_tenant_role_default_li(catalog, tenant_id, budget).await? {
     loaded.acl.role_default_li.push((tenant_id, entry));
   }
-  Ok(Some(loaded))
+  Ok((Some(loaded), read_ts))
 }

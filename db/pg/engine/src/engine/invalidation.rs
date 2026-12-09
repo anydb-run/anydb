@@ -193,9 +193,12 @@ impl EngineCtx {
         self.mark_db_stale(tenant_id, db_id, 0, None)
       }
       InvalidationKey::DatabaseDropped { tenant_id, db_id } => {
+        if self.is_stale_db_drop(tenant_id, db_id, ts) {
+          return self.db_epoch(tenant_id, db_id);
+        }
         self
           .apply_catalog_invalidation(CatalogInvalidation::database(tenant_id.get(), db_id.get()));
-        self.evict_db_scope(tenant_id, db_id);
+        self.evict_db_scope_at(tenant_id, db_id, ts);
         self.dir.borrow_mut().clear_tenant_dbs_loaded(tenant_id);
         self.advance_db_epoch(tenant_id, db_id, 0)
       }

@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use anydb_base::{AuthCredential, EngineKind, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_valkey_proto::{
-  AuthArg, CmdArg, CmdArgList, CoreCmd, Error as ProtoError, HelloArg, RespVersion, encode,
-  put_array_len, put_bulk, put_err_code, put_err_msg, put_integer, put_map_len, put_noauth, put_ok,
-  put_pong, put_push_len,
+  AuthArg, CmdArg, CmdArgList, CoreCmd, Error as ProtoError, HelloArg, RespVersion, put_array_len,
+  put_bulk, put_err_code, put_err_msg, put_integer, put_map_len, put_noauth, put_ok, put_pong,
+  put_push_len, put_reply_frame,
 };
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
@@ -608,7 +608,7 @@ impl ValkeyServer {
       .map(|arg| arg.as_bytes().to_vec())
       .collect();
     if let Some(reply) = Box::pin(self.exec_lua_cmd(session, name, &arg_li, abort)).await {
-      encode(&reply.as_frame(), session.version, out)?;
+      put_reply_frame(out, &reply.as_frame(), session.version)?;
       return Ok(SessionControl::Continue);
     }
     if let Some(reply) = Box::pin(exec_data_cmd(
@@ -621,7 +621,7 @@ impl ValkeyServer {
     ))
     .await
     {
-      encode(&reply.as_frame(), session.version, out)?;
+      put_reply_frame(out, &reply.as_frame(), session.version)?;
       return Ok(SessionControl::Continue);
     }
     put_err_msg(out, b"unknown command")?;

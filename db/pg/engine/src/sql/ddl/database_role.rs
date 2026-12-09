@@ -551,14 +551,14 @@ pub(super) async fn exec_drop_database(
         .detach_partition_child_parent(auth.tenant_id, db_id, table_name);
     }
 
-    engine
+    let drop_ts = engine
       .catalog
-      .delete_database(auth.tenant_id, db_id, budget)
+      .delete_database_ts(auth.tenant_id, db_id, budget)
       .await
       .map_err(store_diag)?;
     engine.dir.borrow_mut().drop_database(auth.tenant_id, db_id);
     engine.invalidate_tenant_cache(auth.tenant_id);
-    engine.evict_db_scope(auth.tenant_id, db_id);
+    engine.evict_db_scope_at(auth.tenant_id, db_id, drop_ts);
     let _ = engine.bump_catalog_epoch(auth.tenant_id, db_id, None);
     // Evict every per-database cache after the durable rows are gone, so a
     // database recreated under the same name starts from empty state and the

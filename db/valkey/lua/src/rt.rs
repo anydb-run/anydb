@@ -130,6 +130,7 @@ impl Value {
   pub fn from_public(raw: &LuaValue) -> Self {
     match raw {
       LuaValue::Nil => Self::Nil,
+      LuaValue::Null => Self::Native(Native::JsonNull),
       LuaValue::Bool(item) => Self::Bool(*item),
       LuaValue::Number(item) => Self::Number(*item),
       LuaValue::Str(item) => Self::Str(Rc::from(&item[..])),
@@ -172,6 +173,7 @@ impl Value {
         }
         LuaValue::Table(Box::new(host))
       }
+      Self::Native(Native::JsonNull) => LuaValue::Null,
       Self::Func(_) | Self::Native(_) | Self::Thread(_) => LuaValue::Nil,
     }
   }

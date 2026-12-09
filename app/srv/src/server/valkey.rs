@@ -9,9 +9,7 @@
 //! and supplies both the certificate and the key; Valkey has no in-band TLS
 //! upgrade frame, so a listener is either plain or encrypted for its lifetime.
 
-#[cfg(feature = "mock")]
-use std::env::var;
-use std::{cell::RefCell, net::SocketAddr, rc::Rc};
+use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc};
 
 use anydb::CoreClusterRuntime;
 use anydb_base::{EngineKind, KeyspaceId};
@@ -19,7 +17,8 @@ use anydb_net::{CoreServer, NetListener, Shutdown, TlsAcceptorSlot, TlsMode};
 #[cfg(feature = "mock")]
 use anydb_valkey_server::SharedMockValkey;
 use anydb_valkey_server::{
-  ActiveSessionTable, TiKvClient, ValkeyAuth, ValkeyServer, ValkeyTenantStore, core_cfg,
+  ActiveSessionTable, TiKvClient, ValkeyAuth, ValkeyBootstrapReq, ValkeyServer, ValkeyTenantStore,
+  bootstrap_default_valkey, core_cfg,
 };
 use hio::{net::current_net_core, spawn_local};
 
@@ -34,7 +33,6 @@ use crate::{
 /// Resident tenants one worker core keeps for Valkey logins.
 const AUTH_TENANT_CAP: usize = 64;
 /// Default tenant seeded for standalone Valkey listeners.
-#[cfg(feature = "mock")]
 const DEFAULT_VK_TENANT: &str = "anydb";
 
 /// Core-local (thread-local) shared mock cluster handle for this worker core.
@@ -85,23 +83,45 @@ async fn shared_valkey_runtime(
     return Ok(existing);
   }
   let (store, data) = valkey_plane(cfg).await?;
-  #[cfg(feature = "mock")]
-  let auth = if data.is_none() {
-    let passwd = var("ANYDB_VALKEY_PASSWORD").ok();
-    ValkeyAuth::with_tikv_default(
-      AUTH_TENANT_CAP,
-      store,
-      DEFAULT_VK_TENANT,
-      passwd.as_deref(),
-      cluster_node_id,
-      lease_slot,
-    )
-  } else {
-    ValkeyAuth::with_tikv_node(AUTH_TENANT_CAP, store, cluster_node_id, lease_slot)
+  let passwd = var("ANYDB_VALKEY_PASSWORD").ok();
+  let auth = match &data {
+    Some(valkey_data) => {
+      bootstrap_default_valkey(
+        &store,
+        &ValkeyBootstrapReq {
+          tenant_name: DEFAULT_VK_TENANT,
+          keyspace_id: valkey_data.keyspace_id,
+          password: passwd.as_deref(),
+          timeout_ceiling: cfg.engine.default_tenant_timeout,
+        },
+      )
+      .await
+      .map_err(|err| Error::Server(err.to_string()))?;
+      ValkeyAuth::with_tikv_node(AUTH_TENANT_CAP, store, cluster_node_id, lease_slot)
+        .map_err(|err| Error::Server(err.to_string()))?
+        .with_default_tenant(DEFAULT_VK_TENANT)
+    }
+    None => {
+      #[cfg(feature = "mock")]
+      {
+        ValkeyAuth::with_tikv_default(
+          AUTH_TENANT_CAP,
+          store,
+          DEFAULT_VK_TENANT,
+          passwd.as_deref(),
+          cluster_node_id,
+          lease_slot,
+        )
+        .map_err(|err| Error::Server(err.to_string()))?
+      }
+      #[cfg(not(feature = "mock"))]
+      {
+        return Err(Error::Invalid(String::from(
+          "pd_endpoint_li must not be empty",
+        )));
+      }
+    }
   };
-  #[cfg(not(feature = "mock"))]
-  let auth = ValkeyAuth::with_tikv_node(AUTH_TENANT_CAP, store, cluster_node_id, lease_slot);
-  let auth = auth.map_err(|err| Error::Server(err.to_string()))?;
   let runtime = ValkeyRuntime {
     auth: Rc::new(auth),
     active: Rc::new(ActiveSessionTable::new()),

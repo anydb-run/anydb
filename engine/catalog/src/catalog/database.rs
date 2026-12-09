@@ -1,5 +1,7 @@
 //! Tenant, database and schema-version API.
 
+use anydb_base::Tso;
+
 use super::*;
 
 /// Maximum number of dependent rows deleted by one bounded transaction.
@@ -85,6 +87,20 @@ impl<B: KvClient> Catalog<B> {
     tenant_policy: Option<TenantPolicy>,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    self
+      .register_database_ts(tenant_id, meta, tenant_policy, budget)
+      .await
+      .map(|_| ())
+  }
+
+  /// Publishes one database descriptor and returns its commit timestamp.
+  pub async fn register_database_ts(
+    &self,
+    tenant_id: TenantId,
+    meta: &DatabaseMeta,
+    tenant_policy: Option<TenantPolicy>,
+    budget: TimeoutBudget,
+  ) -> Result<Tso> {
     reject_reserved_db(meta.db_id)?;
     let (tenant_ceiling, tenant_max_conn) = tenant_policy
       .map_or((TimeoutCeiling::default(), 0), |policy| {
@@ -98,7 +114,7 @@ impl<B: KvClient> Catalog<B> {
     self
       .mutate(mutation_li, &db_row_key, budget)
       .await
-      .map(|_| ())
+      .map(Tso::new)
   }
 
   /// Loads one database descriptor.
@@ -108,11 +124,23 @@ impl<B: KvClient> Catalog<B> {
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Option<DatabaseMeta>> {
+    Ok(self.get_database_with_ts(tenant_id, db_id, budget).await?.0)
+  }
+
+  /// Loads one database descriptor together with the storage snapshot timestamp.
+  pub async fn get_database_with_ts(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<(Option<DatabaseMeta>, Tso)> {
     reject_reserved_db(db_id)?;
+    let ts = self.backend.tso().await?;
     let raw = self
-      .get_raw(&db_key(tenant_id.get(), db_id.get()), budget)
+      .get_at(&db_key(tenant_id.get(), db_id.get()), ts, budget)
       .await?;
-    raw.map(|raw| DatabaseMeta::decode(&raw)).transpose()
+    let meta = raw.map(|raw| DatabaseMeta::decode(&raw)).transpose()?;
+    Ok((meta, Tso::new(ts)))
   }
 
   /// Deletes one database descriptor plus every schema, object, reverse-OID,
@@ -128,9 +156,31 @@ impl<B: KvClient> Catalog<B> {
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    self
+      .delete_database_ts(tenant_id, db_id, budget)
+      .await
+      .map(|_| ())
+  }
+
+  /// Deletes one database descriptor and its owned namespace rows, returning
+  /// the commit timestamp of the descriptor deletion.
+  pub async fn delete_database_ts(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<Tso> {
     reject_reserved_db(db_id)?;
     let db_row_key = db_key(tenant_id.get(), db_id.get());
-    self.delete_raw_li(&[db_row_key], budget).await?;
+    let drop_ts = Tso::new(
+      self
+        .mutate(
+          vec![MutationEntry::delete(&db_row_key)],
+          &db_row_key,
+          budget,
+        )
+        .await?,
+    );
     // The per-database version fence is owned by this database and must not
     // survive it.
     let ver_key = schema_ver_key(tenant_id.get(), db_id.get());
@@ -150,7 +200,7 @@ impl<B: KvClient> Catalog<B> {
       self.delete_prefix_chunked(begin, budget).await?;
     }
     self.cache.remove_db(tenant_id.get(), db_id.get());
-    Ok(())
+    Ok(drop_ts)
   }
 
   /// Deletes every row below `begin` in bounded transactions.

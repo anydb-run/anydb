@@ -78,6 +78,8 @@ pub enum LuaValue {
   /// Lua `nil`.
   #[default]
   Nil,
+  /// JSON/RESP null sentinel (`cjson.null`).
+  Null,
   /// Lua boolean.
   Bool(bool),
   /// Lua number (the only numeric type in 5.1).
@@ -109,7 +111,7 @@ impl LuaValue {
   pub const fn truthy(&self) -> bool {
     match self {
       Self::Nil | Self::Bool(false) => false,
-      Self::Bool(true) | Self::Number(_) | Self::Str(_) | Self::Table(_) => true,
+      Self::Null | Self::Bool(true) | Self::Number(_) | Self::Str(_) | Self::Table(_) => true,
     }
   }
 
@@ -119,6 +121,7 @@ impl LuaValue {
   pub const fn type_name(&self) -> &'static str {
     match self {
       Self::Nil => "nil",
+      Self::Null => "userdata",
       Self::Bool(_) => "boolean",
       Self::Number(_) => "number",
       Self::Str(_) => "string",
@@ -132,7 +135,7 @@ impl LuaValue {
   pub const fn as_number(&self) -> Option<f64> {
     match self {
       Self::Number(raw) => Some(*raw),
-      Self::Nil | Self::Bool(_) | Self::Str(_) | Self::Table(_) => None,
+      Self::Nil | Self::Null | Self::Bool(_) | Self::Str(_) | Self::Table(_) => None,
     }
   }
 
@@ -142,7 +145,7 @@ impl LuaValue {
   pub fn as_bytes(&self) -> Option<&[u8]> {
     match self {
       Self::Str(raw) => Some(raw),
-      Self::Nil | Self::Bool(_) | Self::Number(_) | Self::Table(_) => None,
+      Self::Nil | Self::Null | Self::Bool(_) | Self::Number(_) | Self::Table(_) => None,
     }
   }
 
@@ -169,12 +172,14 @@ impl LuaTable {
     }
   }
 
-  /// Builds a sequential array from item values.
+  /// Builds a sequential array from item values, skipping `nil` gaps cleanly.
   #[must_use]
   pub fn from_array(item_li: impl IntoIterator<Item = LuaValue>) -> Self {
     let mut table = Self::new();
     for (idx, item) in item_li.into_iter().enumerate() {
-      table.set_key(LuaKey::number((idx + 1) as f64), item);
+      if !matches!(item, LuaValue::Nil) {
+        table.set_key(LuaKey::number((idx + 1) as f64), item);
+      }
     }
     table
   }

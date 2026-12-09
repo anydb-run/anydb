@@ -9,7 +9,9 @@ use hio_buf::LocalBufMut;
 
 use crate::{
   error::{Error, Result},
-  frame::{CRLF, RespVersion, put_double_text, put_i64, put_len, reject_crlf, validate_verbatim},
+  frame::{
+    CRLF, RespFrame, RespVersion, put_double_text, put_i64, put_len, reject_crlf, validate_verbatim,
+  },
 };
 
 /// Fixed error bodies shared by the Valkey command implementations.
@@ -393,4 +395,74 @@ pub fn put_pong(out: &mut LocalBufMut) -> Result<()> {
 /// Writes `+QUEUED\r\n`.
 pub fn put_queued(out: &mut LocalBufMut) -> Result<()> {
   put_simple(out, b"QUEUED")
+}
+
+/// Writes one decoded/script reply frame, downgrading RESP3 variants under RESP2.
+pub fn put_reply_frame(
+  out: &mut LocalBufMut,
+  frame: &RespFrame<'_>,
+  version: RespVersion,
+) -> Result<()> {
+  match frame {
+    RespFrame::Simple(raw) => put_simple(out, raw),
+    RespFrame::Error(raw) => put_error(out, raw),
+    RespFrame::Integer(val) => put_integer(out, *val),
+    RespFrame::Bulk(raw) => put_bulk(out, *raw),
+    RespFrame::Null => put_null(out, version),
+    RespFrame::Bool(val) => put_bool(out, version, *val),
+    RespFrame::Double(val) => put_double(out, version, *val),
+    RespFrame::BigNumber(raw) => put_bignum(out, version, raw),
+    RespFrame::Verbatim(raw) => put_verbatim(out, version, raw),
+    RespFrame::BlobError(raw) => put_blob_error(out, version, raw),
+    RespFrame::Array(None) => put_array_len(out, None),
+    RespFrame::Array(Some(item_li)) => put_frame_seq(out, item_li, version),
+    RespFrame::Set(None) => put_set_len(out, version, None),
+    RespFrame::Set(Some(item_li)) => {
+      put_set_len(out, version, Some(item_li.len()))?;
+      put_frame_items(out, item_li, version)
+    }
+    RespFrame::Map(None) => put_map_len(out, version, None),
+    RespFrame::Map(Some(pair_li)) => {
+      put_map_len(out, version, Some(pair_li.len()))?;
+      for (key, value) in pair_li {
+        put_reply_frame(out, key, version)?;
+        put_reply_frame(out, value, version)?;
+      }
+      Ok(())
+    }
+    RespFrame::Push(item_li) => {
+      put_push_len(out, version, item_li.len())?;
+      put_frame_items(out, item_li, version)
+    }
+    RespFrame::Attribute(pair_li) => {
+      put_attribute_len(out, version, pair_li.len())?;
+      if version == RespVersion::Resp3 {
+        for (key, value) in pair_li {
+          put_reply_frame(out, key, version)?;
+          put_reply_frame(out, value, version)?;
+        }
+      }
+      Ok(())
+    }
+  }
+}
+
+fn put_frame_seq(
+  out: &mut LocalBufMut,
+  item_li: &[RespFrame<'_>],
+  version: RespVersion,
+) -> Result<()> {
+  put_array_len(out, Some(item_li.len()))?;
+  put_frame_items(out, item_li, version)
+}
+
+fn put_frame_items(
+  out: &mut LocalBufMut,
+  item_li: &[RespFrame<'_>],
+  version: RespVersion,
+) -> Result<()> {
+  for item in item_li {
+    put_reply_frame(out, item, version)?;
+  }
+  Ok(())
 }

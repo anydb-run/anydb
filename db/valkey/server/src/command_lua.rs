@@ -124,6 +124,10 @@ impl AsyncLuaHostSpi for ServerLuaHost<'_> {
   }
 
   fn log(&mut self, _level: i32, _msg: &[u8]) {}
+
+  fn set_resp(&mut self, version: RespVersion) {
+    self.version = version;
+  }
 }
 
 impl ValkeyServer {
@@ -142,9 +146,20 @@ impl ValkeyServer {
       let read_only = name.eq_ignore_ascii_case(b"FCALL_RO");
       return Some(self.cmd_fcall(session, arg_li, read_only, abort).await);
     }
-    if name.eq_ignore_ascii_case(b"EVAL") || name.eq_ignore_ascii_case(b"EVALSHA") {
-      let is_sha = name.eq_ignore_ascii_case(b"EVALSHA");
-      return Some(self.cmd_eval(session, arg_li, is_sha, abort).await);
+    if name.eq_ignore_ascii_case(b"EVAL")
+      || name.eq_ignore_ascii_case(b"EVALSHA")
+      || name.eq_ignore_ascii_case(b"EVAL_RO")
+      || name.eq_ignore_ascii_case(b"EVALSHA_RO")
+    {
+      let is_sha =
+        name.eq_ignore_ascii_case(b"EVALSHA") || name.eq_ignore_ascii_case(b"EVALSHA_RO");
+      let read_only =
+        name.eq_ignore_ascii_case(b"EVAL_RO") || name.eq_ignore_ascii_case(b"EVALSHA_RO");
+      return Some(
+        self
+          .cmd_eval(session, arg_li, is_sha, read_only, abort)
+          .await,
+      );
     }
     if name.eq_ignore_ascii_case(b"SCRIPT") {
       return Some(self.cmd_script(session, arg_li));
@@ -264,7 +279,7 @@ impl ValkeyServer {
       tenant_id,
       db_id: session.db_id,
       policy: &session.policy,
-      version: session.version,
+      version: RespVersion::Resp2,
       read_only,
       abort,
     };
@@ -283,7 +298,7 @@ impl ValkeyServer {
     ))
     .await
     {
-      Ok(val) => val.to_reply(session.version),
+      Ok(val) => val.to_reply(vm.resp_version()),
       Err(err) => lua_err_reply(&err),
     }
   }
@@ -293,12 +308,14 @@ impl ValkeyServer {
     session: &ValkeySession,
     arg_li: &[Vec<u8>],
     is_sha: bool,
+    read_only: bool,
     abort: &AbortToken,
   ) -> ScriptReply {
-    let cmd_name = if is_sha {
-      b"EVALSHA".as_slice()
-    } else {
-      b"EVAL"
+    let cmd_name = match (is_sha, read_only) {
+      (true, true) => b"EVALSHA_RO".as_slice(),
+      (true, false) => b"EVALSHA".as_slice(),
+      (false, true) => b"EVAL_RO".as_slice(),
+      (false, false) => b"EVAL".as_slice(),
     };
     let (Some(src_or_sha), Some(raw_num_key)) = (arg_li.first(), arg_li.get(1)) else {
       return arity_err(cmd_name);
@@ -313,8 +330,8 @@ impl ValkeyServer {
       tenant_id,
       db_id: session.db_id,
       policy: &session.policy,
-      version: session.version,
-      read_only: false,
+      version: RespVersion::Resp2,
+      read_only,
       abort,
     };
     let budget = session.statement_budget(Instant::now());
@@ -336,7 +353,7 @@ impl ValkeyServer {
       Err(err) => return lua_err_reply(&err),
     };
     match Box::pin(vm.execute_async(&proto, abort)).await {
-      Ok(val) => val.to_reply(session.version),
+      Ok(val) => val.to_reply(vm.resp_version()),
       Err(err) => lua_err_reply(&err),
     }
   }
@@ -416,7 +433,7 @@ fn arg_bytes_li(arg_li: &[LuaValue]) -> LuaResult<Vec<Vec<u8>>> {
           b"0".to_vec()
         }
       }
-      LuaValue::Nil | LuaValue::Table(_) => {
+      LuaValue::Nil | LuaValue::Null | LuaValue::Table(_) => {
         return Err(LuaError::Runtime(
           "Lua redis() command arguments must be strings or integers",
         ));

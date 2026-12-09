@@ -13,6 +13,7 @@ use core::{cell::RefCell, marker::PhantomData, mem::take};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{Error as BaseError, TimeoutBudget};
+use anydb_valkey_proto::RespVersion;
 use hio_sync::AbortToken;
 
 use self::{native::install_global, op::step};
@@ -62,6 +63,8 @@ pub struct Ctx<'a, H: AsyncLuaHostSpi> {
   rng: u64,
   /// Functions registered by `redis.register_function`.
   reg: &'a mut Vec<Registration>,
+  /// Per-invocation RESP protocol dialect controlled by `setresp`.
+  resp_version: &'a mut RespVersion,
 }
 
 impl<H: AsyncLuaHostSpi> Ctx<'_, H> {
@@ -117,8 +120,13 @@ impl<H: AsyncLuaHostSpi> Ctx<'_, H> {
     };
   }
 
-  fn register(&mut self, item: Registration) {
+  pub(super) fn register(&mut self, item: Registration) {
     self.reg.push(item);
+  }
+
+  pub(super) fn set_resp_version(&mut self, version: RespVersion) {
+    *self.resp_version = version;
+    self.host.set_resp(version);
   }
 }
 
@@ -146,6 +154,7 @@ pub struct LuaVm<H: AsyncLuaHostSpi = NoopLuaHost> {
   timeout: TimeoutBudget,
   reg_out: Vec<Registration>,
   rng: u64,
+  resp_version: RespVersion,
   _not_send: PhantomData<*mut ()>,
 }
 
@@ -168,6 +177,7 @@ impl LuaVm<NoopLuaHost> {
       timeout: TimeoutBudget::empty(),
       reg_out: Vec::new(),
       rng: 0x9E37_79B9_7F4A_7C15,
+      resp_version: RespVersion::Resp2,
       _not_send: PhantomData,
     }
   }
@@ -185,6 +195,7 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
       timeout: TimeoutBudget::empty(),
       reg_out: Vec::new(),
       rng: 0x9E37_79B9_7F4A_7C15,
+      resp_version: RespVersion::Resp2,
       _not_send: PhantomData,
     }
   }
@@ -200,8 +211,16 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
       timeout: TimeoutBudget::empty(),
       reg_out: Vec::new(),
       rng: 0x9E37_79B9_7F4A_7C15,
+      resp_version: RespVersion::Resp2,
       _not_send: PhantomData,
     }
+  }
+
+  /// Active RESP dialect at the end of the last script or function invocation.
+  #[inline]
+  #[must_use]
+  pub const fn resp_version(&self) -> RespVersion {
+    self.resp_version
   }
 
   /// Borrows the host-facing global table.
@@ -323,6 +342,8 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
   ) -> Result<LuaValue> {
     let (global, str_meta, mut quota, mut thread) = self.setup(proto)?;
     self.reg_out.clear();
+    self.resp_version = RespVersion::Resp2;
+    self.host.set_resp(RespVersion::Resp2);
     let outcome = {
       let mut ctx = Ctx {
         abort,
@@ -334,6 +355,7 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
         running: None,
         rng: self.rng,
         reg: &mut self.reg_out,
+        resp_version: &mut self.resp_version,
       };
       match ctx.check_timeout() {
         Ok(()) => drive_sync(&mut thread, &mut ctx),
@@ -351,6 +373,8 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
   ) -> Result<LuaValue> {
     let (global, str_meta, mut quota, mut thread) = self.setup(proto)?;
     self.reg_out.clear();
+    self.resp_version = RespVersion::Resp2;
+    self.host.set_resp(RespVersion::Resp2);
     let outcome = {
       let mut ctx = Ctx {
         abort,
@@ -362,6 +386,7 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
         running: None,
         rng: self.rng,
         reg: &mut self.reg_out,
+        resp_version: &mut self.resp_version,
       };
       ctx.check_timeout()?;
       drive_async(&mut thread, &mut ctx).await
@@ -584,6 +609,8 @@ pub(crate) fn call_once<H: AsyncLuaHostSpi>(
   abort: &AbortToken,
 ) -> Result<LuaValue> {
   let (global, str_meta, mut quota, mut thread) = prepare_call_once(vm, func, arg_li)?;
+  vm.resp_version = RespVersion::Resp2;
+  vm.host.set_resp(RespVersion::Resp2);
   let outcome = {
     let mut ctx = Ctx {
       abort,
@@ -595,6 +622,7 @@ pub(crate) fn call_once<H: AsyncLuaHostSpi>(
       running: None,
       rng: vm.rng,
       reg: &mut vm.reg_out,
+      resp_version: &mut vm.resp_version,
     };
     ctx.check_timeout()?;
     drive_sync(&mut thread, &mut ctx)
@@ -610,6 +638,8 @@ pub(crate) async fn call_once_async<H: AsyncLuaHostSpi>(
   abort: &AbortToken,
 ) -> Result<LuaValue> {
   let (global, str_meta, mut quota, mut thread) = prepare_call_once(vm, func, arg_li)?;
+  vm.resp_version = RespVersion::Resp2;
+  vm.host.set_resp(RespVersion::Resp2);
   let outcome = {
     let mut ctx = Ctx {
       abort,
@@ -621,6 +651,7 @@ pub(crate) async fn call_once_async<H: AsyncLuaHostSpi>(
       running: None,
       rng: vm.rng,
       reg: &mut vm.reg_out,
+      resp_version: &mut vm.resp_version,
     };
     ctx.check_timeout()?;
     drive_async(&mut thread, &mut ctx).await

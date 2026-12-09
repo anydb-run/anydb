@@ -104,7 +104,10 @@ fn replies_project_to_script_values() {
 }
 
 #[test]
-fn resp3_aggregates_keep_their_shape() {
+fn resp3_aggregates_and_cjson_null_keep_their_shape() {
+  use anydb_valkey_lua::LuaVm;
+  use hio_sync::AbortSource;
+
   let value = LuaValue::from_reply(
     &ScriptReply::Map(vec![(
       ScriptReply::Bulk(b"k".to_vec()),
@@ -113,11 +116,98 @@ fn resp3_aggregates_keep_their_shape() {
     RespVersion::Resp3,
   );
   let LuaValue::Table(table) = value else {
-    panic!("map must become a table");
+    panic!("map must become a {{ map = ... }} table in RESP3");
   };
-  assert_eq!(table.get("k"), Some(&LuaValue::Number(1.0)));
+  let Some(LuaValue::Table(inner)) = table.get("map") else {
+    panic!("RESP3 map must sit under field 'map'");
+  };
+  assert_eq!(inner.get("k"), Some(&LuaValue::Number(1.0)));
+
   assert_eq!(
     LuaValue::Bool(true).to_reply(RespVersion::Resp3),
-    ScriptReply::Integer(1)
+    ScriptReply::Bool(true)
+  );
+  assert_eq!(
+    LuaValue::Bool(false).to_reply(RespVersion::Resp3),
+    ScriptReply::Bool(false)
+  );
+  assert_eq!(
+    LuaValue::Null.to_reply(RespVersion::Resp3),
+    ScriptReply::Null
+  );
+  assert_eq!(
+    LuaValue::Null.to_reply(RespVersion::Resp2),
+    ScriptReply::NullBulk
+  );
+  assert_eq!(
+    LuaValue::from_reply(&ScriptReply::Null, RespVersion::Resp3),
+    LuaValue::Nil
+  );
+  assert_eq!(
+    LuaValue::from_reply(&ScriptReply::Null, RespVersion::Resp2),
+    LuaValue::Bool(false)
+  );
+
+  // Double / big_number / verbatim / set round-trips under RESP3.
+  let verb = ScriptReply::Verbatim(b"txt:hi".to_vec());
+  assert_eq!(
+    LuaValue::from_reply(&verb, RespVersion::Resp3).to_reply(RespVersion::Resp3),
+    verb
+  );
+  assert_eq!(
+    LuaValue::from_reply(&verb, RespVersion::Resp2),
+    LuaValue::text("hi")
+  );
+  let dbl = ScriptReply::Double(2.5);
+  assert_eq!(
+    LuaValue::from_reply(&dbl, RespVersion::Resp3).to_reply(RespVersion::Resp3),
+    dbl
+  );
+  let big = ScriptReply::BigNumber(b"12345678901234567890".to_vec());
+  assert_eq!(
+    LuaValue::from_reply(&big, RespVersion::Resp3).to_reply(RespVersion::Resp3),
+    big
+  );
+
+  // Verify `cjson.null` survives inside Lua array return values & `setresp` validates args.
+  let abort = AbortSource::new();
+  let mut vm = LuaVm::new();
+  let row = vm
+    .eval(
+      b"redis.setresp(3) return {1, cjson.null, true, false}",
+      &abort.token(),
+    )
+    .expect("eval with cjson.null");
+  assert_eq!(vm.resp_version(), RespVersion::Resp3);
+  assert_eq!(
+    row.to_reply(vm.resp_version()),
+    ScriptReply::Array(vec![
+      ScriptReply::Integer(1),
+      ScriptReply::Null,
+      ScriptReply::Bool(true),
+      ScriptReply::Bool(false),
+    ])
+  );
+  // Next invocation must reset cleanly to RESP2.
+  let next = vm
+    .eval(b"return {true, false}", &abort.token())
+    .expect("eval");
+  assert_eq!(vm.resp_version(), RespVersion::Resp2);
+  assert_eq!(
+    next.to_reply(vm.resp_version()),
+    ScriptReply::Array(vec![ScriptReply::Integer(1), ScriptReply::NullBulk])
+  );
+
+  assert!(
+    vm.eval(b"server.setresp()", &abort.token())
+      .unwrap_err()
+      .to_string()
+      .contains("requires one argument")
+  );
+  assert!(
+    vm.eval(b"redis.setresp(4)", &abort.token())
+      .unwrap_err()
+      .to_string()
+      .contains("RESP version must be 2 or 3.")
   );
 }
