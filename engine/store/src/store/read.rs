@@ -76,10 +76,11 @@ impl TableStore {
 
   /// Locks several rows by handle and returns their latest committed values.
   ///
-  /// A conflict probe locks the proposed primary key together with every
-  /// maintained unique key in one pessimistic round, so a concurrent writer
-  /// is either waited for or revealed by its committed payload before the
-  /// probe decides whether the statement conflicts.
+  /// Every row key of `handle_li` is locked pessimistically in one batch and
+  /// decoded into one value per projected column, including catalog defaults
+  /// for columns the payload omits. The single-handle shape probes
+  /// [`SqlTxn::get_for_update`] directly. A missing row yields `None`; a row
+  /// locked by another transaction is waited for.
   pub async fn batch_get_for_update(
     &self,
     txn: &mut SqlTxn,

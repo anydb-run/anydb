@@ -6,19 +6,19 @@
 //! restored to shared instead of being dropped with it.
 
 use core::slice::from_ref;
-use std::{
-  mem::take,
-  time::{Duration, Instant},
-};
+use std::mem::take;
 
-use anydb_base::{LockStrength, LockWait, TimeoutBudget};
-use anydb_kv::{KvBackend, KvError, TiKvTxn};
+use anydb_base::{LockStrength, LockWait};
+#[cfg(feature = "mock")]
+use anydb_kv::KvBackend;
+use anydb_kv::KvError;
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
 
 use super::{
   SqlTxn,
+  lock_util::{LockBudgetGuard, PrimaryGuard, is_shared, lock_error},
   types::{HeldLockMode, RollbackReport, Savepoint, TxnStateTag},
 };
 use crate::error::{Error, Result};
@@ -40,11 +40,11 @@ impl SqlTxn {
     let Some(first) = key_li.first() else {
       return Ok(Vec::new());
     };
-    self.txn.ensure_primary(first);
     let before = self.txn.state().for_update_ts;
     match policy {
       LockWait::Block => {
-        let lock_guard = LockBudgetGuard::arm(&mut self.txn, self.budget, self.lock_wait_ms);
+        let mut primary = PrimaryGuard::arm(&mut self.txn, first);
+        let lock_guard = LockBudgetGuard::arm(primary.txn, self.budget, self.lock_wait_ms);
         let result = if shared {
           lock_guard.txn.lock_shared(key_li, false).await
         } else {
@@ -53,28 +53,35 @@ impl SqlTxn {
         .map_err(lock_error);
         drop(lock_guard);
         if let Err(err) = result {
+          drop(primary);
           self.txn.refresh_primary();
           self.note_lock_failure(key_li, true);
           self.state = TxnStateTag::Failed;
           return Err(err);
         }
+        primary.disarm();
+        drop(primary);
         self.mark_locked(key_li, shared);
         self.reject_force_conflict(before)?;
         Ok(key_li.to_vec())
       }
       LockWait::NoWait => {
+        let mut primary = PrimaryGuard::arm(&mut self.txn, first);
         let result = if shared {
-          self.txn.lock_shared(key_li, true).await
+          primary.txn.lock_shared(key_li, true).await
         } else {
-          self.txn.lock(key_li, true).await
+          primary.txn.lock(key_li, true).await
         }
         .map_err(lock_error);
         if let Err(err) = result {
+          drop(primary);
           self.txn.refresh_primary();
           self.note_lock_failure(key_li, false);
           self.state = TxnStateTag::Failed;
           return Err(err);
         }
+        primary.disarm();
+        drop(primary);
         self.mark_locked(key_li, shared);
         self.reject_force_conflict(before)?;
         Ok(key_li.to_vec())
@@ -93,14 +100,16 @@ impl SqlTxn {
           let Some(first) = slice.first() else {
             continue;
           };
-          self.txn.ensure_primary(first);
+          let mut primary = PrimaryGuard::arm(&mut self.txn, first);
           let result = if shared {
-            self.txn.lock_shared(slice, true).await
+            primary.txn.lock_shared(slice, true).await
           } else {
-            self.txn.lock(slice, true).await
+            primary.txn.lock(slice, true).await
           };
           match result {
             Ok(()) => {
+              primary.disarm();
+              drop(primary);
               self.mark_locked(slice, shared);
               self.txn.refresh_primary();
               for slot in keep_li.get_mut(begin..end).unwrap_or_default() {
@@ -108,13 +117,18 @@ impl SqlTxn {
               }
             }
             Err(KvError::KeyLocked(_)) if slice.len() > 1 => {
+              drop(primary);
               self.txn.refresh_primary();
               let mid = begin + slice.len() / 2;
               work_li.push((begin, mid));
               work_li.push((mid, end));
             }
-            Err(KvError::KeyLocked(_)) => self.txn.refresh_primary(),
+            Err(KvError::KeyLocked(_)) => {
+              drop(primary);
+              self.txn.refresh_primary();
+            }
             Err(err) => {
+              drop(primary);
               self.txn.refresh_primary();
               self.note_lock_failure(slice, false);
               self.state = TxnStateTag::Failed;
@@ -164,11 +178,11 @@ impl SqlTxn {
     self.guard()?;
     let key_vec = key.to_vec();
     let single = from_ref(&key_vec);
-    self.txn.ensure_primary(key);
     let before = self.txn.state().for_update_ts;
     let mut val_li = match policy {
       LockWait::Block => {
-        let lock_guard = LockBudgetGuard::arm(&mut self.txn, self.budget, self.lock_wait_ms);
+        let mut primary = PrimaryGuard::arm(&mut self.txn, key);
+        let lock_guard = LockBudgetGuard::arm(primary.txn, self.budget, self.lock_wait_ms);
         let result = lock_guard
           .txn
           .lock_and_fetch_li(single, false, shared)
@@ -176,8 +190,12 @@ impl SqlTxn {
           .map_err(lock_error);
         drop(lock_guard);
         match result {
-          Ok(val_li) => val_li,
+          Ok(val_li) => {
+            primary.disarm();
+            val_li
+          }
           Err(err) => {
+            drop(primary);
             self.txn.refresh_primary();
             self.note_lock_failure(single, true);
             self.state = TxnStateTag::Failed;
@@ -185,29 +203,44 @@ impl SqlTxn {
           }
         }
       }
-      LockWait::NoWait => match self.txn.lock_and_fetch_li(single, true, shared).await {
-        Ok(val_li) => val_li,
-        Err(err) => {
-          self.txn.refresh_primary();
-          self.note_lock_failure(single, false);
-          self.state = TxnStateTag::Failed;
-          return Err(lock_error(err));
+      LockWait::NoWait => {
+        let mut primary = PrimaryGuard::arm(&mut self.txn, key);
+        match primary.txn.lock_and_fetch_li(single, true, shared).await {
+          Ok(val_li) => {
+            primary.disarm();
+            val_li
+          }
+          Err(err) => {
+            drop(primary);
+            self.txn.refresh_primary();
+            self.note_lock_failure(single, false);
+            self.state = TxnStateTag::Failed;
+            return Err(lock_error(err));
+          }
         }
-      },
-      LockWait::SkipLocked => match self.txn.lock_and_fetch_li(single, true, shared).await {
-        Ok(val_li) => val_li,
-        Err(KvError::KeyLocked(_)) => {
-          self.txn.refresh_primary();
-          self.reject_force_conflict(before)?;
-          return Ok(None);
+      }
+      LockWait::SkipLocked => {
+        let mut primary = PrimaryGuard::arm(&mut self.txn, key);
+        match primary.txn.lock_and_fetch_li(single, true, shared).await {
+          Ok(val_li) => {
+            primary.disarm();
+            val_li
+          }
+          Err(KvError::KeyLocked(_)) => {
+            drop(primary);
+            self.txn.refresh_primary();
+            self.reject_force_conflict(before)?;
+            return Ok(None);
+          }
+          Err(err) => {
+            drop(primary);
+            self.txn.refresh_primary();
+            self.note_lock_failure(single, false);
+            self.state = TxnStateTag::Failed;
+            return Err(lock_error(err));
+          }
         }
-        Err(err) => {
-          self.txn.refresh_primary();
-          self.note_lock_failure(single, false);
-          self.state = TxnStateTag::Failed;
-          return Err(lock_error(err));
-        }
-      },
+      }
     };
     self.mark_locked(single, shared);
     self.txn.refresh_primary();
@@ -216,127 +249,6 @@ impl SqlTxn {
       self.read_key_li.insert(key_buf);
     }
     Ok(val_li.pop().flatten())
-  }
-
-  /// Locks several keys and returns their latest committed values.
-  ///
-  /// The overlay wins over the snapshot for every key, and the remaining keys
-  /// are fetched in one batched lock round, so a conflict probe that must
-  /// inspect a primary key plus every maintained unique key pays one round
-  /// trip. `SKIP LOCKED` falls back to one probe per key because a skipped key
-  /// has no value while its neighbours in the same batch still lock normally.
-  pub async fn batch_get_for_update(
-    &mut self,
-    key_li: &[Vec<u8>],
-    strength: LockStrength,
-    policy: LockWait,
-  ) -> Result<Vec<Option<Vec<u8>>>> {
-    if key_li.is_empty() {
-      return Ok(Vec::new());
-    }
-    let shared = is_shared(strength);
-    self.guard()?;
-    let mut out: Vec<Option<Vec<u8>>> = vec![None; key_li.len()];
-    let mut fetch_idx_li = Vec::with_capacity(key_li.len());
-    let mut fetch_key_li = Vec::with_capacity(key_li.len());
-    for (idx, key) in key_li.iter().enumerate() {
-      if self.overlay.contains_key(key.as_slice()) {
-        let single = [key.clone()];
-        let acquired = self.lock_key_li(&single, strength, policy).await?;
-        if !acquired.is_empty() {
-          out[idx] = self
-            .overlay
-            .get(key.as_slice())
-            .and_then(|stack| stack.last())
-            .and_then(|entry| entry.value.clone());
-        }
-        continue;
-      }
-      fetch_idx_li.push(idx);
-      fetch_key_li.push(key.clone());
-    }
-    if fetch_key_li.is_empty() {
-      return Ok(out);
-    }
-    let Some(first) = fetch_key_li.first() else {
-      return Ok(out);
-    };
-    self.txn.ensure_primary(first);
-    let before = self.txn.state().for_update_ts;
-    let value_li = match policy {
-      LockWait::Block => {
-        let lock_guard = LockBudgetGuard::arm(&mut self.txn, self.budget, self.lock_wait_ms);
-        let result = lock_guard
-          .txn
-          .lock_and_fetch_li(&fetch_key_li, false, shared)
-          .await
-          .map_err(lock_error);
-        drop(lock_guard);
-        match result {
-          Ok(value_li) => value_li,
-          Err(err) => {
-            self.txn.refresh_primary();
-            self.note_lock_failure(&fetch_key_li, true);
-            self.state = TxnStateTag::Failed;
-            return Err(err);
-          }
-        }
-      }
-      LockWait::NoWait => match self
-        .txn
-        .lock_and_fetch_li(&fetch_key_li, true, shared)
-        .await
-      {
-        Ok(value_li) => value_li,
-        Err(err) => {
-          self.txn.refresh_primary();
-          self.note_lock_failure(&fetch_key_li, false);
-          self.state = TxnStateTag::Failed;
-          return Err(lock_error(err));
-        }
-      },
-      LockWait::SkipLocked => {
-        let mut value_li = Vec::with_capacity(fetch_key_li.len());
-        for key in &fetch_key_li {
-          let single = from_ref(key);
-          self.txn.ensure_primary(key);
-          match self.txn.lock_and_fetch_li(single, true, shared).await {
-            Ok(value) => {
-              self.mark_locked(single, shared);
-              value_li.push(value.into_iter().next().flatten());
-            }
-            Err(KvError::KeyLocked(_)) => {
-              self.txn.refresh_primary();
-              value_li.push(None);
-            }
-            Err(err) => {
-              self.txn.refresh_primary();
-              self.note_lock_failure(single, false);
-              self.state = TxnStateTag::Failed;
-              return Err(lock_error(err));
-            }
-          }
-        }
-        self.reject_force_conflict(before)?;
-        for ((idx, value), key) in fetch_idx_li.into_iter().zip(value_li).zip(fetch_key_li) {
-          if self.isolation.is_serializable() {
-            self.read_key_li.insert(KeyBuf::from_slice(&key));
-          }
-          out[idx] = value;
-        }
-        return Ok(out);
-      }
-    };
-    self.mark_locked(&fetch_key_li, shared);
-    self.txn.refresh_primary();
-    self.reject_force_conflict(before)?;
-    for ((idx, value), key) in fetch_idx_li.into_iter().zip(value_li).zip(fetch_key_li) {
-      if self.isolation.is_serializable() {
-        self.read_key_li.insert(KeyBuf::from_slice(&key));
-      }
-      out[idx] = value;
-    }
-    Ok(out)
   }
 
   /// Opens a savepoint at a new depth.
@@ -591,7 +503,7 @@ impl SqlTxn {
   /// TiKV never downgrades an exclusive lock to shared, so re-locking an
   /// exclusively held key with a shared strength keeps the stronger mode in
   /// both the effective map and the per-depth undo log.
-  fn mark_locked(&mut self, key_li: &[Vec<u8>], shared: bool) {
+  pub(super) fn mark_locked(&mut self, key_li: &[Vec<u8>], shared: bool) {
     let depth = self.depth;
     let mode = if shared {
       HeldLockMode::Shared
@@ -625,7 +537,7 @@ impl SqlTxn {
   /// it holds, and a request that re-locks an outer key may release that key in
   /// its own per-request rollback. The mock server's lock table is also
   /// consulted to catch any divergence from the local state.
-  fn note_lock_failure(&mut self, key_li: &[Vec<u8>], blocking: bool) {
+  pub(super) fn note_lock_failure(&mut self, key_li: &[Vec<u8>], blocking: bool) {
     if self.depth == 0 {
       return;
     }
@@ -669,7 +581,7 @@ impl SqlTxn {
   }
 
   /// Aborts when a force-lock observed a commit newer than the attempt start.
-  fn reject_force_conflict(&mut self, before: u64) -> Result<()> {
+  pub(super) fn reject_force_conflict(&mut self, before: u64) -> Result<()> {
     if self.isolation.rejects_write_conflict() && self.txn.state().for_update_ts > before {
       self.state = TxnStateTag::Failed;
       return Err(Error::Serialization(
@@ -688,47 +600,5 @@ impl SqlTxn {
       .find(|savepoint| savepoint.name.as_str() == name)
       .map(|savepoint| savepoint.depth)
       .ok_or(Error::MissingSavepoint)
-  }
-}
-
-/// Whether a lock strength uses a TiKV 9 shared lock.
-#[inline]
-fn is_shared(strength: LockStrength) -> bool {
-  matches!(strength, LockStrength::Share | LockStrength::KeyShare)
-}
-
-/// Restores the base transaction budget even if an awaited lock wait is cancelled.
-struct LockBudgetGuard<'a> {
-  txn: &'a mut TiKvTxn<KvBackend>,
-  saved: TimeoutBudget,
-  armed: bool,
-}
-
-impl<'a> LockBudgetGuard<'a> {
-  fn arm(txn: &'a mut TiKvTxn<KvBackend>, saved: TimeoutBudget, lock_wait_ms: u64) -> Self {
-    let armed = if saved.lock_deadline.is_none() && lock_wait_ms != 0 {
-      let wait_deadline = Instant::now().checked_add(Duration::from_millis(lock_wait_ms));
-      txn.set_budget(saved.with_lock_deadline(wait_deadline));
-      true
-    } else {
-      false
-    };
-    Self { txn, saved, armed }
-  }
-}
-
-impl Drop for LockBudgetGuard<'_> {
-  fn drop(&mut self) {
-    if self.armed {
-      self.txn.set_budget(self.saved);
-    }
-  }
-}
-
-/// Maps a failed lock acquisition onto its SQLSTATE-bearing error.
-fn lock_error(err: KvError) -> Error {
-  match err {
-    KvError::KeyLocked(_) => Error::LockUnavailable("row is locked by another transaction"),
-    other => Error::from(other),
   }
 }

@@ -9,7 +9,9 @@
 //! Every savepoint depth keeps an undo log of the keys it touched, so a
 //! `ROLLBACK TO` or `RELEASE` costs O(K) in the subtransaction's own work.
 
+mod batch_lock;
 mod lock_savepoint;
+mod lock_util;
 mod read;
 mod ssi;
 pub(crate) mod types;
