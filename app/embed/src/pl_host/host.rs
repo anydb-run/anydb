@@ -32,6 +32,8 @@ impl PlSessionHost {
       plan_cache: HashMap::new(),
       sys_host: None,
       stmt_now_micro: None,
+      table_acl: PlTableAcl::default(),
+      transition_table_id_set: HashSet::default(),
       pending_ddl_li: Vec::new(),
       notice_li: Vec::new(),
       txn_commit: false,
@@ -45,6 +47,13 @@ impl PlSessionHost {
   #[must_use]
   pub fn with_sys_host(mut self, sys_host: Option<Rc<PgHost>>) -> Self {
     self.sys_host = sys_host;
+    self
+  }
+
+  /// Attaches the precomputed table ACL snapshot for this session identity.
+  #[must_use]
+  pub fn with_table_acl(mut self, table_acl: PlTableAcl) -> Self {
+    self.table_acl = table_acl;
     self
   }
 
@@ -72,6 +81,8 @@ impl PlSessionHost {
       plan_cache: HashMap::new(),
       sys_host: None,
       stmt_now_micro: None,
+      table_acl: PlTableAcl::default(),
+      transition_table_id_set: HashSet::default(),
       pending_ddl_li: Vec::new(),
       notice_li: Vec::new(),
       txn_commit: false,
@@ -115,6 +126,7 @@ impl PlSessionHost {
       fk_li: Vec::new(),
       auto_id_col_li: Vec::new(),
     });
+    self.transition_table_id_set.insert(meta.table_id);
     self.table_map.insert(lower, PlMemTable { meta, row_li });
     self.plan_cache.clear();
   }
@@ -122,11 +134,13 @@ impl PlSessionHost {
   /// Removes a previously mounted transition table alias.
   pub fn unmount_transition_table(&mut self, alias: &str) {
     let lower = alias.to_ascii_lowercase();
+    if let Some(removed) = self.table_map.remove(&lower) {
+      self.transition_table_id_set.remove(&removed.meta.table_id);
+    }
     self
       .catalog
       .table_li
       .retain(|snap| !snap.meta.name.as_str().eq_ignore_ascii_case(&lower));
-    self.table_map.remove(&lower);
     self.dirty_set.remove(&lower);
     self.plan_cache.clear();
   }

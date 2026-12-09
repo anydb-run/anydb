@@ -9,7 +9,7 @@ pub struct Tier2State {
   pub(crate) next_session: Cell<u64>,
   /// Listener sets and pending deliveries, keyed by session identifier.
   pub(crate) session_map: RefCell<HashMap<u64, SessionTier2>>,
-  /// Compiled PL/pgSQL routines, keyed by `(tenant, database, lower-case name)`.
+  /// Compiled PL/pgSQL routines, keyed by `(tenant, database, FuncSigKey)`.
   pub(crate) func_map: RefCell<FuncMap>,
   /// Raw SQL definitions of compiled routines, keyed by
   /// `(tenant, database, canonical signature string)`.
@@ -28,6 +28,9 @@ pub struct Tier2State {
   /// Persisted `(schema_id, object_id)` of registered routines, keyed by
   /// `(tenant_id, db_id, sig_text)`.
   pub(crate) routine_meta_map: RefCell<RoutineMetaMap>,
+  /// Creator `role_id` of registered routines, keyed by
+  /// `(tenant_id, db_id, sig_text)`.
+  pub(crate) routine_owner_map: RefCell<RoutineOwnerMap>,
   /// Declarative partition schemes keyed by
   /// `(tenant_id, db_id, lower-case parent table name)`.
   pub(crate) part_map: Rc<RefCell<PartMap>>,

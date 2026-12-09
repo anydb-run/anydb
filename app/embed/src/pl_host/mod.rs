@@ -41,10 +41,12 @@ use anydb_sql_ir::{JoinKind, SortDir};
 use anydb_sysview::{PgSysViewProvider, RELATION_LI};
 use anydb_trigger::RowImage;
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
-  engine::{DEFAULT_SCHEMA_ID, EmbedCatalog},
+  engine::{
+    DEFAULT_SCHEMA_ID, EmbedCatalog, PRIV_DELETE, PRIV_INSERT, PRIV_SELECT, PRIV_UPDATE,
+  },
   sql::{
     exec_bridge::{
       PgHost, datum_element_li, generate_series, jsonb_array_element_li, jsonb_each_col_li,
@@ -107,6 +109,17 @@ impl SqlOutcome {
   }
 }
 
+/// Precomputed table privilege snapshot for synchronous PL/SQL execution.
+#[derive(Clone, Default)]
+pub(crate) struct PlTableAcl {
+  /// Whether the target database enforces strict table ACLs.
+  pub(crate) strict: bool,
+  /// Role identifiers held by the effective identity (direct and inherited).
+  pub(crate) effective_role_set: HashSet<RoleId>,
+  /// Bitwise-OR privilege bits granted per table across effective roles and `PUBLIC`.
+  pub(crate) grant_map: HashMap<TableId, u16>,
+}
+
 /// Undo record enabling exact KV rollback to an `EXCEPTION` savepoint.
 #[derive(Debug, Clone)]
 enum PlUndo {
@@ -141,6 +154,10 @@ pub(crate) struct PlSessionHost {
   sys_host: Option<Rc<PgHost>>,
   /// Statement timestamp shared by every expression this host evaluates.
   stmt_now_micro: Option<i64>,
+  /// Precomputed table ACL snapshot for this session identity.
+  table_acl: PlTableAcl,
+  /// Ephemeral transition tables mounted during trigger execution (`OLD TABLE`/`NEW TABLE`).
+  transition_table_id_set: HashSet<TableId>,
   /// Utility/DDL statements queued by `EXECUTE` / inline SQL to dispatch on commit.
   pub pending_ddl_li: Vec<String>,
   pub notice_li: Vec<(NoticeLevel, String)>,

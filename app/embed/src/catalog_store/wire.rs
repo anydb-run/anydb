@@ -97,6 +97,10 @@ impl<'a> Reader<'a> {
     Self { buf }
   }
 
+  pub(crate) fn remaining(&self) -> usize {
+    self.buf.len()
+  }
+
   pub(crate) fn finish(&self) -> Result<()> {
     if self.buf.is_empty() {
       Ok(())

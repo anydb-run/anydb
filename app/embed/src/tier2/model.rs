@@ -10,6 +10,13 @@ pub type NoticeList = Vec<(NoticeLevel, String)>;
 pub enum Tier2Error {
   /// A human-readable failure.
   Message(String),
+  /// A failure carrying an explicit SQLSTATE code.
+  Sql {
+    /// Fixed five-character PostgreSQL SQLSTATE code.
+    sqlstate: &'static str,
+    /// Human-readable error message.
+    message: String,
+  },
   /// A synchronous `nextval` awaits a distributed reservation.
   ///
   /// The async trigger path reserves the value and reruns the failed phase;
@@ -23,19 +30,63 @@ impl Tier2Error {
     Self::Message(message.into())
   }
 
-  /// Maps one PL/pgSQL failure, preserving the cooperative refill signal.
+  /// Returns the PostgreSQL SQLSTATE code attached to this failure.
+  pub(crate) fn sqlstate_code(&self) -> &'static str {
+    match self {
+      Self::Sql { sqlstate, .. } => sqlstate,
+      Self::Message(_) | Self::SequenceRefill => "XX000",
+    }
+  }
+
+  /// Maps one PL/pgSQL failure, preserving SQLSTATE and the cooperative refill signal.
   pub(crate) fn from_pl(error: anydb_plpgsql::Error) -> Self {
     match error {
       Error::SequenceRefill => Self::SequenceRefill,
-      other => Self::Message(other.to_string()),
+      other => {
+        let code = other.sqlstate();
+        Self::Sql {
+          sqlstate: static_pl_sqlstate(&code),
+          message: other.to_string(),
+        }
+      }
     }
+  }
+}
+
+fn static_pl_sqlstate(code: &str) -> &'static str {
+  match code {
+    "42501" => "42501",
+    "428C9" => "428C9",
+    "42723" => "42723",
+    "42725" => "42725",
+    "42703" => "42703",
+    "42883" => "42883",
+    "42601" => "42601",
+    "42P01" => "42P01",
+    "3F000" => "3F000",
+    "23502" => "23502",
+    "23503" => "23503",
+    "23505" => "23505",
+    "23514" => "23514",
+    "22012" => "22012",
+    "22000" => "22000",
+    "22023" => "22023",
+    "2202E" => "2202E",
+    "42804" => "42804",
+    "55P03" => "55P03",
+    "0A000" => "0A000",
+    "21000" => "21000",
+    "54001" => "54001",
+    "25P04" => "25P04",
+    "P0001" => "P0001",
+    _ => "XX000",
   }
 }
 
 impl fmt::Display for Tier2Error {
   fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::Message(message) => out.write_str(message),
+      Self::Message(message) | Self::Sql { message, .. } => out.write_str(message),
       Self::SequenceRefill => out.write_str("sequence refill required"),
     }
   }
@@ -45,7 +96,7 @@ impl CoreError for Tier2Error {}
 
 impl HostFailure for Tier2Error {
   fn sqlstate(&self) -> &'static str {
-    "XX000"
+    self.sqlstate_code()
   }
 }
 
@@ -290,14 +341,16 @@ pub(crate) type GinKey = (u64, u64);
 
 /// `(tenant, database, object name)` key of one Tier-2 object.
 pub(crate) type ScopeKey = (TenantId, DatabaseId, String);
-/// Compiled PL/pgSQL routines keyed by routine name.
-pub(crate) type FuncMap = HashMap<ScopeKey, CompiledFunction>;
+/// Compiled PL/pgSQL routines keyed by canonical signature.
+pub(crate) type FuncMap = HashMap<(TenantId, DatabaseId, FuncSigKey), CompiledFunction>;
 /// Raw routine definitions keyed by canonical signature.
 pub(crate) type FuncSrcMap = HashMap<ScopeKey, String>;
 /// SQL-language routines keyed by `(tenant, database, signature)`.
 pub(crate) type SqlFuncMap = HashMap<(TenantId, DatabaseId, FuncSigKey), SqlRoutine>;
 /// Persisted `(schema, object)` locators keyed by routine signature.
 pub(crate) type RoutineMetaMap = HashMap<ScopeKey, (SchemaId, u64)>;
+/// Persisted creator role identifiers keyed by `(tenant, database, sig_text)`.
+pub(crate) type RoutineOwnerMap = HashMap<ScopeKey, RoleId>;
 /// Catalog object identifiers keyed by `(table_id, lower_name)`.
 pub(crate) type ObjectIdMap = HashMap<(u64, String), u64>;
 /// Declarative partition schemes keyed by parent table.

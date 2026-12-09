@@ -85,7 +85,7 @@ pub(crate) struct LoadedDb {
   /// Persisted HNSW index definitions.
   pub hnsw_li: Vec<HnswEntrySnapshot>,
   /// Stored routine sources scoped to their owning schema.
-  pub routine_li: Vec<(SchemaId, u64, String)>,
+  pub routine_li: Vec<(SchemaId, u64, String, Option<RoleId>)>,
   pub extension_li: Vec<(SchemaId, u64, PersistedExtension)>,
   pub c_func_li: Vec<(SchemaId, u64, PersistedCFunc)>,
   pub acl: LoadedAclState,
@@ -519,7 +519,7 @@ pub(crate) async fn live_routine_sig_li(
     .list_extension_li(tenant_id, db_id, schema_id, budget)
     .await?
   {
-    if let DecodedExtPayload::Routine(_) = decode_ext_payload(&obj)? {
+    if let DecodedExtPayload::Routine { .. } = decode_ext_payload(&obj)? {
       out.push((obj.name.to_string(), obj.object_id));
     }
   }
@@ -565,23 +565,16 @@ pub(crate) async fn persist_c_func_row(
 
 /// Builds the `SYS_META_EXT` row of one stored routine.
 pub(crate) fn routine_object(
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  schema_id: SchemaId,
-  object_id: u64,
+  key: MetaKey,
   sig_text: &str,
   src: &str,
+  owner_role_id: Option<RoleId>,
 ) -> MetaObject {
   meta_obj(
-    MetaKey {
-      tenant_id,
-      db_id,
-      schema_id,
-      object_id,
-    },
+    key,
     sig_text,
-    u32::try_from(object_id).unwrap_or(0),
-    encode_routine_payload(src),
+    u32::try_from(key.object_id).unwrap_or(0),
+    encode_routine_payload(src, owner_role_id),
   )
 }
 
@@ -740,8 +733,10 @@ pub(crate) async fn load_database(
       DecodedExtPayload::CFunc(cf) => {
         loaded.c_func_li.push((obj.schema_id, obj.object_id, cf));
       }
-      DecodedExtPayload::Routine(src) => {
-        loaded.routine_li.push((obj.schema_id, obj.object_id, src));
+      DecodedExtPayload::Routine { src, owner_role_id } => {
+        loaded
+          .routine_li
+          .push((obj.schema_id, obj.object_id, src, owner_role_id));
       }
       DecodedExtPayload::TableAcl(entry) => {
         loaded.acl.table_acl_li.push((tenant_id, db_id, entry));

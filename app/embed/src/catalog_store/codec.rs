@@ -69,7 +69,10 @@ pub(crate) struct DecodedTrigger {
 pub(crate) enum DecodedExtPayload {
   Extension(PersistedExtension),
   CFunc(PersistedCFunc),
-  Routine(String),
+  Routine {
+    src: String,
+    owner_role_id: Option<RoleId>,
+  },
   TableAcl(TableAclPayload),
   DefaultAcl(DefaultAclPayload),
   RoleDefaultRole(RoleDefaultPayload),
@@ -497,11 +500,14 @@ pub(crate) fn encode_c_func_payload(cf: &PersistedCFunc) -> Vec<u8> {
   w
 }
 
-pub(crate) fn encode_routine_payload(src: &str) -> Vec<u8> {
-  let mut w = Vec::with_capacity(src.len() + 6);
+pub(crate) fn encode_routine_payload(src: &str, owner_role_id: Option<RoleId>) -> Vec<u8> {
+  let mut w = Vec::with_capacity(src.len() + 14);
   w.push(PAYLOAD_VER);
   w.push(EXT_TAG_ROUTINE);
   put_str(&mut w, src);
+  if let Some(owner) = owner_role_id {
+    put_u64(&mut w, owner.get());
+  }
   w
 }
 
@@ -577,7 +583,11 @@ pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> 
         volatility,
       })
     }
-    EXT_TAG_ROUTINE => DecodedExtPayload::Routine(r.string()?),
+    EXT_TAG_ROUTINE => {
+      let src = r.string()?;
+      let owner_role_id = (r.remaining() >= 8).then(|| r.u64().map(RoleId::new)).transpose()?;
+      DecodedExtPayload::Routine { src, owner_role_id }
+    }
     EXT_TAG_TABLE_ACL => {
       let table_id = TableId::new(r.u64()?);
       let role_id = RoleId::new(r.u64()?);
