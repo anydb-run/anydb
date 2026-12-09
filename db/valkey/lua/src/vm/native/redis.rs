@@ -126,9 +126,9 @@ fn set_resp<H: AsyncLuaHostSpi>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Resul
   let [arg_val] = arg_li else {
     return Err(Error::Runtime("server.setresp() requires one argument."));
   };
-  let version = match arg_val {
-    Value::Number(raw) if *raw == 2.0 => RespVersion::Resp2,
-    Value::Number(raw) if *raw == 3.0 => RespVersion::Resp3,
+  let version = match arg_val.to_number() {
+    Some(2.0) => RespVersion::Resp2,
+    Some(3.0) => RespVersion::Resp3,
     _ => return Err(Error::Runtime("RESP version must be 2 or 3.")),
   };
   ctx.set_resp_version(version);

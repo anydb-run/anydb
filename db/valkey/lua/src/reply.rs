@@ -230,20 +230,44 @@ fn null_bulk(version: RespVersion) -> ScriptReply {
   }
 }
 
-fn key_to_bulk(key: &LuaKey) -> ScriptReply {
+/// Replaces CR and LF with spaces so a multi-line script text cannot break a
+/// single-line status, error or big-number reply.
+///
+/// The wire writers still reject a raw CR/LF payload: cleaning here keeps a
+/// script from turning such a value into a connection-level framing error.
+#[must_use]
+pub fn clean_line(raw: &[u8]) -> Vec<u8> {
+  if raw.iter().any(|&byte| byte == b'\r' || byte == b'\n') {
+    raw
+      .iter()
+      .map(|&byte| {
+        if byte == b'\r' || byte == b'\n' {
+          b' '
+        } else {
+          byte
+        }
+      })
+      .collect()
+  } else {
+    raw.to_vec()
+  }
+}
+
+/// Projects one table key onto its RESP reply, keeping its native type.
+fn key_to_reply(key: &LuaKey, version: RespVersion) -> ScriptReply {
   match key {
-    LuaKey::Bool(raw) => ScriptReply::Bulk(raw.to_string().into_bytes()),
-    LuaKey::Number(raw) => ScriptReply::Bulk(number_text(*raw).into_bytes()),
+    LuaKey::Bool(raw) => LuaValue::Bool(*raw).to_reply(version),
+    LuaKey::Number(raw) => ScriptReply::Integer(*raw as i64),
     LuaKey::Str(raw) => ScriptReply::Bulk(raw.to_vec()),
   }
 }
 
 fn table_reply(table: &LuaTable, version: RespVersion) -> ScriptReply {
   if let Some(LuaValue::Str(raw)) = table.get_key(&LuaKey::text(b"err")) {
-    return ScriptReply::Error(raw.to_vec());
+    return ScriptReply::Error(clean_line(raw));
   }
   if let Some(LuaValue::Str(raw)) = table.get_key(&LuaKey::text(b"ok")) {
-    return ScriptReply::Simple(raw.to_vec());
+    return ScriptReply::Simple(clean_line(raw));
   }
   if version == RespVersion::Resp3 {
     if let Some(double_val) = table.get_key(&LuaKey::text(b"double")) {
@@ -257,7 +281,7 @@ fn table_reply(table: &LuaTable, version: RespVersion) -> ScriptReply {
       }
     }
     if let Some(LuaValue::Str(raw)) = table.get_key(&LuaKey::text(b"big_number")) {
-      return ScriptReply::BigNumber(raw.to_vec());
+      return ScriptReply::BigNumber(clean_line(raw));
     }
     if let Some(LuaValue::Table(verb)) = table.get_key(&LuaKey::text(b"verbatim_string"))
       && let (Some(LuaValue::Str(fmt)), Some(LuaValue::Str(body))) = (
@@ -276,7 +300,7 @@ fn table_reply(table: &LuaTable, version: RespVersion) -> ScriptReply {
       return ScriptReply::Map(
         map
           .entry_li()
-          .map(|(key, value)| (key_to_bulk(key), value.to_reply(version)))
+          .map(|(key, value)| (key_to_reply(key, version), value.to_reply(version)))
           .collect(),
       );
     }
@@ -285,7 +309,7 @@ fn table_reply(table: &LuaTable, version: RespVersion) -> ScriptReply {
         set
           .entry_li()
           .filter(|(_, value)| value.truthy())
-          .map(|(key, _)| key_to_bulk(key))
+          .map(|(key, _)| key_to_reply(key, version))
           .collect(),
       );
     }

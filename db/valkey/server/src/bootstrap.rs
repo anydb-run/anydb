@@ -2,31 +2,44 @@
 //!
 //! Parallel worker cores and compute nodes converge on the same persisted
 //! tenant, Valkey allocation, and `default` role without overwriting operator
-//! credentials or relying on any in-memory snapshot shadow.
+//! credentials or relying on any in-memory snapshot shadow. Only a conflict
+//! with a concurrent sibling, a transient storage failure or a startup
+//! deadline is retried; a fatal rejection fails the pass immediately.
 
-use core::time::Duration;
+use core::{result::Result as CoreResult, time::Duration};
 
 use anydb_base::{
   AuthCredential, EngineKind, Error as BaseError, KeyspaceId, RoleId, RoleScope, TenantId,
   TimeoutBudget, TimeoutCeiling,
 };
-use anydb_tenant::{EnabledEngineSet, EngineAllocation, TenantLoader, TenantMeta, TenantRole};
+use anydb_net::Shutdown;
+use anydb_tenant::{
+  EnabledEngineSet, EngineAllocation, Error as TenantError, TenantMeta, TenantRole,
+};
+use getrandom::fill as fill_random;
 use hio::time::sleep;
 use hipstr::LocalHipStr;
 use ihash::hash64;
 
-use crate::{Result, ValkeyTenantStore, sha256};
+use crate::{Error, Result, ValkeyTenantStore, sha256};
+
+/// Result of one bootstrap pass over the tenant control plane.
+type TenantResult<T> = CoreResult<T, TenantError>;
 
 /// Maximum bootstrap attempts granted when sibling cores or nodes race at startup.
-const BOOTSTRAP_ATTEMPT_CNT: usize = 16;
-/// Backoff between conflicting bootstrap transactions.
-const BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(200);
+const BOOTSTRAP_ATTEMPT_CNT: u32 = 16;
+/// First backoff between retryable bootstrap failures, in milliseconds.
+const BOOTSTRAP_RETRY_BASE_MS: u64 = 20;
+/// Largest backoff between retryable bootstrap failures, in milliseconds.
+const BOOTSTRAP_RETRY_CAP_MS: u64 = 200;
 /// Default Valkey login role name.
 const DEFAULT_ROLE_NAME: &str = "default";
 /// Identifier of the persisted default Valkey role.
 const DEFAULT_ROLE_ID: RoleId = RoleId::new(1);
 /// Wire OID assigned to the default Valkey role.
 const DEFAULT_ROLE_OID: u32 = 10;
+/// Identifier probes tried before the default role is declared unplaceable.
+const DEFAULT_ROLE_ID_PROBE_CNT: u64 = 256;
 
 /// Deployment parameters for seeding the default Valkey tenant and role.
 pub struct ValkeyBootstrapReq<'a> {
@@ -48,90 +61,170 @@ fn seed_tenant_id(name: &str) -> TenantId {
   TenantId::new((hash64(&raw) & 0x7fff_ffff_ffff_ffff).max(1))
 }
 
-/// Performs one idempotent bootstrap pass without overwriting existing rows.
-async fn bootstrap_once(store: &ValkeyTenantStore, req: &ValkeyBootstrapReq<'_>) -> Result<()> {
-  let budget = TimeoutBudget::empty();
-  let tenant_id = match TenantLoader::load_by_name(store, req.tenant_name, budget)
-    .await
-    .map_err(BaseError::from)?
-  {
-    Some(snapshot) => snapshot.meta.tenant_id,
-    None => {
-      let tenant_id = seed_tenant_id(req.tenant_name);
-      let meta = TenantMeta {
-        tenant_id,
-        name: LocalHipStr::from(req.tenant_name.to_owned()),
-        timeout_ceiling: req.timeout_ceiling,
-        max_conn: 0,
-        require_tls: false,
-        enabled_engine_set: EnabledEngineSet::ALL,
-      };
-      store
-        .upsert_tenant(&meta, budget)
-        .await
-        .map_err(BaseError::from)?;
-      tenant_id
+/// Picks the lowest free role identifier for the default role.
+///
+/// `RoleId(1)` is only a preference: an operator may already have used it for
+/// another role, so the probe walks a deterministic window from it upward.
+async fn default_role_id(
+  store: &ValkeyTenantStore,
+  tenant_id: TenantId,
+  budget: TimeoutBudget,
+) -> TenantResult<RoleId> {
+  for offset in 0..DEFAULT_ROLE_ID_PROBE_CNT {
+    let role_id = RoleId::new(DEFAULT_ROLE_ID.get().saturating_add(offset));
+    if store
+      .get_role(tenant_id, EngineKind::Valkey, role_id, budget)
+      .await?
+      .is_none()
+    {
+      return Ok(role_id);
     }
+  }
+  Err(TenantError::InvalidRole {
+    reason: "no free default Valkey role identifier",
+  })
+}
+
+/// Performs one idempotent bootstrap pass without overwriting existing rows.
+async fn bootstrap_once(
+  store: &ValkeyTenantStore,
+  req: &ValkeyBootstrapReq<'_>,
+) -> TenantResult<()> {
+  let budget = TimeoutBudget::empty();
+  let meta = TenantMeta {
+    tenant_id: seed_tenant_id(req.tenant_name),
+    name: LocalHipStr::from(req.tenant_name.to_owned()),
+    timeout_ceiling: req.timeout_ceiling,
+    max_conn: 0,
+    require_tls: false,
+    enabled_engine_set: EnabledEngineSet::ALL,
   };
+  let tenant_id = store.ensure_tenant(&meta, budget).await?.tenant_id;
   let allocation = EngineAllocation::new(tenant_id, EngineKind::Valkey, req.keyspace_id.get(), 0);
-  let _ = store
-    .ensure_allocation(&allocation, budget)
-    .await
-    .map_err(BaseError::from)?;
+  store.ensure_allocation(&allocation, budget).await?;
   if store
     .get_role_by_name(tenant_id, EngineKind::Valkey, DEFAULT_ROLE_NAME, budget)
-    .await
-    .map_err(BaseError::from)?
-    .is_none()
+    .await?
+    .is_some()
   {
-    let credential = match req.password {
-      Some(pw) if !pw.is_empty() => AuthCredential::ValkeySha256(sha256(pw.as_bytes())),
-      _ => AuthCredential::None,
-    };
-    let role = TenantRole {
-      tenant_id,
-      role_id: DEFAULT_ROLE_ID,
-      engine: EngineKind::Valkey,
-      pg_oid: DEFAULT_ROLE_OID,
-      name: LocalHipStr::from(DEFAULT_ROLE_NAME),
-      credential,
-      scope: RoleScope::TenantAdmin,
-      allowed_db_id: None,
-      can_login: true,
-      can_create_db: false,
-      can_create_role: false,
-      bypass_rls: false,
-      can_replicate: false,
-      conn_limit: -1,
-      valid_until_us: None,
-      timeout_ceiling: TimeoutCeiling::default(),
-    };
-    store
-      .create_role(&role, budget)
-      .await
-      .map_err(BaseError::from)?;
+    return Ok(());
   }
-  Ok(())
+  let credential = match req.password {
+    Some(pw) if !pw.is_empty() => AuthCredential::ValkeySha256(sha256(pw.as_bytes())),
+    _ => AuthCredential::None,
+  };
+  let role = TenantRole {
+    tenant_id,
+    role_id: default_role_id(store, tenant_id, budget).await?,
+    engine: EngineKind::Valkey,
+    pg_oid: DEFAULT_ROLE_OID,
+    name: LocalHipStr::from(DEFAULT_ROLE_NAME),
+    credential,
+    scope: RoleScope::TenantAdmin,
+    allowed_db_id: None,
+    can_login: true,
+    can_create_db: false,
+    can_create_role: false,
+    bypass_rls: false,
+    can_replicate: false,
+    conn_limit: -1,
+    valid_until_us: None,
+    timeout_ceiling: TimeoutCeiling::default(),
+  };
+  match store.create_role(&role, budget).await {
+    Ok(_) => Ok(()),
+    // A sibling may claim the same name or the probed identifier between the
+    // check and the commit. A present default role means the goal is reached;
+    // otherwise the retry re-probes the namespace.
+    Err(err @ TenantError::RoleExists { .. }) => {
+      if store
+        .get_role_by_name(tenant_id, EngineKind::Valkey, DEFAULT_ROLE_NAME, budget)
+        .await?
+        .is_some()
+      {
+        Ok(())
+      } else {
+        Err(err)
+      }
+    }
+    Err(err) => Err(err),
+  }
+}
+
+/// Whether replaying one bootstrap pass may make progress.
+///
+/// A concurrent create (CAS conflict or role-exists race), a retryable storage
+/// failure and a startup deadline are replayable. Cancellation, invalid policy
+/// and limit violations fail immediately instead of spinning.
+fn retryable(err: &TenantError) -> bool {
+  match err {
+    TenantError::Conflict { .. } | TenantError::RoleExists { .. } => true,
+    TenantError::Kv(inner) => inner.is_retryable(),
+    TenantError::Timeout(_) => true,
+    TenantError::Capacity { .. }
+    | TenantError::CorruptValue
+    | TenantError::CorruptKey
+    | TenantError::UnknownTenant
+    | TenantError::TenantNotResident
+    | TenantError::EngineDisabled { .. }
+    | TenantError::TlsRequired { .. }
+    | TenantError::RoleNotAuthorized
+    | TenantError::RoleNotFound { .. }
+    | TenantError::InvalidRole { .. }
+    | TenantError::LimitExceedsTenant { .. }
+    | TenantError::ConnLimitExceedsTenant { .. }
+    | TenantError::InvalidDatabaseId
+    | TenantError::ConnLimitExceeded { .. }
+    | TenantError::LeaseUnderflow
+    | TenantError::LeaseLost
+    | TenantError::InvalidLeaseTtl
+    | TenantError::InvalidWorkerId
+    | TenantError::TenantNameTaken { .. }
+    | TenantError::Canceled => false,
+  }
+}
+
+/// Sleeps one bounded, fully jittered delay before the next attempt.
+async fn backoff(attempt: u32) {
+  let ceiling = BOOTSTRAP_RETRY_BASE_MS
+    .checked_shl(attempt.min(5))
+    .unwrap_or(BOOTSTRAP_RETRY_CAP_MS)
+    .min(BOOTSTRAP_RETRY_CAP_MS);
+  let mut raw = [0_u8; 8];
+  let jitter = if fill_random(&mut raw).is_ok() {
+    u64::from_le_bytes(raw)
+  } else {
+    0
+  };
+  sleep(Duration::from_millis(1 + jitter % ceiling)).await;
 }
 
 /// Idempotently seeds the default Valkey tenant, allocation, and `default` role in `<prefix>_sys`.
 ///
+/// `stop` is polled before every attempt and after every backoff, so a
+/// shutting-down core abandons the bootstrap instead of waiting out its budget.
+///
 /// # Errors
 ///
-/// Returns the last control-plane error if concurrent bootstrap retries are exhausted.
+/// Returns the first fatal control-plane error, [`BaseError::Canceled`] once
+/// `stop` is hit, or the last retryable error when the attempt budget ends.
 pub async fn bootstrap_default_valkey(
   store: &ValkeyTenantStore,
   req: &ValkeyBootstrapReq<'_>,
+  stop: &Shutdown,
 ) -> Result<()> {
-  let mut attempt = 1;
+  let mut attempt = 0;
   loop {
+    if stop.hit() {
+      return Err(Error::Base(BaseError::Canceled));
+    }
     match bootstrap_once(store, req).await {
       Ok(()) => return Ok(()),
-      Err(_) if attempt < BOOTSTRAP_ATTEMPT_CNT => {
+      Err(err) if attempt + 1 < BOOTSTRAP_ATTEMPT_CNT && retryable(&err) => {
+        backoff(attempt).await;
         attempt += 1;
-        sleep(BOOTSTRAP_RETRY_DELAY).await;
       }
-      Err(err) => return Err(err),
+      Err(err) => return Err(Error::Base(err.to_base())),
     }
   }
 }

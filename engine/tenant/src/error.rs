@@ -56,6 +56,15 @@ pub enum Error {
   #[error("role is not authorized to log in")]
   RoleNotAuthorized,
 
+  /// A routing name is already owned by a different tenant.
+  #[error("tenant name \"{name}\" is already owned by tenant {owner_id}")]
+  TenantNameTaken {
+    /// Requested routing name.
+    name: String,
+    /// Tenant currently owning the routing-name index.
+    owner_id: TenantId,
+  },
+
   /// A role name is already taken inside the same tenant namespace.
   #[error("role \"{name}\" already exists in tenant {tenant_id}")]
   RoleExists {
@@ -161,7 +170,7 @@ impl Error {
       | Self::EngineDisabled { .. }
       | Self::TlsRequired { .. }
       | Self::RoleNotAuthorized => "28000",
-      Self::RoleExists { .. } => "42710",
+      Self::RoleExists { .. } | Self::TenantNameTaken { .. } => "42710",
       Self::RoleNotFound { .. } => "42704",
       Self::LimitExceedsTenant { .. } | Self::ConnLimitExceedsTenant { .. } => "42501",
       Self::InvalidRole { .. } => "22023",
@@ -203,6 +212,7 @@ impl Error {
       | Self::LeaseLost
       | Self::InvalidLeaseTtl
       | Self::InvalidWorkerId
+      | Self::TenantNameTaken { .. }
       | Self::RoleExists { .. }
       | Self::RoleNotFound { .. }
       | Self::InvalidRole { .. }
@@ -239,6 +249,7 @@ impl Error {
       | Self::EngineDisabled { .. }
       | Self::TlsRequired { .. }
       | Self::RoleNotAuthorized => BaseError::Auth,
+      Self::TenantNameTaken { .. } => BaseError::Catalog("tenant name already owned"),
       Self::RoleExists { .. } => BaseError::Catalog("role already exists"),
       Self::RoleNotFound { .. } => BaseError::Catalog("role not found"),
       Self::InvalidRole { .. } => BaseError::InvalidParameter("invalid role descriptor"),

@@ -84,6 +84,7 @@ async fn shared_valkey_runtime(
           password: passwd.as_deref(),
           timeout_ceiling: cfg.engine.default_tenant_timeout,
         },
+        stop,
       )
       .await
       .map_err(|err| Error::Server(err.to_string()))?;
