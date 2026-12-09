@@ -1,9 +1,11 @@
 //! Lazy per-database catalog loading and scope-local invalidation.
 //!
 //! A core never mirrors the whole cluster. The first statement of a session
-//! loads exactly the `(tenant_id, db_id)` it names, and every invalidation
-//! evicts only the database or table it addresses. Caches of sibling tenants
-//! and databases are never touched.
+//! loads exactly the `(tenant_id, db_id)` it names. A non-drop invalidation only
+//! marks that scope stale and never empties the resident view, so an in-flight
+//! statement keeps observing the previous snapshot until the next entry point
+//! atomically replaces it. Caches of sibling tenants and databases are never
+//! touched.
 
 use super::*;
 use crate::tier2::{HnswEntrySnapshot, RestoreHooks};
@@ -17,6 +19,20 @@ impl EngineCtx {
       .borrow()
       .get(&(tenant_id, db_id))
       .map_or(0, |state| state.epoch)
+  }
+
+  /// Monotonic invalidation generation of one `(tenant_id, db_id)`.
+  ///
+  /// Every non-drop invalidation bumps this counter. A loader captures it
+  /// before reading storage and only marks the scope loaded when it is
+  /// unchanged, so an invalidation arriving across the read survives.
+  #[inline]
+  pub fn db_inv_gen(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+    self
+      .db_state
+      .borrow()
+      .get(&(tenant_id, db_id))
+      .map_or(0, |state| state.inv_gen)
   }
 
   /// Whether one database is already resident in the tenant catalog.
@@ -70,7 +86,9 @@ impl EngineCtx {
 
   /// Loads one database on demand, returning whether it was cold.
   ///
-  /// The caller must own no `dir` borrow across the await.
+  /// The caller must own no `dir` borrow across the await. The resident view is
+  /// replaced only after the full snapshot has been read, so concurrent tasks of
+  /// this core never observe an empty directory mid-load.
   pub async fn ensure_db_loaded(
     &self,
     tenant_id: TenantId,
@@ -78,51 +96,37 @@ impl EngineCtx {
     budget: TimeoutBudget,
   ) -> Result<bool> {
     if self.db_loaded(tenant_id, db_id) {
-      if self.dir.borrow().database_name(tenant_id, db_id).is_none()
-        && let Some(meta) = self.catalog.get_database(tenant_id, db_id, budget).await?
-      {
-        self.dir.borrow_mut().insert_database_meta(tenant_id, meta);
-      }
       return Ok(false);
     }
+    let start_inv_gen = self.db_inv_gen(tenant_id, db_id);
     let Some(loaded) =
       catalog_store::load_database(&self.catalog, tenant_id, db_id, budget).await?
     else {
       self.evict_db_scope(tenant_id, db_id);
       return Ok(false);
     };
-    self.apply_loaded_db(tenant_id, db_id, loaded);
+    self.apply_loaded_db(tenant_id, db_id, loaded, start_inv_gen);
     Ok(true)
   }
 
   /// Forces one database to reload from storage after a stale-schema retry.
   ///
-  /// Loads the fresh catalog snapshot before evicting per-core caches so
-  /// concurrent requests on this worker core never observe an empty intermediate
-  /// directory across the storage `await`.
+  /// A forced reload follows the same atomic replacement as [`Self::ensure_db_loaded`]:
+  /// storage is read first and the resident caches are swapped in one step.
   pub async fn reload_db(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
+    let start_inv_gen = self.db_inv_gen(tenant_id, db_id);
     let Some(loaded) =
       catalog_store::load_database(&self.catalog, tenant_id, db_id, budget).await?
     else {
       self.evict_db_scope(tenant_id, db_id);
       return Ok(false);
     };
-    let old_table_id_li = self.dir.borrow().table_id_li(tenant_id, db_id);
-    {
-      let mut store = self.table_store.borrow_mut();
-      for table_id in &old_table_id_li {
-        store.remove(table_id);
-      }
-    }
-    self.sequence.borrow_mut().clear_db(tenant_id, db_id);
-    self.auto_id.0.invalidate_db(tenant_id.get(), db_id.get());
-    let _ = self.sys_id.invalidate_db(tenant_id.get(), db_id.get());
-    self.apply_loaded_db(tenant_id, db_id, loaded);
+    self.apply_loaded_db(tenant_id, db_id, loaded, start_inv_gen);
     Ok(true)
   }
 
@@ -143,8 +147,19 @@ impl EngineCtx {
     Ok(true)
   }
 
-  /// Applies one freshly loaded database, preserving tenant-wide state.
-  fn apply_loaded_db(&self, tenant_id: TenantId, db_id: DatabaseId, loaded: LoadedDb) {
+  /// Atomically replaces the resident view of one database with `loaded`.
+  ///
+  /// The snapshot is fully read before this runs and no await separates the
+  /// swaps below, so a concurrent task never observes a partially applied
+  /// database. `start_inv_gen` is the generation captured before the storage
+  /// read; an invalidation that arrived meanwhile keeps the scope stale.
+  fn apply_loaded_db(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    loaded: LoadedDb,
+    start_inv_gen: u64,
+  ) {
     let old_table_id_li: Vec<u64> = self
       .dir
       .borrow()
@@ -152,10 +167,17 @@ impl EngineCtx {
       .into_iter()
       .map(|table_id| table_id.get())
       .collect();
-    let sequence_changed = self.sequence_spec_changed(tenant_id, db_id, &loaded);
+    let changed_seq_li = self.changed_sequence_li(tenant_id, db_id, &loaded);
     {
       let mut dir = self.dir.borrow_mut();
       dir.apply_db_loaded(tenant_id, db_id, &loaded);
+    }
+    {
+      // Old table stores may hold a descriptor superseded by this snapshot.
+      let mut store = self.table_store.borrow_mut();
+      for table_id in &old_table_id_li {
+        store.remove(&TableId::new(*table_id));
+      }
     }
     self
       .acl
@@ -204,69 +226,92 @@ impl EngineCtx {
         &mut reg,
       );
     }
-    if sequence_changed {
-      // A changed or removed sequence must not serve a stale cached window.
-      // Only this database is dropped, matching the scoped invalidation.
+    if !changed_seq_li.is_empty() {
+      // A changed or removed sequence must not serve a stale cached window or
+      // a stale local last value. Unchanged sequences keep both caches.
       self.auto_id.0.invalidate_db(tenant_id.get(), db_id.get());
       let _ = self.sys_id.invalidate_db(tenant_id.get(), db_id.get());
+      let mut sequence = self.sequence.borrow_mut();
+      for (schema_id, name) in &changed_seq_li {
+        sequence.invalidate_seq(tenant_id, db_id, *schema_id, name.as_str());
+      }
     }
     let epoch = self.advance_db_epoch(tenant_id, db_id, 0);
     let mut state = self.db_state.borrow_mut();
     let entry = state.entry((tenant_id, db_id)).or_default();
     entry.epoch = entry.epoch.max(epoch);
-    entry.loaded = true;
+    entry.loaded = entry.inv_gen == start_inv_gen;
   }
 
-  /// Whether any persisted sequence of the scope changed or disappeared.
-  fn sequence_spec_changed(
+  /// Sequences of the resident scope that were removed or whose spec changed.
+  ///
+  /// The comparison uses the resident sequence entries directly, so no
+  /// parallel signature cache is needed to survive a stale invalidation.
+  fn changed_sequence_li(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     loaded: &LoadedDb,
-  ) -> bool {
-    let prev_li = self.dir.borrow().persisted_seq_sig_li(tenant_id, db_id);
-    if prev_li.is_empty() {
-      return false;
+  ) -> Vec<(SchemaId, LocalHipStr<'static>)> {
+    let dir = self.dir.borrow();
+    if dir.sequence_li(tenant_id, db_id).next().is_none() {
+      return Vec::new();
     }
     let next_li: Vec<SequenceSpecSig> = loaded
       .sequence_li
       .iter()
       .map(SequenceSpecSig::from_entry)
       .collect();
-    prev_li.iter().any(|prev| !next_li.contains(prev))
+    dir
+      .sequence_li(tenant_id, db_id)
+      .filter(|entry| !next_li.contains(&SequenceSpecSig::from_entry(entry)))
+      .map(|entry| (entry.meta.schema_id, entry.meta.name.clone()))
+      .collect()
   }
 
-  /// Evicts schema/object metadata of one database without dropping live AutoId
-  /// windows (used for `InvalidationKey::Schema` where sequence spec diffs are
-  /// checked on reload).
-  pub(crate) fn evict_db_metadata(&self, tenant_id: TenantId, db_id: DatabaseId) {
-    self.evict_db_inner(tenant_id, db_id, DbEvictMode::SchemaOnly);
-  }
-
-  /// Evicts database metadata and descriptor while keeping live AutoId windows.
+  /// Marks one database stale after a non-drop invalidation.
   ///
-  /// Used for non-drop database invalidations (`CREATE DATABASE`, `ALTER
-  /// DATABASE`, `SYS_META_OID` / `SYS_SCHEMA_VER` updates) so delayed CDC
-  /// echoes never wipe freshly reserved identity/sequence batches.
-  pub(crate) fn evict_db_keep_autoid(&self, tenant_id: TenantId, db_id: DatabaseId) {
-    self.evict_db_inner(tenant_id, db_id, DbEvictMode::MetadataAndDescriptor);
+  /// The caller has already applied the matching scoped catalog invalidation
+  /// to the L1 cache and the schema proof. Resident `dir`, `tier2`,
+  /// `plugin_reg`, `table_store` and `sequence` state stays untouched: the next
+  /// entry point replaces it atomically, so an in-flight statement never sees an
+  /// empty directory. Only `drop_autoid` windows are dropped eagerly because a
+  /// removed or repartitioned table must not keep minting identifiers.
+  pub(crate) fn mark_db_stale(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    new_epoch: u64,
+    drop_autoid: Option<TableId>,
+  ) -> u64 {
+    let epoch = {
+      let mut state = self.db_state.borrow_mut();
+      let entry = state.entry((tenant_id, db_id)).or_default();
+      entry.inv_gen = entry.inv_gen.saturating_add(1);
+      entry.epoch = entry.epoch.saturating_add(1).max(new_epoch);
+      entry.loaded = false;
+      entry.epoch
+    };
+    if let Some(table_id) = drop_autoid {
+      self
+        .auto_id
+        .0
+        .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
+      let _ = self
+        .sys_id
+        .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
+    }
+    self.lock_wake.signal();
+    epoch
   }
 
   /// Evicts one database from every per-core cache and marks it cold.
+  ///
+  /// Only a dropped database may destroy resident memory. The generation bump
+  /// prevents a loader that started before the drop from resurrecting it.
   pub(crate) fn evict_db_scope(&self, tenant_id: TenantId, db_id: DatabaseId) {
-    self.evict_db_inner(tenant_id, db_id, DbEvictMode::Full);
-  }
-
-  fn evict_db_inner(&self, tenant_id: TenantId, db_id: DatabaseId, mode: DbEvictMode) {
     let table_id_li = self.dir.borrow().table_id_li(tenant_id, db_id);
-    {
-      let mut dir = self.dir.borrow_mut();
-      match mode {
-        DbEvictMode::SchemaOnly => dir.evict_db_metadata(tenant_id, db_id),
-        DbEvictMode::MetadataAndDescriptor => dir.evict_db_descriptor(tenant_id, db_id),
-        DbEvictMode::Full => dir.evict_db(tenant_id, db_id),
-      }
-    }
+    self.dir.borrow_mut().evict_db(tenant_id, db_id);
     {
       let mut store = self.table_store.borrow_mut();
       for table_id in &table_id_li {
@@ -279,77 +324,17 @@ impl EngineCtx {
       self.tier2.evict_table(tenant_id, db_id, table_id.get());
     }
     {
-      // An empty restore removes both extensions and C handlers of the scope,
-      // which is what an invalidation or a pre-reload eviction requires.
+      // An empty restore removes both extensions and C handlers of the scope.
       let mut reg = self.plugin_reg.borrow_mut();
       self
         .plugin_host
         .restore_db_ext_li(tenant_id, db_id, &[], &[], &mut reg);
     }
-    if matches!(mode, DbEvictMode::Full) {
-      self.auto_id.0.invalidate_db(tenant_id.get(), db_id.get());
-      let _ = self.sys_id.invalidate_db(tenant_id.get(), db_id.get());
-    }
+    self.auto_id.0.invalidate_db(tenant_id.get(), db_id.get());
+    let _ = self.sys_id.invalidate_db(tenant_id.get(), db_id.get());
     let mut state = self.db_state.borrow_mut();
     let entry = state.entry((tenant_id, db_id)).or_default();
+    entry.inv_gen = entry.inv_gen.saturating_add(1);
     entry.loaded = false;
   }
-
-  /// Evicts one table from every per-core cache, including its AutoId windows.
-  pub(crate) fn evict_table_scope(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    table_id: TableId,
-  ) {
-    self.evict_table_inner(tenant_id, db_id, table_id, true);
-  }
-
-  /// Evicts one table descriptor while keeping live AutoId windows.
-  pub(crate) fn evict_table_metadata(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    table_id: TableId,
-  ) {
-    self.evict_table_inner(tenant_id, db_id, table_id, false);
-  }
-
-  fn evict_table_inner(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    table_id: TableId,
-    drop_autoid: bool,
-  ) {
-    self
-      .dir
-      .borrow_mut()
-      .evict_table(tenant_id, db_id, table_id);
-    self.table_store.borrow_mut().remove(&table_id);
-    self.tier2.evict_table(tenant_id, db_id, table_id.get());
-    if drop_autoid {
-      self
-        .auto_id
-        .0
-        .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
-      let _ = self
-        .sys_id
-        .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
-    }
-    let mut state = self.db_state.borrow_mut();
-    let entry = state.entry((tenant_id, db_id)).or_default();
-    entry.loaded = false;
-  }
-}
-
-/// Scope of per-core database cache eviction.
-#[derive(Clone, Copy)]
-enum DbEvictMode {
-  /// Drop schema objects only; keep database descriptor and AutoId windows.
-  SchemaOnly,
-  /// Drop schema objects and database descriptor; keep AutoId windows.
-  MetadataAndDescriptor,
-  /// Drop everything including persisted sequence specs and AutoId windows.
-  Full,
 }

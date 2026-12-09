@@ -150,6 +150,7 @@ impl EngineCtx {
     key: (TenantId, DatabaseId, SchemaId, &str),
     budget: TimeoutBudget,
   ) -> Result<i64> {
+    self.ensure_db_loaded(key.0, key.1, budget).await?;
     self
       .sequence_runtime_for(Rc::clone(sequence))
       .alloc_nextval(key.0, key.1, key.2, key.3, budget)
@@ -164,17 +165,43 @@ impl EngineCtx {
   ) -> Result<()> {
     self
       .sequence_runtime_for(Rc::clone(sequence))
-      .refill_pending(budget)
+      .refill_pending(
+        |tenant_id, db_id| {
+          Box::pin(async move {
+            self
+              .ensure_db_loaded(tenant_id, db_id, budget)
+              .await
+              .map(|_| ())
+          })
+        },
+        budget,
+      )
       .await
   }
 
   /// Reserves every sequence value requested by a failed synchronous `nextval`.
   pub async fn refill_sequence_pending(&self, budget: TimeoutBudget) -> Result<()> {
-    self.sequence_runtime().refill_pending(budget).await
+    self
+      .sequence_runtime()
+      .refill_pending(
+        |tenant_id, db_id| {
+          Box::pin(async move {
+            self
+              .ensure_db_loaded(tenant_id, db_id, budget)
+              .await
+              .map(|_| ())
+          })
+        },
+        budget,
+      )
+      .await
   }
 
   /// Persists and rebases a sequence watermark to `(value, is_called)`.
   pub async fn reset_sequence(&self, req: &SetvalRequest, budget: TimeoutBudget) -> Result<()> {
+    self
+      .ensure_db_loaded(req.tenant_id, req.db_id, budget)
+      .await?;
     self.sequence_runtime().apply_setval(req, budget).await
   }
 
@@ -264,6 +291,10 @@ impl EngineCtx {
   }
 
   /// Builds the callback a system-function host uses to reserve sequence values.
+  ///
+  /// The hook only fires mid-statement, after the statement entry already made
+  /// the scope resident, so it refills from that resident view without another
+  /// load.
   pub(crate) fn sequence_refill_hook_for(
     &self,
     sequence: &Rc<RefCell<SequenceState>>,
@@ -274,7 +305,7 @@ impl EngineCtx {
       let runtime = runtime.clone();
       Box::pin(async move {
         runtime
-          .refill_pending(budget)
+          .refill_pending(|_, _| Box::pin(async { Ok(()) }), budget)
           .await
           .map_err(|err| AnydbSysviewError::NotFound(err.to_string()))
       })

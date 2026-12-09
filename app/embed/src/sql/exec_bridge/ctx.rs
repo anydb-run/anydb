@@ -101,7 +101,7 @@ impl BridgeCtx<'_> {
   }
 
   pub fn table_meta(&self, table_id: TableId) -> PgResult<TableMeta> {
-    table_meta_for(self.engine, self.auth, self.catalog.as_deref(), table_id)
+    table_meta_for(self.engine, self.auth, table_id)
   }
 }
 

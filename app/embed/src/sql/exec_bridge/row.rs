@@ -1,7 +1,6 @@
 //! Row handle encoding and plan reference helpers.
 
 use super::{prelude::*, *};
-use crate::engine::EmbedCatalog;
 
 /// Builds a snapshot [`UsageSnapshot`] merging committed usage with pending table sizes.
 pub(crate) fn build_usage_snapshot(
@@ -42,7 +41,6 @@ pub(crate) fn build_usage_snapshot(
 pub(crate) fn table_meta_for(
   engine: &EngineCtx,
   auth: &SessionIdentity,
-  catalog: Option<&EmbedCatalog>,
   table_id: TableId,
 ) -> PgResult<TableMeta> {
   engine
@@ -50,15 +48,6 @@ pub(crate) fn table_meta_for(
     .borrow()
     .table_by_id(auth.tenant_id, auth.db_id, table_id)
     .map(|table| table.meta.clone())
-    .or_else(|| {
-      catalog.and_then(|cat| {
-        cat
-          .table_li
-          .iter()
-          .find(|snap| snap.meta.table_id == table_id)
-          .map(|snap| snap.meta.clone())
-      })
-    })
     .ok_or_else(|| {
       pg_error(
         SQLSTATE_UNDEFINED_TABLE,

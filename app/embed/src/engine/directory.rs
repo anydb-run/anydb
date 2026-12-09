@@ -196,9 +196,6 @@ impl TenantCatalog {
       .sequence_map
       .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
     self
-      .persisted_seq_map
-      .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
-    self
       .enum_map
       .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
     self
@@ -519,29 +516,7 @@ impl TenantCatalog {
       entry.meta.schema_id,
       entry.meta.name.clone(),
     );
-    self
-      .persisted_seq_map
-      .insert(key.clone(), SequenceSpecSig::from_entry(&entry));
     self.sequence_map.insert(key, entry);
-  }
-
-  /// Refreshes a preserved sequence spec signature after a local `setval` while
-  /// `db_id` is cold, without re-populating `sequence_map`.
-  pub(crate) fn update_persisted_seq_sig(
-    &mut self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    entry: &SequenceEntry,
-  ) {
-    let key = (
-      tenant_id,
-      db_id,
-      entry.meta.schema_id,
-      entry.meta.name.clone(),
-    );
-    if let Some(sig) = self.persisted_seq_map.get_mut(&key) {
-      *sig = SequenceSpecSig::from_entry(entry);
-    }
   }
 
   /// Looks up a sequence state by schema and name.
@@ -589,7 +564,6 @@ impl TenantCatalog {
     name: &str,
   ) -> Option<SequenceEntry> {
     let key = Self::unqualified_key(&self.sequence_map, tenant_id, db_id, name)?;
-    self.persisted_seq_map.remove(&key);
     self.sequence_map.remove(&key)
   }
 
@@ -601,9 +575,9 @@ impl TenantCatalog {
     schema_id: SchemaId,
     name: &str,
   ) -> Option<SequenceEntry> {
-    let key = (tenant_id, db_id, schema_id, LocalHipStr::from(name));
-    self.persisted_seq_map.remove(&key);
-    self.sequence_map.remove(&key)
+    self
+      .sequence_map
+      .remove(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
   }
 
   /// Iterates over all sequences in one database.

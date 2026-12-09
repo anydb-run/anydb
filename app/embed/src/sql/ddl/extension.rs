@@ -163,10 +163,6 @@ pub(super) async fn persist_extension_record(
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  engine
-    .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
-    .await
-    .map_err(store_diag)?;
   let schema_id = schema_id_for_name(engine, auth, &ext.schema)?;
   let existing = engine
     .plugin_host

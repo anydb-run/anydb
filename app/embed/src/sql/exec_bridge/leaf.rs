@@ -114,7 +114,7 @@ pub(super) fn make_leaf_fn(
   } else {
     Vec::new()
   };
-  let mut table_map: HashMap<TableId, TableMeta> = {
+  let table_map: HashMap<TableId, TableMeta> = {
     let dir_borrow = dir.borrow();
     dir_borrow
       .table_li(auth.tenant_id, auth.db_id)
@@ -122,16 +122,6 @@ pub(super) fn make_leaf_fn(
       .map(|(_, embed)| (embed.meta.table_id, embed.meta.clone()))
       .collect()
   };
-  if let Some(catalog) = ctx.catalog.as_deref() {
-    for snap in &catalog.table_li {
-      if (has_view_or_sys_scan || ref_table_id_li.contains(&snap.meta.table_id))
-        && !table_map.contains_key(&snap.meta.table_id)
-      {
-        table_map.insert(snap.meta.table_id, snap.meta.clone());
-      }
-    }
-  }
-
   // Pre-collect partition child maps per scan node in this query.
   let mut part_child_map: HashMap<TableId, Vec<TableMeta>> = HashMap::default();
   for node in plan_ref_scan.node_li.iter() {
