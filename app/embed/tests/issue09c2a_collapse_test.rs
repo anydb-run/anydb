@@ -239,8 +239,9 @@ fn scoped_reload_preserves_role_defaults_and_extensions() -> TestResult {
 
     // A scoped CDC-style reload of exactly this database must preserve the
     // tenant-wide startup role default and the installed extension.
+    engine.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
     engine
-      .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
       .await?;
 
     let mut reloaded = session_for(&engine, &auth);
@@ -575,8 +576,9 @@ fn ensure_db_loaded_does_not_mask_sibling_pg_database() -> TestResult {
 
     // Load only the primary database before querying `pg_database`, mirroring a
     // cold core right after login.
+    engine.mark_db_stale(auth.tenant_id, db.db_id, 0, None);
     engine
-      .reload_db(auth.tenant_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(auth.tenant_id, db.db_id, TimeoutBudget::empty())
       .await?;
     let mut session = session_for(&engine, &auth);
     assert_eq!(

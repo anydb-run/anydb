@@ -190,8 +190,9 @@ fn reload_catalog_releases_removed_scope_while_peer_keeps_extension() -> TestRes
         .seed("txn_t", "txn_a", "txn_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      node_b.mark_db_stale(tenant.tenant_id, db1_meta.db_id, 0, None);
       node_b
-        .reload_db(tenant.tenant_id, db1_meta.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(tenant.tenant_id, db1_meta.db_id, TimeoutBudget::empty())
         .await?;
 
       let tenant_id = tenant.tenant_id;
@@ -216,11 +217,13 @@ fn reload_catalog_releases_removed_scope_while_peer_keeps_extension() -> TestRes
 
       exec(&mut sess_b, "CREATE EXTENSION hstore").await?;
       exec(&mut sess_a, "CREATE EXTENSION hstore").await?;
+      node_b.mark_db_stale(tenant_id, db1_id, 0, None);
       node_b
-        .reload_db(tenant_id, db1_id, TimeoutBudget::empty())
+        .ensure_db_loaded(tenant_id, db1_id, TimeoutBudget::empty())
         .await?;
+      node_b.mark_db_stale(tenant_id, db2_id, 0, None);
       node_b
-        .reload_db(tenant_id, db2_id, TimeoutBudget::empty())
+        .ensure_db_loaded(tenant_id, db2_id, TimeoutBudget::empty())
         .await?;
 
       let db1_scope = PluginScope::new(tenant_id, db1_id);
@@ -232,11 +235,13 @@ fn reload_catalog_releases_removed_scope_while_peer_keeps_extension() -> TestRes
       }
 
       exec(&mut sess_a, "DROP DATABASE txn_b WITH (FORCE)").await?;
+      node_b.mark_db_stale(tenant_id, db1_id, 0, None);
       node_b
-        .reload_db(tenant_id, db1_id, TimeoutBudget::empty())
+        .ensure_db_loaded(tenant_id, db1_id, TimeoutBudget::empty())
         .await?;
+      node_b.mark_db_stale(tenant_id, db2_id, 0, None);
       node_b
-        .reload_db(tenant_id, db2_id, TimeoutBudget::empty())
+        .ensure_db_loaded(tenant_id, db2_id, TimeoutBudget::empty())
         .await?;
 
       let reg = node_b.plugin_reg.borrow();
@@ -384,9 +389,8 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
       );
 
 
-      node_b
-        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
-        .await?;
+      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
       exec(&mut sess_b, "DROP FUNCTION reload_direct_add(int4, int4)").await?;
       assert!(
         try_exec(&mut sess_b, "SELECT reload_direct_add(2, 3)")
@@ -396,9 +400,8 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
       );
 
 
-      node_a
-        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
-        .await?;
+      node_a.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_a.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
       let scope = PluginScope::new(tenant.tenant_id, db.db_id);
       assert!(
         node_a
@@ -496,13 +499,9 @@ fn failed_c_function_leaves_no_catalog_row_or_handler() -> TestResult {
     );
 
     instance
-      .engine()
-      .reload_db(
-        session.auth().tenant_id,
-        session.auth().db_id,
-        TimeoutBudget::empty(),
-      )
-      .await?;
+      .engine().mark_db_stale(session.auth().tenant_id, session.auth().db_id, 0, None);
+    instance
+      .engine().ensure_db_loaded(session.auth().tenant_id, session.auth().db_id, TimeoutBudget::empty()).await?;
     let proc = sql(
       session
         .execute("SELECT count(*) FROM pg_proc WHERE proname = 'txn_missing'")
@@ -605,13 +604,9 @@ fn failed_script_rolls_back_repeated_c_func_mutations_in_lifo_order() -> TestRes
     assert!(session.execute("SELECT lifo_fn(2, 3)").await.is_err());
 
     instance
-      .engine()
-      .reload_db(
-        session.auth().tenant_id,
-        session.auth().db_id,
-        TimeoutBudget::empty(),
-      )
-      .await?;
+      .engine().mark_db_stale(session.auth().tenant_id, session.auth().db_id, 0, None);
+    instance
+      .engine().ensure_db_loaded(session.auth().tenant_id, session.auth().db_id, TimeoutBudget::empty()).await?;
     assert!(!resolves(), "the reload revived the rolled-back handler");
     let query = "SELECT count(*) FROM pg_proc WHERE proname LIKE 'lifo%'";
     let proc = sql(session.execute(query).await)?;

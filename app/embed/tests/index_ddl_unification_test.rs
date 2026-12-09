@@ -192,8 +192,9 @@ fn durable_gin_backfill_survives_reload_and_drop() -> TestResult {
     let query = "SELECT id FROM gdocs \
                  WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'alpha')";
     assert_eq!(cell(&run(&mut session, query).await?, 0, 0), "1");
+    engine.mark_db_stale(tenant_id, db_id, 0, None);
     engine
-      .reload_db(tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
       .await?;
     assert!(engine.tier2.has_gin(tid), "GIN restored from index kind");
     assert_eq!(cell(&run(&mut session, query).await?, 0, 0), "1");
@@ -228,8 +229,9 @@ fn jsonb_gin_is_non_registrable_and_reload_safe() -> TestResult {
     let index = index_of(&engine, tenant_id, db_id, "jdocs", "jdocs_gin")?;
     assert!(matches!(&index.kind, IndexKind::Gin { raw } if raw.as_slice() == b"GIN0"));
     assert!(!engine.tier2.has_gin(tid));
+    engine.mark_db_stale(tenant_id, db_id, 0, None);
     engine
-      .reload_db(tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
       .await?;
     assert!(!engine.tier2.has_gin(tid));
     let rows = run(
@@ -277,8 +279,9 @@ fn partitioned_gin_searches_every_leaf_and_survives_reload() -> TestResult {
     let query = "SELECT id FROM pgin \
                  WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'alpha') ORDER BY id";
     assert_eq!(run(&mut session, query).await?.row_li.len(), 2);
+    engine.mark_db_stale(tenant_id, db_id, 0, None);
     engine
-      .reload_db(tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
       .await?;
     assert!(engine.tier2.has_gin(tid));
     let after = run(&mut session, query).await?;
@@ -496,8 +499,9 @@ fn hnsw_online_build_reload_drop_and_explicit_txn_rejection() -> TestResult {
     )
     .await?;
     assert_eq!(cell(&nearest, 0, 0), "1");
+    engine.mark_db_stale(tenant_id, db_id, 0, None);
     engine
-      .reload_db(tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
       .await?;
     assert!(engine.tier2.has_hnsw(tid), "HNSW restored from index kind");
 
@@ -532,8 +536,9 @@ fn hnsw_online_build_reload_drop_and_explicit_txn_rejection() -> TestResult {
       !engine.tier2.has_hnsw(tid),
       "rejected HNSW build must not leave an orphan graph"
     );
+    engine.mark_db_stale(tenant_id, db_id, 0, None);
     engine
-      .reload_db(tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
       .await?;
     assert!(!engine.tier2.has_hnsw(tid), "dropped HNSW stays dropped");
     Ok(())

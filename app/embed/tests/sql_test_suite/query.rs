@@ -414,3 +414,61 @@ fn gin_pushdown_handles_negative_sparse_text_pk_and_stored_tsvector() -> TestRes
   })?;
   Ok(())
 }
+
+#[test]
+fn unencodable_primary_key_constant_keeps_filter_semantics() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session) = new_session().await?;
+    let budget = TimeoutBudget::empty();
+    run_sql(
+      &mut session,
+      "CREATE TABLE pk_probe (id int8 PRIMARY KEY, v text)",
+      budget,
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "INSERT INTO pk_probe VALUES (1, 'a'), (2, 'b')",
+      budget,
+    )
+    .await?;
+
+    // A valid numeric constant beyond the stored range must yield 0 rows
+    // instead of a fabricated handle bound.
+    let out = run_sql(
+      &mut session,
+      "SELECT count(*) FROM pk_probe WHERE id = 9223372036854775808",
+      budget,
+    )
+    .await?;
+    match out.first() {
+      Some(ExecOutput::RowSet(batch)) => assert_eq!(batch.row_li[0][0], Some(b"0".as_slice())),
+      other => panic!("expected a row set, got {other:?}"),
+    }
+
+    // One unencodable IN value must abandon the range pushdown without hiding
+    // the encodable member.
+    let out = run_sql(
+      &mut session,
+      "SELECT count(*) FROM pk_probe WHERE id IN (1, 9223372036854775808)",
+      budget,
+    )
+    .await?;
+    match out.first() {
+      Some(ExecOutput::RowSet(batch)) => assert_eq!(batch.row_li[0][0], Some(b"1".as_slice())),
+      other => panic!("expected a row set, got {other:?}"),
+    }
+
+    // An invalid text form is a real cast error, never an empty result.
+    let err = run_sql(
+      &mut session,
+      "SELECT count(*) FROM pk_probe WHERE id = 'not_a_number'",
+      budget,
+    )
+    .await
+    .expect_err("an invalid integer literal must be rejected");
+    assert!(err.to_string().contains("22P02"), "unexpected error: {err}");
+    Ok(())
+  })
+}

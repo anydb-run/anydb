@@ -75,15 +75,16 @@ impl NodeSet {
     EmbedSqlSession::new(Rc::clone(&self.node_li[index]), self.auth.clone())
   }
 
-  /// Reloads every node's catalog snapshot.
+  /// Marks every node's scope stale and reloads its catalog snapshot.
   ///
   /// # Errors
   ///
   /// Returns the first reload failure.
   pub async fn reload_all(&self) -> TestResult {
     for node in &self.node_li {
+      node.mark_db_stale(self.auth.tenant_id, self.auth.db_id, 0, None);
       node
-        .reload_db(self.auth.tenant_id, self.auth.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(self.auth.tenant_id, self.auth.db_id, TimeoutBudget::empty())
         .await?;
     }
     Ok(())

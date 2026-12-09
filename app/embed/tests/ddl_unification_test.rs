@@ -445,7 +445,8 @@ fn drop_table_uses_ddl_executor_and_cleans_dependents() -> TestResult {
     )
     .await?;
     assert_eq!(cell(&trig_rows, 0, 0), "0");
-    engine.reload_db(tenant_id, db_id, TimeoutBudget::empty()).await?;
+    engine.mark_db_stale(tenant_id, db_id, 0, None);
+    engine.ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty()).await?;
     assert!(
       engine.dir.borrow().table(tenant_id, db_id, "dt_tbl").is_none(),
       "dropped table must stay absent after catalog reload"

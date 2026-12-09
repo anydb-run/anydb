@@ -205,8 +205,9 @@ fn role_default_guc_enforces_switch_rules_db_scope_and_revocation() -> TestResul
       .borrow()
       .database(f.tenant_id, "db_b")
       .ok_or("db_b missing")?;
+    peer.mark_db_stale(f.tenant_id, db_b_id, 0, None);
     peer
-      .reload_db(f.tenant_id, db_b_id, TimeoutBudget::empty())
+      .ensure_db_loaded(f.tenant_id, db_b_id, TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?;
     let peer_auth =

@@ -570,25 +570,16 @@ impl EmbedSqlSession {
     }
     let database = self
       .engine
-      .catalog
-      .get_database(tenant_id, db_id, budget)
-      .await
-      .map_err(store_diag)?
-      .unwrap_or_else(|| DatabaseMeta {
-        pg_oid: db_id.get() as u32,
-        db_id,
-        owner_role_id: self.auth.role_id,
-        name: LocalHipStr::from(self.auth.db_name.as_str()),
-        datlocale: LocalHipStr::from("C"),
-        datlocprovider: 'c',
-        encoding: 6,
-        collate: LocalHipStr::from("C"),
-        ctype: LocalHipStr::from("C"),
-        timeout_ceiling: self.auth.db_ceiling,
-        max_conn: 0,
-        is_template: false,
-        allow_connections: true,
-      });
+      .dir
+      .borrow()
+      .database_meta(tenant_id, db_id)
+      .cloned()
+      .ok_or_else(|| {
+        pg_error(
+          SQLSTATE_UNDEFINED_DATABASE,
+          format!("database \"{}\" does not exist", self.auth.db_name),
+        )
+      })?;
     let snapshot = self
       .engine
       .tenant_snapshot(tenant_id, budget)

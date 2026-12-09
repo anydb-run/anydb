@@ -200,33 +200,6 @@ pub(crate) async fn row_handle_for_insert(
   }
 }
 
-/// Converts a handle datum into its storage [`Handle`].
-///
-/// Integers keep TiKV's native `IntHandle`; every other type uses the
-/// canonical order-preserving encoding from `sql/exec`, so short text and
-/// non-`i64` integers sort identically to the rest of the engine.
-pub(crate) fn handle_of(value: &OwnedDatum) -> Handle {
-  let col_ty = value.sql_type().unwrap_or(SqlType::Unknown);
-  if let Ok(handle) = anydb_exec::pk_handle_of_value(value, col_ty) {
-    return handle;
-  }
-  let mut buf = IndexKeyBuf::with_capacity(16);
-  if encode_pk_col_byte_li(value, col_ty, &mut buf).is_some() {
-    if buf.len() == size_of::<i64>() {
-      buf.push(0xff);
-    }
-    return Handle::Common(buf.into_vec());
-  }
-  let mut lossy = IndexKeyBuf::with_capacity(16);
-  let _ = encode_key_col_into(Datum::Null, &mut lossy);
-  Handle::Common(lossy.into_vec())
-}
-
-/// Encodes a literal datum according to the target primary-key column type.
-pub(crate) fn typed_handle_of(value: &OwnedDatum, col_ty: SqlType) -> Handle {
-  anydb_exec::pk_handle_of_value(value, col_ty).unwrap_or_else(|_| handle_of(value))
-}
-
 pub(crate) fn col_ref_li(plan: &PlanRef<'_>, range: Range<u32>) -> PgResult<Vec<ColId>> {
   plan
     .col_ref_li

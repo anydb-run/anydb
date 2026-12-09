@@ -613,7 +613,6 @@ pub(super) async fn exec_create_index(
       engine,
       auth,
       budget,
-      catalog,
       table_meta: &table_meta,
       target_meta_li: &target_meta_li,
       new_index: &new_index,

@@ -34,8 +34,7 @@ pub(super) fn build_splitter_ctx_for_leaf(
             .index_li
             .iter()
             .find(|index| index.index_id == scan.index_id)
-            .cloned()
-            .or_else(|| meta.index_li.first().cloned());
+            .cloned();
         }
         break;
       }

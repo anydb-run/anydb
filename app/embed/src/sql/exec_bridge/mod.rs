@@ -84,6 +84,7 @@ mod host;
 mod leaf;
 mod leaf_sub;
 mod pk;
+mod pk_bound;
 mod pred;
 mod prelude;
 mod range;
@@ -108,7 +109,7 @@ pub(crate) use self::{
   pk::{extract_dml_pk_range_li, extract_pk_point_handle_li, select_dml_secondary_index},
   row::{
     assignment_li, build_usage_snapshot, col_ref_li, encode_pk_handle, expr_ref_li, handle_col,
-    handle_of, pk_col_li, row_handle_for_insert,
+    pk_col_li, row_handle_for_insert,
   },
   srf::{
     datum_element_li, generate_series, jsonb_array_element_li, jsonb_each_col_li,

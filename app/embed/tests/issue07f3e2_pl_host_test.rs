@@ -287,9 +287,8 @@ fn security_definer_persists_real_owner_and_blocks_schema_create() -> TestResult
     // even if schema ownership later transfers to `admin`.
     exec_all(&mut admin, "ALTER SCHEMA alice_s OWNER TO admin;").await?;
     let node_b = Rc::new(f.engine.clone_mock(&cfg).map_err(|e| e.to_string())?);
-    node_b
-      .reload_db(f.tenant_id, f.db_id, TimeoutBudget::empty())
-      .await
+    node_b.mark_db_stale(f.tenant_id, f.db_id, 0, None);
+    node_b.ensure_db_loaded(f.tenant_id, f.db_id, TimeoutBudget::empty()).await
       .map_err(|e| e.to_string())?;
     let mut bob_b = EmbedSqlSession::new(node_b, bob_id);
     assert_eq!(

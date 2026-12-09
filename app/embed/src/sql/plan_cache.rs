@@ -1,6 +1,6 @@
 //! Bound plan cache and plan lookup over the shared `anydb_plan` cache.
 
-use anydb_base::{EngineKind, SQLSTATE_UNDEFINED_SCHEMA};
+use anydb_base::EngineKind;
 
 use super::{prelude::*, tier2::Tier2ExecReq, *};
 
@@ -158,20 +158,10 @@ impl EmbedSqlSession {
     let mut catalog = pinned(|| self.catalog_snapshot(budget)).await?;
     let entry = match self.bind_cached(&catalog, sql) {
       Ok(entry) => entry,
-      Err(diag)
-        if self.engine.real_client.is_some()
-          && self.txn_state == TransactionStatus::Idle
-          && (diag.sqlstate == SQLSTATE_UNDEFINED_TABLE
-            || diag.sqlstate == SQLSTATE_UNDEFINED_COLUMN
-            || diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION
-            || diag.sqlstate == SQLSTATE_UNDEFINED_SCHEMA) =>
-      {
-        let _ = self
-          .engine
-          .reload_db(self.auth.tenant_id, self.auth.db_id, budget)
-          .await;
-        self.cached_catalog = None;
-        if diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION
+      Err(diag) if self.stale_bind_retry(&diag) => {
+        let undefined_function = diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION;
+        catalog = pinned(|| self.refresh_stale_catalog(budget)).await?;
+        if undefined_function
           && is_tier2_candidate(sql)
           && pinned(|| {
             self.exec_tier2(Tier2ExecReq {
@@ -186,17 +176,14 @@ impl EmbedSqlSession {
         {
           return Ok(());
         }
-        catalog = pinned(|| self.catalog_snapshot(budget)).await?;
         self.bind_cached(&catalog, sql)?
       }
       Err(diag) => return Err(diag),
     };
-    // Only an autocommit statement on a real cluster replays after a stale
-    // schema fence; an explicit transaction must surface its own `40001`.
-    let retry_param_li = (self.engine.real_client.is_some()
-      && self.txn_state == TransactionStatus::Idle
-      && !param_li.is_empty())
-    .then(|| param_li.clone());
+    // Only an autocommit statement replays after a stale schema fence; an
+    // explicit transaction must surface its own `40001`.
+    let retry_param_li =
+      (self.txn_state == TransactionStatus::Idle && !param_li.is_empty()).then(|| param_li.clone());
     let outcome = self
       .run_plan(PlanRunReq {
         sql,
@@ -214,18 +201,8 @@ impl EmbedSqlSession {
         catalog: Rc::clone(&catalog),
       })
       .await;
-    if outcome.is_err()
-      && self.engine.real_client.is_some()
-      && self.txn_state == TransactionStatus::Idle
-      && self.stale_schema_hit
-    {
-      self.stale_schema_hit = false;
-      self.cached_catalog = None;
-      let _ = self
-        .engine
-        .reload_db(self.auth.tenant_id, self.auth.db_id, budget)
-        .await;
-      let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+    if outcome.is_err() && self.take_stale_schema_retry() {
+      let catalog = pinned(|| self.refresh_stale_catalog(budget)).await?;
       let entry = self.bind_cached(&catalog, sql)?;
       self.reset_output();
       return self

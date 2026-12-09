@@ -30,8 +30,9 @@ fn routines_round_trip_into_non_public_schema() -> TestResult {
       )
       .await?;
 
+      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
       node_b
-        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
         .await?;
       assert_eq!(
         scalar(&exec(&mut sess_b, "SELECT s1.fn_local(1)").await?),
@@ -103,9 +104,8 @@ fn alter_table_set_schema_moves_policies_and_triggers() -> TestResult {
         1
       );
 
-      node_b
-        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
-        .await?;
+      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
       assert_eq!(
         node_b
           .dir

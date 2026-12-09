@@ -351,7 +351,8 @@ fn dropped_database_during_reload_is_not_resurrected() -> TestResult {
     exec_all(&mut admin, "CREATE TABLE items(id bigint PRIMARY KEY)").await?;
     assert!(engine.db_loaded(tenant_id, db_id));
 
-    let mut load = pin!(engine.reload_db(tenant_id, db_id, TimeoutBudget::empty()));
+    engine.mark_db_stale(tenant_id, db_id, 0, None);
+    let mut load = pin!(engine.ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty()));
     assert!(poll_once(load.as_mut()).await.is_pending());
     let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::DatabaseDropped { tenant_id, db_id },
@@ -384,16 +385,18 @@ fn out_of_order_reload_keeps_the_newer_view() -> TestResult {
     assert!(engine.db_loaded(tenant_id, db_id));
 
     // Generation N reads a snapshot before `added` exists, then suspends.
-    let mut stale = pin!(engine.reload_db(tenant_id, db_id, TimeoutBudget::empty()));
+    engine.mark_db_stale(tenant_id, db_id, 0, None);
+    let mut stale = pin!(engine.ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty()));
     assert!(poll_once(stale.as_mut()).await.is_pending());
     let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::Database { tenant_id, db_id },
       Tso::new(100),
     ));
     exec_all(&mut admin, "CREATE TABLE added(id int)").await?;
+    engine.mark_db_stale(tenant_id, db_id, 0, None);
     assert!(
       engine
-        .reload_db(tenant_id, db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
         .await
         .map_err(|e| e.to_string())?,
       "the newer generation applies its own snapshot"
@@ -477,8 +480,9 @@ fn sequence_rename_invalidates_the_old_local_state() -> TestResult {
       .await
       .map_err(|e| e.to_string())?;
 
+    engine.mark_db_stale(tenant_id, db_id, 0, None);
     engine
-      .reload_db(tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?;
     assert!(
@@ -587,8 +591,9 @@ fn reload_refreshes_the_database_scoped_role_default() -> TestResult {
       "the local engine still holds the stale default before reload"
     );
 
+    engine.mark_db_stale(tenant_id, db_id, 0, None);
     engine
-      .reload_db(tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?;
     assert!(
