@@ -722,7 +722,7 @@ pub static PROC_LI: &[PgProcRow] = &[
     false
   ),
   p!(
-    11089,
+    11090,
     "hashtext",
     OidMap::INT4,
     &[OidMap::TEXT],
@@ -731,7 +731,7 @@ pub static PROC_LI: &[PgProcRow] = &[
     false
   ),
   p!(
-    11090,
+    11091,
     "hashtextextended",
     OidMap::INT8,
     &[OidMap::TEXT, OidMap::INT8],

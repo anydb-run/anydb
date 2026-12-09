@@ -344,3 +344,19 @@ fn quantified_arg_li_use_three_arguments() -> Result<(), Error> {
   ));
   Ok(())
 }
+
+#[test]
+fn row_ord_cmp_guards_non_final_volatile_operands() -> Result<(), Error> {
+  assert!(bind("SELECT id FROM big WHERE (id, v) < (1, 2)").is_ok());
+  assert!(bind("SELECT id FROM big WHERE (id, random()) < (1, 0.5)").is_ok());
+  assert!(bind("SELECT id FROM big WHERE (hashtext('a'), id) < (1, 2)").is_ok());
+  assert!(matches!(
+    bind("SELECT id FROM big WHERE (random(), id) < (0.5, 2)"),
+    Err(Error::Unsupported(_))
+  ));
+  assert!(matches!(
+    bind("SELECT id FROM big WHERE (nextval('s'), id) < (1, 2)"),
+    Err(Error::Unsupported(_))
+  ));
+  Ok(())
+}

@@ -1,7 +1,7 @@
 //! Predicate, row-comparison and `IN` binding.
 
 use anydb_base::SqlType;
-use anydb_expr::{BinaryOp, CastContext, ExprId, ExprNode, UnaryOp, can_cast};
+use anydb_expr::{BinaryOp, CastContext, ExprId, ExprNode, FuncId, UnaryOp, can_cast};
 use anydb_parser::{AstArena, Expr, ExprAstId, Node, NodeList};
 use anydb_plan::{
   Error, Result,
@@ -226,6 +226,13 @@ impl<C: CatalogView> Binder<'_, C> {
     let lhs = self.bind_row_lhs(arena, left)?;
     let mut pair_li = Vec::with_capacity(lhs.len());
     self.collect_row_pair_li(arena, &lhs, right, &mut pair_li)?;
+    for &(l_expr, r_expr) in &pair_li[..pair_li.len().saturating_sub(1)] {
+      if self.expr_has_volatile(l_expr) || self.expr_has_volatile(r_expr) {
+        return Err(Error::Unsupported(
+          "volatile expression in ordered row comparison",
+        ));
+      }
+    }
     let strict_op = match op {
       BinaryOp::Lt | BinaryOp::Le => BinaryOp::Lt,
       _ => BinaryOp::Gt,
@@ -257,6 +264,88 @@ impl<C: CatalogView> Binder<'_, C> {
       });
     }
     acc.ok_or(Error::Unsupported("empty row constructor"))
+  }
+
+  fn expr_has_volatile(&self, root: ExprId) -> bool {
+    let ir = self.plan.expr_ir();
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+      let Some(node) = ir.node(cur) else {
+        continue;
+      };
+      match node {
+        ExprNode::FuncCall { id, arg_li } => {
+          let volatile_builtin = matches!(
+            id,
+            FuncId::Random
+              | FuncId::ClockTimestamp
+              | FuncId::UuidV4
+              | FuncId::UuidV7
+              | FuncId::GenRandomUuid
+              | FuncId::Sleep
+              | FuncId::Notify
+          );
+          if volatile_builtin {
+            return true;
+          }
+          if *id == FuncId::ExtFunc {
+            let known_non_volatile = self.plan.func_name(cur).is_some_and(|name| {
+              matches!(
+                name,
+                "hashtext"
+                  | "hashtextextended"
+                  | "format"
+                  | "format_type"
+                  | "quote_ident"
+                  | "quote_literal"
+                  | "pg_typeof"
+                  | "version"
+                  | "current_database"
+                  | "current_schema"
+                  | "current_schemas"
+                  | "current_user"
+                  | "session_user"
+                  | "current_role"
+                  | "current_tenant"
+                  | "current_setting"
+                  | "to_regclass"
+                  | "pg_encoding_to_char"
+              )
+            });
+            if !known_non_volatile {
+              return true;
+            }
+          }
+          if let Some(slice) = ir.arg_slice(arg_li.clone()) {
+            stack.extend_from_slice(slice);
+          }
+        }
+        ExprNode::Unary { arg, .. } | ExprNode::Not(arg) | ExprNode::Cast { arg, .. } => {
+          stack.push(*arg);
+        }
+        ExprNode::Binary { left, right, .. }
+        | ExprNode::And(left, right)
+        | ExprNode::Or(left, right)
+        | ExprNode::IsDistinct { left, right, .. }
+        | ExprNode::NullIf(left, right) => {
+          stack.push(*left);
+          stack.push(*right);
+        }
+        ExprNode::Case { when_li, default } => {
+          stack.push(*default);
+          if let Some(slice) = ir.arg_slice(when_li.clone()) {
+            stack.extend_from_slice(slice);
+          }
+        }
+        ExprNode::Coalesce(arg_li) => {
+          if let Some(slice) = ir.arg_slice(arg_li.clone()) {
+            stack.extend_from_slice(slice);
+          }
+        }
+        _ => {}
+      }
+    }
+    false
   }
 
   fn collect_row_pair_li(

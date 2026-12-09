@@ -472,13 +472,17 @@ fn hash_any_extended(byte_li: &[u8], seed: u64) -> u64 {
     jenkins_mix(&mut a, &mut b, &mut c);
   }
   let mut padded = [0u8; 12];
-  padded[..tail.len()].copy_from_slice(tail);
+  let ab_len = tail.len().min(8);
+  padded[..ab_len].copy_from_slice(&tail[..ab_len]);
+  if tail.len() > 8 {
+    // PostgreSQL reserves the lowest byte of `c` in the tail switch:
+    // k[8] << 8, k[9] << 16, k[10] << 24.
+    padded[9..9 + (tail.len() - 8)].copy_from_slice(&tail[8..]);
+  }
   let [x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3] = padded;
   a = a.wrapping_add(u32::from_le_bytes([x0, x1, x2, x3]));
   b = b.wrapping_add(u32::from_le_bytes([y0, y1, y2, y3]));
   c = c.wrapping_add(u32::from_le_bytes([z0, z1, z2, z3]));
-  if !tail.is_empty() {
-    jenkins_final(&mut a, &mut b, &mut c);
-  }
+  jenkins_final(&mut a, &mut b, &mut c);
   (u64::from(b) << 32) | u64::from(c)
 }
