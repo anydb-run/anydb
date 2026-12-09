@@ -183,22 +183,10 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
       .await
   }
 
-  /// Allocates one durable GC task id inside `(tenant_id, db_id)`.
-  pub async fn next_gc_task_id(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    now_ms: u64,
-    budget: TimeoutBudget,
-  ) -> Result<i64> {
+  /// Allocates one cluster-global durable GC task id.
+  pub async fn next_gc_task_id(&self, now_ms: u64, budget: TimeoutBudget) -> Result<i64> {
     self
-      .alloc_budget(
-        AutoIdKind::GcTask,
-        tenant_id.get(),
-        db_id.get(),
-        now_ms,
-        budget,
-      )
+      .alloc_budget(AutoIdKind::GcTask, 0, 0, now_ms, budget)
       .await
   }
 

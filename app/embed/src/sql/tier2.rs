@@ -155,10 +155,24 @@ impl EmbedSqlSession {
         &name,
         &search_path,
       ) {
-        return Err(pg_error(
-          SQLSTATE_UNDEFINED_FUNCTION,
-          format!("procedure \"{name}\" does not exist"),
-        ));
+        if self.engine.real_client.is_some() && self.txn_state == TransactionStatus::Idle {
+          let _ = self
+            .engine
+            .reload_db(self.auth.tenant_id, self.auth.db_id, budget)
+            .await;
+          self.cached_catalog = None;
+        }
+        if !self.engine.tier2.has_function_in(
+          self.auth.tenant_id,
+          self.auth.db_id,
+          &name,
+          &search_path,
+        ) {
+          return Err(pg_error(
+            SQLSTATE_UNDEFINED_FUNCTION,
+            format!("procedure \"{name}\" does not exist"),
+          ));
+        }
       }
       self
         .run_pl_routine(text, Some(&name), param_li, budget, abort)

@@ -70,6 +70,11 @@ pub(super) fn install_global(global: &TableRef) -> Option<TableRef> {
       Key::Str(Rc::from(b"coroutine".as_slice())),
       Value::Table(co_lib),
     );
+    // Valkey 9 exposes the shared command/registry table as both `server` and `redis`.
+    table.raw_set(
+      Key::Str(Rc::from(b"server".as_slice())),
+      Value::Table(Rc::clone(&redis)),
+    );
     table.raw_set(Key::Str(Rc::from(b"redis".as_slice())), Value::Table(redis));
     table.raw_set(Key::Str(Rc::from(b"bit".as_slice())), Value::Table(bit_lib));
     table.raw_set(

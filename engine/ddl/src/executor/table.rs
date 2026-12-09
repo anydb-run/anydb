@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{ColId, DatabaseId, ScopeId, SqlType, TenantId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{ColId, ScopeId, SqlType, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{
   ColumnMeta, FIRST_USER_OID, SchemaDiffKind, SchemaState, TableExtList, TableMeta, db_key,
   gc_task_key, obj_key, oid_key, schema_key,
@@ -137,9 +137,7 @@ impl<B: KvClient> DdlExecutor<B> {
       Some(_) => None,
       None => Some(self.alloc.next_phys_table_id(now_ms, budget).await?),
     };
-    let task_id = self
-      .next_task_id(probe.tenant_id.get(), probe.db_id.get(), probe_ts, budget)
-      .await?;
+    let task_id = self.next_task_id(probe_ts, budget).await?;
     let (outcome, ver) = self
       .retry_schema_cas(budget, |start_ts| async move {
         let (current, ext_li) =
@@ -255,14 +253,7 @@ impl<B: KvClient> DdlExecutor<B> {
           Some(scope) => scope_range_li(current.phys_table_id, scope.get(), &index_id_li),
           None => physical_range_li(current.phys_table_id),
         };
-        let task_id = self
-          .next_task_id(
-            current.tenant_id.get(),
-            current.db_id.get(),
-            start_ts,
-            budget,
-          )
-          .await?;
+        let task_id = self.next_task_id(start_ts, budget).await?;
         let task = GcTask::new(
           task_id,
           current.tenant_id.get(),
@@ -547,21 +538,10 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Allocates one globally unique GC task identifier.
-  pub(super) async fn next_task_id(
-    &self,
-    tenant_id: u64,
-    db_id: u64,
-    ts: u64,
-    budget: TimeoutBudget,
-  ) -> Result<u64> {
+  pub(super) async fn next_task_id(&self, ts: u64, budget: TimeoutBudget) -> Result<u64> {
     let raw = self
       .alloc
-      .next_gc_task_id(
-        TenantId::new(tenant_id),
-        DatabaseId::new(db_id),
-        tso_physical_ms(ts),
-        budget,
-      )
+      .next_gc_task_id(tso_physical_ms(ts), budget)
       .await?;
     u64::try_from(raw).map_err(|_| Error::InvalidTable("GC task id overflow"))
   }

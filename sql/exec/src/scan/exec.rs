@@ -179,7 +179,18 @@ impl TiKvDagExec {
     start_ts: u64,
     out_ty: Vec<SqlType>,
   ) -> Self {
-    let field_li = out_ty.iter().map(|ty| field_type(*ty)).collect();
+    // TiKV only encodes the columns projected by the pushed DAG; trailing
+    // implicit system columns in `out_ty` stay unread and are backfilled as
+    // `NULL` by `copr_row_li_of`. Keep `out_ty.len()` when a mock plan omits
+    // explicit scan columns (`plan.out_col_cnt() == 0`).
+    let wire_col_cnt = match plan.out_col_cnt() {
+      0 => out_ty.len(),
+      cnt => cnt.min(out_ty.len()),
+    };
+    let field_li = out_ty[..wire_col_cnt]
+      .iter()
+      .map(|ty| field_type(*ty))
+      .collect();
     let default_li = vec![None; out_ty.len()];
     Self {
       client: Rc::new(CoprClient::new(backend)),
@@ -199,6 +210,12 @@ impl TiKvDagExec {
       pending: VecDeque::new(),
       stream: None,
     }
+  }
+
+  /// Wire output field descriptors passed to the coprocessor chunk decoder.
+  #[inline]
+  pub fn out_field_li(&self) -> &[FieldType] {
+    &self.field_li
   }
 
   /// Shares a pre-built coprocessor client across queries on this core.
@@ -546,9 +563,11 @@ fn copr_uint(raw: u64, ty: SqlType) -> Result<OwnedDatum> {
     SqlType::Jsonb => jsonb_from_text(&raw.to_string())?,
     SqlType::Json | SqlType::Uuid => OwnedDatum::Text(raw.to_string().into()),
     ty if is_text_ty(ty) => OwnedDatum::Text(raw.to_string().into()),
-    SqlType::Date | SqlType::Time | SqlType::Timestamp | SqlType::TimestampTz | SqlType::Interval => {
-      copr_int(i64::try_from(raw).map_err(|_| int_range_error())?, ty)?
-    }
+    SqlType::Date
+    | SqlType::Time
+    | SqlType::Timestamp
+    | SqlType::TimestampTz
+    | SqlType::Interval => copr_int(i64::try_from(raw).map_err(|_| int_range_error())?, ty)?,
     _ => OwnedDatum::Uint8(raw),
   })
 }
@@ -642,7 +661,9 @@ fn record_dag_stat<D: SqlDialect, P: SysViewHostSpi>(
   stat.processed_version_cnt = stat
     .processed_version_cnt
     .saturating_add(batch.usage.processed_key_cnt);
-  stat.key_scanned = stat.key_scanned.saturating_add(batch.usage.processed_key_cnt);
+  stat.key_scanned = stat
+    .key_scanned
+    .saturating_add(batch.usage.processed_key_cnt);
   stat.byte_read = stat
     .byte_read
     .saturating_add(batch.usage.processed_byte_cnt);

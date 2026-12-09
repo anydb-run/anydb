@@ -105,12 +105,19 @@ pub(super) fn eval_sql_srf_map<'a>(
       .engine
       .tier2
       .sql_function_li(ctx.auth.tenant_id, ctx.auth.db_id);
-    if routine_li.is_empty() {
-      return Ok(HashMap::default());
-    }
     let mut routine_map = HashMap::with_capacity(routine_li.len());
     for routine in routine_li {
       routine_map.insert(routine.runtime_key(), routine);
+    }
+    if let Some(catalog) = ctx.catalog.as_deref() {
+      for routine in &catalog.sql_func_li {
+        routine_map
+          .entry(routine.runtime_key())
+          .or_insert_with(|| routine.clone());
+      }
+    }
+    if routine_map.is_empty() {
+      return Ok(HashMap::default());
     }
 
     let mut pending_li: Vec<PendingSqlSrf> = Vec::new();

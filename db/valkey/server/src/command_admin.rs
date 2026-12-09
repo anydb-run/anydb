@@ -89,9 +89,12 @@ impl ValkeyServer {
       for pattern in key_li {
         put_bulk(out, Some(pattern.as_bytes()))?;
       }
+      let channel_li = record.policy.channel_pattern_li();
       put_str(out, "channels")?;
-      put_array_len(out, Some(1))?;
-      put_bulk(out, Some(b"&*"))?;
+      put_array_len(out, Some(channel_li.len()))?;
+      for pattern in channel_li {
+        put_bulk(out, Some(pattern.as_bytes()))?;
+      }
       put_str(out, "selectors")?;
       put_array_len(out, Some(0))?;
     } else if arg.sub.eq_ignore_ascii_case(b"CAT") {

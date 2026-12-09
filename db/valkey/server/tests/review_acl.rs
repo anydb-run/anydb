@@ -151,3 +151,61 @@ fn resetpass_on_a_resident_role_disables_password_login() {
     b"+OK\r\n"
   );
 }
+
+#[test]
+fn acl_channel_clauses_and_getuser_render_match_valkey() {
+  let unrestricted = policy(&[b"&*", b"+@all"]);
+  assert!(unrestricted.allows_channel(b"events:1"));
+  assert!(unrestricted.render("u", true).contains("&*"));
+
+  let restricted = policy(&[b"resetchannels", b"&chat:*"]);
+  assert!(!restricted.allows_channel(b"other"));
+  assert!(restricted.allows_channel(b"chat:room1"));
+  assert!(restricted.render("u", true).contains("&chat:*"));
+
+  let none = policy(&[b"resetchannels"]);
+  assert!(!none.allows_channel(b"chat:room1"));
+  assert!(none.render("u", true).contains("resetchannels"));
+
+  let all_again = policy(&[b"resetchannels", b"allchannels"]);
+  assert!(all_again.allows_channel(b"anything"));
+
+  let tenant = anydb_base::TenantId::new(1);
+  let role = anydb_base::RoleId::new(2);
+  let cred = anydb_base::AuthCredential::None;
+  let rec_li = restricted.record_li(tenant, role, &cred);
+  let decoded = AclPolicy::try_from_record_li(&rec_li).expect("roundtrip channel ACL");
+  assert_eq!(decoded, restricted);
+
+  let server = ValkeyServer::with_auth(auth(&[]));
+  let mut admin = session(1);
+  assert_eq!(
+    run(&server, &mut admin, &["AUTH", "alice@acme", "secret"]).0,
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    run(
+      &server,
+      &mut admin,
+      &[
+        "ACL",
+        "SETUSER",
+        "ch_user",
+        "on",
+        ">pw",
+        "~app:*",
+        "resetchannels",
+        "&chan:*",
+        "+@all",
+      ],
+    )
+    .0,
+    b"+OK\r\n"
+  );
+  let (out, _) = run(&server, &mut admin, &["ACL", "GETUSER", "ch_user"]);
+  assert!(
+    text(&out).contains("$6\r\n&chan:*\r\n") || text(&out).contains("$7\r\n&chan:*\r\n"),
+    "GETUSER must reflect &chan:*, got {}",
+    text(&out)
+  );
+}

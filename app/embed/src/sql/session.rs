@@ -610,13 +610,7 @@ impl EmbedSqlSession {
       .collect();
     let db_oid = database.pg_oid;
     let db_name = database.name.to_string();
-    let mut built =
-      self
-        .engine
-        .build_catalog_snapshot(tenant_id, db_id, database, self.auth.role_id);
-    built.role_member_li = role_member_li;
-    built.role_li = role_li;
-    built.replication_slot_li = self
+    let replication_slot_li = self
       .engine
       .repl_backend(tenant_id.get(), db_id.get())
       .list_repl_slot_li()
@@ -639,8 +633,25 @@ impl EmbedSqlSession {
         inactive_since: None,
       })
       .collect();
+    // Re-ensure the database stays resident after the storage awaits above;
+    // an asynchronous CDC invalidation arriving across those awaits can evict
+    // `dir` for `(tenant_id, db_id)` and would otherwise produce an empty
+    // catalog snapshot.
+    self
+      .engine
+      .ensure_db_loaded(tenant_id, db_id, budget)
+      .await
+      .map_err(store_diag)?;
+    let built_epoch = self.engine.db_epoch(tenant_id, db_id);
+    let mut built =
+      self
+        .engine
+        .build_catalog_snapshot(tenant_id, db_id, database, self.auth.role_id);
+    built.role_member_li = role_member_li;
+    built.role_li = role_li;
+    built.replication_slot_li = replication_slot_li;
     let built = Rc::new(built);
-    self.cached_epoch = epoch;
+    self.cached_epoch = built_epoch;
     self.cached_catalog = Some(Rc::clone(&built));
     Ok(built)
   }

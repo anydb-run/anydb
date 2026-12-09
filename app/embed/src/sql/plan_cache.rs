@@ -1,8 +1,8 @@
 //! Bound plan cache and plan lookup over the shared `anydb_plan` cache.
 
-use anydb_base::EngineKind;
+use anydb_base::{EngineKind, SQLSTATE_UNDEFINED_SCHEMA};
 
-use super::{prelude::*, *};
+use super::{prelude::*, tier2::Tier2ExecReq, *};
 
 impl EmbedSqlSession {
   pub(super) fn ensure_plan_cache(&mut self, epoch: u64) {
@@ -162,13 +162,30 @@ impl EmbedSqlSession {
         if self.engine.real_client.is_some()
           && self.txn_state == TransactionStatus::Idle
           && (diag.sqlstate == SQLSTATE_UNDEFINED_TABLE
-            || diag.sqlstate == SQLSTATE_UNDEFINED_COLUMN) =>
+            || diag.sqlstate == SQLSTATE_UNDEFINED_COLUMN
+            || diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION
+            || diag.sqlstate == SQLSTATE_UNDEFINED_SCHEMA) =>
       {
         let _ = self
           .engine
           .reload_db(self.auth.tenant_id, self.auth.db_id, budget)
           .await;
         self.cached_catalog = None;
+        if diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION
+          && is_tier2_candidate(sql)
+          && pinned(|| {
+            self.exec_tier2(Tier2ExecReq {
+              text: sql,
+              budget,
+              abort,
+              param_li: &param_li,
+              result_fmt_li,
+            })
+          })
+          .await?
+        {
+          return Ok(());
+        }
         catalog = pinned(|| self.catalog_snapshot(budget)).await?;
         self.bind_cached(&catalog, sql)?
       }

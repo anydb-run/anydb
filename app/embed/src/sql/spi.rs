@@ -1,6 +1,8 @@
 //! `SqlSessionSpi` implementation for the embedded session.
 
-use super::{prelude::*, *};
+use anydb_base::SQLSTATE_UNDEFINED_SCHEMA;
+
+use super::{prelude::*, tier2::PlSelectDesc, *};
 
 impl SqlSessionSpi for EmbedSqlSession {
   fn txn_status(&self) -> TransactionStatus {
@@ -224,41 +226,34 @@ impl SqlSessionSpi for EmbedSqlSession {
       })
     };
     let mut catalog = self.catalog_snapshot(timeout).await?;
-    let describe_opt = self.pl_select_describe(text);
-    if let Some((inferred_param_li, col_name_li, col_ty_li)) = describe_opt {
-      let col_tymod_li = Rc::new(vec![-1; col_ty_li.len()]);
-      let slot = Prepared {
-        trimmed_sql: Rc::from(text),
-        can_fast_exec: false,
-        needs_cluster_view,
-        param_oid_li: merge_param_oid_li(param_oid_li, &inferred_param_li),
-        col_name_li,
-        col_ty_li,
-        col_tymod_li,
-        cached_plan: None,
-      };
-      if let Some(existing) = self.prepared.get_mut(name) {
-        *existing = slot;
-      } else {
-        self.prepared.insert(name.to_owned(), slot);
-      }
+    if let Some(desc) = self.pl_select_describe(text) {
+      self.store_pl_select_prepared(name, text, needs_cluster_view, param_oid_li, desc);
       return Ok(());
     }
     let mut epoch = self.catalog_epoch();
     let mut bind_res = self.bind_cached(&catalog, text);
-    // A plan cached before a remote DDL can name a dropped table or column.
-    // Reloading the snapshot and binding once more turns that transient miss
-    // into a successful prepare instead of a spurious undefined-object error.
+    // A plan cached before a remote DDL can name a dropped or newly created
+    // object (including routines). Reloading the snapshot and re-resolving
+    // turns that transient miss into a successful prepare.
     if let Err(diag) = &bind_res
       && self.engine.real_client.is_some()
       && self.txn_state == TransactionStatus::Idle
-      && (diag.sqlstate == SQLSTATE_UNDEFINED_TABLE || diag.sqlstate == SQLSTATE_UNDEFINED_COLUMN)
+      && (diag.sqlstate == SQLSTATE_UNDEFINED_TABLE
+        || diag.sqlstate == SQLSTATE_UNDEFINED_COLUMN
+        || diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION
+        || diag.sqlstate == SQLSTATE_UNDEFINED_SCHEMA)
     {
       let _ = self
         .engine
         .reload_db(self.auth.tenant_id, self.auth.db_id, timeout)
         .await;
       self.cached_catalog = None;
+      if diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION
+        && let Some(desc) = self.pl_select_describe(text)
+      {
+        self.store_pl_select_prepared(name, text, needs_cluster_view, param_oid_li, desc);
+        return Ok(());
+      }
       catalog = self.catalog_snapshot(timeout).await?;
       epoch = self.catalog_epoch();
       bind_res = self.bind_cached(&catalog, text);
@@ -729,5 +724,35 @@ impl SqlSessionSpi for EmbedSqlSession {
     }
     self.epoch = self.epoch.saturating_add(1);
     Ok(())
+  }
+}
+
+impl EmbedSqlSession {
+  /// Stores a prepared slot for a top-level `SELECT pl_fn(...)` call.
+  fn store_pl_select_prepared(
+    &mut self,
+    name: &str,
+    text: &str,
+    needs_cluster_view: bool,
+    param_oid_li: &[u32],
+    desc: PlSelectDesc,
+  ) {
+    let (inferred_param_li, col_name_li, col_ty_li) = desc;
+    let col_tymod_li = Rc::new(vec![-1; col_ty_li.len()]);
+    let slot = Prepared {
+      trimmed_sql: Rc::from(text),
+      can_fast_exec: false,
+      needs_cluster_view,
+      param_oid_li: merge_param_oid_li(param_oid_li, &inferred_param_li),
+      col_name_li,
+      col_ty_li,
+      col_tymod_li,
+      cached_plan: None,
+    };
+    if let Some(existing) = self.prepared.get_mut(name) {
+      *existing = slot;
+    } else {
+      self.prepared.insert(name.to_owned(), slot);
+    }
   }
 }

@@ -111,7 +111,12 @@ impl SqlUdfEval {
       udf_eval: None,
     });
     let mut def_map = HashMap::default();
-    for routine in engine.tier2.sql_function_li(auth.tenant_id, auth.db_id) {
+    let tier2_li = engine.tier2.sql_function_li(auth.tenant_id, auth.db_id);
+    for routine in tier2_li.iter().chain(&catalog.sql_func_li) {
+      let key = routine.runtime_key();
+      if def_map.contains_key(&key) {
+        continue;
+      }
       if let Ok(plan) = bind_sql(
         catalog.as_ref(),
         bind_ctx.clone(),
@@ -119,7 +124,7 @@ impl SqlUdfEval {
         &routine.exec_body,
       ) {
         def_map.insert(
-          routine.runtime_key(),
+          key,
           SqlUdfDef {
             plan,
             returns_set: routine.returns_set,

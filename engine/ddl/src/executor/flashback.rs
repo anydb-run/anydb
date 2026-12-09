@@ -70,9 +70,7 @@ impl<B: KvClient> DdlExecutor<B> {
     }
     // A task identifier makes the barrier unique per call, so two concurrent
     // flashbacks never overwrite each other's protected timestamp.
-    let nonce = self
-      .next_task_id(meta.tenant_id.get(), meta.db_id.get(), current_ts, budget)
-      .await?;
+    let nonce = self.next_task_id(current_ts, budget).await?;
     let registration =
       SafePointRegistration::new(self.backend().keyspace(), KeyspaceSlot::Sys, 0, nonce);
     registration

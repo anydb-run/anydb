@@ -750,14 +750,7 @@ impl<B: KvClient> DdlExecutor<B> {
         ));
         current.index_li.retain(|item| item.index_id != index_id);
         current.table_version = current.table_version.saturating_add(1);
-        let task_id = self
-          .next_task_id(
-            current.tenant_id.get(),
-            current.db_id.get(),
-            start_ts,
-            budget,
-          )
-          .await?;
+        let task_id = self.next_task_id(start_ts, budget).await?;
         let task = GcTask::new(
           task_id,
           current.tenant_id.get(),

@@ -469,3 +469,55 @@ fn locked_point_get_reports_the_same_one_based_ctid() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn tikv_dag_exec_truncates_field_li_for_unread_sys_columns() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    cluster.seed_table(
+      1024,
+      vec![CoprRow::new(
+        Vec::new(),
+        vec![CoprValue::Int(7), CoprValue::Text("ok".into())],
+      )],
+    );
+    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let col_li = vec![
+      tipb::ColumnInfo {
+        column_id: 1,
+        tp: 8,
+        pk_handle: true,
+        ..Default::default()
+      },
+      tipb::ColumnInfo {
+        column_id: 2,
+        tp: 253,
+        ..Default::default()
+      },
+    ];
+    let exec = TiKvDagExec::new(
+      KvBackend::Mock(client),
+      DagPlan::table_scan(1024, col_li),
+      Vec::new(),
+      Vec::new(),
+      cluster.tso_one(),
+      vec![SqlType::Int8, SqlType::Text, SqlType::Xid, SqlType::Oid],
+    );
+    assert_eq!(exec.out_field_li().len(), 2);
+    let mut phys = PhysExec::Scan(Box::new(ScanExec::Dag(exec)));
+    let row_li = collect(&mut phys).await?;
+    assert_eq!(
+      row_li,
+      vec![vec![
+        OwnedDatum::Int8(7),
+        OwnedDatum::Text("ok".into()),
+        OwnedDatum::Null,
+        OwnedDatum::Null,
+      ]]
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

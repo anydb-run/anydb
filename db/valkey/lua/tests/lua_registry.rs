@@ -161,3 +161,49 @@ fn function_names_are_unique_across_libraries() {
     .expect_err("shared name must be rejected");
   assert!(matches!(err, Error::Runtime("function already exists")));
 }
+
+const SERVER_GLOBAL_LIB: &[u8] = b"#!lua name=serverlib\n\
+server.register_function('srv_pos', function(keys, args) return server.sha1hex(args[1] or '') end)\n\
+server.register_function{function_name='srv_ro', callback=function(keys, args) return (keys[1] or '') .. ':' .. (args[1] or '') end, flags={'no-writes'}}\n";
+
+#[test]
+fn server_global_registers_and_calls_functions_like_redis() {
+  let mut registry = FunctionRegistry::new();
+  let mut vm = LuaVm::new();
+  let (_source, abort) = token();
+  let cnt = vm
+    .function_load(&mut registry, SERVER_GLOBAL_LIB, &abort)
+    .expect("load library via server global");
+  assert_eq!(cnt, 2);
+
+  let sha = vm
+    .fcall(
+      &registry,
+      b"srv_pos",
+      FcallArgs {
+        key_li: &[],
+        arg_li: &[b"abc".to_vec()],
+        read_only: false,
+      },
+      &abort,
+    )
+    .expect("fcall srv_pos");
+  assert_eq!(
+    sha,
+    LuaValue::text("a9993e364706816aba3e25717850c26c9cd0d89d")
+  );
+
+  let ro = vm
+    .fcall(
+      &registry,
+      b"srv_ro",
+      FcallArgs {
+        key_li: &[b"k".to_vec()],
+        arg_li: &[b"v".to_vec()],
+        read_only: true,
+      },
+      &abort,
+    )
+    .expect("fcall_ro srv_ro");
+  assert_eq!(ro, LuaValue::text("k:v"));
+}

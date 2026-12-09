@@ -30,6 +30,8 @@ pub const ACL_FLAG_COMMAND: u64 = 1 << 3;
 pub const ACL_FLAG_HOST: u64 = 1 << 4;
 /// Clause bit marking a logical database rule.
 pub const ACL_FLAG_DB: u64 = 1 << 5;
+/// Clause bit marking a Pub/Sub channel pattern rule.
+pub const ACL_FLAG_CHANNEL: u64 = 1 << 6;
 
 /// One key glob rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +111,8 @@ pub struct AclPolicy {
   command_rule_li: Vec<CommandRule>,
   host_rule_li: Vec<HostRule>,
   db_rule_li: Option<Vec<u64>>,
+  channel_rule_li: Vec<KeyRule>,
+  channel_deny_default: bool,
 }
 
 impl AclPolicy {
@@ -173,6 +177,22 @@ impl AclPolicy {
     if raw.eq_ignore_ascii_case(b"alldbs") || raw.eq_ignore_ascii_case(b"resetdbs") {
       self.db_rule_li = None;
       return Ok(());
+    }
+    if raw.eq_ignore_ascii_case(b"allchannels") {
+      self.channel_deny_default = false;
+      self.channel_rule_li.push(KeyRule {
+        glob: vec![b'*'],
+        allow: true,
+      });
+      return Ok(());
+    }
+    if raw.eq_ignore_ascii_case(b"resetchannels") {
+      self.channel_rule_li.clear();
+      self.channel_deny_default = true;
+      return Ok(());
+    }
+    if let Some(rest) = raw.strip_prefix(b"&") {
+      return self.push_channel(rest);
     }
     if let Some(rest) = strip_ascii_prefix_ignore_case(raw, b"db=") {
       return self.push_db(rest);
@@ -306,6 +326,23 @@ impl AclPolicy {
     self.db_rule_li.is_none()
   }
 
+  /// Whether Pub/Sub `channel` is reachable under this policy.
+  #[must_use]
+  pub fn allows_channel(&self, channel: &[u8]) -> bool {
+    if self.channel_rule_li.is_empty() {
+      return !self.channel_deny_default;
+    }
+    let mut allow = false;
+    let mut matched = false;
+    for rule in &self.channel_rule_li {
+      if key_glob_match(&rule.glob, channel) {
+        matched = true;
+        allow = rule.allow;
+      }
+    }
+    matched && allow
+  }
+
   /// Whether the policy restricts any dimension.
   #[must_use]
   pub fn is_unrestricted(&self) -> bool {
@@ -313,6 +350,29 @@ impl AclPolicy {
       && self.command_rule_li.is_empty()
       && self.host_rule_li.is_empty()
       && self.db_rule_li.is_none()
+      && self.channel_rule_li.is_empty()
+      && !self.channel_deny_default
+  }
+
+  /// Channel pattern strings formatted in ACL notation.
+  #[must_use]
+  pub(crate) fn channel_pattern_li(&self) -> Vec<String> {
+    if self.channel_rule_li.is_empty() {
+      return if self.channel_deny_default {
+        Vec::new()
+      } else {
+        vec![String::from("&*")]
+      };
+    }
+    self
+      .channel_rule_li
+      .iter()
+      .map(|rule| {
+        let mut pattern = String::from("&");
+        pattern.push_str(&String::from_utf8_lossy(&rule.glob));
+        pattern
+      })
+      .collect()
   }
 
   /// Key pattern strings formatted in ACL notation.
@@ -371,6 +431,18 @@ impl AclPolicy {
       text.push(' ');
       text.push_str(&pattern);
     }
+    if self.channel_rule_li.is_empty() {
+      text.push_str(if self.channel_deny_default {
+        " resetchannels"
+      } else {
+        " &*"
+      });
+    } else {
+      for pattern in self.channel_pattern_li() {
+        text.push(' ');
+        text.push_str(&pattern);
+      }
+    }
     text.push(' ');
     text.push_str(&self.command_rules_str());
     for rule in &self.host_rule_li {
@@ -393,11 +465,17 @@ impl AclPolicy {
     role_id: RoleId,
     credential: &AuthCredential,
   ) -> Vec<AclRecord> {
+    let channel_cnt = if self.channel_rule_li.is_empty() {
+      usize::from(self.channel_deny_default)
+    } else {
+      self.channel_rule_li.len()
+    };
     let mut record_li = Vec::with_capacity(
       self.key_rule_li.len()
         + self.command_rule_li.len()
         + self.host_rule_li.len()
-        + usize::from(self.db_rule_li.is_some()),
+        + usize::from(self.db_rule_li.is_some())
+        + channel_cnt,
     );
     for rule in &self.key_rule_li {
       let mut pattern = String::from(if rule.allow { "~" } else { "~!" });
@@ -461,6 +539,27 @@ impl AclPolicy {
         credential,
       ));
     }
+    if self.channel_rule_li.is_empty() && self.channel_deny_default {
+      record_li.push(acl_record(
+        tenant_id,
+        role_id,
+        String::from("resetchannels"),
+        ACL_FLAG_CHANNEL,
+        credential,
+      ));
+    } else {
+      for rule in &self.channel_rule_li {
+        let mut pattern = String::from("&");
+        pattern.push_str(&String::from_utf8_lossy(&rule.glob));
+        record_li.push(acl_record(
+          tenant_id,
+          role_id,
+          pattern,
+          ACL_FLAG_CHANNEL | ACL_FLAG_ALLOW,
+          credential,
+        ));
+      }
+    }
     record_li
   }
 
@@ -500,6 +599,18 @@ impl AclPolicy {
     self.key_rule_li.push(KeyRule {
       glob: glob.to_vec(),
       allow,
+    });
+    Ok(())
+  }
+
+  fn push_channel(&mut self, glob: &[u8]) -> Result<(), Error> {
+    if glob.is_empty() {
+      return Err(Error::Protocol("empty ACL channel pattern"));
+    }
+    self.channel_deny_default = false;
+    self.channel_rule_li.push(KeyRule {
+      glob: glob.to_vec(),
+      allow: true,
     });
     Ok(())
   }
