@@ -63,6 +63,8 @@ impl EmbedSqlSession {
     self.out_tag.clear();
     self.out_copy = None;
     self.out_copy_in = None;
+    // The live `COPY TO STDOUT` cursor itself is reaped at the next statement
+    // entry, where its autocommit rollback can be awaited.
   }
 
   pub(super) fn apply_portal_limit(&mut self, max_row: usize) {

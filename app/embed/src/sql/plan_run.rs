@@ -458,7 +458,12 @@ impl EmbedSqlSession {
           }
           if let Some(copy) = copy_in {
             self.copy_in_state = Some(CopyInState {
-              decoder: copy_stream::CopyInDecoder::new(copy.format, copy.col_ty_li.clone()),
+              decoder: copy_stream::CopyInDecoder::new(
+                copy.format,
+                copy.col_ty_li.clone(),
+                copy.delimiter,
+                self.engine.exec.work_mem,
+              ),
               payload: copy.clone(),
             });
             self.out_copy_in = Some(copy);

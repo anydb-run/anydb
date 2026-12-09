@@ -1,5 +1,7 @@
 //! copy portion of the active session state machine.
 
+use anydb_pg_proto::CopyOutStep;
+
 use super::*;
 
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
@@ -169,20 +171,19 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Streams the active `COPY TO STDOUT` chunks and emits its terminator.
   pub(super) async fn stream_copy_out(
     &mut self,
-    tag: &str,
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<Control> {
     loop {
       match timeout::race(self.session.next_copy_out(budget, abort), budget, abort).await {
-        timeout::Race::Done(Ok(Some(chunk))) => {
+        timeout::Race::Done(Ok(CopyOutStep::Chunk(chunk))) => {
           encode::send_be(&mut self.conn, &BeMessage::CopyData(&chunk))?;
           // A `COPY ... TO STDOUT` consumer expects each chunk promptly; the
           // generic 64 KiB batch threshold would stall small streams.
           self.conn.flush().await?;
         }
-        timeout::Race::Done(Ok(None)) => {
-          encode::send_copy_out_end(&mut self.conn, tag)?;
+        timeout::Race::Done(Ok(CopyOutStep::Done(tag))) => {
+          encode::send_copy_out_end(&mut self.conn, &tag)?;
           return Ok(Control::Continue);
         }
         timeout::Race::Done(Err(diag)) => {

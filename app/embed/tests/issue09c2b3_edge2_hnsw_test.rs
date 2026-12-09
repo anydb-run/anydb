@@ -40,6 +40,18 @@ async fn spi_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
   Ok(EmbedSqlSession::new(engine, auth))
 }
 
+/// Opens two sessions over one engine so their transactions can interleave.
+async fn spi_session_pair() -> Result<(EmbedSqlSession, EmbedSqlSession), Box<dyn error::Error>> {
+  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+  let (tenant, database, role) = engine
+    .seed("edge2", "edge2_db", "edge2_user", TimeoutCeiling::default())
+    .await?;
+  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let writer = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
+  let observer = EmbedSqlSession::new(engine, auth);
+  Ok((writer, observer))
+}
+
 async fn run_spi(session: &mut EmbedSqlSession, sql: &str) -> Result<(), Box<dyn error::Error>> {
   session
     .execute_simple(sql, TimeoutBudget::empty(), &AbortSource::new().token())
@@ -193,6 +205,84 @@ fn hnsw_write_inside_explicit_txn_from_function_and_trigger_reports_25001() -> T
         .expect_err("cross-table trigger write must be rejected");
       assert_eq!(err.sqlstate, "25001", "{}", err.message);
       run_spi(&mut session, "ROLLBACK").await?;
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn concurrent_rc_update_trigger_observes_the_locked_old_row() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let (mut writer, mut observer) = spi_session_pair().await?;
+      run_spi(
+        &mut writer,
+        "CREATE TABLE rc_trg (id int PRIMARY KEY, v int); \
+         CREATE TABLE rc_trg_log (old_v int, new_v int)",
+      )
+      .await?;
+      run_spi(
+        &mut writer,
+        "CREATE FUNCTION rc_trg_fn() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           INSERT INTO rc_trg_log VALUES (OLD.v, NEW.v); \
+           RETURN NEW; \
+         END $$",
+      )
+      .await?;
+      run_spi(
+        &mut writer,
+        "CREATE TRIGGER rc_trg_u BEFORE UPDATE ON rc_trg \
+         FOR EACH ROW EXECUTE FUNCTION rc_trg_fn()",
+      )
+      .await?;
+      run_spi(&mut writer, "INSERT INTO rc_trg VALUES (1, 10)").await?;
+
+      // The observer pins a snapshot that still sees `v = 10`.
+      run_spi(&mut observer, "BEGIN").await?;
+      let budget = TimeoutBudget::empty();
+      let stale = observer
+        .execute_simple(
+          "SELECT v FROM rc_trg WHERE id = 1",
+          budget,
+          &AbortSource::new().token(),
+        )
+        .await
+        .map_err(diag)?;
+      let [ExecOutput::RowSet(batch)] = stale.as_slice() else {
+        return Err("row set expected".into());
+      };
+      assert_eq!(batch.row_li[0][0], Some(b"10".as_slice()));
+      drop(stale);
+
+      // The writer commits a fresh value before the observer's update.
+      run_spi(&mut writer, "UPDATE rc_trg SET v = 20 WHERE id = 1").await?;
+      // An open savepoint makes the update take the explicit row lock, so Read
+      // Committed re-evaluates it against the row it actually locked and the
+      // trigger observes `OLD.v = 20`, not the stale snapshot value.
+      run_spi(&mut observer, "SAVEPOINT rc_sp").await?;
+      run_spi(&mut observer, "UPDATE rc_trg SET v = 30 WHERE id = 1").await?;
+      run_spi(&mut observer, "COMMIT").await?;
+
+      let log = writer
+        .execute_simple(
+          "SELECT old_v, new_v FROM rc_trg_log ORDER BY new_v",
+          budget,
+          &AbortSource::new().token(),
+        )
+        .await
+        .map_err(diag)?;
+      let [ExecOutput::RowSet(batch)] = log.as_slice() else {
+        return Err("row set expected".into());
+      };
+      assert_eq!(batch.row_li.len(), 2);
+      assert_eq!(batch.row_li[0][0], Some(b"10".as_slice()));
+      assert_eq!(batch.row_li[0][1], Some(b"20".as_slice()));
+      assert_eq!(batch.row_li[1][0], Some(b"20".as_slice()));
+      assert_eq!(batch.row_li[1][1], Some(b"30".as_slice()));
       Ok::<(), Box<dyn error::Error>>(())
     })
     .map_err(|err| err.to_string())?;

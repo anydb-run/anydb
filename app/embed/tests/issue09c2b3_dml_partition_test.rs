@@ -167,6 +167,122 @@ fn foreign_key_to_partitioned_parent_validates_every_leaf() -> TestResult {
 }
 
 #[test]
+fn target_pagination_keeps_a_longer_handle_after_a_ff_byte() -> TestResult {
+  let rt = MockRuntime::new().map_err(|error| error.to_string())?;
+  rt.block_on(async {
+    let instance = instance().await?;
+    let mut session = instance.session().map_err(|error| error.to_string())?;
+    sql(
+      session
+        .execute("CREATE TABLE page_pk (k text PRIMARY KEY, v int)")
+        .await,
+    )?;
+    // The 1024th key is exactly eight bytes, so its comparable handle carries
+    // the `0xFF` group marker; `zzzzzzzzZ` extends that key's text prefix and
+    // must still be reached by the next page.
+    let mut insert = String::from("INSERT INTO page_pk VALUES ");
+    for i in 0..1_023 {
+      insert.push_str(&format!("('a{i:07}', 0), "));
+    }
+    insert.push_str("('zzzzzzzz', 0), ('zzzzzzzzZ', 0)");
+    sql(session.execute(&insert).await)?;
+    // The `MERGE` target is materialized page by page, so a cursor that drops
+    // the longer sibling leaves its row untouched.
+    sql(
+      session
+        .execute(
+          "MERGE INTO page_pk t USING (SELECT k FROM page_pk) s \
+           ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = 1",
+        )
+        .await,
+    )?;
+    let out = sql(
+      session
+        .execute("SELECT count(*) FROM page_pk WHERE v = 1")
+        .await,
+    )?;
+    assert_eq!(cell_text(&out, 0, 0), "1025");
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn target_pagination_handles_ff_int_handles_across_pages() -> TestResult {
+  let rt = MockRuntime::new().map_err(|error| error.to_string())?;
+  rt.block_on(async {
+    let instance = instance().await?;
+    let mut session = instance.session().map_err(|error| error.to_string())?;
+    sql(
+      session
+        .execute("CREATE TABLE page_int (id bigint PRIMARY KEY, v int)")
+        .await,
+    )?;
+    // The 1024th key (1023) ends its handle in `0xFF`, and the final row is
+    // `i64::MAX`, whose handle is eight `0xFF` bytes.
+    let mut insert = String::from("INSERT INTO page_int VALUES ");
+    for i in 0..1_024 {
+      insert.push_str(&format!("({i}, 0), "));
+    }
+    insert.push_str("(9223372036854775807, 0)");
+    sql(session.execute(&insert).await)?;
+    sql(
+      session
+        .execute(
+          "MERGE INTO page_int t USING (SELECT id FROM page_int) s \
+           ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 1",
+        )
+        .await,
+    )?;
+    let out = sql(
+      session
+        .execute("SELECT count(*) FROM page_int WHERE v = 1")
+        .await,
+    )?;
+    assert_eq!(cell_text(&out, 0, 0), "1025");
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn attach_partition_remaps_column_order_and_dropped_columns() -> TestResult {
+  let rt = MockRuntime::new().map_err(|error| error.to_string())?;
+  rt.block_on(async {
+    let instance = instance().await?;
+    let mut session = instance.session().map_err(|error| error.to_string())?;
+    sql(
+      session
+        .execute(
+          "CREATE TABLE ap_parent (id int, a int, b int) PARTITION BY RANGE (id); \
+           CREATE TABLE ap_child (b int, id int, a int, gone int); \
+           ALTER TABLE ap_child DROP COLUMN gone; \
+           INSERT INTO ap_child (id, a, b) VALUES (1, 10, 100), (11, 20, 200); \
+           ALTER TABLE ap_parent ATTACH PARTITION ap_child FOR VALUES FROM (0) TO 20",
+        )
+        .await,
+    )?;
+    // The update crosses into the attached leaf whose physical column order and
+    // dropped column differ from the parent descriptor.
+    sql(session.execute("UPDATE ap_parent SET b = a + 1").await)?;
+    let out = sql(
+      session
+        .execute("SELECT id, a, b FROM ap_parent ORDER BY id")
+        .await,
+    )?;
+    assert_eq!(
+      row_li(&out),
+      vec![
+        vec![String::from("1"), String::from("10"), String::from("11")],
+        vec![String::from("11"), String::from("20"), String::from("21")],
+      ]
+    );
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn mixed_correlated_and_uncorrelated_subqueries_share_one_slot_space() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {

@@ -16,9 +16,10 @@ use anydb_engine_spi::{
 use anydb_net::{CoreCfg, CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_pg_net::Incoming;
 use anydb_pg_proto::{
-  BeMessage, BindMessage, BindReq, DataRowFieldList, DescribeMessage, ExecOutput, ExecuteMessage,
-  FeMessage, FieldDescription, FormatCode, GucDelta, PROTOCOL_VERSION_3, ParseMessage, PgResult,
-  RowBatch, SqlSessionSpi, StatementOrPortal, StmtDescription, TransactionStatus,
+  BeMessage, BindMessage, BindReq, CopyOutStep, DataRowFieldList, DescribeMessage, ExecOutput,
+  ExecuteMessage, FeMessage, FieldDescription, FormatCode, GucDelta, PROTOCOL_VERSION_3,
+  ParseMessage, PgResult, RowBatch, SqlSessionSpi, StatementOrPortal, StmtDescription,
+  TransactionStatus,
 };
 use anydb_pg_server::{ActiveSession, PrepTable, prep_upsert};
 use hio::{
@@ -282,8 +283,8 @@ impl SqlSessionSpi for GateSession {
     &mut self,
     _timeout: TimeoutBudget,
     _abort: &AbortToken,
-  ) -> PgResult<Option<Vec<u8>>> {
-    Ok(None)
+  ) -> PgResult<CopyOutStep> {
+    Ok(CopyOutStep::Done(String::from("COPY 0")))
   }
 
   async fn copy_in_data(

@@ -21,6 +21,9 @@ impl EmbedSqlSession {
       // `now()` is fixed for the whole statement, including every row a DML
       // statement evaluates.
       self.stmt_now_micro = now_us();
+      // Discard a `COPY TO STDOUT` cursor the client abandoned before running
+      // this statement; its scan and autocommit transaction must end first.
+      self.reap_copy_out(budget).await;
       self.reset_output();
       self.sync_plugin_scope();
       if text.is_empty() {

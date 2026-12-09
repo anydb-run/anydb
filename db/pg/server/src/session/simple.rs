@@ -167,7 +167,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     .await;
     match raced {
       timeout::Race::Done(Ok(out_li)) => {
-        let mut copy_tag = None;
+        let mut copy_out = false;
         let mut syncs_guc = false;
         for out in &out_li {
           syncs_guc |= output_syncs_guc(out);
@@ -182,7 +182,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
               self.sync_txn();
               return Ok(Control::StopBatch);
             }
-            ExecOutput::CopyOut(start) => copy_tag = Some(start.cmd_tag.to_string()),
+            ExecOutput::CopyOut(_) => copy_out = true,
             ExecOutput::RowSet(_) | ExecOutput::Command { .. } => {}
           }
         }
@@ -190,8 +190,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         if syncs_guc {
           self.sync_guc_from_session()?;
         }
-        if let Some(tag) = copy_tag {
-          let control = self.stream_copy_out(&tag, budget, &abort).await?;
+        if copy_out {
+          let control = self.stream_copy_out(budget, &abort).await?;
           self.refresh_timeout();
           self.sync_txn();
           return Ok(control);

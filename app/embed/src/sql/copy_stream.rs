@@ -5,7 +5,7 @@
 //! matching decoder turns each `CopyData` payload into typed rows as it
 //! arrives, keeping only a partial record across messages.
 
-use core::mem::take;
+use core::mem::{size_of, take};
 use std::collections::VecDeque;
 
 use anydb_base::OwnedDatum;
@@ -18,6 +18,12 @@ use hio_sync::AbortToken;
 use super::{exec_bridge::exec_diag, *};
 use crate::sql::dml_host::split_record_li;
 
+/// Hard cap of the in-flight `COPY FROM STDIN` buffer.
+///
+/// `work_mem` bounds a normal statement; this ceiling stops a pathological
+/// configuration from staging an unbounded stream in one session.
+const COPY_IN_BUF_CAP: usize = 64 * 1024 * 1024;
+
 /// One streaming `COPY TO STDOUT` cursor.
 pub(crate) struct CopyOutStream {
   exec: PhysExec,
@@ -29,6 +35,8 @@ pub(crate) struct CopyOutStream {
   trailer_sent: bool,
   /// Records of the most recent chunk not yet handed to the server.
   pending: VecDeque<Vec<u8>>,
+  /// Records emitted so far, used for the `COPY <row_cnt>` completion tag.
+  row_cnt: usize,
   /// Whether this stream owns the autocommit transaction of the statement.
   pub(super) owns_txn: bool,
 }
@@ -43,8 +51,14 @@ impl CopyOutStream {
       header: (format == CopyFormat::Binary).then(binary_header),
       trailer_sent: false,
       pending: VecDeque::new(),
+      row_cnt: 0,
       owns_txn,
     }
+  }
+
+  /// Records emitted by the stream so far.
+  pub(crate) const fn row_cnt(&self) -> usize {
+    self.row_cnt
   }
 
   /// Pulls the next framed record, or `None` once the stream ended.
@@ -76,6 +90,7 @@ impl CopyOutStream {
         continue;
       }
       if self.binary {
+        self.row_cnt = self.row_cnt.saturating_add(row_li.len());
         let frame = self.binary_frame(&row_li)?;
         self.pending.push_back(frame);
       } else {
@@ -88,6 +103,7 @@ impl CopyOutStream {
               continue;
             };
             for record in split_record_li(payload.as_str().as_bytes(), self.format) {
+              self.row_cnt = self.row_cnt.saturating_add(1);
               self.pending.push_back(record);
             }
           }
@@ -137,6 +153,8 @@ fn binary_header() -> Vec<u8> {
 /// Incremental decoder of one `COPY FROM STDIN` stream.
 pub(super) struct CopyInDecoder {
   format: CopyFormat,
+  /// Field delimiter parsed from the `COPY` options.
+  delimiter: u8,
   col_ty_li: Vec<SqlType>,
   /// Unparsed tail of the text/CSV stream.
   tail: Vec<u8>,
@@ -145,40 +163,67 @@ pub(super) struct CopyInDecoder {
   binary_header_done: bool,
   /// Decoded rows accepted so far.
   row_li: Vec<DataRow>,
+  /// Estimated heap bytes retained by `row_li`.
+  row_byte: usize,
+  /// Upper bound of the retained tail, binary buffer and decoded rows.
+  cap_byte: usize,
   /// First decode failure, reported when the peer finishes the stream.
   error: Option<Box<PgDiag>>,
 }
 
 impl CopyInDecoder {
-  /// Creates a decoder for one wire format and target column list.
-  pub(super) fn new(format: CopyFormat, col_ty_li: Vec<SqlType>) -> Self {
+  /// Creates a decoder for one wire format, target column list and budget.
+  ///
+  /// `work_mem` bounds the rows retained until `CopyDone`, so a hostile stream
+  /// is rejected instead of growing the staging buffer without limit.
+  pub(super) fn new(
+    format: CopyFormat,
+    col_ty_li: Vec<SqlType>,
+    delimiter: u8,
+    work_mem: usize,
+  ) -> Self {
     Self {
       format,
+      delimiter,
       col_ty_li,
       tail: Vec::new(),
       bin_buf: Vec::new(),
       binary_header_done: false,
       row_li: Vec::new(),
+      row_byte: 0,
+      cap_byte: work_mem.clamp(1, COPY_IN_BUF_CAP),
       error: None,
     }
   }
 
   /// Consumes one `CopyData` payload, decoding every complete record.
+  ///
+  /// A payload that pushes the retained buffer past `work_mem` is rejected
+  /// immediately and the inbound state is dropped.
   pub(super) fn push(&mut self, data: &[u8]) -> PgResult<()> {
     if self.error.is_some() {
       return Ok(());
     }
+    // Reject an oversized payload before copying it into the staging buffer.
+    if self.retained_byte().saturating_add(data.len()) > self.cap_byte {
+      self.reset_stream();
+      return Err(cap_diag());
+    }
     if self.format == CopyFormat::Binary {
       self.bin_buf.extend_from_slice(data);
+      let accepted = self.row_li.len();
       if let Err(diag) = self.decode_binary() {
         self.error = Some(diag);
+        return Ok(());
       }
-      return Ok(());
+      self.account_row_byte(accepted);
+      return self.check_cap();
     }
     self.tail.extend_from_slice(data);
     let parsed = {
-      let mut parser =
-        CopyParser::new(&self.tail, self.format, &self.col_ty_li).map_err(bad_copy)?;
+      let mut parser = CopyParser::new(&self.tail, self.format, &self.col_ty_li)
+        .map_err(bad_copy)?
+        .with_delimiter(self.delimiter);
       let mut out = Vec::new();
       loop {
         match parser.next_row() {
@@ -194,8 +239,45 @@ impl CopyInDecoder {
     };
     let (out, consumed) = parsed;
     self.tail.drain(..consumed);
+    for row in &out {
+      self.row_byte = self.row_byte.saturating_add(decoded_row_byte(row));
+    }
     self.row_li.extend(out);
-    Ok(())
+    self.check_cap()
+  }
+
+  /// Adds the estimated bytes of the rows appended since `accepted`.
+  fn account_row_byte(&mut self, accepted: usize) {
+    for row in &self.row_li[accepted..] {
+      self.row_byte = self.row_byte.saturating_add(decoded_row_byte(row));
+    }
+  }
+
+  /// Bytes currently retained by the staging buffers and decoded rows.
+  fn retained_byte(&self) -> usize {
+    self
+      .tail
+      .len()
+      .saturating_add(self.bin_buf.len())
+      .saturating_add(self.row_byte)
+  }
+
+  /// Rejects the stream once its retained buffer exceeds `work_mem`.
+  fn check_cap(&mut self) -> PgResult<()> {
+    if self.retained_byte() <= self.cap_byte {
+      return Ok(());
+    }
+    self.reset_stream();
+    Err(cap_diag())
+  }
+
+  /// Drops every inbound buffer of the rejected stream.
+  fn reset_stream(&mut self) {
+    self.tail.clear();
+    self.bin_buf.clear();
+    self.row_li.clear();
+    self.row_byte = 0;
+    self.binary_header_done = false;
   }
 
   /// Finalizes the stream and returns every decoded row.
@@ -212,8 +294,9 @@ impl CopyInDecoder {
     }
     if !self.tail.is_empty() {
       let parsed = {
-        let mut parser =
-          CopyParser::new(&self.tail, self.format, &self.col_ty_li).map_err(bad_copy)?;
+        let mut parser = CopyParser::new(&self.tail, self.format, &self.col_ty_li)
+          .map_err(bad_copy)?
+          .with_delimiter(self.delimiter);
         let mut out = Vec::new();
         while let Some(row) = parser.next_row_final().map_err(bad_copy)? {
           out.push(row);
@@ -331,4 +414,30 @@ impl CopyInDecoder {
 /// Maps one executor decode failure to the `COPY` diagnostic.
 fn bad_copy(err: anydb_exec::Error) -> Box<PgDiag> {
   pg_error(SQLSTATE_BAD_COPY, err.to_string())
+}
+
+/// Diagnostic of a `COPY FROM STDIN` stream that outgrew `work_mem`.
+fn cap_diag() -> Box<PgDiag> {
+  pg_error("54000", "COPY FROM STDIN buffer exceeds work_mem")
+}
+
+/// Estimated memory retained by one decoded row.
+///
+/// Only heap bytes owned by the datum count, so a large text, blob, vector or
+/// array payload is bounded without running `Display` formatting.
+fn decoded_row_byte(row: &DataRow) -> usize {
+  row.iter().fold(
+    row.len().saturating_mul(size_of::<OwnedDatum>()),
+    |acc, value| acc.saturating_add(datum_heap_byte(value)),
+  )
+}
+
+fn datum_heap_byte(value: &OwnedDatum) -> usize {
+  match value {
+    OwnedDatum::Text(text) => text.len(),
+    OwnedDatum::Bytea(raw) | OwnedDatum::Jsonb(raw) => raw.len(),
+    OwnedDatum::Array(array) => array.as_bytes().len(),
+    OwnedDatum::Vector(item_li) => item_li.len().saturating_mul(size_of::<f32>()),
+    _ => 0,
+  }
 }

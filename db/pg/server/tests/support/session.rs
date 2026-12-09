@@ -6,8 +6,9 @@ use std::{borrow::Cow, cell::RefCell, rc::Rc};
 use anydb_base::{Oid, SqlType, TimeoutBudget, TimeoutCfg};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{
-  BindReq, ExecOutput, FieldDescription, FormatCode, GucDelta, GucSetting, NotificationItem,
-  PgResult, RowBatch, SqlSessionSpi, StmtDescription, TransactionStatus, pg_error,
+  BindReq, CopyOutStep, ExecOutput, FieldDescription, FormatCode, GucDelta, GucSetting,
+  NotificationItem, PgResult, RowBatch, SqlSessionSpi, StmtDescription, TransactionStatus,
+  pg_error,
 };
 use hio::{
   Either, select,
@@ -507,8 +508,8 @@ impl SqlSessionSpi for MockSession {
     &mut self,
     _timeout: TimeoutBudget,
     _abort: &AbortToken,
-  ) -> PgResult<Option<Vec<u8>>> {
-    Ok(None)
+  ) -> PgResult<CopyOutStep> {
+    Ok(CopyOutStep::Done(String::from("COPY 0")))
   }
 
   async fn copy_in_data(

@@ -11,8 +11,8 @@ use std::{
 use anydb::{AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{Oid, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_proto::{
-  AuthLookup, BindReq, ExecOutput, SqlSessionSpi, TransactionStatus, borrowed_param_li,
-  format_code_li,
+  AuthLookup, BindReq, CopyOutStep, ExecOutput, SqlSessionSpi, TransactionStatus,
+  borrowed_param_li, format_code_li,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -91,9 +91,22 @@ async fn exec_ok(
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
     .await
     .map_err(diag)?;
+  if matches!(out.last(), Some(ExecOutput::CopyOut(_))) {
+    drop(out);
+    loop {
+      match session
+        .next_copy_out(TimeoutBudget::empty(), &abort.token())
+        .await
+        .map_err(diag)?
+      {
+        CopyOutStep::Chunk(_) => {}
+        CopyOutStep::Done(tag) => return Ok(tag),
+      }
+    }
+  }
   match out.into_iter().last() {
     Some(ExecOutput::Command { cmd_tag }) => Ok(cmd_tag.into_owned()),
-    Some(ExecOutput::CopyOut(start)) => Ok(start.cmd_tag.into_owned()),
+    Some(ExecOutput::CopyOut(_)) => Ok(String::new()),
     Some(ExecOutput::CopyIn { .. }) => Ok(String::from("COPY")),
     Some(ExecOutput::RowSet(batch)) => Ok(batch.cmd_tag.into_owned()),
     None => Ok(String::new()),
