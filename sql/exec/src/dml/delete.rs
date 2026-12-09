@@ -127,7 +127,8 @@ impl DeleteExec {
       // known before the parent (which owns no rows) is locked. A scan taken
       // directly from `self.store` falls back to it when the child lacks the
       // row.
-      let route_in = host.route_partition(DmlEvent::Delete, scanned)?;
+      let scan_view = (self.store.as_ref(), self.cfg.projection.as_slice());
+      let route_in = host.route_partition(DmlEvent::Delete, scanned, scan_view)?;
       let mut located = None;
       if let Some(target) = route_in.as_ref() {
         let store = &target.store;
@@ -165,6 +166,8 @@ impl DeleteExec {
       let Some((src_store, src_proj, _src_pk, handle, fresh)) = located else {
         continue;
       };
+      let stored_full = src_store.full_projection();
+      let row_view = (src_store, stored_full.as_slice());
       let old_proj = project_row(&fresh.value_li, src_proj);
       let mut eval_row = old_proj.clone();
       eval_row.extend_from_slice(extra);
@@ -178,27 +181,34 @@ impl DeleteExec {
       }
       let mut old_full = fresh.row.clone();
       if matches!(
-        host.before_row(DmlEvent::Delete, &mut old_full).await?,
+        host
+          .before_row(
+            DmlEvent::Delete,
+            &mut old_full,
+            Some(&fresh.row),
+            row_view,
+          )
+          .await?,
         BeforeOutcome::Skip
       ) {
         continue;
       }
       host
-        .compute_generated_col_li(DmlEvent::Delete, &mut old_full)
+        .compute_generated_col_li(DmlEvent::Delete, &mut old_full, row_view)
         .await?;
       if !host
-        .validate_check_constraint_li(DmlEvent::Delete, &old_full)
+        .validate_check_constraint_li(DmlEvent::Delete, &old_full, row_view)
         .await?
       {
         return Err(Error::Invalid("check constraint violated"));
       }
-      let route = host.route_partition(DmlEvent::Delete, &old_full)?;
+      let route = host.route_partition(DmlEvent::Delete, &old_full, row_view)?;
       let default_store: &TableStore = src_store;
       let store = route
         .as_ref()
         .map_or(default_store, |target| &target.store);
       host
-        .validate_fk(DmlEvent::Delete, Some(&fresh.row), &old_full)
+        .validate_fk(DmlEvent::Delete, Some(&fresh.row), &old_full, row_view)
         .await?;
       let deleted = {
         let mut txn = ctx.race(self.txn.lock()).await?;
@@ -224,11 +234,11 @@ impl DeleteExec {
         )
         .await?;
       host
-        .capture_transition_row(DmlEvent::Delete, Some(&fresh.row), &old_full)
+        .capture_transition_row(DmlEvent::Delete, Some(&fresh.row), &old_full, row_view)
         .await?;
       self.affected_cnt = self.affected_cnt.saturating_add(1);
       host
-        .after_row(DmlEvent::Delete, Some(&fresh.row), &old_full)
+        .after_row(DmlEvent::Delete, Some(&fresh.row), &old_full, row_view)
         .await?;
       let new_row = vec![OwnedDatum::Null; old_proj.len()];
       push_returning_row(

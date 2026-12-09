@@ -187,9 +187,12 @@ impl InsertExec {
         allocated = self
           .allocate_auto_id(&mut value_li, &mut full_row, ctx)
           .await?;
-        eval_default_nextval_li(&mut eager_default_li, &mut full_row, host).await?;
+        eval_default_nextval_li(&mut eager_default_li, &mut full_row, host, self.store.as_ref()).await?;
+        let view = (self.store.as_ref(), self.cfg.table_col_li.as_slice());
         if matches!(
-          host.before_row(DmlEvent::Insert, &mut full_row).await?,
+          host
+            .before_row(DmlEvent::Insert, &mut full_row, None, view)
+            .await?,
           BeforeOutcome::Skip
         ) {
           if let Some(id) = allocated
@@ -200,11 +203,11 @@ impl InsertExec {
           continue;
         }
         host
-          .compute_generated_col_li(DmlEvent::Insert, &mut full_row)
+          .compute_generated_col_li(DmlEvent::Insert, &mut full_row, view)
           .await?;
         // Routing precedes the probe so the arbiter is read from the child
         // partition the row is actually written to.
-        routed = host.route_partition(DmlEvent::Insert, &full_row)?;
+        routed = host.route_partition(DmlEvent::Insert, &full_row, view)?;
         conflict = self
           .find_conflict(host, &full_row, routed.as_ref(), ctx)
           .await?;
@@ -216,8 +219,12 @@ impl InsertExec {
             .allocate_auto_id(&mut value_li, &mut full_row, ctx)
             .await?;
         }
-        eval_default_nextval_li(&mut eager_default_li, &mut full_row, host).await?;
-        routed = host.route_partition(DmlEvent::Insert, &full_row)?;
+        eval_default_nextval_li(&mut eager_default_li, &mut full_row, host, self.store.as_ref()).await?;
+        routed = host.route_partition(
+          DmlEvent::Insert,
+          &full_row,
+          (self.store.as_ref(), self.cfg.table_col_li.as_slice()),
+        )?;
         // The arbiter probe runs before the identity and deferred defaults are
         // consumed, so a conflicting row never burns a sequence value.
         conflict = self
@@ -229,9 +236,12 @@ impl InsertExec {
               .allocate_auto_id(&mut value_li, &mut full_row, ctx)
               .await?;
           }
-          eval_default_nextval_li(&mut deferred_default_li, &mut full_row, host).await?;
+          eval_default_nextval_li(&mut deferred_default_li, &mut full_row, host, self.store.as_ref()).await?;
+          let view = (self.store.as_ref(), self.cfg.table_col_li.as_slice());
           if matches!(
-            host.before_row(DmlEvent::Insert, &mut full_row).await?,
+            host
+              .before_row(DmlEvent::Insert, &mut full_row, None, view)
+              .await?,
             BeforeOutcome::Skip
           ) {
             if let Some(id) = allocated
@@ -242,12 +252,12 @@ impl InsertExec {
             continue;
           }
           host
-            .compute_generated_col_li(DmlEvent::Insert, &mut full_row)
+            .compute_generated_col_li(DmlEvent::Insert, &mut full_row, view)
             .await?;
           // The allocated identity changes the primary key and may change a
           // unique index key, so the arbiter probes must run again on the
           // final row before the insert.
-          routed = host.route_partition(DmlEvent::Insert, &full_row)?;
+          routed = host.route_partition(DmlEvent::Insert, &full_row, view)?;
           conflict = self
             .find_conflict(host, &full_row, routed.as_ref(), ctx)
             .await?;
@@ -283,8 +293,9 @@ impl InsertExec {
       if let Some(corr) = &mut self.correlated {
         corr.refresh(ctx, &full_row).await?;
       }
+      let view = (self.store.as_ref(), self.cfg.table_col_li.as_slice());
       if !host
-        .validate_check_constraint_li(DmlEvent::Insert, &full_row)
+        .validate_check_constraint_li(DmlEvent::Insert, &full_row, view)
         .await?
       {
         return Err(Error::Invalid("check constraint violated"));
@@ -318,8 +329,10 @@ impl InsertExec {
         .copied()
         .zip(full_row.iter().cloned())
         .collect();
-      host.validate_fk(DmlEvent::Insert, None, &full_row).await?;
-      let handle = host.resolve_handle(target_proj, &full_row, &target_pk)?;
+      host
+        .validate_fk(DmlEvent::Insert, None, &full_row, view)
+        .await?;
+      let handle = host.resolve_handle(store, target_proj, &full_row, &target_pk)?;
       let inserted = {
         let mut txn = ctx.race(self.txn.lock()).await?;
         if let Some(target) = &routed {
@@ -350,14 +363,14 @@ impl InsertExec {
         .maintain_custom_index(DmlEvent::Insert, &handle, store, None, hook_row)
         .await?;
       host
-        .capture_transition_row(DmlEvent::Insert, None, &full_row)
+        .capture_transition_row(DmlEvent::Insert, None, &full_row, view)
         .await?;
       self.inserted_cnt = self.inserted_cnt.saturating_add(1);
       if self.first_inserted_auto.is_none() {
         self.first_inserted_auto = allocated;
       }
       host
-        .after_row(DmlEvent::Insert, None, &full_row)
+        .after_row(DmlEvent::Insert, None, &full_row, view)
         .await?;
       if self.returning.is_some() {
         // The inserted row is exactly `full_row`; re-reading it would add a

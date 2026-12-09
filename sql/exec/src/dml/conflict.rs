@@ -181,10 +181,10 @@ impl InsertExec {
     // written, so the probe never allocates a synthetic row id it may discard.
     let handle = if pk_col_li.is_empty() {
       None
-    } else if routed.is_some() {
-      Some(handle_of_row(store, probe_proj, probe_row, &pk_col_li)?)
     } else {
-      Some(host.resolve_handle(&self.cfg.table_col_li, full_row, &self.cfg.pk_col_li)?)
+      // The physical target resolves the handle even for a routed child, so a
+      // NULL primary key reports `23502` instead of a shape error.
+      Some(host.resolve_handle(store, probe_proj, probe_row, &pk_col_li)?)
     };
     let owned_probe;
     let probe_li = if routed.is_some() {
@@ -296,6 +296,25 @@ impl InsertExec {
     .await?
     {
       return Ok(Some((found.0, found.1)));
+    }
+    // A unique index whose predicate stayed textual never reaches the compiled
+    // probe above, so the host scans it and reports both the row and whether
+    // the hit is the requested arbiter.
+    if let Some((handle, is_arbiter)) = host
+      .find_partial_unique(
+        &mut txn,
+        (store, probe_proj, probe_row, None, self.conflict_target.as_deref(), self.arbiter_index_li.as_slice()),
+      )
+      .await?
+    {
+      if !is_arbiter {
+        return Err(Error::DuplicateKey);
+      }
+      let full = store.full_projection();
+      let fresh = fresh_row(store, &mut txn, &handle, &full, ctx)
+        .await?
+        .ok_or(Error::Invalid("partial unique conflict row disappeared"))?;
+      return Ok(Some((handle, fresh)));
     }
     if column_arbiter.is_none() && self.arbiter_index_li.is_empty() {
       // A targetless conflict clause absorbs any constraint; there is no
@@ -424,9 +443,14 @@ impl InsertExec {
         if !conflict.allow_repeat_update && !self.touched.insert(key) {
           return Err(Error::ConflictUpdateTwice);
         }
+        let view = (self.store.as_ref(), self.cfg.table_col_li.as_slice());
         let mut updated = existing_row.to_vec();
         for (col, expr) in set_li {
           let value = eval_expr_row(ctx, expr, &combined).await?;
+          let value = match self.cfg.table_col_li.get(*col) {
+            Some(col_id) => host.coerce_value(self.store.as_ref(), *col_id, value)?,
+            None => value,
+          };
           if let Some(slot) = updated.get_mut(*col) {
             *slot = value;
           }
@@ -435,16 +459,18 @@ impl InsertExec {
           return Ok(());
         }
         if matches!(
-          host.before_row(DmlEvent::Update, &mut updated).await?,
+          host
+            .before_row(DmlEvent::Update, &mut updated, Some(existing_row), view)
+            .await?,
           BeforeOutcome::Skip
         ) {
           return Ok(());
         }
         host
-          .compute_generated_col_li(DmlEvent::Update, &mut updated)
+          .compute_generated_col_li(DmlEvent::Update, &mut updated, view)
           .await?;
         if !host
-          .validate_check_constraint_li(DmlEvent::Update, &updated)
+          .validate_check_constraint_li(DmlEvent::Update, &updated, view)
           .await?
         {
           return Err(Error::Invalid("check constraint violated"));
@@ -459,8 +485,28 @@ impl InsertExec {
           return Err(Error::PolicyViolation);
         }
         host
-          .validate_fk(DmlEvent::Update, Some(existing_row), &updated)
+          .validate_fk(DmlEvent::Update, Some(existing_row), &updated, view)
           .await?;
+        {
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          if host
+            .find_partial_unique(
+              &mut txn,
+              (
+                store,
+                projection,
+                updated.as_slice(),
+                Some(handle),
+                None,
+                &[],
+              ),
+            )
+            .await?
+            .is_some()
+          {
+            return Err(Error::DuplicateKey);
+          }
+        }
         // Custom index maintenance observes rows aligned with the physical
         // store's full projection, so a routed child gets a remapped row.
         let updated_full;
@@ -470,7 +516,7 @@ impl InsertExec {
         } else {
           &updated
         };
-        let dest = host.route_partition(DmlEvent::Update, &updated)?;
+        let dest = host.route_partition(DmlEvent::Update, &updated, view)?;
         let source_phys = store.meta().phys_table_id;
         let crossing = dest
           .as_ref()
@@ -482,7 +528,7 @@ impl InsertExec {
           let dest_pk = remap_pk_col_li(projection, &dest.projection, &pk_col_li);
           let dest_probe_li = compile_probe_li(&dest.store, &dest_full)?;
           let new_handle = if dest_pk.is_empty() {
-            host.resolve_handle(&dest_full, &dest_row, &dest_pk)?
+            host.resolve_handle(&dest.store, &dest_full, &dest_row, &dest_pk)?
           } else {
             handle_of_row(&dest.store, &dest_full, &dest_row, &dest_pk)?
           };
@@ -578,11 +624,11 @@ impl InsertExec {
         };
         // The replacement succeeded, so the index now reflects a stored row.
         host
-          .capture_transition_row(DmlEvent::Update, Some(existing_row), &updated)
+          .capture_transition_row(DmlEvent::Update, Some(existing_row), &updated, view)
           .await?;
         self.updated_cnt = self.updated_cnt.saturating_add(1);
         host
-          .after_row(DmlEvent::Update, Some(existing_row), &updated)
+          .after_row(DmlEvent::Update, Some(existing_row), &updated, view)
           .await?;
         self.push_returning(
           out,

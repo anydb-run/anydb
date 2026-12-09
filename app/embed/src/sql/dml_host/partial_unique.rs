@@ -1,90 +1,77 @@
-//! Row-by-row probes for unique indexes whose predicate is stored as SQL text.
+//! Probes for unique indexes whose predicate is stored as SQL text.
 //!
 //! The shared executor compiles binary index payloads itself. A predicate the
 //! catalog could not compile into binary form stays textual, so the embedded
-//! host evaluates it through the PL host and scans the index by hand.
+//! host evaluates it through the PL host and scans the physical store by hand.
+//! The probe is reachable from `InsertExec` and `UpdateExec` through the
+//! `DmlHostSpi` hook, so a text-predicate conflict follows the same pipeline as
+//! every compiled unique index.
 
-use anydb_catalog::IndexMeta;
+use core::slice::from_ref;
+
+use anydb_catalog::{IndexKind, IndexMeta, TableMeta};
 use anydb_index::EXPR_MAGIC;
 
 use super::*;
 use crate::pl_host::EmbedRoutineHost;
 
+/// One text-predicate unique probe of the embedded host.
+pub(super) struct PartialReq<'a> {
+  /// Physical store that owns the row and its indexes.
+  pub(super) store: &'a TableStore,
+  /// Physical handle to exclude from the match.
+  pub(super) exclude: Option<&'a Handle>,
+  /// Explicit arbiter column list, when the clause names one.
+  pub(super) target_col_li: Option<&'a [ColId]>,
+  /// Unique index identifiers inferred for an expression arbiter.
+  pub(super) arbiter_index_li: &'a [IndexId],
+}
+
 /// Whether the table maintains a unique index with a text predicate.
 pub(super) fn has_partial_unique(table: &TableMeta) -> bool {
-  table.index_li.iter().any(|index| {
-    index.unique
-      && index.state.maintains_write()
-      && index
-        .pred_raw
-        .as_deref()
-        .is_some_and(|raw| !raw.starts_with(&EXPR_MAGIC.to_le_bytes()))
-  })
+  table.index_li.iter().any(is_text_partial_unique)
 }
 
-/// Inputs shared by every partial-index probe of one row.
-struct PartialProbe<'a> {
-  store: &'a TableStore,
-  table: &'a TableMeta,
-  row: &'a [(ColId, OwnedDatum)],
-  handle: Option<&'a Handle>,
-  pl_host: &'a mut EmbedRoutineHost,
+/// Whether one index is a maintained unique index with a text predicate.
+fn is_text_partial_unique(index: &IndexMeta) -> bool {
+  index.unique
+    && index.state.maintains_write()
+    && !index.key_col_li.is_empty()
+    && index.expr_raw.is_none()
+    && index
+      .pred_raw
+      .as_deref()
+      .is_some_and(|raw| !raw.starts_with(&EXPR_MAGIC.to_le_bytes()))
 }
 
-/// Probes every partial unique index a fresh row would hit.
-pub(super) async fn check_insert_partial_unique(
-  store: &TableStore,
-  row: &[(ColId, OwnedDatum)],
-  pl_host: &mut EmbedRoutineHost,
-  txn: &mut SqlTxn,
-) -> PgResult<()> {
-  check_partial_unique(store, row, None, pl_host, txn).await
+/// Whether `index` is the arbiter named by one conflict clause.
+fn arbiter_matches(index: &IndexMeta, req: &PartialReq<'_>) -> bool {
+  if !req.arbiter_index_li.is_empty() {
+    return req.arbiter_index_li.contains(&index.index_id);
+  }
+  match req.target_col_li.filter(|col_li| !col_li.is_empty()) {
+    Some(target) => same_col_set(&index.key_col_li, target),
+    None => true,
+  }
 }
 
-/// Probes every partial unique index a rewritten row would hit.
-pub(super) async fn check_update_partial_unique(
-  store: &TableStore,
-  row: &[(ColId, OwnedDatum)],
-  exclude: Option<&Handle>,
-  pl_host: &mut EmbedRoutineHost,
-  txn: &mut SqlTxn,
-) -> PgResult<()> {
-  check_partial_unique(store, row, exclude, pl_host, txn).await
-}
-
-/// Finds the first row a proposed insert would conflict with through a
+/// Finds the first row a proposed write would conflict with through a
 /// text-predicate unique index.
-pub(super) async fn find_partial_conflict(
-  store: &TableStore,
-  proposed: &[(ColId, OwnedDatum)],
-  target_col_li: Option<&[ColId]>,
-  arbiter_index_li: &[anydb_base::IndexId],
-  pl_host: &mut EmbedRoutineHost,
+///
+/// The returned flag reports whether the matching index is the requested
+/// arbiter. The caller turns a non-arbiter match into `23505`, while an
+/// arbiter match follows `DO UPDATE` / `DO NOTHING` / `DO SELECT`.
+pub(super) async fn find_conflict(
   txn: &mut SqlTxn,
-) -> PgResult<Option<(Handle, Vec<(ColId, OwnedDatum)>)>> {
-  let table = store.meta();
-  let magic = EXPR_MAGIC.to_le_bytes();
+  table: &TableMeta,
+  pair_li: &[(ColId, OwnedDatum)],
+  req: PartialReq<'_>,
+  pl_host: &mut EmbedRoutineHost,
+) -> PgResult<Option<(Handle, bool)>> {
+  let proposed_img = image_of_pairs(table, pair_li);
+  let mut non_arbiter = None;
   for index in &table.index_li {
-    if !index.unique
-      || !index.state.maintains_write()
-      || index.key_col_li.is_empty()
-      || index.expr_raw.is_some()
-    {
-      continue;
-    }
-    let Some(pred_raw) = index.pred_raw.as_deref() else {
-      continue;
-    };
-    if pred_raw.starts_with(&magic) {
-      continue;
-    }
-    if !arbiter_index_li.is_empty() {
-      if !arbiter_index_li.contains(&index.index_id) {
-        continue;
-      }
-    } else if let Some(target) = target_col_li.filter(|col_li| !col_li.is_empty())
-      && !same_col_set(&index.key_col_li, target)
-    {
+    if !is_text_partial_unique(index) {
       continue;
     }
     let Some(pred_sql) = index_pred_sql(index) else {
@@ -94,133 +81,207 @@ pub(super) async fn find_partial_conflict(
       && index
         .key_col_li
         .iter()
-        .any(|col| col_value(proposed, *col).is_null())
+        .any(|col| col_value(pair_li, *col).is_null())
     {
       continue;
     }
-    let proposed_img = image_of_pairs(table, proposed);
     if !predicate_holds(pl_host, table, pred_sql, &proposed_img)? {
       continue;
     }
-    let projection = store.full_projection();
-    let existing_li = store
-      .scan(txn, None, None, u32::MAX, &projection)
-      .await
-      .map_err(store_diag)?;
-    for (raw_key, existing) in existing_li {
-      if !keys_equal(index, proposed, &existing) {
-        continue;
-      }
-      let existing_img = image_of_pairs(table, &existing);
-      if !predicate_holds(pl_host, table, pred_sql, &existing_img)? {
-        continue;
-      }
-      let handle = store.decode_row_handle(&raw_key).map_err(store_diag)?;
-      return Ok(Some((handle, existing)));
-    }
-  }
-  Ok(None)
-}
-
-/// Rejects a row that would violate a partial unique index.
-async fn check_partial_unique(
-  store: &TableStore,
-  row: &[(ColId, OwnedDatum)],
-  exclude: Option<&Handle>,
-  pl_host: &mut EmbedRoutineHost,
-  txn: &mut SqlTxn,
-) -> PgResult<()> {
-  let table = store.meta();
-  let projection = store.full_projection();
-  for index in &table.index_li {
-    if !index.unique
-      || !index.state.maintains_write()
-      || index.key_col_li.is_empty()
-      || index.expr_raw.is_some()
-    {
-      continue;
-    }
-    let Some(pred_raw) = index.pred_raw.as_deref() else {
+    let Some(handle) = lookup(txn, table, index, pair_li, &req, pl_host).await? else {
       continue;
     };
-    if pred_raw.starts_with(&EXPR_MAGIC.to_le_bytes()) {
-      continue;
+    if arbiter_matches(index, &req) {
+      return Ok(Some((handle, true)));
     }
-    let found = partial_conflict(
-      index,
-      PartialProbe {
-        store,
-        table,
-        row,
-        handle: exclude,
-        pl_host: &mut *pl_host,
-      },
-      &projection,
-      txn,
-    )
-    .await?;
-    if let Some(name) = found {
-      return Err(Box::new(
-        PgDiag::new(
-          SQLSTATE_UNIQUE_VIOLATION,
-          "duplicate key value violates unique constraint",
-        )
-        .with_table(table.name.as_str())
-        .with_constraint(name.as_str()),
-      ));
+    if non_arbiter.is_none() {
+      non_arbiter = Some((handle, false));
     }
   }
-  Ok(())
+  Ok(non_arbiter)
 }
 
-/// Finds a conflicting row for one partial unique index.
-async fn partial_conflict(
-  index: &IndexMeta,
-  probe: PartialProbe<'_>,
-  projection: &[ColId],
+/// Locks and returns one conflicting handle for `index`, excluding the row
+/// being rewritten.
+async fn lookup(
   txn: &mut SqlTxn,
-) -> PgResult<Option<String>> {
-  let PartialProbe {
-    store,
-    table,
-    row,
-    handle,
-    pl_host,
-  } = probe;
+  table: &TableMeta,
+  index: &IndexMeta,
+  pair_li: &[(ColId, OwnedDatum)],
+  req: &PartialReq<'_>,
+  pl_host: &mut EmbedRoutineHost,
+) -> PgResult<Option<Handle>> {
   let Some(pred_sql) = index_pred_sql(index) else {
     return Ok(None);
   };
-  if !index.nulls_not_distinct
-    && index
-      .key_col_li
-      .iter()
-      .any(|col| col_value(row, *col).is_null())
-  {
-    return Ok(None);
-  }
-  let row_img = image_of_pairs(table, row);
-  if !predicate_holds(pl_host, table, pred_sql, &row_img)? {
-    return Ok(None);
-  }
-  let existing_li = store
-    .scan(txn, None, None, u32::MAX, projection)
-    .await
-    .map_err(store_diag)?;
-  for (raw_key, existing_row) in existing_li {
-    let existing_handle = store.decode_row_handle(&raw_key).map_err(store_diag)?;
-    if handle == Some(&existing_handle) {
+  let store = req.store;
+  let projection = store.full_projection();
+  let handle_li = match index_probe_range(txn, table, index, pair_li, req).await? {
+    Some(handle_li) => handle_li,
+    None => {
+      let pair_li = store
+        .scan(txn, None, None, SCAN_LIMIT, &projection)
+        .await
+        .map_err(store_error_diag)?;
+      let mut handle_li = Vec::with_capacity(pair_li.len());
+      for (raw_key, _) in pair_li {
+        handle_li.push(
+          store
+            .decode_row_handle(&raw_key)
+            .map_err(store_error_diag)?,
+        );
+      }
+      handle_li
+    }
+  };
+  for handle in handle_li {
+    if req.exclude == Some(&handle) {
       continue;
     }
-    if !keys_equal(index, row, &existing_row) {
+    let Some(row_li) = store
+      .batch_get_for_update(txn, from_ref(&handle), &projection)
+      .await
+      .map_err(store_error_diag)?
+      .into_iter()
+      .next()
+      .flatten()
+    else {
       continue;
+    };
+    if row_matches(table, index, pair_li, &row_li, pred_sql, pl_host)? {
+      return Ok(Some(handle));
     }
-    let existing_img = image_of_pairs(table, &existing_row);
-    if !predicate_holds(pl_host, table, pred_sql, &existing_img)? {
-      continue;
-    }
-    return Ok(Some(arbiter_name(table, index)));
   }
   Ok(None)
+}
+
+/// Candidate handles of one text-predicate index obtained from a compiled
+/// index over the same key columns, when one exists.
+async fn index_probe_range(
+  txn: &mut SqlTxn,
+  table: &TableMeta,
+  index: &IndexMeta,
+  pair_li: &[(ColId, OwnedDatum)],
+  req: &PartialReq<'_>,
+) -> PgResult<Option<Vec<Handle>>> {
+  let phys_meta = req.store.meta();
+  let Some(compiled) = compiled_index(phys_meta, table, &index.key_col_li) else {
+    return Ok(None);
+  };
+  let Ok(spec) = IndexSpec::from_meta(
+    phys_meta.tenant_id,
+    phys_meta.phys_table_id,
+    phys_meta.scope_id,
+    compiled,
+    None,
+    None,
+  ) else {
+    return Ok(None);
+  };
+  let mut key_buf = IndexKeyBuf::new();
+  index_prefix_into(
+    spec.phys_table_id,
+    spec.index_id,
+    spec.scope_id,
+    &mut key_buf,
+  )
+  .map_err(error_diag)?;
+  for cid in &spec.key_col_li {
+    let Some(column) = phys_meta.column(*cid) else {
+      return Ok(None);
+    };
+    let Some(parent) = parent_col_by_name(table, column.name.as_str()) else {
+      return Ok(None);
+    };
+    let value = col_value(pair_li, parent.col_id);
+    let Ok(value) = coerce_for_column(column, value) else {
+      return Ok(None);
+    };
+    encode_key_col_into(value.as_datum(), &mut key_buf).map_err(error_diag)?;
+  }
+  let start = key_buf.into_vec();
+  let Some(stop) = strinc(&start) else {
+    return Ok(None);
+  };
+  let pair_li = txn
+    .scan(&start, &stop, SCAN_LIMIT)
+    .await
+    .map_err(store_error_diag)?;
+  let mut handle_li = Vec::with_capacity(pair_li.len());
+  for (key, value) in pair_li {
+    let Ok(decoded) = spec.decode(&IndexEntry { key, value }) else {
+      continue;
+    };
+    handle_li.push(decoded.handle);
+  }
+  Ok(Some(handle_li))
+}
+
+/// Finds a compiled B-tree index whose key columns match `key_col_li`.
+fn compiled_index<'a>(
+  phys_meta: &'a TableMeta,
+  table: &TableMeta,
+  key_col_li: &[ColId],
+) -> Option<&'a IndexMeta> {
+  phys_meta.index_li.iter().find(|candidate| {
+    candidate.kind == IndexKind::BTree
+      && candidate.state.is_public()
+      && candidate.key_attr_li.is_empty()
+      && candidate.expr_raw.is_none()
+      && candidate.pred_raw.is_none()
+      && candidate.key_col_li.len() == key_col_li.len()
+      && candidate.key_col_li.iter().all(|cid| {
+        phys_meta
+          .column(*cid)
+          .and_then(|column| parent_col_by_name(table, column.name.as_str()))
+          .is_some_and(|parent| key_col_li.contains(&parent.col_id))
+      })
+  })
+}
+
+/// Resolves the parent column with the same name as `name`.
+fn parent_col_by_name<'a>(table: &'a TableMeta, name: &str) -> Option<&'a ColumnMeta> {
+  table
+    .column_li
+    .iter()
+    .find(|column| !column.dropped && column.name.as_str().eq_ignore_ascii_case(name))
+}
+
+/// Whether a locked row still conflicts on `index`.
+fn row_matches(
+  table: &TableMeta,
+  index: &IndexMeta,
+  proposed: &[(ColId, OwnedDatum)],
+  existing: &[(ColId, OwnedDatum)],
+  pred_sql: &str,
+  pl_host: &mut EmbedRoutineHost,
+) -> PgResult<bool> {
+  let existing_pair_li = parent_order(table, existing);
+  if !keys_equal(index, proposed, &existing_pair_li) {
+    return Ok(false);
+  }
+  let existing_img = image_of_pairs(table, &existing_pair_li);
+  predicate_holds(pl_host, table, pred_sql, &existing_img)
+}
+
+/// Reorders a physical row into the parent column order.
+fn parent_order(table: &TableMeta, row: &[(ColId, OwnedDatum)]) -> Vec<(ColId, OwnedDatum)> {
+  table
+    .column_li
+    .iter()
+    .filter(|column| !column.dropped)
+    .filter_map(|column| {
+      row
+        .iter()
+        .find(|(cid, _)| {
+          *cid == column.col_id
+            || table
+              .column(*cid)
+              .is_some_and(|src| src.name.as_str().eq_ignore_ascii_case(column.name.as_str()))
+        })
+        .map(|(_, value)| (column.col_id, value.clone()))
+    })
+    .collect()
 }
 
 /// Builds a catalog-order image from a column-keyed row.
@@ -277,21 +338,4 @@ fn predicate_holds(
     .eval_row_expr(table, pred_sql, None, Some(row_img))
     .map_err(pl_diag_err)?;
   Ok(matches!(value, OwnedDatum::Bool(true)))
-}
-
-/// Name reported for a conflict on `index`.
-fn arbiter_name(table: &TableMeta, index: &IndexMeta) -> String {
-  table
-    .constraint_li
-    .iter()
-    .find(|constraint| {
-      matches!(
-        constraint.kind,
-        ConstraintKind::PrimaryKey | ConstraintKind::Unique
-      ) && same_col_set(&constraint.col_li, &index.key_col_li)
-    })
-    .map_or_else(
-      || index.name.as_str().to_owned(),
-      |constraint| constraint.name.as_str().to_owned(),
-    )
 }

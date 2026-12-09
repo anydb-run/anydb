@@ -19,8 +19,8 @@ fn dst_ordinal(
   if dst.table_id == src.table_id {
     return dst
       .column_li
-      .binary_search_by_key(&col.get(), |column| column.col_id.get())
-      .ok();
+      .iter()
+      .position(|column| column.col_id == *col);
   }
   let name = src.column(*col)?.name.as_str();
   dst

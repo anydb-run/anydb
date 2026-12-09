@@ -1,6 +1,32 @@
 //! Trigger descriptors and trigger firing entry points.
 
+use core::cell::RefCell;
+use std::rc::Rc;
+
+use anydb_trigger::Action;
+use ihash::HashMap;
+
 use super::*;
+
+thread_local! {
+  /// Recursion guards shared by every trigger invocation of one session.
+  ///
+  /// A nested statement that fires a trigger again reuses the same depth
+  /// counter, so `54001` protects the reactor stack across the whole call tree.
+  static SESSION_STACK: RefCell<HashMap<u64, Rc<StackGuard>>> = RefCell::new(HashMap::default());
+}
+
+/// Returns the shared recursion guard of one session.
+fn session_stack(tier2_id: u64) -> Rc<StackGuard> {
+  SESSION_STACK.with(|map| {
+    Rc::clone(
+      map
+        .borrow_mut()
+        .entry(tier2_id)
+        .or_insert_with(|| Rc::new(StackGuard::new(DEFAULT_MAX_STACK_DEPTH))),
+    )
+  })
+}
 
 impl Tier2State {
   /// Registers one trigger, replacing a same-named descriptor.
@@ -55,6 +81,7 @@ impl Tier2State {
       abort,
       budget,
     } = fire;
+    let stack = session_stack(host.tier2_id);
     let mut trig_host = TriggerHostImpl {
       func_li: &self.func_map,
       host,
@@ -64,7 +91,6 @@ impl Tier2State {
       abort: Some(abort.clone()),
       budget,
     };
-    let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
     let mut runner = TriggerRunner::<_, _, PgDialect>::new(
       meta,
       set,
@@ -178,10 +204,53 @@ impl Tier2State {
     loop {
       let notice_cnt = host.notice_li.len();
       host.push_live_sp().await.map_err(Tier2Error::from_pl)?;
+      let stack = session_stack(host.tier2_id);
       let attempt = if !has_trigger {
-        let mut img = new.clone();
-        recompute_generated_with_host(meta, &mut img, host)
-          .map(|()| RowAction::proceed(img, target_col_li.to_vec(), Vec::new(), None))
+        if event == Event::Delete {
+          Ok(RowAction::proceed(
+            RowImage::new(Vec::new()),
+            Vec::new(),
+            Vec::new(),
+            None,
+          ))
+        } else {
+          let mut img = new.clone();
+          recompute_generated_with_host(meta, &mut img, host)
+            .map(|()| RowAction::proceed(img, target_col_li.to_vec(), Vec::new(), None))
+        }
+      } else if event == Event::Delete {
+        let Some(old_img) = old else {
+          return Err(Tier2Error::message("DELETE requires an OLD row image"));
+        };
+        let mut trig_host = TriggerHostImpl {
+          func_li: &self.func_map,
+          host,
+          part_map: &self.part_map,
+          meta,
+          fired: 0,
+          abort: Some(abort.clone()),
+          budget,
+        };
+        let mut spill = HioSpill::default();
+        let mut runner = TriggerRunner::<_, _, PgDialect>::new(
+          meta,
+          &set,
+          &mut trig_host,
+          &mut spill,
+          &stack,
+          ReplRole::Origin,
+        )
+        .with_abort(abort.clone());
+        runner
+          .before_delete(old_img)
+          .await
+          .map(|action| match action {
+            Action::Skip => RowAction::skip(),
+            Action::Continue | Action::Proceed(_) => {
+              RowAction::proceed(RowImage::new(Vec::new()), Vec::new(), Vec::new(), None)
+            }
+          })
+          .map_err(trigger_host_error)
       } else {
         let mut trig_host = TriggerHostImpl {
           func_li: &self.func_map,
@@ -193,7 +262,6 @@ impl Tier2State {
           budget,
         };
         let mut spill = HioSpill::default();
-        let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
         let mut runner = TriggerRunner::<_, _, PgDialect>::new(
           meta,
           &set,
@@ -260,6 +328,7 @@ impl Tier2State {
       let notice_cnt = host.notice_li.len();
       host.push_live_sp().await.map_err(Tier2Error::from_pl)?;
       let attempt = {
+        let stack = session_stack(host.tier2_id);
         let mut trig_host = TriggerHostImpl {
           func_li: &self.func_map,
           host,
@@ -269,7 +338,6 @@ impl Tier2State {
           abort: Some(abort.clone()),
           budget,
         };
-        let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
         let mut runner = TriggerRunner::<_, _, PgDialect>::new(
           meta,
           &set,

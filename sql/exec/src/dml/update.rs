@@ -158,7 +158,8 @@ impl UpdateExec {
       // physical child before any lock is taken on a parent without rows. A
       // scan that already came from `self.store` falls back to it when the
       // routed child does not own the row.
-      let route_in = host.route_partition(DmlEvent::Update, scanned)?;
+      let scan_view = (self.store.as_ref(), self.cfg.projection.as_slice());
+      let route_in = host.route_partition(DmlEvent::Update, scanned, scan_view)?;
       let mut located = None;
       if let Some(target) = route_in.as_ref() {
         let store = &target.store;
@@ -201,6 +202,7 @@ impl UpdateExec {
         continue;
       };
       let full = src_store.full_projection();
+      let row_view = (src_store, full.as_slice());
       let old_proj = project_row(&fresh.value_li, src_proj);
       let mut eval_row = old_proj.clone();
       eval_row.extend_from_slice(extra);
@@ -215,6 +217,10 @@ impl UpdateExec {
       let mut new_row = old_proj.clone();
       for (slot, expr) in &self.set_li {
         let value = eval_expr_row(ctx, expr, &eval_row).await?;
+        let value = match self.cfg.projection.get(*slot) {
+          Some(col_id) => host.coerce_value(self.store.as_ref(), *col_id, value)?,
+          None => value,
+        };
         if let Some(dst) = new_row.get_mut(*slot) {
           *dst = value;
         }
@@ -232,7 +238,14 @@ impl UpdateExec {
         }
       }
       if matches!(
-        host.before_row(DmlEvent::Update, &mut check_row).await?,
+        host
+          .before_row(
+            DmlEvent::Update,
+            &mut check_row,
+            Some(&fresh.row),
+            row_view,
+          )
+          .await?,
         BeforeOutcome::Skip
       ) {
         continue;
@@ -246,13 +259,13 @@ impl UpdateExec {
         continue;
       }
       host
-        .compute_generated_col_li(DmlEvent::Update, &mut check_row)
+        .compute_generated_col_li(DmlEvent::Update, &mut check_row, row_view)
         .await?;
       if let Some(corr) = &mut self.correlated {
         corr.refresh(ctx, &check_row).await?;
       }
       if !host
-        .validate_check_constraint_li(DmlEvent::Update, &check_row)
+        .validate_check_constraint_li(DmlEvent::Update, &check_row, row_view)
         .await?
       {
         return Err(Error::Invalid("check constraint violated"));
@@ -279,7 +292,7 @@ impl UpdateExec {
           *value = source.clone();
         }
       }
-      let route = host.route_partition(DmlEvent::Update, &check_row)?;
+      let route = host.route_partition(DmlEvent::Update, &check_row, row_view)?;
       let source_phys = src_store.meta().phys_table_id;
       let crossing = route
         .as_ref()
@@ -289,7 +302,7 @@ impl UpdateExec {
         .as_ref()
         .map_or(default_store, |target| &target.store);
       host
-        .validate_fk(DmlEvent::Update, Some(&fresh.row), &check_row)
+        .validate_fk(DmlEvent::Update, Some(&fresh.row), &check_row, row_view)
         .await?;
       let stored_handle;
       let mut moved_cross = false;
@@ -309,7 +322,7 @@ impl UpdateExec {
         );
         let dest_pk = remap_pk_col_li(src_proj, &target.projection, &src_pk);
         let new_handle = if dest_pk.is_empty() {
-          host.resolve_handle(&dest_full, &dest_row, &dest_pk)?
+          host.resolve_handle(&target.store, &dest_full, &dest_row, &dest_pk)?
         } else {
           handle_of_row(&target.store, &dest_full, &dest_row, &dest_pk)?
         };
@@ -321,6 +334,23 @@ impl UpdateExec {
         let target_probe_li = compile_probe_li(&target.store, &dest_full)?;
         let mut txn = ctx.race(self.txn.lock()).await?;
         txn.set_schema_fence(target.fence);
+        if host
+          .find_partial_unique(
+            &mut txn,
+            (
+              &target.store,
+              dest_full.as_slice(),
+              dest_row.as_slice(),
+              None,
+              None,
+              &[],
+            ),
+          )
+          .await?
+          .is_some()
+        {
+          return Err(Error::DuplicateKey);
+        }
         if fresh_row(&target.store, &mut txn, &new_handle, &dest_full, ctx)
           .await?
           .is_some()
@@ -391,11 +421,28 @@ impl UpdateExec {
         // the child's full projection rather than the parent column order.
         let child_probe;
         let probe_li = if route.is_some() {
-          child_probe = compile_probe_li(src_store, &full)?;
+          child_probe = compile_probe_li(src_store, full.as_slice())?;
           child_probe.as_slice()
         } else {
           self.probe_li.as_slice()
         };
+        if host
+          .find_partial_unique(
+            &mut txn,
+            (
+              store,
+              full.as_slice(),
+              check_row.as_slice(),
+              Some(&old_handle),
+              None,
+              &[],
+            ),
+          )
+          .await?
+          .is_some()
+        {
+          return Err(Error::DuplicateKey);
+        }
         let updated = replace_row(
           &ReplaceSpec {
             store,
@@ -431,11 +478,11 @@ impl UpdateExec {
           .await?;
       }
       host
-        .capture_transition_row(DmlEvent::Update, Some(&fresh.row), &check_row)
+        .capture_transition_row(DmlEvent::Update, Some(&fresh.row), &check_row, row_view)
         .await?;
       self.affected_cnt = self.affected_cnt.saturating_add(1);
       host
-        .after_row(DmlEvent::Update, Some(&fresh.row), &check_row)
+        .after_row(DmlEvent::Update, Some(&fresh.row), &check_row, row_view)
         .await?;
       if let Some(corr) = &mut self.correlated {
         // A correlated `RETURNING` subquery reads the same target plus `FROM`

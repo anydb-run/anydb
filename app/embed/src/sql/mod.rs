@@ -1,8 +1,9 @@
 //! Embedded SQL session over `anydb_parser -> anydb_plan -> anydb_exec -> anydb_sysview -> anydb_gen`.
 //!
-//! Data queries run through `TiKvPushdownSplitter + Compiler + PhysExec`,
-//! DML routes through transactional `TableStore` + constraints + triggers +
-//! partition routing + GIN maintenance, and DDL mutates `EngineCtx` catalog
+//! Data queries run through `TiKvPushdownSplitter + Compiler + PhysExec`.
+//! DML routes through the shared `anydb_exec` operators and the stateless
+//! `DmlHostSpi`, which owns constraints, triggers, partition routing, partial
+//! unique probes and GIN/HNSW maintenance. DDL mutates the `EngineCtx` catalog
 //! while invalidating cached snapshots and plans via `catalog_epoch`.
 
 use anydb_parser::{CreateObject, Node};

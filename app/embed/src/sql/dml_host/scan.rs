@@ -47,7 +47,7 @@ pub(super) async fn load_dml_target_row_li(
     let fetched_li = src_store
       .batch_get(txn, &handle_li, &proj)
       .await
-      .map_err(store_diag)?;
+      .map_err(store_error_diag)?;
     return build_target_row_li_from_batch(table, &src_meta, handle_li, fetched_li);
   }
   if allow_point_get
@@ -65,7 +65,7 @@ pub(super) async fn load_dml_target_row_li(
       let batch = src_store
         .scan(txn, start.as_deref(), stop.as_deref(), SCAN_LIMIT, &proj)
         .await
-        .map_err(store_diag)?;
+        .map_err(store_error_diag)?;
       pair_li.extend(batch);
     }
     return build_target_row_li_from_scan(table, &src_meta, &src_store, pair_li);
@@ -84,7 +84,7 @@ pub(super) async fn load_dml_target_row_li(
       txn
         .track_epoch(src_meta.phys_table_id, src_meta.scope_id)
         .await
-        .map_err(store_diag)?;
+        .map_err(store_error_diag)?;
     }
     let spec = IndexSpec::from_meta(
       src_meta.tenant_id,
@@ -94,17 +94,17 @@ pub(super) async fn load_dml_target_row_li(
       None,
       None,
     )
-    .map_err(store_diag)?;
+    .map_err(error_diag)?;
     let idx_pair_li = txn
       .scan(&idx_pick.start, &idx_pick.stop, SCAN_LIMIT)
       .await
-      .map_err(store_diag)?;
+      .map_err(store_error_diag)?;
     let mut handle_li = Vec::with_capacity(idx_pair_li.len());
     let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(idx_pair_li.len());
     for (key, value) in idx_pair_li {
       let decoded = spec
         .decode(&IndexEntry { key, value })
-        .map_err(store_diag)?;
+        .map_err(error_diag)?;
       if seen.insert(decoded.handle.encode_handle()) {
         handle_li.push(decoded.handle);
       }
@@ -116,7 +116,7 @@ pub(super) async fn load_dml_target_row_li(
     let fetched_li = src_store
       .batch_get(txn, &handle_li, &proj)
       .await
-      .map_err(store_diag)?;
+      .map_err(store_error_diag)?;
     return build_target_row_li_from_batch(table, &src_meta, handle_li, fetched_li);
   }
   let mut scanned = Vec::new();
@@ -125,7 +125,7 @@ pub(super) async fn load_dml_target_row_li(
     let pair_li = src_store
       .scan(txn, None, None, SCAN_LIMIT, &proj)
       .await
-      .map_err(store_diag)?;
+      .map_err(store_error_diag)?;
     scanned.extend(build_target_row_li_from_scan(
       table, &src_meta, &src_store, pair_li,
     )?);
@@ -166,7 +166,9 @@ fn build_target_row_li_from_scan(
 ) -> PgResult<Vec<DmlTargetRow>> {
   let mut out = Vec::with_capacity(pair_li.len());
   for (raw_key, val_li) in pair_li {
-    let handle = src_store.decode_row_handle(&raw_key).map_err(store_diag)?;
+    let handle = src_store
+      .decode_row_handle(&raw_key)
+      .map_err(store_error_diag)?;
     let val_li = remap_row_if_needed(src_meta, table, &val_li);
     out.push(DmlTargetRow { handle, val_li });
   }

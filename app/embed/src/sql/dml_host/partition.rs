@@ -39,13 +39,13 @@ pub(super) fn collect_target_store_li(
         dir.table(bridge.auth.tenant_id, bridge.auth.db_id, &route.child_name)
       {
         let store = TableStore::new(child_embed.meta.clone(), handle_col(&child_embed.meta))
-          .map_err(store_diag)?;
+          .map_err(store_error_diag)?;
         out.push((route.child_name, child_embed.meta.clone(), store));
       }
     }
     return Ok(out);
   }
-  let store = TableStore::new(table.clone(), handle).map_err(store_diag)?;
+  let store = TableStore::new(table.clone(), handle).map_err(store_error_diag)?;
   Ok(vec![(table.name.as_str().to_owned(), table.clone(), store)])
 }
 
@@ -56,6 +56,9 @@ pub(super) fn resolve_target_partition(
   row: &[(ColId, OwnedDatum)],
 ) -> PgResult<(TableMeta, TableStore)> {
   let mut current_meta = parent.clone();
+  // Each level addresses its own `ColId`s, so a deeper level routes with the
+  // row remapped by column name instead of reusing the parent identifiers.
+  let mut current_row = row.to_vec();
   loop {
     let key_col_li = bridge
       .engine
@@ -68,7 +71,7 @@ pub(super) fn resolve_target_partition(
       .unwrap_or_default();
     let mut tuple: Vec<PartValue> = Vec::with_capacity(key_col_li.len());
     for cid in key_col_li {
-      let val = col_value(row, cid);
+      let val = col_value(&current_row, cid);
       let pv = datum_to_part_value(&val).ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_CHECK_VIOLATION,
@@ -116,11 +119,12 @@ pub(super) fn resolve_target_partition(
       child_meta.db_id,
       child_meta.name.as_str(),
     ) {
+      current_row = remap_row_if_needed(&current_meta, &child_meta, &current_row);
       current_meta = child_meta;
       continue;
     }
     let handle = handle_col(&child_meta);
-    let child_store = TableStore::new(child_meta.clone(), handle).map_err(store_diag)?;
+    let child_store = TableStore::new(child_meta.clone(), handle).map_err(store_error_diag)?;
     return Ok((child_meta, child_store));
   }
 }

@@ -35,34 +35,37 @@ fn check_enum_label(item: &EnumTypeMeta, value: &OwnedDatum) -> PgResult<()> {
 }
 
 /// Validates enum labels and NOT NULL columns of one parent-order row.
+///
+/// Every value is read by its projection slot, so a dropped column that kept
+/// its descriptor slot never shifts the validation onto the wrong column.
 pub(super) fn validate_enum_not_null(
   bridge: &BridgeCtx<'_>,
   table: &TableMeta,
   projection: &[ColId],
   row: &[OwnedDatum],
 ) -> PgResult<()> {
-  if table
+  let has_enum = table
     .column_li
     .iter()
-    .any(|col| col.enum_type_oid.is_some())
-  {
-    let dir = bridge.engine.dir.borrow();
-    for col in &table.column_li {
-      let Some(oid) = col.enum_type_oid else {
-        continue;
-      };
-      let Some(item) = dir.enum_by_oid(bridge.auth.tenant_id, bridge.auth.db_id, oid) else {
-        continue;
-      };
-      let value = col_value(&column_pairs(projection, row), col.col_id);
-      check_enum_label(item, &value)?;
-    }
-  }
-  for (col, value) in projection.iter().zip(row) {
+    .any(|col| col.enum_type_oid.is_some());
+  let dir = bridge.engine.dir.borrow();
+  for (slot, col) in projection.iter().enumerate() {
     let Some(column) = table.column(*col) else {
       continue;
     };
-    if !column.dropped && column.not_null && value.is_null() {
+    if column.dropped {
+      continue;
+    }
+    let Some(value) = row.get(slot) else {
+      continue;
+    };
+    if has_enum
+      && let Some(oid) = column.enum_type_oid
+      && let Some(item) = dir.enum_by_oid(bridge.auth.tenant_id, bridge.auth.db_id, oid)
+    {
+      check_enum_label(item, value)?;
+    }
+    if column.not_null && value.is_null() {
       return Err(Box::new(
         PgDiag::new(
           SQLSTATE_NOT_NULL_VIOLATION,
@@ -81,30 +84,32 @@ pub(super) fn validate_enum_not_null(
       continue;
     }
     for cid in &constraint.col_li {
-      if col_value(&column_pairs(projection, row), *cid).is_null() {
-        let name = table.column(*cid).map_or("?", |col| col.name.as_str());
+      let Some(slot) = projection.iter().position(|col| col == cid) else {
+        continue;
+      };
+      let Some(column) = table.column(*cid) else {
+        continue;
+      };
+      if column.dropped {
+        continue;
+      }
+      if row.get(slot).is_none_or(OwnedDatum::is_null) {
         return Err(Box::new(
           PgDiag::new(
             SQLSTATE_NOT_NULL_VIOLATION,
-            format!("null value in column \"{name}\" violates not-null constraint"),
+            format!(
+              "null value in column \"{}\" violates not-null constraint",
+              column.name.as_str()
+            ),
           )
           .with_table(table.name.as_str())
-          .with_column(name)
+          .with_column(column.name.as_str())
           .with_constraint(constraint.name.as_str()),
         ));
       }
     }
   }
   Ok(())
-}
-
-/// Builds the column-keyed view of one parent-order row.
-fn column_pairs(projection: &[ColId], row: &[OwnedDatum]) -> Vec<(ColId, OwnedDatum)> {
-  projection
-    .iter()
-    .copied()
-    .zip(row.iter().cloned())
-    .collect()
 }
 
 /// Evaluates every enforced `CHECK` constraint over one image.
@@ -145,6 +150,11 @@ pub(super) fn validate_check_li(
 }
 
 /// Validates the foreign keys of one written row against the referenced tables.
+///
+/// A partitioned referenced table owns no rows in the parent, so every leaf is
+/// probed. A match takes a `KEY SHARE` lock on the referenced row, which keeps a
+/// concurrent reader from deleting it and leaving an orphan under a weaker
+/// isolation level.
 pub(super) async fn validate_fk_li(
   bridge: &BridgeCtx<'_>,
   table: &TableMeta,
@@ -169,72 +179,43 @@ pub(super) async fn validate_fk_li(
         bridge.auth.db_id,
         fk.ref_table.as_str(),
       )
-      .map(|embed| embed.meta.clone());
-    let Some(ref_meta) = ref_meta else {
-      continue;
-    };
+      .map(|embed| embed.meta.clone())
+      .ok_or_else(|| {
+        pg_error(
+          SQLSTATE_UNDEFINED_TABLE,
+          format!(
+            "relation \"{}\" referenced by foreign key \"{}\" does not exist",
+            fk.ref_table.as_str(),
+            fk.name.as_str()
+          ),
+        )
+      })?;
     let ref_col_li: Vec<ColId> = fk
       .ref_col_name_li
       .iter()
-      .filter_map(|name| {
+      .map(|name| {
         ref_meta
           .column_li
           .iter()
           .find(|column| column.name.as_str() == name.as_str())
           .map(|column| column.col_id)
+          .ok_or_else(|| {
+            pg_error(
+              SQLSTATE_UNDEFINED_COLUMN,
+              format!("column \"{}\" does not exist", name.as_str()),
+            )
+          })
       })
-      .collect();
-    if ref_col_li.len() != fk_val_li.len() {
-      continue;
-    }
-    let ref_store = TableStore::new(ref_meta.clone(), handle_col(&ref_meta)).map_err(store_diag)?;
-    let pk_cnt = pk_col_li(&ref_meta).map_or(0, <[ColId]>::len);
-    let paired: Vec<(ColId, OwnedDatum)> = ref_col_li
-      .iter()
-      .copied()
-      .zip(fk_val_li.iter().cloned())
-      .collect();
-    let matched = if ref_col_li.len() == pk_cnt
-      && let Some(ref_handle) = encode_pk_handle(&ref_meta, &paired)
-    {
-      ref_store
-        .get(txn, &ref_handle, &ref_col_li)
-        .await
-        .map_err(store_diag)?
-        .is_some()
-    } else if let Some(index) = fk_index_of(&ref_meta, &ref_col_li) {
-      let spec = IndexSpec::from_meta(
-        ref_meta.tenant_id,
-        ref_meta.phys_table_id,
-        ref_meta.scope_id,
-        index,
-        None,
-        None,
-      )
-      .map_err(store_diag)?;
-      match fk_index_probe_key(&ref_meta, &spec, &ref_col_li, &fk_val_li)? {
-        Some(start) => match strinc(&start) {
-          Some(stop) => !txn
-            .scan(&start, &stop, 1)
-            .await
-            .map_err(store_diag)?
-            .is_empty(),
-          None => false,
-        },
-        None => false,
+      .collect::<PgResult<_>>()?;
+    let leaf_li =
+      super::partition::collect_target_store_li(bridge, &ref_meta, handle_col(&ref_meta))?;
+    let mut matched = false;
+    for (_, child_meta, store) in &leaf_li {
+      if ref_match(txn, &ref_meta, child_meta, store, &ref_col_li, &fk_val_li).await? {
+        matched = true;
+        break;
       }
-    } else {
-      let existing = ref_store
-        .scan(txn, None, None, u32::MAX, &ref_col_li)
-        .await
-        .map_err(store_diag)?;
-      existing.iter().any(|(_, ref_row)| {
-        ref_col_li.iter().zip(&fk_val_li).all(|(cid, expected)| {
-          let actual = col_value(ref_row, *cid);
-          cmp_datum(&actual, expected) == Ordering::Equal
-        })
-      })
-    };
+    }
     if !matched {
       return Err(Box::new(
         PgDiag::new(
@@ -253,6 +234,92 @@ pub(super) async fn validate_fk_li(
   Ok(())
 }
 
+/// Tests one referenced leaf/table for a matching parent row.
+async fn ref_match(
+  txn: &mut SqlTxn,
+  ref_meta: &TableMeta,
+  child_meta: &TableMeta,
+  store: &TableStore,
+  ref_col_li: &[ColId],
+  fk_val_li: &[OwnedDatum],
+) -> PgResult<bool> {
+  let child_col_li = image::child_projection(ref_meta, child_meta, ref_col_li);
+  if child_col_li.len() != fk_val_li.len() {
+    return Ok(false);
+  }
+  let paired: Vec<(ColId, OwnedDatum)> = child_col_li
+    .iter()
+    .copied()
+    .zip(fk_val_li.iter().cloned())
+    .collect();
+  let pk_cnt = pk_col_li(child_meta).map_or(0, <[ColId]>::len);
+  if child_col_li.len() == pk_cnt
+    && let Some(handle) = encode_pk_handle(child_meta, &paired)
+  {
+    return lock_exists(txn, store, &handle).await;
+  }
+  if let Some(index) = fk_index_of(child_meta, &child_col_li) {
+    let spec = IndexSpec::from_meta(
+      child_meta.tenant_id,
+      child_meta.phys_table_id,
+      child_meta.scope_id,
+      index,
+      None,
+      None,
+    )
+    .map_err(error_diag)?;
+    if txn.isolation().is_serializable() {
+      txn
+        .track_epoch(child_meta.phys_table_id, child_meta.scope_id)
+        .await
+        .map_err(store_error_diag)?;
+    }
+    let Some(start) = fk_index_probe_key(child_meta, &spec, &child_col_li, fk_val_li)? else {
+      return Ok(false);
+    };
+    let Some(stop) = strinc(&start) else {
+      return Ok(false);
+    };
+    let pair_li = txn.scan(&start, &stop, 1).await.map_err(store_error_diag)?;
+    let Some((key, value)) = pair_li.into_iter().next() else {
+      return Ok(false);
+    };
+    let decoded = spec
+      .decode(&IndexEntry { key, value })
+      .map_err(error_diag)?;
+    return lock_exists(txn, store, &decoded.handle).await;
+  }
+  let existing = store
+    .scan(txn, None, None, SCAN_LIMIT, &child_col_li)
+    .await
+    .map_err(store_error_diag)?;
+  for (raw_key, ref_row) in existing {
+    let matched = child_col_li.iter().zip(fk_val_li).all(|(cid, expected)| {
+      let actual = col_value(&ref_row, *cid);
+      cmp_datum(&actual, expected) == Ordering::Equal
+    });
+    if matched {
+      let handle = store
+        .decode_row_handle(&raw_key)
+        .map_err(store_error_diag)?;
+      return lock_exists(txn, store, &handle).await;
+    }
+  }
+  Ok(false)
+}
+
+/// Locks one referenced row with `KEY SHARE` and reports whether it exists.
+async fn lock_exists(txn: &mut SqlTxn, store: &TableStore, handle: &Handle) -> PgResult<bool> {
+  let key = store.row_key(handle);
+  Ok(
+    txn
+      .get_for_update(&key, LockStrength::KeyShare, LockWait::Block)
+      .await
+      .map_err(store_error_diag)?
+      .is_some(),
+  )
+}
+
 /// Encodes the b-tree probe key of one foreign-key lookup.
 fn fk_index_probe_key(
   ref_meta: &TableMeta,
@@ -267,7 +334,7 @@ fn fk_index_probe_key(
     spec.scope_id,
     &mut key_buf,
   )
-  .map_err(store_diag)?;
+  .map_err(error_diag)?;
   for cid in &spec.key_col_li {
     let Some(pos) = ref_col_li.iter().position(|col| col == cid) else {
       return Ok(None);
@@ -278,7 +345,7 @@ fn fk_index_probe_key(
     let Ok(value) = coerce_for_column(col, fk_val_li[pos].clone()) else {
       return Ok(None);
     };
-    encode_key_col_into(value.as_datum(), &mut key_buf).map_err(store_diag)?;
+    encode_key_col_into(value.as_datum(), &mut key_buf).map_err(error_diag)?;
   }
   Ok(Some(key_buf.into_vec()))
 }
@@ -305,6 +372,6 @@ pub(crate) fn validate_fast_update_row(
   row: &[(ColId, OwnedDatum)],
 ) -> PgResult<()> {
   let projection: Vec<ColId> = row.iter().map(|(col, _)| *col).collect();
-  let values: Vec<OwnedDatum> = row.iter().map(|(_, value)| value.clone()).collect();
-  validate_enum_not_null(bridge, table, &projection, &values)
+  let val_li: Vec<OwnedDatum> = row.iter().map(|(_, value)| value.clone()).collect();
+  validate_enum_not_null(bridge, table, &projection, &val_li)
 }

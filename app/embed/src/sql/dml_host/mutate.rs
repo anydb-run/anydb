@@ -79,10 +79,10 @@ async fn correlated_filter_holds(
 ) -> PgResult<bool> {
   let slot = outer_slot(ctx, &[filter], row).await?;
   let env = EvalEnv {
-    host: ctx.sys_host,
+    host: ctx.sys_host.as_deref(),
     policy: dialect_policy::<PgDialect>(),
     now_micro: Some(ctx.bridge.stmt_now_micro),
-    effect: ctx.sys_host.and_then(|host| host.effect()),
+    effect: ctx.sys_host.as_deref().and_then(|host| host.effect()),
   };
   predicate_holds_env(ctx.plan_ref, filter, row, &slot, env).map_err(exec_diag)
 }
@@ -118,7 +118,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
   let plan_ref = ctx.plan_ref;
   let table = bridge.table_meta(update.table_id)?;
   let handle = handle_col(&table);
-  let store = TableStore::new(table.clone(), handle).map_err(store_diag)?;
+  let store = TableStore::new(table.clone(), handle).map_err(store_error_diag)?;
   let full = store.full_projection();
   let pk_col_li = pk_col_li(&table).map_or_else(Vec::new, <[ColId]>::to_vec);
   let assign_li = assignment_li(plan_ref, update.assignment_li.clone())?;
@@ -199,10 +199,10 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       eval_row.extend_from_slice(&row[full.len() + usize::from(has_handle_slot)..]);
       let slot = outer_slot(&ctx, &assign_expr_li, &eval_row).await?;
       let env = EvalEnv {
-        host: ctx.sys_host,
+        host: ctx.sys_host.as_deref(),
         policy: dialect_policy::<PgDialect>(),
         now_micro: Some(bridge.stmt_now_micro),
-        effect: ctx.sys_host.and_then(|host| host.effect()),
+        effect: ctx.sys_host.as_deref().and_then(|host| host.effect()),
       };
       for assignment in &assign_li {
         let value = super::util_bridge::eval_expr_with_refill(
@@ -275,7 +275,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
   }
   let input = values_exec(input_ty, input_row_li);
   let mut exec = UpdateExec::new(
-    TableStore::new(table.clone(), handle).map_err(store_diag)?,
+    TableStore::new(table.clone(), handle).map_err(store_error_diag)?,
     Rc::clone(&bridge.txn),
     input,
     cfg,
@@ -295,8 +295,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       ctx.slot,
     )?);
   }
-  let (sys_host, _spi_cache) = pinned(|| prepare_exec_host(bridge, plan_ref)).await?;
-  let mut exec_ctx = exec_context(bridge, sys_host.as_ref());
+  let mut exec_ctx = exec_context(bridge, ctx.sys_host.as_ref());
   let row_li = Box::pin(pull_exec(&mut exec, &mut host, &mut exec_ctx)).await?;
   Ok(DmlOut {
     row_li,
@@ -314,7 +313,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
   let plan_ref = ctx.plan_ref;
   let table = bridge.table_meta(delete.table_id)?;
   let handle = handle_col(&table);
-  let store = TableStore::new(table.clone(), handle).map_err(store_diag)?;
+  let store = TableStore::new(table.clone(), handle).map_err(store_error_diag)?;
   let full = store.full_projection();
   let pk_col_li = pk_col_li(&table).map_or_else(Vec::new, <[ColId]>::to_vec);
   let mut host = EmbedDmlHost::new(
@@ -403,7 +402,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
   }
   let input = values_exec(input_ty, input_row_li);
   let mut exec = DeleteExec::new(
-    TableStore::new(table.clone(), handle).map_err(store_diag)?,
+    TableStore::new(table.clone(), handle).map_err(store_error_diag)?,
     Rc::clone(&bridge.txn),
     input,
     cfg,
@@ -418,8 +417,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
       ctx.slot,
     )?);
   }
-  let (sys_host, _spi_cache) = pinned(|| prepare_exec_host(bridge, plan_ref)).await?;
-  let mut exec_ctx = exec_context(bridge, sys_host.as_ref());
+  let mut exec_ctx = exec_context(bridge, ctx.sys_host.as_ref());
   let row_li = Box::pin(pull_exec(&mut exec, &mut host, &mut exec_ctx)).await?;
   Ok(DmlOut {
     row_li,
@@ -495,7 +493,7 @@ pub(super) async fn run_merge(ctx: DmlExecCtx<'_>, merge: &MergeNode) -> PgResul
   let plan_ref = ctx.plan_ref;
   let table = bridge.table_meta(merge.table_id)?;
   let handle = handle_col(&table);
-  let store = TableStore::new(table.clone(), handle).map_err(store_diag)?;
+  let store = TableStore::new(table.clone(), handle).map_err(store_error_diag)?;
   let full = store.full_projection();
   let pk_col_li = pk_col_li(&table).map_or_else(Vec::new, <[ColId]>::to_vec);
   let source_row_li = execute_query_plan_with_cte(
@@ -547,17 +545,13 @@ pub(super) async fn run_merge(ctx: DmlExecCtx<'_>, merge: &MergeNode) -> PgResul
     ..ctx
   };
   let plan_rc = Rc::new(ctx.plan.clone());
-  let mut txn = bridge.txn.lock().await;
-  let pair_li = store
-    .scan(&mut txn, None, None, u32::MAX, &full)
-    .await
-    .map_err(store_diag)?;
-  let mut target_row_li = Vec::with_capacity(pair_li.len());
-  for (raw_key, value_li) in pair_li {
-    let key = store.decode_row_handle(&raw_key).map_err(store_diag)?;
-    target_row_li.push((key, value_li));
+  // A partitioned target keeps no rows in the parent store, so the scan walks
+  // every leaf and remaps each child row into the parent column order.
+  let scanned_li = target_row_li(&ctx, &table, handle).await?;
+  let mut target_pair_li = Vec::with_capacity(scanned_li.len());
+  for target in scanned_li {
+    target_pair_li.push((target.handle, target.val_li));
   }
-  drop(txn);
   let mut host = EmbedDmlHost::new(
     bridge,
     HostCfg {
@@ -571,11 +565,19 @@ pub(super) async fn run_merge(ctx: DmlExecCtx<'_>, merge: &MergeNode) -> PgResul
     },
   );
   if pk_col_li.is_empty() {
-    let row_id_li = reserve_row_id_li(bridge, &table, source_row_li.len()).await?;
+    // A matched `UPDATE` may move a row into a new partition and reuse a
+    // synthetic handle, so the reserve covers both the inserted and the
+    // rewritten rows.
+    let row_id_li = reserve_row_id_li(
+      bridge,
+      &table,
+      source_row_li.len().saturating_add(target_pair_li.len()),
+    )
+    .await?;
     host.set_row_id_li(row_id_li);
   }
-  let mut target_input = Vec::with_capacity(target_row_li.len());
-  for (key, value_li) in &target_row_li {
+  let mut target_input = Vec::with_capacity(target_pair_li.len());
+  for (key, value_li) in &target_pair_li {
     let mut row: DataRow = value_li.iter().map(|(_, value)| value.clone()).collect();
     if pk_col_li.is_empty() {
       row.push(handle_datum(key));
@@ -606,7 +608,7 @@ pub(super) async fn run_merge(ctx: DmlExecCtx<'_>, merge: &MergeNode) -> PgResul
     where_pred: None,
   };
   let mut exec = MergeExec::new(
-    TableStore::new(table.clone(), handle).map_err(store_diag)?,
+    TableStore::new(table.clone(), handle).map_err(store_error_diag)?,
     Rc::clone(&bridge.txn),
     target,
     source,
@@ -633,8 +635,7 @@ pub(super) async fn run_merge(ctx: DmlExecCtx<'_>, merge: &MergeNode) -> PgResul
       ctx.slot,
     )?);
   }
-  let (sys_host, _spi_cache) = pinned(|| prepare_exec_host(bridge, plan_ref)).await?;
-  let mut exec_ctx = exec_context(bridge, sys_host.as_ref());
+  let mut exec_ctx = exec_context(bridge, ctx.sys_host.as_ref());
   let row_li = Box::pin(pull_exec(&mut exec, &mut host, &mut exec_ctx)).await?;
   Ok(DmlOut {
     row_li,

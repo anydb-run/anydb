@@ -49,17 +49,17 @@ pub(super) async fn value_row_li(
     slot,
     sys_host,
     ..
-  } = *ctx;
+  } = ctx.clone();
   let (source_li, row_len) = source;
   let expr_li = expr_ref_li(plan_ref, source_li)?;
   let width = row_len.max(1) as usize;
   let mut row_li = Vec::with_capacity(expr_li.len() / width);
   let mut scratch = EvalScratch::new(plan_ref);
   let env = EvalEnv {
-    host: sys_host,
+    host: sys_host.as_deref(),
     policy: dialect_policy::<PgDialect>(),
     now_micro: Some(bridge.stmt_now_micro),
-    effect: sys_host.and_then(|host| host.effect()),
+    effect: sys_host.as_deref().and_then(|host| host.effect()),
   };
   let value_slot = slot.clone();
   for chunk in expr_li.chunks(width) {

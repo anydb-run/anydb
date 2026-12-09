@@ -15,11 +15,12 @@ impl DmlHostSpi for ReviewRouteHost<'_> {
 
   fn resolve_handle(
     &self,
+    store: &TableStore,
     projection: &[ColId],
     row: &[OwnedDatum],
     pk_col_li: &[ColId],
   ) -> ExecResult<Handle> {
-    self.inner.resolve_handle(projection, row, pk_col_li)
+    self.inner.resolve_handle(store, projection, row, pk_col_li)
   }
 
   fn target_meta(&self) -> Option<&TableMeta> {
@@ -30,6 +31,7 @@ impl DmlHostSpi for ReviewRouteHost<'_> {
     &self,
     _event: DmlEvent,
     _row: &[OwnedDatum],
+    _view: (&TableStore, &[ColId]),
   ) -> ExecResult<Option<PartitionTarget>> {
     let store = TableStore::new(self.target.clone(), self.handle_col)?;
     let projection = store.full_projection();
@@ -47,7 +49,7 @@ impl DmlHostSpi for ReviewRouteHost<'_> {
     _store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
-  ) -> impl Future<Output = ExecResult<()>> {
+) -> impl Future<Output = ExecResult<()>> {
     let cnt = Rc::clone(&self.index_cnt);
     async move {
       cnt.set(cnt.get().saturating_add(1));
@@ -60,7 +62,8 @@ impl DmlHostSpi for ReviewRouteHost<'_> {
     _event: DmlEvent,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
-  ) -> impl Future<Output = ExecResult<()>> {
+    _view: (&TableStore, &[ColId]),
+) -> impl Future<Output = ExecResult<()>> {
     let cnt = Rc::clone(&self.transition_cnt);
     async move {
       cnt.set(cnt.get().saturating_add(1));
@@ -73,7 +76,8 @@ impl DmlHostSpi for ReviewRouteHost<'_> {
     _event: DmlEvent,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
-  ) -> impl Future<Output = ExecResult<()>> {
+    _view: (&TableStore, &[ColId]),
+) -> impl Future<Output = ExecResult<()>> {
     let cnt = Rc::clone(&self.after_cnt);
     async move {
       cnt.set(cnt.get().saturating_add(1));
@@ -260,11 +264,12 @@ impl DmlHostSpi for ReorderedRouteHost<'_> {
 
   fn resolve_handle(
     &self,
+    store: &TableStore,
     projection: &[ColId],
     row: &[OwnedDatum],
     pk_col_li: &[ColId],
   ) -> ExecResult<Handle> {
-    self.inner.resolve_handle(projection, row, pk_col_li)
+    self.inner.resolve_handle(store, projection, row, pk_col_li)
   }
 
   fn target_meta(&self) -> Option<&TableMeta> {
@@ -275,6 +280,7 @@ impl DmlHostSpi for ReorderedRouteHost<'_> {
     &self,
     _event: DmlEvent,
     _row: &[OwnedDatum],
+    _view: (&TableStore, &[ColId]),
   ) -> ExecResult<Option<PartitionTarget>> {
     let store = TableStore::new(self.target.clone(), ColId::new(11))?;
     Ok(Some(PartitionTarget {
@@ -436,11 +442,12 @@ impl DmlHostSpi for ValidateRecordHost<'_> {
 
   fn resolve_handle(
     &self,
+    store: &TableStore,
     projection: &[ColId],
     row: &[OwnedDatum],
     pk_col_li: &[ColId],
   ) -> ExecResult<Handle> {
-    self.inner.resolve_handle(projection, row, pk_col_li)
+    self.inner.resolve_handle(store, projection, row, pk_col_li)
   }
 
   fn target_meta(&self) -> Option<&TableMeta> {
@@ -451,6 +458,7 @@ impl DmlHostSpi for ValidateRecordHost<'_> {
     &self,
     _event: DmlEvent,
     _row: &[OwnedDatum],
+    _view: (&TableStore, &[ColId]),
   ) -> ExecResult<Option<PartitionTarget>> {
     let store = TableStore::new(self.target.clone(), ColId::new(11))?;
     let projection = store.full_projection();
@@ -521,11 +529,12 @@ impl DmlHostSpi for TwoPartitionHost<'_> {
 
   fn resolve_handle(
     &self,
+    store: &TableStore,
     projection: &[ColId],
     row: &[OwnedDatum],
     pk_col_li: &[ColId],
   ) -> ExecResult<Handle> {
-    self.inner.resolve_handle(projection, row, pk_col_li)
+    self.inner.resolve_handle(store, projection, row, pk_col_li)
   }
 
   fn target_meta(&self) -> Option<&TableMeta> {
@@ -536,6 +545,7 @@ impl DmlHostSpi for TwoPartitionHost<'_> {
     &self,
     _event: DmlEvent,
     row: &[OwnedDatum],
+    _view: (&TableStore, &[ColId]),
   ) -> ExecResult<Option<PartitionTarget>> {
     let tag = match row.get(1) {
       Some(OwnedDatum::Text(text)) if text.as_str() == "A" => 0,

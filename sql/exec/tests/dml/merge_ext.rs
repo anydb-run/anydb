@@ -421,11 +421,12 @@ impl DmlHostSpi for ReorderedMergeHost<'_> {
 
   fn resolve_handle(
     &self,
+    store: &TableStore,
     projection: &[ColId],
     row: &[OwnedDatum],
     pk_col_li: &[ColId],
   ) -> ExecResult<Handle> {
-    self.inner.resolve_handle(projection, row, pk_col_li)
+    self.inner.resolve_handle(store, projection, row, pk_col_li)
   }
 
   fn target_meta(&self) -> Option<&TableMeta> {
@@ -436,6 +437,7 @@ impl DmlHostSpi for ReorderedMergeHost<'_> {
     &self,
     _event: DmlEvent,
     _row: &[OwnedDatum],
+    _view: (&TableStore, &[ColId]),
   ) -> ExecResult<Option<PartitionTarget>> {
     let store = TableStore::new(self.target.clone(), ColId::new(11))?;
     Ok(Some(PartitionTarget {
@@ -450,7 +452,8 @@ impl DmlHostSpi for ReorderedMergeHost<'_> {
     _event: DmlEvent,
     _old_row: Option<&[OwnedDatum]>,
     new_row: &[OwnedDatum],
-  ) -> impl Future<Output = ExecResult<()>> {
+    _view: (&TableStore, &[ColId]),
+) -> impl Future<Output = ExecResult<()>> {
     self.validate_fk_li.borrow_mut().push(new_row.to_vec());
     async { Ok(()) }
   }
@@ -460,7 +463,8 @@ impl DmlHostSpi for ReorderedMergeHost<'_> {
     _event: DmlEvent,
     _old_row: Option<&[OwnedDatum]>,
     new_row: &[OwnedDatum],
-  ) -> impl Future<Output = ExecResult<()>> {
+    _view: (&TableStore, &[ColId]),
+) -> impl Future<Output = ExecResult<()>> {
     self.capture_li.borrow_mut().push(new_row.to_vec());
     async { Ok(()) }
   }
@@ -470,7 +474,8 @@ impl DmlHostSpi for ReorderedMergeHost<'_> {
     _event: DmlEvent,
     _old_row: Option<&[OwnedDatum]>,
     new_row: &[OwnedDatum],
-  ) -> impl Future<Output = ExecResult<()>> {
+    _view: (&TableStore, &[ColId]),
+) -> impl Future<Output = ExecResult<()>> {
     self.after_li.borrow_mut().push(new_row.to_vec());
     async { Ok(()) }
   }
@@ -482,7 +487,7 @@ impl DmlHostSpi for ReorderedMergeHost<'_> {
     _store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     new_row: &[OwnedDatum],
-  ) -> impl Future<Output = ExecResult<()>> {
+) -> impl Future<Output = ExecResult<()>> {
     self.index_li.borrow_mut().push(new_row.to_vec());
     async { Ok(()) }
   }
