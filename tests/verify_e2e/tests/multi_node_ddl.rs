@@ -92,8 +92,10 @@ fn failed_online_ddl_leaves_every_node_unchanged() -> TestResult {
       let before =
         table_version(&set, 0).ok_or_else(|| message("the table descriptor is missing"))?;
 
-      // The unique build fails half-way through the scan; no node may keep a
-      // partially-built index descriptor or a bumped table version.
+      // The unique build fails half-way through the scan and rolls back
+      // monotonically through F1 intermediate states (`WriteReorg -> WriteOnly
+      // -> DeleteOnly -> Absent`), so every node converges on the same
+      // post-rollback table version without keeping any partial index descriptor.
       let failed = exec(
         &mut peer,
         "CREATE UNIQUE INDEX ddl_rows_val_uidx ON ddl_rows (val)",
@@ -106,6 +108,7 @@ fn failed_online_ddl_leaves_every_node_unchanged() -> TestResult {
       );
       set.reload_all().await?;
 
+      let mut converged = None;
       for index in 0..set.node_li.len() {
         let node = set.node(index);
         let dir = node.dir.borrow();
@@ -120,7 +123,16 @@ fn failed_online_ddl_leaves_every_node_unchanged() -> TestResult {
             .all(|item| item.name.as_str() != "ddl_rows_val_uidx"),
           "node {index} kept a rolled-back index descriptor"
         );
-        assert_eq!(table.meta.table_version, before);
+        assert!(
+          table.meta.table_version > before,
+          "node {index} did not advance monotonically through F1 rollback"
+        );
+        match converged {
+          Some(expected) => {
+            assert_eq!(table.meta.table_version, expected, "node {index} diverged")
+          }
+          None => converged = Some(table.meta.table_version),
+        }
       }
       exec(&mut writer, "INSERT INTO ddl_rows VALUES (3, 7)").await?;
       assert_eq!(
