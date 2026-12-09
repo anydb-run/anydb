@@ -13,5 +13,11 @@ mod safepoint;
 
 pub use cdc::RuntimeCdcFeed;
 pub use cluster::CoreClusterRuntime;
+#[cfg(feature = "pg")]
+pub(crate) use cluster::unique_node_id;
 pub use keyspace::CoreKeyspaceSet;
+#[cfg(feature = "pg")]
+pub(crate) use keyspace::compression_cfg;
 pub use safepoint::SafePointRegistration;
+#[cfg(feature = "pg")]
+pub(crate) use safepoint::{delete_gc_barrier, set_gc_barrier};

@@ -19,7 +19,7 @@ use anydb_catalog::{
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg, Result as CdcResult};
 use anydb_engine_spi::ChangeOp;
 use anydb_kv::{
-  CdcEvent, CdcOp, GcPd, GrpcCdcSource, KeyspaceCodec, KvBackend, KvClient, KvIdentity, PdClient,
+  CdcEvent, CdcOp, GrpcCdcSource, KeyspaceCodec, KvBackend, KvClient, KvIdentity, PdClient,
   ReadMode, ScanReq,
 };
 #[cfg(feature = "mock")]
@@ -30,6 +30,7 @@ use hio::time::sleep;
 
 use crate::{
   engine::{DEFAULT_SCHEMA_ID, TenantCatalog},
+  runtime::{delete_gc_barrier, set_gc_barrier},
   sql::pinned,
 };
 
@@ -430,38 +431,28 @@ impl ReplBackend for EmbedReplBackend {
     ttl: i64,
   ) -> Result<()> {
     let keyspace_id = self.keyspace.id().get();
-    match (&self.real_pd, &self.backend) {
-      (Some(pd), _) => pd
-        .set_gc_barrier(keyspace_id, service_id, safe_point, ttl)
-        .await
-        .map_err(backend)?,
-      #[cfg(feature = "mock")]
-      (None, KvBackend::Mock(client)) => client
-        .cluster()
-        .set_gc_barrier(keyspace_id, service_id, safe_point, ttl)
-        .await
-        .map_err(backend)?,
-      (None, _) => return Err(Error::Backend(String::from("no PD client for GC barrier"))),
-    };
-    Ok(())
+    set_gc_barrier(
+      self.real_pd.as_deref(),
+      &self.backend,
+      keyspace_id,
+      service_id,
+      safe_point,
+      ttl,
+    )
+    .await
+    .map_err(|err| Error::Backend(err.to_string()))
   }
 
   async fn delete_service_safe_point(&self, service_id: &str) -> Result<()> {
     let keyspace_id = self.keyspace.id().get();
-    match (&self.real_pd, &self.backend) {
-      (Some(pd), _) => pd
-        .delete_gc_barrier(keyspace_id, service_id)
-        .await
-        .map_err(backend)?,
-      #[cfg(feature = "mock")]
-      (None, KvBackend::Mock(client)) => client
-        .cluster()
-        .delete_gc_barrier(keyspace_id, service_id)
-        .await
-        .map_err(backend)?,
-      (None, _) => return Err(Error::Backend(String::from("no PD client for GC barrier"))),
-    };
-    Ok(())
+    delete_gc_barrier(
+      self.real_pd.as_deref(),
+      &self.backend,
+      keyspace_id,
+      service_id,
+    )
+    .await
+    .map_err(|err| Error::Backend(err.to_string()))
   }
 
   async fn publication_oid_li(&self, name_li: &[String]) -> Result<Option<Vec<u32>>> {

@@ -324,13 +324,17 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       if let Some(kind) = budget.expired_kind(Instant::now()) {
         return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
       }
+      // Sample the wake epoch before probing the lock: a release that lands
+      // while the durable CAS suspends bumps the epoch, so the wait below
+      // observes it instead of parking on a change it already missed.
+      let epoch = wake.epoch();
       if self.try_acquire(req, budget).await? {
         return Ok(true);
       }
       // Never sleep past the statement or lock budget: race the wake against
       // the remaining budget instead of waiting unconditionally.
       match budget.remaining_dur(Instant::now()) {
-        Some(remain) => match timeout(remain, wake.wait_for_change()).await {
+        Some(remain) => match timeout(remain, wake.wait_for_change_since(epoch)).await {
           Ok(true) => {}
           Ok(false) => return Ok(false),
           Err(_) => {
@@ -341,7 +345,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
           }
         },
         None => {
-          if !wake.wait_for_change().await {
+          if !wake.wait_for_change_since(epoch).await {
             return Ok(false);
           }
         }

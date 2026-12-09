@@ -13,7 +13,7 @@ use anydb_catalog::{CatalogInvalidation, DatabaseMeta};
 use anydb_cdc::{InvalidationKey, WatchEvent, WatchKind, WatchPayload};
 use anydb_ddl::{GcAdvance, GcQueue};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity, UsageSinkSpi};
-use anydb_kv::{GcCoordinator, KvBackend};
+use anydb_kv::KvBackend;
 use anydb_pg_proto::PgResult;
 use anydb_plugin_spi::PluginSet;
 use anydb_tenant::{TenantMeta, TenantRole};
@@ -42,7 +42,7 @@ use crate::{
   config::AnyDbConfig,
   engine::{ADVISORY_LOCK_TTL_MS, EngineCtx, RuntimeInvalidation},
   error::{Error, Result},
-  runtime::{RuntimeCdcFeed, cdc::coalesce_batch_invalidation_li, gc::advance_gc_queue},
+  runtime::{RuntimeCdcFeed, cdc::coalesce_batch_invalidation_li, gc::advance_gc_with_backend},
   sql::util::unix_now_ms,
 };
 
@@ -137,8 +137,6 @@ pub struct AnyDbInstance {
   watch: MeshSpscMatrix<WatchEvent>,
   /// Per-core merged full-invalidation marks of a full ring.
   watch_dirty_li: Vec<Option<Tso>>,
-  /// Key events that could not enter a full ring, retried on the next tick.
-  watch_retry_li: Vec<(usize, WatchEvent)>,
   /// Number of invalidation messages the Infra core published.
   invalidation_cnt: u64,
   /// Worker sink of this instance's own usage ring.
@@ -281,7 +279,6 @@ impl AnyDbInstance {
       default_bypass_rls,
       watch,
       watch_dirty_li,
-      watch_retry_li: Vec::new(),
       invalidation_cnt: 0,
       usage_sink,
       usage_collector,
@@ -391,7 +388,8 @@ impl AnyDbInstance {
   /// Flushes the merged `All` mark of every worker whose ring recovered.
   fn flush_dirty(&mut self) -> usize {
     let mut queued = 0_usize;
-    for core in 0..self.watch_dirty_li.len() {
+    // Index zero is the Infra core itself, which owns no worker watch ring.
+    for core in 1..self.watch_dirty_li.len() {
       let Some(resolved_ts) = self.watch_dirty_li[core] else {
         continue;
       };
@@ -414,23 +412,9 @@ impl AnyDbInstance {
     queued
   }
 
-  /// Retries key events that could not enter a full worker ring.
-  fn flush_retry(&mut self) -> usize {
-    let mut queued = 0_usize;
-    let mut left = Vec::with_capacity(self.watch_retry_li.len());
-    for (core, event) in self.watch_retry_li.drain(..) {
-      match self.watch.try_push(0, core, event) {
-        Ok(()) => queued = queued.saturating_add(1),
-        Err((event, _)) => left.push((core, event)),
-      }
-    }
-    self.watch_retry_li = left;
-    queued
-  }
-
-  /// Pumps the overflow retry buffer and every merged dirty mark.
+  /// Pumps every merged dirty mark of a worker ring that recovered.
   fn pump_watch(&mut self) -> usize {
-    self.flush_dirty().saturating_add(self.flush_retry())
+    self.flush_dirty()
   }
 
   /// Number of invalidation messages the Infra core published.
@@ -553,7 +537,11 @@ impl AnyDbInstance {
       Ok(None) => {}
       Err(err) => return Err(self.recover_cdc(err)),
     }
-    self.pump_watch();
+    let pumped = self.pump_watch();
+    sent = sent.saturating_add(pumped);
+    self.invalidation_cnt = self
+      .invalidation_cnt
+      .saturating_add(u64::try_from(pumped).unwrap_or(u64::MAX));
     let _ = self.flush_usage_store().await?;
     for req in self.drain_worker_req() {
       if req.kind == 3 {
@@ -586,10 +574,6 @@ impl AnyDbInstance {
       if lease_held.is_some() {
         self.gc_lease_epoch = self.gc_lease_epoch.saturating_add(1);
         if let Ok(ts) = self.engine.tso.tso().await {
-          let gc = GcCoordinator::new(
-            &self.engine.keyspace,
-            u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
-          );
           let backend = self.engine.kv_backend();
           let policy = GcAdvance {
             lease_held: true,
@@ -597,32 +581,15 @@ impl AnyDbInstance {
             ttl: GC_ADVANCE_TTL_MS,
           };
           let abort = self.usage_abort.token();
-          match (&self.engine.real_pd, &self.engine.backend) {
-            (Some(pd), _) => {
-              let _ = advance_gc_queue(
-                self.engine.gc_queue(),
-                &gc,
-                pd.as_ref(),
-                &backend,
-                policy,
-                &abort,
-              )
-              .await?;
-            }
-            #[cfg(feature = "mock")]
-            (None, KvBackend::Mock(client)) => {
-              let _ = advance_gc_queue(
-                self.engine.gc_queue(),
-                &gc,
-                client.cluster(),
-                &backend,
-                policy,
-                &abort,
-              )
-              .await?;
-            }
-            (None, _) => {}
-          }
+          let _ = advance_gc_with_backend(
+            self.engine.gc_queue(),
+            &self.engine.keyspace,
+            self.engine.real_pd.as_deref(),
+            &backend,
+            policy,
+            &abort,
+          )
+          .await?;
         }
       }
     }

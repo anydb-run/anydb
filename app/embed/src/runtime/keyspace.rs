@@ -10,8 +10,6 @@ use std::rc::Rc;
 
 use anydb_base::{EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlot, RootScope};
 use anydb_grpc::{GrpcCompression as WireCompression, GrpcCompressionCfg as WireCompressionCfg};
-#[cfg(feature = "mock")]
-use anydb_kv::KvResult;
 use anydb_kv::{
   KeyspaceCodec, KvBackend, PdClient, TiKvTransport, connect_transport, resolve_keyspace,
   resolve_keyspace_layout,
@@ -63,13 +61,13 @@ impl CoreKeyspaceSet {
     let transport = connect_transport(Rc::clone(pd), compression_cfg(cfg))
       .await
       .map_err(Error::Kv)?;
-    let mut views: [Option<KeyspaceView>; SLOT_CNT] = array::from_fn(|_| None);
+    let mut view_li: [Option<KeyspaceView>; SLOT_CNT] = array::from_fn(|_| None);
     match cfg.keyspace_id {
       Some(id) => {
         let codec = resolve_keyspace(&**pd, &RootScope::Id(id), cfg.auto_create_keyspace)
           .await
           .map_err(Error::Kv)?;
-        fill_single(&transport, &mut views, codec, enabled_li);
+        fill_single(&transport, &mut view_li, codec, enabled_li);
       }
       None => {
         let resolved = resolve_keyspace_layout(
@@ -83,7 +81,7 @@ impl CoreKeyspaceSet {
         for (slot, codec) in resolved {
           transport.register_keyspace(slot, codec.clone());
           let client = transport.client_for_slot_with(slot, codec.clone());
-          views[slot_index(slot)] = Some(KeyspaceView {
+          view_li[slot_index(slot)] = Some(KeyspaceView {
             codec,
             backend: KvBackend::TiKv(client),
           });
@@ -92,53 +90,62 @@ impl CoreKeyspaceSet {
     }
     #[cfg(feature = "mock")]
     {
-      Self::assemble(layout, views, Some(transport), None)
+      Self::assemble(layout, view_li, Some(transport), None)
     }
     #[cfg(not(feature = "mock"))]
     {
-      Self::assemble(layout, views, Some(transport))
+      Self::assemble(layout, view_li, Some(transport))
     }
   }
 
   /// Resolves the configured slots against one deterministic mock cluster.
   ///
+  /// The mock resolves through the same [`resolve_keyspace_layout`] and
+  /// [`resolve_keyspace`] paths as PD, so a disabled or archived keyspace is
+  /// rejected instead of being silently re-created under a fresh identifier.
+  ///
   /// # Errors
   ///
-  /// Returns an invalid prefix, a missing keyspace or a configuration failure.
+  /// Returns an invalid prefix, a disabled or missing keyspace, or a
+  /// configuration failure.
   #[cfg(feature = "mock")]
-  pub(crate) fn new_mock(
+  pub(crate) async fn new_mock(
     cfg: &AnyDbConfig,
     enabled_li: &[EngineKind],
     cluster: MockCluster,
   ) -> Result<Self> {
     let layout = KeyspaceLayout::new(cfg.keyspace_prefix())
       .map_err(|err| Error::Config(format!("invalid keyspace prefix: {err}")))?;
-    let mut views: [Option<KeyspaceView>; SLOT_CNT] = array::from_fn(|_| None);
+    let mut view_li: [Option<KeyspaceView>; SLOT_CNT] = array::from_fn(|_| None);
     match cfg.keyspace_id {
       Some(id) => {
-        let codec = KeyspaceCodec::new(id, cfg.keyspace_prefix());
-        fill_single_mock(&cluster, &mut views, codec, enabled_li);
+        let codec = resolve_keyspace(&cluster, &RootScope::Id(id), cfg.auto_create_keyspace)
+          .await
+          .map_err(Error::Kv)?;
+        fill_single_mock(&cluster, &mut view_li, codec, enabled_li);
       }
       None => {
-        for slot in slot_li(enabled_li) {
-          let name = layout.name_for(slot);
-          let codec = mock_codec(&cluster, name.as_str(), cfg.auto_create_keyspace)?;
+        let resolved = cluster
+          .resolve_layout(&layout, &slot_li(enabled_li), cfg.auto_create_keyspace)
+          .await
+          .map_err(Error::Kv)?;
+        for (slot, codec) in resolved {
           let backend = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone()));
-          views[slot_index(slot)] = Some(KeyspaceView { codec, backend });
+          view_li[slot_index(slot)] = Some(KeyspaceView { codec, backend });
         }
       }
     }
-    Self::assemble(layout, views, None, Some(cluster))
+    Self::assemble(layout, view_li, None, Some(cluster))
   }
 
   /// Moves the resolved views into the final set.
   fn assemble(
     layout: KeyspaceLayout,
-    mut views: [Option<KeyspaceView>; SLOT_CNT],
+    mut view_li: [Option<KeyspaceView>; SLOT_CNT],
     transport: Option<TiKvTransport>,
     #[cfg(feature = "mock")] cluster: Option<MockCluster>,
   ) -> Result<Self> {
-    let mut iter = views.iter_mut();
+    let mut iter = view_li.iter_mut();
     let sys = iter.next().and_then(Option::take).ok_or_else(missing_sys)?;
     let mut engine_li: [Option<KeyspaceView>; ENGINE_CNT] = array::from_fn(|_| None);
     for (dst, src) in engine_li.iter_mut().zip(iter) {
@@ -252,14 +259,14 @@ const fn slot_index(slot: KeyspaceSlot) -> usize {
 /// Fills every enabled slot with the same real single-keyspace view.
 fn fill_single(
   transport: &TiKvTransport,
-  views: &mut [Option<KeyspaceView>; SLOT_CNT],
+  view_li: &mut [Option<KeyspaceView>; SLOT_CNT],
   codec: KeyspaceCodec,
   enabled_li: &[EngineKind],
 ) {
   for slot in slot_li(enabled_li) {
     transport.register_keyspace(slot, codec.clone());
     let client = transport.client_for_slot_with(slot, codec.clone());
-    views[slot_index(slot)] = Some(KeyspaceView {
+    view_li[slot_index(slot)] = Some(KeyspaceView {
       codec: codec.clone(),
       backend: KvBackend::TiKv(client),
     });
@@ -270,12 +277,12 @@ fn fill_single(
 #[cfg(feature = "mock")]
 fn fill_single_mock(
   cluster: &MockCluster,
-  views: &mut [Option<KeyspaceView>; SLOT_CNT],
+  view_li: &mut [Option<KeyspaceView>; SLOT_CNT],
   codec: KeyspaceCodec,
   enabled_li: &[EngineKind],
 ) {
   for slot in slot_li(enabled_li) {
-    views[slot_index(slot)] = Some(KeyspaceView {
+    view_li[slot_index(slot)] = Some(KeyspaceView {
       codec: codec.clone(),
       backend: KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
     });
@@ -287,30 +294,8 @@ fn missing_sys() -> Error {
   Error::Config(String::from("the control keyspace was not resolved"))
 }
 
-/// Resolves one mock keyspace, creating it when auto-creation is enabled.
-#[cfg(feature = "mock")]
-fn mock_codec(cluster: &MockCluster, name: &str, auto_create: bool) -> Result<KeyspaceCodec> {
-  mock_codec_result(cluster, name, auto_create).map_err(Error::Kv)
-}
-
-#[cfg(feature = "mock")]
-fn mock_codec_result(
-  cluster: &MockCluster,
-  name: &str,
-  auto_create: bool,
-) -> KvResult<KeyspaceCodec> {
-  match cluster.codec(name) {
-    Ok(codec) => Ok(codec),
-    Err(_) if auto_create => {
-      cluster.add_keyspace(name);
-      cluster.codec(name)
-    }
-    Err(err) => Err(err),
-  }
-}
-
 /// Maps the configuration compression policy onto the wire type.
-fn compression_cfg(cfg: &AnyDbConfig) -> WireCompressionCfg {
+pub(crate) fn compression_cfg(cfg: &AnyDbConfig) -> WireCompressionCfg {
   WireCompressionCfg {
     outbound: match cfg.grpc_compression.mode {
       GrpcCompression::None => WireCompression::None,

@@ -13,11 +13,12 @@ use anydb_base::{EngineKind, KeyspaceSlot, LeaseOwnerId, Tso};
 use anydb_catalog::Catalog;
 use anydb_cdc::PipelineCfg;
 use anydb_ddl::GcQueue;
+#[cfg(feature = "mock")]
+use anydb_kv::MockCluster;
 use anydb_kv::{GcCoordinator, KvBackend, PdClient, TiKvTransport};
 use anydb_net::{CancelHub, CancelPort, CancelRegistry};
 use anydb_tenant::{TenantPlane, TiKvTenantStore};
 use anydb_usage::{TiKvUsageStore, UsageReceiver, UsageRollup, UsageSender, channel_pair};
-use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
 
 use super::{cdc::RuntimeCdcFeed, gc::CatalogGcQueue, keyspace::CoreKeyspaceSet};
@@ -90,9 +91,26 @@ impl CoreClusterRuntime {
   ///
   /// Returns a keyspace or catalog construction failure.
   #[cfg(feature = "mock")]
-  pub fn new_mock(cfg: &AnyDbConfig, enabled_li: &[EngineKind]) -> Result<Self> {
-    let cluster = anydb_kv::MockCluster::new();
-    let keyspace = CoreKeyspaceSet::new_mock(cfg, enabled_li, cluster)?;
+  pub async fn new_mock(cfg: &AnyDbConfig, enabled_li: &[EngineKind]) -> Result<Self> {
+    Self::from_mock(cfg, enabled_li, MockCluster::new()).await
+  }
+
+  /// Builds a simulator runtime over an existing deterministic cluster.
+  ///
+  /// A caller that owns the cluster can seed keyspace lifecycle states before
+  /// the runtime resolves them, so a disabled or archived keyspace surfaces as
+  /// an error instead of being re-created.
+  ///
+  /// # Errors
+  ///
+  /// Returns a keyspace or catalog construction failure.
+  #[cfg(feature = "mock")]
+  pub async fn from_mock(
+    cfg: &AnyDbConfig,
+    enabled_li: &[EngineKind],
+    cluster: MockCluster,
+  ) -> Result<Self> {
+    let keyspace = CoreKeyspaceSet::new_mock(cfg, enabled_li, cluster).await?;
     let catalog = Rc::new(Catalog::new(keyspace.sys().clone())?);
     Ok(Self {
       node_id: cfg.node_id.unwrap_or(1),
@@ -113,7 +131,7 @@ impl CoreClusterRuntime {
 
   /// Resolved API v2 keyspace views.
   #[inline]
-  pub fn keyspaces(&self) -> &CoreKeyspaceSet {
+  pub fn keyspace(&self) -> &CoreKeyspaceSet {
     &self.keyspace
   }
 
@@ -258,14 +276,18 @@ impl CoreClusterRuntime {
   }
 
   /// Local name of the control-plane keyspace.
+  ///
+  /// The resolved codec owns the authoritative name, so a single-keyspace
+  /// deployment that pins an explicit `keyspace_id` reports the same name its
+  /// backends actually use instead of the layout-derived default.
   #[must_use]
-  pub fn sys_keyspace_name(&self) -> LocalHipStr<'static> {
-    self.keyspace.layout().sys_name()
+  pub fn sys_keyspace_name(&self) -> &str {
+    self.keyspace.sys_codec().name()
   }
 }
 
 /// Builds one deterministic non-zero compute-node identifier.
-fn unique_node_id() -> u32 {
+pub(crate) fn unique_node_id() -> u32 {
   let raw = LeaseOwnerId::generate().get();
   let mut bytes = [0_u8; 4];
   bytes.copy_from_slice(&raw[..4]);

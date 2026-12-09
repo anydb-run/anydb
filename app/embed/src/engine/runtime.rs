@@ -1,6 +1,7 @@
 //! Engine construction and core runtime plumbing.
 
 use super::*;
+use crate::runtime::{compression_cfg, unique_node_id};
 
 /// Builds the node-local schema proof and the process-unique lease owner.
 ///
@@ -53,7 +54,7 @@ impl EngineCtx {
       SysIdAllocator::new(TiKvAutoIdStore::new(backend.clone()), cfg.autoid)
         .map_err(Error::AutoId)?,
     );
-    let exec = ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem);
+    let sql = SqlRuntimeEnv::new(cfg.work_mem);
     let tso = EmbedTso::Mock(TsoBatcher::new(cluster.clone()));
     let (plugin_reg, plugin_host) = init_plugin_set();
     let (schema_validator, lease_owner) = node_proof(1);
@@ -71,7 +72,7 @@ impl EngineCtx {
       catalog,
       auto_id,
       sys_id,
-      exec,
+      sql,
       dir: Rc::new(RefCell::new(TenantCatalog::default())),
       acl: RefCell::new(PgAclState::default()),
       backend,
@@ -148,17 +149,7 @@ impl EngineCtx {
     let pd = PdClient::connect_li(cfg.pd_endpoint_li.clone(), Default::default())
       .await
       .map_err(Error::Kv)?;
-    let compression = WireCompressionCfg {
-      outbound: match cfg.grpc_compression.mode {
-        GrpcCompression::None => WireCompression::None,
-        GrpcCompression::Gzip => WireCompression::gzip(
-          cfg.grpc_compression.gzip_level,
-          cfg.grpc_compression.compress_min_byte,
-        ),
-      },
-      max_decode_byte_cnt: cfg.grpc_compression.max_decode_byte,
-      accept_encoding: cfg.grpc_compression.accept_encoding,
-    };
+    let compression = compression_cfg(cfg);
     let scope = match cfg.keyspace_id {
       Some(id) => RootScope::Id(id),
       None => RootScope::named(&cfg.keyspace)
@@ -208,7 +199,7 @@ impl EngineCtx {
       catalog,
       auto_id,
       sys_id,
-      exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
+      sql: SqlRuntimeEnv::new(cfg.work_mem),
       dir: Rc::new(RefCell::new(TenantCatalog::default())),
       acl: RefCell::new(PgAclState::default()),
       backend,
@@ -317,7 +308,7 @@ impl EngineCtx {
         SysIdAllocator::new(TiKvAutoIdStore::new(backend.clone()), cfg.autoid)
           .map_err(Error::AutoId)?,
       ),
-      exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
+      sql: SqlRuntimeEnv::new(cfg.work_mem),
       dir: Rc::new(RefCell::new(TenantCatalog::default())),
       acl: RefCell::new(PgAclState::default()),
       backend,

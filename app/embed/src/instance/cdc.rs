@@ -31,20 +31,13 @@ pub(crate) fn build_feed(
     return None;
   }
   let pipeline_cfg = sys_meta_cfg(start_ts);
-  if let Some(client) = engine.tikv_client() {
-    return Some(RuntimeCdcFeed::from_client(client, pipeline_cfg));
+  match RuntimeCdcFeed::open(&engine.backend, &engine.keyspace, pipeline_cfg) {
+    Ok(feed) => Some(feed),
+    Err(err) => {
+      log::warn!("anydb: catalog CDC feed is unavailable: {err}");
+      None
+    }
   }
-  // The mock accessor is compiled only with this crate's `mock` feature,
-  // while `KvBackend::Mock` can appear earlier through feature unification.
-  #[cfg(feature = "mock")]
-  if let Some(cluster) = engine.mock_cluster() {
-    return Some(RuntimeCdcFeed::from_mock(
-      cluster.clone(),
-      engine.keyspace.clone(),
-      pipeline_cfg,
-    ));
-  }
-  None
 }
 
 impl AnyDbInstance {

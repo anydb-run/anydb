@@ -118,6 +118,22 @@ pub trait LockWake {
   /// Resolves `true` once the watched prefix may have changed, or `false` when
   /// the watcher closed and a wait can never make progress again.
   fn wait_for_change(&self) -> impl Future<Output = bool>;
+
+  /// Monotonic change counter sampled before one acquisition attempt.
+  ///
+  /// A waiter samples it before probing the lock, then waits for a change since
+  /// that sample, so a release that lands during the probe is observed instead
+  /// of lost. Sources without a generation report a constant zero.
+  fn epoch(&self) -> u64 {
+    0
+  }
+
+  /// Resolves `true` once the source advanced past `since`.
+  ///
+  /// Sources without a generation fall back to [`Self::wait_for_change`].
+  fn wait_for_change_since(&self, _since: u64) -> impl Future<Output = bool> {
+    self.wait_for_change()
+  }
 }
 
 impl LockWake for anydb_cdc::WatchWorker {
@@ -138,8 +154,8 @@ pub struct MeshLockWake {
   generation: Cell<u64>,
 }
 
-/// Logical capacity of the local wake edge.
-const MESH_WAKE_RING_CAP: usize = 64;
+/// Logical capacity of the one-slot local wake edge.
+const MESH_WAKE_RING_CAP: usize = 1;
 
 impl MeshLockWake {
   /// Builds one local release signal on a single-core mesh.
@@ -176,24 +192,31 @@ impl MeshLockWake {
 }
 
 impl LockWake for MeshLockWake {
+  #[inline]
+  fn epoch(&self) -> u64 {
+    self.generation.get()
+  }
+
   async fn wait_for_change(&self) -> bool {
-    let observed = self.generation.get();
-    loop {
-      let notified = self.notify.notified();
-      if self.generation.get() != observed {
-        return true;
-      }
-      if self.take_token() {
-        return true;
-      }
-      notified.await;
-      if self.generation.get() != observed {
-        return true;
-      }
-      if self.take_token() {
-        return true;
-      }
+    // A token left by a release before this call is the earliest edge.
+    if self.take_token() {
+      return true;
     }
+    self.wait_for_change_since(self.generation.get()).await
+  }
+
+  async fn wait_for_change_since(&self, since: u64) -> bool {
+    if self.generation.get() != since {
+      // Leave no token behind for the next waiter: the generation already
+      // proves the change, so the one-slot edge is drained, not replayed.
+      let _ = self.take_token();
+      return true;
+    }
+    // The executor only suspends at an await point, so a `signal` either lands
+    // before this check (observable through the generation) or after the
+    // `notified` future registered below; neither order can lose the wake.
+    self.notify.notified().await;
+    true
   }
 }
 

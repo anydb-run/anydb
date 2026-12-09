@@ -462,7 +462,7 @@ impl EmbedSqlSession {
                 copy.format,
                 copy.col_ty_li.clone(),
                 copy.delimiter,
-                self.engine.exec.work_mem,
+                self.engine.sql.exec.work_mem,
               ),
               payload: copy.clone(),
             });
