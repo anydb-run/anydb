@@ -67,10 +67,11 @@ pub(super) fn collect_pk_handle_branch_li(
       eq_li.push((cid, val));
     }
   }
-  if pk_li
+  let eq_pred_li: Vec<IndexPredicate> = eq_li
     .iter()
-    .all(|pk| eq_li.iter().any(|(cid, _)| cid == pk))
-  {
+    .map(|(col_id, _)| IndexPredicate::eq(*col_id))
+    .collect();
+  if OptimizerPipeline::<NoStatsCatalog, PgDialect>::pk_point_col_li(meta, &eq_pred_li).is_some() {
     if out_li.len() >= MAX_POINT_GET_KEY_CNT {
       return false;
     }

@@ -17,7 +17,7 @@ impl EmbedSqlSession {
     let usage_sink = engine.usage_sink.borrow().clone();
     let tier2_id = engine.tier2.new_session();
     let notify_wake = engine.tier2.wake_handle(tier2_id);
-    let plan_cache = Some(shared_plan_cache(PLAN_CACHE_CAP));
+    let plan_cache = None;
     let mut bypass_rls = auth.is_superuser;
     let login_auth = auth.clone();
     let session_pid = embedded_pid(engine.node_id, tier2_id);

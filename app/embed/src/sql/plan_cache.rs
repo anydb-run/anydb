@@ -6,7 +6,7 @@ use super::{prelude::*, *};
 
 impl EmbedSqlSession {
   pub(super) fn ensure_plan_cache(&mut self, epoch: u64) {
-    if self.plan_cache_epoch != epoch {
+    if self.plan_cache.is_none() || self.plan_cache_epoch != epoch {
       self.plan_cache = Some(shared_plan_cache(PLAN_CACHE_CAP));
       self.plan_cache_epoch = epoch;
     }
@@ -46,10 +46,14 @@ impl EmbedSqlSession {
   pub(super) fn lookup_plan_cache(&mut self, epoch: u64, sql: &str) -> Option<Rc<CachedPlanEntry>> {
     self.ensure_plan_cache(epoch);
     let key = self.plan_key(epoch, sql);
+    self.lookup_plan_cache_key(&key)
+  }
+
+  fn lookup_plan_cache_key(&self, key: &PlanKey) -> Option<Rc<CachedPlanEntry>> {
     self
       .plan_cache
       .as_ref()
-      .and_then(|cache| cache.borrow_mut().get(&key))
+      .and_then(|cache| cache.borrow_mut().get(key))
   }
 
   pub(super) fn build_cached_entry(
@@ -103,7 +107,9 @@ impl EmbedSqlSession {
     sql: &str,
   ) -> PgResult<Rc<CachedPlanEntry>> {
     let epoch = self.catalog_epoch();
-    if let Some(hit) = self.lookup_plan_cache(epoch, sql) {
+    self.ensure_plan_cache(epoch);
+    let key = self.plan_key(epoch, sql);
+    if let Some(hit) = self.lookup_plan_cache_key(&key) {
       return Ok(hit);
     }
     let search_li = util::effective_search_path(Some(&self.guc));
@@ -135,9 +141,7 @@ impl EmbedSqlSession {
       && try_exec_repl_pub_query(&self.engine, &self.auth, sql).is_none();
     let entry = self.build_cached_entry(sql, plan, can_fast_exec, catalog);
     if let Some(cache) = self.plan_cache.as_ref() {
-      cache
-        .borrow_mut()
-        .insert(self.plan_key(epoch, sql), Rc::clone(&entry));
+      cache.borrow_mut().insert(key, Rc::clone(&entry));
     }
     Ok(entry)
   }

@@ -278,6 +278,12 @@ pub(super) fn make_leaf_fn(
         } else {
           RangeLimitHint::default()
         };
+        if !is_partitioned && range_hint.limit == Some(0) {
+          return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
+            out_ty,
+            Vec::new(),
+          )))));
+        }
 
         // 3. Transactional secondary index lookup; the index side streams from
         // TiKV through the shared coprocessor client when one exists.
@@ -512,10 +518,7 @@ pub(super) fn make_leaf_fn(
             slot: &eval_slot,
             now_micro: Some(stmt_now_micro),
           };
-          if index.pred_raw.is_none()
-            && index.expr_raw.is_none()
-            && index.key_attr_li.iter().all(IndexKeyAttr::is_default)
-            && !index.key_col_li.is_empty()
+          if is_plain_btree(&index)
             && let Some(idx_hint) = build_index_lookup_hint(&hint_ctx, &index)
           {
             lookup = lookup.with_range(idx_hint.start, idx_hint.stop);

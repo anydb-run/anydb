@@ -6,7 +6,7 @@
 
 Stateless sharded GIN full-text search for every AnyDB protocol.
 
-PostgreSQL, MariaDB, Oracle and Valkey `FT.*` share the same inverted index. The crate is protocol-agnostic and keeps no SQL, row-security or `LISTEN`/`NOTIFY` code: those live in `anydb_pg_binder::rls` and `anydb_pg_server::notify`.
+PostgreSQL, MariaDB, Oracle and Valkey `FT.*` share the same inverted index. The crate is protocol-agnostic and keeps no SQL, row-security or `LISTEN`/`NOTIFY` code: those live in `anydb_plan::rls` and `anydb_pg_server::notify`.
 
 `TsVector` keeps sorted lexemes with positions and weights; `TsQuery` supports `&`, `|`, `!` and positional `<->` phrases. The tokenizer folds ASCII case only and never stems.
 
@@ -57,7 +57,7 @@ Queries intersect, union and subtract whole 32-bit shards. `<->` phrases and wei
 
 ## Related crates
 
-- Row-level security: `anydb_pg_binder::rls` implements default-deny, role inheritance, SELECT policies for column-reading DML, per-branch `WITH CHECK` attribution and the three-stage security barrier.
+- Row-level security: `anydb_plan::rls` implements default-deny, role inheritance, SELECT policies for column-reading DML, per-branch `WITH CHECK` attribution and the three-stage security barrier.
 - Cluster notifications: `anydb_pg_server::notify` stages `NOTIFY`, writes `sender_pid` into `SYS_NOTIFY_LOG`, and fans committed rows out from the ordered `anydb_cdc` change stream in `commit_ts` order.
 
 ## Constraints

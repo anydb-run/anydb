@@ -16,7 +16,7 @@ use anydb_base::{
   LockWait, OwnedDatum, RoleScope, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget, now_us,
   strinc,
 };
-use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
+use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   AnalyzeExec, CompiledDag, Compiler, CteStateMap, DagCompileCtx, DataChunk, DataRow,

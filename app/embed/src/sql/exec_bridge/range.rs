@@ -658,6 +658,14 @@ pub(super) fn build_index_lookup_hint(
   ctx: &ScanHintCtx<'_>,
   index: &IndexMeta,
 ) -> Option<SecondaryIndexPick> {
+  build_index_lookup_hint_with(ctx, index, false)
+}
+
+fn build_index_lookup_hint_with(
+  ctx: &ScanHintCtx<'_>,
+  index: &IndexMeta,
+  require_bounded: bool,
+) -> Option<SecondaryIndexPick> {
   let base_prefix = index_prefix(ctx.meta.phys_table_id, index.index_id, ctx.meta.scope_id).ok()?;
   let bound = build_composite_key_bound(
     &base_prefix,
@@ -666,6 +674,10 @@ pub(super) fn build_index_lookup_hint(
     ctx.pred_ctx,
     false,
   );
+  if require_bounded && bound.eq_prefix_len == 0 && !(bound.has_range && bound.range_li.is_empty())
+  {
+    return None;
+  }
   let covered_len =
     (bound.eq_prefix_len + usize::from(bound.has_range)).min(index.key_col_li.len());
   let all_exact = bound.every_bound_exact
@@ -751,10 +763,10 @@ pub(super) fn select_best_secondary_index(
       best = Some((score, pick));
     }
   }
-  if best.is_none() && !ctx.pred_ctx.eq_li.is_empty() {
-    // The local scorer only compares predicate prefixes. When it finds no
-    // candidate, let the shared optimizer pipeline score covering, ordered and
-    // single-range access paths the same way the planner does.
+  if best.is_none()
+    && pk_score == (0, false, false)
+    && (!ctx.pred_ctx.eq_li.is_empty() || !ctx.pred_ctx.range_li.is_empty())
+  {
     let mut pred_li = Vec::with_capacity(ctx.pred_ctx.eq_li.len() + ctx.pred_ctx.range_li.len());
     for (col_id, _) in &ctx.pred_ctx.eq_li {
       pred_li.push(IndexPredicate::eq(*col_id));
@@ -769,8 +781,14 @@ pub(super) fn select_best_secondary_index(
     };
     if let Some(choice) =
       OptimizerPipeline::<NoStatsCatalog, PgDialect>::select_index(ctx.meta, &probe)
+      && (choice.eq_prefix_len > 0 || choice.range_after_prefix)
+      && (
+        choice.eq_prefix_len,
+        choice.range_after_prefix,
+        choice.ordered,
+      ) > pk_score
     {
-      return build_index_lookup_hint(ctx, choice.index);
+      return build_index_lookup_hint_with(ctx, choice.index, true);
     }
   }
   best.map(|(_, pick)| pick)
