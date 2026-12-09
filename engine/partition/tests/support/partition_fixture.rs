@@ -3,7 +3,7 @@
 use anydb_base::{ColId, TierPolicy};
 use anydb_partition::{
   BoundValue, PartBound, PartValue, Partition, PartitionMeta, PartitionScheme, PartitionStrategy,
-  Result, ScanRow, SchemeCfg,
+  Result, ScanRow, SchemeCfg, ValueKind,
 };
 
 use crate::support::MemHost;
@@ -53,7 +53,7 @@ pub fn range_scheme(part_li: Vec<Partition>, default: bool) -> Result<PartitionS
   }
   PartitionScheme::new(
     SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range)
-      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+      .with_key_kind_li(vec![ValueKind::Int; 1]),
     part_li,
   )
 }
@@ -66,7 +66,7 @@ pub fn list_scheme(part_li: Vec<Partition>, default: bool) -> Result<PartitionSc
   }
   PartitionScheme::new(
     SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::List)
-      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+      .with_key_kind_li(vec![ValueKind::Int; 1]),
     part_li,
   )
 }
@@ -81,7 +81,7 @@ pub fn hash_scheme(part_li: Vec<Partition>, modulus: u32) -> Result<PartitionSch
       vec![ColId::new(1)],
       PartitionStrategy::Hash { modulus },
     )
-    .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+    .with_key_kind_li(vec![ValueKind::Int; 1]),
     part_li,
   )
 }

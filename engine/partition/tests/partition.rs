@@ -1,6 +1,7 @@
 //! Range/list/hash routing, pruning, fan-out bounds and detach lifecycle.
 
 use anydb_base::KeyRange;
+use anydb_partition::ValueKind;
 #[path = "support/partition_fixture.rs"]
 mod fixture;
 mod support;
@@ -175,7 +176,7 @@ fn multi_level_scheme_prunes_to_leaf_paths() -> TestResult {
   };
   let root = PartitionScheme::new(
     SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range)
-      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+      .with_key_kind_li(vec![ValueKind::Int; 1]),
     vec![
       Partition::new(
         PartitionMeta::new("r1", 11, 101),
@@ -260,7 +261,7 @@ fn tier_overrides_and_publication_identity() -> TestResult {
 
   let root = PartitionScheme::new(
     SchemeCfg::new("root", 7, 77, vec![ColId::new(1)], PartitionStrategy::Range)
-      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1])
+      .with_key_kind_li(vec![ValueKind::Int; 1])
       .with_publish_via_partition_root(true),
     vec![range_part("p1", 11, 101, 1, 10)],
   )?;
@@ -570,7 +571,7 @@ fn drop_subtree_destroys_every_leaf_range() -> TestResult {
   };
   let root = PartitionScheme::new(
     SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range)
-      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+      .with_key_kind_li(vec![ValueKind::Int; 1]),
     vec![
       Partition::new(
         PartitionMeta::new("r1", 11, 101),
@@ -634,7 +635,7 @@ fn drop_depth_three_subtree_skips_intermediate_tables() -> TestResult {
       vec![ColId::new(1)],
       PartitionStrategy::Range,
     )
-    .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+    .with_key_kind_li(vec![ValueKind::Int; 1]),
     vec![
       Partition::new(
         PartitionMeta::new("m1", 21, 201),
@@ -648,7 +649,7 @@ fn drop_depth_three_subtree_skips_intermediate_tables() -> TestResult {
   )?;
   let root = PartitionScheme::new(
     SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range)
-      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+      .with_key_kind_li(vec![ValueKind::Int; 1]),
     vec![
       Partition::new(
         PartitionMeta::new("r1", 11, 101),
@@ -685,7 +686,7 @@ fn detaching_a_subtree_drains_every_leaf_table() -> TestResult {
   .expect("sub scheme");
   let root = PartitionScheme::new(
     SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range)
-      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+      .with_key_kind_li(vec![ValueKind::Int; 1]),
     vec![
       Partition::new(
         PartitionMeta::new("r1", 11, 101),

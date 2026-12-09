@@ -1,5 +1,6 @@
 //! Descending page cursors of the bounded and ordered append plans.
 
+use anydb_partition::ValueKind;
 mod support;
 
 use core::{future::Future, ops::ControlFlow};
@@ -34,7 +35,7 @@ fn range_part(name: &str, table_id: u64, phys: i64, lower: i64, upper: i64) -> P
 fn range_scheme(part_li: Vec<Partition>) -> PartResult<PartitionScheme> {
   PartitionScheme::new(
     SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range)
-      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+      .with_key_kind_li(vec![ValueKind::Int; 1]),
     part_li,
   )
 }

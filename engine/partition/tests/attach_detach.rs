@@ -1,5 +1,6 @@
 //! Attach validation and detached-bound reuse in the partition directory.
 
+use anydb_partition::ValueKind;
 mod support;
 
 use core::future::Future;
@@ -53,7 +54,7 @@ fn nested_part(
 ) -> PartResult<Partition> {
   let sub = PartitionScheme::new(
     SchemeCfg::new("sub", 2, 2, vec![ColId::new(1)], PartitionStrategy::List)
-      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+      .with_key_kind_li(vec![ValueKind::Int; 1]),
     vec![Partition::new(
       PartitionMeta::new(leaf_name, leaf_table_id, leaf_phys),
       PartBound::List {
@@ -80,7 +81,7 @@ fn range_scheme(part_li: Vec<Partition>, with_default: bool) -> PartResult<Parti
   }
   PartitionScheme::new(
     SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range)
-      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+      .with_key_kind_li(vec![ValueKind::Int; 1]),
     part_li,
   )
 }
@@ -92,7 +93,7 @@ fn list_scheme(part_li: Vec<Partition>, with_default: bool) -> PartResult<Partit
   }
   PartitionScheme::new(
     SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::List)
-      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+      .with_key_kind_li(vec![ValueKind::Int; 1]),
     part_li,
   )
 }
@@ -203,7 +204,7 @@ fn attach_validation_rejects_invalid_candidates_before_commit() -> TestResult {
 
   let detached_child = PartitionScheme::new(
     SchemeCfg::new("sub", 2, 2, vec![ColId::new(1)], PartitionStrategy::List)
-      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+      .with_key_kind_li(vec![ValueKind::Int; 1]),
     vec![Partition::new(
       PartitionMeta {
         state: PartitionState::Detached,
@@ -229,7 +230,7 @@ fn attach_validation_rejects_invalid_candidates_before_commit() -> TestResult {
 
   let empty_sub = PartitionScheme::new(
     SchemeCfg::new("sub", 2, 2, vec![ColId::new(1)], PartitionStrategy::List)
-      .with_key_kind_li(vec![anydb_partition::ValueKind::Int; 1]),
+      .with_key_kind_li(vec![ValueKind::Int; 1]),
     Vec::new(),
   )?;
   let nested = Partition::new(

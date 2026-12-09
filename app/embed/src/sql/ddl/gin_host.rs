@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use anydb_base::{ColId, DatabaseId, OwnedDatum, TenantId, TimeoutKind};
+use anydb_base::{ColId, DatabaseId, IndexId, OwnedDatum, TenantId, TimeoutKind};
 use anydb_ddl::{Error as DdlError, GinBackfillHost, GinPage, Result as DdlResult};
 use anydb_fts::{GinConfig, GinDocAlloc, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore};
 use anydb_fts_core::{TsConfig, TsVector, parse_or_tokenize_vector};
@@ -41,12 +41,8 @@ pub(super) struct EmbedGinHost<'a, A: GinDocAlloc> {
 impl<'a, A: GinDocAlloc> EmbedGinHost<'a, A> {
   /// Builds a host over one index definition and the statement transaction.
   pub(super) fn new(txn: Rc<Mutex<SqlTxn>>, cfg: EmbedGinCfg, alloc: &'a A) -> DdlResult<Self> {
-    let gin_cfg = GinConfig::new(
-      cfg.phys_table_id,
-      anydb_base::IndexId::new(cfg.index_id),
-      None,
-    )
-    .with_tokenizer(cfg.tokenizer);
+    let gin_cfg = GinConfig::new(cfg.phys_table_id, IndexId::new(cfg.index_id), None)
+      .with_tokenizer(cfg.tokenizer);
     let gin = ShardedGin::new(gin_cfg)?;
     Ok(Self {
       txn,
