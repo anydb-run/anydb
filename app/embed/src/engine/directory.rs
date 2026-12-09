@@ -525,6 +525,25 @@ impl TenantCatalog {
     self.sequence_map.insert(key, entry);
   }
 
+  /// Refreshes a preserved sequence spec signature after a local `setval` while
+  /// `db_id` is cold, without re-populating `sequence_map`.
+  pub(crate) fn update_persisted_seq_sig(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    entry: &SequenceEntry,
+  ) {
+    let key = (
+      tenant_id,
+      db_id,
+      entry.meta.schema_id,
+      entry.meta.name.clone(),
+    );
+    if let Some(sig) = self.persisted_seq_map.get_mut(&key) {
+      *sig = SequenceSpecSig::from_entry(entry);
+    }
+  }
+
   /// Looks up a sequence state by schema and name.
   pub fn sequence_in(
     &self,

@@ -77,7 +77,7 @@ pub struct CoreBoot {
 }
 
 /// Ring depth of the cross-core invalidation rings.
-pub(crate) const MESH_RING_CAP: usize = 256;
+pub(crate) const MESH_RING_CAP: usize = 2048;
 /// Ring depth of the worker-to-Infra control queue.
 pub(crate) const CONTROL_RING_CAP: usize = 256;
 /// Depth of the worker usage flush queue.
@@ -562,7 +562,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
   let mut last_prune_ms = last_usage_flush_ms;
   let mut last_gc_ms = 0_u64;
   let mut last_node_lease_ms = 0_u64;
-  let mut invalidation_li: Vec<InvalidationKey> = Vec::new();
+  let mut coalesced_li: Vec<(InvalidationKey, Tso)> = Vec::new();
   // A dropped source only wakes the loop once; after that the plain sleep keeps
   // the core from busy-spinning on a permanently closed receiver.
   let mut source_open = true;
@@ -582,13 +582,10 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     };
     match polled {
       Ok(Some(batch)) => {
-        for change in &batch.change_li {
-          invalidation_li.clear();
-          cdc::push_change_invalidation_li(change, &mut invalidation_li);
-          for &key in &invalidation_li {
-            engine.apply_cdc_invalidation(key, change.value.as_deref(), change.commit_ts);
-            let _ = watch.publish_invalidation(key, change.commit_ts);
-          }
+        cdc::coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
+        for &(key, commit_ts) in &coalesced_li {
+          engine.apply_cdc_invalidation(key, None, commit_ts);
+          let _ = watch.publish_invalidation(key, commit_ts);
         }
         cdc_checkpoint = cdc_checkpoint.max(batch.resolved_ts.get());
       }

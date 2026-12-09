@@ -7,11 +7,13 @@
 
 use std::{rc::Rc, str::from_utf8};
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgTenantAuth};
-use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation};
+use anydb_base::{DatabaseId, EngineKind, SchemaId, TenantId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::MetaKind;
+use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
+use anydb_sysview::SetvalRequest;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -529,6 +531,137 @@ fn add_column_if_not_exists_re_adds_dropped_column() -> TestResult {
         .await?
         .as_deref(),
       Some("v2")
+    );
+    Ok::<(), String>(())
+  })
+}
+
+#[test]
+fn sequence_refill_survives_concurrent_dir_eviction() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build("rev07f3e3_seq_evict").await?;
+    exec_all(
+      &mut f.admin,
+      r#"
+      CREATE SEQUENCE s1;
+      CREATE TABLE t1 (id SERIAL PRIMARY KEY, v TEXT);
+      "#,
+    )
+    .await?;
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT nextval('s1')")
+        .await?
+        .as_deref(),
+      Some("1")
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "INSERT INTO t1 (v) VALUES ('a') RETURNING id")
+        .await?
+        .as_deref(),
+      Some("1")
+    );
+
+    let schema_id = SchemaId::new(1);
+    f.engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::Schema {
+        tenant_id: f.tenant_id,
+        db_id: f.db_id,
+        schema_id,
+      },
+      Tso::ZERO,
+    ));
+    assert!(
+      f.engine
+        .dir
+        .borrow()
+        .sequence_in(f.tenant_id, f.db_id, schema_id, "s1")
+        .is_none(),
+      "schema invalidation must clear resident sequence cache"
+    );
+
+    // Simulate the exact race where catalog_snapshot() reloads or holds an old
+    // sequence descriptor and an async refill/setval fires while `dir` is evicted.
+    f.engine
+      .reset_sequence(
+        &SetvalRequest {
+          tenant_id: f.tenant_id,
+          db_id: f.db_id,
+          schema_id,
+          name: String::from("s1"),
+          value: 42,
+          is_called: false,
+        },
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    assert!(
+      f.engine
+        .dir
+        .borrow()
+        .sequence_in(f.tenant_id, f.db_id, schema_id, "s1")
+        .is_none(),
+      "setval fallback on an evicted db must not leave a partially loaded dir"
+    );
+    assert!(
+      matches!(
+        f.engine
+          .sequence
+          .borrow_mut()
+          .nextval(f.tenant_id, f.db_id, schema_id, "s1"),
+        Err(anydb_sysview::Error::SequenceRefill)
+      ),
+      "unbuffered nextval must stage a refill request"
+    );
+    f.engine
+      .refill_sequence_pending(TimeoutBudget::empty())
+      .await
+      .map_err(|err| err.to_string())?;
+    assert_eq!(
+      f.engine
+        .sequence
+        .borrow_mut()
+        .nextval(f.tenant_id, f.db_id, schema_id, "s1")
+        .map_err(|err| err.to_string())?,
+      42
+    );
+
+    // Same evicted-directory fallback for an owned SERIAL sequence (`t1_id_seq`).
+    f.engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::Schema {
+        tenant_id: f.tenant_id,
+        db_id: f.db_id,
+        schema_id,
+      },
+      Tso::ZERO,
+    ));
+    f.engine
+      .reset_sequence(
+        &SetvalRequest {
+          tenant_id: f.tenant_id,
+          db_id: f.db_id,
+          schema_id,
+          name: String::from("t1_id_seq"),
+          value: 10,
+          is_called: false,
+        },
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT nextval('s1')")
+        .await?
+        .as_deref(),
+      Some("43")
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "INSERT INTO t1 (v) VALUES ('b') RETURNING id")
+        .await?
+        .as_deref(),
+      Some("10")
     );
     Ok::<(), String>(())
   })

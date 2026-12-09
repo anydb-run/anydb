@@ -17,7 +17,7 @@ use hipstr::LocalHipStr;
 use self::codec::{
   DecodedExtPayload, DecodedPolicy, DecodedTableExt, DecodedTrigger, decode_enum_meta,
   decode_ext_payload, decode_policy, decode_publication_entry, decode_schema_meta,
-  decode_seq_entry, decode_subscription_entry, decode_table_ext, decode_trigger, decode_view_entry,
+  decode_seq_entry, decode_subscription_entry, decode_trigger, decode_view_entry,
   encode_c_func_payload, encode_enum_payload, encode_extension_payload, encode_publication_payload,
   encode_routine_payload, encode_schema_payload, encode_seq_payload, encode_subscription_payload,
   encode_view_payload,
@@ -27,7 +27,7 @@ pub(crate) use self::{
     delete_table_acl_li, load_tenant_role_default_li, persist_db_acl_strict, persist_default_acl,
     persist_role_default_role, persist_table_acl,
   },
-  codec::{encode_policy_payload, encode_table_ext, encode_trigger_payload},
+  codec::{decode_table_ext, encode_policy_payload, encode_table_ext, encode_trigger_payload},
   txn::{delete_table_with_gc, put_table_with_gc},
 };
 use crate::{

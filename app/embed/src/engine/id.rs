@@ -149,16 +149,12 @@ impl EngineCtx {
   }
 
   /// Reserves every sequence value requested by a failed synchronous `nextval`.
-  pub(crate) async fn refill_sequence_pending(&self, budget: TimeoutBudget) -> Result<()> {
+  pub async fn refill_sequence_pending(&self, budget: TimeoutBudget) -> Result<()> {
     self.sequence_runtime().refill_pending(budget).await
   }
 
   /// Persists and rebases a sequence watermark to `(value, is_called)`.
-  pub(crate) async fn reset_sequence(
-    &self,
-    req: &SetvalRequest,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
+  pub async fn reset_sequence(&self, req: &SetvalRequest, budget: TimeoutBudget) -> Result<()> {
     self.sequence_runtime().apply_setval(req, budget).await
   }
 

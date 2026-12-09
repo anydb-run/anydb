@@ -496,3 +496,73 @@ fn tenant_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn template_clone_cdc_burst_keeps_sibling_db_autoid_window() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let engine = instance.engine_handle();
+    let (tenant, site0_db, role) = engine
+      .seed("site_cdc", "site0", "admin", TimeoutCeiling::default())
+      .await?;
+    let tpl_db = engine
+      .create_database(tenant.tenant_id, "site_tpl", role.role_id)
+      .await
+      .map_err(|err| err.to_string())?;
+
+    let mut site0_sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(tenant.clone(), site0_db.clone(), role.clone()).identity,
+    );
+    exec(&mut site0_sess, "CREATE SEQUENCE site_id_seq").await?;
+
+    // Populate the template database with >300 metadata rows (tables + routines)
+    // so cloning it emits a CDC burst that exceeds the legacy 256-slot cap if
+    // not coalesced per batch.
+    let mut tpl_sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(tenant.clone(), tpl_db.clone(), role.clone()).identity,
+    );
+    exec(&mut tpl_sess, "CREATE TABLE t_seed (id int8 PRIMARY KEY)").await?;
+    for idx in 0..320_usize {
+      exec(
+        &mut tpl_sess,
+        &format!(
+          "CREATE FUNCTION fn_{idx}() RETURNS int8 LANGUAGE sql AS $$ SELECT {idx}::int8 $$"
+        ),
+      )
+      .await?;
+    }
+    // Drain setup DDL before warming `site0`'s `AutoIdCache` window, then verify
+    // cloning the heavy template preserves `site0`'s cached `[1..=8]` range.
+    let _ = drain_after_commit(&mut instance).await?;
+
+    assert_eq!(
+      scalar(&exec(&mut site0_sess, "SELECT nextval('site_id_seq')").await?),
+      "1"
+    );
+    assert_eq!(
+      scalar(&exec(&mut site0_sess, "SELECT nextval('site_id_seq')").await?),
+      "2"
+    );
+    let mut dst_sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(tenant, site0_db, role).identity,
+    );
+    exec(&mut dst_sess, "CREATE DATABASE site_dst TEMPLATE site_tpl").await?;
+    let event_li = drain_after_commit(&mut instance).await?;
+    assert!(
+      !event_li.iter().any(|(_, event)| matches!(
+        event.payload,
+        anydb_cdc::WatchPayload::Invalidation(InvalidationKey::All)
+      )),
+      "coalesced template clone CDC burst must never overflow into InvalidationKey::All"
+    );
+
+    let third = scalar(&exec(&mut site0_sess, "SELECT nextval('site_id_seq')").await?);
+    assert_eq!(third, "3");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

@@ -24,6 +24,7 @@ use hio::{
   select, spawn_local,
 };
 use hio_sync::AbortSource;
+use ihash::HashMap;
 
 use super::AnyDbInstance;
 use crate::{
@@ -236,6 +237,72 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
   if let Some(msg) = MetaStream::invalidation_of(key, value) {
     out_li.push(catalog_key(msg));
   }
+}
+
+/// Deduplication identity for collapsing raw CDC metadata bursts within one batch.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CoalesceSlot {
+  Exact(InvalidationKey),
+  Table(TenantId, DatabaseId, SchemaId, TableId),
+}
+
+/// Coalesces one CDC batch into unique invalidations while preserving emit order.
+///
+/// A bulk DDL transaction (such as `CREATE DATABASE ... TEMPLATE ...`) emits
+/// hundreds of rows targeting the same database, schema, or table. Collapsing
+/// duplicates per batch keeps the worker invalidation mesh rings well below
+/// capacity so unrelated databases never suffer an overflow `All` wipe.
+pub(crate) fn coalesce_batch_invalidation_li(
+  change_li: &[CdcChange],
+  out_li: &mut Vec<(InvalidationKey, Tso)>,
+) {
+  out_li.clear();
+  if change_li.is_empty() {
+    return;
+  }
+  let mut slot_map: HashMap<CoalesceSlot, usize> = HashMap::default();
+  let mut scratch: Vec<InvalidationKey> = Vec::new();
+  // Walk backwards so each coalesced invalidation stays at its last commit
+  // timestamp, keeping `out_li` monotonically ordered by `commit_ts`.
+  for change in change_li.iter().rev() {
+    scratch.clear();
+    push_change_invalidation_li(change, &mut scratch);
+    for &key in scratch.iter().rev() {
+      match key {
+        InvalidationKey::Table {
+          tenant_id,
+          db_id,
+          schema_id,
+          table_id,
+          new_epoch,
+        } => {
+          let slot = CoalesceSlot::Table(tenant_id, db_id, schema_id, table_id);
+          if let Some(&idx) = slot_map.get(&slot) {
+            if let InvalidationKey::Table {
+              new_epoch: prev_epoch,
+              ..
+            } = &mut out_li[idx].0
+            {
+              *prev_epoch = (*prev_epoch).max(new_epoch);
+            }
+          } else {
+            let idx = out_li.len();
+            out_li.push((key, change.commit_ts));
+            slot_map.insert(slot, idx);
+          }
+        }
+        _ => {
+          let slot = CoalesceSlot::Exact(key);
+          slot_map.entry(slot).or_insert_with(|| {
+            let idx = out_li.len();
+            out_li.push((key, change.commit_ts));
+            idx
+          });
+        }
+      }
+    }
+  }
+  out_li.reverse();
 }
 
 /// Maps one tenant invalidation onto its compact wire form.

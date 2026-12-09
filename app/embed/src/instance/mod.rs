@@ -500,22 +500,17 @@ impl AnyDbInstance {
       return Ok(0);
     }
     let mut sent = 0_usize;
-    let mut invalidation_li: Vec<InvalidationKey> = Vec::new();
+    let mut coalesced_li: Vec<(InvalidationKey, Tso)> = Vec::new();
     let polled = match self.cdc.as_mut() {
       Some(feed) => feed.next().await,
       None => Ok(None),
     };
     match polled {
       Ok(Some(batch)) => {
-        for change in &batch.change_li {
-          invalidation_li.clear();
-          cdc::push_change_invalidation_li(change, &mut invalidation_li);
-          for &key in &invalidation_li {
-            self
-              .engine
-              .apply_cdc_invalidation(key, change.value.as_deref(), change.commit_ts);
-            sent = sent.saturating_add(self.publish_key(key, change.commit_ts));
-          }
+        cdc::coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
+        for &(key, commit_ts) in &coalesced_li {
+          self.engine.apply_cdc_invalidation(key, None, commit_ts);
+          sent = sent.saturating_add(self.publish_key(key, commit_ts));
         }
         self.cdc_checkpoint = self.cdc_checkpoint.max(batch.resolved_ts.get());
       }
