@@ -415,7 +415,7 @@ impl<B: KvClient> DdlExecutor<B> {
     if current
       .column_li
       .iter()
-      .any(|existing| existing.name == column.name)
+      .any(|existing| !existing.dropped && existing.name == column.name)
     {
       return Err(Error::InvalidTable("column name already exists"));
     }

@@ -507,3 +507,29 @@ fn local_sync_cancel_skips_kv_write() -> TestResult {
     Ok::<(), String>(())
   })
 }
+
+#[test]
+fn add_column_if_not_exists_re_adds_dropped_column() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build("rev07f3e3_col").await?;
+    exec_all(
+      &mut f.admin,
+      r#"
+      CREATE TABLE uid_t (id int8 PRIMARY KEY, name text);
+      ALTER TABLE uid_t ADD COLUMN IF NOT EXISTS bio text NOT NULL DEFAULT '';
+      ALTER TABLE uid_t DROP COLUMN IF EXISTS bio;
+      ALTER TABLE uid_t ADD COLUMN IF NOT EXISTS bio text NOT NULL DEFAULT '';
+      INSERT INTO uid_t (id, name, bio) VALUES (1, 'g', 'v2');
+      "#,
+    )
+    .await?;
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT bio FROM uid_t WHERE id = 1")
+        .await?
+        .as_deref(),
+      Some("v2")
+    );
+    Ok::<(), String>(())
+  })
+}

@@ -95,14 +95,34 @@ impl EngineCtx {
   }
 
   /// Forces one database to reload from storage after a stale-schema retry.
+  ///
+  /// Loads the fresh catalog snapshot before evicting per-core caches so
+  /// concurrent requests on this worker core never observe an empty intermediate
+  /// directory across the storage `await`.
   pub async fn reload_db(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    self.evict_db_scope(tenant_id, db_id);
-    self.ensure_db_loaded(tenant_id, db_id, budget).await
+    let Some(loaded) =
+      catalog_store::load_database(&self.catalog, tenant_id, db_id, budget).await?
+    else {
+      self.evict_db_scope(tenant_id, db_id);
+      return Ok(false);
+    };
+    let old_table_id_li = self.dir.borrow().table_id_li(tenant_id, db_id);
+    {
+      let mut store = self.table_store.borrow_mut();
+      for table_id in &old_table_id_li {
+        store.remove(table_id);
+      }
+    }
+    self.sequence.borrow_mut().clear_db(tenant_id, db_id);
+    self.auto_id.0.invalidate_db(tenant_id.get(), db_id.get());
+    let _ = self.sys_id.invalidate_db(tenant_id.get(), db_id.get());
+    self.apply_loaded_db(tenant_id, db_id, loaded);
+    Ok(true)
   }
 
   /// Populates the tenant database name index used by `pg_database`.

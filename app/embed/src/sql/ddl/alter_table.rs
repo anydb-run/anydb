@@ -216,13 +216,13 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
         let col_name = node_list_name(arena, action.name)
           .ok()
           .unwrap_or_else(|| parse_added_col_name(&lower));
-        // `ADD COLUMN IF NOT EXISTS` is a no-op when the column already exists.
+        // `ADD COLUMN IF NOT EXISTS` is a no-op when a live column already exists.
         if lower.contains("if not exists")
           && embed
             .meta
             .column_li
             .iter()
-            .any(|col| col.name.as_str().eq_ignore_ascii_case(&col_name))
+            .any(|col| !col.dropped && col.name.as_str().eq_ignore_ascii_case(&col_name))
         {
           continue;
         }
