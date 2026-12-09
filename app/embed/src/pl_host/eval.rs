@@ -1,649 +1,551 @@
-//! Expression and node evaluation for embedded SQL.
+//! Row-expression evaluation and typed host operations.
 
-use super::{
-  insert::{ReturningRowSpec, active_row, coerce_col_datum},
-  *,
+use std::rc::Rc;
+
+use anydb_base::{OwnedDatum, SqlArray, SqlType, TimeoutBudget};
+use anydb_catalog::{ColumnMeta, TableMeta};
+use anydb_engine_spi::SessionIdentity;
+use anydb_exec::{EvalEnv, SlotValue, dialect_policy, eval_expr_env};
+use anydb_pg_binder::bind_sql;
+use anydb_plan::{BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext};
+use anydb_plpgsql::{Error as PlError, Result as PlResult};
+use anydb_sql_dialect::PgDialect;
+use anydb_sql_vm::HostOp;
+use anydb_trigger::RowImage;
+use hipstr::LocalHipStr;
+use ihash::HashMap;
+
+use super::{EmbedRoutineHost, SqlUdfEval, SqlUdfReq};
+use crate::{
+  engine::{EmbedCatalog, EngineCtx},
+  sql::{
+    exec_bridge::{PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part},
+    util::effective_search_path,
+  },
 };
-use crate::sql::dml::append_sys_col;
 
-impl PlSessionHost {
-  pub(crate) fn eval_node(
-    &mut self,
+/// Bound row expression plan paired with its row values and parameter slots.
+type BoundRowExpr = (PlanIr, Vec<OwnedDatum>, SlotValue);
+
+/// Evaluation inputs shared by every row expression of one host.
+pub(crate) struct RowEvalHost {
+  pub(crate) engine: Rc<EngineCtx>,
+  pub(crate) auth: SessionIdentity,
+  pub(crate) catalog: Rc<EmbedCatalog>,
+  pub(crate) guc: HashMap<String, String>,
+  pub(crate) listening_channel_li: Vec<String>,
+  pub(crate) backend_pid: i32,
+  pub(crate) budget: TimeoutBudget,
+  pub(crate) now_micro: i64,
+}
+
+/// Synchronous row-expression evaluator bound to one session catalog.
+pub(crate) struct EmbedRowEval {
+  catalog: Rc<EmbedCatalog>,
+  bind_ctx: BindContext<PgDialect>,
+  role_ctx: RoleContext,
+  sys_host: Rc<PgHost>,
+  now_micro: i64,
+}
+
+impl EmbedRowEval {
+  /// Builds the evaluator and its system-function host.
+  pub(crate) fn new(req: RowEvalHost) -> Self {
+    let search_li = effective_search_path(Some(&req.guc));
+    let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
+    let tz = req.guc.get("timezone").map_or("UTC", String::as_str);
+    let bind_ctx = BindContext::new(
+      req.auth.tenant_id,
+      req.auth.db_id,
+      req.auth.db_name.as_str(),
+      req.auth.role_name.as_str(),
+    )
+    .with_search_path(&path_ref_li)
+    .with_time_zone(tz);
+    let role_ctx = RoleContext {
+      role_id: req.auth.role_id,
+      is_superuser: req.auth.is_superuser,
+      bypass_rls: false,
+      scope: req.auth.scope,
+    };
+    let udf_eval = SqlUdfEval::new(SqlUdfReq {
+      engine: Rc::clone(&req.engine),
+      auth: &req.auth,
+      catalog: Rc::clone(&req.catalog),
+      guc: &req.guc,
+      listening_channel_li: &req.listening_channel_li,
+      backend_pid: req.backend_pid,
+      budget: req.budget,
+      now_micro: req.now_micro,
+    });
+    let sys_host = build_sys_host_for_part(PartSysHostReq {
+      engine: req.engine.as_ref(),
+      auth: &req.auth,
+      catalog: req.catalog.as_ref(),
+      guc: &req.guc,
+      backend_pid: req.backend_pid,
+      budget: req.budget,
+      listening_channel_li: &req.listening_channel_li,
+      udf_eval: Some(&udf_eval),
+    });
+    Self {
+      catalog: req.catalog,
+      bind_ctx,
+      role_ctx,
+      sys_host,
+      now_micro: req.now_micro,
+    }
+  }
+
+  /// Evaluates one `CHECK`, `DEFAULT`, `GENERATED` or trigger `WHEN` expression.
+  pub(crate) fn eval(
+    &self,
+    meta: &TableMeta,
+    expr_sql: &str,
+    old: Option<&RowImage>,
+    new: Option<&RowImage>,
+  ) -> PlResult<OwnedDatum> {
+    let (plan, row, slot) = self.bind_row_expr(meta, expr_sql, old, new)?;
+    let plan_ref = PlanIr::as_ref(&plan);
+    let env = EvalEnv {
+      host: Some(self.sys_host.as_ref()),
+      policy: dialect_policy::<PgDialect>(),
+      now_micro: Some(self.now_micro),
+      effect: self.sys_host.effect(),
+    };
+    let val_li = self.eval_row_plan(&plan_ref, plan.root(), &row, &slot, env)?;
+    Ok(val_li.into_iter().next().unwrap_or(OwnedDatum::Null))
+  }
+
+  fn eval_row_plan(
+    &self,
     plan: &PlanRef<'_>,
     id: PlanId,
+    row: &[OwnedDatum],
     slot: &SlotValue,
-  ) -> PlResult<(String, Vec<DataRow>)> {
-    if let Some(cached) = self
-      .cte_stack
-      .last()
-      .and_then(|frame| frame.get(&id))
-      .cloned()
-    {
-      return Ok((format!("SELECT {}", cached.len()), cached));
-    }
+    env: EvalEnv<'_, PgHostProvider>,
+  ) -> PlResult<Vec<OwnedDatum>> {
     let Some(node) = plan.node(id) else {
-      return Err(PlError::raise("XX000", "missing plan node"));
+      return Err(PlError::raise("XX000", "row expression plan is empty"));
     };
     match node {
-      PlanNode::SingleRow => Ok((String::from("SELECT 1"), vec![Vec::new()])),
-      PlanNode::CteRef(inner) => {
-        let correlated = anydb_exec::plan_uses_outer(plan, *inner);
-        if !correlated
-          && let Some(cached) = self
-            .cte_stack
-            .last()
-            .and_then(|frame| frame.get(inner))
-            .cloned()
-        {
-          return Ok((format!("SELECT {}", cached.len()), cached));
-        }
-        let (tag, row_li) = self.eval_node(plan, *inner, slot)?;
-        if !correlated && let Some(frame) = self.cte_stack.last_mut() {
-          frame.insert(*inner, row_li.clone());
-        }
-        Ok((tag, row_li))
-      }
+      PlanNode::SingleRow => Ok(row.to_vec()),
       PlanNode::Values(values) => {
-        let start = values.item_li.start as usize;
-        let end = values.item_li.end as usize;
-        let expr_li = plan
-          .expr_ref_li
-          .get(start..end)
-          .ok_or_else(|| PlError::raise("XX000", "VALUES range invalid"))?;
-        let width = values.col_len.max(1) as usize;
-        let mut out = Vec::new();
-        for chunk in expr_li.chunks(width) {
-          let mut row = Vec::with_capacity(chunk.len());
-          for &expr_id in chunk {
-            row.push(self.eval_expr_in_host(plan, expr_id, &[], slot)?);
-          }
-          out.push(row);
+        let range = values.item_li.start as usize..values.item_li.end as usize;
+        let expr_li = plan.expr_ref_li.get(range).unwrap_or_default();
+        let mut out = Vec::with_capacity(expr_li.len());
+        for &expr in expr_li {
+          out.push(
+            eval_expr_env(plan, expr, &[], slot, env)
+              .map_err(|err| PlError::raise("XX000", err.to_string()))?,
+          );
         }
-        Ok((format!("SELECT {}", out.len()), out))
+        Ok(out)
       }
-      PlanNode::SysViewScan(scan) => {
-        let Some(sys_host) = self.sys_host.clone() else {
-          return Ok((String::from("SELECT 0"), Vec::new()));
-        };
-        let scan_id = sys_host
-          .open_scan(scan.view_id, None)
-          .map_err(pl_host_error)?;
-        let mut all_row_li = Vec::new();
-        loop {
-          let batch = match sys_host.next_batch(scan_id, 1024) {
-            Ok(batch) => batch,
-            Err(err) => {
-              sys_host.close_scan(scan_id);
-              return Err(pl_host_error(err));
-            }
-          };
-          if batch.is_empty() {
-            break;
-          }
-          all_row_li.extend(batch);
-        }
-        sys_host.close_scan(scan_id);
-        let mut out = Vec::with_capacity(all_row_li.len());
-        for row in all_row_li {
-          if let Some(pred) = scan.filter
-            && !self.predicate_holds_in_host(plan, pred, &row, slot)?
-          {
-            continue;
-          }
-          out.push(row);
-        }
-        Ok((format!("SELECT {}", out.len()), out))
-      }
-      PlanNode::TableFunc(func) => self.eval_table_func(plan, func, slot),
-      PlanNode::Scan(scan) => {
-        let name = self.table_name_for(scan.table_id)?;
-        let (table_oid, col_idx_li, raw_row_li) = {
-          let Some(table) = self.table_map.get(&name) else {
-            return Ok((String::from("SELECT 0"), Vec::new()));
-          };
-          let col_ref_slice = plan
-            .col_ref_li
-            .get(scan.col_li.start as usize..scan.col_li.end as usize)
-            .ok_or_else(|| PlError::raise("XX000", "scan column range invalid"))?;
-          let mut col_idx_li = Vec::with_capacity(col_ref_slice.len());
-          for &col_id in col_ref_slice {
-            let idx = table
-              .meta
-              .column_li
-              .iter()
-              .position(|c| !c.dropped && c.col_id == col_id)
-              .unwrap_or(usize::MAX);
-            col_idx_li.push(idx);
-          }
-          (table.meta.pg_oid, col_idx_li, table.row_li.clone())
-        };
-        let mut out = Vec::new();
-        for raw in &raw_row_li {
-          let mut projected = Vec::with_capacity(col_idx_li.len() + scan.sys_col_li.len());
-          for &idx in &col_idx_li {
-            projected.push(raw.get(idx).cloned().unwrap_or(OwnedDatum::Null));
-          }
-          append_sys_col(&mut projected, &scan.sys_col_li, table_oid, 1, 0);
-          if let Some(pred) = scan.filter
-            && !self.predicate_holds_in_host(plan, pred, &projected, slot)?
-          {
-            continue;
-          }
-          out.push(projected);
-        }
-        Ok((format!("SELECT {}", out.len()), out))
-      }
-      PlanNode::Filter { input, pred } => {
-        let (_, row_li) = self.eval_node(plan, *input, slot)?;
-        let mut out = Vec::with_capacity(row_li.len());
-        for row in row_li {
-          if self.predicate_holds_in_host(plan, *pred, &row, slot)? {
-            out.push(row);
-          }
-        }
-        Ok((format!("SELECT {}", out.len()), out))
+      PlanNode::Join(join) => {
+        let mut combined = self.eval_row_plan(plan, join.left, row, slot, env)?;
+        combined.extend(self.eval_row_plan(plan, join.right, row, slot, env)?);
+        Ok(combined)
       }
       PlanNode::Project { input, item_li } => {
-        let (_, row_li) = self.eval_node(plan, *input, slot)?;
-        let agg_lane = match plan.node(*input) {
-          Some(PlanNode::Aggregate(agg)) => Some(
-            plan
-              .agg_ref_li
-              .get(agg.agg_li.start as usize..agg.agg_li.end as usize)
-              .map(<[_]>::to_vec)
-              .unwrap_or_default(),
-          ),
-          _ => None,
-        };
+        let input_row = self.eval_row_plan(plan, *input, row, slot, env)?;
         let slice = plan
           .project_item_li
           .get(item_li.start as usize..item_li.end as usize)
-          .ok_or_else(|| PlError::raise("XX000", "projection range invalid"))?;
-        let mut out = Vec::with_capacity(row_li.len());
-        for row in row_li {
-          let row_slot_opt = agg_lane.as_ref().map(|ref_li| {
-            let agg_base = row.len().saturating_sub(ref_li.len());
-            slot_with_agg(slot, agg_base, ref_li, &row)
-          });
-          let eval_slot = row_slot_opt.as_ref().unwrap_or(slot);
-          let mut projected = Vec::with_capacity(slice.len());
-          for item in slice {
-            projected.push(self.eval_expr_in_host(plan, item.expr, &row, eval_slot)?);
-          }
-          out.push(projected);
+          .ok_or_else(|| PlError::raise("XX000", "row expression projection is empty"))?;
+        let mut out = Vec::with_capacity(slice.len());
+        for item in slice {
+          out.push(
+            eval_expr_env(plan, item.expr, &input_row, slot, env)
+              .map_err(|err| PlError::raise("XX000", err.to_string()))?,
+          );
         }
-        Ok((format!("SELECT {}", out.len()), out))
+        Ok(out)
       }
-      PlanNode::Sort { input, key_li } => {
-        let (_, row_li) = self.eval_node(plan, *input, slot)?;
-        let slice = plan
-          .sort_key_li
-          .get(key_li.start as usize..key_li.end as usize)
-          .ok_or_else(|| PlError::raise("XX000", "sort key range invalid"))?;
-        // Evaluate keys through the host so `ORDER BY` can reference extension
-        // functions and subqueries, then sort the precomputed keys without
-        // borrowing the mutable host inside the comparator.
-        let mut keyed_li: Vec<(Vec<OwnedDatum>, DataRow)> = Vec::with_capacity(row_li.len());
-        for row in row_li {
-          let mut key_li = Vec::with_capacity(slice.len());
-          for spec in slice {
-            key_li.push(self.eval_expr_in_host(plan, spec.expr, &row, slot)?);
-          }
-          keyed_li.push((key_li, row));
-        }
-        keyed_li.sort_by(|(left, _), (right, _)| {
-          for (spec, (lv, rv)) in slice.iter().zip(left.iter().zip(right)) {
-            let ord = cmp_datum(lv, rv);
-            if ord != Ordering::Equal {
-              return if spec.dir == SortDir::Desc {
-                ord.reverse()
-              } else {
-                ord
-              };
-            }
-          }
-          Ordering::Equal
-        });
-        let row_li: Vec<DataRow> = keyed_li.into_iter().map(|(_, row)| row).collect();
-        Ok((format!("SELECT {}", row_li.len()), row_li))
-      }
-      PlanNode::Join(join) => {
-        let (_, left_li) = self.eval_node(plan, join.left, slot)?;
-        let (_, right_li) = self.eval_node(plan, join.right, slot)?;
-        let left_width = left_li
-          .first()
-          .map_or_else(|| plan_node_width(plan, join.left), Vec::len);
-        let right_width = right_li
-          .first()
-          .map_or_else(|| plan_node_width(plan, join.right), Vec::len);
-        let mut right_matched = vec![false; right_li.len()];
-        let mut out = Vec::new();
-        for lrow in &left_li {
-          let mut matched = false;
-          for (ridx, rrow) in right_li.iter().enumerate() {
-            let mut combined = Vec::with_capacity(lrow.len() + rrow.len());
-            combined.extend_from_slice(lrow);
-            combined.extend_from_slice(rrow);
-            let ok = match join.on {
-              Some(on) if join.kind != JoinKind::Cross => {
-                self.predicate_holds_in_host(plan, on, &combined, slot)?
-              }
-              _ => true,
-            };
-            if ok {
-              matched = true;
-              right_matched[ridx] = true;
-              out.push(combined);
-            }
-          }
-          if !matched && matches!(join.kind, JoinKind::Left | JoinKind::Full) {
-            let mut combined = lrow.clone();
-            combined.resize(left_width + right_width, OwnedDatum::Null);
-            out.push(combined);
-          }
-        }
-        if matches!(join.kind, JoinKind::Right | JoinKind::Full) {
-          for (ridx, rrow) in right_li.into_iter().enumerate() {
-            if !right_matched[ridx] {
-              let mut combined = vec![OwnedDatum::Null; left_width];
-              combined.extend(rrow);
-              out.push(combined);
-            }
-          }
-        }
-        Ok((format!("SELECT {}", out.len()), out))
-      }
-      PlanNode::Distinct { input, on_li } => {
-        let (_, row_li) = self.eval_node(plan, *input, slot)?;
-        let key_expr_li = plan
-          .expr_ref_li
-          .get(on_li.start as usize..on_li.end as usize)
-          .map(<[_]>::to_vec)
-          .unwrap_or_default();
-        let mut seen_li: Vec<Vec<OwnedDatum>> = Vec::new();
-        let mut out = Vec::new();
-        for row in row_li {
-          let key = if key_expr_li.is_empty() {
-            row.clone()
-          } else {
-            let mut k = Vec::with_capacity(key_expr_li.len());
-            for &expr_id in &key_expr_li {
-              k.push(self.eval_expr_in_host(plan, expr_id, &row, slot)?);
-            }
-            k
-          };
-          if !seen_li
-            .iter()
-            .any(|prev| prev.len() == key.len() && prev.iter().zip(&key).all(|(a, b)| a == b))
-          {
-            seen_li.push(key);
-            out.push(row);
-          }
-        }
-        Ok((format!("SELECT {}", out.len()), out))
-      }
-      PlanNode::Limit {
-        input,
-        limit,
-        offset,
-      } => {
-        let (_, row_li) = self.eval_node(plan, *input, slot)?;
-        let off = offset
-          .and_then(|e| self.eval_expr_in_host(plan, e, &[], slot).ok())
-          .and_then(|d| match d {
-            OwnedDatum::Int4(v) => Some(v.max(0) as usize),
-            OwnedDatum::Int8(v) => Some(v.max(0) as usize),
-            _ => None,
-          })
-          .unwrap_or(0);
-        let lim = limit
-          .and_then(|e| self.eval_expr_in_host(plan, e, &[], slot).ok())
-          .and_then(|d| match d {
-            OwnedDatum::Int4(v) => Some(v.max(0) as usize),
-            OwnedDatum::Int8(v) => Some(v.max(0) as usize),
-            _ => None,
-          })
-          .unwrap_or(usize::MAX);
-        let out: Vec<DataRow> = row_li.into_iter().skip(off).take(lim).collect();
-        Ok((format!("SELECT {}", out.len()), out))
-      }
-      PlanNode::Aggregate(agg) => {
-        let (_, row_li) = self.eval_node(plan, agg.input, slot)?;
-        let group_expr_li = plan
-          .expr_ref_li
-          .get(agg.group_li.start as usize..agg.group_li.end as usize)
-          .ok_or_else(|| PlError::raise("XX000", "group range invalid"))?;
-        let ref_slice = plan
-          .agg_ref_li
-          .get(agg.agg_li.start as usize..agg.agg_li.end as usize)
-          .ok_or_else(|| PlError::raise("XX000", "aggregate range invalid"))?;
-        let mut out_row_li = Vec::new();
-        if group_expr_li.is_empty() {
-          let out_row = eval_agg_item_li(
-            plan,
-            ref_slice,
-            &row_li,
-            AggEvalCtx {
-              slot,
-              now_micro: self.stmt_now_micro,
-            },
-          )?;
-          if agg_having_ok(
-            plan,
-            agg.having,
-            ref_slice,
-            0,
-            &out_row,
-            AggEvalCtx {
-              slot,
-              now_micro: self.stmt_now_micro,
-            },
-          )? {
-            out_row_li.push(out_row);
-          }
-        } else {
-          struct AggBucket {
-            key_li: DataRow,
-            row_li: Vec<DataRow>,
-          }
-          let mut bucket_li: Vec<AggBucket> = Vec::new();
-          for row in row_li {
-            let mut key_li = Vec::with_capacity(group_expr_li.len());
-            for &gexpr in group_expr_li {
-              key_li.push(self.eval_expr_in_host(plan, gexpr, &row, slot)?);
-            }
-            if let Some(bucket) = bucket_li
-              .iter_mut()
-              .find(|b| group_key_eq(&b.key_li, &key_li))
-            {
-              bucket.row_li.push(row);
-            } else {
-              bucket_li.push(AggBucket {
-                key_li,
-                row_li: vec![row],
-              });
-            }
-          }
-          for bucket in bucket_li {
-            let agg_val_li = eval_agg_item_li(
-              plan,
-              ref_slice,
-              &bucket.row_li,
-              AggEvalCtx {
-                slot,
-                now_micro: self.stmt_now_micro,
-              },
-            )?;
-            let mut out_row = bucket.key_li;
-            let agg_base = out_row.len();
-            out_row.extend(agg_val_li);
-            if agg_having_ok(
-              plan,
-              agg.having,
-              ref_slice,
-              agg_base,
-              &out_row,
-              AggEvalCtx {
-                slot,
-                now_micro: self.stmt_now_micro,
-              },
-            )? {
-              out_row_li.push(out_row);
-            }
-          }
-        }
-        Ok((format!("SELECT {}", out_row_li.len()), out_row_li))
-      }
-      PlanNode::Insert(insert) => self.eval_insert(plan, insert, slot),
-      PlanNode::Update(update) => {
-        let name = self.table_name_for(update.table_id)?;
-        let assign_li = plan
-          .assignment_li
-          .get(update.assignment_li.start as usize..update.assignment_li.end as usize)
-          .ok_or_else(|| PlError::raise("XX000", "assignment range invalid"))?
-          .to_vec();
-        let ret_li = plan
-          .expr_ref_li
-          .get(update.returning_li.start as usize..update.returning_li.end as usize)
-          .map(<[_]>::to_vec)
-          .unwrap_or_default();
-        let extra_row_li = self.eval_extra_row_li(plan, &update.from_plan_li, slot)?;
-        let row_cnt = self.table_map.get(&name).map_or(0, |t| t.row_li.len());
-        let mut updated = 0_usize;
-        let mut out_row_li = Vec::new();
-        for idx in 0..row_cnt {
-          let (old_row, meta_opt) = {
-            let Some(t) = self.table_map.get(&name) else {
-              break;
-            };
-            (t.row_li[idx].clone(), Some(t.meta.clone()))
-          };
-          let Some(meta) = meta_opt else {
-            break;
-          };
-          let active_old = active_row(&meta, &old_row);
-          let mut matched_eval = None;
-          for extra in &extra_row_li {
-            let mut eval_row = active_old.clone();
-            eval_row.extend_from_slice(extra);
-            let ok = match update.filter {
-              Some(filter_id) => self.predicate_holds_in_host(plan, filter_id, &eval_row, slot)?,
-              None => true,
-            };
-            if ok {
-              matched_eval = Some((eval_row, extra));
-              break;
-            }
-          }
-          let Some((eval_row, matched_extra)) = matched_eval else {
-            continue;
-          };
-          let mut next_row = old_row.clone();
-          for assign in &assign_li {
-            if let Some((ord, col_meta)) = meta
-              .column_li
-              .iter()
-              .enumerate()
-              .find(|(_, c)| !c.dropped && c.col_id == assign.col_id)
-            {
-              if col_meta.attgenerated != GeneratedKind::None {
-                return Err(PlError::raise(
-                  "428C9",
-                  format!(
-                    "column \"{}\" can only be updated to DEFAULT",
-                    col_meta.name.as_str()
-                  ),
-                ));
-              }
-              let val = self.eval_expr_in_host(plan, assign.value, &eval_row, slot)?;
-              next_row[ord] = coerce_col_datum(col_meta, val)?;
-            }
-          }
-          self.recompute_generated_row(&meta, &mut next_row)?;
-          // An updated row must satisfy the same NOT NULL and unique
-          // constraints as an inserted one; the old row itself is excluded
-          // from the uniqueness comparison.
-          {
-            let Some(t) = self.table_map.get(&name) else {
-              break;
-            };
-            for (col, value) in t.meta.column_li.iter().zip(next_row.iter()) {
-              if col.not_null && !col.dropped && value.is_null() {
-                return Err(PlError::raise(
-                  "23502",
-                  format!(
-                    "null value in column \"{}\" violates not-null constraint",
-                    col.name
-                  ),
-                ));
-              }
-            }
-            if has_unique_conflict(&t.meta, &t.row_li, &next_row, Some(idx)) {
-              return Err(PlError::raise(
-                "23505",
-                format!("duplicate key value violates unique constraint on \"{name}\""),
-              ));
-            }
-          }
-          if !ret_li.is_empty() {
-            out_row_li.push(self.eval_returning_with(
-              plan,
-              ReturningRowSpec {
-                meta: &meta,
-                ret_li: &ret_li,
-                returning_old_new: update.returning_old_new.as_ref(),
-                old_row: Some(&old_row),
-                new_row: &next_row,
-                sys_col_li: &update.sys_col_li,
-                extra: matched_extra,
-                default_to_old: false,
-              },
-              slot,
-            )?);
-          }
-          if let Some(t) = self.table_map.get_mut(&name) {
-            t.row_li[idx] = next_row;
-          }
-          self.undo_li.push(PlUndo::Update {
-            table: name.clone(),
-            index: idx,
-            old_row,
-          });
-          self.dirty_set.insert(name.clone());
-          updated = updated.saturating_add(1);
-        }
-        Ok((format!("UPDATE {updated}"), out_row_li))
-      }
-      PlanNode::Delete(delete) => {
-        let name = self.table_name_for(delete.table_id)?;
-        let ret_li = plan
-          .expr_ref_li
-          .get(delete.returning_li.start as usize..delete.returning_li.end as usize)
-          .map(<[_]>::to_vec)
-          .unwrap_or_default();
-        let extra_row_li = self.eval_extra_row_li(plan, &delete.using_plan_li, slot)?;
-        let row_cnt = self.table_map.get(&name).map_or(0, |t| t.row_li.len());
-        let mut delete_li: Vec<(usize, DataRow)> = Vec::new();
-        for idx in 0..row_cnt {
-          let Some((row, meta)) = self
-            .table_map
-            .get(&name)
-            .and_then(|t| t.row_li.get(idx).map(|r| (r.clone(), t.meta.clone())))
-          else {
-            continue;
-          };
-          let active_old = active_row(&meta, &row);
-          for extra in &extra_row_li {
-            let mut eval_row = active_old.clone();
-            eval_row.extend_from_slice(extra);
-            let keep = match delete.filter {
-              Some(filter_id) => self.predicate_holds_in_host(plan, filter_id, &eval_row, slot)?,
-              None => true,
-            };
-            if keep {
-              delete_li.push((idx, extra.clone()));
-              break;
-            }
-          }
-        }
-        let mut out_row_li = Vec::new();
-        let mut deleted = 0_usize;
-        for (idx, extra) in delete_li.into_iter().rev() {
-          let Some((meta, old_row)) = self.table_map.get_mut(&name).map(|table| {
-            let meta = table.meta.clone();
-            let old_row = table.row_li.remove(idx);
-            (meta, old_row)
-          }) else {
-            break;
-          };
-          if !ret_li.is_empty() {
-            out_row_li.push(self.eval_returning_with(
-              plan,
-              ReturningRowSpec {
-                meta: &meta,
-                ret_li: &ret_li,
-                returning_old_new: delete.returning_old_new.as_ref(),
-                old_row: Some(&old_row),
-                new_row: &[],
-                sys_col_li: &delete.sys_col_li,
-                extra: &extra,
-                default_to_old: true,
-              },
-              slot,
-            )?);
-          }
-          self.undo_li.push(PlUndo::Delete {
-            table: name.clone(),
-            index: idx,
-            old_row,
-          });
-          self.dirty_set.insert(name.clone());
-          deleted = deleted.saturating_add(1);
-        }
-        out_row_li.reverse();
-        Ok((format!("DELETE {deleted}"), out_row_li))
+      PlanNode::Filter { input, .. } | PlanNode::CteRef(input) => {
+        self.eval_row_plan(plan, *input, row, slot, env)
       }
       _ => Err(PlError::raise(
         "0A000",
-        "unsupported plan operator in synchronous PL/pgSQL host",
+        "row expression reached an unsupported plan shape",
       )),
     }
   }
 
-  fn eval_extra_row_li(
-    &mut self,
-    plan: &PlanRef<'_>,
-    range: &Range<u32>,
-    slot: &SlotValue,
-  ) -> PlResult<Vec<DataRow>> {
-    if range.is_empty() {
-      return Ok(vec![Vec::new()]);
+  /// Binds `expr_sql` against ephemeral `OLD`/`NEW` row relations.
+  fn bind_row_expr(
+    &self,
+    meta: &TableMeta,
+    expr_sql: &str,
+    old: Option<&RowImage>,
+    new: Option<&RowImage>,
+  ) -> PlResult<BoundRowExpr> {
+    let alias_li: Vec<&str> = match (old, new) {
+      (Some(_), Some(_)) => vec!["old", "new"],
+      (Some(_), None) => vec!["old"],
+      (None, Some(_)) => vec!["new"],
+      (None, None) => Vec::new(),
+    };
+    let row = values_row(meta, old, new);
+    let mut text = format!("SELECT ({expr_sql})");
+    if alias_li.is_empty() {
+      return Ok((self.bind(&text)?, row, SlotValue::default()));
     }
-    let pid_li = plan
-      .plan_ref_li
-      .get(range.start as usize..range.end as usize)
-      .ok_or_else(|| PlError::raise("XX000", "DML FROM/USING plan range invalid"))?
-      .to_vec();
-    let mut acc = vec![Vec::new()];
-    for pid in pid_li {
-      let (_, table_row_li) = self.eval_node(plan, pid, slot)?;
-      if table_row_li.is_empty() {
-        return Ok(Vec::new());
+    text.push_str(" FROM ");
+    let mut value_li = Vec::new();
+    for (idx, alias) in alias_li.iter().enumerate() {
+      if idx != 0 {
+        text.push_str(" CROSS JOIN ");
       }
-      let mut next = Vec::with_capacity(acc.len().saturating_mul(table_row_li.len()));
-      for prefix in &acc {
-        for extra in &table_row_li {
-          let mut combined = prefix.clone();
-          combined.extend(extra.iter().cloned());
-          next.push(combined);
+      let img = if *alias == "old" { old } else { new };
+      let Some(img) = img else {
+        return Err(PlError::raise("XX000", "row image is missing"));
+      };
+      text.push_str(&self.row_relation(alias, meta, img, &mut value_li)?);
+    }
+    let slot = SlotValue {
+      param_li: value_li,
+      ..SlotValue::default()
+    };
+    match self.bind(&text) {
+      Ok(plan) => Ok((plan, row, slot)),
+      Err(err) => {
+        // CHECK and generated expressions may qualify columns with the table
+        // name instead of `new`, so retry with that alias before failing.
+        if old.is_some() || meta.name.as_str().eq_ignore_ascii_case("new") {
+          return Err(err);
         }
+        let Some(img) = new else {
+          return Err(err);
+        };
+        let mut retry_val_li = Vec::new();
+        let relation = self.row_relation(meta.name.as_str(), meta, img, &mut retry_val_li)?;
+        let retry = format!("SELECT ({expr_sql}) FROM {relation}");
+        let slot = SlotValue {
+          param_li: retry_val_li,
+          ..SlotValue::default()
+        };
+        Ok((self.bind(&retry)?, row, slot))
       }
-      acc = next;
     }
-    Ok(acc)
+  }
+
+  fn bind(&self, sql: &str) -> PlResult<PlanIr> {
+    bind_sql(
+      self.catalog.as_ref(),
+      self.bind_ctx.clone(),
+      self.role_ctx,
+      sql,
+    )
+    .map_err(|err| PlError::raise(err.sqlstate(), err.to_string()))
+  }
+
+  /// Renders one ephemeral relation exposing `img` under `alias`.
+  fn row_relation(
+    &self,
+    alias: &str,
+    meta: &TableMeta,
+    img: &RowImage,
+    value_li: &mut Vec<OwnedDatum>,
+  ) -> PlResult<String> {
+    let mut item_li = Vec::new();
+    let mut name_li = Vec::new();
+    for (idx, col) in meta.column_li.iter().enumerate() {
+      if col.dropped {
+        continue;
+      }
+      let value = img.val_li.get(idx).cloned().unwrap_or(OwnedDatum::Null);
+      value_li.push(value);
+      let param = value_li.len();
+      item_li.push(format!("${param}::{}", type_spelling(col)));
+      name_li.push(format!("\"{}\"", col.name.replace('"', "\"\"")));
+    }
+    if item_li.is_empty() {
+      item_li.push(String::from("NULL::int4"));
+    }
+    Ok(format!(
+      "(VALUES ({})) AS \"{}\" ({})",
+      item_li.join(", "),
+      alias.replace('"', "\"\""),
+      name_li.join(", ")
+    ))
   }
 }
 
-fn plan_node_width(plan: &PlanRef<'_>, id: PlanId) -> usize {
-  let Some(node) = plan.node(id) else {
-    return 0;
-  };
-  match node {
-    PlanNode::Scan(s) => s.col_li.len() + s.sys_col_li.len(),
-    PlanNode::SysViewScan(s) => RELATION_LI
-      .iter()
-      .find(|r| r.oid == s.view_id)
-      .map_or(0, |r| r.col_li.len()),
-    PlanNode::Values(v) => v.col_len as usize,
-    PlanNode::TableFunc(t) => (t.col_len as usize) + usize::from(t.ordinality),
-    PlanNode::Project { item_li, .. } => item_li.len(),
-    PlanNode::Filter { input, .. }
-    | PlanNode::Sort { input, .. }
-    | PlanNode::Limit { input, .. }
-    | PlanNode::Distinct { input, .. }
-    | PlanNode::CteRef(input) => plan_node_width(plan, *input),
-    PlanNode::Join(j) => plan_node_width(plan, j.left) + plan_node_width(plan, j.right),
-    PlanNode::Aggregate(a) => a.group_li.len() + a.agg_li.len(),
-    _ => 0,
+/// Builds the concatenated active-column values of the bound row images.
+fn values_row(meta: &TableMeta, old: Option<&RowImage>, new: Option<&RowImage>) -> Vec<OwnedDatum> {
+  let mut out = Vec::new();
+  for img in [old, new].into_iter().flatten() {
+    for (idx, col) in meta.column_li.iter().enumerate() {
+      if col.dropped {
+        continue;
+      }
+      out.push(img.val_li.get(idx).cloned().unwrap_or(OwnedDatum::Null));
+    }
   }
+  out
+}
+
+/// SQL type spelling with the column modifier when one exists.
+fn type_spelling(col: &ColumnMeta) -> String {
+  match col.pg_type {
+    SqlType::Bit if col.typmod > 0 => format!("bit({})", col.typmod),
+    SqlType::VarBit if col.typmod > 0 => format!("varbit({})", col.typmod),
+    other => sql_type_keyword(other).to_owned(),
+  }
+}
+
+const fn sql_type_keyword(ty: SqlType) -> &'static str {
+  match ty {
+    SqlType::Bool => "bool",
+    SqlType::Int2 => "int2",
+    SqlType::Int4 => "int4",
+    SqlType::Int8 => "int8",
+    SqlType::Float4 => "float4",
+    SqlType::Float8 => "float8",
+    SqlType::Numeric => "numeric",
+    SqlType::Bit => "bit",
+    SqlType::VarBit => "varbit",
+    SqlType::Date => "date",
+    SqlType::Time => "time",
+    SqlType::Timestamp => "timestamp",
+    SqlType::TimestampTz => "timestamptz",
+    SqlType::Interval => "interval",
+    SqlType::Uuid => "uuid",
+    SqlType::Jsonb => "jsonb",
+    SqlType::Json => "json",
+    SqlType::Bytea => "bytea",
+    _ => "text",
+  }
+}
+
+/// Executes one typed host operation for the live routine host.
+pub(crate) async fn eval_host_op(
+  host: &mut EmbedRoutineHost,
+  op: &HostOp,
+  arg_li: &[OwnedDatum],
+) -> PlResult<OwnedDatum> {
+  match op {
+    HostOp::Sql(sql) => {
+      let wrapped = format!("SELECT ({sql})");
+      let outcome = host.execute_sql(&wrapped, arg_li).await?;
+      Ok(outcome.first_datum())
+    }
+    HostOp::Like {
+      case_insensitive,
+      negated,
+    } => eval_like(*case_insensitive, *negated, arg_li),
+    HostOp::Concat => eval_concat(arg_li),
+    HostOp::Format => eval_format(arg_li),
+    HostOp::CollectionGet => eval_array_get(arg_li),
+    HostOp::CollectionSet => eval_array_set(arg_li),
+    HostOp::CollectionCount => Ok(OwnedDatum::Int4(match arg_li.first() {
+      Some(OwnedDatum::Array(array)) => i32::try_from(array.as_ref().len()).unwrap_or(i32::MAX),
+      Some(OwnedDatum::Null) | None => 0,
+      Some(_) => {
+        return Err(PlError::raise("42804", "cannot count a non-array value"));
+      }
+    })),
+    HostOp::CollectionAppend => eval_array_append(arg_li),
+    HostOp::RecordGet(field) => {
+      if let Some(OwnedDatum::Bool(true)) = arg_li.first() {
+        Ok(arg_li.get(1).cloned().unwrap_or(OwnedDatum::Null))
+      } else {
+        Err(PlError::raise(
+          "42703",
+          format!("record variable is not assigned: {field}"),
+        ))
+      }
+    }
+    _ => Err(PlError::raise(
+      "XX000",
+      format!("unsupported host operation: {op:?}"),
+    )),
+  }
+}
+
+/// Expands the `%` placeholders of one runtime `RAISE` format.
+fn eval_format(arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
+  let template = match arg_li.first() {
+    Some(OwnedDatum::Text(text)) => text.as_str().to_owned(),
+    _ => String::from("raised condition"),
+  };
+  let value_li = arg_li.get(1..).unwrap_or(&[]);
+  let mut out = String::new();
+  let mut rest = template.as_str();
+  let mut index = 0usize;
+  while let Some(position) = rest.find('%') {
+    out.push_str(&rest[..position]);
+    let tail = &rest[position + 1..];
+    if let Some(tail) = tail.strip_prefix('%') {
+      out.push('%');
+      rest = tail;
+    } else if let Some(value) = value_li.get(index) {
+      if value.is_null() {
+        out.push_str("<NULL>");
+      } else {
+        out.push_str(&anydb_plpgsql::format_datum(value));
+      }
+      index += 1;
+      rest = tail;
+    } else {
+      out.push('%');
+      rest = tail;
+    }
+  }
+  out.push_str(rest);
+  Ok(OwnedDatum::Text(LocalHipStr::from(out)))
+}
+
+/// Upper bound on one PL/pgSQL array subscript.
+const ARRAY_ELEM_CAP: usize = 1_048_576;
+
+/// Reads one one-based array element, returning `NULL` outside the bounds.
+fn eval_array_get(arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
+  let array = arg_li.first().cloned().unwrap_or(OwnedDatum::Null);
+  if arg_li.len() == 1 {
+    return match array {
+      OwnedDatum::Null => Ok(OwnedDatum::Int4(0)),
+      OwnedDatum::Array(array) => Ok(OwnedDatum::Int4(
+        i32::try_from(array.as_ref().len()).unwrap_or(i32::MAX),
+      )),
+      _ => Err(PlError::raise(
+        "42804",
+        "cannot iterate over non-array value",
+      )),
+    };
+  }
+  let index = arg_li.get(1).cloned().unwrap_or(OwnedDatum::Null);
+  if array.is_null() || index.is_null() {
+    return Ok(OwnedDatum::Null);
+  }
+  let OwnedDatum::Array(array) = array else {
+    return Err(PlError::raise(
+      "42804",
+      "cannot subscript a non-array value",
+    ));
+  };
+  let Some(position) = scalar_i64(&index) else {
+    return Err(PlError::raise(
+      "42804",
+      "array subscript must be an integer",
+    ));
+  };
+  if position < 1 {
+    return Ok(OwnedDatum::Null);
+  }
+  let Ok(position) = usize::try_from(position - 1) else {
+    return Ok(OwnedDatum::Null);
+  };
+  Ok(
+    array
+      .as_ref()
+      .get_owned(position)
+      .unwrap_or(OwnedDatum::Null),
+  )
+}
+
+/// Rebuilds one array with a single element replaced, extending with `NULL`s.
+fn eval_array_set(arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
+  let array = arg_li.first().cloned().unwrap_or(OwnedDatum::Null);
+  let index = arg_li.get(1).cloned().unwrap_or(OwnedDatum::Null);
+  let value = arg_li.get(2).cloned().unwrap_or(OwnedDatum::Null);
+  let (mut item_li, elem_ty) = array_items(&array, &value)?;
+  let Some(position) = scalar_i64(&index) else {
+    return Err(PlError::raise(
+      "42804",
+      "array subscript must be an integer",
+    ));
+  };
+  if position < 1 {
+    return Err(PlError::raise("2202E", "array subscript out of range"));
+  }
+  let Ok(position) = usize::try_from(position - 1) else {
+    return Err(PlError::raise("2202E", "array subscript out of range"));
+  };
+  if position >= ARRAY_ELEM_CAP {
+    return Err(PlError::raise("2202E", "array subscript out of range"));
+  }
+  if item_li.len() <= position {
+    item_li.resize(position + 1, OwnedDatum::Null);
+  }
+  item_li[position] = value;
+  SqlArray::from_owned_slice(elem_ty, &item_li)
+    .map(OwnedDatum::Array)
+    .map_err(|_| PlError::raise("42804", "cannot build array value"))
+}
+
+/// Appends one value to an array value.
+fn eval_array_append(arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
+  let array = arg_li.first().cloned().unwrap_or(OwnedDatum::Null);
+  let value = arg_li.get(1).cloned().unwrap_or(OwnedDatum::Null);
+  let (mut item_li, elem_ty) = array_items(&array, &value)?;
+  item_li.push(value);
+  SqlArray::from_owned_slice(elem_ty, &item_li)
+    .map(OwnedDatum::Array)
+    .map_err(|_| PlError::raise("42804", "cannot build array value"))
+}
+
+/// Extracts the element list and element type of one array or `NULL` value.
+fn array_items(array: &OwnedDatum, fallback: &OwnedDatum) -> PlResult<(Vec<OwnedDatum>, SqlType)> {
+  match array {
+    OwnedDatum::Null => Ok((Vec::new(), fallback.sql_type().unwrap_or(SqlType::Text))),
+    OwnedDatum::Array(array) => {
+      let reader = array.as_ref();
+      let item_li = (0..reader.len())
+        .map(|idx| reader.get_owned(idx).unwrap_or(OwnedDatum::Null))
+        .collect();
+      Ok((item_li, reader.elem_type()))
+    }
+    _ => Err(PlError::raise(
+      "42804",
+      "cannot subscript a non-array value",
+    )),
+  }
+}
+
+/// Converts one integer datum into an `i64` subscript.
+fn scalar_i64(value: &OwnedDatum) -> Option<i64> {
+  match value {
+    OwnedDatum::Int1(inner) => Some(i64::from(*inner)),
+    OwnedDatum::Int2(inner) => Some(i64::from(*inner)),
+    OwnedDatum::Int4(inner) => Some(i64::from(*inner)),
+    OwnedDatum::Int8(inner) => Some(*inner),
+    OwnedDatum::Uint1(inner) => Some(i64::from(*inner)),
+    OwnedDatum::Uint2(inner) => Some(i64::from(*inner)),
+    OwnedDatum::Uint4(inner) => Some(i64::from(*inner)),
+    OwnedDatum::Uint8(inner) => i64::try_from(*inner).ok(),
+    OwnedDatum::Int128(inner) => i64::try_from(inner.get()).ok(),
+    OwnedDatum::Uint128(inner) => i64::try_from(inner.get()).ok(),
+    _ => None,
+  }
+}
+
+fn eval_concat(arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
+  let left = arg_li.first().cloned().unwrap_or(OwnedDatum::Null);
+  let right = arg_li.get(1).cloned().unwrap_or(OwnedDatum::Null);
+  if left.is_null() || right.is_null() {
+    return Ok(OwnedDatum::Null);
+  }
+  let array = matches!(left, OwnedDatum::Array(_)) || matches!(right, OwnedDatum::Array(_));
+  let text = matches!(left, OwnedDatum::Text(_)) || matches!(right, OwnedDatum::Text(_));
+  if array || !text {
+    return Err(PlError::raise("42804", "cannot concatenate these types"));
+  }
+  let mut out = anydb_plpgsql::format_datum(&left);
+  out.push_str(&anydb_plpgsql::format_datum(&right));
+  Ok(OwnedDatum::Text(LocalHipStr::from(out)))
+}
+
+fn eval_like(case_insensitive: bool, negated: bool, arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
+  let value = arg_li.first().cloned().unwrap_or(OwnedDatum::Null);
+  let pattern = arg_li.get(1).cloned().unwrap_or(OwnedDatum::Null);
+  if value.is_null() || pattern.is_null() {
+    return Ok(OwnedDatum::Null);
+  }
+  let text = anydb_plpgsql::format_datum(&value);
+  let pattern = anydb_plpgsql::format_datum(&pattern);
+  Ok(OwnedDatum::Bool(
+    anydb_plpgsql::like(&text, &pattern, case_insensitive) != negated,
+  ))
 }

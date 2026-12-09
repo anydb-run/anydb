@@ -1,11 +1,12 @@
 //! Literal argument parsing and folding for direct SQL routine invocations.
 
-use anydb_base::OwnedDatum;
+use anydb_plpgsql::{
+  FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece, parse_do,
+};
 use hipstr::LocalHipStr;
 
-use super::{
-  PlFunctionKind, PlSqlAst, PlSqlPiece, PlStmt, parse_do, prelude::starts_with_ci, util,
-};
+use super::{exec_bridge::internal, prelude::value_type, text::starts_with_ci, *};
+use crate::tier2::{SqlCallArgs, SqlRoutine};
 
 /// Splits the argument list of one `CALL` / `SELECT fn(...)` call.
 pub(super) fn routine_arg_text_li(text: &str) -> Vec<&str> {
@@ -157,10 +158,6 @@ pub(super) struct DoPlan {
 }
 
 /// Parses a `DO` block that the session dispatcher can run directly.
-///
-/// Only declaration-free blocks built from `IF` and plain SQL statements are
-/// eligible, and at least one SQL statement must be a utility command. Every
-/// other block goes through the synchronous PL/pgSQL host unchanged.
 pub(super) fn do_session_plan(text: &str) -> Option<DoPlan> {
   let func = parse_do(text).ok()?;
   if func.kind != PlFunctionKind::Do
@@ -178,7 +175,7 @@ pub(super) fn do_session_plan(text: &str) -> Option<DoPlan> {
 }
 
 /// Whether every statement is an `IF` or a plain SQL statement without `INTO`.
-fn do_stmt_supported(stmt_li: &[PlStmt]) -> bool {
+pub(super) fn do_stmt_supported(stmt_li: &[PlStmt]) -> bool {
   stmt_li.iter().all(|stmt| match stmt {
     PlStmt::Null => true,
     PlStmt::Sql(sql) => sql.into.is_none(),
@@ -190,7 +187,7 @@ fn do_stmt_supported(stmt_li: &[PlStmt]) -> bool {
 }
 
 /// Whether any reachable statement is a utility command.
-fn do_stmt_has_ddl(stmt_li: &[PlStmt]) -> bool {
+pub(super) fn do_stmt_has_ddl(stmt_li: &[PlStmt]) -> bool {
   stmt_li.iter().any(|stmt| match stmt {
     PlStmt::Sql(sql) => do_sql_is_utility(&do_sql_text(sql)),
     PlStmt::If { branch_li, else_li } => {
@@ -220,10 +217,333 @@ pub(super) fn do_sql_text(sql: &PlSqlAst) -> String {
 }
 
 /// Whether SQL text starts a utility command.
-fn do_sql_is_utility(text: &str) -> bool {
+pub(super) fn do_sql_is_utility(text: &str) -> bool {
   [
     "CREATE", "ALTER", "DROP", "GRANT", "REVOKE", "REASSIGN", "TRUNCATE",
   ]
   .iter()
   .any(|kw| util::has_kw_prefix(text, &[*kw]))
+}
+
+impl EmbedSqlSession {
+  /// Returns whether a scalar `LANGUAGE sql` routine accesses relations or mutates data.
+  pub(super) async fn sql_routine_needs_live_host(
+    &mut self,
+    routine: &SqlRoutine,
+    budget: TimeoutBudget,
+  ) -> PgResult<bool> {
+    let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+    let search_li = util::effective_search_path(Some(&self.guc));
+    let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
+    let tz = self.effective_time_zone();
+    let bind_ctx = BindContext::new(
+      self.auth.tenant_id,
+      self.auth.db_id,
+      self.auth.db_name.as_str(),
+      self.auth.role_name.as_str(),
+    )
+    .with_search_path(&path_ref_li)
+    .with_time_zone(&tz);
+    let role_ctx = RoleContext {
+      role_id: self.auth.role_id,
+      is_superuser: self.auth.is_superuser,
+      bypass_rls: self.bypass_rls,
+      scope: self.auth.scope,
+    };
+    for stmt in util::split_sql_stmt_li(&routine.exec_body) {
+      let trimmed = stmt.trim();
+      if trimmed.is_empty() {
+        continue;
+      }
+      let Ok(plan) = bind_sql(catalog.as_ref(), bind_ctx.clone(), role_ctx, trimmed) else {
+        return Ok(true);
+      };
+      if plan.stmt_kind() != StmtKind::Select {
+        return Ok(true);
+      }
+      if plan.node_li.iter().any(|node| {
+        matches!(
+          node,
+          PlanNode::Scan(_)
+            | PlanNode::IndexScan(_)
+            | PlanNode::ViewScan(_)
+            | PlanNode::SysViewScan(_)
+        )
+      }) {
+        return Ok(true);
+      }
+    }
+    Ok(false)
+  }
+
+  /// Executes a table/DML `LANGUAGE sql` call on the live transaction host.
+  pub(super) async fn run_sql_routine(
+    &mut self,
+    text: &str,
+    name: &str,
+    search_path: &[String],
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
+    let explicit = self.txn_state == TransactionStatus::InTransaction;
+    let arg_li = self.eval_routine_arg_li(text, budget, abort).await?;
+    let Some(routine) = self.engine.tier2.resolve_sql_call(
+      self.auth.tenant_id,
+      self.auth.db_id,
+      name,
+      search_path,
+      SqlCallArgs::ValueLi(&arg_li),
+    ) else {
+      return Err(pg_error(
+        SQLSTATE_UNDEFINED_FUNCTION,
+        format!("function \"{name}\" does not exist"),
+      ));
+    };
+    let value = if routine.strict && arg_li.iter().any(OwnedDatum::is_null) {
+      OwnedDatum::Null
+    } else {
+      if self.txn.is_none() {
+        self.txn = Some(Rc::new(Mutex::new(
+          self
+            .begin_txn_with(budget, self.default_isolation_level())
+            .await?,
+        )));
+      }
+      let Some(txn_rc) = self.txn.clone() else {
+        return Err(internal("transaction was not started"));
+      };
+      let mut host = self
+        .build_routine_host(txn_rc, self.auth.clone(), self.bypass_rls, budget, abort)
+        .await?;
+      if explicit {
+        host
+          .push_live_sp()
+          .await
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      }
+      let mut last_datum = OwnedDatum::Null;
+      let mut exec_err = None;
+      for stmt in util::split_sql_stmt_li(&routine.exec_body) {
+        let trimmed = stmt.trim();
+        if trimmed.is_empty() {
+          continue;
+        }
+        match host.execute_sql(trimmed, &arg_li).await {
+          Ok(outcome) => last_datum = outcome.first_datum(),
+          Err(err) => {
+            exec_err = Some(Box::new(Tier2Error::from_pl(err).to_diag()));
+            break;
+          }
+        }
+      }
+      if let Some(diag) = exec_err {
+        if explicit {
+          let _ = host.rollback_live_sp().await;
+        } else if let Some(rc) = self.txn.take() {
+          let _ = rc.lock().await.rollback().await;
+          self.release_xact_advisory().await;
+          self.gin_discard();
+          self.clear_pending_routine();
+          self.notify_buf.rollback();
+          self.restore_local_guc();
+          self.finish_plugin_txn(false, budget).await;
+          self.txn_read_only = false;
+          self.explicit_txn = false;
+          self.cursor.clear();
+          self.txn_start = None;
+          self.txn_state = TransactionStatus::Idle;
+        }
+        return Err(diag);
+      }
+      if explicit {
+        host
+          .release_live_sp()
+          .await
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      }
+      if host.ddl_changed {
+        self
+          .engine
+          .bump_catalog_epoch(self.auth.tenant_id, self.auth.db_id, None);
+        self.cached_catalog = None;
+      }
+      if !explicit && let Some(rc) = self.txn.take() {
+        if let Err(err) = self.commit_txn(rc, budget).await {
+          self.release_xact_advisory().await;
+          self.gin_discard();
+          self.clear_pending_routine();
+          self.notify_buf.rollback();
+          self.restore_local_guc();
+          self.finish_plugin_txn(false, budget).await;
+          self.txn_read_only = false;
+          self.explicit_txn = false;
+          self.cursor.clear();
+          self.txn_start = None;
+          self.txn_state = TransactionStatus::Idle;
+          return Err(err);
+        }
+        self.release_xact_advisory().await;
+        self.restore_local_guc();
+        self.txn_read_only = false;
+        self.explicit_txn = false;
+        self.cursor.clear();
+        self.txn_start = None;
+        self.txn_state = TransactionStatus::Idle;
+      }
+      last_datum
+    };
+    let ty = value_type(&value);
+    let col_label = name.rsplit('.').next().unwrap_or(name).to_owned();
+    self.col_name_li = vec![col_label];
+    self.col_ty_li = vec![ty];
+    self.col_tymod_li = vec![-1];
+    self.col_fmt_li = vec![FormatCode::Text];
+    self.out_row_li = vec![vec![datum_text(&value)]];
+    self.out_tag = String::from("SELECT 1");
+    Ok(())
+  }
+
+  /// Executes a `DO` block whose body only needs conditional and SQL
+  /// statements, routing each SQL statement through the session so utility
+  /// statements observe and mutate the real catalog.
+  pub(super) async fn do_session_run(
+    &mut self,
+    plan: &DoPlan,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
+    let explicit = self.txn_state == TransactionStatus::InTransaction;
+    if self.txn.is_none() {
+      let txn = self
+        .begin_txn_with(budget, self.default_isolation_level())
+        .await?;
+      self.txn = Some(Rc::new(Mutex::new(txn)));
+    }
+    if !explicit {
+      self.txn_state = TransactionStatus::InTransaction;
+    }
+    let outcome = Box::pin(self.do_stmt_run(plan, &plan.stmt_li, budget, abort)).await;
+    match outcome {
+      Ok(()) => {
+        if !explicit {
+          if let Some(txn_rc) = self.txn.take()
+            && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
+          {
+            self.release_xact_advisory().await;
+            self.gin_discard();
+            self.clear_pending_routine();
+            self.notify_buf.rollback();
+            self.restore_local_guc();
+            self.finish_plugin_txn(false, budget).await;
+            self.txn_read_only = false;
+            self.cursor.clear();
+            self.txn_start = None;
+            self.txn_state = TransactionStatus::Idle;
+            return Err(err);
+          }
+          self.release_xact_advisory().await;
+          self.finish_plugin_txn(true, budget).await;
+          self.restore_local_guc();
+          self.txn_read_only = false;
+          self.cursor.clear();
+          self.txn_start = None;
+          self.txn_state = TransactionStatus::Idle;
+        }
+        Ok(())
+      }
+      Err(diag) => {
+        if !explicit {
+          let _ = pinned(|| self.abort_statement()).await;
+        }
+        Err(diag)
+      }
+    }
+  }
+
+  /// Runs a supported `DO` statement list.
+  pub(super) async fn do_stmt_run(
+    &mut self,
+    plan: &DoPlan,
+    stmt_li: &[PlStmt],
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
+    for stmt in stmt_li {
+      match stmt {
+        PlStmt::Null => {}
+        PlStmt::Sql(sql) => {
+          let text = do_sql_text(sql);
+          if text.trim().is_empty() {
+            continue;
+          }
+          Box::pin(self.dispatch(DispatchReq {
+            sql: &text,
+            budget,
+            abort,
+            max_row: None,
+            param_li: Vec::new(),
+            result_fmt_li: &[],
+          }))
+          .await?;
+        }
+        PlStmt::If { branch_li, else_li } => {
+          let mut matched = false;
+          for (cond, body) in branch_li {
+            if self.do_cond_eval(plan, cond, budget, abort).await? {
+              Box::pin(self.do_stmt_run(plan, body, budget, abort)).await?;
+              matched = true;
+              break;
+            }
+          }
+          if !matched {
+            Box::pin(self.do_stmt_run(plan, else_li, budget, abort)).await?;
+          }
+        }
+        _ => {
+          return Err(pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, "DO statement"));
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// Evaluates one `IF` condition through the session and returns its truth.
+  pub(super) async fn do_cond_eval(
+    &mut self,
+    plan: &DoPlan,
+    cond: &PlExprAst,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<bool> {
+    let expr_text = cond.span.slice(plan.body_src.as_str());
+    let sql = format!("SELECT ({expr_text})");
+    Box::pin(self.dispatch(DispatchReq {
+      sql: &sql,
+      budget,
+      abort,
+      max_row: None,
+      param_li: Vec::new(),
+      result_fmt_li: &[],
+    }))
+    .await?;
+    // Planned query results are packed into the flat output buffers; only
+    // maintenance statements fill the row vector.
+    let cell = self
+      .out_flat_span_li
+      .first()
+      .filter(|(start, _)| *start != FLAT_NULL_START)
+      .and_then(|(start, len)| {
+        self
+          .out_flat_buf
+          .get(*start as usize..start.saturating_add(*len) as usize)
+      })
+      .or_else(|| {
+        self
+          .out_row_li
+          .first()
+          .and_then(|row| row.first())
+          .and_then(|value| value.as_deref())
+      });
+    Ok(matches!(cell, Some(b"t" | b"true" | b"TRUE" | b"1")))
+  }
 }

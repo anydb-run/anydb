@@ -2,6 +2,58 @@
 
 use super::*;
 
+/// Rejects explicit `INSERT` target lists naming `GENERATED ALWAYS` columns.
+pub(super) fn reject_generated_insert(table: &TableMeta, target_col_li: &[ColId]) -> PgResult<()> {
+  for col_id in target_col_li {
+    if let Some(col) = table.column(*col_id)
+      && col.attgenerated != GeneratedKind::None
+    {
+      return Err(pg_error(
+        "428C9",
+        format!(
+          "cannot insert a non-DEFAULT value into column \"{}\"",
+          col.name.as_str()
+        ),
+      ));
+    }
+  }
+  Ok(())
+}
+
+/// Rejects explicit updates to a `GENERATED ALWAYS` column.
+pub(super) fn reject_generated_update_col(table: &TableMeta, col_id: ColId) -> PgResult<()> {
+  if let Some(col) = table.column(col_id)
+    && col.attgenerated != GeneratedKind::None
+  {
+    return Err(pg_error(
+      "428C9",
+      format!(
+        "column \"{}\" can only be updated to DEFAULT",
+        col.name.as_str()
+      ),
+    ));
+  }
+  Ok(())
+}
+
+/// Recomputes `GENERATED ALWAYS` columns on `row` and refreshes `img_out` when needed.
+pub(super) fn recompute_generated_row_li(
+  table: &TableMeta,
+  row: &mut [(ColId, OwnedDatum)],
+  img_out: &mut Option<RowImage>,
+  keep_img: bool,
+  host: &mut EmbedRoutineHost,
+) -> PgResult<()> {
+  let mut img = to_row_image(table, row);
+  recompute_generated_with_host(table, &mut img, host)
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+  from_row_image(table, &img, row);
+  if keep_img {
+    *img_out = Some(img);
+  }
+  Ok(())
+}
+
 /// Evaluates every omitted column default for one insert row.
 ///
 /// `full_row` fills omitted columns with the stored expression text so catalog
@@ -13,7 +65,7 @@ pub(super) async fn apply_default_li(
   table: &TableMeta,
   supplied: &[(ColId, OwnedDatum)],
   row: &mut [(ColId, OwnedDatum)],
-  host: &mut PlSessionHost,
+  host: &mut EmbedRoutineHost,
 ) -> PgResult<()> {
   for (col_id, value) in row.iter_mut() {
     if supplied.iter().any(|(id, _)| id == col_id) {

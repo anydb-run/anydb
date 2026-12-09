@@ -9,44 +9,45 @@ pub(super) struct MergeEvalCtx<'a> {
   pub(super) now_micro: i64,
 }
 
-pub(super) async fn run_merge(
-  bridge: &BridgeCtx<'_>,
-  plan: &PlanIr,
-  plan_ref: &PlanRef<'_>,
-  slot: &SlotValue,
-  param_li: &[OwnedDatum],
-  merge: &MergeNode,
-) -> PgResult<DmlOut> {
+pub(super) async fn run_merge(ctx: DmlExecCtx<'_>, merge: &MergeNode) -> PgResult<DmlOut> {
+  let DmlExecCtx {
+    bridge,
+    plan,
+    plan_ref,
+    slot,
+    param_li,
+    cte_state,
+    ..
+  } = ctx;
   let now_micro = bridge.stmt_now_micro;
   let eval = MergeEvalCtx { slot, now_micro };
   let table = bridge.table_meta(merge.table_id)?;
   let handle_id = handle_col(&table);
   let store = TableStore::new(table.clone(), handle_id).map_err(store_diag)?;
   let projection = store.full_projection();
-  let source_row_li =
-    execute_query_plan(bridge, plan, param_li.to_vec(), Some(merge.source), None).await?;
+  let source_row_li = execute_query_plan_with_cte(
+    bridge,
+    plan,
+    param_li.to_vec(),
+    Some(merge.source),
+    None,
+    Some(cte_state),
+  )
+  .await?;
 
   let mut txn = bridge.txn.lock().await;
   let cur_xid = txn_xid(&txn);
-  let need_host = needs_pl_host(bridge.engine, &table);
-  let loaded_name_li = if need_host {
-    vec![table.name.as_str().to_ascii_lowercase()]
-  } else {
-    Vec::new()
-  };
-  let (mut pl_host, pl_base) = build_pl_host_scoped(PlHostBuildReq {
-    engine: bridge.engine,
-    auth: bridge.auth,
-    bypass_rls: bridge.bypass_rls,
-    txn: &mut txn,
-    budget: bridge.budget,
-    guc: bridge.guc,
-    now_micro: bridge.stmt_now_micro,
-    loaded_name_li: &loaded_name_li,
-    all_table_meta: need_host,
-    trigger_table_id: need_host.then(|| table.table_id.get()),
-  })
-  .await?;
+  let has_trigger = needs_pl_host(bridge.engine, &table);
+  let has_check = table
+    .constraint_li
+    .iter()
+    .any(|c| c.kind == ConstraintKind::Check);
+  let has_generated = table
+    .column_li
+    .iter()
+    .any(|c| c.attgenerated != GeneratedKind::None);
+  let need_pl_session = has_trigger || has_check || has_generated || has_partial_unique(&table);
+  let mut pl_host = need_pl_session.then(|| bridge.routine_host()).flatten();
   let target_pair_li = store
     .scan(&mut txn, None, None, SCAN_LIMIT, &projection)
     .await
@@ -191,8 +192,10 @@ pub(super) async fn run_merge(
           let mut updated =
             merge_updated_li(plan_ref, eval, &projection, target_row, action, &combined)?;
           let mut img = to_row_image(&table, &updated);
-          recompute_generated_with_host(&table, &mut img, &mut pl_host)
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+          if has_generated && let Some(host) = pl_host.as_mut() {
+            recompute_generated_with_host(&table, &mut img, host)
+              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+          }
           from_row_image(&table, &img, &mut updated);
           if let Some(check) = when.check
             && !predicate_holds_env(
@@ -215,7 +218,7 @@ pub(super) async fn run_merge(
             fk_li: &fk_li,
             row: &updated,
             row_img: Some(&img),
-            pl_host: Some(&mut pl_host),
+            pl_host: pl_host.as_mut(),
             txn: &mut txn,
           })
           .await?;
@@ -273,8 +276,10 @@ pub(super) async fn run_merge(
           let mut inserted =
             merge_insert_row(plan_ref, eval, &projection, &table, action, &combined)?;
           let mut img = to_row_image(&table, &inserted);
-          recompute_generated_with_host(&table, &mut img, &mut pl_host)
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+          if has_generated && let Some(host) = pl_host.as_mut() {
+            recompute_generated_with_host(&table, &mut img, host)
+              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+          }
           from_row_image(&table, &img, &mut inserted);
           if let Some(check) = when.check
             && !predicate_holds_env(
@@ -297,7 +302,7 @@ pub(super) async fn run_merge(
             fk_li: &fk_li,
             row: &inserted,
             row_img: Some(&img),
-            pl_host: Some(&mut pl_host),
+            pl_host: pl_host.as_mut(),
             txn: &mut txn,
           })
           .await?;
@@ -349,8 +354,10 @@ pub(super) async fn run_merge(
         let mut inserted =
           merge_insert_row(plan_ref, eval, &projection, &table, &when.action, &combined)?;
         let mut img = to_row_image(&table, &inserted);
-        recompute_generated_with_host(&table, &mut img, &mut pl_host)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        if has_generated && let Some(host) = pl_host.as_mut() {
+          recompute_generated_with_host(&table, &mut img, host)
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        }
         from_row_image(&table, &img, &mut inserted);
         if let Some(check) = when.check
           && !predicate_holds_env(
@@ -373,7 +380,7 @@ pub(super) async fn run_merge(
           fk_li: &fk_li,
           row: &inserted,
           row_img: Some(&img),
-          pl_host: Some(&mut pl_host),
+          pl_host: pl_host.as_mut(),
           txn: &mut txn,
         })
         .await?;
@@ -489,8 +496,10 @@ pub(super) async fn run_merge(
         let mut updated =
           merge_updated_li(plan_ref, eval, &projection, target_row, action, &combined)?;
         let mut img = to_row_image(&table, &updated);
-        recompute_generated_with_host(&table, &mut img, &mut pl_host)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        if has_generated && let Some(host) = pl_host.as_mut() {
+          recompute_generated_with_host(&table, &mut img, host)
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        }
         from_row_image(&table, &img, &mut updated);
         if let Some(check) = when.check
           && !predicate_holds_env(
@@ -513,7 +522,7 @@ pub(super) async fn run_merge(
           fk_li: &fk_li,
           row: &updated,
           row_img: Some(&img),
-          pl_host: Some(&mut pl_host),
+          pl_host: pl_host.as_mut(),
           txn: &mut txn,
         })
         .await?;
@@ -553,15 +562,7 @@ pub(super) async fn run_merge(
     }
   }
 
-  flush_pl_host_scoped(
-    bridge.engine,
-    &mut pl_host,
-    &mut txn,
-    &bridge.gin_pending,
-    bridge.budget,
-    &pl_base,
-  )
-  .await?;
+  let _ = txn;
   Ok(DmlOut {
     row_li: out,
     affected_cnt,

@@ -336,11 +336,11 @@ impl Tier2State {
       sql_map.remove(&(tid, db, key));
       removed.push(sig_text);
     }
-    for (tid, db, sig) in pl_match_li {
-      let sig_text = sig.sig_text();
+    for (tid, db, key) in pl_match_li {
+      let sig_text = key.sig_text();
       src_map.remove(&(tid, db, sig_text.clone()));
       owner_map.remove(&(tid, db, sig_text.clone()));
-      pl_map.remove(&(tid, db, sig));
+      pl_map.remove(&(tid, db, key));
       removed.push(sig_text);
     }
     Ok(removed)
@@ -556,6 +556,55 @@ impl Tier2State {
     None
   }
 
+  /// Resolves the best-matching scalar `LANGUAGE sql` overload for `name`, `search_path`, and args.
+  pub(crate) fn resolve_sql_call(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+    search_path: &[String],
+    args: SqlCallArgs<'_>,
+  ) -> Option<SqlRoutine> {
+    let (arity, arg_li) = match args {
+      SqlCallArgs::Arity(n) => (n, None),
+      SqlCallArgs::ValueLi(li) => (li.len(), Some(li)),
+    };
+    let lower = name.to_ascii_lowercase();
+    let (qual, routine) = match lower.rsplit_once('.') {
+      Some((s, r)) => (Some(s), r),
+      None => (None, lower.as_str()),
+    };
+    let map = self.sql_func_map.borrow();
+    if let Some(schema) = qual {
+      let cand_li: Vec<&SqlRoutine> = map
+        .iter()
+        .filter(|((tid, db, key), _)| {
+          *tid == tenant_id && *db == db_id && key.schema == schema && key.name == routine
+        })
+        .map(|(_, r)| r)
+        .collect();
+      return pick_best_sql_overload(&cand_li, arity, arg_li).cloned();
+    }
+    let path_li: Vec<String> = if search_path.is_empty() {
+      vec![String::from("public")]
+    } else {
+      search_path.iter().map(|s| s.to_ascii_lowercase()).collect()
+    };
+    for schema in &path_li {
+      let cand_li: Vec<&SqlRoutine> = map
+        .iter()
+        .filter(|((tid, db, key), _)| {
+          *tid == tenant_id && *db == db_id && key.schema == *schema && key.name == routine
+        })
+        .map(|(_, r)| r)
+        .collect();
+      if let Some(best) = pick_best_sql_overload(&cand_li, arity, arg_li) {
+        return Some(best.clone());
+      }
+    }
+    None
+  }
+
   /// Schema recorded for one registered routine matching the optional
   /// `qualifier`, resolved from its signature.
   ///
@@ -626,69 +675,39 @@ impl Tier2State {
     self.register_function_sig_in(tenant_id, db_id, src, default_schema, replace)
   }
 
-  /// Invokes an already-resolved compiled PL/pgSQL routine using an explicit session SQL host.
+  /// Invokes an already-resolved compiled PL/pgSQL routine using an explicit live host.
   pub(crate) async fn invoke_compiled_with_host(
     &self,
     func: &CompiledFunction,
     arg_li: &[OwnedDatum],
-    host: &mut PlSessionHost,
+    host: &mut EmbedRoutineHost,
+    cfg: CallCfg,
   ) -> Result<CallResult, Tier2Error> {
-    invoke_async(func, host, arg_li, CallCfg::nested())
+    invoke_async(func, host, arg_li, cfg)
       .await
       .map_err(Tier2Error::from_pl)
-  }
-
-  /// Invokes one registered routine using an explicit session SQL host.
-  pub(crate) async fn invoke_function_with_host(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    name: &str,
-    arg_li: &[OwnedDatum],
-    host: &mut PlSessionHost,
-  ) -> Option<Result<CallResult, Tier2Error>> {
-    let (_, func) = self.resolve_pl_call(tenant_id, db_id, name, &[], arg_li)?;
-    Some(self.invoke_compiled_with_host(&func, arg_li, host).await)
-  }
-
-  /// Invokes one registered routine; `None` when the name is unknown.
-  pub async fn invoke_function(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    name: &str,
-    arg_li: &[OwnedDatum],
-  ) -> Option<Result<CallResult, String>> {
-    let mut host = PlSessionHost::empty();
-    self
-      .invoke_function_with_host(tenant_id, db_id, name, arg_li, &mut host)
-      .await
-      .map(|res| res.map_err(|err| err.to_string()))
   }
 
   /// Compiles and runs one `DO` block with a session SQL host, returning its notices.
   pub(crate) async fn run_do_with_host(
     &self,
     src: &str,
-    host: &mut PlSessionHost,
+    host: &mut EmbedRoutineHost,
+    cfg: CallCfg,
   ) -> Result<NoticeList, Tier2Error> {
     let func = compile_do_block(src).map_err(|err| Tier2Error::message(err.to_string()))?;
-    invoke_async(&func, host, &[], CallCfg::default())
+    invoke_async(&func, host, &[], cfg)
       .await
       .map_err(Tier2Error::from_pl)?;
     Ok(take(&mut host.notice_li))
   }
+}
 
-  /// Compiles and runs one `DO` block, returning its notices.
-  ///
-  /// # Errors
-  ///
-  /// Returns the parse, compile or execution failure.
-  pub async fn run_do(&self, src: &str) -> Result<NoticeList, String> {
-    let mut host = PlSessionHost::empty();
-    self
-      .run_do_with_host(src, &mut host)
-      .await
-      .map_err(|err| err.to_string())
-  }
+/// Overload selection input for [`Tier2State::resolve_sql_call`].
+#[derive(Clone, Copy)]
+pub(crate) enum SqlCallArgs<'a> {
+  /// Argument count known before expression evaluation.
+  Arity(usize),
+  /// Evaluated argument values used for type-ranked overload resolution.
+  ValueLi(&'a [OwnedDatum]),
 }

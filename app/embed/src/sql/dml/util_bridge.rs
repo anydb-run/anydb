@@ -39,13 +39,16 @@ pub(super) async fn eval_expr_with_refill(
 /// Scalar columns repeat across every expanded row while a set-returning
 /// column spreads its elements and pads shorter columns with `NULL`.
 pub(super) async fn value_row_li(
-  bridge: &BridgeCtx<'_>,
-  plan: &PlanIr,
-  plan_ref: &PlanRef<'_>,
-  slot: &SlotValue,
+  ctx: &DmlExecCtx<'_>,
   source: (Range<u32>, u32),
-  sys_host: Option<&PgHost>,
 ) -> PgResult<Vec<DataRow>> {
+  let DmlExecCtx {
+    bridge,
+    plan_ref,
+    slot,
+    sys_host,
+    ..
+  } = *ctx;
   let (source_li, row_len) = source;
   let expr_li = expr_ref_li(plan_ref, source_li)?;
   let width = row_len.max(1) as usize;
@@ -57,8 +60,7 @@ pub(super) async fn value_row_li(
     now_micro: Some(bridge.stmt_now_micro),
     effect: sys_host.and_then(|host| host.effect()),
   };
-  let subquery_li =
-    subquery_value_li(bridge, plan, plan_ref, &expr_li, &slot.param_li, None).await?;
+  let subquery_li = subquery_value_li(ctx, &expr_li, None).await?;
   let mut value_slot = slot.clone();
   value_slot.subquery_li = subquery_li;
   for chunk in expr_li.chunks(width) {

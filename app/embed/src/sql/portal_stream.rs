@@ -130,8 +130,10 @@ impl EmbedSqlSession {
     let guc_update_li = Rc::new(RefCell::new(Vec::new()));
     let stream_res = {
       let bridge = BridgeCtx {
-        engine: &self.engine,
+        engine: self.engine.as_ref(),
+        engine_rc: Rc::clone(&self.engine),
         auth: &self.auth,
+        auth_clone: self.auth.clone(),
         login_role_name: self.login_auth.role_name.as_str(),
         bypass_rls: self.bypass_rls,
         txn: txn_rc,
@@ -140,7 +142,8 @@ impl EmbedSqlSession {
         stmt_now_micro: self.stmt_now_micro,
         gin_pending: Rc::clone(&self.gin_pending),
         gin_pushdown_ok,
-        catalog: Some(catalog.as_ref()),
+        catalog: Some(Rc::clone(&catalog)),
+        transition_table_map: None,
         guc: &self.guc,
         guc_update_li: Rc::clone(&guc_update_li),
         budget,
@@ -156,6 +159,7 @@ impl EmbedSqlSession {
           self.auth.tenant_id,
           self.auth.db_id,
         ),
+        tier2_id: self.tier2_id,
       };
       let res = prepare_query_stream_rc(
         &bridge,
@@ -253,7 +257,6 @@ impl EmbedSqlSession {
     let PortalStream {
       exec,
       exec_ctx,
-      pl_host_cell,
       guc_update_li,
       eval_effect,
       explicit,
@@ -267,41 +270,8 @@ impl EmbedSqlSession {
     } = stream;
     drop(exec);
     drop(exec_ctx);
-    let backend_pid = self.backend_pid();
-    let pending_sql_cpu_us = self.usage.pending().sql_cpu_us;
-    if let Some(txn_rc) = self.txn.clone() {
-      let bridge = BridgeCtx {
-        engine: &self.engine,
-        auth: &self.auth,
-        login_role_name: self.login_auth.role_name.as_str(),
-        bypass_rls: self.bypass_rls,
-        txn: Rc::clone(&txn_rc),
-        overlay_empty: true,
-        txn_start_ts: 0,
-        stmt_now_micro: self.stmt_now_micro,
-        gin_pending: Rc::clone(&self.gin_pending),
-        gin_pushdown_ok: false,
-        catalog: None,
-        guc: &self.guc,
-        guc_update_li: Rc::clone(&guc_update_li),
-        budget,
-        lock_timeout_ms: self.effective_timeout().lock_ms,
-        abort: &abort,
-        backend_pid,
-        pending_sql_cpu_us,
-        usage_snapshot: OnceCell::new(),
-        effect: Rc::clone(&eval_effect),
-        stale_schema: Cell::new(false),
-        listening_channel_li: self.engine.tier2.listening_channel_li(
-          self.tier2_id,
-          self.auth.tenant_id,
-          self.auth.db_id,
-        ),
-      };
-      pinned(|| flush_exec_host(&bridge, pl_host_cell)).await?;
-      if let Some(txn_rc_end) = self.txn.as_ref() {
-        txn_rc_end.lock().await.end_stmt_snapshot();
-      }
+    if let Some(txn_rc_end) = self.txn.as_ref() {
+      txn_rc_end.lock().await.end_stmt_snapshot();
     }
     self
       .usage

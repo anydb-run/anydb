@@ -1,10 +1,23 @@
 //! PL/pgSQL routines, `DO` blocks and Tier-2 statements.
 
-use core::mem::replace;
-
 use anydb_base::EngineKind;
+use anydb_plpgsql::CallCfg;
 
 use super::{param::datum_from_text, prelude::*, tier2_lit::*, *};
+use crate::{
+  pl_host::{EmbedRoutineHost, HostReq},
+  tier2::{HioSpill, SqlCallArgs, StmtTriggerReq},
+};
+
+/// Inputs to fire a statement trigger phase from an embedded session.
+pub(crate) struct SessionStmtTriggerReq<'a> {
+  pub(crate) table_id: u64,
+  pub(crate) meta: &'a TableMeta,
+  pub(crate) event: anydb_trigger::Event,
+  pub(crate) timing: anydb_trigger::Timing,
+  pub(crate) budget: TimeoutBudget,
+  pub(crate) abort: &'a AbortToken,
+}
 
 impl EmbedSqlSession {
   /// Runs Tier-2 PL/pgSQL, `LISTEN`/`NOTIFY` and function/procedure registration.
@@ -166,6 +179,22 @@ impl EmbedSqlSession {
         self.out_tag = String::from("SELECT 1");
         return Ok(true);
       }
+      let arity = routine_arg_text_li(text).len();
+      if let Some(sql_routine) = self.engine.tier2.resolve_sql_call(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        &name,
+        &search_path,
+        SqlCallArgs::Arity(arity),
+      ) && self
+        .sql_routine_needs_live_host(&sql_routine, budget)
+        .await?
+      {
+        self
+          .run_sql_routine(text, &name, &search_path, budget, abort)
+          .await?;
+        return Ok(true);
+      }
     }
     if starts_with_kw(text, "LISTEN") {
       let channel = ident_after(text, "LISTEN")
@@ -285,136 +314,67 @@ impl EmbedSqlSession {
       }
       _ => (self.auth.clone(), self.bypass_rls),
     };
-    let (res, host_commit, host_rollback, pending_ddl_li) = {
-      let mut guard = txn_rc.lock().await;
-      let mut host = build_pl_host(
-        &self.engine,
-        &routine_auth,
-        routine_bypass,
-        &mut guard,
-        dml::PlHostCfg {
-          full_snapshot: true,
-          budget,
-          now_micro: self.stmt_now_micro,
-        },
-        &self.guc,
-      )
-      .await?;
-      let eval_guard = SequenceEvalGuard::new(Rc::clone(&self.engine.sequence));
-      let scalar = loop {
-        let res = match &resolved_routine {
-          Some((_, compiled)) => self
-            .engine
-            .tier2
-            .invoke_compiled_with_host(compiled, &arg_li, &mut host)
-            .await
-            .map(|cr| cr.scalar),
-          None => self
-            .engine
-            .tier2
-            .run_do_with_host(text, &mut host)
-            .await
-            .map(|_| None),
-        };
-        match res {
-          Ok(scalar) => break scalar,
-          Err(Tier2Error::SequenceRefill) => {
-            if let Err(err) = self.engine.refill_sequence_pending(budget).await {
-              return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()));
-            }
-            self.engine.sequence.borrow_mut().reset_eval_cursor();
-            // A fresh host discards every staged write and notice from the
-            // interrupted attempt before the routine is rerun.
-            host = build_pl_host(
-              &self.engine,
-              &routine_auth,
-              routine_bypass,
-              &mut guard,
-              dml::PlHostCfg {
-                full_snapshot: true,
-                budget,
-                now_micro: self.stmt_now_micro,
-              },
-              &self.guc,
-            )
-            .await?;
+    if routine.is_none()
+      && let Ok(parsed_do) = anydb_plpgsql::parse_do(text)
+      && parsed_do.body.handler_li.is_empty()
+    {
+      let ddl_li: Vec<String> = parsed_do
+        .body
+        .stmt_li
+        .iter()
+        .filter_map(|stmt| match stmt {
+          PlStmt::Sql(sql) => {
+            let sql_text = do_sql_text(sql);
+            do_sql_is_utility(&sql_text).then_some(sql_text)
           }
-          Err(err) => return Err(pg_error(err.sqlstate_code(), err.to_string())),
-        }
-      };
-      drop(eval_guard);
-      flush_pl_host(
-        &self.engine,
-        &mut host,
-        &mut guard,
-        &self.gin_pending,
-        budget,
-      )
-      .await?;
-      let pending_ddl_li = if host.txn_rollback {
-        Vec::new()
-      } else {
-        take(&mut host.pending_ddl_li)
-      };
-      (
-        Ok(scalar),
-        host.txn_commit,
-        host.txn_rollback,
-        pending_ddl_li,
-      )
-    };
-    if !host_rollback && !pending_ddl_li.is_empty() {
-      // `SECURITY DEFINER` routines must run their queued utility statements
-      // with the definer identity, not the caller's.
-      let caller_auth = replace(&mut self.auth, routine_auth.clone());
-      // In autocommit mode `dispatch` would otherwise commit after the first
-      // queued DDL, leaving earlier DML and DDL durable if a later one fails.
-      // Defer the commit until every queued statement has succeeded.
-      self.defer_autocommit = true;
-      // Catalog writes of a DDL are durable immediately, so reject
-      // deterministic duplicate or malformed statements before any of them
-      // runs. Otherwise an earlier DDL would survive a later failure.
-      let mut ddl_err = ddl::preflight_ddl_li(&self.engine, &routine_auth, &pending_ddl_li).err();
-      if ddl_err.is_none() {
-        for ddl_sql in pending_ddl_li {
-          if let Err(diag) = Box::pin(self.dispatch(DispatchReq {
-            sql: &ddl_sql,
-            budget,
-            abort,
-            max_row: None,
-            param_li: Vec::new(),
-            result_fmt_li: &[],
-          }))
-          .await
-          {
-            ddl_err = Some(diag);
-            break;
-          }
-        }
-      }
-      self.defer_autocommit = false;
-      self.auth = caller_auth;
-      if let Some(diag) = ddl_err {
-        // In autocommit mode the routine transaction is still open, so a
-        // failed DDL must roll back the preceding DML as one statement.
-        if !explicit {
-          if let Some(rc) = self.txn.take() {
-            let _ = rc.lock().await.rollback().await;
-          }
-          self.release_xact_advisory().await;
-          self.gin_discard();
-          self.clear_pending_routine();
-          self.notify_buf.rollback();
-          self.restore_local_guc();
-          self.finish_plugin_txn(false, budget).await;
-          self.txn_read_only = false;
-          self.cursor.clear();
-          self.txn_start = None;
-          self.txn_state = TransactionStatus::Idle;
-        }
-        return Err(diag);
+          _ => None,
+        })
+        .collect();
+      if !ddl_li.is_empty() {
+        ddl::preflight_ddl_li(&self.engine, &routine_auth, &ddl_li)?;
       }
     }
+    let mut host = self
+      .build_routine_host(txn_rc, routine_auth, routine_bypass, budget, abort)
+      .await?;
+    let cfg = CallCfg::top_level_call(explicit);
+    let eval_guard = SequenceEvalGuard::new(Rc::clone(&self.engine.sequence));
+    let scalar = loop {
+      let res = match &resolved_routine {
+        Some((_, compiled)) => self
+          .engine
+          .tier2
+          .invoke_compiled_with_host(compiled, &arg_li, &mut host, cfg)
+          .await
+          .map(|cr| cr.scalar),
+        None => self
+          .engine
+          .tier2
+          .run_do_with_host(text, &mut host, cfg)
+          .await
+          .map(|_| None),
+      };
+      match res {
+        Ok(scalar) => break scalar,
+        Err(Tier2Error::SequenceRefill) => {
+          if let Err(err) = self.engine.refill_sequence_pending(budget).await {
+            return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()));
+          }
+          self.engine.sequence.borrow_mut().reset_eval_cursor();
+        }
+        Err(err) => return Err(Box::new(err.to_diag())),
+      }
+    };
+    drop(eval_guard);
+    if host.ddl_changed {
+      self
+        .engine
+        .bump_catalog_epoch(self.auth.tenant_id, self.auth.db_id, None);
+      self.cached_catalog = None;
+    }
+    let host_commit = host.txn_commit;
+    let host_rollback = host.txn_rollback;
+    let res = Ok(scalar);
     if host_rollback {
       if let Some(rc) = self.txn.take() {
         let _ = rc.lock().await.rollback().await;
@@ -475,7 +435,7 @@ impl EmbedSqlSession {
   /// Literal arguments keep their parsed datum; any expression is evaluated by
   /// a one-row `SELECT`, so `CALL p(1 + 2)` forwards `3` instead of dropping
   /// the argument list.
-  async fn eval_routine_arg_li(
+  pub(super) async fn eval_routine_arg_li(
     &mut self,
     text: &str,
     budget: TimeoutBudget,
@@ -557,6 +517,110 @@ impl EmbedSqlSession {
       .collect()
   }
 
+  /// Builds a live routine host over `txn_rc`.
+  pub(super) async fn build_routine_host(
+    &mut self,
+    txn_rc: Rc<Mutex<SqlTxn>>,
+    auth: SessionIdentity,
+    bypass_rls: bool,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<EmbedRoutineHost> {
+    let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+    Ok(EmbedRoutineHost::new(HostReq {
+      engine: Rc::clone(&self.engine),
+      auth,
+      login_role_name: self.login_auth.role_name.to_string(),
+      bypass_rls,
+      catalog,
+      txn: txn_rc,
+      gin_pending: Rc::clone(&self.gin_pending),
+      guc: self.guc.clone(),
+      guc_update_li: Rc::new(RefCell::new(Vec::new())),
+      effect: Rc::new(RefCell::new(EvalEffect::default())),
+      listening_channel_li: self.engine.tier2.listening_channel_li(
+        self.tier2_id,
+        self.auth.tenant_id,
+        self.auth.db_id,
+      ),
+      backend_pid: self.backend_pid(),
+      tier2_id: self.tier2_id,
+      stmt_now_micro: self.stmt_now_micro,
+      budget,
+      abort: abort.clone(),
+      lock_timeout_ms: self.effective_timeout().lock_ms,
+      txn_start_ts: 0,
+      overlay_empty: false,
+    }))
+  }
+
+  /// Fires statement triggers of `event` and `timing` against a live session transaction.
+  pub(crate) async fn fire_statement(
+    &mut self,
+    req: SessionStmtTriggerReq<'_>,
+  ) -> Result<u64, String> {
+    let SessionStmtTriggerReq {
+      table_id,
+      meta,
+      event,
+      timing,
+      budget,
+      abort,
+    } = req;
+    let explicit = self.txn_state == TransactionStatus::InTransaction;
+    if self.txn.is_none() {
+      let txn = self
+        .begin_txn_with(budget, self.default_isolation_level())
+        .await
+        .map_err(|err| err.message)?;
+      self.txn = Some(Rc::new(Mutex::new(txn)));
+    }
+    let Some(txn_rc) = self.txn.clone() else {
+      return Err(String::from("transaction was not started"));
+    };
+    let mut host = self
+      .build_routine_host(txn_rc, self.auth.clone(), self.bypass_rls, budget, abort)
+      .await
+      .map_err(|err| err.message)?;
+    let mut spill = HioSpill::default();
+    let res = self
+      .engine
+      .tier2
+      .fire_statement_with_host(StmtTriggerReq {
+        table_id,
+        meta,
+        event,
+        timing,
+        host: &mut host,
+        capture: None,
+        spill: &mut spill,
+        engine: &self.engine,
+        budget,
+        abort,
+      })
+      .await;
+    if host.ddl_changed {
+      self
+        .engine
+        .bump_catalog_epoch(self.auth.tenant_id, self.auth.db_id, None);
+      self.cached_catalog = None;
+    }
+    if !explicit && let Some(rc) = self.txn.take() {
+      if res.is_ok() {
+        self
+          .commit_txn(rc, budget)
+          .await
+          .map_err(|err| err.message)?;
+      } else {
+        let _ = rc.lock().await.rollback().await;
+        self.gin_discard();
+      }
+      self.txn_start = None;
+      self.txn_state = TransactionStatus::Idle;
+    }
+    res
+  }
+
   /// Resolves the effective identity and bypass flag of a `SECURITY DEFINER`
   /// routine strictly from its persisted creator `owner_role_id`.
   async fn definer_identity(
@@ -591,149 +655,5 @@ impl EmbedSqlSession {
     auth.role_ceiling = role.timeout_ceiling;
     let bypass = role.bypass_rls || auth.is_superuser;
     Ok((auth, bypass))
-  }
-
-  /// Executes a `DO` block whose body only needs conditional and SQL
-  /// statements, routing each SQL statement through the session so utility
-  /// statements observe and mutate the real catalog.
-  pub(super) async fn do_session_run(
-    &mut self,
-    plan: &DoPlan,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> PgResult<()> {
-    let explicit = self.txn_state == TransactionStatus::InTransaction;
-    if self.txn.is_none() {
-      let txn = self
-        .begin_txn_with(budget, self.default_isolation_level())
-        .await?;
-      self.txn = Some(Rc::new(Mutex::new(txn)));
-    }
-    if !explicit {
-      self.txn_state = TransactionStatus::InTransaction;
-    }
-    let outcome = Box::pin(self.do_stmt_run(plan, &plan.stmt_li, budget, abort)).await;
-    match outcome {
-      Ok(()) => {
-        if !explicit {
-          if let Some(txn_rc) = self.txn.take()
-            && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
-          {
-            self.release_xact_advisory().await;
-            self.gin_discard();
-            self.clear_pending_routine();
-            self.notify_buf.rollback();
-            self.restore_local_guc();
-            self.finish_plugin_txn(false, budget).await;
-            self.txn_read_only = false;
-            self.cursor.clear();
-            self.txn_start = None;
-            self.txn_state = TransactionStatus::Idle;
-            return Err(err);
-          }
-          self.release_xact_advisory().await;
-          self.finish_plugin_txn(true, budget).await;
-          self.restore_local_guc();
-          self.txn_read_only = false;
-          self.cursor.clear();
-          self.txn_start = None;
-          self.txn_state = TransactionStatus::Idle;
-        }
-        Ok(())
-      }
-      Err(diag) => {
-        if !explicit {
-          let _ = pinned(|| self.abort_statement()).await;
-        }
-        Err(diag)
-      }
-    }
-  }
-
-  /// Runs a supported `DO` statement list.
-  pub(super) async fn do_stmt_run(
-    &mut self,
-    plan: &DoPlan,
-    stmt_li: &[PlStmt],
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> PgResult<()> {
-    for stmt in stmt_li {
-      match stmt {
-        PlStmt::Null => {}
-        PlStmt::Sql(sql) => {
-          let text = do_sql_text(sql);
-          if text.trim().is_empty() {
-            continue;
-          }
-          Box::pin(self.dispatch(DispatchReq {
-            sql: &text,
-            budget,
-            abort,
-            max_row: None,
-            param_li: Vec::new(),
-            result_fmt_li: &[],
-          }))
-          .await?;
-        }
-        PlStmt::If { branch_li, else_li } => {
-          let mut matched = false;
-          for (cond, body) in branch_li {
-            if self.do_cond_eval(plan, cond, budget, abort).await? {
-              Box::pin(self.do_stmt_run(plan, body, budget, abort)).await?;
-              matched = true;
-              break;
-            }
-          }
-          if !matched {
-            Box::pin(self.do_stmt_run(plan, else_li, budget, abort)).await?;
-          }
-        }
-        _ => {
-          return Err(pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, "DO statement"));
-        }
-      }
-    }
-    Ok(())
-  }
-
-  /// Evaluates one `IF` condition through the session and returns its truth.
-  pub(super) async fn do_cond_eval(
-    &mut self,
-    plan: &DoPlan,
-    cond: &PlExprAst,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> PgResult<bool> {
-    let expr_text = cond.span.slice(plan.body_src.as_str());
-    let sql = format!("SELECT ({expr_text})");
-    Box::pin(self.dispatch(DispatchReq {
-      sql: &sql,
-      budget,
-      abort,
-      max_row: None,
-      param_li: Vec::new(),
-      result_fmt_li: &[],
-    }))
-    .await?;
-    // Planned query results are packed into the flat output buffers; only
-    // maintenance statements fill the row vector.
-    let cell = self
-      .out_flat_span_li
-      .first()
-      .filter(|(start, _)| *start != FLAT_NULL_START)
-      .and_then(|(start, len)| {
-        self
-          .out_flat_buf
-          .get(*start as usize..start.saturating_add(*len) as usize)
-      })
-      .or_else(|| {
-        self
-          .out_row_li
-          .first()
-          .and_then(|row| row.first())
-          .and_then(|value| value.as_deref())
-      });
-    Ok(matches!(cell, Some(b"t" | b"true" | b"TRUE" | b"1")))
   }
 }

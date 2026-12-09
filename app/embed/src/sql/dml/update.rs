@@ -21,6 +21,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
     slot,
     sys_host,
     param_li,
+    cte_state,
   } = ctx;
   let table = bridge.table_meta(update.table_id)?;
   let handle = handle_col(&table);
@@ -31,7 +32,17 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
     .unwrap_or_default();
   let mut from_row_li: Vec<Vec<DataRow>> = Vec::with_capacity(from_plan_id_li.len());
   for pid in from_plan_id_li {
-    from_row_li.push(execute_query_plan(bridge, plan, param_li.to_vec(), Some(pid), None).await?);
+    from_row_li.push(
+      execute_query_plan_with_cte(
+        bridge,
+        plan,
+        param_li.to_vec(),
+        Some(pid),
+        None,
+        Some(cte_state),
+      )
+      .await?,
+    );
   }
 
   let filter_expr_li: Vec<ExprId> = update.filter.into_iter().collect();
@@ -39,24 +50,16 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
   let filter_slot = if filter_correlated {
     slot.clone()
   } else {
-    slot_with_subquery_li(bridge, plan, plan_ref, slot, update.filter, param_li).await?
+    slot_with_subquery_li(&ctx, update.filter).await?
   };
-  let returning_slot = slot_with_range_subquery_li(
-    bridge,
-    plan,
-    plan_ref,
-    slot,
-    update.returning_li.clone(),
-    param_li,
-  )
-  .await?;
+  let returning_slot = slot_with_range_subquery_li(&ctx, update.returning_li.clone()).await?;
   let assignment_li = assignment_li(plan_ref, update.assignment_li.clone())?;
   let assignment_expr_li: Vec<_> = assignment_li.iter().map(|item| item.value).collect();
   let assignment_correlated = subquery_uses_outer(plan_ref, &assignment_expr_li);
   let assignment_subquery_li = if assignment_correlated {
     Vec::new()
   } else {
-    subquery_value_li(bridge, plan, plan_ref, &assignment_expr_li, param_li, None).await?
+    subquery_value_li(&ctx, &assignment_expr_li, None).await?
   };
   let mut assignment_slot = slot.clone();
   assignment_slot.subquery_li = assignment_subquery_li;
@@ -82,31 +85,10 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
     && !has_partial_unique;
   let need_pl_session = has_trigger || has_check || has_generated || has_partial_unique;
   let store_li = collect_target_store_li(bridge, &table, handle)?;
-  let loaded_name_li = if has_trigger {
-    store_li
-      .iter()
-      .map(|(name, ..)| name.to_ascii_lowercase())
-      .collect()
+  let mut pl_host = if need_pl_session {
+    bridge.routine_host()
   } else {
-    Vec::new()
-  };
-  let (mut pl_host, pl_base) = if need_pl_session {
-    let (host, baseline) = build_pl_host_scoped(PlHostBuildReq {
-      engine: bridge.engine,
-      auth: bridge.auth,
-      bypass_rls: bridge.bypass_rls,
-      txn: &mut txn,
-      budget: bridge.budget,
-      guc: bridge.guc,
-      now_micro: bridge.stmt_now_micro,
-      loaded_name_li: &loaded_name_li,
-      all_table_meta: has_trigger,
-      trigger_table_id: has_trigger.then(|| table.table_id.get()),
-    })
-    .await?;
-    (Some(host), baseline)
-  } else {
-    (None, PlHostBaseline::default())
+    None
   };
   let mut capture = if has_trigger {
     TransitionCapture::new(true, true, bridge.engine.exec.work_mem)
@@ -116,7 +98,8 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
   let mut spill = HioSpill::default();
 
   if has_trigger && let Some(host) = pl_host.as_mut() {
-    bridge
+    drop(txn);
+    let trigger_res = bridge
       .engine
       .tier2
       .fire_statement_with_host(StmtTriggerReq {
@@ -131,8 +114,9 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
         budget: bridge.budget,
         abort: bridge.abort,
       })
-      .await
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+      .await;
+    txn = bridge.txn.lock().await;
+    trigger_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
 
   let target_col_li: Vec<ColId> = assignment_li.iter().map(|a| a.col_id).collect();
@@ -221,15 +205,12 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       let filter_slot_ref = if filter_correlated {
         drop(txn);
         filter_slot_row = slot_with_outer_row(
-          bridge,
-          plan,
-          plan_ref,
+          &ctx,
           OuterSlotReq {
             base: &filter_slot,
             expr_li: &filter_expr_li,
             outer_row: &eval_row,
           },
-          param_li,
         )
         .await?;
         txn = bridge.txn.lock().await;
@@ -285,15 +266,12 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       if filter_correlated {
         drop(txn);
         let fresh_filter_slot = slot_with_outer_row(
-          bridge,
-          plan,
-          plan_ref,
+          &ctx,
           OuterSlotReq {
             base: &filter_slot,
             expr_li: &filter_expr_li,
             outer_row: &eval_row,
           },
-          param_li,
         )
         .await?;
         txn = bridge.txn.lock().await;
@@ -316,15 +294,12 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
         let base_slot = assignment_slot.clone();
         drop(txn);
         assignment_slot = slot_with_outer_row(
-          bridge,
-          plan,
-          plan_ref,
+          &ctx,
           OuterSlotReq {
             base: &base_slot,
             expr_li: &assignment_expr_li,
             outer_row: &eval_row,
           },
-          param_li,
         )
         .await?;
         txn = bridge.txn.lock().await;
@@ -377,7 +352,8 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
         && let Some(img) = new_img.take()
       {
         let old_img = to_row_image(&table, &value_li);
-        let before_act = bridge
+        drop(txn);
+        let before_res = bridge
           .engine
           .tier2
           .fire_before_row(BeforeRowReq {
@@ -392,8 +368,9 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
             budget: bridge.budget,
             abort: bridge.abort,
           })
-          .await
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+          .await;
+        txn = bridge.txn.lock().await;
+        let before_act = before_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
         match before_act.action {
           Action::Skip => continue,
           Action::Proceed(rewritten) => {
@@ -575,47 +552,42 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
   }
 
   if has_trigger && let Some(host) = pl_host.as_mut() {
-    flush_after_row_li(
-      bridge,
-      &table,
-      &after_row_li,
-      host,
-      &mut capture,
-      &mut spill,
-    )
-    .await?;
-    bridge
-      .engine
-      .tier2
-      .fire_statement_with_host(StmtTriggerReq {
-        table_id: table.table_id.get(),
-        meta: &table,
-        event: Event::Update,
-        timing: Timing::After,
+    drop(txn);
+    let after_res = async {
+      flush_after_row_li(
+        bridge,
+        &table,
+        &after_row_li,
         host,
-        capture: Some(&mut capture),
-        spill: &mut spill,
-        engine: bridge.engine,
-        budget: bridge.budget,
-        abort: bridge.abort,
-      })
-      .await
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+        &mut capture,
+        &mut spill,
+      )
+      .await?;
+      bridge
+        .engine
+        .tier2
+        .fire_statement_with_host(StmtTriggerReq {
+          table_id: table.table_id.get(),
+          meta: &table,
+          event: Event::Update,
+          timing: Timing::After,
+          host,
+          capture: Some(&mut capture),
+          spill: &mut spill,
+          engine: bridge.engine,
+          budget: bridge.budget,
+          abort: bridge.abort,
+        })
+        .await
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+      Ok::<(), Box<PgDiag>>(())
+    }
+    .await;
+    after_res?;
     capture
       .clear(&mut spill)
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-  }
-  if let Some(host) = pl_host.as_mut() {
-    flush_pl_host_scoped(
-      bridge.engine,
-      host,
-      &mut txn,
-      &bridge.gin_pending,
-      bridge.budget,
-      &pl_base,
-    )
-    .await?;
   }
 
   Ok(DmlOut {

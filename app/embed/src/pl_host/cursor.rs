@@ -1,0 +1,124 @@
+//! Forward-only cursors over live executor streams.
+
+use std::{collections::VecDeque, rc::Rc};
+
+use anydb_base::OwnedDatum;
+use anydb_exec::DataRow;
+use anydb_sql_vm::{Diagnostic, Error, Result as VmResult, RoutineCursorSpi};
+use hipstr::LocalHipStr;
+
+use super::SqlOutcome;
+use crate::sql::exec_bridge::{PortalStream, pull_portal_fut};
+
+/// Forward-only cursor returned by [`super::EmbedRoutineHost`].
+pub(crate) enum EmbedCursor {
+  /// Rows materialized by a non-query statement or a closed stream.
+  Rows {
+    /// Column names of the result set.
+    col_li: Vec<LocalHipStr<'static>>,
+    /// Remaining rows.
+    row_li: VecDeque<DataRow>,
+    /// Rows fetched so far.
+    fetched: u64,
+  },
+  /// Incremental `PhysExec` stream.
+  Stream {
+    /// Executor and its context owned by the portal.
+    stream: Box<PortalStream>,
+    /// Column names of the result set.
+    col_li: Vec<LocalHipStr<'static>>,
+    /// Rows pulled but not yet handed to the VM.
+    buf: VecDeque<DataRow>,
+    /// Rows fetched so far.
+    fetched: u64,
+    /// Whether the stream reached its end.
+    done: bool,
+  },
+}
+
+impl EmbedCursor {
+  /// Builds a cursor over materialized rows.
+  pub(crate) fn rows(outcome: SqlOutcome) -> Self {
+    let col_li = outcome
+      .column_li
+      .iter()
+      .map(|col| LocalHipStr::from(col.name.clone()))
+      .collect();
+    Self::Rows {
+      col_li,
+      row_li: outcome.row_li.into_iter().collect(),
+      fetched: 0,
+    }
+  }
+
+  /// Builds a cursor over one incremental portal stream.
+  pub(crate) fn stream(stream: PortalStream, col_name_li: Rc<Vec<String>>) -> Self {
+    let col_li = col_name_li
+      .iter()
+      .map(|name| LocalHipStr::from(name.clone()))
+      .collect();
+    Self::Stream {
+      stream: Box::new(stream),
+      col_li,
+      buf: VecDeque::new(),
+      fetched: 0,
+      done: false,
+    }
+  }
+}
+
+impl RoutineCursorSpi for EmbedCursor {
+  fn col_name_li(&self) -> &[LocalHipStr<'static>] {
+    match self {
+      Self::Rows { col_li, .. } | Self::Stream { col_li, .. } => col_li,
+    }
+  }
+
+  async fn next_row(&mut self) -> VmResult<Option<Vec<OwnedDatum>>> {
+    match self {
+      Self::Rows {
+        row_li, fetched, ..
+      } => {
+        let row = row_li.pop_front();
+        if row.is_some() {
+          *fetched = fetched.saturating_add(1);
+        }
+        Ok(row)
+      }
+      Self::Stream {
+        stream,
+        buf,
+        fetched,
+        done,
+        ..
+      } => loop {
+        if let Some(row) = buf.pop_front() {
+          *fetched = fetched.saturating_add(1);
+          return Ok(Some(row));
+        }
+        if *done {
+          return Ok(None);
+        }
+        match pull_portal_fut(&mut stream.exec, &mut stream.exec_ctx).await {
+          Ok(Some(chunk)) => {
+            buf.extend(chunk.into_row_li());
+          }
+          Ok(None) => *done = true,
+          Err(err) => {
+            let diag = err.to_diag();
+            return Err(Error::Raised(Box::new(Diagnostic::new(
+              diag.sqlstate,
+              diag.message,
+            ))));
+          }
+        }
+      },
+    }
+  }
+
+  fn row_count(&self) -> u64 {
+    match self {
+      Self::Rows { fetched, .. } | Self::Stream { fetched, .. } => *fetched,
+    }
+  }
+}

@@ -17,12 +17,12 @@ use anydb_base::{
   OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType, TableId, TimeoutBudget, Tso, strinc,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, DatabaseMeta, EnumTypeMeta, GeneratedKind, IndexKind, IndexMeta,
-  SchemaFence, TableMeta,
+  ColumnMeta, ConstraintKind, EnumTypeMeta, GeneratedKind, IndexKind, IndexMeta, SchemaFence,
+  TableMeta,
 };
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
-  DataRow, Error as AnyDbExecError, EvalEnv, EvalScratch, SlotValue, cmp_datum,
+  CteStateMap, DataRow, Error as AnyDbExecError, EvalEnv, EvalScratch, SlotValue, cmp_datum,
   copy_to_text_row_li, dialect_policy, eval_expr_env, eval_expr_with_env, expr_subquery_li,
   plan_uses_outer, predicate_holds_env,
 };
@@ -44,35 +44,34 @@ use anydb_pg_proto::{
   pg_error,
 };
 use anydb_plan::{
-  BindContext, ConflictAction, CopyNode, DeleteNode, ForeignKey, InsertNode, MergeActionPlan,
-  MergeNode, MergeWhenPlan, PlanId, PlanIr, PlanNode, PlanRef, ReturningOldNew, RoleContext,
-  SubqueryKind, SystemColumn, UpdateNode,
+  ConflictAction, CopyNode, DeleteNode, ForeignKey, InsertNode, MergeActionPlan, MergeNode,
+  MergeWhenPlan, PlanId, PlanIr, PlanNode, PlanRef, ReturningOldNew, SubqueryKind, SystemColumn,
+  UpdateNode,
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::MergeMatch;
-use anydb_store::{SqlTxn, TableStore, encode_row};
+use anydb_store::{SqlTxn, TableStore};
 use anydb_sysview::PgSysViewProvider;
-use anydb_trigger::{Action, Event, RowImage, Timing, TransitionCapture, TriggerMeta};
+use anydb_trigger::{Action, Event, RowImage, Timing, TransitionCapture};
 use hio_sync::AbortToken;
-use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashSet, HashSetExt};
 use itoa::Buffer;
 
 use super::{
   exec_bridge::{
-    BridgeCtx, PgHost, assignment_li, build_sys_host_for_part, col_ref_li, encode_pk_handle,
-    exec_diag, execute_query_plan, execute_query_plan_outer, expr_ref_li, extract_dml_pk_range_li,
-    extract_pk_point_handle_li, flush_exec_host, from_row_image, handle_col, internal, pk_col_li,
-    prepare_exec_host, row_handle_for_insert, select_dml_secondary_index, store_diag, to_row_image,
+    BridgeCtx, PgHost, assignment_li, col_ref_li, encode_pk_handle, exec_diag, execute_query_plan,
+    execute_query_plan_with_cte, expr_ref_li, extract_dml_pk_range_li, extract_pk_point_handle_li,
+    from_row_image, handle_col, internal, pk_col_li, prepare_exec_host, row_handle_for_insert,
+    select_dml_secondary_index, store_diag, to_row_image,
   },
-  pinned, util,
+  pinned,
 };
 use crate::{
   engine::{DEFAULT_SCHEMA_ID, EngineCtx, auto_id_key_for_column},
-  pl_host::{PlMemTable, PlSessionHost},
+  pl_host::EmbedRoutineHost,
   tier2::{
-    AfterRowReq, BeforeRowReq, GinPending, HioSpill, StmtTriggerReq, Tier2State,
-    datum_to_part_value, recompute_generated_with_host,
+    AfterRowReq, BeforeRowReq, HioSpill, StmtTriggerReq, Tier2State, datum_to_part_value,
+    recompute_generated_with_host,
   },
 };
 
@@ -86,7 +85,6 @@ mod encode;
 mod insert;
 mod merge;
 mod partition;
-mod pl_host_bridge;
 mod returning;
 mod target;
 mod trigger;
@@ -101,18 +99,16 @@ use conflict::{
 pub(crate) use constraint::validate_fast_update_row;
 use constraint::{ValidateReq, validate_row_constraint};
 use copy::run_copy;
-use default::apply_default_li;
+use default::{
+  apply_default_li, recompute_generated_row_li, reject_generated_insert,
+  reject_generated_update_col,
+};
 use delete::run_delete;
 pub(crate) use encode::{coerce_for_column, col_pos_map, remap_row_if_needed};
-use encode::{
-  col_set, col_value, full_row, remap_col_li, row_value_li, same_col_set, value_row_eq,
-};
+use encode::{col_set, col_value, full_row, remap_col_li, row_value_li, same_col_set};
 use insert::{InsertReq, run_insert};
 use merge::run_merge;
 use partition::{collect_target_store_li, resolve_target_partition};
-use pl_host_bridge::{PlHostBaseline, PlHostBuildReq, build_pl_host_scoped, flush_pl_host_scoped};
-pub(crate) use pl_host_bridge::{build_pl_host, flush_pl_host};
-pub(crate) use returning::append_sys_col;
 use returning::{ReturningReq, combine_extra_row_li, returning_row};
 use target::{LockRefreshReq, TargetFetchReq, load_dml_target_row_li, lock_and_refresh_dml_row};
 use trigger::{AfterRowPending, flush_after_row_li};
@@ -149,13 +145,15 @@ pub(crate) struct CopyInPayload {
   pub col_cnt: usize,
 }
 
-struct DmlExecCtx<'a> {
+#[derive(Clone, Copy)]
+pub(super) struct DmlExecCtx<'a> {
   pub(super) bridge: &'a BridgeCtx<'a>,
   pub(super) plan: &'a PlanIr,
   pub(super) plan_ref: &'a PlanRef<'a>,
   pub(super) slot: &'a SlotValue,
   pub(super) sys_host: Option<&'a PgHost>,
   pub(super) param_li: &'a [OwnedDatum],
+  pub(super) cte_state: &'a CteStateMap,
 }
 
 /// Output of one DML or `COPY` execution.
@@ -192,15 +190,13 @@ pub(super) fn txn_xid(txn: &SqlTxn) -> u32 {
     .max(1)
 }
 
-/// Configuration for building one synchronous PL/pgSQL host.
-#[derive(Clone, Copy)]
-pub(crate) struct PlHostCfg {
-  /// Whether to load every row of the database tables.
-  pub full_snapshot: bool,
-  /// Statement budget forwarded to catalog reads and sequence refills.
-  pub budget: TimeoutBudget,
-  /// Statement timestamp shared by every host expression.
-  pub now_micro: i64,
+struct DmlRunReq<'a> {
+  bridge: &'a BridgeCtx<'a>,
+  plan: &'a PlanIr,
+  root: PlanId,
+  param_li: &'a [OwnedDatum],
+  defer_autoid: bool,
+  raw_sql: &'a str,
 }
 
 /// Executes `INSERT`, `UPDATE`, `DELETE`, `MERGE`, or `COPY` plans.
@@ -212,20 +208,73 @@ pub(crate) async fn run_dml(
   defer_autoid: bool,
   raw_sql: &str,
 ) -> PgResult<DmlOut> {
+  let empty = HashMap::default();
+  run_dml_inner(
+    DmlRunReq {
+      bridge,
+      plan,
+      root,
+      param_li,
+      defer_autoid,
+      raw_sql,
+    },
+    &empty,
+  )
+  .await
+}
+
+/// Executes one DML plan node with materialized data-modifying CTE state.
+pub(crate) async fn run_dml_cte(
+  bridge: &BridgeCtx<'_>,
+  plan: &PlanIr,
+  root: PlanId,
+  param_li: &[OwnedDatum],
+  cte_state: &CteStateMap,
+) -> PgResult<DmlOut> {
+  run_dml_inner(
+    DmlRunReq {
+      bridge,
+      plan,
+      root,
+      param_li,
+      defer_autoid: false,
+      raw_sql: "",
+    },
+    cte_state,
+  )
+  .await
+}
+
+async fn run_dml_inner(req: DmlRunReq<'_>, cte_state: &CteStateMap) -> PgResult<DmlOut> {
+  let DmlRunReq {
+    bridge,
+    plan,
+    root,
+    param_li,
+    defer_autoid,
+    raw_sql,
+  } = req;
   if root == plan.root() {
-    super::exec_bridge::check_plan_table_priv(bridge.engine, bridge.auth, bridge.catalog, plan)?;
+    super::exec_bridge::check_plan_table_priv(
+      bridge.engine,
+      bridge.auth,
+      bridge.catalog.as_deref(),
+      plan,
+    )?;
   }
   let Some(node) = plan.node(root).cloned() else {
     return Err(internal("plan node is missing"));
   };
-  // A data-modifying CTE attached to a DML root runs before the main
-  // statement, exactly like the query path's pre-pass.
+  // Data-modifying CTEs attached to a DML root run in declaration order,
+  // publishing each `RETURNING` row set so later CTEs and the main DML see them.
+  let mut local_cte = cte_state.clone();
   if root == plan.root() {
     for &(cte_plan, _) in &plan.dml_cte_li {
       if cte_plan == root {
         continue;
       }
-      Box::pin(run_dml(bridge, plan, cte_plan, param_li, false, "")).await?;
+      let out = Box::pin(run_dml_cte(bridge, plan, cte_plan, param_li, &local_cte)).await?;
+      local_cte.insert(cte_plan, Rc::new(RefCell::new(Some(out.row_li))));
     }
   }
   let plan_ref = PlanIr::as_ref(plan);
@@ -233,61 +282,34 @@ pub(crate) async fn run_dml(
     param_li: param_li.to_vec(),
     ..SlotValue::default()
   };
-  let (ext_pl_host, sys_host) = pinned(|| prepare_exec_host(bridge, &plan_ref)).await?;
+  let (sys_host, _spi_cache) = pinned(|| prepare_exec_host(bridge, &plan_ref)).await?;
+  let ctx = DmlExecCtx {
+    bridge,
+    plan,
+    plan_ref: &plan_ref,
+    slot: &slot,
+    sys_host: sys_host.as_deref(),
+    param_li,
+    cte_state: &local_cte,
+  };
   let out = match node {
     PlanNode::Insert(insert) => {
       Box::pin(run_insert(InsertReq {
-        bridge,
-        plan,
-        plan_ref: &plan_ref,
-        slot: &slot,
-        sys_host: sys_host.as_deref(),
-        param_li,
+        ctx,
         insert: &insert,
         defer_autoid,
       }))
       .await
     }
-    PlanNode::Update(update) => {
-      Box::pin(run_update(
-        DmlExecCtx {
-          bridge,
-          plan,
-          plan_ref: &plan_ref,
-          slot: &slot,
-          sys_host: sys_host.as_deref(),
-          param_li,
-        },
-        &update,
-      ))
-      .await
-    }
-    PlanNode::Delete(delete) => {
-      Box::pin(run_delete(
-        DmlExecCtx {
-          bridge,
-          plan,
-          plan_ref: &plan_ref,
-          slot: &slot,
-          sys_host: sys_host.as_deref(),
-          param_li,
-        },
-        &delete,
-      ))
-      .await
-    }
-    PlanNode::Merge(merge) => {
-      Box::pin(run_merge(bridge, plan, &plan_ref, &slot, param_li, &merge)).await
-    }
+    PlanNode::Update(update) => Box::pin(run_update(ctx, &update)).await,
+    PlanNode::Delete(delete) => Box::pin(run_delete(ctx, &delete)).await,
+    PlanNode::Merge(merge) => Box::pin(run_merge(ctx, &merge)).await,
     PlanNode::Copy(copy) => {
       Box::pin(run_copy(bridge, plan, &plan_ref, param_li, &copy, raw_sql)).await
     }
     _ => Err(internal("unexpected DML node")),
   }?;
-  // Release the system host (which keeps a clone of the PL host cell) before
-  // flushing, otherwise the staged SPI write set is dropped silently.
   drop(sys_host);
-  pinned(|| flush_exec_host(bridge, ext_pl_host)).await?;
   Ok(out)
 }
 
@@ -296,16 +318,12 @@ pub(crate) async fn run_dml(
 /// DML filters run outside the generic query pipeline, so an uncorrelated
 /// `WHERE col = (SELECT ...)` needs its subquery result published here.
 pub(super) async fn slot_with_subquery_li(
-  bridge: &BridgeCtx<'_>,
-  plan: &PlanIr,
-  plan_ref: &PlanRef<'_>,
-  slot: &SlotValue,
+  ctx: &DmlExecCtx<'_>,
   expr: Option<ExprId>,
-  param_li: &[OwnedDatum],
 ) -> PgResult<SlotValue> {
-  let mut out = slot.clone();
+  let mut out = ctx.slot.clone();
   if let Some(expr) = expr {
-    let subquery_li = subquery_value_li(bridge, plan, plan_ref, &[expr], param_li, None).await?;
+    let subquery_li = subquery_value_li(ctx, &[expr], None).await?;
     if !subquery_li.is_empty() {
       out.subquery_li = subquery_li;
     }
@@ -315,19 +333,16 @@ pub(super) async fn slot_with_subquery_li(
 
 /// Pre-evaluates the subqueries of one `RETURNING` expression range.
 pub(super) async fn slot_with_range_subquery_li(
-  bridge: &BridgeCtx<'_>,
-  plan: &PlanIr,
-  plan_ref: &PlanRef<'_>,
-  slot: &SlotValue,
+  ctx: &DmlExecCtx<'_>,
   range: Range<u32>,
-  param_li: &[OwnedDatum],
 ) -> PgResult<SlotValue> {
-  let expr_li = plan_ref
+  let expr_li = ctx
+    .plan_ref
     .expr_ref_li
     .get(range.start as usize..range.end as usize)
     .unwrap_or_default();
-  let subquery_li = subquery_value_li(bridge, plan, plan_ref, expr_li, param_li, None).await?;
-  let mut out = slot.clone();
+  let subquery_li = subquery_value_li(ctx, expr_li, None).await?;
+  let mut out = ctx.slot.clone();
   if !subquery_li.is_empty() {
     out.subquery_li = subquery_li;
   }
@@ -341,37 +356,28 @@ pub(super) async fn slot_with_range_subquery_li(
 /// subquery that reads the row being written is evaluated with `outer_row`
 /// bound; without one such a subquery would silently read `NULL` columns.
 pub(super) async fn subquery_value_li(
-  bridge: &BridgeCtx<'_>,
-  plan: &PlanIr,
-  plan_ref: &PlanRef<'_>,
+  ctx: &DmlExecCtx<'_>,
   expr_li: &[ExprId],
-  param_li: &[OwnedDatum],
   outer_row: Option<&[OwnedDatum]>,
 ) -> PgResult<Vec<OwnedDatum>> {
   let mut out: Vec<OwnedDatum> = Vec::new();
   for &expr in expr_li {
-    for reference in expr_subquery_li(plan_ref, expr) {
-      if outer_row.is_none() && plan_uses_outer(plan_ref, reference.plan) {
+    for reference in expr_subquery_li(ctx.plan_ref, expr) {
+      if outer_row.is_none() && plan_uses_outer(ctx.plan_ref, reference.plan) {
         return Err(pg_error(
           SQLSTATE_FEATURE_NOT_SUPPORTED,
           "correlated subquery needs an enclosing DML row",
         ));
       }
-      let row_li = match outer_row {
-        Some(row) => {
-          execute_query_plan_outer(
-            bridge,
-            plan,
-            param_li.to_vec(),
-            reference.plan,
-            row.to_vec(),
-          )
-          .await?
-        }
-        None => {
-          execute_query_plan(bridge, plan, param_li.to_vec(), Some(reference.plan), None).await?
-        }
-      };
+      let row_li = execute_query_plan_with_cte(
+        ctx.bridge,
+        ctx.plan,
+        ctx.param_li.to_vec(),
+        Some(reference.plan),
+        outer_row.map(<[OwnedDatum]>::to_vec),
+        Some(ctx.cte_state),
+      )
+      .await?;
       let value = match reference.kind {
         SubqueryKind::Scalar => {
           if row_li.len() > 1 {
@@ -426,11 +432,8 @@ pub(super) struct OuterSlotReq<'a> {
 /// The caller must release the transaction guard before awaiting this helper,
 /// because compiling the subquery locks the same transaction.
 pub(super) async fn slot_with_outer_row(
-  bridge: &BridgeCtx<'_>,
-  plan: &PlanIr,
-  plan_ref: &PlanRef<'_>,
+  ctx: &DmlExecCtx<'_>,
   req: OuterSlotReq<'_>,
-  param_li: &[OwnedDatum],
 ) -> PgResult<SlotValue> {
   let OuterSlotReq {
     base,
@@ -438,8 +441,7 @@ pub(super) async fn slot_with_outer_row(
     outer_row,
   } = req;
   let mut out = base.clone();
-  out.subquery_li =
-    subquery_value_li(bridge, plan, plan_ref, expr_li, param_li, Some(outer_row)).await?;
+  out.subquery_li = subquery_value_li(ctx, expr_li, Some(outer_row)).await?;
   Ok(out)
 }
 

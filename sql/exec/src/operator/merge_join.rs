@@ -619,9 +619,10 @@ impl SubqueryExec {
   ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialized = true;
-      let mut subquery_li: Vec<OwnedDatum> = Vec::new();
       // Scalar and EXISTS results are published before any `IN` comparison so
       // `(SELECT expr) IN (SELECT ...)` sees the already-evaluated left value.
+      // Update the shared cell in place per slot so nested `SubqueryExec` nodes
+      // sharing `self.subquery` do not have their populated slots overwritten.
       for in_pass in [false, true] {
         for plan in &mut self.plan_li {
           if (plan.kind == SubqueryKind::In) != in_pass {
@@ -661,20 +662,15 @@ impl SubqueryExec {
             SubqueryKind::RowIn => row_in_value(&plan.left_li, &[], &row_li, ctx)?,
             SubqueryKind::Array => array_value(plan.elem_ty, &row_li)?,
           };
-          if subquery_li.len() <= plan.index {
-            subquery_li.resize(plan.index.saturating_add(1), OwnedDatum::Null);
+          let mut shared = self.subquery.borrow_mut();
+          if shared.len() <= plan.index {
+            shared.resize(plan.index.saturating_add(1), OwnedDatum::Null);
           }
-          if let Some(slot) = subquery_li.get_mut(plan.index) {
+          if let Some(slot) = shared.get_mut(plan.index) {
             *slot = value;
           }
-          let mut shared = self.subquery.borrow_mut();
-          if shared.len() < subquery_li.len() {
-            shared.resize(subquery_li.len(), OwnedDatum::Null);
-          }
-          shared.clone_from(&subquery_li);
         }
       }
-      *self.subquery.borrow_mut() = subquery_li;
     }
     Box::pin(self.input.next_chunk(ctx)).await
   }

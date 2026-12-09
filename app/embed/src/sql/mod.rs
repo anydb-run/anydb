@@ -15,11 +15,12 @@ use crate::{
   cluster::{SessionActivity, SessionCancel, embedded_pid},
   config::DEFAULT_USAGE_FLUSH_MS,
 };
-mod ddl;
+pub(crate) mod ddl;
 pub(crate) mod dml;
 pub(crate) mod exec_bridge;
 mod portal_stream;
 mod repl_pub;
+pub(crate) use tier2::SessionStmtTriggerReq;
 pub(crate) mod util;
 
 use core::{
@@ -67,10 +68,7 @@ use anydb_plan::{
   BindContext, CatalogView, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta,
   RoleContext, StmtKind, opt::prune_columns, resolve_role_member,
 };
-use anydb_plpgsql::{
-  ExprAst as PlExprAst, FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece,
-  Stmt as PlStmt, parse_do,
-};
+use anydb_plpgsql::{ExprAst as PlExprAst, Stmt as PlStmt};
 use anydb_plugin_spi::PluginScope;
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOutcome};
 use anydb_sysview::{GucWrite, ReplicationSlotMeta};
@@ -89,13 +87,13 @@ use zmij::Buffer as ZmijBuffer;
 
 use self::{
   ddl::try_exec_ddl,
-  dml::{CopyInPayload, CopyOutPayload, build_pl_host, flush_pl_host, run_dml},
+  dml::{CopyInPayload, CopyOutPayload, run_dml},
   exec_bridge::{
     AnalyzeTarget, BridgeCtx, FastFence, PointSelectFastPlan, PointUpdateFastPlan, PortalStream,
     StreamInit, check_plan_table_priv, execute_analyze, execute_explain,
     execute_point_select_autocommit, execute_point_select_fast, execute_point_update_fast,
-    execute_query_plan_rc, flush_exec_host, is_schema_fence_err, prepare_query_stream_rc,
-    pull_portal_fut, store_diag,
+    execute_query_plan_rc, is_schema_fence_err, prepare_query_stream_rc, pull_portal_fut,
+    store_diag,
   },
   repl_pub::try_exec_repl_pub_query,
 };

@@ -9,7 +9,7 @@ pub(super) use super::{
   diag::{exec_diag, internal, is_schema_fence_err, now_sec, plan_diag_err, store_diag},
   explain::{collect_expr_col, compute_scan_used_slot_li, unique_plan_parent},
   gin::{GinPushdown, build_gin_pushdown, eval_slot_val, plan_has_tsvector_match},
-  host::{advisory_session_of, build_sys_host_if_needed_with_pl, plan_uses_ext},
+  host::{build_sys_host_if_needed_with_pl, plan_uses_ext},
   leaf::{LeafPlan, make_leaf_fn},
   leaf_sub::{
     SubLeafCfg, SysScanCfg, build_sub_leaf, build_sys_scan_exec, collect_conjunct_li,

@@ -379,6 +379,12 @@ impl FilterExec {
         }
       }
       if !keep.is_empty() {
+        if self.out_ty.is_empty() {
+          return Ok(Some(DataChunk::from_row_li(
+            Vec::new(),
+            vec![Vec::new(); keep.len()],
+          )?));
+        }
         let mut col_li: Vec<Vec<OwnedDatum>> = Vec::with_capacity(chunk.col_len());
         for col in 0..chunk.col_len() {
           let lane = chunk.col_slice(col).unwrap_or(&[]);
@@ -495,6 +501,13 @@ impl ProjectExec {
           });
         }
       }
+    }
+    if self.out_ty.is_empty() {
+      let row_cnt = out_col_li.first().map_or(chunk.row_len(), Vec::len);
+      return Ok(Some(DataChunk::from_row_li(
+        Vec::new(),
+        vec![Vec::new(); row_cnt],
+      )?));
     }
     Ok(Some(DataChunk::from_column(self.out_ty.clone(), out_col_li)?))
   }

@@ -15,7 +15,7 @@ pub(crate) struct TriggerHostImpl<'a> {
   /// Registered routines, scoped by tenant and database.
   pub(crate) func_li: &'a RefCell<FuncMap>,
   /// Transactional SQL host.
-  pub(crate) host: &'a mut PlSessionHost,
+  pub(crate) host: &'a mut EmbedRoutineHost,
   /// Declarative partition registry.
   pub(crate) part_map: &'a RefCell<PartMap>,
   /// Target relation metadata.
@@ -221,7 +221,7 @@ impl TriggerHost for TriggerHostImpl<'_> {
 }
 
 pub(crate) async fn mount_transition_li<S: TransitionSpill>(
-  host: &mut PlSessionHost,
+  host: &mut EmbedRoutineHost,
   meta: &TableMeta,
   transition: Option<&TransitionTable<'_, S>>,
 ) -> Result<Vec<String>, Tier2Error> {
@@ -254,7 +254,7 @@ pub(crate) async fn mount_transition_li<S: TransitionSpill>(
   Ok(mounted)
 }
 
-pub(crate) fn unmount_transition_li(host: &mut PlSessionHost, mounted: &[String]) {
+pub(crate) fn unmount_transition_li(host: &mut EmbedRoutineHost, mounted: &[String]) {
   for alias in mounted {
     host.unmount_transition_table(alias);
   }

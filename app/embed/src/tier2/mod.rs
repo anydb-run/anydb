@@ -64,8 +64,9 @@ use anydb_trigger::{
   Timing, TransitionCapture, TransitionName, TransitionSpill, TransitionTable, TriggerHost,
   TriggerMeta, TriggerRunner, TriggerSet,
 };
+pub(crate) use function::SqlCallArgs;
 use hio::fs as hio_fs;
-use hio_sync::{AbortSource, AbortToken, Notify};
+use hio_sync::{AbortToken, Notify};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 use itoa::Buffer as ItoaBuffer;
@@ -82,7 +83,7 @@ pub use util::*;
 use crate::{
   catalog_store::LoadedDb,
   engine::{EngineCtx, SequenceEvalGuard},
-  pl_host::PlSessionHost,
+  pl_host::EmbedRoutineHost,
   sql::{
     dml::coerce_for_column,
     resolve_type_and_elem,

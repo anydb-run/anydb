@@ -16,6 +16,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
     slot,
     sys_host,
     param_li,
+    cte_state,
   } = ctx;
   let table = bridge.table_meta(delete.table_id)?;
   let handle = handle_col(&table);
@@ -26,7 +27,17 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
     .unwrap_or_default();
   let mut using_row_li: Vec<Vec<DataRow>> = Vec::with_capacity(using_plan_id_li.len());
   for pid in using_plan_id_li {
-    using_row_li.push(execute_query_plan(bridge, plan, param_li.to_vec(), Some(pid), None).await?);
+    using_row_li.push(
+      execute_query_plan_with_cte(
+        bridge,
+        plan,
+        param_li.to_vec(),
+        Some(pid),
+        None,
+        Some(cte_state),
+      )
+      .await?,
+    );
   }
 
   let filter_expr_li: Vec<ExprId> = delete.filter.into_iter().collect();
@@ -34,47 +45,18 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
   let filter_slot = if filter_correlated {
     slot.clone()
   } else {
-    slot_with_subquery_li(bridge, plan, plan_ref, slot, delete.filter, param_li).await?
+    slot_with_subquery_li(&ctx, delete.filter).await?
   };
-  let returning_slot = slot_with_range_subquery_li(
-    bridge,
-    plan,
-    plan_ref,
-    slot,
-    delete.returning_li.clone(),
-    param_li,
-  )
-  .await?;
+  let returning_slot = slot_with_range_subquery_li(&ctx, delete.returning_li.clone()).await?;
   let mut txn = bridge.txn.lock().await;
   let cur_xid = txn_xid(&txn);
   let has_trigger = needs_pl_host(bridge.engine, &table);
   let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
   let store_li = collect_target_store_li(bridge, &table, handle)?;
-  let loaded_name_li = if has_trigger {
-    store_li
-      .iter()
-      .map(|(name, ..)| name.to_ascii_lowercase())
-      .collect()
+  let mut pl_host = if has_trigger {
+    bridge.routine_host()
   } else {
-    Vec::new()
-  };
-  let (mut pl_host, pl_base) = if has_trigger {
-    let (host, baseline) = build_pl_host_scoped(PlHostBuildReq {
-      engine: bridge.engine,
-      auth: bridge.auth,
-      bypass_rls: bridge.bypass_rls,
-      txn: &mut txn,
-      budget: bridge.budget,
-      guc: bridge.guc,
-      now_micro: bridge.stmt_now_micro,
-      loaded_name_li: &loaded_name_li,
-      all_table_meta: has_trigger,
-      trigger_table_id: has_trigger.then(|| table.table_id.get()),
-    })
-    .await?;
-    (Some(host), baseline)
-  } else {
-    (None, PlHostBaseline::default())
+    None
   };
   let mut capture = if has_trigger {
     TransitionCapture::new(true, true, bridge.engine.exec.work_mem)
@@ -84,7 +66,8 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
   let mut spill = HioSpill::default();
 
   if has_trigger && let Some(host) = pl_host.as_mut() {
-    bridge
+    drop(txn);
+    let trigger_res = bridge
       .engine
       .tier2
       .fire_statement_with_host(StmtTriggerReq {
@@ -99,8 +82,9 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
         budget: bridge.budget,
         abort: bridge.abort,
       })
-      .await
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+      .await;
+    txn = bridge.txn.lock().await;
+    trigger_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
 
   for (_, meta, _) in &store_li {
@@ -168,15 +152,12 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
       let filter_slot_ref = if filter_correlated {
         drop(txn);
         filter_slot_row = slot_with_outer_row(
-          bridge,
-          plan,
-          plan_ref,
+          &ctx,
           OuterSlotReq {
             base: &filter_slot,
             expr_li: &filter_expr_li,
             outer_row: &eval_row,
           },
-          param_li,
         )
         .await?;
         txn = bridge.txn.lock().await;
@@ -223,15 +204,12 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
       if filter_correlated {
         drop(txn);
         let fresh_filter_slot = slot_with_outer_row(
-          bridge,
-          plan,
-          plan_ref,
+          &ctx,
           OuterSlotReq {
             base: &filter_slot,
             expr_li: &filter_expr_li,
             outer_row: &eval_row,
           },
-          param_li,
         )
         .await?;
         txn = bridge.txn.lock().await;
@@ -252,7 +230,8 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
       let old_img = if has_trigger {
         let img = to_row_image(&table, &value_li);
         if let Some(host) = pl_host.as_mut() {
-          let before_act = bridge
+          drop(txn);
+          let before_res = bridge
             .engine
             .tier2
             .fire_before_row(BeforeRowReq {
@@ -267,8 +246,9 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
               budget: bridge.budget,
               abort: bridge.abort,
             })
-            .await
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+            .await;
+          txn = bridge.txn.lock().await;
+          let before_act = before_res.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
           if matches!(before_act.action, Action::Skip) {
             continue;
           }
@@ -323,45 +303,42 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
   }
 
   if has_trigger && let Some(host) = pl_host.as_mut() {
-    flush_after_row_li(
-      bridge,
-      &table,
-      &after_row_li,
-      host,
-      &mut capture,
-      &mut spill,
-    )
-    .await?;
-    bridge
-      .engine
-      .tier2
-      .fire_statement_with_host(StmtTriggerReq {
-        table_id: table.table_id.get(),
-        meta: &table,
-        event: Event::Delete,
-        timing: Timing::After,
+    drop(txn);
+    let after_res = async {
+      flush_after_row_li(
+        bridge,
+        &table,
+        &after_row_li,
         host,
-        capture: Some(&mut capture),
-        spill: &mut spill,
-        engine: bridge.engine,
-        budget: bridge.budget,
-        abort: bridge.abort,
-      })
-      .await
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+        &mut capture,
+        &mut spill,
+      )
+      .await?;
+      bridge
+        .engine
+        .tier2
+        .fire_statement_with_host(StmtTriggerReq {
+          table_id: table.table_id.get(),
+          meta: &table,
+          event: Event::Delete,
+          timing: Timing::After,
+          host,
+          capture: Some(&mut capture),
+          spill: &mut spill,
+          engine: bridge.engine,
+          budget: bridge.budget,
+          abort: bridge.abort,
+        })
+        .await
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+      Ok::<(), Box<PgDiag>>(())
+    }
+    .await;
+    after_res?;
     capture
       .clear(&mut spill)
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    flush_pl_host_scoped(
-      bridge.engine,
-      host,
-      &mut txn,
-      &bridge.gin_pending,
-      bridge.budget,
-      &pl_base,
-    )
-    .await?;
   }
 
   Ok(DmlOut {

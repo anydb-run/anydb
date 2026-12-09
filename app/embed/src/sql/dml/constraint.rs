@@ -9,7 +9,7 @@ pub(super) struct ValidateReq<'a> {
   pub(super) fk_li: &'a [ForeignKey],
   pub(super) row: &'a [(ColId, OwnedDatum)],
   pub(super) row_img: Option<&'a RowImage>,
-  pub(super) pl_host: Option<&'a mut PlSessionHost>,
+  pub(super) pl_host: Option<&'a mut EmbedRoutineHost>,
   pub(super) txn: &'a mut SqlTxn,
 }
 

@@ -12,7 +12,7 @@ struct PartialProbe<'a> {
   row: &'a [(ColId, OwnedDatum)],
   /// Row being replaced; a candidate with this handle is not a conflict.
   handle: Option<&'a Handle>,
-  pl_host: &'a mut PlSessionHost,
+  pl_host: &'a mut EmbedRoutineHost,
 }
 
 /// One arbiter probe request against a table or partition child.
@@ -24,7 +24,7 @@ pub(super) struct ConflictProbe<'a> {
   pub(super) handle: Option<&'a Handle>,
   pub(super) arbiter: Option<&'a [ColId]>,
   /// Host used to evaluate a partial-index predicate written as SQL text.
-  pub(super) pl_host: Option<&'a mut PlSessionHost>,
+  pub(super) pl_host: Option<&'a mut EmbedRoutineHost>,
 }
 
 /// Whether the table maintains a unique index with a partial predicate.
@@ -227,7 +227,7 @@ pub(super) struct UpdateProbe<'a> {
 /// introduce, ignoring the row currently being replaced.
 pub(super) async fn find_update_conflict(
   probe: UpdateProbe<'_>,
-  pl_host: &mut PlSessionHost,
+  pl_host: &mut EmbedRoutineHost,
   txn: &mut SqlTxn,
 ) -> PgResult<Option<String>> {
   let UpdateProbe {
@@ -284,7 +284,7 @@ pub(super) async fn check_partial_unique(
   row: &[(ColId, OwnedDatum)],
   exclude: Option<&Handle>,
   skip_col_li: Option<&[ColId]>,
-  pl_host: &mut PlSessionHost,
+  pl_host: &mut EmbedRoutineHost,
   txn: &mut SqlTxn,
 ) -> PgResult<()> {
   let table = store.meta();
@@ -320,7 +320,7 @@ pub(super) async fn check_update_partial_unique(
   store: &TableStore,
   row: &[(ColId, OwnedDatum)],
   exclude: Option<&Handle>,
-  pl_host: &mut PlSessionHost,
+  pl_host: &mut EmbedRoutineHost,
   txn: &mut SqlTxn,
 ) -> PgResult<()> {
   check_partial_unique(store, row, exclude, None, pl_host, txn).await
@@ -332,7 +332,7 @@ pub(super) async fn check_insert_partial_unique(
   store: &TableStore,
   row: &[(ColId, OwnedDatum)],
   arbiter: Option<&[ColId]>,
-  pl_host: &mut PlSessionHost,
+  pl_host: &mut EmbedRoutineHost,
   txn: &mut SqlTxn,
 ) -> PgResult<()> {
   let Some(arbiter) = arbiter.filter(|col_li| !col_li.is_empty()) else {
@@ -371,7 +371,7 @@ fn keys_equal(
 
 /// Evaluates one partial-index predicate against a row image.
 fn predicate_holds(
-  pl_host: &mut PlSessionHost,
+  pl_host: &mut EmbedRoutineHost,
   table: &TableMeta,
   pred_sql: &str,
   row_img: &RowImage,

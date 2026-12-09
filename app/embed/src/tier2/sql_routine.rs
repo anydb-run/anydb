@@ -132,6 +132,43 @@ pub(crate) fn pl_sig_key_in(func: &CompiledFunction, default_schema: &str) -> Fu
   }
 }
 
+/// Picks the closest matching SQL routine overload for `arity` and optional `arg_li`.
+pub(crate) fn pick_best_sql_overload<'a>(
+  cand_li: &[&'a SqlRoutine],
+  arity: usize,
+  arg_li: Option<&[OwnedDatum]>,
+) -> Option<&'a SqlRoutine> {
+  let mut best: Option<(u32, &'a SqlRoutine)> = None;
+  for &routine in cand_li {
+    if routine.returns_set || routine.arg_ty_li.len() != arity {
+      continue;
+    }
+    let Some(args) = arg_li else {
+      return Some(routine);
+    };
+    let mut score = 0_u32;
+    let mut matched = true;
+    for (arg, (param_ty, elem_ty)) in args
+      .iter()
+      .zip(routine.arg_ty_li.iter().zip(&routine.arg_elem_ty_li))
+    {
+      let Some(part) = score_arg_type_match(arg, *param_ty, *elem_ty) else {
+        matched = false;
+        break;
+      };
+      score = score.saturating_add(part);
+    }
+    if matched
+      && best
+        .as_ref()
+        .is_none_or(|(best_score, _)| score > *best_score)
+    {
+      best = Some((score, routine));
+    }
+  }
+  best.map(|(_, routine)| routine)
+}
+
 /// Picks the closest matching PL/pgSQL overload for `arg_li`.
 pub(crate) fn pick_best_pl_overload(
   cand_li: &[(&FuncSigKey, &CompiledFunction)],

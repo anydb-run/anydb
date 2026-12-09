@@ -8,13 +8,12 @@ use super::{
   prelude::*,
   *,
 };
-use crate::sql::{GucWrite, dml::run_dml};
+use crate::sql::{GucWrite, dml::run_dml_cte};
 
 /// Ownable incremental query state held inside an extended-protocol portal.
 pub(crate) struct PortalStream {
   pub(crate) exec: PhysExec,
   pub(crate) exec_ctx: ExecContext<PgDialect, PgSysViewProvider>,
-  pub(crate) pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
   pub(crate) guc_update_li: Rc<RefCell<Vec<GucWrite>>>,
   pub(crate) eval_effect: Rc<RefCell<EvalEffect>>,
   pub(crate) explicit: bool,
@@ -60,13 +59,13 @@ pub(crate) async fn prepare_query_stream_rc(
   param_li: Vec<OwnedDatum>,
   init: StreamInit,
 ) -> PgResult<PortalStream> {
-  let (pl_host_cell, sys_host) = {
+  let (sys_host, _spi_cache) = {
     let plan_ref = PlanIr::as_ref(&plan_rc);
     pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
   };
   let mut cte_state: CteStateMap = HashMap::default();
   for (cte_plan, _) in plan_rc.dml_cte_li.clone() {
-    let out = Box::pin(run_dml(ctx, &plan_rc, cte_plan, &param_li, false, "")).await?;
+    let out = Box::pin(run_dml_cte(ctx, &plan_rc, cte_plan, &param_li, &cte_state)).await?;
     cte_state.insert(cte_plan, Rc::new(RefCell::new(Some(out.row_li))));
   }
   let gin = {
@@ -96,7 +95,6 @@ pub(crate) async fn prepare_query_stream_rc(
   Ok(PortalStream {
     exec,
     exec_ctx,
-    pl_host_cell,
     guc_update_li: Rc::clone(&ctx.guc_update_li),
     eval_effect: Rc::clone(&ctx.effect),
     explicit: init.explicit,

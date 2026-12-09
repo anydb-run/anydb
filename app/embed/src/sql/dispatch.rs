@@ -235,9 +235,12 @@ impl EmbedSqlSession {
             overlay_empty = guard.overlay().is_empty();
             txn_start_ts = guard.start_ts();
           }
+          let ddl_effect = Rc::new(RefCell::new(EvalEffect::default()));
           let bridge_owned = txn_rc.as_ref().map(|rc| BridgeCtx {
-            engine: &self.engine,
+            engine: self.engine.as_ref(),
+            engine_rc: Rc::clone(&self.engine),
             auth: &self.auth,
+            auth_clone: self.auth.clone(),
             login_role_name: self.login_auth.role_name.as_str(),
             bypass_rls: self.bypass_rls,
             txn: Rc::clone(rc),
@@ -246,7 +249,8 @@ impl EmbedSqlSession {
             stmt_now_micro: self.stmt_now_micro,
             gin_pending: Rc::clone(&self.gin_pending),
             gin_pushdown_ok: false,
-            catalog: Some(catalog.as_ref()),
+            catalog: Some(Rc::clone(&catalog)),
+            transition_table_map: None,
             guc: &self.guc,
             guc_update_li: Rc::clone(&ddl_guc_update_li),
             budget,
@@ -255,13 +259,14 @@ impl EmbedSqlSession {
             backend_pid: self.backend_pid(),
             pending_sql_cpu_us: 0,
             usage_snapshot: OnceCell::new(),
-            effect: Rc::new(RefCell::new(EvalEffect::default())),
+            effect: ddl_effect,
             stale_schema: Cell::new(false),
             listening_channel_li: self.engine.tier2.listening_channel_li(
               self.tier2_id,
               self.auth.tenant_id,
               self.auth.db_id,
             ),
+            tier2_id: self.tier2_id,
           });
           Box::pin(try_exec_ddl(
             ddl::PluginDdl {

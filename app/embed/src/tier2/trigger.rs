@@ -111,7 +111,7 @@ impl Tier2State {
     let _eval_guard = SequenceEvalGuard::new(Rc::clone(&engine.sequence));
     let outcome = loop {
       let notice_cnt = host.notice_li.len();
-      host.push_sp().map_err(|err| err.to_string())?;
+      host.push_live_sp().await.map_err(|err| err.to_string())?;
       // The savepoint discards the whole phase, so rerunning every trigger in
       // it cannot duplicate an earlier trigger's staged writes.
       let attempt = self
@@ -129,12 +129,16 @@ impl Tier2State {
         .await;
       match attempt {
         Ok(fired) => {
-          host.release_sp().map_err(|err| err.to_string())?;
+          host
+            .release_live_sp()
+            .await
+            .map_err(|err| err.to_string())?;
           break Ok(fired);
         }
         Err(err) => {
           host
-            .rollback_sp()
+            .rollback_live_sp()
+            .await
             .map_err(|rollback| rollback.to_string())?;
           host.notice_li.truncate(notice_cnt);
           if !matches!(err, Tier2Error::SequenceRefill) {
@@ -175,7 +179,7 @@ impl Tier2State {
     let _eval_guard = SequenceEvalGuard::new(Rc::clone(&engine.sequence));
     let outcome = loop {
       let notice_cnt = host.notice_li.len();
-      host.push_sp().map_err(|err| err.to_string())?;
+      host.push_live_sp().await.map_err(|err| err.to_string())?;
       let attempt = if !has_trigger {
         let mut img = new.clone();
         recompute_generated_with_host(meta, &mut img, host)
@@ -208,12 +212,16 @@ impl Tier2State {
       };
       match attempt {
         Ok(action) => {
-          host.release_sp().map_err(|err| err.to_string())?;
+          host
+            .release_live_sp()
+            .await
+            .map_err(|err| err.to_string())?;
           break Ok(action);
         }
         Err(err) => {
           host
-            .rollback_sp()
+            .rollback_live_sp()
+            .await
             .map_err(|rollback| rollback.to_string())?;
           host.notice_li.truncate(notice_cnt);
           if !matches!(err, Tier2Error::SequenceRefill) {
@@ -258,7 +266,7 @@ impl Tier2State {
     let _eval_guard = SequenceEvalGuard::new(Rc::clone(&engine.sequence));
     let outcome = loop {
       let notice_cnt = host.notice_li.len();
-      host.push_sp().map_err(|err| err.to_string())?;
+      host.push_live_sp().await.map_err(|err| err.to_string())?;
       let attempt = {
         let mut trig_host = TriggerHostImpl {
           func_li: &self.func_map,
@@ -286,12 +294,16 @@ impl Tier2State {
       };
       match attempt {
         Ok(()) => {
-          host.release_sp().map_err(|err| err.to_string())?;
+          host
+            .release_live_sp()
+            .await
+            .map_err(|err| err.to_string())?;
           break Ok(());
         }
         Err(err) => {
           host
-            .rollback_sp()
+            .rollback_live_sp()
+            .await
             .map_err(|rollback| rollback.to_string())?;
           host.notice_li.truncate(notice_cnt);
           if !matches!(err, Tier2Error::SequenceRefill) {
@@ -330,50 +342,6 @@ impl Tier2State {
         .map_err(|err| err.to_string())?;
     }
     Ok(())
-  }
-
-  /// Fires the statement triggers of one event and timing.
-  ///
-  /// The caller passes [`Timing::Before`] before executing the DML and
-  /// [`Timing::After`] only after it succeeded, so each phase fires once.
-  ///
-  /// # Errors
-  ///
-  /// Returns the trigger-engine failure or a function-body failure.
-  pub async fn fire_statement(
-    &self,
-    table_id: u64,
-    meta: &TableMeta,
-    event: Event,
-    timing: Timing,
-  ) -> Result<u64, String> {
-    let trigger_li = self
-      .trigger_map
-      .borrow()
-      .get(&table_id)
-      .cloned()
-      .unwrap_or_default();
-    if trigger_li.is_empty() {
-      return Ok(0);
-    }
-    let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
-    let mut host = PlSessionHost::empty();
-    let mut spill = HioSpill::default();
-    let abort = AbortSource::new().token();
-    self
-      .fire_statement_once(StatementFire {
-        set: &set,
-        meta,
-        event,
-        timing,
-        host: &mut host,
-        capture: None,
-        spill: &mut spill,
-        abort: &abort,
-        budget: TimeoutBudget::empty(),
-      })
-      .await
-      .map_err(|err| err.to_string())
   }
 }
 
