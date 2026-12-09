@@ -64,3 +64,13 @@ required-features = ["mock"]
 name = "stateless_peer_ha_edge_test"
 path = "tests/stateless_peer_ha_edge_test.rs"
 required-features = ["mock"]
+
+[[test]]
+name = "review_store_db"
+path = "tests/review_store_db.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "review_lua_cache"
+path = "tests/review_lua_cache.rs"
+required-features = ["mock"]
