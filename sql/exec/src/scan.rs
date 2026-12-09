@@ -21,7 +21,7 @@ use anydb_index::{
 };
 use anydb_kv::{
   CoprClient, CoprOpt, CoprRow, CoprRun, CoprStream, CoprValue, DagPlan, KeyspaceCodec, KvBackend,
-  LocalRegionCache, ReadMode, decode_select, field_type,
+  KvClient, LocalRegionCache, ReadMode, decode_select, field_type,
 };
 use anydb_kv_proto::tipb::{ColumnInfo, FieldType};
 use anydb_plan::{SystemColumn, opt::SCOPE_COL_ID};

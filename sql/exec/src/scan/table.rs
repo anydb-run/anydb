@@ -1,8 +1,8 @@
-impl TableScanExec {
+impl<B: KvClient> TableScanExec<B> {
   /// Creates a table scan over one [`TableStore`].
   pub fn new(
     store: TableStore,
-    txn: Rc<Mutex<SqlTxn>>,
+    txn: Rc<Mutex<SqlTxn<B>>>,
     projection: Vec<ColId>,
     out_ty: Vec<SqlType>,
   ) -> Self {
@@ -155,7 +155,7 @@ impl TableScanExec {
   }
 
   /// Releases internal parts for batched primary-key lookup joins when eligible.
-  pub fn into_pk_lookup_part(self) -> Option<PlainScanPart> {
+  pub fn into_pk_lookup_part(self) -> Option<PlainScanPart<B>> {
     if !self.is_pk_lookup_target() {
       return None;
     }
@@ -216,7 +216,7 @@ impl TableScanExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     loop {
       ctx.checkpoint().await?;
@@ -682,11 +682,11 @@ fn effective_projection<D: SqlDialect>(
 }
 
 /// Decodes one serialized row, appends requested system columns, and checks residual predicate.
-fn decode_and_filter_row<D: SqlDialect, P: SysViewHostSpi>(
+fn decode_and_filter_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   spec: &LockedDecodeSpec<'_>,
   raw_val: &[u8],
   row_no: u64,
-  ctx: &ExecContext<D, P>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<Option<DataRow>> {
   let mut row = spec
     .store

@@ -25,7 +25,7 @@ pub(crate) struct SpillCfg {
 }
 
 /// Session state shared by a compiler and every subplan it rebuilds.
-pub(crate) struct SharedCfg<P: SysViewHostSpi> {
+pub(crate) struct SharedCfg<P: SysViewHostSpi, B: KvClient = KvBackend> {
   /// Bound query parameters forwarded to runtime expression slots.
   pub param_li: Vec<OwnedDatum>,
   /// System-view host for system functions and `::regclass`.
@@ -35,7 +35,7 @@ pub(crate) struct SharedCfg<P: SysViewHostSpi> {
   /// Spill and statistics settings.
   pub spill: SpillCfg,
   /// Session sequence state shared across statements and subplans.
-  pub sequence_state: Option<Rc<RefCell<SequenceState>>>,
+  pub sequence_state: Option<Rc<RefCell<SequenceState<B>>>>,
 }
 
 /// Build context of one DML leaf.
@@ -43,13 +43,13 @@ pub(crate) struct SharedCfg<P: SysViewHostSpi> {
 /// A data-modifying node binds its target row as depth-1 `OuterRef`s and may
 /// carry subqueries that must run per locked row, so the leaf builder needs
 /// both the enclosing-row stack and the shared subquery cell.
-pub struct LeafBuildCtx<'a> {
+pub struct LeafBuildCtx<'a, B: KvClient = KvBackend> {
   /// Enclosing-row stack of a correlated subplan.
   pub outer: Option<&'a OuterRowCell>,
   /// Shared results read by subquery slots of the leaf expressions.
   pub subquery_shared: &'a SubqueryCell,
   /// Correlated subqueries to re-evaluate per locked row.
-  pub dml_correlated: Option<DmlCorrelatedSubquery>,
+  pub dml_correlated: Option<DmlCorrelatedSubquery<B>>,
 }
 
 /// Builds one storage-backed or DML leaf.
@@ -57,9 +57,9 @@ pub struct LeafBuildCtx<'a> {
 /// Returning `None` asks the compiler to report the node as unsupported.
 /// Implementations are static: the compiler is generic over the builder type
 /// instead of carrying a `dyn FnMut`.
-pub trait LeafBuilder {
+pub trait LeafBuilder<B: KvClient = KvBackend> {
   /// Builds the leaf for `id`, or `None` when `id` is not a storage leaf.
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> Result<Option<Box<PhysExec>>>;
+  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> Result<Option<Box<PhysExec<B>>>>;
 
   /// Builds the leaf with the enclosing-row stack of a correlated subplan.
   ///
@@ -71,7 +71,7 @@ pub trait LeafBuilder {
     plan: &PlanRef<'_>,
     id: PlanId,
     _outer: Option<&OuterRowCell>,
-  ) -> Result<Option<Box<PhysExec>>> {
+  ) -> Result<Option<Box<PhysExec<B>>>> {
     self.build_leaf(plan, id)
   }
 
@@ -84,18 +84,18 @@ pub trait LeafBuilder {
     &mut self,
     plan: &PlanRef<'_>,
     id: PlanId,
-    ctx: LeafBuildCtx<'_>,
-  ) -> Result<Option<Box<PhysExec>>> {
+    ctx: LeafBuildCtx<'_, B>,
+  ) -> Result<Option<Box<PhysExec<B>>>> {
     self.build_leaf_with_outer(plan, id, ctx.outer)
   }
 }
 
-impl<F> LeafBuilder for F
+impl<F, B: KvClient> LeafBuilder<B> for F
 where
-  F: FnMut(&PlanRef<'_>, PlanId) -> Result<Option<Box<PhysExec>>>,
+  F: FnMut(&PlanRef<'_>, PlanId) -> Result<Option<Box<PhysExec<B>>>>,
 {
   #[inline]
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> Result<Option<Box<PhysExec>>> {
+  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> Result<Option<Box<PhysExec<B>>>> {
     self(plan, id)
   }
 }
@@ -107,20 +107,36 @@ where
 pub fn compile<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static>(
   plan: &PlanIr,
   leaf: Rc<RefCell<L>>,
-) -> Result<PhysExec> {
+ ) -> Result<PhysExec> {
   compile_rc::<D, P, L>(Rc::new(plan.clone()), leaf)
+}
+
+/// Compiles one plan for an explicit KV client type.
+pub fn compile_as<D: SqlDialect, P: SysViewHostSpi, B: KvClient, L: LeafBuilder<B> + 'static>(
+  plan: &PlanIr,
+  leaf: Rc<RefCell<L>>,
+) -> Result<PhysExec<B>> {
+  compile_rc_as::<D, P, B, L>(Rc::new(plan.clone()), leaf)
 }
 
 /// Compiles one shared [`PlanIr`] without cloning the plan tree.
 pub fn compile_rc<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static>(
   plan: Rc<PlanIr>,
   leaf: Rc<RefCell<L>>,
-) -> Result<PhysExec> {
-  Compiler::<D, P, L>::new_rc(plan, leaf).build_root()
+ ) -> Result<PhysExec> {
+  compile_rc_as::<D, P, KvBackend, L>(plan, leaf)
+}
+
+/// Compiles one shared plan for an explicit KV client type.
+pub fn compile_rc_as<D: SqlDialect, P: SysViewHostSpi, B: KvClient, L: LeafBuilder<B> + 'static>(
+  plan: Rc<PlanIr>,
+  leaf: Rc<RefCell<L>>,
+) -> Result<PhysExec<B>> {
+  Compiler::<D, P, L, B>::new_rc(plan, leaf).build_root()
 }
 
 type CompiledAggSpec = (Vec<u32>, Vec<AggSpec>, Vec<SqlType>);
-type DecorrelatedInner = (Box<PhysExec>, Vec<ScalarExpr>, Vec<OuterKeyExpr>);
+type DecorrelatedInner<B> = (Box<PhysExec<B>>, Vec<ScalarExpr>, Vec<OuterKeyExpr>);
 
 /// Materialized rows of one data-modifying CTE shared across references.
 pub type CteRowState = Rc<RefCell<Option<Vec<DataRow>>>>;
@@ -128,7 +144,10 @@ pub type CteRowState = Rc<RefCell<Option<Vec<DataRow>>>>;
 pub type CteStateMap = HashMap<PlanId, CteRowState>;
 
 /// Plan-to-physical lowering state.
-pub struct Compiler<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> {
+pub struct Compiler<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient = KvBackend>
+where
+  L: LeafBuilder<B> + 'static,
+{
   plan: Rc<PlanIr>,
   leaf: Rc<RefCell<L>>,
   /// Reusable evaluation buffers shared by every expression of this plan.
@@ -160,7 +179,7 @@ pub struct Compiler<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> 
   /// Shared DAG runtime counter sink.
   dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
   /// Session sequence state shared across statements and subplans.
-  sequence_state: Option<Rc<RefCell<SequenceState>>>,
+  sequence_state: Option<Rc<RefCell<SequenceState<B>>>>,
   /// Compile-time dialect marker.
   _dialect: PhantomData<D>,
 }
@@ -172,7 +191,10 @@ fn scratch_of(plan: &PlanIr) -> (Rc<RefCell<EvalScratch>>, u64) {
   (Rc::new(RefCell::new(scratch)), plan_seq)
 }
 
-impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, L> {
+impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
+where
+  L: LeafBuilder<B> + 'static,
+{
   /// Reads one shared enclosing-row stack for a root plan that is itself a
   /// correlated subquery.
   #[must_use]

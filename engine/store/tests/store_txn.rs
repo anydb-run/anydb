@@ -528,7 +528,12 @@ fn read_committed_refreshes_each_statement_snapshot() -> TestResult {
     let cluster = MockCluster::new();
     let store = TableStore::new(table_meta(None), ColId::new(1))?;
     let projection = [ColId::new(1), ColId::new(2)];
-    let cfg = SqlTxnCfg::new().with_isolation(IsolationLevel::ReadCommitted);
+    // `RcCheckTs` deliberately retries with a newer timestamp when a commit
+    // lands after the snapshot, so the pinned-statement assertions run with
+    // the plain leader read.
+    let cfg = SqlTxnCfg::new()
+      .with_isolation(IsolationLevel::ReadCommitted)
+      .with_rc_check_ts(false);
     let mut reader = begin(&cluster, cfg.clone()).await?;
 
     let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;

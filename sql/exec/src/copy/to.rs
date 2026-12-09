@@ -3,8 +3,8 @@
 /// Each output row carries the formatted frame of one input chunk, so a front
 /// end can stream a large relation without the executor ever materializing the
 /// whole table or its formatted text at once.
-pub struct CopyToExec {
-  input: Box<PhysExec>,
+pub struct CopyToExec<B: KvClient = KvBackend> {
+  input: Box<PhysExec<B>>,
   format: CopyFormat,
   delimiter: u8,
   null_str: String,
@@ -12,9 +12,9 @@ pub struct CopyToExec {
   done: bool,
 }
 
-impl CopyToExec {
+impl<B: KvClient> CopyToExec<B> {
   /// Creates a `COPY TO` operator over one child pipeline.
-  pub fn new(input: Box<PhysExec>, format: CopyFormat) -> Self {
+  pub fn new(input: Box<PhysExec<B>>, format: CopyFormat) -> Self {
     Self {
       input,
       format,
@@ -48,11 +48,11 @@ const fn default_null_str(format: CopyFormat) -> &'static str {
   }
 }
 
-impl CopyToExec {
+impl<B: KvClient> CopyToExec<B> {
   /// Pulls one child chunk and returns its formatted payload.
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if self.done {
       return Ok(None);
@@ -88,7 +88,7 @@ impl CopyToExec {
   }
 }
 
-impl ExecutorMeta for CopyToExec {
+impl<B: KvClient> ExecutorMeta for CopyToExec<B> {
   fn name(&self) -> &'static str {
     "CopyTo"
   }

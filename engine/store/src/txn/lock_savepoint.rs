@@ -9,7 +9,7 @@ use core::slice::from_ref;
 use std::mem::take;
 
 use anydb_base::{LockStrength, LockWait};
-use anydb_kv::KvError;
+use anydb_kv::{KvClient, KvError};
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
@@ -21,7 +21,7 @@ use super::{
 };
 use crate::error::{Error, Result};
 
-impl SqlTxn {
+impl<B: KvClient> SqlTxn<B> {
   /// Acquires `FOR UPDATE` / `FOR SHARE` locks.
   ///
   /// `FOR UPDATE` and `FOR NO KEY UPDATE` take TiKV exclusive pessimistic
@@ -533,8 +533,8 @@ impl SqlTxn {
   /// request, so a local `has_lock` probe cannot detect the loss. A blocking
   /// wait that fails may abort the server-side transaction and drop every lock
   /// it holds, and a request that re-locks an outer key may release that key in
-  /// its own per-request rollback. The mock server's lock table is also
-  /// consulted to catch any divergence from the local state.
+  /// its own per-request rollback. A backend that can observe its server-side
+  /// lock table is also consulted to catch any divergence from local state.
   pub(super) fn note_lock_failure(&mut self, key_li: &[Vec<u8>], blocking: bool) {
     if self.depth == 0 {
       return;
@@ -557,25 +557,20 @@ impl SqlTxn {
     }
   }
 
-  /// Whether the mock server no longer holds an outer pessimistic lock.
-  #[cfg(feature = "mock")]
+  /// Whether the server no longer holds an outer pessimistic lock.
+  ///
+  /// A real cluster reports `None` because it detects lock loss through its
+  /// transaction state, while the simulator inspects its authoritative lock
+  /// table and reports `Some(false)` once the lock is gone.
   fn server_outer_lock_lost(&self) -> bool {
-    let Some(client) = self.backend.mock_client() else {
-      return false;
-    };
     let start_ts = self.txn.start_ts();
     self.first_locked_depth.iter().any(|(key, &locked)| {
       locked < self.depth
-        && !client
-          .cluster()
-          .holds_lock(&client.keyspace().pack_key(key.as_slice()), start_ts)
+        && self
+          .backend
+          .server_holds_lock(key.as_slice(), start_ts)
+          .is_some_and(|held| !held)
     })
-  }
-
-  /// A real backend reports lock loss through the transaction state instead.
-  #[cfg(not(feature = "mock"))]
-  const fn server_outer_lock_lost(&self) -> bool {
-    false
   }
 
   /// Aborts when a force-lock observed a commit newer than the attempt start.

@@ -1,6 +1,9 @@
 use crate::dml::DmlCorrelatedSubquery;
 
-impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, L> {
+impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
+where
+  L: LeafBuilder<B> + 'static,
+{
   fn frame_bound(&self, bound: FrameBoundKind) -> Result<FrameBound> {
     Ok(match bound {
       FrameBoundKind::UnboundedPreceding => FrameBound::UnboundedPreceding,
@@ -245,7 +248,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   /// The subquery references are collected from `id` and its clauses and the
   /// result is attached through `with_correlated` on the DML executor. A
   /// statement without a correlated DML subquery returns `None`.
-  pub fn build_dml_correlated(&mut self, id: PlanId) -> Option<DmlCorrelatedSubquery> {
+  pub fn build_dml_correlated(&mut self, id: PlanId) -> Option<DmlCorrelatedSubquery<B>> {
     let corr_li = {
       let plan_ref = PlanIr::as_ref(&self.plan);
       dml_correlated_subquery_li(&plan_ref, id)
@@ -264,7 +267,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   fn build_correlated_plan_li(
     &mut self,
     corr_li: &[SubqueryRef],
-  ) -> (Vec<CorrelatedSubqueryPlan>, OuterRowCell) {
+  ) -> (Vec<CorrelatedSubqueryPlan<B>>, OuterRowCell) {
     let outer: OuterRowCell = Rc::new(RefCell::new(Vec::new()));
     let mut plan_li = Vec::with_capacity(corr_li.len());
     for reference in corr_li {
@@ -287,8 +290,8 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
             dag_stat: self.dag_stat.clone(),
           };
           let sub_plan_id = reference.plan;
-          let factory: SubqueryFactory = Box::new(move || {
-            let mut compiler = Compiler::<D, P, L>::with_outer(
+          let factory: SubqueryFactory<B> = Box::new(move || {
+            let mut compiler = Compiler::<D, P, L, B>::with_outer(
               Rc::clone(&plan),
               Rc::clone(&leaf),
               Rc::clone(&builder_outer),
@@ -352,7 +355,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     &mut self,
     filter_root: PlanId,
     outer: &OuterRowCell,
-  ) -> Result<Option<DecorrelatedInner>> {
+  ) -> Result<Option<DecorrelatedInner<B>>> {
     let plan_rc = Rc::clone(&self.plan);
     let plan_ref = PlanIr::as_ref(&plan_rc);
     let mut cur = filter_root;
@@ -431,7 +434,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       } else {
         let out_ty = base.schema().to_vec();
         let pred_li = local_pred_li.iter().map(|e| self.pred(*e)).collect();
-        PhysExec::Filter(FilterExec::new(
+        PhysExec::<B>::Filter(FilterExec::new(
           Box::new(base),
           Predicate::And(pred_li),
           out_ty,
@@ -452,7 +455,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     &mut self,
     reference: &SubqueryRef,
     outer: &OuterRowCell,
-  ) -> Result<Option<CorrelatedExecMode>> {
+  ) -> Result<Option<CorrelatedExecMode<B>>> {
     if !matches!(reference.kind, SubqueryKind::Exists | SubqueryKind::Scalar) {
       return Ok(None);
     }
@@ -638,9 +641,9 @@ fn subtree_contains(plan: &PlanIr, root: PlanId, target: PlanId) -> bool {
   false
 }
 
-fn as_plain_unbounded_scan(exec: &PhysExec) -> Option<&TableScanExec> {
+fn as_plain_unbounded_scan<B: KvClient>(exec: &PhysExec<B>) -> Option<&TableScanExec<B>> {
   match exec {
-    PhysExec::Scan(scan) => match scan.as_ref() {
+    PhysExec::<B>::Scan(scan) => match scan.as_ref() {
       ScanExec::Table(ts) if ts.is_plain_unbounded() => Some(ts),
       _ => None,
     },
@@ -648,9 +651,9 @@ fn as_plain_unbounded_scan(exec: &PhysExec) -> Option<&TableScanExec> {
   }
 }
 
-fn as_pk_lookup_target(exec: &PhysExec) -> Option<&TableScanExec> {
+fn as_pk_lookup_target<B: KvClient>(exec: &PhysExec<B>) -> Option<&TableScanExec<B>> {
   match exec {
-    PhysExec::Scan(scan) => match scan.as_ref() {
+    PhysExec::<B>::Scan(scan) => match scan.as_ref() {
       ScanExec::Table(ts) if ts.is_pk_lookup_target() => Some(ts),
       _ => None,
     },
@@ -658,22 +661,22 @@ fn as_pk_lookup_target(exec: &PhysExec) -> Option<&TableScanExec> {
   }
 }
 
-fn is_plain_unbounded_scan(exec: &PhysExec) -> bool {
+fn is_plain_unbounded_scan<B: KvClient>(exec: &PhysExec<B>) -> bool {
   as_plain_unbounded_scan(exec).is_some()
 }
 
-fn combined_out_ty(left: &PhysExec, right: &PhysExec) -> Vec<SqlType> {
+fn combined_out_ty<B: KvClient>(left: &PhysExec<B>, right: &PhysExec<B>) -> Vec<SqlType> {
   let mut out_ty = left.schema().to_vec();
   out_ty.extend_from_slice(right.schema());
   out_ty
 }
 
-fn finish_pk_lookup_join(
-  outer: PhysExec,
-  inner: PhysExec,
+fn finish_pk_lookup_join<B: KvClient>(
+  outer: PhysExec<B>,
+  inner: PhysExec<B>,
   mut cfg: PkLookupJoinCfg,
-) -> Result<PhysExec> {
-  let PhysExec::Scan(scan_box) = inner else {
+) -> Result<PhysExec<B>> {
+  let PhysExec::<B>::Scan(scan_box) = inner else {
     return Err(Error::Invalid("pk lookup inner is not a scan"));
   };
   let ScanExec::Table(table_scan) = *scan_box else {
@@ -685,7 +688,7 @@ fn finish_pk_lookup_join(
   };
   cfg.projection = projection;
   cfg.inner_scan_residual = inner_scan_residual;
-  Ok(PhysExec::PkLookupJoin(Box::new(PkLookupJoinExec::new(
+  Ok(PhysExec::<B>::PkLookupJoin(Box::new(PkLookupJoinExec::new(
     Box::new(outer),
     store,
     txn,
@@ -693,8 +696,8 @@ fn finish_pk_lookup_join(
   ))))
 }
 
-struct PkLookupBuildReq<'a> {
-  inner: &'a PhysExec,
+struct PkLookupBuildReq<'a, B: KvClient = KvBackend> {
+  inner: &'a PhysExec<B>,
   inner_offset: usize,
   outer_offset: usize,
   inner_only_li: &'a [ExprId],

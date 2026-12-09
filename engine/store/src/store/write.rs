@@ -10,6 +10,7 @@ use anydb_index::{
   Handle, IndexEntry, IndexSpec, KvMutation, LOCAL_INCLUDE_TAG, Maintainer, Row,
   diff_entry_mutation_li,
 };
+use anydb_kv::KvClient;
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
 use smallvec::SmallVec;
@@ -57,9 +58,9 @@ pub struct MoveDestImage {
 
 impl TableStore {
   /// Writes one already-encoded row without touching secondary indexes.
-  pub fn put_row(
+  pub fn put_row<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     handle: &Handle,
     value_li: &[(ColId, OwnedDatum)],
   ) -> Result<()> {
@@ -84,9 +85,9 @@ impl TableStore {
   /// semantics and therefore gets no assertion, and a key this transaction
   /// already deleted is no longer committed state, so it skips the assertion
   /// as well.
-  pub fn insert(
+  pub fn insert<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     handle: &Handle,
     value_li: &[(ColId, OwnedDatum)],
   ) -> Result<()> {
@@ -128,7 +129,7 @@ impl TableStore {
   }
 
   /// Deletes one row and its index entries, reporting whether it existed.
-  pub async fn delete(&self, txn: &mut SqlTxn, handle: &Handle) -> Result<bool> {
+  pub async fn delete<B: KvClient>(&self, txn: &mut SqlTxn<B>, handle: &Handle) -> Result<bool> {
     self.delete_with_old(txn, handle, None).await
   }
 
@@ -137,9 +138,9 @@ impl TableStore {
   /// Only the key, predicate and expression columns are decoded: a deletion
   /// never needs the `INCLUDE` payload, so a covering index does not widen the
   /// decode.
-  pub async fn delete_with_old(
+  pub async fn delete_with_old<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     handle: &Handle,
     old_raw_opt: Option<&[u8]>,
   ) -> Result<bool> {
@@ -194,9 +195,9 @@ impl TableStore {
   }
 
   /// Replaces one row and applies the index diff, reporting whether it existed.
-  pub async fn update(
+  pub async fn update<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     handle: &Handle,
     value_li: &[(ColId, OwnedDatum)],
   ) -> Result<bool> {
@@ -204,9 +205,9 @@ impl TableStore {
   }
 
   /// Replaces one row using an optional pre-locked old payload, avoiding a stale snapshot read.
-  pub async fn update_with_old(
+  pub async fn update_with_old<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     handle: &Handle,
     value_li: &[(ColId, OwnedDatum)],
     old_raw_opt: Option<&[u8]>,
@@ -312,9 +313,9 @@ impl TableStore {
   }
 
   /// Materializes the destination Row v2 payload and index entries for a move.
-  pub fn move_dest_image(
+  pub fn move_dest_image<B: KvClient>(
     &self,
-    txn: &SqlTxn,
+    txn: &SqlTxn<B>,
     handle: &Handle,
     value_li: &[(ColId, OwnedDatum)],
   ) -> Result<MoveDestImage> {
@@ -400,7 +401,7 @@ impl TableStore {
 }
 
 /// Writing transaction id recorded as `xmin` in the row trailer.
-fn write_xmin(txn: &SqlTxn) -> u32 {
+fn write_xmin<B: KvClient>(txn: &SqlTxn<B>) -> u32 {
   u32::try_from(txn.start_ts() & u64::from(u32::MAX))
     .unwrap_or(u32::MAX)
     .max(1)
@@ -410,12 +411,12 @@ fn write_xmin(txn: &SqlTxn) -> u32 {
 ///
 /// A key the same transaction already deleted is no longer committed state
 /// from the statement's point of view, so it must not carry `NotExist`.
-fn insert_assertion(txn: &SqlTxn, key: &[u8]) -> Option<Assertion> {
+fn insert_assertion<B: KvClient>(txn: &SqlTxn<B>, key: &[u8]) -> Option<Assertion> {
   (!prior_delete(txn, key)).then_some(Assertion::NotExist)
 }
 
 /// Whether the transaction's overlay already deletes `key`.
-fn prior_delete(txn: &SqlTxn, key: &[u8]) -> bool {
+fn prior_delete<B: KvClient>(txn: &SqlTxn<B>, key: &[u8]) -> bool {
   txn
     .overlay()
     .get(key)
@@ -441,8 +442,8 @@ fn strict_unique_assertion(spec: &IndexSpec, mutation: &KvMutation) -> Option<As
 }
 
 /// Applies one index mutation with an optional prewrite assertion.
-fn apply_mutation_checked(
-  txn: &mut SqlTxn,
+fn apply_mutation_checked<B: KvClient>(
+  txn: &mut SqlTxn<B>,
   mutation: &KvMutation,
   assertion: Option<Assertion>,
 ) -> Result<()> {
@@ -454,7 +455,7 @@ fn apply_mutation_checked(
 }
 
 /// Applies one index mutation to the transaction overlay.
-fn apply_mutation(txn: &mut SqlTxn, mutation: &KvMutation) -> Result<()> {
+fn apply_mutation<B: KvClient>(txn: &mut SqlTxn<B>, mutation: &KvMutation) -> Result<()> {
   match &mutation.value {
     Some(value) => txn.put(&mutation.key, value),
     None => txn.delete(&mutation.key),

@@ -119,9 +119,9 @@ struct PeerLayout {
 }
 
 /// Window evaluation over materialized partitions.
-pub struct WindowExec {
+pub struct WindowExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  input: Box<PhysExec>,
+  input: Box<PhysExec<B>>,
   spec_li: Vec<WindowSpec>,
   input_col_len: usize,
   initialized: bool,
@@ -129,7 +129,7 @@ pub struct WindowExec {
   cursor: usize,
 }
 
-impl WindowExec {
+impl<B: KvClient> WindowExec<B> {
   /// Resolves server-default null placement from the dialect policy.
   #[must_use]
   pub fn with_dialect<D: SqlDialect>(mut self) -> Self {
@@ -143,7 +143,7 @@ impl WindowExec {
 
   /// Creates the operator.
   pub fn new(
-    input: Box<PhysExec>,
+    input: Box<PhysExec<B>>,
     spec_li: Vec<WindowSpec>,
     input_col_len: usize,
     out_ty: Vec<SqlType>,
@@ -161,7 +161,7 @@ impl WindowExec {
 
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let row_li = collect_all_async(&mut self.input, ctx).await?;
     ensure_work_mem(
@@ -236,7 +236,7 @@ impl WindowExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
@@ -252,7 +252,7 @@ impl WindowExec {
   }
 }
 
-impl ExecutorMeta for WindowExec {
+impl<B: KvClient> ExecutorMeta for WindowExec<B> {
   fn name(&self) -> &'static str {
     "Window"
   }
@@ -299,13 +299,13 @@ struct PartitionOut<'a> {
   value_li: &'a mut [OwnedDatum],
 }
 
-fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi>(
+fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   row_li: &[DataRow],
   index_li: &[usize],
   spec: &WindowSpec,
   frame: FrameSpec,
   out: PartitionOut<'_>,
-  ctx: &ExecContext<D, P>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
   let PartitionOut { out_ty, value_li } = out;
   let row_cnt = index_li.len();
@@ -678,11 +678,11 @@ struct FrameView<'a> {
 }
 
 /// Evaluates one window aggregate argument at a partition position.
-fn eval_expr_at<D: SqlDialect, P: SysViewHostSpi>(
+fn eval_expr_at<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   part: &PartitionView<'_>,
   position: usize,
   expr: Option<&ScalarExpr>,
-  ctx: &ExecContext<D, P>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<Option<OwnedDatum>> {
   let Some(expr) = expr else {
     return Ok(None);
@@ -746,13 +746,13 @@ struct FramePos {
   position: usize,
 }
 
-fn scan_aggregate_expr<D: SqlDialect, P: SysViewHostSpi>(
+fn scan_aggregate_expr<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   frame_view: &FrameView<'_>,
   pos: FramePos,
   func: AggFunc,
   expr: Option<&ScalarExpr>,
   out_ty: Option<SqlType>,
-  ctx: &ExecContext<D, P>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<OwnedDatum> {
   let FramePos {
     start,

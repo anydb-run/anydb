@@ -1,8 +1,8 @@
-impl TableSampleExec {
+impl<B: KvClient> TableSampleExec<B> {
   /// Creates the sampling executor.
   pub fn new(
     store: TableStore,
-    txn: Rc<Mutex<SqlTxn>>,
+    txn: Rc<Mutex<SqlTxn<B>>>,
     method: SampleMethod,
     projection: Vec<ColId>,
     out_ty: Vec<SqlType>,
@@ -106,7 +106,7 @@ impl TableSampleExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     self.initialize();
     let mut row_li = Vec::new();
@@ -191,7 +191,7 @@ impl TableSampleExec {
   }
 }
 
-impl ExecutorMeta for TableSampleExec {
+impl<B: KvClient> ExecutorMeta for TableSampleExec<B> {
   fn name(&self) -> &'static str {
     "TableSample"
   }
@@ -201,7 +201,7 @@ impl ExecutorMeta for TableSampleExec {
 }
 
 /// Alias matching the operator name used by the planner.
-pub type TableSampleExecutor = TableSampleExec;
+pub type TableSampleExecutor<B = KvBackend> = TableSampleExec<B>;
 
 /// Converts one key range into its inclusive start and exclusive end.
 fn key_range_pair(range: &KeyRange) -> (Vec<u8>, Vec<u8>) {
@@ -290,9 +290,9 @@ impl SysScanExec {
     Self::new::<P>(view_id, out_ty)
   }
 
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
     let host = Rc::clone(
@@ -343,9 +343,9 @@ impl ColdSegmentReader {
     }
   }
 
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if self.cursor >= self.row_li.len() {
       return Ok(None);
@@ -375,9 +375,9 @@ const UNBOUNDED_SCAN_LIMIT: u32 = u32::MAX;
 pub type TableRangeLi = Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>;
 
 /// Extracted components of an unbounded plain [`TableScanExec`].
-pub type PlainScanPart = (
+pub type PlainScanPart<B = KvBackend> = (
   TableStore,
-  Rc<Mutex<SqlTxn>>,
+  Rc<Mutex<SqlTxn<B>>>,
   Vec<ColId>,
   Option<Predicate>,
   Vec<SqlType>,
@@ -388,11 +388,11 @@ pub type PlainScanPart = (
 /// Works identically against both mock clusters and real TiKV, always merges
 /// uncommitted [`SqlTxn`] overlay writes, and supports scanning across a list
 /// of child partition stores or multiple key ranges in order.
-pub struct TableScanExec {
+pub struct TableScanExec<B: KvClient = KvBackend> {
   store_li: Vec<TableStore>,
   store_idx: usize,
   parent_meta: Option<TableMeta>,
-  txn: Rc<Mutex<SqlTxn>>,
+  txn: Rc<Mutex<SqlTxn<B>>>,
   projection: Vec<ColId>,
   decode_slot_li: Option<Vec<usize>>,
   filter_slot_li: Vec<usize>,

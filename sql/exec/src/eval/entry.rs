@@ -363,9 +363,9 @@ pub fn predicate_holds_env<'a, P: SysViewHostSpi>(
 /// cooperatively waiting whenever [`Error::AdvisoryLockWait`] is returned and
 /// reserving a distributed sequence value whenever [`Error::SequenceRefill`]
 /// is returned.
-pub async fn eval_row_async<D: SqlDialect, P: SysViewHostSpi, T>(
-  ctx: &mut ExecContext<D, P>,
-  mut eval_fn: impl FnMut(&ExecContext<D, P>) -> Result<T>,
+pub async fn eval_row_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient, T>(
+  ctx: &mut ExecContext<D, P, B>,
+  mut eval_fn: impl FnMut(&ExecContext<D, P, B>) -> Result<T>,
 ) -> Result<T> {
   let _guard = EvalReplayGuard::new(ctx.sys_host.clone());
   loop {
@@ -422,13 +422,13 @@ impl<P: SysViewHostSpi> Drop for EvalReplayGuard<P> {
 
 /// Evaluates one plan expression inside an async operator, cooperatively
 /// waiting whenever [`Error::AdvisoryLockWait`] is returned.
-pub async fn eval_expr_async<D: SqlDialect, P: SysViewHostSpi>(
+pub async fn eval_expr_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   plan: &PlanIr,
   expr: ExprId,
   row: &[OwnedDatum],
   slot: &SlotValue,
   scratch: &mut EvalScratch,
-  ctx: &mut ExecContext<D, P>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<OwnedDatum> {
   eval_row_async(ctx, |ctx| {
     let plan_ref = PlanIr::as_ref(plan);

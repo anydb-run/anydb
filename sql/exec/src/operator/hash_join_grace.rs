@@ -1,4 +1,4 @@
-impl HashJoinExec {
+impl<B: KvClient> HashJoinExec<B> {
   /// Starts the next Grace partition.
   ///
   /// A build side that fits in `work_mem` becomes a resident hash table. A
@@ -7,7 +7,7 @@ impl HashJoinExec {
   /// row participates in the join.
   async fn grace_start_part<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let part = self.grace_state.grace_part;
     self.grace_state.grace_part = part.saturating_add(1);
@@ -84,7 +84,7 @@ impl HashJoinExec {
   /// Reads the next probe row of the active partition.
   async fn grace_probe_row<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataRow>> {
     while let Some(reader) = self.grace_state.grace_probe_reader_li.get_mut(self.grace_state.grace_probe_cursor) {
       if let Some(row) = reader.next_row(ctx).await? {
@@ -100,7 +100,7 @@ impl HashJoinExec {
     &mut self,
     probe_row: &[OwnedDatum],
     out: &mut Vec<DataRow>,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let hash = self.hash_of(probe_row, &self.probe_key_li, ctx)?;
     let Some(hash) = hash else {
@@ -170,7 +170,7 @@ impl HashJoinExec {
   /// Streams one Grace partition without materializing either oversized side.
   async fn grace_next<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     loop {
       if !self.grace_state.grace_part_active {
@@ -237,7 +237,7 @@ impl HashJoinExec {
   /// Advances the bounded block nested-loop pass by one step.
   async fn grace_block_step<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<GraceBlockStep> {
     if let Some(chunk) = self.grace_take_out()? {
       return Ok(GraceBlockStep::Chunk(chunk));
@@ -321,7 +321,7 @@ impl HashJoinExec {
   /// Loads one bounded probe block and restarts the build scan for it.
   async fn grace_load_probe_block<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<bool> {
     self.grace_state.grace_probe_block_li.clear();
     self.grace_state.grace_probe_hit.clear();
@@ -347,7 +347,7 @@ impl HashJoinExec {
   /// Opens a fresh scan over every build run of the active partition.
   async fn grace_open_build_reader<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     self.grace_state.grace_build_reader_li.clear();
     self.grace_state.grace_build_reader_cursor = 0;
@@ -362,7 +362,7 @@ impl HashJoinExec {
   /// Reads the next build row of the current bounded scan.
   async fn grace_build_next_row<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataRow>> {
     while let Some(reader) = self
       .grace_state.grace_build_reader_li
@@ -379,7 +379,7 @@ impl HashJoinExec {
   /// Loads the next bounded build block of the current scan.
   async fn grace_load_build_block<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<bool> {
     self.grace_state.grace_build_block_start = self
       .grace_state.grace_build_block_start
@@ -402,7 +402,7 @@ impl HashJoinExec {
   /// Emits the probe rows that found no build match in every build block.
   async fn grace_emit_unmatched_probe<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     for index in 0..self.grace_state.grace_probe_block_li.len() {
       let hit = self.grace_state.grace_probe_hit.get(index).copied().unwrap_or(false);
@@ -427,7 +427,7 @@ impl HashJoinExec {
   /// Emits build rows that no probe matched once the probe side is exhausted.
   async fn grace_emit_unmatched_build<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<GraceBlockStep> {
     if !matches!(self.kind, JoinKind::Right | JoinKind::Full) {
       return Ok(GraceBlockStep::PartDone);
@@ -508,7 +508,7 @@ impl HashJoinExec {
   async fn anti_probe_excluded_spilled<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     probe_row: &[OwnedDatum],
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<bool> {
     let Some(mut build_spill) = self.grace_state.grace_build.take() else {
       return Ok(false);
@@ -524,7 +524,7 @@ impl HashJoinExec {
     &self,
     build_spill: &mut SpillManager<SpillBackend>,
     probe_row: &[OwnedDatum],
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<bool> {
     let schema = self.build.schema().to_vec();
     for part in 0..=GRACE_NULL_PART {

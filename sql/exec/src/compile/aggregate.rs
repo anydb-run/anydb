@@ -1,7 +1,10 @@
 // Aggregate lowering split out of the main plan walker.
 
-impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, L> {
-  fn build_aggregate(&mut self, agg: AggregateNode) -> Result<PhysExec> {
+impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
+where
+  L: LeafBuilder<B> + 'static,
+{
+  fn build_aggregate(&mut self, agg: AggregateNode) -> Result<PhysExec<B>> {
     let mut child = self.build(agg.input)?;
     let child_width = child.schema().len();
     // Aggregate arguments, FILTER predicates and non-column grouping
@@ -158,10 +161,10 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         corr_li.extend(self.correlated_subquery_li(from_ref(expr)));
       }
       if corr_li.is_empty() {
-        child = PhysExec::Project(ProjectExec::new(Box::new(child), item_li, out_ty));
+        child = PhysExec::<B>::Project(ProjectExec::new(Box::new(child), item_li, out_ty));
       } else {
         let (plan_li, outer) = self.build_correlated_plan_li(&dedupe_subquery_li(corr_li));
-        child = PhysExec::CorrelatedSubquery(Box::new(CorrelatedSubqueryExec::new(
+        child = PhysExec::<B>::CorrelatedSubquery(Box::new(CorrelatedSubqueryExec::new(
           CorrelatedSubquerySpec {
             out_ty,
             input: Box::new(child),
@@ -208,7 +211,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       })
       .collect();
     let group_cnt = group_col_li.len();
-    let mut exec = PhysExec::Aggregate(Box::new(
+    let mut exec = PhysExec::<B>::Aggregate(Box::new(
       AggregateExec::new(Box::new(child), group_col_li, grouping_set_li, spec_li, out_ty)
         .with_work_mem(self.spill_budget(AGG_WORK_MEM))
         .with_spill(self.spill_manager(AGG_WORK_MEM)),
@@ -218,7 +221,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       let corr_li = self.correlated_subquery_li(from_ref(&having));
       if corr_li.is_empty() {
         let out_ty = exec.schema().to_vec();
-        exec = PhysExec::Filter(FilterExec::new(Box::new(exec), pred, out_ty));
+        exec = PhysExec::<B>::Filter(FilterExec::new(Box::new(exec), pred, out_ty));
       } else {
         exec = self.wrap_correlated_filter(exec, pred, corr_li);
       }

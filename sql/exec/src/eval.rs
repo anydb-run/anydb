@@ -14,6 +14,7 @@ use anydb_base::{
 use anydb_expr::{
   EvalCtx, EvalEffect, EvalPolicy, ExprId, ExprIr, ExprNode, RegexStore, cast_datum_mod, eval_row,
 };
+use anydb_kv::KvClient;
 use anydb_plan::{BoundValue, PlanIr, PlanRef, Slot};
 use anydb_plugin_spi::{
   PluginCatalogView, PluginErr, PluginFuncDef, PluginHost, PluginRegistry, PluginSqlResult,

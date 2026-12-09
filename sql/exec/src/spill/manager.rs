@@ -68,8 +68,8 @@ pub struct SpillManager<D: SpillDevice + 'static> {
 }
 
 /// Builds a file-backed spill manager, or reports the missing directory.
-pub fn context_spill<E: SqlDialect, P: SysViewHostSpi>(
-  ctx: &ExecContext<E, P>,
+pub fn context_spill<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  ctx: &ExecContext<E, P, B>,
 ) -> Result<SpillManager<SpillBackend>> {
   let Some(dir) = ctx.spill_dir.clone() else {
     return Err(Error::WorkMemExceeded);
@@ -97,9 +97,9 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   }
 
   /// Wraps a context's memory budget around a device.
-  pub fn from_context<E: SqlDialect, P: SysViewHostSpi>(
+  pub fn from_context<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     device: D,
-    ctx: &ExecContext<E, P>,
+    ctx: &ExecContext<E, P, B>,
   ) -> Self {
     Self::new(device, ctx.work_mem)
   }
@@ -181,12 +181,12 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   ///
   /// `RunFilterKind::Sorted` assumes the caller already ordered the rows under
   /// its `SortKeySpec`; the manager never reorders a sorted run.
-  pub async fn write_run<E: SqlDialect, P: SysViewHostSpi>(
+  pub async fn write_run<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
     part: u16,
     chunk: &DataChunk,
     filter_kind: RunFilterKind,
-    ctx: &mut ExecContext<E, P>,
+    ctx: &mut ExecContext<E, P, B>,
   ) -> Result<u64> {
     ctx.checkpoint().await?;
     let col_ty = &chunk.col_ty;
@@ -297,12 +297,12 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   }
 
   /// Reads one run, pruning it when the static filter rejects the probe.
-  pub async fn read_run<E: SqlDialect, P: SysViewHostSpi>(
+  pub async fn read_run<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
     id: u64,
     col_ty: &[SqlType],
     probe: Option<&RunProbe>,
-    ctx: &mut ExecContext<E, P>,
+    ctx: &mut ExecContext<E, P, B>,
   ) -> Result<Option<DataChunk>> {
     let Some(mut reader) = SpillRunReader::open(self, id, col_ty, probe, ctx).await? else {
       return Ok(None);
@@ -315,12 +315,12 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   }
 
   /// Reads every run of one partition.
-  pub async fn read_part<E: SqlDialect, P: SysViewHostSpi>(
+  pub async fn read_part<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
     part: u16,
     col_ty: &[SqlType],
     probe: Option<&RunProbe>,
-    ctx: &mut ExecContext<E, P>,
+    ctx: &mut ExecContext<E, P, B>,
   ) -> Result<Vec<DataChunk>> {
     let id_li = self.part_run_li(part);
     let mut out = Vec::new();
@@ -333,12 +333,12 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   }
 
   /// Opens a streaming reader for every run of one partition.
-  pub async fn part_reader_li<E: SqlDialect, P: SysViewHostSpi>(
+  pub async fn part_reader_li<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
     part: u16,
     col_ty: &[SqlType],
     probe: Option<&RunProbe>,
-    ctx: &mut ExecContext<E, P>,
+    ctx: &mut ExecContext<E, P, B>,
   ) -> Result<Vec<SpillRunReader<D>>> {
     let id_li = self.part_run_li(part);
     let mut out = Vec::with_capacity(id_li.len());

@@ -1,10 +1,10 @@
-fn scan_aggregate_pair_expr<D: SqlDialect, P: SysViewHostSpi>(
+fn scan_aggregate_pair_expr<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   frame_view: &FrameView<'_>,
   pos: FramePos,
   func: AggFunc,
   pair: (&ScalarExpr, &ScalarExpr),
   out_ty: Option<SqlType>,
-  ctx: &ExecContext<D, P>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<OwnedDatum> {
   let FramePos {
     start,

@@ -12,6 +12,7 @@ use std::{collections::VecDeque, rc::Rc};
 use anydb_base::{
   Datum, OwnedDatum, SqlArray, SqlDecimal, SqlType, jsonb_build_array, jsonb_build_object,
 };
+use anydb_kv::{KvBackend, KvClient};
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{NullOrder, SortDir};

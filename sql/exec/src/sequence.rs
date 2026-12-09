@@ -12,6 +12,7 @@ use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, SYS_DOMAIN_FLAG};
 use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
+use anydb_kv::{KvBackend, KvClient};
 use anydb_plan::{SequenceCall, SequenceCallKind};
 use anydb_sql_dialect::SqlDialect;
 use ihash::HashMap;
@@ -64,14 +65,23 @@ struct Cursor {
 }
 
 /// Session sequence allocation and last-value state.
-#[derive(Default)]
-pub struct SequenceState {
+pub struct SequenceState<B: KvClient = KvBackend> {
   curr: HashMap<u64, i64>,
   cursor: HashMap<u64, Cursor>,
-  auto_id: Option<Rc<AutoIdCache>>,
+  auto_id: Option<Rc<AutoIdCache<B>>>,
 }
 
-impl fmt::Debug for SequenceState {
+impl<B: KvClient> Default for SequenceState<B> {
+  fn default() -> Self {
+    Self {
+      curr: HashMap::default(),
+      cursor: HashMap::default(),
+      auto_id: None,
+    }
+  }
+}
+
+impl<B: KvClient> fmt::Debug for SequenceState<B> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("SequenceState")
       .field("curr", &self.curr)
@@ -81,7 +91,7 @@ impl fmt::Debug for SequenceState {
   }
 }
 
-impl SequenceState {
+impl<B: KvClient> SequenceState<B> {
   /// Creates an empty session state.
   pub fn new() -> Self {
     Self::default()
@@ -89,14 +99,14 @@ impl SequenceState {
 
   /// Attaches the distributed allocator shared with the enclosing engine.
   #[must_use]
-  pub fn with_auto_id(mut self, auto_id: Rc<AutoIdCache>) -> Self {
+  pub fn with_auto_id(mut self, auto_id: Rc<AutoIdCache<B>>) -> Self {
     self.auto_id = Some(auto_id);
     self
   }
 
   /// Distributed allocator of this session, if any.
   #[inline]
-  pub fn auto_id(&self) -> Option<&Rc<AutoIdCache>> {
+  pub fn auto_id(&self) -> Option<&Rc<AutoIdCache<B>>> {
     self.auto_id.as_ref()
   }
 
@@ -209,21 +219,21 @@ fn map_distributed_tick(tick: i64, name: &str, meta: SequenceMeta) -> Result<i64
 }
 
 /// Sequence projection operator.
-pub struct SequenceExec {
-  input: Box<PhysExec>,
+pub struct SequenceExec<B: KvClient = KvBackend> {
+  input: Box<PhysExec<B>>,
   out_ty: Vec<SqlType>,
   call_li: Vec<SequenceCall>,
-  state: Rc<RefCell<SequenceState>>,
+  state: Rc<RefCell<SequenceState<B>>>,
   meta: SequenceMeta,
   /// Per-occurrence metadata; index-aligned with `call_li`.
   meta_li: Vec<SequenceMeta>,
   done: bool,
 }
 
-impl SequenceExec {
+impl<B: KvClient> SequenceExec<B> {
   /// Creates the projection.
   pub fn new(
-    input: Box<PhysExec>,
+    input: Box<PhysExec<B>>,
     out_ty: Vec<SqlType>,
     call_li: Vec<SequenceCall>,
   ) -> Result<Self> {
@@ -239,7 +249,7 @@ impl SequenceExec {
   }
 
   /// Shares one session sequence state across statements.
-  pub fn with_state(mut self, state: Rc<RefCell<SequenceState>>) -> Self {
+  pub fn with_state(mut self, state: Rc<RefCell<SequenceState<B>>>) -> Self {
     self.state = state;
     self
   }
@@ -259,13 +269,13 @@ impl SequenceExec {
   }
 
   /// Session state of this projection.
-  pub fn state(&self) -> &Rc<RefCell<SequenceState>> {
+  pub fn state(&self) -> &Rc<RefCell<SequenceState<B>>> {
     &self.state
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if self.done {
       return Ok(None);
@@ -343,7 +353,7 @@ fn sequence_key(tenant_id: TenantId, db_id: DatabaseId, name: &str) -> AutoIdKey
   AutoIdKey::from_raw(tenant_id.get(), db_id.get(), seq_id)
 }
 
-impl ExecutorMeta for SequenceExec {
+impl<B: KvClient> ExecutorMeta for SequenceExec<B> {
   fn name(&self) -> &'static str {
     "Sequence"
   }

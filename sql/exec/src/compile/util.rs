@@ -33,8 +33,8 @@ fn agg_out_ty(func: AggFunc, arg: Option<SqlType>) -> SqlType {
   }
 }
 
-impl From<Box<PhysExec>> for PhysExec {
-  fn from(value: Box<PhysExec>) -> Self {
+impl<B: KvClient> From<Box<PhysExec<B>>> for PhysExec<B> {
+  fn from(value: Box<PhysExec<B>>) -> Self {
     *value
   }
 }

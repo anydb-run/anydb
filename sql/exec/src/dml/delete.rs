@@ -24,14 +24,14 @@ impl DeleteCfg {
 }
 
 /// `DELETE` executor.
-pub struct DeleteExec {
+pub struct DeleteExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
   store: Rc<TableStore>,
-  txn: Rc<Mutex<SqlTxn>>,
-  input: Box<PhysExec>,
+  txn: Rc<Mutex<SqlTxn<B>>>,
+  input: Box<PhysExec<B>>,
   cfg: Box<DeleteCfg>,
   returning: Option<Box<ReturningSpec>>,
-  correlated: Option<Box<DmlCorrelatedSubquery>>,
+  correlated: Option<Box<DmlCorrelatedSubquery<B>>>,
   /// `ROWNUM` cap on the scanned rows, applied before any row is deleted.
   row_limit: Option<u64>,
   /// Rows this statement deleted.
@@ -39,12 +39,12 @@ pub struct DeleteExec {
   done: bool,
 }
 
-impl DeleteExec {
+impl<B: KvClient> DeleteExec<B> {
   /// Creates the delete operator.
   pub fn new(
     store: TableStore,
-    txn: Rc<Mutex<SqlTxn>>,
-    input: Box<PhysExec>,
+    txn: Rc<Mutex<SqlTxn<B>>>,
+    input: Box<PhysExec<B>>,
     cfg: DeleteCfg,
   ) -> Self {
     Self {
@@ -81,24 +81,24 @@ impl DeleteExec {
 
   /// Attaches the correlated subqueries re-evaluated against every locked row.
   #[must_use]
-  pub fn with_correlated(mut self, corr: DmlCorrelatedSubquery) -> Self {
+  pub fn with_correlated(mut self, corr: DmlCorrelatedSubquery<B>) -> Self {
     self.correlated = Some(Box::new(corr));
     self
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     let store = Rc::clone(&self.store);
-    let mut host = DmlHost::new(store.as_ref());
+    let mut host = DmlHost::<B>::with_backend(store.as_ref());
     self.next_chunk_with_host(ctx, &mut host).await
   }
 
   /// Pulls the next batch through an explicit host implementation.
-  pub async fn next_chunk_with_host<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi>(
+  pub async fn next_chunk_with_host<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
     host: &mut H,
   ) -> Result<Option<DataChunk>> {
     if self.done {
@@ -267,7 +267,7 @@ impl DeleteExec {
   }
 }
 
-impl ExecutorMeta for DeleteExec {
+impl<B: KvClient> ExecutorMeta for DeleteExec<B> {
   fn name(&self) -> &'static str {
     "Delete"
   }

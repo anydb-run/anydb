@@ -166,7 +166,10 @@ fn compile_dag_partition(slot: u32, row_ty: &[SqlType]) -> Result<tipb::ByItem> 
   Ok(order_by(column_ref(slot, kind), false))
 }
 
-impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, L> {
+impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
+where
+  L: LeafBuilder<B> + 'static,
+{
   /// Compiles the splitter output into a TiKV `DagPlan`.
   ///
   /// The splitter owns pushdown legality, so the compiler only lowers the

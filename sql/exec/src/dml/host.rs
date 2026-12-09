@@ -103,7 +103,7 @@ pub type PartialUniqueProbe<'a> = (
 /// make the embedding host opt-in per feature: a table without triggers,
 /// generated columns, foreign keys or partitions pays only a direct call
 /// returning the unchanged row.
-pub trait DmlHostSpi {
+pub trait DmlHostSpi<B: KvClient = KvBackend> {
   /// Validates `NOT NULL` and row-level policy over one projected row.
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> Result<()>;
 
@@ -143,7 +143,7 @@ pub trait DmlHostSpi {
   /// no text-predicate unique index.
   fn find_partial_unique(
     &self,
-    _txn: &mut SqlTxn,
+    _txn: &mut SqlTxn<B>,
     _probe: PartialUniqueProbe<'_>,
   ) -> impl Future<Output = Result<Option<(Handle, bool)>>> {
     async { Ok(None) }
@@ -167,7 +167,7 @@ pub trait DmlHostSpi {
   /// or replace the value before it exists.
   fn defer_auto_id(
     &self,
-    auto: &DeferredAutoId,
+    auto: &DeferredAutoId<B>,
     conflict: Option<&ConflictSpec>,
     target: Option<&[ColId]>,
     projection: &[ColId],
@@ -353,19 +353,35 @@ pub trait DmlHostSpi {
 }
 
 /// Host view over one target table.
-pub struct DmlHost<'a> {
+///
+/// The backend is a type parameter rather than a value: the DML executors are
+/// generic over their client, so the implicit host they build for a plain write
+/// must name the same backend instead of relying on the trait default. A
+/// dialect front end that owns no backend keeps the default.
+pub struct DmlHost<'a, B: KvClient = KvBackend> {
   /// Store whose catalog metadata drives validation and handle encoding.
   pub store: &'a TableStore,
+  _kv: PhantomData<B>,
 }
 
-impl<'a> DmlHost<'a> {
-  /// Borrows one target table.
+impl<'a> DmlHost<'a, KvBackend> {
+  /// Borrows one target table under the production backend.
   pub const fn new(store: &'a TableStore) -> Self {
-    Self { store }
+    Self::with_backend(store)
   }
 }
 
-impl DmlHostSpi for DmlHost<'_> {
+impl<'a, B: KvClient> DmlHost<'a, B> {
+  /// Borrows one target table for an explicit backend.
+  pub const fn with_backend(store: &'a TableStore) -> Self {
+    Self {
+      store,
+      _kv: PhantomData,
+    }
+  }
+}
+
+impl<B: KvClient> DmlHostSpi<B> for DmlHost<'_, B> {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> Result<()> {
     validate_not_null(self.store, projection, row)
   }
@@ -458,7 +474,7 @@ pub(crate) fn defer_default_col(rule: &DeferRule<'_>, col_id: ColId) -> bool {
 }
 
 /// Catalog half of [`DmlHostSpi::defer_auto_id`].
-fn eval_defer_auto_id(rule: &DeferRule<'_>, auto: &DeferredAutoId) -> bool {
+fn eval_defer_auto_id<B: KvClient>(rule: &DeferRule<'_>, auto: &DeferredAutoId<B>) -> bool {
   if !auto.defer {
     return false;
   }

@@ -27,65 +27,65 @@ impl<T: ExecutorMeta + ?Sized> ExecutorMeta for Box<T> {
 
 /// One physical operator.
 #[enum_dispatch(ExecutorMeta)]
-pub enum PhysExec {
+pub enum PhysExec<B: KvClient = KvBackend> {
   /// One row with no columns.
   SingleRow(SingleRowExec),
   /// Literal rows.
   Values(ValuesExec),
   /// Data-modifying CTE materialized once per statement.
-  Cte(CteExec),
+  Cte(CteExec<B>),
   /// Row filter.
-  Filter(FilterExec),
+  Filter(FilterExec<B>),
   /// Projection.
-  Project(ProjectExec),
+  Project(ProjectExec<B>),
   /// Row limit and offset.
-  Limit(LimitExec),
+  Limit(LimitExec<B>),
   /// Exact duplicate removal.
-  Distinct(Box<DistinctExec>),
+  Distinct(Box<DistinctExec<B>>),
   /// External merge sort.
-  Sort(Box<SortedExec>),
+  Sort(Box<SortedExec<B>>),
   /// Hash join with a static runtime filter.
-  HashJoin(Box<HashJoinExec>),
+  HashJoin(Box<HashJoinExec<B>>),
   /// Batched primary-key lookup join against an unpartitioned base table.
-  PkLookupJoin(Box<PkLookupJoinExec>),
+  PkLookupJoin(Box<PkLookupJoinExec<B>>),
   /// Sort-merge join.
-  MergeJoin(Box<MergeJoinExec>),
+  MergeJoin(Box<MergeJoinExec<B>>),
   /// Aggregation.
-  Aggregate(Box<AggregateExec>),
+  Aggregate(Box<AggregateExec<B>>),
   /// Window evaluation.
-  Window(Box<WindowExec>),
+  Window(Box<WindowExec<B>>),
   /// Set operation.
-  SetOp(Box<SetOpExec>),
+  SetOp(Box<SetOpExec<B>>),
   /// Recursive CTE work-table iteration.
-  Recursive(Box<RecursiveExec>),
+  Recursive(Box<RecursiveExec<B>>),
   /// Pre-executed scalar, `EXISTS` and `IN` subqueries.
-  Subquery(Box<SubqueryExec>),
+  Subquery(Box<SubqueryExec<B>>),
   /// Per-row correlated scalar, `EXISTS` and `IN` subqueries.
-  CorrelatedSubquery(Box<CorrelatedSubqueryExec>),
+  CorrelatedSubquery(Box<CorrelatedSubqueryExec<B>>),
   /// Correlated `LATERAL` join.
-  LateralJoin(Box<LateralJoinExec>),
+  LateralJoin(Box<LateralJoinExec<B>>),
   /// Recursive CTE work-table iteration rebuilt from the plan.
-  RecursiveCte(Box<RecursiveCteExec>),
+  RecursiveCte(Box<RecursiveCteExec<B>>),
   /// One recursive work-table snapshot.
   Delta(DeltaExec),
   /// Scan source.
-  Scan(Box<ScanExec>),
+  Scan(Box<ScanExec<B>>),
   /// `INSERT`.
-  Insert(Box<InsertExec>),
+  Insert(Box<InsertExec<B>>),
   /// `UPDATE`.
-  Update(Box<UpdateExec>),
+  Update(Box<UpdateExec<B>>),
   /// `DELETE`.
-  Delete(Box<DeleteExec>),
+  Delete(Box<DeleteExec<B>>),
   /// `MERGE`.
-  Merge(Box<MergeExec>),
+  Merge(Box<MergeExec<B>>),
   /// `COPY TO` text payload.
-  CopyTo(Box<CopyToExec>),
+  CopyTo(Box<CopyToExec<B>>),
   /// `ANALYZE`.
-  Analyze(Box<AnalyzeExec>),
+  Analyze(Box<AnalyzeExec<B>>),
   /// `START WITH ... CONNECT BY` traversal.
-  Hierarchy(Box<HierarchyExec>),
+  Hierarchy(Box<HierarchyExec<B>>),
   /// Dialect sequence pseudocolumn projection.
-  Sequence(Box<SequenceExec>),
+  Sequence(Box<SequenceExec<B>>),
 }
 
 /// Boxes one child pull.
@@ -97,14 +97,14 @@ pub enum PhysExec {
 /// kilobytes, which would otherwise exceed the default 2 MiB test stack.
 pub(crate) type PullFut<'a> = Pin<Box<dyn Future<Output = Result<Option<DataChunk>>> + 'a>>;
 
-pub(crate) fn next_boxed<'a, D: SqlDialect, P: SysViewHostSpi>(
-  input: &'a mut PhysExec,
-  ctx: &'a mut ExecContext<D, P>,
+pub(crate) fn next_boxed<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  input: &'a mut PhysExec<B>,
+  ctx: &'a mut ExecContext<D, P, B>,
 ) -> PullFut<'a> {
   Box::pin(input.next_chunk(ctx))
 }
 
-impl PhysExec {
+impl<B: KvClient> PhysExec<B> {
   /// Root-only pull applying extended-protocol `max_row` truncation.
   ///
   /// Internal operators pull through [`PhysExec::next_chunk`], which never
@@ -112,7 +112,7 @@ impl PhysExec {
   /// not to an intermediate input of a parent operator.
   pub async fn pull_portal<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     loop {
       if ctx.suspended {
@@ -143,7 +143,7 @@ impl PhysExec {
   /// Pulls the next whole batch, or `None` once the operator is exhausted.
   pub async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     match self {
       Self::SingleRow(exec) => exec.next_chunk(ctx).await,
@@ -199,9 +199,9 @@ impl SingleRowExec {
     }
   }
 
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
     if self.emitted {
@@ -226,17 +226,17 @@ impl ExecutorMeta for SingleRowExec {
 }
 
 /// One data-modifying CTE materialized on first pull and replayed afterwards.
-pub struct CteExec {
-  inner: Option<Box<PhysExec>>,
+pub struct CteExec<B: KvClient = KvBackend> {
+  inner: Option<Box<PhysExec<B>>>,
   state: Rc<RefCell<Option<Vec<DataRow>>>>,
   out_ty: Vec<SqlType>,
   cursor: usize,
 }
 
-impl CteExec {
+impl<B: KvClient> CteExec<B> {
   /// Creates the operator over the DML plan and its shared row buffer.
   pub fn new(
-    inner: Option<Box<PhysExec>>,
+    inner: Option<Box<PhysExec<B>>>,
     state: Rc<RefCell<Option<Vec<DataRow>>>>,
     out_ty: Vec<SqlType>,
   ) -> Self {
@@ -250,7 +250,7 @@ impl CteExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
     if self.state.borrow().is_none() {
@@ -276,7 +276,7 @@ impl CteExec {
   }
 }
 
-impl ExecutorMeta for CteExec {
+impl<B: KvClient> ExecutorMeta for CteExec<B> {
   fn name(&self) -> &'static str {
     "CteScan"
   }
@@ -311,9 +311,9 @@ impl ValuesExec {
     }
   }
 
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
     if !self.expr_row_li.is_empty() {
@@ -346,15 +346,15 @@ impl ExecutorMeta for ValuesExec {
 }
 
 /// Row filter with SQL three-valued logic.
-pub struct FilterExec {
+pub struct FilterExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  input: Box<PhysExec>,
+  input: Box<PhysExec<B>>,
   pred: Box<Predicate>,
 }
 
-impl FilterExec {
+impl<B: KvClient> FilterExec<B> {
   /// Creates the operator.
-  pub fn new(input: Box<PhysExec>, pred: Predicate, out_ty: Vec<SqlType>) -> Self {
+  pub fn new(input: Box<PhysExec<B>>, pred: Predicate, out_ty: Vec<SqlType>) -> Self {
     Self {
       out_ty,
       input,
@@ -364,7 +364,7 @@ impl FilterExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     loop {
       ctx.checkpoint().await?;
@@ -404,7 +404,7 @@ impl FilterExec {
   }
 }
 
-impl ExecutorMeta for FilterExec {
+impl<B: KvClient> ExecutorMeta for FilterExec<B> {
   fn name(&self) -> &'static str {
     "Filter"
   }
@@ -438,16 +438,16 @@ pub fn unnest_item_li(value: OwnedDatum) -> Vec<OwnedDatum> {
 }
 
 /// Projection.
-pub struct ProjectExec {
+pub struct ProjectExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  input: Box<PhysExec>,
+  input: Box<PhysExec<B>>,
   item_li: Vec<ScalarExpr>,
   has_unnest: bool,
 }
 
-impl ProjectExec {
+impl<B: KvClient> ProjectExec<B> {
   /// Creates the operator.
-  pub fn new(input: Box<PhysExec>, item_li: Vec<ScalarExpr>, out_ty: Vec<SqlType>) -> Self {
+  pub fn new(input: Box<PhysExec<B>>, item_li: Vec<ScalarExpr>, out_ty: Vec<SqlType>) -> Self {
     let has_unnest = item_li.iter().any(|item| item.unnest_arg().is_some());
     Self {
       out_ty,
@@ -459,7 +459,7 @@ impl ProjectExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
     let Some(chunk) = next_boxed(&mut self.input, ctx).await? else {
@@ -516,7 +516,7 @@ impl ProjectExec {
   }
 }
 
-impl ExecutorMeta for ProjectExec {
+impl<B: KvClient> ExecutorMeta for ProjectExec<B> {
   fn name(&self) -> &'static str {
     "Project"
   }
@@ -526,19 +526,19 @@ impl ExecutorMeta for ProjectExec {
 }
 
 /// Row limit with an optional offset.
-pub struct LimitExec {
+pub struct LimitExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  input: Box<PhysExec>,
+  input: Box<PhysExec<B>>,
   limit: usize,
   offset: usize,
   skipped: usize,
   emitted: usize,
 }
 
-impl LimitExec {
+impl<B: KvClient> LimitExec<B> {
   /// Creates the operator.
   pub const fn new(
-    input: Box<PhysExec>,
+    input: Box<PhysExec<B>>,
     out_ty: Vec<SqlType>,
     limit: usize,
     offset: usize,
@@ -555,7 +555,7 @@ impl LimitExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     while self.emitted < self.limit {
       ctx.checkpoint().await?;
@@ -585,7 +585,7 @@ impl LimitExec {
   }
 }
 
-impl ExecutorMeta for LimitExec {
+impl<B: KvClient> ExecutorMeta for LimitExec<B> {
   fn name(&self) -> &'static str {
     "Limit"
   }

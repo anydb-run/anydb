@@ -21,6 +21,7 @@ use std::{borrow::Cow, fs, path::PathBuf, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlArray, SqlDecimal, SqlType, crc32};
 use anydb_frame::Frame;
+use anydb_kv::KvClient;
 use anydb_sql_dialect::SqlDialect;
 use anydb_tuple::{KeyDatum, encode_key_li};
 use hio::fs::{open, read, remove_file, write_owned};

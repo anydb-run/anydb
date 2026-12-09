@@ -30,7 +30,8 @@ mod txn;
 mod usage;
 
 pub use backend::{
-  CoprReq, CoprTask, DestroyReq, GetReq, KvBackend, KvClient, KvIdentity, Route, ScanReq,
+  ClusterBackend, CoprReq, CoprTask, DestroyReq, GetReq, KvBackend, KvClient, KvIdentity, Route,
+  ScanReq, TikvCluster,
 };
 pub use cdc::{
   CdcBatch, CdcClient, CdcEvent, CdcOp, CdcPollReq, CdcPollResp, CdcSource, GrpcCdcSource,

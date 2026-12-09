@@ -146,12 +146,12 @@ fn any_bound_expr(agg_li: &[AggSpec]) -> bool {
   })
 }
 
-pub(crate) fn feed_group_row<D: SqlDialect, P: SysViewHostSpi>(
+pub(crate) fn feed_group_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   agg_li: &[AggSpec],
   row: &[OwnedDatum],
   state: &mut GroupState,
   distinct_key_buf: &mut SmallVec<[u8; 32]>,
-  ctx: &ExecContext<D, P>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
   feed_group_row_opt(
     agg_li,
@@ -163,13 +163,13 @@ pub(crate) fn feed_group_row<D: SqlDialect, P: SysViewHostSpi>(
   )
 }
 
-fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi>(
+fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   agg_li: &[AggSpec],
   row: &[OwnedDatum],
   state: &mut GroupState,
   distinct_key_buf: &mut SmallVec<[u8; 32]>,
   has_bound: bool,
-  ctx: &ExecContext<D, P>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
   let shared_col: SmallVec<[Datum<'_>; 32]> = if has_bound {
     row.iter().map(OwnedDatum::as_datum).collect()

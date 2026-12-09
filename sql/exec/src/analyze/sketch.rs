@@ -127,10 +127,10 @@ pub struct AnalyzeResp {
 }
 
 /// Executor for one `ANALYZE` request.
-pub struct AnalyzeExec {
+pub struct AnalyzeExec<B: KvClient = KvBackend> {
   store: Box<TableStore>,
-  txn: Rc<Mutex<SqlTxn>>,
-  copr: Option<CoprClient<KvBackend>>,
+  txn: Rc<Mutex<SqlTxn<B>>>,
+  copr: Option<CoprClient<B>>,
   plan: AnalyzePlan,
   out_ty: Vec<SqlType>,
   done: bool,
@@ -138,9 +138,9 @@ pub struct AnalyzeExec {
   last_resp: Option<AnalyzeResp>,
 }
 
-impl AnalyzeExec {
+impl<B: KvClient> AnalyzeExec<B> {
   /// Creates the analyze operator.
-  pub fn new(store: TableStore, txn: Rc<Mutex<SqlTxn>>, plan: AnalyzePlan) -> Self {
+  pub fn new(store: TableStore, txn: Rc<Mutex<SqlTxn<B>>>, plan: AnalyzePlan) -> Self {
     Self {
       store: Box::new(store),
       txn,
@@ -154,7 +154,7 @@ impl AnalyzeExec {
   }
 
   /// Attaches the backend used to split table ranges by region.
-  pub fn with_backend(mut self, backend: KvBackend) -> Self {
+  pub fn with_backend(mut self, backend: B) -> Self {
     self.copr = Some(CoprClient::new(backend));
     self
   }
@@ -191,7 +191,7 @@ impl AnalyzeExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if self.done {
       return Ok(None);
@@ -347,7 +347,7 @@ impl AnalyzeExec {
 
   async fn sample<D: SqlDialect, P: SysViewHostSpi>(
     &self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<(Vec<Vec<(ColId, OwnedDatum)>>, u64)> {
     let projection = self.plan.column_id_li.clone();
     let begin = self.store.row_prefix();
@@ -391,7 +391,7 @@ impl AnalyzeExec {
   /// columns feed the same NDV, MCV and histogram pipeline as a table column.
   async fn sample_index<D: SqlDialect, P: SysViewHostSpi>(
     &self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<(Vec<Vec<(ColId, OwnedDatum)>>, u64)> {
     let Some(index_id) = self.plan.index_id else {
       return Ok((Vec::new(), 0));
@@ -472,7 +472,7 @@ impl AnalyzeExec {
   /// Scans one bounded page from the region or transaction store.
   async fn scan_page<D: SqlDialect, P: SysViewHostSpi>(
     &self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
     start: &[u8],
     stop: &[u8],
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -604,7 +604,7 @@ impl AnalyzeExec {
   async fn persist<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     resp: &AnalyzeResp,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let tenant_id = self.store.meta().tenant_id;
     let db_id = self.store.meta().db_id;
@@ -628,7 +628,7 @@ impl AnalyzeExec {
   }
 }
 
-impl ExecutorMeta for AnalyzeExec {
+impl<B: KvClient> ExecutorMeta for AnalyzeExec<B> {
   fn name(&self) -> &'static str {
     "Analyze"
   }

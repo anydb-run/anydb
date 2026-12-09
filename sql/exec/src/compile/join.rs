@@ -1,5 +1,8 @@
-impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, L> {
-  fn build_window(&mut self, window: WindowNode) -> Result<PhysExec> {
+impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
+where
+  L: LeafBuilder<B> + 'static,
+{
+  fn build_window(&mut self, window: WindowNode) -> Result<PhysExec<B>> {
     let child = self.build(window.input)?;
     let out_ty = child.schema().to_vec();
     let plan_ref = PlanIr::as_ref(&self.plan);
@@ -34,7 +37,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       result_ty.push(ty);
     }
     let base = window.input_col_len as usize;
-    let mut exec = PhysExec::Window(Box::new(
+    let mut exec = PhysExec::<B>::Window(Box::new(
       WindowExec::new(Box::new(child), spec_li, base, result_ty).with_dialect::<D>(),
     ));
     if let Some(qualify) = window.qualify {
@@ -42,7 +45,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       let corr_li = self.correlated_subquery_li(from_ref(&qualify));
       if corr_li.is_empty() {
         let out_ty = exec.schema().to_vec();
-        exec = PhysExec::Filter(FilterExec::new(Box::new(exec), pred, out_ty));
+        exec = PhysExec::<B>::Filter(FilterExec::new(Box::new(exec), pred, out_ty));
       } else {
         exec = self.wrap_correlated_filter(exec, pred, corr_li);
       }
@@ -54,7 +57,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   ///
   /// The subplan is rebuilt for every left row against a shared slot cell that
   /// receives the outer row, so `Slot::OuterRef` resolves to that row.
-  fn build_lateral_join(&mut self, join: JoinNode, right: PlanId, depth: u16) -> Result<PhysExec> {
+  fn build_lateral_join(&mut self, join: JoinNode, right: PlanId, depth: u16) -> Result<PhysExec<B>> {
     if depth > 1 {
       return Err(Error::Unsupported("nested LATERAL binding"));
     }
@@ -88,8 +91,8 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       work_mem: self.spill_work_mem,
       dag_stat: self.dag_stat.clone(),
     };
-    let factory: LateralFactory = Box::new(move || {
-      let mut compiler = Compiler::<D, P, L>::with_outer(
+    let factory: LateralFactory<B> = Box::new(move || {
+      let mut compiler = Compiler::<D, P, L, B>::with_outer(
         Rc::clone(&plan),
         Rc::clone(&leaf),
         Rc::clone(&builder_outer),
@@ -106,7 +109,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       let pred = on.map(|expr| compiler.pred(expr));
       Ok((Box::new(child), pred))
     });
-    Ok(PhysExec::LateralJoin(Box::new(LateralJoinExec::new(
+    Ok(PhysExec::<B>::LateralJoin(Box::new(LateralJoinExec::new(
       Box::new(left),
       factory,
       outer,
@@ -123,7 +126,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     step: PlanId,
     all: bool,
     id: PlanId,
-  ) -> Result<PhysExec> {
+  ) -> Result<PhysExec<B>> {
     let seed = self.build(seed)?;
     let out_ty = seed.schema().to_vec();
     let delta = Rc::new(RefCell::new(Vec::new()));
@@ -140,8 +143,8 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       work_mem: self.spill_work_mem,
       dag_stat: self.dag_stat.clone(),
     };
-    let factory: RecursiveFactory = Box::new(move || {
-      let mut compiler = Compiler::<D, P, L>::with_recursive(
+    let factory: RecursiveFactory<B> = Box::new(move || {
+      let mut compiler = Compiler::<D, P, L, B>::with_recursive(
         Rc::clone(&plan),
         Rc::clone(&leaf),
         Rc::clone(&step_delta),
@@ -160,7 +163,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       let child = compiler.build(step)?;
       compiler.wrap_subquery(step, child).map(Box::new)
     });
-    Ok(PhysExec::RecursiveCte(Box::new(RecursiveCteExec::new(
+    Ok(PhysExec::<B>::RecursiveCte(Box::new(RecursiveCteExec::new(
       Box::new(seed),
       factory,
       all,
@@ -169,7 +172,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     ))))
   }
 
-  fn build_join(&mut self, join: JoinNode) -> Result<PhysExec> {
+  fn build_join(&mut self, join: JoinNode) -> Result<PhysExec<B>> {
     if matches!(join.kind, AstJoinKind::Inner | AstJoinKind::Cross) {
       return self.build_join_with_filter(join, Vec::new());
     }
@@ -208,7 +211,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       let pred_li = residual_li.iter().map(|expr| self.pred(*expr)).collect();
       exec = exec.with_residual(Predicate::And(pred_li));
     }
-    Ok(PhysExec::HashJoin(Box::new(exec)))
+    Ok(PhysExec::<B>::HashJoin(Box::new(exec)))
   }
 
   /// Builds an inner or cross join with an enclosing `WHERE` filter folded in,
@@ -218,7 +221,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     &mut self,
     join: JoinNode,
     mut extra_pred_li: Vec<ExprId>,
-  ) -> Result<PhysExec> {
+  ) -> Result<PhysExec<B>> {
     if let Some(PlanNode::Lateral { input, depth }) = self.plan.node(join.right).cloned() {
       let mut exec = self.build_lateral_join(join, input, depth)?;
       if !extra_pred_li.is_empty() {
@@ -227,7 +230,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           .into_iter()
           .map(|expr| self.pred(expr))
           .collect();
-        exec = PhysExec::Filter(FilterExec::new(
+        exec = PhysExec::<B>::Filter(FilterExec::new(
           Box::new(exec),
           Predicate::And(pred_li),
           out_ty,
@@ -278,7 +281,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           .into_iter()
           .map(|expr| self.pred(expr))
           .collect();
-        PhysExec::Filter(FilterExec::new(
+        PhysExec::<B>::Filter(FilterExec::new(
           Box::new(child),
           Predicate::And(pred_li),
           out_ty,
@@ -311,7 +314,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         .iter()
         .map(|expr| Predicate::col_offset(self.expr(*expr), left_len))
         .collect();
-      right = PhysExec::Filter(FilterExec::new(
+      right = PhysExec::<B>::Filter(FilterExec::new(
         Box::new(right),
         Predicate::And(pred_li),
         out_ty,
@@ -359,7 +362,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       let pred_li = residual_li.iter().map(|expr| self.pred(*expr)).collect();
       exec = exec.with_residual(Predicate::And(pred_li));
     }
-    Ok(PhysExec::HashJoin(Box::new(exec)))
+    Ok(PhysExec::<B>::HashJoin(Box::new(exec)))
   }
 
   fn partition_left_conjunct_li(
@@ -401,7 +404,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     (right_only_li, rest_li)
   }
 
-  fn try_build_pk_lookup_join(&self, req: PkLookupBuildReq<'_>) -> Result<Option<PkLookupJoinCfg>> {
+  fn try_build_pk_lookup_join(&self, req: PkLookupBuildReq<'_, B>) -> Result<Option<PkLookupJoinCfg>> {
     let Some(table_scan) = as_pk_lookup_target(req.inner) else {
       return Ok(None);
     };

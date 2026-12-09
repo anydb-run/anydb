@@ -8,20 +8,20 @@ use uuid::Uuid;
 type KeyPair = (Vec<u8>, Vec<u8>);
 
 /// SSI predicate epoch source of one DAG scan.
-type EpochSource = (Rc<Mutex<SqlTxn>>, i64, Option<anydb_base::ScopeId>);
+type EpochSource<B> = (Rc<Mutex<SqlTxn<B>>>, i64, Option<anydb_base::ScopeId>);
 
 /// One static scan source.
-pub enum ScanExec {
+pub enum ScanExec<B: KvClient = KvBackend> {
   /// TiKV coprocessor DAG pull.
-  Dag(TiKvDagExec),
+  Dag(TiKvDagExec<B>),
   /// Transactional table scan backed by `TableStore` (observes local overlay).
-  Table(TableScanExec),
+  Table(TableScanExec<B>),
   /// Direct point or batch point lookup.
-  Point(PointGetExec),
+  Point(PointGetExec<B>),
   /// Two-stage index lookup.
-  IndexLookUp(IndexLookUpExec),
+  IndexLookUp(IndexLookUpExec<B>),
   /// `TABLESAMPLE` over one table or selected regions.
-  Sample(TableSampleExec),
+  Sample(TableSampleExec<B>),
   /// Virtual `pg_catalog` / billing relation.
   Virtual(SysScanExec),
   /// Cold-tier segment reader.
@@ -29,11 +29,11 @@ pub enum ScanExec {
   Cold(ColdSegmentReader),
 }
 
-impl ScanExec {
+impl<B: KvClient> ScanExec<B> {
   /// Pulls one batch.
   pub async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     match self {
       Self::Dag(exec) => box_dag(exec, ctx).await,
@@ -60,63 +60,63 @@ impl ScanExec {
 /// that much stack per poll. The helper builds and boxes the future on its own
 /// transient frame, so the dispatch state machine only stores a pointer.
 #[inline(never)]
-fn box_dag<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut TiKvDagExec,
-  ctx: &'a mut ExecContext<D, P>,
+fn box_dag<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  exec: &'a mut TiKvDagExec<B>,
+  ctx: &'a mut ExecContext<D, P, B>,
 ) -> PullFut<'a> {
   Box::pin(exec.next_chunk(ctx))
 }
 
 #[inline(never)]
-fn box_table<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut TableScanExec,
-  ctx: &'a mut ExecContext<D, P>,
+fn box_table<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  exec: &'a mut TableScanExec<B>,
+  ctx: &'a mut ExecContext<D, P, B>,
 ) -> PullFut<'a> {
   Box::pin(exec.next_chunk(ctx))
 }
 
 #[inline(never)]
-fn box_point<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut PointGetExec,
-  ctx: &'a mut ExecContext<D, P>,
+fn box_point<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  exec: &'a mut PointGetExec<B>,
+  ctx: &'a mut ExecContext<D, P, B>,
 ) -> PullFut<'a> {
   Box::pin(exec.next_chunk(ctx))
 }
 
 #[inline(never)]
-fn box_index_lookup<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut IndexLookUpExec,
-  ctx: &'a mut ExecContext<D, P>,
+fn box_index_lookup<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  exec: &'a mut IndexLookUpExec<B>,
+  ctx: &'a mut ExecContext<D, P, B>,
 ) -> PullFut<'a> {
   Box::pin(exec.next_chunk(ctx))
 }
 
 #[inline(never)]
-fn box_sample<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut TableSampleExec,
-  ctx: &'a mut ExecContext<D, P>,
+fn box_sample<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  exec: &'a mut TableSampleExec<B>,
+  ctx: &'a mut ExecContext<D, P, B>,
 ) -> PullFut<'a> {
   Box::pin(exec.next_chunk(ctx))
 }
 
 #[inline(never)]
-fn box_virtual<'a, D: SqlDialect, P: SysViewHostSpi>(
+fn box_virtual<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut SysScanExec,
-  ctx: &'a mut ExecContext<D, P>,
+  ctx: &'a mut ExecContext<D, P, B>,
 ) -> PullFut<'a> {
   Box::pin(exec.next_chunk(ctx))
 }
 
 #[cfg(feature = "cold_tier")]
 #[inline(never)]
-fn box_cold<'a, D: SqlDialect, P: SysViewHostSpi>(
+fn box_cold<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut ColdSegmentReader,
-  ctx: &'a mut ExecContext<D, P>,
+  ctx: &'a mut ExecContext<D, P, B>,
 ) -> PullFut<'a> {
   Box::pin(exec.next_chunk(ctx))
 }
 
-impl ExecutorMeta for ScanExec {
+impl<B: KvClient> ExecutorMeta for ScanExec<B> {
   fn name(&self) -> &'static str {
     match self {
       Self::Dag(_) => "TiKvDag",
@@ -150,8 +150,8 @@ impl ExecutorMeta for ScanExec {
 /// never materialises the whole table and a `LIMIT` above it stops pulling
 /// early. Rows beyond [`DEFAULT_CHUNK_ROW_CNT`] are buffered and emitted batch
 /// by batch; once a stream is exhausted the next configured range is opened.
-pub struct TiKvDagExec {
-  client: Rc<CoprClient<KvBackend>>,
+pub struct TiKvDagExec<B: KvClient = KvBackend> {
+  client: Rc<CoprClient<B>>,
   cop_cache: bool,
   read_mode: ReadMode,
   busy_threshold_ms: u32,
@@ -163,16 +163,16 @@ pub struct TiKvDagExec {
   out_ty: Vec<SqlType>,
   field_li: Vec<FieldType>,
   default_li: Vec<Option<OwnedDatum>>,
-  epoch: Option<EpochSource>,
+  epoch: Option<EpochSource<B>>,
   paging_size: u32,
   pending: VecDeque<DataRow>,
-  stream: Option<CoprStream<KvBackend>>,
+  stream: Option<CoprStream<B>>,
 }
 
-impl TiKvDagExec {
+impl<B: KvClient> TiKvDagExec<B> {
   /// Creates a DAG executor over one keyspace range.
   pub fn new(
-    backend: KvBackend,
+    backend: B,
     plan: DagPlan,
     begin: Vec<u8>,
     end: Vec<u8>,
@@ -219,7 +219,7 @@ impl TiKvDagExec {
   }
 
   /// Shares a pre-built coprocessor client across queries on this core.
-  pub fn with_client(mut self, client: Rc<CoprClient<KvBackend>>) -> Self {
+  pub fn with_client(mut self, client: Rc<CoprClient<B>>) -> Self {
     self.client = client;
     self
   }
@@ -282,7 +282,7 @@ impl TiKvDagExec {
   /// Registers the SSI predicate epoch of the scanned table.
   pub fn with_epoch(
     mut self,
-    txn: Rc<Mutex<SqlTxn>>,
+    txn: Rc<Mutex<SqlTxn<B>>>,
     phys_table_id: i64,
     scope_id: Option<anydb_base::ScopeId>,
   ) -> Self {
@@ -311,7 +311,7 @@ impl TiKvDagExec {
 
   async fn track_epoch<D: SqlDialect, P: SysViewHostSpi>(
     &self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let Some((txn, phys_table_id, scope_id)) = &self.epoch else {
       return Ok(());
@@ -326,7 +326,7 @@ impl TiKvDagExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     loop {
       if !self.pending.is_empty() {
@@ -638,8 +638,8 @@ fn plan_has_partial_agg(node: &anydb_kv::ExecNode) -> bool {
 }
 
 /// Folds one coprocessor page into the shared DAG runtime counters.
-fn record_dag_stat<D: SqlDialect, P: SysViewHostSpi>(
-  ctx: &ExecContext<D, P>,
+fn record_dag_stat<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  ctx: &ExecContext<D, P, B>,
   batch: &anydb_kv::CoprBatch,
   read_mode: ReadMode,
   paging_enabled: bool,
@@ -685,9 +685,9 @@ fn record_dag_stat<D: SqlDialect, P: SysViewHostSpi>(
 }
 
 /// Direct point or batch point lookup with residual filtering and row locks.
-pub struct PointGetExec {
+pub struct PointGetExec<B: KvClient = KvBackend> {
   store: TableStore,
-  txn: Rc<Mutex<SqlTxn>>,
+  txn: Rc<Mutex<SqlTxn<B>>>,
   handle_li: Vec<Handle>,
   projection: Vec<ColId>,
   out_ty: Vec<SqlType>,

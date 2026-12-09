@@ -1,8 +1,8 @@
-impl MergeJoinExec {
+impl<B: KvClient> MergeJoinExec<B> {
   /// Creates the operator.
   pub fn new(
-    left: Box<PhysExec>,
-    right: Box<PhysExec>,
+    left: Box<PhysExec<B>>,
+    right: Box<PhysExec<B>>,
     left_key_li: Vec<ScalarExpr>,
     right_key_li: Vec<ScalarExpr>,
     kind: JoinKind,
@@ -27,7 +27,7 @@ impl MergeJoinExec {
 
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let mut left_row_li = collect_all_async(&mut self.left, ctx).await?;
     let mut right_row_li = collect_all_async(&mut self.right, ctx).await?;
@@ -176,7 +176,7 @@ impl MergeJoinExec {
     &self,
     left_row: &[OwnedDatum],
     right_row: &[OwnedDatum],
-    ctx: &ExecContext<D, P>,
+    ctx: &ExecContext<D, P, B>,
   ) -> Result<Ordering> {
     for (left_key, right_key) in self.left_key_li.iter().zip(&self.right_key_li) {
       let left = left_key.eval_in(left_row, ctx)?;
@@ -202,7 +202,7 @@ impl MergeJoinExec {
     &self,
     left_row: &[OwnedDatum],
     right_row: &[OwnedDatum],
-    ctx: &ExecContext<D, P>,
+    ctx: &ExecContext<D, P, B>,
   ) -> Result<bool> {
     for (left_key, right_key) in self.left_key_li.iter().zip(&self.right_key_li) {
       let left = left_key.eval_in(left_row, ctx)?;
@@ -218,7 +218,7 @@ impl MergeJoinExec {
     &self,
     row_li: &[DataRow],
     start: usize,
-    ctx: &ExecContext<D, P>,
+    ctx: &ExecContext<D, P, B>,
   ) -> Result<usize> {
     let Some(row) = row_li.get(start) else {
       return Ok(start);
@@ -237,7 +237,7 @@ impl MergeJoinExec {
     &self,
     row_li: &[DataRow],
     start: usize,
-    ctx: &ExecContext<D, P>,
+    ctx: &ExecContext<D, P, B>,
   ) -> Result<usize> {
     let Some(row) = row_li.get(start) else {
       return Ok(start);
@@ -256,7 +256,7 @@ impl MergeJoinExec {
     &self,
     left_row: &[OwnedDatum],
     right_row: &[OwnedDatum],
-    ctx: &ExecContext<D, P>,
+    ctx: &ExecContext<D, P, B>,
   ) -> Result<Ordering> {
     for key in &self.left_key_li {
       let left = key.eval_in(left_row, ctx)?;
@@ -281,7 +281,7 @@ impl MergeJoinExec {
     &self,
     left_row: &[OwnedDatum],
     right_row: &[OwnedDatum],
-    ctx: &ExecContext<D, P>,
+    ctx: &ExecContext<D, P, B>,
   ) -> Result<Ordering> {
     for key in &self.right_key_li {
       let left = key.eval_in(left_row, ctx)?;
@@ -324,7 +324,7 @@ impl MergeJoinExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
@@ -340,7 +340,7 @@ impl MergeJoinExec {
   }
 }
 
-impl ExecutorMeta for MergeJoinExec {
+impl<B: KvClient> ExecutorMeta for MergeJoinExec<B> {
   fn name(&self) -> &'static str {
     "MergeJoin"
   }
@@ -350,9 +350,9 @@ impl ExecutorMeta for MergeJoinExec {
 }
 
 /// Collects every row of an input operator.
-pub async fn collect_all_async<D: SqlDialect, P: SysViewHostSpi>(
-  input: &mut PhysExec,
-  ctx: &mut ExecContext<D, P>,
+pub async fn collect_all_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  input: &mut PhysExec<B>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<Vec<DataRow>> {
   let mut out = Vec::new();
   while let Some(chunk) = next_boxed(input, ctx).await? {
@@ -363,9 +363,9 @@ pub async fn collect_all_async<D: SqlDialect, P: SysViewHostSpi>(
 }
 
 /// Collects at most `max` rows, stopping once the bound is reached.
-pub async fn collect_bounded_async<D: SqlDialect, P: SysViewHostSpi>(
-  input: &mut PhysExec,
-  ctx: &mut ExecContext<D, P>,
+pub async fn collect_bounded_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  input: &mut PhysExec<B>,
+  ctx: &mut ExecContext<D, P, B>,
   max: usize,
 ) -> Result<Vec<DataRow>> {
   let mut out = Vec::new();
@@ -384,10 +384,10 @@ pub async fn collect_bounded_async<D: SqlDialect, P: SysViewHostSpi>(
   Ok(out)
 }
 
-fn sort_by_expr<D: SqlDialect, P: SysViewHostSpi>(
+fn sort_by_expr<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   row_li: &mut [DataRow],
   key_li: &[ScalarExpr],
-  ctx: &ExecContext<D, P>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
   let mut decorated: Vec<(Vec<OwnedDatum>, usize)> = Vec::with_capacity(row_li.len());
   for (index, row) in row_li.iter().enumerate() {
@@ -426,10 +426,10 @@ fn sort_by_expr<D: SqlDialect, P: SysViewHostSpi>(
 }
 
 /// Set operation over two inputs with exact duplicate handling.
-pub struct SetOpExec {
+pub struct SetOpExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  left: Box<PhysExec>,
-  right: Box<PhysExec>,
+  left: Box<PhysExec<B>>,
+  right: Box<PhysExec<B>>,
   kind: SetOpKind,
   all: bool,
   initialized: bool,
@@ -438,11 +438,11 @@ pub struct SetOpExec {
   left_done: bool,
 }
 
-impl SetOpExec {
+impl<B: KvClient> SetOpExec<B> {
   /// Creates the operator.
   pub fn new(
-    left: Box<PhysExec>,
-    right: Box<PhysExec>,
+    left: Box<PhysExec<B>>,
+    right: Box<PhysExec<B>>,
     kind: SetOpKind,
     all: bool,
     out_ty: Vec<SqlType>,
@@ -462,7 +462,7 @@ impl SetOpExec {
 
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let left_row_li = collect_all_async(&mut self.left, ctx).await?;
     let right_row_li = collect_all_async(&mut self.right, ctx).await?;
@@ -534,7 +534,7 @@ impl SetOpExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     // `UNION ALL` streams both inputs in O(1) space; no dedup set is needed.
     if self.kind == SetOpKind::Union && self.all {
@@ -563,7 +563,7 @@ impl SetOpExec {
   }
 }
 
-impl ExecutorMeta for SetOpExec {
+impl<B: KvClient> ExecutorMeta for SetOpExec<B> {
   fn name(&self) -> &'static str {
     "SetOp"
   }
@@ -573,7 +573,7 @@ impl ExecutorMeta for SetOpExec {
 }
 
 /// One pre-bound subquery executed before the enclosing plan emits rows.
-pub struct SubqueryPlan {
+pub struct SubqueryPlan<B: KvClient = KvBackend> {
   /// Evaluation kind.
   pub kind: SubqueryKind,
   /// Left operands of an `IN` / row-`IN` test.
@@ -581,26 +581,26 @@ pub struct SubqueryPlan {
   /// Element type collected by an `ARRAY(SELECT ...)` subquery.
   pub elem_ty: SqlType,
   /// Subquery plan.
-  pub child: Box<PhysExec>,
+  pub child: Box<PhysExec<B>>,
   /// Index into [`SlotValue::subquery_li`], the plan identifier.
   pub index: usize,
 }
 
 /// Publishes scalar subquery results into the cell shared by every bound
 /// expression, then streams the wrapped plan unchanged.
-pub struct SubqueryExec {
+pub struct SubqueryExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  input: Box<PhysExec>,
-  plan_li: Vec<SubqueryPlan>,
+  input: Box<PhysExec<B>>,
+  plan_li: Vec<SubqueryPlan<B>>,
   subquery: SubqueryCell,
   initialized: bool,
 }
 
-impl SubqueryExec {
+impl<B: KvClient> SubqueryExec<B> {
   /// Creates the operator.
   pub fn new(
-    input: Box<PhysExec>,
-    plan_li: Vec<SubqueryPlan>,
+    input: Box<PhysExec<B>>,
+    plan_li: Vec<SubqueryPlan<B>>,
     subquery: SubqueryCell,
     out_ty: Vec<SqlType>,
   ) -> Self {
@@ -615,7 +615,7 @@ impl SubqueryExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialized = true;
@@ -676,7 +676,7 @@ impl SubqueryExec {
   }
 }
 
-impl ExecutorMeta for SubqueryExec {
+impl<B: KvClient> ExecutorMeta for SubqueryExec<B> {
   fn name(&self) -> &'static str {
     "Subquery"
   }
@@ -686,4 +686,4 @@ impl ExecutorMeta for SubqueryExec {
 }
 
 /// Rebuilds one correlated subquery plan for a single outer row.
-pub type SubqueryFactory = Box<dyn FnMut() -> Result<Box<PhysExec>>>;
+pub type SubqueryFactory<B = KvBackend> = Box<dyn FnMut() -> Result<Box<PhysExec<B>>>>;

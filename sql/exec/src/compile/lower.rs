@@ -1,4 +1,7 @@
-impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, L> {
+impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
+where
+  L: LeafBuilder<B> + 'static,
+{
   /// Creates a compiler over one bound plan.
   pub fn new(plan: &PlanIr, leaf: Rc<RefCell<L>>) -> Self {
     Self::new_rc(Rc::new(plan.clone()), leaf)
@@ -66,7 +69,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   }
 
   /// Attaches the session sequence state shared across statements.
-  pub fn with_sequence_state(mut self, state: Rc<RefCell<SequenceState>>) -> Self {
+  pub fn with_sequence_state(mut self, state: Rc<RefCell<SequenceState<B>>>) -> Self {
     self.sequence_state = Some(state);
     self
   }
@@ -127,7 +130,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     plan: Rc<PlanIr>,
     leaf: Rc<RefCell<L>>,
     outer: OuterRowCell,
-    shared: SharedCfg<P>,
+    shared: SharedCfg<P, B>,
   ) -> Self {
     let (scratch, plan_seq) = scratch_of(&plan);
     Self {
@@ -159,7 +162,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     delta: Rc<RefCell<Vec<DataRow>>>,
     recursive_id: PlanId,
     recursive_ty: Vec<SqlType>,
-    shared: SharedCfg<P>,
+    shared: SharedCfg<P, B>,
   ) -> Self {
     let (scratch, plan_seq) = scratch_of(&plan);
     Self {
@@ -185,7 +188,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   }
 
   /// Lowers the plan root.
-  pub fn build_root(mut self) -> Result<PhysExec> {
+  pub fn build_root(mut self) -> Result<PhysExec<B>> {
     let root = self.plan.root();
     let exec = self.build(root)?;
     self.wrap_subquery(root, exec)
@@ -193,7 +196,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
 
   /// Executes every pre-bound non-correlated subquery reachable from `root`
   /// once and publishes the scalar results into [`Self::subquery_shared`].
-  fn wrap_subquery(&mut self, root: PlanId, input: PhysExec) -> Result<PhysExec> {
+  fn wrap_subquery(&mut self, root: PlanId, input: PhysExec<B>) -> Result<PhysExec<B>> {
     let mut ref_li = Vec::new();
     {
       let plan_ref = PlanIr::as_ref(&self.plan);
@@ -229,7 +232,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         index: reference.plan.index(),
       });
     }
-    Ok(PhysExec::Subquery(Box::new(SubqueryExec::new(
+    Ok(PhysExec::<B>::Subquery(Box::new(SubqueryExec::new(
       Box::new(input),
       plan_li,
       Rc::clone(&self.subquery_shared),
@@ -240,13 +243,13 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   /// Wraps a filter whose predicate carries correlated subqueries.
   fn wrap_correlated_filter(
     &mut self,
-    input: PhysExec,
+    input: PhysExec<B>,
     pred: Predicate,
     corr_li: Vec<SubqueryRef>,
-  ) -> PhysExec {
+  ) -> PhysExec<B> {
     let out_ty = input.schema().to_vec();
     let (plan_li, outer) = self.build_correlated_plan_li(&dedupe_subquery_li(corr_li));
-    PhysExec::CorrelatedSubquery(Box::new(CorrelatedSubqueryExec::new(
+    PhysExec::<B>::CorrelatedSubquery(Box::new(CorrelatedSubqueryExec::new(
       CorrelatedSubquerySpec {
         out_ty,
         input: Box::new(input),
@@ -259,7 +262,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     )))
   }
 
-  fn build(&mut self, id: PlanId) -> Result<PhysExec> {
+  fn build(&mut self, id: PlanId) -> Result<PhysExec<B>> {
     // Dialect side tables replace the carrier node before ordinary lowering.
     if let Some(hierarchy) = self.plan.hierarchy_of(id).cloned() {
       return self.build_hierarchy_exec(&hierarchy);
@@ -287,14 +290,14 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           "data-modifying CTE was not executed before the main query",
         ));
       }
-      return Ok(PhysExec::Cte(CteExec::new(None, state, out_ty)));
+      return Ok(PhysExec::<B>::Cte(CteExec::new(None, state, out_ty)));
     }
     if self.recursive_id == Some(id) {
       let delta = self
         .delta
         .clone()
         .ok_or(Error::Invalid("recursive work table is missing"))?;
-      return Ok(PhysExec::Delta(DeltaExec::new(
+      return Ok(PhysExec::<B>::Delta(DeltaExec::new(
         delta,
         self.recursive_ty.clone(),
       )));
@@ -305,7 +308,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       .cloned()
       .ok_or(Error::UnresolvedSlot("plan node"))?;
     match node {
-      PlanNode::SingleRow => Ok(PhysExec::SingleRow(SingleRowExec::new(Vec::new()))),
+      PlanNode::SingleRow => Ok(PhysExec::<B>::SingleRow(SingleRowExec::new(Vec::new()))),
       PlanNode::Values(node) => {
         let plan = PlanIr::as_ref(&self.plan);
         let expr_li = plan
@@ -326,7 +329,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           }
           expr_row_li.push(out);
         }
-        Ok(PhysExec::Values(ValuesExec::from_expr_li(
+        Ok(PhysExec::<B>::Values(ValuesExec::from_expr_li(
           out_ty,
           expr_row_li,
         )))
@@ -344,7 +347,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         let corr_li = self.correlated_subquery_li(&[pred]);
         if !corr_li.is_empty() {
           let (plan_li, outer) = self.build_correlated_plan_li(&corr_li);
-          return Ok(PhysExec::CorrelatedSubquery(Box::new(
+          return Ok(PhysExec::<B>::CorrelatedSubquery(Box::new(
             CorrelatedSubqueryExec::new(CorrelatedSubquerySpec {
               out_ty,
               input: Box::new(child),
@@ -356,7 +359,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
             }),
           )));
         }
-        Ok(PhysExec::Filter(FilterExec::new(
+        Ok(PhysExec::<B>::Filter(FilterExec::new(
           Box::new(child),
           self.pred(pred),
           out_ty,
@@ -393,7 +396,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           .collect();
         if !corr_li.is_empty() {
           let (plan_li, outer) = self.build_correlated_plan_li(&corr_li);
-          return Ok(PhysExec::CorrelatedSubquery(Box::new(
+          return Ok(PhysExec::<B>::CorrelatedSubquery(Box::new(
             CorrelatedSubqueryExec::new(CorrelatedSubquerySpec {
               out_ty,
               input: Box::new(child),
@@ -405,7 +408,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
             }),
           )));
         }
-        Ok(PhysExec::Project(ProjectExec::new(
+        Ok(PhysExec::<B>::Project(ProjectExec::new(
           Box::new(child),
           expr_li,
           out_ty,
@@ -449,7 +452,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
             spec_li.push(self.sort_key_spec(key)?);
           }
           let top = limit.saturating_add(offset);
-          let sort = PhysExec::Sort(Box::new(
+          let sort = PhysExec::<B>::Sort(Box::new(
             SortedExec::new(Box::new(child), out_ty.clone(), spec_li)
               .with_dialect::<D>()
               .with_limit(top)
@@ -458,7 +461,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           if offset == 0 {
             return Ok(sort);
           }
-          return Ok(PhysExec::Limit(LimitExec::new(
+          return Ok(PhysExec::<B>::Limit(LimitExec::new(
             Box::new(sort),
             out_ty,
             limit,
@@ -467,7 +470,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         }
         let child = self.build(input)?;
         let out_ty = child.schema().to_vec();
-        Ok(PhysExec::Limit(LimitExec::new(
+        Ok(PhysExec::<B>::Limit(LimitExec::new(
           Box::new(child),
           out_ty,
           limit,
@@ -482,7 +485,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         } else {
           self.column_slot_li(on_li.start, on_li.end)?
         };
-        Ok(PhysExec::Distinct(Box::new(
+        Ok(PhysExec::<B>::Distinct(Box::new(
           DistinctExec::new(Box::new(child), out_ty, key_col_li)
             .with_work_mem(self.spill_budget(DISTINCT_WORK_MEM))
             .with_spill(self.spill_manager(DISTINCT_WORK_MEM)),
@@ -500,7 +503,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         for key in key_slice {
           spec_li.push(self.sort_key_spec(key)?);
         }
-        Ok(PhysExec::Sort(Box::new(
+        Ok(PhysExec::<B>::Sort(Box::new(
           SortedExec::new(Box::new(child), out_ty, spec_li)
             .with_dialect::<D>()
             .with_work_mem(self.spill_budget(SORT_WORK_MEM))
@@ -523,7 +526,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         let left = Box::new(self.build(left)?);
         let right = Box::new(self.build(right)?);
         let out_ty = left.schema().to_vec();
-        Ok(PhysExec::SetOp(Box::new(SetOpExec::new(
+        Ok(PhysExec::<B>::SetOp(Box::new(SetOpExec::new(
           left, right, op, all, out_ty,
         ))))
       }
@@ -561,7 +564,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           } else {
             Some(Box::new(self.build(inner)?))
           };
-          return Ok(PhysExec::Cte(CteExec::new(child, state, out_ty)));
+          return Ok(PhysExec::<B>::Cte(CteExec::new(child, state, out_ty)));
         }
         self.build(inner)
       }
@@ -590,14 +593,14 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
                 dml_correlated,
               },
             )?
-            .map(PhysExec::from)
+            .map(PhysExec::<B>::from)
             .ok_or(Error::Unsupported("plan node needs a storage leaf"));
         }
         self
           .leaf
           .borrow_mut()
           .build_leaf_with_outer(&plan_ref, id, self.outer_shared.as_ref())?
-          .map(PhysExec::from)
+          .map(PhysExec::<B>::from)
           .ok_or(Error::Unsupported("plan node needs a storage leaf"))
       }
     }

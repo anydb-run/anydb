@@ -1,8 +1,8 @@
-impl HashJoinExec {
+impl<B: KvClient> HashJoinExec<B> {
   /// Creates the operator.
   pub fn new(
-    build: Box<PhysExec>,
-    probe: Box<PhysExec>,
+    build: Box<PhysExec<B>>,
+    probe: Box<PhysExec<B>>,
     build_key_li: Vec<ScalarExpr>,
     probe_key_li: Vec<ScalarExpr>,
     kind: JoinKind,
@@ -71,7 +71,7 @@ impl HashJoinExec {
 
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let work_mem = self.work_mem.min(ctx.work_mem).max(1);
     self.work_mem = work_mem;
@@ -141,7 +141,7 @@ impl HashJoinExec {
   fn absorb_build<D: SqlDialect, P: SysViewHostSpi, I>(
     &mut self,
     rows: I,
-    ctx: &ExecContext<D, P>,
+    ctx: &ExecContext<D, P, B>,
   ) -> Result<()>
   where
     I: IntoIterator<Item = Result<DataRow>>,
@@ -170,7 +170,7 @@ impl HashJoinExec {
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     chunk: &DataChunk,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
     let mut row = vec![OwnedDatum::Null; chunk.col_len()];
@@ -205,7 +205,7 @@ impl HashJoinExec {
   /// Partitions the probe side once; partitions are joined lazily by pull.
   async fn partition_probe<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let mut probe_spill = match self.probe_spill.take() {
       Some(manager) => manager,
@@ -246,7 +246,7 @@ impl HashJoinExec {
     &self,
     row: &[OwnedDatum],
     key_li: &[ScalarExpr],
-    ctx: &ExecContext<D, P>,
+    ctx: &ExecContext<D, P, B>,
   ) -> Result<Option<u64>> {
     let mut out: SmallVec<[u8; 64]> = SmallVec::new();
     let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
@@ -266,7 +266,7 @@ impl HashJoinExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
@@ -393,7 +393,7 @@ impl HashJoinExec {
   /// A row comparison is `NULL` when some column pair is `NULL` and no column
   /// pair is unequal, so a multi-column build row containing `NULL` only
   /// constrains probes that equal every non-null column.
-  fn null_unknown<D: SqlDialect, P: SysViewHostSpi>(&self, probe_row: &[OwnedDatum], build_row: &[OwnedDatum], ctx: &ExecContext<D, P>) -> Result<bool> {
+  fn null_unknown<D: SqlDialect, P: SysViewHostSpi>(&self, probe_row: &[OwnedDatum], build_row: &[OwnedDatum], ctx: &ExecContext<D, P, B>) -> Result<bool> {
     for (probe_key, build_key) in self.probe_key_li.iter().zip(&self.build_key_li) {
       let left = probe_key.eval_in(probe_row, ctx)?;
       let right = build_key.eval_in(build_row, ctx)?;
@@ -415,7 +415,7 @@ impl HashJoinExec {
   fn anti_probe_excluded<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     probe_row: &[OwnedDatum],
-    ctx: &ExecContext<D, P>,
+    ctx: &ExecContext<D, P, B>,
   ) -> Result<bool> {
     for build_row in &self.build_row_li {
       if self.null_unknown(probe_row, build_row, ctx)? {
@@ -426,7 +426,7 @@ impl HashJoinExec {
   }
 
   /// Whether any resident `NULL`-key build row makes `probe_row` UNKNOWN.
-  fn null_conflict_build<D: SqlDialect, P: SysViewHostSpi>(&self, probe_row: &[OwnedDatum], ctx: &ExecContext<D, P>) -> Result<bool> {
+  fn null_conflict_build<D: SqlDialect, P: SysViewHostSpi>(&self, probe_row: &[OwnedDatum], ctx: &ExecContext<D, P, B>) -> Result<bool> {
     for index in &self.null_build_idx_li {
       if let Some(build_row) = self.build_row_li.get(*index as usize)
         && self.null_unknown(probe_row, build_row, ctx)?
@@ -441,7 +441,7 @@ impl HashJoinExec {
     &self,
     probe_row: &[OwnedDatum],
     build_row: &[OwnedDatum],
-    ctx: &ExecContext<D, P>,
+    ctx: &ExecContext<D, P, B>,
   ) -> Result<bool> {
     for (probe_key, build_key) in self.probe_key_li.iter().zip(&self.build_key_li) {
       let left = probe_key.eval_in(probe_row, ctx)?;
@@ -461,7 +461,7 @@ fn push_column_row(out: &mut [Vec<OwnedDatum>], row: DataRow) {
   }
 }
 
-impl ExecutorMeta for HashJoinExec {
+impl<B: KvClient> ExecutorMeta for HashJoinExec<B> {
   fn name(&self) -> &'static str {
     "HashJoin"
   }
@@ -521,10 +521,10 @@ fn key_type_li(key_li: &[ScalarExpr], schema: &[SqlType]) -> Vec<SqlType> {
 }
 
 /// Sort-merge join with duplicate-group mark and restore.
-pub struct MergeJoinExec {
+pub struct MergeJoinExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  left: Box<PhysExec>,
-  right: Box<PhysExec>,
+  left: Box<PhysExec<B>>,
+  right: Box<PhysExec<B>>,
   left_key_li: Vec<ScalarExpr>,
   right_key_li: Vec<ScalarExpr>,
   kind: JoinKind,

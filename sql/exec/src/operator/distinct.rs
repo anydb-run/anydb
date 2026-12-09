@@ -7,9 +7,9 @@ const DISTINCT_PART_CNT: u16 = 16;
 /// Once the resident key set would cross `work_mem`, the operator partitions
 /// both the already seen keys and every later row by key hash, then dedups one
 /// partition at a time with streaming readers.
-pub struct DistinctExec {
+pub struct DistinctExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  input: Box<PhysExec>,
+  input: Box<PhysExec<B>>,
   key_col_li: Vec<usize>,
   seen: HashSet<Vec<u8>>,
   /// Encoded bytes retained by `seen`, accumulated across every pull.
@@ -26,9 +26,9 @@ pub struct DistinctExec {
   part_reader_cursor: usize,
 }
 
-impl DistinctExec {
+impl<B: KvClient> DistinctExec<B> {
   /// Creates the operator.
-  pub fn new(input: Box<PhysExec>, out_ty: Vec<SqlType>, key_col_li: Vec<usize>) -> Self {
+  pub fn new(input: Box<PhysExec<B>>, out_ty: Vec<SqlType>, key_col_li: Vec<usize>) -> Self {
     Self {
       out_ty,
       input,
@@ -62,7 +62,7 @@ impl DistinctExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if self.spilling {
       return self.next_spill_chunk(ctx).await;
@@ -107,7 +107,7 @@ impl DistinctExec {
   async fn start_spill<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     rest: Vec<DataRow>,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let mut manager = match self.spill.take() {
       Some(manager) => manager,
@@ -157,7 +157,7 @@ impl DistinctExec {
     &self,
     manager: &mut SpillManager<SpillBackend>,
     row_li: Vec<DataRow>,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let mut part_li: Vec<Vec<DataRow>> =
       (0..usize::from(DISTINCT_PART_CNT)).map(|_| Vec::new()).collect();
@@ -186,7 +186,7 @@ impl DistinctExec {
   /// Streams one spilled partition at a time, deduplicating against its seed.
   async fn next_spill_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     loop {
       if self.part_cursor >= DISTINCT_PART_CNT {
@@ -238,7 +238,7 @@ impl DistinctExec {
 
   async fn next_part_row<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataRow>> {
     while let Some(reader) = self.part_reader_li.get_mut(self.part_reader_cursor) {
       if let Some(row) = reader.next_row(ctx).await? {
@@ -250,7 +250,7 @@ impl DistinctExec {
   }
 }
 
-impl ExecutorMeta for DistinctExec {
+impl<B: KvClient> ExecutorMeta for DistinctExec<B> {
   fn name(&self) -> &'static str {
     "Distinct"
   }

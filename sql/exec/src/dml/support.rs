@@ -20,7 +20,7 @@ fn is_nextval_default(expr: &str) -> bool {
 ///
 /// A host without sequence services returns `None`; the stored expression is
 /// then preserved instead of inventing a value.
-async fn eval_default_nextval_li<H: DmlHostSpi>(
+async fn eval_default_nextval_li<B: KvClient, H: DmlHostSpi<B>>(
   entry_li: &mut [DefaultNextvalSlot],
   full_row: &mut DataRow,
   host: &mut H,
@@ -48,13 +48,13 @@ pub const fn defer_auto_id_default() -> bool {
 }
 
 /// Builds one deferred identity descriptor.
-pub fn deferred_auto_id(
-  cache: impl Into<Rc<AutoIdCache>>,
+pub fn deferred_auto_id<B: KvClient>(
+  cache: impl Into<Rc<AutoIdCache<B>>>,
   key: AutoIdKey,
   kind: AutoIdKind,
   col: usize,
   defer: bool,
-) -> DeferredAutoId {
+) -> DeferredAutoId<B> {
   DeferredAutoId {
     cache: cache.into(),
     key,
@@ -171,13 +171,13 @@ fn append_sys_col(
 /// System columns are appended after the user columns on each side, and the
 /// `FROM`/`USING` columns follow them on the implicit side, matching the slot
 /// layout the binder assigned to the projection items.
-async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi>(
+async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   out: &mut Vec<DataRow>,
   returning: Option<&ReturningSpec>,
   old_row: &[OwnedDatum],
   new_row: &[OwnedDatum],
   tail: ReturningTail<'_>,
-  ctx: &mut ExecContext<D, P>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
   let Some(returning) = returning else {
     return Ok(());
@@ -218,8 +218,8 @@ async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi>(
 }
 
 /// Evaluates one scalar expression with sequence and advisory replays.
-pub(crate) async fn eval_expr_row<D: SqlDialect, P: SysViewHostSpi>(
-  ctx: &mut ExecContext<D, P>,
+pub(crate) async fn eval_expr_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  ctx: &mut ExecContext<D, P, B>,
   expr: &ScalarExpr,
   row: &[OwnedDatum],
 ) -> Result<OwnedDatum> {
@@ -227,8 +227,8 @@ pub(crate) async fn eval_expr_row<D: SqlDialect, P: SysViewHostSpi>(
 }
 
 /// Evaluates one predicate with sequence and advisory replays.
-pub(crate) async fn eval_pred_row<D: SqlDialect, P: SysViewHostSpi>(
-  ctx: &mut ExecContext<D, P>,
+pub(crate) async fn eval_pred_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  ctx: &mut ExecContext<D, P, B>,
   pred: &Predicate,
   row: &[OwnedDatum],
 ) -> Result<bool> {
@@ -236,7 +236,7 @@ pub(crate) async fn eval_pred_row<D: SqlDialect, P: SysViewHostSpi>(
 }
 
 /// Narrows a transaction timestamp to the 32-bit `xid` reported by `RETURNING`.
-pub(crate) fn txn_xid(txn: &SqlTxn) -> u32 {
+pub(crate) fn txn_xid<B: KvClient>(txn: &SqlTxn<B>) -> u32 {
   u32::try_from(txn.start_ts() & u64::from(u32::MAX))
     .unwrap_or(u32::MAX)
     .max(1)
@@ -385,13 +385,13 @@ struct ReplaceSpec<'a> {
 /// columns over that payload, so a projection narrower than the table never
 /// falls back to the catalog default for an untouched column. Returns the
 /// stored handle, or `None` when the row no longer exists.
-async fn replace_row<D: SqlDialect, P: SysViewHostSpi>(
+async fn replace_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   spec: &ReplaceSpec<'_>,
-  txn: &mut SqlTxn,
+  txn: &mut SqlTxn<B>,
   old_handle: &Handle,
   new_row: &[OwnedDatum],
   fresh: &FreshRow,
-  ctx: &mut ExecContext<D, P>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<Option<Handle>> {
   let full = spec.store.full_projection();
   let (value_li, probe_row) = if spec.projection == full.as_slice() {

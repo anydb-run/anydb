@@ -44,7 +44,8 @@ pub use builtin::eval_builtin;
 pub use chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
 pub use compile::{
   CompiledDag, Compiler, CteStateMap, DagCompileCtx, LeafBuildCtx, LeafBuilder, compile,
-  compile_dag_plan, compile_rc, dml_correlated_subquery_li, expr_subquery_li, plan_uses_outer,
+  compile_as, compile_dag_plan, compile_rc, compile_rc_as, dml_correlated_subquery_li,
+  expr_subquery_li, plan_uses_outer,
 };
 pub use context::{ExecContext, UsageAccumulator, UsageDelta, dialect_policy};
 pub use copy::{

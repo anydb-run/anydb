@@ -213,9 +213,9 @@ impl PartialEq for TopItem {
 /// consumed directly through one streaming reader per run. The final K-way
 /// merge is a bounded min-heap, so neither the merge input nor the output is
 /// materialized.
-pub struct SortedExec {
+pub struct SortedExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  input: Box<PhysExec>,
+  input: Box<PhysExec<B>>,
   key_li: Vec<SortKeySpec>,
   spill: Option<SpillManager<SpillBackend>>,
   work_mem: usize,
@@ -228,9 +228,9 @@ pub struct SortedExec {
   limit: Option<usize>,
 }
 
-impl SortedExec {
+impl<B: KvClient> SortedExec<B> {
   /// Creates the operator.
-  pub fn new(input: Box<PhysExec>, out_ty: Vec<SqlType>, key_li: Vec<SortKeySpec>) -> Self {
+  pub fn new(input: Box<PhysExec<B>>, out_ty: Vec<SqlType>, key_li: Vec<SortKeySpec>) -> Self {
     Self {
       out_ty,
       input,
@@ -295,7 +295,7 @@ impl SortedExec {
 
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let work_mem = self.work_mem.min(ctx.work_mem).max(1);
     if let Some(limit) = self.limit {
@@ -383,7 +383,7 @@ impl SortedExec {
     &self,
     manager: &mut SpillManager<SpillBackend>,
     row_li: Vec<DataRow>,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let chunk = DataChunk::from_row_li(self.out_ty.clone(), row_li)?;
     manager.write_run(0, &chunk, self.run_filter(), ctx).await?;
@@ -394,7 +394,7 @@ impl SortedExec {
   async fn start_merge<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     manager: SpillManager<SpillBackend>,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let id_li: Vec<u64> = manager.run_li().iter().map(|run| run.id).collect();
     let key_li: Rc<[SortKeySpec]> = Rc::from(self.key_li.as_slice());
@@ -420,7 +420,7 @@ impl SortedExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
@@ -456,7 +456,7 @@ impl SortedExec {
   }
 }
 
-impl ExecutorMeta for SortedExec {
+impl<B: KvClient> ExecutorMeta for SortedExec<B> {
   fn name(&self) -> &'static str {
     "Sort"
   }
@@ -519,10 +519,10 @@ const EMPTY_CHAIN: u32 = u32::MAX;
 /// on the canonical join hash, each partition is probed independently, and a
 /// partition whose build side still exceeds `work_mem` falls back to a block
 /// nested loop instead of recursively spilling without bound.
-pub struct HashJoinExec {
+pub struct HashJoinExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  build: Box<PhysExec>,
-  probe: Box<PhysExec>,
+  build: Box<PhysExec<B>>,
+  probe: Box<PhysExec<B>>,
   build_key_li: Vec<ScalarExpr>,
   probe_key_li: Vec<ScalarExpr>,
   kind: JoinKind,

@@ -1,12 +1,12 @@
-impl InsertExec {
+impl<B: KvClient> InsertExec<B> {
   /// Creates the insert operator.
   ///
   /// Unique index expressions are compiled here so a later conflict probe
   /// never recompiles catalog bytes per row.
   pub fn new(
     store: TableStore,
-    txn: Rc<Mutex<SqlTxn>>,
-    input: Box<PhysExec>,
+    txn: Rc<Mutex<SqlTxn<B>>>,
+    input: Box<PhysExec<B>>,
     cfg: InsertCfg,
   ) -> Result<Self> {
     let probe_li = compile_probe_li(&store, &store.full_projection())?;
@@ -63,7 +63,7 @@ impl InsertExec {
   }
 
   /// Attaches a deferred identity column.
-  pub fn with_auto_id(mut self, auto_id: DeferredAutoId) -> Self {
+  pub fn with_auto_id(mut self, auto_id: DeferredAutoId<B>) -> Self {
     self.auto_id = Some(Box::new(auto_id));
     self
   }
@@ -99,17 +99,17 @@ impl InsertExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     let store = Rc::clone(&self.store);
-    let mut host = DmlHost::new(store.as_ref());
+    let mut host = DmlHost::<B>::with_backend(store.as_ref());
     self.next_chunk_with_host(ctx, &mut host).await
   }
 
   /// Pulls the next batch through an explicit host implementation.
-  pub async fn next_chunk_with_host<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi>(
+  pub async fn next_chunk_with_host<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
     host: &mut H,
   ) -> Result<Option<DataChunk>> {
     if self.done {
@@ -487,7 +487,7 @@ impl InsertExec {
     &mut self,
     value_li: &mut Vec<(ColId, OwnedDatum)>,
     full_row: &mut DataRow,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<i64>> {
     let Some(auto_id) = &mut self.auto_id else {
       return Ok(None);
@@ -546,7 +546,7 @@ impl InsertExec {
     old_row: &[OwnedDatum],
     new_row: &[OwnedDatum],
     sys: ReturningSys,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     push_returning_row(
       out,
@@ -560,7 +560,7 @@ impl InsertExec {
   }
 }
 
-impl ExecutorMeta for InsertExec {
+impl<B: KvClient> ExecutorMeta for InsertExec<B> {
   fn name(&self) -> &'static str {
     "Insert"
   }

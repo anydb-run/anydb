@@ -17,11 +17,11 @@ fn estimate_group_row_byte(row: &DataRow, set: &[usize]) -> usize {
 }
 
 /// Writes one batch of raw input rows into their group-hash partitions.
-async fn partition_group_chunk<D: SqlDialect, P: SysViewHostSpi>(
+async fn partition_group_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   manager: &mut SpillManager<SpillBackend>,
   set: &[usize],
   chunk: &DataChunk,
-  ctx: &mut ExecContext<D, P>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
   let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(AGG_PART_CNT)];
   let mut key_buf = SmallVec::<[u8; 32]>::new();

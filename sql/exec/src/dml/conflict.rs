@@ -86,18 +86,18 @@ pub(crate) struct ConflictApply<'a> {
 }
 
 /// `INSERT` executor.
-pub struct InsertExec {
+pub struct InsertExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
   store: Rc<TableStore>,
-  txn: Rc<Mutex<SqlTxn>>,
-  input: Box<PhysExec>,
+  txn: Rc<Mutex<SqlTxn<B>>>,
+  input: Box<PhysExec<B>>,
   cfg: Box<InsertCfg>,
   conflict: Option<Box<ConflictSpec>>,
   conflict_target: Option<Vec<ColId>>,
   /// Unique indexes inferred for an expression arbiter.
   arbiter_index_li: Vec<IndexId>,
   returning: Option<Box<ReturningSpec>>,
-  auto_id: Option<Box<DeferredAutoId>>,
+  auto_id: Option<Box<DeferredAutoId<B>>>,
   check: Option<Box<Predicate>>,
   probe_li: Vec<UniqueProbe>,
   /// Handles already replaced by this statement's conflict action.
@@ -106,7 +106,7 @@ pub struct InsertExec {
   /// reaches one of them must raise `21000`.
   written: HashSet<Vec<u8>>,
   /// Correlated subqueries re-evaluated against each locked row.
-  correlated: Option<Box<DmlCorrelatedSubquery>>,
+  correlated: Option<Box<DmlCorrelatedSubquery<B>>>,
   /// Rows that were inserted by the statement.
   inserted_cnt: usize,
   /// Rows replaced by the conflict action of the statement.
@@ -118,7 +118,7 @@ pub struct InsertExec {
   done: bool,
 }
 
-impl InsertExec {
+impl<B: KvClient> InsertExec<B> {
   /// Restricts `ON CONFLICT` to the unique indexes inferred for an expression
   /// arbiter such as `ON CONFLICT ((lower(email)))`.
   #[must_use]
@@ -131,7 +131,7 @@ impl InsertExec {
 
   /// Attaches the correlated subqueries re-evaluated against every locked row.
   #[must_use]
-  pub fn with_correlated(mut self, corr: DmlCorrelatedSubquery) -> Self {
+  pub fn with_correlated(mut self, corr: DmlCorrelatedSubquery<B>) -> Self {
     self.correlated = Some(Box::new(corr));
     self
   }
@@ -142,12 +142,12 @@ impl InsertExec {
   /// Locking before the probe closes the race between an optimistic probe and
   /// a concurrent committer: the lock either waits for that transaction or
   /// returns its committed index entry.
-  async fn find_conflict<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi>(
+  async fn find_conflict<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(
     &self,
     host: &H,
     full_row: &DataRow,
     routed: Option<&PartitionTarget>,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<(Handle, FreshRow)>> {
     let (store, projection, pk_col_li): (&TableStore, &[ColId], Vec<ColId>) = match routed {
       Some(target) => (
@@ -354,12 +354,12 @@ impl InsertExec {
     Ok(None)
   }
 
-  async fn apply_conflict<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi>(
+  async fn apply_conflict<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
     apply: ConflictApply<'_>,
     out: &mut Vec<DataRow>,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let ConflictApply {
       hit,

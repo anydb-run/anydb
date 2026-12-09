@@ -7,6 +7,7 @@ use anydb_base::{
   ColId, JsonbDoc, LockStrength, LockWait, OwnedDatum, SqlArray, SqlDecimal, SqlType,
 };
 use anydb_index::Handle;
+use anydb_kv::{KvBackend, KvClient};
 use anydb_sql_dialect::SqlDialect;
 use anydb_store::{SqlTxn, TableStore};
 use hio::sync::Mutex;

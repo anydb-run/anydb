@@ -60,14 +60,10 @@ pub async fn advance_gc_with_backend(
 ) -> Result<usize> {
   let gc = GcCoordinator::new(keyspace, u16::try_from(SYS_GC_LEASE).unwrap_or(u16::MAX));
   match (real_pd, backend) {
-    (Some(pd), _) => advance_gc_queue(slot, &gc, pd, backend, policy, abort)
-      .await
-      .map_err(Error::Ddl),
+    (Some(pd), _) => advance_gc_with_pd(slot, &gc, pd, backend, policy, abort).await,
     #[cfg(feature = "mock")]
     (None, KvBackend::Mock(client)) => {
-      advance_gc_queue(slot, &gc, client.cluster(), backend, policy, abort)
-        .await
-        .map_err(Error::Ddl)
+      advance_gc_with_pd(slot, &gc, client.cluster(), backend, policy, abort).await
     }
     (None, _) => Err(Error::Config(String::from(
       "catalog GC requires a real PD client",
@@ -75,17 +71,38 @@ pub async fn advance_gc_with_backend(
   }
 }
 
-impl CoreClusterRuntime {
+/// Advances and drains one batch through an already resolved GC source.
+///
+/// The source is a static generic, so a runtime that injected its own control
+/// plane never inspects the storage enum to find a PD client.
+pub async fn advance_gc_with_pd<P: GcPd, B: KvClient>(
+  slot: &RefCell<CatalogGcQueue>,
+  gc: &GcCoordinator,
+  pd: &P,
+  backend: &B,
+  policy: GcAdvance,
+  abort: &AbortToken,
+) -> Result<usize> {
+  advance_gc_queue(slot, gc, pd, backend, policy, abort)
+    .await
+    .map_err(Error::Ddl)
+}
+
+impl<B: KvClient, G: GcPd> CoreClusterRuntime<B, G> {
   /// Advances the control-plane GC safe point and drains one eligible batch.
   ///
   /// # Errors
   ///
-  /// Returns a missing PD handle or the GC advance/drain failure.
+  /// Returns the GC advance/drain failure.
   pub async fn advance_gc(&self, policy: GcAdvance, abort: &AbortToken) -> Result<usize> {
-    advance_gc_with_backend(
-      &self.gc_queue,
+    let gc = GcCoordinator::new(
       self.keyspace.sys_codec(),
-      self.real_pd.as_deref(),
+      u16::try_from(SYS_GC_LEASE).unwrap_or(u16::MAX),
+    );
+    advance_gc_with_pd(
+      &self.gc_queue,
+      &gc,
+      &*self.gc,
       self.keyspace.sys(),
       policy,
       abort,

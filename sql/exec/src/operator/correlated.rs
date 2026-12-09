@@ -14,9 +14,9 @@ impl OuterKeyExpr {
 }
 
 /// Single-pass hash set state for a decorrelated `EXISTS` subquery.
-pub struct DecorrelatedExists {
+pub struct DecorrelatedExists<B: KvClient = KvBackend> {
   /// Uncorrelated inner pipeline built once with local filters pushed down.
-  pub inner: Option<Box<PhysExec>>,
+  pub inner: Option<Box<PhysExec<B>>>,
   /// Inner correlation key expressions.
   pub inner_key_li: Vec<ScalarExpr>,
   /// Outer correlation key extractors aligned with `inner_key_li`.
@@ -26,9 +26,9 @@ pub struct DecorrelatedExists {
 }
 
 /// Single-pass hash-grouped aggregate state for a decorrelated scalar subquery.
-pub struct DecorrelatedScalarAgg {
+pub struct DecorrelatedScalarAgg<B: KvClient = KvBackend> {
   /// Uncorrelated inner pipeline built once with local filters pushed down.
-  pub inner: Option<Box<PhysExec>>,
+  pub inner: Option<Box<PhysExec<B>>>,
   /// Inner correlation key expressions.
   pub inner_key_li: Vec<ScalarExpr>,
   /// Outer correlation key extractors aligned with `inner_key_li`.
@@ -46,17 +46,17 @@ pub struct DecorrelatedScalarAgg {
 }
 
 /// Execution strategy for one correlated subquery.
-pub enum CorrelatedExecMode {
+pub enum CorrelatedExecMode<B: KvClient = KvBackend> {
   /// Rebuilds and runs the subquery pipeline for every outer row.
-  PerRow(SubqueryFactory),
+  PerRow(SubqueryFactory<B>),
   /// Evaluates a correlated `EXISTS` subquery in a single pass over the inner table.
-  HashExists(DecorrelatedExists),
+  HashExists(DecorrelatedExists<B>),
   /// Evaluates a correlated scalar aggregate subquery in a single hash-grouped pass.
-  HashScalarAgg(Box<DecorrelatedScalarAgg>),
+  HashScalarAgg(Box<DecorrelatedScalarAgg<B>>),
 }
 
 /// One correlated subquery attached to an outer operator.
-pub struct CorrelatedSubqueryPlan {
+pub struct CorrelatedSubqueryPlan<B: KvClient = KvBackend> {
   /// Evaluation kind.
   pub kind: SubqueryKind,
   /// Left operands of an `IN` / row-`IN` test.
@@ -64,12 +64,12 @@ pub struct CorrelatedSubqueryPlan {
   /// Element type collected by an `ARRAY(SELECT ...)` subquery.
   pub elem_ty: SqlType,
   /// Execution strategy (`PerRow` or single-pass hash decorrelation).
-  pub mode: CorrelatedExecMode,
+  pub mode: CorrelatedExecMode<B>,
   /// Index into [`SlotValue::subquery_li`].
   pub index: usize,
 }
 
-impl CorrelatedSubqueryPlan {
+impl<B: KvClient> CorrelatedSubqueryPlan<B> {
   #[inline]
   fn uses_outer_cell(&self) -> bool {
     match &self.mode {
@@ -94,26 +94,26 @@ pub enum CorrelatedMode {
 }
 
 /// Evaluates correlated scalar, `EXISTS`, and `IN` subqueries per outer row or in one pass.
-pub struct CorrelatedSubqueryExec {
+pub struct CorrelatedSubqueryExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  input: Box<PhysExec>,
+  input: Box<PhysExec<B>>,
   mode: CorrelatedMode,
-  plan_li: Vec<CorrelatedSubqueryPlan>,
+  plan_li: Vec<CorrelatedSubqueryPlan<B>>,
   outer: OuterRowCell,
   parent_outer: Option<OuterRowCell>,
   subquery: SubqueryCell,
 }
 
 /// Configuration for building [`CorrelatedSubqueryExec`].
-pub struct CorrelatedSubquerySpec {
+pub struct CorrelatedSubquerySpec<B: KvClient = KvBackend> {
   /// Output column types.
   pub out_ty: Vec<SqlType>,
   /// Upstream input operator.
-  pub input: Box<PhysExec>,
+  pub input: Box<PhysExec<B>>,
   /// Filter or projection evaluated per row.
   pub mode: CorrelatedMode,
   /// Correlated subqueries evaluated before `mode`.
-  pub plan_li: Vec<CorrelatedSubqueryPlan>,
+  pub plan_li: Vec<CorrelatedSubqueryPlan<B>>,
   /// Enclosing-row stack cell read by inner [`Slot::OuterRef`] slots.
   pub outer: OuterRowCell,
   /// Enclosing-scope outer stack, if nested inside another correlated operator.
@@ -122,11 +122,11 @@ pub struct CorrelatedSubquerySpec {
   pub subquery: SubqueryCell,
 }
 
-fn encode_inner_key_into<D: SqlDialect, P: SysViewHostSpi>(
+fn encode_inner_key_into<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   key_li: &[ScalarExpr],
   row: &[OwnedDatum],
   out: &mut Vec<u8>,
-  ctx: &ExecContext<D, P>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<bool> {
   out.clear();
   for key in key_li {
@@ -139,11 +139,11 @@ fn encode_inner_key_into<D: SqlDialect, P: SysViewHostSpi>(
   Ok(true)
 }
 
-fn encode_outer_key_into<D: SqlDialect, P: SysViewHostSpi>(
+fn encode_outer_key_into<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   key_li: &[OuterKeyExpr],
   row: &[OwnedDatum],
   out: &mut Vec<u8>,
-  ctx: &ExecContext<D, P>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<bool> {
   out.clear();
   for key in key_li {
@@ -167,9 +167,9 @@ fn encode_outer_key_into<D: SqlDialect, P: SysViewHostSpi>(
   Ok(true)
 }
 
-async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi>(
-  exists: &mut DecorrelatedExists,
-  ctx: &mut ExecContext<D, P>,
+async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  exists: &mut DecorrelatedExists<B>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
   if exists.set.is_some() {
     return Ok(());
@@ -192,10 +192,10 @@ async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi>(
   Ok(())
 }
 
-fn eval_agg_scalar<D: SqlDialect, P: SysViewHostSpi>(
+fn eval_agg_scalar<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   agg_row: &[OwnedDatum],
   top_project: Option<&ScalarExpr>,
-  ctx: &ExecContext<D, P>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<OwnedDatum> {
   match top_project {
     Some(expr) => expr.eval_in(agg_row, ctx),
@@ -203,9 +203,9 @@ fn eval_agg_scalar<D: SqlDialect, P: SysViewHostSpi>(
   }
 }
 
-async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSpi>(
-  agg: &mut DecorrelatedScalarAgg,
-  ctx: &mut ExecContext<D, P>,
+async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  agg: &mut DecorrelatedScalarAgg<B>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
   if agg.result_map.is_some() {
     return Ok(());
@@ -251,13 +251,13 @@ async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSpi>(
 ///
 /// The enclosing-row stack is rebuilt only when a plan actually reads an
 /// outer cell, so hash-decorrelated plans never clone the row.
-pub(crate) async fn eval_correlated_plan_li<D: SqlDialect, P: SysViewHostSpi>(
-  plan_li: &mut [CorrelatedSubqueryPlan],
+pub(crate) async fn eval_correlated_plan_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  plan_li: &mut [CorrelatedSubqueryPlan<B>],
   outer: &OuterRowCell,
   parent_outer: Option<&OuterRowCell>,
   subquery: &SubqueryCell,
   row: &[OwnedDatum],
-  ctx: &mut ExecContext<D, P>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
   let mut key_buf = Vec::new();
   let need_outer = plan_li.iter().any(CorrelatedSubqueryPlan::uses_outer_cell);
@@ -344,9 +344,9 @@ pub(crate) async fn eval_correlated_plan_li<D: SqlDialect, P: SysViewHostSpi>(
   Ok(())
 }
 
-impl CorrelatedSubqueryExec {
+impl<B: KvClient> CorrelatedSubqueryExec<B> {
   /// Creates the operator.
-  pub fn new(spec: CorrelatedSubquerySpec) -> Self {
+  pub fn new(spec: CorrelatedSubquerySpec<B>) -> Self {
     Self {
       out_ty: spec.out_ty,
       input: spec.input,
@@ -360,7 +360,7 @@ impl CorrelatedSubqueryExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
       let row_li = chunk.into_row_li();
@@ -398,7 +398,7 @@ impl CorrelatedSubqueryExec {
   }
 }
 
-impl ExecutorMeta for CorrelatedSubqueryExec {
+impl<B: KvClient> ExecutorMeta for CorrelatedSubqueryExec<B> {
   fn name(&self) -> &'static str {
     "CorrelatedSubquery"
   }
@@ -437,11 +437,11 @@ fn in_value(left: &OwnedDatum, row_li: &[DataRow]) -> OwnedDatum {
 }
 
 /// Evaluates `(a, b, ...) = ANY (subquery rows)` with SQL three-valued logic.
-fn row_in_value<D: SqlDialect, P: SysViewHostSpi>(
+fn row_in_value<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   left_li: &[ScalarExpr],
   row: &[OwnedDatum],
   row_li: &[DataRow],
-  ctx: &ExecContext<D, P>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<OwnedDatum> {
   if row_li.is_empty() {
     return Ok(OwnedDatum::Bool(false));
@@ -492,10 +492,10 @@ fn array_value(elem_ty: SqlType, row_li: &[DataRow]) -> Result<OwnedDatum> {
 }
 
 /// Rebuilds one correlated subplan for a single outer row.
-pub type LateralFactory = Box<dyn FnMut() -> Result<(Box<PhysExec>, Option<Predicate>)>>;
+pub type LateralFactory<B = KvBackend> = Box<dyn FnMut() -> Result<(Box<PhysExec<B>>, Option<Predicate>)>>;
 
 /// Rebuilds one recursive step over the current work table.
-pub type RecursiveFactory = Box<dyn FnMut() -> Result<Box<PhysExec>>>;
+pub type RecursiveFactory<B = KvBackend> = Box<dyn FnMut() -> Result<Box<PhysExec<B>>>>;
 
 /// Depth guard of a recursive CTE.
 const RECURSIVE_MAX_DEPTH: u32 = 1_000;
@@ -513,10 +513,10 @@ impl Drop for OuterScopeGuard {
 }
 
 /// Nested-loop join whose right input is rebuilt per left row.
-pub struct LateralJoinExec {
+pub struct LateralJoinExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  left: Box<PhysExec>,
-  factory: LateralFactory,
+  left: Box<PhysExec<B>>,
+  factory: LateralFactory<B>,
   outer: OuterRowCell,
   kind: JoinKind,
   right_width: usize,
@@ -525,11 +525,11 @@ pub struct LateralJoinExec {
   initialized: bool,
 }
 
-impl LateralJoinExec {
+impl<B: KvClient> LateralJoinExec<B> {
   /// Creates the operator.
   pub fn new(
-    left: Box<PhysExec>,
-    factory: LateralFactory,
+    left: Box<PhysExec<B>>,
+    factory: LateralFactory<B>,
     outer: OuterRowCell,
     kind: JoinKind,
     out_ty: Vec<SqlType>,
@@ -550,7 +550,7 @@ impl LateralJoinExec {
 
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let left_li = Box::pin(collect_all_async(&mut self.left, ctx)).await?;
     // Preserve the enclosing scope stack: the current row is prepended to the
@@ -605,7 +605,7 @@ impl LateralJoinExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
@@ -620,7 +620,7 @@ impl LateralJoinExec {
   }
 }
 
-impl ExecutorMeta for LateralJoinExec {
+impl<B: KvClient> ExecutorMeta for LateralJoinExec<B> {
   fn name(&self) -> &'static str {
     "LateralJoin"
   }
@@ -630,10 +630,10 @@ impl ExecutorMeta for LateralJoinExec {
 }
 
 /// Recursive CTE iteration over a rebuilt step plan.
-pub struct RecursiveCteExec {
+pub struct RecursiveCteExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  seed: Box<PhysExec>,
-  factory: RecursiveFactory,
+  seed: Box<PhysExec<B>>,
+  factory: RecursiveFactory<B>,
   union_all: bool,
   delta: Rc<RefCell<Vec<DataRow>>>,
   output_li: Vec<DataRow>,
@@ -641,11 +641,11 @@ pub struct RecursiveCteExec {
   initialized: bool,
 }
 
-impl RecursiveCteExec {
+impl<B: KvClient> RecursiveCteExec<B> {
   /// Creates the operator.
   pub fn new(
-    seed: Box<PhysExec>,
-    factory: RecursiveFactory,
+    seed: Box<PhysExec<B>>,
+    factory: RecursiveFactory<B>,
     union_all: bool,
     out_ty: Vec<SqlType>,
     delta: Rc<RefCell<Vec<DataRow>>>,
@@ -664,7 +664,7 @@ impl RecursiveCteExec {
 
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let mut run = RecursiveRun::new(self.out_ty.len(), self.union_all);
     let seed = Box::pin(collect_all_async(&mut self.seed, ctx)).await?;
@@ -687,7 +687,7 @@ impl RecursiveCteExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
@@ -702,7 +702,7 @@ impl RecursiveCteExec {
   }
 }
 
-impl ExecutorMeta for RecursiveCteExec {
+impl<B: KvClient> ExecutorMeta for RecursiveCteExec<B> {
   fn name(&self) -> &'static str {
     "RecursiveCte"
   }
@@ -728,9 +728,9 @@ impl DeltaExec {
     }
   }
 
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
     if self.emitted {

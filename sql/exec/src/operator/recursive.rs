@@ -53,9 +53,9 @@ impl RecursiveRun {
 }
 
 /// Recursive CTE work-table iteration.
-pub struct RecursiveExec {
+pub struct RecursiveExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  seed: Box<PhysExec>,
+  seed: Box<PhysExec<B>>,
   step: Rc<RefCell<RecursiveStep>>,
   union_all: bool,
   max_depth: u32,
@@ -64,10 +64,10 @@ pub struct RecursiveExec {
   cursor: usize,
 }
 
-impl RecursiveExec {
+impl<B: KvClient> RecursiveExec<B> {
   /// Creates the operator.
   pub fn new(
-    seed: Box<PhysExec>,
+    seed: Box<PhysExec<B>>,
     step: RecursiveStep,
     union_all: bool,
     max_depth: u32,
@@ -87,7 +87,7 @@ impl RecursiveExec {
 
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let mut run = RecursiveRun::new(self.out_ty.len(), self.union_all);
     run.seed(collect_all_async(&mut self.seed, ctx).await?)?;
@@ -111,7 +111,7 @@ impl RecursiveExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
@@ -127,7 +127,7 @@ impl RecursiveExec {
   }
 }
 
-impl ExecutorMeta for RecursiveExec {
+impl<B: KvClient> ExecutorMeta for RecursiveExec<B> {
   fn name(&self) -> &'static str {
     "Recursive"
   }
@@ -146,10 +146,10 @@ pub enum PkKeySource {
 }
 
 /// Batched primary-key lookup join (`batch_get` in 256-row batches) over an inner [`TableStore`].
-pub struct PkLookupJoinExec {
-  outer: Box<PhysExec>,
+pub struct PkLookupJoinExec<B: KvClient = KvBackend> {
+  outer: Box<PhysExec<B>>,
   store: Box<TableStore>,
-  txn: Rc<Mutex<SqlTxn>>,
+  txn: Rc<Mutex<SqlTxn<B>>>,
   projection: Vec<ColId>,
   pk_source_li: Vec<PkKeySource>,
   inner_scan_residual: Option<Predicate>,
@@ -180,12 +180,12 @@ pub struct PkLookupJoinCfg {
   pub out_ty: Vec<SqlType>,
 }
 
-impl PkLookupJoinExec {
+impl<B: KvClient> PkLookupJoinExec<B> {
   /// Creates a batched PK lookup join operator with the default 256-row batch size.
   pub fn new(
-    outer: Box<PhysExec>,
+    outer: Box<PhysExec<B>>,
     store: TableStore,
-    txn: Rc<Mutex<SqlTxn>>,
+    txn: Rc<Mutex<SqlTxn<B>>>,
     cfg: PkLookupJoinCfg,
   ) -> Self {
     Self {
@@ -207,7 +207,7 @@ impl PkLookupJoinExec {
 
   async fn fill_outer_batch<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Vec<DataRow>> {
     let target = self.batch_size.max(1);
     while self.outer_buf.len() < target && !self.outer_done {
@@ -222,7 +222,7 @@ impl PkLookupJoinExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     loop {
       ctx.checkpoint().await?;
@@ -349,7 +349,7 @@ impl PkLookupJoinExec {
   }
 }
 
-impl ExecutorMeta for PkLookupJoinExec {
+impl<B: KvClient> ExecutorMeta for PkLookupJoinExec<B> {
   fn name(&self) -> &'static str {
     "PkLookupJoin"
   }

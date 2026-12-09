@@ -11,7 +11,13 @@ use ihash::HashSet;
 pub use req::*;
 
 use crate::{
-  copr::CoprBatch, error::KvResult, keyspace::KeyspaceCodec, real::TiKvClient, region::RegionMeta,
+  cdc::{CdcSource, GrpcCdcSource},
+  copr::CoprBatch,
+  error::KvResult,
+  keyspace::{KeyspaceCodec, KeyspaceSource},
+  pd::{GcPd, PdClient},
+  real::TiKvClient,
+  region::RegionMeta,
 };
 #[cfg(feature = "mock")]
 use crate::{
@@ -180,6 +186,17 @@ pub trait KvClient: KvIdentity + KvTxnRpc {
     Rc::new(AdaptiveWindow::new(WindowCfg::new()))
   }
 
+  /// Whether the server still holds one pessimistic lock of `start_ts`.
+  ///
+  /// A real cluster detects lock loss through its transaction state and
+  /// returns `None`, so the caller falls back to the local lock set. The
+  /// in-memory simulator consults its authoritative lock table and answers
+  /// `Some(false)` once the lock is gone.
+  fn server_holds_lock(&self, key: &[u8], start_ts: u64) -> Option<bool> {
+    let _ = (key, start_ts);
+    None
+  }
+
   /// Whether a coprocessor request needs the protobuf-encoded plan.
   ///
   /// The in-memory simulator executes the Rust-level plan and never reads
@@ -301,6 +318,34 @@ pub trait KvClient: KvIdentity + KvTxnRpc {
     let cnt = self.region_cnt(key_li);
     async move { Ok(cnt) }
   }
+}
+
+/// Zero-overhead static description of one cluster backend.
+///
+/// The associated types name the concrete client, keyspace source, GC control
+/// plane and CDC source of one deployment. Every consumer binds them as static
+/// generics, so the engine keeps monomorphised calls and never allocates a
+/// `dyn` vtable.
+pub trait ClusterBackend: Clone + 'static {
+  /// Transaction and coprocessor client.
+  type Kv: KvClient;
+  /// PD keyspace resolution source.
+  type Keyspace: KeyspaceSource;
+  /// PD GC control plane.
+  type Gc: GcPd;
+  /// Change-data-capture source.
+  type Cdc: CdcSource;
+}
+
+/// Production cluster backend: TiKV 9, PD 9 and the gRPC CDC stream.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TikvCluster;
+
+impl ClusterBackend for TikvCluster {
+  type Kv = TiKvClient;
+  type Keyspace = PdClient;
+  type Gc = PdClient;
+  type Cdc = GrpcCdcSource;
 }
 
 /// Backend selected at connect time.
@@ -533,6 +578,14 @@ impl KvClient for KvBackend {
       Self::TiKv(client) => client.uses_encoded_plan(),
       #[cfg(feature = "mock")]
       Self::Mock(client) => client.uses_encoded_plan(),
+    }
+  }
+
+  fn server_holds_lock(&self, key: &[u8], start_ts: u64) -> Option<bool> {
+    match self {
+      Self::TiKv(client) => client.server_holds_lock(key, start_ts),
+      #[cfg(feature = "mock")]
+      Self::Mock(client) => client.server_holds_lock(key, start_ts),
     }
   }
 

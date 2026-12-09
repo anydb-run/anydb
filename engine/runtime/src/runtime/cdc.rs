@@ -16,7 +16,7 @@ use anydb_cdc::{
 };
 #[cfg(feature = "mock")]
 use anydb_kv::MockCluster;
-use anydb_kv::{GrpcCdcSource, KeyspaceCodec, KvBackend, TiKvClient};
+use anydb_kv::{GcPd, GrpcCdcSource, KeyspaceCodec, KvBackend, KvClient, TiKvClient};
 use anydb_tenant::{TenantInvalidation, TenantInvalidationTarget, TenantStream};
 use hio::{
   Either, JoinHandle,
@@ -35,13 +35,47 @@ const CDC_READY_CAP: usize = 4;
 /// One result produced by the background poller.
 type CdcReady = anydb_cdc::Result<CdcChangeBatch>;
 
+/// Static contract of one ordered CDC feed.
+///
+/// The trait returns a concrete future instead of a boxed one, so a feed body
+/// stays monomorphised and the Infra loop never sees a `dyn` dispatch.
+pub trait CdcFeedSpi {
+  /// Returns the next ordered batch, or `None` when nothing is ready.
+  fn next(&mut self) -> impl Future<Output = anydb_cdc::Result<Option<CdcChangeBatch>>>;
+
+  /// Cancels the feed and releases its background resources.
+  fn abort(&mut self);
+}
+
 /// Persistent ordered CDC feed consumed by one engine front end.
-pub struct RuntimeCdcFeed {
-  inner: FeedKind,
+pub struct RuntimeCdcFeed<S: CdcFeedSpi = FeedKind> {
+  inner: S,
+}
+
+impl<S: CdcFeedSpi> RuntimeCdcFeed<S> {
+  /// Wraps one already built feed body.
+  #[must_use]
+  pub const fn new(inner: S) -> Self {
+    Self { inner }
+  }
+
+  /// Returns the next ordered batch, or `None` when nothing is ready.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the pipeline abort, ordering or spill-buffer failure.
+  pub async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
+    self.inner.next().await
+  }
+
+  /// Cancels the feed and stops its background poller.
+  pub fn abort(&mut self) {
+    self.inner.abort();
+  }
 }
 
 /// Storage-specific feed body.
-enum FeedKind {
+pub enum FeedKind {
   /// In-memory mock CDC stream polled synchronously for deterministic tests.
   #[cfg(feature = "mock")]
   Mock(Box<CdcPipeline<MockCluster>>),
@@ -49,8 +83,28 @@ enum FeedKind {
   Grpc(GrpcFeed),
 }
 
+impl CdcFeedSpi for FeedKind {
+  async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
+    match self {
+      #[cfg(feature = "mock")]
+      Self::Mock(pipeline) => pipeline.next().await,
+      Self::Grpc(feed) => feed.next().await,
+    }
+  }
+
+  fn abort(&mut self) {
+    abort_kind(self);
+  }
+}
+
+impl Drop for FeedKind {
+  fn drop(&mut self) {
+    abort_kind(self);
+  }
+}
+
 /// Background real-cluster poller and its ready-result ring.
-struct GrpcFeed {
+pub struct GrpcFeed {
   /// Cancellation source raced by the background poll loop.
   abort: AbortSource,
   /// Ready batches and terminal failures produced by the poller.
@@ -59,22 +113,20 @@ struct GrpcFeed {
   task: Option<JoinHandle<()>>,
 }
 
-impl RuntimeCdcFeed {
+impl RuntimeCdcFeed<FeedKind> {
   /// Wraps one real TiKV client subscription.
   #[must_use]
   pub fn from_client(client: &TiKvClient, cfg: PipelineCfg) -> Self {
-    Self {
-      inner: FeedKind::Grpc(spawn_grpc_feed(CdcPipeline::from_client(client, cfg))),
-    }
+    Self::new(FeedKind::Grpc(GrpcFeed::from_client(client, cfg)))
   }
 
   /// Wraps one mock-cluster subscription with an explicit keyspace.
   #[cfg(feature = "mock")]
   #[must_use]
   pub fn from_mock(cluster: MockCluster, keyspace: KeyspaceCodec, cfg: PipelineCfg) -> Self {
-    Self {
-      inner: FeedKind::Mock(Box::new(CdcPipeline::new(cluster, keyspace, cfg))),
-    }
+    Self::new(FeedKind::Mock(Box::new(CdcPipeline::new(
+      cluster, keyspace, cfg,
+    ))))
   }
 
   /// Opens one feed over the active storage of `backend`.
@@ -97,54 +149,70 @@ impl RuntimeCdcFeed {
       "CDC requires a real TiKV client or the mock cluster",
     )))
   }
+}
 
-  /// Returns the next ordered batch, or `None` when the poller has nothing ready.
-  ///
-  /// The mock feed polls synchronously so mock tests stay deterministic. The
-  /// real feed only drains its ready ring, so a slow PD region discovery never
-  /// cancels or blocks the Infra loop.
-  ///
-  /// # Errors
-  ///
-  /// Forwards the pipeline abort, ordering or spill-buffer failure.
-  pub async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
-    match &mut self.inner {
-      #[cfg(feature = "mock")]
-      FeedKind::Mock(pipeline) => Box::pin(pipeline.poll()).await.map(Some),
-      FeedKind::Grpc(feed) => {
-        // An aborted feed must report the abort even while its ready ring is
-        // still draining, matching the mock branch's cancellation contract.
-        if feed.abort.is_aborted() {
-          return Err(AnydbCdcError::Aborted);
-        }
-        match feed.rx.try_recv() {
-          Ok(Ok(batch)) => Ok(Some(batch)),
-          Ok(Err(err)) => Err(err),
-          Err(TryRecvErr::Empty) => Ok(None),
-          Err(TryRecvErr::Closed) => Err(AnydbCdcError::Aborted),
-        }
-      }
-    }
+impl GrpcFeed {
+  /// Spawns one real TiKV client subscription behind a background poller.
+  #[must_use]
+  pub fn from_client(client: &TiKvClient, cfg: PipelineCfg) -> Self {
+    spawn_grpc_feed(CdcPipeline::from_client(client, cfg))
   }
+}
 
-  /// Cancels the feed and stops its background poller.
-  pub fn abort(&mut self) {
-    match &mut self.inner {
-      #[cfg(feature = "mock")]
-      FeedKind::Mock(pipeline) => pipeline.abort(),
-      FeedKind::Grpc(feed) => {
-        feed.abort.abort();
-        if let Some(task) = feed.task.take() {
-          task.abort();
-        }
-      }
+impl Drop for GrpcFeed {
+  fn drop(&mut self) {
+    self.abort.abort();
+    if let Some(task) = self.task.take() {
+      task.abort();
     }
   }
 }
 
-impl Drop for RuntimeCdcFeed {
-  fn drop(&mut self) {
-    self.abort();
+impl CdcFeedSpi for GrpcFeed {
+  async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
+    // An aborted feed must report the abort even while its ready ring is still
+    // draining, matching the mock branch's cancellation contract.
+    if self.abort.is_aborted() {
+      return Err(AnydbCdcError::Aborted);
+    }
+    match self.rx.try_recv() {
+      Ok(Ok(batch)) => Ok(Some(batch)),
+      Ok(Err(err)) => Err(err),
+      Err(TryRecvErr::Empty) => Ok(None),
+      Err(TryRecvErr::Closed) => Err(AnydbCdcError::Aborted),
+    }
+  }
+
+  fn abort(&mut self) {
+    self.abort.abort();
+    if let Some(task) = self.task.take() {
+      task.abort();
+    }
+  }
+}
+
+#[cfg(feature = "mock")]
+impl CdcFeedSpi for CdcPipeline<MockCluster> {
+  async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
+    Box::pin(self.poll()).await.map(Some)
+  }
+
+  fn abort(&mut self) {
+    CdcPipeline::abort(self);
+  }
+}
+
+/// Aborts one feed body in place.
+fn abort_kind(kind: &mut FeedKind) {
+  match kind {
+    #[cfg(feature = "mock")]
+    FeedKind::Mock(pipeline) => pipeline.abort(),
+    FeedKind::Grpc(feed) => {
+      feed.abort.abort();
+      if let Some(task) = feed.task.take() {
+        task.abort();
+      }
+    }
   }
 }
 
@@ -364,7 +432,7 @@ pub fn sys_meta_cfg(start_ts: Tso) -> PipelineCfg {
   cfg.with_key_range(start, end)
 }
 
-impl CoreClusterRuntime {
+impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   /// Projects one committed catalog batch onto deduplicated invalidations.
   ///
   /// Bulk DDL bursts collapse per table, so the worker mesh rings stay well
@@ -377,7 +445,13 @@ impl CoreClusterRuntime {
   }
 
   /// Opens one CDC feed over `slot` on the active storage.
-  pub(crate) fn open_cdc(&self, slot: KeyspaceSlot, cfg: PipelineCfg) -> Result<RuntimeCdcFeed> {
+  ///
+  /// The feed is built by the factory the runtime was assembled with, so a
+  /// generic backend needs no storage-enum match here.
+  pub(crate) fn open_cdc(&self, slot: KeyspaceSlot, cfg: PipelineCfg) -> Result<RuntimeCdcFeed<S>> {
+    let factory = self
+      .cdc_factory
+      .ok_or_else(|| Error::Config(String::from("no CDC source is attached to this runtime")))?;
     let backend = match slot {
       KeyspaceSlot::Sys => self.keyspace.sys(),
       KeyspaceSlot::Engine(engine) => self
@@ -389,6 +463,6 @@ impl CoreClusterRuntime {
       .keyspace
       .codec(slot)
       .ok_or_else(|| Error::Config(String::from("CDC keyspace slot is not resolved")))?;
-    RuntimeCdcFeed::open(backend, keyspace, cfg)
+    factory(backend, keyspace, cfg)
   }
 }

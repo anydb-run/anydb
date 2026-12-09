@@ -41,7 +41,7 @@ impl BoundedDedupe {
 }
 
 /// Streaming index side of a two-stage lookup.
-struct IndexSide {
+struct IndexSide<B: KvClient = KvBackend> {
   spec: IndexSpec,
   meta: anydb_catalog::IndexMeta,
   pk_col_li: Vec<ColId>,
@@ -54,11 +54,11 @@ struct IndexSide {
   max_page_size: usize,
   done: bool,
   /// Shared coprocessor client used when the index side runs as a DAG.
-  copr: Option<Rc<CoprClient<KvBackend>>>,
+  copr: Option<Rc<CoprClient<B>>>,
   /// Compiled `IndexScan` DAG, built on the first page.
   plan: Option<DagPlan>,
   /// Page stream of the compiled DAG.
-  stream: Option<CoprStream<KvBackend>>,
+  stream: Option<CoprStream<B>>,
   /// Output fields of the DAG response.
   field_li: Vec<FieldType>,
   /// Declared types of the DAG output columns.
@@ -97,7 +97,7 @@ fn index_supports_copr(table: &TableMeta, index: &IndexMeta) -> bool {
   supports_tikv_index_pushdown_type_li(index, &key_type_li)
 }
 
-impl IndexSide {
+impl<B: KvClient> IndexSide<B> {
   /// Builds the `IndexScan` DAG of this index side.
   ///
   /// The plan requests the index key columns followed by the handle columns,
@@ -134,9 +134,9 @@ impl IndexSide {
   async fn pull_dag_page<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     table: &TableMeta,
-    txn: &Rc<Mutex<SqlTxn>>,
+    txn: &Rc<Mutex<SqlTxn<B>>>,
     start_ts: u64,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<Vec<Handle>>> {
     if self.done {
       return Ok(None);
@@ -234,9 +234,9 @@ impl IndexSide {
 /// stream key-only index pages itself. Streamed pages ramp their size, dedupe
 /// handles in a bounded window and yield one bounded table batch per pull, so a
 /// large index never materializes every handle before the first row appears.
-pub struct IndexLookUpExec {
+pub struct IndexLookUpExec<B: KvClient = KvBackend> {
   store: Box<TableStore>,
-  txn: Rc<Mutex<SqlTxn>>,
+  txn: Rc<Mutex<SqlTxn<B>>>,
   handle_li: Vec<Handle>,
   projection: Vec<ColId>,
   out_ty: Vec<SqlType>,
@@ -245,15 +245,15 @@ pub struct IndexLookUpExec {
   limit: Option<u32>,
   emitted: usize,
   cursor: usize,
-  index: Option<Box<IndexSide>>,
+  index: Option<Box<IndexSide<B>>>,
   pending: Vec<Handle>,
 }
 
-impl IndexLookUpExec {
+impl<B: KvClient> IndexLookUpExec<B> {
   /// Creates the two-stage executor over a materialized handle list.
   pub fn new(
     store: TableStore,
-    txn: Rc<Mutex<SqlTxn>>,
+    txn: Rc<Mutex<SqlTxn<B>>>,
     handle_li: Vec<Handle>,
     projection: Vec<ColId>,
     out_ty: Vec<SqlType>,
@@ -277,7 +277,7 @@ impl IndexLookUpExec {
   /// Creates the two-stage executor driven by a streaming index scan.
   pub fn from_index(
     store: TableStore,
-    txn: Rc<Mutex<SqlTxn>>,
+    txn: Rc<Mutex<SqlTxn<B>>>,
     index: IndexMeta,
     projection: Vec<ColId>,
     out_ty: Vec<SqlType>,
@@ -363,7 +363,7 @@ impl IndexLookUpExec {
   /// The local index scan is kept as the default because it works without a
   /// coprocessor client (embedded and transactional callers); a caller with a
   /// shared client opts into the pushed form here.
-  pub fn with_copr(mut self, copr: Rc<CoprClient<KvBackend>>) -> Self {
+  pub fn with_copr(mut self, copr: Rc<CoprClient<B>>) -> Self {
     if let Some(index) = &mut self.index
       && index_supports_copr(self.store.meta(), &index.meta)
     {
@@ -436,7 +436,7 @@ impl IndexLookUpExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     loop {
       ctx.checkpoint().await?;
@@ -498,7 +498,7 @@ impl IndexLookUpExec {
   /// the streaming index side.
   async fn fill_pending<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     if self.index.is_none() {
       if self.pending.is_empty() && self.cursor < self.handle_li.len() {
@@ -594,7 +594,7 @@ impl IndexLookUpExec {
   /// Refills the pending handles from the pushed `IndexScan` DAG.
   async fn fill_pending_dag<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     if !self.pending.is_empty() {
       return Ok(());

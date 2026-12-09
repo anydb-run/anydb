@@ -1,10 +1,10 @@
-impl MergeExec {
-  async fn apply_action<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi>(
+impl<B: KvClient> MergeExec<B> {
+  async fn apply_action<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(
     &mut self,
     action: MergeActionSpec,
     row: MergeRow<'_>,
     out: &mut Vec<DataRow>,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
     host: &mut H,
   ) -> Result<()> {
     let check = row.check;

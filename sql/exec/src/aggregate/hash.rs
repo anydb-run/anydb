@@ -186,13 +186,13 @@ struct GroupFoldCfg<'a> {
 }
 
 /// Folds one input row into a group table that outlives a single spill chunk.
-fn fold_group_state<D: SqlDialect, P: SysViewHostSpi>(
+fn fold_group_state<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   cfg: &mut GroupFoldCfg<'_>,
   group_map: &mut HashMap<SmallVec<[u8; 32]>, usize>,
   group_li: &mut GroupValueLi,
   row: &DataRow,
   distinct_key_buf: &mut SmallVec<[u8; 32]>,
-  ctx: &ExecContext<D, P>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
   encode_row_key_into_small(row, cfg.set, &mut cfg.key_buf)?;
   let index = match group_map.get(cfg.key_buf.as_slice()) {
@@ -370,9 +370,9 @@ enum AggOut {
 
 
 /// Hash aggregation with grouping sets, exact `DISTINCT` and Grace spilling.
-pub struct AggregateExec {
+pub struct AggregateExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
-  input: Box<PhysExec>,
+  input: Box<PhysExec<B>>,
   group_col_li: Vec<usize>,
   grouping_set_li: Vec<Vec<usize>>,
   agg_li: Vec<AggSpec>,
@@ -387,10 +387,10 @@ pub struct AggregateExec {
   multi_set_index: usize,
 }
 
-impl AggregateExec {
+impl<B: KvClient> AggregateExec<B> {
   /// Creates the operator.
   pub fn new(
-    input: Box<PhysExec>,
+    input: Box<PhysExec<B>>,
     group_col_li: Vec<usize>,
     grouping_set_li: Vec<Vec<usize>>,
     agg_li: Vec<AggSpec>,
@@ -440,7 +440,7 @@ impl AggregateExec {
   /// Takes the configured device or builds one from the context spill directory.
   fn take_spill<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &ExecContext<D, P>,
+    ctx: &ExecContext<D, P, B>,
   ) -> Result<SpillManager<SpillBackend>> {
     if let Some(spill) = self.spill.take() {
       return Ok(spill);
@@ -456,7 +456,7 @@ impl AggregateExec {
 
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     self.initialized = true;
     let sets = self.grouping_set_li.clone();
@@ -507,7 +507,7 @@ impl AggregateExec {
   /// `work_mem`.
   async fn fold_stream<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
     set: &[usize],
     distinct_buf: &mut SmallVec<[u8; 32]>,
     has_bound: bool,
@@ -561,7 +561,7 @@ impl AggregateExec {
   /// Retains the whole input once for multiple grouping sets.
   async fn load_input_rows<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<InputRows> {
     let work_mem = self.work_mem.min(ctx.work_mem).max(1);
     let input_ty = self.input.out_ty().to_vec();
@@ -595,7 +595,7 @@ impl AggregateExec {
   /// Starts the next grouping set of a multi-set query.
   async fn start_multi_set<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<AggOut> {
     let Some(set) = self.grouping_set_li.get(self.multi_set_index).cloned() else {
       self.multi_row = None;
@@ -693,7 +693,7 @@ impl AggregateExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
@@ -746,10 +746,10 @@ impl AggregateExec {
 }
 
 /// Writes one already-columnar batch into partition zero of a spill manager.
-async fn write_raw_chunk<D: SqlDialect, P: SysViewHostSpi>(
+async fn write_raw_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   manager: &mut SpillManager<SpillBackend>,
   chunk: &DataChunk,
-  ctx: &mut ExecContext<D, P>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
   if chunk.is_empty() {
     return Ok(());
@@ -761,11 +761,11 @@ async fn write_raw_chunk<D: SqlDialect, P: SysViewHostSpi>(
 }
 
 /// Writes raw input rows into partition zero of a spill manager.
-async fn write_raw_run<D: SqlDialect, P: SysViewHostSpi>(
+async fn write_raw_run<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   manager: &mut SpillManager<SpillBackend>,
   row_li: Vec<DataRow>,
   input_ty: &[SqlType],
-  ctx: &mut ExecContext<D, P>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
   if row_li.is_empty() {
     return Ok(());
@@ -777,7 +777,7 @@ async fn write_raw_run<D: SqlDialect, P: SysViewHostSpi>(
   Ok(())
 }
 
-impl ExecutorMeta for AggregateExec {
+impl<B: KvClient> ExecutorMeta for AggregateExec<B> {
   fn name(&self) -> &'static str {
     "Aggregate"
   }

@@ -1,5 +1,6 @@
 //! Dialect transaction policy applied around DDL statements.
 
+use anydb_kv::KvClient;
 use anydb_sql_dialect::{SqlDialect, TxnDdlMode};
 use anydb_store::{SqlTxn, TxnDdlPolicy};
 
@@ -19,13 +20,13 @@ pub const fn ddl_implicit_commit<D: SqlDialect>() -> bool {
 }
 
 /// Applies the pre-DDL half of the dialect transaction policy.
-pub async fn ddl_pre_commit<D: SqlDialect>(txn: &mut SqlTxn) -> Result<()> {
+pub async fn ddl_pre_commit<D: SqlDialect>(txn: &mut SqlTxn<impl KvClient>) -> Result<()> {
   txn.ddl_pre_commit(txn_ddl_policy::<D>()).await?;
   Ok(())
 }
 
 /// Applies the post-DDL half of the dialect transaction policy.
-pub async fn ddl_post_commit<D: SqlDialect>(txn: &mut SqlTxn) -> Result<()> {
+pub async fn ddl_post_commit<D: SqlDialect>(txn: &mut SqlTxn<impl KvClient>) -> Result<()> {
   txn.ddl_post_commit(txn_ddl_policy::<D>()).await?;
   Ok(())
 }

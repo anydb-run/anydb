@@ -7,7 +7,7 @@
 //! actually locked enter the serializable read set.
 
 use anydb_base::{LockStrength, LockWait};
-use anydb_kv::KvError;
+use anydb_kv::{KvClient, KvError};
 use anydb_tuple::KeyBuf;
 use ihash::{HashMap, HashMapExt, HashSet};
 
@@ -21,7 +21,7 @@ use crate::error::Result;
 /// One overlay hit: its unique key slot and the value the overlay exposes.
 type OverlayHit = (usize, Option<Vec<u8>>);
 
-impl SqlTxn {
+impl<B: KvClient> SqlTxn<B> {
   /// Locks several keys and returns their latest committed values.
   ///
   /// The request key list is deduplicated first, so a repeated key is locked

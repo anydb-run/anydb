@@ -110,6 +110,9 @@ impl MockTiKvClient {
     if let Some(kind) = req.budget.expired_kind(req.now) {
       return Err(KvError::Timeout(kind));
     }
+    if mode == ReadMode::RcCheckTs {
+      return self.get_check_ts(req);
+    }
     if mode != ReadMode::Leader && self.cluster.stale_not_ready(req.ts) {
       return Err(KvError::DataNotReady);
     }
@@ -123,6 +126,27 @@ impl MockTiKvClient {
         })
         .collect(),
     )
+  }
+
+  /// Reads at the snapshot timestamp while checking for newer writes.
+  ///
+  /// `ReadMode::RcCheckTs` is the read-committed and SSI validation probe:
+  /// TiKV reports a key still locked by another transaction as `KeyLocked` and
+  /// a key whose latest commit is newer than the snapshot as `Conflict`, so the
+  /// simulator checks the lock table first and then the version list.
+  fn get_check_ts(&self, req: &GetReq) -> KvResult<ValueLi> {
+    let mut out = Vec::with_capacity(req.key_li.len());
+    for key in &req.key_li {
+      let physical = self.keyspace.pack_key(key);
+      if let Some(lock) = self.cluster.live_lock(&physical, req.ts) {
+        return Err(KvError::KeyLocked(Box::new(lock)));
+      }
+      if self.cluster.has_commit_after(&physical, req.ts) {
+        return Err(KvError::Conflict);
+      }
+      out.push(self.cluster.get_value(&physical, req.ts));
+    }
+    Ok(out)
   }
 
   /// Runs a scan under an explicit routing mode and direction.
@@ -386,6 +410,14 @@ impl KvClient for MockTiKvClient {
 
   fn uses_encoded_plan(&self) -> bool {
     false
+  }
+
+  fn server_holds_lock(&self, key: &[u8], start_ts: u64) -> Option<bool> {
+    Some(
+      self
+        .cluster
+        .holds_lock(&self.keyspace.pack_key(key), start_ts),
+    )
   }
 }
 

@@ -39,7 +39,7 @@ struct ScanArg<'a> {
   budget: TimeoutBudget,
 }
 
-impl SqlTxn {
+impl<B: KvClient> SqlTxn<B> {
   /// Begins the snapshot of one statement.
   ///
   /// `READ COMMITTED` statements read the latest committed data: this pins one
@@ -121,6 +121,36 @@ impl SqlTxn {
     } else {
       ReadMode::Leader
     }
+  }
+
+  /// Read routing mode of one statement key.
+  ///
+  /// A pessimistic lock this transaction already holds must not pass through
+  /// `RcCheckTs`: the statement snapshot is never older than the transaction
+  /// start timestamp, so the checker would report the transaction's own lock
+  /// as `KeyLocked`. The lock keeps every other writer out, so no newer commit
+  /// can race the key and a leader read is exact.
+  #[inline]
+  fn key_read_mode(&self, key: &[u8]) -> ReadMode {
+    if self.lock_mode.contains_key(key) {
+      ReadMode::Leader
+    } else {
+      self.stmt_read_mode()
+    }
+  }
+
+  /// Splits one key batch into locally locked and free positions.
+  fn split_locked_pos(&self, key_li: &[Vec<u8>]) -> (Vec<usize>, Vec<usize>) {
+    let mut locked_pos_li = Vec::new();
+    let mut free_pos_li = Vec::new();
+    for (position, key) in key_li.iter().enumerate() {
+      if self.lock_mode.contains_key(key.as_slice()) {
+        locked_pos_li.push(position);
+      } else {
+        free_pos_li.push(position);
+      }
+    }
+    (locked_pos_li, free_pos_li)
   }
 
   /// Fails when the bounded retry loop can no longer fit in the budget.
@@ -223,7 +253,7 @@ impl SqlTxn {
 
   /// Reads one key at a `READ COMMITTED` snapshot with a bounded conflict retry.
   async fn rc_get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-    let mode = self.stmt_read_mode();
+    let mode = self.key_read_mode(key);
     let mut ts = self.read_ts().await?;
     let mut attempt = 0;
     loop {
@@ -318,18 +348,39 @@ impl SqlTxn {
   }
 
   /// Reads a batch at a `READ COMMITTED` snapshot with a bounded conflict retry.
+  ///
+  /// Keys this transaction already locked are read through the leader so their
+  /// own pessimistic lock never surfaces as a conflict; the remaining keys keep
+  /// the statement snapshot validation. A retry re-reads both halves at the
+  /// refreshed timestamp, which keeps the batch on one consistent snapshot.
   async fn rc_batch_get(&mut self, key_li: Vec<Vec<u8>>) -> Result<Vec<Option<Vec<u8>>>> {
-    let mode = self.stmt_read_mode();
+    let (locked_pos_li, free_pos_li) = self.split_locked_pos(&key_li);
     let mut ts = self.read_ts().await?;
     let mut attempt = 0;
     loop {
-      match self.snapshot_batch_get(&key_li, ts, mode).await {
+      let mut value_li = vec![None; key_li.len()];
+      if !locked_pos_li.is_empty() {
+        let sub_li = pick_key_li(&key_li, &locked_pos_li);
+        let result = self.snapshot_batch_get(&sub_li, ts, ReadMode::Leader).await;
+        fill_value_li(&mut value_li, &locked_pos_li, self.settle(result)?);
+      }
+      if free_pos_li.is_empty() {
+        return Ok(value_li);
+      }
+      let sub_li = pick_key_li(&key_li, &free_pos_li);
+      let result = self
+        .snapshot_batch_get(&sub_li, ts, self.stmt_read_mode())
+        .await;
+      match result {
         Err(Error::Kv(KvError::Conflict)) if self.can_rc_retry(attempt) => {
           self.check_retry_budget()?;
           attempt += 1;
           ts = self.refresh_read_ts().await?;
         }
-        other => return other,
+        other => {
+          fill_value_li(&mut value_li, &free_pos_li, self.settle(other)?);
+          return Ok(value_li);
+        }
       }
     }
   }
@@ -649,6 +700,20 @@ impl SqlTxn {
         .await
         .map_err(Error::from);
       self.settle(result)
+    }
+  }
+}
+
+/// Builds the key list of one request from a position list.
+fn pick_key_li(key_li: &[Vec<u8>], pos_li: &[usize]) -> Vec<Vec<u8>> {
+  pos_li.iter().map(|&pos| key_li[pos].clone()).collect()
+}
+
+/// Writes one fetched batch back into its original positions.
+fn fill_value_li(out_li: &mut [Option<Vec<u8>>], pos_li: &[usize], value_li: Vec<Option<Vec<u8>>>) {
+  for (&pos, value) in pos_li.iter().zip(value_li) {
+    if let Some(slot) = out_li.get_mut(pos) {
+      *slot = value;
     }
   }
 }

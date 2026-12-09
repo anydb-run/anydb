@@ -109,10 +109,10 @@ impl ScalarExpr {
   }
 
   /// Evaluates the expression against one row using the statement context.
-  pub fn eval_in<'a, D: SqlDialect, P: SysViewHostSpi>(
+  pub fn eval_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &self,
     row: &'a [OwnedDatum],
-    ctx: &'a ExecContext<D, P>,
+    ctx: &'a ExecContext<D, P, B>,
   ) -> Result<OwnedDatum> {
     let env = EvalEnv {
       host: ctx.sys_host.as_deref(),
@@ -162,11 +162,11 @@ impl ScalarExpr {
   }
 
   /// Evaluates against `ctx`'s dialect policy and system-view host.
-  pub fn eval_with_col_li_in<'a, D: SqlDialect, P: SysViewHostSpi>(
+  pub fn eval_with_col_li_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &self,
     row: &'a [OwnedDatum],
     col_li: &'a [Datum<'a>],
-    ctx: &'a ExecContext<D, P>,
+    ctx: &'a ExecContext<D, P, B>,
   ) -> Result<OwnedDatum> {
     let env = EvalEnv {
       host: ctx.sys_host.as_deref(),
@@ -275,10 +275,10 @@ impl ScalarExpr {
   }
 
   /// Evaluates the expression as a boolean under `ctx`.
-  pub fn eval_bool_in<'a, D: SqlDialect, P: SysViewHostSpi>(
+  pub fn eval_bool_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &self,
     row: &'a [OwnedDatum],
-    ctx: &'a ExecContext<D, P>,
+    ctx: &'a ExecContext<D, P, B>,
   ) -> Result<Option<bool>> {
     Ok(as_bool(&self.eval_in(row, ctx)?))
   }
@@ -363,10 +363,10 @@ impl Predicate {
   }
 
   /// Evaluates the predicate under `ctx`.
-  pub fn matches_in<'a, D: SqlDialect, P: SysViewHostSpi>(
+  pub fn matches_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &self,
     row: &'a [OwnedDatum],
-    ctx: &'a ExecContext<D, P>,
+    ctx: &'a ExecContext<D, P, B>,
   ) -> Result<bool> {
     let env = EvalEnv {
       host: ctx.sys_host.as_deref(),
@@ -469,11 +469,11 @@ impl Predicate {
   }
 
   /// Whether only `TRUE` passes, reusing a column view under `ctx`.
-  pub fn holds_with_col_li_in<'a, D: SqlDialect, P: SysViewHostSpi>(
+  pub fn holds_with_col_li_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &self,
     row: &'a [OwnedDatum],
     col_li: &'a [Datum<'a>],
-    ctx: &'a ExecContext<D, P>,
+    ctx: &'a ExecContext<D, P, B>,
   ) -> Result<bool> {
     match self {
       Self::Bound(expr) => {

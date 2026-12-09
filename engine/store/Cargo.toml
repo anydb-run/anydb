@@ -63,3 +63,8 @@ required-features = ["mock"]
 name = "txn_semantics"
 path = "tests/txn_semantics.rs"
 required-features = ["mock"]
+
+[[test]]
+name = "static_generic"
+path = "tests/static_generic.rs"
+required-features = ["mock"]

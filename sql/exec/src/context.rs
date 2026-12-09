@@ -8,7 +8,7 @@ use std::{path::PathBuf, rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us};
 use anydb_expr::{EvalEffect, EvalPolicy};
-use anydb_kv::RpcUsage;
+use anydb_kv::{KvBackend, KvClient, RpcUsage};
 use anydb_plan::opt::DagRuntimeStat;
 use anydb_sql_dialect::{DialectDiag, DivByZeroMode, OverflowMode, PgDialect, SqlDialect};
 use hio::{Either, rt::tuning::SchedGroup, sync::AbortToken, time::timeout_at};
@@ -21,6 +21,9 @@ use crate::{
   eval::{NoSysViewProvider, SysEvalHost, SysViewHostSpi},
   sequence::SequenceState,
 };
+
+/// Shared session sequence state of one KV backend.
+pub type SequenceStateCell<B> = Rc<RefCell<SequenceState<B>>>;
 
 /// One tenant-database usage bucket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -138,7 +141,11 @@ pub const fn dialect_policy<D: SqlDialect>() -> EvalPolicy {
 }
 
 /// Pull-time state shared by every executor of one statement.
-pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi> {
+///
+/// The backend defaults to [`KvBackend`] so the protocol engines keep their
+/// existing spelling, while a test or an embedded deployment can bind the
+/// whole pipeline to another [`KvClient`] without a virtual call.
+pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvClient = KvBackend> {
   /// Deadlines of the running statement, transaction and lock wait.
   pub budget: TimeoutBudget,
   /// Cooperative cancellation source of the session.
@@ -176,9 +183,9 @@ pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi> {
   /// Session collector for deferred `pg_notify` and `pg_sleep` effects.
   pub effect: Option<Rc<RefCell<EvalEffect>>>,
   /// Sequence values shared by consecutive statements of one session.
-  pub sequence_state: Option<Rc<RefCell<SequenceState>>>,
+  pub sequence_state: Option<SequenceStateCell<B>>,
   /// Distributed identifier allocator shared with the enclosing engine.
-  pub auto_id: Option<Rc<AutoIdCache>>,
+  pub auto_id: Option<Rc<AutoIdCache<B>>>,
   /// Compile-time dialect marker.
   _dialect: PhantomData<D>,
 }
@@ -190,7 +197,7 @@ impl ExecContext<PgDialect, NoSysViewProvider> {
   }
 }
 
-impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
+impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
   /// Builds a context for an explicit dialect and provider.
   pub fn new_in(budget: TimeoutBudget) -> Self {
     Self {
@@ -234,20 +241,20 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
 
   /// Attaches the session sequence state shared across statements.
   #[must_use]
-  pub fn with_sequence_state(mut self, state: Rc<RefCell<SequenceState>>) -> Self {
+  pub fn with_sequence_state(mut self, state: SequenceStateCell<B>) -> Self {
     self.sequence_state = Some(state);
     self
   }
 
   /// Session sequence state of this context, if any.
   #[inline]
-  pub fn sequence_state(&self) -> Option<&Rc<RefCell<SequenceState>>> {
+  pub fn sequence_state(&self) -> Option<&SequenceStateCell<B>> {
     self.sequence_state.as_ref()
   }
 
   /// Attaches the distributed identifier allocator of the enclosing engine.
   #[must_use]
-  pub fn with_auto_id(mut self, auto_id: Rc<AutoIdCache>) -> Self {
+  pub fn with_auto_id(mut self, auto_id: Rc<AutoIdCache<B>>) -> Self {
     self.auto_id = Some(auto_id);
     self
   }

@@ -1,8 +1,8 @@
-impl PointGetExec {
+impl<B: KvClient> PointGetExec<B> {
   /// Creates a point lookup.
   pub fn new(
     store: TableStore,
-    txn: Rc<Mutex<SqlTxn>>,
+    txn: Rc<Mutex<SqlTxn<B>>>,
     handle_li: Vec<Handle>,
     projection: Vec<ColId>,
     out_ty: Vec<SqlType>,
@@ -40,7 +40,7 @@ impl PointGetExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if self.done {
       return Ok(None);
@@ -256,9 +256,9 @@ pub enum SampleMethod {
 /// table range on cached region boundaries. `REGIONS()` reads one row per
 /// region; `BERNOULLI` filters individual rows and `SYSTEM` selects whole
 /// regions deterministically from their start key.
-pub struct TableSampleExec {
+pub struct TableSampleExec<B: KvClient = KvBackend> {
   store: Box<TableStore>,
-  txn: Rc<Mutex<SqlTxn>>,
+  txn: Rc<Mutex<SqlTxn<B>>>,
   method: SampleMethod,
   projection: Vec<ColId>,
   out_ty: Vec<SqlType>,

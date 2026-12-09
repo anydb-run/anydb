@@ -20,7 +20,7 @@ use std::{mem::take, rc::Rc, time::Instant};
 
 use anydb_base::{TableId, TimeoutBudget, TimeoutKind};
 use anydb_catalog::{CatalogFence, SchemaFence, SchemaFenceSpi, SchemaValidator};
-use anydb_kv::{KvBackend, KvError, ReadMode, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv::{KvBackend, KvClient, KvError, ReadMode, TiKvTxn, TxnCfg, TxnMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
@@ -33,10 +33,13 @@ use types::{
 
 use crate::error::{Error, Result};
 
-/// One SQL transaction over TiKV.
-pub struct SqlTxn {
-  txn: TiKvTxn<KvBackend>,
-  backend: KvBackend,
+/// One SQL transaction over a static KV client.
+///
+/// The client defaults to [`KvBackend`] until the simulator leaves the
+/// production crate; every method already works for any [`KvClient`].
+pub struct SqlTxn<B: KvClient = KvBackend> {
+  txn: TiKvTxn<B>,
+  backend: B,
   kv_cfg: TxnCfg,
   snapshot_ts: Option<u64>,
   isolation: IsolationLevel,
@@ -64,12 +67,12 @@ pub struct SqlTxn {
   outer_lock_lost: bool,
 }
 
-impl SqlTxn {
+impl<B: KvClient> SqlTxn<B> {
   /// Starts a transaction over one KV backend.
   ///
   /// The backend already carries its keyspace, so the mock simulator and a
   /// real TiKV cluster share this single entry point.
-  pub async fn begin(backend: KvBackend, mut cfg: SqlTxnCfg) -> Result<Self> {
+  pub async fn begin(backend: B, mut cfg: SqlTxnCfg) -> Result<Self> {
     if cfg.isolation == IsolationLevel::ReadCommitted && cfg.enable_rc_check_ts {
       cfg.kv.read_mode = ReadMode::RcCheckTs;
     }
@@ -85,7 +88,7 @@ impl SqlTxn {
   }
 
   /// Wraps a started transaction.
-  fn new(txn: TiKvTxn<KvBackend>, backend: KvBackend, cfg: SqlTxnCfg) -> Self {
+  fn new(txn: TiKvTxn<B>, backend: B, cfg: SqlTxnCfg) -> Self {
     let request_source = cfg.request_source.clone();
     let txn = match request_source.clone() {
       Some(source) => txn.with_request_source(source),

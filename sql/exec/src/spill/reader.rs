@@ -1,10 +1,10 @@
 /// Reads one byte range of `id` while restoring the device on cancellation.
-async fn fetch_range<D: SpillDevice, E: SqlDialect, P: SysViewHostSpi>(
+async fn fetch_range<D: SpillDevice, E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   core: &RefCell<SpillCore<D>>,
   id: u64,
   offset: usize,
   len: usize,
-  ctx: &mut ExecContext<E, P>,
+  ctx: &mut ExecContext<E, P, B>,
 ) -> Result<Vec<u8>> {
   ctx.checkpoint().await?;
   let mut guard = DeviceGuard::take(core)?;
@@ -30,12 +30,12 @@ pub struct SpillRunReader<D: SpillDevice + 'static> {
 
 impl<D: SpillDevice + 'static> SpillRunReader<D> {
   /// Opens one run, applying its static filter before any block is read.
-  pub async fn open<E: SqlDialect, P: SysViewHostSpi>(
+  pub async fn open<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     manager: &SpillManager<D>,
     id: u64,
     _col_ty: &[SqlType],
     probe: Option<&RunProbe>,
-    ctx: &mut ExecContext<E, P>,
+    ctx: &mut ExecContext<E, P, B>,
   ) -> Result<Option<Self>> {
     let core = Rc::clone(&manager.core);
     let header = fetch_range(&core, id, 0, RUN_HEADER_LEN, ctx).await?;
@@ -85,9 +85,9 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
   }
 
   /// Reads the next row, decompressing one block at a time.
-  pub async fn next_row<E: SqlDialect, P: SysViewHostSpi>(
+  pub async fn next_row<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
-    ctx: &mut ExecContext<E, P>,
+    ctx: &mut ExecContext<E, P, B>,
   ) -> Result<Option<DataRow>> {
     loop {
       if self.block_cursor < self.block_row_li.len() {
@@ -104,9 +104,9 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
     }
   }
 
-  async fn load_block<E: SqlDialect, P: SysViewHostSpi>(
+  async fn load_block<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
-    ctx: &mut ExecContext<E, P>,
+    ctx: &mut ExecContext<E, P, B>,
   ) -> Result<()> {
     let Some(&len) = self.block_len_li.get(self.block_idx) else {
       return Ok(());

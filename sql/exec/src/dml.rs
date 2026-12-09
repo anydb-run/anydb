@@ -7,7 +7,7 @@
 //! row through [`DmlCorrelatedSubquery`], and conflict probing locks the
 //! arbiter before any other unique constraint.
 
-use core::{future::Future, mem::size_of, slice::from_ref};
+use core::{future::Future, marker::PhantomData, mem::size_of, slice::from_ref};
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
@@ -16,7 +16,7 @@ use anydb_index::{
   EXPR_MAGIC, ExprPlan, Handle, IndexEntry, IndexSpec, LOCAL_INCLUDE_TAG, Row as IndexRow,
   compile_expr,
 };
-use anydb_kv::KvBackend;
+use anydb_kv::{KvBackend, KvClient};
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{SqlTxn, TableStore};

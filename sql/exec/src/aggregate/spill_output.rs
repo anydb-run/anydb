@@ -34,11 +34,11 @@ struct SpillOut {
   depth: u8,
 }
 
-impl AggregateExec {
+impl<B: KvClient> AggregateExec<B> {
   async fn load_spill_partition<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     out: &mut SpillOut,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let work_mem = self.work_mem.min(ctx.work_mem).max(1);
     let dense: Vec<usize> = (0..out.set.len()).collect();
@@ -121,7 +121,7 @@ impl AggregateExec {
     &self,
     out: &mut SpillOut,
     seed_li: GroupValueLi,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<SpillOut> {
     let salt = out
       .salt
@@ -179,7 +179,7 @@ impl AggregateExec {
   fn spill_next<'a, D: SqlDialect + 'a, P: SysViewHostSpi + 'a>(
     &'a self,
     out: &'a mut SpillOut,
-    ctx: &'a mut ExecContext<D, P>,
+    ctx: &'a mut ExecContext<D, P, B>,
   ) -> SpillFut<'a> {
     Box::pin(async move {
       loop {
@@ -232,12 +232,12 @@ impl AggregateExec {
 }
 
 /// Seals one buffered sub-partition into the recursive spill manager.
-async fn flush_sub_part<D: SqlDialect, P: SysViewHostSpi>(
+async fn flush_sub_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   manager: &mut SpillManager<SpillBackend>,
   part: usize,
   buffer: &mut Vec<DataRow>,
   input_ty: &[SqlType],
-  ctx: &mut ExecContext<D, P>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
   if buffer.is_empty() {
     return Ok(());

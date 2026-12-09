@@ -87,12 +87,12 @@ struct MergeRow<'a> {
 }
 
 /// PG 19 `MERGE` executor.
-pub struct MergeExec {
+pub struct MergeExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
   store: Rc<TableStore>,
-  txn: Rc<Mutex<SqlTxn>>,
-  target: Box<PhysExec>,
-  source: Box<PhysExec>,
+  txn: Rc<Mutex<SqlTxn<B>>>,
+  target: Box<PhysExec<B>>,
+  source: Box<PhysExec<B>>,
   on: Predicate,
   when_li: Vec<MergeWhen>,
   cfg: Box<MergeCfg>,
@@ -101,17 +101,17 @@ pub struct MergeExec {
   branch_using_update: Option<Predicate>,
   branch_using_delete: Option<Predicate>,
   probe_li: Vec<UniqueProbe>,
-  correlated: Option<Box<DmlCorrelatedSubquery>>,
+  correlated: Option<Box<DmlCorrelatedSubquery<B>>>,
   done: bool,
 }
 
-impl MergeExec {
+impl<B: KvClient> MergeExec<B> {
   /// Creates the merge operator.
   pub fn new(
     store: TableStore,
-    txn: Rc<Mutex<SqlTxn>>,
-    target: Box<PhysExec>,
-    source: Box<PhysExec>,
+    txn: Rc<Mutex<SqlTxn<B>>>,
+    target: Box<PhysExec<B>>,
+    source: Box<PhysExec<B>>,
     on: Predicate,
     cfg: MergeCfg,
   ) -> Self {
@@ -165,24 +165,24 @@ impl MergeExec {
 
   /// Attaches the correlated subqueries re-evaluated against every locked row.
   #[must_use]
-  pub fn with_correlated(mut self, corr: DmlCorrelatedSubquery) -> Self {
+  pub fn with_correlated(mut self, corr: DmlCorrelatedSubquery<B>) -> Self {
     self.correlated = Some(Box::new(corr));
     self
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     let store = Rc::clone(&self.store);
-    let mut host = DmlHost::new(store.as_ref());
+    let mut host = DmlHost::<B>::with_backend(store.as_ref());
     self.next_chunk_with_host(ctx, &mut host).await
   }
 
   /// Pulls the next batch through an explicit host implementation.
-  pub async fn next_chunk_with_host<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi>(
+  pub async fn next_chunk_with_host<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
     host: &mut H,
   ) -> Result<Option<DataChunk>> {
     if self.done {
@@ -367,7 +367,7 @@ impl MergeExec {
     &mut self,
     matched: MergeMatch,
     row: &[OwnedDatum],
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<PickedAction>> {
     if let Some(corr) = &mut self.correlated {
       corr.refresh(ctx, row).await?;
@@ -393,7 +393,7 @@ impl MergeExec {
   }
 }
 
-impl ExecutorMeta for MergeExec {
+impl<B: KvClient> ExecutorMeta for MergeExec<B> {
   fn name(&self) -> &'static str {
     "Merge"
   }

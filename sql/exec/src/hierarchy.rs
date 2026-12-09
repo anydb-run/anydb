@@ -18,6 +18,7 @@ use core::{cmp::Ordering, iter::repeat_n, mem::take};
 
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
+use anydb_kv::{KvBackend, KvClient};
 use anydb_plan::{HierarchyPath, PlanIr};
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{NullOrder, SortDir};
@@ -103,8 +104,8 @@ pub struct HierarchyCfg {
 }
 
 /// Hierarchical traversal operator.
-pub struct HierarchyExec {
-  input: Box<PhysExec>,
+pub struct HierarchyExec<B: KvClient = KvBackend> {
+  input: Box<PhysExec<B>>,
   cfg: Box<HierarchyCfg>,
   row_li: Vec<DataRow>,
   /// Equality pairs usable as an adjacency index.
@@ -125,9 +126,9 @@ pub struct HierarchyExec {
   finished: bool,
 }
 
-impl HierarchyExec {
+impl<B: KvClient> HierarchyExec<B> {
   /// Creates the traversal operator.
-  pub fn new(input: Box<PhysExec>, cfg: HierarchyCfg) -> Self {
+  pub fn new(input: Box<PhysExec<B>>, cfg: HierarchyCfg) -> Self {
     let path_cnt = cfg.path_li.len();
     Self {
       input,
@@ -148,7 +149,7 @@ impl HierarchyExec {
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     if !self.started {
       self.start(ctx).await?;
@@ -179,7 +180,7 @@ impl HierarchyExec {
 
   async fn start<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     self.started = true;
     self.row_li = collect_all_async(&mut self.input, ctx).await?;
@@ -256,7 +257,7 @@ impl HierarchyExec {
     node: usize,
     parent: Option<usize>,
     level: u32,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     ctx.checkpoint().await?;
     self.active.insert(node);
@@ -331,7 +332,7 @@ impl HierarchyExec {
     &mut self,
     node: usize,
     level: u32,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<(Vec<usize>, bool)> {
     let row = self
       .row_li
@@ -506,7 +507,7 @@ impl HierarchyExec {
   fn sort_sibling_li<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     index_li: &mut [usize],
-    ctx: &ExecContext<D, P>,
+    ctx: &ExecContext<D, P, B>,
   ) -> Result<()> {
     let mut keyed = Vec::with_capacity(index_li.len());
     for index in index_li.iter().copied() {
@@ -726,7 +727,7 @@ fn ir_max_col(plan: &anydb_plan::PlanRef<'_>, id: ExprId, depth: usize) -> Optio
   }
 }
 
-impl ExecutorMeta for HierarchyExec {
+impl<B: KvClient> ExecutorMeta for HierarchyExec<B> {
   fn name(&self) -> &'static str {
     "Hierarchy"
   }

@@ -283,6 +283,34 @@ impl MockCluster {
     out
   }
 
+  /// Live lock that a `RcCheckTs` read at `ts` must resolve, if any.
+  ///
+  /// A lock owned by the reading transaction is its own uncommitted state, and
+  /// a decided async commit whose commit timestamp is already readable at `ts`
+  /// is no longer a lock; every other holder blocks the read.
+  pub fn live_lock(&self, key: &[u8], ts: u64) -> Option<LockedKey> {
+    let state = self.state.borrow();
+    state.lock.get(key)?.iter().find_map(|lock| {
+      if lock.start_ts == ts {
+        return None;
+      }
+      match lock.async_commit_ts() {
+        Some(commit_ts) if commit_ts <= ts => None,
+        _ => Some(lock.view(key)),
+      }
+    })
+  }
+
+  /// Whether `key` has a version committed after `ts`.
+  pub fn has_commit_after(&self, key: &[u8], ts: u64) -> bool {
+    self
+      .state
+      .borrow()
+      .data
+      .get(key)
+      .is_some_and(|version_li| version_li.has_after(ts))
+  }
+
   /// Whether an optimistic transaction at `start_ts` would conflict.
   pub fn has_conflict(&self, key: &[u8], start_ts: u64) -> bool {
     self.has_conflict_at(key, start_ts, start_ts)

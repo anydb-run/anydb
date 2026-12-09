@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use anydb_base::{LockStrength, TimeoutBudget};
-use anydb_kv::{KvBackend, KvError, TiKvTxn};
+use anydb_kv::{KvClient, KvError, TiKvTxn};
 
 use crate::error::Error;
 
@@ -26,20 +26,16 @@ pub(super) fn lock_error(err: KvError) -> Error {
 }
 
 /// Restores the base transaction budget even if an awaited lock wait is cancelled.
-pub(super) struct LockBudgetGuard<'a> {
+pub(super) struct LockBudgetGuard<'a, B: KvClient> {
   /// Transaction whose budget the guard swapped.
-  pub(super) txn: &'a mut TiKvTxn<KvBackend>,
+  pub(super) txn: &'a mut TiKvTxn<B>,
   saved: TimeoutBudget,
   armed: bool,
 }
 
-impl<'a> LockBudgetGuard<'a> {
+impl<'a, B: KvClient> LockBudgetGuard<'a, B> {
   /// Arms the per-statement lock deadline when the transaction has none.
-  pub(super) fn arm(
-    txn: &'a mut TiKvTxn<KvBackend>,
-    saved: TimeoutBudget,
-    lock_wait_ms: u64,
-  ) -> Self {
+  pub(super) fn arm(txn: &'a mut TiKvTxn<B>, saved: TimeoutBudget, lock_wait_ms: u64) -> Self {
     let armed = if saved.lock_deadline.is_none() && lock_wait_ms != 0 {
       let wait_deadline = Instant::now().checked_add(Duration::from_millis(lock_wait_ms));
       txn.set_budget(saved.with_lock_deadline(wait_deadline));
@@ -51,7 +47,7 @@ impl<'a> LockBudgetGuard<'a> {
   }
 }
 
-impl Drop for LockBudgetGuard<'_> {
+impl<B: KvClient> Drop for LockBudgetGuard<'_, B> {
   fn drop(&mut self) {
     if self.armed {
       self.txn.set_budget(self.saved);
@@ -66,15 +62,15 @@ impl Drop for LockBudgetGuard<'_> {
 /// primary on an unowned key would make a later `ROLLBACK TO SAVEPOINT` believe
 /// it still holds an outer lock, so the guard refreshes the primary on unwind
 /// unless the request completed and recorded its key as locked.
-pub(super) struct PrimaryGuard<'a> {
+pub(super) struct PrimaryGuard<'a, B: KvClient> {
   /// Transaction whose primary the guard may clear.
-  pub(super) txn: &'a mut TiKvTxn<KvBackend>,
+  pub(super) txn: &'a mut TiKvTxn<B>,
   armed: bool,
 }
 
-impl<'a> PrimaryGuard<'a> {
+impl<'a, B: KvClient> PrimaryGuard<'a, B> {
   /// Ensures `first` is the primary and arms cleanup when none existed before.
-  pub(super) fn arm(txn: &'a mut TiKvTxn<KvBackend>, first: &[u8]) -> Self {
+  pub(super) fn arm(txn: &'a mut TiKvTxn<B>, first: &[u8]) -> Self {
     let armed = txn.state().primary.is_none();
     txn.ensure_primary(first);
     Self { txn, armed }
@@ -86,7 +82,7 @@ impl<'a> PrimaryGuard<'a> {
   }
 }
 
-impl Drop for PrimaryGuard<'_> {
+impl<B: KvClient> Drop for PrimaryGuard<'_, B> {
   fn drop(&mut self) {
     if self.armed {
       // A completed request recorded its key as locked, so this only drops a

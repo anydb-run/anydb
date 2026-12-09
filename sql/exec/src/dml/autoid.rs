@@ -5,16 +5,16 @@ use core::{cell::Cell, ops::RangeInclusive};
 /// Every allocation is backed by the durable `SYS_AUTOID` watermark, so a
 /// retried statement, a restarted node and a mock test all observe the same
 /// uniqueness guarantees.
-pub struct AutoIdCache(pub BoundedAutoIdCache<TiKvAutoIdStore<KvBackend>>);
+pub struct AutoIdCache<B: KvClient = KvBackend>(pub BoundedAutoIdCache<TiKvAutoIdStore<B>>);
 
-impl AutoIdCache {
+impl<B: KvClient> AutoIdCache<B> {
   /// Wraps one durable allocator.
-  pub const fn new(cache: BoundedAutoIdCache<TiKvAutoIdStore<KvBackend>>) -> Self {
+  pub const fn new(cache: BoundedAutoIdCache<TiKvAutoIdStore<B>>) -> Self {
     Self(cache)
   }
 
   /// Borrows the durable allocator.
-  pub const fn inner(&self) -> &BoundedAutoIdCache<TiKvAutoIdStore<KvBackend>> {
+  pub const fn inner(&self) -> &BoundedAutoIdCache<TiKvAutoIdStore<B>> {
     &self.0
   }
 
@@ -110,9 +110,9 @@ impl AutoIdCache {
 }
 
 /// Deferred identity column and its sequence.
-pub struct DeferredAutoId {
+pub struct DeferredAutoId<B: KvClient = KvBackend> {
   /// Cache serving the sequence.
-  pub cache: Rc<AutoIdCache>,
+  pub cache: Rc<AutoIdCache<B>>,
   /// Sequence identity.
   pub key: AutoIdKey,
   /// Signed width of the sequence.
@@ -129,7 +129,7 @@ pub struct DeferredAutoId {
   fetch_cnt: Cell<u64>,
 }
 
-impl DeferredAutoId {
+impl<B: KvClient> DeferredAutoId<B> {
   /// Number of identifiers allocated through this deferred slot.
   pub fn fetch_cnt(&self) -> u64 {
     self.fetch_cnt.get()
@@ -291,11 +291,11 @@ pub(crate) struct PrefetchedKeyLi<'a> {
   pub probe_raw_li: &'a [Option<Vec<u8>>],
 }
 
-pub(crate) async fn unique_conflict<D: SqlDialect, P: SysViewHostSpi>(
+pub(crate) async fn unique_conflict<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   store: &TableStore,
-  txn: &mut SqlTxn,
+  txn: &mut SqlTxn<B>,
   probe: ConflictProbe<'_>,
-  ctx: &mut ExecContext<D, P>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<Option<(Handle, DataRow)>> {
   unique_conflict_detail(store, txn, probe, ctx)
     .await
@@ -373,11 +373,11 @@ fn demoted_entry(probe: &UniqueProbe, entry: &IndexEntry) -> bool {
 /// `for_update_ts`. A plain snapshot read would miss a row committed after
 /// `read_ts` under `READ COMMITTED`, letting a concurrent unique insert slip
 /// through the probe.
-async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
+async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   store: &TableStore,
-  txn: &mut SqlTxn,
+  txn: &mut SqlTxn<B>,
   probe: ConflictProbe<'_>,
-  ctx: &mut ExecContext<D, P>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<Option<(Handle, FreshRow, Vec<ColId>)>> {
   let ConflictProbe {
     probe_li,
@@ -441,11 +441,11 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
 
 /// Reads one probe key, taking a pessimistic lock unless the transaction is
 /// fully optimistic, lock-free or the caller already locked every probe key.
-async fn probe_key_get<D: SqlDialect, P: SysViewHostSpi>(
-  txn: &mut SqlTxn,
+async fn probe_key_get<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  txn: &mut SqlTxn<B>,
   key: &[u8],
   locked: bool,
-  ctx: &mut ExecContext<D, P>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<Option<Vec<u8>>> {
   let value = if locked || txn.can_pipeline() {
     ctx.race(txn.get(key)).await?
@@ -484,12 +484,12 @@ pub(crate) fn fresh_from_raw(
 /// other transaction uses `get_for_update`, whose `for_update_ts` reveals a
 /// concurrent commit that a statement-snapshot read would hide. That is the
 /// value `Read Committed` re-evaluates `WHERE`, `SET` and `WITH CHECK` against.
-pub(crate) async fn fresh_row<D: SqlDialect, P: SysViewHostSpi>(
+pub(crate) async fn fresh_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   store: &TableStore,
-  txn: &mut SqlTxn,
+  txn: &mut SqlTxn<B>,
   handle: &Handle,
   projection: &[ColId],
-  ctx: &mut ExecContext<D, P>,
+  ctx: &mut ExecContext<D, P, B>,
 ) -> Result<Option<FreshRow>> {
   let key = store.row_key(handle);
   let raw = if txn.can_pipeline() {

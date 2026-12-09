@@ -29,17 +29,17 @@ impl UpdateCfg {
 }
 
 /// `UPDATE` executor.
-pub struct UpdateExec {
+pub struct UpdateExec<B: KvClient = KvBackend> {
   out_ty: Vec<SqlType>,
   store: Rc<TableStore>,
-  txn: Rc<Mutex<SqlTxn>>,
-  input: Box<PhysExec>,
+  txn: Rc<Mutex<SqlTxn<B>>>,
+  input: Box<PhysExec<B>>,
   cfg: Box<UpdateCfg>,
   set_li: Vec<(usize, ScalarExpr)>,
   returning: Option<Box<ReturningSpec>>,
   check: Option<Box<Predicate>>,
   probe_li: Vec<UniqueProbe>,
-  correlated: Option<Box<DmlCorrelatedSubquery>>,
+  correlated: Option<Box<DmlCorrelatedSubquery<B>>>,
   touched: HashSet<Vec<u8>>,
   /// `ROWNUM` cap on the scanned rows, applied before any row is written.
   row_limit: Option<u64>,
@@ -48,15 +48,15 @@ pub struct UpdateExec {
   done: bool,
 }
 
-impl UpdateExec {
+impl<B: KvClient> UpdateExec<B> {
   /// Creates the update operator.
   ///
   /// Unique index expressions are compiled once here, so a per-row
   /// replacement never parses the catalog bytes again.
   pub fn new(
     store: TableStore,
-    txn: Rc<Mutex<SqlTxn>>,
-    input: Box<PhysExec>,
+    txn: Rc<Mutex<SqlTxn<B>>>,
+    input: Box<PhysExec<B>>,
     cfg: UpdateCfg,
   ) -> Result<Self> {
     let probe_li = compile_probe_li(&store, &store.full_projection())?;
@@ -110,24 +110,24 @@ impl UpdateExec {
 
   /// Attaches the correlated subqueries re-evaluated against every locked row.
   #[must_use]
-  pub fn with_correlated(mut self, corr: DmlCorrelatedSubquery) -> Self {
+  pub fn with_correlated(mut self, corr: DmlCorrelatedSubquery<B>) -> Self {
     self.correlated = Some(Box::new(corr));
     self
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     let store = Rc::clone(&self.store);
-    let mut host = DmlHost::new(store.as_ref());
+    let mut host = DmlHost::<B>::with_backend(store.as_ref());
     self.next_chunk_with_host(ctx, &mut host).await
   }
 
   /// Pulls the next batch through an explicit host implementation.
-  pub async fn next_chunk_with_host<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi>(
+  pub async fn next_chunk_with_host<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(
     &mut self,
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
     host: &mut H,
   ) -> Result<Option<DataChunk>> {
     if self.done {
@@ -522,7 +522,7 @@ impl UpdateExec {
   }
 }
 
-impl ExecutorMeta for UpdateExec {
+impl<B: KvClient> ExecutorMeta for UpdateExec<B> {
   fn name(&self) -> &'static str {
     "Update"
   }

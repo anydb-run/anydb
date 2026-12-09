@@ -3,15 +3,16 @@
 use anydb_base::{ColId, LockStrength, LockWait, OwnedDatum};
 use anydb_catalog::IndexMeta;
 use anydb_index::Handle;
+use anydb_kv::KvClient;
 
 use super::{ScanBound, TableStore, range_pair};
 use crate::{error::Result, txn::SqlTxn};
 
 impl TableStore {
   /// Reads one row, filling absent columns from their catalog default.
-  pub async fn get(
+  pub async fn get<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     handle: &Handle,
     projection: &[ColId],
   ) -> Result<Option<Vec<(ColId, OwnedDatum)>>> {
@@ -23,9 +24,9 @@ impl TableStore {
   }
 
   /// Reads one row directly into dense projection-order values.
-  pub async fn get_projected_row(
+  pub async fn get_projected_row<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     handle: &Handle,
     projection: &[ColId],
   ) -> Result<Option<Vec<OwnedDatum>>> {
@@ -42,9 +43,9 @@ impl TableStore {
   /// remaining keys are fetched in one batched snapshot round. A missing row
   /// yields `None`; an existing row always returns one value per projected
   /// column, including catalog defaults for columns the payload omits.
-  pub async fn batch_get(
+  pub async fn batch_get<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     handle_li: &[Handle],
     projection: &[ColId],
   ) -> Result<Vec<Option<Vec<(ColId, OwnedDatum)>>>> {
@@ -81,9 +82,9 @@ impl TableStore {
   /// for columns the payload omits. The single-handle shape probes
   /// [`SqlTxn::get_for_update`] directly. A missing row yields `None`; a row
   /// locked by another transaction is waited for.
-  pub async fn batch_get_for_update(
+  pub async fn batch_get_for_update<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     handle_li: &[Handle],
     projection: &[ColId],
   ) -> Result<Vec<Option<Vec<(ColId, OwnedDatum)>>>> {
@@ -117,9 +118,9 @@ impl TableStore {
   }
 
   /// Reads several rows by handle directly into dense projection-order values.
-  pub async fn batch_get_projected_row_li(
+  pub async fn batch_get_projected_row_li<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     handle_li: &[Handle],
     projection: &[ColId],
   ) -> Result<Vec<Option<Vec<OwnedDatum>>>> {
@@ -148,9 +149,9 @@ impl TableStore {
   }
 
   /// Scans raw key-value pairs inside a handle range, tracking SSI epochs when required.
-  pub async fn scan_raw_dir(
+  pub async fn scan_raw_dir<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     range: ScanBound<'_>,
     limit: u32,
     reverse: bool,
@@ -172,9 +173,9 @@ impl TableStore {
   }
 
   /// Scans a handle range inside the table scope, decoding dense projection-order rows.
-  pub async fn scan_projected_row_li(
+  pub async fn scan_projected_row_li<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     range: ScanBound<'_>,
     limit: u32,
     projection: &[ColId],
@@ -185,9 +186,9 @@ impl TableStore {
   }
 
   /// Scans a handle range in reverse order, decoding dense projection-order rows.
-  pub async fn scan_projected_row_li_reverse(
+  pub async fn scan_projected_row_li_reverse<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     range: ScanBound<'_>,
     limit: u32,
     projection: &[ColId],
@@ -197,9 +198,9 @@ impl TableStore {
       .await
   }
 
-  async fn scan_projected_row_li_dir(
+  async fn scan_projected_row_li_dir<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     range: ScanBound<'_>,
     limit: u32,
     projection: &[ColId],
@@ -217,9 +218,9 @@ impl TableStore {
   ///
   /// Under `SERIALIZABLE` the call also registers the table predicate epoch,
   /// which commit revalidates before accepting the transaction.
-  pub async fn scan(
+  pub async fn scan<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     begin: Option<&[u8]>,
     end: Option<&[u8]>,
     limit: u32,
@@ -231,9 +232,9 @@ impl TableStore {
   }
 
   /// Scans rows inside `[begin, end)` in descending primary-key order.
-  pub async fn scan_reverse(
+  pub async fn scan_reverse<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     begin: Option<&[u8]>,
     end: Option<&[u8]>,
     limit: u32,
@@ -244,9 +245,9 @@ impl TableStore {
       .await
   }
 
-  async fn scan_dir(
+  async fn scan_dir<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     range: ScanBound<'_>,
     limit: u32,
     projection: &[ColId],
@@ -261,9 +262,9 @@ impl TableStore {
   }
 
   /// Inclusive start and exclusive end key bounds for sparse scans.
-  pub async fn scan_sparse(
+  pub async fn scan_sparse<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     range: ScanBound<'_>,
     limit: u32,
     projection: &[ColId],
@@ -275,9 +276,9 @@ impl TableStore {
   }
 
   /// Scans sparse columns in descending primary-key order.
-  pub async fn scan_sparse_reverse(
+  pub async fn scan_sparse_reverse<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     range: ScanBound<'_>,
     limit: u32,
     projection: &[ColId],
@@ -288,9 +289,9 @@ impl TableStore {
       .await
   }
 
-  async fn scan_sparse_dir(
+  async fn scan_sparse_dir<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     range: ScanBound<'_>,
     limit: u32,
     col_span: (&[ColId], &[usize]),
@@ -310,9 +311,9 @@ impl TableStore {
   /// `range` narrows the index key space, and `reverse` scans in descending key
   /// order. Both bounds are clamped to the index prefix so a caller can never
   /// escape into another index or table.
-  pub async fn scan_index(
+  pub async fn scan_index<B: KvClient>(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     index: &IndexMeta,
     range: ScanBound<'_>,
     limit: u32,

@@ -49,17 +49,17 @@ pub struct CopyCfg {
 /// The payload is not owned by the operator: `run` borrows the caller's buffer
 /// and streams it one row at a time, so a large `COPY` never keeps a second
 /// copy of the input alive for the duration of the statement.
-pub struct CopyFromExec {
+pub struct CopyFromExec<B: KvClient = KvBackend> {
   store: TableStore,
-  txn: Rc<Mutex<SqlTxn>>,
+  txn: Rc<Mutex<SqlTxn<B>>>,
   cfg: CopyCfg,
   format: CopyFormat,
   check: Option<Predicate>,
 }
 
-impl CopyFromExec {
+impl<B: KvClient> CopyFromExec<B> {
   /// Creates a `COPY FROM` executor.
-  pub fn new(store: TableStore, txn: Rc<Mutex<SqlTxn>>, cfg: CopyCfg, format: CopyFormat) -> Self {
+  pub fn new(store: TableStore, txn: Rc<Mutex<SqlTxn<B>>>, cfg: CopyCfg, format: CopyFormat) -> Self {
     Self {
       store,
       txn,
@@ -84,7 +84,7 @@ impl CopyFromExec {
   pub async fn run<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     data: &[u8],
-    ctx: &mut ExecContext<D, P>,
+    ctx: &mut ExecContext<D, P, B>,
   ) -> Result<CopyReport> {
     let pipelined = {
       let txn = ctx.race(self.txn.lock()).await?;

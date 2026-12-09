@@ -1,6 +1,9 @@
-impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, L> {
+impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
+where
+  L: LeafBuilder<B> + 'static,
+{
   /// Compiles the hierarchy side table carried by `id`.
-  fn build_hierarchy_exec(&mut self, hierarchy: &HierarchyPlan) -> Result<PhysExec> {
+  fn build_hierarchy_exec(&mut self, hierarchy: &HierarchyPlan) -> Result<PhysExec<B>> {
     let child = self.build(hierarchy.input)?;
     let base_ty = child.schema().to_vec();
     let mut out_ty = base_ty.clone();
@@ -23,7 +26,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         null_order: key.null_order,
       });
     }
-    Ok(PhysExec::Hierarchy(Box::new(HierarchyExec::new(
+    Ok(PhysExec::<B>::Hierarchy(Box::new(HierarchyExec::new(
       Box::new(child),
       HierarchyCfg {
         out_ty,
@@ -40,9 +43,9 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   }
 
   /// Compiles the sequence side table carried by `id`.
-  fn build_sequence_exec(&mut self, sequence: &SequencePlan) -> Result<PhysExec> {
+  fn build_sequence_exec(&mut self, sequence: &SequencePlan) -> Result<PhysExec<B>> {
     let child = self.build(sequence.input)?;
-    let out_ty = SequenceExec::output_ty(child.schema(), sequence.call_li.len());
+    let out_ty = SequenceExec::<B>::output_ty(child.schema(), sequence.call_li.len());
     let mut exec = SequenceExec::new(Box::new(child), out_ty, sequence.call_li.clone())?;
     // Every occurrence carries the catalog policy the binder resolved; a plan
     // without metadata keeps the default sequence policy.
@@ -67,6 +70,6 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       Some(state) => exec.with_state(Rc::clone(state)),
       None => exec,
     };
-    Ok(PhysExec::Sequence(Box::new(exec)))
+    Ok(PhysExec::<B>::Sequence(Box::new(exec)))
   }
 }
