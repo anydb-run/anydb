@@ -10,11 +10,14 @@ use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc};
 
 use anydb::GrpcCompression;
 use anydb_base::KeyspaceId;
+use anydb_kv::KvBackend;
 use anydb_net::{CoreServer, NetListener, Shutdown, TlsAcceptorSlot, TlsMode};
+use anydb_tenant::TiKvTenantStore;
 #[cfg(feature = "mock")]
 use anydb_valkey_server::SharedMockValkey;
 use anydb_valkey_server::{
-  ActiveSessionTable, TiKvClient, ValkeyAuth, ValkeyServer, ValkeyTikvCfg, connect_tikv, core_cfg,
+  ActiveSessionTable, TiKvClient, ValkeyAuth, ValkeyServer, ValkeyTenantStore, ValkeyTikvCfg,
+  connect_tikv, core_cfg,
 };
 use hio::{JoinHandle, net::current_net_core, spawn_local};
 
@@ -51,7 +54,7 @@ type ValkeyRuntimeState = (Rc<ValkeyAuth>, Rc<ActiveSessionTable>);
 type ValkeyTikvHandle = (TiKvClient, KeyspaceId, String);
 
 /// Core-local (thread-local) shared auth plane and active-session registry for sibling listeners.
-fn shared_valkey_runtime(_cfg: &DaemonCfg) -> Result<ValkeyRuntimeState> {
+async fn shared_valkey_runtime(cfg: &DaemonCfg) -> Result<ValkeyRuntimeState> {
   thread_local! {
     static VK_RUNTIME: RefCell<Option<ValkeyRuntimeState>> = const { RefCell::new(None) };
   }
@@ -59,13 +62,38 @@ fn shared_valkey_runtime(_cfg: &DaemonCfg) -> Result<ValkeyRuntimeState> {
     return Ok(existing);
   }
   let passwd = var("ANYDB_VALKEY_PASSWORD").ok();
-  let auth = ValkeyAuth::local_default(AUTH_TENANT_CAP, DEFAULT_VK_TENANT, passwd.as_deref())
-    .map_err(|err| Error::Server(err.to_string()))?;
+  let store = valkey_tenant_store(cfg).await?;
+  let auth =
+    ValkeyAuth::with_tikv_default(AUTH_TENANT_CAP, store, DEFAULT_VK_TENANT, passwd.as_deref())
+      .map_err(|err| Error::Server(err.to_string()))?;
   let pair = (Rc::new(auth), Rc::new(ActiveSessionTable::new()));
   VK_RUNTIME.with(|slot| {
     *slot.borrow_mut() = Some(pair.clone());
   });
   Ok(pair)
+}
+
+/// Builds the tenant control-plane store over the configured backend.
+async fn valkey_tenant_store(cfg: &DaemonCfg) -> Result<ValkeyTenantStore> {
+  if let Some(tikv_cfg) = tikv_cfg_of(cfg) {
+    let (client, _keyspace_id, _prefix) = shared_tikv_valkey(&tikv_cfg).await?;
+    return Ok(TiKvTenantStore::new(KvBackend::TiKv(client)));
+  }
+  #[cfg(feature = "mock")]
+  {
+    let prefix = if cfg.engine.keyspace.is_empty() {
+      DEFAULT_VK_TENANT
+    } else {
+      cfg.engine.keyspace.as_str()
+    };
+    Ok(shared_mock_valkey().tenant_store(prefix))
+  }
+  #[cfg(not(feature = "mock"))]
+  {
+    Err(Error::Invalid(String::from(
+      "pd_endpoint_li must not be empty",
+    )))
+  }
 }
 
 /// Core-local (thread-local) shared TiKV client and resolved Valkey keyspace.
@@ -105,7 +133,7 @@ fn tikv_cfg_of(cfg: &DaemonCfg) -> Option<ValkeyTikvCfg> {
 }
 
 /// Binds the plaintext and TLS listeners of the Valkey engine.
-pub(crate) fn spawn_listener_li(
+pub(crate) async fn spawn_listener_li(
   cfg: &DaemonCfg,
   engine_cfg: &EngineCfg,
   tls_slot: &mut Option<TlsAcceptorSlot>,
@@ -119,9 +147,9 @@ pub(crate) fn spawn_listener_li(
     && cfg.engine.tls_key.is_some()
   {
     let slot = tls_acceptor(cfg, tls_slot)?;
-    build_server(cfg, node_id)?.with_tls(slot)
+    build_server(cfg, node_id).await?.with_tls(slot)
   } else {
-    build_server(cfg, node_id)?
+    build_server(cfg, node_id).await?
   };
   handle_li.push(spawn_listener(
     engine_cfg.plain_listen,
@@ -133,7 +161,7 @@ pub(crate) fn spawn_listener_li(
     let slot = tls_acceptor(cfg, tls_slot)?;
     handle_li.push(spawn_listener(
       addr,
-      build_server(cfg, node_id)?.with_tls(slot),
+      build_server(cfg, node_id).await?.with_tls(slot),
       tikv_cfg,
       stop,
     )?);
@@ -142,8 +170,8 @@ pub(crate) fn spawn_listener_li(
 }
 
 /// Builds one Valkey server with its core-local auth plane and mock backend when enabled.
-fn build_server(cfg: &DaemonCfg, node_id: u64) -> Result<ValkeyServer> {
-  let (auth, active) = shared_valkey_runtime(cfg)?;
+async fn build_server(cfg: &DaemonCfg, node_id: u64) -> Result<ValkeyServer> {
+  let (auth, active) = shared_valkey_runtime(cfg).await?;
   let server = ValkeyServer::from_shared(auth)
     .with_shared_active_table(active)
     .with_node_id(node_id);

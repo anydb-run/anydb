@@ -66,12 +66,24 @@ fn table_meta(pk_col_li: Vec<ColId>, scope_id: Option<anydb_base::ScopeId>) -> T
 
 async fn begin(cluster: &MockCluster) -> Result<SqlTxn, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(SqlTxn::begin_mock(cluster.clone(), codec, SqlTxnCfg::new()).await?)
+  Ok(
+    SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+      SqlTxnCfg::new(),
+    )
+    .await?,
+  )
 }
 
 async fn begin_cfg(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(SqlTxn::begin_mock(cluster.clone(), codec, cfg).await?)
+  Ok(
+    SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+      cfg,
+    )
+    .await?,
+  )
 }
 
 /// Table meta with one extra non-indexed column.

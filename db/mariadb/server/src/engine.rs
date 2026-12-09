@@ -24,8 +24,6 @@ use anydb_catalog::{
   TableKey, TableMeta, TenantPolicy,
 };
 use anydb_exec::AutoIdCache;
-#[cfg(feature = "mock")]
-use anydb_kv::KeyspaceCodec;
 use anydb_kv::KvBackend;
 #[cfg(feature = "mock")]
 use anydb_kv::{MockCluster, MockTiKvClient};
@@ -33,9 +31,7 @@ use anydb_plan::{CatalogView, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta}
 use anydb_sql_ir::{
   ConstraintKind as IrConstraintKind, IrExpr, ObjectName, TableConstraint, TableDef, TypeMod,
 };
-use anydb_store::SqlTxn;
-#[cfg(feature = "mock")]
-use anydb_store::SqlTxnCfg;
+use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_tenant::{EnabledEngineSet, TenantMeta, TiKvTenantStore};
 use hipstr::LocalHipStr;
 
@@ -248,11 +244,7 @@ pub struct CreateTableReq<'a> {
 
 /// One listener's shared storage handles.
 pub struct MariaDbEngine {
-  #[cfg(feature = "mock")]
-  cluster: MockCluster,
   acl: RefCell<AclStore>,
-  #[cfg(feature = "mock")]
-  codec: KeyspaceCodec,
   catalog: Catalog<KvBackend>,
   auto_id: Rc<AutoIdCache>,
   dir: RefCell<Directory>,
@@ -279,9 +271,7 @@ impl MariaDbEngine {
       BoundedAutoIdCache::new(auto_store, AutoIdCfg::default()).ok()?,
     ));
     Some(Self {
-      cluster,
       acl: RefCell::new(AclStore::new()),
-      codec,
       catalog,
       auto_id,
       dir: RefCell::new(Directory::default()),
@@ -309,24 +299,21 @@ impl MariaDbEngine {
     self.dir.borrow().clone()
   }
 
+  /// Shared storage backend of this listener.
+  #[inline]
+  pub fn backend(&self) -> &KvBackend {
+    self.catalog.backend()
+  }
+
   /// Starts one storage transaction for a statement.
   ///
   /// # Errors
   ///
-  /// Returns the storage failure of the mock backend.
-  #[cfg(feature = "mock")]
+  /// Returns the storage failure of the backend.
   pub async fn begin(&self) -> Result<SqlTxn, Error> {
-    SqlTxn::begin_mock(self.cluster.clone(), self.codec.clone(), SqlTxnCfg::new())
+    SqlTxn::begin(self.catalog.backend().clone(), SqlTxnCfg::new())
       .await
       .map_err(|_| Error::Protocol("storage transaction failed"))
-  }
-
-  /// Rejects a statement when no storage backend is compiled in.
-  #[cfg(not(feature = "mock"))]
-  pub async fn begin(&self) -> Result<SqlTxn, Error> {
-    Err(Error::Unsupported(
-      "storage engine requires the mock feature",
-    ))
   }
 
   /// Shared auto-increment cache of this listener.

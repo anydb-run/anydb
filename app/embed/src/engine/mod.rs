@@ -409,15 +409,12 @@ pub struct EngineCtx {
   pub dir: Rc<RefCell<TenantCatalog>>,
   /// Per-core PostgreSQL table ACL, default-privilege, and default-role table.
   pub acl: RefCell<PgAclState>,
-  /// Cluster handle used to open more clients on this thread.
+  /// Active storage backend of this core.
   ///
-  /// A real-cluster engine keeps an unused empty mock handle so the embedded
-  /// replication backend and mock helpers stay callable; storage itself goes
-  /// through [`Self::real_client`].
-  #[cfg(feature = "mock")]
-  pub cluster: MockCluster,
-  /// Real TiKV client when the engine targets a cluster.
-  pub real_client: Option<TiKvClient>,
+  /// The single handle is either a real TiKV client or the deterministic mock
+  /// simulator selected at construction; every engine path reads it directly
+  /// instead of branching on a compile-time feature.
+  pub backend: KvBackend,
   /// Shared per-core transport behind every real TiKV client.
   pub real_transport: Option<TiKvTransport>,
   /// Shared per-core coprocessor client (populated when targeting real TiKV).

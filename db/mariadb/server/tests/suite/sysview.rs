@@ -2,7 +2,6 @@
 
 use anydb_base::RoleScope;
 use anydb_mariadb_proto::{AuthPlugin, ErrPacket};
-use anydb_mariadb_server::MariaDbAuth;
 use anydb_mariadb_sysview::RELATION_LI;
 
 use crate::support::{
@@ -451,7 +450,7 @@ async fn grants_require_admin_and_stay_inside_one_tenant() {
   server.stop.trigger();
 
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
-  let auth = MariaDbAuth::local(8).expect("auth");
+  let auth = harness::auth_plane();
   auth.install_snapshot(snapshot_for(
     &identity,
     1,

@@ -23,7 +23,7 @@ mod session;
 mod sysview;
 mod wire;
 
-pub use auth::{MariaDbAuth, MariaDbLogin};
+pub use auth::{MariaDbAuth, MariaDbLogin, MariaDbTenantStore};
 pub use error::{Error, Result};
 pub use host::host_match;
 pub use idle::MariaDbIdle;

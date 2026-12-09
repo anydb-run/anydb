@@ -9,7 +9,10 @@ use std::{
 use anydb_base::{ColId, IndexId, LockStrength, LockWait, OwnedDatum, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, TableMeta};
 use anydb_index::Handle;
-use anydb_kv::{CdcPollReq, CdcSource, KvError, MockCluster, ReadMode, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv::{
+  CdcPollReq, CdcSource, KvBackend, KvError, MockCluster, MockTiKvClient, ReadMode, TiKvTxn,
+  TxnCfg, TxnMode,
+};
 use anydb_store::{
   Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnDdlPolicy, TxnStateTag, row_prefix,
 };
@@ -506,7 +509,11 @@ fn lock_and_fetch_and_rc_check_ts_mode() -> TestResult {
     let rc_cfg = SqlTxnCfg::new()
       .with_isolation(IsolationLevel::ReadCommitted)
       .with_rc_check_ts(true);
-    let rc_txn = SqlTxn::begin_mock(cluster, keyspace, rc_cfg).await?;
+    let rc_txn = SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster, keyspace)),
+      rc_cfg,
+    )
+    .await?;
     assert_eq!(rc_txn.isolation(), IsolationLevel::ReadCommitted);
     assert_eq!(ReadMode::RcCheckTs.isolation_level(), 2);
     Ok::<(), Box<dyn error::Error>>(())

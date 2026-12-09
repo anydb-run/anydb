@@ -250,7 +250,7 @@ impl EngineCtx {
     // engine's `RefCell` borrow across the storage round trip.
     let queue = GcQueue::new();
     for task in &committed_li {
-      if let Err(err) = queue.finalise(&self.try_kv_backend()?, task, budget).await {
+      if let Err(err) = queue.finalise(&self.kv_backend(), task, budget).await {
         // The range is already unreachable; leaving the task open lets a later
         // scan repair it from the durable row instead of failing the DDL.
         log::warn!(

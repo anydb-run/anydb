@@ -497,7 +497,7 @@ fn build_scan_dag(
     || !ctx.overlay_empty
     || pushdown.has_join
     || !matches!(pushdown.scan_route, ScanRoute::HotTiKv)
-    || (ctx.engine.real_client.is_none() && ctx.engine.copr_client.is_none())
+    || (ctx.engine.tikv_client().is_none() && ctx.engine.copr_client.is_none())
   {
     return Ok(None);
   }

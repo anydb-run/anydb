@@ -1,11 +1,33 @@
 //! Tenant snapshots and verifier material shared by the Valkey suites.
 
-use anydb_base::{AuthCredential, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso};
+use anydb_base::{
+  AuthCredential, EngineKind, KeyspaceId, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso,
+};
+use anydb_kv::{KeyspaceCodec, KvBackend, MockCluster, MockTiKvClient};
 use anydb_tenant::{
   AclRecord, EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot,
+  TiKvTenantStore,
 };
-use anydb_valkey_server::{ValkeyAuth, sha256};
+use anydb_valkey_server::{ValkeyAuth, ValkeyTenantStore, sha256};
 use hipstr::LocalHipStr;
+
+/// Builds one mock-backed tenant control-plane store.
+#[must_use]
+pub fn tenant_store() -> ValkeyTenantStore {
+  let cluster = MockCluster::new();
+  let raw = cluster.add_keyspace("valkey").id.unwrap_or(1).max(1);
+  let keyspace_id = KeyspaceId::new(raw.min(0x00FF_FFFF)).unwrap_or_default();
+  TiKvTenantStore::new(KvBackend::Mock(MockTiKvClient::new(
+    cluster,
+    KeyspaceCodec::new(keyspace_id, "valkey"),
+  )))
+}
+
+/// Builds one auth plane over a fresh mock tenant store.
+#[must_use]
+pub fn auth_plane(cap: usize) -> ValkeyAuth {
+  ValkeyAuth::with_tikv_store(cap, tenant_store()).expect("auth plane")
+}
 
 /// Routing tenant of the fixture catalog.
 pub const TENANT: &str = "acme";
@@ -109,9 +131,7 @@ pub fn tenant_snapshot(
 /// Builds a local auth plane with two tenants sharing one verifier.
 #[must_use]
 pub fn auth_two_tenant() -> ValkeyAuth {
-  let auth = ValkeyAuth::local(8)
-    .expect("auth plane")
-    .with_default_tenant(TENANT);
+  let auth = auth_plane(8).with_default_tenant(TENANT);
   auth
     .install_snapshot(tenant_snapshot(TENANT, TENANT_ID, ROLE_ID, USER, &[]))
     .expect("valid ACL snapshot");
@@ -152,9 +172,7 @@ pub fn auth(acl_li: &[&str]) -> ValkeyAuth {
 /// Builds a local auth plane whose tenant caps its connection count.
 #[must_use]
 pub fn auth_with_limit(acl_li: &[&str], max_conn: u32) -> ValkeyAuth {
-  let auth = ValkeyAuth::local(8)
-    .expect("auth plane")
-    .with_default_tenant(TENANT);
+  let auth = auth_plane(8).with_default_tenant(TENANT);
   let mut snapshot = snapshot(acl_li);
   snapshot.meta.max_conn = max_conn;
   auth.install_snapshot(snapshot).expect("valid ACL snapshot");

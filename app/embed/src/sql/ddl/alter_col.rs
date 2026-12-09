@@ -54,7 +54,7 @@ async fn count_table_rows(
   meta: &TableMeta,
   budget: TimeoutBudget,
 ) -> PgResult<usize> {
-  let backend = engine.try_kv_backend().map_err(store_diag)?;
+  let backend = engine.kv_backend();
   let store = TableStore::new(meta.clone(), handle_col(meta)).map_err(store_diag)?;
   let row_range = store.row_range();
   let mut begin = match row_range.begin {

@@ -9,12 +9,15 @@
 
 use core::{cell::RefCell, fmt, result::Result as CoreResult};
 
-use anydb_base::{AuthCredential, EngineKind, Error as BaseError, RoleId, TenantId, TimeoutBudget};
+use anydb_base::{
+  AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, NodeId, RoleId, TenantId,
+  TimeoutBudget,
+};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
+use anydb_kv::KvBackend;
 use anydb_mariadb_proto::AuthPlugin;
 use anydb_tenant::{
-  AuthLookup, ConnLeaseStore, LocalLeaseStore, NoopLoader, TenantLoader, TenantPlane,
-  TenantSnapshot,
+  AuthLookup, ConnLeaseStore, TenantLoader, TenantPlane, TenantSnapshot, TiKvTenantStore,
 };
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -45,24 +48,29 @@ pub struct MariaDbLogin {
   pub plugin: AuthPlugin,
 }
 
+/// Tenant loader and quota store bound to the shared KV backend.
+pub type MariaDbTenantStore = TiKvTenantStore<KvBackend>;
+
 /// MariaDB login resolver and connection-slot accounting.
 ///
 /// The plane type parameters let a deployment bind the durable
-/// `SYS_CONN_LEASE` store and the `<prefix>_sys` reload seam; the defaults
-/// serve snapshots installed directly by the owning core.
-pub struct MariaDbAuth<L = NoopLoader, S = LocalLeaseStore> {
+/// `SYS_CONN_LEASE` store and the `<prefix>_sys` reload seam.
+pub struct MariaDbAuth<L = MariaDbTenantStore, S = MariaDbTenantStore> {
   plane: TenantPlane<L, S>,
   host_acl_li: RefCell<Vec<HostAcl>>,
 }
 
-impl MariaDbAuth<NoopLoader, LocalLeaseStore> {
-  /// Creates a plane that only serves snapshots installed by its owner.
+impl MariaDbAuth<MariaDbTenantStore, MariaDbTenantStore> {
+  /// Creates a plane over one shared TiKV-backed tenant store.
   ///
   /// # Errors
   ///
-  /// Returns the tenant cache construction failure.
-  pub fn local(cap: usize) -> Result<Self> {
-    Ok(Self::new(TenantPlane::local(cap)?))
+  /// Returns the tenant cache or worker identity construction failure.
+  pub fn with_tikv_store(cap: usize, store: MariaDbTenantStore) -> Result<Self> {
+    let node_id = NodeId::new(1).ok_or(BaseError::Protocol("invalid worker id"))?;
+    let plane =
+      TenantPlane::with_store(cap, store.clone(), store, node_id, LeaseOwnerId::generate())?;
+    Ok(Self::new(plane))
   }
 }
 

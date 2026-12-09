@@ -93,13 +93,8 @@ pub(super) fn new_kv_hnsw(
     index_id: index.index_id,
     scope_id: meta.scope_id,
   };
-  KvHnswIndex::new(
-    engine.try_kv_backend().map_err(store_diag)?,
-    spec,
-    metric,
-    4096,
-  )
-  .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
+  KvHnswIndex::new(engine.kv_backend(), spec, metric, 4096)
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
 }
 
 /// Compiles the expression and predicate of one index for a concrete table.

@@ -11,9 +11,9 @@ use std::{collections::BTreeMap, rc::Rc, slice, time::Instant};
 use anydb::{AnyDbConfig, EmbedReplBackend, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling};
 use anydb_kv::{
-  CdcBatch, CdcClient, CdcOp, KeyspaceCodec, KvError, KvResult, LocalRegionCache, LockResolver,
-  MockCluster, MockTiKvClient, ReadMode, ResolveOutcome, TiKvTxn, TsoAlloc, TsoBatcher, TsoSource,
-  TxnCfg, TxnMode,
+  CdcBatch, CdcClient, CdcOp, KeyspaceCodec, KvBackend, KvError, KvResult, LocalRegionCache,
+  LockResolver, MockCluster, MockTiKvClient, ReadMode, ResolveOutcome, TiKvTxn, TsoAlloc,
+  TsoBatcher, TsoSource, TxnCfg, TxnMode,
   rpc::{CheckTxnStatusReq, KvTxnRpc, PessimisticReq},
 };
 use anydb_pg_proto::{ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
@@ -166,15 +166,13 @@ fn injected_write_conflict_recovers_on_retry() -> TestResult {
     let codec = cluster.codec("anydb")?;
     // Two overlapping optimistic transactions: the loser sees the write
     // conflict and the caller retries in a fresh transaction.
-    let mut winner = SqlTxn::begin_mock(
-      cluster.clone(),
-      codec.clone(),
+    let mut winner = SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
       SqlTxnCfg::new().optimistic(),
     )
     .await?;
-    let mut loser = SqlTxn::begin_mock(
-      cluster.clone(),
-      codec.clone(),
+    let mut loser = SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
       SqlTxnCfg::new().optimistic(),
     )
     .await?;
@@ -188,8 +186,11 @@ fn injected_write_conflict_recovers_on_retry() -> TestResult {
       "a lost optimistic race must map to serialization failure"
     );
     // The caller retries in a fresh transaction; the retry succeeds.
-    let mut retry =
-      SqlTxn::begin_mock(cluster.clone(), codec, SqlTxnCfg::new().optimistic()).await?;
+    let mut retry = SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+      SqlTxnCfg::new().optimistic(),
+    )
+    .await?;
     retry.put(b"chaos/conflict", b"retry")?;
     retry.commit().await?;
     Ok::<(), VerifyError>(())
@@ -455,7 +456,7 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
       .await?;
     }
 
-    let cluster = engine.cluster.clone();
+    let cluster = engine.mock_cluster().expect("mock engine").clone();
     let codec = engine.keyspace.clone();
     let mut map = BTreeMap::new();
     let mut client = CdcClient::subscribe(cluster.clone(), codec.clone(), 0, true, true);
@@ -491,9 +492,8 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
     // Zero-loopback: an inbound replication write is hidden from the outbound
     // feed while `txn_source & 0xFF != 0`, and visible only without filtering.
     let inbound_key = row_key(9_999, b"inbound");
-    let mut inbound = SqlTxn::begin_mock(
-      cluster.clone(),
-      codec.clone(),
+    let mut inbound = SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
       SqlTxnCfg::new()
         .optimistic()
         .with_txn_source(REPL_INBOUND_SOURCE),
@@ -532,7 +532,7 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
     // The shared replication handler serves IDENTIFY_SYSTEM, creates a slot,
     // and streams `origin 'none'` frames across a disconnect/reconnect pair.
     let backend = EmbedReplBackend::new(
-      cluster.clone(),
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
       codec.clone(),
       engine.catalog.clone(),
       tenant.tenant_id.get(),

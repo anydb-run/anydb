@@ -134,7 +134,7 @@ pub(crate) fn tls_acceptor(
 
 /// Binds one listener per enabled engine module, skipping the PostgreSQL module
 /// because its wire server owns that port.
-pub(crate) fn spawn_module_listener_li(
+pub(crate) async fn spawn_module_listener_li(
   cfg: &DaemonCfg,
   stop: &Shutdown,
 ) -> Result<Vec<ListenerHandle>> {
@@ -162,12 +162,7 @@ pub(crate) fn spawn_module_listener_li(
     }
     #[cfg(feature = "valkey")]
     if desc.kind == EngineKind::Valkey {
-      handle_li.extend(valkey::spawn_listener_li(
-        cfg,
-        engine_cfg,
-        &mut tls_slot,
-        stop,
-      )?);
+      handle_li.extend(valkey::spawn_listener_li(cfg, engine_cfg, &mut tls_slot, stop).await?);
       continue;
     }
     handle_li.push(spawn_listener(engine_cfg.plain_listen, stop)?);
@@ -183,7 +178,7 @@ pub(crate) fn spawn_module_listener_li(
 /// Binds one `SO_REUSEPORT` listener per enabled engine and serves them until
 /// `stop` becomes hit.
 async fn serve_core(cfg: &DaemonCfg, stop: &Shutdown) -> Result<()> {
-  let handle_li = match spawn_module_listener_li(cfg, stop) {
+  let handle_li = match spawn_module_listener_li(cfg, stop).await {
     Ok(handle_li) => handle_li,
     Err(err) => {
       stop.trigger();

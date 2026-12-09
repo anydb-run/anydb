@@ -345,7 +345,7 @@ pub(crate) async fn execute_point_select_autocommit(
   let [handle] = handle_li.as_slice() else {
     return Ok(None);
   };
-  let backend = engine.try_kv_backend().map_err(super::diag::store_diag)?;
+  let backend = engine.kv_backend();
   let ts = backend
     .tso()
     .await

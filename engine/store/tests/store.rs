@@ -5,7 +5,7 @@ use std::{error, slice};
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, IndexState};
 use anydb_index::{Handle, Maintainer, Row};
-use anydb_kv::MockCluster;
+use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
 use anydb_store::{
   SqlTxn, SqlTxnCfg, TableStore, decode_row_projected, encode_row, parse_prepared_row,
 };
@@ -273,8 +273,14 @@ fn table_store_checksum_toggle_empty_proj_and_two_phase_prepared_decode() -> Tes
     assert!(checked_store.decode_projected(&corrupt, &proj).is_err());
 
     // Roundtrip scan_projected_row_li against MockCluster overlay + snapshot.
-    let mut txn =
-      SqlTxn::begin_mock(cluster.clone(), cluster.codec("anydb")?, SqlTxnCfg::new()).await?;
+    let mut txn = SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(
+        cluster.clone(),
+        cluster.codec("anydb")?,
+      )),
+      SqlTxnCfg::new(),
+    )
+    .await?;
     default_store.insert(&mut txn, &Handle::Int(1), &row_a())?;
     let cnt_only = default_store
       .scan_projected_row_li(&mut txn, (None, None), 10, &[])

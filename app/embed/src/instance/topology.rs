@@ -9,6 +9,8 @@ use anydb_cdc::{ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchRouter
 use anydb_ddl::{GcAdvance, GcQueue};
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv::GcCoordinator;
+#[cfg(feature = "mock")]
+use anydb_kv::KvBackend;
 use anydb_pg_proto::ServerSecret;
 use anydb_plugin_spi::PluginSet;
 use anydb_usage::{
@@ -531,7 +533,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     &engine.keyspace,
     u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
   );
-  let backend = engine.try_kv_backend().map_err(|err| err.to_string())?;
+  let backend = engine.kv_backend();
   let keyspace_id = engine.keyspace.id().get();
   let mut cdc_checkpoint = start_ts.get();
   let mut cdc = cdc::build_feed(cfg, &engine, start_ts);
@@ -659,8 +661,8 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
             candidate: ts,
             ttl: GC_ADVANCE_TTL_MS,
           };
-          match &engine.real_pd {
-            Some(pd) => {
+          match (&engine.real_pd, &engine.backend) {
+            (Some(pd), _) => {
               let _ = advance_drain_queue(
                 engine.gc_queue(),
                 &gc,
@@ -672,19 +674,18 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
               .await;
             }
             #[cfg(feature = "mock")]
-            None => {
+            (None, KvBackend::Mock(client)) => {
               let _ = advance_drain_queue(
                 engine.gc_queue(),
                 &gc,
-                &engine.cluster,
+                client.cluster(),
                 &backend,
                 policy,
                 &usage_abort_tok,
               )
               .await;
             }
-            #[cfg(not(feature = "mock"))]
-            None => {}
+            (None, _) => {}
           }
         }
       }

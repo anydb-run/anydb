@@ -6,23 +6,14 @@ type MappedRow = (Handle, Vec<(ColId, OwnedDatum)>);
 
 /// Storage binding of one inbound replication sink.
 pub struct InboundSinkStorage {
-  /// Local cluster handle used for mock transactions.
-  #[cfg(feature = "mock")]
-  pub cluster: MockCluster,
-  /// Real TiKV client when the sink targets a cluster.
-  pub real_client: Option<TiKvClient>,
-  /// Resolved keyspace of the target database.
-  pub keyspace: KeyspaceCodec,
+  /// Storage backend of the target database.
+  pub backend: KvBackend,
 }
 
 /// Applies replicated changes from a remote publisher straight into local
 /// [`TableStore`] with `txn_source = REPL_INBOUND_SOURCE` for loop avoidance.
 pub struct EmbedInboundSink {
-  #[cfg(feature = "mock")]
-  cluster: MockCluster,
-  real_client: Option<TiKvClient>,
-  #[cfg(feature = "mock")]
-  keyspace: KeyspaceCodec,
+  backend: KvBackend,
   dir: Rc<RefCell<TenantCatalog>>,
   tenant_id: TenantId,
   db_id: DatabaseId,
@@ -81,11 +72,7 @@ impl EmbedInboundSink {
     auto_id: Rc<AutoIdCache>,
   ) -> Self {
     Self {
-      #[cfg(feature = "mock")]
-      cluster: storage.cluster,
-      real_client: storage.real_client,
-      #[cfg(feature = "mock")]
-      keyspace: storage.keyspace,
+      backend: storage.backend,
       dir,
       tenant_id,
       db_id,
@@ -323,19 +310,9 @@ impl EmbedInboundSink {
 
   async fn begin_txn(&self, txn_source: u64) -> ReplResult<SqlTxn> {
     let cfg = SqlTxnCfg::new().with_txn_source(txn_source);
-    match &self.real_client {
-      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
-        .await
-        .map_err(|err| ReplError::Backend(err.to_string())),
-      #[cfg(feature = "mock")]
-      None => SqlTxn::begin_mock(self.cluster.clone(), self.keyspace.clone(), cfg)
-        .await
-        .map_err(|err| ReplError::Backend(err.to_string())),
-      #[cfg(not(feature = "mock"))]
-      None => Err(ReplError::Backend(String::from(
-        "no TiKV client is attached to the inbound sink",
-      ))),
-    }
+    SqlTxn::begin(self.backend.clone(), cfg)
+      .await
+      .map_err(|err| ReplError::Backend(err.to_string()))
   }
 
   async fn ensure_txn(&mut self) -> ReplResult<&mut SqlTxn> {

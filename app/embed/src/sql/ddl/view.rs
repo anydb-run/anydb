@@ -598,7 +598,7 @@ async fn populate_staging_rows(
   let mut staging_hnsw_li: Vec<(KvHnswIndex<KvBackend>, ColId)> = Vec::new();
   let hnsw_snapshot_li = engine.tier2.hnsw_snapshot_li_for_table(table_id);
   if !hnsw_snapshot_li.is_empty() {
-    let backend = engine.try_kv_backend().map_err(store_diag)?;
+    let backend = engine.kv_backend();
     for hnsw in hnsw_snapshot_li {
       let spec = KvHnsw {
         phys_table_id: staging_phys_table_id,

@@ -30,9 +30,9 @@ impl EngineModuleSpi for ValkeyModule {
 }
 
 /// Per-core services shared by every Valkey session.
-pub struct ValkeyCore {
+pub struct ValkeyCore<L, S> {
   /// Tenant control plane for the owning worker core.
-  pub tenant: TenantPlane,
+  pub tenant: TenantPlane<L, S>,
   /// Billing rollup configuration.
   pub usage: UsageRollupCfg,
   /// Physical keyspace of the Valkey engine plane.
@@ -43,7 +43,7 @@ pub struct ValkeyCore {
   pub search: SearchCfg,
 }
 
-impl ValkeyCore {
+impl<L, S> ValkeyCore<L, S> {
   /// Creates a fresh Lua interpreter for one script execution.
   #[inline]
   #[must_use]

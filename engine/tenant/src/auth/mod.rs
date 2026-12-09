@@ -20,14 +20,17 @@ use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
+#[cfg(feature = "test-support")]
+use crate::lease_store::LocalLeaseStore;
+#[cfg(feature = "test-support")]
+use crate::lookup::NoopLoader;
 use crate::{
   cache::{CacheObserved, TenantCache, TenantInvalidation},
   cancel::{guarded, guarded_wait},
   error::{Error, Result},
   flight::{FlightLead, SingleFlight},
   key::ConnLeaseScope,
-  lease_store::LocalLeaseStore,
-  lookup::{AuthLookup, DatabasePolicy, NoopLoader, TenantLoader, build_lookup},
+  lookup::{AuthLookup, DatabasePolicy, TenantLoader, build_lookup},
   model::{AclRecord, ConnLeaseSlice, TenantSnapshot},
   quota::{ConnPlan, check_cap, conn_plan, effective_cap, lease_scope_slot, lease_step},
   tikv::{ConnLeaseStore, LeaseReq},
@@ -48,6 +51,7 @@ pub const LEASE_RENEW_MARGIN_MS: u64 = 10_000;
 /// expire; a deployment can still set zero to release immediately.
 pub const DEFAULT_DISCONNECT_GRACE_MS: u64 = 5_000;
 /// Raw node identifier of a single-node plane.
+#[cfg(feature = "test-support")]
 const LOCAL_NODE_RAW: u64 = 1;
 
 /// Identity of one in-flight snapshot reload.
@@ -78,7 +82,7 @@ struct ConnSlot {
 ///
 /// The plane is shared by every handshake task of one core, so all mutable
 /// state sits behind `RefCell`/`Cell` and no borrow crosses an await point.
-pub struct TenantPlane<L = NoopLoader, S = LocalLeaseStore> {
+pub struct TenantPlane<L, S> {
   cache: TenantCache,
   conn: RefCell<HashMap<ConnLeaseScope, ConnSlot>>,
   now_ms: Cell<u64>,
@@ -93,6 +97,7 @@ pub struct TenantPlane<L = NoopLoader, S = LocalLeaseStore> {
   lease_flight: SingleFlight<ConnLeaseScope>,
 }
 
+#[cfg(feature = "test-support")]
 impl TenantPlane<NoopLoader, LocalLeaseStore> {
   /// Creates a plane that only serves snapshots installed by its owner.
   pub fn local(cap: usize) -> Result<Self> {
@@ -100,6 +105,7 @@ impl TenantPlane<NoopLoader, LocalLeaseStore> {
   }
 }
 
+#[cfg(feature = "test-support")]
 impl<L: TenantLoader> TenantPlane<L, LocalLeaseStore> {
   /// Creates a plane whose per-core cache holds at most `cap` tenants.
   pub fn with_loader(cap: usize, loader: L) -> Result<Self> {

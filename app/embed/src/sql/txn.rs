@@ -1,8 +1,6 @@
 //! Transaction lifecycle, savepoints and routine staging.
 
 use super::{prelude::*, *};
-#[cfg(not(feature = "mock"))]
-use crate::error::Error as EmbedError;
 use crate::sql::dml_host::flush_hnsw;
 
 impl EmbedSqlSession {
@@ -677,23 +675,9 @@ impl EmbedSqlSession {
     if let Some(ts) = snapshot_ts {
       cfg = cfg.with_snapshot_ts(ts);
     }
-    let mut txn = match &self.engine.real_client {
-      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
-        .await
-        .map_err(store_diag),
-      #[cfg(feature = "mock")]
-      None => SqlTxn::begin_mock(
-        self.engine.cluster.clone(),
-        self.engine.keyspace.clone(),
-        cfg,
-      )
+    let mut txn = SqlTxn::begin(self.engine.backend.clone(), cfg)
       .await
-      .map_err(store_diag),
-      #[cfg(not(feature = "mock"))]
-      None => Err(store_diag(EmbedError::Config(String::from(
-        "no TiKV client is attached to this engine",
-      )))),
-    }?;
+      .map_err(store_diag)?;
     self.engine.attach_schema_validator(&mut txn);
     Ok(txn)
   }

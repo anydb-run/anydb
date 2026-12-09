@@ -233,10 +233,7 @@ impl EngineCtx {
               index_id: IndexId::new(snapshot.index_id),
               scope_id: snapshot.scope_id,
             };
-            self
-              .try_kv_backend()
-              .ok()
-              .and_then(|backend| KvHnswIndex::new(backend, spec, snapshot.metric, 4096).ok())
+            KvHnswIndex::new(self.kv_backend(), spec, snapshot.metric, 4096).ok()
           },
         },
       );

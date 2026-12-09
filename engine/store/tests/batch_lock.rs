@@ -10,7 +10,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
-use anydb_kv::MockCluster;
+use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag};
 use hio::MockRuntime;
 
@@ -48,7 +48,11 @@ fn table_meta(scope: Option<u64>) -> TableMeta {
 
 async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn, Error> {
   let codec = cluster.codec("anydb")?;
-  SqlTxn::begin_mock(cluster.clone(), codec, cfg).await
+  SqlTxn::begin(
+    KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+    cfg,
+  )
+  .await
 }
 
 fn projection() -> Vec<ColId> {

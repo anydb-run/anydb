@@ -126,8 +126,3 @@ required-features = ["mock"]
 name = "txn_test"
 path = "tests/txn_test.rs"
 required-features = ["mock"]
-
-[[example]]
-name = "mock_transaction"
-path = "examples/mock_transaction.rs"
-required-features = ["mock"]

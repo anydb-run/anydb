@@ -4,7 +4,7 @@ use std::error::Error as StdError;
 
 use anydb_base::{ColId, TimeoutBudget};
 use anydb_catalog::{Catalog, gc_task_key};
-use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
+use anydb_kv::{KeyspaceCodec, KvBackend, MockCluster, MockTiKvClient};
 use anydb_partition::{
   BoundValue, DestroyHost, Error as PartError, PartBound, PartValue, Partition,
   PartitionCatalogReq, PartitionDirectory, PartitionHost, PartitionMeta, PartitionScheme,
@@ -40,9 +40,15 @@ impl StoreHost {
   }
 
   async fn begin(&self) -> PartResult<SqlTxn> {
-    SqlTxn::begin_mock(self.cluster.clone(), self.codec.clone(), SqlTxnCfg::new())
-      .await
-      .map_err(|_| PartError::Host("failed to begin the store transaction"))
+    SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(
+        self.cluster.clone(),
+        self.codec.clone(),
+      )),
+      SqlTxnCfg::new(),
+    )
+    .await
+    .map_err(|_| PartError::Host("failed to begin the store transaction"))
   }
 }
 

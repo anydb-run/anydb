@@ -16,8 +16,6 @@ use super::{
   parse_util::{collect_ident_list, node_list_name},
   prelude::*,
 };
-#[cfg(not(feature = "mock"))]
-use crate::error::Error as EmbedError;
 
 pub(super) async fn exec_create_index(
   ctx: &DdlCtx<'_, '_>,
@@ -384,21 +382,9 @@ pub(super) async fn exec_create_index(
   if !target_meta_li.is_empty() && !use_ddl_executor {
     let mut ephemeral_txn = if txn.is_none() {
       let cfg = SqlTxnCfg::new().with_budget(budget);
-      let opened = match &engine.real_client {
-        Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
-          .await
-          .map_err(store_diag)?,
-        #[cfg(feature = "mock")]
-        None => SqlTxn::begin_mock(engine.cluster.clone(), engine.keyspace.clone(), cfg)
-          .await
-          .map_err(store_diag)?,
-        #[cfg(not(feature = "mock"))]
-        None => {
-          return Err(store_diag(EmbedError::Config(String::from(
-            "no TiKV client is attached to this engine",
-          ))));
-        }
-      };
+      let opened = SqlTxn::begin(engine.backend.clone(), cfg)
+        .await
+        .map_err(store_diag)?;
       Some(opened)
     } else {
       None

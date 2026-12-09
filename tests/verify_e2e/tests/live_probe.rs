@@ -57,7 +57,7 @@ impl SessionOpenSpi for ProbeOpener {
 
   async fn open_repl(&mut self, auth: &SessionIdentity) -> PgResult<Self::Repl> {
     let backend = EmbedReplBackend::new(
-      self.engine.cluster.clone(),
+      self.engine.backend.clone(),
       self.engine.keyspace.clone(),
       self.engine.catalog.clone(),
       auth.tenant_id.get(),

@@ -28,24 +28,15 @@ impl EngineCtx {
   /// Opens a logical replication backend bound to `tenant_id` and `db_id`.
   #[must_use]
   pub fn repl_backend(&self, tenant_id: u64, db_id: u64) -> EmbedReplBackend {
-    #[cfg(feature = "mock")]
-    let backend = EmbedReplBackend::new(
-      self.cluster.clone(),
+    EmbedReplBackend::new(
+      self.backend.clone(),
       self.keyspace.clone(),
       Rc::clone(&self.catalog),
       tenant_id,
       db_id,
-    );
-    #[cfg(not(feature = "mock"))]
-    let backend = EmbedReplBackend::new(
-      self.keyspace.clone(),
-      Rc::clone(&self.catalog),
-      tenant_id,
-      db_id,
-    );
-    backend
-      .with_dir(Rc::clone(&self.dir))
-      .with_real(self.real_client.clone(), self.real_pd.clone())
+    )
+    .with_dir(Rc::clone(&self.dir))
+    .with_pd(self.real_pd.clone())
   }
 
   /// Materializes a binder catalog snapshot for `(tenant_id, db_id)`.
@@ -265,7 +256,7 @@ impl EngineCtx {
   ///
   /// Returns a configuration failure when no KV backend is reachable.
   pub fn usage_store(&self) -> Result<TiKvUsageStore<KvBackend>> {
-    let backend = self.try_kv_backend()?;
+    let backend = self.kv_backend();
     Ok(TiKvUsageStore::new(backend.clone()).with_engine(EngineKind::Pg, backend))
   }
 
@@ -286,7 +277,7 @@ impl EngineCtx {
   ///
   /// Returns a configuration failure when no KV backend is reachable.
   pub fn tenant_store(&self) -> Result<TiKvTenantStore<KvBackend>> {
-    Ok(TiKvTenantStore::new(self.try_kv_backend()?))
+    Ok(TiKvTenantStore::new(self.kv_backend()))
   }
 
   /// Applies one invalidation to every live tenant plane of this core.

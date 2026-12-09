@@ -10,13 +10,14 @@
 use core::{cell::RefCell, fmt, result::Result as CoreResult};
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, Error as BaseError, RoleId, RoleScope, TenantId,
-  TimeoutBudget, TimeoutCeiling, Tso,
+  AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, NodeId, RoleId,
+  RoleScope, TenantId, TimeoutBudget, TimeoutCeiling, Tso,
 };
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_kv::KvBackend;
 use anydb_tenant::{
-  AclRecord, AuthLookup, ConnLeaseStore, EnabledEngineSet, EngineAllocation, LocalLeaseStore,
-  NoopLoader, TenantLoader, TenantMeta, TenantPlane, TenantRole, TenantSnapshot,
+  AclRecord, AuthLookup, ConnLeaseStore, EnabledEngineSet, EngineAllocation, TenantLoader,
+  TenantMeta, TenantPlane, TenantRole, TenantSnapshot, TiKvTenantStore,
 };
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -117,8 +118,11 @@ type UserMap = HashMap<UserKey, AclUserRecord>;
 /// Tenant name to tenant identifier index populated from snapshots.
 type TenantIdMap = HashMap<LocalHipStr<'static>, TenantId>;
 
+/// Tenant loader and quota store bound to the shared KV backend.
+pub type ValkeyTenantStore = TiKvTenantStore<KvBackend>;
+
 /// Valkey login resolver and connection-slot accounting.
-pub struct ValkeyAuth<L = NoopLoader, S = LocalLeaseStore> {
+pub struct ValkeyAuth<L = ValkeyTenantStore, S = ValkeyTenantStore> {
   plane: Option<TenantPlane<L, S>>,
   binding_li: RefCell<Vec<AclBinding>>,
   user_map: RefCell<UserMap>,
@@ -149,14 +153,17 @@ impl<L, S> fmt::Debug for ValkeyAuth<L, S> {
   }
 }
 
-impl ValkeyAuth<NoopLoader, LocalLeaseStore> {
-  /// Creates a plane that only serves snapshots installed by its owner.
+impl ValkeyAuth<ValkeyTenantStore, ValkeyTenantStore> {
+  /// Creates a plane over one shared TiKV-backed tenant store.
   ///
   /// # Errors
   ///
-  /// Returns the tenant cache construction failure.
-  pub fn local(cap: usize) -> CoreResult<Self, Error> {
-    let plane = TenantPlane::local(cap).map_err(BaseError::from)?;
+  /// Returns the tenant cache or worker identity construction failure.
+  pub fn with_tikv_store(cap: usize, store: ValkeyTenantStore) -> CoreResult<Self, Error> {
+    let node_id = NodeId::new(1).ok_or(Error::Protocol("invalid valkey worker id"))?;
+    let plane =
+      TenantPlane::with_store(cap, store.clone(), store, node_id, LeaseOwnerId::generate())
+        .map_err(BaseError::from)?;
     Ok(Self::new(plane))
   }
 
@@ -167,13 +174,14 @@ impl ValkeyAuth<NoopLoader, LocalLeaseStore> {
   ///
   /// # Errors
   ///
-  /// Returns the tenant cache construction failure.
-  pub fn local_default(
+  /// Returns the tenant cache or worker identity construction failure.
+  pub fn with_tikv_default(
     cap: usize,
+    store: ValkeyTenantStore,
     tenant: &str,
     password: Option<&str>,
   ) -> CoreResult<Self, Error> {
-    let auth = Self::local(cap)?.with_default_tenant(tenant.to_owned());
+    let auth = Self::with_tikv_store(cap, store)?.with_default_tenant(tenant.to_owned());
     let tenant_id = TenantId::new(1);
     let mut enabled = EnabledEngineSet::NONE;
     enabled.insert(EngineKind::Valkey);

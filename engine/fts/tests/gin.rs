@@ -10,7 +10,7 @@ use anydb_fts::{
 };
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, WeightMask};
 use anydb_index::Handle;
-use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
 
@@ -29,8 +29,9 @@ fn allocator(cluster: &MockCluster) -> Result<Alloc, TestError> {
 
 /// Opens one mock transaction over `cluster`.
 async fn begin(cluster: &MockCluster) -> Result<SqlTxn, TestError> {
-  let keyspace = cluster.codec("anydb")?;
-  Ok(SqlTxn::begin_mock(cluster.clone(), keyspace, SqlTxnCfg::new()).await?)
+  let codec = cluster.codec("anydb")?;
+  let backend = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
+  Ok(SqlTxn::begin(backend, SqlTxnCfg::new()).await?)
 }
 
 /// Document-number context shared by every test write.

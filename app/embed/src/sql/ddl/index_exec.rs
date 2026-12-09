@@ -234,13 +234,8 @@ pub(super) async fn run_index_exec(req: IndexExecReq<'_>) -> PgResult<()> {
       index_id: new_index.index_id,
       scope_id: report.meta.scope_id,
     };
-    let hnsw = KvHnswIndex::new(
-      engine.try_kv_backend().map_err(store_diag)?,
-      kv_spec,
-      hnsw_metric,
-      4096,
-    )
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    let hnsw = KvHnswIndex::new(engine.kv_backend(), kv_spec, hnsw_metric, 4096)
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     engine.tier2.register_hnsw_built(HnswBuiltReq {
       table_id: report.meta.table_id.get(),
       index_id: new_index.index_id.get(),

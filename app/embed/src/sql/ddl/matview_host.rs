@@ -132,10 +132,7 @@ impl<'a> EmbedMatViewHost<'a> {
     if range_li.is_empty() {
       return Ok(());
     }
-    let backend = self
-      .engine
-      .try_kv_backend()
-      .map_err(|_| DdlError::Host("no TiKV client is attached to this engine"))?;
+    let backend = self.engine.kv_backend();
     let task_id = self.engine.tso.tso().await?;
     let start_ts = self.engine.tso.tso().await?;
     let mut task = GcTask::new(
@@ -280,7 +277,8 @@ impl MatViewHost for EmbedMatViewHost<'_> {
         expected: entry.refresh_epoch,
       });
     };
-    if let Ok(backend) = self.engine.try_kv_backend() {
+    {
+      let backend = self.engine.kv_backend();
       let queue = GcQueue::new();
       for task in &committed_tasks {
         if let Err(err) = queue.finalise(&backend, task, budget).await {
@@ -328,10 +326,7 @@ impl MatViewHost for EmbedMatViewHost<'_> {
     req: SnapshotPageReq,
     budget: TimeoutBudget,
   ) -> DdlResult<SnapshotPage> {
-    let backend = self
-      .engine
-      .try_kv_backend()
-      .map_err(|_| DdlError::Host("no TiKV client is attached to this engine"))?;
+    let backend = self.engine.kv_backend();
     let mut snap_meta = self.backing_meta.clone();
     snap_meta.phys_table_id = req.phys_table_id;
     snap_meta.scope_id = None;
@@ -523,7 +518,8 @@ impl MatViewHost for EmbedMatViewHost<'_> {
           expected: req.expected_refresh_epoch,
         });
       };
-      if let Ok(backend) = self.engine.try_kv_backend() {
+      {
+        let backend = self.engine.kv_backend();
         let queue = GcQueue::new();
         for task in &committed_tasks {
           if let Err(err) = queue.finalise(&backend, task, budget).await {

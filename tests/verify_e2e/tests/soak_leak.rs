@@ -19,7 +19,7 @@ use anydb_base::{
   DatabaseId, LockStrength, LockWait, SQLSTATE_IDLE_IN_TXN_TIMEOUT, SQLSTATE_LOCK_NOT_AVAILABLE,
   SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TenantId, TimeoutBudget, TimeoutCeiling,
 };
-use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
+use anydb_kv::{KeyspaceCodec, KvBackend, MockCluster, MockTiKvClient};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{
   DeterministicRng, TestResult, VerifyError, exec_sql, loopback_pair, message, mock_runtime,
@@ -40,7 +40,11 @@ async fn savepoint_round_trip(
   key: &[u8],
   seq: u64,
 ) -> Result<(), VerifyError> {
-  let mut txn = SqlTxn::begin_mock(cluster.clone(), codec.clone(), SqlTxnCfg::new()).await?;
+  let mut txn = SqlTxn::begin(
+    KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+    SqlTxnCfg::new(),
+  )
+  .await?;
   txn.put(key, b"outer")?;
   txn.savepoint("s1")?;
   txn.put(key, b"inner")?;
@@ -64,7 +68,7 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
     let mut ddl_session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec_sql(&mut listener_session, "LISTEN soak_chan").await?;
 
-    let cluster = engine.cluster.clone();
+    let cluster = engine.mock_cluster().expect("mock engine").clone();
     let codec = engine.keyspace.clone();
     let mut rng = DeterministicRng::new(0xC0FF_EE35);
     let mut key = Vec::with_capacity(24);
@@ -76,9 +80,8 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
       soak_key((rng.below(128)) as u16, &mut key);
       match rng.below(6) {
         0 => {
-          let mut txn = SqlTxn::begin_mock(
-            cluster.clone(),
-            codec.clone(),
+          let mut txn = SqlTxn::begin(
+            KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
             SqlTxnCfg::new().optimistic(),
           )
           .await?;
@@ -86,9 +89,8 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
           txn.commit().await?;
         }
         1 => {
-          let mut txn = SqlTxn::begin_mock(
-            cluster.clone(),
-            codec.clone(),
+          let mut txn = SqlTxn::begin(
+            KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
             SqlTxnCfg::new().optimistic(),
           )
           .await?;
@@ -97,9 +99,8 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
           txn.commit().await?;
         }
         2 => {
-          let mut txn = SqlTxn::begin_mock(
-            cluster.clone(),
-            codec.clone(),
+          let mut txn = SqlTxn::begin(
+            KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
             SqlTxnCfg::new().optimistic(),
           )
           .await?;
@@ -107,9 +108,8 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
           txn.commit().await?;
         }
         3 => {
-          let mut txn = SqlTxn::begin_mock(
-            cluster.clone(),
-            codec.clone(),
+          let mut txn = SqlTxn::begin(
+            KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
             SqlTxnCfg::new().optimistic(),
           )
           .await?;
@@ -118,9 +118,8 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
         }
         4 => savepoint_round_trip(&cluster, &codec, &key, step).await?,
         _ => {
-          let mut txn = SqlTxn::begin_mock(
-            cluster.clone(),
-            codec.clone(),
+          let mut txn = SqlTxn::begin(
+            KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
             SqlTxnCfg::new().optimistic(),
           )
           .await?;
@@ -189,9 +188,8 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
       ),
     ];
     for (budget, code) in case_li {
-      let mut txn = SqlTxn::begin_mock(
-        cluster.clone(),
-        codec.clone(),
+      let mut txn = SqlTxn::begin(
+        KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
         SqlTxnCfg::new().with_budget(budget),
       )
       .await?;
@@ -204,9 +202,8 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
       txn.rollback().await?;
       assert_eq!(cluster.lock_cnt(), 0);
     }
-    let mut txn = SqlTxn::begin_mock(
-      cluster.clone(),
-      codec.clone(),
+    let mut txn = SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
       SqlTxnCfg::new().with_idle_deadline(Some(past)),
     )
     .await?;
@@ -222,9 +219,8 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
     // is released, and the owner's lock survives until its explicit rollback.
     let owner_key = b"soak/lock/owner".to_vec();
     let waiter_key = b"soak/lock/waiter".to_vec();
-    let mut owner = SqlTxn::begin_mock(
-      cluster.clone(),
-      codec.clone(),
+    let mut owner = SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
       SqlTxnCfg::new().pessimistic(),
     )
     .await?;
@@ -240,9 +236,8 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
     // The window only has to outlive the uncontended first lock; the contended
     // call still backs off for the whole budget before reporting `55P03`.
     let deadline = Instant::now() + Duration::from_millis(200);
-    let mut waiter = SqlTxn::begin_mock(
-      cluster.clone(),
-      codec.clone(),
+    let mut waiter = SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
       SqlTxnCfg::new()
         .pessimistic()
         .with_budget(TimeoutBudget::new(None, None, Some(deadline))),

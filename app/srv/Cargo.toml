@@ -30,9 +30,9 @@ pg = [
   "dep:anydb_plugin_spi",
   "dep:anydb_tenant"
 ]
-mariadb = ["anydb/mariadb", "dep:anydb_mariadb_server"]
+mariadb = ["anydb/mariadb", "dep:anydb_mariadb_server", "dep:anydb_tenant"]
 oracle = ["anydb/oracle"]
-valkey = ["anydb/valkey", "dep:anydb_valkey_server"]
+valkey = ["anydb/valkey", "dep:anydb_valkey_server", "dep:anydb_tenant", "dep:anydb_kv"]
 builtin_all = [
   "pg_trgm",
   "pgcrypto",
@@ -74,6 +74,7 @@ anydb = { workspace = true, default-features = false }
 anydb_base.workspace = true
 anydb_catalog = { workspace = true, optional = true }
 anydb_engine_spi = { workspace = true, optional = true }
+anydb_kv = { workspace = true, optional = true }
 anydb_mariadb_server = { workspace = true, optional = true, default-features = false }
 anydb_net.workspace = true
 anydb_valkey_server = { workspace = true, optional = true }
@@ -99,7 +100,7 @@ hio = { workspace = true, features = ["mock"] }
 [[test]]
 name = "admin_test"
 path = "tests/admin_test.rs"
-required-features = ["pg"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "pg_opener_test"
@@ -109,14 +110,19 @@ required-features = ["pg", "mock"]
 [[test]]
 name = "server_test"
 path = "tests/server_test.rs"
-required-features = ["pg"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "tls_test"
 path = "tests/tls_test.rs"
-required-features = ["pg"]
+required-features = ["pg", "mock"]
 
 [[test]]
 name = "wire_test"
 path = "tests/wire_test.rs"
-required-features = ["pg"]
+required-features = ["pg", "mock"]
+
+[[test]]
+name = "generic_engine_test"
+path = "tests/generic_engine_test.rs"
+required-features = ["mock"]

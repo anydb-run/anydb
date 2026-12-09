@@ -76,7 +76,7 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
     assert_eq!(cell_txt(&merged[0], 0), "{10,20}");
 
     // 4) `SET TRANSACTION SNAPSHOT` pins read timestamp to exported snapshot_ts.
-    let snap_ts = engine.cluster.tso_one();
+    let snap_ts = engine.mock_cluster().expect("mock engine").tso_one();
     let backend = engine.repl_backend(tenant.tenant_id.get(), database.db_id.get());
     let snap_now_ms = Tso::new(snap_ts).physical_ms();
     let snap_rec = SnapshotRecord::new(
