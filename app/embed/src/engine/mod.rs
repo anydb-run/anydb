@@ -372,6 +372,11 @@ struct DbState {
   /// the scope loaded when the generation is unchanged, so an invalidation
   /// arriving across the read is never lost.
   inv_gen: u64,
+  /// Generation whose snapshot was last written to the resident view.
+  ///
+  /// A load that finishes after a newer generation already applied is skipped
+  /// instead of rolling the resident view back to its older snapshot.
+  applied_inv_gen: Option<u64>,
   /// Whether the resident objects match the latest committed catalog.
   loaded: bool,
 }

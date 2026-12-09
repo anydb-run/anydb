@@ -4,6 +4,8 @@ use anydb_base::{DatabaseId, RoleId, SchemaId, TableId, TenantId};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 
+use super::EngineCtx;
+
 /// Sentinel grantee identifier representing the built-in `PUBLIC` pseudo-role.
 pub(crate) const PUBLIC_ROLE_ID: RoleId = RoleId::new(0);
 
@@ -350,6 +352,13 @@ impl PgAclState {
         );
       }
     }
+    // A database-scoped startup role is authoritative for this reload: drop
+    // every previous `Some(db_id)` entry so a removed `SET role` no longer
+    // survives. Tenant-wide entries stay merged because another database's
+    // reload must not erase `ALTER ROLE ... SET role`.
+    self
+      .role_default_role
+      .retain(|(tid, _, scope_db), _| !(*tid == tenant_id && *scope_db == Some(db_id)));
     for (tid, item) in &loaded.role_default_li {
       self.role_default_role.insert(
         (*tid, item.role_id, item.db_id),
@@ -359,6 +368,30 @@ impl PgAclState {
         ),
       );
     }
+  }
+}
+
+impl EngineCtx {
+  /// Whether explicit table ACL enforcement is active for one database.
+  #[doc(hidden)]
+  #[inline]
+  pub fn db_acl_strict(&self, tenant_id: TenantId, db_id: DatabaseId) -> bool {
+    self.acl.borrow().is_db_acl_strict(tenant_id, db_id)
+  }
+
+  /// Startup `SET role` target of one role scoped to `db_id`, if any.
+  #[doc(hidden)]
+  pub fn db_role_default_role(
+    &self,
+    tenant_id: TenantId,
+    role_id: RoleId,
+    db_id: DatabaseId,
+  ) -> Option<(RoleId, String)> {
+    self
+      .acl
+      .borrow()
+      .role_default_role(tenant_id, role_id, db_id)
+      .map(|(id, name)| (id, name.to_string()))
   }
 }
 
