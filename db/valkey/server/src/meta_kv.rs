@@ -1,21 +1,16 @@
 //! Low-level KV snapshot scans, epoch CAS loops, and sparse database directory operations.
 
-use core::{
-  cell::{Cell, RefCell},
-  future::Future,
-};
+use core::cell::{Cell, RefCell};
 use std::time::Instant;
 
-use anydb_base::{
-  DatabaseId, Error as BaseError, TenantId, TimeoutBudget, cas_backoff_wait, now_ms,
-};
+use anydb_base::{DatabaseId, Error as BaseError, TenantId, TimeoutBudget, cas_backoff_wait};
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
 use anydb_valkey_store::{
   Error as StoreError, Result as StoreResult, db_end, parse_db_id_from_user_key, tenant_end,
   tenant_prefix,
 };
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashSet, HashSetExt};
 
 use crate::{
   backend::{StoreHandle, ValkeyBackend, ValkeyDataStore},
@@ -112,7 +107,7 @@ impl AclEpochMap {
     if state.neg_user_map.len() >= NEG_CACHE_CAP {
       state
         .neg_user_map
-        .retain(|_, &(ep, until)| ep == state.epoch && now < until);
+        .retain(|_, &mut (ep, until)| ep == state.epoch && now < until);
       if state.neg_user_map.len() >= NEG_CACHE_CAP {
         state.neg_user_map.clear();
       }
@@ -212,17 +207,17 @@ async fn kv_sync_snapshot<B: KvClient + 'static>(
   Ok(Some((remote_epoch, pair_li)))
 }
 
-async fn run_cas_epoch_txn<B, F, Fut>(
+enum CasOp<'a> {
+  MutationLi(&'a [MutationEntry]),
+  DeletePrefix { begin: &'a [u8], end: &'a [u8] },
+}
+
+async fn run_cas_epoch_txn<B: KvClient + 'static>(
   client: &B,
   epoch_k: &[u8],
   expected_epoch: Option<u64>,
-  mut build_fn: F,
-) -> Result<CasOutcome>
-where
-  B: KvClient + 'static,
-  F: FnMut(&TiKvTxn<B>) -> Fut,
-  Fut: Future<Output = Result<Vec<MutationEntry>>>,
-{
+  op: CasOp<'_>,
+) -> Result<CasOutcome> {
   for attempt in 0..META_CAS_MAX_RETRY {
     let mut txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
       .await
@@ -238,7 +233,16 @@ where
     let next_epoch = cur_epoch
       .checked_add(1)
       .ok_or(Error::Protocol("valkey metadata epoch overflow"))?;
-    let mut mutation_li = build_fn(&txn).await?;
+    let mut mutation_li = match op {
+      CasOp::MutationLi(entries) => entries.to_vec(),
+      CasOp::DeletePrefix { begin, end } => {
+        let pair_li = txn_scan_prefix(&txn, begin, end).await?;
+        pair_li
+          .into_iter()
+          .map(|(k, _)| MutationEntry::delete(&k))
+          .collect()
+      }
+    };
     mutation_li.push(MutationEntry::put(epoch_k, &encode_epoch(next_epoch)));
     txn
       .record_mutation_li(mutation_li, epoch_k)
@@ -321,10 +325,7 @@ impl ValkeyBackend {
     let ep_key = epoch_key(epoch_prefix, tenant_id);
     with_kv_client!(
       self.data_store(),
-      client => run_cas_epoch_txn(client, &ep_key, expected_epoch, |_| async {
-        Ok(mutation_li.to_vec())
-      })
-      .await
+      client => run_cas_epoch_txn(client, &ep_key, expected_epoch, CasOp::MutationLi(mutation_li)).await
     )
   }
 
@@ -338,15 +339,12 @@ impl ValkeyBackend {
     let (begin, end) = tenant_prefix_range(entry_prefix, tenant_id);
     let outcome = with_kv_client!(
       self.data_store(),
-      client => run_cas_epoch_txn(client, &ep_key, None, |txn| async {
-        let pair_li = txn_scan_prefix(txn, &begin, &end).await?;
-        Ok(
-          pair_li
-            .into_iter()
-            .map(|(k, _)| MutationEntry::delete(&k))
-            .collect(),
-        )
-      })
+      client => run_cas_epoch_txn(
+        client,
+        &ep_key,
+        None,
+        CasOp::DeletePrefix { begin: &begin, end: &end },
+      )
       .await?
     );
     match outcome {
@@ -363,22 +361,25 @@ impl ValkeyBackend {
     }
     let key = db_map_key(tenant_id, db_id.get());
     let res: Result<()> = with_kv_client!(self.data_store(), client => {
-      for attempt in 0..META_CAS_MAX_RETRY {
-        let mut txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
-          .await
-          .map_err(|err| map_kv_err("valkey db map begin failed", err))?;
-        txn
-          .record_mutation_li(vec![MutationEntry::put(&key, &[])], &key)
-          .map_err(|err| map_kv_err("valkey db map record failed", err))?;
-        match txn.commit().await {
-          Ok(_) => return Ok(()),
-          Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
-            cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
+      async {
+        for attempt in 0..META_CAS_MAX_RETRY {
+          let mut txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
+            .await
+            .map_err(|err| map_kv_err("valkey db map begin failed", err))?;
+          txn
+            .record_mutation_li(vec![MutationEntry::put(&key, &[])], &key)
+            .map_err(|err| map_kv_err("valkey db map record failed", err))?;
+          match txn.commit().await {
+            Ok(_) => return Ok(()),
+            Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
+              cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
+            }
+            Err(err) => return Err(map_kv_err("valkey db map commit failed", err)),
           }
-          Err(err) => return Err(map_kv_err("valkey db map commit failed", err)),
         }
+        Ok(())
       }
-      Ok(())
+      .await
     });
     let _ = res;
   }

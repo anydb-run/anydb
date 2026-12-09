@@ -5,9 +5,9 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::Error as BaseError;
 use anydb_engine_spi::{
-  ConnLease, HandshakeOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
+  ConnLease, EngineAuthSpi, HandshakeOutcome, InlineOutcome, ProtocolServerSpi, RawConn,
+  ResumedConn, RunOutcome,
 };
-use anydb_engine_spi::InlineOutcome;
 use anydb_net::{CoreCfg, CoreHook};
 use anydb_valkey_proto::{CmdArgList, Request, RequestDecoder, put_pong};
 use hio::{

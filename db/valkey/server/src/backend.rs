@@ -7,7 +7,8 @@ use anydb_base::{DatabaseId, EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlo
 use anydb_grpc::{GrpcCompression, GrpcCompressionCfg};
 #[cfg(feature = "mock")]
 use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
-use anydb_kv::{PdClient, TiKvClient, connect_transport, resolve_keyspace};
+pub use anydb_kv::TiKvClient;
+use anydb_kv::{PdClient, connect_transport, resolve_keyspace};
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_store::{Result as StoreResult, ValkeyKeyspace, ValkeyStore};
 use hio::{

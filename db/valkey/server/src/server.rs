@@ -150,7 +150,7 @@ pub struct ValkeyServer {
   /// Reserved connection slot of every live driver identifier.
   pub(crate) guard: Rc<RefCell<HashMap<u64, ConnLease>>>,
   /// Per-connection cancel secret of every live driver identifier.
-  cancel: Rc<RefCell<CancelMap>>,
+  pub(crate) cancel: Rc<RefCell<CancelMap>>,
   /// TLS acceptor of this listener, when the daemon configured one.
   tls: Option<TlsAcceptorSlot>,
   /// Deployment default tenant used when no routing hint is present.
@@ -398,22 +398,20 @@ impl ValkeyServer {
 
   /// Authenticates the deployment default user when one is configured.
   async fn try_default_login(&self, conn: &mut ValkeyConn, abort: &AbortToken) {
-    let req = self.login_req(conn, "default", None);
+    let mut stamp = conn.session.acl_sync_stamp;
     let peer_host = conn
       .wire
       .peer()
       .map(|addr| addr.ip().to_canonical().to_string());
     let budget = TimeoutBudget::new(Some(Instant::now() + STARTUP_TIMEOUT), None, None);
-    let Ok(lookup) = self
-      .resolve_login_synced(
-        &req,
-        peer_host.as_deref(),
-        budget,
-        abort,
-        &mut conn.session.acl_sync_stamp,
-      )
-      .await
-    else {
+    let resolved = {
+      let req = self.login_req(conn, "default", None);
+      self
+        .resolve_login_synced(&req, peer_host.as_deref(), budget, abort, &mut stamp)
+        .await
+    };
+    conn.session.acl_sync_stamp = stamp;
+    let Ok(lookup) = resolved else {
       // The deployment default user is not usable for this peer, so the
       // connection must authenticate explicitly.
       conn.session.auth_required = true;
