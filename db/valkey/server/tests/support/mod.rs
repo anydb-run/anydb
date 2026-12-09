@@ -57,6 +57,9 @@ fn fixture_plane_build() {
   let _ = snapshot::auth(&[]);
   let _ = snapshot::auth_with_limit(&[], 1);
   let _ = snapshot::auth_two_tenant();
+  let _ = snapshot::server();
+  #[cfg(feature = "mock")]
+  let _ = snapshot::server_with_store();
   let _ = snapshot::tenant_snapshot("fixture", 1, 1, "user", &[]);
 }
 

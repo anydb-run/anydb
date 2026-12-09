@@ -179,20 +179,7 @@ pub struct ValkeyServer {
   conn_id: Cell<u64>,
 }
 
-impl Default for ValkeyServer {
-  #[inline]
-  fn default() -> Self {
-    Self::new(RespVersion::Resp2)
-  }
-}
-
 impl ValkeyServer {
-  /// Builds a server for one negotiated RESP dialect with an empty auth plane.
-  #[must_use]
-  pub fn new(version: RespVersion) -> Self {
-    Self::with_auth_version(ValkeyAuth::default(), version)
-  }
-
   /// Builds a server sharing one per-core auth plane.
   #[must_use]
   pub fn with_auth(auth: ValkeyAuth) -> Self {

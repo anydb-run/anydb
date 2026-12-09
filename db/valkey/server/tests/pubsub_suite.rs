@@ -14,7 +14,7 @@ use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{SessionControl, ValkeyServer, ValkeySession};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
-use support::block_on;
+use support::{block_on, snapshot::server};
 
 fn session(id: u64) -> ValkeySession {
   ValkeySession::new(RespVersion::Resp2, id, [1; 16], 0)
@@ -47,7 +47,7 @@ fn key_event(key: &[u8]) -> WatchEvent {
 
 #[test]
 fn resp2_subscribe_publish_delivers_a_push() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut sub = session(1);
   let mut publisher = session(2);
   let (out, _) = run(&server, &mut sub, &["SUBSCRIBE", "news"]);
@@ -66,7 +66,7 @@ fn resp2_subscribe_publish_delivers_a_push() {
 
 #[test]
 fn resp3_uses_push_frames() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut sub = session(3);
   let mut publisher = session(4);
   run(&server, &mut sub, &["HELLO", "3"]);
@@ -79,7 +79,7 @@ fn resp3_uses_push_frames() {
 
 #[test]
 fn pattern_and_shard_messages_use_their_own_frames() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut sub = session(5);
   let mut publisher = session(6);
   let (out, _) = run(&server, &mut sub, &["PSUBSCRIBE", "n*"]);
@@ -99,7 +99,7 @@ fn pattern_and_shard_messages_use_their_own_frames() {
 
 #[test]
 fn pubsub_introspection_reports_local_state() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut sub = session(7);
   let mut probe = session(8);
   run(&server, &mut sub, &["SUBSCRIBE", "news"]);
@@ -135,7 +135,7 @@ fn channel_acl_blocks_subscribe_and_publish() {
 
 #[test]
 fn disconnect_deregisters_every_subscription() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut probe = session(10);
   {
     let mut sub = session(11);
@@ -147,8 +147,8 @@ fn disconnect_deregisters_every_subscription() {
 
 #[test]
 fn linked_cores_exchange_published_messages() {
-  let core_a = ValkeyServer::default();
-  let core_b = ValkeyServer::default();
+  let core_a = server();
+  let core_b = server();
   core_a.link_mesh(&core_b);
   let mut sub = session(12);
   let mut publisher = session(13);
@@ -162,7 +162,7 @@ fn linked_cores_exchange_published_messages() {
 
 #[test]
 fn cdc_event_fans_out_on_the_shard_channel() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut sub = session(14);
   run(&server, &mut sub, &["SSUBSCRIBE", "invalidated"]);
   assert_eq!(
@@ -177,7 +177,7 @@ fn cdc_event_fans_out_on_the_shard_channel() {
 
 #[test]
 fn resp2_subscribed_mode_filters_regular_commands() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut sub = session(15);
   run(&server, &mut sub, &["SUBSCRIBE", "news"]);
   let (out, _) = run(&server, &mut sub, &["GET", "k"]);
@@ -190,7 +190,7 @@ fn resp2_subscribed_mode_filters_regular_commands() {
 
 #[test]
 fn resp3_unsubscribe_without_subscriptions_emits_null() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut sub = session(17);
   run(&server, &mut sub, &["HELLO", "3"]);
   let (out, _) = run(&server, &mut sub, &["UNSUBSCRIBE"]);
@@ -199,7 +199,7 @@ fn resp3_unsubscribe_without_subscriptions_emits_null() {
 
 #[test]
 fn shard_ack_counts_only_shard_subscriptions() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut sub = session(18);
   run(&server, &mut sub, &["SUBSCRIBE", "a"]);
   let (out, _) = run(&server, &mut sub, &["SSUBSCRIBE", "b"]);
@@ -302,7 +302,7 @@ fn reauthentication_drops_subscriptions_of_the_previous_tenant() {
 
 #[test]
 fn idle_subscriber_is_woken_without_a_follow_up_command() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut sub = session(47);
   run(&server, &mut sub, &["SUBSCRIBE", "news"]);
   let mut publisher = session(48);
@@ -326,7 +326,7 @@ fn idle_subscriber_is_woken_without_a_follow_up_command() {
 
 #[test]
 fn resp3_ping_while_subscribed_is_a_regular_reply() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut sub = session(49);
   run(&server, &mut sub, &["HELLO", "3"]);
   run(&server, &mut sub, &["SUBSCRIBE", "news"]);
@@ -338,7 +338,7 @@ fn resp3_ping_while_subscribed_is_a_regular_reply() {
 
 #[test]
 fn zero_arg_unsubscribe_counts_down_per_ack() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut sub = session(50);
   run(&server, &mut sub, &["SUBSCRIBE", "a", "b", "c"]);
   let (out, _) = run(&server, &mut sub, &["UNSUBSCRIBE"]);
@@ -352,7 +352,7 @@ fn zero_arg_unsubscribe_counts_down_per_ack() {
 
 #[test]
 fn exec_flushes_a_queued_publish_to_the_subscribed_session() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut sub = session(52);
   run(&server, &mut sub, &["HELLO", "3"]);
   run(&server, &mut sub, &["SUBSCRIBE", "news"]);
@@ -370,7 +370,7 @@ fn exec_flushes_a_queued_publish_to_the_subscribed_session() {
 
 #[test]
 fn subscribe_arity_error_uses_the_invoked_name() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut sub = session(53);
   let (out, _) = run(&server, &mut sub, &["SSUBSCRIBE"]);
   assert_eq!(
@@ -381,7 +381,7 @@ fn subscribe_arity_error_uses_the_invoked_name() {
 
 #[test]
 fn unknown_pubsub_subcommand_sanitizes_control_bytes() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut probe = session(51);
   let (out, control) = run(&server, &mut probe, &["PUBSUB", "BAD\r\nINJECT"]);
   assert_eq!(

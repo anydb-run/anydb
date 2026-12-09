@@ -8,7 +8,10 @@ use anydb_valkey_server::{AclPolicy, SessionControl, ValkeyServer, ValkeySession
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
-use support::{block_on, snapshot::auth};
+use support::{
+  block_on,
+  snapshot::{auth, server},
+};
 
 fn open_session() -> ValkeySession {
   ValkeySession::new(RespVersion::Resp2, 41, [5; 16], 0)
@@ -41,7 +44,7 @@ fn text(raw: &[u8]) -> String {
 
 #[test]
 fn hello_negotiates_resp3_and_resp2() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = open_session();
   let (out, control) = run(&server, &mut session, &["HELLO", "3"]);
   assert_eq!(control, SessionControl::Continue);
@@ -59,7 +62,7 @@ fn hello_negotiates_resp3_and_resp2() {
 
 #[test]
 fn ping_and_select_u64() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = open_session();
   let (out, _) = run(&server, &mut session, &["PING"]);
   assert_eq!(out, b"+PONG\r\n");
@@ -174,7 +177,7 @@ fn acl_administration_command_work() {
 
 #[test]
 fn client_command_and_kill() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = open_session();
   let id = session.client_id;
   let (out, _) = run(&server, &mut session, &["CLIENT", "SETNAME", "app"]);
@@ -200,7 +203,7 @@ fn client_command_and_kill() {
 
 #[test]
 fn command_and_info_introspection() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = open_session();
   let (out, _) = run(&server, &mut session, &["COMMAND", "COUNT"]);
   assert!(text(&out).starts_with(':'));
@@ -242,7 +245,7 @@ fn acl_policy_round_trips_through_acl_record() {
 
 #[test]
 fn unknown_command_and_malformed_core_command() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = open_session();
   let (out, _) = run(&server, &mut session, &["NOPE"]);
   assert!(text(&out).starts_with("-ERR unknown command"));
@@ -252,7 +255,7 @@ fn unknown_command_and_malformed_core_command() {
 
 #[test]
 fn echo_round_trips_and_rejects_extra_arguments() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = open_session();
   let (out, _) = run(&server, &mut session, &["ECHO", "hi"]);
   assert_eq!(out, b"$2\r\nhi\r\n");

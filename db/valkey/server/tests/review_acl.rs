@@ -7,7 +7,10 @@ use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{AclPolicy, SessionControl, ValkeyServer, ValkeySession};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
-use support::{block_on, snapshot::auth};
+use support::{
+  block_on,
+  snapshot::{auth, server},
+};
 
 fn session(client_id: u64) -> ValkeySession {
   ValkeySession::new(RespVersion::Resp2, client_id, [5; 16], 0)
@@ -57,7 +60,7 @@ fn mset_and_zlexcount_belong_to_their_acl_categories() {
 
 #[test]
 fn command_info_recognizes_mset_and_zlexcount() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut s = session(1);
   let (out, _) = run(&server, &mut s, &["COMMAND", "INFO", "MSET", "ZLEXCOUNT"]);
   assert!(
@@ -69,7 +72,7 @@ fn command_info_recognizes_mset_and_zlexcount() {
 
 #[test]
 fn multi_queues_mset_and_zlexcount() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut s = session(1);
   assert_eq!(run(&server, &mut s, &["MULTI"]).0, b"+OK\r\n");
   let (out, _) = run(&server, &mut s, &["MSET", "k1", "v1", "k2", "v2"]);

@@ -243,7 +243,7 @@ fn auth_plane() -> MariaDbAuth {
   let codec = cluster.codec("anydb").expect("keyspace");
   let store: MariaDbTenantStore =
     TiKvTenantStore::new(KvBackend::Mock(MockTiKvClient::new(cluster, codec)));
-  MariaDbAuth::with_tikv_store(8, store).expect("auth plane")
+  MariaDbAuth::with_tikv_node(8, store, 1, 0).expect("auth plane")
 }
 
 #[hio::test]

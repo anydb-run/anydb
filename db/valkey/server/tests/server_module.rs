@@ -7,12 +7,12 @@ use core::mem::size_of;
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, EngineModuleSpi, IdleSessionSpi};
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{LISTEN_PORT, ValkeyIdle, ValkeyModule, ValkeyServer, ValkeySession};
+use anydb_valkey_server::{LISTEN_PORT, ValkeyIdle, ValkeyModule, ValkeySession};
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
 use support::{
   block_on,
-  snapshot::{ROLE_ID, TENANT_ID, USER, auth},
+  snapshot::{ROLE_ID, TENANT_ID, USER, auth, server},
 };
 
 fn login_req<'a>(role_name: &'a str, database_name: &'a str) -> EngineLoginReq<'a> {
@@ -36,7 +36,7 @@ fn module_binds_valkey_contract() {
 
 #[test]
 fn server_defaults_to_resp2() {
-  let server = ValkeyServer::default();
+  let server = server();
   assert_eq!(server.version(), RespVersion::Resp2);
 }
 

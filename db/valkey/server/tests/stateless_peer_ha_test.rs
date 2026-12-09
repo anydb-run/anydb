@@ -87,8 +87,15 @@ fn spawn_peer_node(shared: &SharedMockValkey, node_id: u64) -> (SocketAddr, Shut
 
   // Each peer owns an independent auth plane, session table, and Lua registry;
   // only the backing storage cluster (`shared`) is shared across nodes.
-  let auth = ValkeyAuth::with_tikv_default(16, shared.tenant_store("valkey"), "default", None)
-    .expect("local auth");
+  let auth = ValkeyAuth::with_tikv_default(
+    16,
+    shared.tenant_store("valkey"),
+    "default",
+    None,
+    u32::try_from(node_id).unwrap_or(1),
+    0,
+  )
+  .expect("local auth");
   let active = ActiveSessionTable::new();
   let server = ValkeyServer::from_shared(Rc::new(auth))
     .with_shared_active_table(Rc::new(active))

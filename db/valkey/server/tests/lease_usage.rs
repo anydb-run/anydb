@@ -1,5 +1,7 @@
 //! SaaS usage accumulation and billing-ring emission of one Valkey session.
 
+#![cfg(feature = "mock")]
+
 mod support;
 
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId};
@@ -8,7 +10,10 @@ use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{ValkeyServer, ValkeySession};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
-use support::{block_on, snapshot::auth};
+use support::{
+  block_on,
+  snapshot::{auth, server_with_store},
+};
 
 fn session() -> ValkeySession {
   ValkeySession::new(RespVersion::Resp2, 3, [1; 16], 0)
@@ -60,7 +65,7 @@ fn usage_ring_receives_flushed_slice() {
 
 #[test]
 fn execute_counts_the_served_command() {
-  let server = ValkeyServer::default();
+  let server = server_with_store();
   let mut session = session();
   let source = AbortSource::new();
   let arg_li = vec![b"GET".to_vec(), b"key".to_vec()];

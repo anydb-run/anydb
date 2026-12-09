@@ -9,7 +9,10 @@ use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{SessionControl, ValkeyIdle, ValkeyServer, ValkeySession};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
-use support::{block_on, snapshot::auth};
+use support::{
+  block_on,
+  snapshot::{auth, server},
+};
 
 fn session(id: u64) -> ValkeySession {
   ValkeySession::new(RespVersion::Resp2, id, [2; 16], 0)
@@ -42,7 +45,7 @@ fn key_event(key: &[u8]) -> WatchEvent {
 
 #[test]
 fn multi_exec_commits_queued_commands() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(21);
   assert_eq!(run(&server, &mut session, &["MULTI"]).0, b"+OK\r\n");
   assert_eq!(run(&server, &mut session, &["PING"]).0, b"+QUEUED\r\n");
@@ -54,7 +57,7 @@ fn multi_exec_commits_queued_commands() {
 
 #[test]
 fn unknown_command_marks_the_transaction_dirty() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(22);
   run(&server, &mut session, &["MULTI"]);
   let (out, _) = run(&server, &mut session, &["NOSUCHCOMMAND"]);
@@ -68,7 +71,7 @@ fn unknown_command_marks_the_transaction_dirty() {
 
 #[test]
 fn arity_error_marks_the_transaction_dirty() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(23);
   run(&server, &mut session, &["MULTI"]);
   let (out, _) = run(&server, &mut session, &["GET"]);
@@ -79,7 +82,7 @@ fn arity_error_marks_the_transaction_dirty() {
 
 #[test]
 fn watched_conflict_aborts_exec_with_a_null_array() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(24);
   assert_eq!(run(&server, &mut session, &["WATCH", "k"]).0, b"+OK\r\n");
   run(&server, &mut session, &["MULTI"]);
@@ -93,7 +96,7 @@ fn watched_conflict_aborts_exec_with_a_null_array() {
 
 #[test]
 fn watched_conflict_aborts_exec_with_resp3_null() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(25);
   run(&server, &mut session, &["HELLO", "3"]);
   run(&server, &mut session, &["WATCH", "k"]);
@@ -106,7 +109,7 @@ fn watched_conflict_aborts_exec_with_resp3_null() {
 
 #[test]
 fn cdc_event_aborts_a_watched_transaction() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(26);
   run(&server, &mut session, &["WATCH", "k"]);
   run(&server, &mut session, &["MULTI"]);
@@ -118,7 +121,7 @@ fn cdc_event_aborts_a_watched_transaction() {
 
 #[test]
 fn watch_inside_multi_is_rejected_without_aborting() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(27);
   run(&server, &mut session, &["MULTI"]);
   let (out, _) = run(&server, &mut session, &["WATCH", "k"]);
@@ -130,7 +133,7 @@ fn watch_inside_multi_is_rejected_without_aborting() {
 
 #[test]
 fn nested_multi_is_rejected() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(28);
   run(&server, &mut session, &["MULTI"]);
   let (out, _) = run(&server, &mut session, &["MULTI"]);
@@ -141,7 +144,7 @@ fn nested_multi_is_rejected() {
 
 #[test]
 fn discard_drops_the_queue_and_the_watch_set() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(29);
   run(&server, &mut session, &["WATCH", "k"]);
   run(&server, &mut session, &["MULTI"]);
@@ -158,7 +161,7 @@ fn discard_drops_the_queue_and_the_watch_set() {
 
 #[test]
 fn unwatch_clears_every_watched_key() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(30);
   run(&server, &mut session, &["WATCH", "k"]);
   assert_eq!(run(&server, &mut session, &["UNWATCH"]).0, b"+OK\r\n");
@@ -171,7 +174,7 @@ fn unwatch_clears_every_watched_key() {
 
 #[test]
 fn queued_unwatch_replays_as_ok() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(34);
   run(&server, &mut session, &["MULTI"]);
   assert_eq!(run(&server, &mut session, &["UNWATCH"]).0, b"+QUEUED\r\n");
@@ -193,7 +196,7 @@ fn acl_denied_queued_command_marks_the_transaction_dirty() {
 
 #[test]
 fn select_clears_the_transaction_and_watch_state() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(31);
   run(&server, &mut session, &["WATCH", "k"]);
   run(&server, &mut session, &["SELECT", "1"]);
@@ -206,7 +209,7 @@ fn select_clears_the_transaction_and_watch_state() {
 
 #[test]
 fn open_transaction_and_watch_block_dehydration() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut watcher = session(32);
   assert!(watcher.is_clean_idle());
   run(&server, &mut watcher, &["WATCH", "k"]);
@@ -221,7 +224,7 @@ fn open_transaction_and_watch_block_dehydration() {
 
 #[test]
 fn subscription_commands_are_rejected_inside_multi() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(36);
   run(&server, &mut session, &["MULTI"]);
   let (out, _) = run(&server, &mut session, &["SUBSCRIBE", "a", "b"]);
@@ -232,7 +235,7 @@ fn subscription_commands_are_rejected_inside_multi() {
 
 #[test]
 fn quit_inside_multi_closes_without_queueing() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(38);
   run(&server, &mut session, &["MULTI"]);
   let (out, control) = run(&server, &mut session, &["QUIT"]);
@@ -242,7 +245,7 @@ fn quit_inside_multi_closes_without_queueing() {
 
 #[test]
 fn reset_with_extra_arguments_marks_the_transaction_dirty() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(39);
   run(&server, &mut session, &["MULTI"]);
   let (out, _) = run(&server, &mut session, &["RESET", "extra"]);
@@ -268,7 +271,7 @@ fn acl_denied_queued_channel_uses_the_channel_error() {
 
 #[test]
 fn reset_restores_the_initial_dialect_and_database() {
-  let server = ValkeyServer::default();
+  let server = server();
   let mut session = session(37);
   run(&server, &mut session, &["HELLO", "3"]);
   run(&server, &mut session, &["SELECT", "2"]);

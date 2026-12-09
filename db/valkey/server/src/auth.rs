@@ -10,15 +10,18 @@
 use core::{cell::RefCell, fmt, result::Result as CoreResult};
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, NodeId, RoleId,
-  RoleScope, TenantId, TimeoutBudget, TimeoutCeiling, Tso,
+  AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, TenantId,
+  TimeoutBudget,
 };
+#[cfg(feature = "mock")]
+use anydb_base::{RoleScope, TimeoutCeiling, Tso};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv::KvBackend;
 use anydb_tenant::{
-  AclRecord, AuthLookup, ConnLeaseStore, EnabledEngineSet, EngineAllocation, TenantLoader,
-  TenantMeta, TenantPlane, TenantRole, TenantSnapshot, TiKvTenantStore,
+  AclRecord, AuthLookup, ConnLeaseStore, TenantLoader, TenantPlane, TenantSnapshot, TiKvTenantStore,
 };
+#[cfg(feature = "mock")]
+use anydb_tenant::{EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
@@ -123,24 +126,11 @@ pub type ValkeyTenantStore = TiKvTenantStore<KvBackend>;
 
 /// Valkey login resolver and connection-slot accounting.
 pub struct ValkeyAuth<L = ValkeyTenantStore, S = ValkeyTenantStore> {
-  plane: Option<TenantPlane<L, S>>,
+  plane: TenantPlane<L, S>,
   binding_li: RefCell<Vec<AclBinding>>,
   user_map: RefCell<UserMap>,
   tenant_map: RefCell<TenantIdMap>,
   default_tenant: Option<LocalHipStr<'static>>,
-}
-
-impl<L, S> Default for ValkeyAuth<L, S> {
-  #[inline]
-  fn default() -> Self {
-    Self {
-      plane: None,
-      binding_li: RefCell::new(Vec::new()),
-      user_map: RefCell::new(UserMap::new()),
-      tenant_map: RefCell::new(TenantIdMap::new()),
-      default_tenant: None,
-    }
-  }
 }
 
 impl<L, S> fmt::Debug for ValkeyAuth<L, S> {
@@ -154,20 +144,38 @@ impl<L, S> fmt::Debug for ValkeyAuth<L, S> {
 }
 
 impl ValkeyAuth<ValkeyTenantStore, ValkeyTenantStore> {
-  /// Creates a plane over one shared TiKV-backed tenant store.
+  /// Creates a plane over one shared TiKV-backed tenant store with a per-worker identity.
+  ///
+  /// `cluster_node_id` is assigned once per compute node and `core_id` must be
+  /// unique within the process, so two worker cores never share one
+  /// `SYS_CONN_LEASE` slice key.
   ///
   /// # Errors
   ///
   /// Returns the tenant cache or worker identity construction failure.
-  pub fn with_tikv_store(cap: usize, store: ValkeyTenantStore) -> CoreResult<Self, Error> {
-    let node_id = NodeId::new(1).ok_or(Error::Protocol("invalid valkey worker id"))?;
-    let plane =
-      TenantPlane::with_store(cap, store.clone(), store, node_id, LeaseOwnerId::generate())
-        .map_err(BaseError::from)?;
+  pub fn with_tikv_node(
+    cap: usize,
+    store: ValkeyTenantStore,
+    cluster_node_id: u32,
+    core_id: u32,
+  ) -> CoreResult<Self, Error> {
+    let plane = TenantPlane::with_node(
+      cap,
+      store.clone(),
+      store,
+      cluster_node_id.max(1),
+      core_id,
+      LeaseOwnerId::generate(),
+    )
+    .map_err(BaseError::from)?;
     Ok(Self::new(plane))
   }
 
   /// Creates a plane seeded with `tenant` and a `default` Valkey role.
+  ///
+  /// This in-memory snapshot exists only for the standalone `--mock` daemon and
+  /// the multi-peer HA suites; a production listener must load `<prefix>_sys`
+  /// through [`Self::with_tikv_node`] instead of shadowing it.
   ///
   /// When `password` is `None` or empty, the `default` user accepts connections
   /// without explicit authentication (`nopass`).
@@ -175,13 +183,17 @@ impl ValkeyAuth<ValkeyTenantStore, ValkeyTenantStore> {
   /// # Errors
   ///
   /// Returns the tenant cache or worker identity construction failure.
+  #[cfg(feature = "mock")]
   pub fn with_tikv_default(
     cap: usize,
     store: ValkeyTenantStore,
     tenant: &str,
     password: Option<&str>,
+    cluster_node_id: u32,
+    core_id: u32,
   ) -> CoreResult<Self, Error> {
-    let auth = Self::with_tikv_store(cap, store)?.with_default_tenant(tenant.to_owned());
+    let auth = Self::with_tikv_node(cap, store, cluster_node_id, core_id)?
+      .with_default_tenant(tenant.to_owned());
     let tenant_id = TenantId::new(1);
     let mut enabled = EnabledEngineSet::NONE;
     enabled.insert(EngineKind::Valkey);
@@ -247,12 +259,19 @@ impl<L, S> ValkeyAuth<L, S> {
   #[must_use]
   pub fn new(plane: TenantPlane<L, S>) -> Self {
     Self {
-      plane: Some(plane),
+      plane,
       binding_li: RefCell::new(Vec::new()),
       user_map: RefCell::new(UserMap::new()),
       tenant_map: RefCell::new(TenantIdMap::new()),
       default_tenant: None,
     }
+  }
+
+  /// Tenant plane shared with the other listeners of this core.
+  #[inline]
+  #[must_use]
+  pub fn plane(&self) -> &TenantPlane<L, S> {
+    &self.plane
   }
 
   /// Binds a deployment tenant used when no routing hint is present.
@@ -477,9 +496,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
       .user_map
       .borrow_mut()
       .retain(|(tenant, _), _| tenant != &tenant_name);
-    if let Some(plane) = &self.plane {
-      plane.install_snapshot(snapshot);
-    }
+    self.plane.install_snapshot(snapshot);
     Ok(())
   }
 
@@ -509,30 +526,28 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
     if let Some(tid) = self.tenant_map.borrow().get(tenant_name).copied() {
       return Ok((tid, LocalHipStr::from(tenant_name.to_owned())));
     }
-    let Some(plane) = self.plane.as_ref() else {
-      return Err(Error::Auth);
-    };
     let route_default = EngineLoginReq {
       role_name: "default",
       tenant_hint: Some(tenant_name),
       ..effective
     };
-    let lookup = match EngineAuthSpi::resolve_auth(plane, &route_default, timeout, abort).await {
-      Ok(auth) => auth,
-      Err(err) => {
-        if resolved.role_name.eq_ignore_ascii_case("default") {
-          return Err(Error::from(err));
+    let lookup =
+      match EngineAuthSpi::resolve_auth(&self.plane, &route_default, timeout, abort).await {
+        Ok(auth) => auth,
+        Err(err) => {
+          if resolved.role_name.eq_ignore_ascii_case("default") {
+            return Err(Error::from(err));
+          }
+          let route_role = EngineLoginReq {
+            role_name: resolved.role_name,
+            tenant_hint: Some(tenant_name),
+            ..effective
+          };
+          EngineAuthSpi::resolve_auth(&self.plane, &route_role, timeout, abort)
+            .await
+            .map_err(Error::from)?
         }
-        let route_role = EngineLoginReq {
-          role_name: resolved.role_name,
-          tenant_hint: Some(tenant_name),
-          ..effective
-        };
-        EngineAuthSpi::resolve_auth(plane, &route_role, timeout, abort)
-          .await
-          .map_err(Error::from)?
-      }
-    };
+      };
     let tid = lookup.identity.tenant_id;
     let name = lookup.identity.tenant_name;
     self.tenant_map.borrow_mut().insert(name.clone(), tid);
@@ -561,11 +576,8 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
     if abort.is_aborted() {
       return Err(BaseError::Canceled.into());
     }
-    let Some(plane) = self.plane.as_ref() else {
-      return Err(Error::Auth);
-    };
     let effective = self.effective_req(req);
-    let auth_res = EngineAuthSpi::resolve_auth(plane, &effective, timeout, abort)
+    let auth_res = EngineAuthSpi::resolve_auth(&self.plane, &effective, timeout, abort)
       .await
       .map_err(Error::from);
     let (auth, credential, policy) = match auth_res {
@@ -616,7 +628,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
           tenant_hint: explicit_tenant.or(effective.tenant_hint),
           ..effective
         };
-        let mut base_auth = EngineAuthSpi::resolve_auth(plane, &fallback, timeout, abort)
+        let mut base_auth = EngineAuthSpi::resolve_auth(&self.plane, &fallback, timeout, abort)
           .await
           .map_err(Error::from)?;
         let runtime = self
@@ -680,17 +692,11 @@ impl<L: TenantLoader, S: ConnLeaseStore> EngineAuthSpi for ValkeyAuth<L, S> {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> CoreResult<ConnLease, BaseError> {
-    let Some(plane) = self.plane.as_ref() else {
-      return Err(BaseError::Auth);
-    };
-    EngineAuthSpi::acquire_conn_lease(plane, &lookup.auth, timeout, abort).await
+    EngineAuthSpi::acquire_conn_lease(&self.plane, &lookup.auth, timeout, abort).await
   }
 
   async fn release_conn_lease(&self, lease: ConnLease) -> CoreResult<(), BaseError> {
-    let Some(plane) = self.plane.as_ref() else {
-      return Err(BaseError::Auth);
-    };
-    EngineAuthSpi::release_conn_lease(plane, lease).await
+    EngineAuthSpi::release_conn_lease(&self.plane, lease).await
   }
 }
 
