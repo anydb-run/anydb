@@ -6,7 +6,7 @@ use super::*;
 pub(crate) fn recompute_generated_with_host(
   meta: &TableMeta,
   row: &mut RowImage,
-  host: &mut PlSessionHost,
+  host: &mut EmbedRoutineHost,
 ) -> Result<(), Tier2Error> {
   for (idx, col) in meta.column_li.iter().enumerate() {
     if col.dropped || col.attgenerated == GeneratedKind::None {

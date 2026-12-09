@@ -284,7 +284,7 @@ pub(super) fn build_plugin_reg_for_query(
   engine: &EngineCtx,
   tenant_id: TenantId,
   db_id: DatabaseId,
-  pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
+  udf_eval: Option<&Rc<crate::pl_host::SqlUdfEval>>,
   guc: &HashMap<String, String>,
 ) -> Rc<RefCell<PluginRegistry>> {
   let scope = PluginScope::new(tenant_id, db_id);
@@ -294,7 +294,7 @@ pub(super) fn build_plugin_reg_for_query(
   // registry would let one session's GUC escape into sibling sessions.
   let mut merged = engine.plugin_reg.borrow().scoped_view(scope);
   for routine in sql_li {
-    merged.register_func(build_sql_udf_plugin_def(&routine, pl_host_cell.clone()));
+    merged.register_func(build_sql_udf_plugin_def(&routine, udf_eval.cloned()));
   }
   // Overlay this session's GUC values on the per-query copy. Plugins resolve
   // GUCs through the registry, so a per-query copy keeps one tenant's values
@@ -307,121 +307,31 @@ pub(super) fn build_plugin_reg_for_query(
 
 pub(super) fn build_sql_udf_plugin_def(
   routine: &SqlRoutine,
-  pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
+  udf_eval: Option<Rc<crate::pl_host::SqlUdfEval>>,
 ) -> PluginFuncDef {
-  let vol = match routine.volatile {
-    'i' => PluginVolatility::Immutable,
-    's' => PluginVolatility::Stable,
-    _ => PluginVolatility::Volatile,
-  };
-  let body = routine.exec_body.clone();
-  let runtime_key = routine.runtime_key();
-  if routine.returns_set {
-    let cell = pl_host_cell;
-    PluginFuncDef::set_returning(
-      runtime_key,
-      routine.arg_ty_li.clone(),
-      routine.ret_ty,
-      Rc::new(move |arg_li, ctx| {
-        let row_li = run_sql_udf_body(&body, arg_li, cell.as_ref(), ctx)?;
-        Ok(row_li)
-      }),
-    )
-    .with_out_col_li(routine.out_col_li.clone())
-    .with_strict(routine.strict)
-    .with_volatility(vol)
-  } else {
-    let cell = pl_host_cell;
-    PluginFuncDef::scalar(
-      runtime_key,
-      routine.arg_ty_li.clone(),
-      routine.ret_ty,
-      Rc::new(move |arg_li, ctx| {
-        let mut row_li = run_sql_udf_body(&body, arg_li, cell.as_ref(), ctx)?;
-        Ok(
-          row_li
-            .drain(..)
-            .next()
-            .and_then(|mut col_li| col_li.drain(..).next())
-            .unwrap_or(OwnedDatum::Null),
-        )
-      }),
-    )
-    .with_strict(routine.strict)
-    .with_volatility(vol)
-  }
-}
-
-/// Runs one `LANGUAGE sql` body against a plugin host.
-///
-/// The host is generic so the function body stays monomorphic; the plugin SPI
-/// handler type fixes the caller side as a trait object, which is the only
-/// dynamic dispatch on this path.
-pub(super) fn run_sql_udf_body<H: PluginHost + ?Sized>(
-  body: &str,
-  arg_li: &[OwnedDatum],
-  pl_host_cell: Option<&Rc<RefCell<PlSessionHost>>>,
-  ctx: &mut H,
-) -> PluginResult<Vec<Vec<OwnedDatum>>> {
-  if let Some(cell) = pl_host_cell {
-    let mut host = cell.borrow_mut();
-    host.push_sp().map_err(|err| pl_err_to_plugin(&err))?;
-    let mut last_row_li = Vec::new();
-    for stmt in util::split_sql_stmt_li(body) {
-      let trimmed = stmt.trim();
-      if trimmed.is_empty() {
-        continue;
-      }
-      match host.execute_sql(trimmed, arg_li) {
-        Ok(outcome) => last_row_li = outcome.row_li,
-        Err(err) => {
-          let _ = host.rollback_sp();
-          return Err(pl_err_to_plugin(&err));
-        }
-      }
+  match udf_eval {
+    Some(eval) => crate::pl_host::build_udf_def(routine, eval),
+    None => {
+      let runtime_key = routine.runtime_key();
+      let vol = match routine.volatile {
+        'i' => PluginVolatility::Immutable,
+        's' => PluginVolatility::Stable,
+        _ => PluginVolatility::Volatile,
+      };
+      PluginFuncDef::scalar(
+        runtime_key,
+        routine.arg_ty_li.clone(),
+        routine.ret_ty,
+        Rc::new(|_arg_li, _ctx| {
+          Err(plugin_err(
+            "0A000",
+            "LANGUAGE sql routine requires the session expression host",
+          ))
+        }),
+      )
+      .with_strict(routine.strict)
+      .with_volatility(vol)
     }
-    host.release_sp().map_err(|err| pl_err_to_plugin(&err))?;
-    return Ok(last_row_li);
-  }
-  let mut last_row_li = Vec::new();
-  for stmt in util::split_sql_stmt_li(body) {
-    let trimmed = stmt.trim();
-    if trimmed.is_empty() {
-      continue;
-    }
-    let res = ctx.exec_sql(trimmed, false, 0)?;
-    last_row_li = res.row_li.into_iter().map(|r| r.value_li).collect();
-  }
-  Ok(last_row_li)
-}
-
-fn pl_err_to_plugin(err: &anydb_plpgsql::Error) -> PluginErr {
-  if matches!(err, Error::SequenceRefill) {
-    return plugin_err("XXS01", "sequence refill required");
-  }
-  plugin_err(static_sqlstate(&err.sqlstate()), err.to_string())
-}
-
-pub(super) fn static_sqlstate(code: &str) -> &'static str {
-  match code {
-    "XXA01" => "XXA01",
-    "54001" => "54001",
-    "42883" => "42883",
-    "42601" => "42601",
-    "42P01" => "42P01",
-    "22012" => "22012",
-    "22000" => "22000",
-    "22023" => "22023",
-    "23502" => "23502",
-    "23503" => "23503",
-    "23505" => "23505",
-    "23514" => "23514",
-    "42804" => "42804",
-    "55P03" => "55P03",
-    "0A000" => "0A000",
-    "21000" => "21000",
-    "P0001" => "P0001",
-    _ => "XX000",
   }
 }
 
@@ -437,6 +347,7 @@ pub(crate) fn build_sys_host_for_part(
   guc: &HashMap<String, String>,
   backend_pid: i32,
   budget: TimeoutBudget,
+  listening_channel_li: &[String],
 ) -> Rc<PgHost> {
   let source = build_snapshot_source(engine, auth, catalog);
   let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
@@ -462,6 +373,7 @@ pub(crate) fn build_sys_host_for_part(
     }
   }
   let sys_ctx = sys_ctx
+    .with_listening_channel_li(listening_channel_li.to_vec())
     .with_usage(UsageSnapshot::default())
     .with_advisory_remote(engine.advisory_remote(
       auth.tenant_id,
@@ -485,10 +397,19 @@ pub(crate) fn build_sys_host_for_part(
 pub(super) fn build_sys_host_with_pl(
   ctx: &BridgeCtx<'_>,
   spi_cb: Option<SpiExecFn>,
-  pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
 ) -> Option<Rc<PgHost>> {
-  let catalog = ctx.catalog?;
-  let source = build_snapshot_source(ctx.engine, ctx.auth, catalog);
+  let catalog = ctx.catalog.clone()?;
+  let source = build_snapshot_source(ctx.engine.as_ref(), &ctx.auth, catalog.as_ref());
+  let udf_eval = crate::pl_host::SqlUdfEval::new(
+    Rc::clone(&ctx.engine),
+    &ctx.auth,
+    Rc::clone(&catalog),
+    ctx.guc,
+    &ctx.listening_channel_li,
+    ctx.backend_pid,
+    ctx.budget,
+    ctx.stmt_now_micro,
+  );
   let host_guc = Rc::clone(&ctx.engine.plugin_host);
   let staged_guc = Rc::clone(&ctx.guc_update_li);
   let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {
@@ -502,10 +423,10 @@ pub(super) fn build_sys_host_with_pl(
     host_guc.sync_guc_to_abi(name, value);
   });
   let plugin_reg = build_plugin_reg_for_query(
-    ctx.engine,
+    ctx.engine.as_ref(),
     ctx.auth.tenant_id,
     ctx.auth.db_id,
-    pl_host_cell,
+    Some(&udf_eval),
     ctx.guc,
   );
   let sys_ctx = ctx.sys_context(now_sec());
@@ -523,9 +444,8 @@ pub(super) fn build_sys_host_if_needed_with_pl(
   ctx: &BridgeCtx<'_>,
   plan: &PlanRef<'_>,
   spi_cb: Option<SpiExecFn>,
-  pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
 ) -> Option<Rc<PgHost>> {
   plan_needs_sys_host(plan)
-    .then(|| build_sys_host_with_pl(ctx, spi_cb, pl_host_cell))
+    .then(|| build_sys_host_with_pl(ctx, spi_cb))
     .flatten()
 }

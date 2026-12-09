@@ -172,8 +172,8 @@ impl EmbedSqlSession {
       let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
       let guc_update_li = Rc::new(RefCell::new(Vec::new()));
       let bridge = BridgeCtx {
-        engine: &self.engine,
-        auth: &self.auth,
+        engine: Rc::clone(&self.engine),
+        auth: self.auth.clone(),
         login_role_name: self.login_auth.role_name.as_str(),
         bypass_rls: self.bypass_rls,
         txn: txn_rc,
@@ -182,7 +182,7 @@ impl EmbedSqlSession {
         stmt_now_micro: self.stmt_now_micro,
         gin_pending: Rc::clone(&self.gin_pending),
         gin_pushdown_ok,
-        catalog: Some(catalog.as_ref()),
+        catalog: Some(Rc::clone(&catalog)),
         guc: &self.guc,
         guc_update_li: Rc::clone(&guc_update_li),
         budget,
@@ -198,6 +198,7 @@ impl EmbedSqlSession {
           self.auth.tenant_id,
           self.auth.db_id,
         ),
+        tier2_id: self.tier2_id,
       };
 
       let root = plan.root();

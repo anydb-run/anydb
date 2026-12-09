@@ -69,7 +69,7 @@ use super::{
 };
 use crate::{
   engine::{DEFAULT_SCHEMA_ID, EngineCtx, auto_id_key_for_column},
-  pl_host::{PlMemTable, PlSessionHost},
+  pl_host::EmbedRoutineHost,
   tier2::{
     AfterRowReq, BeforeRowReq, GinPending, HioSpill, StmtTriggerReq, Tier2State,
     datum_to_part_value, recompute_generated_with_host,
@@ -86,7 +86,6 @@ mod encode;
 mod insert;
 mod merge;
 mod partition;
-mod pl_host_bridge;
 mod returning;
 mod target;
 mod trigger;
@@ -110,8 +109,6 @@ use encode::{
 use insert::{InsertReq, run_insert};
 use merge::run_merge;
 use partition::{collect_target_store_li, resolve_target_partition};
-use pl_host_bridge::{PlHostBaseline, PlHostBuildReq, build_pl_host_scoped, flush_pl_host_scoped};
-pub(crate) use pl_host_bridge::{build_pl_host, flush_pl_host};
 pub(crate) use returning::append_sys_col;
 use returning::{ReturningReq, combine_extra_row_li, returning_row};
 use target::{LockRefreshReq, TargetFetchReq, load_dml_target_row_li, lock_and_refresh_dml_row};
@@ -192,17 +189,6 @@ pub(super) fn txn_xid(txn: &SqlTxn) -> u32 {
     .max(1)
 }
 
-/// Configuration for building one synchronous PL/pgSQL host.
-#[derive(Clone, Copy)]
-pub(crate) struct PlHostCfg {
-  /// Whether to load every row of the database tables.
-  pub full_snapshot: bool,
-  /// Statement budget forwarded to catalog reads and sequence refills.
-  pub budget: TimeoutBudget,
-  /// Statement timestamp shared by every host expression.
-  pub now_micro: i64,
-}
-
 /// Executes `INSERT`, `UPDATE`, `DELETE`, `MERGE`, or `COPY` plans.
 pub(crate) async fn run_dml(
   bridge: &BridgeCtx<'_>,
@@ -233,7 +219,7 @@ pub(crate) async fn run_dml(
     param_li: param_li.to_vec(),
     ..SlotValue::default()
   };
-  let (ext_pl_host, sys_host) = pinned(|| prepare_exec_host(bridge, &plan_ref)).await?;
+  let (sys_host, _spi_cache) = pinned(|| prepare_exec_host(bridge, &plan_ref)).await?;
   let out = match node {
     PlanNode::Insert(insert) => {
       Box::pin(run_insert(InsertReq {
@@ -284,10 +270,7 @@ pub(crate) async fn run_dml(
     }
     _ => Err(internal("unexpected DML node")),
   }?;
-  // Release the system host (which keeps a clone of the PL host cell) before
-  // flushing, otherwise the staged SPI write set is dropped silently.
   drop(sys_host);
-  pinned(|| flush_exec_host(bridge, ext_pl_host)).await?;
   Ok(out)
 }
 

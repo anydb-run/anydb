@@ -82,7 +82,7 @@ pub use util::*;
 use crate::{
   catalog_store::LoadedDb,
   engine::{EngineCtx, SequenceEvalGuard},
-  pl_host::PlSessionHost,
+  pl_host::EmbedRoutineHost,
   sql::{
     dml::coerce_for_column,
     resolve_type_and_elem,

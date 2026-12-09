@@ -252,147 +252,76 @@ impl EmbedSqlSession {
       }
       _ => (self.auth.clone(), self.bypass_rls),
     };
-    let (res, host_commit, host_rollback, pending_ddl_li) = {
-      let mut guard = txn_rc.lock().await;
-      let mut host = build_pl_host(
-        &self.engine,
-        &routine_auth,
-        routine_bypass,
-        &mut guard,
-        dml::PlHostCfg {
-          full_snapshot: true,
-          budget,
-          now_micro: self.stmt_now_micro,
-        },
-        &self.guc,
-      )
-      .await?;
-      let eval_guard = SequenceEvalGuard::new(Rc::clone(&self.engine.sequence));
-      let scalar = loop {
-        let res = match routine {
-          Some(name) => self
-            .engine
-            .tier2
-            .invoke_function_with_host(
-              self.auth.tenant_id,
-              self.auth.db_id,
-              name,
-              &arg_li,
-              &mut host,
-            )
-            .await
-            .unwrap_or_else(|| {
-              Err(Tier2Error::message(format!(
-                "function \"{name}\" does not exist"
-              )))
-            })
-            .map(|cr| cr.scalar),
-          None => self
-            .engine
-            .tier2
-            .run_do_with_host(text, &mut host)
-            .await
-            .map(|_| None),
-        };
-        match res {
-          Ok(scalar) => break scalar,
-          Err(Tier2Error::SequenceRefill) => {
-            if let Err(err) = self.engine.refill_sequence_pending(budget).await {
-              return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()));
-            }
-            self.engine.sequence.borrow_mut().reset_eval_cursor();
-            // A fresh host discards every staged write and notice from the
-            // interrupted attempt before the routine is rerun.
-            host = build_pl_host(
-              &self.engine,
-              &routine_auth,
-              routine_bypass,
-              &mut guard,
-              dml::PlHostCfg {
-                full_snapshot: true,
-                budget,
-                now_micro: self.stmt_now_micro,
-              },
-              &self.guc,
-            )
-            .await?;
-          }
-          Err(err) => return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string())),
-        }
-      };
-      drop(eval_guard);
-      flush_pl_host(
-        &self.engine,
-        &mut host,
-        &mut guard,
-        &self.gin_pending,
-        budget,
-      )
-      .await?;
-      let pending_ddl_li = if host.txn_rollback {
-        Vec::new()
-      } else {
-        take(&mut host.pending_ddl_li)
-      };
-      (
-        Ok(scalar),
-        host.txn_commit,
-        host.txn_rollback,
-        pending_ddl_li,
-      )
-    };
-    if !host_rollback && !pending_ddl_li.is_empty() {
-      // `SECURITY DEFINER` routines must run their queued utility statements
-      // with the definer identity, not the caller's.
-      let caller_auth = replace(&mut self.auth, routine_auth.clone());
-      // In autocommit mode `dispatch` would otherwise commit after the first
-      // queued DDL, leaving earlier DML and DDL durable if a later one fails.
-      // Defer the commit until every queued statement has succeeded.
-      self.defer_autocommit = true;
-      // Catalog writes of a DDL are durable immediately, so reject
-      // deterministic duplicate or malformed statements before any of them
-      // runs. Otherwise an earlier DDL would survive a later failure.
-      let mut ddl_err = ddl::preflight_ddl_li(&self.engine, &routine_auth, &pending_ddl_li).err();
-      if ddl_err.is_none() {
-        for ddl_sql in pending_ddl_li {
-          if let Err(diag) = Box::pin(self.dispatch(DispatchReq {
-            sql: &ddl_sql,
-            budget,
-            abort,
-            max_row: None,
-            param_li: Vec::new(),
-            result_fmt_li: &[],
-          }))
+    let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+    let mut host = EmbedRoutineHost::new(HostReq {
+      engine: Rc::clone(&self.engine),
+      auth: routine_auth.clone(),
+      login_role_name: self.login_auth.role_name.to_string(),
+      bypass_rls: routine_bypass,
+      catalog,
+      txn: Rc::clone(&txn_rc),
+      gin_pending: Rc::clone(&self.gin_pending),
+      guc: self.guc.clone(),
+      guc_update_li: Rc::new(RefCell::new(Vec::new())),
+      effect: Rc::new(RefCell::new(EvalEffect::default())),
+      listening_channel_li: self.engine.tier2.listening_channel_li(
+        self.tier2_id,
+        self.auth.tenant_id,
+        self.auth.db_id,
+      ),
+      backend_pid: self.backend_pid(),
+      tier2_id: self.tier2_id,
+      stmt_now_micro: self.stmt_now_micro,
+      budget,
+      abort: abort.clone(),
+      lock_timeout_ms: self.effective_timeout().lock_ms,
+      txn_start_ts: 0,
+      overlay_empty: false,
+    });
+    let cfg = CallCfg::top_level_call(explicit);
+    let eval_guard = SequenceEvalGuard::new(Rc::clone(&self.engine.sequence));
+    let scalar = loop {
+      let res = match routine {
+        Some(name) => self
+          .engine
+          .tier2
+          .invoke_function_with_host(
+            self.auth.tenant_id,
+            self.auth.db_id,
+            name,
+            &arg_li,
+            &mut host,
+            cfg,
+          )
           .await
-          {
-            ddl_err = Some(diag);
-            break;
+          .unwrap_or_else(|| {
+            Err(Tier2Error::message(format!(
+              "function \"{name}\" does not exist"
+            )))
+          })
+          .map(|cr| cr.scalar),
+        None => self
+          .engine
+          .tier2
+          .run_do_with_host(text, &mut host, cfg)
+          .await
+          .map(|_| None),
+      };
+      match res {
+        Ok(scalar) => break scalar,
+        Err(Tier2Error::SequenceRefill) => {
+          if let Err(err) = self.engine.refill_sequence_pending(budget).await {
+            return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()));
           }
+          self.engine.sequence.borrow_mut().reset_eval_cursor();
         }
+        Err(err) => return Err(Box::new(err.to_diag())),
       }
-      self.defer_autocommit = false;
-      self.auth = caller_auth;
-      if let Some(diag) = ddl_err {
-        // In autocommit mode the routine transaction is still open, so a
-        // failed DDL must roll back the preceding DML as one statement.
-        if !explicit {
-          if let Some(rc) = self.txn.take() {
-            let _ = rc.lock().await.rollback().await;
-          }
-          self.release_xact_advisory().await;
-          self.gin_discard();
-          self.clear_pending_routine();
-          self.notify_buf.rollback();
-          self.restore_local_guc();
-          self.finish_plugin_txn(false, budget).await;
-          self.txn_read_only = false;
-          self.cursor.clear();
-          self.txn_start = None;
-          self.txn_state = TransactionStatus::Idle;
-        }
-        return Err(diag);
-      }
-    }
+    };
+    drop(eval_guard);
+    let host_commit = host.txn_commit;
+    let host_rollback = host.txn_rollback;
+    let res = Ok(scalar);
     if host_rollback {
       if let Some(rc) = self.txn.take() {
         let _ = rc.lock().await.rollback().await;

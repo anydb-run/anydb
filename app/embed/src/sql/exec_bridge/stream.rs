@@ -14,7 +14,6 @@ use crate::sql::{GucWrite, dml::run_dml};
 pub(crate) struct PortalStream {
   pub(crate) exec: PhysExec,
   pub(crate) exec_ctx: ExecContext<PgDialect, PgSysViewProvider>,
-  pub(crate) pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
   pub(crate) guc_update_li: Rc<RefCell<Vec<GucWrite>>>,
   pub(crate) eval_effect: Rc<RefCell<EvalEffect>>,
   pub(crate) explicit: bool,
@@ -60,7 +59,7 @@ pub(crate) async fn prepare_query_stream_rc(
   param_li: Vec<OwnedDatum>,
   init: StreamInit,
 ) -> PgResult<PortalStream> {
-  let (pl_host_cell, sys_host) = {
+  let (sys_host, _spi_cache) = {
     let plan_ref = PlanIr::as_ref(&plan_rc);
     pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
   };
@@ -96,7 +95,6 @@ pub(crate) async fn prepare_query_stream_rc(
   Ok(PortalStream {
     exec,
     exec_ctx,
-    pl_host_cell,
     guc_update_li: Rc::clone(&ctx.guc_update_li),
     eval_effect: Rc::clone(&ctx.effect),
     explicit: init.explicit,

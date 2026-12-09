@@ -21,8 +21,8 @@ pub(crate) type GucUpdateLi = Rc<RefCell<Vec<GucWrite>>>;
 
 /// Shared execution inputs passed from the session into query compilation.
 pub(crate) struct BridgeCtx<'a> {
-  pub engine: &'a EngineCtx,
-  pub auth: &'a SessionIdentity,
+  pub engine: Rc<EngineCtx>,
+  pub auth: SessionIdentity,
   /// Immutable login role name exposed as `session_user` after `SET ROLE`.
   pub login_role_name: &'a str,
   pub bypass_rls: bool,
@@ -35,7 +35,7 @@ pub(crate) struct BridgeCtx<'a> {
   pub gin_pending: Rc<RefCell<GinPending>>,
   /// Whether the GIN index is consistent with this statement's snapshot.
   pub gin_pushdown_ok: bool,
-  pub catalog: Option<&'a EmbedCatalog>,
+  pub catalog: Option<Rc<EmbedCatalog>>,
   pub guc: &'a HashMap<String, String>,
   /// Session GUC writes staged by plugins during this statement.
   pub guc_update_li: GucUpdateLi,
@@ -63,9 +63,16 @@ pub(crate) struct BridgeCtx<'a> {
   /// `pg_listening_channels()` reads them through the system context, so the
   /// executor never has to reach back into the session.
   pub listening_channel_li: Vec<String>,
+  /// Tier-2 session identifier owning `LISTEN` state.
+  pub tier2_id: u64,
 }
 
 impl BridgeCtx<'_> {
+  /// Builds a live routine host over this bridge when a catalog is available.
+  pub(crate) fn routine_host(&self) -> Option<crate::pl_host::EmbedRoutineHost> {
+    crate::pl_host::HostReq::from_bridge(self).map(crate::pl_host::EmbedRoutineHost::new)
+  }
+
   pub fn table_meta(&self, table_id: TableId) -> PgResult<TableMeta> {
     table_meta_for(self.engine, self.auth, table_id)
   }
@@ -94,7 +101,7 @@ impl BridgeCtx<'_> {
         base.setting_li.push((key.clone(), value.clone()));
       }
     }
-    let role_member_li = self.catalog.map_or_else(Vec::new, |catalog| {
+    let role_member_li = self.catalog.as_deref().map_or_else(Vec::new, |catalog| {
       catalog
         .role_member_li
         .iter()
@@ -183,79 +190,37 @@ pub(crate) async fn execute_query_plan_outer(
   .await
 }
 
-/// Builds an optional PL/SQL host and system-view host when `plan` uses extensions,
-/// `LANGUAGE sql` UDFs, or system views/functions.
+/// Builds an optional system-view host when `plan` uses extensions or system
+/// views/functions.
+///
+/// The C-ABI `SPI_execute` callback is armed only for plans that invoke an
+/// extension function; `LANGUAGE sql` routines evaluate through their bound
+/// expression plans and never need it.
 pub(crate) async fn prepare_exec_host(
   ctx: &BridgeCtx<'_>,
   plan: &PlanRef<'_>,
-) -> PgResult<(Option<Rc<RefCell<PlSessionHost>>>, Option<Rc<PgHost>>)> {
-  let uses_ext = plan_uses_ext(plan);
-  let pl_host_cell = if uses_ext {
-    let mut guard = ctx.txn.lock().await;
-    let host = build_pl_host(
-      ctx.engine,
-      ctx.auth,
-      ctx.bypass_rls,
-      &mut guard,
-      PlHostCfg {
-        full_snapshot: true,
-        budget: ctx.budget,
-        now_micro: ctx.stmt_now_micro,
-      },
-      ctx.guc,
-    )
-    .await?;
-    Some(Rc::new(RefCell::new(host)))
-  } else {
-    None
-  };
-  let spi_cb = pl_host_cell.as_ref().map(|cell| {
-    let pl_ref = Rc::clone(cell);
-    let cb: SpiExecFn = Rc::new(move |sql, _read_only, max_row| {
-      let outcome = {
-        let mut host = pl_ref.borrow_mut();
-        host
-          .execute_sql(sql, &[])
-          .map_err(|err| plugin_err(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-      };
-      Ok(sql_outcome_to_plugin(outcome, max_row))
+) -> PgResult<(Option<Rc<PgHost>>, Option<Rc<RefCell<crate::pl_host::SpiCache>>>)> {
+  let spi_cache = plan_uses_ext(plan).then(|| {
+    Rc::new(RefCell::new(crate::pl_host::SpiCache::new(
+      ctx.auth.clone(),
+      ctx.catalog
+        .clone()
+        .unwrap_or_else(|| Rc::new(crate::engine::EmbedCatalog::default())),
+      ctx.guc.clone(),
+      ctx.budget,
+      ctx.stmt_now_micro,
+    )))
+  });
+  let spi_cb = spi_cache.as_ref().map(|cache| {
+    let cache = Rc::clone(cache);
+    let cb: SpiExecFn = Rc::new(move |sql, read_only, max_row| {
+      let mut cache = cache.borrow_mut();
+      cache.exec(sql, read_only, max_row)
     });
     cb
   });
-  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cb, pl_host_cell.clone());
-  if let (Some(pl_cell), Some(sys)) = (&pl_host_cell, &sys_host)
-    && let Some(nested_sys) = pl_cell.borrow_mut().sys_host_mut().and_then(Rc::get_mut)
-  {
-    nested_sys
-      .provider
-      .set_advisory_remote(sys.provider.advisory_remote_cloned());
-  }
-  Ok((pl_host_cell, sys_host))
-}
-
-/// Flushes dirty PL/SQL host tables back into the active transaction.
-pub(crate) async fn flush_exec_host(
-  ctx: &BridgeCtx<'_>,
-  pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
-) -> PgResult<()> {
-  let Some(cell) = pl_host_cell else {
-    return Ok(());
-  };
-  // A surviving clone means a caller still holds the host, so its staged
-  // writes would be silently lost. Fail loudly instead of returning Ok.
-  let inner = Rc::try_unwrap(cell)
-    .map_err(|_| internal("PL execution host is still borrowed during flush"))?;
-  let mut host = inner.into_inner();
-  let mut guard = ctx.txn.lock().await;
-  flush_pl_host(
-    ctx.engine,
-    &mut host,
-    &mut guard,
-    &ctx.gin_pending,
-    ctx.budget,
-  )
-  .await?;
-  Ok(())
+  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cb);
+  Ok((sys_host, spi_cache))
 }
 
 /// One executor pull result.
@@ -293,10 +258,6 @@ async fn execute_query_plan_rc_outer(
   outer: Option<OuterRowCell>,
 ) -> PgResult<Vec<DataRow>> {
   Box::pin(async move {
-    let (pl_host_cell, sys_host) = {
-      let plan_ref = PlanIr::as_ref(&plan_rc);
-      pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
-    };
     // Data-modifying CTEs must run once, before the statement that reads
     // their `RETURNING` rows.
     let mut cte_state: CteStateMap = HashMap::default();
@@ -304,47 +265,65 @@ async fn execute_query_plan_rc_outer(
       let out = Box::pin(run_dml(ctx, &plan_rc, cte_plan, &param_li, false, "")).await?;
       cte_state.insert(cte_plan, Rc::new(RefCell::new(Some(out.row_li))));
     }
-    let gin = {
+    let (sys_host, spi_cache) = {
       let plan_ref = PlanIr::as_ref(&plan_rc);
-      if plan_has_tsvector_match(&plan_ref) {
-        Box::pin(build_gin_pushdown(ctx, &plan_ref, &param_li)).await
-      } else {
-        GinPushdown::default()
+      pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
+    };
+    // A native extension may call `SPI_execute` with a relation the statement
+    // did not name. The first pass records those relations and returns empty
+    // rows; the replay below loads exactly them and reruns the statement.
+    for _pass in 0..2 {
+      let gin = {
+        let plan_ref = PlanIr::as_ref(&plan_rc);
+        if plan_has_tsvector_match(&plan_ref) {
+          Box::pin(build_gin_pushdown(ctx, &plan_ref, &param_li)).await
+        } else {
+          GinPushdown::default()
+        }
+      };
+      let compile_cfg = PlanCompileCfg {
+        sys_host: sys_host.clone(),
+        cte_state: cte_state.clone(),
+        gin,
+        dag_stat: dag_stat.clone(),
+        outer: outer.clone(),
+      };
+      let mut exec = compile_plan_rc_with_spi(ctx, Rc::clone(&plan_rc), &param_li, compile_cfg)?;
+      let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget)
+        .with_abort(ctx.abort.clone())
+        .with_effect(Rc::clone(&ctx.effect));
+      // Every operator of the statement observes the same `now()`.
+      exec_ctx.now_micro = ctx.stmt_now_micro;
+      if let Some(host) = sys_host.clone() {
+        exec_ctx = exec_ctx.with_sys_host(host);
       }
-    };
-    let compile_cfg = PlanCompileCfg {
-      sys_host: sys_host.clone(),
-      cte_state,
-      gin,
-      dag_stat: dag_stat.clone(),
-      outer,
-    };
-    let mut exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, compile_cfg)?;
-    let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget)
-      .with_abort(ctx.abort.clone())
-      .with_effect(Rc::clone(&ctx.effect));
-    // Every operator of the statement observes the same `now()`.
-    exec_ctx.now_micro = ctx.stmt_now_micro;
-    if let Some(host) = sys_host {
-      exec_ctx = exec_ctx.with_sys_host(host);
+      if let Some(stat) = dag_stat.clone() {
+        exec_ctx = exec_ctx.with_dag_stat(stat);
+      }
+      let mut row_li = Vec::new();
+      while let Some(chunk) = next_chunk_fut(&mut exec, &mut exec_ctx)
+        .await
+        .map_err(exec_diag)?
+      {
+        row_li.extend(chunk.into_row_li());
+      }
+      drop(exec);
+      drop(exec_ctx);
+      if let Some(cache) = &spi_cache
+        && cache.borrow().needs_reload()
+      {
+        let missing = cache.borrow().missing_table_li();
+        let mut guard = ctx.txn.lock().await;
+        for table_id in missing {
+          cache.borrow_mut().load_table(&mut guard, table_id).await?;
+        }
+        drop(guard);
+        cache.borrow_mut().clear_missing();
+        continue;
+      }
+      return Ok(row_li);
     }
-    if let Some(stat) = dag_stat {
-      exec_ctx = exec_ctx.with_dag_stat(stat);
-    }
-    let mut row_li = Vec::new();
-    while let Some(chunk) = next_chunk_fut(&mut exec, &mut exec_ctx)
-      .await
-      .map_err(exec_diag)?
-    {
-      row_li.extend(chunk.into_row_li());
-    }
-    drop(exec);
-    // `ExecContext` owns a clone of the system host, which in turn keeps a
-    // clone of the PL host cell. Drop it before flushing so the caller holds
-    // the last strong reference and `Rc::try_unwrap` can move the write set.
-    drop(exec_ctx);
-    pinned(|| flush_exec_host(ctx, pl_host_cell)).await?;
-    Ok(row_li)
+    Ok(Vec::new())
   })
   .await
 }

@@ -357,7 +357,7 @@ impl Tier2State {
       return Ok(0);
     }
     let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
-    let mut host = PlSessionHost::empty();
+    let mut host = EmbedRoutineHost::empty();
     let mut spill = HioSpill::default();
     let abort = AbortSource::new().token();
     self

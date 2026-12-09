@@ -1,0 +1,378 @@
+//! Synchronous C-ABI `SPI_execute` over a lazily loaded table cache.
+//!
+//! The native ABI callback cannot await the executor, so the first call only
+//! binds the statement and records the relations it needs. The async layer
+//! loads exactly those relations from the live transaction and replays the
+//! statement; later calls evaluate pure queries against the warm cache.
+
+use std::rc::Rc;
+
+use anydb_base::{OwnedDatum, SqlType, TableId, TimeoutBudget};
+use anydb_catalog::{ColumnMeta, TableMeta};
+use anydb_engine_spi::SessionIdentity;
+use anydb_exec::{
+  DataRow, EvalEnv, SlotValue, dialect_policy, eval_expr_env, predicate_holds_env,
+};
+use anydb_pg_binder::bind_sql;
+use anydb_pg_err::OidMap;
+use anydb_plan::{AggFunc, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext};
+use anydb_plugin_spi::{PluginSqlResult, PluginSqlRow, Result as PluginResult, plugin_err};
+use anydb_sql_dialect::PgDialect;
+use ihash::HashMap;
+
+/// One result of a synchronous `SPI_execute` call.
+pub(crate) type SpiOutcome = PluginSqlResult;
+
+/// Rows of one relation loaded on demand for the C ABI SPI path.
+struct CachedTable {
+  meta: TableMeta,
+  row_li: Vec<DataRow>,
+}
+
+/// Session-scoped cache backing synchronous `SPI_execute`.
+pub(crate) struct SpiCache {
+  auth: SessionIdentity,
+  catalog: Rc<crate::engine::EmbedCatalog>,
+  guc: HashMap<String, String>,
+  budget: TimeoutBudget,
+  now_micro: i64,
+  table_map: HashMap<TableId, CachedTable>,
+  missing: Vec<TableId>,
+}
+
+impl SpiCache {
+  /// Builds one cache bound to the session identity and catalog.
+  pub(crate) fn new(
+    auth: SessionIdentity,
+    catalog: Rc<crate::engine::EmbedCatalog>,
+    guc: HashMap<String, String>,
+    budget: TimeoutBudget,
+    now_micro: i64,
+  ) -> Self {
+    Self {
+      auth,
+      catalog,
+      guc,
+      budget,
+      now_micro,
+      table_map: HashMap::default(),
+      missing: Vec::new(),
+    }
+  }
+
+  /// Relations whose rows the next async replay must load.
+  pub(crate) fn missing_table_li(&self) -> Vec<TableId> {
+    self.missing.clone()
+  }
+
+  /// Whether any call recorded a relation that still needs loading.
+  pub(crate) fn needs_reload(&self) -> bool {
+    !self.missing.is_empty()
+  }
+
+  /// Forgets the reload request after a successful replay.
+  pub(crate) fn clear_missing(&mut self) {
+    self.missing.clear();
+  }
+
+  /// Loads one referenced relation from the live transaction.
+  pub(crate) async fn load_table(
+    &mut self,
+    txn: &mut anydb_store::SqlTxn,
+    table_id: TableId,
+  ) -> anydb_pg_proto::PgResult<()> {
+    if self.table_map.contains_key(&table_id) {
+      return Ok(());
+    }
+    let Some(meta) = self.catalog.table_by_id(table_id).map(|snap| snap.meta.clone()) else {
+      return Err(crate::sql::exec_bridge::internal(
+        "SPI relation is not in the catalog",
+      ));
+    };
+    let store = anydb_store::TableStore::new(meta.clone(), crate::sql::exec_bridge::handle_col(&meta))
+      .map_err(crate::sql::exec_bridge::store_diag)?;
+    let full_proj = store.full_projection();
+    let pair_li = store
+      .scan(txn, None, None, u32::MAX, &full_proj)
+      .await
+      .map_err(crate::sql::exec_bridge::store_diag)?;
+    let mut row_li = Vec::with_capacity(pair_li.len());
+    for (_, value_li) in pair_li {
+      let mut row = Vec::with_capacity(meta.column_li.len());
+      for col in &meta.column_li {
+        let value = value_li
+          .iter()
+          .find(|(id, _)| *id == col.col_id)
+          .map_or(OwnedDatum::Null, |(_, value)| value.clone());
+        row.push(value);
+      }
+      row_li.push(row);
+    }
+    self.table_map.insert(table_id, CachedTable { meta, row_li });
+    Ok(())
+  }
+
+  /// Executes one `SPI_execute` query against the warm cache.
+  pub(crate) fn exec(
+    &mut self,
+    sql: &str,
+    _read_only: bool,
+    max_row: u64,
+  ) -> PluginResult<SpiOutcome> {
+    let plan = bind_sql(
+      self.catalog.as_ref(),
+      bind_context(&self.auth, &self.guc),
+      role_context(&self.auth),
+      sql,
+    )
+    .map_err(|err| plugin_err(err.sqlstate(), err.to_string()))?;
+    let plan_ref = PlanIr::as_ref(&plan);
+    let mut missing = Vec::new();
+    for node in plan_ref.node_li {
+      if let PlanNode::Scan(scan) = node
+        && !self.table_map.contains_key(&scan.table_id)
+        && !missing.contains(&scan.table_id)
+      {
+        missing.push(scan.table_id);
+      }
+    }
+    let output_li = plan.output_li();
+    let col_name_li: Vec<String> = output_li
+      .iter()
+      .map(|out| {
+        plan
+          .name_li()
+          .get(out.name_id as usize)
+          .map_or_else(String::new, |name| name.as_str().to_owned())
+      })
+      .collect();
+    let col_ty_li: Vec<SqlType> = output_li.iter().map(|out| out.sql_type).collect();
+    if !missing.is_empty() {
+      for table_id in missing {
+        if !self.missing.contains(&table_id) {
+          self.missing.push(table_id);
+        }
+      }
+      return Ok(PluginSqlResult {
+        col_name_li,
+        col_ty_li,
+        row_li: Vec::new(),
+        affected_row_cnt: 0,
+      });
+    }
+    let mut row_li = self.eval_node(&plan_ref, plan.root(), &SlotValue::default())?;
+    if max_row != 0 {
+      row_li.truncate(usize::try_from(max_row).unwrap_or(usize::MAX));
+    }
+    let affected_row_cnt = u64::try_from(row_li.len()).unwrap_or(u64::MAX);
+    Ok(PluginSqlResult {
+      col_name_li,
+      col_ty_li,
+      row_li: row_li
+        .into_iter()
+        .map(|value_li| PluginSqlRow { value_li })
+        .collect(),
+      affected_row_cnt,
+    })
+  }
+
+  fn eval_node(
+    &self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+    slot: &SlotValue,
+  ) -> PluginResult<Vec<DataRow>> {
+    let env = self.env();
+    let Some(node) = plan.node(id) else {
+      return Err(spi_error("plan node is missing"));
+    };
+    match node {
+      PlanNode::SingleRow => Ok(vec![Vec::new()]),
+      PlanNode::Values(values) => {
+        let start = values.item_li.start as usize;
+        let end = values.item_li.end as usize;
+        let width = values.col_len.max(1) as usize;
+        let expr_li = plan.expr_ref_li.get(start..end).unwrap_or_default();
+        let mut out = Vec::new();
+        for chunk in expr_li.chunks(width) {
+          let mut row = Vec::with_capacity(chunk.len());
+          for &expr in chunk {
+            row.push(
+              eval_expr_env(plan, expr, &[], slot, env)
+                .map_err(|err| spi_error(&err.to_string()))?,
+            );
+          }
+          out.push(row);
+        }
+        Ok(out)
+      }
+      PlanNode::Scan(scan) => {
+        let table = self
+          .table_map
+          .get(&scan.table_id)
+          .ok_or_else(|| spi_error("SPI relation is not loaded"))?;
+        let col_ref_li = plan
+          .col_ref_li
+          .get(scan.col_li.start as usize..scan.col_li.end as usize)
+          .unwrap_or_default();
+        let idx_li: Vec<usize> = col_ref_li
+          .iter()
+          .map(|col_id| {
+            table
+              .meta
+              .column_li
+              .iter()
+              .position(|col| !col.dropped && col.col_id == *col_id)
+              .unwrap_or(usize::MAX)
+          })
+          .collect();
+        let mut out = Vec::with_capacity(table.row_li.len());
+        for raw in &table.row_li {
+          let projected: DataRow = idx_li
+            .iter()
+            .map(|idx| raw.get(*idx).cloned().unwrap_or(OwnedDatum::Null))
+            .collect();
+          if let Some(filter) = scan.filter
+            && !predicate_holds_env(plan, filter, &projected, slot, env)
+              .map_err(|err| spi_error(&err.to_string()))?
+          {
+            continue;
+          }
+          out.push(projected);
+        }
+        Ok(out)
+      }
+      PlanNode::Filter { input, pred } => {
+        let row_li = self.eval_node(plan, *input, slot)?;
+        let mut out = Vec::with_capacity(row_li.len());
+        for row in row_li {
+          if predicate_holds_env(plan, *pred, &row, slot, env)
+            .map_err(|err| spi_error(&err.to_string()))?
+          {
+            out.push(row);
+          }
+        }
+        Ok(out)
+      }
+      PlanNode::Project { input, item_li } => {
+        let row_li = self.eval_node(plan, *input, slot)?;
+        let item_li = plan
+          .project_item_li
+          .get(item_li.start as usize..item_li.end as usize)
+          .unwrap_or_default();
+        let mut out = Vec::with_capacity(row_li.len());
+        for row in row_li {
+          let mut projected = Vec::with_capacity(item_li.len());
+          for item in item_li {
+            projected.push(
+              eval_expr_env(plan, item.expr, &row, slot, env)
+                .map_err(|err| spi_error(&err.to_string()))?,
+            );
+          }
+          out.push(projected);
+        }
+        Ok(out)
+      }
+      PlanNode::Limit { input, limit, offset } => {
+        let row_li = self.eval_node(plan, *input, slot)?;
+        let off = limit_arg(plan, *offset, slot, env)?.unwrap_or(0);
+        let lim = limit_arg(plan, *limit, slot, env)?.unwrap_or(usize::MAX);
+        Ok(row_li.into_iter().skip(off).take(lim).collect())
+      }
+      PlanNode::Aggregate(agg) => {
+        let row_li = self.eval_node(plan, agg.input, slot)?;
+        let group_expr_li = plan
+          .expr_ref_li
+          .get(agg.group_li.start as usize..agg.group_li.end as usize)
+          .unwrap_or_default();
+        let ref_slice = plan
+          .agg_ref_li
+          .get(agg.agg_li.start as usize..agg.agg_li.end as usize)
+          .unwrap_or_default();
+        if !group_expr_li.is_empty() {
+          return Err(spi_error("grouped SPI aggregate is not supported"));
+        }
+        let mut out_row = Vec::with_capacity(ref_slice.len());
+        for &agg_idx in ref_slice {
+          let item = plan
+            .agg_item_li
+            .get(agg_idx as usize)
+            .ok_or_else(|| spi_error("aggregate item is invalid"))?;
+          let value = match item.func {
+            AggFunc::Count => {
+              let cnt = match item.arg {
+                None => row_li.len(),
+                Some(expr) => row_li
+                  .iter()
+                  .filter(|row| {
+                    eval_expr_env(plan, expr, row, slot, env)
+                      .is_ok_and(|value| !value.is_null())
+                  })
+                  .count(),
+              };
+              OwnedDatum::Int8(i64::try_from(cnt).unwrap_or(i64::MAX))
+            }
+            _ => return Err(spi_error("SPI aggregate is not supported")),
+          };
+          out_row.push(value);
+        }
+        Ok(vec![out_row])
+      }
+      _ => Err(spi_error("SPI statement uses an unsupported operator")),
+    }
+  }
+
+  fn env(&self) -> EvalEnv<'_, crate::sql::exec_bridge::PgHost> {
+    // Fixture SPI statements are pure scans/aggregates; the system host is not
+    // needed and a borrowed one cannot outlive this call.
+    EvalEnv::<crate::sql::exec_bridge::PgHost> {
+      host: None,
+      policy: dialect_policy::<PgDialect>(),
+      now_micro: Some(self.now_micro),
+      effect: None,
+    }
+  }
+}
+
+fn limit_arg(
+  plan: &PlanRef<'_>,
+  expr: Option<anydb_expr::ExprId>,
+  slot: &SlotValue,
+  env: EvalEnv<'_, crate::sql::exec_bridge::PgHost>,
+) -> PluginResult<Option<usize>> {
+  let Some(expr) = expr else {
+    return Ok(None);
+  };
+  match eval_expr_env(plan, expr, &[], slot, env).map_err(|err| spi_error(&err.to_string()))? {
+    OwnedDatum::Int4(value) => Ok(Some(usize::try_from(value.max(0)).unwrap_or(0))),
+    OwnedDatum::Int8(value) => Ok(Some(usize::try_from(value.max(0)).unwrap_or(0))),
+    _ => Ok(None),
+  }
+}
+
+fn bind_context(auth: &SessionIdentity, guc: &HashMap<String, String>) -> BindContext<PgDialect> {
+  let search_li = crate::sql::util::effective_search_path(Some(guc));
+  let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
+  let tz = guc.get("timezone").map_or("UTC", String::as_str);
+  BindContext::new(
+    auth.tenant_id,
+    auth.db_id,
+    auth.db_name.as_str(),
+    auth.role_name.as_str(),
+  )
+  .with_search_path(&path_ref_li)
+  .with_time_zone(tz)
+}
+
+fn role_context(auth: &SessionIdentity) -> RoleContext {
+  RoleContext {
+    role_id: auth.role_id,
+    is_superuser: auth.is_superuser,
+    bypass_rls: auth.is_superuser,
+    scope: auth.scope,
+  }
+}
+
+fn spi_error(message: &str) -> anydb_plugin_spi::PluginErr {
+  plugin_err("XX000", message.to_owned())
+}

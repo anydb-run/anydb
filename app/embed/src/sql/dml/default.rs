@@ -13,7 +13,7 @@ pub(super) async fn apply_default_li(
   table: &TableMeta,
   supplied: &[(ColId, OwnedDatum)],
   row: &mut [(ColId, OwnedDatum)],
-  host: &mut PlSessionHost,
+  host: &mut EmbedRoutineHost,
 ) -> PgResult<()> {
   for (col_id, value) in row.iter_mut() {
     if supplied.iter().any(|(id, _)| id == col_id) {

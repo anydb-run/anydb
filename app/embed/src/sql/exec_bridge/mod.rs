@@ -72,8 +72,8 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use super::{datum_text, pinned, resolve_type_and_elem, util, util::pg_config_name};
 use crate::{
   engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
-  pl_host::{PlSessionHost, SqlOutcome},
-  sql::dml::{PlHostCfg, build_pl_host, flush_pl_host, run_dml},
+  pl_host::SqlOutcome,
+  sql::dml::run_dml,
   tier2::{GinPending, GinSearchReq, SqlRoutine, Tier2State, pl_sig_key, type_pg_oid},
 };
 
@@ -99,7 +99,7 @@ pub(crate) use self::{
   analyze::{AnalyzeTarget, check_one_table_priv, check_plan_table_priv, execute_analyze},
   ctx::{
     BridgeCtx, PgHost, execute_query_plan, execute_query_plan_outer, execute_query_plan_rc,
-    flush_exec_host, prepare_exec_host,
+    prepare_exec_host,
   },
   diag::{engine_diag, exec_diag, internal, is_schema_fence_err, store_diag},
   explain::execute_explain,

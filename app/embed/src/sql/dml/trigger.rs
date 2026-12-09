@@ -15,7 +15,7 @@ pub(super) async fn flush_after_row_li(
   bridge: &BridgeCtx<'_>,
   table: &TableMeta,
   pending_li: &[AfterRowPending],
-  pl_host: &mut PlSessionHost,
+  pl_host: &mut EmbedRoutineHost,
   capture: &mut TransitionCapture,
   spill: &mut HioSpill,
 ) -> PgResult<()> {

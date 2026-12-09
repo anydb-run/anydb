@@ -8,13 +8,13 @@ pub type NoticeList = Vec<(NoticeLevel, String)>;
 /// Failure of a Tier-2 host operation.
 #[derive(Debug)]
 pub enum Tier2Error {
-  /// A human-readable failure.
+  /// A human-readable failure without a specific SQLSTATE.
   Message(String),
-  /// A failure carrying an explicit SQLSTATE code.
+  /// A failure carrying its exact PostgreSQL SQLSTATE.
   Sql {
     /// Fixed five-character PostgreSQL SQLSTATE code.
     sqlstate: &'static str,
-    /// Human-readable error message.
+    /// Primary message.
     message: String,
   },
   /// A synchronous `nextval` awaits a distributed reservation.
@@ -34,52 +34,40 @@ impl Tier2Error {
   pub(crate) fn sqlstate_code(&self) -> &'static str {
     match self {
       Self::Sql { sqlstate, .. } => sqlstate,
-      Self::Message(_) | Self::SequenceRefill => "XX000",
+      Self::Message(_) => "XX000",
+      Self::SequenceRefill => "25P04",
     }
   }
 
-  /// Maps one PL/pgSQL failure, preserving SQLSTATE and the cooperative refill signal.
+  /// Builds one failure carrying its SQLSTATE.
+  pub(crate) fn sql(sqlstate: &'static str, message: impl Into<String>) -> Self {
+    Self::Sql {
+      sqlstate,
+      message: message.into(),
+    }
+  }
+
+  /// Maps one PL/pgSQL failure, preserving the cooperative refill signal and
+  /// the original SQLSTATE.
   pub(crate) fn from_pl(error: anydb_plpgsql::Error) -> Self {
     match error {
       Error::SequenceRefill => Self::SequenceRefill,
       other => {
-        let code = other.sqlstate();
-        Self::Sql {
-          sqlstate: static_pl_sqlstate(&code),
-          message: other.to_string(),
-        }
+        let sqlstate = crate::pl_host::static_sqlstate(&other.sqlstate());
+        Self::sql(sqlstate, other.to_string())
       }
     }
   }
-}
 
-fn static_pl_sqlstate(code: &str) -> &'static str {
-  match code {
-    "42501" => "42501",
-    "428C9" => "428C9",
-    "42723" => "42723",
-    "42725" => "42725",
-    "42703" => "42703",
-    "42883" => "42883",
-    "42601" => "42601",
-    "42P01" => "42P01",
-    "3F000" => "3F000",
-    "23502" => "23502",
-    "23503" => "23503",
-    "23505" => "23505",
-    "23514" => "23514",
-    "22012" => "22012",
-    "22000" => "22000",
-    "22023" => "22023",
-    "2202E" => "2202E",
-    "42804" => "42804",
-    "55P03" => "55P03",
-    "0A000" => "0A000",
-    "21000" => "21000",
-    "54001" => "54001",
-    "25P04" => "25P04",
-    "P0001" => "P0001",
-    _ => "XX000",
+  /// Converts this failure into one client diagnostic.
+  pub(crate) fn to_diag(&self) -> anydb_pg_err::PgDiag {
+    match self {
+      Self::Message(message) => anydb_pg_err::PgDiag::new("XX000", message.clone()),
+      Self::Sql { sqlstate, message } => anydb_pg_err::PgDiag::new(sqlstate, message.clone()),
+      Self::SequenceRefill => {
+        anydb_pg_err::PgDiag::new("25P04", String::from("sequence refill required"))
+      }
+    }
   }
 }
 
@@ -356,13 +344,13 @@ pub(crate) type ObjectIdMap = HashMap<(u64, String), u64>;
 /// Declarative partition schemes keyed by parent table.
 pub(crate) type PartMap = HashMap<ScopeKey, PartitionEntry>;
 
-/// Arguments for firing statement-level triggers with an external [`PlSessionHost`].
+/// Arguments for firing statement-level triggers with an external [`EmbedRoutineHost`].
 pub(crate) struct StmtTriggerReq<'a> {
   pub table_id: u64,
   pub meta: &'a TableMeta,
   pub event: Event,
   pub timing: Timing,
-  pub host: &'a mut PlSessionHost,
+  pub host: &'a mut EmbedRoutineHost,
   pub capture: Option<&'a mut TransitionCapture>,
   pub spill: &'a mut HioSpill,
   pub engine: &'a EngineCtx,
@@ -378,7 +366,7 @@ pub(crate) struct BeforeRowReq<'a> {
   pub old: Option<&'a RowImage>,
   pub new: RowImage,
   pub target_col_li: &'a [ColId],
-  pub host: &'a mut PlSessionHost,
+  pub host: &'a mut EmbedRoutineHost,
   pub engine: &'a EngineCtx,
   pub budget: TimeoutBudget,
   pub abort: &'a AbortToken,
@@ -392,7 +380,7 @@ pub(crate) struct AfterRowReq<'a> {
   pub old: Option<&'a RowImage>,
   pub new: Option<&'a RowImage>,
   pub target_col_li: &'a [ColId],
-  pub host: &'a mut PlSessionHost,
+  pub host: &'a mut EmbedRoutineHost,
   pub capture: Option<&'a mut TransitionCapture>,
   pub spill: &'a mut HioSpill,
   pub engine: &'a EngineCtx,
@@ -406,7 +394,7 @@ pub(crate) struct StatementFire<'a> {
   pub(crate) meta: &'a TableMeta,
   pub(crate) event: Event,
   pub(crate) timing: Timing,
-  pub(crate) host: &'a mut PlSessionHost,
+  pub(crate) host: &'a mut EmbedRoutineHost,
   pub(crate) capture: Option<&'a TransitionCapture>,
   pub(crate) spill: &'a mut HioSpill,
   pub(crate) abort: &'a AbortToken,
