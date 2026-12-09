@@ -19,29 +19,31 @@ all = ["pg", "mariadb", "oracle", "valkey", "builtin_all", "pg_abi"]
 # Deterministic in-process TiKV/PD simulator. The daemon disables defaults, so
 # release builds of `anydb_srv` never compile the mock cluster.
 mock = ["anydb_kv/mock", "anydb_store/mock", "anydb_mariadb_server?/mock"]
-# Protocol-neutral SQL stack shared by the PostgreSQL, MariaDB and Oracle
-# executors. The PostgreSQL-only parser, system view and PL/pgSQL crates stay
-# behind `pg`.
+# Protocol-neutral SQL base shared by the PostgreSQL, MariaDB and Oracle
+# executors: the execution context, dialect policy, FTS, partitioning and tuple
+# keys. The PostgreSQL-only parser, planner, code generator, routine VM,
+# triggers, index maintenance, system views and PL/pgSQL crates stay behind
+# `pg`, so the other engines never link a ghost dependency.
 sql = [
   "dep:anydb_sql_dialect",
-  "dep:anydb_sql_ir",
-  "dep:anydb_plan",
   "dep:anydb_exec",
-  "dep:anydb_expr",
-  "dep:anydb_gen",
-  "dep:anydb_sql_vm",
-  "dep:anydb_trigger",
   "dep:anydb_fts",
   "dep:anydb_fts_core",
   "dep:anydb_partition",
-  "dep:anydb_index",
-  "dep:anydb_tuple",
-  "dep:anydb_kv_proto",
-  "dep:itoa",
-  "dep:zmij"
+  "dep:anydb_tuple"
 ]
 pg = [
   "sql",
+  "dep:anydb_plan",
+  "dep:anydb_gen",
+  "dep:anydb_expr",
+  "dep:anydb_sql_ir",
+  "dep:anydb_sql_vm",
+  "dep:anydb_trigger",
+  "dep:anydb_index",
+  "dep:anydb_kv_proto",
+  "dep:itoa",
+  "dep:zmij",
   "dep:anydb_parser",
   "dep:anydb_sysview",
   "dep:anydb_plpgsql",
@@ -179,6 +181,9 @@ anydb_usage.workspace = true
 thiserror = "2.0.21"
 
 [dev-dependencies]
+# The keyspace lifecycle tests seed a disabled keyspace through the mock
+# control plane, whose state enum lives in the protocol crate.
+anydb_kv_proto.workspace = true
 hio = { workspace = true, features = ["mock", "net", "tcp", "sync"] }
 
 # The embedded engine surface only exists behind the PostgreSQL feature, so the

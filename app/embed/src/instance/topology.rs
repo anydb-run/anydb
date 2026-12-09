@@ -8,9 +8,6 @@ use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchRouter, WatchWorker};
 use anydb_ddl::{GcAdvance, GcQueue};
 use anydb_engine_spi::UsageSinkSpi;
-use anydb_kv::GcCoordinator;
-#[cfg(feature = "mock")]
-use anydb_kv::KvBackend;
 use anydb_pg_proto::ServerSecret;
 use anydb_plugin_spi::PluginSet;
 use anydb_usage::{
@@ -35,7 +32,7 @@ use crate::{
   config::AnyDbConfig,
   engine::{ADVISORY_LOCK_TTL_MS, EngineCtx, RuntimeInvalidation},
   error::{Error, Result},
-  runtime::{cdc::coalesce_batch_invalidation_li, gc::advance_gc_queue},
+  runtime::{cdc::coalesce_batch_invalidation_li, gc::advance_gc_with_backend},
   sql::util::unix_now_ms,
 };
 
@@ -529,10 +526,6 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
       .await
       .map_err(|_| format!("SQL core {core} dropped its invalidation endpoint"))?;
   }
-  let gc = GcCoordinator::new(
-    &engine.keyspace,
-    u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
-  );
   let backend = engine.kv_backend();
   let keyspace_id = engine.keyspace.id().get();
   let mut cdc_checkpoint = start_ts.get();
@@ -661,32 +654,15 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
             candidate: ts,
             ttl: GC_ADVANCE_TTL_MS,
           };
-          match (&engine.real_pd, &engine.backend) {
-            (Some(pd), _) => {
-              let _ = advance_gc_queue(
-                engine.gc_queue(),
-                &gc,
-                pd.as_ref(),
-                &backend,
-                policy,
-                &usage_abort_tok,
-              )
-              .await;
-            }
-            #[cfg(feature = "mock")]
-            (None, KvBackend::Mock(client)) => {
-              let _ = advance_gc_queue(
-                engine.gc_queue(),
-                &gc,
-                client.cluster(),
-                &backend,
-                policy,
-                &usage_abort_tok,
-              )
-              .await;
-            }
-            (None, _) => {}
-          }
+          let _ = advance_gc_with_backend(
+            engine.gc_queue(),
+            &engine.keyspace,
+            engine.real_pd.as_deref(),
+            &backend,
+            policy,
+            &usage_abort_tok,
+          )
+          .await;
         }
       }
     }

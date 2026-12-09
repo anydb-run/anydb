@@ -55,19 +55,11 @@ pub(crate) fn mock_backend(cluster: &MockCluster, keyspace: &KeyspaceCodec) -> K
   KvBackend::Mock(MockTiKvClient::new(cluster.clone(), keyspace.clone()))
 }
 
-/// Derives a non-zero compute-node identifier from per-process startup entropy.
-///
-/// Every compute node must be distinguishable in usage rows, node leases and
-/// cancellation signals; taking the first TiKV store id made every node share
-/// one identity.
-pub(crate) fn unique_node_id() -> u32 {
-  let raw = LeaseOwnerId::generate().get();
-  let mut bytes = [0_u8; 4];
-  bytes.copy_from_slice(&raw[..4]);
-  u32::from_le_bytes(bytes).max(1)
-}
-
 /// Resolves the configured keyspace against the mock cluster.
+///
+/// Only a missing keyspace may be auto-created. A keyspace the control plane
+/// disabled or archived is reported instead of being silently re-created under
+/// a fresh identifier, which would route the engine into fenced-off storage.
 #[cfg(feature = "mock")]
 pub(crate) fn resolve_mock_keyspace(
   cluster: &MockCluster,
@@ -78,7 +70,7 @@ pub(crate) fn resolve_mock_keyspace(
   }
   match cluster.codec(&cfg.keyspace) {
     Ok(codec) => Ok(codec),
-    Err(_) if cfg.auto_create_keyspace => {
+    Err(KvError::InvalidKeyspace("keyspace does not exist")) if cfg.auto_create_keyspace => {
       cluster.add_keyspace(&cfg.keyspace);
       cluster.codec(&cfg.keyspace).map_err(Error::Kv)
     }

@@ -41,10 +41,11 @@ use anydb_catalog::{
   SchemaFence, SchemaValidator, TableExtList, TableMeta, TenantPolicy,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
-use anydb_exec::{AutoIdCache, ExecContext, NoSysViewProvider};
+use anydb_exec::AutoIdCache;
 use anydb_expr::{CastContext, can_cast};
-use anydb_grpc::{GrpcCompression as WireCompression, GrpcCompressionCfg as WireCompressionCfg};
 use anydb_index::{KvHnsw, KvHnswIndex};
+#[cfg(feature = "mock")]
+use anydb_kv::KvError;
 #[cfg(feature = "mock")]
 use anydb_kv::TsoBatcher;
 use anydb_kv::{
@@ -81,18 +82,19 @@ pub use invalidation::RuntimeInvalidation;
 pub use util::seed_id;
 #[cfg(feature = "mock")]
 pub(crate) use util::{mock_backend, resolve_mock_keyspace};
-pub(crate) use util::{overload_match_score, seed_oid, unique_node_id};
+pub(crate) use util::{overload_match_score, seed_oid};
 
 use crate::{
   auth::{EmbedTenantPlane, TenantSnapshot},
   catalog_store::{self, LoadedDb},
   cluster::{ClusterViewState, IdleDbHookFn, PeerDbHookFn, SessionActivity},
-  config::{AnyDbConfig, GrpcCompression},
+  config::AnyDbConfig,
   error::{Error, Result},
   metric::RuntimeMetric,
   plugin_host::EmbedPluginHost,
   repl::EmbedReplBackend,
   sql::EmbedTable,
+  sql_runtime::SqlRuntimeEnv,
   tier2::{GinEntrySnapshot, HnswEntrySnapshot, PartEntrySnapshot, SqlRoutine, Tier2State},
 };
 
@@ -401,8 +403,8 @@ pub struct EngineCtx {
   pub auto_id: Rc<AutoIdCache>,
   /// Cluster-global identifier allocator over `SYS_AUTOID`.
   pub sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<KvBackend>>>,
-  /// Executor state shared by statements of this core.
-  pub exec: ExecContext<PgDialect, NoSysViewProvider>,
+  /// Protocol-neutral SQL runtime shared by statements of this core.
+  pub sql: SqlRuntimeEnv<PgDialect>,
   /// Lazily loaded per-database catalog view of this core.
   pub dir: Rc<RefCell<TenantCatalog>>,
   /// Per-core PostgreSQL table ACL, default-privilege, and default-role table.

@@ -14,9 +14,9 @@ use anydb_catalog::{
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
 };
-use anydb_kv::{GrpcCdcSource, TiKvClient};
 #[cfg(feature = "mock")]
-use anydb_kv::{KeyspaceCodec, MockCluster};
+use anydb_kv::MockCluster;
+use anydb_kv::{GrpcCdcSource, KeyspaceCodec, KvBackend, TiKvClient};
 use anydb_tenant::{TenantInvalidation, TenantInvalidationTarget, TenantStream};
 use hio::{
   Either, JoinHandle,
@@ -77,6 +77,31 @@ impl RuntimeCdcFeed {
     }
   }
 
+  /// Opens one feed over the active storage of `backend`.
+  ///
+  /// A real TiKV client and the mock cluster are the only CDC sources, so the
+  /// caller never branches on the storage mode itself.
+  ///
+  /// # Errors
+  ///
+  /// Returns a configuration failure when `backend` carries neither source.
+  pub(crate) fn open(
+    backend: &KvBackend,
+    _keyspace: &KeyspaceCodec,
+    cfg: PipelineCfg,
+  ) -> Result<Self> {
+    if let Some(client) = backend.tikv_client() {
+      return Ok(Self::from_client(client, cfg));
+    }
+    #[cfg(feature = "mock")]
+    if let Some(cluster) = backend.mock_cluster() {
+      return Ok(Self::from_mock(cluster.clone(), _keyspace.clone(), cfg));
+    }
+    Err(Error::Config(String::from(
+      "CDC requires a real TiKV client or the mock cluster",
+    )))
+  }
+
   /// Returns the next ordered batch, or `None` when the poller has nothing ready.
   ///
   /// The mock feed polls synchronously so mock tests stay deterministic. The
@@ -90,12 +115,19 @@ impl RuntimeCdcFeed {
     match &mut self.inner {
       #[cfg(feature = "mock")]
       FeedKind::Mock(pipeline) => Box::pin(pipeline.poll()).await.map(Some),
-      FeedKind::Grpc(feed) => match feed.rx.try_recv() {
-        Ok(Ok(batch)) => Ok(Some(batch)),
-        Ok(Err(err)) => Err(err),
-        Err(TryRecvErr::Empty) => Ok(None),
-        Err(TryRecvErr::Closed) => Err(AnydbCdcError::Aborted),
-      },
+      FeedKind::Grpc(feed) => {
+        // An aborted feed must report the abort even while its ready ring is
+        // still draining, matching the mock branch's cancellation contract.
+        if feed.abort.is_aborted() {
+          return Err(AnydbCdcError::Aborted);
+        }
+        match feed.rx.try_recv() {
+          Ok(Ok(batch)) => Ok(Some(batch)),
+          Ok(Err(err)) => Err(err),
+          Err(TryRecvErr::Empty) => Ok(None),
+          Err(TryRecvErr::Closed) => Err(AnydbCdcError::Aborted),
+        }
+      }
     }
   }
 
@@ -357,23 +389,10 @@ impl CoreClusterRuntime {
         .engine(engine)
         .ok_or_else(|| Error::Config(String::from("CDC keyspace slot is not resolved")))?,
     };
-    if let Some(client) = backend.tikv_client() {
-      return Ok(RuntimeCdcFeed::from_client(client, cfg));
-    }
-    #[cfg(feature = "mock")]
-    if let Some(cluster) = self.keyspace.mock_cluster() {
-      let codec = self
-        .keyspace
-        .codec(slot)
-        .ok_or_else(|| Error::Config(String::from("CDC keyspace slot is not resolved")))?;
-      return Ok(RuntimeCdcFeed::from_mock(
-        cluster.clone(),
-        codec.clone(),
-        cfg,
-      ));
-    }
-    Err(Error::Config(String::from(
-      "CDC requires a real TiKV client or the mock cluster",
-    )))
+    let keyspace = self
+      .keyspace
+      .codec(slot)
+      .ok_or_else(|| Error::Config(String::from("CDC keyspace slot is not resolved")))?;
+    RuntimeCdcFeed::open(backend, keyspace, cfg)
   }
 }
