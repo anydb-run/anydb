@@ -103,6 +103,7 @@ use default::{
   apply_default_li, recompute_generated_row_li, reject_generated_insert,
   reject_generated_update_col,
 };
+pub(crate) use default::{nextval_name_li, prefetch_default_nextval_li};
 use delete::run_delete;
 pub(crate) use encode::{coerce_for_column, col_pos_map, col_value, remap_row_if_needed};
 use encode::{col_set, full_row, remap_col_li, row_value_li, same_col_set};
@@ -451,7 +452,7 @@ pub(super) fn tier2_diag(err: Tier2Error) -> Box<PgDiag> {
 }
 
 /// Converts a synchronous PL row-expression failure into its diagnostic while keeping SQLSTATE.
-pub(super) fn pl_diag_err(err: anydb_plpgsql::Error) -> Box<PgDiag> {
+pub(crate) fn pl_diag_err(err: anydb_plpgsql::Error) -> Box<PgDiag> {
   Box::new(Tier2Error::from_pl(err).to_diag())
 }
 

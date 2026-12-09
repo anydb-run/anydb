@@ -143,40 +143,6 @@ impl EngineCtx {
     Ok(())
   }
 
-  /// Persists one table descriptor and its open GC task in one transaction.
-  ///
-  /// `task` carries the ranges of the indexes this statement removed; the
-  /// helper finalises it after the descriptor commit, so a crash can never
-  /// leave the descriptor updated without a recoverable task row.
-  pub(crate) async fn persist_table_meta_with_part_and_gc(
-    &self,
-    meta: &TableMeta,
-    part_entry: Option<&PartEntrySnapshot>,
-    task_li: Vec<GcTask>,
-    budget: TimeoutBudget,
-  ) -> Result<u64> {
-    let Some(embed) = self
-      .dir
-      .borrow()
-      .table_by_id(meta.tenant_id, meta.db_id, meta.table_id)
-      .cloned()
-    else {
-      return Ok(0);
-    };
-    let gin_li = self.tier2.gin_snapshot_li_for_table(meta.table_id.get());
-    let hnsw_li = self.tier2.hnsw_snapshot_li_for_table(meta.table_id.get());
-    let ext_li = catalog_store::encode_table_ext(
-      embed.identity_col,
-      &embed.fk_li,
-      part_entry,
-      &gin_li,
-      &hnsw_li,
-    );
-    self
-      .persist_table_ext_with_gc(meta, &ext_li, None, task_li, budget)
-      .await
-  }
-
   /// Commits a partition descriptor transition with strict expected-version CAS,
   /// schema version fence publication, and any open GC tasks in one transaction.
   pub(crate) async fn persist_table_meta_with_part_and_gc_cas(

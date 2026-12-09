@@ -15,9 +15,7 @@ pub(super) use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,
   IndexKeyAttr, IndexKind, IndexMeta, IndexState, MetaKind, SchemaFence, TableKey, TableMeta,
 };
-pub(super) use anydb_ddl::{
-  DdlCall, GcQueue, GcTask, IndexBuildReq, physical_range_li, scope_range_li,
-};
+pub(super) use anydb_ddl::{DdlCall, GcQueue, GcTask, IndexBuildReq};
 pub(super) use anydb_engine_spi::SessionIdentity;
 pub(super) use anydb_exec::DataRow;
 pub(super) use anydb_fts::TiKvGinStore;
@@ -86,9 +84,7 @@ pub(super) use crate::{
   repl_sub::spawn_subscription,
   sql::{
     EmbedTable, clean_ident,
-    exec_bridge::{
-      BridgeCtx, engine_diag, execute_query_plan, handle_col, handle_of, internal, store_diag,
-    },
+    exec_bridge::{BridgeCtx, engine_diag, execute_query_plan, handle_col, internal, store_diag},
     pinned, resolve_drop_arg_type, resolve_type_and_elem,
     util::{
       effective_search_path, has_kw_prefix, parse_duration_ms, pg_config_name, split_top_level,

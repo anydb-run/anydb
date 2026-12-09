@@ -30,7 +30,7 @@ use super::{
   routine::exec_create_function,
   schema_type::{exec_alter_type, exec_create_enum, exec_create_schema},
   table::exec_create_table,
-  view::{CreateViewReq, exec_create_view, exec_refresh_matview},
+  view::{CreateViewReq, RefreshMatViewReq, exec_create_view, exec_refresh_matview},
 };
 
 /// Attempts to execute a DDL statement directly from its parsed AST.
@@ -160,7 +160,6 @@ pub(crate) async fn try_exec_ddl(
               engine,
               auth,
               bypass_rls,
-              txn,
               bridge,
               catalog,
               arena,
@@ -332,7 +331,7 @@ pub(crate) async fn try_exec_ddl(
       },
       Stmt::Alter(alter) => match &alter.object {
         AlterObject::Table(tbl) => {
-          pinned(|| exec_alter_table(&ctx, tbl)).await?;
+          pinned(|| exec_alter_table(&ctx, bridge, tbl)).await?;
           Some(String::from("ALTER TABLE"))
         }
         AlterObject::Type(tbl) => {
@@ -459,20 +458,40 @@ pub(crate) async fn try_exec_ddl(
         Some(String::from(tag))
       }
       Stmt::Truncate(trunc) => {
-        pinned(|| exec_truncate(&ctx, txn, trunc)).await?;
+        pinned(|| exec_truncate(&ctx, trunc)).await?;
         Some(String::from("TRUNCATE TABLE"))
       }
       Stmt::RefreshMaterializedView(refresh) => {
         let parts = node_list_part_li(arena, refresh.name);
-        let name = parts.last().cloned().unwrap_or_default();
-        let _ = resolve_object_schema(engine, auth, &parts, &search_li, |schema_id, name| {
-          engine
-            .dir
-            .borrow()
-            .view_in(auth.tenant_id, auth.db_id, schema_id, name)
-            .is_some()
-        });
-        pinned(|| exec_refresh_matview(engine, auth, txn, bridge, catalog, &name)).await?;
+        let raw_name = parts.last().cloned().unwrap_or_default();
+        let (schema_id, name) =
+          resolve_object_schema(engine, auth, &parts, &search_li, |schema_id, name| {
+            engine
+              .dir
+              .borrow()
+              .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+              .is_some()
+          })
+          .ok_or_else(|| {
+            PgDiag::new(
+              SQLSTATE_UNDEFINED_TABLE,
+              format!("materialized view \"{raw_name}\" does not exist"),
+            )
+          })?;
+        pinned(|| {
+          exec_refresh_matview(RefreshMatViewReq {
+            engine,
+            auth,
+            bridge,
+            catalog,
+            schema_id,
+            name: &name,
+            concurrently: refresh.concurrently,
+            with_data: refresh.with_data.unwrap_or(true),
+            budget,
+          })
+        })
+        .await?;
         Some(String::from("REFRESH MATERIALIZED VIEW"))
       }
       Stmt::Grant(grant) => {

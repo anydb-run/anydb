@@ -172,6 +172,8 @@ pub struct ViewDef {
   pub materialized: bool,
   /// Defining query.
   pub query: Option<StmtId>,
+  /// `WITH [NO] DATA`; `None` defaults to populated.
+  pub with_data: Option<bool>,
   /// Option nodes.
   pub option_li: NodeList,
   /// Source span.

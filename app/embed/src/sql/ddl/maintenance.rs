@@ -188,16 +188,30 @@ impl EmbedSqlSession {
         format!("relation \"{table_raw}\" does not exist"),
       ));
     };
+    self.require_owner(&embed.meta)?;
     if let Some(raw) = index_raw {
       let index_part_li = analyze_ident_part_li(raw)
         .ok_or_else(|| pg_error(SQLSTATE_SYNTAX_ERROR, "CLUSTER index name is empty"))?;
       let index_name = index_part_li.last().map(String::as_str).unwrap_or_default();
-      if !embed
+      let tid = embed.meta.table_id.get();
+      let in_meta = embed
         .meta
         .index_li
         .iter()
-        .any(|index| index.name.as_str().eq_ignore_ascii_case(index_name))
-      {
+        .any(|index| index.name.as_str().eq_ignore_ascii_case(index_name));
+      let in_gin = self
+        .engine
+        .tier2
+        .gin_snapshot_li_for_table(tid)
+        .iter()
+        .any(|index| index.index_name.eq_ignore_ascii_case(index_name));
+      let in_hnsw = self
+        .engine
+        .tier2
+        .hnsw_snapshot_li_for_table(tid)
+        .iter()
+        .any(|index| index.index_name.eq_ignore_ascii_case(index_name));
+      if !in_meta && !in_gin && !in_hnsw {
         return Err(pg_error(
           SQLSTATE_UNDEFINED_OBJECT,
           format!("index \"{index_name}\" does not exist"),
@@ -257,16 +271,7 @@ impl EmbedSqlSession {
           .last()
           .map(String::as_str)
           .unwrap_or_default();
-        let found = dir
-          .table_li(self.auth.tenant_id, self.auth.db_id)
-          .any(|(_, embed)| {
-            embed
-              .meta
-              .index_li
-              .iter()
-              .any(|index| index.name.as_str().eq_ignore_ascii_case(index_name))
-          });
-        if !found {
+        if self.find_index_owner_table(&dir, &object_part_li).is_none() {
           return Err(pg_error(
             SQLSTATE_UNDEFINED_OBJECT,
             format!("index \"{index_name}\" does not exist"),
@@ -382,13 +387,13 @@ impl EmbedSqlSession {
       )
     })?;
     let dir = self.engine.dir.borrow();
-    if analyze_relation(&dir, self.auth.tenant_id, self.auth.db_id, &part_li).is_none() {
+    let Some(embed) = analyze_relation(&dir, self.auth.tenant_id, self.auth.db_id, &part_li) else {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_TABLE,
         format!("relation \"{name}\" does not exist"),
       ));
-    }
-    Ok(())
+    };
+    self.require_owner(&embed.meta)
   }
 
   /// Validates a `REINDEX INDEX` target.
@@ -397,22 +402,74 @@ impl EmbedSqlSession {
       .ok_or_else(|| pg_error(SQLSTATE_SYNTAX_ERROR, "REINDEX index name is empty"))?;
     let index_name = part_li.last().map(String::as_str).unwrap_or_default();
     let dir = self.engine.dir.borrow();
-    let found = dir
-      .table_li(self.auth.tenant_id, self.auth.db_id)
-      .any(|(_, embed)| {
-        embed
-          .meta
-          .index_li
-          .iter()
-          .any(|index| index.name.as_str().eq_ignore_ascii_case(index_name))
-      });
-    if !found {
+    let Some(owner_meta) = self.find_index_owner_table(&dir, &part_li) else {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_OBJECT,
         format!("index \"{index_name}\" does not exist"),
       ));
+    };
+    self.require_owner(&owner_meta)
+  }
+
+  /// Enforces superuser or table-owner privilege on a maintenance target.
+  fn require_owner(&self, meta: &TableMeta) -> PgResult<()> {
+    if !self.auth.is_superuser && meta.owner != self.auth.role_id {
+      return Err(pg_error(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        format!("must be owner of table {}", meta.name.as_str()),
+      ));
     }
     Ok(())
+  }
+
+  /// Finds the owning table metadata for an index path across B-tree, GIN, and HNSW registries.
+  fn find_index_owner_table(&self, dir: &TenantCatalog, part_li: &[String]) -> Option<TableMeta> {
+    let index_name = part_li.last().map(String::as_str)?;
+    if index_name.is_empty() {
+      return None;
+    }
+    let schema_filter = if part_li.len() >= 2 {
+      let schema_name = part_li.get(part_li.len() - 2)?;
+      Some(
+        dir
+          .schema(self.auth.tenant_id, self.auth.db_id, schema_name)?
+          .schema_id,
+      )
+    } else {
+      None
+    };
+    if let Some((_, embed)) =
+      dir
+        .table_li(self.auth.tenant_id, self.auth.db_id)
+        .find(|(_, embed)| {
+          schema_filter.is_none_or(|sid| embed.meta.schema_id == sid)
+            && embed
+              .meta
+              .index_li
+              .iter()
+              .any(|index| index.name.as_str().eq_ignore_ascii_case(index_name))
+        })
+    {
+      return Some(embed.meta.clone());
+    }
+    let matches_scope = |tid: u64| {
+      dir
+        .table_by_id(self.auth.tenant_id, self.auth.db_id, TableId::new(tid))
+        .is_some_and(|embed| schema_filter.is_none_or(|sid| embed.meta.schema_id == sid))
+    };
+    let ext_tid = self
+      .engine
+      .tier2
+      .gin_table_of_name(index_name, matches_scope)
+      .or_else(|| {
+        self
+          .engine
+          .tier2
+          .hnsw_table_of_name(index_name, matches_scope)
+      })?;
+    dir
+      .table_by_id(self.auth.tenant_id, self.auth.db_id, TableId::new(ext_tid))
+      .map(|embed| embed.meta.clone())
   }
 }
 

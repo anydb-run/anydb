@@ -656,6 +656,15 @@ pub(super) fn make_leaf_fn(
           )))));
         };
         let out_ty: Vec<SqlType> = entry.meta.col_li.iter().map(|col| col.sql_type).collect();
+        if entry.materialized && !entry.populated {
+          return Err(ExecError::Diag(Box::new(SqlDiag::new(
+            "55000",
+            format!(
+              "materialized view \"{}\" has not been populated",
+              entry.meta.name.as_str()
+            ),
+          ))));
+        }
         let mut base_exec = if entry.materialized
           && let Some(backing_id) = entry.backing_table
           && let Some(backing_meta) = table_map.get(&backing_id).cloned()

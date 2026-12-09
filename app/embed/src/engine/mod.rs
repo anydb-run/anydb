@@ -123,6 +123,12 @@ pub struct ViewEntry {
   pub materialized: bool,
   /// Backing physical table identifier when materialized.
   pub backing_table: Option<TableId>,
+  /// Whether the materialized view has been populated.
+  pub populated: bool,
+  /// Durable monotonic refresh epoch.
+  pub refresh_epoch: u64,
+  /// Exclusive per-view refresh fence token while a concurrent refresh runs.
+  pub refresh_fence: Option<u64>,
 }
 
 /// Sequence state registered in one database.

@@ -503,7 +503,13 @@ pub(super) async fn exec_drop(
         }
       }
     }
-    DropKind::Policy if name_li.len() >= 2 => {
+    DropKind::Policy => {
+      if name_li.len() < 2 {
+        return Err(pg_error(
+          SQLSTATE_SYNTAX_ERROR,
+          "DROP POLICY requires a policy name and table name",
+        ));
+      }
       let pol_name = &name_li[0];
       let tbl_name = &name_li[1];
       let target = engine
@@ -539,7 +545,13 @@ pub(super) async fn exec_drop(
         }
       }
     }
-    DropKind::Trigger if name_li.len() >= 2 => {
+    DropKind::Trigger => {
+      if name_li.len() < 2 {
+        return Err(pg_error(
+          SQLSTATE_SYNTAX_ERROR,
+          "DROP TRIGGER requires a trigger name and table name",
+        ));
+      }
       let trig_name = &name_li[0];
       let tbl_name = &name_li[1];
       let target = engine
@@ -646,7 +658,12 @@ pub(super) async fn exec_drop(
         drop_extension_scope(engine, auth, plugin_txn, name, cascade, budget).await?;
       }
     }
-    _ => {}
+    other => {
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!("DROP {other:?} is not supported"),
+      ));
+    }
   }
   Ok(())
 }

@@ -36,9 +36,13 @@ impl<'a> Parser<'a> {
     }
     self.expect_kw(word::AS)?;
     let query = Some(self.parse_stmt()?);
+    let mut with_data = None;
     if self.eat_word(word::WITH)? {
       if self.eat_word(word::NO)? {
         self.expect_word(word::DATA)?;
+        with_data = Some(false);
+      } else if self.eat_word(word::DATA)? {
+        with_data = Some(true);
       } else {
         self.eat_word(word::CASCADED)?;
         self.eat_word(word::LOCAL)?;
@@ -52,6 +56,7 @@ impl<'a> Parser<'a> {
       column_li,
       materialized,
       query,
+      with_data,
       option_li: self.arena.push_list(option_li),
       span: self.span_from(start),
     })

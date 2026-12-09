@@ -12,9 +12,9 @@ use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{
-  Catalog, Error as AnydbCatalogError, MetaKind, ObjHeader, SchemaDiff, SchemaDiffKind, SchemaVer,
+  Catalog, Error as AnydbCatalogError, ObjHeader, SchemaDiff, SchemaDiffKind, SchemaVer,
   TableExtList, TableKey, TableMeta, commit_mutation_li_at, db_key, gc_task_key, is_cas_conflict,
-  meta_object_key, obj_key, oid_key, oid_value, schema_diff_key, schema_ver_key,
+  obj_key, oid_key, oid_value, schema_diff_key, schema_ver_key,
 };
 use anydb_ddl::GcTask;
 use anydb_kv::{GetReq, KvBackend, KvClient, MutationEntry, ReadMode};
@@ -33,64 +33,6 @@ pub(crate) struct PutTableGcReq<'a> {
   pub expected_table_version: Option<u64>,
   pub bump_schema_ver: bool,
   pub task_li: Vec<GcTask>,
-}
-
-/// One committed metadata mutation plus the task it made durable.
-pub(crate) struct GcCommit {
-  /// The same task with `drop_ts` filled in.
-  pub task: GcTask,
-}
-
-/// Deletes one table bundle and writes its open GC task atomically.
-///
-/// The task must already carry a unique `task_id`, physical table and ranges;
-/// its `drop_start_ts` is overwritten with the transaction start so a repair
-/// scan can finalise it at the correct snapshot.
-pub(crate) async fn delete_table_with_gc(
-  catalog: &Catalog<KvBackend>,
-  key: TableKey,
-  pg_oid: u32,
-  meta_del_li: &[(MetaKind, u64)],
-  mut task: GcTask,
-  budget: TimeoutBudget,
-) -> Result<GcCommit> {
-  let backend = catalog.backend();
-  let start_ts = backend.tso().await?;
-  task.drop_start_ts = start_ts;
-  let (tenant_id, db_id, schema_id, table_id) = key.typed();
-  let db_row_key = db_key(tenant_id.get(), db_id.get());
-  let obj = obj_key(
-    tenant_id.get(),
-    db_id.get(),
-    schema_id.get(),
-    table_id.get(),
-  );
-  let mut mutation_li = vec![
-    MutationEntry::lock(&db_row_key),
-    MutationEntry::delete(&obj),
-  ];
-  if pg_oid != 0 {
-    mutation_li.push(MutationEntry::delete(&oid_key(
-      tenant_id.get(),
-      db_id.get(),
-      pg_oid,
-    )));
-  }
-  for (kind, object_id) in meta_del_li {
-    mutation_li.push(MutationEntry::delete(&meta_object_key(
-      kind.table_id(),
-      tenant_id.get(),
-      db_id.get(),
-      schema_id.get(),
-      *object_id,
-    )));
-  }
-  push_open_task(&mut mutation_li, &task)?;
-  let commit_ts =
-    commit_mutation_li_at(backend, start_ts, mutation_li, &obj, budget, "internal_ddl").await?;
-  task.drop_ts = commit_ts;
-  catalog.cache().remove(key);
-  Ok(GcCommit { task })
 }
 
 /// Upserts one table descriptor and every open GC task atomically.

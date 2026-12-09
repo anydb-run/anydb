@@ -560,6 +560,7 @@ async fn clone_view_li(
     entry.backing_table = entry
       .backing_table
       .and_then(|old_id| table_map.get(&old_id).copied());
+    entry.refresh_fence = None;
     catalog_store::persist_view_row(&engine.catalog, tenant_id, dst_db_id, &entry, budget)
       .await
       .map_err(store_diag)?;

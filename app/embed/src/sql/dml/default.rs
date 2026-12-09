@@ -91,7 +91,10 @@ pub(super) async fn apply_default_li(
 }
 
 /// Reserves one value for every `nextval('...')` call in a default expression.
-async fn prefetch_default_nextval_li(bridge: &BridgeCtx<'_>, expr: &str) -> PgResult<()> {
+pub(crate) async fn prefetch_default_nextval_li(
+  bridge: &BridgeCtx<'_>,
+  expr: &str,
+) -> PgResult<()> {
   let engine = bridge.engine;
   let auth = bridge.auth;
   for name in nextval_name_li(expr) {
@@ -141,7 +144,7 @@ async fn prefetch_default_nextval_li(bridge: &BridgeCtx<'_>, expr: &str) -> PgRe
 }
 
 /// Extracts the sequence names of literal `nextval('...')` calls.
-fn nextval_name_li(expr: &str) -> Vec<String> {
+pub(crate) fn nextval_name_li(expr: &str) -> Vec<String> {
   let lower = expr.to_ascii_lowercase();
   let mut out = Vec::new();
   let mut from = 0;

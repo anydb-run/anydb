@@ -1,7 +1,13 @@
 //! View and materialized view DDL.
 
+use anydb_ddl::{
+  DestroyHost, MATVIEW_COMMIT_BATCH, MatView, UniqueIndex, refresh_concurrently, refresh_full,
+  validate_concurrent,
+};
+
 use super::{
-  context::{SCAN_LIMIT, node_list_part_li, resolve_create_schema},
+  context::{node_list_part_li, resolve_create_schema},
+  matview_host::EmbedMatViewHost,
   parse_util::collect_ident_list,
   prelude::*,
   storage::drop_one_table_in,
@@ -11,7 +17,6 @@ pub(super) struct CreateViewReq<'a> {
   pub(super) engine: &'a EngineCtx,
   pub(super) auth: &'a SessionIdentity,
   pub(super) bypass_rls: bool,
-  pub(super) txn: Option<Rc<Mutex<SqlTxn>>>,
   pub(super) bridge: Option<&'a BridgeCtx<'a>>,
   pub(super) catalog: &'a EmbedCatalog,
   pub(super) arena: &'a AstArena<'a>,
@@ -26,7 +31,6 @@ pub(super) async fn exec_create_view(args: CreateViewReq<'_>) -> PgResult<()> {
     engine,
     auth,
     bypass_rls,
-    txn,
     bridge,
     catalog,
     arena,
@@ -203,6 +207,7 @@ pub(super) async fn exec_create_view(args: CreateViewReq<'_>) -> PgResult<()> {
       .await
       .map_err(store_diag)?,
   };
+  let with_data = def.with_data.unwrap_or(true);
   let meta = ViewMeta {
     view_id,
     schema_id,
@@ -214,6 +219,9 @@ pub(super) async fn exec_create_view(args: CreateViewReq<'_>) -> PgResult<()> {
     query_sql: query_sql.clone(),
     materialized: def.materialized,
     backing_table,
+    populated: !def.materialized || (with_data && query_sql.is_empty()),
+    refresh_epoch: 0,
+    refresh_fence: None,
   };
   if let Err(err) =
     catalog_store::persist_view_row(&engine.catalog, auth.tenant_id, auth.db_id, &entry, budget)
@@ -231,25 +239,58 @@ pub(super) async fn exec_create_view(args: CreateViewReq<'_>) -> PgResult<()> {
     .borrow_mut()
     .insert_view(auth.tenant_id, auth.db_id, entry);
 
-  if def.materialized && !query_sql.is_empty() {
-    exec_refresh_matview(engine, auth, txn, bridge, catalog, &name).await?;
+  if def.materialized && with_data && !query_sql.is_empty() {
+    exec_refresh_matview(RefreshMatViewReq {
+      engine,
+      auth,
+      bridge,
+      catalog,
+      schema_id,
+      name: &name,
+      concurrently: false,
+      with_data: true,
+      budget,
+    })
+    .await?;
   }
   Ok(())
 }
 
-pub(super) async fn exec_refresh_matview(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  txn: Option<Rc<Mutex<SqlTxn>>>,
-  bridge: Option<&BridgeCtx<'_>>,
-  catalog: &EmbedCatalog,
-  name: &str,
-) -> PgResult<()> {
+pub(super) struct RefreshMatViewReq<'a> {
+  pub(super) engine: &'a EngineCtx,
+  pub(super) auth: &'a SessionIdentity,
+  pub(super) bridge: Option<&'a BridgeCtx<'a>>,
+  pub(super) catalog: &'a EmbedCatalog,
+  pub(super) schema_id: SchemaId,
+  pub(super) name: &'a str,
+  pub(super) concurrently: bool,
+  pub(super) with_data: bool,
+  pub(super) budget: TimeoutBudget,
+}
+
+pub(super) async fn exec_refresh_matview(req: RefreshMatViewReq<'_>) -> PgResult<()> {
+  let RefreshMatViewReq {
+    engine,
+    auth,
+    bridge,
+    catalog,
+    schema_id,
+    name,
+    concurrently,
+    with_data,
+    budget,
+  } = req;
+  if concurrently && !with_data {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "CONCURRENTLY and WITH NO DATA options cannot be used together",
+    ));
+  }
   let bypass_rls = bridge.map_or(auth.is_superuser, |bridged| bridged.bypass_rls);
   let entry = engine
     .dir
     .borrow()
-    .view(auth.tenant_id, auth.db_id, name)
+    .view_in(auth.tenant_id, auth.db_id, schema_id, name)
     .cloned()
     .ok_or_else(|| {
       PgDiag::new(
@@ -266,12 +307,74 @@ pub(super) async fn exec_refresh_matview(
   let Some(backing_id) = entry.backing_table else {
     return Ok(());
   };
-  let backing_meta = engine
+  let mut backing_meta = engine
     .dir
     .borrow()
     .table_by_id(auth.tenant_id, auth.db_id, backing_id)
     .map(|e| e.meta.clone())
     .ok_or_else(|| internal("backing table for materialized view is missing"))?;
+
+  if !with_data {
+    let executor = engine
+      .ddl_executor()
+      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+    let outcome = executor
+      .truncate_table(&backing_meta, budget)
+      .await
+      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+    backing_meta.table_version = outcome.table_version;
+    if let Some(new_phys) = outcome.new_phys_table_id {
+      backing_meta.phys_table_id = new_phys;
+    }
+    if let Some(new_scope) = outcome.new_scope_id {
+      backing_meta.scope_id = Some(ScopeId::new(new_scope));
+    }
+    engine.catalog.cache().remove(TableKey::new(
+      auth.tenant_id,
+      auth.db_id,
+      backing_meta.schema_id,
+      backing_meta.table_id,
+    ));
+    engine
+      .table_store
+      .borrow_mut()
+      .remove(&backing_meta.table_id);
+    engine.auto_id.0.invalidate_table(
+      auth.tenant_id.get(),
+      auth.db_id.get(),
+      backing_meta.table_id.get(),
+    );
+
+    let mut next_entry = entry;
+    next_entry.populated = false;
+    next_entry.refresh_epoch = next_entry.refresh_epoch.saturating_add(1);
+    next_entry.refresh_fence = None;
+    catalog_store::persist_view_row(
+      &engine.catalog,
+      auth.tenant_id,
+      auth.db_id,
+      &next_entry,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?;
+    let mut dir = engine.dir.borrow_mut();
+    if let Some(slot) = dir.table_mut_in(
+      auth.tenant_id,
+      auth.db_id,
+      backing_meta.schema_id,
+      backing_meta.name.as_str(),
+    ) {
+      slot.meta = backing_meta;
+    }
+    dir.insert_view(auth.tenant_id, auth.db_id, next_entry);
+    return Ok(());
+  }
+
+  let mut matview = build_matview(&entry, &backing_meta);
+  if concurrently {
+    validate_concurrent(&matview).map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+  }
 
   let mut row_li: Vec<DataRow> = Vec::new();
   if !entry.query_sql.is_empty()
@@ -297,48 +400,115 @@ pub(super) async fn exec_refresh_matview(
     row_li = execute_query_plan(bridge_ctx, &sub_plan, Vec::new(), None, None).await?;
   }
 
-  let Some(txn_rc) = txn else {
-    return Err(internal(
-      "transaction missing for materialized view refresh",
-    ));
-  };
-  let handle = handle_col(&backing_meta);
-  let store = TableStore::new(backing_meta.clone(), handle).map_err(store_diag)?;
-  let full_proj = store.full_projection();
-  let mut guard = txn_rc.lock().await;
-  let old_row_li = store
-    .scan(&mut guard, None, None, SCAN_LIMIT, &full_proj)
+  let now_ms = tso_physical_ms(engine.tso.tso().await.map_err(store_diag)?);
+  let staging_phys_table_id = engine
+    .sys_id
+    .next_phys_table_id(now_ms, budget)
     .await
     .map_err(store_diag)?;
-  for (raw_key, _) in old_row_li {
-    let old_h = store.decode_row_handle(&raw_key).map_err(store_diag)?;
-    store.delete(&mut guard, &old_h).await.map_err(store_diag)?;
+  let unique_index_id = matview
+    .concurrent_index()
+    .and_then(|u| u64::try_from(u.index_id).ok().map(IndexId::new));
+  let mut host = EmbedMatViewHost::new(engine, &entry, backing_meta.clone(), unique_index_id);
+
+  if let Err(err) = populate_staging_rows(
+    engine,
+    auth,
+    &backing_meta,
+    staging_phys_table_id,
+    row_li,
+    budget,
+  )
+  .await
+  {
+    let _ = host.enqueue_destroy(staging_phys_table_id, budget).await;
+    return Err(err);
   }
-  for (row_idx, row) in row_li.into_iter().enumerate() {
-    let mut val_li: Vec<(ColId, OwnedDatum)> = full_proj
-      .iter()
-      .enumerate()
-      .map(|(i, cid)| (*cid, row.get(i).cloned().unwrap_or(OwnedDatum::Null)))
-      .collect();
-    let key_val = val_li
-      .iter()
-      .find(|(cid, _)| *cid == handle)
-      .map(|(_, v)| v.clone())
-      .unwrap_or(OwnedDatum::Int8(row_idx as i64));
-    let key = if key_val.is_null() {
-      Handle::Int(row_idx as i64)
-    } else {
-      handle_of(&key_val)
-    };
-    if let Some((_, first)) = val_li.first_mut()
-      && first.is_null()
-      && key == Handle::Int(row_idx as i64)
-    {
-      *first = OwnedDatum::Int8(row_idx as i64);
+
+  if concurrently {
+    refresh_concurrently(&mut host, &mut matview, staging_phys_table_id, budget)
+      .await
+      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+  } else {
+    refresh_full(&mut host, &mut matview, staging_phys_table_id, budget)
+      .await
+      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+  }
+  Ok(())
+}
+
+fn build_matview(entry: &ViewEntry, backing_meta: &TableMeta) -> MatView {
+  let mut matview = if entry.populated {
+    MatView::new(
+      u64::from(entry.meta.view_id),
+      entry.meta.name.as_str().to_owned(),
+      backing_meta.phys_table_id,
+    )
+  } else {
+    MatView::new_without_data(
+      u64::from(entry.meta.view_id),
+      entry.meta.name.as_str().to_owned(),
+      backing_meta.phys_table_id,
+    )
+  };
+  matview.refresh_epoch = entry.refresh_epoch;
+  matview.unique_index_li = backing_meta
+    .index_li
+    .iter()
+    .filter(|index| index.unique)
+    .filter_map(|index| {
+      Some(UniqueIndex {
+        index_id: i64::try_from(index.index_id.get()).ok()?,
+        key_col_li: index.key_col_li.clone(),
+        partial: index.pred_raw.is_some(),
+        expression: index.expr_raw.is_some(),
+        nulls_not_distinct: index.nulls_not_distinct,
+        valid: index.state.is_public(),
+        deferrable: false,
+      })
+    })
+    .collect();
+  matview
+}
+
+async fn populate_staging_rows(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  backing_meta: &TableMeta,
+  staging_phys_table_id: i64,
+  row_li: Vec<DataRow>,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  if row_li.is_empty() {
+    return Ok(());
+  }
+  let mut staging_meta = backing_meta.clone();
+  staging_meta.phys_table_id = staging_phys_table_id;
+  staging_meta.scope_id = None;
+  let handle = handle_col(&staging_meta);
+  let store = TableStore::new(staging_meta, handle).map_err(store_diag)?;
+  let full_proj = store.full_projection();
+
+  for chunk in row_li.chunks(MATVIEW_COMMIT_BATCH) {
+    let mut txn = engine.begin_aux_txn(budget).await.map_err(store_diag)?;
+    for row in chunk {
+      let row_id = engine
+        .alloc_row_id(auth.tenant_id, auth.db_id, budget)
+        .await
+        .map_err(store_diag)?;
+      let val_li: Vec<(ColId, OwnedDatum)> = full_proj
+        .iter()
+        .enumerate()
+        .map(|(i, cid)| (*cid, row.get(i).cloned().unwrap_or(OwnedDatum::Null)))
+        .collect();
+      store
+        .insert(&mut txn, &Handle::Int(row_id), &val_li)
+        .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
     }
-    store
-      .insert(&mut guard, &key, &val_li)
-      .map_err(store_diag)?;
+    txn
+      .commit()
+      .await
+      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   }
   Ok(())
 }

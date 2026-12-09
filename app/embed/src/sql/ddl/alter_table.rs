@@ -2,6 +2,7 @@
 
 use super::{
   acl_owner_to::exec_alter_table_owner,
+  alter_col::{exec_add_column_online, flush_alter_table_ext, flush_alter_table_ext_filtered},
   alter_object::{
     alter_table_rename, alter_table_set_schema, parse_attach_partition, remap_constraint_for_child,
     remap_index_for_child, rename_column_target, rename_to_target,
@@ -14,10 +15,13 @@ use super::{
   parse_util::{column_type, extract_add_col_type, node_list_name},
   partition_spec::{parse_added_col_name, parse_part_bound_for, strip_partition_by},
   prelude::*,
-  storage::index_gc_range,
 };
 
-pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> PgResult<()> {
+pub(super) async fn exec_alter_table(
+  ctx: &DdlCtx<'_, '_>,
+  bridge: Option<&BridgeCtx<'_>>,
+  tbl: &AlterTable,
+) -> PgResult<()> {
   let DdlCtx {
     engine,
     auth,
@@ -68,9 +72,6 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
       }
     }
   }
-  // A single-action `ALTER TABLE` can delegate the column lifecycle to the
-  // online executor without losing earlier same-statement in-memory edits.
-  let single_action = arena.list_slice(tbl.action_li).len() == 1;
   let (schema_lookup, enum_lookup) = {
     let dir = engine.dir.borrow();
     let schema_lookup: Vec<(String, SchemaId)> = dir
@@ -129,8 +130,7 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
       )
     })?;
   require_table_owner(auth, embed.meta.owner, &table_name, "alter table")?;
-  // Ranges orphaned by a multi-action `ALTER TABLE` join the descriptor commit.
-  let mut gc_task_li: Vec<GcTask> = Vec::new();
+  let mut dirty = false;
   // GIN and HNSW definitions live in the Tier-2 extension as well, so a
   // dependent column drop must evict them after the descriptor commits.
   let mut ext_index_drop_li: Vec<(String, bool)> = Vec::new();
@@ -157,6 +157,7 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
         } else if lower.contains("enable") {
           embed.meta.rls = true;
         }
+        dirty = true;
       }
       AlterActionKind::AlterColumn => {
         let col_name = node_list_name(arena, action.name).unwrap_or_default();
@@ -204,6 +205,7 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
           // the type or later coercions fall back to a single bit.
           col.typmod = bit_typmod_from_str(ty, type_src)?;
         }
+        dirty = true;
       }
       AlterActionKind::AddColumn => {
         let next_col_id = ColId::new(
@@ -230,6 +232,10 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
           continue;
         }
         if !col_name.is_empty() {
+          if dirty {
+            flush_alter_table_ext(engine, auth, &mut embed, budget).await?;
+            dirty = false;
+          }
           let (ty, elem_type, enum_type_oid, typmod) =
             if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {
               match arena.node(col_def.type_name) {
@@ -269,24 +275,7 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
           if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {
             apply_column_constraint_li(arena, col_def.constraint_li, sql, &mut meta);
           }
-          if single_action {
-            let executor = engine
-              .ddl_executor()
-              .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-            let abort_source = AbortSource::new();
-            let abort = abort_source.token();
-            let call = DdlCall {
-              budget,
-              abort: &abort,
-            };
-            let report = executor
-              .add_column(&embed.meta, meta, false, handle_col(&embed.meta), call)
-              .await
-              .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-            embed.meta = report.meta;
-          } else {
-            embed.meta.column_li.push(meta);
-          }
+          exec_add_column_online(engine, auth, bridge, &mut embed, meta, budget).await?;
         }
       }
       AlterActionKind::DropColumn => {
@@ -310,20 +299,21 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
             ));
           }
         }
-        let mut dropped_col = None;
-        for col in &mut embed.meta.column_li {
-          if col.name.as_str().eq_ignore_ascii_case(&col_name) {
-            if !single_action {
-              col.dropped = true;
-            }
-            dropped_col = Some(col.col_id);
-          }
-        }
+        let dropped_col = embed
+          .meta
+          .column_li
+          .iter()
+          .find(|col| !col.dropped && col.name.as_str().eq_ignore_ascii_case(&col_name))
+          .map(|col| col.col_id);
         if let Some(col_id) = dropped_col {
+          if dirty {
+            flush_alter_table_ext(engine, auth, &mut embed, budget).await?;
+            dirty = false;
+          }
           // PostgreSQL drops every index and constraint that depends on the
           // dropped column; leaving them behind makes later inserts require a
           // value for a column that no longer exists.
-          let dropped_name = col_name.to_ascii_lowercase();
+          let prev_constraint_len = embed.meta.constraint_li.len();
           embed.meta.constraint_li.retain(|item| {
             if item.col_li.contains(&col_id) {
               return false;
@@ -338,11 +328,12 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
             }
             true
           });
+          let constraints_changed = embed.meta.constraint_li.len() != prev_constraint_len;
+          let retained_constraint_li = embed.meta.constraint_li.clone();
+
           let mut dropped_index_id_li = Vec::new();
-          embed.meta.index_li.retain(|index| {
-            let dependent =
-              index.key_col_li.contains(&col_id) || index.include_col_li.contains(&col_id);
-            if dependent {
+          for index in &embed.meta.index_li {
+            if index.key_col_li.contains(&col_id) || index.include_col_li.contains(&col_id) {
               dropped_index_id_li.push(index.index_id);
               if !index.is_btree() {
                 ext_index_drop_li.push((
@@ -351,62 +342,58 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
                 ));
               }
             }
-            !dependent
-          });
-          if single_action {
-            // Drop every dependent index through the reverse online state
-            // machine before the column, so its descriptor row and orphaned
-            // range commit together instead of leaking through a bare retain.
-            // The executor only rewrites the stored descriptor, so keep the
-            // constraint list pruned above and restore it afterwards.
-            let retained_constraint_li = embed.meta.constraint_li.clone();
-            let executor = engine
-              .ddl_executor()
-              .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-            let abort_source = AbortSource::new();
-            let abort = abort_source.token();
-            let call = DdlCall {
-              budget,
-              abort: &abort,
-            };
-            for index_id in dropped_index_id_li {
-              let report = executor
-                .drop_index(&embed.meta, index_id, call)
-                .await
-                .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-              embed.meta = report.meta;
+          }
+          let tid = embed.meta.table_id.get();
+          for gin in engine.tier2.gin_snapshot_li_for_table(tid) {
+            if gin.col_id == col_id
+              && !ext_index_drop_li
+                .iter()
+                .any(|(name, is_gin)| *is_gin && name.eq_ignore_ascii_case(&gin.index_name))
+            {
+              ext_index_drop_li.push((gin.index_name, true));
             }
+          }
+          for hnsw in engine.tier2.hnsw_snapshot_li_for_table(tid) {
+            if hnsw.col_id == col_id
+              && !ext_index_drop_li
+                .iter()
+                .any(|(name, is_gin)| !*is_gin && name.eq_ignore_ascii_case(&hnsw.index_name))
+            {
+              ext_index_drop_li.push((hnsw.index_name, false));
+            }
+          }
+
+          let executor = engine
+            .ddl_executor()
+            .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+          let abort_source = AbortSource::new();
+          let abort = abort_source.token();
+          let call = DdlCall {
+            budget,
+            abort: &abort,
+          };
+          for index_id in dropped_index_id_li {
             let report = executor
-              .drop_column(&embed.meta, col_id, call)
+              .drop_index(&embed.meta, index_id, call)
               .await
               .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
             embed.meta = report.meta;
+          }
+          let report = executor
+            .drop_column(&embed.meta, col_id, call)
+            .await
+            .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+          embed.meta = report.meta;
+          engine.catalog.cache().remove(TableKey::new(
+            auth.tenant_id,
+            auth.db_id,
+            embed.meta.schema_id,
+            embed.meta.table_id,
+          ));
+          engine.table_store.borrow_mut().remove(&embed.meta.table_id);
+          if constraints_changed {
             embed.meta.constraint_li = retained_constraint_li;
-          } else if !dropped_index_id_li.is_empty() {
-            // A multi-action statement cannot run the online executor, so its
-            // orphaned ranges commit atomically with the descriptor below.
-            let mut range_li = Vec::new();
-            for index_id in dropped_index_id_li {
-              let Ok(raw_id) = i64::try_from(index_id.get()) else {
-                continue;
-              };
-              if let Some(pair) =
-                index_gc_range(embed.meta.phys_table_id, embed.meta.scope_id, raw_id)
-              {
-                range_li.push(pair);
-              }
-            }
-            if !range_li.is_empty() {
-              let task_id = engine.tso.tso().await.map_err(store_diag)?;
-              gc_task_li.push(GcTask::new(
-                task_id,
-                auth.tenant_id.get(),
-                0,
-                embed.meta.phys_table_id,
-                embed.meta.scope_id.map(|scope| scope.get()),
-                range_li,
-              ));
-            }
+            dirty = true;
           }
         }
       }
@@ -416,18 +403,24 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
           .meta
           .constraint_li
           .retain(|c| !c.name.as_str().eq_ignore_ascii_case(&cname));
+        dirty = true;
       }
       AlterActionKind::Owner => {
-        // `OWNER TO` may appear alongside other actions; transfer ownership
-        // immediately and mirror it into the descriptor persisted below.
+        if dirty {
+          flush_alter_table_ext(engine, auth, &mut embed, budget).await?;
+          dirty = false;
+        }
+        // `OWNER TO` commits directly to storage; refresh local owner & version
+        // so later actions in the same statement CAS against the new version.
         if exec_alter_table_owner(engine, auth, schema_id, &table_name, text, budget).await?
-          && let Some(owner) = engine
+          && let Some((owner, table_version)) = engine
             .dir
             .borrow()
             .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
-            .map(|entry| entry.meta.owner)
+            .map(|entry| (entry.meta.owner, entry.meta.table_version))
         {
           embed.meta.owner = owner;
+          embed.meta.table_version = table_version;
         }
       }
       AlterActionKind::Rename => {
@@ -437,77 +430,80 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
               col.name = LocalHipStr::from(new_n.as_str());
             }
           }
+          dirty = true;
         }
       }
       AlterActionKind::Generic if lower.starts_with("attach partition") => {
         if let Some((child_name, bound_raw)) = parse_attach_partition(text) {
+          if dirty {
+            flush_alter_table_ext(engine, auth, &mut embed, budget).await?;
+            dirty = false;
+          }
           let parent_meta = embed.meta.clone();
-          let child_meta = {
-            let dir = engine.dir.borrow();
-            let child_embed = dir
-              .table(auth.tenant_id, auth.db_id, &child_name)
-              .ok_or_else(|| {
-                PgDiag::new(
-                  SQLSTATE_UNDEFINED_TABLE,
-                  format!("relation \"{child_name}\" does not exist"),
-                )
-              })?;
-            let mut meta = child_embed.meta.clone();
-            for parent_idx in &parent_meta.index_li {
-              if !meta.index_li.iter().any(|c| {
+          let mut child_embed = engine
+            .dir
+            .borrow()
+            .table(auth.tenant_id, auth.db_id, &child_name)
+            .cloned()
+            .ok_or_else(|| {
+              PgDiag::new(
+                SQLSTATE_UNDEFINED_TABLE,
+                format!("relation \"{child_name}\" does not exist"),
+              )
+            })?;
+          for parent_idx in &parent_meta.index_li {
+            if !child_embed.meta.index_li.iter().any(|c| {
+              c.name
+                .as_str()
+                .eq_ignore_ascii_case(parent_idx.name.as_str())
+            }) {
+              child_embed.meta.index_li.push(remap_index_for_child(
+                &parent_meta,
+                &child_embed.meta,
+                parent_idx,
+              ));
+            }
+          }
+          for parent_con in &parent_meta.constraint_li {
+            if parent_con.conenforced
+              && matches!(
+                parent_con.kind,
+                ConstraintKind::Check | ConstraintKind::PrimaryKey | ConstraintKind::Unique
+              )
+              && !child_embed.meta.constraint_li.iter().any(|c| {
                 c.name
                   .as_str()
-                  .eq_ignore_ascii_case(parent_idx.name.as_str())
-              }) {
-                meta
-                  .index_li
-                  .push(remap_index_for_child(&parent_meta, &meta, parent_idx));
-              }
-            }
-            for parent_con in &parent_meta.constraint_li {
-              if parent_con.conenforced
-                && matches!(
-                  parent_con.kind,
-                  ConstraintKind::Check | ConstraintKind::PrimaryKey | ConstraintKind::Unique
-                )
-                && !meta.constraint_li.iter().any(|c| {
-                  c.name
-                    .as_str()
-                    .eq_ignore_ascii_case(parent_con.name.as_str())
-                })
-              {
-                meta.constraint_li.push(remap_constraint_for_child(
+                  .eq_ignore_ascii_case(parent_con.name.as_str())
+              })
+            {
+              child_embed
+                .meta
+                .constraint_li
+                .push(remap_constraint_for_child(
                   &parent_meta,
-                  &meta,
+                  &child_embed.meta,
                   parent_con,
                 ));
-              }
             }
-            meta.table_version = meta.table_version.saturating_add(1);
-            meta
-          };
+          }
           let key_kind_li = engine
             .tier2
             .part_snapshot_for_table(auth.tenant_id, auth.db_id, parent_meta.table_id.get())
             .map(|snap| snap.key_kind_li)
             .unwrap_or_default();
           let bound = parse_part_bound_for(strip_partition_by(&bound_raw), &key_kind_li)?;
-          // Persist the child descriptor before registering the attachment.
-          let child_part = engine.tier2.part_snapshot_for_table(
+          // Persist the child descriptor via `DdlExecutor` CAS before registering
+          // the attachment, and keep `dir` synchronized even if attach fails.
+          flush_alter_table_ext(engine, auth, &mut child_embed, budget).await?;
+          let child_meta = child_embed.meta.clone();
+          if let Some(slot) = engine.dir.borrow_mut().table_mut_in(
             auth.tenant_id,
             auth.db_id,
-            child_meta.table_id.get(),
-          );
-          engine
-            .persist_table_meta_with_part(
-              auth.tenant_id,
-              auth.db_id,
-              &child_meta,
-              child_part.as_ref(),
-              budget,
-            )
-            .await
-            .map_err(store_diag)?;
+            child_meta.schema_id,
+            child_meta.name.as_str(),
+          ) {
+            slot.meta = child_meta.clone();
+          }
           let mut part_dir = engine
             .tier2
             .partition_directory(auth.tenant_id, auth.db_id, &table_name)
@@ -535,7 +531,7 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
           part_dir
             .attach(&mut host, &[], candidate, budget)
             .await
-            .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err.to_string()))?;
+            .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
           engine
             .tier2
             .store_partition_directory(auth.tenant_id, auth.db_id, &table_name, part_dir);
@@ -547,19 +543,14 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
           {
             embed.meta.table_version = persisted;
           }
-          if let Some(child_embed) = engine.dir.borrow_mut().table_mut_in(
-            auth.tenant_id,
-            auth.db_id,
-            child_meta.schema_id,
-            child_meta.name.as_str(),
-          ) {
-            child_embed.meta = child_meta.clone();
-          }
-          let _ = child_meta;
           break;
         }
       }
       AlterActionKind::Generic if lower.starts_with("detach partition") => {
+        if dirty {
+          flush_alter_table_ext(engine, auth, &mut embed, budget).await?;
+          dirty = false;
+        }
         // `action.name` may name the parent relation, so take the partition
         // identifier from the action text itself.
         let child_name = lower
@@ -606,12 +597,12 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
           .map_or(0, |ver| ver.version);
         let mut fsm = begin_detach(&mut host, &mut part_dir, &path, fence_ts, budget)
           .await
-          .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err.to_string()))?;
+          .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
         let mut poll_cnt = 0_u32;
         loop {
           match poll_detach(&mut host, &mut part_dir, &mut fsm, budget)
             .await
-            .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err.to_string()))?
+            .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
           {
             DetachPoll::Detached => break,
             DetachPoll::Draining { .. } => {
@@ -657,31 +648,9 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
       }
       _ => {}
     }
-    embed.meta.table_version = embed.meta.table_version.saturating_add(1);
   }
-  // Commit the parent descriptor before mutating the directory.
-  let part_entry =
-    engine
-      .tier2
-      .part_snapshot_for_table(auth.tenant_id, auth.db_id, embed.meta.table_id.get());
-  if gc_task_li.is_empty() {
-    engine
-      .persist_table_meta_with_part(
-        auth.tenant_id,
-        auth.db_id,
-        &embed.meta,
-        part_entry.as_ref(),
-        budget,
-      )
-      .await
-      .map_err(store_diag)?;
-  } else {
-    // The helper commits the descriptor and every open task in one catalog
-    // transaction, then finalises each task after that commit.
-    engine
-      .persist_table_meta_with_part_and_gc(&embed.meta, part_entry.as_ref(), gc_task_li, budget)
-      .await
-      .map_err(store_diag)?;
+  if dirty || !ext_index_drop_li.is_empty() {
+    flush_alter_table_ext_filtered(engine, auth, &mut embed, &ext_index_drop_li, budget).await?;
   }
   let table_id = embed.meta.table_id.get();
   for (name, is_gin) in &ext_index_drop_li {

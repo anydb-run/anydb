@@ -229,6 +229,9 @@ pub(crate) fn encode_view_payload(entry: &ViewEntry) -> Vec<u8> {
   put_str(&mut w, &entry.query_sql);
   put_bool(&mut w, entry.materialized);
   put_opt_u64(&mut w, entry.backing_table.map(TableId::get));
+  put_bool(&mut w, entry.populated);
+  put_u64(&mut w, entry.refresh_epoch);
+  put_opt_u64(&mut w, entry.refresh_fence);
   w
 }
 
@@ -250,6 +253,11 @@ pub(crate) fn decode_view_entry(obj: &MetaObject) -> Result<ViewEntry> {
   let query_sql = r.string()?;
   let materialized = r.bool()?;
   let backing_table = r.opt_u64()?.map(TableId::new);
+  let (populated, refresh_epoch, refresh_fence) = if r.remaining() > 0 {
+    (r.bool()?, r.u64()?, r.opt_u64()?)
+  } else {
+    (true, 0, None)
+  };
   r.finish()?;
   let view_id = u32::try_from(obj.object_id).map_err(|_| corrupt("view_id overflow"))?;
   Ok(ViewEntry {
@@ -262,6 +270,9 @@ pub(crate) fn decode_view_entry(obj: &MetaObject) -> Result<ViewEntry> {
     query_sql,
     materialized,
     backing_table,
+    populated,
+    refresh_epoch,
+    refresh_fence,
   })
 }
 

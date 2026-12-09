@@ -1,5 +1,7 @@
 //! PL/pgSQL and SQL routine registry.
 
+use anydb_plpgsql::Volatility;
+
 use super::*;
 
 impl Tier2State {
@@ -700,6 +702,32 @@ impl Tier2State {
       .await
       .map_err(Tier2Error::from_pl)?;
     Ok(take(&mut host.notice_li))
+  }
+
+  /// Whether any registered SQL or PL/pgSQL routine referenced by `expr_lower`
+  /// is declared `VOLATILE`.
+  pub(crate) fn has_volatile_routine_in(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    ident_matches: impl Fn(&str) -> bool,
+  ) -> bool {
+    let sql_volatile = self
+      .sql_func_map
+      .borrow()
+      .iter()
+      .any(|((tid, db, key), routine)| {
+        *tid == tenant_id && *db == db_id && routine.volatile == 'v' && ident_matches(&key.name)
+      });
+    if sql_volatile {
+      return true;
+    }
+    self.func_map.borrow().iter().any(|((tid, db, key), func)| {
+      *tid == tenant_id
+        && *db == db_id
+        && func.volatility == Volatility::Volatile
+        && ident_matches(&key.name)
+    })
   }
 }
 

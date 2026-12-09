@@ -3,6 +3,7 @@
 mod acl_owned;
 mod acl_owner;
 mod acl_owner_to;
+mod alter_col;
 mod alter_object;
 mod alter_table;
 mod context;
@@ -19,6 +20,7 @@ mod index;
 mod index_build;
 mod index_exec;
 mod maintenance;
+mod matview_host;
 mod parse_table;
 mod parse_util;
 mod partition_spec;

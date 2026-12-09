@@ -2,6 +2,7 @@
 
 mod acl;
 mod codec;
+mod matview;
 mod tier2_codec;
 mod txn;
 mod wire;
@@ -27,7 +28,11 @@ pub(crate) use self::{
     persist_role_default_role, persist_table_acl,
   },
   codec::{decode_table_ext, encode_policy_payload, encode_table_ext, encode_trigger_payload},
-  txn::{PutTableGcReq, delete_table_with_gc, put_table_with_gc},
+  matview::{
+    ViewRefreshFence, abort_view_refresh, claim_view_refresh, finish_view_refresh,
+    verify_view_refresh_fence,
+  },
+  txn::{PutTableGcReq, put_table_with_gc},
 };
 use crate::{
   engine::{
