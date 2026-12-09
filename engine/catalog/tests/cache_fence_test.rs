@@ -461,3 +461,33 @@ fn invalidation_during_a_cold_load_returns_the_snapshot_without_caching() -> Tes
     Ok(())
   })
 }
+
+#[test]
+fn tenant_invalidation_clears_only_that_tenant() -> TestResult {
+  let cache = CatalogCache::new(8)?;
+  cache.put(table(1, 2, 3));
+  cache.put(table(4, 5, 6));
+  cache.apply_invalidation(CatalogInvalidation::tenant(1));
+  assert!(
+    cache
+      .get(TableKey::new(
+        TenantId::new(1),
+        DatabaseId::new(2),
+        SchemaId::new(1),
+        TableId::new(3),
+      ))
+      .is_none()
+  );
+  assert!(
+    cache
+      .get(TableKey::new(
+        TenantId::new(4),
+        DatabaseId::new(5),
+        SchemaId::new(1),
+        TableId::new(6),
+      ))
+      .is_some()
+  );
+  assert_eq!(cache.len(), 1);
+  Ok(())
+}

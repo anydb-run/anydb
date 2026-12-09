@@ -343,6 +343,9 @@ fn catalog_key(msg: anydb_catalog::CatalogInvalidation) -> InvalidationKey {
       tenant_id: TenantId::new(tenant_id),
       db_id: DatabaseId::new(db_id),
     },
+    CatalogInvalidation::Tenant { tenant_id } => InvalidationKey::Tenant {
+      tenant_id: TenantId::new(tenant_id),
+    },
   }
 }
 

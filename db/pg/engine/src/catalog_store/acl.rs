@@ -1,6 +1,6 @@
 //! Persistence helpers for PG object ACLs, default privileges, and startup role defaults.
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, TableId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, RoleId, SchemaId, TableId, TenantId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, MetaKind, meta_object_key};
 use anydb_kv::KvBackend;
 use anydb_runtime::Result;
@@ -185,15 +185,22 @@ pub(crate) async fn persist_role_default_role(
   Ok(())
 }
 
-/// Loads every tenant-level startup `SET role` entry stored outside user databases.
-pub(crate) async fn load_tenant_role_default_li(
+/// Loads every tenant-level startup `SET role` entry stored outside user
+/// databases at an existing snapshot.
+pub(crate) async fn load_tenant_role_default_li_at(
   catalog: &Catalog<KvBackend>,
   tenant_id: TenantId,
+  ts: Tso,
   budget: TimeoutBudget,
 ) -> Result<Vec<RoleDefaultPayload>> {
   let mut out = Vec::new();
   for obj in catalog
-    .list_extension_li(tenant_id, TENANT_ACL_DB_ID, TENANT_ACL_SCHEMA_ID, budget)
+    .list_meta_object_li_at(
+      MetaKind::Extension,
+      (tenant_id, TENANT_ACL_DB_ID, TENANT_ACL_SCHEMA_ID),
+      ts,
+      budget,
+    )
     .await?
   {
     if let DecodedExtPayload::RoleDefaultRole(entry) = decode_ext_payload(&obj)? {

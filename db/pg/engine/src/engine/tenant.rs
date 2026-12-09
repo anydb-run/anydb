@@ -280,6 +280,15 @@ impl EngineCtx {
     Ok(TiKvTenantStore::new(self.kv_backend()))
   }
 
+  /// Forwards one tenant control-plane change to every sibling worker core.
+  ///
+  /// The issuing core already refreshed its own snapshot; the Infra core fans
+  /// the targeted invalidation out so a second SQL core never serves the old
+  /// role, membership or database list.
+  fn forward_tenant_invalidation(&self, tenant_id: TenantId) {
+    self.forward_invalidation(CatalogInvalidation::tenant(tenant_id.get()));
+  }
+
   /// Applies one invalidation to every live tenant plane of this core.
   pub(crate) fn invalidate_tenant_plane_li(&self, msg: TenantInvalidation) {
     let mut plane_li = self.tenant_plane_li.borrow_mut();
@@ -310,6 +319,7 @@ impl EngineCtx {
       .insert_tenant(meta.name.as_str(), meta.tenant_id);
     self.invalidate_tenant_cache(meta.tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
+    self.forward_tenant_invalidation(meta.tenant_id);
     Ok(())
   }
 
@@ -323,6 +333,7 @@ impl EngineCtx {
     let commit_ts = store.create_role(meta, TimeoutBudget::empty()).await?;
     self.invalidate_tenant_cache(meta.tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
+    self.forward_tenant_invalidation(meta.tenant_id);
     Ok(())
   }
 
@@ -341,6 +352,7 @@ impl EngineCtx {
     let commit_ts = store.alter_role(meta, budget).await?;
     self.invalidate_tenant_cache(meta.tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
+    self.forward_tenant_invalidation(meta.tenant_id);
     Ok(())
   }
 
@@ -368,6 +380,7 @@ impl EngineCtx {
       .await?;
     self.invalidate_tenant_cache(tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
+    self.forward_tenant_invalidation(tenant_id);
     Ok(())
   }
 
@@ -381,6 +394,7 @@ impl EngineCtx {
     let commit_ts = store.grant_role_member(member, budget).await?;
     self.invalidate_tenant_cache(member.tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(member.tenant_id, commit_ts));
+    self.forward_tenant_invalidation(member.tenant_id);
     Ok(())
   }
 
@@ -402,6 +416,7 @@ impl EngineCtx {
       .await?;
     self.invalidate_tenant_cache(tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
+    self.forward_tenant_invalidation(tenant_id);
     Ok(())
   }
 
@@ -418,6 +433,7 @@ impl EngineCtx {
     {
       self.invalidate_tenant_cache(tenant_id);
       self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
+      self.forward_tenant_invalidation(tenant_id);
     }
     Ok(())
   }
@@ -454,6 +470,7 @@ impl EngineCtx {
     self.dir.borrow_mut().insert_tenant(name, tenant_id);
     self.invalidate_tenant_cache(tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
+    self.forward_tenant_invalidation(tenant_id);
     self.ensure_pg_allocation(tenant_id).await?;
     Ok(meta)
   }
@@ -479,6 +496,11 @@ impl EngineCtx {
       .get_database_with_ts(tenant_id, candidate_id, TimeoutBudget::empty())
       .await?;
     if let Some(meta) = meta_opt {
+      // The storage row proves the database exists again. Any resident scope of
+      // a previous generation (whose `DatabaseDropped` CDC event is still in
+      // flight) must be evicted before this metadata is restored, while
+      // `record_db_created` below keeps the existence fence ahead of that drop.
+      self.evict_stale_db_gen(tenant_id, meta.db_id);
       let public_schema = SchemaMeta {
         schema_id: DEFAULT_SCHEMA_ID,
         db_id: meta.db_id,
@@ -564,6 +586,9 @@ impl EngineCtx {
       .catalog
       .register_database_ts(tenant_id, &meta, tenant, budget)
       .await?;
+    // The deterministic id was reusable as soon as the previous row vanished,
+    // so a remote drop not yet delivered by CDC can still be resident here.
+    self.evict_stale_db_gen(tenant_id, db_id);
     let public_schema = SchemaMeta {
       schema_id: DEFAULT_SCHEMA_ID,
       db_id,
@@ -655,6 +680,7 @@ impl EngineCtx {
     let commit_ts = store.create_role(&meta, budget).await?;
     self.invalidate_tenant_cache(tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
+    self.forward_tenant_invalidation(tenant_id);
     Ok(meta)
   }
 

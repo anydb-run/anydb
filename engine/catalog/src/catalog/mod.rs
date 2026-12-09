@@ -10,7 +10,7 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
   DatabaseId, Error as AnydbBaseError, LeaseOwnerId, SchemaId, ScopeId, TableId, TenantId,
-  TimeoutBudget, TimeoutCeiling, strinc, tso_physical_ms,
+  TimeoutBudget, TimeoutCeiling, Tso, strinc, tso_physical_ms,
 };
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;

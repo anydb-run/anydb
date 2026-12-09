@@ -94,6 +94,15 @@ pub enum CatalogInvalidation {
     /// Database identifier.
     db_id: u64,
   },
+  /// Tenant control-plane identity changed.
+  ///
+  /// A role, membership or database row change is visible to every SQL worker
+  /// core, so a sibling core that already cached this tenant must drop its
+  /// descriptors even though the issuing core never touches it directly.
+  Tenant {
+    /// Tenant identifier.
+    tenant_id: u64,
+  },
 }
 
 impl CatalogInvalidation {
@@ -113,7 +122,7 @@ impl CatalogInvalidation {
         schema_id,
         table_id,
       }),
-      Self::All { .. } | Self::Schema { .. } | Self::Database { .. } => None,
+      Self::All { .. } | Self::Schema { .. } | Self::Database { .. } | Self::Tenant { .. } => None,
     }
   }
 
@@ -143,6 +152,12 @@ impl CatalogInvalidation {
   #[inline]
   pub fn database(tenant_id: u64, db_id: u64) -> Self {
     Self::Database { tenant_id, db_id }
+  }
+
+  /// Builds a message for one tenant control-plane change.
+  #[inline]
+  pub fn tenant(tenant_id: u64) -> Self {
+    Self::Tenant { tenant_id }
   }
 
   /// Whether this message clears the whole cache.
@@ -458,6 +473,10 @@ impl CatalogCache {
       }
       CatalogInvalidation::Database { tenant_id, db_id } => {
         self.remove_db(tenant_id, db_id);
+        None
+      }
+      CatalogInvalidation::Tenant { tenant_id } => {
+        let _ = self.remove_tenant(tenant_id);
         None
       }
     }

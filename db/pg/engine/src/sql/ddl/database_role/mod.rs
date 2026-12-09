@@ -1,9 +1,12 @@
 //! Database and role DDL.
 
+mod rollback;
+
 use anydb_base::{DatabaseId, EngineKind, TenantId};
 use anydb_catalog::TenantPolicy;
 use anydb_pg_proto::{ServerSecret, random_salt};
 use anydb_sysview::{BackendSignal, BackendSignalKind};
+use rollback::{evict_dropped_db, rollback_created_database};
 
 use super::{
   acl_owner::{parse_owner_to_role, resolve_owner_target},
@@ -144,53 +147,6 @@ pub(super) async fn exec_create_database(
     return Err(err);
   }
   Ok(())
-}
-
-/// Removes every catalog and in-memory artifact of a database whose creation
-/// failed halfway, so `CREATE DATABASE` stays all-or-nothing.
-async fn rollback_created_database(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  db_id: DatabaseId,
-  budget: TimeoutBudget,
-) {
-  let table_name_li: Vec<String> = engine
-    .dir
-    .borrow()
-    .table_li(auth.tenant_id, db_id)
-    .map(|(table_name, _)| table_name.to_owned())
-    .collect();
-  let db_auth = SessionIdentity {
-    db_id,
-    ..auth.clone()
-  };
-  for table_name in table_name_li {
-    let schema_id = engine
-      .dir
-      .borrow()
-      .table(auth.tenant_id, db_id, &table_name)
-      .map(|entry| entry.meta.schema_id);
-    if let Some(schema_id) = schema_id {
-      let _ = drop_one_table_in(engine, &db_auth, schema_id, &table_name, budget).await;
-    }
-  }
-  let _ = engine
-    .catalog
-    .delete_database(auth.tenant_id, db_id, budget)
-    .await;
-  engine.dir.borrow_mut().drop_database(auth.tenant_id, db_id);
-  engine.invalidate_tenant_cache(auth.tenant_id);
-  engine.evict_db_scope(auth.tenant_id, db_id);
-  let _ = engine.bump_catalog_epoch(auth.tenant_id, db_id, None);
-  engine.tier2.drop_db_state(auth.tenant_id, db_id);
-  {
-    let mut reg = engine.plugin_reg.borrow_mut();
-    engine
-      .plugin_host
-      .drop_db_state(auth.tenant_id, db_id, &mut reg);
-  }
-  engine.sequence.borrow_mut().clear_db(auth.tenant_id, db_id);
-  engine.acl.borrow_mut().clear_db(auth.tenant_id, db_id);
 }
 
 pub(super) async fn exec_alter_database(
@@ -556,22 +512,9 @@ pub(super) async fn exec_drop_database(
       .delete_database_ts(auth.tenant_id, db_id, budget)
       .await
       .map_err(store_diag)?;
-    engine.dir.borrow_mut().drop_database(auth.tenant_id, db_id);
-    engine.invalidate_tenant_cache(auth.tenant_id);
-    engine.evict_db_scope_at(auth.tenant_id, db_id, drop_ts);
-    let _ = engine.bump_catalog_epoch(auth.tenant_id, db_id, None);
-    // Evict every per-database cache after the durable rows are gone, so a
-    // database recreated under the same name starts from empty state and the
-    // shared extension registry releases installations no other DB references.
-    engine.tier2.drop_db_state(auth.tenant_id, db_id);
-    {
-      let mut reg = engine.plugin_reg.borrow_mut();
-      engine
-        .plugin_host
-        .drop_db_state(auth.tenant_id, db_id, &mut reg);
-    }
-    engine.sequence.borrow_mut().clear_db(auth.tenant_id, db_id);
-    engine.acl.borrow_mut().clear_db(auth.tenant_id, db_id);
+    // A concurrent recreate may have advanced the existence fence across the
+    // delete await; its local objects must not be evicted by this older drop.
+    evict_dropped_db(engine, auth.tenant_id, db_id, drop_ts);
   }
   Ok(())
 }
