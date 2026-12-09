@@ -10,6 +10,7 @@
 use anydb_base::{AuthCredential, EngineKind, RoleId, TenantId};
 use anydb_tenant::AclRecord;
 use hipstr::LocalHipStr;
+use itoa::Buffer as ItoaBuffer;
 
 use crate::{
   acl_category::{CommandCategory, command_category_li},
@@ -111,7 +112,7 @@ pub struct AclPolicy {
 }
 
 impl AclPolicy {
-  /// Compiles the ACL rows of one role.
+  /// Compiles the ACL rows of one role, ignoring unrecognized clauses for legacy snapshots.
   #[must_use]
   pub fn from_record_li(record_li: &[AclRecord]) -> Self {
     let mut policy = Self::default();
@@ -119,6 +120,19 @@ impl AclPolicy {
       let _ = policy.apply_clause(record.pattern.as_bytes());
     }
     policy
+  }
+
+  /// Strictly compiles the ACL rows of one persisted user record.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Protocol`] if any persisted rule clause is invalid.
+  pub fn try_from_record_li(record_li: &[AclRecord]) -> Result<Self, Error> {
+    let mut policy = Self::default();
+    for record in record_li {
+      policy.apply_clause(record.pattern.as_bytes())?;
+    }
+    Ok(policy)
   }
 
   /// Applies one textual Valkey ACL clause.
@@ -453,11 +467,12 @@ impl AclPolicy {
   fn format_db_clause(&self) -> Option<String> {
     let db_li = self.db_rule_li.as_ref()?;
     let mut out = String::from("db=");
+    let mut buf = ItoaBuffer::new();
     for (idx, db) in db_li.iter().enumerate() {
       if idx > 0 {
         out.push(',');
       }
-      out.push_str(&db.to_string());
+      out.push_str(buf.format(*db));
     }
     Some(out)
   }

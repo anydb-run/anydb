@@ -8,6 +8,9 @@
 
 use anydb_base::{DatabaseId, TenantId};
 use ihash::hash64;
+use zerocopy::{
+  FromBytes, Immutable, KnownLayout, Unaligned, byteorder::big_endian::U64,
+};
 
 /// Meta key tag.
 pub(crate) const META_TAG: u8 = b'M';
@@ -183,6 +186,42 @@ impl SubTag {
 #[must_use]
 pub fn key_hash8(key: &[u8]) -> [u8; KEY_HASH_LEN] {
   hash64(key).to_be_bytes()
+}
+
+/// Builds the `v{tid}` prefix of one tenant namespace.
+#[must_use]
+pub fn tenant_prefix(tenant_id: TenantId) -> Vec<u8> {
+  let mut out = Vec::with_capacity(9);
+  out.push(PREFIX);
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out
+}
+
+/// Builds the exclusive end of one tenant namespace.
+#[must_use]
+pub fn tenant_end(tenant_id: TenantId) -> Vec<u8> {
+  if tenant_id.get() == u64::MAX {
+    return vec![PREFIX + 1];
+  }
+  tenant_prefix(TenantId::new(tenant_id.get() + 1))
+}
+
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct UserDbPrefix {
+  tag: u8,
+  tenant_id: U64,
+  db_id: U64,
+}
+
+/// Extracts the logical database identifier from one physical user key of `tenant_id`.
+#[must_use]
+pub fn parse_db_id_from_user_key(tenant_id: TenantId, key: &[u8]) -> Option<u64> {
+  let (head, _) = UserDbPrefix::ref_from_prefix(key).ok()?;
+  if head.tag != PREFIX || head.tenant_id.get() != tenant_id.get() {
+    return None;
+  }
+  Some(head.db_id.get())
 }
 
 /// Builds the `v{tid}{did}` prefix of one database namespace.

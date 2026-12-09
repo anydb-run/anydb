@@ -11,6 +11,7 @@ use anydb_engine_spi::{ConnLease, SessionIdentity, UsageSinkSpi};
 use anydb_usage::UsageSink;
 use anydb_valkey_proto::RespVersion;
 use hipstr::LocalHipStr;
+use itoa::Buffer as ItoaBuffer;
 
 use crate::{
   acl::AclPolicy,
@@ -78,6 +79,8 @@ pub struct ValkeySession {
   pub node_id: u64,
   /// Connection slot reserved by the successful login.
   pub lease: Option<ConnLease>,
+  /// Per-session `(TenantId, timestamp_ms)` stamp for handshake ACL dedup.
+  pub(crate) acl_sync_stamp: Option<(TenantId, u64)>,
 }
 
 impl ValkeySession {
@@ -117,6 +120,7 @@ impl ValkeySession {
       partial_frame: false,
       node_id,
       lease: None,
+      acl_sync_stamp: None,
     }
   }
 
@@ -189,7 +193,8 @@ impl ValkeySession {
     // Attribute every pending operation to the database that served it.
     self.flush_usage();
     self.db_id = DatabaseId::new(db);
-    self.db_name = LocalHipStr::from(db.to_string());
+    let mut buf = ItoaBuffer::new();
+    self.db_name = LocalHipStr::from(buf.format(db));
     self.usage.db_id = db;
     self.sync_identity_db();
   }
@@ -305,7 +310,8 @@ impl ValkeySession {
     }
     self.version = version;
     self.db_id = DatabaseId::new(db_id);
-    self.db_name = LocalHipStr::from(db_id.to_string());
+    let mut buf = ItoaBuffer::new();
+    self.db_name = LocalHipStr::from(buf.format(db_id));
     self.usage.db_id = db_id;
     self.sync_identity_db();
     self.client_id = client_id;

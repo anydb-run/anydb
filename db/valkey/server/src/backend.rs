@@ -3,10 +3,11 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, KeyspaceId, TenantId};
-use anydb_kv::TiKvClient;
+use anydb_base::{DatabaseId, EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlot, RootScope, TenantId};
+use anydb_grpc::{GrpcCompression, GrpcCompressionCfg};
 #[cfg(feature = "mock")]
 use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
+use anydb_kv::{PdClient, TiKvClient, connect_transport, resolve_keyspace};
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_store::{Result as StoreResult, ValkeyKeyspace, ValkeyStore};
 use hio::{
@@ -16,7 +17,11 @@ use hio::{
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use crate::{server::ValkeyServer, session::ValkeySession};
+use crate::{
+  error::{Error, Result},
+  server::ValkeyServer,
+  session::ValkeySession,
+};
 
 /// Live connection identity and kill handle tracked per worker core.
 pub(crate) struct ActiveSession {
@@ -116,6 +121,7 @@ pub(crate) struct TenantLuaState {
   pub(crate) registry: Rc<FunctionRegistry>,
   pub(crate) script_store: Rc<ScriptStore>,
   pub(crate) func_epoch: u64,
+  pub(crate) last_sync_ms: u64,
 }
 
 /// Process-local shared mock storage handle for `anydbd --mock`.
@@ -147,6 +153,76 @@ impl SharedMockValkey {
       keyspace_id,
     }
   }
+
+  /// Borrows the underlying shared mock cluster for failover and conflict tests.
+  #[must_use]
+  pub fn cluster(&self) -> &MockCluster {
+    &self.cluster
+  }
+}
+
+/// Connection parameters for wiring a real PD/TiKV cluster into [`ValkeyServer`].
+#[derive(Debug, Clone)]
+pub struct ValkeyTikvCfg {
+  /// Configured PD endpoints.
+  pub pd_endpoint_li: Vec<String>,
+  /// Keyspace prefix (or explicit name when `keyspace_id` is unset).
+  pub keyspace: String,
+  /// Optional explicit 24-bit API v2 keyspace id.
+  pub keyspace_id: Option<KeyspaceId>,
+  /// Create the keyspace via PD if it does not yet exist.
+  pub auto_create_keyspace: bool,
+  /// Enable outbound gRPC gzip compression.
+  pub grpc_gzip: bool,
+  /// Gzip level when compression is enabled.
+  pub grpc_gzip_level: u8,
+  /// Minimum outbound message byte length before gzip kicks in.
+  pub grpc_compress_min_byte: usize,
+  /// Maximum decoded gRPC response body size in bytes.
+  pub grpc_max_decode_byte: usize,
+  /// Whether to advertise accepted response compression encodings.
+  pub grpc_accept_encoding: bool,
+}
+
+/// Connects one real single-core [`TiKvClient`] and resolves the Valkey keyspace.
+///
+/// # Errors
+///
+/// Returns connection, keyspace resolution, or transport initialization errors.
+pub async fn connect_tikv(cfg: &ValkeyTikvCfg) -> Result<(TiKvClient, KeyspaceId, String)> {
+  if cfg.pd_endpoint_li.is_empty() {
+    return Err(Error::Protocol("pd_endpoint_li must not be empty"));
+  }
+  let pd = PdClient::connect_li(cfg.pd_endpoint_li.clone(), Default::default())
+    .await
+    .map_err(|_| Error::Protocol("valkey PD connection failed"))?;
+  let scope = match cfg.keyspace_id {
+    Some(id) => RootScope::Id(id),
+    None => {
+      let ks_name = KeyspaceLayout::new(&cfg.keyspace)
+        .map_err(Error::Base)?
+        .engine_name(EngineKind::Valkey);
+      RootScope::named(ks_name.as_str()).map_err(Error::Base)?
+    }
+  };
+  let keyspace = resolve_keyspace(&pd, &scope, cfg.auto_create_keyspace)
+    .await
+    .map_err(|_| Error::Protocol("valkey keyspace resolution failed"))?;
+  let compression = GrpcCompressionCfg {
+    outbound: if cfg.grpc_gzip {
+      GrpcCompression::gzip(cfg.grpc_gzip_level, cfg.grpc_compress_min_byte)
+    } else {
+      GrpcCompression::None
+    },
+    max_decode_byte_cnt: cfg.grpc_max_decode_byte,
+    accept_encoding: cfg.grpc_accept_encoding,
+  };
+  let transport = connect_transport(Rc::new(pd), compression)
+    .await
+    .map_err(|_| Error::Protocol("valkey TiKV transport failed"))?;
+  transport.register_keyspace(KeyspaceSlot::Engine(EngineKind::Valkey), keyspace.clone());
+  let client = transport.client_for(keyspace.clone());
+  Ok((client, keyspace.id(), keyspace.name().to_owned()))
 }
 
 /// Physical key-value client driving [`ValkeyStore`] commands.
@@ -198,10 +274,15 @@ impl ValkeyBackend {
     &self.store
   }
 
-  /// Records a logical database visited by `tenant_id` so `FLUSHALL` reaches it.
-  pub(crate) fn record_db(&self, tenant_id: TenantId, db_id: DatabaseId) {
+  /// Records a logical database visited by `tenant_id`, returning whether it was newly seen.
+  pub(crate) fn record_db(&self, tenant_id: TenantId, db_id: DatabaseId) -> bool {
     let mut map = self.touched_db.borrow_mut();
-    map.entry(tenant_id).or_default().insert(db_id.get());
+    map.entry(tenant_id).or_default().insert(db_id.get())
+  }
+
+  /// Drops cached local database tracking for `tenant_id` after `FLUSHALL`.
+  pub(crate) fn clear_tenant_db(&self, tenant_id: TenantId) {
+    self.touched_db.borrow_mut().remove(&tenant_id);
   }
 
   /// Sorted list of databases touched by `tenant_id`, always including database `0`.

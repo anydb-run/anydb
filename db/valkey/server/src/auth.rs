@@ -114,11 +114,15 @@ type UserKey = (LocalHipStr<'static>, LocalHipStr<'static>);
 /// Runtime ACL users of one core.
 type UserMap = HashMap<UserKey, AclUserRecord>;
 
+/// Tenant name to tenant identifier index populated from snapshots.
+type TenantIdMap = HashMap<LocalHipStr<'static>, TenantId>;
+
 /// Valkey login resolver and connection-slot accounting.
 pub struct ValkeyAuth<L = NoopLoader, S = LocalLeaseStore> {
   plane: Option<TenantPlane<L, S>>,
   binding_li: RefCell<Vec<AclBinding>>,
   user_map: RefCell<UserMap>,
+  tenant_map: RefCell<TenantIdMap>,
   default_tenant: Option<LocalHipStr<'static>>,
 }
 
@@ -129,6 +133,7 @@ impl<L, S> Default for ValkeyAuth<L, S> {
       plane: None,
       binding_li: RefCell::new(Vec::new()),
       user_map: RefCell::new(UserMap::new()),
+      tenant_map: RefCell::new(TenantIdMap::new()),
       default_tenant: None,
     }
   }
@@ -215,7 +220,7 @@ impl ValkeyAuth<NoopLoader, LocalLeaseStore> {
 
 impl<L, S> ValkeyAuth<L, S> {
   /// Replaces the runtime ACL user overrides for `tenant_name` with `record_li`.
-  pub(crate) fn replace_tenant_users(&self, tenant_name: &str, record_li: Vec<AclUserRecord>) {
+  pub(crate) fn replace_tenant_user_li(&self, tenant_name: &str, record_li: Vec<AclUserRecord>) {
     let mut map = self.user_map.borrow_mut();
     map.retain(|(tenant, _), _| tenant.as_str() != tenant_name);
     for record in record_li {
@@ -223,6 +228,13 @@ impl<L, S> ValkeyAuth<L, S> {
       map.insert(key, record);
     }
   }
+
+  /// Inserts or replaces one runtime ACL user record in memory.
+  pub(crate) fn upsert_user(&self, record: AclUserRecord) {
+    let key = (record.tenant_name.clone(), record.name.clone());
+    self.user_map.borrow_mut().insert(key, record);
+  }
+
   /// Binds the resolver to one per-core tenant plane.
   #[must_use]
   pub fn new(plane: TenantPlane<L, S>) -> Self {
@@ -230,6 +242,7 @@ impl<L, S> ValkeyAuth<L, S> {
       plane: Some(plane),
       binding_li: RefCell::new(Vec::new()),
       user_map: RefCell::new(UserMap::new()),
+      tenant_map: RefCell::new(TenantIdMap::new()),
       default_tenant: None,
     }
   }
@@ -323,6 +336,39 @@ impl<L, S> ValkeyAuth<L, S> {
       .cloned()
   }
 
+  /// Validates and previews one `ACL SETUSER` invocation without mutating state.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Protocol`] for a malformed clause.
+  pub(crate) fn preview_set_user(
+    &self,
+    tenant_name: &str,
+    name: &str,
+    clause_li: &[Vec<u8>],
+  ) -> Result<AclUserRecord, Error> {
+    validate_clause_li(clause_li)?;
+    let key = (
+      LocalHipStr::from(tenant_name.to_owned()),
+      LocalHipStr::from(name.to_owned()),
+    );
+    let mut record = self
+      .user_map
+      .borrow()
+      .get(&key)
+      .cloned()
+      .unwrap_or_else(|| AclUserRecord {
+        tenant_name: key.0,
+        name: key.1,
+        enabled: true,
+        policy: self.resident_policy(tenant_name, name),
+        credential: None,
+        pass_reset: false,
+      });
+    apply_user_clause_li(&mut record, clause_li)?;
+    Ok(record)
+  }
+
   /// Applies one `ACL SETUSER` invocation.
   ///
   /// # Errors
@@ -334,12 +380,7 @@ impl<L, S> ValkeyAuth<L, S> {
     name: &str,
     clause_li: &[Vec<u8>],
   ) -> Result<(), Error> {
-    if clause_li
-      .iter()
-      .any(|clause| clause.iter().any(u8::is_ascii_control))
-    {
-      return Err(Error::Protocol("ACL clause contains a control byte"));
-    }
+    validate_clause_li(clause_li)?;
     let key = (
       LocalHipStr::from(tenant_name.to_owned()),
       LocalHipStr::from(name.to_owned()),
@@ -347,14 +388,7 @@ impl<L, S> ValkeyAuth<L, S> {
     // A new override starts from the role binding installed by `<prefix>_sys`,
     // so an `ACL SETUSER` that only adds key patterns keeps the host and
     // category restrictions of the resident role.
-    let seed = self
-      .binding_li
-      .borrow()
-      .iter()
-      .find(|binding| {
-        binding.tenant_name.as_str() == tenant_name && binding.role_name.as_str() == name
-      })
-      .map_or_else(AclPolicy::default, |binding| binding.policy.clone());
+    let seed = self.resident_policy(tenant_name, name);
     let mut map = self.user_map.borrow_mut();
     let record = map.entry(key).or_insert_with(move || AclUserRecord {
       tenant_name: LocalHipStr::from(tenant_name.to_owned()),
@@ -364,30 +398,18 @@ impl<L, S> ValkeyAuth<L, S> {
       credential: None,
       pass_reset: false,
     });
-    for clause in clause_li {
-      if clause.eq_ignore_ascii_case(b"on") {
-        record.enabled = true;
-      } else if clause.eq_ignore_ascii_case(b"off") {
-        record.enabled = false;
-      } else if clause.eq_ignore_ascii_case(b"nopass") {
-        record.credential = Some(AuthCredential::None);
-        record.pass_reset = false;
-      } else if clause.eq_ignore_ascii_case(b"resetpass") {
-        record.credential = None;
-        record.pass_reset = true;
-      } else if let Some(password) = clause.strip_prefix(b">") {
-        record.credential = Some(AuthCredential::ValkeySha256(sha256(password)));
-        record.pass_reset = false;
-      } else if clause.eq_ignore_ascii_case(b"reset") {
-        record.enabled = true;
-        record.policy = AclPolicy::default();
-        record.credential = None;
-        record.pass_reset = true;
-      } else {
-        record.policy.apply_clause(clause)?;
-      }
-    }
-    Ok(())
+    apply_user_clause_li(record, clause_li)
+  }
+
+  fn resident_policy(&self, tenant_name: &str, name: &str) -> AclPolicy {
+    self
+      .binding_li
+      .borrow()
+      .iter()
+      .find(|binding| {
+        binding.tenant_name.as_str() == tenant_name && binding.role_name.as_str() == name
+      })
+      .map_or_else(AclPolicy::default, |binding| binding.policy.clone())
   }
 
   /// Removes one runtime ACL user.
@@ -435,12 +457,72 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
       slot.extend(binding_li);
     }
     self
+      .tenant_map
+      .borrow_mut()
+      .insert(tenant_name.clone(), snapshot.meta.tenant_id);
+    self
       .user_map
       .borrow_mut()
       .retain(|(tenant, _), _| tenant != &tenant_name);
     if let Some(plane) = &self.plane {
       plane.install_snapshot(snapshot);
     }
+  }
+
+  /// Resolves the target `(TenantId, tenant_name)` for routing without checking
+  /// `default` user password, enabled state, or peer host restrictions.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::ForeignEngine`], [`Error::Base`], or [`Error::Auth`].
+  pub(crate) async fn resolve_tenant(
+    &self,
+    req: &EngineLoginReq<'_>,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> CoreResult<(TenantId, LocalHipStr<'static>), Error> {
+    if req.engine != EngineKind::Valkey {
+      return Err(Error::ForeignEngine);
+    }
+    if abort.is_aborted() {
+      return Err(BaseError::Canceled.into());
+    }
+    let effective = self.effective_req(req);
+    let resolved = effective.resolve();
+    let Some(tenant_name) = resolved.tenant_name else {
+      return Err(Error::Auth);
+    };
+    if let Some(tid) = self.tenant_map.borrow().get(tenant_name).copied() {
+      return Ok((tid, LocalHipStr::from(tenant_name.to_owned())));
+    }
+    let Some(plane) = self.plane.as_ref() else {
+      return Err(Error::Auth);
+    };
+    let route_default = EngineLoginReq {
+      role_name: "default",
+      tenant_hint: Some(tenant_name),
+      ..effective
+    };
+    let lookup = match EngineAuthSpi::resolve_auth(plane, &route_default, timeout, abort).await {
+      Ok(auth) => auth,
+      Err(err) => {
+        if resolved.role_name.eq_ignore_ascii_case("default") {
+          return Err(Error::from(err));
+        }
+        let route_role = EngineLoginReq {
+          role_name: resolved.role_name,
+          tenant_hint: Some(tenant_name),
+          ..effective
+        };
+        EngineAuthSpi::resolve_auth(plane, &route_role, timeout, abort)
+          .await
+          .map_err(Error::from)?
+      }
+    };
+    let tid = lookup.identity.tenant_id;
+    let name = lookup.identity.tenant_name;
+    self.tenant_map.borrow_mut().insert(name.clone(), tid);
+    Ok((tid, name))
   }
 
   /// Resolves one login together with its peer-host restriction.
@@ -511,7 +593,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
         }
       }
       Err(err) if !req.role_name.eq_ignore_ascii_case("default") => {
-        let (role_only, explicit_tenant) = match req.role_name.split_once('@') {
+        let (role_only, explicit_tenant) = match req.role_name.rsplit_once('@') {
           Some((role, tenant)) if !role.is_empty() && !tenant.is_empty() => (role, Some(tenant)),
           _ => (req.role_name, None),
         };
@@ -596,4 +678,41 @@ impl<L: TenantLoader, S: ConnLeaseStore> EngineAuthSpi for ValkeyAuth<L, S> {
     };
     EngineAuthSpi::release_conn_lease(plane, lease).await
   }
+}
+
+fn validate_clause_li(clause_li: &[Vec<u8>]) -> CoreResult<(), Error> {
+  if clause_li
+    .iter()
+    .any(|clause| clause.iter().any(u8::is_ascii_control))
+  {
+    return Err(Error::Protocol("ACL clause contains a control byte"));
+  }
+  Ok(())
+}
+
+fn apply_user_clause_li(record: &mut AclUserRecord, clause_li: &[Vec<u8>]) -> CoreResult<(), Error> {
+  for clause in clause_li {
+    if clause.eq_ignore_ascii_case(b"on") {
+      record.enabled = true;
+    } else if clause.eq_ignore_ascii_case(b"off") {
+      record.enabled = false;
+    } else if clause.eq_ignore_ascii_case(b"nopass") {
+      record.credential = Some(AuthCredential::None);
+      record.pass_reset = false;
+    } else if clause.eq_ignore_ascii_case(b"resetpass") {
+      record.credential = None;
+      record.pass_reset = true;
+    } else if let Some(password) = clause.strip_prefix(b">") {
+      record.credential = Some(AuthCredential::ValkeySha256(sha256(password)));
+      record.pass_reset = false;
+    } else if clause.eq_ignore_ascii_case(b"reset") {
+      record.enabled = true;
+      record.policy = AclPolicy::default();
+      record.credential = None;
+      record.pass_reset = true;
+    } else {
+      record.policy.apply_clause(clause)?;
+    }
+  }
+  Ok(())
 }

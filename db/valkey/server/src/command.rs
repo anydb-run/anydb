@@ -316,7 +316,7 @@ impl ValkeyServer {
         }
         session.select(arg.db);
         if let Some(backend) = &self.backend {
-          backend.record_db(session.tenant_id(), session.db_id);
+          backend.record_db_kv(session.tenant_id(), session.db_id).await;
         }
         session.in_multi = false;
         session.txn.clear();
@@ -499,27 +499,37 @@ impl ValkeyServer {
       budget = TimeoutBudget::new(Some(now + AUTH_TIMEOUT), None, None);
     }
     let Ok(mut lookup) = self
-      .resolve_login_synced(&req, peer_host.as_deref(), budget, abort)
+      .resolve_login_synced(
+        &req,
+        peer_host.as_deref(),
+        budget,
+        abort,
+        &mut session.acl_sync_stamp,
+      )
       .await
     else {
       put_wrongpass(out)?;
       return Ok(false);
     };
     if !verify_credential(&lookup.credential, spec.password) {
-      if self
-        .sync_acl_if_stale(
-          lookup.tenant_id(),
-          lookup.auth.identity.tenant_name.as_str(),
+      let tenant_id = lookup.tenant_id();
+      let tenant_name = lookup.auth.identity.tenant_name.clone();
+      if let Some(refreshed) = self
+        .refresh_acl_after_auth_miss(
+          &req,
+          peer_host.as_deref(),
+          budget,
+          abort,
+          tenant_id,
+          tenant_name.as_str(),
+          &mut session.acl_sync_stamp,
         )
         .await
-        && let Ok(refreshed) = self
-          .auth()
-          .resolve_with_host(&req, peer_host.as_deref(), budget, abort)
-          .await
       {
         lookup = refreshed;
       }
       if !verify_credential(&lookup.credential, spec.password) {
+        self.record_auth_neg(tenant_id, req.resolve().role_name);
         put_wrongpass(out)?;
         return Ok(false);
       }
@@ -584,7 +594,7 @@ impl ValkeyServer {
       put_noperm_reply(out, name)?;
       return Ok(SessionControl::Continue);
     }
-    backend.record_db(session.tenant_id(), session.db_id);
+    backend.record_db_kv(session.tenant_id(), session.db_id).await;
     let arg_li: Vec<Vec<u8>> = list
       .rest()
       .iter()

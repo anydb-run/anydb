@@ -20,6 +20,7 @@ mock = ["anydb_kv/mock", "anydb_store/mock"]
 anydb_base.workspace = true
 anydb_cdc.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
+anydb_grpc.workspace = true
 anydb_kv.workspace = true
 anydb_store = { workspace = true, optional = true }
 anydb_net.workspace = true
@@ -39,8 +40,11 @@ hio_mesh.workspace = true
 hio_sync.workspace = true
 hipstr.workspace = true
 ihash.workspace = true
+itoa = "1.0.19"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
+zerocopy.workspace = true
+zmij = "1.0.23"
 
 [dev-dependencies]
 anydb_kv = { workspace = true, features = ["mock"] }
