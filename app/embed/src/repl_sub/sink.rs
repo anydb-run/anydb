@@ -52,6 +52,24 @@ fn replay_handle(meta: &TableMeta, hcol: ColId, row: &[(ColId, OwnedDatum)]) -> 
     .map_err(|err| ReplError::Hook(format!("handle encoding failed: {err}")))
 }
 
+/// Encodes the storage handle of one inbound row.
+///
+/// A declared primary key that cannot be encoded is a replication fault: the
+/// synthetic single-column fallback would address a row that never matches the
+/// source. Only a genuinely primary-key-less table uses that fallback.
+fn inbound_handle(meta: &TableMeta, val_li: &[(ColId, OwnedDatum)]) -> ReplResult<Handle> {
+  if let Some(handle) = encode_pk_handle(meta, val_li) {
+    return Ok(handle);
+  }
+  if pk_col_li(meta).is_some() {
+    return Err(ReplError::Hook(format!(
+      "primary key of \"{}\" cannot be encoded into a row handle",
+      meta.name
+    )));
+  }
+  replay_handle(meta, handle_col(meta), val_li)
+}
+
 impl EmbedInboundSink {
   /// Creates an inbound sink targeting one `(tenant_id, db_id)` database.
   #[must_use]
@@ -246,10 +264,7 @@ impl EmbedInboundSink {
       cur_meta = child_meta;
     }
     let hcol = handle_col(&cur_meta);
-    let handle = match encode_pk_handle(&cur_meta, &cur_row) {
-      Some(handle) => handle,
-      None => replay_handle(&cur_meta, hcol, &cur_row)?,
-    };
+    let handle = inbound_handle(&cur_meta, &cur_row)?;
     let store =
       TableStore::new(cur_meta.clone(), hcol).map_err(|err| ReplError::Hook(err.to_string()))?;
     Ok((cur_meta, store, handle, cur_row))
@@ -376,6 +391,18 @@ impl EmbedInboundSink {
     row: &InboundRow,
     meta: &TableMeta,
   ) -> ReplResult<MappedRow> {
+    let val_li = self.map_full_values(relation, row, meta)?;
+    let handle = inbound_handle(meta, &val_li)?;
+    Ok((handle, val_li))
+  }
+
+  /// Resolves the full inbound tuple into column values without encoding a handle.
+  fn map_full_values(
+    &self,
+    relation: &InboundRelation,
+    row: &InboundRow,
+    meta: &TableMeta,
+  ) -> ReplResult<Vec<(ColId, OwnedDatum)>> {
     let decoded_li = decode_inbound_row(relation, row, &self.oid_map)?;
     let mut val_li: Vec<(ColId, OwnedDatum)> = Vec::with_capacity(meta.column_li.len());
     for col_meta in &meta.column_li {
@@ -401,12 +428,7 @@ impl EmbedInboundSink {
       };
       val_li.push((col_meta.col_id, datum));
     }
-    let hcol = handle_col(meta);
-    let handle = match encode_pk_handle(meta, &val_li) {
-      Some(handle) => handle,
-      None => replay_handle(meta, hcol, &val_li)?,
-    };
-    Ok((handle, val_li))
+    Ok(val_li)
   }
 
   fn extract_handle_from_row(
@@ -459,12 +481,7 @@ impl EmbedInboundSink {
         .map_err(|diag| ReplError::Hook(diag.message.to_string()))?;
       val_li.push((target.col_id, coerced));
     }
-    if let Some(handle) = encode_pk_handle(meta, &val_li) {
-      return Ok(handle);
-    }
-    // Tables without a primary key fall back to the synthetic handle column.
-    let hcol = handle_col(meta);
-    replay_handle(meta, hcol, &val_li)
+    inbound_handle(meta, &val_li)
   }
 }
 
@@ -507,7 +524,7 @@ impl InboundSink for EmbedInboundSink {
 
   async fn insert(&mut self, relation: &InboundRelation, row: &InboundRow) -> ReplResult<()> {
     let (meta, _) = self.target_table(relation)?;
-    let (_, val_li) = self.map_full_row(relation, row, &meta)?;
+    let val_li = self.map_full_values(relation, row, &meta)?;
     let (_, target_store, write_handle, target_val_li) =
       self.resolve_write_target(&meta, &val_li)?;
     let ord_row = Self::ordered_parent_row(&meta, &val_li);
@@ -536,7 +553,7 @@ impl InboundSink for EmbedInboundSink {
     row: &InboundRow,
   ) -> ReplResult<()> {
     let (meta, _) = self.target_table(relation)?;
-    let (_, val_li) = self.map_full_row(relation, row, &meta)?;
+    let val_li = self.map_full_values(relation, row, &meta)?;
     let (_, target_store, new_handle, target_val_li) = self.resolve_write_target(&meta, &val_li)?;
     let old_handle = match old {
       Some(old_row) => Some(self.extract_handle_from_row(relation, old_row, &meta)?),

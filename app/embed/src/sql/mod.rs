@@ -534,8 +534,8 @@ pub struct EmbedSqlSession {
   defer_autocommit: bool,
   /// Whether the last autocommit statement hit the schema fence.
   ///
-  /// A real cluster reloads the catalog and replays the statement once; a mock
-  /// cluster and an explicit transaction keep the original `40001` error.
+  /// An idle session reloads the catalog and replays the statement once; an
+  /// explicit transaction keeps the original `40001` error.
   pub(super) stale_schema_hit: bool,
   guc: HashMap<String, String>,
   prepared: HashMap<String, Prepared>,
@@ -711,7 +711,6 @@ mod tier2_lit;
 mod txn;
 
 pub(crate) use self::{
-  format::datum_text,
   plugin::reconcile_plugin_undo,
   sql_type::{resolve_drop_arg_type, resolve_type_and_elem},
   text::clean_ident,

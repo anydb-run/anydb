@@ -357,14 +357,27 @@ impl EmbedRoutineHost {
 
   /// Reloads the database scope and refreshes the cached binder catalog when evicted.
   async fn ensure_live_catalog(&mut self) -> PlResult<()> {
-    if self
+    let cold = self
       .engine
       .ensure_db_loaded(self.auth.tenant_id, self.auth.db_id, self.budget)
       .await
-      .map_err(|err| PlError::raise("XX000", err.to_string()))?
-      && let Ok(catalog) = self.reload_catalog().await
-    {
+      .map_err(|err| PlError::raise("XX000", err.to_string()))?;
+    if cold {
+      let catalog = self.reload_catalog().map_err(pl_diag)?;
       self.refresh_catalog(catalog);
+      return Ok(());
+    }
+    // A loader that finds no stored descriptor evicts the scope and reports
+    // `false`; skipping the check here would misreport the removed database as
+    // a missing object or routine.
+    if self
+      .engine
+      .dir
+      .borrow()
+      .database_meta(self.auth.tenant_id, self.auth.db_id)
+      .is_none()
+    {
+      return Err(pl_diag(self.undefined_db_error()));
     }
     Ok(())
   }
@@ -406,10 +419,10 @@ impl EmbedRoutineHost {
       .ok_or_else(|| PlError::raise("0A000", "unsupported utility statement in routine"))?;
       self.ddl_changed = true;
       // A same-transaction DDL may advance descriptors, so reload the catalog
-      // before binding later statements against stale metadata.
-      if let Ok(catalog) = self.reload_catalog().await {
-        self.refresh_catalog(catalog);
-      }
+      // before binding later statements against stale metadata. A reload
+      // failure is a real database error, not a stale catalog to ignore.
+      let catalog = self.reload_catalog().map_err(pl_diag)?;
+      self.refresh_catalog(catalog);
       Ok(SqlOutcome::tagged(tag))
     })
   }
@@ -419,25 +432,28 @@ impl EmbedRoutineHost {
   /// The caller has already run `ensure_db_loaded`, so the authoritative
   /// `DatabaseMeta` is resident; a missing row is a real database error rather
   /// than a reason to fabricate a default descriptor.
-  async fn reload_catalog(&self) -> PgResult<Rc<EmbedCatalog>> {
+  fn reload_catalog(&self) -> PgResult<Rc<EmbedCatalog>> {
     let db = self
       .engine
       .dir
       .borrow()
       .database_meta(self.auth.tenant_id, self.auth.db_id)
       .cloned()
-      .ok_or_else(|| {
-        pg_error(
-          SQLSTATE_UNDEFINED_DATABASE,
-          format!("database \"{}\" does not exist", self.auth.db_name),
-        )
-      })?;
+      .ok_or_else(|| self.undefined_db_error())?;
     Ok(Rc::new(self.engine.build_catalog_snapshot(
       self.auth.tenant_id,
       self.auth.db_id,
       db,
       self.auth.role_id,
     )))
+  }
+
+  /// The `3D000` diagnostic for a database missing from the live directory.
+  fn undefined_db_error(&self) -> Box<anydb_pg_err::PgDiag> {
+    pg_error(
+      SQLSTATE_UNDEFINED_DATABASE,
+      format!("database \"{}\" does not exist", self.auth.db_name),
+    )
   }
 
   /// Opens the live streaming cursor of one query.

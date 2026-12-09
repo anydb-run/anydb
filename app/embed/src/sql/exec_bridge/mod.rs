@@ -11,7 +11,7 @@ use std::{rc::Rc, time::Instant};
 pub(super) type LeafOuter<'a> = Option<&'a OuterRowCell>;
 
 use anydb_base::{
-  ColId, DatabaseId, Datum, Error, IndexId, JsonbDoc, JsonbRef, JsonbValRef, KeyBound, KeyRange,
+  ColId, DatabaseId, Error, IndexId, JsonbDoc, JsonbRef, JsonbValRef, KeyBound, KeyRange,
   LockStrength as AstLockStrength, LockStrength as StoreLockStrength, LockWait as AstLockWait,
   LockWait, OwnedDatum, RoleScope, SqlDiag, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
   now_us, strinc,
@@ -33,7 +33,7 @@ use anydb_fts_core::{
 use anydb_gen::{
   ExplainName, ExplainOption, ExplainStat, NodeStat, RelationName, TiKvDag, explain,
 };
-use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into, index_prefix};
+use anydb_index::{Handle, IndexKeyBuf, index_prefix};
 use anydb_kv::ReadMode;
 use anydb_parser::{CreateObject, Node, Stmt, parse as parse_pg};
 use anydb_pg_binder::bind_sql;
@@ -66,7 +66,7 @@ use hio::sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{datum_text, pinned, resolve_type_and_elem, util, util::pg_config_name};
+use super::{pinned, resolve_type_and_elem, util, util::pg_config_name};
 use crate::{
   engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
   tier2::{GinPending, GinSearchReq, SqlRoutine, Tier2State, type_pg_oid},

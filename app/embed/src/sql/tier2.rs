@@ -155,9 +155,7 @@ impl EmbedSqlSession {
         &name,
         &search_path,
       ) {
-        if self.txn_state == TransactionStatus::Idle {
-          let _ = self.refresh_stale_catalog(budget).await;
-        }
+        self.refresh_stale_catalog_if_idle(budget).await?;
         if !self.engine.tier2.has_function_in(
           self.auth.tenant_id,
           self.auth.db_id,

@@ -36,6 +36,21 @@ impl EmbedSqlSession {
     retry
   }
 
+  /// Refreshes the stale scope of one idle autocommit session.
+  ///
+  /// The refresh error is propagated: a database removed from storage must
+  /// surface `3D000` instead of being mistaken for a missing routine.
+  pub(super) async fn refresh_stale_catalog_if_idle(
+    &mut self,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    if self.txn_state != TransactionStatus::Idle {
+      return Ok(());
+    }
+    pinned(|| self.refresh_stale_catalog(budget)).await?;
+    Ok(())
+  }
+
   /// Marks the session scope stale and rebuilds the binder catalog once.
   ///
   /// The directory is never emptied here: `ensure_db_loaded` reads the fresh
