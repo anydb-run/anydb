@@ -1,6 +1,7 @@
 //! `ON CONFLICT` arbiter probing across the primary key and unique indexes.
 
-use anydb_index::EXPR_MAGIC;
+use anydb_index::{EXPR_MAGIC, LOCAL_INCLUDE_TAG, compile_expr};
+use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
 
 use super::*;
 
@@ -32,10 +33,14 @@ pub(super) struct ConflictProbe<'a> {
 /// Such an index is not encoded by the storage layer, so the DML path must
 /// probe it row by row instead of relying on the write assertion.
 pub(super) fn has_partial_unique(table: &TableMeta) -> bool {
-  table
-    .index_li
-    .iter()
-    .any(|index| index.unique && index.state.maintains_write() && index.pred_raw.is_some())
+  table.index_li.iter().any(|index| {
+    index.unique
+      && index.state.maintains_write()
+      && index
+        .pred_raw
+        .as_deref()
+        .is_some_and(|raw| !raw.starts_with(&EXPR_MAGIC.to_le_bytes()))
+  })
 }
 
 pub(super) async fn find_conflict(
@@ -82,20 +87,34 @@ pub(super) async fn find_conflict(
   for (col, value) in row {
     index_row = index_row.with_field(*col, value.clone());
   }
+  let magic = EXPR_MAGIC.to_le_bytes();
   for index in &table.index_li {
-    if !index.unique
-      || !index.state.maintains_write()
-      || index.key_col_li.is_empty()
-      || index.expr_raw.is_some()
-    {
+    if !index.unique || !index.state.maintains_write() {
+      continue;
+    }
+    if index.key_col_li.is_empty() && index.expr_raw.is_none() {
       continue;
     }
     if let Some(target) = target_li
+      && !index.key_col_li.is_empty()
       && col_set(&index.key_col_li) != col_set(target)
     {
       continue;
     }
-    if index.pred_raw.is_some() {
+    let pred_binary = index
+      .pred_raw
+      .as_deref()
+      .is_none_or(|raw| raw.starts_with(&magic));
+    let expr_binary = index
+      .expr_raw
+      .as_deref()
+      .is_none_or(|raw| raw.starts_with(&magic));
+    if !pred_binary {
+      // A SQL-text predicate belongs to the host-evaluated arbiter path; a
+      // text expression key cannot be probed against stored entries here.
+      if index.expr_raw.is_some() {
+        continue;
+      }
       let Some(host) = pl_host.as_deref_mut() else {
         continue;
       };
@@ -117,39 +136,105 @@ pub(super) async fn find_conflict(
       }
       continue;
     }
-    let Ok(spec) = IndexSpec::from_meta(
-      table.tenant_id,
-      table.phys_table_id,
-      table.scope_id,
-      index,
-      None,
-      None,
-    ) else {
-      continue;
-    };
-    let Some(entry) = spec.entry(&index_row, &probe_handle).map_err(store_diag)? else {
-      continue;
-    };
-    let Some(raw) = pinned(|| txn.get(&entry.key)).await.map_err(store_diag)? else {
-      continue;
-    };
-    let decoded = spec
-      .decode(&IndexEntry {
-        key: entry.key,
-        value: raw,
-      })
-      .map_err(store_diag)?;
-    if handle == Some(&decoded.handle) {
+    if !expr_binary {
       continue;
     }
-    if let Some(value_li) = pinned(|| store.get(txn, &decoded.handle, projection))
-      .await
-      .map_err(store_diag)?
-    {
-      return Ok(Some((decoded.handle, value_li, arbiter_name(table, index))));
-    }
+    // Binary (or absent) predicates and expression keys compile into an
+    // `IndexSpec`, so the probe is one key lookup instead of a table scan.
+    let Some(spec) = compile_binary_spec(table, index)? else {
+      continue;
+    };
+    let Some((found_handle, value_li)) = probe_spec_conflict(
+      &spec,
+      store,
+      projection,
+      &index_row,
+      &probe_handle,
+      handle,
+      txn,
+    )
+    .await?
+    else {
+      continue;
+    };
+    return Ok(Some((found_handle, value_li, arbiter_name(table, index))));
   }
   Ok(None)
+}
+
+/// Compiles one binary index definition into a probe specification.
+fn compile_binary_spec(table: &TableMeta, index: &IndexMeta) -> PgResult<Option<IndexSpec>> {
+  let magic = EXPR_MAGIC.to_le_bytes();
+  let slot_col_li: Vec<ColId> = table
+    .column_li
+    .iter()
+    .filter(|col| !col.dropped)
+    .map(|col| col.col_id)
+    .collect();
+  let pred = match index.pred_raw.as_deref() {
+    None => None,
+    Some(raw) if raw.starts_with(&magic) => Some(
+      compile_expr(raw, slot_col_li.clone())
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
+    ),
+    Some(_) => return Ok(None),
+  };
+  let expr = match index.expr_raw.as_deref() {
+    None => None,
+    Some(raw) if raw.starts_with(&magic) => Some(
+      compile_expr(raw, slot_col_li)
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
+    ),
+    Some(_) => return Ok(None),
+  };
+  IndexSpec::from_meta(
+    table.tenant_id,
+    table.phys_table_id,
+    table.scope_id,
+    index,
+    pred,
+    expr,
+  )
+  .map(Some)
+  .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
+}
+
+/// Probes one compiled unique index for the row that a new write would hit.
+async fn probe_spec_conflict(
+  spec: &IndexSpec,
+  store: &TableStore,
+  projection: &[ColId],
+  index_row: &IndexRow,
+  probe_handle: &Handle,
+  handle: Option<&Handle>,
+  txn: &mut SqlTxn,
+) -> PgResult<Option<(Handle, Vec<(ColId, OwnedDatum)>)>> {
+  let Some(entry) = spec.entry(index_row, probe_handle).map_err(store_diag)? else {
+    return Ok(None);
+  };
+  // `NULLS DISTINCT` demotes a key bearing NULL to a non-unique tail, so such
+  // a row never conflicts with another NULL key.
+  if entry.value == NON_UNIQUE_INDEX_VALUE.as_slice()
+    || entry.value.first() == Some(&LOCAL_INCLUDE_TAG)
+  {
+    return Ok(None);
+  }
+  let Some(raw) = pinned(|| txn.get(&entry.key)).await.map_err(store_diag)? else {
+    return Ok(None);
+  };
+  let decoded = spec
+    .decode(&IndexEntry {
+      key: entry.key,
+      value: raw,
+    })
+    .map_err(store_diag)?;
+  if handle == Some(&decoded.handle) {
+    return Ok(None);
+  }
+  let value_li = pinned(|| store.get(txn, &decoded.handle, projection))
+    .await
+    .map_err(store_diag)?;
+  Ok(value_li.map(|value_li| (decoded.handle, value_li)))
 }
 
 /// Finds a conflicting row for one partial unique index.
@@ -238,13 +323,21 @@ pub(super) async fn find_update_conflict(
     exclude,
     skip_col_li,
   } = probe;
+  let magic = EXPR_MAGIC.to_le_bytes();
   for index in &table.index_li {
     if !index.unique
       || !index.state.maintains_write()
       || index.key_col_li.is_empty()
       || index.expr_raw.is_some()
-      || index.pred_raw.is_none()
     {
+      continue;
+    }
+    let Some(pred_raw) = index.pred_raw.as_deref() else {
+      continue;
+    };
+    // A binary predicate is compiled into the storage layer's unique
+    // assertion, so a rewrite is already rejected on write.
+    if pred_raw.starts_with(&magic) {
       continue;
     }
     // The arbiter probe already covered an index over the same key columns,
