@@ -23,7 +23,8 @@ impl MergeExec {
         // the row entirely.
         let target_width = self.cfg.target_projection.len();
         let scanned = old_row.get(..target_width).unwrap_or(old_row.as_slice());
-        let route_in = host.route_partition(DmlEvent::Update, scanned)?;
+        let row_view = (self.store.as_ref(), self.cfg.target_projection.as_slice());
+        let route_in = host.route_partition(DmlEvent::Update, scanned, row_view)?;
         let mut located = None;
         if let Some(target) = route_in.as_ref() {
           let store = &target.store;
@@ -98,24 +99,35 @@ impl MergeExec {
         let mut new_row = fresh_target.clone();
         for (slot, expr) in &set_li {
           let value = eval_expr_row(ctx, expr, &fresh_combined).await?;
+          let value = match self.cfg.target_projection.get(*slot) {
+            Some(col_id) => host.coerce_value(self.store.as_ref(), *col_id, value)?,
+            None => value,
+          };
           if let Some(dst) = new_row.get_mut(*slot) {
             *dst = value;
           }
         }
         if matches!(
-          host.before_row(DmlEvent::Update, &mut new_row).await?,
+          host
+            .before_row(
+              DmlEvent::Update,
+              &mut new_row,
+              Some(&fresh_target),
+              row_view,
+            )
+            .await?,
           BeforeOutcome::Skip
         ) {
           return Ok(());
         }
         host
-          .compute_generated_col_li(DmlEvent::Update, &mut new_row)
+          .compute_generated_col_li(DmlEvent::Update, &mut new_row, row_view)
           .await?;
         if let Some(corr) = &mut self.correlated {
           corr.refresh(ctx, &new_row).await?;
         }
         if !host
-          .validate_check_constraint_li(DmlEvent::Update, &new_row)
+          .validate_check_constraint_li(DmlEvent::Update, &new_row, row_view)
           .await?
         {
           return Err(Error::Invalid("check constraint violated"));
@@ -126,7 +138,7 @@ impl MergeExec {
         {
           return Err(Error::PolicyViolation);
         }
-        let route = host.route_partition(DmlEvent::Update, &new_row)?;
+        let route = host.route_partition(DmlEvent::Update, &new_row, row_view)?;
         let source_phys = src_store.meta().phys_table_id;
         let crossing = route
           .as_ref()
@@ -136,7 +148,7 @@ impl MergeExec {
           .as_ref()
           .map_or(default_store, |target| &target.store);
         host
-          .validate_fk(DmlEvent::Update, Some(&fresh_target), &new_row)
+          .validate_fk(DmlEvent::Update, Some(&fresh_target), &new_row, row_view)
           .await?;
         if let Some(delete_where) = row.delete_where {
           // The predicate runs on the updated target row, not the pre-update
@@ -189,7 +201,12 @@ impl MergeExec {
                 )
                 .await?;
               host
-                .capture_transition_row(DmlEvent::Delete, Some(&fresh_target), &new_row)
+                .capture_transition_row(
+                  DmlEvent::Delete,
+                  Some(&fresh_target),
+                  &new_row,
+                  row_view,
+                )
                 .await?;
               let null_row = vec![OwnedDatum::Null; new_row.len()];
               push_returning_row(
@@ -229,7 +246,7 @@ impl MergeExec {
             &self.cfg.pk_col_li,
           );
           let new_handle = if dest_pk.is_empty() {
-            host.resolve_handle(&dest_full, &dest_row, &dest_pk)?
+            host.resolve_handle(&target.store, &dest_full, &dest_row, &dest_pk)?
           } else {
             handle_of_row(&target.store, &dest_full, &dest_row, &dest_pk)?
           };
@@ -389,10 +406,15 @@ impl MergeExec {
             .await?;
         }
         host
-          .capture_transition_row(DmlEvent::Update, Some(&fresh_target), &new_row)
+          .capture_transition_row(
+            DmlEvent::Update,
+            Some(&fresh_target),
+            &new_row,
+            row_view,
+          )
           .await?;
         host
-          .after_row(DmlEvent::Update, Some(&fresh_target), &new_row)
+          .after_row(DmlEvent::Update, Some(&fresh_target), &new_row, row_view)
           .await?;
         push_returning_row(
           out,
@@ -419,7 +441,8 @@ impl MergeExec {
         // lock: the parent store of a partitioned table owns no rows.
         let target_width = self.cfg.target_projection.len();
         let scanned = old_row.get(..target_width).unwrap_or(old_row.as_slice());
-        let route_in = host.route_partition(DmlEvent::Delete, scanned)?;
+        let row_view = (self.store.as_ref(), self.cfg.target_projection.as_slice());
+        let route_in = host.route_partition(DmlEvent::Delete, scanned, row_view)?;
         let mut located = None;
         if let Some(target) = route_in.as_ref() {
           let store = &target.store;
@@ -490,27 +513,34 @@ impl MergeExec {
         }
         let mut delete_row = fresh_target.clone();
         if matches!(
-          host.before_row(DmlEvent::Delete, &mut delete_row).await?,
+          host
+            .before_row(
+              DmlEvent::Delete,
+              &mut delete_row,
+              Some(&fresh_target),
+              row_view,
+            )
+            .await?,
           BeforeOutcome::Skip
         ) {
           return Ok(());
         }
         host
-          .compute_generated_col_li(DmlEvent::Delete, &mut delete_row)
+          .compute_generated_col_li(DmlEvent::Delete, &mut delete_row, row_view)
           .await?;
         if !host
-          .validate_check_constraint_li(DmlEvent::Delete, &delete_row)
+          .validate_check_constraint_li(DmlEvent::Delete, &delete_row, row_view)
           .await?
         {
           return Err(Error::Invalid("check constraint violated"));
         }
-        let route = host.route_partition(DmlEvent::Delete, &delete_row)?;
+        let route = host.route_partition(DmlEvent::Delete, &delete_row, row_view)?;
         let default_store: &TableStore = src_store;
         let store = route
           .as_ref()
           .map_or(default_store, |target| &target.store);
         host
-          .validate_fk(DmlEvent::Delete, Some(&fresh_target), &delete_row)
+          .validate_fk(DmlEvent::Delete, Some(&fresh_target), &delete_row, row_view)
           .await?;
         let deleted = {
           let mut txn = ctx.race(self.txn.lock()).await?;
@@ -555,10 +585,15 @@ impl MergeExec {
           )
           .await?;
         host
-          .capture_transition_row(DmlEvent::Delete, Some(&fresh_target), &delete_row)
+          .capture_transition_row(
+            DmlEvent::Delete,
+            Some(&fresh_target),
+            &delete_row,
+            row_view,
+          )
           .await?;
         host
-          .after_row(DmlEvent::Delete, Some(&fresh_target), &delete_row)
+          .after_row(DmlEvent::Delete, Some(&fresh_target), &delete_row, row_view)
           .await?;
         let new_row = vec![OwnedDatum::Null; fresh_target.len()];
         push_returning_row(
@@ -582,15 +617,22 @@ impl MergeExec {
         // Values were bound against `target ++ source`; for an absent target
         // the executor supplied a NULL-padded combined row.
         let value_row = row.combined;
+        let row_view = (self.store.as_ref(), self.cfg.target_projection.as_slice());
         let mut new_row = vec![OwnedDatum::Null; self.cfg.target_projection.len()];
         for (slot, expr) in col_li.iter().zip(&value_li) {
           let value = eval_expr_row(ctx, expr, value_row).await?;
+          let value = match self.cfg.target_projection.get(*slot) {
+            Some(col_id) => host.coerce_value(self.store.as_ref(), *col_id, value)?,
+            None => value,
+          };
           if let Some(dst) = new_row.get_mut(*slot) {
             *dst = value;
           }
         }
-        // Omitted columns take their catalog default. A volatile default must
-        // be evaluated through the host so `nextval` allocates a real value.
+        // Every omitted column takes its catalog default. A textual default is
+        // opaque SQL, so it must be evaluated through the host; a host without
+        // that capability rejects the statement instead of storing the
+        // expression text or inventing a NULL.
         for (slot, col) in self.cfg.target_projection.iter().enumerate() {
           if col_li.contains(&slot) {
             continue;
@@ -599,31 +641,34 @@ impl MergeExec {
             continue;
           };
           let value = match &column.default_val {
-            Some(OwnedDatum::Text(expr)) if is_nextval_default(expr.as_str()) => host
+            Some(OwnedDatum::Text(expr)) => host
               .eval_default(expr.as_str())
               .await?
-              .unwrap_or_else(|| column.default_val.clone().unwrap_or(OwnedDatum::Null)),
+              .ok_or(Error::Invalid("column default cannot be evaluated"))?,
             Some(default) => default.clone(),
             None => OwnedDatum::Null,
           };
+          let value = host.coerce_value(self.store.as_ref(), *col, value)?;
           if let Some(dst) = new_row.get_mut(slot) {
             *dst = value;
           }
         }
         if matches!(
-          host.before_row(DmlEvent::Insert, &mut new_row).await?,
+          host
+            .before_row(DmlEvent::Insert, &mut new_row, None, row_view)
+            .await?,
           BeforeOutcome::Skip
         ) {
           return Ok(());
         }
         host
-          .compute_generated_col_li(DmlEvent::Insert, &mut new_row)
+          .compute_generated_col_li(DmlEvent::Insert, &mut new_row, row_view)
           .await?;
         if let Some(corr) = &mut self.correlated {
           corr.refresh(ctx, &new_row).await?;
         }
         if !host
-          .validate_check_constraint_li(DmlEvent::Insert, &new_row)
+          .validate_check_constraint_li(DmlEvent::Insert, &new_row, row_view)
           .await?
         {
           return Err(Error::Invalid("check constraint violated"));
@@ -633,7 +678,7 @@ impl MergeExec {
         {
           return Err(Error::PolicyViolation);
         }
-        let route = host.route_partition(DmlEvent::Insert, &new_row)?;
+        let route = host.route_partition(DmlEvent::Insert, &new_row, row_view)?;
         let default_store: &TableStore = &self.store;
         let store = route
           .as_ref()
@@ -657,10 +702,12 @@ impl MergeExec {
         // Constraints live on the parent `TableMeta`, so validation always
         // sees the parent column identifiers and row order.
         host.validate_row(&self.cfg.target_projection, &new_row)?;
-        host.validate_fk(DmlEvent::Insert, None, &new_row).await?;
+        host
+          .validate_fk(DmlEvent::Insert, None, &new_row, row_view)
+          .await?;
         let store_pk = remap_pk_col_li(source_proj, route_proj, &self.cfg.pk_col_li);
         let handle = if store_pk.is_empty() {
-          host.resolve_handle(store_proj, &store_row, &store_pk)?
+          host.resolve_handle(store, store_proj, &store_row, &store_pk)?
         } else {
           handle_of_row(store, store_proj, &store_row, &store_pk)?
         };
@@ -719,9 +766,11 @@ impl MergeExec {
           .maintain_custom_index(DmlEvent::Insert, &handle, store, None, &store_row)
           .await?;
         host
-          .capture_transition_row(DmlEvent::Insert, None, &new_row)
+          .capture_transition_row(DmlEvent::Insert, None, &new_row, row_view)
           .await?;
-        host.after_row(DmlEvent::Insert, None, &new_row).await?;
+        host
+          .after_row(DmlEvent::Insert, None, &new_row, row_view)
+          .await?;
         let old_row = vec![OwnedDatum::Null; new_row.len()];
         push_returning_row(
           out,

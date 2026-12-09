@@ -47,6 +47,28 @@ pub struct PartitionTarget {
   pub fence: SchemaFence,
 }
 
+/// Layout of one row handed to a host hook: `(store, projection)`.
+///
+/// The row slots are aligned with the projection, and the store owns the
+/// physical row. A routed child therefore never relies on a layout remembered
+/// from an earlier call: every hook receives the exact store and projection of
+/// the row it observes.
+pub type RowView<'a> = (&'a TableStore, &'a [ColId]);
+
+/// One probe of a unique index whose predicate is stored as SQL text.
+///
+/// Those indexes are invisible to the compiled storage probe, so the host scans
+/// the physical store and evaluates the predicate itself. The fields are
+/// `(store, projection, row, exclude, target_col_li, arbiter_index_li)`.
+pub type PartialUniqueProbe<'a> = (
+  &'a TableStore,
+  &'a [ColId],
+  &'a [OwnedDatum],
+  Option<&'a Handle>,
+  Option<&'a [ColId]>,
+  &'a [IndexId],
+);
+
 /// Per-statement host services borrowed by the DML executors.
 ///
 /// Every method is a `!Send` RPITIT on the single-core hot path. The defaults
@@ -58,12 +80,46 @@ pub trait DmlHostSpi {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> Result<()>;
 
   /// Builds the physical handle of one projected row.
+  ///
+  /// `store` is the physical target the row is written to, so a routed child
+  /// resolves its own column types and reports its own primary-key name.
   fn resolve_handle(
     &self,
+    store: &TableStore,
     projection: &[ColId],
     row: &[OwnedDatum],
     pk_col_li: &[ColId],
   ) -> Result<Handle>;
+
+  /// Converts one assigned value to the storage representation of `col_id`.
+  ///
+  /// The executor calls this on every computed assignment and default so a
+  /// dialect host enforces the column type on `UPDATE`, `ON CONFLICT DO UPDATE`
+  /// and `MERGE` exactly as it does on a plain `INSERT`.
+  fn coerce_value(
+    &self,
+    _store: &TableStore,
+    _col_id: ColId,
+    value: OwnedDatum,
+  ) -> Result<OwnedDatum> {
+    Ok(value)
+  }
+
+  /// Tests every text-predicate unique index the proposed row would hit.
+  ///
+  /// Returns the physical handle of the first conflicting row and whether the
+  /// reporting index is the requested arbiter, excluding `probe.exclude`.
+  ///
+  /// A targetless conflict clause treats every index as its arbiter. The
+  /// executor raises `23505` for a non-arbiter hit. The default host maintains
+  /// no text-predicate unique index.
+  fn find_partial_unique(
+    &self,
+    _txn: &mut SqlTxn,
+    _probe: PartialUniqueProbe<'_>,
+  ) -> impl Future<Output = Result<Option<(Handle, bool)>>> {
+    async { Ok(None) }
+  }
 
   /// Table descriptor of the write target, when the host exposes one.
   ///
@@ -112,10 +168,16 @@ pub trait DmlHostSpi {
   }
 
   /// Runs the row-level `BEFORE` chain, allowing a rewrite and a `Skip`.
+  ///
+  /// `old_row` is the row read under the write lock, so a `BEFORE UPDATE`
+  /// trigger always observes the latest committed image. The row and its old
+  /// image share `view`.
   fn before_row(
     &mut self,
     _event: DmlEvent,
     _row: &mut DataRow,
+    _old_row: Option<&[OwnedDatum]>,
+    _view: RowView<'_>,
   ) -> impl Future<Output = Result<BeforeOutcome>> {
     async { Ok(BeforeOutcome::Keep) }
   }
@@ -125,6 +187,7 @@ pub trait DmlHostSpi {
     &mut self,
     _event: DmlEvent,
     _row: &mut DataRow,
+    _view: RowView<'_>,
   ) -> impl Future<Output = Result<()>> {
     async { Ok(()) }
   }
@@ -134,6 +197,7 @@ pub trait DmlHostSpi {
     &self,
     _event: DmlEvent,
     _row: &[OwnedDatum],
+    _view: RowView<'_>,
   ) -> impl Future<Output = Result<bool>> {
     async { Ok(true) }
   }
@@ -144,19 +208,21 @@ pub trait DmlHostSpi {
     _event: DmlEvent,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
+    _view: RowView<'_>,
   ) -> impl Future<Output = Result<()>> {
     async { Ok(()) }
   }
 
-  /// Returns the target partition when the row routes away from its parent.
+  /// Resolves the physical target of one row.
   ///
-  /// The projection remaps the parent column identifiers into the child so a
-  /// child whose `ColId`s differ from the parent still encodes the right
-  /// handle, and the fence pins the child descriptor at commit.
+  /// The executor passes the store and projection that describe the row it
+  /// holds, so the host never has to guess whether the call locates the source
+  /// leaf or routes the rewritten row.
   fn route_partition(
     &self,
     _event: DmlEvent,
     _row: &[OwnedDatum],
+    _view: RowView<'_>,
   ) -> Result<Option<PartitionTarget>> {
     Ok(None)
   }
@@ -186,6 +252,7 @@ pub trait DmlHostSpi {
     _event: DmlEvent,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
+    _view: RowView<'_>,
   ) -> impl Future<Output = Result<()>> {
     async { Ok(()) }
   }
@@ -196,6 +263,7 @@ pub trait DmlHostSpi {
     _event: DmlEvent,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
+    _view: RowView<'_>,
   ) -> impl Future<Output = Result<()>> {
     async { Ok(()) }
   }
@@ -274,11 +342,12 @@ impl DmlHostSpi for DmlHost<'_> {
 
   fn resolve_handle(
     &self,
+    store: &TableStore,
     projection: &[ColId],
     row: &[OwnedDatum],
     pk_col_li: &[ColId],
   ) -> Result<Handle> {
-    handle_of_row(self.store, projection, row, pk_col_li)
+    handle_of_row(store, projection, row, pk_col_li)
   }
 
   fn target_meta(&self) -> Option<&TableMeta> {

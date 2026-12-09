@@ -11,6 +11,18 @@ use anydb_exec::{
 
 use super::*;
 
+/// Layout of one row handed to a host hook: `(store, projection)`.
+type RowView<'a> = (&'a TableStore, &'a [ColId]);
+/// One text-predicate unique probe passed by the shared executor.
+type PartialUniqueProbe<'a> = (
+  &'a TableStore,
+  &'a [ColId],
+  &'a [OwnedDatum],
+  Option<&'a Handle>,
+  Option<&'a [ColId]>,
+  &'a [IndexId],
+);
+
 /// Which shared operator owns this host instance.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HostKind {
@@ -22,8 +34,6 @@ pub(super) enum HostKind {
   Delete,
   /// `MergeExec`.
   Merge,
-  /// Shared update used to absorb a text-predicate `ON CONFLICT` row.
-  ConflictUpdate,
 }
 
 /// Construction inputs of one embedded host.
@@ -49,18 +59,13 @@ pub(super) struct EmbedDmlHost<'a> {
   row_id_li: Vec<i64>,
   row_id_pos: Cell<usize>,
   defer_autoid: bool,
-  row_meta: RefCell<TableMeta>,
-  row_proj: RefCell<Vec<ColId>>,
-  row_old_row: RefCell<DataRow>,
-  row_old_handle: RefCell<Option<Handle>>,
   fired_stmt: bool,
-  route_pending: Cell<bool>,
   affected_cnt: usize,
   has_trigger: bool,
   has_gin: bool,
+  has_hnsw: bool,
   has_generated: bool,
   has_check: bool,
-  has_partial_unique: bool,
   fk_li: Vec<ForeignKey>,
   pl_host: Option<RefCell<Option<EmbedRoutineHost>>>,
   capture: TransitionCapture,
@@ -82,6 +87,7 @@ impl<'a> EmbedDmlHost<'a> {
     let full_proj = store.full_projection();
     let has_trigger = bridge.engine.tier2.has_trigger(table.table_id.get());
     let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
+    let has_hnsw = bridge.engine.tier2.has_hnsw(table.table_id.get());
     let has_generated = table
       .column_li
       .iter()
@@ -92,11 +98,14 @@ impl<'a> EmbedDmlHost<'a> {
       .any(|constraint| constraint.kind == ConstraintKind::Check && constraint.conenforced);
     let has_partial_unique = partial_unique::has_partial_unique(&table);
     let fk_li = util_bridge::table_fk_li(bridge.engine, bridge.auth, table.table_id);
-    let has_default = table.column_li.iter().any(|column| {
-      !column.dropped
-        && column.attgenerated == GeneratedKind::None
-        && matches!(column.default_val, Some(OwnedDatum::Text(_)))
-    });
+    // `UPDATE` and `DELETE` never consume a catalog default, so only an insert
+    // shaped statement pays for the routine host those defaults need.
+    let has_default = matches!(kind, HostKind::Insert | HostKind::Merge)
+      && table.column_li.iter().any(|column| {
+        !column.dropped
+          && column.attgenerated == GeneratedKind::None
+          && matches!(column.default_val, Some(OwnedDatum::Text(_)))
+      });
     let need_pl = has_trigger || has_check || has_generated || has_partial_unique || has_default;
     let pl_host = need_pl
       .then(|| bridge.routine_host())
@@ -109,9 +118,7 @@ impl<'a> EmbedDmlHost<'a> {
     };
     Self {
       bridge,
-      full_proj: full_proj.clone(),
-      row_proj: RefCell::new(full_proj),
-      row_meta: RefCell::new(table.clone()),
+      full_proj,
       table,
       store,
       kind,
@@ -120,16 +127,13 @@ impl<'a> EmbedDmlHost<'a> {
       row_id_li,
       row_id_pos: Cell::new(0),
       defer_autoid,
-      row_old_row: RefCell::new(Vec::new()),
-      row_old_handle: RefCell::new(None),
       fired_stmt: false,
-      route_pending: Cell::new(false),
       affected_cnt: 0,
       has_trigger,
       has_gin,
+      has_hnsw,
       has_generated,
       has_check,
-      has_partial_unique,
       fk_li,
       pl_host,
       capture,
@@ -155,7 +159,7 @@ impl<'a> EmbedDmlHost<'a> {
       return Ok(());
     }
     self.fired_stmt = true;
-    if !self.has_trigger || matches!(self.kind, HostKind::Merge | HostKind::ConflictUpdate) {
+    if !self.has_trigger {
       return Ok(());
     }
     let Some(mut host) = self.take_host() else {
@@ -203,68 +207,37 @@ impl<'a> EmbedDmlHost<'a> {
     Ok(Handle::Int(*value))
   }
 
-  /// Layout of the row a hook observes for one event.
-  fn hook_layout(&self, event: DmlEvent) -> (TableMeta, Vec<ColId>) {
-    match (self.kind, event) {
-      (HostKind::Insert, DmlEvent::Insert)
-      | (HostKind::Insert, DmlEvent::Update)
-      | (HostKind::ConflictUpdate, _)
-      | (HostKind::Merge, DmlEvent::Insert) => (self.table.clone(), self.full_proj.clone()),
-      _ => (
-        self.row_meta.borrow().clone(),
-        self.row_proj.borrow().clone(),
-      ),
-    }
-  }
-
   /// Columns a row trigger must report as modified.
   fn trigger_target_col_li(&self, event: DmlEvent) -> &[ColId] {
-    match (self.kind, event) {
-      (HostKind::Insert | HostKind::ConflictUpdate, DmlEvent::Update) => {
-        &self.conflict_update_col_li
-      }
-      (HostKind::Update, DmlEvent::Update) => &self.target_col_li,
-      _ => &[],
+    match event {
+      DmlEvent::Update => match self.kind {
+        HostKind::Insert => &self.conflict_update_col_li,
+        HostKind::Update => &self.target_col_li,
+        HostKind::Delete | HostKind::Merge => &self.target_col_li,
+      },
+      DmlEvent::Insert | DmlEvent::Delete => &[],
     }
   }
 
-  fn image_for(&self, event: DmlEvent, row: &[OwnedDatum]) -> RowImage {
-    let (meta, proj) = self.hook_layout(event);
-    image::image_of(&self.table, &meta, &proj, row)
-  }
-
-  fn old_image(&self, event: DmlEvent, new: &RowImage) -> Option<RowImage> {
-    if event == DmlEvent::Insert {
-      return None;
-    }
-    let old = self.row_old_row.borrow();
-    if old.is_empty() {
-      // A conflict `UPDATE` reaches the row trigger without a prior scan; the
-      // shared executor does not expose the pre-statement image, so reuse the
-      // proposed row instead of failing the trigger shape check.
-      return Some(new.clone());
-    }
-    Some(image::image_of(
-      &self.table,
-      &self.table,
-      &self.full_proj,
-      &old,
-    ))
+  /// Builds one catalog-order image from a row in `view`'s layout.
+  fn image_for(&self, view: RowView<'_>, row: &[OwnedDatum]) -> RowImage {
+    let (store, projection) = view;
+    image::image_of(&self.table, store.meta(), projection, row)
   }
 
   /// Resolves the physical leaf a row must be written to.
   fn route_target(
     &self,
-    meta: &TableMeta,
-    proj: &[ColId],
+    view: RowView<'_>,
     row: &[OwnedDatum],
   ) -> PgResult<Option<PartitionTarget>> {
     if !self.is_partitioned() {
       return Ok(None);
     }
-    let pairs = image::parent_pairs(&self.table, meta, proj, row);
+    let (store, projection) = view;
+    let pair_li = image::parent_pairs(&self.table, store.meta(), projection, row);
     let (child_meta, child_store) =
-      partition::resolve_target_partition(self.bridge, &self.table, &pairs)?;
+      partition::resolve_target_partition(self.bridge, &self.table, &pair_li)?;
     let projection = image::child_projection(&self.table, &child_meta, &self.full_proj);
     Ok(Some(PartitionTarget {
       store: child_store,
@@ -281,26 +254,72 @@ impl<'a> EmbedDmlHost<'a> {
     )
   }
 
-  fn update_row_meta(&self, target: Option<&PartitionTarget>) {
-    let (meta, proj) = match target {
-      Some(target) => (target.store.meta().clone(), target.store.full_projection()),
-      None => (self.table.clone(), self.full_proj.clone()),
+  /// Applies one row to every HNSW index of the table.
+  ///
+  /// A graph node is keyed by the stored handle, matching the backfill used by
+  /// index build. The entry is moved out of the shared map while the KV write
+  /// runs so no `RefCell` borrow is held across an `await`.
+  async fn maintain_hnsw(
+    &self,
+    event: DmlEvent,
+    handle: &Handle,
+    img: &RowImage,
+    col_pos_li: &[(ColId, usize)],
+  ) -> PgResult<()> {
+    let node = match handle {
+      Handle::Int(value) => *value as u64,
+      other => hash64(&other.encode_handle()),
     };
-    *self.row_meta.borrow_mut() = meta;
-    *self.row_proj.borrow_mut() = proj;
-  }
-
-  fn record_route_old(&self, row: &[OwnedDatum]) {
-    let width = self.full_proj.len();
-    let values = row.get(..width).unwrap_or(row);
-    *self.row_old_row.borrow_mut() = values.to_vec();
-    let pairs: Vec<(ColId, OwnedDatum)> = self
-      .full_proj
+    let tier2 = &self.bridge.engine.tier2;
+    let table_id = self.table.table_id.get();
+    let vector_li: Vec<(ColId, &[f32])> = col_pos_li
       .iter()
-      .copied()
-      .zip(values.iter().cloned())
+      .filter_map(|(col_id, ord)| match img.val_li.get(*ord) {
+        Some(OwnedDatum::Vector(vector)) => Some((*col_id, vector.as_slice())),
+        _ => None,
+      })
       .collect();
-    *self.row_old_handle.borrow_mut() = encode_pk_handle(&self.table, &pairs);
+    let key_li: Vec<(u64, u64)> = tier2
+      .hnsw_map
+      .borrow()
+      .keys()
+      .filter(|(tid, _)| *tid == table_id)
+      .copied()
+      .collect();
+    for key in key_li {
+      let Some(mut entry) = tier2.hnsw_map.borrow_mut().remove(&key) else {
+        continue;
+      };
+      let outcome = async {
+        match event {
+          DmlEvent::Delete => entry.index.mark_tombstone(node, self.bridge.budget).await?,
+          DmlEvent::Insert | DmlEvent::Update => {
+            let vector = vector_li
+              .iter()
+              .find(|(col_id, _)| *col_id == entry.col_id)
+              .map(|(_, vector)| *vector);
+            if let Some(vector) = vector {
+              entry
+                .index
+                .put_node(node, vector, &[], self.bridge.budget)
+                .await?;
+              entry.index.enqueue(node, self.bridge.budget).await?;
+              while entry
+                .index
+                .flush_delta(usize::MAX, self.bridge.budget)
+                .await?
+                > 0
+              {}
+            }
+          }
+        }
+        Ok::<(), HnswError>(())
+      }
+      .await;
+      tier2.hnsw_map.borrow_mut().insert(key, entry);
+      outcome.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    }
+    Ok(())
   }
 }
 
@@ -312,6 +331,7 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
 
   fn resolve_handle(
     &self,
+    store: &TableStore,
     projection: &[ColId],
     row: &[OwnedDatum],
     pk_col_li: &[ColId],
@@ -319,7 +339,8 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
     if pk_col_li.is_empty() {
       return self.next_row_id();
     }
-    let mut values = Vec::with_capacity(pk_col_li.len());
+    let meta = store.meta();
+    let mut value_li = Vec::with_capacity(pk_col_li.len());
     for col in pk_col_li {
       let Some(slot) = projection.iter().position(|item| item == col) else {
         return Err(ExecError::Invalid("primary key column is not projected"));
@@ -333,29 +354,66 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
         // A primary key column is implicitly `NOT NULL`. Reporting it here
         // keeps the conflict probe from allocating a synthetic row id for a
         // row that can never be stored.
-        let name = self
-          .table
-          .column(*col)
-          .map_or("?", |column| column.name.as_str());
+        let name = meta.column(*col).map_or("?", |column| column.name.as_str());
         return Err(ExecError::Diag(Box::new(
           PgDiag::new(
             SQLSTATE_NOT_NULL_VIOLATION,
             format!("null value in column \"{name}\" violates not-null constraint"),
           )
-          .with_table(self.table.name.as_str())
+          .with_table(meta.name.as_str())
           .with_column(name),
         )));
       }
-      values.push(value.clone());
+      value_li.push(value.clone());
     }
-    let value_ref_li: Vec<&OwnedDatum> = values.iter().collect();
-    if let Some(handle) =
-      anydb_exec::encode_pk_handle_for_col_li(&self.table, pk_col_li, &value_ref_li)
-    {
+    let value_ref_li: Vec<&OwnedDatum> = value_li.iter().collect();
+    if let Some(handle) = anydb_exec::encode_pk_handle_for_col_li(meta, pk_col_li, &value_ref_li) {
       return Ok(handle);
     }
-    let pairs: Vec<(ColId, OwnedDatum)> = pk_col_li.iter().copied().zip(values).collect();
-    encode_pk_handle(&self.table, &pairs).ok_or(ExecError::Invalid("unsupported primary key type"))
+    let pair_li: Vec<(ColId, OwnedDatum)> = pk_col_li.iter().copied().zip(value_li).collect();
+    encode_pk_handle(meta, &pair_li).ok_or(ExecError::Invalid("unsupported primary key type"))
+  }
+
+  fn coerce_value(
+    &self,
+    store: &TableStore,
+    col_id: ColId,
+    value: OwnedDatum,
+  ) -> ExecResult<OwnedDatum> {
+    match store.meta().column(col_id) {
+      Some(column) => coerce_for_column(column, value).map_err(ExecError::Diag),
+      None => Ok(value),
+    }
+  }
+
+  async fn find_partial_unique(
+    &self,
+    txn: &mut SqlTxn,
+    probe: PartialUniqueProbe<'_>,
+  ) -> ExecResult<Option<(Handle, bool)>> {
+    if !partial_unique::has_partial_unique(&self.table) {
+      return Ok(None);
+    }
+    let Some(mut host) = self.take_host() else {
+      return Ok(None);
+    };
+    let (store, projection, row, exclude, target_col_li, arbiter_index_li) = probe;
+    let pair_li = image::parent_pairs(&self.table, store.meta(), projection, row);
+    let result = partial_unique::find_conflict(
+      txn,
+      &self.table,
+      &pair_li,
+      partial_unique::PartialReq {
+        store,
+        exclude,
+        target_col_li,
+        arbiter_index_li,
+      },
+      &mut host,
+    )
+    .await;
+    self.put_host(host);
+    result.map_err(ExecError::Diag)
   }
 
   fn target_meta(&self) -> Option<&TableMeta> {
@@ -406,12 +464,27 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
     self.fire_before_stmt(event).await.map_err(ExecError::Diag)
   }
 
-  async fn before_row(&mut self, event: DmlEvent, row: &mut DataRow) -> ExecResult<BeforeOutcome> {
-    if !self.has_trigger || self.kind == HostKind::Merge {
+  async fn before_row(
+    &mut self,
+    event: DmlEvent,
+    row: &mut DataRow,
+    old_row: Option<&[OwnedDatum]>,
+    view: RowView<'_>,
+  ) -> ExecResult<BeforeOutcome> {
+    if !self.has_trigger {
       return Ok(BeforeOutcome::Keep);
     }
-    let new_img = self.image_for(event, row);
-    let old_img = self.old_image(event, &new_img);
+    // A `DELETE` trigger only observes `OLD`; the tier-2 layer dispatches it to
+    // the delete chain and ignores the placeholder `NEW` image.
+    let new_img = if event == DmlEvent::Delete {
+      RowImage::new(Vec::new())
+    } else {
+      self.image_for(view, row)
+    };
+    let old_img = match event {
+      DmlEvent::Insert => None,
+      _ => old_row.map(|old| self.image_for(view, old)),
+    };
     let target_col_li = self.trigger_target_col_li(event).to_vec();
     let Some(mut host) = self.take_host() else {
       return Ok(BeforeOutcome::Keep);
@@ -440,8 +513,8 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
       Action::Continue => Ok(BeforeOutcome::Keep),
       Action::Proceed(rewritten) => {
         if event != DmlEvent::Delete {
-          let (meta, proj) = self.hook_layout(event);
-          image::apply_image(&self.table, &meta, &proj, &rewritten, row);
+          let (store, projection) = view;
+          image::apply_image(&self.table, store.meta(), projection, &rewritten, row);
         }
         Ok(BeforeOutcome::Keep)
       }
@@ -452,15 +525,17 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
     &mut self,
     event: DmlEvent,
     row: &mut DataRow,
+    view: RowView<'_>,
   ) -> ExecResult<()> {
-    if !self.has_generated || event == DmlEvent::Delete {
+    // A trigger-bearing table already recomputed generated columns inside the
+    // tier-2 `BEFORE` chain, so running it again would duplicate the work.
+    if !self.has_generated || event == DmlEvent::Delete || self.has_trigger {
       return Ok(());
     }
     let Some(cell) = self.pl_host.as_ref() else {
       return Ok(());
     };
-    let (meta, proj) = self.hook_layout(event);
-    let mut img = image::image_of(&self.table, &meta, &proj, row);
+    let mut img = self.image_for(view, row);
     let mut guard = cell.borrow_mut();
     let Some(host) = guard.as_mut() else {
       return Ok(());
@@ -468,7 +543,8 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
     recompute_generated_with_host(&self.table, &mut img, host)
       .map_err(|err| ExecError::Diag(tier2_diag(err)))?;
     drop(guard);
-    image::apply_image(&self.table, &meta, &proj, &img, row);
+    let (store, projection) = view;
+    image::apply_image(&self.table, store.meta(), projection, &img, row);
     Ok(())
   }
 
@@ -476,14 +552,17 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
     &self,
     event: DmlEvent,
     row: &[OwnedDatum],
+    view: RowView<'_>,
   ) -> ExecResult<bool> {
-    if !self.has_check || event == DmlEvent::Delete {
+    // The tier-2 `BEFORE` chain already revalidates `CHECK` constraints on the
+    // rewritten image, so a trigger-bearing table must not evaluate them twice.
+    if !self.has_check || event == DmlEvent::Delete || self.has_trigger {
       return Ok(true);
     }
     let Some(cell) = self.pl_host.as_ref() else {
       return Ok(true);
     };
-    let img = self.image_for(event, row);
+    let img = self.image_for(view, row);
     let mut guard = cell.borrow_mut();
     let Some(host) = guard.as_mut() else {
       return Ok(true);
@@ -495,102 +574,32 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
   async fn validate_fk(
     &mut self,
     event: DmlEvent,
-    old_row: Option<&[OwnedDatum]>,
+    _old_row: Option<&[OwnedDatum]>,
     new_row: &[OwnedDatum],
+    view: RowView<'_>,
   ) -> ExecResult<()> {
     if event == DmlEvent::Delete {
       return Ok(());
     }
-    let (meta, proj) = self.hook_layout(event);
-    let pairs = image::parent_pairs(&self.table, &meta, &proj, new_row);
-    let exclude = old_row
-      .map(|old| image::parent_pairs(&self.table, &meta, &proj, old))
-      .and_then(|old| encode_pk_handle(&self.table, &old));
+    let (store, projection) = view;
+    let pair_li = image::parent_pairs(&self.table, store.meta(), projection, new_row);
     let txn_rc = Rc::clone(&self.bridge.txn);
     let mut txn = txn_rc.lock().await;
     if !self.fk_li.is_empty() {
-      constraint::validate_fk_li(self.bridge, &self.table, &self.fk_li, &pairs, &mut txn)
+      constraint::validate_fk_li(self.bridge, &self.table, &self.fk_li, &pair_li, &mut txn)
         .await
         .map_err(ExecError::Diag)?;
-    }
-    if self.has_partial_unique {
-      let Some(mut host) = self.take_host() else {
-        return Ok(());
-      };
-      let result = match event {
-        DmlEvent::Insert => {
-          partial_unique::check_insert_partial_unique(&self.store, &pairs, &mut host, &mut txn)
-            .await
-        }
-        DmlEvent::Update => {
-          partial_unique::check_update_partial_unique(
-            &self.store,
-            &pairs,
-            exclude.as_ref(),
-            &mut host,
-            &mut txn,
-          )
-          .await
-        }
-        DmlEvent::Delete => Ok(()),
-      };
-      self.put_host(host);
-      result.map_err(ExecError::Diag)?;
     }
     Ok(())
   }
 
   fn route_partition(
     &self,
-    event: DmlEvent,
+    _event: DmlEvent,
     row: &[OwnedDatum],
+    view: RowView<'_>,
   ) -> ExecResult<Option<PartitionTarget>> {
-    let base_only = matches!(
-      (self.kind, event),
-      (HostKind::Insert, _)
-        | (HostKind::ConflictUpdate, _)
-        | (HostKind::Merge, DmlEvent::Insert)
-        | (HostKind::Merge, DmlEvent::Delete)
-    );
-    let src_meta = self.row_meta.borrow().clone();
-    let src_proj = self.row_proj.borrow().clone();
-    let has_src = src_meta.table_id != self.table.table_id;
-    if base_only || !has_src {
-      let target = self
-        .route_target(&self.table, &self.full_proj, row)
-        .map_err(ExecError::Diag)?;
-      if !base_only {
-        self.record_route_old(row);
-        self.update_row_meta(target.as_ref());
-        self.route_pending.set(true);
-      }
-      return Ok(target);
-    }
-    let base = self.route_target(&self.table, &self.full_proj, row);
-    let src = self.route_target(&src_meta, &src_proj, row);
-    match (base, src) {
-      (Ok(target), Err(_)) => {
-        self.record_route_old(row);
-        self.update_row_meta(target.as_ref());
-        self.route_pending.set(true);
-        Ok(target)
-      }
-      (Err(_), Ok(target)) => {
-        self.route_pending.set(false);
-        Ok(target)
-      }
-      (Ok(target), Ok(_)) if !self.route_pending.get() => {
-        self.record_route_old(row);
-        self.update_row_meta(target.as_ref());
-        self.route_pending.set(true);
-        Ok(target)
-      }
-      (Ok(_), Ok(target)) => {
-        self.route_pending.set(false);
-        Ok(target)
-      }
-      (Err(err), Err(_)) => Err(ExecError::Diag(err)),
-    }
+    self.route_target(view, row).map_err(ExecError::Diag)
   }
 
   async fn maintain_custom_index(
@@ -601,39 +610,47 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
     _old_row: Option<&[OwnedDatum]>,
     new_row: &[OwnedDatum],
   ) -> ExecResult<()> {
-    if !self.has_gin {
+    if !self.has_gin && !self.has_hnsw {
       return Ok(());
     }
     let meta = store.meta();
     let projection = store.full_projection();
     let new_img = image::image_of(&self.table, meta, &projection, new_row);
     let col_pos_li = col_pos_map(&self.table);
-    let table_id = self.table.table_id.get();
-    let pending = Rc::clone(&self.bridge.gin_pending);
-    let mut pending = pending.borrow_mut();
-    match event {
-      DmlEvent::Insert => {
-        pending.stage_upsert(
-          &self.bridge.engine.tier2,
-          table_id,
-          handle,
-          &new_img.val_li,
-          &col_pos_li,
-        );
+    if self.has_gin {
+      let table_id = self.table.table_id.get();
+      let pending = Rc::clone(&self.bridge.gin_pending);
+      let mut pending = pending.borrow_mut();
+      match event {
+        DmlEvent::Insert => {
+          pending.stage_upsert(
+            &self.bridge.engine.tier2,
+            table_id,
+            handle,
+            &new_img.val_li,
+            &col_pos_li,
+          );
+        }
+        DmlEvent::Update => {
+          pending.stage_delete(&self.bridge.engine.tier2, table_id, handle);
+          pending.stage_upsert(
+            &self.bridge.engine.tier2,
+            table_id,
+            handle,
+            &new_img.val_li,
+            &col_pos_li,
+          );
+        }
+        DmlEvent::Delete => {
+          pending.stage_delete(&self.bridge.engine.tier2, table_id, handle);
+        }
       }
-      DmlEvent::Update => {
-        pending.stage_delete(&self.bridge.engine.tier2, table_id, handle);
-        pending.stage_upsert(
-          &self.bridge.engine.tier2,
-          table_id,
-          handle,
-          &new_img.val_li,
-          &col_pos_li,
-        );
-      }
-      DmlEvent::Delete => {
-        pending.stage_delete(&self.bridge.engine.tier2, table_id, handle);
-      }
+    }
+    if self.has_hnsw {
+      self
+        .maintain_hnsw(event, handle, &new_img, &col_pos_li)
+        .await
+        .map_err(ExecError::Diag)?;
     }
     Ok(())
   }
@@ -643,12 +660,13 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
     event: DmlEvent,
     old_row: Option<&[OwnedDatum]>,
     new_row: &[OwnedDatum],
+    view: RowView<'_>,
   ) -> ExecResult<()> {
-    if !self.has_trigger || self.kind == HostKind::Merge {
+    if !self.has_trigger {
       return Ok(());
     }
-    let old_img = old_row.map(|row| self.image_for(event, row));
-    let new_img = (event != DmlEvent::Delete).then(|| self.image_for(event, new_row));
+    let old_img = old_row.map(|row| self.image_for(view, row));
+    let new_img = (event != DmlEvent::Delete).then(|| self.image_for(view, new_row));
     Tier2State::capture_transition_row(&mut self.capture, &mut self.spill, old_img, new_img)
       .await
       .map_err(|err| ExecError::Diag(Box::new(PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))))?;
@@ -660,13 +678,14 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
     event: DmlEvent,
     old_row: Option<&[OwnedDatum]>,
     new_row: &[OwnedDatum],
+    view: RowView<'_>,
   ) -> ExecResult<()> {
     self.affected_cnt = self.affected_cnt.saturating_add(1);
-    if !self.has_trigger || self.kind == HostKind::Merge {
+    if !self.has_trigger {
       return Ok(());
     }
-    let old_img = old_row.map(|row| self.image_for(event, row));
-    let new_img = (event != DmlEvent::Delete).then(|| self.image_for(event, new_row));
+    let old_img = old_row.map(|row| self.image_for(view, row));
+    let new_img = (event != DmlEvent::Delete).then(|| self.image_for(view, new_row));
     self.after_row_li.push(trigger::AfterRowPending {
       event: event_of(event),
       old: old_img,
@@ -677,7 +696,7 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
   }
 
   async fn after_stmt(&mut self, event: DmlEvent) -> ExecResult<()> {
-    if !self.has_trigger || matches!(self.kind, HostKind::Merge | HostKind::ConflictUpdate) {
+    if !self.has_trigger {
       return Ok(());
     }
     let Some(mut host) = self.take_host() else {

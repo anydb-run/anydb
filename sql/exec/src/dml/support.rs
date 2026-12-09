@@ -24,12 +24,17 @@ async fn eval_default_nextval_li<H: DmlHostSpi>(
   entry_li: &mut [DefaultNextvalSlot],
   full_row: &mut DataRow,
   host: &mut H,
+  store: &TableStore,
 ) -> Result<()> {
-  for (slot, _, expr, fallback) in entry_li.iter() {
+  for (slot, col, expr, fallback) in entry_li.iter() {
     let value = host
       .eval_default(expr)
       .await?
       .unwrap_or_else(|| fallback.clone());
+    // A sequence returns an integer; the declared column may be narrower or
+    // wider, so the assigned default follows the same coercion as any other
+    // write to that column.
+    let value = host.coerce_value(store, *col, value)?;
     if let Some(dst) = full_row.get_mut(*slot) {
       *dst = value;
     }

@@ -10,13 +10,15 @@
 use core::{
   cell::RefCell,
   cmp::Ordering,
+  fmt::Display,
   ops::Range,
   str::{FromStr, from_utf8},
 };
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType, TableId, TimeoutBudget, strinc,
+  ColId, IndexId, LockStrength, LockWait, OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal,
+  SqlType, TableId, TimeoutBudget, strinc,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, EnumTypeMeta, GeneratedKind, IndexKind, SchemaFence, TableMeta,
@@ -29,15 +31,16 @@ use anydb_exec::{
 };
 use anydb_expr::{Error as AnyDbExprError, ExprId, ExprNode, FuncId};
 use anydb_index::{
-  Handle, IndexEntry, IndexKeyBuf, IndexSpec, encode_key_col_into, index_prefix_into,
+  Error as HnswError, Handle, IndexEntry, IndexKeyBuf, IndexSpec, encode_key_col_into,
+  index_prefix_into,
 };
 use anydb_parser::{CopyOption, CopyValue, Node, Stmt, parse};
 use anydb_partition::PartValue;
 use anydb_pg_err::{
   PgDiag, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_CHECK_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NOT_NULL_VIOLATION,
-  SQLSTATE_STRING_DATA_LENGTH_MISMATCH, SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
-  SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
+  SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_STRING_DATA_LENGTH_MISMATCH,
+  SQLSTATE_STRING_DATA_RIGHT_TRUNCATION, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_proto::{
   DecodeBuf, FormatCode, PgResult, datum_matches, decode_pg_array_text, encode_datum_binary,
@@ -51,20 +54,22 @@ use anydb_sql_dialect::PgDialect;
 use anydb_store::{SqlTxn, TableStore};
 use anydb_sysview::{PgSysViewProvider, SequenceState};
 use anydb_trigger::{Action, Event, RowImage, Timing, TransitionCapture};
-use ihash::{HashSet, HashSetExt};
+use ihash::{HashSet, HashSetExt, hash64};
 use itoa::Buffer;
+use zmij::Buffer as ZmijBuffer;
 
 use super::{
   exec_bridge::{
     BridgeCtx, PgHost, assignment_li, col_ref_li, encode_pk_handle, exec_diag, execute_query_plan,
     execute_query_plan_with_cte, expr_ref_li, extract_dml_pk_range_li, extract_pk_point_handle_li,
-    handle_col, internal, pk_col_li, prepare_exec_host, select_dml_secondary_index, store_diag,
+    handle_col, internal, pk_col_li, prepare_exec_host, select_dml_secondary_index,
   },
   pinned,
 };
 use crate::{
   engine::{DEFAULT_SCHEMA_ID, EngineCtx},
   pl_host::EmbedRoutineHost,
+  sql::diag::store_error_diag,
   tier2::{
     AfterRowReq, BeforeRowReq, HioSpill, StmtTriggerReq, Tier2Error, Tier2State,
     datum_to_part_value, recompute_generated_with_host,
@@ -86,6 +91,14 @@ mod trigger;
 mod util_bridge;
 
 const SCAN_LIMIT: u32 = u32::MAX;
+
+/// Converts a non-storage failure into an internal diagnostic.
+///
+/// Index, auto-id and sequence errors carry no SQLSTATE of their own; storage
+/// errors keep theirs through [`store_error_diag`].
+fn error_diag(err: impl Display) -> Box<PgDiag> {
+  pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string())
+}
 
 pub(crate) use constraint::validate_fast_update_row;
 pub(crate) use copy_io::run_copy;

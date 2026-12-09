@@ -38,7 +38,6 @@ pub mod instance;
 #[cfg(feature = "pg")]
 pub mod partition_host;
 #[cfg(feature = "pg")]
-#[cfg(feature = "pg")]
 pub(crate) mod pl_host;
 #[cfg(feature = "pg")]
 pub mod plugin_host;

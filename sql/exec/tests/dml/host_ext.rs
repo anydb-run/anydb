@@ -16,6 +16,7 @@ impl DmlHostSpi for SyntheticHost<'_> {
 
   fn resolve_handle(
     &self,
+    store: &TableStore,
     projection: &[ColId],
     row: &[OwnedDatum],
     pk_col_li: &[ColId],
@@ -25,7 +26,7 @@ impl DmlHostSpi for SyntheticHost<'_> {
       self.next_id.set(id.saturating_add(1));
       return Ok(Handle::Int(id));
     }
-    self.inner.resolve_handle(projection, row, pk_col_li)
+    self.inner.resolve_handle(store, projection, row, pk_col_li)
   }
 
   fn target_meta(&self) -> Option<&TableMeta> {
@@ -39,7 +40,7 @@ impl DmlHostSpi for SyntheticHost<'_> {
     store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
-  ) -> impl Future<Output = ExecResult<()>> {
+) -> impl Future<Output = ExecResult<()>> {
     self
       .index_log
       .borrow_mut()
@@ -360,11 +361,12 @@ impl DmlHostSpi for RemapHost<'_> {
 
   fn resolve_handle(
     &self,
+    store: &TableStore,
     projection: &[ColId],
     row: &[OwnedDatum],
     pk_col_li: &[ColId],
   ) -> ExecResult<Handle> {
-    self.inner.resolve_handle(projection, row, pk_col_li)
+    self.inner.resolve_handle(store, projection, row, pk_col_li)
   }
 
   fn target_meta(&self) -> Option<&TableMeta> {
@@ -375,6 +377,7 @@ impl DmlHostSpi for RemapHost<'_> {
     &self,
     _event: DmlEvent,
     _row: &[OwnedDatum],
+    _view: (&TableStore, &[ColId]),
   ) -> ExecResult<Option<PartitionTarget>> {
     let store = TableStore::new(self.target.clone(), ColId::new(11))?;
     Ok(Some(PartitionTarget {
@@ -389,7 +392,8 @@ impl DmlHostSpi for RemapHost<'_> {
     _event: DmlEvent,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
-  ) -> impl Future<Output = ExecResult<()>> {
+    _view: (&TableStore, &[ColId]),
+) -> impl Future<Output = ExecResult<()>> {
     self.captured.set(self.captured.get().saturating_add(1));
     async { Ok(()) }
   }

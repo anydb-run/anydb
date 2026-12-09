@@ -3,17 +3,20 @@
 use anydb_base::IndexId;
 use anydb_exec::{
   ConflictActionSpec, ConflictSpec, DataChunk, DataRow, DeleteExec, DmlEvent, ExecContext,
-  InsertCfg, InsertExec, MergeExec, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateCfg,
-  UpdateExec, ValuesExec, deferred_auto_id,
+  InsertCfg, InsertExec, MergeExec, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateExec,
+  ValuesExec, deferred_auto_id,
 };
 use ihash::HashMap;
 
 use super::*;
 use crate::{
   engine::auto_id_key_for_column,
-  sql::dml_host::{
-    host::EmbedDmlHost,
-    mutate::{run_delete, run_merge, run_update},
+  sql::{
+    ON_CONFLICT_DEFER_AUTOID,
+    dml_host::{
+      host::EmbedDmlHost,
+      mutate::{run_delete, run_merge, run_update},
+    },
   },
 };
 
@@ -39,13 +42,13 @@ pub(crate) struct CopyInPayload {
 }
 
 /// Mutable execution inputs of one DML or `COPY` plan node.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct DmlExecCtx<'a> {
   pub(super) bridge: &'a BridgeCtx<'a>,
   pub(super) plan: &'a PlanIr,
   pub(super) plan_ref: &'a PlanRef<'a>,
   pub(super) slot: &'a SlotValue,
-  pub(super) sys_host: Option<&'a PgHost>,
+  pub(super) sys_host: Option<Rc<PgHost>>,
   pub(super) param_li: &'a [OwnedDatum],
   pub(super) cte_state: &'a CteStateMap,
 }
@@ -108,7 +111,17 @@ pub(crate) async fn run_dml_cte(
       plan,
       root,
       param_li,
-      defer_autoid: false,
+      // A data-modifying CTE must honor the same session GUC as a top-level
+      // statement; the bridge's GUC map mirrors the session value.
+      defer_autoid: bridge.guc.get(ON_CONFLICT_DEFER_AUTOID).map_or(
+        bridge.engine.on_conflict_defer_autoid,
+        |value| {
+          matches!(
+            value.to_ascii_lowercase().as_str(),
+            "on" | "true" | "1" | "yes"
+          )
+        },
+      ),
       raw_sql: "",
     },
     cte_state,
@@ -136,6 +149,13 @@ async fn run_dml_inner(req: DmlRunReq<'_>, cte_state: &CteStateMap) -> PgResult<
   let Some(node) = plan.node(root).cloned() else {
     return Err(internal("plan node is missing"));
   };
+  // Every executed target table, including a data-modifying CTE target, pins
+  // its descriptor version so a concurrent online DDL rejects the commit.
+  if let Some(table_id) = dml_target_table_id(&node) {
+    let table = bridge.table_meta(table_id)?;
+    let mut txn = bridge.txn.lock().await;
+    txn.set_schema_fence(SchemaFence::from_meta(&table));
+  }
   let mut local_cte = cte_state.clone();
   if root == plan.root() {
     for &(cte_plan, _) in &plan.dml_cte_li {
@@ -157,7 +177,7 @@ async fn run_dml_inner(req: DmlRunReq<'_>, cte_state: &CteStateMap) -> PgResult<
     plan,
     plan_ref: &plan_ref,
     slot: &slot,
-    sys_host: sys_host.as_deref(),
+    sys_host,
     param_li,
     cte_state: &local_cte,
   };
@@ -178,6 +198,18 @@ async fn run_dml_inner(req: DmlRunReq<'_>, cte_state: &CteStateMap) -> PgResult<
       .await
     }
     _ => Err(internal("unexpected DML node")),
+  }
+}
+
+/// Target table of one data-modifying plan node, when it names one.
+fn dml_target_table_id(node: &PlanNode) -> Option<TableId> {
+  match node {
+    PlanNode::Insert(item) => Some(item.table_id),
+    PlanNode::Update(item) => Some(item.table_id),
+    PlanNode::Delete(item) => Some(item.table_id),
+    PlanNode::Merge(item) => Some(item.table_id),
+    PlanNode::Copy(item) => item.table_id,
+    _ => None,
   }
 }
 
@@ -407,7 +439,7 @@ pub(super) async fn reserve_row_id_li(
         .engine
         .alloc_row_id(table.tenant_id, table.db_id, bridge.budget)
         .await
-        .map_err(store_diag)?,
+        .map_err(error_diag)?,
     );
   }
   Ok(out)

@@ -15,6 +15,7 @@ impl DmlHostSpi for SyntheticRouteHost<'_> {
 
   fn resolve_handle(
     &self,
+    store: &TableStore,
     projection: &[ColId],
     row: &[OwnedDatum],
     pk_col_li: &[ColId],
@@ -24,7 +25,7 @@ impl DmlHostSpi for SyntheticRouteHost<'_> {
       self.next_id.set(id.saturating_add(1));
       return Ok(Handle::Int(id));
     }
-    self.inner.resolve_handle(projection, row, pk_col_li)
+    self.inner.resolve_handle(store, projection, row, pk_col_li)
   }
 
   fn target_meta(&self) -> Option<&TableMeta> {
@@ -35,6 +36,7 @@ impl DmlHostSpi for SyntheticRouteHost<'_> {
     &self,
     _event: DmlEvent,
     _row: &[OwnedDatum],
+    _view: (&TableStore, &[ColId]),
   ) -> ExecResult<Option<PartitionTarget>> {
     let store = TableStore::new(self.target.clone(), self.handle_col)?;
     let projection = store.full_projection();
@@ -52,7 +54,7 @@ impl DmlHostSpi for SyntheticRouteHost<'_> {
     store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
-  ) -> impl Future<Output = ExecResult<()>> {
+) -> impl Future<Output = ExecResult<()>> {
     self
       .index_log
       .borrow_mut()

@@ -50,14 +50,14 @@ pub(crate) async fn run_copy(
     (row_li, col_cnt)
   } else if let Some(table_id) = copy.table_id {
     let table = bridge.table_meta(table_id)?;
-    let store = TableStore::new(table.clone(), handle_col(&table)).map_err(store_diag)?;
+    let store = TableStore::new(table.clone(), handle_col(&table)).map_err(store_error_diag)?;
     let projection = col_ref_li(plan_ref, copy.col_li.clone())?;
     let col_cnt = projection.len().max(1);
     let mut txn = bridge.txn.lock().await;
     let pair_li = store
       .scan(&mut txn, None, None, SCAN_LIMIT, &projection)
       .await
-      .map_err(store_diag)?;
+      .map_err(store_error_diag)?;
     let row_li = pair_li
       .into_iter()
       .map(|(_, value_li)| {

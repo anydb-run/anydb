@@ -117,12 +117,12 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
       OwnedDatum::Uint128(v) => i128::try_from(v.get())
         .ok()
         .map(|coef| OwnedDatum::Numeric(SqlDecimal::small(coef, 0))),
-      OwnedDatum::Float4(v) => SqlDecimal::from_str(&v.to_string())
-        .ok()
-        .map(OwnedDatum::Numeric),
-      OwnedDatum::Float8(v) => SqlDecimal::from_str(&v.to_string())
-        .ok()
-        .map(OwnedDatum::Numeric),
+      OwnedDatum::Float4(v) => {
+        return numeric_from_float(f64::from(*v));
+      }
+      OwnedDatum::Float8(v) => {
+        return numeric_from_float(*v);
+      }
       _ => None,
     };
     if let Some(numeric) = numeric {
@@ -141,12 +141,37 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
         | SqlType::Unknown
     )
   {
+    // A textual assignment to a non-text column must parse. Passing the raw
+    // text through would store a value the column cannot represent.
     let mut buf = DecodeBuf::new();
-    if let Ok(datum) = buf.decode_text(col.pg_type, text.as_bytes()) {
-      return Ok(OwnedDatum::from(datum));
-    }
+    return match buf.decode_text(col.pg_type, text.as_bytes()) {
+      Ok(datum) => Ok(OwnedDatum::from(datum)),
+      // A custom or otherwise unsupported type keeps its textual payload; only
+      // a value the declared scalar type rejects is an input error.
+      Err(err) if err.sqlstate() == "22P02" => Err(pg_error(
+        "22P02",
+        format!(
+          "invalid input syntax for type {}: \"{}\"",
+          col.name.as_str(),
+          text.as_str()
+        ),
+      )),
+      Err(_) => Ok(value),
+    };
   }
   Ok(value)
+}
+
+/// Converts one finite float into a numeric, rejecting non-finite values.
+fn numeric_from_float(value: f64) -> PgResult<OwnedDatum> {
+  let mut buf = ZmijBuffer::new();
+  match SqlDecimal::from_str(buf.format(value)) {
+    Ok(numeric) => Ok(OwnedDatum::Numeric(numeric)),
+    Err(_) => Err(pg_error(
+      SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+      format!("numeric value {value} is out of range"),
+    )),
+  }
 }
 
 /// Coerces one value to the `'0'`/`'1'` text form of a `bit`/`varbit` column.
