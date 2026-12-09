@@ -25,9 +25,9 @@ use anydb_catalog::{
 };
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
-  CteStateMap, DataRow, DmlEvent, Error as AnyDbExecError, EvalEnv, EvalScratch, SlotValue,
-  cmp_datum, copy_to_text_row_li, dialect_policy, eval_expr_env, eval_expr_with_env,
-  expr_subquery_li, plan_uses_outer, predicate_holds_env,
+  CteStateMap, DataRow, DmlCorrelatedSubquery, DmlEvent, Error as AnyDbExecError, EvalEnv,
+  EvalScratch, SlotValue, cmp_datum, dialect_policy, dml_correlated_subquery_li,
+  eval_expr_with_env, expr_subquery_li, plan_uses_outer,
 };
 use anydb_expr::{Error as AnyDbExprError, ExprId, ExprNode, FuncId};
 use anydb_index::{
@@ -60,9 +60,10 @@ use zmij::Buffer as ZmijBuffer;
 
 use super::{
   exec_bridge::{
-    BridgeCtx, PgHost, assignment_li, col_ref_li, encode_pk_handle, exec_diag, execute_query_plan,
-    execute_query_plan_with_cte, expr_ref_li, extract_dml_pk_range_li, extract_pk_point_handle_li,
-    handle_col, internal, pk_col_li, prepare_exec_host, select_dml_secondary_index,
+    BridgeCtx, PgHost, assignment_li, build_dml_correlated, col_ref_li, compile_dml_input,
+    encode_pk_handle, exec_diag, execute_query_plan, execute_query_plan_with_cte, expr_ref_li,
+    extract_dml_pk_range_li, extract_pk_point_handle_li, handle_col, internal, pk_col_li,
+    prepare_exec_host, select_dml_secondary_index,
   },
   pinned,
 };
@@ -109,20 +110,23 @@ pub(crate) use encode::{
 pub(crate) use run::{CopyInPayload, CopyOutPayload, pl_diag_err, run_dml, run_dml_cte};
 use run::{
   DmlExecCtx, DmlOut, bound_expr, bound_pred, exec_context, input_type_li, pull_exec,
-  reserve_row_id_li, returning_out_ty, returning_spec, tier2_diag, uses_outer, values_exec,
+  reserve_row_id_li, returning_out_ty, returning_spec, tier2_diag, values_exec,
 };
 
 /// Scans every expression of a DML clause and materializes its uncorrelated
 /// subqueries into one statement slot.
+///
+/// References listed in `skip_li` read the freshly locked target row, so they
+/// are excluded here and rebuilt per row by the DML executor.
 async fn subquery_slot(
   ctx: &DmlExecCtx<'_>,
   expr_li: &[ExprId],
-  outer_row: Option<&[OwnedDatum]>,
+  skip_li: &[PlanId],
 ) -> PgResult<Vec<OwnedDatum>> {
   let mut out: Vec<OwnedDatum> = Vec::new();
   for &expr in expr_li {
     for reference in expr_subquery_li(ctx.plan_ref, expr) {
-      if outer_row.is_none() && plan_uses_outer(ctx.plan_ref, reference.plan) {
+      if skip_li.contains(&reference.plan) || plan_uses_outer(ctx.plan_ref, reference.plan) {
         continue;
       }
       let row_li = execute_query_plan_with_cte(
@@ -130,7 +134,7 @@ async fn subquery_slot(
         ctx.plan,
         ctx.param_li.to_vec(),
         Some(reference.plan),
-        outer_row.map(<[OwnedDatum]>::to_vec),
+        None,
         Some(ctx.cte_state),
       )
       .await?;
@@ -177,22 +181,51 @@ async fn subquery_slot(
 }
 
 /// Builds the evaluation slot shared by every expression of one DML statement.
-async fn statement_slot(ctx: &DmlExecCtx<'_>, expr_li: &[ExprId]) -> PgResult<SlotValue> {
+async fn statement_slot(
+  ctx: &DmlExecCtx<'_>,
+  expr_li: &[ExprId],
+  skip_li: &[PlanId],
+) -> PgResult<SlotValue> {
   let mut out = ctx.slot.clone();
-  let subquery_li = subquery_slot(ctx, expr_li, None).await?;
+  let subquery_li = subquery_slot(ctx, expr_li, skip_li).await?;
   if !subquery_li.is_empty() {
     out.subquery_li = subquery_li;
   }
   Ok(out)
 }
 
-/// Builds one per-row slot for a correlated filter clause.
-async fn outer_slot(
+/// Builds the statement slot and the per-row correlated plan set of one DML
+/// statement.
+///
+/// Uncorrelated subqueries are evaluated once into the shared cell; the DML
+/// executor re-evaluates the correlated plans after every row lock (EPQ), so
+/// `WHERE`, `SET`, `RETURNING`, `WITH CHECK` and `MERGE` clauses all observe
+/// the committed row.
+async fn dml_statement_slot(
   ctx: &DmlExecCtx<'_>,
   expr_li: &[ExprId],
-  row: &[OwnedDatum],
-) -> PgResult<SlotValue> {
-  let mut out = ctx.slot.clone();
-  out.subquery_li = subquery_slot(ctx, expr_li, Some(row)).await?;
-  Ok(out)
+) -> PgResult<(SlotValue, Option<DmlCorrelatedSubquery>)> {
+  let corr_li = dml_correlated_subquery_li(ctx.plan_ref, ctx.root);
+  if corr_li.is_empty() {
+    return Ok((statement_slot(ctx, expr_li, &[]).await?, None));
+  }
+  let corr =
+    build_dml_correlated(ctx.bridge, ctx.plan, ctx.root, ctx.param_li, ctx.cte_state).await?;
+  let skip_li: Vec<PlanId> = corr_li.iter().map(|reference| reference.plan).collect();
+  let mut slot = statement_slot(ctx, expr_li, &skip_li).await?;
+  if let Some(corr) = &corr {
+    let shared = Rc::clone(corr.subquery_shared());
+    let mut value_li = shared.borrow_mut();
+    if value_li.len() < slot.subquery_li.len() {
+      value_li.resize(slot.subquery_li.len(), OwnedDatum::Null);
+    }
+    for (index, value) in slot.subquery_li.iter().enumerate() {
+      if let Some(dst) = value_li.get_mut(index) {
+        *dst = value.clone();
+      }
+    }
+    drop(value_li);
+    slot.subquery_shared = Some(shared);
+  }
+  Ok((slot, corr))
 }

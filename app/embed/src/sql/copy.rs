@@ -1,9 +1,18 @@
 //! `COPY FROM STDIN` decoding and row insertion.
 
+use core::fmt::Write as _;
+
 use super::*;
+
+/// PostgreSQL caps a statement at 65535 bind parameters.
+const MAX_COPY_BIND_PARAM: usize = 65_535;
 
 impl EmbedSqlSession {
   /// Inserts one decoded `COPY FROM STDIN` row set through the normal planner.
+  ///
+  /// Rows are bound as multi-row `INSERT` statements inside one transaction, so
+  /// the whole `COPY` either commits or rolls back as a unit and statement-level
+  /// triggers observe the statement boundary instead of every row.
   pub(super) async fn insert_copy_row_li(
     &mut self,
     insert_sql: &str,
@@ -13,46 +22,118 @@ impl EmbedSqlSession {
     abort: &AbortToken,
   ) -> PgResult<u64> {
     Box::pin(async move {
-      const STMT: &str = "anydb$copy_in";
-      const PORTAL: &str = "anydb$copy_in";
-      self
-        .parse(STMT, insert_sql, &[], TimeoutBudget::empty(), abort)
-        .await?;
-      let fmt_code = if binary {
-        FormatCode::Binary
-      } else {
-        FormatCode::Text
+      let Some(first) = row_li.first() else {
+        return Ok(0);
       };
-      let mut cnt = 0_u64;
-      for row in row_li {
-        if abort.is_aborted() {
-          self.abort_statement().await?;
-          return Err(pg_error(
-            SQLSTATE_QUERY_CANCELED,
-            "canceling statement due to user request",
-          ));
-        }
-        let fmt_li = vec![fmt_code; row.len()];
-        let val_li: Vec<Option<&[u8]>> = row.iter().map(|value| value.as_deref()).collect();
-        self
-          .bind(BindReq {
-            portal: PORTAL,
-            stmt: STMT,
-            param_format_li: &fmt_li,
-            param_val_li: &val_li,
-            result_format_li: &[],
-          })
-          .await?;
-        let out = self.execute_portal(PORTAL, 0, timeout, abort).await?;
-        drop(out);
-        cnt = cnt.saturating_add(1);
+      let col_cnt = first.len();
+      if col_cnt == 0 {
+        return Err(pg_error(SQLSTATE_BAD_COPY, "COPY row has no fields"));
       }
-      self.close_stmt(STMT).await?;
-      self.close_portal(PORTAL).await?;
-      Ok(cnt)
+      let owns_txn = self.txn_state == TransactionStatus::Idle;
+      if owns_txn {
+        self.exec_begin("BEGIN", timeout).await?;
+      }
+      let result = self
+        .copy_insert_batch_li(insert_sql, binary, row_li, timeout, abort)
+        .await;
+      match result {
+        Ok(cnt) => {
+          if owns_txn {
+            self.exec_commit(timeout).await?;
+          }
+          Ok(cnt)
+        }
+        Err(err) => {
+          if owns_txn {
+            let _ = self.exec_rollback().await;
+          }
+          Err(err)
+        }
+      }
     })
     .await
   }
+
+  /// Executes the decoded rows in bounded multi-row `INSERT` statements.
+  async fn copy_insert_batch_li(
+    &mut self,
+    insert_sql: &str,
+    binary: bool,
+    row_li: &[CopyRow],
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<u64> {
+    const STMT: &str = "anydb$copy_in";
+    const PORTAL: &str = "anydb$copy_in";
+    let col_cnt = row_li.first().map_or(1, Vec::len);
+    let max_row_cnt = (MAX_COPY_BIND_PARAM / col_cnt).max(1);
+    let fmt_code = if binary {
+      FormatCode::Binary
+    } else {
+      FormatCode::Text
+    };
+    let mut cnt = 0_u64;
+    for batch in row_li.chunks(max_row_cnt) {
+      if abort.is_aborted() {
+        self.abort_statement().await?;
+        return Err(pg_error(
+          SQLSTATE_QUERY_CANCELED,
+          "canceling statement due to user request",
+        ));
+      }
+      let sql = multi_row_insert_sql(insert_sql, batch.len(), col_cnt)?;
+      self.parse(STMT, &sql, &[], timeout, abort).await?;
+      let fmt_li = vec![fmt_code; batch.len().saturating_mul(col_cnt)];
+      let val_li: Vec<Option<&[u8]>> = batch
+        .iter()
+        .flat_map(|row| row.iter().map(Option::as_deref))
+        .collect();
+      self
+        .bind(BindReq {
+          portal: PORTAL,
+          stmt: STMT,
+          param_format_li: &fmt_li,
+          param_val_li: &val_li,
+          result_format_li: &[],
+        })
+        .await?;
+      let out = self.execute_portal(PORTAL, 0, timeout, abort).await?;
+      drop(out);
+      self.close_stmt(STMT).await?;
+      self.close_portal(PORTAL).await?;
+      cnt = cnt.saturating_add(u64::try_from(batch.len()).unwrap_or(u64::MAX));
+    }
+    Ok(cnt)
+  }
+}
+
+/// Rewrites the single-row parameterized `INSERT` template into `row_cnt` rows.
+fn multi_row_insert_sql(template: &str, row_cnt: usize, col_cnt: usize) -> PgResult<String> {
+  let Some((head, _)) = template.split_once(" VALUES (") else {
+    return Err(pg_error(
+      SQLSTATE_PROTOCOL_VIOLATION,
+      "COPY INSERT template is malformed",
+    ));
+  };
+  let mut sql = String::with_capacity(template.len().saturating_add(row_cnt * col_cnt * 4));
+  sql.push_str(head);
+  sql.push_str(" VALUES ");
+  let mut param = 1_usize;
+  for row in 0..row_cnt {
+    if row > 0 {
+      sql.push(',');
+    }
+    sql.push('(');
+    for col in 0..col_cnt {
+      if col > 0 {
+        sql.push(',');
+      }
+      let _ = write!(sql, "${param}");
+      param = param.saturating_add(1);
+    }
+    sql.push(')');
+  }
+  Ok(sql)
 }
 /// Decodes a PostgreSQL text `COPY FROM STDIN` stream into wire-ready rows.
 pub(super) fn decode_copy_text(buf: &[u8], delimiter: u8, col_cnt: usize) -> PgResult<CopyRowLi> {

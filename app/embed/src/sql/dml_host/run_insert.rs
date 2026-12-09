@@ -75,25 +75,10 @@ async fn run_insert(
     }
   }
   expr_li.extend(expr_ref_li(plan_ref, insert.returning_li.clone())?);
-  let stmt_slot = statement_slot(&ctx, &expr_li).await?;
+  let (stmt_slot, corr) = dml_statement_slot(&ctx, &expr_li).await?;
   let ctx = DmlExecCtx {
     slot: &stmt_slot,
     ..ctx
-  };
-  let source_row_li = if let Some(source) = insert.source_plan {
-    pinned(|| {
-      execute_query_plan_with_cte(
-        bridge,
-        ctx.plan,
-        ctx.param_li.to_vec(),
-        Some(source),
-        None,
-        Some(ctx.cte_state),
-      )
-    })
-    .await?
-  } else {
-    super::util_bridge::value_row_li(&ctx, (insert.source_li.clone(), insert.row_len)).await?
   };
   let plan_rc = Rc::new(ctx.plan.clone());
   let mut cfg_col_li = target_col_li.clone();
@@ -119,6 +104,28 @@ async fn run_insert(
     }
   }
   let pk_col_li = pk_col_li(&table).map_or_else(Vec::new, <[ColId]>::to_vec);
+  // The binder already casts every source column to the target type, so a
+  // plain `INSERT ... SELECT` whose columns are all supplied can feed the
+  // compiled source pipeline straight into the insert executor.
+  let stream_input =
+    insert.source_plan.is_some() && default_col_li.is_empty() && !pk_col_li.is_empty();
+  let source_row_li = if stream_input {
+    Vec::new()
+  } else if let Some(source) = insert.source_plan {
+    pinned(|| {
+      execute_query_plan_with_cte(
+        bridge,
+        ctx.plan,
+        ctx.param_li.to_vec(),
+        Some(source),
+        None,
+        Some(ctx.cte_state),
+      )
+    })
+    .await?
+  } else {
+    super::util_bridge::value_row_li(&ctx, (insert.source_li.clone(), insert.row_len)).await?
+  };
   let row_id_cnt = if pk_col_li.is_empty() {
     source_row_li.len()
   } else {
@@ -204,8 +211,14 @@ async fn run_insert(
       ctx.slot,
     )?)
   };
-  let input_ty = input_type_li(&table, &cfg_col_li);
-  let input = values_exec(input_ty, input_row_li);
+  let input = if stream_input {
+    let source = insert
+      .source_plan
+      .ok_or_else(|| internal("INSERT source plan is missing"))?;
+    compile_dml_input(bridge, ctx.plan, source, ctx.param_li, ctx.cte_state).await?
+  } else {
+    values_exec(input_type_li(&table, &cfg_col_li), input_row_li)
+  };
   let cfg = InsertCfg {
     col_li: cfg_col_li,
     table_col_li: full.clone(),
@@ -220,6 +233,9 @@ async fn run_insert(
     cfg,
   )
   .map_err(exec_diag)?;
+  if let Some(corr) = corr {
+    exec = exec.with_correlated(corr);
+  }
   if let Some((spec, target_col_li, arbiter_index_li)) = &conflict_parts {
     exec = exec.with_conflict(spec.clone());
     if !target_col_li.is_empty() {

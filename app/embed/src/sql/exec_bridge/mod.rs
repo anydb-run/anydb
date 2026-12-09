@@ -75,6 +75,7 @@ use crate::{
 mod analyze;
 mod ctx;
 mod diag;
+mod dml_correlated;
 mod explain;
 mod fast_select;
 mod fast_update;
@@ -99,6 +100,7 @@ pub(crate) use self::{
     execute_query_plan_rc, execute_query_plan_with_cte, prepare_exec_host,
   },
   diag::{engine_diag, exec_diag, internal, is_schema_fence_err, store_diag},
+  dml_correlated::{build_dml_correlated, compile_dml_input},
   explain::execute_explain,
   fast_select::{PointSelectFastPlan, execute_point_select_autocommit, execute_point_select_fast},
   fast_update::{FastFence, PointUpdateFastPlan, execute_point_update_fast},
