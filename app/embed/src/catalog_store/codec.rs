@@ -5,6 +5,9 @@ use anydb_catalog::{
   EnumLabelMeta, EnumTypeMeta, MetaObject, PartitionMeta, PgTableExt, TableExt, TableExtList,
   TableMeta,
 };
+use anydb_catalog::IndexKind;
+use anydb_fts_core::TsConfig;
+use anydb_index::VectorMetric;
 use anydb_partition::PartitionStrategy;
 use anydb_pg_err::OidMap;
 use anydb_plan::{
@@ -35,6 +38,71 @@ use crate::{
 
 /// Magic header identifying embedded table extension bytes inside `PgTableExt.reloption_raw`.
 const TABLE_EXT_MAGIC: [u8; 4] = *b"ADTE";
+/// Fixed tag of a registrable text-search GIN kind payload.
+pub(crate) const GIN_KIND_MAGIC: [u8; 4] = *b"GIN1";
+/// Fixed tag of a non-registrable GIN kind payload (`jsonb`, partition child).
+pub(crate) const GIN_OPAQUE_MAGIC: [u8; 4] = *b"GIN0";
+/// Fixed tag of a registrable HNSW kind payload.
+pub(crate) const HNSW_KIND_MAGIC: [u8; 4] = *b"HNS1";
+/// Fixed tag of a non-registrable HNSW kind payload (partition child).
+pub(crate) const HNSW_CHILD_MAGIC: [u8; 4] = *b"HNS0";
+
+/// Encodes the fixed kind bytes of one GIN index descriptor.
+pub(crate) fn encode_gin_kind_raw(registrable: bool, tokenizer: TsConfig) -> Vec<u8> {
+  if !registrable {
+    return GIN_OPAQUE_MAGIC.to_vec();
+  }
+  let mut raw = Vec::with_capacity(GIN_KIND_MAGIC.len() + 1);
+  raw.extend_from_slice(&GIN_KIND_MAGIC);
+  raw.push(ts_config_tag(tokenizer));
+  raw
+}
+
+/// Decodes GIN kind bytes into `(registrable, tokenizer)`.
+pub(crate) fn decode_gin_kind_raw(raw: &[u8]) -> Option<(bool, TsConfig)> {
+  match raw {
+    [b'G', b'I', b'N', b'1', tag] => ts_config_from_tag(*tag).ok().map(|cfg| (true, cfg)),
+    [b'G', b'I', b'N', b'0'] => Some((false, TsConfig::Auto)),
+    _ => None,
+  }
+}
+
+/// Encodes the fixed kind bytes of one HNSW index descriptor.
+pub(crate) fn encode_hnsw_kind_raw(registrable: bool, metric: VectorMetric) -> Vec<u8> {
+  if !registrable {
+    return HNSW_CHILD_MAGIC.to_vec();
+  }
+  let mut raw = Vec::with_capacity(HNSW_KIND_MAGIC.len() + 1);
+  raw.extend_from_slice(&HNSW_KIND_MAGIC);
+  raw.push(hnsw_metric_tag(metric));
+  raw
+}
+
+/// Decodes HNSW kind bytes into `(registrable, metric)`.
+pub(crate) fn decode_hnsw_kind_raw(raw: &[u8]) -> Option<(bool, VectorMetric)> {
+  match raw {
+    [b'H', b'N', b'S', b'1', tag] => hnsw_metric_from_tag(*tag).map(|metric| (true, metric)),
+    [b'H', b'N', b'S', b'0'] => Some((false, VectorMetric::L2)),
+    _ => None,
+  }
+}
+
+const fn hnsw_metric_tag(metric: VectorMetric) -> u8 {
+  match metric {
+    VectorMetric::L2 => 0,
+    VectorMetric::Cosine => 1,
+    VectorMetric::InnerProduct => 2,
+  }
+}
+
+const fn hnsw_metric_from_tag(tag: u8) -> Option<VectorMetric> {
+  match tag {
+    0 => Some(VectorMetric::L2),
+    1 => Some(VectorMetric::Cosine),
+    2 => Some(VectorMetric::InnerProduct),
+    _ => None,
+  }
+}
 /// Discriminant tags inside `SYS_META_EXT` payloads.
 pub(crate) const EXT_TAG_EXTENSION: u8 = 1;
 pub(crate) const EXT_TAG_CFUNC: u8 = 2;
@@ -206,6 +274,58 @@ pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Resul
         .push(decode_hnsw_snapshot(&mut r, meta.table_id.get())?);
     }
     r.finish()?;
+  }
+  // A descriptor written by the unified DDL path carries the family kind in
+  // `IndexMeta::kind` instead of the legacy extension payload, so rebuild the
+  // runtime snapshot from it while keeping the legacy entries above.
+  for index in &meta.index_li {
+    if !index.state.is_public() {
+      continue;
+    }
+    match &index.kind {
+      IndexKind::Gin { raw } => {
+        let Some((true, tokenizer)) = decode_gin_kind_raw(raw) else {
+          continue;
+        };
+        if decoded
+          .gin_li
+          .iter()
+          .any(|item| item.index_id == index.index_id.get())
+        {
+          continue;
+        }
+        decoded.gin_li.push(GinEntrySnapshot {
+          table_id: meta.table_id.get(),
+          index_id: index.index_id.get(),
+          phys_table_id: meta.phys_table_id,
+          col_id: index.key_col_li.first().copied().unwrap_or(ColId::new(1)),
+          tokenizer,
+          index_name: index.name.as_str().to_owned(),
+        });
+      }
+      IndexKind::Hnsw { raw } => {
+        let Some((true, metric)) = decode_hnsw_kind_raw(raw) else {
+          continue;
+        };
+        if decoded
+          .hnsw_li
+          .iter()
+          .any(|item| item.index_id == index.index_id.get())
+        {
+          continue;
+        }
+        decoded.hnsw_li.push(HnswEntrySnapshot {
+          table_id: meta.table_id.get(),
+          index_id: index.index_id.get(),
+          phys_table_id: meta.phys_table_id,
+          scope_id: meta.scope_id,
+          col_id: index.key_col_li.first().copied().unwrap_or(ColId::new(1)),
+          metric,
+          index_name: index.name.as_str().to_owned(),
+        });
+      }
+      IndexKind::BTree => {}
+    }
   }
   if let Some(part) = ext_li.partition() {
     let mut r = Reader::new(&part.tree_raw);

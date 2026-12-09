@@ -3,6 +3,20 @@
 use super::*;
 
 impl EngineCtx {
+  /// Evicts one table from the catalog cache and the per-core store cache.
+  ///
+  /// DDL that persists a descriptor through the online executor must drop the
+  /// pre-DDL snapshot so the next access reloads the new version.
+  pub(crate) fn evict_table_store(&self, meta: &TableMeta) {
+    self.catalog.cache().remove(anydb_catalog::TableKey::new(
+      meta.tenant_id,
+      meta.db_id,
+      meta.schema_id,
+      meta.table_id,
+    ));
+    self.table_store.borrow_mut().remove(&meta.table_id);
+  }
+
   /// Persists the current in-memory table descriptor plus its identity, FK, partition, and GIN state.
   pub(crate) async fn persist_table(
     &self,

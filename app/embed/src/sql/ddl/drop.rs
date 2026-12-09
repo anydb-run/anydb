@@ -114,7 +114,12 @@ pub(super) async fn exec_drop(
       // Tier-2 extension, so they keep the extension snapshot path below.
       let mut plain_drop_li: Vec<(TableMeta, Vec<IndexId>)> = Vec::new();
       let mut found_name_li: Vec<String> = Vec::new();
-      let mut ext_index_drop_li: Vec<(String, u64, bool)> = Vec::new();
+      // Descriptors that exist only in the legacy Tier-2 extension payload and
+      // have no `TableMeta::index_li` row yet.
+      let mut ext_only_drop_li: Vec<(String, u64, bool)> = Vec::new();
+      // GIN/HNSW descriptors already removed by `executor.drop_index`, whose
+      // in-memory state still needs eviction without a duplicate GC task.
+      let mut tier2_evict_li: Vec<(String, u64, bool)> = Vec::new();
       {
         let dir = engine.dir.borrow();
         let table_name_li: Vec<String> = dir
@@ -133,10 +138,10 @@ pub(super) async fn exec_drop(
             {
               index_id_li.push(index.index_id);
               found_name_li.push(index.name.as_str().to_ascii_lowercase());
-              // GIN and HNSW definitions also live in the Tier-2 extension, so
-              // the descriptor drop and the snapshot eviction must both run.
+              // GIN and HNSW definitions also live in the Tier-2 registry, so
+              // the descriptor drop must evict that runtime state too.
               if !index.is_btree() {
-                ext_index_drop_li.push((
+                tier2_evict_li.push((
                   index.name.as_str().to_owned(),
                   embed.meta.table_id.get(),
                   matches!(index.kind, IndexKind::Gin { .. }),
@@ -174,7 +179,7 @@ pub(super) async fn exec_drop(
             if let Some(tbl) = dir.table_by_id(auth.tenant_id, auth.db_id, TableId::new(gin_tid)) {
               require_table_owner(auth, tbl.meta.owner, tbl.meta.name.as_str(), "drop index")?;
             }
-            ext_index_drop_li.push((idx_name.clone(), gin_tid, true));
+            ext_only_drop_li.push((idx_name.clone(), gin_tid, true));
             found_name_li.push(idx_name.to_ascii_lowercase());
           } else if let Some(hnsw_tid) = engine
             .tier2
@@ -183,7 +188,7 @@ pub(super) async fn exec_drop(
             if let Some(tbl) = dir.table_by_id(auth.tenant_id, auth.db_id, TableId::new(hnsw_tid)) {
               require_table_owner(auth, tbl.meta.owner, tbl.meta.name.as_str(), "drop index")?;
             }
-            ext_index_drop_li.push((idx_name.clone(), hnsw_tid, false));
+            ext_only_drop_li.push((idx_name.clone(), hnsw_tid, false));
             found_name_li.push(idx_name.to_ascii_lowercase());
           }
         }
@@ -227,12 +232,30 @@ pub(super) async fn exec_drop(
           ) {
             embed.meta = meta;
           }
+          engine.evict_table_store(&meta);
         }
       }
-      // Commit each post-drop extension snapshot with the index ranges it
-      // orphaned, then evict the Tier-2 registry entries.
+      // Evict the in-memory state of GIN/HNSW descriptors that the executor
+      // already removed. Their index range is already queued by `drop_index`,
+      // so this must not persist a second GC task.
+      let owned_table_id_li: Vec<u64> = engine
+        .dir
+        .borrow()
+        .table_li(auth.tenant_id, auth.db_id)
+        .map(|(_, table)| table.meta.table_id.get())
+        .collect();
+      for (idx_name, _, is_gin) in &tier2_evict_li {
+        let owned = |tid: u64| owned_table_id_li.contains(&tid);
+        if *is_gin {
+          let _ = engine.tier2.drop_gin_by_name(idx_name, owned);
+        } else {
+          let _ = engine.tier2.drop_hnsw_by_name(idx_name, owned);
+        }
+      }
+      // Commit each legacy extension snapshot with the index ranges it
+      // orphaned, then evict those Tier-2 registry entries.
       let mut ext_tid_li: Vec<u64> = Vec::new();
-      for (_, tid, _) in &ext_index_drop_li {
+      for (_, tid, _) in &ext_only_drop_li {
         if !ext_tid_li.contains(tid) {
           ext_tid_li.push(*tid);
         }
@@ -246,7 +269,7 @@ pub(super) async fn exec_drop(
         let Some(meta) = meta else {
           continue;
         };
-        let drop_name_li: Vec<&str> = ext_index_drop_li
+        let drop_name_li: Vec<&str> = ext_only_drop_li
           .iter()
           .filter(|(_, owner, _)| *owner == tid)
           .map(|(name, ..)| name.as_str())
@@ -311,13 +334,7 @@ pub(super) async fn exec_drop(
             .map_err(store_diag)?;
         }
       }
-      let owned_table_id_li: Vec<u64> = engine
-        .dir
-        .borrow()
-        .table_li(auth.tenant_id, auth.db_id)
-        .map(|(_, table)| table.meta.table_id.get())
-        .collect();
-      for (idx_name, _, is_gin) in &ext_index_drop_li {
+      for (idx_name, _, is_gin) in &ext_only_drop_li {
         let owned = |tid: u64| owned_table_id_li.contains(&tid);
         if *is_gin {
           let _ = engine.tier2.drop_gin_by_name(idx_name, owned);

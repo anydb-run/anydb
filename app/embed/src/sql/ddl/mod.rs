@@ -19,6 +19,7 @@ mod gin_host;
 mod index;
 mod index_build;
 mod index_exec;
+mod index_expr;
 mod maintenance;
 mod matview_host;
 mod parse_table;

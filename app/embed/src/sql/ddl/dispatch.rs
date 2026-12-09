@@ -151,7 +151,7 @@ pub(crate) async fn try_exec_ddl(
           Some(String::from("CREATE TABLE"))
         }
         CreateObject::Index(def) => {
-          pinned(|| exec_create_index(&ctx, txn, def, explicit_txn)).await?;
+          pinned(|| exec_create_index(&ctx, catalog, txn, def, explicit_txn)).await?;
           Some(String::from("CREATE INDEX"))
         }
         CreateObject::View(def) => {

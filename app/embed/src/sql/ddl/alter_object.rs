@@ -4,6 +4,7 @@ use super::{
   acl_owner::require_schema_id_owner,
   acl_owner_to::{exec_owner_to_schema_owned, exec_owner_to_validated},
   context::{DdlCtx, node_list_part_li, resolve_object_schema},
+  index_expr::remap_expr_raw,
   prelude::*,
 };
 
@@ -470,6 +471,38 @@ pub(super) fn remap_index_for_child(
     .copied()
     .map(|pid| map_parent_col_id(parent, child, pid))
     .collect();
+  // Binary expression payloads address columns by parent slot, so a child
+  // descriptor needs the slots rewritten to its own column layout. Legacy SQL
+  // text predicates are layout independent and stay untouched.
+  if let Some(raw) = &index.expr_raw
+    && let Some(remapped) = remap_expr_raw(parent, child, raw)
+  {
+    out.expr_raw = Some(remapped);
+  }
+  if let Some(raw) = &index.pred_raw
+    && let Some(remapped) = remap_expr_raw(parent, child, raw)
+  {
+    out.pred_raw = Some(remapped);
+  }
+  // A child copy never owns the Tier-2 registry entry; the parent descriptor
+  // is the single registrable definition.
+  out.kind = match &index.kind {
+    IndexKind::Gin { raw } => {
+      let tokenizer = catalog_store::decode_gin_kind_raw(raw)
+        .map_or(TsConfig::Auto, |(_, tokenizer)| tokenizer);
+      IndexKind::Gin {
+        raw: catalog_store::encode_gin_kind_raw(false, tokenizer),
+      }
+    }
+    IndexKind::Hnsw { raw } => {
+      let metric =
+        catalog_store::decode_hnsw_kind_raw(raw).map_or(VectorMetric::L2, |(_, metric)| metric);
+      IndexKind::Hnsw {
+        raw: catalog_store::encode_hnsw_kind_raw(false, metric),
+      }
+    }
+    IndexKind::BTree => IndexKind::BTree,
+  };
   out
 }
 

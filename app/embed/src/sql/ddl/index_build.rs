@@ -1,6 +1,9 @@
 //! Index key extraction and GIN/HNSW registration helpers.
 
+use anydb_index::compile_expr;
+
 use super::{
+  index_expr::is_binary_expr,
   parse_util::{node_list_name, node_name},
   prelude::*,
 };
@@ -60,63 +63,6 @@ pub(super) fn register_gin_index(
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))
 }
 
-/// Builds the post-`CREATE INDEX` GIN snapshot of one table.
-pub(super) fn gin_snapshot_with_new(
-  engine: &EngineCtx,
-  table_meta: &TableMeta,
-  new_index: &IndexMeta,
-  index_name: &str,
-  tokenizer: TsConfig,
-) -> Vec<GinEntrySnapshot> {
-  let mut snapshot_li = engine
-    .tier2
-    .gin_snapshot_li_for_table(table_meta.table_id.get());
-  if let Some(&col_id) = new_index.key_col_li.first()
-    && !snapshot_li
-      .iter()
-      .any(|item| item.index_id == new_index.index_id.get())
-  {
-    snapshot_li.push(GinEntrySnapshot {
-      table_id: table_meta.table_id.get(),
-      index_id: new_index.index_id.get(),
-      phys_table_id: table_meta.phys_table_id,
-      col_id,
-      tokenizer,
-      index_name: index_name.to_owned(),
-    });
-  }
-  snapshot_li
-}
-
-/// Builds the post-`CREATE INDEX` HNSW snapshot of one table.
-pub(super) fn hnsw_snapshot_with_new(
-  engine: &EngineCtx,
-  table_meta: &TableMeta,
-  new_index: &IndexMeta,
-  index_name: &str,
-  metric: VectorMetric,
-) -> Vec<HnswEntrySnapshot> {
-  let mut snapshot_li = engine
-    .tier2
-    .hnsw_snapshot_li_for_table(table_meta.table_id.get());
-  if let Some(&col_id) = new_index.key_col_li.first()
-    && !snapshot_li
-      .iter()
-      .any(|item| item.index_id == new_index.index_id.get())
-  {
-    snapshot_li.push(HnswEntrySnapshot {
-      table_id: table_meta.table_id.get(),
-      index_id: new_index.index_id.get(),
-      phys_table_id: table_meta.phys_table_id,
-      scope_id: table_meta.scope_id,
-      col_id,
-      metric,
-      index_name: index_name.to_owned(),
-    });
-  }
-  snapshot_li
-}
-
 /// Whether a column type can feed the text-search GIN runtime.
 pub(super) const fn gin_text_col(ty: SqlType) -> bool {
   matches!(
@@ -133,6 +79,69 @@ pub(super) fn index_row_from_val_li(val_li: &[(ColId, OwnedDatum)]) -> IndexRow 
   idx_row
 }
 
+/// Builds one fallback HNSW index bound to a table's physical placement.
+pub(super) fn new_kv_hnsw(
+  engine: &EngineCtx,
+  meta: &TableMeta,
+  index: &IndexMeta,
+  metric: VectorMetric,
+) -> PgResult<KvHnswIndex> {
+  let spec = KvHnsw {
+    phys_table_id: meta.phys_table_id,
+    index_id: index.index_id,
+    scope_id: meta.scope_id,
+  };
+  KvHnswIndex::new(
+    engine.try_kv_backend().map_err(store_diag)?,
+    spec,
+    metric,
+    4096,
+  )
+  .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
+}
+
+/// Compiles the expression and predicate of one index for a concrete table.
+///
+/// Returns `None` when the index still carries legacy SQL text, which the DML
+/// arbiter path evaluates instead of the storage layer.
+pub(super) fn compile_index_spec(
+  meta: &TableMeta,
+  index: &IndexMeta,
+) -> PgResult<Option<IndexSpec>> {
+  let slot_col_li: Vec<ColId> = meta
+    .column_li
+    .iter()
+    .filter(|col| !col.dropped)
+    .map(|col| col.col_id)
+    .collect();
+  let pred = match index.pred_raw.as_deref() {
+    None => None,
+    Some(raw) if is_binary_expr(raw) => Some(
+      compile_expr(raw, slot_col_li.clone())
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
+    ),
+    Some(_) => return Ok(None),
+  };
+  let expr = match index.expr_raw.as_deref() {
+    None => None,
+    Some(raw) if is_binary_expr(raw) => Some(
+      compile_expr(raw, slot_col_li)
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
+    ),
+    Some(_) => return Ok(None),
+  };
+  IndexSpec::from_meta(
+    meta.tenant_id,
+    meta.phys_table_id,
+    meta.scope_id,
+    index,
+    pred,
+    expr,
+  )
+  .map(Some)
+  .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
+}
+
 pub(super) fn backfill_one_index_entry(
   txn: &mut SqlTxn,
   spec: &IndexSpec,
@@ -140,9 +149,13 @@ pub(super) fn backfill_one_index_entry(
   val_li: &[(ColId, OwnedDatum)],
 ) -> PgResult<()> {
   let idx_row = index_row_from_val_li(val_li);
-  if let Ok(Some(entry)) = spec.entry(&idx_row, h) {
-    txn.put(&entry.key, &entry.value).map_err(store_diag)?;
-  }
+  let Some(entry) = spec
+    .entry(&idx_row, h)
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+  else {
+    return Ok(());
+  };
+  txn.put(&entry.key, &entry.value).map_err(store_diag)?;
   Ok(())
 }
 
