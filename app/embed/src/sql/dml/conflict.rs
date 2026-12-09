@@ -24,6 +24,8 @@ pub(super) struct ConflictProbe<'a> {
   pub(super) row: &'a [(ColId, OwnedDatum)],
   pub(super) handle: Option<&'a Handle>,
   pub(super) arbiter: Option<&'a [ColId]>,
+  /// Unique indexes inferred for an expression arbiter.
+  pub(super) arbiter_index_li: &'a [IndexId],
   /// Host used to evaluate a partial-index predicate written as SQL text.
   pub(super) pl_host: Option<&'a mut EmbedRoutineHost>,
 }
@@ -54,14 +56,19 @@ pub(super) async fn find_conflict(
     row,
     handle,
     arbiter,
+    arbiter_index_li,
     pl_host,
   } = probe;
   let mut pl_host = pl_host;
   // A targetless `ON CONFLICT DO NOTHING` accepts any unique violation, while
-  // a targeted clause may only absorb the arbiter index it names.
+  // a targeted clause may only absorb the arbiter index it names. An
+  // expression arbiter names no columns, so it is identified by the exact
+  // index ids the binder inferred instead.
   let target_li = arbiter.filter(|col_li| !col_li.is_empty());
-  let pk_arbiter = target_li
-    .is_none_or(|target| pk_col_li(table).is_some_and(|pk_li| col_set(pk_li) == col_set(target)));
+  let has_arbiter_index = !arbiter_index_li.is_empty();
+  let pk_arbiter = !has_arbiter_index
+    && target_li
+      .is_none_or(|target| pk_col_li(table).is_some_and(|pk_li| col_set(pk_li) == col_set(target)));
   if pk_arbiter {
     if let Some(handle) = handle
       && let Some(value_li) = pinned(|| store.get(txn, handle, projection))
@@ -95,11 +102,19 @@ pub(super) async fn find_conflict(
     if index.key_col_li.is_empty() && index.expr_raw.is_none() {
       continue;
     }
-    if let Some(target) = target_li
-      && !index.key_col_li.is_empty()
-      && col_set(&index.key_col_li) != col_set(target)
-    {
-      continue;
+    if has_arbiter_index {
+      if !arbiter_index_li.contains(&index.index_id) {
+        continue;
+      }
+    } else if let Some(target) = target_li {
+      // A plain column arbiter can only be enforced by an index over exactly
+      // those columns; an expression key can never match it.
+      if index.expr_raw.is_some() || index.key_col_li.is_empty() {
+        continue;
+      }
+      if col_set(&index.key_col_li) != col_set(target) {
+        continue;
+      }
     }
     let pred_binary = index
       .pred_raw
@@ -431,19 +446,19 @@ pub(super) async fn check_update_partial_unique(
   check_partial_unique(store, row, exclude, None, pl_host, txn).await
 }
 
-/// Probes every partial unique index a fresh `INSERT` row would hit, skipping
-/// the arbiter index the conflict probe already covered.
+/// Probes every partial unique index a fresh `INSERT` row would hit.
+///
+/// `skip_col_li` names key columns the arbiter probe already covered. An
+/// expression arbiter passes `None` so every other partial unique index is
+/// still checked instead of being silently skipped.
 pub(super) async fn check_insert_partial_unique(
   store: &TableStore,
   row: &[(ColId, OwnedDatum)],
-  arbiter: Option<&[ColId]>,
+  skip_col_li: Option<&[ColId]>,
   pl_host: &mut EmbedRoutineHost,
   txn: &mut SqlTxn,
 ) -> PgResult<()> {
-  let Some(arbiter) = arbiter.filter(|col_li| !col_li.is_empty()) else {
-    return Ok(());
-  };
-  check_partial_unique(store, row, None, Some(arbiter), pl_host, txn).await
+  check_partial_unique(store, row, None, skip_col_li, pl_host, txn).await
 }
 
 /// Decodes a partial-index predicate stored as SQL text.

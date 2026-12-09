@@ -3,7 +3,7 @@
 use core::str::from_utf8;
 use std::{cell::RefCell, rc::Rc};
 
-use anydb_base::ColId;
+use anydb_base::{ColId, IndexId};
 use anydb_catalog::{ConstraintKind, IndexMeta};
 use anydb_index::{EXPR_MAGIC, compile_expr, deparse_expr};
 use anydb_parser::{
@@ -165,7 +165,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       .where_clause
       .map(|expr| canonical_pred_conjunct_li(arena, expr))
       .unwrap_or_default();
-    if has_target {
+    let arbiter_index_li = if has_target {
       self.check_arbiter(
         table,
         &ArbiterSpec {
@@ -176,8 +176,10 @@ impl<'c, C: CatalogView> Binder<'c, C> {
           arbiter_pred_li: &arbiter_pred_li,
           action: action_name,
         },
-      )?;
-    }
+      )?
+    } else {
+      Vec::new()
+    };
     for col_id in &target_index_li {
       if table.col_by_id(*col_id).is_none() {
         return Err(Error::Internal("arbiter column vanished"));
@@ -294,6 +296,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     Ok((
       Some(OnConflictPlan {
         target_li,
+        arbiter_index_li,
         where_clause,
         using_filter,
         check,
@@ -305,7 +308,16 @@ impl<'c, C: CatalogView> Binder<'c, C> {
   }
 
   /// Rejects an arbiter that no unique or exclusion object can enforce.
-  pub(super) fn check_arbiter(&self, table: &TableSnapshot, spec: &ArbiterSpec<'_>) -> Result<()> {
+  ///
+  /// Returns the unique indexes an expression arbiter inferred, so the
+  /// executor probes exactly those indexes and never a different expression
+  /// key. A plain column arbiter returns an empty list and is described by
+  /// `target_li` alone.
+  pub(super) fn check_arbiter(
+    &self,
+    table: &TableSnapshot,
+    spec: &ArbiterSpec<'_>,
+  ) -> Result<Vec<IndexId>> {
     let ArbiterSpec {
       target_col_li,
       target_attr_li,
@@ -325,6 +337,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let arb_elem_li: Vec<(&str, &str, &str)> =
       target_expr_li.iter().map(|s| split_elem(s)).collect();
     let mut found = false;
+    let mut matched_index_li = Vec::new();
     // A plain column arbiter can never infer an expression index, and bare
     // table constraints never carry an explicit custom collation or operator class.
     if !has_expr && !has_custom_attr {
@@ -409,10 +422,13 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         });
       if attr_match && same_col_li(&index.key_col_li, &target_li) {
         found = true;
+        if has_expr {
+          matched_index_li.push(index.index_id);
+        }
       }
     }
     if found {
-      Ok(())
+      Ok(matched_index_li)
     } else {
       Err(Error::OnConflictNoMatchingConstraint)
     }

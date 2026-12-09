@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use anydb_base::{ColId, LockStrength, LockWait, PrivFlag, ScopeId, TableId};
+use anydb_base::{ColId, IndexId, LockStrength, LockWait, PrivFlag, ScopeId, TableId};
 use anydb_expr::ExprId;
 use hipstr::LocalHipStr;
 
@@ -43,6 +43,11 @@ pub enum ConflictAction {
 pub struct OnConflictPlan {
   /// Index into [`PlanRef::col_ref_li`].
   pub target_li: Range<u32>,
+  /// Unique indexes that can enforce an expression arbiter.
+  ///
+  /// A plain column arbiter is described by `target_li`; an expression arbiter
+  /// has no columns, so the binder records the exact indexes it inferred here.
+  pub arbiter_index_li: Vec<IndexId>,
   /// Conflict target predicate.
   pub where_clause: Option<ExprId>,
   /// Row-security filter applied to the existing conflicting row.

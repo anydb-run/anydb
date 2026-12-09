@@ -482,7 +482,7 @@ pub(super) async fn exec_truncate(ctx: &DdlCtx<'_, '_>, trunc: &TruncateStmt) ->
   Ok(())
 }
 
-async fn rebind_ext_after_truncate(
+pub(super) async fn rebind_ext_after_truncate(
   engine: &EngineCtx,
   auth: &SessionIdentity,
   executor: &anydb_ddl::DdlExecutor<anydb_kv::KvBackend>,

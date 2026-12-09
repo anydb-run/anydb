@@ -210,6 +210,81 @@ fn matview_full_concurrent_schema_and_with_no_data() -> TestResult {
 }
 
 #[test]
+fn matview_refresh_is_atomic_and_preserves_gin() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    run(
+      &mut session,
+      "CREATE TABLE mv_fts_src (id int8 PRIMARY KEY, body text)",
+    )
+    .await?;
+    run(
+      &mut session,
+      "INSERT INTO mv_fts_src VALUES (1, 'alpha beta'), (2, 'gamma delta')",
+    )
+    .await?;
+    run(
+      &mut session,
+      "CREATE MATERIALIZED VIEW mv_fts AS SELECT id, body FROM mv_fts_src",
+    )
+    .await?;
+    run(
+      &mut session,
+      "CREATE INDEX mv_fts_gin ON mv_fts USING gin (to_tsvector('simple', body))",
+    )
+    .await?;
+    let query =
+      "SELECT id FROM mv_fts WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'alpha')";
+    assert_eq!(cell(&run(&mut session, query).await?, 0, 0), "1");
+
+    let before = engine
+      .dir
+      .borrow()
+      .view(tenant_id, db_id, "mv_fts")
+      .cloned()
+      .ok_or("missing mv_fts")?;
+    assert!(before.populated);
+    assert!(before.refresh_fence.is_none());
+
+    // The full refresh swaps in one atomic step: the view becomes populated at
+    // a fresh epoch with the fence cleared, and the staged GIN is rebound.
+    run(&mut session, "REFRESH MATERIALIZED VIEW mv_fts").await?;
+    let refreshed = engine
+      .dir
+      .borrow()
+      .view(tenant_id, db_id, "mv_fts")
+      .cloned()
+      .ok_or("missing mv_fts")?;
+    assert!(refreshed.populated);
+    assert!(refreshed.refresh_fence.is_none());
+    assert_eq!(refreshed.refresh_epoch, before.refresh_epoch + 1);
+    assert_eq!(cell(&run(&mut session, query).await?, 0, 0), "1");
+
+    // WITH NO DATA swaps to an empty backing table and still rebinds the index.
+    run(
+      &mut session,
+      "REFRESH MATERIALIZED VIEW mv_fts WITH NO DATA",
+    )
+    .await?;
+    let emptied = engine
+      .dir
+      .borrow()
+      .view(tenant_id, db_id, "mv_fts")
+      .cloned()
+      .ok_or("missing mv_fts")?;
+    assert!(!emptied.populated);
+    assert!(emptied.refresh_fence.is_none());
+    assert_eq!(emptied.refresh_epoch, refreshed.refresh_epoch + 1);
+
+    // Repopulating the emptied view backfills the staging GIN before swap.
+    run(&mut session, "REFRESH MATERIALIZED VIEW mv_fts").await?;
+    assert_eq!(cell(&run(&mut session, query).await?, 0, 0), "1");
+    Ok(())
+  })
+}
+
+#[test]
 fn truncate_uses_ddl_executor_swaps_phys_id_and_rebinds_gin() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

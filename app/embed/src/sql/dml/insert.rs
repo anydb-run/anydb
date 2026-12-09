@@ -136,14 +136,15 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
       .map(|cid| (*cid, OwnedDatum::Null))
       .collect()
   };
-  // The arbiter columns decide which unique index may absorb the conflict. A
-  // conflict on any other index must remain a unique violation instead of
-  // being misread as an arbiter hit.
-  let arbiter_col_li = insert
-    .on_conflict
-    .as_ref()
-    .map(|conflict| col_ref_li(plan_ref, conflict.target_li.clone()))
-    .transpose()?;
+  // The arbiter decides which unique index absorbs the conflict; any other
+  // index stays a unique violation. An expression arbiter names exact ids.
+  let (arbiter_col_li, arbiter_index_li) = match &insert.on_conflict {
+    Some(conflict) => (
+      Some(col_ref_li(plan_ref, conflict.target_li.clone())?),
+      conflict.arbiter_index_li.as_slice(),
+    ),
+    None => (None, &[][..]),
+  };
 
   for source_row in source_row_li {
     check_abort(bridge.abort)?;
@@ -264,6 +265,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
           row: &target_row,
           handle: handle_opt.as_ref(),
           arbiter: target_arbiter_li.as_deref(),
+          arbiter_index_li,
           pl_host: pl_host.as_mut(),
         },
         &mut txn,
@@ -671,13 +673,16 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
       }
     }
 
-    // A targeted arbiter only authorizes a conflict on its own index. Any
-    // other partial unique index must be probed before the fresh row is
-    // written, or the insert would silently violate it.
-    let arbiter = target_arbiter_li.as_deref();
+    // Every partial unique index the arbiter did not cover still needs a probe.
+    let check_all_partial = arbiter_index_li.is_empty();
+    let partial_skip = check_all_partial
+      .then_some(target_arbiter_li.as_deref())
+      .flatten();
     if has_partial_unique && let Some(host) = pl_host.as_mut() {
-      pinned(|| check_insert_partial_unique(target_store, &target_row, arbiter, host, &mut txn))
-        .await?;
+      pinned(|| {
+        check_insert_partial_unique(target_store, &target_row, partial_skip, host, &mut txn)
+      })
+      .await?;
     }
     let key = match handle_opt {
       Some(handle) => handle,

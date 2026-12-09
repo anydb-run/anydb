@@ -14,6 +14,7 @@ pub(crate) const INDEX_SOURCE: &str = "internal_index";
 
 mod error;
 mod expr;
+mod expr_codec;
 mod expr_sql;
 mod hnsw;
 mod key;
@@ -22,9 +23,8 @@ mod row;
 mod spec;
 
 pub use error::{Error, Result};
-pub use expr::{
-  EXPR_MAGIC, EXPR_VERSION, ExprPlan, compile_expr, encode_expr, encode_expr_with_params,
-};
+pub use expr::{ExprPlan, compile_expr};
+pub use expr_codec::{EXPR_MAGIC, EXPR_VERSION, encode_expr, encode_expr_with_params};
 pub use expr_sql::{deparse_expr, remap_expr_slots};
 pub use hnsw::{
   ADJACENCY_TAG, DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, DELTA_TAG,

@@ -293,7 +293,182 @@ fn partitioned_gin_searches_every_leaf_and_survives_reload() -> TestResult {
 }
 
 #[test]
-fn hnsw_online_and_explicit_txn_builds_reload_and_drop() -> TestResult {
+fn conflict_arbiter_matches_only_the_targeted_index() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    run(
+      &mut session,
+      "CREATE TABLE contacts (id int8 PRIMARY KEY, email text, code text)",
+    )
+    .await?;
+    run(
+      &mut session,
+      "INSERT INTO contacts VALUES (1, 'A@x.com', 'Alpha')",
+    )
+    .await?;
+    run(
+      &mut session,
+      "CREATE UNIQUE INDEX contacts_lower_email ON contacts ((lower(email)))",
+    )
+    .await?;
+    run(
+      &mut session,
+      "CREATE UNIQUE INDEX contacts_lower_code ON contacts ((lower(code)))",
+    )
+    .await?;
+
+    // A primary-key arbiter must not absorb a different unique expression key.
+    let pk_dupe = run_err(
+      &mut session,
+      "INSERT INTO contacts VALUES (2, 'a@X.com', 'Beta') ON CONFLICT (id) DO NOTHING",
+    )
+    .await?;
+    assert_eq!(pk_dupe.sqlstate, "23505");
+
+    // An expression arbiter over `lower(email)` absorbs exactly that key.
+    run(
+      &mut session,
+      "INSERT INTO contacts VALUES (3, 'a@x.com', 'Gamma') \
+       ON CONFLICT ((lower(email))) DO NOTHING",
+    )
+    .await?;
+    let count = run(&mut session, "SELECT count(*) FROM contacts").await?;
+    assert_eq!(cell(&count, 0, 0), "1");
+
+    // The same arbiter must not absorb a collision on `lower(code)`.
+    let code_dupe = run_err(
+      &mut session,
+      "INSERT INTO contacts VALUES (4, 'z@x.com', 'alpha') \
+       ON CONFLICT ((lower(email))) DO NOTHING",
+    )
+    .await?;
+    assert_eq!(code_dupe.sqlstate, "23505");
+
+    // Targeting the other expression index absorbs the code collision.
+    run(
+      &mut session,
+      "INSERT INTO contacts VALUES (5, 'z@x.com', 'alpha') \
+       ON CONFLICT ((lower(code))) DO NOTHING",
+    )
+    .await?;
+    assert_eq!(
+      cell(
+        &run(&mut session, "SELECT count(*) FROM contacts").await?,
+        0,
+        0
+      ),
+      "1"
+    );
+    assert!(
+      index_of(
+        &engine,
+        tenant_id,
+        db_id,
+        "contacts",
+        "contacts_lower_email"
+      )
+      .is_ok()
+    );
+
+    // A partial unique index whose predicate stays SQL text must still be
+    // enforced when an expression arbiter names a different index.
+    run(
+      &mut session,
+      "CREATE TABLE pcontacts (id int8 PRIMARY KEY, email text, code text)",
+    )
+    .await?;
+    run(
+      &mut session,
+      "INSERT INTO pcontacts VALUES (1, 'A@x.com', 'Alpha')",
+    )
+    .await?;
+    run(
+      &mut session,
+      "CREATE UNIQUE INDEX pcontacts_lower_email ON pcontacts ((lower(email)))",
+    )
+    .await?;
+    run(
+      &mut session,
+      "CREATE UNIQUE INDEX pcontacts_code ON pcontacts (code) WHERE now() > '2020-01-01'",
+    )
+    .await?;
+    let other = run_err(
+      &mut session,
+      "INSERT INTO pcontacts VALUES (2, 'b@x.com', 'Alpha') \
+       ON CONFLICT ((lower(email))) DO NOTHING",
+    )
+    .await?;
+    assert_eq!(other.sqlstate, "23505");
+    Ok(())
+  })
+}
+
+#[test]
+fn mixed_expression_and_column_index_keeps_sql_text() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    run(
+      &mut session,
+      "CREATE TABLE mixed_t (id int8 PRIMARY KEY, a int8, b int8)",
+    )
+    .await?;
+    run(
+      &mut session,
+      "CREATE INDEX mixed_expr ON mixed_t ((a + 1), b)",
+    )
+    .await?;
+    let index = index_of(&engine, tenant_id, db_id, "mixed_t", "mixed_expr")?;
+    assert!(
+      index.expr_raw.as_deref().is_some_and(|raw| !is_binary(raw)),
+      "mixed (expr, col) key must keep SQL text"
+    );
+    run(
+      &mut session,
+      "CREATE INDEX mixed_expr2 ON mixed_t ((a + 1), (b + 1))",
+    )
+    .await?;
+    let multi = index_of(&engine, tenant_id, db_id, "mixed_t", "mixed_expr2")?;
+    assert!(
+      multi.expr_raw.as_deref().is_some_and(|raw| !is_binary(raw)),
+      "multi-expression key must keep SQL text"
+    );
+    // A unique key the storage layer cannot maintain must be rejected rather
+    // than published as an unenforced constraint.
+    assert_eq!(
+      run_err(
+        &mut session,
+        "CREATE UNIQUE INDEX mixed_uniq ON mixed_t ((a + 1), b)"
+      )
+      .await?
+      .sqlstate,
+      "0A000"
+    );
+    assert_eq!(
+      run_err(
+        &mut session,
+        "CREATE UNIQUE INDEX mixed_uniq2 ON mixed_t ((a + 1), (b + 1))"
+      )
+      .await?
+      .sqlstate,
+      "0A000"
+    );
+    run(
+      &mut session,
+      "INSERT INTO mixed_t VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30)",
+    )
+    .await?;
+    let rows = run(&mut session, "SELECT id, a, b FROM mixed_t ORDER BY id").await?;
+    assert_eq!(rows.row_li.len(), 3);
+    assert_eq!(cell(&rows, 2, 1), "3");
+    assert_eq!(cell(&rows, 2, 2), "30");
+    Ok(())
+  })
+}
+
+#[test]
+fn hnsw_online_build_reload_drop_and_explicit_txn_rejection() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let (engine, mut session, tenant_id, db_id) = new_session().await?;
@@ -325,17 +500,38 @@ fn hnsw_online_and_explicit_txn_builds_reload_and_drop() -> TestResult {
       .reload_db(tenant_id, db_id, TimeoutBudget::empty())
       .await?;
     assert!(engine.tier2.has_hnsw(tid), "HNSW restored from index kind");
+
+    // `IF NOT EXISTS` on the already-present index stays a no-op inside a
+    // transaction and only a real build is rejected.
     run(&mut session, "BEGIN").await?;
     run(
+      &mut session,
+      "CREATE INDEX IF NOT EXISTS vdocs_hnsw ON vdocs USING hnsw (emb vector_l2_ops)",
+    )
+    .await?;
+    run(&mut session, "COMMIT").await?;
+
+    // HNSW graph writes bypass the caller transaction, so an explicit block
+    // must be rejected before any metadata or graph node is published.
+    run(&mut session, "BEGIN").await?;
+    let txn_err = run_err(
       &mut session,
       "CREATE INDEX vdocs_hnsw_txn ON vdocs USING hnsw (emb vector_l2_ops)",
     )
     .await?;
-    run(&mut session, "COMMIT").await?;
-    assert!(engine.tier2.has_hnsw(tid));
+    assert_eq!(txn_err.sqlstate, "25001");
+    run(&mut session, "ROLLBACK").await?;
+    assert!(
+      index_of(&engine, tenant_id, db_id, "vdocs", "vdocs_hnsw_txn").is_err(),
+      "rejected HNSW build must not publish metadata"
+    );
+    // Dropping the surviving index must leave no HNSW registration behind; an
+    // orphan from the rejected build would keep `has_hnsw` true here.
     run(&mut session, "DROP INDEX vdocs_hnsw").await?;
-    run(&mut session, "DROP INDEX vdocs_hnsw_txn").await?;
-    assert!(!engine.tier2.has_hnsw(tid));
+    assert!(
+      !engine.tier2.has_hnsw(tid),
+      "rejected HNSW build must not leave an orphan graph"
+    );
     engine
       .reload_db(tenant_id, db_id, TimeoutBudget::empty())
       .await?;

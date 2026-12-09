@@ -218,6 +218,7 @@ fn insert_conflict_select_is_annotated() {
       deferred_auto_id_li: Vec::new(),
       on_conflict: Some(anydb_plan::OnConflictPlan {
         target_li: 0..0,
+        arbiter_index_li: Vec::new(),
         where_clause: None,
         using_filter: None,
         check: None,

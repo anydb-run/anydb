@@ -253,6 +253,16 @@ pub(super) async fn exec_create_index(
       gin_registrable,
     )
   };
+  // `KvHnswIndex` writes graph nodes outside the caller's `SqlTxn`, so a user
+  // `ROLLBACK` could not undo a partially built graph. Reject the build inside
+  // an explicit transaction block instead of leaving orphaned metadata. The
+  // `IF NOT EXISTS` no-op above still returns before this check.
+  if is_hnsw && explicit_txn {
+    return Err(pg_error(
+      SQLSTATE_ACTIVE_SQL_TRANSACTION,
+      "CREATE INDEX USING hnsw cannot run inside a transaction block",
+    ));
+  }
   let idx_oid = engine
     .alloc_oid(auth.tenant_id, auth.db_id, budget)
     .await
@@ -263,12 +273,14 @@ pub(super) async fn exec_create_index(
   new_index.include_col_li = include_col_li;
   new_index.unique = def.unique;
   new_index.nulls_not_distinct = def.nulls_not_distinct;
-  // A single expression compiles into the binary `EXPR_MAGIC` layout so DML
-  // maintenance evaluates it without re-parsing; multi-expression and
-  // unsupported elements keep the legacy canonical SQL text.
+  // Only a pure single-expression key compiles into the binary `EXPR_MAGIC`
+  // layout. `IndexSpec` rejects mixing an expression with key columns, and a
+  // multi-expression key has no single root, so those keep the legacy
+  // canonical SQL text and stay out of the storage-layer maintenance path.
   let (expr_raw, expr_binary) = if expr_li.is_empty() {
     (None, true)
   } else if expr_li.len() == 1
+    && col_name_li.is_empty()
     && let Some(expr_sql) = expr_sql_li.first()
   {
     match compile_index_expr_bytes(engine, auth, catalog, &table_meta, expr_sql, false) {
@@ -278,6 +290,15 @@ pub(super) async fn exec_create_index(
   } else {
     (Some(encode_index_expr_raw(&expr_li)), false)
   };
+  // A non-compilable key never reaches storage maintenance, so a unique index
+  // over it would silently accept duplicates. Reject it instead of publishing
+  // a constraint the engine cannot enforce.
+  if def.unique && !expr_binary {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "unique index over a non-compilable expression key is not supported",
+    ));
+  }
   let (pred_raw, pred_binary) = match def.where_clause {
     Some(expr) => {
       let pred_sql = arena.expr(expr).span().slice(sql);

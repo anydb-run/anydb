@@ -4,13 +4,16 @@ use anydb_ddl::{
   DestroyHost, MATVIEW_COMMIT_BATCH, MatView, UniqueIndex, refresh_concurrently, refresh_full,
   validate_concurrent,
 };
+use anydb_fts::gin::{GinConfig, GinDocKey, GinWriteKey, ShardedGin};
+use anydb_fts_core::{TsVector, parse_or_tokenize_vector};
+use anydb_kv::KvBackend;
 
 use super::{
   context::{node_list_part_li, resolve_create_schema},
   matview_host::EmbedMatViewHost,
   parse_util::collect_ident_list,
   prelude::*,
-  storage::drop_one_table_in,
+  storage::{drop_one_table_in, rebind_ext_after_truncate},
 };
 
 pub(super) struct CreateViewReq<'a> {
@@ -344,6 +347,9 @@ pub(super) async fn exec_refresh_matview(req: RefreshMatViewReq<'_>) -> PgResult
       auth.db_id.get(),
       backing_meta.table_id.get(),
     );
+    // Tier-2 GIN/HNSW indexes are keyed by the physical table, so the swap
+    // must rebind them to the fresh physical id even though no rows remain.
+    rebind_ext_after_truncate(engine, auth, executor.as_ref(), &mut backing_meta, budget).await?;
 
     let mut next_entry = entry;
     next_entry.populated = false;
@@ -409,7 +415,44 @@ pub(super) async fn exec_refresh_matview(req: RefreshMatViewReq<'_>) -> PgResult
   let unique_index_id = matview
     .concurrent_index()
     .and_then(|u| u64::try_from(u.index_id).ok().map(IndexId::new));
-  let mut host = EmbedMatViewHost::new(engine, &entry, backing_meta.clone(), unique_index_id);
+  // A full refresh bypasses `begin_refresh`, so claim the fence here before
+  // the swap can run. The swap then verifies this exact token atomically with
+  // the descriptor update.
+  let full_fence = if concurrently {
+    None
+  } else {
+    let fence_token = engine.tso.tso().await.map_err(store_diag)?;
+    let fence = catalog_store::ViewRefreshFence {
+      tenant_id: auth.tenant_id,
+      db_id: auth.db_id,
+      schema_id: entry.meta.schema_id,
+      view_id: entry.meta.view_id,
+      expected_epoch: entry.refresh_epoch,
+      fence_token,
+    };
+    let Some(claimed) = catalog_store::claim_view_refresh(&engine.catalog, fence, budget)
+      .await
+      .map_err(store_diag)?
+    else {
+      return Err(pg_error(
+        SQLSTATE_T_R_SERIALIZATION_FAILURE,
+        "materialized view refresh epoch changed",
+      ));
+    };
+    engine
+      .dir
+      .borrow_mut()
+      .insert_view(auth.tenant_id, auth.db_id, claimed);
+    Some((fence, fence_token))
+  };
+  let fence_token = full_fence.map_or(0, |(_, token)| token);
+  let mut host = EmbedMatViewHost::new(
+    engine,
+    &entry,
+    backing_meta.clone(),
+    unique_index_id,
+    fence_token,
+  );
 
   if let Err(err) = populate_staging_rows(
     engine,
@@ -421,6 +464,12 @@ pub(super) async fn exec_refresh_matview(req: RefreshMatViewReq<'_>) -> PgResult
   )
   .await
   {
+    if let Some((fence, _)) = full_fence
+      && let Err(abort) =
+        catalog_store::abort_view_refresh(&engine.catalog, fence, false, budget).await
+    {
+      log::warn!("failed to release matview refresh fence: {abort}");
+    }
     let _ = host.enqueue_destroy(staging_phys_table_id, budget).await;
     return Err(err);
   }
@@ -430,9 +479,32 @@ pub(super) async fn exec_refresh_matview(req: RefreshMatViewReq<'_>) -> PgResult
       .await
       .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   } else {
-    refresh_full(&mut host, &mut matview, staging_phys_table_id, budget)
-      .await
+    if let Err(err) = refresh_full(&mut host, &mut matview, staging_phys_table_id, budget).await {
+      if let Some((fence, _)) = full_fence
+        && let Err(abort) =
+          catalog_store::abort_view_refresh(&engine.catalog, fence, false, budget).await
+      {
+        log::warn!("failed to release matview refresh fence: {abort}");
+      }
+      // The swap never committed, so the staging table is still invisible.
+      let _ = host.enqueue_destroy(staging_phys_table_id, budget).await;
+      return Err(pg_error(err.sqlstate(), err.to_string()));
+    }
+    // A staged Tier-2 index was written under the staging physical id; rebind
+    // it to the now-visible id and persist the updated extension payload.
+    let executor = engine
+      .ddl_executor()
       .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+    let mut updated_meta = host.backing_meta().clone();
+    rebind_ext_after_truncate(engine, auth, executor.as_ref(), &mut updated_meta, budget).await?;
+    if let Some(slot) = engine.dir.borrow_mut().table_mut_in(
+      auth.tenant_id,
+      auth.db_id,
+      updated_meta.schema_id,
+      updated_meta.name.as_str(),
+    ) {
+      slot.meta = updated_meta;
+    }
   }
   Ok(())
 }
@@ -471,6 +543,14 @@ fn build_matview(entry: &ViewEntry, backing_meta: &TableMeta) -> MatView {
   matview
 }
 
+/// One GIN index rebound to a staging physical table during refresh.
+struct StagingGin {
+  gin: ShardedGin,
+  col_id: ColId,
+  tokenizer: TsConfig,
+  expression: bool,
+}
+
 async fn populate_staging_rows(
   engine: &EngineCtx,
   auth: &SessionIdentity,
@@ -488,9 +568,57 @@ async fn populate_staging_rows(
   let handle = handle_col(&staging_meta);
   let store = TableStore::new(staging_meta, handle).map_err(store_diag)?;
   let full_proj = store.full_projection();
+  let table_id = backing_meta.table_id.get();
+
+  // Tier-2 indexes are keyed by the physical table, so the staging rows must
+  // be indexed under the staging id; the live registry keeps pointing at the
+  // visible table until the swap commits.
+  let staging_gin_li: Vec<StagingGin> = engine
+    .tier2
+    .gin_snapshot_li_for_table(table_id)
+    .into_iter()
+    .map(|gin| {
+      let col_id = gin.col_id;
+      let tokenizer = gin.tokenizer;
+      let expression = backing_meta
+        .column(col_id)
+        .is_none_or(|col| col.pg_type != SqlType::TsVector);
+      let cfg = GinConfig::new(staging_phys_table_id, IndexId::new(gin.index_id), None)
+        .with_tokenizer(tokenizer);
+      let sharded =
+        ShardedGin::new(cfg).map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      Ok(StagingGin {
+        gin: sharded,
+        col_id,
+        tokenizer,
+        expression,
+      })
+    })
+    .collect::<PgResult<Vec<_>>>()?;
+  let mut staging_hnsw_li: Vec<(KvHnswIndex<KvBackend>, ColId)> = Vec::new();
+  let hnsw_snapshot_li = engine.tier2.hnsw_snapshot_li_for_table(table_id);
+  if !hnsw_snapshot_li.is_empty() {
+    let backend = engine.try_kv_backend().map_err(store_diag)?;
+    for hnsw in hnsw_snapshot_li {
+      let spec = KvHnsw {
+        phys_table_id: staging_phys_table_id,
+        index_id: IndexId::new(hnsw.index_id),
+        scope_id: None,
+      };
+      // A failed staging index would let the swap publish an empty index, so
+      // abort the refresh before the table becomes visible.
+      let index = KvHnswIndex::new(backend.clone(), spec, hnsw.metric, 4096)
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      staging_hnsw_li.push((index, hnsw.col_id));
+    }
+  }
+  let now_ms = tso_physical_ms(engine.tso.tso().await.map_err(store_diag)?);
+  let alloc = GinDocAllocator::new(engine.auto_id.as_ref());
+  let write = GinWriteKey::new(GinDocKey::new(auth.tenant_id, auth.db_id), now_ms, budget);
 
   for chunk in row_li.chunks(MATVIEW_COMMIT_BATCH) {
     let mut txn = engine.begin_aux_txn(budget).await.map_err(store_diag)?;
+    let mut staged_li = Vec::with_capacity(chunk.len());
     for row in chunk {
       let row_id = engine
         .alloc_row_id(auth.tenant_id, auth.db_id, budget)
@@ -501,14 +629,66 @@ async fn populate_staging_rows(
         .enumerate()
         .map(|(i, cid)| (*cid, row.get(i).cloned().unwrap_or(OwnedDatum::Null)))
         .collect();
+      let handle = Handle::Int(row_id);
       store
-        .insert(&mut txn, &Handle::Int(row_id), &val_li)
+        .insert(&mut txn, &handle, &val_li)
         .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+      staged_li.push((row_id, val_li));
+    }
+    if !staging_gin_li.is_empty() {
+      let mut gin_store = TiKvGinStore::new(&mut txn);
+      for (row_id, val_li) in &staged_li {
+        let handle = Handle::Int(*row_id);
+        for staging in &staging_gin_li {
+          let Some(OwnedDatum::Text(text)) = val_li
+            .iter()
+            .find(|(col_id, _)| *col_id == staging.col_id)
+            .map(|(_, value)| value)
+          else {
+            continue;
+          };
+          let vector = if staging.expression {
+            TsVector::from_text(text.as_str(), staging.tokenizer)
+          } else {
+            parse_or_tokenize_vector(text.as_str(), staging.tokenizer)
+          };
+          staging
+            .gin
+            .insert(&mut gin_store, &alloc, write, &handle, &vector)
+            .await
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        }
+      }
     }
     txn
       .commit()
       .await
       .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+    for (index, col_id) in &mut staging_hnsw_li {
+      for (row_id, val_li) in &staged_li {
+        if let Some((_, OwnedDatum::Vector(vector))) = val_li.iter().find(|(cid, _)| cid == col_id)
+        {
+          // Row handles allocated by `alloc_row_id` are positive physical ids.
+          let node_id = *row_id as u64;
+          index
+            .put_node(node_id, vector, &[], budget)
+            .await
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+          index
+            .enqueue(node_id, budget)
+            .await
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        }
+      }
+    }
+  }
+  for (index, _) in &mut staging_hnsw_li {
+    while index
+      .flush_delta(usize::MAX, budget)
+      .await
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+      > 0
+    {}
   }
   Ok(())
 }

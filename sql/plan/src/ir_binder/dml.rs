@@ -179,6 +179,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     }
     Ok(OnConflictPlan {
       target_li: self.plan.col_range_tail(target_start)?,
+      arbiter_index_li: Vec::new(),
       where_clause: None,
       using_filter: None,
       check: None,

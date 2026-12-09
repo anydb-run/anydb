@@ -219,7 +219,7 @@ pub(crate) async fn put_table_with_gc(
 }
 
 /// Appends the open task row with its not-exist assertion.
-fn push_open_task(mutation_li: &mut Vec<MutationEntry>, task: &GcTask) -> Result<()> {
+pub(super) fn push_open_task(mutation_li: &mut Vec<MutationEntry>, task: &GcTask) -> Result<()> {
   let key = gc_task_key(task.tenant_id, task.task_id);
   mutation_li.push(MutationEntry::put(&key, &task.encode()?).with_assertion(Assertion::NotExist));
   Ok(())

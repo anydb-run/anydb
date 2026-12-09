@@ -270,14 +270,34 @@ impl IndexLookUpExec {
     let meta = store.meta();
     let slot_col_li = store.full_projection();
     let magic = EXPR_MAGIC.to_le_bytes();
-    let pred = match index.pred_raw.as_deref() {
-      Some(raw) if raw.starts_with(&magic) => Some(compile_expr(raw, slot_col_li.clone())?),
-      _ => None,
-    };
-    let expr = match index.expr_raw.as_deref() {
-      Some(raw) if raw.starts_with(&magic) => Some(compile_expr(raw, slot_col_li)?),
-      _ => None,
-    };
+    let is_binary = |raw: &[u8]| raw.starts_with(&magic);
+    // A SQL-text predicate or expression is enforced by the DML arbiter path,
+    // not by this compiled-index scan. Passing `None` to `IndexSpec::from_meta`
+    // would silently drop it and surface an opaque `InvalidSpec`; reject the
+    // access path explicitly instead.
+    if index
+      .pred_raw
+      .as_deref()
+      .is_some_and(|raw| !is_binary(raw))
+      || index
+        .expr_raw
+        .as_deref()
+        .is_some_and(|raw| !is_binary(raw))
+    {
+      return Err(Error::Unsupported(
+        "SQL-text index expression or predicate is not supported by IndexLookupExec",
+      ));
+    }
+    let pred = index
+      .pred_raw
+      .as_deref()
+      .map(|raw| compile_expr(raw, slot_col_li.clone()))
+      .transpose()?;
+    let expr = index
+      .expr_raw
+      .as_deref()
+      .map(|raw| compile_expr(raw, slot_col_li))
+      .transpose()?;
     let spec = IndexSpec::from_meta(
       meta.tenant_id,
       meta.phys_table_id,

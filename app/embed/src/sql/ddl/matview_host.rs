@@ -38,10 +38,11 @@ fn embed_to_ddl(err: EmbedError, view_id: u64, expected_epoch: u64) -> DdlError 
     }
     EmbedError::Store(st) => DdlError::Store(st),
     EmbedError::AutoId(id) => DdlError::AutoId(id),
-    other => {
-      let _ = other;
-      DdlError::Host("embedded matview host catalog failure")
-    }
+    // A nested DDL failure already carries a precise diagnostic and SQLSTATE.
+    EmbedError::Ddl(ddl) => ddl,
+    // Everything else has no typed counterpart but still carries a meaningful
+    // message; keep it instead of collapsing to a fixed generic string.
+    other => DdlError::HostMsg(other.to_string()),
   }
 }
 
@@ -64,6 +65,7 @@ impl<'a> EmbedMatViewHost<'a> {
     entry: &ViewEntry,
     backing_meta: TableMeta,
     unique_index_id: Option<IndexId>,
+    fence_token: u64,
   ) -> Self {
     Self {
       engine,
@@ -74,8 +76,14 @@ impl<'a> EmbedMatViewHost<'a> {
       view_name: entry.meta.name.to_string(),
       backing_meta,
       unique_index_id,
-      fence_token: 0,
+      fence_token,
     }
+  }
+
+  /// Backing descriptor after the most recent swap (including its new
+  /// physical table id and version).
+  pub(super) fn backing_meta(&self) -> &TableMeta {
+    &self.backing_meta
   }
 
   fn refresh_fence(
@@ -209,17 +217,80 @@ impl MatViewHost for EmbedMatViewHost<'_> {
         range_li,
       ));
     }
-    self
+    // The descriptor and the view row must move together: a crash between two
+    // transactions could publish a view pointing at a table whose metadata was
+    // never committed, or vice versa.
+    let embed = self
       .engine
-      .persist_table_meta_with_part_and_gc_cas(
-        &next_meta,
-        self.backing_meta.table_version,
-        None,
+      .dir
+      .borrow()
+      .table_by_id(self.tenant_id, self.db_id, next_meta.table_id)
+      .cloned()
+      .ok_or(DdlError::HostMsg(String::from(
+        "materialized-view backing table disappeared before swap",
+      )))?;
+    let mut gin_li = self
+      .engine
+      .tier2
+      .gin_snapshot_li_for_table(next_meta.table_id.get());
+    let mut hnsw_li = self
+      .engine
+      .tier2
+      .hnsw_snapshot_li_for_table(next_meta.table_id.get());
+    // Persist the extension payload against the physical table that becomes
+    // visible, so a reload never points these indexes at the retired table.
+    for gin in &mut gin_li {
+      gin.phys_table_id = next_meta.phys_table_id;
+    }
+    for hnsw in &mut hnsw_li {
+      hnsw.phys_table_id = next_meta.phys_table_id;
+      hnsw.scope_id = next_meta.scope_id;
+    }
+    let part_entry = self.engine.tier2.part_snapshot_for_table(
+      self.tenant_id,
+      self.db_id,
+      next_meta.table_id.get(),
+    );
+    let ext_li = catalog_store::encode_table_ext(
+      embed.identity_col,
+      &embed.fk_li,
+      part_entry.as_ref(),
+      &gin_li,
+      &hnsw_li,
+    );
+    let catalog_epoch = self.engine.db_epoch(self.tenant_id, self.db_id);
+    let fence = self.refresh_fence(entry.refresh_epoch, self.fence_token);
+    let Some((next_entry, committed_tasks)) = catalog_store::swap_matview_atomic(
+      &self.engine.catalog,
+      catalog_store::SwapMatViewReq {
+        fence,
+        next_meta: &next_meta,
+        expected_table_version: self.backing_meta.table_version,
+        catalog_epoch,
+        ext_li: &ext_li,
         task_li,
-        budget,
-      )
-      .await
-      .map_err(|err| embed_to_ddl(err, req.view_id, entry.refresh_epoch))?;
+      },
+      budget,
+    )
+    .await
+    .map_err(|err| embed_to_ddl(err, req.view_id, entry.refresh_epoch))?
+    else {
+      return Err(DdlError::RefreshEpochChanged {
+        view_id: req.view_id,
+        expected: entry.refresh_epoch,
+      });
+    };
+    if let Ok(backend) = self.engine.try_kv_backend() {
+      let queue = GcQueue::new();
+      for task in &committed_tasks {
+        if let Err(err) = queue.finalise(&backend, task, budget).await {
+          log::warn!(
+            "GC task {} stayed open after matview swap: {err}",
+            task.task_id
+          );
+        }
+      }
+    }
     self.engine.catalog.cache().remove(TableKey::new(
       self.tenant_id,
       self.db_id,
@@ -231,20 +302,6 @@ impl MatViewHost for EmbedMatViewHost<'_> {
       .table_store
       .borrow_mut()
       .remove(&next_meta.table_id);
-
-    let mut next_entry = entry.clone();
-    next_entry.populated = true;
-    next_entry.refresh_epoch = entry.refresh_epoch.saturating_add(1);
-    next_entry.refresh_fence = None;
-    catalog_store::persist_view_row(
-      &self.engine.catalog,
-      self.tenant_id,
-      self.db_id,
-      &next_entry,
-      budget,
-    )
-    .await
-    .map_err(|err| embed_to_ddl(err, req.view_id, entry.refresh_epoch))?;
 
     {
       let mut dir = self.engine.dir.borrow_mut();

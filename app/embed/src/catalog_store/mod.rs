@@ -32,8 +32,8 @@ pub(crate) use self::{
     encode_hnsw_kind_raw, encode_policy_payload, encode_table_ext, encode_trigger_payload,
   },
   matview::{
-    ViewRefreshFence, abort_view_refresh, claim_view_refresh, finish_view_refresh,
-    verify_view_refresh_fence,
+    SwapMatViewReq, ViewRefreshFence, abort_view_refresh, claim_view_refresh, finish_view_refresh,
+    swap_matview_atomic, verify_view_refresh_fence,
   },
   txn::{PutTableGcReq, put_table_with_gc},
 };

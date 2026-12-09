@@ -114,6 +114,10 @@ pub enum Error {
   #[error("materialized-view host contract violation: {0}")]
   Host(&'static str),
 
+  /// The host reported a dynamic failure the DDL layer cannot classify.
+  #[error("materialized-view host failure: {0}")]
+  HostMsg(String),
+
   /// A materialized view cannot be refreshed before it is populated.
   #[error("cannot refresh materialized view \"{0}\" concurrently")]
   MatViewNotPopulated(HipStr<'static>),
@@ -201,7 +205,7 @@ impl Error {
       }
       Self::LeaseLost => SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::SchemaNotConverged { .. } | Self::SchemaFence { .. } => SQLSTATE_SERIALIZATION_FAILURE,
-      Self::Host(_) => SQLSTATE_INTERNAL_ERROR,
+      Self::Host(_) | Self::HostMsg(_) => SQLSTATE_INTERNAL_ERROR,
       Self::MatViewNotPopulated(_) | Self::NoSuitableUniqueIndex(_) => {
         SQLSTATE_OBJECT_NOT_IN_PREREQ
       }
