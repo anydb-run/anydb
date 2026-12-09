@@ -63,7 +63,7 @@ pub(super) struct EmbedDmlHost<'a> {
   affected_cnt: usize,
   has_trigger: bool,
   has_gin: bool,
-  has_hnsw: bool,
+  pub(super) has_hnsw: bool,
   has_generated: bool,
   has_check: bool,
   fk_li: Vec<ForeignKey>,
@@ -71,6 +71,7 @@ pub(super) struct EmbedDmlHost<'a> {
   capture: TransitionCapture,
   spill: HioSpill,
   after_row_li: Vec<trigger::AfterRowPending>,
+  pub(super) hnsw_pending_li: Vec<hnsw::HnswPending>,
 }
 
 impl<'a> EmbedDmlHost<'a> {
@@ -139,6 +140,7 @@ impl<'a> EmbedDmlHost<'a> {
       capture,
       spill: HioSpill::default(),
       after_row_li: Vec::new(),
+      hnsw_pending_li: Vec::new(),
     }
   }
 
@@ -252,74 +254,6 @@ impl<'a> EmbedDmlHost<'a> {
       self.table.db_id,
       self.table.name.as_str(),
     )
-  }
-
-  /// Applies one row to every HNSW index of the table.
-  ///
-  /// A graph node is keyed by the stored handle, matching the backfill used by
-  /// index build. The entry is moved out of the shared map while the KV write
-  /// runs so no `RefCell` borrow is held across an `await`.
-  async fn maintain_hnsw(
-    &self,
-    event: DmlEvent,
-    handle: &Handle,
-    img: &RowImage,
-    col_pos_li: &[(ColId, usize)],
-  ) -> PgResult<()> {
-    let node = match handle {
-      Handle::Int(value) => *value as u64,
-      other => hash64(&other.encode_handle()),
-    };
-    let tier2 = &self.bridge.engine.tier2;
-    let table_id = self.table.table_id.get();
-    let vector_li: Vec<(ColId, &[f32])> = col_pos_li
-      .iter()
-      .filter_map(|(col_id, ord)| match img.val_li.get(*ord) {
-        Some(OwnedDatum::Vector(vector)) => Some((*col_id, vector.as_slice())),
-        _ => None,
-      })
-      .collect();
-    let key_li: Vec<(u64, u64)> = tier2
-      .hnsw_map
-      .borrow()
-      .keys()
-      .filter(|(tid, _)| *tid == table_id)
-      .copied()
-      .collect();
-    for key in key_li {
-      let Some(mut entry) = tier2.hnsw_map.borrow_mut().remove(&key) else {
-        continue;
-      };
-      let outcome = async {
-        match event {
-          DmlEvent::Delete => entry.index.mark_tombstone(node, self.bridge.budget).await?,
-          DmlEvent::Insert | DmlEvent::Update => {
-            let vector = vector_li
-              .iter()
-              .find(|(col_id, _)| *col_id == entry.col_id)
-              .map(|(_, vector)| *vector);
-            if let Some(vector) = vector {
-              entry
-                .index
-                .put_node(node, vector, &[], self.bridge.budget)
-                .await?;
-              entry.index.enqueue(node, self.bridge.budget).await?;
-              while entry
-                .index
-                .flush_delta(usize::MAX, self.bridge.budget)
-                .await?
-                > 0
-              {}
-            }
-          }
-        }
-        Ok::<(), HnswError>(())
-      }
-      .await;
-      tier2.hnsw_map.borrow_mut().insert(key, entry);
-      outcome.map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    }
-    Ok(())
   }
 }
 
@@ -605,7 +539,7 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
   async fn maintain_custom_index(
     &mut self,
     event: DmlEvent,
-    handle: &Handle,
+    index_handle: IndexHandle<'_>,
     store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     new_row: &[OwnedDatum],
@@ -613,6 +547,7 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
     if !self.has_gin && !self.has_hnsw {
       return Ok(());
     }
+    let IndexHandle { handle, old_handle } = index_handle;
     let meta = store.meta();
     let projection = store.full_projection();
     let new_img = image::image_of(&self.table, meta, &projection, new_row);
@@ -632,7 +567,11 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
           );
         }
         DmlEvent::Update => {
-          pending.stage_delete(&self.bridge.engine.tier2, table_id, handle);
+          pending.stage_delete(
+            &self.bridge.engine.tier2,
+            table_id,
+            old_handle.unwrap_or(handle),
+          );
           pending.stage_upsert(
             &self.bridge.engine.tier2,
             table_id,
@@ -647,10 +586,7 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
       }
     }
     if self.has_hnsw {
-      self
-        .maintain_hnsw(event, handle, &new_img, &col_pos_li)
-        .await
-        .map_err(ExecError::Diag)?;
+      self.maintain_hnsw(event, handle, old_handle, &new_img, &col_pos_li);
     }
     Ok(())
   }
@@ -697,7 +633,9 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
 
   async fn after_stmt(&mut self, event: DmlEvent) -> ExecResult<()> {
     if !self.has_trigger {
-      return Ok(());
+      // Every row of the statement was accepted, so the staged graph changes
+      // may now reach the index.
+      return self.flush_hnsw().await.map_err(ExecError::Diag);
     }
     let Some(mut host) = self.take_host() else {
       return Ok(());
@@ -738,6 +676,9 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
           err.to_string(),
         )))
       })?;
+      // Trigger processing succeeded, so the staged graph changes are safe to
+      // apply.
+      self.flush_hnsw().await.map_err(ExecError::Diag)?;
       Ok::<(), ExecError>(())
     }
     .await;

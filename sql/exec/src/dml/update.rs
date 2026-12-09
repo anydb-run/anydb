@@ -261,8 +261,13 @@ impl UpdateExec {
       host
         .compute_generated_col_li(DmlEvent::Update, &mut check_row, row_view)
         .await?;
+      // A routed child renames or reorders its columns, so every clause bound
+      // against the parent order observes the row projected back first.
+      let parent_check_row = (src_proj != self.cfg.projection.as_slice())
+        .then(|| parent_order_row(&full, src_proj, &check_row));
+      let check_view: &[OwnedDatum] = parent_check_row.as_deref().unwrap_or(&check_row);
       if let Some(corr) = &mut self.correlated {
-        corr.refresh(ctx, &check_row).await?;
+        corr.refresh(ctx, check_view).await?;
       }
       if !host
         .validate_check_constraint_li(DmlEvent::Update, &check_row, row_view)
@@ -270,17 +275,13 @@ impl UpdateExec {
       {
         return Err(Error::Invalid("check constraint violated"));
       }
-      if src_proj == self.cfg.projection.as_slice() {
+      match parent_check_row.as_deref() {
         // The plain target store already uses the parent column order.
-        host.validate_row(&full, &check_row)?;
-      } else {
-        // A routed child renames or reorders its columns, so project the row
-        // back into the parent order before validating it.
-        let parent_check_row = parent_order_row(&full, src_proj, &check_row);
-        host.validate_row(&self.cfg.projection, &parent_check_row)?;
+        None => host.validate_row(&full, &check_row)?,
+        Some(row) => host.validate_row(&self.cfg.projection, row)?,
       }
       if let Some(check) = &self.check
-        && !eval_pred_row(ctx, check, &check_row).await?
+        && !eval_pred_row(ctx, check, check_view).await?
       {
         return Err(Error::PolicyViolation);
       }
@@ -397,7 +398,7 @@ impl UpdateExec {
         host
           .maintain_custom_index(
             DmlEvent::Delete,
-            &old_handle,
+            IndexHandle::new(&old_handle),
             src_store,
             Some(&fresh.row),
             &check_row,
@@ -406,7 +407,7 @@ impl UpdateExec {
         host
           .maintain_custom_index(
             DmlEvent::Insert,
-            &stored_handle,
+            IndexHandle::new(&stored_handle),
             &target.store,
             None,
             &dest_row,
@@ -470,7 +471,7 @@ impl UpdateExec {
         host
           .maintain_custom_index(
             DmlEvent::Update,
-            &stored_handle,
+            IndexHandle::moved(&stored_handle, &old_handle),
             store,
             Some(&fresh.row),
             &check_row,

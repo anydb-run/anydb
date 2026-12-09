@@ -42,6 +42,7 @@ pub(crate) async fn run_copy(
       copy_in: Some(CopyInPayload {
         insert_sql: copy_insert_sql(&table, schema.as_deref(), &projection)?,
         binary: format == CopyFormat::Binary,
+        csv: format == CopyFormat::Csv,
         delimiter,
         col_cnt: projection.len(),
       }),
@@ -283,15 +284,10 @@ fn push_quoted_ident(out: &mut String, name: &str) {
 
 /// Parses the wire format options of one `COPY` statement.
 fn parse_copy_wire_format(raw_sql: &str) -> PgResult<(CopyFormat, u8)> {
-  let Ok(parsed) = parse(raw_sql) else {
-    let upper = raw_sql.to_ascii_uppercase();
-    let format = if upper.contains("FORMAT BINARY") || upper.ends_with("BINARY") {
-      CopyFormat::Binary
-    } else {
-      CopyFormat::Text
-    };
-    return Ok((format, default_delimiter(format)));
-  };
+  // The planner already parsed the statement, so a failure here is a real
+  // internal inconsistency. Guessing a format would silently decode a binary
+  // stream as text.
+  let parsed = parse(raw_sql).map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
   let mut format = CopyFormat::Text;
   let mut delimiter_opt = None;
   for stmt_id in &parsed.stmt_li {

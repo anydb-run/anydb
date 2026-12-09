@@ -26,7 +26,7 @@ use anydb_catalog::{
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   CteStateMap, DataRow, DmlCorrelatedSubquery, DmlEvent, Error as AnyDbExecError, EvalEnv,
-  EvalScratch, SlotValue, cmp_datum, dialect_policy, dml_correlated_subquery_li,
+  EvalScratch, IndexHandle, SlotValue, cmp_datum, dialect_policy, dml_correlated_subquery_li,
   eval_expr_with_env, expr_subquery_li, plan_uses_outer,
 };
 use anydb_expr::{Error as AnyDbExprError, ExprId, ExprNode, FuncId};
@@ -37,8 +37,9 @@ use anydb_index::{
 use anydb_parser::{CopyOption, CopyValue, Node, Stmt, parse};
 use anydb_partition::PartValue;
 use anydb_pg_err::{
-  PgDiag, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_CHECK_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NOT_NULL_VIOLATION,
+  PgDiag, SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_CARDINALITY_VIOLATION,
+  SQLSTATE_CHECK_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NOT_NULL_VIOLATION,
   SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_STRING_DATA_LENGTH_MISMATCH,
   SQLSTATE_STRING_DATA_RIGHT_TRUNCATION, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
 };
@@ -81,6 +82,7 @@ mod constraint;
 mod copy_io;
 mod default;
 mod encode;
+mod hnsw;
 mod host;
 mod image;
 mod mutate;

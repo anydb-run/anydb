@@ -221,6 +221,9 @@ impl EmbedRoutineHost {
       bypass_rls: self.bypass_rls,
       txn: Rc::clone(&self.txn),
       overlay_empty: self.overlay_empty,
+      // A routine inherits the caller's transaction; the caller's own bridge
+      // already rejected an HNSW write inside an explicit block.
+      explicit_txn: false,
       txn_start_ts: self.txn_start_ts,
       stmt_now_micro: self.stmt_now_micro,
       gin_pending: Rc::clone(&self.gin_pending),

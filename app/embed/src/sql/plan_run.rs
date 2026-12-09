@@ -180,6 +180,7 @@ impl EmbedSqlSession {
         bypass_rls: self.bypass_rls,
         txn: txn_rc,
         overlay_empty,
+        explicit_txn: explicit,
         txn_start_ts,
         stmt_now_micro: self.stmt_now_micro,
         gin_pending: Rc::clone(&self.gin_pending),

@@ -26,6 +26,9 @@ impl Tier2State {
   /// session that ends its connection leaves no fan-out state behind.
   pub fn drop_session(&self, session: u64) {
     self.session_map.borrow_mut().remove(&session);
+    // Trigger recursion guards live in a thread-local map keyed by session id,
+    // so they must be released together with the Tier-2 session entry.
+    super::trigger::forget_session(session);
   }
 
   /// Evicts every Tier-2 entry owned by one `(tenant, database)` pair.

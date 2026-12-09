@@ -36,7 +36,7 @@ impl DmlHostSpi for SyntheticHost<'_> {
   fn maintain_custom_index(
     &mut self,
     _event: DmlEvent,
-    handle: &Handle,
+    handle: IndexHandle<'_>,
     store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
@@ -44,7 +44,7 @@ impl DmlHostSpi for SyntheticHost<'_> {
     self
       .index_log
       .borrow_mut()
-      .push((handle.clone(), store.meta().phys_table_id));
+      .push((handle.handle.clone(), store.meta().phys_table_id));
     async { Ok(()) }
   }
 }

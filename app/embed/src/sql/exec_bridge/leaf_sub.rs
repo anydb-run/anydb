@@ -85,29 +85,42 @@ pub(super) struct SysScanCfg<'a> {
   pub(super) now_micro: i64,
 }
 
-pub(super) fn expr_has_column(ir: &ExprIr<'_>, id: ExprId) -> bool {
-  let Some(node) = ir.node(id) else {
+/// Whether `id` may be folded into a scan bound at statement start.
+///
+/// A bound literal or query parameter is a statement constant. A subquery,
+/// outer reference, aggregate or window slot is produced by the executor, so
+/// folding it here would read the unevaluated `NULL` placeholder and turn a
+/// satisfiable `OR` branch into a false one.
+pub(super) fn expr_is_const(plan: &PlanRef<'_>, id: ExprId) -> bool {
+  let Some(node) = plan.expr.node(id) else {
     return false;
   };
   match node {
-    ExprNode::Column(_) => true,
+    ExprNode::Column(_) => false,
+    ExprNode::Param(slot) => matches!(
+      plan.slot_li.get(*slot as usize),
+      Some(Slot::Literal(_) | Slot::Param(_))
+    ),
     ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
-      expr_has_column(ir, *arg)
+      expr_is_const(plan, *arg)
     }
     ExprNode::Binary { left, right, .. }
     | ExprNode::And(left, right)
     | ExprNode::Or(left, right)
     | ExprNode::IsDistinct { left, right, .. }
-    | ExprNode::NullIf(left, right) => expr_has_column(ir, *left) || expr_has_column(ir, *right),
+    | ExprNode::NullIf(left, right) => expr_is_const(plan, *left) && expr_is_const(plan, *right),
     ExprNode::Case { when_li, default } => {
-      ir.arg_slice(when_li.clone())
-        .is_some_and(|arg_li| arg_li.iter().any(|child| expr_has_column(ir, *child)))
-        || expr_has_column(ir, *default)
+      plan
+        .expr
+        .arg_slice(when_li.clone())
+        .is_some_and(|arg_li| arg_li.iter().all(|child| expr_is_const(plan, *child)))
+        && expr_is_const(plan, *default)
     }
-    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => ir
+    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => plan
+      .expr
       .arg_slice(range.clone())
-      .is_some_and(|arg_li| arg_li.iter().any(|child| expr_has_column(ir, *child))),
-    _ => false,
+      .is_some_and(|arg_li| arg_li.iter().all(|child| expr_is_const(plan, *child))),
+    _ => true,
   }
 }
 
@@ -213,7 +226,7 @@ pub(super) fn extract_sys_attrelid(
     } else {
       continue;
     };
-    if expr_has_column(&plan.expr, val_expr) {
+    if !expr_is_const(plan, val_expr) {
       continue;
     }
     let Ok(datum) = eval_expr_env(plan, val_expr, &[], slot, env) else {

@@ -28,6 +28,17 @@ fn session_stack(tier2_id: u64) -> Rc<StackGuard> {
   })
 }
 
+/// Releases the recursion guard of one closed session.
+///
+/// The stack map is keyed by a monotonically allocated session id, so an entry
+/// left behind would only leak one guard per connection and could never be
+/// reclaimed by a later session.
+pub(super) fn forget_session(tier2_id: u64) {
+  SESSION_STACK.with(|map| {
+    map.borrow_mut().remove(&tier2_id);
+  });
+}
+
 impl Tier2State {
   /// Registers one trigger, replacing a same-named descriptor.
   ///

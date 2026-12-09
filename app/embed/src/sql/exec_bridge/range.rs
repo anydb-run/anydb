@@ -425,11 +425,11 @@ pub(super) fn conjuncts_all_covered_by_key(
       return false;
     }
     let cid = if let Some((s, _)) = unwrap_same_family_slot(plan, *left)
-      && !expr_has_column(&plan.expr, *right)
+      && expr_is_const(plan, *right)
     {
       resolve_col_id(s as u32, meta, Some(projection))
     } else if let Some((s, _)) = unwrap_same_family_slot(plan, *right)
-      && !expr_has_column(&plan.expr, *left)
+      && expr_is_const(plan, *left)
     {
       resolve_col_id(s as u32, meta, Some(projection))
     } else {

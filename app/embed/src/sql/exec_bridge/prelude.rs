@@ -10,7 +10,7 @@ pub(super) use super::{
   leaf::{LeafPlan, make_leaf_fn},
   leaf_sub::{
     SubLeafCfg, SysScanCfg, build_sub_leaf, build_sys_scan_exec, collect_conjunct_li,
-    collect_scan_pred_owner_li, dag_read_mode, expr_has_column,
+    collect_scan_pred_owner_li, dag_read_mode, expr_is_const,
   },
   pk::{
     OrRangeCtx, PkPointCtx, PredTarget, extract_or_pk_range_li,

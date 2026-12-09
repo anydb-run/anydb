@@ -35,6 +35,8 @@ pub(crate) struct CopyInPayload {
   pub insert_sql: String,
   /// Whether the client sends a binary `PGCOPY` stream.
   pub binary: bool,
+  /// Whether the text stream follows RFC 4180 CSV quoting rules.
+  pub csv: bool,
   /// Text field separator; unused for binary streams.
   pub delimiter: u8,
   /// Number of input columns.
@@ -155,6 +157,16 @@ async fn run_dml_inner(req: DmlRunReq<'_>, cte_state: &CteStateMap) -> PgResult<
   // its descriptor version so a concurrent online DDL rejects the commit.
   if let Some(table_id) = dml_target_table_id(&node) {
     let table = bridge.table_meta(table_id)?;
+    // `KvHnswIndex` writes graph nodes outside the `SqlTxn`, so a rollback
+    // could not undo them. Reject the write instead of leaving the graph
+    // inconsistent with the base table. `COPY ... TO STDOUT` only reads.
+    let writes = !matches!(&node, PlanNode::Copy(copy) if !copy.from_stdin);
+    if writes && bridge.explicit_txn && bridge.engine.tier2.has_hnsw(table_id.get()) {
+      return Err(pg_error(
+        SQLSTATE_ACTIVE_SQL_TRANSACTION,
+        "DML on a table with an HNSW index cannot run inside a transaction block",
+      ));
+    }
     let mut txn = bridge.txn.lock().await;
     txn.set_schema_fence(SchemaFence::from_meta(&table));
   }

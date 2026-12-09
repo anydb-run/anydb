@@ -111,25 +111,31 @@ async fn lookup(
   req: &PartialReq<'_>,
   pl_host: &mut EmbedRoutineHost,
 ) -> PgResult<Option<Handle>> {
-  let Some(pred_sql) = index_pred_sql(index) else {
+  if index_pred_sql(index).is_none() {
     return Ok(None);
-  };
+  }
   let store = req.store;
   let projection = store.full_projection();
   let handle_li = match index_probe_range(txn, table, index, pair_li, req).await? {
     Some(handle_li) => handle_li,
     None => {
-      let pair_li = store
+      // No index can narrow the probe: filter the snapshot first, so only rows
+      // whose key and predicate already match are locked.
+      let row_li = store
         .scan(txn, None, None, SCAN_LIMIT, &projection)
         .await
         .map_err(store_error_diag)?;
-      let mut handle_li = Vec::with_capacity(pair_li.len());
-      for (raw_key, _) in pair_li {
-        handle_li.push(
-          store
-            .decode_row_handle(&raw_key)
-            .map_err(store_error_diag)?,
-        );
+      let mut handle_li = Vec::with_capacity(row_li.len());
+      for (raw_key, row) in row_li {
+        let handle = store
+          .decode_row_handle(&raw_key)
+          .map_err(store_error_diag)?;
+        if req.exclude == Some(&handle) {
+          continue;
+        }
+        if row_matches(table, store.meta(), index, pair_li, &row, pl_host)? {
+          handle_li.push(handle);
+        }
       }
       handle_li
     }
@@ -148,7 +154,7 @@ async fn lookup(
     else {
       continue;
     };
-    if row_matches(table, index, pair_li, &row_li, pred_sql, pl_host)? {
+    if row_matches(table, store.meta(), index, pair_li, &row_li, pl_host)? {
       return Ok(Some(handle));
     }
   }
@@ -165,6 +171,10 @@ async fn index_probe_range(
   req: &PartialReq<'_>,
 ) -> PgResult<Option<Vec<Handle>>> {
   let phys_meta = req.store.meta();
+  // A text-predicate unique index is not physically maintained, so it has no
+  // entries of its own to scan. Only a compiled plain index over the same key
+  // columns can narrow the probe; without one the caller filters a snapshot
+  // before locking any row.
   let Some(compiled) = compiled_index(phys_meta, table, &index.key_col_li) else {
     return Ok(None);
   };
@@ -203,6 +213,14 @@ async fn index_probe_range(
   let Some(stop) = strinc(&start) else {
     return Ok(None);
   };
+  let phys_id = phys_meta.phys_table_id;
+  let scope_id = phys_meta.scope_id;
+  if txn.isolation().is_serializable() {
+    txn
+      .track_epoch(phys_id, scope_id)
+      .await
+      .map_err(store_error_diag)?;
+  }
   let pair_li = txn
     .scan(&start, &stop, SCAN_LIMIT)
     .await
@@ -250,38 +268,23 @@ fn parent_col_by_name<'a>(table: &'a TableMeta, name: &str) -> Option<&'a Column
 /// Whether a locked row still conflicts on `index`.
 fn row_matches(
   table: &TableMeta,
+  store_meta: &TableMeta,
   index: &IndexMeta,
   proposed: &[(ColId, OwnedDatum)],
   existing: &[(ColId, OwnedDatum)],
-  pred_sql: &str,
   pl_host: &mut EmbedRoutineHost,
 ) -> PgResult<bool> {
-  let existing_pair_li = parent_order(table, existing);
+  let Some(pred_sql) = index_pred_sql(index) else {
+    return Ok(false);
+  };
+  // The physical child may renumber or reorder its columns, so map the stored
+  // row back into the parent order by name before comparing key values.
+  let existing_pair_li = remap_row_if_needed(store_meta, table, existing);
   if !keys_equal(index, proposed, &existing_pair_li) {
     return Ok(false);
   }
   let existing_img = image_of_pairs(table, &existing_pair_li);
   predicate_holds(pl_host, table, pred_sql, &existing_img)
-}
-
-/// Reorders a physical row into the parent column order.
-fn parent_order(table: &TableMeta, row: &[(ColId, OwnedDatum)]) -> Vec<(ColId, OwnedDatum)> {
-  table
-    .column_li
-    .iter()
-    .filter(|column| !column.dropped)
-    .filter_map(|column| {
-      row
-        .iter()
-        .find(|(cid, _)| {
-          *cid == column.col_id
-            || table
-              .column(*cid)
-              .is_some_and(|src| src.name.as_str().eq_ignore_ascii_case(column.name.as_str()))
-        })
-        .map(|(_, value)| (column.col_id, value.clone()))
-    })
-    .collect()
 }
 
 /// Builds a catalog-order image from a column-keyed row.

@@ -138,7 +138,7 @@ pub(super) fn collect_single_col_or_eq(
     } else {
       return None;
     };
-    if expr_has_column(&plan.expr, val_expr) {
+    if !expr_is_const(plan, val_expr) {
       return None;
     }
     let val = eval_const_expr(plan, val_expr, eval_slot, now_micro)?;
@@ -259,7 +259,7 @@ pub(super) fn collect_scan_context_pred(req: &ScanPredReq<'_>) -> ScanPredContex
       if !matches!(
         norm_op,
         BinaryOp::Eq | BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Lt
-      ) || expr_has_column(&plan.expr, val_expr)
+      ) || !expr_is_const(plan, val_expr)
       {
         continue;
       }
@@ -340,7 +340,7 @@ pub(super) fn eval_const_text(
   slot: &SlotValue,
   now_micro: Option<i64>,
 ) -> Option<String> {
-  if expr_has_column(&plan.expr, expr) {
+  if !expr_is_const(plan, expr) {
     return None;
   }
   let datum = eval_const_expr(plan, expr, slot, now_micro)?;
