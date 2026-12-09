@@ -18,7 +18,7 @@ use anydb_plan::{BindContext, PlanIr, RoleContext, StmtKind, TableSnapshot};
 use anydb_plpgsql::{Error as PlError, NoticeLevel, Result as PlResult};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{Diagnostic, HostOp, Result as VmResult, RoutineHostSpi};
-use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg};
+use anydb_store::{IsolationLevel, SqlTxn};
 use anydb_sysview::{GucWrite, SequenceState};
 use hio::sync::Mutex;
 use hio_sync::AbortToken;
@@ -575,51 +575,6 @@ impl EmbedRoutineHost {
     }
     self.catalog = Rc::new(next_catalog);
     self.transition_table_map = Some(Rc::new(table_map));
-  }
-
-  /// Replaces the live transaction with a fresh one after `COMMIT`/`ROLLBACK`.
-  pub(crate) async fn reopen_txn(&mut self) -> PlResult<()> {
-    let fresh = self
-      .begin_txn()
-      .await
-      .map_err(|err| PlError::raise("XX000", err.message.clone()))?;
-    let mut guard = self.txn.lock().await;
-    *guard = fresh;
-    Ok(())
-  }
-
-  async fn begin_txn(&self) -> PgResult<SqlTxn> {
-    let cfg = SqlTxnCfg::new()
-      .with_budget(self.budget)
-      .with_lock_wait_ms(self.lock_timeout_ms)
-      .with_isolation(self.isolation)
-      .with_rc_check_ts(self.engine.enable_rc_check_ts);
-    #[cfg(feature = "mock")]
-    let mut txn = match &self.engine.real_client {
-      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
-        .await
-        .map_err(store_diag)?,
-      None => SqlTxn::begin_mock(
-        self.engine.cluster.clone(),
-        self.engine.keyspace.clone(),
-        cfg,
-      )
-      .await
-      .map_err(store_diag)?,
-    };
-    #[cfg(not(feature = "mock"))]
-    let mut txn = match &self.engine.real_client {
-      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
-        .await
-        .map_err(store_diag)?,
-      None => {
-        return Err(crate::sql::exec_bridge::internal(
-          "no TiKV client is attached to this engine",
-        ));
-      }
-    };
-    self.engine.attach_schema_validator(&mut txn);
-    Ok(txn)
   }
 
   /// Current savepoint depth.

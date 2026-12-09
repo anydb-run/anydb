@@ -5,15 +5,17 @@ use std::fmt;
 
 use anydb_base::TimeoutBudget;
 use anydb_fts::TiKvGinStore;
+use anydb_pg_proto::PgResult;
 use anydb_pg_server::notify::{
   Notification, NotifySender, encode_notification_tagged, notify_log_key,
 };
 use anydb_plpgsql::{Error as PlError, Result as PlResult};
+use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::yield_now;
 
 use super::host::{EmbedRoutineHost, SpMark};
 use crate::{
-  sql::util::unix_now_ms,
+  sql::{exec_bridge::store_diag, util::unix_now_ms},
   tier2::{GinDocAllocator, GinOp, GinWriteCtx},
 };
 
@@ -153,6 +155,51 @@ impl EmbedRoutineHost {
     self.savepoint_li.clear();
     self.txn_ended = true;
     self.reopen_txn().await
+  }
+
+  /// Replaces the live transaction with a fresh one after `COMMIT`/`ROLLBACK`.
+  pub(crate) async fn reopen_txn(&mut self) -> PlResult<()> {
+    let fresh = self
+      .begin_txn()
+      .await
+      .map_err(|err| PlError::raise("XX000", err.message.clone()))?;
+    let mut guard = self.txn.lock().await;
+    *guard = fresh;
+    Ok(())
+  }
+
+  async fn begin_txn(&self) -> PgResult<SqlTxn> {
+    let cfg = SqlTxnCfg::new()
+      .with_budget(self.budget)
+      .with_lock_wait_ms(self.lock_timeout_ms)
+      .with_isolation(self.isolation)
+      .with_rc_check_ts(self.engine.enable_rc_check_ts);
+    #[cfg(feature = "mock")]
+    let mut txn = match &self.engine.real_client {
+      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
+        .await
+        .map_err(store_diag)?,
+      None => SqlTxn::begin_mock(
+        self.engine.cluster.clone(),
+        self.engine.keyspace.clone(),
+        cfg,
+      )
+      .await
+      .map_err(store_diag)?,
+    };
+    #[cfg(not(feature = "mock"))]
+    let mut txn = match &self.engine.real_client {
+      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
+        .await
+        .map_err(store_diag)?,
+      None => {
+        return Err(crate::sql::exec_bridge::internal(
+          "no TiKV client is attached to this engine",
+        ));
+      }
+    };
+    self.engine.attach_schema_validator(&mut txn);
+    Ok(txn)
   }
 
   async fn apply_live_gin(&self, op_li: Vec<GinOp>) -> Result<(), String> {

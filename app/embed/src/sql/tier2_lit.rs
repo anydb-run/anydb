@@ -1,6 +1,7 @@
 //! Literal argument parsing and folding for direct SQL routine invocations.
 
 use anydb_expr::{ExprNode, FuncId};
+use anydb_plan::{Slot, TableFunc};
 use anydb_plpgsql::{
   Error as PlError, FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece,
   parse_do,
@@ -246,7 +247,7 @@ fn is_pure_sql_udf_node(node: &PlanNode) -> bool {
     | PlanNode::Filter { .. }
     | PlanNode::Limit { .. }
     | PlanNode::Aggregate(_) => true,
-    PlanNode::TableFunc(tf) => tf.func != anydb_plan::TableFunc::ExtSrf,
+    PlanNode::TableFunc(tf) => tf.func != TableFunc::ExtSrf,
     _ => false,
   }
 }
@@ -295,12 +296,10 @@ impl EmbedSqlSession {
       };
       if plan.stmt_kind() != StmtKind::Select
         || !plan.dml_cte_li.is_empty()
-        || plan.slot_li.iter().any(|slot| {
-          matches!(
-            slot,
-            anydb_plan::Slot::Subquery(_) | anydb_plan::Slot::Window(_)
-          )
-        })
+        || plan
+          .slot_li
+          .iter()
+          .any(|slot| matches!(slot, Slot::Subquery(_) | Slot::Window(_)))
         || !plan.node_li.iter().all(is_pure_sql_udf_node)
         || plan.expr_node_li.iter().any(|node| {
           matches!(
