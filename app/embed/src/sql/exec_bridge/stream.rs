@@ -1,0 +1,113 @@
+//! Incremental portal execution backed by [`PhysExec::pull_portal`].
+
+use anydb_catalog::SchemaFence;
+use hio::sync::AbortToken;
+
+use super::{
+  ctx::{PlanCompileCfg, compile_plan_rc_with_spi, prepare_exec_host},
+  prelude::*,
+  *,
+};
+use crate::sql::{GucWrite, dml::run_dml};
+
+/// Ownable incremental query state held inside an extended-protocol portal.
+pub(crate) struct PortalStream {
+  pub(crate) exec: PhysExec,
+  pub(crate) exec_ctx: ExecContext<PgDialect, PgSysViewProvider>,
+  pub(crate) pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
+  pub(crate) guc_update_li: Rc<RefCell<Vec<GucWrite>>>,
+  pub(crate) eval_effect: Rc<RefCell<EvalEffect>>,
+  pub(crate) explicit: bool,
+  pub(crate) budget: TimeoutBudget,
+  pub(crate) abort: AbortToken,
+  pub(crate) schema_fence: Option<SchemaFence>,
+  pub(crate) fence_armed: bool,
+  pub(crate) col_name_li: Rc<Vec<String>>,
+  pub(crate) col_ty_li: Rc<Vec<SqlType>>,
+  pub(crate) col_tymod_li: Rc<Vec<i32>>,
+  pub(crate) row_cnt: usize,
+  pub(crate) started: Instant,
+}
+
+/// Boxed pull future keeping `pull_portal` frames out of the caller stack.
+pub(crate) type PortalPullFut<'a> =
+  Pin<Box<dyn Future<Output = Result<Option<DataChunk>, ExecError>> + 'a>>;
+
+#[inline(never)]
+pub(crate) fn pull_portal_fut<'a>(
+  exec: &'a mut PhysExec,
+  ctx: &'a mut ExecContext<PgDialect, PgSysViewProvider>,
+) -> PortalPullFut<'a> {
+  Box::pin(exec.pull_portal(ctx))
+}
+
+/// Metadata passed into [`prepare_query_stream_rc`] to construct a [`PortalStream`].
+pub(crate) struct StreamInit {
+  pub(crate) explicit: bool,
+  pub(crate) max_row: Option<usize>,
+  pub(crate) schema_fence: Option<SchemaFence>,
+  pub(crate) fence_armed: bool,
+  pub(crate) col_name_li: Rc<Vec<String>>,
+  pub(crate) col_ty_li: Rc<Vec<SqlType>>,
+  pub(crate) col_tymod_li: Rc<Vec<i32>>,
+  pub(crate) started: Instant,
+}
+
+/// Compiles a query plan into an incremental [`PortalStream`] without pulling rows yet.
+pub(crate) async fn prepare_query_stream_rc(
+  ctx: &BridgeCtx<'_>,
+  plan_rc: Rc<PlanIr>,
+  param_li: Vec<OwnedDatum>,
+  init: StreamInit,
+) -> PgResult<PortalStream> {
+  let (pl_host_cell, sys_host) = {
+    let plan_ref = PlanIr::as_ref(&plan_rc);
+    pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
+  };
+  let mut cte_state: CteStateMap = HashMap::default();
+  for (cte_plan, _) in plan_rc.dml_cte_li.clone() {
+    let out = Box::pin(run_dml(ctx, &plan_rc, cte_plan, &param_li, false, "")).await?;
+    cte_state.insert(cte_plan, Rc::new(RefCell::new(Some(out.row_li))));
+  }
+  let gin = {
+    let plan_ref = PlanIr::as_ref(&plan_rc);
+    if plan_has_tsvector_match(&plan_ref) {
+      Box::pin(build_gin_pushdown(ctx, &plan_ref, &param_li)).await
+    } else {
+      GinPushdown::default()
+    }
+  };
+  let compile_cfg = PlanCompileCfg {
+    sys_host: sys_host.clone(),
+    cte_state,
+    gin,
+    dag_stat: None,
+    outer: None,
+  };
+  let exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, compile_cfg)?;
+  let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget)
+    .with_abort(ctx.abort.clone())
+    .with_effect(Rc::clone(&ctx.effect))
+    .with_max_row(init.max_row);
+  exec_ctx.now_micro = ctx.stmt_now_micro;
+  if let Some(host) = sys_host {
+    exec_ctx = exec_ctx.with_sys_host(host);
+  }
+  Ok(PortalStream {
+    exec,
+    exec_ctx,
+    pl_host_cell,
+    guc_update_li: Rc::clone(&ctx.guc_update_li),
+    eval_effect: Rc::clone(&ctx.effect),
+    explicit: init.explicit,
+    budget: ctx.budget,
+    abort: ctx.abort.clone(),
+    schema_fence: init.schema_fence,
+    fence_armed: init.fence_armed,
+    col_name_li: init.col_name_li,
+    col_ty_li: init.col_ty_li,
+    col_tymod_li: init.col_tymod_li,
+    row_cnt: 0,
+    started: init.started,
+  })
+}

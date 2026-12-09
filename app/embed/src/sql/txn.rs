@@ -505,7 +505,7 @@ impl EmbedSqlSession {
     self.txn_start = None;
     // Non-holdable cursors and portals close when their transaction ends.
     self.cursor.clear();
-    self.clear_ended_txn_portals();
+    self.clear_ended_txn_portal_li();
     if self.txn_state == TransactionStatus::FailedTransaction {
       if let Some(txn_rc) = self.txn.take() {
         let _ = txn_rc.lock().await.rollback().await;
@@ -568,7 +568,7 @@ impl EmbedSqlSession {
     self.txn_start = None;
     // Non-holdable cursors and portals close when their transaction ends.
     self.cursor.clear();
-    self.clear_ended_txn_portals();
+    self.clear_ended_txn_portal_li();
     let rollback_err = if let Some(txn_rc) = self.txn.take() {
       txn_rc.lock().await.rollback().await.err()
     } else {
@@ -599,7 +599,7 @@ impl EmbedSqlSession {
   /// The portal that is currently running `COMMIT`/`ROLLBACK` over the
   /// extended protocol must survive until its output is encoded, so it is the
   /// one entry retained.
-  fn clear_ended_txn_portals(&mut self) {
+  fn clear_ended_txn_portal_li(&mut self) {
     // Only the portal currently driving this statement survives: the
     // txn-control portal that ran `COMMIT`/`ROLLBACK` still needs its output
     // encoded. Every other portal closes with the transaction, so an earlier

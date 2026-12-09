@@ -34,15 +34,17 @@ impl EmbedSqlSession {
     plan: &PlanIr,
     param_oid_li: &[u32],
     param_fmt_li: &[FormatCode],
-    param_val_li: &[Option<Vec<u8>>],
+    param_buf: &[u8],
+    param_span_li: &[Option<(u32, u32)>],
   ) -> PgResult<Vec<OwnedDatum>> {
-    let mut out = Vec::with_capacity(param_val_li.len());
+    let mut out = Vec::with_capacity(param_span_li.len());
     let mut decode_buf = DecodeBuf::new();
-    for (index, value) in param_val_li.iter().enumerate() {
-      let Some(raw) = value else {
+    for (index, span) in param_span_li.iter().enumerate() {
+      let Some((start, end)) = *span else {
         out.push(OwnedDatum::Null);
         continue;
       };
+      let raw = &param_buf[start as usize..end as usize];
       let raw_oid = param_oid_li.get(index).copied().unwrap_or(0);
       let plan_ty = plan.param_li().get(index).map(|info| info.sql_type);
       let array_elem =
@@ -101,15 +103,17 @@ impl EmbedSqlSession {
     catalog: &EmbedCatalog,
     param_oid_li: &[u32],
     param_fmt_li: &[FormatCode],
-    param_val_li: &[Option<Vec<u8>>],
+    param_buf: &[u8],
+    param_span_li: &[Option<(u32, u32)>],
   ) -> PgResult<Vec<OwnedDatum>> {
-    let mut out = Vec::with_capacity(param_val_li.len());
+    let mut out = Vec::with_capacity(param_span_li.len());
     let mut decode_buf = DecodeBuf::new();
-    for (index, value) in param_val_li.iter().enumerate() {
-      let Some(raw) = value else {
+    for (index, span) in param_span_li.iter().enumerate() {
+      let Some((start, end)) = *span else {
         out.push(OwnedDatum::Null);
         continue;
       };
+      let raw = &param_buf[start as usize..end as usize];
       let raw_oid = param_oid_li.get(index).copied().unwrap_or(0);
       let array_elem =
         OidMap::element_type(Oid::new(raw_oid)).or_else(|| Self::enum_array_elem(catalog, raw_oid));

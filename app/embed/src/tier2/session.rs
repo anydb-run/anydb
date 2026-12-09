@@ -77,7 +77,10 @@ impl Tier2State {
     Notification::validate_channel(channel).map_err(|err| err.to_string())?;
     let mut map = self.session_map.borrow_mut();
     let state = map.entry(session).or_default();
-    state.listen.insert((tenant, db, channel.into()));
+    let key = (tenant, db, channel.into());
+    if !state.listen.contains(&key) {
+      state.listen.push(key);
+    }
     Ok(())
   }
 
@@ -98,7 +101,11 @@ impl Tier2State {
     match channel {
       Some(channel) => {
         Notification::validate_channel(channel).map_err(|err| err.to_string())?;
-        state.listen.remove(&(tenant, db, channel.into()));
+        state
+          .listen
+          .retain(|(listen_tenant, listen_db, listen_channel)| {
+            *listen_tenant != tenant || *listen_db != db || listen_channel.as_ref() != channel
+          });
       }
       None => state
         .listen
@@ -144,11 +151,16 @@ impl Tier2State {
     }
   }
 
-  /// Active `LISTEN` channels of one session, in registration order.
+  /// Active `LISTEN` channels of one session in `(tenant, db)`, in registration order.
   ///
   /// The session view exposes the list through `pg_listening_channels()`, so a
-  /// statement cannot observe another session's subscriptions.
-  pub fn listening_channel_li(&self, session: u64) -> Vec<String> {
+  /// statement cannot observe another session's or database's subscriptions.
+  pub fn listening_channel_li(
+    &self,
+    session: u64,
+    tenant: TenantId,
+    db: DatabaseId,
+  ) -> Vec<String> {
     self
       .session_map
       .borrow()
@@ -157,6 +169,7 @@ impl Tier2State {
         state
           .listen
           .iter()
+          .filter(|(listen_tenant, listen_db, _)| *listen_tenant == tenant && *listen_db == db)
           .map(|(_, _, channel)| channel.as_ref().to_owned())
           .collect()
       })

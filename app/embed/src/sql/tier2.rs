@@ -404,6 +404,7 @@ impl EmbedSqlSession {
       self.restore_local_guc();
       self.finish_plugin_txn(false, budget).await;
       self.txn_read_only = false;
+      self.explicit_txn = false;
       self.cursor.clear();
       self.txn_start = None;
       self.txn_state = TransactionStatus::Idle;
@@ -414,9 +415,14 @@ impl EmbedSqlSession {
         self.release_xact_advisory().await;
         self.gin_discard();
         self.clear_pending_routine();
+        self.notify_buf.rollback();
         self.restore_local_guc();
         self.finish_plugin_txn(false, budget).await;
         self.txn_read_only = false;
+        self.explicit_txn = false;
+        self.cursor.clear();
+        self.txn_start = None;
+        self.txn_state = TransactionStatus::Idle;
         return Err(err);
       }
       // Transaction-level locks are released only once the commit is durable.
@@ -433,6 +439,7 @@ impl EmbedSqlSession {
         }
         self.restore_local_guc();
         self.txn_read_only = false;
+        self.explicit_txn = false;
         self.cursor.clear();
         self.txn_start = None;
         self.txn_state = TransactionStatus::Idle;

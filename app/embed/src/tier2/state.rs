@@ -50,8 +50,8 @@ pub struct Tier2State {
 
 /// One `(tenant, database, channel)` listener key.
 pub(crate) type ListenKey = (TenantId, DatabaseId, Box<str>);
-/// Listener set of one session.
-pub(crate) type ListenSet = HashSet<ListenKey>;
+/// Registration-ordered listener list of one session.
+pub(crate) type ListenSet = Vec<ListenKey>;
 
 /// One commit whose GIN mutations are not applied yet.
 pub(crate) struct GinInflight {
@@ -333,7 +333,7 @@ pub(crate) struct SessionTier2 {
 impl Default for SessionTier2 {
   fn default() -> Self {
     Self {
-      listen: HashSet::default(),
+      listen: Vec::new(),
       pending: Vec::new(),
       wake: Rc::new(Notify::new()),
     }
