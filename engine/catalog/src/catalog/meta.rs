@@ -206,6 +206,21 @@ impl<B: KvClient> Catalog<B> {
     schema_id: SchemaId,
     budget: TimeoutBudget,
   ) -> Result<Vec<MetaObject>> {
+    let ts = self.backend.tso().await?;
+    self
+      .list_meta_object_li_at(kind, (tenant_id, db_id, schema_id), Tso::new(ts), budget)
+      .await
+  }
+
+  /// Lists every object-level row of one schema at an existing snapshot.
+  pub async fn list_meta_object_li_at(
+    &self,
+    kind: MetaKind,
+    scope: (TenantId, DatabaseId, SchemaId),
+    ts: Tso,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<MetaObject>> {
+    let (tenant_id, db_id, schema_id) = scope;
     let begin = meta_object_schema_prefix(
       kind.table_id(),
       tenant_id.get(),
@@ -213,7 +228,7 @@ impl<B: KvClient> Catalog<B> {
       schema_id.get(),
     );
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
-    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let pair_li = self.scan_at(&begin, &end, ts.get(), budget).await?;
     let mut object_li = Vec::with_capacity(pair_li.len());
     for (_, raw) in pair_li {
       object_li.push(MetaObject::decode(&raw)?);
@@ -229,9 +244,25 @@ impl<B: KvClient> Catalog<B> {
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Vec<MetaObject>> {
+    let ts = self.backend.tso().await?;
+    self
+      .list_meta_object_db_li_at(kind, tenant_id, db_id, Tso::new(ts), budget)
+      .await
+  }
+
+  /// Lists every object-level row of `kind` across one database at an existing
+  /// snapshot.
+  pub async fn list_meta_object_db_li_at(
+    &self,
+    kind: MetaKind,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    ts: Tso,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<MetaObject>> {
     let begin = meta_object_db_prefix(kind.table_id(), tenant_id.get(), db_id.get());
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
-    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let pair_li = self.scan_at(&begin, &end, ts.get(), budget).await?;
     let mut object_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
       let Some((key_tenant, key_db, ..)) = parse_meta_object_key(kind.table_id(), &key) else {
@@ -338,9 +369,23 @@ impl<B: KvClient> Catalog<B> {
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Vec<MetaObject>> {
+    let ts = self.backend.tso().await?;
+    self
+      .list_schema_li_at(tenant_id, db_id, Tso::new(ts), budget)
+      .await
+  }
+
+  /// Lists every schema row of one database at an existing snapshot.
+  pub async fn list_schema_li_at(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    ts: Tso,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<MetaObject>> {
     let begin = schema_db_prefix(tenant_id.get(), db_id.get());
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
-    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let pair_li = self.scan_at(&begin, &end, ts.get(), budget).await?;
     let mut schema_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
       let (key_tenant, key_db, _) = parse_schema_key(&key).ok_or(Error::CorruptKey)?;

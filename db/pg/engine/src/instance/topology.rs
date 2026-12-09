@@ -84,6 +84,11 @@ pub(crate) const CONTROL_RING_CAP: usize = 256;
 pub(crate) const USAGE_RING_CAP: usize = 8192;
 /// Bounded deadline granted to one usage flush pass.
 pub(crate) const USAGE_FLUSH_TIMEOUT_MS: u64 = 5_000;
+/// Bounded deadline granted to one Infra-core control RPC.
+///
+/// The heartbeat and GC lease must never block the loop on a slow peer during
+/// a failover, because that would also stall CDC and `input.source` delivery.
+const INFRA_RPC_TIMEOUT_MS: u64 = 5_000;
 /// Attempts granted to the default catalog bootstrap on a shared cluster.
 ///
 /// A fresh TiKV cluster needs its directory initialized by whichever core wins
@@ -102,6 +107,15 @@ pub(crate) fn usage_flush_budget(interval_ms: u64) -> TimeoutBudget {
   let wait_ms = interval_ms.max(USAGE_FLUSH_TIMEOUT_MS);
   TimeoutBudget::new(
     Some(Instant::now() + Duration::from_millis(wait_ms)),
+    None,
+    None,
+  )
+}
+
+/// Builds the bounded budget of one Infra-core control RPC.
+fn infra_rpc_budget() -> TimeoutBudget {
+  TimeoutBudget::new(
+    Some(Instant::now() + Duration::from_millis(INFRA_RPC_TIMEOUT_MS)),
     None,
     None,
   )
@@ -622,7 +636,9 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     {
       last_node_lease_ms = now_ms;
       ran_rpc = true;
-      let _ = engine.publish_node_lease(TimeoutBudget::empty()).await;
+      if let Err(err) = engine.publish_node_lease(infra_rpc_budget()).await {
+        log::warn!("anydb: infra node lease heartbeat failed: {err}");
+      }
     }
     if now_ms.saturating_sub(last_prune_ms) >= USAGE_PRUNE_INTERVAL_MS {
       last_prune_ms = now_ms;
@@ -635,18 +651,22 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     if last_gc_ms == 0 || now_ms.saturating_sub(last_gc_ms) >= GC_LEASE_RENEW_INTERVAL_MS {
       last_gc_ms = now_ms;
       ran_rpc = true;
-      let lease_held = GcQueue::acquire_lease(
+      let lease_held = match GcQueue::acquire_lease(
         &engine.catalog,
         keyspace_id,
         gc_owner_id,
         gc_epoch,
         GC_LEASE_TTL_MS,
-        TimeoutBudget::empty(),
+        infra_rpc_budget(),
       )
       .await
-      .ok()
-      .flatten()
-      .is_some();
+      {
+        Ok(lease) => lease.is_some(),
+        Err(err) => {
+          log::warn!("anydb: infra GC lease renewal failed: {err}");
+          false
+        }
+      };
       if lease_held {
         gc_epoch = gc_epoch.saturating_add(1);
         if let Ok(ts) = engine.tso.tso().await {

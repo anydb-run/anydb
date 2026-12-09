@@ -146,10 +146,9 @@ impl<B: KvClient> Catalog<B> {
   /// Deletes one database descriptor plus every schema, object, reverse-OID,
   /// object-level catalog, replication slot and snapshot row that belongs to it.
   ///
-  /// The database row is deleted first so a concurrent object creation fails
-  /// its parent check instead of leaving an orphan. The dependent rows are then
-  /// swept in bounded transactions, so a database with millions of objects
-  /// never builds one oversized mutation list or one giant snapshot read.
+  /// Every dependent prefix is swept in bounded transactions, so a database
+  /// with millions of objects never builds one oversized mutation list or one
+  /// giant snapshot read.
   pub async fn delete_database(
     &self,
     tenant_id: TenantId,
@@ -164,6 +163,14 @@ impl<B: KvClient> Catalog<B> {
 
   /// Deletes one database descriptor and its owned namespace rows, returning
   /// the commit timestamp of the descriptor deletion.
+  ///
+  /// The deterministic `DatabaseId` becomes reusable the instant the database
+  /// row disappears, so the row is the generation fence: it is kept alive
+  /// while the old child prefixes are swept (a concurrent `register_database_ts`
+  /// then fails its `NotExist` assertion), and every remaining sweep round is
+  /// committed with an explicit row-absence assertion. A same-name database
+  /// recreated in the meantime therefore keeps its own `"public"` schema and
+  /// objects instead of being erased by the tail of the previous deletion.
   pub async fn delete_database_ts(
     &self,
     tenant_id: TenantId,
@@ -172,46 +179,77 @@ impl<B: KvClient> Catalog<B> {
   ) -> Result<Tso> {
     reject_reserved_db(db_id)?;
     let db_row_key = db_key(tenant_id.get(), db_id.get());
-    let drop_ts = Tso::new(
-      self
-        .mutate(
-          vec![MutationEntry::delete(&db_row_key)],
-          &db_row_key,
-          budget,
-        )
-        .await?,
-    );
-    // The per-database version fence is owned by this database and must not
-    // survive it.
     let ver_key = schema_ver_key(tenant_id.get(), db_id.get());
-    self.delete_raw_li(&[ver_key], budget).await?;
-    for begin in [
-      schema_db_prefix(tenant_id.get(), db_id.get()),
-      obj_db_prefix(tenant_id.get(), db_id.get()),
-      oid_db_prefix(tenant_id.get(), db_id.get()),
-      repl_slot_prefix(tenant_id.get(), db_id.get()),
-      repl_snapshot_prefix(tenant_id.get(), db_id.get()),
-      schema_diff_db_prefix(tenant_id.get(), db_id.get()),
-    ] {
-      self.delete_prefix_chunked(begin, budget).await?;
+    let start_ts = self.backend.tso().await?;
+    let present = self.get_at(&db_row_key, start_ts, budget).await?.is_some();
+    let prefix_li = db_child_prefix_li(tenant_id, db_id);
+    if present {
+      // The descriptor still exists, so it fences the whole sweep. Every round
+      // writes that row, which conflicts with a concurrent drop or recreation.
+      for begin in &prefix_li {
+        self
+          .delete_prefix_chunked_fenced(begin.clone(), &db_row_key, true, budget)
+          .await?;
+      }
     }
-    for table_id in SYS_META_VIEW..META_OBJECT_TABLE_END {
-      let begin = meta_object_db_prefix(table_id, tenant_id.get(), db_id.get());
-      self.delete_prefix_chunked(begin, budget).await?;
+    // The descriptor and its version fence are removed atomically. A database
+    // that was already gone is only re-checked for absence, so a row committed
+    // by a concurrent recreation survives.
+    let mutation_li = if present {
+      vec![
+        MutationEntry::delete(&db_row_key),
+        MutationEntry::delete(&ver_key),
+      ]
+    } else {
+      vec![
+        MutationEntry::lock(&db_row_key).with_assertion(Assertion::NotExist),
+        MutationEntry::delete(&ver_key),
+      ]
+    };
+    let drop_ts = match self
+      .mutate_at(start_ts, mutation_li, &db_row_key, budget)
+      .await
+    {
+      Ok(ts) => Tso::new(ts),
+      // A row that was already gone can only have reappeared through a
+      // concurrent recreation: the current row belongs to a newer generation,
+      // so the absence fence below stops before touching it.
+      Err(Error::Kv(err)) if is_cas_conflict(&err) && !present => Tso::new(start_ts),
+      // The row was observed present but changed before the commit. Reporting
+      // the conflict keeps this call from silently claiming a drop it never
+      // committed, and from deleting a newer generation.
+      Err(err) => return Err(err),
+    };
+    for begin in prefix_li {
+      self
+        .delete_prefix_chunked_fenced(begin, &db_row_key, false, budget)
+        .await?;
     }
     self.cache.remove_db(tenant_id.get(), db_id.get());
     Ok(drop_ts)
   }
 
-  /// Deletes every row below `begin` in bounded transactions.
+  /// Deletes every row below `begin` in bounded transactions while
+  /// `fence_key` keeps the expected presence.
   ///
-  /// Each round issues one bounded range scan at a fresh snapshot, so a
-  /// namespace with millions of keys never materializes more than
-  /// [`DELETE_CHUNK`] rows in memory.
-  async fn delete_prefix_chunked(&self, begin: Vec<u8>, budget: TimeoutBudget) -> Result<()> {
+  /// Each round scans at one snapshot and commits the deletes at that same
+  /// timestamp with a write on `fence_key`: a recreation (absent fence) or a
+  /// drop (present fence) committed in between makes the transaction conflict
+  /// and the sweep stops before touching the new generation.
+  async fn delete_prefix_chunked_fenced(
+    &self,
+    begin: Vec<u8>,
+    fence_key: &[u8],
+    expect_present: bool,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     loop {
       let ts = self.backend.tso().await?;
+      let present = self.get_at(fence_key, ts, budget).await?.is_some();
+      if present != expect_present {
+        break;
+      }
       let pair_li = self
         .backend
         .scan(ScanReq {
@@ -227,12 +265,31 @@ impl<B: KvClient> Catalog<B> {
           now: Instant::now(),
         })
         .await?;
-      let key_li: Vec<Vec<u8>> = pair_li.into_iter().map(|(key, _)| key).collect();
-      let cnt = key_li.len();
+      let cnt = pair_li.len();
       if cnt == 0 {
         break;
       }
-      self.delete_raw_li(&key_li, budget).await?;
+      let mut mutation_li: Vec<MutationEntry> = pair_li
+        .into_iter()
+        .map(|(key, _)| MutationEntry::delete(&key))
+        .collect();
+      let fence = MutationEntry::lock(fence_key);
+      mutation_li.push(if expect_present {
+        fence
+      } else {
+        fence.with_assertion(Assertion::NotExist)
+      });
+      match self.mutate_at(ts, mutation_li, fence_key, budget).await {
+        Ok(_) => {}
+        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
+          let now_ts = self.backend.tso().await?;
+          if self.get_at(fence_key, now_ts, budget).await?.is_some() != expect_present {
+            break;
+          }
+          continue;
+        }
+        Err(err) => return Err(err),
+      }
       if cnt < DELETE_CHUNK {
         break;
       }
@@ -264,4 +321,21 @@ impl<B: KvClient> Catalog<B> {
       .await
       .map(|_| ())
   }
+}
+
+/// Every child key range owned by one database generation.
+fn db_child_prefix_li(tenant_id: TenantId, db_id: DatabaseId) -> Vec<Vec<u8>> {
+  let mut prefix_li = vec![
+    schema_db_prefix(tenant_id.get(), db_id.get()),
+    obj_db_prefix(tenant_id.get(), db_id.get()),
+    oid_db_prefix(tenant_id.get(), db_id.get()),
+    repl_slot_prefix(tenant_id.get(), db_id.get()),
+    repl_snapshot_prefix(tenant_id.get(), db_id.get()),
+    schema_diff_db_prefix(tenant_id.get(), db_id.get()),
+  ];
+  prefix_li.extend(
+    (SYS_META_VIEW..META_OBJECT_TABLE_END)
+      .map(|table_id| meta_object_db_prefix(table_id, tenant_id.get(), db_id.get())),
+  );
+  prefix_li
 }

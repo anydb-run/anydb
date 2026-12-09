@@ -458,9 +458,24 @@ impl<B: KvClient> Catalog<B> {
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Vec<(TableMeta, TableExtList)>> {
+    let ts = self.backend.tso().await?;
+    self
+      .list_table_with_ext_li_at(tenant_id, db_id, Tso::new(ts), budget)
+      .await
+  }
+
+  /// Lists every table descriptor together with its dialect extensions at an
+  /// existing snapshot.
+  pub async fn list_table_with_ext_li_at(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    ts: Tso,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<(TableMeta, TableExtList)>> {
     let begin = obj_db_prefix(tenant_id.get(), db_id.get());
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
-    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let pair_li = self.scan_at(&begin, &end, ts.get(), budget).await?;
     let mut table_li = Vec::with_capacity(pair_li.len());
     for (_, raw) in pair_li {
       table_li.push(TableMeta::decode_with_ext(&raw)?);

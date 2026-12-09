@@ -93,6 +93,13 @@ impl From<CatalogInvalidation> for RuntimeInvalidation {
         commit_ts: Tso::ZERO,
         new_epoch: 0,
       },
+      CatalogInvalidation::Tenant { tenant_id } => Self {
+        key: InvalidationKey::Tenant {
+          tenant_id: TenantId::new(tenant_id),
+        },
+        commit_ts: Tso::ZERO,
+        new_epoch: 0,
+      },
     }
   }
 }

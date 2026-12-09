@@ -15,7 +15,7 @@ use core::{mem::take, slice::from_ref};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  DatabaseId, EngineKind, LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso, strinc,
+  DatabaseId, EngineKind, LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso, now_ms, strinc,
   tso_physical_ms,
 };
 use anydb_catalog::{
@@ -149,6 +149,22 @@ impl EngineCtx {
         .catalog
         .acquire_node_lease(template, NODE_LEASE_TTL_MS, budget)
         .await?;
+    }
+    // A committed heartbeat is also the local lease observation: the zero-RPC
+    // schema proof and the cluster view must see it without waiting for the
+    // next remote scan.
+    let now = now_ms();
+    let observed = NodeLease {
+      expire_ts_ms: now.saturating_add(NODE_LEASE_TTL_MS),
+      ..template
+    };
+    if let Some(validator) = &self.schema_validator {
+      let _ = validator.observe_lease(&observed, now);
+    }
+    {
+      let mut view = self.cluster_view.borrow_mut();
+      view.node_lease_li.retain(|lease| lease.node_id != node_id);
+      view.node_lease_li.push(observed);
     }
     Ok(())
   }

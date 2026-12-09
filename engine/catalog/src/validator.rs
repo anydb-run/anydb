@@ -173,6 +173,15 @@ impl SchemaValidator {
           .borrow_mut()
           .retain(|key, _| key.tenant_id != tenant_id || key.db_id != db_id);
       }
+      CatalogInvalidation::Tenant { tenant_id } => {
+        self
+          .epoch_floor
+          .set(self.epoch_floor.get().saturating_add(1));
+        self
+          .table_ver
+          .borrow_mut()
+          .retain(|key, _| key.tenant_id != tenant_id);
+      }
     }
   }
 
