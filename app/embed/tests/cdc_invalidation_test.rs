@@ -349,7 +349,7 @@ fn cdc_poll_failure_marks_engine_and_workers_dirty() -> TestResult {
     // One transaction with more changes than the spill bound forces a
     // `SpillOverflow` on the very first Infra poll.
     let mut txn = TiKvTxn::begin_mock(
-      engine.cluster.clone(),
+      engine.mock_cluster().expect("mock engine").clone(),
       engine.keyspace.clone(),
       TxnCfg::new(),
       TimeoutBudget::empty(),

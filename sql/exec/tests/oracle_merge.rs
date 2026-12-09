@@ -14,7 +14,7 @@ use anydb_exec::{
   PhysExec, Predicate, ScalarExpr, ValuesExec,
 };
 use anydb_index::Handle;
-use anydb_kv::MockCluster;
+use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
 use anydb_plan::{OFFLINE_DB_ID, OFFLINE_TENANT_ID};
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_ir::MergeMatch;
@@ -66,9 +66,12 @@ fn text(value: &str) -> OwnedDatum {
 
 async fn begin(cluster: &MockCluster) -> Result<SqlTxn, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  SqlTxn::begin_mock(cluster.clone(), codec, SqlTxnCfg::new())
-    .await
-    .map_err(Into::into)
+  SqlTxn::begin(
+    KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+    SqlTxnCfg::new(),
+  )
+  .await
+  .map_err(Into::into)
 }
 
 fn when_li(delete_where: Predicate) -> Vec<MergeWhen> {

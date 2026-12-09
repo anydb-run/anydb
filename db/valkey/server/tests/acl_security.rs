@@ -7,7 +7,7 @@ use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, InlineOutcome, ProtocolSer
 use anydb_usage::channel;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{
-  AclPolicy, Error, SessionControl, ValkeyAuth, ValkeyIdle, ValkeyServer, ValkeySession,
+  AclPolicy, Error, SessionControl, ValkeyIdle, ValkeyServer, ValkeySession,
 };
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
@@ -347,9 +347,7 @@ fn acl_records_round_trip_ordered_command_and_host_rules() {
 
 #[test]
 fn invalid_persisted_acl_clause_rejects_the_snapshot() {
-  let auth = ValkeyAuth::local(8)
-    .expect("auth plane")
-    .with_default_tenant(TENANT);
+  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
   let err = auth
     .install_snapshot(snapshot(&["~allowed:*", "bogus-clause"]))
     .expect_err("an unknown persisted ACL clause must be rejected");
@@ -359,9 +357,7 @@ fn invalid_persisted_acl_clause_rejects_the_snapshot() {
 
 #[test]
 fn rejected_reload_keeps_the_previous_binding_and_runtime_override() {
-  let auth = ValkeyAuth::local(8)
-    .expect("auth plane")
-    .with_default_tenant(TENANT);
+  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
   auth
     .install_snapshot(snapshot(&["~allowed:*"]))
     .expect("valid ACL snapshot");

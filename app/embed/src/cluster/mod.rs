@@ -28,7 +28,7 @@ use anydb_cdc::{
 use anydb_engine_spi::ChangeOp;
 #[cfg(feature = "mock")]
 use anydb_kv::MockCluster;
-use anydb_kv::{GrpcCdcSource, KvClient, ReadMode, ScanReq};
+use anydb_kv::{GrpcCdcSource, KvBackend, KvClient, ReadMode, ScanReq};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::{
   Error as AnydbPgServerError, Result as ServerResult,
@@ -672,21 +672,14 @@ impl EmbedClusterCdc {
       table_boundary(SYS_NOTIFY_LOG),
       table_boundary(SYS_NOTIFY_LOG.saturating_add(1)),
     );
-    if let Some(client) = &engine.real_client {
-      Ok(Self::Grpc(Box::new(CdcPipeline::from_client(client, cfg))))
-    } else {
+    match &engine.backend {
+      KvBackend::TiKv(client) => Ok(Self::Grpc(Box::new(CdcPipeline::from_client(client, cfg)))),
       #[cfg(feature = "mock")]
-      {
-        Ok(Self::Mock(Box::new(CdcPipeline::new(
-          engine.cluster.clone(),
-          engine.keyspace.clone(),
-          cfg,
-        ))))
-      }
-      #[cfg(not(feature = "mock"))]
-      {
-        Err(AnydbCdcError::Aborted)
-      }
+      KvBackend::Mock(client) => Ok(Self::Mock(Box::new(CdcPipeline::new(
+        client.cluster().clone(),
+        engine.keyspace.clone(),
+        cfg,
+      )))),
     }
   }
 

@@ -24,10 +24,7 @@ pub(crate) fn spawn_subscription(
   let (run_id, abort) = engine.register_subscription_abort(auth.tenant_id, auth.db_id, &entry.name);
   let sink = EmbedInboundSink::new(
     InboundSinkStorage {
-      #[cfg(feature = "mock")]
-      cluster: engine.cluster.clone(),
-      real_client: engine.real_client.clone(),
-      keyspace: engine.keyspace.clone(),
+      backend: engine.backend.clone(),
     },
     Rc::clone(&engine.dir),
     auth.tenant_id,

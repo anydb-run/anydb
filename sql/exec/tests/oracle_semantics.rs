@@ -13,7 +13,7 @@ use anydb_exec::{
   DataRow, Error as ExecError, ExecContext, LeafBuilder, MergeActionSpec, MergeCfg, MergeExec,
   MergeWhen, NoSysViewProvider, PhysExec, Predicate, ScalarExpr, ValuesExec, compile,
 };
-use anydb_kv::MockCluster;
+use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error as PlanError, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
   OFFLINE_TENANT_ID, PlanId, PlanIr, PlanRef, RoleContext, SchemaMeta, TableSnapshot,
@@ -496,7 +496,11 @@ fn merge_duplicate_source_rows_report_instability() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let txn = SqlTxn::begin_mock(cluster.clone(), codec, SqlTxnCfg::new()).await?;
+    let txn = SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+      SqlTxnCfg::new(),
+    )
+    .await?;
     let store = TableStore::new(merge_table_meta(), ColId::new(1))?;
     let txn = Rc::new(Mutex::new(txn));
     let target = Box::new(PhysExec::Values(ValuesExec::new(

@@ -31,7 +31,7 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_kv::{LocalRegionCache, MockCluster, TiKvTxn, TxnCfg};
+use anydb_kv::{KvBackend, LocalRegionCache, MockCluster, MockTiKvClient, TiKvTxn, TxnCfg};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_tuple::encode_memcmp;
 use anydb_verify_e2e::{loopback_pair, mock_runtime};
@@ -189,9 +189,12 @@ fn warm_sql_txn_point_get_stays_bounded() {
     writer.put(b"verify/txn/point", b"payload").expect("put");
     writer.commit().await.expect("commit");
 
-    let mut txn = SqlTxn::begin_mock(cluster.clone(), codec, SqlTxnCfg::new())
-      .await
-      .expect("begin reader");
+    let mut txn = SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+      SqlTxnCfg::new(),
+    )
+    .await
+    .expect("begin reader");
     // Warm the transaction read path before measuring.
     assert_eq!(
       txn

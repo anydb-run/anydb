@@ -10,7 +10,9 @@ use std::{
 use anydb::{AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg};
 use anydb_base::{EngineKind, KeyspaceId, TimeoutCeiling};
 use anydb_net::TlsMode;
-use clap_args::clap::{Arg, ArgAction, ArgMatches, Command};
+#[cfg(feature = "mock")]
+use clap_args::clap::ArgAction;
+use clap_args::clap::{Arg, ArgMatches, Command};
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
@@ -205,50 +207,69 @@ pub fn parse_arg() -> Option<ArgMatches> {
 pub fn configure_cmd(cmd: Command) -> Command {
   cmd
     .about("anydb per-core shared-nothing server daemon")
-    .args([
-      Arg::new("config")
-        .long("config")
-        .short('c')
-        .num_args(1)
-        .help("load a .nt configuration file"),
-      Arg::new("keyspace-prefix")
-        .long("keyspace-prefix")
-        .num_args(1)
-        .help("API v2 keyspace prefix shared by every engine"),
-      text_arg("keyspace-id", "explicit 24-bit keyspace identifier"),
-      text_arg(
-        "auto-create-keyspace",
-        "create the keyspace through PD when absent (true or false)",
-      ),
-      text_arg("node-id", "globally unique compute-node identifier"),
-      text_arg("worker-core-cnt", "number of SQL worker cores"),
-      text_arg("pin-cpu-li", "comma separated CPU ids"),
-      text_arg(
-        "default-tenant-timeout",
-        "creation-time tenant timeout template in milliseconds (0 = unlimited)",
-      ),
-      text_arg("tls-mode", "disabled, allow or require"),
-      text_arg("tls-cert", "server certificate path"),
-      text_arg("tls-key", "server private key path"),
-      text_arg("plain-listen", "plaintext PostgreSQL listener address"),
-      text_arg("tls-listen", "dedicated TLS listener address"),
-      text_arg("admin-listen", "admin HTTP listener address"),
-      text_arg("pg-port", "PostgreSQL port of the local socket name"),
-      text_arg("uds-dir", "directory of the local PostgreSQL socket"),
-      text_arg("shutdown-grace-ms", "drain grace period in milliseconds"),
-      text_arg("grpc-compression", "none or gzip"),
-      text_arg("grpc-gzip-level", "gzip level"),
-      text_arg("grpc-compress-min-byte", "minimum compressed body size"),
-      text_arg("grpc-max-decode-byte", "largest decoded response body"),
-      text_arg("autoid-max-entry", "resident auto-increment windows"),
-      text_arg("autoid-min-step", "first auto-increment step"),
-      text_arg("autoid-max-step", "largest 64-bit auto-increment step"),
-      text_arg("autoid-max-step-i32", "largest 32-bit auto-increment step"),
-      text_arg("autoid-ttl-ms", "auto-increment window lifetime"),
-      text_arg("pd-endpoint-li", "comma separated PD endpoints"),
-      flag_arg("mock", "run the deterministic in-process cluster"),
-    ])
+    .args(daemon_arg_li())
     .args(engine_arg_li())
+}
+
+/// Builds the daemon-wide argument list.
+fn daemon_arg_li() -> Vec<Arg> {
+  vec![
+    Arg::new("config")
+      .long("config")
+      .short('c')
+      .num_args(1)
+      .help("load a .nt configuration file"),
+    Arg::new("keyspace-prefix")
+      .long("keyspace-prefix")
+      .num_args(1)
+      .help("API v2 keyspace prefix shared by every engine"),
+    text_arg("keyspace-id", "explicit 24-bit keyspace identifier"),
+    text_arg(
+      "auto-create-keyspace",
+      "create the keyspace through PD when absent (true or false)",
+    ),
+    text_arg("node-id", "globally unique compute-node identifier"),
+    text_arg("worker-core-cnt", "number of SQL worker cores"),
+    text_arg("pin-cpu-li", "comma separated CPU ids"),
+    text_arg(
+      "default-tenant-timeout",
+      "creation-time tenant timeout template in milliseconds (0 = unlimited)",
+    ),
+    text_arg("tls-mode", "disabled, allow or require"),
+    text_arg("tls-cert", "server certificate path"),
+    text_arg("tls-key", "server private key path"),
+    text_arg("plain-listen", "plaintext PostgreSQL listener address"),
+    text_arg("tls-listen", "dedicated TLS listener address"),
+    text_arg("admin-listen", "admin HTTP listener address"),
+    text_arg("pg-port", "PostgreSQL port of the local socket name"),
+    text_arg("uds-dir", "directory of the local PostgreSQL socket"),
+    text_arg("shutdown-grace-ms", "drain grace period in milliseconds"),
+    text_arg("grpc-compression", "none or gzip"),
+    text_arg("grpc-gzip-level", "gzip level"),
+    text_arg("grpc-compress-min-byte", "minimum compressed body size"),
+    text_arg("grpc-max-decode-byte", "largest decoded response body"),
+    text_arg("autoid-max-entry", "resident auto-increment windows"),
+    text_arg("autoid-min-step", "first auto-increment step"),
+    text_arg("autoid-max-step", "largest 64-bit auto-increment step"),
+    text_arg("autoid-max-step-i32", "largest 32-bit auto-increment step"),
+    text_arg("autoid-ttl-ms", "auto-increment window lifetime"),
+    text_arg("pd-endpoint-li", "comma separated PD endpoints"),
+  ]
+  .into_iter()
+  .chain(mock_arg_li())
+  .collect()
+}
+
+/// Builds the optional mock simulator switch.
+#[cfg(feature = "mock")]
+fn mock_arg_li() -> Vec<Arg> {
+  vec![flag_arg("mock", "run the deterministic in-process cluster")]
+}
+
+/// Builds the optional mock simulator switch.
+#[cfg(not(feature = "mock"))]
+fn mock_arg_li() -> Vec<Arg> {
+  Vec::new()
 }
 
 /// Builds the per-engine `--<engine>-{enabled,plain-listen,tls-listen}` flags.
@@ -290,6 +311,7 @@ fn text_arg(name: &'static str, help: &'static str) -> Arg {
 }
 
 /// Builds one boolean switch.
+#[cfg(feature = "mock")]
 fn flag_arg(name: &'static str, help: &'static str) -> Arg {
   Arg::new(name)
     .long(name)
@@ -373,7 +395,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
   let tls_key = text(matches, "tls-key").or(file.tls_key).map(PathBuf::from);
 
   let tikv = file.tikv.unwrap_or_default();
-  let mut pd_raw = text(matches, "pd-endpoint-li")
+  let pd_raw = text(matches, "pd-endpoint-li")
     .or(tikv.pd_endpoint_li.clone())
     .unwrap_or_default();
   let grpc_mode = match text(matches, "grpc-compression")
@@ -417,9 +439,12 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     parse_or(matches, "autoid-ttl-ms", autoid_file.ttl_ms)?.unwrap_or(base.autoid.ttl_ms);
 
   let usage = file.usage.unwrap_or_default();
-  if matches.get_flag("mock") {
-    pd_raw.clear();
-  }
+  #[cfg(feature = "mock")]
+  let pd_raw = if matches.get_flag("mock") {
+    String::new()
+  } else {
+    pd_raw
+  };
   let pd_endpoint_li = split_csv(&pd_raw).map(str::to_owned).collect();
   let engine = AnyDbConfig {
     pd_endpoint_li,

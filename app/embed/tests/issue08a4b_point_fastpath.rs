@@ -164,8 +164,16 @@ fn point_update_autocommit_commits_with_one_pc() -> TestResult {
         .await,
     )?;
 
-    let prewrite_before = instance.engine().cluster.prewrite_call_cnt();
-    let commit_before = instance.engine().cluster.commit_call_cnt();
+    let prewrite_before = instance
+      .engine()
+      .mock_cluster()
+      .expect("mock engine")
+      .prewrite_call_cnt();
+    let commit_before = instance
+      .engine()
+      .mock_cluster()
+      .expect("mock engine")
+      .commit_call_cnt();
     let updated = sql(
       session
         .execute("UPDATE fast_update SET v = 'beta' WHERE id = 1")
@@ -175,11 +183,21 @@ fn point_update_autocommit_commits_with_one_pc() -> TestResult {
     // One optimistic prewrite with `try_one_pc` and no second phase proves the
     // hot path used a single TSO and two storage round trips.
     assert_eq!(
-      instance.engine().cluster.prewrite_call_cnt() - prewrite_before,
+      instance
+        .engine()
+        .mock_cluster()
+        .expect("mock engine")
+        .prewrite_call_cnt()
+        - prewrite_before,
       1
     );
     assert_eq!(
-      instance.engine().cluster.commit_call_cnt() - commit_before,
+      instance
+        .engine()
+        .mock_cluster()
+        .expect("mock engine")
+        .commit_call_cnt()
+        - commit_before,
       0
     );
 
@@ -324,8 +342,16 @@ fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
 
     // The first optimistic prewrite conflicts; the pessimistic retry then
     // locks the row and commits, so the statement still reports one row.
-    instance.engine().cluster.inject_prewrite_conflict();
-    let prewrite_before = instance.engine().cluster.prewrite_call_cnt();
+    instance
+      .engine()
+      .mock_cluster()
+      .expect("mock engine")
+      .inject_prewrite_conflict();
+    let prewrite_before = instance
+      .engine()
+      .mock_cluster()
+      .expect("mock engine")
+      .prewrite_call_cnt();
     let updated = sql(
       session
         .execute("UPDATE conflict_probe SET v = 'beta' WHERE id = 1")
@@ -335,7 +361,12 @@ fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
     // The conflicted optimistic prewrite and the pessimistic retry each send
     // one prewrite, so the fallback is observable without losing the update.
     assert_eq!(
-      instance.engine().cluster.prewrite_call_cnt() - prewrite_before,
+      instance
+        .engine()
+        .mock_cluster()
+        .expect("mock engine")
+        .prewrite_call_cnt()
+        - prewrite_before,
       2
     );
 
@@ -372,7 +403,8 @@ fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestR
     for _ in 0..3 {
       instance
         .engine()
-        .cluster
+        .mock_cluster()
+        .expect("mock engine")
         .inject_prewrite_error(KvError::Deadlock);
     }
     let deadlock = sql(
@@ -381,12 +413,20 @@ fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestR
         .await,
     )?;
     assert_eq!(deadlock.tag, "UPDATE 1");
-    assert_eq!(instance.engine().cluster.lock_cnt(), 0);
+    assert_eq!(
+      instance
+        .engine()
+        .mock_cluster()
+        .expect("mock engine")
+        .lock_cnt(),
+      0
+    );
 
     for _ in 0..3 {
       instance
         .engine()
-        .cluster
+        .mock_cluster()
+        .expect("mock engine")
         .inject_prewrite_error(KvError::CommitTsExpired);
     }
     let expired = sql(
@@ -395,13 +435,21 @@ fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestR
         .await,
     )?;
     assert_eq!(expired.tag, "UPDATE 1");
-    assert_eq!(instance.engine().cluster.lock_cnt(), 0);
+    assert_eq!(
+      instance
+        .engine()
+        .mock_cluster()
+        .expect("mock engine")
+        .lock_cnt(),
+      0
+    );
 
     // A conflict surfaces as `Serialization` from the optimistic commit.
     for _ in 0..3 {
       instance
         .engine()
-        .cluster
+        .mock_cluster()
+        .expect("mock engine")
         .inject_prewrite_error(KvError::Conflict);
     }
     let serialization = sql(
@@ -410,7 +458,14 @@ fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestR
         .await,
     )?;
     assert_eq!(serialization.tag, "UPDATE 1");
-    assert_eq!(instance.engine().cluster.lock_cnt(), 0);
+    assert_eq!(
+      instance
+        .engine()
+        .mock_cluster()
+        .expect("mock engine")
+        .lock_cnt(),
+      0
+    );
 
     let row = sql(
       session

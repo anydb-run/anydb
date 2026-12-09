@@ -14,8 +14,7 @@ homepage.workspace = true
 workspace = true
 
 [features]
-default = ["mock"]
-# Deterministic in-memory storage engine used by the listener until a real one lands.
+# Deterministic in-memory storage engine used by the listener tests.
 mock = ["anydb_kv/mock", "anydb_store/mock"]
 
 [dependencies]
@@ -47,6 +46,8 @@ ihash.workspace = true
 thiserror = "2.0.21"
 
 [dev-dependencies]
+anydb_kv = { workspace = true, features = ["mock"] }
+anydb_store = { workspace = true, features = ["mock"] }
 hio = { workspace = true, features = ["mock", "net", "tls", "sync"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 rustls = { version = "0.23.48", default-features = false, features = [
@@ -54,3 +55,8 @@ rustls = { version = "0.23.48", default-features = false, features = [
   "std",
   "tls12"
 ] }
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+required-features = ["mock"]

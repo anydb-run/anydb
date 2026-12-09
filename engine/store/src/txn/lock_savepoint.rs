@@ -570,7 +570,7 @@ impl SqlTxn {
       locked < self.depth
         && !client
           .cluster()
-          .holds_lock(&self.keyspace.pack_key(key.as_slice()), start_ts)
+          .holds_lock(&client.keyspace().pack_key(key.as_slice()), start_ts)
     })
   }
 

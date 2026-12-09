@@ -19,8 +19,8 @@ use anydb_catalog::{
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg, Result as CdcResult};
 use anydb_engine_spi::ChangeOp;
 use anydb_kv::{
-  CdcEvent, CdcOp, GcPd, GrpcCdcSource, KeyspaceCodec, KvBackend, KvClient, PdClient, ReadMode,
-  ScanReq, TiKvClient,
+  CdcEvent, CdcOp, GcPd, GrpcCdcSource, KeyspaceCodec, KvBackend, KvClient, KvIdentity, PdClient,
+  ReadMode, ScanReq,
 };
 #[cfg(feature = "mock")]
 use anydb_kv::{CdcSource, MockCluster};
@@ -81,14 +81,12 @@ fn into_change_batch(batch: CdcChangeBatch) -> ChangeBatch {
 /// Replication backend bound to one tenant and database.
 #[derive(Clone)]
 pub struct EmbedReplBackend {
-  #[cfg(feature = "mock")]
-  cluster: MockCluster,
+  backend: KvBackend,
   keyspace: KeyspaceCodec,
   catalog: Rc<Catalog<KvBackend>>,
   tenant_id: u64,
   db_id: u64,
   dir: Option<Rc<RefCell<TenantCatalog>>>,
-  real_client: Option<TiKvClient>,
   real_pd: Option<Rc<PdClient>>,
   cdc: Rc<RefCell<Option<EmbedCdc>>>,
   cdc_checkpoint: Rc<Cell<u64>>,
@@ -97,48 +95,22 @@ pub struct EmbedReplBackend {
 }
 
 impl EmbedReplBackend {
-  /// Builds one backend for a tenant and database.
-  #[cfg(feature = "mock")]
+  /// Builds one backend for a tenant and database over `backend`.
   #[must_use]
   pub fn new(
-    cluster: MockCluster,
+    backend: KvBackend,
     keyspace: KeyspaceCodec,
     catalog: Rc<Catalog<KvBackend>>,
     tenant_id: u64,
     db_id: u64,
   ) -> Self {
     Self {
-      cluster,
+      backend,
       keyspace,
       catalog,
       tenant_id,
       db_id,
       dir: None,
-      real_client: None,
-      real_pd: None,
-      cdc: Rc::new(RefCell::new(None)),
-      cdc_checkpoint: Rc::new(Cell::new(0)),
-      last_tso: Rc::new(Cell::new(0)),
-      idle_poll: None,
-    }
-  }
-
-  /// Builds one backend bound to a real cluster.
-  #[cfg(not(feature = "mock"))]
-  #[must_use]
-  pub fn new(
-    keyspace: KeyspaceCodec,
-    catalog: Rc<Catalog<KvBackend>>,
-    tenant_id: u64,
-    db_id: u64,
-  ) -> Self {
-    Self {
-      keyspace,
-      catalog,
-      tenant_id,
-      db_id,
-      dir: None,
-      real_client: None,
       real_pd: None,
       cdc: Rc::new(RefCell::new(None)),
       cdc_checkpoint: Rc::new(Cell::new(0)),
@@ -161,10 +133,9 @@ impl EmbedReplBackend {
     self
   }
 
-  /// Attaches live real-cluster TiKV & PD clients for real gRPC CDC, MVCC reads and PD GC safe points.
+  /// Attaches the PD client used for real-cluster GC safe points.
   #[must_use]
-  pub fn with_real(mut self, client: Option<TiKvClient>, pd: Option<Rc<PdClient>>) -> Self {
-    self.real_client = client;
+  pub fn with_pd(mut self, pd: Option<Rc<PdClient>>) -> Self {
     self.real_pd = pd;
     self
   }
@@ -194,27 +165,22 @@ impl EmbedReplBackend {
     // A tablesync worker may lag behind the publisher while it performs the
     // initial COPY; keep a wider ordered buffer than the CDC default.
     cfg.spill_cap = cfg.spill_cap.max(262_144);
-    if let Some(client) = &self.real_client {
-      let src =
-        GrpcCdcSource::new(client.grpc_channel(), client.cluster_id()).with_kv(client.clone());
-      Ok(EmbedCdc::Grpc(Box::new(CdcPipeline::new(
-        src,
-        self.keyspace.clone(),
-        cfg,
-      ))))
-    } else {
-      #[cfg(feature = "mock")]
-      {
-        Ok(EmbedCdc::Mock(Box::new(CdcPipeline::new(
-          self.cluster.clone(),
+    match &self.backend {
+      KvBackend::TiKv(client) => {
+        let src =
+          GrpcCdcSource::new(client.grpc_channel(), client.cluster_id()).with_kv(client.clone());
+        Ok(EmbedCdc::Grpc(Box::new(CdcPipeline::new(
+          src,
           self.keyspace.clone(),
           cfg,
         ))))
       }
-      #[cfg(not(feature = "mock"))]
-      {
-        Err(Error::Backend(String::from("no TiKV client for CDC")))
-      }
+      #[cfg(feature = "mock")]
+      KvBackend::Mock(client) => Ok(EmbedCdc::Mock(Box::new(CdcPipeline::new(
+        client.cluster().clone(),
+        self.keyspace.clone(),
+        cfg,
+      )))),
     }
   }
 }
@@ -256,37 +222,27 @@ impl ReplBackend for EmbedReplBackend {
   }
 
   fn cluster_id(&self) -> u64 {
-    match &self.real_pd {
-      Some(pd) => pd.cluster_id(),
-      #[cfg(feature = "mock")]
-      None => self.cluster.cluster_id(),
-      #[cfg(not(feature = "mock"))]
-      None => 0,
-    }
+    self.backend.cluster_id()
   }
 
   async fn current_tso(&self) -> Result<u64> {
-    if let Some(client) = &self.real_client {
-      let tso = client.tso().await.map_err(backend)?;
-      self.last_tso.set(tso);
-      return Ok(tso);
-    }
-    #[cfg(feature = "mock")]
-    {
-      Ok(self.cluster.tso_one())
-    }
-    #[cfg(not(feature = "mock"))]
-    {
-      Err(Error::Backend(String::from("no TiKV client for TSO")))
+    match &self.backend {
+      KvBackend::TiKv(client) => {
+        let tso = client.tso().await.map_err(backend)?;
+        self.last_tso.set(tso);
+        Ok(tso)
+      }
+      #[cfg(feature = "mock")]
+      KvBackend::Mock(client) => Ok(client.cluster().tso_one()),
     }
   }
 
   async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
     #[cfg(feature = "mock")]
-    if self.real_client.is_none() {
+    if let KvBackend::Mock(client) = &self.backend {
       // Read the mock store directly so lease checks do not allocate a TSO and bump `resolved_ts`.
       let physical = self.keyspace.pack_key(key);
-      return Ok(self.cluster.read_at(physical, u64::MAX).await);
+      return Ok(client.cluster().read_at(physical, u64::MAX).await);
     }
     self
       .catalog
@@ -304,21 +260,9 @@ impl ReplBackend for EmbedReplBackend {
   }
 
   async fn compare_and_put(&self, key: &[u8], expected: Option<&[u8]>, new: &[u8]) -> Result<bool> {
-    let mut txn = match &self.real_client {
-      Some(client) => SqlTxn::begin_tikv(client.clone(), SqlTxnCfg::new().optimistic())
-        .await
-        .map_err(backend)?,
-      #[cfg(feature = "mock")]
-      None => SqlTxn::begin_mock(
-        self.cluster.clone(),
-        self.keyspace.clone(),
-        SqlTxnCfg::new().optimistic(),
-      )
+    let mut txn = SqlTxn::begin(self.backend.clone(), SqlTxnCfg::new().optimistic())
       .await
-      .map_err(backend)?,
-      #[cfg(not(feature = "mock"))]
-      None => return Err(Error::Backend(String::from("no TiKV client"))),
-    };
+      .map_err(backend)?;
     let current = txn.get(key).await.map_err(backend)?;
     if current.as_deref() != expected {
       txn.rollback().await.map_err(backend)?;
@@ -420,21 +364,9 @@ impl ReplBackend for EmbedReplBackend {
     guard_li: &[(Vec<u8>, Option<Vec<u8>>)],
     write_li: &[ReplWrite],
   ) -> Result<bool> {
-    let mut txn = match &self.real_client {
-      Some(client) => SqlTxn::begin_tikv(client.clone(), SqlTxnCfg::new().optimistic())
-        .await
-        .map_err(backend)?,
-      #[cfg(feature = "mock")]
-      None => SqlTxn::begin_mock(
-        self.cluster.clone(),
-        self.keyspace.clone(),
-        SqlTxnCfg::new().optimistic(),
-      )
+    let mut txn = SqlTxn::begin(self.backend.clone(), SqlTxnCfg::new().optimistic())
       .await
-      .map_err(backend)?,
-      #[cfg(not(feature = "mock"))]
-      None => return Err(Error::Backend(String::from("no TiKV client"))),
-    };
+      .map_err(backend)?;
     for (key, expected) in guard_li {
       let current = txn.get(key).await.map_err(backend)?;
       if current.as_ref() != expected.as_ref() {
@@ -496,39 +428,37 @@ impl ReplBackend for EmbedReplBackend {
     ttl: i64,
   ) -> Result<()> {
     let keyspace_id = self.keyspace.id().get();
-    if let Some(pd) = &self.real_pd {
-      pd.set_gc_barrier(keyspace_id, service_id, safe_point, ttl)
-        .await
-        .map_err(backend)?;
-    } else {
-      #[cfg(feature = "mock")]
-      self
-        .cluster
+    match (&self.real_pd, &self.backend) {
+      (Some(pd), _) => pd
         .set_gc_barrier(keyspace_id, service_id, safe_point, ttl)
         .await
-        .map_err(backend)?;
-      #[cfg(not(feature = "mock"))]
-      return Err(Error::Backend(String::from("no PD client for GC barrier")));
-    }
+        .map_err(backend)?,
+      #[cfg(feature = "mock")]
+      (None, KvBackend::Mock(client)) => client
+        .cluster()
+        .set_gc_barrier(keyspace_id, service_id, safe_point, ttl)
+        .await
+        .map_err(backend)?,
+      (None, _) => return Err(Error::Backend(String::from("no PD client for GC barrier"))),
+    };
     Ok(())
   }
 
   async fn delete_service_safe_point(&self, service_id: &str) -> Result<()> {
     let keyspace_id = self.keyspace.id().get();
-    if let Some(pd) = &self.real_pd {
-      pd.delete_gc_barrier(keyspace_id, service_id)
-        .await
-        .map_err(backend)?;
-    } else {
-      #[cfg(feature = "mock")]
-      self
-        .cluster
+    match (&self.real_pd, &self.backend) {
+      (Some(pd), _) => pd
         .delete_gc_barrier(keyspace_id, service_id)
         .await
-        .map_err(backend)?;
-      #[cfg(not(feature = "mock"))]
-      return Err(Error::Backend(String::from("no PD client for GC barrier")));
-    }
+        .map_err(backend)?,
+      #[cfg(feature = "mock")]
+      (None, KvBackend::Mock(client)) => client
+        .cluster()
+        .delete_gc_barrier(keyspace_id, service_id)
+        .await
+        .map_err(backend)?,
+      (None, _) => return Err(Error::Backend(String::from("no PD client for GC barrier"))),
+    };
     Ok(())
   }
 

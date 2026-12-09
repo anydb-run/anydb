@@ -20,11 +20,7 @@ use std::{mem::take, rc::Rc, time::Instant};
 
 use anydb_base::{TableId, TimeoutBudget, TimeoutKind};
 use anydb_catalog::{CatalogFence, SchemaFence, SchemaFenceSpi, SchemaValidator};
-use anydb_kv::{
-  KeyspaceCodec, KvBackend, KvError, KvIdentity, ReadMode, TiKvClient, TiKvTxn, TxnCfg, TxnMode,
-};
-#[cfg(feature = "mock")]
-use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_kv::{KvBackend, KvError, ReadMode, TiKvTxn, TxnCfg, TxnMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
@@ -41,8 +37,6 @@ use crate::error::{Error, Result};
 pub struct SqlTxn {
   txn: TiKvTxn<KvBackend>,
   backend: KvBackend,
-  #[cfg(feature = "mock")]
-  keyspace: KeyspaceCodec,
   kv_cfg: TxnCfg,
   snapshot_ts: Option<u64>,
   isolation: IsolationLevel,
@@ -71,18 +65,15 @@ pub struct SqlTxn {
 }
 
 impl SqlTxn {
-  /// Starts a transaction against the deterministic mock cluster.
-  #[cfg(feature = "mock")]
-  pub async fn begin_mock(
-    cluster: MockCluster,
-    keyspace: KeyspaceCodec,
-    mut cfg: SqlTxnCfg,
-  ) -> Result<Self> {
+  /// Starts a transaction over one KV backend.
+  ///
+  /// The backend already carries its keyspace, so the mock simulator and a
+  /// real TiKV cluster share this single entry point.
+  pub async fn begin(backend: KvBackend, mut cfg: SqlTxnCfg) -> Result<Self> {
     if cfg.isolation == IsolationLevel::ReadCommitted && cfg.enable_rc_check_ts {
       cfg.kv.read_mode = ReadMode::RcCheckTs;
     }
     cfg.kv.wait_on_active_lock = true;
-    let backend = KvBackend::Mock(MockTiKvClient::new(cluster, keyspace.clone()));
     let txn = TiKvTxn::begin_at(
       backend.clone(),
       cfg.kv,
@@ -90,36 +81,11 @@ impl SqlTxn {
       cfg.snapshot_ts.unwrap_or(0),
     )
     .await?;
-    Ok(Self::new(txn, backend, keyspace, cfg))
-  }
-
-  /// Starts a transaction against a real TiKV cluster.
-  pub async fn begin_tikv(client: TiKvClient, mut cfg: SqlTxnCfg) -> Result<Self> {
-    if cfg.isolation == IsolationLevel::ReadCommitted && cfg.enable_rc_check_ts {
-      cfg.kv.read_mode = ReadMode::RcCheckTs;
-    }
-    cfg.kv.wait_on_active_lock = true;
-    let backend = KvBackend::TiKv(client);
-    let keyspace = backend.keyspace().clone();
-    let txn = TiKvTxn::begin_at(
-      backend.clone(),
-      cfg.kv,
-      cfg.budget,
-      cfg.snapshot_ts.unwrap_or(0),
-    )
-    .await?;
-    Ok(Self::new(txn, backend, keyspace, cfg))
+    Ok(Self::new(txn, backend, cfg))
   }
 
   /// Wraps a started transaction.
-  fn new(
-    txn: TiKvTxn<KvBackend>,
-    backend: KvBackend,
-    keyspace: KeyspaceCodec,
-    cfg: SqlTxnCfg,
-  ) -> Self {
-    #[cfg(not(feature = "mock"))]
-    let _ = keyspace;
+  fn new(txn: TiKvTxn<KvBackend>, backend: KvBackend, cfg: SqlTxnCfg) -> Self {
     let request_source = cfg.request_source.clone();
     let txn = match request_source.clone() {
       Some(source) => txn.with_request_source(source),
@@ -128,8 +94,6 @@ impl SqlTxn {
     Self {
       txn,
       backend,
-      #[cfg(feature = "mock")]
-      keyspace,
       kv_cfg: cfg.kv,
       snapshot_ts: cfg.snapshot_ts,
       isolation: cfg.isolation,

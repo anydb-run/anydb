@@ -107,6 +107,7 @@ pub trait ConnLeaseStore {
 }
 
 /// TiKV-backed tenant loader and quota store.
+#[derive(Clone)]
 pub struct TiKvTenantStore<B: KvClient + Clone + 'static> {
   backend: B,
 }

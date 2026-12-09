@@ -43,20 +43,15 @@ impl EngineCtx {
   pub fn new_mock(cfg: &AnyDbConfig) -> Result<Self> {
     let cluster = MockCluster::new();
     let keyspace = resolve_mock_keyspace(&cluster, cfg)?;
-    let catalog = Rc::new(Catalog::new(mock_backend(&cluster, &keyspace))?);
+    let backend = mock_backend(&cluster, &keyspace);
+    let catalog = Rc::new(Catalog::new(backend.clone())?);
     let auto_id = Rc::new(AutoIdCache::new(
-      BoundedAutoIdCache::new(
-        TiKvAutoIdStore::new(mock_backend(&cluster, &keyspace)),
-        cfg.autoid,
-      )
-      .map_err(Error::AutoId)?,
+      BoundedAutoIdCache::new(TiKvAutoIdStore::new(backend.clone()), cfg.autoid)
+        .map_err(Error::AutoId)?,
     ));
     let sys_id = Rc::new(
-      SysIdAllocator::new(
-        TiKvAutoIdStore::new(mock_backend(&cluster, &keyspace)),
-        cfg.autoid,
-      )
-      .map_err(Error::AutoId)?,
+      SysIdAllocator::new(TiKvAutoIdStore::new(backend.clone()), cfg.autoid)
+        .map_err(Error::AutoId)?,
     );
     let exec = ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem);
     let tso = EmbedTso::Mock(TsoBatcher::new(cluster.clone()));
@@ -79,8 +74,7 @@ impl EngineCtx {
       exec,
       dir: Rc::new(RefCell::new(TenantCatalog::default())),
       acl: RefCell::new(PgAclState::default()),
-      cluster,
-      real_client: None,
+      backend,
       real_transport: None,
       copr_client: None,
       real_pd: None,
@@ -181,24 +175,17 @@ impl EngineCtx {
     // metadata and user data, so it occupies the system slot.
     transport.register_keyspace(KeyspaceSlot::Sys, keyspace.clone());
     let client = transport.client_for(keyspace.clone());
-    let catalog = Rc::new(Catalog::new(KvBackend::TiKv(client.clone()))?);
+    let backend = KvBackend::TiKv(client);
+    let catalog = Rc::new(Catalog::new(backend.clone())?);
     let auto_id = Rc::new(AutoIdCache::new(
-      BoundedAutoIdCache::new(
-        TiKvAutoIdStore::new(KvBackend::TiKv(client.clone())),
-        cfg.autoid,
-      )
-      .map_err(Error::AutoId)?,
+      BoundedAutoIdCache::new(TiKvAutoIdStore::new(backend.clone()), cfg.autoid)
+        .map_err(Error::AutoId)?,
     ));
     let sys_id = Rc::new(
-      SysIdAllocator::new(
-        TiKvAutoIdStore::new(KvBackend::TiKv(client.clone())),
-        cfg.autoid,
-      )
-      .map_err(Error::AutoId)?,
+      SysIdAllocator::new(TiKvAutoIdStore::new(backend.clone()), cfg.autoid)
+        .map_err(Error::AutoId)?,
     );
-    let copr_client = Rc::new(CoprClient::new(KvBackend::TiKv(client.clone())));
-    #[cfg(feature = "mock")]
-    let cluster = MockCluster::new();
+    let copr_client = Rc::new(CoprClient::new(backend.clone()));
     let tso = EmbedTso::Real(transport.clone());
     let (plugin_reg, plugin_host) = init_plugin_set();
     let node_id = cfg.node_id.unwrap_or_else(unique_node_id);
@@ -224,9 +211,7 @@ impl EngineCtx {
       exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
       dir: Rc::new(RefCell::new(TenantCatalog::default())),
       acl: RefCell::new(PgAclState::default()),
-      #[cfg(feature = "mock")]
-      cluster,
-      real_client: Some(client),
+      backend,
       real_transport: Some(transport),
       copr_client: Some(copr_client),
       real_pd: Some(Rc::clone(&pd)),
@@ -297,11 +282,20 @@ impl EngineCtx {
 
   #[cfg(feature = "mock")]
   fn clone_mock_with_wake(&self, cfg: &AnyDbConfig, lock_wake: Rc<LocalLockWake>) -> Result<Self> {
+    let cluster = match self.mock_cluster() {
+      Some(cluster) => cluster.clone(),
+      None => {
+        return Err(Error::Config(String::from(
+          "clone_mock requires a mock-backed engine",
+        )));
+      }
+    };
     let (plugin_reg, plugin_host) = init_plugin_set();
     // Each cloned context models an independent compute node sharing the
     // same storage cluster, so it must carry its own node identity.
     let node_id = unique_node_id();
-    let catalog = Rc::new(Catalog::new(mock_backend(&self.cluster, &self.keyspace))?);
+    let backend = mock_backend(&cluster, &self.keyspace);
+    let catalog = Rc::new(Catalog::new(backend.clone())?);
     let (schema_validator, lease_owner) = node_proof(node_id);
     let advisory = Rc::new(AdvisoryLockManager::from_shared_opt(
       Rc::clone(&catalog),
@@ -316,24 +310,17 @@ impl EngineCtx {
       core_id: Cell::new(0),
       catalog,
       auto_id: Rc::new(AutoIdCache::new(
-        BoundedAutoIdCache::new(
-          TiKvAutoIdStore::new(mock_backend(&self.cluster, &self.keyspace)),
-          cfg.autoid,
-        )
-        .map_err(Error::AutoId)?,
+        BoundedAutoIdCache::new(TiKvAutoIdStore::new(backend.clone()), cfg.autoid)
+          .map_err(Error::AutoId)?,
       )),
       sys_id: Rc::new(
-        SysIdAllocator::new(
-          TiKvAutoIdStore::new(mock_backend(&self.cluster, &self.keyspace)),
-          cfg.autoid,
-        )
-        .map_err(Error::AutoId)?,
+        SysIdAllocator::new(TiKvAutoIdStore::new(backend.clone()), cfg.autoid)
+          .map_err(Error::AutoId)?,
       ),
       exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
       dir: Rc::new(RefCell::new(TenantCatalog::default())),
       acl: RefCell::new(PgAclState::default()),
-      cluster: self.cluster.clone(),
-      real_client: self.real_client.clone(),
+      backend,
       real_transport: self.real_transport.clone(),
       copr_client: self.copr_client.clone(),
       real_pd: self.real_pd.clone(),
@@ -389,21 +376,27 @@ impl EngineCtx {
     Ok(())
   }
 
-  /// Current active KV backend (`TiKV` when connected to a real cluster, else mock).
-  ///
-  /// # Errors
-  ///
-  /// Returns a configuration failure when no backend is reachable, which only
-  /// happens in a production build that never received a real client.
-  pub fn try_kv_backend(&self) -> Result<KvBackend> {
-    match &self.real_client {
-      Some(client) => Ok(KvBackend::TiKv(client.clone())),
+  /// Current active KV backend.
+  #[inline]
+  pub fn kv_backend(&self) -> KvBackend {
+    self.backend.clone()
+  }
+
+  /// Mock simulator behind this backend, when it is mock-backed.
+  #[cfg(feature = "mock")]
+  pub fn mock_cluster(&self) -> Option<&MockCluster> {
+    match &self.backend {
+      KvBackend::Mock(client) => Some(client.cluster()),
+      KvBackend::TiKv(_) => None,
+    }
+  }
+
+  /// Real TiKV client behind this backend, when it is cluster-backed.
+  pub fn tikv_client(&self) -> Option<&TiKvClient> {
+    match &self.backend {
+      KvBackend::TiKv(client) => Some(client),
       #[cfg(feature = "mock")]
-      None => Ok(mock_backend(&self.cluster, &self.keyspace)),
-      #[cfg(not(feature = "mock"))]
-      None => Err(Error::Config(String::from(
-        "no TiKV client is attached to this engine",
-      ))),
+      KvBackend::Mock(_) => None,
     }
   }
 
@@ -419,17 +412,7 @@ impl EngineCtx {
   /// Returns the transaction-begin failure.
   pub async fn begin_aux_txn(&self, budget: TimeoutBudget) -> Result<SqlTxn> {
     let cfg = SqlTxnCfg::new().with_budget(budget);
-    let mut txn = match &self.real_client {
-      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg).await?,
-      #[cfg(feature = "mock")]
-      None => SqlTxn::begin_mock(self.cluster.clone(), self.keyspace.clone(), cfg).await?,
-      #[cfg(not(feature = "mock"))]
-      None => {
-        return Err(Error::Config(String::from(
-          "no TiKV client is attached to this engine",
-        )));
-      }
-    };
+    let mut txn = SqlTxn::begin(self.backend.clone(), cfg).await?;
     self.attach_schema_validator(&mut txn);
     Ok(txn)
   }

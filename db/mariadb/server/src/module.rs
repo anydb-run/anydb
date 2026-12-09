@@ -44,9 +44,9 @@ pub const fn psm() -> MariaDbPsm {
 }
 
 /// Per-core services shared by every MariaDB session.
-pub struct MariaDbCore {
+pub struct MariaDbCore<L, S> {
   /// Tenant control plane for the owning worker core.
-  pub tenant: TenantPlane,
+  pub tenant: TenantPlane<L, S>,
   /// Billing rollup configuration.
   pub usage: UsageRollupCfg,
 }

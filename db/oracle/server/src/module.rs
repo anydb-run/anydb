@@ -50,9 +50,9 @@ pub const fn plsql() -> OraclePlsql {
 }
 
 /// Per-core services shared by every Oracle session.
-pub struct OracleCore {
+pub struct OracleCore<L, S> {
   /// Tenant control plane for the owning worker core.
-  pub tenant: TenantPlane,
+  pub tenant: TenantPlane<L, S>,
   /// Billing rollup configuration.
   pub usage: UsageRollupCfg,
 }

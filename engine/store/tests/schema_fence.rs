@@ -10,7 +10,7 @@ use anydb_catalog::{
   ColumnMeta, Error as CatalogError, FIRST_USER_OID, NodeLease, ReplicaIdentity, SchemaFence,
   SchemaValidator, TableMeta, obj_key,
 };
-use anydb_kv::{KeyspaceCodec, MockCluster};
+use anydb_kv::{KeyspaceCodec, KvBackend, MockCluster, MockTiKvClient};
 use anydb_store::{Error, SqlTxn, SqlTxnCfg, TxnDdlPolicy};
 use hio::MockRuntime;
 
@@ -60,9 +60,8 @@ fn fence(table_id: TableId, version: u64) -> SchemaFence {
 }
 
 async fn begin(cluster: &MockCluster, codec: &KeyspaceCodec) -> Result<SqlTxn, Error> {
-  SqlTxn::begin_mock(
-    cluster.clone(),
-    codec.clone(),
+  SqlTxn::begin(
+    KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
     SqlTxnCfg::new().with_budget(TimeoutBudget::empty()),
   )
   .await

@@ -69,7 +69,10 @@ impl TestEngine {
     };
     let mut engine = EngineCtx::new_mock(&cfg)?;
     if copr {
-      let client = MockTiKvClient::new(engine.cluster.clone(), engine.keyspace.clone());
+      let client = MockTiKvClient::new(
+        engine.mock_cluster().expect("mock engine").clone(),
+        engine.keyspace.clone(),
+      );
       engine.copr_client = Some(Rc::new(CoprClient::new(KvBackend::Mock(client))));
     }
     let engine = Rc::new(engine);
@@ -144,7 +147,11 @@ fn seed_metrics(engine: &TestEngine, meta: &TableMeta) -> Result<(), Box<dyn err
       ],
     ));
   }
-  engine.engine.cluster.seed_table(meta.phys_table_id, row_li);
+  engine
+    .engine
+    .mock_cluster()
+    .expect("mock engine")
+    .seed_table(meta.phys_table_id, row_li);
   Ok(())
 }
 
@@ -507,7 +514,10 @@ fn dag_scan_reapplies_row_security_predicate() -> TestResult {
         vec![CoprValue::Int(id), CoprValue::Text(owner.into())],
       ));
     }
-    te.engine.cluster.seed_table(meta.phys_table_id, row_li);
+    te.engine
+      .mock_cluster()
+      .expect("mock engine")
+      .seed_table(meta.phys_table_id, row_li);
     let mut bob = te.role_session("bob").await?;
     assert_eq!(
       run_row_li(&mut bob, "SELECT id FROM rls_gate ORDER BY id").await?,

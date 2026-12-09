@@ -55,9 +55,7 @@ fn idle_cfg() -> CoreCfg {
 }
 
 fn auth_default_nopass() -> ValkeyAuth {
-  let auth = ValkeyAuth::local(8)
-    .expect("auth plane")
-    .with_default_tenant(TENANT);
+  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
   let mut snapshot = snapshot(&[]);
   if let Some(role) = snapshot
     .role_li

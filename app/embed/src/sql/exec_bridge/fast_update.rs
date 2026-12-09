@@ -15,8 +15,6 @@ use super::{
   prelude::*,
   *,
 };
-#[cfg(not(feature = "mock"))]
-use crate::error::Error as EmbedError;
 use crate::{
   engine::{PRIV_SELECT, PRIV_UPDATE},
   sql::{
@@ -459,19 +457,9 @@ async fn begin_fast_txn(ctx: &BridgeCtx<'_>) -> PgResult<SqlTxn> {
     .with_lock_wait_ms(ctx.lock_timeout_ms)
     .with_rc_check_ts(ctx.engine.enable_rc_check_ts)
     .pessimistic();
-  let mut txn = match &ctx.engine.real_client {
-    Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
-      .await
-      .map_err(store_error_diag),
-    #[cfg(feature = "mock")]
-    None => SqlTxn::begin_mock(ctx.engine.cluster.clone(), ctx.engine.keyspace.clone(), cfg)
-      .await
-      .map_err(store_error_diag),
-    #[cfg(not(feature = "mock"))]
-    None => Err(super::diag::store_diag(EmbedError::Config(String::from(
-      "no TiKV client is attached to this engine",
-    )))),
-  }?;
+  let mut txn = SqlTxn::begin(ctx.engine.backend.clone(), cfg)
+    .await
+    .map_err(store_error_diag)?;
   ctx.engine.attach_schema_validator(&mut txn);
   Ok(txn)
 }

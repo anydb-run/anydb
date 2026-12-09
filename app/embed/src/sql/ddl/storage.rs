@@ -200,7 +200,7 @@ async fn enqueue_extra_gc(
   range_li: Vec<KeyPair>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let backend = engine.try_kv_backend().map_err(store_diag)?;
+  let backend = engine.kv_backend();
   let task_id = engine.tso.tso().await.map_err(store_diag)?;
   let start_ts = engine.tso.tso().await.map_err(store_diag)?;
   let mut task = GcTask::new(
@@ -543,7 +543,7 @@ pub(super) async fn rebind_ext_after_truncate(
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   for hnsw in hnsw_li {
-    let backend = engine.try_kv_backend().map_err(store_diag)?;
+    let backend = engine.kv_backend();
     let kv_spec = KvHnsw {
       phys_table_id: meta.phys_table_id,
       index_id: IndexId::new(hnsw.index_id),

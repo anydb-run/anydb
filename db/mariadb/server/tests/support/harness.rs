@@ -7,10 +7,12 @@ use std::{
 };
 
 use anydb_base::{AuthCredential, RoleScope};
-use anydb_mariadb_server::{MariaDbAuth, MariaDbServer};
+use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
+use anydb_mariadb_server::{MariaDbAuth, MariaDbServer, MariaDbTenantStore};
 use anydb_net::{
   CoreCfg, CoreServer, CoreStat, ListenerCfg, NetListener, Shutdown, TlsAcceptorSlot, TlsSource,
 };
+use anydb_tenant::TiKvTenantStore;
 use hio::{net::current_net_core, spawn_local, time::sleep};
 use rcgen::generate_simple_self_signed;
 
@@ -53,16 +55,30 @@ pub fn idle_cfg() -> CoreCfg {
   }
 }
 
+/// Builds one mock-backed tenant control-plane store.
+#[must_use]
+pub fn tenant_store() -> MariaDbTenantStore {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").expect("keyspace");
+  TiKvTenantStore::new(KvBackend::Mock(MockTiKvClient::new(cluster, codec)))
+}
+
+/// Builds a bare auth plane over a fresh mock tenant store.
+#[must_use]
+pub fn auth_plane() -> MariaDbAuth {
+  MariaDbAuth::with_tikv_store(8, tenant_store()).expect("auth plane")
+}
+
 /// Builds an auth plane serving one account snapshot.
 pub fn auth(identity: &Identity) -> MariaDbAuth {
-  let auth = MariaDbAuth::local(8).expect("auth plane");
+  let auth = auth_plane();
   auth.install_snapshot(snapshot(identity));
   auth
 }
 
 /// Builds an auth plane serving one tenant-administrative account snapshot.
 pub fn auth_admin(identity: &Identity) -> MariaDbAuth {
-  let auth = MariaDbAuth::local(8).expect("auth plane");
+  let auth = auth_plane();
   auth.install_snapshot(snapshot_for(
     identity,
     TENANT_ID,
@@ -76,14 +92,14 @@ pub fn auth_admin(identity: &Identity) -> MariaDbAuth {
 
 /// Builds an auth plane serving several roles of one tenant.
 pub fn auth_with_roles(identity: &Identity, role_li: &[(&str, u64, RoleScope)]) -> MariaDbAuth {
-  let auth = MariaDbAuth::local(8).expect("auth plane");
+  let auth = auth_plane();
   auth.install_snapshot(snapshot_with_roles(identity, role_li));
   auth
 }
 
 /// Builds an auth plane serving one host-restricted account snapshot.
 pub fn auth_with_acl(identity: &Identity, pattern_li: &[&str]) -> MariaDbAuth {
-  let auth = MariaDbAuth::local(8).expect("auth plane");
+  let auth = auth_plane();
   auth.install_snapshot(snapshot_with_acl(identity, pattern_li));
   auth
 }
@@ -95,7 +111,7 @@ pub fn auth_with_credentials(
   pattern: &str,
   acl_credential: AuthCredential,
 ) -> MariaDbAuth {
-  let auth = MariaDbAuth::local(8).expect("auth plane");
+  let auth = auth_plane();
   auth.install_snapshot(snapshot_with_credentials(
     identity,
     role_credential,
@@ -107,14 +123,14 @@ pub fn auth_with_credentials(
 
 /// Builds an auth plane whose tenant caps the statement deadline.
 pub fn auth_with_statement(identity: &Identity, statement_ms: u64) -> MariaDbAuth {
-  let auth = MariaDbAuth::local(8).expect("auth plane");
+  let auth = auth_plane();
   auth.install_snapshot(snapshot_with_statement(identity, &[], statement_ms));
   auth
 }
 
 /// Builds an auth plane whose tenant caps the connection count.
 pub fn auth_with_limit(identity: &Identity, max_conn: u32) -> MariaDbAuth {
-  let auth = MariaDbAuth::local(8).expect("auth plane");
+  let auth = auth_plane();
   auth.install_snapshot(snapshot_with_limit(identity, max_conn));
   auth
 }

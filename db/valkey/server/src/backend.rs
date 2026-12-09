@@ -9,8 +9,10 @@ use anydb_base::{
 use anydb_grpc::{GrpcCompression, GrpcCompressionCfg};
 pub use anydb_kv::TiKvClient;
 #[cfg(feature = "mock")]
-use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
+use anydb_kv::{KeyspaceCodec, KvBackend, MockCluster, MockTiKvClient};
 use anydb_kv::{PdClient, connect_transport, resolve_keyspace};
+#[cfg(feature = "mock")]
+use anydb_tenant::TiKvTenantStore;
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_store::{Result as StoreResult, ValkeyKeyspace, ValkeyStore};
 use hio::{
@@ -161,6 +163,15 @@ impl SharedMockValkey {
   #[must_use]
   pub fn cluster(&self) -> &MockCluster {
     &self.cluster
+  }
+
+  /// Builds the tenant control-plane store over this shared mock cluster.
+  #[must_use]
+  pub fn tenant_store(&self, prefix: &str) -> TiKvTenantStore<KvBackend> {
+    TiKvTenantStore::new(KvBackend::Mock(MockTiKvClient::new(
+      self.cluster.clone(),
+      KeyspaceCodec::new(self.keyspace_id, prefix),
+    )))
   }
 }
 

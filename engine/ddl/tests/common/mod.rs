@@ -13,7 +13,7 @@ use anydb_catalog::{
 };
 use anydb_ddl::Error as DdlError;
 use anydb_index::Error as IndexError;
-use anydb_kv::{KvError, MockCluster, MockTiKvClient};
+use anydb_kv::{KvBackend, KvError, MockCluster, MockTiKvClient};
 use anydb_store::{Error as StoreError, SqlTxn, SqlTxnCfg};
 use hio_sync::{AbortSource, AbortToken};
 
@@ -138,7 +138,13 @@ pub fn row_n(handle: i64, name: &'static str) -> Vec<(ColId, OwnedDatum)> {
 /// Starts one mock transaction.
 pub async fn begin(cluster: &MockCluster) -> Result<SqlTxn, TestError> {
   let codec = cluster.codec("anydb")?;
-  Ok(SqlTxn::begin_mock(cluster.clone(), codec, SqlTxnCfg::new()).await?)
+  Ok(
+    SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+      SqlTxnCfg::new(),
+    )
+    .await?,
+  )
 }
 
 /// Builds one mock storage client.

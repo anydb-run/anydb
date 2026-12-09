@@ -131,7 +131,7 @@ fn matview_full_concurrent_schema_and_with_no_data() -> TestResult {
       .phys_table_id;
     assert_ne!(new_phys_1, old_phys_0);
     let pending = GcQueue::new()
-      .pending_li(&engine.try_kv_backend()?, TimeoutBudget::empty())
+      .pending_li(&engine.kv_backend(), TimeoutBudget::empty())
       .await?;
     assert!(
       pending
@@ -337,7 +337,7 @@ fn truncate_uses_ddl_executor_swaps_phys_id_and_rebinds_gin() -> TestResult {
     assert!(ver_after > ver_before, "TRUNCATE must bump SYS_SCHEMA_VER");
 
     let pending = GcQueue::new()
-      .pending_li(&engine.try_kv_backend()?, TimeoutBudget::empty())
+      .pending_li(&engine.kv_backend(), TimeoutBudget::empty())
       .await?;
     assert!(
       pending
@@ -421,7 +421,7 @@ fn drop_table_uses_ddl_executor_and_cleans_dependents() -> TestResult {
     assert!(ver_after > ver_before, "DROP TABLE must bump SYS_SCHEMA_VER");
 
     let pending = GcQueue::new()
-      .pending_li(&engine.try_kv_backend()?, TimeoutBudget::empty())
+      .pending_li(&engine.kv_backend(), TimeoutBudget::empty())
       .await?;
     assert!(
       pending

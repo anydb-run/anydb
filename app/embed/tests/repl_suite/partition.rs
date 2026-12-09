@@ -76,9 +76,7 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
 
     let mut sink = EmbedInboundSink::new(
       InboundSinkStorage {
-        cluster: engine.cluster.clone(),
-        real_client: None,
-        keyspace: engine.keyspace.clone(),
+        backend: engine.backend.clone(),
       },
       Rc::clone(&engine.dir),
       tenant.tenant_id,

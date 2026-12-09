@@ -179,10 +179,21 @@ fn nine_round_gc_barrier_lease_takeover_fences_the_previous_owner() -> TestResul
       // The final lease holder installs its namespaced PD GC barrier.
       let coordinator = GcCoordinator::new(&set.node(0).keyspace, 0);
       let bound = coordinator
-        .advance(&set.node(0).cluster, 1_000, 600, budget, None)
+        .advance(
+          set.node(0).mock_cluster().expect("mock engine"),
+          1_000,
+          600,
+          budget,
+          None,
+        )
         .await?;
       assert_eq!(bound.txn_safe_point, 1_000);
-      let state = set.node(0).cluster.get_gc_state(keyspace).await?;
+      let state = set
+        .node(0)
+        .mock_cluster()
+        .expect("mock engine")
+        .get_gc_state(keyspace)
+        .await?;
       assert!(
         state.barrier_li.iter().any(
           |barrier| barrier.barrier_id == coordinator.service_id() && barrier.barrier_ts == 1_000

@@ -20,8 +20,8 @@ hio = { workspace = true, features = [
   "idle-poll",
   "mock"
 ] }
-anydb.workspace = true
-anydb_srv.workspace = true
+anydb = { workspace = true, features = ["mock"] }
+anydb_srv = { workspace = true, features = ["mock"] }
 anydb_base.workspace = true
 anydb_pg_err.workspace = true
 anydb_pg_net.workspace = true

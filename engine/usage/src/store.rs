@@ -6,16 +6,21 @@
 //! keyspace. A [`FlushToken`] makes that retry strictly idempotent: replaying a
 //! token whose sequence already committed is a no-op.
 
-use core::{cell::RefCell, future::Future};
+#[cfg(feature = "test-support")]
+use core::cell::RefCell;
+use core::future::Future;
 
 use anydb_base::{KeyRange, TimeoutBudget};
+#[cfg(feature = "test-support")]
 use anydb_tuple::KeyBuf;
 use hio_sync::AbortToken;
+#[cfg(feature = "test-support")]
 use ihash::{HashMap, HashMapExt};
 
+#[cfg(feature = "test-support")]
+use crate::cancel::ensure_live;
 use crate::{
   bucket::{UsageRow, UsageTarget},
-  cancel::ensure_live,
   codec::{USAGE_VALUE_LEN, decode_total_value, decode_value, encode_total_value, encode_value},
   error::Result,
 };
@@ -69,8 +74,10 @@ pub trait UsageStore {
 }
 
 /// Merged rows of one in-core store keyed by target and logical key.
+#[cfg(feature = "test-support")]
 type StoreMap = HashMap<(UsageTarget, KeyBuf), [u8; USAGE_VALUE_LEN]>;
 /// Committed idempotency sequence keyed by target and writer identity.
+#[cfg(feature = "test-support")]
 type SeqMap = HashMap<(UsageTarget, u64, u64), u64>;
 
 /// In-core usage row buffer used by tests and single-core tools.
@@ -78,12 +85,14 @@ type SeqMap = HashMap<(UsageTarget, u64, u64), u64>;
 /// Values are merged per `(target, key)` exactly like a TiKV read-modify-write,
 /// so a repeated flush accumulates instead of overwriting. A batch is verified
 /// into a staging map first, so a corrupt row never leaves a partial write.
+#[cfg(feature = "test-support")]
 #[derive(Debug, Default)]
 pub struct MemoryUsageStore {
   entry_map: RefCell<StoreMap>,
   seq_map: RefCell<SeqMap>,
 }
 
+#[cfg(feature = "test-support")]
 impl MemoryUsageStore {
   /// Creates an empty store.
   #[inline]
@@ -126,6 +135,7 @@ impl MemoryUsageStore {
   }
 }
 
+#[cfg(feature = "test-support")]
 impl UsageStore for MemoryUsageStore {
   async fn merge_target(
     &self,

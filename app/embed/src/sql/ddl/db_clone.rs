@@ -14,8 +14,6 @@ use super::{
   prelude::*,
   routine::persist_routine_obj,
 };
-#[cfg(not(feature = "mock"))]
-use crate::error::Error as EmbedError;
 use crate::{
   engine::{DefaultAclKey, DefaultAclPayload, TableAclPayload, auto_id_key_for_column},
   sql::exec_bridge::row_handle_for_insert,
@@ -296,7 +294,7 @@ async fn read_autoid_watermark(
   key: AutoIdKey,
   budget: TimeoutBudget,
 ) -> PgResult<Option<i64>> {
-  let kv = engine.try_kv_backend().map_err(store_diag)?;
+  let kv = engine.kv_backend();
   let ts = kv
     .tso()
     .await
@@ -528,19 +526,9 @@ async fn copy_table_rows(
 }
 
 async fn open_ephemeral_txn(engine: &EngineCtx, cfg: SqlTxnCfg) -> PgResult<SqlTxn> {
-  let mut txn = match &engine.real_client {
-    Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
-      .await
-      .map_err(store_diag),
-    #[cfg(feature = "mock")]
-    None => SqlTxn::begin_mock(engine.cluster.clone(), engine.keyspace.clone(), cfg)
-      .await
-      .map_err(store_diag),
-    #[cfg(not(feature = "mock"))]
-    None => Err(store_diag(EmbedError::Config(String::from(
-      "no TiKV client is attached to this engine",
-    )))),
-  }?;
+  let mut txn = SqlTxn::begin(engine.backend.clone(), cfg)
+    .await
+    .map_err(store_diag)?;
   engine.attach_schema_validator(&mut txn);
   Ok(txn)
 }

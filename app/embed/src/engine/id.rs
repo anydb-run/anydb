@@ -5,7 +5,6 @@
 //! expiry come from PD TSO timestamps, never from the caller's wall clock.
 
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, LockMode, LockReq};
-use anydb_ddl::Error as DdlError;
 use anydb_sysview::{AdvisoryCall, AdvisoryKey, Error as SysviewError};
 use hio::Either;
 
@@ -37,9 +36,7 @@ impl EngineCtx {
       return Ok(executor);
     }
     let executor = Rc::new(DdlExecutor::new(
-      self
-        .try_kv_backend()
-        .map_err(|_| DdlError::Unsupported("no TiKV client is attached to this engine"))?,
+      self.kv_backend(),
       DEFAULT_DDL_SHARD_CNT,
       self.max_db_epoch(),
     )?);

@@ -129,7 +129,8 @@ fn spawn_multi_tenant_peer(shared: &SharedMockValkey, node_id: u64) -> (SocketAd
   let addr = listener.tcp_addr().expect("tcp addr");
   let stop = Shutdown::new();
 
-  let auth = ValkeyAuth::local_default(16, "default", None).expect("local auth");
+  let auth = ValkeyAuth::with_tikv_default(16, shared.tenant_store("valkey"), "default", None)
+    .expect("local auth");
   install_tenant(&auth, 2, "acme");
   let active = ActiveSessionTable::new();
   let server = ValkeyServer::from_shared(Rc::new(auth))

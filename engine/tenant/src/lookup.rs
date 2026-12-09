@@ -36,9 +36,11 @@ pub trait TenantLoader {
 }
 
 /// Loader for a plane that only serves snapshots installed by its owner.
+#[cfg(feature = "test-support")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoopLoader;
 
+#[cfg(feature = "test-support")]
 impl TenantLoader for NoopLoader {
   async fn load_by_name(
     &self,

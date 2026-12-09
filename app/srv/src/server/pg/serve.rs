@@ -15,8 +15,9 @@ use hio::{
   time::{sleep, timeout},
 };
 
+#[cfg(feature = "mock")]
+use super::opener::seed_mock_password;
 use super::{
-  opener::seed_mock_password,
   topology::{CancelPlan, worker_server_cnt},
   worker::{WorkerCtx, auth_of, net_cfg, serve_worker, spawn_lease_renew_task, tls_listener_cfg},
 };
@@ -67,6 +68,7 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
   // The embedded instance seeds the default tenant, database and role for
   // every mode; the SCRAM verifier must exist before the listener accepts
   // logins even when the instance targets a real TiKV cluster.
+  #[cfg(feature = "mock")]
   seed_mock_password(&engine).await?;
   let worker_cnt = instance.worker_core_cnt().max(1);
   let pg_enabled = cfg

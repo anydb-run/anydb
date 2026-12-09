@@ -34,11 +34,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     .await?;
 
     let mut sink = EmbedInboundSink::new(
-      InboundSinkStorage {
-        cluster: engine.cluster.clone(),
-        real_client: None,
-        keyspace: engine.keyspace.clone(),
-      },
+      InboundSinkStorage { backend: engine.backend.clone() },
       Rc::clone(&engine.dir),
       tenant.tenant_id,
       database.db_id,
@@ -379,9 +375,7 @@ fn inbound_composite_pk_missing_or_null_part_is_a_hook_error() -> TestResult {
 
     let mut sink = EmbedInboundSink::new(
       InboundSinkStorage {
-        cluster: engine.cluster.clone(),
-        real_client: None,
-        keyspace: engine.keyspace.clone(),
+        backend: engine.backend.clone(),
       },
       Rc::clone(&engine.dir),
       tenant.tenant_id,
@@ -516,9 +510,7 @@ fn inbound_null_handle_column_is_a_hook_error() -> TestResult {
 
     let mut sink = EmbedInboundSink::new(
       InboundSinkStorage {
-        cluster: engine.cluster.clone(),
-        real_client: None,
-        keyspace: engine.keyspace.clone(),
+        backend: engine.backend.clone(),
       },
       Rc::clone(&engine.dir),
       tenant.tenant_id,

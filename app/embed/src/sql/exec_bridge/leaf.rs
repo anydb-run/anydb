@@ -56,7 +56,7 @@ pub(super) fn make_leaf_fn(
     scan_dag_map,
     sql_srf,
   } = leaf_plan;
-  let dag_backend = ctx.engine.try_kv_backend().ok();
+  let dag_backend = Some(ctx.engine.kv_backend());
   let copr_client = ctx.engine.copr_client.clone();
   let txn_start_ts = ctx.txn_start_ts;
   let txn = Rc::clone(&ctx.txn);

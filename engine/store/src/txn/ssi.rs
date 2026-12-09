@@ -14,6 +14,8 @@
 
 use anydb_base::ScopeId;
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
+#[cfg(feature = "mock")]
+use anydb_kv::KvIdentity;
 use anydb_kv::{KvBackend, KvError, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::PessimisticAction;
 use anydb_tuple::KeyBuf;
@@ -185,7 +187,7 @@ impl SqlTxn {
       KvBackend::Mock(client) => Ok(key_li.iter().any(|key| {
         client
           .cluster()
-          .has_conflict(&self.keyspace.pack_key(key), start_ts)
+          .has_conflict(&self.backend.keyspace().pack_key(key), start_ts)
       })),
       KvBackend::TiKv(_) => {
         // `RcCheckTs` on the pinned snapshot reports any newer commit of a key

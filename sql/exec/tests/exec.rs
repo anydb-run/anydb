@@ -94,7 +94,13 @@ fn table_meta() -> TableMeta {
 
 async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(SqlTxn::begin_mock(cluster.clone(), codec, cfg).await?)
+  Ok(
+    SqlTxn::begin(
+      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+      cfg,
+    )
+    .await?,
+  )
 }
 
 include!("exec/pipeline.rs");

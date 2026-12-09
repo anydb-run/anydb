@@ -13,9 +13,7 @@ use anydb_engine_spi::SessionIdentity;
 use anydb_exec::AutoIdCache;
 use anydb_fts::TiKvGinStore;
 use anydb_index::Handle;
-#[cfg(feature = "mock")]
-use anydb_kv::MockCluster;
-use anydb_kv::{KeyspaceCodec, TiKvClient};
+use anydb_kv::KvBackend;
 use anydb_partition::PartValue;
 use anydb_pg_proto::{DynamicOidMap, PgOutputVersion, encode_datum_text};
 use anydb_pg_repl::{

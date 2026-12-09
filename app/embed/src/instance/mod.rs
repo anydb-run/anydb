@@ -556,15 +556,15 @@ impl AnyDbInstance {
             &self.engine.keyspace,
             u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
           );
-          let backend = self.engine.try_kv_backend()?;
+          let backend = self.engine.kv_backend();
           let policy = GcAdvance {
             lease_held: true,
             candidate: ts,
             ttl: GC_ADVANCE_TTL_MS,
           };
           let abort = self.usage_abort.token();
-          match &self.engine.real_pd {
-            Some(pd) => {
+          match (&self.engine.real_pd, &self.engine.backend) {
+            (Some(pd), _) => {
               let _ = advance_drain_queue(
                 self.engine.gc_queue(),
                 &gc,
@@ -576,19 +576,18 @@ impl AnyDbInstance {
               .await?;
             }
             #[cfg(feature = "mock")]
-            None => {
+            (None, KvBackend::Mock(client)) => {
               let _ = advance_drain_queue(
                 self.engine.gc_queue(),
                 &gc,
-                &self.engine.cluster,
+                client.cluster(),
                 &backend,
                 policy,
                 &abort,
               )
               .await?;
             }
-            #[cfg(not(feature = "mock"))]
-            None => {}
+            (None, _) => {}
           }
         }
       }

@@ -297,7 +297,7 @@ fn notify_cdc_listener_delivers_across_nodes() -> TestResult {
       listener.poll().await?;
       let start = node_a.tso.tso().await?;
       let mut raw = CdcPipeline::new(
-        node_a.cluster.clone(),
+        node_a.mock_cluster().expect("mock engine").clone(),
         node_a.keyspace.clone(),
         PipelineCfg::new(EngineKind::Pg, Tso::new(start)),
       );

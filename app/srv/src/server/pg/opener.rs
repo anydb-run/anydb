@@ -1,21 +1,28 @@
 //! Session and replication opener of one PostgreSQL worker core.
 
 use core::time::Duration;
-use std::{env::var, rc::Rc};
+#[cfg(feature = "mock")]
+use std::env::var;
+use std::rc::Rc;
 
-use anydb::{
-  EmbedReplBackend, EmbedSqlSession, EngineCtx,
-  instance::{DEFAULT_ROLE, DEFAULT_TENANT},
-};
-use anydb_base::{EngineKind, TimeoutBudget};
+#[cfg(feature = "mock")]
+use anydb::instance::{DEFAULT_ROLE, DEFAULT_TENANT};
+use anydb::{EmbedReplBackend, EmbedSqlSession, EngineCtx};
+#[cfg(feature = "mock")]
+use anydb_base::EngineKind;
+use anydb_base::TimeoutBudget;
 use anydb_engine_spi::SessionIdentity;
-use anydb_pg_proto::{PgResult, ServerSecret};
+use anydb_pg_proto::PgResult;
+#[cfg(feature = "mock")]
+use anydb_pg_proto::ServerSecret;
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::SessionOpenSpi;
 
+#[cfg(feature = "mock")]
 use crate::error::{Error, Result};
 
 /// Seeds the mock cluster password of the default role.
+#[cfg(feature = "mock")]
 pub(super) async fn seed_mock_password(engine: &EngineCtx) -> Result<()> {
   let Some(tenant_id) = engine.dir.borrow().tenant(DEFAULT_TENANT) else {
     return Ok(());
