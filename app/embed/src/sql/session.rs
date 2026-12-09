@@ -517,13 +517,14 @@ impl EmbedSqlSession {
       .ensure_db_loaded(tenant_id, db_id, budget)
       .await
       .map_err(store_diag)?;
-    self
+    let db_list_refreshed = self
       .engine
       .ensure_tenant_dbs_loaded(tenant_id, budget)
       .await
       .map_err(store_diag)?;
     let epoch = self.engine.db_epoch(tenant_id, db_id);
-    if self.cached_epoch == epoch
+    if !db_list_refreshed
+      && self.cached_epoch == epoch
       && let Some(cached) = &self.cached_catalog
     {
       return Ok(Rc::clone(cached));

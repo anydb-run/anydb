@@ -464,17 +464,19 @@ where
       }
       IdleWake::Ready(cnt) => {
         for idx in 0..cnt {
-          let Some(event) = self.idle.event_slice(cnt).get(idx).copied() else {
+          let Some(mut event) = self.idle.event_slice(cnt).get(idx).copied() else {
             break;
           };
-          let prefix = if event.hup {
-            Vec::new()
-          } else {
-            match self.try_inline(event.key).await {
-              InlineStep::Parked | InlineStep::Closed => continue,
-              InlineStep::Unpark(prefix) => prefix,
-            }
+          // Drain the kernel receive buffer even on `event.hup` (EV_EOF /
+          // EPOLLRDHUP): closing an fd with unread tail bytes such as PG
+          // `Terminate` forces a TCP RST instead of a clean FIN.
+          let prefix = match self.try_inline(event.key, event.hup).await {
+            InlineStep::Parked | InlineStep::Closed => continue,
+            InlineStep::Unpark(prefix) => prefix,
           };
+          if !prefix.is_empty() {
+            event.hup = false;
+          }
           let outcome = self.idle.resume_event(event);
           self.apply_resume(outcome, prefix).await;
         }
@@ -522,7 +524,7 @@ where
   /// so the resumed connection sees the complete request prefix. Both scratch
   /// buffers are taken and restored, so a steady stream of inline requests
   /// performs no heap work.
-  async fn try_inline(&mut self, key: IdleKey) -> InlineStep {
+  async fn try_inline(&mut self, key: IdleKey, hup: bool) -> InlineStep {
     let Some(mode) = self.idle.slot(key).map(|slot| slot.tls.mode()) else {
       return InlineStep::Unpark(Vec::new());
     };
@@ -543,15 +545,23 @@ where
       // A spurious readiness must not unpark: re-arm the one-shot watch and
       // leave the connection parked. A failed rearm loses the only readable
       // notification of an EPOLLONESHOT slot, so the connection must close
-      // instead of becoming a zombie.
-      Err(Error::Io(err)) if err.kind() == ErrorKind::WouldBlock => match self.idle.rearm(key) {
-        Ok(()) => InlineStep::Parked,
-        Err(err) => {
-          log::debug!("anydb_net: idle rearm failed: {err:?}");
+      // instead of becoming a zombie. On EOF with nothing buffered, close at
+      // once so we do not spin rearming a half-closed socket.
+      Err(Error::Io(err)) if err.kind() == ErrorKind::WouldBlock => {
+        if hup {
           self.close_parked(key).await;
           InlineStep::Closed
+        } else {
+          match self.idle.rearm(key) {
+            Ok(()) => InlineStep::Parked,
+            Err(err) => {
+              log::debug!("anydb_net: idle rearm failed: {err:?}");
+              self.close_parked(key).await;
+              InlineStep::Closed
+            }
+          }
         }
-      },
+      }
       // A clean end of stream closes the parked connection without rehydration.
       Ok(0) => {
         self.close_parked(key).await;

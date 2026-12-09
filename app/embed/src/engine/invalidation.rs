@@ -189,6 +189,7 @@ impl EngineCtx {
         self
           .apply_catalog_invalidation(CatalogInvalidation::database(tenant_id.get(), db_id.get()));
         self.evict_db_scope(tenant_id, db_id);
+        self.dir.borrow_mut().clear_tenant_dbs_loaded(tenant_id);
         self.advance_db_epoch(tenant_id, db_id, 0)
       }
       InvalidationKey::Schema {

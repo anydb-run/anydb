@@ -18,7 +18,7 @@ use anydb_net::{
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  net::current_net_core,
+  net::{Shutdown as TcpShutdown, current_net_core},
   select, spawn_local,
   sync::AbortToken,
   tcp::TcpStream,
@@ -156,12 +156,14 @@ impl ProtocolServerSpi for MockHandler {
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
-    if rx_buf.first() == Some(&b'I') {
-      slot.served += 1;
-      tx_buf.extend_from_slice(b"inline");
-      InlineOutcome::Handled { consumed: 1 }
-    } else {
-      InlineOutcome::Unpark
+    match rx_buf.first() {
+      Some(&b'I') => {
+        slot.served += 1;
+        tx_buf.extend_from_slice(b"inline");
+        InlineOutcome::Handled { consumed: 1 }
+      }
+      Some(&b'X') => InlineOutcome::Close,
+      _ => InlineOutcome::Unpark,
     }
   }
 
@@ -655,6 +657,54 @@ async fn cancel_pump_forwards_request() -> io::Result<()> {
   timeout(FAST_LIMIT, server_task)
     .await
     .map_err(|_| io::Error::other("the cancel pump must stop with the server"))?
+    .map_err(io::Error::other)??;
+  Ok(())
+}
+
+#[hio::test]
+async fn parked_inline_close_and_half_close_avoid_rst() -> io::Result<()> {
+  let stop = Shutdown::new();
+  let MockServer {
+    mut server, addr, ..
+  } = mock_server(&stop, Duration::ZERO)?;
+  let stat = server.stat();
+  let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
+
+  let stat_ref = &stat;
+  let wait_idle = |want: u64| async move {
+    let mut try_cnt = 0;
+    while stat_ref.idle() != want && try_cnt < 400 {
+      sleep(Duration::from_millis(5)).await;
+      try_cnt += 1;
+    }
+    assert_eq!(stat_ref.idle(), want, "expected idle socket count {want}");
+  };
+
+  let mut close_sock = echo(addr).await?;
+  wait_idle(1).await;
+  close_sock.write_all(b"X".to_vec()).await.0?;
+  close_sock.flush().await?;
+  close_sock.shutdown(TcpShutdown::Write).await?;
+  let (res, _) = close_sock.read(vec![0_u8; 8]).await;
+  assert_eq!(res?, 0, "closing after X + FIN must yield clean EOF");
+  wait_idle(0).await;
+
+  let mut inline_sock = echo(addr).await?;
+  wait_idle(1).await;
+  inline_sock.write_all(b"I".to_vec()).await.0?;
+  inline_sock.flush().await?;
+  inline_sock.shutdown(TcpShutdown::Write).await?;
+  let (res, buf) = inline_sock.read(vec![0_u8; 6]).await;
+  let cnt = res?;
+  assert_eq!(&buf[..cnt], b"inline");
+  let (res, _) = inline_sock.read(vec![0_u8; 8]).await;
+  assert_eq!(res?, 0, "half-closed inline request must end in clean EOF");
+  wait_idle(0).await;
+
+  stop.trigger();
+  timeout(FAST_LIMIT, server_task)
+    .await
+    .map_err(|_| io::Error::other("server must stop cleanly"))?
     .map_err(io::Error::other)??;
   Ok(())
 }

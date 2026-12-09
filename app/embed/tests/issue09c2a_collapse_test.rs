@@ -15,12 +15,14 @@ use anydb_base::{
   DatabaseId, EngineKind, RoleScope, SchemaId, TableId, TenantId, TimeoutBudget, TimeoutCeiling,
   Tso,
 };
+use anydb_catalog::DatabaseMeta;
 use anydb_cdc::{InvalidationKey, WatchEvent};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use hio::{MockRuntime, time::sleep};
 use hio_sync::AbortSource;
+use hipstr::LocalHipStr;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -469,6 +471,132 @@ fn local_catalog_bump_advances_the_schema_proof() -> TestResult {
     assert!(
       !engine.is_schema_fence_fresh(&fence, Instant::now()),
       "a local catalog bump must raise the local schema floor"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn tenant_invalidation_keeps_resident_objects_and_restores_db_meta() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let (tenant, db, role) = engine
+      .seed("tinv_t", "tinv_db", "tinv_u", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(tenant.clone(), db.clone(), role).identity;
+    let mut session = session_for(&engine, &auth);
+
+    exec(&mut session, "CREATE TABLE keep_tbl (id int8)").await?;
+    exec(&mut session, "INSERT INTO keep_tbl VALUES (42)").await?;
+    let table_id_li = engine.dir.borrow().table_id_li(tenant.tenant_id, db.db_id);
+
+    engine.apply_runtime_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::Tenant {
+        tenant_id: tenant.tenant_id,
+      },
+      Tso::ZERO,
+    ));
+    assert!(engine.db_loaded(tenant.tenant_id, db.db_id));
+    assert!(
+      engine
+        .dir
+        .borrow()
+        .database_name(tenant.tenant_id, db.db_id)
+        .is_none()
+    );
+
+    let reloaded = engine
+      .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+      .await?;
+    assert!(!reloaded, "resident object rows must not trigger full reload");
+    assert_eq!(
+      engine.dir.borrow().database_name(tenant.tenant_id, db.db_id),
+      Some("tinv_db")
+    );
+    assert_eq!(
+      engine.dir.borrow().table_id_li(tenant.tenant_id, db.db_id),
+      table_id_li
+    );
+    assert_eq!(query_text(&mut session, "SELECT id FROM keep_tbl").await?, "42");
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn ensure_db_loaded_does_not_mask_sibling_pg_database() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let (tenant, db, role) = engine
+      .seed("dbs_t", "dbs_primary", "dbs_u", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(tenant, db.clone(), role.clone()).identity;
+
+    let sibling = DatabaseMeta {
+      pg_oid: 77_001,
+      db_id: DatabaseId::new(77_001),
+      owner_role_id: role.role_id,
+      name: LocalHipStr::from("dbs_sibling"),
+      datlocale: LocalHipStr::from("C"),
+      datlocprovider: 'c',
+      encoding: 6,
+      collate: LocalHipStr::from("C"),
+      ctype: LocalHipStr::from("C"),
+      timeout_ceiling: TimeoutCeiling::default(),
+      max_conn: 0,
+      is_template: false,
+      allow_connections: true,
+    };
+    engine
+      .catalog
+      .register_database(auth.tenant_id, &sibling, None, TimeoutBudget::empty())
+      .await?;
+
+    // Load only the primary database before querying `pg_database`, mirroring a
+    // cold core right after login.
+    engine
+      .reload_db(auth.tenant_id, db.db_id, TimeoutBudget::empty())
+      .await?;
+    let mut session = session_for(&engine, &auth);
+    assert_eq!(
+      query_text(
+        &mut session,
+        "SELECT count(*) FROM pg_database WHERE datname = 'dbs_sibling'"
+      )
+      .await?,
+      "1",
+      "pg_database must list sibling databases written by other cores"
+    );
+
+    // Dropping the database list cache via invalidation forces a fresh scan.
+    let sibling_v2 = DatabaseMeta {
+      pg_oid: 77_002,
+      db_id: DatabaseId::new(77_002),
+      name: LocalHipStr::from("dbs_sibling_v2"),
+      ..sibling
+    };
+    engine
+      .catalog
+      .register_database(auth.tenant_id, &sibling_v2, None, TimeoutBudget::empty())
+      .await?;
+    engine.apply_runtime_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::Database {
+        tenant_id: auth.tenant_id,
+        db_id: sibling_v2.db_id,
+      },
+      Tso::ZERO,
+    ));
+    assert_eq!(
+      query_text(
+        &mut session,
+        "SELECT count(*) FROM pg_database WHERE datname = 'dbs_sibling_v2'"
+      )
+      .await?,
+      "1",
+      "Database invalidation must refresh the tenant database list"
     );
     Ok::<(), Box<dyn error::Error>>(())
   }))?;

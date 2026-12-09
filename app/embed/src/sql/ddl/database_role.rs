@@ -8,7 +8,7 @@ use anydb_sysview::{BackendSignal, BackendSignalKind};
 use super::{
   acl_owner::{parse_owner_to_role, resolve_owner_target},
   context::node_id_part_li,
-  db_clone::{clone_database_from_template, resolve_role_by_name},
+  db_clone::{clone_database_from_template, resolve_database_id, resolve_role_by_name},
   default_acl::sync_role_default_guc,
   parse_util::{node_list_name, node_name},
   prelude::*,
@@ -71,10 +71,8 @@ pub(super) async fn exec_create_database(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let name = node_list_name(arena, def.name)?;
-  if engine
-    .dir
-    .borrow()
-    .database(auth.tenant_id, &name)
+  if resolve_database_id(engine, auth.tenant_id, &name, budget)
+    .await?
     .is_some()
   {
     return Err(pg_error(
@@ -95,7 +93,7 @@ pub(super) async fn exec_create_database(
 
   let template_db_id = match template_name.as_deref() {
     Some(tpl) => {
-      let cached = engine.dir.borrow().database(auth.tenant_id, tpl);
+      let cached = resolve_database_id(engine, auth.tenant_id, tpl, budget).await?;
       if cached.is_none()
         && !tpl.eq_ignore_ascii_case("template0")
         && !tpl.eq_ignore_ascii_case("template1")
@@ -202,7 +200,7 @@ pub(super) async fn exec_alter_database(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   require_tenant_admin(auth, "alter database")?;
-  let Some(db_id) = engine.dir.borrow().database(auth.tenant_id, name) else {
+  let Some(db_id) = resolve_database_id(engine, auth.tenant_id, name, budget).await? else {
     return Err(pg_error(
       SQLSTATE_UNDEFINED_DATABASE,
       format!("database \"{name}\" does not exist"),
@@ -435,10 +433,8 @@ pub(super) async fn exec_drop_database(
     let Some(name) = parts.last().cloned() else {
       continue;
     };
-    let db_id = engine
-      .dir
-      .borrow()
-      .database(auth.tenant_id, &name)
+    let db_id = resolve_database_id(engine, auth.tenant_id, &name, budget)
+      .await?
       .ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_UNDEFINED_DATABASE,
@@ -467,6 +463,11 @@ pub(super) async fn exec_drop_database(
       terminate_db_session_li(engine, auth.tenant_id, db_id, budget).await;
       drain_db_session_li(engine, auth.tenant_id, db_id, budget).await;
     }
+
+    engine
+      .ensure_db_loaded(auth.tenant_id, db_id, budget)
+      .await
+      .map_err(store_diag)?;
 
     let (table_name_li, sub_name_li) = {
       let dir = engine.dir.borrow();

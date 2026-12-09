@@ -78,6 +78,11 @@ impl EngineCtx {
     budget: TimeoutBudget,
   ) -> Result<bool> {
     if self.db_loaded(tenant_id, db_id) {
+      if self.dir.borrow().database_name(tenant_id, db_id).is_none()
+        && let Some(meta) = self.catalog.get_database(tenant_id, db_id, budget).await?
+      {
+        self.dir.borrow_mut().insert_database_meta(tenant_id, meta);
+      }
       return Ok(false);
     }
     let Some(loaded) =
@@ -102,22 +107,19 @@ impl EngineCtx {
 
   /// Populates the tenant database name index used by `pg_database`.
   ///
-  /// Only the named tenant is scanned, never the whole cluster.
+  /// Only the named tenant is scanned, never the whole cluster. Returns
+  /// `true` when the list was fetched from catalog storage.
   pub async fn ensure_tenant_dbs_loaded(
     &self,
     tenant_id: TenantId,
     budget: TimeoutBudget,
-  ) -> Result<()> {
+  ) -> Result<bool> {
     if self.dir.borrow().tenant_dbs_loaded(tenant_id) {
-      return Ok(());
+      return Ok(false);
     }
     let db_li = self.catalog.list_database_li(tenant_id, budget).await?;
-    let mut dir = self.dir.borrow_mut();
-    for db in db_li {
-      dir.insert_database_meta(tenant_id, db);
-    }
-    dir.mark_tenant_dbs_loaded(tenant_id);
-    Ok(())
+    self.dir.borrow_mut().apply_tenant_dbs(tenant_id, db_li);
+    Ok(true)
   }
 
   /// Applies one freshly loaded database, preserving tenant-wide state.

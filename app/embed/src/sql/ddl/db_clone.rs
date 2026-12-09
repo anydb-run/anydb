@@ -33,6 +33,11 @@ pub(super) async fn clone_database_from_template(
     ..auth.clone()
   };
 
+  engine
+    .ensure_db_loaded(tenant_id, src_db_id, budget)
+    .await
+    .map_err(store_diag)?;
+
   clone_schema_li(
     engine,
     tenant_id,
@@ -571,6 +576,26 @@ async fn clone_routine_li(
     persist_routine_obj(engine, dst_auth, &sig_text, &src, budget).await?;
   }
   Ok(())
+}
+
+/// Resolves one database by name, populating the tenant database index when cold.
+pub(super) async fn resolve_database_id(
+  engine: &EngineCtx,
+  tenant_id: TenantId,
+  name: &str,
+  budget: TimeoutBudget,
+) -> PgResult<Option<DatabaseId>> {
+  if let Some(db_id) = engine.dir.borrow().database(tenant_id, name) {
+    return Ok(Some(db_id));
+  }
+  let db_li = engine
+    .catalog
+    .list_database_li(tenant_id, budget)
+    .await
+    .map_err(store_diag)?;
+  let mut dir = engine.dir.borrow_mut();
+  dir.apply_tenant_dbs(tenant_id, db_li);
+  Ok(dir.database(tenant_id, name))
 }
 
 /// Ensures `tenant_store` has a role record using the engine kind constant.

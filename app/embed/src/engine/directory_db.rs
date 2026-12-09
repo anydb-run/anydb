@@ -86,6 +86,26 @@ impl TenantCatalog {
     }
   }
 
+  /// Clears cached database names and descriptors of one tenant without
+  /// disturbing loaded per-database objects.
+  fn clear_tenant_db_index(&mut self, tenant_id: TenantId) {
+    self.db_name.retain(|(tenant, _), _| *tenant != tenant_id);
+    self.db_meta.retain(|(tenant, _), _| *tenant != tenant_id);
+    self
+      .db_by_name
+      .retain(|(tenant, _), _| *tenant != tenant_id);
+  }
+
+  /// Replaces the tenant's cached database list from an authoritative scan
+  /// while keeping loaded per-database object rows resident.
+  pub(crate) fn apply_tenant_dbs(&mut self, tenant_id: TenantId, db_li: Vec<DatabaseMeta>) {
+    self.clear_tenant_db_index(tenant_id);
+    for db in db_li {
+      self.insert_database_meta(tenant_id, db);
+    }
+    self.mark_tenant_dbs_loaded(tenant_id);
+  }
+
   /// Evicts the tenant name and its database name index.
   ///
   /// Object rows stay resident: a tenant control-plane change does not rewrite
@@ -94,18 +114,7 @@ impl TenantCatalog {
     self.tenant_dbs_loaded.remove(&tenant_id);
     self.tenant_name.remove(&tenant_id);
     self.tenant_by_name.retain(|_, id| *id != tenant_id);
-    let db_li: Vec<DatabaseId> = self
-      .db_name
-      .keys()
-      .filter_map(|(tenant, db)| (*tenant == tenant_id).then_some(*db))
-      .collect();
-    for db in db_li {
-      self.db_name.remove(&(tenant_id, db));
-      self.db_meta.remove(&(tenant_id, db));
-    }
-    self
-      .db_by_name
-      .retain(|(tenant, _), _| *tenant != tenant_id);
+    self.clear_tenant_db_index(tenant_id);
   }
 
   /// Stable identifiers of every table resident in one database.
