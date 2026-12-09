@@ -9,7 +9,7 @@
 use anydb_base::{DatabaseId, EngineKind, SchemaId, TableId, TenantId, Tso};
 use anydb_catalog::{
   CatalogInvalidation, MetaStream, SYS_AUTOID, SYS_META_DB, is_advisory_key, is_system_key,
-  parse_autoid_key, table_boundary,
+  parse_autoid_key, table_boundary, table_id_of,
 };
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
@@ -235,7 +235,18 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
   }
   let value = change.value.as_deref().unwrap_or(&[]);
   if let Some(msg) = MetaStream::invalidation_of(key, value) {
-    out_li.push(catalog_key(msg));
+    let invalidation = if change.value.is_none()
+      && table_id_of(key) == Some(SYS_META_DB)
+      && let CatalogInvalidation::Database { tenant_id, db_id } = msg
+    {
+      InvalidationKey::DatabaseDropped {
+        tenant_id: TenantId::new(tenant_id),
+        db_id: DatabaseId::new(db_id),
+      }
+    } else {
+      catalog_key(msg)
+    };
+    out_li.push(invalidation);
   }
 }
 

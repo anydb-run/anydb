@@ -75,6 +75,16 @@ impl TenantCatalog {
     self.remove_db_rows(tenant_id, db_id, false);
   }
 
+  /// Drops loaded schema objects and database descriptor while preserving
+  /// persisted sequence specs for sequence-change detection on reload.
+  pub(crate) fn evict_db_descriptor(&mut self, tenant_id: TenantId, db_id: DatabaseId) {
+    self.remove_db_rows(tenant_id, db_id, false);
+    self.db_meta.remove(&(tenant_id, db_id));
+    if let Some(name) = self.db_name.remove(&(tenant_id, db_id)) {
+      self.db_by_name.remove(&(tenant_id, name));
+    }
+  }
+
   /// Persisted sequence spec snapshots recorded when `db_id` was last loaded.
   pub(crate) fn persisted_seq_sig_li(
     &self,

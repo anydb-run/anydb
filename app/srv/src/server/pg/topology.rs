@@ -16,7 +16,10 @@ use hio::{
 
 use super::{
   report::{AdminCtx, admin_snapshot, spawn_admin, spawn_usage_rollup_task},
-  worker::{WorkerCtx, auth_of, net_cfg, serve_worker, spawn_lease_renew_task, tls_listener_cfg},
+  worker::{
+    PeerDbBus, PeerDbReq, WorkerCtx, auth_of, net_cfg, serve_worker, spawn_lease_renew_task,
+    tls_listener_cfg,
+  },
 };
 use crate::{
   admin::CoreStatReport,
@@ -163,6 +166,23 @@ pub(crate) fn topology_until_with_plugin_set(
     cancel_send_li.push(tx);
     cancel_recv_li.push(rx);
   }
+  let mut peer_db_mailboxes = Vec::with_capacity(worker_cnt);
+  for _ in 0..worker_cnt {
+    peer_db_mailboxes.push(mpmc::bounded_async::<PeerDbReq>(64));
+  }
+  let mut peer_db_slot_li = Vec::with_capacity(worker_cnt);
+  for local in 0..worker_cnt {
+    let peer_tx_li = peer_db_mailboxes
+      .iter()
+      .enumerate()
+      .filter(|(idx, _)| *idx != local)
+      .map(|(_, (tx, _))| tx.clone())
+      .collect();
+    let my_rx = peer_db_mailboxes[local].1.clone();
+    let (slot_tx, slot_rx) = mpmc::bounded_async::<PeerDbBus>(1);
+    let _ = slot_tx.try_send(PeerDbBus { peer_tx_li, my_rx });
+    peer_db_slot_li.push(slot_rx);
+  }
   // One stop bus per worker: a failure on any core wakes every sibling without
   // registering a signal watch on each of them.
   let mut stop_tx_li = Vec::with_capacity(worker_cnt);
@@ -190,6 +210,7 @@ pub(crate) fn topology_until_with_plugin_set(
     move |idx, engine, inv| {
       let worker_cfg = cfg.clone();
       let cancel_recv_li = cancel_recv_li.clone();
+      let peer_db_slot_li = peer_db_slot_li.clone();
       let src_tx = src_tx.clone();
       let stat_tx = stat_tx.clone();
       let stat_rx = stat_rx.clone();
@@ -305,6 +326,7 @@ pub(crate) fn topology_until_with_plugin_set(
                 stop: stop.clone(),
                 stat_li,
                 inv: Some(inv),
+                peer_db: peer_db_slot_li.get(local).and_then(|rx| rx.try_recv().ok()),
                 is_first: local == 0,
               })
               .await;

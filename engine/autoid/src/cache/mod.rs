@@ -26,7 +26,7 @@ use hio::{
   unregister_reclaim,
 };
 
-use self::state::{BatchTake, CacheState, Take};
+use self::state::{BatchTake, CacheState, InstalledWindow, Take};
 use crate::{
   error::{AutoIdErr, Result},
   model::{AutoIdCfg, AutoIdKey, AutoIdKind},
@@ -50,6 +50,8 @@ pub struct AutoIdSlot {
   pub step: u64,
   /// Timestamp at which the current window was fetched.
   pub fetched_at_ms: u64,
+  /// MVCC commit timestamp of the reservation that installed this window, or zero.
+  pub commit_ts: u64,
   /// Whether `[next, end]` still holds identifiers.
   pub has_batch: bool,
 }
@@ -428,21 +430,41 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     state.evict_key(key)
   }
 
+  /// Drops one resident window only if `watermark` sits below its owned ceiling
+  /// and was committed after the reservation that installed this window.
+  ///
+  /// A monotonic batch reservation at or above `slot.end`, or a delayed CDC
+  /// echo committed at or before `slot.commit_ts`, leaves this node's disjoint
+  /// `[batch_start, end]` window valid, whereas a newer downward `force_rebase`
+  /// (`setval` / `RESTART IDENTITY`) invalidates it immediately.
+  pub fn invalidate_if_watermark_below_at(
+    &self,
+    key: AutoIdKey,
+    watermark: i64,
+    commit_ts: u64,
+  ) -> bool {
+    let mut state = self.state.borrow_mut();
+    if let Some(slot) = state.slot_of(key)
+      && slot.has_batch
+    {
+      if commit_ts != 0 && slot.commit_ts != 0 && commit_ts <= slot.commit_ts {
+        return false;
+      }
+      if watermark >= slot.end {
+        return false;
+      }
+    }
+    state.fence_in_flight(key);
+    state.evict_key(key)
+  }
+
   /// Drops one resident window only if `watermark` sits below its owned ceiling.
   ///
   /// A monotonic batch reservation at or above `slot.end` leaves this node's
   /// disjoint `[batch_start, end]` window valid, whereas a downward `force_rebase`
   /// (`setval` / `RESTART IDENTITY`) invalidates it immediately.
   pub fn invalidate_if_watermark_below(&self, key: AutoIdKey, watermark: i64) -> bool {
-    let mut state = self.state.borrow_mut();
-    if let Some(slot) = state.slot_of(key)
-      && slot.has_batch
-      && watermark >= slot.end
-    {
-      return false;
-    }
-    state.fence_in_flight(key);
-    state.evict_key(key)
+    self.invalidate_if_watermark_below_at(key, watermark, 0)
   }
 
   /// Drops every resident window of one tenant and returns the drop count.
@@ -515,9 +537,9 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   ) -> Result<()> {
     let generation = self.state.borrow().generation_of(key);
     let type_max = kind.max_val();
-    let (start, end) = self
+    let (start, end, commit_ts) = self
       .store
-      .fetch_add_budget(
+      .fetch_add_versioned(
         FetchReq::new(key, req.step, req.min_count, kind.first_val(), type_max),
         budget,
       )
@@ -525,10 +547,18 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     if start > end {
       return Err(AutoIdErr::Overflow { max: type_max });
     }
-    self
-      .state
-      .borrow_mut()
-      .install(generation, key, kind, (start, end, req.step), now_ms);
+    self.state.borrow_mut().install(
+      generation,
+      key,
+      kind,
+      InstalledWindow {
+        start,
+        end,
+        step: req.step,
+        commit_ts,
+      },
+      now_ms,
+    );
     Ok(())
   }
 }

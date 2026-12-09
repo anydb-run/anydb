@@ -80,6 +80,23 @@ pub trait AutoIdStore {
     self.fetch_add(req)
   }
 
+  /// Reserves identifiers under an explicit caller statement budget and returns
+  /// `(start, end, commit_ts)`.
+  ///
+  /// MVCC-backed stores return the committed TSO so delayed CDC invalidations
+  /// from older commits cannot evict a newer reserved window. Non-MVCC stores
+  /// default to `0`.
+  fn fetch_add_versioned(
+    &self,
+    req: FetchReq,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<(i64, i64, u64)>> + '_ {
+    async move {
+      let (start, end) = self.fetch_add_budget(req, budget).await?;
+      Ok((start, end, 0))
+    }
+  }
+
   /// Raises the monotonic watermark to at least `min_next_val`.
   fn rebase(
     &self,
@@ -329,15 +346,15 @@ impl<B: KvClient> TiKvAutoIdStore<B> {
   }
 
   /// Prewrites and commits one mutation at an existing snapshot through the
-  /// shared transaction kernel.
+  /// shared transaction kernel and returns its commit timestamp.
   async fn mutate(
     &self,
     start_ts: u64,
     mutation_li: Vec<MutationEntry>,
     primary: &[u8],
     budget: TimeoutBudget,
-  ) -> Result<()> {
-    commit_mutation_li_at(
+  ) -> Result<u64> {
+    let commit_ts = commit_mutation_li_at(
       &self.client,
       start_ts,
       mutation_li,
@@ -346,7 +363,7 @@ impl<B: KvClient> TiKvAutoIdStore<B> {
       REQUEST_SOURCE,
     )
     .await?;
-    Ok(())
+    Ok(commit_ts)
   }
 
   /// Deletes every watermark of one half-open key range.
@@ -378,7 +395,7 @@ impl<B: KvClient> TiKvAutoIdStore<B> {
         .map(|(key, _)| MutationEntry::delete(key))
         .collect();
       match self.mutate(ts, mutation_li, &primary, budget).await {
-        Ok(()) => attempt = 0,
+        Ok(_commit_ts) => attempt = 0,
         Err(err) if is_auto_conflict(&err) => {
           attempt = attempt.saturating_add(1);
           if attempt >= MAX_CAS_ROUND {
@@ -400,6 +417,15 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
   }
 
   async fn fetch_add_budget(&self, req: FetchReq, budget: TimeoutBudget) -> Result<(i64, i64)> {
+    let (start, end, _) = self.fetch_add_versioned(req, budget).await?;
+    Ok((start, end))
+  }
+
+  async fn fetch_add_versioned(
+    &self,
+    req: FetchReq,
+    budget: TimeoutBudget,
+  ) -> Result<(i64, i64, u64)> {
     if req.step == 0 {
       return Err(AutoIdErr::BadCount { count: 0 });
     }
@@ -437,7 +463,7 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
         .mutate(start_ts, vec![mutation], &raw_key, budget)
         .await
       {
-        Ok(()) => return Ok((current + 1, end)),
+        Ok(commit_ts) => return Ok((current + 1, end, commit_ts)),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
           backoff(attempt, budget).await?;
         }
@@ -480,7 +506,7 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
         .mutate(start_ts, vec![mutation], &raw_key, budget)
         .await
       {
-        Ok(()) => return Ok(min_next_val),
+        Ok(_commit_ts) => return Ok(min_next_val),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
           backoff(attempt, budget).await?;
         }
@@ -519,7 +545,7 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
         .mutate(start_ts, vec![mutation], &raw_key, budget)
         .await
       {
-        Ok(()) => return Ok(next),
+        Ok(_commit_ts) => return Ok(next),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
           backoff(attempt, budget).await?;
         }
@@ -546,7 +572,7 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
         )
         .await
       {
-        Ok(()) => return Ok(()),
+        Ok(_commit_ts) => return Ok(()),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
           backoff(attempt, budget).await?;
         }

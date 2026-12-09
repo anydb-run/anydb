@@ -2,8 +2,11 @@
 
 use std::{error, time::Instant};
 
-use anydb_autoid::{AutoIdErr, AutoIdKey, AutoIdStore, FetchReq, TiKvAutoIdStore};
-use anydb_base::{TimeoutBudget, TimeoutKind};
+use anydb_autoid::{
+  AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache, FetchReq,
+  TiKvAutoIdStore,
+};
+use anydb_base::{TimeoutBudget, TimeoutKind, now_ms};
 use anydb_catalog::autoid_key;
 use anydb_kv::{KvError, MockCluster, MockTiKvClient};
 use hio::MockRuntime;
@@ -275,4 +278,27 @@ fn remove_table_drops_only_that_table_columns() -> TestResult {
     );
     Ok(())
   })
+}
+
+#[test]
+fn delayed_older_commit_ts_watermark_does_not_evict_newer_window() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let store = TiKvAutoIdStore::new(MockTiKvClient::new(cluster, codec));
+    let cache = BoundedAutoIdCache::new(store, AutoIdCfg::default())?;
+    let key = auto_key(1, 9, 42);
+    let now = now_ms();
+    assert_eq!(cache.alloc_one(key, AutoIdKind::Int8, now).await?, 1);
+    let slot = cache.slot_of(key).expect("reserved window");
+    assert!(slot.commit_ts > 0, "TiKV reservation must record commit_ts");
+    assert!(!cache.invalidate_if_watermark_below_at(key, 0, slot.commit_ts - 1));
+    assert!(!cache.invalidate_if_watermark_below_at(key, 0, slot.commit_ts));
+    assert_eq!(cache.alloc_one(key, AutoIdKind::Int8, now).await?, 2);
+    assert!(cache.invalidate_if_watermark_below_at(key, 0, slot.commit_ts + 1));
+    assert!(cache.slot_of(key).is_none());
+    Ok::<(), AutoIdErr>(())
+  })?;
+  Ok(())
 }

@@ -377,7 +377,7 @@ where
     let _ = channel.done.send(()).await;
     return Err(String::from("Infra core closed the wake channel"));
   }
-  let engine = match build_engine(cfg).await {
+  let engine = match build_engine_for_core(cfg, ctx.core_idx).await {
     Ok(engine) => {
       if let Err(err) = engine.apply_plugin_set(plugin_set) {
         let _ = channel.done.send(()).await;
@@ -734,6 +734,11 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
 
 /// Builds one core's engine.
 pub(crate) async fn build_engine(cfg: &AnyDbConfig) -> Result<EngineCtx> {
+  build_engine_for_core(cfg, 0).await
+}
+
+/// Builds one worker core's engine with a core-scoped advisory owner on real clusters.
+pub(crate) async fn build_engine_for_core(cfg: &AnyDbConfig, core_id: usize) -> Result<EngineCtx> {
   if cfg.is_mock() {
     #[cfg(feature = "mock")]
     {
@@ -746,6 +751,6 @@ pub(crate) async fn build_engine(cfg: &AnyDbConfig) -> Result<EngineCtx> {
       )))
     }
   } else {
-    EngineCtx::new_real(cfg).await
+    EngineCtx::new_real_for_core(cfg, core_id).await
   }
 }

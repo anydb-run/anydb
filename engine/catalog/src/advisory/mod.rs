@@ -563,7 +563,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     let lock_li = self.catalog.list_advisory_lock_all_li(budget).await?;
     let mut reclaimed = 0_u32;
     for (tenant_id, db_id, id, lock) in lock_li {
-      if live_owner.contains(&lock.owner_id) {
+      if owner_is_live(&live_owner, lock.owner_id) {
         continue;
       }
       if self
@@ -576,4 +576,22 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     }
     Ok(reclaimed)
   }
+}
+
+/// Returns true when either the exact owner or its parent compute node holds a live lease.
+///
+/// Worker-core advisory owners store `node_id` in bytes `0..4`, `core_id` in
+/// bytes `4..8`, and zero in bytes `8..16`, while `SYS_NODE_LEASE` registers
+/// the parent node with zero in bytes `4..16`.
+fn owner_is_live(live_owner: &HashSet<LeaseOwnerId>, owner_id: LeaseOwnerId) -> bool {
+  if live_owner.contains(&owner_id) {
+    return true;
+  }
+  let bytes = owner_id.as_bytes();
+  if bytes[8..] != [0; 8] {
+    return false;
+  }
+  let mut node_raw = [0_u8; 16];
+  node_raw[..4].copy_from_slice(&bytes[..4]);
+  live_owner.contains(&LeaseOwnerId::new(node_raw))
 }

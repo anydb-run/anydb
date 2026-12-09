@@ -2,13 +2,15 @@
 
 use std::{cell::Cell, error};
 
-use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, SchemaId, TableId, TenantId, TimeoutBudget};
+use anydb_base::{
+  DatabaseId, LeaseOwnerId, NodeId, SchemaId, TableId, TenantId, TimeoutBudget, tso_physical_ms,
+};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, AdvisoryLockManager, Catalog, CatalogInvalidation,
   DatabaseMeta, Error, LockMode, LockReq, LockWake, NodeLease, SchemaFence, SchemaValidator,
-  view_key,
+  node_lease_key, view_key,
 };
-use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_kv::{KvClient, MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -383,6 +385,91 @@ fn per_database_schema_versions_are_isolated() -> TestResult {
         .get_schema_ver(tenant, DatabaseId::new(3), TimeoutBudget::empty())
         .await?,
       Some(ver_b)
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn same_node_distinct_cores_exclude_advisory_locks_and_survive_sweep_until_node_lease_expires()
+-> TestResult {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(async {
+    let cluster = MockCluster::new();
+    let shared_catalog = catalog(&cluster)?;
+    let node_id = NodeId::new(7).ok_or("non-zero")?;
+    let mut node_owner_raw = [0_u8; 16];
+    node_owner_raw[..4].copy_from_slice(&7_u32.to_be_bytes());
+    let node_owner = LeaseOwnerId::new(node_owner_raw);
+
+    let mut core1_raw = node_owner_raw;
+    core1_raw[4..8].copy_from_slice(&1_u32.to_be_bytes());
+    let mut core2_raw = node_owner_raw;
+    core2_raw[4..8].copy_from_slice(&2_u32.to_be_bytes());
+
+    let now_ms = tso_physical_ms(shared_catalog.backend().tso().await?);
+    let lease = NodeLease {
+      node_id,
+      owner_id: node_owner,
+      expire_ts_ms: now_ms.saturating_add(60_000),
+      applied_schema_ver: 0,
+      oldest_active_start_ts: 0,
+    };
+    shared_catalog
+      .put_raw(
+        &node_lease_key(node_id.get()),
+        &lease.encode(),
+        TimeoutBudget::empty(),
+      )
+      .await?;
+
+    let mgr1 = AdvisoryLockManager::new(
+      catalog(&cluster)?,
+      node_id,
+      LeaseOwnerId::new(core1_raw),
+      60_000,
+    );
+    let mgr2 = AdvisoryLockManager::new(
+      catalog(&cluster)?,
+      node_id,
+      LeaseOwnerId::new(core2_raw),
+      60_000,
+    );
+    let lock_id = AdvisoryLockId::new(AdvisoryKind::Big, 99);
+    assert!(
+      mgr1
+        .try_acquire(
+          LockReq::new(1, 2, lock_id, LockMode::Session, 11),
+          TimeoutBudget::empty()
+        )
+        .await?
+    );
+    assert!(
+      !mgr2
+        .try_acquire(
+          LockReq::new(1, 2, lock_id, LockMode::Session, 22),
+          TimeoutBudget::empty()
+        )
+        .await?
+    );
+    assert_eq!(mgr2.sweep_expired_holder(TimeoutBudget::empty()).await?, 0);
+    assert!(
+      shared_catalog
+        .get_advisory_lock(1, 2, lock_id, TimeoutBudget::empty())
+        .await?
+        .is_some()
+    );
+
+    shared_catalog
+      .release_node_lease(node_id.get(), node_owner, TimeoutBudget::empty())
+      .await?;
+    assert_eq!(mgr2.sweep_expired_holder(TimeoutBudget::empty()).await?, 1);
+    assert!(
+      shared_catalog
+        .get_advisory_lock(1, 2, lock_id, TimeoutBudget::empty())
+        .await?
+        .is_none()
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

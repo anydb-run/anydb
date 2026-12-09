@@ -88,6 +88,7 @@ impl EngineCtx {
     let Some(loaded) =
       catalog_store::load_database(&self.catalog, tenant_id, db_id, budget).await?
     else {
+      self.evict_db_scope(tenant_id, db_id);
       return Ok(false);
     };
     self.apply_loaded_db(tenant_id, db_id, loaded);
@@ -239,22 +240,31 @@ impl EngineCtx {
   /// windows (used for `InvalidationKey::Schema` where sequence spec diffs are
   /// checked on reload).
   pub(crate) fn evict_db_metadata(&self, tenant_id: TenantId, db_id: DatabaseId) {
-    self.evict_db_inner(tenant_id, db_id, false);
+    self.evict_db_inner(tenant_id, db_id, DbEvictMode::SchemaOnly);
+  }
+
+  /// Evicts database metadata and descriptor while keeping live AutoId windows.
+  ///
+  /// Used for non-drop database invalidations (`CREATE DATABASE`, `ALTER
+  /// DATABASE`, `SYS_META_OID` / `SYS_SCHEMA_VER` updates) so delayed CDC
+  /// echoes never wipe freshly reserved identity/sequence batches.
+  pub(crate) fn evict_db_keep_autoid(&self, tenant_id: TenantId, db_id: DatabaseId) {
+    self.evict_db_inner(tenant_id, db_id, DbEvictMode::MetadataAndDescriptor);
   }
 
   /// Evicts one database from every per-core cache and marks it cold.
   pub(crate) fn evict_db_scope(&self, tenant_id: TenantId, db_id: DatabaseId) {
-    self.evict_db_inner(tenant_id, db_id, true);
+    self.evict_db_inner(tenant_id, db_id, DbEvictMode::Full);
   }
 
-  fn evict_db_inner(&self, tenant_id: TenantId, db_id: DatabaseId, drop_autoid: bool) {
+  fn evict_db_inner(&self, tenant_id: TenantId, db_id: DatabaseId, mode: DbEvictMode) {
     let table_id_li = self.dir.borrow().table_id_li(tenant_id, db_id);
     {
       let mut dir = self.dir.borrow_mut();
-      if drop_autoid {
-        dir.evict_db(tenant_id, db_id);
-      } else {
-        dir.evict_db_metadata(tenant_id, db_id);
+      match mode {
+        DbEvictMode::SchemaOnly => dir.evict_db_metadata(tenant_id, db_id),
+        DbEvictMode::MetadataAndDescriptor => dir.evict_db_descriptor(tenant_id, db_id),
+        DbEvictMode::Full => dir.evict_db(tenant_id, db_id),
       }
     }
     {
@@ -276,7 +286,7 @@ impl EngineCtx {
         .plugin_host
         .restore_db_ext_li(tenant_id, db_id, &[], &[], &mut reg);
     }
-    if drop_autoid {
+    if matches!(mode, DbEvictMode::Full) {
       self.auto_id.0.invalidate_db(tenant_id.get(), db_id.get());
       let _ = self.sys_id.invalidate_db(tenant_id.get(), db_id.get());
     }
@@ -285,12 +295,32 @@ impl EngineCtx {
     entry.loaded = false;
   }
 
-  /// Evicts one table from every per-core cache.
+  /// Evicts one table from every per-core cache, including its AutoId windows.
   pub(crate) fn evict_table_scope(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     table_id: TableId,
+  ) {
+    self.evict_table_inner(tenant_id, db_id, table_id, true);
+  }
+
+  /// Evicts one table descriptor while keeping live AutoId windows.
+  pub(crate) fn evict_table_metadata(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    table_id: TableId,
+  ) {
+    self.evict_table_inner(tenant_id, db_id, table_id, false);
+  }
+
+  fn evict_table_inner(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    table_id: TableId,
+    drop_autoid: bool,
   ) {
     self
       .dir
@@ -298,15 +328,28 @@ impl EngineCtx {
       .evict_table(tenant_id, db_id, table_id);
     self.table_store.borrow_mut().remove(&table_id);
     self.tier2.evict_table(tenant_id, db_id, table_id.get());
-    self
-      .auto_id
-      .0
-      .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
-    let _ = self
-      .sys_id
-      .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
+    if drop_autoid {
+      self
+        .auto_id
+        .0
+        .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
+      let _ = self
+        .sys_id
+        .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
+    }
     let mut state = self.db_state.borrow_mut();
     let entry = state.entry((tenant_id, db_id)).or_default();
     entry.loaded = false;
   }
+}
+
+/// Scope of per-core database cache eviction.
+#[derive(Clone, Copy)]
+enum DbEvictMode {
+  /// Drop schema objects only; keep database descriptor and AutoId windows.
+  SchemaOnly,
+  /// Drop schema objects and database descriptor; keep AutoId windows.
+  MetadataAndDescriptor,
+  /// Drop everything including persisted sequence specs and AutoId windows.
+  Full,
 }

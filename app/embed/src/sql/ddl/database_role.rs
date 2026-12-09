@@ -1,7 +1,7 @@
 //! Database and role DDL.
 
 use anydb_base::{DatabaseId, EngineKind, TenantId};
-use anydb_catalog::{CancelReason, TenantPolicy};
+use anydb_catalog::TenantPolicy;
 use anydb_pg_proto::{ServerSecret, random_salt};
 use anydb_sysview::{BackendSignal, BackendSignalKind};
 
@@ -471,14 +471,13 @@ pub(super) async fn exec_drop_database(
         "cannot drop the currently open database",
       ));
     }
-    let active_cnt = active_db_session_cnt(engine, auth.tenant_id, db_id);
-    if !force && active_cnt > 0 {
+    if !force && active_db_session_cnt(engine, auth.tenant_id, db_id, budget).await > 0 {
       return Err(pg_error(
         SQLSTATE_OBJECT_IN_USE,
         format!("database \"{name}\" is being accessed by other users"),
       ));
     }
-    if force && active_cnt > 0 {
+    if force {
       terminate_db_session_li(engine, auth.tenant_id, db_id, budget).await;
       drain_db_session_li(engine, auth.tenant_id, db_id, budget).await;
     }
@@ -701,37 +700,28 @@ pub(super) async fn exec_create_role(
   Ok(())
 }
 
-/// Counts live and parked local sessions attached to one database.
-fn active_db_session_cnt(engine: &EngineCtx, tenant_id: TenantId, db_id: DatabaseId) -> usize {
-  let active = engine
-    .activity_map
-    .borrow()
-    .values()
-    .filter(|activity| activity.tenant_id == tenant_id && activity.db_id == db_id)
-    .count();
-  active + engine.local_idle_db_session_cnt(tenant_id, db_id)
+/// Counts active and parked sessions on this core and sibling worker cores.
+async fn active_db_session_cnt(
+  engine: &EngineCtx,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  budget: TimeoutBudget,
+) -> usize {
+  engine.local_db_session_cnt(tenant_id, db_id)
+    + engine.peer_db_session_cnt(tenant_id, db_id, budget).await
 }
 
-/// Delivers termination signals to every local and remote session of `db_id`.
+/// Delivers termination signals to local, sibling-core, and remote sessions of `db_id`.
 async fn terminate_db_session_li(
   engine: &EngineCtx,
   tenant_id: TenantId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) {
-  let local_pid_li: Vec<u32> = engine
-    .activity_map
-    .borrow()
-    .iter()
-    .filter(|(_, activity)| activity.tenant_id == tenant_id && activity.db_id == db_id)
-    .map(|(pid, _)| *pid)
-    .collect();
-  for pid in local_pid_li {
-    if let Ok(raw) = i32::try_from(pid) {
-      let _ = engine.cancel_backend_with(raw, CancelReason::Terminate);
-    }
-  }
-  let _ = engine.terminate_local_idle_db_sessions(tenant_id, db_id);
+  let _ = engine.terminate_local_db_sessions(tenant_id, db_id);
+  engine
+    .terminate_peer_db_sessions(tenant_id, db_id, budget)
+    .await;
   let remote_li = engine.cluster_activity_li(tenant_id, db_id);
   let mut staged = false;
   for item in remote_li {
@@ -761,7 +751,7 @@ async fn drain_db_session_li(
   budget: TimeoutBudget,
 ) {
   for _ in 0..16 {
-    if active_db_session_cnt(engine, tenant_id, db_id) == 0 {
+    if engine.local_db_session_cnt(tenant_id, db_id) == 0 {
       return;
     }
     let wait = match budget.remaining_dur(Instant::now()) {

@@ -20,6 +20,19 @@ fn node_owner_raw_of(node_id: u32) -> [u8; 16] {
   raw
 }
 
+/// Deterministic lease owner bytes of one worker core inside a compute node.
+///
+/// Core `0` matches [`node_owner_raw_of`], which is the owner recorded on
+/// `SYS_NODE_LEASE`; worker cores `1..=N` carry their core index in bytes
+/// `4..8` so sibling cores on the same compute node exclude each other on
+/// durable advisory locks while remaining tied to the parent node's lease.
+fn core_owner_raw_of(node_id: u32, core_id: u32) -> [u8; 16] {
+  let mut raw = [0_u8; 16];
+  raw[..4].copy_from_slice(&node_id.to_be_bytes());
+  raw[4..8].copy_from_slice(&core_id.to_be_bytes());
+  raw
+}
+
 impl EngineCtx {
   /// Builds a mock-backed engine context.
   ///
@@ -97,6 +110,7 @@ impl EngineCtx {
       cancel_reason_map: RefCell::new(HashMap::default()),
       local_abort_hook: RefCell::new(None),
       local_idle_db_hook: RefCell::new(None),
+      peer_db_hook: RefCell::new(None),
       pid_route_core_cnt: Cell::new(0),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
@@ -118,6 +132,20 @@ impl EngineCtx {
   /// Returns the PD connection, keyspace resolution, store discovery, catalog
   /// or auto-increment configuration failure.
   pub async fn new_real(cfg: &AnyDbConfig) -> Result<Self> {
+    Self::new_real_for_core(cfg, 0).await
+  }
+
+  /// Builds a real PD/TiKV engine bound to one worker `core_id`.
+  ///
+  /// Sibling cores on the same compute node share the node-level schema
+  /// proof owner while carrying distinct `core_id` bytes in their advisory
+  /// lease owner, preventing mutual re-entry across worker cores.
+  ///
+  /// # Errors
+  ///
+  /// Returns the PD connection, keyspace resolution, store discovery, catalog
+  /// or auto-increment configuration failure.
+  pub async fn new_real_for_core(cfg: &AnyDbConfig, core_id: usize) -> Result<Self> {
     if cfg.pd_endpoint_li.is_empty() {
       return Err(Error::Config(String::from(
         "pd_endpoint_li must not be empty",
@@ -174,18 +202,22 @@ impl EngineCtx {
     let tso = EmbedTso::Real(transport.clone());
     let (plugin_reg, plugin_host) = init_plugin_set();
     let node_id = cfg.node_id.unwrap_or_else(unique_node_id);
-    let (schema_validator, lease_owner) = node_proof(node_id);
+    let (schema_validator, _) = node_proof(node_id);
+    let advisory_owner = LeaseOwnerId::new(core_owner_raw_of(
+      node_id,
+      u32::try_from(core_id).unwrap_or(u32::MAX),
+    ));
     let advisory = Rc::new(AdvisoryLockManager::from_shared_opt(
       Rc::clone(&catalog),
       schema_validator
         .as_ref()
         .map(|validator| validator.node_id()),
-      lease_owner,
+      advisory_owner,
       ADVISORY_LOCK_TTL_MS,
     ));
     let ctx = Self {
       node_id,
-      core_id: Cell::new(0),
+      core_id: Cell::new(core_id),
       catalog,
       auto_id,
       sys_id,
@@ -224,6 +256,7 @@ impl EngineCtx {
       cancel_reason_map: RefCell::new(HashMap::default()),
       local_abort_hook: RefCell::new(None),
       local_idle_db_hook: RefCell::new(None),
+      peer_db_hook: RefCell::new(None),
       pid_route_core_cnt: Cell::new(0),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
@@ -330,6 +363,7 @@ impl EngineCtx {
       cancel_reason_map: RefCell::new(HashMap::default()),
       local_abort_hook: RefCell::new(None),
       local_idle_db_hook: RefCell::new(None),
+      peer_db_hook: RefCell::new(None),
       pid_route_core_cnt: Cell::new(0),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),

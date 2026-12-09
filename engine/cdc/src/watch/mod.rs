@@ -88,6 +88,13 @@ pub enum InvalidationKey {
     /// Changed database.
     db_id: DatabaseId,
   },
+  /// One database row was deleted (`DROP DATABASE`), so its cached auto-id windows must drop too.
+  DatabaseDropped {
+    /// Owning tenant.
+    tenant_id: TenantId,
+    /// Dropped database.
+    db_id: DatabaseId,
+  },
   /// One schema and every object below it changed.
   Schema {
     /// Owning tenant.

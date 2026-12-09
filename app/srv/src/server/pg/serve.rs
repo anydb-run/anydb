@@ -192,6 +192,7 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
             stop: worker_stop.clone(),
             stat_li: worker_stat,
             inv: None,
+            peer_db: None,
             is_first: local == 0,
           })
           .await

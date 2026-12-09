@@ -8,7 +8,7 @@ use anydb::{
   cluster::{EmbedClusterHook, IdleDbAction},
   instance::{DEFAULT_TENANT, InvalidationRx},
 };
-use anydb_base::{EngineKind, TimeoutBudget};
+use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget};
 use anydb_net::{
   CancelRegistry, CoreStat as ServerStat, Shutdown, TlsAcceptorSlot, TlsMode, TlsSource,
 };
@@ -18,7 +18,14 @@ use anydb_pg_server::{
   CancelCfg, IdleCancelMap, IdleSweepSlot, Server, ServerCfg, idle_cancel_map,
 };
 use anydb_tenant::LEASE_RENEW_MARGIN_MS;
-use hio::{Either, net::current_net_core, select, spawn_local, sync::AbortSource, time::sleep};
+use hio::{
+  Either,
+  chan::{MAsyncRx, MAsyncTx, mpmc},
+  net::current_net_core,
+  select, spawn_local,
+  sync::AbortSource,
+  time::sleep,
+};
 
 use super::{opener::TikvOpener, topology::WorkerCancel};
 use crate::{
@@ -35,6 +42,20 @@ const LEASE_RENEW_STEP: Duration = Duration::from_millis(LEASE_RENEW_MARGIN_MS /
 
 /// Concrete session server of one SQL worker core.
 type TikvServer = Server<EmbedSqlSession, PgReplService<EmbedReplBackend>, PgTenantAuth>;
+
+/// Cross-core database-session count or forced-termination request.
+pub(super) struct PeerDbReq {
+  pub(super) tenant_id: TenantId,
+  pub(super) db_id: DatabaseId,
+  pub(super) action: IdleDbAction,
+  pub(super) reply: MAsyncTx<mpmc::Ring<usize>>,
+}
+
+/// Multi-core sibling channel wiring for cross-core `DROP DATABASE` termination.
+pub(super) struct PeerDbBus {
+  pub(super) peer_tx_li: Vec<MAsyncTx<mpmc::Ring<PeerDbReq>>>,
+  pub(super) my_rx: MAsyncRx<mpmc::Ring<PeerDbReq>>,
+}
 
 /// Everything one SQL worker core needs to bind and serve.
 pub(super) struct WorkerCtx {
@@ -60,6 +81,8 @@ pub(super) struct WorkerCtx {
   pub(super) stat_li: Rc<RefCell<Vec<ServerStat>>>,
   /// Cross-core invalidation feed of this worker.
   pub(super) inv: Option<InvalidationRx>,
+  /// Multi-core sibling worker channel bus for cross-core `DROP DATABASE`.
+  pub(super) peer_db: Option<PeerDbBus>,
   /// First worker core owns the local socket and the admin endpoint.
   pub(super) is_first: bool,
 }
@@ -78,6 +101,7 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     stop,
     stat_li,
     inv,
+    peer_db,
     is_first,
   } = ctx;
   let core = current_net_core();
@@ -113,6 +137,52 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     }
     cnt
   }));
+  if let Some(PeerDbBus { peer_tx_li, my_rx }) = peer_db {
+    if !peer_tx_li.is_empty() {
+      engine.set_peer_db_hook(Rc::new(move |tenant_id, db_id, action| {
+        let (reply_tx, reply_rx) = mpmc::bounded_async::<usize>(peer_tx_li.len());
+        let mut sent = 0_usize;
+        for tx in &peer_tx_li {
+          let req = PeerDbReq {
+            tenant_id,
+            db_id,
+            action,
+            reply: reply_tx.clone(),
+          };
+          if tx.try_send(req).is_ok() {
+            sent += 1;
+          }
+        }
+        (sent > 0).then_some((sent, reply_rx))
+      }));
+    }
+    let peer_engine = Rc::clone(&engine);
+    let peer_stop = stop.clone();
+    spawn_local(async move {
+      while !peer_stop.hit() {
+        match select(my_rx.recv(), peer_stop.wait()).await {
+          Either::Left(Ok(req)) => match req.action {
+            IdleDbAction::Count => {
+              let _ = req
+                .reply
+                .try_send(peer_engine.local_db_session_cnt(req.tenant_id, req.db_id));
+            }
+            IdleDbAction::Terminate => {
+              let _ = peer_engine.terminate_local_db_sessions(req.tenant_id, req.db_id);
+              for _ in 0..16 {
+                if peer_engine.local_db_session_cnt(req.tenant_id, req.db_id) == 0 {
+                  break;
+                }
+                sleep(Duration::from_millis(5)).await;
+              }
+              let _ = req.reply.try_send(0);
+            }
+          },
+          Either::Left(Err(_)) | Either::Right(()) => break,
+        }
+      }
+    });
+  }
   // Plain TCP, TLS TCP and the Unix socket share one worker core and one
   // engine, so they also share the caller-provided cancel registry: a session
   // accepted on one listener has to be wakeable by whichever sibling listener

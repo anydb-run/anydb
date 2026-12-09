@@ -6,16 +6,18 @@
 //! - Synchronous local `pg_cancel_backend` skipping unnecessary `SYS_CANCEL_SIGNAL` KV writes
 
 use core::time::Duration;
-use std::{rc::Rc, str::from_utf8};
+use std::{cell::Cell, rc::Rc, str::from_utf8};
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation};
+use anydb::{
+  AnyDbConfig, EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation, cluster::IdleDbAction,
+};
 use anydb_base::{DatabaseId, EngineKind, SchemaId, TenantId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::MetaKind;
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_sysview::{Error, SetvalRequest};
-use hio::{MockRuntime, join, time::sleep};
+use hio::{MockRuntime, chan::mpmc, join, time::sleep};
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), String>;
@@ -708,6 +710,45 @@ fn concurrent_advisory_waiter_never_replays_sibling_session_sequence_values() ->
     let (wait_res, write_res) = join(wait_fut, write_and_unlock_fut).await;
     write_res?;
     assert_eq!(wait_res?.as_deref(), Some("1"));
+    Ok::<(), String>(())
+  })
+}
+
+#[test]
+fn drop_database_force_invokes_peer_core_hook_and_non_force_blocks_on_peer_sessions() -> TestResult
+{
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(async {
+    let mut f = build("peer_drop_t").await?;
+    exec_all(&mut f.admin, "CREATE DATABASE peer_db").await?;
+
+    let peer_active = Rc::new(Cell::new(true));
+    let terminate_calls = Rc::new(Cell::new(0_usize));
+    let hook_active = Rc::clone(&peer_active);
+    let hook_calls = Rc::clone(&terminate_calls);
+    f.engine.set_peer_db_hook(Rc::new(move |_tid, _db, action| {
+      let (tx, rx) = mpmc::bounded_async::<usize>(1);
+      let reply = match action {
+        IdleDbAction::Count => usize::from(hook_active.get()),
+        IdleDbAction::Terminate => {
+          hook_calls.set(hook_calls.get() + 1);
+          hook_active.set(false);
+          0
+        }
+      };
+      let _ = tx.try_send(reply);
+      Some((1, rx))
+    }));
+
+    assert_eq!(
+      exec_err(&mut f.admin, "DROP DATABASE peer_db").await?,
+      "55006"
+    );
+    assert_eq!(terminate_calls.get(), 0);
+
+    exec_all(&mut f.admin, "DROP DATABASE peer_db WITH (FORCE)").await?;
+    assert_eq!(terminate_calls.get(), 1);
+    assert!(!peer_active.get());
     Ok::<(), String>(())
   })
 }

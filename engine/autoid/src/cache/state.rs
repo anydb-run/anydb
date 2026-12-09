@@ -18,6 +18,14 @@ pub(super) struct LiveWindow {
   step: u64,
 }
 
+/// Newly reserved inclusive window paired with its commit timestamp.
+pub(super) struct InstalledWindow {
+  pub(super) start: i64,
+  pub(super) end: i64,
+  pub(super) step: u64,
+  pub(super) commit_ts: u64,
+}
+
 /// Result of probing one resident window.
 pub(super) enum Probe {
   /// The window has identifiers left inside its TTL.
@@ -204,7 +212,7 @@ impl CacheState {
     generation: u64,
     key: AutoIdKey,
     kind: AutoIdKind,
-    window: (i64, i64, u64),
+    window: InstalledWindow,
     now_ms: u64,
   ) {
     if generation != self.generation_of(key) {
@@ -213,7 +221,12 @@ impl CacheState {
       return;
     }
     self.generation_map.remove(&key);
-    let (start, end, step) = window;
+    let InstalledWindow {
+      start,
+      end,
+      step,
+      commit_ts,
+    } = window;
     let eff = self.eff_step(kind);
     if let Some(slot) = self.entry.get_mut(&key) {
       // A newer reservation must never move `next` backward, and an
@@ -225,6 +238,7 @@ impl CacheState {
       slot.batch_start = start;
       slot.step = slot.step.max(step).min(eff);
       slot.fetched_at_ms = now_ms;
+      slot.commit_ts = slot.commit_ts.max(commit_ts);
       slot.has_batch = start <= slot.end;
       return;
     }
@@ -236,6 +250,7 @@ impl CacheState {
       batch_start: start,
       step: step.min(eff).max(self.min_step),
       fetched_at_ms: now_ms,
+      commit_ts,
       has_batch: start <= end,
     };
     let old = self.entry.insert(key, slot);

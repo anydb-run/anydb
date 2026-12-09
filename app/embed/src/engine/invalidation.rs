@@ -150,7 +150,7 @@ impl EngineCtx {
           .map(i64::from_be_bytes)
       })
     {
-      self.invalidate_auto_id_seq_if_below(tenant_id.get(), db_id.get(), seq_id, wm);
+      self.invalidate_auto_id_seq_if_below(tenant_id.get(), db_id.get(), seq_id, wm, commit_ts);
       return;
     }
     self.apply_runtime_invalidation(RuntimeInvalidation::from_key(key, commit_ts));
@@ -182,10 +182,21 @@ impl EngineCtx {
           new_epoch,
         };
         self.apply_catalog_invalidation(inv);
-        self.evict_table_scope(tenant_id, db_id, table_id);
+        if new_epoch == 0 {
+          self.evict_table_scope(tenant_id, db_id, table_id);
+        } else {
+          self.evict_table_metadata(tenant_id, db_id, table_id);
+        }
         self.advance_db_epoch(tenant_id, db_id, new_epoch)
       }
       InvalidationKey::Database { tenant_id, db_id } => {
+        self
+          .apply_catalog_invalidation(CatalogInvalidation::database(tenant_id.get(), db_id.get()));
+        self.evict_db_keep_autoid(tenant_id, db_id);
+        self.dir.borrow_mut().clear_tenant_dbs_loaded(tenant_id);
+        self.advance_db_epoch(tenant_id, db_id, 0)
+      }
+      InvalidationKey::DatabaseDropped { tenant_id, db_id } => {
         self
           .apply_catalog_invalidation(CatalogInvalidation::database(tenant_id.get(), db_id.get()));
         self.evict_db_scope(tenant_id, db_id);
@@ -240,7 +251,7 @@ impl EngineCtx {
       } => {
         match watermark {
           Some(wm) => {
-            self.invalidate_auto_id_seq_if_below(tenant_id.get(), db_id.get(), seq_id, wm);
+            self.invalidate_auto_id_seq_if_below(tenant_id.get(), db_id.get(), seq_id, wm, ts);
           }
           None => self.invalidate_auto_id_seq(tenant_id.get(), db_id.get(), seq_id),
         }
@@ -312,18 +323,22 @@ impl EngineCtx {
     let _ = self.sys_id.invalidate(key);
   }
 
-  /// Drops one `SYS_AUTOID` window only if the committed watermark fell below it.
+  /// Drops one `SYS_AUTOID` window only if the committed watermark fell below it
+  /// in a commit newer than the reservation that installed this window.
   fn invalidate_auto_id_seq_if_below(
     &self,
     tenant_id: u64,
     db_id: u64,
     seq_id: u64,
     watermark: i64,
+    commit_ts: Tso,
   ) {
     let key = AutoIdKey::from_raw(tenant_id, db_id, seq_id);
     let cache = &self.auto_id.0;
-    cache.invalidate_if_watermark_below(key, watermark);
-    let _ = self.sys_id.invalidate_if_watermark_below(key, watermark);
+    cache.invalidate_if_watermark_below_at(key, watermark, commit_ts.get());
+    let _ = self
+      .sys_id
+      .invalidate_if_watermark_below_at(key, watermark, commit_ts.get());
   }
 
   /// Drops every cached auto-increment window after a full invalidation.
