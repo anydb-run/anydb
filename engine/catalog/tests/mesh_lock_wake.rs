@@ -20,6 +20,17 @@ fn release_racing_registration_wakes_the_waiter() -> TestResult {
     })
     .await;
     assert!(woke);
+    // The wake above drained the token pushed by that same release, so a second
+    // round with no new signal must park instead of replaying it.
+    let replayed = select(wake.wait_for_change(), async {
+      yield_now().await;
+      yield_now().await;
+    })
+    .await;
+    assert!(
+      matches!(replayed, Either::Right(())),
+      "the token drained by the racing release was replayed"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

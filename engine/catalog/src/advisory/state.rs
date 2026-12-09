@@ -216,6 +216,9 @@ impl LockWake for MeshLockWake {
     // before this check (observable through the generation) or after the
     // `notified` future registered below; neither order can lose the wake.
     self.notify.notified().await;
+    // The waking `signal` also pushed the durable token; drain it so the next
+    // `wait_for_change` call cannot replay it as a fresh pre-signal.
+    let _ = self.take_token();
     true
   }
 }
