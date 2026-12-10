@@ -8,6 +8,13 @@ use anydb_plugin_spi::{
   PluginHost, PluginRegistry, PluginSqlResult, PluginSqlRow, PluginVolatility, Result as SpiResult,
 };
 
+/// `SPI_execute` SELECT success status (`SPI_OK_SELECT`).
+const SPI_OK_SELECT: i32 = 5;
+/// `SPI_execute` INSERT success status (`SPI_OK_INSERT`).
+const SPI_OK_INSERT: i32 = 7;
+/// `SPI_execute` INSERT ... RETURNING success status (`SPI_OK_INSERT_RETURNING`).
+const SPI_OK_INSERT_RETURNING: i32 = 11;
+
 /// Host returning a canonical result for each fixture statement.
 #[derive(Default)]
 struct SpiHost;
@@ -83,7 +90,7 @@ fn select_statement_reports_spi_ok_select() {
   let Some(status) = status_of("SELECT 42") else {
     return;
   };
-  assert_eq!(status, 5, "SPI_OK_SELECT");
+  assert_eq!(status, SPI_OK_SELECT);
 }
 
 #[test]
@@ -91,5 +98,51 @@ fn insert_statement_reports_spi_ok_insert() {
   let Some(status) = status_of("INSERT INTO t VALUES (1)") else {
     return;
   };
-  assert_eq!(status, 7, "SPI_OK_INSERT");
+  assert_eq!(status, SPI_OK_INSERT);
+}
+
+#[test]
+fn returning_keyword_boundaries_report_the_exact_insert_status() {
+  let Some(probe) = fixture_status() else {
+    return;
+  };
+  let mut host = SpiHost;
+  // Quoted text, identifiers and comments never count, while a real trailing
+  // `RETURNING` does, regardless of case or leading trivia.
+  let case_li = [
+    ("INSERT INTO t VALUES ('returning')", SPI_OK_INSERT),
+    ("INSERT INTO t (returning_id) VALUES (1)", SPI_OK_INSERT),
+    ("INSERT INTO t (\"returning\") VALUES (1)", SPI_OK_INSERT),
+    (
+      "INSERT INTO t VALUES (1) RETURNING id",
+      SPI_OK_INSERT_RETURNING,
+    ),
+    (
+      "insert into t values (1) returning id",
+      SPI_OK_INSERT_RETURNING,
+    ),
+    ("-- returning\nINSERT INTO t VALUES (1)", SPI_OK_INSERT),
+    ("/* returning */ INSERT INTO t VALUES (1)", SPI_OK_INSERT),
+    (
+      "/* outer /* returning */ still */ INSERT INTO t VALUES (1)",
+      SPI_OK_INSERT,
+    ),
+    (
+      "-- leading\nINSERT INTO t VALUES (1) RETURNING id",
+      SPI_OK_INSERT_RETURNING,
+    ),
+    (
+      "/* leading */ INSERT INTO t VALUES (1) RETURNING id",
+      SPI_OK_INSERT_RETURNING,
+    ),
+  ];
+  for (sql, want) in case_li {
+    let value = probe
+      .eval_scalar(&[OwnedDatum::Text(sql.into())], &mut host)
+      .expect("SPI_execute fixture call");
+    let OwnedDatum::Int4(status) = value else {
+      panic!("unexpected SPI status datum: {value:?}");
+    };
+    assert_eq!(status, want, "unexpected SPI status for {sql}");
+  }
 }

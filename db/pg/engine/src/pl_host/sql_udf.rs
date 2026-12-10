@@ -22,6 +22,7 @@ use anydb_plugin_spi::{
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sysview::SequenceState;
+use hio_sync::AbortToken;
 use ihash::HashMap;
 
 use crate::{
@@ -50,6 +51,8 @@ pub(crate) struct SqlUdfReq<'a, B: KvClient = TiKvClient> {
   pub(crate) backend_pid: i32,
   pub(crate) budget: anydb_base::TimeoutBudget,
   pub(crate) now_micro: i64,
+  /// Cancellation token of the statement owning this evaluator.
+  pub(crate) abort: Option<AbortToken>,
 }
 
 /// One pre-bound `LANGUAGE sql` routine.
@@ -80,6 +83,7 @@ impl SqlUdfEval {
       backend_pid,
       budget,
       now_micro,
+      abort,
     } = req;
     let search_li = effective_search_path(Some(guc));
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
@@ -110,6 +114,7 @@ impl SqlUdfEval {
       budget,
       listening_channel_li,
       udf_eval: None,
+      abort: abort.clone(),
     });
     let mut def_map = HashMap::default();
     let tier2_li = engine.tier2.sql_function_li(auth.tenant_id, auth.db_id);
@@ -559,11 +564,7 @@ impl SqlUdfEval {
       .ok_or_else(|| plugin_err("42883", format!("function \"{name}\" does not exist")))?;
     let mut ctx = UdfPluginCtx {
       setting_li: Vec::new(),
-      aborted: self
-        .sys_host
-        .abort
-        .as_ref()
-        .is_some_and(|token| token.is_aborted()),
+      abort: self.sys_host.abort.as_ref(),
     };
     func_def
       .eval_scalar(arg_li, &mut ctx)
@@ -571,12 +572,12 @@ impl SqlUdfEval {
   }
 }
 
-struct UdfPluginCtx {
+struct UdfPluginCtx<'a> {
   setting_li: Vec<(String, String)>,
-  aborted: bool,
+  abort: Option<&'a AbortToken>,
 }
 
-impl PluginHost for UdfPluginCtx {
+impl PluginHost for UdfPluginCtx<'_> {
   fn exec_sql(
     &mut self,
     _sql: &str,
@@ -603,7 +604,7 @@ impl PluginHost for UdfPluginCtx {
   }
 
   fn is_aborted(&self) -> bool {
-    self.aborted
+    self.abort.is_some_and(AbortToken::is_aborted)
   }
 }
 

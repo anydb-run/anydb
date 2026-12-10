@@ -364,7 +364,7 @@ pub unsafe extern "C" fn spi_execute(src: *const c_char, read_only: bool, count:
 ///
 /// The scanner skips single-quoted literals, double-quoted identifiers, line
 /// comments, and nested block comments so their contents never count.
-pub(crate) fn sql_has_returning(sql: &str) -> bool {
+fn sql_has_returning(sql: &str) -> bool {
   const NEEDLE: &[u8] = b"returning";
   let bytes = sql.as_bytes();
   let mut idx = 0;
@@ -373,10 +373,7 @@ pub(crate) fn sql_has_returning(sql: &str) -> bool {
       b'\'' => idx = skip_single_quoted(bytes, idx + 1),
       b'"' => idx = skip_double_quoted(bytes, idx + 1),
       b'-' if bytes.get(idx + 1) == Some(&b'-') => {
-        idx += 2;
-        while idx < bytes.len() && bytes[idx] != b'\n' {
-          idx += 1;
-        }
+        idx = skip_line_comment(bytes, idx + 2);
       }
       b'/' if bytes.get(idx + 1) == Some(&b'*') => {
         idx = skip_block_comment(bytes, idx + 2);
@@ -427,6 +424,14 @@ fn skip_double_quoted(bytes: &[u8], mut idx: usize) -> usize {
   idx
 }
 
+/// Skips a `-- ...` line comment, stopping before the newline.
+fn skip_line_comment(bytes: &[u8], mut idx: usize) -> usize {
+  while idx < bytes.len() && bytes[idx] != b'\n' {
+    idx += 1;
+  }
+  idx
+}
+
 /// Skips a `/* ... */` comment, including nested comments.
 fn skip_block_comment(bytes: &[u8], mut idx: usize) -> usize {
   let mut depth = 1usize;
@@ -447,6 +452,24 @@ fn skip_block_comment(bytes: &[u8], mut idx: usize) -> usize {
   idx
 }
 
+/// Skips leading whitespace, `--` line comments and nested `/* ... */` block comments.
+fn skip_leading_trivia(bytes: &[u8], mut idx: usize) -> usize {
+  loop {
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+      idx += 1;
+    }
+    if bytes.get(idx) == Some(&b'-') && bytes.get(idx + 1) == Some(&b'-') {
+      idx = skip_line_comment(bytes, idx + 2);
+      continue;
+    }
+    if bytes.get(idx) == Some(&b'/') && bytes.get(idx + 1) == Some(&b'*') {
+      idx = skip_block_comment(bytes, idx + 2);
+      continue;
+    }
+    return idx;
+  }
+}
+
 /// Whether `keyword` at `start..end` is not part of a longer identifier.
 fn sql_word_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
   let left_ok = start == 0 || !sql_word_byte(bytes[start - 1]);
@@ -463,8 +486,10 @@ fn sql_word_byte(byte: u8) -> bool {
 fn spi_status_code(sql: &str, row_cnt: usize, processed: u64) -> c_int {
   let has_row = row_cnt > 0;
   let has_returning = sql_has_returning(sql);
-  // Zero-alloc verb prefix check: only the leading token is lowercased.
-  let verb_src = sql.trim_start();
+  // Zero-alloc verb prefix check: leading comments are skipped and only the leading token is
+  // lowercased.
+  let start = skip_leading_trivia(sql.as_bytes(), 0);
+  let verb_src = sql.get(start..).unwrap_or_default();
   let verb_len = verb_src
     .find(|ch: char| ch.is_whitespace() || ch == '(')
     .unwrap_or(verb_src.len());
