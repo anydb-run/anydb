@@ -128,7 +128,14 @@ impl CoprBatch {
   pub fn reserve_row_li(&mut self, row_cnt: usize, handle_byte_cnt: usize) {
     self.value_li.reserve(row_cnt.saturating_mul(self.col_cnt));
     self.handle_buf.reserve(handle_byte_cnt);
-    self.handle_off.reserve(row_cnt);
+    // The first row also pushes the leading zero sentinel.
+    self
+      .handle_off
+      .reserve(if self.handle_off.is_empty() && row_cnt > 0 {
+        row_cnt.saturating_add(1)
+      } else {
+        row_cnt
+      });
   }
 
   /// Declares the output width of a batch that does not hold rows with a
@@ -151,6 +158,11 @@ impl CoprBatch {
     {
       return Err(KvError::Coprocessor(
         "batch handle offsets must start at zero",
+      ));
+    }
+    if self.handle_off.windows(2).any(|pair| pair[0] > pair[1]) {
+      return Err(KvError::Coprocessor(
+        "batch handle offsets must be non-decreasing",
       ));
     }
     if self.handle_off.is_empty() && (!self.value_li.is_empty() || !self.handle_buf.is_empty()) {
@@ -343,53 +355,59 @@ impl CoprBatch {
     }
   }
 
-  /// Retains the rows accepted by `keep` by moving values in place.
+  /// Retains the rows accepted by `keep` by compacting the flat buffers in
+  /// place.
   pub fn retain_row_li(&mut self, keep: impl FnMut(CoprRowRef<'_>) -> bool) -> KvResult<()> {
+    self.check_layout()?;
     let row_cnt = self.row_cnt();
     if row_cnt == 0 {
       return Ok(());
     }
     let mut keep_li = Vec::with_capacity(row_cnt);
     keep_li.extend(self.row_li_iter().map(keep));
-    if keep_li.iter().all(|keep| *keep) {
+    let kept_cnt = keep_li.iter().filter(|keep| **keep).count();
+    if kept_cnt == row_cnt {
       return Ok(());
     }
-    let value_li = take(&mut self.value_li);
-    let handle_buf = take(&mut self.handle_buf);
-    let handle_off = take(&mut self.handle_off);
-    self.value_li.reserve(value_li.len());
-    self.handle_buf.reserve(handle_buf.len());
-    let mut new_off = Vec::with_capacity(handle_off.len());
-    new_off.push(0);
-    let mut value_iter = value_li.into_iter();
+    if kept_cnt == 0 {
+      // Match `truncate_row_li(0)` byte for byte: no sentinel remains.
+      self.value_li.clear();
+      self.handle_buf.clear();
+      self.handle_off.clear();
+      return Ok(());
+    }
+    let col_cnt = self.col_cnt;
+    let mut value_pos = 0;
+    let mut handle_pos = 0;
+    let mut row_pos = 0;
     for (index, keep) in keep_li.iter().copied().enumerate() {
-      let col_li = value_iter.by_ref().take(self.col_cnt);
       if !keep {
-        let _ = col_li.count();
         continue;
       }
-      self.value_li.extend(col_li);
-      let start = handle_off
-        .get(index)
-        .copied()
-        .map_or(0, |offset| usize::try_from(offset).unwrap_or(0));
-      let end = handle_off
-        .get(index + 1)
-        .copied()
-        .map_or(handle_buf.len(), |offset| {
-          usize::try_from(offset).unwrap_or(handle_buf.len())
-        });
-      self
-        .handle_buf
-        .extend_from_slice(handle_buf.get(start..end).unwrap_or_default());
-      new_off.push(self.handle_end(0)?);
+      let start = self.handle_off[index] as usize;
+      let end = self.handle_off[index + 1] as usize;
+      let src = index * col_cnt;
+      for col in 0..col_cnt {
+        self.value_li.swap(value_pos, src + col);
+        value_pos += 1;
+      }
+      self.handle_buf.copy_within(start..end, handle_pos);
+      handle_pos += end - start;
+      row_pos += 1;
+      // Reading and writing the same slot is safe because the write cursor
+      // never overtakes the row cursor.
+      self.handle_off[row_pos] = u32::try_from(handle_pos)
+        .map_err(|_| KvError::Coprocessor("batch handle buffer exceeds u32::MAX"))?;
     }
-    self.handle_off = new_off;
+    self.value_li.truncate(value_pos);
+    self.handle_buf.truncate(handle_pos);
+    self.handle_off.truncate(row_pos + 1);
     Ok(())
   }
 
   /// Reverses the row order by swapping values and rebuilding handles.
   pub fn reverse_row_li(&mut self) -> KvResult<()> {
+    self.check_layout()?;
     let row_cnt = self.row_cnt();
     if row_cnt < 2 {
       return Ok(());
@@ -409,19 +427,9 @@ impl CoprBatch {
     self.handle_off = Vec::with_capacity(handle_off.len());
     self.handle_off.push(0);
     for index in (0..row_cnt).rev() {
-      let start = handle_off
-        .get(index)
-        .copied()
-        .map_or(0, |offset| usize::try_from(offset).unwrap_or(0));
-      let end = handle_off
-        .get(index + 1)
-        .copied()
-        .map_or(handle_buf.len(), |offset| {
-          usize::try_from(offset).unwrap_or(handle_buf.len())
-        });
-      self
-        .handle_buf
-        .extend_from_slice(handle_buf.get(start..end).unwrap_or_default());
+      let start = handle_off[index] as usize;
+      let end = handle_off[index + 1] as usize;
+      self.handle_buf.extend_from_slice(&handle_buf[start..end]);
       self.handle_off.push(self.handle_end(0)?);
     }
     Ok(())

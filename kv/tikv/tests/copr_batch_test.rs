@@ -22,11 +22,11 @@ fn batch_of(row_cnt: i64) -> Result<CoprBatch, KvError> {
   Ok(batch)
 }
 
-fn handles(batch: &CoprBatch) -> Vec<&[u8]> {
+fn handle_li(batch: &CoprBatch) -> Vec<&[u8]> {
   batch.row_li_iter().map(|row| row.handle).collect()
 }
 
-fn values(batch: &CoprBatch) -> Vec<i64> {
+fn value_li(batch: &CoprBatch) -> Vec<i64> {
   batch
     .row_li_iter()
     .filter_map(|row| row.col_li.first().and_then(CoprValue::as_i64))
@@ -39,8 +39,8 @@ fn push_row_establishes_width_and_accumulates_handle_offsets() -> TestResult {
   assert_eq!(batch.col_cnt, 2);
   assert_eq!(batch.row_cnt(), 3);
   assert_eq!(batch.handle_off, [0, 2, 4, 6]);
-  assert_eq!(handles(&batch), [b"h0", b"h1", b"h2"]);
-  assert_eq!(values(&batch), [0, 1, 2]);
+  assert_eq!(handle_li(&batch), [b"h0", b"h1", b"h2"]);
+  assert_eq!(value_li(&batch), [0, 1, 2]);
   batch.check_layout()?;
   Ok(())
 }
@@ -51,12 +51,12 @@ fn appending_the_first_non_empty_batch_moves_its_rows() -> TestResult {
   out.append(batch_of(2)?)?;
   assert_eq!(out.col_cnt, 2);
   assert_eq!(out.row_cnt(), 2);
-  assert_eq!(handles(&out), [b"h0", b"h1"]);
+  assert_eq!(handle_li(&out), [b"h0", b"h1"]);
 
   // A second batch is appended behind the first and keeps every offset valid.
   out.append(batch_of(2)?)?;
   assert_eq!(out.row_cnt(), 4);
-  assert_eq!(handles(&out), [b"h0", b"h1", b"h0", b"h1"]);
+  assert_eq!(handle_li(&out), [b"h0", b"h1", b"h0", b"h1"]);
   assert_eq!(out.handle_off, [0, 2, 4, 6, 8]);
   out.check_layout()?;
   Ok(())
@@ -132,24 +132,24 @@ fn zero_width_rows_cannot_be_followed_by_values() -> TestResult {
 fn truncate_drain_retain_and_reverse_keep_the_layout_flat() -> TestResult {
   let mut batch = batch_of(5)?;
   batch.truncate_row_li(3);
-  assert_eq!(values(&batch), [0, 1, 2]);
+  assert_eq!(value_li(&batch), [0, 1, 2]);
   assert_eq!(batch.handle_off, [0, 2, 4, 6]);
   batch.check_layout()?;
 
   batch.drain_prefix_row_li(1);
-  assert_eq!(values(&batch), [1, 2]);
+  assert_eq!(value_li(&batch), [1, 2]);
   assert_eq!(batch.handle_off, [0, 2, 4]);
   batch.check_layout()?;
 
   batch.retain_row_li(|row| row.col_li.first().and_then(CoprValue::as_i64) == Some(2))?;
-  assert_eq!(values(&batch), [2]);
-  assert_eq!(handles(&batch), [b"h2"]);
+  assert_eq!(value_li(&batch), [2]);
+  assert_eq!(handle_li(&batch), [b"h2"]);
   batch.check_layout()?;
 
   let mut reversed = batch_of(4)?;
   reversed.reverse_row_li()?;
-  assert_eq!(values(&reversed), [3, 2, 1, 0]);
-  assert_eq!(handles(&reversed), [b"h3", b"h2", b"h1", b"h0"]);
+  assert_eq!(value_li(&reversed), [3, 2, 1, 0]);
+  assert_eq!(handle_li(&reversed), [b"h3", b"h2", b"h1", b"h0"]);
   assert_eq!(reversed.handle_off, [0, 2, 4, 6, 8]);
   reversed.check_layout()?;
 
@@ -159,6 +159,53 @@ fn truncate_drain_retain_and_reverse_keep_the_layout_flat() -> TestResult {
   assert!(emptied.value_li.is_empty());
   assert!(emptied.handle_off.is_empty());
   emptied.check_layout()?;
+  Ok(())
+}
+
+#[test]
+fn retain_compacts_the_flat_buffers_in_place() -> TestResult {
+  let mut batch = batch_of(5)?;
+  let value_ptr = batch.value_li.as_ptr();
+  let handle_ptr = batch.handle_buf.as_ptr();
+  let off_ptr = batch.handle_off.as_ptr();
+  batch.retain_row_li(|row| {
+    row
+      .col_li
+      .first()
+      .and_then(CoprValue::as_i64)
+      .is_some_and(|value| value % 2 == 1)
+  })?;
+  assert_eq!(value_li(&batch), [1, 3]);
+  assert_eq!(handle_li(&batch), [b"h1", b"h3"]);
+  assert_eq!(batch.handle_off, [0, 2, 4]);
+  // Compaction reuses the original buffers instead of allocating new ones.
+  assert_eq!(batch.value_li.as_ptr(), value_ptr);
+  assert_eq!(batch.handle_buf.as_ptr(), handle_ptr);
+  assert_eq!(batch.handle_off.as_ptr(), off_ptr);
+  batch.check_layout()?;
+  Ok(())
+}
+
+#[test]
+fn retain_dropping_every_row_matches_an_empty_batch() -> TestResult {
+  let mut truncated = batch_of(3)?;
+  truncated.truncate_row_li(0);
+  let mut retained = batch_of(3)?;
+  retained.retain_row_li(|_| false)?;
+  assert_eq!(retained, truncated);
+  assert_eq!(retained, CoprBatch::with_col_cnt(2));
+  assert!(retained.value_li.is_empty());
+  assert!(retained.handle_buf.is_empty());
+  assert!(retained.handle_off.is_empty());
+  retained.check_layout()?;
+
+  // A zero-width batch clears back to the default empty batch.
+  let mut zero = CoprBatch::default();
+  zero.push_row(b"a", [])?;
+  zero.push_row(b"b", [])?;
+  zero.retain_row_li(|_| false)?;
+  assert_eq!(zero, CoprBatch::default());
+  zero.check_layout()?;
   Ok(())
 }
 
@@ -210,5 +257,22 @@ fn inconsistent_layout_is_reported() -> TestResult {
     ..CoprBatch::default()
   };
   assert!(matches!(batch.check_layout(), Err(KvError::Coprocessor(_))));
+  let mut batch = CoprBatch {
+    col_cnt: 1,
+    value_li: vec![CoprValue::Int(1), CoprValue::Int(2)],
+    handle_buf: b"h".to_vec(),
+    handle_off: vec![0, 2, 1],
+    ..CoprBatch::default()
+  };
+  assert!(matches!(batch.check_layout(), Err(KvError::Coprocessor(_))));
+  // Row transforms validate the layout before touching the public buffers.
+  assert!(matches!(
+    batch.retain_row_li(|_| true),
+    Err(KvError::Coprocessor(_))
+  ));
+  assert!(matches!(
+    batch.reverse_row_li(),
+    Err(KvError::Coprocessor(_))
+  ));
   Ok(())
 }
