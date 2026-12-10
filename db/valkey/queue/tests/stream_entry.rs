@@ -656,12 +656,11 @@ fn del_enqueues_one_version_gc_task() {
   let value = cluster
     .get_value(&keyspace.pack(&task_key), cluster.tso_one())
     .unwrap();
-  let task = GcTask::from_key(&task_key).unwrap();
-  assert_eq!(task.tenant_id, tenant());
-  assert_eq!(task.db_id, db());
-  assert_eq!(task.version, meta.version);
-  assert_eq!(
-    GcTask::decode(&value).unwrap().enqueued_ts,
-    tso_physical_ms(cluster.tso_one())
-  );
+  let task = GcTask::decode(&value).unwrap();
+  // The ordered key must agree with the complete task carried by the value.
+  assert_eq!(task.key(), task_key);
+  assert_eq!(task.tenant_id.get(), tenant().get());
+  assert_eq!(task.db_id.get(), db().get());
+  assert_eq!(task.version.get(), meta.version);
+  assert_eq!(task.enqueued_ts.get(), tso_physical_ms(cluster.tso_one()));
 }
