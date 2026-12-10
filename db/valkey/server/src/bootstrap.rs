@@ -17,7 +17,6 @@ use anydb_net::Shutdown;
 use anydb_tenant::{
   EnabledEngineSet, EngineAllocation, Error as TenantError, TenantMeta, TenantRole,
 };
-use getrandom::fill as fill_random;
 use hio::time::sleep;
 use hipstr::LocalHipStr;
 use ihash::hash64;
@@ -55,7 +54,6 @@ pub struct ValkeyBootstrapReq<'a> {
 }
 
 /// Derives the deterministic tenant identifier matching PostgreSQL seeding.
-/// Derives the deterministic tenant identifier of a routing name.
 #[must_use]
 pub fn seed_tenant_id(name: &str) -> TenantId {
   let mut raw = Vec::with_capacity("tenant@".len() + name.len());
@@ -68,7 +66,7 @@ pub fn seed_tenant_id(name: &str) -> TenantId {
 ///
 /// `RoleId(1)` is only a preference: an operator may already have used it for
 /// another role, so the probe walks a deterministic window from it upward.
-async fn default_role_id<B: KvClient>(
+async fn default_role_id<B: KvClient + 'static>(
   store: &ValkeyTenantStore<B>,
   tenant_id: TenantId,
   budget: TimeoutBudget,
@@ -89,7 +87,7 @@ async fn default_role_id<B: KvClient>(
 }
 
 /// Performs one idempotent bootstrap pass without overwriting existing rows.
-async fn bootstrap_once<B: KvClient>(
+async fn bootstrap_once<B: KvClient + 'static>(
   store: &ValkeyTenantStore<B>,
   req: &ValkeyBootstrapReq<'_>,
 ) -> TenantResult<()> {
@@ -188,18 +186,19 @@ fn retryable(err: &TenantError) -> bool {
   }
 }
 
+/// Odd golden-ratio step of the deterministic bootstrap jitter sequence.
+const BOOTSTRAP_JITTER_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+
 /// Sleeps one bounded, fully jittered delay before the next attempt.
+///
+/// The jitter is a deterministic PRNG step over the attempt number, so a
+/// failed entropy source can never collapse the delay to its bare lower bound.
 async fn backoff(attempt: u32) {
   let ceiling = BOOTSTRAP_RETRY_BASE_MS
     .checked_shl(attempt.min(5))
     .unwrap_or(BOOTSTRAP_RETRY_CAP_MS)
     .min(BOOTSTRAP_RETRY_CAP_MS);
-  let mut raw = [0_u8; 8];
-  let jitter = if fill_random(&mut raw).is_ok() {
-    u64::from_le_bytes(raw)
-  } else {
-    0
-  };
+  let jitter = BOOTSTRAP_JITTER_STEP.wrapping_mul(u64::from(attempt).wrapping_add(1));
   sleep(Duration::from_millis(1 + jitter % ceiling)).await;
 }
 
@@ -212,7 +211,7 @@ async fn backoff(attempt: u32) {
 ///
 /// Returns the first fatal control-plane error, [`BaseError::Canceled`] once
 /// `stop` is hit, or the last retryable error when the attempt budget ends.
-pub async fn bootstrap_default_valkey<B: KvClient>(
+pub async fn bootstrap_default_valkey<B: KvClient + 'static>(
   store: &ValkeyTenantStore<B>,
   req: &ValkeyBootstrapReq<'_>,
   stop: &Shutdown,

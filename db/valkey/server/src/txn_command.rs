@@ -28,7 +28,7 @@ use crate::{
   session::ValkeySession,
 };
 
-impl<B: KvClient> ValkeyServer<B> {
+impl<B: KvClient + 'static> ValkeyServer<B> {
   /// Rejects or queues one command received inside `MULTI`.
   pub(crate) fn cmd_queue(
     &self,
@@ -92,7 +92,7 @@ impl<B: KvClient> ValkeyServer<B> {
       )?;
       return Ok(SessionControl::Continue);
     }
-    if self.watch.borrow().changed(&session.txn.watch_li) {
+    if self.watch_changed(&session.txn.watch_li).await? {
       session.txn.clear();
       match session.version {
         RespVersion::Resp2 => put_array_len(out, None)?,
@@ -132,7 +132,7 @@ impl<B: KvClient> ValkeyServer<B> {
   }
 
   /// Serves `WATCH key [key ...]`.
-  pub(crate) fn cmd_watch(
+  pub(crate) async fn cmd_watch(
     &self,
     session: &mut ValkeySession,
     list: &CmdArgList<'_>,
@@ -151,8 +151,12 @@ impl<B: KvClient> ValkeyServer<B> {
       .identity
       .as_ref()
       .map_or(TenantId::new(0), |identity| identity.tenant_id);
-    for key in key_li {
-      session.txn.watch(tenant_id, session.db_id, key.as_bytes());
+    let owned_li: Vec<Vec<u8>> = key_li.iter().map(|key| key.as_bytes().to_vec()).collect();
+    let version_li = self
+      .load_key_version_li(tenant_id, session.db_id, &owned_li)
+      .await?;
+    for (key, version) in owned_li.iter().zip(version_li) {
+      session.txn.watch(tenant_id, session.db_id, key, version);
     }
     put_ok(out)?;
     Ok(SessionControl::Continue)

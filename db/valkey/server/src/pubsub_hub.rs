@@ -357,7 +357,7 @@ fn matching_name_li(
     .collect()
 }
 
-impl<B: KvClient> ValkeyServer<B> {
+impl<B: KvClient + 'static> ValkeyServer<B> {
   /// Links two worker cores so they exchange published messages.
   pub fn link_mesh(&self, other: &Self) {
     if Rc::ptr_eq(&self.mesh_in, &other.mesh_in) {

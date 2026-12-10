@@ -21,10 +21,18 @@ use crate::{
   txn::TxnState,
 };
 
-/// Upper bound of one dehydrated overlay.
+/// Upper bound of one dehydrated overlay slot.
 pub const OVERLAY_MAX_BYTE: usize = 112;
 /// Upper bound of one `CLIENT SETNAME` value.
 pub const CLIENT_NAME_MAX_BYTE: usize = 64;
+/// Format tag of one idle-session overlay.
+const IDLE_OVERLAY_TAG: u8 = 1;
+/// Overlay flag: the deployment default user still requires an explicit `AUTH`.
+const IDLE_FLAG_AUTH_REQUIRED: u8 = 1 << 0;
+/// Overlay flag: the transport negotiated TLS.
+const IDLE_FLAG_TLS: u8 = 1 << 1;
+/// Fixed width of one idle overlay, before the optional stamp, SNI and name.
+const IDLE_OVERLAY_FIXED_BYTE: usize = 84;
 
 /// Active Valkey session state independent of the transport.
 pub struct ValkeySession {
@@ -239,20 +247,61 @@ impl ValkeySession {
     Some(slice)
   }
 
-  /// Encodes the mutable session state into a compact overlay.
+  /// Encodes the mutable session state into a compact idle overlay.
+  ///
+  /// The parked slot keeps only shared handles and scalars, so the complete
+  /// [`ValkeySession`] is released at the idle boundary and rebuilt from this
+  /// payload when the connection resumes.
   #[must_use]
-  pub fn encode_overlay(&self) -> Vec<u8> {
+  pub fn encode_idle_overlay(&self) -> Vec<u8> {
     let name_len = self
       .client_name
       .as_ref()
       .map_or(0, |name| name.as_str().len().min(CLIENT_NAME_MAX_BYTE));
-    let mut out = Vec::with_capacity(18 + name_len);
+    let sni_len = self
+      .sni
+      .as_ref()
+      .map_or(0, |sni| sni.as_str().len().min(CLIENT_NAME_MAX_BYTE));
+    let stamp_present = self.acl_sync_stamp.is_some();
+    let mut out = Vec::with_capacity(
+      IDLE_OVERLAY_FIXED_BYTE + if stamp_present { 16 } else { 0 } + sni_len + name_len,
+    );
+    out.push(IDLE_OVERLAY_TAG);
     out.push(match self.version {
       RespVersion::Resp2 => 2,
       RespVersion::Resp3 => 3,
     });
+    let mut flags = 0_u8;
+    if self.auth_required {
+      flags |= IDLE_FLAG_AUTH_REQUIRED;
+    }
+    if self.is_tls {
+      flags |= IDLE_FLAG_TLS;
+    }
+    out.push(flags);
+    out.push(u8::from(stamp_present));
     out.extend_from_slice(&self.db_id.get().to_le_bytes());
-    out.extend_from_slice(&self.client_id.to_le_bytes());
+    out.extend_from_slice(&self.node_id.to_le_bytes());
+    for ms in [
+      self.effective.statement_ms,
+      self.effective.transaction_ms,
+      self.effective.idle_in_txn_ms,
+      self.effective.lock_ms,
+      self.effective.idle_session_ms,
+      self.effective.lock_ttl_cap_ms,
+    ] {
+      out.extend_from_slice(&ms.to_le_bytes());
+    }
+    out.extend_from_slice(&self.token);
+    if let Some((tenant_id, stamp)) = self.acl_sync_stamp {
+      out.extend_from_slice(&tenant_id.get().to_le_bytes());
+      out.extend_from_slice(&stamp.to_le_bytes());
+    }
+    out.push(sni_len as u8);
+    if let Some(sni) = &self.sni {
+      let raw = sni.as_str().as_bytes();
+      out.extend_from_slice(&raw[..sni_len.min(raw.len())]);
+    }
     out.push(name_len as u8);
     if let Some(name) = &self.client_name {
       let raw = name.as_str().as_bytes();
@@ -261,67 +310,37 @@ impl ValkeySession {
     out
   }
 
-  /// Drops the mutable state already captured by an overlay.
-  pub fn clear_dehydrated(&mut self) {
-    self.version = RespVersion::Resp2;
-    self.db_id = DatabaseId::new(0);
-    self.db_name = LocalHipStr::borrowed("0");
-    self.client_name = None;
-  }
-
-  /// Restores an overlay produced by [`Self::encode_overlay`].
-  ///
-  /// # Errors
-  ///
-  /// Returns [`Error::Protocol`] for a truncated or trailing payload.
-  pub fn restore_overlay(&mut self, payload: &[u8]) -> Result<()> {
-    if payload.len() < 18 {
-      return Err(Error::Protocol("truncated session overlay"));
+  /// Rebuilds an active session from one parked light handle and overlay.
+  #[must_use]
+  pub(crate) fn from_idle(
+    identity: Option<SessionIdentity>,
+    policy: AclPolicy,
+    client_id: u64,
+    driver_id: u64,
+    peer: Option<SocketAddr>,
+    state: IdleOverlay,
+  ) -> Self {
+    let mut session = Self::new(state.version, client_id, state.token, state.node_id);
+    if let Some(identity) = &identity {
+      session.usage.tenant_id = identity.tenant_id.get();
+      session.usage.role_id = identity.role_id.get();
     }
-    let version = match payload[0] {
-      2 => RespVersion::Resp2,
-      3 => RespVersion::Resp3,
-      _ => return Err(Error::Protocol("invalid session overlay dialect")),
-    };
-    let db_id = u64::from_le_bytes([
-      payload[1], payload[2], payload[3], payload[4], payload[5], payload[6], payload[7],
-      payload[8],
-    ]);
-    let client_id = u64::from_le_bytes([
-      payload[9],
-      payload[10],
-      payload[11],
-      payload[12],
-      payload[13],
-      payload[14],
-      payload[15],
-      payload[16],
-    ]);
-    let name_len = usize::from(payload[17]);
-    let name_end = 18_usize
-      .checked_add(name_len)
-      .ok_or(Error::Protocol("session overlay overflow"))?;
-    let name = payload
-      .get(18..name_end)
-      .ok_or(Error::Protocol("truncated session overlay name"))?;
-    if name_end != payload.len() {
-      return Err(Error::Protocol("trailing session overlay bytes"));
-    }
-    self.version = version;
-    self.db_id = DatabaseId::new(db_id);
+    session.identity = identity;
+    session.policy = policy;
+    session.db_id = state.db_id;
     let mut buf = ItoaBuffer::new();
-    self.db_name = LocalHipStr::from(buf.format(db_id));
-    self.usage.db_id = db_id;
-    self.sync_identity_db();
-    self.client_id = client_id;
-    self.client_name = if name_len == 0 {
-      None
-    } else {
-      Some(LocalHipStr::from(
-        String::from_utf8_lossy(name).into_owned(),
-      ))
-    };
-    Ok(())
+    session.db_name = LocalHipStr::from(buf.format(state.db_id.get()));
+    session.client_name = state.client_name;
+    session.sni = state.sni;
+    session.peer = peer;
+    session.driver_id = driver_id;
+    session.is_tls = state.is_tls;
+    session.auth_required = state.auth_required;
+    session.effective = state.effective;
+    session.usage.db_id = state.db_id.get();
+    session.acl_sync_stamp = state.acl_sync_stamp;
+    session.sync_identity_db();
+    session
   }
 
   /// Tenant, database and role of the accumulated usage window.
@@ -354,4 +373,121 @@ impl ValkeySession {
     usage.window_start_ms = now_ms();
     self.usage = usage;
   }
+}
+
+/// Mutable state recovered from one idle overlay.
+#[derive(Debug, Clone)]
+pub(crate) struct IdleOverlay {
+  /// Negotiated RESP dialect.
+  pub version: RespVersion,
+  /// Selected logical database.
+  pub db_id: DatabaseId,
+  /// Cluster node identifier stamped into usage slices.
+  pub node_id: u64,
+  /// Per-connection cancel secret.
+  pub token: [u8; 16],
+  /// Four-level effective timeouts.
+  pub effective: EffectiveTimeout,
+  /// Client name set through `CLIENT SETNAME`.
+  pub client_name: Option<LocalHipStr<'static>>,
+  /// TLS SNI host captured during the handshake.
+  pub sni: Option<LocalHipStr<'static>>,
+  /// Whether the deployment default user requires an explicit `AUTH`.
+  pub auth_required: bool,
+  /// Whether the transport negotiated TLS.
+  pub is_tls: bool,
+  /// Per-session `(TenantId, timestamp_ms)` stamp for handshake ACL dedup.
+  pub acl_sync_stamp: Option<(TenantId, u64)>,
+}
+
+/// Decodes one idle overlay produced by [`ValkeySession::encode_idle_overlay`].
+///
+/// # Errors
+///
+/// Returns [`Error::Protocol`] for a truncated, trailing or malformed payload.
+pub(crate) fn decode_idle_overlay(payload: &[u8]) -> Result<IdleOverlay> {
+  if payload.len() < IDLE_OVERLAY_FIXED_BYTE || payload[0] != IDLE_OVERLAY_TAG {
+    return Err(Error::Protocol("truncated session overlay"));
+  }
+  let version = match payload[1] {
+    2 => RespVersion::Resp2,
+    3 => RespVersion::Resp3,
+    _ => return Err(Error::Protocol("invalid session overlay dialect")),
+  };
+  let flags = payload[2];
+  let stamp_present = payload[3];
+  let db_id = read_u64(payload, 4)?;
+  let node_id = read_u64(payload, 12)?;
+  let effective = EffectiveTimeout {
+    statement_ms: read_u64(payload, 20)?,
+    transaction_ms: read_u64(payload, 28)?,
+    idle_in_txn_ms: read_u64(payload, 36)?,
+    lock_ms: read_u64(payload, 44)?,
+    idle_session_ms: read_u64(payload, 52)?,
+    lock_ttl_cap_ms: read_u64(payload, 60)?,
+  };
+  let token = payload
+    .get(68..84)
+    .ok_or(Error::Protocol("truncated session overlay token"))?
+    .try_into()
+    .map_err(|_| Error::Protocol("truncated session overlay token"))?;
+  let mut pos = IDLE_OVERLAY_FIXED_BYTE;
+  let acl_sync_stamp = if stamp_present != 0 {
+    let tenant_id = read_u64(payload, pos)?;
+    let stamp = read_u64(payload, pos + 8)?;
+    pos += 16;
+    Some((TenantId::new(tenant_id), stamp))
+  } else {
+    None
+  };
+  let (sni, next) = read_text(payload, pos)?;
+  pos = next;
+  let (client_name, next) = read_text(payload, pos)?;
+  if next != payload.len() {
+    return Err(Error::Protocol("trailing session overlay bytes"));
+  }
+  Ok(IdleOverlay {
+    version,
+    db_id: DatabaseId::new(db_id),
+    node_id,
+    token,
+    effective,
+    client_name,
+    sni,
+    auth_required: flags & IDLE_FLAG_AUTH_REQUIRED != 0,
+    is_tls: flags & IDLE_FLAG_TLS != 0,
+    acl_sync_stamp,
+  })
+}
+
+/// Reads one little-endian `u64` at `offset`.
+fn read_u64(payload: &[u8], offset: usize) -> Result<u64> {
+  let raw: [u8; 8] = payload
+    .get(offset..offset + 8)
+    .ok_or(Error::Protocol("truncated session overlay"))?
+    .try_into()
+    .map_err(|_| Error::Protocol("truncated session overlay"))?;
+  Ok(u64::from_le_bytes(raw))
+}
+
+/// Reads one length-prefixed text field and returns the next offset.
+fn read_text(payload: &[u8], offset: usize) -> Result<(Option<LocalHipStr<'static>>, usize)> {
+  let len = usize::from(
+    *payload
+      .get(offset)
+      .ok_or(Error::Protocol("truncated session overlay text"))?,
+  );
+  let start = offset + 1;
+  let end = start
+    .checked_add(len)
+    .ok_or(Error::Protocol("session overlay overflow"))?;
+  let raw = payload
+    .get(start..end)
+    .ok_or(Error::Protocol("truncated session overlay text"))?;
+  let text = if len == 0 {
+    None
+  } else {
+    Some(LocalHipStr::from(String::from_utf8_lossy(raw).into_owned()))
+  };
+  Ok((text, end))
 }

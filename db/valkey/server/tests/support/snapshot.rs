@@ -11,6 +11,66 @@ use anydb_tenant::{
   AclRecord, EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot,
   TiKvTenantStore,
 };
+
+/// Builds a plane seeded with `tenant` and a `default` Valkey role.
+///
+/// This in-memory snapshot exists only for the deterministic daemon and the
+/// multi-peer HA suites; a production listener loads `<prefix>_sys` instead.
+#[must_use]
+pub fn seeded_auth(
+  cap: usize,
+  store: MockTenantStore,
+  tenant: &str,
+  password: Option<&str>,
+  cluster_node_id: u32,
+  core_id: u32,
+) -> MockAuthPlane {
+  let auth = ValkeyAuth::with_tikv_node(cap, store, cluster_node_id, core_id)
+    .expect("auth plane")
+    .with_default_tenant(tenant.to_owned());
+  let tenant_id = TenantId::new(1);
+  let mut enabled = EnabledEngineSet::NONE;
+  enabled.insert(EngineKind::Valkey);
+  let credential = match password {
+    Some(pw) if !pw.is_empty() => AuthCredential::ValkeySha256(sha256(pw.as_bytes())),
+    _ => AuthCredential::None,
+  };
+  auth
+    .install_snapshot(TenantSnapshot {
+      meta: TenantMeta {
+        tenant_id,
+        name: LocalHipStr::from(tenant.to_owned()),
+        timeout_ceiling: TimeoutCeiling::default(),
+        max_conn: 0,
+        require_tls: false,
+        enabled_engine_set: enabled,
+      },
+      commit_ts: Tso::ZERO,
+      allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
+      role_li: vec![TenantRole {
+        tenant_id,
+        engine: EngineKind::Valkey,
+        role_id: RoleId::new(1),
+        pg_oid: 10,
+        name: LocalHipStr::from("default"),
+        scope: RoleScope::TenantAdmin,
+        allowed_db_id: None,
+        can_create_db: false,
+        can_create_role: false,
+        can_replicate: false,
+        credential,
+        bypass_rls: false,
+        can_login: true,
+        timeout_ceiling: TimeoutCeiling::default(),
+        conn_limit: -1,
+        valid_until_us: None,
+      }],
+      acl_li: Vec::new(),
+      binding_li: Vec::new(),
+    })
+    .expect("seeded snapshot");
+  auth
+}
 use anydb_valkey_server::{ValkeyAuth, ValkeyAuthPlane, ValkeyServer, ValkeyTenantStore, sha256};
 use anydb_valkey_store::ValkeyKeyspace;
 use hipstr::LocalHipStr;

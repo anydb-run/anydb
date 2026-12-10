@@ -251,3 +251,69 @@ async fn flushall_requires_an_unrestricted_database_scope() {
     text(&out)
   );
 }
+
+#[hio::test]
+async fn set_commands_round_trip() {
+  let server = mock_server();
+  let mut session = default_session(&server, 9).await;
+  assert_eq!(
+    run_cmd(&server, &mut session, &[b"SADD", b"s", b"a", b"b"])
+      .await
+      .0,
+    b":2\r\n"
+  );
+  assert_eq!(
+    run_cmd(&server, &mut session, &[b"SCARD", b"s"]).await.0,
+    b":2\r\n"
+  );
+  assert_eq!(
+    run_cmd(&server, &mut session, &[b"SISMEMBER", b"s", b"a"])
+      .await
+      .0,
+    b":1\r\n"
+  );
+  assert_eq!(
+    run_cmd(&server, &mut session, &[b"SMISMEMBER", b"s", b"a", b"z"])
+      .await
+      .0,
+    b"*2\r\n:1\r\n:0\r\n"
+  );
+  let (out, _) = run_cmd(&server, &mut session, &[b"SMEMBERS", b"s"]).await;
+  assert!(out.starts_with(b"*2\r\n"), "{out:?}");
+  assert_eq!(
+    run_cmd(&server, &mut session, &[b"SADD", b"x", b"b", b"c"])
+      .await
+      .0,
+    b":2\r\n"
+  );
+  assert_eq!(
+    run_cmd(&server, &mut session, &[b"SINTERSTORE", b"dst", b"s", b"x"])
+      .await
+      .0,
+    b":1\r\n"
+  );
+  assert_eq!(
+    run_cmd(
+      &server,
+      &mut session,
+      &[b"SUNIONSTORE", b"dst2", b"s", b"x"]
+    )
+    .await
+    .0,
+    b":3\r\n"
+  );
+  assert_eq!(
+    run_cmd(&server, &mut session, &[b"SMOVE", b"s", b"t", b"a"])
+      .await
+      .0,
+    b":1\r\n"
+  );
+  assert_eq!(
+    run_cmd(&server, &mut session, &[b"SREM", b"t", b"a"])
+      .await
+      .0,
+    b":1\r\n"
+  );
+  let (out, _) = run_cmd(&server, &mut session, &[b"SPOP", b"x"]).await;
+  assert!(out.starts_with(b"$1\r\n"), "{out:?}");
+}

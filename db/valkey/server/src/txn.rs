@@ -1,22 +1,27 @@
-//! Optimistic transaction state and watched-key snapshot stamps.
+//! Optimistic transaction state and watched-key snapshot versions.
 //!
-//! A `WATCH` records the current stamp of every `(tenant, database, key)` in
-//! the scope of the session. The stamp registry is bumped by foreground writes
-//! (`mark_key_changed`) and by cross-node CDC events (`on_watch_event`), so
-//! `EXEC` detects any change, deletion or recreation between `WATCH` and the
-//! commit. The registry belongs to one worker core and stays a plain
-//! `RefCell` map, with no lock or atomic on the hot path. Every watched scope
-//! carries a holder count, so the last `EXEC`, `DISCARD`, `UNWATCH`, `SELECT`,
-//! `RESET` or disconnect removes it instead of growing the map forever.
+//! A `WATCH` records the current [`ValkeyMeta::version`] of every
+//! `(tenant, database, key)` in the scope of the session. `EXEC` re-reads the
+//! same versions from one snapshot and aborts when any key was created,
+//! replaced, deleted or recreated through expiry by another connection, another
+//! core or another compute node. A per-core stamp registry additionally catches
+//! same-core writes that do not rewrite the metadata row, and is bumped by
+//! foreground writes (`mark_key_changed`) and CDC events (`on_watch_event`).
+//! The registry stays a plain `RefCell` map with no lock or atomic on the hot
+//! path; every watched scope carries a holder count, so the last `EXEC`,
+//! `DISCARD`, `UNWATCH`, `SELECT`, `RESET` or disconnect removes it instead of
+//! growing the map forever.
+//!
+//! [`ValkeyMeta::version`]: anydb_valkey_store::ValkeyMeta
 
 use core::cell::RefCell;
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
-use ihash::HashMap;
+use ihash::{HashMap, HashMapExt};
 
-use crate::server::ValkeyServer;
+use crate::{error::Result, server::ValkeyServer};
 
 /// Byte length of the tenant and database header of one scope key.
 const SCOPE_HEADER: usize = 16;
@@ -24,10 +29,18 @@ const SCOPE_HEADER: usize = 16;
 /// One key observed by `WATCH`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WatchedKey {
+  /// Tenant owning the watched key.
+  pub tenant_id: TenantId,
+  /// Database owning the watched key.
+  pub db_id: DatabaseId,
   /// Tenant, database and key bytes that identify the scope.
   pub scope: Vec<u8>,
-  /// Stamp observed when `WATCH` ran.
-  pub version: u64,
+  /// Raw watched key bytes.
+  pub key: Vec<u8>,
+  /// Metadata container version at `WATCH` time, or `None` when absent.
+  pub version: Option<u64>,
+  /// Same-core change stamp at `WATCH` time.
+  pub stamp: u64,
 }
 
 /// Stamp and holder count of one watched scope.
@@ -70,17 +83,30 @@ impl TxnState {
     !self.watch_li.is_empty()
   }
 
-  /// Records one watched scope when it is not held yet.
-  pub(crate) fn watch(&mut self, tenant_id: TenantId, db_id: DatabaseId, key: &[u8]) {
+  /// Records one watched scope with the metadata version observed at `WATCH`.
+  pub(crate) fn watch(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    key: &[u8],
+    version: Option<u64>,
+  ) {
     let scope = scope_key(tenant_id, db_id, key);
     if self.watch_li.iter().any(|watched| watched.scope == scope) {
       return;
     }
-    let Some(store) = &self.store else {
-      return;
-    };
-    let watched = store.borrow_mut().watch(scope);
-    self.watch_li.push(watched);
+    let stamp = self
+      .store
+      .as_ref()
+      .map_or(0, |store| store.borrow_mut().watch(scope.clone()));
+    self.watch_li.push(WatchedKey {
+      tenant_id,
+      db_id,
+      scope,
+      key: key.to_vec(),
+      version,
+      stamp,
+    });
   }
 
   /// Drops every watched scope and releases its registry entry.
@@ -119,13 +145,10 @@ impl WatchStore {
   }
 
   /// Records one holder of a scope and returns its current stamp.
-  fn watch(&mut self, scope: Vec<u8>) -> WatchedKey {
-    let entry = self.entry.entry(scope.clone()).or_default();
+  fn watch(&mut self, scope: Vec<u8>) -> u64 {
+    let entry = self.entry.entry(scope).or_default();
     entry.held = entry.held.saturating_add(1);
-    WatchedKey {
-      scope,
-      version: entry.version,
-    }
+    entry.version
   }
 
   /// Releases the holders of every scope in `watch_li`.
@@ -141,14 +164,14 @@ impl WatchStore {
     }
   }
 
-  /// Whether any watched scope moved since it was recorded.
+  /// Whether any watched scope moved on this core since it was recorded.
   pub(crate) fn changed(&self, watch_li: &[WatchedKey]) -> bool {
     watch_li.iter().any(|watched| {
       self
         .entry
         .get(&watched.scope)
         .map_or(0, |entry| entry.version)
-        != watched.version
+        != watched.stamp
     })
   }
 
@@ -196,7 +219,7 @@ fn scope_key(tenant_id: TenantId, db_id: DatabaseId, key: &[u8]) -> Vec<u8> {
   scope
 }
 
-impl<B: KvClient> ValkeyServer<B> {
+impl<B: KvClient + 'static> ValkeyServer<B> {
   /// Current stamp of one tenant, database and key.
   #[must_use]
   pub fn watch_version(&self, tenant_id: u64, db_id: u64, key: &[u8]) -> u64 {
@@ -210,5 +233,65 @@ impl<B: KvClient> ValkeyServer<B> {
       .watch
       .borrow_mut()
       .touch(TenantId::new(tenant_id), DatabaseId::new(db_id), key)
+  }
+
+  /// Reads the metadata container version of every key from one snapshot.
+  pub(crate) async fn load_key_version_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    key_li: &[Vec<u8>],
+  ) -> Result<Vec<Option<u64>>> {
+    // The system tenant owns no Valkey data, so an unauthenticated session
+    // observes no metadata version and relies on the per-core stamp only.
+    if key_li.is_empty() || tenant_id.get() == 0 {
+      return Ok(vec![None; key_li.len()]);
+    }
+    let store = self.backend.open(tenant_id, db_id)?;
+    let view = store.snapshot_view().await?;
+    let (meta_li, _) = store.load_meta_view(&view, key_li).await?;
+    Ok(
+      meta_li
+        .into_iter()
+        .map(|meta| meta.map(|meta| meta.version))
+        .collect(),
+    )
+  }
+
+  /// Whether any watched metadata version moved since `WATCH`.
+  ///
+  /// The per-core stamp registry catches same-core writes that do not rewrite
+  /// the metadata row; the fresh snapshot catches every change made by another
+  /// connection, core or compute node.
+  pub(crate) async fn watch_changed(&self, watch_li: &[WatchedKey]) -> Result<bool> {
+    if watch_li.is_empty() {
+      return Ok(false);
+    }
+    let local_changed = self.watch.borrow().changed(watch_li);
+    if local_changed {
+      return Ok(true);
+    }
+    let mut group: HashMap<(u64, u64), Vec<&WatchedKey>> = HashMap::new();
+    for watched in watch_li {
+      group
+        .entry((watched.tenant_id.get(), watched.db_id.get()))
+        .or_default()
+        .push(watched);
+    }
+    for ((tenant_raw, db_raw), watched_li) in group {
+      let key_li: Vec<Vec<u8>> = watched_li
+        .iter()
+        .map(|watched| watched.key.clone())
+        .collect();
+      let version_li = self
+        .load_key_version_li(TenantId::new(tenant_raw), DatabaseId::new(db_raw), &key_li)
+        .await?;
+      for (watched, version) in watched_li.into_iter().zip(version_li) {
+        if watched.version != version {
+          return Ok(true);
+        }
+      }
+    }
+    Ok(false)
   }
 }

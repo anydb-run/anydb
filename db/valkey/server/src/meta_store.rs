@@ -32,7 +32,7 @@ pub(crate) struct AuthRefreshCtx<'a> {
   pub(crate) tenant_name: &'a str,
 }
 
-impl<B: KvClient> ValkeyServer<B> {
+impl<B: KvClient + 'static> ValkeyServer<B> {
   /// Synchronizes `tenant_id`'s local [`FunctionRegistry`] from KV if its epoch changed.
   ///
   /// # Errors
@@ -70,7 +70,7 @@ impl<B: KvClient> ValkeyServer<B> {
       return Ok(false);
     };
     let mut fresh = FunctionRegistry::new();
-    let mut vm = LuaVm::with_host(FunctionLoadHost);
+    let mut vm = LuaVm::with_shared_env(&self.lua_env, FunctionLoadHost);
     let mut seen_lib = HashSet::with_capacity(entry_li.len());
     for (lib_name, code) in entry_li {
       if abort.is_aborted() {
@@ -115,7 +115,7 @@ impl<B: KvClient> ValkeyServer<B> {
         .get(&tenant_id)
         .map_or(0, |state| state.func_epoch);
       let mut candidate = (*self.registry_rc(tenant_id)).clone();
-      let mut vm = LuaVm::with_host(FunctionLoadHost);
+      let mut vm = LuaVm::with_shared_env(&self.lua_env, FunctionLoadHost);
       vm.set_timeout(budget);
       let lib_name = vm
         .function_load_opt(&mut candidate, code, replace, abort)

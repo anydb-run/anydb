@@ -87,6 +87,36 @@ fn multi_queues_mset_and_zlexcount() {
 }
 
 #[test]
+fn restricted_key_mode_rejects_lua_and_keynum_commands() {
+  let server = support::snapshot::server_from(auth(&["~allowed:*"]));
+  let mut s = session(9);
+  run(&server, &mut s, &["AUTH", "alice@acme", "secret"]);
+  let denied_arg_li: &[&[&str]] = &[
+    &["ZDIFF", "2", "denied:1", "allowed:2"],
+    &["EVAL", "return 1", "1", "denied:1"],
+    &["EVALSHA", "0000", "1", "denied:1"],
+    &["FCALL", "f", "1", "denied:1"],
+    // A non-numeric key count and an out-of-range key count fail closed.
+    &["EVAL", "return 1", "notanumber", "allowed:1"],
+    &["ZDIFF", "5", "allowed:1"],
+  ];
+  for arg_li in denied_arg_li {
+    let (out, _) = run(&server, &mut s, arg_li);
+    assert!(
+      text(&out).starts_with("-NOPERM"),
+      "{arg_li:?} must be denied, got {}",
+      text(&out)
+    );
+  }
+  let (out, _) = run(&server, &mut s, &["ZDIFF", "1", "allowed:1"]);
+  assert!(
+    !text(&out).starts_with("-NOPERM"),
+    "an allowed key must pass the ACL gate, got {}",
+    text(&out)
+  );
+}
+
+#[test]
 fn resetpass_on_a_resident_role_disables_password_login() {
   let server = support::snapshot::server_from(auth(&[]));
   let mut admin = session(1);

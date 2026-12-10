@@ -3,7 +3,6 @@
 mod support;
 
 use core::mem::size_of;
-use std::rc::Rc;
 
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, EngineModuleSpi, IdleSessionSpi};
@@ -144,42 +143,39 @@ fn idle_state_fits_the_budget_and_round_trips() {
   assert!(idle.can_dehydrate());
   let overlay = idle.dehydrate_overlay().expect("overlay");
   assert!(!overlay.payload.is_empty());
-  let cleared = idle.session.as_deref().expect("session");
-  assert_eq!(cleared.version, RespVersion::Resp2);
-  assert_eq!(cleared.db_id, DatabaseId::new(0));
+  // Dehydration released the active session, so the slot alone cannot rebuild it.
+  assert!(idle.rebuild_session().is_err());
   idle
     .rehydrate_overlay(0, &overlay.payload)
     .expect("rehydrate");
-  let restored = idle.session.as_deref().expect("session");
+  let restored = idle.rebuild_session().expect("session");
   assert_eq!(restored.version, RespVersion::Resp3);
   assert_eq!(restored.db_id, DatabaseId::new(42));
   assert_eq!(
     restored.client_name.as_ref().map(LocalHipStr::as_str),
     Some("worker")
   );
+  assert_eq!(restored.client_id, 9);
+  assert_eq!(restored.token, [3; 16]);
 }
 
 #[test]
 fn clean_idle_rejects_open_surface() {
-  let session = ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0);
-  assert!(session.is_clean_idle());
-  let mut idle = ValkeyIdle::new(session, None, true);
-  assert!(idle.can_dehydrate());
-  let session = Rc::get_mut(idle.session.as_mut().expect("session")).expect("unique session");
-  session.in_multi = true;
-  assert!(!idle.can_dehydrate());
-  let session = Rc::get_mut(idle.session.as_mut().expect("session")).expect("unique session");
-  session.in_multi = false;
-  session.subscribed = true;
-  assert!(!idle.can_dehydrate());
-  let session = Rc::get_mut(idle.session.as_mut().expect("session")).expect("unique session");
-  session.subscribed = false;
-  session.partial_frame = true;
-  assert!(!idle.can_dehydrate());
-  let session = Rc::get_mut(idle.session.as_mut().expect("session")).expect("unique session");
-  session.partial_frame = false;
-  session.buffered_byte = 7;
-  assert!(!idle.can_dehydrate());
+  let clean = ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0);
+  assert!(clean.is_clean_idle());
+  assert!(ValkeyIdle::new(clean, None, true).can_dehydrate());
+  let mut multi = ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0);
+  multi.in_multi = true;
+  assert!(!ValkeyIdle::new(multi, None, true).can_dehydrate());
+  let mut subscribed = ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0);
+  subscribed.subscribed = true;
+  assert!(!ValkeyIdle::new(subscribed, None, true).can_dehydrate());
+  let mut partial = ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0);
+  partial.partial_frame = true;
+  assert!(!ValkeyIdle::new(partial, None, true).can_dehydrate());
+  let mut buffered = ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0);
+  buffered.buffered_byte = 7;
+  assert!(!ValkeyIdle::new(buffered, None, true).can_dehydrate());
   let wire_dirty = ValkeyIdle::new(
     ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0),
     None,

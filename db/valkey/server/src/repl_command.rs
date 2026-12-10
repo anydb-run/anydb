@@ -113,7 +113,7 @@ impl ReplPlane {
   }
 }
 
-impl<B: KvClient> ValkeyServer<B> {
+impl<B: KvClient + 'static> ValkeyServer<B> {
   /// Serves `REPLICAOF <host> <port>` and its `SLAVEOF` alias.
   pub(crate) fn cmd_replicaof(
     &self,

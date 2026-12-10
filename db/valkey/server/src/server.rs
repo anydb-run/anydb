@@ -14,13 +14,14 @@ use anydb_base::{
 };
 use anydb_engine_spi::{
   ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq, IdleParkReq, IdleSessionSpi,
-  RawConn, RunOutcome,
+  RawConn, RunOutcome, SessionIdentity,
 };
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_net::{IoStream, TlsAcceptorSlot};
 use anydb_usage::UsageSender;
+use anydb_valkey_lua::SharedLuaEnv;
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_store::ValkeyKeyspace;
+use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyKeyspace};
 use getrandom::fill as fill_random;
 use hio::sync::{AbortToken, Notify};
 use hio_buf::LocalBufMut;
@@ -28,6 +29,7 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
+  acl::AclPolicy,
   auth::ValkeyAuthPlane,
   backend::{ActiveSessionTable, TenantLuaState, ValkeyBackend},
   error::{Error, Result},
@@ -35,7 +37,7 @@ use crate::{
   pubsub_hub::{PubSubHub, PubSubInbox},
   repl_command::ReplPlane,
   server_spi::ValkeyHook,
-  session::{OVERLAY_MAX_BYTE, ValkeySession},
+  session::{OVERLAY_MAX_BYTE, ValkeySession, decode_idle_overlay},
   txn::WatchStore,
   wire::ValkeyWire,
 };
@@ -46,6 +48,10 @@ const _: () = assert!(size_of::<ValkeyIdle>() <= OVERLAY_MAX_BYTE);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bytes of the per-connection cancel secret.
 pub(crate) const CANCEL_SECRET_BYTE: usize = 16;
+/// Odd golden-ratio step mixing the wire connection identifier.
+const CLIENT_ID_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+/// Inline value bound used when a listener builds its own backend.
+const DEFAULT_INLINE_VALUE_MAX_BYTE: usize = STRING_CHUNK_BYTES;
 
 /// Cancel secret of every live driver connection.
 pub(crate) type CancelMap = HashMap<u64, [u8; CANCEL_SECRET_BYTE]>;
@@ -56,6 +62,8 @@ pub struct ValkeyConn {
   pub(crate) wire: ValkeyWire,
   /// Session state.
   pub(crate) session: Box<ValkeySession>,
+  /// Reusable reply encoder of this connection.
+  pub(crate) out: LocalBufMut,
   /// Reserved connection slot until the driver reports the identifier.
   pub(crate) lease: Option<ConnLease>,
   /// Driver connection identifier; zero before `conn_started`.
@@ -70,45 +78,113 @@ impl ValkeyConn {
   }
 }
 
+/// Bit flag: the deployment default user still requires an explicit `AUTH`.
+const IDLE_AUTH_REQUIRED: u8 = 1 << 0;
+/// Bit flag: the transport negotiated TLS.
+const IDLE_TLS: u8 = 1 << 1;
+/// Bit flag: the transport had no buffered request byte at parking time.
+const IDLE_WIRE_CLEAN: u8 = 1 << 2;
+/// Bit flag: the session sat at a clean dehydration boundary.
+const IDLE_DEHYDRATABLE: u8 = 1 << 3;
+
 /// Idle Valkey session state kept while a socket rests in the idle pool.
+///
+/// The slot holds only shared handles and scalars; the active [`ValkeySession`]
+/// is released at the idle boundary and the encoded mutable state rests in
+/// `payload`. Resuming decodes the payload and rebuilds a fresh session.
 pub struct ValkeyIdle {
-  /// Shared live session state; `None` only when dehydration dropped it.
-  pub session: Option<Rc<ValkeySession>>,
+  /// Shared authentication and routing identity; `None` before a login.
+  pub identity: Option<Rc<SessionIdentity>>,
+  /// Shared compiled ACL policy of the authenticated user.
+  pub policy: Rc<AclPolicy>,
+  /// Encoded mutable state, taken by [`Self::dehydrate_overlay`].
+  payload: Option<Box<[u8]>>,
+  /// Wire connection identifier.
+  pub client_id: u64,
+  /// Driver-assigned connection identifier; zero before `conn_started`.
+  pub driver_id: u64,
   /// Peer address used to rebuild the connection.
   pub peer: Option<SocketAddr>,
-  /// RESP dialect captured at dehydration time.
-  pub version: RespVersion,
-  /// Selected database captured at dehydration time.
-  pub db_id: DatabaseId,
   /// Relative idle-session timeout carried by the session.
   pub idle_timeout_ms: u64,
-  /// Whether the transport had no buffered request byte at parking time.
-  pub wire_clean: bool,
+  /// Session flags: authentication, TLS, wire cleanliness and dehydration.
+  flags: u8,
 }
 
 impl ValkeyIdle {
-  /// Wraps one session for idle parking.
+  /// Wraps one session for idle parking and releases the active session state.
   #[must_use]
   pub fn new(session: ValkeySession, peer: Option<SocketAddr>, wire_clean: bool) -> Self {
     let idle_timeout_ms = session.idle_timeout_ms();
+    let identity = session.identity.clone().map(Rc::new);
+    let policy = Rc::new(session.policy.clone());
+    let mut flags = 0_u8;
+    if session.auth_required {
+      flags |= IDLE_AUTH_REQUIRED;
+    }
+    if session.is_tls {
+      flags |= IDLE_TLS;
+    }
+    if wire_clean {
+      flags |= IDLE_WIRE_CLEAN;
+      if session.is_clean_idle() {
+        flags |= IDLE_DEHYDRATABLE;
+      }
+    }
+    let payload = Some(session.encode_idle_overlay().into_boxed_slice());
     Self {
-      version: session.version,
-      db_id: session.db_id,
-      session: Some(Rc::new(session)),
+      identity,
+      policy,
+      payload,
+      client_id: session.client_id,
+      driver_id: session.driver_id,
       peer,
       idle_timeout_ms,
-      wire_clean,
+      flags,
     }
+  }
+
+  /// Whether the deployment default user still requires an explicit `AUTH`.
+  #[inline]
+  #[must_use]
+  pub const fn auth_required(&self) -> bool {
+    self.flags & IDLE_AUTH_REQUIRED != 0
+  }
+
+  /// Whether the transport negotiated TLS.
+  #[inline]
+  #[must_use]
+  pub const fn is_tls(&self) -> bool {
+    self.flags & IDLE_TLS != 0
+  }
+
+  /// Rebuilds the active session from the parked light handle and overlay.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`BaseError::Protocol`] when the overlay was dropped without being
+  /// restored, so a session never resumes with a zeroed cancel secret.
+  pub fn rebuild_session(&self) -> CoreResult<ValkeySession, BaseError> {
+    let raw = self
+      .payload
+      .as_deref()
+      .ok_or(BaseError::Protocol("Valkey idle session overlay is gone"))?;
+    let state = decode_idle_overlay(raw).map_err(BaseError::from)?;
+    Ok(ValkeySession::from_idle(
+      self.identity.as_deref().cloned(),
+      (*self.policy).clone(),
+      self.client_id,
+      self.driver_id,
+      self.peer,
+      state,
+    ))
   }
 }
 
 impl IdleSessionSpi for ValkeyIdle {
+  #[inline]
   fn can_dehydrate(&self) -> bool {
-    self.wire_clean
-      && self
-        .session
-        .as_deref()
-        .is_some_and(ValkeySession::is_clean_idle)
+    self.flags & IDLE_DEHYDRATABLE != 0
   }
 
   #[inline]
@@ -117,25 +193,21 @@ impl IdleSessionSpi for ValkeyIdle {
   }
 
   fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
-    let session = Rc::get_mut(self.session.as_mut()?)?;
-    let payload = session.encode_overlay();
-    session.clear_dehydrated();
-    Some(DehydratedOverlay {
-      epoch: 0,
-      payload: payload.into_boxed_slice(),
-    })
+    if self.flags & IDLE_DEHYDRATABLE == 0 {
+      return None;
+    }
+    let payload = self.payload.take()?;
+    Some(DehydratedOverlay { epoch: 0, payload })
   }
 
   fn rehydrate_overlay(&mut self, _epoch: u64, payload: &[u8]) -> CoreResult<(), BaseError> {
-    let Some(session) = self.session.as_mut().and_then(Rc::get_mut) else {
-      return Err(BaseError::Protocol("Valkey idle session state is gone"));
-    };
     if payload.is_empty() {
-      session.version = self.version;
-      session.select(self.db_id.get());
+      self.payload = None;
       return Ok(());
     }
-    session.restore_overlay(payload).map_err(BaseError::from)
+    decode_idle_overlay(payload).map_err(BaseError::from)?;
+    self.payload = Some(payload.into());
+    Ok(())
   }
 }
 
@@ -143,7 +215,7 @@ impl IdleSessionSpi for ValkeyIdle {
 ///
 /// The key-value backend is a static generic with a production default, so the
 /// server keeps monomorphised storage calls and no storage enum dispatch.
-pub struct ValkeyServer<B: KvClient = TiKvClient> {
+pub struct ValkeyServer<B: KvClient + 'static = TiKvClient> {
   /// Dialect a fresh connection starts in.
   version: RespVersion,
   /// Login resolver and connection-slot accounting.
@@ -157,7 +229,7 @@ pub struct ValkeyServer<B: KvClient = TiKvClient> {
   /// Deployment default tenant used when no routing hint is present.
   default_tenant: Option<LocalHipStr<'static>>,
   /// Billing ring shared with the Infra core.
-  usage: Option<UsageSender>,
+  pub(crate) usage: Option<UsageSender>,
   /// Per-core pub/sub subscriber registry.
   pub(crate) pubsub: Rc<RefCell<PubSubHub>>,
   /// Cross-core publish inbox of this worker core.
@@ -169,9 +241,11 @@ pub struct ValkeyServer<B: KvClient = TiKvClient> {
   /// Live sessions indexed by `client_id` for `CLIENT KILL`.
   pub(crate) active: Rc<ActiveSessionTable>,
   /// Key-value backend serving store commands and Lua `redis.call`.
-  pub(crate) backend: ValkeyBackend<B>,
+  pub(crate) backend: Rc<ValkeyBackend<B>>,
   /// Per-tenant Lua function registries and script caches.
   pub(crate) lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
+  /// Standard-library prototype reused by every script execution of this core.
+  pub(crate) lua_env: SharedLuaEnv,
   /// Per-tenant cached ACL metadata epoch for cross-node sync.
   pub(crate) acl_epoch: AclEpochMap,
   /// Cluster node identifier stamped into usage slices.
@@ -194,9 +268,28 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     };
     store.drain_gc(batch).await.is_ok()
   }
+
+  /// Drains one bounded GC batch of every active tenant and database.
+  ///
+  /// Returns the number of `(tenant_id, db_id)` pairs whose drain failed, so
+  /// the caller can log them instead of silently swallowing the error.
+  pub async fn drain_all_gc(&self, batch: usize) -> usize {
+    let mut failed = 0_usize;
+    for tenant_id in self.auth.tenant_id_li() {
+      for db_raw in self.backend.db_id_li(tenant_id) {
+        if !self
+          .drain_store_gc(tenant_id, DatabaseId::new(db_raw), batch)
+          .await
+        {
+          failed = failed.saturating_add(1);
+        }
+      }
+    }
+    failed
+  }
 }
 
-impl<B: KvClient> ValkeyServer<B> {
+impl<B: KvClient + 'static> ValkeyServer<B> {
   /// Builds a server over one shared auth plane, data client and keyspace.
   #[must_use]
   pub fn new(auth: Rc<ValkeyAuthPlane<B>>, client: B, keyspace: ValkeyKeyspace) -> Self {
@@ -222,6 +315,33 @@ impl<B: KvClient> ValkeyServer<B> {
     keyspace: ValkeyKeyspace,
     version: RespVersion,
   ) -> Self {
+    Self::assemble(
+      auth,
+      Rc::new(ValkeyBackend::new(
+        client,
+        keyspace,
+        DEFAULT_INLINE_VALUE_MAX_BYTE,
+      )),
+      version,
+    )
+  }
+
+  /// Builds a server over one auth plane and an already shared backend.
+  ///
+  /// Every listener and the background GC of one worker core share the same
+  /// backend, so their store cache, deferred expiry and sampling seed stay one
+  /// set of state instead of drifting apart per listener.
+  #[must_use]
+  pub fn with_backend(auth: Rc<ValkeyAuthPlane<B>>, backend: Rc<ValkeyBackend<B>>) -> Self {
+    Self::assemble(auth, backend, RespVersion::Resp2)
+  }
+
+  /// Assembles one server over a resolved backend.
+  fn assemble(
+    auth: Rc<ValkeyAuthPlane<B>>,
+    backend: Rc<ValkeyBackend<B>>,
+    version: RespVersion,
+  ) -> Self {
     let default_tenant = auth
       .default_tenant()
       .map(|name| LocalHipStr::from(name.to_owned()));
@@ -238,8 +358,9 @@ impl<B: KvClient> ValkeyServer<B> {
       watch: Rc::new(RefCell::new(WatchStore::new())),
       repl: RefCell::new(ReplPlane::new()),
       active: Rc::new(ActiveSessionTable::new()),
-      backend: ValkeyBackend::new(client, keyspace),
+      backend,
       lua: Rc::new(RefCell::new(HashMap::new())),
+      lua_env: SharedLuaEnv::new(),
       acl_epoch: AclEpochMap::default(),
       node_id: 0,
       conn_id: Cell::new(0),
@@ -373,16 +494,18 @@ impl<B: KvClient> ValkeyServer<B> {
   }
 
   /// Allocates the next wire connection identifier.
+  ///
+  /// The high half is a monotonic per-core sequence and the low half is a
+  /// deterministic PRNG step mixed with the node identifier, so the identifier
+  /// never depends on an entropy source that could fail.
   fn next_client_id(&self) -> u64 {
     let seq = self.conn_id.get().wrapping_add(1).max(1);
     self.conn_id.set(seq);
-    let mut raw = [0_u8; 8];
-    let random = if fill_random(&mut raw).is_ok() {
-      u64::from_le_bytes(raw)
-    } else {
-      0
-    };
-    (seq << 32) | (random & 0xFFFF_FFFF)
+    let mixed = seq
+      .wrapping_mul(CLIENT_ID_STEP)
+      .wrapping_add(self.node_id)
+      .rotate_left(17);
+    (seq << 32) | (mixed & 0xFFFF_FFFF)
   }
 
   /// Negotiates one accepted transport into an authenticated connection.
@@ -428,6 +551,7 @@ impl<B: KvClient> ValkeyServer<B> {
     let mut conn = ValkeyConn {
       wire,
       session,
+      out: LocalBufMut::new(),
       lease: None,
       id: 0,
     };
@@ -551,14 +675,14 @@ impl<B: KvClient> ValkeyServer<B> {
   /// Returns `false` when the reply or the outbox encoding failed, so the
   /// caller closes the connection instead of dropping the frame silently.
   pub(crate) async fn flush_push(&self, conn: &mut ValkeyConn) -> bool {
-    let mut out = LocalBufMut::new();
-    if self.take_push(&mut conn.session, &mut out).is_err() {
+    conn.out.clear();
+    if self.take_push(&mut conn.session, &mut conn.out).is_err() {
       return false;
     }
-    if out.is_empty() {
+    if conn.out.is_empty() {
       return true;
     }
-    let write = conn.wire.write_reply(&mut out).await;
+    let write = conn.wire.write_reply(&mut conn.out).await;
     let reply_byte = conn.wire.take_tx_byte();
     conn.session.add_usage(reply_byte, 0, 0, 0);
     write.is_ok()

@@ -2,6 +2,8 @@
 
 use core::net::IpAddr;
 
+use anydb_base::glob_match;
+
 /// Canonical textual form of one peer address.
 #[must_use]
 pub fn canonical_host(host: &str) -> String {
@@ -73,75 +75,19 @@ fn cidr_match(pattern: &str, host: &str) -> Option<bool> {
   }
 }
 
-/// Linear wildcard match supporting `*`, `?` and backslash escapes.
+/// Host-pattern match supporting `*`, `?`, bracket classes and escapes.
+///
+/// Host rules are case-insensitive, so both sides are folded to ASCII lower
+/// case before the shared byte-oriented matcher runs.
 fn host_glob_match(pattern: &[u8], raw: &[u8]) -> bool {
-  wildcard_match(pattern, raw, b'*', b'?', true)
+  let pattern_li: Vec<u8> = pattern.iter().map(u8::to_ascii_lowercase).collect();
+  let raw_li: Vec<u8> = raw.iter().map(u8::to_ascii_lowercase).collect();
+  glob_match(&pattern_li, &raw_li)
 }
 
-/// Linear key-pattern match supporting `*`, `?` and backslash escapes.
+/// Key-pattern match supporting `*`, `?`, bracket classes and escapes.
 ///
 /// Key patterns are case-sensitive, unlike host patterns.
 pub(crate) fn key_glob_match(pattern: &[u8], raw: &[u8]) -> bool {
-  wildcard_match(pattern, raw, b'*', b'?', false)
-}
-
-/// Shared linear wildcard matcher.
-fn wildcard_match(pattern: &[u8], raw: &[u8], star: u8, one: u8, ignore_case: bool) -> bool {
-  let (mut pi, mut hi) = (0_usize, 0_usize);
-  let mut backtrack: Option<(usize, usize)> = None;
-  while hi < raw.len() {
-    if pi < pattern.len() {
-      let byte = pattern[pi];
-      if byte == star {
-        backtrack = Some((pi, hi));
-        pi += 1;
-        continue;
-      }
-      if byte == one {
-        pi += 1;
-        hi += 1;
-        continue;
-      }
-      if byte == b'\\' {
-        match pattern.get(pi + 1) {
-          Some(&literal) if byte_eq(literal, raw[hi], ignore_case) => {
-            pi += 2;
-            hi += 1;
-            continue;
-          }
-          _ => {}
-        }
-      } else if byte_eq(byte, raw[hi], ignore_case) {
-        pi += 1;
-        hi += 1;
-        continue;
-      }
-    }
-    match backtrack {
-      Some((star_pi, star_hi)) => {
-        pi = star_pi + 1;
-        hi = star_hi + 1;
-        backtrack = Some((star_pi, star_hi + 1));
-      }
-      None => return false,
-    }
-  }
-  while pi < pattern.len() {
-    if pattern[pi] == star {
-      pi += 1;
-    } else {
-      return false;
-    }
-  }
-  true
-}
-
-/// Compares two pattern bytes, optionally ignoring ASCII case.
-#[inline]
-fn byte_eq(left: u8, right: u8, ignore_case: bool) -> bool {
-  if ignore_case {
-    left.eq_ignore_ascii_case(&right)
-  } else {
-    left == right
-  }
+  glob_match(pattern, raw)
 }

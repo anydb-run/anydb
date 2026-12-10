@@ -42,7 +42,7 @@ use crate::{
 /// Bound on one `AUTH` lookup.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Server version reported by `HELLO` and `INFO`.
-pub(crate) const SERVER_VERSION: &str = "9.0.0";
+pub(crate) const SERVER_VERSION: &str = "9.2.1";
 
 /// How the active session loop continues after one command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +73,7 @@ struct LoginSpec<'a> {
   password: &'a [u8],
 }
 
-impl<B: KvClient> ValkeyServer<B> {
+impl<B: KvClient + 'static> ValkeyServer<B> {
   /// Serves one decoded command argument list.
   ///
   /// # Errors
@@ -170,7 +170,7 @@ impl<B: KvClient> ValkeyServer<B> {
       return Ok(SessionControl::Continue);
     }
     if name.eq_ignore_ascii_case(b"WATCH") {
-      return self.cmd_watch(session, &list, out);
+      return self.cmd_watch(session, &list, out).await;
     }
     if name.eq_ignore_ascii_case(b"UNWATCH") {
       if list.len() != 1 {

@@ -3,7 +3,7 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{BoundedLru, DatabaseId, KeyspaceId, TenantId};
 use anydb_kv::KvClient;
 pub use anydb_kv::TiKvClient;
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
@@ -136,27 +136,52 @@ type StoreKey = (TenantId, DatabaseId);
 /// Shared handle of one cached store.
 type StoreHandle<B> = Rc<ValkeyStore<B>>;
 
+/// Cached stores one worker core keeps before the least recently used is dropped.
+const STORE_CACHE_CAP: usize = 256;
+
 /// Per-core store configuration shared by wire commands and Lua `redis.call`.
 ///
 /// The client is a static generic, so the wire and Lua paths call the concrete
-/// backend directly and never dispatch through a storage enum.
-#[derive(Clone)]
-pub(crate) struct ValkeyBackend<B: KvClient> {
+/// backend directly and never dispatch through a storage enum. The store cache
+/// is a bounded LRU, so a long-lived core cannot accumulate one engine per
+/// tenant and database forever; a `FLUSHALL` evicts the tenant's own entries.
+pub struct ValkeyBackend<B: KvClient + 'static> {
   client: B,
   keyspace: ValkeyKeyspace,
   touched_db: RefCell<HashMap<TenantId, HashSet<u64>>>,
-  store_map: RefCell<HashMap<StoreKey, StoreHandle<B>>>,
+  store_map: BoundedLru<StoreKey, StoreHandle<B>>,
+  inline_max_byte: usize,
 }
 
-impl<B: KvClient> ValkeyBackend<B> {
-  /// Wraps one key-value client and keyspace codec.
-  pub(crate) fn new(client: B, keyspace: ValkeyKeyspace) -> Self {
+impl<B: KvClient + 'static> ValkeyBackend<B> {
+  /// Wraps one key-value client, keyspace codec and inline value bound.
+  #[must_use]
+  pub fn new(client: B, keyspace: ValkeyKeyspace, inline_max_byte: usize) -> Self {
     Self {
       client,
       keyspace,
       touched_db: RefCell::new(HashMap::new()),
-      store_map: RefCell::new(HashMap::new()),
+      store_map: BoundedLru::with_const_cap::<STORE_CACHE_CAP>(),
+      inline_max_byte,
     }
+  }
+
+  /// Wraps one key-value client, keyspace id, prefix and inline value bound.
+  ///
+  /// This keeps the store keyspace type inside the server crate, so the daemon
+  /// assembles a backend without depending on the storage package directly.
+  #[must_use]
+  pub fn from_parts(
+    client: B,
+    keyspace_id: KeyspaceId,
+    prefix: &str,
+    inline_max_byte: usize,
+  ) -> Self {
+    Self::new(
+      client,
+      ValkeyKeyspace::new(keyspace_id, prefix),
+      inline_max_byte,
+    )
   }
 
   /// Borrows the underlying key-value client.
@@ -197,19 +222,22 @@ impl<B: KvClient> ValkeyBackend<B> {
   /// commands instead of dropping them with a fresh store on every request.
   pub(crate) fn open(&self, tenant_id: TenantId, db_id: DatabaseId) -> StoreResult<StoreHandle<B>> {
     self.record_db(tenant_id, db_id);
-    if let Some(store) = self.store_map.borrow().get(&(tenant_id, db_id)) {
-      return Ok(Rc::clone(store));
+    if let Some(store) = self.store_map.get(&(tenant_id, db_id)) {
+      return Ok(store);
     }
-    let store = Rc::new(ValkeyStore::new(
-      self.client.clone(),
-      self.keyspace.clone(),
-      tenant_id,
-      db_id,
-    )?);
-    self
-      .store_map
-      .borrow_mut()
-      .insert((tenant_id, db_id), Rc::clone(&store));
+    let store = Rc::new(
+      ValkeyStore::new(self.client.clone(), self.keyspace.clone(), tenant_id, db_id)?
+        .with_inline_max_byte(self.inline_max_byte),
+    );
+    drop(self.store_map.insert((tenant_id, db_id), Rc::clone(&store)));
     Ok(store)
+  }
+
+  /// Drops every cached store of `tenant_id` after a successful `FLUSHALL`.
+  pub(crate) fn evict_tenant(&self, tenant_id: TenantId) {
+    let evicted = self
+      .store_map
+      .remove_where(|(tenant, _), _| *tenant == tenant_id);
+    drop(evicted);
   }
 }

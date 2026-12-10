@@ -279,7 +279,7 @@ async fn txn_scan_prefix<B: KvClient + 'static>(
   Ok(out)
 }
 
-impl<B: KvClient> ValkeyBackend<B> {
+impl<B: KvClient + 'static> ValkeyBackend<B> {
   /// Scans all `(name_suffix, value)` pairs for `tenant_id` if `remote_epoch != local_epoch`.
   pub(crate) async fn sync_tenant_entry_li(
     &self,
@@ -459,6 +459,7 @@ impl<B: KvClient> ValkeyBackend<B> {
       }
     }
     self.clear_tenant_db(tenant_id);
+    self.evict_tenant(tenant_id);
     Ok(())
   }
 }

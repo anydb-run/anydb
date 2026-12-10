@@ -269,3 +269,39 @@ fn echo_round_trips_and_rejects_extra_arguments() {
   let (out, _) = run(&server, &mut session, &["ECHO"]);
   assert!(text(&out).starts_with("-ERR"));
 }
+
+#[test]
+fn info_only_emits_the_requested_section() {
+  let server = server();
+  let mut session = open_session();
+  let (out, _) = run(&server, &mut session, &["INFO", "clients"]);
+  let body = text(&out);
+  assert!(body.contains("# Clients"), "{body}");
+  assert!(!body.contains("# Server"), "{body}");
+  let (out, _) = run(&server, &mut session, &["INFO", "server"]);
+  let body = text(&out);
+  assert!(body.contains("valkey_version:9.2.1"), "{body}");
+  assert!(!body.contains("# Clients"), "{body}");
+}
+
+#[test]
+fn command_info_keeps_a_null_slot_for_unknown_names() {
+  let server = server();
+  let mut session = open_session();
+  let (out, _) = run(&server, &mut session, &["COMMAND", "INFO", "NOSUCHCOMMAND"]);
+  assert_eq!(out, b"*1\r\n$-1\r\n");
+}
+
+#[test]
+fn command_docs_reports_the_static_group() {
+  let server = server();
+  let mut session = open_session();
+  let (out, _) = run(&server, &mut session, &["COMMAND", "DOCS", "GET"]);
+  let body = text(&out);
+  assert!(
+    body.contains("$3\r\nget\r\n") || body.contains("GET"),
+    "{body}"
+  );
+  assert!(body.contains("group"), "{body}");
+  assert!(body.contains("arity"), "{body}");
+}

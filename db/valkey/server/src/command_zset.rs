@@ -2,24 +2,24 @@
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
+use anydb_valkey_lua::ScriptReply;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::{ZAddCfg, ZItem, ZLexBound, ZRangeBy, ZRangeCfg, ZScoreBound};
 
 use crate::{
   backend::ValkeyBackend,
   command_store::{arity_err, format_f64, null_reply, parse_f64, parse_i64, store_err, syntax_err},
-  reply::OwnedReply,
 };
 
 /// Executes one sorted-set command or returns `None` when `name` is not a zset command.
-pub(crate) async fn exec_zset_cmd<B: KvClient>(
+pub(crate) async fn exec_zset_cmd<B: KvClient + 'static>(
   backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
   name: &[u8],
   arg_li: &[Vec<u8>],
-) -> Option<OwnedReply> {
+) -> Option<ScriptReply> {
   if name.eq_ignore_ascii_case(b"ZADD") {
     return Some(cmd_zadd(backend, tenant_id, db_id, version, arg_li).await);
   }
@@ -55,13 +55,13 @@ pub(crate) async fn exec_zset_cmd<B: KvClient>(
   None
 }
 
-async fn cmd_zadd<B: KvClient>(
+async fn cmd_zadd<B: KvClient + 'static>(
   backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
   arg_li: &[Vec<u8>],
-) -> OwnedReply {
+) -> ScriptReply {
   let Some(key) = arg_li.first() else {
     return arity_err(b"ZADD");
   };
@@ -90,16 +90,16 @@ async fn cmd_zadd<B: KvClient>(
     return syntax_err();
   }
   if cfg.nx && cfg.xx {
-    return OwnedReply::error(b"ERR XX and NX options at the same time are not compatible");
+    return ScriptReply::error(b"ERR XX and NX options at the same time are not compatible");
   }
   if cfg.incr && rest.len() != 2 {
-    return OwnedReply::error(b"ERR INCR option supports a single increment-element pair");
+    return ScriptReply::error(b"ERR INCR option supports a single increment-element pair");
   }
   let mut item_li = Vec::with_capacity(rest.len() / 2);
   let mut pos = 0_usize;
   while pos < rest.len() {
     let Some(score) = parse_f64(&rest[pos]) else {
-      return OwnedReply::error(b"ERR value is not a valid float");
+      return ScriptReply::error(b"ERR value is not a valid float");
     };
     item_li.push(ZItem::new(score, rest[pos + 1].clone()));
     pos += 2;
@@ -113,24 +113,24 @@ async fn cmd_zadd<B: KvClient>(
     Ok(out) => {
       if cfg.incr {
         match out.score {
-          Some(score) => OwnedReply::Bulk(format_f64(score).into_bytes()),
+          Some(score) => ScriptReply::Bulk(format_f64(score).into_bytes()),
           None => null_reply(version),
         }
       } else {
         let count = if cfg.ch { out.changed } else { out.added };
-        OwnedReply::Integer(i64::try_from(count).unwrap_or(i64::MAX))
+        ScriptReply::Integer(i64::try_from(count).unwrap_or(i64::MAX))
       }
     }
     Err(err) => store_err(err),
   }
 }
 
-async fn cmd_zrem<B: KvClient>(
+async fn cmd_zrem<B: KvClient + 'static>(
   backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   arg_li: &[Vec<u8>],
-) -> OwnedReply {
+) -> ScriptReply {
   let Some(key) = arg_li.first() else {
     return arity_err(b"ZREM");
   };
@@ -144,17 +144,17 @@ async fn cmd_zrem<B: KvClient>(
   };
   let res = handle.zrem(key, member_li).await;
   match res {
-    Ok(cnt) => OwnedReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
+    Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
     Err(err) => store_err(err),
   }
 }
 
-async fn cmd_zcard<B: KvClient>(
+async fn cmd_zcard<B: KvClient + 'static>(
   backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   arg_li: &[Vec<u8>],
-) -> OwnedReply {
+) -> ScriptReply {
   let [key] = arg_li else {
     return arity_err(b"ZCARD");
   };
@@ -164,18 +164,18 @@ async fn cmd_zcard<B: KvClient>(
   };
   let res = handle.zcard(key).await;
   match res {
-    Ok(cnt) => OwnedReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
+    Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
     Err(err) => store_err(err),
   }
 }
 
-async fn cmd_zscore<B: KvClient>(
+async fn cmd_zscore<B: KvClient + 'static>(
   backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
   arg_li: &[Vec<u8>],
-) -> OwnedReply {
+) -> ScriptReply {
   let [key, member] = arg_li else {
     return arity_err(b"ZSCORE");
   };
@@ -185,19 +185,19 @@ async fn cmd_zscore<B: KvClient>(
   };
   let res = handle.zscore(key, member).await;
   match res {
-    Ok(Some(score)) => OwnedReply::Bulk(format_f64(score).into_bytes()),
+    Ok(Some(score)) => ScriptReply::Bulk(format_f64(score).into_bytes()),
     Ok(None) => null_reply(version),
     Err(err) => store_err(err),
   }
 }
 
-async fn cmd_zmscore<B: KvClient>(
+async fn cmd_zmscore<B: KvClient + 'static>(
   backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
   arg_li: &[Vec<u8>],
-) -> OwnedReply {
+) -> ScriptReply {
   let Some(key) = arg_li.first() else {
     return arity_err(b"ZMSCORE");
   };
@@ -211,11 +211,11 @@ async fn cmd_zmscore<B: KvClient>(
   };
   let res = handle.zmscore(key, member_li).await;
   match res {
-    Ok(score_li) => OwnedReply::Array(
+    Ok(score_li) => ScriptReply::Array(
       score_li
         .into_iter()
         .map(|opt| match opt {
-          Some(score) => OwnedReply::Bulk(format_f64(score).into_bytes()),
+          Some(score) => ScriptReply::Bulk(format_f64(score).into_bytes()),
           None => null_reply(version),
         })
         .collect(),
@@ -224,14 +224,14 @@ async fn cmd_zmscore<B: KvClient>(
   }
 }
 
-async fn cmd_zrank<B: KvClient>(
+async fn cmd_zrank<B: KvClient + 'static>(
   backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
   arg_li: &[Vec<u8>],
   rev: bool,
-) -> OwnedReply {
+) -> ScriptReply {
   let name = if rev {
     b"ZREVRANK".as_slice()
   } else {
@@ -250,23 +250,23 @@ async fn cmd_zrank<B: KvClient>(
     handle.zrank(key, member).await
   };
   match res {
-    Ok(Some(out)) => OwnedReply::Integer(i64::try_from(out.rank).unwrap_or(i64::MAX)),
+    Ok(Some(out)) => ScriptReply::Integer(i64::try_from(out.rank).unwrap_or(i64::MAX)),
     Ok(None) => null_reply(version),
     Err(err) => store_err(err),
   }
 }
 
-async fn cmd_zcount<B: KvClient>(
+async fn cmd_zcount<B: KvClient + 'static>(
   backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   arg_li: &[Vec<u8>],
-) -> OwnedReply {
+) -> ScriptReply {
   let [key, raw_min, raw_max] = arg_li else {
     return arity_err(b"ZCOUNT");
   };
   let (Some(min), Some(max)) = (parse_score_bound(raw_min), parse_score_bound(raw_max)) else {
-    return OwnedReply::error(b"ERR min or max is not a float");
+    return ScriptReply::error(b"ERR min or max is not a float");
   };
   let handle = match backend.open(tenant_id, db_id) {
     Ok(h) => h,
@@ -274,22 +274,22 @@ async fn cmd_zcount<B: KvClient>(
   };
   let res = handle.zcount(key, min, max).await;
   match res {
-    Ok(cnt) => OwnedReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
+    Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
     Err(err) => store_err(err),
   }
 }
 
-async fn cmd_zlexcount<B: KvClient>(
+async fn cmd_zlexcount<B: KvClient + 'static>(
   backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   arg_li: &[Vec<u8>],
-) -> OwnedReply {
+) -> ScriptReply {
   let [key, raw_min, raw_max] = arg_li else {
     return arity_err(b"ZLEXCOUNT");
   };
   let (Some(min), Some(max)) = (parse_lex_bound(raw_min), parse_lex_bound(raw_max)) else {
-    return OwnedReply::error(b"ERR min or max not valid string range item");
+    return ScriptReply::error(b"ERR min or max not valid string range item");
   };
   let handle = match backend.open(tenant_id, db_id) {
     Ok(h) => h,
@@ -297,17 +297,17 @@ async fn cmd_zlexcount<B: KvClient>(
   };
   let res = handle.zlexcount(key, &min, &max).await;
   match res {
-    Ok(cnt) => OwnedReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
+    Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
     Err(err) => store_err(err),
   }
 }
 
-async fn cmd_zrange<B: KvClient>(
+async fn cmd_zrange<B: KvClient + 'static>(
   backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   arg_li: &[Vec<u8>],
-) -> OwnedReply {
+) -> ScriptReply {
   let Some(key) = arg_li.first() else {
     return arity_err(b"ZRANGE");
   };
@@ -333,7 +333,7 @@ async fn cmd_zrange<B: KvClient>(
         return syntax_err();
       };
       let (Some(off), Some(cnt)) = (parse_i64(off_raw), parse_i64(cnt_raw)) else {
-        return OwnedReply::error(b"ERR value is not an integer or out of range");
+        return ScriptReply::error(b"ERR value is not an integer or out of range");
       };
       if off < 0 {
         // A negative offset yields an empty reply, but only after every
@@ -361,17 +361,17 @@ async fn cmd_zrange<B: KvClient>(
   };
   let by = if by_score {
     let (Some(min), Some(max)) = (parse_score_bound(first), parse_score_bound(second)) else {
-      return OwnedReply::error(b"ERR min or max is not a float");
+      return ScriptReply::error(b"ERR min or max is not a float");
     };
     ZRangeBy::Score { min, max }
   } else if by_lex {
     let (Some(min), Some(max)) = (parse_lex_bound(first), parse_lex_bound(second)) else {
-      return OwnedReply::error(b"ERR min or max not valid string range item");
+      return ScriptReply::error(b"ERR min or max not valid string range item");
     };
     ZRangeBy::Lex { min, max }
   } else {
     let (Some(start), Some(stop)) = (parse_i64(first), parse_i64(second)) else {
-      return OwnedReply::error(b"ERR value is not an integer or out of range");
+      return ScriptReply::error(b"ERR value is not an integer or out of range");
     };
     ZRangeBy::Index { start, stop }
   };
@@ -381,13 +381,13 @@ async fn cmd_zrange<B: KvClient>(
   run_zrange(backend, tenant_id, db_id, key, &by, cfg).await
 }
 
-async fn cmd_zrangebylex<B: KvClient>(
+async fn cmd_zrangebylex<B: KvClient + 'static>(
   backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   arg_li: &[Vec<u8>],
   rev: bool,
-) -> OwnedReply {
+) -> ScriptReply {
   let name = if rev {
     b"ZREVRANGEBYLEX".as_slice()
   } else {
@@ -411,7 +411,7 @@ async fn cmd_zrangebylex<B: KvClient>(
       return syntax_err();
     }
     let (Some(off), Some(cnt)) = (parse_i64(off_raw), parse_i64(cnt_raw)) else {
-      return OwnedReply::error(b"ERR value is not an integer or out of range");
+      return ScriptReply::error(b"ERR value is not an integer or out of range");
     };
     if off < 0 {
       limit_empty = true;
@@ -427,7 +427,7 @@ async fn cmd_zrangebylex<B: KvClient>(
   }
   let (raw_min, raw_max) = if rev { (arg_b, arg_a) } else { (arg_a, arg_b) };
   let (Some(min), Some(max)) = (parse_lex_bound(raw_min), parse_lex_bound(raw_max)) else {
-    return OwnedReply::error(b"ERR min or max not valid string range item");
+    return ScriptReply::error(b"ERR min or max not valid string range item");
   };
   let by = ZRangeBy::Lex { min, max };
   if limit_empty {
@@ -436,14 +436,14 @@ async fn cmd_zrangebylex<B: KvClient>(
   run_zrange(backend, tenant_id, db_id, key, &by, cfg).await
 }
 
-async fn run_zrange<B: KvClient>(
+async fn run_zrange<B: KvClient + 'static>(
   backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   key: &[u8],
   by: &ZRangeBy,
   cfg: ZRangeCfg,
-) -> OwnedReply {
+) -> ScriptReply {
   let handle = match backend.open(tenant_id, db_id) {
     Ok(h) => h,
     Err(err) => return store_err(err),
@@ -458,23 +458,23 @@ async fn run_zrange<B: KvClient>(
 /// Validates the key type, then returns the empty reply of a negative `LIMIT`
 /// offset. `ZCARD` is the cheapest type check that reaches the same
 /// `WRONGTYPE` verdict as `ZRANGE` without scanning any member.
-async fn run_empty_zrange<B: KvClient>(
+async fn run_empty_zrange<B: KvClient + 'static>(
   backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   key: &[u8],
-) -> OwnedReply {
+) -> ScriptReply {
   let handle = match backend.open(tenant_id, db_id) {
     Ok(h) => h,
     Err(err) => return store_err(err),
   };
   match handle.zcard(key).await {
-    Ok(_) => OwnedReply::Array(Vec::new()),
+    Ok(_) => ScriptReply::Array(Vec::new()),
     Err(err) => store_err(err),
   }
 }
 
-fn format_zrange_item_li(item_li: Vec<ZItem>, with_score: bool) -> OwnedReply {
+fn format_zrange_item_li(item_li: Vec<ZItem>, with_score: bool) -> ScriptReply {
   let cap = if with_score {
     item_li.len() * 2
   } else {
@@ -482,12 +482,12 @@ fn format_zrange_item_li(item_li: Vec<ZItem>, with_score: bool) -> OwnedReply {
   };
   let mut out = Vec::with_capacity(cap);
   for item in item_li {
-    out.push(OwnedReply::Bulk(item.member));
+    out.push(ScriptReply::Bulk(item.member));
     if with_score {
-      out.push(OwnedReply::Bulk(format_f64(item.score).into_bytes()));
+      out.push(ScriptReply::Bulk(format_f64(item.score).into_bytes()));
     }
   }
-  OwnedReply::Array(out)
+  ScriptReply::Array(out)
 }
 
 fn parse_score_bound(raw: &[u8]) -> Option<ZScoreBound> {

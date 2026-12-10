@@ -20,7 +20,7 @@ use crate::{
   session::{CLIENT_NAME_MAX_BYTE, ValkeySession},
 };
 
-impl<B: KvClient> ValkeyServer<B> {
+impl<B: KvClient + 'static> ValkeyServer<B> {
   /// Serves `ACL SETUSER|DELUSER|LIST|WHOAMI|CAT`.
   pub(crate) async fn cmd_acl(
     &self,
@@ -41,7 +41,13 @@ impl<B: KvClient> ValkeyServer<B> {
         put_err_msg(out, err.to_string().as_bytes())?;
         return Ok(SessionControl::Continue);
       }
-      let record_li = self.auth().user_li(tenant_name);
+      let record_li = match self.auth().user_li(tenant_name) {
+        Ok(record_li) => record_li,
+        Err(err) => {
+          put_err_msg(out, err.to_string().as_bytes())?;
+          return Ok(SessionControl::Continue);
+        }
+      };
       put_array_len(out, Some(record_li.len()))?;
       for record in record_li {
         let line = record.policy.render(record.name.as_str(), record.enabled);
@@ -60,7 +66,14 @@ impl<B: KvClient> ValkeyServer<B> {
         put_err_msg(out, b"invalid user name")?;
         return Ok(SessionControl::Continue);
       };
-      let Some(record) = self.auth().get_user(tenant_name, name) else {
+      let record = match self.auth().get_user(tenant_name, name) {
+        Ok(record) => record,
+        Err(err) => {
+          put_err_msg(out, err.to_string().as_bytes())?;
+          return Ok(SessionControl::Continue);
+        }
+      };
+      let Some(record) = record else {
         encode(&RespFrame::Null, session.version, out)?;
         return Ok(SessionControl::Continue);
       };
@@ -254,14 +267,26 @@ impl<B: KvClient> ValkeyServer<B> {
       }
       Some(sub) if sub.eq_ignore_ascii_case(b"DOCS") => {
         let name_li: Vec<&[u8]> = arg.arg_li.iter().map(CmdArg::as_bytes).collect();
-        put_map_len(out, session.version, Some(name_li.len()))?;
-        for name in name_li {
-          put_bulk(out, Some(name))?;
-          put_map_len(out, session.version, Some(2))?;
+        let doc_li: Vec<&CommandSpec> = if name_li.is_empty() {
+          top_level_spec().collect()
+        } else {
+          name_li
+            .iter()
+            .filter_map(|name| command_spec(name))
+            .collect()
+        };
+        put_map_len(out, session.version, Some(doc_li.len()))?;
+        for spec in doc_li {
+          put_bulk(out, Some(spec.name))?;
+          put_map_len(out, session.version, Some(4))?;
           put_str(out, "summary")?;
           put_bulk(out, Some(b"anydb valkey command"))?;
           put_str(out, "since")?;
           put_str(out, SERVER_VERSION)?;
+          put_str(out, "group")?;
+          put_bulk(out, Some(command_group(spec).as_bytes()))?;
+          put_str(out, "arity")?;
+          put_integer(out, i64::from(spec.arity))?;
         }
       }
       Some(sub) if sub.eq_ignore_ascii_case(b"INFO") => {
@@ -272,13 +297,14 @@ impl<B: KvClient> ValkeyServer<B> {
             put_command_entry(out, spec)?;
           }
         } else {
-          let spec_li: Vec<&CommandSpec> = name_li
-            .iter()
-            .filter_map(|name| command_spec(name))
-            .collect();
-          put_array_len(out, Some(spec_li.len()))?;
-          for spec in spec_li {
-            put_command_entry(out, spec)?;
+          // Unknown names keep their slot as a null entry so the reply stays
+          // index-aligned with the request.
+          put_array_len(out, Some(name_li.len()))?;
+          for name in name_li {
+            match command_spec(name) {
+              Some(spec) => put_command_entry(out, spec)?,
+              None => encode(&RespFrame::Null, session.version, out)?,
+            }
           }
         }
       }
@@ -295,34 +321,73 @@ impl<B: KvClient> ValkeyServer<B> {
     Ok(SessionControl::Continue)
   }
 
-  /// Serves `INFO [section ...]`.
+  /// Serves `INFO [section ...]` with the requested sections only.
   pub(crate) fn cmd_info(
     &self,
     session: &ValkeySession,
-    _arg: InfoArg<'_>,
+    arg: InfoArg<'_>,
     out: &mut LocalBufMut,
   ) -> Result<SessionControl> {
+    let all = arg.section_li.is_empty()
+      || arg.section_li.iter().any(|section| {
+        let raw = section.as_bytes();
+        raw.eq_ignore_ascii_case(b"all") || raw.eq_ignore_ascii_case(b"default")
+      });
+    let want = |name: &[u8]| {
+      all
+        || arg
+          .section_li
+          .iter()
+          .any(|section| section.as_bytes().eq_ignore_ascii_case(name))
+    };
     let name = session
       .identity
       .as_ref()
       .map_or("default", |identity| identity.role_name.as_str());
-    let resp = session.version.hello_ver();
-    let replication = self.replication_info(session);
-    let cpu_sec = self.cpu_us() as f64 / 1_000_000.0;
-    let text = format!(
-      "# Server\r\nredis_version:{SERVER_VERSION}\r\nvalkey_version:{SERVER_VERSION}\r\nresp:{resp}\r\n\
-       # Clients\r\nconnected_clients:{}\r\nblocked_clients:0\r\n\
-       # Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n\
-       # Replication\r\n{replication}\
-       # CPU\r\nused_cpu_sys:0.000000\r\nused_cpu_user:{cpu_sec:.6}\r\n\
-       # Users\r\nuser:{name}\r\n",
-      self.live_conn(),
-      self.total_conn(),
-      self.total_cmd(),
-    );
+    let mut text = String::new();
+    if want(b"server") {
+      let resp = session.version.hello_ver();
+      text.push_str(&format!(
+        "# Server\r\nredis_version:{SERVER_VERSION}\r\nvalkey_version:{SERVER_VERSION}\r\nresp:{resp}\r\n"
+      ));
+    }
+    if want(b"clients") {
+      text.push_str(&format!(
+        "# Clients\r\nconnected_clients:{}\r\nblocked_clients:0\r\n",
+        self.live_conn()
+      ));
+    }
+    if want(b"stats") {
+      text.push_str(&format!(
+        "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n",
+        self.total_conn(),
+        self.total_cmd()
+      ));
+    }
+    if want(b"replication") {
+      text.push_str("# Replication\r\n");
+      text.push_str(&self.replication_info(session));
+    }
+    if want(b"cpu") {
+      let cpu_sec = self.cpu_us() as f64 / 1_000_000.0;
+      text.push_str(&format!(
+        "# CPU\r\nused_cpu_sys:0.000000\r\nused_cpu_user:{cpu_sec:.6}\r\n"
+      ));
+    }
+    if want(b"users") {
+      text.push_str(&format!("# Users\r\nuser:{name}\r\n"));
+    }
     put_bulk(out, Some(text.as_bytes()))?;
     Ok(SessionControl::Continue)
   }
+}
+
+/// ACL group of one catalogue command, used by `COMMAND DOCS`.
+fn command_group(spec: &CommandSpec) -> &'static str {
+  CommandCategory::ALL
+    .into_iter()
+    .find(|category| spec.acl_cat.contains(category.acl_flag()))
+    .map_or("generic", CommandCategory::name)
 }
 
 /// Every top-level command of the static catalogue.
@@ -380,16 +445,22 @@ fn legacy_key_range(spec: &CommandSpec) -> (i64, i64, i64) {
   let Some(key) = spec.key_spec_li.first() else {
     return (0, 0, 0);
   };
-  let first = match key.begin_search {
+  let base = match key.begin_search {
     KeyBeginSearch::Index { pos } => i64::from(pos),
     KeyBeginSearch::Keyword { start_from, .. } => i64::from(start_from),
     KeyBeginSearch::Unknown => return (0, 0, 0),
   };
   match key.key_find {
-    KeyFind::Range { last_key, step, .. } => (first, i64::from(last_key), i64::from(step)),
+    KeyFind::Range { last_key, step, .. } => (base, i64::from(last_key), i64::from(step)),
+    // `KeyNum` resolves the first key relative to the begin-search position and
+    // the key count is dynamic, so the last key spans the remaining arguments.
     KeyFind::KeyNum {
       first_key, step, ..
-    } => (i64::from(first_key), i64::from(first_key), i64::from(step)),
+    } => (
+      base.saturating_add(i64::from(first_key)),
+      -1,
+      i64::from(step),
+    ),
     KeyFind::Unknown => (0, 0, 0),
   }
 }

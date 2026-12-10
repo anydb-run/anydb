@@ -135,15 +135,14 @@ fn spawn_multi_tenant_peer(shared: &SharedMockValkey, node_id: u64) -> (SocketAd
   let addr = listener.tcp_addr().expect("tcp addr");
   let stop = Shutdown::new();
 
-  let auth = MockAuthPlane::with_tikv_default(
+  let auth = support::snapshot::seeded_auth(
     16,
     shared.tenant_store("valkey"),
     "default",
     None,
     u32::try_from(node_id).unwrap_or(1),
     0,
-  )
-  .expect("local auth");
+  );
   install_tenant(&auth, 2, "acme");
   let active = ActiveSessionTable::new();
   let server = shared
