@@ -76,23 +76,28 @@ pub(crate) fn call<'a>(
 
 /// Borrows argument `index` as a validated vector.
 fn vector<'a>(arg_li: &[Datum<'a>], index: usize, id: FuncId) -> Result<VectorFloat32Ref<'a>> {
-  Ok(VectorFloat32Ref::from_f32(vector_slice(
-    arg_li, index, id,
-  )?)?)
+  // The single full-dimension finite check of this argument happens here.
+  Ok(VectorFloat32Ref::from_f32(vector_raw(arg_li, index, id)?)?)
 }
 
 /// Borrows argument `index` as a validated `float4` slice.
+#[cfg(feature = "mariadb")]
 fn vector_slice<'a>(arg_li: &[Datum<'a>], index: usize, id: FuncId) -> Result<&'a [f32]> {
+  let raw = vector_raw(arg_li, index, id)?;
+  // Validate exactly once for callers that need the raw slice, not the view.
+  VectorFloat32Ref::from_f32(raw)?;
+  Ok(raw)
+}
+
+/// Borrows argument `index` as a raw `float4` slice without checking elements.
+fn vector_raw<'a>(arg_li: &[Datum<'a>], index: usize, id: FuncId) -> Result<&'a [f32]> {
   let datum = arg_li.get(index).copied().ok_or(Error::ArgLen {
     name: id.sql_name(),
     expected: index + 1,
     actual: arg_li.len(),
   })?;
   match datum {
-    Datum::Vector(raw) => {
-      VectorFloat32Ref::from_f32(raw)?;
-      Ok(raw)
-    }
+    Datum::Vector(raw) => Ok(raw),
     other => Err(Error::TypeMismatch {
       expected: "vector",
       actual: type_name(other),

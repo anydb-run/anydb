@@ -151,6 +151,16 @@ impl JsonbValRef<'_> {
     JsonbDoc::from_validated(LocalHipByt::from(out))
   }
 
+  /// Writes a standalone root binary document into `out` and borrows it back.
+  ///
+  /// This is the controlled constructor for a [`JsonbRef`] over caller-owned
+  /// storage: the bytes come from this already validated value, so the view
+  /// needs no second structural validation.
+  pub fn write_root_bin_ref<'a>(&self, out: &'a mut Vec<u8>) -> JsonbRef<'a> {
+    self.write_root_bin(out);
+    JsonbRef::from_doc_validated(out.as_slice())
+  }
+
   /// Writes a standalone root binary `[JSONB_BIN_MAGIC, ...]` document for `->` / `#>`.
   pub fn write_root_bin(&self, out: &mut Vec<u8>) {
     out.push(JSONB_BIN_MAGIC);

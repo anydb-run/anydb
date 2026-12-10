@@ -61,7 +61,8 @@ impl UpperLayerCache {
   /// Creates a cache with the given node capacity.
   pub fn new(cap: usize) -> Result<Self> {
     Ok(Self {
-      entry: BoundedLru::new(cap).map_err(|_| Error::InvalidSpec("hnsw cache capacity"))?,
+      entry: BoundedLru::with_reclaim(cap)
+        .map_err(|_| Error::InvalidSpec("hnsw cache capacity"))?,
     })
   }
 
@@ -172,7 +173,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       spec,
       metric,
       upper: UpperLayerCache::new(cache_cap)?,
-      vector_cache: BoundedLru::new(cache_cap)
+      vector_cache: BoundedLru::with_reclaim(cache_cap)
         .map_err(|_| Error::InvalidSpec("hnsw vector cache capacity"))?,
       prefix,
       m: DEFAULT_HNSW_M,

@@ -100,7 +100,7 @@ impl Default for EvalPolicy {
 /// for the lifetime of one `eval_row` call, while arithmetic stays untouched.
 /// Result arena owned by the context or borrowed from a batch driver.
 enum ScratchSlot<'a> {
-  Owned(Box<Scratch>),
+  Owned(Scratch),
   Borrowed(&'a Scratch),
 }
 
@@ -131,7 +131,7 @@ impl<'a> EvalCtx<'a> {
     Self {
       col_li,
       param_li,
-      scratch: ScratchSlot::Owned(Box::default()),
+      scratch: ScratchSlot::Owned(Scratch::default()),
       now_micro: Cell::new(None),
       ext_regex: None,
       effect: None,

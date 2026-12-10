@@ -1,7 +1,6 @@
 use core::str::from_utf8;
 
-use anydb_base::JsonbDoc;
-use hipstr::LocalHipByt;
+use anydb_base::{JsonbDoc, JsonbRef};
 use uuid::Uuid;
 
 /// One half-open logical key range.
@@ -475,9 +474,13 @@ fn copr_bytea(raw: &[u8], ty: SqlType) -> Result<OwnedDatum> {
   Ok(match ty {
     SqlType::Uuid => Uuid::from_slice(raw).map_or_else(|_| bytea(), OwnedDatum::Uuid),
     SqlType::Jsonb => {
-      let doc = JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
-        .or_else(|| JsonbDoc::from_json_bytes(raw).ok())
-        .ok_or(Error::Invalid("coprocessor JSONB payload is invalid"))?;
+      // Detect the binary container in place before any copy; only a textual
+      // payload takes the parse-and-encode path.
+      let doc = match JsonbRef::from_bytes(raw) {
+        Some(view) => JsonbDoc::from_ref(&view),
+        None => JsonbDoc::from_json_bytes(raw)
+          .map_err(|_| Error::Invalid("coprocessor JSONB payload is invalid"))?,
+      };
       OwnedDatum::Jsonb(doc)
     }
     SqlType::Json => utf8_or_bytea(raw),

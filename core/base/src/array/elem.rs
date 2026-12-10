@@ -248,7 +248,8 @@ pub(super) fn decode_zero_copy_elem<'a>(ty: SqlType, slice: &'a [u8]) -> Option<
       let micro = i64::from_le_bytes(slice.get(8..16)?.try_into().ok()?);
       Some(Datum::Interval(SqlInterval { month, day, micro }))
     }
-    SqlType::Jsonb => JsonbRef::from_bytes(slice).map(Datum::Jsonb),
+    // `SqlArrayRef::from_bytes` validated every non-null JSONB element.
+    SqlType::Jsonb => Some(Datum::Jsonb(JsonbRef::from_doc_validated(slice))),
     _ if is_bytea_like_elem(ty) => Some(Datum::Bytea(slice)),
     _ if is_text_like_elem(ty) => from_utf8(slice).ok().map(Datum::Text),
     _ => None,
@@ -272,9 +273,10 @@ pub(super) fn decode_owned_varlen_elem(ty: SqlType, slice: &[u8]) -> Option<Owne
       }
       Some(OwnedDatum::Vector(out))
     }
-    SqlType::Jsonb => {
-      JsonbRef::from_bytes(slice).map(|view| OwnedDatum::Jsonb(JsonbDoc::from_ref(&view)))
-    }
+    // `SqlArrayRef::from_bytes` validated every non-null JSONB element.
+    SqlType::Jsonb => Some(OwnedDatum::Jsonb(JsonbDoc::from_ref(
+      &JsonbRef::from_doc_validated(slice),
+    ))),
     // Fixed, text-like and byte-like elements are decoded zero-copy; anything
     // else is an invalid element type rather than an opaque byte string.
     _ => None,

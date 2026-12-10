@@ -1,6 +1,18 @@
 //! Fixed-capacity least-recently-used map.
 
+use core::borrow::Borrow;
+
 use anydb_base::BoundedLru;
+
+/// Key that deliberately has no `Clone` implementation.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct OpaqueKey(u32);
+
+impl Borrow<u32> for OpaqueKey {
+  fn borrow(&self) -> &u32 {
+    &self.0
+  }
+}
 
 #[test]
 fn recency_orders_eviction() {
@@ -40,6 +52,54 @@ fn replace_and_remove_keep_the_index_consistent() {
     Some(3)
   );
   assert_eq!(lru.peek("b"), Some(3));
+}
+
+#[test]
+fn non_clone_key_supports_borrowed_lookup() {
+  let lru = BoundedLru::<OpaqueKey, u32>::new(4).unwrap();
+  lru.insert(OpaqueKey(7), 70);
+  assert_eq!(lru.get(&7_u32), Some(70));
+  assert_eq!(lru.peek(&7_u32), Some(70));
+  assert!(lru.contains(&7_u32));
+  assert!(lru.update(&7_u32, |value| *value += 1));
+  assert_eq!(lru.remove(&7_u32), Some(71));
+  assert!(lru.is_empty());
+}
+
+#[test]
+fn slot_count_stays_within_capacity() {
+  let lru = BoundedLru::new(8).unwrap();
+  for step in 0..512_u32 {
+    lru.insert(step % 11, step);
+    assert!(lru.slot_cnt() <= lru.capacity());
+    assert!(lru.len() <= lru.capacity());
+    if step % 3 == 0 {
+      lru.remove(&(step % 11));
+    }
+    if step % 37 == 0 {
+      let _evicted = lru.reclaim();
+    }
+    assert!(lru.slot_cnt() <= lru.capacity());
+  }
+  lru.clear();
+  assert!(lru.slot_cnt() <= lru.capacity());
+}
+
+#[test]
+fn reclaim_hook_survives_construction_and_drop() {
+  let lru = BoundedLru::with_reclaim(4).unwrap();
+  for index in 0..4_u32 {
+    lru.insert(index, index);
+  }
+  assert!(lru.needs_reclaim());
+  assert_eq!(lru.reclaim().len(), 2);
+  assert_eq!(lru.len(), 2);
+  drop(lru);
+  // A second instance proves construction and drop stay safe when the thread
+  // has no running reclaim registry.
+  let again = BoundedLru::<u32, u32>::with_reclaim(2).unwrap();
+  assert_eq!(again.capacity(), 2);
+  drop(again);
 }
 
 #[test]

@@ -333,9 +333,10 @@ fn array_element_li<'a>(id: FuncId, value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> R
         .push_datum(Datum::Text(text))
         .map_err(|_| Error::InvalidArgument("cannot append jsonb element"))?;
     } else {
-      let doc = element.to_doc();
+      buf.clear();
+      let view = element.write_root_bin_ref(&mut buf);
       builder
-        .push_datum(Datum::Jsonb(doc.as_ref()))
+        .push_datum(Datum::Jsonb(view))
         .map_err(|_| Error::InvalidArgument("cannot append jsonb element"))?;
     }
   }
@@ -348,18 +349,12 @@ fn array_element_li<'a>(id: FuncId, value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> R
   Ok(Datum::Array(stored))
 }
 
-/// Encodes one JSON operand into an owned indexed document.
+/// Encodes one textual JSON operand into an owned indexed document.
 ///
-/// Binary payloads are borrowed by [`eval_contains`] before this fallback, so
-/// this only receives textual JSON, including a `Jsonb` datum that carries raw
-/// text instead of the binary container.
+/// Binary payloads are handled by the zero-copy [`JsonbRef`] paths before this
+/// fallback, so every operand reaching here is textual SQL text.
 fn parse_jsonb_doc(datum: Datum<'_>) -> Result<JsonbDoc> {
-  match datum {
-    Datum::Jsonb(view) => Ok(JsonbDoc::from_ref(&view)),
-    other => {
-      JsonbDoc::from_json_str(as_text(other)?).map_err(|_| Error::Json("malformed document"))
-    }
-  }
+  JsonbDoc::from_json_str(as_text(datum)?).map_err(|_| Error::Json("malformed document"))
 }
 
 /// Tests `left @> rhs` on the indexed `JsonbRef` containment path.

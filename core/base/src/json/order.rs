@@ -31,7 +31,7 @@ impl PartialOrd for JsonbRef<'_> {
 impl Ord for JsonbRef<'_> {
   #[inline]
   fn cmp(&self, other: &Self) -> Ordering {
-    cmp_val(self.as_val(), other.as_val(), 0)
+    cmp_val(self.as_value(), other.as_value(), 0)
   }
 }
 
@@ -54,7 +54,7 @@ impl PartialOrd for JsonbContainer<'_> {
 impl Ord for JsonbContainer<'_> {
   #[inline]
   fn cmp(&self, other: &Self) -> Ordering {
-    cmp_val(self.as_val(), other.as_val(), 0)
+    cmp_val(self.as_value(), other.as_value(), 0)
   }
 }
 
@@ -87,16 +87,8 @@ fn cmp_val(lhs: JsonbValRef<'_>, rhs: JsonbValRef<'_>, depth: usize) -> Ordering
       } else {
         match (val_to_numeric(lhs), val_to_numeric(rhs)) {
           (Some(l), Some(r)) => l.cmp(&r),
-          (Some(l), None) => {
-            let mut key = Vec::with_capacity(24);
-            l.write_canonical_bytes(&mut key);
-            cmp_decimal_text(&key, rhs.data)
-          }
-          (None, Some(r)) => {
-            let mut key = Vec::with_capacity(24);
-            r.write_canonical_bytes(&mut key);
-            cmp_decimal_text(lhs.data, &key)
-          }
+          (Some(_), None) => cmp_num_with_token(lhs, rhs.data),
+          (None, Some(_)) => cmp_num_with_token(rhs, lhs.data).reverse(),
           (None, None) => cmp_decimal_text(lhs.data, rhs.data),
         }
       }
@@ -157,6 +149,16 @@ fn cmp_val(lhs: JsonbValRef<'_>, rhs: JsonbValRef<'_>, depth: usize) -> Ordering
     }
     _ => Ordering::Equal,
   }
+}
+
+/// Compares one representable number against a raw decimal token without
+/// allocating, formatting the integer tag into the stack buffer.
+fn cmp_num_with_token(val: JsonbValRef<'_>, token: &[u8]) -> Ordering {
+  let mut buf = Buffer::new();
+  let Some(text) = numeric_token(val, &mut buf) else {
+    return Ordering::Equal;
+  };
+  cmp_decimal_text(text, token)
 }
 
 /// Renders a JSON number value as its decimal token bytes.
