@@ -303,3 +303,87 @@ async fn fragmented_large_command_is_reassembled() {
   wait_drained(&server.stat).await;
   server.stop.trigger();
 }
+
+/// Grace period short enough that an idle read is cancelled by the park timer.
+fn timeout_cfg() -> CoreCfg {
+  CoreCfg {
+    idle_park_delay: Duration::from_millis(20),
+    idle_sweep: Duration::from_millis(10),
+    deep_idle: Duration::from_secs(30),
+    idle_batch: 16,
+    shutdown_grace: Duration::ZERO,
+  }
+}
+
+#[hio::test]
+async fn pubsub_wake_keeps_the_subscribed_connection_open() {
+  let auth = Rc::new(auth_with_limit(&[], 0));
+  let server = spawn_server(Rc::clone(&auth), active_cfg()).expect("server");
+  let mut sub = TcpStream::connect(current_net_core(), server.addr)
+    .await
+    .expect("dial");
+  let mut publisher = TcpStream::connect(current_net_core(), server.addr)
+    .await
+    .expect("dial");
+  let mut sub_buf = Vec::new();
+  let mut pub_buf = Vec::new();
+  let out = call(&mut sub, &mut sub_buf, &["AUTH", "alice@acme", "secret"])
+    .await
+    .expect("sub auth");
+  assert_eq!(out, b"+OK\r\n");
+  let out = call(
+    &mut publisher,
+    &mut pub_buf,
+    &["AUTH", "alice@acme", "secret"],
+  )
+  .await
+  .expect("publisher auth");
+  assert_eq!(out, b"+OK\r\n");
+  let out = call(&mut sub, &mut sub_buf, &["SUBSCRIBE", "news"])
+    .await
+    .expect("subscribe");
+  assert!(out.starts_with(b"*3\r\n$9\r\nsubscribe"));
+  let out = call(&mut publisher, &mut pub_buf, &["PUBLISH", "news", "hi"])
+    .await
+    .expect("publish");
+  assert_eq!(out, b":1\r\n");
+  // The publish wake cancels the parked read; the push must still reach the
+  // client and the connection must keep serving the next command.
+  sleep(Duration::from_millis(50)).await;
+  let push = reply(&mut sub, &mut sub_buf).await.expect("push frame");
+  assert!(String::from_utf8_lossy(&push).contains("message"));
+  let pong = call(&mut sub, &mut sub_buf, &["PING"])
+    .await
+    .expect("ping after wake");
+  assert_eq!(pong, b"*2\r\n$4\r\npong\r\n$0\r\n\r\n");
+  let again = call(&mut sub, &mut sub_buf, &["PING"])
+    .await
+    .expect("second ping");
+  assert_eq!(again, b"*2\r\n$4\r\npong\r\n$0\r\n\r\n");
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn timeout_cancelled_read_resumes_after_idle_park() {
+  let auth = Rc::new(auth_with_limit(&[], 0));
+  let server = spawn_server(Rc::clone(&auth), timeout_cfg()).expect("server");
+  let mut io = TcpStream::connect(current_net_core(), server.addr)
+    .await
+    .expect("dial");
+  let mut buf = Vec::new();
+  let out = call(&mut io, &mut buf, &["AUTH", "alice@acme", "secret"])
+    .await
+    .expect("auth");
+  assert_eq!(out, b"+OK\r\n");
+  let out = call(&mut io, &mut buf, &["PING"]).await.expect("ping");
+  assert_eq!(out, b"+PONG\r\n");
+  wait_idle(&server.stat).await;
+  let out = call(&mut io, &mut buf, &["PING"])
+    .await
+    .expect("ping after park");
+  assert_eq!(out, b"+PONG\r\n");
+  let out = call(&mut io, &mut buf, &["QUIT"]).await.expect("quit");
+  assert_eq!(out, b"+OK\r\n");
+  wait_drained(&server.stat).await;
+  server.stop.trigger();
+}

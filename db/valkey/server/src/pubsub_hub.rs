@@ -16,9 +16,9 @@ use std::rc::Rc;
 use anydb_base::TenantId;
 use anydb_cdc::{WatchEvent, WatchKind};
 use anydb_kv::KvClient;
-use hio::select;
+use hio::{IoResult, RemoteWake, select};
 use hio_buf::LocalBufMut;
-use hio_mesh::MpscInbox;
+use hio_mesh::{CoreWakeGate, MpscInbox, MpscPush};
 use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};
 
@@ -43,7 +43,7 @@ pub(crate) struct PubSubSub {
 
 /// One message crossing a core boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MeshPub {
+pub struct MeshPub {
   /// Tenant owning both the publisher and the subscribers.
   pub tenant_id: TenantId,
   /// Whether the channel is a shard channel.
@@ -54,10 +54,27 @@ pub(crate) struct MeshPub {
   pub payload: Vec<u8>,
 }
 
+/// Portable remote wake backed by a plain function pointer.
+#[derive(Clone, Copy)]
+struct RemoteWakeFn(fn() -> IoResult<()>);
+
+impl RemoteWake for RemoteWakeFn {
+  #[inline]
+  fn wake(&self) -> IoResult<()> {
+    (self.0)()
+  }
+}
+
 /// Receive side of one worker core's mesh inbox.
-pub(crate) struct PubSubInbox {
+///
+/// The inbox stays on its owner core; a producer on any thread holds a
+/// [`PubSubPushHandle`] built from [`Self::handle`]. The optional sleep gate
+/// turns a cross-core push into a core wake without polling, while the local
+/// [`Notify`] wakes parked active loops of the same core.
+pub struct PubSubInbox {
   inbox: MpscInbox<MeshPub>,
   wake: Rc<Notify>,
+  remote: Option<CoreWakeGate<RemoteWakeFn>>,
 }
 
 impl PubSubInbox {
@@ -67,7 +84,18 @@ impl PubSubInbox {
     Self {
       inbox: MpscInbox::new(),
       wake,
+      remote: None,
     }
+  }
+
+  /// Attaches the sleep gate of the owning core.
+  ///
+  /// The wake function is invoked only while the owner core is parked, so a
+  /// running core never pays a system call for a cross-core push.
+  #[must_use]
+  pub fn with_remote(mut self, wake: fn() -> IoResult<()>) -> Self {
+    self.remote = Some(CoreWakeGate::new(RemoteWakeFn(wake)));
+    self
   }
 
   /// Wake signal shared with every active loop of the owning core.
@@ -76,14 +104,33 @@ impl PubSubInbox {
     &self.wake
   }
 
-  /// Pushes one message into the owning core.
+  /// Creates a thread-safe producer handle for this inbox.
+  ///
+  /// The handle borrows the inbox, so an arena-owned (`'static`) inbox yields a
+  /// `'static` handle that any pinned worker thread can push through.
+  #[inline]
+  #[must_use]
+  pub fn handle(&self) -> PubSubPushHandle<'_> {
+    PubSubPushHandle {
+      push: self.inbox.producer(),
+      remote: self.remote.as_ref(),
+    }
+  }
+
+  /// Pushes one message into the owning core from its own thread.
   fn push(&self, message: MeshPub) {
-    self.inbox.push(message);
+    self.handle().push(message);
     // A subscribed connection may be parked on its read side, so the mesh
     // arrival itself has to wake the core before any command reaches it. One
     // wake is enough: the connection that runs `pump_mesh` resolves every
     // local subscriber and wakes their own session signals.
     self.wake.notify_one();
+  }
+
+  /// Pops one queued message.
+  #[inline]
+  pub fn try_pop(&self) -> Option<MeshPub> {
+    self.inbox.try_pop()
   }
 
   /// Drains every queued message.
@@ -100,6 +147,23 @@ impl Default for PubSubInbox {
   #[inline]
   fn default() -> Self {
     Self::new(Rc::new(Notify::new()))
+  }
+}
+
+/// Thread-safe producer half of one [`PubSubInbox`].
+pub struct PubSubPushHandle<'a> {
+  push: MpscPush<'a, MeshPub>,
+  remote: Option<&'a CoreWakeGate<RemoteWakeFn>>,
+}
+
+impl PubSubPushHandle<'_> {
+  /// Delivers one message and wakes the owner core while it is parked.
+  #[inline]
+  pub fn push(&self, message: MeshPub) {
+    self.push.push(message);
+    if let Some(remote) = self.remote {
+      let _ = remote.notify();
+    }
   }
 }
 
