@@ -242,11 +242,11 @@ fn tikv_dag_decodes_blob_cells_by_target_type() -> TestResult {
       vec![CoprRow::new(
         Vec::new(),
         vec![
-          CoprValue::Bytea(uuid_raw.to_vec()),
-          CoprValue::Bytea(jsonb.as_bytes().to_vec()),
-          CoprValue::Bytea(b"{\"j\":0}".to_vec()),
-          CoprValue::Bytea(b"10.0.0.0/8".to_vec()),
-          CoprValue::Bytea(vec![7, 7]),
+          CoprValue::Bytea(uuid_raw.to_vec().into()),
+          CoprValue::Bytea(jsonb.as_bytes().to_vec().into()),
+          CoprValue::Bytea(b"{\"j\":0}".to_vec().into()),
+          CoprValue::Bytea(b"10.0.0.0/8".to_vec().into()),
+          CoprValue::Bytea(vec![7, 7].into()),
         ],
       )],
     );

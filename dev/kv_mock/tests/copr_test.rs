@@ -91,8 +91,7 @@ fn selection_projection_and_partial_aggregation() -> TestResult {
       .with_projection(vec![column_ref(0, SqlType::Int8)]);
     let batch = copr.execute(run(&plan, CoprOpt::new())).await?;
     let value_li: Vec<i64> = batch
-      .row_li
-      .iter()
+      .row_li_iter()
       .filter_map(|row| row.col_li.first().and_then(CoprValue::as_i64))
       .collect();
     assert_eq!(value_li, vec![5, 9]);
@@ -107,8 +106,8 @@ fn selection_projection_and_partial_aggregation() -> TestResult {
       true,
     );
     let batch = copr.execute(run(&agg_plan, CoprOpt::new())).await?;
-    assert_eq!(batch.row_li.len(), 2);
-    for row in &batch.row_li {
+    assert_eq!(batch.row_cnt(), 2);
+    for row in batch.row_li_iter() {
       // Group key plus the partial `(count, sum)` pair of AVG.
       assert_eq!(row.col_li.len(), 3);
       assert_eq!(row.col_li[1].as_i64(), Some(2));
@@ -131,8 +130,8 @@ fn partitioned_top_n_disables_paging() -> TestResult {
     );
     let batch = copr.execute(run(&plan, CoprOpt::new())).await?;
     assert_eq!(batch.paging_size, 0);
-    assert_eq!(batch.row_li.len(), 2);
-    for row in &batch.row_li {
+    assert_eq!(batch.row_cnt(), 2);
+    for row in batch.row_li_iter() {
       let value = row.col_li[0].as_i64();
       assert!(
         value == Some(9) || value == Some(2),
@@ -206,8 +205,8 @@ fn vector_distance_top_n_picks_the_nearest_row() -> TestResult {
       Vec::new(),
     );
     let batch = copr.execute(run(&plan, CoprOpt::new())).await?;
-    assert_eq!(batch.row_li.len(), 1);
-    assert_eq!(batch.row_li[0].handle, b"r1");
+    assert_eq!(batch.row_cnt(), 1);
+    assert_eq!(batch.handle_at(0), Some(b"r1".as_slice()));
     Ok::<(), anydb_kv::KvError>(())
   })?;
   Ok(())
@@ -230,7 +229,7 @@ fn cosine_top_n_uses_the_cosine_kernel() -> TestResult {
       Vec::new(),
     );
     let batch = copr.execute(run(&plan, CoprOpt::new())).await?;
-    assert_eq!(batch.row_li[0].handle, b"r2");
+    assert_eq!(batch.handle_at(0), Some(b"r2".as_slice()));
     Ok::<(), anydb_kv::KvError>(())
   })?;
   Ok(())
@@ -267,11 +266,7 @@ fn top_n_tie_breaks_deterministically_by_input_order() -> TestResult {
       Vec::new(),
     );
     let batch = copr.execute(run(&plan, CoprOpt::new())).await?;
-    let handle_li: Vec<&[u8]> = batch
-      .row_li
-      .iter()
-      .map(|row| row.handle.as_slice())
-      .collect();
+    let handle_li: Vec<&[u8]> = batch.row_li_iter().map(|row| row.handle).collect();
     assert_eq!(
       handle_li,
       vec![b"t0".as_slice(), b"t1".as_slice(), b"t2".as_slice()]
@@ -686,14 +681,13 @@ fn copr_stream_fetch_page_on_demand_and_stop_early() -> TestResult {
       .next_page(TimeoutBudget::empty(), Instant::now())
       .await?
     {
-      assert!(!page.row_li.is_empty(), "a paged stream must make progress");
+      assert!(page.row_cnt() != 0, "a paged stream must make progress");
       if page.next_range.is_some() {
-        assert_eq!(page.row_li.len(), 2);
+        assert_eq!(page.row_cnt(), 2);
       }
       value_li.extend(
         page
-          .row_li
-          .into_iter()
+          .row_li_iter()
           .filter_map(|row| row.col_li.first().and_then(CoprValue::as_i64)),
       );
       page_cnt += 1;
@@ -712,7 +706,7 @@ fn copr_stream_fetch_page_on_demand_and_stop_early() -> TestResult {
       .next_page(TimeoutBudget::empty(), Instant::now())
       .await?
       .ok_or(KvError::Coprocessor("missing first page"))?;
-    assert_eq!(page.row_li.len(), 2);
+    assert_eq!(page.row_cnt(), 2);
     assert_eq!(cluster.copr_call_li().len() - before, 1);
     Ok::<(), anydb_kv::KvError>(())
   })?;
@@ -742,8 +736,8 @@ fn paging_resumes_in_physical_key_order() -> TestResult {
       ..CoprOpt::new()
     };
     let batch = copr.execute(run(&plan, opt)).await?;
-    assert_eq!(batch.row_li.len(), row_cnt);
-    let handle_li: Vec<Vec<u8>> = batch.row_li.into_iter().map(|row| row.handle).collect();
+    assert_eq!(batch.row_cnt(), row_cnt);
+    let handle_li: Vec<Vec<u8>> = batch.row_li_iter().map(|row| row.handle.to_vec()).collect();
     let mut expected: Vec<Vec<u8>> = (0..row_cnt)
       .map(|index| format!("a{index}").into_bytes())
       .collect();
@@ -762,7 +756,7 @@ fn paging_resumes_in_physical_key_order() -> TestResult {
       .next_page(TimeoutBudget::empty(), Instant::now())
       .await?
     {
-      page_handle_li.extend(page.row_li.into_iter().map(|row| row.handle));
+      page_handle_li.extend(page.row_li_iter().map(|row| row.handle.to_vec()));
     }
     assert_eq!(page_handle_li, expected);
     assert!(cluster.copr_call_li().len() - before > 1);

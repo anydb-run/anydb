@@ -4,7 +4,7 @@ use std::{error, future::Future, rc::Rc};
 
 use anydb_base::KeyspaceId;
 use anydb_grpc::{GrpcChannel, GrpcCompression, GrpcCompressionCfg, H2Cfg};
-use anydb_kv::{GrpcCdcSource, KeyspaceCodec, PdClient, TiKvClient};
+use anydb_kv::{GrpcCdcSource, KeyspaceCodec, PdClient, TiKvClient, TiKvTransport};
 use hio::{
   IoResult, MockRuntime,
   buf::{AsyncReadRent, AsyncWriteRent, BufResult, IoBuf, IoBufMut, IoVecBuf, IoVecBufMut},
@@ -101,7 +101,14 @@ fn compression_cfg_reaches_tikv_pd_and_cdc() -> TestResult {
     let (tikv_channel, _tikv_peer) = channel(&rt, cfg)?;
     assert_eq!(tikv_channel.cfg(), cfg);
     let codec = KeyspaceCodec::new(KeyspaceId::new(7)?, "ks");
-    let tikv = TiKvClient::new(tikv_channel, codec, 9);
+    let tikv_channel = Rc::new(tikv_channel);
+    let transport_pd = Rc::new(PdClient::with_shared_channel(
+      Rc::clone(&tikv_channel),
+      9,
+      String::new(),
+    ));
+    let transport = TiKvTransport::from_pd(transport_pd, tikv_channel, Vec::new(), None);
+    let tikv = TiKvClient::from_transport(transport, codec);
     assert_eq!(tikv.h2_cfg(), cfg);
 
     let (pd_channel, _pd_peer) = channel(&rt, cfg)?;

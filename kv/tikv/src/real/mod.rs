@@ -28,10 +28,8 @@ use anydb_kv_proto::{errorpb, kvrpcpb, metapb, path};
 use anydb_tuple::encode_memcmp;
 use hio::sync::AbortToken;
 use ihash::{HashMap, HashSet, HashSetExt};
-pub(crate) use support::store_version_supports_shared_lock;
 pub(super) use support::{
-  FlightGuard, copr_wire_range_li, decode_region_bound, empty_copr_batch, is_shared_lock_codec_err,
-  merge_copr_batch,
+  FlightGuard, copr_wire_range_li, decode_region_bound, empty_copr_batch, merge_copr_batch,
 };
 
 use self::{
@@ -48,7 +46,6 @@ use crate::{
   error::{KvError, KvResult, LockedKey},
   keyspace::{ContextCfg, KeyspaceCodec, MIN_PHYSICAL_TABLE_ID},
   lock::{ResolveOutcome, ResolvedLockCache, resolve_with_cache},
-  pd::{PdClient, TsoBatcher},
   region::{
     BucketMeta, LocalRegionCache, PREFETCH_REGION_CNT, RegionMeta, RegionRecovery,
     recover_region_error,
@@ -111,11 +108,6 @@ pub struct TiKvClient {
 }
 
 impl TiKvClient {
-  /// Wraps one connected channel.
-  pub fn new(channel: GrpcChannel, keyspace: KeyspaceCodec, cluster_id: u64) -> Self {
-    Self::from_transport(TiKvTransport::new(channel, cluster_id), keyspace)
-  }
-
   /// Wraps a shared [`TiKvTransport`] for one API v2 `keyspace`.
   pub fn from_transport(transport: TiKvTransport, keyspace: KeyspaceCodec) -> Self {
     Self {
@@ -229,17 +221,6 @@ impl TiKvClient {
     self.transport.cluster_id()
   }
 
-  /// Connects to one TiKV store.
-  pub async fn connect(
-    addr: &str,
-    keyspace: KeyspaceCodec,
-    cluster_id: u64,
-    cfg: H2Cfg,
-  ) -> KvResult<Self> {
-    let transport = TiKvTransport::connect(addr, cluster_id, cfg).await?;
-    Ok(Self::from_transport(transport, keyspace))
-  }
-
   /// Starts a transaction bound to this client's keyspace.
   pub async fn begin_txn(&self, cfg: TxnCfg, budget: TimeoutBudget) -> KvResult<TiKvTxn> {
     TiKvTxn::begin(self.clone(), cfg, budget).await
@@ -264,52 +245,30 @@ impl TiKvClient {
     GrpcCdcSource::new(self.grpc_channel(), self.cluster_id()).with_kv(self.clone())
   }
 
-  /// Installs the PD TSO batcher owned by the same core.
-  pub fn with_tso_batcher(self, batcher: TsoBatcher<Rc<PdClient>>) -> Self {
-    let transport = self.transport.with_tso_batcher(batcher);
-    Self { transport, ..self }
-  }
-
-  /// Installs the PD client used to refresh region metadata on a cache miss.
-  pub fn with_pd(self, pd: Rc<PdClient>) -> Self {
-    let transport = self.transport.with_pd(pd);
-    Self { transport, ..self }
-  }
-
-  /// Installs the live store list used by range destruction.
-  pub fn with_store_li(self, store_li: Vec<metapb::Store>) -> Self {
-    let transport = self.transport.with_store_li(store_li);
-    Self { transport, ..self }
-  }
-
   /// Local region cache.
   #[inline]
   pub fn cache(&self) -> &RefCell<LocalRegionCache> {
     self.transport.cache()
   }
 
-  /// Number of regions the mutations touch.
-  pub fn region_cnt(&self, key_li: &[&[u8]]) -> usize {
+  /// Number of regions the mutations touch, or `None` on a cache miss.
+  pub fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
     let cache = self.transport.cache().borrow();
     let mut id_li = HashSet::new();
     for key in key_li {
       let key = self.keyspace.pack_key(key);
-      match cache.find(&key) {
-        Some(meta) => {
-          id_li.insert(meta.id);
-        }
-        None => return usize::MAX,
-      }
+      let meta = cache.find(&key)?;
+      id_li.insert(meta.id);
     }
-    id_li.len().max(1)
+    Some(id_li.len().max(1))
   }
 
   /// Warms every mutation key and reports the number of touched regions.
   ///
   /// 1PC selection must not run against a cold cache, because a miss reports
-  /// `usize::MAX` and would disable the fast path on the first transaction.
-  /// The warm walk resolves each key exactly once and reuses the metadata it
-  /// just fetched instead of walking the cache a second time.
+  /// `None` and would disable the fast path on the first transaction. The warm
+  /// walk resolves each key exactly once and reuses the metadata it just
+  /// fetched instead of walking the cache a second time.
   pub async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
     let mut id_set = HashSet::new();
     for key in key_li {
@@ -348,10 +307,7 @@ impl TiKvClient {
 
   /// Fetches up to [`PREFETCH_REGION_CNT`] adjacent regions from PD.
   async fn refresh_region(&self, key: &[u8]) -> KvResult<Rc<RegionMeta>> {
-    let pd = self
-      .transport
-      .pd()
-      .ok_or(KvError::RegionError("region cache miss without PD"))?;
+    let pd = self.transport.pd();
     let (mce_start, mce_end) = self.keyspace.mce_bound();
     let mut key_bound = Vec::with_capacity(key.len() + 16);
     encode_memcmp(key, &mut key_bound);
@@ -616,10 +572,7 @@ impl KvIdentity for TiKvClient {
 
 impl KvClient for TiKvClient {
   async fn tso(&self) -> KvResult<u64> {
-    match self.transport.tso_batcher() {
-      Some(batcher) => batcher.tso().await,
-      None => Err(KvError::RegionError("tikv client has no PD tso batcher")),
-    }
+    self.transport.tso().await
   }
 
   async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
@@ -653,10 +606,7 @@ impl KvClient for TiKvClient {
     self
       .keyspace
       .validate_unsafe_destroy_range(req.start(), req.end(), MIN_PHYSICAL_TABLE_ID)?;
-    let store_li = match self.transport.pd() {
-      Some(pd) => pd.get_all_store().await?,
-      None => self.transport.store_li_snapshot(),
-    };
+    let store_li = self.transport.pd().get_all_store().await?;
     if store_li.is_empty() {
       return Err(KvError::RegionError("no live store addresses for destroy"));
     }
@@ -732,7 +682,7 @@ impl KvClient for TiKvClient {
     self.warm_suffix_async(lower, upper, max_region).await
   }
 
-  fn region_cnt(&self, key_li: &[&[u8]]) -> usize {
+  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
     TiKvClient::region_cnt(self, key_li)
   }
 

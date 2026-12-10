@@ -11,12 +11,12 @@ use std::{cell::RefCell, error, rc::Rc, thread::Builder as ThreadBuilder, time::
 use anydb_base::{KeyspaceId, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
-  CoprReq, CoprTask, DagPlan, KeyspaceCodec, KvClient, REQ_TYPE_DAG, ReadMode, RegionMeta,
-  TiKvTransport,
+  CoprReq, CoprTask, DagPlan, KeyspaceCodec, KvClient, PdClient, REQ_TYPE_DAG, ReadMode,
+  RegionMeta, TiKvTransport,
 };
 use anydb_kv_proto::{
   coprocessor,
-  metapb::{Peer, RegionEpoch},
+  metapb::{Peer, RegionEpoch, Store},
 };
 use hio::{
   IoError, MockRuntime,
@@ -33,6 +33,27 @@ use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
+
+/// Builds a transport over one connected channel with a synthetic PD snapshot.
+fn test_transport(channel: GrpcChannel, cluster_id: u64, store_id: u64) -> TiKvTransport {
+  let channel = Rc::new(channel);
+  let addr = String::from("test://bootstrap");
+  let pd = Rc::new(PdClient::with_shared_channel(
+    Rc::clone(&channel),
+    cluster_id,
+    addr.clone(),
+  ));
+  TiKvTransport::from_pd(
+    pd,
+    channel,
+    vec![Store {
+      id: store_id,
+      address: addr.clone(),
+      ..Store::default()
+    }],
+    Some(addr),
+  )
+}
 type RecordedReq = (Vec<coprocessor::KeyRange>, Vec<Vec<coprocessor::KeyRange>>);
 type CaptureServer = (TiKvTransport, Rc<RefCell<Vec<RecordedReq>>>);
 
@@ -312,15 +333,16 @@ fn spawn_capture_server(rt: &MockRuntime) -> TestResult<CaptureServer> {
     }
   })
   .map_err(|_| "spawn mock copr server failed")?;
-  Ok((TiKvTransport::new(channel, 7), recorded))
+  Ok((test_transport(channel, 7, 1), recorded))
 }
 
 fn copr_req(task_li: Vec<CoprTask>, single_region: bool) -> CoprReq {
+  let plan = DagPlan::table_scan(1024, Vec::new());
   CoprReq {
-    dag_data: Vec::new(),
+    dag_data: plan.to_dag_request().encode_to_vec(),
     out_field_li: Vec::new(),
     task_li,
-    plan: DagPlan::table_scan(1024, Vec::new()),
+    desc: false,
     start_ts: 1,
     paging_size: 0,
     is_cache_enabled: false,

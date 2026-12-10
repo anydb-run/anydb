@@ -172,7 +172,7 @@ fn tikv_scan_decodes_stage_one_extended_types() -> TestResult {
           CoprValue::Int(7),
           CoprValue::Float(1.5),
           CoprValue::Float(2.5),
-          CoprValue::Bytea(vec![1, 2]),
+          CoprValue::Bytea(vec![1, 2].into()),
           CoprValue::Text("x".into()),
           CoprValue::Int(7),
         ],

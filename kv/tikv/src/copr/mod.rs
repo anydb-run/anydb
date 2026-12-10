@@ -20,7 +20,8 @@ use anydb_kv_proto::{
 };
 pub use client::CoprClient;
 pub use dag::{
-  AnalyzeRun, CoprBatch, CoprOpt, CoprRow, CoprRun, CoprValue, DagPlan, ExecNode, PagingRamp,
+  AnalyzeRun, CoprBatch, CoprOpt, CoprRow, CoprRowRef, CoprRun, CoprValue, DagPlan, ExecNode,
+  PagingRamp,
 };
 pub use decode::decode_select;
 pub use stream::CoprStream;

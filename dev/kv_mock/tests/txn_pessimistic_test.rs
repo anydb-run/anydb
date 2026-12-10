@@ -40,7 +40,6 @@ fn cfg(mode: TxnMode, read_mode: ReadMode) -> TxnCfg {
 fn shared_cfg() -> TxnCfg {
   TxnCfg {
     mode: TxnMode::Pessimistic,
-    wait_on_active_lock: true,
     ..TxnCfg::new()
   }
 }
@@ -99,7 +98,7 @@ fn pessimistic_force_lock_and_wait_timeout() -> TestResult {
 }
 
 #[test]
-fn force_lock_acquires_and_advances_for_update_ts() -> TestResult {
+fn contended_lock_reports_the_holder() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -123,12 +122,13 @@ fn force_lock_acquires_and_advances_for_update_ts() -> TestResult {
     )
     .await?;
     contender.put(&key, b"contender")?;
-    contender.lock(slice::from_ref(&key), false).await?;
-    assert!(contender.state().for_update_ts >= contender.start_ts());
-    assert!(contender.state().for_update_ts > owner.start_ts());
+    match contender.lock(slice::from_ref(&key), true).await {
+      Err(KvError::KeyLocked(locked)) => assert_eq!(locked.lock_ts, owner.start_ts()),
+      _other => return Err(KvError::RegionError("expected a locked key")),
+    }
     assert_eq!(
       cluster.lock_owner(&codec.pack_key(&key)),
-      Some(contender.start_ts())
+      Some(owner.start_ts())
     );
     Ok::<(), KvError>(())
   })?;
@@ -374,8 +374,9 @@ fn pessimistic_rollback_sends_bumped_for_update_ts() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"bumped");
-    // The early transaction starts first but locks last, so force-locking the
-    // later writer's lock bumps `for_update_ts` above its own start_ts.
+    // A commit newer than the reader's `for_update_ts` makes the single-key
+    // lock force-commit at that timestamp, bumping `for_update_ts` above the
+    // transaction's own start_ts.
     let mut early = begin_mock(
       cluster.clone(),
       codec.clone(),
@@ -383,16 +384,15 @@ fn pessimistic_rollback_sends_bumped_for_update_ts() -> TestResult {
       TimeoutBudget::empty(),
     )
     .await?;
-    let mut late = begin_mock(
-      cluster.clone(),
-      codec.clone(),
-      cfg(TxnMode::Pessimistic, ReadMode::Leader),
-      TimeoutBudget::empty(),
-    )
-    .await?;
+    let start_ts = early.start_ts();
+    let commit_ts = start_ts.saturating_add(10);
+    cluster.commit_write(
+      vec![(codec.pack_key(&key), Some(b"late".to_vec()))],
+      start_ts.saturating_add(1),
+      commit_ts,
+      0,
+    );
     early.put(&key, b"early")?;
-    late.put(&key, b"late")?;
-    late.lock(slice::from_ref(&key), false).await?;
     early.lock(slice::from_ref(&key), false).await?;
     let contender = early;
     let bumped = contender.state().for_update_ts;
@@ -604,34 +604,46 @@ fn lock_and_fetch_shared_returns_value_and_coexists() -> TestResult {
 
 #[test]
 fn commit_plan_prefers_one_pc_then_async_commit() {
-  let one_pc = CommitPlan::select(false, 1, 1, false, 0);
+  let one_pc = CommitPlan::select(false, Some(1), 1, false, 0);
   assert!(one_pc.one_pc && !one_pc.async_commit && one_pc.is_fast());
   assert_eq!(
-    CommitPlan::select(false, 1, ONE_PC_MAX_MUTATION_CNT, false, 0),
+    CommitPlan::select(false, Some(1), ONE_PC_MAX_MUTATION_CNT, false, 0),
     one_pc
   );
   // One extra mutation or one extra region moves to async commit.
-  let async_commit = CommitPlan::select(false, 1, ONE_PC_MAX_MUTATION_CNT + 1, false, 0);
+  let async_commit = CommitPlan::select(false, Some(1), ONE_PC_MAX_MUTATION_CNT + 1, false, 0);
   assert!(!async_commit.one_pc && async_commit.async_commit);
   assert_eq!(
-    CommitPlan::select(false, 2, 1, false, 0),
+    CommitPlan::select(false, Some(2), 1, false, 0),
     CommitPlan {
       one_pc: false,
       async_commit: true,
     }
   );
-  let slow = CommitPlan::select(false, 2, ASYNC_COMMIT_MAX_MUTATION_CNT + 1, false, 0);
+  let slow = CommitPlan::select(false, Some(2), ASYNC_COMMIT_MAX_MUTATION_CNT + 1, false, 0);
   assert!(!slow.one_pc && !slow.async_commit && !slow.is_fast());
   // A pipelined transaction already persisted locks, so both fast shapes stop.
-  let flushed = CommitPlan::select(true, 1, 1, false, 0);
+  let flushed = CommitPlan::select(true, Some(1), 1, false, 0);
   assert!(!flushed.one_pc && !flushed.async_commit);
   // A TiKV 9 shared lock forbids both one-phase and async commit.
-  let shared = CommitPlan::select(false, 1, 1, true, 0);
+  let shared = CommitPlan::select(false, Some(1), 1, true, 0);
   assert!(!shared.one_pc && !shared.async_commit && !shared.is_fast());
   // Async commit is bounded by secondary-key bytes as well as key count.
-  let wide = CommitPlan::select(false, 2, 2, false, ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE + 1);
+  let wide = CommitPlan::select(
+    false,
+    Some(2),
+    2,
+    false,
+    ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE + 1,
+  );
   assert!(!wide.one_pc && !wide.async_commit);
-  let exact = CommitPlan::select(false, 2, 2, false, ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE);
+  let exact = CommitPlan::select(
+    false,
+    Some(2),
+    2,
+    false,
+    ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE,
+  );
   assert!(!exact.one_pc && exact.async_commit);
 }
 

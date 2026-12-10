@@ -74,8 +74,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       };
       // Shared locks never force-lock: they either coexist or wait for the
       // exclusive holder, so the wake-up mode stays normal.
-      let force_single =
-        !is_shared && key_li.len() == 1 && (!nowait || self.state.wait_on_active_lock);
+      let force_single = !is_shared && key_li.len() == 1;
       let req = PessimisticReq {
         key_li: key_li.to_vec(),
         primary: primary.clone(),
@@ -87,7 +86,6 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         return_value: return_all || force_single,
         first_lock,
         is_shared,
-        wait_on_active: self.state.wait_on_active_lock,
         budget: self.budget,
         now,
         request_source: self.request_source.clone(),
@@ -144,7 +142,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
             ));
           }
         }
-        Err(KvError::Conflict) if self.state.wait_on_active_lock && conflict_retry < 64 => {
+        Err(KvError::Conflict) if conflict_retry < 64 => {
           if remaining == Some(0) {
             return Err(KvError::Timeout(
               self

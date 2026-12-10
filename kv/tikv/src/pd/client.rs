@@ -116,8 +116,17 @@ impl PdClient {
 
   /// Wraps an already connected PD channel.
   pub fn with_channel(channel: GrpcChannel, cluster_id: u64, leader_addr: String) -> Self {
+    Self::with_shared_channel(Rc::new(channel), cluster_id, leader_addr)
+  }
+
+  /// Wraps a channel shared with another single-core client.
+  pub fn with_shared_channel(
+    channel: Rc<GrpcChannel>,
+    cluster_id: u64,
+    leader_addr: String,
+  ) -> Self {
     Self {
-      channel: RefCell::new(Rc::new(channel)),
+      channel: RefCell::new(channel),
       tso_stream: RefCell::new(None),
       endpoint_li: vec![leader_addr.clone()],
       cluster_id,

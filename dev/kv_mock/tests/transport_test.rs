@@ -38,6 +38,27 @@ use hio::{
 use hio_mock::{MockDriver, MockSock};
 use hio_trait::{ErrorKind, IoResult, TcpDriver};
 use ihash::{HashMap, HashMapExt};
+
+/// Builds a transport over one connected channel with a synthetic PD snapshot.
+fn test_transport(channel: GrpcChannel, cluster_id: u64, store_id: u64) -> TiKvTransport {
+  let channel = Rc::new(channel);
+  let addr = String::from("test://bootstrap");
+  let pd = Rc::new(PdClient::with_shared_channel(
+    Rc::clone(&channel),
+    cluster_id,
+    addr.clone(),
+  ));
+  TiKvTransport::from_pd(
+    pd,
+    channel,
+    vec![Store {
+      id: store_id,
+      address: addr.clone(),
+      ..Store::default()
+    }],
+    Some(addr),
+  )
+}
 use prost::Message;
 
 type TestResult<T = ()> = Result<T, KvError>;
@@ -430,7 +451,7 @@ fn resolve_layout_over_grpc_pd_channel_respects_auto_create_false() -> TestResul
       String::from("127.0.0.1:2379"),
     ));
     let (tikv_channel, _tikv_peer) = open_channel(&rt)?;
-    let transport = TiKvTransport::new(tikv_channel, 42).with_pd(pd);
+    let transport = TiKvTransport::from_pd(pd, Rc::new(tikv_channel), Vec::new(), None);
     let layout = KeyspaceLayout::new("prod")?;
 
     let two_slot_li = [KeyspaceSlot::Sys, KeyspaceSlot::Engine(EngineKind::Pg)];
@@ -526,9 +547,26 @@ fn bootstrap_store_eviction_reconnects_from_real_address() -> TestResult {
     })
     .map_err(|_| KvError::RegionError("spawn reconnect server failed"))?;
 
-    let transport = TiKvTransport::connect(&addr.to_string(), 9, H2Cfg::default())
-      .await
-      .expect("connect transport");
+    let channel = Rc::new(
+      GrpcChannel::connect("127.0.0.1", addr.port(), H2Cfg::default())
+        .await
+        .expect("connect transport"),
+    );
+    let pd = Rc::new(PdClient::with_shared_channel(
+      Rc::clone(&channel),
+      9,
+      addr.to_string(),
+    ));
+    let transport = TiKvTransport::from_pd(
+      pd,
+      channel,
+      vec![Store {
+        id: 1,
+        address: addr.to_string(),
+        ..Store::default()
+      }],
+      Some(addr.to_string()),
+    );
     let codec = KeyspaceCodec::new(KeyspaceId::new(7)?, "anydb");
     let client = transport.client_for(codec);
 
@@ -703,7 +741,7 @@ fn tikv_txn_single_region_commits_with_one_pc() -> TestResult {
     })
     .map_err(|_| KvError::RegionError("spawn tikv mock failed"))?;
 
-    let transport = TiKvTransport::new(tikv_channel, 7);
+    let transport = test_transport(tikv_channel, 7, 1);
     transport
       .cache()
       .borrow_mut()
@@ -761,13 +799,24 @@ fn kv_call_store_connect_respects_budget() -> TestResult {
     })
     .map_err(|_| KvError::RegionError("spawn budget server failed"))?;
 
-    let transport = TiKvTransport::connect(&boot_addr.to_string(), 7, H2Cfg::default())
-      .await?
-      .with_store_li(vec![Store {
+    let boot_channel =
+      GrpcChannel::connect("127.0.0.1", boot_addr.port(), H2Cfg::default()).await?;
+    let channel = Rc::new(boot_channel);
+    let pd = Rc::new(PdClient::with_shared_channel(
+      Rc::clone(&channel),
+      7,
+      boot_addr.to_string(),
+    ));
+    let transport = TiKvTransport::from_pd(
+      pd,
+      channel,
+      vec![Store {
         id: 1,
         address: hang_addr,
         ..Default::default()
-      }]);
+      }],
+      Some(boot_addr.to_string()),
+    );
     transport
       .cache()
       .borrow_mut()

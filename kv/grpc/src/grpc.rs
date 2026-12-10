@@ -9,7 +9,7 @@
 
 use std::{
   io::{Read, Write},
-  str::from_utf8,
+  str::from_utf8_unchecked,
   time::Instant,
 };
 
@@ -148,13 +148,17 @@ fn format_timeout(deadline: Instant, now: Instant, buf: &mut [u8; 16]) -> &str {
     value = value.div_ceil(TIMEOUT_DIVISOR[unit]);
     unit += 1;
   }
-  let value = u64::try_from(value.min(MAX_TIMEOUT_VALUE)).unwrap_or(99_999_999);
+  // `value` is capped at `MAX_TIMEOUT_VALUE`, so the cast never truncates.
+  let value = value.min(MAX_TIMEOUT_VALUE) as u64;
   let mut ib = Buffer::new();
   let text = ib.format(value);
   let len = text.len();
   buf[..len].copy_from_slice(text.as_bytes());
   buf[len] = TIMEOUT_UNIT[unit];
-  from_utf8(&buf[..len + 1]).unwrap_or("1u")
+  // `itoa` writes ASCII digits and the unit byte is ASCII, so the prefix is
+  // always valid UTF-8.
+  // SAFETY: the buffer contains only ASCII bytes written above.
+  unsafe { from_utf8_unchecked(&buf[..len + 1]) }
 }
 
 /// One gRPC channel bound to a single HTTP/2 connection.

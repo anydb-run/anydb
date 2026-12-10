@@ -14,13 +14,13 @@ use std::{
 use anydb_base::{EngineKind, KeyspaceId, KeyspaceSlot, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
-  GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, LocalRegionCache, ReadMode, RegionMeta,
-  TiKvClient, TiKvTransport, TxnCfg,
+  GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, LocalRegionCache, PdClient, ReadMode,
+  RegionMeta, TiKvClient, TiKvTransport, TxnCfg,
 };
 use anydb_kv_mock::MockCluster;
 use anydb_kv_proto::{
   kvrpcpb::{BatchGetResponse, ExecDetailsV2, GetResponse, HealthFeedback, KvPair, TimeDetailV2},
-  metapb::{Peer, RegionEpoch},
+  metapb::{Peer, RegionEpoch, Store},
   tikvpb::{
     BatchCommandsRequest, BatchCommandsResponse, BatchResp, batch_req::Cmd as BatchCmd, batch_resp,
   },
@@ -42,6 +42,27 @@ use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
 type TestResult<T = ()> = Result<T, KvError>;
+
+/// Builds a transport over one connected channel with a synthetic PD snapshot.
+fn test_transport(channel: GrpcChannel, cluster_id: u64, store_id: u64) -> TiKvTransport {
+  let channel = Rc::new(channel);
+  let addr = String::from("test://bootstrap");
+  let pd = Rc::new(PdClient::with_shared_channel(
+    Rc::clone(&channel),
+    cluster_id,
+    addr.clone(),
+  ));
+  TiKvTransport::from_pd(
+    pd,
+    channel,
+    vec![Store {
+      id: store_id,
+      address: addr.clone(),
+      ..Store::default()
+    }],
+    Some(addr),
+  )
+}
 
 // Thread-local allocation counter so one test core observes only its own heap.
 thread_local! {
@@ -525,7 +546,7 @@ fn shared_transport_multiplexes_keyspace_client_with_strict_prefix_and_usage_iso
     })
     .map_err(|_| KvError::RegionError("spawn tikv mock failed"))?;
 
-    let transport = TiKvTransport::new(tikv_channel, 77);
+    let transport = test_transport(tikv_channel, 77, 1);
     transport
       .cache()
       .borrow_mut()
@@ -732,7 +753,7 @@ fn warm_point_get_and_batch_point_get_share_one_region() -> TestResult {
     })
     .map_err(|_| KvError::RegionError("spawn tikv mock failed"))?;
 
-    let transport = TiKvTransport::new(tikv_channel, 7);
+    let transport = test_transport(tikv_channel, 7, 1);
     transport
       .cache()
       .borrow_mut()

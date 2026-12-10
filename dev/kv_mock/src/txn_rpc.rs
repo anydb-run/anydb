@@ -174,10 +174,9 @@ impl KvTxnRpc for MockTiKvClient {
 
   async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
     let single = req.force_single && req.key_li.len() <= 1;
-    let wait_on_active = req.wait_on_active;
     self
       .cluster
-      .pessimistic_lock(req, single, wait_on_active, &self.keyspace)
+      .pessimistic_lock(req, single, &self.keyspace)
       .await
   }
 

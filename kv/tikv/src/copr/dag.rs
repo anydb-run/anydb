@@ -7,12 +7,17 @@ use anydb_kv_proto::{
   coprocessor,
   tipb::{self, ExecType, ExprType, FieldType},
 };
-use hipstr::LocalHipStr;
+use hipstr::{LocalHipByt, LocalHipStr};
+use prost::Message;
 
 use super::{
   DEFAULT_DAG_FLAG, DEFAULT_PAGING_SIZE, REQ_TYPE_DAG, field_type, field_type_of_column,
 };
-use crate::{txn::ReadMode, usage::RpcUsage};
+use crate::{
+  error::{KvError, KvResult},
+  txn::ReadMode,
+  usage::RpcUsage,
+};
 
 /// Adaptive page-size ramp shared by every continuation of one range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +40,7 @@ pub enum CoprValue {
   /// Floating point number.
   Float(f64),
   /// Binary byte array (`bytea`).
-  Bytea(Vec<u8>),
+  Bytea(LocalHipByt<'static>),
   /// UTF-8 text.
   Text(LocalHipStr<'static>),
   /// `VectorFloat32` elements.
@@ -44,7 +49,16 @@ pub enum CoprValue {
   Decimal(SqlDecimal),
 }
 
-/// One row returned by the coprocessor.
+/// One borrowed row view of a [`CoprBatch`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoprRowRef<'a> {
+  /// Row handle bytes.
+  pub handle: &'a [u8],
+  /// Column values in projection order.
+  pub col_li: &'a [CoprValue],
+}
+
+/// One owned row used by the in-memory simulator's seeded tables.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoprRow {
   /// Row handle bytes.
@@ -54,10 +68,21 @@ pub struct CoprRow {
 }
 
 /// Result of one coprocessor execution.
+///
+/// Rows are stored column-major-flat: `value_li` holds `col_cnt` values per
+/// row, `handle_buf` concatenates every row handle and `handle_off` stores each
+/// row's start offset plus one trailing sentinel. One batch therefore performs
+/// a constant number of heap allocations regardless of its row count.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CoprBatch {
-  /// Rows produced by the DAG.
-  pub row_li: Vec<CoprRow>,
+  /// Output column count shared by every row.
+  pub col_cnt: usize,
+  /// Row-major column values, `col_cnt` entries per row.
+  pub value_li: Vec<CoprValue>,
+  /// Concatenated row handles.
+  pub handle_buf: Vec<u8>,
+  /// Start offset of every row handle plus one trailing sentinel.
+  pub handle_off: Vec<u32>,
   /// Raw response payloads retained for non-DAG calls (`REQ_TYPE_ANALYZE`).
   pub raw_li: Vec<Vec<u8>>,
   /// Number of regions the request was split across.
@@ -76,6 +101,171 @@ pub struct CoprBatch {
   pub usage: RpcUsage,
   /// Remaining range the next single-page request must cover.
   pub next_range: Option<coprocessor::KeyRange>,
+}
+
+impl CoprBatch {
+  /// Builds an empty batch with a fixed output width.
+  #[inline]
+  pub fn with_col_cnt(col_cnt: usize) -> Self {
+    Self {
+      col_cnt,
+      ..Self::default()
+    }
+  }
+
+  /// Number of rows in this batch.
+  #[inline]
+  pub fn row_cnt(&self) -> usize {
+    self.handle_off.len().saturating_sub(1)
+  }
+
+  /// Handle of one row.
+  #[inline]
+  pub fn handle_at(&self, index: usize) -> Option<&[u8]> {
+    let start = usize::try_from(*self.handle_off.get(index)?).ok()?;
+    let end = usize::try_from(*self.handle_off.get(index.checked_add(1)?)?).ok()?;
+    self.handle_buf.get(start..end)
+  }
+
+  /// Borrowed view of one row.
+  pub fn row(&self, index: usize) -> Option<CoprRowRef<'_>> {
+    let handle = self.handle_at(index)?;
+    let start = index.checked_mul(self.col_cnt)?;
+    let col_li = self.value_li.get(start..start.checked_add(self.col_cnt)?)?;
+    Some(CoprRowRef { handle, col_li })
+  }
+
+  /// Iterates every row in storage order.
+  pub fn row_li_iter(&self) -> impl Iterator<Item = CoprRowRef<'_>> + '_ {
+    (0..self.row_cnt()).filter_map(|index| self.row(index))
+  }
+
+  /// Appends one row from a borrowed handle and its column values.
+  pub fn push_row(&mut self, handle: &[u8], col_li: impl IntoIterator<Item = CoprValue>) {
+    if self.handle_off.is_empty() {
+      self.handle_off.push(0);
+    }
+    let before = self.value_li.len();
+    self.value_li.extend(col_li);
+    if self.col_cnt == 0 {
+      self.col_cnt = self.value_li.len() - before;
+    }
+    self.handle_buf.extend_from_slice(handle);
+    self
+      .handle_off
+      .push(self.handle_buf.len().try_into().unwrap_or(u32::MAX));
+  }
+
+  /// Appends one owned row.
+  #[inline]
+  pub fn push_row_owned(&mut self, handle: Vec<u8>, col_li: Vec<CoprValue>) {
+    self.push_row(&handle, col_li);
+  }
+
+  /// Appends every row of another batch.
+  pub fn append(&mut self, batch: Self) {
+    if batch.row_cnt() == 0 {
+      if self.row_cnt() == 0 {
+        self.col_cnt = batch.col_cnt;
+      }
+      return;
+    }
+    if self.handle_off.is_empty() {
+      self.col_cnt = batch.col_cnt;
+      self.handle_off.push(0);
+    }
+    let base = self.handle_buf.len();
+    self.value_li.extend(batch.value_li);
+    self.handle_buf.extend_from_slice(&batch.handle_buf);
+    self.handle_off.extend(
+      batch
+        .handle_off
+        .iter()
+        .skip(1)
+        .map(|offset| offset.saturating_add(base as u32)),
+    );
+  }
+
+  /// Truncates the batch to the first `len` rows.
+  pub fn truncate_rows(&mut self, len: usize) {
+    if len >= self.row_cnt() {
+      return;
+    }
+    let handle_end = usize::try_from(self.handle_off[len]).unwrap_or(self.handle_buf.len());
+    self.handle_off.truncate(len + 1);
+    self.handle_buf.truncate(handle_end);
+    self.value_li.truncate(len.saturating_mul(self.col_cnt));
+    if len == 0 {
+      self.handle_off.clear();
+    }
+  }
+
+  /// Drops the first `len` rows.
+  pub fn drain_prefix_rows(&mut self, len: usize) {
+    if len == 0 {
+      return;
+    }
+    if len >= self.row_cnt() {
+      self.value_li.clear();
+      self.handle_buf.clear();
+      self.handle_off.clear();
+      return;
+    }
+    let handle_start = usize::try_from(self.handle_off[len]).unwrap_or(self.handle_buf.len());
+    self.handle_buf.drain(..handle_start);
+    self
+      .value_li
+      .drain(..len.saturating_mul(self.col_cnt).min(self.value_li.len()));
+    let base = self.handle_off[len];
+    self.handle_off.drain(..len);
+    for offset in &mut self.handle_off {
+      *offset = offset.saturating_sub(base);
+    }
+  }
+
+  /// Retains the rows accepted by `keep`.
+  pub fn retain_rows(&mut self, mut keep: impl FnMut(CoprRowRef<'_>) -> bool) {
+    let mut value_li = Vec::new();
+    let mut handle_buf = Vec::new();
+    let mut handle_off = Vec::new();
+    handle_off.push(0);
+    for row in self.row_li_iter() {
+      if keep(row.clone()) {
+        value_li.extend_from_slice(row.col_li);
+        handle_buf.extend_from_slice(row.handle);
+        handle_off.push(handle_buf.len().try_into().unwrap_or(u32::MAX));
+      }
+    }
+    self.value_li = value_li;
+    self.handle_buf = handle_buf;
+    self.handle_off = handle_off;
+    if self.row_cnt() == 0 {
+      self.handle_off.clear();
+    }
+  }
+
+  /// Reverses the row order.
+  pub fn reverse_rows(&mut self) {
+    let row_cnt = self.row_cnt();
+    if row_cnt < 2 {
+      return;
+    }
+    let mut value_li = Vec::with_capacity(self.value_li.len());
+    let mut handle_buf = Vec::with_capacity(self.handle_buf.len());
+    let mut handle_off = Vec::with_capacity(self.handle_off.len());
+    handle_off.push(0);
+    for index in (0..row_cnt).rev() {
+      let Some(row) = self.row(index) else {
+        continue;
+      };
+      value_li.extend_from_slice(row.col_li);
+      handle_buf.extend_from_slice(row.handle);
+      handle_off.push(handle_buf.len().try_into().unwrap_or(u32::MAX));
+    }
+    self.value_li = value_li;
+    self.handle_buf = handle_buf;
+    self.handle_off = handle_off;
+  }
 }
 
 /// Options of one coprocessor execution.
@@ -314,6 +504,29 @@ impl Default for CoprOpt {
 }
 
 impl DagPlan {
+  /// Decodes one wire `DagRequest` back into its executable plan.
+  ///
+  /// The wire encoding flattens the executor chain bottom-up, so the decoder
+  /// rebuilds the parent links in the same order.
+  pub fn from_dag_bytes(data: &[u8]) -> KvResult<Self> {
+    let request =
+      tipb::DagRequest::decode(data).map_err(|_| KvError::Coprocessor("malformed dag request"))?;
+    let mut root: Option<ExecNode> = None;
+    for executor in request.executor_li {
+      let node = decode_executor(&mut root, executor)?;
+      root = Some(node);
+    }
+    Ok(Self {
+      root: root.ok_or(KvError::Coprocessor("dag request has no executor"))?,
+      flag: request.flag,
+      time_zone_offset: request.time_zone_offset.unwrap_or(0),
+      time_zone_name: request.time_zone_name,
+      collect_execution_summary: request.collect_execution_summary,
+      encode_type: tipb::EncodeType::try_from(request.encode_type)
+        .unwrap_or(tipb::EncodeType::TypeDefault),
+    })
+  }
+
   /// Builds a table scan plan.
   pub fn table_scan(table_id: i64, column_li: Vec<tipb::ColumnInfo>) -> Self {
     Self {
@@ -598,6 +811,94 @@ fn agg_out_field_li(expr: &tipb::Expr) -> Vec<FieldType> {
         .clone()
         .unwrap_or_else(|| field_type(SqlType::Unknown)),
     ]
+  }
+}
+
+/// Rebuilds one executor node from the wire encoding.
+fn decode_executor(root: &mut Option<ExecNode>, executor: tipb::Executor) -> KvResult<ExecNode> {
+  let take_child = |root: &mut Option<ExecNode>| -> KvResult<Box<ExecNode>> {
+    root
+      .take()
+      .map(Box::new)
+      .ok_or(KvError::Coprocessor("dag executor chain has no child"))
+  };
+  match executor.tp {
+    value if value == ExecType::TypeTableScan as i32 => {
+      let scan = executor
+        .tbl_scan
+        .ok_or(KvError::Coprocessor("dag table scan payload missing"))?;
+      Ok(ExecNode::TableScan {
+        table_id: scan.table_id,
+        column_li: scan.column_li,
+        range_li: scan.range_li,
+      })
+    }
+    value if value == ExecType::TypeIndexScan as i32 => {
+      let scan = executor
+        .idx_scan
+        .ok_or(KvError::Coprocessor("dag index scan payload missing"))?;
+      Ok(ExecNode::IndexScan {
+        table_id: scan.table_id,
+        index_id: scan.index_id,
+        column_li: scan.column_li,
+        desc: scan.desc,
+        unique: scan.unique,
+        primary_col_id_li: scan.primary_column_id_li,
+      })
+    }
+    value if value == ExecType::TypeSelection as i32 => {
+      let exec = executor
+        .selection
+        .ok_or(KvError::Coprocessor("dag selection payload missing"))?;
+      Ok(ExecNode::Selection {
+        condition_li: exec.condition_li,
+        child: take_child(root)?,
+      })
+    }
+    value if value == ExecType::TypeProjection as i32 => {
+      let exec = executor
+        .projection
+        .ok_or(KvError::Coprocessor("dag projection payload missing"))?;
+      Ok(ExecNode::Projection {
+        expr_li: exec.expr_li,
+        child: take_child(root)?,
+      })
+    }
+    value
+      if value == ExecType::TypeAggregation as i32 || value == ExecType::TypeStreamAgg as i32 =>
+    {
+      let exec = executor
+        .aggregation
+        .ok_or(KvError::Coprocessor("dag aggregation payload missing"))?;
+      Ok(ExecNode::Aggregation {
+        group_by_li: exec.group_by_li,
+        agg_func_li: exec.agg_func_li,
+        streamed: exec.streamed,
+        child: take_child(root)?,
+      })
+    }
+    value if value == ExecType::TypeTopN as i32 => {
+      let exec = executor
+        .top_n
+        .ok_or(KvError::Coprocessor("dag top-n payload missing"))?;
+      Ok(ExecNode::TopN {
+        order_by_li: exec.order_by_li,
+        limit: exec.limit,
+        partition_by_li: exec.partition_by_li,
+        child: take_child(root)?,
+      })
+    }
+    value if value == ExecType::TypeLimit as i32 => {
+      let exec = executor
+        .limit
+        .ok_or(KvError::Coprocessor("dag limit payload missing"))?;
+      Ok(ExecNode::Limit {
+        limit: exec.limit,
+        partition_by_li: exec.partition_by_li,
+        child: take_child(root)?,
+      })
+    }
+    _ => Err(KvError::Coprocessor("unsupported dag executor")),
   }
 }
 

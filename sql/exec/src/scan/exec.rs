@@ -372,10 +372,10 @@ impl<B: KvClient> TiKvDagExec<B> {
       };
       ctx.usage.record_rpc(batch.usage, Some("external"));
       record_dag_stat(ctx, &batch, self.read_mode, self.paging_size() != 0);
-      if batch.row_li.is_empty() {
+      if batch.row_cnt() == 0 {
         continue;
       }
-      let row_li = copr_row_li_of(&batch.row_li, &self.out_ty, &self.default_li)?;
+      let row_li = copr_row_li_of(&batch, &self.out_ty, &self.default_li)?;
       self.pending = row_li.into();
       // A stream only advances its own cursor; do not advance the logical range
       // here or the remaining pages of this range would be skipped.
@@ -407,9 +407,9 @@ pub fn decode_response_with_default(
   out_ty: &[SqlType],
   default_li: &[Option<OwnedDatum>],
 ) -> Result<Vec<DataRow>> {
-  let mut row_li = Vec::new();
-  decode_select(&mut row_li, data, field_li).map_err(Error::Kv)?;
-  copr_row_li_of(&row_li, out_ty, default_li)
+  let mut batch = CoprBatch::with_col_cnt(field_li.len());
+  decode_select(&mut batch, data, field_li).map_err(Error::Kv)?;
+  copr_row_li_of(&batch, out_ty, default_li)
 }
 
 /// Error raised when one coprocessor integer does not fit its declared type.
@@ -422,12 +422,12 @@ fn int_range_error() -> Error {
 /// A historical column that the DAG did not project keeps its catalog
 /// `default_val`; only a column with no default falls back to SQL `NULL`.
 fn copr_row_li_of(
-  row_li: &[CoprRow],
+  batch: &CoprBatch,
   out_ty: &[SqlType],
   default_li: &[Option<OwnedDatum>],
 ) -> Result<Vec<DataRow>> {
-  let mut out = Vec::with_capacity(row_li.len());
-  for row in row_li {
+  let mut out = Vec::with_capacity(batch.row_cnt());
+  for row in batch.row_li_iter() {
     let mut value_li = Vec::with_capacity(out_ty.len().max(row.col_li.len()));
     for (index, ty) in out_ty.iter().enumerate() {
       let value = match row.col_li.get(index) {
@@ -643,7 +643,7 @@ fn plan_has_partial_agg(node: &anydb_kv::ExecNode) -> bool {
 /// Folds one coprocessor page into the shared DAG runtime counters.
 fn record_dag_stat<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   ctx: &ExecContext<D, P, B>,
-  batch: &anydb_kv::CoprBatch,
+  batch: &CoprBatch,
   read_mode: ReadMode,
   paging_enabled: bool,
 ) {

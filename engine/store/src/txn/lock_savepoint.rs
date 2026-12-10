@@ -530,47 +530,22 @@ impl<B: KvClient> SqlTxn<B> {
   /// Marks outer locks lost when a failed lock may have released them.
   ///
   /// `TiKvTxn` never removes a key from its local `lock_set` after a failed
-  /// request, so a local `has_lock` probe cannot detect the loss. A blocking
-  /// wait that fails may abort the server-side transaction and drop every lock
-  /// it holds, and a request that re-locks an outer key may release that key in
-  /// its own per-request rollback. A backend that can observe its server-side
-  /// lock table is also consulted to catch any divergence from local state.
-  pub(super) fn note_lock_failure(&mut self, key_li: &[Vec<u8>], blocking: bool) {
+  /// request, so a local `has_lock` probe cannot detect the loss. A failed lock
+  /// may abort the server-side transaction and drop every lock it holds, or may
+  /// release an outer key in its own per-request rollback. Any failure inside a
+  /// nested scope is therefore treated as potentially having released the
+  /// outer locks, so a later savepoint rollback refuses to restore `Active`.
+  pub(super) fn note_lock_failure(&mut self, _key_li: &[Vec<u8>], _blocking: bool) {
     if self.depth == 0 {
       return;
     }
-    if !self
+    if self
       .first_locked_depth
       .values()
       .any(|&locked| locked < self.depth)
     {
-      return;
-    }
-    let overlaps_outer = key_li.iter().any(|key| {
-      self
-        .first_locked_depth
-        .get(key.as_slice())
-        .is_some_and(|&locked| locked < self.depth)
-    });
-    if blocking || overlaps_outer || self.server_outer_lock_lost() {
       self.outer_lock_lost = true;
     }
-  }
-
-  /// Whether the server no longer holds an outer pessimistic lock.
-  ///
-  /// A real cluster reports `None` because it detects lock loss through its
-  /// transaction state, while the simulator inspects its authoritative lock
-  /// table and reports `Some(false)` once the lock is gone.
-  fn server_outer_lock_lost(&self) -> bool {
-    let start_ts = self.txn.start_ts();
-    self.first_locked_depth.iter().any(|(key, &locked)| {
-      locked < self.depth
-        && self
-          .backend
-          .server_holds_lock(key.as_slice(), start_ts)
-          .is_some_and(|held| !held)
-    })
   }
 
   /// Aborts when a force-lock observed a commit newer than the attempt start.

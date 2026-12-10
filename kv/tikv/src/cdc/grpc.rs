@@ -233,9 +233,7 @@ impl GrpcCdcSource {
     let Some(kv) = self.kv.as_ref() else {
       return Ok(Vec::new());
     };
-    let Some(pd) = kv.transport().pd() else {
-      return Ok(Vec::new());
-    };
+    let pd = kv.transport().pd();
     let mut feed_li = Vec::new();
     let mut cursor = start_key.clone();
     while cursor < end_key {
@@ -387,25 +385,11 @@ impl GrpcCdcSource {
       .scan_region_li(req.observed_start.clone(), req.observed_end.clone())
       .await?;
     if feed_li.is_empty() {
-      // Without PD (or with an empty cluster) fall back to one legacy stream
-      // registered on the bootstrap channel, which keeps single-endpoint
-      // deployments and mocks working.
-      let mut feed = RegionFeed {
-        region_id: 0,
-        start_key: req.observed_start.clone(),
-        end_key: req.observed_end.clone(),
-        epoch: metapb::RegionEpoch {
-          conf_ver: 0,
-          version: 0,
-        },
-        store_id: 0,
-        request_id: 0,
-      };
-      if self.region_map.borrow().is_empty() && self.store_stream.borrow().is_empty() {
-        self.register_region(&mut feed, req).await?;
-        self.region_map.borrow_mut().insert(0, feed);
-      }
-      return Ok(());
+      // No region covers the observed range: an empty cluster or a range
+      // outside the keyspace cannot be streamed by a fabricated single feed.
+      return Err(KvError::Cdc(
+        "cdc found no region for the observed keyspace range",
+      ));
     }
     let old_li: Vec<RegionFeed> = self
       .region_map
@@ -487,8 +471,13 @@ impl GrpcCdcSource {
       Ok(child_li) => child_li,
       Err(error) => {
         // Keep serving the old feed so a transient PD failure does not drop the
-        // region: the next poll retries the recovery.
-        let _ = self.register_region(&mut feed, req).await;
+        // region: the next poll retries the recovery. A failed re-registration
+        // invalidates the whole registry instead of publishing a feed whose
+        // stream no longer holds it.
+        if let Err(register_error) = self.register_region(&mut feed, req).await {
+          self.registry_ready.set(false);
+          return Err(register_error);
+        }
         self.region_map.borrow_mut().insert(feed.region_id, feed);
         return Err(error);
       }

@@ -69,7 +69,7 @@ impl<B: KvClient + 'static> CoprStream<B> {
       dag_data: self.dag_data.clone(),
       out_field_li: self.out_field_li.clone(),
       task_li: vec![task_from(&route)],
-      plan: self.plan.clone(),
+      desc,
       start_ts: self.start_ts,
       paging_size,
       is_cache_enabled: self.opt.is_cache_enabled,

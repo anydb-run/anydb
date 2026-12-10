@@ -152,8 +152,6 @@ pub struct TxnState {
   pub generation: u64,
   /// Current `for_update_ts` of a pessimistic transaction.
   pub for_update_ts: u64,
-  /// Wait on active competing locks and retry write-conflict bumps when blocking.
-  pub wait_on_active_lock: bool,
   /// Disable the one-phase commit fast path.
   pub forbid_one_pc: bool,
   /// Whether a pipelined flush already persisted part of the transaction.
@@ -187,7 +185,6 @@ impl TxnState {
       savepoint_depth: 0,
       generation: 0,
       for_update_ts: start_ts,
-      wait_on_active_lock: cfg.wait_on_active_lock,
       forbid_one_pc: cfg.forbid_one_pc,
       flushed: false,
       committed: false,

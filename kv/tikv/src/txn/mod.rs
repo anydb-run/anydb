@@ -67,7 +67,7 @@ impl CommitPlan {
   /// [`ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE`] takes async commit.
   pub const fn select(
     flushed: bool,
-    region_cnt: usize,
+    region_cnt: Option<usize>,
     total: usize,
     shared_lock: bool,
     secondary_key_byte: usize,
@@ -78,7 +78,7 @@ impl CommitPlan {
         async_commit: false,
       };
     }
-    let one_pc = region_cnt <= 1 && total <= ONE_PC_MAX_MUTATION_CNT;
+    let one_pc = matches!(region_cnt, Some(cnt) if cnt <= 1) && total <= ONE_PC_MAX_MUTATION_CNT;
     Self {
       one_pc,
       async_commit: !one_pc
@@ -263,8 +263,6 @@ pub struct TxnCfg {
   pub txn_timeout_ms: u64,
   /// Async commit upper-bound offset from the start timestamp.
   pub async_commit_offset_ms: u64,
-  /// Wait for active competing locks instead of stealing them in mock simulation.
-  pub wait_on_active_lock: bool,
   /// Disable the one-phase commit fast path even when otherwise eligible.
   pub forbid_one_pc: bool,
 }
@@ -280,7 +278,6 @@ impl TxnCfg {
       lock_ttl_cap_ms: DEFAULT_LOCK_TTL_MS,
       txn_timeout_ms: 0,
       async_commit_offset_ms: ASYNC_COMMIT_OFFSET_MS,
-      wait_on_active_lock: false,
       forbid_one_pc: false,
     }
   }

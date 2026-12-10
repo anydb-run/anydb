@@ -1,7 +1,6 @@
 //! Small helpers shared by the real client submodules.
 
 use anydb_base::strinc;
-use anydb_grpc::GrpcError;
 use anydb_kv_proto::coprocessor;
 use anydb_tuple::decode_memcmp;
 
@@ -13,81 +12,10 @@ use crate::{
   usage::RpcUsage,
 };
 
-/// Returns whether a store semantic version supports `kvrpcpb::Op::SharedLock`.
-///
-/// Upstream TiKV `9.0.0-beta.1` predates `Op::SharedLock = 7` and rejects it
-/// as a protobuf codec error. Empty or unparseable version strings stay enabled
-/// so direct transports and test harnesses continue exercising the new opcode.
-pub(crate) fn store_version_supports_shared_lock(version: &str) -> bool {
-  let trimmed = version.trim().trim_start_matches(['v', 'V']);
-  if trimmed.is_empty() {
-    return true;
-  }
-  let without_build = trimmed.split('+').next().unwrap_or("");
-  let (core, pre) = match without_build.split_once('-') {
-    Some((core, pre)) => (core, pre),
-    None => (without_build, ""),
-  };
-  let mut part_li = core.split('.');
-  let Some(Ok(major)) = part_li.next().map(str::parse::<u64>) else {
-    return true;
-  };
-  let minor = part_li
-    .next()
-    .and_then(|part| part.parse::<u64>().ok())
-    .unwrap_or(0);
-  let patch = part_li
-    .next()
-    .and_then(|part| part.parse::<u64>().ok())
-    .unwrap_or(0);
-  if major != 9 {
-    return major > 9;
-  }
-  if minor > 0 || patch > 0 {
-    return true;
-  }
-  if pre.is_empty() {
-    return true;
-  }
-  let pre_lower = pre.to_ascii_lowercase();
-  if pre_lower.starts_with("alpha") || pre_lower == "beta" {
-    return false;
-  }
-  if let Some(rest) = pre_lower.strip_prefix("beta.") {
-    let digits_end = rest
-      .bytes()
-      .position(|b| !b.is_ascii_digit())
-      .unwrap_or(rest.len());
-    if let Ok(ordinal) = rest[..digits_end].parse::<u64>() {
-      return ordinal >= 2;
-    }
-    return false;
-  }
-  true
-}
-
-/// Returns whether a transport failure indicates the store rejected `Op::SharedLock`.
-///
-/// TiKV terminates `BatchCommands` with `CANCELLED` (and unary calls may map
-/// codec/unimplemented errors to `INVALID_ARGUMENT = 3` or `UNIMPLEMENTED = 12`).
-pub(crate) fn is_shared_lock_codec_err(err: &KvError) -> bool {
-  const STATUS_CANCELLED: i32 = 1;
-  const STATUS_INVALID_ARGUMENT: i32 = 3;
-  const STATUS_UNIMPLEMENTED: i32 = 12;
-  matches!(
-    err,
-    KvError::Grpc(GrpcError::Status(status))
-      if matches!(
-        status.code,
-        STATUS_CANCELLED | STATUS_INVALID_ARGUMENT | STATUS_UNIMPLEMENTED
-      )
-  )
-}
-
 /// Builds the empty accumulator of one coprocessor dispatch.
 pub(crate) fn empty_copr_batch(req: &CoprReq) -> CoprBatch {
   CoprBatch {
-    row_li: Vec::new(),
+    col_cnt: req.out_field_li.len(),
     raw_li: Vec::new(),
     region_cnt: req.task_li.len(),
     is_cache_hit: false,
@@ -97,12 +25,19 @@ pub(crate) fn empty_copr_batch(req: &CoprReq) -> CoprBatch {
     rtt_us: 0,
     usage: RpcUsage::default(),
     next_range: None,
+    ..CoprBatch::default()
   }
 }
 
 /// Merges one store result into the accumulator.
 pub(crate) fn merge_copr_batch(out: &mut CoprBatch, batch: CoprBatch) {
-  out.row_li.extend(batch.row_li);
+  out.append(CoprBatch {
+    col_cnt: batch.col_cnt,
+    value_li: batch.value_li,
+    handle_buf: batch.handle_buf,
+    handle_off: batch.handle_off,
+    ..CoprBatch::default()
+  });
   out.raw_li.extend(batch.raw_li);
   out.is_cache_hit |= batch.is_cache_hit;
   out.cache_last_version = out.cache_last_version.max(batch.cache_last_version);

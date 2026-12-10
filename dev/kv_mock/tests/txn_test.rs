@@ -379,7 +379,6 @@ fn pessimistic_prewrite_checks_assertions_at_the_update_timestamp() -> TestResul
         return_value: false,
         first_lock: true,
         is_shared: false,
-        wait_on_active: false,
         budget: TimeoutBudget::empty(),
         now: Instant::now(),
         request_source: None,

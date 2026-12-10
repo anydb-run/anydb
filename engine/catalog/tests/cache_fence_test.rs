@@ -3,8 +3,8 @@
 use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{
-  BoundedLru, ColId, DatabaseId, EngineKind, RoleId, SchemaId, SqlType, TableId, TenantId,
-  TierPolicy, TimeoutBudget, TimeoutCeiling,
+  AdaptiveWindow, BoundedLru, ColId, DatabaseId, EngineKind, RoleId, SchemaId, SqlType, TableId,
+  TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
   CachedTable, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta,
@@ -324,8 +324,24 @@ impl KvClient for RaceClient {
     self.inner.route_suffix(lower, upper, max_region)
   }
 
-  fn uses_encoded_plan(&self) -> bool {
-    self.inner.uses_encoded_plan()
+  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
+    self.inner.window(store_id)
+  }
+
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
+    self.inner.warm_prefix(start, end, max_region).await
+  }
+
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
+    self.inner.warm_suffix(lower, upper, max_region).await
+  }
+
+  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
+    self.inner.region_cnt(key_li)
+  }
+
+  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
+    self.inner.warm_region_cnt(key_li).await
   }
 }
 

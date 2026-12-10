@@ -281,7 +281,7 @@ async fn resolve_async_secondary(
   Ok(())
 }
 
-/// Force-locks a key held by another transaction, then resolves the winner.
+/// Contends with a live pessimistic lock, then resolves the expired winner.
 async fn force_lock_and_resolve(
   cluster: &MockCluster,
   codec: &KeyspaceCodec,
@@ -299,6 +299,7 @@ async fn force_lock_and_resolve(
   .await?;
   owner.put(&key, b"old")?;
   owner.lock(slice::from_ref(&key), false).await?;
+  let owner_ts = owner.start_ts();
   let contender_ts = cluster.tso_one();
   let req = PessimisticReq {
     key_li: vec![key.clone()],
@@ -311,23 +312,19 @@ async fn force_lock_and_resolve(
     return_value: true,
     first_lock: true,
     is_shared: false,
-    wait_on_active: false,
     budget: TimeoutBudget::empty(),
     now: Instant::now(),
     request_source: None,
   };
-  let resp = cluster.pessimistic_lock(req, true, false, codec).await?;
+  let contended = cluster.pessimistic_lock(req, true, codec).await;
   assert!(
-    !resp.force_li.is_empty(),
-    "force lock did not report a conflict"
+    matches!(contended, Err(KvError::KeyLocked(_))),
+    "a live lock must win over a force request"
   );
-  assert_eq!(
-    cluster.lock_owner(&codec.pack_key(&key)),
-    Some(contender_ts)
-  );
-  cluster.expire_lock(contender_ts);
-  let Some(locked) = cluster.txn_lock_li(contender_ts).into_iter().next() else {
-    return Err(message("missing force lock"));
+  assert_eq!(cluster.lock_owner(&codec.pack_key(&key)), Some(owner_ts));
+  cluster.expire_lock(owner_ts);
+  let Some(locked) = cluster.txn_lock_li(owner_ts).into_iter().next() else {
+    return Err(message("missing contended lock"));
   };
   let client = MockTiKvClient::new(cluster.clone(), codec.clone());
   let resolver = LockResolver::new(client);

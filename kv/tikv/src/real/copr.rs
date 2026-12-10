@@ -59,7 +59,7 @@ impl TiKvClient {
       self.run_single_page(&req, task, &mut out).await?;
       return Ok(out);
     }
-    let desc = req.plan.root.is_desc_index_scan();
+    let desc = req.desc;
     let batch = !req.single_region && req.task_li.len() > 1;
     if batch && req.paging_size > 0 {
       // Paged tasks must stay single-region: TiKV cannot page a batch task.
@@ -187,7 +187,7 @@ impl TiKvClient {
     out: &mut CoprBatch,
   ) -> KvResult<()> {
     let lock_cache = RefCell::new(ResolvedLockCache::new());
-    let desc = req.plan.root.is_desc_index_scan();
+    let desc = req.desc;
     // An ascending scan advances its lower bound; a descending index scan
     // starts at the task's upper bound and walks down from there.
     let mut cursor = if desc {
@@ -310,7 +310,7 @@ impl TiKvClient {
           out.raw_li.push(resp.data);
         }
       } else {
-        decode_select(&mut out.row_li, &resp.data, &req.out_field_li)?;
+        decode_select(out, &resp.data, &req.out_field_li)?;
       }
       // Report this RPC's own latency; the cumulative maximum of earlier pages
       // would keep replaying one slow sample into the window.
@@ -378,7 +378,7 @@ impl TiKvClient {
     out: &mut CoprBatch,
   ) -> KvResult<()> {
     let lock_cache = RefCell::new(ResolvedLockCache::new());
-    let desc = req.plan.root.is_desc_index_scan();
+    let desc = req.desc;
     // An ascending page resumes from the task's lower bound; a descending page
     // starts at its exclusive upper bound and walks down one region at a time.
     let cursor = if desc {
@@ -495,7 +495,7 @@ impl TiKvClient {
           out.raw_li.push(resp.data);
         }
       } else {
-        decode_select(&mut out.row_li, &resp.data, &req.out_field_li)?;
+        decode_select(out, &resp.data, &req.out_field_li)?;
       }
       record_window(&window, response_rtt(detail));
       drop(permit);

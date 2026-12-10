@@ -9,7 +9,9 @@ use ihash::{HashSet, HashSetExt};
 use super::{
   CommitKind, CommitOutcome, CommitPlan, MutOp, MutationEntry, TiKvTxn, TxnMode,
   UNDETERMINED_COMMIT,
-  commit_task::{commit_outcome_unknown, lock_li_covered, spawn_commit, spawn_rollback},
+  commit_task::{
+    commit_outcome_unknown, local_executor_ready, lock_li_covered, spawn_commit, spawn_rollback,
+  },
 };
 use crate::{
   backend::{
@@ -114,7 +116,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       self.state.held_shared_lock() || pending.iter().any(|entry| entry.op == MutOp::SharedLock);
     // A warm cache answers the region count without a PD walk, keeping 1PC.
     let region_cnt = if pending.is_empty() || shared_lock {
-      usize::MAX
+      None
     } else {
       // Probe by borrowed keys; no temporary `MutationEntry` copy is needed.
       let mut key_ref_li: Vec<&[u8]> =
@@ -125,8 +127,8 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         key_ref_li.push(primary.as_slice());
       }
       match self.client.region_cnt(&key_ref_li) {
-        usize::MAX => boxed_fut(|| self.client.warm_region_cnt(&key_ref_li)).await?,
-        known => known,
+        Some(known) => Some(known),
+        None => Some(boxed_fut(|| self.client.warm_region_cnt(&key_ref_li)).await?),
       }
     };
     // `PrewriteRequest::secondary_li` stores physical keys, so every entry
@@ -318,15 +320,13 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     self.state.commit_attempted = true;
     // Async commit probes the primary on failure so locks are never stranded.
     let commit_result = if use_async {
-      let client = self.client.clone();
-      let req = Rc::new(commit_req);
-      let spawn_req = Rc::clone(&req);
-      if spawn_commit(client, spawn_req) {
+      if local_executor_ready() {
+        spawn_commit(self.client.clone(), commit_req);
         None
       } else {
-        // Outside a `hio` local executor, commit synchronously with the full
-        // key list collected before the buffer was taken.
-        Some(boxed_fut(|| self.client.commit((*req).clone())).await)
+        // Outside a `hio` local executor, commit synchronously with the request
+        // moved into the call instead of cloned for a spawn that cannot happen.
+        Some(boxed_fut(|| self.client.commit(commit_req)).await)
       }
     } else {
       Some(boxed_fut(|| self.client.commit(commit_req)).await)

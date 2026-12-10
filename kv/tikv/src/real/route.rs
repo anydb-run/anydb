@@ -272,7 +272,6 @@ impl TiKvClient {
     key_li: &[Vec<u8>],
   ) -> KvResult<RegionMutationMap> {
     let cache = self.transport.cache().borrow();
-    let shared_lock_ok = self.transport.supports_shared_lock();
     let mut out: RegionMutationMap = HashMap::new();
     for (entry, key) in mutation_li.iter().zip(key_li) {
       let meta = cache
@@ -283,8 +282,7 @@ impl TiKvClient {
           MutOp::Put => kvrpcpb::Op::Put as i32,
           MutOp::Delete => kvrpcpb::Op::Del as i32,
           MutOp::Lock => kvrpcpb::Op::Lock as i32,
-          MutOp::SharedLock if shared_lock_ok => kvrpcpb::Op::SharedLock as i32,
-          MutOp::SharedLock => kvrpcpb::Op::Lock as i32,
+          MutOp::SharedLock => kvrpcpb::Op::SharedLock as i32,
         },
         key: key.clone(),
         value: entry.value.clone(),
