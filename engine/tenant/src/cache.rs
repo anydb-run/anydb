@@ -287,11 +287,11 @@ pub struct TenantCache {
 impl TenantCache {
   /// Creates a cache holding at most `cap` tenants.
   pub fn new(cap: usize) -> Result<Self> {
-    let lru = BoundedLru::new(cap).map_err(|_| Error::Capacity { cap })?;
+    let lru = BoundedLru::with_reclaim(cap).map_err(|_| Error::Capacity { cap })?;
     let neg_cap = cap
       .saturating_mul(4)
       .clamp(NEG_CACHE_MIN_CAP, NEG_CACHE_MAX_CAP);
-    let neg = BoundedLru::new(neg_cap).map_err(|_| Error::Capacity { cap })?;
+    let neg = BoundedLru::with_reclaim(neg_cap).map_err(|_| Error::Capacity { cap })?;
     Ok(Self {
       lru,
       meta: RefCell::new(CacheMeta {

@@ -592,7 +592,7 @@ fn merge_engine(
 /// Creates one bounded counter LRU from a validated capacity.
 fn bounded<K>(cap: usize) -> Result<CounterLru<K>>
 where
-  K: Eq + Hash + Clone + 'static,
+  K: Eq + Hash + 'static,
 {
   BoundedLru::new(cap).map_err(|_| Error::Capacity { cap })
 }
@@ -605,7 +605,7 @@ where
 /// ever changes.
 fn bounded_default<K>() -> CounterLru<K>
 where
-  K: Eq + Hash + Clone + 'static,
+  K: Eq + Hash + 'static,
 {
   let mut cap = DEFAULT_USAGE_CAP.clamp(1, MAX_LRU_CAP - 1);
   loop {
@@ -627,23 +627,18 @@ fn rebuild_tenant_total(pending: &TenantMap, total: &mut TenantTotalMap) {
 /// Merges one counter into a bounded LRU.
 fn merge_counter<K>(lru: &CounterLru<K>, key: K, delta: UsageCounter)
 where
-  K: Eq + Hash + Clone + 'static,
+  K: Eq + Hash + 'static,
 {
-  match lru.peek(&key) {
-    Some(mut counter) => {
-      counter.merge(delta);
-      let _ = lru.insert(key, counter);
-    }
-    None => {
-      let _ = lru.insert(key, delta);
-    }
+  // One lookup: an in-place update, or the insert when the key is absent.
+  if !lru.update(&key, |counter| counter.merge(delta)) {
+    let _ = lru.insert(key, delta);
   }
 }
 
 /// Reads one counter from a bounded LRU.
 fn counter_get<K>(lru: &CounterLru<K>, key: &K) -> Option<UsageCounter>
 where
-  K: Eq + Hash + Clone + 'static,
+  K: Eq + Hash + 'static,
 {
   lru.peek(key)
 }

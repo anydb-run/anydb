@@ -26,7 +26,6 @@ const VECTOR_CHUNK: usize = 256;
 struct Arena {
   byte_chunk_li: Vec<Vec<u8>>,
   text_own_li: Vec<String>,
-  jsonb_own_li: Vec<JsonbDoc>,
   raw_own_li: Vec<Vec<u8>>,
   vector_chunk_li: Vec<Vec<f32>>,
   vector_owned_li: Vec<Vec<f32>>,
@@ -65,16 +64,24 @@ impl Scratch {
   }
 
   /// Adopts one validated JSONB document and returns a stable view over it.
+  ///
+  /// Small documents are copied into an append-only byte chunk, whose address
+  /// never changes for the lifetime of the arena. Large documents hand their
+  /// own heap buffer to the arena, so the view never points into a moving SSO
+  /// inline buffer. Every storage area is released by [`Self::reset`].
   pub(crate) fn alloc_jsonb_owned(&self, doc: JsonbDoc) -> JsonbRef<'_> {
-    let mut arena = self.arena.borrow_mut();
-    let index = arena.jsonb_own_li.len();
-    arena.jsonb_own_li.push(doc);
-    let stored = &arena.jsonb_own_li[index];
-    let ptr = stored.as_bytes().as_ptr();
-    let len = stored.as_bytes().len();
-    drop(arena);
-    // SAFETY: the document lives in the arena and its bytes are never mutated.
-    JsonbRef::from_doc_validated(unsafe { slice::from_raw_parts(ptr, len) })
+    let len = doc.as_bytes().len();
+    let raw = if len > BYTE_CHUNK {
+      match doc.into_bytes().into_vec() {
+        Ok(owned) => self.alloc_raw_owned(owned),
+        Err(stored) => self.alloc_raw(stored.as_slice()),
+      }
+    } else {
+      self.alloc_raw(doc.as_bytes())
+    };
+    // Contract: `doc` was validated when it was constructed, and the arena
+    // copy keeps the exact bytes at a stable address until reset.
+    JsonbRef::from_doc_validated(raw)
   }
 
   /// Copies bytes into the arena and returns a slice valid for `'s`.

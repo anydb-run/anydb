@@ -32,9 +32,12 @@ impl<'a> JsonbRef<'a> {
 
   /// Wraps a document whose bytes already passed [`Self::from_bytes`].
   ///
-  /// Arena allocators use this to hand back a stable view without validating
-  /// the same bytes twice; `raw` must be a complete document that previously
-  /// passed [`Self::from_bytes`].
+  /// Contract: `raw` must be a complete `JSONB_BIN_MAGIC` document produced by
+  /// [`Self::from_bytes`] or by the validated encoder/reader, and it must stay
+  /// at a stable address for `'a`. The result arena (`core/expr`) uses this
+  /// only for bytes it copied from an already validated [`JsonbDoc`], and the
+  /// array reader uses it only after entry validation proved every element
+  /// valid. Prefer [`Self::from_bytes`] everywhere else.
   #[inline]
   pub fn from_doc_validated(raw: &'a [u8]) -> Self {
     debug_assert_eq!(raw.first().copied(), Some(JSONB_BIN_MAGIC));
@@ -131,16 +134,10 @@ impl<'a> JsonbRef<'a> {
     self.container().contains_at(needle.container(), 0)
   }
 
-  /// Exposes the document as a uniform value for path traversal.
+  /// Exposes the document as a uniform value for path traversal and comparison.
   #[inline]
   pub fn as_value(&self) -> JsonbValRef<'a> {
-    self.container().as_val()
-  }
-
-  /// Exposes the document as a uniform value for structural comparison.
-  #[inline]
-  pub(crate) fn as_val(&self) -> JsonbValRef<'a> {
-    self.container().as_val()
+    self.container().as_value()
   }
 }
 
@@ -359,7 +356,7 @@ impl<'a> JsonbContainer<'a> {
 
   /// Exposes the container as a uniform value for path traversal and comparison.
   #[inline]
-  pub(super) fn as_val(&self) -> JsonbValRef<'a> {
+  pub(super) fn as_value(&self) -> JsonbValRef<'a> {
     let (kind_tag, _) = self.header();
     if kind_tag == KIND_SCALAR {
       self.scalar_val().unwrap_or(JsonbValRef {

@@ -18,6 +18,7 @@ use super::{
 use crate::{
   datum::{Datum, OwnedDatum},
   error::Error,
+  json::JsonbRef,
   sql_type::SqlType,
 };
 
@@ -77,6 +78,7 @@ impl<'a> SqlArrayRef<'a> {
       return None;
     }
 
+    let bitmap_start = cursor;
     if (flag & FLAG_HAS_NULL) != 0 {
       let bitmap_byte_len = elem_cnt.div_ceil(8);
       cursor = cursor.checked_add(bitmap_byte_len)?;
@@ -107,6 +109,7 @@ impl<'a> SqlArrayRef<'a> {
       if !is_valid_varlen_elem(ty) {
         return None;
       }
+      let offset_start = cursor;
       let offset_byte_len = elem_cnt.checked_add(1)?.checked_mul(4)?;
       let blob_start = cursor.checked_add(offset_byte_len)?;
       if raw.len() < blob_start {
@@ -128,6 +131,20 @@ impl<'a> SqlArrayRef<'a> {
       // can never hide behind the last element.
       let blob_len = raw.len() - blob_start;
       if usize::try_from(prev).ok()? != blob_len {
+        return None;
+      }
+      // Validate every non-null JSONB element once at the entry boundary so
+      // later zero-copy decoding and comparison can trust the element bytes.
+      if ty == SqlType::Jsonb
+        && !validate_jsonb_elem(
+          raw,
+          (flag & FLAG_HAS_NULL) != 0,
+          bitmap_start,
+          offset_start,
+          blob_start,
+          elem_cnt,
+        )
+      {
         return None;
       }
     }
@@ -624,6 +641,53 @@ impl<'a> SqlArrayRef<'a> {
   pub fn write_pg_text(&self, out: &mut Vec<u8>) {
     write_pg_text(self, out);
   }
+}
+
+/// Validates every non-null `jsonb` element of a varlen array buffer.
+///
+/// Runs once inside [`SqlArrayRef::from_bytes`]; a validated array therefore
+/// guarantees that no element can later panic a zero-copy reader.
+fn validate_jsonb_elem(
+  raw: &[u8],
+  has_null: bool,
+  bitmap_start: usize,
+  offset_start: usize,
+  blob_start: usize,
+  elem_cnt: usize,
+) -> bool {
+  for idx in 0..elem_cnt {
+    if has_null {
+      let Some(byte) = raw.get(bitmap_start + (idx >> 3)) else {
+        return false;
+      };
+      if (byte >> (idx & 7)) & 1 == 0 {
+        continue;
+      }
+    }
+    let pos = offset_start + idx * 4;
+    let (Some(start), Some(end)) = (read_u32(raw, pos), read_u32(raw, pos + 4)) else {
+      return false;
+    };
+    let (Some(start), Some(end)) = (
+      blob_start.checked_add(start as usize),
+      blob_start.checked_add(end as usize),
+    ) else {
+      return false;
+    };
+    let Some(slice) = raw.get(start..end) else {
+      return false;
+    };
+    if JsonbRef::from_bytes(slice).is_none() {
+      return false;
+    }
+  }
+  true
+}
+
+/// Reads one little-endian `u32` at `pos`.
+#[inline]
+fn read_u32(raw: &[u8], pos: usize) -> Option<u32> {
+  Some(u32::from_le_bytes(raw.get(pos..pos + 4)?.try_into().ok()?))
 }
 
 impl PartialEq for SqlArrayRef<'_> {

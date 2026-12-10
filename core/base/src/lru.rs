@@ -108,15 +108,26 @@ where
     K: StdBorrow<Q>,
     Q: Hash + Eq + ?Sized,
   {
+    self.find_hashed(key).map(|(idx, _)| idx)
+  }
+
+  /// Finds the slot index and precomputed hash of one borrowed key.
+  #[inline]
+  fn find_hashed<Q>(&self, key: &Q) -> Option<(u32, u64)>
+  where
+    K: StdBorrow<Q>,
+    Q: Hash + Eq + ?Sized,
+  {
     let hash = Self::hash_of(key);
-    self
+    let idx = self
       .index
       .find(hash, |&idx| {
         self
           .key_at(idx)
           .is_some_and(|stored| StdBorrow::borrow(stored) == key)
       })
-      .copied()
+      .copied()?;
+    Some((idx, hash))
   }
 
   /// Borrows the key stored at one slot.
@@ -254,27 +265,34 @@ where
   }
 
   /// Removes the least recently used entry.
+  #[inline]
   fn evict_tail(&mut self) -> Option<(K, V)> {
-    let idx = self.tail;
-    if idx == NIL {
-      return None;
-    }
-    self.unlink(idx);
+    self.remove_at(self.tail)
+  }
+
+  /// Removes the resident slot at `idx` and returns its key/value pair.
+  fn remove_at(&mut self, idx: u32) -> Option<(K, V)> {
     let key_hash = self.key_at(idx).map(Self::hash_of)?;
+    self.remove_at_hashed(idx, key_hash)
+  }
+
+  /// Removes slot `idx` with its already computed key hash.
+  fn remove_at_hashed(&mut self, idx: u32, key_hash: u64) -> Option<(K, V)> {
+    self.unlink(idx);
     self.index_remove(key_hash, idx);
     let pair = self.take_occupied(idx)?;
     self.release_slot(idx);
     Some(pair)
   }
 
-  /// Removes the resident slot at `idx` and returns its key/value pair.
-  fn remove_at(&mut self, idx: u32) -> Option<(K, V)> {
-    self.unlink(idx);
-    let key_hash = self.key_at(idx).map(Self::hash_of)?;
-    self.index_remove(key_hash, idx);
-    let pair = self.take_occupied(idx)?;
-    self.release_slot(idx);
-    Some(pair)
+  /// Removes one borrowed key with a single index lookup.
+  fn remove_key<Q>(&mut self, key: &Q) -> Option<(K, V)>
+  where
+    K: StdBorrow<Q>,
+    Q: Hash + Eq + ?Sized,
+  {
+    let (idx, hash) = self.find_hashed(key)?;
+    self.remove_at_hashed(idx, hash)
   }
 
   /// Releases every backing container once no entry remains.
@@ -290,14 +308,16 @@ where
     self.free = NIL;
   }
 
-  /// Trims the recency list down to `target` residents.
-  fn trim_to(&mut self, target: usize, out: &mut Vec<(K, V)>) {
-    while self.index.len() > target {
-      let Some(pair) = self.evict_tail() else {
-        break;
-      };
-      out.push(pair);
+  /// Evicts one least-recently-used pair while more than `target` remain.
+  ///
+  /// Returning the pair keeps its destructor out of the borrow, so a reclaim
+  /// hook can drop it after releasing the `RefMut`.
+  #[inline]
+  fn evict_above(&mut self, target: usize) -> Option<(K, V)> {
+    if self.index.len() <= target {
+      return None;
     }
+    self.evict_tail()
   }
 }
 
@@ -308,11 +328,17 @@ struct LruReclaim<K, V> {
 
 impl<K: Hash + 'static, V: 'static> ReclaimHook for LruReclaim<K, V> {
   fn on_reclaim(&self, _now_ns: u64) {
-    let mut state = RefCell::borrow_mut(&self.state);
-    let target = state.cap / 2;
-    let mut evicted_li = Vec::new();
-    state.trim_to(target, &mut evicted_li);
-    state.shrink_if_empty();
+    let target = RefCell::borrow(&self.state).cap / 2;
+    loop {
+      // Drop the evicted pair only after the borrow is released, so a value
+      // destructor that touches the map cannot re-enter a live `RefMut`.
+      let pair = RefCell::borrow_mut(&self.state).evict_above(target);
+      match pair {
+        Some(pair) => drop(pair),
+        None => break,
+      }
+    }
+    RefCell::borrow_mut(&self.state).shrink_if_empty();
   }
 
   fn has_reclaim(&self) -> bool {
@@ -509,17 +535,24 @@ where
     Q: Hash + Eq + ?Sized,
   {
     let mut state = RefCell::borrow_mut(&self.state);
-    let idx = state.find(key)?;
-    state.remove_at(idx).map(|(_, value)| value)
+    state.remove_key(key).map(|(_, value)| value)
   }
 
   /// Trims the map to half its capacity and returns the evicted entries.
+  ///
+  /// Evicted pairs are collected into the returned vector, so no value
+  /// destructor runs while the state borrow is held.
   pub fn reclaim(&self) -> Vec<(K, V)> {
-    let mut state = RefCell::borrow_mut(&self.state);
-    let target = state.cap / 2;
-    let mut evicted_li = Vec::with_capacity(state.index.len().saturating_sub(target));
-    state.trim_to(target, &mut evicted_li);
-    state.shrink_if_empty();
+    let target = RefCell::borrow(&self.state).cap / 2;
+    let mut evicted_li = Vec::new();
+    loop {
+      let pair = RefCell::borrow_mut(&self.state).evict_above(target);
+      match pair {
+        Some(pair) => evicted_li.push(pair),
+        None => break,
+      }
+    }
+    RefCell::borrow_mut(&self.state).shrink_if_empty();
     evicted_li
   }
 
