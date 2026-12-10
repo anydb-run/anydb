@@ -3,16 +3,19 @@
 use std::{io, net::Ipv4Addr, time::Duration};
 
 use anydb_engine_spi::{IdleTls, IdleTlsMode};
-use anydb_net::{ListenerCfg, NetConn, NetListener, TlsAcceptorSlot, TlsSource};
+use anydb_net::{IoStream, ListenerCfg, NetConn, NetListener, TlsAcceptorSlot, TlsSource};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   net::current_net_core,
   tcp::TcpStream,
   time::timeout,
-  tls::TlsConnector,
+  tls::{TlsAcceptor, TlsConnector},
 };
 use rcgen::{CertifiedKey, generate_simple_self_signed};
-use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
+use rustls::{
+  ClientConfig, RootCertStore, ServerConfig,
+  pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+};
 
 #[ctor::ctor(unsafe)]
 fn init() {
@@ -113,6 +116,87 @@ async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
     let (res, buf) = tls.read(vec![0u8; 4]).await;
     let n = res?;
     assert_eq!(&buf[..n], b"ping");
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn dehydrates_userspace_tls_with_buffered_plaintext() -> io::Result<()> {
+  let mat = CertMaterial::new("user.tls.local")?;
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+
+  // Traffic-secret extraction is what lets kTLS take record protection over,
+  // so a configuration without it keeps every platform on userspace TLS.
+  let mut server_cfg = ServerConfig::builder()
+    .with_no_client_auth()
+    .with_single_cert(
+      vec![CertificateDer::from(mat.cert_der.clone())],
+      PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(mat.key_der.clone())),
+    )
+    .map_err(io::Error::other)?;
+  server_cfg.alpn_protocols = vec![b"valkey".to_vec()];
+  let acceptor = TlsAcceptor::new(server_cfg.into()).with_pool(current_net_core().shared_pool());
+
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let IoStream::Tcp(io) = conn.io else {
+      return Err(io::Error::other("expected plain TCP"));
+    };
+    let (tls, _sni) = acceptor
+      .accept_with_sni(io)
+      .await
+      .map_err(io::Error::other)?;
+    assert!(!tls.is_ktls_offloaded());
+    let mut conn = NetConn::new(conn.peer, IoStream::Tls(tls), conn.pool);
+    // Consume one byte so the rest of the application record stays parked in
+    // the userspace TLS state; dehydration must carry that state, not reject it.
+    let (res, buf) = conn.io.read(vec![0u8; 1]).await;
+    assert_eq!(res?, 1);
+    assert_eq!(&buf[..1], b"p");
+    let IoStream::Tls(tls) = &conn.io else {
+      return Err(io::Error::other("expected userspace TLS"));
+    };
+    assert!(tls.has_buffered_read());
+
+    let peer = conn.peer;
+    let transport = conn.into_idle_transport().map_err(io::Error::other)?;
+    assert!(matches!(transport.tls, IdleTls::UserTls(_)));
+    let mut restored = NetConn::from_idle_transport(peer, transport);
+    let (res, buf) = restored.io.read(vec![0u8; 3]).await;
+    let n = res?;
+    assert_eq!(&buf[..n], b"ing");
+    restored.io.write_all(b"pong".to_vec()).await.0?;
+    restored.io.flush().await?;
+    Ok(())
+  };
+
+  let client_cfg = client_cfg(&mat, vec![b"valkey".to_vec()]);
+  let host = mat.host.clone();
+  let client = async move {
+    let tcp = TcpStream::connect(current_net_core(), addr).await?;
+    let connector = TlsConnector::new(client_cfg.into());
+    let mut tls = connector
+      .connect(&host, tcp)
+      .await
+      .map_err(io::Error::other)?;
+    tls.write_all(b"ping".to_vec()).await.0?;
+    tls.flush().await?;
+    let (res, buf) = tls.read(vec![0u8; 4]).await;
+    let n = res?;
+    assert_eq!(&buf[..n], b"pong");
     Ok(())
   };
 
