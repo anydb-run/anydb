@@ -1,7 +1,11 @@
 //! Test-only helpers for building detached Mode A catalog snapshots.
 
-use anydb_base::{DatabaseId, SchemaId, ScopeId, SqlType, TableId, TenantId};
-use anydb_plan::{DetachedTableSpec, TableSnapshot};
+use anydb_base::{
+  ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
+};
+use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_plan::TableSnapshot;
+use hipstr::LocalHipStr;
 
 /// Description of a Mode A table built by [`shared_table`].
 #[derive(Debug, Clone, Copy)]
@@ -36,14 +40,36 @@ pub fn shared_table(spec: SharedTableSpec<'_>) -> TableSnapshot {
     phys_table_id,
     col_li,
   } = spec;
-  TableSnapshot::from_columns(DetachedTableSpec {
+  let column_li = col_li
+    .iter()
+    .enumerate()
+    .filter_map(|(index, (col_name, ty))| {
+      let col_id = u32::try_from(index + 1).ok()?;
+      Some(ColumnMeta::new(ColId::new(col_id), col_name, *ty))
+    })
+    .collect();
+  TableSnapshot::from_meta(TableMeta {
     tenant_id,
     db_id,
     schema_id,
     table_id,
-    name,
-    scope_id,
+    name: LocalHipStr::from(name),
+    pg_oid: FIRST_USER_OID + table_id.get() as u32,
     phys_table_id,
-    col_li,
+    scope_id: Some(scope_id),
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: 1,
+    identity_col: None,
+    column_li,
+    constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
   })
 }

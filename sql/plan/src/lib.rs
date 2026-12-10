@@ -18,10 +18,10 @@ pub mod plan_cache;
 pub mod rls;
 
 pub use catalog::{
-  CatalogSnapshotView, CatalogView, DefaultValue, DetachedTableSpec, ForeignKey, NoStatsCatalog,
-  OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta,
-  SchemaSnapshot, SchemaSnapshotContent, SequenceMeta, StatsCatalog, StatsCatalogSpi,
-  SysCatalogProvider, TableSnapshot, ViewColumn, ViewMeta, resolve_role_member,
+  CatalogSnapshotView, CatalogView, DefaultValue, ForeignKey, NoStatsCatalog, OFFLINE_DB_ID,
+  OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta, SchemaSnapshot,
+  SchemaSnapshotContent, SequenceMeta, StatsCatalog, StatsCatalogSpi, SysCatalogProvider,
+  TableSnapshot, ViewColumn, ViewMeta, resolve_role_member,
 };
 pub use context::{BindContext, RoleContext};
 pub use error::{Error, Result};

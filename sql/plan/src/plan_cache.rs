@@ -17,6 +17,7 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, EngineKind, RoleId, SqlType, TenantId};
+use hashbrown::HashTable;
 use ihash::IHasher;
 
 /// Everything that makes a cached plan invalid when it changes.
@@ -217,46 +218,21 @@ struct KeySlot<V> {
   referenced: bool,
 }
 
-/// State of one open-addressing table slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProbeState {
-  /// Never used, or emptied by a rebuild.
-  Empty,
-  /// Points at a live key slot.
-  Live,
-  /// Deleted while probing continues past it.
-  Tombstone,
-}
-
-/// One entry of the hash index.
-#[derive(Debug, Clone, Copy)]
-struct ProbeSlot {
-  state: ProbeState,
-  hash: u64,
-  key: u32,
-}
-
-impl ProbeSlot {
-  const EMPTY: Self = Self {
-    state: ProbeState::Empty,
-    hash: 0,
-    key: 0,
-  };
-}
-
 /// Bounded cache with CLOCK eviction.
 ///
-/// The index stores only a hash and a slot number, so every [`PlanKey`] lives
-/// once in `slot_li`; a lookup probes with [`PlanKeyRef`] and touches the
-/// stored key only to confirm a hash match.
+/// The hash index stores only a slot number, so every [`PlanKey`] lives once
+/// in `slot_li`; a lookup probes with [`PlanKeyRef`] and touches the stored key
+/// only to confirm a hash match. `hashbrown` maintains the index load factor,
+/// so deletions never leave tombstones behind.
 #[derive(Debug)]
 pub struct PlanCache<V> {
   slot_li: Vec<Option<KeySlot<V>>>,
   free_li: Vec<u32>,
-  table: Vec<ProbeSlot>,
+  table: HashTable<u32>,
   ring: Vec<u32>,
   hand: usize,
   capacity: usize,
+  live_cnt: usize,
   hit_cnt: u64,
   miss_cnt: u64,
 }
@@ -265,16 +241,14 @@ impl<V> PlanCache<V> {
   /// Builds a cache holding at most `capacity` plans.
   pub fn new(capacity: usize) -> Self {
     let capacity = capacity.max(1);
-    // Keep the load factor at or below one half so linear probing stays short
-    // and always terminates even after tombstones accumulate.
-    let table_size = (capacity.saturating_mul(2)).next_power_of_two().max(8);
     Self {
       slot_li: Vec::with_capacity(capacity),
       free_li: Vec::new(),
-      table: vec![ProbeSlot::EMPTY; table_size],
+      table: HashTable::with_capacity(capacity),
       ring: Vec::with_capacity(capacity),
       hand: 0,
       capacity,
+      live_cnt: 0,
       hit_cnt: 0,
       miss_cnt: 0,
     }
@@ -288,14 +262,14 @@ impl<V> PlanCache<V> {
 
   /// Number of cached plans.
   #[inline]
-  pub fn len(&self) -> usize {
-    self.slot_li.iter().filter(|slot| slot.is_some()).count()
+  pub const fn len(&self) -> usize {
+    self.live_cnt
   }
 
   /// Whether the cache holds no plan.
   #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.slot_li.iter().all(Option::is_none)
+  pub const fn is_empty(&self) -> bool {
+    self.live_cnt == 0
   }
 
   /// Successful lookups since construction.
@@ -363,10 +337,12 @@ impl<V> PlanCache<V> {
       }
       return;
     }
-    let slot = if self.len() >= self.capacity {
+    let slot = if self.live_cnt >= self.capacity {
       self.evict_slot()
     } else {
-      self.alloc_slot()
+      let slot = self.alloc_slot();
+      self.live_cnt = self.live_cnt.saturating_add(1);
+      slot
     };
     self.write_slot(slot, key, hash, value);
   }
@@ -381,19 +357,23 @@ impl<V> PlanCache<V> {
     {
       return;
     }
-    for index in 0..self.slot_li.len() {
-      let stale = self.slot_li[index]
-        .as_ref()
-        .is_some_and(|slot| slot.key.epoch != epoch);
-      if stale {
-        self.slot_li[index] = None;
-        self.free_li.push(index as u32);
+    let mut live_cnt = 0;
+    for (index, slot) in self.slot_li.iter_mut().enumerate() {
+      match slot {
+        Some(entry) if entry.key.epoch == epoch => live_cnt += 1,
+        Some(_) => {
+          *slot = None;
+          self.free_li.push(index as u32);
+        }
+        None => {}
       }
     }
+    self.live_cnt = live_cnt;
     self
       .ring
       .retain(|slot| self.slot_li[*slot as usize].is_some());
-    self.rebuild_table();
+    let slot_li = &self.slot_li;
+    self.table.retain(|slot| slot_li[*slot as usize].is_some());
     self.hand = 0;
   }
 
@@ -401,9 +381,10 @@ impl<V> PlanCache<V> {
   pub fn clear(&mut self) {
     self.slot_li.clear();
     self.free_li.clear();
-    self.table.fill(ProbeSlot::EMPTY);
+    self.table.clear();
     self.ring.clear();
     self.hand = 0;
+    self.live_cnt = 0;
   }
 
   /// Probes the index for one borrowed key.
@@ -413,25 +394,14 @@ impl<V> PlanCache<V> {
 
   /// Probes the index for a known hash and key.
   fn find_hash(&self, key: &PlanKeyRef<'_>, hash: u64) -> Option<u32> {
-    let mask = self.table.len().saturating_sub(1);
-    let mut index = (hash as usize) & mask;
-    loop {
-      let probe = self.table[index];
-      match probe.state {
-        ProbeState::Empty => return None,
-        ProbeState::Tombstone => {}
-        ProbeState::Live => {
-          if probe.hash == hash
-            && self.slot_li[probe.key as usize]
-              .as_ref()
-              .is_some_and(|slot| slot.key.eq_ref(key))
-          {
-            return Some(probe.key);
-          }
-        }
-      }
-      index = (index + 1) & mask;
-    }
+    self
+      .table
+      .find(hash, |&slot| {
+        self.slot_li[slot as usize]
+          .as_ref()
+          .is_some_and(|entry| entry.key.eq_ref(key))
+      })
+      .copied()
   }
 
   /// Reserves one key slot.
@@ -455,84 +425,37 @@ impl<V> PlanCache<V> {
       value,
       referenced: false,
     });
-    let mask = self.table.len().saturating_sub(1);
-    let mut index = (hash as usize) & mask;
-    let mut tombstone = None;
-    loop {
-      match self.table[index].state {
-        ProbeState::Empty => {
-          let target = tombstone.unwrap_or(index);
-          self.table[target] = ProbeSlot {
-            state: ProbeState::Live,
-            hash,
-            key: slot,
-          };
-          return;
-        }
-        ProbeState::Tombstone => {
-          tombstone.get_or_insert(index);
-        }
-        ProbeState::Live => {}
-      }
-      index = (index + 1) & mask;
-    }
+    let slot_li = &self.slot_li;
+    self.table.insert_unique(hash, slot, |&index| {
+      slot_li[index as usize]
+        .as_ref()
+        .map_or(0, |entry| entry.hash)
+    });
   }
 
   /// Finds a ring slot to overwrite, clearing reference bits on the way.
+  ///
+  /// The victim is returned without leaving the ring or clearing its key slot;
+  /// the caller overwrites it in place, so the ring never shifts and the hand
+  /// always advances past exactly one entry.
   fn evict_slot(&mut self) -> u32 {
     loop {
       let position = self.hand;
       self.hand = (self.hand + 1) % self.ring.len();
       let slot = self.ring[position];
-      match self.slot_li[slot as usize].as_mut() {
-        Some(entry) if entry.referenced => entry.referenced = false,
-        Some(_) => {
-          self.remove_probe_slot(slot);
-          self.slot_li[slot as usize] = None;
-          self.ring.remove(position);
-          if self.hand >= self.ring.len() {
-            self.hand = 0;
-          }
-          return slot;
-        }
-        None => {
-          self.ring.remove(position);
-          if self.hand >= self.ring.len() {
-            self.hand = 0;
-          }
-          return slot;
-        }
-      }
-    }
-  }
-
-  /// Marks the index entry of one removed slot as a tombstone.
-  fn remove_probe_slot(&mut self, slot: u32) {
-    for probe in &mut self.table {
-      if probe.state == ProbeState::Live && probe.key == slot {
-        probe.state = ProbeState::Tombstone;
-        return;
-      }
-    }
-  }
-
-  /// Rebuilds the hash index after a batch removal, dropping tombstones.
-  fn rebuild_table(&mut self) {
-    self.table.fill(ProbeSlot::EMPTY);
-    for (index, slot) in self.slot_li.iter().enumerate() {
-      let Some(slot) = slot else {
+      let entry = match self.slot_li[slot as usize].as_mut() {
+        Some(entry) => entry,
+        None => continue,
+      };
+      if entry.referenced {
+        entry.referenced = false;
         continue;
-      };
-      let mask = self.table.len().saturating_sub(1);
-      let mut probe = (slot.hash as usize) & mask;
-      while self.table[probe].state == ProbeState::Live {
-        probe = (probe + 1) & mask;
       }
-      self.table[probe] = ProbeSlot {
-        state: ProbeState::Live,
-        hash: slot.hash,
-        key: index as u32,
-      };
+      let hash = entry.hash;
+      if let Ok(removed) = self.table.find_entry(hash, |&index| index == slot) {
+        removed.remove();
+      }
+      return slot;
     }
   }
 }

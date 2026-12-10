@@ -2,14 +2,14 @@
 //!
 //! `FROM DUAL` normalizes to an empty `FROM` list because
 //! [`SelectCore::from_li`] documents an empty list as the dialect-provided
-//! single-row source. Hierarchical clauses have no dedicated IR node, so they
-//! are preserved as boolean calls (`start_with`, `connect_by`,
-//! `connect_by_nocycle`) conjoined into the filter for a later planner pass.
+//! single-row source. Hierarchical clauses fill the typed
+//! [`QueryStmt::hierarchy`] field and `ORDER SIBLINGS BY` sets
+//! [`QueryStmt::sibling_order`], leaving the `WHERE` predicate untouched.
 
 use anydb_base::{LockStrength, LockWait};
 use anydb_sql_ir::{
-  BinaryOp, Cte, FromItem, Ident, IrExpr, IrStmt, LockingClause, NullOrder, OrderByItem, QueryStmt,
-  Result as IrResult, SelectCore, SelectItem, SetExpr, SetOpKind, SortDir, WithClause,
+  Cte, FromItem, HierarchyQuery, Ident, IrExpr, IrStmt, LockingClause, QueryStmt,
+  Result as IrResult, SelectCore, SelectItem, SetExpr, SetOpKind, WithClause,
 };
 
 use crate::{
@@ -35,31 +35,23 @@ impl Parser<'_> {
 
   /// Query body, run inside one depth level.
   fn parse_query_inner(&mut self) -> IrResult<QueryStmt> {
+    let saved = self.hierarchy.take();
     let with = if self.eat_word("WITH") {
       Some(Box::new(self.parse_with()?))
     } else {
       None
     };
     let body = self.parse_set_expr()?;
+    let hierarchy = self.hierarchy.take();
+    self.hierarchy = saved;
+    if hierarchy.is_some() && !matches!(body, SetExpr::Select(_)) {
+      return self.error("hierarchical clause requires a single SELECT");
+    }
+    let mut sibling_order = false;
     let order_by_li = if self.eat_word("ORDER") {
-      let siblings = self.eat_word("SIBLINGS");
+      sibling_order = self.eat_word("SIBLINGS");
       self.expect_word("BY")?;
-      let mut item_li = parse_order_li_checked(self, "ORDER BY")?;
-      if siblings {
-        // A typed leading node carries the sibling key list to the binder,
-        // which folds it into the hierarchy plan.
-        item_li.insert(
-          0,
-          OrderByItem {
-            expr: IrExpr::OrderSibling {
-              item_li: item_li.clone(),
-            },
-            direction: SortDir::Default,
-            null_order: NullOrder::Default,
-          },
-        );
-      }
-      item_li
+      parse_order_li_checked(self, "ORDER BY")?
     } else {
       Vec::new()
     };
@@ -68,6 +60,8 @@ impl Parser<'_> {
     Ok(QueryStmt {
       with,
       body,
+      hierarchy: hierarchy.map(Box::new),
+      sibling_order,
       order_by_li,
       limit,
       offset,
@@ -219,12 +213,16 @@ impl Parser<'_> {
     } else {
       None
     };
-    let hierarchy_li = self.parse_hierarchy()?;
+    if let Some(hierarchy) = self.parse_hierarchy()? {
+      if self.hierarchy.is_some() {
+        return self.error("duplicate hierarchical clause");
+      }
+      self.hierarchy = Some(hierarchy);
+    }
     if is_single_dual(&from_li) {
       from_li.clear();
     }
     let (from_li, where_clause) = lower(from_li, where_clause, where_pos)?;
-    let where_clause = append_filter(where_clause, hierarchy_li);
     let group_by_li = if self.eat_word("GROUP") {
       self.expect_word("BY")?;
       parse_expr_li_checked(self, "GROUP BY")?
@@ -247,30 +245,41 @@ impl Parser<'_> {
   }
 
   /// Parses `START WITH` and `CONNECT BY [NOCYCLE]` predicates.
-  fn parse_hierarchy(&mut self) -> IrResult<Vec<IrExpr>> {
-    let mut clause_li = Vec::new();
+  fn parse_hierarchy(&mut self) -> IrResult<Option<HierarchyQuery>> {
+    let mut start_with = None;
+    let mut connect_by = None;
+    let mut nocycle = false;
     loop {
       if self.eat_word("START") {
         self.expect_word("WITH")?;
+        if start_with.is_some() {
+          return self.error("duplicate START WITH");
+        }
         let predicate = parse_expr_checked(self, "START WITH or CONNECT BY")?;
-        clause_li.push(call("start_with", vec![predicate]));
+        start_with = Some(Box::new(predicate));
         continue;
       }
       if self.eat_word("CONNECT") {
         self.expect_word("BY")?;
-        let nocycle = self.eat_word("NOCYCLE");
+        if connect_by.is_some() {
+          return self.error("duplicate CONNECT BY");
+        }
+        nocycle = self.eat_word("NOCYCLE");
         let predicate = parse_expr_checked(self, "START WITH or CONNECT BY")?;
-        let name = if nocycle {
-          "connect_by_nocycle"
-        } else {
-          "connect_by"
-        };
-        clause_li.push(call(name, vec![predicate]));
+        connect_by = Some(Box::new(predicate));
         continue;
       }
       break;
     }
-    Ok(clause_li)
+    match (start_with, connect_by) {
+      (None, None) => Ok(None),
+      (start_with, Some(connect_by)) => Ok(Some(HierarchyQuery {
+        start_with,
+        connect_by,
+        nocycle,
+      })),
+      (Some(_), None) => self.error("START WITH requires CONNECT BY"),
+    }
   }
 
   /// Parses the target list of a `SELECT`.
@@ -425,25 +434,6 @@ fn is_single_dual(from_li: &[FromItem]) -> bool {
   };
   // A quoted `"dual"` names an ordinary case-sensitive object, not DUAL.
   !part.quoted && part.as_str() == "DUAL"
-}
-
-/// Conjoins hierarchy annotations into the query filter.
-fn append_filter(
-  where_clause: Option<Box<IrExpr>>,
-  mut extra_li: Vec<IrExpr>,
-) -> Option<Box<IrExpr>> {
-  let mut current = where_clause;
-  for extra in extra_li.drain(..) {
-    current = Some(match current {
-      None => Box::new(extra),
-      Some(existing) => Box::new(IrExpr::Binary {
-        op: BinaryOp::And,
-        left: existing,
-        right: Box::new(extra),
-      }),
-    });
-  }
-  current
 }
 
 /// Whether a bare word ends a `SELECT` target item.

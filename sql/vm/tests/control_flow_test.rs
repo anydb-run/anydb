@@ -13,6 +13,14 @@ use anydb_sql_vm::{
   VarValue, WhileStmt,
 };
 
+fn class(code: &str) -> SqlClass {
+  SqlClass::new(code).expect("valid test SQLSTATE class")
+}
+
+fn state(code: &str) -> SqlState {
+  SqlState::new(code).expect("valid test SQLSTATE")
+}
+
 fn block_on<F: Future>(future: F) -> F::Output {
   let mut future = pin!(future);
   let mut context = Context::from_waker(Waker::noop());
@@ -355,11 +363,11 @@ fn exception_handler_sees_block_variable_and_rolls_back() {
       not_null: false,
     }],
     body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
-      Diagnostic::new("22012", "division by zero"),
+      Diagnostic::new(state("22012"), "division by zero"),
     )))],
     handler_li: vec![ExceptionHandler {
       kind: HandlerKind::Exit,
-      when: ExceptionWhen::Class(SqlClass::new("22")),
+      when: ExceptionWhen::Class(class("22")),
       body: Box::new(block(vec![RoutineStmt::Execute(Box::new(ExecuteStmt {
         source: SqlSource::Static("handled".into()),
         arg_li: vec![var("v")],
@@ -401,7 +409,7 @@ fn normal_block_with_handler_releases_its_savepoint() {
 #[test]
 fn unhandled_and_other_condition_dispatch_by_sqlstate() {
   let raise = RoutineStmt::Raise(Box::new(RaiseStmt::exception(Diagnostic::new(
-    "22012",
+    state("22012"),
     "division by zero",
   ))));
   let unhandled = block(vec![raise.clone()]);
@@ -429,11 +437,11 @@ fn unhandled_and_other_condition_dispatch_by_sqlstate() {
     label: None,
     decl_li: Vec::new(),
     body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
-      Diagnostic::new("23505", "duplicate key"),
+      Diagnostic::new(state("23505"), "duplicate key"),
     )))],
     handler_li: vec![ExceptionHandler {
       kind: HandlerKind::Exit,
-      when: ExceptionWhen::SqlState(SqlState::new("22012")),
+      when: ExceptionWhen::SqlState(state("22012")),
       body: Box::new(block(vec![exec("caught")])),
     }],
   };
@@ -450,7 +458,7 @@ fn catch_all_refuses_fatal_cancellation_and_empty_class_is_not_a_wildcard() {
     label: None,
     decl_li: Vec::new(),
     body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
-      Diagnostic::new("57014", "canceling statement due to user request"),
+      Diagnostic::new(state("57014"), "canceling statement due to user request"),
     )))],
     handler_li: vec![ExceptionHandler {
       kind: HandlerKind::Exit,
@@ -463,7 +471,7 @@ fn catch_all_refuses_fatal_cancellation_and_empty_class_is_not_a_wildcard() {
     block_on(vm.run(&cancelled)),
     Err(Error::Raised(_))
   ));
-  assert!(!ExceptionWhen::Class(SqlClass::new("")).matches(SqlState::new("22012")));
+  assert!(SqlClass::new("").is_none());
 }
 
 #[test]
@@ -665,7 +673,7 @@ fn rethrow_escapes_the_own_handler_to_the_outer_block() {
     label: None,
     decl_li: Vec::new(),
     body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
-      Diagnostic::new("22012", "division by zero"),
+      Diagnostic::new(state("22012"), "division by zero"),
     )))],
     handler_li: vec![ExceptionHandler {
       kind: HandlerKind::Exit,
@@ -732,43 +740,43 @@ fn five_character_class_code_matches_its_class() {
     label: None,
     decl_li: Vec::new(),
     body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
-      Diagnostic::new("22P02", "invalid text representation"),
+      Diagnostic::new(state("22P02"), "invalid text representation"),
     )))],
     handler_li: vec![ExceptionHandler {
       kind: HandlerKind::Exit,
-      when: ExceptionWhen::SqlState(SqlState::new("22000")),
+      when: ExceptionWhen::SqlState(state("22000")),
       body: Box::new(block(vec![exec("caught")])),
     }],
   };
   let mut vm = RoutineVm::new(DemoHost::default());
   block_on(vm.run(&body)).expect("class code catches its own class");
   assert_eq!(vm.host().count("caught"), 1);
-  assert!(ExceptionWhen::Class(SqlClass::new("22000")).matches(SqlState::new("22P02")));
-  assert!(!ExceptionWhen::Class(SqlClass::new("22000")).matches(SqlState::new("23505")));
+  assert!(ExceptionWhen::Class(class("22000")).matches(state("22P02")));
+  assert!(!ExceptionWhen::Class(class("22000")).matches(state("23505")));
 }
 
 #[test]
 fn successful_completion_is_not_a_wildcard() {
-  let raised = SqlState::new("22012");
-  assert!(!ExceptionWhen::Class(SqlClass::new("00000")).matches(raised));
-  assert!(!ExceptionWhen::SqlState(SqlState::new("00000")).matches(raised));
-  assert!(ExceptionWhen::SqlState(SqlState::new("00000")).matches(SqlState::new("00000")));
+  let raised = state("22012");
+  assert!(SqlClass::new("00000").is_none());
+  assert!(!ExceptionWhen::SqlState(state("00000")).matches(raised));
+  assert!(ExceptionWhen::SqlState(state("00000")).matches(state("00000")));
 }
 
 #[test]
 fn fatal_condition_stays_uncatchable_through_class_code() {
-  let cancelled = SqlState::new("57014");
-  assert!(!ExceptionWhen::SqlState(SqlState::new("57000")).matches(cancelled));
-  assert!(!ExceptionWhen::Class(SqlClass::new("57000")).matches(cancelled));
+  let cancelled = state("57014");
+  assert!(!ExceptionWhen::SqlState(state("57000")).matches(cancelled));
+  assert!(!ExceptionWhen::Class(class("57000")).matches(cancelled));
   let body = RoutineBlock {
     label: None,
     decl_li: Vec::new(),
     body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
-      Diagnostic::new("57014", "canceling statement due to user request"),
+      Diagnostic::new(state("57014"), "canceling statement due to user request"),
     )))],
     handler_li: vec![ExceptionHandler {
       kind: HandlerKind::Exit,
-      when: ExceptionWhen::SqlState(SqlState::new("57000")),
+      when: ExceptionWhen::SqlState(state("57000")),
       body: Box::new(block(vec![exec("swallowed")])),
     }],
   };

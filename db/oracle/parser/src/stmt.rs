@@ -5,7 +5,9 @@
 //! `/`; the front end accepts that separator and emits no statement for it.
 
 use anydb_sql_dialect::{OracleDialect, SqlDialect};
-use anydb_sql_ir::{Error as IrError, Ident, IrStmt, ObjectName, Result as IrResult, TxnStmt};
+use anydb_sql_ir::{
+  Error as IrError, HierarchyQuery, Ident, IrStmt, ObjectName, Result as IrResult, TxnStmt,
+};
 
 use crate::{
   ParseOpt, ddl, dml,
@@ -34,6 +36,8 @@ pub(crate) struct Parser<'a> {
   max_depth: u16,
   /// Expression nodes consumed by the current top-level expression.
   expr_node_cnt: u32,
+  /// Hierarchy clause parsed from the query body currently being read.
+  pub(crate) hierarchy: Option<HierarchyQuery>,
 }
 
 impl<'a> Parser<'a> {
@@ -51,6 +55,7 @@ impl<'a> Parser<'a> {
       depth: 0,
       max_depth,
       expr_node_cnt: 0,
+      hierarchy: None,
     }
   }
 

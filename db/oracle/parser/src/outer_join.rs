@@ -358,11 +358,6 @@ fn collect_table_li(
         "outer join operator (+) must appear on exactly one side",
       ));
     }
-    IrExpr::OrderSibling { item_li } => {
-      for item in item_li {
-        collect_table_li(&item.expr, from_li, offset, out_li)?;
-      }
-    }
     IrExpr::Prior { expr } => collect_table_li(expr, from_li, offset, out_li)?,
     IrExpr::FuncCall(call) => {
       for arg in &call.arg_li {
@@ -604,9 +599,6 @@ fn strip_marker(expr: IrExpr) -> IrExpr {
     IrExpr::OuterMark { expr } => strip_marker(*expr),
     IrExpr::Prior { expr } => IrExpr::Prior {
       expr: Box::new(strip_marker(*expr)),
-    },
-    IrExpr::OrderSibling { item_li } => IrExpr::OrderSibling {
-      item_li: item_li.into_iter().map(strip_order_item).collect(),
     },
     IrExpr::FuncCall(boxed) => {
       let call = *boxed;

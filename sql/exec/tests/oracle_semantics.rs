@@ -19,8 +19,9 @@ use anydb_plan::{
 };
 use anydb_sql_dialect::{NoSysView, OracleDialect};
 use anydb_sql_ir::{
-  BinaryOp, FromItem, FuncCall, Ident, IrExpr, IrStmt, JoinCondition, JoinKind, MergeMatch,
-  NullOrder, ObjectName, OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr, SortDir,
+  BinaryOp, FromItem, FuncCall, HierarchyQuery, Ident, IrExpr, IrStmt, JoinCondition, JoinKind,
+  MergeMatch, NullOrder, ObjectName, OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr,
+  SortDir,
 };
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::{MockRuntime, sync::Mutex};
@@ -178,6 +179,8 @@ fn query(
       group_by_li: Vec::new(),
       having: None,
     })),
+    hierarchy: None,
+    sibling_order: false,
     order_by_li,
     limit: None,
     offset: None,
@@ -436,29 +439,21 @@ fn emp_row(empno: i64, mgr: Option<i64>, name: &str) -> DataRow {
   ]
 }
 
-fn hierarchy_where(nocycle: bool) -> IrExpr {
-  let start = call(
-    "start_with",
-    vec![IrExpr::IsNull {
+fn hierarchy_clause(nocycle: bool) -> HierarchyQuery {
+  HierarchyQuery {
+    start_with: Some(Box::new(IrExpr::IsNull {
       expr: Box::new(col("MGR")),
       negated: false,
-    }],
-  );
-  let connect = call(
-    if nocycle {
-      "connect_by_nocycle"
-    } else {
-      "connect_by"
-    },
-    vec![binary(
+    })),
+    connect_by: Box::new(binary(
       BinaryOp::Eq,
       IrExpr::Prior {
         expr: Box::new(col("EMPNO")),
       },
       col("MGR"),
-    )],
-  );
-  binary(BinaryOp::And, start, connect)
+    )),
+    nocycle,
+  }
 }
 
 fn merge_table_meta() -> TableMeta {
@@ -629,14 +624,7 @@ fn connect_by_walks_depth_first_with_pseudo_columns() -> TestResult {
       emp_row(7566, Some(7839), "JONES"),
       emp_row(7788, Some(7566), "SCOTT"),
     ];
-    let sibling_marker = OrderByItem {
-      expr: IrExpr::OrderSibling {
-        item_li: vec![order(col("ENAME"), SortDir::Asc)],
-      },
-      direction: SortDir::Default,
-      null_order: NullOrder::Default,
-    };
-    let stmt = select(query(
+    let mut parsed = query(
       vec![
         item(col("ENAME")),
         item(col("LEVEL")),
@@ -645,9 +633,12 @@ fn connect_by_walks_depth_first_with_pseudo_columns() -> TestResult {
         item(call("CONNECT_BY_ISCYCLE", Vec::new())),
       ],
       vec![table_from("EMP")],
-      Some(hierarchy_where(false)),
-      vec![sibling_marker, order(col("ENAME"), SortDir::Asc)],
-    ));
+      None,
+      vec![order(col("ENAME"), SortDir::Asc)],
+    );
+    parsed.hierarchy = Some(Box::new(hierarchy_clause(false)));
+    parsed.sibling_order = true;
+    let stmt = select(parsed);
     let plan = bind(&table_li, &stmt)?;
     let out = run_plan(
       &plan,
@@ -701,36 +692,32 @@ fn connect_by_detects_cycles_and_nocycle_marks_them() -> TestResult {
       &[("EMPNO", SqlType::Int8), ("MGR", SqlType::Int8)],
     )];
     let row_li = vec![int_row(&[1, 2]), int_row(&[2, 1])];
-    let where_clause = binary(
-      BinaryOp::And,
-      call(
-        "start_with",
-        vec![binary(BinaryOp::Eq, col("EMPNO"), int(1))],
-      ),
-      call(
-        "connect_by",
-        vec![binary(
-          BinaryOp::Eq,
-          IrExpr::Prior {
-            expr: Box::new(col("EMPNO")),
-          },
-          col("MGR"),
-        )],
-      ),
-    );
-    let stmt = select(query(
+    let clause = |nocycle: bool| HierarchyQuery {
+      start_with: Some(Box::new(binary(BinaryOp::Eq, col("EMPNO"), int(1)))),
+      connect_by: Box::new(binary(
+        BinaryOp::Eq,
+        IrExpr::Prior {
+          expr: Box::new(col("EMPNO")),
+        },
+        col("MGR"),
+      )),
+      nocycle,
+    };
+    let mut cyclic_query = query(
       vec![item(col("EMPNO")), item(col("LEVEL"))],
       vec![table_from("CY")],
-      Some(where_clause),
+      None,
       Vec::new(),
-    ));
+    );
+    cyclic_query.hierarchy = Some(Box::new(clause(false)));
+    let stmt = select(cyclic_query);
     let plan = bind(&table_li, &stmt)?;
     let err = run_plan(&plan, vec![SqlType::Int8, SqlType::Int8], row_li.clone())
       .await
       .expect_err("cycle without NOCYCLE");
     assert!(matches!(err, ExecError::HierarchyCycle));
 
-    let nocycle = select(query(
+    let mut nocycle_query = query(
       vec![
         item(col("EMPNO")),
         item(col("LEVEL")),
@@ -738,25 +725,11 @@ fn connect_by_detects_cycles_and_nocycle_marks_them() -> TestResult {
         item(call("CONNECT_BY_ISLEAF", Vec::new())),
       ],
       vec![table_from("CY")],
-      Some(binary(
-        BinaryOp::And,
-        call(
-          "start_with",
-          vec![binary(BinaryOp::Eq, col("EMPNO"), int(1))],
-        ),
-        call(
-          "connect_by_nocycle",
-          vec![binary(
-            BinaryOp::Eq,
-            IrExpr::Prior {
-              expr: Box::new(col("EMPNO")),
-            },
-            col("MGR"),
-          )],
-        ),
-      )),
+      None,
       Vec::new(),
-    ));
+    );
+    nocycle_query.hierarchy = Some(Box::new(clause(true)));
+    let nocycle = select(nocycle_query);
     let plan = bind(&table_li, &nocycle)?;
     let out = run_plan(&plan, vec![SqlType::Int8, SqlType::Int8], row_li).await?;
     let expected = vec![

@@ -130,6 +130,37 @@ impl CatalogView for CatalogSnapshotView<'_> {
   fn is_role_member(&self, user: &str, target_role: &str) -> bool {
     resolve_role_member(self.role_member_li, user, target_role)
   }
+
+  fn resolve_plugin_func(
+    &self,
+    _schema: Option<&str>,
+    _name: &str,
+    _arg_ty_li: &[SqlType],
+  ) -> Option<PluginFuncDef> {
+    None
+  }
+
+  fn func_arg_name_li(
+    &self,
+    _schema: Option<&str>,
+    _name: &str,
+    _arg_cnt: usize,
+  ) -> Option<Vec<String>> {
+    None
+  }
+
+  fn plugin_op(
+    &self,
+    _symbol: &str,
+    _left_ty: Option<SqlType>,
+    _right_ty: SqlType,
+  ) -> Option<PluginOpDef> {
+    None
+  }
+
+  fn plugin_type(&self, _name: &str) -> Option<PluginTypeDef> {
+    None
+  }
 }
 
 /// Hash indexes giving every snapshot lookup O(1) amortized time.
@@ -430,5 +461,36 @@ impl CatalogView for SchemaSnapshot {
 
   fn is_role_member(&self, user: &str, target_role: &str) -> bool {
     resolve_role_member(&self.role_member_li, user, target_role)
+  }
+
+  fn resolve_plugin_func(
+    &self,
+    _schema: Option<&str>,
+    _name: &str,
+    _arg_ty_li: &[SqlType],
+  ) -> Option<PluginFuncDef> {
+    None
+  }
+
+  fn func_arg_name_li(
+    &self,
+    _schema: Option<&str>,
+    _name: &str,
+    _arg_cnt: usize,
+  ) -> Option<Vec<String>> {
+    None
+  }
+
+  fn plugin_op(
+    &self,
+    _symbol: &str,
+    _left_ty: Option<SqlType>,
+    _right_ty: SqlType,
+  ) -> Option<PluginOpDef> {
+    None
+  }
+
+  fn plugin_type(&self, _name: &str) -> Option<PluginTypeDef> {
+    None
   }
 }

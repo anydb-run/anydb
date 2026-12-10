@@ -136,6 +136,8 @@ fn synonym_view(name: ObjectName, target: ObjectName, or_replace: bool) -> IrStm
   let query = QueryStmt {
     with: None,
     body: SetExpr::Select(Box::new(core)),
+    hierarchy: None,
+    sibling_order: false,
     order_by_li: Vec::new(),
     limit: None,
     offset: None,

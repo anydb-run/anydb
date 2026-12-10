@@ -40,7 +40,7 @@ pub(crate) struct View<'a, 'p, N: ExplainName, S: ExplainStat> {
   pub dag: Option<&'a TiKvDag>,
 }
 
-/// Renders an `EXPLAIN` result under dialect `D`.
+/// Renders an `EXPLAIN` result.
 pub fn explain(
   plan: &PlanRef,
   option: &ExplainOption,

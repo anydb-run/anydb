@@ -33,8 +33,8 @@ impl Compiler<'_> {
     self.expect_symbol(")")?;
     self.expect_symbol(";")?;
     body_li.extend(code_li);
-    let state = exception_state(i32::try_from(code).unwrap_or(-20_000));
-    let diagnostic = Diagnostic::new(state.to_string().as_str(), "user application error");
+    let state = exception_state(i32::try_from(code).unwrap_or(-20_000))?;
+    let diagnostic = Diagnostic::new(state, "user application error");
     body_li.push(RoutineStmt::Raise(Box::new(RaiseStmt {
       level: RaiseLevel::Exception,
       format: RaiseFormat::Message,
@@ -61,7 +61,7 @@ impl Compiler<'_> {
       }
     };
     self.expect_symbol(";")?;
-    let diagnostic = Diagnostic::new(state.to_string().as_str(), name);
+    let diagnostic = Diagnostic::new(state, name);
     body_li.push(RoutineStmt::Raise(Box::new(RaiseStmt::exception(
       diagnostic,
     ))));

@@ -4,6 +4,7 @@ use crate::{
   ddl::DdlStmt,
   expr::IrExpr,
   ident::{Ident, ObjectName},
+  oracle::HierarchyQuery,
   shared::{JoinKind, MergeMatch, NullOrder, SetOpKind, SortDir},
 };
 
@@ -164,6 +165,10 @@ pub struct QueryStmt {
   pub with: Option<Box<WithClause>>,
   /// Query body.
   pub body: SetExpr,
+  /// Oracle `START WITH ... CONNECT BY` clause.
+  pub hierarchy: Option<Box<HierarchyQuery>>,
+  /// Whether `ORDER BY` was spelled `ORDER SIBLINGS BY`.
+  pub sibling_order: bool,
   /// `ORDER BY` items.
   pub order_by_li: Vec<OrderByItem>,
   /// Optional `LIMIT` expression.

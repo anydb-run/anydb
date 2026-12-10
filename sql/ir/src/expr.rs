@@ -395,9 +395,4 @@ pub enum IrExpr {
     /// Operand that may be null-extended.
     expr: Box<IrExpr>,
   },
-  /// Oracle `ORDER SIBLINGS BY` key list carried by the leading order item.
-  OrderSibling {
-    /// Sibling ordering keys.
-    item_li: Vec<OrderByItem>,
-  },
 }

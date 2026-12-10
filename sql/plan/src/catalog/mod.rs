@@ -6,12 +6,8 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{
-  ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
-};
-use anydb_catalog::{
-  ColumnMeta, DatabaseMeta, EnumTypeMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
-};
+use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
+use anydb_catalog::{ColumnMeta, DatabaseMeta, EnumTypeMeta, IndexMeta, TableMeta};
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef};
 use anydb_sql_dialect::{NoSysView, SysViewProviderSpi};
 use anydb_sql_ir::PolicyCommand;
@@ -67,27 +63,6 @@ pub struct ForeignKey {
   pub ref_col_name_li: Vec<LocalHipStr<'static>>,
 }
 
-/// Primitive description of one detached Mode A table.
-#[derive(Debug, Clone, Copy)]
-pub struct DetachedTableSpec<'a> {
-  /// Owning tenant.
-  pub tenant_id: TenantId,
-  /// Owning database.
-  pub db_id: DatabaseId,
-  /// Owning schema.
-  pub schema_id: SchemaId,
-  /// Logical table identifier.
-  pub table_id: TableId,
-  /// Table name.
-  pub name: &'a str,
-  /// Mode A isolation scope.
-  pub scope_id: ScopeId,
-  /// Shared physical template id.
-  pub phys_table_id: i64,
-  /// Columns in declaration order.
-  pub col_li: &'a [(&'a str, SqlType)],
-}
-
 /// One table and every object it owns, detached from a live catalog handle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableSnapshot {
@@ -110,55 +85,6 @@ impl TableSnapshot {
       fk_li: Vec::new(),
       auto_id_col_li: Vec::new(),
     }
-  }
-
-  /// Builds a detached Mode A snapshot from primitive catalog facts.
-  ///
-  /// Test fixtures and offline tooling can describe a table without depending
-  /// on the storage catalog crate.
-  pub fn from_columns(spec: DetachedTableSpec<'_>) -> Self {
-    let DetachedTableSpec {
-      tenant_id,
-      db_id,
-      schema_id,
-      table_id,
-      name,
-      scope_id,
-      phys_table_id,
-      col_li,
-    } = spec;
-    let column_li = col_li
-      .iter()
-      .enumerate()
-      .filter_map(|(index, (col_name, ty))| {
-        let col_id = u32::try_from(index + 1).ok()?;
-        Some(ColumnMeta::new(ColId::new(col_id), col_name, *ty))
-      })
-      .collect();
-    Self::from_meta(TableMeta {
-      tenant_id,
-      db_id,
-      schema_id,
-      table_id,
-      name: LocalHipStr::from(name),
-      pg_oid: FIRST_USER_OID + table_id.get() as u32,
-      phys_table_id,
-      scope_id: Some(scope_id),
-      temporary: false,
-      unlogged: false,
-      replica_identity: ReplicaIdentity::Default,
-      relallfrozen: 0,
-      table_version: 1,
-      identity_col: None,
-      column_li,
-      constraint_li: Vec::new(),
-      foreign_key_li: Vec::new(),
-      index_li: Vec::new(),
-      tier_policy: TierPolicy::HOT_ONLY,
-      rls: false,
-      force_rls: false,
-      owner: RoleId::new(1),
-    })
   }
 
   /// Recomputes the deterministic schema signature for this snapshot.
@@ -294,49 +220,35 @@ pub trait CatalogView {
   /// Sequence lookup by schema and name.
   fn sequence_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&SequenceMeta>;
   /// User-defined enum type lookup by schema and name.
-  fn enum_by_name(&self, _schema_id: SchemaId, _name: &str) -> Option<&EnumTypeMeta> {
-    None
-  }
+  fn enum_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&EnumTypeMeta>;
   /// User-defined enum type lookup by `pg_type.oid`.
-  fn enum_by_oid(&self, _oid: u32) -> Option<&EnumTypeMeta> {
-    None
-  }
+  fn enum_by_oid(&self, oid: u32) -> Option<&EnumTypeMeta>;
   /// Whether `user` holds transitive membership in `target_role`.
-  fn is_role_member(&self, _user: &str, _target_role: &str) -> bool {
-    false
-  }
+  fn is_role_member(&self, user: &str, target_role: &str) -> bool;
   /// Resolves an installed extension or SQL routine matching an optional
   /// schema, name and argument types.
   fn resolve_plugin_func(
     &self,
-    _schema: Option<&str>,
-    _name: &str,
-    _arg_ty_li: &[SqlType],
-  ) -> Option<PluginFuncDef> {
-    None
-  }
+    schema: Option<&str>,
+    name: &str,
+    arg_ty_li: &[SqlType],
+  ) -> Option<PluginFuncDef>;
   /// Argument names of a routine, used to reorder `name => value` call sites.
   fn func_arg_name_li(
     &self,
-    _schema: Option<&str>,
-    _name: &str,
-    _arg_cnt: usize,
-  ) -> Option<Vec<String>> {
-    None
-  }
+    schema: Option<&str>,
+    name: &str,
+    arg_cnt: usize,
+  ) -> Option<Vec<String>>;
   /// Resolves an installed extension operator by symbol and operand types.
   fn plugin_op(
     &self,
-    _symbol: &str,
-    _left_ty: Option<SqlType>,
-    _right_ty: SqlType,
-  ) -> Option<PluginOpDef> {
-    None
-  }
+    symbol: &str,
+    left_ty: Option<SqlType>,
+    right_ty: SqlType,
+  ) -> Option<PluginOpDef>;
   /// Resolves an installed extension custom SQL type.
-  fn plugin_type(&self, _name: &str) -> Option<PluginTypeDef> {
-    None
-  }
+  fn plugin_type(&self, name: &str) -> Option<PluginTypeDef>;
 }
 
 /// Zero-cost static system-catalog provider.

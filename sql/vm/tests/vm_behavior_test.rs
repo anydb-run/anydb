@@ -16,6 +16,10 @@ use anydb_sql_vm::{
 };
 use hio::sync::AbortSource;
 
+fn class(code: &str) -> SqlClass {
+  SqlClass::new(code).expect("valid test SQLSTATE class")
+}
+
 fn block_on<F: Future>(future: F) -> F::Output {
   let mut future = pin!(future);
   let mut context = Context::from_waker(Waker::noop());
@@ -220,9 +224,9 @@ fn handler(kind: HandlerKind, when: ExceptionWhen, body: RoutineBlock) -> Except
 }
 
 fn raise(sqlstate: &str, message: &str) -> RoutineStmt {
-  RoutineStmt::Raise(Box::new(RaiseStmt::exception(Diagnostic::new(
-    sqlstate, message,
-  ))))
+  RoutineStmt::Raise(Box::new(RaiseStmt::exception(
+    Diagnostic::from_code(sqlstate, message).expect("valid test SQLSTATE"),
+  )))
 }
 
 fn open_cursor(name: &str, sql: &str) -> RoutineStmt {
@@ -320,7 +324,7 @@ fn fatal_condition_escapes_an_explicit_sqlstate_and_class_handler() {
   };
   for when in [
     ExceptionWhen::SqlState(SqlState::QUERY_CANCELED),
-    ExceptionWhen::Class(SqlClass::new("57")),
+    ExceptionWhen::Class(class("57")),
     ExceptionWhen::CatchAll,
   ] {
     let mut vm = RoutineVm::new(TestHost::default());

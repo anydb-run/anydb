@@ -497,7 +497,10 @@ fn scalar_i64(value: &OwnedDatum) -> Option<i64> {
 /// Maps one crate error into the procedural VM failure shape.
 fn vm_error(error: Error) -> anydb_sql_vm::Error {
   let code = error.sqlstate();
-  AnydbSqlVmError::raised(Diagnostic::new(&code, LocalHipStr::from(error.to_string())))
+  AnydbSqlVmError::raised(
+    Diagnostic::from_code(&code, LocalHipStr::from(error.to_string()))
+      .expect("valid SQLSTATE from a plpgsql error"),
+  )
 }
 
 fn cast(value: &OwnedDatum, type_name: &str) -> Result<OwnedDatum> {

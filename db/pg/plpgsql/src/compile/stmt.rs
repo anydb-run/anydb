@@ -331,7 +331,10 @@ impl Compiler {
       RoutineBlock {
         label: None,
         decl_li: Vec::new(),
-        body_li: vec![raise_diag("20000", LocalHipStr::from("case not found"))],
+        body_li: vec![raise_diag(
+          SqlState::CASE_NOT_FOUND,
+          LocalHipStr::from("case not found"),
+        )],
         handler_li: Vec::new(),
       }
     } else {
@@ -583,9 +586,12 @@ impl Compiler {
         let sqlstate = raise
           .sqlstate
           .clone()
-          .unwrap_or_else(|| String::from("P0001"));
+          .map_or(Ok(SqlState::RAISE_EXCEPTION), |code| {
+            SqlState::new(&code)
+              .ok_or_else(|| Error::InvalidParam(format!("invalid SQLSTATE \"{code}\"")))
+          })?;
         let context = format!("PL/pgSQL function {}", self.display_name());
-        let condition = Diagnostic::new(&sqlstate, message).with_context(context);
+        let condition = Diagnostic::new(sqlstate, message).with_context(context);
         body.push(RoutineStmt::Raise(Box::new(RaiseStmt {
           level,
           format: RaiseFormat::Condition,
@@ -609,9 +615,12 @@ impl Compiler {
       let sqlstate = raise
         .sqlstate
         .clone()
-        .unwrap_or_else(|| String::from("P0001"));
+        .map_or(Ok(SqlState::RAISE_EXCEPTION), |code| {
+          SqlState::new(&code)
+            .ok_or_else(|| Error::InvalidParam(format!("invalid SQLSTATE \"{code}\"")))
+        })?;
       let context = format!("PL/pgSQL function {}", self.display_name());
-      let condition = Diagnostic::new(&sqlstate, "raised condition").with_context(context);
+      let condition = Diagnostic::new(sqlstate, "raised condition").with_context(context);
       let mut using_li = using_li;
       // `USING MESSAGE` still wins because it is applied after this entry.
       using_li.insert(0, (RaiseOption::Message, message));
@@ -712,13 +721,19 @@ fn handler_cond(name: &str) -> Result<ExceptionWhen> {
   }
   let upper = name.to_ascii_uppercase();
   if upper.len() == 5 && upper.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-    return Ok(ExceptionWhen::SqlState(SqlState::new(&upper)));
+    return SqlState::new(&upper)
+      .map(ExceptionWhen::SqlState)
+      .ok_or_else(|| Error::InvalidParam(format!("invalid SQLSTATE \"{upper}\"")));
   }
   if upper.len() == 2 && upper.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-    return Ok(ExceptionWhen::Class(SqlClass::new(&upper)));
+    return SqlClass::new(&upper)
+      .map(ExceptionWhen::Class)
+      .ok_or_else(|| Error::InvalidParam(format!("invalid SQLSTATE class \"{upper}\"")));
   }
   match condition_sqlstate(name) {
-    Some(sqlstate) => Ok(ExceptionWhen::SqlState(SqlState::new(sqlstate))),
+    Some(sqlstate) => SqlState::new(sqlstate)
+      .map(ExceptionWhen::SqlState)
+      .ok_or_else(|| Error::InvalidParam(format!("invalid SQLSTATE \"{sqlstate}\""))),
     None => Err(Error::raise(
       "42704",
       format!("unrecognized exception condition \"{name}\""),

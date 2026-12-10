@@ -10,6 +10,7 @@
 use anydb_base::{LeaseOwnerId, OwnedDatum};
 use anydb_sql_vm::{
   Diagnostic, Error as VmError, HostOp, Result as VmResult, RoutineCursorSpi, RoutineHostSpi,
+  SqlState,
 };
 
 use super::{
@@ -528,7 +529,10 @@ where
 }
 
 fn vm_error(err: Error) -> VmError {
-  VmError::host(Diagnostic::new("72000", err.to_string().as_str()))
+  VmError::host(Diagnostic::new(
+    SqlState::ORACLE_PROGRAM_ERROR,
+    err.to_string().as_str(),
+  ))
 }
 
 fn unsupported(name: &str) -> Error {

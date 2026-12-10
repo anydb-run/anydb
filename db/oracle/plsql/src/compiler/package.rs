@@ -148,7 +148,10 @@ impl Compiler<'_> {
     let name = self.expect_name()?;
     self.expect_word("EXCEPTION")?;
     self.expect_symbol(";")?;
-    self.bind(name.clone(), Bind::Exception(SqlState::new("72000")))?;
+    self.bind(
+      name.clone(),
+      Bind::Exception(SqlState::ORACLE_PROGRAM_ERROR),
+    )?;
     Ok(name)
   }
 

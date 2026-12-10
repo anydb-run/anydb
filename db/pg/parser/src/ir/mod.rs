@@ -120,6 +120,8 @@ fn convert_select(parsed: &Parsed<'_>, select: &AstSelectStmt) -> ir::Result<Que
   Ok(QueryStmt {
     with,
     body,
+    hierarchy: None,
+    sibling_order: false,
     order_by_li,
     limit,
     offset,

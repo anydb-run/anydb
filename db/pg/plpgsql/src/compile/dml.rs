@@ -3,7 +3,7 @@
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
   AssignStmt, CompareOp, DeclareStmt, DiagField, ExecuteStmt, GetDiagStmt, IfBranch, IfStmt,
-  RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, SqlSource, TruthValue,
+  RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, SqlSource, SqlState, TruthValue,
 };
 use hipstr::LocalHipStr;
 
@@ -118,14 +118,14 @@ impl Compiler {
             IfBranch {
               condition: row_count_check(&count, CompareOp::Eq, 0),
               body: Box::new(raise_block(
-                "P0002",
+                SqlState::STRICT_NO_ROW,
                 "query returned no rows for SELECT INTO STRICT",
               )),
             },
             IfBranch {
               condition: row_count_check(&count, CompareOp::Gt, 1),
               body: Box::new(raise_block(
-                "P0003",
+                SqlState::TOO_MANY_ROWS,
                 "query returned more than one row for SELECT INTO STRICT",
               )),
             },
@@ -168,7 +168,7 @@ impl Compiler {
             negated: true,
           },
           body: Box::new(raise_block(
-            "P0002",
+            SqlState::STRICT_NO_ROW,
             "query returned no rows for SELECT INTO STRICT",
           )),
         }],
@@ -294,7 +294,7 @@ impl Compiler {
     };
     if !static_ok {
       body.push(raise_diag(
-        "2D000",
+        SqlState::INVALID_TRANSACTION_TERMINATION,
         LocalHipStr::from("invalid transaction termination"),
       ));
       return Ok(());
@@ -313,7 +313,7 @@ impl Compiler {
         label: None,
         decl_li: Vec::new(),
         body_li: vec![raise_diag(
-          "2D000",
+          SqlState::INVALID_TRANSACTION_TERMINATION,
           LocalHipStr::from("invalid transaction termination"),
         )],
         handler_li: Vec::new(),
@@ -337,7 +337,7 @@ fn row_count_check(count: &LocalHipStr<'static>, op: CompareOp, value: i64) -> R
 }
 
 /// Builds a block that raises one diagnostic.
-fn raise_block(sqlstate: &str, message: &'static str) -> RoutineBlock {
+fn raise_block(sqlstate: SqlState, message: &'static str) -> RoutineBlock {
   RoutineBlock {
     label: None,
     decl_li: Vec::new(),

@@ -2,14 +2,16 @@
 //! routine-backed set-returning functions.
 
 use anydb_base::{DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId};
-use anydb_catalog::DatabaseMeta;
+use anydb_catalog::{DatabaseMeta, EnumTypeMeta};
 use anydb_expr::{ExprId, ExprNode};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, BoundValue, CatalogView, Error, PlanIr, PlanNode, RoleContext, SchemaMeta,
   SchemaSnapshot, SequenceMeta, Slot, TableSnapshot, ViewMeta,
 };
-use anydb_plugin_spi::{PluginFuncDef, PluginHost, Result as PluginResult};
+use anydb_plugin_spi::{
+  PluginFuncDef, PluginHost, PluginOpDef, PluginTypeDef, Result as PluginResult,
+};
 use anydb_sql_dialect::PgDialect;
 
 fn ctx() -> BindContext<PgDialect> {
@@ -233,6 +235,31 @@ impl CatalogView for RoutineCatalog {
       SqlType::Int4,
       empty_set,
     ))
+  }
+
+  fn enum_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&EnumTypeMeta> {
+    self.base.enum_by_name(schema_id, name)
+  }
+
+  fn enum_by_oid(&self, oid: u32) -> Option<&EnumTypeMeta> {
+    self.base.enum_by_oid(oid)
+  }
+
+  fn is_role_member(&self, user: &str, target_role: &str) -> bool {
+    self.base.is_role_member(user, target_role)
+  }
+
+  fn plugin_op(
+    &self,
+    _symbol: &str,
+    _left_ty: Option<SqlType>,
+    _right_ty: SqlType,
+  ) -> Option<PluginOpDef> {
+    None
+  }
+
+  fn plugin_type(&self, _name: &str) -> Option<PluginTypeDef> {
+    None
   }
 }
 

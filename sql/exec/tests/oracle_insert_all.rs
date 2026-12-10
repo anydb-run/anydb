@@ -137,6 +137,8 @@ fn else_guard_keeps_rows_whose_when_condition_is_null() -> TestResult {
         group_by_li: Vec::new(),
         having: None,
       })),
+      hierarchy: None,
+      sibling_order: false,
       order_by_li: Vec::new(),
       limit: None,
       offset: None,

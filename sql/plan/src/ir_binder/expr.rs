@@ -199,9 +199,6 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       IrExpr::OuterMark { .. } => Err(Error::Unsupported(
         "outer join marker outside a legacy join predicate",
       )),
-      IrExpr::OrderSibling { .. } => Err(Error::Unsupported(
-        "ORDER SIBLINGS BY outside a hierarchical query",
-      )),
       IrExpr::FuncCall(call) => {
         if is_oracle::<D>() {
           let pseudo = match self.hier_out.as_ref() {

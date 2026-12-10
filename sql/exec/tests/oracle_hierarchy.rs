@@ -16,7 +16,7 @@ use anydb_plan::{
 };
 use anydb_sql_dialect::{NoSysView, OracleDialect};
 use anydb_sql_ir::{
-  BinaryOp, FromItem, FuncCall, Ident, IrExpr, IrStmt, ObjectName, QueryStmt, SelectCore,
+  BinaryOp, FromItem, HierarchyQuery, Ident, IrExpr, IrStmt, ObjectName, QueryStmt, SelectCore,
   SelectItem, SetExpr,
 };
 use hio::MockRuntime;
@@ -124,17 +124,6 @@ fn binary(op: BinaryOp, left: IrExpr, right: IrExpr) -> IrExpr {
   }
 }
 
-fn call(name: &str, arg_li: Vec<IrExpr>) -> IrExpr {
-  IrExpr::FuncCall(Box::new(FuncCall {
-    name: ObjectName::simple(name),
-    arg_li,
-    distinct: false,
-    filter: None,
-    order_by_li: Vec::new(),
-    over: None,
-  }))
-}
-
 fn item(expr: IrExpr) -> SelectItem {
   SelectItem { expr, alias: None }
 }
@@ -143,6 +132,7 @@ fn select(
   item_li: Vec<SelectItem>,
   from_li: Vec<FromItem>,
   where_clause: Option<IrExpr>,
+  hierarchy: Option<HierarchyQuery>,
 ) -> IrStmt {
   IrStmt::Select(Box::new(QueryStmt {
     with: None,
@@ -154,6 +144,8 @@ fn select(
       group_by_li: Vec::new(),
       having: None,
     })),
+    hierarchy: hierarchy.map(Box::new),
+    sibling_order: false,
     order_by_li: Vec::new(),
     limit: None,
     offset: None,
@@ -195,23 +187,6 @@ fn prior_in_select_and_where_reads_parent_columns() -> TestResult {
         ("ENAME", SqlType::Text),
       ],
     )];
-    let start = call(
-      "start_with",
-      vec![IrExpr::IsNull {
-        expr: Box::new(col("MGR")),
-        negated: false,
-      }],
-    );
-    let connect = call(
-      "connect_by",
-      vec![binary(
-        BinaryOp::Eq,
-        IrExpr::Prior {
-          expr: Box::new(col("EMPNO")),
-        },
-        col("MGR"),
-      )],
-    );
     let residual = binary(
       BinaryOp::Eq,
       IrExpr::Prior {
@@ -231,11 +206,21 @@ fn prior_in_select_and_where_reads_parent_columns() -> TestResult {
         name: ObjectName::simple("EMP"),
         alias: None,
       }],
-      Some(binary(
-        BinaryOp::And,
-        binary(BinaryOp::And, start, connect),
-        residual,
-      )),
+      Some(residual),
+      Some(HierarchyQuery {
+        start_with: Some(Box::new(IrExpr::IsNull {
+          expr: Box::new(col("MGR")),
+          negated: false,
+        })),
+        connect_by: Box::new(binary(
+          BinaryOp::Eq,
+          IrExpr::Prior {
+            expr: Box::new(col("EMPNO")),
+          },
+          col("MGR"),
+        )),
+        nocycle: false,
+      }),
     );
     let plan = bind(&table_li, &stmt);
     let row_li = vec![
@@ -264,11 +249,16 @@ fn prior_in_select_and_where_reads_parent_columns() -> TestResult {
 fn connect_by_without_prior_fans_out_levels_instead_of_cycling() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let connect = call(
-      "connect_by",
-      vec![binary(BinaryOp::LtEq, col("LEVEL"), int(5))],
+    let stmt = select(
+      vec![item(col("LEVEL"))],
+      Vec::new(),
+      None,
+      Some(HierarchyQuery {
+        start_with: None,
+        connect_by: Box::new(binary(BinaryOp::LtEq, col("LEVEL"), int(5))),
+        nocycle: false,
+      }),
     );
-    let stmt = select(vec![item(col("LEVEL"))], Vec::new(), Some(connect));
     let plan = bind(&[], &stmt);
     let out = run(&plan, Vec::new()).await?;
     let expected = (1..=5)

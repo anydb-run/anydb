@@ -9,7 +9,7 @@
 use core::mem::take;
 
 use anydb_base::EngineKind;
-use anydb_sql_ir::ConnectByClause;
+use anydb_sql_ir::HierarchyQuery;
 
 use super::*;
 
@@ -22,8 +22,6 @@ pub(super) fn is_oracle<D: SqlDialect>() -> bool {
   D::KIND == EngineKind::Oracle
 }
 
-/// Residual filter and extracted hierarchy clause.
-type HierarchySplit = (Option<IrExpr>, Option<ConnectByClause>);
 /// Residual filter, whether `ROWNUM` was present and the folded bound.
 type RownumSplit = (Option<IrExpr>, bool, RownumBound);
 
@@ -70,25 +68,6 @@ impl RownumBound {
 /// Whether a call name matches one marker, ignoring the dialect fold.
 pub(super) fn call_is(name: &str, marker: &str) -> bool {
   name.eq_ignore_ascii_case(marker)
-}
-
-/// Extracts the hierarchy markers from a filter expression.
-///
-/// The typed decoder lives in `anydb_sql_ir`, so the generic binder and every
-/// front end share one interpretation of the hierarchy markers. The
-/// residual filter keeps the non-hierarchy predicates.
-pub(super) fn split_hierarchy_where(expr: Option<&IrExpr>) -> Result<HierarchySplit> {
-  Ok(ConnectByClause::from_filter(expr)?)
-}
-
-/// Removes the `ORDER SIBLINGS BY` marker from the query tail.
-pub(super) fn split_sibling_order(item_li: &[OrderByItem]) -> (bool, Vec<OrderByItem>) {
-  match item_li.first().map(|item| &item.expr) {
-    Some(IrExpr::OrderSibling {
-      item_li: sibling_li,
-    }) => (true, sibling_li.clone()),
-    _ => (false, item_li.to_vec()),
-  }
 }
 
 /// Whether an expression references the unqualified `ROWNUM` pseudocolumn.
@@ -387,11 +366,6 @@ pub(super) fn walk_expr(expr: &IrExpr, visit: &mut impl FnMut(&IrExpr)) {
       }
     }
     IrExpr::Prior { expr } | IrExpr::OuterMark { expr } => walk_expr(expr, visit),
-    IrExpr::OrderSibling { item_li } => {
-      for item in item_li {
-        walk_expr(&item.expr, visit);
-      }
-    }
     IrExpr::Null
     | IrExpr::Bool(_)
     | IrExpr::Int(_)
@@ -478,7 +452,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     &mut self,
     input: PlanId,
     base: &Scope,
-    clause: ConnectByClause,
+    clause: &HierarchyQuery,
     sibling_item_li: &[OrderByItem],
     item_li: &[SelectItem],
   ) -> Result<(PlanId, Scope)> {

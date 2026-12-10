@@ -19,13 +19,14 @@ use anydb_base::{
   TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
-  Catalog, ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, Error as CatalogError,
-  IndexMeta, MariaDbTableExt, MetaObject, ReplicaIdentity, SchemaState, TableExt, TableExtList,
-  TableKey, TableMeta, TenantPolicy,
+  Catalog, ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumTypeMeta,
+  Error as CatalogError, IndexMeta, MariaDbTableExt, MetaObject, ReplicaIdentity, SchemaState,
+  TableExt, TableExtList, TableKey, TableMeta, TenantPolicy,
 };
 use anydb_exec::AutoIdCache;
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_plan::{CatalogView, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
+use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef};
 use anydb_sql_ir::{
   ConstraintKind as IrConstraintKind, IrExpr, ObjectName, TableConstraint, TableDef, TypeMod,
 };
@@ -213,6 +214,49 @@ impl CatalogView for TenantCatalog<'_> {
   }
 
   fn sequence_by_name(&self, _schema_id: SchemaId, _name: &str) -> Option<&SequenceMeta> {
+    None
+  }
+
+  fn enum_by_name(&self, _schema_id: SchemaId, _name: &str) -> Option<&EnumTypeMeta> {
+    None
+  }
+
+  fn enum_by_oid(&self, _oid: u32) -> Option<&EnumTypeMeta> {
+    None
+  }
+
+  fn is_role_member(&self, _user: &str, _target_role: &str) -> bool {
+    false
+  }
+
+  fn resolve_plugin_func(
+    &self,
+    _schema: Option<&str>,
+    _name: &str,
+    _arg_ty_li: &[SqlType],
+  ) -> Option<PluginFuncDef> {
+    None
+  }
+
+  fn func_arg_name_li(
+    &self,
+    _schema: Option<&str>,
+    _name: &str,
+    _arg_cnt: usize,
+  ) -> Option<Vec<String>> {
+    None
+  }
+
+  fn plugin_op(
+    &self,
+    _symbol: &str,
+    _left_ty: Option<SqlType>,
+    _right_ty: SqlType,
+  ) -> Option<PluginOpDef> {
+    None
+  }
+
+  fn plugin_type(&self, _name: &str) -> Option<PluginTypeDef> {
     None
   }
 }

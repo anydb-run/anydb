@@ -204,7 +204,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
       RoutineStmt::Rethrow => match self.diag_stack.last().cloned() {
         Some(diagnostic) => Err(Error::raised(diagnostic)),
         None => Err(Error::raised(Diagnostic::new(
-          "XX000",
+          SqlState::UNKNOWN,
           "no stacked diagnostic to re-raise",
         ))),
       },
@@ -437,7 +437,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
       return match self.diag_stack.last().cloned() {
         Some(diagnostic) => Err(Error::raised(diagnostic)),
         None => Err(Error::raised(Diagnostic::new(
-          "XX000",
+          SqlState::UNKNOWN,
           "no stacked diagnostic to re-raise",
         ))),
       };
@@ -453,7 +453,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
         }
         None => LocalHipStr::from("raised condition"),
       };
-      Diagnostic::new("P0001", message)
+      Diagnostic::new(SqlState::RAISE_EXCEPTION, message)
     };
     for (option, expr) in &raise.using_li {
       let value = self.eval_value(expr).await?;
@@ -499,11 +499,9 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
         .cloned()
         .ok_or(Error::StackedWithoutHandler)?
     } else {
-      self
-        .diag_stack
-        .last()
-        .cloned()
-        .unwrap_or_else(|| Diagnostic::new("00000", "successful completion"))
+      self.diag_stack.last().cloned().unwrap_or_else(|| {
+        Diagnostic::new(SqlState::SUCCESSFUL_COMPLETION, "successful completion")
+      })
     };
     for (field, target) in &get_diag.item_li {
       let value = match field {
@@ -716,7 +714,8 @@ fn datum_text(value: &OwnedDatum) -> LocalHipStr<'static> {
 fn parse_sqlstate(code: &str) -> Result<SqlState> {
   let upper = code.to_ascii_uppercase();
   if upper.len() == 5 && upper.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-    Ok(SqlState::new(upper.as_str()))
+    SqlState::new(upper.as_str())
+      .ok_or_else(|| Error::InvalidSqlState(LocalHipStr::from(code.to_owned())))
   } else {
     Err(Error::InvalidSqlState(LocalHipStr::from(code.to_owned())))
   }
