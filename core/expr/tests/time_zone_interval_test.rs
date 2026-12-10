@@ -2,7 +2,9 @@
 //! and interval arithmetic.
 
 use anydb_base::{Datum, OwnedDatum, SqlInterval, SqlType};
-use anydb_expr::{BinaryOp, Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, eval_row};
+use anydb_expr::{
+  BinaryOp, Error, EvalCtx, EvalEffect, ExprId, ExprIr, ExprNode, FuncId, eval_row,
+};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
 type TestResult = Result<(), Error>;
@@ -381,7 +383,7 @@ fn date_part_and_extract_use_the_zone_and_calendar_edges() -> TestResult {
 fn fixed_offset_zones_reject_malformed_offsets() -> TestResult {
   let instant = stamp("2024-01-01T00:00:00Z");
   let offset = |name: &str| -> i32 {
-    let mut effect = anydb_expr::EvalEffect::default();
+    let mut effect = EvalEffect::default();
     effect.set_time_zone_name(name);
     effect
       .time_zone()

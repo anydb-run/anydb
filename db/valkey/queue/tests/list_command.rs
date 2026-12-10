@@ -5,7 +5,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, TenantId, tso_physical_ms};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{Error, QueueCfg, ValkeyQueue};
 use anydb_valkey_store::{
@@ -247,7 +247,14 @@ fn del_enqueues_one_version_gc_task() {
   let value = cluster
     .get_value(&task_physical, cluster.tso_one())
     .unwrap();
-  assert_eq!(GcTask::decode(&value).unwrap().version, meta.version);
+  let task = GcTask::from_key(&task_key).unwrap();
+  assert_eq!(task.tenant_id, tenant());
+  assert_eq!(task.db_id, db());
+  assert_eq!(task.version, meta.version);
+  assert_eq!(
+    GcTask::decode(&value).unwrap().enqueued_ts,
+    tso_physical_ms(cluster.tso_one())
+  );
 }
 
 #[test]
