@@ -145,14 +145,10 @@ impl UsageRollup {
       tenant_hourly_pending: HashMap::new(),
       tenant_daily_pending: HashMap::new(),
       tenant_hourly_total: HashMap::new(),
-      realtime: BoundedLru::new(DEFAULT_USAGE_CAP)
-        .expect("DEFAULT_USAGE_CAP is inside the LRU range"),
-      recent_hourly: BoundedLru::new(DEFAULT_USAGE_CAP)
-        .expect("DEFAULT_USAGE_CAP is inside the LRU range"),
-      recent_daily: BoundedLru::new(DEFAULT_USAGE_CAP)
-        .expect("DEFAULT_USAGE_CAP is inside the LRU range"),
-      internal_realtime: BoundedLru::new(DEFAULT_USAGE_CAP)
-        .expect("DEFAULT_USAGE_CAP is inside the LRU range"),
+      realtime: BoundedLru::with_const_cap::<DEFAULT_USAGE_CAP>(),
+      recent_hourly: BoundedLru::with_const_cap::<DEFAULT_USAGE_CAP>(),
+      recent_daily: BoundedLru::with_const_cap::<DEFAULT_USAGE_CAP>(),
+      internal_realtime: BoundedLru::with_const_cap::<DEFAULT_USAGE_CAP>(),
       max_pending_bucket: DEFAULT_USAGE_CAP,
       dropped_pending_cnt: 0,
     }

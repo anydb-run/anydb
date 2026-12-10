@@ -1,12 +1,16 @@
-//! Gated quota store used by the deterministic lease race tests.
+//! Shared tenant fixtures and the gated quota store of the deterministic race tests.
 
 use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use anydb_base::{LeaseOwnerId, NodeId, TenantId, TimeoutBudget};
+use anydb_base::{
+  AuthCredential, EngineKind, LeaseOwnerId, NodeId, RoleId, RoleScope, TenantId, TimeoutBudget,
+  TimeoutCeiling, Tso,
+};
+use anydb_engine_spi::EngineLoginReq;
 use anydb_tenant::{
-  ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, Error, LeaseReq, TenantLoader, TenantPlane,
-  TenantSnapshot,
+  ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, EnabledEngineSet, EngineAllocation, Error,
+  LeaseReq, TenantLoader, TenantMeta, TenantPlane, TenantRole, TenantSnapshot,
 };
 use hio::sync::Notify;
 use ihash::{HashMap, HashMapExt};
@@ -384,4 +388,108 @@ pub fn plane_with_loader<L: TenantLoader>(
     NodeId::new(1).ok_or(Error::CorruptValue)?,
     LeaseOwnerId::generate()?,
   )
+}
+
+/// Builds one SCRAM credential whose verifier differs per engine.
+pub fn role_credential(engine: EngineKind) -> AuthCredential {
+  let mut raw = b"stored-key".to_vec();
+  raw.push(engine as u8);
+  AuthCredential::ScramSha256(raw)
+}
+
+/// Builds one tenant snapshot committed at timestamp `100`.
+pub fn snapshot(
+  enabled_engine_set: EnabledEngineSet,
+  require_tls: bool,
+  max_conn: u32,
+  allocation_cap: u32,
+  role_conn_limit: i32,
+) -> TenantSnapshot {
+  snapshot_at(
+    Tso::new(100),
+    enabled_engine_set,
+    require_tls,
+    max_conn,
+    allocation_cap,
+    role_conn_limit,
+  )
+}
+
+/// Builds one tenant snapshot carrying every engine allocation and role.
+pub fn snapshot_at(
+  commit_ts: Tso,
+  enabled_engine_set: EnabledEngineSet,
+  require_tls: bool,
+  max_conn: u32,
+  allocation_cap: u32,
+  role_conn_limit: i32,
+) -> TenantSnapshot {
+  let tenant_id = TenantId::new(7);
+  TenantSnapshot {
+    meta: TenantMeta {
+      tenant_id,
+      name: "acme".into(),
+      timeout_ceiling: TimeoutCeiling::strict_multi_tenant(),
+      max_conn,
+      require_tls,
+      enabled_engine_set,
+    },
+    commit_ts,
+    allocation_li: EngineKind::ALL
+      .into_iter()
+      .map(|engine| EngineAllocation::new(tenant_id, engine, engine as u32 + 1, allocation_cap))
+      .collect(),
+    role_li: EngineKind::ALL
+      .into_iter()
+      .map(|engine| TenantRole {
+        tenant_id,
+        role_id: RoleId::new(11),
+        engine,
+        pg_oid: 0,
+        allowed_db_id: None,
+        can_create_db: false,
+        can_create_role: false,
+        name: "app".into(),
+        credential: role_credential(engine),
+        scope: RoleScope::DatabaseScoped,
+        can_login: true,
+        bypass_rls: false,
+        can_replicate: false,
+        conn_limit: role_conn_limit,
+        valid_until_us: None,
+        timeout_ceiling: TimeoutCeiling::default(),
+      })
+      .collect(),
+    acl_li: Vec::new(),
+    binding_li: Vec::new(),
+  }
+}
+
+/// Builds one login request borrowing the supplied role and database names.
+pub fn req<'a>(
+  engine: EngineKind,
+  role_name: &'a str,
+  database_name: &'a str,
+  is_tls: bool,
+) -> EngineLoginReq<'a> {
+  EngineLoginReq {
+    engine,
+    role_name,
+    database_name,
+    tenant_hint: None,
+    sni_host: None,
+    is_tls,
+    default_tenant: None,
+  }
+}
+
+/// Builds one connection-lease slice row granted to node one.
+pub fn lease_slice(scope: ConnLeaseScope, granted: u32, expires_at_ms: u64) -> ConnLeaseSlice {
+  ConnLeaseSlice {
+    scope,
+    node_id: NodeId::new(1).expect("non-zero node id"),
+    owner_id: LeaseOwnerId::default(),
+    granted,
+    expires_at_ms,
+  }
 }

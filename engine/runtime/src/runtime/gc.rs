@@ -12,7 +12,7 @@ use anydb_ddl::{GcAdvance, GcQueue, GcRun, Result as DdlResult};
 use anydb_kv::{GcCoordinator, GcPd, KvClient};
 use hio_sync::AbortToken;
 
-use super::cluster::CoreClusterRuntime;
+use super::{cdc::CdcFeedSpi, cluster::CoreClusterRuntime};
 use crate::error::{Error, Result};
 
 /// Mutable queue of catalog rows awaiting safe-point destruction.
@@ -61,7 +61,7 @@ pub async fn advance_gc_with_pd<P: GcPd, B: KvClient>(
     .map_err(Error::Ddl)
 }
 
-impl<B: KvClient, G: GcPd> CoreClusterRuntime<B, G> {
+impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   /// Advances the control-plane GC safe point and drains one eligible batch.
   ///
   /// # Errors

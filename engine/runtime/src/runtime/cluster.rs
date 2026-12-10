@@ -285,21 +285,28 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
 }
 
 impl<B: KvClient, G: GcPd, S: CdcOpen<B>> CoreClusterRuntime<B, G, S> {
-  /// Opens the control-plane metadata CDC feed.
+  /// Opens the control-plane metadata CDC feed over the resolved `_sys` view.
+  ///
+  /// The feed body is the static `S` selected by [`CdcOpen`], so the caller
+  /// never discovers a storage variant or feed source at run time.
   ///
   /// # Errors
   ///
-  /// Returns a configuration failure when no CDC source is attached.
+  /// Returns a configuration failure when the control-plane keyspace is not
+  /// resolved, or a runtime failure from the static feed constructor.
   pub fn open_sys_meta_cdc(&self, start_ts: Tso) -> Result<RuntimeCdcFeed<S>> {
     self.open_cdc(KeyspaceSlot::Sys, super::cdc::sys_meta_cfg(start_ts))
   }
 
   /// Opens an engine keyspace CDC feed over one logical key range.
   ///
+  /// The same static [`CdcOpen`] body builds the feed; a disabled engine
+  /// keyspace is rejected before construction.
+  ///
   /// # Errors
   ///
-  /// Returns a configuration failure when the engine keyspace is disabled or
-  /// no CDC source is attached.
+  /// Returns a configuration failure when the engine keyspace is disabled, or a
+  /// runtime failure from the static feed constructor.
   pub fn open_key_range_cdc(
     &self,
     engine: EngineKind,
