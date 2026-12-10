@@ -7,7 +7,9 @@ use core::{
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_valkey_store::{Expire, ScanCfg, ScanCursor, SetCfg, ValkeyKeyspace, ValkeyStore};
+use anydb_valkey_store::{
+  Expire, FieldExpireCond, KeyValue, ScanCfg, ScanCursor, SetCfg, ValkeyKeyspace, ValkeyStore,
+};
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -220,4 +222,26 @@ fn cursor_resumes_after_the_last_examined_row() {
   seen.extend(block_on(store.scan(&second.cursor, &cfg)).unwrap().key_li);
   seen.sort();
   assert_eq!(seen, sorted(&key_li));
+}
+
+#[test]
+fn scan_hides_a_hash_whose_fields_all_expired() {
+  let store = store();
+  let base = now_ms();
+  let pair_li: Vec<KeyValue> = (0..65)
+    .map(|idx| (format!("f{idx:02}").into_bytes(), b"v".to_vec()))
+    .collect();
+  block_on(store.hset(b"dead", &pair_li)).unwrap();
+  insert(&store, &[b"live"]);
+  let field_li: Vec<Vec<u8>> = pair_li.iter().map(|(field, _)| field.clone()).collect();
+  assert_eq!(
+    block_on(store.hpexpire(b"dead", &field_li, 1_000, FieldExpireCond::Always)).unwrap(),
+    vec![1; 65]
+  );
+  set_now(base + 1_001);
+  let cfg = ScanCfg {
+    pattern: None,
+    count: 64,
+  };
+  assert_eq!(collect(&store, &cfg), vec![b"live".to_vec()]);
 }

@@ -220,6 +220,12 @@ sql_type_table! {
   RawArray => "_raw", 163;
   BlobArray => "_blob", 164;
   ClobArray => "_clob", 165;
+  RecordArray => "_record", 166;
+  RegclassArray => "_regclass", 167;
+  RegtypeArray => "_regtype", 168;
+  RegprocArray => "_regproc", 169;
+  RegnamespaceArray => "_regnamespace", 170;
+  RegroleArray => "_regrole", 171;
 }
 
 /// Declares the one-dimensional array type of every arrayable scalar type.
@@ -303,6 +309,12 @@ impl SqlType {
     Raw => RawArray,
     Blob => BlobArray,
     Clob => ClobArray,
+    Record => RecordArray,
+    Regclass => RegclassArray,
+    Regtype => RegtypeArray,
+    Regproc => RegprocArray,
+    Regnamespace => RegnamespaceArray,
+    Regrole => RegroleArray,
   }
 
   /// Whether the type carries an integer value.

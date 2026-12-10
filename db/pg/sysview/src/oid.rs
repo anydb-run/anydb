@@ -5,6 +5,11 @@
 //! identity `(tenant, database, table, slot)`. Independent per-database OID
 //! spaces therefore never overwrite each other, and every stored catalog OID
 //! is reserved first, so a derived value never shadows a real object.
+//!
+//! Composite row types and view rules are a bijective function of the relation
+//! OID into the high half of the OID space. Stored catalog OIDs are allocated
+//! from `FIRST_USER_OID` upward, and the snapshot also reserves every derived
+//! value, so neither a stored object nor another derived row reuses one.
 
 use anydb_base::{DatabaseId, SchemaId, TenantId};
 use anydb_catalog::ConstraintKind;
@@ -34,6 +39,10 @@ pub struct DerivedOidMap {
   trigger: HashMap<EntityKey, u32>,
   pk_index: HashMap<TableKey, u32>,
   sequence: HashMap<SequenceKey, u32>,
+  /// Composite `pg_type` row of one table or view, keyed by relation OID.
+  rel_type: HashMap<u32, u32>,
+  /// Synthetic `_RETURN` rule of one view, keyed by view OID.
+  rule: HashMap<u32, u32>,
 }
 
 impl DerivedOidMap {
@@ -102,6 +111,16 @@ impl DerivedOidMap {
       .get(&(tenant.get(), db.get(), schema_id.get(), index))
       .copied()
   }
+
+  /// Composite `pg_type.oid` of a table or view (`pg_class.reltype`).
+  pub fn rel_type(&self, relation_oid: u32) -> Option<u32> {
+    self.rel_type.get(&relation_oid).copied()
+  }
+
+  /// OID of the synthetic `_RETURN` rule attached to a view.
+  pub fn rule(&self, view_id: u32) -> Option<u32> {
+    self.rule.get(&view_id).copied()
+  }
 }
 
 /// Builds the derived-OID table of every entity the session can see.
@@ -115,6 +134,9 @@ pub fn snapshot_oid_map<S: MetaSource>(source: &S, ctx: &SysContext) -> DerivedO
     let mut table_index = 0;
     while let Some(table) = source.table_at(tenant, db, table_index) {
       let table_oid = table.meta.pg_oid;
+      let rel_type = derived_rel_type(table_oid);
+      used.insert(rel_type);
+      out.rel_type.insert(table_oid, rel_type);
       for column in &table.meta.column_li {
         if column.dropped || column.default_val.is_none() {
           continue;
@@ -188,8 +210,39 @@ pub fn snapshot_oid_map<S: MetaSource>(source: &S, ctx: &SysContext) -> DerivedO
       );
       sequence_index += 1;
     }
+    // Views own a composite row type and one `_RETURN` rule each. Both are a
+    // pure function of the view OID, and their values join the reserved set so
+    // no other derived row reuses them.
+    let mut view_index = 0;
+    while let Some(view) = source.view_at(tenant, db, view_index) {
+      let view_id = view.view_id;
+      let rel_type = derived_rel_type(view_id);
+      used.insert(rel_type);
+      out.rel_type.insert(view_id, rel_type);
+      let rule = derived_rule_oid(view_id);
+      used.insert(rule);
+      out.rule.insert(view_id, rule);
+      view_index += 1;
+    }
   }
   out
+}
+
+/// Composite type OID of a table or view row (`pg_class.reltype`).
+///
+/// The value is a bijective map of the relation OID into the high half of the
+/// OID space, so two relations never share a composite type and a stored user
+/// OID (allocated from `FIRST_USER_OID` upward) stays in the low half.
+pub fn derived_rel_type(relation_oid: u32) -> u32 {
+  relation_oid ^ 0x8000_0000
+}
+
+/// OID of the synthetic `_RETURN` rule attached to a view.
+///
+/// `pg_rewrite` stores no rules beside the synthesized view rules, and the XOR
+/// keeps the value in a namespace disjoint from composite type OIDs.
+pub fn derived_rule_oid(view_id: u32) -> u32 {
+  view_id ^ 0xC000_0000
 }
 
 /// Collects every stored catalog OID that a derived value must not reuse.

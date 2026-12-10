@@ -23,6 +23,15 @@ pub(crate) fn call<'a>(
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
   match id {
+    // Catalog vectors travel as their canonical space-separated text and are
+    // addressed from subscript zero. The binder keeps `int2vector` and
+    // `oidvector` distinct so an all-non-negative `int2vector` keeps its
+    // `int2` width instead of being reported as an `oid`.
+    FuncId::Int2VectorGet | FuncId::OidVectorGet => {
+      let raw = as_text(arg(arg_li, 0, id)?)?;
+      let idx = as_i64(arg(arg_li, 1, id)?)?;
+      vector_get(raw, idx, id == FuncId::Int2VectorGet)
+    }
     FuncId::ArrayGet => {
       let arr = as_array(arg(arg_li, 0, id)?)?;
       let idx = as_i64(arg(arg_li, 1, id)?)?;
@@ -357,6 +366,43 @@ fn elem_equal<'a>(
       value_equal(owned.as_datum(), needle, ctx)
     }
   }
+}
+
+/// Reads one element of a canonical `int2vector` or `oidvector` literal.
+///
+/// Both vector types use space-separated decimal elements with a zero lower
+/// bound. `int2` selects the signed 16-bit width of `int2vector`; otherwise the
+/// element is reported as the unsigned `oid` of `oidvector`. An empty vector
+/// and an out-of-range subscript both yield SQL `NULL`.
+fn vector_get<'a>(raw: &str, index: i64, int2: bool) -> Result<Datum<'a>> {
+  let malformed = || Error::TypeMismatch {
+    expected: "anyarray",
+    actual: "text",
+  };
+  if raw.is_empty() {
+    return Ok(Datum::Null);
+  }
+  let mut value_li: Vec<i64> = Vec::new();
+  for token in raw.split(' ') {
+    if token.is_empty() {
+      return Err(malformed());
+    }
+    value_li.push(token.parse::<i64>().map_err(|_| malformed())?);
+  }
+  let Ok(position) = usize::try_from(index) else {
+    return Ok(Datum::Null);
+  };
+  let Some(&value) = value_li.get(position) else {
+    return Ok(Datum::Null);
+  };
+  if int2 {
+    return i16::try_from(value)
+      .map(Datum::Int2)
+      .map_err(|_| malformed());
+  }
+  u32::try_from(value)
+    .map(Datum::Oid)
+    .map_err(|_| malformed())
 }
 
 fn bound_of(datum: Option<Datum<'_>>, default: i64) -> Result<i64> {

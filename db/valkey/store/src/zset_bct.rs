@@ -1,35 +1,36 @@
-//! Adaptive sharded lazy bucket count tree of large sorted sets.
+//! Dynamic anchor bucket count tree of large sorted sets.
 //!
 //! The tree is absent until the first rank query of a set that exceeds
 //! [`ZSET_BCT_MIN_CARD`], so timestamp and delayed-queue workloads that only
 //! call `ZADD`, `ZREM`, `ZRANGEBYSCORE` or `ZPOPMIN` never pay a tree write.
-//! Once materialized, a coarse level indexes the high 16 bits of the sortable
-//! score and a fine level indexes the next 16 bits. Every bucket count is
-//! spread over [`ZSET_BCT_SHARD_CNT`] member-hashed shards and folded lazily
-//! when a rank is read, which keeps a hot bucket from serializing on one row.
+//! Once materialized, a single level of anchors partitions the score order into
+//! buckets of [`ZSET_BCT_LEAF_MIN`]..=[`ZSET_BCT_LEAF_MAX`] elements. A bucket
+//! that grows past the maximum splits at its local median and two neighboring
+//! buckets merge when their combined size still fits, so a hot range never
+//! forces a whole-tree rebuild. Anchor records are `zerocopy` `#[repr(C)]`
+//! structures; every update touches only the buckets named by the mutation.
 
-use anydb_kv::{KvClient, MutOp, MutationEntry};
+use anydb_kv::{KvClient, MutationEntry};
 use ihash::HashMap;
+use zerocopy::{IntoBytes, byteorder::big_endian::U64};
 
 use crate::{
-  Error, Result, ValkeyMeta, ValkeyStore,
+  Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
   store::View,
   zset::{
-    ZItem, ZSET_BCT_LEVEL_ONE, ZSET_BCT_LEVEL_TWO, ZSET_BCT_MIN_CARD, ZSET_BCT_SHARD_USIZE,
-    ZSET_SWEEP_PAGE, zset_bct_decode, zset_bct_key, zset_bct_prefix, zset_bct_row_prefix,
-    zset_bucket_base, zset_bucket_one, zset_bucket_shard, zset_bucket_two, zset_count_decode,
-    zset_count_shift, zset_index_decode, zset_is_inline, zset_sortable_decode,
+    ZBctAnchor, ZItem, ZSET_BCT_LEAF_MAX, ZSET_BCT_LEAF_MIN, ZSET_BCT_LEVEL_LEAF,
+    ZSET_BCT_MIN_CARD, ZSET_SWEEP_PAGE, ZSetHeader, zset_bct_decode, zset_bct_key,
+    zset_bct_level_end, zset_bct_prefix, zset_bct_row_prefix, zset_count_shift, zset_index_decode,
+    zset_is_inline, zset_sortable_decode,
   },
 };
 
-/// Shard counters of one bucket.
-type BucketCount = [u64; ZSET_BCT_SHARD_USIZE];
-/// Bucket counters keyed by bucket index.
-type BucketCountMap = HashMap<u64, BucketCount>;
-/// Pending deltas keyed by level, bucket index and shard.
-type BucketDeltaMap = HashMap<(u8, u64, u8), i64>;
-/// One pending delta entry.
-type BucketDeltaEntry = ((u8, u64, u8), i64);
+/// Anchor rows examined by one page of a tree walk.
+const BCT_PAGE: u32 = 256;
+/// Largest number of splits and merges applied by one maintenance pass.
+const BCT_REBALANCE_BUDGET: usize = 64;
+/// Attempts of one post-commit maintenance pass.
+const BCT_MAINTAIN_RETRY: usize = 3;
 
 /// One score transition applied to the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,51 +39,81 @@ pub(crate) struct ZBctChange {
   pub old_sortable: Option<u64>,
   /// Sortable score after the mutation, if the member still exists.
   pub new_sortable: Option<u64>,
-  /// Member bytes selecting the tree shard.
-  pub member: Vec<u8>,
 }
 
 impl ZBctChange {
   /// Builds one score transition.
   #[inline]
   #[must_use]
-  pub(crate) fn new(old_sortable: Option<u64>, new_sortable: Option<u64>, member: &[u8]) -> Self {
+  pub(crate) fn new(old_sortable: Option<u64>, new_sortable: Option<u64>) -> Self {
     Self {
       old_sortable,
       new_sortable,
-      member: member.to_vec(),
     }
   }
 }
 
 impl<B: KvClient + 'static> ValkeyStore<B> {
-  /// Materializes the tree when the first rank query needs it.
+  /// Runs the post-commit tree maintenance as a bounded best effort.
   ///
-  /// The second result tells the caller whether this call wrote the tree. A
-  /// transaction scan cannot observe rows written by the same transaction, so
-  /// the materializing command must resolve its own rank from the index rows
-  /// instead of the freshly buffered bucket counts.
-  pub(crate) async fn zset_bct_prepare(
-    &self,
-    view: &View<'_, B>,
-    key: &[u8],
-    meta: &ValkeyMeta,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<(ValkeyMeta, bool)> {
-    if meta.bct_enabled() || zset_is_inline(meta) {
-      return Ok((meta.clone(), false));
+  /// The caller already committed its primary write, so a conflict in this
+  /// separate transaction must not surface as a command error and make the
+  /// client replay the primary write. Retrying absorbs a transient conflict;
+  /// if every attempt loses, the committed anchors stay consistent and the next
+  /// write runs the same bounded pass again.
+  pub(crate) async fn zset_bct_maintain(&self, key: &[u8]) {
+    for _ in 0..BCT_MAINTAIN_RETRY {
+      if self.zset_bct_rebalance(key).await.is_ok() {
+        return;
+      }
     }
-    if self.zset_card_view(view, meta).await? <= ZSET_BCT_MIN_CARD {
-      return Ok((meta.clone(), false));
-    }
-    let next = self
-      .zset_bct_materialize(view, key, meta, mutation_li)
-      .await?;
-    Ok((next, true))
   }
 
-  /// Scans every index row and writes the two bucket levels.
-  async fn zset_bct_materialize(
+  /// Builds the anchor level before a rank query needs it.
+  ///
+  /// The build runs in its own transaction, so the command that asked for the
+  /// first rank observes the committed anchors with a fresh snapshot. This is
+  /// the deferred `bct_build` step: ordinary writes never rebuild the tree and
+  /// the first rank query pays one bounded index sweep.
+  pub(crate) async fn zset_bct_ensure(&self, key: &[u8]) -> Result<()> {
+    let view = self.snapshot_view().await?;
+    let Some(meta) = self
+      .fetch_meta_view(&view, &[key.to_vec()])
+      .await?
+      .pop()
+      .flatten()
+    else {
+      return Ok(());
+    };
+    if meta.bct_enabled() || zset_is_inline(&meta) || meta.kind != ValkeyType::ZSet {
+      return Ok(());
+    }
+    if self.zset_card_view(&view, &meta).await? <= ZSET_BCT_MIN_CARD {
+      return Ok(());
+    }
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let mut mutation_li = Vec::new();
+    let Some(meta) = self.zset_load_view(&view, key, &mut mutation_li).await? else {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(());
+    };
+    if meta.bct_enabled() || self.zset_card_view(&view, &meta).await? <= ZSET_BCT_MIN_CARD {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(());
+    }
+    self
+      .zset_bct_build(&view, key, &meta, &mut mutation_li)
+      .await?;
+    self.finish_txn(txn, mutation_li).await?;
+    // An equal-score run can make the initial buckets larger than the target,
+    // so the same bounded split pass runs once right after the build.
+    self.zset_bct_maintain(key).await;
+    Ok(())
+  }
+
+  /// Scans every index row once and writes the dynamic anchor level.
+  async fn zset_bct_build(
     &self,
     view: &View<'_, B>,
     key: &[u8],
@@ -90,8 +121,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<ValkeyMeta> {
     let (start, end) = self.zset_index_range(meta.version);
-    let mut coarse: BucketCountMap = HashMap::default();
-    let mut fine: BucketCountMap = HashMap::default();
+    let mut anchor_li: Vec<ZBctAnchor> = Vec::new();
+    let mut leaf_start = 0_u64;
+    let mut leaf_last = 0_u64;
+    let mut leaf_cnt = 0_u64;
     let mut cursor = start.clone();
     loop {
       let pair_li = self.view_scan(view, &cursor, &end, ZSET_SWEEP_PAGE).await?;
@@ -100,16 +133,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       let page_len = pair_li.len();
       for (row_key, _) in pair_li {
-        let (sortable, member) = zset_index_decode(&start, &row_key)?;
-        let shard = usize::from(zset_bucket_shard(&member));
-        let one = coarse
-          .entry(zset_bucket_one(sortable))
-          .or_insert([0; ZSET_BCT_SHARD_USIZE]);
-        one[shard] = one[shard].saturating_add(1);
-        let two = fine
-          .entry(zset_bucket_two(sortable))
-          .or_insert([0; ZSET_BCT_SHARD_USIZE]);
-        two[shard] = two[shard].saturating_add(1);
+        let (sortable, _) = zset_index_decode(&start, &row_key)?;
+        // A bucket boundary is a score boundary: an equal-score run stays in
+        // one bucket, so two anchors never share the same start key.
+        if leaf_cnt >= ZSET_BCT_LEAF_MAX && sortable != leaf_last {
+          anchor_li.push(ZBctAnchor::new(leaf_start, leaf_cnt));
+          leaf_cnt = 0;
+        }
+        if leaf_cnt == 0 {
+          leaf_start = sortable;
+        }
+        leaf_last = sortable;
+        leaf_cnt = leaf_cnt.saturating_add(1);
         cursor = row_key;
         cursor.push(0);
       }
@@ -117,164 +152,267 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         break;
       }
     }
-    self.zset_bct_write(meta.version, ZSET_BCT_LEVEL_ONE, &coarse, mutation_li);
-    self.zset_bct_write(meta.version, ZSET_BCT_LEVEL_TWO, &fine, mutation_li);
+    if leaf_cnt != 0 {
+      anchor_li.push(ZBctAnchor::new(leaf_start, leaf_cnt));
+    }
+    self.zset_bct_write_anchor_li(meta.version, &anchor_li, mutation_li);
     let mut next = meta.clone();
     next.set_bct_enabled(true);
+    let header = ZSetHeader {
+      leaf_cnt: U64::new(u64::try_from(anchor_li.len()).map_err(|_| Error::TooLarge)?),
+    };
+    header.encode(&mut next);
     self.push_meta(key, &next, mutation_li)?;
     Ok(next)
   }
 
-  /// Writes every non-zero shard of one bucket level.
-  fn zset_bct_write(
-    &self,
-    version: u64,
-    level: u8,
-    count_by_bucket: &BucketCountMap,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) {
-    for (bucket, count_li) in count_by_bucket {
-      for (shard, count) in count_li.iter().enumerate() {
-        if *count == 0 {
-          continue;
-        }
-        let key = zset_bct_key(
-          self.tenant_id,
-          self.db_id,
-          version,
-          level,
-          *bucket,
-          shard as u8,
-        );
-        mutation_li.push(MutationEntry::put(&key, &count.to_be_bytes()));
-      }
-    }
-  }
-
-  /// Applies score transitions to the sharded bucket deltas.
+  /// Applies score transitions to the leaf anchor counts.
+  ///
+  /// Returns whether a bucket crossed its size bounds and needs the post-commit
+  /// maintenance pass. That pass runs after the metadata commit so it observes
+  /// the final rows, which keeps median splits exact without a second scan.
   pub(crate) async fn zset_bct_apply(
     &self,
     view: &View<'_, B>,
     meta: &ValkeyMeta,
     change_li: &[ZBctChange],
     mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<()> {
+  ) -> Result<bool> {
     if !meta.bct_enabled() || change_li.is_empty() {
-      return Ok(());
+      return Ok(false);
     }
-    let mut delta_by_row: BucketDeltaMap = HashMap::default();
+    let anchor_li = self.zset_bct_anchor_li(view, meta.version).await?;
+    if anchor_li.is_empty() {
+      return Ok(true);
+    }
+    let first_start = anchor_li
+      .first()
+      .map(|anchor| anchor.start.get())
+      .unwrap_or(0);
+    let mut delta_by_start: HashMap<u64, i64> = HashMap::default();
+    let mut min_start = first_start;
     for change in change_li {
-      let shard = zset_bucket_shard(&change.member);
       if let Some(old) = change.old_sortable {
-        zset_bct_shift(
-          &mut delta_by_row,
-          ZSET_BCT_LEVEL_ONE,
-          zset_bucket_one(old),
-          shard,
-          -1,
-        );
-        zset_bct_shift(
-          &mut delta_by_row,
-          ZSET_BCT_LEVEL_TWO,
-          zset_bucket_two(old),
-          shard,
-          -1,
-        );
+        let start = zset_bct_locate(&anchor_li, old);
+        *delta_by_start.entry(start).or_insert(0) -= 1;
       }
       if let Some(new) = change.new_sortable {
-        zset_bct_shift(
-          &mut delta_by_row,
-          ZSET_BCT_LEVEL_ONE,
-          zset_bucket_one(new),
-          shard,
-          1,
-        );
-        zset_bct_shift(
-          &mut delta_by_row,
-          ZSET_BCT_LEVEL_TWO,
-          zset_bucket_two(new),
-          shard,
-          1,
-        );
+        let start = zset_bct_locate(&anchor_li, new);
+        min_start = min_start.min(new);
+        *delta_by_start.entry(start).or_insert(0) += 1;
       }
     }
-    let entry_li: Vec<BucketDeltaEntry> = delta_by_row
-      .into_iter()
-      .filter(|(_, delta)| *delta != 0)
-      .collect();
-    if entry_li.is_empty() {
+    let mut rebalance = false;
+    let mut first_next = None;
+    for anchor in &anchor_li {
+      if let Some(delta) = delta_by_start.remove(&anchor.start.get()) {
+        let next = zset_count_shift(anchor.count.get(), delta);
+        if !(ZSET_BCT_LEAF_MIN..=ZSET_BCT_LEAF_MAX).contains(&next) {
+          rebalance = true;
+        }
+        if anchor.start.get() == first_start {
+          first_next = Some(next);
+        }
+        self.zset_bct_put_anchor(meta.version, anchor.start.get(), next, mutation_li);
+      }
+    }
+    // A new minimum score extends the first bucket downwards; its stale start
+    // would otherwise hide the element from a rank seek.
+    if min_start < first_start
+      && let Some(first) = anchor_li.first()
+    {
+      let count = first_next.unwrap_or_else(|| first.count.get());
+      self.zset_bct_delete_anchor(meta.version, first.start.get(), mutation_li);
+      self.zset_bct_put_anchor(meta.version, min_start, count, mutation_li);
+    }
+    Ok(rebalance)
+  }
+
+  /// Splits and merges out-of-range buckets after the metadata commit.
+  pub(crate) async fn zset_bct_rebalance(&self, key: &[u8]) -> Result<()> {
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let mut mutation_li = Vec::new();
+    let Some(meta) = self.zset_load_view(&view, key, &mut mutation_li).await? else {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(());
+    };
+    if !meta.bct_enabled() {
+      self.finish_txn(txn, mutation_li).await?;
       return Ok(());
     }
-    // A row materialized earlier in this transaction is invisible to the
-    // snapshot, so the newest pending batch entry takes precedence over a
-    // database read. Without this, a lazy materialization followed by a rank
-    // trim in the same transaction would delete the freshly written counts.
-    let mut latest_by_key: HashMap<&[u8], usize> = HashMap::default();
-    for (idx, entry) in mutation_li.iter().enumerate() {
-      latest_by_key.insert(entry.key.as_slice(), idx);
-    }
-    let mut cur_li: Vec<Option<u64>> = Vec::with_capacity(entry_li.len());
-    let mut fetch_key_li = Vec::new();
-    let mut fetch_pos_li = Vec::new();
-    for (pos, ((level, bucket, shard), _)) in entry_li.iter().enumerate() {
-      let key = zset_bct_key(
-        self.tenant_id,
-        self.db_id,
-        meta.version,
-        *level,
-        *bucket,
-        *shard,
-      );
-      let pending = latest_by_key
-        .get(key.as_slice())
-        .and_then(|idx| mutation_li.get(*idx));
-      let base = match pending {
-        Some(entry) => match entry.op {
-          MutOp::Put => Some(zset_count_decode(&entry.value)?),
-          MutOp::Delete => Some(0),
-          MutOp::Lock | MutOp::SharedLock => None,
-        },
-        None => None,
-      };
-      if base.is_none() {
-        fetch_key_li.push(key);
-        fetch_pos_li.push(pos);
+    let mut anchor_li = self.zset_bct_anchor_li(&view, meta.version).await?;
+    if anchor_li.is_empty() {
+      if self.zset_card_view(&view, &meta).await? > ZSET_BCT_MIN_CARD {
+        self
+          .zset_bct_build(&view, key, &meta, &mut mutation_li)
+          .await?;
       }
-      cur_li.push(base);
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(());
     }
-    if !fetch_key_li.is_empty() {
-      let value_li = self.view_get_li(view, fetch_key_li).await?;
-      for (pos, value) in fetch_pos_li.into_iter().zip(value_li) {
-        let cur = match value {
-          Some(raw) => zset_count_decode(&raw)?,
-          None => 0,
+    let mut budget = BCT_REBALANCE_BUDGET;
+    let mut changed = false;
+    let mut idx = 0_usize;
+    while idx < anchor_li.len() && budget > 0 {
+      let anchor = anchor_li[idx];
+      let next_start = anchor_li
+        .get(idx + 1)
+        .map(|next| next.start.get())
+        .unwrap_or(u64::MAX);
+      if anchor.count.get() > ZSET_BCT_LEAF_MAX {
+        budget -= 1;
+        let Some(split) = self
+          .zset_bct_split(&view, meta.version, anchor, next_start)
+          .await?
+        else {
+          // An equal-score run cannot split on a score boundary; advance so the
+          // pass does not burn its budget on the same bucket.
+          idx += 1;
+          continue;
         };
-        if let Some(slot) = cur_li.get_mut(pos) {
-          *slot = Some(cur);
+        self.zset_bct_put_anchor(meta.version, anchor.start.get(), split.0, &mut mutation_li);
+        self.zset_bct_put_anchor(meta.version, split.1, split.2, &mut mutation_li);
+        anchor_li[idx] = ZBctAnchor::new(anchor.start.get(), split.0);
+        anchor_li.insert(idx + 1, ZBctAnchor::new(split.1, split.2));
+        changed = true;
+        // The left half of a bucket larger than `2 * ZSET_BCT_LEAF_MAX` can
+        // still exceed the maximum; split it again before moving on.
+        if anchor_li[idx].count.get() <= ZSET_BCT_LEAF_MAX {
+          idx += 1;
+        }
+        continue;
+      }
+      if anchor.count.get() < ZSET_BCT_LEAF_MIN {
+        // Prefer merging a small bucket into its left neighbour, which removes
+        // the current anchor and keeps the smaller tail bucket from surviving.
+        if idx > 0 {
+          let prev = anchor_li[idx - 1];
+          let combined = prev.count.get().saturating_add(anchor.count.get());
+          if combined <= ZSET_BCT_LEAF_MAX {
+            budget -= 1;
+            self.zset_bct_delete_anchor(meta.version, anchor.start.get(), &mut mutation_li);
+            self.zset_bct_put_anchor(meta.version, prev.start.get(), combined, &mut mutation_li);
+            anchor_li[idx - 1] = ZBctAnchor::new(prev.start.get(), combined);
+            anchor_li.remove(idx);
+            changed = true;
+            continue;
+          }
+        }
+        if let Some(next) = anchor_li.get(idx + 1).copied() {
+          let combined = anchor.count.get().saturating_add(next.count.get());
+          if combined <= ZSET_BCT_LEAF_MAX {
+            budget -= 1;
+            self.zset_bct_delete_anchor(meta.version, next.start.get(), &mut mutation_li);
+            self.zset_bct_put_anchor(meta.version, anchor.start.get(), combined, &mut mutation_li);
+            anchor_li[idx] = ZBctAnchor::new(anchor.start.get(), combined);
+            anchor_li.remove(idx + 1);
+            changed = true;
+          }
         }
       }
+      idx += 1;
     }
-    for (((level, bucket, shard), delta), cur) in entry_li.into_iter().zip(cur_li) {
-      let cur = cur.ok_or(Error::CorruptZSet)?;
-      let next = zset_count_shift(cur, delta);
-      let key = zset_bct_key(
-        self.tenant_id,
-        self.db_id,
-        meta.version,
-        level,
-        bucket,
-        shard,
-      );
-      if next == 0 {
-        mutation_li.push(MutationEntry::delete(&key));
-      } else {
-        mutation_li.push(MutationEntry::put(&key, &next.to_be_bytes()));
-      }
+    if changed {
+      let mut next_meta = meta;
+      let header = ZSetHeader {
+        leaf_cnt: U64::new(u64::try_from(anchor_li.len()).map_err(|_| Error::TooLarge)?),
+      };
+      header.encode(&mut next_meta);
+      self.push_meta(key, &next_meta, &mut mutation_li)?;
     }
+    self.finish_txn(txn, mutation_li).await?;
     Ok(())
   }
 
-  /// Exact ascending rank of one index position under a materialized tree.
+  /// Splits one oversized bucket at its local median.
+  ///
+  /// Returns the left count, the new bucket start and the right count. A bucket
+  /// whose elements all share one score cannot be split on a score boundary and
+  /// is left untouched.
+  async fn zset_bct_split(
+    &self,
+    view: &View<'_, B>,
+    version: u64,
+    anchor: ZBctAnchor,
+    next_start: u64,
+  ) -> Result<Option<(u64, u64, u64)>> {
+    let mut sortable_li = self
+      .zset_bct_bucket_sortable_li(view, version, anchor.start.get(), next_start)
+      .await?;
+    let total = u64::try_from(sortable_li.len()).map_err(|_| Error::TooLarge)?;
+    if total < 2 {
+      return Ok(None);
+    }
+    let mid = usize::try_from(total / 2).map_err(|_| Error::TooLarge)?;
+    // Only a distinct-score boundary keeps the two anchor start keys apart;
+    // pick the boundary closest to the median so equal-score runs stay whole
+    // while both sides remain non-empty.
+    let mut best = None;
+    let mut best_dist = usize::MAX;
+    for idx in 1..sortable_li.len() {
+      if sortable_li[idx] == sortable_li[idx - 1] {
+        continue;
+      }
+      let dist = idx.abs_diff(mid);
+      if dist < best_dist {
+        best_dist = dist;
+        best = Some(idx);
+      }
+    }
+    let Some(left) = best else {
+      return Ok(None);
+    };
+    let boundary = sortable_li.get(left).copied().ok_or(Error::CorruptZSet)?;
+    let right = total.saturating_sub(u64::try_from(left).map_err(|_| Error::TooLarge)?);
+    if right == 0 {
+      return Ok(None);
+    }
+    sortable_li.clear();
+    Ok(Some((
+      u64::try_from(left).map_err(|_| Error::TooLarge)?,
+      boundary,
+      right,
+    )))
+  }
+
+  /// Collects the sortable scores of one bucket in ascending order.
+  async fn zset_bct_bucket_sortable_li(
+    &self,
+    view: &View<'_, B>,
+    version: u64,
+    start: u64,
+    next_start: u64,
+  ) -> Result<Vec<u64>> {
+    let prefix = self.zset_index_range(version).0;
+    let begin = self.zset_index_key_of(version, start, b"");
+    let end = if next_start == u64::MAX {
+      self.zset_index_range(version).1
+    } else {
+      self.zset_index_key_of(version, next_start, b"")
+    };
+    let mut out = Vec::new();
+    let mut cursor = begin;
+    while cursor < end {
+      let pair_li = self.view_scan(view, &cursor, &end, ZSET_SWEEP_PAGE).await?;
+      if pair_li.is_empty() {
+        break;
+      }
+      let page_len = pair_li.len();
+      for (row_key, _) in pair_li {
+        let (sortable, _) = zset_index_decode(&prefix, &row_key)?;
+        out.push(sortable);
+        cursor = row_key;
+        cursor.push(0);
+      }
+      if page_len < ZSET_SWEEP_PAGE as usize {
+        break;
+      }
+    }
+    Ok(out)
+  }
+
+  /// Exact ascending rank of one index position.
   pub(crate) async fn zset_bct_rank(
     &self,
     view: &View<'_, B>,
@@ -282,197 +420,58 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     sortable: u64,
     member: &[u8],
   ) -> Result<u64> {
-    let fine = zset_bucket_two(sortable);
-    let coarse = zset_bucket_one(sortable);
-    let l1_start = zset_bct_prefix(
-      self.tenant_id,
-      self.db_id,
-      meta.version,
-      ZSET_BCT_LEVEL_ONE,
-      0,
-    );
-    let l1_end = zset_bct_prefix(
-      self.tenant_id,
-      self.db_id,
-      meta.version,
-      ZSET_BCT_LEVEL_ONE,
-      coarse,
-    );
-    let l1 = self.zset_bct_fold(view, &l1_start, &l1_end).await?;
-    let l2_start = zset_bct_prefix(
-      self.tenant_id,
-      self.db_id,
-      meta.version,
-      ZSET_BCT_LEVEL_TWO,
-      coarse << 16,
-    );
-    let l2_end = zset_bct_prefix(
-      self.tenant_id,
-      self.db_id,
-      meta.version,
-      ZSET_BCT_LEVEL_TWO,
-      fine,
-    );
-    let l2 = self.zset_bct_fold(view, &l2_start, &l2_end).await?;
-    let inner_start = self.zset_index_key_of(meta.version, zset_bucket_base(sortable), b"");
-    let inner_end = self.zset_index_key_of(meta.version, sortable, member);
-    let inner = if inner_start < inner_end {
-      self
-        .zset_count_range(view, &inner_start, &inner_end)
-        .await?
-    } else {
-      0
-    };
-    Ok(l1.saturating_add(l2).saturating_add(inner))
+    let anchor_li = self.zset_bct_anchor_li(view, meta.version).await?;
+    let leaf_start = zset_bct_locate(&anchor_li, sortable);
+    let mut rank = 0_u64;
+    for anchor in &anchor_li {
+      if anchor.start.get() >= leaf_start {
+        break;
+      }
+      rank = rank.saturating_add(anchor.count.get());
+    }
+    let start = self.zset_index_key_of(meta.version, leaf_start, b"");
+    let end = self.zset_index_key_of(meta.version, sortable, member);
+    if start < end {
+      rank = rank.saturating_add(self.zset_count_range(view, &start, &end).await?);
+    }
+    Ok(rank)
   }
 
-  /// Element at one ascending rank under a materialized tree.
+  /// Element at one ascending rank.
   pub(crate) async fn zset_bct_seek(
     &self,
     view: &View<'_, B>,
     meta: &ValkeyMeta,
     rank: u64,
   ) -> Result<Option<ZItem>> {
-    let l1_start = zset_bct_prefix(
-      self.tenant_id,
-      self.db_id,
-      meta.version,
-      ZSET_BCT_LEVEL_ONE,
-      0,
-    );
-    let l1_end = zset_bct_prefix(
-      self.tenant_id,
-      self.db_id,
-      meta.version,
-      ZSET_BCT_LEVEL_TWO,
-      0,
-    );
-    let Some((coarse, rest)) = self
-      .zset_bct_locate(
-        view,
-        meta.version,
-        (&l1_start, &l1_end),
-        ZSET_BCT_LEVEL_ONE,
-        rank,
-      )
-      .await?
-    else {
-      return Ok(None);
-    };
-    let l2_start = zset_bct_prefix(
-      self.tenant_id,
-      self.db_id,
-      meta.version,
-      ZSET_BCT_LEVEL_TWO,
-      coarse << 16,
-    );
-    let l2_end = if coarse >= 0xFFFF {
-      zset_bct_prefix(
-        self.tenant_id,
-        self.db_id,
-        meta.version,
-        ZSET_BCT_LEVEL_TWO + 1,
-        0,
-      )
-    } else {
-      zset_bct_prefix(
-        self.tenant_id,
-        self.db_id,
-        meta.version,
-        ZSET_BCT_LEVEL_TWO,
-        (coarse + 1) << 16,
-      )
-    };
-    let Some((fine, skip)) = self
-      .zset_bct_locate(
-        view,
-        meta.version,
-        (&l2_start, &l2_end),
-        ZSET_BCT_LEVEL_TWO,
-        rest,
-      )
-      .await?
-    else {
-      return Ok(None);
-    };
-    let index_end = self.zset_index_range(meta.version).1;
-    let start = self.zset_index_key_of(meta.version, fine << 32, b"");
-    let end = match fine
-      .checked_add(1)
-      .and_then(|next| next.checked_mul(1_u64 << 32))
-    {
-      Some(next) => self.zset_index_key_of(meta.version, next, b""),
-      None => index_end,
-    };
-    self.zset_seek_index(view, &start, &end, skip).await
-  }
-
-  /// Sums the bucket counters of one tree range.
-  async fn zset_bct_fold(&self, view: &View<'_, B>, start: &[u8], end: &[u8]) -> Result<u64> {
-    if start >= end {
-      return Ok(0);
-    }
-    let mut cursor = start.to_vec();
-    let mut sum = 0_u64;
-    loop {
-      let pair_li = self.view_scan(view, &cursor, end, ZSET_SWEEP_PAGE).await?;
-      if pair_li.is_empty() {
-        break;
-      }
-      let page_len = pair_li.len();
-      for (row_key, value) in pair_li {
-        sum = sum.saturating_add(zset_count_decode(&value)?);
-        cursor = row_key;
-        cursor.push(0);
-      }
-      if page_len < ZSET_SWEEP_PAGE as usize {
-        break;
-      }
-    }
-    Ok(sum)
-  }
-
-  /// Finds the bucket containing one rank and its residual rank inside it.
-  async fn zset_bct_locate(
-    &self,
-    view: &View<'_, B>,
-    version: u64,
-    range: (&[u8], &[u8]),
-    level: u8,
-    rank: u64,
-  ) -> Result<Option<(u64, u64)>> {
-    let (start, end) = range;
-    let prefix = zset_bct_row_prefix(self.tenant_id, self.db_id, version);
-    let mut cursor = start.to_vec();
+    let anchor_li = self.zset_bct_anchor_li(view, meta.version).await?;
     let mut acc = 0_u64;
-    let mut cur_bucket = None;
-    let mut cur_cnt = 0_u64;
-    loop {
-      let pair_li = self.view_scan(view, &cursor, end, ZSET_SWEEP_PAGE).await?;
-      if pair_li.is_empty() {
+    let mut target = None;
+    for (idx, anchor) in anchor_li.iter().enumerate() {
+      let next = acc.saturating_add(anchor.count.get());
+      if next > rank {
+        target = Some((idx, rank.saturating_sub(acc)));
         break;
       }
-      let page_len = pair_li.len();
-      for (row_key, value) in pair_li {
-        let (row_level, bucket) = zset_bct_decode(&prefix, &row_key)?;
-        if row_level == level {
-          if cur_bucket != Some(bucket) {
-            if let Some(hit) = zset_bct_take(&mut acc, cur_bucket, cur_cnt, rank) {
-              return Ok(Some(hit));
-            }
-            cur_bucket = Some(bucket);
-            cur_cnt = 0;
-          }
-          cur_cnt = cur_cnt.saturating_add(zset_count_decode(&value)?);
-        }
-        cursor = row_key;
-        cursor.push(0);
-      }
-      if page_len < ZSET_SWEEP_PAGE as usize {
-        break;
-      }
+      acc = next;
     }
-    Ok(zset_bct_take(&mut acc, cur_bucket, cur_cnt, rank))
+    let Some((idx, skip)) = target else {
+      return Ok(None);
+    };
+    let anchor = anchor_li.get(idx).copied().ok_or(Error::CorruptZSet)?;
+    let next_start = anchor_li
+      .get(idx + 1)
+      .map(|next| next.start.get())
+      .unwrap_or(u64::MAX);
+    let start = self.zset_index_key_of(meta.version, anchor.start.get(), b"");
+    let end = if next_start == u64::MAX {
+      self.zset_index_range(meta.version).1
+    } else {
+      self.zset_index_key_of(meta.version, next_start, b"")
+    };
+    self
+      .zset_seek_index(view, meta.version, &start, &end, skip)
+      .await
   }
 
   /// Counts index rows strictly inside one half-open range.
@@ -506,13 +505,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   async fn zset_seek_index(
     &self,
     view: &View<'_, B>,
+    version: u64,
     start: &[u8],
     end: &[u8],
     skip: u64,
   ) -> Result<Option<ZItem>> {
-    let prefix = start
-      .get(..start.len().saturating_sub(8))
-      .ok_or(Error::CorruptZSet)?;
+    let prefix = self.zset_index_range(version).0;
     let mut cursor = start.to_vec();
     let mut rest = skip;
     loop {
@@ -523,7 +521,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let page_len = pair_li.len();
       for (row_key, _) in pair_li {
         if rest == 0 {
-          let (sortable, member) = zset_index_decode(prefix, &row_key)?;
+          let (sortable, member) = zset_index_decode(&prefix, &row_key)?;
           return Ok(Some(ZItem::new(zset_sortable_decode(sortable), member)));
         }
         rest -= 1;
@@ -536,25 +534,98 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     Ok(None)
   }
-}
 
-/// Accumulates one bucket count and returns a rank hit when it belongs to it.
-fn zset_bct_take(acc: &mut u64, bucket: Option<u64>, cnt: u64, rank: u64) -> Option<(u64, u64)> {
-  let bucket = bucket?;
-  if acc.saturating_add(cnt) > rank {
-    return Some((bucket, rank.saturating_sub(*acc)));
+  /// Reads every leaf anchor in ascending start order.
+  pub(crate) async fn zset_bct_anchor_li(
+    &self,
+    view: &View<'_, B>,
+    version: u64,
+  ) -> Result<Vec<ZBctAnchor>> {
+    let prefix = zset_bct_row_prefix(self.tenant_id, self.db_id, version);
+    let start = zset_bct_prefix(self.tenant_id, self.db_id, version, ZSET_BCT_LEVEL_LEAF, 0);
+    let end = zset_bct_level_end(self.tenant_id, self.db_id, version, ZSET_BCT_LEVEL_LEAF);
+    let mut cursor = start;
+    let mut out = Vec::new();
+    loop {
+      let pair_li = self.view_scan(view, &cursor, &end, BCT_PAGE).await?;
+      if pair_li.is_empty() {
+        break;
+      }
+      let page_len = pair_li.len();
+      for (row_key, raw) in pair_li {
+        let (_, anchor_start) = zset_bct_decode(&prefix, &row_key)?;
+        let mut anchor = ZBctAnchor::decode(&raw)?;
+        anchor.start = U64::new(anchor_start);
+        out.push(anchor);
+        cursor = row_key;
+        cursor.push(0);
+      }
+      if page_len < BCT_PAGE as usize {
+        break;
+      }
+    }
+    Ok(out)
   }
-  *acc = acc.saturating_add(cnt);
-  None
+
+  /// Rewrites one leaf anchor count.
+  fn zset_bct_put_anchor(
+    &self,
+    version: u64,
+    start: u64,
+    count: u64,
+    mutation_li: &mut Vec<MutationEntry>,
+  ) {
+    if count == 0 {
+      self.zset_bct_delete_anchor(version, start, mutation_li);
+      return;
+    }
+    let key = zset_bct_key(
+      self.tenant_id,
+      self.db_id,
+      version,
+      ZSET_BCT_LEVEL_LEAF,
+      start,
+    );
+    let value = ZBctAnchor::new(start, count);
+    mutation_li.push(MutationEntry::put(&key, value.as_bytes()));
+  }
+
+  /// Removes one leaf anchor.
+  fn zset_bct_delete_anchor(&self, version: u64, start: u64, mutation_li: &mut Vec<MutationEntry>) {
+    let key = zset_bct_key(
+      self.tenant_id,
+      self.db_id,
+      version,
+      ZSET_BCT_LEVEL_LEAF,
+      start,
+    );
+    mutation_li.push(MutationEntry::delete(&key));
+  }
+
+  /// Writes one set of leaf anchors.
+  fn zset_bct_write_anchor_li(
+    &self,
+    version: u64,
+    anchor_li: &[ZBctAnchor],
+    mutation_li: &mut Vec<MutationEntry>,
+  ) {
+    for anchor in anchor_li {
+      self.zset_bct_put_anchor(version, anchor.start.get(), anchor.count.get(), mutation_li);
+    }
+  }
 }
 
-/// Applies one signed delta to a keyed bucket shard.
-fn zset_bct_shift(
-  delta_by_row: &mut BucketDeltaMap,
-  level: u8,
-  bucket: u64,
-  shard: u8,
-  delta: i64,
-) {
-  *delta_by_row.entry((level, bucket, shard)).or_insert(0) += delta;
+/// Selects the bucket whose start is the greatest one not above `sortable`.
+fn zset_bct_locate(anchor_li: &[ZBctAnchor], sortable: u64) -> u64 {
+  let mut start = anchor_li
+    .first()
+    .map(|anchor| anchor.start.get())
+    .unwrap_or(0);
+  for anchor in anchor_li {
+    if anchor.start.get() > sortable {
+      break;
+    }
+    start = anchor.start.get();
+  }
+  start
 }

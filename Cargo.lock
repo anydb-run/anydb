@@ -1416,6 +1416,7 @@ dependencies = [
  "anydb_kv",
  "anydb_kv_mock",
  "anydb_store",
+ "anydb_tuple",
  "ihash",
  "thiserror",
  "zerocopy",

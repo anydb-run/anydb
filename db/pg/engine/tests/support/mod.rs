@@ -13,7 +13,6 @@ use anydb_catalog::MeshLockWake;
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{AnyDbBuilder, AnyDbInstance, EngineCtx};
-use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{AnyDbConfig, Error, Result, runtime::unique_node_id};
 use anydb_runtime_mock::{MockCdcFeed, mock_cdc_factory};
 
@@ -67,16 +66,7 @@ pub fn mock_engine(cfg: &AnyDbConfig) -> Result<MockEngine> {
 ///
 /// Returns a configuration, topology, catalog, plugin or watcher failure.
 pub async fn new_instance(cfg: AnyDbConfig) -> Result<MockInstance> {
-  let (engine, cluster) = engine_parts(&cfg)?;
-  AnyDbInstance::from_engine(
-    cfg,
-    engine,
-    &PluginSet::new(),
-    Tso::ZERO,
-    Some(mock_cdc_factory),
-    Some(Rc::new(cluster)),
-  )
-  .await
+  boot(AnyDbInstance::builder(cfg)).await
 }
 
 /// Boots a configured builder over a fresh simulator cluster.

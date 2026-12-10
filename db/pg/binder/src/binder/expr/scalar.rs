@@ -245,7 +245,12 @@ impl<C: CatalogView> Binder<'_, C> {
   }
 
   /// Resolves the modifier of `bit`/`varbit`, where `bit` defaults to one bit.
-  fn type_mod_of(&self, arena: &AstArena<'_>, typmod_li: NodeList, base: SqlType) -> Result<i32> {
+  pub(crate) fn type_mod_of(
+    &self,
+    arena: &AstArena<'_>,
+    typmod_li: NodeList,
+    base: SqlType,
+  ) -> Result<i32> {
     // A negative literal arrives as unary minus and an oversized one fails
     // `i32` parsing; both must be rejected instead of silently dropping the
     // modifier and falling back to the type's default width.
@@ -365,7 +370,7 @@ impl<C: CatalogView> Binder<'_, C> {
     }
   }
 
-  pub(super) fn arg_name_li(&self, arena: &AstArena<'_>, arg_li: NodeList) -> String {
+  pub(crate) fn arg_name_li(&self, arena: &AstArena<'_>, arg_li: NodeList) -> String {
     let mut name_li = Vec::new();
     for &item_id in arena.list_slice(arg_li) {
       let expr = match arena.node(item_id) {
@@ -399,4 +404,89 @@ impl<C: CatalogView> Binder<'_, C> {
     }
     name_li.join(", ")
   }
+}
+
+/// Reorders one call argument list that may mix positional and named notation.
+///
+/// Positional arguments must precede every named one, and a name must match a
+/// declared parameter exactly once. `None` marks an omitted positional slot the
+/// caller fills from the function's default metadata.
+pub(crate) fn order_named_arg(
+  arena: &AstArena<'_>,
+  arg_li: NodeList,
+  name_li: &[&str],
+  func_name: &str,
+) -> Result<Vec<Option<NodeId>>> {
+  let raw_li = arena.list_slice(arg_li);
+  if !raw_li
+    .iter()
+    .any(|item| matches!(arena.node(*item), Node::NamedArg(_)))
+  {
+    return Ok(raw_li.iter().map(|item| Some(*item)).collect());
+  }
+  if name_li.is_empty() {
+    // Without declared parameter names the call cannot be validated, so bind
+    // every named value positionally, which is the pre-existing behavior for
+    // extension functions that do not expose their parameter table.
+    return Ok(
+      raw_li
+        .iter()
+        .map(|item| match arena.node(*item) {
+          Node::NamedArg(arg) => Some(arg.value.node()),
+          _ => Some(*item),
+        })
+        .collect(),
+    );
+  }
+  let slot_len = name_li.len().max(raw_li.len());
+  let mut slot_li: Vec<Option<NodeId>> = vec![None; slot_len];
+  let mut next_pos = 0_usize;
+  let mut named_seen = false;
+  for &item_id in raw_li {
+    match arena.node(item_id) {
+      Node::NamedArg(arg) => {
+        named_seen = true;
+        let Some(index) = name_li
+          .iter()
+          .position(|name| name.eq_ignore_ascii_case(arg.name.as_str()))
+        else {
+          return Err(Error::NamedArgument {
+            message: format!(
+              "function {func_name} has no parameter named \"{}\"",
+              arg.name.as_str()
+            ),
+          });
+        };
+        if slot_li.get(index).is_some_and(Option::is_some) {
+          return Err(Error::NamedArgument {
+            message: format!(
+              "argument name \"{}\" used more than once",
+              arg.name.as_str()
+            ),
+          });
+        }
+        if let Some(slot) = slot_li.get_mut(index) {
+          *slot = Some(arg.value.node());
+        }
+      }
+      Node::Expr(_) => {
+        if named_seen {
+          return Err(Error::NamedArgument {
+            message: format!("positional argument cannot follow named argument in {func_name}"),
+          });
+        }
+        if next_pos >= slot_len {
+          return Err(Error::NamedArgument {
+            message: format!("too many arguments for function {func_name}"),
+          });
+        }
+        if let Some(slot) = slot_li.get_mut(next_pos) {
+          *slot = Some(item_id);
+        }
+        next_pos += 1;
+      }
+      _ => {}
+    }
+  }
+  Ok(slot_li)
 }

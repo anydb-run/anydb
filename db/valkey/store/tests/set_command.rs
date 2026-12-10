@@ -7,11 +7,12 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_kv::{KvError, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
   Error, GcDrain, KeyValue, SRandMember, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore,
-  decode_meta, meta_key, set_data_key, set_index_end, set_index_start,
+  decode_meta, encode_meta, meta_key, set_data_key, set_index_end, set_index_start,
 };
 
 thread_local! {
@@ -93,6 +94,42 @@ impl Fixture {
       .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
       .collect()
   }
+
+  /// Rewrites the metadata row into the sharded counter representation.
+  fn promote_sharded(&self, key: &[u8]) {
+    let mut meta = self.meta(key).unwrap();
+    meta.len_mode = 1;
+    meta.exact_len = -1;
+    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    let start_ts = self.cluster.tso_one();
+    let commit_ts = self.cluster.tso_one();
+    self.cluster.commit_write(
+      vec![(physical, Some(encode_meta(&meta).unwrap()))],
+      start_ts,
+      commit_ts,
+      0,
+    );
+  }
+}
+
+/// Holds the exclusive metadata lock of one key until rolled back.
+fn hold_meta_lock(f: &Fixture, key: &[u8]) -> TiKvTxn<MockTiKvClient> {
+  let codec = f.cluster.codec("anydb").unwrap();
+  let guard_key = meta_key(tenant(), db(), key);
+  let mut guard = block_on(begin_mock(
+    f.cluster.clone(),
+    codec,
+    TxnCfg {
+      mode: TxnMode::Pessimistic,
+      wait_on_active_lock: true,
+      ..TxnCfg::new()
+    },
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  guard.ensure_primary(&guard_key);
+  block_on(guard.lock(&[guard_key], false)).unwrap();
+  guard
 }
 
 fn drain_all(store: &ValkeyStore<MockTiKvClient>) -> GcDrain {
@@ -306,6 +343,31 @@ fn smove_moves_atomically_between_sets() {
   assert!(block_on(f.store.smove(b"src", b"dst", b"b")).unwrap());
   assert!(f.meta(b"src").is_none());
   assert_eq!(block_on(f.store.scard(b"dst")).unwrap(), 3);
+}
+
+#[test]
+fn smove_pins_both_sharded_metadata_rows() {
+  let f = fixture();
+  block_on(f.store.sadd(b"src", &member_li("m", 65))).unwrap();
+  block_on(f.store.sadd(b"dst", &[b"keep".to_vec()])).unwrap();
+  f.promote_sharded(b"src");
+  f.promote_sharded(b"dst");
+
+  let mut guard = hold_meta_lock(&f, b"src");
+  assert!(matches!(
+    block_on(f.store.smove(b"src", b"dst", b"m000")),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  block_on(guard.rollback()).unwrap();
+
+  let mut guard = hold_meta_lock(&f, b"dst");
+  assert!(matches!(
+    block_on(f.store.smove(b"src", b"dst", b"m000")),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  block_on(guard.rollback()).unwrap();
+
+  assert!(block_on(f.store.smove(b"src", b"dst", b"m000")).unwrap());
 }
 
 #[test]

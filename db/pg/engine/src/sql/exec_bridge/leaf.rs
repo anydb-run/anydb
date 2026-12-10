@@ -619,6 +619,13 @@ pub(super) fn make_leaf_fn<B: KvClient>(
           TableFunc::JsonbObjectKeys => {
             vec![jsonb_object_key_li(eval_arg_li.first().cloned())?]
           }
+          TableFunc::JsonEach => json_each_col_li(eval_arg_li.first().cloned())?,
+          TableFunc::JsonToRecord
+          | TableFunc::JsonToRecordset
+          | TableFunc::JsonbToRecord
+          | TableFunc::JsonbToRecordset => {
+            json_record_col_li(func.func, eval_arg_li.first().cloned(), &func.col_def_li)?
+          }
           TableFunc::ExtSrf => {
             return Err(ExecError::Unsupported(
               "extension set-returning function reached the builtin table-function path",

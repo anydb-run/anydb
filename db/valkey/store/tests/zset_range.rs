@@ -309,6 +309,61 @@ fn rand_member_never_repeats_for_positive_counts() {
 }
 
 #[test]
+fn zrandmember_distinct_count_fills_the_reply_when_the_cursor_wraps() {
+  let s = store();
+  let seed_li: Vec<ZItem> = (0..256)
+    .map(|idx| item(idx as f64, format!("m{idx:03}").as_bytes()))
+    .collect();
+  seed(&s, b"z", &seed_li);
+  for _ in 0..32 {
+    let ZRandMember::ItemList(item_li) = block_on(s.zrandmember(b"z", Some(255))).unwrap() else {
+      panic!("expected an item list");
+    };
+    assert_eq!(item_li.len(), 255, "wrapped sample returned a short reply");
+    let mut unique: Vec<Vec<u8>> = item_li.iter().map(|entry| entry.member.clone()).collect();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), 255);
+  }
+}
+
+#[test]
+fn infinite_score_bounds_match_inline_and_external_sets() {
+  let s = store();
+  let small = vec![
+    item(f64::NEG_INFINITY, b"neg"),
+    item(0.0, b"zero"),
+    item(f64::INFINITY, b"pos"),
+  ];
+  seed(&s, b"small", &small);
+  let mut large = small.clone();
+  large.extend((0..70).map(|idx| item(f64::from(idx), format!("f{idx:02}").as_bytes())));
+  seed(&s, b"large", &large);
+  for key in [b"small".as_slice(), b"large".as_slice()] {
+    let pos = block_on(s.zrange(
+      key,
+      &ZRangeBy::Score {
+        min: ZScoreBound::PosInf,
+        max: ZScoreBound::PosInf,
+      },
+      ZRangeCfg::default(),
+    ))
+    .unwrap();
+    assert_eq!(member_li(&pos), byte_li(&[b"pos"]));
+    let neg = block_on(s.zrange(
+      key,
+      &ZRangeBy::Score {
+        min: ZScoreBound::NegInf,
+        max: ZScoreBound::NegInf,
+      },
+      ZRangeCfg::default(),
+    ))
+    .unwrap();
+    assert_eq!(member_li(&neg), byte_li(&[b"neg"]));
+  }
+}
+
+#[test]
 fn scan_paginates_and_matches_patterns() {
   let s = store();
   let seed_li: Vec<ZItem> = (0..25)

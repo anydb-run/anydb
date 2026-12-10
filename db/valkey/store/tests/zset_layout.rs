@@ -1,7 +1,7 @@
 use anydb_base::{DatabaseId, TenantId};
 use anydb_valkey_store::{
-  SubTag, zset_bct_key, zset_data_end, zset_data_key, zset_data_start, zset_index_end,
-  zset_index_key, zset_index_start, zset_sortable_decode, zset_sortable_encode,
+  SubTag, ZSET_BCT_LEVEL_LEAF, zset_bct_key, zset_data_end, zset_data_key, zset_data_start,
+  zset_index_end, zset_index_key, zset_index_start, zset_sortable_decode, zset_sortable_encode,
 };
 
 fn tenant() -> TenantId {
@@ -94,23 +94,21 @@ fn family_ranges_are_disjoint_and_ordered() {
   let data_end = zset_data_end(tenant(), db(), version());
   let index_start = zset_index_start(tenant(), db(), version());
   let index_end = zset_index_end(tenant(), db(), version());
-  let tree = zset_bct_key(tenant(), db(), version(), 1, 0, 0);
+  let tree = zset_bct_key(tenant(), db(), version(), ZSET_BCT_LEVEL_LEAF, 0);
   assert!(data_start < data_end);
   assert!(data_end <= index_start);
   assert!(index_start < index_end);
   assert!(index_end < tree);
   assert_eq!(tree[26], SubTag::Bct.tag());
-  assert_eq!(&tree[27], &1_u8);
-  assert_eq!(tree.len(), 27 + 6);
+  assert_eq!(&tree[27], &ZSET_BCT_LEVEL_LEAF);
+  assert_eq!(tree.len(), 27 + 9);
 }
 
 #[test]
-fn tree_rows_are_ordered_by_level_bucket_and_shard() {
-  let first = zset_bct_key(tenant(), db(), version(), 1, 0, 0);
-  let second = zset_bct_key(tenant(), db(), version(), 1, 0, 1);
-  let coarse_next = zset_bct_key(tenant(), db(), version(), 1, 1, 0);
-  let fine = zset_bct_key(tenant(), db(), version(), 2, 0, 0);
+fn tree_rows_are_ordered_by_level_and_start() {
+  let first = zset_bct_key(tenant(), db(), version(), ZSET_BCT_LEVEL_LEAF, 0);
+  let second = zset_bct_key(tenant(), db(), version(), ZSET_BCT_LEVEL_LEAF, 1);
+  let next_level = zset_bct_key(tenant(), db(), version(), ZSET_BCT_LEVEL_LEAF + 1, 0);
   assert!(first < second);
-  assert!(second < coarse_next);
-  assert!(coarse_next < fine);
+  assert!(second < next_level);
 }

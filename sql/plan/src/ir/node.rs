@@ -272,6 +272,8 @@ pub struct TableFuncNode {
   pub ordinality: bool,
   /// Number of output columns including the ordinality column.
   pub col_len: u32,
+  /// Column definitions for a `json[b]_to_record[set]` call.
+  pub col_def_li: Vec<(LocalHipStr<'static>, SqlType)>,
 }
 
 /// Table function family.
@@ -293,6 +295,16 @@ pub enum TableFunc {
   JsonbArrayElementsText,
   /// `jsonb_object_keys(jsonb)`.
   JsonbObjectKeys,
+  /// `json_each(json)` preserving the original key order and literal text.
+  JsonEach,
+  /// `json_to_record(json)`.
+  JsonToRecord,
+  /// `json_to_recordset(json)`.
+  JsonToRecordset,
+  /// `jsonb_to_record(jsonb)`.
+  JsonbToRecord,
+  /// `jsonb_to_recordset(jsonb)`.
+  JsonbToRecordset,
   /// Registered extension set-returning function.
   ExtSrf,
 }

@@ -14,10 +14,11 @@
 //! rows and lets point lookups clean both rows together.
 
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
-use ihash::HashMap;
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
+  hash_meta::{HASH_META_LEN, HashMetaDelta, HashMetadata, hash_meta_encode},
   key::{
     INLINE_MAX_ITEMS, KeyValue, STRING_CHUNK_BYTES, counter_shard_of, hash_data_end,
     hash_data_start, hash_field_key, hash_index_key, hash_index_start,
@@ -30,8 +31,6 @@ use crate::{
 pub(crate) const HASH_ENC_INLINE: u8 = 0;
 /// Encoding tag of an externally stored hash.
 pub(crate) const HASH_ENC_EXTERNAL: u8 = 1;
-/// Metadata extension flag marking a hash with at least one field TTL.
-pub(crate) const HASH_FLAG_TTL: u8 = 0x01;
 
 /// Rows read by one page of a full hash sweep.
 const HASH_SWEEP_PAGE: u32 = 1_024;
@@ -56,6 +55,8 @@ pub(crate) struct HashLiveScan {
   pub changed: bool,
   /// Per-shard cardinality decrement caused by the removed fields.
   pub delta_by_slot: HashMap<u8, i64>,
+  /// Fixed metadata change caused by the removed deadlines.
+  pub meta_delta: HashMetaDelta,
 }
 
 /// Read context shared by the external Hash command helpers.
@@ -193,6 +194,13 @@ pub(crate) fn hash_row_encode(expire_at_ms: u64, value: &[u8]) -> Vec<u8> {
   out
 }
 
+/// Reads the deadline prefix of one external field row without copying the value.
+#[inline]
+pub(crate) fn hash_row_expire(raw: &[u8]) -> Option<u64> {
+  let head: [u8; 8] = raw.get(..8)?.try_into().ok()?;
+  Some(u64::from_be_bytes(head))
+}
+
 /// Decodes one external field row.
 pub(crate) fn hash_row_decode(raw: &[u8]) -> Result<(u64, Vec<u8>)> {
   if raw.len() < 8 {
@@ -215,26 +223,6 @@ pub(crate) fn hash_is_external(meta: &ValkeyMeta) -> bool {
   meta.encoding_tag() == HASH_ENC_EXTERNAL
 }
 
-/// Whether one external hash owns at least one field TTL.
-#[inline]
-pub(crate) fn hash_has_ttl(meta: &ValkeyMeta) -> bool {
-  hash_is_external(meta)
-    && meta
-      .ext_header
-      .first()
-      .is_some_and(|flag| *flag & HASH_FLAG_TTL != 0)
-}
-
-/// Marks one external hash as owning field TTLs.
-pub(crate) fn hash_mark_ttl(meta: &mut ValkeyMeta) {
-  if meta.ext_header.is_empty() {
-    meta.ext_header.push(0);
-  }
-  if let Some(flag) = meta.ext_header.first_mut() {
-    *flag |= HASH_FLAG_TTL;
-  }
-}
-
 /// First occurrence of every distinct field in one multi-field command.
 pub(crate) fn unique_field_li(field_li: &[Vec<u8>]) -> Vec<Vec<u8>> {
   let mut idx_by_field: HashMap<&[u8], usize> = HashMap::default();
@@ -249,12 +237,22 @@ pub(crate) fn unique_field_li(field_li: &[Vec<u8>]) -> Vec<Vec<u8>> {
   out
 }
 
-/// Position of one field inside the unique field list.
-pub(crate) fn field_index(unique_li: &[Vec<u8>], field: &[u8]) -> Result<usize> {
-  unique_li
-    .iter()
-    .position(|item| item.as_slice() == field)
-    .ok_or(Error::CorruptHash)
+/// Hash map from a unique field to its position in the same list.
+///
+/// Multi-field commands probe this map once per requested field, replacing the
+/// quadratic linear position search with a single O(M) build.
+pub(crate) fn field_position_map(unique_li: &[Vec<u8>]) -> HashMap<&[u8], usize> {
+  let mut out = HashMap::with_capacity(unique_li.len());
+  for (idx, field) in unique_li.iter().enumerate() {
+    out.insert(field.as_slice(), idx);
+  }
+  out
+}
+
+/// Position of one field inside the unique field map.
+#[inline]
+pub(crate) fn field_position(position_map: &HashMap<&[u8], usize>, field: &[u8]) -> Result<usize> {
+  position_map.get(field).copied().ok_or(Error::CorruptHash)
 }
 
 /// Splits one inline field sequence into live fields and a changed flag.
@@ -510,11 +508,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let total = field_li.len();
     let mut live = Vec::with_capacity(total);
     let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
+    let mut meta_delta = HashMetaDelta::default();
     for field in field_li {
       if hash_live(field.expire_at_ms, now) {
         live.push(field);
       } else {
         self.push_row_cleanup(meta.version, field.expire_at_ms, &field.field, mutation_li);
+        meta_delta.drop_row(
+          self.hash_index_row(meta.version, field.expire_at_ms, &field.field),
+          field.expire_at_ms,
+        );
         *delta_by_slot
           .entry(counter_shard_of(&field.field))
           .or_insert(0) -= 1;
@@ -525,102 +528,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       field_li: live,
       changed,
       delta_by_slot,
+      meta_delta,
     })
-  }
-
-  /// Reads every live inline field and rewrites the metadata when it pruned.
-  pub(crate) async fn hash_inline_read(
-    &self,
-    ctx: &HashViewCtx<'_, '_, B>,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<Vec<HashField>> {
-    let (field_li, changed) = hash_inline_live(hash_inline_decode(&ctx.meta.ext_header)?, ctx.now);
-    if changed || field_li.is_empty() {
-      self
-        .hash_store(
-          ctx.txn,
-          ctx.key,
-          MetaDst {
-            old: Some(ctx.meta),
-            expire_at_ms: ctx.meta.expire_at_ms,
-          },
-          field_li.clone(),
-          mutation_li,
-        )
-        .await?;
-    }
-    Ok(field_li)
-  }
-
-  /// Reads every live field of one hash without committing any cleanup.
-  pub(crate) async fn hash_all_live_read(
-    &self,
-    view: &View<'_, B>,
-    meta: &ValkeyMeta,
-    now: u64,
-  ) -> Result<Vec<HashField>> {
-    if hash_is_inline(meta) {
-      let (field_li, _) = hash_inline_live(hash_inline_decode(&meta.ext_header)?, now);
-      return Ok(field_li);
-    }
-    let field_li = self.hash_scan_all(view, meta.version).await?;
-    if !hash_has_ttl(meta) {
-      return Ok(field_li);
-    }
-    Ok(
-      field_li
-        .into_iter()
-        .filter(|field| hash_live(field.expire_at_ms, now))
-        .collect(),
-    )
-  }
-
-  /// Reads every live external field and updates the length counters.
-  pub(crate) async fn hash_external_live(
-    &self,
-    ctx: &HashViewCtx<'_, '_, B>,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<Vec<HashField>> {
-    if !hash_has_ttl(ctx.meta) {
-      return self.hash_scan_all(ctx.view, ctx.meta.version).await;
-    }
-    let scan = self
-      .hash_live_scan(ctx.view, ctx.meta, ctx.now, mutation_li)
-      .await?;
-    if scan.field_li.is_empty() {
-      // Every field either expired or never existed: the container itself is
-      // gone, so drop the metadata row and let GC reclaim the versioned rows.
-      self.push_drop(ctx.key, ctx.meta, mutation_li)?;
-      return Ok(scan.field_li);
-    }
-    if scan.changed {
-      if ctx.meta.len_mode != 0 {
-        self.share_meta(ctx.key, mutation_li);
-      }
-      self
-        .counter_apply(
-          ctx.view,
-          ctx.key,
-          ctx.meta,
-          &scan.delta_by_slot,
-          mutation_li,
-        )
-        .await?;
-    }
-    Ok(scan.field_li)
-  }
-
-  /// Reads every live field of an inline or external hash.
-  pub(crate) async fn hash_all_live(
-    &self,
-    ctx: &HashViewCtx<'_, '_, B>,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<Vec<HashField>> {
-    if hash_is_inline(ctx.meta) {
-      self.hash_inline_read(ctx, mutation_li).await
-    } else {
-      self.hash_external_live(ctx, mutation_li).await
-    }
   }
 
   /// Stores an inline or external hash body.
@@ -680,27 +589,24 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
     let version = self.next_version(txn, dst.old).await?;
-    let mut ttl = false;
     for field in field_li {
       let row_key = self.hash_field_key_of(version, &field.field);
       let raw = hash_row_encode(field.expire_at_ms, &field.value);
       mutation_li.push(MutationEntry::put(&row_key, &raw));
       if field.expire_at_ms != 0 {
         self.push_index_put(version, field.expire_at_ms, &field.field, mutation_li);
-        ttl = true;
       }
     }
-    let mut ext_header = Vec::with_capacity(1);
-    ext_header.push(if ttl { HASH_FLAG_TTL } else { 0 });
-    let meta = ValkeyMeta {
+    let mut meta = ValkeyMeta {
       kind: ValkeyType::Hash,
       version,
       expire_at_ms: dst.expire_at_ms,
       encoding: HASH_ENC_EXTERNAL,
       len_mode: 0,
       exact_len: i64::try_from(field_li.len()).map_err(|_| Error::TooLarge)?,
-      ext_header,
+      ext_header: Vec::with_capacity(HASH_META_LEN),
     };
+    hash_meta_encode(&mut meta, HashMetadata::of_field_li(field_li));
     self.push_meta(key, &meta, mutation_li)?;
     if let Some(old) = dst.old {
       self.push_gc(old, mutation_li)?;

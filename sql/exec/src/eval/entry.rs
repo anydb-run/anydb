@@ -9,7 +9,7 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
   let ir = plan.expr;
   let has_sys = sys_flag_li
     .and_then(|flag_li| flag_li.get(expr.index()).copied())
-    .unwrap_or_else(|| subtree_has_sys(&ir, expr));
+    .unwrap_or_else(|| subtree_has_sys(plan, expr));
   if !has_sys {
     let ctx = bind_effect(
       EvalCtx::new(col_li, lane)
@@ -63,7 +63,11 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
     }
     ExprNode::Cast {
       arg,
-      to: to @ (SqlType::Regclass | SqlType::Regnamespace),
+      to: to @ (SqlType::Regclass
+      | SqlType::Regnamespace
+      | SqlType::Regtype
+      | SqlType::Regproc
+      | SqlType::Regrole),
       ..
     } => {
       let val = eval_node_sys(plan, *arg, col_li, lane, env, sys_flag_li)?;
@@ -71,6 +75,47 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
         .host
         .ok_or(Error::Invalid("session context is missing for reg* cast"))?;
       eval_reg_oid_cast(val, *to, host)
+    }
+    ExprNode::Cast {
+      arg,
+      to: SqlType::Text | SqlType::Varchar | SqlType::Name,
+      ..
+    } if reg_scalar_source(plan.expr_ty(*arg).sql_type).is_some() => {
+      let source = reg_scalar_source(plan.expr_ty(*arg).sql_type)
+        .ok_or(Error::Invalid("missing reg* source type"))?;
+      let val = eval_node_sys(plan, *arg, col_li, lane, env, sys_flag_li)?;
+      let host = env
+        .host
+        .ok_or(Error::Invalid("session context is missing for reg* render"))?;
+      render_reg_scalar(val, source, host)
+    }
+    ExprNode::Cast {
+      arg,
+      to: to @ (SqlType::RegclassArray
+      | SqlType::RegnamespaceArray
+      | SqlType::RegtypeArray
+      | SqlType::RegprocArray
+      | SqlType::RegroleArray),
+      ..
+    } => {
+      let val = eval_node_sys(plan, *arg, col_li, lane, env, sys_flag_li)?;
+      let host = env
+        .host
+        .ok_or(Error::Invalid("session context is missing for reg* cast"))?;
+      eval_reg_array_cast(val, *to, host)
+    }
+    ExprNode::Cast {
+      arg,
+      to: to @ (SqlType::TextArray | SqlType::VarcharArray | SqlType::NameArray),
+      ..
+    } if reg_array_source(plan.expr_ty(*arg).sql_type).is_some() => {
+      let source = reg_array_source(plan.expr_ty(*arg).sql_type)
+        .ok_or(Error::Invalid("missing reg* source type"))?;
+      let val = eval_node_sys(plan, *arg, col_li, lane, env, sys_flag_li)?;
+      let host = env
+        .host
+        .ok_or(Error::Invalid("session context is missing for reg* render"))?;
+      render_reg_array(val, source, *to, host)
     }
     ExprNode::And(left, right) => {
       let left_val = datum_bool_opt(&eval_node_sys(plan, *left, col_li, lane, env, sys_flag_li)?)?;
@@ -266,7 +311,7 @@ pub fn eval_expr_offset_env<'a, P: SysViewHostSpi>(
     return Ok(fast);
   }
   if let Some(ExprNode::Cast { arg, to, type_mod }) = plan.expr.node(expr)
-    && !matches!(*to, SqlType::Regclass | SqlType::Regnamespace)
+    && !cast_requires_sys(plan, *arg, *to)
     && let Some(inner) = eval_leaf_fast(
       plan,
       *arg,
@@ -443,4 +488,200 @@ pub async fn eval_expr_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     eval_expr_with_env(&plan_ref, expr, row, slot, scratch, env)
   })
   .await
+}
+
+/// Scalar `reg*` catalog type carried by a cast source, if any.
+fn reg_scalar_source(sql_type: SqlType) -> Option<SqlType> {
+  matches!(
+    sql_type,
+    SqlType::Regclass
+      | SqlType::Regnamespace
+      | SqlType::Regtype
+      | SqlType::Regproc
+      | SqlType::Regrole
+  )
+  .then_some(sql_type)
+}
+
+/// Array `reg*[]` catalog type carried by a cast source, if any.
+fn reg_array_source(sql_type: SqlType) -> Option<SqlType> {
+  matches!(
+    sql_type,
+    SqlType::RegclassArray
+      | SqlType::RegnamespaceArray
+      | SqlType::RegtypeArray
+      | SqlType::RegprocArray
+      | SqlType::RegroleArray
+  )
+  .then_some(sql_type)
+}
+
+/// Renders one scalar `reg*` OID as its catalog name.
+fn render_reg_scalar<P: SysViewHostSpi>(
+  val: OwnedDatum,
+  source: SqlType,
+  host: &SysEvalHost<P>,
+) -> Result<OwnedDatum> {
+  match val {
+    OwnedDatum::Null => Ok(OwnedDatum::Null),
+    OwnedDatum::Oid(oid) => host
+      .render_reg_name(source, oid)
+      .map(|name| OwnedDatum::Text(name.into())),
+    _ => Err(Error::Invalid("reg* value is not an OID")),
+  }
+}
+
+/// Renders every element of a `reg*[]` array as text.
+fn render_reg_array<P: SysViewHostSpi>(
+  val: OwnedDatum,
+  source: SqlType,
+  to: SqlType,
+  host: &SysEvalHost<P>,
+) -> Result<OwnedDatum> {
+  let out_elem = to
+    .array_element()
+    .ok_or(Error::Invalid("reg* array target type"))?;
+  let in_elem = source
+    .array_element()
+    .ok_or(Error::Invalid("reg* array source type"))?;
+  match val {
+    OwnedDatum::Null => Ok(OwnedDatum::Null),
+    OwnedDatum::Array(arr) => {
+      let view = arr.as_ref();
+      let (dim_li, lbound_li) = array_shape(view.ndim(), |idx| {
+        (view.dim_len(idx).unwrap_or(0), view.lbound(idx).unwrap_or(1))
+      });
+      let mut builder =
+        SqlArrayBuilder::with_dim_li(out_elem, &dim_li, &lbound_li, view.has_null(), 0)?;
+      for idx in 0..view.len() {
+        match view.get_owned(idx).unwrap_or(OwnedDatum::Null) {
+          OwnedDatum::Null => builder.push_null()?,
+          OwnedDatum::Oid(oid) => {
+            let name = host.render_reg_name(in_elem, oid)?;
+            builder.push_datum(Datum::Text(name.as_str()))?;
+          }
+          OwnedDatum::Text(name) => builder.push_datum(Datum::Text(name.as_str()))?,
+          _ => return Err(Error::Invalid("reg* value is not an OID")),
+        }
+      }
+      Ok(OwnedDatum::Array(builder.finish()?))
+    }
+    OwnedDatum::Text(text) => {
+      let parsed = parse_array_text(text.as_str())?;
+      let has_null = parsed.item_li.iter().any(Option::is_none);
+      let mut builder =
+        SqlArrayBuilder::with_dim_li(out_elem, &parsed.dim_li, &parsed.lbound_li, has_null, 0)?;
+      for item in parsed.item_li {
+        match item {
+          None => builder.push_null()?,
+          Some(name) => builder.push_datum(Datum::Text(name.as_str()))?,
+        }
+      }
+      Ok(OwnedDatum::Array(builder.finish()?))
+    }
+    _ => Err(Error::Invalid("reg* value is not an array")),
+  }
+}
+
+/// Resolves one `reg*[]` array from text names or integer OIDs.
+fn eval_reg_array_cast<P: SysViewHostSpi>(
+  val: OwnedDatum,
+  target: SqlType,
+  host: &SysEvalHost<P>,
+) -> Result<OwnedDatum> {
+  let elem_ty = target
+    .array_element()
+    .ok_or(Error::Invalid("reg* array target type"))?;
+  match val {
+    OwnedDatum::Null => Ok(OwnedDatum::Null),
+    OwnedDatum::Array(arr) => {
+      let view = arr.as_ref();
+      let (dim_li, lbound_li) = array_shape(view.ndim(), |idx| {
+        (view.dim_len(idx).unwrap_or(0), view.lbound(idx).unwrap_or(1))
+      });
+      let mut builder =
+        SqlArrayBuilder::with_dim_li(elem_ty, &dim_li, &lbound_li, view.has_null(), 0)?;
+      for idx in 0..view.len() {
+        push_reg_elem(&mut builder, view.get_owned(idx), elem_ty, host)?;
+      }
+      Ok(OwnedDatum::Array(builder.finish()?))
+    }
+    OwnedDatum::Text(text) => {
+      let parsed = parse_array_text(text.as_str())?;
+      let has_null = parsed.item_li.iter().any(Option::is_none);
+      let mut builder =
+        SqlArrayBuilder::with_dim_li(elem_ty, &parsed.dim_li, &parsed.lbound_li, has_null, 0)?;
+      for item in parsed.item_li {
+        match item {
+          None => builder.push_null()?,
+          Some(name) => builder.push_datum(Datum::Oid(resolve_reg_text(
+            elem_ty,
+            name.as_str(),
+            host,
+          )?))?,
+        }
+      }
+      Ok(OwnedDatum::Array(builder.finish()?))
+    }
+    _ => Err(Error::Invalid("cannot cast operand to reg* array")),
+  }
+}
+
+/// Appends one resolved element to a `reg*[]` builder.
+fn push_reg_elem<P: SysViewHostSpi>(
+  builder: &mut SqlArrayBuilder,
+  value: Option<OwnedDatum>,
+  elem_ty: SqlType,
+  host: &SysEvalHost<P>,
+) -> Result<()> {
+  match value.unwrap_or(OwnedDatum::Null) {
+    OwnedDatum::Null => builder.push_null()?,
+    OwnedDatum::Oid(oid) => builder.push_datum(Datum::Oid(oid))?,
+    OwnedDatum::Uint1(value) => builder.push_datum(Datum::Oid(u32::from(value)))?,
+    OwnedDatum::Uint2(value) => builder.push_datum(Datum::Oid(u32::from(value)))?,
+    OwnedDatum::Uint4(value) => builder.push_datum(Datum::Oid(value))?,
+    OwnedDatum::Int1(value) => builder.push_datum(Datum::Oid(oid_of_i64(i64::from(value))?))?,
+    OwnedDatum::Int2(value) => builder.push_datum(Datum::Oid(oid_of_i64(i64::from(value))?))?,
+    OwnedDatum::Int4(value) => builder.push_datum(Datum::Oid(oid_of_i64(i64::from(value))?))?,
+    OwnedDatum::Int8(value) => builder.push_datum(Datum::Oid(oid_of_i64(value)?))?,
+    OwnedDatum::Text(name) => {
+      builder.push_datum(Datum::Oid(resolve_reg_text(elem_ty, name.as_str(), host)?))?
+    }
+    _ => return Err(Error::Invalid("reg* array element is not an OID")),
+  }
+  Ok(())
+}
+
+/// Resolves one catalog name to an OID for the `reg*[]` element type.
+fn resolve_reg_text<P: SysViewHostSpi>(
+  target: SqlType,
+  text: &str,
+  host: &SysEvalHost<P>,
+) -> Result<u32> {
+  match target {
+    SqlType::Regnamespace => host.resolve_namespace_id(text),
+    SqlType::Regclass => host.resolve_relation_id(text),
+    SqlType::Regtype | SqlType::Regproc | SqlType::Regrole => host.resolve_reg_id(target, text),
+    _ => Err(Error::Invalid("reg* array target type")),
+  }
+}
+
+/// Converts one signed integer to an OID.
+fn oid_of_i64(value: i64) -> Result<u32> {
+  u32::try_from(value).map_err(|_| Error::SysView {
+    sqlstate: "22003",
+    message: String::from("OID value is out of range"),
+  })
+}
+
+/// Builds parallel dimension and lower-bound vectors.
+fn array_shape(ndim: usize, mut dim_of: impl FnMut(usize) -> (i32, i32)) -> (Vec<i32>, Vec<i32>) {
+  let mut dim_li = Vec::with_capacity(ndim);
+  let mut lbound_li = Vec::with_capacity(ndim);
+  for idx in 0..ndim {
+    let (dim, lbound) = dim_of(idx);
+    dim_li.push(dim);
+    lbound_li.push(lbound);
+  }
+  (dim_li, lbound_li)
 }

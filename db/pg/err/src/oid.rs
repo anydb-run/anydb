@@ -185,6 +185,12 @@ impl OidMap {
       SqlType::RawArray => 1751712013,
       SqlType::BlobArray => 1751712014,
       SqlType::ClobArray => 1751712015,
+      SqlType::RecordArray => 2287,
+      SqlType::RegprocArray => 1008,
+      SqlType::RegclassArray => 2210,
+      SqlType::RegtypeArray => 2211,
+      SqlType::RegnamespaceArray => 4090,
+      SqlType::RegroleArray => 4097,
     })
   }
 
@@ -359,6 +365,12 @@ impl OidMap {
       1751712013 => Some(SqlType::RawArray),
       1751712014 => Some(SqlType::BlobArray),
       1751712015 => Some(SqlType::ClobArray),
+      2287 => Some(SqlType::RecordArray),
+      1008 => Some(SqlType::RegprocArray),
+      2210 => Some(SqlType::RegclassArray),
+      2211 => Some(SqlType::RegtypeArray),
+      4090 => Some(SqlType::RegnamespaceArray),
+      4097 => Some(SqlType::RegroleArray),
       _ => None,
     }
   }

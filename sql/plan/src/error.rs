@@ -156,6 +156,13 @@ pub enum Error {
   #[error("invalid parameter: {0}")]
   InvalidParameter(&'static str),
 
+  /// A named function argument is unknown, repeated or out of order.
+  #[error("{message}")]
+  NamedArgument {
+    /// PostgreSQL-style diagnostic message.
+    message: String,
+  },
+
   /// `ON CONFLICT DO UPDATE/SELECT` names no arbiter.
   #[error("ON CONFLICT DO {action} requires inference specification or constraint name")]
   OnConflictMissingArbiter {
@@ -250,6 +257,7 @@ impl Error {
       Self::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
       Self::InsufficientPrivilege { .. } => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::InvalidParameter(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
+      Self::NamedArgument { .. } => SQLSTATE_UNDEFINED_FUNCTION,
       Self::OnConflictMissingArbiter { .. } => SQLSTATE_SYNTAX_ERROR,
       Self::OnConflictNoMatchingConstraint
       | Self::OnConflictOrderNotAllowed

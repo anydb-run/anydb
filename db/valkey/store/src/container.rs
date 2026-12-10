@@ -12,6 +12,7 @@ use ihash::HashSet;
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType, decode_meta, encode_meta,
   glob::glob_match,
+  hash_meta::hash_all_expired,
   key::{KEY_HASH_LEN, meta_db_end, meta_db_prefix, version_end, version_start},
   rand::mix64,
   store::{View, is_expired},
@@ -322,7 +323,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           key: user_key.to_vec(),
         };
         let meta = decode_meta(&raw)?;
-        if is_expired(&meta, now) {
+        // A hash without a container-level TTL can still have every field
+        // expired; such a container is absent from the key space just like an
+        // expired container.
+        if is_expired(&meta, now) || hash_all_expired(&meta, now) {
           expired_li.push((user_key.to_vec(), meta));
           continue;
         }

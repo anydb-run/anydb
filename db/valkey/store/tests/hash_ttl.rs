@@ -5,12 +5,13 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_kv::{KvError, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
   COUNTER_SHARD_CNT, CounterDelta, Error, FieldExpireCond, GcDrain, HRandField, HRandFieldCfg,
   KeyValue, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore, counter_slot_key, decode_meta,
-  hash_field_key, meta_key,
+  encode_meta, hash_field_key, meta_key,
 };
 
 thread_local! {
@@ -80,6 +81,22 @@ impl Fixture {
     self.cluster.get_value(&physical, self.cluster.tso_one())
   }
 
+  /// Rewrites the metadata row into the sharded counter representation.
+  fn promote_sharded(&self, key: &[u8]) {
+    let mut meta = self.meta(key).unwrap();
+    meta.len_mode = 1;
+    meta.exact_len = -1;
+    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    let start_ts = self.cluster.tso_one();
+    let commit_ts = self.cluster.tso_one();
+    self.cluster.commit_write(
+      vec![(physical, Some(encode_meta(&meta).unwrap()))],
+      start_ts,
+      commit_ts,
+      0,
+    );
+  }
+
   fn counter_sum(&self, version: u64) -> i64 {
     (0..COUNTER_SHARD_CNT)
       .map(|slot| {
@@ -94,6 +111,26 @@ impl Fixture {
       })
       .sum()
   }
+}
+
+/// Holds the exclusive metadata lock of one key until rolled back.
+fn hold_meta_lock(f: &Fixture, key: &[u8]) -> TiKvTxn<MockTiKvClient> {
+  let codec = f.cluster.codec("anydb").unwrap();
+  let guard_key = meta_key(tenant(), db(), key);
+  let mut guard = block_on(begin_mock(
+    f.cluster.clone(),
+    codec,
+    TxnCfg {
+      mode: TxnMode::Pessimistic,
+      wait_on_active_lock: true,
+      ..TxnCfg::new()
+    },
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  guard.ensure_primary(&guard_key);
+  block_on(guard.lock(&[guard_key], false)).unwrap();
+  guard
 }
 
 fn pair(field: &[u8], value: &[u8]) -> KeyValue {
@@ -466,10 +503,18 @@ fn hrandfield_prunes_expired_external_fields_and_updates_the_counter() {
     vec![1, 1]
   );
   set_now(base + 1_001);
-  assert!(matches!(
-    block_on(f.store.hrandfield(b"h", &HRandFieldCfg::default())).unwrap(),
-    HRandField::Field(Some(_))
-  ));
+  // Sampling reads O(count) random slots instead of sweeping the whole hash,
+  // so it returns one live field without promising to prune every expired row.
+  let HRandField::Field(Some(field)) =
+    block_on(f.store.hrandfield(b"h", &HRandFieldCfg::default())).unwrap()
+  else {
+    panic!("expected one live field");
+  };
+  assert_ne!(field, b"f00".to_vec());
+  assert_ne!(field, b"f01".to_vec());
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 63);
+  // A full read lazily removes both expired rows and settles the metadata.
+  assert_eq!(block_on(f.store.hgetall(b"h")).unwrap().len(), 63);
   assert!(f.row(version, b"f00").is_none());
   assert_eq!(f.meta(b"h").unwrap().exact_len, 63);
   assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 63);
@@ -548,6 +593,52 @@ fn field_ttl_commands_reject_other_types() {
     block_on(f.store.hpersist(b"str", &field)),
     Err(Error::WrongType)
   ));
+}
+
+#[test]
+fn full_reads_prune_an_expired_tail_field() {
+  let f = fixture();
+  let base = now_ms();
+  block_on(f.store.hset(b"h", &field_pair_li("f", 65))).unwrap();
+  let version = f.meta(b"h").unwrap().version;
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire(b"h", &[b"f64".to_vec()], 1_000, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![1]
+  );
+  set_now(base + 1_001);
+  // The tail field of the scan order is expired; every full read filters it and
+  // the sweep removes its row and settles the metadata record.
+  let pair_li = block_on(f.store.hgetall(b"h")).unwrap();
+  assert_eq!(pair_li.len(), 64);
+  assert!(!pair_li.iter().any(|(field, _)| field == b"f64"));
+  assert!(f.row(version, b"f64").is_none());
+  assert_eq!(f.meta(b"h").unwrap().exact_len, 64);
+  assert_eq!(block_on(f.store.hkeys(b"h")).unwrap().len(), 64);
+  assert_eq!(block_on(f.store.hvals(b"h")).unwrap().len(), 64);
+}
+
+#[test]
+fn sharded_ttl_and_sample_queries_pin_the_metadata_row() {
+  let f = fixture();
+  block_on(f.store.hset(b"h", &field_pair_li("f", 65))).unwrap();
+  f.promote_sharded(b"h");
+  let field = [b"f00".to_vec()];
+  let mut guard = hold_meta_lock(&f, b"h");
+  assert!(matches!(
+    block_on(f.store.httl(b"h", &field)),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  assert!(matches!(
+    block_on(f.store.hrandfield(b"h", &HRandFieldCfg::default())),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  block_on(guard.rollback()).unwrap();
+  assert_eq!(block_on(f.store.httl(b"h", &field)).unwrap(), vec![-1]);
+  assert!(block_on(f.store.hrandfield(b"h", &HRandFieldCfg::default())).is_ok());
 }
 
 #[test]

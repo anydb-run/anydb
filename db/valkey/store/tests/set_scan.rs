@@ -242,6 +242,24 @@ fn srandmember_external_count_shapes() {
 }
 
 #[test]
+fn srandmember_distinct_count_fills_the_reply_when_the_cursor_wraps() {
+  let store = store();
+  let seed_li = member_li("m", 256);
+  block_on(store.sadd(b"s", &seed_li)).unwrap();
+  // A random cursor past the first two rows makes the first scan short, so the
+  // continuation must wrap to the rows before it and still fill the reply.
+  for _ in 0..32 {
+    let sample = list(block_on(store.srandmember(b"s", Some(255))).unwrap());
+    assert_eq!(sample.len(), 255, "wrapped sample returned a short reply");
+    let mut unique = sample.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), 255);
+    assert!(sample.iter().all(|member| seed_li.contains(member)));
+  }
+}
+
+#[test]
 fn srandmember_positive_count_above_the_negative_cap_returns_every_member() {
   let store = store();
   let seed_li = member_li("m", 5);

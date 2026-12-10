@@ -26,26 +26,28 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `ZADD`: inserts or updates elements according to `cfg`.
   pub async fn zadd(&self, key: &[u8], item_li: &[ZItem], cfg: ZAddCfg) -> Result<ZAddOutcome> {
     zset_add_cfg_check(cfg, item_li.len())?;
-    let item_li = zset_item_last(item_li)?;
+    let item_li = zset_item_ordered(item_li)?;
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
     let meta = self.zset_load_view(&view, key, &mut mutation_li).await?;
-    let outcome = if item_li.is_empty() {
-      ZAddOutcome::default()
+    let (outcome, rebalance) = if item_li.is_empty() {
+      (ZAddOutcome::default(), false)
     } else {
       match meta.as_ref() {
-        None if cfg.xx => ZAddOutcome::default(),
-        None => {
+        None if cfg.xx => (ZAddOutcome::default(), false),
+        None => (
           self
             .zset_add_new(&txn, key, &item_li, cfg, &mut mutation_li)
-            .await?
-        }
-        Some(meta) if zset_is_inline(meta) => {
+            .await?,
+          false,
+        ),
+        Some(meta) if zset_is_inline(meta) => (
           self
             .zset_add_inline(&txn, key, meta, (&item_li, cfg), &mut mutation_li)
-            .await?
-        }
+            .await?,
+          false,
+        ),
         Some(meta) => {
           self
             .zset_add_external(&view, key, meta, (&item_li, cfg), &mut mutation_li)
@@ -54,6 +56,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
     };
     self.finish_txn(txn, mutation_li).await?;
+    if rebalance {
+      self.zset_bct_maintain(key).await;
+    }
     Ok(outcome)
   }
 
@@ -144,16 +149,22 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     };
-    let removed = if zset_is_inline(&meta) {
-      self
-        .zset_remove_inline(&txn, key, &meta, &member_li, &mut mutation_li)
-        .await?
+    let (removed, rebalance) = if zset_is_inline(&meta) {
+      (
+        self
+          .zset_remove_inline(&txn, key, &meta, &member_li, &mut mutation_li)
+          .await?,
+        false,
+      )
     } else {
       self
         .zset_remove_external(&view, key, &meta, &member_li, &mut mutation_li)
         .await?
     };
     self.finish_txn(txn, mutation_li).await?;
+    if rebalance {
+      self.zset_bct_maintain(key).await;
+    }
     Ok(removed)
   }
 
@@ -166,22 +177,46 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     cfg: ZAddCfg,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<ZAddOutcome> {
-    self
-      .zset_store(
-        txn,
-        key,
-        MetaDst {
-          old: None,
-          expire_at_ms: 0,
-        },
-        item_li.to_vec(),
-        mutation_li,
-      )
-      .await?;
+    // A repeated member is still evaluated pair by pair, so `NX` rejects the
+    // second occurrence of a member first added by the same command.
+    let mut live: Vec<ZItem> = Vec::with_capacity(item_li.len());
+    let mut incr_score = None;
+    for item in item_li {
+      let old = live
+        .iter()
+        .find(|cur| cur.member == item.member)
+        .map(|cur| cur.score);
+      let next = zset_next_score(cfg, old, item.score)?;
+      if !zset_add_allowed(cfg, old, next) {
+        continue;
+      }
+      match live.iter_mut().find(|cur| cur.member == item.member) {
+        Some(cur) => cur.score = next,
+        None => live.push(ZItem::new(next, item.member.clone())),
+      }
+      if cfg.incr {
+        incr_score = Some(next);
+      }
+    }
+    let added = u64::try_from(live.len()).map_err(|_| Error::TooLarge)?;
+    if !live.is_empty() {
+      self
+        .zset_store(
+          txn,
+          key,
+          MetaDst {
+            old: None,
+            expire_at_ms: 0,
+          },
+          live,
+          mutation_li,
+        )
+        .await?;
+    }
     Ok(ZAddOutcome {
-      added: u64::try_from(item_li.len()).map_err(|_| Error::TooLarge)?,
+      added,
       changed: 0,
-      score: cfg.incr.then(|| item_li[0].score),
+      score: incr_score,
     })
   }
 
@@ -196,8 +231,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   ) -> Result<ZAddOutcome> {
     let (item_li, cfg) = batch;
     let mut live = zset_inline_decode(&meta.ext_header)?;
-    let mut added = 0_u64;
-    let mut changed = 0_u64;
+    let original: HashMap<Vec<u8>, f64> = live
+      .iter()
+      .map(|item| (item.member.clone(), item.score))
+      .collect();
     let mut incr_score = None;
     for item in item_li {
       let found = live.iter().position(|cur| cur.member == item.member);
@@ -207,19 +244,20 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         continue;
       }
       match found {
-        Some(idx) => {
-          if live[idx].score != next {
-            live[idx].score = next;
-            changed += 1;
-          }
-        }
-        None => {
-          live.push(ZItem::new(next, item.member.clone()));
-          added += 1;
-        }
+        Some(idx) => live[idx].score = next,
+        None => live.push(ZItem::new(next, item.member.clone())),
       }
       if cfg.incr {
         incr_score = Some(next);
+      }
+    }
+    let mut added = 0_u64;
+    let mut changed = 0_u64;
+    for item in &live {
+      match original.get(&item.member) {
+        Some(old) if *old == item.score => {}
+        Some(_) => changed += 1,
+        None => added += 1,
       }
     }
     if added > 0 || changed > 0 {
@@ -251,53 +289,68 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     meta: &ValkeyMeta,
     batch: (&[ZItem], ZAddCfg),
     mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<ZAddOutcome> {
+  ) -> Result<(ZAddOutcome, bool)> {
     let (item_li, cfg) = batch;
     let member_li: Vec<Vec<u8>> = item_li.iter().map(|item| item.member.clone()).collect();
-    let score_li = self.zset_score_li(view, meta.version, &member_li).await?;
-    let mut added = 0_u64;
-    let mut changed = 0_u64;
+    let unique_li = zset_member_unique(&member_li);
+    let position_map: HashMap<&[u8], usize> = unique_li
+      .iter()
+      .enumerate()
+      .map(|(idx, member)| (member.as_slice(), idx))
+      .collect();
+    let old_li = self.zset_score_li(view, meta.version, &unique_li).await?;
+    let mut cur_li = old_li.clone();
     let mut incr_score = None;
-    let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
-    let mut change_li = Vec::new();
-    for (item, old) in item_li.iter().zip(score_li) {
+    // Every pair is evaluated against the score left by the preceding pair of
+    // the same command, matching Valkey's sequential `NX`/`XX`/`GT`/`LT`
+    // semantics for a member repeated in one `ZADD`.
+    for item in item_li {
+      let idx = *position_map
+        .get(item.member.as_slice())
+        .ok_or(Error::CorruptZSet)?;
+      let old = cur_li.get(idx).copied().flatten();
       let next = zset_next_score(cfg, old, item.score)?;
       if !zset_add_allowed(cfg, old, next) {
         continue;
       }
-      let next_sortable = zset_sortable_encode(next);
-      match old {
-        Some(old_score) => {
-          if old_score != next {
-            let old_sortable = zset_sortable_encode(old_score);
-            let old_index = self.zset_index_key_of(meta.version, old_sortable, &item.member);
-            mutation_li.push(MutationEntry::delete(&old_index));
-            let data_key = self.zset_data_key_of(meta.version, &item.member);
-            mutation_li.push(MutationEntry::put(&data_key, &next.to_le_bytes()));
-            let new_index = self.zset_index_key_of(meta.version, next_sortable, &item.member);
-            mutation_li.push(MutationEntry::put(&new_index, &[]));
-            change_li.push(ZBctChange::new(
-              Some(old_sortable),
-              Some(next_sortable),
-              &item.member,
-            ));
-            changed += 1;
-          }
-        }
-        None => {
-          let data_key = self.zset_data_key_of(meta.version, &item.member);
-          mutation_li.push(MutationEntry::put(&data_key, &next.to_le_bytes()));
-          let index_key = self.zset_index_key_of(meta.version, next_sortable, &item.member);
-          mutation_li.push(MutationEntry::put(&index_key, &[]));
-          change_li.push(ZBctChange::new(None, Some(next_sortable), &item.member));
-          *delta_by_slot
-            .entry(counter_shard_of(&item.member))
-            .or_insert(0) += 1;
-          added += 1;
-        }
+      if let Some(slot) = cur_li.get_mut(idx) {
+        *slot = Some(next);
       }
       if cfg.incr {
         incr_score = Some(next);
+      }
+    }
+    let mut added = 0_u64;
+    let mut changed = 0_u64;
+    let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
+    let mut change_li = Vec::new();
+    for (idx, member) in unique_li.iter().enumerate() {
+      let old = old_li.get(idx).copied().flatten();
+      let next = cur_li.get(idx).copied().flatten();
+      if old == next {
+        continue;
+      }
+      let Some(next) = next else {
+        continue;
+      };
+      let next_sortable = zset_sortable_encode(next);
+      let data_key = self.zset_data_key_of(meta.version, member);
+      mutation_li.push(MutationEntry::put(&data_key, &next.to_le_bytes()));
+      let index_key = self.zset_index_key_of(meta.version, next_sortable, member);
+      mutation_li.push(MutationEntry::put(&index_key, &[]));
+      match old {
+        Some(old_score) => {
+          let old_sortable = zset_sortable_encode(old_score);
+          let old_index = self.zset_index_key_of(meta.version, old_sortable, member);
+          mutation_li.push(MutationEntry::delete(&old_index));
+          change_li.push(ZBctChange::new(Some(old_sortable), Some(next_sortable)));
+          changed += 1;
+        }
+        None => {
+          change_li.push(ZBctChange::new(None, Some(next_sortable)));
+          *delta_by_slot.entry(counter_shard_of(member)).or_insert(0) += 1;
+          added += 1;
+        }
       }
     }
     if (added > 0 || changed > 0) && meta.len_mode != 0 {
@@ -310,16 +363,21 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     } else {
       0
     };
-    if !change_li.is_empty() && (delta_by_slot.is_empty() || remain > 0) {
+    let rebalance = if !change_li.is_empty() && (delta_by_slot.is_empty() || remain > 0) {
       self
         .zset_bct_apply(view, meta, &change_li, mutation_li)
-        .await?;
-    }
-    Ok(ZAddOutcome {
-      added,
-      changed,
-      score: incr_score,
-    })
+        .await?
+    } else {
+      false
+    };
+    Ok((
+      ZAddOutcome {
+        added,
+        changed,
+        score: incr_score,
+      },
+      rebalance,
+    ))
   }
 
   /// Removes members from one inline container.
@@ -364,24 +422,44 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     meta: &ValkeyMeta,
     member_li: &[Vec<u8>],
     mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<u64> {
+  ) -> Result<(u64, bool)> {
     let score_li = self.zset_score_li(view, meta.version, member_li).await?;
+    let mut scored_li = Vec::with_capacity(member_li.len());
+    for (member, score) in member_li.iter().zip(score_li) {
+      if let Some(score) = score {
+        scored_li.push((zset_sortable_encode(score), member.clone()));
+      }
+    }
+    self
+      .zset_remove_scored(view, key, meta, &scored_li, mutation_li)
+      .await
+  }
+
+  /// Removes members whose sortable score is already known.
+  ///
+  /// Trimming scans the score index itself, so reusing the scanned score avoids
+  /// a second `BatchGet` of the primary rows.
+  pub(crate) async fn zset_remove_scored(
+    &self,
+    view: &View<'_, B>,
+    key: &[u8],
+    meta: &ValkeyMeta,
+    scored_li: &[(u64, Vec<u8>)],
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<(u64, bool)> {
     let mut removed = 0_u64;
     let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
     let mut change_li = Vec::new();
-    for (member, score) in member_li.iter().zip(score_li) {
-      let Some(score) = score else {
-        continue;
-      };
-      let sortable = zset_sortable_encode(score);
+    for (sortable, member) in scored_li {
       let data_key = self.zset_data_key_of(meta.version, member);
       mutation_li.push(MutationEntry::delete(&data_key));
-      let index_key = self.zset_index_key_of(meta.version, sortable, member);
+      let index_key = self.zset_index_key_of(meta.version, *sortable, member);
       mutation_li.push(MutationEntry::delete(&index_key));
-      change_li.push(ZBctChange::new(Some(sortable), None, member));
+      change_li.push(ZBctChange::new(Some(*sortable), None));
       *delta_by_slot.entry(counter_shard_of(member)).or_insert(0) -= 1;
       removed += 1;
     }
+    let mut rebalance = false;
     if removed > 0 {
       if meta.len_mode != 0 {
         self.share_meta(key, mutation_li);
@@ -390,12 +468,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .counter_apply(view, key, meta, &delta_by_slot, mutation_li)
         .await?;
       if remain > 0 {
-        self
+        rebalance = self
           .zset_bct_apply(view, meta, &change_li, mutation_li)
           .await?;
       }
     }
-    Ok(removed)
+    Ok((removed, rebalance))
   }
 }
 
@@ -451,17 +529,13 @@ fn zset_member_unique(member_li: &[Vec<u8>]) -> Vec<Vec<u8>> {
   out
 }
 
-/// Last occurrence of every distinct element, preserving request order.
-fn zset_item_last(item_li: &[ZItem]) -> Result<Vec<ZItem>> {
-  let mut last_idx: HashMap<&[u8], usize> = HashMap::default();
-  for (idx, item) in item_li.iter().enumerate() {
-    last_idx.insert(item.member.as_slice(), idx);
-  }
-  let mut idx_li: Vec<usize> = last_idx.into_values().collect();
-  idx_li.sort_unstable();
-  let mut out = Vec::with_capacity(idx_li.len());
-  for idx in idx_li {
-    let item = item_li.get(idx).ok_or(Error::CorruptZSet)?;
+/// Normalizes every element score while preserving the request order.
+///
+/// A member repeated in one `ZADD` stays repeated here so the conditions of
+/// every pair are evaluated sequentially against the evolving score.
+fn zset_item_ordered(item_li: &[ZItem]) -> Result<Vec<ZItem>> {
+  let mut out = Vec::with_capacity(item_li.len());
+  for item in item_li {
     out.push(ZItem::new(
       zset_score_norm(item.score)?,
       item.member.clone(),

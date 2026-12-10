@@ -13,7 +13,7 @@ use sonic_rs::{JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, 
 use super::{
   EvalCtx,
   func_call::arg,
-  op::{as_i64, as_text, type_name},
+  op::{as_text, type_name},
 };
 use crate::{
   error::{Error, Result},
@@ -30,6 +30,9 @@ pub(crate) fn call<'a>(
     let left = parse(arg(arg_li, 0, id)?)?;
     let right = parse(arg(arg_li, 1, id)?)?;
     return concat_doc(left, right, ctx);
+  }
+  if id == FuncId::JsonStripNulls {
+    return super::json_strip::call(arg_li, ctx);
   }
   if matches!(
     id,
@@ -52,7 +55,7 @@ pub(crate) fn call<'a>(
       | FuncId::JsonbDeleteIndex
       | FuncId::JsonbDeletePath
   ) {
-    return call_delete(id, arg_li, ctx);
+    return super::json_mutate::call_delete(id, arg_li, ctx);
   }
   if matches!(id, FuncId::JsonbExistsAny | FuncId::JsonbExistsAll) {
     return exists_any_all(id, arg_li);
@@ -295,7 +298,7 @@ fn call_text<'a>(
 }
 
 /// Parses a JSON document.
-fn parse(datum: Datum<'_>) -> Result<Value> {
+pub(super) fn parse(datum: Datum<'_>) -> Result<Value> {
   if let Datum::Jsonb(raw) = datum {
     if let Some(jb) = JsonbRef::from_bytes(raw) {
       let mut buf = Vec::with_capacity(raw.len());
@@ -442,7 +445,7 @@ fn concat_doc<'a>(mut left: Value, mut right: Value, ctx: &'a EvalCtx<'a>) -> Re
 }
 
 /// Serialises a JSON fragment.
-fn to_json(value: &Value) -> Result<String> {
+pub(super) fn to_json(value: &Value) -> Result<String> {
   sonic_rs::to_string(value).map_err(|_| Error::Json("cannot render document"))
 }
 
@@ -528,110 +531,6 @@ fn exists_any_all<'a>(id: FuncId, arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
     }
   }
   Ok(Datum::Bool(result))
-}
-
-/// Implements the `jsonb - key`, `jsonb - text[]`, `jsonb - int` and
-/// `jsonb #- path` deletion operators.
-fn call_delete<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
-  let target = arg(arg_li, 0, id)?;
-  let key = arg(arg_li, 1, id)?;
-  if target.is_null() || key.is_null() {
-    return Ok(Datum::Null);
-  }
-  let mut value = parse(target)?;
-  match id {
-    FuncId::JsonbDelete => {
-      let key = as_text(key)?;
-      if let Some(object) = value.as_object_mut() {
-        object.remove(&key);
-      }
-    }
-    FuncId::JsonbDeleteKeys => {
-      let Datum::Array(key_li) = key else {
-        return Err(Error::TypeMismatch {
-          expected: "text[]",
-          actual: type_name(key),
-        });
-      };
-      if let Some(object) = value.as_object_mut() {
-        for index in 0..key_li.len() {
-          if let Some(key) = key_li.get_str(index) {
-            object.remove(&key);
-          }
-        }
-      }
-    }
-    FuncId::JsonbDeleteIndex => {
-      let index = as_i64(key)?;
-      if let Some(array) = value.as_array_mut() {
-        let len = array.len() as i64;
-        let index = if index < 0 { len + index } else { index };
-        if let Ok(index) = usize::try_from(index)
-          && index < array.len()
-        {
-          array.remove(index);
-        }
-      }
-    }
-    FuncId::JsonbDeletePath => {
-      let seg_li = path_segment_li(key)?;
-      let ref_li: SmallVec<[&str; 8]> = seg_li.iter().map(Cow::as_ref).collect();
-      delete_path(&mut value, &ref_li);
-    }
-    _ => {}
-  }
-  let doc =
-    JsonbDoc::from_value(&value).map_err(|_| Error::Json("cannot encode jsonb document"))?;
-  Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
-}
-
-/// Removes the value addressed by one navigation path.
-fn delete_path(value: &mut Value, seg_li: &[&str]) -> bool {
-  let Some((head, tail)) = seg_li.split_first() else {
-    return false;
-  };
-  if tail.is_empty() {
-    if let Some(object) = value.as_object_mut() {
-      return object.remove(head).is_some();
-    }
-    if let Some(array) = value.as_array_mut() {
-      let Ok(index) = head.parse::<isize>() else {
-        return false;
-      };
-      let index = if index < 0 {
-        array.len() as isize + index
-      } else {
-        index
-      };
-      if let Ok(index) = usize::try_from(index)
-        && index < array.len()
-      {
-        array.remove(index);
-        return true;
-      }
-    }
-    return false;
-  }
-  if let Some(object) = value.as_object_mut() {
-    return object
-      .get_mut(head)
-      .is_some_and(|child| delete_path(child, tail));
-  }
-  let Some(array) = value.as_array_mut() else {
-    return false;
-  };
-  let Ok(index) = head.parse::<isize>() else {
-    return false;
-  };
-  let index = if index < 0 {
-    array.len() as isize + index
-  } else {
-    index
-  };
-  usize::try_from(index)
-    .ok()
-    .and_then(|index| array.get_mut(index))
-    .is_some_and(|child| delete_path(child, tail))
 }
 
 /// PostgreSQL `jsonb_typeof` names.
@@ -723,8 +622,24 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
       Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     FuncId::JsonbStripNulls => {
-      let raw = jsonb_raw(arg(arg_li, 0, id)?)?;
-      let doc = jsonb_strip_nulls(raw).map_err(|_| Error::Json("cannot strip jsonb nulls"))?;
+      let value = arg(arg_li, 0, id)?;
+      if value.is_null() {
+        return Ok(Datum::Null);
+      }
+      let strip_in_arrays = match arg_li.get(1).copied() {
+        None => false,
+        Some(Datum::Null) => return Ok(Datum::Null),
+        Some(Datum::Bool(flag)) => flag,
+        Some(other) => {
+          return Err(Error::TypeMismatch {
+            expected: "bool",
+            actual: type_name(other),
+          });
+        }
+      };
+      let raw = jsonb_raw(value)?;
+      let doc = jsonb_strip_nulls(raw, strip_in_arrays)
+        .map_err(|_| Error::Json("cannot strip jsonb nulls"))?;
       Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     FuncId::JsonbSet | FuncId::JsonbInsert => {
@@ -779,7 +694,7 @@ fn jsonb_raw<'a>(datum: Datum<'a>) -> Result<&'a [u8]> {
   }
 }
 
-fn path_segment_li<'a>(datum: Datum<'a>) -> Result<SmallVec<[Cow<'a, str>; 8]>> {
+pub(super) fn path_segment_li<'a>(datum: Datum<'a>) -> Result<SmallVec<[Cow<'a, str>; 8]>> {
   if let Datum::Array(array) = datum {
     let mut out = SmallVec::with_capacity(array.len());
     for index in 0..array.len() {

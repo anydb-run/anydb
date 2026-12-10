@@ -3,6 +3,7 @@
 use core::{cell::RefCell, time::Duration};
 
 use anydb_kv::KvClient;
+use anydb_plpgsql::ParamMode;
 use anydb_sysview::{GucWrite, SequenceState};
 
 use super::{prelude::*, *};
@@ -99,16 +100,51 @@ pub(crate) fn plan_needs_sys_host(plan: &PlanRef<'_>) -> bool {
           ..
         })
     )
-  }) || plan.expr.node_li().iter().any(|node| {
-    matches!(node, ExprNode::FuncCall { id, .. } if id.is_sys_func())
-      || matches!(
-        node,
-        ExprNode::Cast {
-          to: SqlType::Regclass,
-          ..
-        }
-      )
+  }) || plan.expr.node_li().iter().any(|node| match node {
+    ExprNode::FuncCall { id, .. } if id.is_sys_func() => true,
+    ExprNode::Cast { arg, to, .. } => cast_needs_sys_host(plan.expr_ty(*arg).sql_type, *to),
+    _ => false,
   })
+}
+
+/// Whether a cast resolves or renders a catalog name at runtime.
+fn cast_needs_sys_host(source: SqlType, to: SqlType) -> bool {
+  if matches!(
+    source,
+    SqlType::Regclass
+      | SqlType::Regtype
+      | SqlType::Regproc
+      | SqlType::Regnamespace
+      | SqlType::Regrole
+      | SqlType::RegclassArray
+      | SqlType::RegtypeArray
+      | SqlType::RegprocArray
+      | SqlType::RegnamespaceArray
+      | SqlType::RegroleArray
+  ) && matches!(
+    to,
+    SqlType::Text
+      | SqlType::Varchar
+      | SqlType::Name
+      | SqlType::TextArray
+      | SqlType::VarcharArray
+      | SqlType::NameArray
+  ) {
+    return true;
+  }
+  matches!(
+    to,
+    SqlType::Regclass
+      | SqlType::Regtype
+      | SqlType::Regproc
+      | SqlType::Regnamespace
+      | SqlType::Regrole
+      | SqlType::RegclassArray
+      | SqlType::RegtypeArray
+      | SqlType::RegprocArray
+      | SqlType::RegnamespaceArray
+      | SqlType::RegroleArray
+  )
 }
 
 pub(super) fn schema_oid_by_name(catalog: &EmbedCatalog, name: &str) -> u32 {
@@ -123,6 +159,17 @@ pub(super) fn schema_oid_by_name(catalog: &EmbedCatalog, name: &str) -> u32 {
     .iter()
     .find(|s| s.name.as_str().eq_ignore_ascii_case(name))
     .map_or(2_200, |s| schema_pg_oid(s.schema_id))
+}
+
+/// Maps a PL/pgSQL parameter mode onto its `pg_proc.proargmodes` character.
+fn param_mode_char(mode: ParamMode, table_output: bool) -> char {
+  match mode {
+    ParamMode::In => 'i',
+    ParamMode::Out if table_output => 't',
+    ParamMode::Out => 'o',
+    ParamMode::InOut => 'b',
+    ParamMode::Variadic => 'v',
+  }
 }
 
 pub(super) fn pl_return_oid(src: &str, ret: RetKind) -> u32 {
@@ -211,23 +258,45 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     let ext_func_li = reg.all_func_li();
     (ext_meta_li, avail_meta_li, ext_func_li, installed_li)
   };
+  // `pg_proc` rows come from the stored routine models. The SQL and extension
+  // models retain neither per-argument default expressions nor `proconfig`
+  // settings, so those columns stay empty; PL/pgSQL parameters keep
+  // `has_default`, which is enough for the `pronargdefaults` count.
   let mut routine_li: Vec<RoutineMeta> = Vec::new();
   for routine in engine.tier2.sql_function_li(auth.tenant_id, auth.db_id) {
     let sig_text = routine.sig_text();
     let namespace_oid = schema_oid_by_name(catalog, &routine.schema);
     let arg_ty_li = routine.pg_arg_oid_li();
     let rettype = routine.pg_ret_oid();
+    let mut all_arg_ty_li = arg_ty_li.clone();
+    let mut all_arg_name_li = routine.arg_name_li.clone();
+    let mut arg_mode_li = vec!['i'; arg_ty_li.len()];
+    for (name, out_ty) in &routine.out_col_li {
+      all_arg_ty_li.push(OidMap::oid(*out_ty).0);
+      all_arg_name_li.push(name.clone());
+      arg_mode_li.push('t');
+    }
+    if routine.out_col_li.is_empty() {
+      all_arg_ty_li.clear();
+      arg_mode_li.clear();
+    }
     routine_li.push(RoutineMeta {
       oid: seed_oid(&format!("routine.sql.{sig_text}")),
       name: routine.name,
       namespace_oid,
       arg_ty_li,
-      arg_name_li: routine.arg_name_li,
+      all_arg_ty_li,
+      arg_mode_li,
+      arg_name_li: all_arg_name_li,
+      arg_default_li: Vec::new(),
+      narg_defaults: 0,
+      config_li: Vec::new(),
       rettype,
       kind: 'f',
       retset: routine.returns_set,
       volatile: routine.volatile,
       strict: routine.strict,
+      secdef: false,
       lang: 14,
       src: routine.body,
     });
@@ -242,10 +311,9 @@ pub(super) fn build_snapshot_source<B: KvClient>(
       .iter()
       .map(|(ty, elem)| type_pg_oid(*ty, *elem))
       .collect();
-    let arg_name_li = func
+    let all_arg_name_li: Vec<String> = func
       .param_li
       .iter()
-      .filter(|p| p.mode.is_input())
       .map(|p| p.name.clone().unwrap_or_default())
       .collect();
     let volatile = match func.volatility {
@@ -260,17 +328,45 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     };
     let retset = matches!(func.ret, RetKind::SetOfScalar | RetKind::Table);
     let rettype = pl_return_oid(&func.source, func.ret);
+    let mut all_arg_ty_li = Vec::with_capacity(func.param_li.len());
+    let mut arg_mode_li = Vec::with_capacity(func.param_li.len());
+    for param in &func.param_li {
+      let (ty, elem) = resolve_type_and_elem(&param.type_name);
+      all_arg_ty_li.push(type_pg_oid(ty, elem));
+      arg_mode_li.push(param_mode_char(param.mode, func.ret == RetKind::Table));
+    }
+    // PostgreSQL leaves `proallargtypes` NULL when every parameter is `IN`.
+    if arg_mode_li.iter().all(|mode| *mode == 'i') {
+      all_arg_ty_li.clear();
+      arg_mode_li.clear();
+    }
     routine_li.push(RoutineMeta {
       oid: seed_oid(&format!("routine.pl.{}", sig.sig_text())),
       name: sig.name,
       namespace_oid,
       arg_ty_li,
-      arg_name_li,
+      all_arg_ty_li,
+      arg_mode_li,
+      arg_name_li: all_arg_name_li,
+      // PL/pgSQL drops the default expression text at compile time but keeps
+      // one `has_default` flag per parameter, so the count is exact while
+      // `proargdefaults` stays NULL.
+      arg_default_li: Vec::new(),
+      narg_defaults: i16::try_from(
+        func
+          .param_li
+          .iter()
+          .filter(|param| param.has_default)
+          .count(),
+      )
+      .unwrap_or(i16::MAX),
+      config_li: Vec::new(),
       rettype,
       kind,
       retset,
       volatile,
       strict: func.strict,
+      secdef: func.security_definer,
       lang: 9_020,
       src: func.body_src,
     });
@@ -300,12 +396,18 @@ pub(super) fn build_snapshot_source<B: KvClient>(
       name: func.name.to_string(),
       namespace_oid,
       arg_ty_li,
+      all_arg_ty_li: Vec::new(),
+      arg_mode_li: Vec::new(),
       arg_name_li: Vec::new(),
+      arg_default_li: Vec::new(),
+      narg_defaults: 0,
+      config_li: Vec::new(),
       rettype: OidMap::oid(func.ret_ty).0,
       kind: 'f',
       retset: func.returns_set(),
       volatile,
       strict: func.strict,
+      secdef: false,
       lang: 13,
       src: func.name.to_string(),
     });

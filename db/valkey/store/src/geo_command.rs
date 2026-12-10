@@ -10,7 +10,7 @@ use anydb_kv::KvClient;
 use crate::{
   Error, Result, ValkeyStore,
   geo::{
-    GeoAddCfg, GeoItem, GeoPos, GeoUnit, geo_decode, geo_distance_meters, geo_encode,
+    GeoAddCfg, GeoItem, GeoPos, GeoUnit, geo_decode, geo_distance_meter, geo_encode,
     geo_hash_string,
   },
   store::View,
@@ -62,7 +62,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     else {
       return Ok(None);
     };
-    Ok(Some(unit.convert_meters(geo_distance_meters(
+    Ok(Some(unit.convert_meter(geo_distance_meter(
       first_pos.lon,
       first_pos.lat,
       second_pos.lon,

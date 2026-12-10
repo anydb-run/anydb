@@ -1,6 +1,7 @@
 //! Flat `SqlArray` text and binary codecs.
 
 use anydb_pg_err::OidMap;
+use zerocopy::IntoBytes;
 
 use super::*;
 
@@ -122,27 +123,32 @@ pub fn decode_pg_array_binary_with(
   raw: &[u8],
   resolve_elem: impl FnOnce(u32) -> Option<SqlType>,
 ) -> Result<SqlArray> {
-  let mut r = Reader::new(raw);
-  let ndim = r.i32()?;
+  let (head, rest) = ArrayHead::read(raw)?;
+  let ndim = head.ndim();
   if !(0..=6).contains(&ndim) {
     return Err(ProtoError::BadNumber("array dimension", i64::from(ndim)));
   }
-  let has_null = r.i32()?;
-  if !matches!(has_null, 0 | 1) {
+  if !matches!(head.null_flag(), 0 | 1) {
     return Err(ProtoError::BadValue("array null flag"));
   }
-  let elem_oid = r.u32()?;
+  let has_null = head.has_null();
+  let elem_oid = head.elem_oid();
   let elem_ty = resolve_elem(elem_oid).ok_or(ProtoError::BadValue("array element OID"))?;
   if ndim == 0 {
-    r.finish()?;
+    if !rest.is_empty() {
+      return Err(ProtoError::Trailing(rest.len()));
+    }
     return Ok(SqlArray::empty(elem_ty));
   }
+  let mut rest = rest;
   let mut dim_li = SmallVec::<[i32; 6]>::with_capacity(ndim as usize);
   let mut lbound_li = SmallVec::<[i32; 6]>::with_capacity(ndim as usize);
   let mut total_len: usize = 1;
   for _ in 0..ndim {
-    let dim = r.i32()?;
-    let lbound = r.i32()?;
+    let (dim_head, tail) = ArrayDimHead::read(rest)?;
+    rest = tail;
+    let dim = dim_head.dim();
+    let lbound = dim_head.lbound();
     if dim < 0 {
       return Err(ProtoError::BadNumber("array length", i64::from(dim)));
     }
@@ -165,6 +171,7 @@ pub fn decode_pg_array_binary_with(
     dim_li.push(dim);
     lbound_li.push(lbound);
   }
+  let mut r = Reader::new(rest);
   if total_len == 0 {
     r.finish()?;
     return Ok(SqlArray::empty(elem_ty));
@@ -177,7 +184,7 @@ pub fn decode_pg_array_binary_with(
       got: r.remaining(),
     });
   }
-  let mut builder = SqlArrayBuilder::with_dim_li(elem_ty, &dim_li, &lbound_li, has_null != 0, 0)
+  let mut builder = SqlArrayBuilder::with_dim_li(elem_ty, &dim_li, &lbound_li, has_null, 0)
     .map_err(|_| ProtoError::BadValue("array dims"))?;
   match elem_ty {
     SqlType::Int4 => {
@@ -279,17 +286,20 @@ pub fn write_pg_array_binary(arr: SqlArrayRef<'_>, out: &mut Vec<u8>) -> Result<
   // PostgreSQL writes zero dimensions and no dimension header for an empty
   // array, even when the packed value still records the original rank.
   let ndim = if len == 0 { 0 } else { arr.ndim() };
-  out.extend_from_slice(&(ndim as i32).to_be_bytes());
-  out.extend_from_slice(&i32::from(arr.has_null()).to_be_bytes());
-  out.extend_from_slice(&OidMap::oid(arr.elem_type()).0.to_be_bytes());
+  let head = ArrayHead::new(
+    i32::try_from(ndim).map_err(|_| ProtoError::TooLarge)?,
+    arr.has_null(),
+    OidMap::oid(arr.elem_type()).0,
+  );
+  out.extend_from_slice(head.as_bytes());
   if ndim == 0 {
     return Ok(());
   }
   for d in 0..ndim {
     let dim_len = arr.dim_len(d).unwrap_or(0);
     let lbound = arr.lbound(d).unwrap_or(1);
-    out.extend_from_slice(&dim_len.to_be_bytes());
-    out.extend_from_slice(&lbound.to_be_bytes());
+    let dim_head = ArrayDimHead::new(dim_len, lbound);
+    out.extend_from_slice(dim_head.as_bytes());
   }
   let elem_ty = arr.elem_type();
   match elem_ty {

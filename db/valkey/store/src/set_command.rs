@@ -131,6 +131,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(false);
     };
+    // Both sharded sets are mutated without rewriting their metadata rows, so
+    // pin both under a shared lock to conflict with a concurrent `DEL` instead
+    // of stranding rows on the source or destination version.
+    if src_meta.owns_external_rows() && src_meta.len_mode != 0 {
+      self.share_meta(src, &mut mutation_li);
+    }
+    if let Some(dst_meta) = dst_meta.as_ref()
+      && dst_meta.owns_external_rows()
+      && dst_meta.len_mode != 0
+    {
+      self.share_meta(dst, &mut mutation_li);
+    }
     if src == dst {
       let found = self.set_contains_member(&view, &src_meta, member).await?;
       self.finish_txn(txn, mutation_li).await?;

@@ -225,6 +225,7 @@ pub(crate) fn call<'a>(
     | FuncId::JsonbSet
     | FuncId::JsonbInsert
     | FuncId::JsonbStripNulls
+    | FuncId::JsonStripNulls
     | FuncId::JsonbConcat
     | FuncId::JsonbDelete
     | FuncId::JsonbDeleteKeys
@@ -238,6 +239,8 @@ pub(crate) fn call<'a>(
     | FuncId::JsonbArrayElements
     | FuncId::JsonbArrayElementsText => json::call(id, arg_li, ctx),
     FuncId::ArrayGet
+    | FuncId::Int2VectorGet
+    | FuncId::OidVectorGet
     | FuncId::ArrayLength
     | FuncId::Cardinality
     | FuncId::ArrayContains

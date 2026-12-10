@@ -1,6 +1,7 @@
 //! `EXPLAIN` rendering and runtime statistics.
 
 use anydb_kv::KvClient;
+use anydb_plan::opt::PlanCost;
 
 use super::{prelude::*, *};
 
@@ -33,6 +34,7 @@ pub(crate) async fn execute_explain<B: KvClient>(
     let dag_stat =
       (option.analyze && option.tikv).then(|| Rc::new(RefCell::new(DagRuntimeStat::default())));
 
+    let cost_li = estimate_cost_li(&inner_ref, inner_root);
     let stat_src = if option.analyze {
       let started = Instant::now();
       let row_li = execute_query_plan(ctx, &inner_plan, param_li, None, dag_stat.clone()).await?;
@@ -46,11 +48,13 @@ pub(crate) async fn execute_explain<B: KvClient>(
           ..NodeStat::default()
         }),
         root: inner_root,
+        cost_li,
       }
     } else {
       AnalyzeStatSrc {
         stat: None,
         root: inner_root,
+        cost_li,
       }
     };
 
@@ -116,6 +120,7 @@ impl ExplainName for ExplainNameSrc {
 pub(super) struct AnalyzeStatSrc {
   pub(super) stat: Option<NodeStat>,
   pub(super) root: PlanId,
+  pub(super) cost_li: HashMap<PlanId, PlanCost>,
 }
 
 impl ExplainStat for AnalyzeStatSrc {
@@ -125,6 +130,140 @@ impl ExplainStat for AnalyzeStatSrc {
     } else {
       NodeStat::default()
     }
+  }
+
+  fn cost(&self, id: PlanId) -> Option<PlanCost> {
+    self.cost_li.get(&id).copied()
+  }
+}
+
+/// Estimates a cost for every plan node so `EXPLAIN (FORMAT JSON)` can render
+/// real `Plan Rows`, startup cost and width fields.
+fn estimate_cost_li(plan: &PlanRef<'_>, _root: PlanId) -> HashMap<PlanId, PlanCost> {
+  let mut memo = HashMap::new();
+  let mut visiting = HashSet::new();
+  for index in 0..plan.node_li.len() {
+    if let Ok(raw) = u32::try_from(index) {
+      estimate_node(plan, PlanId(raw), &mut memo, &mut visiting);
+    }
+  }
+  memo
+}
+
+fn estimate_node(
+  plan: &PlanRef<'_>,
+  id: PlanId,
+  memo: &mut HashMap<PlanId, PlanCost>,
+  visiting: &mut HashSet<PlanId>,
+) -> PlanCost {
+  if let Some(cost) = memo.get(&id) {
+    return *cost;
+  }
+  if !visiting.insert(id) {
+    return PlanCost {
+      row_cnt: 1.0,
+      self_cost: 0.1,
+      total_cost: 0.1,
+      cpu_cost: 0.1,
+      width: 8.0,
+      ..PlanCost::default()
+    };
+  }
+  let Some(node) = plan.node(id) else {
+    visiting.remove(&id);
+    return PlanCost::default();
+  };
+  let child_li = plan_child_li(node);
+  let mut child_total = 0.0_f64;
+  let mut child_row = 1.0_f64;
+  for (index, child) in child_li.iter().enumerate() {
+    let child_cost = estimate_node(plan, *child, memo, visiting);
+    child_total += child_cost.total_cost;
+    if index == 0 {
+      child_row = child_cost.row_cnt.max(1.0);
+    }
+  }
+  let (row_cnt, width) = match node {
+    PlanNode::SingleRow => (1.0, 0.0),
+    PlanNode::Values(values) => {
+      let width = f64::from(values.col_len.max(1)) * 8.0;
+      let len = values.item_li.end.saturating_sub(values.item_li.start);
+      let rows = f64::from(len) / f64::from(values.col_len.max(1));
+      (rows.max(1.0), width)
+    }
+    PlanNode::Scan(scan) => (
+      1000.0,
+      f64::from(scan.col_li.end.saturating_sub(scan.col_li.start).max(1)) * 8.0,
+    ),
+    PlanNode::IndexScan(scan) => (
+      100.0,
+      f64::from(scan.col_li.end.saturating_sub(scan.col_li.start).max(1)) * 8.0,
+    ),
+    PlanNode::ViewScan(_) | PlanNode::SysViewScan(_) => (100.0, 8.0),
+    PlanNode::TableFunc(tf) => (100.0, f64::from(tf.col_len.max(1)) * 8.0),
+    PlanNode::Filter { .. } => ((child_row * 0.33).max(1.0), 8.0),
+    PlanNode::Project { item_li, .. } => (
+      child_row,
+      f64::from(item_li.end.saturating_sub(item_li.start).max(1)) * 8.0,
+    ),
+    PlanNode::Aggregate(agg) => {
+      let groups = agg.group_li.end.saturating_sub(agg.group_li.start);
+      if groups == 0 {
+        (1.0, 8.0)
+      } else {
+        ((child_row * 0.1).max(1.0), 8.0)
+      }
+    }
+    PlanNode::Sort { .. } | PlanNode::Window(_) | PlanNode::Lateral { .. } => (child_row, 8.0),
+    PlanNode::Limit { .. } => (child_row.clamp(1.0, 100.0), 8.0),
+    PlanNode::Distinct { .. } => ((child_row * 0.5).max(1.0), 8.0),
+    PlanNode::Join(join) => {
+      let left = estimate_node(plan, join.left, memo, visiting)
+        .row_cnt
+        .max(1.0);
+      let right = estimate_node(plan, join.right, memo, visiting)
+        .row_cnt
+        .max(1.0);
+      ((left * right * 0.1).max(1.0), 8.0)
+    }
+    PlanNode::SetOp { left, right, .. } => {
+      let left_rows = estimate_node(plan, *left, memo, visiting).row_cnt.max(1.0);
+      let right_rows = estimate_node(plan, *right, memo, visiting).row_cnt.max(1.0);
+      (left_rows + right_rows, 8.0)
+    }
+    PlanNode::CteRef(_) => (child_row, 8.0),
+    _ => (1.0, 8.0),
+  };
+  let self_cost = row_cnt.mul_add(0.01, 0.1);
+  let cost = PlanCost {
+    row_cnt,
+    self_cost,
+    total_cost: child_total + self_cost,
+    cpu_cost: self_cost,
+    io_cost: 0.0,
+    net_cost: 0.0,
+    width,
+  };
+  visiting.remove(&id);
+  memo.insert(id, cost);
+  cost
+}
+
+/// Direct plan children in evaluation order.
+fn plan_child_li(node: &PlanNode) -> Vec<PlanId> {
+  match node {
+    PlanNode::Filter { input, .. }
+    | PlanNode::Project { input, .. }
+    | PlanNode::Limit { input, .. }
+    | PlanNode::Distinct { input, .. }
+    | PlanNode::Sort { input, .. }
+    | PlanNode::Lateral { input, .. }
+    | PlanNode::CteRef(input) => vec![*input],
+    PlanNode::Aggregate(agg) => vec![agg.input],
+    PlanNode::Window(win) => vec![win.input],
+    PlanNode::Join(join) => vec![join.left, join.right],
+    PlanNode::SetOp { left, right, .. } => vec![*left, *right],
+    _ => Vec::new(),
   }
 }
 

@@ -204,6 +204,8 @@ pub enum CatalogKind {
   StatSubscriptionStats,
   /// `pg_stat_ssl`.
   StatSsl,
+  /// `pg_timezone_names`.
+  TimeZoneName,
 }
 
 /// `information_schema` relation.
@@ -338,15 +340,20 @@ macro_rules! rel {
 mod data_0;
 mod data_1;
 mod data_2;
+mod data_3;
 
-use self::{data_0::*, data_1::*, data_2::*};
+use self::{data_0::*, data_1::*, data_2::*, data_3::*};
 
 /// Every virtual relation exposed to clients.
-pub static RELATION_LI: &[RelationSpec] =
-  &concat_relation(RELATION_CHUNK_0, RELATION_CHUNK_1, RELATION_CHUNK_2);
+pub static RELATION_LI: &[RelationSpec] = &concat_relation(
+  RELATION_CHUNK_0,
+  RELATION_CHUNK_1,
+  RELATION_CHUNK_2,
+  RELATION_CHUNK_3,
+);
 
 const RELATION_LEN: usize =
-  RELATION_CHUNK_0.len() + RELATION_CHUNK_1.len() + RELATION_CHUNK_2.len();
+  RELATION_CHUNK_0.len() + RELATION_CHUNK_1.len() + RELATION_CHUNK_2.len() + RELATION_CHUNK_3.len();
 
 const fn copy_relation_into(out: &mut [RelationSpec], at: usize, chunk: &[RelationSpec]) -> usize {
   let mut index = 0;
@@ -361,11 +368,13 @@ const fn concat_relation(
   chunk_0: &[RelationSpec],
   chunk_1: &[RelationSpec],
   chunk_2: &[RelationSpec],
+  chunk_3: &[RelationSpec],
 ) -> [RelationSpec; RELATION_LEN] {
   let mut out = [chunk_0[0]; RELATION_LEN];
   let at = copy_relation_into(&mut out, 0, chunk_0);
   let at = copy_relation_into(&mut out, at, chunk_1);
-  let _ = copy_relation_into(&mut out, at, chunk_2);
+  let at = copy_relation_into(&mut out, at, chunk_2);
+  let _ = copy_relation_into(&mut out, at, chunk_3);
   out
 }
 /// Looks up a relation by unqualified name, preferring `pg_catalog`.

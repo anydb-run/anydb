@@ -8,6 +8,8 @@ use anydb_pg_err::OidMap;
 use hipstr::LocalHipStr;
 use ihash::HashMap;
 
+use crate::value::RECORD_ARRAY_OID;
+
 /// Format of a parameter or result column.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(i16)]
@@ -65,8 +67,14 @@ pub const fn array_oid(sql_type: SqlType) -> Option<Oid> {
 }
 
 /// Element type of a one-dimensional array OID.
+///
+/// `_record` has no scalar [`SqlType`] pair, so its anonymous `record` element
+/// is reported explicitly.
 #[inline]
 pub const fn element_oid(array_oid: Oid) -> Option<SqlType> {
+  if array_oid.0 == RECORD_ARRAY_OID {
+    return Some(SqlType::Record);
+  }
   OidMap::element_type(array_oid)
 }
 

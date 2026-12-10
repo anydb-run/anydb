@@ -115,16 +115,28 @@ fn json_output_uses_pg_field_name_for_pgadmin() {
 #[test]
 fn explain_without_analyze_has_no_actual_field() {
   let plan = sample_plan();
+  let cost = PlanCost {
+    row_cnt: 3.0,
+    self_cost: 1.0,
+    total_cost: 2.0,
+    cpu_cost: 0.5,
+    io_cost: 0.5,
+    net_cost: 0.0,
+    width: 8.0,
+  };
+  let stat_src = RuntimeExplain::default().with_cost(plan.root(), cost);
   let text = explain::<PgDialect>(
     &plan.as_ref(),
     &explain_option(&[("format", "json")]),
     &(),
-    &(),
+    &stat_src,
     None,
   )
   .expect("explain json");
   assert!(!text.contains("Actual Total Time"));
   assert!(!text.contains("Execution Time"));
+  // The JSON form reports the planner estimate under `Plan.Plan Rows`.
+  assert!(text.contains("\"Plan Rows\""));
 }
 
 #[test]

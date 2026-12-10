@@ -2,9 +2,10 @@
 //!
 //! Every mutation runs in one optimistic transaction that also reads the
 //! metadata row, so a concurrent writer of the same container forces a
-//! prewrite conflict instead of losing an update. Read commands use one
-//! snapshot and only defer expired containers to the background GC drain, so
-//! a foreground read never commits a delete.
+//! prewrite conflict instead of losing an update. Point reads use one snapshot
+//! and only defer expired containers to the background GC drain, while the
+//! full-container reads (`HGETALL`/`HKEYS`/`HVALS`) prune expired field rows
+//! during their own sweep so a later write never has to revisit them.
 
 use anydb_kv::KvClient;
 use ihash::HashSet;
@@ -12,9 +13,10 @@ use ihash::HashSet;
 use crate::{
   Error, Result, ValkeyStore,
   hash::{
-    HashField, HashViewCtx, field_index, hash_has_ttl, hash_inline_decode, hash_inline_live,
-    hash_is_inline, hash_live, unique_field_li,
+    HashField, HashViewCtx, field_position, field_position_map, hash_inline_decode,
+    hash_inline_live, hash_is_inline, hash_live, hash_row_expire, unique_field_li,
   },
+  hash_meta::hash_meta_decode,
   key::KeyValue,
   number::{format_float, normalize_zero, parse_f64, parse_i64},
   store::{View, pair_last_index_li},
@@ -177,8 +179,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           _ => None,
         });
       }
+      let position_map = field_position_map(&unique_li);
       for field in field_li {
-        let idx = field_index(&unique_li, field)?;
+        let idx = field_position(&position_map, field)?;
         out.push(value_li.get(idx).cloned().flatten());
       }
     }
@@ -484,8 +487,31 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// `HEXISTS`: whether one field is live.
+  ///
+  /// Only the eight-byte deadline prefix of the field row is examined, so the
+  /// value bytes are never copied.
   pub async fn hexists(&self, key: &[u8], field: &[u8]) -> Result<bool> {
-    Ok(self.hget(key, field).await?.is_some())
+    let view = self.snapshot_view().await?;
+    let (meta, expired_li) = self.hash_load_read(&view, key).await?;
+    let Some(meta) = meta else {
+      self.defer_expired(expired_li);
+      return Ok(false);
+    };
+    let now = self.now_ms(&view);
+    let found = if hash_is_inline(&meta) {
+      let (live, _) = hash_inline_live(hash_inline_decode(&meta.ext_header)?, now);
+      live.iter().any(|item| item.field.as_slice() == field)
+    } else {
+      let raw_li = self
+        .view_get_li(&view, vec![self.hash_field_key_of(meta.version, field)])
+        .await?;
+      raw_li
+        .first()
+        .and_then(Option::as_ref)
+        .is_some_and(|raw| hash_row_expire(raw).is_some_and(|expire| hash_live(expire, now)))
+    };
+    self.defer_expired(expired_li);
+    Ok(found)
   }
 
   /// `HLEN`: number of live fields.
@@ -500,14 +526,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let cnt = if hash_is_inline(&meta) {
       let (live, _) = hash_inline_live(hash_inline_decode(&meta.ext_header)?, now);
       u64::try_from(live.len()).map_err(|_| Error::TooLarge)?
-    } else if hash_has_ttl(&meta) {
-      // The counters include every stored row; only the bounded expired index
-      // prefix has to be read to discard fields whose deadline already passed.
-      let total = self.counter_total(&view, &meta).await?;
-      let expired = self.hash_expired_cnt(&view, meta.version, now).await?;
-      total.saturating_sub(expired)
     } else {
-      self.counter_total(&view, &meta).await?
+      let record = hash_meta_decode(&meta)?;
+      let total = self.counter_total(&view, &meta).await?;
+      // A persistent count that covers every stored row, or a smallest deadline
+      // still in the future, proves that no field expired: the answer is O(1).
+      if record.persist_cnt.get() >= total || record.min_exptime.get() > now {
+        total
+      } else {
+        let expired = self.hash_expired_cnt(&view, meta.version, now).await?;
+        total.saturating_sub(expired)
+      }
     };
     self.defer_expired(expired_li);
     Ok(cnt)
@@ -536,16 +565,56 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     )
   }
 
+  /// Reads every live field of one hash and lazily prunes expired rows.
+  ///
+  /// `HGETALL`/`HKEYS`/`HVALS` already sweep the whole container, so removing
+  /// the expired rows costs no extra scan. The cleanup runs inside one
+  /// transaction: a sharded external hash pins its metadata row with a shared
+  /// lock, and an inline hash rewrites its payload only when a field expired.
   async fn hash_read_live(&self, key: &[u8]) -> Result<Vec<HashField>> {
-    let view = self.snapshot_view().await?;
-    let (meta, expired_li) = self.hash_load_read(&view, key).await?;
-    let Some(meta) = meta else {
-      self.defer_expired(expired_li);
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let mut mutation_li = Vec::new();
+    let Some(meta) = self.hash_load_view(&view, key, &mut mutation_li).await? else {
+      self.finish_txn(txn, mutation_li).await?;
       return Ok(Vec::new());
     };
     let now = self.now_ms(&view);
-    let live = self.hash_all_live_read(&view, &meta, now).await;
-    self.defer_expired(expired_li);
-    live
+    let live = if hash_is_inline(&meta) {
+      let (live, changed) = hash_inline_live(hash_inline_decode(&meta.ext_header)?, now);
+      if changed || live.is_empty() {
+        self
+          .hash_store(
+            &txn,
+            key,
+            MetaDst {
+              old: Some(&meta),
+              expire_at_ms: meta.expire_at_ms,
+            },
+            live.clone(),
+            &mut mutation_li,
+          )
+          .await?;
+      }
+      live
+    } else {
+      if meta.len_mode != 0 {
+        self.share_meta(key, &mut mutation_li);
+      }
+      let scan = self
+        .hash_live_scan(&view, &meta, now, &mut mutation_li)
+        .await?;
+      if scan.changed {
+        self
+          .counter_apply(&view, key, &meta, &scan.delta_by_slot, &mut mutation_li)
+          .await?;
+        self
+          .hash_meta_finish(&view, key, &meta, &scan.meta_delta, &mut mutation_li)
+          .await?;
+      }
+      scan.field_li
+    };
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(live)
   }
 }

@@ -123,7 +123,8 @@ fn role_setting_and_database_limit_columns_bind() -> Result<(), Error> {
   assert_eq!(name_li, ["setdatabase", "setrole", "setconfig"]);
   assert_eq!(
     setting_col_li.last().map(|col| col.pg_type),
-    Some(SqlType::Text)
+    Some(SqlType::TextArray),
+    "pg_db_role_setting.setconfig is a text[] configuration list"
   );
   Ok(())
 }

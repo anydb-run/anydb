@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use super::Parser;
 use crate::{
   Alias, FromItem, FromKind, Ident, Join, Node, NodeId, NodeList,
-  error::{ErrorKind, Result},
+  error::{Error, ErrorKind, Result},
   keyword::word,
   token::Tag,
 };
@@ -256,6 +256,7 @@ impl<'a> Parser<'a> {
     Ok(name.map(|name| Alias {
       name,
       column_li: NodeList::EMPTY,
+      col_type_li: NodeList::EMPTY,
       span: self.span_from(start),
     }))
   }
@@ -308,34 +309,59 @@ impl<'a> Parser<'a> {
       },
       None => return Ok(None),
     };
-    let column_li = self.parse_alias_column_li()?;
+    let (column_li, col_type_li) = self.parse_alias_column_li()?;
     Ok(Some(Alias {
       name,
       column_li,
+      col_type_li,
       span: self.span_from(start),
     }))
   }
 
   /// Parses an optional `(name [type], ...)` alias column list.
-  fn parse_alias_column_li(&mut self) -> Result<NodeList> {
+  ///
+  /// The type list stays parallel to the name list. PostgreSQL requires an
+  /// all-or-nothing column definition list, so a mixed `(a int, b)` is a
+  /// syntax error instead of silently dropping the declared types.
+  fn parse_alias_column_li(&mut self) -> Result<(NodeList, NodeList)> {
     if !self.eat_tag(Tag::LParen)? {
-      return Ok(NodeList::EMPTY);
+      return Ok((NodeList::EMPTY, NodeList::EMPTY));
     }
     let mut column_li: SmallVec<[NodeId; 4]> = SmallVec::new();
+    let mut col_type_li: SmallVec<[NodeId; 4]> = SmallVec::new();
+    let mut typed_opt: Option<bool> = None;
     loop {
       if self.eat_tag(Tag::RParen)? {
         break;
       }
       let column = self.parse_ident_any()?;
       column_li.push(self.arena.push_ident(column));
-      if !matches!(self.tag(), Tag::Comma | Tag::RParen) {
-        let _ = self.parse_type_name()?;
+      let typed = !matches!(self.tag(), Tag::Comma | Tag::RParen);
+      match typed_opt {
+        None => typed_opt = Some(typed),
+        Some(expected) if expected != typed => {
+          return Err(Error::new(
+            self.src,
+            self.cur.span.start() as usize,
+            ErrorKind::Syntax,
+            String::from("column definition list must specify a type for every column or none"),
+          ));
+        }
+        Some(_) => {}
+      }
+      if typed {
+        col_type_li.push(self.parse_type_name()?);
       }
       if !self.eat_tag(Tag::Comma)? {
         self.expect_tag(Tag::RParen)?;
         break;
       }
     }
-    Ok(self.arena.push_list(column_li))
+    let col_type_li = if typed_opt == Some(true) {
+      self.arena.push_list(col_type_li)
+    } else {
+      NodeList::EMPTY
+    };
+    Ok((self.arena.push_list(column_li), col_type_li))
   }
 }

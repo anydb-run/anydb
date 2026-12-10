@@ -141,6 +141,65 @@ fn local_default_reset_hides_a_custom_session_value() {
   }
 }
 
+fn custom_set_config(
+  eval: &mut SysFuncEval<'_, SnapshotSource>,
+  name: &str,
+  value: &str,
+  local: bool,
+) {
+  eval
+    .eval(
+      "set_config",
+      &[text(name), text(value), OwnedDatum::Bool(local)],
+    )
+    .expect("set_config");
+}
+
+fn custom_value(eval: &mut SysFuncEval<'_, SnapshotSource>, name: &str) -> Option<String> {
+  match eval
+    .eval("current_setting", &[text(name), OwnedDatum::Bool(true)])
+    .expect("current_setting")
+  {
+    OwnedDatum::Text(value) => Some(value.to_string()),
+    OwnedDatum::Null => None,
+    other => panic!("custom setting is not text: {other:?}"),
+  }
+}
+
+#[test]
+fn request_and_pgrst_gucs_are_transaction_isolated() {
+  let (source, ctx) = setup();
+  let mut eval = SysFuncEval::new(&ctx, &source);
+  custom_set_config(&mut eval, "request.jwt.claims", r#"{"role":"api"}"#, true);
+  custom_set_config(&mut eval, "response.headers", r#"[{"X-Test":"1"}]"#, true);
+  custom_set_config(&mut eval, "pgrst.plan", "count=exact", false);
+  assert_eq!(
+    custom_value(&mut eval, "request.jwt.claims").as_deref(),
+    Some(r#"{"role":"api"}"#)
+  );
+  assert_eq!(
+    custom_value(&mut eval, "response.headers").as_deref(),
+    Some(r#"[{"X-Test":"1"}]"#)
+  );
+
+  eval.commit_local();
+  assert_eq!(custom_value(&mut eval, "request.jwt.claims"), None);
+  assert_eq!(custom_value(&mut eval, "response.headers"), None);
+  assert_eq!(
+    custom_value(&mut eval, "pgrst.plan").as_deref(),
+    Some("count=exact"),
+    "a session-level GUC survives the transaction"
+  );
+
+  custom_set_config(&mut eval, "pgrst.plan", "count=planned", true);
+  eval.rollback_local();
+  assert_eq!(
+    custom_value(&mut eval, "pgrst.plan").as_deref(),
+    Some("count=exact"),
+    "ROLLBACK restores the session value"
+  );
+}
+
 #[test]
 fn session_set_survives_transaction_end_while_local_overlay_does_not() {
   let (source, ctx) = setup();

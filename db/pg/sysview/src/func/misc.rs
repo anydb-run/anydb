@@ -32,43 +32,99 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         .any(|routine| routine.oid == oid)
   }
 
+  /// Renders one OID as the catalog name of a `reg*` target type.
+  pub fn render_reg_name(&self, target: SqlType, oid: u32) -> Result<String> {
+    match target {
+      SqlType::Regtype => Ok(self.format_type(oid, -1)),
+      SqlType::Regproc => Ok(
+        dict::proc_by_oid(oid)
+          .map(|row| String::from(row.name))
+          .or_else(|| {
+            self
+              .source
+              .routine_li(self.tenant(), self.db())
+              .iter()
+              .find(|routine| routine.oid == oid)
+              .map(|routine| routine.name.to_string())
+          })
+          .unwrap_or_else(|| oid.to_string()),
+      ),
+      SqlType::Regrole => Ok(
+        self
+          .find_in_scope(|tenant, _| self.source.role_by_oid(tenant, oid))
+          .map_or_else(|| oid.to_string(), |role| role.name.to_string()),
+      ),
+      SqlType::Regclass => Ok(self.render_relation_name(oid)),
+      SqlType::Regnamespace => Ok(self.render_namespace_name(oid)),
+      _ => Ok(oid.to_string()),
+    }
+  }
+
+  /// Renders a relation OID as its unqualified name.
+  fn render_relation_name(&self, oid: u32) -> String {
+    if let Some(spec) = relation_by_oid(oid) {
+      return String::from(spec.name);
+    }
+    let tenant = self.tenant();
+    let db = self.db();
+    let mut table_index = 0;
+    while let Some(table) = self.source.table_at(tenant, db, table_index) {
+      if table.meta.pg_oid == oid {
+        return table.meta.name.to_string();
+      }
+      table_index += 1;
+    }
+    let mut view_index = 0;
+    while let Some(view) = self.source.view_at(tenant, db, view_index) {
+      if view.view_id == oid {
+        return view.name.to_string();
+      }
+      view_index += 1;
+    }
+    let mut sequence_index = 0;
+    while let Some(sequence) = self.source.sequence_at(tenant, db, sequence_index) {
+      if sequence.pg_oid == oid {
+        return sequence.name.to_string();
+      }
+      sequence_index += 1;
+    }
+    oid.to_string()
+  }
+
+  /// Renders a namespace OID as its schema name.
+  fn render_namespace_name(&self, oid: u32) -> String {
+    if oid == schema_pg_oid(SchemaId::new(0)) {
+      return String::from(PG_CATALOG);
+    }
+    if oid == schema_pg_oid(SchemaId::new(u64::MAX)) {
+      return String::from(INFORMATION_SCHEMA);
+    }
+    let mut index = 0;
+    while let Some(schema) = self.source.schema_at(self.tenant(), self.db(), index) {
+      if schema_pg_oid(schema.schema_id) == oid {
+        return schema.name.to_string();
+      }
+      index += 1;
+    }
+    oid.to_string()
+  }
+
+  /// Splits a qualified identifier into its array of normalized segments.
+  ///
+  /// Quoted segments keep their case and unescape `""`; unquoted segments lose
+  /// surrounding whitespace and fold to lower case. `strict` (the PostgreSQL
+  /// default) rejects trailing junk after the last identifier; when false, a
+  /// trailing dot yields an empty final element.
   pub(super) fn parse_ident(&self, arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
     if nullable(arg_li, 0) {
       return Ok(OwnedDatum::Null);
     }
     let raw = self.text_arg(arg_li, 0, "parse_ident")?;
-    let strict = arg_li.get(1).and_then(datum::as_bool).unwrap_or(false);
-    let mut part_li = Vec::new();
-    let mut current = String::new();
-    let mut iter = raw.chars().peekable();
-    let mut in_quote = false;
-    while let Some(ch) = iter.next() {
-      if in_quote {
-        if ch == '"' {
-          if iter.peek() == Some(&'"') {
-            let _ = iter.next();
-            current.push('"');
-          } else {
-            in_quote = false;
-          }
-        } else {
-          current.push(ch);
-        }
-      } else if ch == '"' {
-        in_quote = true;
-      } else if ch == '.' {
-        part_li.push(take(&mut current));
-      } else {
-        current.push(ch);
-      }
-    }
-    if in_quote || (strict && current.is_empty()) {
-      return Err(Error::InvalidArgument {
-        function: String::from("parse_ident"),
-        reason: "malformed qualified identifier",
-      });
-    }
-    part_li.push(current);
+    let strict = arg_li.get(1).and_then(datum::as_bool).unwrap_or(true);
+    let part_li = parse_ident_part_li(raw, strict).ok_or_else(|| Error::InvalidArgument {
+      function: String::from("parse_ident"),
+      reason: "malformed qualified identifier",
+    })?;
     let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
     SqlArray::from_text_slice(&ref_li)
       .map(OwnedDatum::Array)

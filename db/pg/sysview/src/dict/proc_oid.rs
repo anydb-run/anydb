@@ -83,4 +83,13 @@ pub static PROC_OID: phf::Map<&'static str, u32> = phf::phf_map! {
   "hashtextextended" => 11091,
   "percentile_cont" => 11092,
   "percentile_disc" => 11093,
+  "count" => 12_101,
+  "sum" => 12_102,
+  "avg" => 12_103,
+  "min" => 12_104,
+  "max" => 12_105,
+  "bool_and" => 12_106,
+  "bool_or" => 12_107,
+  "json_agg" => 12_108,
+  "jsonb_agg" => 12_109,
 };

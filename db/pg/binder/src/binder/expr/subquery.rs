@@ -136,18 +136,26 @@ impl<C: CatalogView> Binder<'_, C> {
       );
     }
     let key = self.cast_expr(key, SqlType::Int4, CastContext::Implicit)?;
+    // `int2vector` and `oidvector` are catalog vectors, not arrays: they keep a
+    // zero lower bound and a fixed element width, and their packed text form
+    // must not be read through the array accessor.
+    let (func, ret) = match base_ty {
+      SqlType::Int2Vector => (FuncId::Int2VectorGet, SqlType::Int2),
+      SqlType::OidVector => (FuncId::OidVectorGet, SqlType::Oid),
+      // Subscripting a concrete array yields its element type.
+      _ => (
+        FuncId::ArrayGet,
+        base_ty.array_element().unwrap_or(SqlType::AnyElement),
+      ),
+    };
     let start = self.plan.expr_arg_li.len();
     self.plan.expr_arg_li.push(base);
     self.plan.expr_arg_li.push(key);
     let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
     self.make_expr(
-      ExprNode::FuncCall {
-        id: FuncId::ArrayGet,
-        arg_li,
-      },
+      ExprNode::FuncCall { id: func, arg_li },
       ExprTy {
-        // Subscripting a concrete array yields its element type.
-        sql_type: base_ty.array_element().unwrap_or(SqlType::AnyElement),
+        sql_type: ret,
         nullable: true,
       },
     )

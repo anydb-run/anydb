@@ -10,7 +10,7 @@ use anydb_kv::{KvError, TiKvTxn, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
   Error, GcDrain, KeyValue, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem,
-  ZRangeBy, ZRangeCfg, ZScoreBound, decode_meta, meta_key, sub_key, version_end,
+  ZRangeBy, ZRangeCfg, ZSET_BCT_LEAF_MAX, ZScoreBound, decode_meta, meta_key, sub_key, version_end,
 };
 
 thread_local! {
@@ -152,7 +152,7 @@ fn queue_workload_keeps_the_tree_absent_until_a_rank_query() {
 }
 
 #[test]
-fn rank_queries_materialize_l1_l2_and_fold_sixteen_shards() {
+fn rank_queries_materialize_dynamic_leaf_anchors() {
   let f = fixture();
   let seed_li = scale_li(8_200);
   block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
@@ -168,15 +168,18 @@ fn rank_queries_materialize_l1_l2_and_fold_sixteen_shards() {
   let meta = f.meta(b"z").unwrap();
   assert!(meta.bct_enabled());
   let tree_li = f.tag_pair_li(meta.version, SubTag::Bct);
-  assert!(!tree_li.is_empty());
+  // 8_199 elements split into buckets of at most 4_096 rows: two full leaves
+  // plus the seven remaining elements.
+  assert_eq!(tree_li.len(), 3);
   let level_li: Vec<u8> = tree_li.iter().map(|(key, _)| key[27]).collect();
-  assert!(level_li.contains(&1));
-  assert!(level_li.contains(&2));
-  let shard_li: Vec<u8> = tree_li.iter().map(|(key, _)| key[32]).collect();
-  let mut shard_set = shard_li;
-  shard_set.sort_unstable();
-  shard_set.dedup();
-  assert_eq!(shard_set.len(), 16);
+  assert!(level_li.iter().all(|level| *level == 0));
+  let mut count_sum = 0_u64;
+  for (_, raw) in &tree_li {
+    let count = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+    assert!((1..=4_096).contains(&count));
+    count_sum += count;
+  }
+  assert_eq!(count_sum, 8_199);
 
   assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 8_199);
   assert_eq!(
@@ -367,7 +370,7 @@ fn rank_stays_exact_across_add_update_remove_and_pop() {
 }
 
 #[test]
-fn rank_trim_keeps_partial_bucket_shard_counts_exact() {
+fn rank_trim_keeps_partial_bucket_counts_exact() {
   let f = fixture();
   let mut seed_li: Vec<ZItem> = (0..4_100)
     .map(|idx| ZItem::new(0.0, format!("a{idx:05}").into_bytes()))
@@ -438,6 +441,80 @@ fn rank_trim_keeps_partial_bucket_shard_counts_exact() {
       b"b00003",
       b"b00004",
     ]
+  );
+}
+
+#[test]
+fn rebalance_keeps_splitting_an_oversized_left_half() {
+  let f = fixture();
+  block_on(f.store.zadd(b"z", &scale_li(8_200), ZAddCfg::default())).unwrap();
+  block_on(f.store.zrank(b"z", b"q00000")).unwrap();
+  assert!(f.meta(b"z").unwrap().bct_enabled());
+
+  // Nine thousand distinct scores inside the first bucket push it past
+  // `2 * ZSET_BCT_LEAF_MAX`; one median split still leaves an oversized left
+  // half that must keep splitting before the pass advances.
+  let extra_li: Vec<ZItem> = (0..9_000)
+    .map(|idx| {
+      ZItem::new(
+        f64::from(idx + 1) / 10_000.0,
+        format!("x{idx:05}").into_bytes(),
+      )
+    })
+    .collect();
+  block_on(f.store.zadd(b"z", &extra_li, ZAddCfg::default())).unwrap();
+
+  let meta = f.meta(b"z").unwrap();
+  let tree_li = f.tag_pair_li(meta.version, SubTag::Bct);
+  let mut count_sum = 0_u64;
+  for (_, raw) in &tree_li {
+    let count = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+    assert!(
+      count <= ZSET_BCT_LEAF_MAX,
+      "leaf still holds {count} elements"
+    );
+    count_sum += count;
+  }
+  assert_eq!(count_sum, 8_200 + 9_000);
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 8_200 + 9_000);
+}
+
+#[test]
+fn rebalance_merges_a_small_tail_into_its_left_neighbour() {
+  let f = fixture();
+  block_on(f.store.zadd(b"z", &scale_li(8_200), ZAddCfg::default())).unwrap();
+  block_on(f.store.zrank(b"z", b"q00000")).unwrap();
+
+  // Leave 296 rows in each of the first two buckets; the third bucket keeps the
+  // eight remaining rows. A left merge folds the tail into the first bucket.
+  let drop_a: Vec<Vec<u8>> = (0..3_800)
+    .map(|idx| format!("q{idx:05}").into_bytes())
+    .collect();
+  assert_eq!(block_on(f.store.zrem(b"z", &drop_a)).unwrap(), 3_800);
+  let drop_b: Vec<Vec<u8>> = (4_096..7_896)
+    .map(|idx| format!("q{idx:05}").into_bytes())
+    .collect();
+  assert_eq!(block_on(f.store.zrem(b"z", &drop_b)).unwrap(), 3_800);
+
+  let meta = f.meta(b"z").unwrap();
+  let tree_li = f.tag_pair_li(meta.version, SubTag::Bct);
+  assert_eq!(tree_li.len(), 1);
+  let count = u64::from_be_bytes(tree_li[0].1[8..16].try_into().unwrap());
+  assert_eq!(count, 600);
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 600);
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q07900"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    300
+  );
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q08199"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    599
   );
 }
 

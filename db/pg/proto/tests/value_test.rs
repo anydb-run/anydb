@@ -4,6 +4,8 @@
 mod array;
 #[path = "value/common.rs"]
 mod common;
+#[path = "value/record.rs"]
+mod record;
 #[path = "value/scalar.rs"]
 mod scalar;
 #[path = "value/temporal.rs"]

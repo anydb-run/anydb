@@ -379,9 +379,9 @@ impl SysPredicate {
 
 /// One resolved `(tenant, database)` scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Scope {
-  tenant: TenantId,
-  db: DatabaseId,
+pub(crate) struct Scope {
+  pub(crate) tenant: TenantId,
+  pub(crate) db: DatabaseId,
 }
 
 /// Cursor over one relation.
@@ -489,19 +489,29 @@ pub struct VirtualSysTableScan<'s, S: MetaSource> {
 }
 
 mod billing;
+mod billing_time;
 mod catalog_row;
+mod class_row;
 mod cluster;
 mod column_row;
+mod composite_row;
+mod dict_state;
 mod info_row;
 mod oid_state;
+mod policy_row;
 mod replication;
+pub(crate) mod rewrite;
 mod role_member;
+mod role_row;
 mod stream;
+mod stream_billing;
+mod timezone;
 mod type_row;
 
 pub(crate) use self::catalog_row::effective_index_li;
 pub use self::info_row::{billing_scan, count_row};
 use self::{
-  billing::*, catalog_row::*, cluster::*, column_row::*, info_row::*, oid_state::*, replication::*,
-  role_member::*, stream::*, type_row::*,
+  billing::*, billing_time::*, catalog_row::*, class_row::*, cluster::*, column_row::*,
+  info_row::*, oid_state::*, policy_row::*, replication::*, role_member::*, role_row::*,
+  stream_billing::*, type_row::*,
 };

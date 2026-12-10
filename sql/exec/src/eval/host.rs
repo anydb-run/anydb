@@ -21,6 +21,18 @@ pub trait SysViewHostSpi: SysViewProviderSpi + 'static {
     Err(Error::Invalid("regnamespace resolution is unavailable"))
   }
 
+  /// Resolves one name to an OID for a `regtype`, `regproc` or `regrole` cast.
+  fn resolve_reg_id(&self, target: SqlType, text: &str) -> Result<u32> {
+    let _ = (target, text);
+    Err(Error::Invalid("reg* name resolution is unavailable"))
+  }
+
+  /// Renders one OID as the catalog name of a `reg*` target type.
+  fn render_reg_name(&self, target: SqlType, oid: u32) -> Result<String> {
+    let _ = (target, oid);
+    Err(Error::Invalid("reg* name rendering is unavailable"))
+  }
+
   /// Reads one session or server setting.
   fn setting(&self, name: &str) -> Option<String>;
 
@@ -308,6 +320,16 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
   /// Resolves one schema spelling to its catalog identifier.
   pub fn resolve_namespace_id(&self, text: &str) -> Result<u32> {
     self.provider.resolve_namespace_id(text)
+  }
+
+  /// Resolves one `reg*` name to its catalog identifier.
+  pub fn resolve_reg_id(&self, target: SqlType, text: &str) -> Result<u32> {
+    self.provider.resolve_reg_id(target, text)
+  }
+
+  /// Renders one OID as the name of a `reg*` target type.
+  pub fn render_reg_name(&self, target: SqlType, oid: u32) -> Result<String> {
+    self.provider.render_reg_name(target, oid)
   }
 
   /// Renders the SQL type name of one runtime value.
@@ -650,87 +672,4 @@ pub(crate) fn next_plan_seq() -> u64 {
     seq.set(value.saturating_add(1));
     value
   })
-}
-
-fn compute_sys_flag_li(ir: &ExprIr<'_>) -> Vec<bool> {
-  let node_cnt = ir.node_li().len();
-  let mut flag_li = vec![false; node_cnt];
-  let mut state_li = vec![0_u8; node_cnt];
-  for index in 0..node_cnt {
-    compute_sys_flag(ir, ExprId(index as u32), &mut flag_li, &mut state_li, 0);
-  }
-  flag_li
-}
-
-fn compute_sys_flag(
-  ir: &ExprIr<'_>,
-  id: ExprId,
-  flag_li: &mut [bool],
-  state_li: &mut [u8],
-  depth: usize,
-) -> bool {
-  let index = id.index();
-  if index >= flag_li.len() || depth > EXPR_MAX_DEPTH {
-    return false;
-  }
-  match state_li.get(index).copied().unwrap_or(2) {
-    2 => return flag_li.get(index).copied().unwrap_or(false),
-    1 => return false,
-    _ => {}
-  }
-  if let Some(state) = state_li.get_mut(index) {
-    *state = 1;
-  }
-  let Some(node) = ir.node(id) else {
-    if let Some(state) = state_li.get_mut(index) {
-      *state = 2;
-    }
-    return false;
-  };
-  let next = depth.saturating_add(1);
-  let mut child_any = |child_li: &[ExprId]| {
-    child_li
-      .iter()
-      .any(|child| compute_sys_flag(ir, *child, flag_li, state_li, next))
-  };
-  let result = node_is_sys(node)
-    || match node {
-      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
-        compute_sys_flag(ir, *arg, flag_li, state_li, next)
-      }
-      ExprNode::Binary { left, right, .. }
-      | ExprNode::And(left, right)
-      | ExprNode::Or(left, right)
-      | ExprNode::IsDistinct { left, right, .. }
-      | ExprNode::NullIf(left, right) => {
-        compute_sys_flag(ir, *left, flag_li, state_li, next)
-          || compute_sys_flag(ir, *right, flag_li, state_li, next)
-      }
-      ExprNode::Case { when_li, default } => {
-        ir.arg_slice(when_li.clone()).is_some_and(&mut child_any)
-          || compute_sys_flag(ir, *default, flag_li, state_li, next)
-      }
-      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
-        ir.arg_slice(range.clone()).is_some_and(&mut child_any)
-      }
-      _ => false,
-    };
-  if let Some(flag) = flag_li.get_mut(index) {
-    *flag = result;
-  }
-  if let Some(state) = state_li.get_mut(index) {
-    *state = 2;
-  }
-  result
-}
-
-fn node_is_sys(node: &ExprNode) -> bool {
-  matches!(node, ExprNode::FuncCall { id, .. } if id.is_sys_func())
-    || matches!(
-      node,
-      ExprNode::Cast {
-        to: SqlType::Regclass | SqlType::Regnamespace,
-        ..
-      }
-    )
 }

@@ -408,8 +408,10 @@ impl<'a> Parser<'a> {
       }
       return self.parse_generic_stmt(start);
     }
-    let direct =
-      self.is_kw(word::TIME) || self.is_kw(word::ROLE) || self.is_kw(word::AUTHORIZATION);
+    let direct = self.is_kw(word::TIME)
+      || self.is_kw(word::ROLE)
+      || self.is_kw(word::AUTHORIZATION)
+      || self.is_kw(word::SCHEMA);
     let name = if self.is_kw(word::TIME) {
       self.bump()?;
       self.expect_word(word::ZONE)?;
@@ -426,6 +428,12 @@ impl<'a> Parser<'a> {
       };
       self.bump()?;
       let id = self.push_word_ident(keyword);
+      self.arena.push_list([id])
+    } else if self.is_kw(word::SCHEMA) {
+      // `SET SCHEMA 'name'` is PostgreSQL shorthand for setting
+      // `search_path`; the value follows without a `TO` token.
+      self.bump()?;
+      let id = self.push_word_ident(word::SCHEMA);
       self.arena.push_list([id])
     } else {
       self.parse_name_any()?
