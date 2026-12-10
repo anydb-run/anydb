@@ -199,7 +199,7 @@ impl<S: JsonBlobStore> JsonEngine<S> {
       if let Some(child) = container.get_index_usize(idx)
         && value_eq(child, target)
       {
-        return Ok(i64::try_from(idx).unwrap_or(-1));
+        return i64::try_from(idx).map_err(|_| Error::IndexRange);
       }
     }
     Ok(-1)

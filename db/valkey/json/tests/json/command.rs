@@ -25,15 +25,18 @@ fn binary_safe_keys_round_trip() {
 }
 
 #[test]
-fn root_path_is_normalized_and_omitted_path_reads_root() {
+fn omitted_and_root_paths_read_root() {
   let engine = engine();
-  assert!(set(&engine, b"k", ".", "1"));
+  assert!(set(&engine, b"k", "$", "1"));
   assert_eq!(
     block_on(engine.get(b"k", &[], &GetCfg::default())).unwrap(),
     Some("1".to_owned())
   );
-  assert_eq!(text(&engine, b"k", ".").as_deref(), Some("1"));
   assert_eq!(text(&engine, b"k", "$").as_deref(), Some("1"));
+  let err = block_on(engine.set(b"k", ".", b"1", SetCfg::default())).unwrap_err();
+  assert!(matches!(err, Error::Path(_)));
+  let err = block_on(engine.get(b"k", &["."], &GetCfg::default())).unwrap_err();
+  assert!(matches!(err, Error::Path(_)));
 }
 
 #[test]
@@ -243,8 +246,19 @@ fn object_string_boolean_and_clear_commands() {
 #[test]
 fn debug_and_resp_projections() {
   let engine = engine();
-  set(&engine, b"k", "$", r#"{"a":[1,{"b":2}]}"#);
-  assert!(block_on(engine.debug_memory(b"k", "$")).unwrap().unwrap() > 0);
+  let raw = r#"{"a":[1,{"b":2}]}"#;
+  set(&engine, b"k", "$", raw);
+  let stored = anydb_valkey_json::parse_document(raw).unwrap();
+  let memory = block_on(engine.debug_memory(b"k", "$")).unwrap();
+  assert_eq!(memory, Some(stored.as_bytes().len()));
+  let path = anydb_valkey_json::parse_path("$.a").unwrap();
+  let value = anydb_valkey_json::extract_path_refs(stored.as_ref(), &path)[0];
+  let mut bin = Vec::new();
+  value.write_root_bin(&mut bin);
+  assert_eq!(
+    block_on(engine.debug_memory(b"k", "$.a")).unwrap(),
+    Some(bin.len())
+  );
   assert_eq!(block_on(engine.debug_depth(b"k", "$")).unwrap(), Some(3));
   assert_eq!(block_on(engine.debug_fields(b"k", "$")).unwrap(), Some(4));
   let resp = block_on(engine.resp_li(b"k", &["$.a"]))
@@ -255,6 +269,41 @@ fn debug_and_resp_projections() {
     panic!("array expected");
   };
   assert_eq!(item_li.first(), Some(&JsonResp::Number("1".to_owned())));
+}
+
+#[test]
+fn debug_memory_matches_binary_length() {
+  let engine = engine();
+  let raw = r#"{"s":"héllo","i":-7,"n":1.25,"b":false,"z":null,"a":[1,"x",[true],{}],"o":{"k":[1,2],"e":[]}}"#;
+  set(&engine, b"k", "$", raw);
+  let stored = anydb_valkey_json::parse_document(raw).unwrap();
+  for path in [
+    "$",
+    "$.s",
+    "$.i",
+    "$.n",
+    "$.b",
+    "$.z",
+    "$.a",
+    "$.a[2]",
+    "$.a[3]",
+    "$.o",
+    "$.o.e",
+    "$.missing",
+  ] {
+    let parsed = anydb_valkey_json::parse_path(path).unwrap();
+    let val_li = anydb_valkey_json::extract_path_refs(stored.as_ref(), &parsed);
+    let expected = val_li.first().map(|val| {
+      let mut bin = Vec::new();
+      val.write_root_bin(&mut bin);
+      bin.len()
+    });
+    assert_eq!(
+      block_on(engine.debug_memory(b"k", path)).unwrap(),
+      expected,
+      "path {path}"
+    );
+  }
 }
 
 #[test]
@@ -320,6 +369,11 @@ fn malformed_documents_and_paths_fail() {
   let engine = engine();
   let err = block_on(engine.set(b"k", "$", b"{", SetCfg::default())).unwrap_err();
   assert!(matches!(err, Error::Text(_)));
-  let err = block_on(engine.get(b"k", &[".a"], &GetCfg::default())).unwrap_err();
-  assert!(matches!(err, Error::Path(_)));
+  for path in ["", ".", ".a"] {
+    let err = block_on(engine.get(b"k", &[path], &GetCfg::default())).unwrap_err();
+    assert!(
+      matches!(err, Error::Path(_)),
+      "path must be rejected: {path:?}"
+    );
+  }
 }

@@ -1,6 +1,6 @@
 //! JSON reply projection, diagnostics and text formatting.
 
-use anydb_base::{JsonbKind, JsonbValRef};
+use anydb_base::{JsonbContainer, JsonbKind, JsonbValRef};
 
 use crate::types::GetCfg;
 
@@ -40,34 +40,46 @@ pub(crate) fn type_name(val: JsonbValRef<'_>) -> &'static str {
 pub(crate) fn resp_of(val: JsonbValRef<'_>) -> JsonResp {
   match val.kind() {
     JsonbKind::Object => {
-      let Some(container) = val.as_container() else {
-        return JsonResp::Object(Vec::new());
-      };
-      let len = container.object_len().unwrap_or(0);
+      let container = val.as_container().expect("object kind exposes a container");
+      let len = container
+        .object_len()
+        .expect("object container reports its pair count");
       JsonResp::Object(
         (0..len)
-          .filter_map(|idx| {
-            container
+          .map(|idx| {
+            let (key, child) = container
               .object_pair(idx)
-              .map(|(key, child)| (key.to_owned(), resp_of(child)))
+              .expect("object index is in range");
+            (key.to_owned(), resp_of(child))
           })
           .collect(),
       )
     }
     JsonbKind::Array => {
-      let Some(container) = val.as_container() else {
-        return JsonResp::Array(Vec::new());
-      };
-      let len = container.array_len().unwrap_or(0);
+      let container = val.as_container().expect("array kind exposes a container");
+      let len = container
+        .array_len()
+        .expect("array container reports its length");
       JsonResp::Array(
         (0..len)
-          .filter_map(|idx| container.get_index_usize(idx).map(resp_of))
+          .map(|idx| {
+            resp_of(
+              container
+                .get_index_usize(idx)
+                .expect("array index is in range"),
+            )
+          })
           .collect(),
       )
     }
-    JsonbKind::String => JsonResp::Text(val.as_str().unwrap_or_default().to_owned()),
+    JsonbKind::String => JsonResp::Text(
+      val
+        .as_str()
+        .expect("validated jsonb string is utf-8")
+        .to_owned(),
+    ),
     JsonbKind::Number => JsonResp::Number(json_text(val)),
-    JsonbKind::Bool => JsonResp::Bool(val.as_bool().unwrap_or_default()),
+    JsonbKind::Bool => JsonResp::Bool(val.as_bool().expect("boolean kind carries a value")),
     JsonbKind::Null => JsonResp::Null,
   }
 }
@@ -80,18 +92,28 @@ pub(crate) fn depth_of(val: JsonbValRef<'_>) -> usize {
   };
   let child_depth = if let Some(len) = container.array_len() {
     (0..len)
-      .filter_map(|idx| container.get_index_usize(idx))
-      .map(depth_of)
-      .max()
-      .unwrap_or(0)
-  } else if let Some(len) = container.object_len() {
-    (0..len)
-      .filter_map(|idx| container.object_pair(idx))
-      .map(|(_, child)| depth_of(child))
-      .max()
-      .unwrap_or(0)
+      .map(|idx| {
+        depth_of(
+          container
+            .get_index_usize(idx)
+            .expect("array index is in range"),
+        )
+      })
+      .fold(0, usize::max)
   } else {
-    0
+    let len = container
+      .object_len()
+      .expect("container is either an array or an object");
+    (0..len)
+      .map(|idx| {
+        depth_of(
+          container
+            .object_pair(idx)
+            .expect("object index is in range")
+            .1,
+        )
+      })
+      .fold(0, usize::max)
   };
   child_depth + 1
 }
@@ -104,33 +126,111 @@ pub(crate) fn field_count(val: JsonbValRef<'_>) -> usize {
   };
   if let Some(len) = container.array_len() {
     (0..len)
-      .filter_map(|idx| container.get_index_usize(idx))
-      .map(|child| 1 + field_count(child))
-      .sum()
-  } else if let Some(len) = container.object_len() {
-    (0..len)
-      .filter_map(|idx| container.object_pair(idx))
-      .map(|(_, child)| 1 + field_count(child))
+      .map(|idx| {
+        1 + field_count(
+          container
+            .get_index_usize(idx)
+            .expect("array index is in range"),
+        )
+      })
       .sum()
   } else {
-    0
+    let len = container
+      .object_len()
+      .expect("container is either an array or an object");
+    (0..len)
+      .map(|idx| {
+        1 + field_count(
+          container
+            .object_pair(idx)
+            .expect("object index is in range")
+            .1,
+        )
+      })
+      .sum()
   }
 }
 
-/// Approximate memory footprint of one standalone value.
+/// Exact standalone binary document size of one value, computed from the
+/// validated container layout without materializing a write buffer.
 #[must_use]
 pub(crate) fn memory_of(val: JsonbValRef<'_>) -> usize {
-  let mut buf = Vec::new();
-  val.write_root_bin(&mut buf);
+  match val.kind() {
+    // Leading magic byte plus the standalone container block.
+    JsonbKind::Object | JsonbKind::Array => {
+      1 + container_bin_len(
+        val
+          .as_container()
+          .expect("container kind exposes a container"),
+      )
+    }
+    // Leading magic byte, scalar header and the single JEntry.
+    JsonbKind::Null | JsonbKind::Bool => 9,
+    JsonbKind::String => 9 + val.as_str().expect("validated jsonb string is utf-8").len(),
+    JsonbKind::Number => 9 + number_payload_len(val),
+  }
+}
+
+fn payload_len(val: JsonbValRef<'_>) -> usize {
+  match val.kind() {
+    JsonbKind::Object | JsonbKind::Array => container_bin_len(
+      val
+        .as_container()
+        .expect("container kind exposes a container"),
+    ),
+    JsonbKind::Null | JsonbKind::Bool => 0,
+    JsonbKind::String => val.as_str().expect("validated jsonb string is utf-8").len(),
+    JsonbKind::Number => number_payload_len(val),
+  }
+}
+
+fn number_payload_len(val: JsonbValRef<'_>) -> usize {
+  match val.as_i64() {
+    Some(_) => 8,
+    None => number_text_len(val),
+  }
+}
+
+fn container_bin_len(container: JsonbContainer<'_>) -> usize {
+  if let Some(len) = container.array_len() {
+    return 4
+      + len * 4
+      + (0..len)
+        .map(|idx| {
+          payload_len(
+            container
+              .get_index_usize(idx)
+              .expect("array index is in range"),
+          )
+        })
+        .sum::<usize>();
+  }
+  let len = container
+    .object_len()
+    .expect("container is either an array or an object");
+  4 + len * 8
+    + (0..len)
+      .map(|idx| {
+        let (key, child) = container
+          .object_pair(idx)
+          .expect("object index is in range");
+        key.len() + payload_len(child)
+      })
+      .sum::<usize>()
+}
+
+fn number_text_len(val: JsonbValRef<'_>) -> usize {
+  let mut buf = Vec::with_capacity(24);
+  val.write_json(&mut buf);
   buf.len()
 }
 
 /// Canonical compact JSON text of one value.
 #[must_use]
 pub(crate) fn json_text(val: JsonbValRef<'_>) -> String {
-  let mut buf = Vec::new();
-  val.write_json(&mut buf);
-  String::from_utf8(buf).unwrap_or_default()
+  let mut out = String::new();
+  val.write_json_string(&mut out);
+  out
 }
 
 /// Formats one value with the requested `JSON.GET` options.
@@ -144,7 +244,7 @@ pub(crate) fn format_value(val: JsonbValRef<'_>, cfg: &GetCfg) -> String {
 /// Text writer honoring indentation, newlines and spacing.
 pub(crate) struct Writer<'a> {
   cfg: &'a GetCfg,
-  out: Vec<u8>,
+  out: String,
   depth: usize,
 }
 
@@ -153,18 +253,18 @@ impl<'a> Writer<'a> {
   pub(crate) fn new(cfg: &'a GetCfg) -> Self {
     Self {
       cfg,
-      out: Vec::new(),
+      out: String::new(),
       depth: 0,
     }
   }
 
   #[inline]
   pub(crate) fn into_string(self) -> String {
-    String::from_utf8(self.out).unwrap_or_default()
+    self.out
   }
 
   pub(crate) fn begin_object(&mut self) {
-    self.out.push(b'{');
+    self.out.push('{');
     self.depth += 1;
   }
 
@@ -173,14 +273,14 @@ impl<'a> Writer<'a> {
     if !empty {
       self.newline_indent();
     }
-    self.out.push(b'}');
+    self.out.push('}');
   }
 
   pub(crate) fn member_key(&mut self, key: &str) {
     self.string(key, false);
-    self.out.push(b':');
+    self.out.push(':');
     let space = self.cfg.space.as_deref().unwrap_or("");
-    self.out.extend_from_slice(space.as_bytes());
+    self.out.push_str(space);
   }
 
   /// Emits the separator and indentation before the next member.
@@ -188,13 +288,13 @@ impl<'a> Writer<'a> {
     if *first {
       *first = false;
     } else {
-      self.out.push(b',');
+      self.out.push(',');
     }
     self.newline_indent();
   }
 
   pub(crate) fn value_li(&mut self, val_li: &[JsonbValRef<'_>]) {
-    self.out.push(b'[');
+    self.out.push('[');
     self.depth += 1;
     let mut first = true;
     for value in val_li {
@@ -205,23 +305,22 @@ impl<'a> Writer<'a> {
     if !first {
       self.newline_indent();
     }
-    self.out.push(b']');
+    self.out.push(']');
   }
 
   pub(crate) fn value(&mut self, val: JsonbValRef<'_>) {
     match val.kind() {
       JsonbKind::Object => {
-        let Some(container) = val.as_container() else {
-          self.out.extend_from_slice(b"{}");
-          return;
-        };
-        let len = container.object_len().unwrap_or(0);
+        let container = val.as_container().expect("object kind exposes a container");
+        let len = container
+          .object_len()
+          .expect("object container reports its pair count");
         self.begin_object();
         let mut first = true;
         for idx in 0..len {
-          let Some((key, child)) = container.object_pair(idx) else {
-            continue;
-          };
+          let (key, child) = container
+            .object_pair(idx)
+            .expect("object index is in range");
           self.before_member(&mut first);
           self.member_key(key);
           self.value(child);
@@ -229,18 +328,17 @@ impl<'a> Writer<'a> {
         self.end_object(first);
       }
       JsonbKind::Array => {
-        let Some(container) = val.as_container() else {
-          self.out.extend_from_slice(b"[]");
-          return;
-        };
-        let len = container.array_len().unwrap_or(0);
-        self.out.push(b'[');
+        let container = val.as_container().expect("array kind exposes a container");
+        let len = container
+          .array_len()
+          .expect("array container reports its length");
+        self.out.push('[');
         self.depth += 1;
         let mut first = true;
         for idx in 0..len {
-          let Some(child) = container.get_index_usize(idx) else {
-            continue;
-          };
+          let child = container
+            .get_index_usize(idx)
+            .expect("array index is in range");
           self.before_member(&mut first);
           self.value(child);
         }
@@ -248,24 +346,24 @@ impl<'a> Writer<'a> {
         if !first {
           self.newline_indent();
         }
-        self.out.push(b']');
+        self.out.push(']');
       }
       JsonbKind::String => {
-        let text = val.as_str().unwrap_or_default();
+        let text = val.as_str().expect("validated jsonb string is utf-8");
         self.string(text, self.cfg.noescape);
       }
-      _ => val.write_json(&mut self.out),
+      _ => val.write_json_string(&mut self.out),
     }
   }
 
   fn string(&mut self, text: &str, noescape: bool) {
-    self.out.push(b'"');
+    self.out.push('"');
     if noescape {
-      self.out.extend_from_slice(text.as_bytes());
+      self.out.push_str(text);
     } else {
       write_escaped(text, &mut self.out);
     }
-    self.out.push(b'"');
+    self.out.push('"');
   }
 
   fn newline_indent(&mut self) {
@@ -278,32 +376,31 @@ impl<'a> Writer<'a> {
     if newline.is_empty() && indent.is_empty() {
       return;
     }
-    self.out.extend_from_slice(newline.as_bytes());
+    self.out.push_str(newline);
     for _ in 0..self.depth {
-      self.out.extend_from_slice(indent.as_bytes());
+      self.out.push_str(indent);
     }
   }
 }
 
-fn write_escaped(text: &str, out: &mut Vec<u8>) {
+fn write_escaped(text: &str, out: &mut String) {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
   for ch in text.chars() {
     match ch {
-      '"' => out.extend_from_slice(b"\\\""),
-      '\\' => out.extend_from_slice(b"\\\\"),
-      '\n' => out.extend_from_slice(b"\\n"),
-      '\r' => out.extend_from_slice(b"\\r"),
-      '\t' => out.extend_from_slice(b"\\t"),
-      '\u{0008}' => out.extend_from_slice(b"\\b"),
-      '\u{000C}' => out.extend_from_slice(b"\\f"),
+      '"' => out.push_str("\\\""),
+      '\\' => out.push_str("\\\\"),
+      '\n' => out.push_str("\\n"),
+      '\r' => out.push_str("\\r"),
+      '\t' => out.push_str("\\t"),
+      '\u{0008}' => out.push_str("\\b"),
+      '\u{000C}' => out.push_str("\\f"),
       ch if ch < '\u{20}' => {
-        let code = ch as u32;
-        out.extend_from_slice(b"\\u00");
-        out.extend_from_slice(format!("{code:02x}").as_bytes());
+        let code = ch as usize;
+        out.push_str("\\u00");
+        out.push(char::from(HEX[code >> 4]));
+        out.push(char::from(HEX[code & 0x0f]));
       }
-      ch => {
-        let mut buf = [0_u8; 4];
-        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-      }
+      ch => out.push(ch),
     }
   }
 }

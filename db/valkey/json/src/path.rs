@@ -1,10 +1,9 @@
 //! RFC 9535 JSONPath parser.
 //!
 //! Only the standard `$` root grammar is accepted. The legacy dot-prefixed
-//! paths (`.a.b`, `a.b[0]`) are deliberately rejected instead of being
-//! translated, so one grammar and one evaluation cost cover every command.
-//! A caller may omit the path or pass the single root dot; both normalize to
-//! `$` before parsing.
+//! paths (`.a.b`, `a.b[0]`), the empty path and the single root dot are
+//! deliberately rejected instead of being translated, so one grammar and one
+//! evaluation cost cover every command.
 
 use core::str::from_utf8;
 
@@ -133,15 +132,9 @@ pub(crate) enum Literal {
   Text(String),
 }
 
-/// Parses one JSONPath query.
+/// Parses one JSONPath query. The trimmed query must start with `$`.
 pub fn parse_path(raw: &str) -> Result<JsonPath> {
-  let text = raw.trim();
-  let text = if text.is_empty() || text == "." {
-    "$"
-  } else {
-    text
-  };
-  Parser::new(text).parse()
+  Parser::new(raw.trim()).parse()
 }
 
 struct Parser<'a> {

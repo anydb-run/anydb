@@ -5,8 +5,10 @@
 //! engine and re-encodes the result. This keeps one path grammar while avoiding
 //! a second, mutable evaluator.
 
-use anydb_base::{JsonbDoc, JsonbRef, JsonbValRef};
-use sonic_rs::{JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, Object, Value};
+use anydb_base::{JsonbDoc, JsonbKind, JsonbValRef};
+use sonic_rs::{
+  Array, JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, Object, Value,
+};
 
 use crate::{
   error::{Error, Result},
@@ -18,9 +20,61 @@ pub(crate) fn parse_text(raw: &[u8]) -> Result<Value> {
   sonic_rs::from_slice(raw).map_err(|err| Error::Text(err.to_string()))
 }
 
-/// Converts a stored document into a mutable value.
+/// Converts a stored document into a mutable value by walking its typed
+/// container layout, without serializing and re-parsing the whole document.
 pub(crate) fn doc_value(doc: &JsonbDoc) -> Result<Value> {
-  parse_text(doc.to_json_string().as_bytes())
+  value_of(doc.as_ref().as_value())
+}
+
+fn value_of(val: JsonbValRef<'_>) -> Result<Value> {
+  match val.kind() {
+    JsonbKind::Object => {
+      let container = val.as_container().expect("object kind exposes a container");
+      let len = container
+        .object_len()
+        .expect("object container reports its pair count");
+      let mut object = Object::with_capacity(len);
+      for idx in 0..len {
+        let (key, child) = container
+          .object_pair(idx)
+          .expect("object index is in range");
+        object.insert(key, value_of(child)?);
+      }
+      Ok(Value::from(object))
+    }
+    JsonbKind::Array => {
+      let container = val.as_container().expect("array kind exposes a container");
+      let len = container
+        .array_len()
+        .expect("array container reports its length");
+      let mut array = Array::with_capacity(len);
+      for idx in 0..len {
+        array.push(value_of(
+          container
+            .get_index_usize(idx)
+            .expect("array index is in range"),
+        )?);
+      }
+      Ok(Value::from(array))
+    }
+    JsonbKind::String => Ok(Value::from(
+      val.as_str().expect("validated jsonb string is utf-8"),
+    )),
+    JsonbKind::Number => number_value(val),
+    JsonbKind::Bool => Ok(Value::from(
+      val.as_bool().expect("boolean kind carries a value"),
+    )),
+    JsonbKind::Null => Ok(Value::new_null()),
+  }
+}
+
+fn number_value(val: JsonbValRef<'_>) -> Result<Value> {
+  if let Some(int_val) = val.as_i64() {
+    return Ok(Value::from(int_val));
+  }
+  let mut buf = Vec::with_capacity(24);
+  val.write_json(&mut buf);
+  sonic_rs::from_slice(&buf).map_err(|err| Error::Text(err.to_string()))
 }
 
 /// Encodes a mutable value back into the stored binary form.
@@ -161,13 +215,7 @@ pub(crate) fn clear_value(value: &mut Value) -> bool {
 pub(crate) fn value_eq(left: JsonbValRef<'_>, right: JsonbValRef<'_>) -> bool {
   let mut left_bin = Vec::new();
   let mut right_bin = Vec::new();
-  left.write_root_bin(&mut left_bin);
-  right.write_root_bin(&mut right_bin);
-  match (
-    JsonbRef::from_bytes(&left_bin),
-    JsonbRef::from_bytes(&right_bin),
-  ) {
-    (Some(left), Some(right)) => left == right,
-    _ => false,
-  }
+  let left = left.write_root_bin_ref(&mut left_bin);
+  let right = right.write_root_bin_ref(&mut right_bin);
+  left == right
 }

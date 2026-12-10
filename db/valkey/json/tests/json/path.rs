@@ -5,9 +5,7 @@ use crate::support::{doc, eval_text};
 #[test]
 fn root_paths_address_the_document() {
   let doc = doc(r#"{"a":1,"b":[2,3]}"#);
-  let whole = r#"{"a":1,"b":[2,3]}"#;
-  assert_eq!(eval_text(&doc, "$"), vec![whole]);
-  assert_eq!(eval_text(&doc, "."), vec![whole]);
+  assert_eq!(eval_text(&doc, "$"), vec![r#"{"a":1,"b":[2,3]}"#]);
 }
 
 #[test]
@@ -85,7 +83,18 @@ fn quoted_selectors_and_filters_accept_utf8() {
 
 #[test]
 fn legacy_and_malformed_paths_are_rejected() {
-  for path in [".a", "a.b[0]", "$.", "$[", "$[?(@.x >)]", "$.a..", "$$"] {
+  for path in [
+    "",
+    " ",
+    ".",
+    ".a",
+    "a.b[0]",
+    "$.",
+    "$[",
+    "$[?(@.x >)]",
+    "$.a..",
+    "$$",
+  ] {
     assert!(parse_path(path).is_err(), "path must be rejected: {path}");
   }
 }
