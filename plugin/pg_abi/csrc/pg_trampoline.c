@@ -67,14 +67,14 @@ void *ExecutorEnd_hook = NULL;
 void *check_password_hook = NULL;
 
 /*
- * A mounted PluginHost enables cooperative interrupt polling: while at least one host is
- * active, the outermost call trampoline keeps PostgreSQL's `InterruptPending` set so
- * `CHECK_FOR_INTERRUPTS()` reaches `ProcessInterrupts()`. The original value is restored
- * when the outermost protected call ends, even after a `siglongjmp`.
+ * A mounted PluginHost enables cooperative interrupt polling: every protected call frame that
+ * runs with a host mounted adds one unit to the process-wide `InterruptPending` count, so
+ * `CHECK_FOR_INTERRUPTS()` reaches `ProcessInterrupts()`.  Each frame records whether it added a
+ * unit in an immutable local and subtracts exactly that unit when it ends, including through
+ * `siglongjmp`, so concurrent threads, nested calls and abnormal unwinds can neither clear the
+ * flag early nor leak it at a non-zero value.
  */
 static _Thread_local int anydb_tls_host_depth = 0;
-static _Thread_local int anydb_tls_interrupt_depth = 0;
-static _Thread_local int anydb_tls_interrupt_saved = 0;
 /* Outermost protected call frame, used by check_stack_depth() to bound C recursion. */
 static _Thread_local uintptr_t anydb_tls_stack_base = 0;
 static _Thread_local int anydb_tls_call_depth = 0;
@@ -89,23 +89,33 @@ void anydb_abi_host_leave(void) {
 
 uintptr_t anydb_abi_stack_base(void) { return anydb_tls_stack_base; }
 
-static void anydb_interrupt_region_enter(void) {
-  if (anydb_tls_interrupt_depth == 0) {
-    anydb_tls_interrupt_saved = InterruptPending;
+/* Returns 1 when this frame contributes one unit to `InterruptPending`. */
+static int anydb_interrupt_region_enter(void) {
+  if (anydb_tls_host_depth <= 0) {
+    return 0;
   }
-  anydb_tls_interrupt_depth++;
-  if (anydb_tls_host_depth > 0) {
-    InterruptPending = 1;
+  __atomic_add_fetch(&InterruptPending, 1, __ATOMIC_ACQ_REL);
+  return 1;
+}
+
+static void anydb_interrupt_region_leave(int armed) {
+  if (armed != 0) {
+    __atomic_sub_fetch(&InterruptPending, 1, __ATOMIC_ACQ_REL);
   }
 }
 
-static void anydb_interrupt_region_leave(void) {
-  if (anydb_tls_interrupt_depth <= 0) {
-    return;
+/* Records the outermost jump frame as the stack base for check_stack_depth(). */
+static void anydb_call_frame_enter(sigjmp_buf *jmp) {
+  if (anydb_tls_call_depth == 0) {
+    anydb_tls_stack_base = (uintptr_t)jmp;
   }
-  anydb_tls_interrupt_depth--;
-  if (anydb_tls_interrupt_depth == 0) {
-    InterruptPending = anydb_tls_interrupt_saved;
+  anydb_tls_call_depth++;
+}
+
+static void anydb_call_frame_leave(void) {
+  anydb_tls_call_depth--;
+  if (anydb_tls_call_depth == 0) {
+    anydb_tls_stack_base = 0;
   }
 }
 
@@ -113,32 +123,24 @@ uintptr_t anydb_abi_call_v1(pg_v1_fn fn, void *fcinfo, int *jumped) {
   sigjmp_buf local_jmp;
   sigjmp_buf *prev_tls = anydb_tls_jmp_stack;
   sigjmp_buf *prev_global = PG_exception_stack;
-  if (anydb_tls_call_depth == 0) {
-    anydb_tls_stack_base = (uintptr_t)&local_jmp;
-  }
-  anydb_tls_call_depth++;
-  anydb_interrupt_region_enter();
+  /* Set before sigsetjmp and never reassigned, so siglongjmp preserves it. */
+  const int armed = anydb_interrupt_region_enter();
+  anydb_call_frame_enter(&local_jmp);
   anydb_tls_jmp_stack = &local_jmp;
   PG_exception_stack = &local_jmp;
   if (sigsetjmp(local_jmp, 0) == 0) {
     uintptr_t res = fn(fcinfo);
     anydb_tls_jmp_stack = prev_tls;
     PG_exception_stack = prev_global;
-    anydb_interrupt_region_leave();
-    anydb_tls_call_depth--;
-    if (anydb_tls_call_depth == 0) {
-      anydb_tls_stack_base = 0;
-    }
+    anydb_interrupt_region_leave(armed);
+    anydb_call_frame_leave();
     *jumped = 0;
     return res;
   }
   anydb_tls_jmp_stack = prev_tls;
   PG_exception_stack = prev_global;
-  anydb_interrupt_region_leave();
-  anydb_tls_call_depth--;
-  if (anydb_tls_call_depth == 0) {
-    anydb_tls_stack_base = 0;
-  }
+  anydb_interrupt_region_leave(armed);
+  anydb_call_frame_leave();
   *jumped = 1;
   return 0;
 }
@@ -152,19 +154,22 @@ int anydb_abi_call_init(void (*fn)(void)) {
   sigjmp_buf local_jmp;
   sigjmp_buf *prev_tls = anydb_tls_jmp_stack;
   sigjmp_buf *prev_global = PG_exception_stack;
-  anydb_interrupt_region_enter();
+  const int armed = anydb_interrupt_region_enter();
+  anydb_call_frame_enter(&local_jmp);
   anydb_tls_jmp_stack = &local_jmp;
   PG_exception_stack = &local_jmp;
   if (sigsetjmp(local_jmp, 0) == 0) {
     fn();
     anydb_tls_jmp_stack = prev_tls;
     PG_exception_stack = prev_global;
-    anydb_interrupt_region_leave();
+    anydb_interrupt_region_leave(armed);
+    anydb_call_frame_leave();
     return 0;
   }
   anydb_tls_jmp_stack = prev_tls;
   PG_exception_stack = prev_global;
-  anydb_interrupt_region_leave();
+  anydb_interrupt_region_leave(armed);
+  anydb_call_frame_leave();
   return 1;
 }
 

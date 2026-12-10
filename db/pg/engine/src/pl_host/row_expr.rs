@@ -82,6 +82,7 @@ impl EmbedRowEval {
       backend_pid: req.backend_pid,
       budget: req.budget,
       now_micro: req.now_micro,
+      abort: None,
     });
     let sys_host = build_sys_host_for_part(PartSysHostReq {
       engine: req.engine.as_ref(),
@@ -93,6 +94,7 @@ impl EmbedRowEval {
       budget: req.budget,
       listening_channel_li: &req.listening_channel_li,
       udf_eval: Some(&udf_eval),
+      abort: None,
     });
     Self {
       catalog: req.catalog,

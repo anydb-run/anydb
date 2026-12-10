@@ -5,6 +5,7 @@ use core::{cell::RefCell, time::Duration};
 use anydb_kv::KvClient;
 use anydb_plpgsql::ParamMode;
 use anydb_sysview::{GucWrite, SequenceState};
+use hio_sync::AbortToken;
 
 use super::{prelude::*, *};
 use crate::pl_host::{SqlUdfEval, SqlUdfReq, build_udf_def};
@@ -522,6 +523,8 @@ pub(crate) struct PartSysHostReq<'a, B: KvClient> {
   pub(crate) budget: TimeoutBudget,
   pub(crate) listening_channel_li: &'a [String],
   pub(crate) udf_eval: Option<&'a Rc<SqlUdfEval>>,
+  /// Cancellation token of the statement owning this host, if any.
+  pub(crate) abort: Option<AbortToken>,
 }
 
 /// Builds a system function host from explicit session inputs, without a `BridgeCtx`.
@@ -540,6 +543,7 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
     budget,
     listening_channel_li,
     udf_eval,
+    abort,
   } = req;
   let source = build_snapshot_source(engine, auth, catalog);
   let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
@@ -580,9 +584,12 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
     host_guc.sync_guc_to_abi(name, value);
   });
   let plugin_reg = build_plugin_reg_for_query(engine, auth.tenant_id, auth.db_id, udf_eval, guc);
-  let host = SysEvalHost::new(PgSysViewProvider::new(sys_ctx, source))
+  let mut host = SysEvalHost::new(PgSysViewProvider::new(sys_ctx, source))
     .with_plugin_reg(plugin_reg)
     .with_guc_cb(guc_cb);
+  if let Some(abort) = abort {
+    host = host.with_abort(abort);
+  }
   Rc::new(host)
 }
 
@@ -602,6 +609,7 @@ pub(super) fn build_sys_host_with_pl<B: KvClient>(
     backend_pid: ctx.backend_pid,
     budget: ctx.budget,
     now_micro: ctx.stmt_now_micro,
+    abort: Some(ctx.abort.clone()),
   });
   let host_guc = Rc::clone(&ctx.engine.plugin_host);
   let staged_guc = Rc::clone(&ctx.guc_update_li);

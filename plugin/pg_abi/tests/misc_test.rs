@@ -1,10 +1,30 @@
 //! Cooperative cancellation and C stack-depth guards for native extensions.
 
+use core::{ffi::c_int, ptr::read_volatile};
+use std::thread;
+
 use anydb_base::{DatabaseId, OwnedDatum, SQLSTATE_QUERY_CANCELED, SqlType, TenantId};
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
 use anydb_pg_err::SQLSTATE_STATEMENT_TOO_COMPLEX;
 use anydb_plugin_spi::{LocalPluginCallCtx, PluginFuncDef, PluginRegistry, PluginVolatility};
 use hio_sync::AbortSource;
+
+/// Stack size the stack-depth probe needs: it recurses past the 2 MiB guard.
+const TEST_STACK: usize = 8 * 1024 * 1024;
+
+unsafe extern "C" {
+  /// Process-wide cooperative interrupt flag owned by the C trampoline.
+  static InterruptPending: c_int;
+}
+
+/// Reads the process-wide interrupt flag shared with the C trampoline.
+///
+/// The test binary runs this file's only test, so no other call can mutate the
+/// counter while it is observed.
+fn interrupt_pending() -> c_int {
+  // SAFETY: `InterruptPending` is a live `int` global exported by the C trampoline.
+  unsafe { read_volatile(&raw const InterruptPending) }
+}
 
 /// Loads one no-argument fixture function returning `int4`.
 fn load_probe(abi: &mut PgAbiHost, so_path: &str, symbol: &'static str) -> PluginFuncDef {
@@ -37,93 +57,118 @@ fn fixture() -> Option<(PgAbiHost, String)> {
 }
 
 #[test]
-fn mounted_host_sets_interrupt_pending_and_restores_it_after_the_call() {
+fn interrupt_pending_tracks_the_host_and_returns_to_zero_after_unwinding() {
+  thread::Builder::new()
+    .stack_size(TEST_STACK)
+    .spawn(verify_interrupt_pending_balance)
+    .expect("spawn the interrupt test thread")
+    .join()
+    .expect("the interrupt test thread panicked");
+}
+
+fn verify_interrupt_pending_balance() {
   let Some((mut abi, path)) = fixture() else {
     return;
   };
-  let probe = load_probe(&mut abi, &path, "interrupt_pending_probe");
+  assert_eq!(interrupt_pending(), 0, "no call frame is armed yet");
+
+  let pending_probe = load_probe(&mut abi, &path, "interrupt_pending_probe");
   let mut host = LocalPluginCallCtx::default();
   assert_eq!(
-    probe
+    pending_probe
       .eval_scalar(&[], &mut host)
       .expect("a mounted host must set InterruptPending"),
     OwnedDatum::Int4(1)
   );
-}
+  assert_eq!(
+    interrupt_pending(),
+    0,
+    "a normal return must restore InterruptPending"
+  );
 
-#[test]
-fn check_for_interrupts_observes_a_real_abort_token() {
-  let Some((mut abi, path)) = fixture() else {
-    return;
-  };
-  let probe = load_probe(&mut abi, &path, "check_interrupts_probe");
+  let check_probe = load_probe(&mut abi, &path, "check_interrupts_probe");
   let source = AbortSource::new();
   let token = source.token();
-  let mut host = LocalPluginCallCtx::new(None, Some(&token));
-
+  let mut abort_host = LocalPluginCallCtx::new(None, Some(&token));
   assert_eq!(
-    probe
-      .eval_scalar(&[], &mut host)
+    check_probe
+      .eval_scalar(&[], &mut abort_host)
       .expect("an un-aborted host returns normally"),
     OwnedDatum::Int4(1)
   );
+  assert_eq!(
+    interrupt_pending(),
+    0,
+    "a normal CHECK_FOR_INTERRUPTS call must restore InterruptPending"
+  );
 
   source.abort();
-  let error = probe
-    .eval_scalar(&[], &mut host)
+  let error = check_probe
+    .eval_scalar(&[], &mut abort_host)
     .expect_err("CHECK_FOR_INTERRUPTS must raise query_canceled");
   assert_eq!(error.sqlstate, SQLSTATE_QUERY_CANCELED);
-}
-
-#[test]
-fn process_interrupts_queries_the_active_host() {
-  let Some((mut abi, path)) = fixture() else {
-    return;
-  };
-  let probe = load_probe(&mut abi, &path, "process_interrupts_probe");
-  let source = AbortSource::new();
-  let token = source.token();
-  let mut host = LocalPluginCallCtx::new(None, Some(&token));
-
   assert_eq!(
-    probe
+    interrupt_pending(),
+    0,
+    "a cancellation siglongjmp must restore InterruptPending"
+  );
+
+  let process_probe = load_probe(&mut abi, &path, "process_interrupts_probe");
+  assert_eq!(
+    process_probe
       .eval_scalar(&[], &mut host)
       .expect("ProcessInterrupts without an abort returns normally"),
     OwnedDatum::Int4(1)
   );
+  assert_eq!(
+    interrupt_pending(),
+    0,
+    "a normal ProcessInterrupts call must restore InterruptPending"
+  );
 
-  source.abort();
-  let error = probe
-    .eval_scalar(&[], &mut host)
+  let error = process_probe
+    .eval_scalar(&[], &mut abort_host)
     .expect_err("ProcessInterrupts must raise after abort");
   assert_eq!(error.sqlstate, SQLSTATE_QUERY_CANCELED);
-}
+  assert_eq!(
+    interrupt_pending(),
+    0,
+    "a ProcessInterrupts siglongjmp must restore InterruptPending"
+  );
 
-#[test]
-fn runaway_c_recursion_hits_the_stack_depth_limit() {
-  let Some((mut abi, path)) = fixture() else {
-    return;
-  };
   let shallow = load_probe(&mut abi, &path, "stack_depth_ok");
   let recursive = load_probe(&mut abi, &path, "stack_depth_probe");
-  let mut host = LocalPluginCallCtx::default();
-
   assert_eq!(
     shallow
       .eval_scalar(&[], &mut host)
       .expect("a shallow C frame passes the depth check"),
     OwnedDatum::Int4(1)
   );
+  assert_eq!(
+    interrupt_pending(),
+    0,
+    "a shallow depth check must restore InterruptPending"
+  );
 
   let error = recursive
     .eval_scalar(&[], &mut host)
     .expect_err("deep C recursion must raise statement_too_complex");
   assert_eq!(error.sqlstate, SQLSTATE_STATEMENT_TOO_COMPLEX);
+  assert_eq!(
+    interrupt_pending(),
+    0,
+    "a stack-depth siglongjmp must restore InterruptPending"
+  );
 
   assert_eq!(
     shallow
       .eval_scalar(&[], &mut host)
       .expect("the trampoline recovers after the unwind"),
     OwnedDatum::Int4(1)
+  );
+  assert_eq!(
+    interrupt_pending(),
+    0,
+    "the trampoline must stay balanced after recovering"
   );
 }
