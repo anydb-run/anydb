@@ -492,11 +492,15 @@ mod billing;
 mod catalog_row;
 mod cluster;
 mod column_row;
+mod composite_row;
+mod dict_state;
 mod info_row;
 mod oid_state;
 mod replication;
+mod rewrite;
 mod role_member;
 mod stream;
+mod timezone;
 mod type_row;
 
 pub(crate) use self::catalog_row::effective_index_li;

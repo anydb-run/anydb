@@ -151,6 +151,7 @@ func_table! {
   JsonbSet => "jsonb_set", [SqlType::Jsonb, SqlType::AnyElement, SqlType::Jsonb], SqlType::Jsonb, true;
   JsonbInsert => "jsonb_insert", [SqlType::Jsonb, SqlType::AnyElement, SqlType::Jsonb], SqlType::Jsonb, true;
   JsonbStripNulls => "jsonb_strip_nulls", [SqlType::Jsonb], SqlType::Jsonb, false;
+  JsonStripNulls => "json_strip_nulls", [SqlType::Json], SqlType::Json, false;
   ToJsonb => "to_jsonb", [SqlType::AnyElement], SqlType::Jsonb, false;
   ToJson => "to_json", [SqlType::AnyElement], SqlType::Json, false;
   ArrayGet => "array_get", [SqlType::AnyArray, SqlType::Int4], SqlType::AnyElement, false;

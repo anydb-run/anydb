@@ -192,6 +192,19 @@ pub fn snapshot_oid_map<S: MetaSource>(source: &S, ctx: &SysContext) -> DerivedO
   out
 }
 
+/// Composite type OID of a table row (`pg_class.reltype`).
+///
+/// The value is a pure function of the table OID, so a point lookup can answer
+/// `pg_class.reltype` without materializing the derived-OID snapshot.
+pub fn derived_rel_type(table_oid: u32) -> u32 {
+  seed(0x72, table_oid, 0).max(OID_START)
+}
+
+/// OID of the synthetic `_RETURN` rule attached to a view.
+pub fn derived_rule_oid(view_id: u32) -> u32 {
+  seed(0x52, view_id, 0).max(OID_START)
+}
+
 /// Collects every stored catalog OID that a derived value must not reuse.
 fn reserve_stored_oid_li<S: MetaSource>(
   source: &S,

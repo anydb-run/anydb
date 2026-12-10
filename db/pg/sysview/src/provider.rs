@@ -163,6 +163,16 @@ impl SysViewHostSpi for PgSysViewProvider {
       .ok_or_else(|| ExecError::UnknownRelation(text.to_owned()))
   }
 
+  fn resolve_reg_id(&self, target: SqlType, text: &str) -> ExecResult<u32> {
+    let eval = SysFuncEval::new(&self.ctx, &self.source);
+    eval.resolve_reg_id(target, text).map_err(to_exec_error)
+  }
+
+  fn render_reg_name(&self, target: SqlType, oid: u32) -> ExecResult<String> {
+    let eval = SysFuncEval::new(&self.ctx, &self.source);
+    eval.render_reg_name(target, oid).map_err(to_exec_error)
+  }
+
   fn resolve_namespace_id(&self, text: &str) -> ExecResult<u32> {
     let trimmed = text.trim();
     if let Ok(oid) = trimmed.parse::<u32>() {

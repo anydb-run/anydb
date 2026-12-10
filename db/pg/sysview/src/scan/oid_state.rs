@@ -1,3 +1,5 @@
+use anydb_base::SqlArray;
+
 use super::*;
 
 /// Point lookup of one column default by its own derived OID.
@@ -453,12 +455,12 @@ pub(super) fn db_role_setting_row_li<S: MetaSource>(
     let mut db_index = 0;
     while let Some(db) = source.database_at(scope.tenant, db_index) {
       if ctx.session.admits(scope.tenant, db.db_id)
-        && let Some(config) = ceiling_config(&db.timeout_ceiling)
+        && let Some(setting_li) = ceiling_setting_li(&db.timeout_ceiling)
       {
         row_li.push(vec![
           datum::oid(db.pg_oid),
           datum::oid(0),
-          datum::text(config),
+          text_array(&setting_li),
         ]);
       }
       db_index += 1;
@@ -467,11 +469,11 @@ pub(super) fn db_role_setting_row_li<S: MetaSource>(
   for tenant in role_tenant_li(ctx, source, scope_li) {
     let mut role_index = 0;
     while let Some(role) = source.role_at(tenant, role_index) {
-      if let Some(config) = ceiling_config(&role.timeout_ceiling) {
+      if let Some(setting_li) = ceiling_setting_li(&role.timeout_ceiling) {
         row_li.push(vec![
           datum::oid(0),
           datum::oid(role.pg_oid),
-          datum::text(config),
+          text_array(&setting_li),
         ]);
       }
       role_index += 1;
@@ -482,8 +484,8 @@ pub(super) fn db_role_setting_row_li<S: MetaSource>(
 
 /// Renders the non-zero fields of one ceiling as a `pg_db_role_setting`
 /// configuration list.
-pub(super) fn ceiling_config(ceiling: &TimeoutCeiling) -> Option<String> {
-  let mut config = String::new();
+pub(super) fn ceiling_setting_li(ceiling: &TimeoutCeiling) -> Option<Vec<String>> {
+  let mut setting_li = Vec::new();
   for (name, value) in [
     ("statement_timeout", ceiling.statement_ms),
     ("transaction_timeout", ceiling.transaction_ms),
@@ -495,13 +497,16 @@ pub(super) fn ceiling_config(ceiling: &TimeoutCeiling) -> Option<String> {
     ("idle_session_timeout", ceiling.idle_session_ms),
   ] {
     if value > 0 {
-      if !config.is_empty() {
-        config.push_str(", ");
-      }
-      let _ = write!(config, "{name}={value}");
+      setting_li.push(format!("{name}={value}"));
     }
   }
-  (!config.is_empty()).then_some(config)
+  (!setting_li.is_empty()).then_some(setting_li)
+}
+
+/// Packs one text list into a PostgreSQL `text[]` cell.
+fn text_array(item_li: &[String]) -> OwnedDatum {
+  let ref_li: Vec<&str> = item_li.iter().map(String::as_str).collect();
+  SqlArray::from_text_slice(&ref_li).map_or(OwnedDatum::Null, OwnedDatum::Array)
 }
 
 /// PostgreSQL OID of one catalog role, falling back to the role identifier.

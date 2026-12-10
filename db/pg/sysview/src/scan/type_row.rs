@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+  composite_row::{name_array, oid_array},
+  *,
+};
+use crate::oid::derived_rel_type;
 
 /// One user-defined enum type, and optionally its array type, as `pg_type` rows.
 pub(super) fn enum_type_row(item: &EnumTypeMeta, array: bool) -> Row {
@@ -108,13 +112,6 @@ pub(super) fn operator_row(row: &dict::PgOperatorRow) -> Row {
 }
 
 pub(super) fn proc_row(row: &dict::PgProcRow) -> Row {
-  let mut arg_text = String::new();
-  for (slot, oid) in row.arg_li.iter().enumerate() {
-    if slot != 0 {
-      arg_text.push(' ');
-    }
-    let _ = write!(arg_text, "{oid}");
-  }
   vec![
     datum::oid(row.oid),
     datum::text(row.name),
@@ -135,7 +132,7 @@ pub(super) fn proc_row(row: &dict::PgProcRow) -> Row {
     datum::int(row.arg_li.len() as i64),
     datum::int(0),
     datum::oid(row.rettype),
-    datum::text(arg_text),
+    oid_array(row.arg_li, 0),
     OwnedDatum::Null,
     OwnedDatum::Null,
     OwnedDatum::Null,
@@ -149,50 +146,12 @@ pub(super) fn proc_row(row: &dict::PgProcRow) -> Row {
   ]
 }
 
-pub(super) fn format_pg_text_array(item_li: &[String]) -> OwnedDatum {
-  if item_li.is_empty() || item_li.iter().all(String::is_empty) {
-    return OwnedDatum::Null;
-  }
-  let mut out = String::from("{");
-  for (slot, item) in item_li.iter().enumerate() {
-    if slot != 0 {
-      out.push(',');
-    }
-    let needs_quote = item.is_empty()
-      || item
-        .chars()
-        .any(|ch| ch.is_ascii_whitespace() || matches!(ch, ',' | '{' | '}' | '"' | '\\'));
-    if needs_quote {
-      out.push('"');
-      for ch in item.chars() {
-        if ch == '"' || ch == '\\' {
-          out.push('\\');
-        }
-        out.push(ch);
-      }
-      out.push('"');
-    } else {
-      out.push_str(item);
-    }
-  }
-  out.push('}');
-  datum::text(out)
-}
-
 pub(super) fn routine_row(row: &RoutineMeta) -> Row {
-  let mut arg_text = String::new();
-  for (slot, oid) in row.arg_ty_li.iter().enumerate() {
-    if slot != 0 {
-      arg_text.push(' ');
-    }
-    let _ = write!(arg_text, "{oid}");
-  }
   let namespace_oid = if row.namespace_oid == 0 {
     2_200
   } else {
     row.namespace_oid
   };
-  let arg_name_text = format_pg_text_array(&row.arg_name_li);
   vec![
     datum::oid(row.oid),
     datum::text(row.name.as_str()),
@@ -213,10 +172,10 @@ pub(super) fn routine_row(row: &RoutineMeta) -> Row {
     datum::int(row.arg_ty_li.len() as i64),
     datum::int(0),
     datum::oid(row.rettype),
-    datum::text(arg_text),
+    oid_array(&row.arg_ty_li, 0),
     OwnedDatum::Null,
     OwnedDatum::Null,
-    arg_name_text,
+    name_array(&row.arg_name_li),
     OwnedDatum::Null,
     OwnedDatum::Null,
     datum::text(row.src.as_str()),
@@ -261,9 +220,13 @@ pub(super) fn table_row_as<S: MetaSource>(
   schema: &str,
 ) -> Option<(Row, usize)> {
   match row_ctx.kind {
-    CatalogKind::Class => {
-      (inner == 0).then(|| (class_row(row_ctx.source, row_ctx.scope.tenant, table), 1))
-    }
+    CatalogKind::Class => (inner == 0).then(|| {
+      let rel_type = derived_rel_type(table.meta.pg_oid);
+      (
+        class_row(row_ctx.source, row_ctx.scope.tenant, table, rel_type),
+        1,
+      )
+    }),
     CatalogKind::Attribute => attribute_row(row_ctx.source, row_ctx.scope, table, inner),
     CatalogKind::Index => index_row(table, inner, row_ctx.oid_map),
     CatalogKind::IndexView => {
@@ -369,6 +332,7 @@ pub(super) struct ClassEntry<'a> {
   pub(super) oid: u32,
   pub(super) name: &'a str,
   pub(super) schema_id: SchemaId,
+  pub(super) rel_type: u32,
   pub(super) relowner: u32,
   pub(super) relam: u32,
   pub(super) relfilenode: i64,
@@ -388,7 +352,7 @@ pub(super) fn build_class_row(entry: ClassEntry<'_>) -> Row {
     datum::oid(entry.oid),
     datum::text(entry.name),
     datum::oid(schema_pg_oid(entry.schema_id)),
-    datum::oid(0),
+    datum::oid(entry.rel_type),
     datum::oid(0),
     datum::oid(entry.relowner),
     datum::oid(entry.relam),
@@ -424,7 +388,12 @@ pub(super) fn build_class_row(entry: ClassEntry<'_>) -> Row {
   ]
 }
 
-pub(super) fn class_row<S: MetaSource>(source: &S, tenant: TenantId, table: &TableSnapshot) -> Row {
+pub(super) fn class_row<S: MetaSource>(
+  source: &S,
+  tenant: TenantId,
+  table: &TableSnapshot,
+  rel_type: u32,
+) -> Row {
   let meta = &table.meta;
   let live_col_cnt = meta.column_li.iter().filter(|col| !col.dropped).count();
   let check_cnt = meta
@@ -436,6 +405,7 @@ pub(super) fn class_row<S: MetaSource>(source: &S, tenant: TenantId, table: &Tab
     oid: meta.pg_oid,
     name: meta.name.as_str(),
     schema_id: meta.schema_id,
+    rel_type,
     relowner: oid_state::role_pg_oid(source, tenant, meta.owner),
     relam: 2,
     relfilenode: meta.phys_table_id,
@@ -471,6 +441,7 @@ pub(super) fn index_class_row<S: MetaSource>(
     oid: index.pg_oid,
     name: index.name.as_str(),
     schema_id: table.schema_id,
+    rel_type: 0,
     relowner: oid_state::role_pg_oid(source, tenant, table.owner),
     relam: 403,
     relfilenode: 0,
@@ -491,6 +462,7 @@ pub(super) fn view_class_row<S: MetaSource>(source: &S, scope: Scope, view: &Vie
     oid: view.view_id,
     name: view.name.as_str(),
     schema_id: view.schema_id,
+    rel_type: 0,
     relowner: oid_state::owner_pg_oid(source, scope, view.schema_id),
     relam: 0,
     relfilenode: 0,
@@ -516,6 +488,7 @@ pub(super) fn sequence_class_row<S: MetaSource>(
     oid,
     name: sequence.name.as_str(),
     schema_id: sequence.schema_id,
+    rel_type: 0,
     relowner: oid_state::owner_pg_oid(source, scope, sequence.schema_id),
     relam: 0,
     relfilenode: 0,
@@ -643,7 +616,8 @@ pub(super) fn class_row_li<S: MetaSource>(
   for scope in scope_li {
     let mut table_idx = 0;
     while let Some(table) = source.table_at(scope.tenant, scope.db, table_idx) {
-      out.push(class_row(source, scope.tenant, &table));
+      let rel_type = derived_rel_type(table.meta.pg_oid);
+      out.push(class_row(source, scope.tenant, &table, rel_type));
       for (idx, _) in effective_index_li(&table, &oid_map) {
         out.push(index_class_row(source, scope.tenant, &table.meta, &idx));
       }
@@ -680,6 +654,7 @@ fn system_class_row(spec: &RelationSpec) -> Row {
     } else {
       SchemaId::new(u64::MAX)
     },
+    rel_type: 0,
     relowner: 10,
     relam: if matches!(spec.kind, RelKind::Table) {
       2

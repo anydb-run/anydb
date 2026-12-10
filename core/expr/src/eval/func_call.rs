@@ -225,6 +225,7 @@ pub(crate) fn call<'a>(
     | FuncId::JsonbSet
     | FuncId::JsonbInsert
     | FuncId::JsonbStripNulls
+    | FuncId::JsonStripNulls
     | FuncId::JsonbConcat
     | FuncId::JsonbDelete
     | FuncId::JsonbDeleteKeys

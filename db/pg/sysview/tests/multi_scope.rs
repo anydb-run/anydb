@@ -29,6 +29,17 @@ impl DatumExt for OwnedDatum {
   }
 }
 
+/// Whether one `text[]` cell contains `needle`.
+fn array_contains(value: &OwnedDatum, needle: &str) -> bool {
+  match value {
+    OwnedDatum::Array(array) => {
+      let view = array.as_ref();
+      (0..view.len()).any(|index| view.get_str(index) == Some(needle))
+    }
+    _ => false,
+  }
+}
+
 fn __numeric(value: &str) -> OwnedDatum {
   use anydb_base::SqlDecimal;
   OwnedDatum::Numeric(SqlDecimal::finite(value.parse().expect("numeric")))
@@ -703,16 +714,12 @@ fn role_metadata_drives_pg_roles_and_db_role_setting() {
   assert!(setting_li.iter().any(|row| {
     row[setdatabase] == OwnedDatum::Oid(1)
       && row[setrole] == OwnedDatum::Oid(0)
-      && row[setconfig]
-        .as_text()
-        .is_some_and(|config| config.contains("statement_timeout=4000"))
+      && array_contains(&row[setconfig], "statement_timeout=4000")
   }));
   assert!(setting_li.iter().any(|row| {
     row[setdatabase] == OwnedDatum::Oid(0)
       && row[setrole] == OwnedDatum::Oid(1_010)
-      && row[setconfig]
-        .as_text()
-        .is_some_and(|config| config.contains("statement_timeout=2000"))
+      && array_contains(&row[setconfig], "statement_timeout=2000")
   }));
 }
 

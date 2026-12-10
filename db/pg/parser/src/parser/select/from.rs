@@ -256,6 +256,7 @@ impl<'a> Parser<'a> {
     Ok(name.map(|name| Alias {
       name,
       column_li: NodeList::EMPTY,
+      col_type_li: NodeList::EMPTY,
       span: self.span_from(start),
     }))
   }
@@ -308,34 +309,48 @@ impl<'a> Parser<'a> {
       },
       None => return Ok(None),
     };
-    let column_li = self.parse_alias_column_li()?;
+    let (column_li, col_type_li) = self.parse_alias_column_li()?;
     Ok(Some(Alias {
       name,
       column_li,
+      col_type_li,
       span: self.span_from(start),
     }))
   }
 
   /// Parses an optional `(name [type], ...)` alias column list.
-  fn parse_alias_column_li(&mut self) -> Result<NodeList> {
+  ///
+  /// The type list stays parallel to the name list and is dropped when any
+  /// column omits a type, matching PostgreSQL's all-or-nothing column
+  /// definition syntax.
+  fn parse_alias_column_li(&mut self) -> Result<(NodeList, NodeList)> {
     if !self.eat_tag(Tag::LParen)? {
-      return Ok(NodeList::EMPTY);
+      return Ok((NodeList::EMPTY, NodeList::EMPTY));
     }
     let mut column_li: SmallVec<[NodeId; 4]> = SmallVec::new();
+    let mut col_type_li: SmallVec<[NodeId; 4]> = SmallVec::new();
+    let mut all_typed = true;
     loop {
       if self.eat_tag(Tag::RParen)? {
         break;
       }
       let column = self.parse_ident_any()?;
       column_li.push(self.arena.push_ident(column));
-      if !matches!(self.tag(), Tag::Comma | Tag::RParen) {
-        let _ = self.parse_type_name()?;
+      if matches!(self.tag(), Tag::Comma | Tag::RParen) {
+        all_typed = false;
+      } else {
+        col_type_li.push(self.parse_type_name()?);
       }
       if !self.eat_tag(Tag::Comma)? {
         self.expect_tag(Tag::RParen)?;
         break;
       }
     }
-    Ok(self.arena.push_list(column_li))
+    let col_type_li = if all_typed {
+      self.arena.push_list(col_type_li)
+    } else {
+      NodeList::EMPTY
+    };
+    Ok((self.arena.push_list(column_li), col_type_li))
   }
 }

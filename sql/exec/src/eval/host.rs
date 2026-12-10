@@ -21,6 +21,18 @@ pub trait SysViewHostSpi: SysViewProviderSpi + 'static {
     Err(Error::Invalid("regnamespace resolution is unavailable"))
   }
 
+  /// Resolves one name to an OID for a `regtype`, `regproc` or `regrole` cast.
+  fn resolve_reg_id(&self, target: SqlType, text: &str) -> Result<u32> {
+    let _ = (target, text);
+    Err(Error::Invalid("reg* name resolution is unavailable"))
+  }
+
+  /// Renders one OID as the catalog name of a `reg*` target type.
+  fn render_reg_name(&self, target: SqlType, oid: u32) -> Result<String> {
+    let _ = (target, oid);
+    Err(Error::Invalid("reg* name rendering is unavailable"))
+  }
+
   /// Reads one session or server setting.
   fn setting(&self, name: &str) -> Option<String>;
 
@@ -308,6 +320,16 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
   /// Resolves one schema spelling to its catalog identifier.
   pub fn resolve_namespace_id(&self, text: &str) -> Result<u32> {
     self.provider.resolve_namespace_id(text)
+  }
+
+  /// Resolves one `reg*` name to its catalog identifier.
+  pub fn resolve_reg_id(&self, target: SqlType, text: &str) -> Result<u32> {
+    self.provider.resolve_reg_id(target, text)
+  }
+
+  /// Renders one OID as the name of a `reg*` target type.
+  pub fn render_reg_name(&self, target: SqlType, oid: u32) -> Result<String> {
+    self.provider.render_reg_name(target, oid)
   }
 
   /// Renders the SQL type name of one runtime value.
@@ -729,7 +751,11 @@ fn node_is_sys(node: &ExprNode) -> bool {
     || matches!(
       node,
       ExprNode::Cast {
-        to: SqlType::Regclass | SqlType::Regnamespace,
+        to: SqlType::Regclass
+          | SqlType::Regnamespace
+          | SqlType::Regtype
+          | SqlType::Regproc
+          | SqlType::Regrole,
         ..
       }
     )

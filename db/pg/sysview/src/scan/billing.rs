@@ -1,4 +1,5 @@
 use super::{stream::system_schema_row, *};
+use crate::oid::derived_rel_type;
 
 pub(super) fn daily_row(bucket: &UsageBucket) -> Row {
   vec![
@@ -179,28 +180,8 @@ pub(super) fn resolve_state<S: MetaSource>(
   });
   match spec.source {
     RelSource::Dictionary(kind) => {
-      if kind == DictKind::Type {
-        let mut row_li = static_type_row_li();
-        row_li.extend(enum_type_row_li(source, scope_li));
-        if let Some(oid) = lookup.oid {
-          row_li.retain(|row| matches!(row.first(), Some(OwnedDatum::Oid(val)) if *val == oid));
-        }
-        return State::Buffer { row_li, next: 0 };
-      }
-      if kind == DictKind::Proc {
-        let mut row_li: Vec<Row> = PROC_LI.iter().map(proc_row).collect();
-        for scope in scope_li {
-          row_li.extend(
-            source
-              .routine_li(scope.tenant, scope.db)
-              .iter()
-              .map(routine_row),
-          );
-        }
-        if let Some(oid) = lookup.oid {
-          row_li.retain(|row| matches!(row.first(), Some(OwnedDatum::Oid(val)) if *val == oid));
-        }
-        return State::Buffer { row_li, next: 0 };
+      if let Some(state) = super::dict_state::dict_state(source, scope_li, lookup, kind) {
+        return state;
       }
       let row_li = dict::dict_row_li(kind);
       match lookup.oid {
@@ -368,8 +349,9 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
     CatalogKind::Class => {
       for scope in scope_li {
         if let Some(table) = source.table_by_oid(scope.tenant, scope.db, oid) {
+          let rel_type = derived_rel_type(table.meta.pg_oid);
           return State::Buffer {
-            row_li: vec![class_row(source, scope.tenant, &table)],
+            row_li: vec![class_row(source, scope.tenant, &table, rel_type)],
             next: 0,
           };
         }
@@ -539,6 +521,10 @@ pub(super) fn enumeration_state<S: MetaSource>(
       tenant_index: 0,
       db_index: 0,
     },
+    CatalogKind::Rewrite => State::Buffer {
+      row_li: super::rewrite::view_rule_row_li(source, scope_li),
+      next: 0,
+    },
     CatalogKind::Depend => State::Buffer {
       // Constraint-backed indexes carry an internal dependency row, which
       // pgAdmin joins to classify a relation as a primary-key or unique
@@ -605,6 +591,10 @@ pub(super) fn enumeration_state<S: MetaSource>(
     },
     CatalogKind::StatSsl => State::Buffer {
       row_li: vec![ssl_row(ctx)],
+      next: 0,
+    },
+    CatalogKind::TimeZoneName => State::Buffer {
+      row_li: super::timezone::timezone_name_row_li(ctx),
       next: 0,
     },
     CatalogKind::Publication => State::Buffer {

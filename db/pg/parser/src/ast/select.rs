@@ -219,6 +219,12 @@ pub struct Alias<'a> {
   pub name: Ident<'a>,
   /// Optional column aliases.
   pub column_li: NodeList,
+  /// Optional column definition types, parallel to `column_li`.
+  ///
+  /// `AS alias("col" type, ...)` keeps each declared type here so a
+  /// record-returning function can bind its output columns; a plain
+  /// `AS alias(a, b)` leaves the list empty.
+  pub col_type_li: NodeList,
   /// Source span.
   pub span: Span,
 }

@@ -544,4 +544,17 @@ pub(super) const RELATION_CHUNK_2: &[RelationSpec] = &[
       c!("query_cnt", Int8),
     ]
   ),
+  rel!(
+    9280,
+    PG_CATALOG,
+    "pg_timezone_names",
+    View,
+    RelSource::Catalog(CatalogKind::TimeZoneName),
+    [
+      c!("name", Text),
+      c!("abbrev", Text),
+      c!("utc_offset", Interval),
+      c!("is_dst", Bool),
+    ]
+  ),
 ];

@@ -76,11 +76,11 @@ impl<C: CatalogView> Binder<'_, C> {
     let func = match name.as_str() {
       "unnest" if builtin_tf => TableFunc::Unnest,
       "generate_series" if builtin_tf => TableFunc::GenerateSeries,
-      "jsonb_each" if builtin_tf => TableFunc::JsonbEach,
-      "jsonb_each_text" if builtin_tf => TableFunc::JsonbEachText,
+      "jsonb_each" | "json_each" if builtin_tf => TableFunc::JsonbEach,
+      "jsonb_each_text" | "json_each_text" if builtin_tf => TableFunc::JsonbEachText,
       "jsonb_array_elements" if builtin_tf => TableFunc::JsonbArrayElements,
       "jsonb_array_elements_text" if builtin_tf => TableFunc::JsonbArrayElementsText,
-      "jsonb_object_keys" if builtin_tf => TableFunc::JsonbObjectKeys,
+      "jsonb_object_keys" | "json_object_keys" if builtin_tf => TableFunc::JsonbObjectKeys,
       _ => TableFunc::ExtSrf,
     };
     let mut arg_id_li = Vec::new();
@@ -90,6 +90,16 @@ impl<C: CatalogView> Binder<'_, C> {
         Node::NamedArg(arg) => arg_id_li.push(self.bind_expr(arena, arg.value)?),
         _ => {}
       }
+    }
+    // The `json` variants share the `jsonb` evaluation path: PostgreSQL's
+    // `json_each`, `json_each_text` and `json_object_keys` accept both spellings
+    // because `json` is implicitly castable to `jsonb`.
+    if matches!(
+      name.as_str(),
+      "json_each" | "json_each_text" | "json_object_keys"
+    ) && let Some(arg) = arg_id_li.first_mut()
+    {
+      *arg = self.cast_expr(*arg, SqlType::Jsonb, CastContext::Assignment)?;
     }
     let ext_def = if func == TableFunc::ExtSrf {
       let arg_ty_li: Vec<SqlType> = arg_id_li

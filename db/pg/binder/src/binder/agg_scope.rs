@@ -1,10 +1,12 @@
 //! Aggregate/window scope stacks and `FROM` aliases.
 
-use anydb_parser::{Alias, AstArena};
+use anydb_base::SqlType;
+use anydb_parser::{Alias, AstArena, Node, NodeId, TypeName};
 use anydb_plan::{Error, Result, catalog::CatalogView};
 use hipstr::LocalHipStr;
 
 use super::{Binder, FromOut, RelationBinding, name_text};
+use crate::resolve_type_text;
 
 impl<C: CatalogView> Binder<'_, C> {
   // --- aggregate and window scopes ---------------------------------------
@@ -55,6 +57,22 @@ impl<C: CatalogView> Binder<'_, C> {
     let alias_name = String::from(alias.name.as_str());
     let name_li = name_text(arena, alias.column_li);
     let mut name_iter = name_li.iter();
+    if !alias.col_type_li.is_empty() {
+      let mut type_iter = arena.list_slice(alias.col_type_li).iter();
+      for col in out
+        .col_li
+        .iter_mut()
+        .filter(|col| !col.hidden && !col.system)
+      {
+        let Some(type_id) = type_iter.next() else {
+          break;
+        };
+        if let Some(sql_type) = alias_column_type(arena, *type_id) {
+          col.sql_type = sql_type;
+          col.typmod = -1;
+        }
+      }
+    }
     for col in out
       .col_li
       .iter_mut()
@@ -79,4 +97,27 @@ impl<C: CatalogView> Binder<'_, C> {
       table_id,
     });
   }
+}
+
+/// Resolves one column-definition type from an alias list.
+fn alias_column_type(arena: &AstArena<'_>, id: NodeId) -> Option<SqlType> {
+  let Node::Type(TypeName {
+    builtin,
+    name,
+    array_dim,
+    ..
+  }) = arena.node(id)
+  else {
+    return None;
+  };
+  let name_li = name_text(arena, *name);
+  let sql_type = builtin
+    .as_ref()
+    .copied()
+    .or_else(|| resolve_type_text(&name_li.join(".")))?;
+  Some(if *array_dim > 0 {
+    sql_type.array_of()
+  } else {
+    sql_type
+  })
 }
