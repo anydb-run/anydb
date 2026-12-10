@@ -12,7 +12,9 @@
 use core::{result::Result as CoreResult, str::from_utf8};
 use std::time::{Duration, Instant};
 
-use anydb_base::{AuthCredential, EngineKind, TimeoutBudget};
+use anydb_base::{
+  AuthCredential, EngineKind, Error as BaseError, GuardedError, TimeoutBudget, guarded,
+};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
@@ -28,13 +30,15 @@ use crate::{
   acl::AclPolicy,
   acl_category::{CommandCategory, command_category_li},
   auth::{constant_time_eq, sha256},
+  backend::StoreCtx,
   command_acl::{Access, access, put_noperm_reply, put_parse_error, valid_login_text},
   command_admin::set_client_name,
   command_store::exec_data_cmd,
-  error::Result,
+  error::{Error, Result},
   key_meta::keys_allowed,
   meta_store::AuthRefreshCtx,
   pubsub_command::{is_allowed_in_subscribed_mode, is_pubsub_command, put_subscribed_error},
+  reply::ReplySink,
   server::ValkeyServer,
   session::ValkeySession,
 };
@@ -193,7 +197,9 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       core,
       list: &list,
     };
-    let control = self.dispatch_command(session, parsed, out, abort).await?;
+    let control = self
+      .dispatch_command(session, parsed, arg_li, out, abort)
+      .await?;
     let category_li = command_category_li(name);
     let read_op = u64::from(category_li.contains(CommandCategory::Read));
     let write_op = u64::from(
@@ -262,6 +268,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     &self,
     session: &mut ValkeySession,
     parsed: Parsed<'_>,
+    raw_li: &[Vec<u8>],
     out: &mut LocalBufMut,
     abort: &AbortToken,
   ) -> Result<SessionControl> {
@@ -329,7 +336,14 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       Ok(CoreCmd::Client(arg)) => self.cmd_client(session, arg, out)?,
       Ok(CoreCmd::Command(arg)) => self.cmd_command(session, arg, out)?,
       Ok(CoreCmd::Info(arg)) => self.cmd_info(session, arg, out)?,
-      Ok(CoreCmd::Other) => Box::pin(self.cmd_other(session, name, list, out, abort)).await?,
+      Ok(CoreCmd::Other) => {
+        let other = Parsed {
+          name,
+          core: Ok(CoreCmd::Other),
+          list,
+        };
+        Box::pin(self.cmd_other(session, other, raw_li, out, abort)).await?
+      }
       Err(err) => {
         put_parse_error(out, name, &err)?;
         SessionControl::Continue
@@ -380,7 +394,9 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       core,
       list: &list,
     };
-    self.dispatch_command(session, parsed, out, abort).await
+    self
+      .dispatch_command(session, parsed, owned, out, abort)
+      .await
   }
 
   /// Serves `HELLO [2|3] [AUTH user pass] [SETNAME name]`.
@@ -578,11 +594,12 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
   async fn cmd_other(
     &self,
     session: &mut ValkeySession,
-    name: &[u8],
-    list: &CmdArgList<'_>,
+    parsed: Parsed<'_>,
+    raw_li: &[Vec<u8>],
     out: &mut LocalBufMut,
     abort: &AbortToken,
   ) -> Result<SessionControl> {
+    let Parsed { name, list, .. } = parsed;
     if !keys_allowed(&session.policy, name, list.arg_li()) {
       put_noperm_reply(out, name)?;
       return Ok(SessionControl::Continue);
@@ -598,29 +615,42 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     backend
       .record_db_kv(session.tenant_id(), session.db_id)
       .await?;
-    let arg_li: Vec<Vec<u8>> = list
-      .rest()
-      .iter()
-      .map(|arg| arg.as_bytes().to_vec())
-      .collect();
-    if let Some(reply) = Box::pin(self.exec_lua_cmd(session, name, &arg_li, abort)).await {
+    // `raw_li` still owns the decoded request, so the argument slice borrows it
+    // instead of copying every argument into a second vector.
+    let arg_li = raw_li.get(1..).unwrap_or(&[]);
+    if let Some(reply) = Box::pin(self.exec_lua_cmd(session, name, arg_li, abort)).await {
       put_reply_frame(out, &reply.as_frame(), session.version)?;
       return Ok(SessionControl::Continue);
     }
-    if let Some(reply) = Box::pin(exec_data_cmd(
-      backend,
-      session.tenant_id(),
-      session.db_id,
-      session.version,
-      name,
-      &arg_li,
-    ))
-    .await
-    {
-      put_reply_frame(out, &reply.as_frame(), session.version)?;
-      return Ok(SessionControl::Continue);
+    let budget = session.statement_budget(Instant::now());
+    let ctx = StoreCtx::new(backend, session.tenant_id(), session.db_id);
+    let mut sink = ReplySink::wire(out, session.version);
+    let mark = sink.mark();
+    let result = guarded(
+      exec_data_cmd(&ctx, name, arg_li, &mut sink, budget, abort),
+      budget,
+      abort,
+    )
+    .await;
+    let handled = match result {
+      Ok(handled) => handled,
+      Err(GuardedError::Inner(Error::Base(BaseError::Timeout(_)))) => {
+        sink.rollback(mark);
+        sink.error_body(b"ERR statement timeout")?;
+        true
+      }
+      Err(GuardedError::Inner(err)) => return Err(err),
+      Err(GuardedError::Aborted) => return Err(Error::Base(BaseError::Canceled)),
+      Err(GuardedError::Expired(_)) => {
+        sink.rollback(mark);
+        sink.error_body(b"ERR statement timeout")?;
+        true
+      }
+    };
+    drop(sink);
+    if !handled {
+      put_err_msg(out, b"unknown command")?;
     }
-    put_err_msg(out, b"unknown command")?;
     Ok(SessionControl::Continue)
   }
 }

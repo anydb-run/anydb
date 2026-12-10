@@ -164,6 +164,13 @@ impl ValkeyWire {
       }
       let mut scratch = take(&mut self.read_buf);
       scratch.clear();
+      // A cancelled read (select timeout or pub/sub wake) drops the owned
+      // scratch, so the next call receives an empty vector. Reserving the read
+      // chunk keeps `io.read` from seeing a zero-capacity buffer, which would
+      // report zero bytes and be mistaken for a clean end of stream.
+      if scratch.capacity() < READ_CHUNK_BYTE {
+        scratch.reserve(READ_CHUNK_BYTE);
+      }
       let (res, chunk) = self.io.read(scratch).await;
       let cnt = res.map_err(io_error)?;
       self.buf.extend_from_slice(&chunk[..cnt]);
@@ -198,12 +205,16 @@ impl ValkeyWire {
     if out.is_empty() {
       return Ok(());
     }
-    let raw = out.as_slice().to_vec();
-    out.clear();
+    // Hand the encoded buffer to the driver and take it back after the write,
+    // so a reply costs no second heap copy and the connection keeps the same
+    // allocation for its next reply.
+    let raw = take(out);
     self.tx_byte = self
       .tx_byte
       .saturating_add(u64::try_from(raw.len()).unwrap_or(u64::MAX));
-    let (res, _raw) = self.io.write_all(raw).await;
+    let (res, mut raw) = self.io.write_all(raw).await;
+    raw.clear();
+    *out = raw;
     res.map_err(io_error)?;
     self.io.flush().await.map_err(io_error)
   }

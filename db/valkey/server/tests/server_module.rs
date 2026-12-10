@@ -3,6 +3,7 @@
 mod support;
 
 use core::mem::size_of;
+use std::rc::Rc;
 
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, EngineModuleSpi, IdleSessionSpi};
@@ -25,6 +26,12 @@ fn login_req<'a>(role_name: &'a str, database_name: &'a str) -> EngineLoginReq<'
     is_tls: false,
     default_tenant: None,
   }
+}
+
+/// Parks one session with the policy it currently carries.
+fn park_idle(session: ValkeySession, wire_clean: bool) -> ValkeyIdle {
+  let policy = Rc::new(session.policy.clone());
+  ValkeyIdle::new(session, policy, None, wire_clean)
 }
 
 #[test]
@@ -139,7 +146,7 @@ fn idle_state_fits_the_budget_and_round_trips() {
   let mut session = ValkeySession::new(RespVersion::Resp3, 9, [3; 16], 0);
   session.select(42);
   session.client_name = Some(LocalHipStr::from("worker"));
-  let mut idle = ValkeyIdle::new(session, None, true);
+  let mut idle = park_idle(session, true);
   assert!(idle.can_dehydrate());
   let overlay = idle.dehydrate_overlay().expect("overlay");
   assert!(!overlay.payload.is_empty());
@@ -160,27 +167,58 @@ fn idle_state_fits_the_budget_and_round_trips() {
 }
 
 #[test]
+fn long_sni_survives_the_idle_overlay() {
+  let mut session = ValkeySession::new(RespVersion::Resp2, 6, [0; 16], 0);
+  let host = "a".repeat(200);
+  session.sni = Some(LocalHipStr::from(host.clone()));
+  let mut slot = park_idle(session, true);
+  let overlay = slot.dehydrate_overlay().expect("overlay");
+  slot
+    .rehydrate_overlay(0, &overlay.payload)
+    .expect("rehydrate");
+  let restored = slot.rebuild_session().expect("session");
+  assert_eq!(
+    restored.sni.as_ref().map(LocalHipStr::as_str),
+    Some(host.as_str())
+  );
+}
+
+#[test]
+fn gc_drains_the_default_tenant_before_the_first_login() {
+  let auth = support::snapshot::auth_plane(8).with_default_tenant(support::snapshot::TENANT);
+  let server = support::snapshot::server_from(auth);
+  assert_eq!(block_on(server.drain_all_gc(16)), 0);
+}
+
+#[test]
+fn empty_idle_overlay_is_rejected() {
+  let session = ValkeySession::new(RespVersion::Resp2, 5, [0; 16], 0);
+  let mut slot = park_idle(session, true);
+  let err = slot.rehydrate_overlay(0, &[]).expect_err("empty overlay");
+  assert!(matches!(
+    err,
+    anydb_base::Error::Protocol("empty Valkey idle overlay")
+  ));
+}
+
+#[test]
 fn clean_idle_rejects_open_surface() {
   let clean = ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0);
   assert!(clean.is_clean_idle());
-  assert!(ValkeyIdle::new(clean, None, true).can_dehydrate());
+  assert!(park_idle(clean, true).can_dehydrate());
   let mut multi = ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0);
   multi.in_multi = true;
-  assert!(!ValkeyIdle::new(multi, None, true).can_dehydrate());
+  assert!(!park_idle(multi, true).can_dehydrate());
   let mut subscribed = ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0);
   subscribed.subscribed = true;
-  assert!(!ValkeyIdle::new(subscribed, None, true).can_dehydrate());
+  assert!(!park_idle(subscribed, true).can_dehydrate());
   let mut partial = ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0);
   partial.partial_frame = true;
-  assert!(!ValkeyIdle::new(partial, None, true).can_dehydrate());
+  assert!(!park_idle(partial, true).can_dehydrate());
   let mut buffered = ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0);
   buffered.buffered_byte = 7;
-  assert!(!ValkeyIdle::new(buffered, None, true).can_dehydrate());
-  let wire_dirty = ValkeyIdle::new(
-    ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0),
-    None,
-    false,
-  );
+  assert!(!park_idle(buffered, true).can_dehydrate());
+  let wire_dirty = park_idle(ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0), false);
   assert!(!wire_dirty.can_dehydrate());
   assert_eq!(wire_dirty.idle_timeout_ms(), 0);
 }

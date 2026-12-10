@@ -1,6 +1,9 @@
 //! Authentication, command-ACL, host, sanitizing and lease regression suites.
 
 mod support;
+
+use std::rc::Rc;
+
 use anydb_base::{AuthCredential, EngineKind, RoleId, TenantId, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, InlineOutcome, ProtocolServerSpi};
 use anydb_usage::channel;
@@ -51,6 +54,12 @@ fn policy(clause_li: &[&[u8]]) -> AclPolicy {
     policy.apply_clause(clause).expect("clause");
   }
   policy
+}
+
+/// Parks one session with the policy it currently carries.
+fn park_idle(session: ValkeySession, wire_clean: bool) -> ValkeyIdle {
+  let policy = Rc::new(session.policy.clone());
+  ValkeyIdle::new(session, policy, None, wire_clean)
 }
 
 #[test]
@@ -494,7 +503,7 @@ fn reauthentication_keeps_a_lease_on_success() {
 fn inline_idle_ping_only_fast_paths_zero_argument_authenticated_commands() {
   let server = support::snapshot::server_from(auth(&[]));
   let session = authenticate(&server);
-  let mut idle = ValkeyIdle::new(session, None, true);
+  let mut idle = park_idle(session, true);
   let mut tx = Vec::new();
   let outcome = server.try_inline_idle(&mut idle, b"PING\r\n", &mut tx);
   assert!(matches!(outcome, InlineOutcome::Handled { .. }));
@@ -507,7 +516,7 @@ fn inline_idle_ping_only_fast_paths_zero_argument_authenticated_commands() {
 
   let mut plain = ValkeySession::new(RespVersion::Resp2, 7, [1; 16], 0);
   plain.auth_required = true;
-  let mut idle = ValkeyIdle::new(plain, None, true);
+  let mut idle = park_idle(plain, true);
   let mut tx = Vec::new();
   let outcome = server.try_inline_idle(&mut idle, b"PING\r\n", &mut tx);
   assert_eq!(outcome, InlineOutcome::Unpark);
@@ -517,7 +526,7 @@ fn inline_idle_ping_only_fast_paths_zero_argument_authenticated_commands() {
 fn inline_idle_ping_respects_the_command_acl() {
   let server = support::snapshot::server_from(auth(&["+@read"]));
   let session = authenticate(&server);
-  let mut idle = ValkeyIdle::new(session, None, true);
+  let mut idle = park_idle(session, true);
   let mut tx = Vec::new();
   let outcome = server.try_inline_idle(&mut idle, b"PING\r\n", &mut tx);
   assert_eq!(outcome, InlineOutcome::Unpark);
@@ -529,7 +538,7 @@ fn inline_idle_ping_requires_an_authenticated_session() {
   let server = support::snapshot::server_from(auth(&[]));
   let mut plain = ValkeySession::new(RespVersion::Resp2, 7, [1; 16], 0);
   plain.auth_required = true;
-  let mut idle = ValkeyIdle::new(plain, None, true);
+  let mut idle = park_idle(plain, true);
   let mut tx = Vec::new();
   let outcome = server.try_inline_idle(&mut idle, b"PING\r\n", &mut tx);
   assert_eq!(outcome, InlineOutcome::Unpark);

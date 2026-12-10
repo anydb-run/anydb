@@ -31,6 +31,7 @@ mod pubsub;
 mod pubsub_command;
 mod pubsub_hub;
 mod repl_command;
+mod reply;
 mod server;
 mod server_spi;
 mod session;
@@ -49,6 +50,7 @@ pub use bootstrap::{ValkeyBootstrapReq, bootstrap_default_valkey, seed_tenant_id
 pub use command::SessionControl;
 pub use error::{Error, Result};
 pub use module::{LISTEN_PORT, ValkeyModule};
+pub use pubsub_hub::{MeshPub, PubSubInbox, PubSubPushHandle};
 pub use server::{ValkeyConn, ValkeyIdle, ValkeyServer};
 pub use server_spi::{ValkeyHook, core_cfg};
 pub use session::ValkeySession;

@@ -185,12 +185,21 @@ impl<B: KvClient + 'static> ProtocolServerSpi for ValkeyServer<B> {
       // buffer, then flush them in one zero-copy write.
       loop {
         let started = Instant::now();
-        control = match self
-          .execute(&mut conn.session, &arg_li, &mut conn.out, &abort)
-          .await
+        // `CLIENT KILL` and listener shutdown both interrupt an in-flight
+        // command, so a long storage round trip or Lua script stops at once
+        // instead of running to completion before the next loop check.
+        control = match select(
+          await_either_abort(&abort, &kill_tok),
+          self.execute(&mut conn.session, &arg_li, &mut conn.out, &kill_tok),
+        )
+        .await
         {
-          Ok(control) => control,
-          Err(_) => {
+          Either::Left(()) => {
+            self.close_conn(conn).await;
+            return RunOutcome::Closed;
+          }
+          Either::Right(Ok(control)) => control,
+          Either::Right(Err(_)) => {
             self.close_conn(conn).await;
             return RunOutcome::Closed;
           }

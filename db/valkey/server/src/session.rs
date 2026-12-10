@@ -25,6 +25,11 @@ use crate::{
 pub const OVERLAY_MAX_BYTE: usize = 112;
 /// Upper bound of one `CLIENT SETNAME` value.
 pub const CLIENT_NAME_MAX_BYTE: usize = 64;
+/// Upper bound of one TLS SNI host name carried by an idle overlay.
+///
+/// A DNS name is at most 253 bytes and its ASCII wire form fits the one-byte
+/// length prefix, so the SNI host is never truncated to the shorter client name.
+pub const SNI_MAX_BYTE: usize = 255;
 /// Format tag of one idle-session overlay.
 const IDLE_OVERLAY_TAG: u8 = 1;
 /// Overlay flag: the deployment default user still requires an explicit `AUTH`.
@@ -261,7 +266,7 @@ impl ValkeySession {
     let sni_len = self
       .sni
       .as_ref()
-      .map_or(0, |sni| sni.as_str().len().min(CLIENT_NAME_MAX_BYTE));
+      .map_or(0, |sni| sni.as_str().len().min(SNI_MAX_BYTE));
     let stamp_present = self.acl_sync_stamp.is_some();
     let mut out = Vec::with_capacity(
       IDLE_OVERLAY_FIXED_BYTE + if stamp_present { 16 } else { 0 } + sni_len + name_len,

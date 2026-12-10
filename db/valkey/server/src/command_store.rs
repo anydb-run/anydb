@@ -1,63 +1,44 @@
 //! Valkey string, key, hash and server command dispatch over [`ValkeyStore`].
 
 use core::str::from_utf8;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
 use anydb_kv::KvClient;
-use anydb_valkey_lua::ScriptReply;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::{Error as StoreError, Expire, KeyValue, SetCfg};
+use hio_sync::AbortToken;
 use itoa::Buffer as ItoaBuffer;
 use zmij::Buffer as ZmijBuffer;
 
 use crate::{
   acl_category::{CommandCategory, command_category_li},
-  backend::ValkeyBackend,
-  command_acl::sanitize_reply_text,
+  backend::StoreCtx,
   command_set::exec_set_cmd,
   command_zset::exec_zset_cmd,
+  error::{Error, Result},
+  reply::{ReplySink, arity_err_body, store_err_body},
 };
 
 /// Maximum logical database count advertised via `CONFIG GET databases`.
 const MAX_DATABASES_TEXT: &[u8] = b"4294967295";
 
 /// Writes a protocol-safe command arity error reply.
-pub(crate) fn arity_err(name: &[u8]) -> ScriptReply {
-  let clean = sanitize_reply_text(name);
-  let mut msg = Vec::with_capacity(clean.len() + 40);
-  msg.extend_from_slice(b"ERR wrong number of arguments for '");
-  msg.extend_from_slice(&clean);
-  msg.extend_from_slice(b"' command");
-  ScriptReply::Error(msg)
+pub(crate) fn arity_err(sink: &mut ReplySink<'_>, name: &[u8]) -> Result<bool> {
+  sink.error_body(&arity_err_body(name))?;
+  Ok(true)
 }
 
 /// Writes a generic syntax error reply.
-pub(crate) fn syntax_err() -> ScriptReply {
-  ScriptReply::error(b"ERR syntax error")
+pub(crate) fn syntax_err(sink: &mut ReplySink<'_>) -> Result<bool> {
+  sink.error_body(b"ERR syntax error")?;
+  Ok(true)
 }
 
 /// Maps one storage layer error onto the matching RESP error string.
-pub(crate) fn store_err(err: StoreError) -> ScriptReply {
-  match err {
-    StoreError::WrongType => {
-      ScriptReply::error(b"WRONGTYPE Operation against a key holding the wrong kind of value")
-    }
-    StoreError::BadInteger => ScriptReply::error(b"ERR value is not an integer or out of range"),
-    StoreError::BadFloat => ScriptReply::error(b"ERR value is not a valid float"),
-    StoreError::NoSuchKey => ScriptReply::error(b"ERR no such key"),
-    StoreError::Overflow => ScriptReply::error(b"ERR increment or decrement would overflow"),
-    StoreError::BadOption => ScriptReply::error(b"ERR syntax error"),
-    other => ScriptReply::Error(format!("ERR {other}").into_bytes()),
-  }
-}
-
-/// Protocol-aware null reply (`$-1` in RESP2, `_` in RESP3).
-pub(crate) const fn null_reply(version: RespVersion) -> ScriptReply {
-  match version {
-    RespVersion::Resp2 => ScriptReply::NullBulk,
-    RespVersion::Resp3 => ScriptReply::Null,
-  }
+pub(crate) fn store_err(sink: &mut ReplySink<'_>, err: StoreError) -> Result<bool> {
+  sink.error_body(&store_err_body(err))?;
+  Ok(true)
 }
 
 /// Parses a strict signed 64-bit integer.
@@ -113,120 +94,137 @@ pub(crate) fn is_read_only_cmd(name: &[u8], arg_li: &[Vec<u8>]) -> bool {
 }
 
 /// Executes one string, key, hash, sorted-set or server command.
+///
+/// The caller races this future against the statement budget and abort token,
+/// so a storage round trip in flight is interrupted instead of waiting for the
+/// backend to answer.
 pub(crate) async fn exec_data_cmd<B: KvClient + 'static>(
-  backend: &ValkeyBackend<B>,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  version: RespVersion,
+  ctx: &StoreCtx<'_, B>,
   name: &[u8],
   arg_li: &[Vec<u8>],
-) -> Option<ScriptReply> {
-  if let Some(reply) = exec_server_cmd(backend, tenant_id, db_id, version, name, arg_li).await {
-    return Some(reply);
+  sink: &mut ReplySink<'_>,
+  budget: TimeoutBudget,
+  abort: &AbortToken,
+) -> Result<bool> {
+  check_cancel(budget, abort)?;
+  if exec_server_cmd(ctx, name, arg_li, sink).await? {
+    return Ok(true);
   }
-  if let Some(reply) = exec_string_key_cmd(backend, tenant_id, db_id, version, name, arg_li).await {
-    return Some(reply);
+  if exec_string_key_cmd(ctx, name, arg_li, sink).await? {
+    return Ok(true);
   }
-  if let Some(reply) = exec_hash_cmd(backend, tenant_id, db_id, version, name, arg_li).await {
-    return Some(reply);
+  if exec_hash_cmd(ctx, name, arg_li, sink).await? {
+    return Ok(true);
   }
-  if let Some(reply) = exec_set_cmd(backend, tenant_id, db_id, version, name, arg_li).await {
-    return Some(reply);
+  if exec_set_cmd(ctx, name, arg_li, sink).await? {
+    return Ok(true);
   }
-  exec_zset_cmd(backend, tenant_id, db_id, version, name, arg_li).await
+  exec_zset_cmd(ctx, name, arg_li, sink).await
+}
+
+/// Rejects one command whose statement budget already expired or was aborted.
+fn check_cancel(budget: TimeoutBudget, abort: &AbortToken) -> Result<()> {
+  if abort.is_aborted() {
+    return Err(Error::Base(BaseError::Canceled));
+  }
+  if budget
+    .remaining_dur(Instant::now())
+    .is_some_and(|remaining| remaining.is_zero())
+  {
+    return Err(Error::Base(BaseError::Timeout(TimeoutKind::Statement)));
+  }
+  Ok(())
 }
 
 async fn exec_server_cmd<B: KvClient + 'static>(
-  backend: &ValkeyBackend<B>,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  version: RespVersion,
+  ctx: &StoreCtx<'_, B>,
   name: &[u8],
   arg_li: &[Vec<u8>],
-) -> Option<ScriptReply> {
+  sink: &mut ReplySink<'_>,
+) -> Result<bool> {
   if name.eq_ignore_ascii_case(b"TIME") {
     if !arg_li.is_empty() {
-      return Some(arity_err(b"TIME"));
+      return arity_err(sink, b"TIME");
     }
     let now = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .unwrap_or_default();
     let mut sec_buf = ItoaBuffer::new();
     let mut us_buf = ItoaBuffer::new();
-    let secs = sec_buf.format(now.as_secs()).as_bytes().to_vec();
-    let micros = us_buf.format(now.subsec_micros()).as_bytes().to_vec();
-    return Some(ScriptReply::Array(vec![
-      ScriptReply::Bulk(secs),
-      ScriptReply::Bulk(micros),
-    ]));
+    let secs = sec_buf.format(now.as_secs());
+    let micros = us_buf.format(now.subsec_micros());
+    sink.array_len(2)?;
+    sink.bulk(Some(secs.as_bytes()))?;
+    sink.bulk(Some(micros.as_bytes()))?;
+    sink.end()?;
+    return Ok(true);
   }
   if name.eq_ignore_ascii_case(b"CONFIG") {
     let [sub, pat] = arg_li else {
-      return Some(arity_err(b"CONFIG"));
+      return arity_err(sink, b"CONFIG");
     };
     if !sub.eq_ignore_ascii_case(b"GET") {
-      return Some(ScriptReply::error(b"ERR unknown CONFIG subcommand"));
+      sink.error_body(b"ERR unknown CONFIG subcommand")?;
+      return Ok(true);
     }
     let match_db = pat.eq_ignore_ascii_case(b"databases") || pat == b"*";
-    if version == RespVersion::Resp3 {
-      let pair_li = if match_db {
-        vec![(
-          ScriptReply::Bulk(b"databases".to_vec()),
-          ScriptReply::Bulk(MAX_DATABASES_TEXT.to_vec()),
-        )]
-      } else {
-        Vec::new()
-      };
-      return Some(ScriptReply::Map(pair_li));
-    }
-    let item_li = if match_db {
-      vec![
-        ScriptReply::Bulk(b"databases".to_vec()),
-        ScriptReply::Bulk(MAX_DATABASES_TEXT.to_vec()),
-      ]
+    if sink.version() == RespVersion::Resp3 {
+      sink.map_len(usize::from(match_db))?;
     } else {
-      Vec::new()
-    };
-    return Some(ScriptReply::Array(item_li));
+      sink.array_len(if match_db { 2 } else { 0 })?;
+    }
+    if match_db {
+      sink.bulk(Some(b"databases"))?;
+      sink.bulk(Some(MAX_DATABASES_TEXT))?;
+    }
+    sink.end()?;
+    return Ok(true);
   }
   if name.eq_ignore_ascii_case(b"FLUSHDB") {
     if arg_li.len() > 1 {
-      return Some(arity_err(b"FLUSHDB"));
+      return arity_err(sink, b"FLUSHDB");
     }
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    let res = handle.flush_db().await;
-    return Some(match res {
-      Ok(_) => ScriptReply::status(b"OK"),
-      Err(err) => store_err(err),
-    });
+    return match handle.flush_db().await {
+      Ok(_) => {
+        sink.status(b"OK")?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"FLUSHALL") {
     if arg_li.len() > 1 {
-      return Some(arity_err(b"FLUSHALL"));
+      return arity_err(sink, b"FLUSHALL");
     }
-    return Some(match backend.flush_all(tenant_id).await {
-      Ok(()) => ScriptReply::status(b"OK"),
-      Err(err) => store_err(err),
-    });
+    return match ctx.backend.flush_all(ctx.tenant_id).await {
+      Ok(()) => {
+        sink.status(b"OK")?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"DBSIZE") {
     if !arg_li.is_empty() {
-      return Some(arity_err(b"DBSIZE"));
+      return arity_err(sink, b"DBSIZE");
     }
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    let res = handle.db_size().await;
-    return Some(match res {
-      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
-      Err(err) => store_err(err),
-    });
+    return match handle.db_size().await {
+      Ok(cnt) => {
+        sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
-  None
+  Ok(false)
 }
 
 fn parse_kv_pair_li(arg_li: &[Vec<u8>]) -> Vec<KeyValue> {
@@ -239,225 +237,256 @@ fn parse_kv_pair_li(arg_li: &[Vec<u8>]) -> Vec<KeyValue> {
 }
 
 async fn exec_string_key_cmd<B: KvClient + 'static>(
-  backend: &ValkeyBackend<B>,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  version: RespVersion,
+  ctx: &StoreCtx<'_, B>,
   name: &[u8],
   arg_li: &[Vec<u8>],
-) -> Option<ScriptReply> {
+  sink: &mut ReplySink<'_>,
+) -> Result<bool> {
   if name.eq_ignore_ascii_case(b"GET") {
     let [key] = arg_li else {
-      return Some(arity_err(b"GET"));
+      return arity_err(sink, b"GET");
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.get(key).await {
-      Ok(Some(val)) => ScriptReply::Bulk(val),
-      Ok(None) => null_reply(version),
-      Err(err) => store_err(err),
-    });
+    return match handle.get(key).await {
+      Ok(Some(val)) => {
+        sink.bulk(Some(&val))?;
+        Ok(true)
+      }
+      Ok(None) => {
+        sink.null()?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"SET") {
-    return Some(cmd_set(backend, tenant_id, db_id, version, arg_li).await);
+    return cmd_set(ctx, arg_li, sink).await;
   }
   if name.eq_ignore_ascii_case(b"MGET") {
     if arg_li.is_empty() {
-      return Some(arity_err(b"MGET"));
+      return arity_err(sink, b"MGET");
     }
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.mget(arg_li).await {
-      Ok(val_li) => ScriptReply::Array(
-        val_li
-          .into_iter()
-          .map(|opt| opt.map_or_else(|| null_reply(version), ScriptReply::Bulk))
-          .collect(),
-      ),
-      Err(err) => store_err(err),
-    });
+    return match handle.mget(arg_li).await {
+      Ok(val_li) => {
+        sink.array_len(val_li.len())?;
+        for val in val_li {
+          sink.bulk(val.as_deref())?;
+        }
+        sink.end()?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"MSET") {
     if arg_li.is_empty() || !arg_li.len().is_multiple_of(2) {
-      return Some(arity_err(b"MSET"));
+      return arity_err(sink, b"MSET");
     }
     let pair_li = parse_kv_pair_li(arg_li);
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.mset(&pair_li).await {
-      Ok(()) => ScriptReply::status(b"OK"),
-      Err(err) => store_err(err),
-    });
+    return match handle.mset(&pair_li).await {
+      Ok(()) => {
+        sink.status(b"OK")?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"INCR") || name.eq_ignore_ascii_case(b"DECR") {
     let dec = name.eq_ignore_ascii_case(b"DECR");
     let cmd_name = if dec { b"DECR".as_slice() } else { b"INCR" };
     let [key] = arg_li else {
-      return Some(arity_err(cmd_name));
+      return arity_err(sink, cmd_name);
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
     let res = if dec {
       handle.decr(key).await
     } else {
       handle.incr(key).await
     };
-    return Some(match res {
-      Ok(val) => ScriptReply::Integer(val),
-      Err(err) => store_err(err),
-    });
+    return match res {
+      Ok(val) => {
+        sink.integer(val)?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"INCRBY") || name.eq_ignore_ascii_case(b"DECRBY") {
     let dec = name.eq_ignore_ascii_case(b"DECRBY");
     let cmd_name = if dec { b"DECRBY".as_slice() } else { b"INCRBY" };
     let [key, raw_delta] = arg_li else {
-      return Some(arity_err(cmd_name));
+      return arity_err(sink, cmd_name);
     };
     let Some(delta) = parse_i64(raw_delta) else {
-      return Some(ScriptReply::error(
-        b"ERR value is not an integer or out of range",
-      ));
+      sink.error_body(b"ERR value is not an integer or out of range")?;
+      return Ok(true);
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
     let res = if dec {
       handle.decr_by(key, delta).await
     } else {
       handle.incr_by(key, delta).await
     };
-    return Some(match res {
-      Ok(val) => ScriptReply::Integer(val),
-      Err(err) => store_err(err),
-    });
+    return match res {
+      Ok(val) => {
+        sink.integer(val)?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
-  exec_key_meta_cmd(backend, tenant_id, db_id, name, arg_li).await
+  exec_key_meta_cmd(ctx, name, arg_li, sink).await
 }
 
 async fn exec_key_meta_cmd<B: KvClient + 'static>(
-  backend: &ValkeyBackend<B>,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
+  ctx: &StoreCtx<'_, B>,
   name: &[u8],
   arg_li: &[Vec<u8>],
-) -> Option<ScriptReply> {
+  sink: &mut ReplySink<'_>,
+) -> Result<bool> {
   if name.eq_ignore_ascii_case(b"DEL") || name.eq_ignore_ascii_case(b"UNLINK") {
     if arg_li.is_empty() {
-      return Some(arity_err(name));
+      return arity_err(sink, name);
     }
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.del(arg_li).await {
-      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
-      Err(err) => store_err(err),
-    });
+    return match handle.del(arg_li).await {
+      Ok(cnt) => {
+        sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"EXISTS") {
     if arg_li.is_empty() {
-      return Some(arity_err(b"EXISTS"));
+      return arity_err(sink, b"EXISTS");
     }
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.exists(arg_li).await {
-      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
-      Err(err) => store_err(err),
-    });
+    return match handle.exists(arg_li).await {
+      Ok(cnt) => {
+        sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"TYPE") {
     let [key] = arg_li else {
-      return Some(arity_err(b"TYPE"));
+      return arity_err(sink, b"TYPE");
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.type_of(key).await {
-      Ok(Some(tp)) => ScriptReply::status(tp.type_name().as_bytes()),
-      Ok(None) => ScriptReply::status(b"none"),
-      Err(err) => store_err(err),
-    });
+    return match handle.type_of(key).await {
+      Ok(Some(tp)) => {
+        sink.status(tp.type_name().as_bytes())?;
+        Ok(true)
+      }
+      Ok(None) => {
+        sink.status(b"none")?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"TTL") || name.eq_ignore_ascii_case(b"PTTL") {
     let p = name.eq_ignore_ascii_case(b"PTTL");
     let [key] = arg_li else {
-      return Some(arity_err(name));
+      return arity_err(sink, name);
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
     let res = if p {
       handle.pttl(key).await
     } else {
       handle.ttl(key).await
     };
-    return Some(match res {
-      Ok(val) => ScriptReply::Integer(val),
-      Err(err) => store_err(err),
-    });
+    return match res {
+      Ok(val) => {
+        sink.integer(val)?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"EXPIRE") || name.eq_ignore_ascii_case(b"PEXPIRE") {
     let p = name.eq_ignore_ascii_case(b"PEXPIRE");
     let [key, raw_ttl] = arg_li else {
-      return Some(arity_err(name));
+      return arity_err(sink, name);
     };
     let Some(ttl) = parse_i64(raw_ttl) else {
-      return Some(ScriptReply::error(
-        b"ERR value is not an integer or out of range",
-      ));
+      sink.error_body(b"ERR value is not an integer or out of range")?;
+      return Ok(true);
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
     let res = if p {
       handle.pexpire(key, ttl).await
     } else {
       handle.expire(key, ttl).await
     };
-    return Some(match res {
-      Ok(ok) => ScriptReply::Integer(i64::from(ok)),
-      Err(err) => store_err(err),
-    });
+    return match res {
+      Ok(ok) => {
+        sink.integer(i64::from(ok))?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"PERSIST") {
     let [key] = arg_li else {
-      return Some(arity_err(b"PERSIST"));
+      return arity_err(sink, b"PERSIST");
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.persist(key).await {
-      Ok(ok) => ScriptReply::Integer(i64::from(ok)),
-      Err(err) => store_err(err),
-    });
+    return match handle.persist(key).await {
+      Ok(ok) => {
+        sink.integer(i64::from(ok))?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
-  None
+  Ok(false)
 }
 
 async fn cmd_set<B: KvClient + 'static>(
-  backend: &ValkeyBackend<B>,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  version: RespVersion,
+  ctx: &StoreCtx<'_, B>,
   arg_li: &[Vec<u8>],
-) -> ScriptReply {
+  sink: &mut ReplySink<'_>,
+) -> Result<bool> {
   let (Some(key), Some(val)) = (arg_li.first(), arg_li.get(1)) else {
-    return arity_err(b"SET");
+    return arity_err(sink, b"SET");
   };
   let mut cfg = SetCfg::default();
   let mut idx = 2_usize;
@@ -480,10 +509,11 @@ async fn cmd_set<B: KvClient + 'static>(
       || opt.eq_ignore_ascii_case(b"PXAT")
     {
       let Some(raw) = arg_li.get(idx + 1) else {
-        return syntax_err();
+        return syntax_err(sink);
       };
       let Some(num) = parse_u64(raw) else {
-        return ScriptReply::error(b"ERR value is not an integer or out of range");
+        sink.error_body(b"ERR value is not an integer or out of range")?;
+        return Ok(true);
       };
       let expire = if opt.eq_ignore_ascii_case(b"EX") {
         Expire::Ex(num)
@@ -497,214 +527,238 @@ async fn cmd_set<B: KvClient + 'static>(
       cfg.expire = Some(expire);
       idx += 2;
     } else {
-      return syntax_err();
+      return syntax_err(sink);
     }
   }
-  let handle = match backend.open(tenant_id, db_id) {
-    Ok(h) => h,
-    Err(err) => return store_err(err),
+  let handle = match ctx.open() {
+    Ok(handle) => handle,
+    Err(err) => return store_err(sink, err),
   };
   match handle.set(key, val, cfg).await {
     Ok(out) => {
       if cfg.get {
-        out
-          .old
-          .map_or_else(|| null_reply(version), ScriptReply::Bulk)
+        sink.bulk(out.old.as_deref())?;
       } else if out.applied {
-        ScriptReply::status(b"OK")
+        sink.status(b"OK")?;
       } else {
-        null_reply(version)
+        sink.null()?;
       }
+      Ok(true)
     }
-    Err(err) => store_err(err),
+    Err(err) => store_err(sink, err),
   }
 }
 
 async fn exec_hash_cmd<B: KvClient + 'static>(
-  backend: &ValkeyBackend<B>,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  version: RespVersion,
+  ctx: &StoreCtx<'_, B>,
   name: &[u8],
   arg_li: &[Vec<u8>],
-) -> Option<ScriptReply> {
+  sink: &mut ReplySink<'_>,
+) -> Result<bool> {
   if name.eq_ignore_ascii_case(b"HSET") || name.eq_ignore_ascii_case(b"HMSET") {
     let hmset = name.eq_ignore_ascii_case(b"HMSET");
     let Some(key) = arg_li.first() else {
-      return Some(arity_err(name));
+      return arity_err(sink, name);
     };
     let rest = arg_li.get(1..).unwrap_or(&[]);
     if rest.is_empty() || !rest.len().is_multiple_of(2) {
-      return Some(arity_err(name));
+      return arity_err(sink, name);
     }
     let pair_li = parse_kv_pair_li(rest);
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.hset(key, &pair_li).await {
-      Ok(_) if hmset => ScriptReply::status(b"OK"),
-      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
-      Err(err) => store_err(err),
-    });
+    return match handle.hset(key, &pair_li).await {
+      Ok(_) if hmset => {
+        sink.status(b"OK")?;
+        Ok(true)
+      }
+      Ok(cnt) => {
+        sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"HSETNX") {
     let [key, field, value] = arg_li else {
-      return Some(arity_err(b"HSETNX"));
+      return arity_err(sink, b"HSETNX");
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.hsetnx(key, field, value).await {
-      Ok(ok) => ScriptReply::Integer(i64::from(ok)),
-      Err(err) => store_err(err),
-    });
+    return match handle.hsetnx(key, field, value).await {
+      Ok(ok) => {
+        sink.integer(i64::from(ok))?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"HGET") {
     let [key, field] = arg_li else {
-      return Some(arity_err(b"HGET"));
+      return arity_err(sink, b"HGET");
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.hget(key, field).await {
-      Ok(Some(val)) => ScriptReply::Bulk(val),
-      Ok(None) => null_reply(version),
-      Err(err) => store_err(err),
-    });
+    return match handle.hget(key, field).await {
+      Ok(Some(val)) => {
+        sink.bulk(Some(&val))?;
+        Ok(true)
+      }
+      Ok(None) => {
+        sink.null()?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"HMGET") {
     let Some(key) = arg_li.first() else {
-      return Some(arity_err(b"HMGET"));
+      return arity_err(sink, b"HMGET");
     };
     let field_li = arg_li.get(1..).unwrap_or(&[]);
     if field_li.is_empty() {
-      return Some(arity_err(b"HMGET"));
+      return arity_err(sink, b"HMGET");
     }
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.hmget(key, field_li).await {
-      Ok(val_li) => ScriptReply::Array(
-        val_li
-          .into_iter()
-          .map(|opt| opt.map_or_else(|| null_reply(version), ScriptReply::Bulk))
-          .collect(),
-      ),
-      Err(err) => store_err(err),
-    });
+    return match handle.hmget(key, field_li).await {
+      Ok(val_li) => {
+        sink.array_len(val_li.len())?;
+        for val in val_li {
+          sink.bulk(val.as_deref())?;
+        }
+        sink.end()?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"HDEL") {
     let Some(key) = arg_li.first() else {
-      return Some(arity_err(b"HDEL"));
+      return arity_err(sink, b"HDEL");
     };
     let field_li = arg_li.get(1..).unwrap_or(&[]);
     if field_li.is_empty() {
-      return Some(arity_err(b"HDEL"));
+      return arity_err(sink, b"HDEL");
     }
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.hdel(key, field_li).await {
-      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
-      Err(err) => store_err(err),
-    });
+    return match handle.hdel(key, field_li).await {
+      Ok(cnt) => {
+        sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"HEXISTS") {
     let [key, field] = arg_li else {
-      return Some(arity_err(b"HEXISTS"));
+      return arity_err(sink, b"HEXISTS");
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.hexists(key, field).await {
-      Ok(ok) => ScriptReply::Integer(i64::from(ok)),
-      Err(err) => store_err(err),
-    });
+    return match handle.hexists(key, field).await {
+      Ok(ok) => {
+        sink.integer(i64::from(ok))?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"HLEN") {
     let [key] = arg_li else {
-      return Some(arity_err(b"HLEN"));
+      return arity_err(sink, b"HLEN");
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.hlen(key).await {
-      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
-      Err(err) => store_err(err),
-    });
+    return match handle.hlen(key).await {
+      Ok(cnt) => {
+        sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"HKEYS") || name.eq_ignore_ascii_case(b"HVALS") {
     let is_keys = name.eq_ignore_ascii_case(b"HKEYS");
     let [key] = arg_li else {
-      return Some(arity_err(name));
+      return arity_err(sink, name);
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
     let res = if is_keys {
       handle.hkeys(key).await
     } else {
       handle.hvals(key).await
     };
-    return Some(match res {
-      Ok(item_li) => ScriptReply::Array(item_li.into_iter().map(ScriptReply::Bulk).collect()),
-      Err(err) => store_err(err),
-    });
+    return match res {
+      Ok(item_li) => {
+        sink.bulk_li(item_li)?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"HGETALL") {
     let [key] = arg_li else {
-      return Some(arity_err(b"HGETALL"));
+      return arity_err(sink, b"HGETALL");
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.hgetall(key).await {
+    return match handle.hgetall(key).await {
       Ok(pair_li) => {
-        if version == RespVersion::Resp3 {
-          ScriptReply::Map(
-            pair_li
-              .into_iter()
-              .map(|(k, v)| (ScriptReply::Bulk(k), ScriptReply::Bulk(v)))
-              .collect(),
-          )
+        if sink.version() == RespVersion::Resp3 {
+          sink.map_len(pair_li.len())?;
         } else {
-          let mut flat = Vec::with_capacity(pair_li.len() * 2);
-          for (k, v) in pair_li {
-            flat.push(ScriptReply::Bulk(k));
-            flat.push(ScriptReply::Bulk(v));
-          }
-          ScriptReply::Array(flat)
+          sink.array_len(pair_li.len().saturating_mul(2))?;
         }
+        for (key, val) in pair_li {
+          sink.bulk(Some(&key))?;
+          sink.bulk(Some(&val))?;
+        }
+        sink.end()?;
+        Ok(true)
       }
-      Err(err) => store_err(err),
-    });
+      Err(err) => store_err(sink, err),
+    };
   }
   if name.eq_ignore_ascii_case(b"HINCRBY") {
     let [key, field, raw_delta] = arg_li else {
-      return Some(arity_err(b"HINCRBY"));
+      return arity_err(sink, b"HINCRBY");
     };
     let Some(delta) = parse_i64(raw_delta) else {
-      return Some(ScriptReply::error(
-        b"ERR value is not an integer or out of range",
-      ));
+      sink.error_body(b"ERR value is not an integer or out of range")?;
+      return Ok(true);
     };
-    let handle = match backend.open(tenant_id, db_id) {
-      Ok(h) => h,
-      Err(err) => return Some(store_err(err)),
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
     };
-    return Some(match handle.hincrby(key, field, delta).await {
-      Ok(val) => ScriptReply::Integer(val),
-      Err(err) => store_err(err),
-    });
+    return match handle.hincrby(key, field, delta).await {
+      Ok(val) => {
+        sink.integer(val)?;
+        Ok(true)
+      }
+      Err(err) => store_err(sink, err),
+    };
   }
-  None
+  Ok(false)
 }

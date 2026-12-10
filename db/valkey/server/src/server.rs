@@ -23,7 +23,10 @@ use anydb_valkey_lua::SharedLuaEnv;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyKeyspace};
 use getrandom::fill as fill_random;
-use hio::sync::{AbortToken, Notify};
+use hio::{
+  IoResult,
+  sync::{AbortToken, Notify},
+};
 use hio_buf::LocalBufMut;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
@@ -32,6 +35,7 @@ use crate::{
   acl::AclPolicy,
   auth::ValkeyAuthPlane,
   backend::{ActiveSessionTable, TenantLuaState, ValkeyBackend},
+  bootstrap::seed_tenant_id,
   error::{Error, Result},
   meta_kv::AclEpochMap,
   pubsub_hub::{PubSubHub, PubSubInbox},
@@ -113,11 +117,18 @@ pub struct ValkeyIdle {
 
 impl ValkeyIdle {
   /// Wraps one session for idle parking and releases the active session state.
+  ///
+  /// `policy` is the shared compiled policy of the authenticated role, so an
+  /// idle slot never deep-copies the policy vectors of a resident role.
   #[must_use]
-  pub fn new(session: ValkeySession, peer: Option<SocketAddr>, wire_clean: bool) -> Self {
+  pub fn new(
+    session: ValkeySession,
+    policy: Rc<AclPolicy>,
+    peer: Option<SocketAddr>,
+    wire_clean: bool,
+  ) -> Self {
     let idle_timeout_ms = session.idle_timeout_ms();
     let identity = session.identity.clone().map(Rc::new);
-    let policy = Rc::new(session.policy.clone());
     let mut flags = 0_u8;
     if session.auth_required {
       flags |= IDLE_AUTH_REQUIRED;
@@ -202,12 +213,33 @@ impl IdleSessionSpi for ValkeyIdle {
 
   fn rehydrate_overlay(&mut self, _epoch: u64, payload: &[u8]) -> CoreResult<(), BaseError> {
     if payload.is_empty() {
-      self.payload = None;
-      return Ok(());
+      return Err(BaseError::Protocol("empty Valkey idle overlay"));
     }
     decode_idle_overlay(payload).map_err(BaseError::from)?;
     self.payload = Some(payload.into());
     Ok(())
+  }
+}
+
+/// Returns the shared policy handle of one session for idle parking.
+///
+/// A resident role without a runtime ACL override reuses one `Rc<AclPolicy>`
+/// per tenant and role, so repeated dehydration never deep-copies the policy
+/// vectors; a runtime override keeps a private copy because it can change at
+/// any time.
+fn shared_idle_policy<B: KvClient + 'static>(
+  auth: &ValkeyAuthPlane<B>,
+  session: &ValkeySession,
+) -> Rc<AclPolicy> {
+  match &session.identity {
+    Some(identity) => auth.shared_policy(
+      identity.tenant_id,
+      identity.role_id,
+      identity.tenant_name.as_str(),
+      identity.role_name.as_str(),
+      &session.policy,
+    ),
+    None => Rc::new(session.policy.clone()),
   }
 }
 
@@ -275,7 +307,17 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
   /// the caller can log them instead of silently swallowing the error.
   pub async fn drain_all_gc(&self, batch: usize) -> usize {
     let mut failed = 0_usize;
-    for tenant_id in self.auth.tenant_id_li() {
+    let mut tenant_li = self.auth.tenant_id_li();
+    // The deterministic default tenant may not be observed yet when a restarted
+    // core runs its first GC pass, so merge it in and reclaim leftover
+    // `SYS_VALKEY_GC` work before the first client connects.
+    if let Some(name) = self.default_tenant() {
+      let default_id = seed_tenant_id(name);
+      if !tenant_li.contains(&default_id) {
+        tenant_li.push(default_id);
+      }
+    }
+    for tenant_id in tenant_li {
       for db_raw in self.backend.db_id_li(tenant_id) {
         if !self
           .drain_store_gc(tenant_id, DatabaseId::new(db_raw), batch)
@@ -430,6 +472,13 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
   #[must_use]
   pub fn with_usage(mut self, sender: UsageSender) -> Self {
     self.usage = Some(sender);
+    self
+  }
+
+  /// Attaches the sleep gate used to wake this core on a cross-core publish.
+  #[must_use]
+  pub fn with_mesh_remote(mut self, wake: fn() -> IoResult<()>) -> Self {
+    self.mesh_in = Rc::new(PubSubInbox::new(Rc::new(Notify::new())).with_remote(wake));
     self
   }
 
@@ -658,6 +707,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     }
     let peer = conn.wire.peer();
     let wire_clean = conn.wire.is_clean_idle();
+    let policy = shared_idle_policy(self.auth.as_ref(), &conn.session);
     let Ok((io, tls)) = conn.wire.into_idle() else {
       return RunOutcome::Closed;
     };
@@ -665,7 +715,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       io,
       tls,
       abort,
-      session: ValkeyIdle::new(*conn.session, peer, wire_clean),
+      session: ValkeyIdle::new(*conn.session, policy, peer, wire_clean),
       deep_delay_ms: 0,
     }))
   }

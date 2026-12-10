@@ -1,6 +1,9 @@
 //! Optimistic `WATCH`/`MULTI`/`EXEC`, dirty aborts and dehydration safety.
 
 mod support;
+
+use std::rc::Rc;
+
 use anydb_base::{TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_engine_spi::IdleSessionSpi;
@@ -40,6 +43,12 @@ fn key_event(key: &[u8]) -> WatchEvent {
     resolved_ts: Tso::ZERO,
     kind: WatchKind::Generic,
   }
+}
+
+/// Parks one session with the policy it currently carries.
+fn park_idle(session: ValkeySession, wire_clean: bool) -> ValkeyIdle {
+  let policy = Rc::new(session.policy.clone());
+  ValkeyIdle::new(session, policy, None, wire_clean)
 }
 
 #[test]
@@ -213,11 +222,11 @@ fn open_transaction_and_watch_block_dehydration() {
   assert!(watcher.is_clean_idle());
   run(&server, &mut watcher, &["WATCH", "k"]);
   assert!(!watcher.is_clean_idle());
-  let idle = ValkeyIdle::new(watcher, None, true);
+  let idle = park_idle(watcher, true);
   assert!(!idle.can_dehydrate());
   let mut multi = session(33);
   multi.in_multi = true;
-  let idle = ValkeyIdle::new(multi, None, true);
+  let idle = park_idle(multi, true);
   assert!(!idle.can_dehydrate());
 }
 

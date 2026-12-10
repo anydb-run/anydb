@@ -121,6 +121,41 @@ fn active_identity(session: &ValkeySession) -> (LocalHipStr<'static>, LocalHipSt
   }
 }
 
+/// Store backend, tenant and logical database of one command.
+///
+/// Grouping the three routing facts keeps every data command signature within
+/// the argument bound and makes the backend handoff uniform.
+pub(crate) struct StoreCtx<'a, B: KvClient + 'static> {
+  /// Storage backend of the owning worker core.
+  pub(crate) backend: &'a ValkeyBackend<B>,
+  /// Tenant owning the accessed keys.
+  pub(crate) tenant_id: TenantId,
+  /// Selected logical database.
+  pub(crate) db_id: DatabaseId,
+}
+
+impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
+  /// Binds one command to its backend, tenant and logical database.
+  #[inline]
+  pub(crate) const fn new(
+    backend: &'a ValkeyBackend<B>,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> Self {
+    Self {
+      backend,
+      tenant_id,
+      db_id,
+    }
+  }
+
+  /// Opens the long-lived store of this command.
+  #[inline]
+  pub(crate) fn open(&self) -> StoreResult<Rc<ValkeyStore<B>>> {
+    self.backend.open(self.tenant_id, self.db_id)
+  }
+}
+
 /// Per-tenant Lua function registry and `EVAL` script cache.
 #[derive(Default)]
 pub(crate) struct TenantLuaState {

@@ -8,6 +8,7 @@
 //! enforced without a second system table.
 
 use core::{cell::RefCell, fmt, result::Result as CoreResult};
+use std::rc::Rc;
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, TenantId,
@@ -111,6 +112,9 @@ type UserMap = HashMap<UserKey, AclUserRecord>;
 /// Tenant name to tenant identifier index populated from snapshots.
 type TenantIdMap = HashMap<LocalHipStr<'static>, TenantId>;
 
+/// Shared compiled policy of every resident tenant role.
+type PolicyMap = HashMap<(TenantId, RoleId), Rc<AclPolicy>>;
+
 /// Tenant loader and quota store bound to the shared KV backend.
 pub type ValkeyTenantStore<B = TiKvClient> = TiKvTenantStore<B>;
 
@@ -123,6 +127,8 @@ pub struct ValkeyAuth<L = ValkeyTenantStore, S = ValkeyTenantStore> {
   role_id_map: RefCell<HashMap<RoleKey, RoleId>>,
   user_map: RefCell<UserMap>,
   tenant_map: RefCell<TenantIdMap>,
+  /// Shared compiled policy of every resident tenant role.
+  policy_map: RefCell<PolicyMap>,
   default_tenant: Option<LocalHipStr<'static>>,
 }
 
@@ -190,8 +196,38 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
       role_id_map: RefCell::new(HashMap::new()),
       user_map: RefCell::new(UserMap::new()),
       tenant_map: RefCell::new(TenantIdMap::new()),
+      policy_map: RefCell::new(PolicyMap::new()),
       default_tenant: None,
     }
+  }
+
+  /// Returns the shared policy handle of one resident tenant role.
+  ///
+  /// A role without a runtime ACL override reuses one compiled policy across
+  /// every idle slot of the same tenant and role. A runtime override keeps its
+  /// own copy because `ACL SETUSER` may replace it at any time.
+  pub(crate) fn shared_policy(
+    &self,
+    tenant_id: TenantId,
+    role_id: RoleId,
+    tenant_name: &str,
+    role_name: &str,
+    policy: &AclPolicy,
+  ) -> Rc<AclPolicy> {
+    let covered = self.user_map.borrow().contains_key(&(
+      LocalHipStr::from(tenant_name.to_owned()),
+      LocalHipStr::from(role_name.to_owned()),
+    ));
+    if covered {
+      return Rc::new(policy.clone());
+    }
+    let mut map = self.policy_map.borrow_mut();
+    if let Some(shared) = map.get(&(tenant_id, role_id)) {
+      return Rc::clone(shared);
+    }
+    let shared = Rc::new(policy.clone());
+    map.insert((tenant_id, role_id), Rc::clone(&shared));
+    shared
   }
 
   /// Tenant plane shared with the other listeners of this core.
@@ -427,6 +463,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
   /// leaves the indexed state untouched in that case.
   pub fn install_snapshot(&self, snapshot: TenantSnapshot) -> Result<(), Error> {
     let tenant_name = snapshot.meta.name.clone();
+    let tenant_id = snapshot.meta.tenant_id;
     let mut role_li = Vec::with_capacity(snapshot.role_li.len());
     for role in &snapshot.role_li {
       if role.engine != EngineKind::Valkey {
@@ -452,11 +489,17 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
     self
       .tenant_map
       .borrow_mut()
-      .insert(tenant_name.clone(), snapshot.meta.tenant_id);
+      .insert(tenant_name.clone(), tenant_id);
     self
       .user_map
       .borrow_mut()
       .retain(|(tenant, _), _| tenant != &tenant_name);
+    // A reloaded snapshot may carry different ACL clauses for the same role,
+    // so the shared policy of that tenant is dropped and rebuilt on demand.
+    self
+      .policy_map
+      .borrow_mut()
+      .retain(|(tenant, _), _| *tenant != tenant_id);
     self.plane.install_snapshot(snapshot);
     Ok(())
   }
