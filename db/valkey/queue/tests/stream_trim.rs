@@ -6,10 +6,11 @@ use anydb_valkey_queue::{
   AddId, IdBound, QueueCfg, StreamId, TrimBy, TrimCfg, ValkeyQueue, XAddCfg,
 };
 use anydb_valkey_store::ValkeyKeyspace;
+use hio::MockRuntime;
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
-  static RT: hio::MockRuntime = hio::MockRuntime::new().expect("mock runtime");
+  static RT: hio::MockRuntime = MockRuntime::new().expect("mock runtime");
 }
 
 fn now_ms() -> u64 {
