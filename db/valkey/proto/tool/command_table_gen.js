@@ -17,7 +17,7 @@ const ACL_CATEGORY_LI = [
   ],
   CMD_FLAG_LI = [
     'ALLOW_BUSY', 'ALL_DBS', 'ADMIN', 'ASKING', 'BLOCKING', 'DENYOOM', 'FAST',
-    'LOADING', 'MAY_REPLICATE', 'NO_ASYNC_LOADING', 'NO_AUTH',
+    'LOADING', 'MAY_REPLICATE', 'MOVABLE_KEYS', 'NO_ASYNC_LOADING', 'NO_AUTH',
     'NO_MANDATORY_KEYS', 'NO_MULTI', 'NOSCRIPT', 'ONLY_SENTINEL', 'PROTECTED',
     'PUBSUB', 'READONLY', 'SENTINEL', 'SKIP_MONITOR', 'STALE',
     'TOUCHES_ARBITRARY_KEYS', 'WRITE',
@@ -27,7 +27,26 @@ const ACL_CATEGORY_LI = [
     'RW', 'UPDATE', 'VARIABLE_FLAGS',
   ],
   CHANNEL_FLAG_LI = ['PATTERN', 'PUBLISH', 'SUBSCRIBE', 'UNSUBSCRIBE'],
-  // Channel and database rules are not part of the upstream JSON catalogue.
+  TIP_LI = [
+    'NONDETERMINISTIC_OUTPUT',
+    'NONDETERMINISTIC_OUTPUT_ORDER',
+    'REQUEST_POLICY:ALL_NODES',
+    'REQUEST_POLICY:ALL_SHARDS',
+    'REQUEST_POLICY:MULTI_SHARD',
+    'REQUEST_POLICY:SPECIAL',
+    'RESPONSE_POLICY:AGG_LOGICAL_AND',
+    'RESPONSE_POLICY:AGG_MIN',
+    'RESPONSE_POLICY:AGG_SUM',
+    'RESPONSE_POLICY:ALL_SUCCEEDED',
+    'RESPONSE_POLICY:ONE_SUCCEEDED',
+    'RESPONSE_POLICY:SPECIAL',
+  ],
+  DB_ID_POSITION = 0,
+  DB_ID_KEYWORD = 1,
+  MAX_FILE_LINE = 800,
+  // Channel rules are absent from the JSON catalogue: `CHANNEL_SPEC_MAP`
+  // mirrors the `CMD_CHANNEL_*` entries registered in
+  // ref/protocol/valkey/src/db.c.
   CHANNEL_SPEC_MAP = new Map([
     ['SUBSCRIBE', ['SUBSCRIBE', 1, -1]],
     ['SSUBSCRIBE', ['SUBSCRIBE', 1, -1]],
@@ -38,20 +57,21 @@ const ACL_CATEGORY_LI = [
     ['PUBLISH', ['PUBLISH', 1, 1]],
     ['SPUBLISH', ['PUBLISH', 1, 1]],
   ]),
-  DB_ID_MAP = new Map([
-    ['SELECT', ['POSITION', [1]]],
-    ['SWAPDB', ['POSITION', [1, 2]]],
-    ['MOVE', ['POSITION', [2]]],
-    ['COPY', ['KEYWORD', 'DB', 3]],
+  // Database rules come from the upstream `get_dbid_args` field, keyed by the
+  // C helper it names.
+  DB_ID_RULE_MAP = new Map([
+    ['selectDbIdArgs', [DB_ID_POSITION, [1]]],
+    ['swapdbDbIdArgs', [DB_ID_POSITION, [1, 2]]],
+    ['moveDbIdArgs', [DB_ID_POSITION, [2]]],
+    ['copyDbIdArgs', [DB_ID_KEYWORD, 'DB', 3]],
   ]),
   PROTO_DIR = join(import.meta.dirname, '..'),
   COMMAND_DIR = join(
     PROTO_DIR,
     '../../../../ref/protocol/valkey/src/commands'
   ),
-  OUT_DIR = join(PROTO_DIR, 'src/command_table/data')
-
-const fail = (msg) => {
+  OUT_DIR = join(PROTO_DIR, 'src/command_table/data'),
+  fail = (msg) => {
     throw new Error(msg)
   },
   byteStr = (text) => {
@@ -67,10 +87,53 @@ const fail = (msg) => {
       : flag_li
           .map((flag) => type + '::' + flag)
           .reduce((left, right) => left + '.union(' + right + ')'),
-  checkFlagLi = (kind, flag_li, known_li) => {
+  flagLiCheck = (kind, flag_li, known_li) => {
     for (const flag of flag_li) {
       if (!known_li.includes(flag)) fail(kind + ': unknown flag ' + flag)
     }
+  },
+  tipLiCheck = (tip_li) => {
+    for (const tip of tip_li) {
+      if (!TIP_LI.includes(tip)) fail('command_tips: unknown tip ' + tip)
+    }
+  },
+  // Mirrors `populateCommandLegacyRangeSpec` in
+  // ref/protocol/valkey/src/server.c: the legacy range covers every key only
+  // for one plain index/range spec without INCOMPLETE, or for a chain of
+  // consecutive plain range specs.
+  movableKey = (key_raw) => {
+    const key_spec_li = key_raw ?? [],
+      beginIndexOf = (spec) => spec.begin_search?.index,
+      findRangeOf = (spec) => spec.find_keys?.range,
+      incompleteOf = (spec) => (spec.flags ?? []).includes('INCOMPLETE')
+    if (key_spec_li.length === 0) return false
+    if (
+      key_spec_li.length === 1 &&
+      beginIndexOf(key_spec_li[0]) &&
+      findRangeOf(key_spec_li[0])
+    ) {
+      return incompleteOf(key_spec_li[0])
+    }
+    let first_pos = Infinity,
+      prev_last = 0,
+      movable = false
+    for (const spec of key_spec_li) {
+      const index = beginIndexOf(spec),
+        range = findRangeOf(spec)
+      if (
+        !index ||
+        !range ||
+        range.step !== 1 ||
+        (prev_last !== 0 && prev_last !== index.pos - 1)
+      ) {
+        movable = true
+        continue
+      }
+      if (incompleteOf(spec)) movable = true
+      first_pos = Math.min(first_pos, index.pos)
+      prev_last = range.lastkey >= 0 ? index.pos + range.lastkey : range.lastkey
+    }
+    return movable || first_pos === Infinity
   },
   beginSearchExpr = (begin) => {
     if (begin.index) return 'KeyBeginSearch::Index { pos: ' + begin.index.pos + ' }'
@@ -117,9 +180,9 @@ const fail = (msg) => {
     key_spec_li
       .map((key_spec) => {
         const flag_li = uniqueSorted(key_spec.flags ?? [])
-        checkFlagLi('key_specs.flags', flag_li, KEY_SPEC_FLAG_LI)
+        flagLiCheck('key_specs.flags', flag_li, KEY_SPEC_FLAG_LI)
         return (
-          'KeySpec { flags: ' +
+          'KeySpec { flag: ' +
           flagExpr('KeySpecFlags', flag_li) +
           ', begin_search: ' +
           beginSearchExpr(key_spec.begin_search) +
@@ -135,9 +198,9 @@ const fail = (msg) => {
     if (!spec) return '&[]'
     const [flag_li, start, count] = spec,
       channel_flag_li = uniqueSorted(flag_li.split('|'))
-    checkFlagLi('channel_specs.flags', channel_flag_li, CHANNEL_FLAG_LI)
+    flagLiCheck('channel_specs.flags', channel_flag_li, CHANNEL_FLAG_LI)
     return (
-      '&[ChannelSpec { flags: ' +
+      '&[ChannelSpec { flag: ' +
       flagExpr('ChannelFlags', channel_flag_li) +
       ', start: ' +
       start +
@@ -146,23 +209,33 @@ const fail = (msg) => {
       ' }]'
     )
   },
-  dbIdExpr = (name) => {
-    const meta = DB_ID_MAP.get(name)
-    if (!meta) return 'DbIdArgs::None'
-    const [kind, value, from] = meta
-    if (kind === 'POSITION') return 'DbIdArgs::Position(&[' + value.join(', ') + '])'
-    return 'DbIdArgs::Keyword { keyword: ' + byteStr(value) + ', from: ' + from + ' }'
+  dbIdExpr = (name, dbid) => {
+    if (dbid === undefined) return 'DbIdArgs::None'
+    const rule = DB_ID_RULE_MAP.get(dbid)
+    if (!rule) fail('unknown get_dbid_args for ' + name + ': ' + dbid)
+    const [kind, value, from] = rule
+    return kind === DB_ID_POSITION
+      ? 'DbIdArgs::Position(&[' + value.join(', ') + '])'
+      : 'DbIdArgs::Keyword { keyword: ' + byteStr(value) + ', from: ' + from + ' }'
+  },
+  tipExpr = (tip_raw) => {
+    const tip_li = uniqueSorted(tip_raw ?? [])
+    tipLiCheck(tip_li)
+    return '&[' + tip_li.map(byteStr).join(', ') + ']'
   },
   commandSpecText = (name, desc) => {
     const acl_flag_li = uniqueSorted(desc.acl_categories ?? []),
-      cmd_flag_li = uniqueSorted(desc.command_flags ?? [])
-    checkFlagLi('acl_categories', acl_flag_li, ACL_CATEGORY_LI)
-    checkFlagLi('command_flags', cmd_flag_li, CMD_FLAG_LI)
+      cmd_flag_li = uniqueSorted([
+        ...(desc.command_flags ?? []),
+        ...(movableKey(desc.key_specs) ? ['MOVABLE_KEYS'] : []),
+      ])
+    flagLiCheck('acl_categories', acl_flag_li, ACL_CATEGORY_LI)
+    flagLiCheck('command_flags', cmd_flag_li, CMD_FLAG_LI)
     return [
       '  CommandSpec {',
       '    name: ' + byteStr(name) + ',',
       '    arity: ' + desc.arity + ',',
-      '    command_flags: ' +
+      '    command_flag: ' +
         flagExpr(
           'CmdFlags',
           cmd_flag_li.map((flag) => 'CMD_' + flag)
@@ -171,7 +244,8 @@ const fail = (msg) => {
       '    acl_cat: ' + flagExpr('AclCatFlags', acl_flag_li) + ',',
       '    key_spec_li: ' + keySpecExpr(desc.key_specs) + ',',
       '    channel_spec_li: ' + channelSpecExpr(name) + ',',
-      '    db_id_args: ' + dbIdExpr(name) + ',',
+      '    db_id_arg: ' + dbIdExpr(name, desc.get_dbid_args) + ',',
+      '    tip_li: ' + tipExpr(desc.command_tips) + ',',
       '  },',
     ].join('\n')
   },
@@ -218,14 +292,20 @@ const fail = (msg) => {
       '',
     ].join('\n')
   },
+  lineCheck = (file, text) => {
+    const line_cnt = (text.match(/\n/g) ?? []).length
+    if (line_cnt > MAX_FILE_LINE) {
+      fail(file + ' has ' + line_cnt + ' lines, over ' + MAX_FILE_LINE)
+    }
+  },
   commandLoad = async () => {
     const file_li = (await readdir(COMMAND_DIR))
         .filter((file) => file.endsWith('.json'))
         .sort(),
       spec_li = []
     for (const file of file_li) {
-      const desc_li = JSON.parse(await read(join(COMMAND_DIR, file)))
-      for (const [name, desc] of Object.entries(desc_li)) {
+      const cmd_map = JSON.parse(await read(join(COMMAND_DIR, file)))
+      for (const [name, desc] of Object.entries(cmd_map)) {
         const full_name = desc.container
           ? desc.container.toUpperCase() + '|' + name.toUpperCase()
           : name.toUpperCase()
@@ -244,8 +324,11 @@ const fail = (msg) => {
       if (!/^[A-Z][A-Z0-9_|-]*$/.test(name)) fail('bad command name: ' + name)
       if (!Number.isInteger(desc.arity)) fail('bad arity for ' + name)
       if (idx > 0 && spec_li[idx - 1][0] === name) fail('duplicate command: ' + name)
+      if (desc.get_dbid_args !== undefined && !DB_ID_RULE_MAP.has(desc.get_dbid_args)) {
+        fail('unknown get_dbid_args for ' + name + ': ' + desc.get_dbid_args)
+      }
     }
-    for (const name of [...CHANNEL_SPEC_MAP.keys(), ...DB_ID_MAP.keys()]) {
+    for (const name of CHANNEL_SPEC_MAP.keys()) {
       if (!spec_li.some(([known]) => known === name)) {
         fail('metadata names a missing command: ' + name)
       }
@@ -274,12 +357,20 @@ const fail = (msg) => {
     specCheck(spec_li)
     const chunk_map = chunkGroup(spec_li),
       letter_li = [...chunk_map.keys()].sort(),
-      keep_li = ['mod.rs', ...letter_li.map((letter) => letter + '.rs')]
-    await staleRemove(keep_li)
+      text_map = new Map()
     for (const letter of letter_li) {
-      write(join(OUT_DIR, letter + '.rs'), chunkText(letter, chunk_map.get(letter)))
+      const file = letter + '.rs',
+        text = chunkText(letter, chunk_map.get(letter))
+      lineCheck(file, text)
+      text_map.set(file, text)
     }
-    write(join(OUT_DIR, 'mod.rs'), modText(letter_li, chunk_map))
+    const mod_text = modText(letter_li, chunk_map)
+    lineCheck('mod.rs', mod_text)
+    text_map.set('mod.rs', mod_text)
+    await staleRemove([...text_map.keys()])
+    for (const [file, text] of text_map) {
+      write(join(OUT_DIR, file), text)
+    }
     console.log('generated ' + spec_li.length + ' commands in ' + letter_li.length + ' chunks')
   }
 

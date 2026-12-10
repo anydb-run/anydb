@@ -9,10 +9,11 @@ pub(super) const SPEC: &[CommandSpec] = &[
   CommandSpec {
     name: b"QUIT",
     arity: -1,
-    command_flags: CmdFlags::CMD_ALLOW_BUSY.union(CmdFlags::CMD_FAST).union(CmdFlags::CMD_LOADING).union(CmdFlags::CMD_NOSCRIPT).union(CmdFlags::CMD_NO_AUTH).union(CmdFlags::CMD_STALE),
+    command_flag: CmdFlags::CMD_ALLOW_BUSY.union(CmdFlags::CMD_FAST).union(CmdFlags::CMD_LOADING).union(CmdFlags::CMD_NOSCRIPT).union(CmdFlags::CMD_NO_AUTH).union(CmdFlags::CMD_STALE),
     acl_cat: AclCatFlags::CONNECTION.union(AclCatFlags::FAST),
     key_spec_li: &[],
     channel_spec_li: &[],
-    db_id_args: DbIdArgs::None,
+    db_id_arg: DbIdArgs::None,
+    tip_li: &[],
   },
 ];

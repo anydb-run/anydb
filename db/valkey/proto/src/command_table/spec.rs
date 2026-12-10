@@ -117,12 +117,20 @@ impl AclCatFlags {
   }
 
   /// Lowercase ACL name of a single category.
+  ///
+  /// Category constants occupy ascending consecutive bits, so the name lookup
+  /// indexes [`Self::CATEGORY_LI`] instead of scanning it.
   #[must_use]
-  pub fn name(self) -> Option<&'static str> {
-    Self::CATEGORY_LI
-      .iter()
-      .find(|(_, flag)| *flag == self)
-      .map(|(name, _)| *name)
+  pub const fn name(self) -> Option<&'static str> {
+    if !self.0.is_power_of_two() {
+      return None;
+    }
+    let idx = self.0.trailing_zeros() as usize;
+    if idx < Self::CATEGORY_LI.len() {
+      Some(Self::CATEGORY_LI[idx].0)
+    } else {
+      None
+    }
   }
 
   /// Resolves one lowercase category name case-insensitively.
@@ -146,7 +154,9 @@ impl BitOr for AclCatFlags {
 
 /// Bit set of the command flags carried by one command.
 ///
-/// The 23 flags mirror the `CMD_*` set of Valkey 9.2.1.
+/// The 24 flags mirror the `CMD_*` set of Valkey 9.2.1. `CMD_MOVABLE_KEYS` is
+/// not present in the upstream JSON; `tool/command_table_gen.js` synthesizes it
+/// from the key specs with the `populateCommandLegacyRangeSpec` rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(transparent)]
 pub struct CmdFlags(u32);
@@ -172,34 +182,36 @@ impl CmdFlags {
   pub const CMD_LOADING: Self = Self(1_u32 << 7);
   /// The command may replicate.
   pub const CMD_MAY_REPLICATE: Self = Self(1_u32 << 8);
+  /// The legacy key range does not cover every key.
+  pub const CMD_MOVABLE_KEYS: Self = Self(1_u32 << 9);
   /// Not allowed during an asynchronous load.
-  pub const CMD_NO_ASYNC_LOADING: Self = Self(1_u32 << 9);
+  pub const CMD_NO_ASYNC_LOADING: Self = Self(1_u32 << 10);
   /// Usable before authentication.
-  pub const CMD_NO_AUTH: Self = Self(1_u32 << 10);
+  pub const CMD_NO_AUTH: Self = Self(1_u32 << 11);
   /// The command does not require mandatory keys.
-  pub const CMD_NO_MANDATORY_KEYS: Self = Self(1_u32 << 11);
+  pub const CMD_NO_MANDATORY_KEYS: Self = Self(1_u32 << 12);
   /// Not allowed inside `MULTI`.
-  pub const CMD_NO_MULTI: Self = Self(1_u32 << 12);
+  pub const CMD_NO_MULTI: Self = Self(1_u32 << 13);
   /// Not allowed inside a script.
-  pub const CMD_NOSCRIPT: Self = Self(1_u32 << 13);
+  pub const CMD_NOSCRIPT: Self = Self(1_u32 << 14);
   /// Only available on a sentinel.
-  pub const CMD_ONLY_SENTINEL: Self = Self(1_u32 << 14);
+  pub const CMD_ONLY_SENTINEL: Self = Self(1_u32 << 15);
   /// Protected from unauthenticated use.
-  pub const CMD_PROTECTED: Self = Self(1_u32 << 15);
+  pub const CMD_PROTECTED: Self = Self(1_u32 << 16);
   /// Publish/subscribe command.
-  pub const CMD_PUBSUB: Self = Self(1_u32 << 16);
+  pub const CMD_PUBSUB: Self = Self(1_u32 << 17);
   /// Read-only command.
-  pub const CMD_READONLY: Self = Self(1_u32 << 17);
+  pub const CMD_READONLY: Self = Self(1_u32 << 18);
   /// Available on a sentinel.
-  pub const CMD_SENTINEL: Self = Self(1_u32 << 18);
+  pub const CMD_SENTINEL: Self = Self(1_u32 << 19);
   /// Skipped by `MONITOR`.
-  pub const CMD_SKIP_MONITOR: Self = Self(1_u32 << 19);
+  pub const CMD_SKIP_MONITOR: Self = Self(1_u32 << 20);
   /// Allowed with stale replica data.
-  pub const CMD_STALE: Self = Self(1_u32 << 20);
+  pub const CMD_STALE: Self = Self(1_u32 << 21);
   /// The command may touch arbitrary keys.
-  pub const CMD_TOUCHES_ARBITRARY_KEYS: Self = Self(1_u32 << 21);
+  pub const CMD_TOUCHES_ARBITRARY_KEYS: Self = Self(1_u32 << 22);
   /// Mutating command.
-  pub const CMD_WRITE: Self = Self(1_u32 << 22);
+  pub const CMD_WRITE: Self = Self(1_u32 << 23);
 
   /// Raw mask.
   #[inline]
@@ -279,6 +291,13 @@ impl KeySpecFlags {
     self.0
   }
 
+  /// Whether no flag is set.
+  #[inline]
+  #[must_use]
+  pub const fn is_empty(self) -> bool {
+    self.0 == 0
+  }
+
   /// Whether every bit of `other` is set.
   #[inline]
   #[must_use]
@@ -305,7 +324,8 @@ impl BitOr for KeySpecFlags {
 
 /// Bit set describing how a command accesses pub/sub channels.
 ///
-/// The bit positions match the `CMD_CHANNEL_*` flags of Valkey 9.2.1.
+/// The bits carry the `CMD_CHANNEL_*` semantics of Valkey 9.2.1, and their
+/// offsets correspond to `VALKEYMODULE_CMD_CHANNEL_*` (bits 0..3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(transparent)]
 pub struct ChannelFlags(u32);
@@ -327,6 +347,13 @@ impl ChannelFlags {
   #[must_use]
   pub const fn bits(self) -> u32 {
     self.0
+  }
+
+  /// Whether no flag is set.
+  #[inline]
+  #[must_use]
+  pub const fn is_empty(self) -> bool {
+    self.0 == 0
   }
 
   /// Whether every bit of `other` is set.
@@ -401,7 +428,7 @@ pub enum KeyFind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeySpec {
   /// Access kind of the selected keys.
-  pub flags: KeySpecFlags,
+  pub flag: KeySpecFlags,
   /// Where the key range starts.
   pub begin_search: KeyBeginSearch,
   /// How the key range is selected.
@@ -412,7 +439,7 @@ pub struct KeySpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChannelSpec {
   /// How the command accesses the channel.
-  pub flags: ChannelFlags,
+  pub flag: ChannelFlags,
   /// Zero-based position of the first channel argument.
   pub start: u8,
   /// Number of channel arguments, or `-1` for every remaining argument.
@@ -443,7 +470,7 @@ pub struct CommandSpec {
   /// Exact argument count when positive, or the minimum count when negative.
   pub arity: i32,
   /// Command flags.
-  pub command_flags: CmdFlags,
+  pub command_flag: CmdFlags,
   /// ACL categories.
   pub acl_cat: AclCatFlags,
   /// Declarative key access rules.
@@ -451,16 +478,19 @@ pub struct CommandSpec {
   /// Declarative pub/sub channel rules.
   pub channel_spec_li: &'static [ChannelSpec],
   /// Arguments that select a target database.
-  pub db_id_args: DbIdArgs,
+  pub db_id_arg: DbIdArgs,
+  /// Upstream `command_tips` client routing hints, sorted.
+  pub tip_li: &'static [&'static [u8]],
 }
 
 impl CommandSpec {
   /// Whether the command accepts `argc` arguments including its name.
   #[must_use]
-  pub fn accepts_arg_cnt(&self, argc: usize) -> bool {
-    match self.arity {
-      arity if arity >= 0 => usize::try_from(arity).is_ok_and(|exact| exact == argc),
-      arity => usize::try_from(arity.unsigned_abs()).is_ok_and(|min| argc >= min),
+  pub const fn accepts_arg_cnt(self, argc: usize) -> bool {
+    if self.arity < 0 {
+      argc >= self.arity.unsigned_abs() as usize
+    } else {
+      argc == self.arity as usize
     }
   }
 }

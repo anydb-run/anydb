@@ -402,13 +402,20 @@ pub fn put_queued(out: &mut LocalBufMut) -> Result<()> {
 ///
 /// Nesting is capped at [`MAX_DEPTH`] like the decoder, so a hostile or
 /// accidental deep frame returns [`Error::Depth`] instead of overflowing the
-/// stack.
+/// stack. Any error rolls the buffer back to the length it had on entry, so a
+/// failed write never leaves a half-written frame in front of the caller's
+/// earlier bytes.
 pub fn put_reply_frame(
   out: &mut LocalBufMut,
   frame: &RespFrame<'_>,
   version: RespVersion,
 ) -> Result<()> {
-  put_reply_frame_depth(out, frame, version, 0)
+  let start = out.len();
+  if let Err(err) = put_reply_frame_depth(out, frame, version, 0) {
+    out.truncate(start);
+    return Err(err);
+  }
+  Ok(())
 }
 
 fn put_reply_frame_depth(

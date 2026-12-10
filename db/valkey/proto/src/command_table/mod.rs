@@ -6,7 +6,7 @@
 //! `CONTAINER|SUBCOMMAND`, so both lookups below are a zero-allocation binary
 //! search over read-only memory.
 
-use core::cmp::Ordering;
+use core::{cmp::Ordering, iter::once};
 
 mod data;
 mod spec;
@@ -26,7 +26,7 @@ pub use spec::{
 #[must_use]
 pub fn command_spec(name: &[u8]) -> Option<&'static CommandSpec> {
   COMMAND_SPEC_TABLE
-    .binary_search_by(|spec| cmp_name(spec.name, name))
+    .binary_search_by(|spec| cmp_upper_ci(spec.name, name.iter().copied()))
     .ok()
     .map(|idx| &COMMAND_SPEC_TABLE[idx])
 }
@@ -38,59 +38,38 @@ pub fn command_spec(name: &[u8]) -> Option<&'static CommandSpec> {
 #[must_use]
 pub fn command_spec_sub(container: &[u8], sub: &[u8]) -> Option<&'static CommandSpec> {
   COMMAND_SPEC_TABLE
-    .binary_search_by(|spec| cmp_sub_name(spec.name, container, sub))
+    .binary_search_by(|spec| {
+      cmp_upper_ci(
+        spec.name,
+        container
+          .iter()
+          .copied()
+          .chain(once(b'|'))
+          .chain(sub.iter().copied()),
+      )
+    })
     .ok()
     .map(|idx| &COMMAND_SPEC_TABLE[idx])
 }
 
-/// ASCII case-insensitive lexicographic comparison of two command names.
-fn cmp_name(left: &[u8], right: &[u8]) -> Ordering {
-  let shared = left.len().min(right.len());
-  for idx in 0..shared {
-    let ord = cmp_byte_ci(left[idx], right[idx]);
-    if ord != Ordering::Equal {
-      return ord;
-    }
-  }
-  left.len().cmp(&right.len())
-}
-
-/// Compares a stored `CONTAINER|SUBCOMMAND` name against the two query parts.
-fn cmp_sub_name(table_name: &[u8], container: &[u8], sub: &[u8]) -> Ordering {
-  let mut idx = 0;
-  for &byte in container {
-    let Some(&raw) = table_name.get(idx) else {
-      return Ordering::Less;
+/// Compares a stored uppercase table name against a query byte iterator.
+///
+/// The table name is already normalized to uppercase, so only the query byte is
+/// folded. Exhausting one side first orders the shorter side lower.
+fn cmp_upper_ci(table_name: &[u8], query: impl Iterator<Item = u8>) -> Ordering {
+  let mut query = query;
+  for &stored in table_name {
+    let Some(byte) = query.next() else {
+      return Ordering::Greater;
     };
-    let ord = cmp_byte_ci(raw, byte);
+    let ord = stored.cmp(&byte.to_ascii_uppercase());
     if ord != Ordering::Equal {
       return ord;
     }
-    idx += 1;
   }
-  let Some(&raw) = table_name.get(idx) else {
-    return Ordering::Less;
-  };
-  let ord = cmp_byte_ci(raw, b'|');
-  if ord != Ordering::Equal {
-    return ord;
+  if query.next().is_some() {
+    Ordering::Less
+  } else {
+    Ordering::Equal
   }
-  idx += 1;
-  for &byte in sub {
-    let Some(&raw) = table_name.get(idx) else {
-      return Ordering::Less;
-    };
-    let ord = cmp_byte_ci(raw, byte);
-    if ord != Ordering::Equal {
-      return ord;
-    }
-    idx += 1;
-  }
-  table_name.len().cmp(&idx)
-}
-
-/// Compares two bytes after folding ASCII letters to uppercase.
-#[inline]
-fn cmp_byte_ci(left: u8, right: u8) -> Ordering {
-  left.to_ascii_uppercase().cmp(&right.to_ascii_uppercase())
 }

@@ -92,5 +92,7 @@ fn embedded_nul_stays_in_the_argument() {
   check(b"PING\0TRAIL", [b"PING\0TRAIL"]);
   check(b"SET key a\0b", [b"SET", b"key", b"a\0b"]);
   check(b"SET \"a\0b\" c", [b"SET", b"a\0b", b"c"]);
+  check(b"SET 'a\0b' c", [b"SET", b"a\0b", b"c"]);
+  check(b"SET \"a\\x00b\" c", [b"SET", b"a\0b", b"c"]);
   check(b"\0ONLY", [b"\0ONLY"]);
 }
