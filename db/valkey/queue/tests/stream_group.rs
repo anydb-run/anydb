@@ -12,7 +12,7 @@ use anydb_valkey_queue::{
   AddId, Error, GroupReadId, GroupStart, IdBound, PendingRangeCfg, QueueCfg, StreamId, ValkeyQueue,
   XAddCfg, XAutoClaimCfg, XClaimCfg, XReadGroupCfg,
 };
-use anydb_valkey_store::{ValkeyKeyspace, meta_key};
+use anydb_valkey_store::{ValkeyKeyspace, gc_queue_end, gc_queue_prefix, meta_key};
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -47,6 +47,7 @@ fn db() -> DatabaseId {
 struct Fixture {
   queue: ValkeyQueue<MockTiKvClient>,
   cluster: MockCluster,
+  keyspace: ValkeyKeyspace,
 }
 
 fn setup_fixture() -> Fixture {
@@ -54,10 +55,20 @@ fn setup_fixture() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let queue = ValkeyQueue::new(client, keyspace, tenant(), db(), QueueCfg::default())
-    .unwrap()
-    .with_clock(now_ms);
-  Fixture { queue, cluster }
+  let queue = ValkeyQueue::new(
+    client,
+    keyspace.clone(),
+    tenant(),
+    db(),
+    QueueCfg::default(),
+  )
+  .unwrap()
+  .with_clock(now_ms);
+  Fixture {
+    queue,
+    cluster,
+    keyspace,
+  }
 }
 
 fn setup() -> ValkeyQueue<MockTiKvClient> {
@@ -280,7 +291,7 @@ fn redelivery_keeps_pending_counts_and_consumer_indexes_consistent() {
 }
 
 #[test]
-fn history_skips_deleted_entries_without_spending_the_count() {
+fn history_reports_deleted_entries_as_nil() {
   let queue = setup();
   for idx in 1..=5_u64 {
     add(&queue, b"s", idx);
@@ -300,9 +311,42 @@ fn history_skips_deleted_entries_without_spending_the_count() {
   ))
   .unwrap()
   .unwrap();
+  // A deleted pending identifier is reported with a nil field list and still
+  // spends the caller count, exactly like Valkey.
   assert_eq!(
-    entry_id_li(&history[0].entry_li),
-    vec![StreamId::new(3, 0), StreamId::new(4, 0)]
+    history[0]
+      .entry_li
+      .iter()
+      .map(|entry| (entry.id, entry.deleted))
+      .collect::<Vec<_>>(),
+    vec![(StreamId::new(1, 0), true), (StreamId::new(2, 0), true)]
+  );
+  assert!(
+    history[0]
+      .entry_li
+      .iter()
+      .all(|entry| entry.field_li.is_empty())
+  );
+  let next = block_on(queue.xreadgroup(
+    b"g",
+    b"c1",
+    &[b"s".to_vec()],
+    &[GroupReadId::History(StreamId::new(2, 0))],
+    &XReadGroupCfg::default(),
+  ))
+  .unwrap()
+  .unwrap();
+  assert_eq!(
+    next[0]
+      .entry_li
+      .iter()
+      .map(|entry| (entry.id, entry.deleted))
+      .collect::<Vec<_>>(),
+    vec![
+      (StreamId::new(3, 0), false),
+      (StreamId::new(4, 0), false),
+      (StreamId::new(5, 0), false)
+    ]
   );
 }
 
@@ -655,4 +699,68 @@ fn del_conflicts_with_in_flight_group_writes() {
     delivered.iter().map(|entry| entry.id).collect::<Vec<_>>(),
     vec![StreamId::new(2, 0)]
   );
+}
+
+#[test]
+fn group_destroy_is_o1_and_enqueues_gc_reclaim() {
+  let fixture = setup_fixture();
+  let queue = &fixture.queue;
+  for idx in 1..=3_u64 {
+    add(queue, b"s", idx);
+  }
+  block_on(queue.xgroup_create(b"s", b"g", GroupStart::Id(StreamId::ZERO), false, None)).unwrap();
+  assert_eq!(read_new(queue, b"s", "g", "c1").len(), 3);
+  let before = fixture.cluster.scan_call_cnt();
+  assert!(block_on(queue.xgroup_destroy(b"s", b"g")).unwrap());
+  // Destroying a group only deletes its metadata row and enqueues one version;
+  // it never sweeps the pending list, so no scan is issued.
+  assert_eq!(fixture.cluster.scan_call_cnt(), before);
+  let begin = fixture.keyspace.pack(&gc_queue_prefix(tenant(), db()));
+  let end = fixture.keyspace.pack(&gc_queue_end(tenant(), db()));
+  let gc_li = fixture
+    .cluster
+    .scan_range(&begin, &end, fixture.cluster.tso_one(), 16);
+  assert!(!gc_li.is_empty());
+  assert!(block_on(queue.xgroup_create(b"s", b"g", GroupStart::Last, false, None)).unwrap());
+  assert_eq!(block_on(queue.xinfo_groups(b"s")).unwrap().len(), 1);
+}
+
+#[test]
+fn seen_tracks_attempts_and_active_tracks_deliveries() {
+  let queue = setup();
+  let start = now_ms();
+  for idx in 1..=2_u64 {
+    add(&queue, b"s", idx);
+  }
+  block_on(queue.xgroup_create(b"s", b"g", GroupStart::Id(StreamId::ZERO), false, None)).unwrap();
+  assert_eq!(read_new(&queue, b"s", "g", "c1").len(), 2);
+  let consumer_li = block_on(queue.xinfo_consumers(b"s", b"g")).unwrap();
+  assert_eq!(consumer_li.len(), 1);
+  assert_eq!(consumer_li[0].idle_ms, 0);
+  assert_eq!(consumer_li[0].inactive_ms, 0);
+
+  set_now(start.saturating_add(1_000));
+  assert!(
+    block_on(queue.xreadgroup(
+      b"g",
+      b"c1",
+      &[b"s".to_vec()],
+      &[GroupReadId::New],
+      &XReadGroupCfg::default(),
+    ))
+    .unwrap()
+    .is_none()
+  );
+  let consumer_li = block_on(queue.xinfo_consumers(b"s", b"g")).unwrap();
+  // An empty attempt advances the seen time but not the successful one.
+  assert_eq!(consumer_li[0].idle_ms, 0);
+  assert_eq!(consumer_li[0].inactive_ms, 1_000);
+
+  set_now(start.saturating_add(2_000));
+  add(&queue, b"s", 3);
+  assert_eq!(read_new(&queue, b"s", "g", "c1").len(), 1);
+  let consumer_li = block_on(queue.xinfo_consumers(b"s", b"g")).unwrap();
+  assert_eq!(consumer_li.len(), 1);
+  assert_eq!(consumer_li[0].idle_ms, 0);
+  assert_eq!(consumer_li[0].inactive_ms, 0);
 }

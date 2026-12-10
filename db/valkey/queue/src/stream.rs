@@ -11,7 +11,7 @@ use core::{
   time::Duration,
 };
 
-use ihash::HashMap;
+use ihash::{HashMap, HashSet, HashSetExt};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   byteorder::big_endian::{I64, U16, U64},
@@ -20,9 +20,9 @@ use zerocopy::{
 use crate::error::{Error, Result};
 
 /// Byte width of one encoded stream identifier.
-pub(crate) const STREAM_ID_LEN: usize = 16;
+pub const STREAM_ID_LEN: usize = 16;
 /// Byte width of one encoded group metadata row.
-pub(crate) const GROUP_META_LEN: usize = 40;
+pub(crate) const GROUP_META_LEN: usize = 48;
 /// Byte width of one encoded consumer metadata row.
 pub(crate) const CONSUMER_META_LEN: usize = 24;
 /// Byte width of the stream-specific metadata extension.
@@ -52,6 +52,7 @@ struct StreamStateWire {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct GroupMetaWire {
+  version: U64,
   last_ms: U64,
   last_seq: U64,
   entries_read: I64,
@@ -280,8 +281,14 @@ impl GroupReadId {
 pub struct StreamEntry {
   /// Entry identifier.
   pub id: StreamId,
-  /// Flat field/value sequence.
+  /// Flat field/value sequence; empty when the entry row was deleted.
   pub field_li: Vec<Vec<u8>>,
+  /// Whether the pending identifier no longer has a stored entry row.
+  ///
+  /// `XREADGROUP` history reports such an identifier with a `nil` field list,
+  /// exactly like Valkey, instead of silently skipping it and spending the
+  /// caller's count on a hidden identifier.
+  pub deleted: bool,
 }
 
 /// Entries returned for one stream key.
@@ -548,6 +555,8 @@ impl StreamState {
 /// Group metadata row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GroupMeta {
+  /// Version owning every consumer, pending and index row of this group.
+  pub version: u64,
   /// Last delivered identifier.
   pub last_id: StreamId,
   /// Number of entries read by the group.
@@ -562,6 +571,7 @@ impl GroupMeta {
   /// Serializes the group row.
   pub(crate) fn encode(&self) -> [u8; GROUP_META_LEN] {
     let wire = GroupMetaWire {
+      version: U64::new(self.version),
       last_ms: U64::new(self.last_id.ms),
       last_seq: U64::new(self.last_id.seq),
       entries_read: I64::new(self.entries_read),
@@ -580,6 +590,7 @@ impl GroupMeta {
       return Err(Error::CorruptStream);
     }
     Ok(Self {
+      version: wire.version.get(),
       last_id: StreamId::new(wire.last_ms.get(), wire.last_seq.get()),
       entries_read: wire.entries_read.get(),
       pel_cnt: wire.pel_cnt.get(),
@@ -698,9 +709,10 @@ pub(crate) fn check_count(count: Option<usize>, max: usize) -> Result<usize> {
 
 /// Deduplicates one identifier sequence while preserving its order.
 pub(crate) fn unique_id_li(id_li: &[StreamId]) -> Vec<StreamId> {
+  let mut seen = HashSet::with_capacity(id_li.len());
   let mut out = Vec::with_capacity(id_li.len());
   for id in id_li {
-    if !out.contains(id) {
+    if seen.insert(*id) {
       out.push(*id);
     }
   }

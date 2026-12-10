@@ -167,10 +167,11 @@ fn partial_pop_shares_the_metadata_lock() {
   // A non-emptying pop rewrites chunk and counter rows, so it must conflict
   // with an exclusive holder of the metadata row.
   let mut guard = hold_meta_lock(&fixture);
-  assert!(matches!(
-    block_on(fixture.queue.lpop(b"q", 1)),
-    Err(Error::Kv(KvError::Conflict))
-  ));
+  let outcome = block_on(fixture.queue.lpop(b"q", 1));
+  assert!(
+    matches!(outcome, Err(Error::Kv(KvError::Conflict))),
+    "partial pop must conflict: {outcome:?}"
+  );
   block_on(guard.rollback()).unwrap();
 
   assert_eq!(block_on(fixture.queue.lpop(b"q", 1)).unwrap().len(), 1);

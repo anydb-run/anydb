@@ -19,7 +19,7 @@ anydb_base.workspace = true
 anydb_cdc.workspace = true
 anydb_frame.workspace = true
 anydb_kv.workspace = true
-anydb_net.workspace = true
+anydb_tuple.workspace = true
 anydb_valkey_store.workspace = true
 hio = { workspace = true, features = ["chan"] }
 hio_mesh.workspace = true
@@ -30,7 +30,6 @@ zerocopy.workspace = true
 
 [dev-dependencies]
 anydb_store.workspace = true
-
-
 anydb_kv.workspace = true
 anydb_kv_mock.workspace = true
+hio = { workspace = true, features = ["mock"] }

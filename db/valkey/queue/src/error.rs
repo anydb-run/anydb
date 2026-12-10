@@ -18,7 +18,7 @@ pub enum Error {
   Frame(#[from] FrameError),
   /// The Valkey store layout rejected a key.
   #[error(transparent)]
-  Store(#[from] StoreError),
+  Store(StoreError),
   /// The transaction kernel rejected an operation.
   #[error(transparent)]
   Kv(#[from] KvError),
@@ -64,6 +64,22 @@ pub enum Error {
   /// A command carries more items than the configured ceiling.
   #[error("valkey command exceeds the item limit")]
   BadCount,
+}
+
+impl From<StoreError> for Error {
+  /// Flattens the codec and transaction errors a store call can raise.
+  ///
+  /// Queue callers match `Error::Kv` for a transaction conflict regardless of
+  /// whether the mutation ran through a local helper or the shared store, so a
+  /// wrapped store error keeps that single observable shape.
+  fn from(err: StoreError) -> Self {
+    match err {
+      StoreError::Base(err) => Self::Base(err),
+      StoreError::Frame(err) => Self::Frame(err),
+      StoreError::Kv(err) => Self::Kv(err),
+      err => Self::Store(err),
+    }
+  }
 }
 
 /// Result alias for Valkey queue operations.

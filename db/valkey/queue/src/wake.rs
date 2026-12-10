@@ -13,7 +13,6 @@ use hio::{
   chan::oneshot::{OneshotRx, OneshotTx, channel},
 };
 use hio_mesh::{CoreWakeGate, MpscInbox, MpscPush};
-use hio_sync::AbortToken;
 
 /// One cross-core notification: key hash and the number of elements pushed.
 pub type KeyWakeMsg = ([u8; 8], u32);
@@ -66,73 +65,6 @@ impl Waiter {
 }
 
 impl Default for Waiter {
-  #[inline]
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
-/// Wake entry routed to the core owning one blocked consumer.
-pub struct QueueWake {
-  /// Hash of the queue key that produced the wake.
-  pub key_hash: [u8; 8],
-  /// Parked consumer handle.
-  pub waiter: Waiter,
-}
-
-/// Per-core inbox of pending blocking wakes.
-pub struct WakeInbox {
-  inbox: MpscInbox<QueueWake>,
-}
-
-impl WakeInbox {
-  /// Builds an empty inbox.
-  #[inline]
-  #[must_use]
-  pub fn new() -> Self {
-    Self {
-      inbox: MpscInbox::new(),
-    }
-  }
-
-  /// Publishes one wake entry from any core.
-  #[inline]
-  pub fn push(&self, wake: QueueWake) {
-    self.inbox.push(wake);
-  }
-
-  /// Drains up to `limit` wakes, stopping early once `abort` fires.
-  ///
-  /// Every drained waiter is resolved exactly once. A waiter whose receiver
-  /// already closed is skipped, so a disconnected consumer never blocks a
-  /// later wake.
-  pub fn drain(&self, limit: usize, abort: &AbortToken) -> usize {
-    if abort.check().is_err() {
-      return 0;
-    }
-    let mut cnt = 0;
-    while cnt < limit {
-      if abort.check().is_err() {
-        break;
-      }
-      let Some(mut wake) = self.inbox.try_pop() else {
-        break;
-      };
-      let _ = wake.waiter.notify();
-      cnt += 1;
-    }
-    cnt
-  }
-
-  /// Whether any wake is queued or in flight.
-  #[inline]
-  #[must_use]
-  pub fn has_pending(&self) -> bool {
-    self.inbox.has_pending()
-  }
-}
-
-impl Default for WakeInbox {
   #[inline]
   fn default() -> Self {
     Self::new()

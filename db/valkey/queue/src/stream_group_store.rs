@@ -12,9 +12,8 @@ use crate::{
   error::Result,
   stream::{ConsumerMeta, GroupMeta, PendingMeta, StreamId},
   stream_key::{
-    consumer_key, consumer_name_of_key, consumer_pel_key, consumer_pel_range,
-    consumer_pel_range_for, consumer_prefix, consumer_range, group_meta_key, group_meta_range,
-    group_name_of_meta_key, id_of_pending_key, pel_key, pel_range, prefix_end,
+    consumer_key, consumer_name_of_key, consumer_pel_key, consumer_pel_range_for, consumer_range,
+    group_meta_key, group_meta_range, group_name_of_meta_key, id_of_pending_key, pel_key,
   },
   stream_meta::STREAM_SWEEP_PAGE,
 };
@@ -28,16 +27,30 @@ pub(crate) struct GroupRef<'a> {
   pub group: &'a [u8],
 }
 
+/// One consumer interaction recorded by a group command.
+pub(crate) struct ConsumerTouch<'a> {
+  /// Group owning the consumer row.
+  pub group: GroupRef<'a>,
+  /// Consumer name.
+  pub consumer: &'a [u8],
+  /// Command timestamp.
+  pub now_ms: u64,
+  /// Pending count delta.
+  pub delta: i64,
+  /// Whether the interaction delivered or claimed an entry.
+  pub active: bool,
+}
+
 impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Writes one group metadata row.
   pub(crate) fn group_store(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     group: &[u8],
     meta: &GroupMeta,
   ) -> Result<()> {
-    let key = group_meta_key(self.tenant_id, self.db_id, version, group)?;
+    let key = group_meta_key(self.tenant_id(), self.db_id(), version, group)?;
     ctx
       .mutation_li
       .push(MutationEntry::put(&key, &meta.encode()));
@@ -47,11 +60,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Deletes one group metadata row.
   pub(crate) fn group_delete(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     group: &[u8],
   ) -> Result<()> {
-    let key = group_meta_key(self.tenant_id, self.db_id, version, group)?;
+    let key = group_meta_key(self.tenant_id(), self.db_id(), version, group)?;
     ctx.mutation_li.push(MutationEntry::delete(&key));
     Ok(())
   }
@@ -59,16 +72,17 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads every group metadata row in identifier order.
   pub(crate) async fn group_scan(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
   ) -> Result<Vec<(Vec<u8>, GroupMeta)>> {
-    let (begin, end) = group_meta_range(self.tenant_id, self.db_id, version);
+    let (begin, end) = group_meta_range(self.tenant_id(), self.db_id(), version);
     let prefix_len = begin.len().saturating_sub(1);
     let mut cursor = begin;
     let mut out = Vec::new();
     loop {
       let pair_li = self
-        .view_scan(ctx.view, &cursor, &end, STREAM_SWEEP_PAGE)
+        .store
+        .view_scan(&ctx.view(), &cursor, &end, STREAM_SWEEP_PAGE)
         .await?;
       if pair_li.is_empty() {
         break;
@@ -92,29 +106,60 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads one consumer metadata row.
   pub(crate) async fn consumer_get(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     group: &[u8],
     consumer: &[u8],
   ) -> Result<Option<ConsumerMeta>> {
-    let key = consumer_key(self.tenant_id, self.db_id, version, group, consumer)?;
-    let mut value_li = self.view_get_li(ctx.view, vec![key]).await?;
+    let key = consumer_key(self.tenant_id(), self.db_id(), version, group, consumer)?;
+    let mut value_li = self.store.view_get_li(&ctx.view(), vec![key]).await?;
     match value_li.pop().flatten() {
       Some(raw) => Ok(Some(ConsumerMeta::decode(&raw)?)),
       None => Ok(None),
     }
   }
 
+  /// Reads a batch of consumer metadata rows in one `BatchGet`.
+  pub(crate) async fn consumer_li(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    version: u64,
+    group: &[u8],
+    name_li: &[Vec<u8>],
+  ) -> Result<Vec<Option<ConsumerMeta>>> {
+    if name_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let mut key_li = Vec::with_capacity(name_li.len());
+    for name in name_li {
+      key_li.push(consumer_key(
+        self.tenant_id(),
+        self.db_id(),
+        version,
+        group,
+        name,
+      )?);
+    }
+    let value_li = self.store.view_get_li(&ctx.view(), key_li).await?;
+    value_li
+      .into_iter()
+      .map(|raw| match raw {
+        Some(raw) => Ok(Some(ConsumerMeta::decode(&raw)?)),
+        None => Ok(None),
+      })
+      .collect()
+  }
+
   /// Writes one consumer metadata row.
   pub(crate) fn consumer_store(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     group: &[u8],
     consumer: &[u8],
     meta: &ConsumerMeta,
   ) -> Result<()> {
-    let key = consumer_key(self.tenant_id, self.db_id, version, group, consumer)?;
+    let key = consumer_key(self.tenant_id(), self.db_id(), version, group, consumer)?;
     ctx
       .mutation_li
       .push(MutationEntry::put(&key, &meta.encode()));
@@ -124,12 +169,12 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Deletes one consumer metadata row.
   pub(crate) fn consumer_delete(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     group: &[u8],
     consumer: &[u8],
   ) -> Result<()> {
-    let key = consumer_key(self.tenant_id, self.db_id, version, group, consumer)?;
+    let key = consumer_key(self.tenant_id(), self.db_id(), version, group, consumer)?;
     ctx.mutation_li.push(MutationEntry::delete(&key));
     Ok(())
   }
@@ -140,58 +185,72 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// keep the group consumer counter in sync.
   pub(crate) async fn consumer_touch(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
-    group_ref: GroupRef<'_>,
-    consumer: &[u8],
-    now_ms: u64,
-    delta: i64,
+    ctx: &mut TxnCtx<'_, B>,
+    touch: ConsumerTouch<'_>,
   ) -> Result<bool> {
+    let ConsumerTouch {
+      group: group_ref,
+      consumer,
+      now_ms,
+      delta,
+      active,
+    } = touch;
     let existing = self
       .consumer_get(ctx, group_ref.version, group_ref.group, consumer)
       .await?;
     let created = existing.is_none();
     let mut meta = existing.unwrap_or(ConsumerMeta {
       seen_ms: now_ms,
-      active_ms: now_ms,
+      active_ms: 0,
       pel_cnt: 0,
     });
     meta.seen_ms = now_ms;
-    meta.active_ms = now_ms;
+    if active {
+      meta.active_ms = now_ms;
+    }
     meta.pel_cnt = shift_count(meta.pel_cnt, delta);
     self.consumer_store(ctx, group_ref.version, group_ref.group, consumer, &meta)?;
     Ok(created)
   }
 
-  /// Adjusts the pending count of one consumer without touching its times.
-  pub(crate) async fn consumer_adjust(
+  /// Adjusts pending counts of several consumers in one `BatchGet`.
+  pub(crate) async fn consumer_adjust_li(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     group: &[u8],
-    consumer: &[u8],
-    delta: i64,
+    delta_li: &[(Vec<u8>, i64)],
   ) -> Result<()> {
-    let Some(mut meta) = self.consumer_get(ctx, version, group, consumer).await? else {
+    if delta_li.is_empty() {
       return Ok(());
-    };
-    meta.pel_cnt = shift_count(meta.pel_cnt, delta);
-    self.consumer_store(ctx, version, group, consumer, &meta)
+    }
+    let name_li: Vec<Vec<u8>> = delta_li.iter().map(|(name, _)| name.clone()).collect();
+    let meta_li = self.consumer_li(ctx, version, group, &name_li).await?;
+    for ((name, delta), existing) in delta_li.iter().zip(meta_li) {
+      let Some(mut meta) = existing else {
+        continue;
+      };
+      meta.pel_cnt = shift_count(meta.pel_cnt, *delta);
+      self.consumer_store(ctx, version, group, name, &meta)?;
+    }
+    Ok(())
   }
 
   /// Reads every consumer metadata row of one group.
   pub(crate) async fn consumer_scan(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     group: &[u8],
   ) -> Result<Vec<(Vec<u8>, ConsumerMeta)>> {
-    let (begin, end) = consumer_range(self.tenant_id, self.db_id, version, group)?;
+    let (begin, end) = consumer_range(self.tenant_id(), self.db_id(), version, group)?;
     let prefix_len = begin.len();
     let mut cursor = begin;
     let mut out = Vec::new();
     loop {
       let pair_li = self
-        .view_scan(ctx.view, &cursor, &end, STREAM_SWEEP_PAGE)
+        .store
+        .view_scan(&ctx.view(), &cursor, &end, STREAM_SWEEP_PAGE)
         .await?;
       if pair_li.is_empty() {
         break;
@@ -212,34 +271,49 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     Ok(out)
   }
 
-  /// Reads one pending row.
-  pub(crate) async fn pel_get(
+  /// Reads a batch of pending rows in one `BatchGet`.
+  pub(crate) async fn pel_li(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     group: &[u8],
-    id: StreamId,
-  ) -> Result<Option<PendingMeta>> {
-    let key = pel_key(self.tenant_id, self.db_id, version, group, id)?;
-    let mut value_li = self.view_get_li(ctx.view, vec![key]).await?;
-    match value_li.pop().flatten() {
-      Some(raw) => Ok(Some(PendingMeta::decode(&raw)?)),
-      None => Ok(None),
+    id_li: &[StreamId],
+  ) -> Result<Vec<Option<PendingMeta>>> {
+    if id_li.is_empty() {
+      return Ok(Vec::new());
     }
+    let mut key_li = Vec::with_capacity(id_li.len());
+    for id in id_li {
+      key_li.push(pel_key(
+        self.tenant_id(),
+        self.db_id(),
+        version,
+        group,
+        *id,
+      )?);
+    }
+    let value_li = self.store.view_get_li(&ctx.view(), key_li).await?;
+    value_li
+      .into_iter()
+      .map(|raw| match raw {
+        Some(raw) => Ok(Some(PendingMeta::decode(&raw)?)),
+        None => Ok(None),
+      })
+      .collect()
   }
 
   /// Writes one group-wide pending row together with its consumer index.
   pub(crate) fn pel_store(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     group_ref: GroupRef<'_>,
     consumer: &[u8],
     id: StreamId,
     meta: &PendingMeta,
   ) -> Result<()> {
     let key = pel_key(
-      self.tenant_id,
-      self.db_id,
+      self.tenant_id(),
+      self.db_id(),
       group_ref.version,
       group_ref.group,
       id,
@@ -248,8 +322,8 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       .mutation_li
       .push(MutationEntry::put(&key, &meta.encode()?));
     let index = consumer_pel_key(
-      self.tenant_id,
-      self.db_id,
+      self.tenant_id(),
+      self.db_id(),
       group_ref.version,
       group_ref.group,
       consumer,
@@ -262,15 +336,15 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Deletes one group-wide pending row and its consumer index.
   pub(crate) fn pel_delete(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     group: &[u8],
     consumer: &[u8],
     id: StreamId,
   ) -> Result<()> {
-    let key = pel_key(self.tenant_id, self.db_id, version, group, id)?;
+    let key = pel_key(self.tenant_id(), self.db_id(), version, group, id)?;
     ctx.mutation_li.push(MutationEntry::delete(&key));
-    let index = consumer_pel_key(self.tenant_id, self.db_id, version, group, consumer, id)?;
+    let index = consumer_pel_key(self.tenant_id(), self.db_id(), version, group, consumer, id)?;
     ctx.mutation_li.push(MutationEntry::delete(&index));
     Ok(())
   }
@@ -278,15 +352,15 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads one page of one consumer pending index after `after`.
   pub(crate) async fn consumer_pel_page(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     group_ref: GroupRef<'_>,
     consumer: &[u8],
     after: StreamId,
     limit: u32,
   ) -> Result<Vec<StreamId>> {
     let (begin, end) = consumer_pel_range_for(
-      self.tenant_id,
-      self.db_id,
+      self.tenant_id(),
+      self.db_id(),
       group_ref.version,
       group_ref.group,
       Some((consumer, after)),
@@ -294,60 +368,15 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if begin >= end {
       return Ok(Vec::new());
     }
-    let pair_li = self.view_scan(ctx.view, &begin, &end, limit).await?;
+    let pair_li = self
+      .store
+      .view_scan(&ctx.view(), &begin, &end, limit)
+      .await?;
     let mut out = Vec::with_capacity(pair_li.len());
     for (key, _) in pair_li {
       out.push(id_of_pending_key(&key)?);
     }
     Ok(out)
-  }
-
-  /// Deletes every row owned by one group.
-  pub(crate) async fn group_purge(
-    &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
-    version: u64,
-    group: &[u8],
-  ) -> Result<()> {
-    let (begin, end) = consumer_pel_range(self.tenant_id, self.db_id, version, group)?;
-    self.delete_page_li(ctx, begin, end).await?;
-    let (begin, end) = pel_range(self.tenant_id, self.db_id, version, group)?;
-    self.delete_page_li(ctx, begin, end).await?;
-    let begin = consumer_prefix(self.tenant_id, self.db_id, version, group)?;
-    let end = prefix_end(&begin);
-    self.delete_page_li(ctx, begin, end).await?;
-    self.group_delete(ctx, version, group)
-  }
-
-  /// Deletes every key of one half-open range page by page.
-  async fn delete_page_li(
-    &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
-    begin: Vec<u8>,
-    end: Vec<u8>,
-  ) -> Result<()> {
-    let mut cursor = begin;
-    loop {
-      if cursor >= end {
-        break;
-      }
-      let pair_li = self
-        .view_scan(ctx.view, &cursor, &end, STREAM_SWEEP_PAGE)
-        .await?;
-      if pair_li.is_empty() {
-        break;
-      }
-      let last = pair_li.last().map(|(key, _)| key.clone());
-      for (key, _) in pair_li {
-        ctx.mutation_li.push(MutationEntry::delete(&key));
-      }
-      let Some(last) = last else {
-        break;
-      };
-      cursor = last;
-      cursor.push(0);
-    }
-    Ok(())
   }
 }
 

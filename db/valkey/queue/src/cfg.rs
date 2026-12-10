@@ -1,9 +1,7 @@
 //! Per-core queue configuration and physical key projection.
 
 use anydb_autoid::{AutoIdCfg, AutoIdKey};
-use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
-use anydb_cdc::{PipelineCfg, WatchKind};
-use anydb_net::CoreCfg;
+use anydb_base::{DatabaseId, TenantId};
 pub(crate) use anydb_valkey_store::{
   LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE, LIST_LEN_MODE_SHARDED,
 };
@@ -25,8 +23,6 @@ pub const DEFAULT_AUTOID_PROMOTE_APPEND_CNT: u64 = 1_024;
 pub struct QueueCfg {
   /// Auto-increment windows used by the lock-free concurrent enqueue path.
   pub autoid: AutoIdCfg,
-  /// Listener tunables shared with the protocol server.
-  pub net: CoreCfg,
   /// Rows packed into one frame chunk.
   pub chunk_item_max: usize,
   /// Largest inline list payload kept in the metadata row.
@@ -41,7 +37,6 @@ impl Default for QueueCfg {
   fn default() -> Self {
     Self {
       autoid: AutoIdCfg::default(),
-      net: CoreCfg::default(),
       chunk_item_max: DEFAULT_CHUNK_ITEM_MAX,
       inline_max_bytes: STRING_CHUNK_BYTES,
       max_item_cnt: DEFAULT_MAX_ITEM_CNT,
@@ -84,27 +79,6 @@ pub fn queue_head_seq_key(tenant_id: TenantId, db_id: DatabaseId, queue_seq: u64
   AutoIdKey::from_raw(tenant_id.get(), db_id.get(), queue_seq ^ (1_u64 << 63))
 }
 
-/// CDC watch configuration for one Valkey queue keyspace.
-#[inline]
-#[must_use]
-pub const fn watch_cfg(start_ts: Tso) -> PipelineCfg {
-  PipelineCfg::new(EngineKind::Valkey, start_ts)
-}
-
-/// CDC consumer kind of a blocked list or sorted-set waiter.
-#[inline]
-#[must_use]
-pub const fn blocking_watch_kind() -> WatchKind {
-  WatchKind::BlockingList
-}
-
-/// CDC consumer kind of a blocked stream reader.
-#[inline]
-#[must_use]
-pub const fn stream_watch_kind() -> WatchKind {
-  WatchKind::StreamRead
-}
-
 /// Physical chunk key `v{tid}{did}V{ver}D{encode_i64(chunk_seq)}`.
 #[must_use]
 pub fn chunk_key(
@@ -135,23 +109,24 @@ pub(crate) fn list_chunk_key(
   )
 }
 
-/// Order-preserving big-endian encoding of a signed chunk sequence.
+/// Order-preserving big-endian encoding of a signed 64-bit value.
 ///
-/// Flipping the sign bit maps `i64::MIN..=i64::MAX` onto the unsigned byte
-/// order, so a plain range scan visits chunk sequences in numeric order.
+/// Delegates to the shared TiKV comparable codec so the queue, SQL keys and
+/// the storage plane cannot drift apart.
 #[inline]
 #[must_use]
 pub fn encode_i64(value: i64) -> [u8; 8] {
-  (u64::from_ne_bytes(value.to_ne_bytes()) ^ (1_u64 << 63)).to_be_bytes()
+  anydb_tuple::encode_i64(value)
 }
 
 /// Decodes a sequence produced by [`encode_i64`].
+///
+/// Returns `None` for a short payload instead of surfacing a codec error to
+/// callers that only need to reject a corrupt chunk key.
 #[inline]
 #[must_use]
 pub fn decode_i64(raw: &[u8]) -> Option<i64> {
-  let arr: [u8; 8] = raw.try_into().ok()?;
-  let ordered = u64::from_be_bytes(arr) ^ (1_u64 << 63);
-  Some(i64::from_ne_bytes(ordered.to_ne_bytes()))
+  anydb_tuple::decode_i64(raw).ok()
 }
 
 /// Chunk sequence containing `pos` for a fixed chunk width.

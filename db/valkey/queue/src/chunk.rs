@@ -6,6 +6,8 @@
 //! the offset of its first element inside the fixed-width chunk window, so a
 //! head or tail chunk may stay partially filled without losing its position.
 
+use core::mem::size_of;
+
 use anydb_frame::{Frame, FrameBody};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U32,
@@ -14,7 +16,13 @@ use zerocopy::{
 use crate::error::{Error, Result};
 
 const LEN_BYTE_CNT: usize = 4;
-const OFF_BYTE_CNT: usize = 1;
+
+/// Fixed head byte of one list chunk carrying its in-window start offset.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct ListChunkHead {
+  start_off: u8,
+}
 
 /// Fixed big-endian element count that opens one item body.
 #[repr(C)]
@@ -32,7 +40,7 @@ struct ItemLen {
 
 /// One decoded list chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ListChunk {
+pub struct ListChunk {
   /// Offset of the first element inside the chunk window.
   pub start_off: u8,
   /// Elements in logical order.
@@ -41,22 +49,24 @@ pub(crate) struct ListChunk {
 
 /// Encodes a list chunk into an adaptive frame.
 pub(crate) fn encode_list_chunk(chunk: &ListChunk) -> Result<Vec<u8>> {
-  let mut body = Vec::with_capacity(1 + LEN_BYTE_CNT + chunk.item_li.len() * LEN_BYTE_CNT);
-  body.push(chunk.start_off);
+  let head = ListChunkHead {
+    start_off: chunk.start_off,
+  };
+  let mut body = Vec::with_capacity(
+    size_of::<ListChunkHead>() + LEN_BYTE_CNT + chunk.item_li.len() * LEN_BYTE_CNT,
+  );
+  body.extend_from_slice(head.as_bytes());
   encode_item_body(&chunk.item_li, &mut body)?;
   Ok(Frame::pack_adaptive(&body)?)
 }
 
 /// Decodes a list chunk produced by [`encode_list_chunk`].
-pub(crate) fn decode_list_chunk(raw: &[u8]) -> Result<ListChunk> {
+pub fn decode_list_chunk(raw: &[u8]) -> Result<ListChunk> {
   let body = Frame::unpack(raw)?;
   let raw = FrameBody::as_ref(&body);
-  let (off_raw, items_raw) = raw
-    .split_at_checked(OFF_BYTE_CNT)
-    .ok_or(Error::CorruptChunk)?;
-  let start_off = *off_raw.first().ok_or(Error::CorruptChunk)?;
+  let (head, items_raw) = ListChunkHead::ref_from_prefix(raw).map_err(|_| Error::CorruptChunk)?;
   Ok(ListChunk {
-    start_off,
+    start_off: head.start_off,
     item_li: decode_item_body(items_raw)?,
   })
 }

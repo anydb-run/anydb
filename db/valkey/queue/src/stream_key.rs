@@ -191,16 +191,6 @@ pub(crate) fn consumer_pel_key(
   Ok(sub_key(tenant_id, db_id, version, SubTag::Group, &payload))
 }
 
-/// Inclusive and exclusive bounds of every consumer pending row of one group.
-pub(crate) fn consumer_pel_range(
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  version: u64,
-  group: &[u8],
-) -> Result<ByteRange> {
-  consumer_pel_range_for(tenant_id, db_id, version, group, None)
-}
-
 /// Inclusive and exclusive bounds of one consumer pending index, optionally
 /// starting after one identifier.
 pub(crate) fn consumer_pel_range_for(
