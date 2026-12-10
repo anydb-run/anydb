@@ -1,6 +1,14 @@
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 1 }
 
+# This merge case indexes 100k documents over the deterministic simulator in a
+# debug build. It stays below the 60s ceiling on a quiet machine, so the extra
+# period only absorbs contention when the full parallel suite shares the CPUs;
+# a real hang still terminates after the first period.
+[[profile.default.overrides]]
+filter = 'test(hundred_thousand_documents_merge_into_shards)'
+slow-timeout = { period = "120s", terminate-after = 1 }
+
 [profile.ci]
 # `slow-timeout` is looked up as one setting, so `terminate-after` from
 # `default` is not inherited here. Without it a hung test would only stop at

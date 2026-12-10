@@ -10,7 +10,7 @@ use anydb_net::{
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt, page_byte},
-  net::current_net_core,
+  net::{AsyncReadable, current_net_core},
   sync::AbortSource,
   tcp::TcpStream,
   time::{sleep, timeout},
@@ -697,6 +697,57 @@ async fn reclaim_tick_fires_and_is_consumed() -> io::Result<()> {
   let client = async move {
     let stream = TcpStream::connect(current_net_core(), addr).await?;
     sleep(Duration::from_millis(1_300)).await;
+    drop(stream);
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn park_settled_survives_a_cancelled_readiness_wait() -> io::Result<()> {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    // The session grace period arms a readiness wait and drops it when no
+    // request arrives. The cancelled driver request still references the
+    // descriptor for a moment, which the settled park must tolerate.
+    let _ = timeout(Duration::from_millis(1), conn.io.readable()).await;
+    let transport = conn.into_idle_transport().map_err(io::Error::other)?;
+    let mut idle_pool =
+      IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+    let abort = AbortSource::new();
+    idle_pool
+      .park_settled(
+        404,
+        IdleParkReq {
+          io: transport.io,
+          tls: transport.tls,
+          abort: abort.token(),
+          session: MockSession::with_overlay(0, 9, b"settled".to_vec()),
+          deep_delay_ms: 0,
+        },
+      )
+      .await
+      .map_err(io::Error::other)?;
+    assert_eq!(idle_pool.len(), 1);
+    Ok(())
+  };
+  let client = async move {
+    let stream = TcpStream::connect(current_net_core(), addr).await?;
+    sleep(Duration::from_millis(20)).await;
     drop(stream);
     Ok(())
   };

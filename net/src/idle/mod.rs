@@ -23,7 +23,7 @@ use hio::{
   ReclaimHook, ReclaimId,
   idle::{IdleEvent, IdleKey, IdleTcpSet, idle_set_with},
   sync::{AbortToken, mpsc},
-  time::timeout_at,
+  time::{sleep, timeout_at},
   try_register_reclaim, unregister_reclaim,
 };
 pub use outcome::{IdleResume, IdleSweep, IdleTake};
@@ -36,6 +36,10 @@ use crate::{
 
 /// Parked connections one coarse sweep inspects before yielding the core.
 const SWEEP_BUDGET: usize = 4096;
+/// Detach probes a park attempt makes while a cancelled request is retiring.
+const PARK_PROBE_CNT: usize = 8;
+/// Pause between detach probes, long enough for one reactor turn.
+const PARK_PROBE_PAUSE: Duration = Duration::from_millis(1);
 
 /// Shared flag set by the 1 Hz executor reclaim tick.
 ///
@@ -210,6 +214,13 @@ impl<S: IdleSessionSpi> Drop for IdleConnPool<S> {
 pub struct IdleConnPool<S: IdleSessionSpi> {
   /// Parked sockets with inline [`IdleSlot<S>`] metadata.
   set: IdleTcpSet<IdleSlot<S>>,
+  /// Throwaway watch set used to prove a socket is detachable before it parks.
+  ///
+  /// A cancelled readiness request keeps a driver reference on its descriptor
+  /// until the reactor retires it. Parking reports that transient state as
+  /// `WouldBlock`, and the real set destroys the session metadata on failure,
+  /// so the probe parks and unparks the transport in this side set first.
+  probe: IdleTcpSet,
   /// Live keys in `set`, enabling linear coarse sweeps and O(1) swap-remove.
   key_li: Vec<IdleKey>,
   /// Reusable scratch event buffer for [`IdleTcpSet::wait_ready`].
@@ -257,10 +268,12 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     stat: CoreStat,
   ) -> Result<Self> {
     let set = idle_set_with()?;
+    let probe = idle_set_with()?;
     let reclaim = Rc::new(ReclaimTick::new(wake, stat));
     let start = Instant::now();
     Ok(Self {
       set,
+      probe,
       key_li: Vec::new(),
       event_li: vec![
         IdleEvent {
@@ -295,6 +308,37 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// driver error when the socket cannot join the idle set.
   pub fn park(&mut self, id: u64, req: IdleParkReq<S>) -> Result<()> {
     self.park_keyed(id, req).map(|_key| ())
+  }
+
+  /// Parks one connection only after its transport is provably detachable.
+  ///
+  /// A session that just cancelled a readiness wait still holds a driver
+  /// reference on the descriptor until the reactor harvests the cancellation.
+  /// Parking in that window fails and discards the dehydrated session, so the
+  /// transport is first parked and unparked in a throwaway watch set; a failure
+  /// keeps the request intact for the next probe instead of losing it.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::IdleWouldBlock`] when the transport stays busy for every
+  /// probe, or a driver error from the real park.
+  pub async fn park_settled(&mut self, id: u64, mut req: IdleParkReq<S>) -> Result<()> {
+    for attempt in 0..PARK_PROBE_CNT {
+      match self.probe.park_with(req.io, ()) {
+        Ok(key) => {
+          req.io = self.probe.unpark(key).map_err(Error::from)?;
+          return self.park_keyed(id, req).map(|_key| ());
+        }
+        Err((io, _err)) => {
+          req.io = io;
+          if attempt + 1 == PARK_PROBE_CNT {
+            break;
+          }
+          sleep(PARK_PROBE_PAUSE).await;
+        }
+      }
+    }
+    Err(Error::IdleWouldBlock)
   }
 
   /// Dehydrates `req.session`, parks `req.io`, and returns the assigned key.

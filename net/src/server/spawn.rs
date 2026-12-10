@@ -132,7 +132,7 @@ where
       self.close_id(id).await;
       return;
     }
-    if let Err(err) = self.idle.park(id, park) {
+    if let Err(err) = self.idle.park_settled(id, park).await {
       log::debug!("anydb_net: idle park failed: {err:?}");
       self.close_id(id).await;
     }

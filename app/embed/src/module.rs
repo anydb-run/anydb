@@ -5,10 +5,13 @@
 //! port and the isolated keyspace suffix without any `dyn` dispatch, so the
 //! worker-core listener assembly stays fully monomorphized.
 
-use std::{net::SocketAddr, rc::Rc};
+use std::net::SocketAddr;
+#[cfg(feature = "mariadb")]
+use std::rc::Rc;
 
 use anydb_base::EngineKind;
 use anydb_engine_spi::EngineModuleSpi;
+#[cfg(feature = "mariadb")]
 use anydb_kv::KvClient;
 #[cfg(feature = "mariadb")]
 pub use anydb_mariadb_server::MariaDbModule;
