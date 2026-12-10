@@ -359,6 +359,36 @@ fn point_scan_and_dml_evaluate_calendar_predicates_in_the_session_zone() -> Test
 }
 
 #[test]
+fn point_lookup_uses_the_session_zone_for_a_timestamptz_primary_key() -> TestResult {
+  let rt = MockRuntime::new().map_err(|error| error.to_string())?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default())
+      .await
+      .map_err(|error| error.to_string())?;
+    let mut session = instance.session().map_err(|error| error.to_string())?;
+    run!(
+      &mut session,
+      "CREATE TABLE ts_key (ts timestamptz PRIMARY KEY, v int4)"
+    )?;
+    run!(
+      &mut session,
+      "INSERT INTO ts_key VALUES (timestamptz '2023-12-31 16:00:00+00', 10)",
+    )?;
+    run!(&mut session, "SET timezone = '+08:00'")?;
+    // `date '2024-01-01'` starts at `2023-12-31 16:00 UTC` in `+08:00`, so the
+    // point lookup must fold the cast with the session zone.
+    let point = "SELECT v FROM ts_key WHERE ts = date '2024-01-01'::timestamptz";
+    assert_eq!(first_text(&run!(&mut session, point)?), "10", "{point}");
+    let point = "UPDATE ts_key SET v = 20 WHERE ts = date '2024-01-01'::timestamptz";
+    run!(&mut session, point)?;
+    let query = "SELECT v FROM ts_key WHERE ts = timestamptz '2023-12-31 16:00:00+00'";
+    assert_eq!(first_text(&run!(&mut session, query)?), "20", "{query}");
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn duplicate_empty_grouping_sets_are_preserved() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {

@@ -28,7 +28,7 @@ fn array(dim_li: &[i32], micro_li: &[i64]) -> OwnedDatum {
 }
 
 #[test]
-fn copy_to_text_tz_renders_nested_timestamptz_arrays() {
+fn copy_to_text_tz_renders_nested_timestamptz_array() {
   let zone = TimeZone::fixed(Offset::from_seconds(19_800).expect("offset"));
   let start = Timestamp::from_microsecond(1_704_067_200_000_000)
     .expect("timestamp")
@@ -45,7 +45,7 @@ fn copy_to_text_tz_renders_nested_timestamptz_arrays() {
 }
 
 #[test]
-fn copy_to_text_keeps_utc_and_renders_null_elements() {
+fn copy_to_text_keeps_utc_and_renders_null_element() {
   let mut builder =
     SqlArrayBuilder::with_capacity(SqlType::TimestampTz, 2, true, 0).expect("array builder");
   builder.push_datum(ts(0)).expect("element");

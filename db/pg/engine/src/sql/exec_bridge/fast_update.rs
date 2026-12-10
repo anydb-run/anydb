@@ -215,8 +215,11 @@ pub(crate) async fn execute_point_update_fast(
     PRIV_UPDATE | PRIV_SELECT,
   )?;
   let plan_ref = PlanIr::as_ref(plan);
+  // The key predicate may cast a calendar value, so constant folding needs the
+  // session effect that carries the statement time zone.
   let slot = SlotValue {
     param_li: param_li.to_vec(),
+    effect: Some(Rc::clone(&ctx.effect)),
     ..SlotValue::default()
   };
   let Some(handle_li) = extract_pk_point_handle_li(
