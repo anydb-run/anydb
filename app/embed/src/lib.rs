@@ -22,7 +22,6 @@ pub use anydb_runtime::{
   CoreKeyspaceSet, Error, GrpcCompression, GrpcCompressionCfg, KeyspaceSetOf, Result,
   RuntimeCdcFeed, RuntimeMetric, SafePointRegistration, config, error, metric, runtime,
 };
-#[cfg(feature = "sql")]
 #[cfg(feature = "mariadb")]
 pub use module::MariaDbModule;
 #[cfg(feature = "oracle")]

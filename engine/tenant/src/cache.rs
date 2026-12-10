@@ -11,7 +11,7 @@
 //! unrelated tenant invalidation must never reject a login for another tenant,
 //! while a racing invalidation of the same tenant must always reject it.
 
-use core::fmt;
+use core::{array::from_fn, fmt};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_base::{BoundedLru, EngineKind, RoleId, TenantId, Tso};
@@ -108,24 +108,28 @@ pub struct CacheObserved {
 /// One resident snapshot and the O(1) indices every hot path probes.
 pub struct TenantEntry {
   snapshot: TenantSnapshot,
-  role_name_slot: HashMap<(EngineKind, LocalHipStr<'static>), usize>,
+  /// Role-name table per engine, materialized only for engines with roles.
+  role_name_slot: [Option<HashMap<LocalHipStr<'static>, usize>>; EngineKind::ALL.len()],
   role_id_slot: HashMap<(EngineKind, RoleId), usize>,
   binding_slot: HashMap<(EngineKind, RoleId), usize>,
   acl_slot: HashMap<(EngineKind, RoleId), Vec<usize>>,
-  allocation_slot: HashMap<EngineKind, usize>,
+  allocation_slot: [Option<usize>; EngineKind::ALL.len()],
 }
 
 impl TenantEntry {
   fn new(snapshot: TenantSnapshot) -> Self {
-    // One lazily grown table per index: a tenant with roles on a single engine
-    // never materializes the fifteen other engine maps.
-    let mut role_name_slot = HashMap::new();
+    // Four index families over four engines: a tenant with roles on a single
+    // engine never materializes the other three role-name tables.
+    let mut role_name_slot: [Option<HashMap<LocalHipStr<'static>, usize>>; EngineKind::ALL.len()] =
+      from_fn(|_| None);
     let mut role_id_slot = HashMap::new();
     let mut binding_slot = HashMap::new();
     let mut acl_slot: HashMap<(EngineKind, RoleId), Vec<usize>> = HashMap::new();
-    let mut allocation_slot = HashMap::new();
+    let mut allocation_slot = [None; EngineKind::ALL.len()];
     for (idx, role) in snapshot.role_li.iter().enumerate() {
-      role_name_slot.insert((role.engine, role.name.clone()), idx);
+      role_name_slot[role.engine as usize]
+        .get_or_insert_with(HashMap::new)
+        .insert(role.name.clone(), idx);
       role_id_slot.insert((role.engine, role.role_id), idx);
     }
     for (idx, record) in snapshot.acl_li.iter().enumerate() {
@@ -135,7 +139,7 @@ impl TenantEntry {
         .push(idx);
     }
     for (idx, allocation) in snapshot.allocation_li.iter().enumerate() {
-      allocation_slot.insert(allocation.engine, idx);
+      allocation_slot[allocation.engine as usize] = Some(idx);
     }
     for (idx, binding) in snapshot.binding_li.iter().enumerate() {
       if binding.enabled {
@@ -164,12 +168,10 @@ impl TenantEntry {
     self.snapshot.meta.name.as_str()
   }
 
-  /// Finds one role by engine and name in O(1).
+  /// Finds one role by engine and name in O(1) without allocating the key.
   #[inline]
   pub fn role(&self, engine: EngineKind, name: &str) -> Option<&TenantRole> {
-    let idx = *self
-      .role_name_slot
-      .get(&(engine, LocalHipStr::from(name)))?;
+    let idx = *self.role_name_slot[engine as usize].as_ref()?.get(name)?;
     self.snapshot.role_li.get(idx)
   }
 
@@ -190,7 +192,7 @@ impl TenantEntry {
   /// Finds one engine allocation in O(1) without cloning it.
   #[inline]
   pub fn allocation(&self, engine: EngineKind) -> Option<&EngineAllocation> {
-    let idx = *self.allocation_slot.get(&engine)?;
+    let idx = self.allocation_slot[engine as usize]?;
     self.snapshot.allocation_li.get(idx)
   }
 

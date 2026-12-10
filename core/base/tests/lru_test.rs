@@ -15,6 +15,25 @@ impl Borrow<u32> for OpaqueKey {
 }
 
 #[test]
+fn const_capacity_constructor_is_infallible() {
+  let lru = BoundedLru::<u32, u32>::with_const_cap::<3>();
+  assert_eq!(lru.capacity(), 3);
+  assert!(lru.is_empty());
+  for key in 0..3_u32 {
+    assert_eq!(lru.insert(key, key), None);
+  }
+  // The fourth insert evicts the least recently used entry instead of growing.
+  assert_eq!(
+    lru.insert(3, 3).map(|(key, _)| key),
+    Some(0),
+    "the oldest entry must be evicted"
+  );
+  assert_eq!(lru.len(), 3);
+  assert!(!lru.contains(&0));
+  assert!(lru.contains(&3));
+}
+
+#[test]
 fn recency_orders_eviction() {
   let lru = BoundedLru::new(2).unwrap();
   assert!(lru.is_empty());

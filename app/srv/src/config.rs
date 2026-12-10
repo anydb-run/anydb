@@ -359,13 +359,10 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     default_tenant_timeout.statement_ms = ms;
   }
 
-  // An explicitly selected mode is authoritative, including
-  // `--tls-mode disabled` next to a certificate pair.
-  let explicit_tls_mode = match text(matches, "tls-mode").or(file.tls_mode) {
-    Some(raw) => Some(parse_tls_mode(&raw)?),
-    None => None,
+  let tls_mode = match text(matches, "tls-mode").or(file.tls_mode) {
+    Some(raw) => parse_tls_mode(&raw)?,
+    None => TlsMode::Disabled,
   };
-  let tls_mode = explicit_tls_mode.unwrap_or(TlsMode::Disabled);
   let tls_cert = text(matches, "tls-cert")
     .or(file.tls_cert)
     .map(PathBuf::from);

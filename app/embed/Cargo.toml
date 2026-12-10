@@ -16,13 +16,11 @@ workspace = true
 [features]
 default = ["all"]
 all = ["pg", "mariadb", "oracle", "valkey", "builtin_all", "pg_abi"]
-# Protocol-neutral SQL base shared by the PostgreSQL, MariaDB and Oracle
-# executors. PostgreSQL-only crates stay behind `pg`, so the other engines never
-# link a ghost dependency.
-sql = ["anydb_runtime/sql"]
-pg = ["sql", "dep:anydb_pg_engine"]
-mariadb = ["sql", "dep:anydb_mariadb_server"]
-oracle = ["sql", "dep:anydb_oracle_server"]
+# Each protocol engine stays behind its own feature, so enabling one engine
+# never links another protocol stack.
+pg = ["dep:anydb_pg_engine"]
+mariadb = ["dep:anydb_mariadb_server"]
+oracle = ["dep:anydb_oracle_server"]
 valkey = ["dep:anydb_valkey_server"]
 builtin_all = [
   "pg_trgm",

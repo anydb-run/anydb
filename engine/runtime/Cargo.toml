@@ -15,24 +15,11 @@ workspace = true
 
 [features]
 default = []
-# Protocol-neutral SQL base shared by the PostgreSQL, MariaDB and Oracle
-# executors: the execution context, dialect policy, FTS, partitioning and tuple
-# keys. Wire protocols never enter this crate.
-sql = [
-  "dep:hipstr",
-  "dep:anydb_sql_dialect",
-  "dep:anydb_exec",
-  "dep:anydb_fts",
-  "dep:anydb_fts_core",
-  "dep:anydb_partition",
-  "dep:anydb_tuple"
-]
 
 [dependencies]
 hio = { workspace = true, features = ["chan", "sync", "mesh"] }
 hio_mesh.workspace = true
 hio_sync.workspace = true
-hipstr = { version = "0.8.2", optional = true }
 ihash = "0.2.5"
 log = "0.4.35"
 thiserror = "2.0.21"
@@ -41,16 +28,10 @@ anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_cdc.workspace = true
 anydb_ddl.workspace = true
-anydb_exec = { workspace = true, optional = true }
-anydb_fts = { workspace = true, optional = true }
-anydb_fts_core = { workspace = true, optional = true }
 anydb_grpc.workspace = true
 anydb_kv.workspace = true
 anydb_net.workspace = true
-anydb_partition = { workspace = true, optional = true }
-anydb_sql_dialect = { workspace = true, optional = true }
 anydb_store.workspace = true
 anydb_tenant.workspace = true
-anydb_tuple = { workspace = true, optional = true }
 anydb_usage.workspace = true
 

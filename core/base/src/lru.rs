@@ -387,19 +387,26 @@ where
     Self::build(cap, true)
   }
 
+  /// Creates a map whose capacity is validated at compile time.
+  ///
+  /// A zero or unaddressable capacity fails the build instead of returning an
+  /// error at run time, so a constant-capacity caller never branches.
+  #[must_use]
+  pub fn with_const_cap<const CAP: usize>() -> Self {
+    const {
+      assert!(CAP > 0 && CAP < NIL as usize);
+    }
+    Self {
+      state: Self::state(CAP),
+      reclaim: None,
+    }
+  }
+
   fn build(cap: usize, hook: bool) -> Result<Self> {
     if cap == 0 || cap >= NIL as usize {
       return Err(Error::LimitExceeded("lru capacity"));
     }
-    let initial = cap.min(INITIAL_CAP);
-    let state = Rc::new(RefCell::new(LruState {
-      cap,
-      slot_li: Vec::with_capacity(initial),
-      index: HashTable::with_capacity(initial),
-      head: NIL,
-      tail: NIL,
-      free: NIL,
-    }));
+    let state = Self::state(cap);
     let reclaim = hook
       .then(|| {
         try_register_reclaim(Rc::new(LruReclaim {
@@ -409,6 +416,19 @@ where
       })
       .flatten();
     Ok(Self { state, reclaim })
+  }
+
+  /// Allocates the shared state of one map holding at most `cap` entries.
+  fn state(cap: usize) -> Rc<RefCell<LruState<K, V>>> {
+    let initial = cap.min(INITIAL_CAP);
+    Rc::new(RefCell::new(LruState {
+      cap,
+      slot_li: Vec::with_capacity(initial),
+      index: HashTable::with_capacity(initial),
+      head: NIL,
+      tail: NIL,
+      free: NIL,
+    }))
   }
 
   /// Capacity in entries.

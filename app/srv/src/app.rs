@@ -168,11 +168,15 @@ impl ServerApp {
   ///
   /// Returns an error if no config was provided or on runtime/listener/topology boot failure.
   pub fn run(self) -> Result<()> {
-    let cfg = self.cfg.ok_or_else(|| {
+    let mut cfg = self.cfg.ok_or_else(|| {
       Error::Server(String::from(
         "ServerApp::run requires with_config(...); use run_cli() for CLI arguments",
       ))
     })?;
+    // A programmatic caller can bypass `build_cfg`, so the embedded engine
+    // configuration is validated here as well: an empty `pd_endpoint_li` must
+    // fail on every engine path, not only on the PostgreSQL one.
+    cfg.engine = cfg.engine.validate()?;
     #[cfg(feature = "pg")]
     {
       run_topology_with_plugin_set(cfg, &self.plugin_set)
