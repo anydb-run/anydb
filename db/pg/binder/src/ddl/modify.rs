@@ -9,7 +9,7 @@ impl Builder {
   pub(super) fn create_sequence(&mut self, parsed: &Parsed<'_>, def: &SequenceDef) -> Result<()> {
     let part_li = name_text(parsed, def.name);
     let (schema_id, sequence_name) = self.resolve_schema(&part_li)?;
-    let pg_oid = self.alloc_oid();
+    let pg_oid = self.alloc_oid()?;
     self.sequence_li.push(SequenceMeta {
       pg_oid,
       schema_id,

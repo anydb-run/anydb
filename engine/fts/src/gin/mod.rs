@@ -14,6 +14,7 @@ mod write;
 
 use anydb_base::KeyRange;
 use anydb_fts_core::TsConfig;
+pub use query::EvalOp;
 pub use write::CompactReport;
 
 use crate::error::Result;

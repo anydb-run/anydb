@@ -194,8 +194,26 @@ impl ShardedGin {
   ) -> Result<DocSet> {
     let mut op_li = Vec::new();
     compile_query(query, &mut op_li);
+    self.eval_program(store, &op_li, budget).await
+  }
+
+  /// Evaluates one postfix instruction program.
+  ///
+  /// `search` feeds this interpreter the compiler output. Keeping it public
+  /// lets the malformed-program guard be exercised without a hand-built tree.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::InvalidQuery`] when the program underflows the stack or
+  /// leaves more than one result behind.
+  pub async fn eval_program(
+    &self,
+    store: &mut impl GinStore,
+    op_li: &[EvalOp<'_>],
+    budget: TimeoutBudget,
+  ) -> Result<DocSet> {
     let mut stack: Vec<DocSet> = Vec::with_capacity(op_li.len());
-    for op in op_li {
+    for &op in op_li {
       match op {
         EvalOp::Lexeme(lexeme) => stack.push(self.lexeme_doc_set(store, lexeme, budget).await?),
         EvalOp::Prefix(prefix) => stack.push(self.prefix_doc_set(store, prefix, budget).await?),
@@ -233,6 +251,11 @@ impl ShardedGin {
           out.difference_assign(&excluded);
         }
       }
+    }
+    // A well-formed program leaves exactly one result; a leftover operand
+    // means the suffix was unbalanced and must not be silently dropped.
+    if stack.len() != 1 {
+      return Err(Error::InvalidQuery);
     }
     stack.pop().ok_or(Error::InvalidQuery)
   }
@@ -463,7 +486,8 @@ fn apply_delta(out: &mut DocSet, doc_id: u64, value: &[u8]) -> Result<()> {
 }
 
 /// One instruction of the postfix query program.
-enum EvalOp<'a> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalOp<'a> {
   /// Evaluate one lexeme posting set.
   Lexeme(&'a str),
   /// Evaluate one lexeme-prefix posting set.

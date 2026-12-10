@@ -1,7 +1,5 @@
 //! Free helpers shared by the MariaDB engine and its executors.
 
-use core::num::NonZeroU32;
-
 use super::*;
 
 pub(super) fn catalog_err(err: CatalogError) -> SqlErr {
@@ -64,23 +62,24 @@ pub(super) fn primary_key_col_li(
 }
 
 /// Builds the primary-key constraint row of one table definition.
-pub(super) fn primary_constraint(
+pub(super) fn primary_constraint<B: KvClient>(
   constraint_li: &[TableConstraint],
   by_name: &[(ColId, &str)],
-) -> Vec<ConstraintMeta> {
+  engine: &MariaDbEngine<B>,
+) -> SqlResult<Vec<ConstraintMeta>> {
   let col_li = primary_key_col_li(constraint_li, by_name);
   if col_li.is_empty() {
-    return Vec::new();
+    return Ok(Vec::new());
   }
-  vec![ConstraintMeta {
+  Ok(vec![ConstraintMeta {
     name: LocalHipStr::from("PRIMARY"),
-    pg_oid: NonZeroU32::MIN,
+    pg_oid: engine.alloc_constraint_oid()?,
     kind: ConstraintKind::PrimaryKey,
     conenforced: true,
     conperiod: false,
     col_li,
     expr_raw: None,
-  }]
+  }])
 }
 
 /// Builds one unique index per `UNIQUE` constraint.

@@ -610,8 +610,8 @@ pub(super) fn constraint_oid_state<S: MetaSource>(
   for scope in scope_li {
     let mut table_index = 0;
     while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
-      for slot in 0..table.meta.constraint_li.len() {
-        if oid_map.constraint(scope.tenant, scope.db, table.meta.pg_oid, slot as u32) == Some(oid)
+      for (slot, constraint) in table.meta.constraint_li.iter().enumerate() {
+        if constraint.pg_oid.get() == oid
           && let Some((row, _)) = constraint_row(source, *scope, &table, slot, &oid_map)
         {
           return State::Buffer {

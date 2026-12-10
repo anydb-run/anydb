@@ -37,6 +37,8 @@ use crate::{acl::AclStore, error::Error};
 
 /// First physical table identifier accepted by the storage layer.
 const FIRST_PHYS_TABLE_ID: i64 = 1024;
+/// First catalog constraint identifier handed out by one listener.
+const FIRST_CONSTRAINT_OID: NonZeroU32 = NonZeroU32::new(1).unwrap();
 /// Name of the implicit primary key of a table declared without one.
 pub(crate) const IMPLICIT_PK_NAME: &str = "_rowid";
 
@@ -245,6 +247,7 @@ pub struct MariaDbEngine<B: KvClient = TiKvClient> {
   next_db: Cell<u64>,
   next_table: Cell<u64>,
   next_index: Cell<u64>,
+  next_constraint: Cell<NonZeroU32>,
   next_phys: Cell<i64>,
 }
 
@@ -267,6 +270,7 @@ impl<B: KvClient> MariaDbEngine<B> {
       next_db: Cell::new(1),
       next_table: Cell::new(1),
       next_index: Cell::new(1),
+      next_constraint: Cell::new(FIRST_CONSTRAINT_OID),
       next_phys: Cell::new(FIRST_PHYS_TABLE_ID),
     })
   }
@@ -527,7 +531,7 @@ impl<B: KvClient> MariaDbEngine<B> {
     }
     let mut pk_col_li = primary_key_col_li(&def.constraint_li, &by_name);
     let index_li = unique_index_li(&def.constraint_li, &by_name, self);
-    let mut constraint_li = primary_constraint(&def.constraint_li, &by_name);
+    let mut constraint_li = primary_constraint(&def.constraint_li, &by_name, self)?;
     let mut auto_id_col = auto_col.and_then(|auto_name| {
       by_name
         .iter()
@@ -548,7 +552,7 @@ impl<B: KvClient> MariaDbEngine<B> {
       auto_id_col = Some(col_id);
       constraint_li.push(ConstraintMeta {
         name: LocalHipStr::from("PRIMARY"),
-        pg_oid: NonZeroU32::MIN,
+        pg_oid: self.alloc_constraint_oid()?,
         kind: ConstraintKind::PrimaryKey,
         conenforced: true,
         conperiod: false,
@@ -646,6 +650,16 @@ impl<B: KvClient> MariaDbEngine<B> {
     let id = self.next_index.get();
     self.next_index.set(id.saturating_add(1));
     IndexId::new(id)
+  }
+
+  /// Allocates one unique non-zero catalog constraint identifier.
+  fn alloc_constraint_oid(&self) -> SqlResult<NonZeroU32> {
+    let oid = self.next_constraint.get();
+    let next = oid
+      .checked_add(1)
+      .ok_or_else(|| SqlErr::internal("constraint identifier space exhausted"))?;
+    self.next_constraint.set(next);
+    Ok(oid)
   }
 }
 

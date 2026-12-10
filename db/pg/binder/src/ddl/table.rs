@@ -67,7 +67,7 @@ impl Builder {
               Constraint::Identity { .. } => identity = true,
               Constraint::Unique => constraint_li.push(ConstraintMeta {
                 name: hip(format!("{}_{}_key", table_name, column.name.as_str())),
-                pg_oid: self.alloc_oid(),
+                pg_oid: self.alloc_oid()?,
                 kind: ConstraintKind::Unique,
                 conenforced: true,
                 conperiod: false,
@@ -85,7 +85,7 @@ impl Builder {
                 let fk_name = hip(format!("{}_fkey", column.name.as_str()));
                 constraint_li.push(ConstraintMeta {
                   name: fk_name.clone(),
-                  pg_oid: self.alloc_oid(),
+                  pg_oid: self.alloc_oid()?,
                   kind: ConstraintKind::ForeignKey,
                   conenforced: true,
                   conperiod: false,
@@ -159,7 +159,7 @@ impl Builder {
     {
       constraint_li.push(ConstraintMeta {
         name: hip(format!("{table_name}_pkey")),
-        pg_oid: self.alloc_oid(),
+        pg_oid: self.alloc_oid()?,
         kind: ConstraintKind::PrimaryKey,
         conenforced: true,
         conperiod: false,
@@ -189,7 +189,7 @@ impl Builder {
       if !covered {
         constraint_li.push(ConstraintMeta::not_null(
           &format!("{}_{}_not_null", table_name, col.name.as_str()),
-          self.alloc_oid(),
+          self.alloc_oid()?,
           vec![col.col_id],
         ));
       }
@@ -264,7 +264,7 @@ impl Builder {
         }
         constraint_li.push(ConstraintMeta {
           name: hip(&name),
-          pg_oid: self.alloc_oid(),
+          pg_oid: self.alloc_oid()?,
           kind: ConstraintKind::PrimaryKey,
           conenforced: true,
           conperiod: false,
@@ -274,7 +274,7 @@ impl Builder {
       }
       Constraint::Unique => constraint_li.push(ConstraintMeta {
         name: hip(&name),
-        pg_oid: self.alloc_oid(),
+        pg_oid: self.alloc_oid()?,
         kind: ConstraintKind::Unique,
         conenforced: true,
         conperiod: false,
@@ -283,7 +283,7 @@ impl Builder {
       }),
       Constraint::Check(_) => constraint_li.push(ConstraintMeta {
         name: hip(&name),
-        pg_oid: self.alloc_oid(),
+        pg_oid: self.alloc_oid()?,
         kind: ConstraintKind::Check,
         conenforced: true,
         conperiod: false,
@@ -296,7 +296,7 @@ impl Builder {
       } => {
         constraint_li.push(ConstraintMeta {
           name: hip(&name),
-          pg_oid: self.alloc_oid(),
+          pg_oid: self.alloc_oid()?,
           kind: ConstraintKind::ForeignKey,
           conenforced: true,
           conperiod: false,

@@ -1,12 +1,10 @@
 //! Table creation and partition-scheme registration.
 
-use core::num::NonZeroU32;
-
 use anydb_kv::KvClient;
 
 use super::{
   context::{DdlCtx, enum_oid_of, node_list_part_li, resolve_create_schema},
-  parse_table::{like_source_name, parse_table_def, replace_ident},
+  parse_table::{ParsedConstraint, like_source_name, parse_table_def, replace_ident},
   partition_spec::{
     parse_part_bound_for, parse_partition_by, parse_partition_of, strip_partition_by,
   },
@@ -79,15 +77,15 @@ pub(super) async fn exec_create_table<B: KvClient>(
       .constraint_li
       .iter()
       .filter(|item| item.kind == ConstraintKind::NotNull)
-      .cloned()
-      .map(|mut item| {
-        if item.kind == ConstraintKind::Check
-          && let Some(raw) = item.expr_raw.as_deref()
+      .map(|item| {
+        let mut copy = ParsedConstraint::copy_of(item);
+        if copy.kind == ConstraintKind::Check
+          && let Some(raw) = copy.expr_raw.as_deref()
           && let Ok(expr) = from_utf8(raw)
         {
-          item.expr_raw = Some(replace_ident(expr, source.name.as_str(), &table_name).into_bytes());
+          copy.expr_raw = Some(replace_ident(expr, source.name.as_str(), &table_name).into_bytes());
         }
-        item
+        copy
       })
       .collect();
     parsed.index_li = Vec::new();
@@ -143,13 +141,13 @@ pub(super) async fn exec_create_table<B: KvClient>(
     idx.pg_oid = oid;
     idx.index_id = IndexId::new(u64::from(oid));
   }
-  for constraint in &mut parsed.constraint_li {
-    let oid = engine
-      .alloc_oid(auth.tenant_id, auth.db_id, budget)
+  let mut constraint_li = Vec::with_capacity(parsed.constraint_li.len());
+  for constraint in parsed.constraint_li {
+    let pg_oid = engine
+      .alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget)
       .await
       .map_err(store_diag)?;
-    constraint.pg_oid = NonZeroU32::new(oid)
-      .ok_or_else(|| pg_error("XX000", "allocated constraint OID must be non-zero"))?;
+    constraint_li.push(constraint.into_meta(pg_oid));
   }
   let meta = engine
     .create_table_with_ext(
@@ -159,7 +157,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
         schema_id,
         name: parsed.name.clone(),
         column_li: parsed.column_li,
-        constraint_li: parsed.constraint_li,
+        constraint_li,
         index_li: parsed.index_li,
         owner: auth.role_id,
         temporary: def.temporary,
@@ -378,6 +376,18 @@ pub(super) async fn create_table_from_parent<B: KvClient>(
   parent: &TableMeta,
   budget: TimeoutBudget,
 ) -> PgResult<TableMeta> {
+  // A partition child owns its own `pg_constraint` rows, so every inherited
+  // constraint needs a fresh OID instead of sharing the parent's.
+  let mut constraint_li = Vec::with_capacity(parent.constraint_li.len());
+  for constraint in &parent.constraint_li {
+    let pg_oid = engine
+      .alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget)
+      .await
+      .map_err(store_diag)?;
+    let mut copy = constraint.clone();
+    copy.pg_oid = pg_oid;
+    constraint_li.push(copy);
+  }
   let meta = engine
     .create_table_with_ext(
       auth.tenant_id,
@@ -386,7 +396,7 @@ pub(super) async fn create_table_from_parent<B: KvClient>(
         schema_id: parent.schema_id,
         name: name.to_owned(),
         column_li: parent.column_li.clone(),
-        constraint_li: parent.constraint_li.clone(),
+        constraint_li,
         index_li: parent.index_li.clone(),
         owner: auth.role_id,
         temporary: false,

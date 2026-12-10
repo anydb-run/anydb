@@ -258,9 +258,15 @@ fn decode_tier(r: &mut wire::Reader<'_>) -> Result<TierPolicy> {
 /// Decodes only the object header and returns the published table version.
 ///
 /// Reading a version never needs the column, constraint, index or extension
-/// payloads, so a fence check avoids materializing the whole descriptor.
+/// payloads, so a fence check avoids materializing the whole descriptor. The
+/// body format byte is still validated: a value written by a different format
+/// must fail here instead of reaching a full decode.
 pub(crate) fn decode_table_version(raw: &[u8]) -> Result<u64> {
-  Ok(ObjHeader::decode(raw)?.table_version)
+  let header = ObjHeader::decode(raw)?;
+  if raw.get(OBJ_HEADER_LEN).copied() != Some(FORMAT) {
+    return Err(Error::CorruptValue);
+  }
+  Ok(header.table_version)
 }
 
 /// Decodes one table descriptor, ignoring any optional dialect extension.

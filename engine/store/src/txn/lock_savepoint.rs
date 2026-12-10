@@ -259,10 +259,27 @@ impl<B: KvClient> SqlTxn<B> {
       self.state = TxnStateTag::Failed;
       return Err(Error::Unsupported("savepoint depth limit"));
     }
+    // Depth zero keeps no per-depth lock log. The first savepoint snapshots
+    // the modes already held so `ROLLBACK TO` can restore them.
+    if self.depth == 0 {
+      let Self {
+        write,
+        savepoint_log,
+        ..
+      } = self;
+      if let Some(write) = write.as_deref()
+        && !write.lock_mode.is_empty()
+      {
+        let log = savepoint_log.get_or_insert_with(|| Box::new(SavepointLog::new()));
+        if let Some(slot) = log.lock_mode_log.first_mut() {
+          slot.clone_from(&write.lock_mode);
+        }
+      }
+    }
     self.depth += 1;
     let depth = self.depth;
     self.ensure_depth_log(depth);
-    self.savepoints().savepoint_li.push(Savepoint {
+    self.savepoint_log().savepoint_li.push(Savepoint {
       name: LocalHipStr::from(name),
       depth,
     });
@@ -281,60 +298,58 @@ impl<B: KvClient> SqlTxn<B> {
     };
     let parent = depth.saturating_sub(1);
     let top = self.depth;
-    let (write, savepoints) = (
-      self
-        .write
-        .get_or_insert_with(|| Box::new(TxnWriteState::new())),
-      self
-        .savepoints
-        .get_or_insert_with(|| Box::new(SavepointLog::new())),
-    );
-    for current in depth..=top {
-      // Move the subtransaction's undo sets out of the stack instead of
-      // cloning every key, then merge them into the parent depth.
-      let overlay_key_li = savepoints
-        .overlay_log
-        .get_mut(current as usize)
-        .map(take)
-        .unwrap_or_default();
-      for key in overlay_key_li {
-        if let Some(stack) = write.overlay.get_mut(&key) {
-          for entry in stack.iter_mut() {
-            if entry.depth >= depth {
-              entry.depth = parent;
+    // A read-only subtransaction never allocated a write state, so there is
+    // nothing to merge and no empty overlay to create.
+    if let (Some(write), Some(savepoint_log)) =
+      (self.write.as_deref_mut(), self.savepoint_log.as_deref_mut())
+    {
+      for current in depth..=top {
+        // Move the subtransaction's undo sets out of the stack instead of
+        // cloning every key, then merge them into the parent depth.
+        let overlay_key_li = savepoint_log
+          .overlay_log
+          .get_mut(current as usize)
+          .map(take)
+          .unwrap_or_default();
+        for key in overlay_key_li {
+          if let Some(stack) = write.overlay.get_mut(&key) {
+            for entry in stack.iter_mut() {
+              if entry.depth >= depth {
+                entry.depth = parent;
+              }
             }
           }
+          if let Some(parent_log) = savepoint_log.overlay_log.get_mut(parent as usize) {
+            parent_log.insert(key);
+          }
         }
-        if let Some(parent_log) = savepoints.overlay_log.get_mut(parent as usize) {
-          parent_log.insert(key);
+        let mode_li = savepoint_log
+          .lock_mode_log
+          .get_mut(current as usize)
+          .map(take)
+          .unwrap_or_default();
+        for (key, mode) in mode_li {
+          if let Some(locked) = write.first_locked_depth.get_mut(&key)
+            && *locked >= depth
+          {
+            *locked = parent;
+          }
+          if let Some(parent_log) = savepoint_log.lock_mode_log.get_mut(parent as usize) {
+            // Merging an inner shared re-lock must never downgrade the parent
+            // depth's exclusive entry, or a later rollback would release the
+            // outer exclusive lock.
+            let merged = match parent_log.get(&key) {
+              Some(HeldLockMode::Exclusive) => HeldLockMode::Exclusive,
+              _ => mode,
+            };
+            parent_log.insert(key, merged);
+          }
         }
       }
-      let mode_li = savepoints
-        .lock_mode_log
-        .get_mut(current as usize)
-        .map(take)
-        .unwrap_or_default();
-      for (key, mode) in mode_li {
-        if let Some(locked) = write.first_locked_depth.get_mut(&key)
-          && *locked >= depth
-        {
-          *locked = parent;
+      for written_depth in write.epoch_write_li.values_mut() {
+        if *written_depth >= depth {
+          *written_depth = parent;
         }
-        if let Some(parent_log) = savepoints.lock_mode_log.get_mut(parent as usize) {
-          // Merging an inner shared re-lock must never downgrade the parent
-          // depth's exclusive entry, or a later rollback would release the
-          // outer exclusive lock.
-          let merged = match parent_log.get(&key) {
-            Some(HeldLockMode::Exclusive) => HeldLockMode::Exclusive,
-            _ => mode,
-          };
-          parent_log.insert(key, merged);
-        }
-      }
-    }
-    for written_depth in write.epoch_write_li.values_mut() {
-      if *written_depth >= depth {
-        *written_depth = parent;
       }
     }
     for notice in &mut self.notice_li {
@@ -343,9 +358,11 @@ impl<B: KvClient> SqlTxn<B> {
       }
     }
     self.usage.release_to(depth, parent);
-    savepoints
-      .savepoint_li
-      .retain(|savepoint| savepoint.depth < depth);
+    if let Some(savepoint_log) = self.savepoint_log.as_deref_mut() {
+      savepoint_log
+        .savepoint_li
+        .retain(|savepoint| savepoint.depth < depth);
+    }
     self.depth = parent;
     Ok(())
   }
@@ -395,7 +412,7 @@ impl<B: KvClient> SqlTxn<B> {
     let mut relock_shared_li: Vec<Vec<u8>> = Vec::new();
     for current in depth..=top {
       let Some(log) = self
-        .savepoints
+        .savepoint_log
         .as_deref()
         .and_then(|state| state.lock_mode_log.get(current as usize))
       else {
@@ -441,17 +458,13 @@ impl<B: KvClient> SqlTxn<B> {
       }
     }
     let mut removed_write_n = 0;
+    // A read-only subtransaction never allocated a write state, so there is
+    // nothing to trim and no empty overlay to create.
+    if let (Some(write), Some(savepoint_log)) =
+      (self.write.as_deref_mut(), self.savepoint_log.as_deref_mut())
     {
-      let (write, savepoints) = (
-        self
-          .write
-          .get_or_insert_with(|| Box::new(TxnWriteState::new())),
-        self
-          .savepoints
-          .get_or_insert_with(|| Box::new(SavepointLog::new())),
-      );
       for current in depth..=top {
-        let overlay_key_li = savepoints
+        let overlay_key_li = savepoint_log
           .overlay_log
           .get_mut(current as usize)
           .map(take)
@@ -466,14 +479,16 @@ impl<B: KvClient> SqlTxn<B> {
             }
           }
         }
-        if let Some(log) = savepoints.lock_mode_log.get_mut(current as usize) {
+        if let Some(log) = savepoint_log.lock_mode_log.get_mut(current as usize) {
           log.clear();
         }
       }
     }
     for key in affected_li {
       let mode = self.surviving_mode(key.as_slice(), depth);
-      let write = self.write();
+      let Some(write) = self.write.as_deref_mut() else {
+        continue;
+      };
       match mode {
         Some(mode) => {
           write.lock_mode.insert(key, mode);
@@ -493,8 +508,8 @@ impl<B: KvClient> SqlTxn<B> {
         .epoch_write_li
         .retain(|_, written_depth| *written_depth < depth);
     }
-    if let Some(savepoints) = self.savepoints.as_deref_mut() {
-      savepoints
+    if let Some(savepoint_log) = self.savepoint_log.as_deref_mut() {
+      savepoint_log
         .savepoint_li
         .retain(|savepoint| savepoint.depth <= depth);
     }
@@ -512,9 +527,9 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Lock mode the outer depths still hold on `key`.
   fn surviving_mode(&self, key: &[u8], depth: u16) -> Option<HeldLockMode> {
-    let savepoints = self.savepoints.as_deref()?;
+    let savepoint_log = self.savepoint_log.as_deref()?;
     for current in (0..depth).rev() {
-      if let Some(mode) = savepoints
+      if let Some(mode) = savepoint_log
         .lock_mode_log
         .get(current as usize)
         .and_then(|log| log.get(key))
@@ -545,15 +560,17 @@ impl<B: KvClient> SqlTxn<B> {
     } else {
       HeldLockMode::Exclusive
     };
-    self.ensure_depth_log(depth);
-    let (write, savepoints) = (
-      self
-        .write
-        .get_or_insert_with(|| Box::new(TxnWriteState::new())),
-      self
-        .savepoints
-        .get_or_insert_with(|| Box::new(SavepointLog::new())),
-    );
+    // Only an open savepoint stack keeps per-depth undo logs; a depth-zero
+    // lock acquired before any savepoint records just the effective state.
+    if depth > 0 || self.savepoint_log.is_some() {
+      self.ensure_depth_log(depth);
+    }
+    let Self {
+      write,
+      savepoint_log,
+      ..
+    } = self;
+    let write = write.get_or_insert_with(|| Box::new(TxnWriteState::new()));
     for key in key_li {
       let buf = KeyBuf::from_slice(key);
       write.first_locked_depth.entry(buf.clone()).or_insert(depth);
@@ -562,7 +579,10 @@ impl<B: KvClient> SqlTxn<B> {
         _ => mode,
       };
       write.lock_mode.insert(buf.clone(), effective);
-      if let Some(log) = savepoints.lock_mode_log.get_mut(depth as usize) {
+      if let Some(log) = savepoint_log
+        .as_deref_mut()
+        .and_then(|state| state.lock_mode_log.get_mut(depth as usize))
+      {
         let log_mode = match log.get(&buf) {
           Some(HeldLockMode::Exclusive) => HeldLockMode::Exclusive,
           _ => effective,
@@ -610,7 +630,7 @@ impl<B: KvClient> SqlTxn<B> {
   /// Finds a savepoint by name, preferring the most recent one.
   fn find_savepoint(&self, name: &str) -> Result<u16> {
     self
-      .savepoints
+      .savepoint_log
       .as_deref()
       .into_iter()
       .flat_map(|state| state.savepoint_li.iter().rev())

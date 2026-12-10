@@ -47,22 +47,25 @@ where
     let child = self.build(sequence.input)?;
     let out_ty = SequenceExec::<B>::output_ty(child.schema(), sequence.call_li.len());
     let mut exec = SequenceExec::new(Box::new(child), out_ty, sequence.call_li.clone())?;
-    // Every occurrence carries the catalog policy the binder resolved; a plan
-    // without metadata keeps the default sequence policy.
+    // Every occurrence carries the catalog policy the binder resolved; an
+    // occurrence the snapshot omitted keeps the runtime default policy.
     let meta_li = sequence
       .call_li
       .iter()
       .enumerate()
       .map(|(index, _)| {
-        sequence.meta_li.get(index).map_or_else(SequenceMeta::default, |meta| {
-          SequenceMeta {
+        sequence
+          .meta_li
+          .get(index)
+          .cloned()
+          .flatten()
+          .map_or_else(SequenceMeta::default, |meta| SequenceMeta {
             start: meta.start,
             increment: meta.increment,
             min_value: meta.min_value,
             max_value: meta.max_value,
             cycle: meta.cycle,
-          }
-        })
+          })
       })
       .collect();
     exec = exec.with_meta_li(meta_li);

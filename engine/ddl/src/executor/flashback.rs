@@ -450,7 +450,7 @@ impl<'a, B: KvClient> DiffWriter<'a, B> {
       .next()
       .flatten()
       .ok_or(Error::InvalidTable("flashback table disappeared"))?;
-    if TableMeta::decode(&raw)?.table_version != self.expected_version {
+    if TableMeta::decode_version(&raw)? != self.expected_version {
       return Err(Error::InvalidTable(
         "concurrent ddl changed the table descriptor during flashback",
       ));

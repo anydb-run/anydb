@@ -1,4 +1,4 @@
-//! Transaction-level store behaviour: savepoints, locking, SSI and pipelined
+//! Transaction-level store behaviour: savepoint, locking, SSI and pipelined
 //! DML.
 
 use std::{
