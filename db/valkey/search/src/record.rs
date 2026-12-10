@@ -2,19 +2,26 @@
 
 use std::collections::BTreeMap;
 
+use anydb_base::WireWriter;
 use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
 
 use crate::{
-  codec::{Reader, put_f32, put_raw, put_str, put_u32, put_u64, read_key, read_str},
+  codec::{Reader, read_key, read_str},
   document::FieldValue,
   error::{Error, Result},
-  schema::{FieldKind, FieldSource, FieldSpec, IndexSchema, JsonStep, OnKind},
+  schema::{
+    FieldKind, FieldSource, FieldSpec, IndexSchema, JsonStep, MAX_FIELD_CNT, MAX_JSON_STEP_CNT,
+    MAX_PREFIX_CNT, MAX_VECTOR_DIM, OnKind,
+  },
   vector::{VectorAlgo, decode_vector_raw, encode_vector},
 };
 
-const SCHEMA_VERSION: u8 = 3;
+const SCHEMA_VERSION: u8 = 4;
 const MAX_TS_CONFIG_CODE: u8 = 16;
+const MAX_ALIAS_CNT: usize = 1_024;
+/// Upper bound of the non-indexed fields kept on one stored document.
+const MAX_DOC_FIELD_CNT: usize = 65_536;
 
 /// One persisted index definition.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,17 +32,29 @@ pub struct IndexRecord {
   pub index_version: u64,
   /// Declared schema.
   pub schema: IndexSchema,
+  /// Aliases bound to this index, kept on the record so dropping the index
+  /// removes them without scanning the whole alias table.
+  pub alias_li: Vec<Box<str>>,
 }
 
 impl IndexRecord {
   /// Encodes the definition row.
-  #[must_use]
-  pub fn encode(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(72);
-    put_u64(&mut out, self.index_id);
-    put_u64(&mut out, self.index_version);
-    encode_schema(&self.schema, &mut out);
-    out
+  pub fn encode(&self) -> Result<Vec<u8>> {
+    if self.alias_li.len() > MAX_ALIAS_CNT {
+      return Err(Error::Schema(Box::from("too many index aliases")));
+    }
+    let mut out = WireWriter::with_capacity(96);
+    out.u64(self.index_id);
+    out.u64(self.index_version);
+    encode_schema(&self.schema, &mut out)?;
+    out.u32(
+      u32::try_from(self.alias_li.len())
+        .map_err(|_| Error::Corrupt(Box::from("alias count overflow")))?,
+    );
+    for alias in &self.alias_li {
+      out.text(alias)?;
+    }
+    Ok(out.buf)
   }
 
   /// Decodes the definition row.
@@ -44,6 +63,12 @@ impl IndexRecord {
     let index_id = reader.u64()?;
     let index_version = reader.u64()?;
     let schema = decode_schema(&mut reader)?;
+    let raw_cnt = reader.u32()?;
+    let alias_cnt = bounded_cnt(&reader, raw_cnt, MAX_ALIAS_CNT, "alias count")?;
+    let mut alias_li = Vec::with_capacity(alias_cnt);
+    for _ in 0..alias_cnt {
+      alias_li.push(read_str(&mut reader)?);
+    }
     if !reader.is_empty() {
       return Err(Error::Corrupt(Box::from("index record trailing bytes")));
     }
@@ -51,7 +76,29 @@ impl IndexRecord {
       index_id,
       index_version,
       schema,
+      alias_li,
     })
+  }
+
+  /// Adds one alias to the record, returning whether it was new.
+  pub fn add_alias(&mut self, alias: &str) -> Result<bool> {
+    if self.alias_li.iter().any(|item| item.as_ref() == alias) {
+      return Ok(false);
+    }
+    if self.alias_li.len() >= MAX_ALIAS_CNT {
+      return Err(Error::Schema(Box::from("too many index aliases")));
+    }
+    self.alias_li.push(Box::from(alias));
+    Ok(true)
+  }
+
+  /// Removes one alias from the record, returning whether it was present.
+  pub fn remove_alias(&mut self, alias: &str) -> bool {
+    let Some(pos) = self.alias_li.iter().position(|item| item.as_ref() == alias) else {
+      return false;
+    };
+    self.alias_li.remove(pos);
+    true
   }
 }
 
@@ -68,20 +115,24 @@ pub struct StoredDoc {
 
 impl StoredDoc {
   /// Encodes the document row.
-  #[must_use]
-  pub fn encode(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32);
-    put_u64(&mut out, self.doc_id);
-    put_raw(&mut out, &self.key);
-    put_u32(
-      &mut out,
-      u32::try_from(self.field_map.len()).unwrap_or(u32::MAX),
+  pub fn encode(&self) -> Result<Vec<u8>> {
+    if self.field_map.len() > MAX_DOC_FIELD_CNT {
+      return Err(Error::InvalidArg(Box::from(
+        "document field count exceeds limit",
+      )));
+    }
+    let mut out = WireWriter::with_capacity(32);
+    out.u64(self.doc_id);
+    out.raw(&self.key)?;
+    out.u32(
+      u32::try_from(self.field_map.len())
+        .map_err(|_| Error::Corrupt(Box::from("document field count overflow")))?,
     );
     for (name, value) in &self.field_map {
-      put_str(&mut out, name);
-      encode_field_value(value, &mut out);
+      out.text(name)?;
+      encode_field_value(value, &mut out)?;
     }
-    out
+    Ok(out.buf)
   }
 
   /// Decodes the document row.
@@ -89,7 +140,8 @@ impl StoredDoc {
     let mut reader = Reader::new(raw);
     let doc_id = reader.u64()?;
     let key = read_key(&mut reader)?;
-    let cnt = reader.u32()?;
+    let raw_cnt = reader.u32()?;
+    let cnt = bounded_cnt(&reader, raw_cnt, MAX_DOC_FIELD_CNT, "document field count")?;
     let mut field_map = BTreeMap::new();
     for _ in 0..cnt {
       let name = read_str(&mut reader)?;
@@ -108,26 +160,30 @@ impl StoredDoc {
 }
 
 /// Encodes one typed field value.
-pub(crate) fn encode_field_value(value: &FieldValue, out: &mut Vec<u8>) {
+pub(crate) fn encode_field_value(value: &FieldValue, out: &mut WireWriter) -> Result<()> {
   match value {
     FieldValue::Text(text) => {
-      out.push(b'T');
-      put_str(out, text);
+      out.u8(b'T');
+      out.text(text)?;
     }
     FieldValue::Tag(text) => {
-      out.push(b'G');
-      put_str(out, text);
+      out.u8(b'G');
+      out.text(text)?;
     }
     FieldValue::Number(number) => {
-      out.push(b'N');
-      out.extend_from_slice(&number.to_bits().to_be_bytes());
+      out.u8(b'N');
+      out.u64(number.to_bits());
     }
     FieldValue::Vector(value) => {
-      out.push(b'V');
-      put_u32(out, u32::try_from(value.len()).unwrap_or(u32::MAX));
-      out.extend_from_slice(&encode_vector(value));
+      out.u8(b'V');
+      out.u32(
+        u32::try_from(value.len())
+          .map_err(|_| Error::Corrupt(Box::from("vector length overflow")))?,
+      );
+      out.buf.extend_from_slice(&encode_vector(value));
     }
   }
+  Ok(())
 }
 
 /// Decodes one typed field value.
@@ -139,7 +195,13 @@ pub(crate) fn decode_field_value(reader: &mut Reader<'_>) -> Result<FieldValue> 
     b'V' => {
       let cnt = usize::try_from(reader.u32()?)
         .map_err(|_| Error::Corrupt(Box::from("vector length overflow")))?;
-      let raw = reader.take(cnt.saturating_mul(4))?;
+      if cnt == 0 || cnt > MAX_VECTOR_DIM {
+        return Err(Error::Corrupt(Box::from("vector dimension out of range")));
+      }
+      let width = cnt
+        .checked_mul(4)
+        .ok_or_else(|| Error::Corrupt(Box::from("vector width overflow")))?;
+      let raw = reader.take(width)?;
       let value_li = decode_vector_raw(raw)?;
       for (index, element) in value_li.iter().enumerate() {
         if !element.is_finite() {
@@ -176,10 +238,10 @@ impl FieldStat {
 /// Encodes one statistics pair.
 #[must_use]
 pub fn encode_stat(doc_cnt: u64, total_len: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(16);
-  put_u64(&mut out, doc_cnt);
-  put_u64(&mut out, total_len);
-  out
+  let mut out = WireWriter::with_capacity(16);
+  out.u64(doc_cnt);
+  out.u64(total_len);
+  out.buf
 }
 
 /// Decodes one statistics pair.
@@ -193,42 +255,58 @@ pub fn decode_stat(raw: &[u8]) -> Result<(u64, u64)> {
   Ok((doc_cnt, total_len))
 }
 
+/// Rejects a count that exceeds its business limit or the remaining payload.
+fn bounded_cnt(reader: &Reader<'_>, raw: u32, max: usize, what: &str) -> Result<usize> {
+  let cnt =
+    usize::try_from(raw).map_err(|_| Error::Corrupt(Box::from(format!("{what} overflow"))))?;
+  if cnt > max || cnt > reader.remaining() {
+    return Err(Error::Corrupt(Box::from(format!("{what} out of range"))));
+  }
+  Ok(cnt)
+}
+
 /// Encodes one schema.
-fn encode_schema(schema: &IndexSchema, out: &mut Vec<u8>) {
-  out.push(SCHEMA_VERSION);
-  put_str(out, &schema.name);
-  out.push(match schema.on {
+fn encode_schema(schema: &IndexSchema, out: &mut WireWriter) -> Result<()> {
+  if schema.prefix_li.len() > MAX_PREFIX_CNT {
+    return Err(Error::Schema(Box::from("too many index prefixes")));
+  }
+  if schema.field_li.len() > MAX_FIELD_CNT {
+    return Err(Error::Schema(Box::from("too many schema fields")));
+  }
+  out.u8(SCHEMA_VERSION);
+  out.text(&schema.name)?;
+  out.u8(match schema.on {
     OnKind::Hash => 0,
     OnKind::Json => 1,
   });
-  put_u32(
-    out,
-    u32::try_from(schema.prefix_li.len()).unwrap_or(u32::MAX),
+  out.u32(
+    u32::try_from(schema.prefix_li.len())
+      .map_err(|_| Error::Corrupt(Box::from("prefix count overflow")))?,
   );
   for prefix in &schema.prefix_li {
-    put_raw(out, prefix);
+    out.raw(prefix)?;
   }
-  out.push(config_code(schema.tokenizer));
-  put_u32(
-    out,
-    u32::try_from(schema.field_li.len()).unwrap_or(u32::MAX),
+  out.u8(config_code(schema.tokenizer));
+  out.u32(
+    u32::try_from(schema.field_li.len())
+      .map_err(|_| Error::Corrupt(Box::from("field count overflow")))?,
   );
   for spec in &schema.field_li {
-    put_str(out, &spec.name);
+    out.text(&spec.name)?;
     match &spec.kind {
       FieldKind::Text { weight } => {
-        out.push(0);
-        put_f32(out, *weight);
+        out.u8(0);
+        out.f32(*weight);
       }
       FieldKind::Tag {
         separator,
         case_sensitive,
       } => {
-        out.push(1);
-        put_str(out, separator);
-        out.push(u8::from(*case_sensitive));
+        out.u8(1);
+        out.text(separator)?;
+        out.u8(u8::from(*case_sensitive));
       }
-      FieldKind::Numeric => out.push(2),
+      FieldKind::Numeric => out.u8(2),
       FieldKind::Vector {
         algo,
         dim,
@@ -237,32 +315,47 @@ fn encode_schema(schema: &IndexSchema, out: &mut Vec<u8>) {
         ef_construction,
         ef_runtime,
       } => {
-        out.push(3);
-        out.push(match algo {
+        out.u8(3);
+        out.u8(match algo {
           VectorAlgo::Flat => 0,
           VectorAlgo::Hnsw => 1,
         });
-        put_u32(out, u32::try_from(*dim).unwrap_or(u32::MAX));
-        out.push(metric_code(*metric));
-        put_u32(out, u32::try_from(*m).unwrap_or(u32::MAX));
-        put_u32(out, u32::try_from(*ef_construction).unwrap_or(u32::MAX));
-        put_u32(out, u32::try_from(*ef_runtime).unwrap_or(u32::MAX));
+        out.u32(u32::try_from(*dim).map_err(|_| Error::Corrupt(Box::from("vector dim overflow")))?);
+        out.u8(metric_code(*metric));
+        out.u32(u32::try_from(*m).map_err(|_| Error::Corrupt(Box::from("vector m overflow")))?);
+        out.u32(
+          u32::try_from(*ef_construction)
+            .map_err(|_| Error::Corrupt(Box::from("vector ef overflow")))?,
+        );
+        out.u32(
+          u32::try_from(*ef_runtime)
+            .map_err(|_| Error::Corrupt(Box::from("vector ef overflow")))?,
+        );
       }
     }
     match &spec.source {
-      FieldSource::Whole => out.push(0),
+      FieldSource::Whole => out.u8(0),
       FieldSource::Json(step_li) => {
-        out.push(1);
-        put_u32(out, u32::try_from(step_li.len()).unwrap_or(u32::MAX));
+        if step_li.len() > MAX_JSON_STEP_CNT {
+          return Err(Error::Schema(Box::from("JSON path is too deep")));
+        }
+        out.u8(1);
+        out.u32(
+          u32::try_from(step_li.len())
+            .map_err(|_| Error::Corrupt(Box::from("json step count overflow")))?,
+        );
         for step in step_li {
           match step {
             JsonStep::Key(key) => {
-              out.push(0);
-              put_str(out, key);
+              out.u8(0);
+              out.text(key)?;
             }
             JsonStep::Index(index) => {
-              out.push(1);
-              put_u64(out, u64::try_from(*index).unwrap_or(u64::MAX));
+              out.u8(1);
+              out.u64(
+                u64::try_from(*index)
+                  .map_err(|_| Error::Corrupt(Box::from("json index overflow")))?,
+              );
             }
           }
         }
@@ -270,8 +363,9 @@ fn encode_schema(schema: &IndexSchema, out: &mut Vec<u8>) {
     }
     let flag =
       u8::from(spec.sortable) | (u8::from(spec.no_index) << 1) | (u8::from(spec.no_stem) << 2);
-    out.push(flag);
+    out.u8(flag);
   }
+  Ok(())
 }
 
 /// Decodes one schema.
@@ -285,14 +379,16 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<IndexSchema> {
     1 => OnKind::Json,
     _ => return Err(Error::Corrupt(Box::from("schema ON kind"))),
   };
-  let prefix_cnt = reader.u32()?;
-  let mut prefix_li = Vec::with_capacity(prefix_cnt as usize);
+  let raw_prefix_cnt = reader.u32()?;
+  let prefix_cnt = bounded_cnt(reader, raw_prefix_cnt, MAX_PREFIX_CNT, "prefix count")?;
+  let mut prefix_li = Vec::with_capacity(prefix_cnt);
   for _ in 0..prefix_cnt {
     prefix_li.push(read_key(&mut *reader)?);
   }
   let tokenizer = config_from_code(reader.u8()?)?;
-  let field_cnt = reader.u32()?;
-  let mut field_li = Vec::with_capacity(field_cnt as usize);
+  let raw_field_cnt = reader.u32()?;
+  let field_cnt = bounded_cnt(reader, raw_field_cnt, MAX_FIELD_CNT, "field count")?;
+  let mut field_li = Vec::with_capacity(field_cnt);
   for _ in 0..field_cnt {
     let name = read_str(&mut *reader)?;
     let kind = match reader.u8()? {
@@ -310,23 +406,24 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<IndexSchema> {
           1 => VectorAlgo::Hnsw,
           _ => return Err(Error::Corrupt(Box::from("vector algorithm"))),
         },
-        dim: reader.u32()? as usize,
+        dim: u32_as_usize(reader.u32()?, "vector dim")?,
         metric: metric_from_code(reader.u8()?)?,
-        m: reader.u32()? as usize,
-        ef_construction: reader.u32()? as usize,
-        ef_runtime: reader.u32()? as usize,
+        m: u32_as_usize(reader.u32()?, "vector m")?,
+        ef_construction: u32_as_usize(reader.u32()?, "vector ef")?,
+        ef_runtime: u32_as_usize(reader.u32()?, "vector ef")?,
       },
       _ => return Err(Error::Corrupt(Box::from("field kind"))),
     };
     let source = match reader.u8()? {
       0 => FieldSource::Whole,
       1 => {
-        let cnt = reader.u32()?;
-        let mut step_li = Vec::with_capacity(cnt as usize);
+        let raw_cnt = reader.u32()?;
+        let cnt = bounded_cnt(reader, raw_cnt, MAX_JSON_STEP_CNT, "json step count")?;
+        let mut step_li = Vec::with_capacity(cnt);
         for _ in 0..cnt {
           match reader.u8()? {
             0 => step_li.push(JsonStep::Key(read_str(&mut *reader)?)),
-            1 => step_li.push(JsonStep::Index(reader.u64()? as usize)),
+            1 => step_li.push(JsonStep::Index(u64_as_usize(reader.u64()?)?)),
             _ => return Err(Error::Corrupt(Box::from("json step"))),
           }
         }
@@ -349,6 +446,16 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<IndexSchema> {
   schema.prefix_li = prefix_li;
   schema.field_li = field_li;
   Ok(schema)
+}
+
+/// Converts one persisted `u32` to `usize`.
+fn u32_as_usize(raw: u32, what: &str) -> Result<usize> {
+  usize::try_from(raw).map_err(|_| Error::Corrupt(Box::from(format!("{what} overflow"))))
+}
+
+/// Converts one persisted `u64` to `usize`.
+fn u64_as_usize(raw: u64) -> Result<usize> {
+  usize::try_from(raw).map_err(|_| Error::Corrupt(Box::from("json index overflow")))
 }
 
 /// Maps one distance metric onto its stable code.

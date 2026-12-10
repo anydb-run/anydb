@@ -5,10 +5,13 @@
 //! without any resident registry. Logical keys stay relative to the API v2
 //! keyspace; the backend injects the physical `x{keyspace}` prefix.
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, TenantId, WireWriter};
 use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key, version_start};
 
-use crate::codec::put_raw;
+use crate::{
+  codec::Reader,
+  error::{Error, Result},
+};
 
 /// Root tag of the Valkey Search row family.
 const ROOT_TAG: u8 = b'S';
@@ -144,25 +147,17 @@ impl ValkeySearchKey {
   }
 
   /// Definition row of one index name.
-  #[must_use]
-  pub fn record_key(&self, name: &str) -> Vec<u8> {
-    let mut payload = vec![ROOT_TAG, RECORD_TAG];
-    put_raw(&mut payload, name.as_bytes());
-    self.logical(&payload)
-  }
-
-  /// Prefix of every alias row.
-  #[must_use]
-  pub fn alias_prefix(&self) -> Vec<u8> {
-    self.logical(&[ROOT_TAG, ALIAS_TAG])
+  pub fn record_key(&self, name: &str) -> Result<Vec<u8>> {
+    let mut payload = WireWriter::new(&[ROOT_TAG, RECORD_TAG]);
+    payload.text(name)?;
+    Ok(self.logical(&payload.buf))
   }
 
   /// Alias row binding `alias` to one index name.
-  #[must_use]
-  pub fn alias_key(&self, alias: &str) -> Vec<u8> {
-    let mut payload = vec![ROOT_TAG, ALIAS_TAG];
-    put_raw(&mut payload, alias.as_bytes());
-    self.logical(&payload)
+  pub fn alias_key(&self, alias: &str) -> Result<Vec<u8>> {
+    let mut payload = WireWriter::new(&[ROOT_TAG, ALIAS_TAG]);
+    payload.text(alias)?;
+    Ok(self.logical(&payload.buf))
   }
 
   /// Document payload row of one internal node.
@@ -185,13 +180,13 @@ impl ValkeySearchKey {
   }
 
   /// Mapping row from one binary-safe user key to its internal node.
-  #[must_use]
-  pub fn by_key_key(&self, index_id: u64, user_key: &[u8]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(11 + user_key.len());
-    payload.extend_from_slice(&[ROOT_TAG, KEY_TAG]);
-    payload.extend_from_slice(&index_id.to_be_bytes());
-    put_raw(&mut payload, user_key);
-    self.logical(&payload)
+  pub fn by_key_key(&self, index_id: u64, user_key: &[u8]) -> Result<Vec<u8>> {
+    let mut payload = WireWriter::with_capacity(11 + user_key.len());
+    payload.u8(ROOT_TAG);
+    payload.u8(KEY_TAG);
+    payload.u64(index_id);
+    payload.raw(user_key)?;
+    Ok(self.logical(&payload.buf))
   }
 
   /// Mapping row from one stable document number to its internal node.
@@ -246,15 +241,15 @@ impl ValkeySearchKey {
   }
 
   /// Tag posting row of `(field, tag, node)`.
-  #[must_use]
-  pub fn tag_key(&self, index_id: u64, field_id: u32, tag: &[u8], node_id: u64) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(23 + tag.len());
-    payload.extend_from_slice(&[ROOT_TAG, TAG_TAG]);
-    payload.extend_from_slice(&index_id.to_be_bytes());
-    payload.extend_from_slice(&field_id.to_be_bytes());
-    put_raw(&mut payload, tag);
-    payload.extend_from_slice(&node_id.to_be_bytes());
-    self.logical(&payload)
+  pub fn tag_key(&self, index_id: u64, field_id: u32, tag: &[u8], node_id: u64) -> Result<Vec<u8>> {
+    let mut payload = WireWriter::with_capacity(23 + tag.len());
+    payload.u8(ROOT_TAG);
+    payload.u8(TAG_TAG);
+    payload.u64(index_id);
+    payload.u32(field_id);
+    payload.raw(tag)?;
+    payload.u64(node_id);
+    Ok(self.logical(&payload.buf))
   }
 
   /// Prefix covering every tag posting row of one field.
@@ -268,14 +263,14 @@ impl ValkeySearchKey {
   }
 
   /// Prefix covering every posting row of one exact tag.
-  #[must_use]
-  pub fn tag_value_prefix(&self, index_id: u64, field_id: u32, tag: &[u8]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(15 + tag.len());
-    payload.extend_from_slice(&[ROOT_TAG, TAG_TAG]);
-    payload.extend_from_slice(&index_id.to_be_bytes());
-    payload.extend_from_slice(&field_id.to_be_bytes());
-    put_raw(&mut payload, tag);
-    self.logical(&payload)
+  pub fn tag_value_prefix(&self, index_id: u64, field_id: u32, tag: &[u8]) -> Result<Vec<u8>> {
+    let mut payload = WireWriter::with_capacity(15 + tag.len());
+    payload.u8(ROOT_TAG);
+    payload.u8(TAG_TAG);
+    payload.u64(index_id);
+    payload.u32(field_id);
+    payload.raw(tag)?;
+    Ok(self.logical(&payload.buf))
   }
 
   /// Prefix covering every cursor row of one index.
@@ -307,4 +302,17 @@ impl ValkeySearchKey {
       payload,
     )
   }
+}
+
+/// Extracts the tag bytes of one tag posting key below `base`.
+pub(crate) fn tag_of_posting_key<'a>(key: &'a [u8], base: &[u8]) -> Result<&'a [u8]> {
+  let raw = key
+    .strip_prefix(base)
+    .ok_or_else(|| Error::Corrupt(Box::from("tag posting key prefix")))?;
+  let mut reader = Reader::new(raw);
+  let tag = reader.raw()?;
+  if reader.remaining() != 8 {
+    return Err(Error::Corrupt(Box::from("tag posting key width")));
+  }
+  Ok(tag)
 }

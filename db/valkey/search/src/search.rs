@@ -1,11 +1,11 @@
 //! `FT.SEARCH` evaluation: filtering, KNN, ranking, sorting and projection.
 
 use core::{cmp::Ordering, str};
-use std::collections::BTreeMap;
 
 use anydb_base::TimeoutBudget;
 use anydb_fts::DocSet;
 use anydb_kv::{KvClient, TiKvTxn};
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
   document::FieldValue,
@@ -171,8 +171,26 @@ pub async fn search<B: KvClient + Clone + 'static>(
       .map(|node_id| (node_id, score_map.get(&node_id).copied().unwrap_or(0.0)))
       .collect::<Vec<_>>()
   };
+  // A query without a document post-filter, `INKEYS` restriction or stored
+  // field sort only needs the documents of the returned page. Loading them
+  // after the page boundary keeps the read amplification proportional to
+  // `LIMIT`, not to every match of the query.
+  let needs_full_doc = !opt.filter_li.is_empty()
+    || (!opt.inkey_li.is_empty() && parsed.knn.is_none())
+    || opt.sort_by.is_some();
+  if !needs_full_doc {
+    sort_score(&mut scored, parsed.knn.is_some());
+    let total = scored.len();
+    let page = page_of(scored, opt);
+    let hit_doc_map = load_hit_doc_map(index, txn, &page).await?;
+    let hit_li = build_page(page, &hit_doc_map, opt, parsed.knn.as_ref())?;
+    return Ok(SearchReply {
+      total,
+      hit_li,
+      cursor: None,
+    });
+  }
   let hit_doc_map = load_hit_doc_map(index, txn, &scored).await?;
-  scored.retain(|(node_id, _)| hit_doc_map.contains_key(node_id));
   apply_filter(&mut scored, &hit_doc_map, opt);
   if let Some(spec) = &opt.sort_by {
     let distance_sorted = parsed
@@ -180,7 +198,48 @@ pub async fn search<B: KvClient + Clone + 'static>(
       .as_ref()
       .is_some_and(|knn| spec.field.as_ref() == knn.distance_field.as_ref());
     sort_scored(&mut scored, &hit_doc_map, spec, distance_sorted);
-  } else if parsed.knn.is_some() {
+  } else {
+    sort_score(&mut scored, parsed.knn.is_some());
+  }
+  let total = scored.len();
+  let page = page_of(scored, opt);
+  let hit_li = build_page(page, &hit_doc_map, opt, parsed.knn.as_ref())?;
+  Ok(SearchReply {
+    total,
+    hit_li,
+    cursor: None,
+  })
+}
+
+/// Takes the bounded result window of one score list.
+fn page_of(scored: Vec<(u64, f64)>, opt: &SearchOption) -> Vec<(u64, f64)> {
+  scored
+    .into_iter()
+    .skip(opt.limit.offset)
+    .take(opt.limit.num)
+    .collect()
+}
+
+/// Builds the hits of one already bounded page.
+fn build_page(
+  page: Vec<(u64, f64)>,
+  hit_doc_map: &HashMap<u64, StoredDoc>,
+  opt: &SearchOption,
+  knn: Option<&KnnClause>,
+) -> Result<Vec<SearchHit>> {
+  let mut hit_li = Vec::with_capacity(page.len());
+  for (node_id, score) in page {
+    let doc = hit_doc_map
+      .get(&node_id)
+      .ok_or_else(|| Error::Corrupt(Box::from("document row is missing")))?;
+    hit_li.push(build_hit(doc, score, opt, knn));
+  }
+  Ok(hit_li)
+}
+
+/// Sorts a score list without loading document rows.
+fn sort_score(scored: &mut [(u64, f64)], knn: bool) {
+  if knn {
     scored.sort_by(|left, right| {
       left
         .1
@@ -195,20 +254,6 @@ pub async fn search<B: KvClient + Clone + 'static>(
         .then_with(|| left.0.cmp(&right.0))
     });
   }
-  let total = scored.len();
-  let hit_li = scored
-    .into_iter()
-    .skip(opt.limit.offset)
-    .take(opt.limit.num)
-    .filter_map(|(node_id, score)| {
-      build_hit(hit_doc_map.get(&node_id)?, score, opt, parsed.knn.as_ref())
-    })
-    .collect();
-  Ok(SearchReply {
-    total,
-    hit_li,
-    cursor: None,
-  })
 }
 
 /// Applies the boolean, `INKEYS` and numeric `FILTER` restrictions before KNN.
@@ -266,7 +311,7 @@ async fn knn_candidate_li<B: KvClient + Clone + 'static>(
   let value = resolve_param(bag, &knn.param, dim)?;
   let (doc_cnt, _) = index.index_stat(txn).await?;
   let cap = usize::try_from(doc_cnt)
-    .unwrap_or(usize::MAX)
+    .map_err(|_| Error::Corrupt(Box::from("document count overflow")))?
     .clamp(1, MAX_KNN_K);
   let filter_all = filter_set.len() == doc_cnt && doc_cnt > 0;
   let ef = knn
@@ -311,24 +356,23 @@ async fn load_hit_doc_map<B: KvClient + Clone + 'static>(
   index: &SearchIndex,
   txn: &mut TiKvTxn<B>,
   scored: &[(u64, f64)],
-) -> Result<BTreeMap<u64, StoredDoc>> {
+) -> Result<HashMap<u64, StoredDoc>> {
   let key_li: Vec<Vec<u8>> = scored
     .iter()
     .map(|(node_id, _)| index.key().doc_key(index.index_id(), *node_id))
     .collect();
   let raw_li = batch_get_chunk(txn, &key_li).await?;
-  let mut out = BTreeMap::new();
+  let mut out = HashMap::with_capacity(scored.len());
   for ((node_id, _), raw) in scored.iter().zip(raw_li) {
-    if let Some(raw) = raw {
-      out.insert(*node_id, StoredDoc::decode(&raw)?);
-    }
+    let raw = raw.ok_or_else(|| Error::Corrupt(Box::from("document row is missing")))?;
+    out.insert(*node_id, StoredDoc::decode(&raw)?);
   }
   Ok(out)
 }
 
 fn apply_filter(
   scored: &mut Vec<(u64, f64)>,
-  hit_doc_map: &BTreeMap<u64, StoredDoc>,
+  hit_doc_map: &HashMap<u64, StoredDoc>,
   opt: &SearchOption,
 ) {
   if opt.inkey_li.is_empty() && opt.filter_li.is_empty() {
@@ -377,7 +421,7 @@ fn bound_match(bound: Option<Bound>, value: f64, lower: bool) -> bool {
 
 fn sort_scored(
   scored: &mut [(u64, f64)],
-  hit_doc_map: &BTreeMap<u64, StoredDoc>,
+  hit_doc_map: &HashMap<u64, StoredDoc>,
   spec: &SortSpec,
   distance_sorted: bool,
 ) {
@@ -396,7 +440,7 @@ fn sort_scored(
 }
 
 fn compare_field(
-  hit_doc_map: &BTreeMap<u64, StoredDoc>,
+  hit_doc_map: &HashMap<u64, StoredDoc>,
   left_id: u64,
   right_id: u64,
   spec: &SortSpec,
@@ -444,7 +488,7 @@ fn build_hit(
   score: f64,
   opt: &SearchOption,
   knn: Option<&KnnClause>,
-) -> Option<SearchHit> {
+) -> SearchHit {
   let mut field_li = Vec::new();
   if !opt.no_content {
     match &opt.return_li {
@@ -488,10 +532,10 @@ fn build_hit(
   if opt.with_score {
     field_li.push((Box::from(SCORE_FIELD), FieldValue::Number(score)));
   }
-  Some(SearchHit {
+  SearchHit {
     doc_id: doc.doc_id,
     key: doc.key.clone(),
     score,
     field_li,
-  })
+  }
 }

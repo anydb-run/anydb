@@ -15,6 +15,10 @@ pub const MAX_VECTOR_DIM: usize = 65_536;
 pub const MAX_INDEX_NAME_LEN: usize = 128;
 /// Maximum accepted field count per index.
 pub const MAX_FIELD_CNT: usize = 128;
+/// Maximum accepted key prefix count per index.
+pub(crate) const MAX_PREFIX_CNT: usize = 128;
+/// Maximum accepted JSON path depth per field.
+pub(crate) const MAX_JSON_STEP_CNT: usize = 64;
 /// Default HNSW graph degree.
 pub const DEFAULT_HNSW_M: usize = 16;
 /// Default HNSW construction beam.
@@ -380,6 +384,9 @@ impl IndexSchema {
       } else if token.eq_ignore_ascii_case("PREFIX") {
         let cnt = reader.usize("PREFIX count")?;
         for _ in 0..cnt {
+          if schema.prefix_li.len() >= MAX_PREFIX_CNT {
+            return Err(Error::Schema(Box::from("too many index prefixes")));
+          }
           schema
             .prefix_li
             .push(Box::from(reader.next("PREFIX value")?.as_bytes()));
@@ -634,6 +641,9 @@ pub fn parse_json_path(raw: &str) -> Result<Vec<JsonStep>> {
     .ok_or_else(|| Error::Schema(Box::from("JSON path must start with `$`")))?;
   let mut step_li = Vec::new();
   while !rest.is_empty() {
+    if step_li.len() >= MAX_JSON_STEP_CNT {
+      return Err(Error::Schema(Box::from("JSON path is too deep")));
+    }
     if let Some(tail) = rest.strip_prefix('.') {
       let end = tail.find(['.', '[']).unwrap_or(tail.len());
       if end == 0 {

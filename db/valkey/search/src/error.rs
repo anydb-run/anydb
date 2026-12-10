@@ -94,6 +94,9 @@ pub enum Error {
   /// A command argument is outside the accepted grammar.
   #[error("search argument `{0}` is invalid")]
   InvalidArg(Box<str>),
+  /// The command is recognized but its requested operation is unsupported.
+  #[error("unsupported search operation: {0}")]
+  Unsupported(Box<str>),
   /// A stable document number is already bound to a different key.
   #[error("document number {0} is already bound to another key")]
   DuplicateDocId(u64),

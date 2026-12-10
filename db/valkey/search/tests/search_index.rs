@@ -6,7 +6,7 @@ use anydb_valkey_search::{RowScope, SearchCfg, ValkeySearchKey, document_vector,
 use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key, version_start};
 
 fn cfg() -> SearchCfg {
-  SearchCfg::new().with_tokenizer(TsConfig::Simple)
+  SearchCfg::new(TsConfig::Simple)
 }
 
 fn key() -> ValkeySearchKey {
@@ -46,7 +46,12 @@ fn document_key_uses_versioned_sub_key_layout() {
   let doc_key = key.doc_key(9, 17);
   let versioned = sub_key(TenantId::new(1), DatabaseId::new(2), 5, SubTag::Index, &[]);
   assert!(doc_key.starts_with(&versioned));
-  assert!(key.record_key("idx").starts_with(&key.record_prefix()));
+  assert!(
+    key
+      .record_key("idx")
+      .unwrap()
+      .starts_with(&key.record_prefix())
+  );
   assert_eq!(key.pack(&doc_key), key.keyspace().pack(&doc_key));
 
   // An index-owned layout moves every data row to its own container version.

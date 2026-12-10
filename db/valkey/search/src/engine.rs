@@ -9,7 +9,7 @@
 use core::str;
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget, WireWriter, tso_physical_ms};
 use anydb_kv::{KvClient, TiKvTxn, TxnCfg};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_valkey_store::{GcTask, ValkeyKeyspace};
@@ -17,11 +17,11 @@ use anydb_valkey_store::{GcTask, ValkeyKeyspace};
 use crate::{
   aggregate::{AggPipeline, AggregateReply, aggregate},
   cmd::{alias_pair, explain_expr, record_name},
-  codec::{Reader, put_str, read_str},
+  codec::{Reader, read_str},
   document::Document,
   error::{Error, Result},
   index::SearchIndex,
-  key::{RowScope, ValkeySearchKey},
+  key::{RowScope, ValkeySearchKey, tag_of_posting_key},
   option::SearchOption,
   param::ParamBag,
   query::ParsedQuery,
@@ -70,12 +70,6 @@ pub struct SearchEngine<B: KvClient + Clone + 'static> {
 }
 
 impl<B: KvClient + Clone + 'static> SearchEngine<B> {
-  /// Binds the engine to a keyspace with the default tenant scope.
-  #[must_use]
-  pub fn new(backend: B, keyspace: ValkeyKeyspace) -> Self {
-    Self::with_scope(backend, keyspace, TenantId::new(1), DatabaseId::new(0), 1)
-  }
-
   /// Binds the engine to an explicit tenant, database and container version.
   #[must_use]
   pub fn with_scope(
@@ -104,7 +98,8 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     let mut txn = self.begin().await?;
     let index = self.load_in_txn(&mut txn, name).await?;
     let (doc_cnt, _) = index.index_stat(&txn).await?;
-    let doc_cnt = usize::try_from(doc_cnt).unwrap_or(usize::MAX);
+    let doc_cnt =
+      usize::try_from(doc_cnt).map_err(|_| Error::Corrupt(Box::from("document count overflow")))?;
     Ok(IndexInfo {
       schema: index.schema().clone(),
       doc_cnt,
@@ -119,9 +114,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     let name_li = scan_prefix(&mut txn, &prefix).await?;
     let mut out = Vec::with_capacity(name_li.len());
     for (key, _) in name_li {
-      if let Some(name) = record_name(&key, &prefix) {
-        out.push(name);
-      }
+      out.push(record_name(&key, &prefix)?);
     }
     Ok(out)
   }
@@ -130,29 +123,29 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
   pub async fn create_index(&self, schema: IndexSchema) -> Result<()> {
     let mut txn = self.begin().await?;
     if txn
-      .get(&self.key().record_key(&schema.name))
+      .get(&self.key().record_key(&schema.name)?)
       .await?
       .is_some()
     {
       return Err(Error::IndexExists(schema.name.clone()));
     }
     if txn
-      .get(&self.key().alias_key(&schema.name))
+      .get(&self.key().alias_key(&schema.name)?)
       .await?
       .is_some()
     {
       return Err(Error::IndexExists(schema.name.clone()));
     }
-    let index_id = self.backend.tso().await?;
-    let index_version = self.backend.tso().await?;
+    let stamp = self.backend.tso().await?;
     let record = IndexRecord {
-      index_id,
-      index_version,
+      index_id: stamp,
+      index_version: stamp,
       schema,
+      alias_li: Vec::new(),
     };
     txn.put_with_assertion(
-      &self.key().record_key(&record.schema.name),
-      &record.encode(),
+      &self.key().record_key(&record.schema.name)?,
+      &record.encode()?,
       Some(Assertion::NotExist),
     )?;
     schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
@@ -167,15 +160,18 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
   }
 
   /// Removes one index and enqueues its whole version interval for O(1) GC.
-  pub async fn drop_index(&self, name: &str, _delete_document: bool) -> Result<()> {
+  pub async fn drop_index(&self, name: &str) -> Result<()> {
     let mut txn = self.begin().await?;
     let index = self.load_in_txn(&mut txn, name).await?;
     let real_name = index.schema().name.clone();
     let version = index.index_version();
-    // Foreground cleanup is constant: the record, its aliases, the generation
-    // and one GC task. Every data row is reclaimed by a range destroy later.
-    txn.delete(&self.key().record_key(&real_name))?;
-    self.drop_alias_li(&mut txn, &real_name).await?;
+    // Foreground cleanup is bounded by the record's alias count: the record,
+    // its aliases, the generation and one GC task. Every data row, including
+    // the cursor rows of this version, is reclaimed by a range destroy later.
+    txn.delete(&self.key().record_key(&real_name)?)?;
+    for alias in &index.record().alias_li {
+      txn.delete(&self.key().alias_key(alias)?)?;
+    }
     schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
     let task = GcTask::new(
       self.scope.tenant_id,
@@ -193,12 +189,13 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     let (name, flag_li) = arg_li
       .split_first()
       .ok_or_else(|| Error::InvalidArg(Box::from("missing index name")))?;
-    let delete_document = match flag_li {
-      [] => false,
-      [flag] if flag.eq_ignore_ascii_case("DD") => true,
-      _ => return Err(Error::InvalidArg(Box::from("unknown FT.DROPINDEX flag"))),
-    };
-    self.drop_index(name, delete_document).await
+    match flag_li {
+      [] => self.drop_index(name).await,
+      [flag] if flag.eq_ignore_ascii_case("DD") => Err(Error::Unsupported(Box::from(
+        "FT.DROPINDEX DD cannot delete Hash or JSON keys",
+      ))),
+      _ => Err(Error::InvalidArg(Box::from("unknown FT.DROPINDEX flag"))),
+    }
   }
 
   /// Loads one registered index definition.
@@ -278,15 +275,13 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       });
     }
     let base = index.key().tag_prefix(index.index_id(), field_id);
-    let tag_start = base.len() + 4;
     let pair_li = scan_prefix(&mut txn, &base).await?;
     let mut seen = BTreeSet::new();
     for (key, _) in pair_li {
-      if let Some(tag) = key.get(tag_start..key.len().saturating_sub(8))
-        && let Ok(tag) = str::from_utf8(tag)
-      {
-        seen.insert(Box::<str>::from(tag));
-      }
+      let tag = tag_of_posting_key(&key, &base)?;
+      let tag =
+        str::from_utf8(tag).map_err(|_| Error::Corrupt(Box::from("tag posting is not UTF-8")))?;
+      seen.insert(Box::<str>::from(tag));
     }
     Ok(seen.into_iter().collect())
   }
@@ -326,8 +321,8 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     let mut record = index.record().clone();
     record.schema = schema;
     txn.put(
-      &self.key().record_key(&record.schema.name),
-      &record.encode(),
+      &self.key().record_key(&record.schema.name)?,
+      &record.encode()?,
     )?;
     schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
     txn.commit().await?;
@@ -347,11 +342,16 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
   /// `FT.ALIASDEL`.
   pub async fn ft_aliasdel(&self, alias: &str) -> Result<()> {
     let mut txn = self.begin().await?;
-    let key = self.key().alias_key(alias);
-    if txn.get(&key).await?.is_none() {
-      return Err(Error::IndexMissing(Box::from(alias)));
-    }
+    let key = self.key().alias_key(alias)?;
+    let raw = txn
+      .get(&key)
+      .await?
+      .ok_or_else(|| Error::IndexMissing(Box::from(alias)))?;
+    let target = decode_alias(&raw)?;
     txn.delete(&key)?;
+    self
+      .remove_alias_from_record(&mut txn, &target, alias)
+      .await?;
     schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
     txn.commit().await?;
     Ok(())
@@ -407,11 +407,11 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
   pub(crate) async fn load_in_txn(&self, txn: &mut TiKvTxn<B>, name: &str) -> Result<SearchIndex> {
     let real_name = self.resolve_alias(txn, name).await?;
     let raw = txn
-      .get(&self.key().record_key(&real_name))
+      .get(&self.key().record_key(&real_name)?)
       .await?
       .ok_or_else(|| Error::IndexMissing(Box::from(name)))?;
     let record = IndexRecord::decode(&raw)?;
-    Ok(SearchIndex::new(record, self.key(), self.scope.tenant_id))
+    Ok(SearchIndex::new(record, self.key()))
   }
 
   /// Returns the cached index list of `generation`, if it is current.
@@ -443,61 +443,84 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     let pair_li = scan_prefix(txn, &prefix).await?;
     let mut out = Vec::with_capacity(pair_li.len());
     for (_, raw) in pair_li {
-      out.push(SearchIndex::new(
-        IndexRecord::decode(&raw)?,
-        self.key(),
-        self.scope.tenant_id,
-      ));
+      out.push(SearchIndex::new(IndexRecord::decode(&raw)?, self.key()));
     }
     Ok(out)
   }
 
   async fn resolve_alias(&self, txn: &mut TiKvTxn<B>, name: &str) -> Result<Box<str>> {
-    let Some(raw) = txn.get(&self.key().alias_key(name)).await? else {
+    let Some(raw) = txn.get(&self.key().alias_key(name)?).await? else {
       return Ok(Box::from(name));
     };
-    let mut reader = Reader::new(&raw);
-    read_str(&mut reader)
+    decode_alias(&raw)
   }
 
   async fn alias_write(&self, alias: &str, target: &str, update: bool) -> Result<()> {
     let mut txn = self.begin().await?;
     let real_target = self.resolve_alias(&mut txn, target).await?;
-    if txn
-      .get(&self.key().record_key(&real_target))
+    let target_key = self.key().record_key(&real_target)?;
+    let target_raw = txn
+      .get(&target_key)
       .await?
-      .is_none()
-    {
-      return Err(Error::IndexMissing(Box::from(target)));
-    }
+      .ok_or_else(|| Error::IndexMissing(Box::from(target)))?;
     // An alias may not shadow a real index name; the two share one namespace.
-    if txn.get(&self.key().record_key(alias)).await?.is_some() {
+    if txn.get(&self.key().record_key(alias)?).await?.is_some() {
       return Err(Error::IndexExists(Box::from(alias)));
     }
-    let alias_key = self.key().alias_key(alias);
-    let exists = txn.get(&alias_key).await?.is_some();
-    if update && !exists {
-      return Err(Error::IndexMissing(Box::from(alias)));
+    let alias_key = self.key().alias_key(alias)?;
+    let existing = match txn.get(&alias_key).await? {
+      Some(raw) => Some(decode_alias(&raw)?),
+      None => None,
+    };
+    match (update, &existing) {
+      (true, None) => return Err(Error::IndexMissing(Box::from(alias))),
+      (false, Some(_)) => return Err(Error::IndexExists(Box::from(alias))),
+      _ => {}
     }
-    if !update && exists {
-      return Err(Error::IndexExists(Box::from(alias)));
+    if let Some(old_target) = &existing
+      && old_target.as_ref() != real_target.as_ref()
+    {
+      self
+        .remove_alias_from_record(&mut txn, old_target, alias)
+        .await?;
     }
-    let mut raw = Vec::new();
-    put_str(&mut raw, &real_target);
-    txn.put(&alias_key, &raw)?;
+    let mut record = IndexRecord::decode(&target_raw)?;
+    record.add_alias(alias)?;
+    txn.put(&target_key, &record.encode()?)?;
+    let mut alias_raw = WireWriter::with_capacity(16);
+    alias_raw.text(&real_target)?;
+    txn.put(&alias_key, &alias_raw.buf)?;
     schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
     txn.commit().await?;
     Ok(())
   }
 
-  async fn drop_alias_li(&self, txn: &mut TiKvTxn<B>, name: &str) -> Result<()> {
-    let prefix = self.key().alias_prefix();
-    for (key, raw) in scan_prefix(txn, &prefix).await? {
-      let mut reader = Reader::new(&raw);
-      if read_str(&mut reader).is_ok_and(|target| target.as_ref() == name) {
-        txn.delete(&key)?;
-      }
+  async fn remove_alias_from_record(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    name: &str,
+    alias: &str,
+  ) -> Result<()> {
+    let key = self.key().record_key(name)?;
+    let raw = txn
+      .get(&key)
+      .await?
+      .ok_or_else(|| Error::IndexMissing(Box::from(name)))?;
+    let mut record = IndexRecord::decode(&raw)?;
+    if !record.remove_alias(alias) {
+      return Err(Error::Corrupt(Box::from("alias missing from index record")));
     }
+    txn.put(&key, &record.encode()?)?;
     Ok(())
   }
+}
+
+/// Decodes one alias row.
+fn decode_alias(raw: &[u8]) -> Result<Box<str>> {
+  let mut reader = Reader::new(raw);
+  let target = read_str(&mut reader)?;
+  if !reader.is_empty() {
+    return Err(Error::Corrupt(Box::from("alias trailing bytes")));
+  }
+  Ok(target)
 }

@@ -77,7 +77,7 @@ fn same_name_indexes_are_isolated_across_tenant_and_database() {
     }
 
     // Dropping one instance's index leaves the other scopes untouched.
-    tenant_two.drop_index("idx", false).await.unwrap();
+    tenant_two.drop_index("idx").await.unwrap();
     assert!(tenant_two.ft_info("idx").await.is_err());
     for engine in [&tenant_one, &other_db] {
       assert_eq!(

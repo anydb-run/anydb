@@ -7,7 +7,7 @@
 
 use core::future::Future;
 
-use anydb_base::{TimeoutBudget, strinc};
+use anydb_base::TimeoutBudget;
 use anydb_fts::DocSet;
 use anydb_fts_core::{TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsvector};
 use anydb_index::VECTOR_TAG;
@@ -15,18 +15,16 @@ use anydb_kv::{KvClient, TiKvTxn};
 use anydb_valkey_store::zset_sortable_encode;
 
 use crate::{
-  codec::norm_float,
+  codec::{SCAN_PAGE, norm_float, prefix_end},
   error::{Error, Result},
   index::{SearchIndex, normalize_tag},
+  key::tag_of_posting_key,
   param::{ParamBag, ParamValue},
   query::{Bound, QueryExpr, TagAtom, TextKind},
   schema::{FieldKind, FieldSpec},
   store::TxnGinStore,
   vector::{decode_vector, distance, parse_vector_text},
 };
-
-/// Page size of one posting or document scan.
-const SCAN_PAGE: u32 = 1_024;
 
 /// One tokenized text leaf used by both matching and scoring.
 #[derive(Debug, Clone, PartialEq)]
@@ -253,7 +251,7 @@ impl QueryCtx<'_> {
           // whole index.
           let mut prefix = index.vector_prefix(field_id);
           prefix.push(VECTOR_TAG);
-          let end = strinc(&prefix).unwrap_or_default();
+          let end = prefix_end(&prefix)?;
           let mut cursor = prefix;
           let mut out = DocSet::new();
           loop {
@@ -264,9 +262,7 @@ impl QueryCtx<'_> {
             let short = page.len() < SCAN_PAGE as usize;
             cursor = after_key(last);
             for (key, raw) in page {
-              let Some(node_id) = node_of_posting_key(&key) else {
-                continue;
-              };
+              let node_id = node_of_posting_key(&key)?;
               let vector = anydb_index::decode_vector(&raw)?;
               if vector.len() == dim && distance(metric, &value, &vector)? <= *radius {
                 out.insert(node_id);
@@ -330,7 +326,7 @@ pub(crate) async fn all_doc_set<B: KvClient + Clone + 'static>(
   txn: &mut TiKvTxn<B>,
 ) -> Result<DocSet> {
   let prefix = index.key().doc_prefix(index.index_id());
-  let end = strinc(&prefix).unwrap_or_default();
+  let end = prefix_end(&prefix)?;
   let mut cursor = prefix;
   let mut out = DocSet::new();
   loop {
@@ -341,9 +337,7 @@ pub(crate) async fn all_doc_set<B: KvClient + Clone + 'static>(
     let short = page.len() < SCAN_PAGE as usize;
     cursor = after_key(last);
     for (key, _) in page {
-      if let Some(node_id) = node_of_doc_key(&key) {
-        out.insert(node_id);
-      }
+      out.insert(node_of_posting_key(&key)?);
     }
     if short {
       break;
@@ -374,7 +368,7 @@ async fn numeric_set<B: KvClient + Clone + 'static>(
   };
   let end = match max {
     Some(bound) => numeric_bound_key(&base, bound, false),
-    None => strinc(&base).unwrap_or_default(),
+    None => prefix_end(&base)?,
   };
   if begin >= end {
     return Ok(DocSet::new());
@@ -389,9 +383,7 @@ async fn numeric_set<B: KvClient + Clone + 'static>(
     let short = page.len() < SCAN_PAGE as usize;
     cursor = after_key(last);
     for (key, _) in page {
-      if let Some(node_id) = node_of_posting_key(&key) {
-        out.insert(node_id);
-      }
+      out.insert(node_of_posting_key(&key)?);
     }
     if short {
       break;
@@ -441,7 +433,7 @@ async fn tag_set<B: KvClient + Clone + 'static>(
     } else {
       let prefix = index
         .key()
-        .tag_value_prefix(index.index_id(), field_id, value.as_bytes());
+        .tag_value_prefix(index.index_id(), field_id, value.as_bytes())?;
       scan_tag_range(txn, &prefix, &mut out).await?;
     }
   }
@@ -465,9 +457,8 @@ async fn scan_tag_prefix<B: KvClient + Clone + 'static>(
   out: &mut DocSet,
 ) -> Result<()> {
   let base = index.key().tag_prefix(index.index_id(), field_id);
-  let tag_start = base.len() + 4;
-  let end = strinc(&base).unwrap_or_default();
-  let mut cursor = base;
+  let end = prefix_end(&base)?;
+  let mut cursor = base.clone();
   loop {
     let page = txn.scan(&cursor, &end, SCAN_PAGE).await?;
     let Some((last, _)) = page.last() else {
@@ -476,12 +467,8 @@ async fn scan_tag_prefix<B: KvClient + Clone + 'static>(
     let short = page.len() < SCAN_PAGE as usize;
     cursor = after_key(last);
     for (key, _) in page {
-      let Some(node_id) = node_of_posting_key(&key) else {
-        continue;
-      };
-      let Some(tag) = key.get(tag_start..key.len().saturating_sub(8)) else {
-        continue;
-      };
+      let node_id = node_of_posting_key(&key)?;
+      let tag = tag_of_posting_key(&key, &base)?;
       if tag.starts_with(value_prefix) {
         out.insert(node_id);
       }
@@ -498,7 +485,7 @@ async fn scan_posting_page<B: KvClient + Clone + 'static>(
   prefix: &[u8],
   out: &mut DocSet,
 ) -> Result<()> {
-  let end = strinc(prefix).unwrap_or_default();
+  let end = prefix_end(prefix)?;
   let mut cursor = prefix.to_vec();
   loop {
     let page = txn.scan(&cursor, &end, SCAN_PAGE).await?;
@@ -508,9 +495,7 @@ async fn scan_posting_page<B: KvClient + Clone + 'static>(
     let short = page.len() < SCAN_PAGE as usize;
     cursor = after_key(last);
     for (key, _) in page {
-      if let Some(node_id) = node_of_posting_key(&key) {
-        out.insert(node_id);
-      }
+      out.insert(node_of_posting_key(&key)?);
     }
     if short {
       break;
@@ -527,14 +512,13 @@ pub(crate) fn after_key(key: &[u8]) -> Vec<u8> {
 }
 
 /// Extracts the trailing internal node of one posting key.
-fn node_of_posting_key(key: &[u8]) -> Option<u64> {
-  key
-    .get(key.len().checked_sub(8)?..)
-    .and_then(|raw| raw.try_into().ok())
-    .map(u64::from_be_bytes)
-}
-
-/// Extracts the internal node of one document key.
-fn node_of_doc_key(key: &[u8]) -> Option<u64> {
-  node_of_posting_key(key)
+fn node_of_posting_key(key: &[u8]) -> Result<u64> {
+  let start = key
+    .len()
+    .checked_sub(8)
+    .ok_or_else(|| Error::Corrupt(Box::from("posting key width")))?;
+  let raw: [u8; 8] = key[start..]
+    .try_into()
+    .map_err(|_| Error::Corrupt(Box::from("posting key width")))?;
+  Ok(u64::from_be_bytes(raw))
 }
