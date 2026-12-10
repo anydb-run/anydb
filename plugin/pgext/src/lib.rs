@@ -23,6 +23,10 @@ pgrx::pg_module_magic!();
 pgrx::extension_sql_file!("../sql/anydb_pgext.sql", name = "anydb_pgext_sql", finalize);
 
 /// Runtime hooks required by `cargo pgrx test`.
+///
+/// Gated on the explicit `pg_test` feature so a production `cdylib` never
+/// embeds the pgrx test harness.
+#[cfg(feature = "pg_test")]
 #[doc(hidden)]
 pub mod pg_test {
   /// Performs one-off initialization before the test framework starts.
@@ -35,7 +39,7 @@ pub mod pg_test {
   }
 }
 
-#[cfg(any(test, feature = "pg_test"))]
+#[cfg(feature = "pg_test")]
 #[pgrx::pg_schema]
 mod tests {
   include!("../tests/pg/pgext_sql.rs");

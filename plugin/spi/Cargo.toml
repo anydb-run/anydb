@@ -15,4 +15,5 @@ workspace = true
 
 [dependencies]
 ihash = "0.2.5"
+hio_sync.workspace = true
 anydb_base.workspace = true

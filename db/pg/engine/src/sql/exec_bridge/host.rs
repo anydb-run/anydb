@@ -626,6 +626,7 @@ pub(super) fn build_sys_host_with_pl<B: KvClient>(
   let mut host = SysEvalHost::new(PgSysViewProvider::new(sys_ctx, source))
     .with_plugin_reg(plugin_reg)
     .with_guc_cb(guc_cb)
+    .with_abort(ctx.abort.clone())
     .with_effect(Rc::clone(&ctx.effect));
   if let Some(cb) = spi_cb {
     host = host.with_spi_cb(cb);

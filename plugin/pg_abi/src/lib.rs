@@ -19,8 +19,6 @@ pub(crate) mod script;
 pub(crate) mod spi_shim;
 pub(crate) mod srf;
 pub(crate) mod stringinfo;
-#[doc(hidden)]
-pub mod test_support;
 pub(crate) mod text_abi;
 pub(crate) mod varlena;
 
@@ -58,7 +56,6 @@ use crate::{
 pub use crate::{
   error::{AbiError, Result},
   loader::ensure_abi_symbol_link,
-  misc::{clear_interrupt, interrupt_pending, request_interrupt},
   scope::{AbiScope, AbiScopeGuard},
 };
 

@@ -167,6 +167,10 @@ impl PluginHost for DummySqlHost {
     }
     Ok(())
   }
+
+  fn is_aborted(&self) -> bool {
+    false
+  }
 }
 
 fn demo_plugin() -> TestPlugin {
@@ -216,7 +220,7 @@ fn install(registry: &mut PluginRegistry, plugin: TestPlugin) -> PluginResult<()
 
 #[test]
 fn local_context_rejects_guc_write_without_map() {
-  let mut ctx = LocalPluginCallCtx::new(None);
+  let mut ctx = LocalPluginCallCtx::new(None, None);
   let err = ctx
     .set_guc("demo_ext.limit", "3")
     .expect_err("a missing GUC map must surface an error");
@@ -254,7 +258,7 @@ fn plugin_set_populates_and_auto_install() -> PluginResult<()> {
     .resolve_func("next_local_tick", 0)
     .cloned()
     .expect("auto-installed function");
-  let mut ctx = LocalPluginCallCtx::new(Some(reg.guc_map_mut()));
+  let mut ctx = LocalPluginCallCtx::new(Some(reg.guc_map_mut()), None);
   assert_eq!(tick.eval_scalar(&[], &mut ctx)?, OwnedDatum::Int4(1));
   assert_eq!(tick.eval_scalar(&[], &mut ctx)?, OwnedDatum::Int4(2));
   Ok(())
@@ -474,7 +478,7 @@ fn eval_rejects_srf_in_scalar_context_and_bad_arity() -> PluginResult<()> {
   let mut reg = PluginRegistry::new();
   install(&mut reg, demo_plugin())?;
   let srf = reg.resolve_func("demo_series", 1).expect("srf").clone();
-  let mut ctx = LocalPluginCallCtx::new(None);
+  let mut ctx = LocalPluginCallCtx::new(None, None);
   assert!(srf.eval_scalar(&[OwnedDatum::Int4(3)], &mut ctx).is_err());
   assert_eq!(srf.eval_set(&[OwnedDatum::Int4(3)], &mut ctx)?.len(), 3);
   let scalar = reg.resolve_func("demo_double", 1).expect("scalar").clone();

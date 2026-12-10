@@ -1,6 +1,8 @@
 use core::cell::Cell;
 use std::thread_local;
 
+use hio::sync::AbortToken;
+
 /// Instance services a linked system-view provider lends to expression
 /// evaluation and virtual scans.
 ///
@@ -255,6 +257,8 @@ pub struct SysEvalHost<P: SysViewProviderSpi = NoSysViewProvider> {
   pub spi_cb: Option<SpiExecFn>,
   /// Optional GUC sync callback propagated to native C variables.
   pub guc_cb: Option<PluginGucSyncFn>,
+  /// Cancellation token of the statement owning this host.
+  pub abort: Option<AbortToken>,
   /// Session collector for deferred statement effects.
   pub effect: Option<Rc<RefCell<EvalEffect>>>,
 }
@@ -267,6 +271,7 @@ impl<P: SysViewProviderSpi> SysEvalHost<P> {
       plugin_reg: None,
       spi_cb: None,
       guc_cb: None,
+      abort: None,
       effect: None,
     }
   }
@@ -302,6 +307,13 @@ impl<P: SysViewProviderSpi> SysEvalHost<P> {
   #[must_use]
   pub fn with_guc_cb(mut self, cb: PluginGucSyncFn) -> Self {
     self.guc_cb = Some(cb);
+    self
+  }
+
+  /// Attaches the cancellation token of the owning statement.
+  #[must_use]
+  pub fn with_abort(mut self, abort: AbortToken) -> Self {
+    self.abort = Some(abort);
     self
   }
 }
@@ -435,6 +447,12 @@ impl<P: SysViewHostSpi> PluginHost for ExecPluginCallCtx<'_, P> {
   }
 
   fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()> {
+    if self.host.plugin_reg.is_none() && self.host.guc_cb.is_none() {
+      return Err(plugin_err(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "GUC writes require an active plugin registry or GUC sink",
+      ));
+    }
     if let Some(reg) = &self.host.plugin_reg {
       reg.borrow_mut().set_guc(name, value);
     }
@@ -442,6 +460,14 @@ impl<P: SysViewHostSpi> PluginHost for ExecPluginCallCtx<'_, P> {
       cb(name, value);
     }
     Ok(())
+  }
+
+  fn is_aborted(&self) -> bool {
+    self
+      .host
+      .abort
+      .as_ref()
+      .is_some_and(AbortToken::is_aborted)
   }
 
   fn exec_sql(

@@ -35,8 +35,11 @@ use crate::{
 
 /// Offset of the `abi_fields` member inside `Pg_magic_struct`.
 const MAGIC_ABI_OFFSET: usize = offset_of!(PgMagicStruct, abi_fields);
-/// Minimum `len` that still exposes all `PgAbiValues` fields.
-const MAGIC_MIN_LEN: usize = MAGIC_ABI_OFFSET + size_of::<PgAbiValues>();
+/// Minimum `len` accepted by the magic check: the full host `Pg_magic_struct`.
+///
+/// PostgreSQL 19 always reports `sizeof(Pg_magic_struct)` here, so a shorter
+/// block cannot expose the complete ABI layout the host validates.
+const MAGIC_MIN_LEN: usize = size_of::<PgMagicStruct>();
 
 #[cfg(pg_popcount_fnptr)]
 fn popcount_anchor() -> usize {
@@ -333,7 +336,8 @@ impl PgSharedLib {
         "Pg_magic_func returned null",
       )));
     }
-    // Read `len` first: the magic block is versioned and older layouts lack `name`/`version`.
+    // Read `len` first: it declares how much of the magic block is readable, and the
+    // full host layout is required before any ABI field is compared.
     // SAFETY: The first four bytes of every `Pg_magic_struct` are `len`.
     let magic_len = unsafe { read(magic_ptr.cast::<i32>()) };
     let Ok(magic_len_usize) = usize::try_from(magic_len) else {

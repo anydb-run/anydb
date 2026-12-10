@@ -304,7 +304,7 @@ fn failed_cascade_install_leaks_no_prerequisite() {
       .failing(),
   );
   let mut delta = registry.begin_delta(scope);
-  let mut host = LocalPluginCallCtx::new(None);
+  let mut host = LocalPluginCallCtx::new(None, None);
 
   let err = registry
     .install_builtin_recorded(

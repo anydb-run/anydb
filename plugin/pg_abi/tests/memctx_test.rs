@@ -1,64 +1,95 @@
 //! Memory-context arena ownership, tracked sizes and foreign-pointer safety.
+//!
+//! The suite calls the exported PostgreSQL ABI entry points directly, exactly
+//! like a native `contrib` module does.
 
-use core::{ffi::c_void, ptr::null_mut};
+use core::{
+  ffi::{c_char, c_void},
+  ptr::null_mut,
+};
 
-use anydb_pg_abi::test_support as ts;
+use anydb_pg_abi::ensure_abi_symbol_link;
+
+/// Anchors the host crate in the test binary and initializes the thread arena.
+fn init_abi() {
+  ensure_abi_symbol_link();
+}
+
+unsafe extern "C" {
+  fn palloc(size: usize) -> *mut c_void;
+  fn pfree(pointer: *mut c_void);
+  fn GetMemoryChunkSpace(pointer: *mut c_void) -> usize;
+  fn AllocSetContextCreateInternal(
+    parent: *mut c_void,
+    name: *const c_char,
+    min_context_size: usize,
+    init_block_size: usize,
+    max_block_size: usize,
+  ) -> *mut c_void;
+  fn MemoryContextSwitchTo(context: *mut c_void) -> *mut c_void;
+  fn MemoryContextReset(context: *mut c_void);
+  fn MemoryContextDelete(context: *mut c_void);
+  fn anydb_abi_get_current_mcxt() -> *mut c_void;
+}
 
 #[test]
 fn foreign_pointer_is_never_dereferenced() {
+  init_abi();
   let mut local = 0_u8;
   let foreign = (&raw mut local).cast::<c_void>();
   // SAFETY: The registry must reject the unregistered pointer before dereferencing it.
-  assert_eq!(unsafe { ts::get_memory_chunk_space(foreign) }, 0);
+  assert_eq!(unsafe { GetMemoryChunkSpace(foreign) }, 0);
   // SAFETY: Freeing an unregistered pointer is a no-op, not a header read.
-  unsafe { ts::pfree(foreign) };
+  unsafe { pfree(foreign) };
   assert_eq!(local, 0);
 }
 
 #[test]
 fn allocated_pointer_reports_its_tracked_size() {
+  init_abi();
   // SAFETY: The call runs on the test thread with an initialized arena.
-  let ptr = unsafe { ts::palloc(64) };
+  let ptr = unsafe { palloc(64) };
   assert!(!ptr.is_null());
   // SAFETY: `ptr` came from `palloc` and is still live.
-  assert!(unsafe { ts::get_memory_chunk_space(ptr) } >= 64);
+  assert!(unsafe { GetMemoryChunkSpace(ptr) } >= 64);
   // SAFETY: Returns the same live allocation exactly once.
-  unsafe { ts::pfree(ptr) };
+  unsafe { pfree(ptr) };
 }
 
 #[test]
 fn double_delete_and_foreign_reset_keep_active_context() {
+  init_abi();
   // SAFETY: Every call runs on the test thread with an initialized arena.
   unsafe {
-    let first = ts::alloc_set_context_create_internal(null_mut(), c"first".as_ptr(), 0, 0, 0);
-    let second = ts::alloc_set_context_create_internal(null_mut(), c"second".as_ptr(), 0, 0, 0);
+    let first = AllocSetContextCreateInternal(null_mut(), c"first".as_ptr(), 0, 0, 0);
+    let second = AllocSetContextCreateInternal(null_mut(), c"second".as_ptr(), 0, 0, 0);
     assert!(!first.is_null() && !second.is_null());
 
-    let prev = ts::memory_context_switch_to(first);
+    let prev = MemoryContextSwitchTo(first);
     // Deleting the active context twice must not fall back to resetting another arena.
-    ts::memory_context_delete(first);
-    ts::memory_context_delete(first);
-    assert!(!ts::current_memory_context().is_null());
+    MemoryContextDelete(first);
+    MemoryContextDelete(first);
+    assert!(!anydb_abi_get_current_mcxt().is_null());
 
     // Allocate in the arena that became active after the delete, then prove a foreign
     // reset leaves it untouched.
-    let sentinel = ts::palloc(32);
+    let sentinel = palloc(32);
     assert!(!sentinel.is_null());
-    assert!(ts::get_memory_chunk_space(sentinel) >= 32);
+    assert!(GetMemoryChunkSpace(sentinel) >= 32);
     let mut local = 0_u8;
-    ts::memory_context_reset((&raw mut local).cast::<c_void>());
+    MemoryContextReset((&raw mut local).cast::<c_void>());
     assert!(
-      ts::get_memory_chunk_space(sentinel) >= 32,
+      GetMemoryChunkSpace(sentinel) >= 32,
       "foreign reset freed the active context allocations"
     );
-    ts::pfree(sentinel);
+    pfree(sentinel);
 
     // Allocations keep working after the delete/reset sequence.
-    let after = ts::palloc(16);
+    let after = palloc(16);
     assert!(!after.is_null());
-    ts::pfree(after);
+    pfree(after);
 
-    ts::memory_context_switch_to(prev);
-    ts::memory_context_delete(second);
+    MemoryContextSwitchTo(prev);
+    MemoryContextDelete(second);
   }
 }

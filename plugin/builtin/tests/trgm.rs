@@ -228,7 +228,7 @@ fn threshold_guc_validation_falls_back_to_default() {
 
   for invalid in ["NaN", "-1", "2.5", "not-a-number"] {
     registry.set_guc(GUC_SIM, invalid);
-    let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()));
+    let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()), None);
     let matched = operator.eval_scalar(&arg_li, &mut host).expect("evaluate");
     assert_eq!(
       matched,
@@ -238,7 +238,7 @@ fn threshold_guc_validation_falls_back_to_default() {
   }
 
   registry.set_guc(GUC_SIM, "0.9");
-  let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()));
+  let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()), None);
   let matched = operator.eval_scalar(&arg_li, &mut host).expect("evaluate");
   assert_eq!(matched, OwnedDatum::Bool(false));
 }
@@ -256,7 +256,7 @@ fn set_limit_normalizes_negative_zero_and_validates_range() {
     .clone();
 
   {
-    let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()));
+    let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()), None);
     let result = func
       .eval_scalar(&[OwnedDatum::Float4(-0.0)], &mut host)
       .expect("set_limit");
@@ -266,7 +266,7 @@ fn set_limit_normalizes_negative_zero_and_validates_range() {
 
   // Original assertion: the % operator honours the value written by set_limit.
   {
-    let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()));
+    let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()), None);
     func
       .eval_scalar(&[OwnedDatum::Float4(0.95)], &mut host)
       .expect("set_limit");
@@ -276,7 +276,7 @@ fn set_limit_normalizes_negative_zero_and_validates_range() {
     assert_eq!(matched, OwnedDatum::Bool(false));
   }
 
-  let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()));
+  let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()), None);
   let error = func
     .eval_scalar(&[OwnedDatum::Float8(1.5)], &mut host)
     .expect_err("out-of-range threshold");

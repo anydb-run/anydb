@@ -1,7 +1,7 @@
-//! PostgreSQL extension custom GUC (`DefineCustom*Variable`, `GetConfigOptionByName`, `SetConfigOption`).
+//! PostgreSQL extension custom GUC (`DefineCustom*Variable`, `GetConfigOptionByName`, `set_config_option`).
 
 use core::{
-  cell::{Cell, RefCell},
+  cell::RefCell,
   ffi::{CStr, c_char, c_int, c_void},
   ptr::{copy_nonoverlapping, null, null_mut},
 };
@@ -46,52 +46,6 @@ struct RegisteredGuc {
 thread_local! {
   static GUC_STORE: RefCell<HashMap<String, RegisteredGuc>> = RefCell::new(HashMap::new());
   static CURRENT_LIB: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-  /// Stable address backing the test-only string GUC target.
-  static TEST_STR_SLOT: Cell<*mut c_char> = const { Cell::new(null_mut()) };
-}
-
-/// Seeds one string GUC entry for the integration test suite.
-pub(crate) fn test_seed_string_guc(name: &str, default_val: &str) {
-  let key = name.to_ascii_lowercase();
-  let target = GucTarget::Str(TEST_STR_SLOT.with(Cell::as_ptr));
-  GUC_STORE.with(|store| {
-    store.borrow_mut().insert(
-      key.clone(),
-      RegisteredGuc {
-        def: PluginGucDef {
-          name: key.clone().into(),
-          default_val: default_val.to_owned().into(),
-          short_desc: String::new().into(),
-        },
-        val: default_val.to_owned(),
-        target,
-        int_min: 0,
-        int_max: 0,
-        real_min: 0.0,
-        real_max: 0.0,
-        owned_str: null_mut(),
-        owner: None,
-      },
-    );
-  });
-}
-
-/// Attempts one GUC write with an injected allocation failure and reports whether it surfaced.
-pub(crate) fn test_guc_write_fails(name: &str, value: &str) -> bool {
-  set_abi_guc_with(name, value, |_| {
-    Err(MemErr::ProgramLimit("injected allocation failure"))
-  })
-  .is_err()
-}
-
-/// Whether another caller can borrow the thread-local GUC store right now.
-pub(crate) fn test_guc_store_unborrowed() -> bool {
-  GUC_STORE.with(|store| store.try_borrow_mut().is_ok())
-}
-
-/// Clears every GUC entry registered on this thread.
-pub(crate) fn test_clear_guc_store() {
-  GUC_STORE.with(|store| store.borrow_mut().clear());
 }
 
 /// Fallible allocation of a NUL-terminated C string in `TopMemoryContext`.
@@ -542,7 +496,7 @@ pub unsafe extern "C" fn get_config_option_by_name(
   })
 }
 
-/// Exported PostgreSQL `SetConfigOption` / `set_config_option`.
+/// Exported PostgreSQL `set_config_option`.
 ///
 /// # Safety
 /// `name` and `value` must be valid C strings when non-null.

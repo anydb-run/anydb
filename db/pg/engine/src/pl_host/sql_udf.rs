@@ -559,6 +559,11 @@ impl SqlUdfEval {
       .ok_or_else(|| plugin_err("42883", format!("function \"{name}\" does not exist")))?;
     let mut ctx = UdfPluginCtx {
       setting_li: Vec::new(),
+      aborted: self
+        .sys_host
+        .abort
+        .as_ref()
+        .is_some_and(|token| token.is_aborted()),
     };
     func_def
       .eval_scalar(arg_li, &mut ctx)
@@ -568,6 +573,7 @@ impl SqlUdfEval {
 
 struct UdfPluginCtx {
   setting_li: Vec<(String, String)>,
+  aborted: bool,
 }
 
 impl PluginHost for UdfPluginCtx {
@@ -594,6 +600,10 @@ impl PluginHost for UdfPluginCtx {
   fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()> {
     self.setting_li.push((name.to_owned(), value.to_owned()));
     Ok(())
+  }
+
+  fn is_aborted(&self) -> bool {
+    self.aborted
   }
 }
 

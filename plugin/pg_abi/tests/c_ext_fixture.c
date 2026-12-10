@@ -16,6 +16,7 @@ typedef uintptr_t Datum;
 #define INT4OID 23
 #define TEXTOID 25
 #define ERROR_LEVEL 21
+#define SPI_ERROR_CONNECT (-1)
 
 #define MAKE_SQLSTATE(c1, c2, c3, c4, c5) \
   ((((c1) - '0') & 0x3F) | ((((c2) - '0') & 0x3F) << 6) | \
@@ -125,9 +126,21 @@ extern int SPI_execute(const char *src, bool read_only, int64_t count);
 extern char *SPI_getvalue(void *tuple, void *tupdesc, int fnumber);
 extern void SPI_freetuptable(SPITupleTable *tuptable);
 extern int set_config_option(const char *name, const char *value, int context, int source, int action, bool change_val, int elevel, bool is_reload);
+extern const char *GetConfigOptionByName(const char *name, const char **varname_out, bool missing_ok);
 extern uint64_t SPI_processed;
 extern SPITupleTable *SPI_tuptable;
 extern void *CurrentMemoryContext;
+extern volatile int InterruptPending;
+extern void ProcessInterrupts(void);
+extern void check_stack_depth(void);
+
+/* PostgreSQL 19 semantics: only poll when InterruptPending is set. */
+#define CHECK_FOR_INTERRUPTS() \
+  do { \
+    if (InterruptPending) { \
+      ProcessInterrupts(); \
+    } \
+  } while (0)
 extern void *AllocSetContextCreateInternal(
   void *parent, const char *name, size_t min_context_size,
   size_t init_block_size, size_t max_block_size
@@ -139,6 +152,7 @@ extern void MemoryContextDelete(void *context);
 extern size_t GetMemoryChunkSpace(void *pointer);
 
 static int demo_multiplier = 1;
+static char *demo_label = "demo";
 
 const Pg_magic_struct *Pg_magic_func(void) {
   static const Pg_magic_struct magic = {
@@ -157,6 +171,12 @@ const Pg_magic_struct *Pg_magic_func(void) {
   return &magic;
 }
 
+extern void DefineCustomStringVariable(
+  const char *name, const char *short_desc, const char *long_desc,
+  char **valueAddr, const char *bootValue,
+  int context, int flags, void *check_hook, void *assign_hook, void *show_hook
+);
+
 void _PG_init(void) {
   DefineCustomIntVariable(
     "c_ext_fixture.multiplier",
@@ -166,6 +186,18 @@ void _PG_init(void) {
     10,
     1,
     1000,
+    0,
+    0,
+    NULL,
+    NULL,
+    NULL
+  );
+  DefineCustomStringVariable(
+    "c_ext_fixture.label",
+    "Label used by GUC store tests",
+    NULL,
+    &demo_label,
+    "demo",
     0,
     0,
     NULL,
@@ -344,11 +376,68 @@ Datum spi_free_tuptable_clears(FunctionCallInfo fcinfo) {
   return (Datum)(int64_t)cleared;
 }
 
-extern void ProcessInterrupts(void);
+EXPORT_V1(check_interrupts_probe)
+Datum check_interrupts_probe(FunctionCallInfo fcinfo) {
+  (void)fcinfo;
+  CHECK_FOR_INTERRUPTS();
+  return (Datum)(int64_t)1;
+}
 
 EXPORT_V1(process_interrupts_probe)
 Datum process_interrupts_probe(FunctionCallInfo fcinfo) {
   (void)fcinfo;
   ProcessInterrupts();
   return (Datum)(int64_t)1;
+}
+
+EXPORT_V1(interrupt_pending_probe)
+Datum interrupt_pending_probe(FunctionCallInfo fcinfo) {
+  (void)fcinfo;
+  return (Datum)(int64_t)(InterruptPending != 0);
+}
+
+/*
+ * Recurses with a 64 KiB volatile frame until `check_stack_depth()` raises.
+ * The depth guard only bounds a broken host so the fixture returns instead of
+ * overflowing the real stack.
+ */
+static int recurse_stack(int depth) {
+  volatile char pad[65536];
+  pad[0] = (char)depth;
+  check_stack_depth();
+  if (depth >= 64) {
+    return 0;
+  }
+  return recurse_stack(depth + 1) + (int)pad[0];
+}
+
+EXPORT_V1(stack_depth_probe)
+Datum stack_depth_probe(FunctionCallInfo fcinfo) {
+  (void)fcinfo;
+  return (Datum)(int64_t)recurse_stack(0);
+}
+
+EXPORT_V1(stack_depth_ok)
+Datum stack_depth_ok(FunctionCallInfo fcinfo) {
+  (void)fcinfo;
+  check_stack_depth();
+  return (Datum)(int64_t)1;
+}
+
+EXPORT_V1(guc_label_len)
+Datum guc_label_len(FunctionCallInfo fcinfo) {
+  (void)fcinfo;
+  const char *value = GetConfigOptionByName("c_ext_fixture.label", NULL, false);
+  return (Datum)(int64_t)(value != NULL ? (int64_t)strlen(value) : -1);
+}
+
+EXPORT_V1(spi_status)
+Datum spi_status(FunctionCallInfo fcinfo) {
+  char *sql = (char *)text_to_cstring((const void *)fcinfo->args[0].value);
+  if (SPI_connect() < 0) {
+    return (Datum)(int64_t)SPI_ERROR_CONNECT;
+  }
+  int rc = SPI_execute(sql, true, 1);
+  SPI_finish();
+  return (Datum)(int64_t)rc;
 }
