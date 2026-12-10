@@ -51,11 +51,7 @@ async fn run_sql<B: KvClient>(
   session: &mut EmbedSqlSession<B>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
-  let budget = TimeoutBudget::new(
-    Some(Instant::now() + Duration::from_secs(5)),
-    None,
-    None,
-  );
+  let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
   let abort = AbortSource::new().token();
   let out_li = session
     .execute_simple(sql, budget, &abort)

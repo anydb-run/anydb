@@ -60,7 +60,7 @@ use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
 use anydb_runtime::{
   AnyDbConfig, Error, Result, RuntimeMetric, SqlRuntimeEnv,
-  runtime::{CdcFactory, FeedKind},
+  runtime::{CdcFactory, FeedKind, RuntimeGc},
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
@@ -500,6 +500,10 @@ pub struct EngineCtx<B: KvClient = KvBackend> {
   /// installs a factory; a purely injected backend stays `None` until the
   /// caller attaches one through [`EngineCtx::attach_cdc_factory`].
   pub(crate) cdc_factory: Option<CdcFactory<B, FeedKind>>,
+  /// GC control-plane source of this core, installed by the concrete boot path.
+  ///
+  /// A purely injected backend leaves it unset and owns its GC control plane.
+  pub(crate) gc: Option<Rc<RuntimeGc>>,
   /// Active background inbound subscription abort handles keyed by `(tenant, db, name)`.
   pub(crate) sub_abort: Rc<RefCell<SubAbortMap>>,
   /// Monotonic id generator for inbound subscription worker registrations.

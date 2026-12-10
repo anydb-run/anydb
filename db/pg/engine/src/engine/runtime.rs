@@ -1,7 +1,7 @@
 //! Engine construction and core runtime plumbing.
 
 use anydb_cdc::PipelineCfg;
-use anydb_runtime::runtime::{RuntimeCdcFeed, compression_cfg, unique_node_id};
+use anydb_runtime::runtime::{RuntimeCdcFeed, RuntimeGc, compression_cfg, unique_node_id};
 
 use super::*;
 
@@ -182,6 +182,7 @@ impl<B: KvClient> EngineCtx<B> {
       pid_route_core_cnt: Cell::new(0),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
       cdc_factory: None,
+      gc: None,
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
       plugin_reg,
@@ -221,6 +222,7 @@ impl EngineCtx {
     let backend = mock_backend(&cluster, &keyspace);
     let mut engine = Self::from_parts(backend, cfg, 1, 0, None, Rc::new(MeshLockWake::new()?))?;
     engine.cdc_factory = Some(open_backend_cdc);
+    engine.gc = Some(Rc::new(RuntimeGc::Mock(cluster)));
     Ok(engine)
   }
 
@@ -276,6 +278,7 @@ impl EngineCtx {
     let client = transport.client_for(keyspace.clone());
     let backend = KvBackend::TiKv(client);
     let node_id = cfg.node_id.unwrap_or_else(unique_node_id);
+    let gc = Rc::new(RuntimeGc::Real(Rc::clone(&pd)));
     let mut engine = Self::from_parts(
       backend,
       cfg,
@@ -285,6 +288,7 @@ impl EngineCtx {
       Rc::new(MeshLockWake::new()?),
     )?;
     engine.cdc_factory = Some(open_backend_cdc);
+    engine.gc = Some(gc);
     Ok(engine)
   }
 
@@ -338,6 +342,7 @@ impl EngineCtx {
       lock_wake,
     )?;
     engine.cdc_factory = Some(open_backend_cdc);
+    engine.gc = Some(Rc::new(RuntimeGc::Mock(cluster)));
     Ok(engine)
   }
 

@@ -23,7 +23,8 @@ use anydb_kv::{
 };
 use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState};
 use anydb_runtime::runtime::{
-  CdcFactory, CdcFeedSpi, FeedKind, RuntimeCdcFeed, delete_gc_barrier_with, set_gc_barrier_with,
+  CdcFactory, CdcFeedSpi, FeedKind, RuntimeCdcFeed, RuntimeGc, delete_gc_barrier_with,
+  set_gc_barrier_with,
 };
 use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
 use hio::time::sleep;
@@ -75,6 +76,7 @@ pub struct EmbedReplBackend<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
   db_id: u64,
   dir: Option<Rc<RefCell<TenantCatalog>>>,
   real_pd: Option<Rc<PdClient>>,
+  gc: Option<Rc<RuntimeGc>>,
   cdc: Rc<RefCell<Option<RuntimeCdcFeed<S>>>>,
   cdc_factory: Option<CdcFactory<B, S>>,
   cdc_checkpoint: Rc<Cell<u64>>,
@@ -94,6 +96,7 @@ impl<B: KvClient, S: CdcFeedSpi> Clone for EmbedReplBackend<B, S> {
       db_id: self.db_id,
       dir: self.dir.clone(),
       real_pd: self.real_pd.clone(),
+      gc: self.gc.clone(),
       cdc: Rc::clone(&self.cdc),
       cdc_factory: self.cdc_factory,
       cdc_checkpoint: Rc::clone(&self.cdc_checkpoint),
@@ -121,6 +124,7 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedReplBackend<B, S> {
       db_id,
       dir: None,
       real_pd: None,
+      gc: None,
       cdc: Rc::new(RefCell::new(None)),
       cdc_factory: None,
       cdc_checkpoint: Rc::new(Cell::new(0)),
@@ -180,6 +184,13 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedReplBackend<B, S> {
   #[must_use]
   pub fn with_dir(mut self, dir: Rc<RefCell<TenantCatalog>>) -> Self {
     self.dir = Some(dir);
+    self
+  }
+
+  /// Attaches the GC control-plane source used for safe points.
+  #[must_use]
+  pub fn with_gc(mut self, gc: Option<Rc<RuntimeGc>>) -> Self {
+    self.gc = gc;
     self
   }
 
@@ -454,22 +465,22 @@ impl<B: KvClient, S: CdcFeedSpi> ReplBackend for EmbedReplBackend<B, S> {
     ttl: i64,
   ) -> Result<()> {
     let keyspace_id = self.keyspace.id().get();
-    let pd = self
-      .real_pd
+    let gc = self
+      .gc
       .as_deref()
-      .ok_or_else(|| Error::Backend(String::from("no PD client for GC barrier")))?;
-    set_gc_barrier_with(pd, keyspace_id, service_id, safe_point, ttl)
+      .ok_or_else(|| Error::Backend(String::from("no GC source for barrier")))?;
+    set_gc_barrier_with(gc, keyspace_id, service_id, safe_point, ttl)
       .await
       .map_err(|err| Error::Backend(err.to_string()))
   }
 
   async fn delete_service_safe_point(&self, service_id: &str) -> Result<()> {
     let keyspace_id = self.keyspace.id().get();
-    let pd = self
-      .real_pd
+    let gc = self
+      .gc
       .as_deref()
-      .ok_or_else(|| Error::Backend(String::from("no PD client for GC barrier")))?;
-    delete_gc_barrier_with(pd, keyspace_id, service_id)
+      .ok_or_else(|| Error::Backend(String::from("no GC source for barrier")))?;
+    delete_gc_barrier_with(gc, keyspace_id, service_id)
       .await
       .map_err(|err| Error::Backend(err.to_string()))
   }

@@ -8,8 +8,8 @@ use anydb_fts::TiKvGinStore;
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
 use anydb_pg_engine::{
-  EmbedInboundSink, EmbedReplBackend, EmbedSqlSession, EngineCtx, InboundSinkStorage,
-  auth::auth_lookup, parse_conninfo,
+  EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
+  parse_conninfo,
 };
 use anydb_pg_proto::{
   COLUMN_FLAG_PART_OF_KEY, ExecOutput, OldTuple, PgOutputColumn, PgOutputMsg, PgOutputVersion,

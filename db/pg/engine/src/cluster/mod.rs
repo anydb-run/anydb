@@ -542,10 +542,7 @@ impl<B: KvClient> EmbedNotifyListener<B, FeedKind> {
 impl<B: KvClient, S: CdcFeedSpi> EmbedNotifyListener<B, S> {
   /// Builds one listener with an injected ordered CDC factory.
   #[must_use]
-  pub fn with_cdc_factory(
-    engine: Rc<EngineCtx<B>>,
-    cdc_factory: Option<CdcFactory<B, S>>,
-  ) -> Self {
+  pub fn with_cdc_factory(engine: Rc<EngineCtx<B>>, cdc_factory: Option<CdcFactory<B, S>>) -> Self {
     Self {
       engine,
       cdc: None,

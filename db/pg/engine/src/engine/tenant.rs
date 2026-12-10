@@ -36,7 +36,8 @@ impl<B: KvClient> EngineCtx<B> {
       db_id,
     )
     .with_dir(Rc::clone(&self.dir))
-    .with_pd(self.real_pd.clone());
+    .with_pd(self.real_pd.clone())
+    .with_gc(self.gc.clone());
     match self.cdc_factory {
       Some(factory) => backend.with_cdc_factory(factory),
       None => backend,
