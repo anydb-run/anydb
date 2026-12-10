@@ -6,6 +6,7 @@
 //! containing `TopN` or partitioned `Limit` disable paging, because TiKV
 //! silently passes rows through when `2 * n > paging_size`.
 
+mod batch;
 mod client;
 mod dag;
 mod decode;
@@ -18,11 +19,9 @@ use anydb_kv_proto::{
   coprocessor,
   tipb::{self, FieldType},
 };
+pub use batch::{CoprBatch, CoprRow, CoprRowRef, CoprValue};
 pub use client::CoprClient;
-pub use dag::{
-  AnalyzeRun, CoprBatch, CoprOpt, CoprRow, CoprRowRef, CoprRun, CoprValue, DagPlan, ExecNode,
-  PagingRamp,
-};
+pub use dag::{AnalyzeRun, CoprOpt, CoprRun, DagPlan, ExecNode, PagingRamp};
 pub use decode::decode_select;
 pub use stream::CoprStream;
 

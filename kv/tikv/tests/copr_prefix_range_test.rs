@@ -17,6 +17,7 @@ use anydb_kv::{
 use anydb_kv_proto::{
   coprocessor,
   metapb::{Peer, RegionEpoch, Store},
+  pdpb,
 };
 use hio::{
   IoError, MockRuntime,
@@ -34,8 +35,8 @@ use prost::Message;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
-/// Builds a transport over one connected channel with a synthetic PD snapshot.
-fn test_transport(channel: GrpcChannel, cluster_id: u64, store_id: u64) -> TiKvTransport {
+/// Builds a transport whose PD is answered by the same mock server.
+fn test_transport(channel: GrpcChannel, cluster_id: u64) -> TiKvTransport {
   let channel = Rc::new(channel);
   let addr = String::from("test://bootstrap");
   let pd = Rc::new(PdClient::with_shared_channel(
@@ -43,16 +44,7 @@ fn test_transport(channel: GrpcChannel, cluster_id: u64, store_id: u64) -> TiKvT
     cluster_id,
     addr.clone(),
   ));
-  TiKvTransport::from_pd(
-    pd,
-    channel,
-    vec![Store {
-      id: store_id,
-      address: addr.clone(),
-      ..Store::default()
-    }],
-    Some(addr),
-  )
+  TiKvTransport::from_pd(pd, channel, Some(addr))
 }
 type RecordedReq = (Vec<coprocessor::KeyRange>, Vec<Vec<coprocessor::KeyRange>>);
 type CaptureServer = (TiKvTransport, Rc<RefCell<Vec<RecordedReq>>>);
@@ -298,6 +290,31 @@ fn spawn_capture_server(rt: &MockRuntime) -> TestResult<CaptureServer> {
     if srv.handshake().await.is_err() {
       return;
     }
+    // The transport resolves its store through PD before the first
+    // coprocessor request, and both share this mock channel.
+    let Ok((store_stream_id, store_raw)) = srv.next_grpc_msg().await else {
+      return;
+    };
+    let Ok(store_req) = pdpb::GetStoreRequest::decode(store_raw.as_slice()) else {
+      return;
+    };
+    let store_resp = pdpb::GetStoreResponse {
+      header: Some(pdpb::ResponseHeader {
+        cluster_id: 7,
+        error: None,
+      }),
+      store: Some(Store {
+        id: store_req.store_id,
+        address: String::from("test://bootstrap"),
+        ..Store::default()
+      }),
+    };
+    if srv.send_head(store_stream_id, false).await.is_err()
+      || srv.send_msg(store_stream_id, &store_resp).await.is_err()
+      || srv.send_head(store_stream_id, true).await.is_err()
+    {
+      return;
+    }
     loop {
       let Ok((stream_id, raw)) = srv.next_grpc_msg().await else {
         break;
@@ -333,7 +350,7 @@ fn spawn_capture_server(rt: &MockRuntime) -> TestResult<CaptureServer> {
     }
   })
   .map_err(|_| "spawn mock copr server failed")?;
-  Ok((test_transport(channel, 7, 1), recorded))
+  Ok((test_transport(channel, 7), recorded))
 }
 
 fn copr_req(task_li: Vec<CoprTask>, single_region: bool) -> CoprReq {

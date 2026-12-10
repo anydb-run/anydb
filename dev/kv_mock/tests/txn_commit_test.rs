@@ -3,11 +3,11 @@
 use std::{
   cell::{Cell, RefCell},
   error,
-  future::{Future, pending},
+  future::pending,
   pin::pin,
   rc::Rc,
   slice,
-  task::{Context, Poll, Waker},
+  task::{Context, Waker},
   time::{Duration, Instant},
 };
 
@@ -40,19 +40,6 @@ fn cfg(mode: TxnMode, read_mode: ReadMode) -> TxnCfg {
     mode,
     read_mode,
     ..TxnCfg::new()
-  }
-}
-
-/// Drives a mock transaction future without entering a `hio` executor context.
-///
-/// Returns `None` when the future suspends; the mock commit path must never do
-/// so without an executor.
-fn block_on_sync<F: Future>(fut: F) -> Option<F::Output> {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  match fut.as_mut().poll(&mut cx) {
-    Poll::Ready(output) => Some(output),
-    Poll::Pending => None,
   }
 }
 
@@ -339,10 +326,9 @@ fn for_update_lock_is_released_by_two_phase_commit() -> TestResult {
 }
 
 #[test]
-fn async_commit_outside_hio_sends_every_phase_two_key() -> TestResult {
-  // No `hio` runtime is entered: the synchronous fallback must send the whole
-  // phase-two list collected before the buffer was taken, never an empty one.
-  let Some(result) = block_on_sync(async {
+fn async_commit_sends_every_phase_two_key() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let (client, log) = RpcClient::new(cluster.clone(), codec.clone());
@@ -355,6 +341,9 @@ fn async_commit_outside_hio_sends_every_phase_two_key() -> TestResult {
     }
 
     let outcome = txn.commit().await?;
+    // Phase two is spawned on the local executor, so let it run before
+    // inspecting the recorded request.
+    hio::yield_now().await;
     assert_eq!(outcome.kind, CommitKind::AsyncCommit);
     assert_eq!(log.commit_cnt.get(), 1);
     assert_eq!(*log.commit_key_li.borrow(), key_li);
@@ -365,10 +354,7 @@ fn async_commit_outside_hio_sends_every_phase_two_key() -> TestResult {
       );
     }
     Ok::<(), KvError>(())
-  }) else {
-    return Err("synchronous commit must not suspend".into());
-  };
-  result?;
+  })?;
   Ok(())
 }
 

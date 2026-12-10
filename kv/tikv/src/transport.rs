@@ -92,7 +92,6 @@ struct TransportInner {
   /// opening a second socket to the same endpoint.
   bootstrap_addr: Option<String>,
   store_map: RefCell<StoreMap>,
-  store_li: RefCell<Vec<metapb::Store>>,
   tso_batcher: TsoBatcher<Rc<PdClient>>,
   pd: Rc<PdClient>,
   flight: SingleFlight<Rc<RegionMeta>>,
@@ -112,13 +111,13 @@ pub struct TiKvTransport {
 impl TiKvTransport {
   /// Wraps one connected bootstrap channel and the PD state of its cluster.
   ///
-  /// `store_li` is the PD-authored store snapshot; a store missing from it is
-  /// resolved through a fresh PD lookup. `bootstrap_addr` only lets the same
-  /// endpoint reuse the bootstrap socket instead of opening a second one.
+  /// Every store address is resolved through PD, so a moved store is followed
+  /// instead of being pinned to a startup snapshot. `bootstrap_addr` only lets
+  /// the same endpoint reuse the bootstrap socket instead of opening a second
+  /// one.
   pub fn from_pd(
     pd: Rc<PdClient>,
     channel: Rc<GrpcChannel>,
-    store_li: Vec<metapb::Store>,
     bootstrap_addr: Option<String>,
   ) -> Self {
     let _ = install_default_share();
@@ -133,7 +132,6 @@ impl TiKvTransport {
         h2_cfg,
         bootstrap_addr,
         store_map: RefCell::new(HashMap::new()),
-        store_li: RefCell::new(store_li),
         tso_batcher: batcher,
         pd,
         flight: SingleFlight::new(),
@@ -157,7 +155,7 @@ impl TiKvTransport {
     let addr = first.address.clone();
     let auth = parse_addr(&addr)?;
     let channel = Rc::new(GrpcChannel::connect(auth.host(), auth.port(), h2_cfg).await?);
-    Ok(Self::from_pd(pd, channel, store_li, Some(addr)))
+    Ok(Self::from_pd(pd, channel, Some(addr)))
   }
 
   /// Resolves every requested keyspace slot through PD and caches the codecs locally.
@@ -307,8 +305,8 @@ impl TiKvTransport {
 
   /// Drops a pooled connection whose transport is no longer usable.
   ///
-  /// Only the connection is evicted; the PD-authored store snapshot stays so
-  /// the upper region retry reconnects to the last advertised address.
+  /// Only the connection and its health feedback are evicted; the next call
+  /// resolves the store address from PD again.
   pub(crate) fn evict_store(&self, store_id: u64) {
     self.inner.store_map.borrow_mut().remove(&store_id);
     self.inner.health_map.borrow_mut().remove(&store_id);
@@ -437,21 +435,9 @@ impl TiKvTransport {
 
   /// Resolves the advertised address of one store from PD.
   ///
-  /// The snapshot returned by `get_all_store` is consulted first because it is
-  /// already PD-authored; a store missing from it is resolved through a fresh
-  /// PD lookup.
+  /// PD is the only authority: a store that moved or restarted is followed
+  /// instead of being pinned to the snapshot captured at startup.
   async fn store_addr(&self, store_id: u64) -> KvResult<Option<String>> {
-    if let Some(addr) = self
-      .inner
-      .store_li
-      .borrow()
-      .iter()
-      .find(|store| store.id == store_id)
-      .map(|store| store.address.clone())
-      .filter(|addr| !addr.is_empty())
-    {
-      return Ok(Some(addr));
-    }
     Ok(
       self
         .inner

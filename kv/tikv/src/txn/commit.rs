@@ -9,9 +9,7 @@ use ihash::{HashSet, HashSetExt};
 use super::{
   CommitKind, CommitOutcome, CommitPlan, MutOp, MutationEntry, TiKvTxn, TxnMode,
   UNDETERMINED_COMMIT,
-  commit_task::{
-    commit_outcome_unknown, local_executor_ready, lock_li_covered, spawn_commit, spawn_rollback,
-  },
+  commit_task::{commit_outcome_unknown, lock_li_covered, spawn_commit, spawn_rollback},
 };
 use crate::{
   backend::{
@@ -320,14 +318,8 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     self.state.commit_attempted = true;
     // Async commit probes the primary on failure so locks are never stranded.
     let commit_result = if use_async {
-      if local_executor_ready() {
-        spawn_commit(self.client.clone(), commit_req);
-        None
-      } else {
-        // Outside a `hio` local executor, commit synchronously with the request
-        // moved into the call instead of cloned for a spawn that cannot happen.
-        Some(boxed_fut(|| self.client.commit(commit_req)).await)
-      }
+      spawn_commit(self.client.clone(), commit_req);
+      None
     } else {
       Some(boxed_fut(|| self.client.commit(commit_req)).await)
     };

@@ -474,7 +474,7 @@ fn cdc_source_keeps_encoded_bound_and_registers_split_child() -> TestResult {
       .await
       .map_err(|_| KvError::RegionError("pd connect failed"))?;
     let pd = Rc::new(PdClient::with_channel(pd_channel, 9, pd_addr.to_string()));
-    let transport = TiKvTransport::from_pd(pd, Rc::new(bootstrap_channel), Vec::new(), None);
+    let transport = TiKvTransport::from_pd(pd, Rc::new(bootstrap_channel), None);
     let codec = KeyspaceCodec::new(
       KeyspaceId::new(7).map_err(|_| KvError::Cdc("keyspace id rejected"))?,
       "anydb",

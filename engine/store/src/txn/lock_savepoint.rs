@@ -530,20 +530,22 @@ impl<B: KvClient> SqlTxn<B> {
   /// Marks outer locks lost when a failed lock may have released them.
   ///
   /// `TiKvTxn` never removes a key from its local `lock_set` after a failed
-  /// request, so a local `has_lock` probe cannot detect the loss. A failed lock
-  /// may abort the server-side transaction and drop every lock it holds, or may
-  /// release an outer key in its own per-request rollback. Any failure inside a
-  /// nested scope is therefore treated as potentially having released the
-  /// outer locks, so a later savepoint rollback refuses to restore `Active`.
-  pub(super) fn note_lock_failure(&mut self, _key_li: &[Vec<u8>], _blocking: bool) {
+  /// request, so a local `has_lock` probe cannot detect the loss. A blocking
+  /// failure may abort the server-side transaction and drop every lock it
+  /// holds, while a `NOWAIT`/`SKIP LOCKED` failure only touches the keys in its
+  /// own request. Only a blocking failure or one that re-locks a key held by an
+  /// outer depth therefore invalidates the outer locks.
+  pub(super) fn note_lock_failure(&mut self, key_li: &[Vec<u8>], blocking: bool) {
     if self.depth == 0 {
       return;
     }
-    if self
-      .first_locked_depth
-      .values()
-      .any(|&locked| locked < self.depth)
-    {
+    let overlaps_outer = key_li.iter().any(|key| {
+      self
+        .first_locked_depth
+        .get(key.as_slice())
+        .is_some_and(|&locked| locked < self.depth)
+    });
+    if blocking || overlaps_outer {
       self.outer_lock_lost = true;
     }
   }

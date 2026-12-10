@@ -6,7 +6,7 @@ use std::error;
 use anydb_base::{LockStrength, LockWait};
 use anydb_kv::KvClient;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg};
+use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TxnStateTag};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -75,14 +75,15 @@ fn simulator_transaction_detects_server_side_lock_loss() -> TestResult {
     cluster.release_lock(&codec.pack_key(b"outer-key"), owner.start_ts(), u64::MAX);
     other
       .lock_key_li(
-        &[b"other-key".to_vec()],
+        &[b"outer-key".to_vec()],
         LockStrength::Update,
         LockWait::Block,
       )
       .await?;
+    // Re-locking the outer key is the real path that may release it again.
     let err = match owner
       .lock_key_li(
-        &[b"other-key".to_vec()],
+        &[b"outer-key".to_vec()],
         LockStrength::Update,
         LockWait::NoWait,
       )
@@ -97,6 +98,58 @@ fn simulator_transaction_detects_server_side_lock_loss() -> TestResult {
       Ok(_) => return Err("expected the lost outer lock to fail the rollback".into()),
     };
     assert!(matches!(err, Error::Serialization(_)));
+    Ok(())
+  })
+}
+
+#[test]
+fn non_overlapping_nowait_failure_keeps_the_savepoint_rollback_active() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let cfg = SqlTxnCfg::new().pessimistic();
+    let mut owner = begin(&cluster, cfg.clone()).await?;
+    let mut other = begin(&cluster, cfg).await?;
+    owner
+      .lock_key_li(
+        &[b"outer-key".to_vec()],
+        LockStrength::Update,
+        LockWait::Block,
+      )
+      .await?;
+    owner.savepoint("s")?;
+    other
+      .lock_key_li(
+        &[b"other-key".to_vec()],
+        LockStrength::Update,
+        LockWait::Block,
+      )
+      .await?;
+    // A NOWAIT probe on a key that no outer depth holds cannot have released
+    // the outer lock, so the savepoint must roll back and restore `Active`.
+    let err = match owner
+      .lock_key_li(
+        &[b"other-key".to_vec()],
+        LockStrength::Update,
+        LockWait::NoWait,
+      )
+      .await
+    {
+      Err(err) => err,
+      Ok(_) => return Err("expected a lock failure".into()),
+    };
+    assert_eq!(err.sqlstate(), "55P03");
+    let report = owner.rollback_to_savepoint("s").await?;
+    assert_eq!(report.released_lock_n, 0);
+    assert_eq!(owner.state_tag(), TxnStateTag::Active);
+    // The outer lock survives the failed subtransaction.
+    owner
+      .lock_key_li(
+        &[b"outer-key".to_vec()],
+        LockStrength::Update,
+        LockWait::NoWait,
+      )
+      .await?;
     Ok(())
   })
 }

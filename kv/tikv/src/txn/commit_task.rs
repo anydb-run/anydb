@@ -37,14 +37,6 @@ pub(super) fn commit_outcome_unknown(err: &KvError) -> bool {
   )
 }
 
-/// Whether the calling thread has a local executor to host phase two.
-///
-/// A zero-sized probe task avoids cloning a commit request just to discover
-/// that no executor exists.
-pub(super) fn local_executor_ready() -> bool {
-  try_spawn_local_in(OLTP_GROUP, async {}).is_ok()
-}
-
 /// Spawns the async-commit phase two on the caller's local executor.
 ///
 /// The request moves into the task, so phase two never clones the key list or

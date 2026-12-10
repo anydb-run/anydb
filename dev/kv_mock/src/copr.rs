@@ -4,10 +4,11 @@ use std::{cmp::Ordering, collections::BinaryHeap};
 
 use anydb_base::SqlDecimal;
 use anydb_kv::{
-  CoprBatch, CoprReq, CoprRow, CoprValue, DagPlan, ExecNode, KvResult, REQ_TYPE_ANALYZE,
+  CoprBatch, CoprReq, CoprRow, CoprValue, DagPlan, ExecNode, KvError, KvResult, REQ_TYPE_ANALYZE,
 };
 use anydb_kv_proto::tipb;
 use ihash::{HashMap, HashMapExt};
+use prost::Message;
 use smallvec::SmallVec;
 
 use super::{
@@ -556,10 +557,12 @@ impl MockCluster {
     // simulator has no native statistics engine, so it reports an empty native
     // payload and the caller samples rows through its scan path instead.
     if req.req_type == REQ_TYPE_ANALYZE {
+      tipb::AnalyzeReq::decode(req.dag_data.as_slice())
+        .map_err(|_| KvError::Coprocessor("malformed analyze request"))?;
       return Ok(CoprBatch {
         region_cnt: req.task_li.len(),
-        is_cache_hit: req.is_cache_enabled,
-        cache_last_version: if req.is_cache_enabled { 1 } else { 0 },
+        is_cache_hit: false,
+        cache_last_version: 0,
         paging_size: req.paging_size,
         slow_score: state.slow_score.max(1),
         ..CoprBatch::default()
@@ -580,10 +583,10 @@ impl MockCluster {
       .first()
       .map_or_else(|| plan.out_col_cnt(), |row| row.col_li.len());
     let mut batch = CoprBatch::with_col_cnt(col_cnt);
+    batch.reserve_row_li(row_li.len(), row_li.len().saturating_mul(8));
     for row in row_li {
-      batch.push_row_owned(row.handle, row.col_li);
+      batch.push_row_owned(row.handle, row.col_li)?;
     }
-    batch.raw_li = Vec::new();
     batch.region_cnt = req.task_li.len();
     batch.is_cache_hit = req.is_cache_enabled;
     batch.cache_last_version = if req.is_cache_enabled { 1 } else { 0 };

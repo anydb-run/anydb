@@ -107,7 +107,7 @@ fn compression_cfg_reaches_tikv_pd_and_cdc() -> TestResult {
       9,
       String::new(),
     ));
-    let transport = TiKvTransport::from_pd(transport_pd, tikv_channel, Vec::new(), None);
+    let transport = TiKvTransport::from_pd(transport_pd, tikv_channel, None);
     let tikv = TiKvClient::from_transport(transport, codec);
     assert_eq!(tikv.h2_cfg(), cfg);
 

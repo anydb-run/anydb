@@ -9,7 +9,7 @@ use ihash::{HashMap, HashMapExt};
 use super::{
   TiKvClient, clamp_region_end,
   copr_retry::CoprCallCtx,
-  empty_copr_batch, merge_copr_batch,
+  empty_copr_batch,
   read::{record_window, response_rtt, sample_detail},
   route::ReadRoute,
 };
@@ -95,7 +95,7 @@ impl TiKvClient {
           Err(_) => {
             let mut batch = empty_copr_batch(&req);
             self.run_single_task(&req, task, &mut batch).await?;
-            merge_copr_batch(&mut out, batch);
+            out.merge(batch)?;
           }
         }
       }
@@ -107,7 +107,7 @@ impl TiKvClient {
             return Err(KvError::RegionError("paged coprocessor task failed"));
           }
         };
-        merge_copr_batch(&mut out, batch);
+        out.merge(batch)?;
       }
       return Ok(out);
     }
@@ -155,10 +155,9 @@ impl TiKvClient {
         }) {
           Ok(handle) => handle_li.push(handle),
           // No local executor: run this store on the calling task.
-          Err(_) => merge_copr_batch(
-            &mut out,
-            self.run_store_batch(Rc::clone(&req), task_li).await?,
-          ),
+          Err(_) => {
+            out.merge(self.run_store_batch(Rc::clone(&req), task_li).await?)?;
+          }
         }
       }
       while let Some(joined) = handle_li.join_next().await {
@@ -168,7 +167,7 @@ impl TiKvClient {
             return Err(KvError::RegionError("store batch task failed"));
           }
         };
-        merge_copr_batch(&mut out, batch);
+        out.merge(batch)?;
       }
       return Ok(out);
     }

@@ -285,14 +285,15 @@ impl GrpcCdcSource {
     if let Some(stream) = self.store_stream.borrow().get(&store_id) {
       return Ok(Rc::clone(&stream.sender));
     }
-    let channel = match (store_id, self.kv.as_ref()) {
-      (0, _) => Rc::clone(&self.channel),
-      (store_id, Some(kv)) => {
-        let conn = kv.transport().store_conn(store_id).await?;
-        Rc::clone(&conn.channel)
-      }
-      (_, None) => Rc::clone(&self.channel),
-    };
+    if store_id == 0 {
+      return Err(KvError::Cdc("cdc store id is zero"));
+    }
+    let kv = self
+      .kv
+      .as_ref()
+      .ok_or(KvError::Cdc("cdc store stream requires a kv client"))?;
+    let conn = kv.transport().store_conn(store_id).await?;
+    let channel = Rc::clone(&conn.channel);
     let (sender, receiver) = channel.bidi_stream(
       path::cdc::EVENT_FEED_V2,
       &[("features", "stream-multiplexing")],
