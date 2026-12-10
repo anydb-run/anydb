@@ -12,11 +12,10 @@
 //!   single-row source of [`anydb_sql_ir::SelectCore`].
 //! - Legacy `(+)` predicates fold into `LEFT` / `RIGHT` joins; a two-sided
 //!   marker is rejected.
-//! - Hierarchical clauses become `start_with` / `connect_by` calls conjoined
-//!   into the filter, while `LEVEL`, `ROWNUM`, `ROWID` and
-//!   `CONNECT_BY_ISLEAF` stay ordinary column references. `ORDER SIBLINGS BY`
-//!   lowers to the shared `ORDER BY` list; the IR has no sibling-local sort
-//!   marker.
+//! - Hierarchical clauses fill the typed `QueryStmt::hierarchy` field, while
+//!   `LEVEL`, `ROWNUM`, `ROWID` and `CONNECT_BY_ISLEAF` stay ordinary column
+//!   references. `ORDER SIBLINGS BY` keeps its keys in the shared `ORDER BY`
+//!   list and sets `QueryStmt::sibling_order`.
 //! - `INSERT ALL` / `INSERT FIRST` and `MERGE` map onto the existing insert and
 //!   merge nodes. A `WHEN MATCHED` update followed by `DELETE WHERE` stays one
 //!   update arm carrying the post-update predicate. `INSERT FIRST` and `ELSE`

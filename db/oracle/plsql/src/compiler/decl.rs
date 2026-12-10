@@ -15,9 +15,6 @@ use crate::{
   lex::TokenKind,
 };
 
-/// SQLSTATE Oracle assigns to user-defined exceptions raised by PL/SQL.
-const USER_EXCEPTION_STATE: &str = "72000";
-
 impl Compiler<'_> {
   /// Parses the declaration section of a block until `BEGIN`.
   pub(crate) fn parse_decl_li(&mut self, decl_li: &mut Vec<DeclareStmt>) -> Result<()> {
@@ -46,7 +43,7 @@ impl Compiler<'_> {
       let name = self.expect_name()?;
       self.expect_word("EXCEPTION")?;
       self.expect_symbol(";")?;
-      return self.bind(name, Bind::Exception(SqlState::new(USER_EXCEPTION_STATE)));
+      return self.bind(name, Bind::Exception(SqlState::ORACLE_PROGRAM_ERROR));
     }
     let (name, decl, info) = self.parse_variable_decl()?;
     decl_li.push(decl);
@@ -335,7 +332,7 @@ impl Compiler<'_> {
     if !validate_pragma_exception_init(code) {
       return Err(self.syntax("invalid EXCEPTION_INIT SQLCODE"));
     }
-    let state = exception_state(code);
+    let state = exception_state(code)?;
     if !self.rebind(&name, Bind::Exception(state)) {
       return Err(Error::UndefinedName(name));
     }
@@ -516,11 +513,11 @@ fn condition_when(compiler: &Compiler<'_>, name: &str) -> Result<ExceptionWhen> 
     "TOO_MANY_ROWS" => {
       return Ok(ExceptionWhen::AnyOf(vec![
         ExceptionWhen::SqlState(SqlState::TOO_MANY_ROWS),
-        ExceptionWhen::SqlState(SqlState::new("21000")),
+        ExceptionWhen::SqlState(SqlState::CARDINALITY_VIOLATION),
       ]));
     }
     "ZERO_DIVIDE" => SqlState::DIVISION_BY_ZERO,
-    "DUP_VAL_ON_INDEX" => SqlState::new("23000"),
+    "DUP_VAL_ON_INDEX" => SqlState::INTEGRITY_CONSTRAINT_VIOLATION,
     _ => match compiler.lookup(name) {
       Some(Bind::Exception(state)) => *state,
       Some(Bind::Var(_) | Bind::Cursor(_)) | None => {
@@ -531,18 +528,18 @@ fn condition_when(compiler: &Compiler<'_>, name: &str) -> Result<ExceptionWhen> 
   Ok(ExceptionWhen::SqlState(state))
 }
 
-pub(crate) fn exception_state(sqlcode: i32) -> SqlState {
+pub(crate) fn exception_state(sqlcode: i32) -> Result<SqlState> {
   if sqlcode == 100 {
-    return SqlState::NO_DATA_FOUND;
+    return Ok(SqlState::NO_DATA_FOUND);
   }
   let ora = sqlcode.unsigned_abs();
   if let Some(spec) = lookup_ora(ora) {
-    return SqlState::new(spec.sqlstate);
+    return SqlState::new(spec.sqlstate).ok_or_else(|| Error::invalid_sqlstate(spec.sqlstate));
   }
   if (20_000..=20_999).contains(&ora) {
-    return SqlState::new(USER_EXCEPTION_STATE);
+    return Ok(SqlState::ORACLE_PROGRAM_ERROR);
   }
-  SqlState::new("HY000")
+  Ok(SqlState::GENERAL_ERROR)
 }
 
 fn lob_kind_of(type_name: &str) -> Option<LobKind> {

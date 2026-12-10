@@ -11,9 +11,10 @@ use anydb_plan::{
 };
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_ir::{
-  Assignment, BinaryOp, DeleteStmt, FromItem, FuncCall, Ident, InsertSource, InsertStmt, IrExpr,
-  IrStmt, MergeAction, MergeMatch, MergeSource, MergeStmt, MergeWhen, NullOrder, ObjectName,
-  OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr, SortDir, TableRef, UnaryOp, UpdateStmt,
+  Assignment, BinaryOp, DeleteStmt, FromItem, FuncCall, HierarchyQuery, Ident, InsertSource,
+  InsertStmt, IrExpr, IrStmt, MergeAction, MergeMatch, MergeSource, MergeStmt, MergeWhen,
+  NullOrder, ObjectName, OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr, SortDir,
+  TableRef, UnaryOp, UpdateStmt,
 };
 use hipstr::LocalHipStr;
 
@@ -130,6 +131,8 @@ fn query(
       group_by_li: Vec::new(),
       having: None,
     })),
+    hierarchy: None,
+    sibling_order: false,
     order_by_li: Vec::new(),
     limit: None,
     offset: None,
@@ -169,6 +172,8 @@ fn source_query() -> Box<QueryStmt> {
       group_by_li: Vec::new(),
       having: None,
     })),
+    hierarchy: None,
+    sibling_order: false,
     order_by_li: Vec::new(),
     limit: None,
     offset: None,
@@ -191,6 +196,8 @@ fn arm(table: &str, column: &str, picked: &str, guard: IrExpr) -> IrStmt {
       group_by_li: Vec::new(),
       having: None,
     })),
+    hierarchy: None,
+    sibling_order: false,
     order_by_li: Vec::new(),
     limit: None,
     offset: None,
@@ -328,6 +335,8 @@ fn dual_select_uses_the_single_row_source() {
       group_by_li: Vec::new(),
       having: None,
     })),
+    hierarchy: None,
+    sibling_order: false,
     order_by_li: Vec::new(),
     limit: None,
     offset: None,
@@ -399,28 +408,26 @@ fn hierarchy_and_sequence_carriers_block_tikv_pushdown() {
     8,
     &[("ID", SqlType::Int8), ("MGR", SqlType::Int8)],
   )];
-  let start = call(
-    "start_with",
-    vec![IrExpr::IsNull {
+  let mut hierarchy_query = query(
+    vec![item(col("ID")), item(col("LEVEL"))],
+    vec![table_from("T")],
+    None,
+  );
+  hierarchy_query.hierarchy = Some(Box::new(HierarchyQuery {
+    start_with: Some(Box::new(IrExpr::IsNull {
       expr: Box::new(col("MGR")),
       negated: false,
-    }],
-  );
-  let connect = call(
-    "connect_by",
-    vec![binary(
+    })),
+    connect_by: Box::new(binary(
       BinaryOp::Eq,
       IrExpr::Prior {
         expr: Box::new(col("ID")),
       },
       col("MGR"),
-    )],
-  );
-  let hierarchy = IrStmt::Select(Box::new(query(
-    vec![item(col("ID")), item(col("LEVEL"))],
-    vec![table_from("T")],
-    Some(binary(BinaryOp::And, start, connect)),
-  )));
+    )),
+    nocycle: false,
+  }));
+  let hierarchy = IrStmt::Select(Box::new(hierarchy_query));
   let sequence = IrStmt::Select(Box::new(query(
     vec![item(call(
       "NEXTVAL",
@@ -511,10 +518,10 @@ fn order_siblings_without_connect_by_is_rejected() {
       group_by_li: Vec::new(),
       having: None,
     })),
+    hierarchy: None,
+    sibling_order: true,
     order_by_li: vec![OrderByItem {
-      expr: IrExpr::OrderSibling {
-        item_li: Vec::new(),
-      },
+      expr: col("ID"),
       direction: SortDir::Default,
       null_order: NullOrder::Default,
     }],
@@ -532,28 +539,26 @@ fn connect_by_pseudo_functions_reject_arguments() {
     12,
     &[("ID", SqlType::Int8), ("MGR", SqlType::Int8)],
   )];
-  let start = call(
-    "start_with",
-    vec![IrExpr::IsNull {
+  let mut query = query(
+    vec![item(call("CONNECT_BY_ISLEAF", vec![int(1)]))],
+    vec![table_from("T")],
+    None,
+  );
+  query.hierarchy = Some(Box::new(HierarchyQuery {
+    start_with: Some(Box::new(IrExpr::IsNull {
       expr: Box::new(col("MGR")),
       negated: false,
-    }],
-  );
-  let connect = call(
-    "connect_by",
-    vec![binary(
+    })),
+    connect_by: Box::new(binary(
       BinaryOp::Eq,
       IrExpr::Prior {
         expr: Box::new(col("ID")),
       },
       col("MGR"),
-    )],
-  );
-  let stmt = IrStmt::Select(Box::new(query(
-    vec![item(call("CONNECT_BY_ISLEAF", vec![int(1)]))],
-    vec![table_from("T")],
-    Some(binary(BinaryOp::And, start, connect)),
-  )));
+    )),
+    nocycle: false,
+  }));
+  let stmt = IrStmt::Select(Box::new(query));
   assert!(try_bind_stmt(&table_li, &stmt).is_err());
 }
 

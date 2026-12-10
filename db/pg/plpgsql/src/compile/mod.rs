@@ -17,7 +17,7 @@ mod stmt;
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
   AssignStmt, CompareOp, DeclareStmt, Diagnostic, HandlerKind, HostOp, IfBranch, IfStmt, LogicalOp,
-  RaiseStmt, RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, VarKind,
+  RaiseStmt, RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, SqlState, VarKind,
 };
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
@@ -291,7 +291,10 @@ impl Compiler {
       return;
     }
     body.push(RoutineStmt::Raise(Box::new(RaiseStmt::exception(
-      Diagnostic::new("2F005", "control reached end of function without RETURN"),
+      Diagnostic::new(
+        SqlState::ROUTINE_END_WITHOUT_RETURN,
+        "control reached end of function without RETURN",
+      ),
     ))));
   }
 
@@ -669,7 +672,10 @@ pub(super) fn assign_stmt(target: &LocalHipStr<'static>, value: RoutineExpr) -> 
 }
 
 /// Builds a raise statement carrying one diagnostic.
-pub(super) fn raise_diag(sqlstate: &str, message: impl Into<LocalHipStr<'static>>) -> RoutineStmt {
+pub(super) fn raise_diag(
+  sqlstate: SqlState,
+  message: impl Into<LocalHipStr<'static>>,
+) -> RoutineStmt {
   RoutineStmt::Raise(Box::new(RaiseStmt::exception(Diagnostic::new(
     sqlstate, message,
   ))))

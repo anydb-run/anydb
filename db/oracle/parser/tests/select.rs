@@ -27,21 +27,6 @@ fn try_parse(sql: &str) -> Result<Vec<IrStmt>> {
   OracleParser::parse_sql(sql)
 }
 
-/// Whether the expression tree contains a call named `name`.
-fn contains_call(expr: &IrExpr, name: &str) -> bool {
-  match expr {
-    IrExpr::FuncCall(call) => {
-      call.name.last().is_some_and(|part| part.as_str() == name)
-        || call.arg_li.iter().any(|arg| contains_call(arg, name))
-    }
-    IrExpr::Binary { left, right, .. } => contains_call(left, name) || contains_call(right, name),
-    IrExpr::Unary { expr, .. } | IrExpr::Cast { expr, .. } | IrExpr::IsNull { expr, .. } => {
-      contains_call(expr, name)
-    }
-    _ => false,
-  }
-}
-
 #[test]
 fn dual_and_implicit_single_row_queries_lose_their_from_list() {
   for sql in ["SELECT 1 FROM DUAL", "SELECT 1", "SELECT 1 FROM dual"] {
@@ -170,35 +155,34 @@ fn two_sided_markers_are_rejected() {
 }
 
 #[test]
-fn hierarchical_queries_lower_to_filter_annotations() {
+fn hierarchy_clause_is_typed_on_the_query() {
   let parsed = query(
     "SELECT LEVEL, SYS_CONNECT_BY_PATH(ename, '/') FROM emp \
      START WITH mgr IS NULL CONNECT BY NOCYCLE PRIOR empno = mgr \
      ORDER SIBLINGS BY ename",
   );
-  let filter = core(&parsed)
-    .where_clause
-    .as_deref()
-    .expect("hierarchy filter");
-  assert!(contains_call(filter, "start_with"), "{filter:?}");
-  assert!(contains_call(filter, "connect_by_nocycle"), "{filter:?}");
-  // The sibling-order marker leads the sort list, followed by the real keys.
-  assert_eq!(parsed.order_by_li.len(), 2);
+  assert!(core(&parsed).where_clause.is_none());
+  let hierarchy = parsed.hierarchy.as_deref().expect("typed hierarchy");
+  assert!(hierarchy.start_with.is_some());
+  assert!(hierarchy.nocycle);
   assert!(matches!(
-    parsed.order_by_li[0].expr,
-    IrExpr::OrderSibling { .. }
+    hierarchy.connect_by.as_ref(),
+    IrExpr::Binary {
+      op: BinaryOp::Eq,
+      ..
+    }
   ));
+  assert!(parsed.sibling_order);
+  assert_eq!(parsed.order_by_li.len(), 1);
   assert!(matches!(core(&parsed).item_li[1].expr, IrExpr::FuncCall(_)));
 }
 
 #[test]
 fn connect_by_without_start_with_is_accepted() {
   let parsed = query("SELECT ename FROM emp CONNECT BY PRIOR empno = mgr");
-  let filter = core(&parsed)
-    .where_clause
-    .as_deref()
-    .expect("hierarchy filter");
-  assert!(contains_call(filter, "connect_by"));
+  let hierarchy = parsed.hierarchy.as_deref().expect("typed hierarchy");
+  assert!(hierarchy.start_with.is_none());
+  assert!(!hierarchy.nocycle);
 }
 
 #[test]

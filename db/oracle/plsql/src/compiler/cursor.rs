@@ -326,7 +326,7 @@ impl Compiler<'_> {
         expr: Box::new(limit_expr()),
         negated: false,
       },
-      "22004",
+      SqlState::NULL_VALUE_NOT_ALLOWED,
       "BULK COLLECT LIMIT cannot be NULL",
     ));
     body_li.push(raise_when(
@@ -335,7 +335,7 @@ impl Compiler<'_> {
         left: Box::new(limit_expr()),
         right: Box::new(RoutineExpr::Constant(OwnedDatum::Int8(0))),
       },
-      "22003",
+      SqlState::NUMERIC_OUT_OF_RANGE,
       "BULK COLLECT LIMIT cannot be negative",
     ));
     let var = self.fresh_temp();
@@ -406,7 +406,7 @@ fn fetch_exit_block(name: &str, record: &str, field: &str) -> RoutineBlock {
 }
 
 /// Raises `state` when `condition` holds.
-fn raise_when(condition: RoutineExpr, state: &'static str, message: &'static str) -> RoutineStmt {
+fn raise_when(condition: RoutineExpr, state: SqlState, message: &'static str) -> RoutineStmt {
   RoutineStmt::If(Box::new(IfStmt {
     branch_li: vec![IfBranch {
       condition,

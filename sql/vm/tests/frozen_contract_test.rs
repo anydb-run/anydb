@@ -17,6 +17,10 @@ use anydb_sql_vm::{
 };
 use hipstr::LocalHipStr;
 
+fn state(code: &str) -> SqlState {
+  SqlState::new(code).expect("valid test SQLSTATE")
+}
+
 fn block_on<F: Future>(future: F) -> F::Output {
   let mut future = pin!(future);
   let mut context = Context::from_waker(Waker::noop());
@@ -260,7 +264,7 @@ fn diag_fields_project_table_schema_and_datatype() {
       level: RaiseLevel::Exception,
       format: RaiseFormat::Condition,
       condition: Some(
-        Diagnostic::new("23505", "duplicate")
+        Diagnostic::new(state("23505"), "duplicate")
           .with_table_name("t")
           .with_schema_name("public")
           .with_datatype_name("int4"),
@@ -341,7 +345,7 @@ fn raise_using_overrides_the_runtime_diagnostic() {
   let Error::Raised(diag) = block_on(vm.run(&body)).expect_err("RAISE propagates") else {
     panic!("expected a raised diagnostic");
   };
-  assert_eq!(diag.sqlstate, SqlState::new("23505"));
+  assert_eq!(diag.sqlstate, state("23505"));
   assert_eq!(diag.message.as_str(), "unique");
   assert_eq!(
     diag.detail.as_ref().map(|value| value.as_str()),
@@ -418,7 +422,7 @@ fn handler_any_of_matches_each_condition() {
     label: None,
     decl_li: Vec::new(),
     body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
-      Diagnostic::new("22012", "division by zero"),
+      Diagnostic::new(state("22012"), "division by zero"),
     )))],
     handler_li: vec![ExceptionHandler {
       kind: HandlerKind::Exit,
@@ -498,7 +502,7 @@ fn raise_using_errcode_validates_and_uppercases_the_code() {
   let Error::Raised(diag) = block_on(vm.run(&upper)).expect_err("RAISE propagates") else {
     panic!("expected a raised diagnostic");
   };
-  assert_eq!(diag.sqlstate, SqlState::new("P0001"));
+  assert_eq!(diag.sqlstate, state("P0001"));
 
   let malformed = raise_with(vec![(RaiseOption::Errcode, text("nope"))]);
   let mut vm = RoutineVm::new(TestHost::default());

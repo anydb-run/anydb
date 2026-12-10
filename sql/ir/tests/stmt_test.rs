@@ -92,6 +92,8 @@ fn query_keeps_cte_join_filter_and_ordering() {
         right: Box::new(IrExpr::Int(3)),
       })),
     })),
+    hierarchy: None,
+    sibling_order: false,
     order_by_li: vec![OrderByItem {
       expr: column("o_id"),
       direction: SortDir::Desc,

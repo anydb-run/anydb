@@ -5,7 +5,7 @@ use std::{collections::VecDeque, rc::Rc};
 use anydb_base::OwnedDatum;
 use anydb_exec::{DataRow, Error as ExecError};
 use anydb_kv::{KvClient, TiKvClient};
-use anydb_sql_vm::{Diagnostic, Error, Result as VmResult, RoutineCursorSpi};
+use anydb_sql_vm::{Diagnostic, Error, Result as VmResult, RoutineCursorSpi, SqlState};
 use hipstr::LocalHipStr;
 
 use super::SqlOutcome;
@@ -107,14 +107,19 @@ impl<B: KvClient> RoutineCursorSpi for EmbedCursor<B> {
           Ok(None) => *done = true,
           Err(ExecError::SequenceRefill) => {
             return Err(Error::Raised(Box::new(Diagnostic::new(
-              "25P04",
+              SqlState::TRANSACTION_TIMEOUT,
               LocalHipStr::from("sequence refill required"),
             ))));
           }
           Err(err) => {
             let diag = exec_diag(err);
+            let Some(state) = SqlState::new(diag.sqlstate) else {
+              return Err(Error::InvalidSqlState(LocalHipStr::from(
+                diag.sqlstate.to_owned(),
+              )));
+            };
             return Err(Error::Raised(Box::new(Diagnostic::new(
-              diag.sqlstate,
+              state,
               LocalHipStr::from(diag.message),
             ))));
           }

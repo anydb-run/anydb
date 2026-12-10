@@ -6,7 +6,7 @@ use anydb_pg_err::OidMap;
 use anydb_plan::BindContext;
 use anydb_plpgsql::Error as PlError;
 use anydb_sql_dialect::PgDialect;
-use anydb_sql_vm::{Diagnostic, Error};
+use anydb_sql_vm::{Diagnostic, Error, SqlState};
 use hipstr::LocalHipStr;
 use ihash::HashMap;
 
@@ -158,7 +158,7 @@ pub(super) fn pl_diag(diag: Box<anydb_pg_err::PgDiag>) -> PlError {
 pub(super) fn vm_error(error: PlError) -> Error {
   match error {
     PlError::SequenceRefill => Error::Raised(Box::new(Diagnostic::new(
-      "25P04",
+      SqlState::TRANSACTION_TIMEOUT,
       LocalHipStr::from("sequence refill required"),
     ))),
     other => Error::Raised(Box::new(other.to_diag())),

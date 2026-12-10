@@ -144,6 +144,8 @@ fn select(item_li: Vec<SelectItem>, from_li: Vec<FromItem>) -> IrStmt {
       group_by_li: Vec::new(),
       having: None,
     })),
+    hierarchy: None,
+    sibling_order: false,
     order_by_li: Vec::new(),
     limit: None,
     offset: None,

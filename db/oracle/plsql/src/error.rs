@@ -45,6 +45,9 @@ pub enum Error {
   /// `RAISE_APPLICATION_ERROR` received a code outside -20999..=-20000.
   #[error("error number argument to raise_application_error is out of range")]
   InvalidErrorNumber,
+  /// A generated diagnostic carried a malformed SQLSTATE.
+  #[error("invalid SQLSTATE `{0}`")]
+  InvalidSqlState(String),
   /// Serialized package state is truncated or internally inconsistent.
   #[error("corrupt package state: {0}")]
   StateCorrupt(&'static str),
@@ -85,6 +88,11 @@ pub enum Error {
 }
 
 impl Error {
+  /// Builds one malformed-SQLSTATE failure.
+  pub(crate) fn invalid_sqlstate(code: &str) -> Self {
+    Self::InvalidSqlState(code.to_owned())
+  }
+
   /// Builds one built-in package diagnostic.
   pub(crate) fn builtin(code: u32, message: impl Into<String>) -> Self {
     Self::Builtin {
@@ -109,9 +117,11 @@ impl Error {
       }
       Self::Unsupported(_) => "ORA-00900",
       Self::UndefinedName(_) | Self::UndefinedCursor(_) => "ORA-00904",
-      Self::Vm(_) | Self::StateCorrupt(_) | Self::StateTooLarge(_) | Self::StateDatum => {
-        "ORA-06502"
-      }
+      Self::Vm(_)
+      | Self::InvalidSqlState(_)
+      | Self::StateCorrupt(_)
+      | Self::StateTooLarge(_)
+      | Self::StateDatum => "ORA-06502",
       Self::ArgCount { .. } => "ORA-06553",
       Self::Builtin { code, .. } => builtin_ora_code(*code),
       Self::TriggerNewImmutable => "ORA-04084",

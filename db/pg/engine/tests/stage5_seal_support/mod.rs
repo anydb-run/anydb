@@ -11,7 +11,7 @@ use anydb_sql_vm::{
   AssignStmt, DeclareStmt, Diagnostic, Error as VmError, ExceptionHandler, ExceptionWhen,
   ExecuteStmt, HandlerKind, HostExpr, HostOp, RaiseStmt, Result as VmResult, RoutineBlock,
   RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutineOutput, RoutinePlace, RoutineStmt,
-  RoutineVm, SqlClass, SqlSource, VarKind,
+  RoutineVm, SqlClass, SqlSource, SqlState, VarKind,
 };
 use anydb_trigger::{
   Event, HostFailure, IndexEntry, RowImage, RowView, TransitionSpill, TransitionTable, TriggerHost,
@@ -60,11 +60,12 @@ impl SessionRoutineHost {
   async fn run_sql(&mut self, sql: &str) -> VmResult<(String, Vec<EncodedRow>)> {
     // The session is moved out so no `RefCell` borrow is held across the
     // await; the VM may call back into the host while the statement runs.
-    let mut session = self
-      .session
-      .borrow_mut()
-      .take()
-      .ok_or_else(|| VmError::host(Diagnostic::new("XX000", "session is already in use")))?;
+    let mut session = self.session.borrow_mut().take().ok_or_else(|| {
+      VmError::host(Diagnostic::new(
+        SqlState::UNKNOWN,
+        "session is already in use",
+      ))
+    })?;
     let out = session_exec(&mut session, sql, self.budget, &self.abort).await;
     *self.session.borrow_mut() = Some(session);
     out.map_err(vm_diag_err)
@@ -132,7 +133,7 @@ impl RoutineHostSpi for SessionRoutineHost {
   async fn eval_host_op(&mut self, op: &HostOp, _arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
     let HostOp::Sql(sql) = op else {
       return Err(VmError::raised(Diagnostic::new(
-        "XX000",
+        SqlState::UNKNOWN,
         "unsupported host operation",
       )));
     };
@@ -195,7 +196,10 @@ impl RoutineHostSpi for SessionRoutineHost {
       return Err(VmError::Canceled);
     }
     if let Some(kind) = self.budget.expired_kind(Instant::now()) {
-      return Err(VmError::host(Diagnostic::new("57014", kind.message())));
+      return Err(VmError::host(Diagnostic::new(
+        SqlState::QUERY_CANCELED,
+        kind.message(),
+      )));
     }
     Ok(())
   }
@@ -360,7 +364,10 @@ async fn session_exec(
 
 /// Maps one embedded diagnostic into the routine error type.
 fn vm_diag_err(diag: Box<anydb_pg_err::PgDiag>) -> VmError {
-  VmError::host(Diagnostic::new(diag.sqlstate, diag.message.clone()))
+  VmError::host(
+    Diagnostic::from_code(diag.sqlstate, diag.message.clone())
+      .expect("valid SQLSTATE from an embedded diagnostic"),
+  )
 }
 
 /// Decodes one text-format simple-protocol cell.
@@ -401,13 +408,13 @@ pub fn routine_block() -> RoutineBlock {
     body_li: vec![
       exec_stmt("INSERT INTO pl_log VALUES (20)"),
       RoutineStmt::Raise(Box::new(RaiseStmt::exception(Diagnostic::new(
-        "22012",
+        SqlState::DIVISION_BY_ZERO,
         "inner rollback",
       )))),
     ],
     handler_li: vec![ExceptionHandler {
       kind: HandlerKind::Exit,
-      when: ExceptionWhen::Class(SqlClass::new("22")),
+      when: ExceptionWhen::Class(SqlClass::new("22").expect("valid SQLSTATE class")),
       body: Box::new(RoutineBlock {
         label: None,
         decl_li: Vec::new(),

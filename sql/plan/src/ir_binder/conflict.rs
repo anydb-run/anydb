@@ -171,6 +171,8 @@ fn rewrite_query<D: SqlDialect>(query: &QueryStmt, proposed: &Scope) -> QueryStm
   QueryStmt {
     with: query.with.clone(),
     body: rewrite_set_expr::<D>(&query.body, proposed),
+    hierarchy: query.hierarchy.clone(),
+    sibling_order: query.sibling_order,
     order_by_li: query
       .order_by_li
       .iter()

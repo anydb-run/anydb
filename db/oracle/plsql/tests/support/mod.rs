@@ -170,7 +170,9 @@ impl RoutineHostSpi for MockHost {
   async fn exec_sql(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<u64> {
     self.exec_li.push((sql.to_owned(), arg_li.to_vec()));
     if let Some((sqlstate, message)) = self.fail_queue.pop_front() {
-      return Err(VmError::host(Diagnostic::new(sqlstate.as_str(), message)));
+      return Err(VmError::host(
+        Diagnostic::from_code(sqlstate.as_str(), message).expect("valid test SQLSTATE"),
+      ));
     }
     Ok(self.exec_queue.pop_front().unwrap_or(0))
   }

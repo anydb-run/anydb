@@ -55,7 +55,6 @@ fn has_marker(expr: &IrExpr) -> bool {
   match expr {
     IrExpr::OuterMark { .. } => true,
     IrExpr::Prior { expr } => has_marker(expr),
-    IrExpr::OrderSibling { item_li } => item_li.iter().any(|item| has_marker(&item.expr)),
     IrExpr::FuncCall(call) => {
       call.arg_li.iter().any(has_marker)
         || call.filter.as_deref().is_some_and(has_marker)

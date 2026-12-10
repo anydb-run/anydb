@@ -36,6 +36,8 @@ impl Parser<'_> {
     Ok(QueryStmt {
       with,
       body,
+      hierarchy: None,
+      sibling_order: false,
       order_by_li,
       limit,
       offset,

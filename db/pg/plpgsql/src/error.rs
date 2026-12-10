@@ -17,7 +17,7 @@ use anydb_pg_err::{
   SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_TRANSACTION_TERMINATION,
   SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_UNDEFINED_COLUMN, lookup_sqlstate,
 };
-use anydb_sql_vm::Diagnostic;
+use anydb_sql_vm::{Diagnostic, SqlState};
 use hipstr::LocalHipStr;
 use thiserror::Error;
 
@@ -92,10 +92,10 @@ impl Error {
   pub fn raise(sqlstate: impl Into<String>, message: impl Into<String>) -> Self {
     let sqlstate = sqlstate.into();
     let message = message.into();
-    Self::Diag(Box::new(Diagnostic::new(
-      &sqlstate,
-      LocalHipStr::from(message),
-    )))
+    match Diagnostic::from_code(&sqlstate, LocalHipStr::from(message)) {
+      Some(diagnostic) => Self::Diag(Box::new(diagnostic)),
+      None => Self::InvalidParam(format!("invalid SQLSTATE `{sqlstate}`")),
+    }
   }
 
   /// Builds an error carrying a complete diagnostic.
@@ -129,7 +129,12 @@ impl Error {
       Self::Diag(diag) => diag.as_ref().clone(),
       other => {
         let code = other.sqlstate();
-        Diagnostic::new(&code, LocalHipStr::from(other.to_string()))
+        Diagnostic::from_code(&code, LocalHipStr::from(other.to_string())).unwrap_or_else(|| {
+          Diagnostic::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            LocalHipStr::from(format!("invalid SQLSTATE `{code}`")),
+          )
+        })
       }
     }
   }

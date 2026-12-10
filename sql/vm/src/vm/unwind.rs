@@ -280,16 +280,15 @@ fn condition_diagnostic(state: SqlState) -> Diagnostic {
   } else {
     "condition raised"
   };
-  let code = state.to_string();
-  Diagnostic::new(&code, message)
+  Diagnostic::new(state, message)
 }
 
 fn diagnostic_of(err: &Error) -> Diagnostic {
   match err {
     Error::Raised(diag) | Error::Host(diag) => (**diag).clone(),
     other => {
-      let sqlstate = other.sqlstate().unwrap_or(SqlState::UNKNOWN).to_string();
-      Diagnostic::new(&sqlstate, other.to_string())
+      let state = other.sqlstate().unwrap_or(SqlState::UNKNOWN);
+      Diagnostic::new(state, other.to_string())
     }
   }
 }

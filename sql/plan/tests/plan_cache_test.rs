@@ -128,6 +128,47 @@ fn epoch_invalidation_drops_stale_plans() {
 }
 
 #[test]
+fn full_cache_survives_repeated_miss_eviction() {
+  let capacity = 4;
+  let mut cache = PlanCache::new(capacity);
+  let key_at = |index: usize| {
+    let mut key = key();
+    key.normalized_sql = format!("select {index}");
+    key
+  };
+  for index in 0..capacity {
+    cache.insert(key_at(index), plan(index as u64));
+  }
+  assert_eq!(cache.len(), capacity);
+
+  let miss_cnt = capacity * 10;
+  for index in capacity..capacity + miss_cnt {
+    assert!(
+      cache.get(&key_at(index)).is_none(),
+      "a new key misses at capacity {capacity}"
+    );
+    cache.insert(key_at(index), plan(index as u64));
+    assert_eq!(cache.len(), capacity);
+  }
+
+  for index in capacity + miss_cnt - capacity..capacity + miss_cnt {
+    assert!(
+      cache.get(&key_at(index)).is_some(),
+      "the newest entries stay reachable"
+    );
+  }
+
+  cache.retain_epoch(7);
+  assert_eq!(cache.len(), capacity);
+  assert!(cache.get(&key_at(capacity + miss_cnt - 1)).is_some());
+
+  cache.retain_epoch(8);
+  assert!(cache.is_empty());
+  assert!(cache.get(&key_at(capacity + miss_cnt - 1)).is_none());
+  assert_eq!(cache.len(), 0);
+}
+
+#[test]
 fn builder_runs_once_and_shared_handle_reports_hits() {
   let cache = shared_plan_cache(4);
   let build_cnt = Cell::new(0);

@@ -3,10 +3,7 @@
 use core::mem::take;
 
 use super::{
-  oracle::{
-    collect_sequence_call_li, has_rownum, is_oracle, rownum_name, split_hierarchy_where,
-    split_rownum_where, split_sibling_order,
-  },
+  oracle::{collect_sequence_call_li, has_rownum, is_oracle, rownum_name, split_rownum_where},
   oracle_func::is_listagg,
   *,
 };
@@ -46,21 +43,21 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let prev_prior = self.prior_offset;
     let prev_seq = self.seq_slot.take();
     let oracle = is_oracle::<D>();
-    let (sibling_order, mut order_item_li) = if oracle {
-      split_sibling_order(&select.order_by_li)
-    } else {
-      (false, select.order_by_li.clone())
-    };
+    if !oracle {
+      if select.hierarchy.is_some() {
+        return Err(Error::Unsupported("hierarchical query outside Oracle"));
+      }
+      if select.sibling_order {
+        return Err(Error::Unsupported("ORDER SIBLINGS BY outside Oracle"));
+      }
+    }
+    let sibling_order = select.sibling_order;
+    let mut order_item_li = select.order_by_li.clone();
     let (mut plan, mut scope) = self.bind_from_li(&core.from_li)?;
-    let (residual_where, hierarchy) = if oracle {
-      split_hierarchy_where(core.where_clause.as_deref())?
-    } else {
-      (core.where_clause.as_deref().cloned(), None)
-    };
-    if let Some(clause) = hierarchy {
+    if let Some(hierarchy) = select.hierarchy.as_deref() {
       let sibling_key_li: &[OrderByItem] = if sibling_order { &order_item_li } else { &[] };
       let (next, out_scope) =
-        self.build_hierarchy(plan, &scope, clause, sibling_key_li, &core.item_li)?;
+        self.build_hierarchy(plan, &scope, hierarchy, sibling_key_li, &core.item_li)?;
       plan = next;
       scope = out_scope;
       if sibling_order {
@@ -73,6 +70,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         "ORDER SIBLINGS BY requires a CONNECT BY query",
       ));
     }
+    let residual_where = core.where_clause.as_deref().cloned();
     let (residual_where, rownum_present, rownum_bound) = if oracle {
       let (residual, present, bound) = split_rownum_where(residual_where)?;
       (residual, present, Some(bound))

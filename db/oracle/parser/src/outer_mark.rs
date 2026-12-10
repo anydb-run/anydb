@@ -41,7 +41,6 @@ pub(crate) fn contains_marker(expr: &IrExpr) -> bool {
     IrExpr::InSubquery { expr, .. } => contains_marker(expr),
     IrExpr::OuterMark { .. } => true,
     IrExpr::Prior { expr } => contains_marker(expr),
-    IrExpr::OrderSibling { item_li } => item_li.iter().any(|item| contains_marker(&item.expr)),
     IrExpr::FuncCall(call) => {
       call.arg_li.iter().any(contains_marker)
         || call.filter.as_deref().is_some_and(contains_marker)

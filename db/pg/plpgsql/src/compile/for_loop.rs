@@ -118,7 +118,7 @@ impl Compiler {
           label: None,
           decl_li: Vec::new(),
           body_li: vec![raise_diag(
-            "22012",
+            SqlState::DIVISION_BY_ZERO,
             LocalHipStr::from("BY value of FOR loop must be greater than zero"),
           )],
           handler_li: Vec::new(),
