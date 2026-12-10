@@ -176,11 +176,7 @@ pub(super) fn constraint_row<S: MetaSource>(
     .map(|raw| String::from_utf8_lossy(raw).into_owned());
   Some((
     vec![
-      datum::oid(
-        oid_map
-          .constraint(scope.tenant, scope.db, table.meta.pg_oid, inner as u32)
-          .unwrap_or(0),
-      ),
+      datum::oid(constraint.pg_oid.get()),
       datum::text(constraint.name.as_str()),
       datum::oid(schema_pg_oid(table.meta.schema_id)),
       datum::text(String::from(constraint.kind.as_char())),

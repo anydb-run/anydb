@@ -13,10 +13,74 @@ use super::{
 pub(super) struct ParsedTable {
   pub(super) name: String,
   pub(super) column_li: Vec<ColumnMeta>,
-  pub(super) constraint_li: Vec<ConstraintMeta>,
+  pub(super) constraint_li: Vec<ParsedConstraint>,
   pub(super) index_li: Vec<IndexMeta>,
   pub(super) identity_col: Option<ColId>,
   pub(super) fk_li: Vec<ForeignKey>,
+}
+
+/// One constraint parsed from `CREATE TABLE`, before its catalog OID exists.
+pub(super) struct ParsedConstraint {
+  pub(super) name: LocalHipStr<'static>,
+  pub(super) kind: ConstraintKind,
+  pub(super) conenforced: bool,
+  pub(super) conperiod: bool,
+  pub(super) col_li: Vec<ColId>,
+  pub(super) expr_raw: Option<Vec<u8>>,
+}
+
+impl ParsedConstraint {
+  /// Builds one enforced, non-period constraint.
+  pub(super) fn new(
+    name: LocalHipStr<'static>,
+    kind: ConstraintKind,
+    col_li: Vec<ColId>,
+    expr_raw: Option<Vec<u8>>,
+  ) -> Self {
+    Self {
+      name,
+      kind,
+      conenforced: true,
+      conperiod: false,
+      col_li,
+      expr_raw,
+    }
+  }
+
+  /// Builds a PostgreSQL 17+ first-class `NOT NULL` constraint.
+  pub(super) fn not_null(name: &str, col_li: Vec<ColId>) -> Self {
+    Self::new(
+      LocalHipStr::from(name),
+      ConstraintKind::NotNull,
+      col_li,
+      None,
+    )
+  }
+
+  /// Copies a stored constraint without its OID so the copy receives a new one.
+  pub(super) fn copy_of(meta: &ConstraintMeta) -> Self {
+    Self {
+      name: meta.name.clone(),
+      kind: meta.kind,
+      conenforced: meta.conenforced,
+      conperiod: meta.conperiod,
+      col_li: meta.col_li.clone(),
+      expr_raw: meta.expr_raw.clone(),
+    }
+  }
+
+  /// Attaches the allocated catalog OID.
+  pub(super) fn into_meta(self, pg_oid: NonZeroU32) -> ConstraintMeta {
+    ConstraintMeta {
+      name: self.name,
+      pg_oid,
+      kind: self.kind,
+      conenforced: self.conenforced,
+      conperiod: self.conperiod,
+      col_li: self.col_li,
+      expr_raw: self.expr_raw,
+    }
+  }
 }
 
 /// Key columns plus the optional user-visible constraint name.
@@ -199,7 +263,7 @@ where
 {
   let table_name = node_list_name(arena, def.name)?;
   let mut column_li: Vec<ColumnMeta> = Vec::new();
-  let mut constraint_li: Vec<ConstraintMeta> = Vec::new();
+  let mut constraint_li: Vec<ParsedConstraint> = Vec::new();
   let mut fk_li: Vec<ForeignKey> = Vec::new();
   let mut identity_col = None;
   let mut inline_pk_li = Vec::new();
@@ -257,18 +321,12 @@ where
             Constraint::Unique => unique_li.push((vec![col_id], None)),
             Constraint::Check(expr_id) => {
               let expr_sql = arena.expr(*expr_id).span().slice(sql);
-              constraint_li.push(ConstraintMeta {
-                name: LocalHipStr::from(format!(
-                  "{table_name}_{}_check",
-                  column.name.name.as_str()
-                )),
-                pg_oid: NonZeroU32::MIN,
-                kind: ConstraintKind::Check,
-                conenforced: true,
-                conperiod: false,
-                col_li: vec![col_id],
-                expr_raw: Some(expr_sql.as_bytes().to_vec()),
-              });
+              constraint_li.push(ParsedConstraint::new(
+                LocalHipStr::from(format!("{table_name}_{}_check", column.name.name.as_str())),
+                ConstraintKind::Check,
+                vec![col_id],
+                Some(expr_sql.as_bytes().to_vec()),
+              ));
             }
             Constraint::Generated { expr, stored } => {
               meta.attgenerated = match stored {
@@ -291,15 +349,12 @@ where
                 .map(LocalHipStr::from)
                 .collect();
               let fk_name = LocalHipStr::from(format!("{}_fkey", column.name.name.as_str()));
-              constraint_li.push(ConstraintMeta {
-                name: fk_name.clone(),
-                pg_oid: NonZeroU32::MIN,
-                kind: ConstraintKind::ForeignKey,
-                conenforced: true,
-                conperiod: false,
-                col_li: vec![col_id],
-                expr_raw: None,
-              });
+              constraint_li.push(ParsedConstraint::new(
+                fk_name.clone(),
+                ConstraintKind::ForeignKey,
+                vec![col_id],
+                None,
+              ));
               fk_li.push(ForeignKey {
                 name: fk_name,
                 col_li: vec![col_id],
@@ -345,18 +400,15 @@ where
           Constraint::Unique => unique_li.push((key_li, explicit_name)),
           Constraint::Check(expr_id) => {
             let expr_sql = arena.expr(*expr_id).span().slice(sql);
-            constraint_li.push(ConstraintMeta {
-              name: LocalHipStr::from(
+            constraint_li.push(ParsedConstraint::new(
+              LocalHipStr::from(
                 explicit_name
                   .unwrap_or_else(|| format!("{table_name}_check_{}", constraint_li.len())),
               ),
-              pg_oid: NonZeroU32::MIN,
-              kind: ConstraintKind::Check,
-              conenforced: true,
-              conperiod: false,
-              col_li: Vec::new(),
-              expr_raw: Some(expr_sql.as_bytes().to_vec()),
-            });
+              ConstraintKind::Check,
+              Vec::new(),
+              Some(expr_sql.as_bytes().to_vec()),
+            ));
           }
           Constraint::References {
             table,
@@ -371,15 +423,12 @@ where
             let fk_name = LocalHipStr::from(
               explicit_name.unwrap_or_else(|| format!("{table_name}_fkey_{}", fk_li.len())),
             );
-            constraint_li.push(ConstraintMeta {
-              name: fk_name.clone(),
-              pg_oid: NonZeroU32::MIN,
-              kind: ConstraintKind::ForeignKey,
-              conenforced: true,
-              conperiod: false,
-              col_li: key_li.clone(),
-              expr_raw: None,
-            });
+            constraint_li.push(ParsedConstraint::new(
+              fk_name.clone(),
+              ConstraintKind::ForeignKey,
+              key_li.clone(),
+              None,
+            ));
             fk_li.push(ForeignKey {
               name: fk_name,
               col_li: key_li,
@@ -439,21 +488,17 @@ where
         col.not_null = true;
       }
     }
-    constraint_li.push(ConstraintMeta {
-      name: LocalHipStr::from(table_pk_name.unwrap_or_else(|| format!("{table_name}_pkey"))),
-      pg_oid: NonZeroU32::MIN,
-      kind: ConstraintKind::PrimaryKey,
-      conenforced: true,
-      conperiod: false,
-      col_li: pk_li,
-      expr_raw: None,
-    });
+    constraint_li.push(ParsedConstraint::new(
+      LocalHipStr::from(table_pk_name.unwrap_or_else(|| format!("{table_name}_pkey"))),
+      ConstraintKind::PrimaryKey,
+      pk_li,
+      None,
+    ));
   }
   for col in &column_li {
     if col.not_null {
-      constraint_li.push(ConstraintMeta::not_null(
+      constraint_li.push(ParsedConstraint::not_null(
         &format!("{}_{}_not_null", table_name, col.name.as_str()),
-        NonZeroU32::MIN,
         vec![col.col_id],
       ));
     }
@@ -488,15 +533,12 @@ where
       .collect::<Vec<_>>()
       .join("_");
     let index_name = explicit_name.unwrap_or_else(|| format!("{table_name}_u{suffix}"));
-    constraint_li.push(ConstraintMeta {
-      name: LocalHipStr::from(index_name.as_str()),
-      pg_oid: NonZeroU32::MIN,
-      kind: ConstraintKind::Unique,
-      conenforced: true,
-      conperiod: false,
-      col_li: key_li.clone(),
-      expr_raw: None,
-    });
+    constraint_li.push(ParsedConstraint::new(
+      LocalHipStr::from(index_name.as_str()),
+      ConstraintKind::Unique,
+      key_li.clone(),
+      None,
+    ));
     let mut index = IndexMeta::new(IndexId::new(0), index_name.as_str(), 0, key_li);
     index.unique = true;
     index_li.push(index);

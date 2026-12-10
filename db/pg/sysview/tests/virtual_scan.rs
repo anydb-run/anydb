@@ -11,7 +11,7 @@ use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_plan::{SchemaSnapshot, TableSnapshot};
 use anydb_sysview::{
   Lookup, MetaSource, OID_START, SnapshotSource, SysContext, SysPredicate, UsageCounter,
-  UsageSnapshot, VirtualSysTableScan, relation, relation_in, snapshot_oid_map,
+  UsageSnapshot, VirtualSysTableScan, relation, relation_in,
 };
 use hipstr::LocalHipStr;
 
@@ -163,9 +163,15 @@ fn pg_constraint_supports_pg17_not_null_row() {
     Vec::new(),
   );
   let ctx = SysContext::new(session(), 1_700_000_000, 4242);
-  let constraint_oid = snapshot_oid_map(&source, &ctx)
-    .constraint(TenantId::new(1), DatabaseId::new(1), 16_400, 0)
-    .expect("constraint oid");
+  let constraint_oid = source
+    .table_at(TenantId::new(1), DatabaseId::new(1), 0)
+    .expect("table")
+    .meta
+    .constraint_li
+    .first()
+    .expect("constraint")
+    .pg_oid
+    .get();
   let row_li = row_li_for(
     "pg_catalog",
     "pg_constraint",

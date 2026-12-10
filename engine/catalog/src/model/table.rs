@@ -339,13 +339,6 @@ impl ConstraintMeta {
       expr_raw: None,
     }
   }
-
-  /// Sets the explicit PostgreSQL constraint OID.
-  #[must_use]
-  pub const fn with_pg_oid(mut self, pg_oid: NonZeroU32) -> Self {
-    self.pg_oid = pg_oid;
-    self
-  }
 }
 
 /// One `pg_class` table row and its physical placement.
@@ -438,6 +431,14 @@ impl TableMeta {
   /// Decodes a full descriptor, ignoring any optional dialect extension.
   pub fn decode(raw: &[u8]) -> Result<Self> {
     codec::decode_table_meta(raw)
+  }
+
+  /// Decodes only the published version from a stored descriptor.
+  ///
+  /// The body format byte is validated, but the payload is never
+  /// materialized, so a version fence costs one header read.
+  pub fn decode_version(raw: &[u8]) -> Result<u64> {
+    codec::decode_table_version(raw)
   }
 
   /// Decodes a full descriptor and its optional dialect extensions.

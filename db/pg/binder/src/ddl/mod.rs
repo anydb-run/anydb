@@ -34,6 +34,9 @@ use util::{
 /// Declared SQL type, optional array element type and optional enum OID.
 type ColumnType = (SqlType, Option<SqlType>, Option<u32>);
 
+/// First OID the offline builder hands out; reserved at compile time.
+const FIRST_BINDER_OID: NonZeroU32 = NonZeroU32::new(FIRST_USER_OID + 10_000).unwrap();
+
 fn hip(text: impl AsRef<str>) -> LocalHipStr<'static> {
   LocalHipStr::from(String::from(text.as_ref()))
 }
@@ -77,14 +80,16 @@ impl Builder {
       next_table: 1,
       next_index: 1,
       next_view: 1,
-      next_oid: NonZeroU32::new(FIRST_USER_OID + 10_000).expect("first user OID is non-zero"),
+      next_oid: FIRST_BINDER_OID,
     }
   }
 
-  pub(super) fn alloc_oid(&mut self) -> NonZeroU32 {
+  pub(super) fn alloc_oid(&mut self) -> Result<NonZeroU32> {
     let oid = self.next_oid;
-    self.next_oid = oid.checked_add(1).unwrap_or(oid);
-    oid
+    self.next_oid = oid.checked_add(1).ok_or(Error::InvalidParameter(
+      "offline binder OID space exhausted",
+    ))?;
+    Ok(oid)
   }
 
   pub(super) fn build(mut self, sql: &str) -> Result<SchemaSnapshot> {

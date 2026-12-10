@@ -6,7 +6,7 @@
 //! constants: identifier folding, the namespace model and the default null
 //! placement of `ORDER BY`.
 
-use core::{iter, marker::PhantomData, num::NonZeroU32, ops::Range};
+use core::{iter, marker::PhantomData, ops::Range};
 
 use anydb_base::{ColId, DatabaseId, EngineKind, PrivFlag, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ReplicaIdentity};
@@ -185,7 +185,10 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
   }
 
   /// Resolves the catalog policy of every sequence occurrence.
-  pub(super) fn sequence_meta_li(&self, call_li: &[SequenceCall]) -> Vec<SequenceMeta> {
+  ///
+  /// `None` marks a name the binder snapshot does not hold; the executor then
+  /// applies its own default policy instead of a fabricated catalog row.
+  pub(super) fn sequence_meta_li(&self, call_li: &[SequenceCall]) -> Vec<Option<SequenceMeta>> {
     call_li
       .iter()
       .map(|call| self.sequence_meta_of(&call.name))
@@ -193,10 +196,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
   }
 
   /// Resolves one sequence name against the effective search path.
-  ///
-  /// An unresolved name keeps the default policy so a binder snapshot that
-  /// omits sequences still produces a runnable plan.
-  fn sequence_meta_of(&self, name: &str) -> SequenceMeta {
+  fn sequence_meta_of(&self, name: &str) -> Option<SequenceMeta> {
     for schema_name in self
       .ctx
       .search_path
@@ -208,19 +208,10 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         continue;
       };
       if let Some(meta) = self.catalog.sequence_by_name(schema.schema_id, name) {
-        return meta.clone();
+        return Some(meta.clone());
       }
     }
-    SequenceMeta {
-      pg_oid: NonZeroU32::MIN,
-      schema_id: SchemaId::new(0),
-      name: LocalHipStr::from(name),
-      start: 1,
-      increment: 1,
-      min_value: i64::MIN,
-      max_value: i64::MAX,
-      cycle: false,
-    }
+    None
   }
 
   /// Lowers one shared IR statement into a flat plan.

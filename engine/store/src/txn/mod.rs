@@ -54,7 +54,7 @@ pub struct SqlTxn<B: KvClient = TiKvClient> {
   stmt_ts: Option<u64>,
   depth: u16,
   write: Option<Box<TxnWriteState>>,
-  savepoints: Option<Box<SavepointLog>>,
+  savepoint_log: Option<Box<SavepointLog>>,
   notice_li: Vec<Notice>,
   usage: TxnUsageBuf,
   outer_lock_lost: bool,
@@ -143,7 +143,7 @@ impl<B: KvClient> SqlTxn<B> {
       stmt_ts: None,
       depth: 0,
       write: None,
-      savepoints: None,
+      savepoint_log: None,
       notice_li: Vec::new(),
       usage: TxnUsageBuf::new(),
       outer_lock_lost: false,
@@ -163,9 +163,9 @@ impl<B: KvClient> SqlTxn<B> {
   }
 
   /// Lazily allocates the savepoint stack of the first savepoint.
-  fn savepoints(&mut self) -> &mut SavepointLog {
+  fn savepoint_log(&mut self) -> &mut SavepointLog {
     self
-      .savepoints
+      .savepoint_log
       .get_or_insert_with(|| Box::new(SavepointLog::new()))
   }
 
@@ -364,7 +364,7 @@ impl<B: KvClient> SqlTxn<B> {
     self.guard()?;
     if !self.can_pipeline() {
       return Err(Error::Unsupported(
-        "pipelined flush requires an optimistic transaction without locks or savepoints",
+        "pipelined flush requires an optimistic transaction without locks or a savepoint",
       ));
     }
     let overlay = self.take_overlay();
@@ -610,7 +610,7 @@ impl<B: KvClient> SqlTxn<B> {
       return;
     }
     if let Some(log) = self
-      .savepoints
+      .savepoint_log
       .as_deref_mut()
       .and_then(|state| state.overlay_log.get_mut(self.depth as usize))
     {
@@ -621,7 +621,7 @@ impl<B: KvClient> SqlTxn<B> {
   /// Grows the per-depth undo logs so `depth` exists.
   fn ensure_depth_log(&mut self, depth: u16) {
     let need = usize::from(depth).saturating_add(1);
-    let state = self.savepoints();
+    let state = self.savepoint_log();
     while state.overlay_log.len() < need {
       state.overlay_log.push(HashSet::new());
     }
@@ -632,7 +632,7 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Drops every undo-log entry.
   fn clear_log(&mut self) {
-    if let Some(state) = self.savepoints.as_deref_mut() {
+    if let Some(state) = self.savepoint_log.as_deref_mut() {
       state.overlay_log.clear();
       state.overlay_log.push(HashSet::new());
       state.lock_mode_log.clear();
@@ -711,14 +711,13 @@ impl<B: KvClient> SqlTxn<B> {
   /// Drops every local savepoint and read-set artefact.
   fn clear_local(&mut self) {
     self.write = None;
-    self.savepoints = None;
+    self.savepoint_log = None;
     self.notice_li.clear();
     // Fences guard the descriptor versions the finished transaction read. A
     // restarted transaction binds fresh descriptors, so the old fences must not
     // re-validate the post-DDL commit against a stale version.
     self.schema_fence_li.clear();
     self.usage.rollback();
-    self.clear_log();
     self.depth = 0;
     self.outer_lock_lost = false;
     self.stmt_ts = None;

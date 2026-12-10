@@ -367,59 +367,6 @@ impl<B: KvClient> Catalog<B> {
     Ok(Some(Rc::clone(&cached.meta)))
   }
 
-  /// Resolves one table name through the lazy name cache.
-  ///
-  /// A cold miss scans the schema namespace once and records both the resolved
-  /// identifier and the absence of a name, so a repeated lookup of a missing
-  /// table never rescans the directory.
-  pub async fn lookup_table_by_name(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    schema_id: SchemaId,
-    name: &str,
-    budget: TimeoutBudget,
-  ) -> Result<Option<TableMeta>> {
-    match self
-      .cache
-      .name_lookup(tenant_id.get(), db_id.get(), schema_id.get(), name)
-    {
-      Some(Some(table_id)) => {
-        return Ok(
-          self
-            .get_table_rc(tenant_id, db_id, schema_id, table_id, budget)
-            .await?
-            .map(|meta| (*meta).clone()),
-        );
-      }
-      Some(None) => return Ok(None),
-      None => {}
-    }
-    // Capture the name-hint generation before the scan. A committed DDL that
-    // clears the hints while this scan is in flight must not be hidden by a
-    // stale positive or negative entry written afterwards.
-    let generation = self.cache.name_generation();
-    let begin = obj_schema_prefix(tenant_id.get(), db_id.get(), schema_id.get());
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
-    let pair_li = self.scan_raw(begin, end, budget).await?;
-    for (_, raw) in pair_li {
-      let meta = TableMeta::decode(&raw)?;
-      if meta.name.as_str() == name {
-        self.cache.name_remember_if_generation(
-          (tenant_id.get(), db_id.get(), schema_id.get(), name),
-          meta.table_id,
-          generation,
-        );
-        return Ok(Some(meta));
-      }
-    }
-    self.cache.name_remember_absent_if_generation(
-      (tenant_id.get(), db_id.get(), schema_id.get(), name),
-      generation,
-    );
-    Ok(None)
-  }
-
   /// Lists every table descriptor belonging to `(tenant_id, db_id)`.
   pub async fn list_table_li(
     &self,

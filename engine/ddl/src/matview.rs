@@ -10,7 +10,7 @@
 //! flushes the minimal difference in bounded transactions instead of buffering
 //! either full snapshot.
 
-use core::{cmp::Ordering, fmt::Display, future::Future, mem::take};
+use core::{cmp::Ordering, future::Future, mem::take};
 use std::collections::VecDeque;
 
 use anydb_base::{ColId, TimeoutBudget};
@@ -314,10 +314,7 @@ pub async fn refresh_full<H: MatViewHost>(
   view: &mut MatView,
   staging_phys_table_id: i64,
   budget: TimeoutBudget,
-) -> Result<FullRefreshOutcome>
-where
-  H::Error: Display,
-{
+) -> Result<FullRefreshOutcome> {
   if staging_phys_table_id == view.phys_table_id {
     return Err(Error::InvalidMatView(
       "staging table must differ from the visible table",
@@ -354,10 +351,7 @@ pub async fn refresh_concurrently<H: MatViewHost>(
   view: &mut MatView,
   snapshot_phys_table_id: i64,
   budget: TimeoutBudget,
-) -> Result<ConcurrentRefreshOutcome>
-where
-  H::Error: Display,
-{
+) -> Result<ConcurrentRefreshOutcome> {
   let spec = validate_concurrent(view)?.spec();
   if snapshot_phys_table_id == view.phys_table_id {
     return Err(Error::InvalidMatView(

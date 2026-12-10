@@ -478,6 +478,10 @@ pub(super) async fn exec_alter_table<B: KvClient>(
                   .eq_ignore_ascii_case(parent_con.name.as_str())
               })
             {
+              let pg_oid = engine
+                .alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget)
+                .await
+                .map_err(store_diag)?;
               child_embed
                 .meta
                 .constraint_li
@@ -485,6 +489,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
                   &parent_meta,
                   &child_embed.meta,
                   parent_con,
+                  pg_oid,
                 ));
             }
           }

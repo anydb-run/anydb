@@ -1,5 +1,7 @@
 //! ALTER rename, schema move and sequence option DDL.
 
+use core::num::NonZeroU32;
+
 use anydb_kv::KvClient;
 
 use super::{
@@ -511,12 +513,15 @@ pub(super) fn remap_index_for_child(
   out
 }
 
+/// Copies a parent constraint onto a partition child under a fresh OID.
 pub(super) fn remap_constraint_for_child(
   parent: &TableMeta,
   child: &TableMeta,
   constraint: &ConstraintMeta,
+  pg_oid: NonZeroU32,
 ) -> ConstraintMeta {
   let mut out = constraint.clone();
+  out.pg_oid = pg_oid;
   out.col_li = constraint
     .col_li
     .iter()

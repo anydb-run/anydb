@@ -94,9 +94,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     None
   }
 
-  /// Finds a constraint by its derived PostgreSQL OID.
+  /// Finds a constraint by its stored PostgreSQL OID.
   pub(super) fn find_constraint(&self, oid: u32) -> Option<(String, TableMeta, ConstraintMeta)> {
-    let oid_map = snapshot_oid_map(self.source, self.ctx);
     for (tenant, db) in self.ctx.scope_li(self.source) {
       let mut index = 0;
       while let Some(table) = self.source.table_at(tenant, db, index) {
@@ -104,11 +103,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           .meta
           .constraint_li
           .iter()
-          .enumerate()
-          .find(|(slot, _)| {
-            oid_map.constraint(tenant, db, table.meta.pg_oid, *slot as u32) == Some(oid)
-          })
-          .map(|(_, constraint)| constraint.clone());
+          .find(|constraint| constraint.pg_oid.get() == oid)
+          .cloned();
         if let Some(found) = found {
           let schema = self
             .source

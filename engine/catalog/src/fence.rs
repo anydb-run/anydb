@@ -1,9 +1,9 @@
 //! Commit-time schema fence shared with the transaction router.
 //!
 //! `engine/store` cannot depend on `engine/ddl`, so the fence lives here in the
-//! catalog layer both sides already link. The interface is static: one
-//! zero-sized [`CatalogFence`] reads the latest descriptor from the caller's
-//! backend without a trait object or a cross-thread handle.
+//! catalog layer both sides already link. The interface is static: the
+//! [`SchemaFence`] identity and one free function read the latest descriptor
+//! from the caller's backend without a trait object or a cross-thread handle.
 
 use std::time::Instant;
 

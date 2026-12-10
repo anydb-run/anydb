@@ -129,18 +129,14 @@ pub(super) fn depend_row_li<S: MetaSource>(
     let mut table_index = 0;
     while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
       let index_li = effective_index_li(&table, &oid_map);
-      for (slot, constraint) in table.meta.constraint_li.iter().enumerate() {
+      for constraint in &table.meta.constraint_li {
         if !matches!(
           constraint.kind,
           ConstraintKind::PrimaryKey | ConstraintKind::Unique
         ) {
           continue;
         }
-        let Some(con_oid) =
-          oid_map.constraint(scope.tenant, scope.db, table.meta.pg_oid, slot as u32)
-        else {
-          continue;
-        };
+        let con_oid = constraint.pg_oid.get();
         let index_oid = index_li
           .iter()
           .find(|(index, _)| {

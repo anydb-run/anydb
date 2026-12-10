@@ -72,7 +72,8 @@ pub struct SequencePlan {
   /// Pseudocolumn occurrences in projection order.
   pub call_li: Vec<SequenceCall>,
   /// Catalog policy of every occurrence, index-aligned with `call_li`.
-  pub meta_li: Vec<SequenceMeta>,
+  /// `None` means the binder snapshot omitted the sequence.
+  pub meta_li: Vec<Option<SequenceMeta>>,
 }
 
 impl SequencePlan {

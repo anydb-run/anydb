@@ -1,6 +1,6 @@
 //! Shared storage-host seams for deferred range destruction.
 
-use core::future::Future;
+use core::{fmt::Display, future::Future};
 
 use anydb_base::TimeoutBudget;
 
@@ -11,7 +11,7 @@ use anydb_base::TimeoutBudget;
 /// start; the final commit timestamp is written back after the commit.
 pub trait DestroyHost {
   /// Failure raised while enqueueing one destroy request.
-  type Error;
+  type Error: Display;
 
   /// Enqueues one physical table range for safe-point gated destruction.
   fn enqueue_destroy(

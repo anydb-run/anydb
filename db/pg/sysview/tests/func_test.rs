@@ -8,7 +8,7 @@ use anydb_pg_err::OidMap;
 use anydb_plan::SchemaSnapshot;
 use anydb_sysview::{
   AdvisoryLockState, MetaSource, SessionAuth, SnapshotSource, SysContext, SysFuncEval,
-  UsageCounter, UsageSnapshot, snapshot_oid_map,
+  UsageCounter, UsageSnapshot,
 };
 
 const DDL: &str = "CREATE TABLE public.orders (id bigint NOT NULL, name text);";
@@ -276,9 +276,13 @@ fn catalog_definition_function_delegate_to_gen() {
   let session =
     SessionAuth::database_scoped(tenant, db, RoleId::new(10), "anydb", "tenant_a", "alice");
   let ctx = SysContext::new(session, 1_700_000_000, 4242);
-  let constraint_oid = snapshot_oid_map(&source, &ctx)
-    .constraint(tenant, db, table.meta.pg_oid, 0)
-    .expect("constraint oid");
+  let constraint_oid = table
+    .meta
+    .constraint_li
+    .first()
+    .expect("constraint")
+    .pg_oid
+    .get();
   let mut eval = SysFuncEval::new(&ctx, &source);
 
   let indexdef = eval
