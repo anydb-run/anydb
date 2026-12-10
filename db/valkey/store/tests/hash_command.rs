@@ -187,15 +187,17 @@ fn inline_hash_promotes_at_the_metadata_byte_limit() {
     1
   );
   let external = f.meta(b"h").unwrap();
-  assert_eq!(external.exact_len, -1);
+  // Promotion moves the field rows out but keeps the cardinality inline until
+  // the writer conflict or the split threshold promotes it.
+  assert_eq!(external.exact_len, 64);
+  assert_eq!(external.len_mode, 0);
   assert_ne!(external.version, inline.version);
   assert!(f.row(external.version, b"f00").is_some());
   assert!(f.row(external.version, b"f63").is_some());
-
-  let counter_li = f.counter_li(external.version);
-  assert_eq!(counter_li.len(), usize::from(COUNTER_SHARD_CNT));
-  assert_eq!(counter_li.iter().sum::<u64>(), 64);
-  assert!(counter_li.iter().filter(|value| **value > 0).count() > 1);
+  assert_eq!(
+    f.counter_li(external.version),
+    vec![0; usize::from(COUNTER_SHARD_CNT)]
+  );
   assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 64);
 }
 
@@ -210,9 +212,10 @@ fn inline_hash_promotes_at_the_value_byte_limit() {
     1
   );
   let external = f.meta(b"h").unwrap();
-  assert_eq!(external.exact_len, -1);
+  assert_eq!(external.exact_len, 1);
+  assert_eq!(external.len_mode, 0);
   assert!(f.row(external.version, b"a").is_some());
-  assert_eq!(f.counter_li(external.version).iter().sum::<u64>(), 1);
+  assert_eq!(f.counter_li(external.version).iter().sum::<u64>(), 0);
 }
 
 #[test]
@@ -227,7 +230,8 @@ fn oversized_field_and_value_promote_to_external_rows() {
     1
   );
   let external = f.meta(b"h").unwrap();
-  assert_eq!(external.exact_len, -1);
+  assert_eq!(external.exact_len, 1);
+  assert_eq!(external.len_mode, 0);
   assert!(f.row(external.version, &field).is_some());
   assert_eq!(
     block_on(f.store.hget(b"h", &field)).unwrap(),
@@ -341,9 +345,11 @@ fn external_hash_updates_survive_and_keep_counters() {
     Some(b"new".to_vec())
   );
   assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 71);
-  assert_eq!(f.counter_li(version).iter().sum::<u64>(), 71);
+  assert_eq!(f.meta(b"h").unwrap().exact_len, 71);
+  assert_eq!(f.counter_li(version).iter().sum::<u64>(), 0);
   assert_eq!(block_on(f.store.hdel(b"h", &[b"f70".to_vec()])).unwrap(), 1);
   assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 70);
+  assert_eq!(f.meta(b"h").unwrap().exact_len, 70);
 }
 
 #[test]

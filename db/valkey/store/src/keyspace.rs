@@ -161,7 +161,12 @@ impl ValkeyKeyspace {
     Ok((prefix, end))
   }
 
-  /// Accepts only a half-open range inside one reserved tenant system prefix.
+  /// Accepts only a half-open range inside one tenant's reserved system prefix.
+  ///
+  /// The fixed head of every system layout carries the owning tenant, so a
+  /// range must stay between `prefix || tenant_id` and
+  /// `prefix || (tenant_id + 1)`. Without that inner bound a range rooted at one
+  /// tenant could scan another tenant's rows sharing the same reserved prefix.
   pub fn guard_system_range(
     &self,
     tenant_id: TenantId,
@@ -173,7 +178,19 @@ impl ValkeyKeyspace {
     let Some((reserved, reserved_end)) = system_prefix_of(prefix) else {
       return Err(Error::Namespace);
     };
-    if reserved != prefix || begin < prefix || begin >= end || end > reserved_end {
+    if reserved != prefix {
+      return Err(Error::Namespace);
+    }
+    let mut tenant_begin = prefix.to_vec();
+    tenant_begin.extend_from_slice(&tenant_id.get().to_be_bytes());
+    let tenant_end = if tenant_id.get() == u64::MAX {
+      reserved_end.to_vec()
+    } else {
+      let mut bound = prefix.to_vec();
+      bound.extend_from_slice(&(tenant_id.get() + 1).to_be_bytes());
+      bound
+    };
+    if begin < tenant_begin.as_slice() || begin >= end || end > tenant_end.as_slice() {
       return Err(Error::Namespace);
     }
     Ok(())

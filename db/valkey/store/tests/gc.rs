@@ -7,10 +7,10 @@ use core::{
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_ddl::{GcQueue, GcTask as DdlGcTask, valkey_version_range};
-use anydb_kv::{MockCluster, MockTiKvClient, TiKvTxn, TxnCfg};
+use anydb_kv::{KvError, MockCluster, MockTiKvClient, TiKvTxn, TxnCfg};
 use anydb_valkey_store::{
-  Expire, GC_RANGE_SCAN_LIMIT, GcDrain, GcTask, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace,
-  ValkeyStore, chunk_key, decode_meta, gc_key, meta_key,
+  DEFERRED_EXPIRE_MAX, Expire, GC_RANGE_SCAN_LIMIT, GcDrain, GcTask, STRING_CHUNK_BYTES, SetCfg,
+  ValkeyKeyspace, ValkeyStore, chunk_key, decode_meta, gc_key, meta_key,
 };
 
 thread_local! {
@@ -319,4 +319,62 @@ fn drain_with_zero_budget_is_a_noop() {
   let drain = block_on(store.drain_gc(0)).unwrap();
   assert_eq!(drain, GcDrain::default());
   assert!(chunk_value(&cluster, &keyspace, version, 0).is_some());
+}
+
+#[test]
+fn failed_copy_queues_a_fallback_gc_task() {
+  let (store, cluster, keyspace) = store();
+  let value = vec![b'a'; STRING_CHUNK_BYTES + 8];
+  block_on(store.set(b"src", &value, SetCfg::default())).unwrap();
+  // The next prewrite fails, so the copy aborts after allocating its target
+  // version. The failure path must enqueue that version for GC.
+  cluster.inject_prewrite_error(KvError::Conflict);
+  assert!(block_on(store.copy(b"src", b"dst", false)).is_err());
+  assert!(block_on(store.get(b"dst")).unwrap().is_none());
+  let drain = block_on(store.drain_gc(8)).unwrap();
+  assert_eq!(drain.task_cnt, 1);
+  assert_eq!(block_on(store.get(b"src")).unwrap(), Some(value));
+  let _ = keyspace;
+}
+
+#[test]
+fn deferred_expiry_is_deduplicated_and_bounded() {
+  let (store, cluster, ..) = store();
+  let base = now_ms();
+  let cnt = DEFERRED_EXPIRE_MAX + 76;
+  let key_li: Vec<Vec<u8>> = (0..cnt).map(|idx| format!("k{idx}").into_bytes()).collect();
+  for key in &key_li {
+    block_on(store.set(
+      key,
+      b"v",
+      SetCfg {
+        expire: Some(Expire::Px(1)),
+        ..SetCfg::default()
+      },
+    ))
+    .unwrap();
+  }
+  set_now(base + 2);
+  // Repeating one key must not enqueue it twice.
+  for _ in 0..10 {
+    assert!(block_on(store.get(b"k0")).unwrap().is_none());
+  }
+  for key in &key_li {
+    assert!(block_on(store.get(key)).unwrap().is_none());
+  }
+  let ts = cluster.tso_one();
+  let before = cluster
+    .key_li()
+    .iter()
+    .filter(|key| cluster.get_value(key, ts).is_some())
+    .count();
+  block_on(store.drain_gc(cnt)).unwrap();
+  let ts = cluster.tso_one();
+  let after = cluster
+    .key_li()
+    .iter()
+    .filter(|key| cluster.get_value(key, ts).is_some())
+    .count();
+  // Only the bounded queue is purged; the remaining keys wait for a later drain.
+  assert_eq!(before - after, DEFERRED_EXPIRE_MAX);
 }

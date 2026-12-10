@@ -78,9 +78,6 @@ pub enum Error {
   /// A bitmap bit offset leaves the 512 MiB address space.
   #[error("valkey bit offset is out of range")]
   BitOffset,
-  /// A bitmap chunk row is malformed or has an unexpected length.
-  #[error("corrupt valkey bitmap chunk")]
-  CorruptBitmap,
   /// A HyperLogLog register payload is malformed.
   #[error("corrupt valkey hyperloglog payload")]
   CorruptHll,

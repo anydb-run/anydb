@@ -23,6 +23,7 @@ pub(crate) enum SetOp {
   Diff,
 }
 
+use crate::store_ctx::MetaDst;
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `SINTER`: members present in every input set.
   pub async fn sinter(&self, key_li: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
@@ -91,7 +92,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let cnt = u64::try_from(member_li.len()).map_err(|_| Error::TooLarge)?;
     let dst_meta = self.set_load_dst_view(&view, dst, &mut mutation_li).await?;
     self
-      .set_store(dst, dst_meta.as_ref(), member_li, 0, &mut mutation_li)
+      .set_store(
+        &txn,
+        dst,
+        MetaDst {
+          old: dst_meta.as_ref(),
+          expire_at_ms: 0,
+        },
+        member_li,
+        &mut mutation_li,
+      )
       .await?;
     self.finish_txn(txn, mutation_li).await?;
     Ok(cnt)

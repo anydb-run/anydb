@@ -559,7 +559,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(false);
     }
-    let version = self.next_version_from_txn(Some(&src_meta)).await?;
+    let version = self.next_version(&txn, Some(&src_meta)).await?;
     if dst_meta
       .as_ref()
       .is_some_and(|meta| version <= meta.version)
@@ -575,13 +575,21 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     // empty and only cost one `SCAN` round trip. An external container is
     // copied page by page in bounded transactions; the target metadata row is
     // written last, so no reader ever observes a half-copied container.
-    if src_meta.owns_external_rows() {
-      self
-        .copy_version_rows(&view, src_meta.version, version)
-        .await?;
+    if src_meta.owns_external_rows()
+      && let Err(err) = self
+        .copy_version_row_li(&view, src_meta.version, version)
+        .await
+    {
+      // Rows already pre-committed by earlier pages must not leak.
+      self.enqueue_gc_version(version).await?;
+      return Err(err);
     }
     self.push_meta(dst, &copied, &mut mutation_li)?;
-    self.finish_txn(txn, mutation_li).await?;
+    if let Err(err) = self.finish_txn(txn, mutation_li).await {
+      // A conflicting metadata commit leaves the copied rows unreachable.
+      self.enqueue_gc_version(version).await?;
+      return Err(err);
+    }
     Ok(true)
   }
 
@@ -680,7 +688,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(true)
   }
 
-  async fn copy_version_rows(
+  async fn copy_version_row_li(
     &self,
     view: &View<'_, B>,
     src_version: u64,

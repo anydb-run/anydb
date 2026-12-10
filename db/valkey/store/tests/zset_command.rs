@@ -286,7 +286,7 @@ fn inline_container_promotes_past_the_byte_cap() {
   block_on(f.store.zadd(b"z", &more, ZAddCfg::default())).unwrap();
   let meta = f.meta(b"z").unwrap();
   assert_eq!(meta.encoding_tag(), 1);
-  assert_eq!(meta.exact_len, -1);
+  assert_eq!(meta.exact_len, 23);
   assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 23);
   assert_eq!(f.tag_pair_li(meta.version, SubTag::Index).len(), 23);
   assert_eq!(f.tag_pair_li(meta.version, SubTag::Data).len(), 23);
@@ -393,9 +393,11 @@ fn ttl_expiry_drops_the_container_and_queues_gc() {
   assert_eq!(meta.encoding_tag(), 1);
   assert!(block_on(f.store.expire(b"z", 1)).unwrap());
   set_now(now_ms() + 2_000);
+  // The read path reports zero and defers cleanup to the GC drain.
   assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 0);
-  assert!(f.meta(b"z").is_none());
+  assert!(f.meta(b"z").is_some());
   drain_all(&f.store);
+  assert!(f.meta(b"z").is_none());
   assert!(f.tag_pair_li(meta.version, SubTag::Index).is_empty());
   set_now(1_700_000_000_000);
 }

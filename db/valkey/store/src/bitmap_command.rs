@@ -38,7 +38,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     set_byte_bit(&mut next, (offset % 8) as u32, value);
     let version = match &meta {
       Some(meta) => meta.version,
-      None => self.next_version_from_txn(None).await?,
+      None => self.next_version(&txn, None).await?,
     };
     let expire_at_ms = meta.as_ref().map_or(0, |meta| meta.expire_at_ms);
     write_span(
@@ -119,11 +119,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// `BITPOS`: finds the first zero or one bit inside an optional range.
+  ///
+  /// The range end is optional because Valkey distinguishes `BITPOS key 0
+  /// start` from `BITPOS key 0 start -1`: an omitted end searches to the end of
+  /// the string and reports `len * 8` for an all-ones string, while an explicit
+  /// `-1` end reports `-1`.
   pub async fn bit_pos(
     &self,
     key: &[u8],
     bit: bool,
-    range: Option<(i64, i64)>,
+    range: Option<(i64, Option<i64>)>,
     unit: BitUnit,
   ) -> Result<i64> {
     let view = self.snapshot_view().await?;
@@ -134,9 +139,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     check_string(&meta)?;
     let len = usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
-    let implicit = range.is_none();
+    let implicit = range.as_ref().is_none_or(|(_, end)| end.is_none());
     let bound = match range {
-      Some(_) => bit_range(len, range, unit),
+      Some((start, Some(end))) => bit_range(len, Some((start, end)), unit),
+      Some((start, None)) => bit_range(len, Some((start, i64::MAX)), unit),
       None => full_bit_range(len),
     };
     let Some((first, last)) = bound else {

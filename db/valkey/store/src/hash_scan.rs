@@ -37,6 +37,7 @@ pub struct HScanCursor {
   pub field: Option<Vec<u8>>,
 }
 
+use crate::store_ctx::MetaDst;
 impl HScanCursor {
   /// Cursor that starts a fresh scan.
   #[inline]
@@ -99,6 +100,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     let now = self.now_ms(&view);
     let ctx = HashViewCtx {
+      txn: &txn,
       view: &view,
       key,
       meta: &meta,
@@ -131,9 +133,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(empty_rand(cfg));
     };
     let now = self.now_ms(&view);
-    let live = self
-      .hash_all_live(&view, key, &meta, now, &mut mutation_li)
-      .await?;
+    let ctx = HashViewCtx {
+      txn: &txn,
+      view: &view,
+      key,
+      meta: &meta,
+      now,
+    };
+    let live = self.hash_all_live(&ctx, &mut mutation_li).await?;
     self.finish_txn(txn, mutation_li).await?;
     let live: Vec<HashField> = live
       .into_iter()
@@ -188,10 +195,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if changed || live.is_empty() {
       self
         .hash_store(
+          ctx.txn,
           ctx.key,
-          Some(ctx.meta),
+          MetaDst {
+            old: Some(ctx.meta),
+            expire_at_ms: ctx.meta.expire_at_ms,
+          },
           live.clone(),
-          ctx.meta.expire_at_ms,
           mutation_li,
         )
         .await?;
@@ -303,8 +313,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
     }
     if !delta_by_slot.is_empty() {
+      if ctx.meta.len_mode != 0 {
+        self.share_meta(ctx.key, mutation_li);
+      }
       self
-        .hash_counter_update(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
+        .counter_apply(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
         .await?;
     }
     let cursor = if exhausted {

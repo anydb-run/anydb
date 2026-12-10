@@ -63,7 +63,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let meta = meta.as_ref().ok_or(Error::CorruptMeta)?;
       chunk_li.insert(0, self.read_value_view(&view, meta).await?);
     }
-    let want = wanted_chunk_li(op_li)?;
+    let new_len = highest_write.map_or(old_len, |last| old_len.max((last / 8 + 1) as usize));
+    let mut want = wanted_chunk_li(op_li)?;
+    // Growing a chunked string past a non-aligned tail rewrites that tail with
+    // zero padding. The tail must be loaded first, otherwise the padding pass
+    // treats it as an all-zero chunk and deletes its original bytes.
+    if chunked && old_len > 0 && !old_len.is_multiple_of(STRING_CHUNK_BYTES) && new_len > old_len {
+      let tail = u32::try_from(old_len / STRING_CHUNK_BYTES).map_err(|_| Error::TooLarge)?;
+      if !want.contains(&tail) {
+        want.push(tail);
+        want.sort_unstable();
+      }
+    }
     if !want.is_empty()
       && let Some(meta) = &meta
     {
@@ -86,11 +97,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     for op in op_li {
       out.push(field_apply(&mut chunk_li, *op, &mut touched)?);
     }
-    if let Some(last) = highest_write {
-      let new_len = old_len.max((last / 8 + 1) as usize);
+    if highest_write.is_some() {
       let version = match &meta {
         Some(meta) => meta.version,
-        None => self.next_version_from_txn(None).await?,
+        None => self.next_version(&txn, None).await?,
       };
       let expire_at_ms = meta.as_ref().map_or(0, |meta| meta.expire_at_ms);
       if !chunked && new_len <= STRING_CHUNK_BYTES {

@@ -7,16 +7,25 @@
 
 use std::collections::VecDeque;
 
-use anydb_kv::{KvClient, MutationEntry};
+use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore,
   store::View,
+  store_ctx::MetaDst,
   zset::{
     ZItem, ZLexBound, ZSET_SWEEP_PAGE, ZScoreBound, zset_data_start, zset_index_decode,
     zset_is_inline, zset_item_sort, zset_lex_range, zset_score_range, zset_sortable_decode,
   },
 };
+
+/// Borrowed state shared by one inline sorted-set trim.
+struct TrimCtx<'a, 'b, B: KvClient + 'static> {
+  txn: &'a TiKvTxn<B>,
+  view: &'a View<'b, B>,
+  key: &'a [u8],
+  meta: &'a ValkeyMeta,
+}
 
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `ZREMRANGEBYSCORE`: removes every element inside the score bounds.
@@ -36,7 +45,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     let removed = if zset_is_inline(&meta) {
       self
-        .zset_trim_inline_score(&view, key, &meta, (min, max), &mut mutation_li)
+        .zset_trim_inline_score(
+          &TrimCtx {
+            txn: &txn,
+            view: &view,
+            key,
+            meta: &meta,
+          },
+          (min, max),
+          &mut mutation_li,
+        )
         .await?
     } else {
       let Some((start, end)) = zset_score_range(self.tenant_id, self.db_id, meta.version, min, max)
@@ -66,7 +84,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     let removed = if zset_is_inline(&meta) {
       self
-        .zset_trim_inline_lex(&view, key, &meta, (min, max), &mut mutation_li)
+        .zset_trim_inline_lex(
+          &TrimCtx {
+            txn: &txn,
+            view: &view,
+            key,
+            meta: &meta,
+          },
+          (min, max),
+          &mut mutation_li,
+        )
         .await?
     } else {
       let Some((start, end)) = zset_lex_range(self.tenant_id, self.db_id, meta.version, min, max)
@@ -96,7 +123,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     let removed = if zset_is_inline(&meta) {
       self
-        .zset_trim_inline_rank(&view, key, &meta, (start, stop), &mut mutation_li)
+        .zset_trim_inline_rank(
+          &TrimCtx {
+            txn: &txn,
+            view: &view,
+            key,
+            meta: &meta,
+          },
+          (start, stop),
+          &mut mutation_li,
+        )
         .await?
     } else {
       let (item_li, meta) = self
@@ -166,10 +202,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       if !popped_li.is_empty() {
         self
           .zset_store(
+            &txn,
             key,
-            Some(&meta),
+            MetaDst {
+              old: Some(&meta),
+              expire_at_ms: meta.expire_at_ms,
+            },
             kept_li,
-            meta.expire_at_ms,
             &mut mutation_li,
           )
           .await?;
@@ -186,14 +225,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   async fn zset_trim_inline_score(
     &self,
-    view: &View<'_, B>,
-    key: &[u8],
-    meta: &ValkeyMeta,
+    ctx: &TrimCtx<'_, '_, B>,
     bound: (ZScoreBound, ZScoreBound),
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<u64> {
     let (min, max) = bound;
-    let item_li = self.zset_item_li(view, meta).await?;
+    let item_li = self.zset_item_li(ctx.view, ctx.meta).await?;
     let total = item_li.len();
     let kept: Vec<ZItem> = item_li
       .into_iter()
@@ -202,7 +239,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let removed = u64::try_from(total - kept.len()).map_err(|_| Error::TooLarge)?;
     if removed > 0 {
       self
-        .zset_store(key, Some(meta), kept, meta.expire_at_ms, mutation_li)
+        .zset_store(
+          ctx.txn,
+          ctx.key,
+          MetaDst {
+            old: Some(ctx.meta),
+            expire_at_ms: ctx.meta.expire_at_ms,
+          },
+          kept,
+          mutation_li,
+        )
         .await?;
     }
     Ok(removed)
@@ -210,14 +256,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   async fn zset_trim_inline_lex(
     &self,
-    view: &View<'_, B>,
-    key: &[u8],
-    meta: &ValkeyMeta,
+    ctx: &TrimCtx<'_, '_, B>,
     bound: (&ZLexBound, &ZLexBound),
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<u64> {
     let (min, max) = bound;
-    let item_li = self.zset_item_li(view, meta).await?;
+    let item_li = self.zset_item_li(ctx.view, ctx.meta).await?;
     let total = item_li.len();
     let kept: Vec<ZItem> = item_li
       .into_iter()
@@ -226,7 +270,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let removed = u64::try_from(total - kept.len()).map_err(|_| Error::TooLarge)?;
     if removed > 0 {
       self
-        .zset_store(key, Some(meta), kept, meta.expire_at_ms, mutation_li)
+        .zset_store(
+          ctx.txn,
+          ctx.key,
+          MetaDst {
+            old: Some(ctx.meta),
+            expire_at_ms: ctx.meta.expire_at_ms,
+          },
+          kept,
+          mutation_li,
+        )
         .await?;
     }
     Ok(removed)
@@ -234,14 +287,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   async fn zset_trim_inline_rank(
     &self,
-    view: &View<'_, B>,
-    key: &[u8],
-    meta: &ValkeyMeta,
+    ctx: &TrimCtx<'_, '_, B>,
     span: (i64, i64),
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<u64> {
     let (start, stop) = span;
-    let mut item_li = self.zset_item_li(view, meta).await?;
+    let mut item_li = self.zset_item_li(ctx.view, ctx.meta).await?;
     zset_item_sort(&mut item_li);
     let card = u64::try_from(item_li.len()).map_err(|_| Error::TooLarge)?;
     let Some((first, last)) = zset_trim_bounds(start, stop, card) else {
@@ -253,7 +304,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     item_li.drain(begin..=end);
     let removed = u64::try_from(removed).map_err(|_| Error::TooLarge)?;
     self
-      .zset_store(key, Some(meta), item_li, meta.expire_at_ms, mutation_li)
+      .zset_store(
+        ctx.txn,
+        ctx.key,
+        MetaDst {
+          old: Some(ctx.meta),
+          expire_at_ms: ctx.meta.expire_at_ms,
+        },
+        item_li,
+        mutation_li,
+      )
       .await?;
     Ok(removed)
   }

@@ -62,6 +62,10 @@ fn system_keys_use_fixed_zerocopy_layouts() {
   assert!(pubsub.starts_with(SYS_VALKEY_PUBSUB));
   assert!(pubsub.ends_with(&42_u64.to_be_bytes()));
   assert_eq!(pubsub[SYS_VALKEY_PUBSUB.len() + 8], 1);
+  // A key shorter than the fixed head and tail must not read the tenant bytes
+  // as a timestamp.
+  let short = [SYS_VALKEY_PUBSUB, &tenant().get().to_be_bytes()[..]].concat();
+  assert_eq!(pubsub_key_ts(&short), None);
 
   let map = db_map_key(tenant(), 5);
   assert!(map.starts_with(SYS_VALKEY_DB_MAP));
@@ -102,7 +106,9 @@ fn system_prefixes_are_disjoint_from_user_keys() {
   let map = db_map_key(tenant(), 1);
   assert!(keyspace.guard_user_key(tenant(), db(), &map).is_err());
   assert!(keyspace.guard_system_key(tenant(), &map).is_ok());
-  let range_end = SYS_VALKEY_DB_MAP_END.to_vec();
+  // A tenant range must stay inside `prefix || tenant_id`; the whole reserved
+  // end would also cover every other tenant's rows.
+  let range_end = db_map_key(tenant(), 2);
   assert!(
     keyspace
       .guard_system_range(tenant(), SYS_VALKEY_DB_MAP, &map, &range_end)
@@ -111,6 +117,22 @@ fn system_prefixes_are_disjoint_from_user_keys() {
   assert!(
     keyspace
       .guard_system_range(tenant(), SYS_VALKEY_FUNC, &map, &range_end)
+      .is_err()
+  );
+  let foreign_map = db_map_key(TenantId::new(2), 1);
+  assert!(
+    keyspace
+      .guard_system_range(
+        tenant(),
+        SYS_VALKEY_DB_MAP,
+        &foreign_map,
+        &db_map_key(TenantId::new(2), 2)
+      )
+      .is_err()
+  );
+  assert!(
+    keyspace
+      .guard_system_range(tenant(), SYS_VALKEY_DB_MAP, &map, SYS_VALKEY_DB_MAP_END)
       .is_err()
   );
 }

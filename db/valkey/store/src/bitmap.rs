@@ -225,11 +225,16 @@ pub(crate) fn bit_range(
   range: Option<(i64, i64)>,
   unit: BitUnit,
 ) -> Option<(u64, u64)> {
-  let total_bits = u64::try_from(len).ok()?.checked_mul(8)?;
+  let bit_cnt = u64::try_from(len).ok()?.checked_mul(8)?;
   let (start, end) = range?;
+  // A reversed negative range is empty before any clamping; otherwise a short
+  // string could pull both ends onto byte zero and report a match there.
+  if start < 0 && end < 0 && start > end {
+    return None;
+  }
   let total = match unit {
     BitUnit::Byte => u64::try_from(len).ok()?,
-    BitUnit::Bit => total_bits,
+    BitUnit::Bit => bit_cnt,
   };
   let total = i64::try_from(total).ok()?;
   if total == 0 {

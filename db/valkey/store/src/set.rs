@@ -7,37 +7,33 @@
 //! mixed 64-bit rank. Each index row also carries its member bytes, so two
 //! members with the same rank and hash never share a row. A random `Seek` on
 //! that index reaches one member in O(1) regardless of the set size, which is
-//! what `SRANDMEMBER` and `SPOP` rely on. Sixty-four `SubTag::Counter` shards
-//! carry the cardinality so single-member writes never serialise on one hot
-//! metadata field.
+//! what `SRANDMEMBER` and `SPOP` rely on. The cardinality stays inline in
+//! `ValkeyMeta::exact_len` until a writer conflict or the split threshold
+//! lazily promotes it to 64 `SubTag::Counter` shards.
 
-use anydb_kv::{KvClient, MutationEntry};
-use ihash::{HashMap, HashSet, hash64};
+use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
+use ihash::{HashSet, hash64};
 
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
   key::{
-    COUNTER_SHARD_CNT, INLINE_MAX_ITEMS, STRING_CHUNK_BYTES, counter_shard_of, counter_slot_key,
-    key_hash8, set_data_end, set_data_key, set_data_start, set_index_end, set_index_key,
-    set_index_seek_key, set_index_start,
+    INLINE_MAX_ITEMS, STRING_CHUNK_BYTES, key_hash8, set_data_end, set_data_key, set_data_start,
+    set_index_end, set_index_key, set_index_seek_key, set_index_start,
   },
   rand::mix64,
   store::View,
+  store_ctx::{ExpiredList, MetaDst},
 };
 
 /// Encoding tag of an inline set.
 pub const SET_ENC_INLINE: u8 = 0;
 /// Encoding tag of an externally stored set.
 pub const SET_ENC_EXTERNAL: u8 = 1;
-/// Length mode of a set whose cardinality lives in the 64 counter shards.
-pub(crate) const SET_LEN_MODE_SHARDED: u8 = 1;
 /// Rows read by one page of a full set sweep.
 pub(crate) const SET_SWEEP_PAGE: u32 = 1_024;
 
 /// Per-version salt derived from the globally unique container version.
 const SET_SALT_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
-/// Number of counter shards as a `usize`.
-const SHARD_CNT: usize = COUNTER_SHARD_CNT as usize;
 
 /// Serialized byte count of the inline member sequence carried in `ext_header`.
 ///
@@ -136,15 +132,6 @@ pub(crate) fn set_sort_unique(member_li: &mut Vec<Vec<u8>>) {
   member_li.dedup();
 }
 
-/// Shifts one counter by a signed delta without wrapping below zero.
-pub(crate) fn set_counter_shift(cur: u64, delta: i64) -> u64 {
-  if delta >= 0 {
-    cur.saturating_add(u64::try_from(delta).unwrap_or(u64::MAX))
-  } else {
-    cur.saturating_sub(delta.unsigned_abs())
-  }
-}
-
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Loads the metadata of one set and purges an already expired container.
   pub(crate) async fn set_load_view(
@@ -182,6 +169,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
     }
     Ok(meta_li)
+  }
+
+  /// Loads one set metadata row for a read-only command.
+  pub(crate) async fn set_load_read(
+    &self,
+    view: &View<'_, B>,
+    key: &[u8],
+  ) -> Result<(Option<ValkeyMeta>, ExpiredList)> {
+    let (mut meta_li, expired_li) = self.load_meta_view(view, &[key.to_vec()]).await?;
+    let meta = meta_li.pop().flatten();
+    if let Some(meta) = &meta {
+      if meta.kind != ValkeyType::Set {
+        return Err(Error::WrongType);
+      }
+      if !set_is_inline(meta) && !set_is_external(meta) {
+        return Err(Error::CorruptMeta);
+      }
+    }
+    Ok((meta, expired_li))
   }
 
   /// Builds one set membership row key.
@@ -326,96 +332,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Cardinality of one live set.
   pub(crate) async fn set_card_view(&self, view: &View<'_, B>, meta: &ValkeyMeta) -> Result<u64> {
-    if set_is_inline(meta) {
-      let live = set_inline_decode(&meta.ext_header)?;
-      return u64::try_from(live.len()).map_err(|_| Error::TooLarge);
-    }
-    self.set_counter_total(view, meta.version).await
-  }
-
-  /// Reads all 64 cardinality counter shards.
-  pub(crate) async fn set_counter_value_li(
-    &self,
-    view: &View<'_, B>,
-    version: u64,
-  ) -> Result<Vec<u64>> {
-    let key_li: Vec<Vec<u8>> = (0..SHARD_CNT)
-      .map(|slot| counter_slot_key(self.tenant_id, self.db_id, version, slot as u8))
-      .collect();
-    let value_li = self.view_get_li(view, key_li).await?;
-    let mut out = Vec::with_capacity(SHARD_CNT);
-    for raw in value_li {
-      out.push(match raw {
-        Some(raw) => set_counter_decode(&raw)?,
-        None => 0,
-      });
-    }
-    Ok(out)
-  }
-
-  /// Sums all 64 cardinality counter shards.
-  pub(crate) async fn set_counter_total(&self, view: &View<'_, B>, version: u64) -> Result<u64> {
-    let value_li = self.set_counter_value_li(view, version).await?;
-    Ok(value_li.into_iter().fold(0_u64, u64::saturating_add))
-  }
-
-  /// Applies cardinality deltas and drops the container when nothing is left.
-  ///
-  /// All 64 shard values are read once: the same batch yields the current total
-  /// for the empty-container decision and the base values the touched deltas
-  /// are applied to, so no second read is issued.
-  pub(crate) async fn set_counter_update(
-    &self,
-    view: &View<'_, B>,
-    key: &[u8],
-    meta: &ValkeyMeta,
-    delta_by_slot: &HashMap<u8, i64>,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<u64> {
-    if delta_by_slot.is_empty() {
-      return Ok(0);
-    }
-    let value_li = self.set_counter_value_li(view, meta.version).await?;
-    let total = value_li
-      .iter()
-      .fold(0_u64, |sum, value| sum.saturating_add(*value));
-    let delta_sum: i128 = delta_by_slot
-      .values()
-      .fold(0_i128, |sum, delta| sum.saturating_add(i128::from(*delta)));
-    if i128::from(total).saturating_add(delta_sum) <= 0 {
-      self.push_drop(key, meta, mutation_li)?;
-      return Ok(0);
-    }
-    let mut next_total = total;
-    for (slot, delta) in delta_by_slot {
-      let cur = value_li.get(usize::from(*slot)).copied().unwrap_or(0);
-      let next = set_counter_shift(cur, *delta);
-      next_total = next_total.saturating_sub(cur).saturating_add(next);
-      let key = counter_slot_key(self.tenant_id, self.db_id, meta.version, *slot);
-      mutation_li.push(MutationEntry::put(&key, &next.to_be_bytes()));
-    }
-    Ok(next_total)
-  }
-
-  /// Rewrites all 64 cardinality counters from one member list.
-  pub(crate) fn set_counter_rewrite(
-    &self,
-    version: u64,
-    member_li: &[Vec<u8>],
-    mutation_li: &mut Vec<MutationEntry>,
-  ) {
-    if member_li.is_empty() {
-      return;
-    }
-    let mut cnt = [0_u64; SHARD_CNT];
-    for member in member_li {
-      let slot = usize::from(counter_shard_of(member));
-      cnt[slot] = cnt[slot].saturating_add(1);
-    }
-    for (slot, value) in cnt.iter().enumerate() {
-      let key = counter_slot_key(self.tenant_id, self.db_id, version, slot as u8);
-      mutation_li.push(MutationEntry::put(&key, &value.to_be_bytes()));
-    }
+    self.counter_total(view, meta).await
   }
 
   /// Stores a complete set body over any previous container.
@@ -427,85 +344,83 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// its metadata row is deleted and its external rows are queued for GC.
   pub(crate) async fn set_store(
     &self,
+    txn: &TiKvTxn<B>,
     key: &[u8],
-    old: Option<&ValkeyMeta>,
+    dst: MetaDst<'_>,
     mut member_li: Vec<Vec<u8>>,
-    expire_at_ms: u64,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
     set_sort_unique(&mut member_li);
     if member_li.is_empty() {
-      if let Some(meta) = old {
+      if let Some(meta) = dst.old {
         self.push_drop(key, meta, mutation_li)?;
       }
       return Ok(());
     }
     let inline = set_inline_fits(&member_li);
-    let keep_external =
-      old.is_some_and(|meta| meta.kind == ValkeyType::Set && !set_is_inline(meta));
+    let keep_external = dst
+      .old
+      .is_some_and(|meta| meta.kind == ValkeyType::Set && !set_is_inline(meta));
     if inline && !keep_external {
-      if let Some(meta) = old.filter(|meta| meta.kind == ValkeyType::Set && set_is_inline(meta)) {
+      if let Some(meta) = dst
+        .old
+        .filter(|meta| meta.kind == ValkeyType::Set && set_is_inline(meta))
+      {
         let mut next = meta.clone();
-        next.expire_at_ms = expire_at_ms;
+        next.expire_at_ms = dst.expire_at_ms;
         next.encoding = SET_ENC_INLINE;
         next.len_mode = 0;
         next.exact_len = i64::try_from(member_li.len()).map_err(|_| Error::TooLarge)?;
         next.ext_header = set_inline_encode(&member_li)?;
         return self.push_meta(key, &next, mutation_li);
       }
-      let version = self.next_version_from_txn(old).await?;
+      let version = self.next_version(txn, dst.old).await?;
       let mut meta = ValkeyMeta::new(ValkeyType::Set, version);
-      meta.expire_at_ms = expire_at_ms;
+      meta.expire_at_ms = dst.expire_at_ms;
       meta.exact_len = i64::try_from(member_li.len()).map_err(|_| Error::TooLarge)?;
       meta.ext_header = set_inline_encode(&member_li)?;
       self.push_meta(key, &meta, mutation_li)?;
-      if let Some(old) = old {
+      if let Some(old) = dst.old {
         self.push_gc(old, mutation_li)?;
       }
       return Ok(());
     }
     self
-      .set_write_external(key, old, &member_li, expire_at_ms, mutation_li)
+      .set_write_external(txn, key, dst, &member_li, mutation_li)
       .await
   }
 
-  /// Writes one external set version with its sampling index and counters.
+  /// Writes one external set version with its sampling index and cardinality.
   async fn set_write_external(
     &self,
+    txn: &TiKvTxn<B>,
     key: &[u8],
-    old: Option<&ValkeyMeta>,
+    dst: MetaDst<'_>,
     member_li: &[Vec<u8>],
-    expire_at_ms: u64,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    let version = self.next_version_from_txn(old).await?;
+    let version = self.next_version(txn, dst.old).await?;
     for member in member_li {
       let data_key = self.set_data_key_of(version, member);
       mutation_li.push(MutationEntry::put(&data_key, &[]));
       let index_key = self.set_index_key_of_member(version, member);
       mutation_li.push(MutationEntry::put(&index_key, member));
     }
-    self.set_counter_rewrite(version, member_li, mutation_li);
     let meta = ValkeyMeta {
       kind: ValkeyType::Set,
       version,
-      expire_at_ms,
+      expire_at_ms: dst.expire_at_ms,
       encoding: SET_ENC_EXTERNAL,
-      len_mode: SET_LEN_MODE_SHARDED,
-      exact_len: -1,
+      len_mode: 0,
+      exact_len: i64::try_from(member_li.len()).map_err(|_| Error::TooLarge)?,
       ext_header: Vec::new(),
     };
     self.push_meta(key, &meta, mutation_li)?;
-    if let Some(old) = old {
+    if let Some(old) = dst.old {
       self.push_gc(old, mutation_li)?;
     }
     Ok(())
   }
-}
-
-fn set_counter_decode(raw: &[u8]) -> Result<u64> {
-  let arr: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptSet)?;
-  Ok(u64::from_be_bytes(arr))
 }
 
 fn set_read_u16(raw: &[u8], idx: &mut usize) -> Result<u16> {
