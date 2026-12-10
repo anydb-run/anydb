@@ -25,18 +25,42 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       datum::as_text(priv_arg).ok_or_else(|| invalid(function, "privilege is not text"))?;
     let token_li = validate_privilege_li(function, priv_text)?;
     let subject = self.privilege_subject(role_arg)?;
-    if subject.superuser {
-      return Ok(OwnedDatum::Bool(true));
-    }
-    let granted = match function {
-      "has_database_privilege" => self.database_privilege(object_arg, &subject, &token_li),
-      "has_schema_privilege" => self.schema_privilege(object_arg, &subject, &token_li),
-      "has_function_privilege" => self.function_privilege(object_arg, &token_li),
-      "has_sequence_privilege" => self.sequence_privilege(object_arg, &subject, &token_li),
-      "has_parameter_privilege" => self.parameter_privilege(object_arg, &token_li),
-      _ => false,
+    // A superuser holds every privilege on every existing object, but it must
+    // still fail the same object-existence check as an ordinary role: a typo in
+    // a database, schema, function, sequence or parameter name reports `false`
+    // instead of silently succeeding.
+    let granted = if subject.superuser {
+      self.privilege_object_exists(function, object_arg)
+    } else {
+      match function {
+        "has_database_privilege" => self.database_privilege(object_arg, &subject, &token_li),
+        "has_schema_privilege" => self.schema_privilege(object_arg, &subject, &token_li),
+        "has_function_privilege" => self.function_privilege(object_arg, &token_li),
+        "has_sequence_privilege" => self.sequence_privilege(object_arg, &subject, &token_li),
+        "has_parameter_privilege" => self.parameter_privilege(object_arg, &token_li),
+        _ => false,
+      }
     };
     Ok(OwnedDatum::Bool(granted))
+  }
+
+  /// Whether the target object named by `object` exists in the directory.
+  fn privilege_object_exists(&self, function: &str, object: &OwnedDatum) -> bool {
+    match function {
+      "has_database_privilege" => self.database_object(object).is_some(),
+      "has_schema_privilege" => self
+        .schema_object(object)
+        .and_then(|schema_id| self.schema_meta(schema_id))
+        .is_some(),
+      "has_function_privilege" => self
+        .function_object(object)
+        .is_some_and(|oid| self.function_exists(oid)),
+      "has_sequence_privilege" => self.sequence_object(object).is_some(),
+      "has_parameter_privilege" => {
+        datum::as_text(object).is_some_and(|name| self.parameter_exists(name))
+      }
+      _ => false,
+    }
   }
 
   /// Evaluates `pg_relation_is_updatable(relation, include_triggers)`.
@@ -81,8 +105,9 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       return Ok(OwnedDatum::Null);
     };
     match function {
-      // Column and shared-object comments are not retained by the catalog;
-      // only installed extensions carry manifest comments.
+      // Column, schema, routine and shared-object comments have no persisted
+      // storage in the catalog model; only installed extensions carry a
+      // manifest comment, which `obj_description` serves.
       "col_description" | "shobj_description" => Ok(OwnedDatum::Null),
       _ => {
         let catalog = arg_li.get(1).and_then(datum::as_text);
@@ -189,14 +214,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let Some(schema_id) = self.schema_object(object) else {
       return false;
     };
-    let meta = self
-      .source
-      .schema_by_id(self.tenant(), self.db(), schema_id)
-      .or_else(|| {
-        (schema_id == SchemaId::new(0) || schema_id == SchemaId::new(u64::MAX))
-          .then(|| self.synthetic_schema(schema_id))
-      });
-    let Some(meta) = meta else {
+    let Some(meta) = self.schema_meta(schema_id) else {
       return false;
     };
     if meta.owner_role_id.get() == subject.role_id {
@@ -209,6 +227,17 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     token_li
       .iter()
       .any(|token| token == "usage" && public_usage)
+  }
+
+  /// Directory schema row, including the synthetic catalog schemas.
+  fn schema_meta(&self, schema_id: SchemaId) -> Option<SchemaMeta> {
+    self
+      .source
+      .schema_by_id(self.tenant(), self.db(), schema_id)
+      .or_else(|| {
+        (schema_id == SchemaId::new(0) || schema_id == SchemaId::new(u64::MAX))
+          .then(|| self.synthetic_schema(schema_id))
+      })
   }
 
   fn synthetic_schema(&self, schema_id: SchemaId) -> SchemaMeta {
@@ -229,8 +258,18 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let Some(oid) = self.function_object(object) else {
       return false;
     };
-    // PostgreSQL grants `EXECUTE` to `PUBLIC` for every new function.
-    let exists = dict::proc_by_oid(oid).is_some()
+    self.function_exists(oid)
+      && token_li
+        .iter()
+        .any(|token| token == "execute" || token == "all")
+  }
+
+  /// Whether `pg_proc` exposes a function with `oid`.
+  ///
+  /// PostgreSQL grants `EXECUTE` to `PUBLIC` for every new function, so the
+  /// check reduces to the built-in dictionary plus the stored routine list.
+  fn function_exists(&self, oid: u32) -> bool {
+    dict::proc_by_oid(oid).is_some()
       || self
         .find_in_scope(|tenant, db| {
           self
@@ -239,11 +278,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
             .into_iter()
             .find(|routine| routine.oid == oid)
         })
-        .is_some();
-    exists
-      && token_li
-        .iter()
-        .any(|token| token == "execute" || token == "all")
+        .is_some()
   }
 
   fn sequence_privilege(

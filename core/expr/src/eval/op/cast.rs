@@ -158,6 +158,16 @@ pub(crate) fn cast_value_mod<'a>(
       let rendered = to_tsquery(raw, TsConfig::Auto)?.to_string();
       Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
+    // Vector types travel as their canonical space-separated text, so a cast
+    // only retags the payload; the element width is applied by the vector
+    // subscript accessor, not by the cast itself.
+    SqlType::Int2Vector | SqlType::OidVector => {
+      let rendered = text::datum_to_text(value).ok_or(Error::InvalidCast {
+        from: from.name(),
+        to: to.name(),
+      })?;
+      Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
+    }
     _ => Err(Error::InvalidCast {
       from: from.name(),
       to: to.name(),

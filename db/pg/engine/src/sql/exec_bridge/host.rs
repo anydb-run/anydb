@@ -258,6 +258,10 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     let ext_func_li = reg.all_func_li();
     (ext_meta_li, avail_meta_li, ext_func_li, installed_li)
   };
+  // `pg_proc` rows come from the stored routine models. The SQL and extension
+  // models retain neither per-argument default expressions nor `proconfig`
+  // settings, so those columns stay empty; PL/pgSQL parameters keep
+  // `has_default`, which is enough for the `pronargdefaults` count.
   let mut routine_li: Vec<RoutineMeta> = Vec::new();
   for routine in engine.tier2.sql_function_li(auth.tenant_id, auth.db_id) {
     let sig_text = routine.sig_text();
@@ -344,6 +348,9 @@ pub(super) fn build_snapshot_source<B: KvClient>(
       all_arg_ty_li,
       arg_mode_li,
       arg_name_li: all_arg_name_li,
+      // PL/pgSQL drops the default expression text at compile time but keeps
+      // one `has_default` flag per parameter, so the count is exact while
+      // `proargdefaults` stays NULL.
       arg_default_li: Vec::new(),
       narg_defaults: i16::try_from(
         func

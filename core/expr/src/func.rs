@@ -157,6 +157,8 @@ func_table! {
   ToJsonb => "to_jsonb", [SqlType::AnyElement], SqlType::Jsonb, false;
   ToJson => "to_json", [SqlType::AnyElement], SqlType::Json, false;
   ArrayGet => "array_get", [SqlType::AnyArray, SqlType::Int4], SqlType::AnyElement, false;
+  Int2VectorGet => "__int2vector_get", [SqlType::Int2Vector, SqlType::Int4], SqlType::Int2, false;
+  OidVectorGet => "__oidvector_get", [SqlType::OidVector, SqlType::Int4], SqlType::Oid, false;
   Unnest => "unnest", [SqlType::AnyArray], SqlType::AnyElement, false;
   MakeInterval => "make_interval", [
     SqlType::Int4, SqlType::Int4, SqlType::Int4, SqlType::Int4, SqlType::Int4,

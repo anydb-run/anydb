@@ -1,5 +1,7 @@
 //! Binder catalog snapshot over one core directory.
 
+use core::cmp::Ordering;
+
 use super::*;
 
 /// Binder catalog snapshot over one core's directory.
@@ -108,6 +110,13 @@ impl CatalogView for EmbedCatalog {
       .and_then(|reg| reg.borrow().resolve_func(name, arg_cnt).cloned())
   }
 
+  /// Declared argument names of the routine an `arg_cnt`-argument call targets.
+  ///
+  /// An exact arity match wins. When the call omits trailing parameters, the
+  /// only wider overload is accepted so named notation can still reach its
+  /// declared names; the binder then rejects an omitted slot it cannot fill,
+  /// because `SqlRoutine` records neither default expressions nor which
+  /// arguments declare one.
   fn func_arg_name_li(
     &self,
     schema: Option<&str>,
@@ -115,15 +124,34 @@ impl CatalogView for EmbedCatalog {
     arg_cnt: usize,
   ) -> Option<Vec<String>> {
     let lower = name.to_ascii_lowercase();
-    self
-      .sql_func_li
-      .iter()
-      .find(|routine| {
-        routine.name == lower
-          && routine.arg_ty_li.len() == arg_cnt
-          && schema.is_none_or(|schema| routine.schema.eq_ignore_ascii_case(schema))
-      })
-      .map(|routine| routine.arg_name_li.clone())
+    let mut exact: Option<&SqlRoutine> = None;
+    let mut wider: Option<&SqlRoutine> = None;
+    let mut wider_cnt = 0_usize;
+    for routine in &self.sql_func_li {
+      if routine.name != lower
+        || schema.is_some_and(|schema| !routine.schema.eq_ignore_ascii_case(schema))
+      {
+        continue;
+      }
+      match routine.arg_ty_li.len().cmp(&arg_cnt) {
+        Ordering::Equal => {
+          if exact.is_none() {
+            exact = Some(routine);
+          }
+        }
+        Ordering::Greater if arg_cnt > 0 => {
+          wider_cnt += 1;
+          if wider.is_none() {
+            wider = Some(routine);
+          }
+        }
+        _ => {}
+      }
+    }
+    // A wider arity is only unambiguous when one overload matches; several
+    // wider routines would make the declared-name lookup arbitrary.
+    let chosen = exact.or(if wider_cnt == 1 { wider } else { None });
+    chosen.map(|routine| routine.arg_name_li.clone())
   }
 
   fn resolve_plugin_func(
