@@ -4,10 +4,10 @@ use anydb_autoid::{AutoIdCfg, AutoIdKey};
 use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
 use anydb_cdc::{PipelineCfg, WatchKind};
 use anydb_net::CoreCfg;
-use anydb_valkey_store::{INLINE_MAX_BYTES, SubTag, ValkeyKeyspace, sub_key};
 pub(crate) use anydb_valkey_store::{
   LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE, LIST_LEN_MODE_SHARDED,
 };
+use anydb_valkey_store::{STRING_CHUNK_BYTES, SubTag, ValkeyKeyspace, sub_key};
 
 use crate::{Error, Result};
 
@@ -43,7 +43,7 @@ impl Default for QueueCfg {
       autoid: AutoIdCfg::default(),
       net: CoreCfg::default(),
       chunk_item_max: DEFAULT_CHUNK_ITEM_MAX,
-      inline_max_bytes: INLINE_MAX_BYTES,
+      inline_max_bytes: STRING_CHUNK_BYTES,
       max_item_cnt: DEFAULT_MAX_ITEM_CNT,
       autoid_promote_append_cnt: DEFAULT_AUTOID_PROMOTE_APPEND_CNT,
     }
@@ -56,7 +56,7 @@ impl QueueCfg {
     if self.chunk_item_max == 0 || self.chunk_item_max > DEFAULT_CHUNK_ITEM_MAX {
       return Err(Error::BadOption);
     }
-    if self.inline_max_bytes == 0 || self.inline_max_bytes > INLINE_MAX_BYTES {
+    if self.inline_max_bytes == 0 || self.inline_max_bytes > STRING_CHUNK_BYTES {
       return Err(Error::BadOption);
     }
     if self.max_item_cnt == 0 {

@@ -1,22 +1,25 @@
-//! `BITFIELD` and `BITFIELD_RO` over sparse bitmap chunks.
+//! `BITFIELD` and `BITFIELD_RO` over unified string chunks.
 //!
 //! Operands are applied sequentially, so a later `GET` observes the writes of
 //! earlier operands in the same call. Signed `i1..=i64` and unsigned
 //! `u1..=u63` fields support `WRAP`, `SAT` and `FAIL` overflow policies. A
-//! write operand grows the logical bitmap to the end of its field even when
-//! the write itself fails, matching Valkey's growth before execution.
+//! write operand grows the logical string to the end of its field even when
+//! the write itself fails, matching Valkey's growth before execution. Only the
+//! 64 KiB chunks touched by a field are loaded and rewritten.
 
-use anydb_kv::KvClient;
-use ihash::HashMap;
+use anydb_kv::{KvClient, MutationEntry};
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  Error, Result, ValkeyStore,
-  bitmap::{
-    BITMAP_CHUNK_BITS, BITMAP_CHUNK_BYTES, BitFieldOp, BitFieldType, BitOverflow, bitmap_chunk_bit,
-    bitmap_set_chunk_bit,
-  },
+  Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
+  bitmap::{BitFieldOp, BitFieldType, BitOverflow, byte_bit, set_byte_bit},
+  key::{STRING_CHUNK_BYTES, chunk_key},
+  meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE},
   store::View,
 };
+
+/// Bits addressed by one 64 KiB string chunk.
+const CHUNK_BITS: u64 = (STRING_CHUNK_BYTES as u64) * 8;
 
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `BITFIELD`: reads and writes fields and returns one result per operand.
@@ -47,46 +50,134 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
-    let meta = self.bitmap_load_view(&view, key, &mut mutation_li).await?;
-    let mut chunk_li = match &meta {
-      Some(meta) => self.bitmap_chunk_map(&view, meta.version).await?,
-      None => HashMap::default(),
+    let meta = self.string_load_view(&view, key, &mut mutation_li).await?;
+    let old_len = match &meta {
+      Some(meta) => usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?,
+      None => 0,
     };
+    let chunked = meta
+      .as_ref()
+      .is_some_and(|meta| meta.encoding_tag() == STRING_ENC_CHUNKED);
+    let mut chunk_li = HashMap::with_capacity(op_li.len() * 2 + 1);
+    if !chunked && old_len > 0 {
+      let meta = meta.as_ref().ok_or(Error::CorruptMeta)?;
+      chunk_li.insert(0, self.read_value_view(&view, meta).await?);
+    }
+    let want = wanted_chunk_li(op_li)?;
+    if !want.is_empty()
+      && let Some(meta) = &meta
+    {
+      let key_li: Vec<Vec<u8>> = want
+        .iter()
+        .map(|idx| chunk_key(self.tenant_id, self.db_id, meta.version, *idx))
+        .collect();
+      let value_li = self.view_get_li(&view, key_li).await?;
+      for (idx, raw) in want.iter().zip(value_li) {
+        if let Some(raw) = raw {
+          if raw.len() > STRING_CHUNK_BYTES {
+            return Err(Error::CorruptChunk);
+          }
+          chunk_li.insert(*idx, raw);
+        }
+      }
+    }
     let mut touched = Vec::new();
     let mut out = Vec::with_capacity(op_li.len());
     for op in op_li {
       out.push(field_apply(&mut chunk_li, *op, &mut touched)?);
     }
     if let Some(last) = highest_write {
+      let new_len = old_len.max((last / 8 + 1) as usize);
       let version = match &meta {
         Some(meta) => meta.version,
-        None => self.next_version(None).await?,
+        None => self.next_version_from_txn(None).await?,
       };
-      let old_len = match &meta {
-        Some(meta) => usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?,
-        None => 0,
-      };
-      let needed = usize::try_from(last / 8 + 1).map_err(|_| Error::BitOffset)?;
       let expire_at_ms = meta.as_ref().map_or(0, |meta| meta.expire_at_ms);
-      for chunk in touched {
-        if let Some(value) = chunk_li.get(&chunk) {
-          self.bitmap_push_chunk(version, chunk, value, &mut mutation_li);
+      if !chunked && new_len <= STRING_CHUNK_BYTES {
+        let mut bytes = chunk_li.remove(&0).unwrap_or_default();
+        bytes.resize(new_len, 0);
+        let next = ValkeyMeta {
+          kind: ValkeyType::String,
+          version,
+          expire_at_ms,
+          encoding: STRING_ENC_INLINE,
+          len_mode: 0,
+          exact_len: i64::try_from(new_len).map_err(|_| Error::TooLarge)?,
+          ext_header: bytes,
+        };
+        self.push_meta(key, &next, &mut mutation_li)?;
+      } else {
+        let total_chunk = new_len.div_ceil(STRING_CHUNK_BYTES);
+        let mut write_li = touched;
+        if old_len < new_len && old_len > 0 && old_len % STRING_CHUNK_BYTES != 0 {
+          let tail =
+            u32::try_from(old_len.div_ceil(STRING_CHUNK_BYTES) - 1).map_err(|_| Error::TooLarge)?;
+          if !write_li.contains(&tail) {
+            write_li.push(tail);
+          }
         }
+        if !chunked && !write_li.contains(&0) {
+          write_li.push(0);
+        }
+        for idx in write_li {
+          let idx_usize = usize::try_from(idx).map_err(|_| Error::TooLarge)?;
+          let chunk_len = if idx_usize + 1 == total_chunk {
+            new_len - idx_usize * STRING_CHUNK_BYTES
+          } else {
+            STRING_CHUNK_BYTES
+          };
+          let mut bytes = chunk_li
+            .remove(&idx)
+            .unwrap_or_else(|| vec![0_u8; chunk_len]);
+          bytes.resize(chunk_len, 0);
+          bytes.truncate(chunk_len);
+          let row_key = chunk_key(self.tenant_id, self.db_id, version, idx);
+          if bytes.iter().all(|byte| *byte == 0) {
+            mutation_li.push(MutationEntry::delete(&row_key));
+          } else {
+            mutation_li.push(MutationEntry::put(&row_key, &bytes));
+          }
+        }
+        let next = ValkeyMeta {
+          kind: ValkeyType::String,
+          version,
+          expire_at_ms,
+          encoding: STRING_ENC_CHUNKED,
+          len_mode: 0,
+          exact_len: i64::try_from(new_len).map_err(|_| Error::TooLarge)?,
+          ext_header: Vec::new(),
+        };
+        self.push_meta(key, &next, &mut mutation_li)?;
       }
-      self.bitmap_push_meta(
-        key,
-        version,
-        old_len.max(needed),
-        expire_at_ms,
-        &mut mutation_li,
-      )?;
     }
     self.finish_txn(txn, mutation_li).await?;
     Ok(out)
   }
 }
 
-/// Applies one operand to the mutable chunk map.
+/// Chunk indexes a field operand may touch.
+fn wanted_chunk_li(op_li: &[BitFieldOp]) -> Result<Vec<u32>> {
+  let mut out = Vec::with_capacity(op_li.len() * 2);
+  for op in op_li {
+    let (kind, offset) = match op {
+      BitFieldOp::Get { kind, offset }
+      | BitFieldOp::Set { kind, offset, .. }
+      | BitFieldOp::IncrBy { kind, offset, .. } => (kind, offset),
+    };
+    let start = offset.bit_offset(kind.width())?;
+    let last = start + u64::from(kind.width()) - 1;
+    let first_chunk = u32::try_from(start / CHUNK_BITS).map_err(|_| Error::BitOffset)?;
+    let last_chunk = u32::try_from(last / CHUNK_BITS).map_err(|_| Error::BitOffset)?;
+    for idx in first_chunk..=last_chunk {
+      out.push(idx);
+    }
+  }
+  out.sort_unstable();
+  out.dedup();
+  Ok(out)
+}
+
+/// Applies one operand to the chunk overlay.
 fn field_apply(
   chunk_li: &mut HashMap<u32, Vec<u8>>,
   op: BitFieldOp,
@@ -133,7 +224,6 @@ fn field_apply(
   }
 }
 
-/// Reads one field as its unsigned bit pattern.
 fn field_read(chunk_li: &HashMap<u32, Vec<u8>>, start: u64, width: u8) -> u64 {
   let mut raw = 0_u64;
   for step in 0..u64::from(width) {
@@ -142,16 +232,15 @@ fn field_read(chunk_li: &HashMap<u32, Vec<u8>>, start: u64, width: u8) -> u64 {
   raw
 }
 
-/// Reads one absolute bit, treating a missing chunk as zeros.
 fn field_bit(chunk_li: &HashMap<u32, Vec<u8>>, offset: u64) -> bool {
-  let chunk = (offset / BITMAP_CHUNK_BITS) as u32;
-  let local = offset % BITMAP_CHUNK_BITS;
+  let chunk = (offset / CHUNK_BITS) as u32;
+  let local = offset % CHUNK_BITS;
   chunk_li
     .get(&chunk)
-    .is_some_and(|raw| bitmap_chunk_bit(raw, local))
+    .and_then(|raw| raw.get((local / 8) as usize))
+    .is_some_and(|byte| byte_bit(*byte, (local % 8) as u32))
 }
 
-/// Writes one field bit pattern, tracking every touched chunk.
 fn field_write(
   chunk_li: &mut HashMap<u32, Vec<u8>>,
   start: u64,
@@ -163,18 +252,22 @@ fn field_write(
   for step in 0..width {
     let value = (raw >> (width - 1 - step)) & 1 != 0;
     let offset = start + step;
-    let chunk = (offset / BITMAP_CHUNK_BITS) as u32;
+    let chunk = (offset / CHUNK_BITS) as u32;
+    let local = offset % CHUNK_BITS;
     let entry = chunk_li
       .entry(chunk)
-      .or_insert_with(|| vec![0_u8; BITMAP_CHUNK_BYTES]);
-    bitmap_set_chunk_bit(entry, offset % BITMAP_CHUNK_BITS, value);
+      .or_insert_with(|| vec![0_u8; STRING_CHUNK_BYTES]);
+    let byte_idx = (local / 8) as usize;
+    if entry.len() <= byte_idx {
+      entry.resize(byte_idx + 1, 0);
+    }
+    set_byte_bit(&mut entry[byte_idx], (local % 8) as u32, value);
     if !touched.contains(&chunk) {
       touched.push(chunk);
     }
   }
 }
 
-/// Decodes an unsigned bit pattern into its signed or unsigned value.
 fn field_decode(raw: u64, kind: BitFieldType) -> i64 {
   if !kind.signed() {
     return raw as i64;
@@ -185,12 +278,10 @@ fn field_decode(raw: u64, kind: BitFieldType) -> i64 {
   (raw | !kind.mask()) as i64
 }
 
-/// Encodes a `SET` value with the configured overflow policy.
 fn field_set(value: i64, kind: BitFieldType, overflow: BitOverflow) -> Option<u64> {
   field_arith(i128::from(value), kind, overflow)
 }
 
-/// Applies one `INCRBY` with the configured overflow policy.
 fn field_incr(
   current: i64,
   increment: i64,
@@ -200,11 +291,6 @@ fn field_incr(
   field_arith(i128::from(current) + i128::from(increment), kind, overflow)
 }
 
-/// Applies one wide result with the configured overflow policy.
-///
-/// The sum is computed in `i128`, so signed and unsigned fields share one
-/// exact range check and saturation path. `Wrap` keeps the low operand bits of
-/// the two's complement result, which is the modulo-`2^width` value.
 fn field_arith(value: i128, kind: BitFieldType, overflow: BitOverflow) -> Option<u64> {
   let min = kind.min_value();
   let max = kind.max_value();
@@ -218,7 +304,6 @@ fn field_arith(value: i128, kind: BitFieldType, overflow: BitOverflow) -> Option
   }
 }
 
-/// Encodes one integer as the low bits of the operand width.
 fn field_encode(value: i128, kind: BitFieldType) -> u64 {
   (value as u64) & kind.mask()
 }

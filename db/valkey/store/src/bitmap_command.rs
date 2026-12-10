@@ -1,22 +1,26 @@
-//! `SETBIT`, `GETBIT`, `BITCOUNT` and `BITPOS` over sparse 4 KiB chunks.
+//! `SETBIT`, `GETBIT`, `BITCOUNT` and `BITPOS` over unified string chunks.
 //!
-//! The logical byte length lives in the metadata row, so indexing rules follow
-//! Valkey's string bitmap exactly: bit zero is the most significant bit of the
-//! first byte, negative indexes count backwards and an out-of-range read is a
-//! zero bit. Only non-zero chunks are materialized.
+//! A bitmap is a plain string, so `SET`, `GET`, `APPEND` and every bit command
+//! read and write the same bytes. Long ranges stream chunk by chunk instead of
+//! materialising a 512 MiB value. Bit zero is the most significant bit of the
+//! first byte, negative indexes count backwards and a read past the logical
+//! length is a zero bit.
 
-use anydb_kv::KvClient;
-use ihash::HashMap;
+use anydb_kv::{KvClient, MutationEntry};
 
 use crate::{
-  Error, Result, ValkeyStore, ValkeyType,
-  bitmap::{
-    BITMAP_CHUNK_BITS, BITMAP_CHUNK_BYTES, BITMAP_MAX_BITS, BitUnit, bitmap_bit_mask,
-    bitmap_chunk_bit, bitmap_chunk_of, bitmap_count_chunk, bitmap_is_external,
-    bitmap_set_chunk_bit,
-  },
+  Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
+  bitmap::{BITMAP_MAX_BITS, BitUnit, bit_mask, bit_range, byte_bit, full_bit_range, set_byte_bit},
+  key::STRING_CHUNK_BYTES,
+  meta::STRING_ENC_CHUNKED,
   store::View,
+  string_chunk::{ChunkScan, SpanWrite, scan_chunk, write_span},
 };
+
+/// Bits addressed by one 64 KiB string chunk.
+const CHUNK_BITS: u64 = (STRING_CHUNK_BYTES as u64) * 8;
+/// Chunk rows read by one streaming page.
+const BITMAP_SWEEP_PAGE: u32 = 32;
 
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `SETBIT`: sets one bit and returns its previous value.
@@ -27,30 +31,32 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
-    let meta = self.bitmap_load_view(&view, key, &mut mutation_li).await?;
+    let meta = self.string_load_view(&view, key, &mut mutation_li).await?;
+    let byte_idx = usize::try_from(offset / 8).map_err(|_| Error::BitOffset)?;
+    let old = self.read_byte(&view, meta.as_ref(), byte_idx).await?;
+    let mut next = old;
+    set_byte_bit(&mut next, (offset % 8) as u32, value);
     let version = match &meta {
       Some(meta) => meta.version,
-      None => self.next_version(None).await?,
+      None => self.next_version_from_txn(None).await?,
     };
-    let old_len = match &meta {
-      Some(meta) => usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?,
-      None => 0,
-    };
-    let chunk_idx = bitmap_chunk_of(offset);
-    let mut chunk = match self.bitmap_chunk_get(&view, version, chunk_idx).await? {
-      Some(raw) => raw,
-      None => vec![0_u8; BITMAP_CHUNK_BYTES],
-    };
-    let local = offset % BITMAP_CHUNK_BITS;
-    let old = bitmap_chunk_bit(&chunk, local);
-    bitmap_set_chunk_bit(&mut chunk, local, value);
-    self.bitmap_push_chunk(version, chunk_idx, &chunk, &mut mutation_li);
-    let needed = usize::try_from(offset / 8 + 1).map_err(|_| Error::BitOffset)?;
-    let new_len = old_len.max(needed);
     let expire_at_ms = meta.as_ref().map_or(0, |meta| meta.expire_at_ms);
-    self.bitmap_push_meta(key, version, new_len, expire_at_ms, &mut mutation_li)?;
+    write_span(
+      self,
+      &view,
+      SpanWrite {
+        key,
+        old: meta.as_ref(),
+        version,
+        offset: byte_idx,
+        value: &[next],
+        expire_at_ms,
+      },
+      &mut mutation_li,
+    )
+    .await?;
     self.finish_txn(txn, mutation_li).await?;
-    Ok(old)
+    Ok(byte_bit(old, (offset % 8) as u32))
   }
 
   /// `GETBIT`: reads one bit, reporting zero outside the logical length.
@@ -60,30 +66,22 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let view = self.snapshot_view().await?;
     let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
-    let meta = meta_li.pop().flatten();
-    let out = match &meta {
+    let out = match meta_li.pop().flatten() {
       None => false,
-      Some(meta) if meta.kind != ValkeyType::Bitmap => {
-        let _ = self.purge_expired(&expired_li).await;
-        return Err(Error::WrongType);
-      }
-      Some(meta) if !bitmap_is_external(meta) => {
-        let _ = self.purge_expired(&expired_li).await;
-        return Err(Error::CorruptMeta);
-      }
       Some(meta) => {
+        check_string(&meta)?;
         let len = u64::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
         if offset / 8 >= len {
           false
         } else {
-          let chunk = self
-            .bitmap_chunk_get(&view, meta.version, bitmap_chunk_of(offset))
+          let byte = self
+            .read_byte(&view, Some(&meta), (offset / 8) as usize)
             .await?;
-          chunk.is_some_and(|raw| bitmap_chunk_bit(&raw, offset % BITMAP_CHUNK_BITS))
+          byte_bit(byte, (offset % 8) as u32)
         }
       }
     };
-    let _ = self.purge_expired(&expired_li).await;
+    self.defer_expired(expired_li);
     Ok(out)
   }
 
@@ -97,26 +95,26 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = self.snapshot_view().await?;
     let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
     let Some(meta) = meta_li.pop().flatten() else {
-      let _ = self.purge_expired(&expired_li).await;
+      self.defer_expired(expired_li);
       return Ok(0);
     };
-    if meta.kind != ValkeyType::Bitmap {
-      let _ = self.purge_expired(&expired_li).await;
-      return Err(Error::WrongType);
-    }
-    if !bitmap_is_external(&meta) {
-      let _ = self.purge_expired(&expired_li).await;
-      return Err(Error::CorruptMeta);
-    }
+    check_string(&meta)?;
     let len = usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
-    let out = match bitmap_range(len, range, unit) {
-      None => 0,
-      Some((first, last)) => {
-        let chunk_li = self.bitmap_chunk_map(&view, meta.version).await?;
-        bitmap_count_total(&chunk_li, first, last)
-      }
+    let bound = match range {
+      Some(_) => bit_range(len, range, unit),
+      None => full_bit_range(len),
     };
-    let _ = self.purge_expired(&expired_li).await;
+    let Some((first, last)) = bound else {
+      self.defer_expired(expired_li);
+      return Ok(0);
+    };
+    let out = if meta.encoding_tag() == STRING_ENC_CHUNKED {
+      self.count_chunked(&view, &meta, first, last).await?
+    } else {
+      let bytes = self.read_value_view(&view, &meta).await?;
+      count_slice(&bytes, 0, first, last)
+    };
+    self.defer_expired(expired_li);
     Ok(out)
   }
 
@@ -131,143 +129,234 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = self.snapshot_view().await?;
     let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
     let Some(meta) = meta_li.pop().flatten() else {
-      let _ = self.purge_expired(&expired_li).await;
+      self.defer_expired(expired_li);
       return Ok(if bit { -1 } else { 0 });
     };
-    if meta.kind != ValkeyType::Bitmap {
-      let _ = self.purge_expired(&expired_li).await;
-      return Err(Error::WrongType);
-    }
-    if !bitmap_is_external(&meta) {
-      let _ = self.purge_expired(&expired_li).await;
-      return Err(Error::CorruptMeta);
-    }
+    check_string(&meta)?;
     let len = usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
     let implicit = range.is_none();
-    let Some((first, last)) = bitmap_range(len, range, unit) else {
-      let _ = self.purge_expired(&expired_li).await;
+    let bound = match range {
+      Some(_) => bit_range(len, range, unit),
+      None => full_bit_range(len),
+    };
+    let Some((first, last)) = bound else {
+      self.defer_expired(expired_li);
       return Ok(-1);
     };
-    let chunk_li = self.bitmap_chunk_map(&view, meta.version).await?;
-    let found = bitmap_scan_pos(&chunk_li, bit, first, last);
+    let found = if meta.encoding_tag() == STRING_ENC_CHUNKED {
+      self.pos_chunked(&view, &meta, bit, first, last).await?
+    } else {
+      let bytes = self.read_value_view(&view, &meta).await?;
+      pos_slice(&bytes, 0, bit, first, last)
+    };
     let out = match found {
       Some(pos) => i64::try_from(pos).map_err(|_| Error::TooLarge)?,
-      None if implicit && !bit => {
-        i64::try_from(bitmap_total_bits(len)?).map_err(|_| Error::TooLarge)?
-      }
+      None if implicit && !bit => i64::try_from(len)
+        .map_err(|_| Error::TooLarge)?
+        .checked_mul(8)
+        .ok_or(Error::TooLarge)?,
       None => -1,
     };
-    let _ = self.purge_expired(&expired_li).await;
+    self.defer_expired(expired_li);
     Ok(out)
   }
-}
 
-/// Normalizes an optional range into the inclusive total bit range.
-fn bitmap_range(len: usize, range: Option<(i64, i64)>, unit: BitUnit) -> Option<(u64, u64)> {
-  if len == 0 {
-    return None;
+  /// Loads one string metadata row and type-checks it.
+  pub(crate) async fn string_load_view(
+    &self,
+    view: &View<'_, B>,
+    key: &[u8],
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<Option<ValkeyMeta>> {
+    let meta = self.string_load_dst_view(view, key, mutation_li).await?;
+    if let Some(meta) = &meta {
+      check_string(meta)?;
+    }
+    Ok(meta)
   }
-  let Some((start, end)) = range else {
-    return Some((0, bitmap_total_bits(len).ok()? - 1));
-  };
-  let total = match unit {
-    BitUnit::Byte => u64::try_from(len).ok()?,
-    BitUnit::Bit => bitmap_total_bits(len).ok()?,
-  };
-  let total = i64::try_from(total).ok()?;
-  if start < 0 && end < 0 && start > end {
-    return None;
-  }
-  let mut first = if start < 0 {
-    total.saturating_add(start)
-  } else {
-    start
-  };
-  let mut last = if end < 0 {
-    total.saturating_add(end)
-  } else {
-    end
-  };
-  first = first.max(0);
-  last = last.max(0).min(total - 1);
-  if first >= total || first > last {
-    return None;
-  }
-  let first = u64::try_from(first).ok()?;
-  let last = u64::try_from(last).ok()?;
-  match unit {
-    BitUnit::Byte => Some((first * 8, last * 8 + 7)),
-    BitUnit::Bit => Some((first, last)),
-  }
-}
 
-/// Total number of bits of one logical bitmap length.
-fn bitmap_total_bits(len: usize) -> Result<u64> {
-  u64::try_from(len)
-    .map_err(|_| Error::TooLarge)?
-    .checked_mul(8)
-    .ok_or(Error::TooLarge)
-}
+  /// Loads one destination row without a type check.
+  ///
+  /// `BITOP` overwrites a destination of any type, so its old version must be
+  /// queued for GC exactly like a replaced string.
+  pub(crate) async fn string_load_dst_view(
+    &self,
+    view: &View<'_, B>,
+    key: &[u8],
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<Option<ValkeyMeta>> {
+    let (mut meta_li, expired_li) = self.load_meta_view(view, &[key.to_vec()]).await?;
+    for (expired_key, meta) in &expired_li {
+      self.push_drop(expired_key, meta, mutation_li)?;
+    }
+    Ok(meta_li.pop().flatten())
+  }
 
-/// Counts set bits across the inclusive total bit range.
-fn bitmap_count_total(chunk_li: &HashMap<u32, Vec<u8>>, first: u64, last: u64) -> u64 {
-  let first_chunk = (first / BITMAP_CHUNK_BITS) as u32;
-  let last_chunk = (last / BITMAP_CHUNK_BITS) as u32;
-  let mut total = 0_u64;
-  for chunk in first_chunk..=last_chunk {
-    let Some(value) = chunk_li.get(&chunk) else {
-      continue;
+  /// Reads one byte, reporting zero outside the logical length.
+  async fn read_byte(
+    &self,
+    view: &View<'_, B>,
+    meta: Option<&ValkeyMeta>,
+    byte_idx: usize,
+  ) -> Result<u8> {
+    let Some(meta) = meta else {
+      return Ok(0);
     };
-    let base = u64::from(chunk) * BITMAP_CHUNK_BITS;
-    let local_first = first.saturating_sub(base);
-    let local_last = (last - base).min(BITMAP_CHUNK_BITS - 1);
-    total += bitmap_count_chunk(value, local_first, local_last);
+    let len = usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
+    if byte_idx >= len {
+      return Ok(0);
+    }
+    let bytes = self.read_slice_view(view, meta, byte_idx, byte_idx).await?;
+    bytes.first().copied().ok_or(Error::CorruptChunk)
+  }
+
+  async fn count_chunked(
+    &self,
+    view: &View<'_, B>,
+    meta: &ValkeyMeta,
+    first: u64,
+    last: u64,
+  ) -> Result<u64> {
+    let first_chunk = u32::try_from(first / CHUNK_BITS).map_err(|_| Error::BitOffset)?;
+    let last_chunk = u32::try_from(last / CHUNK_BITS).map_err(|_| Error::BitOffset)?;
+    let mut total = 0_u64;
+    scan_chunk(
+      self,
+      view,
+      meta,
+      ChunkScan {
+        first: first_chunk,
+        last: last_chunk,
+        page: BITMAP_SWEEP_PAGE,
+      },
+      |idx, bytes| {
+        let base = u64::from(idx) * CHUNK_BITS;
+        total += count_slice(bytes, base, first, last);
+        Ok(true)
+      },
+    )
+    .await?;
+    Ok(total)
+  }
+
+  async fn pos_chunked(
+    &self,
+    view: &View<'_, B>,
+    meta: &ValkeyMeta,
+    bit: bool,
+    first: u64,
+    last: u64,
+  ) -> Result<Option<u64>> {
+    let first_chunk = u32::try_from(first / CHUNK_BITS).map_err(|_| Error::BitOffset)?;
+    let last_chunk = u32::try_from(last / CHUNK_BITS).map_err(|_| Error::BitOffset)?;
+    let mut found = None;
+    let mut next = first_chunk;
+    scan_chunk(
+      self,
+      view,
+      meta,
+      ChunkScan {
+        first: first_chunk,
+        last: last_chunk,
+        page: BITMAP_SWEEP_PAGE,
+      },
+      |idx, bytes| {
+        while next < idx {
+          if let Some(pos) = pos_gap(next, bit, first, last) {
+            found = Some(pos);
+            return Ok(false);
+          }
+          next += 1;
+        }
+        let base = u64::from(idx) * CHUNK_BITS;
+        if let Some(pos) = pos_slice(bytes, base, bit, first, last) {
+          found = Some(pos);
+          return Ok(false);
+        }
+        next = idx + 1;
+        Ok(true)
+      },
+    )
+    .await?;
+    if found.is_none() {
+      while next <= last_chunk {
+        if let Some(pos) = pos_gap(next, bit, first, last) {
+          found = Some(pos);
+          break;
+        }
+        next += 1;
+      }
+    }
+    Ok(found)
+  }
+}
+
+/// First requested bit of a missing (all-zero) chunk.
+fn pos_gap(chunk: u32, bit: bool, first: u64, last: u64) -> Option<u64> {
+  if bit {
+    return None;
+  }
+  let base = u64::from(chunk) * CHUNK_BITS;
+  let start = first.max(base);
+  let end = last.min(base + CHUNK_BITS - 1);
+  (start <= end).then_some(start)
+}
+
+fn check_string(meta: &ValkeyMeta) -> Result<()> {
+  if meta.kind != ValkeyType::String {
+    return Err(Error::WrongType);
+  }
+  Ok(())
+}
+
+/// Counts set bits of one slice whose first byte is `base_byte`.
+fn count_slice(bytes: &[u8], base: u64, first: u64, last: u64) -> u64 {
+  let first_byte = first / 8;
+  let last_byte = last / 8;
+  let mut total = 0_u64;
+  for (pos, byte) in bytes.iter().enumerate() {
+    let global = base / 8 + pos as u64;
+    if global < first_byte || global > last_byte {
+      continue;
+    }
+    let lo = if global == first_byte {
+      (first % 8) as u32
+    } else {
+      0
+    };
+    let hi = if global == last_byte {
+      (last % 8) as u32
+    } else {
+      7
+    };
+    total += u64::from((*byte & bit_mask(lo, hi)).count_ones());
   }
   total
 }
 
-/// Finds the first requested bit across the inclusive total bit range.
-fn bitmap_scan_pos(
-  chunk_li: &HashMap<u32, Vec<u8>>,
-  bit: bool,
-  first: u64,
-  last: u64,
-) -> Option<u64> {
-  let first_chunk = (first / BITMAP_CHUNK_BITS) as u32;
-  let last_chunk = (last / BITMAP_CHUNK_BITS) as u32;
-  for chunk in first_chunk..=last_chunk {
-    let base = u64::from(chunk) * BITMAP_CHUNK_BITS;
-    let local_first = first.saturating_sub(base);
-    let local_last = (last - base).min(BITMAP_CHUNK_BITS - 1);
-    let Some(value) = chunk_li.get(&chunk) else {
-      if !bit {
-        return Some(base + local_first);
-      }
+/// Finds the first requested bit of one slice whose first byte is `base`.
+fn pos_slice(bytes: &[u8], base: u64, bit: bool, first: u64, last: u64) -> Option<u64> {
+  let first_byte = first / 8;
+  let last_byte = last / 8;
+  for (pos, byte) in bytes.iter().enumerate() {
+    let global = base / 8 + pos as u64;
+    if global < first_byte || global > last_byte {
       continue;
+    }
+    let lo = if global == first_byte {
+      (first % 8) as u32
+    } else {
+      0
     };
-    let first_byte = (local_first / 8) as usize;
-    let last_byte = (local_last / 8) as usize;
-    for (pos, byte) in value
-      .iter()
-      .enumerate()
-      .take(last_byte + 1)
-      .skip(first_byte)
-    {
-      let lo = if pos == first_byte {
-        (local_first % 8) as u32
-      } else {
-        0
-      };
-      let hi = if pos == last_byte {
-        (local_last % 8) as u32
-      } else {
-        7
-      };
-      let mask = bitmap_bit_mask(lo, hi);
-      let candidate = if bit { *byte & mask } else { !*byte & mask };
-      if candidate != 0 {
-        return Some(base + (pos as u64) * 8 + u64::from(candidate.leading_zeros()));
-      }
+    let hi = if global == last_byte {
+      (last % 8) as u32
+    } else {
+      7
+    };
+    let mask = bit_mask(lo, hi);
+    let candidate = if bit { *byte & mask } else { !*byte & mask };
+    if candidate != 0 {
+      return Some(global * 8 + u64::from(candidate.leading_zeros()));
     }
   }
   None

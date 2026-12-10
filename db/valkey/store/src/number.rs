@@ -2,6 +2,8 @@
 
 use core::str;
 
+use zmij::Buffer as ZmijBuffer;
+
 use crate::{Error, Result};
 
 /// Parses one canonical signed 64-bit integer.
@@ -39,10 +41,13 @@ pub(crate) fn parse_f64(raw: &[u8]) -> Result<f64> {
 }
 
 /// Formats a float the way Valkey stores arithmetic results.
+///
+/// `zmij` emits the shortest round-trippable form (at most 17 significant
+/// digits) with the same `0` special case Valkey uses.
 pub(crate) fn format_float(value: f64) -> String {
   if value == 0.0 {
     String::from("0")
   } else {
-    format!("{value}")
+    ZmijBuffer::new().format_finite(value).to_owned()
   }
 }

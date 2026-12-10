@@ -1,6 +1,4 @@
-use anydb_base::KeyspaceId;
-use anydb_valkey_json::{JsonStore, parse_document};
-use anydb_valkey_store::ValkeyKeyspace;
+use anydb_valkey_json::parse_document;
 
 #[test]
 fn parses_document_into_jsonb() {
@@ -12,12 +10,4 @@ fn parses_document_into_jsonb() {
 fn rejects_malformed_json() {
   assert!(parse_document("{").is_err());
   assert!(parse_document("not json").is_err());
-}
-
-#[test]
-fn store_binds_keyspace_and_parses() {
-  let keyspace = ValkeyKeyspace::new(KeyspaceId::new(8).unwrap(), "valkey");
-  let store = JsonStore::new(keyspace.clone());
-  assert_eq!(store.keyspace().codec().id(), keyspace.codec().id());
-  assert!(store.parse(r#"{"a":1}"#).is_ok());
 }

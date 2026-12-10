@@ -8,7 +8,7 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  Error, ExpireCond, INLINE_MAX_BYTES, SetCfg, ValkeyKeyspace, ValkeyStore,
+  Error, ExpireCond, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyStore,
 };
 
 thread_local! {
@@ -102,10 +102,17 @@ fn rename_and_copy_across_inline_and_external_values() {
   assert!(!block_on(store.copy(b"dst2", b"copy", false)).unwrap());
   assert!(block_on(store.copy(b"dst2", b"copy", true)).unwrap());
 
-  let big = vec![b'z'; INLINE_MAX_BYTES + 8];
+  let big = vec![b'z'; STRING_CHUNK_BYTES + 8];
   block_on(store.set(b"big", &big, SetCfg::default())).unwrap();
   assert!(block_on(store.copy(b"big", b"bigcopy", false)).unwrap());
   assert_eq!(block_on(store.get(b"bigcopy")).unwrap(), Some(big));
+
+  // A copy above one 256-row page commits its chunk rows in several bounded
+  // transactions while keeping the source snapshot stable.
+  let huge = vec![b'q'; STRING_CHUNK_BYTES * 300 + 7];
+  block_on(store.set(b"huge", &huge, SetCfg::default())).unwrap();
+  assert!(block_on(store.copy(b"huge", b"hugecopy", false)).unwrap());
+  assert_eq!(block_on(store.get(b"hugecopy")).unwrap(), Some(huge));
 }
 
 #[test]

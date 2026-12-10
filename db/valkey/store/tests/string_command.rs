@@ -8,8 +8,8 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  Error, Expire, INLINE_MAX_BYTES, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyMeta,
-  ValkeyStore, ValkeyType, chunk_key, decode_meta, encode_meta, meta_key,
+  Error, Expire, STRING_CHUNK_BYTES, STRING_ENC_INT64, STRING_INT64_BYTES, SetCfg, ValkeyKeyspace,
+  ValkeyMeta, ValkeyStore, ValkeyType, chunk_key, decode_meta, encode_meta, meta_key,
 };
 
 thread_local! {
@@ -107,7 +107,7 @@ fn kv_backend_enum_drives_the_engine() {
 #[test]
 fn inline_value_stays_in_metadata() {
   let (store, cluster, keyspace) = store();
-  let value = vec![b'a'; INLINE_MAX_BYTES];
+  let value = vec![b'a'; STRING_CHUNK_BYTES];
   block_on(store.set(b"k", &value, SetCfg::default())).unwrap();
   assert_eq!(block_on(store.get(b"k")).unwrap(), Some(value.clone()));
   assert_eq!(block_on(store.str_len(b"k")).unwrap(), value.len());
@@ -118,7 +118,7 @@ fn inline_value_stays_in_metadata() {
 #[test]
 fn large_value_promotes_to_chunk() {
   let (store, cluster, keyspace) = store();
-  let value = vec![b'b'; INLINE_MAX_BYTES + 1];
+  let value = vec![b'b'; STRING_CHUNK_BYTES + 1];
   block_on(store.set(b"k", &value, SetCfg::default())).unwrap();
   assert_eq!(block_on(store.get(b"k")).unwrap(), Some(value.clone()));
   let version = version_of(&cluster, &keyspace, b"k");
@@ -402,12 +402,33 @@ fn set_range_pads_the_gap() {
 
 #[test]
 fn integer_arithmetic_and_overflow() {
-  let (store, ..) = store();
+  let (store, cluster, keyspace) = store();
   assert_eq!(block_on(store.incr(b"n")).unwrap(), 1);
   assert_eq!(block_on(store.incr(b"n")).unwrap(), 2);
   assert_eq!(block_on(store.incr_by(b"n", 10)).unwrap(), 12);
   assert_eq!(block_on(store.decr(b"n")).unwrap(), 11);
   assert_eq!(block_on(store.decr_by(b"n", 5)).unwrap(), 6);
+  let meta = meta_of(&cluster, &keyspace, b"n");
+  assert_eq!(meta.encoding_tag(), STRING_ENC_INT64);
+  assert_eq!(meta.ext_header.len(), STRING_INT64_BYTES);
+  assert_eq!(block_on(store.get(b"n")).unwrap(), Some(b"6".to_vec()));
+
+  // A canonical integer SET takes the inline fast path, while a text form with
+  // leading zeroes keeps its exact bytes.
+  block_on(store.set(b"canon", b"-42", SetCfg::default())).unwrap();
+  assert_eq!(
+    meta_of(&cluster, &keyspace, b"canon").encoding_tag(),
+    STRING_ENC_INT64
+  );
+  block_on(store.set(b"padded", b"007", SetCfg::default())).unwrap();
+  assert_ne!(
+    meta_of(&cluster, &keyspace, b"padded").encoding_tag(),
+    STRING_ENC_INT64
+  );
+  assert_eq!(
+    block_on(store.get(b"padded")).unwrap(),
+    Some(b"007".to_vec())
+  );
 
   block_on(store.set(b"bad", b"12x", SetCfg::default())).unwrap();
   assert!(matches!(
@@ -426,6 +447,17 @@ fn float_arithmetic_rejects_non_finite_value() {
   block_on(store.set(b"f", b"10.5", SetCfg::default())).unwrap();
   assert_eq!(block_on(store.incr_by_float(b"f", 0.25)).unwrap(), 10.75);
   assert_eq!(block_on(store.get(b"f")).unwrap(), Some(b"10.75".to_vec()));
+  // zmij emits the shortest exact form, which keeps all 17 significant digits
+  // needed to round-trip a binary double.
+  block_on(store.set(b"precise", b"0.1", SetCfg::default())).unwrap();
+  assert_eq!(
+    block_on(store.incr_by_float(b"precise", 0.2)).unwrap(),
+    0.300_000_000_000_000_04
+  );
+  assert_eq!(
+    block_on(store.get(b"precise")).unwrap(),
+    Some(b"0.30000000000000004".to_vec())
+  );
 
   assert!(matches!(
     block_on(store.incr_by_float(b"f", f64::NAN)),

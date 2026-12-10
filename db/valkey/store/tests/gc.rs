@@ -6,6 +6,7 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_ddl::{GcQueue, GcTask as DdlGcTask, valkey_version_range};
 use anydb_kv::{MockCluster, MockTiKvClient, TiKvTxn, TxnCfg};
 use anydb_valkey_store::{
   Expire, GC_RANGE_SCAN_LIMIT, GcDrain, GcTask, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace,
@@ -186,7 +187,7 @@ fn gc_of_one_container_keeps_another_version() {
 }
 
 #[test]
-fn small_version_is_row_deleted_through_mvcc() {
+fn small_version_is_reclaimed_by_one_range_destroy() {
   let (store, cluster, keyspace) = store();
   // A chunked string below one scan window owns only a few external rows.
   let value = vec![b'a'; STRING_CHUNK_BYTES + 8];
@@ -197,8 +198,8 @@ fn small_version_is_row_deleted_through_mvcc() {
   let drain = block_on(store.drain_gc(1)).unwrap();
   assert_eq!(drain.task_cnt, 1);
   assert_eq!(drain.key_cnt, 2);
-  // The small path must use MVCC tombstones, not a range destroy.
-  assert!(cluster.destroy_li().is_empty());
+  // Every version, however small, is reclaimed by one O(1) range destroy.
+  assert_eq!(cluster.destroy_li().len(), 1);
   assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
   assert_eq!(block_on(store.drain_gc(1)).unwrap(), GcDrain::default());
 }
@@ -289,6 +290,24 @@ fn flush_db_deletes_more_than_one_batch() {
   assert_eq!(block_on(store.flush_db()).unwrap(), 260);
   assert_eq!(block_on(store.get(b"k0")).unwrap(), None);
   assert_eq!(block_on(store.get(b"k259")).unwrap(), None);
+}
+
+#[test]
+fn cluster_queue_task_is_reclaimed_by_the_same_range_destroy() {
+  let (store, cluster, keyspace) = store();
+  block_on(store.set(b"k", &large(b'a'), SetCfg::default())).unwrap();
+  let version = version_of(&cluster, &keyspace, b"k");
+  let codec = cluster.codec("anydb").unwrap();
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let range = valkey_version_range(tenant().get(), db().get(), version);
+  let task = DdlGcTask::valkey(version, tenant().get(), 0, db().get(), version, vec![range]);
+  block_on(GcQueue::new().persist(&client, &task, TimeoutBudget::empty())).unwrap();
+
+  let drain = block_on(store.drain_gc(4)).unwrap();
+  assert_eq!(drain.task_cnt, 1);
+  assert!(drain.key_cnt >= 3);
+  assert_eq!(cluster.destroy_li().len(), 1);
+  assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
 }
 
 #[test]

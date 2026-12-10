@@ -107,21 +107,28 @@ fn pfadd_and_pfcount_roundtrip() {
 }
 
 #[test]
-fn sparse_sketch_promotes_to_dense_chunks() {
+fn sparse_sketch_promotes_to_inline_dense() {
   let (store, cluster, keyspace) = store();
   add_many(&store, b"hll", 0..2_000, 7);
   let meta = meta_of(&cluster, &keyspace, b"hll").unwrap();
   assert_eq!(meta.encoding_tag(), HLL_ENC_DENSE);
+  assert_eq!(meta.ext_header.len(), HLL_DENSE_BYTES);
   for idx in 0..3 {
-    let chunk = chunk_value(&cluster, &keyspace, meta.version, idx).unwrap();
-    assert_eq!(chunk.len(), HLL_DENSE_BYTES / 3);
+    assert!(chunk_value(&cluster, &keyspace, meta.version, idx).is_none());
   }
   let extra_li = item_li(5_000..5_100, 7);
   assert!(block_on(store.pfadd(b"hll", &extra_li)).unwrap());
   let next_meta = meta_of(&cluster, &keyspace, b"hll").unwrap();
   assert_eq!(next_meta.version, meta.version);
+  assert_eq!(next_meta.ext_header.len(), HLL_DENSE_BYTES);
   let count = block_on(store.pfcount(&[b"hll".to_vec()])).unwrap();
   assert!(relative_error(count, 2_100) < 0.03);
+  // PFCOUNT persists the estimate and a later call reads the cache.
+  assert_eq!(
+    meta_of(&cluster, &keyspace, b"hll").unwrap().exact_len,
+    i64::try_from(count).unwrap()
+  );
+  assert_eq!(block_on(store.pfcount(&[b"hll".to_vec()])).unwrap(), count);
 }
 
 #[test]
@@ -209,17 +216,18 @@ fn ttl_survives_updates() {
 }
 
 #[test]
-fn del_queues_the_dense_version() {
+fn del_drops_inline_dense_without_gc() {
   let (store, cluster, keyspace) = store();
   add_many(&store, b"hll", 0..2_000, 3);
   let version = meta_of(&cluster, &keyspace, b"hll").unwrap().version;
   assert_eq!(block_on(store.del(&[b"hll".to_vec()])).unwrap(), 1);
-  assert!(chunk_value(&cluster, &keyspace, version, 0).is_some());
+  assert!(meta_of(&cluster, &keyspace, b"hll").is_none());
+  for idx in 0..3 {
+    assert!(chunk_value(&cluster, &keyspace, version, idx).is_none());
+  }
   let drain = block_on(store.drain_gc(8)).unwrap();
-  assert_eq!(drain.task_cnt, 1);
-  assert!(drain.key_cnt >= 3);
-  assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
-  assert!(chunk_value(&cluster, &keyspace, version, 2).is_none());
+  assert_eq!(drain.task_cnt, 0);
+  assert_eq!(drain.key_cnt, 0);
 }
 
 #[test]

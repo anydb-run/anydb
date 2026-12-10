@@ -19,7 +19,7 @@ use ihash::HashMap;
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
   key::{
-    CONTAINER_INLINE_MAX_BYTES, COUNTER_SHARD_CNT, INLINE_MAX_ITEMS, KeyValue, counter_shard_of,
+    COUNTER_SHARD_CNT, INLINE_MAX_ITEMS, KeyValue, STRING_CHUNK_BYTES, counter_shard_of,
     counter_slot_key, hash_data_end, hash_data_start, hash_field_key, hash_index_key,
     hash_index_start,
   },
@@ -134,16 +134,15 @@ pub(crate) fn hash_inline_encoded_len(field_li: &[HashField]) -> usize {
 /// Whether one hash still fits inline.
 ///
 /// Both the item cap and the serialized `ext_header` byte cap must hold, so a
-/// metadata row never carries a payload larger than [`CONTAINER_INLINE_MAX_BYTES`].
+/// metadata row never carries a payload larger than [`STRING_CHUNK_BYTES`].
 pub(crate) fn hash_inline_fits(field_li: &[HashField]) -> bool {
-  field_li.len() <= INLINE_MAX_ITEMS
-    && hash_inline_encoded_len(field_li) <= CONTAINER_INLINE_MAX_BYTES
+  field_li.len() <= INLINE_MAX_ITEMS && hash_inline_encoded_len(field_li) <= STRING_CHUNK_BYTES
 }
 
 /// Encodes the inline field sequence carried inside `ext_header`.
 ///
 /// Only called once [`hash_inline_fits`] returned `true`, so every length is at
-/// most [`CONTAINER_INLINE_MAX_BYTES`] and fits a `u16`.
+/// most [`STRING_CHUNK_BYTES`] and fits a `u16`.
 pub(crate) fn hash_inline_encode(field_li: &[HashField]) -> Result<Vec<u8>> {
   let cnt = u16::try_from(field_li.len()).map_err(|_| Error::TooLarge)?;
   let mut out = Vec::with_capacity(2 + field_li.len() * 8);
@@ -704,7 +703,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           self.push_meta(key, &next, mutation_li)
         }
         None => {
-          let version = self.hash_next_version(None).await?;
+          let version = self.next_version_from_txn(None).await?;
           let mut meta = ValkeyMeta::new(ValkeyType::Hash, version);
           meta.expire_at_ms = expire_at_ms;
           meta.exact_len = i64::try_from(field_li.len()).map_err(|_| Error::TooLarge)?;
@@ -727,7 +726,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     expire_at_ms: u64,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    let version = self.hash_next_version(old).await?;
+    let version = self.next_version_from_txn(old).await?;
     let mut ttl = false;
     for field in field_li {
       let row_key = self.hash_field_key_of(version, &field.field);
@@ -755,14 +754,5 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.push_gc(old, mutation_li)?;
     }
     Ok(())
-  }
-
-  /// Allocates one container version newer than the replaced metadata.
-  async fn hash_next_version(&self, old: Option<&ValkeyMeta>) -> Result<u64> {
-    let version = self.backend.tso().await?;
-    if version == 0 || old.is_some_and(|meta| version <= meta.version) {
-      return Err(Error::VersionReuse);
-    }
-    Ok(version)
   }
 }

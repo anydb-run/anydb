@@ -296,12 +296,18 @@ fn invalid_type_offset_and_wrong_type_are_rejected() {
     Err(Error::BitOffset)
   ));
   block_on(store.set(b"text", b"x", SetCfg::default())).unwrap();
+  // A plain string is the bitmap canvas, so BITFIELD reads it natively.
+  assert_eq!(
+    block_on(store.bit_field(b"text", &[get(unsigned(8), BitFieldOffset::Index(0))])).unwrap(),
+    vec![Some(b'x' as i64)]
+  );
+  block_on(store.hset(b"hash", &[(b"f".to_vec(), b"v".to_vec())])).unwrap();
   assert!(matches!(
-    block_on(store.bit_field(b"text", &[get(unsigned(8), BitFieldOffset::Index(0))])),
+    block_on(store.bit_field(b"hash", &[get(unsigned(8), BitFieldOffset::Index(0))])),
     Err(Error::WrongType)
   ));
   assert!(matches!(
-    block_on(store.bit_field_ro(b"text", &[get(unsigned(8), BitFieldOffset::Index(0))])),
+    block_on(store.bit_field_ro(b"hash", &[get(unsigned(8), BitFieldOffset::Index(0))])),
     Err(Error::WrongType)
   ));
 }

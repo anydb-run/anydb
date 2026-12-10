@@ -1,22 +1,28 @@
-//! `PFADD`, `PFCOUNT` and `PFMERGE` over sparse and dense HyperLogLogs.
+//! `PFADD`, `PFCOUNT` and `PFMERGE` over inline sparse and dense HyperLogLogs.
 //!
-//! Sparse sketches stay inline in the metadata row until their pair list no
-//! longer fits. Dense sketches are stored as three 4 KiB chunk rows under the
-//! container version, so `DEL` only queues that version for lazy GC. Merging
-//! takes the maximum register of every input without mutating any source.
+//! Sparse sketches stay inline in the metadata extension until their pair list
+//! no longer fits. A dense sketch is exactly 12 KiB and also lives inline in
+//! `ext_header`, so a HyperLogLog never owns external rows and `DEL` only drops
+//! its metadata row. `PFCOUNT` caches the cardinality estimate in the metadata
+//! length field and invalidates it on every add. `PFMERGE` loads every source
+//! through one `batch_get` and takes the maximum register of every input.
+
+use core::slice;
 
 use anydb_kv::{KvClient, MutationEntry};
 
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
   hll::{
-    HLL_DENSE_BYTES, HLL_DENSE_CHUNK_BYTES, HLL_DENSE_CHUNK_CNT, HLL_ENC_DENSE, HLL_ENC_SPARSE,
-    HLL_REG_CNT, HllData, hll_estimate, hll_is_dense, hll_merge_into, hll_raw_dense,
-    hll_raw_sparse, hll_sparse_decode, hll_sparse_encode, hll_sparse_fits, hll_sparse_raw,
+    HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, HLL_REG_CNT, HllData, hll_estimate,
+    hll_merge_into, hll_raw_dense, hll_raw_sparse, hll_sparse_decode, hll_sparse_encode,
+    hll_sparse_fits, hll_sparse_raw,
   },
-  key::chunk_key,
   store::View,
 };
+
+/// Stored sentinel of an invalidated `PFCOUNT` cache.
+const HLL_CACHE_INVALID: i64 = -1;
 
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `PFADD`: adds elements and reports whether a register changed.
@@ -26,7 +32,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let mut mutation_li = Vec::new();
     let meta = self.hll_load_view(&view, key, &mut mutation_li).await?;
     let mut data = match &meta {
-      Some(meta) => self.hll_data_view(&view, meta).await?,
+      Some(meta) => self.hll_data_view(meta)?,
       None => HllData::Sparse(Vec::new()),
     };
     let mut changed = meta.is_none();
@@ -38,26 +44,21 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(false);
     }
     let expire_at_ms = meta.as_ref().map_or(0, |meta| meta.expire_at_ms);
+    let version = match &meta {
+      Some(meta) => meta.version,
+      None => self.next_version_from_txn(None).await?,
+    };
     match data {
+      HllData::Sparse(pair_li) if hll_sparse_fits(&pair_li) => {
+        self.hll_push_sparse(key, version, &pair_li, expire_at_ms, &mut mutation_li)?;
+      }
       HllData::Sparse(pair_li) => {
-        if hll_sparse_fits(&pair_li) {
-          let version = match &meta {
-            Some(meta) => meta.version,
-            None => self.next_version(None).await?,
-          };
-          self.hll_push_sparse(key, version, &pair_li, expire_at_ms, &mut mutation_li)?;
-        } else {
-          let raw = hll_sparse_raw(&pair_li);
-          let dense = hll_raw_dense(&raw);
-          self
-            .hll_write_dense(key, meta.as_ref(), &dense, expire_at_ms, &mut mutation_li)
-            .await?;
-        }
+        let raw = hll_sparse_raw(&pair_li);
+        let dense = hll_raw_dense(&raw);
+        self.hll_push_dense(key, version, &dense, expire_at_ms, &mut mutation_li)?;
       }
       HllData::Dense(raw) => {
-        self
-          .hll_write_dense(key, meta.as_ref(), &raw, expire_at_ms, &mut mutation_li)
-          .await?;
+        self.hll_push_dense(key, version, &raw, expire_at_ms, &mut mutation_li)?;
       }
     }
     self.finish_txn(txn, mutation_li).await?;
@@ -71,60 +72,67 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let view = self.snapshot_view().await?;
     let (meta_li, expired_li) = self.load_meta_view(&view, key_li).await?;
+    if key_li.len() == 1
+      && let Some(Some(meta)) = meta_li.first()
+    {
+      hll_meta_check(meta)?;
+      if let Some(cached) = hll_cached(meta)? {
+        self.defer_expired(expired_li);
+        return Ok(cached);
+      }
+    }
     let mut raw = vec![0_u8; HLL_REG_CNT];
     for meta in meta_li.iter().flatten() {
-      if let Err(err) = hll_meta_check(meta) {
-        let _ = self.purge_expired(&expired_li).await;
-        return Err(err);
-      }
-      let data = self.hll_data_view(&view, meta).await?;
+      hll_meta_check(meta)?;
+      let data = self.hll_data_view(meta)?;
       hll_merge_into(&mut raw, &data);
     }
     let out = hll_estimate(&raw);
-    let _ = self.purge_expired(&expired_li).await;
+    self.defer_expired(expired_li);
+    if key_li.len() == 1
+      && let Some(Some(meta)) = meta_li.first()
+    {
+      self.hll_cache(key_li[0].clone(), meta, out).await?;
+    }
     Ok(out)
   }
 
   /// `PFMERGE`: merges `dst` and every source into `dst`.
+  ///
+  /// Every metadata row is read through one `batch_get`; the dense payloads are
+  /// inline, so merging never issues a per-source round trip.
   pub async fn pfmerge(&self, dst: &[u8], src_li: &[Vec<u8>]) -> Result<()> {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
-    let mut mutation_li = Vec::new();
-    let dst_meta = self.hll_load_view(&view, dst, &mut mutation_li).await?;
-    let mut raw = vec![0_u8; HLL_REG_CNT];
-    if let Some(meta) = &dst_meta {
-      let data = self.hll_data_view(&view, meta).await?;
-      hll_merge_into(&mut raw, &data);
-    }
+    let mut key_li = Vec::with_capacity(src_li.len() + 1);
+    key_li.push(dst.to_vec());
     for src in src_li {
-      if src.as_slice() == dst {
-        continue;
+      if src.as_slice() != dst && !key_li.iter().any(|key| key == src) {
+        key_li.push(src.clone());
       }
-      let Some(meta) = self.hll_load_view(&view, src, &mut mutation_li).await? else {
-        continue;
-      };
-      let data = self.hll_data_view(&view, &meta).await?;
+    }
+    let (meta_li, expired_li) = self.load_meta_view(&view, &key_li).await?;
+    let mut mutation_li = Vec::new();
+    for (expired_key, meta) in &expired_li {
+      self.push_drop(expired_key, meta, &mut mutation_li)?;
+    }
+    let dst_meta = meta_li.first().cloned().flatten();
+    let mut raw = vec![0_u8; HLL_REG_CNT];
+    for meta in meta_li.iter().flatten() {
+      hll_meta_check(meta)?;
+      let data = self.hll_data_view(meta)?;
       hll_merge_into(&mut raw, &data);
     }
     let expire_at_ms = dst_meta.as_ref().map_or(0, |meta| meta.expire_at_ms);
+    let version = match &dst_meta {
+      Some(meta) => meta.version,
+      None => self.next_version_from_txn(None).await?,
+    };
     let pair_li = hll_raw_sparse(&raw);
-    let dense = dst_meta.as_ref().is_some_and(hll_is_dense);
-    if dense || !hll_sparse_fits(&pair_li) {
+    if !hll_sparse_fits(&pair_li) {
       let packed = hll_raw_dense(&raw);
-      self
-        .hll_write_dense(
-          dst,
-          dst_meta.as_ref(),
-          &packed,
-          expire_at_ms,
-          &mut mutation_li,
-        )
-        .await?;
+      self.hll_push_dense(dst, version, &packed, expire_at_ms, &mut mutation_li)?;
     } else {
-      let version = match &dst_meta {
-        Some(meta) => meta.version,
-        None => self.next_version(None).await?,
-      };
       self.hll_push_sparse(dst, version, &pair_li, expire_at_ms, &mut mutation_li)?;
     }
     self.finish_txn(txn, mutation_li).await
@@ -148,30 +156,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(meta)
   }
 
-  /// Loads the register payload of one live HyperLogLog.
-  async fn hll_data_view(&self, view: &View<'_, B>, meta: &ValkeyMeta) -> Result<HllData> {
-    if meta.encoding_tag() == HLL_ENC_SPARSE {
-      return Ok(HllData::Sparse(hll_sparse_decode(&meta.ext_header)?));
-    }
-    let key_li: Vec<Vec<u8>> = (0..HLL_DENSE_CHUNK_CNT)
-      .map(|idx| chunk_key(self.tenant_id, self.db_id, meta.version, idx as u32))
-      .collect();
-    let value_li = self.view_get_li(view, key_li).await?;
-    let mut raw = vec![0_u8; HLL_DENSE_BYTES];
-    for (idx, value) in value_li.into_iter().enumerate() {
-      let Some(value) = value else {
-        continue;
-      };
-      if value.len() != HLL_DENSE_CHUNK_BYTES {
-        return Err(Error::CorruptHll);
+  /// Decodes the register payload carried inline by one live HyperLogLog.
+  fn hll_data_view(&self, meta: &ValkeyMeta) -> Result<HllData> {
+    match meta.encoding_tag() {
+      HLL_ENC_SPARSE => Ok(HllData::Sparse(hll_sparse_decode(&meta.ext_header)?)),
+      HLL_ENC_DENSE => {
+        if meta.ext_header.len() != HLL_DENSE_BYTES {
+          return Err(Error::CorruptHll);
+        }
+        Ok(HllData::Dense(meta.ext_header.clone()))
       }
-      let start = idx * HLL_DENSE_CHUNK_BYTES;
-      raw
-        .get_mut(start..start + HLL_DENSE_CHUNK_BYTES)
-        .ok_or(Error::CorruptHll)?
-        .copy_from_slice(&value);
+      _ => Err(Error::CorruptMeta),
     }
-    Ok(HllData::Dense(raw))
   }
 
   /// Writes one sparse sketch back into its metadata row.
@@ -189,32 +185,23 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       expire_at_ms,
       encoding: HLL_ENC_SPARSE,
       len_mode: 0,
-      exact_len: i64::try_from(pair_li.len()).map_err(|_| Error::TooLarge)?,
+      exact_len: HLL_CACHE_INVALID,
       ext_header: hll_sparse_encode(pair_li)?,
     };
     self.push_meta(key, &meta, mutation_li)
   }
 
-  /// Writes one dense sketch as three chunk rows.
-  async fn hll_write_dense(
+  /// Writes one dense sketch inline in `ext_header`.
+  fn hll_push_dense(
     &self,
     key: &[u8],
-    old: Option<&ValkeyMeta>,
+    version: u64,
     raw: &[u8],
     expire_at_ms: u64,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    let version = match old {
-      Some(meta) if hll_is_dense(meta) => meta.version,
-      other => self.next_version(other).await?,
-    };
-    for idx in 0..HLL_DENSE_CHUNK_CNT {
-      let start = idx * HLL_DENSE_CHUNK_BYTES;
-      let chunk = raw
-        .get(start..start + HLL_DENSE_CHUNK_BYTES)
-        .ok_or(Error::CorruptHll)?;
-      let row_key = chunk_key(self.tenant_id, self.db_id, version, idx as u32);
-      mutation_li.push(MutationEntry::put(&row_key, chunk));
+    if raw.len() != HLL_DENSE_BYTES {
+      return Err(Error::CorruptHll);
     }
     let meta = ValkeyMeta {
       kind: ValkeyType::Hll,
@@ -222,16 +209,32 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       expire_at_ms,
       encoding: HLL_ENC_DENSE,
       len_mode: 0,
-      exact_len: HLL_REG_CNT as i64,
-      ext_header: Vec::new(),
+      exact_len: HLL_CACHE_INVALID,
+      ext_header: raw.to_vec(),
     };
-    self.push_meta(key, &meta, mutation_li)?;
-    if let Some(old) = old
-      && old.version != version
-    {
-      self.push_gc(old, mutation_li)?;
+    self.push_meta(key, &meta, mutation_li)
+  }
+
+  /// Persists one cardinality estimate when the cache is still stale.
+  async fn hll_cache(&self, key: Vec<u8>, observed: &ValkeyMeta, estimate: u64) -> Result<()> {
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let (mut meta_li, expired_li) = self.load_meta_view(&view, slice::from_ref(&key)).await?;
+    let mut mutation_li = Vec::new();
+    for (expired_key, meta) in &expired_li {
+      self.push_drop(expired_key, meta, &mut mutation_li)?;
     }
-    Ok(())
+    let Some(mut meta) = meta_li.pop().flatten() else {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(());
+    };
+    if meta.version != observed.version || hll_cached(&meta)?.is_some() {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(());
+    }
+    meta.exact_len = i64::try_from(estimate).unwrap_or(i64::MAX);
+    self.push_meta(&key, &meta, &mut mutation_li)?;
+    self.finish_txn(txn, mutation_li).await
   }
 }
 
@@ -244,4 +247,14 @@ fn hll_meta_check(meta: &ValkeyMeta) -> Result<()> {
     return Err(Error::CorruptMeta);
   }
   Ok(())
+}
+
+/// Cached cardinality of one HyperLogLog, or `None` when stale.
+fn hll_cached(meta: &ValkeyMeta) -> Result<Option<u64>> {
+  if meta.exact_len < 0 {
+    return Ok(None);
+  }
+  Ok(Some(
+    u64::try_from(meta.exact_len).map_err(|_| Error::CorruptHll)?,
+  ))
 }

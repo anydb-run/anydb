@@ -2,6 +2,7 @@ use core::{
   cell::Cell,
   future::Future,
   pin::pin,
+  slice,
   slice::from_ref,
   task::{Context, Poll, Waker},
 };
@@ -113,6 +114,18 @@ fn member_li(prefix: &str, cnt: usize) -> Vec<Vec<u8>> {
     .collect()
 }
 
+/// Forty-two distinct members that fit the 64 KiB inline cap, leaving room for
+/// exactly one more member before the container must promote.
+fn wide_member_li() -> Vec<Vec<u8>> {
+  (0..42)
+    .map(|idx| {
+      let mut member = vec![b'w'; 1_558];
+      member[..4].copy_from_slice(format!("{idx:04}").as_bytes());
+      member
+    })
+    .collect()
+}
+
 #[test]
 fn sadd_srem_membership_and_cardinality() {
   let f = fixture();
@@ -143,13 +156,14 @@ fn sadd_srem_membership_and_cardinality() {
 #[test]
 fn inline_set_promotes_past_the_byte_threshold() {
   let f = fixture();
-  let small = member_li("m", 42);
+  let small = wide_member_li();
   assert_eq!(block_on(f.store.sadd(b"s", &small)).unwrap(), 42);
   let meta = f.meta(b"s").unwrap();
   assert_eq!(meta.encoding_tag(), 0);
   assert_eq!(meta.exact_len, 42);
 
-  let extra = b"promote".to_vec();
+  let mut extra = vec![b'p'; 64];
+  extra[..7].copy_from_slice(b"promote");
   let extra_li = [extra.clone()];
   assert_eq!(block_on(f.store.sadd(b"s", &extra_li)).unwrap(), 1);
   let meta = f.meta(b"s").unwrap();
@@ -294,15 +308,16 @@ fn smove_moves_atomically_between_sets() {
 #[test]
 fn smove_promotes_the_destination_when_needed() {
   let f = fixture();
-  let fill = member_li("f", 42);
+  let fill = wide_member_li();
   block_on(f.store.sadd(b"dst", &fill)).unwrap();
   assert_eq!(f.meta(b"dst").unwrap().encoding_tag(), 0);
-  block_on(f.store.sadd(b"src", &[b"moved".to_vec()])).unwrap();
-  assert!(block_on(f.store.smove(b"src", b"dst", b"moved")).unwrap());
+  let moved = vec![b'm'; 64];
+  block_on(f.store.sadd(b"src", slice::from_ref(&moved))).unwrap();
+  assert!(block_on(f.store.smove(b"src", b"dst", &moved)).unwrap());
   let meta = f.meta(b"dst").unwrap();
   assert_eq!(meta.encoding_tag(), 1);
   assert_eq!(block_on(f.store.scard(b"dst")).unwrap(), 43);
-  assert!(block_on(f.store.sismember(b"dst", b"moved")).unwrap());
+  assert!(block_on(f.store.sismember(b"dst", &moved)).unwrap());
 }
 
 #[test]

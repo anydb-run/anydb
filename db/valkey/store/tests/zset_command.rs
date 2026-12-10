@@ -110,9 +110,14 @@ fn item(score: f64, member: &[u8]) -> ZItem {
   ZItem::new(score, member.to_vec())
 }
 
-fn seed_li(cnt: usize) -> Vec<ZItem> {
+/// Distinct elements wide enough to exceed the 64 KiB inline cap when combined.
+fn wide_seed_li(cnt: usize, width: usize) -> Vec<ZItem> {
   (0..cnt)
-    .map(|idx| item(idx as f64, format!("m{idx:03}").as_bytes()))
+    .map(|idx| {
+      let mut member = vec![b'w'; width];
+      member[..4].copy_from_slice(format!("{idx:04}").as_bytes());
+      item(idx as f64, &member)
+    })
     .collect()
 }
 
@@ -277,7 +282,7 @@ fn inline_container_promotes_past_the_byte_cap() {
   let small = vec![item(1.0, b"a"), item(2.0, b"b"), item(3.0, b"c")];
   block_on(f.store.zadd(b"z", &small, ZAddCfg::default())).unwrap();
   assert_eq!(f.meta(b"z").unwrap().encoding_tag(), 0);
-  let more = seed_li(20);
+  let more = wide_seed_li(20, 3_300);
   block_on(f.store.zadd(b"z", &more, ZAddCfg::default())).unwrap();
   let meta = f.meta(b"z").unwrap();
   assert_eq!(meta.encoding_tag(), 1);
@@ -318,7 +323,7 @@ fn oversized_member_promotes_without_a_narrow_cast() {
 #[test]
 fn zrem_drops_an_empty_external_container() {
   let f = fixture();
-  let seed_li = seed_li(30);
+  let seed_li = wide_seed_li(30, 2_200);
   block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
   let meta = f.meta(b"z").unwrap();
   assert_eq!(meta.encoding_tag(), 1);
@@ -382,7 +387,7 @@ fn wrong_type_is_rejected_on_every_command() {
 #[test]
 fn ttl_expiry_drops_the_container_and_queues_gc() {
   let f = fixture();
-  let seed_li = seed_li(30);
+  let seed_li = wide_seed_li(30, 2_200);
   block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
   let meta = f.meta(b"z").unwrap();
   assert_eq!(meta.encoding_tag(), 1);
@@ -398,7 +403,7 @@ fn ttl_expiry_drops_the_container_and_queues_gc() {
 #[test]
 fn del_queues_the_whole_version_for_lazy_gc() {
   let f = fixture();
-  let seed_li = seed_li(30);
+  let seed_li = wide_seed_li(30, 2_200);
   block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
   let meta = f.meta(b"z").unwrap();
   assert_eq!(block_on(f.store.del(&[b"z".to_vec()])).unwrap(), 1);
