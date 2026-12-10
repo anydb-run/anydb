@@ -95,6 +95,10 @@ impl OracleHost {
 impl TriggerHost for OracleHost {
   type Error = TestError;
 
+  async fn checkpoint(&mut self) -> Result<(), TestError> {
+    Ok(())
+  }
+
   async fn eval_when(
     &mut self,
     expr: &str,

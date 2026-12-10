@@ -7,7 +7,7 @@
 //! row through [`DmlCorrelatedSubquery`], and conflict probing locks the
 //! arbiter before any other unique constraint.
 
-use core::{future::Future, marker::PhantomData, mem::size_of, slice::from_ref};
+use core::{future::Future, mem::size_of, slice::from_ref};
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};

@@ -191,6 +191,13 @@ impl<B: KvClient> AnalyzeExec<B> {
     self.last_resp.as_ref()
   }
 
+  /// Clears the cached request and response.
+  pub fn reset(&mut self) {
+    self.done = false;
+    self.last_req = None;
+    self.last_resp = None;
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,

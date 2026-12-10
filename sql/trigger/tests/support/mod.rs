@@ -177,6 +177,10 @@ impl MockHost {
 impl TriggerHost for MockHost {
   type Error = TestError;
 
+  async fn checkpoint(&mut self) -> Result<(), TestError> {
+    Ok(())
+  }
+
   async fn eval_when(
     &mut self,
     _expr: &str,

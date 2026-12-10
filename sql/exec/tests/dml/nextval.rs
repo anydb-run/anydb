@@ -68,7 +68,7 @@ fn default_nextval_waits_for_the_conflict_probe() -> TestResult {
       .with_conflict_target(vec![ColId::new(2)])
       .with_auto_id(auto);
     let mut host = RecordHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::new(RefCell::new(Vec::new())),
       before_trigger: false,
       partition_key: false,

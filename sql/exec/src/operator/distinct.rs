@@ -60,6 +60,22 @@ impl<B: KvClient> DistinctExec<B> {
     self
   }
 
+  /// Restarts the input scan and clears the duplicate set.
+  pub fn reset(&mut self) -> Result<()> {
+    self.input.reset()?;
+    self.seen.clear();
+    self.seen_byte = 0;
+    self.pending.clear();
+    self.done = false;
+    self.spilling = false;
+    self.part_cursor = 0;
+    self.seed_part_li.clear();
+    self.part_seen.clear();
+    self.part_reader_li.clear();
+    self.part_reader_cursor = 0;
+    Ok(())
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,

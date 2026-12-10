@@ -1,6 +1,6 @@
 /// Host that records the lifecycle hooks the executor invokes.
-struct RecordHost<'a> {
-  inner: DmlHost<'a, MockTiKvClient>,
+struct RecordHost {
+  inner: BaseHost,
   log: Rc<RefCell<Vec<&'static str>>>,
   before_trigger: bool,
   partition_key: bool,
@@ -8,13 +8,13 @@ struct RecordHost<'a> {
   default_seq: Rc<Cell<u64>>,
 }
 
-impl RecordHost<'_> {
+impl RecordHost {
   fn push(&self, event: &'static str) {
     self.log.borrow_mut().push(event);
   }
 }
 
-impl DmlHostSpi<MockTiKvClient> for RecordHost<'_> {
+impl DmlHostSpi<MockTiKvClient> for RecordHost {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.inner.validate_row(projection, row)
   }
@@ -27,6 +27,23 @@ impl DmlHostSpi<MockTiKvClient> for RecordHost<'_> {
     pk_col_li: &[ColId],
   ) -> ExecResult<Handle> {
     self.inner.resolve_handle(store, projection, row, pk_col_li)
+  }
+
+  fn coerce_value(
+    &self,
+    store: &TableStore,
+    col_id: ColId,
+    value: OwnedDatum,
+  ) -> ExecResult<OwnedDatum> {
+    self.inner.coerce_value(store, col_id, value)
+  }
+
+  fn find_partial_unique(
+    &self,
+    txn: &mut SqlTxn<MockTiKvClient>,
+    probe: DmlProbe<'_>,
+  ) -> impl Future<Output = ExecResult<Option<(Handle, bool)>>> {
+    self.inner.find_partial_unique(txn, probe)
   }
 
   fn target_meta(&self) -> Option<&TableMeta> {
@@ -126,6 +143,19 @@ impl DmlHostSpi<MockTiKvClient> for RecordHost<'_> {
     async { Ok(()) }
   }
 
+  async fn capture_transition_row(
+    &mut self,
+    event: DmlEvent,
+    old_row: Option<&[OwnedDatum]>,
+    new_row: &[OwnedDatum],
+    view: (&TableStore, &[ColId]),
+  ) -> ExecResult<()> {
+    self
+      .inner
+      .capture_transition_row(event, old_row, new_row, view)
+      .await
+  }
+
   fn after_row(
     &mut self,
     _event: DmlEvent,
@@ -186,7 +216,7 @@ fn insert_runs_the_host_lifecycle_in_order() -> TestResult {
     let mut exec = InsertExec::new(store, Rc::clone(&txn), input, insert_cfg(Vec::new()))?;
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = RecordHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::clone(&log),
       before_trigger: false,
       partition_key: false,
@@ -213,7 +243,7 @@ async fn seed(cluster: &MockCluster, txn: &Rc<Mutex<SqlTxn<MockTiKvClient>>>, st
   )?;
   let mut exec = PhysExec::Insert(Box::new(exec));
   let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-  exec.next_chunk(&mut ctx).await?;
+  pull(&mut exec, &mut ctx).await?;
   let _ = (cluster, store);
   Ok(())
 }
@@ -242,7 +272,7 @@ fn update_runs_the_host_lifecycle_in_order() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = RecordHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::clone(&log),
       before_trigger: false,
       partition_key: false,
@@ -279,7 +309,7 @@ fn delete_runs_the_host_lifecycle_in_order() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = RecordHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::clone(&log),
       before_trigger: false,
       partition_key: false,
@@ -332,7 +362,7 @@ fn merge_runs_the_host_lifecycle_in_order() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = RecordHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::clone(&log),
       before_trigger: false,
       partition_key: false,
@@ -372,7 +402,7 @@ fn wrapper_host_overrides_block_deferred_autoid() -> TestResult {
     allow_repeat_update: false,
   };
   let mut host = RecordHost {
-    inner: DmlHost::<MockTiKvClient>::with_backend(&store),
+    inner: BaseHost::new(store.meta().clone()),
     log: Rc::new(RefCell::new(Vec::new())),
     before_trigger: false,
     partition_key: false,
@@ -397,30 +427,16 @@ fn wrapper_host_overrides_block_deferred_autoid() -> TestResult {
 }
 
 /// Host that routes every row into one read-only partition.
-struct ReadOnlyRouteHost<'a> {
-  inner: DmlHost<'a, MockTiKvClient>,
+struct ReadOnlyRouteHost {
+  inner: BaseHost,
   log: Rc<RefCell<Vec<&'static str>>>,
   target: TableMeta,
 }
 
-impl DmlHostSpi<MockTiKvClient> for ReadOnlyRouteHost<'_> {
-  fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
-    self.inner.validate_row(projection, row)
-  }
-
-  fn resolve_handle(
-    &self,
-    store: &TableStore,
-    projection: &[ColId],
-    row: &[OwnedDatum],
-    pk_col_li: &[ColId],
-  ) -> ExecResult<Handle> {
-    self.inner.resolve_handle(store, projection, row, pk_col_li)
-  }
-
-  fn target_meta(&self) -> Option<&TableMeta> {
-    self.inner.target_meta()
-  }
+impl DmlHostSpi<MockTiKvClient> for ReadOnlyRouteHost {
+  delegate_base!(inner);
+  delegate_simple!(inner);
+  delegate_row_hooks!(inner);
 
   fn route_partition(
     &self,
@@ -445,7 +461,7 @@ impl DmlHostSpi<MockTiKvClient> for ReadOnlyRouteHost<'_> {
     _store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
-) -> impl Future<Output = ExecResult<()>> {
+  ) -> impl Future<Output = ExecResult<()>> {
     self.log.borrow_mut().push("index");
     async { Ok(()) }
   }
@@ -468,7 +484,7 @@ fn rejected_storage_write_does_not_maintain_custom_index() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = ReadOnlyRouteHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::clone(&log),
       target,
     };
@@ -514,7 +530,7 @@ fn cross_partition_update_deletes_the_old_row_and_inserts_the_new_one() -> TestR
     .with_assignment_li(vec![(1, ScalarExpr::Const(text("b")))]);
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = ReadOnlyRouteHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::new(RefCell::new(Vec::new())),
       target: target_meta,
     };
@@ -568,7 +584,7 @@ fn failed_delete_does_not_maintain_custom_index() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = ReadOnlyRouteHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::clone(&log),
       target,
     };
@@ -626,7 +642,7 @@ fn cross_partition_update_checks_the_target_secondary_unique_index() -> TestResu
     .with_assignment_li(vec![(1, ScalarExpr::Const(text("b")))]);
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = ReadOnlyRouteHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::new(RefCell::new(Vec::new())),
       target: target_meta,
     };

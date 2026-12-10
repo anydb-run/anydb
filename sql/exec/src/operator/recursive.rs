@@ -133,6 +133,14 @@ impl<B: KvClient> PkLookupJoinExec<B> {
     Ok(self.outer_buf.drain(..take_cnt).collect())
   }
 
+  /// Restarts the outer input and clears the buffered lookup keys.
+  pub fn reset(&mut self) -> Result<()> {
+    self.outer.reset()?;
+    self.outer_buf.clear();
+    self.outer_done = false;
+    Ok(())
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,

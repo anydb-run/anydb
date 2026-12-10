@@ -47,8 +47,8 @@ pub struct DecorrelatedScalarAgg<B: KvClient = TiKvClient> {
 
 /// Execution strategy for one correlated subquery.
 pub enum CorrelatedExecMode<B: KvClient = TiKvClient> {
-  /// Rebuilds and runs the subquery pipeline for every outer row.
-  PerRow(SubqueryFactory<B>),
+  /// Re-runs one precompiled subquery pipeline for every outer row.
+  PerRow(Box<PhysExec<B>>),
   /// Evaluates a correlated `EXISTS` subquery in a single pass over the inner table.
   HashExists(DecorrelatedExists<B>),
   /// Evaluates a correlated scalar aggregate subquery in a single hash-grouped pass.
@@ -176,8 +176,8 @@ async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B: KvClient>
   }
   let mut set = HashSet::default();
   let mut key_buf = Vec::new();
-  if let Some(mut inner) = exists.inner.take() {
-    while let Some(chunk) = next_boxed(&mut inner, ctx).await? {
+  if let Some(inner) = exists.inner.as_mut() {
+    while let Some(chunk) = next_boxed(inner, ctx).await? {
       ctx.checkpoint().await?;
       for row in chunk.into_row_li() {
         if encode_inner_key_into(&exists.inner_key_li, &row, &mut key_buf, ctx)?
@@ -219,8 +219,8 @@ async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSpi, B: KvCli
   let mut state_map: HashMap<Vec<u8>, GroupState> = HashMap::default();
   let mut key_buf = Vec::new();
   let mut distinct_key_buf = SmallVec::<[u8; 32]>::new();
-  if let Some(mut inner) = agg.inner.take() {
-    while let Some(chunk) = next_boxed(&mut inner, ctx).await? {
+  if let Some(inner) = agg.inner.as_mut() {
+    while let Some(chunk) = next_boxed(inner, ctx).await? {
       ctx.checkpoint().await?;
       for row in chunk.into_row_li() {
         if !encode_inner_key_into(&agg.inner_key_li, &row, &mut key_buf, ctx)? {
@@ -274,13 +274,13 @@ pub(crate) async fn eval_correlated_plan_li<D: SqlDialect, P: SysViewHostSpi, B:
   for plan in plan_li.iter_mut() {
     ctx.checkpoint().await?;
     let value = match &mut plan.mode {
-      CorrelatedExecMode::PerRow(factory) => {
-        let mut child = (factory)()?;
+      CorrelatedExecMode::PerRow(child) => {
+        child.reset()?;
         let row_li = match plan.kind {
-          SubqueryKind::Scalar => collect_bounded_async(&mut child, ctx, 2).await?,
-          SubqueryKind::Exists => collect_bounded_async(&mut child, ctx, 1).await?,
+          SubqueryKind::Scalar => collect_bounded_async(child.as_mut(), ctx, 2).await?,
+          SubqueryKind::Exists => collect_bounded_async(child.as_mut(), ctx, 1).await?,
           SubqueryKind::In | SubqueryKind::RowIn | SubqueryKind::Array => {
-            Box::pin(collect_all_async(&mut child, ctx)).await?
+            Box::pin(collect_all_async(child.as_mut(), ctx)).await?
           }
         };
         match plan.kind {
@@ -357,6 +357,30 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
       parent_outer: spec.parent_outer,
       subquery: spec.subquery,
     }
+  }
+
+  /// Restarts the input and every precompiled correlated subplan.
+  pub fn reset(&mut self) -> Result<()> {
+    self.input.reset()?;
+    for plan in &mut self.plan_li {
+      match &mut plan.mode {
+        CorrelatedExecMode::PerRow(child) => child.reset()?,
+        CorrelatedExecMode::HashExists(exists) => {
+          if let Some(inner) = exists.inner.as_mut() {
+            inner.reset()?;
+          }
+          exists.set = None;
+        }
+        CorrelatedExecMode::HashScalarAgg(agg) => {
+          if let Some(inner) = agg.inner.as_mut() {
+            inner.reset()?;
+          }
+          agg.result_map = None;
+        }
+      }
+    }
+    self.subquery.borrow_mut().clear();
+    Ok(())
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
@@ -492,12 +516,6 @@ fn array_value(elem_ty: SqlType, row_li: &[DataRow]) -> Result<OwnedDatum> {
   )?))
 }
 
-/// Rebuilds one correlated subplan for a single outer row.
-pub type LateralFactory<B = TiKvClient> = Box<dyn FnMut() -> Result<(Box<PhysExec<B>>, Option<Predicate>)>>;
-
-/// Rebuilds one recursive step over the current work table.
-pub type RecursiveFactory<B = TiKvClient> = Box<dyn FnMut() -> Result<Box<PhysExec<B>>>>;
-
 /// Depth guard of a recursive CTE.
 const RECURSIVE_MAX_DEPTH: u32 = 1_000;
 
@@ -513,11 +531,28 @@ impl Drop for OuterScopeGuard {
   }
 }
 
+/// Output shape of one lateral join.
+pub struct LateralJoinCfg {
+  /// Join kind.
+  pub kind: JoinKind,
+  /// Output column types.
+  pub out_ty: Vec<SqlType>,
+  /// Right-side width used to pad a `LEFT` join.
+  pub right_width: usize,
+}
+
+/// Rebuilds the right-side lateral subplan for one left row.
+///
+/// A table function evaluates its arguments against the current left row at
+/// build time, so its subtree cannot be precompiled once for every row.
+pub type LateralRebuild<B = TiKvClient> =
+  Box<dyn FnMut() -> Result<(Box<PhysExec<B>>, Option<Predicate>)>>;
+
 /// Nested-loop join whose right input is rebuilt per left row.
 pub struct LateralJoinExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   left: Box<PhysExec<B>>,
-  factory: LateralFactory<B>,
+  factory: LateralRebuild<B>,
   outer: OuterRowCell,
   kind: JoinKind,
   right_width: usize,
@@ -530,12 +565,15 @@ impl<B: KvClient> LateralJoinExec<B> {
   /// Creates the operator.
   pub fn new(
     left: Box<PhysExec<B>>,
-    factory: LateralFactory<B>,
+    factory: LateralRebuild<B>,
     outer: OuterRowCell,
-    kind: JoinKind,
-    out_ty: Vec<SqlType>,
-    right_width: usize,
+    cfg: LateralJoinCfg,
   ) -> Self {
+    let LateralJoinCfg {
+      kind,
+      out_ty,
+      right_width,
+    } = cfg;
     Self {
       out_ty,
       left,
@@ -547,6 +585,15 @@ impl<B: KvClient> LateralJoinExec<B> {
       cursor: 0,
       initialized: false,
     }
+  }
+
+  /// Restarts the left input and clears the materialized join output.
+  pub fn reset(&mut self) -> Result<()> {
+    self.left.reset()?;
+    self.output_li.clear();
+    self.cursor = 0;
+    self.initialized = false;
+    Ok(())
   }
 
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
@@ -630,11 +677,11 @@ impl<B: KvClient> ExecutorMeta for LateralJoinExec<B> {
   }
 }
 
-/// Recursive CTE iteration over a rebuilt step plan.
+/// Recursive CTE iteration over one precompiled step plan.
 pub struct RecursiveCteExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   seed: Box<PhysExec<B>>,
-  factory: RecursiveFactory<B>,
+  step: Box<PhysExec<B>>,
   union_all: bool,
   delta: Rc<RefCell<Vec<DataRow>>>,
   output_li: Vec<DataRow>,
@@ -646,7 +693,7 @@ impl<B: KvClient> RecursiveCteExec<B> {
   /// Creates the operator.
   pub fn new(
     seed: Box<PhysExec<B>>,
-    factory: RecursiveFactory<B>,
+    step: Box<PhysExec<B>>,
     union_all: bool,
     out_ty: Vec<SqlType>,
     delta: Rc<RefCell<Vec<DataRow>>>,
@@ -654,13 +701,23 @@ impl<B: KvClient> RecursiveCteExec<B> {
     Self {
       out_ty,
       seed,
-      factory,
+      step,
       union_all,
       delta,
       output_li: Vec::new(),
       cursor: 0,
       initialized: false,
     }
+  }
+
+  /// Restarts the seed and step plans and clears the materialized output.
+  pub fn reset(&mut self) -> Result<()> {
+    self.seed.reset()?;
+    self.step.reset()?;
+    self.output_li.clear();
+    self.cursor = 0;
+    self.initialized = false;
+    Ok(())
   }
 
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
@@ -677,8 +734,8 @@ impl<B: KvClient> RecursiveCteExec<B> {
         return Err(Error::Invalid("recursive CTE exceeded its depth guard"));
       }
       *self.delta.borrow_mut() = take(&mut run.delta);
-      let mut step = (self.factory)()?;
-      let next = Box::pin(collect_all_async(&mut step, ctx)).await?;
+      self.step.reset()?;
+      let next = Box::pin(collect_all_async(&mut self.step, ctx)).await?;
       run.accept(next)?;
       depth = depth.saturating_add(1);
     }
@@ -728,6 +785,11 @@ impl DeltaExec {
       delta,
       emitted: false,
     }
+  }
+
+  /// Re-emits the current work-table snapshot on the next pull.
+  pub fn reset(&mut self) {
+    self.emitted = false;
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(

@@ -161,8 +161,7 @@ fn expression_arbiter_absorbs_only_its_index() -> TestResult {
       })
       .with_arbiter_index_li(vec![IndexId::new(7)]),
     ));
-    let error = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+    let error = pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await
       .expect_err("a primary-key collision is not the expression arbiter");
     assert_eq!(error.sqlstate(), "23505");
@@ -228,8 +227,7 @@ fn multi_unique_arbiter_is_probed_before_other_constraints() -> TestResult {
       .with_conflict(conflict)
       .with_conflict_target(vec![ColId::new(3)]),
     ));
-    let error = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+    let error = pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await
       .expect_err("the non-arbiter unique constraint still violates");
     assert_eq!(error.sqlstate(), "23505");
@@ -266,8 +264,7 @@ fn on_conflict_do_update_affecting_an_inserted_row_is_21000() -> TestResult {
         allow_repeat_update: false,
       }),
     ));
-    let error = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+    let error = pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await
       .expect_err("a later input may not update an inserted row");
     assert_eq!(error.sqlstate(), "21000");
@@ -308,8 +305,7 @@ fn update_from_skips_a_match_filtered_by_where() -> TestResult {
       )?
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("updated")))]),
     ));
-    exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+    pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;

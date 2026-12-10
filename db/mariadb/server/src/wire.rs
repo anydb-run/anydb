@@ -12,6 +12,7 @@ use anydb_mariadb_proto::{
 use hio::{
   IoError as HioError,
   buf::{AsyncReadRent, AsyncWriteRent, ReadRentExt, WriteRentExt},
+  net::AsyncReadable,
   tcp::TcpStream,
   tls::TlsStream,
 };
@@ -52,6 +53,16 @@ impl MariaDbIo {
     matches!(self, Self::Tls(_) | Self::Ktls(_))
   }
 
+  /// Whether the transport still holds decrypted bytes not yet consumed.
+  #[inline]
+  #[must_use]
+  pub fn has_buffered_read(&self) -> bool {
+    match self {
+      Self::Tcp(io) | Self::Ktls(io) => io.has_buffered_read(),
+      Self::Tls(io) => <TlsStream<TcpStream> as AsyncReadable>::has_buffered_read(io),
+    }
+  }
+
   /// Reads one chunk into `buf`.
   async fn read(&mut self, buf: Vec<u8>) -> Result<(usize, Vec<u8>)> {
     let (res, buf) = match self {
@@ -90,9 +101,15 @@ impl MariaDbIo {
   }
 
   /// Detaches the plain transport and its parked TLS state.
-  #[must_use]
-  pub fn into_idle(self) -> (TcpStream, IdleTls) {
-    match self {
+  ///
+  /// A userspace TLS record machine can hold decrypted bytes below the wire
+  /// buffer; parking such a transport would lose them, so the call reports
+  /// [`Error::IdleWouldBlock`] instead.
+  pub fn into_idle(self) -> Result<(TcpStream, IdleTls)> {
+    if self.has_buffered_read() {
+      return Err(Error::IdleWouldBlock);
+    }
+    Ok(match self {
       Self::Tcp(io) => (io, IdleTls::Plain),
       Self::Ktls(io) => (io, IdleTls::Ktls),
       Self::Tls(tls) => {
@@ -109,7 +126,7 @@ impl MariaDbIo {
           (io, IdleTls::UserTls(Box::new(state)))
         }
       }
-    }
+    })
   }
 
   /// Rebuilds a transport from its parked state.
@@ -179,12 +196,11 @@ impl MariaDbWire {
   #[inline]
   #[must_use]
   pub fn is_clean_idle(&self) -> bool {
-    self.buf.is_empty() && self.piece.is_none()
+    self.buf.is_empty() && self.piece.is_none() && !self.io.has_buffered_read()
   }
 
   /// Detaches the transport for idle parking.
-  #[must_use]
-  pub fn into_idle(self) -> (TcpStream, IdleTls) {
+  pub fn into_idle(self) -> Result<(TcpStream, IdleTls)> {
     self.io.into_idle()
   }
 

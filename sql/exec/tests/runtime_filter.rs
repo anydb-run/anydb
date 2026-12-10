@@ -3,7 +3,7 @@
 use std::str::FromStr;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType};
-use anydb_exec::{MAX_BLOOM_KEY_CNT, RuntimeFilter};
+use anydb_exec::{BLOB_BF8, MAX_BLOOM_KEY_CNT, RuntimeFilter};
 use bigdecimal::BigDecimal;
 
 fn int(value: i64) -> OwnedDatum {
@@ -28,12 +28,13 @@ fn small_build_uses_bloom_without_false_negative() {
 }
 
 #[test]
-fn large_build_uses_binary_fuse_or_bloom_fallback() {
+fn large_build_uses_binary_fuse_without_fallback() {
   let key_li: Vec<OwnedDatum> = (0..MAX_BLOOM_KEY_CNT + 5_000)
     .map(|value| int(value as i64))
     .collect();
   let filter = RuntimeFilter::build(&key_li, SqlType::Int8, true).expect("filter");
   assert!(filter.is_enabled());
+  assert_eq!(filter.to_blob().expect("blob")[0], BLOB_BF8);
   assert!(filter.may_contain(&int(MAX_BLOOM_KEY_CNT as i64), SqlType::Int8));
   assert!(!filter.may_contain(&int(-9_999_999), SqlType::Int8));
 }

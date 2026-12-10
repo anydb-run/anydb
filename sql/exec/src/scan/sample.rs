@@ -104,6 +104,13 @@ impl<B: KvClient> TableSampleExec<B> {
       .map_or_else(Vec::new, |(start, _)| start.clone());
   }
 
+  /// Restarts the sampled ranges from their first page.
+  pub fn reset(&mut self) {
+    self.initialized = false;
+    self.range_index = 0;
+    self.page_start.clear();
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
@@ -265,6 +272,13 @@ impl Drop for SysScanExec {
 }
 
 impl SysScanExec {
+  /// Closes the open cursor so the next pull opens a fresh scan.
+  pub fn reset(&mut self) {
+    if let (Some(scan_id), Some(closer)) = (self.scan_id.take(), self.closer.take()) {
+      closer.close_scan(scan_id);
+    }
+  }
+
   /// Opens a scan over one virtual relation.
   pub fn new<P: SysViewProviderSpi>(view_id: u32, out_ty: Vec<SqlType>) -> Result<Self> {
     Ok(Self {

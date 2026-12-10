@@ -50,7 +50,7 @@ where
         let out_ty = exec.schema().to_vec();
         exec = PhysExec::<B>::Filter(FilterExec::new(Box::new(exec), pred, out_ty));
       } else {
-        exec = self.wrap_correlated_filter(exec, pred, corr_li);
+        exec = self.wrap_correlated_filter(exec, pred, corr_li)?;
       }
     }
     Ok(exec)
@@ -77,15 +77,13 @@ where
     let left = self.build(join.left)?;
     let mut out_ty = left.schema().to_vec();
     // A table function evaluates its arguments against the current left row,
-    // so building it here would run it with an empty outer scope. Derive the
-    // template schema from bound column metadata instead and defer the call to
-    // `LateralJoinExec`.
+    // so derive the template schema from bound column metadata instead of a
+    // build with an empty outer scope.
     let plan_ref = PlanIr::as_ref(&self.plan);
     let right_ty = if subtree_has_table_func(&plan_ref, right) {
       self.lateral_schema(&plan_ref, right)?
         .unwrap_or_else(|| vec![SqlType::Unknown; self.plan_width(right).unwrap_or(0)])
     } else {
-      // Build once to learn the right-side schema; this template is discarded.
       self.build(right)?.schema().to_vec()
     };
     let right_width = right_ty.len();
@@ -105,7 +103,7 @@ where
       work_mem: self.spill_work_mem,
       dag_stat: self.dag_stat.clone(),
     };
-    let factory: LateralFactory<B> = Box::new(move || {
+    let factory: LateralRebuild<B> = Box::new(move || {
       let mut compiler = Compiler::<D, P, L, B>::with_outer(
         Rc::clone(&plan),
         Rc::clone(&leaf),
@@ -113,7 +111,7 @@ where
         SharedCfg {
           param_li: param_li.clone(),
           sys_host: sys_host.clone(),
-      effect: effect.clone(),
+          effect: effect.clone(),
           cte_state: cte_state.clone(),
           spill: spill.clone(),
           sequence_state: sequence_state.clone(),
@@ -128,9 +126,11 @@ where
       Box::new(left),
       factory,
       outer,
-      kind,
-      out_ty,
-      right_width,
+      LateralJoinCfg {
+        kind,
+        out_ty,
+        right_width,
+      },
     ))))
   }
 
@@ -145,44 +145,30 @@ where
     let seed = self.build(seed)?;
     let out_ty = seed.schema().to_vec();
     let delta = Rc::new(RefCell::new(Vec::new()));
-    let plan = Rc::clone(&self.plan);
-    let leaf = Rc::clone(&self.leaf);
-    let step_delta = Rc::clone(&delta);
-    let step_ty = out_ty.clone();
-    let param_li = self.param_li.clone();
-    let sys_host = self.sys_host.clone();
-    let effect = self.effect.clone();
-    let cte_state = self.cte_state.clone();
-    let sequence_state = self.sequence_state.clone();
-    let spill = SpillCfg {
-      dir: self.spill_dir.clone(),
-      work_mem: self.spill_work_mem,
-      dag_stat: self.dag_stat.clone(),
-    };
-    let factory: RecursiveFactory<B> = Box::new(move || {
-      let mut compiler = Compiler::<D, P, L, B>::with_recursive(
-        Rc::clone(&plan),
-        Rc::clone(&leaf),
-        Rc::clone(&step_delta),
-        id,
-        step_ty.clone(),
-        SharedCfg {
-          param_li: param_li.clone(),
-          sys_host: sys_host.clone(),
-      effect: effect.clone(),
-          cte_state: cte_state.clone(),
-          spill: spill.clone(),
-          sequence_state: sequence_state.clone(),
+    let mut compiler = Compiler::<D, P, L, B>::with_recursive(
+      Rc::clone(&self.plan),
+      Rc::clone(&self.leaf),
+      Rc::clone(&delta),
+      id,
+      out_ty.clone(),
+      SharedCfg {
+        param_li: self.param_li.clone(),
+        sys_host: self.sys_host.clone(),
+        effect: self.effect.clone(),
+        cte_state: self.cte_state.clone(),
+        spill: SpillCfg {
+          dir: self.spill_dir.clone(),
+          work_mem: self.spill_work_mem,
+          dag_stat: self.dag_stat.clone(),
         },
-      );
-      compiler.cte_state = cte_state.clone();
-      compiler.sys_host = sys_host.clone();
-      let child = compiler.build(step)?;
-      compiler.wrap_subquery(step, child).map(Box::new)
-    });
+        sequence_state: self.sequence_state.clone(),
+      },
+    );
+    let child = compiler.build(step)?;
+    let child = compiler.wrap_subquery(step, child)?;
     Ok(PhysExec::<B>::RecursiveCte(Box::new(RecursiveCteExec::new(
       Box::new(seed),
-      factory,
+      Box::new(child),
       all,
       out_ty,
       delta,

@@ -27,6 +27,10 @@ use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::{MockRuntime, sync::Mutex};
 use hipstr::LocalHipStr;
 
+mod support;
+
+use support::pull;
+
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Output schema and literal rows of one fixture scan.
@@ -218,7 +222,7 @@ async fn run_plan_multi(
   let mut exec = compile::<OracleDialect, NoSysView, _>(plan, leaf)?;
   let mut ctx = ExecContext::<OracleDialect, NoSysView>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
-  while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+  while let Some(chunk) = pull(&mut exec, &mut ctx).await? {
     out.extend(chunk.into_row_li());
   }
   Ok(out)
@@ -538,8 +542,7 @@ fn merge_duplicate_source_rows_report_instability() -> TestResult {
     let mut exec = PhysExec::Merge(Box::new(exec));
     let mut ctx =
       ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    let err = exec
-      .next_chunk(&mut ctx)
+    let err = pull(&mut exec, &mut ctx)
       .await
       .expect_err("duplicate source rows are unstable");
     assert!(matches!(err, ExecError::MultipleMergeMatch));

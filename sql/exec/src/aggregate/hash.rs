@@ -539,6 +539,16 @@ impl<B: KvClient> AggregateExec<B> {
     Ok(row)
   }
 
+  /// Restarts the input scan and clears the group state.
+  pub fn reset(&mut self) -> Result<()> {
+    self.input.reset()?;
+    self.initialized = false;
+    self.output = AggOut::Empty;
+    self.multi_row = None;
+    self.multi_set_index = 0;
+    Ok(())
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,

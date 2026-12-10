@@ -6,16 +6,17 @@
 //! statement knows the first generated value it must report as
 //! `LAST_INSERT_ID()`.
 
-use core::mem::take;
+use core::{marker::PhantomData, mem::take};
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{ColId, SqlType, TableId};
+use anydb_base::{ColId, OwnedDatum, SqlType, TableId};
 use anydb_catalog::TableMeta;
 use anydb_exec::{
-  ConflictActionSpec, ConflictSpec, DataRow, DeferredAutoId, DeleteCfg, DeleteExec,
-  Error as AnydbExecError, ExecContext, InsertCfg, InsertExec, PhysExec, Predicate, ScalarExpr,
-  SlotValue, UpdateCfg, UpdateExec, ValuesExec, collect_all_async, deferred_auto_id, pk_col_li,
+  BeforeOutcome, ConflictActionSpec, ConflictSpec, DataRow, DeferredAutoId, DeleteCfg, DeleteExec,
+  DmlEvent, DmlHostSpi, Error as AnydbExecError, ExecContext, Handle, IndexHandle, InsertCfg,
+  InsertExec, PartitionTarget, PhysExec, Predicate, Result as ExecResult, ScalarExpr, SlotValue,
+  UpdateCfg, UpdateExec, ValuesExec, deferred_auto_id, encode_pk_handle_for_col_li, pk_col_li,
 };
 use anydb_expr::ExprId;
 use anydb_kv::KvClient;
@@ -284,14 +285,197 @@ pub(crate) async fn run_delete<B: KvClient>(
   })
 }
 
-/// Pulls one DML operator to completion.
+/// Plain-write host of the MariaDB data-modifying operators.
+///
+/// MariaDB tables carry no triggers, generated columns, partitions or foreign
+/// keys through this executor, so every optional hook is an explicit no-op and
+/// the two mandatory hooks mirror the shared plain-write contract.
+struct MariaDmlHost<B: KvClient> {
+  meta: TableMeta,
+  _kv: PhantomData<B>,
+}
+
+impl<B: KvClient> MariaDmlHost<B> {
+  const fn new(meta: TableMeta) -> Self {
+    Self {
+      meta,
+      _kv: PhantomData,
+    }
+  }
+}
+
+impl<B: KvClient> DmlHostSpi<B> for MariaDmlHost<B> {
+  fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
+    for (col, value) in projection.iter().zip(row) {
+      let Some(column) = self.meta.column(*col) else {
+        continue;
+      };
+      if !column.dropped && column.not_null && value.is_null() {
+        return Err(AnydbExecError::Invalid(
+          "null value in column violates not-null constraint",
+        ));
+      }
+    }
+    Ok(())
+  }
+
+  fn resolve_handle(
+    &self,
+    store: &TableStore,
+    projection: &[ColId],
+    row: &[OwnedDatum],
+    pk_col_li: &[ColId],
+  ) -> ExecResult<Handle> {
+    let mut val_li = Vec::with_capacity(pk_col_li.len());
+    for col in pk_col_li {
+      let slot = projection
+        .iter()
+        .position(|item| item == col)
+        .ok_or(AnydbExecError::Invalid(
+          "primary key column is not projected",
+        ))?;
+      val_li.push(row.get(slot).ok_or(AnydbExecError::Invalid(
+        "primary key column is missing from the row",
+      ))?);
+    }
+    encode_pk_handle_for_col_li(store.meta(), pk_col_li, &val_li)
+      .ok_or(AnydbExecError::Invalid("unsupported primary key type"))
+  }
+
+  fn coerce_value(
+    &self,
+    _store: &TableStore,
+    _col_id: ColId,
+    value: OwnedDatum,
+  ) -> ExecResult<OwnedDatum> {
+    Ok(value)
+  }
+
+  async fn find_partial_unique(
+    &self,
+    _txn: &mut anydb_store::SqlTxn<B>,
+    _probe: (
+      &TableStore,
+      &[ColId],
+      &[OwnedDatum],
+      Option<&Handle>,
+      Option<&[ColId]>,
+      &[anydb_base::IndexId],
+    ),
+  ) -> ExecResult<Option<(Handle, bool)>> {
+    Ok(None)
+  }
+
+  fn target_meta(&self) -> Option<&TableMeta> {
+    Some(&self.meta)
+  }
+
+  async fn before_stmt(&mut self, _event: DmlEvent) -> ExecResult<()> {
+    Ok(())
+  }
+
+  async fn before_row(
+    &mut self,
+    _event: DmlEvent,
+    _row: &mut DataRow,
+    _old_row: Option<&[OwnedDatum]>,
+    _view: (&TableStore, &[ColId]),
+  ) -> ExecResult<BeforeOutcome> {
+    Ok(BeforeOutcome::Keep)
+  }
+
+  async fn compute_generated_col_li(
+    &mut self,
+    _event: DmlEvent,
+    _row: &mut DataRow,
+    _view: (&TableStore, &[ColId]),
+  ) -> ExecResult<()> {
+    Ok(())
+  }
+
+  async fn validate_check_constraint_li(
+    &self,
+    _event: DmlEvent,
+    _row: &[OwnedDatum],
+    _view: (&TableStore, &[ColId]),
+  ) -> ExecResult<bool> {
+    Ok(true)
+  }
+
+  async fn validate_fk(
+    &mut self,
+    _event: DmlEvent,
+    _old_row: Option<&[OwnedDatum]>,
+    _new_row: &[OwnedDatum],
+    _view: (&TableStore, &[ColId]),
+  ) -> ExecResult<()> {
+    Ok(())
+  }
+
+  fn route_partition(
+    &self,
+    _event: DmlEvent,
+    _row: &[OwnedDatum],
+    _view: (&TableStore, &[ColId]),
+  ) -> ExecResult<Option<PartitionTarget>> {
+    Ok(None)
+  }
+
+  async fn maintain_custom_index(
+    &mut self,
+    _event: DmlEvent,
+    _handle: IndexHandle<'_>,
+    _store: &TableStore,
+    _old_row: Option<&[OwnedDatum]>,
+    _new_row: &[OwnedDatum],
+  ) -> ExecResult<()> {
+    Ok(())
+  }
+
+  async fn capture_transition_row(
+    &mut self,
+    _event: DmlEvent,
+    _old_row: Option<&[OwnedDatum]>,
+    _new_row: &[OwnedDatum],
+    _view: (&TableStore, &[ColId]),
+  ) -> ExecResult<()> {
+    Ok(())
+  }
+
+  async fn after_row(
+    &mut self,
+    _event: DmlEvent,
+    _old_row: Option<&[OwnedDatum]>,
+    _new_row: &[OwnedDatum],
+    _view: (&TableStore, &[ColId]),
+  ) -> ExecResult<()> {
+    Ok(())
+  }
+
+  async fn after_stmt(&mut self, _event: DmlEvent) -> ExecResult<()> {
+    Ok(())
+  }
+
+  async fn eval_default(&mut self, _expr: &str) -> ExecResult<Option<OwnedDatum>> {
+    Ok(None)
+  }
+}
+
+/// Pulls one DML operator to completion through the plain MariaDB host.
 async fn pull<B: KvClient>(phys: &mut PhysExec<B>, ctx: &QueryCtx<'_, B>) -> Result<()> {
+  let store = phys
+    .store_handle()
+    .ok_or_else(|| Error::from(SqlErr::internal("DML operator has no target store")))?;
+  let mut host = MariaDmlHost::<B>::new(store.meta().clone());
   let mut exec_ctx = ExecContext::<MariaDbDialect, NoSysView, B>::new_in(ctx.budget);
   exec_ctx.abort = Some(ctx.abort.clone());
-  collect_all_async(phys, &mut exec_ctx)
+  while phys
+    .next_chunk_with_host(&mut exec_ctx, &mut host)
     .await
-    .map_err(|err| Error::from(dml_err(&err)))
-    .map(|_| ())
+    .map_err(|err| Error::from(dml_err(&err)))?
+    .is_some()
+  {}
+  Ok(())
 }
 
 /// Binds one statement through the shared generic binder.

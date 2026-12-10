@@ -48,8 +48,7 @@ fn on_conflict_do_update_returning_old_and_new() -> TestResult {
       .with_returning(returning),
     ));
     let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    let chunk = exec
-      .next_chunk(&mut ctx)
+    let chunk = pull(&mut exec, &mut ctx)
       .await?
       .ok_or("missing returning")?;
     let row_li = chunk.into_row_li();
@@ -94,7 +93,7 @@ fn on_conflict_do_select_touches_a_row_twice() -> TestResult {
         .with_conflict(conflict),
     ));
     let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    let error = exec.next_chunk(&mut ctx).await.expect_err("second touch");
+    let error = pull(&mut exec, &mut ctx).await.expect_err("second touch");
     assert_eq!(error.sqlstate(), "21000");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -139,7 +138,7 @@ fn deferred_autoid_consumes_no_identifier_on_conflict() -> TestResult {
     let _ = fetch_cnt;
     let mut exec = PhysExec::Insert(Box::new(exec));
     let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    exec.next_chunk(&mut ctx).await?;
+    pull(&mut exec, &mut ctx).await?;
     let deferred_cnt = match &exec {
       PhysExec::Insert(inner) => inner.auto_id_fetch_cnt(),
       _ => 0,
@@ -199,7 +198,7 @@ fn table_meta_with(policy: TierPolicy) -> TableMeta {
 async fn collect(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
   let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
-  while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+  while let Some(chunk) = pull(exec, &mut ctx).await? {
     out.extend(chunk.into_row_li());
   }
   Ok(out)
@@ -323,8 +322,7 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
     ));
     // `UPDATE ... FROM` skips a later match for a row it already updated
     // instead of raising `21000`.
-    exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+    pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await?;
     let PhysExec::Update(inner) = &exec else {
       return Err("wrong update operator".into());
@@ -344,8 +342,7 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
       )?
       .with_assignment_li(vec![(0, ScalarExpr::Const(int(2)))]),
     ));
-    let error = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+    let error = pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await
       .expect_err("existing handle");
     assert_eq!(error.sqlstate(), "23505");
@@ -382,8 +379,7 @@ fn update_partial_projection_keeps_unprojected_column() -> TestResult {
       )?
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("updated")))]),
     ));
-    exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+    pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut txn = txn.lock().await;
@@ -469,8 +465,7 @@ fn delete_streams_returning_and_rejects_read_only_tier() -> TestResult {
       out_ty: Vec::new(),
     };
     let mut exec = PhysExec::Delete(Box::new(DeleteExec::new(store, txn, input, cfg)));
-    let error = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+    let error = pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await
       .expect_err("read-only tier");
     assert_eq!(error.sqlstate(), "25006");
@@ -590,8 +585,7 @@ fn merge_updates_inserts_and_reports_cardinality() -> TestResult {
       MergeExec::new(store, txn, target, source, on, merge_cfg())
         .with_when_li(merge_when_update_insert()),
     ));
-    let error = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+    let error = pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await
       .expect_err("cardinality violation");
     assert_eq!(error.sqlstate(), "21000");

@@ -258,11 +258,11 @@ where
     input: PhysExec<B>,
     pred: Predicate,
     corr_li: Vec<SubqueryRef>,
-  ) -> PhysExec<B> {
+  ) -> Result<PhysExec<B>> {
     let out_ty = input.schema().to_vec();
-    let (plan_li, outer) = self.build_correlated_plan_li(&dedupe_subquery_li(corr_li));
-    PhysExec::<B>::CorrelatedSubquery(Box::new(CorrelatedSubqueryExec::new(
-      CorrelatedSubquerySpec {
+    let (plan_li, outer) = self.build_correlated_plan_li(&dedupe_subquery_li(corr_li))?;
+    Ok(PhysExec::<B>::CorrelatedSubquery(Box::new(
+      CorrelatedSubqueryExec::new(CorrelatedSubquerySpec {
         out_ty,
         input: Box::new(input),
         mode: CorrelatedMode::Filter(Box::new(pred)),
@@ -270,7 +270,7 @@ where
         outer,
         parent_outer: self.outer_shared.clone(),
         subquery: Rc::clone(&self.subquery_shared),
-      },
+      }),
     )))
   }
 
@@ -358,7 +358,7 @@ where
         let out_ty = child.schema().to_vec();
         let corr_li = self.correlated_subquery_li(&[pred]);
         if !corr_li.is_empty() {
-          let (plan_li, outer) = self.build_correlated_plan_li(&corr_li);
+          let (plan_li, outer) = self.build_correlated_plan_li(&corr_li)?;
           return Ok(PhysExec::<B>::CorrelatedSubquery(Box::new(
             CorrelatedSubqueryExec::new(CorrelatedSubquerySpec {
               out_ty,
@@ -407,7 +407,7 @@ where
           })
           .collect();
         if !corr_li.is_empty() {
-          let (plan_li, outer) = self.build_correlated_plan_li(&corr_li);
+          let (plan_li, outer) = self.build_correlated_plan_li(&corr_li)?;
           return Ok(PhysExec::<B>::CorrelatedSubquery(Box::new(
             CorrelatedSubqueryExec::new(CorrelatedSubquerySpec {
               out_ty,
@@ -592,7 +592,7 @@ where
         if is_dml {
           // A DML clause bound its target row as depth-1 `OuterRef`s, so the
           // leaf receives the per-row plans instead of pre-evaluating them.
-          let dml_correlated = self.build_dml_correlated(id);
+          let dml_correlated = self.build_dml_correlated(id)?;
           return self
             .leaf
             .borrow_mut()

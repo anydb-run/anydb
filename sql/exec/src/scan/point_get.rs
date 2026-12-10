@@ -38,6 +38,11 @@ impl<B: KvClient> PointGetExec<B> {
     self
   }
 
+  /// Re-runs the lookup on the next pull.
+  pub fn reset(&mut self) {
+    self.done = false;
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
@@ -70,7 +75,6 @@ impl<B: KvClient> PointGetExec<B> {
           projection: &self.projection,
           sys_col_li: &self.sys_col_li,
           residual: self.residual.as_ref(),
-          start_ts: txn.start_ts(),
         };
         let mut row_li = Vec::with_capacity(self.handle_li.len());
         for (idx, key) in key_li.iter().enumerate() {
@@ -108,7 +112,7 @@ impl<B: KvClient> PointGetExec<B> {
     let oid = meta.pg_oid;
     let phys_table_id = meta.phys_table_id;
     let scope_id = meta.scope_id;
-    let (value_li, start_ts) = {
+    let value_li = {
       let mut txn = ctx.race(self.txn.lock()).await?;
       if txn.isolation().is_serializable() {
         ctx
@@ -116,7 +120,6 @@ impl<B: KvClient> PointGetExec<B> {
           .await?
           .map_err(Error::Store)?;
       }
-      let ts = txn.start_ts();
       let key_li: Vec<Vec<u8>> = self
         .handle_li
         .iter()
@@ -129,30 +132,23 @@ impl<B: KvClient> PointGetExec<B> {
       let mut row_li = Vec::with_capacity(raw_li.len());
       for raw in raw_li {
         row_li.push(match raw {
-          Some(raw) => {
-            let row = self
+          Some(raw) => Some(
+            self
               .store
-              .decode_projected(&raw, &self.projection)
-              .map_err(Error::Store)?;
-            Some((row, raw))
-          }
+              .decode_projected_with_xmin(&raw, &self.projection)
+              .map_err(Error::Store)?,
+          ),
           None => None,
         });
       }
-      (row_li, ts)
+      row_li
     };
     let mut row_li = Vec::with_capacity(value_li.len());
-    for (idx, (mut row, raw)) in value_li.into_iter().flatten().enumerate() {
-      let xmin = if self.sys_col_li.is_empty() {
-        None
-      } else {
-        anydb_store::row_xmin(&raw).ok().flatten()
-      };
+    for (idx, (mut row, xmin)) in value_li.into_iter().flatten().enumerate() {
       append_sys_col(
         &mut row,
         &self.sys_col_li,
         oid,
-        start_ts,
         u64::try_from(idx + 1).unwrap_or(u64::MAX),
         xmin,
       );
@@ -174,25 +170,19 @@ fn append_sys_col(
   row: &mut Vec<OwnedDatum>,
   sys_col_li: &[SystemColumn],
   oid: u32,
-  start_ts: u64,
   row_no: u64,
   xmin: Option<u32>,
 ) {
   for sys in sys_col_li {
     row.push(match sys {
       SystemColumn::TableOid => OwnedDatum::Oid(oid),
-      SystemColumn::Xmin => OwnedDatum::Uint4(xmin.unwrap_or_else(|| xmin_of(start_ts))),
+      // A missing row header reports xid 0 instead of fabricating one from the
+      // reader timestamp.
+      SystemColumn::Xmin => OwnedDatum::Uint4(xmin.unwrap_or(0)),
       SystemColumn::Xmax | SystemColumn::Cmin | SystemColumn::Cmax => OwnedDatum::Uint4(0),
       SystemColumn::Ctid => OwnedDatum::Text(format!("(0,{row_no})").into()),
     });
   }
-}
-
-/// Narrows a reader snapshot timestamp to the 32-bit `xid` width.
-fn xmin_of(start_ts: u64) -> u32 {
-  u32::try_from(start_ts & u64::from(u32::MAX))
-    .unwrap_or(u32::MAX)
-    .max(1)
 }
 
 /// Projects stored columns in `projection` order without cloning when possible.

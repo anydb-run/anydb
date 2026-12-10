@@ -260,26 +260,6 @@ pub(crate) fn remap_pk_col_li(
     .collect()
 }
 
-/// Rejects a SQL NULL in a non-dropped `NOT NULL` column.
-///
-/// The row is aligned with `projection` by column identifier, never with
-/// `meta.column_li` positionally: a table that executed `DROP COLUMN` keeps
-/// the dropped slot in the descriptor, so a positional `zip` would validate
-/// every value against the wrong column.
-fn validate_not_null(store: &TableStore, projection: &[ColId], row: &[OwnedDatum]) -> Result<()> {
-  for (col, value) in projection.iter().zip(row) {
-    let Some(column) = store.meta().column(*col) else {
-      continue;
-    };
-    if !column.dropped && column.not_null && value.is_null() {
-      return Err(Error::Invalid(
-        "null value in column violates not-null constraint",
-      ));
-    }
-  }
-  Ok(())
-}
-
 /// Rejects a write on a table whose tier policy is read-only.
 fn ensure_writable(store: &TableStore) -> Result<()> {
   if store.meta().tier_policy.allows_write() {

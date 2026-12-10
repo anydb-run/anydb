@@ -45,7 +45,7 @@ fn merge_insert_pk_less_uses_resolve_handle() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = SyntheticHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       next_id: Cell::new(100),
       index_log: Rc::clone(&log),
     };
@@ -108,7 +108,7 @@ fn merge_update_pk_less_reads_the_scanned_handle() -> TestResult {
       .with_when_li(when),
     ));
     let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    exec.next_chunk(&mut ctx).await?;
+    pull(&mut exec, &mut ctx).await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
     let row = read
@@ -165,7 +165,7 @@ fn merge_delete_skips_returning_when_the_row_is_gone() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = RecordHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::clone(&log),
       before_trigger: false,
       partition_key: false,
@@ -231,7 +231,7 @@ fn merge_insert_evaluates_a_volatile_default_through_the_host() -> TestResult {
     let host_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let seq = Rc::new(Cell::new(0));
     let mut host = RecordHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::new(RefCell::new(Vec::new())),
       before_trigger: false,
       partition_key: false,
@@ -297,7 +297,7 @@ fn merge_update_moves_a_partitioned_row() -> TestResult {
     .with_when_li(when);
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = ReadOnlyRouteHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::new(RefCell::new(Vec::new())),
       target: target_meta,
     };
@@ -331,12 +331,9 @@ fn partitioned_merge_cfg() -> MergeCfg {
   }
 }
 
-fn partitioned_merge_host<'a>(
-  parent_store: &'a TableStore,
-  child_meta: TableMeta,
-) -> SyntheticRouteHost<'a> {
+fn partitioned_merge_host(parent_store: &TableStore, child_meta: TableMeta) -> SyntheticRouteHost {
   SyntheticRouteHost {
-    inner: DmlHost::<MockTiKvClient>::with_backend(parent_store),
+    inner: BaseHost::new(parent_store.meta().clone()),
     target: child_meta,
     handle_col: ColId::new(11),
     next_id: Cell::new(100),
@@ -405,8 +402,8 @@ type MergeHookLog = Rc<RefCell<Vec<DataRow>>>;
 
 /// Host that routes an insert into a child whose physical column order differs
 /// from the parent projection and records every row handed to an insert hook.
-struct ReorderedMergeHost<'a> {
-  inner: DmlHost<'a, MockTiKvClient>,
+struct ReorderedMergeHost {
+  inner: BaseHost,
   target: TableMeta,
   validate_fk_li: MergeHookLog,
   capture_li: MergeHookLog,
@@ -414,7 +411,10 @@ struct ReorderedMergeHost<'a> {
   index_li: MergeHookLog,
 }
 
-impl DmlHostSpi<MockTiKvClient> for ReorderedMergeHost<'_> {
+impl DmlHostSpi<MockTiKvClient> for ReorderedMergeHost {
+  delegate_simple!(inner);
+  delegate_before_row!(inner);
+
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.inner.validate_row(projection, row)
   }
@@ -555,7 +555,7 @@ fn merge_insert_remaps_a_reordered_child_pk_and_hook_rows() -> TestResult {
     let after_li = Rc::new(RefCell::new(Vec::new()));
     let index_li = Rc::new(RefCell::new(Vec::new()));
     let mut host = ReorderedMergeHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&parent_store),
+      inner: BaseHost::new(parent_store.meta().clone()),
       target: child_meta,
       validate_fk_li: Rc::clone(&validate_fk_li),
       capture_li: Rc::clone(&capture_li),

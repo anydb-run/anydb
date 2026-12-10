@@ -306,40 +306,43 @@ fn feed_partial(
   row: &[OwnedDatum],
   partial: PartialStateCol,
 ) -> Result<()> {
-  let count_value = row
-    .get(partial.count)
-    .ok_or(Error::Invalid("partial state is missing its count column"))?;
-  let count = as_u64(count_value)
-    .ok_or(Error::Invalid("partial state count column is not an integer"))?;
-  let sum_value = row
-    .get(partial.sum)
-    .ok_or(Error::Invalid("partial state is missing its sum column"))?;
-  let sum = if sum_value.is_null() {
-    0.0
-  } else {
-    to_f64(sum_value)?
-  };
-  let slot = state
-    .state_li
-    .get_mut(agg_index)
-    .ok_or(Error::Invalid("partial state slot is out of range"))?;
   match func {
     AggFunc::Count => {
-      if let AggState::Count(total) = slot {
+      let count = partial_count(row, partial)?;
+      if let AggState::Count(total) = partial_slot(state, agg_index)? {
         *total = total.saturating_add(count);
       }
     }
     AggFunc::Sum => {
-      slot.merge_partial_sum(sum_value)?;
+      let sum_value = partial_sum_value(row, partial)?;
+      partial_slot(state, agg_index)?.merge_partial_sum(sum_value)?;
     }
     AggFunc::Min | AggFunc::Max => {
-      slot.merge_partial_extreme(sum_value, func == AggFunc::Min);
+      let sum_value = partial_sum_value(row, partial)?;
+      partial_slot(state, agg_index)?.merge_partial_extreme(sum_value, func == AggFunc::Min);
     }
     AggFunc::BitAnd | AggFunc::BitOr => {
-      slot.merge_partial_bit(sum_value, func)?;
+      let sum_value = partial_sum_value(row, partial)?;
+      partial_slot(state, agg_index)?.merge_partial_bit(sum_value, func)?;
     }
-    AggFunc::Avg => slot.merge_avg(PartialAvg { count, sum }),
+    AggFunc::Avg => {
+      let count = partial_count(row, partial)?;
+      let sum_value = partial_sum_value(row, partial)?;
+      let sum = if sum_value.is_null() {
+        0.0
+      } else {
+        to_f64(sum_value)?
+      };
+      partial_slot(state, agg_index)?.merge_avg(PartialAvg { count, sum });
+    }
     AggFunc::VarPop | AggFunc::VarSamp => {
+      let count = partial_count(row, partial)?;
+      let sum_value = partial_sum_value(row, partial)?;
+      let sum = if sum_value.is_null() {
+        0.0
+      } else {
+        to_f64(sum_value)?
+      };
       let variance_col = partial.variance.ok_or(Error::Invalid(
         "partial variance state requires a variance column",
       ))?;
@@ -351,7 +354,7 @@ fn feed_partial(
       } else {
         to_f64(variance_value)?
       };
-      slot.merge_var(PartialVar::from_variance(
+      partial_slot(state, agg_index)?.merge_var(PartialVar::from_variance(
         count,
         sum,
         variance,
@@ -361,6 +364,26 @@ fn feed_partial(
     _ => return Err(Error::Invalid("partial state on a non-two-stage aggregate")),
   }
   Ok(())
+}
+
+fn partial_slot(state: &mut GroupState, agg_index: usize) -> Result<&mut AggState> {
+  state
+    .state_li
+    .get_mut(agg_index)
+    .ok_or(Error::Invalid("partial state slot is out of range"))
+}
+
+fn partial_count(row: &[OwnedDatum], partial: PartialStateCol) -> Result<u64> {
+  let count_value = row
+    .get(partial.count)
+    .ok_or(Error::Invalid("partial state is missing its count column"))?;
+  as_u64(count_value).ok_or(Error::Invalid("partial state count column is not an integer"))
+}
+
+fn partial_sum_value(row: &[OwnedDatum], partial: PartialStateCol) -> Result<&OwnedDatum> {
+  row
+    .get(partial.sum)
+    .ok_or(Error::Invalid("partial state is missing its sum column"))
 }
 
 fn as_u64(value: &OwnedDatum) -> Option<u64> {
@@ -381,7 +404,12 @@ fn as_u64(value: &OwnedDatum) -> Option<u64> {
 fn group_value_li(row: &[OwnedDatum], set: &[usize]) -> Result<Vec<OwnedDatum>> {
   let mut out = Vec::with_capacity(set.len());
   for col in set {
-    out.push(row.get(*col).cloned().unwrap_or(OwnedDatum::Null));
+    out.push(
+      row
+        .get(*col)
+        .ok_or(Error::Invalid("group column index is out of range"))?
+        .clone(),
+    );
   }
   Ok(out)
 }

@@ -264,6 +264,23 @@ impl<B: KvClient> HashJoinExec<B> {
     Ok(Some(ihash::hash64(&out)))
   }
 
+  /// Restarts both inputs and clears the hash table and Grace state.
+  pub fn reset(&mut self) -> Result<()> {
+    self.build.reset()?;
+    self.probe.reset()?;
+    self.build_row_li.clear();
+    self.bucket_head.clear();
+    self.bucket_next.clear();
+    self.filter = None;
+    self.matched.clear();
+    self.initialized = false;
+    self.emitted_unmatched = false;
+    self.build_has_null = false;
+    self.null_build_idx_li.clear();
+    *self.grace_state = GraceState::default();
+    Ok(())
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,

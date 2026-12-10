@@ -1,5 +1,8 @@
 use crate::dml::DmlCorrelatedSubquery;
 
+/// Per-row correlated plans plus the outer-row cell they share.
+type CorrelatedPlanBuild<B> = (Vec<CorrelatedSubqueryPlan<B>>, OuterRowCell);
+
 impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
 where
   L: LeafBuilder<B> + 'static,
@@ -249,26 +252,29 @@ where
   /// The subquery references are collected from `id` and its clauses and the
   /// result is attached through `with_correlated` on the DML executor. A
   /// statement without a correlated DML subquery returns `None`.
-  pub fn build_dml_correlated(&mut self, id: PlanId) -> Option<DmlCorrelatedSubquery<B>> {
+  pub fn build_dml_correlated(
+    &mut self,
+    id: PlanId,
+  ) -> Result<Option<DmlCorrelatedSubquery<B>>> {
     let corr_li = {
       let plan_ref = PlanIr::as_ref(&self.plan);
       dml_correlated_subquery_li(&plan_ref, id)
     };
     if corr_li.is_empty() {
-      return None;
+      return Ok(None);
     }
-    let (plan_li, outer) = self.build_correlated_plan_li(&dedupe_subquery_li(corr_li));
-    Some(DmlCorrelatedSubquery::new(
+    let (plan_li, outer) = self.build_correlated_plan_li(&dedupe_subquery_li(corr_li))?;
+    Ok(Some(DmlCorrelatedSubquery::new(
       plan_li,
       outer,
       Rc::clone(&self.subquery_shared),
-    ))
+    )))
   }
 
   fn build_correlated_plan_li(
     &mut self,
     corr_li: &[SubqueryRef],
-  ) -> (Vec<CorrelatedSubqueryPlan<B>>, OuterRowCell) {
+  ) -> Result<CorrelatedPlanBuild<B>> {
     let outer: OuterRowCell = Rc::new(RefCell::new(Vec::new()));
     let mut plan_li = Vec::with_capacity(corr_li.len());
     for reference in corr_li {
@@ -278,38 +284,27 @@ where
       let mode = match self.try_build_decorrelated(reference, &outer) {
         Ok(Some(mode)) => mode,
         _ => {
-          let plan = Rc::clone(&self.plan);
-          let leaf = Rc::clone(&self.leaf);
-          let builder_outer = Rc::clone(&outer);
-          let param_li = self.param_li.clone();
-          let sys_host = self.sys_host.clone();
-          let effect = self.effect.clone();
-          let cte_state = self.cte_state.clone();
-          let sequence_state = self.sequence_state.clone();
-          let spill = SpillCfg {
-            dir: self.spill_dir.clone(),
-            work_mem: self.spill_work_mem,
-            dag_stat: self.dag_stat.clone(),
-          };
-          let sub_plan_id = reference.plan;
-          let factory: SubqueryFactory<B> = Box::new(move || {
-            let mut compiler = Compiler::<D, P, L, B>::with_outer(
-              Rc::clone(&plan),
-              Rc::clone(&leaf),
-              Rc::clone(&builder_outer),
-              SharedCfg {
-                param_li: param_li.clone(),
-                sys_host: sys_host.clone(),
-            effect: effect.clone(),
-                cte_state: cte_state.clone(),
-                spill: spill.clone(),
-                sequence_state: sequence_state.clone(),
+          let mut compiler = Compiler::<D, P, L, B>::with_outer(
+            Rc::clone(&self.plan),
+            Rc::clone(&self.leaf),
+            Rc::clone(&outer),
+            SharedCfg {
+              param_li: self.param_li.clone(),
+              sys_host: self.sys_host.clone(),
+              effect: self.effect.clone(),
+              cte_state: self.cte_state.clone(),
+              spill: SpillCfg {
+                dir: self.spill_dir.clone(),
+                work_mem: self.spill_work_mem,
+                dag_stat: self.dag_stat.clone(),
               },
-            );
-            let child = compiler.build(sub_plan_id)?;
-            compiler.wrap_subquery(sub_plan_id, child).map(Box::new)
-          });
-          CorrelatedExecMode::PerRow(factory)
+              sequence_state: self.sequence_state.clone(),
+            },
+          );
+          let sub_plan_id = reference.plan;
+          let child = compiler.build(sub_plan_id)?;
+          let child = compiler.wrap_subquery(sub_plan_id, child)?;
+          CorrelatedExecMode::PerRow(Box::new(child))
         }
       };
       let left_li: Vec<ScalarExpr> = self
@@ -326,7 +321,7 @@ where
         index: reference.plan.index(),
       });
     }
-    (plan_li, outer)
+    Ok((plan_li, outer))
   }
 
   fn outer_key_expr(&self, expr: ExprId, outer: &OuterRowCell) -> OuterKeyExpr {

@@ -99,10 +99,10 @@ pub type PartialUniqueProbe<'a> = (
 
 /// Per-statement host services borrowed by the DML executors.
 ///
-/// Every method is a `!Send` RPITIT on the single-core hot path. The defaults
-/// make the embedding host opt-in per feature: a table without triggers,
-/// generated columns, foreign keys or partitions pays only a direct call
-/// returning the unchanged row.
+/// Every method is a `!Send` RPITIT on the single-core hot path. Every safety,
+/// constraint, trigger, partition, foreign-key and default hook is required so
+/// a host cannot silently inherit a no-op for a feature its table uses; only
+/// the catalog-derived deferral rules keep a default body.
 pub trait DmlHostSpi<B: KvClient = TiKvClient> {
   /// Validates `NOT NULL` and row-level policy over one projected row.
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> Result<()>;
@@ -126,12 +126,10 @@ pub trait DmlHostSpi<B: KvClient = TiKvClient> {
   /// and `MERGE` exactly as it does on a plain `INSERT`.
   fn coerce_value(
     &self,
-    _store: &TableStore,
-    _col_id: ColId,
+    store: &TableStore,
+    col_id: ColId,
     value: OwnedDatum,
-  ) -> Result<OwnedDatum> {
-    Ok(value)
-  }
+  ) -> Result<OwnedDatum>;
 
   /// Tests every text-predicate unique index the proposed row would hit.
   ///
@@ -139,24 +137,19 @@ pub trait DmlHostSpi<B: KvClient = TiKvClient> {
   /// reporting index is the requested arbiter, excluding `probe.exclude`.
   ///
   /// A targetless conflict clause treats every index as its arbiter. The
-  /// executor raises `23505` for a non-arbiter hit. The default host maintains
-  /// no text-predicate unique index.
+  /// executor raises `23505` for a non-arbiter hit.
   fn find_partial_unique(
     &self,
-    _txn: &mut SqlTxn<B>,
-    _probe: PartialUniqueProbe<'_>,
-  ) -> impl Future<Output = Result<Option<(Handle, bool)>>> {
-    async { Ok(None) }
-  }
+    txn: &mut SqlTxn<B>,
+    probe: PartialUniqueProbe<'_>,
+  ) -> impl Future<Output = Result<Option<(Handle, bool)>>>;
 
-  /// Table descriptor of the write target, when the host exposes one.
+  /// Table descriptor of the write target.
   ///
-  /// A wrapper host must forward this to its inner host so the default
-  /// [`Self::defer_auto_id`] evaluates the same catalog facts as the
-  /// executor rather than silently reading a stale inner store.
-  fn target_meta(&self) -> Option<&TableMeta> {
-    None
-  }
+  /// A wrapper host must forward this to its inner host so the catalog-derived
+  /// [`Self::defer_auto_id`] and [`Self::defer_default`] rules evaluate the
+  /// same catalog facts as the executor rather than a stale inner store.
+  fn target_meta(&self) -> Option<&TableMeta>;
 
   /// Whether the identity allocation may wait for the arbiter probe.
   ///
@@ -191,9 +184,7 @@ pub trait DmlHostSpi<B: KvClient = TiKvClient> {
   }
 
   /// Runs the statement-level `BEFORE` chain.
-  fn before_stmt(&mut self, _event: DmlEvent) -> impl Future<Output = Result<()>> {
-    async { Ok(()) }
-  }
+  fn before_stmt(&mut self, event: DmlEvent) -> impl Future<Output = Result<()>>;
 
   /// Runs the row-level `BEFORE` chain, allowing a rewrite and a `Skip`.
   ///
@@ -202,44 +193,36 @@ pub trait DmlHostSpi<B: KvClient = TiKvClient> {
   /// image share `view`.
   fn before_row(
     &mut self,
-    _event: DmlEvent,
-    _row: &mut DataRow,
-    _old_row: Option<&[OwnedDatum]>,
-    _view: RowView<'_>,
-  ) -> impl Future<Output = Result<BeforeOutcome>> {
-    async { Ok(BeforeOutcome::Keep) }
-  }
+    event: DmlEvent,
+    row: &mut DataRow,
+    old_row: Option<&[OwnedDatum]>,
+    view: RowView<'_>,
+  ) -> impl Future<Output = Result<BeforeOutcome>>;
 
   /// Recomputes generated columns after a `BEFORE` rewrite.
   fn compute_generated_col_li(
     &mut self,
-    _event: DmlEvent,
-    _row: &mut DataRow,
-    _view: RowView<'_>,
-  ) -> impl Future<Output = Result<()>> {
-    async { Ok(()) }
-  }
+    event: DmlEvent,
+    row: &mut DataRow,
+    view: RowView<'_>,
+  ) -> impl Future<Output = Result<()>>;
 
   /// Re-evaluates the table `CHECK` constraints over the final row.
   fn validate_check_constraint_li(
     &self,
-    _event: DmlEvent,
-    _row: &[OwnedDatum],
-    _view: RowView<'_>,
-  ) -> impl Future<Output = Result<bool>> {
-    async { Ok(true) }
-  }
+    event: DmlEvent,
+    row: &[OwnedDatum],
+    view: RowView<'_>,
+  ) -> impl Future<Output = Result<bool>>;
 
   /// Validates the foreign keys of one written row.
   fn validate_fk(
     &mut self,
-    _event: DmlEvent,
-    _old_row: Option<&[OwnedDatum]>,
-    _new_row: &[OwnedDatum],
-    _view: RowView<'_>,
-  ) -> impl Future<Output = Result<()>> {
-    async { Ok(()) }
-  }
+    event: DmlEvent,
+    old_row: Option<&[OwnedDatum]>,
+    new_row: &[OwnedDatum],
+    view: RowView<'_>,
+  ) -> impl Future<Output = Result<()>>;
 
   /// Resolves the physical target of one row.
   ///
@@ -248,12 +231,10 @@ pub trait DmlHostSpi<B: KvClient = TiKvClient> {
   /// leaf or routes the rewritten row.
   fn route_partition(
     &self,
-    _event: DmlEvent,
-    _row: &[OwnedDatum],
-    _view: RowView<'_>,
-  ) -> Result<Option<PartitionTarget>> {
-    Ok(None)
-  }
+    event: DmlEvent,
+    row: &[OwnedDatum],
+    view: RowView<'_>,
+  ) -> Result<Option<PartitionTarget>>;
 
   /// Maintains GIN, HNSW and secondary indexes for one written row.
   ///
@@ -264,14 +245,12 @@ pub trait DmlHostSpi<B: KvClient = TiKvClient> {
   /// can tombstone or delete the old entry.
   fn maintain_custom_index(
     &mut self,
-    _event: DmlEvent,
-    _handle: IndexHandle<'_>,
-    _store: &TableStore,
-    _old_row: Option<&[OwnedDatum]>,
-    _new_row: &[OwnedDatum],
-  ) -> impl Future<Output = Result<()>> {
-    async { Ok(()) }
-  }
+    event: DmlEvent,
+    handle: IndexHandle<'_>,
+    store: &TableStore,
+    old_row: Option<&[OwnedDatum]>,
+    new_row: &[OwnedDatum],
+  ) -> impl Future<Output = Result<()>>;
 
   /// Captures one row into `OLD TABLE` / `NEW TABLE` transition relations.
   ///
@@ -279,41 +258,35 @@ pub trait DmlHostSpi<B: KvClient = TiKvClient> {
   /// trigger observes every row without the executor knowing a trigger exists.
   fn capture_transition_row(
     &mut self,
-    _event: DmlEvent,
-    _old_row: Option<&[OwnedDatum]>,
-    _new_row: &[OwnedDatum],
-    _view: RowView<'_>,
-  ) -> impl Future<Output = Result<()>> {
-    async { Ok(()) }
-  }
+    event: DmlEvent,
+    old_row: Option<&[OwnedDatum]>,
+    new_row: &[OwnedDatum],
+    view: RowView<'_>,
+  ) -> impl Future<Output = Result<()>>;
 
   /// Runs the row-level trigger chain after the row was applied.
   fn after_row(
     &mut self,
-    _event: DmlEvent,
-    _old_row: Option<&[OwnedDatum]>,
-    _new_row: &[OwnedDatum],
-    _view: RowView<'_>,
-  ) -> impl Future<Output = Result<()>> {
-    async { Ok(()) }
-  }
+    event: DmlEvent,
+    old_row: Option<&[OwnedDatum]>,
+    new_row: &[OwnedDatum],
+    view: RowView<'_>,
+  ) -> impl Future<Output = Result<()>>;
 
   /// Runs the statement-level `AFTER` chain.
-  fn after_stmt(&mut self, _event: DmlEvent) -> impl Future<Output = Result<()>> {
-    async { Ok(()) }
-  }
+  fn after_stmt(&mut self, event: DmlEvent) -> impl Future<Output = Result<()>>;
 
   /// Evaluates the catalog default expression of one omitted column.
   ///
-  /// A host that owns sequence services returns the computed value; a host
-  /// without them returns `None`, so the executor keeps the stored expression
-  /// text and never invents a value.
+  /// `Update` and `Delete` never receive a catalog default. `Insert` and
+  /// `Merge` call this for every omitted defaulted column, and the returned
+  /// value is coerced through [`Self::coerce_value`]; the host must evaluate
+  /// the expression rather than return `None` when it owns the required
+  /// sequence or routine services.
   fn eval_default(
     &mut self,
-    _expr: &str,
-  ) -> impl Future<Output = Result<Option<OwnedDatum>>> {
-    async { Ok(None) }
-  }
+    expr: &str,
+  ) -> impl Future<Output = Result<Option<OwnedDatum>>>;
 
   /// Whether an omitted default column may wait for the arbiter probe.
   fn defer_default(
@@ -324,21 +297,7 @@ pub trait DmlHostSpi<B: KvClient = TiKvClient> {
     pk_col_li: &[ColId],
     col_id: ColId,
   ) -> bool {
-    let Some(meta) = self.target_meta() else {
-      return false;
-    };
-    defer_default_col(
-      &DeferRule {
-        meta,
-        has_before_trigger: self.has_before_insert_trigger(),
-        has_part_key: self.has_partition_key(),
-        conflict,
-        target,
-        projection,
-        pk_col_li,
-      },
-      col_id,
-    )
+    defer_default_for(self, conflict, target, projection, pk_col_li, col_id)
   }
 
   /// Whether the target carries a `BEFORE INSERT` row trigger.
@@ -352,53 +311,33 @@ pub trait DmlHostSpi<B: KvClient = TiKvClient> {
   }
 }
 
-/// Host view over one target table.
+/// Evaluates the catalog default deferral rule against a host view.
 ///
-/// The backend is a type parameter rather than a value: the DML executors are
-/// generic over their client, so the implicit host they build for a plain write
-/// must name the same backend instead of relying on the trait default. A
-/// dialect front end that owns no backend keeps the default.
-pub struct DmlHost<'a, B: KvClient = TiKvClient> {
-  /// Store whose catalog metadata drives validation and handle encoding.
-  pub store: &'a TableStore,
-  _kv: PhantomData<B>,
-}
-
-impl<'a> DmlHost<'a, TiKvClient> {
-  /// Borrows one target table under the production backend.
-  pub const fn new(store: &'a TableStore) -> Self {
-    Self::with_backend(store)
-  }
-}
-
-impl<'a, B: KvClient> DmlHost<'a, B> {
-  /// Borrows one target table for an explicit backend.
-  pub const fn with_backend(store: &'a TableStore) -> Self {
-    Self {
-      store,
-      _kv: PhantomData,
-    }
-  }
-}
-
-impl<B: KvClient> DmlHostSpi<B> for DmlHost<'_, B> {
-  fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> Result<()> {
-    validate_not_null(self.store, projection, row)
-  }
-
-  fn resolve_handle(
-    &self,
-    store: &TableStore,
-    projection: &[ColId],
-    row: &[OwnedDatum],
-    pk_col_li: &[ColId],
-  ) -> Result<Handle> {
-    handle_of_row(store, projection, row, pk_col_li)
-  }
-
-  fn target_meta(&self) -> Option<&TableMeta> {
-    Some(self.store.meta())
-  }
+/// A dialect host that gates deferral on extra session state calls this after
+/// its own checks instead of duplicating the catalog conditions.
+pub fn defer_default_for<B: KvClient, H: DmlHostSpi<B> + ?Sized>(
+  host: &H,
+  conflict: Option<&ConflictSpec>,
+  target: Option<&[ColId]>,
+  projection: &[ColId],
+  pk_col_li: &[ColId],
+  col_id: ColId,
+) -> bool {
+  let Some(meta) = host.target_meta() else {
+    return false;
+  };
+  defer_default_col(
+    &DeferRule {
+      meta,
+      has_before_trigger: host.has_before_insert_trigger(),
+      has_part_key: host.has_partition_key(),
+      conflict,
+      target,
+      projection,
+      pk_col_li,
+    },
+    col_id,
+  )
 }
 
 /// Catalog facts shared by the deferred identity and default checks.

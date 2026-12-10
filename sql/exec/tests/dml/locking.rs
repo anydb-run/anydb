@@ -132,8 +132,7 @@ fn not_null_validation_aligns_after_a_dropped_column() -> TestResult {
       input,
       cfg,
     )?));
-    let error = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+    let error = pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await
       .expect_err("not-null column after a dropped slot");
     assert!(error.to_string().contains("not-null"));
@@ -170,8 +169,7 @@ fn update_rechecks_where_on_the_locked_row() -> TestResult {
       )?
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("bob")))]),
     ));
-    exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+    pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut txn = txn.lock().await;
@@ -210,8 +208,7 @@ fn delete_rechecks_where_on_the_locked_row() -> TestResult {
       input,
       cfg,
     )));
-    exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+    pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut txn = txn.lock().await;
@@ -318,8 +315,7 @@ fn update_recomputes_assignments_from_the_locked_row() -> TestResult {
       )?
       .with_assignment_li(vec![(1, ScalarExpr::Col(1))]),
     ));
-    exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+    pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut txn = txn.lock().await;

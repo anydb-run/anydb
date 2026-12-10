@@ -234,6 +234,15 @@ impl<B: KvClient> WindowExec<B> {
     Ok(())
   }
 
+  /// Restarts the input scan and clears the materialized window output.
+  pub fn reset(&mut self) -> Result<()> {
+    self.input.reset()?;
+    self.initialized = false;
+    self.output_li.clear();
+    self.cursor = 0;
+    Ok(())
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,

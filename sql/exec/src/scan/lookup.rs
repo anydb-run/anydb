@@ -434,6 +434,14 @@ impl<B: KvClient> IndexLookUpExec<B> {
     self
   }
 
+  /// Restarts the handle cursor and the streaming index side.
+  pub fn reset(&mut self) {
+    self.emitted = 0;
+    self.cursor = 0;
+    self.index = None;
+    self.pending.clear();
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
