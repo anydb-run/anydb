@@ -376,7 +376,7 @@ pub(crate) fn zset_inline_encode(item_li: &[ZItem]) -> Result<Vec<u8>> {
     let len = u32::try_from(item.member.len()).map_err(|_| Error::TooLarge)?;
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&item.member);
-    out.extend_from_slice(&item.score.to_bits().to_le_bytes());
+    out.extend_from_slice(&zset_score_encode(item.score));
   }
   Ok(out)
 }
@@ -391,9 +391,7 @@ pub fn zset_inline_decode(raw: &[u8]) -> Result<Vec<ZItem>> {
     let len = usize::try_from(reader.u32().map_err(|_| Error::CorruptZSet)?)
       .map_err(|_| Error::CorruptZSet)?;
     let member = reader.take(len).map_err(|_| Error::CorruptZSet)?.to_vec();
-    let raw_bit = reader.take(8).map_err(|_| Error::CorruptZSet)?;
-    let bit: [u8; 8] = raw_bit.try_into().map_err(|_| Error::CorruptZSet)?;
-    let score = zset_score_norm(f64::from_bits(u64::from_le_bytes(bit)))?;
+    let score = zset_score_decode(reader.take(8).map_err(|_| Error::CorruptZSet)?)?;
     out.push(ZItem { score, member });
   }
   if !reader.is_empty() {
@@ -543,9 +541,16 @@ pub(crate) fn zset_score_encode(score: f64) -> [u8; 8] {
 }
 
 /// Decodes one stored score from the shared little-endian representation.
-pub(crate) fn zset_score_decode(raw: &[u8]) -> Result<f64> {
+///
+/// A stored `NaN` is corruption and negative zero collapses onto positive zero,
+/// so every reader observes the same canonical score.
+pub fn zset_score_decode(raw: &[u8]) -> Result<f64> {
   let bit: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptZSet)?;
-  Ok(f64::from_le_bytes(bit))
+  let score = f64::from_le_bytes(bit);
+  if score.is_nan() {
+    return Err(Error::CorruptZSet);
+  }
+  Ok(if score == 0.0 { 0.0 } else { score })
 }
 
 /// Shifts one counter without wrapping below zero.

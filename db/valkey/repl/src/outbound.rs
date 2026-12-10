@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use anydb_base::{DatabaseId, EngineKind, TenantId};
 use anydb_engine_spi::{ChangeOp, LogicalBatch, LogicalMutation};
 use anydb_valkey_proto::{RespFrame, RespVersion, encode_vec};
-use anydb_valkey_store::{KEY_HASH_LEN, SubTag, ValkeyMeta, ValkeyType, db_prefix, decode_meta};
+use anydb_valkey_store::{
+  KEY_HASH_LEN, SubTag, ValkeyMeta, ValkeyType, db_prefix, decode_meta, hash_inline_decode,
+  hash_row_decode, set_inline_decode, zset_inline_decode, zset_score_decode,
+};
 
 use crate::{
   error::{Error, Result},
@@ -33,8 +36,6 @@ const SUB_PAYLOAD_OFF: usize = SUB_TAG_OFF + 1;
 const INLINE_ENCODING: u8 = 0;
 /// Largest inline field or member count accepted before preallocation.
 const INLINE_PREALLOC_MAX: usize = 64;
-/// Width of the absolute deadline prefix of one external hash field row.
-const HASH_TTL_LEN: usize = 8;
 
 /// Wire command names.
 const CMD_SELECT: &[u8] = b"SELECT";
@@ -303,7 +304,7 @@ impl ValkeyCdcEncoder {
         Ok(1)
       }
       ValkeyType::Hash if !meta.ext_header.is_empty() => {
-        let field_li = decode_inline_hash(&meta.ext_header)?;
+        let field_li = hash_inline_decode(&meta.ext_header)?;
         if field_li.is_empty() {
           return Ok(0);
         }
@@ -351,7 +352,7 @@ impl ValkeyCdcEncoder {
         Ok(1)
       }
       ValkeyType::Set if !meta.ext_header.is_empty() => {
-        let member_li = decode_inline_set(&meta.ext_header)?;
+        let member_li = set_inline_decode(&meta.ext_header)?;
         if member_li.is_empty() {
           return Ok(0);
         }
@@ -365,17 +366,18 @@ impl ValkeyCdcEncoder {
         Ok(1)
       }
       ValkeyType::ZSet if !meta.ext_header.is_empty() => {
-        let item_li = decode_inline_zset(&meta.ext_header)?;
+        let item_li = zset_inline_decode(&meta.ext_header)?;
         if item_li.is_empty() {
           return Ok(0);
         }
-        let score_text_li: Vec<String> = item_li.iter().map(|item| score_text(item.0)).collect();
+        let score_text_li: Vec<String> =
+          item_li.iter().map(|item| score_text(item.score)).collect();
         let mut arg_li = Vec::with_capacity(2 + item_li.len() * 2);
         arg_li.push(CMD_ZADD);
         arg_li.push(key);
-        for (index, (_, member)) in item_li.iter().enumerate() {
+        for (index, item) in item_li.iter().enumerate() {
           arg_li.push(score_text_li[index].as_bytes());
-          arg_li.push(member);
+          arg_li.push(item.member.as_slice());
         }
         push_command(frame_li, &arg_li, self.cfg.version)?;
         Ok(1)
@@ -441,18 +443,12 @@ impl ValkeyCdcEncoder {
         Ok(1)
       }
       ValkeyType::Hash => {
-        let expire = value
-          .get(..HASH_TTL_LEN)
-          .ok_or(Error::Protocol("truncated valkey hash row"))?;
-        let field_value = value
-          .get(HASH_TTL_LEN..)
-          .ok_or(Error::Protocol("truncated valkey hash row"))?;
+        let (expire, field_value) = hash_row_decode(value)?;
         push_command(
           frame_li,
-          &[CMD_HSET, key, payload, field_value],
+          &[CMD_HSET, key, payload, &field_value],
           self.cfg.version,
         )?;
-        let expire = read_be_u64(expire)?;
         if expire > 0 {
           let expire_text = expire.to_string();
           push_command(
@@ -476,8 +472,7 @@ impl ValkeyCdcEncoder {
         Ok(1)
       }
       ValkeyType::ZSet => {
-        let score = read_le_f64(value)?;
-        let score_raw = score_text(score);
+        let score_raw = score_text(zset_score_decode(value)?);
         push_command(
           frame_li,
           &[CMD_ZADD, key, score_raw.as_bytes(), payload],
@@ -577,27 +572,6 @@ fn is_inline(meta: &ValkeyMeta) -> bool {
   }
 }
 
-/// Decodes the inline hash body carried inside a metadata row.
-fn decode_inline_hash(raw: &[u8]) -> Result<Vec<InlineHashField>> {
-  let mut cursor = Cursor::new(raw);
-  let cnt = usize::from(cursor.u16()?);
-  let mut field_li = Vec::with_capacity(cnt.min(INLINE_PREALLOC_MAX));
-  for _ in 0..cnt {
-    let expire_at_ms = cursor.u64()?;
-    let field_len = usize::from(cursor.u16()?);
-    let field = cursor.take(field_len)?.to_vec();
-    let value_len = usize::from(cursor.u16()?);
-    let value = cursor.take(value_len)?.to_vec();
-    field_li.push(InlineHashField {
-      expire_at_ms,
-      field,
-      value,
-    });
-  }
-  cursor.finish()?;
-  Ok(field_li)
-}
-
 /// Decodes the inline list body carried inside a metadata row.
 fn decode_inline_list(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
   let mut cursor = Cursor::new(raw);
@@ -609,42 +583,6 @@ fn decode_inline_list(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
   }
   cursor.finish()?;
   Ok(item_li)
-}
-
-/// Decodes the inline set body carried inside a metadata row.
-fn decode_inline_set(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
-  let mut cursor = Cursor::new(raw);
-  let cnt = usize::from(cursor.u16()?);
-  let mut member_li = Vec::with_capacity(cnt.min(INLINE_PREALLOC_MAX));
-  for _ in 0..cnt {
-    let len = usize::from(cursor.u16()?);
-    member_li.push(cursor.take(len)?.to_vec());
-  }
-  cursor.finish()?;
-  Ok(member_li)
-}
-
-/// Decodes the inline sorted-set body carried inside a metadata row.
-fn decode_inline_zset(raw: &[u8]) -> Result<Vec<InlineZSetItem>> {
-  let mut cursor = Cursor::new(raw);
-  let cnt = usize::try_from(cursor.u32()?).map_err(|_| Error::Corrupt)?;
-  let mut item_li = Vec::with_capacity(cnt.min(INLINE_PREALLOC_MAX));
-  for _ in 0..cnt {
-    let len = usize::try_from(cursor.u32()?).map_err(|_| Error::Corrupt)?;
-    let member = cursor.take(len)?.to_vec();
-    let score = normalize_score(f64::from_bits(cursor.u64()?))?;
-    item_li.push((score, member));
-  }
-  cursor.finish()?;
-  Ok(item_li)
-}
-
-/// Rejects a NaN score and folds negative zero into positive zero.
-fn normalize_score(score: f64) -> Result<f64> {
-  if score.is_nan() {
-    return Err(Error::Protocol("NaN sorted-set score"));
-  }
-  Ok(if score == 0.0 { 0.0 } else { score })
 }
 
 /// Encodes one command and appends it to the outbound frame list.
@@ -674,27 +612,6 @@ fn read_be_u32(raw: &[u8]) -> Result<u32> {
   Ok(u32::from_be_bytes(bytes))
 }
 
-/// Reads one little-endian IEEE-754 score.
-fn read_le_f64(raw: &[u8]) -> Result<f64> {
-  let bytes: [u8; 8] = raw
-    .try_into()
-    .map_err(|_| Error::Protocol("truncated sorted-set score"))?;
-  normalize_score(f64::from_bits(u64::from_le_bytes(bytes)))
-}
-
-/// One inline hash field decoded from metadata.
-struct InlineHashField {
-  /// Absolute field deadline in milliseconds; zero means persistent.
-  expire_at_ms: u64,
-  /// Field name bytes.
-  field: Vec<u8>,
-  /// Field value bytes.
-  value: Vec<u8>,
-}
-
-/// One inline sorted-set item decoded from metadata.
-type InlineZSetItem = (f64, Vec<u8>);
-
 /// Bounds-checked reader over one inline container body.
 struct Cursor<'a> {
   raw: &'a [u8],
@@ -708,22 +625,10 @@ impl<'a> Cursor<'a> {
     Self { raw, pos: 0 }
   }
 
-  /// Reads one big-endian 16-bit integer.
-  fn u16(&mut self) -> Result<u16> {
-    let bytes: [u8; 2] = self.take(2)?.try_into().map_err(|_| Error::Corrupt)?;
-    Ok(u16::from_be_bytes(bytes))
-  }
-
   /// Reads one big-endian 32-bit integer.
   fn u32(&mut self) -> Result<u32> {
     let bytes: [u8; 4] = self.take(4)?.try_into().map_err(|_| Error::Corrupt)?;
     Ok(u32::from_be_bytes(bytes))
-  }
-
-  /// Reads one big-endian 64-bit integer.
-  fn u64(&mut self) -> Result<u64> {
-    let bytes: [u8; 8] = self.take(8)?.try_into().map_err(|_| Error::Corrupt)?;
-    Ok(u64::from_be_bytes(bytes))
   }
 
   /// Borrows the next `len` bytes.

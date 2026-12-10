@@ -10,7 +10,7 @@ use anydb_kv::TxnCfg;
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
   Error, FieldExpireCond, HRandField, HRandFieldCfg, KeyValue, ValkeyKeyspace, ValkeyMeta,
-  ValkeyStore, ValkeyType, decode_meta, encode_meta, meta_key,
+  ValkeyStore, ValkeyType, decode_meta, encode_meta, hash_meta_empty, meta_key,
 };
 
 thread_local! {
@@ -260,6 +260,56 @@ fn corrupt_external_hash_metadata_is_reported() {
 
   assert!(matches!(
     block_on(f.store.exists(&[b"h".to_vec()])),
+    Err(Error::CorruptHash)
+  ));
+}
+
+#[test]
+fn persistent_count_underflow_is_reported() {
+  let f = fixture();
+  block_on(f.store.hset(b"h", &pair_li("f", 200, b"v"))).unwrap();
+  let mut meta = f.meta(b"h").unwrap();
+  assert!(meta.owns_external_rows());
+  // A stored count below the fields actually present would underflow when the
+  // next persistent field is removed.
+  meta.ext_header = hash_meta_empty();
+  let key = meta_key(tenant(), db(), b"h");
+  let mut txn = block_on(begin_mock(
+    f.cluster.clone(),
+    f.cluster.codec("anydb").unwrap(),
+    TxnCfg::new(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  txn.put(&key, &encode_meta(&meta).unwrap()).unwrap();
+  block_on(txn.commit()).unwrap();
+
+  assert!(matches!(
+    block_on(f.store.hdel(b"h", &[b"f0000".to_vec()])),
+    Err(Error::Overflow)
+  ));
+}
+
+#[test]
+fn corrupt_inline_hash_body_is_reported() {
+  let f = fixture();
+  block_on(f.store.hset(b"i", &pair_li("a", 2, b"v"))).unwrap();
+  let mut meta = f.meta(b"i").unwrap();
+  assert_eq!(meta.encoding_tag(), 0);
+  meta.ext_header.truncate(1);
+  let key = meta_key(tenant(), db(), b"i");
+  let mut txn = block_on(begin_mock(
+    f.cluster.clone(),
+    f.cluster.codec("anydb").unwrap(),
+    TxnCfg::new(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  txn.put(&key, &encode_meta(&meta).unwrap()).unwrap();
+  block_on(txn.commit()).unwrap();
+
+  assert!(matches!(
+    block_on(f.store.exists(&[b"i".to_vec()])),
     Err(Error::CorruptHash)
   ));
 }

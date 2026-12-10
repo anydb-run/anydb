@@ -11,11 +11,11 @@ use crate::{ValkeyMeta, store::View};
 pub const DEFERRED_EXPIRE_MAX: usize = 1_024;
 
 /// User key and metadata of one expired container.
-pub(crate) type ExpiredEntry = (Vec<u8>, ValkeyMeta);
+pub type ExpiredEntry = (Vec<u8>, ValkeyMeta);
 /// Expired containers discovered by one read.
-pub(crate) type ExpiredList = Vec<ExpiredEntry>;
+pub type ExpiredList = Vec<ExpiredEntry>;
 /// Metadata slots and their expired containers.
-pub(crate) type MetaLoad = (Vec<Option<ValkeyMeta>>, ExpiredList);
+pub type MetaLoad = (Vec<Option<ValkeyMeta>>, ExpiredList);
 
 /// Deduplicated and bounded queue of containers awaiting background expiry.
 #[derive(Debug, Default)]

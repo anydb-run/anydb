@@ -414,7 +414,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .await
   }
 
-  pub(crate) fn push_meta(
+  /// Buffers one metadata row write of the bound user key.
+  pub fn push_meta(
     &self,
     key: &[u8],
     meta: &ValkeyMeta,

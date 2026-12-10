@@ -79,7 +79,10 @@ pub use geo::{
   GEO_LAT_MAX, GEO_LAT_MIN, GEO_LON_MAX, GEO_LON_MIN, GeoAddCfg, GeoFrom, GeoItem, GeoPos,
   GeoResult, GeoSearchCfg, GeoShape, GeoSort, GeoUnit, geo_decode, geo_encode, geo_hash_string,
 };
-pub use hash::{FieldExpireCond, HRandField, HRandFieldCfg, HashField, hash_inline_decode};
+pub use hash::{
+  FieldExpireCond, HASH_ENC_EXTERNAL, HASH_ENC_INLINE, HRandField, HRandFieldCfg, HashField,
+  hash_inline_decode, hash_row_decode,
+};
 pub use hash_meta::hash_meta_empty;
 pub use hash_scan::{
   HSCAN_DEFAULT_COUNT, HSCAN_MAX_COUNT, HSCAN_WORK_FACTOR, HScanCfg, HScanCursor, HScanPage,
@@ -108,8 +111,8 @@ pub use set_algebra::SET_BATCH_MAX;
 pub use set_scan::{
   SRandMember, SSCAN_DEFAULT_COUNT, SSCAN_MAX_COUNT, SScanCfg, SScanCursor, SScanPage,
 };
-pub use store::ValkeyStore;
-pub use store_ctx::DEFERRED_EXPIRE_MAX;
+pub use store::{ValkeyStore, View, int64_value};
+pub use store_ctx::{DEFERRED_EXPIRE_MAX, ExpiredEntry, ExpiredList, MetaLoad};
 pub use string::{Expire, SetCfg, SetOutcome};
 pub use system_key::{
   DbMapEntry, PUBSUB_RETENTION_MS, SHA1_LEN, db_map_decode, db_map_encode, db_map_key, func_key,
@@ -120,6 +123,7 @@ pub use zset::{
   ZRankOutcome, ZSET_BCT_LEAF_MAX, ZSET_BCT_LEAF_MIN, ZSET_BCT_LEVEL_LEAF, ZSET_BCT_MIN_CARD,
   ZSET_ENC_EXTERNAL, ZSET_ENC_INLINE, ZScanCfg, ZScanCursor, ZScanPage, ZScoreBound, zset_bct_key,
   zset_data_end, zset_data_key, zset_data_start, zset_index_end, zset_index_key, zset_index_start,
-  zset_inline_decode, zset_meta_empty, zset_sortable_decode, zset_sortable_encode,
+  zset_inline_decode, zset_meta_empty, zset_score_decode, zset_sortable_decode,
+  zset_sortable_encode,
 };
 pub use zset_scan::{ZSCAN_DEFAULT_COUNT, ZSCAN_MAX_COUNT};

@@ -1418,11 +1418,9 @@ name = "anydb_valkey_store"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
- "anydb_ddl",
  "anydb_frame",
  "anydb_kv",
  "anydb_kv_mock",
- "anydb_store",
  "anydb_tuple",
  "ihash",
  "thiserror",

@@ -6,7 +6,6 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
-use anydb_ddl::{GcQueue, GcTask as DdlGcTask, valkey_version_range};
 use anydb_kv::{KvError, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
@@ -333,19 +332,53 @@ fn corrupt_queue_value_reports_instead_of_destroying() {
 }
 
 #[test]
-fn ddl_queue_rows_are_not_drained_by_the_store_queue() {
+fn foreign_system_row_is_not_drained() {
   let (store, cluster, keyspace) = store();
   block_on(store.set(b"k", &large(b'a'), SetCfg::default())).unwrap();
   let version = version_of(&cluster, &keyspace, b"k");
-  let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb").unwrap());
-  let range = valkey_version_range(tenant().get(), db().get(), version);
-  let task = DdlGcTask::valkey(version, tenant().get(), 0, db().get(), version, vec![range]);
-  block_on(GcQueue::new().persist(&client, &task, TimeoutBudget::empty())).unwrap();
+  // A system row owned by another subsystem never enters the SYS_VALKEY_GC
+  // queue track, so the store leaves it alone.
+  let foreign = b"SYS_GC_TASK\x00\x00\x00\x00\x00\x00\x00\x01".to_vec();
+  let mut txn = block_on(begin_mock(
+    cluster.clone(),
+    cluster.codec("anydb").unwrap(),
+    TxnCfg::new(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  txn.put(&foreign, &[0_u8; 24]).unwrap();
+  block_on(txn.commit()).unwrap();
 
-  // The store owns the single SYS_VALKEY_GC track; a task that only lives in
-  // the cluster DDL queue is left to its owner and never destroys the version.
   let drain = block_on(store.drain_gc(4)).unwrap();
   assert_eq!(drain.task_cnt, 0);
+  assert_eq!(cluster.destroy_li().len(), 0);
+  assert!(chunk_value(&cluster, &keyspace, version, 0).is_some());
+  let physical = keyspace.pack(&foreign);
+  assert!(cluster.get_value(&physical, cluster.tso_one()).is_some());
+}
+
+#[test]
+fn mismatched_queue_key_and_task_are_rejected() {
+  let (store, cluster, keyspace) = store();
+  block_on(store.set(b"k", &large(b'a'), SetCfg::default())).unwrap();
+  let version = version_of(&cluster, &keyspace, b"k");
+  let task = GcTask::new(tenant(), db(), version, 0);
+  // The ordered key names a different version than the value it carries.
+  let queue_key = gc_key(tenant(), db(), version + 1);
+  let mut txn = block_on(begin_mock(
+    cluster.clone(),
+    cluster.codec("anydb").unwrap(),
+    TxnCfg::new(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  txn.put(&queue_key, &task.encode()).unwrap();
+  block_on(txn.commit()).unwrap();
+
+  assert!(matches!(
+    block_on(store.drain_gc(1)),
+    Err(Error::CorruptMeta)
+  ));
   assert_eq!(cluster.destroy_li().len(), 0);
   assert!(chunk_value(&cluster, &keyspace, version, 0).is_some());
 }
