@@ -1,8 +1,4 @@
-use core::{
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
+use core::future::Future;
 
 use anydb_base::{DatabaseId, KeyspaceId, TenantId, TimeoutBudget};
 use anydb_kv::TxnCfg;
@@ -14,15 +10,16 @@ use anydb_valkey_store::{
   db_map_decode, db_map_encode, db_map_key, func_key, pubsub_expired, pubsub_key, pubsub_key_ts,
   script_key,
 };
+use hio::MockRuntime;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
-      return value;
-    }
-  }
+  let rt = MockRuntime::new().expect("mock runtime");
+  rt.block_on(async {
+    let out = fut.await;
+    // Let spawned phase-two commits settle before the runtime is dropped.
+    hio::yield_now().await;
+    out
+  })
 }
 
 fn tenant() -> TenantId {

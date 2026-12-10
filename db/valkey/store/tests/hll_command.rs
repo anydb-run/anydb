@@ -2,8 +2,6 @@ use core::{
   cell::{Cell, RefCell},
   future::Future,
   ops::Range,
-  pin::pin,
-  task::{Context, Poll, Waker},
 };
 
 use anydb_base::{DatabaseId, TenantId};
@@ -12,6 +10,7 @@ use anydb_valkey_store::{
   Error, HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, SetCfg, ValkeyKeyspace, ValkeyMeta,
   ValkeyStore, chunk_key, decode_meta, meta_key,
 };
+use hio::MockRuntime;
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -63,13 +62,13 @@ fn racy_now() -> u64 {
 }
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
-      return value;
-    }
-  }
+  let rt = MockRuntime::new().expect("mock runtime");
+  rt.block_on(async {
+    let out = fut.await;
+    // Let spawned phase-two commits settle before the runtime is dropped.
+    hio::yield_now().await;
+    out
+  })
 }
 
 fn tenant() -> TenantId {

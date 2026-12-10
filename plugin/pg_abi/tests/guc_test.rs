@@ -8,7 +8,7 @@ use core::{
 
 use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
-use anydb_plugin_spi::{PluginFuncDef, PluginRegistry, PluginVolatility};
+use anydb_plugin_spi::{LocalPluginCallCtx, PluginFuncDef, PluginRegistry, PluginVolatility};
 
 type RawV1 = unsafe extern "C" fn(*mut c_void) -> usize;
 
@@ -72,7 +72,7 @@ fn load_probe(
 }
 
 fn label_len(probe: &PluginFuncDef) -> i32 {
-  let mut host = anydb_plugin_spi::LocalPluginCallCtx::default();
+  let mut host = LocalPluginCallCtx::default();
   match probe.eval_scalar(&[], &mut host).expect("read GUC label") {
     OwnedDatum::Int4(len) => len,
     other => panic!("unexpected label length: {other:?}"),

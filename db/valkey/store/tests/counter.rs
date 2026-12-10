@@ -1,10 +1,4 @@
-use core::{
-  cell::Cell,
-  future::Future,
-  pin::pin,
-  slice,
-  task::{Context, Poll, Waker},
-};
+use core::{cell::Cell, future::Future, slice};
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -14,6 +8,7 @@ use anydb_valkey_store::{
   ValkeyStore, ValkeyType, ZAddCfg, ZItem, counter_shard_of, counter_slot_key, decode_meta,
   encode_meta, hash_meta_empty, meta_key, zset_meta_empty,
 };
+use hio::MockRuntime;
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -24,13 +19,13 @@ fn now_ms() -> u64 {
 }
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
-      return value;
-    }
-  }
+  let rt = MockRuntime::new().expect("mock runtime");
+  rt.block_on(async {
+    let out = fut.await;
+    // Let spawned phase-two commits settle before the runtime is dropped.
+    hio::yield_now().await;
+    out
+  })
 }
 
 fn tenant() -> TenantId {
