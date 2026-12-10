@@ -10,13 +10,12 @@
 mod support;
 
 use std::{
-  env,
-  fs::{self, File},
-  io::{self, Write},
+  fs::File,
+  io::{self, Read, Write},
+  os::fd::{FromRawFd, RawFd},
   path::Path,
-  process::{Child, Command, ExitStatus, Stdio, id},
   rc::Rc,
-  time::{Duration, SystemTime, UNIX_EPOCH},
+  time::Duration,
 };
 
 use anydb::{AnyDbConfig, PgTenantAuth};
@@ -28,7 +27,13 @@ use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Server, ServerCfg};
 use anydb_srv::config::{EngineCfg, ValkeyCfg};
 use anydb_verify_e2e::{VerifyError, message};
-use hio::{Runtime, join, net::current_net_core, time::sleep};
+use hio::{
+  Runtime, current_driver, join,
+  net::current_net_core,
+  proc::{ProcSignal, ProcSpawnDriver, SpawnOpt, SpawnedProc, StdioMode},
+  spawn_blocking,
+  time::timeout,
+};
 
 /// Password seeded into the ephemeral mock role.
 const PASSWORD: &str = "verify-secret";
@@ -38,6 +43,8 @@ const SALT: &[u8] = b"verify-salt-0123";
 const PSQL: &str = "/usr/bin/psql";
 /// Containers of the optional live stack.
 const COMPOSE_NAME_LI: [&str; 4] = ["anydb-pgadmin", "anydb-pd1", "anydb-tikv1", "anydb-pg"];
+/// Deadline for one host client to close its output streams.
+const HOST_PROC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Builds a deterministic mock engine with a password-authenticated role.
 async fn probe_engine() -> Result<(Rc<support::MockEngine>, MockCluster), VerifyError> {
@@ -63,111 +70,173 @@ async fn probe_engine() -> Result<(Rc<support::MockEngine>, MockCluster), Verify
   Ok((engine, cluster))
 }
 
-/// Spawns the real psql client against the loopback listener.
-#[expect(
-  clippy::disallowed_methods,
-  reason = "the live probe must execute the real host psql client"
-)]
-fn spawn_psql(
-  port: u16,
-  sql_li: &[&str],
-  stdout_path: &Path,
-  stderr_path: &Path,
-) -> Result<Child, VerifyError> {
-  let stdout = File::create(stdout_path).map_err(|err| message(err.to_string()))?;
-  let stderr = File::create(stderr_path).map_err(|err| message(err.to_string()))?;
-  let mut command = Command::new(PSQL);
-  command
-    .args([
-      "-X",
-      "-w",
-      "-h",
-      "127.0.0.1",
-      "-p",
-      &port.to_string(),
-      "-U",
-      "alice",
-      "-d",
-      "acme_db",
-      "-A",
-      "-t",
-      "-v",
-      "ON_ERROR_STOP=1",
-    ])
-    .env("PGPASSWORD", PASSWORD)
-    .env("PGAPPNAME", "anydb_verify_e2e")
-    .env("PGCONNECT_TIMEOUT", "5")
-    .stdin(Stdio::null())
-    .stdout(Stdio::from(stdout))
-    .stderr(Stdio::from(stderr));
-  for sql in sql_li {
-    command.arg("-c").arg(sql);
-  }
-  command.spawn().map_err(|err| message(err.to_string()))
+/// One spawned host client and the pipes carrying its output.
+struct HostProc {
+  /// Child process identifier.
+  pid: u32,
+  /// Parent read end of the child standard output.
+  stdout: Option<File>,
+  /// Parent read end of the child standard error.
+  stderr: Option<File>,
 }
 
-/// Waits for `child` while yielding to the `hio` server task.
-async fn wait_child(child: &mut Child) -> Result<ExitStatus, VerifyError> {
-  for _ in 0..500 {
-    if let Some(status) = child.try_wait().map_err(|err| message(err.to_string()))? {
-      return Ok(status);
-    }
-    sleep(Duration::from_millis(10)).await;
+/// Wraps one parent pipe end reported by `proc_spawn` in an owning file.
+fn pipe_file(fd: RawFd) -> File {
+  // SAFETY: `proc_spawn` returns the sole parent read end of this pipe, so the
+  // file takes ownership of it and closes it exactly once.
+  unsafe { File::from_raw_fd(fd) }
+}
+
+/// Wraps one spawned host client and its captured pipe ends.
+fn capture_proc(spawned: SpawnedProc<RawFd>) -> HostProc {
+  HostProc {
+    pid: spawned.pid,
+    stdout: spawned.stdout.map(pipe_file),
+    stderr: spawned.stderr.map(pipe_file),
   }
-  Err(message("psql did not finish within the probe window"))
+}
+
+/// Spawns the real psql client against the loopback listener.
+fn spawn_psql(port: u16, sql_li: &[&str]) -> Result<HostProc, VerifyError> {
+  let driver = current_driver();
+  let port_text = port.to_string();
+  let mut arg_owned: Vec<String> = [
+    "-X",
+    "-w",
+    "-h",
+    "127.0.0.1",
+    "-p",
+    port_text.as_str(),
+    "-U",
+    "alice",
+    "-d",
+    "acme_db",
+    "-A",
+    "-t",
+    "-v",
+    "ON_ERROR_STOP=1",
+  ]
+  .iter()
+  .map(|arg| String::from(*arg))
+  .collect();
+  for sql in sql_li {
+    arg_owned.push(String::from("-c"));
+    arg_owned.push(String::from(*sql));
+  }
+  let arg_view_li = arg_owned
+    .iter()
+    .map(|arg| Path::new(arg).into())
+    .collect::<Vec<_>>();
+  let env_view_li = [
+    ("PGPASSWORD", PASSWORD),
+    ("PGAPPNAME", "anydb_verify_e2e"),
+    ("PGCONNECT_TIMEOUT", "5"),
+  ]
+  .iter()
+  .map(|(key, value)| (Path::new(key).into(), Path::new(value).into()))
+  .collect::<Vec<_>>();
+  let opt = SpawnOpt::new()
+    .with_arg_li(&arg_view_li)
+    .with_env_li(&env_view_li)
+    .with_stdin(StdioMode::Null)
+    .with_stdout(StdioMode::Pipe)
+    .with_stderr(StdioMode::Pipe);
+  let spawned = driver
+    .proc_spawn(Path::new(PSQL).into(), &opt, &[])
+    .map_err(|err| message(err.to_string()))?;
+  Ok(capture_proc(spawned))
+}
+
+/// Reads one captured pipe to the end on the blocking pool.
+async fn read_pipe(file: Option<File>) -> Result<String, VerifyError> {
+  let Some(mut file) = file else {
+    return Ok(String::new());
+  };
+  spawn_blocking(move || {
+    let mut text = String::new();
+    file.read_to_string(&mut text).map(|_| text)
+  })
+  .await
+  .map_err(|err| message(err.to_string()))?
+  .map_err(|err| message(err.to_string()))
 }
 
 /// Runs one psql command and returns `(exit_ok, stdout, stderr)`.
 ///
-/// Output goes to per-run temp files rather than pipes, so a large result can
-/// never fill a pipe and deadlock the child before it exits. A timed-out child
-/// is killed and reaped before the error is returned.
+/// Both streams are drained on the blocking pool while the loopback server
+/// keeps serving, so a slow client can never stall the worker core. The
+/// ON_ERROR_STOP setting reports every failed statement on stderr, which is
+/// what marks a smoke run as failed.
 async fn run_psql(port: u16, sql_li: &[&str]) -> Result<(bool, String, String), VerifyError> {
-  let stamp = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map(|elapsed| elapsed.as_nanos())
-    .unwrap_or(0);
-  let base = format!("anydb_psql_{}_{stamp}", id());
-  let stdout_path = env::temp_dir().join(format!("{base}.out"));
-  let stderr_path = env::temp_dir().join(format!("{base}.err"));
-  let mut child = spawn_psql(port, sql_li, &stdout_path, &stderr_path)?;
-  let status = match wait_child(&mut child).await {
-    Ok(status) => status,
-    Err(err) => {
-      let _ = child.kill();
-      let _ = child.wait();
-      let _ = fs::remove_file(&stdout_path);
-      let _ = fs::remove_file(&stderr_path);
-      return Err(err);
+  let HostProc {
+    pid,
+    stdout,
+    stderr,
+  } = spawn_psql(port, sql_li)?;
+  let read = join(read_pipe(stdout), read_pipe(stderr));
+  match timeout(HOST_PROC_TIMEOUT, read).await {
+    Ok((stdout, stderr)) => {
+      let stdout = stdout?;
+      let stderr = stderr?;
+      Ok((stderr.is_empty(), stdout, stderr))
     }
-  };
-  let stdout = fs::read_to_string(&stdout_path).map_err(|err| message(err.to_string()))?;
-  let stderr = fs::read_to_string(&stderr_path).map_err(|err| message(err.to_string()))?;
-  let _ = fs::remove_file(&stdout_path);
-  let _ = fs::remove_file(&stderr_path);
-  Ok((status.success(), stdout, stderr))
+    Err(_) => {
+      let _ = current_driver().proc_kill(pid, ProcSignal::Kill);
+      Err(message("psql did not finish within the probe window"))
+    }
+  }
+}
+
+/// Runs `docker ps` through the active `hio` process driver.
+async fn docker_name_li() -> Result<Option<String>, VerifyError> {
+  let driver = current_driver();
+  let arg_owned = ["ps", "--format", "{{.Names}}"];
+  let arg_view_li = arg_owned
+    .iter()
+    .map(|arg| Path::new(arg).into())
+    .collect::<Vec<_>>();
+  let opt = SpawnOpt::new()
+    .with_arg_li(&arg_view_li)
+    .with_stdin(StdioMode::Null)
+    .with_stdout(StdioMode::Pipe)
+    .with_stderr(StdioMode::Pipe);
+  let spawned = driver
+    .proc_spawn(Path::new("docker").into(), &opt, &[])
+    .map_err(|err| message(err.to_string()))?;
+  let HostProc {
+    pid,
+    stdout,
+    stderr,
+  } = capture_proc(spawned);
+  let read = join(read_pipe(stdout), read_pipe(stderr));
+  let (stdout, stderr) = timeout(HOST_PROC_TIMEOUT, read)
+    .await
+    .map_err(|_| message("docker ps did not finish within the probe window"))?;
+  let stdout = stdout?;
+  let stderr = stderr?;
+  let _ = driver.proc_kill(pid, ProcSignal::Kill);
+  // A daemon reachability failure is reported by the CLI on stderr; an empty
+  // error stream means the listing itself succeeded.
+  Ok(stderr.is_empty().then_some(stdout))
 }
 
 /// Describes whether the optional Docker Compose stack is running.
-#[expect(
-  clippy::disallowed_methods,
-  reason = "the environment probe inspects the host Docker daemon"
-)]
 fn probe_docker() -> String {
-  let output = Command::new("docker")
-    .args(["ps", "--format", "{{.Names}}"])
-    .output();
-  let Ok(output) = output else {
+  let Ok(runtime) = Runtime::new() else {
     return String::from(
       "docker_compose: docker CLI unavailable; pgAdmin/Playwright live checks skipped",
     );
   };
-  if !output.status.success() {
+  let Ok(output) = runtime.block_on(docker_name_li()) else {
+    return String::from(
+      "docker_compose: docker CLI unavailable; pgAdmin/Playwright live checks skipped",
+    );
+  };
+  let Some(name_out) = output else {
     return String::from(
       "docker_compose: daemon unavailable; pgAdmin/Playwright live checks skipped",
     );
-  }
-  let name_out = String::from_utf8_lossy(&output.stdout);
+  };
   let mut present = Vec::new();
   for name in COMPOSE_NAME_LI {
     if name_out.lines().any(|line| line.trim() == name) {
@@ -204,7 +273,7 @@ fn daemon_config_is_constructible_for_a_loopback_stack() {
       tls_listen: None,
     }],
     valkey: ValkeyCfg {
-      inline_value_max_bytes: 1_024,
+      inline_value_max_byte: 1_024,
       gc_batch_size: 256,
     },
     plain_listen,

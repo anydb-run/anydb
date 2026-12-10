@@ -27,9 +27,13 @@ pub mod lease;
 pub mod pg;
 pub mod scope;
 pub mod stat;
+#[cfg(any(feature = "pg", feature = "valkey"))]
+pub(crate) mod usage;
 pub use bootstrap::ListenerHandle;
 #[cfg(any(feature = "valkey", feature = "oracle"))]
 pub use generic::tls_acceptor;
+#[cfg(feature = "valkey")]
+pub use generic::valkey_server;
 pub use generic::{ModuleCoreCtx, ModuleListener, RealModuleListener, lease_core_id};
 #[cfg(feature = "oracle")]
 pub use generic::{spawn_placeholder_listener, spawn_placeholder_tls_listener};

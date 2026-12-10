@@ -19,6 +19,8 @@ use anydb_base::KeyspaceId;
 #[cfg(any(feature = "valkey", feature = "oracle"))]
 use anydb_net::TlsAcceptorSlot;
 #[cfg(feature = "valkey")]
+use anydb_usage::{UsageRollup, UsageSender};
+#[cfg(feature = "valkey")]
 use anydb_valkey_server::{ActiveSessionTable, TiKvClient, ValkeyAuth, ValkeyBackend};
 #[cfg(feature = "valkey")]
 use hio::sync::Mutex;
@@ -37,6 +39,12 @@ pub struct ModuleScope {
   /// Cluster connection kept alive while the Valkey runtime is installed.
   #[cfg(feature = "valkey")]
   pub(crate) valkey_plane: RefCell<Option<Rc<CoreClusterRuntime>>>,
+  /// Core-level billing ring every Valkey session of this scope reports to.
+  #[cfg(feature = "valkey")]
+  pub(crate) valkey_usage: RefCell<Option<UsageSender>>,
+  /// Rollup draining the billing ring when this scope owns it.
+  #[cfg(feature = "valkey")]
+  pub(crate) valkey_usage_rollup: RefCell<Option<Rc<RefCell<UsageRollup>>>>,
 }
 
 impl Default for ModuleScope {
@@ -57,7 +65,17 @@ impl ModuleScope {
       valkey_runtime: RefCell::new(None),
       #[cfg(feature = "valkey")]
       valkey_plane: RefCell::new(None),
+      #[cfg(feature = "valkey")]
+      valkey_usage: RefCell::new(None),
+      #[cfg(feature = "valkey")]
+      valkey_usage_rollup: RefCell::new(None),
     }
+  }
+
+  /// Installs the core-level billing ring used by every Valkey session.
+  #[cfg(all(feature = "valkey", feature = "pg"))]
+  pub(crate) fn set_valkey_usage(&self, sender: UsageSender) {
+    *self.valkey_usage.borrow_mut() = Some(sender);
   }
 }
 
@@ -83,4 +101,6 @@ pub(crate) struct ValkeyRuntime {
   pub(crate) active: Rc<ActiveSessionTable>,
   /// Shared store cache used by every listener and the background GC.
   pub(crate) backend: Rc<ValkeyBackend<TiKvClient>>,
+  /// Billing ring every session of this runtime reports to.
+  pub(crate) usage: UsageSender,
 }

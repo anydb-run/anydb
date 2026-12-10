@@ -15,9 +15,11 @@ use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc, time::Duration};
 
 use anydb::CoreClusterRuntime;
 use anydb_base::EngineKind;
+use anydb_kv::KvClient;
 use anydb_net::{CoreServer, CoreStat as ServerStat, NetListener, Shutdown, TlsMode};
+use anydb_usage::UsageSender;
 use anydb_valkey_server::{
-  ActiveSessionTable, ValkeyAuth, ValkeyBackend, ValkeyBootstrapReq, ValkeyServer,
+  ActiveSessionTable, ValkeyAuth, ValkeyAuthPlane, ValkeyBackend, ValkeyBootstrapReq, ValkeyServer,
   ValkeyTenantStore, bootstrap_default_valkey, core_cfg,
 };
 use hio::{Either, net::current_net_core, select, spawn_local, time::sleep};
@@ -31,6 +33,7 @@ use crate::{
     bootstrap::ListenerHandle,
     lease::spawn_lease_renew_task,
     scope::{ModuleScope, ValkeyData, ValkeyRuntime},
+    usage::spawn_usage_rollup_task,
   },
 };
 
@@ -40,6 +43,8 @@ const AUTH_TENANT_CAP: usize = 64;
 const DEFAULT_VK_TENANT: &str = "anydb";
 /// Interval between background Valkey store GC drains.
 const GC_INTERVAL: Duration = Duration::from_secs(1);
+/// Messages one Valkey billing ring holds before a producer drops a slice.
+const VALKEY_USAGE_RING_CAP: usize = 4_096;
 
 /// Resolved control plane, data plane and storage backend of one scope.
 struct ValkeyPlaneSet {
@@ -99,13 +104,28 @@ async fn shared_valkey_runtime(
     plane_set.data.client.clone(),
     plane_set.data.keyspace_id,
     &plane_set.data.prefix,
-    cfg.valkey.inline_value_max_bytes,
+    cfg.valkey.inline_value_max_byte,
   ));
+  // A topology that owns an Infra usage ring installs it on the scope before
+  // the runtime is built; a standalone Valkey topology opens its own ring so
+  // every session still reports a slice instead of dropping it silently.
+  let installed_usage = scope.valkey_usage.borrow().clone();
+  let usage = match installed_usage {
+    Some(sender) => sender,
+    None => {
+      let (sender, receiver) = plane_set.cluster.open_usage_channel(VALKEY_USAGE_RING_CAP);
+      let rollup = spawn_usage_rollup_task(cfg, receiver, stop);
+      *scope.valkey_usage.borrow_mut() = Some(sender.clone());
+      *scope.valkey_usage_rollup.borrow_mut() = Some(rollup);
+      sender
+    }
+  };
   *scope.valkey_plane.borrow_mut() = Some(plane_set.cluster);
   let runtime = ValkeyRuntime {
     auth: Rc::new(auth),
     active: Rc::new(ActiveSessionTable::new()),
     backend,
+    usage,
   };
   spawn_lease_renew_task(Rc::clone(&runtime.auth), "valkey", stop);
   *scope.valkey_runtime.borrow_mut() = Some(runtime.clone());
@@ -214,8 +234,27 @@ fn spawn_store_gc(runtime: &ValkeyRuntime, batch: usize, node_id: u64, stop: &Sh
 
 /// Builds one server sharing the scope-local auth, backend and active-session registry.
 fn build_server(runtime: &ValkeyRuntime, node_id: u64) -> ValkeyServer {
-  ValkeyServer::with_backend(Rc::clone(&runtime.auth), Rc::clone(&runtime.backend))
-    .with_shared_active_table(Rc::clone(&runtime.active))
+  valkey_server(
+    Rc::clone(&runtime.auth),
+    Rc::clone(&runtime.backend),
+    Rc::clone(&runtime.active),
+    runtime.usage.clone(),
+    node_id,
+  )
+}
+
+/// Assembles one Valkey server over explicit planes and binds `usage` to every session.
+#[must_use]
+pub fn valkey_server<B: KvClient + 'static>(
+  auth: Rc<ValkeyAuthPlane<B>>,
+  backend: Rc<ValkeyBackend<B>>,
+  active: Rc<ActiveSessionTable>,
+  usage: UsageSender,
+  node_id: u64,
+) -> ValkeyServer<B> {
+  ValkeyServer::with_backend(auth, backend)
+    .with_shared_active_table(active)
+    .with_usage(usage)
     .with_node_id(node_id)
 }
 
