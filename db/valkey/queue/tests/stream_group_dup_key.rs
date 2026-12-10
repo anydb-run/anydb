@@ -8,7 +8,8 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{
-  AddId, GroupReadId, GroupStart, QueueCfg, StreamId, ValkeyQueue, XAddCfg, XReadGroupCfg,
+  AddId, CONSUMER_INACTIVE_NONE, GroupReadId, GroupStart, QueueCfg, StreamId, ValkeyQueue, XAddCfg,
+  XReadGroupCfg,
 };
 use anydb_valkey_store::ValkeyKeyspace;
 
@@ -137,4 +138,40 @@ fn duplicate_group_read_advances_one_shared_group_row() {
   );
   assert_eq!(block_on(queue.xinfo_groups(b"s")).unwrap()[0].pending, 3);
   assert_eq!(block_on(queue.xpending(b"s", b"g")).unwrap().cnt, 3);
+}
+
+#[test]
+fn duplicate_group_read_refreshes_the_consumer_timestamp() {
+  let queue = setup();
+  add(&queue, 1);
+  block_on(queue.xgroup_create(b"s", b"g", GroupStart::Id(StreamId::ZERO), false, None)).unwrap();
+
+  // The first occurrence reads an empty history and the second delivers the
+  // new entry, so the consumer row reused from the same group version must
+  // record the delivery instead of keeping the never-active sentinel.
+  let out = block_on(queue.xreadgroup(
+    b"g",
+    b"c1",
+    &[b"s".to_vec(), b"s".to_vec()],
+    &[GroupReadId::History(StreamId::ZERO), GroupReadId::New],
+    &XReadGroupCfg::default(),
+  ))
+  .unwrap()
+  .unwrap();
+  assert_eq!(out.len(), 1);
+  assert_eq!(
+    out[0]
+      .entry_li
+      .iter()
+      .map(|entry| entry.id)
+      .collect::<Vec<_>>(),
+    vec![StreamId::new(1, 0)]
+  );
+
+  let consumer_li = block_on(queue.xinfo_consumers(b"s", b"g")).unwrap();
+  assert_eq!(consumer_li.len(), 1);
+  assert_eq!(consumer_li[0].pending, 1);
+  assert_ne!(consumer_li[0].inactive_ms, CONSUMER_INACTIVE_NONE);
+  // The fixed clock reports the delivery at this very instant.
+  assert_eq!(consumer_li[0].inactive_ms, 0);
 }

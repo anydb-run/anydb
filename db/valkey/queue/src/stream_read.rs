@@ -31,6 +31,15 @@ struct GroupConsumer<'a> {
   consumer: &'a [u8],
 }
 
+/// Records one attempted interaction on a consumer row, and one successful
+/// delivery when the read returned entries.
+fn touch_slot(slot: &mut ConsumerSlot, now_ms: u64, delivered: bool) {
+  slot.meta.seen_ms = now_ms;
+  if delivered {
+    slot.meta.active_ms = now_ms;
+  }
+}
+
 /// One key already validated inside a multi-key group read.
 struct GroupReadArg<'a> {
   /// Stream key.
@@ -334,6 +343,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
           .await?
       }
     };
+    // A slot reused from another occurrence of the same group version carries
+    // the timestamps of that earlier read, so they are refreshed here.
+    touch_slot(&mut slot, now, !entry_li.is_empty());
     // `XREADGROUP` always writes the consumer row, so its index version is
     // allocated even when this attempt delivers nothing.
     self.consumer_slot_version(ctx, &mut slot).await?;
@@ -536,10 +548,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       }
       cursor = last;
     }
-    slot.meta.seen_ms = now;
-    if !entry_li.is_empty() {
-      slot.meta.active_ms = now;
-    }
+    touch_slot(&mut slot, now, !entry_li.is_empty());
     self.consumer_store(ctx, group_ref.version, group, consumer, &slot.meta)?;
     if slot.created {
       group_meta.consumer_cnt = group_meta.consumer_cnt.saturating_add(1);
