@@ -38,7 +38,7 @@ use crate::{acl::AclStore, error::Error};
 /// First physical table identifier accepted by the storage layer.
 const FIRST_PHYS_TABLE_ID: i64 = 1024;
 /// First catalog constraint identifier handed out by one listener.
-const FIRST_CONSTRAINT_OID: NonZeroU32 = NonZeroU32::new(1).unwrap();
+const FIRST_CONSTRAINT_OID: NonZeroU32 = NonZeroU32::MIN;
 /// Name of the implicit primary key of a table declared without one.
 pub(crate) const IMPLICIT_PK_NAME: &str = "_rowid";
 
