@@ -52,7 +52,19 @@ fn interval_fraction_cascade_and_division() -> TestResult {
         "true",
       ),
       (
-        "SELECT (interval '1 month' * 0.25 = interval '8 days')::text",
+        "SELECT (interval '1 month' * 0.25 = interval '7 days 12 hours')::text",
+        "true",
+      ),
+      (
+        "SELECT (interval '1 day' * 0.00001 = interval '00:00:00.864')::text",
+        "true",
+      ),
+      (
+        "SELECT (interval '1 day' * 0.000001 = interval '00:00:00.0864')::text",
+        "true",
+      ),
+      (
+        "SELECT (interval '1 day' / 1000000 = interval '00:00:00.0864')::text",
         "true",
       ),
     ] {
@@ -122,15 +134,31 @@ fn date_part_and_extract_follow_the_session_zone() -> TestResult {
       .is_err()
     );
     for (query, want) in [
+      // POSIX `UTC+8` means eight hours west of UTC.
       (
         "SELECT (timestamptz '2024-01-01 00:00:00+00' AT TIME ZONE 'UTC+8' \
-         = timestamp '2024-01-01 08:00:00')::text",
+         = timestamp '2023-12-31 16:00:00')::text",
+        "true",
+      ),
+      // POSIX `GMT-5` means five hours east of UTC.
+      (
+        "SELECT (timestamptz '2024-01-01 00:00:00+00' AT TIME ZONE 'GMT-5' \
+         = timestamp '2024-01-01 05:00:00')::text",
+        "true",
+      ),
+    ] {
+      assert_eq!(first_text(&run!(&mut session, query)?), want, "{query}");
+    }
+    // `SET TIME ZONE` reaches the calendar built-ins and the wire text.
+    run!(&mut session, "SET TIME ZONE 'UTC+8'")?;
+    for (query, want) in [
+      (
+        "SELECT (date_part('hour', timestamptz '2024-01-01 00:30:00+00') = 16)::text",
         "true",
       ),
       (
-        "SELECT (timestamptz '2024-01-01 00:00:00+00' AT TIME ZONE 'GMT-5' \
-         = timestamp '2023-12-31 19:00:00')::text",
-        "true",
+        "SELECT timestamptz '2024-01-01 00:00:00+00'",
+        "2023-12-31 16:00:00-08",
       ),
     ] {
       assert_eq!(first_text(&run!(&mut session, query)?), want, "{query}");
@@ -248,6 +276,15 @@ fn ordered_set_aggregates_honor_direction_and_interval() -> TestResult {
     let query = "SELECT (percentile_cont(0.5) WITHIN GROUP (ORDER BY v) = interval '2 days')::text \
                  FROM piv";
     assert_eq!(first_text(&run!(&mut session, query)?), "true", "{query}");
+    // Interval interpolation keeps microsecond precision.
+    run!(&mut session, "CREATE TABLE piv_us (v interval)")?;
+    run!(
+      &mut session,
+      "INSERT INTO piv_us VALUES (interval '0'), (interval '00:00:00.000004')",
+    )?;
+    let query = "SELECT (percentile_cont(0.25) WITHIN GROUP (ORDER BY v) \
+                 = interval '00:00:00.000001')::text FROM piv_us";
+    assert_eq!(first_text(&run!(&mut session, query)?), "true", "{query}");
     // An out-of-range direct argument fails even with no input rows.
     assert!(
       sql(
@@ -257,6 +294,65 @@ fn ordered_set_aggregates_honor_direction_and_interval() -> TestResult {
       )
       .is_err()
     );
+    // The same check runs when `FILTER` removes every row of an existing group.
+    assert!(
+      sql(
+        session
+          .execute(
+            "SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY x) \
+             FILTER (WHERE false) FROM pc"
+          )
+          .await
+      )
+      .is_err()
+    );
+    let query = "SELECT (percentile_cont(0.5) WITHIN GROUP (ORDER BY x) \
+                 FILTER (WHERE false) IS NULL)::text FROM pc";
+    assert_eq!(first_text(&run!(&mut session, query)?), "true", "{query}");
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn point_scan_and_dml_evaluate_calendar_predicates_in_the_session_zone() -> TestResult {
+  let rt = MockRuntime::new().map_err(|error| error.to_string())?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default())
+      .await
+      .map_err(|error| error.to_string())?;
+    let mut session = instance.session().map_err(|error| error.to_string())?;
+    run!(
+      &mut session,
+      "CREATE TABLE pk_tz (id int4 PRIMARY KEY, ts timestamptz)"
+    )?;
+    run!(
+      &mut session,
+      "INSERT INTO pk_tz VALUES \
+       (1, timestamptz '2023-12-31 16:00:00+00'), \
+       (2, timestamptz '2023-12-31 16:00:00+00')",
+    )?;
+    run!(&mut session, "SET timezone = '+08:00'")?;
+    // `date '2024-01-01'` starts at `2023-12-31 16:00 UTC` in `+08:00`.
+    let point = "SELECT id FROM pk_tz WHERE id = 1 AND ts = date '2024-01-01'::timestamptz";
+    assert_eq!(first_text(&run!(&mut session, point)?), "1", "{point}");
+    let full = "SELECT count(*) FROM pk_tz WHERE ts = date '2024-01-01'::timestamptz";
+    assert_eq!(first_text(&run!(&mut session, full)?), "2", "{full}");
+    // The generic DML path evaluates the same calendar predicate.
+    run!(
+      &mut session,
+      "UPDATE pk_tz SET ts = date '2024-01-02'::timestamptz \
+       WHERE id IN (1, 2) AND ts = date '2024-01-01'::timestamptz",
+    )?;
+    let query = "SELECT count(*) FROM pk_tz WHERE ts = timestamptz '2024-01-01 16:00:00+00'";
+    assert_eq!(first_text(&run!(&mut session, query)?), "2", "{query}");
+    // The single-key fast update coerces its assignment in the session zone.
+    run!(
+      &mut session,
+      "UPDATE pk_tz SET ts = date '2024-01-03'::timestamptz WHERE id = 1",
+    )?;
+    let query = "SELECT (ts = timestamptz '2024-01-02 16:00:00+00')::text FROM pk_tz WHERE id = 1";
+    assert_eq!(first_text(&run!(&mut session, query)?), "true", "{query}");
     Ok::<(), String>(())
   })?;
   Ok(())
@@ -298,6 +394,18 @@ fn lateral_table_functions_are_implicit() -> TestResult {
       ),
       (
         "SELECT count(*) FROM (VALUES (1), (2)) v(x), generate_series(1, v.x) g",
+        "3",
+      ),
+      // A composite join mixes a lateral subquery with a table function; each
+      // branch keeps its own scope level.
+      (
+        "SELECT count(*) FROM (VALUES (1), (2)) v(x), \
+         (LATERAL (SELECT v.x AS y) s CROSS JOIN unnest(ARRAY[v.x]) u)",
+        "2",
+      ),
+      (
+        "SELECT sum(s.y)::text FROM (VALUES (1), (2)) v(x), \
+         (LATERAL (SELECT v.x AS y) s CROSS JOIN unnest(ARRAY[v.x]) u)",
         "3",
       ),
     ] {

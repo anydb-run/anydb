@@ -411,9 +411,9 @@ fn scale_interval(interval: &SqlInterval, factor: f64) -> Result<SqlInterval> {
   let month = month_total.trunc();
   let day_product = f64::from(interval.day) * factor;
   let day_base = day_product.trunc();
-  let month_day = ((month_total - month) * 30.0).round_ties_even();
+  let month_day = scale_tsround((month_total - month) * 30.0);
   let mut sec_total =
-    ((day_product - day_base + month_day - month_day.trunc()) * 86_400.0).round_ties_even();
+    scale_tsround((day_product - day_base + month_day - month_day.trunc()) * 86_400.0);
   let mut day = day_base + month_day.trunc();
   if sec_total.abs() >= 86_400.0 {
     let whole = (sec_total / 86_400.0).trunc();
@@ -426,6 +426,12 @@ fn scale_interval(interval: &SqlInterval, factor: f64) -> Result<SqlInterval> {
     day: fit_i32(day)?,
     micro: fit_i64(micro)?,
   })
+}
+
+/// Rounds to microsecond precision like PostgreSQL `TSROUND`, so a fractional
+/// month or day cascade keeps the clock's six decimal places.
+fn scale_tsround(value: f64) -> f64 {
+  (value * 1_000_000.0).round_ties_even() / 1_000_000.0
 }
 
 /// Truncates a finite float to `i32`, reporting out-of-range instead of

@@ -195,6 +195,7 @@ async fn run_dml_inner(req: DmlRunReq<'_>, cte_state: &CteStateMap) -> PgResult<
   let plan_ref = PlanIr::as_ref(plan);
   let slot = SlotValue {
     param_li: param_li.to_vec(),
+    effect: Some(Rc::clone(&bridge.effect)),
     ..SlotValue::default()
   };
   let (sys_host, _spi_cache) = pinned(|| prepare_exec_host(bridge, &plan_ref)).await?;

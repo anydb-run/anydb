@@ -242,6 +242,7 @@ pub(super) fn make_leaf_fn(
         });
         let eval_slot = SlotValue {
           param_li: param_owned.clone(),
+          effect: Some(Rc::clone(&effect)),
           ..SlotValue::default()
         };
         if !is_partitioned

@@ -408,8 +408,7 @@ pub(super) fn conjuncts_all_covered_by_key(
   for conjunct in collect_conjunct_li(&plan.expr, &pred_ctx.direct_pred_li) {
     if has_or_eq
       && matches!(plan.expr.node(conjunct), Some(ExprNode::Or(..)))
-      && let Some((s, _)) =
-        collect_single_col_or_eq(plan, conjunct, 0, &SlotValue::default(), now_micro)
+      && let Some((s, _)) = collect_single_col_or_eq(plan, conjunct, 0, ctx.slot, now_micro)
       && let Some(cid) = resolve_col_id(s as u32, meta, Some(projection))
       && key_col_li[..covered_len].contains(&cid)
     {

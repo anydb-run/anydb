@@ -95,11 +95,11 @@ use self::{
   ddl::try_exec_ddl,
   dml_host::{CopyInPayload, CopyOutPayload, HnswBuffer, run_dml},
   exec_bridge::{
-    AnalyzeTarget, BridgeCtx, FastFence, PointSelectFastPlan, PointUpdateFastPlan, PortalStream,
-    StreamInit, check_plan_table_priv, execute_analyze, execute_explain,
-    execute_point_select_autocommit, execute_point_select_fast, execute_point_update_fast,
-    execute_query_plan_rc, is_schema_fence_err, prepare_query_stream_rc, pull_portal_fut,
-    store_diag,
+    AnalyzeTarget, AutocommitSelectCtx, BridgeCtx, FastFence, PointSelectFastPlan,
+    PointUpdateFastPlan, PortalStream, StreamInit, check_plan_table_priv, execute_analyze,
+    execute_explain, execute_point_select_autocommit, execute_point_select_fast,
+    execute_point_update_fast, execute_query_plan_rc, is_schema_fence_err, prepare_query_stream_rc,
+    pull_portal_fut, store_diag,
   },
   repl_pub::try_exec_repl_pub_query,
 };

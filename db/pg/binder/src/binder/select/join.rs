@@ -11,25 +11,40 @@ use anydb_plan::{
 use anydb_sql_ir::JoinKind;
 
 use super::{
-  Binder, BoundColumn, FromOut, OnPred, Scope, common_type, from::from_is_lateral, name_text,
+  Binder, BoundColumn, FromOut, OnPred, Scope, common_type,
+  from::{LateralScope, from_is_lateral},
+  name_text,
 };
 
 impl<C: CatalogView> Binder<'_, C> {
-  pub(super) fn bind_join(&mut self, arena: &AstArena<'_>, join: &Join) -> Result<FromOut> {
-    let left = self.bind_from_node(arena, join.left)?;
+  pub(super) fn bind_join(
+    &mut self,
+    arena: &AstArena<'_>,
+    join: &Join,
+    lateral: Option<&LateralScope<'_>>,
+  ) -> Result<FromOut> {
+    let left_ctx = if from_is_lateral(arena, join.left) {
+      lateral
+    } else {
+      None
+    };
+    let left = self.bind_from_node(arena, join.left, left_ctx)?;
     let left_len = u32::try_from(left.col_li.len()).unwrap_or(u32::MAX);
-    let lateral = from_is_lateral(arena, join.right);
-    if lateral {
-      self.push_scope(Scope {
-        col_li: left.col_li.clone(),
-        relation_li: left.relation_li.clone(),
-        query_level: super::from::lateral_scope_level(arena, join.right, self.query_level),
-      });
-    }
-    let right = self.bind_from_node(arena, join.right)?;
-    if lateral {
-      self.pop_scope()?;
-    }
+    // Only the branches that can read the left side get its scope; the level
+    // is chosen per branch by `bind_from_item`.
+    let right_is_lateral = from_is_lateral(arena, join.right);
+    let child;
+    let right_ctx = if right_is_lateral {
+      child = LateralScope {
+        col_li: &left.col_li,
+        relation_li: &left.relation_li,
+        parent: lateral,
+      };
+      Some(&child)
+    } else {
+      None
+    };
+    let right = self.bind_from_node(arena, join.right, right_ctx)?;
     let mut using_name_li: Vec<String> = name_text(arena, join.using_li)
       .into_iter()
       .map(String::from)
@@ -59,7 +74,7 @@ impl<C: CatalogView> Binder<'_, C> {
     let right_lateral = right.lateral;
     let right_outer = right.uses_outer;
     let mut out = self.join_from(arena, left, right, join.kind, on_pred)?;
-    out.lateral = lateral || right_lateral;
+    out.lateral = right_is_lateral || right_lateral;
     out.uses_outer |= right_outer;
     if !using_name_li.is_empty() {
       self.merge_using(&using_name_li, join.kind, left_len, &mut out)?;

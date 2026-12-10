@@ -370,6 +370,18 @@ impl AggState {
     Ok(())
   }
 
+  /// Whether a percentile group holds neither a recorded fraction nor a
+  /// collected value, which happens when `FILTER` removed every input row.
+  pub(crate) fn percentile_sample_absent(&self) -> bool {
+    matches!(
+      self,
+      Self::Percentile {
+        fraction: None,
+        item_li,
+      } if item_li.is_empty()
+    )
+  }
+
   /// Records the direct fraction of an empty ordered-set percentile group.
   ///
   /// The fraction is a group-level constant, so an input with no rows still

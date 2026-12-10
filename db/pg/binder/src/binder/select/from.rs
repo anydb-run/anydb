@@ -39,34 +39,70 @@ impl<C: CatalogView> Binder<'_, C> {
         uses_outer: false,
       });
     };
-    let mut out = self.bind_from_node(arena, first)?;
+    let mut out = self.bind_from_node(arena, first, None)?;
     for &node_id in &slice[1..] {
       let lateral = from_is_lateral(arena, node_id);
-      if lateral {
-        self.push_scope(Scope {
-          col_li: out.col_li.clone(),
-          relation_li: out.relation_li.clone(),
-          query_level: lateral_scope_level(arena, node_id, self.query_level),
-        });
-      }
-      let right = self.bind_from_node(arena, node_id)?;
-      if lateral {
-        self.pop_scope()?;
-      }
+      let scope;
+      let lateral_ctx = if lateral {
+        scope = LateralScope {
+          col_li: &out.col_li,
+          relation_li: &out.relation_li,
+          parent: None,
+        };
+        Some(&scope)
+      } else {
+        None
+      };
+      let right = self.bind_from_node(arena, node_id, lateral_ctx)?;
       out = self.join_from(arena, out, right, JoinKind::Cross, None)?;
     }
     Ok(out)
+  }
+
+  /// Pushes every lateral scope of `lateral` at `level`, returning how many
+  /// scopes were pushed so the caller can pop exactly those.
+  pub(super) fn push_lateral_scopes(
+    &mut self,
+    lateral: Option<&LateralScope<'_>>,
+    level: u32,
+  ) -> usize {
+    let Some(scope) = lateral else {
+      return 0;
+    };
+    let mut chain_li: Vec<&LateralScope<'_>> = Vec::new();
+    let mut cursor = Some(scope);
+    while let Some(item) = cursor {
+      chain_li.push(item);
+      cursor = item.parent;
+    }
+    for item in chain_li.iter().rev() {
+      self.push_scope(Scope {
+        col_li: item.col_li.to_vec(),
+        relation_li: item.relation_li.to_vec(),
+        query_level: level,
+      });
+    }
+    chain_li.len()
+  }
+
+  /// Pops `cnt` lateral scopes pushed by [`Self::push_lateral_scopes`].
+  pub(super) fn pop_lateral_scopes(&mut self, cnt: usize) -> Result<()> {
+    for _ in 0..cnt {
+      self.pop_scope()?;
+    }
+    Ok(())
   }
 
   pub(crate) fn bind_from_node(
     &mut self,
     arena: &AstArena<'_>,
     node_id: NodeId,
+    lateral: Option<&LateralScope<'_>>,
   ) -> Result<FromOut> {
     self.check_stack()?;
     match arena.node(node_id) {
-      Node::From(item) => self.bind_from_item(arena, item),
-      Node::Join(join) => self.bind_join(arena, join),
+      Node::From(item) => self.bind_from_item(arena, item, lateral),
+      Node::Join(join) => self.bind_join(arena, join, lateral),
       _ => Err(Error::Internal("FROM item node expected")),
     }
   }
@@ -75,8 +111,52 @@ impl<C: CatalogView> Binder<'_, C> {
     &mut self,
     arena: &AstArena<'_>,
     item: &FromItem<'_>,
+    lateral: Option<&LateralScope<'_>>,
   ) -> Result<FromOut> {
-    let mut out = match &item.kind {
+    // A subquery nests one query level, while a table function, `VALUES` or
+    // relation stays in the current one. Each branch therefore pushes its own
+    // scope level instead of sharing one level across a composite join.
+    let scope_level = match &item.kind {
+      FromKind::Join(_) | FromKind::Paren(_) => None,
+      FromKind::Subquery(_) => Some(self.query_level),
+      _ => Some(self.query_level.saturating_sub(1)),
+    };
+    let pushed = scope_level.map_or(0, |level| self.push_lateral_scopes(lateral, level));
+    let bound = self.bind_from_kind(arena, item, lateral);
+    self.pop_lateral_scopes(pushed)?;
+    let mut out = bound?;
+    // A single-column table function aliased without a column list names its
+    // output column after the table alias, matching PostgreSQL.
+    let single_col_tf =
+      matches!(item.kind, FromKind::Function(_)) && !item.with_ordinality && out.col_li.len() == 1;
+    self.apply_alias_with(&mut out, item.alias.as_ref(), arena);
+    if single_col_tf
+      && let Some(alias) = item.alias.as_ref()
+      && alias.column_li.is_empty()
+      && let Some(col) = out.col_li.first_mut()
+    {
+      col.name = LocalHipStr::from(alias.name.as_str());
+    }
+    let is_lateral = item.lateral || out.uses_outer;
+    if is_lateral {
+      let depth = 1;
+      out.plan = self.make_node(PlanNode::Lateral {
+        input: out.plan,
+        depth,
+      })?;
+      out.lateral = true;
+    }
+    Ok(out)
+  }
+
+  /// Binds the concrete `FROM` item kind under the scopes pushed for it.
+  fn bind_from_kind(
+    &mut self,
+    arena: &AstArena<'_>,
+    item: &FromItem<'_>,
+    lateral: Option<&LateralScope<'_>>,
+  ) -> Result<FromOut> {
+    Ok(match &item.kind {
       FromKind::Relation(name_li) => self.bind_relation(arena, *name_li)?,
       FromKind::Subquery(stmt_id) => {
         let out = self.bind_query_stmt(arena, *stmt_id)?;
@@ -100,38 +180,16 @@ impl<C: CatalogView> Binder<'_, C> {
         let Node::Join(join) = arena.node(*join_id) else {
           return Err(Error::Internal("join node expected"));
         };
-        self.bind_join(arena, join)?
+        self.bind_join(arena, join, lateral)?
       }
       FromKind::Values(node_id) => self.bind_value_row_from(arena, *node_id)?,
-      FromKind::Paren(inner) => self.bind_from_node(arena, *inner)?,
+      FromKind::Paren(inner) => self.bind_from_node(arena, *inner, lateral)?,
       FromKind::Function(expr) if item.with_ordinality => {
         self.bind_table_func_from(arena, *expr, true)?
       }
       FromKind::Function(expr) => self.bind_table_func_from(arena, *expr, false)?,
       FromKind::RowsFrom(list) => self.bind_rows_from(arena, *list, item.with_ordinality)?,
-    };
-    // A single-column table function aliased without a column list names its
-    // output column after the table alias, matching PostgreSQL.
-    let single_col_tf =
-      matches!(item.kind, FromKind::Function(_)) && !item.with_ordinality && out.col_li.len() == 1;
-    self.apply_alias_with(&mut out, item.alias.as_ref(), arena);
-    if single_col_tf
-      && let Some(alias) = item.alias.as_ref()
-      && alias.column_li.is_empty()
-      && let Some(col) = out.col_li.first_mut()
-    {
-      col.name = LocalHipStr::from(alias.name.as_str());
-    }
-    let lateral = item.lateral || out.uses_outer;
-    if lateral {
-      let depth = 1;
-      out.plan = self.make_node(PlanNode::Lateral {
-        input: out.plan,
-        depth,
-      })?;
-      out.lateral = true;
-    }
-    Ok(out)
+    })
   }
 
   pub(crate) fn bind_relation(
@@ -538,40 +596,16 @@ pub(super) fn table_key_slot(table: &TableSnapshot) -> Option<u32> {
     .and_then(|(index, _)| u32::try_from(index).ok())
 }
 
-/// Query level recorded for the outer scope of one lateral FROM item.
+/// Left-hand columns visible to a lateral `FROM` subtree.
 ///
-/// A subquery enters a new query level while binding, so its enclosing scope
-/// already sits one level below. A table function stays in the same level, so
-/// its left-hand columns must be pushed one level down to become outer refs.
-pub(super) fn lateral_scope_level(arena: &AstArena<'_>, node_id: NodeId, level: u32) -> u32 {
-  if lateral_is_function(arena, node_id) {
-    level.saturating_sub(1)
-  } else {
-    level
-  }
-}
-
-/// Whether the top-level relational shape of a `FROM` item is a table function.
-///
-/// Parentheses and joins keep the same query level, so a function nested in
-/// either still needs the left-hand scope pushed one level down.
-fn lateral_is_function(arena: &AstArena<'_>, node_id: NodeId) -> bool {
-  match arena.node(node_id) {
-    Node::From(item) => match &item.kind {
-      FromKind::Function(_) | FromKind::RowsFrom(_) => true,
-      FromKind::Paren(inner) => lateral_is_function(arena, *inner),
-      FromKind::Join(join_id) => matches!(
-        arena.node(*join_id),
-        Node::Join(join)
-          if lateral_is_function(arena, join.left) || lateral_is_function(arena, join.right)
-      ),
-      _ => false,
-    },
-    Node::Join(join) => {
-      lateral_is_function(arena, join.left) || lateral_is_function(arena, join.right)
-    }
-    _ => false,
-  }
+/// The chain links every enclosing lateral source, so the branch that actually
+/// reads them can push each scope at its own query level. One shared level
+/// would be wrong as soon as a composite join mixes a subquery branch with a
+/// table-function branch.
+pub(crate) struct LateralScope<'a> {
+  pub(super) col_li: &'a [BoundColumn],
+  pub(super) relation_li: &'a [RelationBinding],
+  pub(super) parent: Option<&'a Self>,
 }
 
 pub(super) fn from_is_lateral(arena: &AstArena<'_>, node_id: NodeId) -> bool {
@@ -584,8 +618,10 @@ pub(super) fn from_is_lateral(arena: &AstArena<'_>, node_id: NodeId) -> bool {
         if item.lateral || matches!(item.kind, FromKind::Function(_) | FromKind::RowsFrom(_)) {
           return true;
         }
-        if let FromKind::Paren(inner) = &item.kind {
-          pending_li.push(*inner);
+        match &item.kind {
+          FromKind::Paren(inner) => pending_li.push(*inner),
+          FromKind::Join(join_id) => pending_li.push(*join_id),
+          _ => {}
         }
       }
       Node::Join(join) => {

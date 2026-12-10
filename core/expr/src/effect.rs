@@ -28,8 +28,9 @@ pub struct EvalEffect {
 impl EvalEffect {
   /// Parses and stores the session `timezone` value.
   ///
-  /// Both IANA names and numeric offsets are accepted; an unknown spelling
-  /// falls back to UTC so a stale setting never fails a valid statement.
+  /// IANA names, ISO numeric offsets and POSIX spellings such as `UTC+8` are
+  /// accepted; an unknown spelling falls back to UTC so a stale setting never
+  /// fails a valid statement.
   pub fn set_time_zone_name(&mut self, name: &str) {
     self.time_zone = Some(parse_time_zone(name));
   }
@@ -57,6 +58,10 @@ fn parse_time_zone(raw: &str) -> TimeZone {
     return zone;
   }
   if let Some(zone) = parse_fixed_offset(raw) {
+    return zone;
+  }
+  // `UTC+8` and `GMT-5` are POSIX zones, whose offset sign is inverted.
+  if let Ok(zone) = TimeZone::posix(raw) {
     return zone;
   }
   TimeZone::UTC

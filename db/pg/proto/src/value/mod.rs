@@ -252,6 +252,10 @@ impl TimeZoneSpec {
     if let Some(zone) = parse_fixed_offset(raw) {
       return Self(zone);
     }
+    // `UTC+8` and `GMT-5` are POSIX zones, whose offset sign is inverted.
+    if let Ok(zone) = TimeZone::posix(raw) {
+      return Self(zone);
+    }
     Self(TimeZone::UTC)
   }
 
@@ -263,12 +267,13 @@ impl TimeZoneSpec {
   }
 }
 
-/// Strict numeric UTC offset parser, shared in shape with the expression
-/// crate: `[+-]H`, `[+-]HH`, `[+-]HHMM`, `[+-]H:MM[:SS]`, plus the `UTC+8` and
-/// `GMT-5` POSIX spellings. Minute and second segments must be two unsigned
-/// digits, so `+08:-30` and a fourth `:` segment are rejected.
+/// Strict ISO numeric UTC offset parser, shared in shape with the expression
+/// crate: `[+-]H`, `[+-]HH`, `[+-]HHMM`, `[+-]H:MM[:SS]`. Minute and second
+/// segments must be two unsigned digits, so `+08:-30` and a fourth `:` segment
+/// are rejected. The `UTC+8`/`GMT-5` spellings are POSIX zones with the
+/// opposite sign convention and are handled by [`TimeZone::posix`] instead.
 fn parse_fixed_offset(raw: &str) -> Option<TimeZone> {
-  let raw = strip_posix_prefix(raw);
+  let raw = raw.trim();
   let (sign, rest) = if let Some(rest) = raw.strip_prefix('+') {
     (1_i32, rest)
   } else {
@@ -301,22 +306,6 @@ fn parse_fixed_offset(raw: &str) -> Option<TimeZone> {
   }
   let total = sign * (hour * 3_600 + minute * 60 + sec);
   Offset::from_seconds(total).ok().map(TimeZone::fixed)
-}
-
-/// Strips a leading `UTC`/`GMT` marker when a numeric offset follows it.
-fn strip_posix_prefix(raw: &str) -> &str {
-  let raw = raw.trim();
-  for prefix in ["UTC", "GMT"] {
-    if let Some(head) = raw.get(..prefix.len())
-      && head.eq_ignore_ascii_case(prefix)
-    {
-      let rest = &raw[prefix.len()..];
-      if rest.starts_with(['+', '-']) {
-        return rest;
-      }
-    }
-  }
-  raw
 }
 
 /// Parses one or two unsigned hour digits.
