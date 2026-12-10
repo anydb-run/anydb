@@ -1,37 +1,34 @@
 //! Registry of `FT.*` indexes and their stateless command entry points.
 //!
-//! Every method opens its own `TiKvTxn`, reads the persisted schema and acts on
-//! the shared posting, graph and document rows. No index definition, posting
-//! list or vector is cached between calls, so instance A and instance B observe
-//! each other through TiKV alone.
+//! Every command opens its own `TiKvTxn`, reads the persisted schema and acts
+//! on the shared posting, graph and document rows, so instance A and instance B
+//! observe each other through TiKV alone. Only the write hooks keep a
+//! generation-fenced list of index definitions; the fencing row lives in TiKV
+//! and every definition transaction bumps it.
 
 use core::str;
-use std::{
-  collections::{BTreeMap, BTreeSet},
-  mem::take,
-};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget, tso_physical_ms};
 use anydb_kv::{KvClient, TiKvTxn, TxnCfg};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_valkey_store::ValkeyKeyspace;
+use anydb_valkey_store::{GcTask, ValkeyKeyspace};
 
 use crate::{
   aggregate::{AggPipeline, AggregateReply, aggregate},
-  cmd::{alias_pair, cursor_arg, explain_expr, parse_cursor, record_name},
-  codec::{Reader, put_str},
-  cursor::{CURSOR_SEARCH, decode_agg, decode_search, split_agg, split_search},
-  document::{Document, FieldValue},
+  cmd::{alias_pair, explain_expr, record_name},
+  codec::{Reader, put_str, read_str},
+  document::Document,
   error::{Error, Result},
   index::SearchIndex,
-  jsondoc::{json_doc_from_raw, json_document},
   key::{RowScope, ValkeySearchKey},
-  option::{Limit, SearchOption},
+  option::SearchOption,
   param::ParamBag,
   query::ParsedQuery,
   record::IndexRecord,
-  scan::{delete_prefix, scan_prefix},
-  schema::{FieldKind, IndexSchema, OnKind},
+  scan::scan_prefix,
+  schema::{FieldKind, IndexSchema},
+  schema_gen,
   search::{SearchReply, search, validate_expr},
 };
 
@@ -55,11 +52,21 @@ pub enum CursorReply {
   Aggregate(AggregateReply),
 }
 
+/// Cached index list of one `schema_gen` generation.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexCache {
+  /// Generation observed when the list was built.
+  pub generation: u64,
+  /// Registered indexes of this database.
+  pub index_li: Rc<Vec<SearchIndex>>,
+}
+
 /// Owner of every `FT.*` index bound to one Valkey keyspace.
 pub struct SearchEngine<B: KvClient + Clone + 'static> {
-  backend: B,
+  pub(crate) backend: B,
   keyspace: ValkeyKeyspace,
   scope: RowScope,
+  cache: RefCell<Option<IndexCache>>,
 }
 
 impl<B: KvClient + Clone + 'static> SearchEngine<B> {
@@ -82,6 +89,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       backend,
       keyspace,
       scope: RowScope::new(tenant_id, db_id, version),
+      cache: RefCell::new(None),
     }
   }
 
@@ -118,7 +126,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     Ok(out)
   }
 
-  /// Registers one schema.
+  /// Registers one schema under a fresh index id and container version.
   pub async fn create_index(&self, schema: IndexSchema) -> Result<()> {
     let mut txn = self.begin().await?;
     if txn
@@ -136,12 +144,18 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       return Err(Error::IndexExists(schema.name.clone()));
     }
     let index_id = self.backend.tso().await?;
-    let record = IndexRecord { index_id, schema };
+    let index_version = self.backend.tso().await?;
+    let record = IndexRecord {
+      index_id,
+      index_version,
+      schema,
+    };
     txn.put_with_assertion(
       &self.key().record_key(&record.schema.name),
       &record.encode(),
       Some(Assertion::NotExist),
     )?;
+    schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
     txn.commit().await?;
     Ok(())
   }
@@ -152,16 +166,24 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     self.create_index(schema).await
   }
 
-  /// Removes one index and, with `delete_document`, every row it owns.
+  /// Removes one index and enqueues its whole version interval for O(1) GC.
   pub async fn drop_index(&self, name: &str, _delete_document: bool) -> Result<()> {
     let mut txn = self.begin().await?;
     let index = self.load_in_txn(&mut txn, name).await?;
     let real_name = index.schema().name.clone();
-    // Search rows are owned by the index; the caller's Hash or JSON document
-    // rows live in another subsystem and are never touched here.
-    self.drop_data(&mut txn, &index).await?;
+    let version = index.index_version();
+    // Foreground cleanup is constant: the record, its aliases, the generation
+    // and one GC task. Every data row is reclaimed by a range destroy later.
     txn.delete(&self.key().record_key(&real_name))?;
     self.drop_alias_li(&mut txn, &real_name).await?;
+    schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
+    let task = GcTask::new(
+      self.scope.tenant_id,
+      self.scope.db_id,
+      version,
+      tso_physical_ms(txn.start_ts()),
+    );
+    txn.put(&task.key(), &task.encode())?;
     txn.commit().await?;
     Ok(())
   }
@@ -232,40 +254,6 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     .await
   }
 
-  /// `FT.SEARCH` option-tail parser with cursor support.
-  pub async fn ft_search(
-    &self,
-    name: &str,
-    raw: &str,
-    opt_arg_li: &[&str],
-    param_bag: &ParamBag,
-  ) -> Result<SearchReply> {
-    let mut opt = SearchOption::parse(opt_arg_li)?;
-    if !opt.with_cursor {
-      return self.search(name, raw, &opt, param_bag).await;
-    }
-    let count = opt.cursor_count;
-    opt.limit = Limit {
-      offset: 0,
-      num: usize::MAX,
-    };
-    let mut txn = self.begin().await?;
-    let index = self.load_in_txn(&mut txn, name).await?;
-    let mut reply = search(
-      &index,
-      &mut txn,
-      raw,
-      &opt,
-      param_bag,
-      TimeoutBudget::empty(),
-    )
-    .await?;
-    let (page, remainder) = split_search(take(&mut reply.hit_li), count);
-    reply.hit_li = page;
-    reply.cursor = self.store_cursor(&index, remainder).await?;
-    Ok(reply)
-  }
-
   /// Executes one parsed aggregate pipeline.
   pub async fn aggregate(
     &self,
@@ -276,73 +264,6 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     let mut txn = self.begin().await?;
     let index = self.load_in_txn(&mut txn, name).await?;
     aggregate(&index, &mut txn, raw, pipeline, TimeoutBudget::empty()).await
-  }
-
-  /// `FT.AGGREGATE` pipeline-tail parser with cursor support.
-  pub async fn ft_aggregate(
-    &self,
-    name: &str,
-    raw: &str,
-    arg_li: &[&str],
-  ) -> Result<AggregateReply> {
-    let pipeline = AggPipeline::parse(arg_li)?;
-    let mut txn = self.begin().await?;
-    let index = self.load_in_txn(&mut txn, name).await?;
-    let mut reply = aggregate(&index, &mut txn, raw, &pipeline, TimeoutBudget::empty()).await?;
-    if pipeline.with_cursor {
-      let (page, remainder) = split_agg(take(&mut reply.row_li), pipeline.cursor_count);
-      reply.row_li = page;
-      reply.cursor = self.store_cursor(&index, remainder).await?;
-    }
-    Ok(reply)
-  }
-
-  /// `FT.CURSOR READ`.
-  pub async fn ft_cursor_read(
-    &self,
-    name: &str,
-    cursor_id: u64,
-    count: usize,
-  ) -> Result<CursorReply> {
-    let mut txn = self.begin().await?;
-    let index = self.load_in_txn(&mut txn, name).await?;
-    let key = self.key().cursor_key(index.index_id(), cursor_id);
-    let raw = txn
-      .get(&key)
-      .await?
-      .ok_or_else(|| Error::CursorMissing(Box::from(cursor_id.to_string())))?;
-    let count = count.max(1);
-    if raw.first() == Some(&CURSOR_SEARCH) {
-      let (page, remainder) = split_search(decode_search(&raw)?, count);
-      let has_more = remainder.is_some();
-      self.rewrite_cursor(&mut txn, &key, remainder).await?;
-      txn.commit().await?;
-      Ok(CursorReply::Search(SearchReply {
-        total: page.len(),
-        hit_li: page,
-        cursor: has_more.then_some(cursor_id),
-      }))
-    } else {
-      let (page, remainder) = split_agg(decode_agg(&raw)?, count);
-      let has_more = remainder.is_some();
-      self.rewrite_cursor(&mut txn, &key, remainder).await?;
-      txn.commit().await?;
-      Ok(CursorReply::Aggregate(AggregateReply {
-        row_li: page,
-        cursor: has_more.then_some(cursor_id),
-      }))
-    }
-  }
-
-  /// `FT.CURSOR DEL`.
-  pub async fn ft_cursor_del(&self, name: &str, cursor_id: u64) -> Result<bool> {
-    let mut txn = self.begin().await?;
-    let index = self.load_in_txn(&mut txn, name).await?;
-    let key = self.key().cursor_key(index.index_id(), cursor_id);
-    let existed = txn.get(&key).await?.is_some();
-    txn.delete(&key)?;
-    txn.commit().await?;
-    Ok(existed)
   }
 
   /// `FT.TAGVALS`.
@@ -356,7 +277,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
         expected: "TAG",
       });
     }
-    let base = self.key().tag_prefix(index.index_id(), field_id);
+    let base = index.key().tag_prefix(index.index_id(), field_id);
     let tag_start = base.len() + 4;
     let pair_li = scan_prefix(&mut txn, &base).await?;
     let mut seen = BTreeSet::new();
@@ -408,6 +329,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       &self.key().record_key(&record.schema.name),
       &record.encode(),
     )?;
+    schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
     txn.commit().await?;
     Ok(())
   }
@@ -430,6 +352,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       return Err(Error::IndexMissing(Box::from(alias)));
     }
     txn.delete(&key)?;
+    schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
     txn.commit().await?;
     Ok(())
   }
@@ -454,76 +377,6 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     }
   }
 
-  /// `FT.CURSOR READ index cursor [COUNT n]` argument parser.
-  pub async fn ft_cursor_read_arg(&self, arg_li: &[&str]) -> Result<CursorReply> {
-    let (name, cursor_id, count) = cursor_arg(arg_li)?;
-    self.ft_cursor_read(name, cursor_id, count).await
-  }
-
-  /// `FT.CURSOR DEL index cursor` argument parser.
-  pub async fn ft_cursor_del_arg(&self, arg_li: &[&str]) -> Result<bool> {
-    match arg_li {
-      [name, cursor] => self.ft_cursor_del(name, parse_cursor(cursor)?).await,
-      _ => Err(Error::InvalidArg(Box::from("FT.CURSOR DEL index cursor"))),
-    }
-  }
-
-  /// Transactional hash-write hook.
-  ///
-  /// The caller owns the commit. After committing, call [`Self::flush_index`]
-  /// so any pending HNSW merge becomes visible to KNN search.
-  pub async fn on_hash_write(
-    &self,
-    txn: &mut TiKvTxn<B>,
-    key: &[u8],
-    field_map: &BTreeMap<Box<str>, FieldValue>,
-  ) -> Result<()> {
-    for index in self.index_li(txn).await? {
-      if index.on() != OnKind::Hash || !index.schema().matches_prefix(key) {
-        continue;
-      }
-      let doc_id = index.resolve_doc_id(txn, key).await?;
-      let doc = Document {
-        doc_id,
-        key: Box::from(key),
-        field_map: field_map.clone(),
-      };
-      index
-        .add_document(txn, &doc, TimeoutBudget::empty())
-        .await?;
-    }
-    Ok(())
-  }
-
-  /// Transactional JSON-write hook.
-  ///
-  /// The caller owns the commit and then calls [`Self::flush_index`] exactly
-  /// as for [`Self::on_hash_write`].
-  pub async fn on_json_write(&self, txn: &mut TiKvTxn<B>, key: &[u8], raw: &[u8]) -> Result<()> {
-    let doc = json_doc_from_raw(raw)?;
-    for index in self.index_li(txn).await? {
-      if index.on() != OnKind::Json || !index.schema().matches_prefix(key) {
-        continue;
-      }
-      let doc_id = index.resolve_doc_id(txn, key).await?;
-      let document = json_document(&index, key, doc_id, doc.as_ref())?;
-      index
-        .add_document(txn, &document, TimeoutBudget::empty())
-        .await?;
-    }
-    Ok(())
-  }
-
-  /// Transactional key-delete hook.
-  pub async fn on_key_delete(&self, txn: &mut TiKvTxn<B>, key: &[u8]) -> Result<()> {
-    for index in self.index_li(txn).await? {
-      if index.schema().matches_prefix(key) {
-        index.remove_key(txn, key, TimeoutBudget::empty()).await?;
-      }
-    }
-    Ok(())
-  }
-
   /// Flushes pending HNSW merges of one index.
   pub async fn flush_index(&self, index: &SearchIndex) -> Result<()> {
     for (field_id, spec) in index.schema().field_li.iter().enumerate() {
@@ -538,7 +391,8 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     Ok(())
   }
 
-  async fn begin(&self) -> Result<TiKvTxn<B>> {
+  /// Opens one optimistic transaction.
+  pub(crate) async fn begin(&self) -> Result<TiKvTxn<B>> {
     Ok(
       TiKvTxn::begin(
         self.backend.clone(),
@@ -549,7 +403,8 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     )
   }
 
-  async fn load_in_txn(&self, txn: &mut TiKvTxn<B>, name: &str) -> Result<SearchIndex> {
+  /// Loads one index through its alias chain.
+  pub(crate) async fn load_in_txn(&self, txn: &mut TiKvTxn<B>, name: &str) -> Result<SearchIndex> {
     let real_name = self.resolve_alias(txn, name).await?;
     let raw = txn
       .get(&self.key().record_key(&real_name))
@@ -559,15 +414,31 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     Ok(SearchIndex::new(record, self.key(), self.scope.tenant_id))
   }
 
-  async fn resolve_alias(&self, txn: &mut TiKvTxn<B>, name: &str) -> Result<Box<str>> {
-    let Some(raw) = txn.get(&self.key().alias_key(name)).await? else {
-      return Ok(Box::from(name));
-    };
-    let mut reader = Reader::new(&raw);
-    reader.str()
+  /// Returns the cached index list of `generation`, if it is current.
+  pub(crate) fn cached_index_li(&self, generation: u64) -> Option<Rc<Vec<SearchIndex>>> {
+    self
+      .cache
+      .borrow()
+      .as_ref()
+      .filter(|cache| cache.generation == generation)
+      .map(|cache| Rc::clone(&cache.index_li))
   }
 
-  async fn index_li(&self, txn: &mut TiKvTxn<B>) -> Result<Vec<SearchIndex>> {
+  /// Replaces the cached index list.
+  pub(crate) fn cache_index_li(&self, generation: u64, index_li: Rc<Vec<SearchIndex>>) {
+    *self.cache.borrow_mut() = Some(IndexCache {
+      generation,
+      index_li,
+    });
+  }
+
+  /// Drops the cached index list.
+  pub(crate) fn clear_index_cache(&self) {
+    *self.cache.borrow_mut() = None;
+  }
+
+  /// Scans every registered index of this database.
+  pub(crate) async fn scan_index_li(&self, txn: &mut TiKvTxn<B>) -> Result<Vec<SearchIndex>> {
     let prefix = self.key().record_prefix();
     let pair_li = scan_prefix(txn, &prefix).await?;
     let mut out = Vec::with_capacity(pair_li.len());
@@ -579,6 +450,14 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       ));
     }
     Ok(out)
+  }
+
+  async fn resolve_alias(&self, txn: &mut TiKvTxn<B>, name: &str) -> Result<Box<str>> {
+    let Some(raw) = txn.get(&self.key().alias_key(name)).await? else {
+      return Ok(Box::from(name));
+    };
+    let mut reader = Reader::new(&raw);
+    read_str(&mut reader)
   }
 
   async fn alias_write(&self, alias: &str, target: &str, update: bool) -> Result<()> {
@@ -606,6 +485,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     let mut raw = Vec::new();
     put_str(&mut raw, &real_target);
     txn.put(&alias_key, &raw)?;
+    schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
     txn.commit().await?;
     Ok(())
   }
@@ -614,72 +494,9 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     let prefix = self.key().alias_prefix();
     for (key, raw) in scan_prefix(txn, &prefix).await? {
       let mut reader = Reader::new(&raw);
-      if reader.str().is_ok_and(|target| target.as_ref() == name) {
+      if read_str(&mut reader).is_ok_and(|target| target.as_ref() == name) {
         txn.delete(&key)?;
       }
-    }
-    Ok(())
-  }
-
-  async fn drop_data(&self, txn: &mut TiKvTxn<B>, index: &SearchIndex) -> Result<()> {
-    let index_id = index.index_id();
-    let mut prefix_li = vec![
-      self.key().doc_prefix(index_id),
-      self.key().by_key_prefix(index_id),
-      self.key().by_id_prefix(index_id),
-      self.key().cursor_prefix(index_id),
-    ];
-    for (field_id, spec) in index.schema().field_li.iter().enumerate() {
-      let field_id =
-        u32::try_from(field_id).map_err(|_| Error::Schema(Box::from("field id overflow")))?;
-      match spec.kind {
-        FieldKind::Numeric => {
-          prefix_li.push(self.key().numeric_prefix(index_id, field_id));
-        }
-        FieldKind::Tag { .. } => {
-          prefix_li.push(self.key().tag_prefix(index_id, field_id));
-        }
-        FieldKind::Text { .. } => {
-          if !spec.no_index {
-            let (gin, _) = index.gin(field_id, spec)?;
-            prefix_li.push(gin.key().prefix().to_vec());
-          }
-        }
-        FieldKind::Vector { .. } => {
-          prefix_li.push(index.field_cfg(field_id, spec).kv_hnsw().base_prefix()?);
-        }
-      }
-    }
-    for prefix in prefix_li {
-      delete_prefix(txn, &prefix).await?;
-    }
-    txn.delete(&self.key().stat_key(index_id))?;
-    for (field_id, _) in index.schema().text_field_li() {
-      txn.delete(&self.key().field_stat_key(index_id, field_id))?;
-    }
-    Ok(())
-  }
-
-  async fn store_cursor(&self, index: &SearchIndex, raw: Option<Vec<u8>>) -> Result<Option<u64>> {
-    let Some(raw) = raw else {
-      return Ok(None);
-    };
-    let cursor_id = self.backend.tso().await?;
-    let mut txn = self.begin().await?;
-    txn.put(&self.key().cursor_key(index.index_id(), cursor_id), &raw)?;
-    txn.commit().await?;
-    Ok(Some(cursor_id))
-  }
-
-  async fn rewrite_cursor(
-    &self,
-    txn: &mut TiKvTxn<B>,
-    key: &[u8],
-    remainder: Option<Vec<u8>>,
-  ) -> Result<()> {
-    match remainder {
-      Some(raw) => txn.put(key, &raw)?,
-      None => txn.delete(key)?,
     }
     Ok(())
   }

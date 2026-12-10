@@ -1,18 +1,20 @@
 mod common;
 
-use anydb_base::{DatabaseId, IndexId, KeyspaceId, TenantId};
-use anydb_fts::{GinKeySpace, ShardedGin};
+use anydb_base::{DatabaseId, KeyspaceId, TenantId};
 use anydb_fts_core::TsConfig;
 use anydb_valkey_search::{RowScope, SearchCfg, ValkeySearchKey, document_vector, parse_query};
-use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key};
+use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key, version_start};
 
 fn cfg() -> SearchCfg {
-  SearchCfg {
-    phys_table_id: 2048,
-    index_id: IndexId::new(7),
-    scope_id: None,
-    tokenizer: TsConfig::Simple,
-  }
+  SearchCfg::new().with_tokenizer(TsConfig::Simple)
+}
+
+fn key() -> ValkeySearchKey {
+  let keyspace = ValkeyKeyspace::new(KeyspaceId::new(3).unwrap(), "valkey");
+  ValkeySearchKey::new(
+    keyspace,
+    RowScope::new(TenantId::new(1), DatabaseId::new(2), 5),
+  )
 }
 
 #[test]
@@ -30,27 +32,26 @@ fn parses_search_queries() {
 }
 
 #[test]
-fn projects_gin_configuration() {
-  let gin = cfg().gin_config();
-  assert_eq!(gin.phys_table_id, 2048);
-  assert_eq!(gin.index_id, IndexId::new(7));
-  assert_eq!(gin.tokenizer, TsConfig::Simple);
-  let operator = ShardedGin::new(gin).unwrap();
-  assert!(!operator.key().prefix().is_empty());
+fn builds_the_gin_operator_under_its_logical_prefix() {
+  let key = key();
+  let prefix = key.text_prefix(3);
+  assert!(prefix.starts_with(&key.version_prefix()));
+  let gin = cfg().gin(prefix.clone()).unwrap();
+  assert_eq!(gin.key().prefix(), prefix.as_slice());
 }
 
 #[test]
 fn document_key_uses_versioned_sub_key_layout() {
-  let keyspace = ValkeyKeyspace::new(KeyspaceId::new(3).unwrap(), "valkey");
-  let key = ValkeySearchKey::new(
-    keyspace.clone(),
-    RowScope::new(TenantId::new(1), DatabaseId::new(2), 5),
-  );
+  let key = key();
   let doc_key = key.doc_key(9, 17);
   let versioned = sub_key(TenantId::new(1), DatabaseId::new(2), 5, SubTag::Index, &[]);
   assert!(doc_key.starts_with(&versioned));
   assert!(key.record_key("idx").starts_with(&key.record_prefix()));
-  assert_eq!(key.pack(&doc_key), keyspace.pack(&doc_key));
-  let space = GinKeySpace::new(cfg().gin_config()).unwrap();
-  assert!(!space.prefix().is_empty());
+  assert_eq!(key.pack(&doc_key), key.keyspace().pack(&doc_key));
+
+  // An index-owned layout moves every data row to its own container version.
+  let index_key = key.with_version(77);
+  let data_key = index_key.doc_key(9, 17);
+  assert!(data_key.starts_with(&version_start(TenantId::new(1), DatabaseId::new(2), 77)));
+  assert!(!data_key.starts_with(&versioned));
 }

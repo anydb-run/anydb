@@ -11,7 +11,7 @@
 mod cancel;
 mod db_session;
 
-use core::{mem::take, slice::from_ref};
+use core::{future::Future, slice::from_ref};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
@@ -37,6 +37,7 @@ use anydb_runtime::{
 };
 use anydb_sysview::{ActivityMeta, BackendSignal, BackendSignalKind, ReplicationMeta};
 pub use cancel::EmbedCancelListener;
+pub(crate) use cancel::SessionCancel;
 pub use db_session::{IdleDbAction, IdleDbHookFn, PeerDbHookFn, PeerDbReplyRx};
 use hio_sync::AbortSource;
 
@@ -725,7 +726,7 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedClusterHook<B, S> {
 
 impl<B: KvClient, S: CdcFeedSpi> ClusterHookSpi for EmbedClusterHook<B, S> {
   type Notify = EmbedNotifyListener<B, S>;
-  type Cancel = EmbedCancelListener<B>;
+  type Cancel = EmbedCancelListener<B, S>;
 
   fn notify_listener(&mut self) -> Option<Self::Notify> {
     if !self.notify {
@@ -738,55 +739,19 @@ impl<B: KvClient, S: CdcFeedSpi> ClusterHookSpi for EmbedClusterHook<B, S> {
   }
 
   fn cancel_listener(&mut self) -> Option<Self::Cancel> {
-    let listener = EmbedCancelListener::new(Rc::clone(&self.engine));
+    let listener = EmbedCancelListener::with_cdc_factory(Rc::clone(&self.engine), self.cdc_factory);
     Some(match self.cancel_core {
       Some(core) => listener.with_core(core),
       None => listener,
     })
   }
-}
 
-/// Keeps one session's cancel source alive while the backend is registered.
-pub(crate) struct SessionCancel {
-  source: Rc<AbortSource>,
-}
-
-impl SessionCancel {
-  /// Builds and registers one cancel source.
-  pub(crate) fn register<B: KvClient>(
-    engine: &EngineCtx<B>,
+  fn forward_cancel(
+    &self,
+    target_node_id: u32,
     pid: u32,
-    activity: SessionActivity,
-  ) -> Self {
-    let source = Rc::new(AbortSource::new());
-    engine.register_session(pid, activity, Rc::clone(&source));
-    Self { source }
-  }
-
-  /// Consumes one cancel signal and installs a fresh source for later requests.
-  pub(crate) fn take_cancelled<B: KvClient>(&mut self, engine: &EngineCtx<B>, pid: u32) -> bool {
-    if !self.source.is_aborted() {
-      return false;
-    }
-    let activity = engine.activity_map.borrow().get(&pid).cloned();
-    if let Some(activity) = activity {
-      *self = Self::register(engine, pid, activity);
-    }
-    true
-  }
-
-  /// Moves the registration from `old_pid` to `new_pid`.
-  pub(crate) fn rebind<B: KvClient>(
-    &mut self,
-    engine: &EngineCtx<B>,
-    old_pid: u32,
-    new_pid: u32,
-    activity: SessionActivity,
-  ) {
-    if old_pid == new_pid {
-      return;
-    }
-    engine.unregister_session(old_pid);
-    *self = Self::register(engine, new_pid, activity);
+    secret: &[u8],
+  ) -> impl Future<Output = ServerResult<()>> {
+    EmbedClusterHook::forward_cancel(self, target_node_id, pid, secret)
   }
 }

@@ -7,14 +7,14 @@
 
 use core::future::Future;
 
-use anydb_base::{IndexId, ScopeId, TimeoutBudget, strinc};
+use anydb_base::{TimeoutBudget, strinc};
 use anydb_fts::DocSet;
 use anydb_fts_core::{TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsvector};
+use anydb_index::VECTOR_TAG;
 use anydb_kv::{KvClient, TiKvTxn};
 use anydb_valkey_store::zset_sortable_encode;
 
 use crate::{
-  cfg::{HNSW_TABLE_ID, SearchCfg},
   codec::norm_float,
   error::{Error, Result},
   index::{SearchIndex, normalize_tag},
@@ -218,7 +218,7 @@ impl QueryCtx<'_> {
             if is_empty_query(&query) {
               continue;
             }
-            let (gin, _) = index.gin(field_id, spec)?;
+            let gin = index.gin(field_id, spec)?;
             let mut store = TxnGinStore::new(&mut *txn);
             let doc_id_li = gin.search(&mut store, &query, budget).await?;
             for doc_id in doc_id_li {
@@ -251,13 +251,8 @@ impl QueryCtx<'_> {
           // stored vectors is exact and independent of the document count,
           // unlike a `k`-bounded graph search whose `ef` would grow with the
           // whole index.
-          let cfg = SearchCfg {
-            phys_table_id: HNSW_TABLE_ID,
-            index_id: IndexId::new(index.index_id()),
-            scope_id: Some(ScopeId(u64::from(field_id).saturating_add(1))),
-            tokenizer: index.schema().tokenizer,
-          };
-          let prefix = cfg.kv_hnsw().vector_prefix()?;
+          let mut prefix = index.vector_prefix(field_id);
+          prefix.push(VECTOR_TAG);
           let end = strinc(&prefix).unwrap_or_default();
           let mut cursor = prefix;
           let mut out = DocSet::new();

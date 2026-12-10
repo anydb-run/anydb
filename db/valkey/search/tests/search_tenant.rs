@@ -1,0 +1,113 @@
+mod common;
+
+use anydb_base::{DatabaseId, TenantId};
+use anydb_fts_core::TsConfig;
+use anydb_index::VectorMetric;
+use anydb_kv_mock::MockTiKvClient;
+use anydb_valkey_search::{Document, IndexSchema, ParamBag, SearchEngine, VectorAlgo};
+use anydb_valkey_store::SYS_VALKEY_GC;
+use common::{Fixture, block_on};
+
+type Engine = SearchEngine<MockTiKvClient>;
+
+fn schema() -> IndexSchema {
+  let mut schema = IndexSchema::new("idx", TsConfig::Simple).unwrap();
+  schema.prefix_li.push(Box::from(b"doc:".as_slice()));
+  schema.add_text("title", 1.0).unwrap();
+  schema
+    .add_vector("vec", VectorAlgo::Hnsw, 2, VectorMetric::Cosine)
+    .unwrap();
+  schema
+}
+
+fn key_li(reply: &anydb_valkey_search::SearchReply) -> Vec<String> {
+  reply
+    .hit_li
+    .iter()
+    .map(|hit| String::from_utf8_lossy(&hit.key).into_owned())
+    .collect()
+}
+
+fn add(engine: &Engine, doc_id: u64, title: &str) {
+  block_on(
+    engine.add_document(
+      "idx",
+      Document::new(doc_id, "doc:1")
+        .text("title", title)
+        .vector("vec", vec![doc_id as f32, 1.0]),
+    ),
+  )
+  .unwrap();
+}
+
+fn any_starts_with(key_li: &[Vec<u8>], prefix: &[u8]) -> bool {
+  key_li.iter().any(|key| key.starts_with(prefix))
+}
+
+#[test]
+fn same_name_indexes_are_isolated_across_tenant_and_database() {
+  let fixture = Fixture::new();
+  let tenant_one = fixture.engine_at(TenantId::new(1), DatabaseId::new(0), 1);
+  let tenant_two = fixture.engine_at(TenantId::new(2), DatabaseId::new(0), 1);
+  let other_db = fixture.engine_at(TenantId::new(1), DatabaseId::new(7), 1);
+  block_on(async {
+    for engine in [&tenant_one, &tenant_two, &other_db] {
+      engine.create_index(schema()).await.unwrap();
+    }
+    add(&tenant_one, 1, "alpha tenant one");
+    add(&tenant_two, 1, "beta tenant two");
+    add(&other_db, 1, "gamma database seven");
+
+    for (engine, expected) in [
+      (&tenant_one, "alpha"),
+      (&tenant_two, "beta"),
+      (&other_db, "gamma"),
+    ] {
+      let reply = engine
+        .ft_search("idx", "*", &[], &ParamBag::new())
+        .await
+        .unwrap();
+      assert_eq!(key_li(&reply), vec!["doc:1"]);
+      assert!(
+        reply.hit_li[0].field_li[0]
+          .1
+          .as_text()
+          .is_some_and(|title| title.starts_with(expected))
+      );
+      assert_eq!(engine.ft_info("idx").await.unwrap().doc_cnt, 1);
+    }
+
+    // Dropping one instance's index leaves the other scopes untouched.
+    tenant_two.drop_index("idx", false).await.unwrap();
+    assert!(tenant_two.ft_info("idx").await.is_err());
+    for engine in [&tenant_one, &other_db] {
+      assert_eq!(
+        engine
+          .ft_search("idx", "*", &[], &ParamBag::new())
+          .await
+          .unwrap()
+          .total,
+        1
+      );
+    }
+
+    // Every row, including the GIN postings and the HNSW graph, lives under
+    // its own versioned prefix. No PostgreSQL physical table key exists.
+    let index = tenant_one.index("idx").await.unwrap();
+    let key_li = fixture.key_li();
+    for logical in &key_li {
+      let logical = fixture.keyspace.strip(logical).unwrap();
+      assert!(logical.starts_with(b"v") || logical.starts_with(SYS_VALKEY_GC));
+    }
+    let data_prefix = fixture.physical(&index.key().version_prefix());
+    assert!(any_starts_with(&key_li, &data_prefix));
+    assert!(any_starts_with(
+      &key_li,
+      &fixture.physical(&index.text_prefix(0))
+    ));
+    assert!(any_starts_with(
+      &key_li,
+      &fixture.physical(&index.vector_prefix(1))
+    ));
+  });
+}

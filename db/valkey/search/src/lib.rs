@@ -20,10 +20,12 @@ mod cfg;
 mod cmd;
 mod codec;
 mod cursor;
+mod cursor_engine;
 mod document;
 mod engine;
 mod error;
 mod expr;
+mod hook;
 mod index;
 mod jsondoc;
 mod key;
@@ -36,6 +38,7 @@ mod rank;
 mod record;
 mod scan;
 mod schema;
+mod schema_gen;
 mod search;
 mod store;
 mod value;
@@ -44,7 +47,8 @@ mod vector;
 pub use aggregate::{
   AggPipeline, AggRow, AggStage, AggregateReply, ReduceFunc, ReduceSpec, aggregate,
 };
-pub use cfg::{DOC_TABLE_ID, GIN_TABLE_ID, HNSW_TABLE_ID, SearchCfg, document_vector, parse_query};
+pub use cfg::{SearchCfg, document_vector, parse_query};
+pub use cursor::{DEFAULT_CURSOR_EXPIRES_MS, DEFAULT_CURSOR_MAX_IDLE_MS};
 pub use document::{Document, FieldValue};
 pub use engine::{CursorReply, IndexInfo, SearchEngine};
 pub use error::{Error, Result};
@@ -64,4 +68,4 @@ pub use schema::{
 };
 pub use search::{SCORE_FIELD, SearchHit, SearchReply};
 pub use value::AggValue;
-pub use vector::{VectorAlgo, VectorMetric, distance as vector_distance};
+pub use vector::{VectorAlgo, distance as vector_distance, parse_vector_metric};

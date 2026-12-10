@@ -1,6 +1,7 @@
 //! `FT.SEARCH` option parsing and the result-window projection types.
 
 use crate::{
+  cursor::DEFAULT_CURSOR_MAX_IDLE_MS,
   error::{Error, Result},
   param::{ParamBag, ParamValue},
   query::Bound,
@@ -95,6 +96,8 @@ pub struct SearchOption {
   pub with_cursor: bool,
   /// Cursor batch size.
   pub cursor_count: usize,
+  /// Cursor idle window in milliseconds.
+  pub max_idle_ms: u64,
 }
 
 impl Default for SearchOption {
@@ -116,6 +119,7 @@ impl Default for SearchOption {
       filter_li: Vec::new(),
       with_cursor: false,
       cursor_count: Limit::default().num,
+      max_idle_ms: DEFAULT_CURSOR_MAX_IDLE_MS,
     }
   }
 }
@@ -202,12 +206,18 @@ impl SearchOption {
         });
       } else if arg.eq_ignore_ascii_case("WITHCURSOR") {
         opt.with_cursor = true;
-        if arg_li
-          .get(pos)
-          .is_some_and(|value| value.eq_ignore_ascii_case("COUNT"))
-        {
-          pos += 1;
-          opt.cursor_count = parse_usize(next_arg(arg_li, &mut pos, "COUNT")?, "COUNT")?.max(1);
+        while let Some(token) = arg_li.get(pos) {
+          if token.eq_ignore_ascii_case("COUNT") {
+            pos += 1;
+            opt.cursor_count = parse_usize(next_arg(arg_li, &mut pos, "COUNT")?, "COUNT")?.max(1);
+          } else if token.eq_ignore_ascii_case("MAXIDLE") {
+            pos += 1;
+            opt.max_idle_ms =
+              u64::try_from(parse_usize(next_arg(arg_li, &mut pos, "MAXIDLE")?, "MAXIDLE")?.max(1))
+                .unwrap_or(u64::MAX);
+          } else {
+            break;
+          }
         }
       } else {
         return Err(Error::InvalidArg(Box::from(arg)));

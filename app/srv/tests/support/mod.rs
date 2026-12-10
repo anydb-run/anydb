@@ -12,6 +12,7 @@ use anydb::{
   TikvOpener, cluster::EmbedClusterHook,
 };
 use anydb_base::{KeyspaceId, Tso};
+use anydb_catalog::MeshLockWake;
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_repl::PgReplService;
@@ -114,11 +115,25 @@ pub fn hook(engine: Rc<MockEngine>) -> MockHook {
   EmbedClusterHook::new_with_cdc(engine, mock_cdc_factory)
 }
 
+/// Builds an independent node sharing `engine`'s cluster with its own wake handle.
+pub fn clone_node(
+  engine: &MockEngine,
+  cfg: &anydb::AnyDbConfig,
+  node_id: u32,
+) -> anydb::Result<MockEngine> {
+  let wake = Rc::new(MeshLockWake::new()?);
+  let mut node = EngineCtx::from_backend_with_wake(engine.backend.clone(), cfg, node_id, wake)?;
+  node.node_id = node_id;
+  node.set_core_id(0);
+  Ok(node)
+}
+
 /// Compile-time references keeping every helper reachable from any suite.
 const _: () = {
   let _ = engine_parts;
   let _ = new_instance;
   let _ = mock_engine;
+  let _ = clone_node;
   let _ = opener;
   let _ = hook;
   let _ = NoModuleListener;

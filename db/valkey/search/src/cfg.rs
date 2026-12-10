@@ -1,28 +1,27 @@
 //! Search configuration projected onto the shared GIN and HNSW key spaces.
+//!
+//! The Valkey engine owns no PostgreSQL physical table: every GIN and HNSW
+//! row is written under the versioned logical prefix `v{tid}{did}V{ver}` of
+//! its own index. The numeric table id kept in the shared kernel descriptor is
+//! therefore a placeholder that the injected prefix always replaces, and it
+//! can never collide with a PostgreSQL physical table id.
 
-use anydb_base::{IndexId, ScopeId};
+use anydb_base::IndexId;
 use anydb_fts::{GinConfig, ShardedGin};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, plainto_tsquery, to_tsvector};
-use anydb_index::KvHnsw;
 
 use crate::error::Result;
 
-/// Physical table id of the implicit document table behind one Valkey index.
-pub const DOC_TABLE_ID: i64 = 1024;
-/// Physical table id holding the per-field GIN posting spaces.
-pub const GIN_TABLE_ID: i64 = 1025;
-/// Physical table id holding the per-field HNSW graph spaces.
-pub const HNSW_TABLE_ID: i64 = 1026;
+/// Placeholder index identity accepted by the shared GIN kernel.
+///
+/// The derived `t{phys}_i{index}` prefix is discarded by
+/// [`ShardedGin::with_logical_prefix`], so this value never reaches a
+/// persisted row.
+pub(crate) const LOGICAL_TABLE_ID: i64 = i64::MAX;
 
 /// Static identity and tokenizer of one `FT.CREATE` index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchCfg {
-  /// Physical table id owning the posting lists.
-  pub phys_table_id: i64,
-  /// Index identifier.
-  pub index_id: IndexId,
-  /// Optional Mode A scope.
-  pub scope_id: Option<ScopeId>,
   /// Multilingual tokenizer.
   pub tokenizer: TsConfig,
 }
@@ -30,43 +29,33 @@ pub struct SearchCfg {
 impl Default for SearchCfg {
   fn default() -> Self {
     Self {
-      phys_table_id: DOC_TABLE_ID,
-      index_id: IndexId::new(0),
-      scope_id: None,
       tokenizer: TsConfig::Simple,
     }
   }
 }
 
 impl SearchCfg {
-  /// Selects one field tokenizer while keeping the index identity.
+  /// Starts a configuration with the simple tokenizer.
+  #[inline]
+  #[must_use]
+  pub const fn new() -> Self {
+    Self {
+      tokenizer: TsConfig::Simple,
+    }
+  }
+
+  /// Selects one field tokenizer while keeping the configuration.
   #[inline]
   #[must_use]
   pub const fn with_tokenizer(self, tokenizer: TsConfig) -> Self {
-    Self { tokenizer, ..self }
-  }
-
-  /// Projects the configuration onto the shared GIN engine.
-  #[inline]
-  #[must_use]
-  pub const fn gin_config(self) -> GinConfig {
-    GinConfig::new(self.phys_table_id, self.index_id, self.scope_id).with_tokenizer(self.tokenizer)
+    Self { tokenizer }
   }
 
   /// Builds the stateless GIN operator of one text field.
-  pub fn gin(self) -> Result<ShardedGin> {
-    Ok(ShardedGin::new(self.gin_config())?)
-  }
-
-  /// Builds the persisted HNSW descriptor of one vector field.
-  #[inline]
-  #[must_use]
-  pub fn kv_hnsw(self) -> KvHnsw {
-    KvHnsw {
-      phys_table_id: HNSW_TABLE_ID,
-      index_id: self.index_id,
-      scope_id: self.scope_id,
-    }
+  pub fn gin(self, logical_prefix: Vec<u8>) -> Result<ShardedGin> {
+    let cfg =
+      GinConfig::new(LOGICAL_TABLE_ID, IndexId::new(0), None).with_tokenizer(self.tokenizer);
+    Ok(ShardedGin::new(cfg)?.with_logical_prefix(logical_prefix)?)
   }
 }
 
