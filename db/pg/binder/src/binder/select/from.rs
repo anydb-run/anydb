@@ -129,7 +129,19 @@ impl<C: CatalogView> Binder<'_, C> {
     // output column after the table alias, matching PostgreSQL.
     let single_col_tf =
       matches!(item.kind, FromKind::Function(_)) && !item.with_ordinality && out.col_li.len() == 1;
-    self.apply_alias_with(&mut out, item.alias.as_ref(), arena);
+    if matches!(item.kind, FromKind::Function(_))
+      && let Some(PlanNode::TableFunc(tf)) = self.plan.node(out.plan)
+      && super::super::agg_scope::is_to_record(tf.func)
+      && item
+        .alias
+        .as_ref()
+        .is_none_or(|alias| alias.col_type_li.is_empty())
+    {
+      return Err(Error::InvalidParameter(
+        "a column definition list is required for functions returning record",
+      ));
+    }
+    self.apply_alias_with(&mut out, item.alias.as_ref(), arena)?;
     if single_col_tf
       && let Some(alias) = item.alias.as_ref()
       && alias.column_li.is_empty()

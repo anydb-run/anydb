@@ -15,6 +15,7 @@ use anydb_plugin_spi::PluginFuncDef;
 use super::{
   Binder, CallMod,
   agg::{is_any, variadic_arg_count_valid},
+  scalar::order_named_arg,
 };
 use crate::binder::{
   name_text,
@@ -108,13 +109,30 @@ impl<C: CatalogView> Binder<'_, C> {
     };
     if allow_builtin && let Some(mut func) = FuncId::from_name(builtin_name) {
       let mut signature = func.signature();
-      let mut arg_id_li = Vec::new();
-      for &item_id in arena.list_slice(arg_li) {
-        match arena.node(item_id) {
-          Node::Expr(_) => arg_id_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?),
-          Node::NamedArg(arg) => arg_id_li.push(self.bind_expr(arena, arg.value)?),
-          Node::Star(_) => return Err(Error::Unsupported("star as function argument")),
-          _ => {}
+      let order_li = order_named_arg(arena, arg_li, func.arg_name_li(), &func_name)?;
+      let mut arg_id_li = Vec::with_capacity(order_li.len());
+      for (index, slot) in order_li.iter().enumerate() {
+        match slot {
+          Some(node_id) => match arena.node(*node_id) {
+            Node::Expr(_) => arg_id_li.push(self.bind_expr(arena, ExprAstId(node_id.0))?),
+            Node::Star(_) => return Err(Error::Unsupported("star as function argument")),
+            _ => {}
+          },
+          None => {
+            let Some((node, sql_type)) = func.arg_default(index) else {
+              return Err(Error::UndefinedFunction {
+                name: func_name.clone(),
+                arg_li: self.arg_name_li(arena, arg_li),
+              });
+            };
+            arg_id_li.push(self.make_expr(
+              node,
+              ExprTy {
+                sql_type,
+                nullable: false,
+              },
+            )?);
+          }
         }
       }
       let arg_cnt = arg_id_li.len();
@@ -358,13 +376,27 @@ impl<C: CatalogView> Binder<'_, C> {
       return self.bind_pg_sys_func(arena, func, arg_li);
     }
 
-    let mut arg_id_li = Vec::new();
-    for &item_id in arena.list_slice(arg_li) {
-      match arena.node(item_id) {
-        Node::Expr(_) => arg_id_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?),
-        Node::NamedArg(arg) => arg_id_li.push(self.bind_expr(arena, arg.value)?),
-        Node::Star(_) => return Err(Error::Unsupported("star as function argument")),
-        _ => {}
+    let raw_cnt = arena.list_slice(arg_li).len();
+    let named_li = self
+      .catalog
+      .func_arg_name_li(schema_name.as_deref(), &func_name, raw_cnt)
+      .unwrap_or_default();
+    let named_ref_li: Vec<&str> = named_li.iter().map(String::as_str).collect();
+    let order_li = order_named_arg(arena, arg_li, &named_ref_li, &func_name)?;
+    let mut arg_id_li = Vec::with_capacity(order_li.len());
+    for slot in &order_li {
+      match slot {
+        Some(node_id) => match arena.node(*node_id) {
+          Node::Expr(_) => arg_id_li.push(self.bind_expr(arena, ExprAstId(node_id.0))?),
+          Node::Star(_) => return Err(Error::Unsupported("star as function argument")),
+          _ => {}
+        },
+        None => {
+          return Err(Error::UndefinedFunction {
+            name: func_name.clone(),
+            arg_li: self.arg_name_li(arena, arg_li),
+          });
+        }
       }
     }
     let arg_ty_li: Vec<SqlType> = arg_id_li
@@ -651,12 +683,19 @@ impl<C: CatalogView> Binder<'_, C> {
   }
 
   pub(super) fn bind_coalesce(&mut self, arena: &AstArena<'_>, arg_li: NodeList) -> Result<ExprId> {
+    if arena
+      .list_slice(arg_li)
+      .iter()
+      .any(|item| matches!(arena.node(*item), Node::NamedArg(_)))
+    {
+      return Err(Error::NamedArgument {
+        message: String::from("COALESCE does not support named arguments"),
+      });
+    }
     let mut value_li = Vec::new();
     for &item_id in arena.list_slice(arg_li) {
-      match arena.node(item_id) {
-        Node::Expr(_) => value_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?),
-        Node::NamedArg(arg) => value_li.push(self.bind_expr(arena, arg.value)?),
-        _ => {}
+      if let Node::Expr(_) = arena.node(item_id) {
+        value_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?);
       }
     }
     if value_li.is_empty() {
@@ -686,12 +725,19 @@ impl<C: CatalogView> Binder<'_, C> {
   }
 
   pub(super) fn bind_nullif(&mut self, arena: &AstArena<'_>, arg_li: NodeList) -> Result<ExprId> {
+    if arena
+      .list_slice(arg_li)
+      .iter()
+      .any(|item| matches!(arena.node(*item), Node::NamedArg(_)))
+    {
+      return Err(Error::NamedArgument {
+        message: String::from("NULLIF does not support named arguments"),
+      });
+    }
     let mut value_li = Vec::new();
     for &item_id in arena.list_slice(arg_li) {
-      match arena.node(item_id) {
-        Node::Expr(_) => value_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?),
-        Node::NamedArg(arg) => value_li.push(self.bind_expr(arena, arg.value)?),
-        _ => {}
+      if let Node::Expr(_) = arena.node(item_id) {
+        value_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?);
       }
     }
     if value_li.len() != 2 {

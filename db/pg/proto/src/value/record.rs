@@ -30,7 +30,7 @@ pub const UNKNOWN_OID: u32 = 705;
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 pub struct ArrayHead {
   /// Number of dimensions.
-  ndims: I32,
+  ndim: I32,
   /// Whether any element is SQL NULL.
   has_null: I32,
   /// OID of one element.
@@ -40,9 +40,9 @@ pub struct ArrayHead {
 impl ArrayHead {
   /// Builds one array prefix.
   #[inline]
-  pub fn new(ndims: i32, has_null: bool, elem_oid: u32) -> Self {
+  pub fn new(ndim: i32, has_null: bool, elem_oid: u32) -> Self {
     Self {
-      ndims: I32::new(ndims),
+      ndim: I32::new(ndim),
       has_null: I32::new(i32::from(has_null)),
       elem_oid: U32::new(elem_oid),
     }
@@ -50,8 +50,8 @@ impl ArrayHead {
 
   /// Number of dimensions.
   #[inline]
-  pub fn ndims(self) -> i32 {
-    self.ndims.get()
+  pub fn ndim(self) -> i32 {
+    self.ndim.get()
   }
 
   /// Raw NULL flag, validated by the decoders.
@@ -291,75 +291,191 @@ pub fn decode_record_binary(raw: &[u8]) -> Result<Vec<RecordFieldValue>> {
   Ok(field_li)
 }
 
-/// Appends a one-dimensional `record[]` array with the `_record` element OID.
+/// Maximum number of array dimensions accepted by the record codec.
+const MAX_RECORD_NDIM: usize = 6;
+
+/// One decoded `record[]` array with its shape and flat element list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordArrayData {
+  /// Size of each dimension.
+  pub dim_li: Vec<i32>,
+  /// First valid subscript of each dimension.
+  pub lbound_li: Vec<i32>,
+  /// Flat element list in row-major order; `None` is SQL `NULL`.
+  pub item_li: Vec<Option<Vec<RecordFieldValue>>>,
+}
+
+impl RecordArrayData {
+  /// Number of elements across every dimension.
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.item_li.len()
+  }
+
+  /// Whether the array has no element.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.item_li.is_empty()
+  }
+}
+
+/// Appends a one-dimensional `record[]` array whose element OID is `record`.
 pub fn encode_record_array_binary(
-  record_li: &[&[RecordField<'_>]],
+  record_li: &[Option<&[RecordField<'_>]>],
   out: &mut Vec<u8>,
 ) -> Result<()> {
-  if record_li.len() > MAX_ARRAY_LEN {
-    return Err(ProtoError::LengthLimit {
-      what: "array length",
-      len: record_li.len(),
-    });
-  }
   let len = i32::try_from(record_li.len()).map_err(|_| ProtoError::TooLarge)?;
-  // PostgreSQL writes zero dimensions and no dimension header for an empty
-  // array, even though the value still carries its element OID.
-  if record_li.is_empty() {
-    out.extend_from_slice(ArrayHead::new(0, false, RECORD_ARRAY_OID).as_bytes());
+  encode_record_array_shaped(&[len], &[1], record_li, out)
+}
+
+/// Appends a shaped `record[]` array with explicit dimensions.
+///
+/// `item_li` is in row-major order. An empty element list always writes zero
+/// dimensions, matching PostgreSQL's binary representation of an empty array.
+pub fn encode_record_array_shaped(
+  dim_li: &[i32],
+  lbound_li: &[i32],
+  item_li: &[Option<&[RecordField<'_>]>],
+  out: &mut Vec<u8>,
+) -> Result<()> {
+  if dim_li.len() != lbound_li.len() {
+    return Err(ProtoError::BadValue("array dims"));
+  }
+  if dim_li.len() > MAX_RECORD_NDIM {
+    return Err(ProtoError::BadNumber(
+      "array dimension",
+      i64::try_from(dim_li.len()).unwrap_or(i64::MAX),
+    ));
+  }
+  let mut total: usize = 1;
+  for &dim in dim_li {
+    if dim < 0 {
+      return Err(ProtoError::BadNumber("array length", i64::from(dim)));
+    }
+    let dim_len = usize::try_from(dim).map_err(|_| ProtoError::TooLarge)?;
+    if dim_len > MAX_ARRAY_LEN {
+      return Err(ProtoError::LengthLimit {
+        what: "array length",
+        len: dim_len,
+      });
+    }
+    total = total.checked_mul(dim_len).ok_or(ProtoError::TooLarge)?;
+    if total > MAX_ARRAY_LEN {
+      return Err(ProtoError::LengthLimit {
+        what: "array length",
+        len: total,
+      });
+    }
+  }
+  if total != item_li.len() {
+    return Err(ProtoError::BadValue("array length"));
+  }
+  let has_null = item_li.iter().any(Option::is_none);
+  if item_li.is_empty() {
+    out.extend_from_slice(ArrayHead::new(0, false, RECORD_OID).as_bytes());
     return Ok(());
   }
-  out.extend_from_slice(ArrayHead::new(1, false, RECORD_ARRAY_OID).as_bytes());
-  out.extend_from_slice(ArrayDimHead::new(len, 1).as_bytes());
-  for field_li in record_li {
-    let mut payload = Vec::new();
-    encode_record_binary(field_li, &mut payload)?;
-    let payload_len = i32::try_from(payload.len()).map_err(|_| ProtoError::TooLarge)?;
-    out.extend_from_slice(&payload_len.to_be_bytes());
-    out.extend_from_slice(&payload);
+  let ndim = i32::try_from(dim_li.len()).map_err(|_| ProtoError::TooLarge)?;
+  out.extend_from_slice(ArrayHead::new(ndim, has_null, RECORD_OID).as_bytes());
+  for (&dim, &lbound) in dim_li.iter().zip(lbound_li) {
+    out.extend_from_slice(ArrayDimHead::new(dim, lbound).as_bytes());
+  }
+  for item in item_li {
+    match item {
+      None => out.extend_from_slice(&(-1_i32).to_be_bytes()),
+      Some(field_li) => {
+        // Reserve the four-byte length word, encode the composite in place and
+        // backfill the big-endian payload length.
+        let len_pos = out.len();
+        out.extend_from_slice(&[0; 4]);
+        encode_record_binary(field_li, out)?;
+        let payload_len =
+          i32::try_from(out.len() - len_pos - 4).map_err(|_| ProtoError::TooLarge)?;
+        out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_be_bytes());
+      }
+    }
   }
   Ok(())
 }
 
-/// Decodes a one-dimensional `record[]` array whose element OID is `2287`.
-pub fn decode_record_array_binary(raw: &[u8]) -> Result<Vec<Vec<RecordFieldValue>>> {
+/// Decodes a shaped `record[]` array whose element OID is `record`.
+pub fn decode_record_array_binary(raw: &[u8]) -> Result<RecordArrayData> {
+  let empty = RecordArrayData {
+    dim_li: Vec::new(),
+    lbound_li: Vec::new(),
+    item_li: Vec::new(),
+  };
   let (head, rest) = ArrayHead::read(raw)?;
-  if !(0..=1).contains(&head.ndims()) {
-    return Err(ProtoError::Unsupported("record[]", "multidimensional"));
+  let ndim = head.ndim();
+  if ndim < 0 || usize::try_from(ndim).map_or(true, |value| value > MAX_RECORD_NDIM) {
+    return Err(ProtoError::BadNumber("array dimension", i64::from(ndim)));
   }
   if !matches!(head.null_flag(), 0 | 1) {
     return Err(ProtoError::BadValue("array null flag"));
   }
-  if head.elem_oid() != RECORD_ARRAY_OID {
+  if head.elem_oid() != RECORD_OID {
     return Err(ProtoError::BadValue("record[] element OID"));
   }
-  if head.ndims() == 0 {
+  if ndim == 0 {
     if !rest.is_empty() {
       return Err(ProtoError::Trailing(rest.len()));
     }
-    return Ok(Vec::new());
+    return Ok(empty);
   }
-  let (dim, rest) = ArrayDimHead::read(rest)?;
-  let len = dim.dim();
-  if len < 0 {
-    return Err(ProtoError::BadNumber("array length", i64::from(len)));
-  }
-  let len = usize::try_from(len).map_err(|_| ProtoError::TooLarge)?;
-  if len > MAX_ARRAY_LEN {
-    return Err(ProtoError::LengthLimit {
-      what: "array length",
-      len,
-    });
+  let mut rest = rest;
+  let mut dim_li = Vec::with_capacity(ndim as usize);
+  let mut lbound_li = Vec::with_capacity(ndim as usize);
+  let mut total: usize = 1;
+  for _ in 0..ndim {
+    let (dim_head, tail) = ArrayDimHead::read(rest)?;
+    rest = tail;
+    let dim = dim_head.dim();
+    if dim < 0 {
+      return Err(ProtoError::BadNumber("array length", i64::from(dim)));
+    }
+    let dim_len = usize::try_from(dim).map_err(|_| ProtoError::TooLarge)?;
+    if dim_len > MAX_ARRAY_LEN {
+      return Err(ProtoError::LengthLimit {
+        what: "array length",
+        len: dim_len,
+      });
+    }
+    total = total.checked_mul(dim_len).ok_or(ProtoError::TooLarge)?;
+    if total > MAX_ARRAY_LEN {
+      return Err(ProtoError::LengthLimit {
+        what: "array length",
+        len: total,
+      });
+    }
+    dim_li.push(dim);
+    lbound_li.push(dim_head.lbound());
   }
   let mut r = Reader::new(rest);
-  let mut record_li = Vec::with_capacity(len);
-  for _ in 0..len {
-    let payload_len = match nullable_len(r.i32()?, "record element length")? {
-      None => return Err(ProtoError::BadValue("record[] element")),
-      Some(len) => len,
-    };
-    record_li.push(decode_record_binary(r.take(payload_len)?)?);
+  if total == 0 {
+    r.finish()?;
+    return Ok(RecordArrayData {
+      dim_li,
+      lbound_li,
+      item_li: Vec::new(),
+    });
+  }
+  if total > r.remaining() / 4 {
+    return Err(ProtoError::Eof {
+      need: total.saturating_mul(4),
+      got: r.remaining(),
+    });
+  }
+  let mut item_li = Vec::with_capacity(total);
+  for _ in 0..total {
+    match nullable_len(r.i32()?, "record element length")? {
+      None => item_li.push(None),
+      Some(len) => item_li.push(Some(decode_record_binary(r.take(len)?)?)),
+    }
   }
   r.finish()?;
-  Ok(record_li)
+  Ok(RecordArrayData {
+    dim_li,
+    lbound_li,
+    item_li,
+  })
 }

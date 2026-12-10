@@ -108,6 +108,24 @@ impl CatalogView for EmbedCatalog {
       .and_then(|reg| reg.borrow().resolve_func(name, arg_cnt).cloned())
   }
 
+  fn func_arg_name_li(
+    &self,
+    schema: Option<&str>,
+    name: &str,
+    arg_cnt: usize,
+  ) -> Option<Vec<String>> {
+    let lower = name.to_ascii_lowercase();
+    self
+      .sql_func_li
+      .iter()
+      .find(|routine| {
+        routine.name == lower
+          && routine.arg_ty_li.len() == arg_cnt
+          && schema.is_none_or(|schema| routine.schema.eq_ignore_ascii_case(schema))
+      })
+      .map(|routine| routine.arg_name_li.clone())
+  }
+
   fn resolve_plugin_func(
     &self,
     schema: Option<&str>,

@@ -7,6 +7,8 @@
 use anydb_base::SqlType;
 use strum::EnumIter;
 
+use crate::ir::ExprNode;
+
 /// Minimal signature of a built-in function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FuncSig {
@@ -150,8 +152,8 @@ func_table! {
   ArrayToJson => "array_to_json", [SqlType::AnyArray], SqlType::Json, false;
   JsonbSet => "jsonb_set", [SqlType::Jsonb, SqlType::AnyElement, SqlType::Jsonb], SqlType::Jsonb, true;
   JsonbInsert => "jsonb_insert", [SqlType::Jsonb, SqlType::AnyElement, SqlType::Jsonb], SqlType::Jsonb, true;
-  JsonbStripNulls => "jsonb_strip_nulls", [SqlType::Jsonb], SqlType::Jsonb, false;
-  JsonStripNulls => "json_strip_nulls", [SqlType::Json], SqlType::Json, false;
+  JsonbStripNulls => "jsonb_strip_nulls", [SqlType::Jsonb, SqlType::Bool], SqlType::Jsonb, true;
+  JsonStripNulls => "json_strip_nulls", [SqlType::Json, SqlType::Bool], SqlType::Json, true;
   ToJsonb => "to_jsonb", [SqlType::AnyElement], SqlType::Jsonb, false;
   ToJson => "to_json", [SqlType::AnyElement], SqlType::Json, false;
   ArrayGet => "array_get", [SqlType::AnyArray, SqlType::Int4], SqlType::AnyElement, false;
@@ -268,5 +270,52 @@ impl FuncId {
   /// Whether evaluation requires the engine session and virtual catalog context.
   pub const fn is_sys_func(self) -> bool {
     matches!(self, Self::ExtFunc)
+  }
+
+  /// Declared argument names used by named-notation calls.
+  ///
+  /// An empty slice means the function has no named-argument support.
+  pub const fn arg_name_li(self) -> &'static [&'static str] {
+    match self {
+      Self::Substr | Self::Substring => &["string", "start", "count"],
+      Self::Position => &["substring", "string"],
+      Self::Strpos => &["string", "substring"],
+      Self::Replace => &["string", "from", "to"],
+      Self::SplitPart => &["string", "delimiter", "field"],
+      Self::Btrim | Self::Trim | Self::Ltrim | Self::Rtrim => &["string", "characters"],
+      Self::Lpad | Self::Rpad => &["string", "length", "fill"],
+      Self::RegexpMatch => &["string", "pattern", "flags"],
+      Self::RegexpReplace => &["string", "pattern", "replacement", "flags"],
+      Self::RegexpSplitToArray => &["string", "pattern", "flags"],
+      Self::DateTrunc => &["field", "source", "time_zone"],
+      Self::DatePart | Self::Extract => &["field", "source"],
+      Self::ToChar | Self::OracleToChar => &["value", "format"],
+      Self::ToTimestamp => &["seconds"],
+      Self::Encode => &["string", "format"],
+      Self::Decode => &["string", "format"],
+      Self::JsonbGet | Self::JsonbGetText => &["from_json", "key"],
+      Self::JsonbSet => &["target", "path", "new_value", "create_if_missing"],
+      Self::JsonbInsert => &["target", "path", "new_value", "insert_after"],
+      Self::JsonbStripNulls | Self::JsonStripNulls => &["from_json", "strip_in_arrays"],
+      Self::JsonbDelete
+      | Self::JsonbDeleteKeys
+      | Self::JsonbDeleteIndex
+      | Self::JsonbDeletePath => &["from_json", "key"],
+      _ => &[],
+    }
+  }
+
+  /// Constant default for an omitted trailing argument, when one is defined.
+  pub const fn arg_default(self, index: usize) -> Option<(ExprNode, SqlType)> {
+    match (self, index) {
+      (Self::JsonbSet, 3) => Some((ExprNode::Bool(true), SqlType::Bool)),
+      (Self::JsonbInsert, 3) => Some((ExprNode::Bool(false), SqlType::Bool)),
+      (Self::JsonbStripNulls | Self::JsonStripNulls, 1) => {
+        Some((ExprNode::Bool(false), SqlType::Bool))
+      }
+      (Self::Btrim | Self::Trim | Self::Ltrim | Self::Rtrim | Self::Lpad | Self::Rpad, 1)
+      | (Self::Lpad | Self::Rpad, 2) => Some((ExprNode::Text(" "), SqlType::Text)),
+      _ => None,
+    }
   }
 }

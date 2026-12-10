@@ -50,6 +50,61 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.out_tag = String::from("SET");
       return Ok(());
     }
+    // `SET [LOCAL] SCHEMA 'name'` is PostgreSQL's shorthand for replacing the
+    // whole `search_path` with one schema. An empty string clears the path.
+    if rest
+      .get(..6)
+      .is_some_and(|head| head.eq_ignore_ascii_case("schema"))
+      && rest
+        .as_bytes()
+        .get(6)
+        .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'=')
+    {
+      let mut tail = rest.get(6..).unwrap_or_default().trim_start();
+      if let Some(inner) = tail.strip_prefix('=') {
+        tail = inner.trim_start();
+      }
+      let tail = tail.trim_end_matches(';').trim();
+      let quoted = tail.len() >= 2
+        && matches!(tail.as_bytes().first(), Some(b'\'' | b'"'))
+        && tail.as_bytes().last() == tail.as_bytes().first();
+      let value = if tail.eq_ignore_ascii_case("default") {
+        None
+      } else if quoted {
+        Some(util::unquote(tail))
+      } else {
+        return Err(pg_error(
+          SQLSTATE_SYNTAX_ERROR,
+          "SET SCHEMA requires a string argument",
+        ));
+      };
+      if is_local {
+        self.local_guc_undo_li.push(LocalGucUndo::Guc {
+          key: String::from("search_path"),
+          old: self.guc.get("search_path").cloned(),
+        });
+      } else {
+        self
+          .local_guc_undo_li
+          .retain(|item| !matches!(item, LocalGucUndo::Guc { key, .. } if key == "search_path"));
+      }
+      match value {
+        None => {
+          self.guc.remove("search_path");
+        }
+        Some("") => {
+          self.guc.insert(String::from("search_path"), String::new());
+        }
+        Some(name) => {
+          self.guc.insert(
+            String::from("search_path"),
+            util::canonical_search_path(name),
+          );
+        }
+      }
+      self.out_tag = String::from("SET");
+      return Ok(());
+    }
     if rest
       .get(..11)
       .is_some_and(|head| head.eq_ignore_ascii_case("search_path"))

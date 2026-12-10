@@ -10,7 +10,10 @@ use anydb_plan::{
 };
 use hipstr::LocalHipStr;
 
-use super::{Binder, BoundColumn, FromOut, RelationBinding, ResolvedRelation, name_text};
+use super::{
+  super::expr::order_named_arg, Binder, BoundColumn, FromOut, RelationBinding, ResolvedRelation,
+  name_text,
+};
 
 impl<C: CatalogView> Binder<'_, C> {
   pub(super) fn bind_table_func_from(
@@ -76,28 +79,38 @@ impl<C: CatalogView> Binder<'_, C> {
     let func = match name.as_str() {
       "unnest" if builtin_tf => TableFunc::Unnest,
       "generate_series" if builtin_tf => TableFunc::GenerateSeries,
-      "jsonb_each" | "json_each" if builtin_tf => TableFunc::JsonbEach,
+      "jsonb_each" if builtin_tf => TableFunc::JsonbEach,
+      "json_each" if builtin_tf => TableFunc::JsonEach,
       "jsonb_each_text" | "json_each_text" if builtin_tf => TableFunc::JsonbEachText,
       "jsonb_array_elements" if builtin_tf => TableFunc::JsonbArrayElements,
       "jsonb_array_elements_text" if builtin_tf => TableFunc::JsonbArrayElementsText,
       "jsonb_object_keys" | "json_object_keys" if builtin_tf => TableFunc::JsonbObjectKeys,
+      "json_to_record" if builtin_tf => TableFunc::JsonToRecord,
+      "json_to_recordset" if builtin_tf => TableFunc::JsonToRecordset,
+      "jsonb_to_record" if builtin_tf => TableFunc::JsonbToRecord,
+      "jsonb_to_recordset" if builtin_tf => TableFunc::JsonbToRecordset,
       _ => TableFunc::ExtSrf,
     };
-    let mut arg_id_li = Vec::new();
-    for &item_id in arena.list_slice(raw_arg_li) {
-      match arena.node(item_id) {
-        Node::Expr(_) => arg_id_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?),
-        Node::NamedArg(arg) => arg_id_li.push(self.bind_expr(arena, arg.value)?),
+    let order_li = order_named_arg(arena, raw_arg_li, table_func_arg_name_li(&name), &name)?;
+    let mut arg_id_li = Vec::with_capacity(order_li.len());
+    for slot in order_li {
+      let Some(node_id) = slot else {
+        return Err(Error::UndefinedFunction {
+          name: name.clone(),
+          arg_li: self.arg_name_li(arena, raw_arg_li),
+        });
+      };
+      match arena.node(node_id) {
+        Node::Expr(_) => arg_id_li.push(self.bind_expr(arena, ExprAstId(node_id.0))?),
+        Node::Star(_) => return Err(Error::Unsupported("star as function argument")),
         _ => {}
       }
     }
     // The `json` variants share the `jsonb` evaluation path: PostgreSQL's
     // `json_each`, `json_each_text` and `json_object_keys` accept both spellings
     // because `json` is implicitly castable to `jsonb`.
-    if matches!(
-      name.as_str(),
-      "json_each" | "json_each_text" | "json_object_keys"
-    ) && let Some(arg) = arg_id_li.first_mut()
+    if matches!(name.as_str(), "json_each_text" | "json_object_keys")
+      && let Some(arg) = arg_id_li.first_mut()
     {
       *arg = self.cast_expr(*arg, SqlType::Jsonb, CastContext::Assignment)?;
     }
@@ -168,6 +181,43 @@ impl<C: CatalogView> Binder<'_, C> {
           system: false,
         });
       }
+    } else if func == TableFunc::JsonEach {
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("key"),
+        sql_type: SqlType::Text,
+        typmod: -1,
+        nullable: true,
+        slot: 0,
+        hidden: false,
+        system: false,
+      });
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("value"),
+        sql_type: SqlType::Json,
+        typmod: -1,
+        nullable: true,
+        slot: 1,
+        hidden: false,
+        system: false,
+      });
+    } else if matches!(
+      func,
+      TableFunc::JsonToRecord
+        | TableFunc::JsonToRecordset
+        | TableFunc::JsonbToRecord
+        | TableFunc::JsonbToRecordset
+    ) {
+      // The mandatory column definition list replaces this placeholder during
+      // alias application.
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from(name.as_str()),
+        sql_type: SqlType::Record,
+        typmod: -1,
+        nullable: true,
+        slot: 0,
+        hidden: false,
+        system: false,
+      });
     } else if matches!(func, TableFunc::JsonbEach | TableFunc::JsonbEachText) {
       let value_ty = if func == TableFunc::JsonbEachText {
         SqlType::Text
@@ -296,6 +346,7 @@ impl<C: CatalogView> Binder<'_, C> {
       arg_li,
       ordinality,
       col_len,
+      col_def_li: Vec::new(),
     }))?;
     Ok(FromOut {
       plan,
@@ -403,6 +454,7 @@ impl<C: CatalogView> Binder<'_, C> {
       arg_li,
       ordinality,
       col_len: arg_cnt + u32::from(ordinality),
+      col_def_li: Vec::new(),
     }))?;
     let mut col_li = Vec::new();
     for index in 0..arg_cnt.max(1) {
@@ -442,5 +494,26 @@ impl<C: CatalogView> Binder<'_, C> {
       lateral: false,
       uses_outer: false,
     })
+  }
+}
+
+/// Declared argument names of the built-in table functions.
+fn table_func_arg_name_li(name: &str) -> &'static [&'static str] {
+  match name {
+    "generate_series" => &["start", "stop", "step"],
+    "unnest" => &["anyarray"],
+    "json_each"
+    | "json_each_text"
+    | "jsonb_each"
+    | "jsonb_each_text"
+    | "json_object_keys"
+    | "jsonb_object_keys"
+    | "jsonb_array_elements"
+    | "jsonb_array_elements_text"
+    | "json_to_record"
+    | "json_to_recordset"
+    | "jsonb_to_record"
+    | "jsonb_to_recordset" => &["from_json"],
+    _ => &[],
   }
 }

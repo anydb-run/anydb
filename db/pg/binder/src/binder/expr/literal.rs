@@ -173,6 +173,7 @@ impl<C: CatalogView> Binder<'_, C> {
     for &item_id in arena.list_slice(arg_li) {
       match arena.node(item_id) {
         Node::Expr(_) => arg_id_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?),
+        Node::NamedArg(arg) => arg_id_li.push(self.bind_expr(arena, arg.value)?),
         Node::Star(_) => return Err(Error::Unsupported("star as function argument")),
         _ => {}
       }

@@ -622,8 +622,24 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
       Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     FuncId::JsonbStripNulls => {
-      let raw = jsonb_raw(arg(arg_li, 0, id)?)?;
-      let doc = jsonb_strip_nulls(raw).map_err(|_| Error::Json("cannot strip jsonb nulls"))?;
+      let value = arg(arg_li, 0, id)?;
+      if value.is_null() {
+        return Ok(Datum::Null);
+      }
+      let strip_in_arrays = match arg_li.get(1).copied() {
+        None => false,
+        Some(Datum::Null) => return Ok(Datum::Null),
+        Some(Datum::Bool(flag)) => flag,
+        Some(other) => {
+          return Err(Error::TypeMismatch {
+            expected: "bool",
+            actual: type_name(other),
+          });
+        }
+      };
+      let raw = jsonb_raw(value)?;
+      let doc = jsonb_strip_nulls(raw, strip_in_arrays)
+        .map_err(|_| Error::Json("cannot strip jsonb nulls"))?;
       Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
     FuncId::JsonbSet | FuncId::JsonbInsert => {

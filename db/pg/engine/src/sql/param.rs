@@ -49,12 +49,18 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let raw = &param_buf[start as usize..end as usize];
       let raw_oid = param_oid_li.get(index).copied().unwrap_or(0);
       let plan_ty = plan.param_li().get(index).map(|info| info.sql_type);
-      let array_elem =
-        OidMap::element_type(Oid::new(raw_oid)).or_else(|| Self::enum_array_elem(catalog, raw_oid));
+      let direct_ty = OidMap::from_oid(Oid::new(raw_oid));
+      // A `_record` payload is an array of composite frames, not a packed
+      // `SqlArray`, so it stays on the opaque scalar path.
+      let array_elem = if matches!(direct_ty, Some(SqlType::RecordArray)) {
+        None
+      } else {
+        OidMap::element_type(Oid::new(raw_oid)).or_else(|| Self::enum_array_elem(catalog, raw_oid))
+      };
       let raw_ty = if array_elem.is_some() {
         SqlType::AnyArray
       } else {
-        OidMap::from_oid(Oid::new(raw_oid))
+        direct_ty
           .or_else(|| Self::enum_scalar_ty(catalog, raw_oid))
           .or(plan_ty)
           .unwrap_or(SqlType::Text)
@@ -117,12 +123,16 @@ impl<B: KvClient> EmbedSqlSession<B> {
       };
       let raw = &param_buf[start as usize..end as usize];
       let raw_oid = param_oid_li.get(index).copied().unwrap_or(0);
-      let array_elem =
-        OidMap::element_type(Oid::new(raw_oid)).or_else(|| Self::enum_array_elem(catalog, raw_oid));
+      let direct_ty = OidMap::from_oid(Oid::new(raw_oid));
+      let array_elem = if matches!(direct_ty, Some(SqlType::RecordArray)) {
+        None
+      } else {
+        OidMap::element_type(Oid::new(raw_oid)).or_else(|| Self::enum_array_elem(catalog, raw_oid))
+      };
       let raw_ty = if array_elem.is_some() {
         SqlType::AnyArray
       } else {
-        OidMap::from_oid(Oid::new(raw_oid))
+        direct_ty
           .or_else(|| Self::enum_scalar_ty(catalog, raw_oid))
           .unwrap_or(SqlType::Text)
       };

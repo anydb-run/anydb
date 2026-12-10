@@ -99,16 +99,51 @@ pub(crate) fn plan_needs_sys_host(plan: &PlanRef<'_>) -> bool {
           ..
         })
     )
-  }) || plan.expr.node_li().iter().any(|node| {
-    matches!(node, ExprNode::FuncCall { id, .. } if id.is_sys_func())
-      || matches!(
-        node,
-        ExprNode::Cast {
-          to: SqlType::Regclass,
-          ..
-        }
-      )
+  }) || plan.expr.node_li().iter().any(|node| match node {
+    ExprNode::FuncCall { id, .. } if id.is_sys_func() => true,
+    ExprNode::Cast { arg, to, .. } => cast_needs_sys_host(plan.expr_ty(*arg).sql_type, *to),
+    _ => false,
   })
+}
+
+/// Whether a cast resolves or renders a catalog name at runtime.
+fn cast_needs_sys_host(source: SqlType, to: SqlType) -> bool {
+  if matches!(
+    source,
+    SqlType::Regclass
+      | SqlType::Regtype
+      | SqlType::Regproc
+      | SqlType::Regnamespace
+      | SqlType::Regrole
+      | SqlType::RegclassArray
+      | SqlType::RegtypeArray
+      | SqlType::RegprocArray
+      | SqlType::RegnamespaceArray
+      | SqlType::RegroleArray
+  ) && matches!(
+    to,
+    SqlType::Text
+      | SqlType::Varchar
+      | SqlType::Name
+      | SqlType::TextArray
+      | SqlType::VarcharArray
+      | SqlType::NameArray
+  ) {
+    return true;
+  }
+  matches!(
+    to,
+    SqlType::Regclass
+      | SqlType::Regtype
+      | SqlType::Regproc
+      | SqlType::Regnamespace
+      | SqlType::Regrole
+      | SqlType::RegclassArray
+      | SqlType::RegtypeArray
+      | SqlType::RegprocArray
+      | SqlType::RegnamespaceArray
+      | SqlType::RegroleArray
+  )
 }
 
 pub(super) fn schema_oid_by_name(catalog: &EmbedCatalog, name: &str) -> u32 {

@@ -46,7 +46,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         }
       }
     };
-    self.apply_alias_with(&mut source, merge.source_alias.as_ref(), arena);
+    self.apply_alias_with(&mut source, merge.source_alias.as_ref(), arena)?;
     let source_plan = source.plan;
     let (col_li, relation_li, _) = Self::combine_scope(
       target_bound_li.clone(),

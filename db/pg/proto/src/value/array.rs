@@ -124,7 +124,7 @@ pub fn decode_pg_array_binary_with(
   resolve_elem: impl FnOnce(u32) -> Option<SqlType>,
 ) -> Result<SqlArray> {
   let (head, rest) = ArrayHead::read(raw)?;
-  let ndim = head.ndims();
+  let ndim = head.ndim();
   if !(0..=6).contains(&ndim) {
     return Err(ProtoError::BadNumber("array dimension", i64::from(ndim)));
   }
