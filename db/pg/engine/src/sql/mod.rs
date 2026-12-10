@@ -157,6 +157,8 @@ struct CachedPlan {
   epoch: u64,
   role_id: RoleId,
   bypass_rls: bool,
+  /// Session `TimeZone` the plan was bound and folded under.
+  time_zone: String,
   plan: Rc<PlanIr>,
   point_fast: Option<Rc<PointSelectFastPlan>>,
   point_update: Option<Rc<PointUpdateFastPlan>>,

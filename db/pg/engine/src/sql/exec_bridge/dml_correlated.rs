@@ -39,7 +39,8 @@ pub(crate) async fn build_dml_correlated(
   );
   let mut compiler = Compiler::<PgDialect, PgSysViewProvider, _>::new_rc(Rc::clone(&plan_rc), leaf)
     .with_param_li(param_li.to_vec())
-    .with_cte_state(cte_state.clone());
+    .with_cte_state(cte_state.clone())
+    .with_effect(Rc::clone(&ctx.effect));
   if let Some(host) = sys_host {
     compiler = compiler.with_sys_host(host);
   }

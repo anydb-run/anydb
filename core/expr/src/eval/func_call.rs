@@ -201,6 +201,7 @@ pub(crate) fn call<'a>(
     | FuncId::DateTruncTz
     | FuncId::DateTruncInterval
     | FuncId::DatePart
+    | FuncId::DatePartTs
     | FuncId::Extract
     | FuncId::ExtractTs
     | FuncId::Age

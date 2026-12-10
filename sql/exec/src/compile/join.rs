@@ -73,10 +73,20 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     };
     let left = self.build(join.left)?;
     let mut out_ty = left.schema().to_vec();
-    // Build once to learn the right-side schema; this template is discarded.
-    let template = self.build(right)?;
-    let right_width = template.schema().len();
-    out_ty.extend_from_slice(template.schema());
+    // A table function evaluates its arguments against the current left row,
+    // so building it here would run it with an empty outer scope. Derive the
+    // template schema from bound column metadata instead and defer the call to
+    // `LateralJoinExec`.
+    let plan_ref = PlanIr::as_ref(&self.plan);
+    let right_ty = if subtree_has_table_func(&plan_ref, right) {
+      self.lateral_schema(&plan_ref, right)?
+        .unwrap_or_else(|| vec![SqlType::Unknown; self.plan_width(right).unwrap_or(0)])
+    } else {
+      // Build once to learn the right-side schema; this template is discarded.
+      self.build(right)?.schema().to_vec()
+    };
+    let right_width = right_ty.len();
+    out_ty.extend_from_slice(&right_ty);
     let outer: OuterRowCell = Rc::new(RefCell::new(Vec::new()));
     let plan = Rc::clone(&self.plan);
     let leaf = Rc::clone(&self.leaf);
@@ -84,6 +94,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     let on = join.on;
     let param_li = self.param_li.clone();
     let sys_host = self.sys_host.clone();
+    let effect = self.effect.clone();
     let cte_state = self.cte_state.clone();
     let sequence_state = self.sequence_state.clone();
     let spill = SpillCfg {
@@ -99,6 +110,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         SharedCfg {
           param_li: param_li.clone(),
           sys_host: sys_host.clone(),
+      effect: effect.clone(),
           cte_state: cte_state.clone(),
           spill: spill.clone(),
           sequence_state: sequence_state.clone(),
@@ -136,6 +148,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     let step_ty = out_ty.clone();
     let param_li = self.param_li.clone();
     let sys_host = self.sys_host.clone();
+    let effect = self.effect.clone();
     let cte_state = self.cte_state.clone();
     let sequence_state = self.sequence_state.clone();
     let spill = SpillCfg {
@@ -153,6 +166,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         SharedCfg {
           param_li: param_li.clone(),
           sys_host: sys_host.clone(),
+      effect: effect.clone(),
           cte_state: cte_state.clone(),
           spill: spill.clone(),
           sequence_state: sequence_state.clone(),
@@ -528,51 +542,6 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     }))
   }
 
-  fn plan_width(&self, id: PlanId) -> Option<usize> {
-    if let Some(hierarchy) = self.plan.hierarchy_of(id) {
-      return Some(hierarchy.out_width());
-    }
-    if let Some(sequence) = self.plan.sequence_of(id) {
-      return self
-        .plan_width(sequence.input)
-        .map(|width| width.saturating_add(sequence.width()));
-    }
-    let node = self.plan.node(id)?;
-    match node {
-      PlanNode::SingleRow => Some(0),
-      PlanNode::Scan(scan) => {
-        Some((scan.col_li.end - scan.col_li.start) as usize + scan.sys_col_li.len())
-      }
-      PlanNode::IndexScan(scan) => Some((scan.col_li.end - scan.col_li.start) as usize),
-      PlanNode::Values(node) => Some(node.col_len as usize),
-      PlanNode::TableFunc(tf) => Some(tf.col_len as usize),
-      PlanNode::Filter { input, .. }
-      | PlanNode::Limit { input, .. }
-      | PlanNode::Distinct { input, .. }
-      | PlanNode::Sort { input, .. }
-      | PlanNode::Lateral { input, .. }
-      | PlanNode::CteRef(input) => self.plan_width(*input),
-      PlanNode::Project { item_li, .. } => Some((item_li.end - item_li.start) as usize),
-      PlanNode::Aggregate(agg) => Some(
-        (agg.group_li.end - agg.group_li.start) as usize
-          + (agg.agg_li.end - agg.agg_li.start) as usize,
-      ),
-      PlanNode::Window(win) => {
-        Some(win.input_col_len as usize + (win.window_li.end - win.window_li.start) as usize)
-      }
-      PlanNode::Join(join) => Some(self.plan_width(join.left)? + self.plan_width(join.right)?),
-      PlanNode::SetOp { left, .. } => self.plan_width(*left),
-      PlanNode::ViewScan(_)
-      | PlanNode::SysViewScan(_)
-      | PlanNode::Insert(_)
-      | PlanNode::Update(_)
-      | PlanNode::Delete(_)
-      | PlanNode::Merge(_)
-      | PlanNode::Copy(_)
-      | PlanNode::Ddl(_)
-      | PlanNode::Explain(_) => None,
-    }
-  }
 
   /// Splits conjunctive `ON` predicates into hash keys and residual filters.
   ///

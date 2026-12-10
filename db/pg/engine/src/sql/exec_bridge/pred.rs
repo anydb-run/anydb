@@ -106,6 +106,7 @@ pub(super) fn eval_const_expr(
 ) -> Option<OwnedDatum> {
   let mut env = EvalEnv::<NoSysViewProvider>::pg();
   env.now_micro = now_micro;
+  env.effect = slot.effect.as_deref();
   eval_expr_env(plan, expr, &[], slot, env).ok()
 }
 

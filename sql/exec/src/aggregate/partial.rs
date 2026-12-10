@@ -272,7 +272,13 @@ fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi>(
         } else {
           fraction_expr.eval_in(row, ctx)?
         };
-        slot.feed_percentile(value.as_ref(), to_f64(&fraction)?)?;
+        // A SQL `NULL` fraction yields a `NULL` result, not a type error.
+        let fraction = if fraction.is_null() {
+          None
+        } else {
+          Some(to_f64(&fraction)?)
+        };
+        slot.feed_percentile(value.as_ref(), fraction)?;
       } else if agg.func == AggFunc::StringAgg {
         let delim = match &agg.delim {
           Some(delim_expr) => {
@@ -379,6 +385,35 @@ fn group_value_li(row: &[OwnedDatum], set: &[usize]) -> Result<Vec<OwnedDatum>> 
     out.push(row.get(*col).cloned().unwrap_or(OwnedDatum::Null));
   }
   Ok(out)
+}
+
+/// Validates the direct fraction of an empty ordered-set percentile group.
+///
+/// The direct argument is a group-level constant, so a global aggregate over
+/// zero rows still reports an out-of-range or `NaN` fraction.
+pub(crate) fn init_empty_percentile<D: SqlDialect, P: SysViewHostSpi>(
+  agg_li: &[AggSpec],
+  state: &mut GroupState,
+  ctx: &ExecContext<D, P>,
+) -> Result<()> {
+  for (index, agg) in agg_li.iter().enumerate() {
+    if !matches!(agg.func, AggFunc::PercentileCont | AggFunc::PercentileDisc) {
+      continue;
+    }
+    let Some(expr) = &agg.delim else {
+      continue;
+    };
+    let value = expr.eval_in(&[], ctx)?;
+    let fraction = if value.is_null() {
+      None
+    } else {
+      Some(to_f64(&value)?)
+    };
+    if let Some(slot) = state.state_li.get_mut(index) {
+      slot.set_percentile_fraction(fraction)?;
+    }
+  }
+  Ok(())
 }
 
 fn to_f64(value: &OwnedDatum) -> Result<f64> {

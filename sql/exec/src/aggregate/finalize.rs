@@ -10,11 +10,12 @@ impl AggState {
     func: AggFunc,
     ty: SqlType,
     order_li: &[AggOrderKey],
+    within_group_dir: Option<SortDir>,
   ) -> Result<OwnedDatum> {
     if matches!(func, AggFunc::PercentileCont | AggFunc::PercentileDisc)
       && let Self::Percentile { fraction, item_li } = self
     {
-      return percentile_value(func, *fraction, item_li);
+      return percentile_value(func, *fraction, item_li, within_group_dir);
     }
     if matches!(func, AggFunc::BitAnd | AggFunc::BitOr) {
       let value = match self {
@@ -244,7 +245,9 @@ impl AggState {
           .var_samp()
           .map_or(OwnedDatum::Null, OwnedDatum::Float8),
       },
-      Self::Percentile { fraction, item_li } => percentile_value(func, *fraction, item_li)?,
+      Self::Percentile { fraction, item_li } => {
+        percentile_value(func, *fraction, item_li, None)?
+      }
       Self::JsonbAgg { item_li } => {
         if item_li.is_empty() {
           OwnedDatum::Null
@@ -307,16 +310,33 @@ impl AggState {
 }
 
 /// Computes an ordered-set percentile over the collected non-null values.
+///
+/// A `NULL` fraction yields `NULL` without a type error. A non-null fraction
+/// must lie in `[0, 1]`; that check already ran when the fraction was fed to
+/// every input row and when an empty group was initialized.
 fn percentile_value(
   func: AggFunc,
-  fraction: f64,
+  fraction: Option<f64>,
   item_li: &[OwnedDatum],
+  dir: Option<SortDir>,
 ) -> Result<OwnedDatum> {
+  let Some(fraction) = fraction else {
+    return Ok(OwnedDatum::Null);
+  };
   if item_li.is_empty() {
     return Ok(OwnedDatum::Null);
   }
   let mut value_li: Vec<&OwnedDatum> = item_li.iter().collect();
-  value_li.sort_by(|left, right| cmp_datum(left, right));
+  // The `WITHIN GROUP` direction orders the collected values; `NULL` inputs
+  // are excluded, so a `NULLS` placement never reaches this sort.
+  value_li.sort_by(|left, right| {
+    let order = cmp_datum(left, right);
+    if dir == Some(SortDir::Desc) {
+      order.reverse()
+    } else {
+      order
+    }
+  });
   let len = value_li.len();
   if func == AggFunc::PercentileDisc {
     // The first value whose cumulative distribution reaches the fraction.
@@ -328,14 +348,102 @@ fn percentile_value(
   let rank = fraction * (len as f64 - 1.0);
   let low = rank.floor() as usize;
   let high = rank.ceil() as usize;
-  let low_value = to_f64(value_li[low])?;
   if low == high {
-    return Ok(OwnedDatum::Float8(low_value));
+    return Ok(value_li[low].clone());
   }
+  let proportion = rank - low as f64;
+  if let OwnedDatum::Interval(low_value) = value_li[low]
+    && let OwnedDatum::Interval(high_value) = value_li[high]
+  {
+    return Ok(OwnedDatum::Interval(interval_lerp(
+      low_value,
+      high_value,
+      proportion,
+    )?));
+  }
+  let low_value = to_f64(value_li[low])?;
   let high_value = to_f64(value_li[high])?;
   Ok(OwnedDatum::Float8(
-    low_value + (high_value - low_value) * (rank - low as f64),
+    low_value + (high_value - low_value) * proportion,
   ))
+}
+
+/// PostgreSQL `interval_lerp`: `low + (high - low) * proportion`.
+fn interval_lerp(low: &SqlInterval, high: &SqlInterval, proportion: f64) -> Result<SqlInterval> {
+  let diff = SqlInterval {
+    month: high
+      .month
+      .checked_sub(low.month)
+      .ok_or(Error::Invalid("interval percentile overflow"))?,
+    day: high
+      .day
+      .checked_sub(low.day)
+      .ok_or(Error::Invalid("interval percentile overflow"))?,
+    micro: high
+      .micro
+      .checked_sub(low.micro)
+      .ok_or(Error::Invalid("interval percentile overflow"))?,
+  };
+  let scaled = scale_interval(&diff, proportion)?;
+  Ok(SqlInterval {
+    month: low
+      .month
+      .checked_add(scaled.month)
+      .ok_or(Error::Invalid("interval percentile overflow"))?,
+    day: low
+      .day
+      .checked_add(scaled.day)
+      .ok_or(Error::Invalid("interval percentile overflow"))?,
+    micro: low
+      .micro
+      .checked_add(scaled.micro)
+      .ok_or(Error::Invalid("interval percentile overflow"))?,
+  })
+}
+
+/// Multiplies an interval by a finite factor, cascading fractional units
+/// exactly like PostgreSQL `interval_mul`.
+fn scale_interval(interval: &SqlInterval, factor: f64) -> Result<SqlInterval> {
+  if !factor.is_finite() {
+    return Err(Error::Invalid("interval percentile overflow"));
+  }
+  let month_total = f64::from(interval.month) * factor;
+  let month = month_total.trunc();
+  let day_product = f64::from(interval.day) * factor;
+  let day_base = day_product.trunc();
+  let month_day = ((month_total - month) * 30.0).round_ties_even();
+  let mut sec_total =
+    ((day_product - day_base + month_day - month_day.trunc()) * 86_400.0).round_ties_even();
+  let mut day = day_base + month_day.trunc();
+  if sec_total.abs() >= 86_400.0 {
+    let whole = (sec_total / 86_400.0).trunc();
+    day += whole;
+    sec_total -= whole * 86_400.0;
+  }
+  let micro = (interval.micro as f64 * factor + sec_total * 1_000_000.0).round_ties_even();
+  Ok(SqlInterval {
+    month: fit_i32(month)?,
+    day: fit_i32(day)?,
+    micro: fit_i64(micro)?,
+  })
+}
+
+/// Truncates a finite float to `i32`, reporting out-of-range instead of
+/// saturating.
+fn fit_i32(value: f64) -> Result<i32> {
+  if !value.is_finite() || value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
+    return Err(Error::Invalid("interval percentile"));
+  }
+  Ok(value as i32)
+}
+
+/// Truncates a finite float to `i64`, reporting out-of-range instead of
+/// saturating.
+fn fit_i64(value: f64) -> Result<i64> {
+  if !value.is_finite() || value < i64::MIN as f64 || value >= -(i64::MIN as f64) {
+    return Err(Error::Invalid("interval percentile"));
+  }
+  Ok(value as i64)
 }
 
 /// Accumulated item carrying its aggregate-local sort key.

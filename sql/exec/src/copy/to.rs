@@ -9,6 +9,9 @@ pub struct CopyToExec {
   delimiter: u8,
   null_str: String,
   out_ty: Vec<SqlType>,
+  /// Declared types of the input columns, needed to render `timestamptz` in
+  /// the session zone.
+  col_ty_li: Vec<SqlType>,
   done: bool,
 }
 
@@ -16,6 +19,7 @@ impl CopyToExec {
   /// Creates a `COPY TO` operator over one child pipeline.
   pub fn new(input: Box<PhysExec>, format: CopyFormat) -> Self {
     Self {
+      col_ty_li: input.schema().to_vec(),
       input,
       format,
       delimiter: format.delimiter(),
@@ -69,15 +73,19 @@ impl CopyToExec {
       if row_li.is_empty() {
         continue;
       }
+      let time_zone = ctx
+        .effect()
+        .and_then(|effect| effect.borrow().time_zone());
       let mut payload = String::new();
       for row in &row_li {
-        format_copy_row(
-          row,
-          self.format,
-          char::from(self.delimiter),
-          &self.null_str,
-          &mut payload,
-        );
+        let cfg = CopyRowCfg {
+          format: self.format,
+          delimiter: char::from(self.delimiter),
+          null_str: &self.null_str,
+          col_ty_li: &self.col_ty_li,
+          time_zone: time_zone.as_ref(),
+        };
+        format_copy_row(row, &cfg, &mut payload);
       }
       ensure_work_mem(payload.len(), ctx.work_mem)?;
       return Ok(Some(DataChunk::from_row_li(
@@ -105,7 +113,17 @@ impl ExecutorMeta for CopyToExec {
 pub fn copy_to_text(row_li: &[DataRow], delimiter: char) -> String {
   let mut out = String::new();
   for row in row_li {
-    format_copy_row(row, CopyFormat::Text, delimiter, "\\N", &mut out);
+    format_copy_row(
+      row,
+      &CopyRowCfg {
+        format: CopyFormat::Text,
+        delimiter,
+        null_str: "\\N",
+        col_ty_li: &[],
+        time_zone: None,
+      },
+      &mut out,
+    );
   }
   out
 }
@@ -115,46 +133,99 @@ pub fn copy_to_text_row_li(row_li: &[DataRow], delimiter: char) -> Vec<Vec<u8>> 
   let mut out = Vec::with_capacity(row_li.len());
   for row in row_li {
     let mut line = String::new();
-    format_copy_row(row, CopyFormat::Text, delimiter, "\\N", &mut line);
+    format_copy_row(
+      row,
+      &CopyRowCfg {
+        format: CopyFormat::Text,
+        delimiter,
+        null_str: "\\N",
+        col_ty_li: &[],
+        time_zone: None,
+      },
+      &mut line,
+    );
     out.push(line.into_bytes());
   }
   out
 }
 
-/// Formats one row into `out` using the selected wire format.
-fn format_copy_row(
-  row: &[OwnedDatum],
+/// Renders one cell, honoring the session zone for `timestamptz`.
+fn copy_cell_text(value: &OwnedDatum, ty: Option<&SqlType>, zone: Option<&TimeZone>) -> String {
+  if let (Some(SqlType::TimestampTz), OwnedDatum::Timestamp(stamp)) = (ty, value) {
+    return timestamptz_text(*stamp, zone);
+  }
+  datum_text(value)
+}
+
+/// `timestamptz` output as `YYYY-MM-DD HH:MM:SS[.ffffff]±HH[:MM[:SS]]`.
+fn timestamptz_text(stamp: Timestamp, zone: Option<&TimeZone>) -> String {
+  let offset = zone.map_or(0, |zone| zone.to_offset(stamp).seconds());
+  let local_micro = stamp
+    .as_microsecond()
+    .saturating_add(i64::from(offset).saturating_mul(1_000_000));
+  let micro = Timestamp::from_microsecond(local_micro)
+    .map_or(stamp.as_microsecond(), |local| local.as_microsecond());
+  let day = i32::try_from(micro.div_euclid(MICRO_PER_DAY)).unwrap_or_default();
+  let rem = micro.rem_euclid(MICRO_PER_DAY);
+  let mut out = String::with_capacity(32);
+  let _ = write_date(&mut out, day);
+  out.push(' ');
+  let _ = write_time(&mut out, rem);
+  push_copy_offset(&mut out, offset);
+  out
+}
+
+/// Appends one numeric UTC offset, such as `+08` or `-05:30`.
+fn push_copy_offset(out: &mut String, offset: i32) {
+  let sign = if offset < 0 { '-' } else { '+' };
+  let abs = offset.unsigned_abs();
+  let hour = abs / 3_600;
+  let minute = (abs % 3_600) / 60;
+  let sec = abs % 60;
+  let _ = write!(out, "{sign}{hour:02}");
+  if minute != 0 || sec != 0 {
+    let _ = write!(out, ":{minute:02}");
+  }
+  if sec != 0 {
+    let _ = write!(out, ":{sec:02}");
+  }
+}
+
+/// Per-statement text formatting settings shared by every row.
+struct CopyRowCfg<'a> {
   format: CopyFormat,
   delimiter: char,
-  null_str: &str,
-  out: &mut String,
-) {
-  match format {
-    CopyFormat::Csv => format_copy_csv_row(row, delimiter, null_str, out),
-    CopyFormat::Text | CopyFormat::Binary => {
-      format_copy_text_row(row, delimiter, null_str, out);
-    }
+  null_str: &'a str,
+  col_ty_li: &'a [SqlType],
+  time_zone: Option<&'a TimeZone>,
+}
+
+/// Formats one row into `out` using the selected wire format.
+fn format_copy_row(row: &[OwnedDatum], cfg: &CopyRowCfg<'_>, out: &mut String) {
+  match cfg.format {
+    CopyFormat::Csv => format_copy_csv_row(row, cfg, out),
+    CopyFormat::Text | CopyFormat::Binary => format_copy_text_row(row, cfg, out),
   }
 }
 
 /// Formats one row as PostgreSQL text format.
-fn format_copy_text_row(row: &[OwnedDatum], delimiter: char, null_str: &str, out: &mut String) {
+fn format_copy_text_row(row: &[OwnedDatum], cfg: &CopyRowCfg<'_>, out: &mut String) {
   for (index, value) in row.iter().enumerate() {
     if index != 0 {
-      out.push(delimiter);
+      out.push(cfg.delimiter);
     }
     if value.is_null() {
-      out.push_str(null_str);
+      out.push_str(cfg.null_str);
       continue;
     }
-    let text = datum_text(value);
+    let text = copy_cell_text(value, cfg.col_ty_li.get(index), cfg.time_zone);
     for ch in text.chars() {
       match ch {
         '\\' => out.push_str("\\\\"),
         '\n' => out.push_str("\\n"),
         '\r' => out.push_str("\\r"),
         '\t' => out.push_str("\\t"),
-        value if value == delimiter => {
+        value if value == cfg.delimiter => {
           out.push('\\');
           out.push(value);
         }
@@ -170,20 +241,20 @@ fn format_copy_text_row(row: &[OwnedDatum], delimiter: char, null_str: &str, out
 /// A field is quoted when it contains the delimiter, a double quote, `\r`,
 /// `\n`, or exactly matches the configured `NULL` token. Embedded double
 /// quotes are doubled, and a SQL `NULL` is emitted as the raw marker.
-fn format_copy_csv_row(row: &[OwnedDatum], delimiter: char, null_str: &str, out: &mut String) {
+fn format_copy_csv_row(row: &[OwnedDatum], cfg: &CopyRowCfg<'_>, out: &mut String) {
   for (index, value) in row.iter().enumerate() {
     if index != 0 {
-      out.push(delimiter);
+      out.push(cfg.delimiter);
     }
     if value.is_null() {
-      out.push_str(null_str);
+      out.push_str(cfg.null_str);
       continue;
     }
-    let text = datum_text(value);
-    let needs_quote = text == null_str
+    let text = copy_cell_text(value, cfg.col_ty_li.get(index), cfg.time_zone);
+    let needs_quote = text == cfg.null_str
       || text
         .chars()
-        .any(|ch| ch == delimiter || ch == '"' || ch == '\r' || ch == '\n');
+        .any(|ch| ch == cfg.delimiter || ch == '"' || ch == '\r' || ch == '\n');
     if !needs_quote {
       out.push_str(text.as_str());
       continue;

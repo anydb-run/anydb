@@ -13,6 +13,7 @@ use phf::phf_map;
 use super::Binder;
 
 mod agg;
+mod agg_util;
 mod func;
 mod literal;
 mod operator;

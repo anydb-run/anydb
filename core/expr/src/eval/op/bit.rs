@@ -24,24 +24,30 @@ pub(super) fn cast_to_bit<'a>(
     Datum::Text(text) => {
       // PostgreSQL accepts a hexadecimal spelling introduced by `x`/`X`, so
       // the common `('x' || md5(...))::bit(64)` idiom expands each digit to
-      // four bits before the width rule applies.
+      // four bits before the width rule applies. Surrounding ASCII blanks are
+      // ignored before the marker is recognized.
+      let trimmed = text.trim_matches(|ch: char| ch.is_ascii_whitespace());
       let hex_bit;
-      let bits = if let Some(hex) = text.strip_prefix(['x', 'X']) {
-        hex_bit = hex_to_bits(hex).ok_or(Error::InvalidCast {
+      let (bit_str, from_hex) = if let Some(hex) = trimmed.strip_prefix(['x', 'X']) {
+        hex_bit = hex_to_bit(hex).ok_or(Error::InvalidCast {
           from: "text",
           to: to.name(),
         })?;
-        hex_bit.as_str()
+        (hex_bit.as_str(), true)
       } else {
-        text
+        (trimmed, false)
       };
-      if bits.is_empty() || !bits.bytes().all(|byte| matches!(byte, b'0' | b'1')) {
+      // An empty hexadecimal string is a valid zero-length bit value; empty
+      // plain text is not, matching PostgreSQL's `bit` input rules.
+      if (!from_hex && bit_str.is_empty())
+        || !bit_str.bytes().all(|byte| matches!(byte, b'0' | b'1'))
+      {
         return Err(Error::InvalidCast {
           from: "text",
           to: to.name(),
         });
       }
-      let rendered = fit_bit_text(bits, to, width)?;
+      let rendered = fit_bit_text(bit_str, to, width)?;
       Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
     other => {
@@ -63,10 +69,9 @@ pub(super) fn cast_to_bit<'a>(
 }
 
 /// Expands hexadecimal digits to their most-significant-first bit spelling.
-fn hex_to_bits(hex: &str) -> Option<String> {
-  if hex.is_empty() {
-    return None;
-  }
+///
+/// An empty string is accepted and expands to a zero-length bit value.
+fn hex_to_bit(hex: &str) -> Option<String> {
   let mut out = String::with_capacity(hex.len().saturating_mul(4));
   for byte in hex.bytes() {
     let nibble = match byte {

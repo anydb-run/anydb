@@ -40,8 +40,15 @@ impl<C: CatalogView> Binder<'_, C> {
       }
       None => match self.ty_of(value).sql_type {
         SqlType::Interval => (FuncId::DateTruncInterval, SqlType::Interval, value, None),
+        // `timestamptz` is the preferred datetime type, so a bare `date`
+        // resolves to the zone-aware overload just like PostgreSQL. The cast
+        // interprets the date as midnight in the session zone.
         SqlType::TimestampTz => (FuncId::DateTrunc, SqlType::TimestampTz, value, None),
-        SqlType::Timestamp | SqlType::Date | SqlType::Unknown => {
+        SqlType::Date => {
+          let value = self.cast_expr(value, SqlType::TimestampTz, CastContext::Implicit)?;
+          (FuncId::DateTrunc, SqlType::TimestampTz, value, None)
+        }
+        SqlType::Timestamp | SqlType::Unknown => {
           let value = self.cast_expr(value, SqlType::Timestamp, CastContext::Implicit)?;
           (FuncId::DateTruncTs, SqlType::Timestamp, value, None)
         }
@@ -109,6 +116,45 @@ impl<C: CatalogView> Binder<'_, C> {
       },
     )?;
     self.canonicalize(node, "pg_catalog.extract")?;
+    Ok(node)
+  }
+
+  /// Binds `date_part(field, value)`, selecting the zone-sensitive runtime
+  /// variant from the argument type.
+  pub(super) fn bind_date_part(&mut self, arg_id_li: Vec<ExprId>) -> Result<ExprId> {
+    if arg_id_li.len() != 2 {
+      return Err(Error::UndefinedFunction {
+        name: String::from("date_part"),
+        arg_li: String::new(),
+      });
+    }
+    let field = arg_id_li
+      .first()
+      .copied()
+      .ok_or_else(|| Error::Internal("date_part field vanished"))?;
+    let field = self.cast_expr(field, SqlType::Text, CastContext::Assignment)?;
+    let value = arg_id_li
+      .get(1)
+      .copied()
+      .ok_or_else(|| Error::Internal("date_part value vanished"))?;
+    let func = if self.ty_of(value).sql_type == SqlType::Timestamp {
+      FuncId::DatePartTs
+    } else {
+      FuncId::DatePart
+    };
+    let nullable = self.ty_of(value).nullable;
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.push(field);
+    self.plan.expr_arg_li.push(value);
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    let node = self.make_expr(
+      ExprNode::FuncCall { id: func, arg_li },
+      ExprTy {
+        sql_type: SqlType::Float8,
+        nullable,
+      },
+    )?;
+    self.canonicalize(node, "pg_catalog.date_part")?;
     Ok(node)
   }
 }

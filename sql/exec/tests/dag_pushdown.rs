@@ -374,6 +374,7 @@ fn partial_aggregate_lowers_to_a_streamed_aggregation() -> TestResult {
     distinct: false,
     filter: None,
     order_li: 0..0,
+    within_group_dir: None,
   }];
   plan.agg_ref_li = vec![0];
   let mut pushdown = pushdown_with(vec![
@@ -626,6 +627,7 @@ fn partial_average_compiles_with_the_wire_expanded_width() -> TestResult {
     distinct: false,
     filter: None,
     order_li: 0..0,
+    within_group_dir: None,
   }];
   plan.agg_ref_li = vec![0];
   let mut pushdown = pushdown_with(vec![

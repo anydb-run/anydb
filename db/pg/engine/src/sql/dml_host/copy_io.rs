@@ -104,7 +104,12 @@ pub(super) async fn run_copy(
         binary: format == CopyFormat::Binary,
         col_format_li,
       },
-      stream: CopyOutStream::new(exec, format, !bridge.explicit_txn),
+      stream: CopyOutStream::new(
+        exec,
+        format,
+        !bridge.explicit_txn,
+        Rc::clone(&bridge.effect),
+      ),
     }),
   })
 }

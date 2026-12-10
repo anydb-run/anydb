@@ -450,7 +450,8 @@ pub(super) fn compile_plan_rc_with_spi(
   );
   let mut compiler = Compiler::<PgDialect, PgSysViewProvider, _>::new_rc(Rc::clone(&plan_rc), leaf)
     .with_param_li(param_li.to_vec())
-    .with_cte_state(cte_state);
+    .with_cte_state(cte_state)
+    .with_effect(Rc::clone(&ctx.effect));
   if let Some(outer) = outer {
     compiler = compiler.with_outer_shared(outer);
   }
