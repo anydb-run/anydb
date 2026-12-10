@@ -2,6 +2,7 @@
 
 use core::cell::{Cell, OnceCell};
 
+use anydb_kv::{KvBackend, KvClient};
 use anydb_sysview::{GucWrite, SequenceState};
 
 use super::{
@@ -32,17 +33,17 @@ pub(super) type KeySpanLi = Vec<KeySpan>;
 pub(crate) type GucUpdateLi = Rc<RefCell<Vec<GucWrite>>>;
 
 /// Shared execution inputs passed from the session into query compilation.
-pub(crate) struct BridgeCtx<'a> {
-  pub engine: &'a EngineCtx,
+pub(crate) struct BridgeCtx<'a, B: KvClient = KvBackend> {
+  pub engine: &'a EngineCtx<B>,
   /// Shared engine handle used to build detached routine hosts.
-  pub engine_rc: Rc<EngineCtx>,
+  pub engine_rc: Rc<EngineCtx<B>>,
   pub auth: &'a SessionIdentity,
   /// Owned identity snapshot used to build detached routine hosts.
   pub auth_clone: SessionIdentity,
   /// Immutable login role name exposed as `session_user` after `SET ROLE`.
   pub login_role_name: &'a str,
   pub bypass_rls: bool,
-  pub txn: Rc<Mutex<SqlTxn>>,
+  pub txn: Rc<Mutex<SqlTxn<B>>>,
   pub overlay_empty: bool,
   /// Whether the statement runs inside a client `BEGIN` block.
   ///
@@ -94,10 +95,10 @@ pub(crate) struct BridgeCtx<'a> {
   pub tier2_id: u64,
 }
 
-impl BridgeCtx<'_> {
+impl<B: KvClient> BridgeCtx<'_, B> {
   /// Builds a live routine host over this bridge when a catalog is available.
-  pub(crate) fn routine_host(&self) -> Option<EmbedRoutineHost> {
-    HostReq::from_bridge(self).map(EmbedRoutineHost::new)
+  pub(crate) fn routine_host(&self) -> Option<EmbedRoutineHost<B>> {
+    HostReq::<B>::from_bridge(self).map(EmbedRoutineHost::<B>::new)
   }
 
   pub fn table_meta(&self, table_id: TableId) -> PgResult<TableMeta> {
@@ -106,8 +107,8 @@ impl BridgeCtx<'_> {
 }
 
 /// Compiles and pulls one query plan through `TiKvPushdownSplitter` + `anydb_exec`.
-pub(crate) async fn execute_query_plan(
-  ctx: &BridgeCtx<'_>,
+pub(crate) async fn execute_query_plan<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan: &PlanIr,
   param_li: Vec<OwnedDatum>,
   root_override: Option<PlanId>,
@@ -125,8 +126,8 @@ pub(crate) async fn execute_query_plan(
 }
 
 /// Compiles and pulls one subplan or query plan with optional enclosing row and CTE state.
-pub(crate) async fn execute_query_plan_with_cte(
-  ctx: &BridgeCtx<'_>,
+pub(crate) async fn execute_query_plan_with_cte<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan: &PlanIr,
   param_li: Vec<OwnedDatum>,
   root_override: Option<PlanId>,
@@ -164,10 +165,10 @@ pub(crate) async fn execute_query_plan_with_cte(
 /// The C-ABI `SPI_execute` callback is armed only for plans that invoke an
 /// extension function; `LANGUAGE sql` routines evaluate through their bound
 /// expression plans and never need it.
-pub(crate) async fn prepare_exec_host(
-  ctx: &BridgeCtx<'_>,
+pub(crate) async fn prepare_exec_host<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
-) -> PgResult<(Option<Rc<PgHost>>, Option<Rc<RefCell<SpiCache>>>)> {
+) -> PgResult<(Option<Rc<PgHost>>, Option<Rc<RefCell<SpiCache<B>>>>)> {
   let spi_cache = if plan_uses_ext(plan) {
     // An extension call must resolve against the real snapshot; a fabricated
     // empty catalog would silently hide the table it needs.
@@ -208,16 +209,16 @@ pub(super) type ChunkOutcome = Result<Option<DataChunk>, ExecError>;
 /// state machine would reserve that much stack per poll. The helper creates and
 /// boxes the future on its own frame, so callers only hold an 8-byte pointer.
 #[inline(never)]
-pub(super) fn next_chunk_fut<'a>(
-  exec: &'a mut PhysExec,
-  ctx: &'a mut ExecContext<PgDialect, PgSysViewProvider>,
+pub(super) fn next_chunk_fut<'a, B: KvClient>(
+  exec: &'a mut PhysExec<B>,
+  ctx: &'a mut ExecContext<PgDialect, PgSysViewProvider, B>,
 ) -> Pin<Box<impl Future<Output = ChunkOutcome> + 'a>> {
   Box::pin(exec.next_chunk(ctx))
 }
 
 /// Compiles and pulls a shared query plan without cloning [`PlanIr`].
-pub(crate) async fn execute_query_plan_rc(
-  ctx: &BridgeCtx<'_>,
+pub(crate) async fn execute_query_plan_rc<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
   param_li: Vec<OwnedDatum>,
   dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
@@ -225,8 +226,8 @@ pub(crate) async fn execute_query_plan_rc(
   execute_query_plan_rc_outer(ctx, plan_rc, param_li, dag_stat, None, None).await
 }
 
-async fn execute_query_plan_rc_outer(
-  ctx: &BridgeCtx<'_>,
+async fn execute_query_plan_rc_outer<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
   param_li: Vec<OwnedDatum>,
   dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
@@ -270,7 +271,7 @@ async fn execute_query_plan_rc_outer(
         sql_srf: sql_srf.clone(),
       };
       let mut exec = compile_plan_rc_with_spi(ctx, Rc::clone(&plan_rc), &param_li, compile_cfg)?;
-      let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget)
+      let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider, B>::new_in(ctx.budget)
         .with_abort(ctx.abort.clone())
         .with_effect(Rc::clone(&ctx.effect));
       // Every operator of the statement observes the same `now()`.
@@ -315,14 +316,17 @@ async fn execute_query_plan_rc_outer(
   .await
 }
 
+/// Optional pipeline operator produced by a leaf builder.
+type OptionalExec<B> = Option<Box<PhysExec<B>>>;
+
 /// Executes a scan over an ephemeral mounted trigger transition table.
-pub(super) fn transition_scan_exec(
+pub(super) fn transition_scan_exec<B: KvClient>(
   map: &TransitionTableMap,
   plan_rc: &Rc<PlanIr>,
   param_owned: &[OwnedDatum],
   plan: &PlanRef<'_>,
   scan: &anydb_plan::ScanNode,
-) -> Result<Option<Box<PhysExec>>, ExecError> {
+) -> Result<OptionalExec<B>, ExecError> {
   let Some((meta, row_li)) = map.get(&scan.table_id) else {
     return Ok(None);
   };
@@ -378,7 +382,7 @@ pub(super) fn transition_scan_exec(
   Ok(Some(Box::new(exec)))
 }
 
-/// Compiles `plan_rc` into a [`PhysExec`] tree backed by live `EngineCtx` leaves.
+/// Compiles `plan_rc` into a [`PhysExec<B>`] tree backed by live `EngineCtx` leaves.
 /// Session state and optimizer products passed to one plan compilation.
 pub(super) struct PlanCompileCfg {
   /// Optional PL/SQL and system-view host.
@@ -395,12 +399,12 @@ pub(super) struct PlanCompileCfg {
   pub(super) sql_srf: SqlSrfMap,
 }
 
-pub(super) fn compile_plan_rc_with_spi(
-  ctx: &BridgeCtx<'_>,
+pub(super) fn compile_plan_rc_with_spi<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
   param_li: &[OwnedDatum],
   cfg: PlanCompileCfg,
-) -> PgResult<PhysExec> {
+) -> PgResult<PhysExec<B>> {
   let PlanCompileCfg {
     sys_host,
     cte_state,
@@ -448,9 +452,10 @@ pub(super) fn compile_plan_rc_with_spi(
     sys_host.clone(),
     gin.cand_map,
   );
-  let mut compiler = Compiler::<PgDialect, PgSysViewProvider, _>::new_rc(Rc::clone(&plan_rc), leaf)
-    .with_param_li(param_li.to_vec())
-    .with_cte_state(cte_state);
+  let mut compiler =
+    Compiler::<PgDialect, PgSysViewProvider, _, B>::new_rc(Rc::clone(&plan_rc), leaf)
+      .with_param_li(param_li.to_vec())
+      .with_cte_state(cte_state);
   if let Some(outer) = outer {
     compiler = compiler.with_outer_shared(outer);
   }
@@ -473,8 +478,8 @@ pub(super) fn compile_plan_rc_with_spi(
 /// shape-changing `Projection` or a `PartialAgg` ends the pushed prefix: the
 /// scan, predicates and any earlier operator still reach TiKV, while the local
 /// operator keeps producing the final shape.
-pub(super) fn build_scan_dag_map(
-  ctx: &BridgeCtx<'_>,
+pub(super) fn build_scan_dag_map<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan_rc: &Rc<PlanIr>,
   leaf_li: &[LeafPushdown],
 ) -> PgResult<HashMap<PlanId, CompiledDag>> {
@@ -488,8 +493,8 @@ pub(super) fn build_scan_dag_map(
 }
 
 /// Compiles the splitter's DAG of one leaf when its pushed pipeline is safe.
-fn build_scan_dag(
-  ctx: &BridgeCtx<'_>,
+fn build_scan_dag<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan_rc: &Rc<PlanIr>,
   pushdown: &PushdownPlan,
 ) -> PgResult<Option<(PlanId, CompiledDag)>> {
@@ -497,7 +502,7 @@ fn build_scan_dag(
     || !ctx.overlay_empty
     || pushdown.has_join
     || !matches!(pushdown.scan_route, ScanRoute::HotTiKv)
-    || (ctx.engine.tikv_client().is_none() && ctx.engine.copr_client.is_none())
+    || (ctx.engine.real_transport.is_none() && ctx.engine.copr_client.is_none())
   {
     return Ok(None);
   }

@@ -1,9 +1,11 @@
 //! Plugin transaction scope, savepoints and undo.
 
+use anydb_kv::KvClient;
+
 use super::*;
 use crate::plugin_txn::{revert_plugin_undo, revert_plugin_undo_mem};
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Database scope owned by this authenticated session.
   pub(super) fn plugin_scope(&self) -> PluginScope {
     PluginScope::new(self.auth.tenant_id, self.auth.db_id)
@@ -60,8 +62,8 @@ impl EmbedSqlSession {
   }
 }
 /// Restores `SYS_META_EXT` rows touched by `undone_li` to their previous state.
-pub(crate) async fn reconcile_plugin_undo(
-  engine: &EngineCtx,
+pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
+  engine: &EngineCtx<B>,
   undone_li: &[DbUndoOp],
   budget: TimeoutBudget,
 ) {

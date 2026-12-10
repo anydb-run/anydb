@@ -11,6 +11,7 @@ use anydb_exec::{
   collect_all_async, pk_col_li,
 };
 use anydb_expr::Error as ExprError;
+use anydb_kv::KvClient;
 use anydb_mariadb_err::Error as MariaDbError;
 use anydb_plan::{
   BindContext, CatalogView, IrBinder, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
@@ -30,8 +31,8 @@ use crate::{
 type ScanRows = (PlanId, Vec<DataRow>, Vec<SqlType>);
 
 /// Materializes one query plan into flat rows, output types and names.
-pub(crate) async fn materialize(
-  ctx: &QueryCtx<'_>,
+pub(crate) async fn materialize<B: KvClient>(
+  ctx: &QueryCtx<'_, B>,
   stmt: &IrStmt,
 ) -> Result<(Vec<String>, Vec<SqlType>, Vec<DataRow>)> {
   let view = TenantCatalog::new(ctx.dir, ctx.tenant_id);
@@ -117,9 +118,9 @@ fn compile_plan(plan: Rc<PlanIr>, scan_li: Vec<ScanRows>) -> Result<PhysExec> {
 }
 
 /// Reads every base-table scan of `plan` at one statement snapshot.
-async fn read_scan_li(
+async fn read_scan_li<B: KvClient>(
   view: &TenantCatalog<'_>,
-  ctx: &QueryCtx<'_>,
+  ctx: &QueryCtx<'_, B>,
   plan: &PlanIr,
 ) -> Result<Vec<ScanRows>> {
   let mut out = Vec::new();

@@ -3,6 +3,7 @@
 use core::cell::Cell;
 
 use anydb_exec::Error;
+use anydb_kv::KvClient;
 
 use super::{
   exec_bridge::{exec_diag, plan_uses_ext},
@@ -11,13 +12,13 @@ use super::{
   *,
 };
 
-/// Outcome of pulling one batch from a [`PortalStream`].
+/// Outcome of pulling one batch from a [`PortalStream<B>`].
 pub(super) struct StreamPull {
   pub(super) row_li: Vec<Vec<OwnedDatum>>,
   pub(super) suspended: bool,
 }
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Returns whether a planned fast-exec statement should stream through `pull_portal`.
   pub(super) fn is_streamable_select(
     &self,
@@ -53,7 +54,10 @@ impl EmbedSqlSession {
   }
 
   /// Opens a streaming query portal without eagerly pulling any chunks.
-  pub(super) async fn open_portal_stream(&mut self, req: PlanRunReq<'_>) -> PgResult<PortalStream> {
+  pub(super) async fn open_portal_stream(
+    &mut self,
+    req: PlanRunReq<'_>,
+  ) -> PgResult<PortalStream<B>> {
     let PlanRunReq {
       plan,
       col_name_li,
@@ -204,10 +208,10 @@ impl EmbedSqlSession {
     }
   }
 
-  /// Pulls at most one extended-protocol batch from an active [`PortalStream`].
+  /// Pulls at most one extended-protocol batch from an active [`PortalStream<B>`].
   pub(super) async fn pull_portal_stream(
     &mut self,
-    stream: &mut PortalStream,
+    stream: &mut PortalStream<B>,
     max_row: u32,
     budget: TimeoutBudget,
     abort: &AbortToken,
@@ -262,7 +266,7 @@ impl EmbedSqlSession {
   }
 
   /// Finalizes transaction, host state, GUCs and notifications once a stream exhausts.
-  pub(super) async fn finish_portal_stream(&mut self, stream: PortalStream) -> PgResult<String> {
+  pub(super) async fn finish_portal_stream(&mut self, stream: PortalStream<B>) -> PgResult<String> {
     let PortalStream {
       exec,
       exec_ctx,

@@ -1,8 +1,10 @@
 //! `SET` / `RESET` / `SHOW` and session GUC state.
 
+use anydb_kv::KvClient;
+
 use super::{prelude::*, *};
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   pub(super) async fn exec_set(&mut self, sql: &str, budget: TimeoutBudget) -> PgResult<()> {
     let mut rest = sql[3..].trim();
     let lower = rest.to_ascii_lowercase();

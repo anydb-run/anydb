@@ -5,6 +5,7 @@ use std::io::Error as IoError;
 
 use anydb_base::Error as BaseError;
 use anydb_valkey_proto::Error as RespError;
+use anydb_valkey_store::Error as StoreError;
 use thiserror::Error;
 
 /// Valkey server wiring failures.
@@ -19,6 +20,9 @@ pub enum Error {
   /// The transport failed.
   #[error(transparent)]
   Io(#[from] IoError),
+  /// The Valkey metadata store failed.
+  #[error(transparent)]
+  Store(#[from] StoreError),
   /// The listener received a login for another engine.
   #[error("valkey listener received a foreign engine login")]
   ForeignEngine,
@@ -48,6 +52,11 @@ impl From<Error> for BaseError {
       Error::Base(err) => err,
       Error::Resp(err) => err.into(),
       Error::Io(err) => Self::Io(err),
+      Error::Store(err) => match err {
+        StoreError::Base(base) => base,
+        StoreError::Kv(kv) => Self::from(kv),
+        other => Self::Io(IoError::other(other.to_string())),
+      },
       Error::ForeignEngine => Self::Protocol("valkey listener received a foreign engine login"),
       Error::Uds => Self::Unsupported("valkey UDS transport is not wired yet"),
       Error::Resume => Self::Unsupported("valkey idle resumption is not wired yet"),

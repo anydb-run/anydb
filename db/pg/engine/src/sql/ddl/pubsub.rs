@@ -1,5 +1,7 @@
 //! Publication and subscription DDL.
 
+use anydb_kv::KvClient;
+
 use super::{
   context::DdlCtx,
   parse_util::{
@@ -9,8 +11,8 @@ use super::{
 };
 
 /// Creates one publication row and registers it in the directory.
-pub(super) async fn exec_create_publication(
-  ctx: &DdlCtx<'_, '_>,
+pub(super) async fn exec_create_publication<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
   def: &PublicationDef,
 ) -> PgResult<()> {
   let DdlCtx {
@@ -79,8 +81,8 @@ pub(super) async fn exec_create_publication(
 }
 
 /// Creates one subscription row, registers it and starts its worker.
-pub(super) async fn exec_create_subscription(
-  ctx: &DdlCtx<'_, '_>,
+pub(super) async fn exec_create_subscription<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
   def: &SubscriptionDef,
 ) -> PgResult<()> {
   let DdlCtx {
@@ -157,8 +159,8 @@ pub(super) async fn exec_create_subscription(
 }
 
 /// Applies one `ALTER PUBLICATION` action to the stored row.
-pub(super) async fn exec_alter_publication(
-  ctx: &DdlCtx<'_, '_>,
+pub(super) async fn exec_alter_publication<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
   def: &AlterPublication,
 ) -> PgResult<()> {
   let DdlCtx {
@@ -228,8 +230,8 @@ pub(super) async fn exec_alter_publication(
 }
 
 /// Applies one `ALTER SUBSCRIPTION` action to the stored row and its worker.
-pub(super) async fn exec_alter_subscription(
-  ctx: &DdlCtx<'_, '_>,
+pub(super) async fn exec_alter_subscription<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
   def: &AlterSubscription,
 ) -> PgResult<()> {
   let DdlCtx {

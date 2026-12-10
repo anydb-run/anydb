@@ -1,6 +1,7 @@
 //! Incremental portal execution backed by [`PhysExec::pull_portal`].
 
 use anydb_catalog::SchemaFence;
+use anydb_kv::KvClient;
 use hio::sync::AbortToken;
 
 use super::{
@@ -12,9 +13,9 @@ use super::{
 use crate::sql::{GucWrite, dml_host::run_dml_cte};
 
 /// Ownable incremental query state held inside an extended-protocol portal.
-pub(crate) struct PortalStream {
-  pub(crate) exec: PhysExec,
-  pub(crate) exec_ctx: ExecContext<PgDialect, PgSysViewProvider>,
+pub(crate) struct PortalStream<B: KvClient> {
+  pub(crate) exec: PhysExec<B>,
+  pub(crate) exec_ctx: ExecContext<PgDialect, PgSysViewProvider, B>,
   pub(crate) guc_update_li: Rc<RefCell<Vec<GucWrite>>>,
   pub(crate) eval_effect: Rc<RefCell<EvalEffect>>,
   pub(crate) explicit: bool,
@@ -34,14 +35,14 @@ pub(crate) type PortalPullFut<'a> =
   Pin<Box<dyn Future<Output = Result<Option<DataChunk>, ExecError>> + 'a>>;
 
 #[inline(never)]
-pub(crate) fn pull_portal_fut<'a>(
-  exec: &'a mut PhysExec,
-  ctx: &'a mut ExecContext<PgDialect, PgSysViewProvider>,
+pub(crate) fn pull_portal_fut<'a, B: KvClient>(
+  exec: &'a mut PhysExec<B>,
+  ctx: &'a mut ExecContext<PgDialect, PgSysViewProvider, B>,
 ) -> PortalPullFut<'a> {
   Box::pin(exec.pull_portal(ctx))
 }
 
-/// Metadata passed into [`prepare_query_stream_rc`] to construct a [`PortalStream`].
+/// Metadata passed into [`prepare_query_stream_rc`] to construct a [`PortalStream<B>`].
 pub(crate) struct StreamInit {
   pub(crate) explicit: bool,
   pub(crate) max_row: Option<usize>,
@@ -53,13 +54,13 @@ pub(crate) struct StreamInit {
   pub(crate) started: Instant,
 }
 
-/// Compiles a query plan into an incremental [`PortalStream`] without pulling rows yet.
-pub(crate) async fn prepare_query_stream_rc(
-  ctx: &BridgeCtx<'_>,
+/// Compiles a query plan into an incremental [`PortalStream<B>`] without pulling rows yet.
+pub(crate) async fn prepare_query_stream_rc<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
   param_li: Vec<OwnedDatum>,
   init: StreamInit,
-) -> PgResult<PortalStream> {
+) -> PgResult<PortalStream<B>> {
   let (sys_host, _spi_cache) = {
     let plan_ref = PlanIr::as_ref(&plan_rc);
     pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
@@ -87,7 +88,7 @@ pub(crate) async fn prepare_query_stream_rc(
     sql_srf,
   };
   let exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, compile_cfg)?;
-  let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget)
+  let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider, B>::new_in(ctx.budget)
     .with_abort(ctx.abort.clone())
     .with_effect(Rc::clone(&ctx.effect))
     .with_max_row(init.max_row);

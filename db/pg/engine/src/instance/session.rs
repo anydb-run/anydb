@@ -5,6 +5,7 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EffectiveTimeout, RoleId, TenantId, TimeoutCfg};
 use anydb_engine_spi::SessionIdentity;
+use anydb_kv::{KvBackend, KvClient};
 use anydb_pg_proto::{CopyOutStep, ExecOutput, PgResult, SqlSessionSpi, TransactionStatus};
 use anydb_plan::rls::Cmd as RlsCmd;
 use hio_sync::AbortSource;
@@ -52,15 +53,15 @@ pub fn own_output(out: ExecOutput<'_>) -> QueryOutcome {
 ///
 /// The handle is `!Send`: a session buffer is borrowed by the executor and must
 /// never move to another core.
-pub struct SessionHandle {
-  session: EmbedSqlSession,
+pub struct SessionHandle<B: KvClient = KvBackend> {
+  session: EmbedSqlSession<B>,
   _not_send: PhantomData<Rc<()>>,
 }
 
-impl SessionHandle {
+impl<B: KvClient> SessionHandle<B> {
   /// Wraps one authenticated session.
   #[must_use]
-  pub fn new(engine: Rc<EngineCtx>, auth: SessionIdentity, bypass_rls: bool) -> Self {
+  pub fn new(engine: Rc<EngineCtx<B>>, auth: SessionIdentity, bypass_rls: bool) -> Self {
     Self {
       session: EmbedSqlSession::new(engine, auth).with_bypass_rls(bypass_rls),
       _not_send: PhantomData,

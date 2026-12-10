@@ -8,7 +8,7 @@ use std::{error, time::Instant};
 
 use anydb::{
   config::AnyDbConfig,
-  runtime::{CoreClusterRuntime, SafePointRegistration},
+  runtime::{CoreClusterRuntime, FeedKind, RuntimeGc, SafePointRegistration},
 };
 use anydb_base::{
   DatabaseId, EngineKind, KeyspaceId, KeyspaceSlot, RoleId, TenantId, TimeoutBudget, Tso,
@@ -329,7 +329,8 @@ fn project_invalidation_li_routes_metadata_and_drops_user_rows() {
     change(autoid_key, Some(123_i64.to_be_bytes().to_vec()), 12, 11),
     change(user_key, Some(vec![2]), 13, 12),
   ];
-  let out_li = CoreClusterRuntime::project_invalidation_li(&change_li);
+  let out_li =
+    CoreClusterRuntime::<KvBackend, RuntimeGc, FeedKind>::project_invalidation_li(&change_li);
   assert_eq!(
     out_li.len(),
     2,

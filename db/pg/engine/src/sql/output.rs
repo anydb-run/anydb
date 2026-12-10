@@ -1,8 +1,10 @@
 //! Statement output buffers and portal row limits.
 
+use anydb_kv::KvClient;
+
 use super::{prelude::*, *};
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Flat-encodes statement rows into the output buffers.
   ///
   /// Shared by the generic execution tail and the zero-transaction point

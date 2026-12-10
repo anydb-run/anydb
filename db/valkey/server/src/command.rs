@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use anydb_base::{AuthCredential, EngineKind, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
+use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   AuthArg, CmdArg, CmdArgList, CoreCmd, Error as ProtoError, HelloArg, RespVersion, put_array_len,
   put_bulk, put_err_code, put_err_msg, put_integer, put_map_len, put_noauth, put_ok, put_pong,
@@ -72,7 +73,7 @@ struct LoginSpec<'a> {
   password: &'a [u8],
 }
 
-impl ValkeyServer {
+impl<B: KvClient> ValkeyServer<B> {
   /// Serves one decoded command argument list.
   ///
   /// # Errors
@@ -319,7 +320,7 @@ impl ValkeyServer {
         if let Some(backend) = &self.backend {
           backend
             .record_db_kv(session.tenant_id(), session.db_id)
-            .await;
+            .await?;
         }
         session.in_multi = false;
         session.txn.clear();
@@ -601,7 +602,7 @@ impl ValkeyServer {
     }
     backend
       .record_db_kv(session.tenant_id(), session.db_id)
-      .await;
+      .await?;
     let arg_li: Vec<Vec<u8>> = list
       .rest()
       .iter()

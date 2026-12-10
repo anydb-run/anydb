@@ -1,5 +1,7 @@
 //! Table creation and partition-scheme registration.
 
+use anydb_kv::KvClient;
+
 use super::{
   context::{DdlCtx, enum_oid_of, node_list_part_li, resolve_create_schema},
   parse_table::{like_source_name, parse_table_def, replace_ident},
@@ -10,7 +12,10 @@ use super::{
 };
 use crate::engine::TableAclPayload;
 
-pub(super) async fn exec_create_table(ctx: &DdlCtx<'_, '_>, def: &TableDef) -> PgResult<()> {
+pub(super) async fn exec_create_table<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
+  def: &TableDef,
+) -> PgResult<()> {
   let DdlCtx {
     engine,
     auth,
@@ -230,8 +235,8 @@ pub(super) async fn exec_create_table(ctx: &DdlCtx<'_, '_>, def: &TableDef) -> P
   Ok(())
 }
 
-pub(super) struct RegisterPartitionReq<'a> {
-  pub(super) engine: &'a EngineCtx,
+pub(super) struct RegisterPartitionReq<'a, B: KvClient> {
+  pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) table_name: &'a str,
   pub(super) meta: &'a TableMeta,
@@ -241,7 +246,9 @@ pub(super) struct RegisterPartitionReq<'a> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn register_partition_scheme(args: RegisterPartitionReq<'_>) -> PgResult<()> {
+pub(super) async fn register_partition_scheme<B: KvClient>(
+  args: RegisterPartitionReq<'_, B>,
+) -> PgResult<()> {
   let RegisterPartitionReq {
     engine,
     auth,
@@ -354,8 +361,8 @@ pub(super) async fn register_partition_scheme(args: RegisterPartitionReq<'_>) ->
   Ok(())
 }
 
-pub(super) async fn create_table_from_parent(
-  engine: &EngineCtx,
+pub(super) async fn create_table_from_parent<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,
   parent: &TableMeta,
@@ -397,8 +404,8 @@ pub(super) async fn create_table_from_parent(
   Ok(meta)
 }
 
-pub(super) async fn create_partition_child(
-  engine: &EngineCtx,
+pub(super) async fn create_partition_child<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   child_name: &str,
   parent_name: &str,
@@ -470,8 +477,8 @@ pub(super) async fn create_partition_child(
   Ok(())
 }
 
-async fn apply_default_table_acl(
-  engine: &EngineCtx,
+async fn apply_default_table_acl<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   meta: &TableMeta,
   budget: TimeoutBudget,

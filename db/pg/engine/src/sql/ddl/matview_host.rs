@@ -47,8 +47,8 @@ fn embed_to_ddl(err: EmbedError, view_id: u64, expected_epoch: u64) -> DdlError 
 }
 
 /// Embedded materialized-view refresh host bound to one view and engine core.
-pub(super) struct EmbedMatViewHost<'a> {
-  engine: &'a EngineCtx,
+pub(super) struct EmbedMatViewHost<'a, B: KvClient> {
+  engine: &'a EngineCtx<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -59,9 +59,9 @@ pub(super) struct EmbedMatViewHost<'a> {
   fence_token: u64,
 }
 
-impl<'a> EmbedMatViewHost<'a> {
+impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
   pub(super) fn new(
-    engine: &'a EngineCtx,
+    engine: &'a EngineCtx<B>,
     entry: &ViewEntry,
     backing_meta: TableMeta,
     unique_index_id: Option<IndexId>,
@@ -166,7 +166,7 @@ impl<'a> EmbedMatViewHost<'a> {
   }
 }
 
-impl DestroyHost for EmbedMatViewHost<'_> {
+impl<B: KvClient> DestroyHost for EmbedMatViewHost<'_, B> {
   async fn enqueue_destroy(&mut self, phys_table_id: i64, budget: TimeoutBudget) -> DdlResult<()> {
     let range_li = physical_range_li(phys_table_id);
     self
@@ -175,7 +175,7 @@ impl DestroyHost for EmbedMatViewHost<'_> {
   }
 }
 
-impl MatViewHost for EmbedMatViewHost<'_> {
+impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
   async fn swap_phys_table(&mut self, req: SwapPhysReq, budget: TimeoutBudget) -> DdlResult<()> {
     let entry = self
       .engine

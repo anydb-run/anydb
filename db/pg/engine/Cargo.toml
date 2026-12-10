@@ -42,7 +42,12 @@ hstore = ["anydb_plugin/hstore"]
 [dependencies]
 # `hio_time` has no standalone crate: the facade exposes the clock and timers
 # as `hio::time`.
-hio = { workspace = true, default-features = false, features = ["chan", "fs", "sync", "mesh"] }
+hio = { workspace = true, default-features = false, features = [
+  "chan",
+  "fs",
+  "sync",
+  "mesh"
+] }
 hio_mesh.workspace = true
 hio_sync.workspace = true
 hipstr = "0.8.2"
@@ -89,6 +94,7 @@ anydb_usage.workspace = true
 
 [dev-dependencies]
 anydb_kv = { workspace = true, features = ["mock"] }
+anydb_runtime = { workspace = true, features = ["mock", "sql"] }
 anydb_net.workspace = true
 anydb_store = { workspace = true, features = ["mock"] }
 hio = { workspace = true, features = ["mock", "net", "tcp", "sync"] }
@@ -139,7 +145,7 @@ required-features = ["mock"]
 [[test]]
 name = "plugin_txn_test"
 path = "tests/plugin_txn_test.rs"
-required-features = ["mock"]
+required-features = ["mock", "pg_abi"]
 
 [[test]]
 name = "portal_test"
@@ -224,7 +230,7 @@ required-features = ["mock"]
 [[test]]
 name = "multi_node_test"
 path = "tests/multi_node_test.rs"
-required-features = ["mock"]
+required-features = ["mock", "hstore"]
 
 [[test]]
 name = "session_guc_test"
@@ -279,7 +285,7 @@ required-features = ["mock"]
 [[test]]
 name = "index_ddl_unification_test"
 path = "tests/index_ddl_unification_test.rs"
-required-features = ["mock"]
+required-features = ["mock", "pgvector"]
 
 [[test]]
 name = "infra_wakeup_test"
@@ -329,7 +335,7 @@ required-features = ["mock"]
 [[test]]
 name = "issue09c2a_collapse_test"
 path = "tests/issue09c2a_collapse_test.rs"
-required-features = ["mock"]
+required-features = ["mock", "pg_trgm"]
 
 [[test]]
 name = "issue09c2b3_copy_stream_test"
@@ -349,7 +355,7 @@ required-features = ["mock"]
 [[test]]
 name = "issue09c2b3_edge2_hnsw_test"
 path = "tests/issue09c2b3_edge2_hnsw_test.rs"
-required-features = ["mock"]
+required-features = ["mock", "pgvector"]
 
 [[test]]
 name = "issue09c2b3_edge2_test"
@@ -359,7 +365,7 @@ required-features = ["mock"]
 [[test]]
 name = "issue09c2b3_edge_test"
 path = "tests/issue09c2b3_edge_test.rs"
-required-features = ["mock"]
+required-features = ["mock", "pgvector"]
 
 [[test]]
 name = "partition_host_cas_test"
@@ -380,3 +386,7 @@ required-features = ["mock"]
 name = "schema_fence_lease_test"
 path = "tests/schema_fence_lease_test.rs"
 required-features = ["mock"]
+
+[[test]]
+name = "static_generic"
+path = "tests/static_generic.rs"

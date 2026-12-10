@@ -60,3 +60,7 @@ rustls = { version = "0.23.48", default-features = false, features = [
 name = "integration"
 path = "tests/integration.rs"
 required-features = ["mock"]
+
+[[test]]
+name = "static_generic"
+path = "tests/static_generic.rs"

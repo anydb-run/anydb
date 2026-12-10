@@ -1,5 +1,7 @@
 //! DROP execution and TRUNCATE re-export.
 
+use anydb_kv::KvClient;
+
 pub(super) use super::storage::exec_truncate;
 use super::{
   acl_owner::require_schema_id_owner,
@@ -12,8 +14,8 @@ use super::{
   storage::{drop_one_table_in, index_gc_range, stage_partition_detach},
 };
 
-pub(super) async fn exec_drop(
-  ctx: &DdlCtx<'_, '_>,
+pub(super) async fn exec_drop<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
   drop: &DropStmt,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
 ) -> PgResult<()> {

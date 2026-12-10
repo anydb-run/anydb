@@ -17,7 +17,7 @@ use crate::{engine::PRIV_SELECT, sql::diag::store_error_diag};
 /// The binder output of `SELECT ... WHERE pk = ...` is stable for the whole
 /// catalog epoch, so the table store, the scan projection and the predicate
 /// list are resolved once at prepare time. A cache hit then reads the row and
-/// projects it without running the splitter, the compiler or a `PhysExec` tree.
+/// projects it without running the splitter, the compiler or a `PhysExec<B>` tree.
 pub(crate) struct PointSelectFastPlan {
   /// Store bound to the pinned table descriptor.
   pub store: TableStore,
@@ -108,10 +108,10 @@ pub(super) fn slots_within(ir: &ExprIr<'_>, expr: ExprId, col_cnt: usize, depth:
 
 impl PointSelectFastPlan {
   /// Recognizes the single-table point-select shape and resolves its metadata.
-  pub(crate) fn build(
+  pub(crate) fn build<B: KvClient>(
     plan: &Rc<PlanIr>,
     catalog: &EmbedCatalog,
-    engine: &EngineCtx,
+    engine: &EngineCtx<B>,
   ) -> Option<Rc<Self>> {
     if plan.stmt_kind() != StmtKind::Select
       || !plan.dml_cte_li.is_empty()
@@ -258,8 +258,8 @@ fn project_row(fast: &PointSelectFastPlan, row: DataRow) -> DataRow {
 
 /// Executes a cached point select, or returns `None` when its parameters do
 /// not resolve to exactly one primary key.
-pub(crate) async fn execute_point_select_fast(
-  ctx: &BridgeCtx<'_>,
+pub(crate) async fn execute_point_select_fast<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   fast: &PointSelectFastPlan,
   plan: &Rc<PlanIr>,
   param_li: &[OwnedDatum],
@@ -319,8 +319,8 @@ pub(crate) async fn execute_point_select_fast(
 /// Autocommit has no overlay and no commit, so one snapshot read at a fresh
 /// timestamp answers the statement. Every part of the fast plan was checked to
 /// be host-free at build time, so no session transaction is observable.
-pub(crate) async fn execute_point_select_autocommit(
-  engine: &EngineCtx,
+pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
+  engine: &EngineCtx<B>,
   fast: &PointSelectFastPlan,
   plan: &Rc<PlanIr>,
   param_li: &[OwnedDatum],

@@ -23,10 +23,34 @@ mod session;
 mod sysview;
 mod wire;
 
-pub use auth::{MariaDbAuth, MariaDbLogin, MariaDbTenantStore};
+use anydb_kv::KvClient;
+pub use auth::{MariaDbAuth, MariaDbAuthPlane, MariaDbLogin, MariaDbTenantStore};
 pub use error::{Error, Result};
+pub use exec::Outcome as ExecOutcome;
 pub use host::host_match;
 pub use idle::MariaDbIdle;
 pub use module::{LISTEN_PORT, MariaDbCore, MariaDbModule, parser, psm, sysview};
 pub use server::{MariaDbConn, MariaDbHook, MariaDbServer, core_cfg};
 pub use session::{IsolationKind, MAX_USERLAND_OVERLAY_BYTE, MariaDbSession, Prepared, SessionVar};
+
+/// Parses and executes one SQL statement against an attached session engine.
+///
+/// This is the embedded entry point used by tests and in-process callers that
+/// already own a [`MariaDbSession`], so the statement runs through the exact
+/// parser, binder and executor path the wire listener uses.
+///
+/// # Errors
+///
+/// Returns the parse, catalog, planner, execution or storage failure.
+pub async fn execute_sql<B: KvClient>(
+  session: &mut MariaDbSession<B>,
+  sql: &str,
+  abort: &hio_sync::AbortToken,
+) -> Result<ExecOutcome> {
+  let mut stmt_li = anydb_mariadb_parser::parse_native(sql)?;
+  if stmt_li.len() != 1 {
+    return Err(Error::Protocol("exactly one SQL statement is expected"));
+  }
+  let stmt = stmt_li.remove(0);
+  exec::run(session, &stmt, sql, abort).await
+}

@@ -1,5 +1,7 @@
 //! Row constraint validation: enums, NOT NULL, CHECK and foreign keys.
 
+use anydb_kv::KvClient;
+
 use super::*;
 use crate::pl_host::EmbedRoutineHost;
 
@@ -38,8 +40,8 @@ fn check_enum_label(item: &EnumTypeMeta, value: &OwnedDatum) -> PgResult<()> {
 ///
 /// Every value is read by its projection slot, so a dropped column that kept
 /// its descriptor slot never shifts the validation onto the wrong column.
-pub(super) fn validate_enum_not_null(
-  bridge: &BridgeCtx<'_>,
+pub(super) fn validate_enum_not_null<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   projection: &[ColId],
   row: &[OwnedDatum],
@@ -113,10 +115,10 @@ pub(super) fn validate_enum_not_null(
 }
 
 /// Evaluates every enforced `CHECK` constraint over one image.
-pub(super) fn validate_check_li(
+pub(super) fn validate_check_li<B: KvClient>(
   table: &TableMeta,
   image: &RowImage,
-  host: &mut EmbedRoutineHost,
+  host: &mut EmbedRoutineHost<B>,
 ) -> PgResult<()> {
   for constraint in &table.constraint_li {
     if constraint.kind != ConstraintKind::Check || !constraint.conenforced {
@@ -155,12 +157,12 @@ pub(super) fn validate_check_li(
 /// probed. A match takes a `KEY SHARE` lock on the referenced row, which keeps a
 /// concurrent reader from deleting it and leaving an orphan under a weaker
 /// isolation level.
-pub(super) async fn validate_fk_li(
-  bridge: &BridgeCtx<'_>,
+pub(super) async fn validate_fk_li<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   fk_li: &[ForeignKey],
   row: &[(ColId, OwnedDatum)],
-  txn: &mut SqlTxn,
+  txn: &mut SqlTxn<B>,
 ) -> PgResult<()> {
   for fk in fk_li {
     let mut fk_val_li = Vec::with_capacity(fk.col_li.len());
@@ -235,8 +237,8 @@ pub(super) async fn validate_fk_li(
 }
 
 /// Tests one referenced leaf/table for a matching parent row.
-async fn ref_match(
-  txn: &mut SqlTxn,
+async fn ref_match<B: KvClient>(
+  txn: &mut SqlTxn<B>,
   ref_meta: &TableMeta,
   child_meta: &TableMeta,
   store: &TableStore,
@@ -309,7 +311,11 @@ async fn ref_match(
 }
 
 /// Locks one referenced row with `KEY SHARE` and reports whether it exists.
-async fn lock_exists(txn: &mut SqlTxn, store: &TableStore, handle: &Handle) -> PgResult<bool> {
+async fn lock_exists<B: KvClient>(
+  txn: &mut SqlTxn<B>,
+  store: &TableStore,
+  handle: &Handle,
+) -> PgResult<bool> {
   let key = store.row_key(handle);
   Ok(
     txn
@@ -366,8 +372,8 @@ fn fk_index_of<'a>(
 }
 
 /// Validates enum labels and NOT NULL for a table without CHECK or FK rules.
-pub(crate) fn validate_fast_update_row(
-  bridge: &BridgeCtx<'_>,
+pub(crate) fn validate_fast_update_row<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   row: &[(ColId, OwnedDatum)],
 ) -> PgResult<()> {

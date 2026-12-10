@@ -5,14 +5,15 @@
 //! port and the isolated keyspace suffix without any `dyn` dispatch, so the
 //! worker-core listener assembly stays fully monomorphized.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, rc::Rc};
 
 use anydb_base::EngineKind;
 use anydb_engine_spi::EngineModuleSpi;
+use anydb_kv::KvClient;
 #[cfg(feature = "mariadb")]
 pub use anydb_mariadb_server::MariaDbModule;
 #[cfg(feature = "mariadb")]
-use anydb_mariadb_server::{MariaDbAuth, MariaDbServer};
+use anydb_mariadb_server::{MariaDbAuthPlane, MariaDbServer};
 #[cfg(feature = "oracle")]
 pub use anydb_oracle_server::OracleModule;
 #[cfg(feature = "pg")]
@@ -26,8 +27,8 @@ pub use anydb_valkey_server::ValkeyModule;
 /// listener, so every session created from it executes on the same storage.
 #[cfg(feature = "mariadb")]
 #[must_use]
-pub fn mariadb_server(auth: MariaDbAuth) -> MariaDbServer {
-  MariaDbServer::new(auth)
+pub fn mariadb_server<B: KvClient>(auth: MariaDbAuthPlane<B>) -> MariaDbServer<B> {
+  MariaDbServer::from_shared(Rc::new(auth))
 }
 
 /// Runtime-readable view of one statically registered engine module.

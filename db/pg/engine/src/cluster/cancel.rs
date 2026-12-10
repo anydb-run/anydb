@@ -1,8 +1,8 @@
 use super::*;
 
 /// One cross-node cancel-signal listener fed by `SYS_CANCEL_SIGNAL`.
-pub struct EmbedCancelListener {
-  engine: Rc<EngineCtx>,
+pub struct EmbedCancelListener<B: KvClient = KvBackend> {
+  engine: Rc<EngineCtx<B>>,
   /// Local backend pids aborted by the latest poll.
   pid_li: Vec<u32>,
   /// Cancel-hub core of the server that owns this listener.
@@ -12,9 +12,9 @@ pub struct EmbedCancelListener {
   core_id: Option<usize>,
 }
 
-impl EmbedCancelListener {
+impl<B: KvClient> EmbedCancelListener<B> {
   /// Builds one listener over a core engine.
-  pub fn new(engine: Rc<EngineCtx>) -> Self {
+  pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
     Self {
       engine,
       pid_li: Vec::new(),
@@ -30,7 +30,7 @@ impl EmbedCancelListener {
   }
 }
 
-impl CancelListenerSpi for EmbedCancelListener {
+impl<B: KvClient> CancelListenerSpi for EmbedCancelListener<B> {
   async fn poll(&mut self) -> ServerResult<()> {
     let ts = self
       .engine

@@ -1,5 +1,7 @@
 //! Row-level security policy and trigger DDL.
 
+use anydb_kv::KvClient;
+
 use super::{
   context::{DdlCtx, node_list_part_li, resolve_object_schema},
   database_role::require_table_owner,
@@ -7,7 +9,10 @@ use super::{
   prelude::*,
 };
 
-pub(super) async fn exec_create_policy(ctx: &DdlCtx<'_, '_>, def: &PolicyDef) -> PgResult<()> {
+pub(super) async fn exec_create_policy<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
+  def: &PolicyDef,
+) -> PgResult<()> {
   let DdlCtx {
     engine,
     auth,
@@ -151,7 +156,10 @@ pub(super) async fn exec_create_policy(ctx: &DdlCtx<'_, '_>, def: &PolicyDef) ->
   Ok(())
 }
 
-pub(super) async fn exec_create_trigger(ctx: &DdlCtx<'_, '_>, def: &TriggerDef) -> PgResult<()> {
+pub(super) async fn exec_create_trigger<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
+  def: &TriggerDef,
+) -> PgResult<()> {
   let DdlCtx {
     engine,
     auth,

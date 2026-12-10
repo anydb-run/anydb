@@ -6,11 +6,12 @@
 use std::error;
 #[cfg(feature = "pg_abi")]
 use std::path::Path;
+#[cfg(feature = "pg_abi")]
+use std::path::PathBuf;
 #[cfg(all(feature = "builtin_all", feature = "pg_abi"))]
 use std::{
   env::temp_dir,
   fs::{create_dir_all, remove_dir_all, write},
-  path::PathBuf,
   process::id as process_id,
   time::{SystemTime, UNIX_EPOCH},
 };
@@ -29,7 +30,7 @@ use anydb_pg_err::PgDiag;
 use anydb_pg_proto::PgResult;
 #[cfg(feature = "builtin_all")]
 use anydb_pg_proto::SqlSessionSpi;
-#[cfg(feature = "pg_abi")]
+#[cfg(feature = "builtin_all")]
 use anydb_plugin_spi::PluginScope;
 #[cfg(all(feature = "builtin_all", feature = "pg_abi"))]
 use anydb_plugin_spi::PluginSet;

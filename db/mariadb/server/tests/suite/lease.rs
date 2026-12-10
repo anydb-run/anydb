@@ -6,7 +6,7 @@ use std::rc::Rc;
 use anydb_base::{EngineKind, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_mariadb_proto::AuthPlugin;
-use anydb_mariadb_server::MariaDbServer;
+use anydb_mariadb_server::{MariaDbServer, engine::MariaDbEngine};
 use hio::time::sleep;
 use hio_sync::AbortSource;
 
@@ -34,7 +34,7 @@ async fn shutdown_drain_releases_the_connection_slot() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let auth = Rc::new(harness::auth_with_limit(&identity, 1));
   let server = harness::spawn_server(
-    MariaDbServer::from_shared(Rc::clone(&auth)),
+    MariaDbServer::from_shared(Rc::clone(&auth)).with_engine_factory(MariaDbEngine::try_new),
     harness::idle_cfg(),
   )
   .expect("server");

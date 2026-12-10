@@ -1,8 +1,10 @@
 //! Row-security policy registry.
 
+use anydb_kv::KvClient;
+
 use super::*;
 
-impl Tier2State {
+impl<B: KvClient> Tier2State<B> {
   /// Stores one row-security policy, replacing any previous entry with the same `id`.
   pub fn store_policy(&self, table_id: u64, policy: RlsPolicy) {
     let mut map = self.policy_map.borrow_mut();

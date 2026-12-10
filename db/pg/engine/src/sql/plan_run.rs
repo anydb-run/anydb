@@ -2,9 +2,11 @@
 
 use core::cell::Cell;
 
+use anydb_kv::KvClient;
+
 use super::{prelude::*, *};
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Runs one plan while honoring the session cancel token.
   pub(super) async fn run_plan_cancellable(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
     match self.cancel_token() {

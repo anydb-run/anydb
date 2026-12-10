@@ -421,7 +421,7 @@ fn notify_expression_evaluates_in_projection_filter_and_cte() -> TestResult {
 
 #[test]
 fn notification_reaches_the_issuing_session_with_its_backend_pid() -> TestResult {
-  let tier2 = Tier2State::new();
+  let tier2 = Tier2State::<anydb_kv::KvBackend>::new();
   let session = tier2.new_session();
   let channel = "self_events";
   let tenant = TenantId::new(1);
@@ -546,7 +546,7 @@ fn dropping_a_session_releases_its_tier2_state() -> TestResult {
 
 #[test]
 fn partition_invalidation_drops_affected_scheme() -> TestResult {
-  let state = Tier2State::new();
+  let state = Tier2State::<anydb_kv::KvBackend>::new();
   let tenant_id = TenantId::new(1);
   let db_id = DatabaseId::new(2);
   let root = PartitionRoot {

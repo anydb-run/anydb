@@ -13,7 +13,7 @@ use anydb_base::{
   AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, TenantId, TimeoutBudget,
 };
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
-use anydb_kv::KvBackend;
+use anydb_kv::{KvBackend, KvClient};
 use anydb_mariadb_proto::AuthPlugin;
 use anydb_tenant::{
   AuthLookup, ConnLeaseStore, TenantLoader, TenantPlane, TenantSnapshot, TiKvTenantStore,
@@ -48,7 +48,11 @@ pub struct MariaDbLogin {
 }
 
 /// Tenant loader and quota store bound to the shared KV backend.
-pub type MariaDbTenantStore = TiKvTenantStore<KvBackend>;
+pub type MariaDbTenantStore<B = KvBackend> = TiKvTenantStore<B>;
+
+/// Login plane bound to one static backend.
+pub type MariaDbAuthPlane<B = KvBackend> =
+  MariaDbAuth<MariaDbTenantStore<B>, MariaDbTenantStore<B>>;
 
 /// MariaDB login resolver and connection-slot accounting.
 ///
@@ -59,7 +63,7 @@ pub struct MariaDbAuth<L = MariaDbTenantStore, S = MariaDbTenantStore> {
   host_acl_li: RefCell<Vec<HostAcl>>,
 }
 
-impl MariaDbAuth<MariaDbTenantStore, MariaDbTenantStore> {
+impl<B: KvClient> MariaDbAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
   /// Creates a plane over one shared TiKV-backed tenant store with a per-worker identity.
   ///
   /// `cluster_node_id` is assigned once per compute node and `core_id` must be
@@ -71,7 +75,7 @@ impl MariaDbAuth<MariaDbTenantStore, MariaDbTenantStore> {
   /// Returns the tenant cache or worker identity construction failure.
   pub fn with_tikv_node(
     cap: usize,
-    store: MariaDbTenantStore,
+    store: MariaDbTenantStore<B>,
     cluster_node_id: u32,
     core_id: u32,
   ) -> Result<Self> {

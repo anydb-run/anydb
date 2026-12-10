@@ -5,6 +5,7 @@
 //! the deterministic failures of the whole queue before executing any of it
 //! keeps an autocommit routine atomic for duplicate or missing objects.
 
+use anydb_kv::KvClient;
 use anydb_parser::GrantObject;
 
 use super::{
@@ -40,8 +41,8 @@ struct ObjectState {
 /// the effects of earlier queued statements, so a duplicate `CREATE` or a
 /// mutation of a missing target is reported before the first catalog write
 /// happens.
-pub(crate) fn preflight_ddl_li(
-  engine: &EngineCtx,
+pub(crate) fn preflight_ddl_li<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   ddl_li: &[String],
 ) -> PgResult<()> {
@@ -213,9 +214,9 @@ fn drop_object_kind(kind: DropKind) -> Option<DdlObject> {
 
 /// Reads the simulated existence of one schema-qualified object, seeding from
 /// the directory.
-fn state_exists(
+fn state_exists<B: KvClient>(
   state_li: &[ObjectState],
-  engine: &EngineCtx,
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   kind: DdlObject,
   schema: &str,
@@ -257,8 +258,8 @@ fn set_state(
 }
 
 /// Whether the live directory already holds one object in the exact schema.
-fn directory_exists(
-  engine: &EngineCtx,
+fn directory_exists<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   kind: DdlObject,
   schema: &str,
@@ -295,9 +296,9 @@ fn directory_exists(
 /// A privilege statement resolves its target without a schema qualifier, so
 /// the simulated state is searched across schemas before the same unqualified
 /// directory lookup the executor performs.
-fn grant_target_exists(
+fn grant_target_exists<B: KvClient>(
   state_li: &[ObjectState],
-  engine: &EngineCtx,
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   object: anydb_parser::GrantObject,
   name: &str,

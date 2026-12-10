@@ -1,15 +1,19 @@
 //! Sub-plan leaf builder and system-view scan execution.
 
+use anydb_kv::KvClient;
+
 use super::{prelude::*, *};
 
-pub(super) struct SubLeafCfg<'a> {
+pub(super) struct SubLeafCfg<'a, B: KvClient> {
   pub(super) plan_rc: &'a Rc<PlanIr>,
   pub(super) table_map: &'a HashMap<TableId, TableMeta>,
-  pub(super) txn: Rc<Mutex<SqlTxn>>,
+  pub(super) txn: Rc<Mutex<SqlTxn<B>>>,
   pub(super) param_owned: &'a [OwnedDatum],
 }
 
-pub(super) fn build_sub_leaf(cfg: SubLeafCfg<'_>) -> Rc<RefCell<impl LeafBuilder + 'static>> {
+pub(super) fn build_sub_leaf<B: KvClient>(
+  cfg: SubLeafCfg<'_, B>,
+) -> Rc<RefCell<impl LeafBuilder<B> + 'static>> {
   let table_map = cfg.table_map.clone();
   let txn = cfg.txn;
   let param_owned = cfg.param_owned.to_vec();
@@ -242,7 +246,9 @@ pub(super) fn extract_sys_attrelid(
   None
 }
 
-pub(super) fn build_sys_scan_exec(cfg: SysScanCfg<'_>) -> Result<PhysExec, ExecError> {
+pub(super) fn build_sys_scan_exec<B: KvClient>(
+  cfg: SysScanCfg<'_>,
+) -> Result<PhysExec<B>, ExecError> {
   let Some(spec) = relation_by_oid(cfg.scan.view_id) else {
     return Err(ExecError::Invalid("virtual relation is not registered"));
   };

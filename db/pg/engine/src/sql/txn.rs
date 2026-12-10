@@ -1,9 +1,11 @@
 //! Transaction lifecycle, savepoints and routine staging.
 
+use anydb_kv::KvClient;
+
 use super::{prelude::*, *};
 use crate::sql::dml_host::flush_hnsw;
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   pub(super) async fn release_xact_advisory(&self) {
     let _ = self
       .engine
@@ -140,7 +142,7 @@ impl EmbedSqlSession {
   /// Called on both the success and error paths so an early failure never
   /// strands the session as `active` in `pg_stat_activity`.
   pub(super) async fn finish_execution(
-    engine: &EngineCtx,
+    engine: &EngineCtx<B>,
     session_pid: u32,
     budget: TimeoutBudget,
   ) {
@@ -153,7 +155,7 @@ impl EmbedSqlSession {
   /// Persists one transaction and, once durable, registers its staged routines.
   pub(super) async fn commit_txn(
     &mut self,
-    txn_rc: Rc<Mutex<SqlTxn>>,
+    txn_rc: Rc<Mutex<SqlTxn<B>>>,
     budget: TimeoutBudget,
   ) -> PgResult<TxnOutcome> {
     let outcome = self.commit_txn_durable(txn_rc, budget).await?;
@@ -171,7 +173,7 @@ impl EmbedSqlSession {
   /// reach `gin_map`.
   async fn commit_txn_durable(
     &mut self,
-    txn_rc: Rc<Mutex<SqlTxn>>,
+    txn_rc: Rc<Mutex<SqlTxn<B>>>,
     budget: TimeoutBudget,
   ) -> PgResult<TxnOutcome> {
     let mut txn = txn_rc.lock().await;
@@ -296,7 +298,7 @@ impl EmbedSqlSession {
   }
 
   /// Arms an in-flight registration when a GIN mutation is staged.
-  pub(super) fn gin_commit_guard(&self, txn: &SqlTxn) -> Option<GinInflightGuard> {
+  pub(super) fn gin_commit_guard(&self, txn: &SqlTxn<B>) -> Option<GinInflightGuard> {
     (!self.gin_pending.borrow().is_empty())
       .then(|| self.engine.tier2.gin_inflight_begin(txn.start_ts()))
   }
@@ -657,7 +659,7 @@ impl EmbedSqlSession {
     &self,
     budget: TimeoutBudget,
     isolation: IsolationLevel,
-  ) -> PgResult<SqlTxn> {
+  ) -> PgResult<SqlTxn<B>> {
     self.begin_txn_with_snapshot(budget, isolation, None).await
   }
 
@@ -666,7 +668,7 @@ impl EmbedSqlSession {
     budget: TimeoutBudget,
     isolation: IsolationLevel,
     snapshot_ts: Option<u64>,
-  ) -> PgResult<SqlTxn> {
+  ) -> PgResult<SqlTxn<B>> {
     let mut cfg = SqlTxnCfg::new()
       .with_budget(budget)
       .with_lock_wait_ms(self.effective_timeout().lock_ms)

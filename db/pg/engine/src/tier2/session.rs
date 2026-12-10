@@ -1,9 +1,11 @@
 //! Session, LISTEN/NOTIFY and pending delivery state.
 
+use anydb_kv::KvClient;
+
 use super::*;
 
-impl Tier2State {
-  /// Creates empty Tier-2 state.
+impl<B: KvClient> Tier2State<B> {
+  /// Creates empty Tier-2 state over one static backend.
   #[must_use]
   pub fn new() -> Self {
     Self::default()

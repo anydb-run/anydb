@@ -3,12 +3,13 @@
 use core::ops::Range;
 
 use anydb_exec::unnest_item_li;
+use anydb_kv::KvClient;
 
 use super::*;
 
 /// Evaluates one expression, reserving distributed sequence values on demand.
-pub(super) async fn eval_expr_with_refill(
-  engine: &EngineCtx,
+pub(super) async fn eval_expr_with_refill<B: KvClient>(
+  engine: &EngineCtx<B>,
   sequence: &Rc<RefCell<SequenceState>>,
   budget: TimeoutBudget,
   mut eval_fn: impl FnMut() -> Result<OwnedDatum, AnyDbExecError>,
@@ -39,8 +40,8 @@ pub(super) async fn eval_expr_with_refill(
 ///
 /// Scalar columns repeat across every expanded row while a set-returning
 /// column spreads its elements and pads shorter columns with `NULL`.
-pub(super) async fn value_row_li(
-  ctx: &DmlExecCtx<'_>,
+pub(super) async fn value_row_li<B: KvClient>(
+  ctx: &DmlExecCtx<'_, B>,
   source: (Range<u32>, u32),
 ) -> PgResult<Vec<DataRow>> {
   let DmlExecCtx {
@@ -127,8 +128,8 @@ enum InsertColumn {
   Scalar(OwnedDatum),
   Spread(Vec<OwnedDatum>),
 }
-pub(super) fn table_fk_li(
-  engine: &EngineCtx,
+pub(super) fn table_fk_li<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table_id: TableId,
 ) -> Vec<ForeignKey> {

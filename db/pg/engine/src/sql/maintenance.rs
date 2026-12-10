@@ -1,8 +1,10 @@
 //! `ANALYZE` target parsing and catalog resolution.
 
+use anydb_kv::KvClient;
+
 use super::*;
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Collects statistics for `ANALYZE` / `ANALYSE`.
   ///
   /// Statistics are maintenance data, so they commit through an auxiliary

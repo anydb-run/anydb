@@ -18,9 +18,9 @@ pub mod module;
 #[cfg(feature = "pg")]
 pub use anydb_pg_engine::*;
 pub use anydb_runtime::{
-  AnyDbConfig, BackoffCfg, ColdStoreCfg, CoreClusterRuntime, CoreKeyspaceSet, Error,
-  GrpcCompression, GrpcCompressionCfg, Result, RuntimeCdcFeed, RuntimeMetric,
-  SafePointRegistration, config, error, metric, runtime,
+  AnyDbConfig, BackoffCfg, CdcFactory, CdcFeedSpi, ClusterRuntimeOf, ColdStoreCfg,
+  CoreClusterRuntime, CoreKeyspaceSet, Error, GrpcCompression, GrpcCompressionCfg, KeyspaceSetOf,
+  Result, RuntimeCdcFeed, RuntimeMetric, SafePointRegistration, config, error, metric, runtime,
 };
 #[cfg(feature = "sql")]
 pub use anydb_runtime::{SqlRuntimeEnv, sql_runtime};

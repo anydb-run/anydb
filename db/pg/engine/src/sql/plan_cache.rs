@@ -1,10 +1,11 @@
 //! Bound plan cache and plan lookup over the shared `anydb_plan` cache.
 
 use anydb_base::EngineKind;
+use anydb_kv::KvClient;
 
 use super::{prelude::*, tier2::Tier2ExecReq, *};
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   pub(super) fn ensure_plan_cache(&mut self, epoch: u64) {
     if self.plan_cache.is_none() || self.plan_cache_epoch != epoch {
       self.plan_cache = Some(shared_plan_cache(PLAN_CACHE_CAP));

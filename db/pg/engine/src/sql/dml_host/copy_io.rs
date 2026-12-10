@@ -4,15 +4,16 @@ use anydb_catalog::SchemaFence;
 use anydb_exec::{
   CopyFormat, CopyToExec, InsertCfg, InsertExec, PhysExec, ScanExec, TableScanExec, ValuesExec,
 };
+use anydb_kv::KvClient;
 
 use super::*;
 use crate::sql::copy_stream::CopyOutStream;
 
-pub(super) async fn run_copy(
-  ctx: &DmlExecCtx<'_>,
+pub(super) async fn run_copy<B: KvClient>(
+  ctx: &DmlExecCtx<'_, B>,
   copy: &CopyNode,
   raw_sql: &str,
-) -> PgResult<DmlOut> {
+) -> PgResult<DmlOut<B>> {
   let DmlExecCtx {
     bridge,
     plan,
@@ -82,7 +83,7 @@ pub(super) async fn run_copy(
     )
   };
   // The scan streams one chunk per pull; only the wire header is built here.
-  let exec: PhysExec = if format == CopyFormat::Binary {
+  let exec: PhysExec<B> = if format == CopyFormat::Binary {
     *input
   } else {
     PhysExec::CopyTo(Box::new(
@@ -110,11 +111,11 @@ pub(super) async fn run_copy(
 }
 
 /// Builds the leaf-partition scan that feeds one `COPY TO` stream.
-fn table_scan_exec(
-  bridge: &BridgeCtx<'_>,
+fn table_scan_exec<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   projection: &[ColId],
-) -> PgResult<PhysExec> {
+) -> PgResult<PhysExec<B>> {
   let handle = handle_col(table);
   let store_li = super::partition::collect_target_store_li(bridge, table, handle)?;
   let out_ty: Vec<SqlType> = projection
@@ -259,8 +260,8 @@ fn validate_delimiter(text: &str, format: CopyFormat) -> PgResult<u8> {
 /// `BEFORE`/`AFTER INSERT` triggers fire once regardless of the row count.
 /// Partition routing, defaults, generated columns, constraints, identity
 /// allocation and the GIN/HNSW hooks stay on their normal path.
-pub(crate) async fn run_copy_from(
-  bridge: &BridgeCtx<'_>,
+pub(crate) async fn run_copy_from<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   payload: &CopyInPayload,
   source_row_li: Vec<DataRow>,
 ) -> PgResult<u64> {

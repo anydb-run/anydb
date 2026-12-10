@@ -20,11 +20,11 @@ struct DefaultColumn {
   expr: String,
 }
 
-async fn run_insert(
-  ctx: DmlExecCtx<'_>,
+async fn run_insert<B: KvClient>(
+  ctx: DmlExecCtx<'_, B>,
   insert: &InsertNode,
   defer_autoid: bool,
-) -> PgResult<DmlOut> {
+) -> PgResult<DmlOut<B>> {
   let bridge = ctx.bridge;
   let plan_ref = ctx.plan_ref;
   let table = bridge.table_meta(insert.table_id)?;
@@ -272,7 +272,7 @@ async fn run_insert(
 }
 
 /// Columns the conflict `UPDATE` action assigns, used by row triggers.
-fn conflict_update_col_li(ctx: &DmlExecCtx<'_>, insert: &InsertNode) -> Vec<ColId> {
+fn conflict_update_col_li<B: KvClient>(ctx: &DmlExecCtx<'_, B>, insert: &InsertNode) -> Vec<ColId> {
   let Some(conflict) = &insert.on_conflict else {
     return Vec::new();
   };

@@ -1,5 +1,7 @@
 //! Schema and enum type DDL.
 
+use anydb_kv::KvClient;
+
 use super::{
   context::{
     DdlCtx, check_schema_name, node_list_part_li, resolve_create_schema, resolve_object_schema,
@@ -11,8 +13,8 @@ use super::{
 };
 
 #[inline(never)]
-pub(super) async fn exec_create_schema(
-  engine: &EngineCtx,
+pub(super) async fn exec_create_schema<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
   def: &SchemaDef,
@@ -76,8 +78,8 @@ pub(super) fn enum_label_text(arena: &AstArena<'_>, id: NodeId) -> Option<String
 }
 
 #[inline(never)]
-pub(super) async fn exec_create_enum(
-  engine: &EngineCtx,
+pub(super) async fn exec_create_enum<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
   def: &TypeDef,
@@ -155,7 +157,10 @@ pub(super) async fn exec_create_enum(
 }
 
 #[inline(never)]
-pub(super) async fn exec_alter_type(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> PgResult<()> {
+pub(super) async fn exec_alter_type<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
+  tbl: &AlterTable,
+) -> PgResult<()> {
   let DdlCtx {
     engine,
     auth,
@@ -300,8 +305,8 @@ pub(super) async fn exec_alter_type(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> P
 }
 
 #[inline(never)]
-pub(super) async fn drop_schema(
-  engine: &EngineCtx,
+pub(super) async fn drop_schema<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,
   stmt: &DropStmt,
@@ -474,8 +479,8 @@ pub(super) async fn drop_schema(
 }
 
 #[inline(never)]
-pub(super) async fn drop_enum_type(
-  ctx: &DdlCtx<'_, '_>,
+pub(super) async fn drop_enum_type<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
   parts: &[String],
   name: &str,
   stmt: &DropStmt,

@@ -13,12 +13,14 @@ use anydb_catalog::{CatalogInvalidation, DatabaseMeta};
 use anydb_cdc::{InvalidationKey, WatchEvent, WatchKind, WatchPayload};
 use anydb_ddl::{GcAdvance, GcQueue};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity, UsageSinkSpi};
-use anydb_kv::KvBackend;
+use anydb_kv::{KvBackend, KvClient};
 use anydb_pg_proto::PgResult;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
   AnyDbConfig, Error, Result, RuntimeCdcFeed,
-  runtime::{advance_gc_with_backend, coalesce_batch_invalidation_li},
+  runtime::{
+    CdcFactory, CdcFeedSpi, FeedKind, RuntimeGc, advance_gc_with_pd, coalesce_batch_invalidation_li,
+  },
 };
 use anydb_tenant::{TenantMeta, TenantRole};
 use anydb_usage::{TiKvUsageStore, UsageCollector, UsageRollup, UsageSink, channel_pair};
@@ -127,11 +129,11 @@ impl Drop for SingletonGuard {
 }
 
 /// Embedded engine instance owning the Infra core and the SQL worker topology.
-pub struct AnyDbInstance {
+pub struct AnyDbInstance<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
   cfg: AnyDbConfig,
   core_li: Vec<CoreSpec>,
-  engine: Rc<EngineCtx>,
-  auth: PgTenantAuth,
+  engine: Rc<EngineCtx<B>>,
+  auth: PgTenantAuth<B>,
   default_auth: SessionIdentity,
   default_bypass_rls: bool,
   /// Directed invalidation mesh of the Infra core.
@@ -145,7 +147,7 @@ pub struct AnyDbInstance {
   /// Collector that folds worker slices into the persistent usage rollup.
   usage_collector: UsageCollector,
   /// TiKV-backed usage store of this instance.
-  usage_store: TiKvUsageStore<KvBackend>,
+  usage_store: TiKvUsageStore<B>,
   /// Cross-engine usage rollup served by `/v1/usage`.
   usage_rollup: Rc<RefCell<UsageRollup>>,
   /// Cancellation source bounding each usage flush.
@@ -155,7 +157,14 @@ pub struct AnyDbInstance {
   control_tx: MAsyncTx<mpsc::Ring<WorkerReq>>,
   control_rx: AsyncRx<mpsc::Ring<WorkerReq>>,
   /// Catalog CDC feed of the Infra core.
-  cdc: Option<RuntimeCdcFeed>,
+  cdc: Option<RuntimeCdcFeed<S>>,
+  /// Ordered CDC source used to rebuild the Infra feed.
+  cdc_factory: Option<CdcFactory<B, S>>,
+  /// GC control-plane source of this instance.
+  ///
+  /// The concrete boot path installs the PD client or the simulator it owns;
+  /// a purely injected engine may leave it unset and advance GC itself.
+  gc: Option<RuntimeGc>,
   /// Last commit timestamp consumed from the feed.
   cdc_checkpoint: u64,
   /// Monotonic lease epoch held by the embedded coordinator.
@@ -170,7 +179,7 @@ pub struct AnyDbInstance {
   _guard: SingletonGuard,
 }
 
-impl AnyDbInstance {
+impl AnyDbInstance<KvBackend, FeedKind> {
   /// Starts a fluent builder for customizing plugins and native C-ABI search paths.
   #[must_use]
   pub fn builder(cfg: AnyDbConfig) -> AnyDbBuilder {
@@ -191,14 +200,14 @@ impl AnyDbInstance {
   /// Boots an embedded instance applying `plugin_set` during engine initialization.
   async fn build_with_plugin_set(cfg: AnyDbConfig, plugin_set: &PluginSet) -> Result<Self> {
     let cfg = cfg.validate()?;
-    let guard = SingletonGuard::acquire()?;
-    let core_li = select_core_li(&cfg)?;
-    let (engine, cdc_start_ts) = if cfg.is_mock() {
+    let (engine, cdc_start_ts, gc) = if cfg.is_mock() {
       #[cfg(feature = "mock")]
       {
         let ctx = EngineCtx::new_mock(&cfg)?;
-        ctx.apply_plugin_set(plugin_set)?;
-        (ctx, Tso::ZERO)
+        let gc = ctx
+          .mock_cluster()
+          .map(|cluster| RuntimeGc::Mock(cluster.clone()));
+        (ctx, Tso::ZERO, gc)
       }
       #[cfg(not(feature = "mock"))]
       {
@@ -209,12 +218,41 @@ impl AnyDbInstance {
       }
     } else {
       let ctx = EngineCtx::new_real(&cfg).await?;
-      ctx.apply_plugin_set(plugin_set)?;
       // Capture the feed start before any database is loaded lazily, so an
       // object event committed between boot and the first load is replayed.
       let start_ts = Tso::new(ctx.tso.tso().await?);
-      (ctx, start_ts)
+      let gc = ctx.real_pd.clone().map(RuntimeGc::Real);
+      (ctx, start_ts, gc)
     };
+    let factory = engine.cdc_factory();
+    Self::from_engine(cfg, engine, plugin_set, cdc_start_ts, factory, gc).await
+  }
+}
+
+impl<B: KvClient, S: CdcFeedSpi> AnyDbInstance<B, S> {
+  /// Boots an embedded instance over an already built static engine.
+  ///
+  /// The caller owns engine construction, so an injected backend never has to
+  /// be expressed as the production `KvBackend` enum. The ordered CDC factory
+  /// is injected the same way.
+  ///
+  /// # Errors
+  ///
+  /// Returns a configuration, topology, catalog, plugin or watcher failure. A
+  /// second live instance in the same process reports
+  /// [`Error::DuplicateInstance`].
+  pub async fn from_engine(
+    cfg: AnyDbConfig,
+    engine: EngineCtx<B>,
+    plugin_set: &PluginSet,
+    cdc_start_ts: Tso,
+    cdc_factory: Option<CdcFactory<B, S>>,
+    gc: Option<RuntimeGc>,
+  ) -> Result<Self> {
+    let cfg = cfg.validate()?;
+    let guard = SingletonGuard::acquire()?;
+    let core_li = select_core_li(&cfg)?;
+    engine.apply_plugin_set(plugin_set)?;
     let engine = Rc::new(engine);
     let (tenant, database, role) = engine
       .seed(
@@ -243,7 +281,7 @@ impl AnyDbInstance {
     let usage_collector = usage_receiver.into_collector(u64::from(engine.node_id), unix_now_ms());
     let usage_store = engine.usage_store()?;
     let (control_tx, control_rx) = mpsc::bounded_async(CONTROL_RING_CAP);
-    let cdc = cdc::build_feed(&cfg, &engine, cdc_start_ts);
+    let cdc = cdc::build_feed(&cfg, &engine, cdc_start_ts, cdc_factory);
     // Advisory leases outlive individual statements, so this core renews them
     // on the engine lifecycle instead of only at statement boundaries.
     let advisory_abort = AbortSource::new();
@@ -290,6 +328,8 @@ impl AnyDbInstance {
       control_tx,
       control_rx,
       cdc,
+      cdc_factory,
+      gc,
       cdc_checkpoint: cdc_start_ts.get(),
       gc_lease_epoch: 1,
       gc_owner_id: LeaseOwnerId::generate(),
@@ -337,19 +377,19 @@ impl AnyDbInstance {
 
   /// Auth resolver of this instance.
   #[inline]
-  pub const fn auth(&self) -> &PgTenantAuth {
+  pub const fn auth(&self) -> &PgTenantAuth<B> {
     &self.auth
   }
 
   /// Engine context of this instance.
   #[inline]
-  pub fn engine(&self) -> &EngineCtx {
+  pub fn engine(&self) -> &EngineCtx<B> {
     &self.engine
   }
 
   /// Shared engine handle used to open sessions and core servers.
   #[inline]
-  pub fn engine_handle(&self) -> Rc<EngineCtx> {
+  pub fn engine_handle(&self) -> Rc<EngineCtx<B>> {
     Rc::clone(&self.engine)
   }
 
@@ -470,7 +510,7 @@ impl AnyDbInstance {
   /// TiKV-backed usage store of this instance.
   #[inline]
   #[must_use]
-  pub const fn usage_store(&self) -> &TiKvUsageStore<KvBackend> {
+  pub const fn usage_store(&self) -> &TiKvUsageStore<B> {
     &self.usage_store
   }
 
@@ -574,23 +614,22 @@ impl AnyDbInstance {
       .await?;
       if lease_held.is_some() {
         self.gc_lease_epoch = self.gc_lease_epoch.saturating_add(1);
-        if let Ok(ts) = self.engine.tso.tso().await {
+        if let Ok(ts) = self.engine.tso.tso().await
+          && let Some(gc) = &self.gc
+        {
           let backend = self.engine.kv_backend();
+          let coord = anydb_kv::GcCoordinator::new(
+            &self.engine.keyspace,
+            u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
+          );
           let policy = GcAdvance {
             lease_held: true,
             candidate: ts,
             ttl: GC_ADVANCE_TTL_MS,
           };
           let abort = self.usage_abort.token();
-          let _ = advance_gc_with_backend(
-            self.engine.gc_queue(),
-            &self.engine.keyspace,
-            self.engine.real_pd.as_deref(),
-            &backend,
-            policy,
-            &abort,
-          )
-          .await?;
+          let _ = advance_gc_with_pd(self.engine.gc_queue(), &coord, gc, &backend, policy, &abort)
+            .await?;
         }
       }
     }
@@ -642,7 +681,7 @@ impl AnyDbInstance {
   /// # Errors
   ///
   /// Returns the session construction failure.
-  pub fn session(&self) -> Result<SessionHandle> {
+  pub fn session(&self) -> Result<SessionHandle<B>> {
     Ok(SessionHandle::new(
       Rc::clone(&self.engine),
       self.default_auth.clone(),
@@ -660,7 +699,7 @@ impl AnyDbInstance {
     tenant: &str,
     database: &str,
     role: &str,
-  ) -> PgResult<SessionHandle> {
+  ) -> PgResult<SessionHandle<B>> {
     let req = EngineLoginReq {
       engine: EngineKind::Pg,
       role_name: role,
@@ -695,7 +734,7 @@ impl AnyDbInstance {
   }
 }
 
-impl Drop for AnyDbInstance {
+impl<B: KvClient, S: CdcFeedSpi> Drop for AnyDbInstance<B, S> {
   fn drop(&mut self) {
     self.usage_abort.abort();
     self.advisory_abort.abort();

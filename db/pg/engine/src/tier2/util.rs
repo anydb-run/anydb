@@ -48,10 +48,10 @@ pub fn parse_decimal_key(raw: &str) -> Option<DecimalKey> {
 }
 
 /// Evaluates generated columns on `row` through `host`.
-pub(crate) fn recompute_generated_with_host(
+pub(crate) fn recompute_generated_with_host<B: KvClient>(
   meta: &TableMeta,
   row: &mut RowImage,
-  host: &mut EmbedRoutineHost,
+  host: &mut EmbedRoutineHost<B>,
 ) -> Result<(), Tier2Error> {
   for (idx, col) in meta.column_li.iter().enumerate() {
     if col.dropped || col.attgenerated == GeneratedKind::None {

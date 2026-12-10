@@ -12,6 +12,7 @@ use anydb_engine_spi::{
   ConnLease, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq, InlineOutcome,
   ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
+use anydb_kv::{KvBackend, KvClient};
 use anydb_mariadb_err::MariaDbDiag;
 use anydb_mariadb_proto::{
   AUTH_MYSQL_NATIVE_PASSWORD, AuthPlugin, CLIENT_DEPRECATE_EOF, CLIENT_MULTI_STATEMENTS,
@@ -27,7 +28,7 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  auth::MariaDbAuth,
+  auth::{MariaDbAuth, MariaDbAuthPlane},
   command::{self, Control},
   engine::MariaDbEngine,
   error::{Error, Result},
@@ -36,6 +37,9 @@ use crate::{
   session::MariaDbSession,
   wire::{MariaDbIo, MariaDbWire, auth_switch_payload, err_payload, ok_payload},
 };
+
+/// Lazy engine constructor of one listener.
+type EngineFactory<B> = fn() -> Option<MariaDbEngine<B>>;
 
 /// Bound on one complete login negotiation.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -50,11 +54,11 @@ const AUTH_MORE_DATA_FAST_OK: [u8; 2] = [0x01, 0x03];
 const AUTH_MORE_DATA_FULL_AUTH: [u8; 2] = [0x01, 0x04];
 
 /// Active MariaDB session transport and state.
-pub struct MariaDbConn {
+pub struct MariaDbConn<B: KvClient = KvBackend> {
   /// Buffered wire transport.
   pub(crate) wire: MariaDbWire,
   /// Session state.
-  pub(crate) session: Box<MariaDbSession>,
+  pub(crate) session: Box<MariaDbSession<B>>,
   /// Reserved connection slot until the driver reports the identifier.
   pub(crate) lease: Option<ConnLease>,
   /// Driver connection identifier; zero before `conn_started`.
@@ -62,9 +66,9 @@ pub struct MariaDbConn {
 }
 
 /// Per-core MariaDB protocol server.
-pub struct MariaDbServer {
+pub struct MariaDbServer<B: KvClient = KvBackend> {
   /// Login resolver and connection-slot accounting.
-  auth: Rc<MariaDbAuth>,
+  auth: Rc<MariaDbAuthPlane<B>>,
   /// Reserved connection slot of every live driver identifier.
   guard: Rc<RefCell<HashMap<u64, ConnLease>>>,
   /// TLS acceptor of this listener, when the daemon configured one.
@@ -80,19 +84,15 @@ pub struct MariaDbServer {
   /// Next wire connection identifier.
   conn_id: Cell<u32>,
   /// Shared storage engine, created on first use.
-  engine: RefCell<Option<Rc<MariaDbEngine>>>,
+  engine: RefCell<Option<Rc<MariaDbEngine<B>>>>,
+  /// Lazy engine constructor used when no engine was attached.
+  engine_factory: Option<EngineFactory<B>>,
 }
 
-impl MariaDbServer {
-  /// Builds a plaintext listener with the given login resolver.
-  #[must_use]
-  pub fn new(auth: MariaDbAuth) -> Self {
-    Self::from_shared(Rc::new(auth))
-  }
-
+impl<B: KvClient> MariaDbServer<B> {
   /// Builds a listener sharing an existing per-core auth plane.
   #[must_use]
-  pub fn from_shared(auth: Rc<MariaDbAuth>) -> Self {
+  pub fn from_shared(auth: Rc<MariaDbAuthPlane<B>>) -> Self {
     Self {
       auth,
       guard: Rc::new(RefCell::new(HashMap::new())),
@@ -103,23 +103,33 @@ impl MariaDbServer {
       node_id: 0,
       conn_id: Cell::new(0),
       engine: RefCell::new(None),
+      engine_factory: None,
     }
+  }
+
+  /// Attaches one lazy engine constructor used when no engine is shared.
+  #[must_use]
+  pub fn with_engine_factory(mut self, factory: EngineFactory<B>) -> Self {
+    self.engine_factory = Some(factory);
+    self
   }
 
   /// Shares an already built storage engine across every session.
   #[must_use]
-  pub fn with_engine(mut self, engine: Rc<MariaDbEngine>) -> Self {
+  pub fn with_engine(mut self, engine: Rc<MariaDbEngine<B>>) -> Self {
     self.engine = RefCell::new(Some(engine));
     self
   }
 
   /// Borrows or lazily creates the shared storage engine.
-  fn engine(&self) -> Result<Rc<MariaDbEngine>> {
+  fn engine(&self) -> Result<Rc<MariaDbEngine<B>>> {
     if let Some(engine) = self.engine.borrow().as_ref() {
       return Ok(Rc::clone(engine));
     }
-    let engine =
-      Rc::new(MariaDbEngine::try_new().ok_or(Error::Protocol("storage engine is unavailable"))?);
+    let factory = self
+      .engine_factory
+      .ok_or(Error::Protocol("storage engine is unavailable"))?;
+    let engine = Rc::new(factory().ok_or(Error::Protocol("storage engine is unavailable"))?);
     *self.engine.borrow_mut() = Some(Rc::clone(&engine));
     Ok(engine)
   }
@@ -147,7 +157,7 @@ impl MariaDbServer {
 
   /// Builds the driver hook that releases parked connection slots.
   #[must_use]
-  pub fn hook(&self) -> MariaDbHook {
+  pub fn hook(&self) -> MariaDbHook<B> {
     MariaDbHook {
       auth: Rc::clone(&self.auth),
       guard: Rc::clone(&self.guard),
@@ -204,7 +214,7 @@ impl MariaDbServer {
   }
 
   /// Negotiates one accepted transport into an authenticated connection.
-  async fn login(&self, raw: RawConn, abort: AbortToken) -> Result<MariaDbConn> {
+  async fn login(&self, raw: RawConn, abort: AbortToken) -> Result<MariaDbConn<B>> {
     ensure_alive(&abort)?;
     let (stream, peer) = match raw {
       RawConn::Tcp(stream, peer) => (stream, Some(peer)),
@@ -364,7 +374,8 @@ impl MariaDbServer {
       return Err(Error::Canceled);
     }
     let usage_sink = self.usage.as_ref().map(UsageSender::sink);
-    let mut session = MariaDbSession::new(login.auth.identity, self.node_id, usage_sink);
+    let mut session =
+      MariaDbSession::<B>::with_backend(login.auth.identity, self.node_id, usage_sink);
     session.client_deprecate_eof = response.capability & CLIENT_DEPRECATE_EOF != 0;
     session.peer_host = peer_host.map(LocalHipStr::from);
     session.engine = Some(self.engine()?);
@@ -406,7 +417,7 @@ impl MariaDbServer {
   }
 
   /// Releases the reserved slot of one closed connection.
-  async fn close_conn(&self, mut conn: MariaDbConn) {
+  async fn close_conn(&self, mut conn: MariaDbConn<B>) {
     conn.session.flush_usage();
     if let Some(lease) = conn.lease.take() {
       let _ = self.auth.release_conn_lease(lease).await;
@@ -426,7 +437,7 @@ impl MariaDbServer {
   ///
   /// The reserved slot stays in the driver guard map, so a later close or
   /// shutdown drain releases it even though the parked state carries no lease.
-  fn park_conn(&self, mut conn: MariaDbConn, abort: AbortToken) -> RunOutcome<MariaDbIdle> {
+  fn park_conn(&self, mut conn: MariaDbConn<B>, abort: AbortToken) -> RunOutcome<MariaDbIdle<B>> {
     conn.session.flush_usage();
     let peer = conn.wire.peer();
     let (io, tls) = conn.wire.into_idle();
@@ -440,20 +451,28 @@ impl MariaDbServer {
   }
 }
 
+impl MariaDbServer<KvBackend> {
+  /// Builds a plaintext listener over the default backend and lazy engine.
+  #[must_use]
+  pub fn new(auth: MariaDbAuth) -> Self {
+    Self::from_shared(Rc::new(auth)).with_engine_factory(MariaDbEngine::try_new)
+  }
+}
+
 /// Driver hook that releases the connection slot of a parked socket.
 ///
 /// The driver never reopens the executor of a parked connection it closes, so
 /// the durable `SYS_CONN_LEASE` row must be released here instead of in
 /// [`MariaDbIdle`].
-pub struct MariaDbHook {
+pub struct MariaDbHook<B: KvClient = KvBackend> {
   /// Shared per-core login resolver.
-  auth: Rc<MariaDbAuth>,
+  auth: Rc<MariaDbAuthPlane<B>>,
   /// Reserved connection slot of every live driver identifier.
   guard: Rc<RefCell<HashMap<u64, ConnLease>>>,
 }
 
-impl CoreHook<MariaDbServer> for MariaDbHook {
-  fn conn_started(&self, id: u64, conn: &mut MariaDbConn) {
+impl<B: KvClient> CoreHook<MariaDbServer<B>> for MariaDbHook<B> {
+  fn conn_started(&self, id: u64, conn: &mut MariaDbConn<B>) {
     conn.id = id;
     conn.session.connection_id = id;
     if let Some(lease) = conn.lease.take() {
@@ -469,9 +488,9 @@ impl CoreHook<MariaDbServer> for MariaDbHook {
   }
 }
 
-impl ProtocolServerSpi for MariaDbServer {
-  type Conn = MariaDbConn;
-  type Idle = MariaDbIdle;
+impl<B: KvClient> ProtocolServerSpi for MariaDbServer<B> {
+  type Conn = MariaDbConn<B>;
+  type Idle = MariaDbIdle<B>;
 
   async fn handshake(
     &self,

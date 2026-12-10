@@ -10,6 +10,7 @@ use core::str::from_utf8;
 use std::collections::BTreeMap;
 
 use anydb_base::TenantId;
+use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   CmdArg, CmdArgList, DEFAULT_PORT, put_array_len, put_bulk, put_err_msg, put_integer, put_ok,
 };
@@ -112,7 +113,7 @@ impl ReplPlane {
   }
 }
 
-impl ValkeyServer {
+impl<B: KvClient> ValkeyServer<B> {
   /// Serves `REPLICAOF <host> <port>` and its `SLAVEOF` alias.
   pub(crate) fn cmd_replicaof(
     &self,

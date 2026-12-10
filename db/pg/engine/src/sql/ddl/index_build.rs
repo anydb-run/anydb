@@ -1,7 +1,7 @@
 //! Index key extraction and GIN/HNSW registration helpers.
 
 use anydb_index::compile_expr;
-use anydb_kv::KvBackend;
+use anydb_kv::KvClient;
 
 use super::{
   index_expr::is_binary_expr,
@@ -36,8 +36,8 @@ pub(super) fn ordered_parent_val_li(
 }
 
 /// Registers a named GIN text-search index definition in `Tier2State`.
-pub(super) fn register_gin_index(
-  engine: &EngineCtx,
+pub(super) fn register_gin_index<B: KvClient>(
+  engine: &EngineCtx<B>,
   table_meta: &TableMeta,
   new_index: &IndexMeta,
   index_name: &str,
@@ -82,12 +82,12 @@ pub(super) fn index_row_from_val_li(val_li: &[(ColId, OwnedDatum)]) -> IndexRow 
 }
 
 /// Builds one fallback HNSW index bound to a table's physical placement.
-pub(super) fn new_kv_hnsw(
-  engine: &EngineCtx,
+pub(super) fn new_kv_hnsw<B: KvClient>(
+  engine: &EngineCtx<B>,
   meta: &TableMeta,
   index: &IndexMeta,
   metric: VectorMetric,
-) -> PgResult<KvHnswIndex<KvBackend>> {
+) -> PgResult<KvHnswIndex<B>> {
   let spec = KvHnsw {
     phys_table_id: meta.phys_table_id,
     index_id: index.index_id,
@@ -139,8 +139,8 @@ pub(super) fn compile_index_spec(
   .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
 }
 
-pub(super) fn backfill_one_index_entry(
-  txn: &mut SqlTxn,
+pub(super) fn backfill_one_index_entry<B: KvClient>(
+  txn: &mut SqlTxn<B>,
   spec: &IndexSpec,
   h: &Handle,
   val_li: &[(ColId, OwnedDatum)],

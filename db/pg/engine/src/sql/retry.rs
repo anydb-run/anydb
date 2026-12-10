@@ -6,6 +6,7 @@
 //! `ensure_db_loaded` path replaces the resident view before the caller rebinds
 //! or re-executes once.
 
+use anydb_kv::KvClient;
 use anydb_pg_err::{
   PgDiag, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_SCHEMA,
   SQLSTATE_UNDEFINED_TABLE,
@@ -13,7 +14,7 @@ use anydb_pg_err::{
 
 use super::*;
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Whether one bind diagnostic may retry once against a refreshed snapshot.
   ///
   /// Only an idle session retries: an explicit transaction must surface its own

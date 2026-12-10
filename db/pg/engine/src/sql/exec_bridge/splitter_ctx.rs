@@ -1,10 +1,12 @@
 //! Per-leaf splitter context derived from the catalog.
 
+use anydb_kv::KvClient;
+
 use super::*;
 
 /// Builds the splitter context of one join leaf from the scan it contains.
-pub(super) fn build_splitter_ctx_for_leaf(
-  ctx: &BridgeCtx<'_>,
+pub(super) fn build_splitter_ctx_for_leaf<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
   root: PlanId,
 ) -> SplitterCtx {

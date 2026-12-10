@@ -1,5 +1,7 @@
 //! Extension drop ordering and scope teardown.
 
+use anydb_kv::KvClient;
+
 use super::prelude::*;
 
 /// Collects the extension drop order (dependents first) for `key`.
@@ -30,8 +32,8 @@ pub(super) fn collect_extension_drop_li(
 }
 
 /// Returns the persisted record of `name`, falling back to the registry view.
-pub(super) fn persisted_ext_record(
-  engine: &EngineCtx,
+pub(super) fn persisted_ext_record<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,
 ) -> Option<PersistedExtension> {
@@ -60,8 +62,8 @@ pub(super) fn persisted_ext_record(
 /// Inside an explicit transaction the registry snapshot and the previous
 /// `SYS_META_EXT` record are pushed to the undo log so `ROLLBACK` restores
 /// both built-in and native ABI objects.
-pub(super) async fn drop_extension_scope(
-  engine: &EngineCtx,
+pub(super) async fn drop_extension_scope<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
   name: &str,

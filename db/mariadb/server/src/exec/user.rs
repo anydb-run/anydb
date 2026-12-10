@@ -1,6 +1,7 @@
 //! MariaDB account and privilege DDL execution.
 
 use anydb_base::PrivFlag;
+use anydb_kv::KvClient;
 use anydb_mariadb_sysview::DictScope;
 use anydb_sql_ir::{DdlAction, GrantScope, UserIdent, UserSpec};
 
@@ -13,9 +14,9 @@ use crate::{
 };
 
 /// Executes one account or privilege action.
-pub(crate) fn run(
-  engine: &MariaDbEngine,
-  session: &MariaDbSession,
+pub(crate) fn run<B: KvClient>(
+  engine: &MariaDbEngine<B>,
+  session: &MariaDbSession<B>,
   action: &DdlAction,
 ) -> Result<Outcome> {
   let host = session.peer_host.as_deref().unwrap_or("%");
@@ -98,9 +99,9 @@ pub(crate) fn run(
 }
 
 /// Creates one account.
-fn create(
-  engine: &MariaDbEngine,
-  session: &MariaDbSession,
+fn create<B: KvClient>(
+  engine: &MariaDbEngine<B>,
+  session: &MariaDbSession<B>,
   user: &UserSpec,
   if_not_exists: bool,
 ) -> Result<()> {
@@ -116,7 +117,11 @@ fn create(
 }
 
 /// Alters one account password.
-fn alter(engine: &MariaDbEngine, session: &MariaDbSession, user: &UserSpec) -> Result<()> {
+fn alter<B: KvClient>(
+  engine: &MariaDbEngine<B>,
+  session: &MariaDbSession<B>,
+  user: &UserSpec,
+) -> Result<()> {
   let host = user.host.as_deref().unwrap_or("%");
   engine.acl_mut().alter_user(
     session.identity.tenant_id,
@@ -128,7 +133,7 @@ fn alter(engine: &MariaDbEngine, session: &MariaDbSession, user: &UserSpec) -> R
 }
 
 /// Rejects one account statement from a database-scoped caller.
-fn require_admin(session: &MariaDbSession) -> Result<()> {
+fn require_admin<B: KvClient>(session: &MariaDbSession<B>) -> Result<()> {
   if is_admin(&session.identity) {
     return Ok(());
   }
@@ -145,7 +150,7 @@ fn account_of(user: &UserIdent) -> (&str, &str) {
 }
 
 /// Maps one grant scope onto the account store scope.
-fn dict_scope(session: &MariaDbSession, scope: &GrantScope) -> DictScope {
+fn dict_scope<B: KvClient>(session: &MariaDbSession<B>, scope: &GrantScope) -> DictScope {
   match scope {
     GrantScope::Global => DictScope::Global,
     GrantScope::Database(name) => DictScope::Database(name.as_str().to_owned()),

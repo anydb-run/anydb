@@ -29,8 +29,8 @@ const VOLATILE_DEFAULT_TOKEN_LI: [&str; 17] = [
 
 /// Whether `default_sql` must be backfilled per existing row instead of being
 /// materialized lazily from the column descriptor.
-pub(super) fn is_volatile_default(
-  engine: &EngineCtx,
+pub(super) fn is_volatile_default<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   default_sql: &str,
 ) -> bool {
@@ -49,8 +49,8 @@ pub(super) fn is_volatile_default(
 }
 
 /// Counts existing rows in `meta` with paginated key-only scans.
-async fn count_table_rows(
-  engine: &EngineCtx,
+async fn count_table_rows<B: KvClient>(
+  engine: &EngineCtx<B>,
   meta: &TableMeta,
   budget: TimeoutBudget,
 ) -> PgResult<usize> {
@@ -110,10 +110,10 @@ async fn count_table_rows(
 
 /// Adds one column through `DdlExecutor`, running an online row backfill when
 /// the column carries a volatile default expression.
-pub(super) async fn exec_add_column_online(
-  engine: &EngineCtx,
+pub(super) async fn exec_add_column_online<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
-  bridge: Option<&BridgeCtx<'_>>,
+  bridge: Option<&BridgeCtx<'_, B>>,
   embed: &mut EmbedTable,
   col_meta: ColumnMeta,
   budget: TimeoutBudget,
@@ -218,8 +218,8 @@ pub(super) async fn exec_add_column_online(
 
 /// Persists `embed.meta` plus its dialect extensions through `DdlExecutor` CAS,
 /// optionally filtering dropped GIN/HNSW index snapshots before in-memory eviction.
-pub(super) async fn flush_alter_table_ext_filtered(
-  engine: &EngineCtx,
+pub(super) async fn flush_alter_table_ext_filtered<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   embed: &mut EmbedTable,
   drop_ext_li: &[(String, bool)],
@@ -269,8 +269,8 @@ pub(super) async fn flush_alter_table_ext_filtered(
 }
 
 /// Persists `embed.meta` and all currently registered extensions through `DdlExecutor`.
-pub(super) async fn flush_alter_table_ext(
-  engine: &EngineCtx,
+pub(super) async fn flush_alter_table_ext<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   embed: &mut EmbedTable,
   budget: TimeoutBudget,

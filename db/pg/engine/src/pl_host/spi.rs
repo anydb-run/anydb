@@ -11,6 +11,7 @@ use anydb_base::{OwnedDatum, SqlType, TableId};
 use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{DataRow, EvalEnv, SlotValue, dialect_policy, eval_expr_env, predicate_holds_env};
+use anydb_kv::{KvBackend, KvClient};
 use anydb_pg_binder::bind_sql;
 use anydb_plan::{
   AggFunc, BindContext, CatalogView, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
@@ -40,8 +41,8 @@ struct CachedTable {
 }
 
 /// Session-scoped cache backing synchronous `SPI_execute`.
-pub(crate) struct SpiCache {
-  engine: Rc<EngineCtx>,
+pub(crate) struct SpiCache<B: KvClient = KvBackend> {
+  engine: Rc<EngineCtx<B>>,
   auth: SessionIdentity,
   bypass_rls: bool,
   catalog: Rc<EmbedCatalog>,
@@ -51,10 +52,10 @@ pub(crate) struct SpiCache {
   missing: Vec<TableId>,
 }
 
-impl SpiCache {
+impl<B: KvClient> SpiCache<B> {
   /// Builds one cache bound to the session identity and catalog.
   pub(crate) fn new(
-    engine: Rc<EngineCtx>,
+    engine: Rc<EngineCtx<B>>,
     auth: SessionIdentity,
     bypass_rls: bool,
     catalog: Rc<EmbedCatalog>,
@@ -101,7 +102,7 @@ impl SpiCache {
   /// Fetches one relation from the live transaction without holding any cache borrow.
   pub(crate) async fn fetch_table(
     catalog: &EmbedCatalog,
-    txn: &mut anydb_store::SqlTxn,
+    txn: &mut anydb_store::SqlTxn<B>,
     table_id: TableId,
   ) -> anydb_pg_proto::PgResult<(TableMeta, Vec<DataRow>)> {
     let Some(meta) = catalog.table_by_id(table_id).map(|snap| snap.meta.clone()) else {

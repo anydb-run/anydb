@@ -1,6 +1,7 @@
 //! `REASSIGN OWNED` and `DROP OWNED` execution.
 
 use anydb_base::EngineKind;
+use anydb_kv::KvClient;
 
 use super::{
   acl_owner::{find_kw_pos, first_ident_token, resolve_role_by_name_or_session},
@@ -9,8 +10,8 @@ use super::{
 };
 
 /// Reassigns all schemas and tables owned by `old_role` in the current DB to `new_role`.
-pub(super) async fn exec_reassign_owned(
-  engine: &EngineCtx,
+pub(super) async fn exec_reassign_owned<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sql: &str,
   budget: TimeoutBudget,
@@ -29,8 +30,8 @@ pub(super) async fn exec_reassign_owned(
 }
 
 /// Drops objects owned by the named role(s) in the current database.
-pub(super) async fn exec_drop_owned(
-  engine: &EngineCtx,
+pub(super) async fn exec_drop_owned<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sql: &str,
   budget: TimeoutBudget,
@@ -52,8 +53,8 @@ pub(super) async fn exec_drop_owned(
 
 /// Requires a superuser, or membership in the named role, for a role-wide
 /// `REASSIGN OWNED` / `DROP OWNED` operation.
-async fn require_role_membership(
-  engine: &EngineCtx,
+async fn require_role_membership<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   target: RoleId,
   target_name: &str,
@@ -89,8 +90,8 @@ async fn require_role_membership(
   ))
 }
 
-async fn drop_owned_table_li(
-  engine: &EngineCtx,
+async fn drop_owned_table_li<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   old_id_li: &[RoleId],
   budget: TimeoutBudget,
@@ -146,8 +147,8 @@ async fn drop_owned_table_li(
   Ok(())
 }
 
-async fn drop_owned_view_li(
-  engine: &EngineCtx,
+async fn drop_owned_view_li<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   old_id_li: &[RoleId],
   cascade: bool,
@@ -202,8 +203,8 @@ async fn drop_owned_view_li(
   Ok(())
 }
 
-async fn drop_owned_sequence_li(
-  engine: &EngineCtx,
+async fn drop_owned_sequence_li<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   old_id_li: &[RoleId],
   budget: TimeoutBudget,
@@ -248,8 +249,8 @@ async fn drop_owned_sequence_li(
   Ok(())
 }
 
-async fn drop_owned_schema_li(
-  engine: &EngineCtx,
+async fn drop_owned_schema_li<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   old_id_li: &[RoleId],
   cascade: bool,
@@ -303,8 +304,8 @@ async fn drop_owned_schema_li(
   Ok(())
 }
 
-async fn reassign_schema_and_table_li(
-  engine: &EngineCtx,
+async fn reassign_schema_and_table_li<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   old_id_li: &[RoleId],
   new_owner: RoleId,

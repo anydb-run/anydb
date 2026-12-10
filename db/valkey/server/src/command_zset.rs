@@ -1,18 +1,19 @@
 //! Valkey sorted-set command dispatch over [`ValkeyStore`].
 
 use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::KvClient;
 use anydb_valkey_lua::ScriptReply;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::{ZAddCfg, ZItem, ZLexBound, ZRangeBy, ZRangeCfg, ZScoreBound};
 
 use crate::{
-  backend::{ValkeyBackend, with_store},
+  backend::ValkeyBackend,
   command_store::{arity_err, format_f64, null_reply, parse_f64, parse_i64, store_err, syntax_err},
 };
 
 /// Executes one sorted-set command or returns `None` when `name` is not a zset command.
-pub(crate) async fn exec_zset_cmd(
-  backend: &ValkeyBackend,
+pub(crate) async fn exec_zset_cmd<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
@@ -54,8 +55,8 @@ pub(crate) async fn exec_zset_cmd(
   None
 }
 
-async fn cmd_zadd(
-  backend: &ValkeyBackend,
+async fn cmd_zadd<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
@@ -107,7 +108,7 @@ async fn cmd_zadd(
     Ok(h) => h,
     Err(err) => return store_err(err),
   };
-  let res = with_store!(handle, store => store.zadd(key, &item_li, cfg).await);
+  let res = handle.zadd(key, &item_li, cfg).await;
   match res {
     Ok(out) => {
       if cfg.incr {
@@ -124,8 +125,8 @@ async fn cmd_zadd(
   }
 }
 
-async fn cmd_zrem(
-  backend: &ValkeyBackend,
+async fn cmd_zrem<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   arg_li: &[Vec<u8>],
@@ -141,15 +142,15 @@ async fn cmd_zrem(
     Ok(h) => h,
     Err(err) => return store_err(err),
   };
-  let res = with_store!(handle, store => store.zrem(key, member_li).await);
+  let res = handle.zrem(key, member_li).await;
   match res {
     Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
     Err(err) => store_err(err),
   }
 }
 
-async fn cmd_zcard(
-  backend: &ValkeyBackend,
+async fn cmd_zcard<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   arg_li: &[Vec<u8>],
@@ -161,15 +162,15 @@ async fn cmd_zcard(
     Ok(h) => h,
     Err(err) => return store_err(err),
   };
-  let res = with_store!(handle, store => store.zcard(key).await);
+  let res = handle.zcard(key).await;
   match res {
     Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
     Err(err) => store_err(err),
   }
 }
 
-async fn cmd_zscore(
-  backend: &ValkeyBackend,
+async fn cmd_zscore<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
@@ -182,7 +183,7 @@ async fn cmd_zscore(
     Ok(h) => h,
     Err(err) => return store_err(err),
   };
-  let res = with_store!(handle, store => store.zscore(key, member).await);
+  let res = handle.zscore(key, member).await;
   match res {
     Ok(Some(score)) => ScriptReply::Bulk(format_f64(score).into_bytes()),
     Ok(None) => null_reply(version),
@@ -190,8 +191,8 @@ async fn cmd_zscore(
   }
 }
 
-async fn cmd_zmscore(
-  backend: &ValkeyBackend,
+async fn cmd_zmscore<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
@@ -208,7 +209,7 @@ async fn cmd_zmscore(
     Ok(h) => h,
     Err(err) => return store_err(err),
   };
-  let res = with_store!(handle, store => store.zmscore(key, member_li).await);
+  let res = handle.zmscore(key, member_li).await;
   match res {
     Ok(score_li) => ScriptReply::Array(
       score_li
@@ -223,8 +224,8 @@ async fn cmd_zmscore(
   }
 }
 
-async fn cmd_zrank(
-  backend: &ValkeyBackend,
+async fn cmd_zrank<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
@@ -244,9 +245,9 @@ async fn cmd_zrank(
     Err(err) => return store_err(err),
   };
   let res = if rev {
-    with_store!(handle, store => store.zrevrank(key, member).await)
+    handle.zrevrank(key, member).await
   } else {
-    with_store!(handle, store => store.zrank(key, member).await)
+    handle.zrank(key, member).await
   };
   match res {
     Ok(Some(out)) => ScriptReply::Integer(i64::try_from(out.rank).unwrap_or(i64::MAX)),
@@ -255,8 +256,8 @@ async fn cmd_zrank(
   }
 }
 
-async fn cmd_zcount(
-  backend: &ValkeyBackend,
+async fn cmd_zcount<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   arg_li: &[Vec<u8>],
@@ -271,15 +272,15 @@ async fn cmd_zcount(
     Ok(h) => h,
     Err(err) => return store_err(err),
   };
-  let res = with_store!(handle, store => store.zcount(key, min, max).await);
+  let res = handle.zcount(key, min, max).await;
   match res {
     Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
     Err(err) => store_err(err),
   }
 }
 
-async fn cmd_zlexcount(
-  backend: &ValkeyBackend,
+async fn cmd_zlexcount<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   arg_li: &[Vec<u8>],
@@ -294,15 +295,15 @@ async fn cmd_zlexcount(
     Ok(h) => h,
     Err(err) => return store_err(err),
   };
-  let res = with_store!(handle, store => store.zlexcount(key, &min, &max).await);
+  let res = handle.zlexcount(key, &min, &max).await;
   match res {
     Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
     Err(err) => store_err(err),
   }
 }
 
-async fn cmd_zrange(
-  backend: &ValkeyBackend,
+async fn cmd_zrange<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   arg_li: &[Vec<u8>],
@@ -380,8 +381,8 @@ async fn cmd_zrange(
   run_zrange(backend, tenant_id, db_id, key, &by, cfg).await
 }
 
-async fn cmd_zrangebylex(
-  backend: &ValkeyBackend,
+async fn cmd_zrangebylex<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   arg_li: &[Vec<u8>],
@@ -435,8 +436,8 @@ async fn cmd_zrangebylex(
   run_zrange(backend, tenant_id, db_id, key, &by, cfg).await
 }
 
-async fn run_zrange(
-  backend: &ValkeyBackend,
+async fn run_zrange<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   key: &[u8],
@@ -447,7 +448,7 @@ async fn run_zrange(
     Ok(h) => h,
     Err(err) => return store_err(err),
   };
-  let res = with_store!(handle, store => store.zrange(key, by, cfg).await);
+  let res = handle.zrange(key, by, cfg).await;
   match res {
     Ok(item_li) => format_zrange_item_li(item_li, cfg.with_score),
     Err(err) => store_err(err),
@@ -457,8 +458,8 @@ async fn run_zrange(
 /// Validates the key type, then returns the empty reply of a negative `LIMIT`
 /// offset. `ZCARD` is the cheapest type check that reaches the same
 /// `WRONGTYPE` verdict as `ZRANGE` without scanning any member.
-async fn run_empty_zrange(
-  backend: &ValkeyBackend,
+async fn run_empty_zrange<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   key: &[u8],
@@ -467,7 +468,7 @@ async fn run_empty_zrange(
     Ok(h) => h,
     Err(err) => return store_err(err),
   };
-  match with_store!(handle, store => store.zcard(key).await) {
+  match handle.zcard(key).await {
     Ok(_) => ScriptReply::Array(Vec::new()),
     Err(err) => store_err(err),
   }

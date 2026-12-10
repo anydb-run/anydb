@@ -22,20 +22,19 @@ use anydb_catalog::{
   CancelAuth, CancelReason, CancelSignal, NodeLease, SYS_NOTIFY_LOG, SYS_REPL_SLOT,
   cancel_signal_prefix, table_boundary, table_prefix_with,
 };
-use anydb_cdc::{
-  CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, PipelineCfg, Result as CdcResult,
-};
+use anydb_cdc::{Error as AnydbCdcError, PipelineCfg, Result as CdcResult};
 use anydb_engine_spi::ChangeOp;
-#[cfg(feature = "mock")]
-use anydb_kv::MockCluster;
-use anydb_kv::{GrpcCdcSource, KvClient, ReadMode, ScanReq};
+use anydb_kv::{KvBackend, KvClient, ReadMode, ScanReq};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::{
   Error as AnydbPgServerError, Result as ServerResult,
   cluster::{CancelListenerSpi, ClusterHookSpi, NotifyListenerSpi},
   notify::{decode_notification_tag, parse_notify_log_key},
 };
-use anydb_runtime::{Error, Result};
+use anydb_runtime::{
+  Error, Result,
+  runtime::{CdcFactory, CdcFeedSpi, FeedKind, RuntimeCdcFeed},
+};
 use anydb_sysview::{ActivityMeta, BackendSignal, BackendSignalKind, ReplicationMeta};
 pub use cancel::EmbedCancelListener;
 pub use db_session::{IdleDbAction, IdleDbHookFn, PeerDbHookFn, PeerDbReplyRx};
@@ -112,7 +111,7 @@ pub struct SessionActivity {
   pub state: String,
 }
 
-impl EngineCtx {
+impl<B: KvClient> EngineCtx<B> {
   /// Stable positive pid that represents this compute node in cluster views.
   #[inline]
   pub fn node_pid(&self) -> i32 {
@@ -521,15 +520,37 @@ fn parse_repl_slot_key(key: &[u8]) -> Option<(u64, u64, u64)> {
 }
 
 /// One node-level notification listener fed by the `SYS_NOTIFY_LOG` CDC stream.
-pub struct EmbedNotifyListener {
-  engine: Rc<EngineCtx>,
-  cdc: Option<EmbedClusterCdc>,
+pub struct EmbedNotifyListener<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
+  engine: Rc<EngineCtx<B>>,
+  cdc: Option<RuntimeCdcFeed<S>>,
+  cdc_factory: Option<CdcFactory<B, S>>,
 }
 
-impl EmbedNotifyListener {
-  /// Builds one listener over a core engine.
-  pub fn new(engine: Rc<EngineCtx>) -> Self {
-    Self { engine, cdc: None }
+impl<B: KvClient> EmbedNotifyListener<B, FeedKind> {
+  /// Builds one listener over a core engine and its installed CDC factory.
+  #[must_use]
+  pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
+    let cdc_factory = engine.cdc_factory();
+    Self {
+      engine,
+      cdc: None,
+      cdc_factory,
+    }
+  }
+}
+
+impl<B: KvClient, S: CdcFeedSpi> EmbedNotifyListener<B, S> {
+  /// Builds one listener with an injected ordered CDC factory.
+  #[must_use]
+  pub fn with_cdc_factory(
+    engine: Rc<EngineCtx<B>>,
+    cdc_factory: Option<CdcFactory<B, S>>,
+  ) -> Self {
+    Self {
+      engine,
+      cdc: None,
+      cdc_factory,
+    }
   }
 
   /// Opens the ordered CDC pipeline on first poll.
@@ -545,18 +566,28 @@ impl EmbedNotifyListener {
         .await
         .map_err(|_| AnydbCdcError::Aborted)?,
     );
-    self.cdc = Some(EmbedClusterCdc::open(&self.engine, start)?);
+    let factory = self.cdc_factory.ok_or(AnydbCdcError::Aborted)?;
+    self.cdc = Some(
+      factory(
+        &self.engine.backend,
+        &self.engine.keyspace,
+        notify_cfg(start),
+      )
+      .map_err(|_| AnydbCdcError::Aborted)?,
+    );
     Ok(())
   }
 }
 
-impl NotifyListenerSpi for EmbedNotifyListener {
+impl<B: KvClient, S: CdcFeedSpi> NotifyListenerSpi for EmbedNotifyListener<B, S> {
   async fn poll(&mut self) -> ServerResult<()> {
     self.ensure_cdc().await?;
     let Some(cdc) = self.cdc.as_mut() else {
       return Ok(());
     };
-    let batch = cdc.poll().await?;
+    let Some(batch) = cdc.next().await? else {
+      return Ok(());
+    };
     for change in &batch.change_li {
       if change.op != ChangeOp::Put {
         continue;
@@ -590,23 +621,51 @@ impl NotifyListenerSpi for EmbedNotifyListener {
   }
 }
 
+/// Builds the `SYS_NOTIFY_LOG` subscription of one cluster listener.
+///
+/// The listener only projects `SYS_NOTIFY_LOG` rows. Narrowing the range stops
+/// every core from decoding user-row writes during a write burst.
+fn notify_cfg(start: Tso) -> PipelineCfg {
+  let mut cfg = PipelineCfg::new(EngineKind::Pg, start);
+  cfg.old_value = false;
+  cfg.filter_loop = false;
+  cfg.with_key_range(
+    table_boundary(SYS_NOTIFY_LOG),
+    table_boundary(SYS_NOTIFY_LOG.saturating_add(1)),
+  )
+}
+
 /// Node-level cluster hook assembled from the embedded engine.
-pub struct EmbedClusterHook {
-  engine: Rc<EngineCtx>,
+pub struct EmbedClusterHook<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
+  engine: Rc<EngineCtx<B>>,
   /// Cancel-hub core of the listener server built by this hook.
   cancel_core: Option<usize>,
   /// Whether this hook builds the notification pipeline of its engine.
   notify: bool,
+  /// Ordered CDC source shared by every listener this hook builds.
+  cdc_factory: Option<CdcFactory<B, S>>,
 }
 
-impl EmbedClusterHook {
+impl<B: KvClient> EmbedClusterHook<B, FeedKind> {
   /// Builds the hook over one core engine.
-  pub fn new(engine: Rc<EngineCtx>) -> Self {
+  #[must_use]
+  pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
+    let cdc_factory = engine.cdc_factory();
     Self {
       engine,
       cancel_core: None,
       notify: true,
+      cdc_factory,
     }
+  }
+}
+
+impl<B: KvClient, S: CdcFeedSpi> EmbedClusterHook<B, S> {
+  /// Attaches the ordered CDC source of the listeners built by this hook.
+  #[must_use]
+  pub fn with_cdc_factory(mut self, factory: CdcFactory<B, S>) -> Self {
+    self.cdc_factory = Some(factory);
+    self
   }
 
   /// Restricts the cancel listener to the rows of one cancel-hub core.
@@ -629,15 +688,18 @@ impl EmbedClusterHook {
   }
 }
 
-impl ClusterHookSpi for EmbedClusterHook {
-  type Notify = EmbedNotifyListener;
-  type Cancel = EmbedCancelListener;
+impl<B: KvClient, S: CdcFeedSpi> ClusterHookSpi for EmbedClusterHook<B, S> {
+  type Notify = EmbedNotifyListener<B, S>;
+  type Cancel = EmbedCancelListener<B>;
 
   fn notify_listener(&mut self) -> Option<Self::Notify> {
     if !self.notify {
       return None;
     }
-    Some(EmbedNotifyListener::new(Rc::clone(&self.engine)))
+    Some(EmbedNotifyListener::with_cdc_factory(
+      Rc::clone(&self.engine),
+      self.cdc_factory,
+    ))
   }
 
   fn cancel_listener(&mut self) -> Option<Self::Cancel> {
@@ -649,53 +711,6 @@ impl ClusterHookSpi for EmbedClusterHook {
   }
 }
 
-/// Ordered CDC pipeline of the embedded cluster listeners.
-enum EmbedClusterCdc {
-  /// In-memory mock CDC stream.
-  #[cfg(feature = "mock")]
-  Mock(Box<CdcPipeline<MockCluster>>),
-  /// Real gRPC TiCDC stream.
-  Grpc(Box<CdcPipeline<GrpcCdcSource>>),
-}
-
-impl EmbedClusterCdc {
-  /// Opens one ordered feed at `start`.
-  fn open(engine: &EngineCtx, start: Tso) -> CdcResult<Self> {
-    let mut cfg = PipelineCfg::new(EngineKind::Pg, start);
-    cfg.old_value = false;
-    cfg.filter_loop = false;
-    // The listener only projects `SYS_NOTIFY_LOG` rows. Narrowing the range
-    // stops every core from decoding user-row writes during a write burst.
-    cfg = cfg.with_key_range(
-      table_boundary(SYS_NOTIFY_LOG),
-      table_boundary(SYS_NOTIFY_LOG.saturating_add(1)),
-    );
-    if let Some(client) = engine.tikv_client() {
-      return Ok(Self::Grpc(Box::new(CdcPipeline::from_client(client, cfg))));
-    }
-    // The mock accessor is compiled only with this crate's `mock` feature,
-    // while `KvBackend::Mock` can appear earlier through feature unification.
-    #[cfg(feature = "mock")]
-    if let Some(cluster) = engine.mock_cluster() {
-      return Ok(Self::Mock(Box::new(CdcPipeline::new(
-        cluster.clone(),
-        engine.keyspace.clone(),
-        cfg,
-      ))));
-    }
-    Err(AnydbCdcError::Aborted)
-  }
-
-  /// Polls the next ordered batch.
-  async fn poll(&mut self) -> CdcResult<CdcChangeBatch> {
-    match self {
-      #[cfg(feature = "mock")]
-      Self::Mock(pipeline) => pipeline.poll().await,
-      Self::Grpc(pipeline) => pipeline.poll().await,
-    }
-  }
-}
-
 /// Keeps one session's cancel source alive while the backend is registered.
 pub(crate) struct SessionCancel {
   source: Rc<AbortSource>,
@@ -703,14 +718,18 @@ pub(crate) struct SessionCancel {
 
 impl SessionCancel {
   /// Builds and registers one cancel source.
-  pub(crate) fn register(engine: &EngineCtx, pid: u32, activity: SessionActivity) -> Self {
+  pub(crate) fn register<B: KvClient>(
+    engine: &EngineCtx<B>,
+    pid: u32,
+    activity: SessionActivity,
+  ) -> Self {
     let source = Rc::new(AbortSource::new());
     engine.register_session(pid, activity, Rc::clone(&source));
     Self { source }
   }
 
   /// Consumes one cancel signal and installs a fresh source for later requests.
-  pub(crate) fn take_cancelled(&mut self, engine: &EngineCtx, pid: u32) -> bool {
+  pub(crate) fn take_cancelled<B: KvClient>(&mut self, engine: &EngineCtx<B>, pid: u32) -> bool {
     if !self.source.is_aborted() {
       return false;
     }
@@ -722,9 +741,9 @@ impl SessionCancel {
   }
 
   /// Moves the registration from `old_pid` to `new_pid`.
-  pub(crate) fn rebind(
+  pub(crate) fn rebind<B: KvClient>(
     &mut self,
-    engine: &EngineCtx,
+    engine: &EngineCtx<B>,
     old_pid: u32,
     new_pid: u32,
     activity: SessionActivity,

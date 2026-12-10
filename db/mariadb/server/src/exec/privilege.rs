@@ -7,6 +7,7 @@
 //! stays allowed; their renderer already clamps rows to the caller.
 
 use anydb_base::PrivFlag;
+use anydb_kv::KvClient;
 use anydb_mariadb_sysview::MariaDbSysView;
 use anydb_sql_dialect::SysViewProviderSpi;
 use anydb_sql_ir::{
@@ -29,9 +30,9 @@ struct Target {
 }
 
 /// Rejects a DML or query statement that lacks `need` on any target table.
-pub(crate) fn require_stmt(
-  session: &MariaDbSession,
-  engine: &MariaDbEngine,
+pub(crate) fn require_stmt<B: KvClient>(
+  session: &MariaDbSession<B>,
+  engine: &MariaDbEngine<B>,
   stmt: &IrStmt,
   need: PrivFlag,
 ) -> Result<()> {
@@ -103,9 +104,9 @@ fn drop_primary(target_li: &mut Vec<Target>, name: &ObjectName, current_db: &str
 }
 
 /// Rejects a DDL action that lacks the privilege its object requires.
-pub(crate) fn require_ddl(
-  session: &MariaDbSession,
-  engine: &MariaDbEngine,
+pub(crate) fn require_ddl<B: KvClient>(
+  session: &MariaDbSession<B>,
+  engine: &MariaDbEngine<B>,
   action: &DdlAction,
 ) -> Result<()> {
   let current_db = session.database();
@@ -150,9 +151,9 @@ pub(crate) fn require_ddl(
 }
 
 /// Requires `need` on one resolved target.
-fn require_target(
-  session: &MariaDbSession,
-  engine: &MariaDbEngine,
+fn require_target<B: KvClient>(
+  session: &MariaDbSession<B>,
+  engine: &MariaDbEngine<B>,
   target: &Target,
   need: PrivFlag,
 ) -> Result<()> {
@@ -186,9 +187,9 @@ fn require_target(
 }
 
 /// Requires `need` on one table named by an object name.
-fn require_table(
-  session: &MariaDbSession,
-  engine: &MariaDbEngine,
+fn require_table<B: KvClient>(
+  session: &MariaDbSession<B>,
+  engine: &MariaDbEngine<B>,
   name: &ObjectName,
   current_db: &str,
   need: PrivFlag,
@@ -202,9 +203,9 @@ fn require_table(
 }
 
 /// Requires `need` on one schema named by an object name.
-fn require_database(
-  session: &MariaDbSession,
-  engine: &MariaDbEngine,
+fn require_database<B: KvClient>(
+  session: &MariaDbSession<B>,
+  engine: &MariaDbEngine<B>,
   name: &ObjectName,
   need: PrivFlag,
 ) -> Result<()> {
@@ -220,9 +221,9 @@ fn require_database(
 }
 
 /// Requires `need` on the current or qualified database of one index name.
-fn require_index(
-  session: &MariaDbSession,
-  engine: &MariaDbEngine,
+fn require_index<B: KvClient>(
+  session: &MariaDbSession<B>,
+  engine: &MariaDbEngine<B>,
   name: &ObjectName,
   current_db: &str,
 ) -> Result<()> {
@@ -242,7 +243,7 @@ fn require_index(
 }
 
 /// Native `1142` diagnostic of one denied database.
-fn access_denied(session: &MariaDbSession, db_name: &str) -> Error {
+fn access_denied<B: KvClient>(session: &MariaDbSession<B>, db_name: &str) -> Error {
   Error::from(SqlErr::new(
     1142,
     "42000",

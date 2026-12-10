@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl EngineCtx {
+impl<B: KvClient> EngineCtx<B> {
   /// Stops and removes any active inbound subscription task matching `name`.
   pub(crate) fn stop_subscription(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) {
     if let Some((_, source)) =
@@ -56,7 +56,7 @@ impl EngineCtx {
   }
 }
 
-impl Drop for EngineCtx {
+impl<B: KvClient> Drop for EngineCtx<B> {
   fn drop(&mut self) {
     self.stop_all_subscription();
   }

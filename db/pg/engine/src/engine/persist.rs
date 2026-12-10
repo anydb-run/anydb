@@ -4,7 +4,7 @@ use anydb_catalog::TableKey;
 
 use super::*;
 
-impl EngineCtx {
+impl<B: KvClient> EngineCtx<B> {
   /// Evicts one table from the catalog cache and the per-core store cache.
   ///
   /// DDL that persists a descriptor through the online executor must drop the

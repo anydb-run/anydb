@@ -4,13 +4,14 @@ use std::net::SocketAddr;
 
 use anydb_base::Error;
 use anydb_engine_spi::{DehydratedOverlay, IdleSessionSpi};
+use anydb_kv::{KvBackend, KvClient};
 
 use crate::session::MariaDbSession;
 
 /// MariaDB session state retained while a socket rests in the idle pool.
-pub struct MariaDbIdle {
+pub struct MariaDbIdle<B: KvClient = KvBackend> {
   /// Live session state; `None` only when dehydration dropped it.
-  pub(crate) session: Option<Box<MariaDbSession>>,
+  pub(crate) session: Option<Box<MariaDbSession<B>>>,
   /// Peer address used to rebuild the connection.
   pub(crate) peer: Option<SocketAddr>,
   /// Relative idle-session timeout carried by the session.
@@ -22,10 +23,10 @@ pub struct MariaDbIdle {
   pub(crate) autocommit: bool,
 }
 
-impl MariaDbIdle {
+impl<B: KvClient> MariaDbIdle<B> {
   /// Wraps one session for idle parking.
   #[must_use]
-  pub(crate) fn new(session: Box<MariaDbSession>, peer: Option<SocketAddr>) -> Self {
+  pub(crate) fn new(session: Box<MariaDbSession<B>>, peer: Option<SocketAddr>) -> Self {
     let idle_timeout_ms = session.idle_timeout_ms();
     let autocommit = session.var.autocommit;
     Self {
@@ -37,7 +38,7 @@ impl MariaDbIdle {
   }
 }
 
-impl IdleSessionSpi for MariaDbIdle {
+impl<B: KvClient> IdleSessionSpi for MariaDbIdle<B> {
   fn can_dehydrate(&self) -> bool {
     self
       .session

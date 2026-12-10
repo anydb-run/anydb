@@ -2,6 +2,7 @@
 
 use anydb_base::{DatabaseId, EngineKind, TenantId};
 use anydb_catalog::TenantPolicy;
+use anydb_kv::KvClient;
 use anydb_pg_proto::{ServerSecret, random_salt};
 use anydb_sysview::{BackendSignal, BackendSignalKind};
 
@@ -62,8 +63,8 @@ pub(super) fn require_table_owner(
   }
 }
 
-pub(super) async fn exec_create_database(
-  engine: &EngineCtx,
+pub(super) async fn exec_create_database<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
   def: &anydb_parser::DatabaseDef,
@@ -148,8 +149,8 @@ pub(super) async fn exec_create_database(
 
 /// Removes every catalog and in-memory artifact of a database whose creation
 /// failed halfway, so `CREATE DATABASE` stays all-or-nothing.
-async fn rollback_created_database(
-  engine: &EngineCtx,
+async fn rollback_created_database<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   db_id: DatabaseId,
   budget: TimeoutBudget,
@@ -193,8 +194,8 @@ async fn rollback_created_database(
   engine.acl.borrow_mut().clear_db(auth.tenant_id, db_id);
 }
 
-pub(super) async fn exec_alter_database(
-  engine: &EngineCtx,
+pub(super) async fn exec_alter_database<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,
   sql: &str,
@@ -279,8 +280,8 @@ pub(super) async fn exec_alter_database(
   Ok(())
 }
 
-pub(super) async fn exec_alter_role(
-  engine: &EngineCtx,
+pub(super) async fn exec_alter_role<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,
   sql: &str,
@@ -437,8 +438,8 @@ pub(super) fn apply_timeout_set(sql: &str, ceiling: &mut TimeoutCeiling) {
 /// wire connection keeps a stable namespace. Physical row ranges are queued for
 /// the GC worker after the directory forgets them.
 #[inline(never)]
-pub(super) async fn exec_drop_database(
-  engine: &EngineCtx,
+pub(super) async fn exec_drop_database<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
   drop: &DropStmt,
@@ -577,8 +578,8 @@ pub(super) async fn exec_drop_database(
 }
 
 /// Drops tenant roles; role names are not schema-qualified.
-pub(super) async fn exec_drop_role(
-  engine: &EngineCtx,
+pub(super) async fn exec_drop_role<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
   drop: &DropStmt,
@@ -620,8 +621,8 @@ pub(super) async fn exec_drop_role(
 }
 
 /// Creates one database-scoped or cluster-superuser role.
-pub(super) async fn exec_create_role(
-  engine: &EngineCtx,
+pub(super) async fn exec_create_role<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
   def: &RoleDef,
@@ -701,8 +702,8 @@ pub(super) async fn exec_create_role(
 }
 
 /// Counts active and parked sessions on this core and sibling worker cores.
-async fn active_db_session_cnt(
-  engine: &EngineCtx,
+async fn active_db_session_cnt<B: KvClient>(
+  engine: &EngineCtx<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
@@ -712,8 +713,8 @@ async fn active_db_session_cnt(
 }
 
 /// Delivers termination signals to local, sibling-core, and remote sessions of `db_id`.
-async fn terminate_db_session_li(
-  engine: &EngineCtx,
+async fn terminate_db_session_li<B: KvClient>(
+  engine: &EngineCtx<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
@@ -744,8 +745,8 @@ async fn terminate_db_session_li(
 ///
 /// The wait is bounded by the statement budget and by a small poll count, so a
 /// session that cannot observe its abort token never hangs the drop forever.
-async fn drain_db_session_li(
-  engine: &EngineCtx,
+async fn drain_db_session_li<B: KvClient>(
+  engine: &EngineCtx<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   budget: TimeoutBudget,

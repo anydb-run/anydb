@@ -9,6 +9,7 @@ use anydb_base::{ColId, DatabaseId, IndexId, OwnedDatum, ScopeId, TenantId, Time
 use anydb_ddl::{Error as DdlError, GinBackfillHost, GinPage, Result as DdlResult};
 use anydb_fts::{GinConfig, GinDocAlloc, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore};
 use anydb_fts_core::{TsConfig, TsVector, parse_or_tokenize_vector};
+use anydb_kv::KvClient;
 use anydb_runtime::Error as EmbedError;
 use hio::sync::AbortToken;
 
@@ -29,8 +30,8 @@ pub(super) struct EmbedGinCfg {
 }
 
 /// GIN build bound to one engine core and one document allocator.
-pub(super) struct EmbedGinHost<'a, A: GinDocAlloc> {
-  engine: &'a EngineCtx,
+pub(super) struct EmbedGinHost<'a, A: GinDocAlloc, B: KvClient> {
+  engine: &'a EngineCtx<B>,
   gin: ShardedGin,
   alloc: &'a A,
   tenant_id: u64,
@@ -42,9 +43,9 @@ pub(super) struct EmbedGinHost<'a, A: GinDocAlloc> {
   now_ms: u64,
 }
 
-impl<'a, A: GinDocAlloc> EmbedGinHost<'a, A> {
+impl<'a, A: GinDocAlloc, B: KvClient> EmbedGinHost<'a, A, B> {
   /// Builds a host over one index definition.
-  pub(super) fn new(engine: &'a EngineCtx, cfg: EmbedGinCfg, alloc: &'a A) -> DdlResult<Self> {
+  pub(super) fn new(engine: &'a EngineCtx<B>, cfg: EmbedGinCfg, alloc: &'a A) -> DdlResult<Self> {
     let gin_cfg = GinConfig::new(cfg.phys_table_id, IndexId::new(cfg.index_id), cfg.scope_id)
       .with_tokenizer(cfg.tokenizer);
     let gin = ShardedGin::new(gin_cfg)?;
@@ -72,7 +73,7 @@ fn embed_err(err: EmbedError) -> DdlError {
   }
 }
 
-impl<A: GinDocAlloc> GinBackfillHost for EmbedGinHost<'_, A> {
+impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for EmbedGinHost<'_, A, B> {
   fn validate(&self) -> DdlResult<()> {
     // A non-registrable GIN family (`jsonb`, partition child) has no text
     // postings to build; the descriptor alone is the durable definition.

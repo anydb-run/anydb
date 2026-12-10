@@ -8,6 +8,7 @@ use core::{
 use anydb_exec::{
   BeforeOutcome, DmlHost, DmlHostSpi, Error as ExecError, PartitionTarget, Result as ExecResult,
 };
+use anydb_kv::KvClient;
 
 use super::*;
 
@@ -48,8 +49,8 @@ pub(super) struct HostCfg {
 }
 
 /// Embedded host wired into one shared data-modifying operator.
-pub(super) struct EmbedDmlHost<'a> {
-  pub(super) bridge: &'a BridgeCtx<'a>,
+pub(super) struct EmbedDmlHost<'a, B: KvClient> {
+  pub(super) bridge: &'a BridgeCtx<'a, B>,
   pub(super) table: TableMeta,
   pub(super) store: TableStore,
   pub(super) full_proj: Vec<ColId>,
@@ -67,14 +68,14 @@ pub(super) struct EmbedDmlHost<'a> {
   has_generated: bool,
   has_check: bool,
   fk_li: Vec<ForeignKey>,
-  pl_host: Option<RefCell<Option<EmbedRoutineHost>>>,
+  pl_host: Option<RefCell<Option<EmbedRoutineHost<B>>>>,
   capture: TransitionCapture,
   spill: HioSpill,
   after_row_li: Vec<trigger::AfterRowPending>,
 }
 
-impl<'a> EmbedDmlHost<'a> {
-  pub(super) fn new(bridge: &'a BridgeCtx<'a>, cfg: HostCfg) -> Self {
+impl<'a, B: KvClient> EmbedDmlHost<'a, B> {
+  pub(super) fn new(bridge: &'a BridgeCtx<'a, B>, cfg: HostCfg) -> Self {
     let HostCfg {
       table,
       store,
@@ -188,11 +189,11 @@ impl<'a> EmbedDmlHost<'a> {
     Ok(())
   }
 
-  fn take_host(&self) -> Option<EmbedRoutineHost> {
+  fn take_host(&self) -> Option<EmbedRoutineHost<B>> {
     self.pl_host.as_ref()?.borrow_mut().take()
   }
 
-  fn put_host(&self, host: EmbedRoutineHost) {
+  fn put_host(&self, host: EmbedRoutineHost<B>) {
     if let Some(cell) = &self.pl_host {
       *cell.borrow_mut() = Some(host);
     }
@@ -255,7 +256,7 @@ impl<'a> EmbedDmlHost<'a> {
   }
 }
 
-impl DmlHostSpi for EmbedDmlHost<'_> {
+impl<B: KvClient> DmlHostSpi<B> for EmbedDmlHost<'_, B> {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     constraint::validate_enum_not_null(self.bridge, &self.table, projection, row)
       .map_err(ExecError::Diag)
@@ -320,7 +321,7 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
 
   async fn find_partial_unique(
     &self,
-    txn: &mut SqlTxn,
+    txn: &mut SqlTxn<B>,
     probe: PartialUniqueProbe<'_>,
   ) -> ExecResult<Option<(Handle, bool)>> {
     if !partial_unique::has_partial_unique(&self.table) {
@@ -601,7 +602,7 @@ impl DmlHostSpi for EmbedDmlHost<'_> {
     }
     let old_img = old_row.map(|row| self.image_for(view, row));
     let new_img = (event != DmlEvent::Delete).then(|| self.image_for(view, new_row));
-    Tier2State::capture_transition_row(&mut self.capture, &mut self.spill, old_img, new_img)
+    Tier2State::<B>::capture_transition_row(&mut self.capture, &mut self.spill, old_img, new_img)
       .await
       .map_err(|err| ExecError::Diag(Box::new(PgDiag::new(SQLSTATE_INTERNAL_ERROR, err))))?;
     Ok(())

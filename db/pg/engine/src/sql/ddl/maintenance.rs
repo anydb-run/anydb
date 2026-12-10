@@ -6,6 +6,7 @@
 //! and `VACUUM ANALYZE` collects statistics through the regular analyze path.
 
 use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::KvClient;
 use anydb_parser::VacuumStmt;
 use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
 use hio_sync::AbortToken;
@@ -21,7 +22,7 @@ use crate::{
   },
 };
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Accepts maintenance and catalog-utility statements the planner does not
   /// model.
   ///

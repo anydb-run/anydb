@@ -9,6 +9,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableMeta};
 use anydb_exec::DataRow;
+use anydb_kv::KvClient;
 use anydb_mariadb_sysview::{
   DictCatalog, DictDatabase, DictSession, DictUsage, DictValue, DictVar, MariaDbSysView,
   VirtualRelation, relation, relation_by_id,
@@ -131,7 +132,10 @@ pub fn schema_id(schema: &str) -> SchemaId {
 
 /// Renders the rows and output types of one virtual relation.
 #[must_use]
-pub fn render_row_li(ctx: &QueryCtx<'_>, view: &VirtualRelation) -> (Vec<SqlType>, Vec<DataRow>) {
+pub fn render_row_li<B: KvClient>(
+  ctx: &QueryCtx<'_, B>,
+  view: &VirtualRelation,
+) -> (Vec<SqlType>, Vec<DataRow>) {
   let dir = ctx.dir;
   let database_li: Vec<DictDatabase<'_>> = dir
     .database_li()
@@ -185,12 +189,12 @@ pub type RenderedView = (Vec<SqlType>, Vec<DataRow>);
 
 /// Renders the rows of one relation identifier.
 #[must_use]
-pub fn render_view_id(ctx: &QueryCtx<'_>, view_id: u32) -> Option<RenderedView> {
+pub fn render_view_id<B: KvClient>(ctx: &QueryCtx<'_, B>, view_id: u32) -> Option<RenderedView> {
   relation_by_id(view_id).map(|view| render_row_li(ctx, view))
 }
 
 /// Session variables visible through `performance_schema`.
-fn session_var_li(ctx: &QueryCtx<'_>) -> Vec<DictVar> {
+fn session_var_li<B: KvClient>(ctx: &QueryCtx<'_, B>) -> Vec<DictVar> {
   var_name_li()
     .into_iter()
     .filter_map(|name| {

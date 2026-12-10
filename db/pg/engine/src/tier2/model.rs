@@ -348,57 +348,57 @@ pub(crate) type ObjectIdMap = HashMap<(u64, String), u64>;
 /// Declarative partition schemes keyed by parent table.
 pub(crate) type PartMap = HashMap<ScopeKey, PartitionEntry>;
 
-/// Arguments for firing statement-level triggers with an external [`EmbedRoutineHost`].
-pub(crate) struct StmtTriggerReq<'a> {
+/// Arguments for firing statement-level triggers with an external [`EmbedRoutineHost<B>`].
+pub(crate) struct StmtTriggerReq<'a, B: KvClient> {
   pub table_id: u64,
   pub meta: &'a TableMeta,
   pub event: Event,
   pub timing: Timing,
-  pub host: &'a mut EmbedRoutineHost,
+  pub host: &'a mut EmbedRoutineHost<B>,
   pub capture: Option<&'a mut TransitionCapture>,
   pub spill: &'a mut HioSpill,
-  pub engine: &'a EngineCtx,
+  pub engine: &'a EngineCtx<B>,
   pub budget: TimeoutBudget,
   pub abort: &'a AbortToken,
 }
 
 /// Arguments for firing `BEFORE` row triggers.
-pub(crate) struct BeforeRowReq<'a> {
+pub(crate) struct BeforeRowReq<'a, B: KvClient> {
   pub table_id: u64,
   pub meta: &'a TableMeta,
   pub event: Event,
   pub old: Option<&'a RowImage>,
   pub new: RowImage,
   pub target_col_li: &'a [ColId],
-  pub host: &'a mut EmbedRoutineHost,
-  pub engine: &'a EngineCtx,
+  pub host: &'a mut EmbedRoutineHost<B>,
+  pub engine: &'a EngineCtx<B>,
   pub budget: TimeoutBudget,
   pub abort: &'a AbortToken,
 }
 
 /// Arguments for firing `AFTER` row triggers.
-pub(crate) struct AfterRowReq<'a> {
+pub(crate) struct AfterRowReq<'a, B: KvClient> {
   pub table_id: u64,
   pub meta: &'a TableMeta,
   pub event: Event,
   pub old: Option<&'a RowImage>,
   pub new: Option<&'a RowImage>,
   pub target_col_li: &'a [ColId],
-  pub host: &'a mut EmbedRoutineHost,
+  pub host: &'a mut EmbedRoutineHost<B>,
   pub capture: Option<&'a mut TransitionCapture>,
   pub spill: &'a mut HioSpill,
-  pub engine: &'a EngineCtx,
+  pub engine: &'a EngineCtx<B>,
   pub budget: TimeoutBudget,
   pub abort: &'a AbortToken,
 }
 
 /// One statement-trigger phase invocation.
-pub(crate) struct StatementFire<'a> {
+pub(crate) struct StatementFire<'a, B: KvClient> {
   pub(crate) set: &'a TriggerSet,
   pub(crate) meta: &'a TableMeta,
   pub(crate) event: Event,
   pub(crate) timing: Timing,
-  pub(crate) host: &'a mut EmbedRoutineHost,
+  pub(crate) host: &'a mut EmbedRoutineHost<B>,
   pub(crate) capture: Option<&'a TransitionCapture>,
   pub(crate) spill: &'a mut HioSpill,
   pub(crate) abort: &'a AbortToken,
@@ -433,7 +433,7 @@ pub struct PartitionChild {
 }
 
 /// Pre-built KV HNSW index registration.
-pub(crate) struct HnswBuiltReq {
+pub(crate) struct HnswBuiltReq<B: KvClient = KvBackend> {
   /// Owning table id.
   pub table_id: u64,
   /// Owning index id.
@@ -445,7 +445,7 @@ pub(crate) struct HnswBuiltReq {
   /// Index name.
   pub index_name: String,
   /// Built index instance.
-  pub index: KvHnswIndex<KvBackend>,
+  pub index: KvHnswIndex<B>,
 }
 
 /// One GIN index lookup.

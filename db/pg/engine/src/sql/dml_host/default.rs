@@ -1,5 +1,7 @@
 //! Column default evaluation and distributed sequence prefetching.
 
+use anydb_kv::KvClient;
+
 use super::*;
 
 /// Rejects explicit updates to a `GENERATED ALWAYS` column.
@@ -36,8 +38,8 @@ pub(super) fn reject_generated_insert(table: &TableMeta, target_col_li: &[ColId]
   Ok(())
 }
 /// Reserves one value for every `nextval('...')` call in a default expression.
-pub(crate) async fn prefetch_default_nextval_li(
-  bridge: &BridgeCtx<'_>,
+pub(crate) async fn prefetch_default_nextval_li<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   expr: &str,
 ) -> PgResult<()> {
   let engine = bridge.engine;

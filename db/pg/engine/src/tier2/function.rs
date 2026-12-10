@@ -1,10 +1,11 @@
 //! PL/pgSQL and SQL routine registry.
 
+use anydb_kv::KvClient;
 use anydb_plpgsql::Volatility;
 
 use super::*;
 
-impl Tier2State {
+impl<B: KvClient> Tier2State<B> {
   /// Compiles and registers one `CREATE FUNCTION` / `CREATE PROCEDURE`.
   ///
   /// `replace` mirrors `CREATE OR REPLACE`: an existing routine is overwritten
@@ -682,7 +683,7 @@ impl Tier2State {
     &self,
     func: &CompiledFunction,
     arg_li: &[OwnedDatum],
-    host: &mut EmbedRoutineHost,
+    host: &mut EmbedRoutineHost<B>,
     cfg: CallCfg,
   ) -> Result<CallResult, Tier2Error> {
     invoke_async(func, host, arg_li, cfg)
@@ -694,7 +695,7 @@ impl Tier2State {
   pub(crate) async fn run_do_with_host(
     &self,
     src: &str,
-    host: &mut EmbedRoutineHost,
+    host: &mut EmbedRoutineHost<B>,
     cfg: CallCfg,
   ) -> Result<NoticeList, Tier2Error> {
     let func = compile_do_block(src).map_err(|err| Tier2Error::message(err.to_string()))?;

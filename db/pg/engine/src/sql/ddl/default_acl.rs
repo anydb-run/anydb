@@ -2,6 +2,7 @@
 //! persistence, and operator-class validation.
 
 use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::KvClient;
 use anydb_tenant::TenantRole;
 use ihash::HashMap;
 
@@ -23,8 +24,8 @@ pub(super) struct RoleDefaultSyncReq<'a> {
 }
 
 /// Persists `ALTER DEFAULT PRIVILEGES ... GRANT|REVOKE ... ON TABLES|SEQUENCES|ROUTINES`.
-pub(super) async fn exec_alter_default_priv(
-  engine: &EngineCtx,
+pub(super) async fn exec_alter_default_priv<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sql: &str,
   budget: TimeoutBudget,
@@ -116,8 +117,8 @@ pub(super) async fn exec_alter_default_priv(
 }
 
 /// Persists or clears a role's startup `SET role` target under tenant scope.
-pub(super) async fn sync_role_default_guc(
-  engine: &EngineCtx,
+pub(super) async fn sync_role_default_guc<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   req: RoleDefaultSyncReq<'_>,
   budget: TimeoutBudget,
@@ -215,8 +216,8 @@ pub(super) async fn sync_role_default_guc(
 }
 
 /// Enables persisted strict ACL enforcement for `(tenant_id, db_id)`.
-pub(super) async fn mark_db_acl_strict(
-  engine: &EngineCtx,
+pub(super) async fn mark_db_acl_strict<B: KvClient>(
+  engine: &EngineCtx<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
@@ -311,8 +312,8 @@ fn parse_alter_default_priv(sql: &str) -> Option<ParsedDefaultPriv> {
 }
 
 /// Validates the schema-qualified name of `CREATE OPERATOR CLASS`.
-pub(super) fn validate_operator_class(
-  engine: &EngineCtx,
+pub(super) fn validate_operator_class<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sql: &str,
 ) -> PgResult<()> {

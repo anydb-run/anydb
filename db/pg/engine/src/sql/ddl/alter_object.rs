@@ -1,5 +1,7 @@
 //! ALTER rename, schema move and sequence option DDL.
 
+use anydb_kv::KvClient;
+
 use super::{
   acl_owner::require_schema_id_owner,
   acl_owner_to::{exec_owner_to_schema_owned, exec_owner_to_validated},
@@ -39,8 +41,8 @@ pub(super) fn rename_to_target(text: &str) -> Option<String> {
 }
 
 /// Applies the modelled `ALTER VIEW` / `ALTER MATERIALIZED VIEW` actions.
-pub(super) async fn exec_alter_view(
-  ctx: &DdlCtx<'_, '_>,
+pub(super) async fn exec_alter_view<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
   tbl: &AlterTable,
   if_exists: bool,
 ) -> PgResult<()> {
@@ -164,8 +166,8 @@ pub(super) async fn exec_alter_view(
 }
 
 /// Renames one table while keeping its identifier, indexes and constraints.
-pub(super) async fn alter_table_rename(
-  engine: &EngineCtx,
+pub(super) async fn alter_table_rename<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
   table_name: &str,
@@ -282,8 +284,8 @@ pub(super) async fn alter_table_rename(
 }
 
 #[inline(never)]
-pub(super) async fn alter_table_set_schema(
-  engine: &EngineCtx,
+pub(super) async fn alter_table_set_schema<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   src_schema: SchemaId,
   table_name: &str,
@@ -338,7 +340,10 @@ pub(super) async fn alter_table_set_schema(
 }
 
 /// Applies `ALTER SEQUENCE` options and persists the updated counter row.
-pub(super) async fn exec_alter_sequence(ctx: &DdlCtx<'_, '_>, def: &AlterTable) -> PgResult<()> {
+pub(super) async fn exec_alter_sequence<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
+  def: &AlterTable,
+) -> PgResult<()> {
   let DdlCtx {
     engine,
     auth,

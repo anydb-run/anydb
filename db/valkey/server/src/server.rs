@@ -18,7 +18,7 @@ use anydb_engine_spi::{
 };
 #[cfg(feature = "mock")]
 use anydb_kv::MockTiKvClient;
-use anydb_kv::TiKvClient;
+use anydb_kv::{KvBackend, KvClient, TiKvClient};
 use anydb_net::TlsAcceptorSlot;
 use anydb_usage::UsageSender;
 use anydb_valkey_proto::RespVersion;
@@ -30,7 +30,7 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  auth::ValkeyAuth,
+  auth::ValkeyAuthPlane,
   backend::{ActiveSessionTable, TenantLuaState, ValkeyBackend},
   error::{Error, Result},
   meta_kv::AclEpochMap,
@@ -142,11 +142,14 @@ impl IdleSessionSpi for ValkeyIdle {
 }
 
 /// Per-core Valkey protocol server.
-pub struct ValkeyServer {
+///
+/// The key-value backend is a static generic with a production default, so the
+/// server keeps monomorphised storage calls and no storage enum dispatch.
+pub struct ValkeyServer<B: KvClient = KvBackend> {
   /// Dialect a fresh connection starts in.
   version: RespVersion,
   /// Login resolver and connection-slot accounting.
-  auth: Rc<ValkeyAuth>,
+  auth: Rc<ValkeyAuthPlane<B>>,
   /// Reserved connection slot of every live driver identifier.
   pub(crate) guard: Rc<RefCell<HashMap<u64, ConnLease>>>,
   /// Per-connection cancel secret of every live driver identifier.
@@ -168,7 +171,7 @@ pub struct ValkeyServer {
   /// Live sessions indexed by `client_id` for `CLIENT KILL`.
   pub(crate) active: Rc<ActiveSessionTable>,
   /// Optional key-value backend serving store commands and Lua `redis.call`.
-  pub(crate) backend: Option<ValkeyBackend>,
+  pub(crate) backend: Option<ValkeyBackend<B>>,
   /// Per-tenant Lua function registries and script caches.
   pub(crate) lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
   /// Per-tenant cached ACL metadata epoch for cross-node sync.
@@ -179,28 +182,28 @@ pub struct ValkeyServer {
   conn_id: Cell<u64>,
 }
 
-impl ValkeyServer {
+impl<B: KvClient> ValkeyServer<B> {
   /// Builds a server sharing one per-core auth plane.
   #[must_use]
-  pub fn with_auth(auth: ValkeyAuth) -> Self {
+  pub fn with_auth(auth: ValkeyAuthPlane<B>) -> Self {
     Self::with_auth_version(auth, RespVersion::Resp2)
   }
 
   /// Builds a server sharing one already-shared per-core auth plane.
   #[must_use]
-  pub fn from_shared(auth: Rc<ValkeyAuth>) -> Self {
+  pub fn from_shared(auth: Rc<ValkeyAuthPlane<B>>) -> Self {
     Self::from_shared_version(auth, RespVersion::Resp2)
   }
 
   /// Builds a server sharing one per-core auth plane and dialect.
   #[must_use]
-  pub fn with_auth_version(auth: ValkeyAuth, version: RespVersion) -> Self {
+  pub fn with_auth_version(auth: ValkeyAuthPlane<B>, version: RespVersion) -> Self {
     Self::from_shared_version(Rc::new(auth), version)
   }
 
   /// Builds a server sharing an auth plane and starting dialect.
   #[must_use]
-  pub fn from_shared_version(auth: Rc<ValkeyAuth>, version: RespVersion) -> Self {
+  pub fn from_shared_version(auth: Rc<ValkeyAuthPlane<B>>, version: RespVersion) -> Self {
     let default_tenant = auth
       .default_tenant()
       .map(|name| LocalHipStr::from(name.to_owned()));
@@ -223,21 +226,6 @@ impl ValkeyServer {
       node_id: 0,
       conn_id: Cell::new(0),
     }
-  }
-
-  /// Attaches a live TiKV client so store and Lua commands run against storage.
-  #[must_use]
-  pub fn with_tikv(mut self, client: TiKvClient, keyspace: ValkeyKeyspace) -> Self {
-    self.backend = Some(ValkeyBackend::tikv(client, keyspace));
-    self
-  }
-
-  /// Attaches an in-memory mock TiKV client for local and integration tests.
-  #[cfg(feature = "mock")]
-  #[must_use]
-  pub fn with_mock_store(mut self, client: MockTiKvClient, keyspace: ValkeyKeyspace) -> Self {
-    self.backend = Some(ValkeyBackend::mock(client, keyspace));
-    self
   }
 
   /// Dialect this listener advertises in `HELLO`.
@@ -284,7 +272,7 @@ impl ValkeyServer {
 
   /// Builds the driver hook that releases parked connection slots.
   #[must_use]
-  pub fn hook(&self) -> ValkeyHook {
+  pub fn hook(&self) -> ValkeyHook<B> {
     ValkeyHook {
       auth: Rc::clone(&self.auth),
       guard: Rc::clone(&self.guard),
@@ -295,7 +283,7 @@ impl ValkeyServer {
   /// Login resolver shared by every session of this core.
   #[inline]
   #[must_use]
-  pub fn auth(&self) -> &ValkeyAuth {
+  pub fn auth(&self) -> &ValkeyAuthPlane<B> {
     self.auth.as_ref()
   }
 
@@ -508,5 +496,22 @@ impl ValkeyServer {
     let reply_byte = conn.wire.take_tx_byte();
     conn.session.add_usage(reply_byte, 0, 0, 0);
     write.is_ok()
+  }
+}
+
+impl ValkeyServer<KvBackend> {
+  /// Attaches a live TiKV client so store and Lua commands run against storage.
+  #[must_use]
+  pub fn with_tikv(mut self, client: TiKvClient, keyspace: ValkeyKeyspace) -> Self {
+    self.backend = Some(ValkeyBackend::tikv(client, keyspace));
+    self
+  }
+
+  /// Attaches an in-memory mock TiKV client for local and integration tests.
+  #[cfg(feature = "mock")]
+  #[must_use]
+  pub fn with_mock_store(mut self, client: MockTiKvClient, keyspace: ValkeyKeyspace) -> Self {
+    self.backend = Some(ValkeyBackend::mock(client, keyspace));
+    self
   }
 }

@@ -3,6 +3,7 @@
 use anydb_base::{ColId, SqlType};
 use anydb_catalog::{ConstraintKind, GeneratedKind, ReplicaIdentity, TableMeta};
 use anydb_engine_spi::SessionIdentity;
+use anydb_kv::KvClient;
 use anydb_pg_err::OidMap;
 use anydb_pg_proto::FormatCode;
 use ihash::{HashSet, HashSetExt};
@@ -19,8 +20,8 @@ pub(crate) struct ReplPubResult {
 }
 
 /// Intercepts PostgreSQL 19 `subscriptioncmds.c` / `tablesync.c` `walrcv_exec` queries.
-pub(crate) fn try_exec_repl_pub_query(
-  engine: &EngineCtx,
+pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sql: &str,
 ) -> Option<ReplPubResult> {
@@ -322,8 +323,8 @@ pub(crate) fn try_exec_repl_pub_query(
   None
 }
 
-fn pub_included_table_li(
-  engine: &EngineCtx,
+fn pub_included_table_li<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   req_li: &[String],
 ) -> Vec<(String, String)> {

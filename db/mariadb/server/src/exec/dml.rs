@@ -19,6 +19,7 @@ use anydb_exec::{
   deferred_auto_id, pk_col_li,
 };
 use anydb_expr::ExprId;
+use anydb_kv::KvClient;
 use anydb_plan::{
   BindContext, ConflictAction as PlanConflictAction, InsertNode, IrBinder, OnConflictPlan, PlanIr,
   PlanNode, RoleContext,
@@ -45,7 +46,10 @@ pub(crate) struct DmlOutcome {
 }
 
 /// Executes one `INSERT`.
-pub(crate) async fn run_insert(ctx: &QueryCtx<'_>, stmt: &InsertStmt) -> Result<DmlOutcome> {
+pub(crate) async fn run_insert<B: KvClient>(
+  ctx: &QueryCtx<'_, B>,
+  stmt: &InsertStmt,
+) -> Result<DmlOutcome> {
   let plan = bind(ctx, &IrStmt::Insert(Box::new(stmt.clone())))?;
   let plan = Rc::new(plan);
   let Some(PlanNode::Insert(node)) = plan.node(plan.root()).cloned() else {
@@ -118,12 +122,12 @@ pub(crate) async fn run_insert(ctx: &QueryCtx<'_>, stmt: &InsertStmt) -> Result<
 }
 
 /// Builds the deferred identity descriptor of one `AUTO_INCREMENT` column.
-fn deferred_of(
-  ctx: &QueryCtx<'_>,
+fn deferred_of<B: KvClient>(
+  ctx: &QueryCtx<'_, B>,
   meta: &TableMeta,
   full: &[ColId],
   auto_col: ColId,
-) -> Result<Option<DeferredAutoId>> {
+) -> Result<Option<DeferredAutoId<B>>> {
   let Some(column) = meta.column(auto_col) else {
     return Ok(None);
   };
@@ -165,7 +169,10 @@ fn auto_kind(sql_type: SqlType) -> AutoIdKind {
 }
 
 /// Executes one `UPDATE`.
-pub(crate) async fn run_update(ctx: &QueryCtx<'_>, stmt: &UpdateStmt) -> Result<DmlOutcome> {
+pub(crate) async fn run_update<B: KvClient>(
+  ctx: &QueryCtx<'_, B>,
+  stmt: &UpdateStmt,
+) -> Result<DmlOutcome> {
   let plan = bind(ctx, &IrStmt::Update(Box::new(stmt.clone())))?;
   let plan = Rc::new(plan);
   let Some(PlanNode::Update(node)) = plan.node(plan.root()).cloned() else {
@@ -229,7 +236,10 @@ pub(crate) async fn run_update(ctx: &QueryCtx<'_>, stmt: &UpdateStmt) -> Result<
 }
 
 /// Executes one `DELETE`.
-pub(crate) async fn run_delete(ctx: &QueryCtx<'_>, stmt: &DeleteStmt) -> Result<DmlOutcome> {
+pub(crate) async fn run_delete<B: KvClient>(
+  ctx: &QueryCtx<'_, B>,
+  stmt: &DeleteStmt,
+) -> Result<DmlOutcome> {
   let plan = bind(ctx, &IrStmt::Delete(Box::new(stmt.clone())))?;
   let plan = Rc::new(plan);
   let Some(PlanNode::Delete(node)) = plan.node(plan.root()).cloned() else {
@@ -276,8 +286,8 @@ pub(crate) async fn run_delete(ctx: &QueryCtx<'_>, stmt: &DeleteStmt) -> Result<
 }
 
 /// Pulls one DML operator to completion.
-async fn pull(phys: &mut PhysExec, ctx: &QueryCtx<'_>) -> Result<()> {
-  let mut exec_ctx = ExecContext::<MariaDbDialect, NoSysViewProvider>::new_in(ctx.budget);
+async fn pull<B: KvClient>(phys: &mut PhysExec<B>, ctx: &QueryCtx<'_, B>) -> Result<()> {
+  let mut exec_ctx = ExecContext::<MariaDbDialect, NoSysViewProvider, B>::new_in(ctx.budget);
   exec_ctx.abort = Some(ctx.abort.clone());
   collect_all_async(phys, &mut exec_ctx)
     .await
@@ -286,7 +296,7 @@ async fn pull(phys: &mut PhysExec, ctx: &QueryCtx<'_>) -> Result<()> {
 }
 
 /// Binds one statement through the shared generic binder.
-fn bind(ctx: &QueryCtx<'_>, stmt: &IrStmt) -> Result<PlanIr> {
+fn bind<B: KvClient>(ctx: &QueryCtx<'_, B>, stmt: &IrStmt) -> Result<PlanIr> {
   let view = TenantCatalog::new(ctx.dir, ctx.tenant_id);
   let bind_ctx =
     BindContext::<MariaDbDialect>::new(ctx.tenant_id, ctx.db.db_id, ctx.db.name.as_str(), ctx.user);
@@ -330,10 +340,10 @@ fn input_type_li(meta: &TableMeta, projection: &[ColId]) -> Vec<SqlType> {
 }
 
 /// Evaluates the `VALUES` rows of one insert plan.
-async fn eval_source_li(
+async fn eval_source_li<B: KvClient>(
   plan: &Rc<PlanIr>,
   node: &InsertNode,
-  ctx: &QueryCtx<'_>,
+  ctx: &QueryCtx<'_, B>,
 ) -> Result<Vec<DataRow>> {
   let expr_li = plan
     .expr_ref_li
@@ -412,8 +422,8 @@ fn bound_predicate(plan: &Rc<PlanIr>, expr: ExprId) -> Predicate {
 }
 
 /// Materializes the rows one `UPDATE` or `DELETE` targets.
-async fn target_row_li(
-  ctx: &QueryCtx<'_>,
+async fn target_row_li<B: KvClient>(
+  ctx: &QueryCtx<'_, B>,
   table: &ObjectName,
   where_clause: Option<&IrExpr>,
   meta: &TableMeta,
@@ -428,8 +438,8 @@ async fn target_row_li(
 ///
 /// The projection includes the hidden `_rowid` of a table declared without an
 /// explicit primary key, so the executor can address each target row.
-fn target_query(
-  ctx: &QueryCtx<'_>,
+fn target_query<B: KvClient>(
+  ctx: &QueryCtx<'_, B>,
   table: &ObjectName,
   where_clause: Option<&IrExpr>,
   meta: &TableMeta,

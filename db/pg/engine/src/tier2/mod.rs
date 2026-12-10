@@ -41,7 +41,7 @@ use anydb_fts::{
 };
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, parse_or_tokenize_vector};
 use anydb_index::{Handle, KvHnswIndex, VectorMetric};
-use anydb_kv::KvBackend;
+use anydb_kv::{KvBackend, KvClient};
 use anydb_parser::{
   AstArena, CreateObject, Expr, FunctionDef, Literal, Node, SetExpr, Stmt, parse as parse_pg,
 };

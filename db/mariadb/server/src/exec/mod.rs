@@ -19,6 +19,7 @@ use std::{rc::Rc, time::Instant};
 use anydb_base::{PrivFlag, RoleId, TenantId, TimeoutBudget, UsageSlice};
 use anydb_catalog::DatabaseMeta;
 use anydb_exec::ddl_implicit_commit;
+use anydb_kv::KvClient;
 use anydb_sql_dialect::MariaDbDialect;
 use anydb_sql_ir::{DdlAction, IrStmt, TxnStmt};
 use anydb_store::SqlTxn;
@@ -36,7 +37,7 @@ use crate::{
 
 /// Owned result of one executed statement.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Outcome {
+pub struct Outcome {
   /// Result column names.
   pub col_name_li: Vec<String>,
   /// Result rows; `None` is SQL `NULL`.
@@ -50,9 +51,9 @@ pub(crate) struct Outcome {
 }
 
 /// Session, catalog and transaction handles shared by every executor.
-pub(crate) struct QueryCtx<'a> {
+pub(crate) struct QueryCtx<'a, B: KvClient> {
   /// Owning listener engine.
-  pub engine: &'a MariaDbEngine,
+  pub engine: &'a MariaDbEngine<B>,
   /// Catalog snapshot of this listener.
   pub dir: &'a Directory,
   /// Tenant owning the session.
@@ -74,7 +75,7 @@ pub(crate) struct QueryCtx<'a> {
   /// Session variables.
   pub var: &'a SessionVar,
   /// Active storage transaction.
-  pub txn: &'a Rc<Mutex<SqlTxn>>,
+  pub txn: &'a Rc<Mutex<SqlTxn<B>>>,
   /// Statement deadline budget.
   pub budget: TimeoutBudget,
   /// Session cancellation token.
@@ -82,8 +83,8 @@ pub(crate) struct QueryCtx<'a> {
 }
 
 /// Executes one parsed statement.
-pub(crate) async fn run(
-  session: &mut MariaDbSession,
+pub(crate) async fn run<B: KvClient>(
+  session: &mut MariaDbSession<B>,
   stmt: &IrStmt,
   raw: &str,
   abort: &AbortToken,
@@ -111,7 +112,7 @@ pub(crate) async fn run(
       let txn = txn_for(session, &engine).await?;
       privilege::require_stmt(session, &engine, stmt, PrivFlag::SELECT)?;
       let outcome = {
-        let ctx = QueryCtx {
+        let ctx = QueryCtx::<B> {
           engine: &engine,
           dir: &dir,
           tenant_id: session.identity.tenant_id,
@@ -149,7 +150,7 @@ pub(crate) async fn run(
       let txn = txn_for(session, &engine).await?;
       privilege::require_stmt(session, &engine, stmt, PrivFlag::INSERT)?;
       let result = {
-        let ctx = QueryCtx {
+        let ctx = QueryCtx::<B> {
           engine: &engine,
           dir: &dir,
           tenant_id: session.identity.tenant_id,
@@ -181,7 +182,7 @@ pub(crate) async fn run(
       let txn = txn_for(session, &engine).await?;
       privilege::require_stmt(session, &engine, stmt, PrivFlag::UPDATE)?;
       let result = {
-        let ctx = QueryCtx {
+        let ctx = QueryCtx::<B> {
           engine: &engine,
           dir: &dir,
           tenant_id: session.identity.tenant_id,
@@ -212,7 +213,7 @@ pub(crate) async fn run(
       let txn = txn_for(session, &engine).await?;
       privilege::require_stmt(session, &engine, stmt, PrivFlag::DELETE)?;
       let result = {
-        let ctx = QueryCtx {
+        let ctx = QueryCtx::<B> {
           engine: &engine,
           dir: &dir,
           tenant_id: session.identity.tenant_id,
@@ -247,9 +248,9 @@ pub(crate) async fn run(
 }
 
 /// Dispatches one DDL action, routing account statements to the ACL store.
-async fn run_ddl(
-  engine: &MariaDbEngine,
-  session: &mut MariaDbSession,
+async fn run_ddl<B: KvClient>(
+  engine: &MariaDbEngine<B>,
+  session: &mut MariaDbSession<B>,
   action: &DdlAction,
   raw: &str,
 ) -> Result<Outcome> {
@@ -268,7 +269,10 @@ async fn run_ddl(
 }
 
 /// Switches the session database to an existing one.
-pub(crate) async fn use_database(session: &mut MariaDbSession, name: &str) -> Result<()> {
+pub(crate) async fn use_database<B: KvClient>(
+  session: &mut MariaDbSession<B>,
+  name: &str,
+) -> Result<()> {
   let engine = session.engine()?.clone();
   let Some(db) = engine.database(session.identity.tenant_id, name) else {
     return Err(Error::from(SqlErr::new(
@@ -283,10 +287,10 @@ pub(crate) async fn use_database(session: &mut MariaDbSession, name: &str) -> Re
 }
 
 /// Resolves the engine, current database and statement budget.
-async fn prepare(
-  session: &mut MariaDbSession,
+async fn prepare<B: KvClient>(
+  session: &mut MariaDbSession<B>,
   abort: &AbortToken,
-) -> Result<(Rc<MariaDbEngine>, DatabaseMeta, TimeoutBudget)> {
+) -> Result<(Rc<MariaDbEngine<B>>, DatabaseMeta, TimeoutBudget)> {
   if abort.is_aborted() {
     return Err(Error::Canceled);
   }
@@ -309,10 +313,10 @@ fn no_database_err() -> Error {
 }
 
 /// Returns the session transaction, starting an autocommit one when absent.
-async fn txn_for(
-  session: &mut MariaDbSession,
-  engine: &MariaDbEngine,
-) -> Result<Rc<Mutex<SqlTxn>>> {
+async fn txn_for<B: KvClient>(
+  session: &mut MariaDbSession<B>,
+  engine: &MariaDbEngine<B>,
+) -> Result<Rc<Mutex<SqlTxn<B>>>> {
   if let Some(txn) = &session.txn {
     return Ok(Rc::clone(txn));
   }
@@ -322,7 +326,7 @@ async fn txn_for(
 }
 
 /// Handles one transaction-control statement.
-async fn run_txn(session: &mut MariaDbSession, stmt: &TxnStmt) -> Result<Outcome> {
+async fn run_txn<B: KvClient>(session: &mut MariaDbSession<B>, stmt: &TxnStmt) -> Result<Outcome> {
   match stmt {
     TxnStmt::Begin { .. } => {
       let engine = session.engine()?.clone();
@@ -343,7 +347,7 @@ async fn run_txn(session: &mut MariaDbSession, stmt: &TxnStmt) -> Result<Outcome
 }
 
 /// Commits and drops the active transaction.
-async fn commit_session(session: &mut MariaDbSession) -> Result<()> {
+async fn commit_session<B: KvClient>(session: &mut MariaDbSession<B>) -> Result<()> {
   let Some(txn) = session.txn.take() else {
     session.in_txn = false;
     return Ok(());
@@ -359,7 +363,7 @@ async fn commit_session(session: &mut MariaDbSession) -> Result<()> {
 }
 
 /// Rolls back and drops the active transaction.
-async fn rollback_session(session: &mut MariaDbSession) -> Result<()> {
+async fn rollback_session<B: KvClient>(session: &mut MariaDbSession<B>) -> Result<()> {
   let Some(txn) = session.txn.take() else {
     session.in_txn = false;
     return Ok(());
@@ -375,7 +379,7 @@ async fn rollback_session(session: &mut MariaDbSession) -> Result<()> {
 }
 
 /// Applies the implicit pre-DDL commit of MariaDB.
-async fn implicit_commit(session: &mut MariaDbSession) -> Result<()> {
+async fn implicit_commit<B: KvClient>(session: &mut MariaDbSession<B>) -> Result<()> {
   if session.txn.is_some() {
     commit_session(session).await?;
   }
@@ -384,9 +388,9 @@ async fn implicit_commit(session: &mut MariaDbSession) -> Result<()> {
 }
 
 /// Keeps an explicit transaction open and commits one autocommit statement.
-async fn finish_autocommit(
-  session: &mut MariaDbSession,
-  txn: &Rc<Mutex<SqlTxn>>,
+async fn finish_autocommit<B: KvClient>(
+  session: &mut MariaDbSession<B>,
+  txn: &Rc<Mutex<SqlTxn<B>>>,
   success: bool,
 ) -> Result<()> {
   if session.in_txn {

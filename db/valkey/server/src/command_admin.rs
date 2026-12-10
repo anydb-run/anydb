@@ -3,6 +3,7 @@
 use core::{fmt::Write, str::from_utf8};
 
 use anydb_base::AuthCredential;
+use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   CmdArg, CommandArg, InfoArg, RespFrame, SubArg, encode, put_array_len, put_bulk, put_err_msg,
   put_integer, put_map_len, put_noauth, put_ok,
@@ -18,7 +19,7 @@ use crate::{
   session::{CLIENT_NAME_MAX_BYTE, ValkeySession},
 };
 
-impl ValkeyServer {
+impl<B: KvClient> ValkeyServer<B> {
   /// Serves `ACL SETUSER|DELUSER|LIST|WHOAMI|CAT`.
   pub(crate) async fn cmd_acl(
     &self,

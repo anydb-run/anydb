@@ -1,6 +1,6 @@
 //! Embedded SQL session over `anydb_parser -> anydb_plan -> anydb_exec -> anydb_sysview -> anydb_gen`.
 //!
-//! Data queries run through `TiKvPushdownSplitter + Compiler + PhysExec`.
+//! Data queries run through `TiKvPushdownSplitter + Compiler + PhysExec<B>`.
 //! DML routes through the shared `anydb_exec` operators and the stateless
 //! `DmlHostSpi`, which owns constraints, triggers, partition routing, partial
 //! unique probes and GIN/HNSW maintenance. DDL mutates the `EngineCtx` catalog
@@ -44,6 +44,7 @@ use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
 use anydb_exec::UsageAccumulator;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
 use anydb_fts::TiKvGinStore;
+use anydb_kv::{KvBackend, KvClient};
 use anydb_parser::{CopyDirection, Expr, Parsed, Stmt, StmtId, parse};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
@@ -189,8 +190,7 @@ struct Prepared {
 }
 
 /// One bound portal.
-#[derive(Default)]
-struct Portal {
+struct Portal<B: KvClient = KvBackend> {
   stmt: String,
   param_format_li: Vec<FormatCode>,
   param_buf: Vec<u8>,
@@ -198,9 +198,24 @@ struct Portal {
   result_format_li: Vec<FormatCode>,
   row_off: usize,
   /// Active incremental query stream when pulling batches via `pull_portal`.
-  stream: Option<PortalStream>,
+  stream: Option<PortalStream<B>>,
   /// Materialized result batch of the latest `Execute`.
   cache: Option<PortalCache>,
+}
+
+impl<B: KvClient> Default for Portal<B> {
+  fn default() -> Self {
+    Self {
+      stmt: String::new(),
+      param_format_li: Vec::new(),
+      param_buf: Vec::new(),
+      param_span_li: Vec::new(),
+      result_format_li: Vec::new(),
+      row_off: 0,
+      stream: None,
+      cache: None,
+    }
+  }
 }
 
 /// Null cell marker inside [`PortalCache::flat_span_li`].
@@ -508,8 +523,8 @@ impl SqlCursor {
 }
 
 /// Embedded executor bound to one authenticated session.
-pub struct EmbedSqlSession {
-  engine: Rc<EngineCtx>,
+pub struct EmbedSqlSession<B: KvClient = KvBackend> {
+  engine: Rc<EngineCtx<B>>,
   auth: SessionIdentity,
   /// Immutable login identity restored by `RESET ROLE` and `session_user`.
   login_auth: SessionIdentity,
@@ -518,7 +533,7 @@ pub struct EmbedSqlSession {
   /// PostgreSQL row-level security bypass privilege of the effective role.
   bypass_rls: bool,
   session_timeout: TimeoutCfg,
-  txn: Option<Rc<Mutex<SqlTxn>>>,
+  txn: Option<Rc<Mutex<SqlTxn<B>>>>,
   txn_start: Option<Instant>,
   /// Wall-clock timestamp fixed for the current statement, in microseconds.
   stmt_now_micro: i64,
@@ -539,7 +554,7 @@ pub struct EmbedSqlSession {
   pub(super) stale_schema_hit: bool,
   guc: HashMap<String, String>,
   prepared: HashMap<String, Prepared>,
-  portal: HashMap<String, Portal>,
+  portal: HashMap<String, Portal<B>>,
   /// Portal whose execution is currently driving the session, if any.
   active_portal: RefCell<Option<String>>,
   cursor: HashMap<String, SqlCursor>,
@@ -561,7 +576,7 @@ pub struct EmbedSqlSession {
   out_copy: Option<CopyOutPayload>,
   out_copy_in: Option<CopyInPayload>,
   /// Active `COPY TO STDOUT` cursor pulled by the server.
-  copy_out_stream: Option<copy_stream::CopyOutStream>,
+  copy_out_stream: Option<copy_stream::CopyOutStream<B>>,
   copy_in_state: Option<CopyInState>,
   out_suspended: bool,
   /// Outputs of the statements completed by the current simple query.
@@ -641,7 +656,7 @@ struct PendingRoutine {
   live_object_id: Option<u64>,
 }
 
-impl Drop for EmbedSqlSession {
+impl<B: KvClient> Drop for EmbedSqlSession<B> {
   fn drop(&mut self) {
     self.rollback_plugin_in_memory();
     // A throttled statement may leave a billing delta pending; report it before

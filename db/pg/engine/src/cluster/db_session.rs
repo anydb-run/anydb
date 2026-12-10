@@ -5,6 +5,7 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_catalog::CancelReason;
+use anydb_kv::KvClient;
 use hio::{
   chan::{MAsyncRx, mpmc},
   time::timeout,
@@ -33,7 +34,7 @@ pub enum IdleDbAction {
   Terminate,
 }
 
-impl EngineCtx {
+impl<B: KvClient> EngineCtx<B> {
   /// Registers the wire server's parked idle-database callback on this core.
   pub fn set_local_idle_db_hook(&self, hook: IdleDbHookFn) {
     *self.local_idle_db_hook.borrow_mut() = Some(hook);

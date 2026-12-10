@@ -15,6 +15,7 @@ use std::rc::Rc;
 
 use anydb_base::TenantId;
 use anydb_cdc::{WatchEvent, WatchKind};
+use anydb_kv::KvClient;
 use hio::select;
 use hio_buf::LocalBufMut;
 use hio_mesh::MpscInbox;
@@ -356,7 +357,7 @@ fn matching_name_li(
     .collect()
 }
 
-impl ValkeyServer {
+impl<B: KvClient> ValkeyServer<B> {
   /// Links two worker cores so they exchange published messages.
   pub fn link_mesh(&self, other: &Self) {
     if Rc::ptr_eq(&self.mesh_in, &other.mesh_in) {

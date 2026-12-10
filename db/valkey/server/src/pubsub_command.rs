@@ -7,6 +7,7 @@
 //! [`anydb_valkey_proto::put_push_len`], which emits a RESP3 push frame and a
 //! RESP2 array from the same call.
 
+use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   CmdArg, CmdArgList, Error as ProtoError, RespVersion, put_array_len, put_bulk, put_err_msg,
   put_integer, put_noperm, put_null, put_push_len,
@@ -75,7 +76,7 @@ pub(crate) fn put_subscribed_error(out: &mut LocalBufMut, name: &[u8]) -> Result
   Ok(())
 }
 
-impl ValkeyServer {
+impl<B: KvClient> ValkeyServer<B> {
   /// Serves one pub/sub command.
   pub(crate) fn cmd_pubsub(
     &self,

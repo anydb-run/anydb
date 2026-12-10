@@ -2,12 +2,13 @@
 
 use core::{cell::RefCell, time::Duration};
 
+use anydb_kv::KvClient;
 use anydb_sysview::{GucWrite, SequenceState};
 
 use super::{prelude::*, *};
 use crate::pl_host::{SqlUdfEval, SqlUdfReq, build_udf_def};
 
-impl BridgeCtx<'_> {
+impl<B: KvClient> BridgeCtx<'_, B> {
   pub fn sys_context(&self, now_ts: i64) -> SysContext {
     let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
       self.auth.tenant_id,
@@ -153,8 +154,8 @@ pub(super) fn pl_return_oid(src: &str, ret: RetKind) -> u32 {
   }
 }
 
-pub(super) fn build_snapshot_source(
-  engine: &EngineCtx,
+pub(super) fn build_snapshot_source<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: &EmbedCatalog,
 ) -> SnapshotSource {
@@ -353,8 +354,8 @@ pub(super) fn advisory_session_of(backend_pid: i32) -> u64 {
   u64::try_from(backend_pid.max(1)).unwrap_or(0)
 }
 
-pub(super) fn build_plugin_reg_for_query(
-  engine: &EngineCtx,
+pub(super) fn build_plugin_reg_for_query<B: KvClient>(
+  engine: &EngineCtx<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   udf_eval: Option<&Rc<SqlUdfEval>>,
@@ -409,8 +410,8 @@ pub(super) fn build_sql_udf_plugin_def(
 }
 
 /// Inputs to construct a standalone system-function host without a bridge.
-pub(crate) struct PartSysHostReq<'a> {
-  pub(crate) engine: &'a EngineCtx,
+pub(crate) struct PartSysHostReq<'a, B: KvClient> {
+  pub(crate) engine: &'a EngineCtx<B>,
   pub(crate) auth: &'a SessionIdentity,
   pub(crate) catalog: &'a EmbedCatalog,
   pub(crate) sequence: &'a Rc<RefCell<SequenceState>>,
@@ -426,7 +427,7 @@ pub(crate) struct PartSysHostReq<'a> {
 /// PL/pgSQL, trigger and check evaluation call this so `current_database()`,
 /// `pg_backend_pid()` and other session functions work without a live
 /// transaction bridge.
-pub(crate) fn build_sys_host_for_part(req: PartSysHostReq<'_>) -> Rc<PgHost> {
+pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -> Rc<PgHost> {
   let PartSysHostReq {
     engine,
     auth,
@@ -483,8 +484,8 @@ pub(crate) fn build_sys_host_for_part(req: PartSysHostReq<'_>) -> Rc<PgHost> {
   Rc::new(host)
 }
 
-pub(super) fn build_sys_host_with_pl(
-  ctx: &BridgeCtx<'_>,
+pub(super) fn build_sys_host_with_pl<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   spi_cb: Option<SpiExecFn>,
 ) -> Option<Rc<PgHost>> {
   let catalog = ctx.catalog.clone()?;
@@ -530,8 +531,8 @@ pub(super) fn build_sys_host_with_pl(
   Some(Rc::new(host))
 }
 
-pub(super) fn build_sys_host_if_needed_with_pl(
-  ctx: &BridgeCtx<'_>,
+pub(super) fn build_sys_host_if_needed_with_pl<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
   spi_cb: Option<SpiExecFn>,
 ) -> Option<Rc<PgHost>> {

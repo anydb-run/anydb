@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use anydb_base::TimeoutBudget;
 use anydb_catalog::DatabaseMeta;
+use anydb_kv::KvClient;
 use anydb_sql_ir::{DdlAction, ObjectName};
 
 use crate::{
@@ -21,9 +22,9 @@ use crate::{
 };
 
 /// Executes one DDL action.
-pub(crate) async fn run(
-  engine: &MariaDbEngine,
-  session: &mut MariaDbSession,
+pub(crate) async fn run<B: KvClient>(
+  engine: &MariaDbEngine<B>,
+  session: &mut MariaDbSession<B>,
   action: &DdlAction,
   raw: &str,
 ) -> Result<Outcome> {
@@ -102,9 +103,9 @@ pub(crate) async fn run(
 /// unqualified object uses the session database. Keeping this resolution
 /// shared with the checker prevents a statement authorized for one database
 /// from operating on another.
-async fn target_db(
-  engine: &MariaDbEngine,
-  session: &MariaDbSession,
+async fn target_db<B: KvClient>(
+  engine: &MariaDbEngine<B>,
+  session: &MariaDbSession<B>,
   name: &ObjectName,
   budget: TimeoutBudget,
 ) -> Result<DatabaseMeta> {

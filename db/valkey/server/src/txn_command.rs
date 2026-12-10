@@ -9,6 +9,7 @@
 use core::mem::take;
 
 use anydb_base::TenantId;
+use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   CmdArgList, Error as ProtoError, RespVersion, put_array_len, put_err_code, put_err_msg, put_null,
   put_ok, put_queued, put_simple,
@@ -27,7 +28,7 @@ use crate::{
   session::ValkeySession,
 };
 
-impl ValkeyServer {
+impl<B: KvClient> ValkeyServer<B> {
   /// Rejects or queues one command received inside `MULTI`.
   pub(crate) fn cmd_queue(
     &self,

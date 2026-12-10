@@ -33,6 +33,7 @@ use anydb_expr::{Error as AnyDbExprError, ExprId, ExprNode, FuncId};
 use anydb_index::{
   Handle, IndexEntry, IndexKeyBuf, IndexSpec, encode_key_col_into, index_prefix_into,
 };
+use anydb_kv::KvClient;
 use anydb_parser::{CopyOption, CopyValue, Node, Stmt, parse};
 use anydb_partition::PartValue;
 use anydb_pg_err::{
@@ -121,8 +122,8 @@ use run::{
 ///
 /// References listed in `skip_li` read the freshly locked target row, so they
 /// are excluded here and rebuilt per row by the DML executor.
-async fn subquery_slot(
-  ctx: &DmlExecCtx<'_>,
+async fn subquery_slot<B: KvClient>(
+  ctx: &DmlExecCtx<'_, B>,
   expr_li: &[ExprId],
   skip_li: &[PlanId],
 ) -> PgResult<Vec<OwnedDatum>> {
@@ -184,8 +185,8 @@ async fn subquery_slot(
 }
 
 /// Builds the evaluation slot shared by every expression of one DML statement.
-async fn statement_slot(
-  ctx: &DmlExecCtx<'_>,
+async fn statement_slot<B: KvClient>(
+  ctx: &DmlExecCtx<'_, B>,
   expr_li: &[ExprId],
   skip_li: &[PlanId],
 ) -> PgResult<SlotValue> {
@@ -204,10 +205,10 @@ async fn statement_slot(
 /// executor re-evaluates the correlated plans after every row lock (EPQ), so
 /// `WHERE`, `SET`, `RETURNING`, `WITH CHECK` and `MERGE` clauses all observe
 /// the committed row.
-async fn dml_statement_slot(
-  ctx: &DmlExecCtx<'_>,
+async fn dml_statement_slot<B: KvClient>(
+  ctx: &DmlExecCtx<'_, B>,
   expr_li: &[ExprId],
-) -> PgResult<(SlotValue, Option<DmlCorrelatedSubquery>)> {
+) -> PgResult<(SlotValue, Option<DmlCorrelatedSubquery<B>>)> {
   let corr_li = dml_correlated_subquery_li(ctx.plan_ref, ctx.root);
   if corr_li.is_empty() {
     return Ok((statement_slot(ctx, expr_li, &[]).await?, None));

@@ -4,6 +4,7 @@ use anydb_exec::{
   DeleteCfg, DeleteExec, DmlEvent, HashJoinExec, JoinKind, MergeActionSpec, MergeCfg, MergeExec,
   MergeWhen, PhysExec, ScalarExpr, UpdateCfg, UpdateExec,
 };
+use anydb_kv::KvClient;
 use anydb_plan::MergeActionPlan;
 
 use super::*;
@@ -13,10 +14,10 @@ use crate::sql::dml_host::{
 };
 
 /// Compiles the `FROM`/`USING` relations into one streaming cross product.
-async fn extra_input_exec(
-  ctx: &DmlExecCtx<'_>,
+async fn extra_input_exec<B: KvClient>(
+  ctx: &DmlExecCtx<'_, B>,
   plan_id_li: &[PlanId],
-) -> PgResult<Option<Box<PhysExec>>> {
+) -> PgResult<Option<Box<PhysExec<B>>>> {
   let mut plan_iter = plan_id_li.iter();
   let Some(first) = plan_iter.next() else {
     return Ok(None);
@@ -42,7 +43,10 @@ async fn extra_input_exec(
 }
 
 /// Joins the scanned target rows with the `FROM`/`USING` cross product.
-fn joined_input_exec(target: Box<PhysExec>, extra: Option<Box<PhysExec>>) -> Box<PhysExec> {
+fn joined_input_exec<B: KvClient>(
+  target: Box<PhysExec<B>>,
+  extra: Option<Box<PhysExec<B>>>,
+) -> Box<PhysExec<B>> {
   let Some(extra) = extra else {
     return target;
   };
@@ -62,8 +66,8 @@ fn joined_input_exec(target: Box<PhysExec>, extra: Option<Box<PhysExec>>) -> Box
 ///
 /// A `MERGE` pairs the whole target with its source, so the target is
 /// materialized once by the shared operator itself.
-async fn target_row_li(
-  ctx: &DmlExecCtx<'_>,
+async fn target_row_li<B: KvClient>(
+  ctx: &DmlExecCtx<'_, B>,
   table: &TableMeta,
   handle: ColId,
   filter_opt: Option<ExprId>,
@@ -86,7 +90,10 @@ async fn target_row_li(
 }
 
 /// Executes one `UPDATE ... [FROM ...]`.
-pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut> {
+pub(super) async fn run_update<B: KvClient>(
+  ctx: DmlExecCtx<'_, B>,
+  update: &UpdateNode,
+) -> PgResult<DmlOut<B>> {
   let bridge = ctx.bridge;
   let plan_ref = ctx.plan_ref;
   let table = bridge.table_meta(update.table_id)?;
@@ -195,7 +202,10 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
 }
 
 /// Executes one `DELETE ... [USING ...]`.
-pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut> {
+pub(super) async fn run_delete<B: KvClient>(
+  ctx: DmlExecCtx<'_, B>,
+  delete: &DeleteNode,
+) -> PgResult<DmlOut<B>> {
   let bridge = ctx.bridge;
   let plan_ref = ctx.plan_ref;
   let table = bridge.table_meta(delete.table_id)?;
@@ -280,8 +290,8 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
 }
 
 /// Builds the ordered `WHEN` clauses of one merge plan.
-fn merge_when_li(
-  ctx: &DmlExecCtx<'_>,
+fn merge_when_li<B: KvClient>(
+  ctx: &DmlExecCtx<'_, B>,
   plan: &Rc<PlanIr>,
   range: Range<u32>,
   full: &[ColId],
@@ -338,7 +348,10 @@ fn merge_when_li(
 }
 
 /// Executes one `MERGE`.
-pub(super) async fn run_merge(ctx: DmlExecCtx<'_>, merge: &MergeNode) -> PgResult<DmlOut> {
+pub(super) async fn run_merge<B: KvClient>(
+  ctx: DmlExecCtx<'_, B>,
+  merge: &MergeNode,
+) -> PgResult<DmlOut<B>> {
   let bridge = ctx.bridge;
   let plan_ref = ctx.plan_ref;
   let table = bridge.table_meta(merge.table_id)?;

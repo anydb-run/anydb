@@ -7,6 +7,7 @@
 
 use anydb_base::{ColId, DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us};
 use anydb_fts::{GinDocAlloc, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore};
+use anydb_kv::{KvBackend, KvClient};
 use anydb_store::SqlTxn;
 use hio_sync::AbortToken;
 
@@ -14,21 +15,21 @@ use super::{GinBackfillHost, GinPage};
 use crate::error::{Error, Result};
 
 /// GIN backfill host bound to one open transaction and one document allocator.
-pub struct ShardedGinHost<'a, A: GinDocAlloc> {
+pub struct ShardedGinHost<'a, A: GinDocAlloc, B: KvClient = KvBackend> {
   gin: ShardedGin,
-  store: TiKvGinStore<'a>,
+  store: TiKvGinStore<'a, B>,
   alloc: &'a A,
   tenant_id: u64,
   db_id: u64,
   col_id: ColId,
 }
 
-impl<'a, A: GinDocAlloc> ShardedGinHost<'a, A> {
+impl<'a, A: GinDocAlloc, B: KvClient> ShardedGinHost<'a, A, B> {
   /// Wraps one index, transaction and document allocator.
   #[must_use]
   pub fn new(
     gin: ShardedGin,
-    txn: &'a mut SqlTxn,
+    txn: &'a mut SqlTxn<B>,
     alloc: &'a A,
     tenant_id: u64,
     db_id: u64,
@@ -46,12 +47,12 @@ impl<'a, A: GinDocAlloc> ShardedGinHost<'a, A> {
 
   /// Index writes accumulated in the wrapped transaction.
   #[inline]
-  pub fn store(&self) -> &TiKvGinStore<'a> {
+  pub fn store(&self) -> &TiKvGinStore<'a, B> {
     &self.store
   }
 }
 
-impl<A: GinDocAlloc> GinBackfillHost for ShardedGinHost<'_, A> {
+impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for ShardedGinHost<'_, A, B> {
   async fn apply_page(
     &mut self,
     page: GinPage<'_>,

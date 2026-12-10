@@ -56,6 +56,7 @@ hstore = ["anydb_pg_engine?/hstore"]
 
 [dependencies]
 anydb_base.workspace = true
+anydb_kv.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_runtime.workspace = true
 anydb_mariadb_server = { workspace = true, optional = true, default-features = false }
@@ -98,4 +99,9 @@ required-features = ["pg"]
 [[test]]
 name = "mariadb_wire_test"
 path = "tests/mariadb_wire_test.rs"
-required-features = ["mariadb", "mock"]
+required-features = ["pg", "mariadb", "valkey"]
+
+[[test]]
+name = "static_generic_test"
+path = "tests/static_generic_test.rs"
+required-features = ["pg", "mariadb", "valkey"]

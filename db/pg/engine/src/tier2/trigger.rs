@@ -39,7 +39,7 @@ pub(super) fn forget_session(tier2_id: u64) {
   });
 }
 
-impl Tier2State {
+impl<B: KvClient> Tier2State<B> {
   /// Registers one trigger, replacing a same-named descriptor.
   ///
   /// # Errors
@@ -80,7 +80,7 @@ impl Tier2State {
   }
 
   /// Fires one statement-trigger phase once against `host`.
-  async fn fire_statement_once(&self, fire: StatementFire<'_>) -> Result<u64, Tier2Error> {
+  async fn fire_statement_once(&self, fire: StatementFire<'_, B>) -> Result<u64, Tier2Error> {
     let StatementFire {
       set,
       meta,
@@ -121,7 +121,7 @@ impl Tier2State {
   /// Fires statement triggers of `event` and `timing` against `host`.
   pub(crate) async fn fire_statement_with_host(
     &self,
-    req: StmtTriggerReq<'_>,
+    req: StmtTriggerReq<'_, B>,
   ) -> Result<u64, Tier2Error> {
     let StmtTriggerReq {
       table_id,
@@ -188,7 +188,7 @@ impl Tier2State {
   /// Fires `BEFORE INSERT` / `BEFORE UPDATE` row triggers and returns the [`RowAction`].
   pub(crate) async fn fire_before_row(
     &self,
-    req: BeforeRowReq<'_>,
+    req: BeforeRowReq<'_, B>,
   ) -> Result<RowAction, Tier2Error> {
     let BeforeRowReq {
       table_id,
@@ -308,7 +308,7 @@ impl Tier2State {
   }
 
   /// Fires `AFTER` row triggers for an affected tuple.
-  pub(crate) async fn fire_after_row(&self, req: AfterRowReq<'_>) -> Result<(), Tier2Error> {
+  pub(crate) async fn fire_after_row(&self, req: AfterRowReq<'_, B>) -> Result<(), Tier2Error> {
     let AfterRowReq {
       table_id,
       meta,
@@ -409,7 +409,7 @@ impl Tier2State {
   }
 }
 
-impl Tier2State {
+impl<B: KvClient> Tier2State<B> {
   /// Number of triggers registered on one table.
   pub fn trigger_cnt(&self, table_id: u64) -> usize {
     self.trigger_map.borrow().get(&table_id).map_or(0, Vec::len)

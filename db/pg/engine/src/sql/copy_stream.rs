@@ -25,8 +25,8 @@ use crate::sql::dml_host::split_record_li;
 const COPY_IN_BUF_CAP: usize = 64 * 1024 * 1024;
 
 /// One streaming `COPY TO STDOUT` cursor.
-pub(crate) struct CopyOutStream {
-  exec: PhysExec,
+pub(crate) struct CopyOutStream<B: KvClient> {
+  exec: PhysExec<B>,
   format: CopyFormat,
   binary: bool,
   /// Binary `PGCOPY` header not yet merged into a chunk.
@@ -41,9 +41,9 @@ pub(crate) struct CopyOutStream {
   pub(super) owns_txn: bool,
 }
 
-impl CopyOutStream {
+impl<B: KvClient> CopyOutStream<B> {
   /// Creates a stream over one formatted or raw scan.
-  pub(crate) fn new(exec: PhysExec, format: CopyFormat, owns_txn: bool) -> Self {
+  pub(crate) fn new(exec: PhysExec<B>, format: CopyFormat, owns_txn: bool) -> Self {
     Self {
       exec,
       format,
@@ -72,7 +72,7 @@ impl CopyOutStream {
       return Ok(Some(record));
     }
     let mut ctx =
-      ExecContext::<PgDialect, PgSysViewProvider>::new_in(budget).with_abort(abort.clone());
+      ExecContext::<PgDialect, PgSysViewProvider, B>::new_in(budget).with_abort(abort.clone());
     ctx.now_micro = now_micro;
     loop {
       let Some(chunk) = self.exec.next_chunk(&mut ctx).await.map_err(exec_diag)? else {

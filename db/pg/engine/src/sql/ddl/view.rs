@@ -6,7 +6,7 @@ use anydb_ddl::{
 };
 use anydb_fts::gin::{GinConfig, GinDocKey, GinWriteKey, ShardedGin};
 use anydb_fts_core::{TsVector, parse_or_tokenize_vector};
-use anydb_kv::KvBackend;
+use anydb_kv::KvClient;
 
 use super::{
   context::{node_list_part_li, resolve_create_schema},
@@ -16,11 +16,11 @@ use super::{
   storage::{drop_one_table_in, rebind_ext_after_truncate},
 };
 
-pub(super) struct CreateViewReq<'a> {
-  pub(super) engine: &'a EngineCtx,
+pub(super) struct CreateViewReq<'a, B: KvClient> {
+  pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) bypass_rls: bool,
-  pub(super) bridge: Option<&'a BridgeCtx<'a>>,
+  pub(super) bridge: Option<&'a BridgeCtx<'a, B>>,
   pub(super) catalog: &'a EmbedCatalog,
   pub(super) arena: &'a AstArena<'a>,
   pub(super) def: &'a ViewDef,
@@ -29,7 +29,7 @@ pub(super) struct CreateViewReq<'a> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn exec_create_view(args: CreateViewReq<'_>) -> PgResult<()> {
+pub(super) async fn exec_create_view<B: KvClient>(args: CreateViewReq<'_, B>) -> PgResult<()> {
   let CreateViewReq {
     engine,
     auth,
@@ -259,10 +259,10 @@ pub(super) async fn exec_create_view(args: CreateViewReq<'_>) -> PgResult<()> {
   Ok(())
 }
 
-pub(super) struct RefreshMatViewReq<'a> {
-  pub(super) engine: &'a EngineCtx,
+pub(super) struct RefreshMatViewReq<'a, B: KvClient> {
+  pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
-  pub(super) bridge: Option<&'a BridgeCtx<'a>>,
+  pub(super) bridge: Option<&'a BridgeCtx<'a, B>>,
   pub(super) catalog: &'a EmbedCatalog,
   pub(super) schema_id: SchemaId,
   pub(super) name: &'a str,
@@ -271,7 +271,9 @@ pub(super) struct RefreshMatViewReq<'a> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn exec_refresh_matview(req: RefreshMatViewReq<'_>) -> PgResult<()> {
+pub(super) async fn exec_refresh_matview<B: KvClient>(
+  req: RefreshMatViewReq<'_, B>,
+) -> PgResult<()> {
   let RefreshMatViewReq {
     engine,
     auth,
@@ -551,8 +553,8 @@ struct StagingGin {
   expression: bool,
 }
 
-async fn populate_staging_rows(
-  engine: &EngineCtx,
+async fn populate_staging_rows<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   backing_meta: &TableMeta,
   staging_phys_table_id: i64,
@@ -595,7 +597,7 @@ async fn populate_staging_rows(
       })
     })
     .collect::<PgResult<Vec<_>>>()?;
-  let mut staging_hnsw_li: Vec<(KvHnswIndex<KvBackend>, ColId)> = Vec::new();
+  let mut staging_hnsw_li: Vec<(KvHnswIndex<B>, ColId)> = Vec::new();
   let hnsw_snapshot_li = engine.tier2.hnsw_snapshot_li_for_table(table_id);
   if !hnsw_snapshot_li.is_empty() {
     let backend = engine.kv_backend();

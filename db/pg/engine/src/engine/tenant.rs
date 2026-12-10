@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl EngineCtx {
+impl<B: KvClient> EngineCtx<B> {
   /// Records a compacted billing usage slice into the per-core committed map.
   pub fn record_usage_compaction(&self, slice: UsageSlice) {
     if slice.is_zero() {
@@ -27,8 +27,8 @@ impl EngineCtx {
 
   /// Opens a logical replication backend bound to `tenant_id` and `db_id`.
   #[must_use]
-  pub fn repl_backend(&self, tenant_id: u64, db_id: u64) -> EmbedReplBackend {
-    EmbedReplBackend::new(
+  pub fn repl_backend(&self, tenant_id: u64, db_id: u64) -> EmbedReplBackend<B> {
+    let backend = EmbedReplBackend::new(
       self.backend.clone(),
       self.keyspace.clone(),
       Rc::clone(&self.catalog),
@@ -36,7 +36,17 @@ impl EngineCtx {
       db_id,
     )
     .with_dir(Rc::clone(&self.dir))
-    .with_pd(self.real_pd.clone())
+    .with_pd(self.real_pd.clone());
+    match self.cdc_factory {
+      Some(factory) => backend.with_cdc_factory(factory),
+      None => backend,
+    }
+  }
+
+  /// Ordered CDC factory attached to this core, when a constructor installed one.
+  #[inline]
+  pub(crate) const fn cdc_factory(&self) -> Option<CdcFactory<B, FeedKind>> {
+    self.cdc_factory
   }
 
   /// Materializes a binder catalog snapshot for `(tenant_id, db_id)`.
@@ -255,7 +265,7 @@ impl EngineCtx {
   /// # Errors
   ///
   /// Returns a configuration failure when no KV backend is reachable.
-  pub fn usage_store(&self) -> Result<TiKvUsageStore<KvBackend>> {
+  pub fn usage_store(&self) -> Result<TiKvUsageStore<B>> {
     let backend = self.kv_backend();
     Ok(TiKvUsageStore::new(backend.clone()).with_engine(EngineKind::Pg, backend))
   }
@@ -266,7 +276,7 @@ impl EngineCtx {
   }
 
   /// Registers one per-core tenant plane for local snapshot invalidation.
-  pub(crate) fn register_tenant_plane(&self, plane: &Rc<EmbedTenantPlane>) {
+  pub(crate) fn register_tenant_plane(&self, plane: &Rc<EmbedTenantPlane<B>>) {
     let mut plane_li = self.tenant_plane_li.borrow_mut();
     plane_li.retain(|weak| weak.strong_count() > 0);
     plane_li.push(Rc::downgrade(plane));
@@ -276,7 +286,7 @@ impl EngineCtx {
   /// # Errors
   ///
   /// Returns a configuration failure when no KV backend is reachable.
-  pub fn tenant_store(&self) -> Result<TiKvTenantStore<KvBackend>> {
+  pub fn tenant_store(&self) -> Result<TiKvTenantStore<B>> {
     Ok(TiKvTenantStore::new(self.kv_backend()))
   }
 

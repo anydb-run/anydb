@@ -1,10 +1,14 @@
 //! Process-local Tier-2 state and its index bookkeeping types.
 
+use anydb_kv::{KvBackend, KvClient};
+
 use super::*;
 
+/// Shared HNSW index map of one core.
+type HnswMap<B> = Rc<RefCell<HashMap<GinKey, HnswEntry<B>>>>;
+
 /// Process-local Tier-2 state owned by one engine core.
-#[derive(Default)]
-pub struct Tier2State {
+pub struct Tier2State<B: KvClient = KvBackend> {
   /// Next session identifier handed to a new login.
   pub(crate) next_session: Cell<u64>,
   /// Listener sets and pending deliveries, keyed by session identifier.
@@ -37,7 +41,7 @@ pub struct Tier2State {
   /// Sharded GIN indexes keyed by `(table_id, index_id)`.
   pub(crate) gin_map: Rc<RefCell<HashMap<GinKey, GinEntry>>>,
   /// KV-backed HNSW vector indexes keyed by `(table_id, index_id)`.
-  pub(crate) hnsw_map: Rc<RefCell<HashMap<GinKey, HnswEntry>>>,
+  pub(crate) hnsw_map: HnswMap<B>,
   /// Commit timestamp of the newest GIN mutation applied at commit.
   pub(crate) gin_applied_ts: Rc<Cell<u64>>,
   /// Commit boundaries whose GIN mutations are still being applied.
@@ -46,6 +50,31 @@ pub struct Tier2State {
   pub(crate) gin_stale: Rc<Cell<bool>>,
   /// Next registration token handed to an in-flight commit.
   pub(crate) next_gin_inflight_token: Cell<u64>,
+}
+
+impl<B: KvClient> Default for Tier2State<B> {
+  fn default() -> Self {
+    Self {
+      next_session: Cell::new(0),
+      session_map: RefCell::new(HashMap::default()),
+      func_map: RefCell::new(FuncMap::default()),
+      func_src_map: RefCell::new(FuncSrcMap::default()),
+      sql_func_map: RefCell::new(SqlFuncMap::default()),
+      trigger_map: RefCell::new(HashMap::default()),
+      trigger_id_map: RefCell::new(ObjectIdMap::default()),
+      policy_map: RefCell::new(HashMap::default()),
+      policy_id_map: RefCell::new(ObjectIdMap::default()),
+      routine_meta_map: RefCell::new(RoutineMetaMap::default()),
+      routine_owner_map: RefCell::new(RoutineOwnerMap::default()),
+      part_map: Rc::new(RefCell::new(PartMap::default())),
+      gin_map: Rc::new(RefCell::new(HashMap::default())),
+      hnsw_map: Rc::new(RefCell::new(HashMap::default())),
+      gin_applied_ts: Rc::new(Cell::new(0)),
+      gin_inflight_li: Rc::new(RefCell::new(Vec::new())),
+      gin_stale: Rc::new(Cell::new(false)),
+      next_gin_inflight_token: Cell::new(0),
+    }
+  }
 }
 
 /// One `(tenant, database, channel)` listener key.
@@ -155,9 +184,9 @@ pub(crate) struct GinPending {
 
 impl GinPending {
   /// Captures the indexed text of one row without touching the shared index.
-  pub(crate) fn stage_upsert(
+  pub(crate) fn stage_upsert<B: KvClient>(
     &mut self,
-    tier2: &Tier2State,
+    tier2: &Tier2State<B>,
     table_id: u64,
     handle: &Handle,
     row: &[OwnedDatum],
@@ -186,7 +215,12 @@ impl GinPending {
   }
 
   /// Stages removal of one document handle from every GIN index of a table.
-  pub(crate) fn stage_delete(&mut self, tier2: &Tier2State, table_id: u64, handle: &Handle) {
+  pub(crate) fn stage_delete<B: KvClient>(
+    &mut self,
+    tier2: &Tier2State<B>,
+    table_id: u64,
+    handle: &Handle,
+  ) {
     if tier2.has_gin(table_id) {
       self.op_li.push(GinOp::Delete {
         table_id,
@@ -261,17 +295,17 @@ pub(crate) struct GinWriteCtx {
 }
 
 /// Adapts the core auto-increment cache to the GIN document sequence.
-pub(crate) struct GinDocAllocator<'a>(&'a AutoIdCache);
+pub(crate) struct GinDocAllocator<'a, B: KvClient = KvBackend>(&'a AutoIdCache<B>);
 
-impl<'a> GinDocAllocator<'a> {
+impl<'a, B: KvClient> GinDocAllocator<'a, B> {
   /// Binds the adapter to one per-core cache.
   #[inline]
-  pub(crate) fn new(cache: &'a AutoIdCache) -> Self {
+  pub(crate) fn new(cache: &'a AutoIdCache<B>) -> Self {
     Self(cache)
   }
 }
 
-impl GinDocAlloc for GinDocAllocator<'_> {
+impl<B: KvClient> GinDocAlloc for GinDocAllocator<'_, B> {
   async fn next_doc_id(
     &self,
     key: GinDocKey,
@@ -284,8 +318,8 @@ impl GinDocAlloc for GinDocAllocator<'_> {
 }
 
 /// Registered KV HNSW vector index runtime entry.
-pub(crate) struct HnswEntry {
-  pub(crate) index: KvHnswIndex<KvBackend>,
+pub(crate) struct HnswEntry<B: KvClient = KvBackend> {
+  pub(crate) index: KvHnswIndex<B>,
   pub(crate) col_id: ColId,
   pub(crate) metric: VectorMetric,
   pub(crate) index_name: String,
@@ -311,7 +345,7 @@ pub(crate) struct GinSpec {
   pub index_name: String,
 }
 
-impl Tier2State {
+impl<B: KvClient> Tier2State<B> {
   /// Clones lightweight handle sharing partition schemes and GIN indexes for replication workers.
   pub fn clone_repl_handle(&self) -> Self {
     Self {

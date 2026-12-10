@@ -7,6 +7,7 @@ use anydb_base::{OwnedDatum, SqlArray, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{Error as ExecError, EvalEnv, SlotValue, dialect_policy, eval_expr_env};
+use anydb_kv::{KvBackend, KvClient};
 use anydb_pg_binder::bind_sql;
 use anydb_plan::{BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext};
 use anydb_plpgsql::{Error as PlError, Result as PlResult};
@@ -30,8 +31,8 @@ use crate::{
 type BoundRowExpr = (PlanIr, Vec<OwnedDatum>, SlotValue);
 
 /// Evaluation inputs shared by every row expression of one host.
-pub(crate) struct RowEvalHost {
-  pub(crate) engine: Rc<EngineCtx>,
+pub(crate) struct RowEvalHost<B: KvClient = KvBackend> {
+  pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: SessionIdentity,
   pub(crate) catalog: Rc<EmbedCatalog>,
   pub(crate) sequence: Rc<RefCell<SequenceState>>,
@@ -53,7 +54,7 @@ pub(crate) struct EmbedRowEval {
 
 impl EmbedRowEval {
   /// Builds the evaluator and its system-function host.
-  pub(crate) fn new(req: RowEvalHost) -> Self {
+  pub(crate) fn new<B: KvClient>(req: RowEvalHost<B>) -> Self {
     let search_li = effective_search_path(Some(&req.guc));
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let tz = req.guc.get("timezone").map_or("UTC", String::as_str);
@@ -329,8 +330,8 @@ const fn sql_type_keyword(ty: SqlType) -> &'static str {
 }
 
 /// Executes one typed host operation for the live routine host.
-pub(crate) async fn eval_host_op(
-  host: &mut EmbedRoutineHost,
+pub(crate) async fn eval_host_op<B: KvClient>(
+  host: &mut EmbedRoutineHost<B>,
   op: &HostOp,
   arg_li: &[OwnedDatum],
 ) -> PlResult<OwnedDatum> {

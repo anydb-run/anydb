@@ -4,6 +4,7 @@ use core::str::from_utf8;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::KvClient;
 use anydb_valkey_lua::ScriptReply;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::{Error as StoreError, Expire, KeyValue, SetCfg};
@@ -12,7 +13,7 @@ use zmij::Buffer as ZmijBuffer;
 
 use crate::{
   acl_category::{CommandCategory, command_category_li},
-  backend::{ValkeyBackend, with_store},
+  backend::ValkeyBackend,
   command_acl::sanitize_reply_text,
   command_zset::exec_zset_cmd,
 };
@@ -111,8 +112,8 @@ pub(crate) fn is_read_only_cmd(name: &[u8], arg_li: &[Vec<u8>]) -> bool {
 }
 
 /// Executes one string, key, hash, sorted-set or server command.
-pub(crate) async fn exec_data_cmd(
-  backend: &ValkeyBackend,
+pub(crate) async fn exec_data_cmd<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
@@ -131,8 +132,8 @@ pub(crate) async fn exec_data_cmd(
   exec_zset_cmd(backend, tenant_id, db_id, version, name, arg_li).await
 }
 
-async fn exec_server_cmd(
-  backend: &ValkeyBackend,
+async fn exec_server_cmd<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
@@ -192,7 +193,7 @@ async fn exec_server_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    let res = with_store!(handle, store => store.flush_db().await);
+    let res = handle.flush_db().await;
     return Some(match res {
       Ok(_) => ScriptReply::status(b"OK"),
       Err(err) => store_err(err),
@@ -215,7 +216,7 @@ async fn exec_server_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    let res = with_store!(handle, store => store.db_size().await);
+    let res = handle.db_size().await;
     return Some(match res {
       Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
       Err(err) => store_err(err),
@@ -233,8 +234,8 @@ fn parse_kv_pair_li(arg_li: &[Vec<u8>]) -> Vec<KeyValue> {
     .collect()
 }
 
-async fn exec_string_key_cmd(
-  backend: &ValkeyBackend,
+async fn exec_string_key_cmd<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
@@ -249,7 +250,7 @@ async fn exec_string_key_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(match with_store!(handle, s => s.get(key).await) {
+    return Some(match handle.get(key).await {
       Ok(Some(val)) => ScriptReply::Bulk(val),
       Ok(None) => null_reply(version),
       Err(err) => store_err(err),
@@ -266,7 +267,7 @@ async fn exec_string_key_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(match with_store!(handle, s => s.mget(arg_li).await) {
+    return Some(match handle.mget(arg_li).await {
       Ok(val_li) => ScriptReply::Array(
         val_li
           .into_iter()
@@ -285,7 +286,7 @@ async fn exec_string_key_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(match with_store!(handle, s => s.mset(&pair_li).await) {
+    return Some(match handle.mset(&pair_li).await {
       Ok(()) => ScriptReply::status(b"OK"),
       Err(err) => store_err(err),
     });
@@ -301,9 +302,9 @@ async fn exec_string_key_cmd(
       Err(err) => return Some(store_err(err)),
     };
     let res = if dec {
-      with_store!(handle, s => s.decr(key).await)
+      handle.decr(key).await
     } else {
-      with_store!(handle, s => s.incr(key).await)
+      handle.incr(key).await
     };
     return Some(match res {
       Ok(val) => ScriptReply::Integer(val),
@@ -326,9 +327,9 @@ async fn exec_string_key_cmd(
       Err(err) => return Some(store_err(err)),
     };
     let res = if dec {
-      with_store!(handle, s => s.decr_by(key, delta).await)
+      handle.decr_by(key, delta).await
     } else {
-      with_store!(handle, s => s.incr_by(key, delta).await)
+      handle.incr_by(key, delta).await
     };
     return Some(match res {
       Ok(val) => ScriptReply::Integer(val),
@@ -338,8 +339,8 @@ async fn exec_string_key_cmd(
   exec_key_meta_cmd(backend, tenant_id, db_id, name, arg_li).await
 }
 
-async fn exec_key_meta_cmd(
-  backend: &ValkeyBackend,
+async fn exec_key_meta_cmd<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   name: &[u8],
@@ -353,7 +354,7 @@ async fn exec_key_meta_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(match with_store!(handle, s => s.del(arg_li).await) {
+    return Some(match handle.del(arg_li).await {
       Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
       Err(err) => store_err(err),
     });
@@ -366,7 +367,7 @@ async fn exec_key_meta_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(match with_store!(handle, s => s.exists(arg_li).await) {
+    return Some(match handle.exists(arg_li).await {
       Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
       Err(err) => store_err(err),
     });
@@ -379,7 +380,7 @@ async fn exec_key_meta_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(match with_store!(handle, s => s.type_of(key).await) {
+    return Some(match handle.type_of(key).await {
       Ok(Some(tp)) => ScriptReply::status(tp.type_name().as_bytes()),
       Ok(None) => ScriptReply::status(b"none"),
       Err(err) => store_err(err),
@@ -395,9 +396,9 @@ async fn exec_key_meta_cmd(
       Err(err) => return Some(store_err(err)),
     };
     let res = if p {
-      with_store!(handle, s => s.pttl(key).await)
+      handle.pttl(key).await
     } else {
-      with_store!(handle, s => s.ttl(key).await)
+      handle.ttl(key).await
     };
     return Some(match res {
       Ok(val) => ScriptReply::Integer(val),
@@ -419,9 +420,9 @@ async fn exec_key_meta_cmd(
       Err(err) => return Some(store_err(err)),
     };
     let res = if p {
-      with_store!(handle, s => s.pexpire(key, ttl).await)
+      handle.pexpire(key, ttl).await
     } else {
-      with_store!(handle, s => s.expire(key, ttl).await)
+      handle.expire(key, ttl).await
     };
     return Some(match res {
       Ok(ok) => ScriptReply::Integer(i64::from(ok)),
@@ -436,7 +437,7 @@ async fn exec_key_meta_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(match with_store!(handle, s => s.persist(key).await) {
+    return Some(match handle.persist(key).await {
       Ok(ok) => ScriptReply::Integer(i64::from(ok)),
       Err(err) => store_err(err),
     });
@@ -444,8 +445,8 @@ async fn exec_key_meta_cmd(
   None
 }
 
-async fn cmd_set(
-  backend: &ValkeyBackend,
+async fn cmd_set<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
@@ -499,7 +500,7 @@ async fn cmd_set(
     Ok(h) => h,
     Err(err) => return store_err(err),
   };
-  match with_store!(handle, s => s.set(key, val, cfg).await) {
+  match handle.set(key, val, cfg).await {
     Ok(out) => {
       if cfg.get {
         out
@@ -515,8 +516,8 @@ async fn cmd_set(
   }
 }
 
-async fn exec_hash_cmd(
-  backend: &ValkeyBackend,
+async fn exec_hash_cmd<B: KvClient>(
+  backend: &ValkeyBackend<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: RespVersion,
@@ -537,13 +538,11 @@ async fn exec_hash_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(
-      match with_store!(handle, s => s.hset(key, &pair_li).await) {
-        Ok(_) if hmset => ScriptReply::status(b"OK"),
-        Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
-        Err(err) => store_err(err),
-      },
-    );
+    return Some(match handle.hset(key, &pair_li).await {
+      Ok(_) if hmset => ScriptReply::status(b"OK"),
+      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
+      Err(err) => store_err(err),
+    });
   }
   if name.eq_ignore_ascii_case(b"HSETNX") {
     let [key, field, value] = arg_li else {
@@ -553,12 +552,10 @@ async fn exec_hash_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(
-      match with_store!(handle, s => s.hsetnx(key, field, value).await) {
-        Ok(ok) => ScriptReply::Integer(i64::from(ok)),
-        Err(err) => store_err(err),
-      },
-    );
+    return Some(match handle.hsetnx(key, field, value).await {
+      Ok(ok) => ScriptReply::Integer(i64::from(ok)),
+      Err(err) => store_err(err),
+    });
   }
   if name.eq_ignore_ascii_case(b"HGET") {
     let [key, field] = arg_li else {
@@ -568,7 +565,7 @@ async fn exec_hash_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(match with_store!(handle, s => s.hget(key, field).await) {
+    return Some(match handle.hget(key, field).await {
       Ok(Some(val)) => ScriptReply::Bulk(val),
       Ok(None) => null_reply(version),
       Err(err) => store_err(err),
@@ -586,17 +583,15 @@ async fn exec_hash_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(
-      match with_store!(handle, s => s.hmget(key, field_li).await) {
-        Ok(val_li) => ScriptReply::Array(
-          val_li
-            .into_iter()
-            .map(|opt| opt.map_or_else(|| null_reply(version), ScriptReply::Bulk))
-            .collect(),
-        ),
-        Err(err) => store_err(err),
-      },
-    );
+    return Some(match handle.hmget(key, field_li).await {
+      Ok(val_li) => ScriptReply::Array(
+        val_li
+          .into_iter()
+          .map(|opt| opt.map_or_else(|| null_reply(version), ScriptReply::Bulk))
+          .collect(),
+      ),
+      Err(err) => store_err(err),
+    });
   }
   if name.eq_ignore_ascii_case(b"HDEL") {
     let Some(key) = arg_li.first() else {
@@ -610,12 +605,10 @@ async fn exec_hash_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(
-      match with_store!(handle, s => s.hdel(key, field_li).await) {
-        Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
-        Err(err) => store_err(err),
-      },
-    );
+    return Some(match handle.hdel(key, field_li).await {
+      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
+      Err(err) => store_err(err),
+    });
   }
   if name.eq_ignore_ascii_case(b"HEXISTS") {
     let [key, field] = arg_li else {
@@ -625,12 +618,10 @@ async fn exec_hash_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(
-      match with_store!(handle, s => s.hexists(key, field).await) {
-        Ok(ok) => ScriptReply::Integer(i64::from(ok)),
-        Err(err) => store_err(err),
-      },
-    );
+    return Some(match handle.hexists(key, field).await {
+      Ok(ok) => ScriptReply::Integer(i64::from(ok)),
+      Err(err) => store_err(err),
+    });
   }
   if name.eq_ignore_ascii_case(b"HLEN") {
     let [key] = arg_li else {
@@ -640,7 +631,7 @@ async fn exec_hash_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(match with_store!(handle, s => s.hlen(key).await) {
+    return Some(match handle.hlen(key).await {
       Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
       Err(err) => store_err(err),
     });
@@ -655,9 +646,9 @@ async fn exec_hash_cmd(
       Err(err) => return Some(store_err(err)),
     };
     let res = if is_keys {
-      with_store!(handle, s => s.hkeys(key).await)
+      handle.hkeys(key).await
     } else {
-      with_store!(handle, s => s.hvals(key).await)
+      handle.hvals(key).await
     };
     return Some(match res {
       Ok(item_li) => ScriptReply::Array(item_li.into_iter().map(ScriptReply::Bulk).collect()),
@@ -672,7 +663,7 @@ async fn exec_hash_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(match with_store!(handle, s => s.hgetall(key).await) {
+    return Some(match handle.hgetall(key).await {
       Ok(pair_li) => {
         if version == RespVersion::Resp3 {
           ScriptReply::Map(
@@ -706,12 +697,10 @@ async fn exec_hash_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    return Some(
-      match with_store!(handle, s => s.hincrby(key, field, delta).await) {
-        Ok(val) => ScriptReply::Integer(val),
-        Err(err) => store_err(err),
-      },
-    );
+    return Some(match handle.hincrby(key, field, delta).await {
+      Ok(val) => ScriptReply::Integer(val),
+      Err(err) => store_err(err),
+    });
   }
   None
 }

@@ -2,7 +2,7 @@
 
 use anydb_base::{DatabaseId, RoleId, SchemaId, TableId, TenantId, TimeoutBudget};
 use anydb_catalog::{Catalog, MetaKind, meta_object_key};
-use anydb_kv::KvBackend;
+use anydb_kv::KvClient;
 use anydb_runtime::Result;
 
 use super::{
@@ -34,8 +34,8 @@ fn acl_meta_key(tenant_id: TenantId, db_id: DatabaseId, schema_id: SchemaId, tag
   }
 }
 
-async fn resolve_db_anchor_schema(
-  catalog: &Catalog<KvBackend>,
+async fn resolve_db_anchor_schema<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
@@ -46,8 +46,8 @@ async fn resolve_db_anchor_schema(
 }
 
 /// Marks `(tenant_id, db_id)` as ACL-strict in `SYS_META_EXT`.
-pub(crate) async fn persist_db_acl_strict(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn persist_db_acl_strict<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
@@ -65,8 +65,8 @@ pub(crate) async fn persist_db_acl_strict(
 }
 
 /// Persists or deletes one table-level ACL entry in `SYS_META_EXT`.
-pub(crate) async fn persist_table_acl(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn persist_table_acl<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   entry: &TableAclPayload,
@@ -92,8 +92,8 @@ pub(crate) async fn persist_table_acl(
 }
 
 /// Deletes every persisted `acl:t:<table_id>:*` entry inside one database.
-pub(crate) async fn delete_table_acl_li(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn delete_table_acl_li<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   table_id: TableId,
@@ -115,8 +115,8 @@ pub(crate) async fn delete_table_acl_li(
 }
 
 /// Persists or deletes one `ALTER DEFAULT PRIVILEGES` entry in `SYS_META_EXT`.
-pub(crate) async fn persist_default_acl(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn persist_default_acl<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   entry: &DefaultAclPayload,
@@ -150,8 +150,8 @@ pub(crate) async fn persist_default_acl(
 /// Persists or deletes a role's startup `SET role` target under the tenant-level
 /// ACL namespace (`db_id = 0, schema_id = 0`) so dropping user databases never
 /// discards tenant-wide defaults.
-pub(crate) async fn persist_role_default_role(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn persist_role_default_role<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   role_id: RoleId,
   db_id: Option<DatabaseId>,
@@ -186,8 +186,8 @@ pub(crate) async fn persist_role_default_role(
 }
 
 /// Loads every tenant-level startup `SET role` entry stored outside user databases.
-pub(crate) async fn load_tenant_role_default_li(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn load_tenant_role_default_li<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   budget: TimeoutBudget,
 ) -> Result<Vec<RoleDefaultPayload>> {

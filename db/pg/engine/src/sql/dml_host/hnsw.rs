@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use anydb_base::{ColId, OwnedDatum, TimeoutBudget};
 use anydb_index::Error as HnswError;
+use anydb_kv::KvClient;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
 use ihash::hash64;
@@ -98,7 +99,7 @@ impl HnswBuffer {
   }
 }
 
-impl EmbedDmlHost<'_> {
+impl<B: KvClient> EmbedDmlHost<'_, B> {
   /// Stages one row against every HNSW index of the table.
   ///
   /// A graph node is keyed by the stored handle, matching the backfill used by
@@ -174,8 +175,8 @@ impl EmbedDmlHost<'_> {
 ///
 /// A failed graph write cannot roll back a durable base-table commit, so the
 /// failure is reported instead of silently leaving a divergence.
-pub(crate) async fn flush_hnsw(
-  engine: &EngineCtx,
+pub(crate) async fn flush_hnsw<B: KvClient>(
+  engine: &EngineCtx<B>,
   pending: &Rc<RefCell<HnswBuffer>>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {

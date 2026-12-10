@@ -3,6 +3,7 @@
 use core::{cell::Cell, future::Future, pin::Pin};
 
 use anydb_exec::Result as ExecResult;
+use anydb_kv::KvClient;
 use anydb_plpgsql::Error as PlError;
 use anydb_sysview::SequenceState;
 
@@ -79,8 +80,8 @@ pub(super) struct ExtSrfBuildReq<'a> {
 ///
 /// Correlated `LATERAL` invocations whose arguments fail standalone evaluation
 /// are left out of the returned map so `leaf` can evaluate them per outer row.
-pub(super) fn eval_sql_srf_map<'a>(
-  ctx: &'a BridgeCtx<'a>,
+pub(super) fn eval_sql_srf_map<'a, B: KvClient>(
+  ctx: &'a BridgeCtx<'a, B>,
   plan_rc: &'a Rc<PlanIr>,
   param_li: &'a [OwnedDatum],
   sys_host: Option<&'a Rc<PgHost>>,
@@ -200,8 +201,8 @@ pub(super) fn eval_sql_srf_map<'a>(
   })
 }
 
-async fn exec_sql_srf_body(
-  host: &mut EmbedRoutineHost,
+async fn exec_sql_srf_body<B: KvClient>(
+  host: &mut EmbedRoutineHost<B>,
   sequence: &Rc<RefCell<SequenceState>>,
   exec_body: &str,
   eval_arg_li: &[OwnedDatum],
@@ -233,7 +234,7 @@ async fn exec_sql_srf_body(
 }
 
 /// Builds a [`ValuesExec`] for either a pre-evaluated SQL SRF or an extension SRF.
-pub(super) fn build_ext_srf_exec(req: ExtSrfBuildReq<'_>) -> ExecResult<PhysExec> {
+pub(super) fn build_ext_srf_exec<B: KvClient>(req: ExtSrfBuildReq<'_>) -> ExecResult<PhysExec<B>> {
   let ExtSrfBuildReq {
     plan_id,
     func,
@@ -263,12 +264,12 @@ pub(super) fn build_ext_srf_exec(req: ExtSrfBuildReq<'_>) -> ExecResult<PhysExec
   ))
 }
 
-fn shape_srf_values(
+fn shape_srf_values<B: KvClient>(
   func: &TableFuncNode,
   ret_ty: SqlType,
   out_col_ty_li: &[SqlType],
   raw_row_li: Vec<Vec<OwnedDatum>>,
-) -> PhysExec {
+) -> PhysExec<B> {
   let base_col_li = func.col_len.max(1) as usize;
   let col_cnt = if func.ordinality {
     base_col_li + 1

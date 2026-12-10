@@ -4,6 +4,7 @@ use core::{fmt::Write, future::Future};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, Error, TenantId};
+use anydb_kv::KvClient;
 use anydb_valkey_lua::{
   AsyncLuaHostSpi, Error as LuaError, FcallArgs, FunctionRegistry, LuaKey, LuaTable, LuaValue,
   LuaVm, Result as LuaResult, ScriptReply, ScriptStore,
@@ -23,8 +24,8 @@ use crate::{
 };
 
 /// Async host bridge exposing [`ValkeyServer`]'s store to Lua scripts.
-struct ServerLuaHost<'a> {
-  server: &'a ValkeyServer,
+struct ServerLuaHost<'a, B: KvClient> {
+  server: &'a ValkeyServer<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   policy: &'a AclPolicy,
@@ -33,7 +34,7 @@ struct ServerLuaHost<'a> {
   abort: &'a AbortToken,
 }
 
-impl ServerLuaHost<'_> {
+impl<B: KvClient> ServerLuaHost<'_, B> {
   async fn run_cmd(
     &mut self,
     cmd_upper: Vec<u8>,
@@ -91,7 +92,7 @@ impl ServerLuaHost<'_> {
   }
 }
 
-impl AsyncLuaHostSpi for ServerLuaHost<'_> {
+impl<B: KvClient> AsyncLuaHostSpi for ServerLuaHost<'_, B> {
   fn call(
     &mut self,
     cmd: &[u8],
@@ -130,7 +131,7 @@ impl AsyncLuaHostSpi for ServerLuaHost<'_> {
   }
 }
 
-impl ValkeyServer {
+impl<B: KvClient> ValkeyServer<B> {
   /// Dispatches one Lua library or script command when `name` matches.
   pub(crate) async fn exec_lua_cmd(
     &self,

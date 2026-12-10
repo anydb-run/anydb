@@ -5,7 +5,7 @@
 //! context, the GIN host and the parent/child descriptor fan-out.
 
 use anydb_ddl::DdlExecutor;
-use anydb_kv::KvBackend;
+use anydb_kv::KvClient;
 
 use super::{
   alter_col::flush_alter_table_ext,
@@ -16,8 +16,8 @@ use super::{
 };
 
 /// Inputs of one `CREATE INDEX` executor run.
-pub(super) struct IndexExecReq<'a> {
-  pub(super) engine: &'a EngineCtx,
+pub(super) struct IndexExecReq<'a, B: KvClient> {
+  pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) budget: TimeoutBudget,
   pub(super) table_meta: &'a TableMeta,
@@ -35,7 +35,7 @@ pub(super) struct IndexExecReq<'a> {
 
 /// Builds one index through the online DDL executor and publishes its
 /// family-specific Tier-2 state.
-pub(super) async fn run_index_exec(req: IndexExecReq<'_>) -> PgResult<()> {
+pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgResult<()> {
   let IndexExecReq {
     engine,
     auth,
@@ -249,11 +249,11 @@ pub(super) async fn run_index_exec(req: IndexExecReq<'_>) -> PgResult<()> {
 }
 
 /// One executor build bound to a target descriptor.
-struct BuildReq<'a> {
-  engine: &'a EngineCtx,
+struct BuildReq<'a, B: KvClient> {
+  engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
-  executor: &'a DdlExecutor<KvBackend>,
-  gin_alloc: Option<&'a GinDocAllocator<'a>>,
+  executor: &'a DdlExecutor<B>,
+  gin_alloc: Option<&'a GinDocAllocator<'a, B>>,
   call: DdlCall<'a>,
   meta: &'a TableMeta,
   index: IndexMeta,
@@ -262,7 +262,7 @@ struct BuildReq<'a> {
 }
 
 /// Builds one index on one target descriptor.
-async fn build_one(req: BuildReq<'_>) -> PgResult<anydb_ddl::CreateIndexReport> {
+async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::CreateIndexReport> {
   let BuildReq {
     engine,
     auth,

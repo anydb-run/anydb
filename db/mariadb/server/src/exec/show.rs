@@ -5,6 +5,7 @@
 
 use anydb_base::{ColId, PrivFlag, SchemaId};
 use anydb_catalog::{IndexState, TableMeta};
+use anydb_kv::KvClient;
 use anydb_mariadb_sysview::{
   MariaDbSysView, RELATION_LI, SYSTEM_SCHEMA_LI, VirtualColumn, relation,
 };
@@ -52,7 +53,7 @@ impl ShowTable {
 }
 
 /// Executes one `SHOW` statement.
-pub(crate) fn run(session: &MariaDbSession, show: &ShowStmt) -> Result<Outcome> {
+pub(crate) fn run<B: KvClient>(session: &MariaDbSession<B>, show: &ShowStmt) -> Result<Outcome> {
   let engine = session.engine()?;
   let dir = engine.directory_snapshot();
   let host = session.peer_host.as_deref().unwrap_or("%");
@@ -145,7 +146,10 @@ pub(crate) fn run(session: &MariaDbSession, show: &ShowStmt) -> Result<Outcome> 
 }
 
 /// Renders `SHOW DATABASES` / `SHOW SCHEMAS`.
-fn show_database_list(session: &MariaDbSession, dir: &Directory) -> Result<ShowTable> {
+fn show_database_list<B: KvClient>(
+  session: &MariaDbSession<B>,
+  dir: &Directory,
+) -> Result<ShowTable> {
   let mut table = ShowTable::new(&["Database"]);
   for schema in SYSTEM_SCHEMA_LI {
     table.push(vec![Some(schema.to_owned())]);
@@ -177,8 +181,8 @@ fn show_database_list(session: &MariaDbSession, dir: &Directory) -> Result<ShowT
 }
 
 /// Renders `SHOW [FULL] TABLES`.
-fn show_table_list(
-  session: &MariaDbSession,
+fn show_table_list<B: KvClient>(
+  session: &MariaDbSession<B>,
   dir: &Directory,
   schema: Option<&Ident>,
   full: bool,
@@ -239,8 +243,8 @@ fn show_system_table_list(schema: &str, full: bool) -> ShowTable {
 }
 
 /// Renders `SHOW [FULL] COLUMNS`.
-fn show_column_list(
-  session: &MariaDbSession,
+fn show_column_list<B: KvClient>(
+  session: &MariaDbSession<B>,
   dir: &Directory,
   name: &ObjectName,
   schema: Option<&Ident>,
@@ -346,8 +350,8 @@ fn table_column_table(table_meta: &TableMeta, full: bool) -> ShowTable {
 }
 
 /// Renders `SHOW INDEX`.
-fn show_index(
-  session: &MariaDbSession,
+fn show_index<B: KvClient>(
+  session: &MariaDbSession<B>,
   dir: &Directory,
   name: &ObjectName,
   schema: Option<&Ident>,
@@ -449,8 +453,8 @@ fn push_index_row_li(
 }
 
 /// Renders `SHOW TABLE STATUS`.
-fn show_table_status(
-  session: &MariaDbSession,
+fn show_table_status<B: KvClient>(
+  session: &MariaDbSession<B>,
   dir: &Directory,
   schema: Option<&Ident>,
 ) -> Result<ShowTable> {
@@ -511,8 +515,8 @@ fn show_table_status(
 }
 
 /// Renders `SHOW CREATE TABLE`.
-fn show_create_table(
-  session: &MariaDbSession,
+fn show_create_table<B: KvClient>(
+  session: &MariaDbSession<B>,
   dir: &Directory,
   name: &ObjectName,
 ) -> Result<ShowTable> {
@@ -546,8 +550,8 @@ fn show_create_database(name: &Ident) -> ShowTable {
 }
 
 /// Renders one `SHOW <variable>`.
-fn show_variable(
-  session: &MariaDbSession,
+fn show_variable<B: KvClient>(
+  session: &MariaDbSession<B>,
   name: &Ident,
   _filter: Option<&str>,
 ) -> Result<ShowTable> {
@@ -559,8 +563,8 @@ fn show_variable(
 }
 
 /// Renders `SHOW [GLOBAL|SESSION] VARIABLES`.
-fn show_variable_list(
-  session: &MariaDbSession,
+fn show_variable_list<B: KvClient>(
+  session: &MariaDbSession<B>,
   _scope: ShowScope,
   filter: Option<&str>,
 ) -> ShowTable {
@@ -692,7 +696,7 @@ fn show_collation_list(filter: Option<&str>) -> ShowTable {
 }
 
 /// Renders `SHOW [FULL] PROCESSLIST`.
-fn show_processlist(session: &MariaDbSession) -> ShowTable {
+fn show_processlist<B: KvClient>(session: &MariaDbSession<B>) -> ShowTable {
   let mut table = ShowTable::new(&[
     "Id", "User", "Host", "db", "Command", "Time", "State", "Info",
   ]);
@@ -710,9 +714,9 @@ fn show_processlist(session: &MariaDbSession) -> ShowTable {
 }
 
 /// Renders `SHOW GRANTS [FOR user]`.
-fn show_grant_list(
-  engine: &MariaDbEngine,
-  session: &MariaDbSession,
+fn show_grant_list<B: KvClient>(
+  engine: &MariaDbEngine<B>,
+  session: &MariaDbSession<B>,
   user: &Option<Ident>,
   host: &Option<String>,
 ) -> Result<ShowTable> {

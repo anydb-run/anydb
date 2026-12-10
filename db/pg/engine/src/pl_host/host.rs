@@ -12,6 +12,7 @@ use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::DataRow;
 use anydb_expr::EvalEffect;
+use anydb_kv::{KvBackend, KvClient};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
 use anydb_pg_proto::{PgResult, pg_error};
@@ -43,13 +44,13 @@ use crate::{
 };
 
 /// Inputs copied from one session or bridge context to build a live host.
-pub(crate) struct HostReq {
-  pub(crate) engine: Rc<EngineCtx>,
+pub(crate) struct HostReq<B: KvClient = KvBackend> {
+  pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: SessionIdentity,
   pub(crate) login_role_name: String,
   pub(crate) bypass_rls: bool,
   pub(crate) catalog: Rc<EmbedCatalog>,
-  pub(crate) txn: Rc<Mutex<SqlTxn>>,
+  pub(crate) txn: Rc<Mutex<SqlTxn<B>>>,
   pub(crate) gin_pending: Rc<RefCell<GinPending>>,
   pub(crate) hnsw_pending: Rc<RefCell<HnswBuffer>>,
   /// Whether the caller runs inside a client `BEGIN` block.
@@ -70,9 +71,9 @@ pub(crate) struct HostReq {
   pub(crate) overlay_empty: bool,
 }
 
-impl HostReq {
+impl<B: KvClient> HostReq<B> {
   /// Copies the live execution inputs of one bridge context.
-  pub(crate) fn from_bridge(ctx: &BridgeCtx<'_>) -> Option<Self> {
+  pub(crate) fn from_bridge(ctx: &BridgeCtx<'_, B>) -> Option<Self> {
     Some(Self {
       engine: Rc::clone(&ctx.engine_rc),
       auth: ctx.auth_clone.clone(),
@@ -104,7 +105,7 @@ impl HostReq {
 /// Erased future returned by `EmbedRoutineHost` statement execution entry points.
 type ExecBoundFut<'a> = Pin<Box<dyn Future<Output = PlResult<SqlOutcome>> + 'a>>;
 /// Erased future returned by `EmbedRoutineHost::open_query_cursor`.
-type OpenCursorFut<'a> = Pin<Box<dyn Future<Output = PlResult<EmbedCursor>> + 'a>>;
+type OpenCursorFut<'a, B> = Pin<Box<dyn Future<Output = PlResult<EmbedCursor<B>>> + 'a>>;
 
 /// One open savepoint mark shared by transaction, GIN and notice state.
 #[derive(Clone)]
@@ -114,8 +115,8 @@ pub(crate) struct SpMark {
 }
 
 /// Live PL/pgSQL, trigger and SQL-routine execution host.
-pub(crate) struct EmbedRoutineHost {
-  pub(crate) engine: Rc<EngineCtx>,
+pub(crate) struct EmbedRoutineHost<B: KvClient = KvBackend> {
+  pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: SessionIdentity,
   pub(crate) login_role_name: String,
   pub(crate) bypass_rls: bool,
@@ -123,7 +124,7 @@ pub(crate) struct EmbedRoutineHost {
   pub(crate) catalog: Rc<EmbedCatalog>,
   pub(crate) bind_ctx: BindContext<PgDialect>,
   pub(crate) role_ctx: RoleContext,
-  pub(crate) txn: Rc<Mutex<SqlTxn>>,
+  pub(crate) txn: Rc<Mutex<SqlTxn<B>>>,
   pub(crate) gin_pending: Rc<RefCell<GinPending>>,
   pub(crate) hnsw_pending: Rc<RefCell<HnswBuffer>>,
   /// Whether the caller runs inside a client `BEGIN` block.
@@ -158,9 +159,9 @@ pub(crate) struct EmbedRoutineHost {
   pub(crate) row_eval: EmbedRowEval,
 }
 
-impl EmbedRoutineHost {
+impl<B: KvClient> EmbedRoutineHost<B> {
   /// Builds a host over one live session transaction.
-  pub(crate) fn new(req: HostReq) -> Self {
+  pub(crate) fn new(req: HostReq<B>) -> Self {
     let bind_ctx = bind_context(&req.auth, &req.guc);
     let role_ctx = RoleContext {
       role_id: req.auth.role_id,
@@ -221,7 +222,7 @@ impl EmbedRoutineHost {
   }
 
   /// Borrows this host as a statement execution bridge.
-  pub(crate) fn bridge(&self) -> BridgeCtx<'_> {
+  pub(crate) fn bridge(&self) -> BridgeCtx<'_, B> {
     BridgeCtx {
       engine: self.engine.as_ref(),
       engine_rc: Rc::clone(&self.engine),
@@ -461,7 +462,7 @@ impl EmbedRoutineHost {
     &'a mut self,
     sql: &'a str,
     param_li: &'a [OwnedDatum],
-  ) -> OpenCursorFut<'a> {
+  ) -> OpenCursorFut<'a, B> {
     Box::pin(async move {
       self.ensure_live_catalog().await?;
       let plan = bind_sql(
@@ -620,8 +621,8 @@ impl EmbedRoutineHost {
   }
 }
 
-impl RoutineHostSpi for EmbedRoutineHost {
-  type Cursor = EmbedCursor;
+impl<B: KvClient> RoutineHostSpi for EmbedRoutineHost<B> {
+  type Cursor = EmbedCursor<B>;
   type Plan = usize;
 
   async fn prepare(&mut self, sql: &str, _arg_li: &[OwnedDatum]) -> VmResult<Self::Plan> {

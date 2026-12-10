@@ -16,7 +16,7 @@ use anydb_base::{
 #[cfg(feature = "mock")]
 use anydb_base::{RoleScope, TimeoutCeiling, Tso};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv::KvBackend;
+use anydb_kv::{KvBackend, KvClient};
 use anydb_tenant::{
   AclRecord, AuthLookup, ConnLeaseStore, TenantLoader, TenantPlane, TenantSnapshot, TiKvTenantStore,
 };
@@ -122,7 +122,10 @@ type UserMap = HashMap<UserKey, AclUserRecord>;
 type TenantIdMap = HashMap<LocalHipStr<'static>, TenantId>;
 
 /// Tenant loader and quota store bound to the shared KV backend.
-pub type ValkeyTenantStore = TiKvTenantStore<KvBackend>;
+pub type ValkeyTenantStore<B = KvBackend> = TiKvTenantStore<B>;
+
+/// Login plane bound to one static backend.
+pub type ValkeyAuthPlane<B = KvBackend> = ValkeyAuth<ValkeyTenantStore<B>, ValkeyTenantStore<B>>;
 
 /// Valkey login resolver and connection-slot accounting.
 pub struct ValkeyAuth<L = ValkeyTenantStore, S = ValkeyTenantStore> {
@@ -143,7 +146,7 @@ impl<L, S> fmt::Debug for ValkeyAuth<L, S> {
   }
 }
 
-impl ValkeyAuth<ValkeyTenantStore, ValkeyTenantStore> {
+impl<B: KvClient> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
   /// Creates a plane over one shared TiKV-backed tenant store with a per-worker identity.
   ///
   /// `cluster_node_id` is assigned once per compute node and `core_id` must be
@@ -155,7 +158,7 @@ impl ValkeyAuth<ValkeyTenantStore, ValkeyTenantStore> {
   /// Returns the tenant cache or worker identity construction failure.
   pub fn with_tikv_node(
     cap: usize,
-    store: ValkeyTenantStore,
+    store: ValkeyTenantStore<B>,
     cluster_node_id: u32,
     core_id: u32,
   ) -> CoreResult<Self, Error> {
@@ -186,7 +189,7 @@ impl ValkeyAuth<ValkeyTenantStore, ValkeyTenantStore> {
   #[cfg(feature = "mock")]
   pub fn with_tikv_default(
     cap: usize,
-    store: ValkeyTenantStore,
+    store: ValkeyTenantStore<B>,
     tenant: &str,
     password: Option<&str>,
     cluster_node_id: u32,

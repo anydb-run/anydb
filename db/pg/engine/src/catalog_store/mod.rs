@@ -9,7 +9,7 @@ mod wire;
 
 use anydb_base::{DatabaseId, RoleId, SchemaId, TenantId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, DatabaseMeta, EnumTypeMeta, MetaKind, MetaObject};
-use anydb_kv::KvBackend;
+use anydb_kv::KvClient;
 use anydb_plan::{PolicyMeta, SchemaMeta, rls::RlsPolicy};
 use anydb_runtime::Result;
 use anydb_trigger::TriggerMeta;
@@ -119,8 +119,8 @@ pub(crate) fn meta_obj(key: MetaKey, name: &str, pg_oid: u32, payload: Vec<u8>) 
   }
 }
 
-pub(crate) async fn persist_schema_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn persist_schema_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   schema: &SchemaMeta,
   budget: TimeoutBudget,
@@ -140,8 +140,8 @@ pub(crate) async fn persist_schema_row(
   Ok(())
 }
 
-pub(crate) async fn persist_view_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn persist_view_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   entry: &ViewEntry,
@@ -162,8 +162,8 @@ pub(crate) async fn persist_view_row(
   Ok(())
 }
 
-pub(crate) async fn delete_view_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn delete_view_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -176,8 +176,8 @@ pub(crate) async fn delete_view_row(
   Ok(())
 }
 
-pub(crate) async fn persist_sequence_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn persist_sequence_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   entry: &SequenceEntry,
@@ -203,8 +203,8 @@ pub(crate) fn decode_sequence_entry(obj: &MetaObject) -> Result<SequenceEntry> {
   decode_seq_entry(obj)
 }
 
-pub(crate) async fn delete_sequence_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn delete_sequence_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -217,8 +217,8 @@ pub(crate) async fn delete_sequence_row(
   Ok(())
 }
 
-pub(crate) async fn persist_enum_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn persist_enum_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   item: &EnumTypeMeta,
@@ -239,8 +239,8 @@ pub(crate) async fn persist_enum_row(
   Ok(())
 }
 
-pub(crate) async fn delete_enum_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn delete_enum_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -253,8 +253,8 @@ pub(crate) async fn delete_enum_row(
   Ok(())
 }
 
-pub(crate) async fn persist_policy_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn persist_policy_row<B: KvClient>(
+  catalog: &Catalog<B>,
   key: MetaKey,
   policy: &PolicyMeta,
   rls: &RlsPolicy,
@@ -270,8 +270,8 @@ pub(crate) async fn persist_policy_row(
   Ok(())
 }
 
-pub(crate) async fn delete_policy_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn delete_policy_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -284,8 +284,8 @@ pub(crate) async fn delete_policy_row(
   Ok(())
 }
 
-pub(crate) async fn persist_trigger_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn persist_trigger_row<B: KvClient>(
+  catalog: &Catalog<B>,
   key: MetaKey,
   table_id: u64,
   trig: &TriggerMeta,
@@ -301,8 +301,8 @@ pub(crate) async fn persist_trigger_row(
   Ok(())
 }
 
-pub(crate) async fn delete_trigger_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn delete_trigger_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -315,8 +315,8 @@ pub(crate) async fn delete_trigger_row(
   Ok(())
 }
 
-pub(crate) async fn persist_publication_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn persist_publication_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   entry: &PublicationEntry,
@@ -337,8 +337,8 @@ pub(crate) async fn persist_publication_row(
   Ok(())
 }
 
-pub(crate) async fn delete_publication_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn delete_publication_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   pg_oid: u32,
@@ -356,8 +356,8 @@ pub(crate) async fn delete_publication_row(
   Ok(())
 }
 
-pub(crate) async fn persist_subscription_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn persist_subscription_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   entry: &SubscriptionEntry,
@@ -378,8 +378,8 @@ pub(crate) async fn persist_subscription_row(
   Ok(())
 }
 
-pub(crate) async fn delete_subscription_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn delete_subscription_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   pg_oid: u32,
@@ -398,8 +398,8 @@ pub(crate) async fn delete_subscription_row(
 }
 
 /// Lists `(table_id, name, object_id)` of policies stored in one schema.
-pub(crate) async fn live_policy_li(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn live_policy_li<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -421,8 +421,8 @@ pub(crate) async fn live_policy_li(
 }
 
 /// Lists `(table_id, name, object_id)` of triggers stored in one schema.
-pub(crate) async fn live_trigger_li(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn live_trigger_li<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -440,8 +440,8 @@ pub(crate) async fn live_trigger_li(
 }
 
 /// Lists the names of extensions installed in one schema by any live node.
-pub(crate) async fn live_extension_name_li(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn live_extension_name_li<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -464,8 +464,8 @@ pub(crate) async fn live_extension_name_li(
 /// Extension names are unique per database across every schema, so a
 /// cross-node `CREATE EXTENSION` must inspect all schemas instead of only the
 /// target one.
-pub(crate) async fn live_extension_name_db_li(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn live_extension_name_db_li<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
@@ -483,8 +483,8 @@ pub(crate) async fn live_extension_name_db_li(
 }
 
 /// Lists `(schema_id, object_id, record)` of extensions in one database.
-pub(crate) async fn live_extension_record_db_li(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn live_extension_record_db_li<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
@@ -502,8 +502,8 @@ pub(crate) async fn live_extension_record_db_li(
 }
 
 /// Lists `(name, object_id)` of C functions installed in one schema.
-pub(crate) async fn live_c_func_name_li(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn live_c_func_name_li<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -522,8 +522,8 @@ pub(crate) async fn live_c_func_name_li(
 }
 
 /// Lists `(signature, object_id)` of routines stored in one schema.
-pub(crate) async fn live_routine_sig_li(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn live_routine_sig_li<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -562,8 +562,8 @@ pub(crate) fn extension_object(
   )
 }
 
-pub(crate) async fn persist_c_func_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn persist_c_func_row<B: KvClient>(
+  catalog: &Catalog<B>,
   key: MetaKey,
   cf: &PersistedCFunc,
   budget: TimeoutBudget,
@@ -593,8 +593,8 @@ pub(crate) fn routine_object(
   )
 }
 
-pub(crate) async fn delete_ext_row(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn delete_ext_row<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -611,8 +611,8 @@ pub(crate) async fn delete_ext_row(
 ///
 /// The scan is bounded by `(tenant_id, db_id)`, so a cold database costs one
 /// metadata pass over its own rows and never enumerates the cluster.
-pub(crate) async fn load_database(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn load_database<B: KvClient>(
+  catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   budget: TimeoutBudget,

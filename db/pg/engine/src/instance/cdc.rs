@@ -7,7 +7,11 @@
 
 use anydb_base::Tso;
 use anydb_cdc::InvalidationKey;
-use anydb_runtime::{AnyDbConfig, Error, RuntimeCdcFeed, runtime::sys_meta_cfg};
+use anydb_kv::KvClient;
+use anydb_runtime::{
+  AnyDbConfig, Error, RuntimeCdcFeed,
+  runtime::{CdcFactory, CdcFeedSpi, sys_meta_cfg},
+};
 
 use super::AnyDbInstance;
 use crate::engine::{EngineCtx, RuntimeInvalidation};
@@ -18,16 +22,18 @@ use crate::engine::{EngineCtx, RuntimeInvalidation};
 /// catalog reload so no committed event is skipped. `filter_loop` stays off:
 /// metadata written by inbound replication (`txn_source` 1..=15) still has to
 /// invalidate worker caches, and the replication sink suppresses its own echo.
-pub(crate) fn build_feed(
+pub(crate) fn build_feed<B: KvClient, S: CdcFeedSpi>(
   cfg: &AnyDbConfig,
-  engine: &EngineCtx,
+  engine: &EngineCtx<B>,
   start_ts: Tso,
-) -> Option<RuntimeCdcFeed> {
+  factory: Option<CdcFactory<B, S>>,
+) -> Option<RuntimeCdcFeed<S>> {
   if !cfg.cdc_enabled {
     return None;
   }
+  let factory = factory?;
   let pipeline_cfg = sys_meta_cfg(start_ts);
-  match RuntimeCdcFeed::open(&engine.backend, &engine.keyspace, pipeline_cfg) {
+  match factory(&engine.backend, &engine.keyspace, pipeline_cfg) {
     Ok(feed) => Some(feed),
     Err(err) => {
       log::warn!("anydb: catalog CDC feed is unavailable: {err}");
@@ -36,7 +42,7 @@ pub(crate) fn build_feed(
   }
 }
 
-impl AnyDbInstance {
+impl<B: KvClient, S: CdcFeedSpi> AnyDbInstance<B, S> {
   /// Marks every catalog cache dirty and restarts the feed after a poll failure.
   pub(crate) fn recover_cdc(&mut self, err: anydb_cdc::Error) -> Error {
     let ts = Tso::new(self.cdc_checkpoint);
@@ -48,7 +54,7 @@ impl AnyDbInstance {
       .engine
       .apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
     let _ = self.publish_key(InvalidationKey::All, ts);
-    self.cdc = build_feed(&self.cfg, &self.engine, ts);
+    self.cdc = build_feed(&self.cfg, &self.engine, ts, self.cdc_factory);
     Error::Cdc(err)
   }
 }

@@ -6,14 +6,13 @@ use std::time::Instant;
 use anydb_base::{DatabaseId, Error as BaseError, TenantId, TimeoutBudget, cas_backoff_wait};
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
 use anydb_valkey_store::{
-  Error as StoreError, Result as StoreResult, db_end, parse_db_id_from_user_key, tenant_end,
-  tenant_prefix,
+  Result as StoreResult, db_end, parse_db_id_from_user_key, tenant_end, tenant_prefix,
 };
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
 
 use crate::{
-  backend::{StoreHandle, ValkeyBackend, ValkeyDataStore},
+  backend::ValkeyBackend,
   error::{Error, Result},
   meta_codec::{
     DBM_PREFIX, META_PREFIX_LEN, db_map_key, decode_db_map_key, decode_epoch, encode_epoch,
@@ -26,16 +25,6 @@ pub(crate) const META_CAS_MAX_RETRY: u32 = 8;
 pub(crate) const SESSION_ACL_COOLDOWN_MS: u64 = 1_000;
 const NEG_CACHE_TTL_MS: u64 = 500;
 const NEG_CACHE_CAP: usize = 256;
-
-macro_rules! with_kv_client {
-  ($store:expr, $client:ident => $body:expr) => {
-    match $store {
-      ValkeyDataStore::TiKv($client) => $body,
-      #[cfg(feature = "mock")]
-      ValkeyDataStore::Mock($client) => $body,
-    }
-  };
-}
 
 pub(crate) enum CasOutcome {
   Committed { prev_epoch: u64, next_epoch: u64 },
@@ -290,7 +279,7 @@ async fn txn_scan_prefix<B: KvClient + 'static>(
   Ok(out)
 }
 
-impl ValkeyBackend {
+impl<B: KvClient> ValkeyBackend<B> {
   /// Scans all `(name_suffix, value)` pairs for `tenant_id` if `remote_epoch != local_epoch`.
   pub(crate) async fn sync_tenant_entry_li(
     &self,
@@ -301,10 +290,9 @@ impl ValkeyBackend {
   ) -> Result<Option<(u64, Vec<(Vec<u8>, Vec<u8>)>)>> {
     let ep_key = epoch_key(epoch_prefix, tenant_id);
     let (begin, end) = tenant_prefix_range(entry_prefix, tenant_id);
-    let Some((remote_epoch, raw_li)) = with_kv_client!(
-      self.data_store(),
-      client => kv_sync_snapshot(client, ep_key, begin, &end, local_epoch).await?
-    ) else {
+    let Some((remote_epoch, raw_li)) =
+      kv_sync_snapshot(self.client(), ep_key, begin, &end, local_epoch).await?
+    else {
       return Ok(None);
     };
     let mut out = Vec::with_capacity(raw_li.len());
@@ -323,10 +311,13 @@ impl ValkeyBackend {
     mutation_li: &[MutationEntry],
   ) -> Result<CasOutcome> {
     let ep_key = epoch_key(epoch_prefix, tenant_id);
-    with_kv_client!(
-      self.data_store(),
-      client => run_cas_epoch_txn(client, &ep_key, expected_epoch, CasOp::MutationLi(mutation_li)).await
+    run_cas_epoch_txn(
+      self.client(),
+      &ep_key,
+      expected_epoch,
+      CasOp::MutationLi(mutation_li),
     )
+    .await
   }
 
   pub(crate) async fn cas_clear_entry_li(
@@ -337,16 +328,16 @@ impl ValkeyBackend {
   ) -> Result<u64> {
     let ep_key = epoch_key(epoch_prefix, tenant_id);
     let (begin, end) = tenant_prefix_range(entry_prefix, tenant_id);
-    let outcome = with_kv_client!(
-      self.data_store(),
-      client => run_cas_epoch_txn(
-        client,
-        &ep_key,
-        None,
-        CasOp::DeletePrefix { begin: &begin, end: &end },
-      )
-      .await?
-    );
+    let outcome = run_cas_epoch_txn(
+      self.client(),
+      &ep_key,
+      None,
+      CasOp::DeletePrefix {
+        begin: &begin,
+        end: &end,
+      },
+    )
+    .await?;
     match outcome {
       CasOutcome::Committed { next_epoch, .. } => Ok(next_epoch),
       CasOutcome::StaleEpoch => Err(Error::Protocol("valkey flush encountered unexpected epoch")),
@@ -354,34 +345,41 @@ impl ValkeyBackend {
   }
 
   /// Records a sparse non-zero database locally and in `SYS_VALKEY_DBM` when first visited.
-  pub(crate) async fn record_db_kv(&self, tenant_id: TenantId, db_id: DatabaseId) {
+  pub(crate) async fn record_db_kv(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> StoreResult<()> {
     let is_new = self.record_db(tenant_id, db_id);
     if !is_new || db_id.get() == 0 {
-      return;
+      return Ok(());
     }
     let key = db_map_key(tenant_id, db_id.get());
-    let res: Result<()> = with_kv_client!(self.data_store(), client => {
-      async {
-        for attempt in 0..META_CAS_MAX_RETRY {
-          let mut txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
-            .await
-            .map_err(|err| map_kv_err("valkey db map begin failed", err))?;
-          txn
-            .record_mutation_li(vec![MutationEntry::put(&key, &[])], &key)
-            .map_err(|err| map_kv_err("valkey db map record failed", err))?;
-          match txn.commit().await {
-            Ok(_) => return Ok(()),
-            Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
-              cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
-            }
-            Err(err) => return Err(map_kv_err("valkey db map commit failed", err)),
+    let res: Result<()> = async {
+      for attempt in 0..META_CAS_MAX_RETRY {
+        let mut txn = TiKvTxn::begin(
+          self.client().clone(),
+          TxnCfg::optimistic(),
+          TimeoutBudget::empty(),
+        )
+        .await
+        .map_err(|err| map_kv_err("valkey db map begin failed", err))?;
+        txn
+          .record_mutation_li(vec![MutationEntry::put(&key, &[])], &key)
+          .map_err(|err| map_kv_err("valkey db map record failed", err))?;
+        match txn.commit().await {
+          Ok(_) => return Ok(()),
+          Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
+            cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
           }
+          Err(err) => return Err(map_kv_err("valkey db map commit failed", err)),
         }
-        Ok(())
       }
-      .await
-    });
-    let _ = res;
+      Ok(())
+    }
+    .await;
+    res.map_err(BaseError::from)?;
+    Ok(())
   }
 
   /// Flushes every logical database belonging to `tenant_id` across all nodes.
@@ -391,49 +389,44 @@ impl ValkeyBackend {
       db_set.insert(id);
     }
     let (dbm_begin, dbm_end) = tenant_prefix_range(DBM_PREFIX, tenant_id);
-    let (dbm_key_li, discovered_li) = match with_kv_client!(self.data_store(), client => {
-      async {
-        let ts = client.tso().await?;
-        let dbm_li = kv_scan_at_ts(client, dbm_begin.clone(), &dbm_end, ts)
-          .await
-          .unwrap_or_default();
-        let mut extra = Vec::new();
-        let tenant_stop = tenant_end(tenant_id);
-        let mut cursor = tenant_prefix(tenant_id);
-        while cursor < tenant_stop {
-          let page = client
-            .scan(ScanReq {
-              begin: cursor.clone(),
-              end: tenant_stop.clone(),
-              limit: 1,
-              ts,
-              mode: ReadMode::Leader,
-              busy_threshold_ms: 0,
-              not_fill_cache: false,
-              request_source: "internal_valkey_meta".into(),
-              budget: TimeoutBudget::empty(),
-              now: Instant::now(),
-            })
-            .await?;
-          let Some((key, _)) = page.into_iter().next() else {
+    let client = self.client();
+    let (dbm_key_li, discovered_li) = {
+      let ts = client.tso().await?;
+      let dbm_li = kv_scan_at_ts(client, dbm_begin.clone(), &dbm_end, ts)
+        .await
+        .map_err(BaseError::from)?;
+      let mut extra = Vec::new();
+      let tenant_stop = tenant_end(tenant_id);
+      let mut cursor = tenant_prefix(tenant_id);
+      while cursor < tenant_stop {
+        let page = client
+          .scan(ScanReq {
+            begin: cursor.clone(),
+            end: tenant_stop.clone(),
+            limit: 1,
+            ts,
+            mode: ReadMode::Leader,
+            busy_threshold_ms: 0,
+            not_fill_cache: false,
+            request_source: "internal_valkey_meta".into(),
+            budget: TimeoutBudget::empty(),
+            now: Instant::now(),
+          })
+          .await?;
+        let Some((key, _)) = page.into_iter().next() else {
+          break;
+        };
+        if let Some(found_db) = parse_db_id_from_user_key(tenant_id, &key) {
+          extra.push(found_db);
+          if found_db == u64::MAX {
             break;
-          };
-          if let Some(found_db) = parse_db_id_from_user_key(tenant_id, &key) {
-            extra.push(found_db);
-            if found_db == u64::MAX {
-              break;
-            }
-            cursor = db_end(tenant_id, DatabaseId::new(found_db));
-          } else {
-            cursor = next_scan_key(&key);
           }
+          cursor = db_end(tenant_id, DatabaseId::new(found_db));
+        } else {
+          cursor = next_scan_key(&key);
         }
-        Ok::<_, KvError>((dbm_li, extra))
       }
-      .await
-    }) {
-      Ok(pair) => pair,
-      Err(err) => return Err(StoreError::Kv(err)),
+      (dbm_li, extra)
     };
     let mut delete_key_li = Vec::with_capacity(dbm_key_li.len());
     for (raw_key, _) in dbm_key_li {
@@ -448,30 +441,22 @@ impl ValkeyBackend {
     let mut db_id_li: Vec<u64> = db_set.into_iter().collect();
     db_id_li.sort_unstable();
     for id in db_id_li {
-      let res = match self.open(tenant_id, DatabaseId::new(id))? {
-        StoreHandle::TiKv(store) => store.flush_db().await,
-        #[cfg(feature = "mock")]
-        StoreHandle::Mock(store) => store.flush_db().await,
-      };
-      res?;
+      self
+        .open(tenant_id, DatabaseId::new(id))?
+        .flush_db()
+        .await?;
     }
     if !delete_key_li.is_empty() {
-      let _ = with_kv_client!(self.data_store(), client => {
-        async {
-          let mut txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
-            .await?;
-          let mutation_li: Vec<MutationEntry> = delete_key_li
-            .iter()
-            .map(|k| MutationEntry::delete(k))
-            .collect();
-          if let Some(primary) = delete_key_li.first() {
-            txn.record_mutation_li(mutation_li, primary)?;
-            txn.commit().await?;
-          }
-          Ok::<_, KvError>(())
-        }
-        .await
-      });
+      let mut txn =
+        TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty()).await?;
+      let mutation_li: Vec<MutationEntry> = delete_key_li
+        .iter()
+        .map(|k| MutationEntry::delete(k))
+        .collect();
+      if let Some(primary) = delete_key_li.first() {
+        txn.record_mutation_li(mutation_li, primary)?;
+        txn.commit().await?;
+      }
     }
     self.clear_tenant_db(tenant_id);
     Ok(())

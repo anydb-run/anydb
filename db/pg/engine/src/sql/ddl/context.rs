@@ -1,5 +1,7 @@
 //! DDL statement context, object-name resolution helpers and shared limits.
 
+use anydb_kv::KvClient;
+
 use super::{parse_util::node_name, prelude::*};
 
 pub(super) const SCAN_LIMIT: u32 = u32::MAX;
@@ -43,8 +45,8 @@ pub(super) fn node_id_part_li(arena: &AstArena<'_>, id: NodeId) -> Vec<String> {
 /// `schema.name` selects `schema` explicitly; an unqualified name picks the
 /// first schema of the effective `search_path`, like PostgreSQL.
 #[inline(never)]
-pub(super) fn resolve_create_schema(
-  engine: &EngineCtx,
+pub(super) fn resolve_create_schema<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   parts: &[String],
   search_li: &[String],
@@ -82,8 +84,8 @@ pub(super) fn resolve_create_schema(
 
 /// Resolves an existing object through `search_path`.
 #[inline(never)]
-pub(super) fn resolve_object_schema<F>(
-  engine: &EngineCtx,
+pub(super) fn resolve_object_schema<B: KvClient, F>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   parts: &[String],
   search_li: &[String],
@@ -116,8 +118,8 @@ where
 
 /// Resolves one user-defined enum type name to its `pg_type.oid`.
 #[inline(never)]
-pub(super) fn enum_oid_of(
-  engine: &EngineCtx,
+pub(super) fn enum_oid_of<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   parts: &[&str],
   search_li: &[String],
@@ -162,10 +164,9 @@ pub(super) fn check_schema_name(name: &str) -> PgResult<()> {
 }
 
 /// Borrowed statement context shared by one DDL execution.
-#[derive(Clone, Copy)]
-pub(super) struct DdlCtx<'a, 'ast> {
+pub(super) struct DdlCtx<'a, 'ast, B: KvClient> {
   /// Engine catalog and runtime state.
-  pub(super) engine: &'a EngineCtx,
+  pub(super) engine: &'a EngineCtx<B>,
   /// Authenticated session identity.
   pub(super) auth: &'a SessionIdentity,
   /// Parsed statement arena.
@@ -179,10 +180,25 @@ pub(super) struct DdlCtx<'a, 'ast> {
 }
 
 /// Plugin state shared by every DDL path that may mutate extensions.
-#[derive(Clone, Copy)]
-pub(crate) struct PluginDdl<'a> {
-  pub(crate) engine: &'a EngineCtx,
+pub(crate) struct PluginDdl<'a, B: KvClient> {
+  pub(crate) engine: &'a EngineCtx<B>,
   pub(crate) auth: &'a SessionIdentity,
   pub(crate) txn: Option<&'a Rc<RefCell<PluginTxnState>>>,
   pub(crate) budget: TimeoutBudget,
 }
+
+impl<B: KvClient> Clone for DdlCtx<'_, '_, B> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<B: KvClient> Copy for DdlCtx<'_, '_, B> {}
+
+impl<B: KvClient> Clone for PluginDdl<'_, B> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<B: KvClient> Copy for PluginDdl<'_, B> {}

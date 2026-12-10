@@ -7,7 +7,7 @@ use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{DatabaseId, SchemaId, TenantId, TimeoutBudget, now_ms};
 use anydb_catalog::Catalog;
 use anydb_exec::AutoIdCache;
-use anydb_kv::KvBackend;
+use anydb_kv::{KvBackend, KvClient};
 use anydb_runtime::{Error, Result};
 use anydb_sysview::{SequenceState, SetvalRequest};
 
@@ -52,20 +52,20 @@ impl Drop for SequenceEvalGuard {
 /// The struct owns only `Rc` clones so a system-function host can reserve a
 /// value from an async callback without borrowing the whole engine.
 #[derive(Clone)]
-pub(crate) struct SequenceRuntime {
-  auto_id: Rc<AutoIdCache>,
-  catalog: Rc<Catalog<KvBackend>>,
+pub(crate) struct SequenceRuntime<B: KvClient = KvBackend> {
+  auto_id: Rc<AutoIdCache<B>>,
+  catalog: Rc<Catalog<B>>,
   dir: Rc<RefCell<TenantCatalog>>,
   sequence: Rc<RefCell<SequenceState>>,
   /// Core-level sequence telemetry mirror updated alongside per-session state.
   core_sequence: Option<Rc<RefCell<SequenceState>>>,
 }
 
-impl SequenceRuntime {
+impl<B: KvClient> SequenceRuntime<B> {
   /// Builds a runtime over the sequence and catalog handles of one engine core.
   pub(crate) fn new(
-    auto_id: Rc<AutoIdCache>,
-    catalog: Rc<Catalog<KvBackend>>,
+    auto_id: Rc<AutoIdCache<B>>,
+    catalog: Rc<Catalog<B>>,
     dir: Rc<RefCell<TenantCatalog>>,
     sequence: Rc<RefCell<SequenceState>>,
   ) -> Self {

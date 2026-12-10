@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache};
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget, TimeoutKind};
+use anydb_kv::{KvBackend, KvClient};
 use anydb_store::SqlTxn;
 
 use crate::{
@@ -128,25 +129,25 @@ pub trait GinStore {
 }
 
 /// One TiKV SQL transaction presented as a [`GinStore`].
-pub struct TiKvGinStore<'a> {
-  txn: &'a mut SqlTxn,
+pub struct TiKvGinStore<'a, B: KvClient = KvBackend> {
+  txn: &'a mut SqlTxn<B>,
 }
 
-impl<'a> TiKvGinStore<'a> {
+impl<'a, B: KvClient> TiKvGinStore<'a, B> {
   /// Wraps one open transaction.
   #[inline]
-  pub fn new(txn: &'a mut SqlTxn) -> Self {
+  pub fn new(txn: &'a mut SqlTxn<B>) -> Self {
     Self { txn }
   }
 
   /// Borrows the wrapped transaction.
   #[inline]
-  pub fn txn(&self) -> &SqlTxn {
+  pub fn txn(&self) -> &SqlTxn<B> {
     self.txn
   }
 }
 
-impl TiKvGinStore<'_> {
+impl<B: KvClient> TiKvGinStore<'_, B> {
   /// Rejects an expired budget, then applies it to the wrapped transaction.
   #[inline]
   fn arm(&mut self, budget: TimeoutBudget) -> Result<()> {
@@ -156,7 +157,7 @@ impl TiKvGinStore<'_> {
   }
 }
 
-impl GinStore for TiKvGinStore<'_> {
+impl<B: KvClient> GinStore for TiKvGinStore<'_, B> {
   async fn get(&mut self, key: &[u8], budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
     self.arm(budget)?;
     self.txn.get(key).await.map_err(Error::from)

@@ -46,10 +46,8 @@ use anydb_expr::{CastContext, can_cast};
 use anydb_index::{KvHnsw, KvHnswIndex};
 #[cfg(feature = "mock")]
 use anydb_kv::KvError;
-#[cfg(feature = "mock")]
-use anydb_kv::TsoBatcher;
 use anydb_kv::{
-  CoprClient, KeyspaceCodec, KvBackend, KvResult, LocalRegionCache, PdClient, TiKvClient,
+  CoprClient, KeyspaceCodec, KvBackend, KvClient, KvResult, LocalRegionCache, PdClient, TiKvClient,
   TiKvTransport, connect_transport, resolve_keyspace,
 };
 #[cfg(feature = "mock")]
@@ -60,7 +58,10 @@ use anydb_plan::{
 };
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
-use anydb_runtime::{AnyDbConfig, Error, Result, RuntimeMetric, SqlRuntimeEnv};
+use anydb_runtime::{
+  AnyDbConfig, Error, Result, RuntimeMetric, SqlRuntimeEnv,
+  runtime::{CdcFactory, FeedKind},
+};
 use anydb_sql_dialect::PgDialect;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_sysview::{
@@ -391,7 +392,7 @@ pub(crate) struct CancelReg {
   /// Secret a `CancelAuth::WireSecret` signal must reproduce, if any.
   pub wire_secret: Option<Vec<u8>>,
 }
-pub struct EngineCtx {
+pub struct EngineCtx<B: KvClient = KvBackend> {
   /// Node identifier stamped into usage messages.
   pub node_id: u32,
   /// Worker core index of this engine inside its compute node.
@@ -401,11 +402,11 @@ pub struct EngineCtx {
   /// published on another core of the same node.
   pub core_id: Cell<usize>,
   /// Catalog bound to this core's TiKV client.
-  pub catalog: Rc<Catalog<KvBackend>>,
+  pub catalog: Rc<Catalog<B>>,
   /// Per-core auto-increment windows.
-  pub auto_id: Rc<AutoIdCache>,
+  pub auto_id: Rc<AutoIdCache<B>>,
   /// Cluster-global identifier allocator over `SYS_AUTOID`.
-  pub sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<KvBackend>>>,
+  pub sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
   /// Protocol-neutral SQL runtime shared by statements of this core.
   pub sql: SqlRuntimeEnv<PgDialect>,
   /// Lazily loaded per-database catalog view of this core.
@@ -417,11 +418,11 @@ pub struct EngineCtx {
   /// The single handle is either a real TiKV client or the deterministic mock
   /// simulator selected at construction; every engine path reads it directly
   /// instead of branching on a compile-time feature.
-  pub backend: KvBackend,
+  pub backend: B,
   /// Shared per-core transport behind every real TiKV client.
   pub real_transport: Option<TiKvTransport>,
   /// Shared per-core coprocessor client (populated when targeting real TiKV).
-  pub copr_client: Option<Rc<CoprClient<KvBackend>>>,
+  pub copr_client: Option<Rc<CoprClient<B>>>,
   /// Real PD client when the engine targets a cluster.
   pub real_pd: Option<Rc<PdClient>>,
   /// Resolved keyspace.
@@ -435,7 +436,7 @@ pub struct EngineCtx {
   /// Per-core region routing cache.
   pub region_cache: LocalRegionCache,
   /// Timestamp source of this core, mock or transport-backed.
-  pub tso: EmbedTso,
+  pub tso: EmbedTso<B>,
   /// Table stores opened by DDL and DML of this core.
   pub table_store: RefCell<HashMap<TableId, TableStore>>,
   /// Zero-RPC, lease-backed descriptor version proof of this node.
@@ -453,16 +454,16 @@ pub struct EngineCtx {
   /// Pending dropped table ranges queued for GC safe-point drain.
   gc_queue: RefCell<GcQueue>,
   /// Shared online DDL executor of this core, created on first use.
-  ddl_exec: RefCell<Option<Rc<DdlExecutor<KvBackend>>>>,
+  ddl_exec: RefCell<Option<Rc<DdlExecutor<B>>>>,
   /// Compacted usage totals indexed by `(tenant_id, db_id)`.
   usage_committed: RefCell<UsageBucketMap>,
   /// PL/pgSQL, trigger, partition, row-security and `NOTIFY` state of this core.
-  pub tier2: Tier2State,
+  pub tier2: Tier2State<B>,
   /// Per-core advisory-lease manager for sessions of this core.
   ///
   /// The durable authority is `SYS_ADVISORY_LOCK` arbitrated through TiKV CAS;
   /// this handle only tracks the leases those sessions currently hold.
-  pub advisory: Rc<AdvisoryLockManager<KvBackend>>,
+  pub advisory: Rc<AdvisoryLockManager<B>>,
   /// Local release signal woken by every advisory unlock of this process.
   pub(crate) lock_wake: Rc<MeshLockWake>,
   /// Cached cluster activity and replication rows.
@@ -493,6 +494,12 @@ pub struct EngineCtx {
   /// buffer only replays values already reserved by a retryable evaluation and
   /// never mints an authoritative sequence value on its own.
   pub sequence: Rc<RefCell<SequenceState>>,
+  /// Ordered CDC source shared by the replication and cluster listeners.
+  ///
+  /// Only a constructor that knows how to open a feed over its static backend
+  /// installs a factory; a purely injected backend stays `None` until the
+  /// caller attaches one through [`EngineCtx::attach_cdc_factory`].
+  pub(crate) cdc_factory: Option<CdcFactory<B, FeedKind>>,
   /// Active background inbound subscription abort handles keyed by `(tenant, db, name)`.
   pub(crate) sub_abort: Rc<RefCell<SubAbortMap>>,
   /// Monotonic id generator for inbound subscription worker registrations.
@@ -502,11 +509,11 @@ pub struct EngineCtx {
   /// Per-core plugin lifecycle and optional native C-ABI host.
   pub(crate) plugin_host: Rc<EmbedPluginHost>,
   /// Weak handles of every tenant plane registered on this core.
-  tenant_plane_li: RefCell<Vec<Weak<EmbedTenantPlane>>>,
+  tenant_plane_li: RefCell<Vec<Weak<EmbedTenantPlane<B>>>>,
 }
 
 /// Whether the lease map still holds a verification younger than the lease.
-impl EngineCtx {
+impl<B: KvClient> EngineCtx<B> {
   /// Whether the node-local lease proof accepts `fence` at `now`.
   ///
   /// The validator is zero-RPC: a live lease whose applied version equals the
@@ -546,7 +553,7 @@ impl EngineCtx {
   }
 
   /// Attaches the current node-local fence proof to a transaction.
-  pub(crate) fn attach_schema_validator(&self, txn: &mut SqlTxn) {
+  pub(crate) fn attach_schema_validator(&self, txn: &mut SqlTxn<B>) {
     if let Some(validator) = &self.schema_validator {
       txn.attach_schema_validator(Rc::clone(validator));
     }
@@ -563,22 +570,25 @@ fn init_plugin_set() -> (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>) {
 }
 
 /// Timestamp source of one embedded engine.
+///
+/// The client owns the single micro-batcher of its transport, so every backend
+/// allocates timestamps through the same static `KvClient::tso` seam.
 #[derive(Clone)]
-pub enum EmbedTso {
-  /// Deterministic mock cluster behind its own micro-batcher.
-  #[cfg(feature = "mock")]
-  Mock(TsoBatcher<MockCluster>),
-  /// Shared real transport and its single TSO micro-batcher.
-  Real(TiKvTransport),
-}
+pub struct EmbedTso<B: KvClient = KvBackend>(B);
 
-impl EmbedTso {
+impl<B: KvClient> EmbedTso<B> {
+  /// Wraps one backend as this core's timestamp source.
+  #[must_use]
+  pub const fn new(client: B) -> Self {
+    Self(client)
+  }
+
   /// Allocates one timestamp from the active source.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the transport or simulator allocation failure.
   pub async fn tso(&self) -> KvResult<u64> {
-    match self {
-      #[cfg(feature = "mock")]
-      Self::Mock(batcher) => batcher.tso().await,
-      Self::Real(transport) => transport.tso().await,
-    }
+    self.0.tso().await
   }
 }

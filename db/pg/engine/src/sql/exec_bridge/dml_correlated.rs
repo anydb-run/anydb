@@ -1,6 +1,7 @@
 //! Per-row correlated subquery plans for embedded DML statements.
 
 use anydb_exec::DmlCorrelatedSubquery;
+use anydb_kv::KvClient;
 
 use super::{
   ctx::{PlanCompileCfg, compile_plan_rc_with_spi},
@@ -14,13 +15,13 @@ use super::{
 /// The shared subquery cell is seeded by the caller with the pre-evaluated
 /// uncorrelated subqueries, so every DML clause reads one consistent slot
 /// space. Correlated plans are rebuilt per locked row by the executor.
-pub(crate) async fn build_dml_correlated(
-  ctx: &BridgeCtx<'_>,
+pub(crate) async fn build_dml_correlated<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan: &PlanIr,
   root: PlanId,
   param_li: &[OwnedDatum],
   cte_state: &CteStateMap,
-) -> PgResult<Option<DmlCorrelatedSubquery>> {
+) -> PgResult<Option<DmlCorrelatedSubquery<B>>> {
   let plan_rc = Rc::new(plan.clone());
   let plan_ref = PlanIr::as_ref(&plan_rc);
   let (sys_host, _spi_cache) = pinned(|| prepare_exec_host(ctx, &plan_ref)).await?;
@@ -37,9 +38,10 @@ pub(crate) async fn build_dml_correlated(
     sys_host.clone(),
     HashMap::default(),
   );
-  let mut compiler = Compiler::<PgDialect, PgSysViewProvider, _>::new_rc(Rc::clone(&plan_rc), leaf)
-    .with_param_li(param_li.to_vec())
-    .with_cte_state(cte_state.clone());
+  let mut compiler =
+    Compiler::<PgDialect, PgSysViewProvider, _, B>::new_rc(Rc::clone(&plan_rc), leaf)
+      .with_param_li(param_li.to_vec())
+      .with_cte_state(cte_state.clone());
   if let Some(host) = sys_host {
     compiler = compiler.with_sys_host(host);
   }
@@ -50,13 +52,13 @@ pub(crate) async fn build_dml_correlated(
 ///
 /// `INSERT ... SELECT` feeds the source pipeline straight into the insert
 /// executor, so the host never materializes a second copy of the source rows.
-pub(crate) async fn compile_dml_input(
-  ctx: &BridgeCtx<'_>,
+pub(crate) async fn compile_dml_input<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan: &PlanIr,
   root: PlanId,
   param_li: &[OwnedDatum],
   cte_state: &CteStateMap,
-) -> PgResult<Box<PhysExec>> {
+) -> PgResult<Box<PhysExec<B>>> {
   let mut sub_plan = plan.clone().with_root(root);
   sub_plan
     .dml_cte_li

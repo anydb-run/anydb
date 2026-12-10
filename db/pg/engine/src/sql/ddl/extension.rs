@@ -1,5 +1,7 @@
 //! CREATE EXTENSION orchestration.
 
+use anydb_kv::KvClient;
+
 #[cfg(feature = "pg_abi")]
 use super::extension_install::{
   ExtNameReq, install_named_extension, register_script_type_li, run_extension_script_li,
@@ -18,8 +20,8 @@ use super::{
 /// The in-memory install is recorded in the transaction delta (or a local
 /// delta for implicit statements). If writing `SYS_META_EXT` fails, the
 /// recorded install is rolled back so no extension object or row leaks.
-pub(super) async fn install_builtin_scope(
-  plugin: PluginDdl<'_>,
+pub(super) async fn install_builtin_scope<B: KvClient>(
+  plugin: PluginDdl<'_, B>,
   name: &str,
   opt: InstallExtOpt<'_>,
   pext: &PersistedExtension,
@@ -81,8 +83,8 @@ pub(super) async fn install_builtin_scope(
 }
 
 /// Queues the pre-ALTER extension snapshot so a rollback restores it.
-pub(super) fn record_extension_snapshot(
-  engine: &EngineCtx,
+pub(super) fn record_extension_snapshot<B: KvClient>(
+  engine: &EngineCtx<B>,
   scope: PluginScope,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
   name: &str,
@@ -105,8 +107,8 @@ pub(super) fn record_extension_snapshot(
 
 /// Records one native ABI extension and queues its unload on rollback.
 #[cfg(feature = "pg_abi")]
-pub(super) fn record_installed_scope(
-  engine: &EngineCtx,
+pub(super) fn record_installed_scope<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   ext: InstalledExtension,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
@@ -127,8 +129,8 @@ pub(super) fn record_installed_scope(
 }
 
 /// Records one C-function locator and queues its previous value on rollback.
-pub(super) fn record_c_func_meta_scope(
-  engine: &EngineCtx,
+pub(super) fn record_c_func_meta_scope<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
   name: &str,
@@ -156,8 +158,8 @@ pub(super) fn record_c_func_meta_scope(
 ///
 /// When the extension moved to another schema, the updated row is written in
 /// the same `move_meta_object` transaction instead of a read + move pair.
-pub(super) async fn persist_extension_record(
-  engine: &EngineCtx,
+pub(super) async fn persist_extension_record<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   ext: &PersistedExtension,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
@@ -221,8 +223,8 @@ pub(super) async fn persist_extension_record(
 ///
 /// The check is always scoped to `(auth.tenant_id, auth.db_id)`; another
 /// database's installation must never satisfy a dependency of this one.
-pub(super) async fn extension_installed_in_db(
-  engine: &EngineCtx,
+pub(super) async fn extension_installed_in_db<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,
   budget: TimeoutBudget,
@@ -249,8 +251,8 @@ pub(super) async fn extension_installed_in_db(
 /// The registry checks these conditions again while installing; checking first
 /// keeps a bad `VERSION` or a missing `requires` dependency from leaving a
 /// dangling `SYS_META_EXT` row.
-pub(super) async fn validate_builtin_install(
-  engine: &EngineCtx,
+pub(super) async fn validate_builtin_install<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,
   version: Option<&str>,
@@ -279,12 +281,12 @@ pub(super) async fn validate_builtin_install(
   Ok(())
 }
 
-pub(super) struct ExtCreateReq<'a> {
-  pub(super) engine: &'a EngineCtx,
+pub(super) struct ExtCreateReq<'a, B: KvClient> {
+  pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
-  pub(super) txn: Option<Rc<Mutex<SqlTxn>>>,
+  pub(super) txn: Option<Rc<Mutex<SqlTxn<B>>>>,
   pub(super) catalog: &'a EmbedCatalog,
-  pub(super) bridge: Option<&'a BridgeCtx<'a>>,
+  pub(super) bridge: Option<&'a BridgeCtx<'a, B>>,
   pub(super) arena: &'a AstArena<'a>,
   pub(super) def: &'a CreateExtensionDef,
   pub(super) sql: &'a str,
@@ -292,7 +294,7 @@ pub(super) struct ExtCreateReq<'a> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn exec_create_extension(args: ExtCreateReq<'_>) -> PgResult<()> {
+pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>) -> PgResult<()> {
   let ExtCreateReq {
     engine,
     auth,

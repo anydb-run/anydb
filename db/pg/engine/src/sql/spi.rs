@@ -1,8 +1,10 @@
 //! `SqlSessionSpi` implementation for the embedded session.
 
+use anydb_kv::KvClient;
+
 use super::{prelude::*, tier2::PlSelectDesc, *};
 
-impl SqlSessionSpi for EmbedSqlSession {
+impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
   fn txn_status(&self) -> TransactionStatus {
     self.txn_state
   }
@@ -742,7 +744,7 @@ impl SqlSessionSpi for EmbedSqlSession {
   }
 }
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Stores a prepared slot for a top-level `SELECT pl_fn(...)` call.
   fn store_pl_select_prepared(
     &mut self,

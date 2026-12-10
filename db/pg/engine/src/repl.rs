@@ -16,41 +16,28 @@ use anydb_base::{DatabaseId, EngineKind, SchemaId, TableId, TenantId, TimeoutBud
 use anydb_catalog::{
   Catalog, MetaStream, TableMeta, is_cas_conflict, parse_obj_key, repl_slot_prefix,
 };
-use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg, Result as CdcResult};
+use anydb_cdc::{CdcChangeBatch, PipelineCfg};
 use anydb_engine_spi::ChangeOp;
 use anydb_kv::{
-  CdcEvent, CdcOp, GrpcCdcSource, KeyspaceCodec, KvBackend, KvClient, KvIdentity, PdClient,
-  ReadMode, ScanReq,
+  CdcEvent, CdcOp, GetReq, KeyspaceCodec, KvBackend, KvClient, PdClient, ReadMode, ScanReq,
 };
-#[cfg(feature = "mock")]
-use anydb_kv::{CdcSource, MockCluster};
 use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState};
-use anydb_runtime::runtime::{delete_gc_barrier, set_gc_barrier};
+use anydb_runtime::runtime::{
+  CdcFactory, CdcFeedSpi, FeedKind, RuntimeCdcFeed, delete_gc_barrier_with, set_gc_barrier_with,
+};
 use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
 use hio::time::sleep;
 
-use crate::{
-  engine::{DEFAULT_SCHEMA_ID, TenantCatalog},
-  sql::pinned,
-};
+use crate::engine::{DEFAULT_SCHEMA_ID, TenantCatalog};
 
-/// Persistent shared CDC pipeline reused across `poll()` ticks.
-enum EmbedCdc {
-  /// In-memory mock CDC stream.
-  #[cfg(feature = "mock")]
-  Mock(Box<CdcPipeline<MockCluster>>),
-  /// Real gRPC TiCDC stream.
-  Grpc(Box<CdcPipeline<GrpcCdcSource>>),
-}
-
-impl EmbedCdc {
-  async fn poll(&mut self) -> CdcResult<CdcChangeBatch> {
-    match self {
-      #[cfg(feature = "mock")]
-      Self::Mock(pipeline) => pinned(|| pipeline.poll()).await,
-      Self::Grpc(pipeline) => pinned(|| pipeline.poll()).await,
-    }
-  }
+/// Builds the ordered `engine/cdc` pipeline configuration of one publisher.
+///
+/// A tablesync worker may lag behind the publisher while it performs the
+/// initial `COPY`; keep a wider ordered buffer than the CDC default.
+fn repl_pipeline_cfg(start_ts: u64) -> PipelineCfg {
+  let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::new(start_ts));
+  cfg.spill_cap = cfg.spill_cap.max(262_144);
+  cfg
 }
 
 /// Projects one shared `engine/cdc` change batch onto the publisher contract.
@@ -80,28 +67,49 @@ fn into_change_batch(batch: CdcChangeBatch) -> ChangeBatch {
 }
 
 /// Replication backend bound to one tenant and database.
-#[derive(Clone)]
-pub struct EmbedReplBackend {
-  backend: KvBackend,
+pub struct EmbedReplBackend<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
+  backend: B,
   keyspace: KeyspaceCodec,
-  catalog: Rc<Catalog<KvBackend>>,
+  catalog: Rc<Catalog<B>>,
   tenant_id: u64,
   db_id: u64,
   dir: Option<Rc<RefCell<TenantCatalog>>>,
   real_pd: Option<Rc<PdClient>>,
-  cdc: Rc<RefCell<Option<EmbedCdc>>>,
+  cdc: Rc<RefCell<Option<RuntimeCdcFeed<S>>>>,
+  cdc_factory: Option<CdcFactory<B, S>>,
   cdc_checkpoint: Rc<Cell<u64>>,
   last_tso: Rc<Cell<u64>>,
   idle_poll: Option<Duration>,
 }
 
-impl EmbedReplBackend {
+/// A replication backend clones the per-core handles without duplicating the
+/// feed or its checkpoint, so two stream handles observe one pipeline.
+impl<B: KvClient, S: CdcFeedSpi> Clone for EmbedReplBackend<B, S> {
+  fn clone(&self) -> Self {
+    Self {
+      backend: self.backend.clone(),
+      keyspace: self.keyspace.clone(),
+      catalog: Rc::clone(&self.catalog),
+      tenant_id: self.tenant_id,
+      db_id: self.db_id,
+      dir: self.dir.clone(),
+      real_pd: self.real_pd.clone(),
+      cdc: Rc::clone(&self.cdc),
+      cdc_factory: self.cdc_factory,
+      cdc_checkpoint: Rc::clone(&self.cdc_checkpoint),
+      last_tso: Rc::clone(&self.last_tso),
+      idle_poll: self.idle_poll,
+    }
+  }
+}
+
+impl<B: KvClient, S: CdcFeedSpi> EmbedReplBackend<B, S> {
   /// Builds one backend for a tenant and database over `backend`.
   #[must_use]
   pub fn new(
-    backend: KvBackend,
+    backend: B,
     keyspace: KeyspaceCodec,
-    catalog: Rc<Catalog<KvBackend>>,
+    catalog: Rc<Catalog<B>>,
     tenant_id: u64,
     db_id: u64,
   ) -> Self {
@@ -114,10 +122,51 @@ impl EmbedReplBackend {
       dir: None,
       real_pd: None,
       cdc: Rc::new(RefCell::new(None)),
+      cdc_factory: None,
       cdc_checkpoint: Rc::new(Cell::new(0)),
       last_tso: Rc::new(Cell::new(0)),
       idle_poll: None,
     }
+  }
+
+  /// Injects the ordered CDC source used by [`ReplBackend::poll`].
+  #[must_use]
+  pub fn with_cdc_factory(mut self, factory: CdcFactory<B, S>) -> Self {
+    self.cdc_factory = Some(factory);
+    self
+  }
+
+  /// Lists every durable logical replication slot of this tenant and database.
+  ///
+  /// # Errors
+  ///
+  /// Returns the timestamp, scan or slot decode failure.
+  pub async fn list_repl_slot_li(&self) -> Result<Vec<SlotState>> {
+    let begin = repl_slot_prefix(self.tenant_id, self.db_id);
+    let end = strinc(&begin).ok_or(Error::Corrupt("slot prefix"))?;
+    let ts = self.current_tso().await?;
+    let pair_li = self
+      .catalog
+      .backend()
+      .scan(ScanReq {
+        begin,
+        end,
+        limit: u32::MAX,
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: "internal_catalog".into(),
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+      })
+      .await
+      .map_err(|err| Error::Backend(err.to_string()))?;
+    let mut slot_li = Vec::with_capacity(pair_li.len());
+    for (_, raw) in pair_li {
+      slot_li.push(SlotState::decode(&raw)?);
+    }
+    Ok(slot_li)
   }
 
   /// Keeps idle live replication streams alive by sleeping between empty CDC polls.
@@ -160,65 +209,31 @@ impl EmbedReplBackend {
   fn database(&self) -> DatabaseId {
     DatabaseId::new(self.db_id)
   }
+}
 
-  fn open_cdc(&self, start_ts: u64) -> Result<EmbedCdc> {
-    let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::new(start_ts));
-    // A tablesync worker may lag behind the publisher while it performs the
-    // initial COPY; keep a wider ordered buffer than the CDC default.
-    cfg.spill_cap = cfg.spill_cap.max(262_144);
-    if let Some(client) = self.backend.tikv_client() {
-      let src =
-        GrpcCdcSource::new(client.grpc_channel(), client.cluster_id()).with_kv(client.clone());
-      return Ok(EmbedCdc::Grpc(Box::new(CdcPipeline::new(
-        src,
-        self.keyspace.clone(),
-        cfg,
-      ))));
-    }
-    #[cfg(feature = "mock")]
-    if let Some(cluster) = self.backend.mock_cluster() {
-      return Ok(EmbedCdc::Mock(Box::new(CdcPipeline::new(
-        cluster.clone(),
-        self.keyspace.clone(),
-        cfg,
-      ))));
-    }
-    Err(Error::Backend(String::from("no TiKV client for CDC")))
+impl<B: KvClient, S: CdcFeedSpi> EmbedReplBackend<B, S> {
+  /// Current cluster timestamp of this backend.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the timestamp allocation failure.
+  pub async fn current_tso(&self) -> Result<u64> {
+    let tso = self.backend.tso().await.map_err(backend)?;
+    self.last_tso.set(tso);
+    Ok(tso)
+  }
+
+  /// Opens one ordered feed at `start_ts` through the injected factory.
+  fn open_cdc(&self, start_ts: u64) -> Result<RuntimeCdcFeed<S>> {
+    let factory = self
+      .cdc_factory
+      .ok_or_else(|| Error::Backend(String::from("no CDC source is attached to this backend")))?;
+    factory(&self.backend, &self.keyspace, repl_pipeline_cfg(start_ts))
+      .map_err(|err| Error::Backend(err.to_string()))
   }
 }
 
-impl EmbedReplBackend {
-  /// Lists every durable logical replication slot of this tenant and database.
-  pub async fn list_repl_slot_li(&self) -> Result<Vec<SlotState>> {
-    let begin = repl_slot_prefix(self.tenant_id, self.db_id);
-    let end = strinc(&begin).ok_or(Error::Corrupt("slot prefix"))?;
-    let ts = self.current_tso().await?;
-    let pair_li = self
-      .catalog
-      .backend()
-      .scan(ScanReq {
-        begin,
-        end,
-        limit: u32::MAX,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: "internal_catalog".into(),
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-      })
-      .await
-      .map_err(|err| Error::Backend(err.to_string()))?;
-    let mut slot_li = Vec::with_capacity(pair_li.len());
-    for (_, raw) in pair_li {
-      slot_li.push(SlotState::decode(&raw)?);
-    }
-    Ok(slot_li)
-  }
-}
-
-impl ReplBackend for EmbedReplBackend {
+impl<B: KvClient, S: CdcFeedSpi> ReplBackend for EmbedReplBackend<B, S> {
   fn keyspace_id(&self) -> u32 {
     self.keyspace.id().get()
   }
@@ -228,30 +243,25 @@ impl ReplBackend for EmbedReplBackend {
   }
 
   async fn current_tso(&self) -> Result<u64> {
-    if let Some(client) = self.backend.tikv_client() {
-      let tso = client.tso().await.map_err(backend)?;
-      self.last_tso.set(tso);
-      return Ok(tso);
-    }
-    #[cfg(feature = "mock")]
-    if let Some(cluster) = self.backend.mock_cluster() {
-      return Ok(cluster.tso_one());
-    }
-    Err(Error::Backend(String::from("no TiKV client for TSO")))
+    self.current_tso().await
   }
 
   async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-    #[cfg(feature = "mock")]
-    if let Some(cluster) = self.backend.mock_cluster() {
-      // Read the mock store directly so lease checks do not allocate a TSO and bump `resolved_ts`.
-      let physical = self.keyspace.pack_key(key);
-      return Ok(cluster.read_at(physical, u64::MAX).await);
-    }
-    self
-      .catalog
-      .get_raw(key, TimeoutBudget::empty())
+    // Read at `u64::MAX` so a lease check never allocates a fresh timestamp and
+    // never advances the simulator's `resolved_ts` watermark.
+    let value_li = self
+      .backend
+      .get(GetReq {
+        key_li: vec![key.to_vec()],
+        ts: u64::MAX,
+        mode: ReadMode::Leader,
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+        request_source: None,
+      })
       .await
-      .map_err(backend)
+      .map_err(backend)?;
+    Ok(value_li.into_iter().next().flatten())
   }
 
   async fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -295,16 +305,29 @@ impl ReplBackend for EmbedReplBackend {
       *self.cdc.borrow_mut() = Some(self.open_cdc(checkpoint_ts)?);
     }
     self.cdc_checkpoint.set(checkpoint_ts);
-    let mut client = {
+    let mut feed = {
       let mut slot = self.cdc.borrow_mut();
-      let Some(client) = slot.take() else {
+      let Some(feed) = slot.take() else {
         return Ok(None);
       };
-      client
+      feed
     };
-    let polled = client.poll().await;
-    *self.cdc.borrow_mut() = Some(client);
-    let batch = into_change_batch(polled.map_err(backend)?);
+    let polled = feed.next().await;
+    *self.cdc.borrow_mut() = Some(feed);
+    let Some(polled) = polled.map_err(backend)? else {
+      // Nothing is ready: an idle live stream still has to keep its slot lease
+      // alive, so it reports an empty batch after the configured delay.
+      if let Some(delay) = self.idle_poll {
+        sleep(delay).await;
+        return Ok(Some(ChangeBatch {
+          event_li: Vec::new(),
+          meta_li: Vec::new(),
+          resolved_ts: checkpoint_ts,
+        }));
+      }
+      return Ok(None);
+    };
+    let batch = into_change_batch(polled);
     if batch.resolved_ts > self.last_tso.get() {
       self.last_tso.set(batch.resolved_ts);
     }
@@ -431,28 +454,24 @@ impl ReplBackend for EmbedReplBackend {
     ttl: i64,
   ) -> Result<()> {
     let keyspace_id = self.keyspace.id().get();
-    set_gc_barrier(
-      self.real_pd.as_deref(),
-      &self.backend,
-      keyspace_id,
-      service_id,
-      safe_point,
-      ttl,
-    )
-    .await
-    .map_err(|err| Error::Backend(err.to_string()))
+    let pd = self
+      .real_pd
+      .as_deref()
+      .ok_or_else(|| Error::Backend(String::from("no PD client for GC barrier")))?;
+    set_gc_barrier_with(pd, keyspace_id, service_id, safe_point, ttl)
+      .await
+      .map_err(|err| Error::Backend(err.to_string()))
   }
 
   async fn delete_service_safe_point(&self, service_id: &str) -> Result<()> {
     let keyspace_id = self.keyspace.id().get();
-    delete_gc_barrier(
-      self.real_pd.as_deref(),
-      &self.backend,
-      keyspace_id,
-      service_id,
-    )
-    .await
-    .map_err(|err| Error::Backend(err.to_string()))
+    let pd = self
+      .real_pd
+      .as_deref()
+      .ok_or_else(|| Error::Backend(String::from("no PD client for GC barrier")))?;
+    delete_gc_barrier_with(pd, keyspace_id, service_id)
+      .await
+      .map_err(|err| Error::Backend(err.to_string()))
   }
 
   async fn publication_oid_li(&self, name_li: &[String]) -> Result<Option<Vec<u32>>> {

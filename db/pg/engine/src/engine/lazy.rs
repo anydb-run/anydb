@@ -10,7 +10,7 @@
 use super::*;
 use crate::tier2::{HnswEntrySnapshot, RestoreHooks};
 
-impl EngineCtx {
+impl<B: KvClient> EngineCtx<B> {
   /// Monotonic invalidation epoch of one `(tenant_id, db_id)`.
   #[inline]
   pub fn db_epoch(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {

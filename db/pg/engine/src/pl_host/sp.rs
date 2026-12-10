@@ -5,6 +5,7 @@ use std::fmt;
 
 use anydb_base::TimeoutBudget;
 use anydb_fts::TiKvGinStore;
+use anydb_kv::KvClient;
 use anydb_pg_proto::PgResult;
 use anydb_pg_server::notify::{
   Notification, NotifySender, encode_notification_tagged, notify_log_key,
@@ -19,7 +20,7 @@ use crate::{
   tier2::{GinDocAllocator, GinOp, GinWriteCtx},
 };
 
-impl EmbedRoutineHost {
+impl<B: KvClient> EmbedRoutineHost<B> {
   /// Opens a real transaction savepoint plus its staging counterparts.
   pub(crate) async fn push_live_sp(&mut self) -> PlResult<()> {
     let name = format!("pl_sp_{}", self.next_sp_id);
@@ -177,7 +178,7 @@ impl EmbedRoutineHost {
     Ok(())
   }
 
-  async fn begin_txn(&self) -> PgResult<SqlTxn> {
+  async fn begin_txn(&self) -> PgResult<SqlTxn<B>> {
     let cfg = SqlTxnCfg::new()
       .with_budget(self.budget)
       .with_lock_wait_ms(self.lock_timeout_ms)

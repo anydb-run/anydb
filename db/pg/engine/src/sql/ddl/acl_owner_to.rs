@@ -4,6 +4,7 @@
 use core::mem::take;
 
 use anydb_base::TableId;
+use anydb_kv::KvClient;
 
 use super::{
   acl_owner::{find_kw_pos, parse_owner_to_role, resolve_owner_target},
@@ -11,8 +12,8 @@ use super::{
 };
 
 /// Transfers schema ownership on `ALTER SCHEMA <name> OWNER TO <role>`.
-pub(super) async fn exec_alter_schema_owner(
-  engine: &EngineCtx,
+pub(super) async fn exec_alter_schema_owner<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_name: &str,
   sql: &str,
@@ -46,8 +47,8 @@ pub(super) async fn exec_alter_schema_owner(
 }
 
 /// Transfers table ownership on `ALTER TABLE <name> OWNER TO <role>`.
-pub(super) async fn exec_alter_table_owner(
-  engine: &EngineCtx,
+pub(super) async fn exec_alter_table_owner<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
   table_name: &str,
@@ -104,8 +105,8 @@ pub(super) async fn exec_alter_table_owner(
 
 /// Validates and accepts `OWNER TO <role>` on views, materialized views, sequences,
 /// functions, procedures, and aggregates (also updating materialized view backing tables).
-pub(super) async fn exec_owner_to_validated(
-  engine: &EngineCtx,
+pub(super) async fn exec_owner_to_validated<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sql: &str,
   backing_table: Option<TableId>,
@@ -236,8 +237,8 @@ enum OwnerObject {
 ///
 /// Returns `None` when no routine matches the optional schema qualifier, so
 /// the caller can report `42883` instead of silently accepting the statement.
-fn routine_schema_id(
-  engine: &EngineCtx,
+fn routine_schema_id<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,
   qualifier: Option<&str>,
@@ -354,8 +355,8 @@ fn split_qualified_ident(raw: &str) -> (Option<String>, String) {
 ///
 /// These objects have no owner column, so their schema owner is the durable
 /// privilege boundary the caller must hold.
-pub(super) async fn exec_owner_to_schema_owned(
-  engine: &EngineCtx,
+pub(super) async fn exec_owner_to_schema_owned<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sql: &str,
   schema_id: SchemaId,

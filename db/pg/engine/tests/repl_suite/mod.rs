@@ -52,13 +52,7 @@ fn catalog_rows_support_lease_style_compare_and_put() -> TestResult {
     let (tenant, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut backend = EmbedReplBackend::new(
-      engine.backend.clone(),
-      engine.keyspace.clone(),
-      engine.catalog.clone(),
-      tenant.tenant_id.get(),
-      database.db_id.get(),
-    );
+    let mut backend = engine.repl_backend(tenant.tenant_id.get(), database.db_id.get());
     assert_eq!(backend.keyspace_id(), engine.keyspace.id().get());
     assert_eq!(backend.cluster_id(), 7);
     let key = b"repl/slot/s1";

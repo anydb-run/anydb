@@ -4,14 +4,15 @@ use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::OwnedDatum;
 use anydb_exec::{DataRow, Error as ExecError};
+use anydb_kv::{KvBackend, KvClient};
 use anydb_sql_vm::{Diagnostic, Error, Result as VmResult, RoutineCursorSpi};
 use hipstr::LocalHipStr;
 
 use super::SqlOutcome;
 use crate::sql::exec_bridge::{PortalStream, exec_diag, pull_portal_fut};
 
-/// Forward-only cursor returned by [`super::EmbedRoutineHost`].
-pub(crate) enum EmbedCursor {
+/// Forward-only cursor returned by [`super::EmbedRoutineHost<B>`].
+pub(crate) enum EmbedCursor<B: KvClient = KvBackend> {
   /// Rows materialized by a non-query statement or a closed stream.
   Rows {
     /// Column names of the result set.
@@ -24,7 +25,7 @@ pub(crate) enum EmbedCursor {
   /// Incremental `PhysExec` stream.
   Stream {
     /// Executor and its context owned by the portal.
-    stream: Box<PortalStream>,
+    stream: Box<PortalStream<B>>,
     /// Column names of the result set.
     col_li: Vec<LocalHipStr<'static>>,
     /// Rows pulled but not yet handed to the VM.
@@ -36,7 +37,7 @@ pub(crate) enum EmbedCursor {
   },
 }
 
-impl EmbedCursor {
+impl<B: KvClient> EmbedCursor<B> {
   /// Builds a cursor over materialized rows.
   pub(crate) fn rows(outcome: SqlOutcome) -> Self {
     let col_li = outcome
@@ -52,7 +53,7 @@ impl EmbedCursor {
   }
 
   /// Builds a cursor over one incremental portal stream.
-  pub(crate) fn stream(stream: PortalStream, col_name_li: Rc<Vec<String>>) -> Self {
+  pub(crate) fn stream(stream: PortalStream<B>, col_name_li: Rc<Vec<String>>) -> Self {
     let col_li = col_name_li
       .iter()
       .map(|name| LocalHipStr::from(name.clone()))
@@ -67,7 +68,7 @@ impl EmbedCursor {
   }
 }
 
-impl RoutineCursorSpi for EmbedCursor {
+impl<B: KvClient> RoutineCursorSpi for EmbedCursor<B> {
   fn col_name_li(&self) -> &[LocalHipStr<'static>] {
     match self {
       Self::Rows { col_li, .. } | Self::Stream { col_li, .. } => col_li,

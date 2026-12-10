@@ -8,6 +8,7 @@ use anydb_engine_spi::{
   ConnLease, EngineAuthSpi, HandshakeOutcome, InlineOutcome, ProtocolServerSpi, RawConn,
   ResumedConn, RunOutcome,
 };
+use anydb_kv::{KvBackend, KvClient};
 use anydb_net::{CoreCfg, CoreHook};
 use anydb_valkey_proto::{CmdArgList, Request, RequestDecoder, put_pong};
 use hio::{
@@ -19,7 +20,7 @@ use hio_buf::LocalBufMut;
 use ihash::HashMap;
 
 use crate::{
-  auth::ValkeyAuth,
+  auth::ValkeyAuthPlane,
   backend::await_either_abort,
   command::SessionControl,
   server::{CANCEL_SECRET_BYTE, CancelMap, ValkeyConn, ValkeyIdle, ValkeyServer},
@@ -27,16 +28,16 @@ use crate::{
 };
 
 /// Driver hook that releases the connection slot of a parked socket.
-pub struct ValkeyHook {
+pub struct ValkeyHook<B: KvClient = KvBackend> {
   /// Shared per-core login resolver.
-  pub(crate) auth: Rc<ValkeyAuth>,
+  pub(crate) auth: Rc<ValkeyAuthPlane<B>>,
   /// Reserved connection slot of every live driver identifier.
   pub(crate) guard: Rc<RefCell<HashMap<u64, ConnLease>>>,
   /// Cancel secret of every live driver identifier.
   pub(crate) cancel: Rc<RefCell<CancelMap>>,
 }
 
-impl CoreHook<ValkeyServer> for ValkeyHook {
+impl<B: KvClient> CoreHook<ValkeyServer<B>> for ValkeyHook<B> {
   fn conn_started(&self, id: u64, conn: &mut ValkeyConn) {
     conn.id = id;
     conn.session.driver_id = id;
@@ -55,7 +56,7 @@ impl CoreHook<ValkeyServer> for ValkeyHook {
   }
 }
 
-impl ProtocolServerSpi for ValkeyServer {
+impl<B: KvClient> ProtocolServerSpi for ValkeyServer<B> {
   type Conn = ValkeyConn;
   type Idle = ValkeyIdle;
 

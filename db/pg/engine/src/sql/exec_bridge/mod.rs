@@ -2,7 +2,7 @@
 //!
 //! Every `SELECT` statement, subquery, `LATERAL`, `GROUPING SETS`, `WINDOW`,
 //! recursive CTE, `TableFunc`, `ViewScan`, `SysViewScan`, and `EXPLAIN [ANALYZE | TIKV]`
-//! plan compiles through [`Compiler`] into a vectorized [`PhysExec`] pipeline.
+//! plan compiles through [`Compiler`] into a vectorized [`PhysExec<B>`] pipeline.
 
 use core::{cell::RefCell, cmp::Ordering, fmt, future::Future, mem::size_of, ops::Range, pin::Pin};
 use std::{rc::Rc, time::Instant};

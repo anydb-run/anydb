@@ -1,5 +1,6 @@
 //! Index creation, including GIN and HNSW backfill.
 
+use anydb_kv::KvClient;
 use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
 
 use super::{
@@ -17,10 +18,10 @@ use super::{
   prelude::*,
 };
 
-pub(super) async fn exec_create_index(
-  ctx: &DdlCtx<'_, '_>,
+pub(super) async fn exec_create_index<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
   catalog: &EmbedCatalog,
-  txn: Option<Rc<Mutex<SqlTxn>>>,
+  txn: Option<Rc<Mutex<SqlTxn<B>>>>,
   def: &IndexDef,
   explicit_txn: bool,
 ) -> PgResult<()> {
@@ -656,8 +657,8 @@ pub(super) async fn exec_create_index(
 }
 
 /// Inputs of one fallback descriptor publish.
-struct FallbackPersistReq<'a> {
-  engine: &'a EngineCtx,
+struct FallbackPersistReq<'a, B: KvClient> {
+  engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   table_meta: &'a TableMeta,
   target_meta_li: &'a [TableMeta],
@@ -668,7 +669,7 @@ struct FallbackPersistReq<'a> {
 }
 
 /// Persists the parent and child descriptors of one fallback index build.
-async fn persist_fallback_index(req: FallbackPersistReq<'_>) -> PgResult<()> {
+async fn persist_fallback_index<B: KvClient>(req: FallbackPersistReq<'_, B>) -> PgResult<()> {
   let FallbackPersistReq {
     engine,
     auth,

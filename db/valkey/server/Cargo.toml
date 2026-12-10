@@ -74,3 +74,7 @@ required-features = ["mock"]
 name = "review_lua_cache"
 path = "tests/review_lua_cache.rs"
 required-features = ["mock"]
+
+[[test]]
+name = "static_generic"
+path = "tests/static_generic.rs"

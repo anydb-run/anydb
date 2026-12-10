@@ -9,7 +9,7 @@ use anydb_catalog::{
   oid_key, oid_value, schema_diff_key, schema_ver_key,
 };
 use anydb_ddl::GcTask;
-use anydb_kv::{GetReq, KvBackend, KvClient, MutationEntry, ReadMode};
+use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_runtime::Result;
 
@@ -59,8 +59,8 @@ impl ViewRefreshFence {
 }
 
 /// Reads the live persisted `SYS_META_VIEW` entry at `ts`.
-async fn read_live_view(
-  backend: &KvBackend,
+async fn read_live_view<B: KvClient>(
+  backend: &B,
   key: &[u8],
   ts: u64,
   budget: TimeoutBudget,
@@ -84,8 +84,8 @@ async fn read_live_view(
 }
 
 /// Atomically claims the exclusive per-view refresh fence at `expected_epoch`.
-pub(crate) async fn claim_view_refresh(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn claim_view_refresh<B: KvClient>(
+  catalog: &Catalog<B>,
   fence: ViewRefreshFence,
   budget: TimeoutBudget,
 ) -> Result<Option<ViewEntry>> {
@@ -119,8 +119,8 @@ pub(crate) async fn claim_view_refresh(
 }
 
 /// Checks whether the live catalog still holds `(expected_epoch, fence_token)`.
-pub(crate) async fn verify_view_refresh_fence(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn verify_view_refresh_fence<B: KvClient>(
+  catalog: &Catalog<B>,
   fence: ViewRefreshFence,
   budget: TimeoutBudget,
 ) -> Result<bool> {
@@ -135,8 +135,8 @@ pub(crate) async fn verify_view_refresh_fence(
 
 /// Atomically verifies the refresh fence, advances `refresh_epoch`, clears the
 /// fence, marks `populated = true`, and records open `GcTask`s.
-pub(crate) async fn finish_view_refresh(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn finish_view_refresh<B: KvClient>(
+  catalog: &Catalog<B>,
   fence: ViewRefreshFence,
   mut task_li: Vec<GcTask>,
   budget: TimeoutBudget,
@@ -186,8 +186,8 @@ pub(crate) async fn finish_view_refresh(
 
 /// Releases a failed concurrent refresh fence, marking `populated = false` if
 /// any diff chunk had already been published.
-pub(crate) async fn abort_view_refresh(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn abort_view_refresh<B: KvClient>(
+  catalog: &Catalog<B>,
   fence: ViewRefreshFence,
   published_chunk: bool,
   budget: TimeoutBudget,
@@ -247,8 +247,8 @@ pub(crate) struct SwapMatViewReq<'a> {
 /// fence, advances the refresh epoch, clears the fence, marks the view
 /// populated, and queues the retired ranges for GC. A lost race leaves every
 /// row untouched and returns `None`.
-pub(crate) async fn swap_matview_atomic(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn swap_matview_atomic<B: KvClient>(
+  catalog: &Catalog<B>,
   req: SwapMatViewReq<'_>,
   budget: TimeoutBudget,
 ) -> Result<Option<(ViewEntry, Vec<GcTask>)>> {

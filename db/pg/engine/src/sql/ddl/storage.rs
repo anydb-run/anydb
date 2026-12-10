@@ -1,7 +1,7 @@
 //! Table storage teardown, partition detach staging, and TRUNCATE execution.
 
 use anydb_catalog::{commit_mutation_li_at, gc_task_key};
-use anydb_kv::MutationEntry;
+use anydb_kv::{KvClient, MutationEntry};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_sysview::SetvalRequest;
 use ihash::HashMap;
@@ -16,8 +16,8 @@ use crate::{
 };
 
 #[inline(never)]
-pub(super) async fn drop_one_table_in(
-  engine: &EngineCtx,
+pub(super) async fn drop_one_table_in<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
   name: &str,
@@ -40,7 +40,10 @@ pub(super) async fn drop_one_table_in(
 /// Plain B-tree indexes live in [`TableMeta::index_li`]; GIN and HNSW indexes
 /// are registered only in Tier-2 state, so both sources must be merged before
 /// a Mode A scope can be destroyed range by range.
-pub(super) fn physical_index_id_li(engine: &EngineCtx, meta: &TableMeta) -> Vec<i64> {
+pub(super) fn physical_index_id_li<B: KvClient>(
+  engine: &EngineCtx<B>,
+  meta: &TableMeta,
+) -> Vec<i64> {
   let table_id = meta.table_id.get();
   let mut out: Vec<i64> = meta
     .index_li
@@ -83,8 +86,8 @@ pub(super) fn index_gc_range(
 }
 
 #[inline(never)]
-pub(super) async fn drop_table_storage(
-  engine: &EngineCtx,
+pub(super) async fn drop_table_storage<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
   embed: EmbedTable,
@@ -193,8 +196,8 @@ pub(super) async fn drop_table_storage(
   Ok(())
 }
 
-async fn enqueue_extra_gc(
-  engine: &EngineCtx,
+async fn enqueue_extra_gc<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   meta: &TableMeta,
   range_li: Vec<KeyPair>,
@@ -238,8 +241,8 @@ async fn enqueue_extra_gc(
 
 /// Persists a parent's partition snapshot without `table_name` before the
 /// in-memory scheme is detached from the dropped child.
-pub(super) async fn stage_partition_detach(
-  engine: &EngineCtx,
+pub(super) async fn stage_partition_detach<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table_name: &str,
   budget: TimeoutBudget,
@@ -293,7 +296,10 @@ pub(super) async fn stage_partition_detach(
 /// Truncates one or more tables via O(1) physical identity swap after enforcing
 /// inherited `TRUNCATE` privileges, optionally resetting owned sequences and
 /// auto-increment watermarks.
-pub(super) async fn exec_truncate(ctx: &DdlCtx<'_, '_>, trunc: &TruncateStmt) -> PgResult<()> {
+pub(super) async fn exec_truncate<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
+  trunc: &TruncateStmt,
+) -> PgResult<()> {
   let DdlCtx {
     engine,
     auth,
@@ -482,10 +488,10 @@ pub(super) async fn exec_truncate(ctx: &DdlCtx<'_, '_>, trunc: &TruncateStmt) ->
   Ok(())
 }
 
-pub(super) async fn rebind_ext_after_truncate(
-  engine: &EngineCtx,
+pub(super) async fn rebind_ext_after_truncate<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
-  executor: &anydb_ddl::DdlExecutor<anydb_kv::KvBackend>,
+  executor: &anydb_ddl::DdlExecutor<B>,
   meta: &mut TableMeta,
   budget: TimeoutBudget,
 ) -> PgResult<()> {

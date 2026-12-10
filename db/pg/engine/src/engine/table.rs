@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl EngineCtx {
+impl<B: KvClient> EngineCtx<B> {
   /// Registers one table descriptor with optional embedded extensions under `budget`.
   pub(crate) async fn create_table_with_ext(
     &self,

@@ -18,7 +18,7 @@ use anydb_mariadb_proto::{
   MAX_SCRAMBLE_LEN, OkPacket, PacketHeader, PacketSplitter, TextRow, mysql_native_password,
   sha1_digest,
 };
-use anydb_mariadb_server::{MariaDbAuth, MariaDbTenantStore, core_cfg};
+use anydb_mariadb_server::{MariaDbAuth, MariaDbTenantStore, core_cfg, engine::MariaDbEngine};
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_tenant::{
   AclRecord, EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot,
@@ -254,7 +254,9 @@ async fn embedded_mariadb_module_executes_sql_over_the_wire() {
 
   let auth = auth_plane();
   auth.install_snapshot(snapshot());
-  let server = mariadb_server(auth).with_node_id(1);
+  let server = mariadb_server(auth)
+    .with_engine_factory(MariaDbEngine::try_new)
+    .with_node_id(1);
   let listener = NetListener::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),

@@ -1,6 +1,7 @@
 //! Literal argument parsing and folding for direct SQL routine invocations.
 
 use anydb_expr::{ExprNode, FuncId};
+use anydb_kv::KvClient;
 use anydb_plan::{Slot, TableFunc};
 use anydb_plpgsql::{
   Error as PlError, FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece,
@@ -255,7 +256,7 @@ fn is_pure_sql_udf_node(node: &PlanNode) -> bool {
   }
 }
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Returns whether a scalar `LANGUAGE sql` routine accesses relations, runs
   /// multiple statements, or uses planner nodes outside synchronous `SqlUdfEval`.
   pub(super) async fn sql_routine_needs_live_host(
@@ -622,7 +623,7 @@ impl EmbedSqlSession {
   /// Applies catalog invalidation, notifications, sleep and GUC writes from `host`.
   pub(super) async fn finish_host_effects(
     &mut self,
-    host: &EmbedRoutineHost,
+    host: &EmbedRoutineHost<B>,
     budget: TimeoutBudget,
     abort: &AbortToken,
     allow_local_guc: bool,

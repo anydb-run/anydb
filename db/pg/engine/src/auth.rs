@@ -15,7 +15,7 @@ use anydb_base::{
 };
 use anydb_catalog::DatabaseMeta;
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv::KvBackend;
+use anydb_kv::{KvBackend, KvClient};
 use anydb_pg_err::{PgDiag, SQLSTATE_INVALID_CATALOG_NAME};
 use anydb_pg_proto::{AuthLookup, pg_error};
 use anydb_tenant::{
@@ -31,7 +31,7 @@ use crate::engine::EngineCtx;
 const DEFAULT_TENANT_CACHE_CAP: usize = 1_024;
 
 /// Per-core tenant plane over the shared TiKV-backed `<prefix>_sys` store.
-pub type EmbedTenantPlane = TenantPlane<TiKvTenantStore<KvBackend>, TiKvTenantStore<KvBackend>>;
+pub type EmbedTenantPlane<B = KvBackend> = TenantPlane<TiKvTenantStore<B>, TiKvTenantStore<B>>;
 
 /// Cached roles, memberships and database descriptors of one tenant.
 ///
@@ -50,13 +50,13 @@ pub(crate) struct TenantSnapshot {
 
 /// PostgreSQL authentication adapter over one worker core's tenant plane.
 #[derive(Clone)]
-pub struct PgTenantAuth {
-  plane: Rc<EmbedTenantPlane>,
-  engine: Rc<EngineCtx>,
+pub struct PgTenantAuth<B: KvClient = KvBackend> {
+  plane: Rc<EmbedTenantPlane<B>>,
+  engine: Rc<EngineCtx<B>>,
   default_tenant: Option<LocalHipStr<'static>>,
 }
 
-impl PgTenantAuth {
+impl<B: KvClient> PgTenantAuth<B> {
   /// Builds one worker core's tenant plane and registers it for invalidation.
   ///
   /// Every worker core must pass its own `core_id`; two cores sharing an
@@ -66,7 +66,7 @@ impl PgTenantAuth {
   ///
   /// Returns a worker identity or tenant cache construction failure.
   pub fn new(
-    engine: Rc<EngineCtx>,
+    engine: Rc<EngineCtx<B>>,
     core_id: u32,
     default_tenant: Option<&str>,
   ) -> anydb_runtime::Result<Self> {
@@ -88,7 +88,7 @@ impl PgTenantAuth {
 
   /// Tenant plane owned by this worker core.
   #[inline]
-  pub fn plane(&self) -> &EmbedTenantPlane {
+  pub fn plane(&self) -> &EmbedTenantPlane<B> {
     self.plane.as_ref()
   }
 
@@ -175,7 +175,7 @@ impl PgTenantAuth {
   }
 }
 
-impl EngineCtx {
+impl<B: KvClient> EngineCtx<B> {
   /// Returns the cached role, membership and database snapshot of one tenant.
   ///
   /// # Errors
@@ -326,7 +326,7 @@ fn role_can_access_db(
   false
 }
 
-impl EngineAuthSpi for PgTenantAuth {
+impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
   type Lookup = AuthLookup;
 
   async fn resolve_auth(

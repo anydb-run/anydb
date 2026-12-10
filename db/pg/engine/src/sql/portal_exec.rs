@@ -1,5 +1,7 @@
 //! Extended-query portal execution.
 
+use anydb_kv::KvClient;
+
 use super::{
   portal_stream::StreamPull,
   prelude::*,
@@ -15,7 +17,7 @@ struct StreamOutMeta<'a> {
   tag: String,
 }
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   async fn abort_if_in_txn<T>(&mut self, res: PgResult<T>) -> PgResult<T> {
     if res.is_err() && self.txn_state == TransactionStatus::InTransaction {
       let _ = self.abort_statement().await;

@@ -1,10 +1,12 @@
 //! Row handle encoding and plan reference helpers.
 
+use anydb_kv::KvClient;
+
 use super::{prelude::*, *};
 
 /// Builds a snapshot [`UsageSnapshot`] merging committed usage with pending table sizes.
-pub(crate) fn build_usage_snapshot(
-  engine: &EngineCtx,
+pub(crate) fn build_usage_snapshot<B: KvClient>(
+  engine: &EngineCtx<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   pending_cpu_us: u64,
@@ -38,8 +40,8 @@ pub(crate) fn build_usage_snapshot(
 }
 
 /// Resolves `table_id` inside the authenticated session's tenant & database.
-pub(crate) fn table_meta_for(
-  engine: &EngineCtx,
+pub(crate) fn table_meta_for<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table_id: TableId,
 ) -> PgResult<TableMeta> {
@@ -154,8 +156,8 @@ pub(crate) fn encode_pk_handle(meta: &TableMeta, row: &[(ColId, OwnedDatum)]) ->
 }
 
 /// Computes the storage [`Handle`] for an inserted row, allocating a synthetic id when PK-less.
-pub(crate) async fn row_handle_for_insert(
-  engine: &EngineCtx,
+pub(crate) async fn row_handle_for_insert<B: KvClient>(
+  engine: &EngineCtx<B>,
   meta: &TableMeta,
   row: &[(ColId, OwnedDatum)],
   budget: TimeoutBudget,

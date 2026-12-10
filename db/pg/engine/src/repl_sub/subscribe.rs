@@ -6,8 +6,8 @@ use super::*;
 ///
 /// The task exits automatically when aborted via [`EngineCtx::stop_subscription`]
 /// or when [`EngineCtx`] drops.
-pub(crate) fn spawn_subscription(
-  engine: &EngineCtx,
+pub(crate) fn spawn_subscription<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   entry: &SubscriptionEntry,
 ) {
@@ -43,10 +43,10 @@ pub(crate) fn spawn_subscription(
   });
 }
 
-async fn run_subscription_loop(
+async fn run_subscription_loop<B: KvClient>(
   conn_spec: ConnInfoSpec,
   entry: SubscriptionEntry,
-  mut sink: EmbedInboundSink,
+  mut sink: EmbedInboundSink<B>,
   abort: AbortToken,
 ) {
   let mut cfg = SubscriberCfg::new(
@@ -229,9 +229,9 @@ async fn run_subscription_loop(
   }
 }
 
-async fn run_initial_copy(
+async fn run_initial_copy<B: KvClient>(
   sub: &mut PgReplSubscriber,
-  sink: &mut EmbedInboundSink,
+  sink: &mut EmbedInboundSink<B>,
   snapshot_name: Option<&str>,
   table_li: Vec<(String, String)>,
 ) -> ReplResult<()> {

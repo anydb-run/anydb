@@ -1,6 +1,7 @@
 //! Top-level DDL statement dispatch over the parsed AST.
 
 use anydb_base::EngineKind;
+use anydb_kv::KvClient;
 
 use super::{
   acl_owner::{exec_drop_owned, exec_grant_stmt, exec_reassign_owned},
@@ -37,11 +38,11 @@ use super::{
 ///
 /// Returns `Ok(Some(tag))` when handled, or `Ok(None)` when the statement is not DDL
 /// (so normal DML / query / session commands proceed cleanly).
-pub(crate) async fn try_exec_ddl(
-  plugin: PluginDdl<'_>,
-  txn: Option<Rc<Mutex<SqlTxn>>>,
+pub(crate) async fn try_exec_ddl<B: KvClient>(
+  plugin: PluginDdl<'_, B>,
+  txn: Option<Rc<Mutex<SqlTxn<B>>>>,
   catalog: &EmbedCatalog,
-  bridge: Option<&BridgeCtx<'_>>,
+  bridge: Option<&BridgeCtx<'_, B>>,
   sql: &str,
   explicit_txn: bool,
 ) -> PgResult<Option<String>> {

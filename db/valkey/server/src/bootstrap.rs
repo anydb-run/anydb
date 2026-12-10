@@ -10,6 +10,7 @@ use anydb_base::{
   AuthCredential, EngineKind, Error as BaseError, KeyspaceId, RoleId, RoleScope, TenantId,
   TimeoutBudget, TimeoutCeiling,
 };
+use anydb_kv::KvClient;
 use anydb_tenant::{EnabledEngineSet, EngineAllocation, TenantLoader, TenantMeta, TenantRole};
 use hio::time::sleep;
 use hipstr::LocalHipStr;
@@ -49,7 +50,10 @@ fn seed_tenant_id(name: &str) -> TenantId {
 }
 
 /// Performs one idempotent bootstrap pass without overwriting existing rows.
-async fn bootstrap_once(store: &ValkeyTenantStore, req: &ValkeyBootstrapReq<'_>) -> Result<()> {
+async fn bootstrap_once<B: KvClient>(
+  store: &ValkeyTenantStore<B>,
+  req: &ValkeyBootstrapReq<'_>,
+) -> Result<()> {
   let budget = TimeoutBudget::empty();
   let tenant_id = match TenantLoader::load_by_name(store, req.tenant_name, budget)
     .await
@@ -119,8 +123,8 @@ async fn bootstrap_once(store: &ValkeyTenantStore, req: &ValkeyBootstrapReq<'_>)
 /// # Errors
 ///
 /// Returns the last control-plane error if concurrent bootstrap retries are exhausted.
-pub async fn bootstrap_default_valkey(
-  store: &ValkeyTenantStore,
+pub async fn bootstrap_default_valkey<B: KvClient>(
+  store: &ValkeyTenantStore<B>,
   req: &ValkeyBootstrapReq<'_>,
 ) -> Result<()> {
   let mut attempt = 1;

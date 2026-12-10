@@ -17,7 +17,7 @@ use anydb_catalog::{
   obj_key, oid_key, oid_value, schema_diff_key, schema_ver_key,
 };
 use anydb_ddl::GcTask;
-use anydb_kv::{GetReq, KvBackend, KvClient, MutationEntry, ReadMode};
+use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_runtime::{Error, Result};
 
@@ -35,8 +35,8 @@ pub(crate) struct PutTableGcReq<'a> {
 }
 
 /// Upserts one table descriptor and every open GC task atomically.
-pub(crate) async fn put_table_with_gc(
-  catalog: &Catalog<KvBackend>,
+pub(crate) async fn put_table_with_gc<B: KvClient>(
+  catalog: &Catalog<B>,
   req: PutTableGcReq<'_>,
   budget: TimeoutBudget,
 ) -> Result<(u64, Vec<GcTask>)> {

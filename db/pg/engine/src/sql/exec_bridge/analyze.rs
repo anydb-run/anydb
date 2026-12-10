@@ -1,5 +1,7 @@
 //! `ANALYZE` execution over table stores.
 
+use anydb_kv::KvClient;
+
 use super::{prelude::*, *};
 
 /// Rows sampled per range by one embedded `ANALYZE`.
@@ -19,9 +21,9 @@ pub(crate) struct AnalyzeTarget {
 /// A real cluster answers through the native `REQ_TYPE_ANALYZE` coprocessor
 /// path; the mock backend and any cluster without an encoded plan fall back to
 /// the same local sampling over the open transaction.
-pub(crate) async fn execute_analyze(
-  engine: &EngineCtx,
-  txn: Rc<Mutex<SqlTxn>>,
+pub(crate) async fn execute_analyze<B: KvClient>(
+  engine: &EngineCtx<B>,
+  txn: Rc<Mutex<SqlTxn<B>>>,
   target_li: &[AnalyzeTarget],
   budget: TimeoutBudget,
   abort: &hio_sync::AbortToken,
@@ -51,7 +53,7 @@ pub(crate) async fn execute_analyze(
       AnalyzeExec::new(store, Rc::clone(&txn), plan).with_backend(backend.clone()),
     ));
     let mut exec_ctx =
-      ExecContext::<PgDialect, PgSysViewProvider>::new_in(budget).with_abort(abort.clone());
+      ExecContext::<PgDialect, PgSysViewProvider, B>::new_in(budget).with_abort(abort.clone());
     while exec
       .next_chunk(&mut exec_ctx)
       .await
@@ -85,8 +87,8 @@ pub(super) fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> 
 }
 
 /// Checks table-level privileges for every relation touched by `plan` inside ACL-strict DBs.
-pub(crate) fn check_plan_table_priv(
-  engine: &EngineCtx,
+pub(crate) fn check_plan_table_priv<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
   plan: &PlanIr,
@@ -162,8 +164,8 @@ pub(crate) fn check_plan_table_priv(
   Ok(())
 }
 
-fn check_table_id_priv(
-  engine: &EngineCtx,
+fn check_table_id_priv<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
   table_id: TableId,
@@ -182,8 +184,8 @@ fn check_table_id_priv(
 }
 
 /// Checks whether `auth` (including inherited roles and `PUBLIC`) holds `required` on `table`.
-pub(crate) fn check_one_table_priv(
-  engine: &EngineCtx,
+pub(crate) fn check_one_table_priv<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
   table: &TableMeta,

@@ -13,11 +13,11 @@ pub(crate) fn trigger_host_error(err: TriggerError<Tier2Error>) -> Tier2Error {
 }
 
 /// Host bridging trigger dispatch to compiled PL/pgSQL functions and SQL execution.
-pub(crate) struct TriggerHostImpl<'a> {
+pub(crate) struct TriggerHostImpl<'a, B: KvClient> {
   /// Registered routines, scoped by tenant and database.
   pub(crate) func_li: &'a RefCell<FuncMap>,
   /// Transactional SQL host.
-  pub(crate) host: &'a mut EmbedRoutineHost,
+  pub(crate) host: &'a mut EmbedRoutineHost<B>,
   /// Declarative partition registry.
   pub(crate) part_map: &'a RefCell<PartMap>,
   /// Target relation metadata.
@@ -30,7 +30,7 @@ pub(crate) struct TriggerHostImpl<'a> {
   pub(crate) budget: TimeoutBudget,
 }
 
-impl TriggerHostImpl<'_> {
+impl<B: KvClient> TriggerHostImpl<'_, B> {
   async fn invoke_row_inner(
     &mut self,
     trigger: &TriggerMeta,
@@ -88,7 +88,7 @@ impl TriggerHostImpl<'_> {
   }
 }
 
-impl TriggerHost for TriggerHostImpl<'_> {
+impl<B: KvClient> TriggerHost for TriggerHostImpl<'_, B> {
   type Error = Tier2Error;
 
   async fn checkpoint(&mut self) -> Result<(), Self::Error> {
@@ -224,8 +224,8 @@ impl TriggerHost for TriggerHostImpl<'_> {
   }
 }
 
-pub(crate) async fn mount_transition_li<S: TransitionSpill>(
-  host: &mut EmbedRoutineHost,
+pub(crate) async fn mount_transition_li<B: KvClient, S: TransitionSpill>(
+  host: &mut EmbedRoutineHost<B>,
   meta: &TableMeta,
   transition: Option<&TransitionTable<'_, S>>,
 ) -> Result<Vec<String>, Tier2Error> {
@@ -258,7 +258,10 @@ pub(crate) async fn mount_transition_li<S: TransitionSpill>(
   Ok(mounted)
 }
 
-pub(crate) fn unmount_transition_li(host: &mut EmbedRoutineHost, mounted: &[String]) {
+pub(crate) fn unmount_transition_li<B: KvClient>(
+  host: &mut EmbedRoutineHost<B>,
+  mounted: &[String],
+) {
   for alias in mounted {
     host.unmount_transition_table(alias);
   }

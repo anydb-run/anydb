@@ -1,5 +1,7 @@
 //! ALTER TABLE column, constraint and partition actions.
 
+use anydb_kv::KvClient;
+
 use super::{
   acl_owner_to::exec_alter_table_owner,
   alter_col::{exec_add_column_online, flush_alter_table_ext, flush_alter_table_ext_filtered},
@@ -17,9 +19,9 @@ use super::{
   prelude::*,
 };
 
-pub(super) async fn exec_alter_table(
-  ctx: &DdlCtx<'_, '_>,
-  bridge: Option<&BridgeCtx<'_>>,
+pub(super) async fn exec_alter_table<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
+  bridge: Option<&BridgeCtx<'_, B>>,
   tbl: &AlterTable,
 ) -> PgResult<()> {
   let DdlCtx {

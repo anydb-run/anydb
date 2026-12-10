@@ -1,6 +1,7 @@
 //! Leaf operator construction for scans, views and table functions.
 
 use anydb_exec::{Error as ExecError, Result as ExecResult};
+use anydb_kv::KvClient;
 
 use super::{
   LeafOuter,
@@ -25,11 +26,11 @@ pub(super) struct LeafPlan<'a> {
 /// Closure-backed builder that forwards the correlated outer stack.
 struct LeafFn<F>(F);
 
-impl<F> LeafBuilder for LeafFn<F>
+impl<F, B: KvClient> LeafBuilder<B> for LeafFn<F>
 where
-  F: FnMut(&PlanRef<'_>, PlanId, LeafOuter<'_>) -> ExecResult<Option<Box<PhysExec>>> + 'static,
+  F: FnMut(&PlanRef<'_>, PlanId, LeafOuter<'_>) -> ExecResult<Option<Box<PhysExec<B>>>> + 'static,
 {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<B>>>> {
     self.0(plan, id, None)
   }
 
@@ -38,18 +39,18 @@ where
     plan: &PlanRef<'_>,
     id: PlanId,
     outer: LeafOuter<'_>,
-  ) -> ExecResult<Option<Box<PhysExec>>> {
+  ) -> ExecResult<Option<Box<PhysExec<B>>>> {
     self.0(plan, id, outer)
   }
 }
 
-pub(super) fn make_leaf_fn(
-  ctx: &BridgeCtx<'_>,
+pub(super) fn make_leaf_fn<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   leaf_plan: LeafPlan<'_>,
   param_li: &[OwnedDatum],
   sys_host: Option<Rc<PgHost>>,
   gin_cand_map: HashMap<PlanId, Vec<Handle>>,
-) -> Rc<RefCell<impl LeafBuilder + 'static>> {
+) -> Rc<RefCell<impl LeafBuilder<B> + 'static>> {
   let LeafPlan {
     plan_rc,
     pushdown_map,
@@ -383,7 +384,7 @@ pub(super) fn make_leaf_fn(
           if let Some(shared_copr) = &copr_client {
             dag = dag.with_client(Rc::clone(shared_copr));
           }
-          let exec: Box<PhysExec> = Box::new(PhysExec::Scan(Box::new(ScanExec::Dag(dag))));
+          let exec: Box<PhysExec<B>> = Box::new(PhysExec::Scan(Box::new(ScanExec::Dag(dag))));
           let needs_local_filter = pushdown
             .local_li
             .iter()
@@ -712,8 +713,9 @@ pub(super) fn make_leaf_fn(
             txn: Rc::clone(&txn),
             param_owned: &param_owned,
           });
-          let mut compiler = Compiler::<PgDialect, PgSysViewProvider, _>::new_rc(sub_rc, sub_leaf)
-            .with_param_li(param_owned.clone());
+          let mut compiler =
+            Compiler::<PgDialect, PgSysViewProvider, _, B>::new_rc(sub_rc, sub_leaf)
+              .with_param_li(param_owned.clone());
           if let Some(host) = sys_host.as_ref() {
             compiler = compiler.with_sys_host(Rc::clone(host));
           }
@@ -742,9 +744,9 @@ pub(super) fn make_leaf_fn(
 }
 
 /// Inputs used to assemble a [`PointGetExec`] scan node.
-pub(super) struct PointGetSpec {
+pub(super) struct PointGetSpec<B: KvClient> {
   pub(super) store: TableStore,
-  pub(super) txn: Rc<Mutex<SqlTxn>>,
+  pub(super) txn: Rc<Mutex<SqlTxn<B>>>,
   pub(super) handle_li: Vec<Handle>,
   pub(super) projection: Vec<ColId>,
   pub(super) out_ty: Vec<SqlType>,
@@ -754,7 +756,7 @@ pub(super) struct PointGetSpec {
 }
 
 /// Builds a [`PointGetExec`] boxed operator with optional residual filter and row locks.
-pub(super) fn build_point_get_exec(spec: PointGetSpec) -> Box<PhysExec> {
+pub(super) fn build_point_get_exec<B: KvClient>(spec: PointGetSpec<B>) -> Box<PhysExec<B>> {
   let mut point = PointGetExec::new(
     spec.store,
     spec.txn,

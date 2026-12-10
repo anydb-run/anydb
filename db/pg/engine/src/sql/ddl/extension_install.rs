@@ -1,5 +1,7 @@
 //! Extension install, update and ALTER EXTENSION execution.
 
+use anydb_kv::KvClient;
+
 #[cfg(feature = "pg_abi")]
 use super::{
   context::PluginDdl,
@@ -20,8 +22,8 @@ use super::{
 /// Without a transaction the returned local delta lets the caller undo a
 /// failed native install before it leaks a script-declared type.
 #[cfg(feature = "pg_abi")]
-pub(super) fn register_script_type_li(
-  engine: &EngineCtx,
+pub(super) fn register_script_type_li<B: KvClient>(
+  engine: &EngineCtx<B>,
   scope: PluginScope,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
   stmt_li: &[String],
@@ -57,12 +59,12 @@ pub(super) fn register_script_type_li(
 }
 
 #[cfg(feature = "pg_abi")]
-pub(super) struct ExtNameReq<'a> {
-  pub(super) engine: &'a EngineCtx,
+pub(super) struct ExtNameReq<'a, B: KvClient> {
+  pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
-  pub(super) txn: Option<Rc<Mutex<SqlTxn>>>,
+  pub(super) txn: Option<Rc<Mutex<SqlTxn<B>>>>,
   pub(super) catalog: &'a EmbedCatalog,
-  pub(super) bridge: Option<&'a BridgeCtx<'a>>,
+  pub(super) bridge: Option<&'a BridgeCtx<'a, B>>,
   pub(super) name: &'a str,
   pub(super) schema: Option<&'a str>,
   pub(super) cascade: bool,
@@ -71,7 +73,7 @@ pub(super) struct ExtNameReq<'a> {
 }
 
 #[cfg(feature = "pg_abi")]
-pub(super) async fn install_named_extension(req: ExtNameReq<'_>) -> PgResult<()> {
+pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>) -> PgResult<()> {
   let ExtNameReq {
     engine,
     auth,
@@ -254,11 +256,11 @@ pub(super) async fn install_named_extension(req: ExtNameReq<'_>) -> PgResult<()>
 }
 
 #[cfg(feature = "pg_abi")]
-pub(super) async fn run_extension_script_li(
-  plugin: PluginDdl<'_>,
-  txn: Option<Rc<Mutex<SqlTxn>>>,
+pub(super) async fn run_extension_script_li<B: KvClient>(
+  plugin: PluginDdl<'_, B>,
+  txn: Option<Rc<Mutex<SqlTxn<B>>>>,
   catalog: &EmbedCatalog,
-  bridge: Option<&BridgeCtx<'_>>,
+  bridge: Option<&BridgeCtx<'_, B>>,
   stmt_li: &[String],
 ) -> PgResult<()> {
   for stmt in stmt_li {
@@ -285,12 +287,12 @@ pub(super) async fn run_extension_script_li(
   Ok(())
 }
 
-pub(super) struct ExtAlterReq<'a> {
-  pub(super) engine: &'a EngineCtx,
+pub(super) struct ExtAlterReq<'a, B: KvClient> {
+  pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
-  pub(super) txn: Option<Rc<Mutex<SqlTxn>>>,
+  pub(super) txn: Option<Rc<Mutex<SqlTxn<B>>>>,
   pub(super) catalog: &'a EmbedCatalog,
-  pub(super) bridge: Option<&'a BridgeCtx<'a>>,
+  pub(super) bridge: Option<&'a BridgeCtx<'a, B>>,
   pub(super) arena: &'a AstArena<'a>,
   pub(super) def: &'a AlterExtensionDef,
   pub(super) sql: &'a str,
@@ -304,8 +306,8 @@ pub(super) struct ExtAlterReq<'a> {
 /// extension locally still observes it through a live catalog scan. The found
 /// row is cached in `plugin_host` so the later persist step moves the existing
 /// object instead of allocating a second one.
-pub(super) async fn db_extension_record(
-  engine: &EngineCtx,
+pub(super) async fn db_extension_record<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,
   budget: TimeoutBudget,
@@ -345,7 +347,7 @@ pub(super) fn extension_missing(name: &str) -> PgDiag {
   )
 }
 
-pub(super) async fn exec_alter_extension(args: ExtAlterReq<'_>) -> PgResult<()> {
+pub(super) async fn exec_alter_extension<B: KvClient>(args: ExtAlterReq<'_, B>) -> PgResult<()> {
   let ExtAlterReq {
     engine,
     auth,

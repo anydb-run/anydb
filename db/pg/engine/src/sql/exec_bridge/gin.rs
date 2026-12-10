@@ -1,5 +1,7 @@
 //! GIN candidate pushdown and text-search predicate matching.
 
+use anydb_kv::{KvBackend, KvClient};
+
 use super::{prelude::*, *};
 
 /// GIN candidate handles and covered conjuncts collected for one plan.
@@ -25,8 +27,8 @@ pub(super) fn plan_has_tsvector_match(plan: &PlanRef<'_>) -> bool {
 }
 
 /// Collects exact GIN index answers plus the predicates they fully cover.
-pub(super) async fn build_gin_pushdown(
-  ctx: &BridgeCtx<'_>,
+pub(super) async fn build_gin_pushdown<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
   param_li: &[OwnedDatum],
 ) -> GinPushdown {
@@ -107,9 +109,9 @@ pub(super) async fn build_gin_pushdown(
 }
 
 /// Projection, session state, slot, budget and statement timestamp of one GIN lookup.
-type GinExtractOpt<'a> = (
+type GinExtractOpt<'a, B = KvBackend> = (
   &'a [ColId],
-  &'a Tier2State,
+  &'a Tier2State<B>,
   &'a SlotValue,
   TimeoutBudget,
   Option<i64>,
@@ -124,13 +126,13 @@ pub(super) struct GinCandidate {
 }
 
 /// Extracts candidate row handles from any `tsvector @@ tsquery` predicate matching a GIN index.
-pub(super) async fn extract_gin_handle_li(
+pub(super) async fn extract_gin_handle_li<B: KvClient>(
   store: &mut impl GinStore,
   plan: &PlanRef<'_>,
   scan_id: PlanId,
   pred_li: &[(PlanId, ExprId)],
   table: &TableMeta,
-  opt: GinExtractOpt<'_>,
+  opt: GinExtractOpt<'_, B>,
 ) -> Option<GinCandidate> {
   let (projection, tier2, eval_slot, budget, now_micro) = opt;
   for (owner, root) in pred_li {

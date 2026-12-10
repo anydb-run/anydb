@@ -1,8 +1,10 @@
 //! Session construction, timeouts and catalog snapshots.
 
+use anydb_kv::KvClient;
+
 use super::{prelude::*, *};
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Current invalidation epoch of the session's database.
   #[inline]
   pub(super) fn catalog_epoch(&self) -> u64 {
@@ -11,7 +13,7 @@ impl EmbedSqlSession {
 
   /// Opens a session for one authenticated login.
   #[must_use]
-  pub fn new(engine: Rc<EngineCtx>, auth: SessionIdentity) -> Self {
+  pub fn new(engine: Rc<EngineCtx<B>>, auth: SessionIdentity) -> Self {
     let defer_autoid = engine.on_conflict_defer_autoid;
     let metric = Rc::clone(&engine.metric);
     let usage_sink = engine.usage_sink.borrow().clone();

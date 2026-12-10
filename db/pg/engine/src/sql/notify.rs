@@ -1,8 +1,10 @@
 //! `LISTEN` / `NOTIFY` staging and delivery.
 
+use anydb_kv::KvClient;
+
 use super::*;
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Stages notifications raised by `pg_notify` expression evaluation.
   pub(super) fn stage_eval_notify(&mut self, effect: &EvalEffect) -> PgResult<()> {
     for (channel, payload) in &effect.notify_li {

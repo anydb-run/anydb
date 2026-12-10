@@ -5,6 +5,7 @@ use core::{str::from_utf8, time::Duration};
 use std::time::Instant;
 
 use anydb_base::{SchemaId, TimeoutKind};
+use anydb_kv::KvClient;
 use anydb_mariadb_err::MariaDbDiag;
 use anydb_mariadb_parser::parse_native;
 use anydb_mariadb_proto::{
@@ -42,9 +43,9 @@ pub(crate) enum Control {
 }
 
 /// Dispatches one decoded command payload.
-pub(crate) async fn dispatch(
+pub(crate) async fn dispatch<B: KvClient>(
   wire: &mut MariaDbWire,
-  session: &mut MariaDbSession,
+  session: &mut MariaDbSession<B>,
   seq: u8,
   payload: &[u8],
   abort: &AbortToken,
@@ -115,7 +116,7 @@ pub(crate) async fn dispatch(
 }
 
 /// Number of parameters the server bound for the statement of an execute frame.
-fn stmt_param_count(payload: &[u8], session: &MariaDbSession) -> u16 {
+fn stmt_param_count<B: KvClient>(payload: &[u8], session: &MariaDbSession<B>) -> u16 {
   if payload.first() != Some(&COM_STMT_EXECUTE) {
     return 0;
   }
@@ -129,9 +130,9 @@ fn stmt_param_count(payload: &[u8], session: &MariaDbSession) -> u16 {
 }
 
 /// Serves one `COM_QUERY` frame.
-async fn handle_query(
+async fn handle_query<B: KvClient>(
   wire: &mut MariaDbWire,
-  session: &mut MariaDbSession,
+  session: &mut MariaDbSession<B>,
   seq: u8,
   sql: &[u8],
   abort: &AbortToken,
@@ -180,7 +181,7 @@ async fn handle_query(
 }
 
 /// Number of result columns a `SELECT` body advertises at prepare time.
-fn result_column_cnt(session: &MariaDbSession, body: &SetExpr) -> usize {
+fn result_column_cnt<B: KvClient>(session: &MariaDbSession<B>, body: &SetExpr) -> usize {
   match body {
     SetExpr::Select(core) => core
       .item_li
@@ -196,7 +197,7 @@ fn result_column_cnt(session: &MariaDbSession, body: &SetExpr) -> usize {
 }
 
 /// Number of columns a `*` expansion of the first target table produces.
-fn star_column_cnt(session: &MariaDbSession, core: &SelectCore) -> usize {
+fn star_column_cnt<B: KvClient>(session: &MariaDbSession<B>, core: &SelectCore) -> usize {
   let Some(FromItem::Table { name, .. }) = core.from_li.first() else {
     return 1;
   };
@@ -248,10 +249,10 @@ fn parse_use(text: &str) -> Option<String> {
 }
 
 /// Sends one execution outcome over the wire.
-async fn send_outcome(
+async fn send_outcome<B: KvClient>(
   wire: &mut MariaDbWire,
   seq: u8,
-  session: &mut MariaDbSession,
+  session: &mut MariaDbSession<B>,
   outcome: &Outcome,
   binary: bool,
 ) -> Result<()> {
@@ -281,9 +282,9 @@ async fn send_outcome(
 }
 
 /// Serves one `SHOW` statement.
-async fn serve_show(
+async fn serve_show<B: KvClient>(
   wire: &mut MariaDbWire,
-  session: &mut MariaDbSession,
+  session: &mut MariaDbSession<B>,
   seq: u8,
   show: &ShowStmt,
 ) -> Result<Control> {
@@ -295,9 +296,9 @@ async fn serve_show(
 }
 
 /// Serves one `COM_STMT_PREPARE` frame.
-async fn handle_prepare(
+async fn handle_prepare<B: KvClient>(
   wire: &mut MariaDbWire,
-  session: &mut MariaDbSession,
+  session: &mut MariaDbSession<B>,
   seq: u8,
   sql: &[u8],
 ) -> Result<Control> {
@@ -331,9 +332,9 @@ async fn handle_prepare(
 }
 
 /// Serves one `COM_STMT_EXECUTE` frame.
-async fn handle_execute(
+async fn handle_execute<B: KvClient>(
   wire: &mut MariaDbWire,
-  session: &mut MariaDbSession,
+  session: &mut MariaDbSession<B>,
   seq: u8,
   exec: StmtExecute<'_>,
   abort: &AbortToken,
@@ -501,8 +502,8 @@ fn quoted_literal(raw: &[u8]) -> Vec<u8> {
 }
 
 /// Evaluates one query body into a column set and one row.
-async fn evaluate_query(
-  session: &MariaDbSession,
+async fn evaluate_query<B: KvClient>(
+  session: &MariaDbSession<B>,
   body: &SetExpr,
   abort: &AbortToken,
 ) -> Result<ResultSet> {
@@ -527,9 +528,9 @@ async fn evaluate_query(
 }
 
 /// Evaluates one scalar expression.
-async fn eval_expr(
+async fn eval_expr<B: KvClient>(
   expr: &IrExpr,
-  session: &MariaDbSession,
+  session: &MariaDbSession<B>,
   abort: &AbortToken,
 ) -> Result<Option<String>> {
   match expr {
@@ -576,8 +577,8 @@ async fn eval_expr(
 }
 
 /// Evaluates `SLEEP(n)` under the effective statement deadline.
-async fn sleep_call(
-  session: &MariaDbSession,
+async fn sleep_call<B: KvClient>(
+  session: &MariaDbSession<B>,
   arg: Option<&IrExpr>,
   abort: &AbortToken,
 ) -> Result<Option<String>> {
@@ -626,7 +627,11 @@ fn unknown_stmt_diag() -> MariaDbDiag {
 }
 
 /// Sends one OK packet.
-async fn send_ok(wire: &mut MariaDbWire, seq: u8, session: &MariaDbSession) -> Result<()> {
+async fn send_ok<B: KvClient>(
+  wire: &mut MariaDbWire,
+  seq: u8,
+  session: &MariaDbSession<B>,
+) -> Result<()> {
   wire
     .write_packet(&ok_payload(status(session)), seq.wrapping_add(1))
     .await
@@ -640,9 +645,9 @@ async fn send_error(wire: &mut MariaDbWire, seq: u8, diag: &MariaDbDiag) -> Resu
 }
 
 /// Sends the prepare response, parameter definitions and column definitions.
-async fn send_prepare_ok(
+async fn send_prepare_ok<B: KvClient>(
   wire: &mut MariaDbWire,
-  session: &MariaDbSession,
+  session: &MariaDbSession<B>,
   seq: u8,
   stmt_id: u32,
   param_cnt: u16,
@@ -687,13 +692,13 @@ async fn send_prepare_ok(
 }
 
 /// Sends one complete result set.
-async fn send_result_set(
+async fn send_result_set<B: KvClient>(
   wire: &mut MariaDbWire,
   seq: u8,
   column_li: &[ColumnDefinition41<'_>],
   row_li: &[Row],
   binary: bool,
-  session: &MariaDbSession,
+  session: &MariaDbSession<B>,
 ) -> Result<()> {
   let mut next = seq.wrapping_add(1);
   wire
@@ -734,7 +739,7 @@ async fn send_result_set(
 }
 
 /// Server status bits of this session.
-fn status(session: &MariaDbSession) -> u16 {
+fn status<B: KvClient>(session: &MariaDbSession<B>) -> u16 {
   let mut status = if session.var.autocommit {
     SERVER_STATUS_AUTOCOMMIT
   } else {

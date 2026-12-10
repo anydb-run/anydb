@@ -1,5 +1,7 @@
 //! Full-text GIN and KV HNSW index registry.
 
+use anydb_kv::KvClient;
+
 use super::*;
 
 /// Catalog lookups one database restore needs from its caller.
@@ -12,7 +14,7 @@ pub(crate) struct RestoreHooks<RS, EO, BH> {
   pub build_hnsw: BH,
 }
 
-impl Tier2State {
+impl<B: KvClient> Tier2State<B> {
   /// Registers a Sharded GIN index for `(table_id, index_id, col_id)`.
   pub fn register_gin(
     &self,
@@ -133,7 +135,7 @@ impl Tier2State {
   }
 
   /// Registers a pre-built KV HNSW index instance on `(table_id, index_id)`.
-  pub(crate) fn register_hnsw_built(&self, req: HnswBuiltReq) {
+  pub(crate) fn register_hnsw_built(&self, req: HnswBuiltReq<B>) {
     self.hnsw_map.borrow_mut().insert(
       (req.table_id, req.index_id),
       HnswEntry {
@@ -205,7 +207,7 @@ impl Tier2State {
   ) where
     RS: Fn(SchemaId) -> String,
     EO: Fn(u64, ColId) -> bool,
-    BH: Fn(&HnswEntrySnapshot) -> Option<KvHnswIndex<KvBackend>>,
+    BH: Fn(&HnswEntrySnapshot) -> Option<KvHnswIndex<B>>,
   {
     let mut table_set: HashSet<u64> = old_table_id_li.iter().copied().collect();
     for (_, table) in &state.table_li {
@@ -260,7 +262,7 @@ impl Tier2State {
         .iter()
         .find(|(_, table)| table.meta.table_id.get() == gin.table_id)
         .and_then(|(_, table)| table.meta.scope_id);
-      let _ = self.register_gin_named(GinSpec {
+      if let Err(err) = self.register_gin_named(GinSpec {
         table_id: gin.table_id,
         index_id: gin.index_id,
         phys_table_id: gin.phys_table_id,
@@ -269,7 +271,9 @@ impl Tier2State {
         tokenizer: gin.tokenizer,
         expression,
         index_name: gin.index_name.clone(),
-      });
+      }) {
+        log::warn!("failed to restore GIN index {}: {err}", gin.index_name);
+      }
     }
 
     for hnsw in &state.hnsw_li {

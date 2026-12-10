@@ -1,5 +1,6 @@
 //! Function and routine DDL.
 
+use anydb_kv::KvClient;
 use ihash::HashMap;
 
 use super::{
@@ -26,8 +27,8 @@ pub(super) fn expr_unquoted_text(
   )
 }
 
-pub(crate) fn default_routine_schema(
-  engine: &EngineCtx,
+pub(crate) fn default_routine_schema<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   search_li: &[String],
 ) -> String {
@@ -65,8 +66,8 @@ pub(super) fn parse_drop_func_sig(raw: &str) -> Option<Vec<SigArgTy>> {
 }
 
 /// Requires the caller to hold schema creation privileges (`owner` or superuser).
-pub(crate) async fn require_schema_create(
-  engine: &EngineCtx,
+pub(crate) async fn require_schema_create<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
   schema_name: &str,
@@ -95,8 +96,8 @@ pub(crate) async fn require_schema_create(
 }
 
 /// Requires caller ownership before `CREATE OR REPLACE` overwrites an existing routine.
-pub(crate) async fn require_routine_replace_owner(
-  engine: &EngineCtx,
+pub(crate) async fn require_routine_replace_owner<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sig_text: &str,
   budget: TimeoutBudget,
@@ -119,8 +120,8 @@ pub(crate) async fn require_routine_replace_owner(
   ))
 }
 
-async fn role_inherits_owner(
-  engine: &EngineCtx,
+async fn role_inherits_owner<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   owner_id: RoleId,
   budget: TimeoutBudget,
@@ -158,8 +159,8 @@ async fn role_inherits_owner(
   ))
 }
 
-pub(crate) async fn persist_routine_obj(
-  engine: &EngineCtx,
+pub(crate) async fn persist_routine_obj<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sig_text: &str,
   src: &str,
@@ -215,8 +216,8 @@ pub(crate) async fn persist_routine_obj(
   Ok(())
 }
 
-pub(super) async fn exec_drop_function(
-  plugin: PluginDdl<'_>,
+pub(super) async fn exec_drop_function<B: KvClient>(
+  plugin: PluginDdl<'_, B>,
   arena: &AstArena<'_>,
   drop: &DropStmt,
   sql: &str,
@@ -340,8 +341,8 @@ pub(super) async fn exec_drop_function(
   Ok(())
 }
 
-pub(super) async fn exec_create_function(
-  ctx: &DdlCtx<'_, '_>,
+pub(super) async fn exec_create_function<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
   def: &FunctionDef,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
 ) -> PgResult<Option<String>> {
@@ -411,8 +412,8 @@ pub(super) async fn exec_create_function(
 
 /// Reverts a statement-scoped plugin log, including its `SYS_META_EXT` rows.
 #[cfg(feature = "pg_abi")]
-pub(super) async fn rollback_statement_plugin_txn(
-  engine: &EngineCtx,
+pub(super) async fn rollback_statement_plugin_txn<B: KvClient>(
+  engine: &EngineCtx<B>,
   state_rc: &Rc<RefCell<PluginTxnState>>,
   budget: TimeoutBudget,
 ) {
@@ -423,8 +424,8 @@ pub(super) async fn rollback_statement_plugin_txn(
   revert_plugin_undo(engine, scope, undo_li, budget).await;
 }
 
-pub(super) async fn exec_create_c_function(
-  ctx: &DdlCtx<'_, '_>,
+pub(super) async fn exec_create_c_function<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
   def: &FunctionDef,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
 ) -> PgResult<Option<String>> {
@@ -636,8 +637,8 @@ pub(super) async fn exec_create_c_function(
 }
 
 /// Resolves one schema name inside the current database, raising `3F000`.
-pub(crate) fn schema_id_for_name(
-  engine: &EngineCtx,
+pub(crate) fn schema_id_for_name<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema: &str,
 ) -> PgResult<SchemaId> {

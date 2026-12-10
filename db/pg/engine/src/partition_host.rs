@@ -15,7 +15,7 @@ use anydb_base::{
 };
 use anydb_catalog::{NodeLease, TableMeta, node_lease_prefix};
 use anydb_ddl::{Error as DdlError, GcQueue, GcTask, physical_range_li};
-use anydb_kv::{KvClient, ReadMode, ScanReq as KvScanReq};
+use anydb_kv::{KvBackend, KvClient, ReadMode, ScanReq as KvScanReq};
 use anydb_partition::{
   DestroyHost, Error as AnydbPartitionError, PartBound, PartitionCatalogReq, PartitionHost,
   PartitionState, ScanPartOutcome, ScanReq, ScanRow,
@@ -30,16 +30,16 @@ use crate::{engine::EngineCtx, sql::exec_bridge::handle_col, tier2::datum_to_par
 const MATCH_SCAN_PAGE: u32 = 1_024;
 
 /// Host implementation bound to one root table of one embedded engine.
-pub struct EmbedPartitionHost<'a> {
-  engine: &'a EngineCtx,
+pub struct EmbedPartitionHost<'a, B: KvClient = KvBackend> {
+  engine: &'a EngineCtx<B>,
   tenant_id: u64,
   db_id: u64,
   root_table_id: u64,
 }
 
-impl<'a> EmbedPartitionHost<'a> {
+impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
   /// Binds the host to one logical root table.
-  pub fn new(engine: &'a EngineCtx, tenant_id: u64, db_id: u64, root_table_id: u64) -> Self {
+  pub fn new(engine: &'a EngineCtx<B>, tenant_id: u64, db_id: u64, root_table_id: u64) -> Self {
     Self {
       engine,
       tenant_id,
@@ -397,7 +397,7 @@ impl<'a> EmbedPartitionHost<'a> {
   }
 }
 
-impl DestroyHost for EmbedPartitionHost<'_> {
+impl<B: KvClient> DestroyHost for EmbedPartitionHost<'_, B> {
   async fn enqueue_destroy(
     &mut self,
     phys_table_id: i64,
@@ -410,7 +410,7 @@ impl DestroyHost for EmbedPartitionHost<'_> {
   }
 }
 
-impl PartitionHost for EmbedPartitionHost<'_> {
+impl<B: KvClient> PartitionHost for EmbedPartitionHost<'_, B> {
   async fn scan_window(
     &self,
     req_li: Vec<ScanReq>,

@@ -1,5 +1,7 @@
 //! Row-level trigger bookkeeping shared by the DML executors.
 
+use anydb_kv::KvClient;
+
 use super::*;
 
 /// One AFTER ROW trigger pending until the statement-level phase completes.
@@ -11,11 +13,11 @@ pub(super) struct AfterRowPending {
 }
 
 /// Fires every pending AFTER ROW trigger against the statement transition state.
-pub(super) async fn flush_after_row_li(
-  bridge: &BridgeCtx<'_>,
+pub(super) async fn flush_after_row_li<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   pending_li: &[AfterRowPending],
-  pl_host: &mut EmbedRoutineHost,
+  pl_host: &mut EmbedRoutineHost<B>,
   capture: &mut TransitionCapture,
   spill: &mut HioSpill,
 ) -> PgResult<()> {

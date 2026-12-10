@@ -8,6 +8,7 @@ use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchRouter, WatchWorker};
 use anydb_ddl::{GcAdvance, GcQueue};
 use anydb_engine_spi::UsageSinkSpi;
+use anydb_kv::KvClient;
 use anydb_pg_proto::ServerSecret;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
@@ -305,7 +306,7 @@ where
 ///
 /// Sibling cores bootstrap concurrently against the same cluster, so a
 /// conflicting write is retried until the winning commit becomes visible.
-async fn bootstrap_default_catalog(engine: &EngineCtx) -> Result<()> {
+async fn bootstrap_default_catalog<B: KvClient>(engine: &EngineCtx<B>) -> Result<()> {
   let mut attempt = 1;
   loop {
     match seed_default_catalog(engine).await {
@@ -320,7 +321,7 @@ async fn bootstrap_default_catalog(engine: &EngineCtx) -> Result<()> {
 }
 
 /// Performs one idempotent default catalog bootstrap pass.
-async fn seed_default_catalog(engine: &EngineCtx) -> Result<()> {
+async fn seed_default_catalog<B: KvClient>(engine: &EngineCtx<B>) -> Result<()> {
   let (tenant, _, mut role) = engine
     .seed(
       DEFAULT_TENANT,
@@ -446,9 +447,9 @@ where
 /// A local DDL wakes the Infra core through `source`, so draining it before
 /// every wait publishes the change to the workers without the periodic RPC
 /// delay.
-fn drain_source_invalidation(
+fn drain_source_invalidation<B: KvClient>(
   source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
-  engine: &EngineCtx,
+  engine: &EngineCtx<B>,
   watch: &mut WatchRouter<PlatWake>,
 ) {
   while let Ok(msg) = source.try_recv() {
@@ -530,7 +531,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
   let backend = engine.kv_backend();
   let keyspace_id = engine.keyspace.id().get();
   let mut cdc_checkpoint = start_ts.get();
-  let mut cdc = cdc::build_feed(cfg, &engine, start_ts);
+  let mut cdc = cdc::build_feed(cfg, &engine, start_ts, engine.cdc_factory());
   let receiver = input
     .usage_recv
     .try_recv()
@@ -594,7 +595,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
         );
         let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
         let _ = watch.publish_invalidation(InvalidationKey::All, ts);
-        cdc = cdc::build_feed(cfg, &engine, ts);
+        cdc = cdc::build_feed(cfg, &engine, ts, engine.cdc_factory());
       }
     }
     drain_source_invalidation(input.source, &engine, &mut watch);

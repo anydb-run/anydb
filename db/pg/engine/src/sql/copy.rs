@@ -9,11 +9,12 @@
 use core::cell::Cell;
 
 use anydb_exec::DataRow;
+use anydb_kv::KvClient;
 
 use super::{prelude::*, *};
 use crate::sql::dml_host::run_copy_from;
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Inserts every decoded row of one `COPY FROM STDIN` stream.
   pub(super) async fn copy_in_execute(
     &mut self,

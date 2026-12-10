@@ -10,7 +10,7 @@ use hio::Either;
 
 use super::*;
 
-impl EngineCtx {
+impl<B: KvClient> EngineCtx<B> {
   /// Highest invalidation epoch observed across resident databases.
   pub(crate) fn max_db_epoch(&self) -> u64 {
     self
@@ -31,12 +31,12 @@ impl EngineCtx {
   /// # Errors
   ///
   /// Returns the executor configuration failure.
-  pub(crate) fn ddl_executor(&self) -> anydb_ddl::Result<Rc<DdlExecutor<KvBackend>>> {
+  pub(crate) fn ddl_executor(&self) -> anydb_ddl::Result<Rc<DdlExecutor<B>>> {
     if let Some(executor) = self.ddl_exec.borrow().clone() {
       return Ok(executor);
     }
     let executor = Rc::new(DdlExecutor::new(
-      self.kv_backend(),
+      self.backend.clone(),
       DEFAULT_DDL_SHARD_CNT,
       self.max_db_epoch(),
     )?);
@@ -107,12 +107,12 @@ impl EngineCtx {
   }
 
   /// Builds the shared sequence allocation handles of this core.
-  fn sequence_runtime(&self) -> SequenceRuntime {
+  fn sequence_runtime(&self) -> SequenceRuntime<B> {
     self.sequence_runtime_for(Rc::clone(&self.sequence))
   }
 
   /// Builds sequence allocation handles targeting a caller-provided sequence state.
-  fn sequence_runtime_for(&self, sequence: Rc<RefCell<SequenceState>>) -> SequenceRuntime {
+  fn sequence_runtime_for(&self, sequence: Rc<RefCell<SequenceState>>) -> SequenceRuntime<B> {
     let runtime = SequenceRuntime::new(
       Rc::clone(&self.auto_id),
       Rc::clone(&self.catalog),
@@ -306,8 +306,8 @@ struct AdvisoryScope {
 }
 
 /// Executes one parked advisory request against the unified lock manager.
-async fn run_advisory(
-  manager: &AdvisoryLockManager<KvBackend>,
+async fn run_advisory<B: KvClient>(
+  manager: &AdvisoryLockManager<B>,
   wake: &MeshLockWake,
   cancel: Option<&AbortToken>,
   scope: AdvisoryScope,

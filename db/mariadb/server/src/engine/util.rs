@@ -1,0 +1,125 @@
+//! Free helpers shared by the MariaDB engine and its executors.
+
+use super::*;
+
+pub(super) fn catalog_err(err: CatalogError) -> SqlErr {
+  SqlErr::internal(format!("catalog failure: {err}"))
+}
+
+/// Encodes the dialect type modifier of one column.
+pub(super) fn type_mod(typmod: &TypeMod) -> i32 {
+  match typmod {
+    TypeMod::None => -1,
+    TypeMod::Length(len) => i32::try_from(*len).unwrap_or(-1),
+    TypeMod::PrecisionScale { precision, scale } => {
+      (i32::from(*precision) << 16) | i32::from(*scale)
+    }
+    TypeMod::MemberList(_) => -1,
+  }
+}
+
+/// Converts one literal `DEFAULT` expression into its stored datum.
+pub(super) fn literal_datum(expr: &IrExpr) -> Option<OwnedDatum> {
+  match expr {
+    IrExpr::Null => Some(OwnedDatum::Null),
+    IrExpr::Bool(value) => Some(OwnedDatum::Bool(*value)),
+    IrExpr::Int(value) => Some(OwnedDatum::Int8(i64::try_from(*value).ok()?)),
+    IrExpr::Uint(value) => Some(OwnedDatum::Uint8(u64::try_from(*value).ok()?)),
+    IrExpr::Float(value) => Some(OwnedDatum::Float8(*value)),
+    IrExpr::Text(value) => Some(OwnedDatum::Text(value.clone())),
+    IrExpr::Bytea(value) => Some(OwnedDatum::Bytea(value.clone().into())),
+    _ => None,
+  }
+}
+
+/// Resolves the declared primary-key columns of one table definition.
+pub(super) fn primary_key_col_li(
+  constraint_li: &[TableConstraint],
+  by_name: &[(ColId, &str)],
+) -> Vec<ColId> {
+  for constraint in constraint_li {
+    let TableConstraint {
+      kind: IrConstraintKind::PrimaryKey(column_li),
+      ..
+    } = constraint
+    else {
+      continue;
+    };
+    let mut out = Vec::with_capacity(column_li.len());
+    for ident in column_li {
+      if let Some((col_id, _)) = by_name
+        .iter()
+        .find(|(_, name)| name.eq_ignore_ascii_case(ident.as_str()))
+      {
+        out.push(*col_id);
+      }
+    }
+    if !out.is_empty() {
+      return out;
+    }
+  }
+  Vec::new()
+}
+
+/// Builds the primary-key constraint row of one table definition.
+pub(super) fn primary_constraint(
+  constraint_li: &[TableConstraint],
+  by_name: &[(ColId, &str)],
+) -> Vec<ConstraintMeta> {
+  let col_li = primary_key_col_li(constraint_li, by_name);
+  if col_li.is_empty() {
+    return Vec::new();
+  }
+  vec![ConstraintMeta {
+    name: LocalHipStr::from("PRIMARY"),
+    pg_oid: 0,
+    kind: ConstraintKind::PrimaryKey,
+    conenforced: true,
+    conperiod: false,
+    col_li,
+    expr_raw: None,
+  }]
+}
+
+/// Builds one unique index per `UNIQUE` constraint.
+pub(super) fn unique_index_li<B: KvClient>(
+  constraint_li: &[TableConstraint],
+  by_name: &[(ColId, &str)],
+  engine: &MariaDbEngine<B>,
+) -> Vec<IndexMeta> {
+  let mut out = Vec::new();
+  for (pos, constraint) in constraint_li.iter().enumerate() {
+    let TableConstraint {
+      name,
+      kind: IrConstraintKind::Unique(column_li),
+    } = constraint
+    else {
+      continue;
+    };
+    let mut key_col_li = Vec::with_capacity(column_li.len());
+    for ident in column_li {
+      if let Some((col_id, _)) = by_name
+        .iter()
+        .find(|(_, item)| item.eq_ignore_ascii_case(ident.as_str()))
+      {
+        key_col_li.push(*col_id);
+      }
+    }
+    if key_col_li.is_empty() {
+      continue;
+    }
+    let index_name = match name {
+      Some(ident) => ident.as_str().to_owned(),
+      None => format!("uniq_{pos}"),
+    };
+    let mut index = IndexMeta::new(engine.next_index_id(), &index_name, 0, key_col_li);
+    index.unique = true;
+    out.push(index);
+  }
+  out
+}
+
+/// Resolves one object name to its unqualified relation name.
+pub(crate) fn object_name_tail(name: &ObjectName) -> &str {
+  name.part_li.last().map_or("", |ident| ident.as_str())
+}

@@ -2,6 +2,7 @@
 
 use anydb_base::PrivFlag;
 use anydb_catalog::DatabaseMeta;
+use anydb_kv::KvClient;
 use anydb_sql_ir::{Ident, ObjectName};
 
 use crate::{
@@ -17,7 +18,10 @@ use crate::{
 /// grant, or a table grant that makes the schema visible. A caller with no
 /// grant at all still receives the native `1142` diagnostic instead of an
 /// empty listing, matching `SHOW COLUMNS` and `SHOW INDEX`.
-pub(super) fn ensure_db_visible(session: &MariaDbSession, db: &DatabaseMeta) -> Result<()> {
+pub(super) fn ensure_db_visible<B: KvClient>(
+  session: &MariaDbSession<B>,
+  db: &DatabaseMeta,
+) -> Result<()> {
   if is_admin(&session.identity) {
     return Ok(());
   }
@@ -48,8 +52,8 @@ pub(super) fn ensure_db_visible(session: &MariaDbSession, db: &DatabaseMeta) -> 
 }
 
 /// Resolves the database named `name` inside the caller's tenant.
-pub(super) fn find_database(
-  session: &MariaDbSession,
+pub(super) fn find_database<B: KvClient>(
+  session: &MariaDbSession<B>,
   dir: &Directory,
   name: &str,
 ) -> Option<DatabaseMeta> {
@@ -63,10 +67,10 @@ pub(super) fn find_database(
 }
 
 /// Splits one relation reference into schema and relation name.
-pub(super) fn split_relation(
+pub(super) fn split_relation<B: KvClient>(
   name: &ObjectName,
   schema: Option<&Ident>,
-  session: &MariaDbSession,
+  session: &MariaDbSession<B>,
 ) -> (String, String) {
   let relation_name = name
     .part_li

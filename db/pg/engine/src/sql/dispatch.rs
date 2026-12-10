@@ -2,9 +2,11 @@
 
 use core::cell::Cell;
 
+use anydb_kv::KvClient;
+
 use super::{prelude::*, tier2::Tier2ExecReq, *};
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Executes one simple statement against the embedded engine.
   pub(super) async fn dispatch(&mut self, req: DispatchReq<'_>) -> PgResult<()> {
     Box::pin(async move {

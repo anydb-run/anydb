@@ -2,6 +2,7 @@
 //! re-exports of role-wide `REASSIGN OWNED` / `DROP OWNED` helpers.
 
 use anydb_base::{EngineKind, TableId};
+use anydb_kv::KvClient;
 use anydb_parser::{GrantObject, GrantStmt};
 use anydb_tenant::RoleMember;
 
@@ -19,8 +20,8 @@ use crate::engine::{PUBLIC_ROLE_ID, TableAclPayload};
 
 /// Executes `GRANT` or `REVOKE` statements for role memberships, database
 /// `CONNECT` scope, schemas, tables, sequences, and routines.
-pub(super) async fn exec_grant_stmt(
-  ctx: &DdlCtx<'_, '_>,
+pub(super) async fn exec_grant_stmt<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
   grant: &GrantStmt,
 ) -> PgResult<&'static str> {
   let DdlCtx {
@@ -213,8 +214,8 @@ pub(super) async fn exec_grant_stmt(
   Ok(tag)
 }
 
-fn resolve_grant_target_table_li(
-  ctx: &DdlCtx<'_, '_>,
+fn resolve_grant_target_table_li<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
   grant: &GrantStmt,
   raw_lower: &str,
 ) -> Vec<TableId> {
@@ -272,8 +273,8 @@ fn resolve_grant_target_table_li(
 
 /// Requires a grantor to be a superuser, a tenant administrator or the owner of
 /// the database named by `db_id`.
-fn require_database_grantor(
-  engine: &EngineCtx,
+fn require_database_grantor<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   db_id: anydb_base::DatabaseId,
   db_name: &str,
@@ -296,7 +297,10 @@ fn require_database_grantor(
 }
 
 /// Validates the target object and grantor privilege of an object-level grant.
-async fn validate_object_grant(ctx: &DdlCtx<'_, '_>, grant: &GrantStmt) -> PgResult<()> {
+async fn validate_object_grant<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
+  grant: &GrantStmt,
+) -> PgResult<()> {
   let DdlCtx {
     engine,
     auth,
@@ -395,8 +399,8 @@ async fn validate_object_grant(ctx: &DdlCtx<'_, '_>, grant: &GrantStmt) -> PgRes
 }
 
 /// Requires `schema_name` to exist and be owned by the caller, returning its id.
-fn require_schema_owner(
-  engine: &EngineCtx,
+fn require_schema_owner<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_name: &str,
 ) -> PgResult<SchemaId> {
@@ -417,8 +421,8 @@ fn require_schema_owner(
 }
 
 /// Requires the caller to own the schema that contains one object.
-pub(super) fn require_schema_id_owner(
-  engine: &EngineCtx,
+pub(super) fn require_schema_id_owner<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
   object_name: &str,
@@ -445,8 +449,8 @@ pub(super) fn parse_owner_to_role(sql: &str) -> Option<String> {
   (!ident.is_empty()).then_some(ident)
 }
 
-pub(super) async fn resolve_owner_target(
-  engine: &EngineCtx,
+pub(super) async fn resolve_owner_target<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   target: &str,
   budget: TimeoutBudget,
@@ -454,8 +458,8 @@ pub(super) async fn resolve_owner_target(
   resolve_role_by_name_or_session(engine, auth, target, budget).await
 }
 
-pub(super) async fn resolve_role_by_name_or_session(
-  engine: &EngineCtx,
+pub(super) async fn resolve_role_by_name_or_session<B: KvClient>(
+  engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   target: &str,
   budget: TimeoutBudget,

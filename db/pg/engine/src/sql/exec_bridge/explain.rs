@@ -1,12 +1,14 @@
 //! `EXPLAIN` rendering and runtime statistics.
 
+use anydb_kv::KvClient;
+
 use super::{prelude::*, *};
 
 pub(super) type ExplainOptionItem = (Box<str>, Box<str>);
 
 /// Renders `EXPLAIN` / `EXPLAIN (TIKV)` / `EXPLAIN ANALYZE` using real splitter metadata.
-pub(crate) async fn execute_explain(
-  ctx: &BridgeCtx<'_>,
+pub(crate) async fn execute_explain<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   plan: &PlanIr,
   option_li: &[ExplainOptionItem],
   inner_root: PlanId,
@@ -68,7 +70,10 @@ pub(crate) async fn execute_explain(
   .await
 }
 
-pub(super) fn build_explain_name_src(engine: &EngineCtx, auth: &SessionIdentity) -> ExplainNameSrc {
+pub(super) fn build_explain_name_src<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+) -> ExplainNameSrc {
   let dir = engine.dir.borrow();
   let relation_li = dir
     .table_li(auth.tenant_id, auth.db_id)

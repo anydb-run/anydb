@@ -11,6 +11,7 @@ use core::slice::from_ref;
 
 use anydb_catalog::{IndexKind, IndexMeta, TableMeta};
 use anydb_index::EXPR_MAGIC;
+use anydb_kv::KvClient;
 
 use super::*;
 use crate::pl_host::EmbedRoutineHost;
@@ -61,12 +62,12 @@ fn arbiter_matches(index: &IndexMeta, req: &PartialReq<'_>) -> bool {
 /// The returned flag reports whether the matching index is the requested
 /// arbiter. The caller turns a non-arbiter match into `23505`, while an
 /// arbiter match follows `DO UPDATE` / `DO NOTHING` / `DO SELECT`.
-pub(super) async fn find_conflict(
-  txn: &mut SqlTxn,
+pub(super) async fn find_conflict<B: KvClient>(
+  txn: &mut SqlTxn<B>,
   table: &TableMeta,
   pair_li: &[(ColId, OwnedDatum)],
   req: PartialReq<'_>,
-  pl_host: &mut EmbedRoutineHost,
+  pl_host: &mut EmbedRoutineHost<B>,
 ) -> PgResult<Option<(Handle, bool)>> {
   let proposed_img = image_of_pairs(table, pair_li);
   let mut non_arbiter = None;
@@ -103,13 +104,13 @@ pub(super) async fn find_conflict(
 
 /// Locks and returns one conflicting handle for `index`, excluding the row
 /// being rewritten.
-async fn lookup(
-  txn: &mut SqlTxn,
+async fn lookup<B: KvClient>(
+  txn: &mut SqlTxn<B>,
   table: &TableMeta,
   index: &IndexMeta,
   pair_li: &[(ColId, OwnedDatum)],
   req: &PartialReq<'_>,
-  pl_host: &mut EmbedRoutineHost,
+  pl_host: &mut EmbedRoutineHost<B>,
 ) -> PgResult<Option<Handle>> {
   if index_pred_sql(index).is_none() {
     return Ok(None);
@@ -173,12 +174,12 @@ struct LockCtx<'a> {
 
 /// Locks candidate handles in order and returns the first row that still
 /// matches after the lock was acquired.
-async fn first_locked_match(
-  txn: &mut SqlTxn,
+async fn first_locked_match<B: KvClient>(
+  txn: &mut SqlTxn<B>,
   ctx: &LockCtx<'_>,
   req: &PartialReq<'_>,
   handle_li: Vec<Handle>,
-  pl_host: &mut EmbedRoutineHost,
+  pl_host: &mut EmbedRoutineHost<B>,
 ) -> PgResult<Option<Handle>> {
   let store = ctx.store;
   let projection = store.full_projection();
@@ -212,8 +213,8 @@ async fn first_locked_match(
 
 /// Candidate handles of one text-predicate index obtained from a compiled
 /// index over the same key columns, when one exists.
-async fn index_probe_range(
-  txn: &mut SqlTxn,
+async fn index_probe_range<B: KvClient>(
+  txn: &mut SqlTxn<B>,
   table: &TableMeta,
   index: &IndexMeta,
   pair_li: &[(ColId, OwnedDatum)],
@@ -315,13 +316,13 @@ fn parent_col_by_name<'a>(table: &'a TableMeta, name: &str) -> Option<&'a Column
 }
 
 /// Whether a locked row still conflicts on `index`.
-fn row_matches(
+fn row_matches<B: KvClient>(
   table: &TableMeta,
   store_meta: &TableMeta,
   index: &IndexMeta,
   proposed: &[(ColId, OwnedDatum)],
   existing: &[(ColId, OwnedDatum)],
-  pl_host: &mut EmbedRoutineHost,
+  pl_host: &mut EmbedRoutineHost<B>,
 ) -> PgResult<bool> {
   let Some(pred_sql) = index_pred_sql(index) else {
     return Ok(false);
@@ -380,8 +381,8 @@ fn keys_equal(
 }
 
 /// Evaluates one partial-index predicate against a row image.
-fn predicate_holds(
-  pl_host: &mut EmbedRoutineHost,
+fn predicate_holds<B: KvClient>(
+  pl_host: &mut EmbedRoutineHost<B>,
   table: &TableMeta,
   pred_sql: &str,
   row_img: &RowImage,

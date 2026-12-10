@@ -6,6 +6,7 @@ use anydb_exec::{
   InsertCfg, InsertExec, MergeExec, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateExec,
   ValuesExec, deferred_auto_id,
 };
+use anydb_kv::KvClient;
 use ihash::HashMap;
 
 use super::*;
@@ -29,9 +30,9 @@ pub(crate) struct CopyOutPayload {
 }
 
 /// One live `COPY TO STDOUT` stream and its wire header.
-pub(crate) struct CopyOutPlan {
+pub(crate) struct CopyOutPlan<B: KvClient> {
   pub payload: CopyOutPayload,
-  pub stream: CopyOutStream,
+  pub stream: CopyOutStream<B>,
 }
 
 /// Pending `COPY FROM STDIN` input stream.
@@ -55,10 +56,23 @@ pub(crate) struct CopyInPayload {
   pub col_cnt: usize,
 }
 
+impl<B: KvClient> Default for DmlOut<B> {
+  fn default() -> Self {
+    Self {
+      row_li: Vec::new(),
+      affected_cnt: 0,
+      tag: String::new(),
+      auto_id_fetch_cnt: 0,
+      copy_out: None,
+      copy_in: None,
+    }
+  }
+}
+
 /// Mutable execution inputs of one DML or `COPY` plan node.
 #[derive(Clone)]
-pub(super) struct DmlExecCtx<'a> {
-  pub(super) bridge: &'a BridgeCtx<'a>,
+pub(super) struct DmlExecCtx<'a, B: KvClient> {
+  pub(super) bridge: &'a BridgeCtx<'a, B>,
   pub(super) plan: &'a PlanIr,
   pub(super) plan_ref: &'a PlanRef<'a>,
   /// Plan node of the DML statement being executed (top-level or CTE).
@@ -70,18 +84,17 @@ pub(super) struct DmlExecCtx<'a> {
 }
 
 /// Output of one DML or `COPY` execution.
-#[derive(Default)]
-pub(crate) struct DmlOut {
+pub(crate) struct DmlOut<B: KvClient> {
   pub row_li: Vec<DataRow>,
   pub affected_cnt: usize,
   pub tag: String,
   pub auto_id_fetch_cnt: u64,
-  pub copy_out: Option<CopyOutPlan>,
+  pub copy_out: Option<CopyOutPlan<B>>,
   pub copy_in: Option<CopyInPayload>,
 }
 
-struct DmlRunReq<'a> {
-  bridge: &'a BridgeCtx<'a>,
+struct DmlRunReq<'a, B: KvClient> {
+  bridge: &'a BridgeCtx<'a, B>,
   plan: &'a PlanIr,
   root: PlanId,
   param_li: &'a [OwnedDatum],
@@ -90,14 +103,14 @@ struct DmlRunReq<'a> {
 }
 
 /// Executes `INSERT`, `UPDATE`, `DELETE`, `MERGE`, or `COPY` plans.
-pub(crate) async fn run_dml(
-  bridge: &BridgeCtx<'_>,
+pub(crate) async fn run_dml<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   plan: &PlanIr,
   root: PlanId,
   param_li: &[OwnedDatum],
   defer_autoid: bool,
   raw_sql: &str,
-) -> PgResult<DmlOut> {
+) -> PgResult<DmlOut<B>> {
   let empty = HashMap::default();
   run_dml_inner(
     DmlRunReq {
@@ -114,13 +127,13 @@ pub(crate) async fn run_dml(
 }
 
 /// Executes one DML plan node with materialized data-modifying CTE state.
-pub(crate) async fn run_dml_cte(
-  bridge: &BridgeCtx<'_>,
+pub(crate) async fn run_dml_cte<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   plan: &PlanIr,
   root: PlanId,
   param_li: &[OwnedDatum],
   cte_state: &CteStateMap,
-) -> PgResult<DmlOut> {
+) -> PgResult<DmlOut<B>> {
   run_dml_inner(
     DmlRunReq {
       bridge,
@@ -145,7 +158,10 @@ pub(crate) async fn run_dml_cte(
   .await
 }
 
-async fn run_dml_inner(req: DmlRunReq<'_>, cte_state: &CteStateMap) -> PgResult<DmlOut> {
+async fn run_dml_inner<B: KvClient>(
+  req: DmlRunReq<'_, B>,
+  cte_state: &CteStateMap,
+) -> PgResult<DmlOut<B>> {
   let DmlRunReq {
     bridge,
     plan,
@@ -245,11 +261,11 @@ pub(super) fn bound_pred(plan: &Rc<PlanIr>, expr: ExprId, slot: &SlotValue) -> P
 }
 
 /// Builds the evaluation-only execution context used by one DML operator.
-pub(super) fn exec_context(
-  bridge: &BridgeCtx<'_>,
+pub(super) fn exec_context<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   sys_host: Option<&Rc<PgHost>>,
-) -> ExecContext<PgDialect, PgSysViewProvider> {
-  let mut ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(bridge.budget)
+) -> ExecContext<PgDialect, PgSysViewProvider, B> {
+  let mut ctx = ExecContext::<PgDialect, PgSysViewProvider, B>::new_in(bridge.budget)
     .with_abort(bridge.abort.clone())
     .with_effect(Rc::clone(&bridge.effect));
   ctx.now_micro = bridge.stmt_now_micro;
@@ -260,72 +276,78 @@ pub(super) fn exec_context(
 }
 
 /// Pulls one operator to completion through an explicit host.
-pub(super) async fn pull_exec<H: anydb_exec::DmlHostSpi>(
-  exec: &mut impl PullHost,
+pub(super) async fn pull_exec<B: KvClient, H: anydb_exec::DmlHostSpi<B>>(
+  exec: &mut impl PullHost<B>,
   host: &mut H,
-  ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
+  ctx: &mut ExecContext<PgDialect, PgSysViewProvider, B>,
 ) -> PgResult<Vec<DataRow>> {
   let chunk = exec.pull(host, ctx).await.map_err(exec_diag)?;
   Ok(chunk.map(DataChunk::into_row_li).unwrap_or_default())
 }
 
 /// One operator that can be pulled with an explicit host.
-pub(super) trait PullHost {
-  async fn pull<H: anydb_exec::DmlHostSpi>(
+pub(super) trait PullHost<B: KvClient> {
+  async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
-    ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
+    ctx: &mut ExecContext<PgDialect, PgSysViewProvider, B>,
   ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>>;
 }
 
-impl PullHost for InsertExec {
-  async fn pull<H: anydb_exec::DmlHostSpi>(
+impl<B: KvClient> PullHost<B> for InsertExec<B> {
+  async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
-    ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
+    ctx: &mut ExecContext<PgDialect, PgSysViewProvider, B>,
   ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>> {
     self.next_chunk_with_host(ctx, host).await
   }
 }
 
-impl PullHost for UpdateExec {
-  async fn pull<H: anydb_exec::DmlHostSpi>(
+impl<B: KvClient> PullHost<B> for UpdateExec<B> {
+  async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
-    ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
+    ctx: &mut ExecContext<PgDialect, PgSysViewProvider, B>,
   ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>> {
     self.next_chunk_with_host(ctx, host).await
   }
 }
 
-impl PullHost for DeleteExec {
-  async fn pull<H: anydb_exec::DmlHostSpi>(
+impl<B: KvClient> PullHost<B> for DeleteExec<B> {
+  async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
-    ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
+    ctx: &mut ExecContext<PgDialect, PgSysViewProvider, B>,
   ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>> {
     self.next_chunk_with_host(ctx, host).await
   }
 }
 
-impl PullHost for MergeExec {
-  async fn pull<H: anydb_exec::DmlHostSpi>(
+impl<B: KvClient> PullHost<B> for MergeExec<B> {
+  async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
-    ctx: &mut ExecContext<PgDialect, PgSysViewProvider>,
+    ctx: &mut ExecContext<PgDialect, PgSysViewProvider, B>,
   ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>> {
     self.next_chunk_with_host(ctx, host).await
   }
 }
 
 /// Output width of one `RETURNING` projection.
-pub(super) fn returning_out_ty(ctx: &DmlExecCtx<'_>, range: Range<u32>) -> PgResult<Vec<SqlType>> {
+pub(super) fn returning_out_ty<B: KvClient>(
+  ctx: &DmlExecCtx<'_, B>,
+  range: Range<u32>,
+) -> PgResult<Vec<SqlType>> {
   let cnt = expr_ref_li(ctx.plan_ref, range)?.len();
   Ok(vec![SqlType::Unknown; cnt])
 }
 
 /// Builds a `VALUES` operator over already materialized rows.
-pub(super) fn values_exec(out_ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+pub(super) fn values_exec<B: KvClient>(
+  out_ty: Vec<SqlType>,
+  row_li: Vec<DataRow>,
+) -> Box<PhysExec<B>> {
   Box::new(PhysExec::Values(ValuesExec::new(out_ty, row_li)))
 }
 
@@ -342,8 +364,8 @@ pub(super) fn input_type_li(meta: &TableMeta, projection: &[ColId]) -> Vec<SqlTy
 }
 
 /// Builds the `RETURNING` projection of one statement.
-pub(super) fn returning_spec(
-  ctx: &DmlExecCtx<'_>,
+pub(super) fn returning_spec<B: KvClient>(
+  ctx: &DmlExecCtx<'_, B>,
   plan: &Rc<PlanIr>,
   range: Range<u32>,
   old_new: Option<&ReturningOldNew>,
@@ -364,8 +386,8 @@ pub(super) fn returning_spec(
 /// Builds the `ON CONFLICT` specification of one insert plan.
 type ConflictParts = (ConflictSpec, Vec<ColId>, Vec<IndexId>);
 
-fn conflict_spec(
-  ctx: &DmlExecCtx<'_>,
+fn conflict_spec<B: KvClient>(
+  ctx: &DmlExecCtx<'_, B>,
   plan: &Rc<PlanIr>,
   full: &[ColId],
   conflict: &anydb_plan::OnConflictPlan,
@@ -414,12 +436,12 @@ fn conflict_spec(
 }
 
 /// Builds the deferred identity descriptor of one table.
-pub(super) fn deferred_identity(
-  bridge: &BridgeCtx<'_>,
+pub(super) fn deferred_identity<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   full: &[ColId],
   defer_autoid: bool,
-) -> PgResult<Option<anydb_exec::DeferredAutoId>> {
+) -> PgResult<Option<anydb_exec::DeferredAutoId<B>>> {
   let Some(col) = table.identity_col else {
     return Ok(None);
   };
@@ -444,8 +466,8 @@ pub(super) fn deferred_identity(
 }
 
 /// Reserves `cnt` synthetic row handles for a primary-key-less write.
-pub(super) async fn reserve_row_id_li(
-  bridge: &BridgeCtx<'_>,
+pub(super) async fn reserve_row_id_li<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   cnt: usize,
 ) -> PgResult<Vec<i64>> {

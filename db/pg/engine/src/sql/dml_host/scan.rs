@@ -1,6 +1,7 @@
 //! DML target row discovery and partition remapping.
 
 use anydb_exec::{PhysExec, ScanExec, TableScanExec};
+use anydb_kv::KvClient;
 
 use super::*;
 
@@ -31,12 +32,12 @@ pub(super) struct TargetFetchReq<'a> {
 ///
 /// The returned count reserves synthetic handles for a primary-key-less
 /// target, whose scan rows carry no storage handle of their own.
-pub(super) async fn target_input_exec(
-  ctx: &DmlExecCtx<'_>,
+pub(super) async fn target_input_exec<B: KvClient>(
+  ctx: &DmlExecCtx<'_, B>,
   table: &TableMeta,
   handle: ColId,
   filter_opt: Option<ExprId>,
-) -> PgResult<(Box<PhysExec>, usize)> {
+) -> PgResult<(Box<PhysExec<B>>, usize)> {
   let store_li = super::partition::collect_target_store_li(ctx.bridge, table, handle)?;
   let pk_col_li = pk_col_li(table).map_or_else(Vec::new, <[ColId]>::to_vec);
   let full = TableStore::new(table.clone(), handle)
@@ -135,8 +136,8 @@ pub(super) fn target_input_row_li(
 }
 
 /// Materializes every target row of one statement.
-pub(super) async fn load_dml_target_row_li(
-  txn: &mut SqlTxn,
+pub(super) async fn load_dml_target_row_li<B: KvClient>(
+  txn: &mut SqlTxn<B>,
   req: TargetFetchReq<'_>,
 ) -> PgResult<Vec<DmlTargetRow>> {
   let TargetFetchReq {
@@ -209,8 +210,8 @@ struct PushdownReq<'a> {
 ///
 /// Returns `None` when none of them applies, leaving the caller to choose a
 /// full scan.
-async fn load_dml_target_row_li_pushdown(
-  txn: &mut SqlTxn,
+async fn load_dml_target_row_li_pushdown<B: KvClient>(
+  txn: &mut SqlTxn<B>,
   req: PushdownReq<'_>,
 ) -> PgResult<Option<Vec<DmlTargetRow>>> {
   let PushdownReq {

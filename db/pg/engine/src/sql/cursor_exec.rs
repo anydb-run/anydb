@@ -1,8 +1,10 @@
 //! `DECLARE` / `FETCH` / `MOVE` / `CLOSE` cursor statements.
 
+use anydb_kv::KvClient;
+
 use super::{prelude::*, *};
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Materializes `DECLARE ... CURSOR FOR <query>` into the statement output.
   pub(super) async fn exec_declare(
     &mut self,

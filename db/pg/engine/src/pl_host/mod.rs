@@ -1,6 +1,6 @@
 //! Live asynchronous PL/pgSQL, trigger and SQL-routine execution host.
 //!
-//! `EmbedRoutineHost` implements [`anydb_sql_vm::RoutineHostSpi`] directly over
+//! `EmbedRoutineHost<B>` implements [`anydb_sql_vm::RoutineHostSpi`] directly over
 //! the session's live `SqlTxn`, GIN staging, GUC state and transition tables.
 //! Every statement binds through the real planner and executes through the
 //! regular `sql/exec`, `sql/dml` and `sql/ddl` entry points, so routine, trigger

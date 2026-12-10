@@ -1,29 +1,31 @@
 //! Inbound apply sink backed by one core TiKV client.
 
+use anydb_kv::KvClient;
+
 use super::*;
 
 type MappedRow = (Handle, Vec<(ColId, OwnedDatum)>);
 
 /// Storage binding of one inbound replication sink.
-pub struct InboundSinkStorage {
+pub struct InboundSinkStorage<B: KvClient = KvBackend> {
   /// Storage backend of the target database.
-  pub backend: KvBackend,
+  pub backend: B,
 }
 
 /// Applies replicated changes from a remote publisher straight into local
 /// [`TableStore`] with `txn_source = REPL_INBOUND_SOURCE` for loop avoidance.
-pub struct EmbedInboundSink {
-  backend: KvBackend,
+pub struct EmbedInboundSink<B: KvClient = KvBackend> {
+  backend: B,
   dir: Rc<RefCell<TenantCatalog>>,
   tenant_id: TenantId,
   db_id: DatabaseId,
-  active_txn: Option<SqlTxn>,
+  active_txn: Option<SqlTxn<B>>,
   txn_source: u64,
   oid_map: DynamicOidMap,
   rel_table: HashMap<u32, InboundRelation>,
   last_rel: Option<InboundRelation>,
-  tier2: Tier2State,
-  auto_id: Rc<AutoIdCache>,
+  tier2: Tier2State<B>,
+  auto_id: Rc<AutoIdCache<B>>,
 }
 
 /// Encodes the handle of an inbound row from its handle column type.
@@ -61,15 +63,15 @@ fn inbound_handle(meta: &TableMeta, val_li: &[(ColId, OwnedDatum)]) -> ReplResul
   replay_handle(meta, handle_col(meta), val_li)
 }
 
-impl EmbedInboundSink {
+impl<B: KvClient> EmbedInboundSink<B> {
   /// Creates an inbound sink targeting one `(tenant_id, db_id)` database.
   #[must_use]
   pub fn new(
-    storage: InboundSinkStorage,
+    storage: InboundSinkStorage<B>,
     dir: Rc<RefCell<TenantCatalog>>,
     tenant_id: TenantId,
     db_id: DatabaseId,
-    auto_id: Rc<AutoIdCache>,
+    auto_id: Rc<AutoIdCache<B>>,
   ) -> Self {
     Self {
       backend: storage.backend,
@@ -88,7 +90,7 @@ impl EmbedInboundSink {
 
   /// Attaches shared `Tier2State` so inbound writes route partitions and update GIN indexes.
   #[must_use]
-  pub fn with_tier2(mut self, tier2: Tier2State) -> Self {
+  pub fn with_tier2(mut self, tier2: Tier2State<B>) -> Self {
     self.tier2 = tier2;
     self
   }
@@ -308,14 +310,14 @@ impl EmbedInboundSink {
     })
   }
 
-  async fn begin_txn(&self, txn_source: u64) -> ReplResult<SqlTxn> {
+  async fn begin_txn(&self, txn_source: u64) -> ReplResult<SqlTxn<B>> {
     let cfg = SqlTxnCfg::new().with_txn_source(txn_source);
     SqlTxn::begin(self.backend.clone(), cfg)
       .await
       .map_err(|err| ReplError::Backend(err.to_string()))
   }
 
-  async fn ensure_txn(&mut self) -> ReplResult<&mut SqlTxn> {
+  async fn ensure_txn(&mut self) -> ReplResult<&mut SqlTxn<B>> {
     if self.active_txn.is_none() {
       let txn = self.begin_txn(self.txn_source).await?;
       self.active_txn = Some(txn);
@@ -462,7 +464,7 @@ impl EmbedInboundSink {
   }
 }
 
-impl InboundSink for EmbedInboundSink {
+impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
   async fn begin(&mut self, txn_source: u64) -> ReplResult<()> {
     self.txn_source = txn_source;
     if let Some(mut prev) = self.active_txn.take() {

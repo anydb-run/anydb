@@ -1,6 +1,7 @@
 //! In-memory PostgreSQL object ACLs, default privileges, and startup role defaults.
 
 use anydb_base::{DatabaseId, RoleId, SchemaId, TableId, TenantId};
+use anydb_kv::KvClient;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 
@@ -371,7 +372,7 @@ impl PgAclState {
   }
 }
 
-impl EngineCtx {
+impl<B: KvClient> EngineCtx<B> {
   /// Whether explicit table ACL enforcement is active for one database.
   #[doc(hidden)]
   #[inline]

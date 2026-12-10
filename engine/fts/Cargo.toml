@@ -19,6 +19,7 @@ anydb_autoid.workspace = true
 anydb_base.workspace = true
 anydb_fts_core.workspace = true
 anydb_index.workspace = true
+anydb_kv.workspace = true
 anydb_store.workspace = true
 roaring = "0.12.0"
 thiserror = "2.0.21"

@@ -12,7 +12,6 @@ use core::{
 };
 use std::rc::Rc;
 
-#[cfg(feature = "mock")]
 use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
   ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
@@ -24,7 +23,7 @@ use anydb_catalog::{
   TableKey, TableMeta, TenantPolicy,
 };
 use anydb_exec::AutoIdCache;
-use anydb_kv::KvBackend;
+use anydb_kv::{KvBackend, KvClient};
 #[cfg(feature = "mock")]
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_plan::{CatalogView, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
@@ -41,7 +40,6 @@ use crate::{acl::AclStore, error::Error};
 #[cfg(feature = "mock")]
 const MOCK_KEYSPACE: &str = "anydb";
 /// First physical table identifier accepted by the storage layer.
-#[cfg(feature = "mock")]
 const FIRST_PHYS_TABLE_ID: i64 = 1024;
 /// Name of the implicit primary key of a table declared without one.
 pub(crate) const IMPLICIT_PK_NAME: &str = "_rowid";
@@ -243,10 +241,10 @@ pub struct CreateTableReq<'a> {
 }
 
 /// One listener's shared storage handles.
-pub struct MariaDbEngine {
+pub struct MariaDbEngine<B: KvClient = KvBackend> {
   acl: RefCell<AclStore>,
-  catalog: Catalog<KvBackend>,
-  auto_id: Rc<AutoIdCache>,
+  catalog: Catalog<B>,
+  auto_id: Rc<AutoIdCache<B>>,
   dir: RefCell<Directory>,
   next_db: Cell<u64>,
   next_table: Cell<u64>,
@@ -264,8 +262,24 @@ impl MariaDbEngine {
     let cluster = MockCluster::new();
     let codec = cluster.codec(MOCK_KEYSPACE).ok()?;
     let backend = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone()));
+    let auto_client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
+    Self::try_from_backend(backend, auto_client)
+  }
+
+  /// Reports the storage engine unavailable in a production build.
+  #[cfg(not(feature = "mock"))]
+  pub const fn try_new() -> Option<Self> {
+    None
+  }
+}
+
+impl<B: KvClient> MariaDbEngine<B> {
+  /// Builds the engine over one injected catalog backend and auto-id client.
+  ///
+  /// Returns `None` only when the catalog or the auto-id cache rejects its
+  /// configuration.
+  pub fn try_from_backend(backend: B, auto_client: B) -> Option<Self> {
     let catalog = Catalog::new(backend).ok()?;
-    let auto_client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone()));
     let auto_store = TiKvAutoIdStore::new(auto_client);
     let auto_id = Rc::new(AutoIdCache::new(
       BoundedAutoIdCache::new(auto_store, AutoIdCfg::default()).ok()?,
@@ -282,12 +296,6 @@ impl MariaDbEngine {
     })
   }
 
-  /// Reports the storage engine unavailable in a production build.
-  #[cfg(not(feature = "mock"))]
-  pub const fn try_new() -> Option<Self> {
-    None
-  }
-
   /// Borrows the owned name table of this listener.
   pub fn directory(&self) -> Ref<'_, Directory> {
     self.dir.borrow()
@@ -301,7 +309,7 @@ impl MariaDbEngine {
 
   /// Shared storage backend of this listener.
   #[inline]
-  pub fn backend(&self) -> &KvBackend {
+  pub fn backend(&self) -> &B {
     self.catalog.backend()
   }
 
@@ -310,14 +318,14 @@ impl MariaDbEngine {
   /// # Errors
   ///
   /// Returns the storage failure of the backend.
-  pub async fn begin(&self) -> Result<SqlTxn, Error> {
+  pub async fn begin(&self) -> Result<SqlTxn<B>, Error> {
     SqlTxn::begin(self.catalog.backend().clone(), SqlTxnCfg::new())
       .await
       .map_err(|_| Error::Protocol("storage transaction failed"))
   }
 
   /// Shared auto-increment cache of this listener.
-  pub fn auto_id(&self) -> Rc<AutoIdCache> {
+  pub fn auto_id(&self) -> Rc<AutoIdCache<B>> {
     Rc::clone(&self.auto_id)
   }
 
@@ -667,121 +675,7 @@ impl MariaDbEngine {
 }
 
 /// Maps one catalog failure onto its native diagnostic.
-fn catalog_err(err: CatalogError) -> SqlErr {
-  SqlErr::internal(format!("catalog failure: {err}"))
-}
+mod util;
 
-/// Encodes the dialect type modifier of one column.
-fn type_mod(typmod: &TypeMod) -> i32 {
-  match typmod {
-    TypeMod::None => -1,
-    TypeMod::Length(len) => i32::try_from(*len).unwrap_or(-1),
-    TypeMod::PrecisionScale { precision, scale } => {
-      (i32::from(*precision) << 16) | i32::from(*scale)
-    }
-    TypeMod::MemberList(_) => -1,
-  }
-}
-
-/// Converts one literal `DEFAULT` expression into its stored datum.
-fn literal_datum(expr: &IrExpr) -> Option<OwnedDatum> {
-  match expr {
-    IrExpr::Null => Some(OwnedDatum::Null),
-    IrExpr::Bool(value) => Some(OwnedDatum::Bool(*value)),
-    IrExpr::Int(value) => Some(OwnedDatum::Int8(i64::try_from(*value).ok()?)),
-    IrExpr::Uint(value) => Some(OwnedDatum::Uint8(u64::try_from(*value).ok()?)),
-    IrExpr::Float(value) => Some(OwnedDatum::Float8(*value)),
-    IrExpr::Text(value) => Some(OwnedDatum::Text(value.clone())),
-    IrExpr::Bytea(value) => Some(OwnedDatum::Bytea(value.clone().into())),
-    _ => None,
-  }
-}
-
-/// Resolves the declared primary-key columns of one table definition.
-fn primary_key_col_li(constraint_li: &[TableConstraint], by_name: &[(ColId, &str)]) -> Vec<ColId> {
-  for constraint in constraint_li {
-    let TableConstraint {
-      kind: IrConstraintKind::PrimaryKey(column_li),
-      ..
-    } = constraint
-    else {
-      continue;
-    };
-    let mut out = Vec::with_capacity(column_li.len());
-    for ident in column_li {
-      if let Some((col_id, _)) = by_name
-        .iter()
-        .find(|(_, name)| name.eq_ignore_ascii_case(ident.as_str()))
-      {
-        out.push(*col_id);
-      }
-    }
-    if !out.is_empty() {
-      return out;
-    }
-  }
-  Vec::new()
-}
-
-/// Builds the primary-key constraint row of one table definition.
-fn primary_constraint(
-  constraint_li: &[TableConstraint],
-  by_name: &[(ColId, &str)],
-) -> Vec<ConstraintMeta> {
-  let col_li = primary_key_col_li(constraint_li, by_name);
-  if col_li.is_empty() {
-    return Vec::new();
-  }
-  vec![ConstraintMeta {
-    name: LocalHipStr::from("PRIMARY"),
-    pg_oid: 0,
-    kind: ConstraintKind::PrimaryKey,
-    conenforced: true,
-    conperiod: false,
-    col_li,
-    expr_raw: None,
-  }]
-}
-
-/// Builds one unique index per `UNIQUE` constraint.
-fn unique_index_li(
-  constraint_li: &[TableConstraint],
-  by_name: &[(ColId, &str)],
-  engine: &MariaDbEngine,
-) -> Vec<IndexMeta> {
-  let mut out = Vec::new();
-  for (pos, constraint) in constraint_li.iter().enumerate() {
-    let TableConstraint {
-      name,
-      kind: IrConstraintKind::Unique(column_li),
-    } = constraint
-    else {
-      continue;
-    };
-    let mut key_col_li = Vec::with_capacity(column_li.len());
-    for ident in column_li {
-      if let Some((col_id, _)) = by_name
-        .iter()
-        .find(|(_, item)| item.eq_ignore_ascii_case(ident.as_str()))
-      {
-        key_col_li.push(*col_id);
-      }
-    }
-    if key_col_li.is_empty() {
-      continue;
-    }
-    let index_name = match name {
-      Some(ident) => ident.as_str().to_owned(),
-      None => format!("uniq_{pos}"),
-    };
-    let mut index = IndexMeta::new(engine.next_index_id(), &index_name, 0, key_col_li);
-    index.unique = true;
-    out.push(index);
-  }
-  out
-}
-
-/// Resolves one object name to its unqualified relation name.
-pub(crate) fn object_name_tail(name: &ObjectName) -> &str {
-  name.part_li.last().map_or("", |ident| ident.as_str())
-}
+pub(crate) use util::object_name_tail;
+use util::*;

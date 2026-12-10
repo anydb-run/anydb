@@ -1,6 +1,7 @@
 //! PL/pgSQL routines, `DO` blocks and Tier-2 statements.
 
 use anydb_base::EngineKind;
+use anydb_kv::KvClient;
 use anydb_plpgsql::CallCfg;
 
 use super::{param::datum_from_text, prelude::*, tier2_lit::*, *};
@@ -28,7 +29,7 @@ pub(crate) struct SessionStmtTriggerReq<'a> {
   pub(crate) abort: &'a AbortToken,
 }
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Runs Tier-2 PL/pgSQL, `LISTEN`/`NOTIFY` and function/procedure registration.
   pub(super) async fn exec_tier2(&mut self, req: Tier2ExecReq<'_>) -> PgResult<bool> {
     let Tier2ExecReq {
@@ -557,14 +558,14 @@ impl EmbedSqlSession {
   /// Builds a live routine host over `txn_rc`.
   pub(super) async fn build_routine_host(
     &mut self,
-    txn_rc: Rc<Mutex<SqlTxn>>,
+    txn_rc: Rc<Mutex<SqlTxn<B>>>,
     auth: SessionIdentity,
     bypass_rls: bool,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> PgResult<EmbedRoutineHost> {
+  ) -> PgResult<EmbedRoutineHost<B>> {
     let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
-    Ok(EmbedRoutineHost::new(HostReq {
+    Ok(EmbedRoutineHost::<B>::new(HostReq::<B> {
       engine: Rc::clone(&self.engine),
       auth,
       login_role_name: self.login_auth.role_name.to_string(),
@@ -730,7 +731,7 @@ impl EmbedSqlSession {
 /// Parameter OIDs and output metadata inferred for one `SELECT pl_fn(...)` call.
 pub(super) type PlSelectDesc = (Rc<Vec<u32>>, Rc<Vec<String>>, Rc<Vec<SqlType>>);
 
-impl EmbedSqlSession {
+impl<B: KvClient> EmbedSqlSession<B> {
   /// Describes a top-level `SELECT pl_fn(...)` call for Extended Query `Parse`.
   pub(super) fn pl_select_describe(&self, text: &str) -> Option<PlSelectDesc> {
     if !is_simple_select_call(text) {

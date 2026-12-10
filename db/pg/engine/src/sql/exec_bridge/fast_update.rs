@@ -4,7 +4,7 @@ use core::time::Duration;
 
 use anydb_catalog::{GeneratedKind, SchemaFence};
 use anydb_exec::predicate_holds_env;
-use anydb_kv::KvError;
+use anydb_kv::{KvClient, KvError};
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
 use anydb_plan::{CatalogView, StmtKind};
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxnCfg};
@@ -43,10 +43,10 @@ impl fmt::Debug for PointUpdateFastPlan {
 
 impl PointUpdateFastPlan {
   /// Recognizes the single-table point-update shape and resolves its metadata.
-  pub(crate) fn build(
+  pub(crate) fn build<B: KvClient>(
     plan: &Rc<PlanIr>,
     catalog: &EmbedCatalog,
-    engine: &EngineCtx,
+    engine: &EngineCtx<B>,
     auth: &SessionIdentity,
   ) -> Option<Rc<Self>> {
     if plan.stmt_kind() != StmtKind::Update
@@ -188,8 +188,8 @@ fn fast_update_backoff(attempt: u32) -> Duration {
   Duration::from_millis(1u64 << attempt.min(3))
 }
 /// Executes a cached point update inside the statement transaction.
-pub(crate) async fn execute_point_update_fast(
-  ctx: &BridgeCtx<'_>,
+pub(crate) async fn execute_point_update_fast<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   fast: &PointUpdateFastPlan,
   plan: &Rc<PlanIr>,
   param_li: &[OwnedDatum],
@@ -239,8 +239,8 @@ pub(crate) async fn execute_point_update_fast(
   }
 }
 /// Locks the current row once and updates it inside an explicit transaction.
-async fn execute_update_locked(
-  ctx: &BridgeCtx<'_>,
+async fn execute_update_locked<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   fast: &PointUpdateFastPlan,
   plan_ref: &PlanRef<'_>,
   slot: &SlotValue,
@@ -275,8 +275,8 @@ async fn execute_update_locked(
 ///
 /// A retryable conflict replays through a pessimistic lock that re-evaluates
 /// the predicate against the latest committed row.
-async fn execute_update_optimistic(
-  ctx: &BridgeCtx<'_>,
+async fn execute_update_optimistic<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   fast: &PointUpdateFastPlan,
   plan_ref: &PlanRef<'_>,
   slot: &SlotValue,
@@ -344,8 +344,8 @@ async fn execute_update_optimistic(
 ///
 /// Every attempt starts from a fresh Read Committed transaction and rolls back
 /// before the bounded backoff, so a hot-key conflict leaves no lock behind.
-async fn execute_update_pessimistic(
-  ctx: &BridgeCtx<'_>,
+async fn execute_update_pessimistic<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   fast: &PointUpdateFastPlan,
   plan_ref: &PlanRef<'_>,
   slot: &SlotValue,
@@ -450,7 +450,7 @@ async fn execute_update_pessimistic(
   }
 }
 /// Starts a fresh pessimistic transaction for a conflict retry.
-async fn begin_fast_txn(ctx: &BridgeCtx<'_>) -> PgResult<SqlTxn> {
+async fn begin_fast_txn<B: KvClient>(ctx: &BridgeCtx<'_, B>) -> PgResult<SqlTxn<B>> {
   let cfg = SqlTxnCfg::new()
     .with_budget(ctx.budget)
     .with_isolation(IsolationLevel::ReadCommitted)
@@ -467,8 +467,8 @@ async fn begin_fast_txn(ctx: &BridgeCtx<'_>) -> PgResult<SqlTxn> {
 ///
 /// Assignments observe the original row, matching `SET a = b, b = a`; untouched
 /// columns move into the re-encoded row without cloning.
-fn apply_assignments(
-  ctx: &BridgeCtx<'_>,
+fn apply_assignments<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
   fast: &PointUpdateFastPlan,
   plan_ref: &PlanRef<'_>,
   slot: &SlotValue,

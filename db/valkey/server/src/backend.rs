@@ -9,8 +9,8 @@ use anydb_base::{
 use anydb_grpc::{GrpcCompression, GrpcCompressionCfg};
 pub use anydb_kv::TiKvClient;
 #[cfg(feature = "mock")]
-use anydb_kv::{KeyspaceCodec, KvBackend, MockCluster, MockTiKvClient};
-use anydb_kv::{PdClient, connect_transport, resolve_keyspace};
+use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
+use anydb_kv::{KvBackend, KvClient, PdClient, connect_transport, resolve_keyspace};
 #[cfg(feature = "mock")]
 use anydb_tenant::TiKvTenantStore;
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
@@ -279,53 +279,31 @@ pub async fn connect_tikv(cfg: &ValkeyTikvCfg) -> Result<ValkeyTikvConn> {
   })
 }
 
-/// Physical key-value client driving [`ValkeyStore`] commands.
-#[derive(Clone)]
-pub(crate) enum ValkeyDataStore {
-  TiKv(TiKvClient),
-  #[cfg(feature = "mock")]
-  Mock(MockTiKvClient),
-}
-
-/// Open [`ValkeyStore`] bound to a single tenant and logical database.
-pub(crate) enum StoreHandle {
-  TiKv(ValkeyStore<TiKvClient>),
-  #[cfg(feature = "mock")]
-  Mock(ValkeyStore<MockTiKvClient>),
-}
-
 /// Per-core store configuration shared by wire commands and Lua `redis.call`.
+///
+/// The client is a static generic, so the wire and Lua paths call the concrete
+/// backend directly and never dispatch through a storage enum.
 #[derive(Clone)]
-pub(crate) struct ValkeyBackend {
-  store: ValkeyDataStore,
+pub(crate) struct ValkeyBackend<B: KvClient = KvBackend> {
+  client: B,
   keyspace: ValkeyKeyspace,
   touched_db: RefCell<HashMap<TenantId, HashSet<u64>>>,
 }
 
-impl ValkeyBackend {
-  /// Wraps one live TiKV client and keyspace codec.
-  pub(crate) fn tikv(client: TiKvClient, keyspace: ValkeyKeyspace) -> Self {
+impl<B: KvClient> ValkeyBackend<B> {
+  /// Wraps one key-value client and keyspace codec.
+  pub(crate) fn new(client: B, keyspace: ValkeyKeyspace) -> Self {
     Self {
-      store: ValkeyDataStore::TiKv(client),
+      client,
       keyspace,
       touched_db: RefCell::new(HashMap::new()),
     }
   }
 
-  /// Wraps one mock TiKV cluster client for in-memory integration tests.
-  #[cfg(feature = "mock")]
-  pub(crate) fn mock(client: MockTiKvClient, keyspace: ValkeyKeyspace) -> Self {
-    Self {
-      store: ValkeyDataStore::Mock(client),
-      keyspace,
-      touched_db: RefCell::new(HashMap::new()),
-    }
-  }
-
-  /// Borrows the underlying key-value client variant.
+  /// Borrows the underlying key-value client.
   #[inline]
-  pub(crate) fn data_store(&self) -> &ValkeyDataStore {
-    &self.store
+  pub(crate) fn client(&self) -> &B {
+    &self.client
   }
 
   /// Records a logical database visited by `tenant_id`, returning whether it was newly seen.
@@ -355,40 +333,48 @@ impl ValkeyBackend {
   }
 
   /// Opens a [`ValkeyStore`] scoped to `(tenant_id, db_id)`.
-  pub(crate) fn open(&self, tenant_id: TenantId, db_id: DatabaseId) -> StoreResult<StoreHandle> {
+  pub(crate) fn open(&self, tenant_id: TenantId, db_id: DatabaseId) -> StoreResult<ValkeyStore<B>> {
     self.record_db(tenant_id, db_id);
-    match &self.store {
-      ValkeyDataStore::TiKv(client) => Ok(StoreHandle::TiKv(ValkeyStore::new(
-        client.clone(),
-        self.keyspace.clone(),
-        tenant_id,
-        db_id,
-      )?)),
-      #[cfg(feature = "mock")]
-      ValkeyDataStore::Mock(client) => Ok(StoreHandle::Mock(ValkeyStore::new(
-        client.clone(),
-        self.keyspace.clone(),
-        tenant_id,
-        db_id,
-      )?)),
-    }
+    ValkeyStore::new(self.client.clone(), self.keyspace.clone(), tenant_id, db_id)
   }
 }
 
-/// Dispatches an async block uniformly across [`StoreHandle`] variants without `dyn`.
-macro_rules! with_store {
-  ($handle:expr, $store:ident => $body:expr) => {
-    match $handle {
-      crate::backend::StoreHandle::TiKv($store) => $body,
-      #[cfg(feature = "mock")]
-      crate::backend::StoreHandle::Mock($store) => $body,
-    }
-  };
+impl ValkeyBackend<KvBackend> {
+  /// Wraps one live TiKV client and keyspace codec.
+  pub(crate) fn tikv(client: TiKvClient, keyspace: ValkeyKeyspace) -> Self {
+    Self::new(KvBackend::TiKv(client), keyspace)
+  }
+
+  /// Wraps one mock TiKV cluster client for in-memory integration tests.
+  #[cfg(feature = "mock")]
+  pub(crate) fn mock(client: MockTiKvClient, keyspace: ValkeyKeyspace) -> Self {
+    Self::new(KvBackend::Mock(client), keyspace)
+  }
 }
 
-pub(crate) use with_store;
+impl<B: KvClient> ValkeyServer<B> {
+  /// Attaches any static key-value client scoped to `keyspace`.
+  #[must_use]
+  pub fn with_backend(mut self, client: B, keyspace: ValkeyKeyspace) -> Self {
+    self.backend = Some(ValkeyBackend::new(client, keyspace));
+    self
+  }
 
-impl ValkeyServer {
+  /// Attaches any static key-value client scoped to `keyspace_id` and `prefix`.
+  #[must_use]
+  pub fn with_backend_prefix(self, client: B, keyspace_id: KeyspaceId, prefix: &str) -> Self {
+    self.with_backend(client, ValkeyKeyspace::new(keyspace_id, prefix))
+  }
+
+  /// Shares the active-session table across listeners on the same reactor.
+  #[must_use]
+  pub fn with_shared_active_table(mut self, active: Rc<ActiveSessionTable>) -> Self {
+    self.active = active;
+    self
+  }
+}
+
+impl ValkeyServer<KvBackend> {
   /// Attaches a shared in-memory mock TiKV cluster scoped to `prefix`.
   #[cfg(feature = "mock")]
   #[must_use]
@@ -398,7 +384,7 @@ impl ValkeyServer {
       KeyspaceCodec::new(mock.keyspace_id, prefix),
     );
     let keyspace = ValkeyKeyspace::new(mock.keyspace_id, prefix);
-    self.with_mock_store(client, keyspace)
+    self.with_backend(KvBackend::Mock(client), keyspace)
   }
 
   /// Attaches a live TiKV client scoped to `keyspace_id` and `prefix`.
@@ -406,12 +392,5 @@ impl ValkeyServer {
   pub fn with_tikv_prefix(self, client: TiKvClient, keyspace_id: KeyspaceId, prefix: &str) -> Self {
     let keyspace = ValkeyKeyspace::new(keyspace_id, prefix);
     self.with_tikv(client, keyspace)
-  }
-
-  /// Shares the active-session table across listeners on the same reactor.
-  #[must_use]
-  pub fn with_shared_active_table(mut self, active: Rc<ActiveSessionTable>) -> Self {
-    self.active = active;
-    self
   }
 }

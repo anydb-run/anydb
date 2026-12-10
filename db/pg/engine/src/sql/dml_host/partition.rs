@@ -1,12 +1,14 @@
 //! Partition child enumeration and row routing for DML statements.
 
+use anydb_kv::KvClient;
+
 use super::*;
 
 type TargetStoreSpec = (String, TableMeta, TableStore);
 
 /// Every leaf store a statement may read or write, including partition children.
-pub(super) fn collect_target_store_li(
-  bridge: &BridgeCtx<'_>,
+pub(super) fn collect_target_store_li<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   handle: ColId,
 ) -> PgResult<Vec<TargetStoreSpec>> {
@@ -50,8 +52,8 @@ pub(super) fn collect_target_store_li(
 }
 
 /// Routes one row down to its leaf partition and returns that child's store.
-pub(super) fn resolve_target_partition(
-  bridge: &BridgeCtx<'_>,
+pub(super) fn resolve_target_partition<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
   parent: &TableMeta,
   row: &[(ColId, OwnedDatum)],
 ) -> PgResult<(TableMeta, TableStore)> {
