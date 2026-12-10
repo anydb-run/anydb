@@ -33,6 +33,15 @@ fn increment_keeps_integer_precision() {
 }
 
 #[test]
+fn unrelated_edits_preserve_decimal_text() {
+  let engine = engine();
+  let number = "123456789012345678901234567890.5";
+  seed(&engine, b"k", &format!(r#"{{"t":true,"n":{number}}}"#));
+  assert_eq!(block_on(engine.toggle(b"k", "$.t")).unwrap(), Some(false));
+  assert_eq!(text(&engine, b"k", "$.n").as_deref(), Some(number));
+}
+
+#[test]
 fn integer_overflow_is_rejected() {
   let engine = engine();
   seed(&engine, b"k", r#"{"n":9223372036854775807}"#);
