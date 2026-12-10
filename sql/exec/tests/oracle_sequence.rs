@@ -1,4 +1,5 @@
 //! Oracle sequence session state and empty-string normalization.
+use core::num::NonZeroU32;
 use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
@@ -666,7 +667,7 @@ fn binder_sequence_metadata_reaches_the_executor() -> TestResult {
     let cluster = MockCluster::new();
     let (state, _) = distributed_state_pair(&cluster)?;
     let sequence = PlanSequenceMeta {
-      pg_oid: 1,
+      pg_oid: NonZeroU32::MIN,
       schema_id: SCHEMA_ID,
       name: LocalHipStr::from("SEQ"),
       start: 10,

@@ -1,3 +1,4 @@
+use core::num::NonZeroU32;
 use anydb_plan::SystemColumn;
 
 #[test]
@@ -7,7 +8,7 @@ fn pk_lookup_join_exec_handles_single_null_swap_and_residuals() -> TestResult {
     let cluster = MockCluster::new();
     let mut meta = table_meta();
     meta.constraint_li = vec![ConstraintMeta {
-      pg_oid: FIRST_USER_OID + 1,
+      pg_oid: NonZeroU32::new(FIRST_USER_OID + 1).expect("non-zero test OID"),
       name: "pk_users".into(),
       kind: ConstraintKind::PrimaryKey,
       col_li: vec![ColId::new(1)],

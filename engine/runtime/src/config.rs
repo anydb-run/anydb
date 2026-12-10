@@ -14,6 +14,8 @@ use crate::error::{Error, Result};
 
 /// Keyspace created by default, matching `core/base/src/scope.rs`.
 pub const DEFAULT_KEYSPACE: &str = "anydb";
+/// PD endpoint a configuration targets until an operator overrides it.
+pub const DEFAULT_PD_ENDPOINT: &str = "127.0.0.1:2379";
 /// One worker's operator memory budget: 64 MiB.
 pub const DEFAULT_WORK_MEM: usize = 64 * 1024 * 1024;
 /// Rows requested by the first coprocessor paging response.
@@ -117,7 +119,7 @@ pub struct ColdStoreCfg {
 /// Complete embedded engine configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnyDbConfig {
-  /// PD API endpoints; an empty list selects a local mock cluster.
+  /// PD API endpoints; at least one is required.
   pub pd_endpoint_li: Vec<String>,
   /// Keyspace name.
   pub keyspace: String,
@@ -164,11 +166,6 @@ pub struct AnyDbConfig {
   pub on_conflict_defer_autoid: bool,
   /// Transport security policy.
   pub tls_mode: TlsMode,
-  /// Whether `tls_mode` came from an explicit operator setting.
-  ///
-  /// Only an inferred mode may be promoted to `Allow` when a certificate pair
-  /// is present; `--tls-mode disabled` must stay disabled.
-  pub tls_mode_explicit: bool,
   /// Server certificate path.
   pub tls_cert: Option<PathBuf>,
   /// Server private key path.
@@ -193,7 +190,7 @@ impl Default for AnyDbConfig {
   #[inline]
   fn default() -> Self {
     Self {
-      pd_endpoint_li: Vec::new(),
+      pd_endpoint_li: vec![String::from(DEFAULT_PD_ENDPOINT)],
       keyspace: DEFAULT_KEYSPACE.to_owned(),
       keyspace_id: None,
       auto_create_keyspace: true,
@@ -215,7 +212,6 @@ impl Default for AnyDbConfig {
       autoid: AutoIdCfg::default(),
       on_conflict_defer_autoid: true,
       tls_mode: TlsMode::Disabled,
-      tls_mode_explicit: false,
       tls_cert: None,
       tls_key: None,
       plain_listen: None,
@@ -234,9 +230,12 @@ impl AnyDbConfig {
   ///
   /// # Errors
   ///
-  /// Returns [`Error::Config`] for an empty core count, an inverted paging
-  /// window or an invalid auto-increment cache.
-  pub fn validate(mut self) -> Result<Self> {
+  /// Returns [`Error::Config`] for an empty PD endpoint list, an empty core
+  /// count, an inverted paging window or an invalid auto-increment cache.
+  pub fn validate(self) -> Result<Self> {
+    if self.pd_endpoint_li.is_empty() {
+      return Err(Error::Config("pd_endpoint_li must not be empty".into()));
+    }
     if self.worker_core_cnt == 0 {
       return Err(Error::Config("worker_core_cnt must be at least one".into()));
     }
@@ -252,15 +251,6 @@ impl AnyDbConfig {
       return Err(Error::Config("keyspace must not be empty".into()));
     }
     self.autoid.validate()?;
-    // A configured certificate pair implies `Allow`; an explicit `Require`
-    // survives so a misconfigured deployment fails closed at startup.
-    if !self.tls_mode_explicit
-      && self.tls_mode == TlsMode::Disabled
-      && self.tls_cert.is_some()
-      && self.tls_key.is_some()
-    {
-      self.tls_mode = TlsMode::Allow;
-    }
     if self.tls_mode != TlsMode::Disabled && (self.tls_cert.is_none() || self.tls_key.is_none()) {
       return Err(Error::Config(
         "tls_cert and tls_key are required unless tls_mode is disabled".into(),
@@ -274,12 +264,6 @@ impl AnyDbConfig {
   #[must_use]
   pub fn keyspace_prefix(&self) -> &str {
     &self.keyspace
-  }
-
-  /// Whether the configuration targets the local deterministic cluster.
-  #[inline]
-  pub fn is_mock(&self) -> bool {
-    self.pd_endpoint_li.is_empty()
   }
 
   /// Total pinned cores, including the dedicated Infra core.

@@ -6,7 +6,7 @@
 //! wire protocol, so the PostgreSQL, MariaDB, Oracle and Valkey front ends all
 //! build on the same assembly.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, marker::PhantomData};
 use std::rc::Rc;
 
 use anydb_base::{EngineKind, KeyspaceSlot, LeaseOwnerId, Tso};
@@ -14,7 +14,7 @@ use anydb_catalog::Catalog;
 use anydb_cdc::PipelineCfg;
 use anydb_ddl::GcQueue;
 use anydb_kv::{
-  ClusterBackend, GcCoordinator, GcPd, KeyspaceCodec, KvClient, PdClient, TiKvClient, TiKvTransport,
+  ClusterBackend, GcCoordinator, GcPd, KvClient, PdClient, TiKvClient, TiKvTransport,
 };
 use anydb_net::{CancelHub, CancelPort, CancelRegistry};
 use anydb_tenant::{TenantPlane, TiKvTenantStore};
@@ -22,7 +22,7 @@ use anydb_usage::{TiKvUsageStore, UsageReceiver, UsageRollup, UsageSender, chann
 use ihash::{HashSet, HashSetExt};
 
 use super::{
-  cdc::{CdcFeedSpi, GrpcFeed, RuntimeCdcFeed, open_tikv_cdc},
+  cdc::{CdcFeedSpi, CdcOpen, GrpcFeed, RuntimeCdcFeed},
   gc::CatalogGcQueue,
   keyspace::CoreKeyspaceSet,
 };
@@ -33,15 +33,6 @@ use crate::{
 
 /// Tenant plane bound to one core's `<prefix>_sys` control plane.
 pub type CoreTenantPlane<B = TiKvClient> = TenantPlane<TiKvTenantStore<B>, TiKvTenantStore<B>>;
-
-/// Builds one CDC feed over a resolved keyspace view.
-///
-/// The runtime stores this factory instead of matching a storage enum, so a
-/// generic backend keeps its static dispatch and a caller can inject a source
-/// the engine does not know about. The feed body defaults to [`GrpcFeed`] and
-/// any static [`CdcFeedSpi`] implementation may replace it.
-pub type CdcFactory<B, S = GrpcFeed> =
-  fn(&B, &KeyspaceCodec, PipelineCfg) -> Result<RuntimeCdcFeed<S>>;
 
 /// Node-local cluster runtime shared by every engine front end.
 ///
@@ -69,8 +60,8 @@ pub struct CoreClusterRuntime<
   pub(crate) gc_queue: RefCell<CatalogGcQueue>,
   /// GC safe-point and barrier control plane.
   pub(crate) gc: Rc<G>,
-  /// Builder of a CDC feed over one resolved keyspace view.
-  pub(crate) cdc_factory: Option<CdcFactory<B, S>>,
+  /// Static CDC feed body selected by this runtime.
+  pub(crate) cdc: PhantomData<S>,
 }
 
 /// Cluster runtime of one [`ClusterBackend`] over one static CDC feed body.
@@ -122,7 +113,7 @@ impl CoreClusterRuntime<TiKvClient, PdClient, GrpcFeed> {
       usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
       gc_queue: RefCell::new(GcQueue::new()),
       gc,
-      cdc_factory: Some(open_tikv_cdc),
+      cdc: PhantomData,
     })
   }
 }
@@ -148,7 +139,7 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
       usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
       gc_queue: RefCell::new(GcQueue::new()),
       gc: Rc::new(gc),
-      cdc_factory: None,
+      cdc: PhantomData,
     })
   }
 
@@ -156,13 +147,6 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   #[must_use]
   pub fn with_real_pd(mut self, pd: Rc<PdClient>) -> Self {
     self.real_pd = Some(pd);
-    self
-  }
-
-  /// Attaches the CDC factory used by the open feed entry points.
-  #[must_use]
-  pub fn with_cdc_factory(mut self, factory: CdcFactory<B, S>) -> Self {
-    self.cdc_factory = Some(factory);
     self
   }
 
@@ -255,10 +239,7 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   /// Builds the GC coordinator of the control-plane keyspace.
   #[inline]
   pub fn gc_coordinator(&self) -> GcCoordinator {
-    GcCoordinator::new(
-      self.keyspace.sys_codec(),
-      u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
-    )
+    GcCoordinator::new(self.keyspace.sys_codec(), anydb_catalog::SYS_GC_LEASE_TABLE)
   }
 
   /// Builds one cross-core cancellation hub and its per-core ports.
@@ -303,7 +284,7 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   }
 }
 
-impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
+impl<B: KvClient, G: GcPd, S: CdcOpen<B>> CoreClusterRuntime<B, G, S> {
   /// Opens the control-plane metadata CDC feed.
   ///
   /// # Errors

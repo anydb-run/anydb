@@ -47,7 +47,10 @@ impl<B: KvClient> SqlTxn<B> {
     let mut overlay_lock_li: Vec<Vec<u8>> = Vec::new();
     let mut fetch_idx_li: Vec<usize> = Vec::new();
     for (slot, key) in unique_key_li.iter().enumerate() {
-      match self.overlay.get(key.as_slice()) {
+      match self
+        .write_ref()
+        .and_then(|state| state.overlay.get(key.as_slice()))
+      {
         Some(stack) => {
           let value = stack.last().and_then(|entry| entry.value.clone());
           overlay_value_li.push((slot, value));
@@ -242,7 +245,7 @@ impl<B: KvClient> SqlTxn<B> {
       }
       let keep = keep_li.is_none_or(|keep| keep.get(index).copied().unwrap_or(false));
       if serializable && keep {
-        self.read_key_li.insert(KeyBuf::from_slice(key));
+        self.write().read_key_li.insert(KeyBuf::from_slice(key));
       }
     }
   }

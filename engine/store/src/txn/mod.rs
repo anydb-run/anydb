@@ -19,7 +19,7 @@ pub(crate) mod types;
 use std::{mem::take, rc::Rc, time::Instant};
 
 use anydb_base::{TableId, TimeoutBudget, TimeoutKind};
-use anydb_catalog::{CatalogFence, SchemaFence, SchemaFenceSpi, SchemaValidator};
+use anydb_catalog::{SchemaFence, SchemaValidator, check_schema_fence};
 use anydb_kv::{KvClient, KvError, ReadMode, TiKvClient, TiKvTxn, TxnCfg, TxnMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::KeyBuf;
@@ -53,18 +53,51 @@ pub struct SqlTxn<B: KvClient = TiKvClient> {
   schema_fence_li: Vec<SchemaFence>,
   stmt_ts: Option<u64>,
   depth: u16,
-  savepoint_li: Vec<Savepoint>,
-  overlay: MutationOverlay,
-  overlay_log: Vec<HashSet<KeyBuf>>,
-  lock_mode: HashMap<KeyBuf, HeldLockMode>,
-  lock_mode_log: Vec<HashMap<KeyBuf, HeldLockMode>>,
-  first_locked_depth: HashMap<KeyBuf, u16>,
+  write: Option<Box<TxnWriteState>>,
+  savepoints: Option<Box<SavepointLog>>,
   notice_li: Vec<Notice>,
   usage: TxnUsageBuf,
+  outer_lock_lost: bool,
+}
+
+/// Lazily allocated write overlay, lock bookkeeping and serializable read set.
+struct TxnWriteState {
+  overlay: MutationOverlay,
+  lock_mode: HashMap<KeyBuf, HeldLockMode>,
+  first_locked_depth: HashMap<KeyBuf, u16>,
   read_key_li: HashSet<KeyBuf>,
   epoch_read_li: HashMap<KeyBuf, u64>,
   epoch_write_li: HashMap<KeyBuf, u16>,
-  outer_lock_lost: bool,
+}
+
+impl TxnWriteState {
+  fn new() -> Self {
+    Self {
+      overlay: MutationOverlay::new(),
+      lock_mode: HashMap::new(),
+      first_locked_depth: HashMap::new(),
+      read_key_li: HashSet::new(),
+      epoch_read_li: HashMap::new(),
+      epoch_write_li: HashMap::new(),
+    }
+  }
+}
+
+/// Lazily allocated savepoint stack and its per-depth undo logs.
+struct SavepointLog {
+  savepoint_li: Vec<Savepoint>,
+  overlay_log: Vec<HashSet<KeyBuf>>,
+  lock_mode_log: Vec<HashMap<KeyBuf, HeldLockMode>>,
+}
+
+impl SavepointLog {
+  fn new() -> Self {
+    Self {
+      savepoint_li: Vec::new(),
+      overlay_log: vec![HashSet::new()],
+      lock_mode_log: vec![HashMap::new()],
+    }
+  }
 }
 
 impl<B: KvClient> SqlTxn<B> {
@@ -109,19 +142,40 @@ impl<B: KvClient> SqlTxn<B> {
       schema_fence_li: cfg.schema_fence.into_iter().collect(),
       stmt_ts: None,
       depth: 0,
-      savepoint_li: Vec::new(),
-      overlay: MutationOverlay::new(),
-      overlay_log: vec![HashSet::new()],
-      lock_mode: HashMap::new(),
-      lock_mode_log: vec![HashMap::new()],
-      first_locked_depth: HashMap::new(),
+      write: None,
+      savepoints: None,
       notice_li: Vec::new(),
       usage: TxnUsageBuf::new(),
-      read_key_li: HashSet::new(),
-      epoch_read_li: HashMap::new(),
-      epoch_write_li: HashMap::new(),
       outer_lock_lost: false,
     }
+  }
+
+  /// Lazily allocates the write state of the first write or SSI read.
+  fn write(&mut self) -> &mut TxnWriteState {
+    self
+      .write
+      .get_or_insert_with(|| Box::new(TxnWriteState::new()))
+  }
+
+  /// Read-only view of the write state, absent until the first write.
+  fn write_ref(&self) -> Option<&TxnWriteState> {
+    self.write.as_deref()
+  }
+
+  /// Lazily allocates the savepoint stack of the first savepoint.
+  fn savepoints(&mut self) -> &mut SavepointLog {
+    self
+      .savepoints
+      .get_or_insert_with(|| Box::new(SavepointLog::new()))
+  }
+
+  /// Takes the buffered overlay out of the write state.
+  fn take_overlay(&mut self) -> MutationOverlay {
+    self
+      .write
+      .as_mut()
+      .map(|state| take(&mut state.overlay))
+      .unwrap_or_default()
   }
 
   /// Current PostgreSQL status marker.
@@ -208,10 +262,10 @@ impl<B: KvClient> SqlTxn<B> {
     &self.notice_li
   }
 
-  /// Buffered local writes.
+  /// Buffered local writes, absent until the first write.
   #[inline]
-  pub const fn overlay(&self) -> &MutationOverlay {
-    &self.overlay
+  pub fn overlay(&self) -> Option<&MutationOverlay> {
+    self.write_ref().map(|state| &state.overlay)
   }
 
   /// Savepoint-safe logical storage accounting.
@@ -235,7 +289,9 @@ impl<B: KvClient> SqlTxn<B> {
   /// Shallowest depth at which `key` acquired a pessimistic lock.
   #[inline]
   pub fn first_locked_depth(&self, key: &[u8]) -> Option<u16> {
-    self.first_locked_depth.get(key).copied()
+    self
+      .write_ref()
+      .and_then(|state| state.first_locked_depth.get(key).copied())
   }
 
   /// Whether a pipelined chunk already reached TiKV.
@@ -311,7 +367,7 @@ impl<B: KvClient> SqlTxn<B> {
         "pipelined flush requires an optimistic transaction without locks or savepoints",
       ));
     }
-    let overlay = take(&mut self.overlay);
+    let overlay = self.take_overlay();
     self.clear_log();
     for (key, stack) in &overlay {
       let Some(last) = stack.last() else {
@@ -421,10 +477,12 @@ impl<B: KvClient> SqlTxn<B> {
       {
         continue;
       }
-      CatalogFence::check_schema_fence(&self.backend, fence, self.budget).await?;
+      check_schema_fence(&self.backend, fence, self.budget).await?;
     }
     let start_ts = self.start_ts();
-    let has_read_set = !self.read_key_li.is_empty() || !self.epoch_read_li.is_empty();
+    let has_read_set = self
+      .write_ref()
+      .is_some_and(|state| !state.read_key_li.is_empty() || !state.epoch_read_li.is_empty());
     if self.isolation.is_serializable()
       && has_read_set
       && let Err(err) = self.validate_ssi(start_ts).await
@@ -433,19 +491,19 @@ impl<B: KvClient> SqlTxn<B> {
       return Err(err);
     }
     let written_li: HashSet<KeyBuf> = if self.isolation.is_serializable() {
-      self
-        .overlay
-        .keys()
-        .cloned()
-        .chain(
-          self
-            .txn
-            .state()
-            .flushed_key_li()
-            .iter()
-            .map(|key| KeyBuf::from_slice(key)),
-        )
-        .collect()
+      let mut out: HashSet<KeyBuf> = self
+        .write_ref()
+        .map(|state| state.overlay.keys().cloned().collect())
+        .unwrap_or_default();
+      out.extend(
+        self
+          .txn
+          .state()
+          .flushed_key_li()
+          .iter()
+          .map(|key| KeyBuf::from_slice(key)),
+      );
+      out
     } else {
       HashSet::new()
     };
@@ -460,7 +518,9 @@ impl<B: KvClient> SqlTxn<B> {
     let ssi_read_only = self.isolation.is_serializable()
       && write_n == 0
       && !has_flushed
-      && (!self.read_key_li.is_empty() || !self.epoch_read_li.is_empty());
+      && self
+        .write_ref()
+        .is_some_and(|state| !state.read_key_li.is_empty() || !state.epoch_read_li.is_empty());
     if write_n == 0 && !has_flushed && !ssi_read_only {
       return Ok(Some(self.finish_read_only(start_ts).await?));
     }
@@ -512,7 +572,8 @@ impl<B: KvClient> SqlTxn<B> {
     let buf = KeyBuf::from_slice(key);
     self.log_overlay(&buf);
     let depth = self.depth;
-    match self.overlay.get_mut(&buf) {
+    let state = self.write();
+    match state.overlay.get_mut(&buf) {
       Some(stack) => {
         if let Some(last) = stack.last_mut()
           && last.depth == depth
@@ -528,7 +589,7 @@ impl<B: KvClient> SqlTxn<B> {
         }
       }
       None => {
-        self.overlay.insert(
+        state.overlay.insert(
           buf,
           vec![OverlayEntry {
             depth,
@@ -548,7 +609,11 @@ impl<B: KvClient> SqlTxn<B> {
     if self.depth == 0 {
       return;
     }
-    if let Some(log) = self.overlay_log.get_mut(self.depth as usize) {
+    if let Some(log) = self
+      .savepoints
+      .as_deref_mut()
+      .and_then(|state| state.overlay_log.get_mut(self.depth as usize))
+    {
       log.insert(key.clone());
     }
   }
@@ -556,20 +621,23 @@ impl<B: KvClient> SqlTxn<B> {
   /// Grows the per-depth undo logs so `depth` exists.
   fn ensure_depth_log(&mut self, depth: u16) {
     let need = usize::from(depth).saturating_add(1);
-    while self.overlay_log.len() < need {
-      self.overlay_log.push(HashSet::new());
+    let state = self.savepoints();
+    while state.overlay_log.len() < need {
+      state.overlay_log.push(HashSet::new());
     }
-    while self.lock_mode_log.len() < need {
-      self.lock_mode_log.push(HashMap::new());
+    while state.lock_mode_log.len() < need {
+      state.lock_mode_log.push(HashMap::new());
     }
   }
 
   /// Drops every undo-log entry.
   fn clear_log(&mut self) {
-    self.overlay_log.clear();
-    self.overlay_log.push(HashSet::new());
-    self.lock_mode_log.clear();
-    self.lock_mode_log.push(HashMap::new());
+    if let Some(state) = self.savepoints.as_deref_mut() {
+      state.overlay_log.clear();
+      state.overlay_log.push(HashSet::new());
+      state.lock_mode_log.clear();
+      state.lock_mode_log.push(HashMap::new());
+    }
   }
 
   /// Restarts a fresh transaction after an implicit commit.
@@ -620,7 +688,7 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Moves the overlay into the TiKV write buffer.
   fn stage_overlay(&mut self) -> Result<usize> {
-    let overlay = take(&mut self.overlay);
+    let overlay = self.take_overlay();
     self.clear_log();
     let mut cnt = 0;
     for (key, stack) in &overlay {
@@ -642,14 +710,9 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Drops every local savepoint and read-set artefact.
   fn clear_local(&mut self) {
-    self.overlay.clear();
-    self.lock_mode.clear();
-    self.first_locked_depth.clear();
+    self.write = None;
+    self.savepoints = None;
     self.notice_li.clear();
-    self.read_key_li.clear();
-    self.epoch_read_li.clear();
-    self.epoch_write_li.clear();
-    self.savepoint_li.clear();
     // Fences guard the descriptor versions the finished transaction read. A
     // restarted transaction binds fresh descriptors, so the old fences must not
     // re-validate the post-DDL commit against a stale version.

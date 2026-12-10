@@ -1,6 +1,6 @@
 //! Distributed sequence allocation over the resident catalog view.
 
-use core::{cell::RefCell, future::Future};
+use core::{cell::RefCell, future::Future, num::NonZeroU32};
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
@@ -95,7 +95,7 @@ impl<B: KvClient> SequenceRuntime<B> {
     db_id: DatabaseId,
     schema_id: SchemaId,
     name: &str,
-    pg_oid: u32,
+    pg_oid: NonZeroU32,
   ) -> Result<(AutoIdKey, AutoIdKind)> {
     let owner = {
       let dir = self.dir.borrow();
@@ -114,7 +114,7 @@ impl<B: KvClient> SequenceRuntime<B> {
     match owner {
       Some((table, col_id)) => auto_id_key_for_column(&table, col_id),
       None => Ok((
-        AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid)?,
+        AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid.get())?,
         AutoIdKind::Int8,
       )),
     }

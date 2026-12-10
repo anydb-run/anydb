@@ -5,13 +5,13 @@
 //! zero-sized [`CatalogFence`] reads the latest descriptor from the caller's
 //! backend without a trait object or a cross-thread handle.
 
-use core::future::Future;
 use std::time::Instant;
 
 use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, TimeoutBudget};
 use anydb_kv::{GetReq, KvClient, ReadMode};
 
 use crate::{
+  codec::decode_table_version,
   error::{Error, Result},
   key::obj_key,
   model::TableMeta,
@@ -47,59 +47,49 @@ impl SchemaFence {
   }
 }
 
-/// Static schema fence consulted before a transaction publishes its writes.
+/// Reloads the descriptor at a fresh snapshot and rejects a stale version.
 ///
-/// The associated function keeps the check statically dispatched: the store
-/// names [`CatalogFence`] directly and never stores a boxed implementation.
-pub trait SchemaFenceSpi {
-  /// Reloads the descriptor at a fresh snapshot and rejects a stale version.
-  fn check_schema_fence<B: KvClient>(
-    backend: &B,
-    fence: &SchemaFence,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<()>>;
-}
-
-/// Catalog-backed implementation of [`SchemaFenceSpi`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CatalogFence;
-
-impl SchemaFenceSpi for CatalogFence {
-  async fn check_schema_fence<B: KvClient>(
-    backend: &B,
-    fence: &SchemaFence,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    let ts = backend.tso().await?;
-    let key = obj_key(
-      fence.tenant_id.get(),
-      fence.db_id.get(),
-      fence.schema_id.get(),
-      fence.table_id.get(),
-    );
-    let raw = backend
-      .get(GetReq {
-        key_li: vec![key],
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(REQUEST_SOURCE.into()),
-      })
-      .await?
-      .into_iter()
-      .next()
-      .flatten()
-      .ok_or(Error::FenceTableMissing(fence.table_id))?;
-    let actual = TableMeta::decode(&raw)?.table_version;
-    if actual == fence.version {
-      Ok(())
-    } else {
-      Err(Error::SchemaFence {
-        table_id: fence.table_id,
-        expected: fence.version,
-        actual,
-      })
-    }
+/// The check is a free static function, so the store calls it directly without
+/// a trait object or a single-implementation wrapper trait.
+///
+/// # Errors
+///
+/// Returns the timestamp, read or decode failure, or [`Error::SchemaFence`]
+/// when the descriptor moved past the planned version.
+pub async fn check_schema_fence<B: KvClient>(
+  backend: &B,
+  fence: &SchemaFence,
+  budget: TimeoutBudget,
+) -> Result<()> {
+  let ts = backend.tso().await?;
+  let key = obj_key(
+    fence.tenant_id.get(),
+    fence.db_id.get(),
+    fence.schema_id.get(),
+    fence.table_id.get(),
+  );
+  let raw = backend
+    .get(GetReq {
+      key_li: vec![key],
+      ts,
+      mode: ReadMode::Leader,
+      budget,
+      now: Instant::now(),
+      request_source: Some(REQUEST_SOURCE.into()),
+    })
+    .await?
+    .into_iter()
+    .next()
+    .flatten()
+    .ok_or(Error::FenceTableMissing(fence.table_id))?;
+  let actual = decode_table_version(&raw)?;
+  if actual == fence.version {
+    Ok(())
+  } else {
+    Err(Error::SchemaFence {
+      table_id: fence.table_id,
+      expected: fence.version,
+      actual,
+    })
   }
 }

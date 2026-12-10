@@ -95,7 +95,8 @@ mod table;
 pub(crate) use datum::{decode_datum, encode_datum};
 pub(crate) use meta::{decode_database, decode_meta_object, encode_database, encode_meta_object};
 pub(crate) use table::{
-  decode_table_meta, decode_table_meta_ext, encode_table_meta, encode_table_meta_with_ext,
+  decode_table_meta, decode_table_meta_ext, decode_table_version, encode_table_meta,
+  encode_table_meta_with_ext,
 };
 
 /// Reads one boolean byte.

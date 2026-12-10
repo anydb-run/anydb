@@ -123,8 +123,8 @@ pub(super) fn depend_row_li<S: MetaSource>(
   ctx: &SysContext,
   scope_li: &[Scope],
 ) -> Vec<Row> {
-  let oid_map = snapshot_oid_map(source, ctx);
   let mut row_li = Vec::new();
+  let oid_map = snapshot_oid_map(source, ctx);
   for scope in scope_li {
     let mut table_index = 0;
     while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
@@ -172,13 +172,12 @@ pub(super) fn depend_row_li<S: MetaSource>(
 /// One `pg_statio_all_sequences` row per visible sequence.
 pub(super) fn statio_sequence_row_li<S: MetaSource>(source: &S, ctx: &SysContext) -> Vec<Row> {
   let mut row_li = Vec::new();
-  let oid_map = snapshot_oid_map(source, ctx);
   for (tenant, db) in ctx.scope_li(source) {
     let scope = Scope { tenant, db };
     let mut index = 0;
     while let Some(sequence) = source.sequence_at(tenant, db, index) {
       row_li.push(vec![
-        datum::oid(sequence_oid(&sequence, scope, index, &oid_map)),
+        datum::oid(sequence_oid(&sequence)),
         datum::text(schema_name_for(source, scope, sequence.schema_id)),
         datum::text(sequence.name.as_str()),
         datum::int(0),

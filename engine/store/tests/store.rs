@@ -319,7 +319,7 @@ fn failed_index_evaluation_leaves_no_partial_row_or_usage() -> TestResult {
     let store = TableStore::new(meta, ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     assert!(store.insert(&mut txn, &Handle::Int(1), &row_a()).is_err());
-    assert!(txn.overlay().is_empty());
+    assert!(txn.overlay().is_none_or(|overlay| overlay.is_empty()));
     assert!(txn.usage_pending().is_zero());
     txn.rollback().await?;
     Ok::<(), Box<dyn error::Error>>(())

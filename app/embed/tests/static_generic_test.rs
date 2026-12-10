@@ -7,9 +7,9 @@
 use std::{any::type_name, error, rc::Rc};
 
 use anydb::{
-  AnyDbConfig, AnyDbInstance, CdcFactory, CdcFeedSpi, ClusterRuntimeOf, EmbedReplBackend,
-  EmbedSqlSession, EngineCtx, KeyspaceSetOf, PgTenantAuth, SessionHandle, TikvOpener,
-  mariadb_server, runtime::GrpcFeed, session_identity,
+  AnyDbConfig, AnyDbInstance, CdcFeedSpi, ClusterRuntimeOf, EmbedReplBackend, EmbedSqlSession,
+  EngineCtx, KeyspaceSetOf, PgTenantAuth, SessionHandle, TikvOpener, mariadb_server,
+  runtime::GrpcFeed, session_identity,
 };
 use anydb_base::{
   DatabaseId, EngineKind, RoleId, RoleScope, SqlDiag, TenantId, TimeoutBudget, TimeoutCeiling,
@@ -64,7 +64,6 @@ fn pg_err(diag: Box<SqlDiag>) -> Box<dyn error::Error> {
 fn facade_exports_static_generic_seams() {
   let _ = type_name::<ClusterRuntimeOf<TikvCluster>>();
   let _ = type_name::<KeyspaceSetOf<TikvCluster>>();
-  let _: Option<CdcFactory<MockTiKvClient>> = None;
   let _ = assert_feed::<GrpcFeed> as fn();
   let _ = assert_feed::<MockCdcFeed> as fn();
 }
@@ -209,7 +208,7 @@ fn facade_runs_pg_session_and_generic_opener() -> TestResult {
     assert_eq!(out.row_li[0][0].as_deref(), Some(b"1".as_slice()));
 
     let mut opener: TikvOpener<MockTiKvClient, MockCdcFeed, MockCluster> =
-      TikvOpener::with_cdc_and_gc(Rc::clone(&engine), None, Some(Rc::new(cluster.clone())));
+      TikvOpener::with_gc(Rc::clone(&engine), Some(Rc::new(cluster.clone())));
     let opened = opener.open_session(&identity, true).await.map_err(pg_err)?;
     assert_eq!(opened.auth().role_name.as_str(), "root");
     let repl = opener.open_repl(&identity).await.map_err(pg_err)?;

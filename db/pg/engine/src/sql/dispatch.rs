@@ -224,7 +224,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           let mut txn_start_ts = 0_u64;
           if let Some(rc) = txn_rc.as_ref() {
             let guard = rc.lock().await;
-            overlay_empty = guard.overlay().is_empty();
+            overlay_empty = guard.overlay().is_none_or(|overlay| overlay.is_empty());
             txn_start_ts = guard.start_ts();
           }
           let ddl_effect = Rc::new(RefCell::new(EvalEffect::default()));

@@ -6,6 +6,8 @@
 //! and [`PgSysCatalog`] injects it through the `anydb_plan` SPI. Keeping the
 //! definitions here leaves `sql/plan` free of PostgreSQL catalog tables.
 
+use core::num::NonZeroU32;
+
 use anydb_base::{ColId, RoleId, SchemaId, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_plan::{OFFLINE_DB_ID, OFFLINE_TENANT_ID, SysCatalogProvider, TableSnapshot};
@@ -45,13 +47,11 @@ pub fn virtual_relation(schema: &str, name: &str) -> Option<TableSnapshot> {
         .saturating_add(VIRTUAL_CONSTRAINT_BASE)
         .saturating_add(spec.oid.saturating_mul(VIRTUAL_CONSTRAINT_STRIDE))
         .saturating_add(col_id.get());
-      constraint_li.push(
-        ConstraintMeta::not_null(
-          &format!("{}_{}_not_null", spec.name, col.name),
-          vec![col_id],
-        )
-        .with_pg_oid(con_oid),
-      );
+      constraint_li.push(ConstraintMeta::not_null(
+        &format!("{}_{}_not_null", spec.name, col.name),
+        NonZeroU32::new(con_oid)?,
+        vec![col_id],
+      ));
     }
     column_li.push(column);
   }

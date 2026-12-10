@@ -235,7 +235,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           let pos = self.scope_li.get(scope).copied()?;
           match self.source.sequence_at(pos.tenant, pos.db, index) {
             Some(sequence) => (
-              Some(self.sequence_row(kind, pos, &sequence, index, &self.oid_map)),
+              Some(self.sequence_row(kind, pos, &sequence)),
               State::Sequence {
                 kind,
                 scope,
@@ -532,10 +532,8 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
     kind: CatalogKind,
     scope: Scope,
     sequence: &SequenceMeta,
-    index: usize,
-    oid_map: &DerivedOidMap,
   ) -> Row {
-    let oid = sequence_oid(sequence, scope, index, oid_map);
+    let oid = sequence_oid(sequence);
     sequence_row_for(kind, self.source, self.ctx, scope, sequence, oid)
   }
 }

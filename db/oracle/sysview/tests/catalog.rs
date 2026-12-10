@@ -1,3 +1,5 @@
+use core::num::NonZeroU32;
+
 use anydb_base::{
   ColId, DatabaseId, IndexId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
 };
@@ -27,7 +29,7 @@ fn table_meta() -> TableMeta {
     foreign_key_li: Vec::new(),
     constraint_li: vec![ConstraintMeta {
       name: "PK_EMP".into(),
-      pg_oid: 43,
+      pg_oid: NonZeroU32::new(43).expect("non-zero test OID"),
       kind: ConstraintKind::PrimaryKey,
       conenforced: true,
       conperiod: false,

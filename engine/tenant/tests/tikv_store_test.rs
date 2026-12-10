@@ -1,4 +1,6 @@
 //! Durable `<prefix>_sys` loader and cross-node quota slices.
+
+pub mod support;
 use std::error;
 
 use anydb_base::{
@@ -8,10 +10,10 @@ use anydb_base::{
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_tenant::{
   ConnLeaseScope, ConnLeaseStore, EnabledEngineSet, EngineAllocation, Error, LeaseReq,
-  LocalLeaseStore, PlatformRoleBinding, TenantLoader, TenantMeta, TenantRole, TenantSnapshot,
-  TiKvTenantStore,
+  PlatformRoleBinding, TenantLoader, TenantMeta, TenantRole, TenantSnapshot, TiKvTenantStore,
 };
 use hio::MockRuntime;
+use support::*;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 

@@ -203,7 +203,7 @@ fn spawn_listener(
   let listener = NetListener::bind_tcp(core, addr, listener_cfg()).map_err(Error::Net)?;
   let hook = server.hook();
   let worker_stop = stop.clone();
-  let mut core = CoreServer::with_hook(listener, server, hook, core_cfg(), worker_stop.clone())
+  let mut core = CoreServer::build(listener, server, hook, core_cfg(), worker_stop.clone())
     .map_err(Error::Net)?;
   stat_li.borrow_mut().push(core.stat());
   Ok(spawn_local(async move {

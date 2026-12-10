@@ -7,7 +7,7 @@
 //! same snapshot instead of tearing at a page boundary.
 
 use core::ops::Bound;
-use std::{mem::take, time::Instant};
+use std::time::Instant;
 
 use anydb_base::TimeoutBudget;
 use anydb_kv::{GetReq, KvClient, KvError, ReadMode, ScanReq};
@@ -87,9 +87,10 @@ impl<B: KvClient> SqlTxn<B> {
   pub fn is_autocommit_read_pristine(&self) -> bool {
     self.state == TxnStateTag::Active
       && self.isolation.is_read_committed()
-      && self.overlay.is_empty()
+      && self
+        .write_ref()
+        .is_none_or(|state| state.overlay.is_empty() && state.lock_mode.is_empty())
       && !self.txn.state().flushed
-      && self.lock_mode.is_empty()
       && self.notice_li.is_empty()
   }
 
@@ -132,7 +133,10 @@ impl<B: KvClient> SqlTxn<B> {
   /// can race the key and a leader read is exact.
   #[inline]
   fn key_read_mode(&self, key: &[u8]) -> ReadMode {
-    if self.lock_mode.contains_key(key) {
+    if self
+      .write_ref()
+      .is_some_and(|state| state.lock_mode.contains_key(key))
+    {
       ReadMode::Leader
     } else {
       self.stmt_read_mode()
@@ -144,7 +148,10 @@ impl<B: KvClient> SqlTxn<B> {
     let mut locked_pos_li = Vec::new();
     let mut free_pos_li = Vec::new();
     for (position, key) in key_li.iter().enumerate() {
-      if self.lock_mode.contains_key(key.as_slice()) {
+      if self
+        .write_ref()
+        .is_some_and(|state| state.lock_mode.contains_key(key.as_slice()))
+      {
         locked_pos_li.push(position);
       } else {
         free_pos_li.push(position);
@@ -232,7 +239,7 @@ impl<B: KvClient> SqlTxn<B> {
   /// Reads one key through the overlay and the transaction snapshot.
   pub async fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
     self.guard()?;
-    if let Some(stack) = self.overlay.get(key)
+    if let Some(stack) = self.write_ref().and_then(|state| state.overlay.get(key))
       && let Some(last) = stack.last()
     {
       return Ok(last.value.clone());
@@ -246,7 +253,7 @@ impl<B: KvClient> SqlTxn<B> {
       self.settle(result)?
     };
     if self.isolation.is_serializable() {
-      self.read_key_li.insert(KeyBuf::from_slice(key));
+      self.write().read_key_li.insert(KeyBuf::from_slice(key));
     }
     Ok(value)
   }
@@ -278,7 +285,10 @@ impl<B: KvClient> SqlTxn<B> {
     let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(key_li.len());
     let mut missing_pos_li = Vec::with_capacity(key_li.len());
     for (position, key) in key_li.iter().enumerate() {
-      match self.overlay.get(key.as_slice()) {
+      match self
+        .write_ref()
+        .and_then(|state| state.overlay.get(key.as_slice()))
+      {
         Some(stack) => out.push(stack.last().and_then(|entry| entry.value.clone())),
         None => {
           out.push(None);
@@ -340,6 +350,7 @@ impl<B: KvClient> SqlTxn<B> {
     if self.isolation.is_serializable() {
       for &position in &missing_pos_li {
         self
+          .write()
           .read_key_li
           .insert(KeyBuf::from_slice(&key_li[position]));
       }
@@ -407,9 +418,11 @@ impl<B: KvClient> SqlTxn<B> {
     self.settle(tracked)?;
     let cap = scan_cap(limit);
     let page = scan_page(cap);
-    let overlay = take(&mut self.overlay);
+    let overlay = self.take_overlay();
     let result = self.scan_forward(&overlay, begin, end, cap, page).await;
-    self.overlay = overlay;
+    if let Some(state) = self.write.as_mut() {
+      state.overlay = overlay;
+    }
     self.settle(result)
   }
 
@@ -437,11 +450,13 @@ impl<B: KvClient> SqlTxn<B> {
     self.settle(tracked)?;
     let cap = scan_cap(limit);
     let page = scan_page(cap);
-    let overlay = take(&mut self.overlay);
+    let overlay = self.take_overlay();
     let result = self
       .scan_reverse_inner(&overlay, begin, end, cap, page)
       .await;
-    self.overlay = overlay;
+    if let Some(state) = self.write.as_mut() {
+      state.overlay = overlay;
+    }
     self.settle(result)
   }
 

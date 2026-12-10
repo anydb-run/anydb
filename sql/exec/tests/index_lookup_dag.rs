@@ -1,5 +1,6 @@
 //! Pushed `IndexScan` plan of the streaming index side.
 
+use core::num::NonZeroU32;
 use std::{error, rc::Rc};
 
 use anydb_base::{
@@ -44,7 +45,7 @@ fn table_meta(pk_col_li: Vec<ColId>, scope_id: Option<anydb_base::ScopeId>) -> T
     ],
     constraint_li: vec![ConstraintMeta {
       name: "t_pkey".into(),
-      pg_oid: FIRST_USER_OID + 1,
+      pg_oid: NonZeroU32::new(FIRST_USER_OID + 1).expect("non-zero test OID"),
       kind: ConstraintKind::PrimaryKey,
       conenforced: true,
       conperiod: false,

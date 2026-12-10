@@ -145,10 +145,14 @@ impl UsageRollup {
       tenant_hourly_pending: HashMap::new(),
       tenant_daily_pending: HashMap::new(),
       tenant_hourly_total: HashMap::new(),
-      realtime: bounded_default(),
-      recent_hourly: bounded_default(),
-      recent_daily: bounded_default(),
-      internal_realtime: bounded_default(),
+      realtime: BoundedLru::new(DEFAULT_USAGE_CAP)
+        .expect("DEFAULT_USAGE_CAP is inside the LRU range"),
+      recent_hourly: BoundedLru::new(DEFAULT_USAGE_CAP)
+        .expect("DEFAULT_USAGE_CAP is inside the LRU range"),
+      recent_daily: BoundedLru::new(DEFAULT_USAGE_CAP)
+        .expect("DEFAULT_USAGE_CAP is inside the LRU range"),
+      internal_realtime: BoundedLru::new(DEFAULT_USAGE_CAP)
+        .expect("DEFAULT_USAGE_CAP is inside the LRU range"),
       max_pending_bucket: DEFAULT_USAGE_CAP,
       dropped_pending_cnt: 0,
     }
@@ -595,25 +599,6 @@ where
   K: Eq + Hash + 'static,
 {
   BoundedLru::new(cap).map_err(|_| Error::Capacity { cap })
-}
-
-/// Creates the counter LRU of the zero-argument constructor.
-///
-/// `DEFAULT_USAGE_CAP` is a compile-time constant inside the range the shared
-/// LRU accepts, so the first attempt always succeeds. The halving fallback only
-/// keeps this constructor panic-free and the window bounded if that constant
-/// ever changes.
-fn bounded_default<K>() -> CounterLru<K>
-where
-  K: Eq + Hash + 'static,
-{
-  let mut cap = DEFAULT_USAGE_CAP.clamp(1, MAX_LRU_CAP - 1);
-  loop {
-    if let Ok(lru) = BoundedLru::new(cap) {
-      return lru;
-    }
-    cap = (cap / 2).max(1);
-  }
 }
 
 /// Rebuilds the incremental tenant hourly sum after a prune.

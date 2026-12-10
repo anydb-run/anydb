@@ -8,12 +8,12 @@ use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchRouter, WatchWorker};
 use anydb_ddl::{GcAdvance, GcQueue};
 use anydb_engine_spi::UsageSinkSpi;
-use anydb_kv::{GcCoordinator, KvClient};
+use anydb_kv::{GcCoordinator, KvClient, TiKvClient};
 use anydb_pg_proto::ServerSecret;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
   AnyDbConfig, Error, Result,
-  runtime::{advance_gc_with_pd, coalesce_batch_invalidation_li},
+  runtime::{CdcFeedSpi, CdcOpen, GrpcFeed, advance_gc_with_pd, coalesce_batch_invalidation_li},
 };
 use anydb_usage::{
   DAY_MS, DEFAULT_FLUSH_DRAIN_LIMIT, HOUR_MS, UsageReceiver, UsageSender, channel_pair,
@@ -225,7 +225,7 @@ where
   W: Fn(usize, Rc<EngineCtx>, InvalidationRx) -> Fut + Sync,
   Fut: Future<Output = CoreResult<(), String>>,
 {
-  run_topology_with_boot(
+  run_topology_with_boot::<TiKvClient, GrpcFeed, _, _, _, _>(
     cfg,
     TopologyRuntime {
       plugin_set,
@@ -247,7 +247,7 @@ where
 /// # Errors
 ///
 /// Returns a configuration, topology, engine, watcher or worker failure.
-pub fn run_topology_with_boot<B, Boot, Bf, W, Fut>(
+pub fn run_topology_with_boot<B, S, Boot, Bf, W, Fut>(
   cfg: AnyDbConfig,
   runtime: TopologyRuntime<'_, Boot>,
   stop: &StopRx,
@@ -256,6 +256,7 @@ pub fn run_topology_with_boot<B, Boot, Bf, W, Fut>(
 ) -> Result<Vec<CoreBoot>>
 where
   B: KvClient,
+  S: CdcFeedSpi + CdcOpen<B>,
   Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
   Bf: Future<Output = Result<EngineCtx<B>>>,
   W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
@@ -319,7 +320,7 @@ where
           origin_wake: &origin_wake,
           origin_state: &origin_state,
         };
-        Box::pin(infra_core(cfg, &input, boot_engine)).await
+        Box::pin(infra_core::<B, S, _, _>(cfg, &input, boot_engine)).await
       } else {
         let channel = SqlChannel {
           usage: usage_sender,
@@ -528,13 +529,14 @@ fn drain_source_invalidation<B: KvClient>(
 }
 
 /// Runs the dedicated Infra core until the stop channel closes.
-async fn infra_core<B, Boot, Bf>(
+async fn infra_core<B, S, Boot, Bf>(
   cfg: &AnyDbConfig,
   input: &InfraInput<'_>,
   boot: &Boot,
 ) -> CoreResult<(), String>
 where
   B: KvClient,
+  S: CdcFeedSpi + CdcOpen<B>,
   Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
   Bf: Future<Output = Result<EngineCtx<B>>>,
 {
@@ -605,7 +607,7 @@ where
   let backend = engine.kv_backend();
   let keyspace_id = engine.keyspace.id().get();
   let mut cdc_checkpoint = start_ts.get();
-  let mut cdc = cdc::build_feed(cfg, &engine, start_ts, engine.cdc_factory());
+  let mut cdc = cdc::build_feed::<B, S>(cfg, &engine, start_ts);
   let receiver = input
     .usage_recv
     .try_recv()
@@ -669,7 +671,7 @@ where
         );
         let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
         let _ = watch.publish_invalidation(InvalidationKey::All, ts);
-        cdc = cdc::build_feed(cfg, &engine, ts, engine.cdc_factory());
+        cdc = cdc::build_feed::<B, S>(cfg, &engine, ts);
       }
     }
     drain_source_invalidation(input.source, &engine, &mut watch);

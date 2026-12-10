@@ -39,7 +39,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
     };
     let (overlay_empty, txn_start_ts) = {
       let guard = txn_rc.lock().await;
-      (guard.overlay().is_empty(), guard.start_ts())
+      (
+        guard.overlay().is_none_or(|overlay| overlay.is_empty()),
+        guard.start_ts(),
+      )
     };
     let effect = Rc::new(RefCell::new(EvalEffect::default()));
     effect

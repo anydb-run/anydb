@@ -19,7 +19,7 @@ use anydb_pg_proto::PgResult;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
   AnyDbConfig, Error, Result, RuntimeCdcFeed,
-  runtime::{CdcFactory, CdcFeedSpi, GrpcFeed, advance_gc_with_pd, coalesce_batch_invalidation_li},
+  runtime::{CdcFeedSpi, CdcOpen, GrpcFeed, advance_gc_with_pd, coalesce_batch_invalidation_li},
 };
 use anydb_tenant::{TenantMeta, TenantRole};
 use anydb_usage::{
@@ -173,8 +173,6 @@ pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: 
   control_rx: AsyncRx<mpsc::Ring<WorkerReq>>,
   /// Catalog CDC feed of the Infra core.
   cdc: Option<RuntimeCdcFeed<S>>,
-  /// Ordered CDC source used to rebuild the Infra feed.
-  cdc_factory: Option<CdcFactory<B, S>>,
   /// GC control-plane source of this instance.
   ///
   /// The concrete boot path installs the PD client; a purely injected engine
@@ -218,9 +216,8 @@ impl AnyDbInstance<TiKvClient, GrpcFeed, PdClient> {
     // Capture the feed start before any database is loaded lazily, so an
     // object event committed between boot and the first load is replayed.
     let cdc_start_ts = Tso::new(engine.tso.tso().await?);
-    let factory = engine.cdc_factory();
     let gc = engine.gc.clone();
-    Self::from_engine(cfg, engine, plugin_set, cdc_start_ts, factory, gc).await
+    Self::from_engine(cfg, engine, plugin_set, cdc_start_ts, gc).await
   }
 }
 
@@ -228,8 +225,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   /// Boots an embedded instance over an already built static engine.
   ///
   /// The caller owns engine construction, so an injected backend never has to
-  /// be expressed as a storage enum. The ordered CDC factory and the GC source
-  /// are injected the same way.
+  /// be expressed as a storage enum. The GC source is injected the same way.
   ///
   /// # Errors
   ///
@@ -241,9 +237,11 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     engine: EngineCtx<B>,
     plugin_set: &PluginSet,
     cdc_start_ts: Tso,
-    cdc_factory: Option<CdcFactory<B, S>>,
     gc: Option<Rc<G>>,
-  ) -> Result<Self> {
+  ) -> Result<Self>
+  where
+    S: CdcOpen<B>,
+  {
     let cfg = cfg.validate()?;
     let guard = SingletonGuard::acquire()?;
     let core_li = select_core_li(&cfg)?;
@@ -276,7 +274,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     let usage_collector = usage_receiver.into_collector(u64::from(engine.node_id), unix_now_ms());
     let usage_store = engine.usage_store()?;
     let (control_tx, control_rx) = mpsc::bounded_async(CONTROL_RING_CAP);
-    let cdc = cdc::build_feed(&cfg, &engine, cdc_start_ts, cdc_factory);
+    let cdc = cdc::build_feed(&cfg, &engine, cdc_start_ts);
     // Advisory leases outlive individual statements, so this core renews them
     // on the engine lifecycle instead of only at statement boundaries.
     let advisory_abort = AbortSource::new();
@@ -323,7 +321,6 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       control_tx,
       control_rx,
       cdc,
-      cdc_factory,
       gc,
       cdc_checkpoint: cdc_start_ts.get(),
       gc_lease_epoch: 1,
@@ -551,7 +548,10 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   /// # Errors
   ///
   /// Returns the CDC, catalog lease or GC failure.
-  pub async fn infra_tick(&mut self) -> Result<usize> {
+  pub async fn infra_tick(&mut self) -> Result<usize>
+  where
+    S: CdcOpen<B>,
+  {
     if self.shutdown {
       return Ok(0);
     }

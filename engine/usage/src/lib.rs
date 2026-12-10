@@ -43,7 +43,5 @@ pub use sink::{
   DEFAULT_FLUSH_DRAIN_LIMIT, UsageCollector, UsageReceiver, UsageSender, UsageSink, channel,
   channel_pair, channel_with_id,
 };
-#[cfg(feature = "test-support")]
-pub use store::MemoryUsageStore;
 pub use store::{FlushToken, UsageStore};
 pub use tikv::{ENGINE_CNT, MAX_CAS_ROUND, REQUEST_SOURCE, TiKvUsageStore};

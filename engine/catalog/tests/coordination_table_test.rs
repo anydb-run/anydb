@@ -216,7 +216,7 @@ fn table_bundle_move_and_delete_carry_dependent_meta_rows() -> TestResult {
       .await?;
     assert!(
       catalog
-        .get_table(tenant_id, db_id, dst_schema, moved_meta.table_id, budget)
+        .get_table_rc(tenant_id, db_id, dst_schema, moved_meta.table_id, budget)
         .await?
         .is_none()
     );

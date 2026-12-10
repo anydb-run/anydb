@@ -93,7 +93,6 @@ pub(crate) fn effective_cap(
   cap: Option<u32>,
   slice: Option<&ConnLeaseSlice>,
   now_ms: u64,
-  require_lease: bool,
 ) -> Option<u32> {
   match cap {
     None => None,
@@ -101,8 +100,9 @@ pub(crate) fn effective_cap(
     Some(limit) => match slice {
       Some(slice) if slice.is_live(now_ms) => Some(limit.min(slice.granted)),
       Some(_) => Some(0),
-      None if require_lease => Some(0),
-      None => Some(limit),
+      // A finite layer without a durable slice reports zero capacity, so a
+      // login can never bypass the cluster-wide quota.
+      None => Some(0),
     },
   }
 }

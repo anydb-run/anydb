@@ -36,7 +36,7 @@ pub use idle::{
 };
 pub use listener::{ListenerCfg, NetListener};
 pub use overlay::{OverlayReader, OverlayWriter};
-pub use server::{CoreCfg, CoreHook, CoreServer, CoreStat, NoHook};
+pub use server::{CoreCfg, CoreHook, CoreServer, CoreStat, IdleSweepWaker};
 pub use shutdown::Shutdown;
 pub use stream::{IdleTransport, IoStream, NetConn, is_ktls_close_notify};
 pub use tls::{TlsAcceptorSlot, TlsMode, TlsSource};

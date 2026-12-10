@@ -23,7 +23,7 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_proto::{ProtoError, ScramError};
 use anydb_pg_repl::PgReplService;
 use anydb_pg_server::Server;
-use anydb_runtime_mock::{MockCdcFeed, mock_cdc_factory};
+use anydb_runtime_mock::MockCdcFeed;
 
 /// Failure raised by one differential integration test.
 #[derive(Debug)]
@@ -248,12 +248,7 @@ pub fn mock_engine(cfg: &AnyDbConfig) -> Result<MockEngine, TestError> {
 pub async fn new_instance(cfg: AnyDbConfig) -> Result<(MockInstance, MockCluster), TestError> {
   let (engine, cluster) = engine_parts(&cfg)?;
   let instance = AnyDbBuilder::new(cfg)
-    .build_with_engine(
-      engine,
-      Tso::ZERO,
-      Some(mock_cdc_factory),
-      Some(Rc::new(cluster.clone())),
-    )
+    .build_with_engine(engine, Tso::ZERO, Some(Rc::new(cluster.clone())))
     .await?;
   Ok((instance, cluster))
 }
@@ -261,7 +256,7 @@ pub async fn new_instance(cfg: AnyDbConfig) -> Result<(MockInstance, MockCluster
 /// Builds the production-shaped opener over one simulator cluster.
 #[must_use]
 pub fn opener(engine: Rc<MockEngine>, cluster: MockCluster) -> MockOpener {
-  TikvOpener::with_cdc_and_gc(engine, Some(mock_cdc_factory), Some(Rc::new(cluster)))
+  TikvOpener::with_gc(engine, Some(Rc::new(cluster)))
 }
 
 /// Wraps one engine handle for a session.

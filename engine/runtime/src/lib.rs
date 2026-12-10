@@ -18,15 +18,11 @@ pub mod config;
 pub mod error;
 pub mod metric;
 pub mod runtime;
-#[cfg(feature = "sql")]
-pub mod sql_runtime;
 
 pub use config::{AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg};
 pub use error::{Error, Result};
 pub use metric::RuntimeMetric;
 pub use runtime::{
-  CdcFactory, CdcFeedSpi, ClusterRuntimeOf, CoreClusterRuntime, CoreKeyspaceSet, KeyspaceSetOf,
+  CdcFeedSpi, CdcOpen, ClusterRuntimeOf, CoreClusterRuntime, CoreKeyspaceSet, KeyspaceSetOf,
   RuntimeCdcFeed, SafePointRegistration,
 };
-#[cfg(feature = "sql")]
-pub use sql_runtime::SqlRuntimeEnv;

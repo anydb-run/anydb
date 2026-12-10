@@ -1,5 +1,7 @@
 //! CREATE TABLE element parsing.
 
+use core::num::NonZeroU32;
+
 use super::{
   context::node_list_part_li,
   parse_util::{collect_ident_list, column_type, node_list_name, node_name},
@@ -260,7 +262,7 @@ where
                   "{table_name}_{}_check",
                   column.name.name.as_str()
                 )),
-                pg_oid: 0,
+                pg_oid: NonZeroU32::MIN,
                 kind: ConstraintKind::Check,
                 conenforced: true,
                 conperiod: false,
@@ -291,7 +293,7 @@ where
               let fk_name = LocalHipStr::from(format!("{}_fkey", column.name.name.as_str()));
               constraint_li.push(ConstraintMeta {
                 name: fk_name.clone(),
-                pg_oid: 0,
+                pg_oid: NonZeroU32::MIN,
                 kind: ConstraintKind::ForeignKey,
                 conenforced: true,
                 conperiod: false,
@@ -348,7 +350,7 @@ where
                 explicit_name
                   .unwrap_or_else(|| format!("{table_name}_check_{}", constraint_li.len())),
               ),
-              pg_oid: 0,
+              pg_oid: NonZeroU32::MIN,
               kind: ConstraintKind::Check,
               conenforced: true,
               conperiod: false,
@@ -371,7 +373,7 @@ where
             );
             constraint_li.push(ConstraintMeta {
               name: fk_name.clone(),
-              pg_oid: 0,
+              pg_oid: NonZeroU32::MIN,
               kind: ConstraintKind::ForeignKey,
               conenforced: true,
               conperiod: false,
@@ -439,7 +441,7 @@ where
     }
     constraint_li.push(ConstraintMeta {
       name: LocalHipStr::from(table_pk_name.unwrap_or_else(|| format!("{table_name}_pkey"))),
-      pg_oid: 0,
+      pg_oid: NonZeroU32::MIN,
       kind: ConstraintKind::PrimaryKey,
       conenforced: true,
       conperiod: false,
@@ -451,6 +453,7 @@ where
     if col.not_null {
       constraint_li.push(ConstraintMeta::not_null(
         &format!("{}_{}_not_null", table_name, col.name.as_str()),
+        NonZeroU32::MIN,
         vec![col.col_id],
       ));
     }
@@ -487,7 +490,7 @@ where
     let index_name = explicit_name.unwrap_or_else(|| format!("{table_name}_u{suffix}"));
     constraint_li.push(ConstraintMeta {
       name: LocalHipStr::from(index_name.as_str()),
-      pg_oid: 0,
+      pg_oid: NonZeroU32::MIN,
       kind: ConstraintKind::Unique,
       conenforced: true,
       conperiod: false,

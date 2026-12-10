@@ -166,7 +166,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
         } else {
           guard.pin_autocommit_snapshot().map_err(store_error_diag)?;
         }
-        (guard.overlay().is_empty(), guard.start_ts())
+        (
+          guard.overlay().is_none_or(|overlay| overlay.is_empty()),
+          guard.start_ts(),
+        )
       };
       // GIN entries are published at commit only. A multi-statement
       // transaction has no index view of its own writes, and a snapshot older
@@ -471,7 +474,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
                 copy.format,
                 copy.col_ty_li.clone(),
                 copy.delimiter,
-                self.engine.sql.exec.work_mem,
+                self.engine.work_mem,
               ),
               payload: copy.clone(),
             });

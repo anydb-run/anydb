@@ -10,7 +10,8 @@ use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg};
 use anydb_kv::{KeyspaceCodec, resolve_keyspace, resolve_keyspace_layout};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_runtime::{
-  AnyDbConfig, CdcFeedSpi, CoreClusterRuntime, CoreKeyspaceSet, Error, Result, RuntimeCdcFeed,
+  AnyDbConfig, CdcFeedSpi, CdcOpen, CoreClusterRuntime, CoreKeyspaceSet, Error, Result,
+  RuntimeCdcFeed,
 };
 
 /// Mock CDC feed body polled synchronously for deterministic tests.
@@ -44,22 +45,19 @@ impl Drop for MockCdcFeed {
   }
 }
 
-/// Builds one mock CDC feed over a resolved keyspace view.
-///
-/// # Errors
-///
-/// The in-memory pipeline has no construction failure, so this always
-/// succeeds.
-pub fn mock_cdc_factory(
-  client: &MockTiKvClient,
-  keyspace: &KeyspaceCodec,
-  cfg: PipelineCfg,
-) -> Result<RuntimeCdcFeed<MockCdcFeed>> {
-  Ok(RuntimeCdcFeed::new(MockCdcFeed::new(
-    client.cluster().clone(),
-    keyspace.clone(),
-    cfg,
-  )))
+impl CdcOpen<MockTiKvClient> for MockCdcFeed {
+  fn open(
+    client: &MockTiKvClient,
+    keyspace: &KeyspaceCodec,
+    cfg: PipelineCfg,
+  ) -> Result<RuntimeCdcFeed<Self>> {
+    // The in-memory pipeline has no construction failure.
+    Ok(RuntimeCdcFeed::new(MockCdcFeed::new(
+      client.cluster().clone(),
+      keyspace.clone(),
+      cfg,
+    )))
+  }
 }
 
 /// Resolves every enabled keyspace of `cfg` against one mock cluster.
@@ -135,7 +133,6 @@ pub async fn mock_cluster_runtime_with(
 ) -> Result<CoreClusterRuntime<MockTiKvClient, MockCluster, MockCdcFeed>> {
   let keyspace = mock_keyspace_set(cfg, enabled_li, &cluster).await?;
   CoreClusterRuntime::from_part(cfg.node_id.unwrap_or(1), keyspace, cluster)
-    .map(|runtime| runtime.with_cdc_factory(mock_cdc_factory))
 }
 
 /// Slots resolved for one enabled engine list: the control plane first.

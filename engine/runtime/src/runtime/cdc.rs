@@ -44,6 +44,19 @@ pub trait CdcFeedSpi {
   fn abort(&mut self);
 }
 
+/// Static constructor of one CDC feed body over a concrete storage client.
+///
+/// The feed type owns its own construction instead of a runtime function
+/// pointer, so a deployment selects the feed once in its static generics.
+pub trait CdcOpen<B: KvClient>: CdcFeedSpi + Sized {
+  /// Opens the feed over one resolved keyspace view.
+  ///
+  /// # Errors
+  ///
+  /// Returns a runtime error when the feed cannot be constructed.
+  fn open(client: &B, keyspace: &KeyspaceCodec, cfg: PipelineCfg) -> Result<RuntimeCdcFeed<Self>>;
+}
+
 /// Persistent ordered CDC feed consumed by one engine front end.
 pub struct RuntimeCdcFeed<S: CdcFeedSpi = GrpcFeed> {
   inner: S,
@@ -89,21 +102,15 @@ impl RuntimeCdcFeed<GrpcFeed> {
   }
 }
 
-/// Opens one gRPC CDC feed over a TiKV client.
-///
-/// This is the production [`CdcFactory`] installed by the real runtime; a test
-/// deployment injects its own factory through
-/// [`CoreClusterRuntime::with_cdc_factory`].
-///
-/// # Errors
-///
-/// The real gRPC source has no construction failure, so this always succeeds.
-pub fn open_tikv_cdc(
-  client: &TiKvClient,
-  _keyspace: &KeyspaceCodec,
-  cfg: PipelineCfg,
-) -> Result<RuntimeCdcFeed<GrpcFeed>> {
-  Ok(RuntimeCdcFeed::from_client(client, cfg))
+impl CdcOpen<TiKvClient> for GrpcFeed {
+  fn open(
+    client: &TiKvClient,
+    _keyspace: &KeyspaceCodec,
+    cfg: PipelineCfg,
+  ) -> Result<RuntimeCdcFeed<Self>> {
+    // The real gRPC source has no construction failure.
+    Ok(RuntimeCdcFeed::from_client(client, cfg))
+  }
 }
 
 impl GrpcFeed {
@@ -376,15 +383,14 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
     coalesce_batch_invalidation_li(change_li, &mut out);
     out
   }
+}
 
+impl<B: KvClient, G: GcPd, S: CdcOpen<B>> CoreClusterRuntime<B, G, S> {
   /// Opens one CDC feed over `slot` on the active storage.
   ///
-  /// The feed is built by the factory the runtime was assembled with, so a
-  /// generic backend needs no storage-enum match here.
+  /// The feed body is built by its static constructor, so a generic backend
+  /// needs no storage-enum match here.
   pub(crate) fn open_cdc(&self, slot: KeyspaceSlot, cfg: PipelineCfg) -> Result<RuntimeCdcFeed<S>> {
-    let factory = self
-      .cdc_factory
-      .ok_or_else(|| Error::Config(String::from("no CDC source is attached to this runtime")))?;
     let backend = match slot {
       KeyspaceSlot::Sys => self.keyspace.sys(),
       KeyspaceSlot::Engine(engine) => self
@@ -396,6 +402,6 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
       .keyspace
       .codec(slot)
       .ok_or_else(|| Error::Config(String::from("CDC keyspace slot is not resolved")))?;
-    factory(backend, keyspace, cfg)
+    S::open(backend, keyspace, cfg)
   }
 }

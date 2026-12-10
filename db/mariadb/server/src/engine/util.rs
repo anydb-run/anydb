@@ -1,5 +1,7 @@
 //! Free helpers shared by the MariaDB engine and its executors.
 
+use core::num::NonZeroU32;
+
 use super::*;
 
 pub(super) fn catalog_err(err: CatalogError) -> SqlErr {
@@ -72,7 +74,7 @@ pub(super) fn primary_constraint(
   }
   vec![ConstraintMeta {
     name: LocalHipStr::from("PRIMARY"),
-    pg_oid: 0,
+    pg_oid: NonZeroU32::MIN,
     kind: ConstraintKind::PrimaryKey,
     conenforced: true,
     conperiod: false,

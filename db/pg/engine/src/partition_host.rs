@@ -15,10 +15,11 @@ use anydb_base::{
 };
 use anydb_catalog::{NodeLease, TableMeta, node_lease_prefix};
 use anydb_ddl::{Error as DdlError, GcQueue, GcTask, physical_range_li};
+use anydb_engine_spi::DestroyHost;
 use anydb_kv::{KvClient, ReadMode, ScanReq as KvScanReq, TiKvClient};
 use anydb_partition::{
-  DestroyHost, Error as AnydbPartitionError, PartBound, PartitionCatalogReq, PartitionHost,
-  PartitionState, ScanPartOutcome, ScanReq, ScanRow,
+  Error as AnydbPartitionError, PartBound, PartitionCatalogReq, PartitionHost, PartitionState,
+  ScanPartOutcome, ScanReq, ScanRow,
 };
 use anydb_runtime::{Error, Result};
 use anydb_store::{Error as StoreError, TableStore};
@@ -398,6 +399,8 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
 }
 
 impl<B: KvClient> DestroyHost for EmbedPartitionHost<'_, B> {
+  type Error = AnydbPartitionError;
+
   async fn enqueue_destroy(
     &mut self,
     phys_table_id: i64,

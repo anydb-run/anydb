@@ -119,7 +119,12 @@ impl<B: KvClient> EmbedSqlSession<B> {
       } else {
         guard.pin_autocommit_snapshot()
       };
-      snap.map(|()| (guard.overlay().is_empty(), guard.start_ts()))
+      snap.map(|()| {
+        (
+          guard.overlay().is_none_or(|overlay| overlay.is_empty()),
+          guard.start_ts(),
+        )
+      })
     };
     let (overlay_empty, txn_start_ts) = match snap_res {
       Ok(pair) => pair,

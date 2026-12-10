@@ -260,7 +260,7 @@ async fn clone_sequence_li<B: KvClient>(
       entry.current_val.saturating_sub(1)
     };
     entry.meta.pg_oid = engine
-      .alloc_oid(tenant_id, dst_db_id, budget)
+      .alloc_nonzero_oid(tenant_id, dst_db_id, budget)
       .await
       .map_err(store_diag)?;
     catalog_store::persist_sequence_row(&engine.catalog, tenant_id, dst_db_id, &entry, budget)
@@ -333,7 +333,7 @@ async fn persisted_sequence_entry<B: KvClient>(
     .await
     .map_err(store_diag)?;
   for obj in obj_li {
-    if obj.pg_oid == entry.meta.pg_oid {
+    if obj.pg_oid == entry.meta.pg_oid.get() {
       let decoded = catalog_store::decode_sequence_entry(&obj).map_err(store_diag)?;
       return Ok(Some(decoded));
     }

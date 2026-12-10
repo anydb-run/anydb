@@ -39,16 +39,11 @@ pub(crate) fn decode_database(raw: &[u8]) -> Result<DatabaseMeta> {
   let owner_role_id = RoleId::new(r.u64()?);
   let timeout_ceiling = wire::decode_timeout_ceiling(&mut r)?;
   let max_conn = r.u32()?;
-  let (is_template, allow_connections) = if r.is_empty() {
-    // Legacy rows predate both flags: not a template, connections allowed.
-    (false, true)
-  } else {
-    let flags = r.u8()?;
-    if flags & !3 != 0 {
-      return Err(Error::CorruptValue);
-    }
-    ((flags & 1) != 0, (flags & 2) != 0)
-  };
+  let flags = r.u8()?;
+  if flags & !3 != 0 {
+    return Err(Error::CorruptValue);
+  }
+  let (is_template, allow_connections) = ((flags & 1) != 0, (flags & 2) != 0);
   if !r.is_empty() {
     return Err(Error::CorruptValue);
   }

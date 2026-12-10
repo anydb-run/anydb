@@ -437,38 +437,6 @@ fn safe_point_register_update_and_unregister() -> TestResult {
   Ok(())
 }
 
-#[cfg(feature = "sql")]
-#[test]
-fn sql_runtime_env_owns_real_fts_and_partition_tools() {
-  use anydb::SqlRuntimeEnv;
-  use anydb_partition::{PartBound, PartValue, PartitionStrategy};
-  use anydb_sql_dialect::PgDialect;
-
-  let work_mem = 32 * 1024 * 1024;
-  let env = SqlRuntimeEnv::<PgDialect>::new(work_mem);
-  assert_eq!(env.exec.work_mem, work_mem);
-  assert_eq!(env.dialect_name().as_str(), "pg");
-  let stat = env.fts_stat("hello hello world");
-  assert_eq!(stat.term_freq("hello"), 2);
-  assert!(stat.doc_len >= 3);
-  let key = [PartValue::Int(42)];
-  let hashed =
-    SqlRuntimeEnv::<PgDialect>::hash_partition(PartitionStrategy::Hash { modulus: 4 }, &key);
-  assert!(hashed.is_some_and(|value| value < 4));
-  assert_eq!(
-    SqlRuntimeEnv::<PgDialect>::hash_partition(PartitionStrategy::Range, &key),
-    None
-  );
-  assert_eq!(
-    SqlRuntimeEnv::<PgDialect>::strategy_name(PartitionStrategy::List),
-    "list"
-  );
-  assert!(SqlRuntimeEnv::<PgDialect>::bound_matches(
-    &PartBound::Default,
-    &key
-  ));
-}
-
 #[test]
 fn cancel_hub_and_gc_tick_are_protocol_neutral() -> TestResult {
   let rt = MockRuntime::new()?;

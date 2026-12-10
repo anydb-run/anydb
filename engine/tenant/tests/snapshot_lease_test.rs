@@ -1,9 +1,11 @@
 //! Atomic snapshot replacement, expired-slice sweeping and heartbeat renewal.
+
 //!
 //! The durable mock backend exercises the same transaction kernel as a real
 //! TiKV cluster, so the rename, delete and unique-index assertions below run
 //! through the production prewrite path.
 
+pub mod support;
 use std::{error, rc::Rc};
 
 use anydb_base::{
@@ -16,15 +18,12 @@ use anydb_kv::MutationEntry;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_tenant::{
   AclRecord, ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, EnabledEngineSet, EngineAllocation,
-  Error as TenantError, LEASE_TTL_MS, LeaseReq, LocalLeaseStore, NoopLoader, PlatformRoleBinding,
-  TenantLoader, TenantMeta, TenantPlane, TenantRole, TenantSnapshot, TiKvTenantStore,
-  conn_lease_key,
+  Error as TenantError, LEASE_TTL_MS, LeaseReq, PlatformRoleBinding, TenantLoader, TenantMeta,
+  TenantPlane, TenantRole, TenantSnapshot, TiKvTenantStore, conn_lease_key,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-use support::{GateState, GateStore, PausePhase};
-
-mod support;
+use support::*;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 

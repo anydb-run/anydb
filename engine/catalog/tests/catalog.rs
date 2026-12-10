@@ -1,5 +1,6 @@
 //! Catalog namespace, allocator, cache and CDC invalidation behaviour.
 
+use core::num::NonZeroU32;
 use std::{error, time::Instant};
 
 use anydb_base::{
@@ -512,10 +513,11 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
         state: SchemaState::Public,
       },
     ];
-    meta.constraint_li = vec![
-      ConstraintMeta::not_null("orders_qty_nn", vec![ColId::new(2)])
-        .with_pg_oid(FIRST_USER_OID + 10),
-    ];
+    meta.constraint_li = vec![ConstraintMeta::not_null(
+      "orders_qty_nn",
+      NonZeroU32::new(FIRST_USER_OID + 10).expect("non-zero OID"),
+      vec![ColId::new(2)],
+    )];
     meta.rls = true;
     meta.force_rls = true;
     meta.owner = RoleId::new(7);
@@ -537,7 +539,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
       .register_table(&meta, 42, TimeoutBudget::empty())
       .await?;
     let loaded = catalog
-      .get_table(
+      .get_table_rc(
         tenant,
         DatabaseId::new(9),
         SchemaId::new(3),
@@ -546,11 +548,11 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
       )
       .await?
       .ok_or(Error::CorruptKey)?;
-    assert_eq!(loaded, meta);
+    assert_eq!(*loaded, meta);
 
     catalog.cache().clear();
     let loaded = catalog
-      .get_table(
+      .get_table_rc(
         tenant,
         DatabaseId::new(9),
         SchemaId::new(3),
@@ -559,7 +561,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
       )
       .await?
       .ok_or(Error::CorruptKey)?;
-    assert_eq!(loaded, meta);
+    assert_eq!(*loaded, meta);
 
     let raw = catalog
       .get_raw(&obj_key(7, 9, 3, 11), TimeoutBudget::empty())

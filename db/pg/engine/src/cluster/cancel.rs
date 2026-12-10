@@ -37,32 +37,28 @@ pub struct EmbedCancelListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFee
   core_id: Option<usize>,
   /// Ordered change stream of the local node prefix once built.
   cdc: Option<RuntimeCdcFeed<S>>,
-  /// Ordered CDC source shared with the other listeners of the engine.
-  cdc_factory: Option<CdcFactory<B, S>>,
   /// Whether the startup catch-up scan already ran.
   started: bool,
 }
 
 impl<B: KvClient> EmbedCancelListener<B, GrpcFeed> {
-  /// Builds one listener over a core engine and its installed CDC factory.
+  /// Builds one listener over the production gRPC feed.
   #[must_use]
   pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
-    let cdc_factory = engine.cdc_factory();
-    Self::with_cdc_factory(engine, cdc_factory)
+    Self::with_feed(engine)
   }
 }
 
 impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
-  /// Builds one listener with an injected ordered CDC factory.
+  /// Builds one listener over the selected static feed body.
   #[must_use]
-  pub fn with_cdc_factory(engine: Rc<EngineCtx<B>>, cdc_factory: Option<CdcFactory<B, S>>) -> Self {
+  pub fn with_feed(engine: Rc<EngineCtx<B>>) -> Self {
     Self {
       engine,
       pid_li: Vec::new(),
       wire_li: Vec::new(),
       core_id: None,
       cdc: None,
-      cdc_factory,
       started: false,
     }
   }
@@ -73,17 +69,14 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
     self.core_id = Some(core_id);
     self
   }
+}
 
+impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
   /// Opens the ordered CDC pipeline on first poll.
   async fn ensure_cdc(&mut self) -> ServerResult<()> {
     if self.cdc.is_some() {
       return Ok(());
     }
-    let Some(factory) = self.cdc_factory else {
-      return Err(AnydbPgServerError::State(
-        "cancel signal CDC factory missing",
-      ));
-    };
     let ts = self
       .engine
       .tso
@@ -93,7 +86,7 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
     let cfg = cancel_cfg(Tso::new(ts), local_node_id(&self.engine))
       .map_err(|_| AnydbPgServerError::State("cancel signal range failed"))?;
     self.cdc = Some(
-      factory(&self.engine.backend, &self.engine.keyspace, cfg)
+      S::open(&self.engine.backend, &self.engine.keyspace, cfg)
         .map_err(|_| AnydbPgServerError::State("cancel signal pipeline failed"))?,
     );
     Ok(())
@@ -246,7 +239,7 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi> CancelListenerSpi for EmbedCancelListener<B, S> {
+impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> CancelListenerSpi for EmbedCancelListener<B, S> {
   async fn poll(&mut self) -> ServerResult<()> {
     if !self.started {
       // Build the stream before the catch-up scan: a signal committed in this

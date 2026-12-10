@@ -4,9 +4,10 @@ use core::{cell::Cell, future::Future};
 use std::cell::RefCell;
 
 use anydb_base::TimeoutBudget;
+use anydb_engine_spi::DestroyHost;
 use anydb_partition::{
-  DestroyHost, Error, IndexKey, MoveHost, PartBound, PartValue, PartitionCatalogReq, PartitionHost,
-  Result, ScanOrder, ScanPartOutcome, ScanReq, ScanRow, TriggerEvent, TriggerKind,
+  Error, IndexKey, MoveHost, PartBound, PartValue, PartitionCatalogReq, PartitionHost, Result,
+  ScanOrder, ScanPartOutcome, ScanReq, ScanRow, TriggerEvent, TriggerKind,
 };
 use ihash::{HashMap, HashMapExt};
 
@@ -137,6 +138,8 @@ impl Default for MemHost {
 }
 
 impl DestroyHost for MemHost {
+  type Error = Error;
+
   fn enqueue_destroy(
     &mut self,
     phys_table_id: i64,

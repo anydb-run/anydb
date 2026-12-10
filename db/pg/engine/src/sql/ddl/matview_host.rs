@@ -5,9 +5,10 @@ use std::time::Instant;
 use anydb_base::{DatabaseId, IndexId, SchemaId, TenantId, TimeoutBudget, strinc};
 use anydb_catalog::{Error, TableKey, TableMeta, commit_mutation_li_at, gc_task_key};
 use anydb_ddl::{
-  DestroyHost, DiffOutcome, DiffReq, Error as DdlError, GcQueue, GcTask, MatViewHost,
-  Result as DdlResult, SnapshotPage, SnapshotPageReq, SnapshotRow, SwapPhysReq, physical_range_li,
+  DiffOutcome, DiffReq, Error as DdlError, GcQueue, GcTask, MatViewHost, Result as DdlResult,
+  SnapshotPage, SnapshotPageReq, SnapshotRow, SwapPhysReq, physical_range_li,
 };
+use anydb_engine_spi::DestroyHost;
 use anydb_index::{Handle, IndexEntry, IndexSpec, index_prefix};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -167,6 +168,8 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
 }
 
 impl<B: KvClient> DestroyHost for EmbedMatViewHost<'_, B> {
+  type Error = DdlError;
+
   async fn enqueue_destroy(&mut self, phys_table_id: i64, budget: TimeoutBudget) -> DdlResult<()> {
     let range_li = physical_range_li(phys_table_id);
     self

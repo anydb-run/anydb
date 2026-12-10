@@ -9,6 +9,7 @@ use anydb_pg_engine::{
 };
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::AnyDbConfig;
+use anydb_runtime_mock::MockCdcFeed;
 use hio::chan::{MAsyncRx, mpmc};
 
 use crate::support::mock_engine;
@@ -32,7 +33,7 @@ where
   Fut: Future<Output = CoreResult<(), String>>,
 {
   let plugin_set = PluginSet::new();
-  run_topology_with_boot(
+  run_topology_with_boot::<SimClient, MockCdcFeed, _, _, _, _>(
     cfg,
     TopologyRuntime {
       plugin_set: &plugin_set,

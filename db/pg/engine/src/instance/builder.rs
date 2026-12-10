@@ -123,22 +123,13 @@ impl AnyDbBuilder {
   /// # Errors
   ///
   /// Returns a configuration, topology, catalog, plugin or watcher failure.
-  pub async fn build_with_engine<B: KvClient, S: CdcFeedSpi, G: GcPd>(
+  pub async fn build_with_engine<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd>(
     self,
     engine: EngineCtx<B>,
     cdc_start_ts: Tso,
-    cdc_factory: Option<CdcFactory<B, S>>,
     gc: Option<Rc<G>>,
   ) -> Result<AnyDbInstance<B, S, G>> {
-    AnyDbInstance::from_engine(
-      self.cfg,
-      engine,
-      &self.plugin_set,
-      cdc_start_ts,
-      cdc_factory,
-      gc,
-    )
-    .await
+    AnyDbInstance::from_engine(self.cfg, engine, &self.plugin_set, cdc_start_ts, gc).await
   }
 }
 

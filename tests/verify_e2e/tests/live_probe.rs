@@ -216,7 +216,7 @@ fn daemon_config_is_constructible_for_a_loopback_stack() {
     .engine_cfg(EngineKind::Pg)
     .expect("the PostgreSQL engine listener must be registered");
   assert_eq!(pg_cfg.plain_listen, cfg.plain_listen);
-  assert!(anydb_verify_e2e::daemon_is_mock(&cfg));
+  assert!(!cfg.engine.pd_endpoint_li.is_empty());
 }
 
 #[test]

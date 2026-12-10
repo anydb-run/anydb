@@ -1,6 +1,7 @@
 //! Dispatch order, metadata validation, replication roles, command visibility
 //! and the recursion guard.
 
+use core::num::NonZeroU32;
 #[path = "support/after.rs"]
 mod after;
 #[path = "support/before_row.rs"]
@@ -695,7 +696,7 @@ fn not_null_constraint_respects_conenforced() {
   fn not_null_table(conenforced: bool) -> TableMeta {
     let constraint = ConstraintMeta {
       name: LocalHipStr::from("id_not_null"),
-      pg_oid: 0,
+      pg_oid: NonZeroU32::MIN,
       kind: ConstraintKind::NotNull,
       conenforced,
       conperiod: false,

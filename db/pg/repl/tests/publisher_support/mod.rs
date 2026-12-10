@@ -1,6 +1,6 @@
 //! Publisher stream: CDC batch ordering, filtering and frame boundaries.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, num::NonZeroU32};
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{
@@ -193,7 +193,7 @@ pub fn table_meta(scope_id: Option<u64>) -> TableMeta {
     ],
     constraint_li: vec![ConstraintMeta {
       name: "orders_pkey".into(),
-      pg_oid: 0,
+      pg_oid: NonZeroU32::MIN,
       kind: ConstraintKind::PrimaryKey,
       conenforced: true,
       conperiod: false,
@@ -219,7 +219,7 @@ pub fn table_meta_key_second() -> TableMeta {
   ];
   meta.constraint_li = vec![ConstraintMeta {
     name: "orders_pkey".into(),
-    pg_oid: 0,
+    pg_oid: NonZeroU32::MIN,
     kind: ConstraintKind::PrimaryKey,
     conenforced: true,
     conperiod: false,

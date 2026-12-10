@@ -224,7 +224,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
           } else {
             parse_alter_i64(option_text, "maxvalue").unwrap_or(i64::MAX)
           };
-          let pg_oid = pinned(|| engine.alloc_oid(auth.tenant_id, auth.db_id, budget))
+          let pg_oid = pinned(|| engine.alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget))
             .await
             .map_err(store_diag)?;
           let entry = SequenceEntry {

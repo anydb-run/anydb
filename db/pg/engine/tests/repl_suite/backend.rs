@@ -9,10 +9,9 @@ fn catalog_rows_support_lease_style_compare_and_put() -> TestResult {
     let (tenant, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut backend = engine.repl_backend_with(
+    let mut backend = engine.repl_backend_with::<MockCdcFeed, _>(
       tenant.tenant_id.get(),
       database.db_id.get(),
-      Some(mock_cdc_factory),
       engine.sim_cluster().map(Rc::new),
     );
     assert_eq!(backend.keyspace_id(), engine.keyspace.id().get());
@@ -126,10 +125,9 @@ fn replication_slot_listing_reads_persisted_slots() -> TestResult {
     let (tenant, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let backend = engine.repl_backend_with(
+    let backend = engine.repl_backend_with::<MockCdcFeed, _>(
       tenant.tenant_id.get(),
       database.db_id.get(),
-      Some(mock_cdc_factory),
       engine.sim_cluster().map(Rc::new),
     );
     let slot = SlotState::new("slot_a", "pgoutput", 0x10_0000_0010);

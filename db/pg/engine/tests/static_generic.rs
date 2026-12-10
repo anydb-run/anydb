@@ -23,7 +23,7 @@ use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::ReplBackend;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::AnyDbConfig;
-use anydb_runtime_mock::{MockCdcFeed, mock_cdc_factory};
+use anydb_runtime_mock::MockCdcFeed;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -143,8 +143,7 @@ fn static_generic_repl_backend_round_trips_catalog_rows() -> TestResult {
       Rc::clone(&engine.catalog),
       tenant_id,
       db_id,
-    )
-    .with_cdc_factory(mock_cdc_factory);
+    );
     assert_eq!(backend.keyspace_id(), engine.keyspace.id().get());
     let first = backend.current_tso().await?;
     let key = b"repl/slot/static-generic";
@@ -232,7 +231,6 @@ fn static_generic_instance_boots_with_an_injected_gc() -> TestResult {
         engine,
         &PluginSet::new(),
         Tso::ZERO,
-        Some(mock_cdc_factory),
         Some(Rc::new(cluster.clone())),
       )
       .await?;
@@ -264,11 +262,8 @@ fn static_generic_opener_opens_session_and_repl_over_injected_cdc_and_gc() -> Te
       &AnyDbConfig::default(),
     )?);
     let (identity, ..) = seed(&engine).await?;
-    let mut opener: TikvOpener<MockTiKvClient, MockFeed, MockCluster> = TikvOpener::with_cdc_and_gc(
-      Rc::clone(&engine),
-      Some(mock_cdc_factory),
-      Some(Rc::new(cluster.clone())),
-    );
+    let mut opener: TikvOpener<MockTiKvClient, MockFeed, MockCluster> =
+      TikvOpener::with_gc(Rc::clone(&engine), Some(Rc::new(cluster.clone())));
     let mut session = opener
       .open_session(&identity, true)
       .await

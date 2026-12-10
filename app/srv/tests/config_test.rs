@@ -2,10 +2,7 @@
 
 use anydb_base::EngineKind;
 use anydb_net::TlsMode;
-use anydb_srv::{
-  app::ServerApp,
-  config::{self, FileCfg, configure_cmd},
-};
+use anydb_srv::config::{self, FileCfg, configure_cmd};
 use clap_args::clap::{ArgMatches, Command};
 
 fn matches(arg_li: &[&str]) -> ArgMatches {
@@ -24,7 +21,7 @@ fn default_is_documented_value() {
   assert_eq!(cfg.engine.keyspace, "anydb");
   assert_eq!(cfg.engine.default_tenant_timeout.statement_ms, 0);
   assert_eq!(cfg.shutdown_grace_ms, 30_000);
-  assert!(cfg.engine.pd_endpoint_li.is_empty());
+  assert_eq!(cfg.engine.pd_endpoint_li, ["127.0.0.1:2379"]);
 }
 
 #[test]
@@ -85,7 +82,7 @@ fn invalid_value_is_reported() {
 }
 
 #[test]
-fn tls_certificate_pair_switches_to_allow() {
+fn tls_certificate_pair_keeps_the_default_mode() {
   let cfg = config::build_cfg(
     &matches(&[
       "anydb",
@@ -97,7 +94,7 @@ fn tls_certificate_pair_switches_to_allow() {
     FileCfg::default(),
   )
   .expect("certificate configuration");
-  assert_eq!(cfg.engine.tls_mode, TlsMode::Allow);
+  assert_eq!(cfg.engine.tls_mode, TlsMode::Disabled);
 }
 
 #[test]
@@ -116,7 +113,6 @@ fn explicit_disabled_tls_wins_over_certificate_pair() {
   )
   .expect("explicit mode is valid");
   assert_eq!(cfg.engine.tls_mode, TlsMode::Disabled);
-  assert!(cfg.engine.tls_mode_explicit);
 }
 
 #[test]
@@ -389,12 +385,10 @@ fn postgresql_engine_is_not_required() {
 
 #[test]
 fn release_daemon_rejects_an_empty_pd_endpoint() {
-  let cfg =
-    config::build_cfg(&matches(&["anydbd"]), FileCfg::default()).expect("empty configuration");
-  assert!(cfg.engine.pd_endpoint_li.is_empty());
-  let err = ServerApp::new()
-    .with_config(cfg)
-    .run()
-    .expect_err("an empty pd_endpoint_li must never boot the release daemon");
+  let err = config::build_cfg(
+    &matches(&["anydbd", "--pd-endpoint-li", ""]),
+    FileCfg::default(),
+  )
+  .expect_err("an empty pd_endpoint_li must never resolve a daemon configuration");
   assert!(err.to_string().contains("pd_endpoint_li must not be empty"));
 }

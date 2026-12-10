@@ -7,7 +7,7 @@
 use core::{cell::RefCell, mem::take};
 
 use anydb_base::TimeoutBudget;
-use anydb_catalog::SYS_GC_LEASE;
+use anydb_catalog::SYS_GC_LEASE_TABLE;
 use anydb_ddl::{GcAdvance, GcQueue, GcRun, Result as DdlResult};
 use anydb_kv::{GcCoordinator, GcPd, KvClient};
 use hio_sync::AbortToken;
@@ -68,10 +68,7 @@ impl<B: KvClient, G: GcPd> CoreClusterRuntime<B, G> {
   ///
   /// Returns the GC advance/drain failure.
   pub async fn advance_gc(&self, policy: GcAdvance, abort: &AbortToken) -> Result<usize> {
-    let gc = GcCoordinator::new(
-      self.keyspace.sys_codec(),
-      u16::try_from(SYS_GC_LEASE).unwrap_or(u16::MAX),
-    );
+    let gc = GcCoordinator::new(self.keyspace.sys_codec(), SYS_GC_LEASE_TABLE);
     advance_gc_with_pd(
       &self.gc_queue,
       &gc,

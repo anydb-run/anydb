@@ -277,7 +277,7 @@ async fn embedded_mariadb_module_executes_sql_over_the_wire() {
   let stop = Shutdown::new();
   let hook = server.hook();
   let mut core =
-    CoreServer::with_hook(listener, server, hook, active_cfg(), stop.clone()).expect("core server");
+    CoreServer::build(listener, server, hook, active_cfg(), stop.clone()).expect("core server");
   spawn_local(async move {
     let _ = core.run().await;
   });

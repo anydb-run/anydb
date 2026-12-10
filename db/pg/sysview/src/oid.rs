@@ -149,11 +149,7 @@ pub fn snapshot_oid_map<S: MetaSource>(source: &S, ctx: &SysContext) -> DerivedO
       }
       for (slot, constraint) in table.meta.constraint_li.iter().enumerate() {
         let slot = slot as u32;
-        let oid = if constraint.pg_oid > 0 {
-          constraint.pg_oid
-        } else {
-          alloc(&mut used, seed(0x63, table_oid, slot))
-        };
+        let oid = constraint.pg_oid.get();
         out
           .constraint
           .insert((tenant.get(), db.get(), table_oid, slot), oid);
@@ -192,18 +188,7 @@ pub fn snapshot_oid_map<S: MetaSource>(source: &S, ctx: &SysContext) -> DerivedO
     let mut sequence_index = 0;
     while let Some(sequence) = source.sequence_at(tenant, db, sequence_index) {
       let index = sequence_index as u32;
-      let oid = if sequence.pg_oid > 0 {
-        sequence.pg_oid
-      } else {
-        alloc(
-          &mut used,
-          seed(
-            0x73 ^ (db.get() as u32),
-            sequence.schema_id.get() as u32,
-            index,
-          ),
-        )
-      };
+      let oid = sequence.pg_oid.get();
       out.sequence.insert(
         (tenant.get(), db.get(), sequence.schema_id.get(), index),
         oid,
@@ -272,17 +257,13 @@ fn reserve_stored_oid_li<S: MetaSource>(
         used.insert(index.pg_oid);
       }
       for constraint in &table.meta.constraint_li {
-        if constraint.pg_oid > 0 {
-          used.insert(constraint.pg_oid);
-        }
+        used.insert(constraint.pg_oid.get());
       }
       table_index += 1;
     }
     let mut sequence_index = 0;
     while let Some(sequence) = source.sequence_at(tenant, db, sequence_index) {
-      if sequence.pg_oid > 0 {
-        used.insert(sequence.pg_oid);
-      }
+      used.insert(sequence.pg_oid.get());
       sequence_index += 1;
     }
     let mut view_index = 0;

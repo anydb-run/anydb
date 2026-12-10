@@ -21,12 +21,12 @@ impl Builder {
       }
       return Err(Error::InvalidParameter("type already exists"));
     }
-    let pg_oid = self.alloc_oid();
-    let array_oid = self.alloc_oid();
+    let pg_oid = self.alloc_oid().get();
+    let array_oid = self.alloc_oid().get();
     let mut label_li = Vec::new();
     for &element_id in parsed.arena.list_slice(def.element_li) {
       if let Some(label) = literal_of(parsed, element_id) {
-        let label_oid = self.alloc_oid();
+        let label_oid = self.alloc_oid().get();
         label_li.push(EnumLabelMeta {
           name: hip(&label),
           pg_oid: label_oid,
@@ -82,7 +82,7 @@ impl Builder {
         let Some(enum_meta) = self.enum_mut(schema_id, &type_name) else {
           continue;
         };
-        enum_meta.push_label(&label, pg_oid);
+        enum_meta.push_label(&label, pg_oid.get());
         if let Some((anchor, after)) = position
           && let Some(slot) = enum_meta
             .label_li

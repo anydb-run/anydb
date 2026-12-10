@@ -14,7 +14,7 @@ use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{AnyDbBuilder, AnyDbInstance, EngineCtx};
 use anydb_runtime::{AnyDbConfig, Error, Result, runtime::unique_node_id};
-use anydb_runtime_mock::{MockCdcFeed, mock_cdc_factory};
+use anydb_runtime_mock::MockCdcFeed;
 
 /// Engine context over the simulator client.
 pub type MockEngine = EngineCtx<MockTiKvClient>;
@@ -78,12 +78,7 @@ pub async fn boot(builder: AnyDbBuilder) -> Result<MockInstance> {
   let cfg = builder.cfg().clone();
   let (engine, cluster) = engine_parts(&cfg)?;
   builder
-    .build_with_engine(
-      engine,
-      Tso::ZERO,
-      Some(mock_cdc_factory),
-      Some(Rc::new(cluster)),
-    )
+    .build_with_engine(engine, Tso::ZERO, Some(Rc::new(cluster)))
     .await
 }
 

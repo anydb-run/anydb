@@ -37,8 +37,8 @@ pub use fanout::{
   AppendOutcome, AppendPlan, FanoutBudget, OrderedAppendOutcome, OrderedAppendPlan,
 };
 pub use host::{
-  DestroyHost, IndexKey, MoveHost, OrderCol, PartitionCatalogReq, PartitionHost, RowImage,
-  ScanOrder, ScanPartOutcome, ScanReq, ScanRow, TriggerEvent, TriggerKind, UniqueIndexSpec,
+  IndexKey, MoveHost, OrderCol, PartitionCatalogReq, PartitionHost, RowImage, ScanOrder,
+  ScanPartOutcome, ScanReq, ScanRow, TriggerEvent, TriggerKind, UniqueIndexSpec,
 };
 pub use move_row::{MoveOutcome, MovePlan, move_row};
 pub use scheme::{

@@ -1,6 +1,6 @@
 //! `ReplSinkSpi` and `ReplSourceSpi` contract over the shared `engine/cdc` types.
 
-use core::{cell::RefCell, slice};
+use core::{cell::RefCell, num::NonZeroU32, slice};
 use std::rc::Rc;
 
 use anydb_base::{
@@ -220,7 +220,7 @@ fn table_meta() -> TableMeta {
     column_li: vec![ColumnMeta::new(id, "id", SqlType::Int8)],
     constraint_li: vec![ConstraintMeta {
       name: "orders_pkey".into(),
-      pg_oid: 0,
+      pg_oid: NonZeroU32::MIN,
       kind: ConstraintKind::PrimaryKey,
       conenforced: true,
       conperiod: false,

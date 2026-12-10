@@ -2,7 +2,7 @@ fn composite_meta() -> TableMeta {
   let mut meta = table_meta();
   meta.constraint_li.push(ConstraintMeta {
     name: "t_pkey".into(),
-    pg_oid: FIRST_USER_OID + 1,
+    pg_oid: NonZeroU32::new(FIRST_USER_OID + 1).expect("non-zero test OID"),
     kind: ConstraintKind::PrimaryKey,
     conenforced: true,
     conperiod: false,

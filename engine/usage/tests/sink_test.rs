@@ -1,5 +1,6 @@
 //! Worker sink to Infra collector channel round-trip and store flush.
 
+pub mod support;
 use core::cell::{Cell, RefCell};
 
 use anydb_base::{
@@ -7,11 +8,11 @@ use anydb_base::{
 };
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_usage::{
-  Error, FlushToken, MemoryUsageStore, UsageKey, UsageRow, UsageStore, UsageTarget, channel,
-  decode_value,
+  Error, FlushToken, UsageKey, UsageRow, UsageStore, UsageTarget, channel, decode_value,
 };
 use hio::{Either, MockRuntime};
 use hio_sync::{AbortSource, AbortToken, Notify};
+use support::MemoryUsageStore;
 
 fn slice(cpu_us: u64, window_start_ms: u64) -> UsageSlice {
   engine_slice(EngineKind::Pg, cpu_us, window_start_ms)

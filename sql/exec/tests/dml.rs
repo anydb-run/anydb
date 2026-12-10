@@ -1,6 +1,6 @@
 //! `INSERT ... ON CONFLICT`, deferred AutoID, COPY and limit enforcement.
 
-use core::future::Future;
+use core::{future::Future, num::NonZeroU32};
 use std::{
   cell::{Cell, RefCell},
   error,

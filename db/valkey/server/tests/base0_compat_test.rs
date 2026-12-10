@@ -144,7 +144,7 @@ fn spawn_mock_tcp_server() -> (SocketAddr, Shutdown) {
     idle_park_delay: Duration::from_secs(5),
     ..CoreCfg::default()
   };
-  let mut core = CoreServer::with_hook(listener, server, hook, cfg, stop.clone()).expect("core");
+  let mut core = CoreServer::build(listener, server, hook, cfg, stop.clone()).expect("core");
   spawn_local(async move {
     let _ = core.run().await;
   });

@@ -7,10 +7,10 @@ use anydb_cdc::PipelineCfg;
 use anydb_kv::{ClusterBackend, PdClient, TiKvClient, TikvCluster};
 use anydb_kv_mock::{MockCluster, MockClusterBackend, MockTiKvClient};
 use anydb_runtime::{
-  AnyDbConfig, ClusterRuntimeOf, CoreClusterRuntime, CoreKeyspaceSet, KeyspaceSetOf,
+  AnyDbConfig, CdcOpen, ClusterRuntimeOf, CoreClusterRuntime, CoreKeyspaceSet, KeyspaceSetOf,
   runtime::GrpcFeed,
 };
-use anydb_runtime_mock::{MockCdcFeed, mock_cdc_factory, mock_cluster_runtime, mock_keyspace_set};
+use anydb_runtime_mock::{MockCdcFeed, mock_cluster_runtime, mock_keyspace_set};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -54,14 +54,14 @@ fn mock_keyspace_set_resolves_enabled_slots() -> TestResult {
 }
 
 #[test]
-fn mock_cdc_factory_opens_and_aborts() -> TestResult {
+fn mock_cdc_feed_opens_and_aborts() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     cluster.add_keyspace("anydb_pg");
     let codec = cluster.codec("anydb_pg")?;
     let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let mut feed = mock_cdc_factory(
+    let mut feed = MockCdcFeed::open(
       &client,
       &codec,
       PipelineCfg::for_slot(KeyspaceSlot::Sys, Tso::new(1)),

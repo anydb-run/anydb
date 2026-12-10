@@ -253,11 +253,10 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
       State::Done
     }
     CatalogKind::Sequence | CatalogKind::SequenceView => {
-      let oid_map = snapshot_oid_map(source, ctx);
       for scope in scope_li {
         let mut index = 0;
         while let Some(sequence) = source.sequence_at(scope.tenant, scope.db, index) {
-          if sequence_oid(&sequence, *scope, index, &oid_map) == oid {
+          if sequence_oid(&sequence) == oid {
             return State::Buffer {
               row_li: vec![sequence_row_for(kind, source, ctx, *scope, &sequence, oid)],
               next: 0,

@@ -54,6 +54,14 @@ impl<B: KvClient> CoreHook<ValkeyServer<B>> for ValkeyHook<B> {
       let _ = self.auth.release_conn_lease(lease).await;
     }
   }
+
+  fn shutdown_started(&self) {}
+
+  async fn shutdown_idle(&self, _conn: ResumedConn<ValkeyIdle>) {}
+
+  async fn idle_timeout(&self, _conn: ResumedConn<ValkeyIdle>) {}
+
+  fn shutdown_abort(&self) {}
 }
 
 impl<B: KvClient> ProtocolServerSpi for ValkeyServer<B> {

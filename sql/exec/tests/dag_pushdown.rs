@@ -1,5 +1,6 @@
 //! `PushdownPlan -> DagPlan` compilation and paged TiKV execution.
 
+use core::num::NonZeroU32;
 use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::{
@@ -68,7 +69,7 @@ fn table_meta() -> TableMeta {
   };
   meta.constraint_li.push(ConstraintMeta {
     name: "t_pkey".into(),
-    pg_oid: FIRST_USER_OID + 1,
+    pg_oid: NonZeroU32::new(FIRST_USER_OID + 1).expect("non-zero test OID"),
     kind: ConstraintKind::PrimaryKey,
     conenforced: true,
     conperiod: false,

@@ -37,10 +37,10 @@ pub use job::{
   JobCheckpoint, MAX_DDL_SHARD_CNT, ShardLease, shard_of,
 };
 pub use matview::{
-  ConcurrentRefreshOutcome, DestroyHost, DiffOutcome, DiffReq, FullRefreshOutcome,
-  MATVIEW_COMMIT_BATCH, MATVIEW_SCAN_PAGE, MatView, MatViewHost, SnapshotPage, SnapshotPageReq,
-  SnapshotReq, SnapshotRow, SwapPhysReq, UniqueIndex, UniqueIndexSpec, refresh_concurrently,
-  refresh_full, validate_concurrent,
+  ConcurrentRefreshOutcome, DiffOutcome, DiffReq, FullRefreshOutcome, MATVIEW_COMMIT_BATCH,
+  MATVIEW_SCAN_PAGE, MatView, MatViewHost, SnapshotPage, SnapshotPageReq, SnapshotReq, SnapshotRow,
+  SwapPhysReq, UniqueIndex, UniqueIndexSpec, refresh_concurrently, refresh_full,
+  validate_concurrent,
 };
 
 /// Metrics label of one internal DDL request; such work is not billed.

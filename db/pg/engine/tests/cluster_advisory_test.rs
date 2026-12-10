@@ -23,7 +23,7 @@ use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{BindReq, ExecOutput, PgResult, SqlSessionSpi};
 use anydb_pg_server::cluster::{CancelListenerSpi, NotifyListenerSpi};
 use anydb_runtime::AnyDbConfig;
-use anydb_runtime_mock::mock_cdc_factory;
+use anydb_runtime_mock::MockCdcFeed;
 use hio::{MockRuntime, time::sleep};
 use hio_sync::AbortSource;
 use support::SimEngine;
@@ -407,8 +407,7 @@ fn disconnected_sender_still_suppresses_local_echo() -> TestResult {
       let auth = auth_lookup(tenant, db, role).identity;
       let mut listener_sess = session_for(&engine, auth.clone());
       exec(&mut listener_sess, "LISTEN echo_chan").await?;
-      let mut listener =
-        EmbedNotifyListener::with_cdc_factory(Rc::clone(&engine), Some(mock_cdc_factory));
+      let mut listener = EmbedNotifyListener::<_, MockCdcFeed>::with_feed(Rc::clone(&engine));
       listener.poll().await?;
 
       let mut sender = session_for(&engine, auth);
@@ -476,8 +475,7 @@ fn remote_cancel_aborts_an_in_flight_query() -> TestResult {
             TimeoutBudget::empty(),
           )
           .await?;
-        let mut listener =
-          EmbedCancelListener::with_cdc_factory(Rc::clone(&node_b), Some(mock_cdc_factory));
+        let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b));
         listener.poll().await?;
         Ok::<(), Box<dyn error::Error>>(())
       };
@@ -536,8 +534,7 @@ fn remote_terminate_marks_the_session_permanently() -> TestResult {
             TimeoutBudget::empty(),
           )
           .await?;
-        let mut listener =
-          EmbedCancelListener::with_cdc_factory(Rc::clone(&node_b), Some(mock_cdc_factory));
+        let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b));
         listener.poll().await?;
         Ok::<(), Box<dyn error::Error>>(())
       };

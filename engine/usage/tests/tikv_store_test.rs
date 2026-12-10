@@ -1,4 +1,6 @@
 //! TiKV usage store: multi-keyspace merge, idempotent replay and pagination.
+
+pub mod support;
 use core::slice;
 use std::time::{Duration, Instant};
 
@@ -8,13 +10,14 @@ use anydb_base::{
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_usage::{
-  Error, FlushToken, MemoryUsageStore, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_TENANT_HOURLY,
-  TiKvUsageStore, UsageCounter, UsageFilter, UsageKey, UsageRollup, UsageRow, UsageStore,
-  UsageTarget, UsageTotal, channel, channel_with_id, decode_total_value, decode_value,
-  encode_total_value, encode_value, engine_hourly_key, table_range, tenant_hourly_key,
+  Error, FlushToken, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_TENANT_HOURLY, TiKvUsageStore,
+  UsageCounter, UsageFilter, UsageKey, UsageRollup, UsageRow, UsageStore, UsageTarget, UsageTotal,
+  channel, channel_with_id, decode_total_value, decode_value, encode_total_value, encode_value,
+  engine_hourly_key, table_range, tenant_hourly_key,
 };
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
+use support::MemoryUsageStore;
 
 fn client(cluster: &MockCluster, name: &str) -> MockTiKvClient {
   cluster.add_keyspace(name);

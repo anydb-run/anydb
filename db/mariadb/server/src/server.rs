@@ -478,6 +478,14 @@ impl<B: KvClient> CoreHook<MariaDbServer<B>> for MariaDbHook<B> {
       let _ = self.auth.release_conn_lease(lease).await;
     }
   }
+
+  fn shutdown_started(&self) {}
+
+  async fn shutdown_idle(&self, _conn: ResumedConn<MariaDbIdle<B>>) {}
+
+  async fn idle_timeout(&self, _conn: ResumedConn<MariaDbIdle<B>>) {}
+
+  fn shutdown_abort(&self) {}
 }
 
 impl<B: KvClient> ProtocolServerSpi for MariaDbServer<B> {
@@ -634,6 +642,10 @@ impl<B: KvClient> ProtocolServerSpi for MariaDbServer<B> {
       }
       _ => InlineOutcome::Unpark,
     }
+  }
+
+  fn handle_cancel(&self, _id: u64, _secret: &[u8]) -> bool {
+    false
   }
 }
 

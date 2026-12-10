@@ -83,7 +83,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     }
     let mut sequence_index = 0;
     while let Some(sequence) = self.source.sequence_at(tenant, db, sequence_index) {
-      if sequence.pg_oid == oid {
+      if sequence.pg_oid.get() == oid {
         return sequence.name.to_string();
       }
       sequence_index += 1;

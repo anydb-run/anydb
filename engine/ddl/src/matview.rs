@@ -10,10 +10,11 @@
 //! flushes the minimal difference in bounded transactions instead of buffering
 //! either full snapshot.
 
-use core::{cmp::Ordering, future::Future, mem::take};
+use core::{cmp::Ordering, fmt::Display, future::Future, mem::take};
 use std::collections::VecDeque;
 
 use anydb_base::{ColId, TimeoutBudget};
+use anydb_engine_spi::DestroyHost;
 use hipstr::{HipStr, LocalHipStr};
 use log::warn;
 
@@ -23,16 +24,6 @@ use crate::error::{Error, Result};
 pub const MATVIEW_SCAN_PAGE: u32 = 1_024;
 /// Maximum row operations committed by one diff transaction.
 pub const MATVIEW_COMMIT_BATCH: usize = 512;
-
-/// Deferred range destruction handed to the durable `SYS_GC_TASK` queue.
-pub trait DestroyHost {
-  /// Enqueues one physical table range for safe-point gated destruction.
-  fn enqueue_destroy(
-    &mut self,
-    phys_table_id: i64,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<()>>;
-}
 
 /// One candidate unique index of a materialized view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,7 +314,10 @@ pub async fn refresh_full<H: MatViewHost>(
   view: &mut MatView,
   staging_phys_table_id: i64,
   budget: TimeoutBudget,
-) -> Result<FullRefreshOutcome> {
+) -> Result<FullRefreshOutcome>
+where
+  H::Error: Display,
+{
   if staging_phys_table_id == view.phys_table_id {
     return Err(Error::InvalidMatView(
       "staging table must differ from the visible table",
@@ -360,7 +354,10 @@ pub async fn refresh_concurrently<H: MatViewHost>(
   view: &mut MatView,
   snapshot_phys_table_id: i64,
   budget: TimeoutBudget,
-) -> Result<ConcurrentRefreshOutcome> {
+) -> Result<ConcurrentRefreshOutcome>
+where
+  H::Error: Display,
+{
   let spec = validate_concurrent(view)?.spec();
   if snapshot_phys_table_id == view.phys_table_id {
     return Err(Error::InvalidMatView(

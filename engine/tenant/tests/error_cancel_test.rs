@@ -1,9 +1,11 @@
 //! Cancellation, error classification and negative-cache behaviour.
+
 //!
 //! The pending loader and pending store never complete, so the joint budget and
 //! abort race is the only path that can finish `resolve_auth` or
 //! `acquire_conn_lease`.
 
+pub mod support;
 use core::future::pending;
 use std::{
   error,
@@ -19,12 +21,12 @@ use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::KvError;
 use anydb_tenant::{
   AclRecord, ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, DEFAULT_NEG_CACHE_TTL_MS,
-  EnabledEngineSet, EngineAllocation, Error as TenantError, LeaseReq, LocalLeaseStore, NoopLoader,
-  PlatformRoleBinding, TenantCache, TenantLoader, TenantMeta, TenantPlane, TenantRole,
-  TenantSnapshot, worker_node_id,
+  EnabledEngineSet, EngineAllocation, Error as TenantError, LeaseReq, PlatformRoleBinding,
+  TenantCache, TenantLoader, TenantMeta, TenantPlane, TenantRole, TenantSnapshot, worker_node_id,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use support::*;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -201,7 +203,7 @@ impl ConnLeaseStore for PendingStore {
 fn resolve_auth_reports_a_statement_timeout() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let plane = TenantPlane::with_loader(4, PendingLoader)?;
+    let plane = plane_with_loader(4, PendingLoader)?;
     let abort = AbortSource::new();
     let budget = TimeoutBudget::new(Some(Instant::now()), None, None);
     let result = plane
@@ -224,7 +226,7 @@ fn resolve_auth_reports_a_statement_timeout() -> TestResult {
 fn resolve_auth_reports_abort_as_canceled() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let plane = TenantPlane::with_loader(4, PendingLoader)?;
+    let plane = plane_with_loader(4, PendingLoader)?;
     let abort = AbortSource::new();
     let token = abort.token();
     let request = req(EngineKind::Pg, "app@acme", "1");

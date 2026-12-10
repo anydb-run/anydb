@@ -682,7 +682,7 @@ fn base_depth_write_keeps_no_undo_log_across_a_savepoint() -> TestResult {
     // base entry itself keeps depth zero and is never cloned into an undo log.
     let entry_li = txn
       .overlay()
-      .get(b"base".as_slice())
+      .and_then(|overlay| overlay.get(b"base".as_slice()))
       .ok_or(Error::CorruptRow("missing base key"))?;
     let last = entry_li
       .last()
@@ -692,7 +692,7 @@ fn base_depth_write_keeps_no_undo_log_across_a_savepoint() -> TestResult {
     assert_eq!(
       txn
         .overlay()
-        .get(b"only-inner".as_slice())
+        .and_then(|overlay| overlay.get(b"only-inner".as_slice()))
         .and_then(|stack| stack.last())
         .map(|entry| entry.depth),
       Some(0)
