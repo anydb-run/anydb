@@ -125,7 +125,13 @@ pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluste
     .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
     .await
     .map_err(err_str)?;
-  let a = start_peer(Rc::clone(&engine_a), cluster.clone(), NODE_A, server_cfg.clone()).await?;
+  let a = start_peer(
+    Rc::clone(&engine_a),
+    cluster.clone(),
+    NODE_A,
+    server_cfg.clone(),
+  )
+  .await?;
   let b = start_peer(Rc::clone(&engine_b), cluster, NODE_B, server_cfg).await?;
   Ok(HaCluster {
     a,
