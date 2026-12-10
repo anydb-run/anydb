@@ -7,14 +7,11 @@ use anydb_kv_proto::tipb;
 use ihash::{HashMap, HashMapExt};
 use smallvec::SmallVec;
 
+use anydb_kv::{CoprBatch, CoprReq, CoprRow, CoprValue, DagPlan, ExecNode, RpcUsage};
+
 use super::{
   MockCluster,
   eval::{cmp_value, eval_expression},
-};
-use crate::{
-  backend::CoprReq,
-  copr::{CoprBatch, CoprRow, CoprValue, DagPlan, ExecNode},
-  usage::RpcUsage,
 };
 
 /// A grouping or partition key with no per-value formatting allocation.

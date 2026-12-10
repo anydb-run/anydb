@@ -1,11 +1,12 @@
 //! Stateless global identifier allocation across independent compute nodes.
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 
 use std::error;
 
 use anydb_autoid::{AutoIdCfg, AutoIdKind, SYS_DOMAIN_FLAG, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, autoid_key, is_user_oid};
-use anydb_kv::{MockCluster, MockTiKvClient};
+
 use hio::MockRuntime;
 
 type TestError = Box<dyn error::Error>;

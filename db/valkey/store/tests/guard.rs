@@ -1,5 +1,6 @@
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_base::{DatabaseId, KeyspaceId, TenantId};
-use anydb_kv::{MockCluster, MockTiKvClient};
+
 use anydb_valkey_store::{
   COUNTER_SHARD_CNT, Error, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType,
   counter_shard_key, counter_shard_of, db_end, db_prefix, decode_meta, encode_meta, gc_key,

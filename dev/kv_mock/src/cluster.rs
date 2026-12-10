@@ -9,17 +9,13 @@ use anydb_kv_proto::{
 };
 use ihash::{HashMap, HashMapExt};
 
-use super::{
-  ClusterState, MockChange, MockCluster, MockCommit, MockRegion, TxnWriteMap, WriteLi,
-  visible_value_at, write_li_of,
+use anydb_kv::{
+  CoprRow, KeyspaceCodec, KvError, KvResult, LockedKey, TsoAlloc, resolve_keyspace_layout,
 };
-use crate::{
-  backend::PairLi,
-  copr::CoprRow,
-  error::{KvError, KvResult, LockedKey},
-  keyspace::{KeyspaceCodec, resolve_keyspace_layout},
-  mock::MockTiKvClient,
-  pd::TsoAlloc,
+
+use super::{
+  ClusterState, MockChange, MockCluster, MockCommit, MockRegion, MockTiKvClient, PairLi,
+  TxnWriteMap, WriteLi, visible_value_at, write_li_of,
 };
 
 impl MockCluster {

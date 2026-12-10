@@ -13,10 +13,8 @@ use std::{
 
 use anydb_base::{EngineKind, KeyspaceId, KeyspaceSlot, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
-use anydb_kv::{
-  GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, LocalRegionCache, MockCluster, ReadMode,
-  RegionMeta, TiKvClient, TiKvTransport, TxnCfg,
-};
+use anydb_kv::{GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, LocalRegionCache, ReadMode, RegionMeta, TiKvClient, TiKvTransport, TxnCfg};
+use anydb_kv_mock::{MockCluster};
 use anydb_kv_proto::{
   kvrpcpb::{BatchGetResponse, ExecDetailsV2, GetResponse, HealthFeedback, KvPair, TimeDetailV2},
   metapb::{Peer, RegionEpoch},

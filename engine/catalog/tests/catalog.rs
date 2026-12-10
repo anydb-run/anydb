@@ -12,7 +12,8 @@ use anydb_catalog::{
   MetaObject, MetaStream, ObjHeader, ReplicaIdentity, SchemaState, TableKey, TableMeta, db_key,
   is_meta_key, is_user_oid, obj_key, oid_key, parse_obj_key,
 };
-use anydb_kv::{CdcEvent, CdcOp, MockCluster, MockTiKvClient, unsafe_destroy_range};
+use anydb_kv::{CdcEvent, CdcOp, unsafe_destroy_range};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_tuple::{encode_i64, encode_scope_datum, scope_range};
 use hio::MockRuntime;
 

@@ -5,7 +5,10 @@ use std::cmp::Ordering;
 use anydb_kv_proto::tipb;
 use anydb_tuple::{decode_comparable_f64, decode_i64};
 
-use crate::copr::{CoprRow, CoprValue, TP_BLOB};
+use anydb_kv::{CoprRow, CoprValue};
+
+/// MySQL `FieldTypeTp::Blob`, the wire tag the simulator compares against.
+const TP_BLOB: i32 = 252;
 
 /// Lossless comparison between signed/unsigned 64-bit integer and `f64` preserving `Ord`.
 fn cmp_i128_f64(int_val: i128, float_val: f64) -> Ordering {

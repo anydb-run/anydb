@@ -11,16 +11,9 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_kv::{
-  CoprBatch, CoprClient, CoprOpt, CoprReq, CoprRow, CoprRun, CoprValue, DagPlan, DestroyReq,
-  GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult, MockCluster, MockTiKvClient,
-  Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
+use anydb_kv::{CoprBatch, CoprClient, CoprOpt, CoprReq, CoprRow, CoprRun, CoprValue, DagPlan, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult, Route, ScanReq, rpc::{
+    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp, CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp, PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq, }};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::{MockRuntime, yield_now};
 
 type TestResult = Result<(), Box<dyn error::Error>>;

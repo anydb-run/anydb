@@ -7,10 +7,8 @@ use std::{
 };
 
 use anydb_base::{TimeoutBudget, TimeoutKind};
-use anydb_kv::{
-  KvError, LockResolver, LockedKey, MockCluster, MockTiKvClient, ResolveOutcome, ResolvedLockCache,
-  TiKvClient, TiKvTxn, TxnCfg, TxnMode,
-};
+use anydb_kv::{KvError, LockResolver, LockedKey, ResolveOutcome, ResolvedLockCache, TiKvClient, TxnCfg, TxnMode};
+use anydb_kv_mock::{begin_mock, MockCluster, MockTiKvClient};
 use anydb_kv_proto::kvrpcpb;
 use anydb_tuple::encode_i64;
 use hio::MockRuntime;
@@ -39,7 +37,7 @@ fn expired_lock_resolves_through_check_txn_status() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"expired");
-    let mut owner = TiKvTxn::begin_mock(
+    let mut owner = begin_mock(
       cluster.clone(),
       codec.clone(),
       pessimistic_cfg(),
@@ -78,7 +76,7 @@ fn async_commit_secondary_resolves_through_check_secondary_lock() -> TestResult 
     let codec = cluster.codec("anydb")?;
     let primary = row_key(1024, b"primary");
     let secondary = row_key(1024, b"secondary");
-    let mut owner = TiKvTxn::begin_mock(
+    let mut owner = begin_mock(
       cluster.clone(),
       codec.clone(),
       pessimistic_cfg(),
@@ -131,7 +129,7 @@ fn active_lock_backs_off_within_the_lock_budget() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"active");
-    let mut owner = TiKvTxn::begin_mock(
+    let mut owner = begin_mock(
       cluster.clone(),
       codec.clone(),
       pessimistic_cfg(),
@@ -182,7 +180,7 @@ fn active_async_commit_lock_is_never_probed_or_rolled_back() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let primary = row_key(1024, b"async-active-primary");
     let secondary = row_key(1024, b"async-active-secondary");
-    let mut owner = TiKvTxn::begin_mock(
+    let mut owner = begin_mock(
       cluster.clone(),
       codec.clone(),
       pessimistic_cfg(),
@@ -237,7 +235,7 @@ fn async_commit_with_a_missing_secondary_rolls_back() -> TestResult {
     let primary = row_key(1024, b"partial-primary");
     let secondary = row_key(1024, b"partial-secondary");
     let missing = row_key(1024, b"partial-missing");
-    let mut owner = TiKvTxn::begin_mock(
+    let mut owner = begin_mock(
       cluster.clone(),
       codec.clone(),
       pessimistic_cfg(),
@@ -358,7 +356,7 @@ fn shared_lock_container_resolves_every_holder() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"shared-resolve");
-    let mut left = TiKvTxn::begin_mock(
+    let mut left = begin_mock(
       cluster.clone(),
       codec.clone(),
       pessimistic_cfg(),
@@ -367,7 +365,7 @@ fn shared_lock_container_resolves_every_holder() -> TestResult {
     .await?;
     left.ensure_primary(&key);
     left.lock_shared(slice::from_ref(&key), false).await?;
-    let mut right = TiKvTxn::begin_mock(
+    let mut right = begin_mock(
       cluster.clone(),
       codec.clone(),
       pessimistic_cfg(),

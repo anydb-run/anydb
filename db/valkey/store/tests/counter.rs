@@ -1,3 +1,4 @@
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use core::{
   cell::Cell,
   future::Future,
@@ -7,7 +8,7 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId};
-use anydb_kv::{MockCluster, MockTiKvClient};
+
 use anydb_valkey_store::{
   ADAPTIVE_COUNTER_SHARD_CNT, ADAPTIVE_COUNTER_SPLIT_THRESHOLD, AdaptiveCounter, COUNTER_SHARD_CNT,
   CounterDelta, CounterPlan, KeyValue, ONE_PC_MAX_MUTATION_CNT, ValkeyKeyspace, ValkeyMeta,

@@ -9,7 +9,7 @@ use anydb_kv::{TiKvTxn, TxnCfg};
 use anydb_valkey_search::{CursorReply, Document, FieldValue, IndexSchema, ParamBag, SearchEngine};
 use common::{Fixture, block_on};
 
-type Engine = SearchEngine<anydb_kv::MockTiKvClient>;
+type Engine = SearchEngine<anydb_kv_mock::MockTiKvClient>;
 
 fn key_li(reply: &anydb_valkey_search::SearchReply) -> Vec<String> {
   reply

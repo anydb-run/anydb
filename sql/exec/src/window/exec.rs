@@ -119,7 +119,7 @@ struct PeerLayout {
 }
 
 /// Window evaluation over materialized partitions.
-pub struct WindowExec<B: KvClient = KvBackend> {
+pub struct WindowExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   spec_li: Vec<WindowSpec>,

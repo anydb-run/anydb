@@ -1,4 +1,5 @@
 //! Cached ACL truth, generic ACL documents, local fast path and grace release.
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 
 use std::{cell::Cell, error, rc::Rc, thread, time::Duration};
 
@@ -8,7 +9,7 @@ use anydb_base::{
 };
 use anydb_catalog::Catalog;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv::{MockCluster, MockTiKvClient};
+
 use anydb_tenant::{
   AclDoc, AclDocKind, AclRecord, ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, EnabledEngineSet,
   EngineAllocation, LeaseReq, LocalLeaseStore, NoopLoader, TenantInvalidationTarget, TenantLoader,

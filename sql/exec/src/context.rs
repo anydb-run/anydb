@@ -8,7 +8,7 @@ use std::{path::PathBuf, rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us};
 use anydb_expr::{EvalEffect, EvalPolicy};
-use anydb_kv::{KvBackend, KvClient, RpcUsage};
+use anydb_kv::{TiKvClient, KvClient, RpcUsage};
 use anydb_plan::opt::DagRuntimeStat;
 use anydb_sql_dialect::{DialectDiag, DivByZeroMode, OverflowMode, PgDialect, SqlDialect};
 use hio::{Either, rt::tuning::SchedGroup, sync::AbortToken, time::timeout_at};
@@ -142,10 +142,10 @@ pub const fn dialect_policy<D: SqlDialect>() -> EvalPolicy {
 
 /// Pull-time state shared by every executor of one statement.
 ///
-/// The backend defaults to [`KvBackend`] so the protocol engines keep their
+/// The backend defaults to [`TiKvClient`] so the protocol engines keep their
 /// existing spelling, while a test or an embedded deployment can bind the
 /// whole pipeline to another [`KvClient`] without a virtual call.
-pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvClient = KvBackend> {
+pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvClient = TiKvClient> {
   /// Deadlines of the running statement, transaction and lock wait.
   pub budget: TimeoutBudget,
   /// Cooperative cancellation source of the session.

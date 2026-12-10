@@ -1,4 +1,5 @@
 //! Oracle sequence session state and empty-string normalization.
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 
 use std::{cell::RefCell, error, rc::Rc};
 
@@ -12,7 +13,7 @@ use anydb_exec::{
   SequenceExec, SequenceMeta, SequenceState, ValuesExec,
 };
 use anydb_expr::ExprNode;
-use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
+
 use anydb_plan::{
   BindContext, BoundValue, CatalogSnapshotView, ExprTy, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
   OFFLINE_TENANT_ID, PlanId, PlanIr, PlanNode, ProjectItem, RoleContext, SchemaMeta, SequenceCall,
@@ -28,7 +29,7 @@ use hipstr::LocalHipStr;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Session sequence state shared across statements.
-type SequenceCell = Rc<RefCell<SequenceState>>;
+type SequenceCell = Rc<RefCell<SequenceState<MockTiKvClient>>>;
 
 /// Two session states over one durable allocator.
 type StatePair = (SequenceCell, SequenceCell);
@@ -37,24 +38,24 @@ const SCHEMA_ID: SchemaId = SchemaId::new(2);
 
 struct NoLeaf;
 
-impl LeafBuilder for NoLeaf {
+impl LeafBuilder<MockTiKvClient> for NoLeaf {
   fn build_leaf(
     &mut self,
     _plan: &anydb_plan::PlanRef<'_>,
     _id: PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec>>> {
+  ) -> anydb_exec::Result<Option<Box<PhysExec<MockTiKvClient>>>> {
     Ok(None)
   }
 }
 
 struct RowLeaf(Vec<SqlType>, Vec<DataRow>);
 
-impl LeafBuilder for RowLeaf {
+impl LeafBuilder<MockTiKvClient> for RowLeaf {
   fn build_leaf(
     &mut self,
     _plan: &anydb_plan::PlanRef<'_>,
     _id: PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec>>> {
+  ) -> anydb_exec::Result<Option<Box<PhysExec<MockTiKvClient>>>> {
     Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
       self.0.clone(),
       self.1.clone(),
@@ -166,14 +167,14 @@ fn item(expr: IrExpr) -> SelectItem {
   SelectItem { expr, alias: None }
 }
 
-async fn run_with_state<L: LeafBuilder + 'static>(
+async fn run_with_state<L: LeafBuilder<MockTiKvClient> + 'static>(
   plan: &PlanIr,
   leaf: L,
   state: SequenceCell,
-  ctx: &mut ExecContext<OracleDialect, NoSysViewProvider>,
+  ctx: &mut ExecContext<OracleDialect, NoSysViewProvider, MockTiKvClient>,
 ) -> Result<Vec<DataRow>, anydb_exec::Error> {
   let mut exec =
-    Compiler::<OracleDialect, NoSysViewProvider, L>::new(plan, Rc::new(RefCell::new(leaf)))
+    Compiler::<OracleDialect, NoSysViewProvider, L, MockTiKvClient>::new(plan, Rc::new(RefCell::new(leaf)))
       .with_sequence_state(state)
       .build_root()?;
   let mut out = Vec::new();
@@ -183,13 +184,13 @@ async fn run_with_state<L: LeafBuilder + 'static>(
   Ok(out)
 }
 
-async fn run<L: LeafBuilder + 'static>(
+async fn run<L: LeafBuilder<MockTiKvClient> + 'static>(
   plan: &PlanIr,
   leaf: L,
-  ctx: &mut ExecContext<OracleDialect, NoSysViewProvider>,
+  ctx: &mut ExecContext<OracleDialect, NoSysViewProvider, MockTiKvClient>,
 ) -> Result<Vec<DataRow>, anydb_exec::Error> {
   let mut exec =
-    Compiler::<OracleDialect, NoSysViewProvider, L>::new(plan, Rc::new(RefCell::new(leaf)))
+    Compiler::<OracleDialect, NoSysViewProvider, L, MockTiKvClient>::new(plan, Rc::new(RefCell::new(leaf)))
       .build_root()?;
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
@@ -203,7 +204,7 @@ fn session_sequence_state_continues_across_statements() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let state: SequenceCell = Rc::new(RefCell::new(SequenceState::new()));
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty())
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty())
       .with_sequence_state(Rc::clone(&state));
 
     let next = bind(
@@ -254,7 +255,7 @@ fn empty_text_column_reads_as_null_under_oracle() -> TestResult {
       vec![SqlType::Text],
       vec![vec![OwnedDatum::Text(LocalHipStr::from(String::from("")))]],
     );
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let out = run(&plan, leaf, &mut ctx).await?;
     assert_eq!(out, vec![vec![OwnedDatum::Null]]);
     Ok(())
@@ -281,7 +282,7 @@ fn empty_text_literal_parameter_reads_as_null_under_oracle() -> TestResult {
     let item_li = plan.project_range_tail(start)?;
     let root = plan.push_node(PlanNode::Project { input, item_li })?;
     let plan = plan.with_root(root);
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let out = run(&plan, NoLeaf, &mut ctx).await?;
     assert_eq!(out, vec![vec![OwnedDatum::Null]]);
     Ok(())
@@ -297,7 +298,7 @@ fn compiler_sequence_state_alone_keeps_nextval_monotonic() -> TestResult {
       &[],
       &select(vec![item(sequence_call("NEXTVAL", "SEQ"))], Vec::new()),
     );
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     assert_eq!(
       run_with_state(&plan, NoLeaf, Rc::clone(&state), &mut ctx).await?,
       vec![vec![OwnedDatum::Int8(1)]]
@@ -313,7 +314,7 @@ fn compiler_sequence_state_alone_keeps_nextval_monotonic() -> TestResult {
 fn distributed_sequence_state() -> Result<SequenceCell, Box<dyn error::Error>> {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb")?;
-  let client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
+  let client = MockTiKvClient::new(cluster.clone(), codec);
   let store = TiKvAutoIdStore::new(client);
   let cache = AutoIdCache::new(BoundedAutoIdCache::new(store, AutoIdCfg::default())?);
   Ok(Rc::new(RefCell::new(
@@ -340,7 +341,7 @@ fn distributed_sequence_state_advances_from_the_durable_window() -> TestResult {
     )?
     .with_state(Rc::clone(&state));
     let mut exec = PhysExec::Sequence(Box::new(exec));
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut value_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       value_li.extend(
@@ -384,7 +385,7 @@ fn standalone_sequence_meta_cycles_inside_its_bounds() -> TestResult {
       cycle: true,
     });
     let mut exec = PhysExec::Sequence(Box::new(exec));
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut value_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       value_li.extend(
@@ -424,7 +425,7 @@ fn standalone_sequence_rejects_zero_increment() -> TestResult {
       ..SequenceMeta::default()
     });
     let mut exec = PhysExec::Sequence(Box::new(exec));
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let error = exec.next_chunk(&mut ctx).await.expect_err("zero increment");
     assert!(matches!(error, Error::Invalid(_)));
     Ok::<(), Box<dyn error::Error>>(())
@@ -456,7 +457,7 @@ fn standalone_sequence_stops_at_i64_max() -> TestResult {
       cycle: false,
     });
     let mut exec = PhysExec::Sequence(Box::new(exec));
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let error = exec
       .next_chunk(&mut ctx)
       .await
@@ -501,7 +502,7 @@ fn per_occurrence_sequence_metadata_steps_independently() -> TestResult {
       },
     ]);
     let mut exec = PhysExec::Sequence(Box::new(exec));
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut row_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       row_li.extend(chunk.into_row_li());
@@ -529,7 +530,7 @@ fn per_occurrence_sequence_metadata_steps_independently() -> TestResult {
 /// Two session states sharing one durable allocator.
 fn distributed_state_pair(cluster: &MockCluster) -> Result<StatePair, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  let client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
+  let client = MockTiKvClient::new(cluster.clone(), codec);
   let store = TiKvAutoIdStore::new(client);
   let cache = Rc::new(AutoIdCache::new(BoundedAutoIdCache::new(
     store,
@@ -547,7 +548,7 @@ fn distributed_state_pair(cluster: &MockCluster) -> Result<StatePair, Box<dyn er
 async fn distributed_next_value(
   state: &SequenceCell,
   meta: SequenceMeta,
-  ctx: &mut ExecContext<OracleDialect, NoSysViewProvider>,
+  ctx: &mut ExecContext<OracleDialect, NoSysViewProvider, MockTiKvClient>,
 ) -> Result<i64, Error> {
   let input = Box::new(PhysExec::Values(ValuesExec::new(
     vec![SqlType::Int8],
@@ -591,7 +592,7 @@ fn distributed_sequences_share_non_default_metadata_across_instances() -> TestRe
       max_value: 20,
       cycle: true,
     };
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut value_li = Vec::new();
     for index in 0..4 {
       let state = if index % 2 == 0 { &state_a } else { &state_b };
@@ -616,7 +617,7 @@ fn distributed_sequences_stop_at_max_without_cycle() -> TestResult {
       max_value: i64::MAX,
       cycle: false,
     };
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     assert_eq!(
       distributed_next_value(&state_a, meta, &mut ctx).await?,
       i64::MAX - 1
@@ -655,7 +656,7 @@ fn binder_sequence_metadata_reaches_the_executor() -> TestResult {
       &[sequence],
       &select(vec![item(sequence_call("NEXTVAL", "SEQ"))], Vec::new()),
     );
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut value_li = Vec::new();
     for _ in 0..4 {
       let row_li = run_with_state(&plan, NoLeaf, Rc::clone(&state), &mut ctx).await?;

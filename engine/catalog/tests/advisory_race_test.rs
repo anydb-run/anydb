@@ -11,15 +11,9 @@ use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLockId, AdvisoryLockManager, Catalog, LockMode, LockReq, advisory_lock_key,
 };
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult,
-  MockCluster, MockTiKvClient, Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
+use anydb_kv::{CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route, ScanReq, rpc::{
+    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp, CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp, PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq, }};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::{MockRuntime, sync::Notify, time::sleep};
 
 type TestResult = Result<(), Box<dyn error::Error>>;

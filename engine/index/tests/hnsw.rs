@@ -1,10 +1,11 @@
 //! KV-backed HNSW recall, update and tombstone tests.
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 
 use std::error;
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{Error, KvHnsw, KvHnswIndex, VectorMetric};
-use anydb_kv::{MockCluster, MockTiKvClient};
+
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

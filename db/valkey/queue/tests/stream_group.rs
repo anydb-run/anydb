@@ -6,7 +6,8 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
-use anydb_kv::{KvError, MockCluster, MockTiKvClient, TiKvTxn, TxnCfg};
+use anydb_kv::{TiKvTxn, KvError, TxnCfg};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{
   AddId, Error, GroupReadId, GroupStart, IdBound, PendingRangeCfg, QueueCfg, StreamId, ValkeyQueue,
   XAddCfg, XAutoClaimCfg, XClaimCfg, XReadGroupCfg,

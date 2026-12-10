@@ -11,10 +11,8 @@ use std::{
 
 use anydb_base::{EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlot, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
-use anydb_kv::{
-  CommitKind, GetReq, KeyspaceCodec, KvClient, KvError, MockCluster, PdClient, ReadMode,
-  RegionMeta, TiKvClient, TiKvTransport, TiKvTxn, TxnCfg, resolve_keyspace_layout,
-};
+use anydb_kv::{TiKvTxn, CommitKind, GetReq, KeyspaceCodec, KvClient, KvError, PdClient, ReadMode, RegionMeta, TiKvClient, TiKvTransport, TxnCfg, resolve_keyspace_layout};
+use anydb_kv_mock::{begin_mock, MockCluster};
 use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState, LoadKeyspaceRequest, LoadKeyspaceResponse},
   kvrpcpb::{PrewriteResponse, StoreSafeTsRequest, StoreSafeTsResponse},
@@ -584,7 +582,7 @@ fn mock_cluster_concurrent_slot_isolates_key_and_forbids_cross_keyspace_txn() ->
       let tag = slot.suffix().as_bytes().to_vec();
       task_li.push(
         hio::try_spawn_local(async move {
-          let mut txn = TiKvTxn::begin_mock(
+          let mut txn = begin_mock(
             cluster_cloned,
             codec_cloned,
             TxnCfg::new(),
@@ -608,7 +606,7 @@ fn mock_cluster_concurrent_slot_isolates_key_and_forbids_cross_keyspace_txn() ->
     let sys_id = resolved_li[0].1.id();
     let pg_id = resolved_li[1].1.id();
     for (slot, codec) in &resolved_li {
-      let txn = TiKvTxn::begin_mock(
+      let txn = begin_mock(
         cluster.clone(),
         codec.clone(),
         TxnCfg::new(),

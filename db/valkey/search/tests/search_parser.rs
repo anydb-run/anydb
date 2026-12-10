@@ -7,7 +7,7 @@ use anydb_valkey_search::{
 };
 use common::{Fixture, block_on};
 
-fn engine() -> SearchEngine<anydb_kv::MockTiKvClient> {
+fn engine() -> SearchEngine<anydb_kv_mock::MockTiKvClient> {
   let engine = Fixture::new().engine();
   let mut schema = IndexSchema::new("idx", TsConfig::Simple).unwrap();
   schema.add_text("title", 1.0).unwrap();

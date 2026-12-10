@@ -5,7 +5,7 @@ use core::{cell::Cell, ops::RangeInclusive};
 /// Every allocation is backed by the durable `SYS_AUTOID` watermark, so a
 /// retried statement, a restarted node and a mock test all observe the same
 /// uniqueness guarantees.
-pub struct AutoIdCache<B: KvClient = KvBackend>(pub BoundedAutoIdCache<TiKvAutoIdStore<B>>);
+pub struct AutoIdCache<B: KvClient = TiKvClient>(pub BoundedAutoIdCache<TiKvAutoIdStore<B>>);
 
 impl<B: KvClient> AutoIdCache<B> {
   /// Wraps one durable allocator.
@@ -110,7 +110,7 @@ impl<B: KvClient> AutoIdCache<B> {
 }
 
 /// Deferred identity column and its sequence.
-pub struct DeferredAutoId<B: KvClient = KvBackend> {
+pub struct DeferredAutoId<B: KvClient = TiKvClient> {
   /// Cache serving the sequence.
   pub cache: Rc<AutoIdCache<B>>,
   /// Sequence identity.

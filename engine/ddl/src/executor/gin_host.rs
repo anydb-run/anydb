@@ -7,7 +7,7 @@
 
 use anydb_base::{ColId, DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us};
 use anydb_fts::{GinDocAlloc, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{TiKvClient, KvClient};
 use anydb_store::SqlTxn;
 use hio_sync::AbortToken;
 
@@ -15,7 +15,7 @@ use super::{GinBackfillHost, GinPage};
 use crate::error::{Error, Result};
 
 /// GIN backfill host bound to one open transaction and one document allocator.
-pub struct ShardedGinHost<'a, A: GinDocAlloc, B: KvClient = KvBackend> {
+pub struct ShardedGinHost<'a, A: GinDocAlloc, B: KvClient = TiKvClient> {
   gin: ShardedGin,
   store: TiKvGinStore<'a, B>,
   alloc: &'a A,

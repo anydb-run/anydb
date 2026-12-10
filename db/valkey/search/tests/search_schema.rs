@@ -7,7 +7,7 @@ use anydb_valkey_search::{
 };
 use common::{Fixture, block_on};
 
-fn engine() -> SearchEngine<anydb_kv::MockTiKvClient> {
+fn engine() -> SearchEngine<anydb_kv_mock::MockTiKvClient> {
   Fixture::new().engine()
 }
 

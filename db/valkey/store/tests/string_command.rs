@@ -1,3 +1,4 @@
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use core::{
   cell::Cell,
   future::Future,
@@ -6,7 +7,7 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId};
-use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
+
 use anydb_valkey_store::{
   Error, Expire, STRING_CHUNK_BYTES, STRING_ENC_INT64, STRING_INT64_BYTES, SetCfg, ValkeyKeyspace,
   ValkeyMeta, ValkeyStore, ValkeyType, chunk_key, decode_meta, encode_meta, meta_key,
@@ -96,7 +97,7 @@ fn kv_backend_enum_drives_the_engine() {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
-  let backend = KvBackend::Mock(MockTiKvClient::new(cluster, codec));
+  let backend = MockTiKvClient::new(cluster, codec);
   let store = ValkeyStore::new(backend, keyspace, tenant(), db())
     .unwrap()
     .with_clock(now_ms);

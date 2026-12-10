@@ -18,7 +18,7 @@ use core::{cmp::Ordering, iter::repeat_n, mem::take};
 
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{TiKvClient, KvClient};
 use anydb_plan::{HierarchyPath, PlanIr};
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{NullOrder, SortDir};
@@ -104,7 +104,7 @@ pub struct HierarchyCfg {
 }
 
 /// Hierarchical traversal operator.
-pub struct HierarchyExec<B: KvClient = KvBackend> {
+pub struct HierarchyExec<B: KvClient = TiKvClient> {
   input: Box<PhysExec<B>>,
   cfg: Box<HierarchyCfg>,
   row_li: Vec<DataRow>,

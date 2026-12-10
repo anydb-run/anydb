@@ -8,12 +8,8 @@ use std::{
 };
 
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
-use anydb_kv::{
-  ASYNC_COMMIT_MAX_MUTATION_CNT, ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE, CommitPlan,
-  DEFAULT_LOCK_TTL_MS, KvError, MockCluster, MockTiKvClient, MutationEntry,
-  ONE_PC_MAX_MUTATION_CNT, ReadMode, TiKvTxn, TxnCfg, TxnMode,
-  rpc::{HeartbeatReq, KvTxnRpc, PrewriteReq, RollbackReq},
-};
+use anydb_kv::{ASYNC_COMMIT_MAX_MUTATION_CNT, ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE, CommitPlan, DEFAULT_LOCK_TTL_MS, KvError, MutationEntry, ONE_PC_MAX_MUTATION_CNT, ReadMode, TxnCfg, TxnMode, rpc::{HeartbeatReq, KvTxnRpc, PrewriteReq, RollbackReq}};
+use anydb_kv_mock::{begin_mock, MockCluster, MockTiKvClient};
 use anydb_kv_proto::kvrpcpb::Op;
 use anydb_tuple::encode_i64;
 use hio::{MockRuntime, Runtime, time::sleep};
@@ -52,7 +48,7 @@ fn pessimistic_force_lock_and_wait_timeout() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"lock");
-    let mut owner = TiKvTxn::begin_mock(
+    let mut owner = begin_mock(
       cluster.clone(),
       codec.clone(),
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -64,7 +60,7 @@ fn pessimistic_force_lock_and_wait_timeout() -> TestResult {
     assert!(cluster.last_force_single());
     assert_eq!(cluster.lock_cnt(), 1);
 
-    let mut waiter = TiKvTxn::begin_mock(
+    let mut waiter = begin_mock(
       cluster.clone(),
       codec.clone(),
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -77,7 +73,7 @@ fn pessimistic_force_lock_and_wait_timeout() -> TestResult {
       _other => return Err(KvError::RegionError("expected a locked key")),
     }
 
-    let mut timed = TiKvTxn::begin_mock(
+    let mut timed = begin_mock(
       cluster.clone(),
       codec.clone(),
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -105,7 +101,7 @@ fn force_lock_acquires_and_advances_for_update_ts() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"force");
-    let mut owner = TiKvTxn::begin_mock(
+    let mut owner = begin_mock(
       cluster.clone(),
       codec.clone(),
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -115,7 +111,7 @@ fn force_lock_acquires_and_advances_for_update_ts() -> TestResult {
     owner.put(&key, b"owner")?;
     owner.lock(slice::from_ref(&key), false).await?;
 
-    let mut contender = TiKvTxn::begin_mock(
+    let mut contender = begin_mock(
       cluster.clone(),
       codec.clone(),
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -143,7 +139,7 @@ fn batch_lock_uses_normal_wake_up_mode() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let first = row_key(1024, b"b1");
     let second = row_key(1024, b"b2");
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec,
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -166,7 +162,7 @@ fn heartbeat_renews_the_lock_lease() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"hb");
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg {
@@ -206,7 +202,7 @@ fn expired_budget_maps_to_57014_and_25p04() -> TestResult {
     let key = row_key(1024, b"expire");
     let past = Instant::now() - Duration::from_millis(1);
 
-    let mut statement = TiKvTxn::begin_mock(
+    let mut statement = begin_mock(
       cluster.clone(),
       codec.clone(),
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -222,7 +218,7 @@ fn expired_budget_maps_to_57014_and_25p04() -> TestResult {
     assert_eq!(BaseError::from(err).sqlstate(), "57014");
     assert_eq!(cluster.lock_cnt(), 0);
 
-    let mut txn_timeout = TiKvTxn::begin_mock(
+    let mut txn_timeout = begin_mock(
       cluster.clone(),
       codec,
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -249,7 +245,7 @@ fn mock_partial_lock_conflict_leaks_no_key() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let first = row_key(1024, b"free");
     let second = row_key(1024, b"busy");
-    let mut owner = TiKvTxn::begin_mock(
+    let mut owner = begin_mock(
       cluster.clone(),
       codec.clone(),
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -260,7 +256,7 @@ fn mock_partial_lock_conflict_leaks_no_key() -> TestResult {
     owner.lock(slice::from_ref(&second), false).await?;
     assert_eq!(cluster.lock_cnt(), 1);
 
-    let mut contender = TiKvTxn::begin_mock(
+    let mut contender = begin_mock(
       cluster.clone(),
       codec,
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -287,7 +283,7 @@ fn sub_millisecond_budget_does_not_block_uncontended_lock() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"fast");
     let deadline = Instant::now() + Duration::from_micros(500);
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec,
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -310,7 +306,7 @@ fn rollback_releases_lock_after_budget_expires() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"expired-rollback");
     let deadline = Instant::now() + Duration::from_millis(5);
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec,
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -337,7 +333,7 @@ fn failed_lock_keeps_earlier_lock_until_rollback() -> TestResult {
     let held = row_key(1024, b"expired-held");
     let free = row_key(1024, b"expired-free");
     let deadline = Instant::now() + Duration::from_millis(5);
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec,
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -376,14 +372,14 @@ fn pessimistic_rollback_sends_bumped_for_update_ts() -> TestResult {
     let key = row_key(1024, b"bumped");
     // The early transaction starts first but locks last, so force-locking the
     // later writer's lock bumps `for_update_ts` above its own start_ts.
-    let mut early = TiKvTxn::begin_mock(
+    let mut early = begin_mock(
       cluster.clone(),
       codec.clone(),
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
       TimeoutBudget::empty(),
     )
     .await?;
-    let mut late = TiKvTxn::begin_mock(
+    let mut late = begin_mock(
       cluster.clone(),
       codec.clone(),
       cfg(TxnMode::Pessimistic, ReadMode::Leader),
@@ -441,7 +437,7 @@ fn shared_pessimistic_lock_primary_commits_as_shared_prewrite() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"shared-primary");
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec.clone(),
       shared_cfg(),
@@ -476,7 +472,7 @@ fn shared_lock_coexists_and_excludes_exclusive_writer() -> TestResult {
     let key = row_key(1024, b"shared");
     let single = slice::from_ref(&key);
 
-    let mut left = TiKvTxn::begin_mock(
+    let mut left = begin_mock(
       cluster.clone(),
       codec.clone(),
       shared_cfg(),
@@ -485,7 +481,7 @@ fn shared_lock_coexists_and_excludes_exclusive_writer() -> TestResult {
     .await?;
     left.ensure_primary(&key);
     left.lock_shared(single, false).await?;
-    let mut right = TiKvTxn::begin_mock(
+    let mut right = begin_mock(
       cluster.clone(),
       codec.clone(),
       shared_cfg(),
@@ -503,7 +499,7 @@ fn shared_lock_coexists_and_excludes_exclusive_writer() -> TestResult {
     assert_eq!(cluster.lock_cnt(), 2);
 
     // An exclusive writer cannot join two shared holders.
-    let mut writer = TiKvTxn::begin_mock(
+    let mut writer = begin_mock(
       cluster.clone(),
       codec.clone(),
       shared_cfg(),
@@ -525,7 +521,7 @@ fn shared_lock_coexists_and_excludes_exclusive_writer() -> TestResult {
     assert_eq!(cluster.lock_cnt(), 0);
 
     // Conversely, a shared reader cannot join an exclusive holder.
-    let mut owner = TiKvTxn::begin_mock(
+    let mut owner = begin_mock(
       cluster.clone(),
       codec.clone(),
       shared_cfg(),
@@ -535,7 +531,7 @@ fn shared_lock_coexists_and_excludes_exclusive_writer() -> TestResult {
     owner.put(&key, b"owner")?;
     owner.lock(single, false).await?;
     let mut reader =
-      TiKvTxn::begin_mock(cluster.clone(), codec, shared_cfg(), TimeoutBudget::empty()).await?;
+      begin_mock(cluster.clone(), codec, shared_cfg(), TimeoutBudget::empty()).await?;
     reader.ensure_primary(&key);
     let err = match reader.lock_shared(single, true).await {
       Err(err) => err,
@@ -558,7 +554,7 @@ fn lock_and_fetch_shared_returns_value_and_coexists() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"shared-fetch");
-    let mut writer = TiKvTxn::begin_mock(
+    let mut writer = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -569,7 +565,7 @@ fn lock_and_fetch_shared_returns_value_and_coexists() -> TestResult {
     writer.commit().await?;
 
     let single = slice::from_ref(&key);
-    let mut left = TiKvTxn::begin_mock(
+    let mut left = begin_mock(
       cluster.clone(),
       codec.clone(),
       shared_cfg(),
@@ -579,7 +575,7 @@ fn lock_and_fetch_shared_returns_value_and_coexists() -> TestResult {
     left.ensure_primary(&key);
     let value_li = left.lock_and_fetch_li(single, false, true).await?;
     assert_eq!(value_li[0], Some(b"value".to_vec()));
-    let mut right = TiKvTxn::begin_mock(
+    let mut right = begin_mock(
       cluster.clone(),
       codec.clone(),
       shared_cfg(),
@@ -666,7 +662,7 @@ fn mock_client_one_pc_commits_without_a_second_phase() -> TestResult {
       .await?;
     assert_ne!(resp.one_pc_commit_ts, 0, "1PC must commit in prewrite");
     assert_eq!(cluster.commit_call_cnt(), 0, "1PC needs no commit round");
-    let reader = TiKvTxn::begin_mock(
+    let reader = begin_mock(
       cluster.clone(),
       codec,
       TxnCfg::new(),
@@ -686,7 +682,7 @@ fn shared_lock_mutation_commits_without_writing_a_value() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"shared-write");
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec.clone(),
       shared_cfg(),

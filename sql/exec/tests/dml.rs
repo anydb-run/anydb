@@ -23,12 +23,13 @@ use anydb_exec::{
   ExecContext, IndexHandle, InsertCfg, InsertExec, LeafBuildCtx, LeafBuilder, MergeActionSpec,
   MergeCfg, MergeExec, MergeWhen, NoSysViewProvider, OuterRowCell, PartitionTarget, PhysExec,
   Predicate, Result as ExecResult, ReturningSpec, ScalarExpr, SlotValue, SubqueryCell,
-  SubqueryFactory, UpdateCfg, UpdateExec, ValuesExec, compile, copy_to_text, decode_analyze_resp,
+  SubqueryFactory, UpdateCfg, UpdateExec, ValuesExec, compile_as, copy_to_text, decode_analyze_resp,
   deferred_auto_id, encode_pk_handle_for_col_li, parse_copy, pk_handle_of_value, stats_key,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{Handle, encode_expr};
-use anydb_kv::{KvBackend, MockCluster, MockTiKvClient, TxnCfg, TxnMode};
+use anydb_kv::{TxnCfg, TxnMode};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_plan::{
   Assignment, ExprTy, InsertNode, OuterRef, PlanId, PlanIr, PlanNode, PlanRef, Slot, SubqueryKind,
   SubqueryRef, SystemColumn, UpdateNode, ValuesNode, opt::AnalyzePlan,
@@ -71,11 +72,11 @@ fn table_meta() -> TableMeta {
   }
 }
 
-async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn, Box<dyn error::Error>> {
+async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
   Ok(
     SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+      MockTiKvClient::new(cluster.clone(), codec),
       cfg,
     )
     .await?,
@@ -83,9 +84,9 @@ async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn, Box<dyn 
 }
 
 /// Builds the TiKV-backed auto-increment cache shared by every executor test.
-fn auto_id_cache(cluster: &MockCluster) -> Result<AutoIdCache, Box<dyn error::Error>> {
+fn auto_id_cache(cluster: &MockCluster) -> Result<AutoIdCache<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  let client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
+  let client = MockTiKvClient::new(cluster.clone(), codec);
   let store = TiKvAutoIdStore::new(client);
   Ok(AutoIdCache::new(BoundedAutoIdCache::new(
     store,

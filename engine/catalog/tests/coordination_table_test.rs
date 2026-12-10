@@ -1,4 +1,5 @@
 //! Table bundle move and delete with dependent metadata rows.
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 
 use std::error;
 
@@ -10,7 +11,7 @@ use anydb_catalog::{
   Catalog, ColumnMeta, DatabaseMeta, FIRST_USER_OID, MetaKind, MetaObject, ReplicaIdentity,
   TableExtList, TableKey, TableMeta,
 };
-use anydb_kv::{MockCluster, MockTiKvClient};
+
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

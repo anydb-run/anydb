@@ -7,7 +7,8 @@ use core::{
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_ddl::{GcQueue, GcTask as DdlGcTask, valkey_version_range};
-use anydb_kv::{KvError, MockCluster, MockTiKvClient, TiKvTxn, TxnCfg};
+use anydb_kv::{KvError, TxnCfg};
+use anydb_kv_mock::{begin_mock, MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   DEFERRED_EXPIRE_MAX, Expire, GC_RANGE_SCAN_LIMIT, GcDrain, GcTask, STRING_CHUNK_BYTES, SetCfg,
   ValkeyKeyspace, ValkeyStore, chunk_key, decode_meta, gc_key, meta_key,
@@ -236,7 +237,7 @@ fn grace_task_at_the_queue_head_does_not_stall_a_ready_task() {
   // Rewrite the queue so the head task is still inside the grace window while
   // the task behind it is old enough to sweep.
   let codec = cluster.codec("anydb").unwrap();
-  let mut txn = block_on(TiKvTxn::begin_mock(
+  let mut txn = block_on(begin_mock(
     cluster.clone(),
     codec,
     TxnCfg::new(),
@@ -260,7 +261,7 @@ fn grace_task_at_the_queue_head_does_not_stall_a_ready_task() {
 fn drain_ignores_foreign_queue() {
   let (store, cluster, keyspace) = store();
   let codec = cluster.codec("anydb").unwrap();
-  let mut txn = block_on(TiKvTxn::begin_mock(
+  let mut txn = block_on(begin_mock(
     cluster.clone(),
     codec,
     TxnCfg::new(),

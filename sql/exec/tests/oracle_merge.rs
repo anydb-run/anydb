@@ -2,6 +2,7 @@
 //!
 //! The delete predicate runs against the updated target row under three-valued
 //! logic: `TRUE` removes the row, while `FALSE` and `NULL` keep the update.
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 
 use std::{error, rc::Rc};
 
@@ -14,7 +15,7 @@ use anydb_exec::{
   PhysExec, Predicate, ScalarExpr, ValuesExec,
 };
 use anydb_index::Handle;
-use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
+
 use anydb_plan::{OFFLINE_DB_ID, OFFLINE_TENANT_ID};
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_ir::MergeMatch;
@@ -64,10 +65,10 @@ fn text(value: &str) -> OwnedDatum {
   OwnedDatum::Text(LocalHipStr::from(String::from(value)))
 }
 
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn, Box<dyn error::Error>> {
+async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
   SqlTxn::begin(
-    KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+    MockTiKvClient::new(cluster.clone(), codec),
     SqlTxnCfg::new(),
   )
   .await
@@ -125,7 +126,7 @@ async fn run_merge(delete_where: Predicate) -> Result<Option<DataRow>, Box<dyn e
   )
   .with_when_li(when_li(delete_where));
   let mut exec = PhysExec::Merge(Box::new(exec));
-  let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
   let _ = exec.next_chunk(&mut ctx).await?;
   let read_store = TableStore::new(table_meta(), ColId::new(1))?;
   let mut txn = txn.lock().await;

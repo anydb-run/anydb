@@ -5,11 +5,8 @@ use std::{cell::RefCell, error, rc::Rc, thread::Builder as ThreadBuilder, time::
 
 use anydb_base::TimeoutBudget;
 use anydb_grpc::{GrpcChannel, H2Cfg};
-use anydb_kv::{
-  CoprClient, CoprOpt, CoprReq, CoprRow, CoprRun, CoprStream, CoprTask, CoprValue, DagPlan,
-  ExecNode, KeyspaceCodec, KvClient, MockCluster, MockTiKvClient, REQ_TYPE_DAG, ReadMode,
-  TiKvTransport,
-};
+use anydb_kv::{CoprClient, CoprOpt, CoprReq, CoprRow, CoprRun, CoprStream, CoprTask, CoprValue, DagPlan, ExecNode, KeyspaceCodec, KvClient, REQ_TYPE_DAG, ReadMode, TiKvTransport};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_kv_proto::{
   coprocessor, errorpb,
   metapb::{self, Peer, RegionEpoch},

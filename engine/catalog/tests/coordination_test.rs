@@ -1,4 +1,5 @@
 //! Single-snapshot database deletion, coordination leases and cache fencing.
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 
 use std::error;
 
@@ -14,7 +15,7 @@ use anydb_catalog::{
   ext_key, obj_key, oid_key, policy_key, pub_key, repl_slot_key, repl_snapshot_key,
   schema_diff_key, schema_key, schema_ver_key, seq_key, sub_key, trigger_key, view_key,
 };
-use anydb_kv::{MockCluster, MockTiKvClient};
+
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

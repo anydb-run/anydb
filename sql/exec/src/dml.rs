@@ -16,7 +16,7 @@ use anydb_index::{
   EXPR_MAGIC, ExprPlan, Handle, IndexEntry, IndexSpec, LOCAL_INCLUDE_TAG, Row as IndexRow,
   compile_expr,
 };
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{TiKvClient, KvClient};
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{SqlTxn, TableStore};

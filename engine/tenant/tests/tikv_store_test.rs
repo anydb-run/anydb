@@ -1,4 +1,5 @@
 //! Durable `<prefix>_sys` loader and cross-node quota slices.
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 
 use std::error;
 
@@ -6,7 +7,7 @@ use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, LeaseOwnerId, NodeId, RoleId, RoleScope, TenantId,
   TimeoutBudget, TimeoutCeiling, Tso,
 };
-use anydb_kv::{MockCluster, MockTiKvClient};
+
 use anydb_tenant::{
   ConnLeaseScope, ConnLeaseStore, EnabledEngineSet, EngineAllocation, Error, LeaseReq,
   LocalLeaseStore, PlatformRoleBinding, TenantLoader, TenantMeta, TenantRole, TenantSnapshot,

@@ -3,10 +3,8 @@
 use std::{error, time::Instant};
 
 use anydb_base::{RootScope, TimeoutBudget};
-use anydb_kv::{
-  ContextCfg, GcBound, GcCoordinator, GcDestroyTask, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster,
-  MockTiKvClient, TiKvTxn, TxnCfg, resolve_keyspace, unsafe_destroy_range,
-};
+use anydb_kv::{ContextCfg, GcBound, GcCoordinator, GcDestroyTask, KvError, MIN_PHYSICAL_TABLE_ID, TxnCfg, resolve_keyspace, unsafe_destroy_range};
+use anydb_kv_mock::{begin_mock, MockCluster, MockTiKvClient};
 use anydb_kv_proto::keyspacepb::KeyspaceState;
 use anydb_tuple::{decode_memcmp, encode_i64};
 use hio::MockRuntime;
@@ -91,7 +89,7 @@ fn logical_key_is_physically_isolated() -> TestResult {
     let beta = cluster.codec("ks_beta")?;
     let key = row_key(1024, b"same");
 
-    let mut alpha_txn = TiKvTxn::begin_mock(
+    let mut alpha_txn = begin_mock(
       cluster.clone(),
       alpha.clone(),
       TxnCfg::new(),
@@ -101,7 +99,7 @@ fn logical_key_is_physically_isolated() -> TestResult {
     alpha_txn.put(&key, b"alpha")?;
     alpha_txn.commit().await?;
 
-    let mut beta_txn = TiKvTxn::begin_mock(
+    let mut beta_txn = begin_mock(
       cluster.clone(),
       beta.clone(),
       TxnCfg::new(),
@@ -111,7 +109,7 @@ fn logical_key_is_physically_isolated() -> TestResult {
     beta_txn.put(&key, b"beta")?;
     beta_txn.commit().await?;
 
-    let alpha_reader = TiKvTxn::begin_mock(
+    let alpha_reader = begin_mock(
       cluster.clone(),
       alpha,
       TxnCfg::new(),
@@ -119,7 +117,7 @@ fn logical_key_is_physically_isolated() -> TestResult {
     )
     .await?;
     let beta_reader =
-      TiKvTxn::begin_mock(cluster.clone(), beta, TxnCfg::new(), TimeoutBudget::empty()).await?;
+      begin_mock(cluster.clone(), beta, TxnCfg::new(), TimeoutBudget::empty()).await?;
     assert_eq!(alpha_reader.get(&key).await?, Some(b"alpha".to_vec()));
     assert_eq!(beta_reader.get(&key).await?, Some(b"beta".to_vec()));
     Ok::<(), KvError>(())
@@ -141,7 +139,7 @@ fn destroy_range_is_guarded_and_stays_inside_one_keyspace() -> TestResult {
     let key = row_key(1024, b"same");
 
     for (codec, value) in [(&alpha, b"alpha".as_slice()), (&beta, b"beta".as_slice())] {
-      let mut txn = TiKvTxn::begin_mock(
+      let mut txn = begin_mock(
         cluster.clone(),
         codec.clone(),
         TxnCfg::new(),
@@ -442,7 +440,7 @@ fn destroy_range_accepts_only_exact_valkey_version_intervals() -> TestResult {
       Err(KvError::UnsafeDestroyRejected(_))
     ));
 
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),

@@ -13,13 +13,14 @@ use anydb_exec::{
   ExecContext, IndexLookUpExec, NoSysViewProvider, PhysExec, Result as ExecResult, ScanExec,
 };
 use anydb_index::{Handle, IndexSpec, Row};
-use anydb_kv::{CoprClient, CoprRow, CoprValue, ExecNode, KvBackend, MockCluster, MockTiKvClient};
+use anydb_kv::{CoprClient, CoprRow, CoprValue, ExecNode};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_sql_dialect::PgDialect;
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
 use hio::{MockRuntime, sync::Mutex};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type CoprResult = Result<Rc<CoprClient<KvBackend>>, Box<dyn error::Error>>;
+type CoprResult = Result<Rc<CoprClient<MockTiKvClient>>, Box<dyn error::Error>>;
 
 fn table_meta(pk_col_li: Vec<ColId>, scope_id: Option<anydb_base::ScopeId>) -> TableMeta {
   TableMeta {
@@ -64,22 +65,22 @@ fn table_meta(pk_col_li: Vec<ColId>, scope_id: Option<anydb_base::ScopeId>) -> T
   }
 }
 
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn, Box<dyn error::Error>> {
+async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
   Ok(
     SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+      MockTiKvClient::new(cluster.clone(), codec),
       SqlTxnCfg::new(),
     )
     .await?,
   )
 }
 
-async fn begin_cfg(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn, Box<dyn error::Error>> {
+async fn begin_cfg(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
   Ok(
     SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+      MockTiKvClient::new(cluster.clone(), codec),
       cfg,
     )
     .await?,
@@ -98,14 +99,14 @@ fn wide_table_meta(pk_col_li: Vec<ColId>) -> TableMeta {
 fn copr(cluster: &MockCluster) -> CoprResult {
   let codec = cluster.codec("anydb")?;
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  Ok(Rc::new(CoprClient::new(KvBackend::Mock(client))))
+  Ok(Rc::new(CoprClient::new(client)))
 }
 
 fn lookup(
   store: TableStore,
-  txn: Rc<Mutex<SqlTxn>>,
+  txn: Rc<Mutex<SqlTxn<MockTiKvClient>>>,
   cluster: &MockCluster,
-) -> ExecResult<IndexLookUpExec> {
+) -> ExecResult<IndexLookUpExec<MockTiKvClient>> {
   IndexLookUpExec::from_index(
     store,
     txn,
@@ -269,7 +270,7 @@ fn pushed_index_scan_feeds_the_handle_lookup() -> TestResult {
     let txn = Rc::new(Mutex::new(txn));
     let exec = lookup(store, txn, &cluster)?;
     let mut exec = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut row_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       row_li.extend(chunk.into_row_li());
@@ -336,7 +337,7 @@ fn pushed_index_scan_serves_a_non_covering_projection() -> TestResult {
     )?
     .with_copr(copr(&cluster)?);
     let mut exec = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut row_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       row_li.extend(chunk.into_row_li());
@@ -364,7 +365,7 @@ fn empty_serializable_dag_lookup_tracks_the_table_epoch() -> TestResult {
     let txn = Rc::new(Mutex::new(reader));
     let exec = lookup(store, Rc::clone(&txn), &cluster)?;
     let mut exec = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     // The index side is empty, so only opening the stream can record the
     // predicate epoch the serializable scan depends on.
     assert!(exec.next_chunk(&mut ctx).await?.is_none());

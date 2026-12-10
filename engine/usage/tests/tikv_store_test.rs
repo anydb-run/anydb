@@ -1,4 +1,5 @@
 //! TiKV usage store: multi-keyspace merge, idempotent replay and pagination.
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 
 use core::slice;
 use std::time::{Duration, Instant};
@@ -7,7 +8,7 @@ use anydb_base::{
   DatabaseId, EngineKind, KeyBound, KeyRange, RoleId, TenantId, TimeoutBudget, UsageSlice,
 };
 use anydb_engine_spi::UsageSinkSpi;
-use anydb_kv::{MockCluster, MockTiKvClient};
+
 use anydb_usage::{
   Error, FlushToken, MemoryUsageStore, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_TENANT_HOURLY,
   TiKvUsageStore, UsageCounter, UsageFilter, UsageKey, UsageRollup, UsageRow, UsageStore,

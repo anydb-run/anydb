@@ -14,7 +14,7 @@ impl OuterKeyExpr {
 }
 
 /// Single-pass hash set state for a decorrelated `EXISTS` subquery.
-pub struct DecorrelatedExists<B: KvClient = KvBackend> {
+pub struct DecorrelatedExists<B: KvClient = TiKvClient> {
   /// Uncorrelated inner pipeline built once with local filters pushed down.
   pub inner: Option<Box<PhysExec<B>>>,
   /// Inner correlation key expressions.
@@ -26,7 +26,7 @@ pub struct DecorrelatedExists<B: KvClient = KvBackend> {
 }
 
 /// Single-pass hash-grouped aggregate state for a decorrelated scalar subquery.
-pub struct DecorrelatedScalarAgg<B: KvClient = KvBackend> {
+pub struct DecorrelatedScalarAgg<B: KvClient = TiKvClient> {
   /// Uncorrelated inner pipeline built once with local filters pushed down.
   pub inner: Option<Box<PhysExec<B>>>,
   /// Inner correlation key expressions.
@@ -46,7 +46,7 @@ pub struct DecorrelatedScalarAgg<B: KvClient = KvBackend> {
 }
 
 /// Execution strategy for one correlated subquery.
-pub enum CorrelatedExecMode<B: KvClient = KvBackend> {
+pub enum CorrelatedExecMode<B: KvClient = TiKvClient> {
   /// Rebuilds and runs the subquery pipeline for every outer row.
   PerRow(SubqueryFactory<B>),
   /// Evaluates a correlated `EXISTS` subquery in a single pass over the inner table.
@@ -56,7 +56,7 @@ pub enum CorrelatedExecMode<B: KvClient = KvBackend> {
 }
 
 /// One correlated subquery attached to an outer operator.
-pub struct CorrelatedSubqueryPlan<B: KvClient = KvBackend> {
+pub struct CorrelatedSubqueryPlan<B: KvClient = TiKvClient> {
   /// Evaluation kind.
   pub kind: SubqueryKind,
   /// Left operands of an `IN` / row-`IN` test.
@@ -94,7 +94,7 @@ pub enum CorrelatedMode {
 }
 
 /// Evaluates correlated scalar, `EXISTS`, and `IN` subqueries per outer row or in one pass.
-pub struct CorrelatedSubqueryExec<B: KvClient = KvBackend> {
+pub struct CorrelatedSubqueryExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   mode: CorrelatedMode,
@@ -105,7 +105,7 @@ pub struct CorrelatedSubqueryExec<B: KvClient = KvBackend> {
 }
 
 /// Configuration for building [`CorrelatedSubqueryExec`].
-pub struct CorrelatedSubquerySpec<B: KvClient = KvBackend> {
+pub struct CorrelatedSubquerySpec<B: KvClient = TiKvClient> {
   /// Output column types.
   pub out_ty: Vec<SqlType>,
   /// Upstream input operator.
@@ -493,10 +493,10 @@ fn array_value(elem_ty: SqlType, row_li: &[DataRow]) -> Result<OwnedDatum> {
 }
 
 /// Rebuilds one correlated subplan for a single outer row.
-pub type LateralFactory<B = KvBackend> = Box<dyn FnMut() -> Result<(Box<PhysExec<B>>, Option<Predicate>)>>;
+pub type LateralFactory<B = TiKvClient> = Box<dyn FnMut() -> Result<(Box<PhysExec<B>>, Option<Predicate>)>>;
 
 /// Rebuilds one recursive step over the current work table.
-pub type RecursiveFactory<B = KvBackend> = Box<dyn FnMut() -> Result<Box<PhysExec<B>>>>;
+pub type RecursiveFactory<B = TiKvClient> = Box<dyn FnMut() -> Result<Box<PhysExec<B>>>>;
 
 /// Depth guard of a recursive CTE.
 const RECURSIVE_MAX_DEPTH: u32 = 1_000;
@@ -514,7 +514,7 @@ impl Drop for OuterScopeGuard {
 }
 
 /// Nested-loop join whose right input is rebuilt per left row.
-pub struct LateralJoinExec<B: KvClient = KvBackend> {
+pub struct LateralJoinExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   left: Box<PhysExec<B>>,
   factory: LateralFactory<B>,
@@ -631,7 +631,7 @@ impl<B: KvClient> ExecutorMeta for LateralJoinExec<B> {
 }
 
 /// Recursive CTE iteration over a rebuilt step plan.
-pub struct RecursiveCteExec<B: KvClient = KvBackend> {
+pub struct RecursiveCteExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   seed: Box<PhysExec<B>>,
   factory: RecursiveFactory<B>,

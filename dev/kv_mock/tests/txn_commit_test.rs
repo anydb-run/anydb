@@ -12,16 +12,9 @@ use std::{
 };
 
 use anydb_base::{TimeoutBudget, TimeoutKind};
-use anydb_kv::{
-  CommitKind, CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity,
-  KvResult, MockCluster, MockTiKvClient, ONE_PC_MAX_MUTATION_CNT, ReadMode, Route, ScanReq,
-  TiKvTxn, TxnCfg, TxnMode,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
+use anydb_kv::{CommitKind, CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult, ONE_PC_MAX_MUTATION_CNT, ReadMode, Route, ScanReq, TxnCfg, TiKvTxn, TxnMode, rpc::{
+    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp, CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp, PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq, }};
+use anydb_kv_mock::{begin_mock, MockCluster, MockTiKvClient};
 use anydb_tuple::encode_i64;
 use hio::{MockRuntime, Runtime, time::sleep};
 
@@ -300,7 +293,7 @@ fn for_update_lock_is_released_by_two_phase_commit() -> TestResult {
     assert_eq!(log.commit_cnt.get(), 1);
     assert_eq!(*log.commit_key_li.borrow(), vec![written.clone()]);
 
-    let reader = TiKvTxn::begin_mock(
+    let reader = begin_mock(
       cluster.clone(),
       codec,
       TxnCfg::new(),

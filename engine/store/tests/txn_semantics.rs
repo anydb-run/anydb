@@ -6,13 +6,14 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
-use anydb_kv::{KvBackend, KvError, MockCluster, MockTiKvClient};
+use anydb_kv::{KvError};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_kv_proto::kvrpcpb::Op;
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag, row_prefix};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Error>;
-type TxnResult = Result<SqlTxn, Error>;
+type TxnResult = Result<SqlTxn<MockTiKvClient>, Error>;
 
 const PHYS_TABLE_ID: i64 = 1024;
 
@@ -76,7 +77,7 @@ fn null_row(id: i64) -> Vec<(ColId, OwnedDatum)> {
 async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> TxnResult {
   let codec = cluster.codec("anydb")?;
   SqlTxn::begin(
-    KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+    MockTiKvClient::new(cluster.clone(), codec),
     cfg,
   )
   .await

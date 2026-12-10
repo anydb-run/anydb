@@ -21,9 +21,9 @@ fn subquery_expr(shared: &SubqueryCell) -> ScalarExpr {
 }
 
 /// Scalar subquery returning the second column of the current outer row.
-fn outer_name_correlated(outer: &OuterRowCell, shared: &SubqueryCell) -> DmlCorrelatedSubquery {
+fn outer_name_correlated(outer: &OuterRowCell, shared: &SubqueryCell) -> DmlCorrelatedSubquery<MockTiKvClient> {
   let outer_ref = Rc::clone(outer);
-  let factory: SubqueryFactory = Box::new(move || {
+  let factory: SubqueryFactory<MockTiKvClient> = Box::new(move || {
     let value = outer_ref
       .borrow()
       .first()
@@ -81,7 +81,7 @@ fn update_correlated_subquery_reads_the_locked_row() -> TestResult {
       .with_correlated(corr),
     ));
     exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new_in(
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(
         TimeoutBudget::empty(),
       ))
       .await?;
@@ -132,7 +132,7 @@ fn delete_correlated_subquery_filters_the_locked_row() -> TestResult {
       .with_correlated(corr),
     ));
     exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new_in(
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(
         TimeoutBudget::empty(),
       ))
       .await?;
@@ -195,7 +195,7 @@ fn insert_correlated_subquery_runs_before_with_check() -> TestResult {
 struct CorrelatedDmlLeaf {
   plan: PlanIr,
   meta: TableMeta,
-  txn: Rc<Mutex<SqlTxn>>,
+  txn: Rc<Mutex<SqlTxn<MockTiKvClient>>>,
   input_ty: Vec<SqlType>,
   input_row_li: Vec<DataRow>,
 }
@@ -213,8 +213,8 @@ impl CorrelatedDmlLeaf {
   }
 }
 
-impl LeafBuilder for CorrelatedDmlLeaf {
-  fn build_leaf(&mut self, _plan: &PlanRef<'_>, _id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+impl LeafBuilder<MockTiKvClient> for CorrelatedDmlLeaf {
+  fn build_leaf(&mut self, _plan: &PlanRef<'_>, _id: PlanId) -> ExecResult<Option<Box<PhysExec<MockTiKvClient>>>> {
     Ok(None)
   }
 
@@ -222,8 +222,8 @@ impl LeafBuilder for CorrelatedDmlLeaf {
     &mut self,
     plan: &PlanRef<'_>,
     id: PlanId,
-    ctx: LeafBuildCtx<'_>,
-  ) -> ExecResult<Option<Box<PhysExec>>> {
+    ctx: LeafBuildCtx<'_, MockTiKvClient>,
+  ) -> ExecResult<Option<Box<PhysExec<MockTiKvClient>>>> {
     let Some(PlanNode::Update(node)) = plan.node(id) else {
       return Ok(None);
     };
@@ -367,8 +367,8 @@ fn compiled_update_evaluates_an_in_subquery_per_row() -> TestResult {
       input_ty: vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
       input_row_li: vec![vec![int(1), text("a"), int(10)]],
     }));
-    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, leaf)?;
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut exec = compile_as::<PgDialect, NoSysViewProvider, MockTiKvClient, _>(&plan, leaf)?;
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk(&mut ctx).await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -436,8 +436,8 @@ fn compiled_update_evaluates_an_outer_ref_subquery_per_row() -> TestResult {
       input_ty: vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
       input_row_li: vec![vec![int(1), text("a"), int(10)]],
     }));
-    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, leaf)?;
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut exec = compile_as::<PgDialect, NoSysViewProvider, MockTiKvClient, _>(&plan, leaf)?;
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk(&mut ctx).await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -503,7 +503,7 @@ fn merge_correlated_subquery_reads_the_locked_target() -> TestResult {
       .with_correlated(corr),
     ));
     exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new_in(
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(
         TimeoutBudget::empty(),
       ))
       .await?;

@@ -1,3 +1,4 @@
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use core::{
   cell::Cell,
   future::Future,
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anydb_base::{DatabaseId, TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
-use anydb_kv::{MockCluster, MockTiKvClient};
+
 use anydb_valkey_queue::{KeyWakeInbox, ListPop, QueueCfg, ValkeyQueue};
 use anydb_valkey_store::ValkeyKeyspace;
 use hio_sync::AbortSource;

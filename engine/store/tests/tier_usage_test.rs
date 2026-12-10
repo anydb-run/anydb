@@ -1,4 +1,5 @@
 //! Tier write guards and savepoint-safe logical byte accounting.
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 
 use std::error;
 
@@ -8,7 +9,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_index::{Handle, IndexSpec, Row};
-use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
+
 use anydb_store::{Error, SqlTxn, SqlTxnCfg, TableStore, TxnUsageBuf, UsageDelta, encode_row_xmin};
 use hio::MockRuntime;
 
@@ -61,11 +62,11 @@ fn row_b() -> Vec<(ColId, OwnedDatum)> {
   ]
 }
 
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn, Box<dyn error::Error>> {
+async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
   Ok(
     SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+      MockTiKvClient::new(cluster.clone(), codec),
       SqlTxnCfg::new(),
     )
     .await?,

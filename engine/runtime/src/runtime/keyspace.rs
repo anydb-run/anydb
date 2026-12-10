@@ -11,11 +11,9 @@ use std::rc::Rc;
 use anydb_base::{EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlot, RootScope};
 use anydb_grpc::{GrpcCompression as WireCompression, GrpcCompressionCfg as WireCompressionCfg};
 use anydb_kv::{
-  KeyspaceCodec, KvBackend, KvClient, PdClient, TiKvTransport, connect_transport, resolve_keyspace,
-  resolve_keyspace_layout,
+  KeyspaceCodec, KvClient, PdClient, TiKvClient, TiKvTransport, connect_transport,
+  resolve_keyspace, resolve_keyspace_layout,
 };
-#[cfg(feature = "mock")]
-use anydb_kv::{MockCluster, MockTiKvClient};
 
 use crate::{
   config::{AnyDbConfig, GrpcCompression},
@@ -36,15 +34,13 @@ struct KeyspaceView<B> {
 
 /// Resolved keyspace views of one compute node.
 ///
-/// The backend defaults to [`KvBackend`] so the current callers keep their
-/// syntax; every accessor already works for any [`KvClient`].
-pub struct CoreKeyspaceSet<B: KvClient = KvBackend> {
+/// The backend defaults to the production TiKV client; every accessor works
+/// for any [`KvClient`], so an engine can inject its own implementation.
+pub struct CoreKeyspaceSet<B: KvClient = TiKvClient> {
   layout: KeyspaceLayout,
   sys: KeyspaceView<B>,
   engine_li: [Option<KeyspaceView<B>>; ENGINE_CNT],
   transport: Option<TiKvTransport>,
-  #[cfg(feature = "mock")]
-  cluster: Option<MockCluster>,
 }
 
 impl<B: KvClient> CoreKeyspaceSet<B> {
@@ -85,8 +81,6 @@ impl<B: KvClient> CoreKeyspaceSet<B> {
       sys,
       engine_li,
       transport,
-      #[cfg(feature = "mock")]
-      cluster: None,
     })
   }
 
@@ -166,16 +160,9 @@ impl<B: KvClient> CoreKeyspaceSet<B> {
     self.transport = Some(transport);
     self
   }
-
-  /// Mock cluster behind the set, when it is simulator-backed.
-  #[cfg(feature = "mock")]
-  #[inline]
-  pub fn mock_cluster(&self) -> Option<&MockCluster> {
-    self.cluster.as_ref()
-  }
 }
 
-impl CoreKeyspaceSet<KvBackend> {
+impl CoreKeyspaceSet<TiKvClient> {
   /// Resolves the configured slots against one real PD/TiKV cluster.
   ///
   /// # Errors
@@ -192,7 +179,7 @@ impl CoreKeyspaceSet<KvBackend> {
     let transport = connect_transport(Rc::clone(pd), compression_cfg(cfg))
       .await
       .map_err(Error::Kv)?;
-    let mut view_li: [Option<KeyspaceView<KvBackend>>; SLOT_CNT] = array::from_fn(|_| None);
+    let mut view_li: [Option<KeyspaceView<TiKvClient>>; SLOT_CNT] = array::from_fn(|_| None);
     match cfg.keyspace_id {
       Some(id) => {
         let codec = resolve_keyspace(&**pd, &RootScope::Id(id), cfg.auto_create_keyspace)
@@ -214,54 +201,12 @@ impl CoreKeyspaceSet<KvBackend> {
           let client = transport.client_for_slot_with(slot, codec.clone());
           view_li[slot_index(slot)] = Some(KeyspaceView {
             codec,
-            backend: KvBackend::TiKv(client),
+            backend: client,
           });
         }
       }
     }
     Self::assemble(layout, view_li, Some(transport))
-  }
-
-  /// Resolves the configured slots against one deterministic mock cluster.
-  ///
-  /// The mock resolves through the same [`resolve_keyspace_layout`] and
-  /// [`resolve_keyspace`] paths as PD, so a disabled or archived keyspace is
-  /// rejected instead of being silently re-created under a fresh identifier.
-  ///
-  /// # Errors
-  ///
-  /// Returns an invalid prefix, a disabled or missing keyspace, or a
-  /// configuration failure.
-  #[cfg(feature = "mock")]
-  pub(crate) async fn new_mock(
-    cfg: &AnyDbConfig,
-    enabled_li: &[EngineKind],
-    cluster: MockCluster,
-  ) -> Result<Self> {
-    let layout = KeyspaceLayout::new(cfg.keyspace_prefix())
-      .map_err(|err| Error::Config(format!("invalid keyspace prefix: {err}")))?;
-    let mut view_li: [Option<KeyspaceView<KvBackend>>; SLOT_CNT] = array::from_fn(|_| None);
-    match cfg.keyspace_id {
-      Some(id) => {
-        let codec = resolve_keyspace(&cluster, &RootScope::Id(id), cfg.auto_create_keyspace)
-          .await
-          .map_err(Error::Kv)?;
-        fill_single_mock(&cluster, &mut view_li, codec, enabled_li);
-      }
-      None => {
-        let resolved = cluster
-          .resolve_layout(&layout, &slot_li(enabled_li), cfg.auto_create_keyspace)
-          .await
-          .map_err(Error::Kv)?;
-        for (slot, codec) in resolved {
-          let backend = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone()));
-          view_li[slot_index(slot)] = Some(KeyspaceView { codec, backend });
-        }
-      }
-    }
-    let mut set = Self::assemble(layout, view_li, None)?;
-    set.cluster = Some(cluster);
-    Ok(set)
   }
 }
 
@@ -289,7 +234,7 @@ const fn slot_index(slot: KeyspaceSlot) -> usize {
 /// Fills every enabled slot with the same real single-keyspace view.
 fn fill_single(
   transport: &TiKvTransport,
-  view_li: &mut [Option<KeyspaceView<KvBackend>>; SLOT_CNT],
+  view_li: &mut [Option<KeyspaceView<TiKvClient>>; SLOT_CNT],
   codec: KeyspaceCodec,
   enabled_li: &[EngineKind],
 ) {
@@ -298,26 +243,11 @@ fn fill_single(
     let client = transport.client_for_slot_with(slot, codec.clone());
     view_li[slot_index(slot)] = Some(KeyspaceView {
       codec: codec.clone(),
-      backend: KvBackend::TiKv(client),
+      backend: client,
     });
   }
 }
 
-/// Fills every enabled slot with the same mock single-keyspace view.
-#[cfg(feature = "mock")]
-fn fill_single_mock(
-  cluster: &MockCluster,
-  view_li: &mut [Option<KeyspaceView<KvBackend>>; SLOT_CNT],
-  codec: KeyspaceCodec,
-  enabled_li: &[EngineKind],
-) {
-  for slot in slot_li(enabled_li) {
-    view_li[slot_index(slot)] = Some(KeyspaceView {
-      codec: codec.clone(),
-      backend: KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
-    });
-  }
-}
 
 /// Error raised when the mandatory control plane never resolved.
 fn missing_sys() -> Error {

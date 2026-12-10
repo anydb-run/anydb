@@ -4,10 +4,8 @@ use std::{cell::Cell, collections::BTreeMap, error, net::Ipv4Addr, rc::Rc};
 
 use anydb_base::TimeoutKind;
 use anydb_grpc::{GrpcChannel, GrpcError, H2Cfg};
-use anydb_kv::{
-  BucketMeta, KvError, LocalRegionCache, MockCluster, PdClient, RegionRecovery, TsoAlloc,
-  TsoBatcher, TsoSource, recover_region_error,
-};
+use anydb_kv::{BucketMeta, KvError, LocalRegionCache, PdClient, RegionRecovery, TsoAlloc, TsoBatcher, TsoSource, recover_region_error};
+use anydb_kv_mock::{MockCluster};
 use anydb_kv_proto::{errorpb, metapb, pdpb};
 use hio::{
   IoError, IoResult, MockRuntime, Runtime,

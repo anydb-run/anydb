@@ -8,17 +8,16 @@ use std::{
 use anydb_base::TimeoutBudget;
 use anydb_kv_proto::{coprocessor, kvrpcpb};
 
-use super::{MOCK_LOG_CAP, MockCluster, MockCoprCall, MockLock, compose, insert_holder};
-use crate::{
-  backend::{
-    CoprReq, DestroyReq, ForceLockResult, GetReq, KvClient, KvIdentity, PairLi, PessimisticReq,
-    PessimisticResp, Route, ScanReq, ValueLi, push_route_li, route_li_from_split,
-  },
-  copr::CoprBatch,
-  error::{KvError, KvResult, LockedKey},
-  keyspace::{KeyspaceCodec, MIN_PHYSICAL_TABLE_ID},
-  region::{DEFAULT_REGION_CAPACITY, LocalRegionCache},
-  txn::ReadMode,
+use anydb_kv::{
+  CoprBatch, CoprReq, DEFAULT_REGION_CAPACITY, DestroyReq, GetReq, KeyspaceCodec, KvClient,
+  KvError, KvIdentity, KvResult, LocalRegionCache, LockedKey, MIN_PHYSICAL_TABLE_ID, ReadMode,
+  Route, ScanReq,
+  rpc::{ForceLockResult, PessimisticReq, PessimisticResp},
+};
+
+use super::{
+  MOCK_LOG_CAP, MockCluster, MockCoprCall, MockLock, PairLi, ValueLi, compose, insert_holder,
+  route_util::{push_route_li, route_li_from_split},
 };
 
 /// One client bound to a keyspace inside a shared mock cluster.

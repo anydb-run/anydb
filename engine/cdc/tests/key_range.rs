@@ -4,7 +4,8 @@ use std::error;
 
 use anydb_base::{EngineKind, TimeoutBudget, Tso};
 use anydb_cdc::{CdcPipeline, PipelineCfg};
-use anydb_kv::{MockCluster, TiKvTxn, TxnCfg};
+use anydb_kv::{TxnCfg};
+use anydb_kv_mock::{begin_mock, MockCluster};
 use anydb_tuple::encode_i64;
 use hio::MockRuntime;
 
@@ -33,7 +34,7 @@ fn key_range_delivers_system_rows_and_drops_user_rows() -> TestResult {
     let sys_key = row_key(1, b"meta");
     let user_key = row_key(1024, b"row");
 
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),

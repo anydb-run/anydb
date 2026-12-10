@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, SYS_DOMAIN_FLAG};
 use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{TiKvClient, KvClient};
 use anydb_plan::{SequenceCall, SequenceCallKind};
 use anydb_sql_dialect::SqlDialect;
 use ihash::HashMap;
@@ -65,7 +65,7 @@ struct Cursor {
 }
 
 /// Session sequence allocation and last-value state.
-pub struct SequenceState<B: KvClient = KvBackend> {
+pub struct SequenceState<B: KvClient = TiKvClient> {
   curr: HashMap<u64, i64>,
   cursor: HashMap<u64, Cursor>,
   auto_id: Option<Rc<AutoIdCache<B>>>,
@@ -219,7 +219,7 @@ fn map_distributed_tick(tick: i64, name: &str, meta: SequenceMeta) -> Result<i64
 }
 
 /// Sequence projection operator.
-pub struct SequenceExec<B: KvClient = KvBackend> {
+pub struct SequenceExec<B: KvClient = TiKvClient> {
   input: Box<PhysExec<B>>,
   out_ty: Vec<SqlType>,
   call_li: Vec<SequenceCall>,

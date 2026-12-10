@@ -1,14 +1,14 @@
 /// Host that routes every row into one child and allocates synthetic handles
 /// for primary-key-less tables, recording every index maintenance call.
 struct SyntheticRouteHost<'a> {
-  inner: DmlHost<'a>,
+  inner: DmlHost<'a, MockTiKvClient>,
   target: TableMeta,
   handle_col: ColId,
   next_id: Cell<i64>,
   index_log: IndexLog,
 }
 
-impl DmlHostSpi for SyntheticRouteHost<'_> {
+impl DmlHostSpi<MockTiKvClient> for SyntheticRouteHost<'_> {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.inner.validate_row(projection, row)
   }
@@ -63,7 +63,7 @@ impl DmlHostSpi for SyntheticRouteHost<'_> {
   }
 }
 
-fn seed_child(store: &TableStore, txn: &mut SqlTxn, handle: Handle, name: &str) -> TestResult {
+fn seed_child(store: &TableStore, txn: &mut SqlTxn<MockTiKvClient>, handle: Handle, name: &str) -> TestResult {
   store.insert(
     txn,
     &handle,
@@ -108,13 +108,13 @@ fn insert_on_conflict_routes_to_the_child_partition() -> TestResult {
     });
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = SyntheticRouteHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       target: child_meta,
       handle_col: ColId::new(11),
       next_id: Cell::new(0),
       index_log: Rc::new(RefCell::new(Vec::new())),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     let row = child_store
@@ -160,13 +160,13 @@ fn update_routes_to_a_child_with_different_column_ids() -> TestResult {
     .with_assignment_li(vec![(1, ScalarExpr::Const(text("b")))]);
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = SyntheticRouteHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       target: child_meta,
       handle_col: ColId::new(11),
       next_id: Cell::new(0),
       index_log: Rc::new(RefCell::new(Vec::new())),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     let row = child_store
@@ -215,13 +215,13 @@ fn update_pk_less_cross_partition_uses_the_host_handle() -> TestResult {
     .with_assignment_li(vec![(1, ScalarExpr::Const(text("moved")))]);
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = SyntheticRouteHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       target: child_meta,
       handle_col: ColId::new(11),
       next_id: Cell::new(100),
       index_log: Rc::new(RefCell::new(Vec::new())),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     assert!(

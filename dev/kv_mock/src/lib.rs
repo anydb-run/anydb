@@ -10,26 +10,28 @@ mod cluster;
 mod copr;
 mod eval;
 mod route;
+mod route_util;
 mod txn_rpc;
 
 use std::{cell::RefCell, collections::BTreeMap, ops::Bound, rc::Rc};
 
 use anydb_base::Tso;
+use anydb_kv::{
+  CdcPollReq, CdcPollResp, CdcSource, ClusterBackend, CoprRow, GcBarrier, GcPd, GcState,
+  KeyspaceCodec, KeyspaceSource, KvError, KvResult, LockedKey, MutOp, MutationEntry, TsoAlloc,
+  TsoSource, TxnSafePointAdvance,
+};
 use anydb_kv_proto::{cdcpb, keyspacepb::KeyspaceMeta, kvrpcpb};
 use anydb_tuple::decode_memcmp;
 pub use client::MockTiKvClient;
 use ihash::HashMap;
 use smallvec::SmallVec;
 
-use crate::{
-  backend::PairLi,
-  cdc::{CdcPollReq, CdcPollResp, CdcSource},
-  copr::CoprRow,
-  error::{KvError, KvResult, LockedKey},
-  keyspace::{KeyspaceCodec, KeyspaceSource},
-  pd::{GcBarrier, GcPd, GcState, TsoAlloc, TsoSource, TxnSafePointAdvance},
-  txn::{MutOp, MutationEntry},
-};
+/// Encoded key/value pair list.
+pub type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Optional value list aligned with a key list.
+pub type ValueLi = Vec<Option<Vec<u8>>>;
 
 /// Bounded commit-history cap in [`MockCluster`] so long-running sessions stay bounded.
 const MOCK_COMMIT_CAP: usize = 16_384;
@@ -552,4 +554,53 @@ fn compose(physical_ms: u64, logical: u64) -> u64 {
     Ok(tso) => tso.get(),
     Err(_) => (physical_ms << 18) | logical,
   }
+}
+
+/// Production backend of the deterministic simulator.
+///
+/// One mock cluster is its own keyspace source, GC control plane and CDC
+/// source, so a test deployment names a single static backend.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MockClusterBackend;
+
+impl ClusterBackend for MockClusterBackend {
+  type Kv = MockTiKvClient;
+  type Keyspace = MockCluster;
+  type Gc = MockCluster;
+  type Cdc = MockCluster;
+}
+
+/// Starts a deterministic transaction over a shared mock cluster.
+///
+/// # Errors
+///
+/// Returns the timestamp or transaction-start failure.
+pub async fn begin_mock(
+  cluster: MockCluster,
+  keyspace: KeyspaceCodec,
+  cfg: anydb_kv::TxnCfg,
+  budget: anydb_base::TimeoutBudget,
+) -> KvResult<anydb_kv::TiKvTxn<MockTiKvClient>> {
+  begin_mock_at(cluster, keyspace, cfg, budget, 0).await
+}
+
+/// Starts a deterministic transaction at an explicit `start_ts`.
+///
+/// # Errors
+///
+/// Returns the timestamp or transaction-start failure.
+pub async fn begin_mock_at(
+  cluster: MockCluster,
+  keyspace: KeyspaceCodec,
+  cfg: anydb_kv::TxnCfg,
+  budget: anydb_base::TimeoutBudget,
+  start_ts: u64,
+) -> KvResult<anydb_kv::TiKvTxn<MockTiKvClient>> {
+  anydb_kv::TiKvTxn::begin_at(
+    MockTiKvClient::new(cluster, keyspace),
+    cfg,
+    budget,
+    start_ts,
+  )
+  .await
 }

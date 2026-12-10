@@ -10,10 +10,8 @@ use anydb_copr::{
 use anydb_expr::{
   BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, is_tikv_pushable,
 };
-use anydb_kv::{
-  CoprClient, CoprOpt, CoprRow, CoprRun, CoprValue, DagPlan, KvClient, KvError, MockCluster,
-  MockTiKvClient, wider_sql_type,
-};
+use anydb_kv::{CoprClient, CoprOpt, CoprRow, CoprRun, CoprValue, DagPlan, KvClient, KvError, wider_sql_type};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_kv_proto::tipb::{Expr, ExprType, ScalarFuncSig};
 use hio::MockRuntime;
 

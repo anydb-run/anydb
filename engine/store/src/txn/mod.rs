@@ -20,7 +20,7 @@ use std::{mem::take, rc::Rc, time::Instant};
 
 use anydb_base::{TableId, TimeoutBudget, TimeoutKind};
 use anydb_catalog::{CatalogFence, SchemaFence, SchemaFenceSpi, SchemaValidator};
-use anydb_kv::{KvBackend, KvClient, KvError, ReadMode, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv::{KvClient, KvError, ReadMode, TiKvClient, TiKvTxn, TxnCfg, TxnMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
@@ -35,9 +35,9 @@ use crate::error::{Error, Result};
 
 /// One SQL transaction over a static KV client.
 ///
-/// The client defaults to [`KvBackend`] until the simulator leaves the
-/// production crate; every method already works for any [`KvClient`].
-pub struct SqlTxn<B: KvClient = KvBackend> {
+/// The client defaults to the production TiKV client; every method works for
+/// any [`KvClient`].
+pub struct SqlTxn<B: KvClient = TiKvClient> {
   txn: TiKvTxn<B>,
   backend: B,
   kv_cfg: TxnCfg,

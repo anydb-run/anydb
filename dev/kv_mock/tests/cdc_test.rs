@@ -10,10 +10,8 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_kv::{
-  CdcClient, CdcOp, CdcPollReq, CdcPollResp, CdcSource, KeyspaceCodec, KvError, MockCluster,
-  TiKvTxn, TxnCfg,
-};
+use anydb_kv::{CdcClient, CdcOp, CdcPollReq, CdcPollResp, CdcSource, KeyspaceCodec, KvError, TxnCfg};
+use anydb_kv_mock::{begin_mock, MockCluster};
 use anydb_kv_proto::cdcpb;
 use anydb_tuple::encode_i64;
 use hio::MockRuntime;
@@ -45,7 +43,7 @@ fn subscribe_range_delivers_only_the_requested_interval() -> TestResult {
     let mid_key = row_key(100, b"row");
     let user_key = row_key(1024, b"row");
 
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -87,7 +85,7 @@ fn event_order_and_old_value() -> TestResult {
     let second = row_key(1024, b"2");
     let foreign = row_key(1024, b"3");
 
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       alpha.clone(),
       TxnCfg::new(),
@@ -98,7 +96,7 @@ fn event_order_and_old_value() -> TestResult {
     txn.put(&second, b"v2")?;
     let first_commit = txn.commit().await?;
 
-    let mut update = TiKvTxn::begin_mock(
+    let mut update = begin_mock(
       cluster.clone(),
       alpha.clone(),
       TxnCfg::new(),
@@ -108,7 +106,7 @@ fn event_order_and_old_value() -> TestResult {
     update.put(&first, b"v1b")?;
     update.commit().await?;
 
-    let mut filtered = TiKvTxn::begin_mock(
+    let mut filtered = begin_mock(
       cluster.clone(),
       alpha.clone(),
       TxnCfg {
@@ -122,7 +120,7 @@ fn event_order_and_old_value() -> TestResult {
     filtered.commit().await?;
 
     let mut other =
-      TiKvTxn::begin_mock(cluster.clone(), beta, TxnCfg::new(), TimeoutBudget::empty()).await?;
+      begin_mock(cluster.clone(), beta, TxnCfg::new(), TimeoutBudget::empty()).await?;
     other.put(&foreign, b"other")?;
     other.commit().await?;
 
@@ -334,7 +332,7 @@ fn cold_miss_old_value_distinguishes_insert_and_update() -> TestResult {
     let fresh = row_key(1024, b"fresh");
     let updated = row_key(1024, b"updated");
 
-    let mut insert = TiKvTxn::begin_mock(
+    let mut insert = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -345,7 +343,7 @@ fn cold_miss_old_value_distinguishes_insert_and_update() -> TestResult {
     insert.put(&updated, b"v1")?;
     insert.commit().await?;
 
-    let mut update = TiKvTxn::begin_mock(
+    let mut update = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),

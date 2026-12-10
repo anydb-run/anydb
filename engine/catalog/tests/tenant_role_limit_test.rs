@@ -1,4 +1,5 @@
 //! Tenant-scoped role store and the tenant -> database policy guard.
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 
 use std::error;
 
@@ -7,7 +8,7 @@ use anydb_base::{
   TimeoutCeiling, TimeoutKind,
 };
 use anydb_catalog::{Catalog, DatabaseMeta, Error, TenantPolicy};
-use anydb_kv::{MockCluster, MockTiKvClient};
+
 use anydb_tenant::{
   EnabledEngineSet, Error as TenantError, RoleMember, TenantMeta, TenantRole, TiKvTenantStore,
 };

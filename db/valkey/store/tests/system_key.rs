@@ -5,7 +5,8 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, KeyspaceId, TenantId, TimeoutBudget};
-use anydb_kv::{MockCluster, MockTiKvClient, TiKvTxn, TxnCfg};
+use anydb_kv::{TxnCfg};
+use anydb_kv_mock::{begin_mock, MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   DbMapEntry, PUBSUB_RETENTION_MS, SHA1_LEN, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END,
   SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC, SYS_VALKEY_GC_END, SYS_VALKEY_PUBSUB,
@@ -192,7 +193,7 @@ fn db_map_falls_back_to_identity_and_reads_the_persisted_row() {
     DbMapEntry::identity(4)
   );
   let codec = cluster.codec("anydb").unwrap();
-  let mut txn = block_on(TiKvTxn::begin_mock(
+  let mut txn = block_on(begin_mock(
     cluster.clone(),
     codec,
     TxnCfg::new(),
@@ -233,7 +234,7 @@ fn pubsub_registry_rows_expire_by_retention() {
   let old = pubsub_key(tenant(), false, b"old", 0);
   let fresh = pubsub_key(tenant(), false, b"new", fixed_now());
   assert_eq!(pubsub_key_ts(&fresh), Some(fixed_now()));
-  let mut txn = block_on(TiKvTxn::begin_mock(
+  let mut txn = block_on(begin_mock(
     cluster.clone(),
     cluster.codec("anydb").unwrap(),
     TxnCfg::new(),

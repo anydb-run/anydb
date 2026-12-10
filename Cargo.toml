@@ -73,7 +73,9 @@ members = [
   "db/oracle/plsql",
   "db/oracle/repl",
   "tests/diff_tier1",
-  "tests/verify_e2e"
+  "tests/verify_e2e",
+  "dev/kv_mock",
+  "dev/runtime_mock"
 ]
 
 [workspace.package]
@@ -274,6 +276,14 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_runtime]
 path = "engine/runtime"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv_mock]
+path = "dev/kv_mock"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_runtime_mock]
+path = "dev/runtime_mock"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_sql_ir]

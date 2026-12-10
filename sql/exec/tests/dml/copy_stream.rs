@@ -1,6 +1,6 @@
 async fn copy_payload(
-  exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysViewProvider>,
+  exec: &mut PhysExec<MockTiKvClient>,
+  ctx: &mut ExecContext<PgDialect, NoSysViewProvider, MockTiKvClient>,
 ) -> Result<String, Box<dyn error::Error>> {
   let mut payload = String::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
@@ -27,7 +27,7 @@ fn copy_to_csv_quotes_delimiters_newlines_and_nulls() -> TestResult {
       ]],
     )));
     let mut exec = PhysExec::CopyTo(Box::new(CopyToExec::new(input, CopyFormat::Csv)));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let payload = copy_payload(&mut exec, &mut ctx).await?;
     assert_eq!(payload, "\"a,b\",\"x\"\"y\",,\"line\nbreak\"\n");
     Ok::<(), Box<dyn error::Error>>(())
@@ -46,7 +46,7 @@ fn copy_to_csv_distinguishes_null_from_the_null_token() -> TestResult {
     let mut exec = PhysExec::CopyTo(Box::new(
       CopyToExec::new(input, CopyFormat::Csv).with_null_str("NULL"),
     ));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let payload = copy_payload(&mut exec, &mut ctx).await?;
     assert_eq!(payload, "NULL,\"NULL\"\n");
     Ok::<(), Box<dyn error::Error>>(())
@@ -63,7 +63,7 @@ fn copy_to_accounts_the_formatted_chunk_against_work_mem() -> TestResult {
       vec![vec![text("a long payload")]],
     )));
     let mut exec = PhysExec::CopyTo(Box::new(CopyToExec::new(input, CopyFormat::Text)));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     ctx.work_mem = 1;
     let error = exec
       .next_chunk(&mut ctx)

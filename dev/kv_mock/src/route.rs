@@ -2,11 +2,9 @@
 
 use anydb_kv_proto::metapb;
 
+use anydb_kv::{LocalRegionCache, RegionMeta, Route};
+
 use super::{MockCluster, MockRegion};
-use crate::{
-  backend::Route,
-  region::{LocalRegionCache, RegionMeta},
-};
 
 impl MockCluster {
   /// Splits the region containing `at` and returns the new right-hand region.

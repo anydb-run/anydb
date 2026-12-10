@@ -3,10 +3,8 @@
 use std::{error, slice::from_ref};
 
 use anydb_base::TimeoutBudget;
-use anydb_kv::{
-  GcPd, GcState, LocalRegionCache, MockCluster, RESOLVED_LOCK_CACHE_CAP, ReadMode, RegionMeta,
-  ResolveOutcome, ResolvedLockCache, ResolvedWatermark, TiKvTxn, TxnCfg, TxnMode,
-};
+use anydb_kv::{GcPd, GcState, LocalRegionCache, RESOLVED_LOCK_CACHE_CAP, ReadMode, RegionMeta, ResolveOutcome, ResolvedLockCache, ResolvedWatermark, TxnCfg, TxnMode};
+use anydb_kv_mock::{begin_mock, MockCluster};
 use anydb_kv_proto::metapb;
 use anydb_tuple::encode_i64;
 use hio::{MockRuntime, Runtime};
@@ -85,7 +83,7 @@ fn read_only_primary_commit_does_not_leave_a_lock() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let primary = row_key(1024, b"primary");
     let written = row_key(1024, b"written");
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg {

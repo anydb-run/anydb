@@ -3,11 +3,8 @@
 use std::{error, rc::Rc, slice, time::Instant};
 
 use anydb_base::TimeoutBudget;
-use anydb_kv::{
-  CommitKind, DEFAULT_LOCK_TTL_MS, GetReq, KvClient, KvError, MockCluster, MockTiKvClient,
-  MutationEntry, ReadMode, TiKvTxn, TxnCfg, TxnMode,
-  rpc::{CommitReq, KvTxnRpc, PessimisticReq, PrewriteReq},
-};
+use anydb_kv::{CommitKind, DEFAULT_LOCK_TTL_MS, GetReq, KvClient, KvError, MutationEntry, ReadMode, TxnCfg, TxnMode, rpc::{CommitReq, KvTxnRpc, PessimisticReq, PrewriteReq}};
+use anydb_kv_mock::{begin_mock, MockCluster, MockTiKvClient};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::encode_i64;
 use hio::MockRuntime;
@@ -37,7 +34,7 @@ fn one_phase_commit_is_atomic() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"1");
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -48,7 +45,7 @@ fn one_phase_commit_is_atomic() -> TestResult {
     let outcome = txn.commit().await?;
     assert_eq!(outcome.kind, CommitKind::OnePc);
 
-    let reader = TiKvTxn::begin_mock(
+    let reader = begin_mock(
       cluster.clone(),
       codec,
       TxnCfg::new(),
@@ -75,7 +72,7 @@ fn multi_region_commit_uses_async_commit() -> TestResult {
       cluster.region_cnt(&codec.pack_key(&low), &codec.pack_key(&high)),
       2
     );
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec,
       TxnCfg::new(),
@@ -98,7 +95,7 @@ fn optimistic_pipelined_flush_and_buffer_read() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"pipe");
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -114,7 +111,7 @@ fn optimistic_pipelined_flush_and_buffer_read() -> TestResult {
     let second = row_key(1024, b"pipe2");
     txn.put(&second, b"late")?;
     txn.commit().await?;
-    let reader = TiKvTxn::begin_mock(
+    let reader = begin_mock(
       cluster.clone(),
       codec,
       TxnCfg::new(),
@@ -136,7 +133,7 @@ fn flushed_key_deduplicates_and_preserves_order() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let first = row_key(1024, b"dedup-a");
     let second = row_key(1024, b"dedup-b");
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -154,7 +151,7 @@ fn flushed_key_deduplicates_and_preserves_order() -> TestResult {
     );
     assert!(txn.state().is_flushed_key(&first));
     txn.commit().await?;
-    let reader = TiKvTxn::begin_mock(
+    let reader = begin_mock(
       cluster.clone(),
       codec,
       TxnCfg::new(),
@@ -175,7 +172,7 @@ fn stale_read_falls_back_to_leader() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"stale");
-    let mut writer = TiKvTxn::begin_mock(
+    let mut writer = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -186,7 +183,7 @@ fn stale_read_falls_back_to_leader() -> TestResult {
     writer.commit().await?;
 
     cluster.set_stale_not_ready(true);
-    let reader = TiKvTxn::begin_mock(
+    let reader = begin_mock(
       cluster.clone(),
       codec,
       cfg(TxnMode::Optimistic, ReadMode::StaleRead),
@@ -245,7 +242,7 @@ fn mock_client_prewrite_then_commit_writes_prewritten_value() -> TestResult {
         request_source: None,
       })
       .await?;
-    let reader = TiKvTxn::begin_mock(
+    let reader = begin_mock(
       cluster.clone(),
       codec,
       TxnCfg::new(),
@@ -266,7 +263,7 @@ fn mock_client_stale_read_falls_back_to_leader() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"stale-direct");
-    let mut writer = TiKvTxn::begin_mock(
+    let mut writer = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -410,7 +407,7 @@ fn scan_layers_buffered_puts_and_deletes() -> TestResult {
     let b = row_key(1024, b"b");
     let c = row_key(1024, b"c");
     let d = row_key(1024, b"d");
-    let mut seed = TiKvTxn::begin_mock(
+    let mut seed = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -421,7 +418,7 @@ fn scan_layers_buffered_puts_and_deletes() -> TestResult {
     seed.put(&c, b"3")?;
     seed.commit().await?;
 
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec,
       TxnCfg::new(),
@@ -469,7 +466,7 @@ fn scan_with_empty_end_layers_the_write_buffer() -> TestResult {
     let b = row_key(1024, b"b");
     let c = row_key(1024, b"c");
     let d = row_key(1024, b"d");
-    let mut seed = TiKvTxn::begin_mock(
+    let mut seed = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -480,7 +477,7 @@ fn scan_with_empty_end_layers_the_write_buffer() -> TestResult {
     seed.put(&c, b"3")?;
     seed.commit().await?;
 
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec,
       TxnCfg::new(),
@@ -520,7 +517,7 @@ fn scan_with_zero_limit_skips_the_backend() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"a");
-    let mut seed = TiKvTxn::begin_mock(
+    let mut seed = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -530,7 +527,7 @@ fn scan_with_zero_limit_skips_the_backend() -> TestResult {
     seed.put(&key, b"1")?;
     seed.commit().await?;
 
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec,
       TxnCfg::new(),
@@ -554,7 +551,7 @@ fn scan_after_pipelined_flush_is_rejected() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"pipe");
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec,
       TxnCfg::new(),

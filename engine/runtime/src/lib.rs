@@ -26,7 +26,7 @@ pub use error::{Error, Result};
 pub use metric::RuntimeMetric;
 pub use runtime::{
   CdcFactory, CdcFeedSpi, ClusterRuntimeOf, CoreClusterRuntime, CoreKeyspaceSet, KeyspaceSetOf,
-  RuntimeCdcFeed, RuntimeGc, SafePointRegistration,
+  RuntimeCdcFeed, SafePointRegistration,
 };
 #[cfg(feature = "sql")]
 pub use sql_runtime::SqlRuntimeEnv;

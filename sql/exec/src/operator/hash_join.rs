@@ -521,7 +521,7 @@ fn key_type_li(key_li: &[ScalarExpr], schema: &[SqlType]) -> Vec<SqlType> {
 }
 
 /// Sort-merge join with duplicate-group mark and restore.
-pub struct MergeJoinExec<B: KvClient = KvBackend> {
+pub struct MergeJoinExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   left: Box<PhysExec<B>>,
   right: Box<PhysExec<B>>,

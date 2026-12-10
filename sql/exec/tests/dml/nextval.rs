@@ -35,7 +35,7 @@ fn default_nextval_waits_for_the_conflict_probe() -> TestResult {
     };
     let seq = Rc::new(Cell::new(0));
     let host_store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
 
     let conflict = ConflictSpec {
       action: ConflictActionSpec::Update {
@@ -68,7 +68,7 @@ fn default_nextval_waits_for_the_conflict_probe() -> TestResult {
       .with_conflict_target(vec![ColId::new(2)])
       .with_auto_id(auto);
     let mut host = RecordHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::new(RefCell::new(Vec::new())),
       before_trigger: false,
       partition_key: false,

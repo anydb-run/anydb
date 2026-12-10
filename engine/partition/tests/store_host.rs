@@ -4,7 +4,8 @@ use std::error::Error as StdError;
 
 use anydb_base::{ColId, TimeoutBudget};
 use anydb_catalog::{Catalog, gc_task_key};
-use anydb_kv::{KeyspaceCodec, KvBackend, MockCluster, MockTiKvClient};
+use anydb_kv::{KeyspaceCodec};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_partition::{
   BoundValue, DestroyHost, Error as PartError, PartBound, PartValue, Partition,
   PartitionCatalogReq, PartitionDirectory, PartitionHost, PartitionMeta, PartitionScheme,
@@ -19,7 +20,7 @@ type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 /// Prefix of the test-only catalogue row written for one partition path.
 const PATH_PREFIX: &[u8] = b"/anydb/partition-test/";
 
-/// Host that persists catalogue transitions through a real `SqlTxn`.
+/// Host that persists catalogue transitions through a real `SqlTxn<MockTiKvClient>`.
 struct StoreHost {
   cluster: MockCluster,
   codec: KeyspaceCodec,
@@ -39,12 +40,12 @@ impl StoreHost {
     ))?)
   }
 
-  async fn begin(&self) -> PartResult<SqlTxn> {
+  async fn begin(&self) -> PartResult<SqlTxn<MockTiKvClient>> {
     SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(
+      MockTiKvClient::new(
         self.cluster.clone(),
         self.codec.clone(),
-      )),
+      ),
       SqlTxnCfg::new(),
     )
     .await

@@ -3,10 +3,8 @@
 use std::{error, slice, time::Instant};
 
 use anydb_base::TimeoutBudget;
-use anydb_kv::{
-  ClusterBackend, GetReq, GrpcCdcSource, KvClient, KvError, MockCluster, MockTiKvClient, PdClient,
-  ReadMode, TiKvClient, TiKvTxn, TikvCluster, TxnCfg, TxnMode,
-};
+use anydb_kv::{ClusterBackend, GetReq, GrpcCdcSource, KvClient, KvError, PdClient, ReadMode, TiKvClient, TikvCluster, TxnCfg, TxnMode};
+use anydb_kv_mock::{begin_mock, MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -49,7 +47,7 @@ fn check_ts_read_reports_newer_commit_as_conflict() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = b"ssi-key".to_vec();
-    let mut writer = TiKvTxn::begin_mock(
+    let mut writer = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -88,7 +86,7 @@ fn check_ts_read_reports_live_lock_as_locked() -> TestResult {
       ..TxnCfg::new()
     };
     let mut owner =
-      TiKvTxn::begin_mock(cluster.clone(), codec.clone(), cfg, TimeoutBudget::empty()).await?;
+      begin_mock(cluster.clone(), codec.clone(), cfg, TimeoutBudget::empty()).await?;
     owner.put(&key, b"pending")?;
     owner.lock(slice::from_ref(&key), false).await?;
     let client = MockTiKvClient::new(cluster.clone(), codec);

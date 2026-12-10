@@ -1,3 +1,4 @@
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use core::{
   cell::Cell,
   future::Future,
@@ -6,7 +7,7 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId};
-use anydb_kv::{MockCluster, MockTiKvClient};
+
 use anydb_valkey_store::{
   Error, FieldExpireCond, HRandField, HRandFieldCfg, HScanCfg, HScanCursor, KeyValue, SetCfg,
   ValkeyKeyspace, ValkeyStore, decode_meta, hash_field_key, meta_key,

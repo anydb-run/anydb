@@ -24,10 +24,11 @@ anydb_tuple.workspace = true
 thiserror = "2.0.21"
 
 [dev-dependencies]
-anydb_store = { workspace = true, features = ["mock"] }
+anydb_store.workspace = true
 
 
-anydb_kv = { workspace = true, features = ["mock"] }
+anydb_kv.workspace = true
+anydb_kv_mock.workspace = true
 
 ctor = "1.0.14"
 hio = { workspace = true, features = ["mock"] }

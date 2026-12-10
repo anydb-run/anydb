@@ -37,7 +37,7 @@ fn deferred_nextval_without_auto_id_skips_the_sequence_on_conflict() -> TestResu
     };
     let seq = Rc::new(Cell::new(0));
     let host_store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let conflict = ConflictSpec {
       action: ConflictActionSpec::Nothing,
       using_filter: None,
@@ -59,7 +59,7 @@ fn deferred_nextval_without_auto_id_skips_the_sequence_on_conflict() -> TestResu
     .with_conflict(conflict)
     .with_conflict_target(vec![ColId::new(2)]);
     let mut host = RecordHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::new(RefCell::new(Vec::new())),
       before_trigger: false,
       partition_key: false,
@@ -147,7 +147,7 @@ fn eager_nextval_columns_run_before_the_first_conflict_probe() -> TestResult {
     };
     let seq = Rc::new(Cell::new(0));
     let host_store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let conflict = ConflictSpec {
       action: ConflictActionSpec::Nothing,
       using_filter: None,
@@ -169,7 +169,7 @@ fn eager_nextval_columns_run_before_the_first_conflict_probe() -> TestResult {
     .with_conflict(conflict.clone())
     .with_conflict_target(vec![ColId::new(2)]);
     let mut host = RecordHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::new(RefCell::new(Vec::new())),
       before_trigger: false,
       partition_key: false,
