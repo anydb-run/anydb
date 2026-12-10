@@ -2,6 +2,7 @@
 
 use anydb_base::{DatabaseId, OwnedDatum, RoleId, SqlType, TenantId};
 use anydb_pg_binder::SchemaSnapshotExt;
+use anydb_pg_err::OidMap;
 use anydb_plan::SchemaSnapshot;
 use anydb_sysview::{
   Lookup, MetaSource, SessionAuth, SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan,
@@ -138,7 +139,7 @@ fn proc_argtypes_use_the_real_oidvector_type() {
   let spec = relation_in("pg_catalog", "pg_proc").expect("pg_proc");
   let declared = spec.column("proargtypes").expect("proargtypes column");
   assert_eq!(declared.sql_type, SqlType::OidVector);
-  assert_eq!(anydb_pg_err::OidMap::oid(SqlType::OidVector).0, 30);
+  assert_eq!(OidMap::oid(SqlType::OidVector).0, 30);
 
   let row_li = row_li_for("pg_catalog", "pg_proc", &source, &ctx);
   let proname = column("pg_proc", "proname");

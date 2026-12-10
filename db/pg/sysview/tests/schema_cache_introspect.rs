@@ -1,6 +1,6 @@
 //! `07h1b` regression coverage for catalog introspection details.
 
-use anydb_base::{DatabaseId, OwnedDatum, RoleId, SqlType, TenantId};
+use anydb_base::{DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TenantId};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_err::OidMap;
 use anydb_plan::SchemaSnapshot;
@@ -87,7 +87,7 @@ fn reg_names_validate_oids_and_handle_quotes() {
     schema_pg_oid(
       source
         .schema_at(TenantId::new(1), DatabaseId::new(1), 0)
-        .map_or(anydb_base::SchemaId::new(1), |schema| schema.schema_id)
+        .map_or(SchemaId::new(1), |schema| schema.schema_id)
     )
   );
   assert_eq!(regnamespace("11").expect("pg_catalog"), 11);
