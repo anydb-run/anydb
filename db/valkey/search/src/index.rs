@@ -5,15 +5,15 @@
 //! statistics rows are adjusted by the same delta. No document map, posting
 //! map or vector map is ever resident, so any node can serve the next query.
 
-use anydb_base::{IndexId, ScopeId, TenantId, TimeoutBudget};
+use anydb_base::{IndexId, TenantId, TimeoutBudget};
 use anydb_fts::{GinDocKey, GinWriteKey, ShardedGin};
 use anydb_fts_core::to_tsvector;
-use anydb_index::{Handle, KvHnswIndex};
+use anydb_index::{Handle, KvHnsw, KvHnswIndex, META_TAG};
 use anydb_kv::{KvClient, TiKvTxn};
 use anydb_valkey_store::zset_sortable_encode;
 
 use crate::{
-  cfg::{GIN_TABLE_ID, HNSW_TABLE_ID, SearchCfg},
+  cfg::{LOGICAL_TABLE_ID, SearchCfg},
   codec::norm_float,
   document::{Document, FieldValue},
   error::{Error, Result},
@@ -24,11 +24,12 @@ use crate::{
   vector::validate_vector,
 };
 
-/// One index definition bound to its stateless key space.
+/// One index definition bound to its versioned key space.
 #[derive(Debug, Clone)]
 pub struct SearchIndex {
   record: IndexRecord,
-  key: ValkeySearchKey,
+  /// Data key layout under `v{tid}{did}V{index_version}`.
+  data_key: ValkeySearchKey,
   tenant_id: TenantId,
 }
 
@@ -36,10 +37,11 @@ impl SearchIndex {
   /// Binds one persisted definition to a keyspace scope.
   #[inline]
   #[must_use]
-  pub const fn new(record: IndexRecord, key: ValkeySearchKey, tenant_id: TenantId) -> Self {
+  pub fn new(record: IndexRecord, key: ValkeySearchKey, tenant_id: TenantId) -> Self {
+    let data_key = key.with_version(record.index_version);
     Self {
       record,
-      key,
+      data_key,
       tenant_id,
     }
   }
@@ -65,6 +67,13 @@ impl SearchIndex {
     self.record.index_id
   }
 
+  /// Versioned container owning every data row of this index.
+  #[inline]
+  #[must_use]
+  pub const fn index_version(&self) -> u64 {
+    self.record.index_version
+  }
+
   /// Claimed document representation.
   #[inline]
   #[must_use]
@@ -72,11 +81,31 @@ impl SearchIndex {
     self.record.schema.on
   }
 
-  /// Stateless key layout.
+  /// Versioned key layout of every data row.
   #[inline]
   #[must_use]
   pub const fn key(&self) -> &ValkeySearchKey {
-    &self.key
+    &self.data_key
+  }
+
+  /// Logical GIN prefix of one text field.
+  #[must_use]
+  pub fn text_prefix(&self, field_id: u32) -> Vec<u8> {
+    self.data_key.text_prefix(field_id)
+  }
+
+  /// Logical HNSW prefix of one vector field.
+  #[must_use]
+  pub fn vector_prefix(&self, field_id: u32) -> Vec<u8> {
+    self.data_key.vector_prefix(field_id)
+  }
+
+  /// Persisted graph metadata row of one vector field.
+  #[must_use]
+  pub fn graph_meta_key(&self, field_id: u32) -> Vec<u8> {
+    let mut key = self.vector_prefix(field_id);
+    key.push(META_TAG);
+    key
   }
 
   /// Resolves one declared field.
@@ -111,20 +140,9 @@ impl SearchIndex {
   }
 
   /// GIN operator of one text field.
-  pub(crate) fn gin(&self, field_id: u32, spec: &FieldSpec) -> Result<(ShardedGin, SearchCfg)> {
-    let cfg = self.field_cfg(field_id, spec);
-    let gin = cfg.gin()?;
-    Ok((gin, cfg))
-  }
-
-  /// Search configuration of one field.
-  pub(crate) fn field_cfg(&self, field_id: u32, spec: &FieldSpec) -> SearchCfg {
-    SearchCfg {
-      phys_table_id: GIN_TABLE_ID,
-      index_id: IndexId::new(self.record.index_id),
-      scope_id: Some(ScopeId(u64::from(field_id).saturating_add(1))),
-      tokenizer: spec.tokenizer(self.record.schema.tokenizer),
-    }
+  pub(crate) fn gin(&self, field_id: u32, spec: &FieldSpec) -> Result<ShardedGin> {
+    let cfg = SearchCfg::new().with_tokenizer(spec.tokenizer(self.record.schema.tokenizer));
+    cfg.gin(self.text_prefix(field_id))
   }
 
   /// Persisted HNSW index of one vector field.
@@ -135,24 +153,28 @@ impl SearchIndex {
     backend: B,
     cap: usize,
   ) -> Result<KvHnswIndex<B>> {
-    let FieldKind::Vector { metric, .. } = &spec.kind else {
+    let FieldKind::Vector {
+      metric,
+      m,
+      ef_construction,
+      ..
+    } = &spec.kind
+    else {
       return Err(Error::FieldType {
         field: spec.name.clone(),
         expected: "VECTOR",
       });
     };
-    let cfg = SearchCfg {
-      phys_table_id: HNSW_TABLE_ID,
-      index_id: IndexId::new(self.record.index_id),
-      scope_id: Some(ScopeId(u64::from(field_id).saturating_add(1))),
-      tokenizer: self.record.schema.tokenizer,
+    let graph = KvHnsw {
+      phys_table_id: LOGICAL_TABLE_ID,
+      index_id: IndexId::new(0),
+      scope_id: None,
     };
-    Ok(KvHnswIndex::new(
-      backend,
-      cfg.kv_hnsw(),
-      metric.hnsw(),
-      cap,
-    )?)
+    Ok(
+      KvHnswIndex::new(backend, graph, *metric, cap)?
+        .with_logical_prefix(self.vector_prefix(field_id))?
+        .with_hnsw_params(*m, *ef_construction),
+    )
   }
 
   /// Reads one stored document row.
@@ -162,7 +184,7 @@ impl SearchIndex {
     node_id: u64,
   ) -> Result<Option<StoredDoc>> {
     let Some(raw) = txn
-      .get(&self.key.doc_key(self.record.index_id, node_id))
+      .get(&self.data_key.doc_key(self.record.index_id, node_id))
       .await?
     else {
       return Ok(None);
@@ -178,7 +200,7 @@ impl SearchIndex {
   ) -> Result<Option<u64>> {
     Ok(
       txn
-        .get(&self.key.by_key_key(self.record.index_id, key))
+        .get(&self.data_key.by_key_key(self.record.index_id, key))
         .await?
         .and_then(|raw| node_of(&raw)),
     )
@@ -192,7 +214,7 @@ impl SearchIndex {
   ) -> Result<Option<u64>> {
     Ok(
       txn
-        .get(&self.key.by_id_key(self.record.index_id, doc_id))
+        .get(&self.data_key.by_id_key(self.record.index_id, doc_id))
         .await?
         .and_then(|raw| node_of(&raw)),
     )
@@ -263,9 +285,9 @@ impl SearchIndex {
       // Drop the previous row and both mappings before the replacement is
       // written, so an updated key never leaves an orphan document visible to
       // `*` or `NOT` scans.
-      txn.delete(&self.key.doc_key(self.record.index_id, *old_node))?;
-      txn.delete(&self.key.by_key_key(self.record.index_id, &old.key))?;
-      txn.delete(&self.key.by_id_key(self.record.index_id, old.doc_id))?;
+      txn.delete(&self.data_key.doc_key(self.record.index_id, *old_node))?;
+      txn.delete(&self.data_key.by_key_key(self.record.index_id, &old.key))?;
+      txn.delete(&self.data_key.by_id_key(self.record.index_id, old.doc_id))?;
     }
     let new_doc = StoredDoc {
       doc_id: doc.doc_id,
@@ -274,13 +296,13 @@ impl SearchIndex {
     };
     self.write_posting(txn, &new_doc, node_id, budget).await?;
     let raw = new_doc.encode();
-    txn.put(&self.key.doc_key(self.record.index_id, node_id), &raw)?;
+    txn.put(&self.data_key.doc_key(self.record.index_id, node_id), &raw)?;
     txn.put(
-      &self.key.by_key_key(self.record.index_id, &doc.key),
+      &self.data_key.by_key_key(self.record.index_id, &doc.key),
       &node_id.to_be_bytes(),
     )?;
     txn.put(
-      &self.key.by_id_key(self.record.index_id, doc.doc_id),
+      &self.data_key.by_id_key(self.record.index_id, doc.doc_id),
       &node_id.to_be_bytes(),
     )?;
     let old_doc_li: Vec<StoredDoc> = old_li.into_iter().map(|(doc, _)| doc).collect();
@@ -329,12 +351,12 @@ impl SearchIndex {
       return Ok(());
     };
     self.remove_posting(txn, &stored, node_id, budget).await?;
-    txn.delete(&self.key.doc_key(self.record.index_id, node_id))?;
+    txn.delete(&self.data_key.doc_key(self.record.index_id, node_id))?;
     if self.node_of_key(txn, &stored.key).await? == Some(node_id) {
-      txn.delete(&self.key.by_key_key(self.record.index_id, &stored.key))?;
+      txn.delete(&self.data_key.by_key_key(self.record.index_id, &stored.key))?;
     }
     if self.node_of_id(txn, stored.doc_id).await? == Some(node_id) {
-      txn.delete(&self.key.by_id_key(self.record.index_id, stored.doc_id))?;
+      txn.delete(&self.data_key.by_id_key(self.record.index_id, stored.doc_id))?;
     }
     self.bump_stat(txn, &[stored], None, budget).await?;
     Ok(())
@@ -350,7 +372,7 @@ impl SearchIndex {
   ) -> Result<()> {
     let handle = Handle::Common(doc.key.to_vec());
     let write = GinWriteKey::new(
-      GinDocKey::new(self.tenant_id, self.key.scope().db_id),
+      GinDocKey::new(self.tenant_id, self.data_key.scope().db_id),
       0,
       budget,
     );
@@ -365,7 +387,7 @@ impl SearchIndex {
           if spec.no_index {
             continue;
           }
-          let (gin, _) = self.gin(field_id, spec)?;
+          let gin = self.gin(field_id, spec)?;
           let mut store = TxnGinStore::new(txn);
           gin
             .insert_text(&mut store, &FixedDocAlloc(node_id), write, &handle, text)
@@ -380,7 +402,7 @@ impl SearchIndex {
           }
           let sortable = zset_sortable_encode(norm_float(*value));
           let key = self
-            .key
+            .data_key
             .numeric_key(self.record.index_id, field_id, sortable, node_id);
           txn.put(&key, &[])?;
         }
@@ -397,9 +419,10 @@ impl SearchIndex {
             if tag.is_empty() {
               continue;
             }
-            let key = self
-              .key
-              .tag_key(self.record.index_id, field_id, tag.as_bytes(), node_id);
+            let key =
+              self
+                .data_key
+                .tag_key(self.record.index_id, field_id, tag.as_bytes(), node_id);
             txn.put(&key, &[])?;
           }
         }
@@ -442,7 +465,7 @@ impl SearchIndex {
           if spec.no_index || !doc.field_map.contains_key(&spec.name) {
             continue;
           }
-          let (gin, _) = self.gin(field_id, spec)?;
+          let gin = self.gin(field_id, spec)?;
           let mut store = TxnGinStore::new(txn);
           gin.delete(&mut store, &handle, budget).await?;
         }
@@ -455,7 +478,7 @@ impl SearchIndex {
           }
           let sortable = zset_sortable_encode(norm_float(*value));
           let key = self
-            .key
+            .data_key
             .numeric_key(self.record.index_id, field_id, sortable, node_id);
           txn.delete(&key)?;
         }
@@ -472,9 +495,10 @@ impl SearchIndex {
               if tag.is_empty() {
                 continue;
               }
-              let key = self
-                .key
-                .tag_key(self.record.index_id, field_id, tag.as_bytes(), node_id);
+              let key =
+                self
+                  .data_key
+                  .tag_key(self.record.index_id, field_id, tag.as_bytes(), node_id);
               txn.delete(&key)?;
             }
           }
@@ -499,7 +523,7 @@ impl SearchIndex {
     new_doc: Option<&StoredDoc>,
     _budget: TimeoutBudget,
   ) -> Result<()> {
-    let global_key = self.key.stat_key(self.record.index_id);
+    let global_key = self.data_key.stat_key(self.record.index_id);
     let (mut doc_cnt, _) = read_stat(txn, &global_key).await?;
     let add_cnt = u64::from(new_doc.is_some());
     let remove_cnt = u64::try_from(old_li.len()).unwrap_or(u64::MAX);
@@ -509,7 +533,7 @@ impl SearchIndex {
       if spec.no_index {
         continue;
       }
-      let stat_key = self.key.field_stat_key(self.record.index_id, field_id);
+      let stat_key = self.data_key.field_stat_key(self.record.index_id, field_id);
       let mut field_stat = read_field_stat(txn, &stat_key).await?;
       for old in old_li {
         if let Some(FieldValue::Text(text)) = old.field_map.get(&spec.name) {
@@ -538,7 +562,7 @@ impl SearchIndex {
     &self,
     txn: &TiKvTxn<B>,
   ) -> Result<(u64, u64)> {
-    read_stat(txn, &self.key.stat_key(self.record.index_id)).await
+    read_stat(txn, &self.data_key.stat_key(self.record.index_id)).await
   }
 
   /// Statistics of one text field.
@@ -549,7 +573,7 @@ impl SearchIndex {
   ) -> Result<FieldStat> {
     read_field_stat(
       txn,
-      &self.key.field_stat_key(self.record.index_id, field_id),
+      &self.data_key.field_stat_key(self.record.index_id, field_id),
     )
     .await
   }

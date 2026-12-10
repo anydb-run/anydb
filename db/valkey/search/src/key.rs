@@ -6,7 +6,7 @@
 //! keyspace; the backend injects the physical `x{keyspace}` prefix.
 
 use anydb_base::{DatabaseId, TenantId};
-use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key};
+use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key, version_start};
 
 use crate::codec::put_raw;
 
@@ -14,6 +14,12 @@ use crate::codec::put_raw;
 const ROOT_TAG: u8 = b'S';
 /// Index definition row.
 const RECORD_TAG: u8 = b'I';
+/// Per-database schema generation row.
+const SCHEMA_GEN_TAG: u8 = b'G';
+/// Prefix tag of the GIN posting space of one text field.
+const TEXT_INDEX_TAG: u8 = b'P';
+/// Prefix tag of the HNSW graph space of one vector field.
+const VECTOR_INDEX_TAG: u8 = b'H';
 /// Alias row and scan prefix.
 const ALIAS_TAG: u8 = b'A';
 /// Document payload row.
@@ -86,6 +92,14 @@ impl ValkeySearchKey {
     self.scope
   }
 
+  /// Rebinds the same layout to another container version.
+  #[inline]
+  #[must_use]
+  pub const fn with_version(mut self, version: u64) -> Self {
+    self.scope.version = version;
+    self
+  }
+
   /// Injects the API v2 prefix into one logical key.
   #[inline]
   #[must_use]
@@ -93,10 +107,34 @@ impl ValkeySearchKey {
     self.keyspace.pack(logical)
   }
 
-  /// Root logical prefix of every search row.
+  /// Per-database schema generation row.
   #[must_use]
-  pub fn root(&self) -> Vec<u8> {
-    self.logical(&[ROOT_TAG])
+  pub fn schema_gen_key(&self) -> Vec<u8> {
+    self.logical(&[ROOT_TAG, SCHEMA_GEN_TAG])
+  }
+
+  /// Versioned logical prefix `v{tid}{did}V{ver}` of one index.
+  #[must_use]
+  pub fn version_prefix(&self) -> Vec<u8> {
+    version_start(self.scope.tenant_id, self.scope.db_id, self.scope.version)
+  }
+
+  /// Logical prefix of the GIN posting space of one text field.
+  #[must_use]
+  pub fn text_prefix(&self, field_id: u32) -> Vec<u8> {
+    let mut out = self.version_prefix();
+    out.push(TEXT_INDEX_TAG);
+    out.extend_from_slice(&field_id.to_be_bytes());
+    out
+  }
+
+  /// Logical prefix of the HNSW graph space of one vector field.
+  #[must_use]
+  pub fn vector_prefix(&self, field_id: u32) -> Vec<u8> {
+    let mut out = self.version_prefix();
+    out.push(VECTOR_INDEX_TAG);
+    out.extend_from_slice(&field_id.to_be_bytes());
+    out
   }
 
   /// Prefix of every index definition row.
@@ -153,24 +191,6 @@ impl ValkeySearchKey {
     payload.extend_from_slice(&[ROOT_TAG, KEY_TAG]);
     payload.extend_from_slice(&index_id.to_be_bytes());
     put_raw(&mut payload, user_key);
-    self.logical(&payload)
-  }
-
-  /// Prefix covering every key-mapping row of one index.
-  #[must_use]
-  pub fn by_key_prefix(&self, index_id: u64) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(10);
-    payload.extend_from_slice(&[ROOT_TAG, KEY_TAG]);
-    payload.extend_from_slice(&index_id.to_be_bytes());
-    self.logical(&payload)
-  }
-
-  /// Prefix covering every stable-number mapping row of one index.
-  #[must_use]
-  pub fn by_id_prefix(&self, index_id: u64) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(10);
-    payload.extend_from_slice(&[ROOT_TAG, ID_TAG]);
-    payload.extend_from_slice(&index_id.to_be_bytes());
     self.logical(&payload)
   }
 

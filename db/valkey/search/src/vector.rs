@@ -5,55 +5,21 @@
 //! HNSW index uses the same metric mapping, which keeps a `FLAT` fallback and a
 //! persisted `HNSW` graph numerically interchangeable.
 
-use anydb_index::{Error as AnydbIndexError, VectorMetric as HnswMetric};
+use anydb_index::{Error as AnydbIndexError, VectorMetric};
 use anydb_tuple::VectorFloat32Ref;
 
 use crate::error::{Error, Result};
 
-/// Vector similarity metric declared by `DISTANCE_METRIC`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum VectorMetric {
-  /// Cosine distance `1 - cos(a, b)`.
-  #[default]
-  Cosine,
-  /// Squared Euclidean distance.
-  L2,
-  /// Negative inner product; larger dots rank first.
-  Ip,
-}
-
-impl VectorMetric {
-  /// Parses one `DISTANCE_METRIC` argument.
-  pub fn from_name(raw: &str) -> Option<Self> {
-    if raw.eq_ignore_ascii_case("COSINE") {
-      Some(Self::Cosine)
-    } else if raw.eq_ignore_ascii_case("L2") {
-      Some(Self::L2)
-    } else if raw.eq_ignore_ascii_case("IP") {
-      Some(Self::Ip)
-    } else {
-      None
-    }
-  }
-
-  /// Stable uppercase name.
-  #[must_use]
-  pub const fn name(self) -> &'static str {
-    match self {
-      Self::Cosine => "COSINE",
-      Self::L2 => "L2",
-      Self::Ip => "IP",
-    }
-  }
-
-  /// Metric used by the persisted HNSW graph.
-  #[must_use]
-  pub const fn hnsw(self) -> HnswMetric {
-    match self {
-      Self::Cosine => HnswMetric::Cosine,
-      Self::L2 => HnswMetric::L2,
-      Self::Ip => HnswMetric::InnerProduct,
-    }
+/// Parses one `DISTANCE_METRIC` argument.
+pub fn parse_vector_metric(raw: &str) -> Option<VectorMetric> {
+  if raw.eq_ignore_ascii_case("COSINE") {
+    Some(VectorMetric::Cosine)
+  } else if raw.eq_ignore_ascii_case("L2") {
+    Some(VectorMetric::L2)
+  } else if raw.eq_ignore_ascii_case("IP") {
+    Some(VectorMetric::InnerProduct)
+  } else {
+    None
   }
 }
 
@@ -114,7 +80,7 @@ pub fn distance(metric: VectorMetric, left: &[f32], right: &[f32]) -> Result<f64
   let value = match metric {
     VectorMetric::Cosine => left.cosine_distance(right),
     VectorMetric::L2 => left.l2_distance(right).map(|value| value * value),
-    VectorMetric::Ip => left.negative_inner_product(right),
+    VectorMetric::InnerProduct => left.negative_inner_product(right),
   }
   .map_err(tuple_err)?;
   Ok(value)

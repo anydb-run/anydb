@@ -1,8 +1,14 @@
 //! Compact binary codecs shared by schema and document rows.
+//!
+//! Reading reuses [`anydb_base::WireReader`] so every length-prefixed or
+//! truncated field has exactly one bounds-checked implementation. Only the
+//! fixed-width writers live here, because the persisted search rows use a
+//! big-endian layout independent of the tuple codec.
 
-use core::str;
+use anydb_base::WireReader;
+pub(crate) use anydb_base::WireReader as Reader;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 
 /// Page size shared by chunked batch gets and prefix scans.
 pub(crate) const SCAN_BATCH: usize = 1_024;
@@ -32,104 +38,22 @@ pub(crate) fn put_u64(out: &mut Vec<u8>, value: u64) {
   out.extend_from_slice(&value.to_be_bytes());
 }
 
-/// Appends one `f32` bit pattern.
+/// Appends one little-endian `f32` bit pattern.
 #[inline]
 pub(crate) fn put_f32(out: &mut Vec<u8>, value: f32) {
-  put_u32(out, value.to_bits());
+  out.extend_from_slice(&value.to_bits().to_le_bytes());
 }
 
-/// Bounded cursor over an encoded row.
-pub(crate) struct Reader<'a> {
-  raw: &'a [u8],
-  pos: usize,
+/// Reads one length-prefixed UTF-8 string.
+#[inline]
+pub(crate) fn read_str(reader: &mut WireReader<'_>) -> Result<Box<str>> {
+  Ok(Box::from(reader.str_ref()?))
 }
 
-impl<'a> Reader<'a> {
-  /// Wraps one encoded row.
-  #[inline]
-  pub(crate) const fn new(raw: &'a [u8]) -> Self {
-    Self { raw, pos: 0 }
-  }
-
-  /// Whether the row was fully consumed.
-  #[inline]
-  pub(crate) const fn done(&self) -> bool {
-    self.pos == self.raw.len()
-  }
-
-  /// Reads one byte.
-  pub(crate) fn u8(&mut self) -> Result<u8> {
-    let value = *self
-      .raw
-      .get(self.pos)
-      .ok_or_else(|| Error::Corrupt(Box::from("truncated byte")))?;
-    self.pos += 1;
-    Ok(value)
-  }
-
-  /// Reads one big-endian `u32`.
-  pub(crate) fn u32(&mut self) -> Result<u32> {
-    let chunk = self
-      .raw
-      .get(self.pos..self.pos + 4)
-      .ok_or_else(|| Error::Corrupt(Box::from("truncated u32")))?;
-    self.pos += 4;
-    let mut buf = [0_u8; 4];
-    buf.copy_from_slice(chunk);
-    Ok(u32::from_be_bytes(buf))
-  }
-
-  /// Reads one big-endian `u64`.
-  pub(crate) fn u64(&mut self) -> Result<u64> {
-    let chunk = self
-      .raw
-      .get(self.pos..self.pos + 8)
-      .ok_or_else(|| Error::Corrupt(Box::from("truncated u64")))?;
-    self.pos += 8;
-    let mut buf = [0_u8; 8];
-    buf.copy_from_slice(chunk);
-    Ok(u64::from_be_bytes(buf))
-  }
-
-  /// Reads one `f32` bit pattern.
-  pub(crate) fn f32(&mut self) -> Result<f32> {
-    Ok(f32::from_bits(self.u32()?))
-  }
-
-  /// Reads one length-prefixed byte string.
-  pub(crate) fn raw(&mut self) -> Result<&'a [u8]> {
-    let len = usize::try_from(self.u32()?)
-      .map_err(|_| Error::Corrupt(Box::from("byte length overflow")))?;
-    let value = self
-      .raw
-      .get(self.pos..self.pos.saturating_add(len))
-      .ok_or_else(|| Error::Corrupt(Box::from("truncated bytes")))?;
-    self.pos = self.pos.saturating_add(len);
-    Ok(value)
-  }
-
-  /// Reads exactly `cnt` bytes.
-  pub(crate) fn take(&mut self, cnt: usize) -> Result<&'a [u8]> {
-    let value = self
-      .raw
-      .get(self.pos..self.pos.saturating_add(cnt))
-      .ok_or_else(|| Error::Corrupt(Box::from("truncated fixed payload")))?;
-    self.pos = self.pos.saturating_add(cnt);
-    Ok(value)
-  }
-
-  /// Reads one length-prefixed UTF-8 string.
-  pub(crate) fn str(&mut self) -> Result<Box<str>> {
-    let raw = self.raw()?;
-    str::from_utf8(raw)
-      .map(Box::from)
-      .map_err(|_| Error::Corrupt(Box::from("invalid UTF-8 string")))
-  }
-
-  /// Reads one length-prefixed key as boxed bytes.
-  pub(crate) fn key(&mut self) -> Result<Box<[u8]>> {
-    Ok(Box::from(self.raw()?))
-  }
+/// Reads one length-prefixed key as boxed bytes.
+#[inline]
+pub(crate) fn read_key(reader: &mut WireReader<'_>) -> Result<Box<[u8]>> {
+  Ok(Box::from(reader.raw()?))
 }
 
 /// Encodes a normalized finite number with `-0.0` collapsed to `+0.0`.

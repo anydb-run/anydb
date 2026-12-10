@@ -28,15 +28,3 @@ pub(crate) async fn scan_prefix<B: KvClient + Clone + 'static>(
   }
   Ok(out)
 }
-
-/// Deletes every pair under one logical prefix.
-pub(crate) async fn delete_prefix<B: KvClient + Clone + 'static>(
-  txn: &mut TiKvTxn<B>,
-  prefix: &[u8],
-) -> Result<()> {
-  let pair_li = scan_prefix(txn, prefix).await?;
-  for (key, _) in pair_li {
-    txn.delete(&key)?;
-  }
-  Ok(())
-}
