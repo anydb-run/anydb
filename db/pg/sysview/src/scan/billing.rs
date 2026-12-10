@@ -599,21 +599,22 @@ pub(super) fn index_oid_state<S: MetaSource>(
   State::Done
 }
 
-/// Point lookup of one constraint by its own derived or stored OID.
+/// Point lookup of one constraint by its stored PostgreSQL OID.
 pub(super) fn constraint_oid_state<S: MetaSource>(
   source: &S,
   ctx: &SysContext,
   scope_li: &[Scope],
   oid: u32,
 ) -> State {
-  let oid_map = snapshot_oid_map(source, ctx);
   for scope in scope_li {
     let mut table_index = 0;
     while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
       for (slot, constraint) in table.meta.constraint_li.iter().enumerate() {
-        if constraint.pg_oid.get() == oid
-          && let Some((row, _)) = constraint_row(source, *scope, &table, slot, &oid_map)
-        {
+        if constraint.pg_oid.get() != oid {
+          continue;
+        }
+        let oid_map = snapshot_oid_map(source, ctx);
+        if let Some((row, _)) = constraint_row(source, *scope, &table, slot, &oid_map) {
           return State::Buffer {
             row_li: vec![row],
             next: 0,
