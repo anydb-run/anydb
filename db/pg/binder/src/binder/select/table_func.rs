@@ -91,10 +91,39 @@ impl<C: CatalogView> Binder<'_, C> {
       "jsonb_to_recordset" if builtin_tf => TableFunc::JsonbToRecordset,
       _ => TableFunc::ExtSrf,
     };
-    let order_li = order_named_arg(arena, raw_arg_li, table_func_arg_name_li(&name), &name)?;
+    // User-defined and extension routines declare their parameter names in the
+    // catalog; only built-in table functions use the static table below. This
+    // keeps `schema.func("b" := 2, "a" := 1)` in `LATERAL` from binding the
+    // named values in lexical order.
+    let catalog_name_li = if func == TableFunc::ExtSrf {
+      self.catalog.func_arg_name_li(
+        schema_opt.as_deref(),
+        &name,
+        arena.list_slice(raw_arg_li).len(),
+      )
+    } else {
+      None
+    };
+    let catalog_ref_li: Vec<&str> = catalog_name_li
+      .as_ref()
+      .map(|name_li| name_li.iter().map(String::as_str).collect())
+      .unwrap_or_default();
+    let name_ref_li = if catalog_name_li.is_some() {
+      catalog_ref_li.as_slice()
+    } else {
+      table_func_arg_name_li(&name)
+    };
+    let order_li = order_named_arg(arena, raw_arg_li, name_ref_li, &name)?;
     let mut arg_id_li = Vec::with_capacity(order_li.len());
-    for slot in order_li {
+    let last_supplied = order_li.iter().rposition(Option::is_some);
+    for (index, slot) in order_li.into_iter().enumerate() {
       let Some(node_id) = slot else {
+        // A built-in table function may omit trailing parameters it defaults
+        // itself (`generate_series` step); a routine-backed SRF keeps the
+        // omission an error because its defaults are not exposed to the binder.
+        if func != TableFunc::ExtSrf && last_supplied.is_none_or(|last| index > last) {
+          continue;
+        }
         return Err(Error::UndefinedFunction {
           name: name.clone(),
           arg_li: self.arg_name_li(arena, raw_arg_li),

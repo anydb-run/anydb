@@ -9,7 +9,7 @@ use anydb_plan::{
   ir::{BoundValue, ExprTy, Slot},
 };
 
-use super::{Binder, agg::is_any};
+use super::{Binder, agg::is_any, order_named_arg};
 use crate::binder::sys_func::PgSysFunc;
 
 impl<C: CatalogView> Binder<'_, C> {
@@ -169,11 +169,26 @@ impl<C: CatalogView> Binder<'_, C> {
     arg_li: NodeList,
   ) -> Result<ExprId> {
     let signature = func.signature();
-    let mut arg_id_li = Vec::new();
-    for &item_id in arena.list_slice(arg_li) {
-      match arena.node(item_id) {
-        Node::Expr(_) => arg_id_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?),
-        Node::NamedArg(arg) => arg_id_li.push(self.bind_expr(arena, arg.value)?),
+    // Resolve `name => value` against the declared parameter names of this
+    // overload before binding, so lexical order never decides the slot.
+    let name_li = func.arg_name_li(arena.list_slice(arg_li).len());
+    let order_li = order_named_arg(arena, arg_li, name_li, func.sql_name())?;
+    let mut arg_id_li = Vec::with_capacity(order_li.len());
+    let last_supplied = order_li.iter().rposition(Option::is_some);
+    for (index, slot) in order_li.into_iter().enumerate() {
+      let Some(node_id) = slot else {
+        // A trailing parameter the caller omits keeps its overload default; the
+        // arity check below still rejects an omission the signature requires.
+        if last_supplied.is_none_or(|last| index > last) {
+          continue;
+        }
+        return Err(Error::UndefinedFunction {
+          name: String::from(func.sql_name()),
+          arg_li: self.arg_name_li(arena, arg_li),
+        });
+      };
+      match arena.node(node_id) {
+        Node::Expr(_) => arg_id_li.push(self.bind_expr(arena, ExprAstId(node_id.0))?),
         Node::Star(_) => return Err(Error::Unsupported("star as function argument")),
         _ => {}
       }

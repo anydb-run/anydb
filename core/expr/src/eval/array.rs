@@ -23,16 +23,18 @@ pub(crate) fn call<'a>(
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
   match id {
-    FuncId::ArrayGet => {
-      let base = arg(arg_li, 0, id)?;
+    // Catalog vectors travel as their canonical space-separated text and are
+    // addressed from subscript zero. The binder keeps `int2vector` and
+    // `oidvector` distinct so an all-non-negative `int2vector` keeps its
+    // `int2` width instead of being reported as an `oid`.
+    FuncId::Int2VectorGet | FuncId::OidVectorGet => {
+      let raw = as_text(arg(arg_li, 0, id)?)?;
       let idx = as_i64(arg(arg_li, 1, id)?)?;
-      // `oidvector` travels as its canonical space-separated text, and its
-      // first element is addressed at subscript zero. `int2vector` uses the
-      // same syntax, so the element width is inferred from the literal.
-      if let Datum::Text(raw) = base {
-        return vector_get(raw, idx);
-      }
-      let arr = as_array(base)?;
+      vector_get(raw, idx, id == FuncId::Int2VectorGet)
+    }
+    FuncId::ArrayGet => {
+      let arr = as_array(arg(arg_li, 0, id)?)?;
+      let idx = as_i64(arg(arg_li, 1, id)?)?;
       if arr.ndim() != 1 {
         return Ok(Datum::Null);
       }
@@ -366,12 +368,13 @@ fn elem_equal<'a>(
   }
 }
 
-/// Reads one element of a canonical `oidvector` / `int2vector` literal.
+/// Reads one element of a canonical `int2vector` or `oidvector` literal.
 ///
 /// Both vector types use space-separated decimal elements with a zero lower
-/// bound. A negative element can only come from `int2vector`; otherwise the
-/// value is reported as `oid`, the catalog vector this accessor serves.
-fn vector_get<'a>(raw: &str, index: i64) -> Result<Datum<'a>> {
+/// bound. `int2` selects the signed 16-bit width of `int2vector`; otherwise the
+/// element is reported as the unsigned `oid` of `oidvector`. An empty vector
+/// and an out-of-range subscript both yield SQL `NULL`.
+fn vector_get<'a>(raw: &str, index: i64, int2: bool) -> Result<Datum<'a>> {
   let malformed = || Error::TypeMismatch {
     expected: "anyarray",
     actual: "text",
@@ -386,16 +389,13 @@ fn vector_get<'a>(raw: &str, index: i64) -> Result<Datum<'a>> {
     }
     value_li.push(token.parse::<i64>().map_err(|_| malformed())?);
   }
-  if value_li.is_empty() {
-    return Ok(Datum::Null);
-  }
   let Ok(position) = usize::try_from(index) else {
     return Ok(Datum::Null);
   };
   let Some(&value) = value_li.get(position) else {
     return Ok(Datum::Null);
   };
-  if value_li.iter().any(|item| *item < 0) {
+  if int2 {
     return i16::try_from(value)
       .map(Datum::Int2)
       .map_err(|_| malformed());

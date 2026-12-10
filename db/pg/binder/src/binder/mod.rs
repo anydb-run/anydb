@@ -28,6 +28,7 @@ mod rls;
 mod scope;
 mod select;
 mod sys_func;
+mod sys_func_arg;
 mod sys_func_name;
 
 pub use dml::{canonical_index_elem, canonical_index_expr, encode_index_expr_raw, index_elem_attr};
