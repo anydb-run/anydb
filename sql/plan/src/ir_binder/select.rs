@@ -331,6 +331,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         distinct: call.distinct,
         filter: None,
         order_li,
+        within_group_dir: None,
       })?;
       self.plan.push_agg_ref(agg_index)?;
       slot_li[index] = Some(agg_cnt);

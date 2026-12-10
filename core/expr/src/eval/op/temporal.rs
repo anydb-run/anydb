@@ -93,17 +93,17 @@ pub(crate) fn temporal_arithmetic(
       Datum::Interval(interval_combine(&left, &right, sign)?)
     }
     (Datum::Interval(interval), number) if op == BinaryOp::Mul && is_number(number) => {
-      Datum::Interval(interval_scale(&interval, as_f64(number)?)?)
+      Datum::Interval(interval_rescale(&interval, as_f64(number)?, false)?)
     }
     (number, Datum::Interval(interval)) if op == BinaryOp::Mul && is_number(number) => {
-      Datum::Interval(interval_scale(&interval, as_f64(number)?)?)
+      Datum::Interval(interval_rescale(&interval, as_f64(number)?, false)?)
     }
     (Datum::Interval(interval), number) if op == BinaryOp::Div && is_number(number) => {
       let factor = as_f64(number)?;
       if factor == 0.0 {
         return Err(Error::DivisionByZero);
       }
-      Datum::Interval(interval_scale(&interval, 1.0 / factor)?)
+      Datum::Interval(interval_rescale(&interval, factor, true)?)
     }
     _ => return Ok(None),
   };
@@ -130,16 +130,83 @@ fn is_number(value: Datum<'_>) -> bool {
   )
 }
 
-/// Multiplies every interval field by `factor`, rounding half away from zero.
-fn interval_scale(interval: &SqlInterval, factor: f64) -> Result<SqlInterval> {
+/// Days per month used when cascading a fractional month into days.
+const DAYS_PER_MONTH: f64 = 30.0;
+
+/// Seconds per day as a float for unit cascades.
+const SEC_PER_DAY_F64: f64 = 86_400.0;
+
+/// Microseconds per second as a float for unit cascades.
+const MICRO_PER_SEC_F64: f64 = 1_000_000.0;
+
+/// Scales an interval by `factor`, either multiplying or dividing.
+///
+/// Mirrors PostgreSQL `interval_mul`/`interval_div`: whole months and days are
+/// truncated first, then their fractional parts cascade into days and finally
+/// into the microsecond clock. Division applies `/ factor` directly so it never
+/// accumulates the rounding error of a precomputed reciprocal.
+fn interval_rescale(interval: &SqlInterval, factor: f64, divide: bool) -> Result<SqlInterval> {
+  let apply = |value: f64| {
+    if divide {
+      value / factor
+    } else {
+      value * factor
+    }
+  };
   if !factor.is_finite() {
+    // Dividing by an infinity collapses every field to zero; multiplying by a
+    // non-finite factor has no finite interval representation.
+    if divide && factor.is_infinite() {
+      return Ok(SqlInterval {
+        month: 0,
+        day: 0,
+        micro: 0,
+      });
+    }
     return Err(Error::NumericOutOfRange("interval"));
   }
+  let month_double = apply(f64::from(interval.month));
+  let month = trunc_i32(month_double)?;
+  let day_double = apply(f64::from(interval.day));
+  let mut day = trunc_i32(day_double)?;
+
+  // Cascade the fractional month into whole days and keep the remainder for
+  // the clock. PostgreSQL rounds each stage so whole-number quotients stay
+  // exact despite binary floating point.
+  let month_frac_day = tsround((month_double - f64::from(month)) * DAYS_PER_MONTH);
+  let mut sec_frac = tsround(
+    (day_double - f64::from(day) + month_frac_day - month_frac_day.trunc()) * SEC_PER_DAY_F64,
+  );
+  if sec_frac.abs() >= SEC_PER_DAY_F64 {
+    let whole_day = (sec_frac / SEC_PER_DAY_F64) as i32;
+    day = day
+      .checked_add(whole_day)
+      .ok_or(Error::NumericOutOfRange("interval"))?;
+    sec_frac -= f64::from(whole_day) * SEC_PER_DAY_F64;
+  }
+  day = day
+    .checked_add(month_frac_day as i32)
+    .ok_or(Error::NumericOutOfRange("interval"))?;
+  let micro_double = apply(interval.micro as f64) + sec_frac * MICRO_PER_SEC_F64;
   Ok(SqlInterval {
-    month: round_i32(f64::from(interval.month) * factor)?,
-    day: round_i32(f64::from(interval.day) * factor)?,
-    micro: round_i64(interval.micro as f64 * factor)?,
+    month,
+    day,
+    micro: round_i64(micro_double)?,
   })
+}
+
+/// Truncates toward zero to `i32`, reporting out-of-range instead of saturating.
+fn trunc_i32(value: f64) -> Result<i32> {
+  if !value.is_finite() || value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
+    return Err(Error::NumericOutOfRange("interval"));
+  }
+  Ok(value as i32)
+}
+
+/// Rounds to microsecond precision, matching PostgreSQL's `TSROUND`
+/// (`rint(j * 1_000_000.0) / 1_000_000.0`, which breaks ties to even).
+fn tsround(value: f64) -> f64 {
+  (value * MICRO_PER_SEC_F64).round_ties_even() / MICRO_PER_SEC_F64
 }
 
 /// Shifts a `time` value by an interval, wrapping inside one day.

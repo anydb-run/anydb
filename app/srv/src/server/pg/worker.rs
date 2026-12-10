@@ -30,7 +30,7 @@ use crate::{
   config::DaemonCfg,
   error::{Error, Result},
   net_tune::tune_tcp,
-  server::{bootstrap::await_listener_li, generic::spawn_module_listener_li},
+  server::{bootstrap::await_listener_li, generic::spawn_module_listener_li, scope::ModuleScope},
 };
 
 /// Direct TLS ALPN identifier mandated by PostgreSQL 17 and later.
@@ -71,6 +71,8 @@ pub(super) struct WorkerCtx {
   pub(super) cancel: WorkerCancel,
   /// Cancel registry shared by every listener bound to `engine`.
   pub(super) registry: CancelRegistry,
+  /// Module scope of the non-PostgreSQL listeners of this worker core.
+  pub(super) scope: Rc<ModuleScope>,
   /// Whether this worker owns the notification pipeline of `engine`.
   pub(super) notify: bool,
   /// Shutdown latch of this worker core.
@@ -96,6 +98,7 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     tls_cfg,
     cancel,
     registry,
+    scope,
     notify,
     stop,
     stat_li,
@@ -249,7 +252,16 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
 
   // Every other enabled engine shares this worker core's event loop and the
   // core's explicit worker index, so their lease slots stay disjoint from PG.
-  match spawn_module_listener_li(&cfg, engine.node_id, worker_core_id, &stop).await {
+  match spawn_module_listener_li(
+    &cfg,
+    &scope,
+    engine.node_id,
+    worker_core_id,
+    &stop,
+    &stat_li,
+  )
+  .await
+  {
     Ok(handle_li_extra) => handle_li.extend(handle_li_extra),
     Err(err) => {
       stop.trigger();

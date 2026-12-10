@@ -195,7 +195,7 @@ impl<B: KvClient> AggregateExec<B> {
           continue;
         }
         if out.cursor < out.group_li.len() {
-          return self.emit_spill_chunk(out).map(Some);
+          return self.emit_spill_chunk(out, ctx).map(Some);
         }
         if out.part >= out.part_end {
           return Ok(None);
@@ -210,7 +210,11 @@ impl<B: KvClient> AggregateExec<B> {
   }
 
   /// Emits one bounded batch from the current spilled stage.
-  fn emit_spill_chunk(&self, out: &mut SpillOut) -> Result<DataChunk> {
+  fn emit_spill_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    out: &mut SpillOut,
+    ctx: &ExecContext<D, P, B>,
+  ) -> Result<DataChunk> {
     let end = out
       .cursor
       .saturating_add(DEFAULT_CHUNK_ROW_CNT)
@@ -221,7 +225,7 @@ impl<B: KvClient> AggregateExec<B> {
     for slot in &mut out.group_li[out.cursor..end] {
       let value = take(&mut slot.0);
       let state = take(&mut slot.1);
-      let row = self.build_group_output(&out.set, value, &state)?;
+      let row = self.build_group_output(&out.set, value, &state, ctx)?;
       for (col, value) in col_li.iter_mut().zip(row) {
         col.push(value);
       }

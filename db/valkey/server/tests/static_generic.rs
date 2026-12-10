@@ -11,6 +11,7 @@ use anydb_base::{
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
+use anydb_net::Shutdown;
 use anydb_tenant::{
   EnabledEngineSet, EngineAllocation, TenantLoader, TenantMeta, TenantRole, TenantSnapshot,
   TiKvTenantStore,
@@ -177,7 +178,8 @@ fn static_generic_bootstrap_seeds_the_durable_default_tenant() {
     password: None,
     timeout_ceiling: TimeoutCeiling::default(),
   };
-  block_on(bootstrap_default_valkey(&store, &req)).expect("bootstrap default tenant");
+  block_on(bootstrap_default_valkey(&store, &req, &Shutdown::new()))
+    .expect("bootstrap default tenant");
 
   let tenant = block_on(store.load_by_name(TENANT, TimeoutBudget::empty()))
     .expect("tenant load")

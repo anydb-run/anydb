@@ -1,142 +1,4 @@
 #[derive(Debug, Clone, Default)]
-enum DistinctKind {
-  #[default]
-  Empty,
-  Int(HashSet<i64>),
-  Text(HashSet<LocalHipStr<'static>>),
-  General(HashSet<SmallVec<[u8; 32]>>),
-}
-
-/// Type-specialized distinct-value filter for aggregate inputs.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct DistinctSet {
-  has_null: bool,
-  kind: DistinctKind,
-}
-
-impl DistinctSet {
-  fn insert(&mut self, value: &OwnedDatum, key_buf: &mut SmallVec<[u8; 32]>) -> Result<bool> {
-    if value.is_null() {
-      if self.has_null {
-        return Ok(false);
-      }
-      self.has_null = true;
-      return Ok(true);
-    }
-    if matches!(self.kind, DistinctKind::Empty) {
-      self.kind = if exact_i64(value).is_some() {
-        DistinctKind::Int(HashSet::default())
-      } else if matches!(value, OwnedDatum::Text(_)) {
-        DistinctKind::Text(HashSet::default())
-      } else {
-        DistinctKind::General(HashSet::default())
-      };
-    }
-    match &mut self.kind {
-      DistinctKind::Int(set) => {
-        if let Some(int_val) = exact_i64(value) {
-          return Ok(set.insert(int_val));
-        }
-      }
-      DistinctKind::Text(set) => {
-        if let OwnedDatum::Text(text) = value {
-          if set.contains(text.as_str()) {
-            return Ok(false);
-          }
-          return Ok(set.insert(text.clone()));
-        }
-      }
-      DistinctKind::General(set) => {
-        encode_row_key_into_small(from_ref(value), &[0], key_buf)?;
-        if set.contains(key_buf.as_slice()) {
-          return Ok(false);
-        }
-        return Ok(set.insert(key_buf.clone()));
-      }
-      DistinctKind::Empty => {}
-    }
-    self.upgrade_to_general(key_buf)?;
-    if let DistinctKind::General(set) = &mut self.kind {
-      encode_row_key_into_small(from_ref(value), &[0], key_buf)?;
-      if set.contains(key_buf.as_slice()) {
-        return Ok(false);
-      }
-      return Ok(set.insert(key_buf.clone()));
-    }
-    Ok(false)
-  }
-
-  /// Inserts one `(key, value)` pair, used by `jsonb_object_agg(DISTINCT ...)`.
-  fn insert_pair(
-    &mut self,
-    key: &OwnedDatum,
-    value: &OwnedDatum,
-    key_buf: &mut SmallVec<[u8; 32]>,
-  ) -> Result<bool> {
-    if matches!(self.kind, DistinctKind::Empty) {
-      self.kind = DistinctKind::General(HashSet::default());
-    }
-    if let DistinctKind::General(set) = &mut self.kind {
-      encode_row_key_into_small(&[key.clone(), value.clone()], &[0, 1], key_buf)?;
-      if set.contains(key_buf.as_slice()) {
-        return Ok(false);
-      }
-      return Ok(set.insert(key_buf.clone()));
-    }
-    self.upgrade_to_general(key_buf)?;
-    if let DistinctKind::General(set) = &mut self.kind {
-      encode_row_key_into_small(&[key.clone(), value.clone()], &[0, 1], key_buf)?;
-      if set.contains(key_buf.as_slice()) {
-        return Ok(false);
-      }
-      return Ok(set.insert(key_buf.clone()));
-    }
-    Ok(false)
-  }
-
-  fn upgrade_to_general(&mut self, key_buf: &mut SmallVec<[u8; 32]>) -> Result<()> {
-    let prev = take(&mut self.kind);
-    let mut general = HashSet::default();
-    match prev {
-      DistinctKind::Int(set) => {
-        general.reserve(set.len());
-        for val in set {
-          let datum = OwnedDatum::Int8(val);
-          encode_row_key_into_small(from_ref(&datum), &[0], key_buf)?;
-          general.insert(key_buf.clone());
-        }
-      }
-      DistinctKind::Text(set) => {
-        general.reserve(set.len());
-        for text in set {
-          let datum = OwnedDatum::Text(text);
-          encode_row_key_into_small(from_ref(&datum), &[0], key_buf)?;
-          general.insert(key_buf.clone());
-        }
-      }
-      DistinctKind::General(set) => {
-        self.kind = DistinctKind::General(set);
-        return Ok(());
-      }
-      DistinctKind::Empty => {}
-    }
-    self.kind = DistinctKind::General(general);
-    Ok(())
-  }
-}
-
-#[inline]
-fn exact_i64(value: &OwnedDatum) -> Option<i64> {
-  match value {
-    OwnedDatum::Int1(v) => Some(i64::from(*v)),
-    OwnedDatum::Int2(v) => Some(i64::from(*v)),
-    OwnedDatum::Int4(v) => Some(i64::from(*v)),
-    OwnedDatum::Int8(v) => Some(*v),
-    _ => None,
-  }
-}
-
-#[derive(Debug, Clone, Default)]
 pub(crate) struct GroupState {
   state_li: Vec<AggState>,
   distinct_li: Vec<Option<DistinctSet>>,
@@ -152,13 +14,25 @@ pub(crate) fn new_group_state(agg_li: &[AggSpec]) -> GroupState {
   }
 }
 
-pub(crate) fn finalize_group_agg(
+pub(crate) fn finalize_group_agg<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   agg_li: &[AggSpec],
   agg_ty_li: &[SqlType],
   state: &GroupState,
   out: &mut Vec<OwnedDatum>,
+  ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
   for (agg_index, agg) in agg_li.iter().enumerate() {
+    // A `FILTER` that dropped every row never evaluates the direct fraction;
+    // validate an independent fraction here so an out-of-range argument still
+    // fails without disturbing a correlated column fraction.
+    if matches!(agg.func, AggFunc::PercentileCont | AggFunc::PercentileDisc)
+      && state
+        .state_li
+        .get(agg_index)
+        .is_some_and(AggState::percentile_sample_absent)
+    {
+      check_filtered_percentile(agg, ctx)?;
+    }
     let ty = agg_ty_li
       .get(agg_index)
       .copied()
@@ -167,7 +41,7 @@ pub(crate) fn finalize_group_agg(
       .state_li
       .get(agg_index)
       .map_or(Ok(OwnedDatum::Null), |slot| {
-        slot.finalize_typed(agg.func, ty, &agg.order_li)
+        slot.finalize_typed(agg.func, ty, &agg.order_li, agg.within_group_dir)
       })?;
     out.push(value);
   }
@@ -231,24 +105,6 @@ fn datum_heap_byte(value: &OwnedDatum) -> usize {
   }
 }
 
-impl DistinctSet {
-  /// Bytes retained by the distinct set, including heap keys.
-  fn byte(&self) -> usize {
-    let entry = match &self.kind {
-      DistinctKind::Empty => 0,
-      DistinctKind::Int(set) => set.len().saturating_mul(size_of::<i64>() + 8),
-      DistinctKind::Text(set) => set
-        .iter()
-        .map(|text| size_of::<LocalHipStr<'static>>().saturating_add(text.len() + 8))
-        .sum(),
-      DistinctKind::General(set) => set
-        .iter()
-        .map(|key| key.len().saturating_add(size_of::<SmallVec<[u8; 32]>>() + 8))
-        .sum(),
-    };
-    entry.saturating_add(usize::from(self.has_null))
-  }
-}
 
 impl GroupState {
   /// Bytes retained by every aggregate state and distinct set.
@@ -308,6 +164,10 @@ fn state_slot_byte(state: &AggState) -> usize {
       })
       .sum(),
     AggState::Var(_) => 64,
+    AggState::Percentile { item_li, .. } => item_li
+      .iter()
+      .map(|value| size_of::<OwnedDatum>().saturating_add(datum_heap_byte(value)))
+      .sum(),
   }
 }
 
@@ -469,7 +329,9 @@ impl<B: KvClient> AggregateExec<B> {
       let has_bound = any_bound_expr(&self.agg_li);
       let (mut group_li, manager) = self.fold_stream(ctx, &set, &mut distinct_buf, has_bound).await?;
       if group_li.is_empty() && set.is_empty() {
-        group_li.push((Vec::new(), self.new_state()));
+        let mut state = self.new_state();
+        init_empty_percentile(&self.agg_li, &mut state, ctx)?;
+        group_li.push((Vec::new(), state));
       }
       self.output = match manager {
         Some(manager) => AggOut::Spilled(SpillOut {
@@ -653,7 +515,9 @@ impl<B: KvClient> AggregateExec<B> {
       }
     }
     if group_li.is_empty() && set.is_empty() {
-      group_li.push((Vec::new(), new_group_state(&self.agg_li)));
+      let mut state = new_group_state(&self.agg_li);
+      init_empty_percentile(&self.agg_li, &mut state, ctx)?;
+      group_li.push((Vec::new(), state));
     }
     Ok(AggOut::Memory {
       set,
@@ -666,11 +530,12 @@ impl<B: KvClient> AggregateExec<B> {
     new_group_state(&self.agg_li)
   }
 
-  fn build_group_output(
+  fn build_group_output<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     set: &[usize],
     group_value: Vec<OwnedDatum>,
     state: &GroupState,
+    ctx: &ExecContext<D, P, B>,
   ) -> Result<DataRow> {
     let mut row = Vec::with_capacity(self.out_ty.len());
     for col in &self.group_col_li {
@@ -687,7 +552,7 @@ impl<B: KvClient> AggregateExec<B> {
       }
     }
     let agg_ty_slice = self.out_ty.get(self.group_col_li.len()..).unwrap_or(&[]);
-    finalize_group_agg(&self.agg_li, agg_ty_slice, state, &mut row)?;
+    finalize_group_agg(&self.agg_li, agg_ty_slice, state, &mut row, ctx)?;
     Ok(row)
   }
 
@@ -721,7 +586,7 @@ impl<B: KvClient> AggregateExec<B> {
           for slot in &mut group_li[cursor..end] {
             let value = take(&mut slot.0);
             let state = take(&mut slot.1);
-            let row = self.build_group_output(&set, value, &state)?;
+            let row = self.build_group_output(&set, value, &state, ctx)?;
             for (col, value) in col_li.iter_mut().zip(row) {
               col.push(value);
             }

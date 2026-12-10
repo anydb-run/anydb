@@ -33,7 +33,8 @@ use smallvec::SmallVec;
 
 use crate::{
   aggregate::{
-    AggSpec, AggregateExec, GroupState, feed_group_row, finalize_group_agg, new_group_state,
+    AggSpec, AggregateExec, GroupState, feed_group_row, finalize_group_agg, init_empty_percentile,
+    new_group_state,
   },
   analyze::AnalyzeExec,
   chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem, take_row_slice},

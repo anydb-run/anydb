@@ -9,6 +9,7 @@ use core::cell::{Cell, RefCell};
 
 use anydb_base::{Datum, SqlArrayRef, SqlDecimal, SqlType, now_us};
 use itoa::Buffer;
+use jiff::tz::TimeZone;
 
 use crate::{
   effect::EvalEffect,
@@ -31,7 +32,9 @@ mod regex_cache;
 mod row;
 pub(crate) mod text;
 mod time;
+mod time_extract;
 mod vector;
+pub(crate) mod zone;
 
 pub(crate) use op::type_name;
 pub(crate) use regex_cache::CompiledRegex;
@@ -117,6 +120,7 @@ pub struct EvalCtx<'a> {
   ext_regex: Option<&'a RefCell<RegexStore>>,
   effect: Option<&'a RefCell<EvalEffect>>,
   policy: EvalPolicy,
+  time_zone: Option<&'a TimeZone>,
 }
 
 impl<'a> EvalCtx<'a> {
@@ -130,6 +134,7 @@ impl<'a> EvalCtx<'a> {
       ext_regex: None,
       effect: None,
       policy: EvalPolicy::PG,
+      time_zone: None,
     }
   }
 
@@ -158,6 +163,7 @@ impl<'a> EvalCtx<'a> {
       ext_regex: None,
       effect: None,
       policy: EvalPolicy::PG,
+      time_zone: None,
     }
   }
 
@@ -175,6 +181,28 @@ impl<'a> EvalCtx<'a> {
   pub const fn with_policy(mut self, policy: EvalPolicy) -> Self {
     self.policy = policy;
     self
+  }
+
+  /// Installs the session time zone used by calendar built-ins.
+  #[must_use]
+  pub const fn with_time_zone(mut self, time_zone: Option<&'a TimeZone>) -> Self {
+    self.time_zone = time_zone;
+    self
+  }
+
+  /// Session time zone, defaulting to UTC when the caller supplies none.
+  ///
+  /// The executing session normally binds its zone to the statement's
+  /// [`EvalEffect`], so expression kernels inherit it without a new parameter.
+  #[inline]
+  pub(crate) fn time_zone(&self) -> TimeZone {
+    if let Some(zone) = self.time_zone {
+      return zone.clone();
+    }
+    self
+      .effect
+      .and_then(|effect| effect.borrow().time_zone())
+      .unwrap_or(TimeZone::UTC)
   }
 
   /// Binds the collector owned by the executing session.

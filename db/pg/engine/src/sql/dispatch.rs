@@ -228,6 +228,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
             txn_start_ts = guard.start_ts();
           }
           let ddl_effect = Rc::new(RefCell::new(EvalEffect::default()));
+          ddl_effect
+            .borrow_mut()
+            .set_time_zone_name(&self.effective_time_zone());
           let bridge_owned = txn_rc.as_ref().map(|rc| BridgeCtx {
             engine: self.engine.as_ref(),
             engine_rc: Rc::clone(&self.engine),

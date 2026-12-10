@@ -287,7 +287,7 @@ fn directory_exists<B: KvClient>(
     DdlObject::Type => dir
       .enum_in(tenant_id, db_id, schema.schema_id, name)
       .is_some(),
-    DdlObject::Schema => unreachable!(),
+    DdlObject::Schema => false,
   }
 }
 
@@ -328,7 +328,7 @@ fn grant_target_exists<B: KvClient>(
       .any(|entry| entry.meta.name.as_str().eq_ignore_ascii_case(name)),
     DdlObject::View => dir.view(auth.tenant_id, auth.db_id, name).is_some(),
     DdlObject::Type => dir.enum_by_name(auth.tenant_id, auth.db_id, name).is_some(),
-    DdlObject::Schema => unreachable!(),
+    DdlObject::Schema => false,
   }
 }
 

@@ -210,9 +210,10 @@ async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSpi, B: KvCli
   if agg.result_map.is_some() {
     return Ok(());
   }
-  let empty_state = new_group_state(&agg.agg_li);
+  let mut empty_state = new_group_state(&agg.agg_li);
+  init_empty_percentile(&agg.agg_li, &mut empty_state, ctx)?;
   let mut agg_row = Vec::with_capacity(agg.agg_li.len());
-  finalize_group_agg(&agg.agg_li, &agg.agg_out_ty, &empty_state, &mut agg_row)?;
+  finalize_group_agg(&agg.agg_li, &agg.agg_out_ty, &empty_state, &mut agg_row, ctx)?;
   agg.empty_value = eval_agg_scalar(&agg_row, agg.top_project.as_ref(), ctx)?;
 
   let mut state_map: HashMap<Vec<u8>, GroupState> = HashMap::default();
@@ -238,7 +239,7 @@ async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSpi, B: KvCli
   let mut out_map = HashMap::with_capacity(state_map.len());
   for (key, state) in state_map {
     agg_row.clear();
-    finalize_group_agg(&agg.agg_li, &agg.agg_out_ty, &state, &mut agg_row)?;
+    finalize_group_agg(&agg.agg_li, &agg.agg_out_ty, &state, &mut agg_row, ctx)?;
     let value = eval_agg_scalar(&agg_row, agg.top_project.as_ref(), ctx)?;
     out_map.insert(key, value);
   }

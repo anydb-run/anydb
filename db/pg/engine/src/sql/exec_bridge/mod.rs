@@ -103,7 +103,10 @@ pub(crate) use self::{
   diag::{engine_diag, exec_diag, internal, is_schema_fence_err, store_diag},
   dml_correlated::{build_dml_correlated, compile_dml_input},
   explain::execute_explain,
-  fast_select::{PointSelectFastPlan, execute_point_select_autocommit, execute_point_select_fast},
+  fast_select::{
+    AutocommitSelectCtx, PointSelectFastPlan, execute_point_select_autocommit,
+    execute_point_select_fast,
+  },
   fast_update::{FastFence, PointUpdateFastPlan, execute_point_update_fast},
   host::{PartSysHostReq, build_sys_host_for_part, plan_uses_ext},
   pk::{extract_dml_pk_range_li, extract_pk_point_handle_li, select_dml_secondary_index},

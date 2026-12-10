@@ -16,6 +16,7 @@ use crate::{
   rand::{mix64, partial_shuffle, rand_below, rand_next},
   set::{set_inline_decode, set_is_inline},
   store::View,
+  store_ctx::TxnCtx,
 };
 
 /// Members requested from one `SSCAN` page when `COUNT` is omitted.
@@ -167,17 +168,21 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(empty_rand(count));
     };
-    if meta.owns_external_rows() {
+    if meta.owns_external_rows() && meta.len_mode != 0 {
       self.share_meta(key, &mut mutation_li);
     }
     let mut state = self.set_sample_seed(&view, &meta);
+    let ctx = TxnCtx {
+      txn: &txn,
+      view: &view,
+    };
     let out = match count {
       None => {
         let member = self.set_sample_one(&view, &meta, &mut state).await?;
         if let Some(member) = &member {
           let member_li = [member.clone()];
           self
-            .set_remove_member_li(&view, key, &meta, &member_li, &mut mutation_li)
+            .set_remove_member_li(&ctx, key, &meta, &member_li, &mut mutation_li)
             .await?;
         }
         SRandMember::Member(member)
@@ -189,7 +194,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .await?;
         if !member_li.is_empty() {
           self
-            .set_remove_member_li(&view, key, &meta, &member_li, &mut mutation_li)
+            .set_remove_member_li(&ctx, key, &meta, &member_li, &mut mutation_li)
             .await?;
         }
         SRandMember::MemberList(member_li)
@@ -262,7 +267,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       live.truncate(take);
       return Ok(live);
     }
-    let card = self.set_counter_total(view, meta.version).await?;
+    let card = self.counter_total(view, meta).await?;
     let card = usize::try_from(card).unwrap_or(usize::MAX);
     let take = take.min(card);
     if take == 0 {

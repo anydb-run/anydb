@@ -272,8 +272,11 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
     PRIV_SELECT,
   )?;
   let plan_ref = PlanIr::as_ref(plan);
+  // The key predicate may cast a calendar value, so constant folding needs the
+  // session effect that carries the statement time zone.
   let slot = SlotValue {
     param_li: param_li.to_vec(),
+    effect: Some(Rc::clone(&ctx.effect)),
     ..SlotValue::default()
   };
   let Some(handle_li) = extract_pk_point_handle_li(
@@ -304,7 +307,7 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
     host: None,
     policy: dialect_policy::<PgDialect>(),
     now_micro: Some(ctx.stmt_now_micro),
-    effect: None,
+    effect: Some(ctx.effect.as_ref()),
   };
   for pred in &fast.pred_li {
     if !predicate_holds_env(&plan_ref, *pred, &row, &slot, env).map_err(exec_diag)? {
@@ -314,22 +317,37 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
   Ok(Some(vec![project_row(fast, row)]))
 }
 
+/// Session facts the autocommit fast path needs before the bridge exists.
+pub(crate) struct AutocommitSelectCtx<'a, B: KvClient = anydb_kv::KvBackend> {
+  /// Engine owning the storage backend.
+  pub engine: &'a EngineCtx<B>,
+  /// Effective session `timezone`, used by calendar predicates.
+  pub time_zone: &'a str,
+}
+
 /// Executes a cached point select without opening a transaction.
 ///
 /// Autocommit has no overlay and no commit, so one snapshot read at a fresh
 /// timestamp answers the statement. Every part of the fast plan was checked to
 /// be host-free at build time, so no session transaction is observable.
 pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
-  engine: &EngineCtx<B>,
+  ctx: AutocommitSelectCtx<'_, B>,
   fast: &PointSelectFastPlan,
   plan: &Rc<PlanIr>,
   param_li: &[OwnedDatum],
   stmt_now_micro: i64,
   budget: TimeoutBudget,
 ) -> PgResult<Option<Vec<DataRow>>> {
+  let AutocommitSelectCtx { engine, time_zone } = ctx;
   let plan_ref = PlanIr::as_ref(plan);
+  // The autocommit fast path runs before the bridge exists, so it rebuilds the
+  // session effect from the effective `timezone` for calendar predicates.
+  let mut effect = EvalEffect::default();
+  effect.set_time_zone_name(time_zone);
+  let effect_cell = Rc::new(RefCell::new(effect));
   let slot = SlotValue {
     param_li: param_li.to_vec(),
+    effect: Some(Rc::clone(&effect_cell)),
     ..SlotValue::default()
   };
   let Some(handle_li) = extract_pk_point_handle_li(
@@ -375,7 +393,7 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
     host: None,
     policy: dialect_policy::<PgDialect>(),
     now_micro: Some(stmt_now_micro),
-    effect: None,
+    effect: Some(&effect_cell),
   };
   for pred in &fast.pred_li {
     if !predicate_holds_env(&plan_ref, *pred, &row, &slot, env).map_err(exec_diag)? {

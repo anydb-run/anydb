@@ -35,7 +35,7 @@ use itoa::Buffer as ItoaBuffer;
 use jiff::{
   Error as JiffError, Timestamp,
   fmt::{Write as JiffWrite, strtime::BrokenDownTime},
-  tz::TimeZone,
+  tz::{Offset, TimeZone},
 };
 use memchr::memchr;
 use net::{parse_inet, read_inet_binary, require_cidr, write_cidr, write_inet, write_inet_binary};
@@ -232,8 +232,114 @@ pub fn encode_datum_typed(
   format: FormatCode,
   out: &mut Vec<u8>,
 ) -> Result<()> {
+  encode_datum_typed_tz(sql_type, datum, format, out, None)
+}
+
+/// Session time zone prepared once and reused for every result cell.
+///
+/// The wrapper keeps the wire codec independent from the engine's dependency
+/// graph while still parsing an IANA name or numeric offset only once.
+#[derive(Debug, Clone)]
+pub struct TimeZoneSpec(TimeZone);
+
+impl TimeZoneSpec {
+  /// Parses an IANA name or numeric offset, falling back to UTC.
+  pub fn parse(raw: &str) -> Self {
+    let raw = raw.trim();
+    if let Ok(zone) = TimeZone::get(raw) {
+      return Self(zone);
+    }
+    if let Some(zone) = parse_fixed_offset(raw) {
+      return Self(zone);
+    }
+    // `UTC+8` and `GMT-5` are POSIX zones, whose offset sign is inverted.
+    if let Ok(zone) = TimeZone::posix(raw) {
+      return Self(zone);
+    }
+    Self(TimeZone::UTC)
+  }
+
+  /// Fixed-offset zone built from seconds east of UTC.
+  pub fn from_seconds(sec: i32) -> Option<Self> {
+    Offset::from_seconds(sec)
+      .ok()
+      .map(|offset| Self(TimeZone::fixed(offset)))
+  }
+}
+
+/// Strict ISO numeric UTC offset parser, shared in shape with the expression
+/// crate: `[+-]H`, `[+-]HH`, `[+-]HHMM`, `[+-]H:MM[:SS]`. Minute and second
+/// segments must be two unsigned digits, so `+08:-30` and a fourth `:` segment
+/// are rejected. The `UTC+8`/`GMT-5` spellings are POSIX zones with the
+/// opposite sign convention and are handled by [`TimeZone::posix`] instead.
+fn parse_fixed_offset(raw: &str) -> Option<TimeZone> {
+  let raw = raw.trim();
+  let (sign, rest) = if let Some(rest) = raw.strip_prefix('+') {
+    (1_i32, rest)
+  } else {
+    (-1_i32, raw.strip_prefix('-')?)
+  };
+  let mut part_iter = rest.split(':');
+  let hour_text = part_iter.next()?;
+  let minute_text = part_iter.next();
+  let second_text = part_iter.next();
+  if part_iter.next().is_some() {
+    return None;
+  }
+  let (hour, minute, sec) = match (minute_text, second_text) {
+    (None, None) if hour_text.len() == 4 && hour_text.bytes().all(|b| b.is_ascii_digit()) => (
+      hour_text[..2].parse().ok()?,
+      hour_text[2..].parse().ok()?,
+      0,
+    ),
+    (None, None) => (parse_offset_hour(hour_text)?, 0, 0),
+    (Some(minute), None) => (parse_offset_hour(hour_text)?, parse_offset_pair(minute)?, 0),
+    (Some(minute), Some(sec)) => (
+      parse_offset_hour(hour_text)?,
+      parse_offset_pair(minute)?,
+      parse_offset_pair(sec)?,
+    ),
+    (None, Some(_)) => return None,
+  };
+  if hour > 15 || minute > 59 || sec > 59 {
+    return None;
+  }
+  let total = sign * (hour * 3_600 + minute * 60 + sec);
+  Offset::from_seconds(total).ok().map(TimeZone::fixed)
+}
+
+/// Parses one or two unsigned hour digits.
+fn parse_offset_hour(text: &str) -> Option<i32> {
+  if text.is_empty() || text.len() > 2 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+    return None;
+  }
+  text.parse().ok()
+}
+
+/// Parses exactly two unsigned minute or second digits.
+fn parse_offset_pair(text: &str) -> Option<i32> {
+  if text.len() != 2 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+    return None;
+  }
+  text.parse().ok()
+}
+
+/// Writes a scalar in the requested wire format under a session time zone.
+///
+/// `timestamptz` text carries the numeric offset of `time_zone`; `None` keeps
+/// the stateless UTC rendering.
+pub fn encode_datum_typed_tz(
+  sql_type: SqlType,
+  datum: Datum<'_>,
+  format: FormatCode,
+  out: &mut Vec<u8>,
+  time_zone: Option<&TimeZoneSpec>,
+) -> Result<()> {
   if let Some(actual) = datum.sql_type()
     && !datum_matches(sql_type, actual)
+    // An `unknown` declaration defers to the concrete element type carried by
+    // a packed array value.
+    && !(sql_type == SqlType::Unknown && matches!(datum, Datum::Array(_)))
   {
     return Err(ProtoError::BadValue("datum type"));
   }
@@ -247,17 +353,14 @@ pub fn encode_datum_typed(
     && sql_type == SqlType::TimestampTz
     && format == FormatCode::Text
   {
-    // PostgreSQL renders every `timestamptz` with a numeric UTC offset; the
-    // session TimeZone is UTC, so the suffix is always `+00`.
-    write_timestamp(out, value)?;
-    out.extend_from_slice(b"+00");
+    write_timestamp_tz(out, value, time_zone)?;
     return Ok(());
   }
   if let Datum::Array(arr) = datum
     && format == FormatCode::Text
-    && matches!(sql_type, SqlType::TimestampTzArray | SqlType::CidrArray)
+    && let Some(elem_type) = typed_array_elem(sql_type, arr.elem_type())
   {
-    write_typed_array_text(arr, sql_type.array_element(), out)?;
+    write_typed_array_text(arr, Some(elem_type), out, time_zone)?;
     return Ok(());
   }
   match (sql_type, format, datum) {
@@ -278,39 +381,147 @@ pub fn encode_datum_typed(
   }
 }
 
-/// Renders a one-dimensional array whose elements need the typed scalar codec.
+/// Renders a `timestamptz` as wall-clock text plus its numeric UTC offset.
+fn write_timestamp_tz(
+  out: &mut Vec<u8>,
+  timestamp: Timestamp,
+  time_zone: Option<&TimeZoneSpec>,
+) -> Result<()> {
+  let Some(time_zone) = time_zone else {
+    write_timestamp(out, timestamp)?;
+    out.extend_from_slice(b"+00");
+    return Ok(());
+  };
+  let offset = time_zone.0.to_offset(timestamp).seconds();
+  let local_micro = timestamp
+    .as_microsecond()
+    .checked_add(i64::from(offset).saturating_mul(1_000_000))
+    .ok_or(ProtoError::BadValue("timestamptz"))?;
+  let local =
+    Timestamp::from_microsecond(local_micro).map_err(|_| ProtoError::BadValue("timestamptz"))?;
+  write_timestamp(out, local)?;
+  write_utc_offset(out, offset);
+  Ok(())
+}
+
+/// Appends one PostgreSQL numeric UTC offset, such as `+08` or `-05:30`.
+fn write_utc_offset(out: &mut Vec<u8>, offset: i32) {
+  let sign = if offset < 0 { '-' } else { '+' };
+  let abs = offset.unsigned_abs();
+  let hour = abs / 3_600;
+  let minute = (abs % 3_600) / 60;
+  let second = abs % 60;
+  let _ = write!(VecWriter(out), "{sign}{hour:02}");
+  if minute != 0 || second != 0 {
+    let _ = write!(VecWriter(out), ":{minute:02}");
+  }
+  if second != 0 {
+    let _ = write!(VecWriter(out), ":{second:02}");
+  }
+}
+
+/// Element type whose text needs [`encode_datum_typed_tz`] rather than the
+/// shared array writer.
 ///
 /// `timestamptz[]` and `cidr[]` cannot use the shared array text writer: the
-/// former appends a UTC offset and the latter truncates host bits, and both
-/// rules live in [`encode_datum_typed`].
+/// former appends a UTC offset and the latter truncates host bits. A
+/// polymorphic `anyarray`/`unknown` declaration inherits the concrete element
+/// type carried by the array value itself.
+fn typed_array_elem(declared: SqlType, actual: SqlType) -> Option<SqlType> {
+  match declared {
+    SqlType::TimestampTzArray => Some(SqlType::TimestampTz),
+    SqlType::CidrArray => Some(SqlType::Cidr),
+    SqlType::AnyArray | SqlType::Unknown
+      if matches!(actual, SqlType::TimestampTz | SqlType::Cidr) =>
+    {
+      Some(actual)
+    }
+    _ => None,
+  }
+}
+
+/// Maximum array dimensionality, mirroring the storage codec.
+const MAX_ARRAY_NDIM: usize = 6;
+
+/// Renders an array whose elements need the typed scalar codec.
+///
+/// Multi-dimensional arrays keep their nested braces: `{{a,b},{c,d}}`.
 fn write_typed_array_text(
   arr: SqlArrayRef<'_>,
   elem_type: Option<SqlType>,
   out: &mut Vec<u8>,
+  time_zone: Option<&TimeZoneSpec>,
 ) -> Result<()> {
   let Some(elem_type) = elem_type else {
     return encode_datum(Datum::Array(arr), FormatCode::Text, out);
   };
-  out.push(b'{');
-  let mut scratch = Vec::new();
-  for index in 0..arr.len() {
-    if index != 0 {
-      out.push(b',');
-    }
-    let Some(value) = arr.get_owned(index) else {
-      out.extend_from_slice(b"NULL");
-      continue;
-    };
-    if matches!(value, OwnedDatum::Null) {
-      out.extend_from_slice(b"NULL");
-      continue;
-    }
-    scratch.clear();
-    encode_datum_typed(elem_type, value.as_datum(), FormatCode::Text, &mut scratch)?;
-    write_quoted_array_elem(&scratch, out);
+  let ndim = arr.ndim();
+  if ndim == 0 || arr.is_empty() {
+    out.extend_from_slice(b"{}");
+    return Ok(());
   }
-  out.push(b'}');
-  Ok(())
+  let mut dim_li = [0_usize; MAX_ARRAY_NDIM];
+  for (index, slot) in dim_li.iter_mut().enumerate().take(ndim) {
+    *slot = usize::try_from(arr.dim_len(index).unwrap_or(0)).unwrap_or(0);
+  }
+  let mut flat = 0_usize;
+  let mut writer = TypedArrayText {
+    out,
+    time_zone,
+    scratch: Vec::new(),
+  };
+  writer.dim(arr, &dim_li[..ndim], &mut flat, elem_type)
+}
+
+/// Nested typed-array text writer with one reusable element buffer.
+struct TypedArrayText<'a> {
+  out: &'a mut Vec<u8>,
+  time_zone: Option<&'a TimeZoneSpec>,
+  scratch: Vec<u8>,
+}
+
+impl TypedArrayText<'_> {
+  /// Writes one nested array dimension, consuming the flat element index.
+  fn dim(
+    &mut self,
+    arr: SqlArrayRef<'_>,
+    dim_li: &[usize],
+    flat: &mut usize,
+    elem_type: SqlType,
+  ) -> Result<()> {
+    self.out.push(b'{');
+    let count = dim_li.first().copied().unwrap_or(0);
+    for index in 0..count {
+      if index != 0 {
+        self.out.push(b',');
+      }
+      if dim_li.len() > 1 {
+        self.dim(arr, &dim_li[1..], flat, elem_type)?;
+        continue;
+      }
+      let Some(value) = arr.get_owned(*flat) else {
+        self.out.extend_from_slice(b"NULL");
+        *flat += 1;
+        continue;
+      };
+      *flat += 1;
+      if matches!(value, OwnedDatum::Null) {
+        self.out.extend_from_slice(b"NULL");
+        continue;
+      }
+      self.scratch.clear();
+      encode_datum_typed_tz(
+        elem_type,
+        value.as_datum(),
+        FormatCode::Text,
+        &mut self.scratch,
+        self.time_zone,
+      )?;
+      write_quoted_array_elem(&self.scratch, self.out);
+    }
+    self.out.push(b'}');
+    Ok(())
+  }
 }
 
 /// Quotes one array element with PostgreSQL's array-literal rules.

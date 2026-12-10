@@ -24,6 +24,7 @@ where
       correlated_set: HashSet::default(),
       cte_state: HashMap::default(),
       sys_host: None,
+      effect: None,
       spill_dir: None,
       spill_work_mem: 0,
       dag_stat: None,
@@ -47,6 +48,12 @@ where
   /// Attaches the session and catalog context used by system functions and `::regclass`.
   pub fn with_sys_host(mut self, sys_host: Rc<SysEvalHost<P>>) -> Self {
     self.sys_host = Some(sys_host);
+    self
+  }
+
+  /// Attaches the session effect collector carrying the statement time zone.
+  pub fn with_effect(mut self, effect: Rc<RefCell<EvalEffect>>) -> Self {
+    self.effect = Some(effect);
     self
   }
 
@@ -121,7 +128,10 @@ where
       host: self.sys_host.as_deref(),
       policy: dialect_policy::<D>(),
       now_micro: None,
-      effect: self.sys_host.as_ref().and_then(|host| host.effect()),
+      effect: self
+        .effect
+        .as_deref()
+        .or_else(|| self.sys_host.as_ref().and_then(|host| host.effect())),
     }
   }
 
@@ -147,6 +157,7 @@ where
       correlated_set: HashSet::default(),
       cte_state: shared.cte_state,
       sys_host: shared.sys_host,
+      effect: shared.effect,
       spill_dir: shared.spill.dir,
       spill_work_mem: shared.spill.work_mem,
       dag_stat: shared.spill.dag_stat,
@@ -179,6 +190,7 @@ where
       correlated_set: HashSet::default(),
       cte_state: shared.cte_state,
       sys_host: shared.sys_host,
+      effect: shared.effect,
       spill_dir: shared.spill.dir,
       spill_work_mem: shared.spill.work_mem,
       dag_stat: shared.spill.dag_stat,

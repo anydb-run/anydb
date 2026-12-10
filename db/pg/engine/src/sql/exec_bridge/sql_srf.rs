@@ -125,7 +125,7 @@ pub(super) fn eval_sql_srf_map<'a, B: KvClient>(
         host: sys_host.map(Rc::as_ref),
         policy: dialect_policy::<PgDialect>(),
         now_micro: Some(ctx.stmt_now_micro),
-        effect: sys_host.and_then(|host| host.effect()),
+        effect: Some(ctx.effect.as_ref()),
       };
       for (idx, node) in plan_rc.node_li.iter().enumerate() {
         let PlanNode::TableFunc(func) = node else {

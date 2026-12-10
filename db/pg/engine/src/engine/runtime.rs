@@ -163,6 +163,7 @@ impl<B: KvClient> EngineCtx<B> {
       metric: Rc::new(RuntimeMetric::new()),
       usage_sink: RefCell::new(None),
       inv_tx: RefCell::new(None),
+      inv_overflow: Cell::new(false),
       db_state: RefCell::new(HashMap::default()),
       tenant_cache: RefCell::new(HashMap::default()),
       gc_queue: RefCell::new(GcQueue::new()),

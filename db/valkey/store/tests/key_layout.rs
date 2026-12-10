@@ -1,7 +1,7 @@
-use anydb_base::{DatabaseId, EngineKind, KeyspaceId, RoleId, TenantId};
+use anydb_base::{DatabaseId, KeyspaceId, TenantId};
 use anydb_valkey_store::{
   SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyType, decode_meta, encode_meta, key_hash8, meta_key,
-  sub_key, usage_key,
+  sub_key,
 };
 
 #[test]
@@ -64,12 +64,4 @@ fn keyspace_packs_and_strips_prefix() {
   assert!(physical.starts_with(keyspace.codec().prefix()));
   assert_eq!(keyspace.strip(&physical).unwrap(), logical.as_slice());
   assert!(!keyspace.end_key().is_empty());
-}
-
-#[test]
-fn usage_key_is_scoped_to_valkey() {
-  let key = usage_key(1, TenantId::new(2), DatabaseId::new(3), RoleId::new(4));
-  assert_eq!(key.engine, EngineKind::Valkey);
-  assert_eq!(key.tenant_id, 2);
-  assert_eq!(key.db_id, 3);
 }

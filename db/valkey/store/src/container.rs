@@ -130,7 +130,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = self.snapshot_view().await?;
     let (meta_li, expired_li) = self.load_meta_view(&view, key_li).await?;
     let cnt = meta_li.iter().filter(|meta| meta.is_some()).count() as u64;
-    let _ = self.purge_expired(&expired_li).await;
+    self.defer_expired(expired_li);
     Ok(cnt)
   }
 
@@ -171,7 +171,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = self.snapshot_view().await?;
     let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
     let kind = meta_li.pop().flatten().map(|meta| meta.kind);
-    let _ = self.purge_expired(&expired_li).await;
+    self.defer_expired(expired_li);
     Ok(kind)
   }
 
@@ -209,7 +209,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = self.snapshot_view().await?;
     let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
     let Some(meta) = meta_li.pop().flatten() else {
-      let _ = self.purge_expired(&expired_li).await;
+      self.defer_expired(expired_li);
       return Ok(-2);
     };
     let pttl = if meta.expire_at_ms == 0 {
@@ -218,7 +218,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let remaining = meta.expire_at_ms.saturating_sub(self.now_ms(&view));
       i64::try_from(remaining).unwrap_or(i64::MAX)
     };
-    let _ = self.purge_expired(&expired_li).await;
+    self.defer_expired(expired_li);
     Ok(pttl)
   }
 
@@ -246,14 +246,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// `FLUSHDB`: removes every container of the bound database.
+  ///
+  /// Each page advances an explicit cursor, so a database of millions of keys
+  /// is reclaimed page by page without rescanning its head.
   pub async fn flush_db(&self) -> Result<u64> {
     let begin = meta_db_prefix(self.tenant_id, self.db_id);
     let end = meta_db_end(self.tenant_id, self.db_id);
+    let mut cursor = begin;
     let mut cnt = 0_u64;
     loop {
       let txn = self.begin_txn().await?;
       let view = View::Txn(&txn);
-      let pair_li = self.view_scan(&view, &begin, &end, FLUSH_BATCH).await?;
+      let pair_li = self.view_scan(&view, &cursor, &end, FLUSH_BATCH).await?;
       if pair_li.is_empty() {
         break;
       }
@@ -265,6 +269,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         self.push_gc(&meta, &mut mutation_li)?;
         cnt += 1;
       }
+      if let Some((key, _)) = pair_li.last() {
+        cursor = key.clone();
+        cursor.push(0);
+      }
       self.finish_txn(txn, mutation_li).await?;
       if batch_len < FLUSH_BATCH as usize {
         break;
@@ -274,8 +282,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// `SCAN`: walks live metadata rows in opaque physical cursor order.
+  ///
+  /// The whole call reuses one snapshot, so a concurrent insert or region split
+  /// never lets a key repeat or vanish mid-page. Expired rows are returned as
+  /// absent and their cleanup is deferred to the background GC drain.
   pub async fn scan(&self, cursor: &ScanCursor, cfg: &ScanCfg) -> Result<ScanPage> {
     let count = cfg.page_size();
+    let view = self.snapshot_view().await?;
+    let now = self.now_ms(&view);
     let mut begin = if cursor.is_start() {
       meta_db_prefix(self.tenant_id, self.db_id)
     } else {
@@ -289,19 +303,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let mut key_li = Vec::with_capacity(count);
     let mut last = ScanCursor::start();
     let mut exhausted = false;
+    let mut expired_li = Vec::new();
     while key_li.len() < count && scanned < work_budget {
       let need = (count - key_li.len()).min(work_budget - scanned);
       let need = u32::try_from(need).unwrap_or(u32::MAX);
-      let txn = self.begin_txn().await?;
-      let view = View::Txn(&txn);
-      let now = self.now_ms(&view);
       let pair_li = self.view_scan(&view, &begin, &end, need).await?;
       if pair_li.is_empty() {
         exhausted = true;
         break;
       }
       let page_len = pair_li.len();
-      let mut mutation_li = Vec::new();
       for (meta_key, raw) in pair_li {
         begin = meta_key.clone();
         begin.push(0);
@@ -312,8 +323,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         };
         let meta = decode_meta(&raw)?;
         if is_expired(&meta, now) {
-          mutation_li.push(MutationEntry::delete(&meta_key));
-          self.push_gc(&meta, &mut mutation_li)?;
+          expired_li.push((user_key.to_vec(), meta));
           continue;
         }
         if let Some(pattern) = cfg.pattern.as_deref()
@@ -326,13 +336,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           break;
         }
       }
-      let _ = self.finish_txn(txn, mutation_li).await;
       scanned = scanned.saturating_add(page_len);
       if page_len < need as usize {
         exhausted = true;
         break;
       }
     }
+    self.defer_expired(expired_li);
     Ok(ScanPage {
       cursor: if exhausted { ScanCursor::start() } else { last },
       key_li,
@@ -549,7 +559,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(false);
     }
-    let version = self.next_version(Some(&src_meta)).await?;
+    let version = self.next_version(&txn, Some(&src_meta)).await?;
     if dst_meta
       .as_ref()
       .is_some_and(|meta| version <= meta.version)
@@ -562,14 +572,24 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let mut copied = src_meta.clone();
     copied.version = version;
     // Inline containers own no version rows, so the copy scan would always be
-    // empty and only cost one `SCAN` round trip.
-    if src_meta.owns_external_rows() {
-      self
-        .copy_version_rows(&view, src_meta.version, version, &mut mutation_li)
-        .await?;
+    // empty and only cost one `SCAN` round trip. An external container is
+    // copied page by page in bounded transactions; the target metadata row is
+    // written last, so no reader ever observes a half-copied container.
+    if src_meta.owns_external_rows()
+      && let Err(err) = self
+        .copy_version_row_li(&view, src_meta.version, version)
+        .await
+    {
+      // Rows already pre-committed by earlier pages must not leak.
+      self.enqueue_gc_version(version).await?;
+      return Err(err);
     }
     self.push_meta(dst, &copied, &mut mutation_li)?;
-    self.finish_txn(txn, mutation_li).await?;
+    if let Err(err) = self.finish_txn(txn, mutation_li).await {
+      // A conflicting metadata commit leaves the copied rows unreachable.
+      self.enqueue_gc_version(version).await?;
+      return Err(err);
+    }
     Ok(true)
   }
 
@@ -623,7 +643,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       Some(meta) if meta.expire_at_ms == 0 => -1,
       Some(meta) => i64::try_from(meta.expire_at_ms / unit_ms).unwrap_or(i64::MAX),
     };
-    let _ = self.purge_expired(&expired_li).await;
+    self.defer_expired(expired_li);
     Ok(out)
   }
 
@@ -632,7 +652,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let view = self.snapshot_view().await?;
       let (mut meta_li, expired_li) = self.load_meta_view(&view, &[src.to_vec()]).await?;
       let exists = meta_li.pop().flatten().is_some();
-      let _ = self.purge_expired(&expired_li).await;
+      self.defer_expired(expired_li);
       return match (exists, nx) {
         (true, false) => Ok(true),
         (true, true) => Ok(false),
@@ -668,12 +688,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(true)
   }
 
-  async fn copy_version_rows(
+  async fn copy_version_row_li(
     &self,
     view: &View<'_, B>,
     src_version: u64,
     dst_version: u64,
-    mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
     let old_prefix = version_start(self.tenant_id, self.db_id, src_version);
     let new_prefix = version_start(self.tenant_id, self.db_id, dst_version);
@@ -685,6 +704,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         break;
       }
       let page_len = pair_li.len();
+      let mut mutation_li = Vec::with_capacity(page_len);
       for (key, value) in pair_li {
         let tail = key.get(old_prefix.len()..).ok_or(Error::CorruptMeta)?;
         let mut dst_key = Vec::with_capacity(new_prefix.len() + tail.len());
@@ -694,6 +714,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         cursor = key;
         cursor.push(0);
       }
+      self.commit(mutation_li).await?;
       if page_len < FLUSH_BATCH as usize {
         break;
       }

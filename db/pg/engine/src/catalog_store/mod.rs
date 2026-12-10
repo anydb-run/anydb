@@ -2,6 +2,7 @@
 
 mod acl;
 mod codec;
+mod load;
 mod matview;
 mod tier2_codec;
 mod txn;
@@ -16,22 +17,21 @@ use anydb_trigger::TriggerMeta;
 use hipstr::LocalHipStr;
 
 use self::codec::{
-  DecodedExtPayload, DecodedPolicy, DecodedTableExt, DecodedTrigger, decode_enum_meta,
-  decode_ext_payload, decode_policy, decode_publication_entry, decode_schema_meta,
-  decode_seq_entry, decode_subscription_entry, decode_trigger, decode_view_entry,
-  encode_c_func_payload, encode_enum_payload, encode_extension_payload, encode_publication_payload,
-  encode_routine_payload, encode_schema_payload, encode_seq_payload, encode_subscription_payload,
-  encode_view_payload,
+  DecodedExtPayload, DecodedPolicy, DecodedTrigger, decode_ext_payload, decode_policy,
+  decode_seq_entry, decode_trigger, encode_c_func_payload, encode_enum_payload,
+  encode_extension_payload, encode_publication_payload, encode_routine_payload,
+  encode_schema_payload, encode_seq_payload, encode_subscription_payload, encode_view_payload,
 };
 pub(crate) use self::{
   acl::{
-    delete_table_acl_li, load_tenant_role_default_li, persist_db_acl_strict, persist_default_acl,
-    persist_role_default_role, persist_table_acl,
+    delete_table_acl_li, persist_db_acl_strict, persist_default_acl, persist_role_default_role,
+    persist_table_acl,
   },
   codec::{
-    decode_gin_kind_raw, decode_hnsw_kind_raw, decode_table_ext, encode_gin_kind_raw,
-    encode_hnsw_kind_raw, encode_policy_payload, encode_table_ext, encode_trigger_payload,
+    decode_gin_kind_raw, decode_hnsw_kind_raw, encode_gin_kind_raw, encode_hnsw_kind_raw,
+    encode_policy_payload, encode_table_ext, encode_trigger_payload,
   },
+  load::load_database,
   matview::{
     SwapMatViewReq, ViewRefreshFence, abort_view_refresh, claim_view_refresh, finish_view_refresh,
     swap_matview_atomic, verify_view_refresh_fence,
@@ -605,174 +605,4 @@ pub(crate) async fn delete_ext_row<B: KvClient>(
     .delete_extension(tenant_id, db_id, schema_id, object_id, budget)
     .await?;
   Ok(())
-}
-
-/// Loads exactly one database and every object it owns.
-///
-/// The scan is bounded by `(tenant_id, db_id)`, so a cold database costs one
-/// metadata pass over its own rows and never enumerates the cluster.
-pub(crate) async fn load_database<B: KvClient>(
-  catalog: &Catalog<B>,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  budget: TimeoutBudget,
-) -> Result<(Option<LoadedDb>, Tso)> {
-  let (db, read_ts) = catalog
-    .get_database_with_ts(tenant_id, db_id, budget)
-    .await?;
-  let Some(db) = db else {
-    return Ok((None, read_ts));
-  };
-  let mut loaded = LoadedDb {
-    db,
-    read_ts,
-    schema_li: Vec::new(),
-    table_li: Vec::new(),
-    view_li: Vec::new(),
-    sequence_li: Vec::new(),
-    enum_li: Vec::new(),
-    pub_li: Vec::new(),
-    sub_li: Vec::new(),
-    trigger_li: Vec::new(),
-    policy_li: Vec::new(),
-    part_li: Vec::new(),
-    gin_li: Vec::new(),
-    hnsw_li: Vec::new(),
-    routine_li: Vec::new(),
-    extension_li: Vec::new(),
-    c_func_li: Vec::new(),
-    acl: LoadedAclState::default(),
-  };
-
-  for obj in catalog.list_schema_li(tenant_id, db_id, budget).await? {
-    loaded.schema_li.push(decode_schema_meta(&obj)?);
-  }
-  let table_start = loaded.table_li.len();
-  for (meta, ext_li) in catalog
-    .list_table_with_ext_li(tenant_id, db_id, budget)
-    .await?
-  {
-    let DecodedTableExt {
-      identity_col,
-      fk_li,
-      part_entry,
-      gin_li,
-      hnsw_li,
-    } = decode_table_ext(&meta, &ext_li)?;
-    if let Some(part) = part_entry {
-      loaded.part_li.push(part);
-    }
-    loaded.gin_li.extend(gin_li);
-    loaded.hnsw_li.extend(hnsw_li);
-    let name = meta.name.to_string();
-    loaded.table_li.push((
-      name,
-      EmbedTable {
-        meta,
-        identity_col,
-        policy_li: Vec::new(),
-        fk_li,
-      },
-    ));
-  }
-  for obj in catalog
-    .list_meta_object_db_li(MetaKind::View, tenant_id, db_id, budget)
-    .await?
-  {
-    loaded.view_li.push(decode_view_entry(&obj)?);
-  }
-  for obj in catalog
-    .list_meta_object_db_li(MetaKind::Sequence, tenant_id, db_id, budget)
-    .await?
-  {
-    loaded.sequence_li.push(decode_seq_entry(&obj)?);
-  }
-  for obj in catalog
-    .list_meta_object_db_li(MetaKind::Enum, tenant_id, db_id, budget)
-    .await?
-  {
-    loaded.enum_li.push(decode_enum_meta(&obj)?);
-  }
-  for obj in catalog
-    .list_meta_object_db_li(MetaKind::Policy, tenant_id, db_id, budget)
-    .await?
-  {
-    let DecodedPolicy {
-      policy_meta,
-      rls_policy,
-    } = decode_policy(&obj)?;
-    let lower_name = policy_meta.name.as_str().to_ascii_lowercase();
-    let table_id = policy_meta.table_id;
-    if let Some((_, tbl)) = loaded.table_li[table_start..]
-      .iter_mut()
-      .find(|(_, tbl)| tbl.meta.table_id == table_id)
-    {
-      tbl.policy_li.push(policy_meta);
-    }
-    loaded.policy_li.push(LoadedPolicy {
-      object_id: obj.object_id,
-      table_id: table_id.get(),
-      lower_name,
-      rls_policy,
-    });
-  }
-  for obj in catalog
-    .list_meta_object_db_li(MetaKind::Trigger, tenant_id, db_id, budget)
-    .await?
-  {
-    let DecodedTrigger { table_id, meta } = decode_trigger(&obj)?;
-    loaded.trigger_li.push(LoadedTrigger {
-      object_id: obj.object_id,
-      table_id,
-      meta,
-    });
-  }
-  for obj in catalog
-    .list_meta_object_db_li(MetaKind::Publication, tenant_id, db_id, budget)
-    .await?
-  {
-    loaded.pub_li.push(decode_publication_entry(&obj)?);
-  }
-  for obj in catalog
-    .list_meta_object_db_li(MetaKind::Subscription, tenant_id, db_id, budget)
-    .await?
-  {
-    loaded.sub_li.push(decode_subscription_entry(&obj)?);
-  }
-  for obj in catalog
-    .list_meta_object_db_li(MetaKind::Extension, tenant_id, db_id, budget)
-    .await?
-  {
-    match decode_ext_payload(&obj)? {
-      DecodedExtPayload::Extension(ext) => {
-        loaded
-          .extension_li
-          .push((obj.schema_id, obj.object_id, ext));
-      }
-      DecodedExtPayload::CFunc(cf) => {
-        loaded.c_func_li.push((obj.schema_id, obj.object_id, cf));
-      }
-      DecodedExtPayload::Routine { src, owner_role_id } => {
-        loaded
-          .routine_li
-          .push((obj.schema_id, obj.object_id, src, owner_role_id));
-      }
-      DecodedExtPayload::TableAcl(entry) => {
-        loaded.acl.table_acl_li.push((tenant_id, db_id, entry));
-      }
-      DecodedExtPayload::DefaultAcl(entry) => {
-        loaded.acl.default_acl_li.push((tenant_id, db_id, entry));
-      }
-      DecodedExtPayload::RoleDefaultRole(entry) => {
-        loaded.acl.role_default_li.push((tenant_id, entry));
-      }
-      DecodedExtPayload::DbAclStrict => {
-        loaded.acl.strict_db_li.push((tenant_id, db_id));
-      }
-    }
-  }
-  for entry in load_tenant_role_default_li(catalog, tenant_id, budget).await? {
-    loaded.acl.role_default_li.push((tenant_id, entry));
-  }
-  Ok((Some(loaded), read_ts))
 }

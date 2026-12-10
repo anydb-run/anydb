@@ -90,11 +90,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let catalog = self.refresh_stale_catalog(budget).await?;
     let entry = self.bind_cached(&catalog, sql)?;
     let epoch = self.catalog_epoch();
+    let time_zone = self.effective_time_zone();
     if let Some(prepared) = self.prepared.get_mut(stmt_name) {
       prepared.cached_plan = Some(CachedPlan {
         epoch,
         role_id: self.auth.role_id,
         bypass_rls: self.bypass_rls,
+        time_zone,
         plan: Rc::clone(&entry.plan),
         point_fast: entry.point_fast.clone(),
         point_update: entry.point_update.clone(),

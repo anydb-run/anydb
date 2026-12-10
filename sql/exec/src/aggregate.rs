@@ -10,7 +10,8 @@ use core::{
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{
-  Datum, OwnedDatum, SqlArray, SqlDecimal, SqlType, jsonb_build_array, jsonb_build_object,
+  Datum, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType, jsonb_build_array,
+  jsonb_build_object,
 };
 use anydb_kv::{KvBackend, KvClient};
 use anydb_plan::AggFunc;
@@ -41,6 +42,8 @@ type SpillFactory = Rc<dyn Fn() -> SpillManager<SpillBackend>>;
 include!("aggregate/state.rs");
 
 include!("aggregate/finalize.rs");
+
+include!("aggregate/distinct.rs");
 
 include!("aggregate/partial.rs");
 

@@ -419,7 +419,7 @@ pub fn put_reply_frame(
     RespFrame::Set(None) => put_set_len(out, version, None),
     RespFrame::Set(Some(item_li)) => {
       put_set_len(out, version, Some(item_li.len()))?;
-      put_frame_items(out, item_li, version)
+      put_frame_item_li(out, item_li, version)
     }
     RespFrame::Map(None) => put_map_len(out, version, None),
     RespFrame::Map(Some(pair_li)) => {
@@ -432,7 +432,7 @@ pub fn put_reply_frame(
     }
     RespFrame::Push(item_li) => {
       put_push_len(out, version, item_li.len())?;
-      put_frame_items(out, item_li, version)
+      put_frame_item_li(out, item_li, version)
     }
     RespFrame::Attribute(pair_li) => {
       put_attribute_len(out, version, pair_li.len())?;
@@ -453,10 +453,10 @@ fn put_frame_seq(
   version: RespVersion,
 ) -> Result<()> {
   put_array_len(out, Some(item_li.len()))?;
-  put_frame_items(out, item_li, version)
+  put_frame_item_li(out, item_li, version)
 }
 
-fn put_frame_items(
+fn put_frame_item_li(
   out: &mut LocalBufMut,
   item_li: &[RespFrame<'_>],
   version: RespVersion,

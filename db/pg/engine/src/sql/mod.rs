@@ -58,8 +58,9 @@ use anydb_pg_proto::{
   BindReq, CLIENT_ENCODING, CopyOutStart, CopyOutStep, DATE_STYLE, DecodeBuf, ExecOutput,
   FieldDescription, FormatCode, GucDelta, GucSetting, INTEGER_DATETIMES, NotificationItem,
   PgResult, RowBatch, SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM,
-  STANDARD_CONFORMING_STRINGS, SqlSessionSpi, StmtDescription, TIME_ZONE, TransactionStatus,
-  decode_pg_array_binary_with, decode_pg_array_text, encode_datum_text, encode_datum_typed,
+  STANDARD_CONFORMING_STRINGS, SqlSessionSpi, StmtDescription, TIME_ZONE, TimeZoneSpec,
+  TransactionStatus, decode_pg_array_binary_with, decode_pg_array_text, encode_datum_text,
+  encode_datum_typed_tz,
 };
 use anydb_pg_repl::{SnapshotRecord, snapshot_key};
 use anydb_pg_server::notify::{
@@ -95,11 +96,11 @@ use self::{
   ddl::try_exec_ddl,
   dml_host::{CopyInPayload, CopyOutPayload, HnswBuffer, run_dml},
   exec_bridge::{
-    AnalyzeTarget, BridgeCtx, FastFence, PointSelectFastPlan, PointUpdateFastPlan, PortalStream,
-    StreamInit, check_plan_table_priv, execute_analyze, execute_explain,
-    execute_point_select_autocommit, execute_point_select_fast, execute_point_update_fast,
-    execute_query_plan_rc, is_schema_fence_err, prepare_query_stream_rc, pull_portal_fut,
-    store_diag,
+    AnalyzeTarget, AutocommitSelectCtx, BridgeCtx, FastFence, PointSelectFastPlan,
+    PointUpdateFastPlan, PortalStream, StreamInit, check_plan_table_priv, execute_analyze,
+    execute_explain, execute_point_select_autocommit, execute_point_select_fast,
+    execute_point_update_fast, execute_query_plan_rc, is_schema_fence_err, prepare_query_stream_rc,
+    pull_portal_fut, store_diag,
   },
   repl_pub::try_exec_repl_pub_query,
 };
@@ -157,6 +158,8 @@ struct CachedPlan {
   epoch: u64,
   role_id: RoleId,
   bypass_rls: bool,
+  /// Session `TimeZone` the plan was bound and folded under.
+  time_zone: String,
   plan: Rc<PlanIr>,
   point_fast: Option<Rc<PointSelectFastPlan>>,
   point_update: Option<Rc<PointUpdateFastPlan>>,

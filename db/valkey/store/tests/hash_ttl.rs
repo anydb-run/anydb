@@ -8,8 +8,9 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  COUNTER_SHARD_CNT, Error, FieldExpireCond, GcDrain, KeyValue, SetCfg, ValkeyKeyspace, ValkeyMeta,
-  ValkeyStore, counter_slot_key, decode_meta, hash_field_key, meta_key,
+  COUNTER_SHARD_CNT, CounterDelta, Error, FieldExpireCond, GcDrain, HRandField, HRandFieldCfg,
+  KeyValue, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore, counter_slot_key, decode_meta,
+  hash_field_key, meta_key,
 };
 
 thread_local! {
@@ -79,7 +80,7 @@ impl Fixture {
     self.cluster.get_value(&physical, self.cluster.tso_one())
   }
 
-  fn counter_sum(&self, version: u64) -> u64 {
+  fn counter_sum(&self, version: u64) -> i64 {
     (0..COUNTER_SHARD_CNT)
       .map(|slot| {
         let physical = self
@@ -88,7 +89,7 @@ impl Fixture {
         self
           .cluster
           .get_value(&physical, self.cluster.tso_one())
-          .map(|raw| u64::from_be_bytes(raw.try_into().unwrap()))
+          .map(|raw| CounterDelta::decode(&raw).unwrap())
           .unwrap_or(0)
       })
       .sum()
@@ -255,7 +256,8 @@ fn external_past_deadline_updates_counters() {
     vec![2]
   );
   assert!(f.row(version, b"f00").is_none());
-  assert_eq!(f.counter_sum(version), 64);
+  assert_eq!(f.meta(b"h").unwrap().exact_len, 64);
+  assert_eq!(f.counter_sum(version), 0);
   assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 64);
 
   block_on(
@@ -273,7 +275,14 @@ fn external_past_deadline_updates_counters() {
     vec![1]
   );
   set_now(now_ms() + 2);
+  // A read filters the expired field without committing a delete.
   assert_eq!(block_on(f.store.hlen(b"big")).unwrap(), 0);
+  assert!(f.meta(b"big").is_some());
+  // A later write removes the expired field, drops the container and queues GC.
+  assert_eq!(
+    block_on(f.store.hdel(b"big", &[b"only".to_vec()])).unwrap(),
+    0
+  );
   assert!(f.meta(b"big").is_none());
   for _ in 0..4 {
     if block_on(f.store.drain_gc(8)).unwrap() == GcDrain::default() {
@@ -405,7 +414,11 @@ fn lazy_expiry_filters_inline_fields() {
     vec![1]
   );
   set_now(base + 2_002);
+  // Reads filter every expired field but leave the container for a writer.
   assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 0);
+  assert!(f.meta(b"h").is_some());
+  // The next write rewrites the inline payload and drops the empty container.
+  assert_eq!(block_on(f.store.hdel(b"h", &[b"b".to_vec()])).unwrap(), 0);
   assert!(f.meta(b"h").is_none());
 }
 
@@ -426,12 +439,66 @@ fn lazy_expiry_filters_external_fields() {
   );
   set_now(base + 1_001);
   assert_eq!(block_on(f.store.hget(b"h", b"f00")).unwrap(), None);
-  assert!(f.row(version, b"f00").is_none());
-  assert_eq!(f.counter_sum(version), 64);
+  // The read path filters the expired field without deleting its row.
+  assert!(f.row(version, b"f00").is_some());
+  assert_eq!(f.meta(b"h").unwrap().exact_len, 65);
+  assert_eq!(f.counter_sum(version), 0);
   let pair_li = block_on(f.store.hgetall(b"h")).unwrap();
   assert_eq!(pair_li.len(), 64);
   assert!(!pair_li.iter().any(|(field, _)| field == b"f00"));
   assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 64);
+}
+
+#[test]
+fn hrandfield_prunes_expired_external_fields_and_updates_the_counter() {
+  let f = fixture();
+  let base = now_ms();
+  block_on(f.store.hset(b"h", &field_pair_li("f", 65))).unwrap();
+  let version = f.meta(b"h").unwrap().version;
+  assert_eq!(
+    block_on(f.store.hpexpire(
+      b"h",
+      &[b"f00".to_vec(), b"f01".to_vec()],
+      1_000,
+      FieldExpireCond::Always
+    ))
+    .unwrap(),
+    vec![1, 1]
+  );
+  set_now(base + 1_001);
+  assert!(matches!(
+    block_on(f.store.hrandfield(b"h", &HRandFieldCfg::default())).unwrap(),
+    HRandField::Field(Some(_))
+  ));
+  assert!(f.row(version, b"f00").is_none());
+  assert_eq!(f.meta(b"h").unwrap().exact_len, 63);
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 63);
+}
+
+#[test]
+fn hrandfield_drops_an_external_hash_whose_fields_all_expired() {
+  let f = fixture();
+  let base = now_ms();
+  let pair_li = field_pair_li("f", 65);
+  block_on(f.store.hset(b"h", &pair_li)).unwrap();
+  let field_li: Vec<Vec<u8>> = pair_li.iter().map(|(field, _)| field.clone()).collect();
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire(b"h", &field_li, 1_000, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![1; 65]
+  );
+  set_now(base + 1_001);
+  // The write path must drop the now-empty container instead of leaving a meta
+  // row whose counter still reports the pre-expiry length.
+  assert!(matches!(
+    block_on(f.store.hrandfield(b"h", &HRandFieldCfg::default())).unwrap(),
+    HRandField::Field(None)
+  ));
+  assert!(f.meta(b"h").is_none());
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 0);
 }
 
 #[test]
@@ -539,7 +606,8 @@ fn hset_overwrite_clears_field_ttl() {
   // The cleared deadline must also disappear from the expiry index, otherwise
   // `HLEN` would subtract the field twice.
   assert_eq!(block_on(f.store.hlen(b"e")).unwrap(), 65);
-  assert_eq!(f.counter_sum(version), 65);
+  assert_eq!(f.meta(b"e").unwrap().exact_len, 65);
+  assert_eq!(f.counter_sum(version), 0);
 }
 
 #[test]
@@ -564,11 +632,12 @@ fn hdel_ttl_hash_touches_only_requested_rows() {
   // The expired field is removed physically but does not count toward the reply.
   assert_eq!(block_on(f.store.hdel(b"h", &[b"f00".to_vec()])).unwrap(), 0);
   assert!(f.row(version, b"f00").is_none());
-  assert_eq!(f.counter_sum(version), 64);
+  assert_eq!(f.meta(b"h").unwrap().exact_len, 64);
+  assert_eq!(f.counter_sum(version), 0);
   assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 64);
 
   assert_eq!(block_on(f.store.hdel(b"h", &[b"f01".to_vec()])).unwrap(), 1);
-  assert_eq!(f.counter_sum(version), 63);
+  assert_eq!(f.meta(b"h").unwrap().exact_len, 63);
   assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 63);
 }
 
@@ -586,7 +655,7 @@ fn promotion_preserves_field_ttl() {
     vec![1]
   );
   block_on(f.store.hset(b"h", &field_pair_li("f", 64))).unwrap();
-  assert_eq!(f.meta(b"h").unwrap().exact_len, -1);
+  assert_eq!(f.meta(b"h").unwrap().exact_len, 65);
   assert_eq!(
     block_on(f.store.hpttl(b"h", &[b"a".to_vec()])).unwrap(),
     vec![5_000]

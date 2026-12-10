@@ -1,18 +1,23 @@
 //! Valkey String commands over inline metadata and 64 KiB chunk rows.
 //!
-//! A value up to [`INLINE_MAX_BYTES`] lives inside `ValkeyMeta::ext_header`, so
-//! `GET` costs one metadata `Get`. Larger values are written as ordered
-//! `SubTag::Data` chunk rows under a fresh container version; the previous
-//! version is handed to lazy GC. Every mutation reads and writes in one
-//! optimistic transaction so a concurrent writer forces a conflict.
+//! A value up to [`crate::STRING_CHUNK_BYTES`] lives inside
+//! `ValkeyMeta::ext_header`, so `GET` costs one metadata `Get`. Canonical
+//! integers take the `STRING_ENC_INT64` fast path and stay 8 bytes wide in the
+//! metadata row. Larger values are written as ordered `SubTag::Data` chunk
+//! rows; `APPEND` and `SETRANGE` rewrite only the chunks they touch. Every
+//! mutation reads and writes in one optimistic transaction so a concurrent
+//! writer forces a conflict.
 
 use anydb_kv::KvClient;
 
 use crate::{
-  Error, Result, ValkeyStore, ValkeyType,
-  key::{KeyValue, STRING_MAX_BYTES},
-  number::{format_float, parse_f64, parse_i64},
-  store::{View, pair_last_index_li},
+  Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
+  key::{KeyValue, STRING_CHUNK_BYTES, STRING_MAX_BYTES, chunk_key},
+  meta::{STRING_ENC_CHUNKED, STRING_ENC_INT64},
+  number::{format_float, normalize_zero, parse_f64, parse_i64},
+  store::{View, WriteOpt, int64_value, pair_last_index_li},
+  store_ctx::VersionSeq,
+  string_chunk::{SpanWrite, write_span},
 };
 
 /// Expiry form accepted by `SET`.
@@ -77,15 +82,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = self.snapshot_view().await?;
     let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
     let Some(meta) = meta_li.pop().flatten() else {
-      let _ = self.purge_expired(&expired_li).await;
+      self.defer_expired(expired_li);
       return Ok(None);
     };
     if meta.kind != ValkeyType::String {
-      let _ = self.purge_expired(&expired_li).await;
+      self.defer_expired(expired_li);
       return Err(Error::WrongType);
     }
     let value = self.read_value_view(&view, &meta).await;
-    let _ = self.purge_expired(&expired_li).await;
+    self.defer_expired(expired_li);
     Ok(Some(value?))
   }
 
@@ -142,15 +147,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     } else {
       deadline.unwrap_or(0)
     };
-    self
-      .push_write(
-        key,
-        old_meta.as_ref(),
-        value,
+    let version = self.next_version(&txn, old_meta.as_ref()).await?;
+    self.push_write(
+      key,
+      old_meta.as_ref(),
+      value,
+      WriteOpt {
+        version,
         expire_at_ms,
-        &mut mutation_li,
-      )
-      .await?;
+      },
+      &mut mutation_li,
+    )?;
     self.finish_txn(txn, mutation_li).await?;
     Ok(SetOutcome {
       applied: true,
@@ -158,20 +165,68 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     })
   }
 
-  /// `MGET`: reads several string values; non-string keys yield `None`.
+  /// `MGET`: reads several string values in one metadata and chunk batch.
+  ///
+  /// Non-string keys yield `None`. Every external chunk of every key is fetched
+  /// through one `batch_get`, so `MGET` costs one round trip regardless of the
+  /// number of keys or chunks.
   pub async fn mget(&self, key_li: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
     let view = self.snapshot_view().await?;
     let (meta_li, expired_li) = self.load_meta_view(&view, key_li).await?;
-    let mut out = Vec::with_capacity(meta_li.len());
-    for meta in meta_li {
-      match meta {
-        Some(meta) if meta.kind == ValkeyType::String => {
-          out.push(Some(self.read_value_view(&view, &meta).await?));
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; meta_li.len()];
+    let mut chunk_key_li = Vec::new();
+    let mut plan_li = Vec::new();
+    for (idx, meta) in meta_li.iter().enumerate() {
+      let Some(meta) = meta else {
+        continue;
+      };
+      if meta.kind != ValkeyType::String {
+        continue;
+      }
+      match meta.encoding_tag() {
+        STRING_ENC_CHUNKED => {
+          let len = usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
+          if len <= STRING_CHUNK_BYTES {
+            return Err(Error::CorruptMeta);
+          }
+          let total = len.div_ceil(STRING_CHUNK_BYTES);
+          let start = chunk_key_li.len();
+          for chunk_idx in 0..total {
+            let idx = u32::try_from(chunk_idx).map_err(|_| Error::TooLarge)?;
+            chunk_key_li.push(chunk_key(self.tenant_id, self.db_id, meta.version, idx));
+          }
+          plan_li.push((idx, start, total, len));
         }
-        _ => out.push(None),
+        _ => out[idx] = Some(self.read_value_view(&view, meta).await?),
       }
     }
-    let _ = self.purge_expired(&expired_li).await;
+    if !chunk_key_li.is_empty() {
+      let value_li = self.view_get_li(&view, chunk_key_li).await?;
+      for (out_idx, start, total, len) in plan_li {
+        let mut value = Vec::with_capacity(len);
+        for chunk_idx in 0..total {
+          let expected = if chunk_idx + 1 == total {
+            len - chunk_idx * STRING_CHUNK_BYTES
+          } else {
+            STRING_CHUNK_BYTES
+          };
+          match value_li
+            .get(start + chunk_idx)
+            .and_then(|slot| slot.as_ref())
+          {
+            Some(raw) => {
+              if raw.len() != expected {
+                return Err(Error::CorruptChunk);
+              }
+              value.extend_from_slice(raw);
+            }
+            None => value.resize(value.len() + expected, 0),
+          }
+        }
+        out[out_idx] = Some(value);
+      }
+    }
+    self.defer_expired(expired_li);
     Ok(out)
   }
 
@@ -181,6 +236,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let key_li: Vec<Vec<u8>> = idx_li.iter().map(|idx| pair_li[*idx].0.clone()).collect();
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
+    let mut alloc = VersionSeq::new(&txn);
     let (meta_li, expired_li) = self.load_meta_view(&view, &key_li).await?;
     let mut mutation_li = Vec::new();
     for (expired_key, meta) in &expired_li {
@@ -188,9 +244,19 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     for (idx, old) in idx_li.iter().zip(meta_li.iter()) {
       let (key, value) = &pair_li[*idx];
-      self
-        .push_write(key, old.as_ref(), value, 0, &mut mutation_li)
-        .await?;
+      // The first pair reuses the transaction start timestamp; later pairs get
+      // their own globally unique version.
+      let version = self.next_version_from_txn(&mut alloc, old.as_ref()).await?;
+      self.push_write(
+        key,
+        old.as_ref(),
+        value,
+        WriteOpt {
+          version,
+          expire_at_ms: 0,
+        },
+        &mut mutation_li,
+      )?;
     }
     self.finish_txn(txn, mutation_li).await
   }
@@ -204,6 +270,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let key_li: Vec<Vec<u8>> = idx_li.iter().map(|idx| pair_li[*idx].0.clone()).collect();
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
+    let mut alloc = VersionSeq::new(&txn);
     let (meta_li, expired_li) = self.load_meta_view(&view, &key_li).await?;
     let mut mutation_li = Vec::new();
     for (expired_key, meta) in &expired_li {
@@ -215,9 +282,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     for idx in idx_li {
       let (key, value) = &pair_li[idx];
-      self
-        .push_write(key, None, value, 0, &mut mutation_li)
-        .await?;
+      let version = self.next_version_from_txn(&mut alloc, None).await?;
+      self.push_write(
+        key,
+        None,
+        value,
+        WriteOpt {
+          version,
+          expire_at_ms: 0,
+        },
+        &mut mutation_li,
+      )?;
     }
     self.finish_txn(txn, mutation_li).await?;
     Ok(true)
@@ -248,22 +323,24 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         if meta.kind != ValkeyType::String {
           return Err(Error::WrongType);
         }
-        parse_i64(&self.read_value_view(&view, meta).await?)?
+        self.read_int64(&view, meta).await?
       }
       None => 0,
     };
     let next = current.checked_add(delta).ok_or(Error::Overflow)?;
     let expire_at_ms = old_meta.as_ref().map_or(0, |meta| meta.expire_at_ms);
     let text = next.to_string();
-    self
-      .push_write(
-        key,
-        old_meta.as_ref(),
-        text.as_bytes(),
+    let version = self.next_version(&txn, old_meta.as_ref()).await?;
+    self.push_write(
+      key,
+      old_meta.as_ref(),
+      text.as_bytes(),
+      WriteOpt {
+        version,
         expire_at_ms,
-        &mut mutation_li,
-      )
-      .await?;
+      },
+      &mut mutation_li,
+    )?;
     self.finish_txn(txn, mutation_li).await?;
     Ok(next)
   }
@@ -275,7 +352,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .await
   }
 
-  /// `INCRBYFLOAT`: adds a finite float and stores its shortest text form.
+  /// `INCRBYFLOAT`: adds a finite float and stores its shortest exact form.
   pub async fn incr_by_float(&self, key: &[u8], delta: f64) -> Result<f64> {
     if !delta.is_finite() {
       return Err(Error::BadFloat);
@@ -303,17 +380,19 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let expire_at_ms = old_meta.as_ref().map_or(0, |meta| meta.expire_at_ms);
     let text = format_float(next);
-    self
-      .push_write(
-        key,
-        old_meta.as_ref(),
-        text.as_bytes(),
+    let version = self.next_version(&txn, old_meta.as_ref()).await?;
+    self.push_write(
+      key,
+      old_meta.as_ref(),
+      text.as_bytes(),
+      WriteOpt {
+        version,
         expire_at_ms,
-        &mut mutation_li,
-      )
-      .await?;
+      },
+      &mut mutation_li,
+    )?;
     self.finish_txn(txn, mutation_li).await?;
-    Ok(next)
+    Ok(normalize_zero(next))
   }
 
   /// `APPEND`: appends bytes and returns the resulting length.
@@ -326,32 +405,54 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.push_drop(expired_key, meta, &mut mutation_li)?;
     }
     let old_meta = meta_li.pop().flatten();
-    let old_value = match &old_meta {
-      Some(meta) => {
-        if meta.kind != ValkeyType::String {
-          return Err(Error::WrongType);
-        }
-        self.read_value_view(&view, meta).await?
-      }
-      None => Vec::new(),
+    if let Some(meta) = &old_meta
+      && meta.kind != ValkeyType::String
+    {
+      return Err(Error::WrongType);
+    }
+    let old_len = match &old_meta {
+      Some(meta) => usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?,
+      None => 0,
     };
     if value.is_empty() {
       if old_meta.is_none() {
-        self.push_write(key, None, &[], 0, &mut mutation_li).await?;
+        let version = self.next_version(&txn, None).await?;
+        self.push_write(
+          key,
+          None,
+          &[],
+          WriteOpt {
+            version,
+            expire_at_ms: 0,
+          },
+          &mut mutation_li,
+        )?;
       }
       self.finish_txn(txn, mutation_li).await?;
-      return Ok(old_value.len());
+      return Ok(old_len);
     }
-    if old_value.len().saturating_add(value.len()) > STRING_MAX_BYTES {
+    if old_len.saturating_add(value.len()) > STRING_MAX_BYTES {
       return Err(Error::TooLarge);
     }
-    let mut out = old_value;
-    out.extend_from_slice(value);
+    let version = match &old_meta {
+      Some(meta) => meta.version,
+      None => self.next_version(&txn, None).await?,
+    };
     let expire_at_ms = old_meta.as_ref().map_or(0, |meta| meta.expire_at_ms);
-    let len = out.len();
-    self
-      .push_write(key, old_meta.as_ref(), &out, expire_at_ms, &mut mutation_li)
-      .await?;
+    let len = write_span(
+      self,
+      &view,
+      SpanWrite {
+        key,
+        old: old_meta.as_ref(),
+        version,
+        offset: old_len,
+        value,
+        expire_at_ms,
+      },
+      &mut mutation_li,
+    )
+    .await?;
     self.finish_txn(txn, mutation_li).await?;
     Ok(len)
   }
@@ -361,20 +462,20 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = self.snapshot_view().await?;
     let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
     let Some(meta) = meta_li.pop().flatten() else {
-      let _ = self.purge_expired(&expired_li).await;
+      self.defer_expired(expired_li);
       return Ok(Vec::new());
     };
     if meta.kind != ValkeyType::String {
-      let _ = self.purge_expired(&expired_li).await;
+      self.defer_expired(expired_li);
       return Err(Error::WrongType);
     }
     let len = usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
     let Some((begin, last)) = range_bound(len, start, end) else {
-      let _ = self.purge_expired(&expired_li).await;
+      self.defer_expired(expired_li);
       return Ok(Vec::new());
     };
     let out = self.read_slice_view(&view, &meta, begin, last).await;
-    let _ = self.purge_expired(&expired_li).await;
+    self.defer_expired(expired_li);
     out
   }
 
@@ -405,19 +506,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if end > STRING_MAX_BYTES {
       return Err(Error::TooLarge);
     }
-    let mut out = match &old_meta {
-      Some(meta) => self.read_value_view(&view, meta).await?,
-      None => Vec::new(),
+    let version = match &old_meta {
+      Some(meta) => meta.version,
+      None => self.next_version(&txn, None).await?,
     };
-    if out.len() < end {
-      out.resize(end, 0);
-    }
-    out[offset..end].copy_from_slice(value);
     let expire_at_ms = old_meta.as_ref().map_or(0, |meta| meta.expire_at_ms);
-    let len = out.len();
-    self
-      .push_write(key, old_meta.as_ref(), &out, expire_at_ms, &mut mutation_li)
-      .await?;
+    let len = write_span(
+      self,
+      &view,
+      SpanWrite {
+        key,
+        old: old_meta.as_ref(),
+        version,
+        offset,
+        value,
+        expire_at_ms,
+      },
+      &mut mutation_li,
+    )
+    .await?;
     self.finish_txn(txn, mutation_li).await?;
     Ok(len)
   }
@@ -427,16 +534,24 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = self.snapshot_view().await?;
     let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
     let Some(meta) = meta_li.pop().flatten() else {
-      let _ = self.purge_expired(&expired_li).await;
+      self.defer_expired(expired_li);
       return Ok(0);
     };
     if meta.kind != ValkeyType::String {
-      let _ = self.purge_expired(&expired_li).await;
+      self.defer_expired(expired_li);
       return Err(Error::WrongType);
     }
     let len = usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
-    let _ = self.purge_expired(&expired_li).await;
+    self.defer_expired(expired_li);
     Ok(len)
+  }
+
+  /// Reads one canonical integer, using the inline fast path when present.
+  async fn read_int64(&self, view: &View<'_, B>, meta: &ValkeyMeta) -> Result<i64> {
+    if meta.encoding_tag() == STRING_ENC_INT64 {
+      return int64_value(meta);
+    }
+    parse_i64(&self.read_value_view(view, meta).await?)
   }
 }
 

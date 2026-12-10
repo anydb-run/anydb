@@ -1,0 +1,258 @@
+use core::{
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+
+use anydb_base::{DatabaseId, KeyspaceId, TenantId, TimeoutBudget};
+use anydb_kv::{MockCluster, MockTiKvClient, TiKvTxn, TxnCfg};
+use anydb_valkey_store::{
+  DbMapEntry, PUBSUB_RETENTION_MS, SHA1_LEN, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END,
+  SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC, SYS_VALKEY_GC_END, SYS_VALKEY_PUBSUB,
+  SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, ValkeyKeyspace, ValkeyStore,
+  db_map_decode, db_map_encode, db_map_key, func_key, pubsub_expired, pubsub_key, pubsub_key_ts,
+  script_key,
+};
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+      return value;
+    }
+  }
+}
+
+fn tenant() -> TenantId {
+  TenantId::new(1)
+}
+
+fn db() -> DatabaseId {
+  DatabaseId::new(2)
+}
+
+fn fixture() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db()).unwrap();
+  (store, cluster, keyspace)
+}
+
+#[test]
+fn system_keys_use_fixed_zerocopy_layouts() {
+  let sha1 = [7_u8; SHA1_LEN];
+  let script = script_key(tenant(), &sha1, 9);
+  assert!(script.starts_with(SYS_VALKEY_SCRIPT));
+  assert_eq!(script.len(), SYS_VALKEY_SCRIPT.len() + 8 + SHA1_LEN + 8);
+  assert_eq!(
+    &script[SYS_VALKEY_SCRIPT.len()..][..8],
+    &1_u64.to_be_bytes()
+  );
+  assert_eq!(&script[SYS_VALKEY_SCRIPT.len() + 8..][..SHA1_LEN], &sha1);
+
+  let func = func_key(tenant(), b"lib");
+  assert!(func.starts_with(SYS_VALKEY_FUNC));
+  assert!(func.ends_with(b"lib"));
+  assert_eq!(func.len(), SYS_VALKEY_FUNC.len() + 8 + 3);
+
+  let pubsub = pubsub_key(tenant(), true, b"news", 42);
+  assert!(pubsub.starts_with(SYS_VALKEY_PUBSUB));
+  assert!(pubsub.ends_with(&42_u64.to_be_bytes()));
+  assert_eq!(pubsub[SYS_VALKEY_PUBSUB.len() + 8], 1);
+  // A key shorter than the fixed head and tail must not read the tenant bytes
+  // as a timestamp.
+  let short = [SYS_VALKEY_PUBSUB, &tenant().get().to_be_bytes()[..]].concat();
+  assert_eq!(pubsub_key_ts(&short), None);
+
+  let map = db_map_key(tenant(), 5);
+  assert!(map.starts_with(SYS_VALKEY_DB_MAP));
+  assert_eq!(map.len(), SYS_VALKEY_DB_MAP.len() + 16);
+  let value = db_map_encode(DbMapEntry {
+    phys_db_id: 11,
+    db_epoch: 33,
+  });
+  assert_eq!(
+    db_map_decode(5, Some(&value)),
+    DbMapEntry {
+      phys_db_id: 11,
+      db_epoch: 33
+    }
+  );
+  assert_eq!(db_map_decode(5, None), DbMapEntry::identity(5));
+  assert!(!pubsub_expired(
+    PUBSUB_RETENTION_MS - 1,
+    PUBSUB_RETENTION_MS
+  ));
+  assert!(pubsub_expired(0, PUBSUB_RETENTION_MS));
+}
+
+#[test]
+fn system_prefixes_are_disjoint_from_user_keys() {
+  let keyspace = ValkeyKeyspace::new(KeyspaceId::new(9).unwrap(), "valkey");
+  let mut end_li = [
+    (SYS_VALKEY_GC, SYS_VALKEY_GC_END),
+    (SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END),
+    (SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END),
+    (SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END),
+    (SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END),
+  ];
+  end_li.sort_unstable();
+  for pair in end_li.windows(2) {
+    assert!(pair[0].1 <= pair[1].0);
+  }
+  let map = db_map_key(tenant(), 1);
+  assert!(keyspace.guard_user_key(tenant(), db(), &map).is_err());
+  assert!(keyspace.guard_system_key(tenant(), &map).is_ok());
+  // A tenant range must stay inside `prefix || tenant_id`; the whole reserved
+  // end would also cover every other tenant's rows.
+  let range_end = db_map_key(tenant(), 2);
+  assert!(
+    keyspace
+      .guard_system_range(tenant(), SYS_VALKEY_DB_MAP, &map, &range_end)
+      .is_ok()
+  );
+  assert!(
+    keyspace
+      .guard_system_range(tenant(), SYS_VALKEY_FUNC, &map, &range_end)
+      .is_err()
+  );
+  let foreign_map = db_map_key(TenantId::new(2), 1);
+  assert!(
+    keyspace
+      .guard_system_range(
+        tenant(),
+        SYS_VALKEY_DB_MAP,
+        &foreign_map,
+        &db_map_key(TenantId::new(2), 2)
+      )
+      .is_err()
+  );
+  assert!(
+    keyspace
+      .guard_system_range(tenant(), SYS_VALKEY_DB_MAP, &map, SYS_VALKEY_DB_MAP_END)
+      .is_err()
+  );
+}
+
+#[test]
+fn tenant_guards_reject_foreign_system_keys() {
+  let keyspace = ValkeyKeyspace::new(KeyspaceId::new(9).unwrap(), "valkey");
+  let foreign = TenantId::new(8);
+  let sha1 = [1_u8; SHA1_LEN];
+  assert!(
+    keyspace
+      .guard_script_key(tenant(), &script_key(tenant(), &sha1, 1))
+      .is_ok()
+  );
+  assert!(
+    keyspace
+      .guard_script_key(tenant(), &script_key(foreign, &sha1, 1))
+      .is_err()
+  );
+  assert!(
+    keyspace
+      .guard_func_key(tenant(), &func_key(tenant(), b"lib"))
+      .is_ok()
+  );
+  assert!(
+    keyspace
+      .guard_func_key(tenant(), &func_key(foreign, b"lib"))
+      .is_err()
+  );
+  assert!(
+    keyspace
+      .guard_pubsub_key(tenant(), &pubsub_key(tenant(), false, b"c", 1))
+      .is_ok()
+  );
+  assert!(
+    keyspace
+      .guard_pubsub_key(tenant(), &pubsub_key(foreign, false, b"c", 1))
+      .is_err()
+  );
+  assert!(
+    keyspace
+      .guard_db_map_key(tenant(), &db_map_key(tenant(), 3))
+      .is_ok()
+  );
+  assert!(
+    keyspace
+      .guard_db_map_key(tenant(), &db_map_key(foreign, 3))
+      .is_err()
+  );
+}
+
+#[test]
+fn db_map_falls_back_to_identity_and_reads_the_persisted_row() {
+  let (store, cluster, keyspace) = fixture();
+  assert_eq!(
+    block_on(store.resolve_db_map(4)).unwrap(),
+    DbMapEntry::identity(4)
+  );
+  let codec = cluster.codec("anydb").unwrap();
+  let mut txn = block_on(TiKvTxn::begin_mock(
+    cluster.clone(),
+    codec,
+    TxnCfg::new(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  let key = db_map_key(tenant(), 4);
+  let value = db_map_encode(DbMapEntry {
+    phys_db_id: 40,
+    db_epoch: 2,
+  });
+  txn.put(&key, &value).unwrap();
+  block_on(txn.commit()).unwrap();
+  assert_eq!(
+    block_on(store.resolve_db_map(4)).unwrap(),
+    DbMapEntry {
+      phys_db_id: 40,
+      db_epoch: 2
+    }
+  );
+  let physical = keyspace.pack(&key);
+  assert!(cluster.get_value(&physical, cluster.tso_one()).is_some());
+}
+
+fn fixed_now() -> u64 {
+  1_000_000
+}
+
+#[test]
+fn pubsub_registry_rows_expire_by_retention() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+    .unwrap()
+    .with_clock(fixed_now);
+  let old = pubsub_key(tenant(), false, b"old", 0);
+  let fresh = pubsub_key(tenant(), false, b"new", fixed_now());
+  assert_eq!(pubsub_key_ts(&fresh), Some(fixed_now()));
+  let mut txn = block_on(TiKvTxn::begin_mock(
+    cluster.clone(),
+    cluster.codec("anydb").unwrap(),
+    TxnCfg::new(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  txn.put(&old, b"payload").unwrap();
+  txn.put(&fresh, b"payload").unwrap();
+  block_on(txn.commit()).unwrap();
+
+  assert_eq!(block_on(store.drain_pubsub_gc(8)).unwrap(), 1);
+  assert!(
+    cluster
+      .get_value(&keyspace.pack(&old), cluster.tso_one())
+      .is_none()
+  );
+  assert!(
+    cluster
+      .get_value(&keyspace.pack(&fresh), cluster.tso_one())
+      .is_some()
+  );
+}

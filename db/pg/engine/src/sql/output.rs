@@ -19,6 +19,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   ) -> PgResult<()> {
     let out_col_cnt = col_ty_li.len();
     let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
+    let time_zone = TimeZoneSpec::parse(&self.effective_time_zone());
     self.col_name_li = Rc::unwrap_or_clone(name_li);
     self.out_flat_buf.clear();
     self.out_flat_span_li.clear();
@@ -34,7 +35,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         let ty = col_ty_li.get(i).copied().unwrap_or(SqlType::Unknown);
         let fmt = col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
         let start = self.out_flat_buf.len();
-        encode_row_cell_into(&mut self.out_flat_buf, val, ty, fmt)?;
+        encode_row_cell_into(&mut self.out_flat_buf, val, ty, fmt, Some(&time_zone))?;
         let len = self.out_flat_buf.len() - start;
         let start = u32::try_from(start)
           .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;

@@ -197,8 +197,13 @@ pub(crate) fn call<'a>(
     | FuncId::LocalTime
     | FuncId::LocalTimestamp
     | FuncId::DateTrunc
+    | FuncId::DateTruncTs
+    | FuncId::DateTruncTz
+    | FuncId::DateTruncInterval
     | FuncId::DatePart
+    | FuncId::DatePartTs
     | FuncId::Extract
+    | FuncId::ExtractTs
     | FuncId::Age
     | FuncId::Timezone
     | FuncId::TimestampToTz

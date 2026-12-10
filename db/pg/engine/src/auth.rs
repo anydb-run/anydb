@@ -7,19 +7,21 @@
 //! resolves the PostgreSQL database row and maps the shared lookup onto the
 //! wire-protocol payload.
 
-use std::rc::Rc;
+use std::{io, rc::Rc};
 
 use anydb_base::{
   AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, RoleScope, TenantId,
   TimeoutBudget,
 };
-use anydb_catalog::DatabaseMeta;
+use anydb_catalog::{DatabaseMeta, Error as CatalogError};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv::{KvBackend, KvClient};
 use anydb_pg_err::{PgDiag, SQLSTATE_INVALID_CATALOG_NAME};
 use anydb_pg_proto::{AuthLookup, pg_error};
+use anydb_runtime::Error as RuntimeError;
 use anydb_tenant::{
-  AuthLookup as TenantAuthLookup, RoleMember, TenantMeta, TenantPlane, TenantRole, TiKvTenantStore,
+  AuthLookup as TenantAuthLookup, Error as TenantError, RoleMember, TenantMeta, TenantPlane,
+  TenantRole, TiKvTenantStore,
 };
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -326,6 +328,30 @@ fn role_can_access_db(
   false
 }
 
+/// Maps one control-plane read failure onto the authentication error contract.
+///
+/// A failover window must never be reported as a bad password. Only a missing
+/// tenant, role or database maps onto [`BaseError::Auth`]; cancellation,
+/// deadlines and storage failures keep their own category so the connection
+/// pool reconnects or retries instead of answering `28P01`.
+pub fn resolve_auth_error(err: RuntimeError) -> BaseError {
+  match err {
+    RuntimeError::Tenant(err) => match err {
+      TenantError::UnknownTenant
+      | TenantError::EngineDisabled { .. }
+      | TenantError::TlsRequired { .. }
+      | TenantError::RoleNotAuthorized => BaseError::Auth,
+      other => other.to_base(),
+    },
+    RuntimeError::Catalog(err) => match err {
+      CatalogError::DatabaseNotFound { .. } => BaseError::Auth,
+      other => other.into(),
+    },
+    RuntimeError::Kv(err) => err.into(),
+    other => BaseError::Io(io::Error::other(other.to_string())),
+  }
+}
+
 impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
   type Lookup = AuthLookup;
 
@@ -345,7 +371,7 @@ impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
       .engine
       .tenant_snapshot(tenant_id, timeout)
       .await
-      .map_err(|_| BaseError::Auth)?;
+      .map_err(resolve_auth_error)?;
     let role = snapshot
       .role_li
       .iter()
@@ -362,7 +388,7 @@ impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
       .engine
       .ensure_db_loaded(tenant_id, database.db_id, timeout)
       .await
-      .map_err(|_| BaseError::Auth)?;
+      .map_err(resolve_auth_error)?;
     let role_cap = tenant_lookup.role_cap();
     let identity = SessionIdentity {
       db_id: database.db_id,

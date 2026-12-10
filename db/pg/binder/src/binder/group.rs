@@ -3,7 +3,7 @@
 use anydb_catalog::ConstraintKind;
 use anydb_expr::{ExprId, ExprNode};
 use anydb_plan::{
-  Error, Result,
+  AggFunc, Error, Result,
   catalog::CatalogView,
   ir::{PlanId, PlanNode, Slot},
 };
@@ -144,6 +144,17 @@ impl<C: CatalogView> Binder<'_, C> {
       ExprNode::Param(slot) => match self.plan.slot_li.get(*slot as usize) {
         Some(Slot::Subquery(subquery)) => {
           self.validate_subquery_group(subquery.plan, group_col_li)?
+        }
+        // The direct argument of an ordered-set aggregate is evaluated once
+        // per group, so its columns must be grouped like any other output
+        // expression instead of being hidden behind the aggregate.
+        Some(Slot::Aggregate(index)) => {
+          if let Some(item) = self.plan.agg_item_li.get(*index as usize)
+            && matches!(item.func, AggFunc::PercentileCont | AggFunc::PercentileDisc)
+            && let Some(delim) = item.delim
+          {
+            self.validate_group_expr(delim, &[], group_col_li)?;
+          }
         }
         Some(Slot::Window(_)) => {}
         _ => {}

@@ -60,7 +60,7 @@ pub(super) async fn value_row_li<B: KvClient>(
     host: sys_host.as_deref(),
     policy: dialect_policy::<PgDialect>(),
     now_micro: Some(bridge.stmt_now_micro),
-    effect: sys_host.as_deref().and_then(|host| host.effect()),
+    effect: Some(bridge.effect.as_ref()),
   };
   let value_slot = slot.clone();
   for chunk in expr_li.chunks(width) {

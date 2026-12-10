@@ -84,8 +84,12 @@ impl<B: KvClient> EmbedSqlSession<B> {
       {
         check_plan_table_priv(&self.engine, &self.auth, Some(catalog.as_ref()), &plan)?;
         let started = Instant::now();
+        let time_zone = self.effective_time_zone();
         let exec = execute_point_select_autocommit(
-          &self.engine,
+          AutocommitSelectCtx {
+            engine: &self.engine,
+            time_zone: &time_zone,
+          },
           fast,
           &plan,
           &param_li,
@@ -172,6 +176,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let backend_pid = self.backend_pid();
       let pending_sql_cpu_us = self.usage.pending().sql_cpu_us;
       let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
+      eval_effect
+        .borrow_mut()
+        .set_time_zone_name(&self.effective_time_zone());
       let guc_update_li = Rc::new(RefCell::new(Vec::new()));
       let bridge = BridgeCtx {
         engine: self.engine.as_ref(),

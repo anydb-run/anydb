@@ -1,5 +1,5 @@
 use core::{
-  cell::Cell,
+  cell::{Cell, RefCell},
   future::Future,
   ops::Range,
   pin::pin,
@@ -15,10 +15,51 @@ use anydb_valkey_store::{
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
+  static RACE: RefCell<Option<RacePlan>> = const { RefCell::new(None) };
+}
+
+/// One armed interruption of a `PFCOUNT` cache write.
+struct RacePlan {
+  cluster: MockCluster,
+  keyspace: ValkeyKeyspace,
+  armed: bool,
 }
 
 fn now_ms() -> u64 {
   NOW_MS.with(Cell::get)
+}
+
+/// Clock that commits a concurrent `PFADD` on the first read of a `PFCOUNT`.
+///
+/// `PFCOUNT` reads the sketch from a snapshot and later re-reads its metadata
+/// in a fresh transaction before caching the estimate. Firing the add from the
+/// clock hook runs it exactly between those two reads, so the cache write sees
+/// registers that no longer match the observed snapshot.
+fn racy_now() -> u64 {
+  let fired = RACE.with(|slot| {
+    let mut slot = slot.borrow_mut();
+    match slot.as_mut() {
+      Some(plan) if plan.armed => {
+        plan.armed = false;
+        true
+      }
+      _ => false,
+    }
+  });
+  if fired {
+    let (cluster, keyspace) = RACE.with(|slot| {
+      let slot = slot.borrow();
+      let plan = slot.as_ref().expect("armed race plan");
+      (plan.cluster.clone(), plan.keyspace.clone())
+    });
+    let codec = cluster.codec("anydb").unwrap();
+    let client = MockTiKvClient::new(cluster, codec);
+    let store = ValkeyStore::new(client, keyspace, tenant(), db())
+      .unwrap()
+      .with_clock(now_ms);
+    block_on(store.pfadd(b"hll", &[b"beta".to_vec()])).unwrap();
+  }
+  now_ms()
 }
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -107,21 +148,58 @@ fn pfadd_and_pfcount_roundtrip() {
 }
 
 #[test]
-fn sparse_sketch_promotes_to_dense_chunks() {
+fn concurrent_pfadd_rejects_the_stale_estimate() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+    .unwrap()
+    .with_clock(racy_now);
+  RACE.with(|slot| {
+    *slot.borrow_mut() = Some(RacePlan {
+      cluster: cluster.clone(),
+      keyspace: keyspace.clone(),
+      armed: false,
+    });
+  });
+
+  block_on(store.pfadd(b"hll", &[b"alpha".to_vec()])).unwrap();
+  RACE.with(|slot| slot.borrow_mut().as_mut().unwrap().armed = true);
+  let observed = block_on(store.pfcount(&[b"hll".to_vec()])).unwrap();
+  assert_eq!(observed, 1);
+  // The interleaved add rewrote the registers, so the estimate computed from
+  // the older snapshot must not be persisted.
+  assert_eq!(meta_of(&cluster, &keyspace, b"hll").unwrap().exact_len, -1);
+  let fresh = block_on(store.pfcount(&[b"hll".to_vec()])).unwrap();
+  assert_eq!(fresh, 2);
+  assert_eq!(meta_of(&cluster, &keyspace, b"hll").unwrap().exact_len, 2);
+  RACE.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
+fn sparse_sketch_promotes_to_inline_dense() {
   let (store, cluster, keyspace) = store();
   add_many(&store, b"hll", 0..2_000, 7);
   let meta = meta_of(&cluster, &keyspace, b"hll").unwrap();
   assert_eq!(meta.encoding_tag(), HLL_ENC_DENSE);
+  assert_eq!(meta.ext_header.len(), HLL_DENSE_BYTES);
   for idx in 0..3 {
-    let chunk = chunk_value(&cluster, &keyspace, meta.version, idx).unwrap();
-    assert_eq!(chunk.len(), HLL_DENSE_BYTES / 3);
+    assert!(chunk_value(&cluster, &keyspace, meta.version, idx).is_none());
   }
   let extra_li = item_li(5_000..5_100, 7);
   assert!(block_on(store.pfadd(b"hll", &extra_li)).unwrap());
   let next_meta = meta_of(&cluster, &keyspace, b"hll").unwrap();
   assert_eq!(next_meta.version, meta.version);
+  assert_eq!(next_meta.ext_header.len(), HLL_DENSE_BYTES);
   let count = block_on(store.pfcount(&[b"hll".to_vec()])).unwrap();
   assert!(relative_error(count, 2_100) < 0.03);
+  // PFCOUNT persists the estimate and a later call reads the cache.
+  assert_eq!(
+    meta_of(&cluster, &keyspace, b"hll").unwrap().exact_len,
+    i64::try_from(count).unwrap()
+  );
+  assert_eq!(block_on(store.pfcount(&[b"hll".to_vec()])).unwrap(), count);
 }
 
 #[test]
@@ -209,17 +287,18 @@ fn ttl_survives_updates() {
 }
 
 #[test]
-fn del_queues_the_dense_version() {
+fn del_drops_inline_dense_without_gc() {
   let (store, cluster, keyspace) = store();
   add_many(&store, b"hll", 0..2_000, 3);
   let version = meta_of(&cluster, &keyspace, b"hll").unwrap().version;
   assert_eq!(block_on(store.del(&[b"hll".to_vec()])).unwrap(), 1);
-  assert!(chunk_value(&cluster, &keyspace, version, 0).is_some());
+  assert!(meta_of(&cluster, &keyspace, b"hll").is_none());
+  for idx in 0..3 {
+    assert!(chunk_value(&cluster, &keyspace, version, idx).is_none());
+  }
   let drain = block_on(store.drain_gc(8)).unwrap();
-  assert_eq!(drain.task_cnt, 1);
-  assert!(drain.key_cnt >= 3);
-  assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
-  assert!(chunk_value(&cluster, &keyspace, version, 2).is_none());
+  assert_eq!(drain.task_cnt, 0);
+  assert_eq!(drain.key_cnt, 0);
 }
 
 #[test]

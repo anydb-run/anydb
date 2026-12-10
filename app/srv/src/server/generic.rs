@@ -2,40 +2,50 @@
 //!
 //! Every engine enabled by Cargo features binds its own [`NetListener`] on its
 //! [`EngineModuleDesc::default_port`], and all enabled protocols share one `hio`
-//! event loop. Protocol handling is supplied by the engine's own server crate in
-//! a later wave; this assembly keeps the static module registration executable.
+//! event loop. MariaDB and Valkey run their own server crates over a shared
+//! [`ModuleScope`]; Oracle keeps a placeholder listener until its wire server
+//! lands, and an engine whose listener is missing fails the boot explicitly.
 
-use std::net::SocketAddr;
-#[cfg(not(feature = "pg"))]
-use std::process;
-#[cfg(not(feature = "pg"))]
-use std::rc::Rc;
+use core::cell::RefCell;
+#[cfg(feature = "oracle")]
+use core::net::SocketAddr;
+use std::{process, rc::Rc};
 
-#[cfg(not(feature = "pg"))]
-use anydb::RuntimeMetric;
-use anydb::module_li;
+use anydb::{RuntimeMetric, module_li};
 use anydb_base::EngineKind;
-use anydb_net::{ListenerCfg, NetListener, Shutdown, TlsAcceptorSlot, TlsSource};
-use hio::{Either, net::current_net_core, select, spawn_local};
-#[cfg(not(feature = "pg"))]
+use anydb_net::{CoreStat as ServerStat, Shutdown};
+#[cfg(feature = "oracle")]
+use anydb_net::{ListenerCfg, NetListener};
+#[cfg(any(
+  feature = "valkey",
+  feature = "oracle",
+  all(feature = "mariadb", feature = "mock")
+))]
+use anydb_net::{TlsAcceptorSlot, TlsSource};
+#[cfg(feature = "oracle")]
+use hio::{Either, net::current_net_core, select};
 use hio::{
   chan::{MAsyncRx, mpmc},
+  spawn_local,
   topo::Placement,
 };
 
-#[cfg(not(feature = "pg"))]
+#[cfg(any(feature = "mariadb", feature = "valkey"))]
+use crate::config::EngineCfg;
+#[cfg(feature = "oracle")]
+use crate::net_tune::listener_cfg;
 use crate::{
-  admin::{CoreStatReport, http::AdminState},
-  server::{
-    bootstrap::{ServerBootstrap, spawn_signal_fanout, spawn_stop_bridge},
-    stat::spawn_stat_reporter,
-  },
-};
-use crate::{
+  admin::http::AdminState,
   config::DaemonCfg,
   error::{Error, Result},
-  net_tune::listener_cfg,
-  server::bootstrap::ListenerHandle,
+  server::{
+    bootstrap::{
+      ListenerHandle, ServerBootstrap, await_listener_li, finalize_core_outcome, finish_serve,
+      spawn_signal_fanout, spawn_stop_bridge, stat_bus, stop_bus,
+    },
+    scope::ModuleScope,
+    stat::spawn_stat_reporter,
+  },
 };
 
 #[cfg(feature = "mariadb")]
@@ -46,6 +56,25 @@ mod mariadb;
 #[path = "valkey.rs"]
 mod valkey;
 
+/// Borrowed listener assembly inputs of one engine module.
+#[cfg(any(feature = "mariadb", feature = "valkey"))]
+pub(crate) struct ModuleCtx<'a> {
+  /// Daemon configuration.
+  pub(crate) cfg: &'a DaemonCfg,
+  /// Listener configuration of this engine.
+  pub(crate) engine_cfg: &'a EngineCfg,
+  /// Module scope of the event loop.
+  pub(crate) scope: &'a ModuleScope,
+  /// Cluster node identifier.
+  pub(crate) cluster_node_id: u32,
+  /// Worker core identifier.
+  pub(crate) core_id: u32,
+  /// Shutdown latch of this worker core.
+  pub(crate) stop: &'a Shutdown,
+  /// Per-listener connection counters.
+  pub(crate) stat_li: &'a Rc<RefCell<Vec<ServerStat>>>,
+}
+
 /// Number of per-engine lease slots reserved for one worker core.
 const LEASE_SLOT_CNT: u32 = 4;
 
@@ -53,7 +82,6 @@ const LEASE_SLOT_CNT: u32 = 4;
 ///
 /// An explicit `node_id` wins. Otherwise a process-wide non-zero value keeps
 /// independent compute nodes from silently sharing the default identity.
-#[cfg(not(feature = "pg"))]
 pub(super) fn cluster_node_id(cfg: &DaemonCfg) -> u32 {
   cfg.engine.node_id.unwrap_or_else(|| process::id().max(1))
 }
@@ -79,12 +107,23 @@ pub fn lease_core_id(core_id: u32, engine: EngineKind) -> Result<u32> {
     })
 }
 
+/// Reports an engine whose listener is missing from this build.
+#[cfg(not(all(feature = "mariadb", feature = "valkey", feature = "oracle")))]
+fn unwired(kind: EngineKind) -> Error {
+  Error::Invalid(format!(
+    "{} listener is not wired in this build",
+    kind.as_str()
+  ))
+}
+
 /// Binds one placeholder listener on its protocol port.
+#[cfg(feature = "oracle")]
 pub(crate) fn spawn_listener(addr: SocketAddr, stop: &Shutdown) -> Result<ListenerHandle> {
   spawn_plain_listener(addr, listener_cfg(), stop)
 }
 
 /// Binds one plaintext placeholder listener with explicit socket tuning.
+#[cfg(feature = "oracle")]
 fn spawn_plain_listener(
   addr: SocketAddr,
   cfg: ListenerCfg,
@@ -109,6 +148,7 @@ fn spawn_plain_listener(
 }
 
 /// Binds one dedicated TLS placeholder listener.
+#[cfg(feature = "oracle")]
 fn spawn_tls_listener(
   addr: SocketAddr,
   slot: TlsAcceptorSlot,
@@ -133,6 +173,11 @@ fn spawn_tls_listener(
 }
 
 /// Builds the certificate source shared by every enabled engine.
+#[cfg(any(
+  feature = "valkey",
+  feature = "oracle",
+  all(feature = "mariadb", feature = "mock")
+))]
 fn tls_source(cfg: &DaemonCfg) -> Result<TlsSource> {
   match (&cfg.engine.tls_cert, &cfg.engine.tls_key) {
     (Some(cert), Some(key)) => Ok(TlsSource::pem(
@@ -145,15 +190,18 @@ fn tls_source(cfg: &DaemonCfg) -> Result<TlsSource> {
   }
 }
 
-/// Returns the acceptor slot shared by every TLS listener of this core.
+/// Returns the acceptor slot shared by every TLS listener of this scope.
 ///
 /// The certificate material is identical across engines, so the SIGHUP reload
-/// watch is armed exactly once per core.
-pub(crate) fn tls_acceptor(
-  cfg: &DaemonCfg,
-  slot: &mut Option<TlsAcceptorSlot>,
-) -> Result<TlsAcceptorSlot> {
-  if let Some(slot) = slot {
+/// watch is armed exactly once per scope and released with it.
+#[cfg(any(
+  feature = "valkey",
+  feature = "oracle",
+  all(feature = "mariadb", feature = "mock")
+))]
+pub(crate) fn tls_acceptor(cfg: &DaemonCfg, scope: &ModuleScope) -> Result<TlsAcceptorSlot> {
+  let mut slot = scope.tls_slot.borrow_mut();
+  if let Some(slot) = slot.as_ref() {
     return Ok(slot.clone());
   }
   let acceptor = TlsAcceptorSlot::new(tls_source(cfg)?).map_err(Error::Net)?;
@@ -168,17 +216,27 @@ pub(crate) fn tls_acceptor(
 /// because its wire server owns that port.
 pub(crate) async fn spawn_module_listener_li(
   cfg: &DaemonCfg,
+  scope: &ModuleScope,
   cluster_node_id: u32,
   core_id: u32,
   stop: &Shutdown,
+  stat_li: &Rc<RefCell<Vec<ServerStat>>>,
 ) -> Result<Vec<ListenerHandle>> {
   #[cfg(not(any(feature = "mariadb", feature = "valkey")))]
   {
     let _ = cluster_node_id;
     let _ = core_id;
+    let _ = stat_li;
   }
+  #[cfg(not(any(feature = "mariadb", feature = "valkey", feature = "oracle")))]
+  {
+    let _ = scope;
+    let _ = stop;
+  }
+  #[cfg(any(feature = "mariadb", feature = "valkey", feature = "oracle"))]
   let mut handle_li = Vec::new();
-  let mut tls_slot: Option<TlsAcceptorSlot> = None;
+  #[cfg(not(any(feature = "mariadb", feature = "valkey", feature = "oracle")))]
+  let handle_li = Vec::new();
   for desc in module_li() {
     if desc.kind == EngineKind::Pg {
       continue;
@@ -189,61 +247,89 @@ pub(crate) async fn spawn_module_listener_li(
     if !engine_cfg.enabled {
       continue;
     }
-    #[cfg(feature = "mariadb")]
-    if desc.kind == EngineKind::MariaDb {
-      handle_li.extend(mariadb::spawn_listener_li(
-        cfg,
-        engine_cfg,
-        &mut tls_slot,
-        cluster_node_id,
-        core_id,
-        stop,
-      )?);
-      continue;
-    }
-    #[cfg(feature = "valkey")]
-    if desc.kind == EngineKind::Valkey {
-      handle_li.extend(
-        valkey::spawn_listener_li(
-          cfg,
-          engine_cfg,
-          &mut tls_slot,
-          cluster_node_id,
-          core_id,
-          stop,
-        )
-        .await?,
-      );
-      continue;
-    }
-    handle_li.push(spawn_listener(engine_cfg.plain_listen, stop)?);
-    if let Some(addr) = engine_cfg.tls_listen {
-      let slot = tls_acceptor(cfg, &mut tls_slot)?;
-      handle_li.push(spawn_tls_listener(addr, slot, stop)?);
+    match desc.kind {
+      EngineKind::Pg => {}
+      EngineKind::MariaDb => {
+        #[cfg(feature = "mariadb")]
+        {
+          let ctx = ModuleCtx {
+            cfg,
+            engine_cfg,
+            scope,
+            cluster_node_id,
+            core_id,
+            stop,
+            stat_li,
+          };
+          handle_li.extend(mariadb::spawn_listener_li(ctx)?);
+          continue;
+        }
+        #[cfg(not(feature = "mariadb"))]
+        return Err(unwired(desc.kind));
+      }
+      EngineKind::Valkey => {
+        #[cfg(feature = "valkey")]
+        {
+          let ctx = ModuleCtx {
+            cfg,
+            engine_cfg,
+            scope,
+            cluster_node_id,
+            core_id,
+            stop,
+            stat_li,
+          };
+          handle_li.extend(valkey::spawn_listener_li(ctx).await?);
+          continue;
+        }
+        #[cfg(not(feature = "valkey"))]
+        return Err(unwired(desc.kind));
+      }
+      EngineKind::Oracle => {
+        #[cfg(feature = "oracle")]
+        {
+          handle_li.push(spawn_listener(engine_cfg.plain_listen, stop)?);
+          if let Some(addr) = engine_cfg.tls_listen {
+            let slot = tls_acceptor(cfg, scope)?;
+            handle_li.push(spawn_tls_listener(addr, slot, stop)?);
+          }
+          continue;
+        }
+        #[cfg(not(feature = "oracle"))]
+        return Err(unwired(desc.kind));
+      }
     }
   }
   Ok(handle_li)
 }
 
-#[cfg(not(feature = "pg"))]
 /// Binds one `SO_REUSEPORT` listener per enabled engine and serves them until
 /// `stop` becomes hit.
-async fn serve_core(cfg: &DaemonCfg, core_id: u32, stop: &Shutdown) -> Result<()> {
-  let handle_li = match spawn_module_listener_li(cfg, cluster_node_id(cfg), core_id, stop).await {
-    Ok(handle_li) => handle_li,
-    Err(err) => {
-      stop.trigger();
-      return Err(err);
-    }
-  };
-  crate::server::bootstrap::await_listener_li(stop, handle_li).await
+async fn serve_core(
+  cfg: &DaemonCfg,
+  scope: &ModuleScope,
+  cluster_node_id: u32,
+  core_id: u32,
+  stop: &Shutdown,
+  stat_li: &Rc<RefCell<Vec<ServerStat>>>,
+) -> Result<()> {
+  let handle_li =
+    match spawn_module_listener_li(cfg, scope, cluster_node_id, core_id, stop, stat_li).await {
+      Ok(handle_li) => handle_li,
+      Err(err) => {
+        stop.trigger();
+        return Err(err);
+      }
+    };
+  await_listener_li(stop, handle_li).await
 }
 
-#[cfg(not(feature = "pg"))]
 /// Serves every enabled engine listener until `stop` becomes hit.
 ///
 /// Each configured worker core gets its own `SO_REUSEPORT` listener per
-/// protocol, mirroring the PostgreSQL worker layout.
+/// protocol, mirroring the PostgreSQL worker layout. One [`ModuleScope`] is
+/// shared by the workers of this single event loop, so the certificate and the
+/// Valkey runtime are initialized once and released when the call returns.
 pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
   let boot = ServerBootstrap::new(&cfg, stop.clone(), Rc::new(RuntimeMetric::new()));
   boot.spawn_admin(
@@ -256,17 +342,25 @@ pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
       None,
     ),
   );
+  let scope = Rc::new(ModuleScope::new());
   let failure = boot.failure_handle();
+  let node_id = cluster_node_id(&cfg);
+  let stat_li = Rc::clone(boot.stat_li());
   let mut handle_li = Vec::with_capacity(boot.worker_cnt());
   for core_idx in 0..boot.worker_cnt() {
     let worker_cfg = cfg.clone();
     let worker_stop = stop.clone();
     let worker_failure = Rc::clone(&failure);
+    let worker_scope = Rc::clone(&scope);
+    let worker_stat = Rc::clone(&stat_li);
     handle_li.push(spawn_local(async move {
       if let Err(err) = serve_core(
         &worker_cfg,
+        &worker_scope,
+        node_id,
         u32::try_from(core_idx).unwrap_or(0),
         &worker_stop,
+        &worker_stat,
       )
       .await
       {
@@ -279,32 +373,18 @@ pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
     }));
   }
   boot.drain_under_grace(handle_li).await;
-  if let Some(err) = boot.take_failure() {
-    return Err(err);
-  }
-  match boot.take_admin_error() {
-    Some(err) => Err(err),
-    None => Ok(()),
-  }
+  finish_serve(&boot)
 }
 
-#[cfg(not(feature = "pg"))]
 /// Boots one pinned worker core per `worker_core_cnt` and serves the enabled
 /// engine listeners until `stop_rx` closes or a signal hits.
 pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> Result<()> {
   let worker_cnt = cfg.engine.worker_core_cnt.max(1);
-  let mut stop_tx_li = Vec::with_capacity(worker_cnt);
-  let mut stop_pair_li = Vec::with_capacity(worker_cnt);
-  for _ in 0..worker_cnt {
-    let (tx, rx) = mpmc::bounded_async::<()>(1);
-    stop_tx_li.push(tx);
-    stop_pair_li.push(rx);
-  }
+  let (stop_tx_li, stop_rx_li) = stop_bus(worker_cnt);
   let stop_tx_share = stop_tx_li.clone();
   // Every worker publishes its own runtime metrics to the core that owns the
   // admin endpoint, so `/metrics` aggregates the live topology.
-  let (stat_tx, stat_rx) =
-    mpmc::bounded_async::<CoreStatReport>(worker_cnt.saturating_mul(16).max(16));
+  let (stat_tx, stat_rx) = stat_bus(worker_cnt);
   let place = if cfg.engine.pin_cpu_li.is_empty() {
     Placement::Auto
   } else {
@@ -313,14 +393,16 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
   let outcome_li = hio::run_each(worker_cnt, place, move |ctx| {
     let worker_cfg = cfg.clone();
     let external_rx = stop_rx.clone();
-    let my_rx = stop_pair_li[ctx.core_idx].clone();
+    let my_rx = stop_rx_li.get(ctx.core_idx).cloned();
     let signal_tx_li = stop_tx_share.clone();
     let stat_tx = stat_tx.clone();
     let stat_rx = stat_rx.clone();
     async move {
       let boot = ServerBootstrap::new(&worker_cfg, Shutdown::new(), Rc::new(RuntimeMetric::new()));
+      let scope = Rc::new(ModuleScope::new());
+      let stop = boot.stop().clone();
       if ctx.core_idx == 0 {
-        spawn_signal_fanout(signal_tx_li.clone());
+        spawn_signal_fanout(stop.clone(), signal_tx_li.clone());
         boot.spawn_admin(
           worker_cfg.admin_listen,
           AdminState::new(
@@ -336,7 +418,7 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
       } else {
         drop(stat_rx);
       }
-      spawn_stop_bridge(boot.stop().clone(), Some(my_rx), external_rx);
+      spawn_stop_bridge(stop.clone(), my_rx, external_rx);
       spawn_stat_reporter(
         ctx.core_idx + 1,
         boot.metric(),
@@ -346,21 +428,14 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
       );
       let result = serve_core(
         &worker_cfg,
+        &scope,
+        cluster_node_id(&worker_cfg),
         u32::try_from(ctx.core_idx).unwrap_or(0),
-        boot.stop(),
+        &stop,
+        boot.stat_li(),
       )
       .await;
-      if result.is_err() {
-        for tx in &signal_tx_li {
-          let _ = tx.try_send(());
-        }
-      }
-      let admin_failure = boot.take_admin_error();
-      match (result, admin_failure) {
-        (Err(err), _) => Err(err.to_string()),
-        (Ok(()), Some(err)) => Err(err.to_string()),
-        (Ok(()), None) => Ok(()),
-      }
+      finalize_core_outcome(&boot, result, &signal_tx_li).map_err(|err| err.to_string())
     }
   })
   .map_err(|err| Error::Server(format!("topology boot failed: {err}")))?;

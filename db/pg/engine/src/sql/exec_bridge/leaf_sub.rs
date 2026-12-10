@@ -68,6 +68,7 @@ pub(super) fn build_sub_leaf<B: KvClient>(
       PlanNode::SysViewScan(scan) => build_sys_scan_exec(SysScanCfg {
         scan_id: id,
         scan,
+        effect: None,
         plan_rc: &plan_for_leaf,
         param_owned: &param_owned,
         sys_host: None,
@@ -82,6 +83,8 @@ pub(super) fn build_sub_leaf<B: KvClient>(
 pub(super) struct SysScanCfg<'a> {
   pub(super) scan_id: PlanId,
   pub(super) scan: &'a SysViewScanNode,
+  /// Session effect collector carrying the statement time zone.
+  pub(super) effect: Option<&'a RefCell<EvalEffect>>,
   pub(super) plan_rc: &'a Rc<PlanIr>,
   pub(super) param_owned: &'a [OwnedDatum],
   pub(super) sys_host: Option<Rc<PgHost>>,
@@ -264,7 +267,9 @@ pub(super) fn build_sys_scan_exec<B: KvClient>(
       host: cfg.sys_host.as_deref(),
       policy: dialect_policy::<PgDialect>(),
       now_micro: Some(cfg.now_micro),
-      effect: cfg.sys_host.as_ref().and_then(|host| host.effect()),
+      effect: cfg
+        .effect
+        .or_else(|| cfg.sys_host.as_ref().and_then(|host| host.effect())),
     };
     extract_sys_attrelid(&plan_ref, cfg.scan_id, cfg.scan.filter, &eval_slot, env)
   } else {

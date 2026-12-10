@@ -5,7 +5,7 @@
 //! `ZINCRBY`; the `I` row `V{ver}I{sortable}{member}` carries an order-preserving
 //! IEEE-754 encoding of the same score, so the natural lexicographic order of
 //! the index rows is exactly the `(score, member)` order Valkey exposes. Small
-//! sets stay inline in the metadata extension until [`CONTAINER_INLINE_MAX_BYTES`].
+//! sets stay inline in the metadata extension until [`STRING_CHUNK_BYTES`].
 //!
 //! An adaptive bucket count tree (`T` rows) is materialized lazily on the first
 //! rank query of a large set. Its bucket deltas are spread over
@@ -17,8 +17,8 @@ use anydb_base::{DatabaseId, TenantId};
 use crate::{
   Error, Result, ValkeyMeta,
   key::{
-    ByteRange, CONTAINER_INLINE_MAX_BYTES, COUNTER_SHARD_CNT, INLINE_MAX_ITEMS, SubTag, chunk_end,
-    counter_shard_of, set_index_end, sub_key,
+    ByteRange, INLINE_MAX_ITEMS, STRING_CHUNK_BYTES, SubTag, chunk_end, counter_shard_of,
+    set_index_end, sub_key,
   },
 };
 
@@ -34,12 +34,8 @@ pub const ZSET_BCT_SHARD_CNT: u8 = 16;
 pub const ZSET_BCT_LEVEL_ONE: u8 = 1;
 /// Level tag of a fine score bucket.
 pub const ZSET_BCT_LEVEL_TWO: u8 = 2;
-/// Length mode of a sorted set whose cardinality lives in 64 counter shards.
-pub(crate) const ZSET_LEN_MODE_SHARDED: u8 = 1;
 /// Rows read by one page of a full sorted-set sweep.
 pub(crate) const ZSET_SWEEP_PAGE: u32 = 1_024;
-/// Number of cardinality counter shards as a `usize`.
-pub(crate) const ZSET_SHARD_CNT: usize = COUNTER_SHARD_CNT as usize;
 /// Number of tree shards as a `usize`.
 pub(crate) const ZSET_BCT_SHARD_USIZE: usize = ZSET_BCT_SHARD_CNT as usize;
 
@@ -307,8 +303,7 @@ pub(crate) fn zset_inline_encoded_len(item_li: &[ZItem]) -> usize {
 /// 64 KiB promotes to an external row instead of failing a `u16` cast.
 #[inline]
 pub(crate) fn zset_inline_fits(item_li: &[ZItem]) -> bool {
-  item_li.len() <= INLINE_MAX_ITEMS
-    && zset_inline_encoded_len(item_li) <= CONTAINER_INLINE_MAX_BYTES
+  item_li.len() <= INLINE_MAX_ITEMS && zset_inline_encoded_len(item_li) <= STRING_CHUNK_BYTES
 }
 
 /// Encodes the inline element sequence carried in `ext_header`.

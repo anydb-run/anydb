@@ -472,6 +472,9 @@ pub struct SlotValue {
   /// Monotonic identity of the plan owning `scratch`, or zero for an
   /// ad-hoc expression whose scratch is not reused across plans.
   pub plan_seq: u64,
+  /// Session effect collector carrying the statement time zone, so a
+  /// constant-folding evaluation outside `ExecContext` still sees it.
+  pub effect: Option<Rc<RefCell<EvalEffect>>>,
 }
 
 impl PartialEq for SlotValue {
@@ -485,6 +488,8 @@ impl PartialEq for SlotValue {
       && self.outer_shared == other.outer_shared
       && self.scratch == other.scratch
       && self.plan_seq == other.plan_seq
+    // `effect` carries session state, not identity: two otherwise equal slots
+    // stay equal across a `SET TIME ZONE` between statements.
   }
 }
 

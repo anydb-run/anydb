@@ -36,6 +36,8 @@ pub(crate) struct SharedCfg<P: SysViewHostSpi, B: KvClient = KvBackend> {
   pub spill: SpillCfg,
   /// Session sequence state shared across statements and subplans.
   pub sequence_state: Option<Rc<RefCell<SequenceState<B>>>>,
+  /// Session effect collector carrying the statement time zone.
+  pub effect: Option<Rc<RefCell<EvalEffect>>>,
 }
 
 /// Build context of one DML leaf.
@@ -172,6 +174,9 @@ where
   cte_state: CteStateMap,
   /// Optional system-view host for system functions and `::regclass`.
   sys_host: Option<Rc<SysEvalHost<P>>>,
+  /// Session effect collector, independent of the system-view host so ordinary
+  /// table queries still see the session time zone.
+  effect: Option<Rc<RefCell<EvalEffect>>>,
   /// Directory external operators spill into; `None` keeps runs in memory.
   spill_dir: Option<PathBuf>,
   /// Spill threshold; zero falls back to the executor `work_mem`.

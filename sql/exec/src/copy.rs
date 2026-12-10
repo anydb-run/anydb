@@ -1,17 +1,18 @@
 //! `COPY FROM`/`COPY TO` with pipelined and pessimistic write paths.
 
-use core::{mem::take as mem_take, str::FromStr};
+use core::{fmt::Write as _, mem::take as mem_take, str::FromStr};
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, JsonbDoc, LockStrength, LockWait, OwnedDatum, SqlArray, SqlDecimal, SqlType,
+  ColId, JsonbDoc, LockStrength, LockWait, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayRef,
+  SqlDecimal, SqlType, write_date, write_time,
 };
 use anydb_index::Handle;
 use anydb_kv::{KvBackend, KvClient};
 use anydb_sql_dialect::SqlDialect;
 use anydb_store::{SqlTxn, TableStore};
 use hio::sync::Mutex;
-use jiff::Timestamp;
+use jiff::{Timestamp, tz::TimeZone};
 
 use crate::{
   chunk::{DataChunk, DataRow, ensure_work_mem},

@@ -23,6 +23,9 @@ pub struct AggSpec {
   pub distinct: bool,
   /// `FILTER (WHERE ...)`.
   pub filter: Option<Predicate>,
+  /// Direction of the `WITHIN GROUP (ORDER BY ...)` key of an ordered-set
+  /// aggregate.
+  pub within_group_dir: Option<SortDir>,
   /// Pushed-down partial state, when TiKV already aggregated the input.
   pub partial: Option<PartialStateCol>,
 }
@@ -37,6 +40,7 @@ impl AggSpec {
       order_li: Vec::new(),
       distinct: false,
       filter: None,
+      within_group_dir: None,
       partial: None,
     }
   }
@@ -125,6 +129,12 @@ pub(crate) enum AggState {
     cnt: u64,
   },
   Var(PartialVar),
+  Percentile {
+    /// Direct-argument fraction in `[0, 1]`, or `None` when it is SQL `NULL`.
+    fraction: Option<f64>,
+    /// Non-null ordered values collected from the input.
+    item_li: Vec<OwnedDatum>,
+  },
 }
 impl AggState {
   pub(crate) fn new(func: AggFunc) -> Self {
@@ -168,6 +178,10 @@ impl AggState {
       },
       AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg => Self::JsonbObjectAgg {
         pair_li: VecDeque::new(),
+      },
+      AggFunc::PercentileCont | AggFunc::PercentileDisc => Self::Percentile {
+        fraction: None,
+        item_li: Vec::new(),
       },
     }
   }
@@ -322,7 +336,69 @@ impl AggState {
           item_li.push_back((value.clone(), key_li.to_vec()));
         }
       }
-      Self::JsonbObjectAgg { .. } => {}
+      Self::JsonbObjectAgg { .. } | Self::Percentile { .. } => {}
+    }
+    Ok(())
+  }
+
+  /// Feeds one ordered-set percentile input and its direct fraction argument.
+  ///
+  /// A `NULL` fraction selects a `NULL` result instead of failing the type
+  /// conversion; a non-null fraction must be within `[0, 1]` and not `NaN`.
+  pub(crate) fn feed_percentile(
+    &mut self,
+    value: Option<&OwnedDatum>,
+    fraction: Option<f64>,
+  ) -> Result<()> {
+    if let Some(fraction) = fraction
+      && !(0.0..=1.0).contains(&fraction)
+    {
+      return Err(Error::Invalid(
+        "percentile value is not between 0 and 1",
+      ));
+    }
+    if let Self::Percentile {
+      fraction: current,
+      item_li,
+    } = self
+    {
+      *current = fraction;
+      if let Some(value) = non_null(value) {
+        item_li.push(value.clone());
+      }
+    }
+    Ok(())
+  }
+
+  /// Whether a percentile group holds neither a recorded fraction nor a
+  /// collected value, which happens when `FILTER` removed every input row.
+  pub(crate) fn percentile_sample_absent(&self) -> bool {
+    matches!(
+      self,
+      Self::Percentile {
+        fraction: None,
+        item_li,
+      } if item_li.is_empty()
+    )
+  }
+
+  /// Records the direct fraction of an empty ordered-set percentile group.
+  ///
+  /// The fraction is a group-level constant, so an input with no rows still
+  /// validates it instead of silently returning `NULL`.
+  pub(crate) fn set_percentile_fraction(&mut self, fraction: Option<f64>) -> Result<()> {
+    if let Some(fraction) = fraction
+      && !(0.0..=1.0).contains(&fraction)
+    {
+      return Err(Error::Invalid(
+        "percentile value is not between 0 and 1",
+      ));
+    }
+    if let Self::Percentile {
+      fraction: current, ..
+    } = self
+    {
+      *current = fraction;
     }
     Ok(())
   }
@@ -452,7 +528,7 @@ impl AggState {
           pair_li.pop_front();
         }
       }
-      Self::Min(_) | Self::Max(_) => {}
+      Self::Min(_) | Self::Max(_) | Self::Percentile { .. } => {}
     }
     Ok(())
   }

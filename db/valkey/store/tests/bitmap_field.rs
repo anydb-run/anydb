@@ -8,8 +8,8 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  BITMAP_MAX_BITS, BitFieldOffset, BitFieldOp, BitFieldType, BitOverflow, Error, SetCfg,
-  ValkeyKeyspace, ValkeyMeta, ValkeyStore, decode_meta, meta_key,
+  BITMAP_MAX_BITS, BitFieldOffset, BitFieldOp, BitFieldType, BitOverflow, Error,
+  STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore, decode_meta, meta_key,
 };
 
 thread_local! {
@@ -296,12 +296,18 @@ fn invalid_type_offset_and_wrong_type_are_rejected() {
     Err(Error::BitOffset)
   ));
   block_on(store.set(b"text", b"x", SetCfg::default())).unwrap();
+  // A plain string is the bitmap canvas, so BITFIELD reads it natively.
+  assert_eq!(
+    block_on(store.bit_field(b"text", &[get(unsigned(8), BitFieldOffset::Index(0))])).unwrap(),
+    vec![Some(b'x' as i64)]
+  );
+  block_on(store.hset(b"hash", &[(b"f".to_vec(), b"v".to_vec())])).unwrap();
   assert!(matches!(
-    block_on(store.bit_field(b"text", &[get(unsigned(8), BitFieldOffset::Index(0))])),
+    block_on(store.bit_field(b"hash", &[get(unsigned(8), BitFieldOffset::Index(0))])),
     Err(Error::WrongType)
   ));
   assert!(matches!(
-    block_on(store.bit_field_ro(b"text", &[get(unsigned(8), BitFieldOffset::Index(0))])),
+    block_on(store.bit_field_ro(b"hash", &[get(unsigned(8), BitFieldOffset::Index(0))])),
     Err(Error::WrongType)
   ));
 }
@@ -550,4 +556,29 @@ fn failed_write_still_grows_the_logical_length() {
     block_on(store.bit_field(b"k", &follow_li)).unwrap(),
     vec![Some(0), None]
   );
+}
+
+#[test]
+fn growing_a_chunked_value_preserves_an_unaligned_tail_chunk() {
+  let (store, ..) = store();
+  let len = STRING_CHUNK_BYTES + 5;
+  let value: Vec<u8> = (0..len).map(|idx| (idx % 251) as u8).collect();
+  block_on(store.set(b"k", &value, SetCfg::default())).unwrap();
+  // The write starts one byte past the current end, so the old tail chunk has
+  // to be loaded and padded instead of being replaced by an all-zero chunk.
+  let offset = (len as u64) * 8 + 8;
+  let op_li = [set(
+    unsigned(8),
+    BitFieldOffset::Index(offset),
+    7,
+    BitOverflow::Wrap,
+  )];
+  block_on(store.bit_field(b"k", &op_li)).unwrap();
+  let got = block_on(store.get_range(b"k", 0, (len - 1) as i64)).unwrap();
+  assert_eq!(got, value);
+  let full = block_on(store.get(b"k")).unwrap().unwrap();
+  assert_eq!(full.len(), len + 2);
+  assert_eq!(&full[..len], value.as_slice());
+  assert_eq!(full[len], 0);
+  assert_eq!(full[len + 1], 7);
 }

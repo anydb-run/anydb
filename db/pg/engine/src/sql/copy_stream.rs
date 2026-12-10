@@ -5,11 +5,15 @@
 //! matching decoder turns each `CopyData` payload into typed rows as it
 //! arrives, keeping only a partial record across messages.
 
-use core::mem::{size_of, take};
-use std::collections::VecDeque;
+use core::{
+  cell::RefCell,
+  mem::{size_of, take},
+};
+use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::OwnedDatum;
 use anydb_exec::{CopyFormat, CopyParser, DataRow, ExecContext, PhysExec};
+use anydb_expr::EvalEffect;
 use anydb_pg_proto::{DecodeBuf, PgResult, encode_datum_binary, pg_error};
 use anydb_sql_dialect::PgDialect;
 use anydb_sysview::PgSysViewProvider;
@@ -39,11 +43,18 @@ pub(crate) struct CopyOutStream<B: KvClient> {
   row_cnt: usize,
   /// Whether this stream owns the autocommit transaction of the statement.
   pub(super) owns_txn: bool,
+  /// Session effect collector carrying the statement time zone.
+  effect: Rc<RefCell<EvalEffect>>,
 }
 
 impl<B: KvClient> CopyOutStream<B> {
   /// Creates a stream over one formatted or raw scan.
-  pub(crate) fn new(exec: PhysExec<B>, format: CopyFormat, owns_txn: bool) -> Self {
+  pub(crate) fn new(
+    exec: PhysExec<B>,
+    format: CopyFormat,
+    owns_txn: bool,
+    effect: Rc<RefCell<EvalEffect>>,
+  ) -> Self {
     Self {
       exec,
       format,
@@ -53,6 +64,7 @@ impl<B: KvClient> CopyOutStream<B> {
       pending: VecDeque::new(),
       row_cnt: 0,
       owns_txn,
+      effect,
     }
   }
 
@@ -71,8 +83,9 @@ impl<B: KvClient> CopyOutStream<B> {
     if let Some(record) = self.pending.pop_front() {
       return Ok(Some(record));
     }
-    let mut ctx =
-      ExecContext::<PgDialect, PgSysViewProvider, B>::new_in(budget).with_abort(abort.clone());
+    let mut ctx = ExecContext::<PgDialect, PgSysViewProvider, B>::new_in(budget)
+      .with_abort(abort.clone())
+      .with_effect(Rc::clone(&self.effect));
     ctx.now_micro = now_micro;
     loop {
       let Some(chunk) = self.exec.next_chunk(&mut ctx).await.map_err(exec_diag)? else {

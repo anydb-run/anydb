@@ -15,7 +15,7 @@ use core::{mem::take, slice::from_ref};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  DatabaseId, EngineKind, LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso, strinc,
+  DatabaseId, EngineKind, LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso, now_ms, strinc,
   tso_physical_ms,
 };
 use anydb_catalog::{
@@ -138,16 +138,43 @@ impl<B: KvClient> EngineCtx<B> {
       .catalog
       .get_node_lease(u64::from(self.node_id), budget)
       .await?;
-    if current.is_some() {
+    let committed = if current.is_some() {
       self
         .catalog
         .renew_node_lease(template, NODE_LEASE_TTL_MS, budget)
-        .await?;
+        .await?
     } else {
       self
         .catalog
         .acquire_node_lease(template, NODE_LEASE_TTL_MS, budget)
-        .await?;
+        .await?
+    };
+    let now = now_ms();
+    let Some(lease) = committed else {
+      // Another incarnation owns a live lease for this node id or the CAS lost
+      // the race, so no heartbeat was committed. The zero-RPC proof must expire
+      // and the cluster view must drop this node's stale observation instead of
+      // fabricating liveness.
+      if let Some(validator) = &self.schema_validator {
+        validator.expire_lease();
+      }
+      self
+        .cluster_view
+        .borrow_mut()
+        .node_lease_li
+        .retain(|lease| lease.node_id != node_id);
+      return Ok(());
+    };
+    // A committed heartbeat is also the local lease observation: the zero-RPC
+    // schema proof and the cluster view must see the value the store committed
+    // without waiting for the next remote scan.
+    if let Some(validator) = &self.schema_validator {
+      let _ = validator.observe_lease(&lease, now);
+    }
+    {
+      let mut view = self.cluster_view.borrow_mut();
+      view.node_lease_li.retain(|lease| lease.node_id != node_id);
+      view.node_lease_li.push(lease);
     }
     Ok(())
   }

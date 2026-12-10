@@ -215,8 +215,11 @@ pub(crate) async fn execute_point_update_fast<B: KvClient>(
     PRIV_UPDATE | PRIV_SELECT,
   )?;
   let plan_ref = PlanIr::as_ref(plan);
+  // The key predicate may cast a calendar value, so constant folding needs the
+  // session effect that carries the statement time zone.
   let slot = SlotValue {
     param_li: param_li.to_vec(),
+    effect: Some(Rc::clone(&ctx.effect)),
     ..SlotValue::default()
   };
   let Some(handle_li) = extract_pk_point_handle_li(
@@ -478,7 +481,7 @@ fn apply_assignments<B: KvClient>(
     host: None,
     policy: dialect_policy::<PgDialect>(),
     now_micro: Some(ctx.stmt_now_micro),
-    effect: None,
+    effect: Some(ctx.effect.as_ref()),
   };
   if !predicate_holds_env(plan_ref, fast.filter, &row_val_li, slot, env).map_err(exec_diag)? {
     return Ok(None);

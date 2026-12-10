@@ -23,11 +23,14 @@ where
     }
     let mut spec_li = Vec::with_capacity(item_li.len());
     let mut result_ty = out_ty.clone();
+    // A window over an aggregate reads the aggregate results from the columns
+    // its input operator appends, not from the runtime aggregate lane.
+    let lane = self.lane_info(window.input);
     for item in item_li {
       let partition_col_li = self.column_slot_li(item.partition_li.start, item.partition_li.end)?;
       let order_key_li = self.window_order_li(item.order_li.start, item.order_li.end)?;
       let frame = self.frame_spec(item.frame)?;
-      let (func, ty) = self.window_func(item)?;
+      let (func, ty) = self.window_func(item, &lane)?;
       spec_li.push(WindowSpec {
         partition_col_li,
         order_key_li,
@@ -73,10 +76,20 @@ where
     };
     let left = self.build(join.left)?;
     let mut out_ty = left.schema().to_vec();
-    // Build once to learn the right-side schema; this template is discarded.
-    let template = self.build(right)?;
-    let right_width = template.schema().len();
-    out_ty.extend_from_slice(template.schema());
+    // A table function evaluates its arguments against the current left row,
+    // so building it here would run it with an empty outer scope. Derive the
+    // template schema from bound column metadata instead and defer the call to
+    // `LateralJoinExec`.
+    let plan_ref = PlanIr::as_ref(&self.plan);
+    let right_ty = if subtree_has_table_func(&plan_ref, right) {
+      self.lateral_schema(&plan_ref, right)?
+        .unwrap_or_else(|| vec![SqlType::Unknown; self.plan_width(right).unwrap_or(0)])
+    } else {
+      // Build once to learn the right-side schema; this template is discarded.
+      self.build(right)?.schema().to_vec()
+    };
+    let right_width = right_ty.len();
+    out_ty.extend_from_slice(&right_ty);
     let outer: OuterRowCell = Rc::new(RefCell::new(Vec::new()));
     let plan = Rc::clone(&self.plan);
     let leaf = Rc::clone(&self.leaf);
@@ -84,6 +97,7 @@ where
     let on = join.on;
     let param_li = self.param_li.clone();
     let sys_host = self.sys_host.clone();
+    let effect = self.effect.clone();
     let cte_state = self.cte_state.clone();
     let sequence_state = self.sequence_state.clone();
     let spill = SpillCfg {
@@ -99,6 +113,7 @@ where
         SharedCfg {
           param_li: param_li.clone(),
           sys_host: sys_host.clone(),
+      effect: effect.clone(),
           cte_state: cte_state.clone(),
           spill: spill.clone(),
           sequence_state: sequence_state.clone(),
@@ -136,6 +151,7 @@ where
     let step_ty = out_ty.clone();
     let param_li = self.param_li.clone();
     let sys_host = self.sys_host.clone();
+    let effect = self.effect.clone();
     let cte_state = self.cte_state.clone();
     let sequence_state = self.sequence_state.clone();
     let spill = SpillCfg {
@@ -153,6 +169,7 @@ where
         SharedCfg {
           param_li: param_li.clone(),
           sys_host: sys_host.clone(),
+      effect: effect.clone(),
           cte_state: cte_state.clone(),
           spill: spill.clone(),
           sequence_state: sequence_state.clone(),
@@ -528,51 +545,6 @@ where
     }))
   }
 
-  fn plan_width(&self, id: PlanId) -> Option<usize> {
-    if let Some(hierarchy) = self.plan.hierarchy_of(id) {
-      return Some(hierarchy.out_width());
-    }
-    if let Some(sequence) = self.plan.sequence_of(id) {
-      return self
-        .plan_width(sequence.input)
-        .map(|width| width.saturating_add(sequence.width()));
-    }
-    let node = self.plan.node(id)?;
-    match node {
-      PlanNode::SingleRow => Some(0),
-      PlanNode::Scan(scan) => {
-        Some((scan.col_li.end - scan.col_li.start) as usize + scan.sys_col_li.len())
-      }
-      PlanNode::IndexScan(scan) => Some((scan.col_li.end - scan.col_li.start) as usize),
-      PlanNode::Values(node) => Some(node.col_len as usize),
-      PlanNode::TableFunc(tf) => Some(tf.col_len as usize),
-      PlanNode::Filter { input, .. }
-      | PlanNode::Limit { input, .. }
-      | PlanNode::Distinct { input, .. }
-      | PlanNode::Sort { input, .. }
-      | PlanNode::Lateral { input, .. }
-      | PlanNode::CteRef(input) => self.plan_width(*input),
-      PlanNode::Project { item_li, .. } => Some((item_li.end - item_li.start) as usize),
-      PlanNode::Aggregate(agg) => Some(
-        (agg.group_li.end - agg.group_li.start) as usize
-          + (agg.agg_li.end - agg.agg_li.start) as usize,
-      ),
-      PlanNode::Window(win) => {
-        Some(win.input_col_len as usize + (win.window_li.end - win.window_li.start) as usize)
-      }
-      PlanNode::Join(join) => Some(self.plan_width(join.left)? + self.plan_width(join.right)?),
-      PlanNode::SetOp { left, .. } => self.plan_width(*left),
-      PlanNode::ViewScan(_)
-      | PlanNode::SysViewScan(_)
-      | PlanNode::Insert(_)
-      | PlanNode::Update(_)
-      | PlanNode::Delete(_)
-      | PlanNode::Merge(_)
-      | PlanNode::Copy(_)
-      | PlanNode::Ddl(_)
-      | PlanNode::Explain(_) => None,
-    }
-  }
 
   /// Splits conjunctive `ON` predicates into hash keys and residual filters.
   ///
@@ -623,7 +595,11 @@ where
     Ok(((build_key_li, probe_key_li), residual_li))
   }
 
-  fn window_func(&self, item: WindowItem) -> Result<(WindowFuncSpec, SqlType)> {
+  fn window_func(
+    &self,
+    item: WindowItem,
+    lane: &Option<LaneInfo>,
+  ) -> Result<(WindowFuncSpec, SqlType)> {
     match item.func {
       WindowFunc::RowNumber => Ok((WindowFuncSpec::RowNumber, SqlType::Int8)),
       WindowFunc::Rank => Ok((WindowFuncSpec::Rank, SqlType::Int8)),
@@ -691,7 +667,11 @@ where
           && let Some(second) = item.offset
         {
           Ok((
-            WindowFuncSpec::AggregatePairExpr(func, self.expr(arg), self.expr(second)),
+            WindowFuncSpec::AggregatePairExpr(
+              func,
+              self.window_arg(arg, lane),
+              self.window_arg(second, lane),
+            ),
             ty,
           ))
         } else if let Some(arg) = item.arg
@@ -700,11 +680,23 @@ where
           Ok((WindowFuncSpec::Aggregate(func, col), ty))
         } else {
           Ok((
-            WindowFuncSpec::AggregateExpr(func, item.arg.map(|expr| self.expr(expr))),
+            WindowFuncSpec::AggregateExpr(func, item.arg.map(|expr| self.window_arg(expr, lane))),
             ty,
           ))
         }
       }
+    }
+  }
+
+  /// Binds one window argument, reading aggregate results from input columns
+  /// when the window sits above an aggregate.
+  fn window_arg(&self, expr: ExprId, lane: &Option<LaneInfo>) -> ScalarExpr {
+    let bound = self.expr(expr);
+    match lane {
+      Some((lane, base, index_li)) => {
+        ScalarExpr::lane_bound(bound, *lane, *base, index_li.clone())
+      }
+      None => bound,
     }
   }
 

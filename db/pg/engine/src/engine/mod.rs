@@ -447,6 +447,11 @@ pub struct EngineCtx<B: KvClient = KvBackend> {
   pub usage_sink: RefCell<Option<UsageSink>>,
   /// Local DDL invalidations forwarded to the Infra core for cross-worker fan-out.
   inv_tx: RefCell<Option<InvalidationTx>>,
+  /// Whether the last targeted forward dropped because the ring was full.
+  ///
+  /// The next forward then publishes a full invalidation first, so a saturated
+  /// ring can never silently leave a sibling core with a stale descriptor.
+  inv_overflow: Cell<bool>,
   /// Per-database lazy load state and invalidation epochs.
   db_state: RefCell<DbStateMap>,
   /// Per-tenant role, membership and database snapshot used by login.

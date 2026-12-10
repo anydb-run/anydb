@@ -324,3 +324,64 @@ fn aggregate_sub_spills_a_skewed_partition_under_tight_memory() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn percentile_empty_group_skips_a_column_fraction() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut spec = AggSpec::new(AggFunc::PercentileCont, Some(ScalarExpr::Col(0)));
+    spec.delim = Some(ScalarExpr::Col(1));
+    spec.within_group_dir = Some(SortDir::Asc);
+    let input = value_exec(vec![SqlType::Int8, SqlType::Float8], Vec::new());
+    let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
+      input,
+      Vec::new(),
+      Vec::new(),
+      vec![spec],
+      vec![SqlType::Float8],
+    )));
+    let out = collect(&mut exec).await?;
+    assert_eq!(out, vec![vec![OwnedDatum::Null]]);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn percentile_filtered_group_checks_an_independent_fraction() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let row_li = vec![vec![OwnedDatum::Int8(1), OwnedDatum::Float8(0.5)]];
+    let mut bad = AggSpec::new(AggFunc::PercentileCont, Some(ScalarExpr::Col(0)));
+    bad.delim = Some(ScalarExpr::value(OwnedDatum::Float8(1.5)));
+    bad.filter = Some(Predicate::Always(false));
+    bad.within_group_dir = Some(SortDir::Asc);
+    let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
+      value_exec(vec![SqlType::Int8, SqlType::Float8], row_li.clone()),
+      Vec::new(),
+      Vec::new(),
+      vec![bad],
+      vec![SqlType::Float8],
+    )));
+    let err = collect(&mut exec)
+      .await
+      .expect_err("an out-of-range fraction must fail");
+    assert!(matches!(err, Error::Invalid(_)));
+
+    // A correlated column fraction cannot be evaluated without a group row.
+    let mut corr = AggSpec::new(AggFunc::PercentileCont, Some(ScalarExpr::Col(0)));
+    corr.delim = Some(ScalarExpr::Col(1));
+    corr.filter = Some(Predicate::Always(false));
+    corr.within_group_dir = Some(SortDir::Asc);
+    let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
+      value_exec(vec![SqlType::Int8, SqlType::Float8], row_li),
+      Vec::new(),
+      Vec::new(),
+      vec![corr],
+      vec![SqlType::Float8],
+    )));
+    assert_eq!(collect(&mut exec).await?, vec![vec![OwnedDatum::Null]]);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

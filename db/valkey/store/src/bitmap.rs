@@ -1,28 +1,15 @@
-//! Sparse 4 KiB chunked bitmap layout, field types and bit helpers.
+//! Bit addressing helpers over the unified 64 KiB string chunk layout.
 //!
-//! A bitmap keeps only its non-zero 4 KiB chunks under `V{ver}D{chunk}`
-//! rows. The metadata row carries the logical byte length, so `DEL` still
-//! destroys the whole bitmap by draining one `[V{ver}, V{ver + 1})`
-//! interval. Bit offset zero is the most significant bit of the first
-//! byte, matching Valkey's string bit order.
+//! A bitmap is a plain [`crate::ValkeyType::String`] container, so `SET`, `GET`
+//! and every bit command address the same bytes and interoperate natively. Bit
+//! offset zero is the most significant bit of the first byte, matching Valkey's
+//! string bit order. The 512 MiB limit is the RESP string limit, not a separate
+//! bitmap address space.
 
-use anydb_base::{DatabaseId, TenantId};
+use crate::{Error, Result};
 
-use crate::{
-  Error, Result, ValkeyMeta,
-  key::{ByteRange, SubTag, chunk_end, chunk_key, chunk_start, sub_key},
-};
-
-/// Logical size of one stored bitmap chunk.
-pub const BITMAP_CHUNK_BYTES: usize = 4_096;
-/// Number of bits addressed by one stored chunk.
-pub const BITMAP_CHUNK_BITS: u64 = (BITMAP_CHUNK_BYTES as u64) * 8;
-/// Exclusive upper bound of a bitmap bit offset: 512 MiB of bits.
+/// Exclusive upper bound of a bit offset: 512 MiB of bits.
 pub const BITMAP_MAX_BITS: u64 = 512 * 1024 * 1024 * 8;
-/// Encoding tag of an external, chunked bitmap.
-pub const BITMAP_ENC_EXTERNAL: u8 = 1;
-/// Rows read by one page of a bitmap sweep.
-pub(crate) const BITMAP_SWEEP_PAGE: u32 = 1_024;
 
 /// Unit of a `BITCOUNT` or `BITPOS` range.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -125,9 +112,7 @@ pub enum BitFieldOffset {
 impl BitFieldOffset {
   /// Resolves the absolute bit offset of one operand.
   ///
-  /// Both forms must keep the whole field inside the bitmap: the start plus
-  /// the width may not exceed the exclusive bit limit, and the `#` multiplier
-  /// may not overflow.
+  /// Both forms must keep the whole field inside the 512 MiB string limit.
   pub(crate) fn bit_offset(self, width: u8) -> Result<u64> {
     let raw = match self {
       Self::Index(value) => value,
@@ -207,99 +192,83 @@ impl BitFieldOp {
   }
 }
 
-/// Builds the `V{ver}D{chunk}` key of one bitmap chunk.
-#[must_use]
-pub fn bitmap_chunk_key(
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  version: u64,
-  chunk: u32,
-) -> Vec<u8> {
-  chunk_key(tenant_id, db_id, version, chunk)
-}
-
-/// Half-open data row range of one bitmap version.
-pub(crate) fn bitmap_data_range(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> ByteRange {
-  (
-    chunk_start(tenant_id, db_id, version),
-    chunk_end(tenant_id, db_id, version),
-  )
-}
-
-/// Logical prefix shared by every chunk key of one version.
-pub(crate) fn bitmap_data_prefix(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Data, b"")
-}
-
-/// Whether one metadata row holds an external bitmap.
+/// Masks the bits `first..=last` counted from the MSB of one byte.
 #[inline]
-pub(crate) fn bitmap_is_external(meta: &ValkeyMeta) -> bool {
-  meta.encoding_tag() == BITMAP_ENC_EXTERNAL
-}
-
-/// Chunk index holding one absolute bit offset.
-#[inline]
-pub(crate) fn bitmap_chunk_of(bit_offset: u64) -> u32 {
-  (bit_offset / BITMAP_CHUNK_BITS) as u32
-}
-
-/// Decodes the chunk index trailing a chunk key.
-pub(crate) fn bitmap_chunk_index(prefix: &[u8], key: &[u8]) -> Result<u32> {
-  let raw = key.strip_prefix(prefix).ok_or(Error::CorruptBitmap)?;
-  let bytes: [u8; 4] = raw.try_into().map_err(|_| Error::CorruptBitmap)?;
-  Ok(u32::from_be_bytes(bytes))
-}
-
-/// Whether a chunk has no set bit and can therefore be dropped.
-#[inline]
-pub(crate) fn bitmap_chunk_zero(chunk: &[u8]) -> bool {
-  chunk.iter().all(|byte| *byte == 0)
-}
-
-/// Mask selecting bit positions `first..=last` counted from the MSB.
-#[inline]
-pub(crate) fn bitmap_bit_mask(first: u32, last: u32) -> u8 {
+pub(crate) fn bit_mask(first: u32, last: u32) -> u8 {
   let high = 0xFF_u8 >> first;
   let low = 0xFF_u8 << (7 - last);
   high & low
 }
 
-/// Counts set bits of one chunk inside the inclusive local bit range.
-pub(crate) fn bitmap_count_chunk(chunk: &[u8], first_bit: u64, last_bit: u64) -> u64 {
-  let first_byte = (first_bit / 8) as usize;
-  let last_byte = (last_bit / 8) as usize;
-  let first_lo = (first_bit % 8) as u32;
-  let last_hi = (last_bit % 8) as u32;
-  chunk
-    .iter()
-    .enumerate()
-    .take(last_byte + 1)
-    .skip(first_byte)
-    .map(|(pos, byte)| {
-      let lo = if pos == first_byte { first_lo } else { 0 };
-      let hi = if pos == last_byte { last_hi } else { 7 };
-      u64::from((*byte & bitmap_bit_mask(lo, hi)).count_ones())
-    })
-    .sum()
+/// Reads one bit of one byte.
+#[inline]
+pub(crate) fn byte_bit(byte: u8, bit: u32) -> bool {
+  byte & (0x80 >> bit) != 0
 }
 
-/// Reads one local bit of a chunk.
+/// Writes one bit of one byte.
 #[inline]
-pub(crate) fn bitmap_chunk_bit(chunk: &[u8], bit: u64) -> bool {
-  let byte = chunk.get((bit / 8) as usize).copied().unwrap_or(0);
-  byte & (0x80 >> (bit % 8)) != 0
-}
-
-/// Writes one local bit of a chunk.
-#[inline]
-pub(crate) fn bitmap_set_chunk_bit(chunk: &mut [u8], bit: u64, value: bool) {
-  let Some(byte) = chunk.get_mut((bit / 8) as usize) else {
-    return;
-  };
-  let mask = 0x80 >> (bit % 8);
+pub(crate) fn set_byte_bit(byte: &mut u8, bit: u32, value: bool) {
+  let mask = 0x80 >> bit;
   if value {
     *byte |= mask;
   } else {
     *byte &= !mask;
   }
+}
+
+/// Byte range of one inclusive bit range, clamped to a logical length.
+///
+/// Returns `(first_bit, last_bit)` normalized against `len_bits`.
+pub(crate) fn bit_range(
+  len: usize,
+  range: Option<(i64, i64)>,
+  unit: BitUnit,
+) -> Option<(u64, u64)> {
+  let bit_cnt = u64::try_from(len).ok()?.checked_mul(8)?;
+  let (start, end) = range?;
+  // A reversed negative range is empty before any clamping; otherwise a short
+  // string could pull both ends onto byte zero and report a match there.
+  if start < 0 && end < 0 && start > end {
+    return None;
+  }
+  let total = match unit {
+    BitUnit::Byte => u64::try_from(len).ok()?,
+    BitUnit::Bit => bit_cnt,
+  };
+  let total = i64::try_from(total).ok()?;
+  if total == 0 {
+    return None;
+  }
+  let mut first = if start < 0 {
+    total.saturating_add(start)
+  } else {
+    start
+  };
+  let mut last = if end < 0 {
+    total.saturating_add(end)
+  } else {
+    end
+  };
+  first = first.max(0);
+  last = last.max(0).min(total - 1);
+  if first >= total || first > last {
+    return None;
+  }
+  let first = u64::try_from(first).ok()?;
+  let last = u64::try_from(last).ok()?;
+  match unit {
+    BitUnit::Byte => Some((first * 8, last * 8 + 7)),
+    BitUnit::Bit => Some((first, last)),
+  }
+}
+
+/// Inclusive bit range of one logical length.
+#[inline]
+pub(crate) fn full_bit_range(len: usize) -> Option<(u64, u64)> {
+  let total = u64::try_from(len).ok()?.checked_mul(8)?;
+  if total == 0 {
+    return None;
+  }
+  Some((0, total - 1))
 }

@@ -3,13 +3,14 @@
 //! A container owns one meta key plus a contiguous versioned sub-key interval
 //! for its data, secondary index, BCT bucket, counter and stream group rows.
 //! Lazy GC only has to destroy `[V{ver}, V{ver + 1})`, so `DEL` stays O(1) in
-//! the foreground regardless of container size. Strings up to 256 bytes live
-//! inline in the metadata row; larger values are split into 64 KiB chunk rows.
-//! Hashes keep a serialized metadata payload of at most 256 bytes inline and
-//! otherwise promote to one data row per field plus 64 length-counter shards
-//! and an ordered expiry index carrying field-level TTLs. Sparse bitmaps keep
-//! only their non-zero 4 KiB chunks, geo indexes reuse sorted-set score rows
-//! and HyperLogLogs pack 16,384 registers into three 4 KiB dense chunks.
+//! the foreground regardless of container size. Strings up to 64 KiB live
+//! inline in the metadata row and canonical integers take an 8-byte inline
+//! fast path; larger values are split into 64 KiB chunk rows. Hashes, sets and
+//! sorted sets keep a serialized metadata payload of at most 64 KiB inline and
+//! otherwise promote to one data row per element plus an ordered expiry or
+//! sampling index, and lazily to 64 length-counter shards. Bitmaps are plain strings, so every
+//! bit command shares the same chunk layout, while HyperLogLogs pack 16,384
+//! registers into 12 KiB carried inline in `ext_header`.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
@@ -17,8 +18,8 @@ mod bitmap;
 mod bitmap_command;
 mod bitmap_field;
 mod bitmap_op;
-mod bitmap_store;
 mod container;
+mod counter;
 mod error;
 mod gc;
 mod geo;
@@ -27,6 +28,7 @@ mod geo_search;
 mod glob;
 mod hash;
 mod hash_command;
+mod hash_external;
 mod hash_scan;
 mod hash_ttl;
 mod hll;
@@ -42,8 +44,11 @@ mod set_algebra;
 mod set_command;
 mod set_scan;
 mod store;
+mod store_ctx;
 mod string;
-mod usage;
+mod string_chunk;
+mod string_read;
+mod system_key;
 mod zset;
 mod zset_algebra;
 mod zset_bct;
@@ -54,12 +59,15 @@ mod zset_store;
 mod zset_trim;
 
 pub use bitmap::{
-  BITMAP_CHUNK_BYTES, BITMAP_MAX_BITS, BitFieldOffset, BitFieldOp, BitFieldType, BitOp,
-  BitOverflow, BitUnit, bitmap_chunk_key,
+  BITMAP_MAX_BITS, BitFieldOffset, BitFieldOp, BitFieldType, BitOp, BitOverflow, BitUnit,
 };
 pub use container::{ExpireCond, ScanCfg, ScanCursor, ScanPage};
+pub use counter::{
+  ADAPTIVE_COUNTER_SHARD_CNT, ADAPTIVE_COUNTER_SPLIT_THRESHOLD, AdaptiveCounter, CounterDelta,
+  CounterPlan, CounterShardKey, ONE_PC_MAX_MUTATION_CNT,
+};
 pub use error::{Error, Result};
-pub use gc::{GC_DELETE_BATCH, GC_RANGE_SCAN_LIMIT, GcDrain, GcTask};
+pub use gc::{GC_RANGE_SCAN_LIMIT, GcDrain, GcTask};
 pub use geo::{
   GEO_LAT_MAX, GEO_LAT_MIN, GEO_LON_MAX, GEO_LON_MIN, GeoAddCfg, GeoFrom, GeoItem, GeoPos,
   GeoResult, GeoSearchCfg, GeoShape, GeoSort, GeoUnit, geo_decode, geo_encode, geo_hash_string,
@@ -71,25 +79,33 @@ pub use hash_scan::{
 pub use hll::{HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, HLL_REG_CNT, HLL_SPARSE_MAX_BYTES};
 pub use json::{JSON_ENC_CHUNKED, JSON_ENC_INLINE, JSON_INLINE_MAX_BYTES, JsonBlobStore, JsonEdit};
 pub use key::{
-  ByteRange, CONTAINER_INLINE_MAX_BYTES, COUNTER_SHARD_CNT, INLINE_MAX_BYTES, INLINE_MAX_ITEMS,
-  JSON_TYPE_NAME, KEY_HASH_LEN, KeyValue, LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE,
-  LIST_LEN_MODE_SHARDED, STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_GC, SYS_VALKEY_GC_END,
-  SubTag, ValkeyType, chunk_key, counter_shard_key, counter_shard_of, counter_slot_key, db_end,
-  db_prefix, gc_key, gc_queue_end, gc_queue_prefix, hash_data_end, hash_data_start, hash_field_key,
-  hash_index_key, hash_index_start, key_hash8, meta_db_end, meta_db_prefix, meta_key,
-  parse_db_id_from_user_key, set_data_end, set_data_key, set_data_start, set_index_end,
-  set_index_key, set_index_seek_key, set_index_start, sub_key, tenant_end, tenant_prefix,
-  version_end, version_start,
+  ByteRange, COUNTER_SHARD_CNT, INLINE_MAX_ITEMS, JSON_TYPE_NAME, KEY_HASH_LEN, KeyValue,
+  LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE, LIST_LEN_MODE_SHARDED, STRING_CHUNK_BYTES,
+  STRING_MAX_BYTES, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END,
+  SYS_VALKEY_GC, SYS_VALKEY_GC_END, SYS_VALKEY_PREFIX_LI, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END,
+  SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, SubTag, ValkeyType, chunk_key, counter_shard_key,
+  counter_shard_of, counter_slot_key, db_end, db_prefix, gc_key, gc_queue_end, gc_queue_prefix,
+  hash_data_end, hash_data_start, hash_field_key, hash_index_key, hash_index_start, key_hash8,
+  meta_db_end, meta_db_prefix, meta_key, parse_db_id_from_user_key, set_data_end, set_data_key,
+  set_data_start, set_index_end, set_index_key, set_index_seek_key, set_index_start, sub_key,
+  tenant_end, tenant_prefix, version_end, version_start,
 };
 pub use keyspace::ValkeyKeyspace;
-pub use meta::{BCT_ENABLED_FLAG, ENCODING_MASK, ValkeyMeta, decode_meta, encode_meta};
+pub use meta::{
+  BCT_ENABLED_FLAG, ENCODING_MASK, STRING_ENC_INT64, STRING_INT64_BYTES, ValkeyMeta, decode_meta,
+  encode_meta,
+};
 pub use set::{SET_ENC_EXTERNAL, SET_ENC_INLINE};
 pub use set_scan::{
   SRandMember, SSCAN_DEFAULT_COUNT, SSCAN_MAX_COUNT, SScanCfg, SScanCursor, SScanPage,
 };
 pub use store::ValkeyStore;
+pub use store_ctx::DEFERRED_EXPIRE_MAX;
 pub use string::{Expire, SetCfg, SetOutcome};
-pub use usage::{usage_cfg, usage_key};
+pub use system_key::{
+  DbMapEntry, PUBSUB_RETENTION_MS, SHA1_LEN, db_map_decode, db_map_encode, db_map_key, func_key,
+  func_prefix, pubsub_end, pubsub_expired, pubsub_key, pubsub_key_ts, pubsub_prefix, script_key,
+};
 pub use zset::{
   ZAddCfg, ZAddOutcome, ZAggregate, ZItem, ZLexBound, ZRandMember, ZRangeBy, ZRangeCfg,
   ZRankOutcome, ZSET_BCT_LEVEL_ONE, ZSET_BCT_LEVEL_TWO, ZSET_BCT_MIN_CARD, ZSET_BCT_SHARD_CNT,

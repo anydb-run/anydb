@@ -187,8 +187,8 @@ fn extract_quarter(month: i32) -> f64 {
   let value = eval_param(&node_li, &arg_li, ExprId(2), &[Datum::Interval(interval)])
     .expect("extract quarter");
   match value.as_datum() {
-    Datum::Float8(value) => value,
-    other => panic!("expected float8, got {other:?}"),
+    Datum::Numeric(value) => value.to_f64_lossy().expect("finite numeric"),
+    other => panic!("expected numeric, got {other:?}"),
   }
 }
 

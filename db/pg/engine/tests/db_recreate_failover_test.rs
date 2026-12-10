@@ -1,0 +1,564 @@
+//! Local same-name recreation after a remote drop whose CDC event is delayed.
+
+#![cfg(feature = "mock")]
+
+use std::{
+  future::{Future, poll_fn},
+  pin::{Pin, pin},
+  rc::Rc,
+  task::Poll,
+  time::Instant,
+};
+
+use anydb_base::{
+  ColId, DatabaseId, LeaseOwnerId, NodeId, RoleId, SchemaId, SqlType, TableId, TenantId,
+  TierPolicy, TimeoutBudget, TimeoutCeiling, Tso, tso_physical_ms,
+};
+use anydb_catalog::{
+  ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, NodeLease, ReplicaIdentity, TableExtList,
+  TableMeta, node_lease_key, schema_ver_key,
+};
+use anydb_cdc::InvalidationKey;
+use anydb_engine_spi::SessionIdentity;
+use anydb_kv::{
+  MutationEntry,
+  rpc::{KvTxnRpc, PrewriteReq},
+};
+use anydb_pg_engine::{
+  EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup, engine::seed_id,
+};
+use anydb_pg_proto::{PgResult, SqlSessionSpi};
+use anydb_runtime::AnyDbConfig;
+use anydb_tenant::tenant_key;
+use hio::MockRuntime;
+use hio_sync::AbortSource;
+
+type TestResult = Result<(), String>;
+
+fn sql<T>(out: PgResult<T>) -> Result<T, String> {
+  out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
+}
+
+async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), String> {
+  let abort = AbortSource::new();
+  let token = abort.token();
+  let _ = sql(
+    session
+      .execute_simple(batch, TimeoutBudget::empty(), &token)
+      .await,
+  )?;
+  Ok(())
+}
+
+async fn poll_once<F: Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
+  poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
+}
+
+async fn poll_ready<F: Future>(mut fut: Pin<&mut F>) -> F::Output {
+  poll_fn(|cx| fut.as_mut().poll(cx)).await
+}
+
+fn session_identity(
+  tenant: &anydb_tenant::TenantMeta,
+  db: &anydb_catalog::DatabaseMeta,
+  role: &anydb_tenant::TenantRole,
+) -> SessionIdentity {
+  auth_lookup(tenant.clone(), db.clone(), role.clone()).identity
+}
+
+fn table_meta(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  table_id: u64,
+  phys: i64,
+  name: &str,
+) -> TableMeta {
+  TableMeta {
+    tenant_id,
+    db_id,
+    schema_id: SchemaId::new(1),
+    table_id: TableId::new(table_id),
+    name: name.into(),
+    pg_oid: FIRST_USER_OID + u32::try_from(table_id).unwrap_or(0),
+    phys_table_id: phys,
+    scope_id: None,
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: 1,
+    identity_col: Some(ColId::new(1)),
+    column_li: vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
+    constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  }
+}
+
+#[test]
+fn local_recreate_evicts_old_generation_and_ignores_delayed_drop() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    let (tenant, db, role) = engine
+      .seed(
+        "recreate_local",
+        "postgres",
+        "admin",
+        TimeoutCeiling::default(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    let tenant_id = tenant.tenant_id;
+    let db_id = db.db_id;
+    let auth = session_identity(&tenant, &db, &role);
+    let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    exec_all(&mut sess, "CREATE TABLE ghost(id bigint PRIMARY KEY)").await?;
+    assert!(
+      engine
+        .dir
+        .borrow()
+        .table(tenant_id, db_id, "ghost")
+        .is_some()
+    );
+
+    // The remote node dropped the database but its CDC event has not arrived.
+    let drop_ts = engine
+      .catalog
+      .delete_database_ts(tenant_id, db_id, TimeoutBudget::empty())
+      .await
+      .map_err(|err| err.to_string())?;
+    assert!(
+      engine
+        .dir
+        .borrow()
+        .table(tenant_id, db_id, "ghost")
+        .is_some(),
+      "the local view must still hold the old generation before the drop event"
+    );
+
+    let recreated = engine
+      .create_database_budget(
+        tenant_id,
+        db.name.as_str(),
+        role.role_id,
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    assert_eq!(recreated.db_id, db_id);
+    assert!(
+      engine
+        .dir
+        .borrow()
+        .table(tenant_id, db_id, "ghost")
+        .is_none(),
+      "the old generation objects must be evicted before the new database is written"
+    );
+    assert!(
+      engine
+        .dir
+        .borrow()
+        .schema(tenant_id, db_id, "public")
+        .is_some(),
+      "the recreated database must own a clean public schema"
+    );
+
+    // The delayed drop is causally older than the recreation and must be skipped.
+    let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::DatabaseDropped { tenant_id, db_id },
+      drop_ts,
+    ));
+    assert!(
+      engine
+        .dir
+        .borrow()
+        .schema(tenant_id, db_id, "public")
+        .is_some(),
+      "a delayed drop must not erase the recreated public schema"
+    );
+    Ok(())
+  }))
+}
+
+#[test]
+fn ensure_database_evicts_old_generation_seen_by_a_sibling_core() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let node_a = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    let (tenant, db, role) = node_a
+      .seed(
+        "recreate_sibling",
+        "postgres",
+        "admin",
+        TimeoutCeiling::default(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    let tenant_id = tenant.tenant_id;
+    let db_id = db.db_id;
+    let auth = session_identity(&tenant, &db, &role);
+    let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
+    exec_all(&mut sess_a, "CREATE TABLE ghost(id bigint PRIMARY KEY)").await?;
+
+    // A sibling core loads the same database before the remote drop.
+    let node_b = Rc::new(node_a.clone_mock(&cfg).map_err(|err| err.to_string())?);
+    node_b
+      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
+      .await
+      .map_err(|err| err.to_string())?;
+    assert!(
+      node_b
+        .dir
+        .borrow()
+        .table(tenant_id, db_id, "ghost")
+        .is_some(),
+      "the sibling core must have loaded the first generation"
+    );
+    // A sibling DDL fills that core's L1 descriptor cache with the old
+    // generation, which the recreation below must not inherit.
+    let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
+    exec_all(&mut sess_b, "CREATE TABLE sibling(id bigint PRIMARY KEY)").await?;
+    assert!(
+      !node_b.catalog.cache().is_empty(),
+      "the sibling DDL must populate the L1 table cache"
+    );
+
+    // Drop and recreate only in storage (through node A), while node B keeps
+    // its stale first-generation view until its own ensure call.
+    let drop_ts = node_a
+      .catalog
+      .delete_database_ts(tenant_id, db_id, TimeoutBudget::empty())
+      .await
+      .map_err(|err| err.to_string())?;
+    let recreated = node_a
+      .create_database_budget(
+        tenant_id,
+        db.name.as_str(),
+        role.role_id,
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    assert_eq!(recreated.db_id, db_id);
+
+    let restored = node_b
+      .ensure_database(tenant_id, db.name.as_str(), role.role_id)
+      .await
+      .map_err(|err| err.to_string())?;
+    assert_eq!(restored.db_id, db_id);
+    assert!(
+      node_b.catalog.cache().is_empty(),
+      "recreating the database must evict cached descriptors of the old generation"
+    );
+    assert!(
+      node_b
+        .dir
+        .borrow()
+        .table(tenant_id, db_id, "ghost")
+        .is_none(),
+      "ensure_database must evict the previous generation before restoring metadata"
+    );
+    node_b
+      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
+      .await
+      .map_err(|err| err.to_string())?;
+    assert!(
+      node_b
+        .dir
+        .borrow()
+        .schema(tenant_id, db_id, "public")
+        .is_some(),
+      "the recreated database must load its own public schema"
+    );
+
+    let _ = node_b.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::DatabaseDropped { tenant_id, db_id },
+      drop_ts,
+    ));
+    assert!(
+      node_b
+        .dir
+        .borrow()
+        .schema(tenant_id, db_id, "public")
+        .is_some(),
+      "the delayed drop must not evict the recreated database on the sibling core"
+    );
+    Ok(())
+  }))
+}
+
+#[test]
+fn older_same_generation_load_does_not_overwrite_a_newer_snapshot() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    let (tenant, db, _role) = engine
+      .seed(
+        "recreate_race",
+        "postgres",
+        "admin",
+        TimeoutCeiling::default(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    let tenant_id = tenant.tenant_id;
+    let db_id = db.db_id;
+    engine
+      .catalog
+      .register_table_with_ext(
+        &table_meta(tenant_id, db_id, 4, FIRST_USER_PHYS_TABLE_ID, "t1"),
+        1,
+        &TableExtList::default(),
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+
+    // Load A reads its snapshot and parks before publishing.
+    let mut load_a = pin!(engine.ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty()));
+    assert!(poll_once(load_a.as_mut()).await.is_pending());
+
+    // A newer DDL commits and load B publishes a snapshot that contains it.
+    engine
+      .catalog
+      .register_table_with_ext(
+        &table_meta(tenant_id, db_id, 5, FIRST_USER_PHYS_TABLE_ID + 1, "t2"),
+        1,
+        &TableExtList::default(),
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    assert!(
+      engine
+        .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
+        .await
+        .map_err(|err| err.to_string())?
+    );
+    assert!(engine.dir.borrow().table(tenant_id, db_id, "t2").is_some());
+
+    // The older snapshot must be discarded instead of rolling the view back.
+    poll_ready(load_a.as_mut())
+      .await
+      .map_err(|err| err.to_string())?;
+    assert!(
+      engine.dir.borrow().table(tenant_id, db_id, "t2").is_some(),
+      "an older concurrent snapshot must not overwrite the newer published view"
+    );
+    assert!(engine.dir.borrow().table(tenant_id, db_id, "t1").is_some());
+    Ok(())
+  }))
+}
+
+#[test]
+fn drop_database_sql_removes_rows_and_evicts_the_scope() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    let (tenant, db, role) = engine
+      .seed("drop_sql", "postgres", "admin", TimeoutCeiling::default())
+      .await
+      .map_err(|err| err.to_string())?;
+    let tenant_id = tenant.tenant_id;
+    let auth = session_identity(&tenant, &db, &role);
+    let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    exec_all(&mut sess, "CREATE DATABASE scratch").await?;
+    let scratch_id = DatabaseId::new(seed_id(&format!("{}.db", tenant_id.get()), "scratch"));
+    assert!(
+      engine
+        .catalog
+        .get_database(tenant_id, scratch_id, TimeoutBudget::empty())
+        .await
+        .map_err(|err| err.to_string())?
+        .is_some()
+    );
+    exec_all(&mut sess, "DROP DATABASE scratch").await?;
+    assert!(
+      engine
+        .catalog
+        .get_database(tenant_id, scratch_id, TimeoutBudget::empty())
+        .await
+        .map_err(|err| err.to_string())?
+        .is_none(),
+      "the descriptor must be gone after DROP DATABASE"
+    );
+    assert!(
+      engine
+        .dir
+        .borrow()
+        .database_meta(tenant_id, scratch_id)
+        .is_none(),
+      "the dropped scope must be evicted locally"
+    );
+    Ok(())
+  }))
+}
+
+#[test]
+fn failed_rollback_keeps_the_existence_fence() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    let (tenant, db, role) = engine
+      .seed(
+        "rollback_fence",
+        "postgres",
+        "admin",
+        TimeoutCeiling::default(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    let tenant_id = tenant.tenant_id;
+    let auth = session_identity(&tenant, &db, &role);
+    let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    exec_all(&mut sess, "CREATE ROLE rollback_owner LOGIN").await?;
+
+    let name = "rollback_db";
+    let db_id = DatabaseId::new(seed_id(&format!("{}.db", tenant_id.get()), name));
+    let stale_ts = engine.tso.tso().await.map_err(|err| err.to_string())?;
+    // A foreign owner holds live locks on the tenant row and on the new
+    // database's schema-version row. The first makes the owner update fail, the
+    // second makes the rollback deletion fail, so the descriptor row survives.
+    let lock_ts = engine.tso.tso().await.map_err(|err| err.to_string())?;
+    let lock_key_li = [
+      tenant_key(tenant_id),
+      schema_ver_key(tenant_id.get(), db_id.get()),
+    ];
+    {
+      let backend = engine.kv_backend();
+      let client = backend
+        .mock_client()
+        .ok_or("expected a mock-backed engine")?;
+      client
+        .prewrite(PrewriteReq {
+          mutation_li: Rc::new(
+            lock_key_li
+              .iter()
+              .map(|key| MutationEntry::lock(key))
+              .collect(),
+          ),
+          primary: lock_key_li[0].clone(),
+          secondary_li: Vec::new(),
+          start_ts: lock_ts,
+          lock_ttl: 60_000,
+          txn_size: u64::try_from(lock_key_li.len()).map_err(|err| err.to_string())?,
+          min_commit_ts: 0,
+          try_one_pc: false,
+          use_async_commit: false,
+          max_commit_ts: 0,
+          for_update_ts: 0,
+          txn_source: 0,
+          budget: TimeoutBudget::empty(),
+          now: Instant::now(),
+          request_source: None,
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+    }
+
+    let out = exec_all(
+      &mut sess,
+      "CREATE DATABASE rollback_db OWNER rollback_owner",
+    )
+    .await;
+    assert!(
+      out.is_err(),
+      "the foreign tenant-row lock must fail the owner update"
+    );
+    assert!(
+      engine
+        .catalog
+        .get_database(tenant_id, db_id, TimeoutBudget::empty())
+        .await
+        .map_err(|err| err.to_string())?
+        .is_some(),
+      "the descriptor row must survive the failed rollback deletion"
+    );
+
+    // A delayed drop at a timestamp older than the creation must stay causally
+    // stale. It would advance the scope epoch if the failed rollback had zeroed
+    // `exist_ts`.
+    let epoch = engine.db_epoch(tenant_id, db_id);
+    let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::DatabaseDropped { tenant_id, db_id },
+      Tso::new(stale_ts),
+    ));
+    assert_eq!(
+      engine.db_epoch(tenant_id, db_id),
+      epoch,
+      "a stale drop must not evict the database whose failed rollback kept its existence fence"
+    );
+    Ok(())
+  }))
+}
+
+#[test]
+fn uncommitted_node_lease_does_not_fake_liveness() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    engine
+      .publish_node_lease(TimeoutBudget::empty())
+      .await
+      .map_err(|err| err.to_string())?;
+    let node_id = u64::from(engine.node_id);
+    assert!(
+      engine
+        .cluster_view
+        .borrow()
+        .node_lease_li
+        .iter()
+        .any(|lease| lease.node_id.get() == node_id),
+      "a committed heartbeat must be visible in the cluster view"
+    );
+
+    // Another incarnation took over this node id while this core was paused.
+    let ts = engine.tso.tso().await.map_err(|err| err.to_string())?;
+    let stolen = NodeLease {
+      node_id: NodeId::new(node_id).ok_or("zero node id")?,
+      owner_id: LeaseOwnerId::new([0x5A; 16]),
+      expire_ts_ms: tso_physical_ms(ts).saturating_add(60_000),
+      applied_schema_ver: 0,
+      oldest_active_start_ts: 0,
+    };
+    engine
+      .catalog
+      .put_raw(
+        &node_lease_key(node_id),
+        &stolen.encode(),
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+
+    engine
+      .publish_node_lease(TimeoutBudget::empty())
+      .await
+      .map_err(|err| err.to_string())?;
+    assert!(
+      !engine.schema_validator_live(),
+      "a heartbeat that was not committed must not keep the local proof alive"
+    );
+    assert!(
+      engine
+        .cluster_view
+        .borrow()
+        .node_lease_li
+        .iter()
+        .all(|lease| lease.node_id.get() != node_id),
+      "the cluster view must drop this node's stale observation"
+    );
+    Ok(())
+  }))
+}

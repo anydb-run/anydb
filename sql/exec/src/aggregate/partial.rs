@@ -263,7 +263,23 @@ fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
       continue;
     }
     if let Some(slot) = state.state_li.get_mut(agg_index) {
-      if agg.func == AggFunc::StringAgg {
+      if matches!(agg.func, AggFunc::PercentileCont | AggFunc::PercentileDisc) {
+        let Some(fraction_expr) = &agg.delim else {
+          return Err(Error::Invalid("percentile requires a fraction argument"));
+        };
+        let fraction = if has_bound {
+          fraction_expr.eval_with_col_li_in(row, col_slice, ctx)?
+        } else {
+          fraction_expr.eval_in(row, ctx)?
+        };
+        // A SQL `NULL` fraction yields a `NULL` result, not a type error.
+        let fraction = if fraction.is_null() {
+          None
+        } else {
+          Some(to_f64(&fraction)?)
+        };
+        slot.feed_percentile(value.as_ref(), fraction)?;
+      } else if agg.func == AggFunc::StringAgg {
         let delim = match &agg.delim {
           Some(delim_expr) => {
             let delim_val = if has_bound {
@@ -369,6 +385,79 @@ fn group_value_li(row: &[OwnedDatum], set: &[usize]) -> Result<Vec<OwnedDatum>> 
     out.push(row.get(*col).cloned().unwrap_or(OwnedDatum::Null));
   }
   Ok(out)
+}
+
+/// Evaluates a percentile direct argument that does not read the group row.
+///
+/// A correlated fraction is rewritten to a column reference and cannot be
+/// evaluated against an empty row; the per-row path already records it, so
+/// `None` means "not evaluable here" rather than an error.
+fn absent_fraction<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  expr: &ScalarExpr,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<Option<Option<f64>>> {
+  let value = match expr.eval_in(&[], ctx) {
+    Ok(value) => value,
+    Err(Error::UnresolvedSlot(_)) => return Ok(None),
+    Err(error) => return Err(error),
+  };
+  Ok(Some(if value.is_null() {
+    None
+  } else {
+    Some(to_f64(&value)?)
+  }))
+}
+
+/// Validates the direct fraction of an empty ordered-set percentile group.
+///
+/// The direct argument is a group-level constant, so a global aggregate over
+/// zero rows still reports an out-of-range or `NaN` fraction. A fraction that
+/// references a group column is skipped because only the per-row path can
+/// evaluate it.
+pub(crate) fn init_empty_percentile<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  agg_li: &[AggSpec],
+  state: &mut GroupState,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<()> {
+  for (index, agg) in agg_li.iter().enumerate() {
+    if !matches!(agg.func, AggFunc::PercentileCont | AggFunc::PercentileDisc) {
+      continue;
+    }
+    let Some(expr) = &agg.delim else {
+      continue;
+    };
+    let Some(fraction) = absent_fraction(expr, ctx)? else {
+      continue;
+    };
+    if let Some(slot) = state.state_li.get_mut(index) {
+      slot.set_percentile_fraction(fraction)?;
+    }
+  }
+  Ok(())
+}
+
+/// Validates the direct fraction of a percentile group whose `FILTER` clause
+/// removed every input row.
+///
+/// PostgreSQL checks the direct argument range even when no row reaches the
+/// aggregate. A fraction that references a group column is skipped because
+/// only the per-row path can evaluate it; the empty result stays `NULL`.
+pub(crate) fn check_filtered_percentile<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  agg: &AggSpec,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<()> {
+  let Some(expr) = &agg.delim else {
+    return Ok(());
+  };
+  let Some(Some(fraction)) = absent_fraction(expr, ctx)? else {
+    return Ok(());
+  };
+  if !(0.0..=1.0).contains(&fraction) {
+    return Err(Error::Invalid(
+      "percentile value is not between 0 and 1",
+    ));
+  }
+  Ok(())
 }
 
 fn to_f64(value: &OwnedDatum) -> Result<f64> {

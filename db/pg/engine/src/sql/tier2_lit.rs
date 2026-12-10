@@ -9,7 +9,9 @@ use anydb_plpgsql::{
 };
 use hipstr::LocalHipStr;
 
-use super::{exec_bridge::internal, prelude::value_type, text::starts_with_ci, *};
+use super::{
+  exec_bridge::internal, param::datum_from_text, prelude::value_type, text::starts_with_ci, *,
+};
 use crate::{
   pl_host::EmbedRoutineHost,
   tier2::{SqlCallArgs, SqlRoutine},
@@ -660,5 +662,49 @@ impl<B: KvClient> EmbedSqlSession<B> {
     self.cursor.clear();
     self.txn_start = None;
     self.txn_state = TransactionStatus::Idle;
+  }
+}
+
+impl<B: KvClient> EmbedSqlSession<B> {
+  /// Converts the first row left by [`Self::eval_routine_arg_li`] into datums.
+  pub(super) fn take_eval_output(&mut self) -> Vec<OwnedDatum> {
+    let col_cnt = self.col_ty_li.len();
+    let mut out = Vec::with_capacity(col_cnt);
+    for idx in 0..col_cnt {
+      let ty = self.col_ty_li.get(idx).copied().unwrap_or(SqlType::Text);
+      let value = match self.out_flat_span_li.get(idx).copied() {
+        Some((start, len)) if start != FLAT_NULL_START => self
+          .out_flat_buf
+          .get(start as usize..(start as usize).saturating_add(len as usize))
+          .map_or(OwnedDatum::Null, |raw| datum_from_text(ty, raw)),
+        Some(_) => OwnedDatum::Null,
+        None => self
+          .out_row_li
+          .first()
+          .and_then(|row| row.get(idx))
+          .and_then(|cell| cell.as_deref())
+          .map_or(OwnedDatum::Null, |raw| datum_from_text(ty, raw)),
+      };
+      out.push(value);
+    }
+    // The evaluation result belongs to the argument list only: clear every
+    // buffer so `CALL` keeps its command tag and `SELECT fn(...)` renders the
+    // routine's return value instead of the evaluated argument row.
+    self.reset_output();
+    out
+  }
+
+  /// Returns the effective session `search_path`, expanding `$user` to the role name.
+  pub(super) fn expanded_search_path(&self) -> Vec<String> {
+    util::effective_search_path(Some(&self.guc))
+      .into_iter()
+      .map(|entry| {
+        if entry == "$user" {
+          self.auth.role_name.as_str().to_owned()
+        } else {
+          entry
+        }
+      })
+      .collect()
   }
 }

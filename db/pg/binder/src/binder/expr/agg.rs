@@ -62,6 +62,7 @@ impl<C: CatalogView> Binder<'_, C> {
         _ => {}
       }
     }
+    let ordered_set = matches!(func, AggFunc::PercentileCont | AggFunc::PercentileDisc);
     let (min_arg, max_arg) = match func {
       AggFunc::Count => (0, 1),
       AggFunc::StringAgg | AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg => (2, 2),
@@ -79,8 +80,47 @@ impl<C: CatalogView> Binder<'_, C> {
         name: String::from("aggregate"),
       });
     }
+    let mut within_group_dir = None;
     let (arg, delim) = match func {
       AggFunc::Count => (arg_item_li.first().copied().flatten(), None),
+      AggFunc::PercentileCont | AggFunc::PercentileDisc => {
+        if modifier.distinct {
+          return Err(Error::Unsupported(
+            "DISTINCT is not implemented for ordered-set aggregates",
+          ));
+        }
+        let mut order_item = None;
+        for &item_id in arena.list_slice(modifier.order_li) {
+          let Node::OrderBy(item) = arena.node(item_id) else {
+            continue;
+          };
+          if order_item.replace(item).is_some() {
+            return Err(Error::Unsupported(
+              "ordered-set aggregates accept one ordering expression",
+            ));
+          }
+        }
+        let Some(item) = order_item else {
+          return Err(Error::UndefinedFunction {
+            name: String::from(func.name()),
+            arg_li: self.arg_name_li(arena, arg_li),
+          });
+        };
+        let order_key = self.bind_order_item(arena, item)?;
+        within_group_dir = Some(order_key.dir);
+        let value = order_key.expr;
+        // PostgreSQL has double-precision and interval overloads for
+        // `percentile_cont`; every other numeric input is cast to `float8`.
+        let value =
+          if func == AggFunc::PercentileCont && self.ty_of(value).sql_type != SqlType::Interval {
+            self.cast_expr(value, SqlType::Float8, CastContext::Assignment)?
+          } else {
+            value
+          };
+        let fraction = self.aggregate_value(arena, arg_li, &arg_item_li, 0, func)?;
+        let fraction = self.coerce_numeric(fraction)?;
+        (Some(value), Some(fraction))
+      }
       AggFunc::StringAgg => {
         let value = self.aggregate_value(arena, arg_li, &arg_item_li, 0, func)?;
         let value = self.cast_expr(value, SqlType::Text, CastContext::Assignment)?;
@@ -159,14 +199,32 @@ impl<C: CatalogView> Binder<'_, C> {
       AggFunc::StringAgg => SqlType::Text,
       AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
       AggFunc::JsonAgg | AggFunc::JsonObjectAgg => SqlType::Json,
+      AggFunc::PercentileCont => {
+        if arg_ty.sql_type == SqlType::Interval {
+          SqlType::Interval
+        } else {
+          SqlType::Float8
+        }
+      }
+      AggFunc::PercentileDisc => {
+        if arg_ty.sql_type == SqlType::Unknown {
+          SqlType::Text
+        } else {
+          arg_ty.sql_type
+        }
+      }
     };
     let order_start = self.plan.mark_sort_key();
-    for &item_id in arena.list_slice(modifier.order_li) {
-      let Node::OrderBy(item) = arena.node(item_id) else {
-        continue;
-      };
-      let key = self.bind_order_item(arena, item)?;
-      self.plan.push_sort_key(key)?;
+    // An ordered-set aggregate sorts the collected values itself, so its
+    // `WITHIN GROUP` key is not a regular aggregate-local sort key.
+    if !ordered_set {
+      for &item_id in arena.list_slice(modifier.order_li) {
+        let Node::OrderBy(item) = arena.node(item_id) else {
+          continue;
+        };
+        let key = self.bind_order_item(arena, item)?;
+        self.plan.push_sort_key(key)?;
+      }
     }
     let order_li = self.plan.sort_range_tail(order_start)?;
     let item = AggItem {
@@ -176,6 +234,7 @@ impl<C: CatalogView> Binder<'_, C> {
       distinct: modifier.distinct,
       filter,
       order_li,
+      within_group_dir,
     };
     let index = self.plan.push_agg_item(item)?;
     self.record_agg(index)?;
@@ -586,47 +645,6 @@ impl<C: CatalogView> Binder<'_, C> {
       },
     )
   }
-
-  pub(super) fn contains_aggregate(&self, id: ExprId) -> bool {
-    let Some(node) = self.plan.expr_node_li.get(id.index()) else {
-      return false;
-    };
-    match node {
-      ExprNode::Param(slot) => matches!(
-        self.plan.slot_li.get(*slot as usize),
-        Some(Slot::Aggregate(_))
-      ),
-      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
-        self.contains_aggregate(*arg)
-      }
-      ExprNode::Binary { left, right, .. }
-      | ExprNode::And(left, right)
-      | ExprNode::Or(left, right)
-      | ExprNode::IsDistinct { left, right, .. }
-      | ExprNode::NullIf(left, right) => {
-        self.contains_aggregate(*left) || self.contains_aggregate(*right)
-      }
-      ExprNode::Case { when_li, default } => {
-        (when_li.start..when_li.end).any(|index| {
-          self
-            .plan
-            .expr_arg_li
-            .get(index as usize)
-            .is_some_and(|arg| self.contains_aggregate(*arg))
-        }) || self.contains_aggregate(*default)
-      }
-      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
-        (range.start..range.end).any(|index| {
-          self
-            .plan
-            .expr_arg_li
-            .get(index as usize)
-            .is_some_and(|arg| self.contains_aggregate(*arg))
-        })
-      }
-      _ => false,
-    }
-  }
 }
 
 /// Resolves a window function name.
@@ -640,7 +658,11 @@ pub(super) fn window_func(name: &str) -> Option<WindowFunc> {
     "ntile" => WindowFunc::Ntile,
     "lag" => WindowFunc::Lag,
     "lead" => WindowFunc::Lead,
-    other => WindowFunc::Aggregate(AggFunc::from_name(other)?),
+    other => match AggFunc::from_name(other)? {
+      // Ordered-set aggregates only exist in the grouped form.
+      AggFunc::PercentileCont | AggFunc::PercentileDisc => return None,
+      func => WindowFunc::Aggregate(func),
+    },
   })
 }
 
