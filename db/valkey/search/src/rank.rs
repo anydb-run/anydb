@@ -134,7 +134,7 @@ async fn load_doc_vector_map<B: KvClient + Clone + 'static>(
       .field_li
       .get(*field_id as usize)
       .ok_or_else(|| Error::Schema(Box::from("field id out of range")))?;
-    let (gin, _) = index.gin(*field_id, spec)?;
+    let gin = index.gin(*field_id, spec)?;
     let key_space = gin.key();
     let key_li: Vec<Vec<u8>> = node_li
       .iter()
@@ -165,7 +165,7 @@ async fn document_freq_map<B: KvClient + Clone + 'static>(
         .field_li
         .get(*field_id as usize)
         .ok_or_else(|| Error::Schema(Box::from("field id out of range")))?;
-      let (gin, _) = index.gin(*field_id, spec)?;
+      let gin = index.gin(*field_id, spec)?;
       let mut store = TxnGinStore::new(&mut *txn);
       if let Some(prefix) = &leaf.prefix
         && let Entry::Vacant(entry) = out.entry((*field_id, prefix.clone()))

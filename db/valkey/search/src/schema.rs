@@ -1,11 +1,12 @@
 //! `FT.CREATE` schema registry: field types, prefixes, attributes and paths.
 
 use anydb_fts_core::TsConfig;
+use anydb_index::VectorMetric;
 
 use crate::{
   arg::ArgReader,
   error::{Error, Result},
-  vector::{VectorAlgo, VectorMetric},
+  vector::{VectorAlgo, parse_vector_metric},
 };
 
 /// Maximum accepted vector dimension.
@@ -587,7 +588,7 @@ fn parse_vector_field(
       );
     } else if attr.eq_ignore_ascii_case("DISTANCE_METRIC") {
       metric = Some(
-        VectorMetric::from_name(value)
+        parse_vector_metric(value)
           .ok_or_else(|| Error::Schema(Box::from("unknown distance metric")))?,
       );
     } else if attr.eq_ignore_ascii_case("EF_RUNTIME") {

@@ -1,9 +1,10 @@
 mod common;
 
 use anydb_fts_core::TsConfig;
+use anydb_index::VectorMetric;
 use anydb_valkey_search::{
   Document, Error, FieldKind, FieldSource, IndexSchema, JsonStep, OnKind, ParamBag, SearchEngine,
-  VectorAlgo, VectorMetric,
+  VectorAlgo,
 };
 use common::{Fixture, block_on};
 

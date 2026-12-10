@@ -3,16 +3,17 @@
 use std::collections::BTreeMap;
 
 use anydb_fts_core::TsConfig;
+use anydb_index::VectorMetric;
 
 use crate::{
-  codec::{Reader, put_f32, put_raw, put_str, put_u32, put_u64},
+  codec::{Reader, put_f32, put_raw, put_str, put_u32, put_u64, read_key, read_str},
   document::FieldValue,
   error::{Error, Result},
   schema::{FieldKind, FieldSource, FieldSpec, IndexSchema, JsonStep, OnKind},
-  vector::{VectorAlgo, VectorMetric, decode_vector_raw, encode_vector},
+  vector::{VectorAlgo, decode_vector_raw, encode_vector},
 };
 
-const SCHEMA_VERSION: u8 = 2;
+const SCHEMA_VERSION: u8 = 3;
 const MAX_TS_CONFIG_CODE: u8 = 16;
 
 /// One persisted index definition.
@@ -20,6 +21,8 @@ const MAX_TS_CONFIG_CODE: u8 = 16;
 pub struct IndexRecord {
   /// Cluster-unique index id allocated at creation.
   pub index_id: u64,
+  /// Cluster-unique container version owning every data row of this index.
+  pub index_version: u64,
   /// Declared schema.
   pub schema: IndexSchema,
 }
@@ -28,8 +31,9 @@ impl IndexRecord {
   /// Encodes the definition row.
   #[must_use]
   pub fn encode(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
+    let mut out = Vec::with_capacity(72);
     put_u64(&mut out, self.index_id);
+    put_u64(&mut out, self.index_version);
     encode_schema(&self.schema, &mut out);
     out
   }
@@ -38,11 +42,16 @@ impl IndexRecord {
   pub fn decode(raw: &[u8]) -> Result<Self> {
     let mut reader = Reader::new(raw);
     let index_id = reader.u64()?;
+    let index_version = reader.u64()?;
     let schema = decode_schema(&mut reader)?;
-    if !reader.done() {
+    if !reader.is_empty() {
       return Err(Error::Corrupt(Box::from("index record trailing bytes")));
     }
-    Ok(Self { index_id, schema })
+    Ok(Self {
+      index_id,
+      index_version,
+      schema,
+    })
   }
 }
 
@@ -79,15 +88,15 @@ impl StoredDoc {
   pub fn decode(raw: &[u8]) -> Result<Self> {
     let mut reader = Reader::new(raw);
     let doc_id = reader.u64()?;
-    let key = reader.key()?;
+    let key = read_key(&mut reader)?;
     let cnt = reader.u32()?;
     let mut field_map = BTreeMap::new();
     for _ in 0..cnt {
-      let name = reader.str()?;
+      let name = read_str(&mut reader)?;
       let value = decode_field_value(&mut reader)?;
       field_map.insert(name, value);
     }
-    if !reader.done() {
+    if !reader.is_empty() {
       return Err(Error::Corrupt(Box::from("document row trailing bytes")));
     }
     Ok(Self {
@@ -124,8 +133,8 @@ pub(crate) fn encode_field_value(value: &FieldValue, out: &mut Vec<u8>) {
 /// Decodes one typed field value.
 pub(crate) fn decode_field_value(reader: &mut Reader<'_>) -> Result<FieldValue> {
   match reader.u8()? {
-    b'T' => Ok(FieldValue::Text(reader.str()?)),
-    b'G' => Ok(FieldValue::Tag(reader.str()?)),
+    b'T' => Ok(FieldValue::Text(read_str(reader)?)),
+    b'G' => Ok(FieldValue::Tag(read_str(reader)?)),
     b'N' => Ok(FieldValue::Number(f64::from_bits(reader.u64()?))),
     b'V' => {
       let cnt = usize::try_from(reader.u32()?)
@@ -178,7 +187,7 @@ pub fn decode_stat(raw: &[u8]) -> Result<(u64, u64)> {
   let mut reader = Reader::new(raw);
   let doc_cnt = reader.u64()?;
   let total_len = reader.u64()?;
-  if !reader.done() {
+  if !reader.is_empty() {
     return Err(Error::Corrupt(Box::from("statistics trailing bytes")));
   }
   Ok((doc_cnt, total_len))
@@ -234,11 +243,7 @@ fn encode_schema(schema: &IndexSchema, out: &mut Vec<u8>) {
           VectorAlgo::Hnsw => 1,
         });
         put_u32(out, u32::try_from(*dim).unwrap_or(u32::MAX));
-        out.push(match metric {
-          VectorMetric::Cosine => 0,
-          VectorMetric::L2 => 1,
-          VectorMetric::Ip => 2,
-        });
+        out.push(metric_code(*metric));
         put_u32(out, u32::try_from(*m).unwrap_or(u32::MAX));
         put_u32(out, u32::try_from(*ef_construction).unwrap_or(u32::MAX));
         put_u32(out, u32::try_from(*ef_runtime).unwrap_or(u32::MAX));
@@ -274,7 +279,7 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<IndexSchema> {
   if reader.u8()? != SCHEMA_VERSION {
     return Err(Error::Corrupt(Box::from("schema version")));
   }
-  let name = reader.str()?;
+  let name = read_str(reader)?;
   let on = match reader.u8()? {
     0 => OnKind::Hash,
     1 => OnKind::Json,
@@ -283,19 +288,19 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<IndexSchema> {
   let prefix_cnt = reader.u32()?;
   let mut prefix_li = Vec::with_capacity(prefix_cnt as usize);
   for _ in 0..prefix_cnt {
-    prefix_li.push(reader.key()?);
+    prefix_li.push(read_key(&mut *reader)?);
   }
   let tokenizer = config_from_code(reader.u8()?)?;
   let field_cnt = reader.u32()?;
   let mut field_li = Vec::with_capacity(field_cnt as usize);
   for _ in 0..field_cnt {
-    let name = reader.str()?;
+    let name = read_str(&mut *reader)?;
     let kind = match reader.u8()? {
       0 => FieldKind::Text {
         weight: reader.f32()?,
       },
       1 => FieldKind::Tag {
-        separator: reader.str()?,
+        separator: read_str(&mut *reader)?,
         case_sensitive: reader.u8()? != 0,
       },
       2 => FieldKind::Numeric,
@@ -306,12 +311,7 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<IndexSchema> {
           _ => return Err(Error::Corrupt(Box::from("vector algorithm"))),
         },
         dim: reader.u32()? as usize,
-        metric: match reader.u8()? {
-          0 => VectorMetric::Cosine,
-          1 => VectorMetric::L2,
-          2 => VectorMetric::Ip,
-          _ => return Err(Error::Corrupt(Box::from("vector metric"))),
-        },
+        metric: metric_from_code(reader.u8()?)?,
         m: reader.u32()? as usize,
         ef_construction: reader.u32()? as usize,
         ef_runtime: reader.u32()? as usize,
@@ -325,7 +325,7 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<IndexSchema> {
         let mut step_li = Vec::with_capacity(cnt as usize);
         for _ in 0..cnt {
           match reader.u8()? {
-            0 => step_li.push(JsonStep::Key(reader.str()?)),
+            0 => step_li.push(JsonStep::Key(read_str(&mut *reader)?)),
             1 => step_li.push(JsonStep::Index(reader.u64()? as usize)),
             _ => return Err(Error::Corrupt(Box::from("json step"))),
           }
@@ -349,6 +349,25 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<IndexSchema> {
   schema.prefix_li = prefix_li;
   schema.field_li = field_li;
   Ok(schema)
+}
+
+/// Maps one distance metric onto its stable code.
+const fn metric_code(metric: VectorMetric) -> u8 {
+  match metric {
+    VectorMetric::L2 => 0,
+    VectorMetric::Cosine => 1,
+    VectorMetric::InnerProduct => 2,
+  }
+}
+
+/// Decodes one distance metric code.
+fn metric_from_code(code: u8) -> Result<VectorMetric> {
+  match code {
+    0 => Ok(VectorMetric::L2),
+    1 => Ok(VectorMetric::Cosine),
+    2 => Ok(VectorMetric::InnerProduct),
+    _ => Err(Error::Corrupt(Box::from("vector metric"))),
+  }
 }
 
 /// Maps one tokenizer configuration onto its stable code.

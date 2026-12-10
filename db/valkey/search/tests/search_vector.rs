@@ -1,8 +1,10 @@
 use anydb_fts_core::TsConfig;
 mod common;
 
+use anydb_index::VectorMetric;
 use anydb_valkey_search::{
-  Document, Error, IndexSchema, ParamBag, SearchEngine, SearchReply, VectorAlgo, VectorMetric,
+  Document, Error, IndexSchema, ParamBag, SearchEngine, SearchReply, VectorAlgo,
+  parse_vector_metric,
 };
 use common::{Fixture, block_on};
 
@@ -384,12 +386,59 @@ fn vector_range_scans_every_document() {
 }
 
 #[test]
+fn create_passes_hnsw_build_params_to_the_graph() {
+  let fixture = Fixture::new();
+  let engine = fixture.engine();
+  block_on(async {
+    engine
+      .ft_create(&[
+        "idx",
+        "SCHEMA",
+        "vec",
+        "VECTOR",
+        "HNSW",
+        "10",
+        "TYPE",
+        "FLOAT32",
+        "DIM",
+        "2",
+        "DISTANCE_METRIC",
+        "COSINE",
+        "M",
+        "8",
+        "EF_CONSTRUCTION",
+        "32",
+      ])
+      .await
+      .unwrap();
+    engine
+      .add_document(
+        "idx",
+        Document::new(1, "doc:1").vector("vec", vec![1.0, 0.0]),
+      )
+      .await
+      .unwrap();
+    let index = engine.index("idx").await.unwrap();
+    let raw = fixture
+      .cluster
+      .get_value(
+        &fixture.physical(&index.graph_meta_key(0)),
+        fixture.cluster.tso_one(),
+      )
+      .unwrap();
+    // Config row: version, metric, then m/ef_construction as little-endian u32.
+    assert_eq!(raw[1], 1);
+    let m = u32::from_le_bytes(raw[2..6].try_into().unwrap());
+    let ef_construction = u32::from_le_bytes(raw[6..10].try_into().unwrap());
+    assert_eq!(m, 8);
+    assert_eq!(ef_construction, 32);
+  });
+}
+
+#[test]
 fn keeps_metric_names_stable() {
-  assert_eq!(
-    VectorMetric::from_name("cosine"),
-    Some(VectorMetric::Cosine)
-  );
-  assert_eq!(VectorMetric::from_name("IP"), Some(VectorMetric::Ip));
-  assert_eq!(VectorMetric::from_name("L2"), Some(VectorMetric::L2));
-  assert_eq!(VectorMetric::from_name("hamming"), None);
+  assert_eq!(parse_vector_metric("cosine"), Some(VectorMetric::Cosine));
+  assert_eq!(parse_vector_metric("IP"), Some(VectorMetric::InnerProduct));
+  assert_eq!(parse_vector_metric("L2"), Some(VectorMetric::L2));
+  assert_eq!(parse_vector_metric("hamming"), None);
 }

@@ -7,6 +7,7 @@ use anydb_base::TimeoutBudget;
 use anydb_kv::{KvClient, TiKvTxn};
 
 use crate::{
+  cursor::DEFAULT_CURSOR_MAX_IDLE_MS,
   document::FieldValue,
   error::{Error, Result},
   expr::Expr,
@@ -114,6 +115,8 @@ pub struct AggPipeline {
   pub with_cursor: bool,
   /// Cursor batch size.
   pub cursor_count: usize,
+  /// Cursor idle window in milliseconds.
+  pub max_idle_ms: u64,
 }
 
 impl Default for AggPipeline {
@@ -122,6 +125,7 @@ impl Default for AggPipeline {
       stage_li: Vec::new(),
       with_cursor: false,
       cursor_count: Limit::default().num,
+      max_idle_ms: DEFAULT_CURSOR_MAX_IDLE_MS,
     }
   }
 }
@@ -201,13 +205,19 @@ impl AggPipeline {
         }
       } else if stage.eq_ignore_ascii_case("WITHCURSOR") {
         pipeline.with_cursor = true;
-        if arg_li
-          .get(pos)
-          .is_some_and(|token| token.eq_ignore_ascii_case("COUNT"))
-        {
-          pos += 1;
-          pipeline.cursor_count =
-            parse_usize(next_arg(arg_li, &mut pos, "COUNT")?, "COUNT")?.max(1);
+        while let Some(token) = arg_li.get(pos) {
+          if token.eq_ignore_ascii_case("COUNT") {
+            pos += 1;
+            pipeline.cursor_count =
+              parse_usize(next_arg(arg_li, &mut pos, "COUNT")?, "COUNT")?.max(1);
+          } else if token.eq_ignore_ascii_case("MAXIDLE") {
+            pos += 1;
+            pipeline.max_idle_ms =
+              u64::try_from(parse_usize(next_arg(arg_li, &mut pos, "MAXIDLE")?, "MAXIDLE")?.max(1))
+                .unwrap_or(u64::MAX);
+          } else {
+            break;
+          }
         }
       } else {
         return Err(Error::AggregateSyntax(Box::from(format!(

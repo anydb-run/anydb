@@ -1,11 +1,14 @@
 //! Argument helpers and `FT.EXPLAIN` rendering.
 
 use crate::{
-  codec::Reader,
+  codec::{Reader, read_str},
   error::{Error, Result},
-  option::Limit,
   query::QueryExpr,
 };
+
+/// Page size of one cursor read without an explicit `COUNT`, meaning "use the
+/// batch size stored when the cursor was opened".
+pub(crate) const CURSOR_COUNT_DEFAULT: usize = 0;
 
 /// Splits an `alias index` argument pair.
 pub(crate) fn alias_pair<'a>(arg_li: &'a [&'a str]) -> Result<(&'a str, &'a str)> {
@@ -18,7 +21,7 @@ pub(crate) fn alias_pair<'a>(arg_li: &'a [&'a str]) -> Result<(&'a str, &'a str)
 /// Parses `FT.CURSOR READ index cursor [COUNT n]`.
 pub(crate) fn cursor_arg<'a>(arg_li: &'a [&'a str]) -> Result<(&'a str, u64, usize)> {
   match arg_li {
-    [name, cursor] => Ok((name, parse_cursor(cursor)?, Limit::default().num)),
+    [name, cursor] => Ok((name, parse_cursor(cursor)?, CURSOR_COUNT_DEFAULT)),
     [name, cursor, count_kw, count] if count_kw.eq_ignore_ascii_case("COUNT") => Ok((
       name,
       parse_cursor(cursor)?,
@@ -42,7 +45,7 @@ pub(crate) fn parse_cursor(raw: &str) -> Result<u64> {
 pub(crate) fn record_name(key: &[u8], prefix: &[u8]) -> Option<Box<str>> {
   let rest = key.strip_prefix(prefix)?;
   let mut reader = Reader::new(rest);
-  reader.str().ok()
+  read_str(&mut reader).ok()
 }
 
 /// Renders one query tree for `FT.EXPLAIN`.
