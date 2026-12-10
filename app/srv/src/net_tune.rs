@@ -37,6 +37,19 @@ pub fn listener_cfg() -> ListenerCfg {
   }
 }
 
+/// Listener tuning of a server-first protocol such as MariaDB.
+///
+/// The server greets the client before reading, so `TCP_DEFER_ACCEPT` would
+/// hold every accepted socket until the client sends data or the defer window
+/// expires, delaying the greeting by up to [`DEFER_ACCEPT_SEC`].
+#[must_use]
+pub fn server_first_listener_cfg() -> ListenerCfg {
+  ListenerCfg {
+    tcp_defer_accept: None,
+    ..listener_cfg()
+  }
+}
+
 /// Keep-alive schedule applied to accepted connections.
 #[must_use]
 pub fn keep_alive() -> SockKeepAlive {

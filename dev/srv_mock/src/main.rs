@@ -7,6 +7,7 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use anydb_srv::config;
+use hio::Runtime;
 
 /// Program name reported by the mock daemon.
 const PROJECT: &str = "anydbd-mock";
@@ -27,7 +28,7 @@ fn main() -> ExitCode {
       return ExitCode::FAILURE;
     }
   };
-  let runtime = match hio::Runtime::new() {
+  let runtime = match Runtime::new() {
     Ok(runtime) => runtime,
     Err(error) => {
       log::error!("error: {error}");

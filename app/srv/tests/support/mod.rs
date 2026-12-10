@@ -8,7 +8,7 @@
 use std::rc::Rc;
 
 use anydb::{
-  AnyDbBuilder, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, PgTenantAuth,
+  AnyDbBuilder, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, Error, PgTenantAuth,
   TikvOpener, cluster::EmbedClusterHook,
 };
 use anydb_base::{KeyspaceId, Tso};
@@ -64,11 +64,11 @@ fn resolve_keyspace(
       let meta = cluster.add_keyspace(name);
       let raw = meta.id.unwrap_or(1).max(1);
       let id = KeyspaceId::new(raw.min(0x00FF_FFFF))
-        .map_err(|err| anydb::Error::Config(format!("invalid simulator keyspace id: {err}")))?;
+        .map_err(|err| Error::Config(format!("invalid simulator keyspace id: {err}")))?;
       let _ = err;
       Ok(KeyspaceCodec::new(id, &meta.name))
     }
-    Err(err) => Err(anydb::Error::Kv(err)),
+    Err(err) => Err(Error::Kv(err)),
   }
 }
 

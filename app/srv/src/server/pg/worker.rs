@@ -30,7 +30,11 @@ use crate::{
   config::DaemonCfg,
   error::{Error, Result},
   net_tune::tune_tcp,
-  server::{bootstrap::await_listener_li, generic::ModuleListener, scope::ModuleScope},
+  server::{
+    bootstrap::await_listener_li,
+    generic::{ModuleCoreCtx, ModuleListener},
+    scope::ModuleScope,
+  },
 };
 
 /// Direct TLS ALPN identifier mandated by PostgreSQL 17 and later.
@@ -271,7 +275,7 @@ where
   // Every other enabled engine shares this worker core's event loop and the
   // core's explicit worker index, so their lease slots stay disjoint from PG.
   match module
-    .spawn_li(crate::server::generic::ModuleCoreCtx {
+    .spawn_li(ModuleCoreCtx {
       cfg: &cfg,
       scope: &scope,
       node_id: engine.node_id,

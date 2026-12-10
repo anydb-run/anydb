@@ -92,7 +92,7 @@ fn drop_index_enqueues_one_version_task_and_drain_reclaims_it() {
     assert_eq!(engine.ft_info("keep").await.unwrap().doc_cnt, 6);
     assert_eq!(
       engine
-        .ft_search("keep", "*", &[], &anydb_valkey_search::ParamBag::new())
+        .ft_search("keep", "*", &[], &ParamBag::new())
         .await
         .unwrap()
         .total,

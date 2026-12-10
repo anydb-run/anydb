@@ -2,7 +2,10 @@
 
 use std::rc::Rc;
 
-use anydb::{AnyDbBuilder, AnyDbInstance, EngineCtx, cluster::EmbedClusterHook};
+use anydb::{
+  AnyDbBuilder, AnyDbInstance, EngineCtx, Error as AnydbError, TikvOpener,
+  cluster::EmbedClusterHook,
+};
 use anydb_base::{KeyspaceId, Tso};
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -83,7 +86,7 @@ fn resolve_keyspace(cluster: &MockCluster, cfg: &DaemonCfg) -> Result<KeyspaceCo
       let _ = err;
       Ok(KeyspaceCodec::new(id, &meta.name))
     }
-    Err(err) => Err(Error::Engine(anydb::Error::Kv(err))),
+    Err(err) => Err(Error::Engine(AnydbError::Kv(err))),
   }
 }
 
@@ -92,7 +95,7 @@ fn opener(
   engine: &Rc<EngineCtx<MockTiKvClient>>,
   cluster: MockCluster,
 ) -> anydb::TikvOpener<MockTiKvClient, MockCdcFeed, MockCluster> {
-  anydb::TikvOpener::with_cdc_and_gc(
+  TikvOpener::with_cdc_and_gc(
     Rc::clone(engine),
     Some(mock_cdc_factory),
     Some(Rc::new(cluster)),

@@ -13,7 +13,7 @@ use anydb_net::{
 };
 use anydb_srv::{
   error::{Error, Result},
-  net_tune::listener_cfg,
+  net_tune::server_first_listener_cfg,
   server::{ListenerHandle, spawn_lease_renew_task, tls_acceptor},
 };
 use anydb_tenant::TiKvTenantStore;
@@ -109,7 +109,8 @@ fn spawn_listener(
   stat_li: &Rc<RefCell<Vec<ServerStat>>>,
 ) -> Result<ListenerHandle> {
   let core = current_net_core();
-  let listener = NetListener::bind_tcp(core, addr, listener_cfg()).map_err(Error::Net)?;
+  let listener =
+    NetListener::bind_tcp(core, addr, server_first_listener_cfg()).map_err(Error::Net)?;
   let worker_stop = stop.clone();
   let hook = server.hook();
   let mut core = CoreServer::with_hook(listener, server, hook, core_cfg(), worker_stop.clone())

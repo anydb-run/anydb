@@ -2,7 +2,7 @@
 
 use std::error;
 
-use anydb_base::{EngineKind, Tso};
+use anydb_base::{EngineKind, KeyspaceSlot, Tso};
 use anydb_cdc::PipelineCfg;
 use anydb_kv::{ClusterBackend, PdClient, TiKvClient, TikvCluster};
 use anydb_kv_mock::{MockCluster, MockClusterBackend, MockTiKvClient};
@@ -64,7 +64,7 @@ fn mock_cdc_factory_opens_and_aborts() -> TestResult {
     let mut feed = mock_cdc_factory(
       &client,
       &codec,
-      PipelineCfg::for_slot(anydb_base::KeyspaceSlot::Sys, Tso::new(1)),
+      PipelineCfg::for_slot(KeyspaceSlot::Sys, Tso::new(1)),
     )?;
     assert!(feed.next().await.is_ok());
     feed.abort();

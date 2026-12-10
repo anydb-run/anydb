@@ -124,7 +124,7 @@ fn cancel_backend_aborts_a_remote_session_without_terminating_it() -> TestResult
         ),
         "t"
       );
-      let mut listener = EmbedCancelListener::new(set.node(1));
+      let mut listener = EmbedCancelListener::with_cdc_factory(set.node(1), Some(mock_cdc_factory));
       listener
         .poll()
         .await
@@ -174,7 +174,7 @@ fn terminate_backend_marks_a_remote_session_permanently() -> TestResult {
         ),
         "t"
       );
-      let mut listener = EmbedCancelListener::new(set.node(1));
+      let mut listener = EmbedCancelListener::with_cdc_factory(set.node(1), Some(mock_cdc_factory));
       listener
         .poll()
         .await

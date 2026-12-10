@@ -8,7 +8,7 @@ use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchRouter, WatchWorker};
 use anydb_ddl::{GcAdvance, GcQueue};
 use anydb_engine_spi::UsageSinkSpi;
-use anydb_kv::KvClient;
+use anydb_kv::{GcCoordinator, KvClient};
 use anydb_pg_proto::ServerSecret;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
@@ -737,7 +737,7 @@ where
             ttl: GC_ADVANCE_TTL_MS,
           };
           if let Some(pd) = engine.gc.as_deref() {
-            let coord = anydb_kv::GcCoordinator::new(
+            let coord = GcCoordinator::new(
               &engine.keyspace,
               u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
             );

@@ -5,6 +5,7 @@
 //! simulator keeps real MVCC versions, pessimistic locks, V2 safe points and a
 //! committed-change log for CDC.
 
+use anydb_kv::TiKvTxn;
 mod client;
 mod cluster;
 mod copr;
@@ -596,7 +597,7 @@ pub async fn begin_mock_at(
   budget: anydb_base::TimeoutBudget,
   start_ts: u64,
 ) -> KvResult<anydb_kv::TiKvTxn<MockTiKvClient>> {
-  anydb_kv::TiKvTxn::begin_at(
+  TiKvTxn::begin_at(
     MockTiKvClient::new(cluster, keyspace),
     cfg,
     budget,
