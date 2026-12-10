@@ -14,7 +14,6 @@ use anydb::{
 use anydb_base::{EngineKind, KeyspaceId, TimeoutCeiling};
 use anydb_net::TlsMode;
 use clap_args::clap::{Arg, ArgMatches, Command};
-use serde::Deserialize;
 
 use crate::error::{Error, Result};
 
@@ -29,145 +28,11 @@ pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:9187";
 /// Default drain grace period.
 pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 30_000;
 
-/// Nested `.nt` keys of one protocol engine.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct EngineFileCfg {
-  /// Whether the engine listener is enabled.
-  pub enabled: Option<bool>,
-  /// Plaintext listener address.
-  pub plain_listen: Option<String>,
-  /// Dedicated TLS listener address.
-  pub tls_listen: Option<String>,
-  /// Largest value stored inline before it moves to the chunk path (Valkey).
-  pub inline_value_max_bytes: Option<usize>,
-  /// Versions reclaimed by one background GC drain (Valkey).
-  pub gc_batch_size: Option<usize>,
-}
+mod file;
 
-/// Nested `.nt` keys of the TiKV client.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct TikvFileCfg {
-  /// Comma separated PD endpoints.
-  pub pd_endpoint_li: Option<String>,
-  /// `none` or `gzip`.
-  pub grpc_compression: Option<String>,
-  /// Gzip level.
-  pub grpc_gzip_level: Option<u8>,
-  /// Minimum body size that is compressed.
-  pub grpc_compress_min_byte: Option<usize>,
-  /// Largest decoded response body.
-  pub grpc_max_decode_byte: Option<usize>,
-  /// Whether region buckets may split a scan.
-  pub enable_region_bucket: Option<bool>,
-  /// Busy threshold for replica reads.
-  pub replica_read_busy_threshold_ms: Option<u64>,
-  /// Whether a read check timestamp is sent.
-  pub enable_rc_check_ts: Option<bool>,
-  /// External resource group.
-  pub resource_group_external: Option<String>,
-  /// Internal resource group.
-  pub resource_group_internal: Option<String>,
-  /// First retry backoff.
-  pub backoff_base_ms: Option<u64>,
-  /// Maximum retry backoff.
-  pub backoff_max_ms: Option<u64>,
-  /// Retry attempts.
-  pub backoff_max_attempt: Option<u32>,
-}
-
-/// Nested `.nt` keys of the auto-increment cache.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct AutoIdFileCfg {
-  /// Hard upper bound on resident windows.
-  pub max_entry: Option<usize>,
-  /// First prefetch step.
-  pub min_step: Option<u64>,
-  /// Largest 64-bit step.
-  pub max_step: Option<u64>,
-  /// Largest 32-bit step.
-  pub max_step_i32: Option<u64>,
-  /// Cache and ramp-up window.
-  pub ttl_ms: Option<u64>,
-}
-
-/// Nested `.nt` keys of usage flushing.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct UsageFileCfg {
-  /// Milliseconds between flushes.
-  pub flush_interval_ms: Option<u64>,
-  /// Hourly retention in days.
-  pub hourly_retention_day: Option<u32>,
-  /// Daily retention in months.
-  pub daily_retention_month: Option<u32>,
-}
-
-/// Nested `.nt` cold-store placeholder.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct ColdStoreFileCfg {
-  /// Object-store endpoint.
-  pub endpoint: Option<String>,
-  /// Bucket name.
-  pub bucket: Option<String>,
-  /// Key prefix.
-  pub prefix: Option<String>,
-  /// Local manifest cache.
-  pub cache_dir: Option<String>,
-}
-
-/// Whole `.nt` configuration file.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct FileCfg {
-  /// API v2 keyspace prefix shared by every engine.
-  pub keyspace_prefix: Option<String>,
-  /// Explicit 24-bit keyspace identifier.
-  pub keyspace_id: Option<u32>,
-  /// Globally unique compute-node identifier.
-  pub node_id: Option<u32>,
-  /// Create the keyspace through PD when it is missing.
-  pub auto_create_keyspace: Option<bool>,
-  /// SQL worker cores.
-  pub worker_core_cnt: Option<usize>,
-  /// Comma separated CPU ids.
-  pub pin_cpu_li: Option<String>,
-  /// Creation-time tenant timeout template in milliseconds.
-  pub default_tenant_timeout: Option<u64>,
-  /// `disabled`, `allow` or `require`.
-  pub tls_mode: Option<String>,
-  /// Server certificate.
-  pub tls_cert: Option<String>,
-  /// Server key.
-  pub tls_key: Option<String>,
-  /// Admin listener.
-  pub admin_listen: Option<String>,
-  /// PostgreSQL engine section.
-  pub pg: Option<EngineFileCfg>,
-  /// MariaDB engine section.
-  pub mariadb: Option<EngineFileCfg>,
-  /// Oracle engine section.
-  pub oracle: Option<EngineFileCfg>,
-  /// Valkey engine section.
-  pub valkey: Option<EngineFileCfg>,
-  /// PostgreSQL port used by the Unix socket name.
-  pub pg_port: Option<u16>,
-  /// Directory of the local PostgreSQL socket.
-  pub uds_dir: Option<String>,
-  /// Drain grace period in milliseconds.
-  pub shutdown_grace_ms: Option<u64>,
-  /// TiKV client section.
-  pub tikv: Option<TikvFileCfg>,
-  /// Auto-increment section.
-  pub autoid: Option<AutoIdFileCfg>,
-  /// Usage flushing section.
-  pub usage: Option<UsageFileCfg>,
-  /// Cold-store section.
-  pub cold_store: Option<ColdStoreFileCfg>,
-}
+pub use file::{
+  AutoIdFileCfg, ColdStoreFileCfg, EngineFileCfg, FileCfg, TikvFileCfg, UsageFileCfg, ValkeyFileCfg,
+};
 
 /// Default inline value bound of the Valkey store.
 const DEFAULT_INLINE_VALUE_MAX_BYTE: usize = 1024;
@@ -191,7 +56,7 @@ pub struct EngineCfg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValkeyCfg {
   /// Largest value stored inline before it moves to the chunk path.
-  pub inline_value_max_bytes: usize,
+  pub inline_value_max_byte: usize,
   /// Versions reclaimed by one background GC drain.
   pub gc_batch_size: usize,
 }
@@ -351,15 +216,15 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     .unwrap_or_else(|| String::from(DEFAULT_KEYSPACE_PREFIX));
   let engine_li = build_engine_li(matches, &file)?;
   let valkey_section = file.valkey.as_ref();
-  let inline_value_max_bytes = valkey_section
-    .and_then(|section| section.inline_value_max_bytes)
+  let inline_value_max_byte = valkey_section
+    .and_then(|section| section.inline_value_max_byte)
     .unwrap_or(DEFAULT_INLINE_VALUE_MAX_BYTE);
   let gc_batch_size = valkey_section
     .and_then(|section| section.gc_batch_size)
     .unwrap_or(DEFAULT_GC_BATCH_SIZE);
-  if inline_value_max_bytes == 0 {
+  if inline_value_max_byte == 0 {
     return Err(Error::Invalid(String::from(
-      "valkey inline_value_max_bytes must be greater than zero",
+      "valkey inline_value_max_byte must be greater than zero",
     )));
   }
   if gc_batch_size == 0 {
@@ -368,7 +233,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     )));
   }
   let valkey = ValkeyCfg {
-    inline_value_max_bytes,
+    inline_value_max_byte,
     gc_batch_size,
   };
   let keyspace_id = match text(matches, "keyspace-id") {
@@ -562,12 +427,12 @@ fn build_engine_li(matches: &ArgMatches, file: &FileCfg) -> Result<Vec<EngineCfg
     let pg_compat = kind == EngineKind::Pg;
     let plain_raw = text(matches, arg.plain_listen)
       .or_else(|| pg_compat.then(|| text(matches, "plain-listen")).flatten())
-      .or_else(|| section.and_then(|cfg| cfg.plain_listen.clone()))
+      .or_else(|| section.and_then(|cfg| cfg.plain_listen).map(str::to_owned))
       .unwrap_or_else(|| format!("127.0.0.1:{}", kind.default_port()));
     let plain_listen = parse_addr(plain_raw, arg.plain_listen)?;
     let tls_raw = text(matches, arg.tls_listen)
       .or_else(|| pg_compat.then(|| text(matches, "tls-listen")).flatten())
-      .or_else(|| section.and_then(|cfg| cfg.tls_listen.clone()));
+      .or_else(|| section.and_then(|cfg| cfg.tls_listen).map(str::to_owned));
     let tls_listen = match tls_raw {
       Some(raw) => Some(parse_addr(raw, arg.tls_listen)?),
       None => None,
@@ -674,12 +539,43 @@ fn validate_listener_li(
   Ok(())
 }
 
-fn engine_section(file: &FileCfg, kind: EngineKind) -> Option<&EngineFileCfg> {
+/// Borrowed listener keys shared by every engine section.
+#[derive(Clone, Copy)]
+struct EngineSection<'a> {
+  /// Whether the listener is enabled.
+  enabled: Option<bool>,
+  /// Plaintext listener address.
+  plain_listen: Option<&'a str>,
+  /// Dedicated TLS listener address.
+  tls_listen: Option<&'a str>,
+}
+
+impl<'a> From<&'a EngineFileCfg> for EngineSection<'a> {
+  fn from(cfg: &'a EngineFileCfg) -> Self {
+    Self {
+      enabled: cfg.enabled,
+      plain_listen: cfg.plain_listen.as_deref(),
+      tls_listen: cfg.tls_listen.as_deref(),
+    }
+  }
+}
+
+impl<'a> From<&'a ValkeyFileCfg> for EngineSection<'a> {
+  fn from(cfg: &'a ValkeyFileCfg) -> Self {
+    Self {
+      enabled: cfg.enabled,
+      plain_listen: cfg.plain_listen.as_deref(),
+      tls_listen: cfg.tls_listen.as_deref(),
+    }
+  }
+}
+
+fn engine_section(file: &FileCfg, kind: EngineKind) -> Option<EngineSection<'_>> {
   match kind {
-    EngineKind::Pg => file.pg.as_ref(),
-    EngineKind::MariaDb => file.mariadb.as_ref(),
-    EngineKind::Oracle => file.oracle.as_ref(),
-    EngineKind::Valkey => file.valkey.as_ref(),
+    EngineKind::Pg => file.pg.as_ref().map(EngineSection::from),
+    EngineKind::MariaDb => file.mariadb.as_ref().map(EngineSection::from),
+    EngineKind::Oracle => file.oracle.as_ref().map(EngineSection::from),
+    EngineKind::Valkey => file.valkey.as_ref().map(EngineSection::from),
   }
 }
 

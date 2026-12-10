@@ -6,7 +6,6 @@
 //! stays on the core that accepted it.
 
 mod opener;
-mod report;
 mod serve;
 mod topology;
 mod worker;

@@ -51,6 +51,8 @@ mod mariadb;
 #[cfg(feature = "valkey")]
 #[path = "valkey.rs"]
 mod valkey;
+#[cfg(feature = "valkey")]
+pub use valkey::valkey_server;
 
 /// Borrowed listener assembly inputs of one engine module.
 #[cfg(any(feature = "mariadb", feature = "valkey"))]

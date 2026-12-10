@@ -13,7 +13,6 @@ use hio::chan::{MAsyncRx, mpmc};
 
 use super::{
   opener::TikvOpener,
-  report::spawn_usage_rollup_task,
   worker::{PeerDbBus, PeerDbReq, WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
 use crate::{
@@ -30,6 +29,7 @@ use crate::{
     lease_core_id,
     scope::ModuleScope,
     stat::spawn_stat_reporter,
+    usage::spawn_usage_rollup_task,
   },
 };
 
@@ -195,6 +195,11 @@ pub(crate) fn topology_until_with_plugin_set(
   let (src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(64);
   let (stat_tx, stat_rx) = stat_bus(worker_cnt);
   let (usage_sender, usage_receiver) = channel_pair(4096);
+  // Every non-PostgreSQL engine of a worker core reports into the same ring,
+  // so the module scope is handed the sender before it is moved into the
+  // topology runner.
+  #[cfg(feature = "valkey")]
+  let valkey_usage = usage_sender.clone();
   let (usage_recv_tx, usage_recv_rx) = mpmc::bounded_async::<UsageReceiver>(1);
   let _ = usage_recv_tx.try_send(usage_receiver);
   let engine_cfg = cfg.engine.clone();
@@ -216,6 +221,8 @@ pub(crate) fn topology_until_with_plugin_set(
       let external_rx = stop_rx.clone();
       let my_stop_rx = stop_rx_li.get(idx.saturating_sub(1)).cloned();
       let stop_tx_li = stop_tx_share.clone();
+      #[cfg(feature = "valkey")]
+      let worker_valkey_usage = valkey_usage.clone();
       async move {
         let boot = ServerBootstrap::new(&worker_cfg, Shutdown::new(), Rc::clone(&engine.metric));
         let stop = boot.stop().clone();
@@ -287,6 +294,10 @@ pub(crate) fn topology_until_with_plugin_set(
               // This core runs on its own pinned event loop, so its module
               // scope is released when the worker returns.
               let scope = Rc::new(ModuleScope::new());
+              // Valkey sessions of this core report into the topology usage
+              // ring instead of a private one, so billing stays observable.
+              #[cfg(feature = "valkey")]
+              scope.set_valkey_usage(worker_valkey_usage);
               let result = serve_worker(WorkerCtx {
                 cfg: worker_cfg,
                 engine,

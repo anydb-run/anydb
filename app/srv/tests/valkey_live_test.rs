@@ -8,7 +8,7 @@ use std::error;
 
 use anydb_base::EngineKind;
 use anydb_net::TlsMode;
-use anydb_srv::config::{self, EngineFileCfg, FileCfg};
+use anydb_srv::config::{self, FileCfg, ValkeyFileCfg};
 use clap_args::clap::{ArgMatches, Command, Error as ClapError};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -52,7 +52,7 @@ fn valkey_defaults_bind_6379_and_the_store_quota() -> TestResult {
     .expect("the valkey listener is enabled");
   assert_eq!(listener.plain_listen.port(), 6379);
   assert_eq!(EngineKind::Valkey.default_port(), 6379);
-  assert_eq!(cfg.valkey.inline_value_max_bytes, 1_024);
+  assert_eq!(cfg.valkey.inline_value_max_byte, 1_024);
   assert_eq!(cfg.valkey.gc_batch_size, 256);
   assert_eq!(cfg.engine.tls_mode, TlsMode::Disabled);
   Ok(())
@@ -62,9 +62,9 @@ fn valkey_defaults_bind_6379_and_the_store_quota() -> TestResult {
 fn zero_gc_batch_is_rejected() -> TestResult {
   let matches = matches(&[])?;
   let file = FileCfg {
-    valkey: Some(EngineFileCfg {
+    valkey: Some(ValkeyFileCfg {
       gc_batch_size: Some(0),
-      ..EngineFileCfg::default()
+      ..ValkeyFileCfg::default()
     }),
     ..FileCfg::default()
   };
@@ -78,14 +78,145 @@ fn zero_gc_batch_is_rejected() -> TestResult {
 fn zero_inline_bound_is_rejected() -> TestResult {
   let matches = matches(&[])?;
   let file = FileCfg {
-    valkey: Some(EngineFileCfg {
-      inline_value_max_bytes: Some(0),
-      ..EngineFileCfg::default()
+    valkey: Some(ValkeyFileCfg {
+      inline_value_max_byte: Some(0),
+      ..ValkeyFileCfg::default()
     }),
     ..FileCfg::default()
   };
   let err = config::build_cfg(&matches, file)
     .expect_err("a zero inline bound must never resolve a daemon configuration");
-  assert!(err.to_string().contains("inline_value_max_bytes"), "{err}");
+  assert!(err.to_string().contains("inline_value_max_byte"), "{err}");
   Ok(())
+}
+
+/// Billing-ring assembly of the daemon Valkey listener.
+#[cfg(all(feature = "valkey", feature = "pg"))]
+mod billing {
+  use std::{error, io::Error as IoError, rc::Rc, time::Duration};
+
+  use anydb_base::{
+    AuthCredential, EngineKind, KeyspaceId, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso,
+  };
+  use anydb_engine_spi::{HandshakeOutcome, ProtocolServerSpi, RunOutcome};
+  use anydb_kv::KeyspaceCodec;
+  use anydb_kv_mock::{MockCluster, MockTiKvClient};
+  use anydb_net::{ListenerCfg, NetListener};
+  use anydb_srv::server::valkey_server;
+  use anydb_tenant::{
+    EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot, TiKvTenantStore,
+  };
+  use anydb_usage::channel_pair;
+  use anydb_valkey_server::{ActiveSessionTable, ValkeyAuth, ValkeyAuthPlane, ValkeyBackend};
+  use hio::{
+    Runtime,
+    buf::{AsyncWriteRent, WriteRentExt},
+    join,
+    net::current_net_core,
+    sync::AbortSource,
+    tcp::TcpStream,
+  };
+
+  type TestError = Box<dyn error::Error>;
+
+  /// Builds one auth plane with a loginable deployment default tenant.
+  fn seeded_auth(
+    cluster: &MockCluster,
+    keyspace_id: KeyspaceId,
+  ) -> Result<Rc<ValkeyAuthPlane<MockTiKvClient>>, TestError> {
+    let store = TiKvTenantStore::new(MockTiKvClient::new(
+      cluster.clone(),
+      KeyspaceCodec::new(keyspace_id, "valkey"),
+    ));
+    let auth = ValkeyAuth::with_tikv_node(8, store, 1, 0)?.with_default_tenant("anydb");
+    let tenant_id = TenantId::new(1);
+    let mut enabled = EnabledEngineSet::NONE;
+    enabled.insert(EngineKind::Valkey);
+    auth.install_snapshot(TenantSnapshot {
+      meta: TenantMeta {
+        tenant_id,
+        name: "anydb".into(),
+        timeout_ceiling: TimeoutCeiling::default(),
+        max_conn: 0,
+        require_tls: false,
+        enabled_engine_set: enabled,
+      },
+      commit_ts: Tso::ZERO,
+      allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
+      role_li: vec![TenantRole {
+        tenant_id,
+        engine: EngineKind::Valkey,
+        role_id: RoleId::new(1),
+        pg_oid: 10,
+        name: "default".into(),
+        scope: RoleScope::TenantAdmin,
+        allowed_db_id: None,
+        can_create_db: false,
+        can_create_role: false,
+        can_replicate: false,
+        credential: AuthCredential::None,
+        bypass_rls: false,
+        can_login: true,
+        timeout_ceiling: TimeoutCeiling::default(),
+        conn_limit: -1,
+        valid_until_us: None,
+      }],
+      acl_li: Vec::new(),
+      binding_li: Vec::new(),
+    })?;
+    Ok(Rc::new(auth))
+  }
+
+  #[test]
+  fn assembled_listener_reports_a_billing_slice() -> Result<(), TestError> {
+    let cluster = MockCluster::new();
+    let raw_id = cluster.add_keyspace("valkey").id.unwrap_or(1).max(1);
+    let keyspace_id = KeyspaceId::new(raw_id.min(0x00FF_FFFF))?;
+    let auth = seeded_auth(&cluster, keyspace_id)?;
+    let backend = Rc::new(ValkeyBackend::from_parts(
+      MockTiKvClient::new(cluster.clone(), KeyspaceCodec::new(keyspace_id, "valkey")),
+      keyspace_id,
+      "valkey",
+      1_024,
+    ));
+    let (usage, receiver) = channel_pair(8);
+    let mut collector = receiver.into_collector(1, 0);
+    let server = valkey_server(auth, backend, Rc::new(ActiveSessionTable::new()), usage, 1);
+    let runtime = Runtime::new()?;
+    runtime.block_on(async move {
+      let listener =
+        NetListener::bind_tcp(current_net_core(), "127.0.0.1:0", ListenerCfg::default())?;
+      let addr = listener.tcp_addr()?;
+      let (client, raw) = join(
+        TcpStream::connect(current_net_core(), addr),
+        listener.accept_raw(),
+      )
+      .await;
+      let mut client = client?;
+      let raw = raw?;
+      let abort = AbortSource::new();
+      let conn = match server.handshake(raw, abort.token()).await? {
+        HandshakeOutcome::Conn(conn) => conn,
+        HandshakeOutcome::Cancel => {
+          return Err(IoError::other("the listener accepted a cancel frame").into());
+        }
+      };
+      let (write, _) = client.write_all(b"PING\r\n".to_vec()).await;
+      write?;
+      client.flush().await?;
+      drop(client);
+      let outcome = server.run_active(conn, abort.token(), Duration::ZERO).await;
+      assert!(
+        matches!(outcome, RunOutcome::Idle(_)),
+        "a clean session must park after one command"
+      );
+      assert_eq!(
+        collector.drain(),
+        1,
+        "the assembled server must hand one billing slice to its usage ring"
+      );
+      Ok::<(), TestError>(())
+    })?;
+    Ok(())
+  }
 }

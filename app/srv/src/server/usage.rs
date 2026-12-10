@@ -1,4 +1,9 @@
-//! Usage forwarding and retention of one PostgreSQL topology.
+//! Usage forwarding and retention shared by every protocol engine.
+//!
+//! A worker or module core hands its billing slices to one in-memory rollup,
+//! which the admin endpoint renders and which is pruned on a fixed interval.
+//! Durable persistence remains the responsibility of the engine that owns the
+//! slice, so this task never blocks a worker on storage.
 
 use core::{cell::RefCell, time::Duration};
 use std::rc::Rc;
@@ -17,10 +22,10 @@ const HOUR_MS: u64 = 3_600_000;
 /// Milliseconds in one day.
 const DAY_MS: u64 = 86_400_000;
 
-/// Spawns the usage forwarding and retention tasks of the first worker core.
+/// Spawns the usage forwarding and retention tasks of one worker core.
 ///
 /// Returns the live rollup shared with the admin endpoint.
-pub(super) fn spawn_usage_rollup_task(
+pub(crate) fn spawn_usage_rollup_task(
   cfg: &DaemonCfg,
   mut usage_rx: UsageReceiver,
   stop: &Shutdown,

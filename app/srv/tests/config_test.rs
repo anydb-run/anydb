@@ -372,6 +372,23 @@ fn region_bucket_file_key_is_singular() {
 }
 
 #[test]
+fn valkey_section_keeps_its_store_keys_and_singular_spelling() {
+  let file: FileCfg = serde_nt::from_str(
+    "valkey:\n  enabled: true\n  plain_listen: 127.0.0.1:16379\n  \
+     inline_value_max_byte: 2048\n  gc_batch_size: 128\n",
+  )
+  .expect("valkey section");
+  let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("resolved configuration");
+  assert_eq!(cfg.valkey.inline_value_max_byte, 2_048);
+  assert_eq!(cfg.valkey.gc_batch_size, 128);
+
+  let plural: FileCfg = serde_nt::from_str("valkey:\n  inline_value_max_bytes: 4096\n")
+    .expect("unknown plural key is ignored");
+  let cfg = config::build_cfg(&matches(&["anydbd"]), plural).expect("default inline bound");
+  assert_eq!(cfg.valkey.inline_value_max_byte, 1_024);
+}
+
+#[test]
 fn postgresql_engine_is_not_required() {
   let file: FileCfg = serde_nt::from_str(
     "pg:\n  enabled: false\nvalkey:\n  enabled: true\n  plain_listen: 127.0.0.1:16379\n",
