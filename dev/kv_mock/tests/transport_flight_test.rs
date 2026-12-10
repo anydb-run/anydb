@@ -201,12 +201,7 @@ fn store_flight_releases_follower_when_the_leader_is_cancelled() -> TestResult {
       .await
       .map_err(|_| KvError::RegionError("pd connect failed"))?;
     let pd = Rc::new(PdClient::with_channel(pd_channel, 9, pd_addr.to_string()));
-    let transport = TiKvTransport::from_pd(
-      pd,
-      Rc::new(boot_channel),
-      Vec::new(),
-      Some(boot_addr.to_string()),
-    );
+    let transport = TiKvTransport::from_pd(pd, Rc::new(boot_channel), Some(boot_addr.to_string()));
     transport
       .cache()
       .borrow_mut()

@@ -29,26 +29,6 @@ pub(crate) fn empty_copr_batch(req: &CoprReq) -> CoprBatch {
   }
 }
 
-/// Merges one store result into the accumulator.
-pub(crate) fn merge_copr_batch(out: &mut CoprBatch, batch: CoprBatch) {
-  out.append(CoprBatch {
-    col_cnt: batch.col_cnt,
-    value_li: batch.value_li,
-    handle_buf: batch.handle_buf,
-    handle_off: batch.handle_off,
-    ..CoprBatch::default()
-  });
-  out.raw_li.extend(batch.raw_li);
-  out.is_cache_hit |= batch.is_cache_hit;
-  out.cache_last_version = out.cache_last_version.max(batch.cache_last_version);
-  out.slow_score = out.slow_score.max(batch.slow_score);
-  out.rtt_us = out.rtt_us.max(batch.rtt_us);
-  out.usage.add(batch.usage);
-  if batch.next_range.is_some() {
-    out.next_range = batch.next_range;
-  }
-}
-
 /// Completes a pending single-flight key if the leader future is cancelled.
 pub(crate) struct FlightGuard {
   pub(crate) transport: TiKvTransport,

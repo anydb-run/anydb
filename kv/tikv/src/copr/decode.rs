@@ -29,9 +29,7 @@ const DECIMAL_CELL_LEN: usize = 40;
 /// plus variable-width bytes). `TypeDefault` reads sequential datum rows from
 /// `Chunk.row_data`.
 pub fn decode_select(out: &mut CoprBatch, data: &[u8], field_li: &[FieldType]) -> KvResult<()> {
-  if out.col_cnt == 0 {
-    out.col_cnt = field_li.len();
-  }
+  out.set_col_cnt(field_li.len())?;
   let resp = tipb::SelectResponse::decode(data)
     .map_err(|_| KvError::Coprocessor("malformed select response"))?;
   if resp.error.is_some() {
@@ -62,31 +60,44 @@ fn decode_default_chunk(
   chunk: &tipb::Chunk,
   field_li: &[FieldType],
 ) -> KvResult<()> {
-  let col_cnt = field_li.len().max(1);
+  let col_cnt = field_li.len();
   let mut cursor = chunk.row_data.as_slice();
   let mut value_li = Vec::new();
   while !cursor.is_empty() {
     let datum = decode(&mut cursor).map_err(KvError::Tuple)?;
-    value_li.push(datum_value(&datum, field_li.get(value_li.len() % col_cnt)));
+    let field = if col_cnt == 0 {
+      None
+    } else {
+      field_li.get(value_li.len() % col_cnt)
+    };
+    value_li.push(datum_value(&datum, field));
   }
   if value_li.is_empty() {
     return Ok(());
+  }
+  if col_cnt == 0 {
+    return Err(KvError::Coprocessor(
+      "row datums are present without an output schema",
+    ));
   }
   if !value_li.len().is_multiple_of(col_cnt) {
     return Err(KvError::Coprocessor(
       "row datum count is not a multiple of the output schema",
     ));
   }
-  out.col_cnt = col_cnt;
-  for (index, row_value_li) in value_li.chunks(col_cnt).enumerate() {
+  out.set_col_cnt(col_cnt)?;
+  let row_cnt = value_li.len() / col_cnt;
+  out.reserve_row_li(row_cnt, chunk.row_meta_li.len().saturating_mul(8));
+  let mut value_iter = value_li.into_iter();
+  for index in 0..row_cnt {
     let handle = chunk
       .row_meta_li
       .get(index)
       .map(|meta| meta.handle.to_be_bytes());
     out.push_row(
       handle.as_ref().map_or(&[][..], |handle| handle.as_slice()),
-      row_value_li.iter().cloned(),
-    );
+      value_iter.by_ref().take(col_cnt),
+    )?;
   }
   Ok(())
 }
@@ -115,7 +126,7 @@ fn datum_value(datum: &KeyDatum<'_>, field: Option<&FieldType>) -> CoprValue {
     KeyDatum::Bytea(value) => match field.map(|field| field.tp) {
       // JSON travels as binary bytes like a blob, so a lossy UTF-8 conversion
       // would corrupt it before the target type decodes it.
-      Some(TP_BLOB | TP_JSON) => CoprValue::Bytea(LocalHipByt::from(value.to_vec())),
+      Some(TP_BLOB | TP_JSON) => CoprValue::Bytea(LocalHipByt::from(&value[..])),
       Some(TP_VECTOR_FLOAT32) => CoprValue::Vector(decode_vector_raw(value)),
       _ => CoprValue::Text(String::from_utf8_lossy(value).into_owned().into()),
     },
@@ -131,7 +142,7 @@ fn datum_value(datum: &KeyDatum<'_>, field: Option<&FieldType>) -> CoprValue {
     KeyDatum::Decimal(value) => decode_numeric(value).map_or(CoprValue::Null, CoprValue::Decimal),
     // A native JSON datum is already the binary payload, so keep its bytes and
     // let the target column type decode them.
-    KeyDatum::Json(value) => CoprValue::Bytea(LocalHipByt::from(value.to_vec())),
+    KeyDatum::Json(value) => CoprValue::Bytea(LocalHipByt::from(*value)),
     KeyDatum::Duration(value) => CoprValue::Int(*value / NANO_PER_MICRO),
   }
 }
@@ -143,10 +154,14 @@ fn datum_value(datum: &KeyDatum<'_>, field: Option<&FieldType>) -> CoprValue {
 /// column and every column must agree.
 fn decode_chunk(out: &mut CoprBatch, chunk: &tipb::Chunk, field_li: &[FieldType]) -> KvResult<()> {
   if chunk.row_data.is_empty() || field_li.is_empty() {
-    out.col_cnt = field_li.len();
+    out.set_col_cnt(field_li.len())?;
+    out.reserve_row_li(
+      chunk.row_meta_li.len(),
+      chunk.row_meta_li.len().saturating_mul(8),
+    );
     for meta in &chunk.row_meta_li {
       let handle = meta.handle.to_be_bytes();
-      out.push_row(&handle, repeat_n(CoprValue::Null, field_li.len()));
+      out.push_row(&handle, repeat_n(CoprValue::Null, field_li.len()))?;
     }
     return Ok(());
   }
@@ -173,7 +188,8 @@ fn decode_chunk(out: &mut CoprBatch, chunk: &tipb::Chunk, field_li: &[FieldType]
     column_li.push(value_li);
   }
   let row_cnt = row_cnt.unwrap_or(0);
-  out.col_cnt = field_li.len();
+  out.set_col_cnt(field_li.len())?;
+  out.reserve_row_li(row_cnt, chunk.row_meta_li.len().saturating_mul(8));
   for index in 0..row_cnt {
     let handle = chunk
       .row_meta_li
@@ -187,7 +203,7 @@ fn decode_chunk(out: &mut CoprBatch, chunk: &tipb::Chunk, field_li: &[FieldType]
     out.push_row(
       handle.as_ref().map_or(&[][..], |handle| handle.as_slice()),
       col_li,
-    );
+    )?;
   }
   Ok(())
 }
@@ -339,9 +355,9 @@ fn decode_fixed8(field: &FieldType, cell: &[u8; FIXED_CELL_LEN_8]) -> CoprValue 
 /// Decodes one variable-width chunk cell of `field`.
 fn decode_variable_cell(field: &FieldType, raw: &[u8]) -> CoprValue {
   match field.tp {
-    TP_BLOB => CoprValue::Bytea(LocalHipByt::from(raw.to_vec())),
+    TP_BLOB => CoprValue::Bytea(LocalHipByt::from(raw)),
     // TiDB stores JSON in its own binary representation, not UTF-8 text.
-    TP_JSON => CoprValue::Bytea(LocalHipByt::from(raw.to_vec())),
+    TP_JSON => CoprValue::Bytea(LocalHipByt::from(raw)),
     TP_VECTOR_FLOAT32 => {
       let mut slice = raw;
       match VectorFloat32Ref::decode(&mut slice) {

@@ -228,7 +228,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
         let req = dispatch.request(vec![task_from(&route)], paging_size, true);
         let batch = self.backend.coprocessor(req).await?;
         out.paging_size = paging_size;
-        merge(out, batch);
+        out.merge(batch)?;
       }
       return Ok(());
     }
@@ -239,7 +239,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
         let batch = self.backend.coprocessor(req).await?;
         out.paging_size = paging_size;
         let has_more = batch.next_range.is_some();
-        merge(out, batch);
+        out.merge(batch)?;
         // A paged backend stopped inside this region; let the caller resume
         // from the reported range before dispatching another region.
         if has_more {
@@ -261,7 +261,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
         let req = dispatch.request(task_li, paging_size, false);
         let batch = self.backend.coprocessor(req).await?;
         out.paging_size = paging_size;
-        merge(out, batch);
+        out.merge(batch)?;
       }
       return Ok(());
     }
@@ -283,7 +283,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
         Err(_) => {
           let batch = self.backend.coprocessor(req).await?;
           out.paging_size = out.paging_size.max(paging_size);
-          merge(out, batch);
+          out.merge(batch)?;
         }
       }
     }
@@ -295,7 +295,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
         }
       };
       out.paging_size = out.paging_size.max(paging_size);
-      merge(out, batch);
+      out.merge(batch)?;
     }
     Ok(())
   }
@@ -314,20 +314,23 @@ impl<B: KvClient + 'static> CoprClient<B> {
     };
     let range = self.backend.keyspace().pack_range(run.begin, run.end);
     let dag_data = plan.to_dag_request().encode_to_vec();
-    let size = if plan.disables_paging() || opt.paging_size == 0 {
+    let desc = plan.root.is_desc_index_scan();
+    let disables_paging = plan.disables_paging();
+    let size = if disables_paging || opt.paging_size == 0 {
       0
     } else {
       opt.paging_size.min(MAX_PAGING_SIZE)
     };
     // A descending stream starts at the exclusive upper bound and walks down.
-    let cursor = if plan.root.is_desc_index_scan() {
+    let cursor = if desc {
       range.end.clone()
     } else {
       range.start.clone()
     };
     CoprStream {
       backend: Rc::clone(&self.backend),
-      plan: plan.clone(),
+      desc,
+      disables_paging,
       opt,
       dag_data,
       out_field_li,
@@ -382,30 +385,10 @@ impl<B: KvClient + 'static> CoprClient<B> {
       };
       let batch = self.backend.coprocessor(req).await?;
       match out.as_mut() {
-        Some(out) => merge(out, batch),
+        Some(out) => out.merge(batch)?,
         None => out = Some(batch),
       }
     }
     out.ok_or(KvError::Coprocessor("no region covers the analyze range"))
-  }
-}
-
-/// Merges one backend batch into the accumulated result.
-fn merge(out: &mut CoprBatch, batch: CoprBatch) {
-  out.append(CoprBatch {
-    col_cnt: batch.col_cnt,
-    value_li: batch.value_li,
-    handle_buf: batch.handle_buf,
-    handle_off: batch.handle_off,
-    ..CoprBatch::default()
-  });
-  out.raw_li.extend(batch.raw_li);
-  out.is_cache_hit |= batch.is_cache_hit;
-  out.cache_last_version = out.cache_last_version.max(batch.cache_last_version);
-  out.slow_score = out.slow_score.max(batch.slow_score);
-  out.rtt_us = out.rtt_us.max(batch.rtt_us);
-  out.usage.add(batch.usage);
-  if batch.next_range.is_some() {
-    out.next_range = batch.next_range;
   }
 }

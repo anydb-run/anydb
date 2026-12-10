@@ -1,6 +1,7 @@
 use core::str::from_utf8;
 
 use anydb_base::{JsonbDoc, JsonbRef};
+use hipstr::LocalHipByt;
 use uuid::Uuid;
 
 /// One half-open logical key range.
@@ -469,8 +470,8 @@ fn copr_value(value: &CoprValue, ty: SqlType) -> Result<OwnedDatum> {
 /// a text target can also receive such a cell, so the declared type decides
 /// how the bytes are decoded. A payload that does not decode keeps its binary
 /// form; an invalid JSON document is reported instead of becoming `NULL`.
-fn copr_bytea(raw: &[u8], ty: SqlType) -> Result<OwnedDatum> {
-  let bytea = || OwnedDatum::Bytea(raw.to_vec().into());
+fn copr_bytea(raw: &LocalHipByt<'static>, ty: SqlType) -> Result<OwnedDatum> {
+  let bytea = || OwnedDatum::Bytea(raw.clone());
   Ok(match ty {
     SqlType::Uuid => Uuid::from_slice(raw).map_or_else(|_| bytea(), OwnedDatum::Uuid),
     SqlType::Jsonb => {

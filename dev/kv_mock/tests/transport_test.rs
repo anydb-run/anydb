@@ -1,9 +1,11 @@
 //! Single-core shared `TiKvTransport`, `KeyspaceLayout` resolution and per-keyspace clients
 //! multiplexing over one HTTP/2 connection, and single-keyspace transaction guards.
 
+#[path = "support/h2.rs"]
+mod h2;
+
 use std::{
   cell::Cell,
-  future::Future,
   net::Ipv4Addr,
   rc::Rc,
   time::{Duration, Instant},
@@ -19,305 +21,87 @@ use anydb_kv_mock::{MockCluster, begin_mock};
 use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState, LoadKeyspaceRequest, LoadKeyspaceResponse},
   kvrpcpb::{PrewriteResponse, StoreSafeTsRequest, StoreSafeTsResponse},
-  metapb::{Peer, RegionEpoch, Store},
+  metapb::{Peer, RegionEpoch, Store, StoreState},
+  pdpb,
   tikvpb::{
     BatchCommandsRequest, BatchCommandsResponse, BatchResp, batch_req::Cmd as BatchCmd, batch_resp,
   },
 };
+use h2::{H2Server, TransportCfg, open_channel, test_transport};
 use hio::{
   Either, IoError, MockRuntime, Runtime,
-  buf::{
-    AsyncReadRent, AsyncWriteRent, BufResult, IoBuf, IoBufMut, IoBufMutExt, IoVecBuf, IoVecBufMut,
-    LocalBuf, LocalBufMut,
-  },
-  net::Shutdown,
+  buf::{AsyncReadRent, AsyncWriteRent},
   sync::oneshot,
   tcp::listen,
   time::{sleep, timeout_at},
 };
-use hio_mock::{MockDriver, MockSock};
-use hio_trait::{ErrorKind, IoResult, TcpDriver};
+use hio_trait::{ErrorKind, IoResult};
 use ihash::{HashMap, HashMapExt};
-
-/// Builds a transport over one connected channel with a synthetic PD snapshot.
-fn test_transport(channel: GrpcChannel, cluster_id: u64, store_id: u64) -> TiKvTransport {
-  let channel = Rc::new(channel);
-  let addr = String::from("test://bootstrap");
-  let pd = Rc::new(PdClient::with_shared_channel(
-    Rc::clone(&channel),
-    cluster_id,
-    addr.clone(),
-  ));
-  TiKvTransport::from_pd(
-    pd,
-    channel,
-    vec![Store {
-      id: store_id,
-      address: addr.clone(),
-      ..Store::default()
-    }],
-    Some(addr),
-  )
-}
 use prost::Message;
 
-type TestResult<T = ()> = Result<T, KvError>;
-
-const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-const FRAME_DATA: u8 = 0x0;
-const FRAME_HEADERS: u8 = 0x1;
-const FRAME_RESET: u8 = 0x3;
-const FRAME_SETTINGS: u8 = 0x4;
-const FRAME_PING: u8 = 0x6;
-const FRAME_WINDOW_UPDATE: u8 = 0x8;
-const FLAG_END_STREAM: u8 = 0x1;
-const FLAG_ACK: u8 = 0x1;
-const FLAG_END_HEADERS: u8 = 0x4;
-const HEAD_LEN: usize = 9;
-
-#[derive(Clone)]
-struct MockIo {
-  drv: Rc<MockDriver>,
-  sock: Rc<MockSock>,
-}
-
-impl AsyncReadRent for MockIo {
-  fn read<'a, B: IoBufMut>(
-    &'a mut self,
-    buf: B,
-  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
-    let drv = Rc::clone(&self.drv);
-    let sock = Rc::clone(&self.sock);
-    async move { drv.tcp_recv(&sock, buf).await }
-  }
-
-  fn read_vec<'a, B: IoVecBufMut>(
-    &'a mut self,
-    buf: B,
-  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
-    let drv = Rc::clone(&self.drv);
-    let sock = Rc::clone(&self.sock);
-    async move { drv.tcp_recv_vec(&sock, buf).await }
-  }
-}
-
-impl AsyncWriteRent for MockIo {
-  fn write<'a, B: IoBuf>(
-    &'a mut self,
-    buf: B,
-  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
-    let drv = Rc::clone(&self.drv);
-    let sock = Rc::clone(&self.sock);
-    async move { drv.tcp_send(&sock, buf).await }
-  }
-
-  fn write_vec<'a, B: IoVecBuf>(
-    &'a mut self,
-    buf: B,
-  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
-    let drv = Rc::clone(&self.drv);
-    let sock = Rc::clone(&self.sock);
-    async move { drv.tcp_send_vec(&sock, buf).await }
-  }
-
-  async fn flush(&mut self) -> IoResult<()> {
-    Ok(())
-  }
-
-  async fn shutdown(&mut self) -> IoResult<()> {
-    let drv = Rc::clone(&self.drv);
-    let sock = Rc::clone(&self.sock);
-    drv.tcp_shutdown(&sock, Shutdown::Both).await
-  }
-}
-
-struct Frame {
-  kind: u8,
-  flag: u8,
+/// Resets one response stream so the client sees it as terminated.
+async fn send_reset<Rx: AsyncReadRent, Tx: AsyncWriteRent>(
+  srv: &mut H2Server<Rx, Tx>,
   id: u32,
-  payload: Vec<u8>,
+) -> IoResult<()> {
+  let frame = H2Server::<Rx, Tx>::frame(3, 0, id, &8_u32.to_be_bytes());
+  srv.write_raw(&frame).await
 }
 
-/// Minimal HTTP/2 mock server over any connected transport.
-struct H2Server<Rx, Tx> {
-  rx: Rx,
-  tx: Tx,
-  buf_map: HashMap<u32, Vec<u8>>,
-}
-
-impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
-  fn new(rx: Rx, tx: Tx) -> Self {
-    Self {
-      rx,
-      tx,
-      buf_map: HashMap::new(),
+/// Serves `GetStore` over a real loopback connection for the runtime tests.
+async fn pd_over_tcp(cluster_id: u64, store_addr: String) -> Result<PdClient, KvError> {
+  let listener = listen((Ipv4Addr::LOCALHOST, 0))
+    .map_err(|_| KvError::RegionError("bind pd listener failed"))?;
+  let addr = listener
+    .local_addr()
+    .map_err(|_| KvError::RegionError("read pd listener address failed"))?;
+  let _srv = hio::try_spawn_local(async move {
+    let Ok((stream, _peer)) = listener.accept().await else {
+      return;
+    };
+    let (rx, tx) = stream.into_split();
+    let mut srv = H2Server::new(rx, tx);
+    if srv.handshake().await.is_err() {
+      return;
     }
-  }
-
-  async fn read_exact(&mut self, n: usize) -> IoResult<Vec<u8>> {
-    let mut out = Vec::with_capacity(n);
-    while out.len() < n {
-      let mut buf = LocalBufMut::with_shared_cap(n - out.len());
-      let (res, view) = self.rx.read(buf.slice_mut(0..n - out.len())).await;
-      let cnt = res?;
-      if cnt == 0 {
-        return Err(IoError::new(ErrorKind::UnexpectedEof));
-      }
-      buf = view.into_inner();
-      out.extend_from_slice(buf.as_slice());
-    }
-    Ok(out)
-  }
-
-  async fn read_frame(&mut self) -> IoResult<Frame> {
-    let head = self.read_exact(HEAD_LEN).await?;
-    let len = (usize::from(head[0]) << 16) | (usize::from(head[1]) << 8) | usize::from(head[2]);
-    let payload = self.read_exact(len).await?;
-    Ok(Frame {
-      kind: head[3],
-      flag: head[4],
-      id: u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff,
-      payload,
-    })
-  }
-
-  async fn write_raw(&mut self, raw: &[u8]) -> IoResult<()> {
-    let mut pos = 0;
-    while pos < raw.len() {
-      let buf = LocalBuf::copy_from_slice(&raw[pos..]);
-      let total = buf.len();
-      let (res, _) = self.tx.write(buf).await;
-      let written = res?;
-      pos += written;
-      if written >= total {
+    loop {
+      let Ok((stream_id, raw)) = srv.next_grpc_msg().await else {
+        break;
+      };
+      let Ok(req) = pdpb::GetStoreRequest::decode(raw.as_slice()) else {
+        continue;
+      };
+      let resp = pdpb::GetStoreResponse {
+        header: Some(pdpb::ResponseHeader {
+          cluster_id,
+          error: None,
+        }),
+        store: Some(Store {
+          id: req.store_id,
+          address: store_addr.clone(),
+          state: StoreState::Up as i32,
+          ..Store::default()
+        }),
+      };
+      if srv.send_head(stream_id, false).await.is_err()
+        || srv.send_msg(stream_id, &resp).await.is_err()
+        || srv.send_head(stream_id, true).await.is_err()
+      {
         break;
       }
     }
-    Ok(())
-  }
-
-  fn frame(kind: u8, flag: u8, id: u32, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEAD_LEN + payload.len());
-    let len = payload.len();
-    out.push((len >> 16) as u8);
-    out.push((len >> 8) as u8);
-    out.push(len as u8);
-    out.push(kind);
-    out.push(flag);
-    out.extend_from_slice(&(id & 0x7fff_ffff).to_be_bytes());
-    out.extend_from_slice(payload);
-    out
-  }
-
-  async fn handshake(&mut self) -> IoResult<()> {
-    let preface = self.read_exact(PREFACE.len()).await?;
-    if preface != PREFACE {
-      return Err(IoError::new(ErrorKind::InvalidData));
-    }
-    loop {
-      let frame = self.read_frame().await?;
-      if frame.kind == FRAME_SETTINGS && frame.flag & FLAG_ACK == 0 {
-        let ack = Self::frame(FRAME_SETTINGS, FLAG_ACK, 0, &[]);
-        self.write_raw(&ack).await?;
-        let srv_settings = Self::frame(FRAME_SETTINGS, 0, 0, &[]);
-        self.write_raw(&srv_settings).await?;
-        return Ok(());
-      }
-    }
-  }
-
-  async fn send_head(&mut self, id: u32, trailer: bool) -> IoResult<()> {
-    let mut block = Vec::new();
-    if trailer {
-      encode_hpack_literal(&mut block, b"grpc-status", b"0");
-    } else {
-      // Static table index 8 => `:status: 200`.
-      block.push(0x88);
-      encode_hpack_literal(&mut block, b"content-type", b"application/grpc");
-    }
-    let flag = FLAG_END_HEADERS | if trailer { FLAG_END_STREAM } else { 0 };
-    let frame = Self::frame(FRAME_HEADERS, flag, id, &block);
-    self.write_raw(&frame).await
-  }
-
-  async fn send_msg<M: Message>(&mut self, id: u32, msg: &M) -> IoResult<()> {
-    let body = msg.encode_to_vec();
-    let mut payload = Vec::with_capacity(5 + body.len());
-    payload.push(0);
-    payload.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    payload.extend_from_slice(&body);
-    let frame = Self::frame(FRAME_DATA, 0, id, &payload);
-    self.write_raw(&frame).await
-  }
-
-  /// Resets one response stream so the client sees it as terminated.
-  async fn send_reset(&mut self, id: u32) -> IoResult<()> {
-    let frame = Self::frame(FRAME_RESET, 0, id, &8_u32.to_be_bytes());
-    self.write_raw(&frame).await
-  }
-
-  /// Reads the next complete gRPC message on any stream.
-  async fn next_grpc_msg(&mut self) -> IoResult<(u32, Vec<u8>)> {
-    loop {
-      for (&stream_id, buf) in &mut self.buf_map {
-        if buf.len() >= 5 {
-          let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-          if buf.len() >= 5 + msg_len {
-            let msg = buf[5..5 + msg_len].to_vec();
-            buf.drain(..5 + msg_len);
-            return Ok((stream_id, msg));
-          }
-        }
-      }
-      let frame = self.read_frame().await?;
-      match frame.kind {
-        FRAME_DATA => {
-          self
-            .buf_map
-            .entry(frame.id)
-            .or_default()
-            .extend_from_slice(&frame.payload);
-        }
-        FRAME_PING if frame.flag & FLAG_ACK == 0 => {
-          let ack = Self::frame(FRAME_PING, FLAG_ACK, 0, &frame.payload);
-          self.write_raw(&ack).await?;
-        }
-        FRAME_HEADERS | FRAME_SETTINGS | FRAME_WINDOW_UPDATE | FRAME_PING => {}
-        _ => {}
-      }
-    }
-  }
-}
-
-fn encode_hpack_literal(out: &mut Vec<u8>, name: &[u8], val: &[u8]) {
-  out.push(0x00);
-  out.push(name.len() as u8);
-  out.extend_from_slice(name);
-  out.push(val.len() as u8);
-  out.extend_from_slice(val);
-}
-
-fn mock_pair(rt: &MockRuntime) -> IoResult<(MockIo, MockIo)> {
-  let (a, b) = rt.driver().tcp_pair()?;
-  let drv = Rc::clone(rt.driver());
-  Ok((
-    MockIo {
-      drv: Rc::clone(&drv),
-      sock: Rc::new(a),
-    },
-    MockIo {
-      drv,
-      sock: Rc::new(b),
-    },
+  })
+  .map_err(|_| KvError::RegionError("spawn pd listener failed"))?;
+  let channel = GrpcChannel::connect("127.0.0.1", addr.port(), H2Cfg::default()).await?;
+  Ok(PdClient::with_channel(
+    channel,
+    cluster_id,
+    addr.to_string(),
   ))
 }
 
-fn open_channel(rt: &MockRuntime) -> Result<(GrpcChannel, MockIo), KvError> {
-  let (client_io, server_io) =
-    mock_pair(rt).map_err(|_| KvError::RegionError("tcp pair failed"))?;
-  let channel = GrpcChannel::from_split("mock", client_io.clone(), client_io, H2Cfg::default())?;
-  Ok((channel, server_io))
-}
+type TestResult<T = ()> = Result<T, KvError>;
+
 fn region_covering_every_keyspace() -> RegionMeta {
   RegionMeta {
     id: 101,
@@ -451,7 +235,7 @@ fn resolve_layout_over_grpc_pd_channel_respects_auto_create_false() -> TestResul
       String::from("127.0.0.1:2379"),
     ));
     let (tikv_channel, _tikv_peer) = open_channel(&rt)?;
-    let transport = TiKvTransport::from_pd(pd, Rc::new(tikv_channel), Vec::new(), None);
+    let transport = TiKvTransport::from_pd(pd, Rc::new(tikv_channel), None);
     let layout = KeyspaceLayout::new("prod")?;
 
     let two_slot_li = [KeyspaceSlot::Sys, KeyspaceSlot::Engine(EngineKind::Pg)];
@@ -547,26 +331,12 @@ fn bootstrap_store_eviction_reconnects_from_real_address() -> TestResult {
     })
     .map_err(|_| KvError::RegionError("spawn reconnect server failed"))?;
 
-    let channel = Rc::new(
-      GrpcChannel::connect("127.0.0.1", addr.port(), H2Cfg::default())
-        .await
-        .expect("connect transport"),
-    );
-    let pd = Rc::new(PdClient::with_shared_channel(
-      Rc::clone(&channel),
-      9,
-      addr.to_string(),
-    ));
-    let transport = TiKvTransport::from_pd(
-      pd,
-      channel,
-      vec![Store {
-        id: 1,
-        address: addr.to_string(),
-        ..Store::default()
-      }],
-      Some(addr.to_string()),
-    );
+    let channel = GrpcChannel::connect("127.0.0.1", addr.port(), H2Cfg::default())
+      .await
+      .expect("connect transport");
+    let addr_text = addr.to_string();
+    let pd = Rc::new(pd_over_tcp(9, addr_text.clone()).await?);
+    let transport = TiKvTransport::from_pd(pd, Rc::new(channel), Some(addr_text));
     let codec = KeyspaceCodec::new(KeyspaceId::new(7)?, "anydb");
     let client = transport.client_for(codec);
 
@@ -731,7 +501,7 @@ fn tikv_txn_single_region_commits_with_one_pc() -> TestResult {
             if batch_no == 1 {
               // Kill the coalesced stream: the next commit must rebuild it
               // instead of degrading to unary calls forever.
-              srv.send_reset(stream_id).await?;
+              send_reset(&mut srv, stream_id).await?;
             }
           }
           Either::Right(_) => break,
@@ -741,7 +511,7 @@ fn tikv_txn_single_region_commits_with_one_pc() -> TestResult {
     })
     .map_err(|_| KvError::RegionError("spawn tikv mock failed"))?;
 
-    let transport = test_transport(tikv_channel, 7, 1);
+    let transport = test_transport(&rt, tikv_channel, TransportCfg::new(7, 1));
     transport
       .cache()
       .borrow_mut()
@@ -801,22 +571,9 @@ fn kv_call_store_connect_respects_budget() -> TestResult {
 
     let boot_channel =
       GrpcChannel::connect("127.0.0.1", boot_addr.port(), H2Cfg::default()).await?;
-    let channel = Rc::new(boot_channel);
-    let pd = Rc::new(PdClient::with_shared_channel(
-      Rc::clone(&channel),
-      7,
-      boot_addr.to_string(),
-    ));
-    let transport = TiKvTransport::from_pd(
-      pd,
-      channel,
-      vec![Store {
-        id: 1,
-        address: hang_addr,
-        ..Default::default()
-      }],
-      Some(boot_addr.to_string()),
-    );
+    let boot_text = boot_addr.to_string();
+    let pd = Rc::new(pd_over_tcp(7, hang_addr).await?);
+    let transport = TiKvTransport::from_pd(pd, Rc::new(boot_channel), Some(boot_text));
     transport
       .cache()
       .borrow_mut()

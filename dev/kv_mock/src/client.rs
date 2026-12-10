@@ -14,7 +14,7 @@ use anydb_kv::{
   rpc::{ForceLockResult, PessimisticReq, PessimisticResp},
 };
 use anydb_kv_proto::{coprocessor, kvrpcpb};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   MOCK_LOG_CAP, MockCluster, MockCoprCall, MockLock, PairLi, ValueLi, compose, insert_holder,
@@ -262,18 +262,18 @@ impl KvClient for MockTiKvClient {
     // multi-region dispatch must clip each task to the range it owns; without
     // this every region task would replay every row.
     if !req.task_li.is_empty() {
-      batch.retain_rows(|row| {
+      batch.retain_row_li(|row| {
         let physical = self.keyspace.pack_key(row.handle);
         req.task_li.iter().any(|task| {
           physical.as_slice() >= task.range.start.as_slice()
             && (task.range.end.is_empty() || physical.as_slice() < task.range.end.as_slice())
         })
-      });
+      })?;
     }
     // A descending index scan returns rows from the highest key downward, so a
     // stream merging regions in descending order stays strictly ordered.
     if req.desc {
-      batch.reverse_rows();
+      batch.reverse_row_li()?;
     }
     // A single-page request is the only one that may stop inside a region;
     // `run_single_task` pages internally in the real backend instead.
@@ -289,7 +289,7 @@ impl KvClient for MockTiKvClient {
         // lowest row it returned.
         let stored_upper = self.keyspace.strip_key(&task.range.end).ok();
         let upper: &[u8] = stored_upper.unwrap_or(&task.range.end);
-        batch.retain_rows(|row| task.range.end.is_empty() || row.handle < upper);
+        batch.retain_row_li(|row| task.range.end.is_empty() || row.handle < upper)?;
         if batch.row_cnt() > keep
           && let Some(last) = keep
             .checked_sub(1)
@@ -297,7 +297,7 @@ impl KvClient for MockTiKvClient {
             .map(<[u8]>::to_vec)
           && !last.is_empty()
         {
-          batch.truncate_rows(keep);
+          batch.truncate_row_li(keep);
           batch.next_range = Some(coprocessor::KeyRange {
             start: self.keyspace.pack_key(&last),
             end: task.range.end.clone(),
@@ -314,7 +314,7 @@ impl KvClient for MockTiKvClient {
         .row_li_iter()
         .position(|row| !row.handle.is_empty() && row.handle == start);
       if let Some(index) = start_index {
-        batch.drain_prefix_rows(index.saturating_add(1));
+        batch.drain_prefix_row_li(index.saturating_add(1));
       }
       if batch.row_cnt() > keep
         && let Some(last) = keep
@@ -323,7 +323,7 @@ impl KvClient for MockTiKvClient {
           .map(<[u8]>::to_vec)
         && !last.is_empty()
       {
-        batch.truncate_rows(keep);
+        batch.truncate_row_li(keep);
         batch.next_range = Some(coprocessor::KeyRange {
           start: task.range.start.clone(),
           end: self.keyspace.pack_key(&last),
@@ -435,13 +435,11 @@ impl KvClient for MockTiKvClient {
       return None;
     };
     end.push(0);
-    let mut id_li = Vec::new();
+    let mut id_set = HashSet::new();
     for route in self.route(&begin, &end) {
-      if !id_li.contains(&route.region_id) {
-        id_li.push(route.region_id);
-      }
+      id_set.insert(route.region_id);
     }
-    (!id_li.is_empty()).then(|| id_li.len().max(1))
+    (!id_set.is_empty()).then(|| id_set.len().max(1))
   }
 
   async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {

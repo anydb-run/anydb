@@ -493,7 +493,7 @@ fn split_recovery_scans_every_page_and_reopens_a_rejected_stream() -> TestResult
       .await
       .map_err(|_| KvError::RegionError("pd connect failed"))?;
     let pd = Rc::new(PdClient::with_channel(pd_channel, 9, pd_addr.to_string()));
-    let transport = TiKvTransport::from_pd(pd, Rc::new(bootstrap), Vec::new(), None);
+    let transport = TiKvTransport::from_pd(pd, Rc::new(bootstrap), None);
     let codec = KeyspaceCodec::new(
       KeyspaceId::new(7).map_err(|_| KvError::Cdc("keyspace id rejected"))?,
       "anydb",
@@ -664,7 +664,7 @@ fn cancelled_recovery_keeps_decoded_row_and_watermark() -> TestResult {
       .await
       .map_err(|_| KvError::RegionError("pd connect failed"))?;
     let pd = Rc::new(PdClient::with_channel(pd_channel, 9, pd_addr.to_string()));
-    let transport = TiKvTransport::from_pd(pd, Rc::new(bootstrap), Vec::new(), None);
+    let transport = TiKvTransport::from_pd(pd, Rc::new(bootstrap), None);
     let codec = KeyspaceCodec::new(
       KeyspaceId::new(7).map_err(|_| KvError::Cdc("keyspace id rejected"))?,
       "anydb",

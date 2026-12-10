@@ -6,9 +6,7 @@ use anydb_base::TimeoutBudget;
 use anydb_kv_proto::{coprocessor, tipb::FieldType};
 use hipstr::LocalHipStr;
 
-use super::{
-  CoprBatch, CoprOpt, DagPlan, PagingRamp, route_chunk_forward, route_chunk_reverse, task_from,
-};
+use super::{CoprBatch, CoprOpt, PagingRamp, route_chunk_forward, route_chunk_reverse, task_from};
 use crate::{
   backend::{CoprReq, KvClient},
   error::{KvError, KvResult},
@@ -22,7 +20,10 @@ use crate::{
 /// geometrically through [`PagingRamp`] while the plan allows paging.
 pub struct CoprStream<B> {
   pub(super) backend: Rc<B>,
-  pub(super) plan: DagPlan,
+  /// Whether the plan scans an index in descending order.
+  pub(super) desc: bool,
+  /// Whether the plan disables paging above a top-N or limit.
+  pub(super) disables_paging: bool,
   pub(super) opt: CoprOpt,
   pub(super) dag_data: Vec<u8>,
   pub(super) out_field_li: Vec<FieldType>,
@@ -40,7 +41,7 @@ impl<B: KvClient + 'static> CoprStream<B> {
     budget: TimeoutBudget,
     now: Instant,
   ) -> KvResult<Option<CoprBatch>> {
-    let desc = self.plan.root.is_desc_index_scan();
+    let desc = self.desc;
     let exhausted = if desc {
       self.cursor.as_slice() <= self.range.start.as_slice()
     } else {
@@ -60,7 +61,7 @@ impl<B: KvClient + 'static> CoprStream<B> {
     let route_start = route.start.clone();
     let route_end = route.end.clone();
     let window = self.backend.window(route.store_id);
-    let paging_size = if self.plan.disables_paging() || self.opt.paging_size == 0 {
+    let paging_size = if self.disables_paging || self.opt.paging_size == 0 {
       0
     } else {
       self.ramp.size().max(1).min(window.paging_size() as u64)

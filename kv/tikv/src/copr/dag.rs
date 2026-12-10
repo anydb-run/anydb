@@ -2,12 +2,8 @@
 
 use std::time::Instant;
 
-use anydb_base::{SqlDecimal, SqlType, TimeoutBudget};
-use anydb_kv_proto::{
-  coprocessor,
-  tipb::{self, ExecType, ExprType, FieldType},
-};
-use hipstr::{LocalHipByt, LocalHipStr};
+use anydb_base::{SqlType, TimeoutBudget};
+use anydb_kv_proto::tipb::{self, ExecType, ExprType, FieldType};
 use prost::Message;
 
 use super::{
@@ -16,7 +12,6 @@ use super::{
 use crate::{
   error::{KvError, KvResult},
   txn::ReadMode,
-  usage::RpcUsage,
 };
 
 /// Adaptive page-size ramp shared by every continuation of one range.
@@ -26,246 +21,6 @@ pub struct PagingRamp {
   size: u64,
   /// Inclusive upper bound.
   max: u64,
-}
-
-/// One typed value produced or consumed by the mock coprocessor.
-#[derive(Debug, Clone, PartialEq)]
-pub enum CoprValue {
-  /// SQL `NULL`.
-  Null,
-  /// Signed integer.
-  Int(i64),
-  /// Unsigned 64-bit integer.
-  Uint(u64),
-  /// Floating point number.
-  Float(f64),
-  /// Binary byte array (`bytea`).
-  Bytea(LocalHipByt<'static>),
-  /// UTF-8 text.
-  Text(LocalHipStr<'static>),
-  /// `VectorFloat32` elements.
-  Vector(Vec<f32>),
-  /// Decoded `numeric` value.
-  Decimal(SqlDecimal),
-}
-
-/// One borrowed row view of a [`CoprBatch`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct CoprRowRef<'a> {
-  /// Row handle bytes.
-  pub handle: &'a [u8],
-  /// Column values in projection order.
-  pub col_li: &'a [CoprValue],
-}
-
-/// One owned row used by the in-memory simulator's seeded tables.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CoprRow {
-  /// Row handle bytes.
-  pub handle: Vec<u8>,
-  /// Column values in projection order.
-  pub col_li: Vec<CoprValue>,
-}
-
-/// Result of one coprocessor execution.
-///
-/// Rows are stored column-major-flat: `value_li` holds `col_cnt` values per
-/// row, `handle_buf` concatenates every row handle and `handle_off` stores each
-/// row's start offset plus one trailing sentinel. One batch therefore performs
-/// a constant number of heap allocations regardless of its row count.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct CoprBatch {
-  /// Output column count shared by every row.
-  pub col_cnt: usize,
-  /// Row-major column values, `col_cnt` entries per row.
-  pub value_li: Vec<CoprValue>,
-  /// Concatenated row handles.
-  pub handle_buf: Vec<u8>,
-  /// Start offset of every row handle plus one trailing sentinel.
-  pub handle_off: Vec<u32>,
-  /// Raw response payloads retained for non-DAG calls (`REQ_TYPE_ANALYZE`).
-  pub raw_li: Vec<Vec<u8>>,
-  /// Number of regions the request was split across.
-  pub region_cnt: usize,
-  /// Whether any part was served from the TiKV coprocessor cache.
-  pub is_cache_hit: bool,
-  /// Highest coprocessor cache version returned by TiKV.
-  pub cache_last_version: u64,
-  /// Page size attached to the request.
-  pub paging_size: u64,
-  /// TiKV slow score reported by the response, one when healthy.
-  pub slow_score: i32,
-  /// Round-trip time measured from the response details, in microseconds.
-  pub rtt_us: u64,
-  /// Billing counters folded from every response of this batch.
-  pub usage: RpcUsage,
-  /// Remaining range the next single-page request must cover.
-  pub next_range: Option<coprocessor::KeyRange>,
-}
-
-impl CoprBatch {
-  /// Builds an empty batch with a fixed output width.
-  #[inline]
-  pub fn with_col_cnt(col_cnt: usize) -> Self {
-    Self {
-      col_cnt,
-      ..Self::default()
-    }
-  }
-
-  /// Number of rows in this batch.
-  #[inline]
-  pub fn row_cnt(&self) -> usize {
-    self.handle_off.len().saturating_sub(1)
-  }
-
-  /// Handle of one row.
-  #[inline]
-  pub fn handle_at(&self, index: usize) -> Option<&[u8]> {
-    let start = usize::try_from(*self.handle_off.get(index)?).ok()?;
-    let end = usize::try_from(*self.handle_off.get(index.checked_add(1)?)?).ok()?;
-    self.handle_buf.get(start..end)
-  }
-
-  /// Borrowed view of one row.
-  pub fn row(&self, index: usize) -> Option<CoprRowRef<'_>> {
-    let handle = self.handle_at(index)?;
-    let start = index.checked_mul(self.col_cnt)?;
-    let col_li = self.value_li.get(start..start.checked_add(self.col_cnt)?)?;
-    Some(CoprRowRef { handle, col_li })
-  }
-
-  /// Iterates every row in storage order.
-  pub fn row_li_iter(&self) -> impl Iterator<Item = CoprRowRef<'_>> + '_ {
-    (0..self.row_cnt()).filter_map(|index| self.row(index))
-  }
-
-  /// Appends one row from a borrowed handle and its column values.
-  pub fn push_row(&mut self, handle: &[u8], col_li: impl IntoIterator<Item = CoprValue>) {
-    if self.handle_off.is_empty() {
-      self.handle_off.push(0);
-    }
-    let before = self.value_li.len();
-    self.value_li.extend(col_li);
-    if self.col_cnt == 0 {
-      self.col_cnt = self.value_li.len() - before;
-    }
-    self.handle_buf.extend_from_slice(handle);
-    self
-      .handle_off
-      .push(self.handle_buf.len().try_into().unwrap_or(u32::MAX));
-  }
-
-  /// Appends one owned row.
-  #[inline]
-  pub fn push_row_owned(&mut self, handle: Vec<u8>, col_li: Vec<CoprValue>) {
-    self.push_row(&handle, col_li);
-  }
-
-  /// Appends every row of another batch.
-  pub fn append(&mut self, batch: Self) {
-    if batch.row_cnt() == 0 {
-      if self.row_cnt() == 0 {
-        self.col_cnt = batch.col_cnt;
-      }
-      return;
-    }
-    if self.handle_off.is_empty() {
-      self.col_cnt = batch.col_cnt;
-      self.handle_off.push(0);
-    }
-    let base = self.handle_buf.len();
-    self.value_li.extend(batch.value_li);
-    self.handle_buf.extend_from_slice(&batch.handle_buf);
-    self.handle_off.extend(
-      batch
-        .handle_off
-        .iter()
-        .skip(1)
-        .map(|offset| offset.saturating_add(base as u32)),
-    );
-  }
-
-  /// Truncates the batch to the first `len` rows.
-  pub fn truncate_rows(&mut self, len: usize) {
-    if len >= self.row_cnt() {
-      return;
-    }
-    let handle_end = usize::try_from(self.handle_off[len]).unwrap_or(self.handle_buf.len());
-    self.handle_off.truncate(len + 1);
-    self.handle_buf.truncate(handle_end);
-    self.value_li.truncate(len.saturating_mul(self.col_cnt));
-    if len == 0 {
-      self.handle_off.clear();
-    }
-  }
-
-  /// Drops the first `len` rows.
-  pub fn drain_prefix_rows(&mut self, len: usize) {
-    if len == 0 {
-      return;
-    }
-    if len >= self.row_cnt() {
-      self.value_li.clear();
-      self.handle_buf.clear();
-      self.handle_off.clear();
-      return;
-    }
-    let handle_start = usize::try_from(self.handle_off[len]).unwrap_or(self.handle_buf.len());
-    self.handle_buf.drain(..handle_start);
-    self
-      .value_li
-      .drain(..len.saturating_mul(self.col_cnt).min(self.value_li.len()));
-    let base = self.handle_off[len];
-    self.handle_off.drain(..len);
-    for offset in &mut self.handle_off {
-      *offset = offset.saturating_sub(base);
-    }
-  }
-
-  /// Retains the rows accepted by `keep`.
-  pub fn retain_rows(&mut self, mut keep: impl FnMut(CoprRowRef<'_>) -> bool) {
-    let mut value_li = Vec::new();
-    let mut handle_buf = Vec::new();
-    let mut handle_off = Vec::new();
-    handle_off.push(0);
-    for row in self.row_li_iter() {
-      if keep(row.clone()) {
-        value_li.extend_from_slice(row.col_li);
-        handle_buf.extend_from_slice(row.handle);
-        handle_off.push(handle_buf.len().try_into().unwrap_or(u32::MAX));
-      }
-    }
-    self.value_li = value_li;
-    self.handle_buf = handle_buf;
-    self.handle_off = handle_off;
-    if self.row_cnt() == 0 {
-      self.handle_off.clear();
-    }
-  }
-
-  /// Reverses the row order.
-  pub fn reverse_rows(&mut self) {
-    let row_cnt = self.row_cnt();
-    if row_cnt < 2 {
-      return;
-    }
-    let mut value_li = Vec::with_capacity(self.value_li.len());
-    let mut handle_buf = Vec::with_capacity(self.handle_buf.len());
-    let mut handle_off = Vec::with_capacity(self.handle_off.len());
-    handle_off.push(0);
-    for index in (0..row_cnt).rev() {
-      let Some(row) = self.row(index) else {
-        continue;
-      };
-      value_li.extend_from_slice(row.col_li);
-      handle_buf.extend_from_slice(row.handle);
-      handle_off.push(handle_buf.len().try_into().unwrap_or(u32::MAX));
-    }
-    self.value_li = value_li;
-    self.handle_buf = handle_buf;
-    self.handle_off = handle_off;
-  }
 }
 
 /// Options of one coprocessor execution.
@@ -438,45 +193,6 @@ impl PagingRamp {
       self.size = self.size.saturating_mul(2).min(self.max);
     }
     self.size
-  }
-}
-
-impl CoprValue {
-  /// Interprets the value as an integer.
-  pub fn as_i64(&self) -> Option<i64> {
-    match self {
-      Self::Int(value) => Some(*value),
-      Self::Uint(value) => i64::try_from(*value).ok(),
-      Self::Float(value) => Some(*value as i64),
-      Self::Null | Self::Bytea(_) | Self::Text(_) | Self::Vector(_) | Self::Decimal(_) => None,
-    }
-  }
-
-  /// Interprets the value as a float.
-  pub fn as_f64(&self) -> Option<f64> {
-    match self {
-      Self::Int(value) => Some(*value as f64),
-      Self::Uint(value) => Some(*value as f64),
-      Self::Float(value) => Some(*value),
-      Self::Null | Self::Bytea(_) | Self::Text(_) | Self::Vector(_) | Self::Decimal(_) => None,
-    }
-  }
-
-  /// Whether the value is a boolean truth.
-  pub fn is_true(&self) -> bool {
-    match self {
-      Self::Int(value) => *value != 0,
-      Self::Uint(value) => *value != 0,
-      Self::Float(value) => *value != 0.0,
-      Self::Null | Self::Bytea(_) | Self::Text(_) | Self::Vector(_) | Self::Decimal(_) => false,
-    }
-  }
-}
-
-impl CoprRow {
-  /// Builds a row from a handle and its columns.
-  pub fn new(handle: Vec<u8>, col_li: Vec<CoprValue>) -> Self {
-    Self { handle, col_li }
   }
 }
 
@@ -824,6 +540,9 @@ fn decode_executor(root: &mut Option<ExecNode>, executor: tipb::Executor) -> KvR
   };
   match executor.tp {
     value if value == ExecType::TypeTableScan as i32 => {
+      if root.is_some() {
+        return Err(KvError::Coprocessor("duplicate scan executor"));
+      }
       let scan = executor
         .tbl_scan
         .ok_or(KvError::Coprocessor("dag table scan payload missing"))?;
@@ -834,6 +553,9 @@ fn decode_executor(root: &mut Option<ExecNode>, executor: tipb::Executor) -> KvR
       })
     }
     value if value == ExecType::TypeIndexScan as i32 => {
+      if root.is_some() {
+        return Err(KvError::Coprocessor("duplicate scan executor"));
+      }
       let scan = executor
         .idx_scan
         .ok_or(KvError::Coprocessor("dag index scan payload missing"))?;
