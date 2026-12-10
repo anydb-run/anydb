@@ -1,6 +1,7 @@
 use core::result::Result as CoreResult;
 
 use anydb_base::Error as BaseError;
+use anydb_ddl::Error as DdlError;
 use anydb_frame::Error as FrameError;
 use anydb_kv::KvError;
 use thiserror::Error;
@@ -17,6 +18,9 @@ pub enum Error {
   /// The TiKV keyspace codec rejected a physical key.
   #[error(transparent)]
   Kv(#[from] KvError),
+  /// The cluster DDL GC queue rejected a task.
+  #[error(transparent)]
+  Ddl(#[from] DdlError),
   /// The metadata payload is shorter than its fixed header.
   #[error("corrupt valkey metadata payload")]
   CorruptMeta,

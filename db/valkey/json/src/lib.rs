@@ -17,13 +17,17 @@ mod extract;
 mod number;
 mod path;
 mod reply;
-mod store;
 mod types;
 
+use anydb_base::JsonbDoc;
 pub use command::JsonEngine;
 pub use error::{Error, Result};
 pub use extract::extract_path_refs;
 pub use path::{JsonPath, parse_path};
 pub use reply::JsonResp;
-pub use store::{JsonStore, parse_document};
 pub use types::{GetCfg, MSetItem, SetCfg};
+
+/// Parses client JSON text into its indexed binary form.
+pub fn parse_document(raw: &str) -> Result<JsonbDoc> {
+  Ok(JsonbDoc::from_json_str(raw)?)
+}

@@ -280,7 +280,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         next.ext_header = zset_inline_encode(&item_li)?;
         return self.push_meta(key, &next, mutation_li);
       }
-      let version = self.zset_next_version(old).await?;
+      let version = self.next_version_from_txn(old).await?;
       let mut meta = ValkeyMeta::new(ValkeyType::ZSet, version);
       meta.expire_at_ms = expire_at_ms;
       meta.exact_len = i64::try_from(item_li.len()).map_err(|_| Error::TooLarge)?;
@@ -305,7 +305,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     expire_at_ms: u64,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    let version = self.zset_next_version(old).await?;
+    let version = self.next_version_from_txn(old).await?;
     for item in item_li {
       let sortable = zset_sortable_encode(item.score);
       let data_key = self.zset_data_key_of(version, &item.member);
@@ -328,10 +328,5 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.push_gc(old, mutation_li)?;
     }
     Ok(())
-  }
-
-  /// Allocates one container version newer than the replaced metadata.
-  pub(crate) async fn zset_next_version(&self, old: Option<&ValkeyMeta>) -> Result<u64> {
-    self.next_version(old).await
   }
 }

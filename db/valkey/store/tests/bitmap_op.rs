@@ -8,8 +8,8 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  BitOp, BitUnit, Error, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType, chunk_key,
-  decode_meta, meta_key,
+  BitOp, BitUnit, Error, KeyValue, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyMeta,
+  ValkeyStore, ValkeyType, chunk_key, decode_meta, meta_key,
 };
 
 thread_local! {
@@ -152,7 +152,7 @@ fn missing_sources_are_empty_and_delete_the_destination() {
 }
 
 #[test]
-fn non_bitmap_destination_is_overwritten() {
+fn plain_string_destination_is_overwritten_and_readable() {
   let (store, cluster, keyspace) = store();
   block_on(store.set(b"dst", b"plain", SetCfg::default())).unwrap();
   fill(&store, b"src", &[0, 4]);
@@ -161,24 +161,60 @@ fn non_bitmap_destination_is_overwritten() {
     1
   );
   let meta = meta_of(&cluster, &keyspace, b"dst").unwrap();
-  assert_eq!(meta.kind, ValkeyType::Bitmap);
+  assert_eq!(meta.kind, ValkeyType::String);
   assert!(block_on(store.get_bit(b"dst", 0)).unwrap());
   assert!(block_on(store.get_bit(b"dst", 4)).unwrap());
-  assert!(matches!(block_on(store.get(b"dst")), Err(Error::WrongType)));
+  assert_eq!(
+    block_on(store.get(b"dst")).unwrap(),
+    Some(vec![0b1000_1000])
+  );
 }
 
 #[test]
-fn non_bitmap_source_is_a_wrong_type() {
+fn non_string_destination_is_overwritten_and_queued_for_gc() {
+  let (store, cluster, keyspace) = store();
+  let field_li: Vec<KeyValue> = (0..16)
+    .map(|idx| (format!("f{idx:02}").into_bytes(), vec![b'v'; 5_000]))
+    .collect();
+  block_on(store.hset(b"dst", &field_li)).unwrap();
+  let old_version = meta_of(&cluster, &keyspace, b"dst").unwrap().version;
+  fill(&store, b"src", &[0]);
+  assert_eq!(
+    block_on(store.bit_op(BitOp::Or, b"dst", &[b"src".to_vec()])).unwrap(),
+    1
+  );
+  let meta = meta_of(&cluster, &keyspace, b"dst").unwrap();
+  assert_eq!(meta.kind, ValkeyType::String);
+  assert_ne!(meta.version, old_version);
+  assert_eq!(
+    block_on(store.get(b"dst")).unwrap(),
+    Some(vec![0b1000_0000])
+  );
+  let drain = block_on(store.drain_gc(8)).unwrap();
+  assert_eq!(drain.task_cnt, 1);
+  assert!(drain.key_cnt > 0);
+}
+
+#[test]
+fn plain_string_sources_are_accepted_and_non_strings_rejected() {
   let (store, ..) = store();
   block_on(store.set(b"src", b"plain", SetCfg::default())).unwrap();
+  assert_eq!(
+    block_on(store.bit_op(BitOp::Or, b"dst", &[b"src".to_vec()])).unwrap(),
+    5
+  );
+  assert_eq!(
+    block_on(store.get(b"dst")).unwrap(),
+    Some(b"plain".to_vec())
+  );
+  block_on(store.hset(b"hash", &[(b"f".to_vec(), b"v".to_vec())])).unwrap();
   assert!(matches!(
-    block_on(store.bit_op(BitOp::Or, b"dst", &[b"src".to_vec()])),
+    block_on(store.bit_op(BitOp::Or, b"dst", &[b"hash".to_vec()])),
     Err(Error::WrongType)
   ));
   fill(&store, b"src2", &[0]);
-  block_on(store.set(b"plain", b"x", SetCfg::default())).unwrap();
   assert!(matches!(
-    block_on(store.bit_op(BitOp::Or, b"dst", &[b"src2".to_vec(), b"plain".to_vec()])),
+    block_on(store.bit_op(BitOp::Or, b"dst", &[b"src2".to_vec(), b"hash".to_vec()])),
     Err(Error::WrongType)
   ));
 }
@@ -223,18 +259,19 @@ fn all_zero_result_keeps_a_logical_length() {
   let meta = meta_of(&cluster, &keyspace, b"dst").unwrap();
   assert_eq!(meta.exact_len, 1);
   assert_eq!(count(&store, b"dst"), 0);
-  assert!(chunk_value(&cluster, &keyspace, meta.version, 0).is_none());
+  assert_eq!(chunk_value(&cluster, &keyspace, meta.version, 0), None);
+  assert_eq!(block_on(store.get(b"dst")).unwrap(), Some(vec![0]));
 }
 
 #[test]
-fn sparse_high_offset_operations_touch_only_populated_chunks() {
+fn high_offset_operations_materialise_dense_chunks() {
   let (store, cluster, keyspace) = store();
-  let first = 3_000_000_000_u64;
+  let first = 2 * STRING_CHUNK_BYTES as u64 * 8 + 1;
   fill(&store, b"left", &[first, first + 1]);
   fill(&store, b"right", &[first + 1, first + 2]);
   let both = vec![b"left".to_vec(), b"right".to_vec()];
   let expected_len = (first + 2) / 8 + 1;
-  assert_eq!(expected_len, 375_000_001);
+  assert_eq!(expected_len, 2 * STRING_CHUNK_BYTES as u64 + 1);
 
   assert_eq!(
     block_on(store.bit_op(BitOp::And, b"and", &both)).unwrap(),
@@ -263,8 +300,7 @@ fn sparse_high_offset_operations_touch_only_populated_chunks() {
   assert!(!block_on(store.get_bit(b"xor", first + 1)).unwrap());
   assert!(block_on(store.get_bit(b"xor", first + 2)).unwrap());
 
-  let chunk = first / 32_768;
-  assert_eq!(chunk, 91_552);
+  let chunk = (first + 2) as usize / 8 / STRING_CHUNK_BYTES;
   for key in [b"and".as_slice(), b"or".as_slice(), b"xor".as_slice()] {
     let meta = meta_of(&cluster, &keyspace, key).unwrap();
     assert!(chunk_value(&cluster, &keyspace, meta.version, chunk as u32).is_some());
@@ -277,7 +313,7 @@ fn sparse_high_offset_operations_touch_only_populated_chunks() {
 #[test]
 fn overwriting_a_bitmap_queues_the_old_version() {
   let (store, cluster, keyspace) = store();
-  fill(&store, b"dst", &[0]);
+  fill(&store, b"dst", &[0, 2 * STRING_CHUNK_BYTES as u64 * 8]);
   let old_version = meta_of(&cluster, &keyspace, b"dst").unwrap().version;
   fill(&store, b"src", &[9]);
   assert_eq!(
@@ -290,5 +326,6 @@ fn overwriting_a_bitmap_queues_the_old_version() {
   let drain = block_on(store.drain_gc(8)).unwrap();
   assert_eq!(drain.task_cnt, 1);
   assert!(chunk_value(&cluster, &keyspace, old_version, 0).is_none());
-  assert!(chunk_value(&cluster, &keyspace, new_version, 0).is_some());
+  assert!(chunk_value(&cluster, &keyspace, old_version, 2).is_none());
+  assert!(block_on(store.get_bit(b"dst", 9)).unwrap());
 }

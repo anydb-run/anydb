@@ -8,7 +8,7 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  BITMAP_CHUNK_BYTES, BITMAP_MAX_BITS, BitUnit, Error, SetCfg, ValkeyKeyspace, ValkeyMeta,
+  BITMAP_MAX_BITS, BitUnit, Error, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyMeta,
   ValkeyStore, ValkeyType, chunk_key, decode_meta, meta_key,
 };
 
@@ -83,36 +83,40 @@ fn set_get_roundtrip_uses_msb_bit_order() {
   assert!(!block_on(store.get_bit(b"k", 1)).unwrap());
   assert!(!block_on(store.get_bit(b"k", 1_000)).unwrap());
   let meta = meta_of(&cluster, &keyspace, b"k").unwrap();
-  assert_eq!(meta.kind, ValkeyType::Bitmap);
+  assert_eq!(meta.kind, ValkeyType::String);
   assert_eq!(meta.exact_len, 2);
-  let chunk = chunk_value(&cluster, &keyspace, meta.version, 0).unwrap();
-  assert_eq!(chunk.len(), BITMAP_CHUNK_BYTES);
-  assert_eq!(chunk[0], 0b1000_0001);
-  assert_eq!(chunk[1], 0b1000_0000);
+  assert_eq!(meta.ext_header, vec![0b1000_0001, 0b1000_0000]);
+  assert_eq!(
+    block_on(store.get(b"k")).unwrap(),
+    Some(vec![0b1000_0001, 0b1000_0000])
+  );
   assert!(block_on(store.set_bit(b"k", 0, false)).unwrap());
   assert!(!block_on(store.get_bit(b"k", 0)).unwrap());
 }
 
 #[test]
-fn chunks_stay_sparse_and_drop_when_zero() {
+fn far_writes_keep_zero_chunks_sparse() {
   let (store, cluster, keyspace) = store();
-  let far = 3 * BITMAP_CHUNK_BYTES as u64 * 8;
+  let far = 3 * STRING_CHUNK_BYTES as u64 * 8;
   block_on(store.set_bit(b"k", 0, true)).unwrap();
   block_on(store.set_bit(b"k", far, true)).unwrap();
   let meta = meta_of(&cluster, &keyspace, b"k").unwrap();
-  assert_eq!(meta.exact_len, 3 * BITMAP_CHUNK_BYTES as i64 + 1);
+  assert_eq!(meta.exact_len, 3 * STRING_CHUNK_BYTES as i64 + 1);
   assert!(chunk_value(&cluster, &keyspace, meta.version, 0).is_some());
   assert!(chunk_value(&cluster, &keyspace, meta.version, 1).is_none());
   assert!(chunk_value(&cluster, &keyspace, meta.version, 2).is_none());
-  assert!(chunk_value(&cluster, &keyspace, meta.version, 3).is_some());
+  let tail = chunk_value(&cluster, &keyspace, meta.version, 3).unwrap();
+  assert_eq!(tail, vec![0b1000_0000]);
   block_on(store.set_bit(b"k", 0, false)).unwrap();
   block_on(store.set_bit(b"k", far, false)).unwrap();
-  assert!(chunk_value(&cluster, &keyspace, meta.version, 0).is_none());
-  assert!(chunk_value(&cluster, &keyspace, meta.version, 3).is_none());
   assert_eq!(
     meta_of(&cluster, &keyspace, b"k").unwrap().exact_len,
-    3 * BITMAP_CHUNK_BYTES as i64 + 1
+    3 * STRING_CHUNK_BYTES as i64 + 1
   );
+  assert!(!block_on(store.get_bit(b"k", 0)).unwrap());
+  assert!(!block_on(store.get_bit(b"k", far)).unwrap());
+  assert!(chunk_value(&cluster, &keyspace, meta.version, 0).is_none());
+  assert!(chunk_value(&cluster, &keyspace, meta.version, 3).is_none());
 }
 
 #[test]
@@ -181,29 +185,32 @@ fn bitcount_supports_byte_and_bit_units() {
 }
 
 #[test]
-fn bitcount_reads_missing_and_rejects_plain_strings() {
+fn bit_commands_interoperate_with_plain_strings() {
   let (store, ..) = store();
   assert_eq!(
     block_on(store.bit_count(b"absent", None, BitUnit::Byte)).unwrap(),
     0
   );
   block_on(store.set(b"text", b"hello", SetCfg::default())).unwrap();
-  assert!(matches!(
-    block_on(store.bit_count(b"text", None, BitUnit::Byte)),
-    Err(Error::WrongType)
-  ));
-  assert!(matches!(
-    block_on(store.get_bit(b"text", 0)),
-    Err(Error::WrongType)
-  ));
-  assert!(matches!(
-    block_on(store.set_bit(b"text", 0, true)),
-    Err(Error::WrongType)
-  ));
-  assert!(matches!(
-    block_on(store.bit_pos(b"text", true, None, BitUnit::Byte)),
-    Err(Error::WrongType)
-  ));
+  assert_eq!(
+    block_on(store.bit_count(b"text", None, BitUnit::Byte)).unwrap(),
+    21
+  );
+  assert!(!block_on(store.get_bit(b"text", 0)).unwrap());
+  assert!(!block_on(store.set_bit(b"text", 0, true)).unwrap());
+  assert!(block_on(store.get_bit(b"text", 0)).unwrap());
+  assert_eq!(
+    block_on(store.get(b"text")).unwrap(),
+    Some(vec![0b1110_1000, b'e', b'l', b'l', b'o'])
+  );
+  assert_eq!(
+    block_on(store.bit_count(b"text", None, BitUnit::Byte)).unwrap(),
+    22
+  );
+  assert_eq!(
+    block_on(store.bit_pos(b"text", true, None, BitUnit::Byte)).unwrap(),
+    0
+  );
 }
 
 #[test]
@@ -286,7 +293,7 @@ fn bitpos_returns_padding_bit_after_all_ones() {
 fn del_queues_the_whole_bitmap_version() {
   let (store, cluster, keyspace) = store();
   block_on(store.set_bit(b"k", 0, true)).unwrap();
-  block_on(store.set_bit(b"k", 3 * BITMAP_CHUNK_BYTES as u64 * 8, true)).unwrap();
+  block_on(store.set_bit(b"k", 3 * STRING_CHUNK_BYTES as u64 * 8, true)).unwrap();
   let version = version_of(&cluster, &keyspace, b"k");
   assert_eq!(block_on(store.del(&[b"k".to_vec()])).unwrap(), 1);
   assert!(chunk_value(&cluster, &keyspace, version, 0).is_some());

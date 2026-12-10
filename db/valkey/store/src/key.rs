@@ -6,9 +6,16 @@
 //! interval, and the GC queue lives in its own `SYS_VALKEY_GC` namespace that
 //! user keys can never reach.
 
+use core::mem::size_of;
+
 use anydb_base::{DatabaseId, TenantId};
 use ihash::hash64;
-use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned, byteorder::big_endian::U64};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::big_endian::{U32, U64},
+};
+
+use crate::counter::AdaptiveCounter;
 
 /// Meta key tag.
 pub(crate) const META_TAG: u8 = b'M';
@@ -37,17 +44,10 @@ pub type KeyValue = (Vec<u8>, Vec<u8>);
 
 /// Largest member count still stored inline in the metadata row.
 pub const INLINE_MAX_ITEMS: usize = 64;
-/// Largest byte count of an inline container payload.
-///
-/// A string up to this size lives entirely inside the metadata row, so `GET`
-/// costs one `Get`; larger values fan out into [`STRING_CHUNK_BYTES`] rows.
-pub const INLINE_MAX_BYTES: usize = STRING_CHUNK_BYTES;
-/// Largest byte count of an inline hash, set or sorted-set payload.
-///
-/// These containers stay compact on the metadata row even though a plain
-/// string may use the full [`INLINE_MAX_BYTES`] budget.
-pub const CONTAINER_INLINE_MAX_BYTES: usize = 256;
 /// Size of one external string chunk.
+///
+/// The same 64 KiB chunk row backs strings, bitmaps, JSON documents and the
+/// inline extension payload of hash, set and sorted-set containers.
 pub const STRING_CHUNK_BYTES: usize = 65_536;
 
 /// Encoding tag of a list stored inline in its metadata row.
@@ -67,6 +67,35 @@ pub const COUNTER_SHARD_CNT: u8 = 64;
 pub const SYS_VALKEY_GC: &[u8] = b"SYS_VALKEY_GC";
 /// Exclusive upper bound of the GC queue prefix.
 pub const SYS_VALKEY_GC_END: &[u8] = b"SYS_VALKEY_GD";
+/// Tenant script cache `(tenant, sha1, flush_epoch)`.
+pub const SYS_VALKEY_SCRIPT: &[u8] = b"SYS_VALKEY_SCRIPT";
+/// Exclusive upper bound of the script cache.
+pub const SYS_VALKEY_SCRIPT_END: &[u8] = b"SYS_VALKEY_SCRIPU";
+/// Tenant function library `(tenant, lib_name)`.
+pub const SYS_VALKEY_FUNC: &[u8] = b"SYS_VALKEY_FUNC";
+/// Exclusive upper bound of the function library.
+pub const SYS_VALKEY_FUNC_END: &[u8] = b"SYS_VALKEY_FUND";
+/// Tenant pub/sub channel registry `(tenant, is_shard, channel, ts_seq)`.
+pub const SYS_VALKEY_PUBSUB: &[u8] = b"SYS_VALKEY_PUBSUB";
+/// Exclusive upper bound of the pub/sub registry.
+pub const SYS_VALKEY_PUBSUB_END: &[u8] = b"SYS_VALKEY_PUBSUC";
+/// Tenant logical-to-physical database map `(tenant, logical_db_id)`.
+pub const SYS_VALKEY_DB_MAP: &[u8] = b"SYS_VALKEY_DB_MAP";
+/// Exclusive upper bound of the database map.
+pub const SYS_VALKEY_DB_MAP_END: &[u8] = b"SYS_VALKEY_DB_MAQ";
+
+/// Every reserved tenant-level system prefix.
+///
+/// User keys start with `v`, so no logical user key can ever begin with one of
+/// these prefixes. The namespace guard checks this list before any request is
+/// built.
+pub static SYS_VALKEY_PREFIX_LI: [&[u8]; 5] = [
+  SYS_VALKEY_GC,
+  SYS_VALKEY_SCRIPT,
+  SYS_VALKEY_FUNC,
+  SYS_VALKEY_PUBSUB,
+  SYS_VALKEY_DB_MAP,
+];
 
 /// Container kind stored in a [`crate::ValkeyMeta`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,12 +113,8 @@ pub enum ValkeyType {
   List = 4,
   /// Stream.
   Stream = 5,
-  /// Bitmap.
-  Bitmap = 6,
-  /// HyperLogLog registers.
+  /// HyperLogLog registers stored inline in the metadata extension.
   Hll = 7,
-  /// Pub/sub channel registry.
-  PubSub = 9,
   /// JSON document.
   Json = 10,
 }
@@ -113,9 +138,7 @@ impl ValkeyType {
       3 => Some(Self::ZSet),
       4 => Some(Self::List),
       5 => Some(Self::Stream),
-      6 => Some(Self::Bitmap),
       7 => Some(Self::Hll),
-      9 => Some(Self::PubSub),
       10 => Some(Self::Json),
       _ => None,
     }
@@ -132,9 +155,7 @@ impl ValkeyType {
       Self::ZSet => "zset",
       Self::List => "list",
       Self::Stream => "stream",
-      Self::Bitmap => "string",
       Self::Hll => "string",
-      Self::PubSub => "pubsub",
       Self::Json => JSON_TYPE_NAME,
     }
   }
@@ -204,32 +225,68 @@ pub fn tenant_end(tenant_id: TenantId) -> Vec<u8> {
   tenant_prefix(TenantId::new(tenant_id.get() + 1))
 }
 
+/// Fixed 17-byte `v{tenant}{db}` prefix of every user key.
 #[repr(C)]
-#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
-struct UserDbPrefix {
-  tag: u8,
-  tenant_id: U64,
-  db_id: U64,
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+pub(crate) struct KeyspaceHead {
+  pub(crate) tag: u8,
+  pub(crate) tenant_id: U64,
+  pub(crate) db_id: U64,
+}
+
+impl KeyspaceHead {
+  /// Builds the stack prefix of one database namespace.
+  #[inline]
+  #[must_use]
+  pub(crate) fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
+    Self {
+      tag: PREFIX,
+      tenant_id: U64::new(tenant_id.get()),
+      db_id: U64::new(db_id.get()),
+    }
+  }
 }
 
 /// Extracts the logical database identifier from one physical user key of `tenant_id`.
 #[must_use]
 pub fn parse_db_id_from_user_key(tenant_id: TenantId, key: &[u8]) -> Option<u64> {
-  let (head, _) = UserDbPrefix::ref_from_prefix(key).ok()?;
+  let (head, _) = KeyspaceHead::ref_from_prefix(key).ok()?;
   if head.tag != PREFIX || head.tenant_id.get() != tenant_id.get() {
     return None;
   }
   Some(head.db_id.get())
 }
 
+/// Fixed `(tenant, database)` head shared by every system prefix.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+pub(crate) struct TenantDbHead {
+  pub(crate) tenant_id: U64,
+  pub(crate) db_id: U64,
+}
+
+/// Fixed `(tenant, database, version)` tail of one GC queue key.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+pub(crate) struct GcKeyTail {
+  pub(crate) tenant_id: U64,
+  pub(crate) db_id: U64,
+  pub(crate) version: U64,
+}
+
+/// Fixed trailing index of one 64 KiB data chunk key.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+pub(crate) struct ChunkKeyTail {
+  pub(crate) version: U64,
+  pub(crate) tag: u8,
+  pub(crate) idx: U32,
+}
+
 /// Builds the `v{tid}{did}` prefix of one database namespace.
 #[must_use]
 pub fn db_prefix(tenant_id: TenantId, db_id: DatabaseId) -> Vec<u8> {
-  let mut out = Vec::with_capacity(1 + 16);
-  out.push(PREFIX);
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
-  out.extend_from_slice(&db_id.get().to_be_bytes());
-  out
+  KeyspaceHead::new(tenant_id, db_id).as_bytes().to_vec()
 }
 
 /// Builds the exclusive end of one database namespace.
@@ -302,8 +359,8 @@ pub(crate) fn meta_key_hashed(
   hash8: &[u8; KEY_HASH_LEN],
   key: &[u8],
 ) -> Vec<u8> {
-  let mut out = db_prefix(tenant_id, db_id);
-  out.reserve(1 + KEY_HASH_LEN + key.len());
+  let mut out = Vec::with_capacity(size_of::<KeyspaceHead>() + 1 + KEY_HASH_LEN + key.len());
+  out.extend_from_slice(KeyspaceHead::new(tenant_id, db_id).as_bytes());
   out.push(META_TAG);
   out.extend_from_slice(hash8);
   out.extend_from_slice(key);
@@ -319,8 +376,8 @@ pub fn sub_key(
   tag: SubTag,
   payload: &[u8],
 ) -> Vec<u8> {
-  let mut out = db_prefix(tenant_id, db_id);
-  out.reserve(1 + 8 + 1 + payload.len());
+  let mut out = Vec::with_capacity(size_of::<KeyspaceHead>() + 1 + 8 + 1 + payload.len());
+  out.extend_from_slice(KeyspaceHead::new(tenant_id, db_id).as_bytes());
   out.push(VERSION_TAG);
   out.extend_from_slice(&version.to_be_bytes());
   out.push(tag.tag());
@@ -331,7 +388,16 @@ pub fn sub_key(
 /// Builds the data row of one string chunk.
 #[must_use]
 pub fn chunk_key(tenant_id: TenantId, db_id: DatabaseId, version: u64, idx: u32) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Data, &idx.to_be_bytes())
+  let tail = ChunkKeyTail {
+    version: U64::new(version),
+    tag: SubTag::Data.tag(),
+    idx: U32::new(idx),
+  };
+  let mut out = Vec::with_capacity(size_of::<KeyspaceHead>() + 1 + size_of::<ChunkKeyTail>());
+  out.extend_from_slice(KeyspaceHead::new(tenant_id, db_id).as_bytes());
+  out.push(VERSION_TAG);
+  out.extend_from_slice(tail.as_bytes());
+  out
 }
 
 /// Builds the inclusive start of the data rows of one version.
@@ -354,7 +420,7 @@ pub(crate) fn chunk_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) ->
 #[inline]
 #[must_use]
 pub fn counter_shard_of(key: &[u8]) -> u8 {
-  (hash64(key) % u64::from(COUNTER_SHARD_CNT)) as u8
+  AdaptiveCounter::shard_of(key)
 }
 
 /// Builds the sharded counter row of one container member key.
@@ -504,10 +570,13 @@ pub fn set_index_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Ve
 /// Builds the GC queue prefix of one tenant and database.
 #[must_use]
 pub fn gc_queue_prefix(tenant_id: TenantId, db_id: DatabaseId) -> Vec<u8> {
-  let mut out = Vec::with_capacity(SYS_VALKEY_GC.len() + 16);
+  let head = TenantDbHead {
+    tenant_id: U64::new(tenant_id.get()),
+    db_id: U64::new(db_id.get()),
+  };
+  let mut out = Vec::with_capacity(SYS_VALKEY_GC.len() + size_of::<TenantDbHead>());
   out.extend_from_slice(SYS_VALKEY_GC);
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
-  out.extend_from_slice(&db_id.get().to_be_bytes());
+  out.extend_from_slice(head.as_bytes());
   out
 }
 
@@ -522,7 +591,13 @@ pub fn gc_queue_end(tenant_id: TenantId, db_id: DatabaseId) -> Vec<u8> {
 /// Builds one lazy GC queue key.
 #[must_use]
 pub fn gc_key(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  let mut out = gc_queue_prefix(tenant_id, db_id);
-  out.extend_from_slice(&version.to_be_bytes());
+  let tail = GcKeyTail {
+    tenant_id: U64::new(tenant_id.get()),
+    db_id: U64::new(db_id.get()),
+    version: U64::new(version),
+  };
+  let mut out = Vec::with_capacity(SYS_VALKEY_GC.len() + size_of::<GcKeyTail>());
+  out.extend_from_slice(SYS_VALKEY_GC);
+  out.extend_from_slice(tail.as_bytes());
   out
 }

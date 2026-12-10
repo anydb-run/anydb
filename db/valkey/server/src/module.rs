@@ -3,8 +3,6 @@
 use anydb_base::EngineKind;
 use anydb_engine_spi::EngineModuleSpi;
 use anydb_tenant::TenantPlane;
-use anydb_usage::UsageRollupCfg;
-use anydb_valkey_json::JsonStore;
 use anydb_valkey_lua::LuaVm;
 use anydb_valkey_proto::DEFAULT_PORT;
 use anydb_valkey_queue::QueueCfg;
@@ -33,8 +31,6 @@ impl EngineModuleSpi for ValkeyModule {
 pub struct ValkeyCore<L, S> {
   /// Tenant control plane for the owning worker core.
   pub tenant: TenantPlane<L, S>,
-  /// Billing rollup configuration.
-  pub usage: UsageRollupCfg,
   /// Physical keyspace of the Valkey engine plane.
   pub keyspace: ValkeyKeyspace,
   /// Queue subsystem tunables.
@@ -49,12 +45,5 @@ impl<L, S> ValkeyCore<L, S> {
   #[must_use]
   pub fn lua_vm(&self) -> LuaVm {
     LuaVm::new()
-  }
-
-  /// Binds the JSON document store to this core keyspace.
-  #[inline]
-  #[must_use]
-  pub fn json_store(&self) -> JsonStore {
-    JsonStore::new(self.keyspace.clone())
   }
 }

@@ -6,7 +6,10 @@
 //! Read-only commands use one snapshot timestamp for both the metadata row and
 //! its chunk rows, so a value is never assembled from two snapshots.
 
-use core::cell::Cell;
+use core::{
+  cell::{Cell, RefCell},
+  mem,
+};
 use std::time::Instant;
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget, tso_physical_ms};
@@ -14,13 +17,15 @@ use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnC
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  Error, Result, ValkeyKeyspace, ValkeyMeta, ValkeyType, decode_meta, encode_meta,
+  Error, Result, ValkeyKeyspace, ValkeyMeta, ValkeyType, db_map_decode, decode_meta, encode_meta,
   gc::GcTask,
   key::{
-    INLINE_MAX_BYTES, KEY_HASH_LEN, KeyValue, META_TAG, STRING_CHUNK_BYTES, STRING_MAX_BYTES,
-    SYS_VALKEY_GC, chunk_end, chunk_key, chunk_start, db_prefix, meta_key, meta_key_hashed,
+    KEY_HASH_LEN, KeyValue, META_TAG, STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_GC,
+    SYS_VALKEY_PREFIX_LI, chunk_key, db_prefix, meta_key, meta_key_hashed,
   },
-  meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE},
+  meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE, STRING_ENC_INT64, STRING_INT64_BYTES},
+  number::parse_i64,
+  system_key::{DbMapEntry, db_map_key},
 };
 
 /// Odd additive step of the local sampling seed (golden ratio).
@@ -42,6 +47,32 @@ pub struct ValkeyStore<B> {
   /// A per-engine counter keeps `RANDOMKEY` varied without spending a TSO round
   /// trip; it is atomic-free because the engine is not shared across threads.
   sample_seed: Cell<u64>,
+  /// Expired containers discovered by a foreground read.
+  ///
+  /// Read commands return immediately and leave their cleanup here; the next
+  /// GC drain revalidates and removes them in the background.
+  deferred_expire: RefCell<ExpiredList>,
+  /// Container versions allocated by the current transaction.
+  ///
+  /// The first write reuses the transaction start timestamp; a second container
+  /// in the same transaction needs its own globally unique version.
+  version_seq: Cell<u64>,
+}
+
+/// User key and metadata of one expired container.
+pub(crate) type ExpiredEntry = (Vec<u8>, ValkeyMeta);
+/// Expired containers discovered by one read.
+pub(crate) type ExpiredList = Vec<ExpiredEntry>;
+/// Metadata slots and their expired containers.
+pub(crate) type MetaLoad = (Vec<Option<ValkeyMeta>>, ExpiredList);
+
+/// Version and TTL of one string write.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WriteOpt {
+  /// Container version allocated by the transaction.
+  pub version: u64,
+  /// Absolute expiry deadline, or zero when persistent.
+  pub expire_at_ms: u64,
 }
 
 /// Read view shared by metadata and chunk row reads.
@@ -92,6 +123,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       clock: None,
       last_ts: Cell::new(0),
       sample_seed: Cell::new(SAMPLE_SEED_STEP),
+      deferred_expire: RefCell::new(Vec::new()),
+      version_seq: Cell::new(0),
     })
   }
 
@@ -141,6 +174,33 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     tso_physical_ms(self.last_ts.get())
   }
 
+  /// Latest PD TSO observed by this engine.
+  #[inline]
+  pub(crate) fn last_ts(&self) -> u64 {
+    self.last_ts.get()
+  }
+
+  /// Refreshes the observed TSO without allocating a container version.
+  pub(crate) async fn observe_tso(&self) -> Result<()> {
+    let ts = self.backend.tso().await?;
+    self.last_ts.set(ts);
+    Ok(())
+  }
+
+  /// Allocates one globally unique version from the cluster TSO.
+  ///
+  /// Multi-key writes need one distinct version per container because the
+  /// versioned interval identifies the container; a single-key write reuses the
+  /// transaction start timestamp instead.
+  pub(crate) async fn unique_version(&self) -> Result<u64> {
+    let version = self.backend.tso().await?;
+    self.last_ts.set(version);
+    if version == 0 {
+      return Err(Error::VersionReuse);
+    }
+    Ok(version)
+  }
+
   /// Advances the atomic-free local seed of the sampling commands.
   #[inline]
   pub(crate) fn next_sample_seed(&self) -> u64 {
@@ -182,17 +242,72 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     )
     .await?;
     self.last_ts.set(txn.start_ts());
+    self.version_seq.set(0);
     Ok(txn)
   }
 
-  /// Allocates one container version newer than the replaced metadata.
-  pub(crate) async fn next_version(&self, old: Option<&ValkeyMeta>) -> Result<u64> {
-    let version = self.backend.tso().await?;
-    self.last_ts.set(version);
+  /// Version of one container write inside an already started transaction.
+  ///
+  /// The first write reuses the transaction start timestamp recorded by
+  /// `begin_txn`, cutting one PD TSO round trip. A transaction that writes two
+  /// containers (`SMOVE`, for example) needs a distinct globally unique version
+  /// for the second one, so only the first allocation is free.
+  pub(crate) async fn next_version_from_txn(&self, old: Option<&ValkeyMeta>) -> Result<u64> {
+    let seq = self.version_seq.get();
+    let version = if seq == 0 && self.last_ts.get() != 0 {
+      self.version_seq.set(1);
+      self.last_ts.get()
+    } else {
+      let version = self.unique_version().await?;
+      self.version_seq.set(seq.saturating_add(1));
+      version
+    };
     if version == 0 || old.is_some_and(|meta| version <= meta.version) {
       return Err(Error::VersionReuse);
     }
     Ok(version)
+  }
+
+  /// Defers expired cleanup discovered by a foreground read.
+  pub(crate) fn defer_expired(&self, expired_li: ExpiredList) {
+    if expired_li.is_empty() {
+      return;
+    }
+    self.deferred_expire.borrow_mut().extend(expired_li);
+  }
+
+  /// Commits every deferred lazy expiry in one conflict-checked transaction.
+  pub(crate) async fn flush_deferred_expire(&self) -> Result<()> {
+    let expired_li = {
+      let mut pending = self.deferred_expire.borrow_mut();
+      if pending.is_empty() {
+        return Ok(());
+      }
+      mem::take(&mut *pending)
+    };
+    self.purge_expired(&expired_li).await
+  }
+
+  /// Reads one reserved system row through `view`.
+  pub(crate) async fn view_get_system(
+    &self,
+    view: &View<'_, B>,
+    key: Vec<u8>,
+  ) -> Result<Option<Vec<u8>>> {
+    self.keyspace.guard_system_key(self.tenant_id, &key)?;
+    Ok(self.view_get_raw(view, vec![key]).await?.pop().flatten())
+  }
+
+  /// Resolves the physical database of one logical database.
+  ///
+  /// A missing map row falls back to the identity mapping with epoch zero, so a
+  /// tenant that never moved a database keeps working without a bootstrap row.
+  pub async fn resolve_db_map(&self, logical_db_id: u64) -> Result<DbMapEntry> {
+    let view = self.snapshot_view().await?;
+    let key = db_map_key(self.tenant_id, logical_db_id);
+    self.keyspace.guard_db_map_key(self.tenant_id, &key)?;
+    let raw = self.view_get_system(&view, key).await?;
+    Ok(db_map_decode(logical_db_id, raw.as_deref()))
   }
 
   /// Captures one standalone read snapshot.
@@ -213,6 +328,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .keyspace
         .guard_user_key(self.tenant_id, self.db_id, key)?;
     }
+    self.view_get_raw(view, key_li).await
+  }
+
+  /// Reads one batch of already validated rows through `view`.
+  pub(crate) async fn view_get_raw(
+    &self,
+    view: &View<'_, B>,
+    key_li: Vec<Vec<u8>>,
+  ) -> Result<Vec<Option<Vec<u8>>>> {
     match view {
       View::Snapshot(ts) => Ok(
         self
@@ -291,7 +415,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     &self,
     view: &View<'_, B>,
     key_li: &[Vec<u8>],
-  ) -> Result<(Vec<Option<ValkeyMeta>>, Vec<(Vec<u8>, ValkeyMeta)>)> {
+  ) -> Result<MetaLoad> {
     let mut meta_li = self.fetch_meta_view(view, key_li).await?;
     let now = self.now_ms(view);
     let mut expired_li = Vec::new();
@@ -311,7 +435,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   ///
   /// The re-read makes the cleanup conflict checked: a container replaced by a
   /// concurrent writer is no longer expired and is left untouched.
-  pub(crate) async fn purge_expired(&self, expired_li: &[(Vec<u8>, ValkeyMeta)]) -> Result<()> {
+  pub(crate) async fn purge_expired(&self, expired_li: &[ExpiredEntry]) -> Result<()> {
     if expired_li.is_empty() {
       return Ok(());
     }
@@ -340,29 +464,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         }
         Ok(meta.ext_header.clone())
       }
+      STRING_ENC_INT64 => Ok(int64_text(meta)?.into_bytes()),
       STRING_ENC_CHUNKED => self.read_chunked_view(view, meta).await,
       _ => Err(Error::CorruptMeta),
     }
-  }
-
-  /// Reads and validates every chunk of one external string version.
-  async fn read_chunked_view(&self, view: &View<'_, B>, meta: &ValkeyMeta) -> Result<Vec<u8>> {
-    let len = usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
-    if len <= INLINE_MAX_BYTES {
-      return Err(Error::CorruptMeta);
-    }
-    let total_chunk = len.div_ceil(STRING_CHUNK_BYTES);
-    let begin = chunk_start(self.tenant_id, self.db_id, meta.version);
-    let end = chunk_end(self.tenant_id, self.db_id, meta.version);
-    let pair_li = self
-      .view_scan(
-        view,
-        &begin,
-        &end,
-        u32::try_from(total_chunk).map_err(|_| Error::TooLarge)?,
-      )
-      .await?;
-    self.collect_chunk_li(meta, pair_li, 0, total_chunk)
   }
 
   /// Reads the inclusive byte range of one string container through `view`.
@@ -390,101 +495,19 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
             .to_vec(),
         )
       }
+      STRING_ENC_INT64 => {
+        let text = int64_text(meta)?;
+        Ok(
+          text
+            .as_bytes()
+            .get(begin..=last)
+            .ok_or(Error::CorruptMeta)?
+            .to_vec(),
+        )
+      }
       STRING_ENC_CHUNKED => self.read_chunk_slice_view(view, meta, begin, last).await,
       _ => Err(Error::CorruptMeta),
     }
-  }
-
-  /// Reads the overlapping chunks of one external string range.
-  async fn read_chunk_slice_view(
-    &self,
-    view: &View<'_, B>,
-    meta: &ValkeyMeta,
-    begin: usize,
-    last: usize,
-  ) -> Result<Vec<u8>> {
-    let len = usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
-    if last >= len {
-      return Err(Error::CorruptMeta);
-    }
-    let first_idx = begin / STRING_CHUNK_BYTES;
-    let last_idx = last / STRING_CHUNK_BYTES;
-    let chunk_cnt = last_idx - first_idx + 1;
-    let first_key = chunk_key(
-      self.tenant_id,
-      self.db_id,
-      meta.version,
-      u32::try_from(first_idx).map_err(|_| Error::TooLarge)?,
-    );
-    let end = chunk_end(self.tenant_id, self.db_id, meta.version);
-    let pair_li = self
-      .view_scan(
-        view,
-        &first_key,
-        &end,
-        u32::try_from(chunk_cnt).map_err(|_| Error::TooLarge)?,
-      )
-      .await?;
-    let out = self.collect_chunk_li(meta, pair_li, first_idx, chunk_cnt)?;
-    let off = begin - first_idx * STRING_CHUNK_BYTES;
-    let end_off = last - first_idx * STRING_CHUNK_BYTES;
-    out
-      .get(off..=end_off)
-      .map(<[u8]>::to_vec)
-      .ok_or(Error::CorruptChunk)
-  }
-
-  /// Validates and concatenates a contiguous chunk sequence.
-  fn collect_chunk_li(
-    &self,
-    meta: &ValkeyMeta,
-    pair_li: Vec<KeyValue>,
-    first_idx: usize,
-    chunk_cnt: usize,
-  ) -> Result<Vec<u8>> {
-    let len = usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
-    let total_chunk = len.div_ceil(STRING_CHUNK_BYTES);
-    if chunk_cnt == 0
-      || first_idx
-        .checked_add(chunk_cnt)
-        .is_none_or(|end| end > total_chunk)
-      || pair_li.len() != chunk_cnt
-    {
-      return Err(Error::CorruptChunk);
-    }
-    let first_key = chunk_key(
-      self.tenant_id,
-      self.db_id,
-      meta.version,
-      u32::try_from(first_idx).map_err(|_| Error::TooLarge)?,
-    );
-    let base_len = first_key.len() - 4;
-    let mut out = Vec::with_capacity(chunk_cnt.saturating_mul(STRING_CHUNK_BYTES));
-    for (position, (key, value)) in pair_li.into_iter().enumerate() {
-      let idx = first_idx + position;
-      if key.len() != first_key.len() || key.get(..base_len) != first_key.get(..base_len) {
-        return Err(Error::CorruptChunk);
-      }
-      let idx_raw: [u8; 4] = key
-        .get(base_len..)
-        .and_then(|raw| raw.try_into().ok())
-        .ok_or(Error::CorruptChunk)?;
-      let key_idx =
-        usize::try_from(u32::from_be_bytes(idx_raw)).map_err(|_| Error::CorruptChunk)?;
-      if key_idx != idx {
-        return Err(Error::CorruptChunk);
-      }
-      let expected = if idx + 1 == total_chunk {
-        len - idx * STRING_CHUNK_BYTES
-      } else {
-        STRING_CHUNK_BYTES
-      };
-      if value.len() != expected {
-        return Err(Error::CorruptChunk);
-      }
-      out.extend_from_slice(&value);
-    }
-    Ok(out)
   }
 
   /// Appends a meta delete plus its GC task to one mutation batch.
@@ -524,55 +547,65 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Builds the metadata and chunk mutations of one string write.
   ///
-  /// The new version comes from the cluster TSO. Versions must be unique across
-  /// every container of the keyspace; that uniqueness is what keeps one
+  /// The version is the start timestamp of the transaction that read the old
+  /// metadata; it is unique across the keyspace, which keeps one
   /// `[V{ver}, V{ver + 1})` interval from touching another container's rows.
-  pub(crate) async fn push_write(
+  /// A canonical `i64` result takes the `STRING_ENC_INT64` fast path so an
+  /// increment costs one 8-byte metadata mutation.
+  pub(crate) fn push_write(
     &self,
     key: &[u8],
     old: Option<&ValkeyMeta>,
     value: &[u8],
-    expire_at_ms: u64,
+    opt: WriteOpt,
     mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<u64> {
+  ) -> Result<()> {
     if value.len() > STRING_MAX_BYTES {
       return Err(Error::TooLarge);
     }
-    let version = self.backend.tso().await?;
-    self.last_ts.set(version);
-    if version == 0 || old.is_some_and(|meta| version <= meta.version) {
+    if opt.version == 0 || old.is_some_and(|meta| opt.version <= meta.version) {
       return Err(Error::VersionReuse);
     }
     let exact_len = i64::try_from(value.len()).map_err(|_| Error::TooLarge)?;
-    let inline = value.len() <= INLINE_MAX_BYTES;
-    let encoding = if inline {
-      STRING_ENC_INLINE
+    let meta = if let Ok(number) = parse_i64(value) {
+      ValkeyMeta {
+        kind: ValkeyType::String,
+        version: opt.version,
+        expire_at_ms: opt.expire_at_ms,
+        encoding: STRING_ENC_INT64,
+        len_mode: 0,
+        exact_len,
+        ext_header: number.to_be_bytes().to_vec(),
+      }
     } else {
-      STRING_ENC_CHUNKED
-    };
-    let ext_header = if inline { value.to_vec() } else { Vec::new() };
-    let meta = ValkeyMeta {
-      kind: ValkeyType::String,
-      version,
-      expire_at_ms,
-      encoding,
-      len_mode: 0,
-      exact_len,
-      ext_header,
+      let inline = value.len() <= STRING_CHUNK_BYTES;
+      ValkeyMeta {
+        kind: ValkeyType::String,
+        version: opt.version,
+        expire_at_ms: opt.expire_at_ms,
+        encoding: if inline {
+          STRING_ENC_INLINE
+        } else {
+          STRING_ENC_CHUNKED
+        },
+        len_mode: 0,
+        exact_len,
+        ext_header: if inline { value.to_vec() } else { Vec::new() },
+      }
     };
     let meta_key = self.meta_key_of(key);
     mutation_li.push(MutationEntry::put(&meta_key, &encode_meta(&meta)?));
-    if !inline {
+    if meta.encoding_tag() == STRING_ENC_CHUNKED {
       for (idx, chunk) in value.chunks(STRING_CHUNK_BYTES).enumerate() {
         let idx = u32::try_from(idx).map_err(|_| Error::TooLarge)?;
-        let chunk_key = chunk_key(self.tenant_id, self.db_id, version, idx);
+        let chunk_key = chunk_key(self.tenant_id, self.db_id, opt.version, idx);
         mutation_li.push(MutationEntry::put(&chunk_key, chunk));
       }
     }
     if let Some(meta) = old {
       self.push_gc(meta, mutation_li)?;
     }
-    Ok(version)
+    Ok(())
   }
 
   /// Commits one mutation batch read through `txn` and closes it.
@@ -609,6 +642,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         self
           .keyspace
           .guard_gc_key(self.tenant_id, self.db_id, &entry.key)?;
+      } else if SYS_VALKEY_PREFIX_LI
+        .iter()
+        .any(|prefix| entry.key.starts_with(prefix))
+      {
+        self.keyspace.guard_system_key(self.tenant_id, &entry.key)?;
       } else {
         self
           .keyspace
@@ -658,4 +696,14 @@ pub(crate) fn pair_last_index_li(pair_li: &[KeyValue]) -> Vec<usize> {
 /// Whether one container TTL already elapsed.
 pub(crate) fn is_expired(meta: &ValkeyMeta, now_ms: u64) -> bool {
   meta.expire_at_ms != 0 && meta.expire_at_ms <= now_ms
+}
+
+/// Decimal text of one inline `STRING_ENC_INT64` value.
+pub(crate) fn int64_text(meta: &ValkeyMeta) -> Result<String> {
+  let raw: [u8; STRING_INT64_BYTES] = meta
+    .ext_header
+    .as_slice()
+    .try_into()
+    .map_err(|_| Error::CorruptMeta)?;
+  Ok(i64::from_be_bytes(raw).to_string())
 }

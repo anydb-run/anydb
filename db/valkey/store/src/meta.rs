@@ -14,9 +14,7 @@ use zerocopy::{
 
 use crate::{
   Error, Result,
-  bitmap::BITMAP_ENC_EXTERNAL,
   hash::HASH_ENC_EXTERNAL,
-  hll::HLL_ENC_DENSE,
   json::JSON_ENC_CHUNKED,
   key::{LIST_ENC_AUTOID, LIST_ENC_CHUNKED, ValkeyType},
   set::SET_ENC_EXTERNAL,
@@ -31,6 +29,10 @@ pub const ENCODING_MASK: u8 = 0x7F;
 pub(crate) const STRING_ENC_INLINE: u8 = 0;
 /// Encoding tag of a chunked string.
 pub(crate) const STRING_ENC_CHUNKED: u8 = 1;
+/// Encoding tag of a canonical signed 64-bit integer stored inline.
+pub const STRING_ENC_INT64: u8 = 2;
+/// Encoded width of one inline `STRING_ENC_INT64` value.
+pub const STRING_INT64_BYTES: usize = 8;
 
 /// Fixed big-endian header carried before the extension bytes.
 #[repr(C)]
@@ -46,8 +48,6 @@ struct MetaHeader {
 
 /// Encoded width of [`MetaHeader`].
 const HEADER_LEN: usize = size_of::<MetaHeader>();
-
-const _: () = assert!(HEADER_LEN == 27);
 
 /// Metadata row of one Valkey container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,10 +144,9 @@ impl ValkeyMeta {
       // A stream always keeps its state in `G`/`I` rows once it owns a group,
       // pending entry or entry row, so its whole interval is reclaimed.
       ValkeyType::Stream => true,
-      ValkeyType::Bitmap => self.encoding_tag() == BITMAP_ENC_EXTERNAL,
-      ValkeyType::Hll => self.encoding_tag() == HLL_ENC_DENSE,
+      // A dense HyperLogLog is 12 KiB carried inline in `ext_header`.
+      ValkeyType::Hll => false,
       ValkeyType::Json => self.encoding_tag() == JSON_ENC_CHUNKED,
-      ValkeyType::PubSub => false,
     }
   }
 }

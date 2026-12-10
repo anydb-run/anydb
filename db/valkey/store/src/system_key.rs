@@ -1,0 +1,223 @@
+//! Reserved tenant-level system keys and their fixed zerocopy layouts.
+//!
+//! These keys live beside `SYS_VALKEY_GC`, never under a user `v{tid}` prefix.
+//! Each layout is a `#[repr(C)]` `Unaligned` struct, so encoding and decoding use
+//! `zerocopy` instead of hand-written byte offsets.
+
+use core::mem::size_of;
+
+use anydb_base::TenantId;
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
+};
+
+use crate::key::{
+  SYS_VALKEY_DB_MAP, SYS_VALKEY_FUNC, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT,
+};
+
+/// Width of a SHA-1 script digest.
+pub const SHA1_LEN: usize = 20;
+/// Background retention of one pub/sub registry row.
+///
+/// Rows older than this are reclaimed by the same bounded GC pass that drains
+/// discarded container versions, so a disconnected channel does not leak.
+pub const PUBSUB_RETENTION_MS: u64 = 60_000;
+
+/// Fixed head of one tenant script cache key.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+pub(crate) struct ScriptKeyHead {
+  pub(crate) tenant_id: U64,
+  pub(crate) sha1: [u8; SHA1_LEN],
+  pub(crate) flush_epoch: U64,
+}
+
+/// Fixed head of one function library key.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+pub(crate) struct FuncKeyHead {
+  pub(crate) tenant_id: U64,
+}
+
+/// Fixed head of one pub/sub registry key.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+pub(crate) struct PubSubKeyHead {
+  pub(crate) tenant_id: U64,
+  pub(crate) is_shard: u8,
+}
+
+/// Fixed tail carrying the timestamp or sequence of one pub/sub entry.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+pub(crate) struct PubSubKeyTail {
+  pub(crate) ts_seq: U64,
+}
+
+/// Fixed key of one logical-to-physical database map entry.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+pub(crate) struct DbMapKey {
+  pub(crate) tenant_id: U64,
+  pub(crate) logical_db_id: U64,
+}
+
+/// Fixed value of one logical-to-physical database map entry.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+pub(crate) struct DbMapValue {
+  pub(crate) phys_db_id: U64,
+  pub(crate) db_epoch: U64,
+}
+
+/// Resolved physical database of one tenant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbMapEntry {
+  /// Physical logical database reused by the engine.
+  pub phys_db_id: u64,
+  /// Flush epoch observed at resolution time.
+  pub db_epoch: u64,
+}
+
+impl DbMapEntry {
+  /// Identity mapping used when the map row is absent.
+  #[inline]
+  #[must_use]
+  pub const fn identity(logical_db_id: u64) -> Self {
+    Self {
+      phys_db_id: logical_db_id,
+      db_epoch: 0,
+    }
+  }
+}
+
+/// Builds the `SYS_VALKEY_DB_MAP` key of one logical database.
+#[must_use]
+pub fn db_map_key(tenant_id: TenantId, logical_db_id: u64) -> Vec<u8> {
+  let head = DbMapKey {
+    tenant_id: U64::new(tenant_id.get()),
+    logical_db_id: U64::new(logical_db_id),
+  };
+  let mut out = Vec::with_capacity(SYS_VALKEY_DB_MAP.len() + size_of::<DbMapKey>());
+  out.extend_from_slice(SYS_VALKEY_DB_MAP);
+  out.extend_from_slice(head.as_bytes());
+  out
+}
+
+/// Encodes the value of one `SYS_VALKEY_DB_MAP` row.
+#[must_use]
+pub fn db_map_encode(entry: DbMapEntry) -> [u8; 16] {
+  let value = DbMapValue {
+    phys_db_id: U64::new(entry.phys_db_id),
+    db_epoch: U64::new(entry.db_epoch),
+  };
+  let mut out = [0_u8; 16];
+  out.copy_from_slice(value.as_bytes());
+  out
+}
+
+/// Decodes one `SYS_VALKEY_DB_MAP` value, falling back to identity.
+#[must_use]
+pub fn db_map_decode(logical_db_id: u64, raw: Option<&[u8]>) -> DbMapEntry {
+  let Some(raw) = raw else {
+    return DbMapEntry::identity(logical_db_id);
+  };
+  let Ok(value) = DbMapValue::ref_from_bytes(raw) else {
+    return DbMapEntry::identity(logical_db_id);
+  };
+  DbMapEntry {
+    phys_db_id: value.phys_db_id.get(),
+    db_epoch: value.db_epoch.get(),
+  }
+}
+
+/// Builds the key of one tenant script cache entry.
+#[must_use]
+pub fn script_key(tenant_id: TenantId, sha1: &[u8; SHA1_LEN], flush_epoch: u64) -> Vec<u8> {
+  let head = ScriptKeyHead {
+    tenant_id: U64::new(tenant_id.get()),
+    sha1: *sha1,
+    flush_epoch: U64::new(flush_epoch),
+  };
+  let mut out = Vec::with_capacity(SYS_VALKEY_SCRIPT.len() + size_of::<ScriptKeyHead>());
+  out.extend_from_slice(SYS_VALKEY_SCRIPT);
+  out.extend_from_slice(head.as_bytes());
+  out
+}
+
+/// Builds the key of one tenant function library.
+#[must_use]
+pub fn func_key(tenant_id: TenantId, lib_name: &[u8]) -> Vec<u8> {
+  let head = FuncKeyHead {
+    tenant_id: U64::new(tenant_id.get()),
+  };
+  let mut out =
+    Vec::with_capacity(SYS_VALKEY_FUNC.len() + size_of::<FuncKeyHead>() + lib_name.len());
+  out.extend_from_slice(SYS_VALKEY_FUNC);
+  out.extend_from_slice(head.as_bytes());
+  out.extend_from_slice(lib_name);
+  out
+}
+
+/// Builds the inclusive prefix of one tenant function library.
+#[must_use]
+pub fn func_prefix(tenant_id: TenantId) -> Vec<u8> {
+  func_key(tenant_id, b"")
+}
+
+/// Builds one pub/sub registry key ordered by channel and timestamp.
+#[must_use]
+pub fn pubsub_key(tenant_id: TenantId, is_shard: bool, channel: &[u8], ts_seq: u64) -> Vec<u8> {
+  let head = PubSubKeyHead {
+    tenant_id: U64::new(tenant_id.get()),
+    is_shard: u8::from(is_shard),
+  };
+  let tail = PubSubKeyTail {
+    ts_seq: U64::new(ts_seq),
+  };
+  let mut out = Vec::with_capacity(
+    SYS_VALKEY_PUBSUB.len()
+      + size_of::<PubSubKeyHead>()
+      + channel.len()
+      + size_of::<PubSubKeyTail>(),
+  );
+  out.extend_from_slice(SYS_VALKEY_PUBSUB);
+  out.extend_from_slice(head.as_bytes());
+  out.extend_from_slice(channel);
+  out.extend_from_slice(tail.as_bytes());
+  out
+}
+
+/// Whether one pub/sub registry row is older than the retention window.
+#[inline]
+#[must_use]
+pub fn pubsub_expired(ts_seq_ms: u64, now_ms: u64) -> bool {
+  now_ms.saturating_sub(ts_seq_ms) >= PUBSUB_RETENTION_MS
+}
+
+/// Inclusive prefix of every pub/sub row of one tenant.
+#[must_use]
+pub fn pubsub_prefix(tenant_id: TenantId) -> Vec<u8> {
+  let mut out = Vec::with_capacity(SYS_VALKEY_PUBSUB.len() + 8);
+  out.extend_from_slice(SYS_VALKEY_PUBSUB);
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out
+}
+
+/// Exclusive end of every pub/sub row of one tenant.
+#[must_use]
+pub fn pubsub_end(tenant_id: TenantId) -> Vec<u8> {
+  if tenant_id.get() == u64::MAX {
+    return SYS_VALKEY_PUBSUB_END.to_vec();
+  }
+  pubsub_prefix(TenantId::new(tenant_id.get() + 1))
+}
+
+/// Timestamp or sequence carried by one pub/sub registry key.
+#[must_use]
+pub fn pubsub_key_ts(key: &[u8]) -> Option<u64> {
+  let raw = key.strip_prefix(SYS_VALKEY_PUBSUB)?;
+  let tail = raw.get(raw.len().checked_sub(8)?..)?;
+  let (tail, _) = PubSubKeyTail::ref_from_prefix(tail).ok()?;
+  Some(tail.ts_seq.get())
+}

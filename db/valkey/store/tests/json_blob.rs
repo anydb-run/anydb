@@ -205,6 +205,8 @@ fn ttl_is_preserved_and_expired_documents_disappear() {
   );
   set_now(now_ms() + 2_000);
   assert!(block_on(store.json_load(b"ttl")).unwrap().is_none());
+  // The read defers cleanup; the next background drain revalidates and drops it.
+  block_on(store.drain_gc(8)).unwrap();
   assert!(meta_of(&cluster, &keyspace, b"ttl").is_none());
 }
 

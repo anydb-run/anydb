@@ -1,14 +1,15 @@
 //! 16,384-register HyperLogLog registers, packing and cardinality estimate.
 //!
 //! Registers use `p = 14`, so one dense sketch is exactly 12 KiB packed at six
-//! bits per register. Small sketches stay in a compact sorted sparse form; the
-//! first add that no longer fits promotes the sketch to the dense chunks. The
-//! cardinality estimate follows Ertl's improved estimator, which keeps the
-//! standard error below one percent without a bias table.
+//! bits per register and fits inline in `ValkeyMeta::ext_header`. Small sketches
+//! stay in a compact sorted sparse form; the first add that no longer fits
+//! promotes the sketch to the inline dense form. The cardinality estimate
+//! follows Ertl's improved estimator, which keeps the standard error below one
+//! percent without a bias table.
 
 use ihash::hash64;
 
-use crate::{Error, Result, ValkeyMeta};
+use crate::{Error, Result};
 
 /// Register count exponent.
 pub const HLL_P: u32 = 14;
@@ -18,12 +19,8 @@ pub const HLL_REG_CNT: usize = 1 << HLL_P;
 pub const HLL_Q: u32 = 64 - HLL_P;
 /// Largest register value.
 pub const HLL_REG_MAX: u8 = 63;
-/// Packed dense register bytes.
+/// Packed dense register bytes, stored inline in `ext_header`.
 pub const HLL_DENSE_BYTES: usize = 12_288;
-/// Bytes in one dense chunk row.
-pub const HLL_DENSE_CHUNK_BYTES: usize = 4_096;
-/// Dense chunk row count.
-pub const HLL_DENSE_CHUNK_CNT: usize = HLL_DENSE_BYTES / HLL_DENSE_CHUNK_BYTES;
 /// Largest encoded sparse sketch kept inline in the metadata row.
 pub const HLL_SPARSE_MAX_BYTES: usize = 4_096;
 /// Encoding tag of an inline sparse sketch.
@@ -60,12 +57,6 @@ impl HllData {
     }
     changed
   }
-}
-
-/// Whether one metadata row holds the dense external encoding.
-#[inline]
-pub(crate) fn hll_is_dense(meta: &ValkeyMeta) -> bool {
-  meta.encoding_tag() == HLL_ENC_DENSE
 }
 
 /// Whether a sparse pair list still fits in the metadata row.

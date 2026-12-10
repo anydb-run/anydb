@@ -170,50 +170,49 @@ fn hset_counts_only_new_fields_and_keeps_the_last_value() {
 #[test]
 fn inline_hash_promotes_at_the_metadata_byte_limit() {
   let f = fixture();
-  // Each inline entry costs 12 header bytes plus field and value bytes, so 15
-  // three-byte fields serialize to 242 bytes and still fit the 256-byte cap.
-  let first = field_pair_li("f", 15);
-  assert_eq!(block_on(f.store.hset(b"h", &first)).unwrap(), 15);
+  // Each inline entry costs 12 header bytes plus field and value bytes. 63
+  // three-byte fields with a 1024-byte value serialize to 65,459 bytes and fit
+  // the 64 KiB metadata extension; the 64th entry pushes it over the cap.
+  let value = vec![b'x'; 1024];
+  let first: Vec<KeyValue> = (0..63)
+    .map(|idx| (format!("f{idx:02}").into_bytes(), value.clone()))
+    .collect();
+  assert_eq!(block_on(f.store.hset(b"h", &first)).unwrap(), 63);
   let inline = f.meta(b"h").unwrap();
-  assert_eq!(inline.exact_len, 15);
+  assert_eq!(inline.exact_len, 63);
   assert!(f.row(inline.version, b"f00").is_none());
 
   assert_eq!(
-    block_on(f.store.hset(b"h", &[pair(b"f15", b"v")])).unwrap(),
+    block_on(f.store.hset(b"h", &[pair(b"f63", &[b'v'; 100])])).unwrap(),
     1
   );
   let external = f.meta(b"h").unwrap();
   assert_eq!(external.exact_len, -1);
   assert_ne!(external.version, inline.version);
   assert!(f.row(external.version, b"f00").is_some());
-  assert!(f.row(external.version, b"f15").is_some());
+  assert!(f.row(external.version, b"f63").is_some());
 
   let counter_li = f.counter_li(external.version);
   assert_eq!(counter_li.len(), usize::from(COUNTER_SHARD_CNT));
-  assert_eq!(counter_li.iter().sum::<u64>(), 16);
+  assert_eq!(counter_li.iter().sum::<u64>(), 64);
   assert!(counter_li.iter().filter(|value| **value > 0).count() > 1);
-  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 16);
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 64);
 }
 
 #[test]
 fn inline_hash_promotes_at_the_value_byte_limit() {
   let f = fixture();
-  // A one-byte field and a 240-byte value serialize to 255 bytes including the
-  // per-entry headers, which still fits the metadata cap.
-  let value = vec![b'x'; 240];
+  // A one-byte field and a 64 KiB value exceed the metadata extension cap once
+  // the 12-byte entry header is added.
+  let value = vec![b'x'; 65_536];
   assert_eq!(
     block_on(f.store.hset(b"h", &[pair(b"a", &value)])).unwrap(),
     1
   );
-  assert_eq!(f.meta(b"h").unwrap().exact_len, 1);
-
-  assert_eq!(
-    block_on(f.store.hset(b"h", &[pair(b"bb", b"yy")])).unwrap(),
-    1
-  );
   let external = f.meta(b"h").unwrap();
   assert_eq!(external.exact_len, -1);
-  assert_eq!(f.counter_li(external.version).iter().sum::<u64>(), 2);
+  assert!(f.row(external.version, b"a").is_some());
+  assert_eq!(f.counter_li(external.version).iter().sum::<u64>(), 1);
 }
 
 #[test]
