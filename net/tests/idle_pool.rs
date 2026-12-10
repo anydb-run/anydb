@@ -202,10 +202,17 @@ async fn park_shrinks_hot_overlay_and_deep_sleep_uses_one_page() -> io::Result<(
       "tier 1 must retain only the encoded bytes"
     );
 
-    sleep(Duration::from_millis(5)).await;
-    let sweep = idle_pool.sweep();
-    assert!(sweep.first_err.is_none());
-    assert!(sweep.resumed_li.is_empty());
+    // The 1 ms deep deadline can land on the current timer tick, so sweep
+    // until the overlay really moves instead of trusting one short sleep.
+    for _ in 0..2_000 {
+      if idle_pool.overlay_byte() == page_byte() {
+        break;
+      }
+      sleep(Duration::from_millis(1)).await;
+      let sweep = idle_pool.sweep();
+      assert!(sweep.first_err.is_none());
+      assert!(sweep.resumed_li.is_empty());
+    }
     assert_eq!(
       idle_pool.overlay_byte(),
       page_byte(),
