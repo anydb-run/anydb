@@ -1,5 +1,5 @@
 use core::{
-  cell::Cell,
+  cell::{Cell, RefCell},
   future::Future,
   ops::Range,
   pin::pin,
@@ -15,10 +15,51 @@ use anydb_valkey_store::{
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
+  static RACE: RefCell<Option<RacePlan>> = const { RefCell::new(None) };
+}
+
+/// One armed interruption of a `PFCOUNT` cache write.
+struct RacePlan {
+  cluster: MockCluster,
+  keyspace: ValkeyKeyspace,
+  armed: bool,
 }
 
 fn now_ms() -> u64 {
   NOW_MS.with(Cell::get)
+}
+
+/// Clock that commits a concurrent `PFADD` on the first read of a `PFCOUNT`.
+///
+/// `PFCOUNT` reads the sketch from a snapshot and later re-reads its metadata
+/// in a fresh transaction before caching the estimate. Firing the add from the
+/// clock hook runs it exactly between those two reads, so the cache write sees
+/// registers that no longer match the observed snapshot.
+fn racy_now() -> u64 {
+  let fired = RACE.with(|slot| {
+    let mut slot = slot.borrow_mut();
+    match slot.as_mut() {
+      Some(plan) if plan.armed => {
+        plan.armed = false;
+        true
+      }
+      _ => false,
+    }
+  });
+  if fired {
+    let (cluster, keyspace) = RACE.with(|slot| {
+      let slot = slot.borrow();
+      let plan = slot.as_ref().expect("armed race plan");
+      (plan.cluster.clone(), plan.keyspace.clone())
+    });
+    let codec = cluster.codec("anydb").unwrap();
+    let client = MockTiKvClient::new(cluster, codec);
+    let store = ValkeyStore::new(client, keyspace, tenant(), db())
+      .unwrap()
+      .with_clock(now_ms);
+    block_on(store.pfadd(b"hll", &[b"beta".to_vec()])).unwrap();
+  }
+  now_ms()
 }
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -104,6 +145,36 @@ fn pfadd_and_pfcount_roundtrip() {
   assert_eq!(block_on(store.pfcount(&[b"empty".to_vec()])).unwrap(), 0);
   assert_eq!(block_on(store.pfcount(&[b"absent".to_vec()])).unwrap(), 0);
   assert_eq!(block_on(store.pfcount(&[])).unwrap(), 0);
+}
+
+#[test]
+fn concurrent_pfadd_rejects_the_stale_estimate() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+    .unwrap()
+    .with_clock(racy_now);
+  RACE.with(|slot| {
+    *slot.borrow_mut() = Some(RacePlan {
+      cluster: cluster.clone(),
+      keyspace: keyspace.clone(),
+      armed: false,
+    });
+  });
+
+  block_on(store.pfadd(b"hll", &[b"alpha".to_vec()])).unwrap();
+  RACE.with(|slot| slot.borrow_mut().as_mut().unwrap().armed = true);
+  let observed = block_on(store.pfcount(&[b"hll".to_vec()])).unwrap();
+  assert_eq!(observed, 1);
+  // The interleaved add rewrote the registers, so the estimate computed from
+  // the older snapshot must not be persisted.
+  assert_eq!(meta_of(&cluster, &keyspace, b"hll").unwrap().exact_len, -1);
+  let fresh = block_on(store.pfcount(&[b"hll".to_vec()])).unwrap();
+  assert_eq!(fresh, 2);
+  assert_eq!(meta_of(&cluster, &keyspace, b"hll").unwrap().exact_len, 2);
+  RACE.with(|slot| *slot.borrow_mut() = None);
 }
 
 #[test]

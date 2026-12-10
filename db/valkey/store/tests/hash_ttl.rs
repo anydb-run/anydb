@@ -8,8 +8,8 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  COUNTER_SHARD_CNT, Error, FieldExpireCond, GcDrain, KeyValue, SetCfg, ValkeyKeyspace, ValkeyMeta,
-  ValkeyStore, counter_slot_key, decode_meta, hash_field_key, meta_key,
+  COUNTER_SHARD_CNT, Error, FieldExpireCond, GcDrain, HRandField, HRandFieldCfg, KeyValue, SetCfg,
+  ValkeyKeyspace, ValkeyMeta, ValkeyStore, counter_slot_key, decode_meta, hash_field_key, meta_key,
 };
 
 thread_local! {
@@ -446,6 +446,58 @@ fn lazy_expiry_filters_external_fields() {
   assert_eq!(pair_li.len(), 64);
   assert!(!pair_li.iter().any(|(field, _)| field == b"f00"));
   assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 64);
+}
+
+#[test]
+fn hrandfield_prunes_expired_external_fields_and_updates_the_counter() {
+  let f = fixture();
+  let base = now_ms();
+  block_on(f.store.hset(b"h", &field_pair_li("f", 65))).unwrap();
+  let version = f.meta(b"h").unwrap().version;
+  assert_eq!(
+    block_on(f.store.hpexpire(
+      b"h",
+      &[b"f00".to_vec(), b"f01".to_vec()],
+      1_000,
+      FieldExpireCond::Always
+    ))
+    .unwrap(),
+    vec![1, 1]
+  );
+  set_now(base + 1_001);
+  assert!(matches!(
+    block_on(f.store.hrandfield(b"h", &HRandFieldCfg::default())).unwrap(),
+    HRandField::Field(Some(_))
+  ));
+  assert!(f.row(version, b"f00").is_none());
+  assert_eq!(f.meta(b"h").unwrap().exact_len, 63);
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 63);
+}
+
+#[test]
+fn hrandfield_drops_an_external_hash_whose_fields_all_expired() {
+  let f = fixture();
+  let base = now_ms();
+  let pair_li = field_pair_li("f", 65);
+  block_on(f.store.hset(b"h", &pair_li)).unwrap();
+  let field_li: Vec<Vec<u8>> = pair_li.iter().map(|(field, _)| field.clone()).collect();
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire(b"h", &field_li, 1_000, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![1; 65]
+  );
+  set_now(base + 1_001);
+  // The write path must drop the now-empty container instead of leaving a meta
+  // row whose counter still reports the pre-expiry length.
+  assert!(matches!(
+    block_on(f.store.hrandfield(b"h", &HRandFieldCfg::default())).unwrap(),
+    HRandField::Field(None)
+  ));
+  assert!(f.meta(b"h").is_none());
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 0);
 }
 
 #[test]

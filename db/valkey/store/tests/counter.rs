@@ -1,8 +1,36 @@
-use anydb_base::{DatabaseId, TenantId};
-use anydb_valkey_store::{
-  ADAPTIVE_COUNTER_SHARD_CNT, ADAPTIVE_COUNTER_SPLIT_THRESHOLD, AdaptiveCounter, CounterDelta,
-  CounterPlan, ONE_PC_MAX_MUTATION_CNT, ValkeyMeta, ValkeyType, counter_slot_key,
+use core::{
+  cell::Cell,
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
 };
+
+use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_valkey_store::{
+  ADAPTIVE_COUNTER_SHARD_CNT, ADAPTIVE_COUNTER_SPLIT_THRESHOLD, AdaptiveCounter, COUNTER_SHARD_CNT,
+  CounterDelta, CounterPlan, KeyValue, ONE_PC_MAX_MUTATION_CNT, ValkeyKeyspace, ValkeyMeta,
+  ValkeyStore, ValkeyType, ZAddCfg, ZItem, counter_shard_of, counter_slot_key, decode_meta,
+  encode_meta, meta_key,
+};
+
+thread_local! {
+  static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
+}
+
+fn now_ms() -> u64 {
+  NOW_MS.with(Cell::get)
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+      return value;
+    }
+  }
+}
 
 fn tenant() -> TenantId {
   TenantId::new(1)
@@ -10,6 +38,94 @@ fn tenant() -> TenantId {
 
 fn db() -> DatabaseId {
   DatabaseId::new(2)
+}
+
+struct Fixture {
+  store: ValkeyStore<MockTiKvClient>,
+  cluster: MockCluster,
+  keyspace: ValkeyKeyspace,
+}
+
+fn fixture() -> Fixture {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+    .unwrap()
+    .with_clock(now_ms);
+  Fixture {
+    store,
+    cluster,
+    keyspace,
+  }
+}
+
+impl Fixture {
+  fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
+    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    self
+      .cluster
+      .get_value(&physical, self.cluster.tso_one())
+      .map(|raw| decode_meta(&raw).unwrap())
+  }
+
+  fn shard(&self, version: u64, slot: u8) -> u64 {
+    let physical = self
+      .keyspace
+      .pack(&counter_slot_key(tenant(), db(), version, slot));
+    self
+      .cluster
+      .get_value(&physical, self.cluster.tso_one())
+      .map(|raw| u64::from_be_bytes(raw.try_into().unwrap()))
+      .unwrap_or(0)
+  }
+
+  fn shard_sum(&self, version: u64) -> u64 {
+    (0..COUNTER_SHARD_CNT)
+      .map(|slot| self.shard(version, slot))
+      .sum()
+  }
+
+  /// Writes one external metadata row whose counter is still inline.
+  fn seed_cold(&self, key: &[u8], kind: ValkeyType, version: u64, len: i64) {
+    let mut meta = ValkeyMeta::new(kind, version);
+    meta.encoding = 1;
+    meta.len_mode = 0;
+    meta.exact_len = len;
+    let write_li = vec![(
+      self.keyspace.pack(&meta_key(tenant(), db(), key)),
+      Some(encode_meta(&meta).unwrap()),
+    )];
+    let start_ts = self.cluster.tso_one();
+    let commit_ts = self.cluster.tso_one();
+    self.cluster.commit_write(write_li, start_ts, commit_ts, 0);
+  }
+}
+
+/// Distinct keys that cover shard zero and `cnt - 1` further shards.
+fn multi_shard_key_li(prefix: &str, cnt: usize) -> Vec<Vec<u8>> {
+  let mut out = Vec::with_capacity(cnt);
+  let mut idx = 0_u32;
+  while out.is_empty() {
+    let key = format!("{prefix}{idx}").into_bytes();
+    idx += 1;
+    if counter_shard_of(&key) == 0 {
+      out.push(key);
+    }
+  }
+  let mut slot_li = vec![0_u8];
+  while out.len() < cnt {
+    let key = format!("{prefix}{idx}").into_bytes();
+    idx += 1;
+    let slot = counter_shard_of(&key);
+    if slot_li.contains(&slot) {
+      continue;
+    }
+    slot_li.push(slot);
+    out.push(key);
+  }
+  out
 }
 
 #[test]
@@ -88,7 +204,7 @@ fn plan_writes_only_the_target_shard_row() {
   AdaptiveCounter::cold(0).push_mutation_li(
     (tenant(), db(), 11),
     plan,
-    &shard_li,
+    &mut shard_li,
     &mut mutation_li,
   );
   assert_eq!(mutation_li.len(), 1);
@@ -98,17 +214,19 @@ fn plan_writes_only_the_target_shard_row() {
   );
   // The stored shard value is accumulated, not overwritten by the delta.
   assert_eq!(mutation_li[0].value, CounterDelta::encode(3));
+  assert_eq!(shard_li[usize::from(slot)], 3);
 
   let promote = CounterPlan::Promote {
     base: 5,
     slot: 3,
     delta: 2,
   };
+  let mut shard_li = [0_i64; 64];
   let mut mutation_li = Vec::new();
   AdaptiveCounter::cold(0).push_mutation_li(
     (tenant(), db(), 11),
     promote,
-    &shard_li,
+    &mut shard_li,
     &mut mutation_li,
   );
   assert_eq!(mutation_li.len(), 2);
@@ -132,12 +250,50 @@ fn promotion_into_shard_zero_merges_the_seed_and_delta() {
       slot: 0,
       delta: 2,
     },
-    &shard_li,
+    &mut shard_li,
     &mut mutation_li,
   );
   assert_eq!(mutation_li.len(), 1);
   assert_eq!(mutation_li[0].key, counter_slot_key(tenant(), db(), 11, 0));
   assert_eq!(mutation_li[0].value, CounterDelta::encode(7));
+  assert_eq!(shard_li[0], 7);
+}
+
+#[test]
+fn promotion_survives_a_later_shard_zero_increment() {
+  let scope = (tenant(), db(), 11);
+  let counter = AdaptiveCounter::cold(0);
+  let mut shard_li = [0_i64; 64];
+  let mut mutation_li = Vec::new();
+  // An unordered batch visits a non-zero shard first: crossing the threshold
+  // seeds shard zero with the inline total.
+  counter.push_mutation_li(
+    scope,
+    CounterPlan::Promote {
+      base: 100,
+      slot: 3,
+      delta: 1,
+    },
+    &mut shard_li,
+    &mut mutation_li,
+  );
+  // Shard zero is visited afterwards and must accumulate onto that seed
+  // instead of replacing it with its bare delta.
+  counter.push_mutation_li(
+    scope,
+    CounterPlan::Shard { slot: 0, delta: 4 },
+    &mut shard_li,
+    &mut mutation_li,
+  );
+  assert_eq!(shard_li[0], 104);
+  assert_eq!(shard_li[3], 1);
+  let zero_key = counter_slot_key(tenant(), db(), 11, 0);
+  let zero_li: Vec<_> = mutation_li
+    .iter()
+    .filter(|entry| entry.key == zero_key)
+    .collect();
+  assert_eq!(zero_li.len(), 1);
+  assert_eq!(zero_li[0].value, CounterDelta::encode(104));
 }
 
 #[test]
@@ -148,4 +304,51 @@ fn shard_snapshot_sums_to_the_container_total() {
   assert_eq!(AdaptiveCounter::total(&shard_li), 12);
   shard_li[0] = -2;
   assert_eq!(AdaptiveCounter::total(&shard_li), 10);
+}
+
+#[test]
+fn a_cross_threshold_batch_keeps_shard_zero_and_exact_totals() {
+  let f = fixture();
+  let base = ADAPTIVE_COUNTER_SPLIT_THRESHOLD;
+  let batch_cnt = 5_u64;
+  let key_li = multi_shard_key_li("m", usize::try_from(batch_cnt).unwrap());
+  let total = u64::try_from(base + i64::try_from(batch_cnt).unwrap()).unwrap();
+  let seed0 = u64::try_from(base + 1).unwrap();
+  // The first visited shard crosses the threshold. Including shard zero and
+  // several other shards in one batch exercises the promotion seed path for
+  // every map iteration order.
+
+  f.seed_cold(b"h", ValkeyType::Hash, 41, base);
+  let pair_li: Vec<KeyValue> = key_li
+    .iter()
+    .map(|field| (field.clone(), b"v".to_vec()))
+    .collect();
+  assert_eq!(block_on(f.store.hset(b"h", &pair_li)).unwrap(), batch_cnt);
+  let meta = f.meta(b"h").unwrap();
+  assert_eq!(meta.len_mode, 1);
+  assert_eq!(meta.exact_len, -1);
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), total);
+  assert_eq!(f.shard(41, 0), seed0);
+  assert_eq!(f.shard_sum(41), total);
+
+  f.seed_cold(b"s", ValkeyType::Set, 42, base);
+  assert_eq!(block_on(f.store.sadd(b"s", &key_li)).unwrap(), batch_cnt);
+  let meta = f.meta(b"s").unwrap();
+  assert_eq!(meta.len_mode, 1);
+  assert_eq!(block_on(f.store.scard(b"s")).unwrap(), total);
+  assert_eq!(f.shard(42, 0), seed0);
+  assert_eq!(f.shard_sum(42), total);
+
+  f.seed_cold(b"z", ValkeyType::ZSet, 43, base);
+  let item_li: Vec<ZItem> = key_li
+    .iter()
+    .map(|member| ZItem::new(1.0, member.clone()))
+    .collect();
+  let outcome = block_on(f.store.zadd(b"z", &item_li, ZAddCfg::default())).unwrap();
+  assert_eq!(outcome.added, batch_cnt);
+  let meta = f.meta(b"z").unwrap();
+  assert_eq!(meta.len_mode, 1);
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), total);
+  assert_eq!(f.shard(43, 0), seed0);
+  assert_eq!(f.shard_sum(43), total);
 }
