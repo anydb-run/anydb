@@ -60,6 +60,9 @@ pub(super) fn invoke<H: LuaHost>(
 
 fn insert<H: LuaHost>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Vec<Value>> {
   let table = table_arg(arg_li, 0)?;
+  if table.borrow().is_readonly() {
+    return Err(Error::Runtime("attempt to modify a read-only table"));
+  }
   let len = table.borrow().length();
   let (pos, value) = if arg_li.len() >= 3 {
     (number_arg(arg_li, 1)? as u32, arg(arg_li, 2))
@@ -80,6 +83,9 @@ fn insert<H: LuaHost>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Vec<Valu
 
 fn remove<H: LuaHost>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Vec<Value>> {
   let table = table_arg(arg_li, 0)?;
+  if table.borrow().is_readonly() {
+    return Err(Error::Runtime("attempt to modify a read-only table"));
+  }
   let len = table.borrow().length();
   if len == 0 {
     return Ok(vec![Value::Nil]);
@@ -166,6 +172,9 @@ fn less<H: LuaHost>(
 
 fn sort<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<()> {
   let table = table_arg(arg_li, 0)?;
+  if table.borrow().is_readonly() {
+    return Err(Error::Runtime("attempt to modify a read-only table"));
+  }
   let len = table.borrow().length();
   let mut item_li = Vec::with_capacity(len as usize);
   for idx in 1..=len {

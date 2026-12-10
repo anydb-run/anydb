@@ -4,8 +4,7 @@ use hio_sync::AbortSource;
 fn run<H: LuaHost>(vm: &mut LuaVm<H>, src: &[u8]) -> LuaValue {
   let source = AbortSource::new();
   let abort = source.token();
-  vm.eval_sync(src, &abort)
-    .unwrap_or_else(|err| panic!("eval failed: {err}"))
+  block_on(vm.eval(src, &abort)).unwrap_or_else(|err| panic!("eval failed: {err}"))
 }
 
 fn number<H: LuaHost>(vm: &mut LuaVm<H>, src: &[u8]) -> f64 {
@@ -103,9 +102,7 @@ fn global_table_is_strict_and_isolated_per_execution() {
   let mut vm = new_vm();
   let source = AbortSource::new();
   let abort = source.token();
-  let err = vm
-    .eval_sync(b"leaked = 1", &abort)
-    .expect_err("creating a global must fail");
+  let err = block_on(vm.eval(b"leaked = 1", &abort)).expect_err("creating a global must fail");
   assert!(format!("{err}").contains("global"));
 
   vm.set_global("counter", LuaValue::Number(1.0));
@@ -120,61 +117,5 @@ fn global_table_is_strict_and_isolated_per_execution() {
   );
 }
 
-use core::{
-  future::{Future as ShimFuture, ready as shim_ready},
-  pin::pin as shim_pin,
-  task::{Context as ShimCtx, Poll as ShimPoll, Waker as ShimWaker},
-};
-
-use anydb_valkey_lua::{
-  Error as ShimLuaError, LuaHost as ShimLuaHost, LuaVm as ShimVm, Result as ShimResult,
-};
-use hio_sync::AbortToken as ShimAbort;
-
-struct NullHost;
-
-impl ShimLuaHost for NullHost {
-  fn call(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
-    shim_ready(Err(ShimLuaError::Runtime("redis.call is not available")))
-  }
-
-  fn pcall(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
-    shim_ready(Err(ShimLuaError::Runtime("redis.pcall is not available")))
-  }
-
-  fn log(&mut self, _level: i32, _msg: &[u8]) {}
-}
-
-fn new_vm() -> ShimVm<NullHost> {
-  ShimVm::with_host(NullHost)
-}
-
-fn block_on<F: ShimFuture>(future: F) -> F::Output {
-  let mut future = shim_pin!(future);
-  let waker = ShimWaker::noop();
-  let mut cx = ShimCtx::from_waker(waker);
-  loop {
-    match future.as_mut().poll(&mut cx) {
-      ShimPoll::Ready(value) => return value,
-      ShimPoll::Pending => {}
-    }
-  }
-}
-
-trait EvalExt {
-  fn eval_sync(&mut self, src: &[u8], abort: &ShimAbort) -> ShimResult<LuaValue>;
-}
-
-impl<H: ShimLuaHost> EvalExt for ShimVm<H> {
-  fn eval_sync(&mut self, src: &[u8], abort: &ShimAbort) -> ShimResult<LuaValue> {
-    block_on(ShimVm::eval(self, src, abort))
-  }
-}
+mod support;
+pub use support::{NullHost, block_on, new_vm};

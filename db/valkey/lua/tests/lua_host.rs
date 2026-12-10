@@ -70,7 +70,7 @@ fn eval_with_host(src: &str) -> (Result<LuaValue>, TestHost) {
   let source = AbortSource::new();
   let abort = source.token();
   let mut vm = LuaVm::with_host(TestHost::default());
-  let out = vm.eval_sync(src.as_bytes(), &abort);
+  let out = block_on(vm.eval(src.as_bytes(), &abort));
   let host = take(vm.host_mut());
   (out, host)
 }
@@ -108,13 +108,13 @@ fn redis_call_errors_propagate_but_pcall_returns_an_error_table() {
 }
 
 #[test]
-fn host_call_inside_sync_callback_fails_without_corrupting_state() {
+fn host_call_inside_pcall_suspends_and_resumes() {
   let (out, _) = eval_with_host(
-    "local ok, err = pcall(function() return redis.call('GET', 'k') end) \
-     local ok2, value = pcall(function() return 2 + 3 end) \
-     return tostring(ok) .. ':' .. type(err) .. ':' .. tostring(ok2) .. ':' .. value",
+    "local ok, value = pcall(function() return redis.call('GET', 'k') end) \
+     local ok2, value2 = pcall(function() return 2 + 3 end) \
+     return tostring(ok) .. ':' .. value .. ':' .. tostring(ok2) .. ':' .. value2",
   );
-  assert_eq!(out.expect("eval"), LuaValue::text("false:string:true:5"));
+  assert_eq!(out.expect("eval"), LuaValue::text("true:value:true:5"));
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn redis_pcall_with(err: Error) -> Result<LuaValue> {
   let source = AbortSource::new();
   let abort = source.token();
   let mut vm = LuaVm::with_host(FatalHost { err: Some(err) });
-  vm.eval_sync(b"return redis.pcall('GET', 'k')", &abort)
+  block_on(vm.eval(b"return redis.pcall('GET', 'k')", &abort))
 }
 
 #[test]
@@ -174,74 +174,14 @@ fn noop_host_rejects_calls() {
   let source = AbortSource::new();
   let abort = source.token();
   let mut vm = new_vm();
-  assert!(
-    vm.eval_sync(b"return redis.call('GET', 'k')", &abort)
-      .is_err()
-  );
-  let out = vm
-    .eval_sync(
-      b"local ok = redis.pcall('GET', 'k') return tostring(ok ~= nil)",
-      &abort,
-    )
-    .expect("pcall");
+  assert!(block_on(vm.eval(b"return redis.call('GET', 'k')", &abort)).is_err());
+  let out = block_on(vm.eval(
+    b"local ok = redis.pcall('GET', 'k') return tostring(ok ~= nil)",
+    &abort,
+  ))
+  .expect("pcall");
   assert_eq!(out, LuaValue::text("true"));
 }
 
-use core::{
-  future::{Future as ShimFuture, ready as shim_ready},
-  pin::pin as shim_pin,
-  task::{Context as ShimCtx, Poll as ShimPoll, Waker as ShimWaker},
-};
-
-use anydb_valkey_lua::{
-  Error as ShimLuaError, LuaHost as ShimLuaHost, LuaVm as ShimVm, Result as ShimResult,
-};
-use hio_sync::AbortToken as ShimAbort;
-
-struct NullHost;
-
-impl ShimLuaHost for NullHost {
-  fn call(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
-    shim_ready(Err(ShimLuaError::Runtime("redis.call is not available")))
-  }
-
-  fn pcall(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
-    shim_ready(Err(ShimLuaError::Runtime("redis.pcall is not available")))
-  }
-
-  fn log(&mut self, _level: i32, _msg: &[u8]) {}
-}
-
-fn new_vm() -> ShimVm<NullHost> {
-  ShimVm::with_host(NullHost)
-}
-
-fn block_on<F: ShimFuture>(future: F) -> F::Output {
-  let mut future = shim_pin!(future);
-  let waker = ShimWaker::noop();
-  let mut cx = ShimCtx::from_waker(waker);
-  loop {
-    match future.as_mut().poll(&mut cx) {
-      ShimPoll::Ready(value) => return value,
-      ShimPoll::Pending => {}
-    }
-  }
-}
-
-trait EvalExt {
-  fn eval_sync(&mut self, src: &[u8], abort: &ShimAbort) -> ShimResult<LuaValue>;
-}
-
-impl<H: ShimLuaHost> EvalExt for ShimVm<H> {
-  fn eval_sync(&mut self, src: &[u8], abort: &ShimAbort) -> ShimResult<LuaValue> {
-    block_on(ShimVm::eval(self, src, abort))
-  }
-}
+mod support;
+pub use support::{NullHost, block_on, new_vm};

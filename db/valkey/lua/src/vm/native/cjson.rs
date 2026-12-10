@@ -22,18 +22,22 @@ pub(super) const ENTRY_LI: &[(&str, Native)] = &[
 
 /// Installs the `cjson` library.
 pub(super) fn install(table: &TableRef) {
-  let mut lib = table.borrow_mut();
-  for &(name, native) in ENTRY_LI {
-    lib.raw_set(Key::Str(Rc::from(name.as_bytes())), Value::Native(native));
+  {
+    let mut lib = table.borrow_mut();
+    for &(name, native) in ENTRY_LI {
+      lib.raw_set(Key::Str(Rc::from(name.as_bytes())), Value::Native(native));
+    }
+    lib.raw_set(
+      Key::Str(Rc::from(b"null".as_slice())),
+      Value::Native(Native::JsonNull),
+    );
   }
-  lib.raw_set(
-    Key::Str(Rc::from(b"null".as_slice())),
-    Value::Native(Native::JsonNull),
+  let meta = Table::new_shared();
+  meta.borrow_mut().raw_set(
+    Key::Str(Rc::from(b"__newindex".as_slice())),
+    Value::Native(Native::JsonEmptyArrayOption),
   );
-  lib.raw_set(
-    Key::Str(Rc::from(b"encode_empty_table_as_array".as_slice())),
-    Value::Bool(false),
-  );
+  table.borrow_mut().set_meta(Some(meta));
 }
 
 /// Dispatches one `cjson` builtin.
@@ -55,25 +59,21 @@ pub(super) fn invoke<H: LuaHost>(
         sonic_rs::from_slice(&raw).map_err(|_| Error::Runtime("malformed json document"))?;
       vec![decode(&value)?]
     }
+    Native::JsonEmptyArrayOption => {
+      let key = bytes_arg(arg_li, 1)?;
+      if key.as_slice() != b"encode_empty_table_as_array" {
+        return Err(Error::Runtime("unknown cjson option"));
+      }
+      ctx.cjson_empty_as_array = arg(arg_li, 2).truthy();
+      Vec::new()
+    }
     _ => return Ok(None),
   };
   Ok(Some(out))
 }
 
 fn empty_as_array<H: LuaHost>(ctx: &Ctx<'_, H>) -> bool {
-  let global = ctx.global();
-  let cjson = global
-    .borrow()
-    .raw_get(&Key::Str(Rc::from(b"cjson".as_slice())));
-  match cjson {
-    Value::Table(table) => table
-      .borrow()
-      .raw_get(&Key::Str(Rc::from(
-        b"encode_empty_table_as_array".as_slice(),
-      )))
-      .truthy(),
-    _ => false,
-  }
+  ctx.cjson_empty_as_array
 }
 
 fn decode(value: &JsonValue) -> Result<Value> {

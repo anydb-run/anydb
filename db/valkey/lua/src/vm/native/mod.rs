@@ -22,7 +22,10 @@ use crate::{
   rt::{Key, Table, TableRef, Thread, Value},
 };
 
-/// Installs the standard libraries and returns the string metatable.
+/// Installs the shared read-only standard library into one prototype table.
+///
+/// `KEYS` and `ARGV` are mounted on the per-call environment instead, so this
+/// prototype never carries per-script state.
 pub(super) fn install_global(global: &TableRef) -> Option<TableRef> {
   let math = Table::new_shared();
   math::install(&math);
@@ -56,58 +59,103 @@ pub(super) fn install_global(global: &TableRef) -> Option<TableRef> {
     for &(name, native) in base::ENTRY_LI {
       table.raw_set(Key::Str(Rc::from(name.as_bytes())), Value::Native(native));
     }
-    table.raw_set(Key::Str(Rc::from(b"math".as_slice())), Value::Table(math));
+    table.raw_set(
+      Key::Str(Rc::from(b"math".as_slice())),
+      Value::Table(Rc::clone(&math)),
+    );
     table.raw_set(
       Key::Str(Rc::from(b"string".as_slice())),
-      Value::Table(string_lib),
+      Value::Table(Rc::clone(&string_lib)),
     );
     table.raw_set(
       Key::Str(Rc::from(b"table".as_slice())),
-      Value::Table(table_lib),
+      Value::Table(Rc::clone(&table_lib)),
     );
     table.raw_set(
       Key::Str(Rc::from(b"coroutine".as_slice())),
-      Value::Table(co_lib),
+      Value::Table(Rc::clone(&co_lib)),
     );
     // Valkey 9 exposes the shared command/registry table as both `server` and `redis`.
     table.raw_set(
       Key::Str(Rc::from(b"server".as_slice())),
       Value::Table(Rc::clone(&redis)),
     );
-    table.raw_set(Key::Str(Rc::from(b"redis".as_slice())), Value::Table(redis));
-    table.raw_set(Key::Str(Rc::from(b"bit".as_slice())), Value::Table(bit_lib));
+    table.raw_set(
+      Key::Str(Rc::from(b"redis".as_slice())),
+      Value::Table(Rc::clone(&redis)),
+    );
+    table.raw_set(
+      Key::Str(Rc::from(b"bit".as_slice())),
+      Value::Table(Rc::clone(&bit_lib)),
+    );
     table.raw_set(
       Key::Str(Rc::from(b"cmsgpack".as_slice())),
-      Value::Table(msgpack),
+      Value::Table(Rc::clone(&msgpack)),
     );
     table.raw_set(
       Key::Str(Rc::from(b"struct".as_slice())),
-      Value::Table(struct_lib),
+      Value::Table(Rc::clone(&struct_lib)),
     );
     table.raw_set(
       Key::Str(Rc::from(b"cjson".as_slice())),
-      Value::Table(cjson_lib),
+      Value::Table(Rc::clone(&cjson_lib)),
     );
     table.raw_set(
       Key::Str(Rc::from(b"_VERSION".as_slice())),
       Value::Str(Rc::from(b"Lua 5.1".as_slice())),
     );
     table.raw_set(
-      Key::Str(Rc::from(b"KEYS".as_slice())),
-      Value::Table(Table::new_shared()),
-    );
-    table.raw_set(
-      Key::Str(Rc::from(b"ARGV".as_slice())),
-      Value::Table(Table::new_shared()),
+      Key::Str(Rc::from(b"_G".as_slice())),
+      Value::Table(Rc::clone(global)),
     );
   }
   let meta = Table::new_shared();
-  meta.borrow_mut().raw_set(
-    Key::Str(Rc::from(b"__newindex".as_slice())),
-    Value::Native(Native::GlobalGuard),
-  );
+  {
+    let mut meta_table = meta.borrow_mut();
+    meta_table.raw_set(
+      Key::Str(Rc::from(b"__newindex".as_slice())),
+      Value::Native(Native::GlobalGuard),
+    );
+    meta_table.raw_set(
+      Key::Str(Rc::from(b"__metatable".as_slice())),
+      Value::Bool(false),
+    );
+  }
   global.borrow_mut().set_meta(Some(meta));
+  for lib in [
+    &math,
+    &string_lib,
+    &table_lib,
+    &co_lib,
+    &redis,
+    &bit_lib,
+    &msgpack,
+    &struct_lib,
+    &cjson_lib,
+    &str_meta,
+  ] {
+    seal(lib);
+  }
+  seal(global);
   Some(str_meta)
+}
+
+/// Marks one standard library table immutable and hides its metatable.
+fn seal(table: &TableRef) {
+  let existing = table.borrow().meta();
+  let meta = match existing {
+    Some(meta) => meta,
+    None => {
+      let meta = Table::new_shared();
+      table.borrow_mut().set_meta(Some(Rc::clone(&meta)));
+      meta
+    }
+  };
+  meta.borrow_mut().raw_set(
+    Key::Str(Rc::from(b"__metatable".as_slice())),
+    Value::Bool(false),
+  );
+  table.borrow_mut().set_readonly();
 }
 
 fn install_pair(table: &TableRef, name: &str, native: Native) {

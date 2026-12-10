@@ -21,3 +21,6 @@ hio_sync.workspace = true
 ihash.workspace = true
 sonic-rs = "0.5.12"
 thiserror = "2.0.21"
+
+[dev-dependencies]
+hio = { workspace = true, features = ["mock"] }

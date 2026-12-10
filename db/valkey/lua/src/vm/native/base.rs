@@ -79,6 +79,9 @@ pub(super) fn invoke<H: LuaHost>(
     }
     Native::RawSet => {
       let table = table_arg(arg_li, 0)?;
+      if table.borrow().is_readonly() {
+        return Err(Error::Runtime("attempt to modify a read-only table"));
+      }
       let key = Key::from_value(&arg(arg_li, 1)).ok_or(Error::Runtime("table index is nil"))?;
       table.borrow_mut().raw_set(key, arg(arg_li, 2));
       vec![Value::Table(table)]
@@ -223,6 +226,11 @@ fn unpack_value<H: LuaHost>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Ve
 
 fn set_meta(arg_li: &[Value]) -> Result<Vec<Value>> {
   let table = table_arg(arg_li, 0)?;
+  if table.borrow().is_readonly() {
+    return Err(Error::Runtime(
+      "cannot change the metatable of a read-only table",
+    ));
+  }
   if let Some(current) = table.borrow().meta() {
     let shield = current
       .borrow()
