@@ -275,9 +275,12 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         // waiter of the same key instead of losing it across the cancel.
         return Ok(None);
       }
-      // A previous wake that produced no value is released here: dropping it
-      // unhandled re-dispatches the quota to the next waiter of that key.
-      drop(triggered.take());
+      // The attempt consumed the wake and found nothing. Marking it handled
+      // stops the guard from re-dispatching the empty wake to another waiter,
+      // which would otherwise hand it back and forth forever.
+      if let Some(mut guard) = triggered.take() {
+        guard.mark_handled();
+      }
       let mut guard = self.register_guard(key_li);
       if let Some(value) = attempt().await? {
         guard.mark_handled();

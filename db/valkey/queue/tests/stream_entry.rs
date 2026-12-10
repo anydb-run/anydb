@@ -629,7 +629,12 @@ fn wrong_type_and_ttl_are_enforced() {
     block_on(queue.xgroup_create(b"hash", b"g", GroupStart::Last, true, None)),
     Err(Error::WrongType)
   ));
-  let mut expired = ValkeyMeta::new(ValkeyType::Stream, cluster.tso_one());
+  // Seed a real stream row with a valid extension and expire it, so the lazy
+  // expiry path exercises the same row layout a live stream owns.
+  add(&queue, b"stale", AddId::Auto);
+  let stale_key = keyspace.pack(&meta_key(tenant(), db(), b"stale"));
+  let raw = cluster.get_value(&stale_key, cluster.tso_one()).unwrap();
+  let mut expired = decode_meta(&raw).unwrap();
   expired.expire_at_ms = now_ms().saturating_sub(1);
   seed_meta(&cluster, &keyspace, b"stale", &expired);
   assert_eq!(block_on(queue.xlen(b"stale")).unwrap(), 0);

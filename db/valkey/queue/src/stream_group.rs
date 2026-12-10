@@ -12,7 +12,7 @@ use crate::{
     PendingEntry, PendingMeta, PendingRangeCfg, PendingSummary, StreamId, add_consumer_delta,
     unique_id_li,
   },
-  stream_group_store::{ConsumerRef, GroupRef},
+  stream_group_store::{ConsumerRef, GroupRef, pending_owner_version},
   stream_key::{id_of_pending_key, pel_key, pel_range},
   stream_meta::STREAM_SWEEP_PAGE,
 };
@@ -52,9 +52,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
           return Err(Error::NoStream);
         }
         let version = self.alloc_version(&ctx, None).await?;
-        let fresh = self.stream_new_meta(version);
-        self.store.push_meta(key, &fresh, ctx.mutation_li)?;
-        (fresh, true)
+        (self.stream_new_meta(version), true)
       }
     };
     let arg = GroupCreateArg {
@@ -302,12 +300,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       .await?;
     let mut delta_by_consumer: HashMap<Vec<u8>, i64> = HashMap::with_capacity(4);
     let mut removed = 0_u64;
-    let mut live_removed = 0_u64;
     for (id, pending) in id_li.into_iter().zip(pending_li) {
       let Some(pending) = pending else {
         continue;
       };
-      match version_by_owner.get(&pending.consumer) {
+      match pending_owner_version(&version_by_owner, &pending) {
         Some(consumer_version) => {
           self.pel_delete(
             &mut ctx,
@@ -316,27 +313,28 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
               group,
             },
             ConsumerRef {
-              version: *consumer_version,
+              version: consumer_version,
               consumer: pending.consumer.as_slice(),
             },
             id,
           )?;
           add_consumer_delta(&mut delta_by_consumer, pending.consumer.as_slice(), -1);
-          live_removed = live_removed.saturating_add(1);
+          group_meta.pel_cnt = group_meta.pel_cnt.saturating_sub(1);
+          removed = removed.saturating_add(1);
         }
         None => {
           // The consumer was already deleted, so its index rows are owned by a
           // version the GC queue will reclaim; only the stale group row is left.
+          // The tombstone was already deducted from every counter, so it must
+          // not be reported as acknowledged.
           self.pel_delete_group(&mut ctx, group_meta.version, group, id)?;
         }
       }
-      removed = removed.saturating_add(1);
     }
     let delta_li: Vec<(Vec<u8>, i64)> = delta_by_consumer.into_iter().collect();
     self
       .consumer_adjust_li(&mut ctx, group_meta.version, group, &delta_li)
       .await?;
-    group_meta.pel_cnt = group_meta.pel_cnt.saturating_sub(live_removed);
     self.group_store(&mut ctx, meta.version, group, &group_meta)?;
     self.store.finish_txn(txn, mutation_li).await?;
     Ok(removed)
@@ -363,10 +361,10 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       });
     }
     let min_id = self
-      .stream_pel_edge(&mut ctx, group_meta.version, group, false)
+      .stream_pel_edge(&mut ctx, key, group_meta.version, group, false)
       .await?;
     let max_id = self
-      .stream_pel_edge(&mut ctx, group_meta.version, group, true)
+      .stream_pel_edge(&mut ctx, key, group_meta.version, group, true)
       .await?;
     let consumer_li = self
       .consumer_scan(&mut ctx, group_meta.version, group)
@@ -416,6 +414,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let now = self.store.now_ms(&ctx.view());
     let mut out = Vec::new();
     let mut cursor = begin;
+    let mut swept = false;
     while out.len() < cfg.count && cursor < end {
       let pair_li = self
         .store
@@ -440,7 +439,13 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         .consumer_version_map(&mut ctx, group_meta.version, group, &owner_li)
         .await?;
       for (id, pending) in row_li {
-        if !version_by_owner.contains_key(&pending.consumer) {
+        if pending_owner_version(&version_by_owner, &pending).is_none() {
+          // The tombstone row belongs to a deleted consumer, so its removal has
+          // to conflict with a concurrent `DEL` of the stream metadata.
+          if !swept {
+            self.store.share_meta(key, ctx.mutation_li);
+            swept = true;
+          }
           self.pel_delete_group(&mut ctx, group_meta.version, group, id)?;
           continue;
         }

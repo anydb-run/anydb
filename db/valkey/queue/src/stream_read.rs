@@ -7,7 +7,7 @@
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::ValkeyMeta;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet};
 
 use crate::{
   block::deadline_of,
@@ -17,7 +17,8 @@ use crate::{
     GroupMeta, GroupReadId, PendingMeta, StreamEntry, StreamId, StreamRead, StreamReadId, XReadCfg,
     XReadGroupCfg, add_consumer_delta, check_count,
   },
-  stream_group_store::{ConsumerRef, GroupRef, shift_count},
+  stream_group_store::{ConsumerRef, ConsumerSlot, GroupRef, pending_owner_version, shift_count},
+  stream_key::group_meta_key,
   stream_meta::{STREAM_SWEEP_PAGE_USIZE, stream_check},
 };
 
@@ -36,12 +37,14 @@ struct GroupReadArg<'a> {
   key: &'a [u8],
   /// Stream metadata loaded by the shared transaction.
   meta: &'a ValkeyMeta,
-  /// Group metadata loaded by the shared transaction.
+  /// Group metadata advanced by this command.
   group_meta: GroupMeta,
   /// Group name.
   group: &'a [u8],
   /// Consumer name.
   consumer: &'a [u8],
+  /// Consumer row shared across duplicate keys of the same group version.
+  slot: Option<ConsumerSlot>,
 }
 
 impl<B: KvClient + 'static> ValkeyQueue<B> {
@@ -216,7 +219,10 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   ///
   /// All metadata rows and group rows are loaded and validated before the first
   /// mutation is buffered, so a missing key or group rejects the whole command
-  /// instead of committing a partial multi-key delivery.
+  /// instead of committing a partial multi-key delivery. Every group row and
+  /// consumer row is loaded by one `BatchGet` per class, and a duplicate key such
+  /// as `STREAMS s s > >` shares the in-memory rows instead of overwriting the
+  /// first update with a stale snapshot.
   async fn stream_group_read_any(
     &self,
     group_consumer: GroupConsumer<'_>,
@@ -231,27 +237,47 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let (meta_li, expired_li) = self.store.load_meta_view(&ctx.view(), key_li).await?;
     self.drop_expired(&mut ctx, &expired_li).await?;
-    let mut plan_li = Vec::with_capacity(key_li.len());
+    let mut seen: HashSet<&[u8]> = HashSet::default();
+    let mut unique_key_li = Vec::with_capacity(key_li.len());
+    let mut group_key_li = Vec::with_capacity(key_li.len());
+    for (key, meta) in key_li.iter().zip(&meta_li) {
+      let Some(meta) = meta else {
+        return Err(Error::NoGroup);
+      };
+      stream_check(meta)?;
+      if seen.insert(key.as_slice()) {
+        unique_key_li.push(key.as_slice());
+        group_key_li.push(group_meta_key(
+          self.tenant_id(),
+          self.db_id(),
+          meta.version,
+          group,
+        )?);
+      }
+    }
+    let value_li = self.store.view_get_li(&ctx.view(), group_key_li).await?;
+    let mut group_meta_by_key: HashMap<Vec<u8>, GroupMeta> = HashMap::with_capacity(key_li.len());
+    for (key, raw) in unique_key_li.into_iter().zip(value_li) {
+      let raw = raw.ok_or(Error::NoGroup)?;
+      group_meta_by_key.insert(key.to_vec(), GroupMeta::decode(&raw)?);
+    }
+    let mut slot_by_version: HashMap<u64, ConsumerSlot> = HashMap::with_capacity(key_li.len());
+    let mut out = Vec::new();
     for ((key, read_id), meta) in key_li.iter().zip(id_li).zip(meta_li) {
       let Some(meta) = meta else {
         return Err(Error::NoGroup);
       };
-      stream_check(&meta)?;
-      let Some(group_meta) = self.stream_group_get(&mut ctx, meta.version, group).await? else {
-        return Err(Error::NoGroup);
-      };
-      plan_li.push((key, read_id, meta, group_meta));
-    }
-    let mut out = Vec::new();
-    for (key, read_id, meta, group_meta) in plan_li {
+      let group_meta = group_meta_by_key.remove(key).ok_or(Error::NoGroup)?;
+      let group_version = group_meta.version;
       let arg = GroupReadArg {
         key,
         meta: &meta,
         group_meta,
         group,
         consumer,
+        slot: slot_by_version.remove(&group_version),
       };
-      let entry_li = match read_id {
+      let (entry_li, group_meta, slot) = match read_id {
         GroupReadId::New => {
           self
             .stream_group_read_new(&mut ctx, arg, count, noack)
@@ -263,6 +289,8 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
             .await?
         }
       };
+      slot_by_version.insert(group_version, slot);
+      group_meta_by_key.insert(key.clone(), group_meta);
       if !entry_li.is_empty() {
         out.push(StreamRead {
           key: key.clone(),
@@ -280,13 +308,14 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     arg: GroupReadArg<'_>,
     count: usize,
     noack: bool,
-  ) -> Result<Vec<StreamEntry>> {
+  ) -> Result<(Vec<StreamEntry>, GroupMeta, ConsumerSlot)> {
     let GroupReadArg {
       key,
       meta,
       mut group_meta,
       group,
       consumer,
+      slot,
     } = arg;
     let entry_li = self
       .stream_read_after(ctx, meta, group_meta.last_id, count)
@@ -297,9 +326,17 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       version: group_meta.version,
       group,
     };
-    let mut slot = self
-      .consumer_slot(ctx, group_ref, consumer, now, !entry_li.is_empty())
-      .await?;
+    let mut slot = match slot {
+      Some(slot) => slot,
+      None => {
+        self
+          .consumer_slot(ctx, group_ref, consumer, now, !entry_li.is_empty())
+          .await?
+      }
+    };
+    // `XREADGROUP` always writes the consumer row, so its index version is
+    // allocated even when this attempt delivers nothing.
+    self.consumer_slot_version(ctx, &mut slot).await?;
     let mut delta: HashMap<Vec<u8>, i64> = HashMap::with_capacity(4);
     let mut added = 0_i64;
     if let Some(last) = entry_li.last() {
@@ -318,14 +355,25 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         for (entry, pending) in entry_li.iter().zip(pending_li) {
           let delivery_cnt = match pending {
             Some(pending) => {
-              if pending.consumer.as_slice() != consumer {
-                match version_by_owner.get(&pending.consumer) {
+              if pending.consumer.as_slice() == consumer {
+                if !slot.created && pending.consumer_version == slot.meta.version {
+                  pending.delivery_cnt.saturating_add(1)
+                } else {
+                  // A row left by a deleted consumer with the same name is a
+                  // tombstone: drop it and deliver the entry as new.
+                  self.pel_delete_group(ctx, group_meta.version, group, entry.id)?;
+                  added = added.saturating_add(1);
+                  add_consumer_delta(&mut delta, consumer, 1);
+                  1
+                }
+              } else {
+                match pending_owner_version(&version_by_owner, &pending) {
                   Some(owner_version) => {
                     self.pel_delete(
                       ctx,
                       group_ref,
                       ConsumerRef {
-                        version: *owner_version,
+                        version: owner_version,
                         consumer: pending.consumer.as_slice(),
                       },
                       entry.id,
@@ -343,8 +391,6 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
                     1
                   }
                 }
-              } else {
-                pending.delivery_cnt.saturating_add(1)
               }
             }
             None => {
@@ -355,6 +401,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
           };
           let pending = PendingMeta {
             consumer: consumer.to_vec(),
+            consumer_version: slot.meta.version,
             delivery_ms: now,
             delivery_cnt,
           };
@@ -390,9 +437,12 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if slot.created {
       group_meta.consumer_cnt = group_meta.consumer_cnt.saturating_add(1);
       group_meta.consumer_version_li.push(slot.meta.version);
+      // The row is inserted once by this transaction, so a later occurrence of
+      // the same key must not register it again.
+      slot.created = false;
     }
     self.group_store(ctx, meta.version, group, &group_meta)?;
-    Ok(entry_li)
+    Ok((entry_li, group_meta, slot))
   }
 
   async fn stream_group_read_history(
@@ -401,13 +451,14 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     arg: GroupReadArg<'_>,
     after: StreamId,
     count: usize,
-  ) -> Result<Vec<StreamEntry>> {
+  ) -> Result<(Vec<StreamEntry>, GroupMeta, ConsumerSlot)> {
     let GroupReadArg {
       key,
       meta,
       mut group_meta,
       group,
       consumer,
+      slot,
     } = arg;
     let group_ref = GroupRef {
       version: group_meta.version,
@@ -415,9 +466,15 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     };
     self.store.share_meta(key, ctx.mutation_li);
     let now = self.store.now_ms(&ctx.view());
-    let mut slot = self
-      .consumer_slot(ctx, group_ref, consumer, now, false)
-      .await?;
+    let mut slot = match slot {
+      Some(slot) => slot,
+      None => {
+        self
+          .consumer_slot(ctx, group_ref, consumer, now, false)
+          .await?
+      }
+    };
+    self.consumer_slot_version(ctx, &mut slot).await?;
     let mut cursor = after;
     let mut entry_li = Vec::new();
     loop {
@@ -446,7 +503,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       let pending_li = self.pel_li(ctx, group_meta.version, group, &id_li).await?;
       let mut owned_id_li = Vec::with_capacity(id_li.len());
       for (id, pending) in id_li.iter().zip(pending_li) {
-        if pending.is_some_and(|pending| pending.consumer.as_slice() == consumer) {
+        if pending.is_some_and(|pending| {
+          pending.consumer.as_slice() == consumer
+            && !slot.created
+            && pending.consumer_version == slot.meta.version
+        }) {
           owned_id_li.push(*id);
         }
       }
@@ -483,8 +544,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if slot.created {
       group_meta.consumer_cnt = group_meta.consumer_cnt.saturating_add(1);
       group_meta.consumer_version_li.push(slot.meta.version);
+      slot.created = false;
       self.group_store(ctx, meta.version, group, &group_meta)?;
     }
-    Ok(entry_li)
+    Ok((entry_li, group_meta, slot))
   }
 }

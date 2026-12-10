@@ -407,6 +407,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
               item
             }
           };
+          // The rotation rewrites a chunk row without touching the metadata
+          // row, so it has to share-lock it against a concurrent `DEL`.
+          self.store.share_meta(key, ctx.mutation_li);
           self.list_write_chunk(ctx, meta.version, seq, &chunk)?;
           return Ok(item);
         }

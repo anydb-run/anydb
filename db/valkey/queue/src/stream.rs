@@ -8,13 +8,14 @@
 
 use core::{
   fmt::{self, Display, Formatter},
+  mem::size_of,
   time::Duration,
 };
 
 use ihash::{HashMap, HashSet, HashSetExt};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
-  byteorder::big_endian::{I64, U16, U64},
+  byteorder::big_endian::{I64, U16, U32, U64},
 };
 
 use crate::error::{Error, Result};
@@ -80,11 +81,16 @@ struct PendingLen {
 }
 
 /// Fixed big-endian delivery metadata of one pending row.
+///
+/// `consumer_version` pins the row to the PEL index version of the consumer
+/// that owned it, so deleting a consumer and recreating one with the same name
+/// can never revive the old rows.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct PendingDelivery {
   delivery_ms: U64,
   delivery_cnt: U64,
+  consumer_version: U64,
 }
 
 /// One millisecond-sequence stream identifier.
@@ -579,7 +585,7 @@ pub(crate) struct GroupMeta {
 
 impl GroupMeta {
   /// Serializes the group row.
-  pub(crate) fn encode(&self) -> Vec<u8> {
+  pub(crate) fn encode(&self) -> Result<Vec<u8>> {
     let wire = GroupMetaWire {
       version: U64::new(self.version),
       last_ms: U64::new(self.last_id.ms),
@@ -588,22 +594,21 @@ impl GroupMeta {
       pel_cnt: U64::new(self.pel_cnt),
       consumer_cnt: U64::new(self.consumer_cnt),
     };
+    let cnt = u32::try_from(self.consumer_version_li.len()).map_err(|_| Error::BadCount)?;
     let mut out = Vec::with_capacity(GROUP_META_LEN + 4 + self.consumer_version_li.len() * 8);
     out.extend_from_slice(wire.as_bytes());
-    let cnt = u32::try_from(self.consumer_version_li.len()).unwrap_or(u32::MAX);
-    out.extend_from_slice(&cnt.to_be_bytes());
+    out.extend_from_slice(U32::new(cnt).as_bytes());
     for version in &self.consumer_version_li {
-      out.extend_from_slice(&version.to_be_bytes());
+      out.extend_from_slice(U64::new(*version).as_bytes());
     }
-    out
+    Ok(out)
   }
 
   /// Reads one group row.
   pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
     let (wire, rest) = GroupMetaWire::ref_from_prefix(raw).map_err(|_| Error::CorruptStream)?;
-    let (cnt_raw, version_raw) = rest.split_at_checked(4).ok_or(Error::CorruptStream)?;
-    let cnt = u32::from_be_bytes(cnt_raw.try_into().map_err(|_| Error::CorruptStream)?);
-    let want = usize::try_from(cnt)
+    let (cnt_wire, version_raw) = U32::ref_from_prefix(rest).map_err(|_| Error::CorruptStream)?;
+    let want = usize::try_from(cnt_wire.get())
       .map_err(|_| Error::CorruptStream)?
       .checked_mul(8)
       .ok_or(Error::CorruptStream)?;
@@ -614,9 +619,13 @@ impl GroupMeta {
     if !rest.is_empty() {
       return Err(Error::CorruptStream);
     }
-    let mut consumer_version_li = Vec::with_capacity(want / 8);
+    let mut consumer_version_li = Vec::with_capacity(chunk_li.len());
     for chunk in chunk_li {
-      consumer_version_li.push(u64::from_be_bytes(*chunk));
+      consumer_version_li.push(
+        U64::read_from_bytes(chunk)
+          .map_err(|_| Error::CorruptStream)?
+          .get(),
+      );
     }
     Ok(Self {
       version: wire.version.get(),
@@ -676,6 +685,8 @@ impl ConsumerMeta {
 pub(crate) struct PendingMeta {
   /// Consumer currently owning the entry.
   pub consumer: Vec<u8>,
+  /// PEL index version of the owning consumer at write time.
+  pub consumer_version: u64,
   /// Last delivery time.
   pub delivery_ms: u64,
   /// Delivery counter.
@@ -689,8 +700,10 @@ impl PendingMeta {
     let delivery = PendingDelivery {
       delivery_ms: U64::new(self.delivery_ms),
       delivery_cnt: U64::new(self.delivery_cnt),
+      consumer_version: U64::new(self.consumer_version),
     };
-    let mut out = Vec::with_capacity(2 + self.consumer.len() + 16);
+    let capacity = size_of::<PendingLen>() + self.consumer.len() + size_of::<PendingDelivery>();
+    let mut out = Vec::with_capacity(capacity);
     out.extend_from_slice(PendingLen { len: U16::new(len) }.as_bytes());
     out.extend_from_slice(&self.consumer);
     out.extend_from_slice(delivery.as_bytes());
@@ -710,6 +723,7 @@ impl PendingMeta {
     }
     Ok(Self {
       consumer,
+      consumer_version: delivery.consumer_version.get(),
       delivery_ms: delivery.delivery_ms.get(),
       delivery_cnt: delivery.delivery_cnt.get(),
     })

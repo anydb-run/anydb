@@ -204,7 +204,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       return Ok(self.store.next_version(ctx.txn, old).await?);
     }
     let probe = self.store.begin_txn().await?;
-    let version = self.store.next_version(&probe, None).await?;
+    // Passing the replaced container keeps the `VersionReuse` guard on the
+    // second allocation instead of trusting the probe timestamp blindly.
+    let version = self.store.next_version(&probe, old).await?;
     drop(probe);
     Ok(version)
   }
@@ -240,7 +242,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     key: &[u8],
     meta: &ValkeyMeta,
   ) -> Result<()> {
-    if meta.kind == ValkeyType::Stream {
+    // A stream without consumer groups owns no independent group version, so
+    // deleting it never needs the group scan.
+    if meta.kind == ValkeyType::Stream && self.stream_state(meta)?.group_cnt > 0 {
       self.release_stream_version(ctx, meta.version).await?;
     }
     self.store.push_drop(key, meta, ctx.mutation_li)?;

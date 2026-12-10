@@ -142,12 +142,15 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     }
     let prefix = self.data_start(meta.version);
     let end = self.data_end(meta.version);
-    let page = AUTOID_SWEEP_PAGE;
     let mut cursor_front = prefix.clone();
     let mut cursor_back = end.clone();
     let mut delta = [0_i64; SHARD_CNT];
     let mut out = Vec::new();
     while out.len() < count {
+      // Only the boundary chunks needed to satisfy the remaining count are
+      // read, so a single pop never pulls a full sweep page.
+      let limit = (count - out.len()).min(AUTOID_SWEEP_PAGE as usize);
+      let page = u32::try_from(limit).map_err(|_| Error::BadCount)?;
       let pair_li = match side {
         ListSide::Left => {
           self
@@ -203,7 +206,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
           break;
         }
       }
-      if page_len < AUTOID_SWEEP_PAGE as usize {
+      if page_len < limit {
         break;
       }
     }

@@ -8,7 +8,7 @@
 //! group version and are skipped lazily once their consumer is gone.
 
 use anydb_kv::{KvClient, MutationEntry};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   engine::{TxnCtx, ValkeyQueue},
@@ -59,7 +59,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let key = group_meta_key(self.tenant_id(), self.db_id(), version, group)?;
     ctx
       .mutation_li
-      .push(MutationEntry::put(&key, &meta.encode()));
+      .push(MutationEntry::put(&key, &meta.encode()?));
     Ok(())
   }
 
@@ -125,10 +125,12 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     }
   }
 
-  /// Reads one consumer row, allocating a version when the row is new.
+  /// Reads one consumer row.
   ///
-  /// The returned row is not written; callers that only need the version of
-  /// the pending index can keep it in memory until they store the row once.
+  /// A missing row yields a created slot whose PEL index version is still zero:
+  /// the caller allocates it through [`Self::consumer_slot_version`] only when
+  /// the command really writes a pending row or the consumer row itself, so a
+  /// claim that transfers nothing never spends a TSO round trip.
   pub(crate) async fn consumer_slot(
     &self,
     ctx: &mut TxnCtx<'_, B>,
@@ -150,10 +152,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         created: false,
       });
     }
-    let version = self.alloc_version(ctx, None).await?;
     Ok(ConsumerSlot {
       meta: ConsumerMeta {
-        version,
+        version: 0,
         seen_ms: now_ms,
         active_ms: if active {
           now_ms
@@ -164,6 +165,18 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       },
       created: true,
     })
+  }
+
+  /// Allocates the PEL index version of a created consumer on first use.
+  pub(crate) async fn consumer_slot_version(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    slot: &mut ConsumerSlot,
+  ) -> Result<u64> {
+    if slot.meta.version == 0 {
+      slot.meta.version = self.alloc_version(ctx, None).await?;
+    }
+    Ok(slot.meta.version)
   }
 
   /// Reads a batch of consumer metadata rows in one `BatchGet`.
@@ -212,10 +225,17 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if name_li.is_empty() {
       return Ok(out);
     }
-    let meta_li = self.consumer_li(ctx, version, group, name_li).await?;
-    for (name, meta) in name_li.iter().zip(meta_li) {
+    let mut seen = HashSet::with_capacity(name_li.len());
+    let mut unique_li = Vec::with_capacity(name_li.len());
+    for name in name_li {
+      if seen.insert(name.as_slice()) {
+        unique_li.push(name.clone());
+      }
+    }
+    let meta_li = self.consumer_li(ctx, version, group, &unique_li).await?;
+    for (name, meta) in unique_li.into_iter().zip(meta_li) {
       if let Some(meta) = meta {
-        out.insert(name.clone(), meta.version);
+        out.insert(name, meta.version);
       }
     }
     Ok(out)
@@ -440,6 +460,20 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     }
     Ok(out)
   }
+}
+
+/// Resolves the live PEL index version owning one group-wide pending row.
+///
+/// A row whose recorded version no longer matches the current consumer row
+/// belongs to a deleted consumer and must be treated as a tombstone.
+pub(crate) fn pending_owner_version(
+  version_by_owner: &HashMap<Vec<u8>, u64>,
+  pending: &PendingMeta,
+) -> Option<u64> {
+  version_by_owner
+    .get(&pending.consumer)
+    .copied()
+    .filter(|version| *version == pending.consumer_version)
 }
 
 /// Applies one signed delta to an unsigned counter.
