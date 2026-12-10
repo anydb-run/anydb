@@ -13,7 +13,7 @@ use anydb_pg_proto::ServerSecret;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
   AnyDbConfig, Error, Result,
-  runtime::{advance_gc_with_backend, coalesce_batch_invalidation_li},
+  runtime::{advance_gc_with_pd, coalesce_batch_invalidation_li},
 };
 use anydb_usage::{
   DAY_MS, DEFAULT_FLUSH_DRAIN_LIMIT, HOUR_MS, UsageReceiver, UsageSender, channel_pair,
@@ -30,7 +30,8 @@ use hio_sync::AbortSource;
 
 use super::{
   DEFAULT_DATABASE, DEFAULT_PG_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT, DEFAULT_TEST_DATABASE,
-  GC_ADVANCE_TTL_MS, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS, USAGE_PRUNE_INTERVAL_MS, cdc,
+  GC_ADVANCE_TTL_MS, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS, TopologyRuntime,
+  USAGE_PRUNE_INTERVAL_MS, cdc,
 };
 use crate::{
   cluster::NODE_LEASE_TTL_MS,
@@ -224,6 +225,42 @@ where
   W: Fn(usize, Rc<EngineCtx>, InvalidationRx) -> Fut + Sync,
   Fut: Future<Output = CoreResult<(), String>>,
 {
+  run_topology_with_boot(
+    cfg,
+    TopologyRuntime {
+      plugin_set,
+      usage_mirror,
+      boot: |cfg, core| async move { EngineCtx::new_real_for_core(&cfg, core).await },
+    },
+    stop,
+    source,
+    worker,
+  )
+}
+
+/// Boots the pinned topology with an injected per-core engine factory.
+///
+/// The factory owns every connection detail, so an embedded or test caller can
+/// hand in a static backend while the Infra core, invalidation watcher and usage
+/// ring keep their production behaviour.
+///
+/// # Errors
+///
+/// Returns a configuration, topology, engine, watcher or worker failure.
+pub fn run_topology_with_boot<B, Boot, Bf, W, Fut>(
+  cfg: AnyDbConfig,
+  runtime: TopologyRuntime<'_, Boot>,
+  stop: &StopRx,
+  source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
+  worker: W,
+) -> Result<Vec<CoreBoot>>
+where
+  B: KvClient,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+  W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
+  Fut: Future<Output = CoreResult<(), String>>,
+{
   let cfg = cfg.validate()?;
   let place = if cfg.pin_cpu_li.is_empty() {
     Placement::Auto
@@ -243,10 +280,12 @@ where
   let _ = usage_recv_tx.try_send(usage_receiver);
   let (wake_tx, wake_rx) = mpmc::bounded_async::<WakePair>(core_cnt);
   let (done_tx, done_rx) = mpmc::bounded_async::<()>(core_cnt);
-  let usage_mirror = usage_mirror.as_ref();
+  let usage_mirror = runtime.usage_mirror.as_ref();
   let result = hio::run_each(core_cnt, place, |ctx| {
     let cfg = &cfg;
     let worker = &worker;
+    let runtime = &runtime;
+    let boot_engine = &runtime.boot;
     let usage_sender = &usage_sender;
     let wake_tx = &wake_tx;
     let done_tx = &done_tx;
@@ -280,7 +319,7 @@ where
           origin_wake: &origin_wake,
           origin_state: &origin_state,
         };
-        Box::pin(infra_core(cfg, &input)).await
+        Box::pin(infra_core(cfg, &input, boot_engine)).await
       } else {
         let channel = SqlChannel {
           usage: usage_sender,
@@ -288,7 +327,15 @@ where
           done: done_tx,
           stop,
         };
-        Box::pin(sql_core(cfg, plugin_set, &ctx, worker, &channel)).await
+        Box::pin(sql_core(
+          cfg,
+          runtime.plugin_set,
+          &ctx,
+          worker,
+          &channel,
+          boot_engine,
+        ))
+        .await
       };
       (boot, outcome)
     }
@@ -366,15 +413,19 @@ async fn seed_default_catalog<B: KvClient>(engine: &EngineCtx<B>) -> Result<()> 
 }
 
 /// Runs one SQL worker core.
-async fn sql_core<W, Fut>(
+async fn sql_core<B, Boot, Bf, W, Fut>(
   cfg: &AnyDbConfig,
   plugin_set: &PluginSet,
   ctx: &CoreCtx,
   worker: &W,
   channel: &SqlChannel<'_>,
+  boot: &Boot,
 ) -> CoreResult<(), String>
 where
-  W: Fn(usize, Rc<EngineCtx>, InvalidationRx) -> Fut + Sync,
+  B: KvClient,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+  W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
   Fut: Future<Output = CoreResult<(), String>>,
 {
   let (endpoint_tx, endpoint_rx) = mpmc::bounded_async::<InvalidationRx>(1);
@@ -392,7 +443,7 @@ where
     let _ = channel.done.send(()).await;
     return Err(String::from("Infra core closed the wake channel"));
   }
-  let engine = match build_engine_for_core(cfg, ctx.core_idx).await {
+  let engine = match boot(cfg.clone(), ctx.core_idx).await {
     Ok(engine) => {
       if let Err(err) = engine.apply_plugin_set(plugin_set) {
         let _ = channel.done.send(()).await;
@@ -477,8 +528,17 @@ fn drain_source_invalidation<B: KvClient>(
 }
 
 /// Runs the dedicated Infra core until the stop channel closes.
-async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(), String> {
-  let engine = build_engine(cfg).await.map_err(|err| err.to_string())?;
+async fn infra_core<B, Boot, Bf>(
+  cfg: &AnyDbConfig,
+  input: &InfraInput<'_>,
+  boot: &Boot,
+) -> CoreResult<(), String>
+where
+  B: KvClient,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+{
+  let engine = boot(cfg.clone(), 0).await.map_err(|err| err.to_string())?;
   let mut reported_li: Vec<ReportedWake> = (0..input.worker_cnt).map(|_| None).collect();
   let mut reported_cnt = 0_usize;
   while reported_cnt < input.worker_cnt {
@@ -522,7 +582,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
   }
   // Capture the feed start before publishing worker endpoints, so the SQL
   // workers' initial catalog snapshots never precede the CDC replay window.
-  let start_ts = if cfg.is_mock() || !cfg.cdc_enabled {
+  let start_ts = if !cfg.cdc_enabled {
     Tso::ZERO
   } else {
     Tso::new(
@@ -676,15 +736,21 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
             candidate: ts,
             ttl: GC_ADVANCE_TTL_MS,
           };
-          let _ = advance_gc_with_backend(
-            engine.gc_queue(),
-            &engine.keyspace,
-            engine.real_pd.as_deref(),
-            &backend,
-            policy,
-            &usage_abort_tok,
-          )
-          .await;
+          if let Some(pd) = engine.gc.as_deref() {
+            let coord = anydb_kv::GcCoordinator::new(
+              &engine.keyspace,
+              u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
+            );
+            let _ = advance_gc_with_pd(
+              engine.gc_queue(),
+              &coord,
+              pd,
+              &backend,
+              policy,
+              &usage_abort_tok,
+            )
+            .await;
+          }
         }
       }
     }
@@ -729,27 +795,4 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
   shutdown_abort.abort();
   shutdown_res?;
   Ok(())
-}
-
-/// Builds one core's engine.
-pub(crate) async fn build_engine(cfg: &AnyDbConfig) -> Result<EngineCtx> {
-  build_engine_for_core(cfg, 0).await
-}
-
-/// Builds one worker core's engine with a core-scoped advisory owner on real clusters.
-pub(crate) async fn build_engine_for_core(cfg: &AnyDbConfig, core_id: usize) -> Result<EngineCtx> {
-  if cfg.is_mock() {
-    #[cfg(feature = "mock")]
-    {
-      EngineCtx::new_mock(cfg)
-    }
-    #[cfg(not(feature = "mock"))]
-    {
-      Err(Error::Config(String::from(
-        "the mock engine is not compiled into this build",
-      )))
-    }
-  } else {
-    EngineCtx::new_real_for_core(cfg, core_id).await
-  }
 }

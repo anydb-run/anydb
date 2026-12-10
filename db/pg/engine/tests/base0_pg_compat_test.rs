@@ -1,14 +1,17 @@
 //! End-to-end PostgreSQL compatibility suite for `base0_pg` and `site_db_pg`.
 
+mod support;
 use std::{rc::Rc, str::from_utf8, thread::Builder};
 
 use anydb_base::{EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, PgTenantAuth};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use support::SimEngine;
 
 type TestResult = Result<(), String>;
 type RawRow = Vec<Option<Vec<u8>>>;
@@ -31,7 +34,10 @@ fn sql<T>(out: PgResult<T>) -> Result<T, String> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
 }
 
-async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), String> {
+async fn exec_all(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  batch: &str,
+) -> Result<(), String> {
   let abort = AbortSource::new();
   let token = abort.token();
   let _ = sql(
@@ -42,7 +48,10 @@ async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), Stri
   Ok(())
 }
 
-async fn query_row_li(session: &mut EmbedSqlSession, query: &str) -> Result<Vec<RawRow>, String> {
+async fn query_row_li(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  query: &str,
+) -> Result<Vec<RawRow>, String> {
   let abort = AbortSource::new();
   let token = abort.token();
   let mut out = sql(
@@ -77,7 +86,7 @@ fn cell_str(row_li: &[RawRow], row: usize, col: usize) -> Option<String> {
 }
 
 async fn login_check(
-  auth: &PgTenantAuth,
+  auth: &PgTenantAuth<MockTiKvClient>,
   tenant: &str,
   role: &str,
   db: &str,
@@ -105,7 +114,7 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
   on_test_stack(|| {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
     let (_tenant, _db, superuser) = engine
       .seed("base0", "postgres", "postgres", TimeoutCeiling::default())
       .await
@@ -489,12 +498,12 @@ fn pg_stateless_peer_ha_acl_seq_template_e2e() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg).map_err(|e| e.to_string())?);
+      let node_a = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
       let (_tenant, _db, superuser) = node_a
         .seed("ha_pg", "postgres", "postgres", TimeoutCeiling::default())
         .await
         .map_err(|e| e.to_string())?;
-      let node_b = Rc::new(node_a.clone_mock(&cfg).map_err(|e| e.to_string())?);
+      let node_b = Rc::new(node_a.clone_core(&cfg).map_err(|e| e.to_string())?);
 
       let auth_a =
         PgTenantAuth::new(Rc::clone(&node_a), 0, Some("ha_pg")).map_err(|e| e.to_string())?;

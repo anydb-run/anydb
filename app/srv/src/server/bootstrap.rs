@@ -32,25 +32,25 @@ const DRAIN_HEADROOM_MS: u64 = 2_000;
 const STAT_BUS_SLOT_PER_WORKER: usize = 16;
 
 /// One spawned listener task and the result it reports.
-pub(crate) type ListenerHandle = JoinHandle<Result<()>>;
+pub type ListenerHandle = JoinHandle<Result<()>>;
 
 /// One spawned worker task whose failure is recorded through its bootstrap.
-pub(crate) type WorkerHandle = JoinHandle<()>;
+pub type WorkerHandle = JoinHandle<()>;
 
 /// Sender half of the internal stop bus.
-pub(crate) type StopTx = MAsyncTx<mpmc::Ring<()>>;
+pub type StopTx = MAsyncTx<mpmc::Ring<()>>;
 
 /// Receiver half of the internal stop bus.
-pub(crate) type StopRx = MAsyncRx<mpmc::Ring<()>>;
+pub type StopRx = MAsyncRx<mpmc::Ring<()>>;
 
 /// Sender half of the per-core stat bus.
-pub(crate) type StatTx = MAsyncTx<mpmc::Ring<CoreStatReport>>;
+pub type StatTx = MAsyncTx<mpmc::Ring<CoreStatReport>>;
 
 /// Receiver half of the per-core stat bus.
-pub(crate) type StatRx = MAsyncRx<mpmc::Ring<CoreStatReport>>;
+pub type StatRx = MAsyncRx<mpmc::Ring<CoreStatReport>>;
 
 /// Shared lifecycle state of one daemon topology.
-pub(crate) struct ServerBootstrap {
+pub struct ServerBootstrap {
   /// Configured worker core count.
   worker_cnt: usize,
   /// Shutdown latch shared by every task of the topology.
@@ -73,7 +73,7 @@ pub(crate) struct ServerBootstrap {
 
 impl ServerBootstrap {
   /// Builds the shared lifecycle of `cfg` on the given shutdown latch.
-  pub(crate) fn new(cfg: &DaemonCfg, stop: Shutdown, metric: Rc<RuntimeMetric>) -> Self {
+  pub fn new(cfg: &DaemonCfg, stop: Shutdown, metric: Rc<RuntimeMetric>) -> Self {
     let ms = cfg.engine.default_tenant_timeout.statement_ms;
     Self {
       worker_cnt: cfg.engine.worker_core_cnt.max(1),
@@ -90,40 +90,36 @@ impl ServerBootstrap {
 
   /// Configured worker core count.
   #[inline]
-  pub(crate) fn worker_cnt(&self) -> usize {
+  pub fn worker_cnt(&self) -> usize {
     self.worker_cnt
   }
 
   /// Shutdown latch shared by every task of the topology.
   #[inline]
-  pub(crate) fn stop(&self) -> &Shutdown {
+  pub fn stop(&self) -> &Shutdown {
     &self.stop
   }
 
   /// Runtime counters of the owning core.
   #[inline]
-  pub(crate) fn metric(&self) -> &Rc<RuntimeMetric> {
+  pub fn metric(&self) -> &Rc<RuntimeMetric> {
     &self.metric
   }
 
   /// Per-listener connection counters shared with the admin endpoint.
   #[inline]
-  pub(crate) fn stat_li(&self) -> &Rc<RefCell<Vec<ServerStat>>> {
+  pub fn stat_li(&self) -> &Rc<RefCell<Vec<ServerStat>>> {
     &self.stat_li
   }
 
   /// Failure slot every worker records its first error into.
   #[inline]
-  pub(crate) fn failure_handle(&self) -> Rc<RefCell<Option<Error>>> {
+  pub fn failure_handle(&self) -> Rc<RefCell<Option<Error>>> {
     Rc::clone(&self.failure)
   }
 
   /// Builds the metrics snapshot of `node_id` for the admin endpoint.
-  pub(crate) fn snapshot(
-    &self,
-    node_id: u32,
-    infra_core_cnt: usize,
-  ) -> Rc<RefCell<MetricsSnapshot>> {
+  pub fn snapshot(&self, node_id: u32, infra_core_cnt: usize) -> Rc<RefCell<MetricsSnapshot>> {
     Rc::new(RefCell::new(MetricsSnapshot {
       node_id,
       infra_core_cnt,
@@ -134,23 +130,23 @@ impl ServerBootstrap {
   }
 
   /// Spawns the admin listener and records its first fatal failure.
-  pub(crate) fn spawn_admin(&self, addr: SocketAddr, state: AdminState) {
+  pub fn spawn_admin(&self, addr: SocketAddr, state: AdminState) {
     let handle = spawn_admin_task(addr, state, self.stop.clone(), Rc::clone(&self.admin_error));
     *self.admin_handle.borrow_mut() = Some(handle);
   }
 
   /// First fatal admin failure, if any.
-  pub(crate) fn take_admin_error(&self) -> Option<Error> {
+  pub fn take_admin_error(&self) -> Option<Error> {
     self.admin_error.borrow_mut().take()
   }
 
   /// First fatal worker failure, if any.
-  pub(crate) fn take_failure(&self) -> Option<Error> {
+  pub fn take_failure(&self) -> Option<Error> {
     self.failure.borrow_mut().take()
   }
 
   /// Awaits every worker and, within the shutdown grace, the admin drain.
-  pub(crate) async fn drain_under_grace(&self, handle_li: Vec<WorkerHandle>) {
+  pub async fn drain_under_grace(&self, handle_li: Vec<WorkerHandle>) {
     let stop = self.stop.clone();
     let failure = Rc::clone(&self.failure);
     let admin_handle = self.admin_handle.borrow_mut().take();
@@ -197,7 +193,7 @@ impl ServerBootstrap {
 }
 
 /// Builds the internal stop bus shared by every worker core.
-pub(crate) fn stop_bus(worker_cnt: usize) -> (Vec<StopTx>, Vec<StopRx>) {
+pub fn stop_bus(worker_cnt: usize) -> (Vec<StopTx>, Vec<StopRx>) {
   let mut tx_li = Vec::with_capacity(worker_cnt);
   let mut rx_li = Vec::with_capacity(worker_cnt);
   for _ in 0..worker_cnt {
@@ -209,7 +205,7 @@ pub(crate) fn stop_bus(worker_cnt: usize) -> (Vec<StopTx>, Vec<StopRx>) {
 }
 
 /// Builds the per-core admin stat bus.
-pub(crate) fn stat_bus(worker_cnt: usize) -> (StatTx, StatRx) {
+pub fn stat_bus(worker_cnt: usize) -> (StatTx, StatRx) {
   mpmc::bounded_async(worker_cnt.saturating_mul(STAT_BUS_SLOT_PER_WORKER).max(16))
 }
 
@@ -217,7 +213,7 @@ pub(crate) fn stat_bus(worker_cnt: usize) -> (StatTx, StatRx) {
 ///
 /// An admin bind failure is taken first, so a core whose admin endpoint never
 /// started still broadcasts a stop and its siblings leave `hio::run_each`.
-pub(crate) fn finalize_core_outcome(
+pub fn finalize_core_outcome(
   boot: &ServerBootstrap,
   result: Result<()>,
   stop_tx_li: &[MAsyncTx<mpmc::Ring<()>>],
@@ -238,7 +234,7 @@ pub(crate) fn finalize_core_outcome(
 }
 
 /// Returns the first fatal failure of one single-event-loop serve.
-pub(crate) fn finish_serve(boot: &ServerBootstrap) -> Result<()> {
+pub fn finish_serve(boot: &ServerBootstrap) -> Result<()> {
   match boot.take_failure().or_else(|| boot.take_admin_error()) {
     Some(err) => Err(err),
     None => Ok(()),
@@ -246,7 +242,7 @@ pub(crate) fn finish_serve(boot: &ServerBootstrap) -> Result<()> {
 }
 
 /// Spawns the admin listener and records its first fatal failure.
-pub(crate) fn spawn_admin_task(
+pub fn spawn_admin_task(
   addr: SocketAddr,
   state: AdminState,
   stop: Shutdown,
@@ -270,7 +266,7 @@ pub(crate) fn spawn_admin_task(
 /// The watch observes the owning core's latch too, so a programmatic stop
 /// releases the signal descriptor and the send channels immediately instead of
 /// keeping them alive for the whole drain.
-pub(crate) fn spawn_signal_fanout(stop: Shutdown, stop_tx_li: Vec<MAsyncTx<mpmc::Ring<()>>>) {
+pub fn spawn_signal_fanout(stop: Shutdown, stop_tx_li: Vec<MAsyncTx<mpmc::Ring<()>>>) {
   spawn_local(async move {
     let signal = Shutdown::new();
     if !signal.arm() {
@@ -285,7 +281,7 @@ pub(crate) fn spawn_signal_fanout(stop: Shutdown, stop_tx_li: Vec<MAsyncTx<mpmc:
 }
 
 /// Bridges the external stop source and this worker's internal stop bus.
-pub(crate) fn spawn_stop_bridge(
+pub fn spawn_stop_bridge(
   stop: Shutdown,
   internal: Option<MAsyncRx<mpmc::Ring<()>>>,
   external: MAsyncRx<mpmc::Null>,
@@ -307,10 +303,7 @@ pub(crate) fn spawn_stop_bridge(
 }
 
 /// Awaits one listener set and reports the first failure.
-pub(crate) async fn await_listener_li(
-  stop: &Shutdown,
-  handle_li: Vec<ListenerHandle>,
-) -> Result<()> {
+pub async fn await_listener_li(stop: &Shutdown, handle_li: Vec<ListenerHandle>) -> Result<()> {
   let mut failure = None;
   for handle in handle_li {
     match handle.await {

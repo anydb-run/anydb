@@ -4,7 +4,8 @@
 use std::error;
 
 use anydb_base::{LockStrength, LockWait};
-use anydb_kv::{KvClient, MockCluster, MockTiKvClient};
+use anydb_kv::KvClient;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
 

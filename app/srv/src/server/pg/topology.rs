@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use anydb::cluster::EmbedClusterHook;
 use anydb_base::EngineKind;
 use anydb_catalog::CatalogInvalidation;
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, Shutdown};
@@ -11,6 +12,7 @@ use anydb_usage::{UsageReceiver, channel_pair};
 use hio::chan::{MAsyncRx, mpmc};
 
 use super::{
+  opener::TikvOpener,
   report::spawn_usage_rollup_task,
   worker::{PeerDbBus, PeerDbReq, WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
@@ -23,6 +25,7 @@ use crate::{
       ServerBootstrap, finalize_core_outcome, spawn_signal_fanout, spawn_stop_bridge, stat_bus,
       stop_bus,
     },
+    generic::RealModuleListener,
     lease::spawn_lease_renew_task,
     lease_core_id,
     scope::ModuleScope,
@@ -301,6 +304,9 @@ pub(crate) fn topology_until_with_plugin_set(
                 inv: Some(inv),
                 peer_db: peer_db_slot_li.get(local).and_then(|rx| rx.try_recv().ok()),
                 is_first: local == 0,
+                opener: |engine| TikvOpener::new(engine),
+                hook: |engine| EmbedClusterHook::new(engine),
+                module: RealModuleListener,
               })
               .await;
               // The worker owns this engine, so its subscriptions stop once

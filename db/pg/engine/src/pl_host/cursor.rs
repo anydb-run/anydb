@@ -4,7 +4,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::OwnedDatum;
 use anydb_exec::{DataRow, Error as ExecError};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_sql_vm::{Diagnostic, Error, Result as VmResult, RoutineCursorSpi};
 use hipstr::LocalHipStr;
 
@@ -12,7 +12,7 @@ use super::SqlOutcome;
 use crate::sql::exec_bridge::{PortalStream, exec_diag, pull_portal_fut};
 
 /// Forward-only cursor returned by [`super::EmbedRoutineHost<B>`].
-pub(crate) enum EmbedCursor<B: KvClient = KvBackend> {
+pub(crate) enum EmbedCursor<B: KvClient = TiKvClient> {
   /// Rows materialized by a non-query statement or a closed stream.
   Rows {
     /// Column names of the result set.

@@ -1,14 +1,13 @@
 //! `REPLICAOF`, `SLAVEOF`, `ROLE` and `INFO replication` tenant isolation.
 
 mod support;
-
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{SessionControl, ValkeyServer, ValkeySession};
+use anydb_valkey_server::{SessionControl, ValkeySession};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{auth, auth_two_tenant, server},
+  snapshot::{MockServer, auth, auth_two_tenant, server},
 };
 
 fn session() -> ValkeySession {
@@ -16,7 +15,7 @@ fn session() -> ValkeySession {
 }
 
 fn run(
-  server: &ValkeyServer,
+  server: &MockServer,
   session: &mut ValkeySession,
   arg_li: &[&str],
 ) -> (String, SessionControl) {
@@ -47,7 +46,7 @@ fn replication_commands_obey_the_authentication_gate() {
 
 #[test]
 fn role_reports_master_then_slave_for_the_same_tenant() {
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let mut session = session();
   assert_eq!(
     run(&server, &mut session, &["AUTH", "alice@acme", "secret"]).0,
@@ -84,7 +83,7 @@ fn role_reports_master_then_slave_for_the_same_tenant() {
 
 #[test]
 fn info_replication_reports_ascii_zero_id_before_full_resync() {
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let mut session = session();
   assert_eq!(
     run(&server, &mut session, &["AUTH", "alice@acme", "secret"]).0,
@@ -112,7 +111,7 @@ fn role_rejects_trailing_arguments() {
 
 #[test]
 fn replication_state_is_isolated_per_tenant() {
-  let server = ValkeyServer::with_auth(auth_two_tenant());
+  let server = MockServer::with_auth(auth_two_tenant());
   let mut alice = session();
   let mut bob = session();
   assert_eq!(
@@ -154,7 +153,7 @@ fn replication_state_is_isolated_per_tenant() {
 
 #[test]
 fn admin_and_dangerous_acl_cover_the_replication_surface() {
-  let server = ValkeyServer::with_auth(auth(&["-@dangerous", "-@admin"]));
+  let server = MockServer::with_auth(auth(&["-@dangerous", "-@admin"]));
   let mut session = session();
   assert_eq!(
     run(&server, &mut session, &["AUTH", "alice@acme", "secret"]).0,
@@ -172,7 +171,7 @@ fn admin_and_dangerous_acl_cover_the_replication_surface() {
 
 #[test]
 fn malformed_replicaof_arguments_are_rejected() {
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let mut session = session();
   assert_eq!(
     run(&server, &mut session, &["AUTH", "alice@acme", "secret"]).0,

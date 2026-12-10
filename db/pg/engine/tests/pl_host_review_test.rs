@@ -1,8 +1,8 @@
 //! Regression tests for PL/pgSQL transaction control, host effects, DO recovery, and trigger SQLSTATE.
 
+mod support;
 use std::error;
 
-use anydb_pg_engine::AnyDbInstance;
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -17,7 +17,7 @@ fn sql<T>(out: PgResult<T>) -> Result<T, Box<dyn error::Error>> {
 fn pl_proc_rollback_then_insert_and_commit_gin_persist() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(session.execute("CREATE TABLE p_t (v int)").await)?;
@@ -68,7 +68,7 @@ fn pl_proc_rollback_then_insert_and_commit_gin_persist() -> TestResult {
 fn pl_and_sql_routines_apply_effects_and_do_recovers() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(session.execute("LISTEN ch_pl_eff").await)?;
@@ -142,7 +142,7 @@ fn pl_and_sql_routines_apply_effects_and_do_recovers() -> TestResult {
 fn dml_trigger_preserves_custom_sqlstate() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(session.execute("CREATE TABLE tr_err_t (id int)").await)?;

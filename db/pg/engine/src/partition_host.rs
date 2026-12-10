@@ -15,7 +15,7 @@ use anydb_base::{
 };
 use anydb_catalog::{NodeLease, TableMeta, node_lease_prefix};
 use anydb_ddl::{Error as DdlError, GcQueue, GcTask, physical_range_li};
-use anydb_kv::{KvBackend, KvClient, ReadMode, ScanReq as KvScanReq};
+use anydb_kv::{KvClient, ReadMode, ScanReq as KvScanReq, TiKvClient};
 use anydb_partition::{
   DestroyHost, Error as AnydbPartitionError, PartBound, PartitionCatalogReq, PartitionHost,
   PartitionState, ScanPartOutcome, ScanReq, ScanRow,
@@ -30,7 +30,7 @@ use crate::{engine::EngineCtx, sql::exec_bridge::handle_col, tier2::datum_to_par
 const MATCH_SCAN_PAGE: u32 = 1_024;
 
 /// Host implementation bound to one root table of one embedded engine.
-pub struct EmbedPartitionHost<'a, B: KvClient = KvBackend> {
+pub struct EmbedPartitionHost<'a, B: KvClient = TiKvClient> {
   engine: &'a EngineCtx<B>,
   tenant_id: u64,
   db_id: u64,

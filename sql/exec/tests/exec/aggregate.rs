@@ -253,7 +253,7 @@ fn aggregate_streams_disk_spill_partitions_within_work_mem() -> TestResult {
         SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), 1_024)
       }));
     let mut exec = PhysExec::Aggregate(Box::new(exec));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut out = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       out.extend(chunk.into_row_li());

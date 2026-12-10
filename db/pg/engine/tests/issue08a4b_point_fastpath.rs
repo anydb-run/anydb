@@ -1,11 +1,13 @@
 //! Point read/write fast paths: statement snapshots and single-key updates.
 
+mod support;
 use std::error;
 
 use anydb_kv::KvError;
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
+use anydb_pg_engine::QueryOutcome;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
+use support::SimEngine;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -24,7 +26,7 @@ fn cell(res: &QueryOutcome, row: usize, col: usize) -> String {
 fn autocommit_read_committed_sees_the_latest_commit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut reader = instance.session()?;
     let mut writer = instance.session()?;
 
@@ -68,7 +70,7 @@ fn autocommit_read_committed_sees_the_latest_commit() -> TestResult {
 fn explicit_read_committed_refreshes_at_each_statement_boundary() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut reader = instance.session()?;
     let mut writer = instance.session()?;
 
@@ -114,7 +116,7 @@ fn explicit_read_committed_refreshes_at_each_statement_boundary() -> TestResult 
 fn point_select_applies_the_full_predicate() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -151,7 +153,7 @@ fn point_select_applies_the_full_predicate() -> TestResult {
 fn point_update_autocommit_commits_with_one_pc() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -167,12 +169,12 @@ fn point_update_autocommit_commits_with_one_pc() -> TestResult {
 
     let prewrite_before = instance
       .engine()
-      .mock_cluster()
+      .sim_cluster()
       .expect("mock engine")
       .prewrite_call_cnt();
     let commit_before = instance
       .engine()
-      .mock_cluster()
+      .sim_cluster()
       .expect("mock engine")
       .commit_call_cnt();
     let updated = sql(
@@ -186,7 +188,7 @@ fn point_update_autocommit_commits_with_one_pc() -> TestResult {
     assert_eq!(
       instance
         .engine()
-        .mock_cluster()
+        .sim_cluster()
         .expect("mock engine")
         .prewrite_call_cnt()
         - prewrite_before,
@@ -195,7 +197,7 @@ fn point_update_autocommit_commits_with_one_pc() -> TestResult {
     assert_eq!(
       instance
         .engine()
-        .mock_cluster()
+        .sim_cluster()
         .expect("mock engine")
         .commit_call_cnt()
         - commit_before,
@@ -216,7 +218,7 @@ fn point_update_autocommit_commits_with_one_pc() -> TestResult {
 fn point_update_rejects_a_not_null_violation() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -250,7 +252,7 @@ fn point_update_rejects_a_not_null_violation() -> TestResult {
 fn point_update_predicate_mismatch_updates_zero_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -284,7 +286,7 @@ fn point_update_predicate_mismatch_updates_zero_rows() -> TestResult {
 fn point_update_explicit_transaction_locks_and_commits() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -327,7 +329,7 @@ fn point_update_explicit_transaction_locks_and_commits() -> TestResult {
 fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -345,12 +347,12 @@ fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
     // locks the row and commits, so the statement still reports one row.
     instance
       .engine()
-      .mock_cluster()
+      .sim_cluster()
       .expect("mock engine")
       .inject_prewrite_conflict();
     let prewrite_before = instance
       .engine()
-      .mock_cluster()
+      .sim_cluster()
       .expect("mock engine")
       .prewrite_call_cnt();
     let updated = sql(
@@ -364,7 +366,7 @@ fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
     assert_eq!(
       instance
         .engine()
-        .mock_cluster()
+        .sim_cluster()
         .expect("mock engine")
         .prewrite_call_cnt()
         - prewrite_before,
@@ -385,7 +387,7 @@ fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
 fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -404,7 +406,7 @@ fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestR
     for _ in 0..3 {
       instance
         .engine()
-        .mock_cluster()
+        .sim_cluster()
         .expect("mock engine")
         .inject_prewrite_error(KvError::Deadlock);
     }
@@ -417,7 +419,7 @@ fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestR
     assert_eq!(
       instance
         .engine()
-        .mock_cluster()
+        .sim_cluster()
         .expect("mock engine")
         .lock_cnt(),
       0
@@ -426,7 +428,7 @@ fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestR
     for _ in 0..3 {
       instance
         .engine()
-        .mock_cluster()
+        .sim_cluster()
         .expect("mock engine")
         .inject_prewrite_error(KvError::CommitTsExpired);
     }
@@ -439,7 +441,7 @@ fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestR
     assert_eq!(
       instance
         .engine()
-        .mock_cluster()
+        .sim_cluster()
         .expect("mock engine")
         .lock_cnt(),
       0
@@ -449,7 +451,7 @@ fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestR
     for _ in 0..3 {
       instance
         .engine()
-        .mock_cluster()
+        .sim_cluster()
         .expect("mock engine")
         .inject_prewrite_error(KvError::Conflict);
     }
@@ -462,7 +464,7 @@ fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestR
     assert_eq!(
       instance
         .engine()
-        .mock_cluster()
+        .sim_cluster()
         .expect("mock engine")
         .lock_cnt(),
       0
@@ -482,7 +484,7 @@ fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestR
 fn point_update_lock_and_refresh_keeps_filter_semantics() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(

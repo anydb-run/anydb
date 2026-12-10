@@ -9,7 +9,7 @@ use core::{cell::RefCell, mem::take};
 use anydb_base::TimeoutBudget;
 use anydb_catalog::SYS_GC_LEASE;
 use anydb_ddl::{GcAdvance, GcQueue, GcRun, Result as DdlResult};
-use anydb_kv::{GcCoordinator, GcPd, KeyspaceCodec, KvBackend, KvClient, PdClient};
+use anydb_kv::{GcCoordinator, GcPd, KvClient};
 use hio_sync::AbortToken;
 
 use super::cluster::CoreClusterRuntime;
@@ -42,33 +42,6 @@ async fn advance_gc_queue<P: GcPd, B: KvClient>(
     .await;
   *slot.borrow_mut() = taken;
   res
-}
-
-/// Advances the catalog GC safe point of `keyspace` and drains one batch.
-///
-/// The coordinator and the PD source dispatch live here once: a real runtime
-/// uses its PD client, the simulator uses its mock cluster, and a backend that
-/// carries neither is reported as a configuration error instead of silently
-/// skipping the pass.
-pub async fn advance_gc_with_backend(
-  slot: &RefCell<CatalogGcQueue>,
-  keyspace: &KeyspaceCodec,
-  real_pd: Option<&PdClient>,
-  backend: &KvBackend,
-  policy: GcAdvance,
-  abort: &AbortToken,
-) -> Result<usize> {
-  let gc = GcCoordinator::new(keyspace, u16::try_from(SYS_GC_LEASE).unwrap_or(u16::MAX));
-  match (real_pd, backend) {
-    (Some(pd), _) => advance_gc_with_pd(slot, &gc, pd, backend, policy, abort).await,
-    #[cfg(feature = "mock")]
-    (None, KvBackend::Mock(client)) => {
-      advance_gc_with_pd(slot, &gc, client.cluster(), backend, policy, abort).await
-    }
-    (None, _) => Err(Error::Config(String::from(
-      "catalog GC requires a real PD client",
-    ))),
-  }
 }
 
 /// Advances and drains one batch through an already resolved GC source.

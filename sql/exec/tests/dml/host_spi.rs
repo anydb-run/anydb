@@ -1,6 +1,6 @@
 /// Host that records the lifecycle hooks the executor invokes.
 struct RecordHost<'a> {
-  inner: DmlHost<'a>,
+  inner: DmlHost<'a, MockTiKvClient>,
   log: Rc<RefCell<Vec<&'static str>>>,
   before_trigger: bool,
   partition_key: bool,
@@ -14,7 +14,7 @@ impl RecordHost<'_> {
   }
 }
 
-impl DmlHostSpi for RecordHost<'_> {
+impl DmlHostSpi<MockTiKvClient> for RecordHost<'_> {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.inner.validate_row(projection, row)
   }
@@ -186,13 +186,13 @@ fn insert_runs_the_host_lifecycle_in_order() -> TestResult {
     let mut exec = InsertExec::new(store, Rc::clone(&txn), input, insert_cfg(Vec::new()))?;
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = RecordHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::clone(&log),
       before_trigger: false,
       partition_key: false,
       default_seq: Rc::new(Cell::new(0)),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(log.borrow().as_slice(), INSERT_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
@@ -200,7 +200,7 @@ fn insert_runs_the_host_lifecycle_in_order() -> TestResult {
   Ok(())
 }
 
-async fn seed(cluster: &MockCluster, txn: &Rc<Mutex<SqlTxn>>, store: &TableStore) -> TestResult {
+async fn seed(cluster: &MockCluster, txn: &Rc<Mutex<SqlTxn<MockTiKvClient>>>, store: &TableStore) -> TestResult {
   let input = Box::new(PhysExec::Values(ValuesExec::new(
     vec![SqlType::Int8, SqlType::Text],
     vec![vec![int(1), text("a")]],
@@ -212,7 +212,7 @@ async fn seed(cluster: &MockCluster, txn: &Rc<Mutex<SqlTxn>>, store: &TableStore
     insert_cfg(Vec::new()),
   )?;
   let mut exec = PhysExec::Insert(Box::new(exec));
-  let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
   exec.next_chunk(&mut ctx).await?;
   let _ = (cluster, store);
   Ok(())
@@ -242,13 +242,13 @@ fn update_runs_the_host_lifecycle_in_order() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = RecordHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::clone(&log),
       before_trigger: false,
       partition_key: false,
       default_seq: Rc::new(Cell::new(0)),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(log.borrow().as_slice(), ROUTED_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
@@ -279,13 +279,13 @@ fn delete_runs_the_host_lifecycle_in_order() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = RecordHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::clone(&log),
       before_trigger: false,
       partition_key: false,
       default_seq: Rc::new(Cell::new(0)),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(log.borrow().as_slice(), ROUTED_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
@@ -332,13 +332,13 @@ fn merge_runs_the_host_lifecycle_in_order() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = RecordHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::clone(&log),
       before_trigger: false,
       partition_key: false,
       default_seq: Rc::new(Cell::new(0)),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     // `MERGE` resolves the physical source leaf before locking, then routes
     // the rewritten target row again, matching `UPDATE` / `DELETE`.
@@ -372,7 +372,7 @@ fn wrapper_host_overrides_block_deferred_autoid() -> TestResult {
     allow_repeat_update: false,
   };
   let mut host = RecordHost {
-    inner: DmlHost::new(&store),
+    inner: DmlHost::<MockTiKvClient>::with_backend(&store),
     log: Rc::new(RefCell::new(Vec::new())),
     before_trigger: false,
     partition_key: false,
@@ -398,12 +398,12 @@ fn wrapper_host_overrides_block_deferred_autoid() -> TestResult {
 
 /// Host that routes every row into one read-only partition.
 struct ReadOnlyRouteHost<'a> {
-  inner: DmlHost<'a>,
+  inner: DmlHost<'a, MockTiKvClient>,
   log: Rc<RefCell<Vec<&'static str>>>,
   target: TableMeta,
 }
 
-impl DmlHostSpi for ReadOnlyRouteHost<'_> {
+impl DmlHostSpi<MockTiKvClient> for ReadOnlyRouteHost<'_> {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.inner.validate_row(projection, row)
   }
@@ -468,11 +468,11 @@ fn rejected_storage_write_does_not_maintain_custom_index() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = ReadOnlyRouteHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::clone(&log),
       target,
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     assert!(exec.next_chunk_with_host(&mut ctx, &mut host).await.is_err());
     assert!(
       !log.borrow().contains(&"index"),
@@ -514,11 +514,11 @@ fn cross_partition_update_deletes_the_old_row_and_inserts_the_new_one() -> TestR
     .with_assignment_li(vec![(1, ScalarExpr::Const(text("b")))]);
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = ReadOnlyRouteHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::new(RefCell::new(Vec::new())),
       target: target_meta,
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     assert!(
@@ -568,11 +568,11 @@ fn failed_delete_does_not_maintain_custom_index() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = ReadOnlyRouteHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::clone(&log),
       target,
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     assert!(exec.next_chunk_with_host(&mut ctx, &mut host).await.is_err());
     assert!(
       !log.borrow().contains(&"index"),
@@ -626,11 +626,11 @@ fn cross_partition_update_checks_the_target_secondary_unique_index() -> TestResu
     .with_assignment_li(vec![(1, ScalarExpr::Const(text("b")))]);
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = ReadOnlyRouteHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::new(RefCell::new(Vec::new())),
       target: target_meta,
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let error = exec
       .next_chunk_with_host(&mut ctx, &mut host)
       .await

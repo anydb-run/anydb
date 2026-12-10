@@ -213,7 +213,7 @@ impl PartialEq for TopItem {
 /// consumed directly through one streaming reader per run. The final K-way
 /// merge is a bounded min-heap, so neither the merge input nor the output is
 /// materialized.
-pub struct SortedExec<B: KvClient = KvBackend> {
+pub struct SortedExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   key_li: Vec<SortKeySpec>,
@@ -519,7 +519,7 @@ const EMPTY_CHAIN: u32 = u32::MAX;
 /// on the canonical join hash, each partition is probed independently, and a
 /// partition whose build side still exceeds `work_mem` falls back to a block
 /// nested loop instead of recursively spilling without bound.
-pub struct HashJoinExec<B: KvClient = KvBackend> {
+pub struct HashJoinExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   build: Box<PhysExec<B>>,
   probe: Box<PhysExec<B>>,

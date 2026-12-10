@@ -1,8 +1,9 @@
 //! Regression tests for exec_bridge range pruning, index fallback, and lazy plan cache.
 
+mod support;
 use std::error;
 
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
+use anydb_pg_engine::QueryOutcome;
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -24,7 +25,7 @@ fn cell(res: &QueryOutcome, row: usize, col: usize) -> String {
 fn contradictory_pk_range_short_circuits_with_secondary_index_present() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -75,7 +76,7 @@ fn contradictory_pk_range_short_circuits_with_secondary_index_present() -> TestR
 fn covering_index_without_predicate_and_composite_pk_prefix_preserve_correctness() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(

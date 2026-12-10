@@ -2,11 +2,13 @@
 //! partial predicates in the DML arbiter, durable GIN backfill, non-registrable
 //! `jsonb` GIN, partitioned GIN fan-out, online HNSW and `DROP INDEX` eviction.
 
+mod support;
 use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_catalog::{IndexKind, IndexMeta};
 use anydb_index::EXPR_MAGIC;
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
@@ -15,10 +17,15 @@ use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type Session = (Rc<EngineCtx>, EmbedSqlSession, TenantId, DatabaseId);
+type Session = (
+  Rc<EngineCtx<MockTiKvClient>>,
+  EmbedSqlSession<MockTiKvClient>,
+  TenantId,
+  DatabaseId,
+);
 
 async fn new_session() -> Result<Session, Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", Default::default())
     .await?;
@@ -33,7 +40,7 @@ async fn new_session() -> Result<Session, Box<dyn error::Error>> {
 }
 
 async fn run(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   text: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -49,7 +56,10 @@ async fn run(
   )
 }
 
-async fn run_err(session: &mut EmbedSqlSession, text: &str) -> Result<Box<PgDiag>, String> {
+async fn run_err(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  text: &str,
+) -> Result<Box<PgDiag>, String> {
   let abort = AbortSource::new();
   match session
     .execute_simple(text, TimeoutBudget::empty(), &abort.token())
@@ -68,7 +78,7 @@ fn cell(out: &QueryOutcome, row: usize, col: usize) -> String {
 }
 
 fn index_of(
-  engine: &EngineCtx,
+  engine: &EngineCtx<MockTiKvClient>,
   tenant: TenantId,
   db: DatabaseId,
   table: &str,
@@ -90,7 +100,7 @@ fn index_of(
 }
 
 fn table_id(
-  engine: &EngineCtx,
+  engine: &EngineCtx<MockTiKvClient>,
   tenant: TenantId,
   db: DatabaseId,
   name: &str,

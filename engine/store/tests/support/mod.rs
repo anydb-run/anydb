@@ -1,12 +1,11 @@
 //! Shared fixtures for the store integration tests.
-
 use std::error;
 
 use anydb_base::{
   ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
-use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 
 /// Result type shared by every integration test.
@@ -52,13 +51,10 @@ pub fn row_a() -> Vec<(ColId, OwnedDatum)> {
 }
 
 /// Starts a mock transaction against `cluster`.
-pub async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn, Box<dyn error::Error>> {
+pub async fn begin(
+  cluster: &MockCluster,
+  cfg: SqlTxnCfg,
+) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(
-    SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
-      cfg,
-    )
-    .await?,
-  )
+  Ok(SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?)
 }

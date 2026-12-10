@@ -1,7 +1,6 @@
 //! Stateless multi-peer Valkey HA compatibility suite over shared cluster storage.
 
-#![cfg(feature = "mock")]
-
+mod support;
 use core::time::Duration;
 use std::{
   io,
@@ -11,14 +10,16 @@ use std::{
 
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
-use anydb_valkey_server::{
-  ActiveSessionTable, SharedMockValkey, ValkeyAuth, ValkeyServer, core_cfg,
-};
+use anydb_valkey_server::{ActiveSessionTable, core_cfg};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   net::current_net_core,
   spawn_local,
   tcp::TcpStream,
+};
+use support::{
+  shared::SharedMockValkey,
+  snapshot::{MockAuthPlane, MockServer},
 };
 
 const LUA_PING_LIB: &[u8] = b"#!lua name=peerha\nredis.register_function('kv_bump', function(keys, args)\n  return redis.call('INCRBY', keys[1], tonumber(args[1]))\nend)\n";
@@ -87,7 +88,7 @@ fn spawn_peer_node(shared: &SharedMockValkey, node_id: u64) -> (SocketAddr, Shut
 
   // Each peer owns an independent auth plane, session table, and Lua registry;
   // only the backing storage cluster (`shared`) is shared across nodes.
-  let auth = ValkeyAuth::with_tikv_default(
+  let auth = MockAuthPlane::with_tikv_default(
     16,
     shared.tenant_store("valkey"),
     "default",
@@ -97,10 +98,12 @@ fn spawn_peer_node(shared: &SharedMockValkey, node_id: u64) -> (SocketAddr, Shut
   )
   .expect("local auth");
   let active = ActiveSessionTable::new();
-  let server = ValkeyServer::from_shared(Rc::new(auth))
-    .with_shared_active_table(Rc::new(active))
-    .with_node_id(node_id)
-    .with_shared_mock(shared, "valkey");
+  let server = shared.attach(
+    MockServer::from_shared(Rc::new(auth))
+      .with_shared_active_table(Rc::new(active))
+      .with_node_id(node_id),
+    "valkey",
+  );
 
   let hook = server.hook();
   let mut cfg = core_cfg();

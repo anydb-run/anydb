@@ -1,4 +1,4 @@
-//! Transaction state shared by the real and mock clients.
+//! Transaction state shared by every transaction client.
 
 use core::mem::{size_of, take};
 
@@ -119,7 +119,7 @@ fn idx_find<T>(
   })
 }
 
-/// State shared by the real and mock transactions.
+/// State shared by every transaction.
 #[derive(Debug, Clone)]
 pub struct TxnState {
   /// Transaction start timestamp.

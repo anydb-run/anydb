@@ -1,12 +1,12 @@
 //! Cross-core invalidation fallback and bounded tombstone retention.
 
-#![cfg(feature = "mock")]
-
+mod support;
 use std::time::Instant;
 
 use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{CatalogInvalidation, SchemaFence};
 use anydb_cdc::InvalidationKey;
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EngineCtx, RuntimeInvalidation};
 use anydb_runtime::AnyDbConfig;
 use anydb_tenant::{EnabledEngineSet, TenantMeta};
@@ -17,8 +17,8 @@ use hio::{
 
 type TestResult = Result<(), String>;
 
-fn engine() -> Result<EngineCtx, String> {
-  EngineCtx::new_mock(&AnyDbConfig::default()).map_err(|err| err.to_string())
+fn engine() -> Result<EngineCtx<MockTiKvClient>, String> {
+  support::mock_engine(&AnyDbConfig::default()).map_err(|err| err.to_string())
 }
 
 fn recv(rx: &mut MAsyncRx<mpmc::Ring<CatalogInvalidation>>) -> Result<CatalogInvalidation, String> {

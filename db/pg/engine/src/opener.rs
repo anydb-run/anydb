@@ -1,74 +1,30 @@
 //! Session and replication opener of one PostgreSQL worker core.
 
 use core::time::Duration;
-#[cfg(feature = "mock")]
-use std::env::var;
 use std::rc::Rc;
 
-#[cfg(feature = "mock")]
-use anydb_base::EngineKind;
 use anydb_base::TimeoutBudget;
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::{GcPd, KvBackend, KvClient};
+use anydb_kv::{GcPd, KvClient, PdClient, TiKvClient};
 use anydb_pg_proto::PgResult;
-#[cfg(feature = "mock")]
-use anydb_pg_proto::ServerSecret;
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::SessionOpenSpi;
-use anydb_runtime::runtime::{CdcFactory, CdcFeedSpi, FeedKind, RuntimeGc};
-#[cfg(feature = "mock")]
-use anydb_runtime::{Error, Result};
+use anydb_runtime::runtime::{CdcFactory, CdcFeedSpi, GrpcFeed};
 
-#[cfg(feature = "mock")]
-use crate::instance::{DEFAULT_ROLE, DEFAULT_TENANT};
 use crate::{EmbedReplBackend, EmbedSqlSession, EngineCtx};
-
-/// Seeds the mock cluster password of the default role.
-///
-/// # Errors
-///
-/// Returns the tenant-store read, SCRAM secret or role write failure.
-#[cfg(feature = "mock")]
-pub async fn seed_mock_password(engine: &EngineCtx) -> Result<()> {
-  let Some(tenant_id) = engine.dir.borrow().tenant(DEFAULT_TENANT) else {
-    return Ok(());
-  };
-  let Some(mut role) = engine
-    .tenant_store()?
-    .get_role_by_name(
-      tenant_id,
-      EngineKind::Pg,
-      DEFAULT_ROLE,
-      TimeoutBudget::empty(),
-    )
-    .await
-    .map_err(Error::from)?
-  else {
-    return Ok(());
-  };
-  if role.scram_verifier().is_some() {
-    return Ok(());
-  }
-  let pass = var("ANYDB_PASSWORD").unwrap_or_else(|_| String::from("secret"));
-  let secret = ServerSecret::from_password(pass.as_bytes(), b"anydb-salt", 4096)
-    .map_err(|err| Error::Runtime(err.to_string()))?;
-  role.set_scram_verifier(Some(secret.encode().into_bytes()));
-  engine.alter_role(&role).await?;
-  Ok(())
-}
 
 /// Opens the engine-side session and replication handles of accepted logins.
 ///
 /// The backend, the CDC feed body and the GC source are static generics with
 /// production defaults, so a boot path keeps [`TikvOpener::new`] while an
 /// injected assembly names its own CDC and GC handles through [`TikvOpener::with_cdc_and_gc`].
-pub struct TikvOpener<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind, G: GcPd = RuntimeGc> {
+pub struct TikvOpener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: GcPd = PdClient> {
   engine: Rc<EngineCtx<B>>,
   cdc_factory: Option<CdcFactory<B, S>>,
   gc: Option<Rc<G>>,
 }
 
-impl<B: KvClient> TikvOpener<B, FeedKind, RuntimeGc> {
+impl<B: KvClient> TikvOpener<B, GrpcFeed, PdClient> {
   /// Binds the opener to one core's engine and its production ports.
   #[must_use]
   pub fn new(engine: Rc<EngineCtx<B>>) -> Self {

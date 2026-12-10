@@ -3,11 +3,12 @@ mod common;
 use anydb_base::{DatabaseId, TenantId};
 use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
+use anydb_kv_mock::MockTiKvClient;
 use anydb_valkey_search::{Document, IndexSchema, ParamBag, SearchEngine, VectorAlgo};
 use anydb_valkey_store::SYS_VALKEY_GC;
 use common::{Fixture, block_on};
 
-type Engine = SearchEngine<anydb_kv::MockTiKvClient>;
+type Engine = SearchEngine<MockTiKvClient>;
 
 fn schema() -> IndexSchema {
   let mut schema = IndexSchema::new("idx", TsConfig::Simple).unwrap();

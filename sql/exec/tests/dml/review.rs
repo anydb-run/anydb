@@ -1,6 +1,6 @@
 /// Host that logs every write-side hook and routes into one child partition.
 struct ReviewRouteHost<'a> {
-  inner: DmlHost<'a>,
+  inner: DmlHost<'a, MockTiKvClient>,
   target: TableMeta,
   handle_col: ColId,
   after_cnt: Rc<Cell<u32>>,
@@ -8,7 +8,7 @@ struct ReviewRouteHost<'a> {
   index_cnt: Rc<Cell<u32>>,
 }
 
-impl DmlHostSpi for ReviewRouteHost<'_> {
+impl DmlHostSpi<MockTiKvClient> for ReviewRouteHost<'_> {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.inner.validate_row(projection, row)
   }
@@ -121,14 +121,14 @@ fn cross_partition_update_skips_a_row_deleted_after_the_scan() -> TestResult {
     let transition_cnt = Rc::new(Cell::new(0));
     let index_cnt = Rc::new(Cell::new(0));
     let mut host = ReviewRouteHost {
-      inner: DmlHost::new(&parent_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&parent_store),
       target: child_table_meta(),
       handle_col: ColId::new(11),
       after_cnt: Rc::clone(&after_cnt),
       transition_cnt: Rc::clone(&transition_cnt),
       index_cnt: Rc::clone(&index_cnt),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let out = exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert!(out.is_none(), "a vanished row returns no `RETURNING` row");
     assert_eq!(exec.affected_cnt(), 0);
@@ -214,7 +214,7 @@ fn locked_do_select_rejects_a_row_inserted_by_the_statement() -> TestResult {
       }),
     ));
     let error = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new_in(
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(
         TimeoutBudget::empty(),
       ))
       .await
@@ -250,14 +250,14 @@ type HookRow = (Option<DataRow>, DataRow);
 /// Host whose child projection is parent-ordered but whose stored columns are
 /// reordered and renamed.
 struct ReorderedRouteHost<'a> {
-  inner: DmlHost<'a>,
+  inner: DmlHost<'a, MockTiKvClient>,
   target: TableMeta,
   projection: Vec<ColId>,
   /// Old and new row handed to each custom-index maintenance call.
   hook_li: Rc<RefCell<Vec<HookRow>>>,
 }
 
-impl DmlHostSpi for ReorderedRouteHost<'_> {
+impl DmlHostSpi<MockTiKvClient> for ReorderedRouteHost<'_> {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.inner.validate_row(projection, row)
   }
@@ -354,12 +354,12 @@ fn insert_on_conflict_probes_a_reordered_child_partition() -> TestResult {
     let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
     let hook_li = Rc::new(RefCell::new(Vec::new()));
     let mut host = ReorderedRouteHost {
-      inner: DmlHost::new(&parent_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&parent_store),
       target: child_meta,
       projection: vec![ColId::new(11), ColId::new(12), ColId::new(13)],
       hook_li: Rc::clone(&hook_li),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let chunk = exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let row_li = chunk.map(|chunk| chunk.into_row_li()).unwrap_or_default();
     assert_eq!(row_li, vec![vec![text("y")]]);
@@ -406,12 +406,12 @@ fn insert_routed_child_passes_full_projection_order_to_custom_index() -> TestRes
     let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
     let hook_li = Rc::new(RefCell::new(Vec::new()));
     let mut host = ReorderedRouteHost {
-      inner: DmlHost::new(&parent_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&parent_store),
       target: child_meta,
       projection: vec![ColId::new(11), ColId::new(12), ColId::new(13)],
       hook_li: Rc::clone(&hook_li),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let hook_li = hook_li.borrow();
     let (old_row, new_row) = hook_li.first().ok_or("missing index maintenance")?;
@@ -429,12 +429,12 @@ fn insert_routed_child_passes_full_projection_order_to_custom_index() -> TestRes
 /// Host that records the projection passed to `validate_row` and routes into
 /// a child whose column identifiers differ from the parent.
 struct ValidateRecordHost<'a> {
-  inner: DmlHost<'a>,
+  inner: DmlHost<'a, MockTiKvClient>,
   target: TableMeta,
   seen: Rc<RefCell<Vec<Vec<ColId>>>>,
 }
 
-impl DmlHostSpi for ValidateRecordHost<'_> {
+impl DmlHostSpi<MockTiKvClient> for ValidateRecordHost<'_> {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.seen.borrow_mut().push(projection.to_vec());
     self.inner.validate_row(projection, row)
@@ -500,11 +500,11 @@ fn routed_update_validates_with_parent_column_ids() -> TestResult {
     let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
     let seen = Rc::new(RefCell::new(Vec::new()));
     let mut host = ValidateRecordHost {
-      inner: DmlHost::new(&parent_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&parent_store),
       target: child_meta,
       seen: Rc::clone(&seen),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(
       seen.borrow().as_slice(),
@@ -518,11 +518,11 @@ fn routed_update_validates_with_parent_column_ids() -> TestResult {
 
 /// Host routing two primary-key-less children that both use `Handle::Int(1)`.
 struct TwoPartitionHost<'a> {
-  inner: DmlHost<'a>,
+  inner: DmlHost<'a, MockTiKvClient>,
   part_li: Vec<TableMeta>,
 }
 
-impl DmlHostSpi for TwoPartitionHost<'_> {
+impl DmlHostSpi<MockTiKvClient> for TwoPartitionHost<'_> {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.inner.validate_row(projection, row)
   }
@@ -613,10 +613,10 @@ fn pk_less_update_keeps_partition_handles_distinct() -> TestResult {
     .with_assignment_li(vec![(2, ScalarExpr::Const(int(7)))]);
     let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = TwoPartitionHost {
-      inner: DmlHost::new(&parent_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&parent_store),
       part_li: vec![part_a, part_b],
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(exec.affected_cnt(), 2);
     let mut guard = txn.lock().await;

@@ -1,32 +1,29 @@
 //! Authentication, command-ACL, host, sanitizing and lease regression suites.
 
 mod support;
-
 use anydb_base::{AuthCredential, EngineKind, RoleId, TenantId, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, InlineOutcome, ProtocolServerSpi};
 use anydb_usage::channel;
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{
-  AclPolicy, Error, SessionControl, ValkeyIdle, ValkeyServer, ValkeySession,
-};
+use anydb_valkey_server::{AclPolicy, Error, SessionControl, ValkeyIdle, ValkeySession};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{TENANT, USER, auth, auth_with_limit, snapshot},
+  snapshot::{MockServer, TENANT, USER, auth, auth_with_limit, snapshot},
 };
 
 fn open_session() -> ValkeySession {
   ValkeySession::new(RespVersion::Resp2, 41, [5; 16], 0)
 }
 
-fn run(server: &ValkeyServer, session: &mut ValkeySession, arg_li: &[&str]) -> Vec<u8> {
+fn run(server: &MockServer, session: &mut ValkeySession, arg_li: &[&str]) -> Vec<u8> {
   let owned: Vec<Vec<u8>> = arg_li.iter().map(|arg| arg.as_bytes().to_vec()).collect();
   run_owned(server, session, &owned).0
 }
 
 fn run_owned(
-  server: &ValkeyServer,
+  server: &MockServer,
   session: &mut ValkeySession,
   arg_li: &[Vec<u8>],
 ) -> (Vec<u8>, SessionControl) {
@@ -41,7 +38,7 @@ fn text(raw: &[u8]) -> String {
   String::from_utf8_lossy(raw).into_owned()
 }
 
-fn authenticate(server: &ValkeyServer) -> ValkeySession {
+fn authenticate(server: &MockServer) -> ValkeySession {
   let mut session = open_session();
   let out = run(server, &mut session, &["AUTH", "alice@acme", "secret"]);
   assert_eq!(out, b"+OK\r\n");
@@ -58,7 +55,7 @@ fn policy(clause_li: &[&[u8]]) -> AclPolicy {
 
 #[test]
 fn core_and_admin_commands_are_subject_to_the_command_acl() {
-  let server = ValkeyServer::with_auth(auth(&["+@read"]));
+  let server = MockServer::with_auth(auth(&["+@read"]));
   let mut session = authenticate(&server);
   for arg_li in [
     &["ACL", "WHOAMI"][..],
@@ -86,7 +83,7 @@ fn core_and_admin_commands_are_subject_to_the_command_acl() {
 
 #[test]
 fn acl_setuser_cannot_escalate_a_restricted_user() {
-  let server = ValkeyServer::with_auth(auth(&["+@read"]));
+  let server = MockServer::with_auth(auth(&["+@read"]));
   let mut session = authenticate(&server);
   let out = run(
     &server,
@@ -101,7 +98,7 @@ fn acl_setuser_cannot_escalate_a_restricted_user() {
 
 #[test]
 fn subcommand_acl_rules_are_enforced() {
-  let server = ValkeyServer::with_auth(auth(&["+@all", "-acl|setuser"]));
+  let server = MockServer::with_auth(auth(&["+@all", "-acl|setuser"]));
   let mut session = authenticate(&server);
   let out = run(&server, &mut session, &["ACL", "WHOAMI"]);
   assert_eq!(out, b"$5\r\nalice\r\n");
@@ -132,7 +129,7 @@ fn command_rules_follow_declared_order() {
 
 #[test]
 fn noauth_gate_covers_every_command_except_auth_quit_and_hello_auth() {
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let mut session = open_session();
   session.auth_required = true;
   for arg_li in [
@@ -272,7 +269,7 @@ fn acl_setuser_rejects_control_bytes_in_every_clause() {
 
 #[test]
 fn control_bytes_in_login_tokens_are_rejected_without_dropping_the_client() {
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let mut session = open_session();
   assert!(
     text(&run(
@@ -297,7 +294,7 @@ fn control_bytes_in_login_tokens_are_rejected_without_dropping_the_client() {
 
 #[test]
 fn noperm_frames_sanitize_control_bytes_in_command_names() {
-  let server = ValkeyServer::with_auth(auth(&["+@read"]));
+  let server = MockServer::with_auth(auth(&["+@read"]));
   let mut session = authenticate(&server);
   let (out, _) = run_owned(
     &server,
@@ -449,7 +446,7 @@ fn reauthentication_flushes_usage_before_the_identity_swap() {
 #[test]
 fn failed_reauthentication_fails_closed_without_a_lease() {
   let auth = auth_with_limit(&[], 1);
-  let server = ValkeyServer::with_auth(auth);
+  let server = MockServer::with_auth(auth);
   let mut session = open_session();
   let out = run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
   assert_eq!(out, b"+OK\r\n");
@@ -467,7 +464,7 @@ fn failed_reauthentication_fails_closed_without_a_lease() {
 
 #[test]
 fn reauthentication_keeps_a_lease_on_success() {
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let mut session = open_session();
   assert_eq!(
     run(&server, &mut session, &["AUTH", "alice@acme", "secret"]),
@@ -483,7 +480,7 @@ fn reauthentication_keeps_a_lease_on_success() {
 
 #[test]
 fn inline_idle_ping_only_fast_paths_zero_argument_authenticated_commands() {
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let session = authenticate(&server);
   let mut idle = ValkeyIdle::new(Box::new(session), None, true);
   let mut tx = Vec::new();
@@ -506,7 +503,7 @@ fn inline_idle_ping_only_fast_paths_zero_argument_authenticated_commands() {
 
 #[test]
 fn inline_idle_ping_respects_the_command_acl() {
-  let server = ValkeyServer::with_auth(auth(&["+@read"]));
+  let server = MockServer::with_auth(auth(&["+@read"]));
   let session = authenticate(&server);
   let mut idle = ValkeyIdle::new(Box::new(session), None, true);
   let mut tx = Vec::new();
@@ -517,7 +514,7 @@ fn inline_idle_ping_respects_the_command_acl() {
 
 #[test]
 fn inline_idle_ping_requires_an_authenticated_session() {
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let mut plain = ValkeySession::new(RespVersion::Resp2, 7, [1; 16], 0);
   plain.auth_required = true;
   let mut idle = ValkeyIdle::new(Box::new(plain), None, true);
@@ -529,7 +526,7 @@ fn inline_idle_ping_requires_an_authenticated_session() {
 
 #[test]
 fn multi_key_commands_validate_every_key_argument() {
-  let server = ValkeyServer::with_auth(auth(&["~allowed:*"]));
+  let server = MockServer::with_auth(auth(&["~allowed:*"]));
   let mut session = authenticate(&server);
   let denied = [
     &["MGET", "allowed:1", "denied:2"][..],

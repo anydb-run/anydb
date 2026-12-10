@@ -7,7 +7,7 @@ const DISTINCT_PART_CNT: u16 = 16;
 /// Once the resident key set would cross `work_mem`, the operator partitions
 /// both the already seen keys and every later row by key hash, then dedups one
 /// partition at a time with streaming readers.
-pub struct DistinctExec<B: KvClient = KvBackend> {
+pub struct DistinctExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   key_col_li: Vec<usize>,

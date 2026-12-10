@@ -2,10 +2,12 @@
 //! TRUNCATE/DROP TABLE via `DdlExecutor`, volatile `ADD COLUMN` backfill,
 //! partition error SQLSTATE mapping, and maintenance owner/Tier-2 checks.
 
+mod support;
 use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, RoleScope, TenantId, TimeoutBudget};
 use anydb_ddl::{GcQueue, physical_range_li};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
@@ -15,9 +17,16 @@ use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn new_session()
--> Result<(Rc<EngineCtx>, EmbedSqlSession, TenantId, DatabaseId), Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn new_session() -> Result<
+  (
+    Rc<EngineCtx<MockTiKvClient>>,
+    EmbedSqlSession<MockTiKvClient>,
+    TenantId,
+    DatabaseId,
+  ),
+  Box<dyn error::Error>,
+> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", Default::default())
     .await?;
@@ -29,7 +38,7 @@ async fn new_session()
 }
 
 async fn run(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql_text: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -45,7 +54,10 @@ async fn run(
   )
 }
 
-async fn run_err(session: &mut EmbedSqlSession, sql_text: &str) -> Result<Box<PgDiag>, String> {
+async fn run_err(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  sql_text: &str,
+) -> Result<Box<PgDiag>, String> {
   let abort = AbortSource::new();
   match session
     .execute_simple(sql_text, TimeoutBudget::empty(), &abort.token())
@@ -550,7 +562,7 @@ fn alter_table_volatile_defaults_multi_action_and_partition_sqlstate() -> TestRe
 fn maintenance_tier2_visibility_owner_checks_and_drop_unsupported() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, alice) = engine
       .seed("acme", "acme_db", "alice", Default::default())
       .await?;

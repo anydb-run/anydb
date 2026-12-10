@@ -8,12 +8,15 @@ use std::{
 };
 
 use anydb_base::{Oid, RoleScope, SqlType, TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_err::OidMap;
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+
+use crate::support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -25,8 +28,14 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn new_session() -> Result<(Rc<EngineCtx>, EmbedSqlSession), Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn new_session() -> Result<
+  (
+    Rc<EngineCtx<MockTiKvClient>>,
+    EmbedSqlSession<MockTiKvClient>,
+  ),
+  Box<dyn error::Error>,
+> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
@@ -36,7 +45,7 @@ async fn new_session() -> Result<(Rc<EngineCtx>, EmbedSqlSession), Box<dyn error
 }
 
 async fn run_sql<'a>(
-  session: &'a mut EmbedSqlSession,
+  session: &'a mut EmbedSqlSession<MockTiKvClient>,
   text: &str,
   budget: TimeoutBudget,
 ) -> Result<Vec<ExecOutput<'a>>, Box<dyn error::Error>> {

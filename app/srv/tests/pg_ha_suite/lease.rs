@@ -3,7 +3,7 @@
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb::{EngineCtx, PgTenantAuth};
+use anydb::PgTenantAuth;
 use anydb_base::{DatabaseId, EngineKind, NodeId, TenantId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, NodeLease, advisory_lock_key, node_lease_key};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
@@ -14,9 +14,10 @@ use super::harness::{
   DATABASE, NODE_A, ROLE, TENANT, TestResult, connect, err_str, exec, on_test_stack, scalar,
   start_cluster,
 };
+use crate::support::MockEngine;
 
 /// Expires the node lease of one compute node.
-async fn expire_node_lease(engine: &EngineCtx, node_id: u32) -> Result<(), String> {
+async fn expire_node_lease(engine: &MockEngine, node_id: u32) -> Result<(), String> {
   let id = NodeId::new(u64::from(node_id)).ok_or_else(|| String::from("bad node id"))?;
   let current = engine
     .catalog
@@ -41,7 +42,7 @@ async fn expire_node_lease(engine: &EngineCtx, node_id: u32) -> Result<(), Strin
 
 /// Expires every connection slice one compute node holds.
 async fn expire_conn_slice(
-  engine: &EngineCtx,
+  engine: &MockEngine,
   tenant_id: TenantId,
   db_id: DatabaseId,
   node_id: u32,
@@ -85,7 +86,7 @@ async fn expire_conn_slice(
 }
 
 /// Attempts to acquire one connection lease for a third worker core.
-async fn try_conn_lease(engine: Rc<EngineCtx>) -> Result<Result<(), String>, String> {
+async fn try_conn_lease(engine: Rc<MockEngine>) -> Result<Result<(), String>, String> {
   let auth = PgTenantAuth::new(engine, 1, Some(TENANT)).map_err(err_str)?;
   auth.plane().set_disconnect_grace_ms(0);
   let req = EngineLoginReq {

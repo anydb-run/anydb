@@ -8,7 +8,7 @@ use anydb_base::{
   DatabaseId, EffectiveTimeout, EngineKind, TimeoutBudget, TimeoutCfg, UsageSlice, now_ms,
 };
 use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_store::SqlTxn;
 use anydb_usage::UsageSink;
 use hio::sync::Mutex;
@@ -45,7 +45,7 @@ pub struct Prepared {
 }
 
 /// Active MariaDB session state independent of the transport.
-pub struct MariaDbSession<B: KvClient = KvBackend> {
+pub struct MariaDbSession<B: KvClient = TiKvClient> {
   /// Authenticated identity resolved from `<prefix>_sys`.
   pub identity: SessionIdentity,
   /// Session variables.
@@ -78,7 +78,7 @@ pub struct MariaDbSession<B: KvClient = KvBackend> {
   pub connection_id: u64,
 }
 
-impl MariaDbSession<KvBackend> {
+impl MariaDbSession<TiKvClient> {
   /// Creates a zeroed session over the default backend.
   #[must_use]
   pub fn new(identity: SessionIdentity, node_id: u64, usage_sink: Option<UsageSink>) -> Self {

@@ -15,7 +15,7 @@ use anydb_base::{
 };
 use anydb_catalog::{DatabaseMeta, Error as CatalogError};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_err::{PgDiag, SQLSTATE_INVALID_CATALOG_NAME};
 use anydb_pg_proto::{AuthLookup, pg_error};
 use anydb_runtime::Error as RuntimeError;
@@ -33,7 +33,7 @@ use crate::engine::EngineCtx;
 const DEFAULT_TENANT_CACHE_CAP: usize = 1_024;
 
 /// Per-core tenant plane over the shared TiKV-backed `<prefix>_sys` store.
-pub type EmbedTenantPlane<B = KvBackend> = TenantPlane<TiKvTenantStore<B>, TiKvTenantStore<B>>;
+pub type EmbedTenantPlane<B = TiKvClient> = TenantPlane<TiKvTenantStore<B>, TiKvTenantStore<B>>;
 
 /// Cached roles, memberships and database descriptors of one tenant.
 ///
@@ -52,7 +52,7 @@ pub(crate) struct TenantSnapshot {
 
 /// PostgreSQL authentication adapter over one worker core's tenant plane.
 #[derive(Clone)]
-pub struct PgTenantAuth<B: KvClient = KvBackend> {
+pub struct PgTenantAuth<B: KvClient = TiKvClient> {
   plane: Rc<EmbedTenantPlane<B>>,
   engine: Rc<EngineCtx<B>>,
   default_tenant: Option<LocalHipStr<'static>>,

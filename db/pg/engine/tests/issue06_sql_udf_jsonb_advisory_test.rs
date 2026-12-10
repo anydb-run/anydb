@@ -1,8 +1,10 @@
 //! Issue 06: `LANGUAGE sql` routines, expression parity and advisory locks.
 
+mod support;
 use std::error;
 
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::QueryOutcome;
 use anydb_pg_err::OidMap;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -10,7 +12,7 @@ use hio::MockRuntime;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn run(
-  session: &mut anydb_pg_engine::SessionHandle,
+  session: &mut anydb_pg_engine::SessionHandle<MockTiKvClient>,
   statement: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   session
@@ -34,7 +36,7 @@ fn cell(out: &QueryOutcome, row: usize, col: usize) -> String {
 fn language_sql_scalar_and_set_returning_functions() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     let out = run(
@@ -111,7 +113,7 @@ fn language_sql_scalar_and_set_returning_functions() -> TestResult {
 fn jsonb_and_array_expression_parity() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     let out = run(
@@ -211,7 +213,7 @@ fn jsonb_and_array_expression_parity() -> TestResult {
 fn jsonb_aggregates() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     run(&mut session, "CREATE TABLE jb (id int, k text)").await?;
     run(&mut session, "INSERT INTO jb VALUES (1, 'a'), (2, 'b')").await?;
@@ -229,7 +231,7 @@ fn jsonb_aggregates() -> TestResult {
 fn advisory_locks_coordinate_sessions() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut first = instance.session()?;
     let mut second = instance.session()?;
 
@@ -289,7 +291,7 @@ fn advisory_concurrent_wakeup_autocommit_xact_unlock_all_and_null() -> TestResul
 
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut first = instance.session()?;
     let mut second = instance.session()?;
 
@@ -357,7 +359,7 @@ fn advisory_concurrent_wakeup_autocommit_xact_unlock_all_and_null() -> TestResul
 fn timezone_dst_at_local_date_bin_json_subscript_and_window_two_arg() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     // Both AT TIME ZONE directions + DST rules for America/New_York.
@@ -439,7 +441,7 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
   use std::rc::Rc;
 
   use anydb_base::{Oid, SqlType, TimeoutBudget, TimeoutCeiling};
-  use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+  use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
   use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
   use hio_sync::AbortSource;
 
@@ -449,7 +451,7 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
   }
 
   async fn exec_simple_one(
-    sess: &mut EmbedSqlSession,
+    sess: &mut EmbedSqlSession<MockTiKvClient>,
     sql: &str,
   ) -> Result<SimpleRes, Box<dyn error::Error>> {
     let abort = AbortSource::new();
@@ -475,7 +477,7 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
 
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;

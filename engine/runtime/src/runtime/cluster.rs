@@ -13,10 +13,8 @@ use anydb_base::{EngineKind, KeyspaceSlot, LeaseOwnerId, Tso};
 use anydb_catalog::Catalog;
 use anydb_cdc::PipelineCfg;
 use anydb_ddl::GcQueue;
-#[cfg(feature = "mock")]
-use anydb_kv::MockCluster;
 use anydb_kv::{
-  ClusterBackend, GcCoordinator, GcPd, KeyspaceCodec, KvBackend, KvClient, PdClient, TiKvTransport,
+  ClusterBackend, GcCoordinator, GcPd, KeyspaceCodec, KvClient, PdClient, TiKvClient, TiKvTransport,
 };
 use anydb_net::{CancelHub, CancelPort, CancelRegistry};
 use anydb_tenant::{TenantPlane, TiKvTenantStore};
@@ -24,10 +22,9 @@ use anydb_usage::{TiKvUsageStore, UsageReceiver, UsageRollup, UsageSender, chann
 use ihash::{HashSet, HashSetExt};
 
 use super::{
-  cdc::{CdcFeedSpi, FeedKind, RuntimeCdcFeed},
+  cdc::{CdcFeedSpi, GrpcFeed, RuntimeCdcFeed, open_tikv_cdc},
   gc::CatalogGcQueue,
   keyspace::CoreKeyspaceSet,
-  safepoint::RuntimeGc,
 };
 use crate::{
   config::AnyDbConfig,
@@ -35,15 +32,15 @@ use crate::{
 };
 
 /// Tenant plane bound to one core's `<prefix>_sys` control plane.
-pub type CoreTenantPlane<B = KvBackend> = TenantPlane<TiKvTenantStore<B>, TiKvTenantStore<B>>;
+pub type CoreTenantPlane<B = TiKvClient> = TenantPlane<TiKvTenantStore<B>, TiKvTenantStore<B>>;
 
 /// Builds one CDC feed over a resolved keyspace view.
 ///
 /// The runtime stores this factory instead of matching a storage enum, so a
 /// generic backend keeps its static dispatch and a caller can inject a source
-/// the engine does not know about. The feed body defaults to [`FeedKind`] and
+/// the engine does not know about. The feed body defaults to [`GrpcFeed`] and
 /// any static [`CdcFeedSpi`] implementation may replace it.
-pub type CdcFactory<B, S = FeedKind> =
+pub type CdcFactory<B, S = GrpcFeed> =
   fn(&B, &KeyspaceCodec, PipelineCfg) -> Result<RuntimeCdcFeed<S>>;
 
 /// Node-local cluster runtime shared by every engine front end.
@@ -52,9 +49,9 @@ pub type CdcFactory<B, S = FeedKind> =
 /// production defaults, so a caller keeps `CoreClusterRuntime` until it
 /// injects another cluster or feed source.
 pub struct CoreClusterRuntime<
-  B: KvClient = KvBackend,
-  G: GcPd = RuntimeGc,
-  S: CdcFeedSpi = FeedKind,
+  B: KvClient = TiKvClient,
+  G: GcPd = PdClient,
+  S: CdcFeedSpi = GrpcFeed,
 > {
   /// Compute-node identifier stamped into usage and lease rows.
   pub(crate) node_id: u32,
@@ -80,13 +77,13 @@ pub struct CoreClusterRuntime<
 ///
 /// Every associated type of the backend is threaded into the generic runtime,
 /// so a deployment names one backend and keeps monomorphised calls.
-pub type ClusterRuntimeOf<C, S = FeedKind> =
+pub type ClusterRuntimeOf<C, S = GrpcFeed> =
   CoreClusterRuntime<<C as ClusterBackend>::Kv, <C as ClusterBackend>::Gc, S>;
 
 /// Keyspace set of one [`ClusterBackend`] over its transaction client.
 pub type KeyspaceSetOf<C> = CoreKeyspaceSet<<C as ClusterBackend>::Kv>;
 
-impl CoreClusterRuntime<KvBackend, RuntimeGc, FeedKind> {
+impl CoreClusterRuntime<TiKvClient, PdClient, GrpcFeed> {
   /// Connects to a real PD/TiKV cluster and resolves every enabled keyspace.
   ///
   /// # Errors
@@ -112,7 +109,7 @@ impl CoreClusterRuntime<KvBackend, RuntimeGc, FeedKind> {
       "anydb: cluster runtime node {node_id} resolved {} engine keyspaces",
       keyspace.enabled_engine_li().count()
     );
-    let gc = Rc::new(RuntimeGc::Real(Rc::clone(&pd)));
+    let gc = Rc::clone(&pd);
     Ok(Self {
       node_id,
       keyspace,
@@ -122,48 +119,7 @@ impl CoreClusterRuntime<KvBackend, RuntimeGc, FeedKind> {
       usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
       gc_queue: RefCell::new(GcQueue::new()),
       gc,
-      cdc_factory: Some(open_backend_cdc),
-    })
-  }
-
-  /// Builds the deterministic simulator runtime used by tests and local runs.
-  ///
-  /// # Errors
-  ///
-  /// Returns a keyspace or catalog construction failure.
-  #[cfg(feature = "mock")]
-  pub async fn new_mock(cfg: &AnyDbConfig, enabled_li: &[EngineKind]) -> Result<Self> {
-    Self::from_mock(cfg, enabled_li, MockCluster::new()).await
-  }
-
-  /// Builds a simulator runtime over an existing deterministic cluster.
-  ///
-  /// A caller that owns the cluster can seed keyspace lifecycle states before
-  /// the runtime resolves them, so a disabled or archived keyspace surfaces as
-  /// an error instead of being re-created.
-  ///
-  /// # Errors
-  ///
-  /// Returns a keyspace or catalog construction failure.
-  #[cfg(feature = "mock")]
-  pub async fn from_mock(
-    cfg: &AnyDbConfig,
-    enabled_li: &[EngineKind],
-    cluster: MockCluster,
-  ) -> Result<Self> {
-    let gc = Rc::new(RuntimeGc::Mock(cluster.clone()));
-    let keyspace = CoreKeyspaceSet::new_mock(cfg, enabled_li, cluster).await?;
-    let catalog = Rc::new(Catalog::new(keyspace.sys().clone())?);
-    Ok(Self {
-      node_id: cfg.node_id.unwrap_or(1),
-      keyspace,
-      real_pd: None,
-      transport: None,
-      catalog,
-      usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
-      gc_queue: RefCell::new(GcQueue::new()),
-      gc,
-      cdc_factory: Some(open_backend_cdc),
+      cdc_factory: Some(open_tikv_cdc),
     })
   }
 }
@@ -172,7 +128,7 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   /// Assembles one runtime from already resolved views and a GC source.
   ///
   /// The caller owns keyspace resolution and the GC control plane, so the
-  /// runtime never inspects a storage enum to discover a simulator.
+  /// runtime never has to discover a storage variant at runtime.
   ///
   /// # Errors
   ///
@@ -370,19 +326,6 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
     let cfg = PipelineCfg::new(engine, start_ts).with_key_range(start, end);
     self.open_cdc(KeyspaceSlot::Engine(engine), cfg)
   }
-}
-
-/// Opens one feed over a resolved [`KvBackend`] view.
-///
-/// This is the factory installed by the real and simulator constructors; an
-/// injected generic backend supplies its own through
-/// [`CoreClusterRuntime::with_cdc_factory`].
-fn open_backend_cdc(
-  backend: &KvBackend,
-  keyspace: &KeyspaceCodec,
-  cfg: PipelineCfg,
-) -> Result<RuntimeCdcFeed> {
-  RuntimeCdcFeed::open(backend, keyspace, cfg)
 }
 
 /// Builds one deterministic non-zero compute-node identifier.

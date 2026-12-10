@@ -25,7 +25,7 @@ pub(crate) struct SpillCfg {
 }
 
 /// Session state shared by a compiler and every subplan it rebuilds.
-pub(crate) struct SharedCfg<P: SysViewHostSpi, B: KvClient = KvBackend> {
+pub(crate) struct SharedCfg<P: SysViewHostSpi, B: KvClient = TiKvClient> {
   /// Bound query parameters forwarded to runtime expression slots.
   pub param_li: Vec<OwnedDatum>,
   /// System-view host for system functions and `::regclass`.
@@ -45,7 +45,7 @@ pub(crate) struct SharedCfg<P: SysViewHostSpi, B: KvClient = KvBackend> {
 /// A data-modifying node binds its target row as depth-1 `OuterRef`s and may
 /// carry subqueries that must run per locked row, so the leaf builder needs
 /// both the enclosing-row stack and the shared subquery cell.
-pub struct LeafBuildCtx<'a, B: KvClient = KvBackend> {
+pub struct LeafBuildCtx<'a, B: KvClient = TiKvClient> {
   /// Enclosing-row stack of a correlated subplan.
   pub outer: Option<&'a OuterRowCell>,
   /// Shared results read by subquery slots of the leaf expressions.
@@ -59,7 +59,7 @@ pub struct LeafBuildCtx<'a, B: KvClient = KvBackend> {
 /// Returning `None` asks the compiler to report the node as unsupported.
 /// Implementations are static: the compiler is generic over the builder type
 /// instead of carrying a `dyn FnMut`.
-pub trait LeafBuilder<B: KvClient = KvBackend> {
+pub trait LeafBuilder<B: KvClient = TiKvClient> {
   /// Builds the leaf for `id`, or `None` when `id` is not a storage leaf.
   fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> Result<Option<Box<PhysExec<B>>>>;
 
@@ -126,7 +126,7 @@ pub fn compile_rc<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static>(
   plan: Rc<PlanIr>,
   leaf: Rc<RefCell<L>>,
  ) -> Result<PhysExec> {
-  compile_rc_as::<D, P, KvBackend, L>(plan, leaf)
+  compile_rc_as::<D, P, TiKvClient, L>(plan, leaf)
 }
 
 /// Compiles one shared plan for an explicit KV client type.
@@ -146,7 +146,7 @@ pub type CteRowState = Rc<RefCell<Option<Vec<DataRow>>>>;
 pub type CteStateMap = HashMap<PlanId, CteRowState>;
 
 /// Plan-to-physical lowering state.
-pub struct Compiler<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient = KvBackend>
+pub struct Compiler<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient = TiKvClient>
 where
   L: LeafBuilder<B> + 'static,
 {

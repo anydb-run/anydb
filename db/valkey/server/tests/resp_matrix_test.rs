@@ -1,19 +1,17 @@
 //! 2x2 client/script RESP2 vs RESP3 negotiation and downgrade matrix tests.
 
-#![cfg(feature = "mock")]
-
 mod support;
-
 use anydb_base::{AuthCredential, KeyspaceId};
-use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
+use anydb_kv::KeyspaceCodec;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{SessionControl, ValkeyServer, ValkeySession};
+use anydb_valkey_server::{SessionControl, ValkeySession};
 use anydb_valkey_store::ValkeyKeyspace;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
-use support::snapshot::{DEFAULT_USER, TENANT, auth_plane, snapshot};
+use support::snapshot::{DEFAULT_USER, MockServer, TENANT, auth_plane, snapshot};
 
-fn mock_server() -> ValkeyServer {
+fn mock_server() -> MockServer {
   let cluster = MockCluster::new();
   let keyspace_id = KeyspaceId::new(1).expect("ks");
   let client = MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, "valkey"));
@@ -28,10 +26,10 @@ fn mock_server() -> ValkeyServer {
     role.credential = AuthCredential::None;
   }
   auth.install_snapshot(snap).expect("valid ACL snapshot");
-  ValkeyServer::with_auth(auth).with_mock_store(client, keyspace)
+  MockServer::with_auth(auth).with_backend(client, keyspace)
 }
 
-async fn authed_session(server: &ValkeyServer, version: RespVersion, id: u64) -> ValkeySession {
+async fn authed_session(server: &MockServer, version: RespVersion, id: u64) -> ValkeySession {
   let mut session = ValkeySession::new(version, id, [7; 16], 0);
   assert_eq!(
     run_ok(server, &mut session, &["AUTH", "default@acme", ""]).await,
@@ -40,7 +38,7 @@ async fn authed_session(server: &ValkeyServer, version: RespVersion, id: u64) ->
   session
 }
 
-async fn run_ok(server: &ValkeyServer, session: &mut ValkeySession, arg_li: &[&str]) -> Vec<u8> {
+async fn run_ok(server: &MockServer, session: &mut ValkeySession, arg_li: &[&str]) -> Vec<u8> {
   let owned: Vec<Vec<u8>> = arg_li.iter().map(|arg| arg.as_bytes().to_vec()).collect();
   let source = AbortSource::new();
   let mut out = LocalBufMut::new();

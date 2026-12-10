@@ -1,10 +1,11 @@
 //! Issue 50 integration tests: top-down column pruning, late materialization,
 //! wide HashAgg + DistinctSet, linear DFA regexes, and multilingual `'auto'` FTS GIN pushdown.
 
+mod support;
 use std::error;
 
 use anydb_base::{Oid, TimeoutBudget};
-use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, QueryOutcome};
+use anydb_pg_engine::{EmbedSqlSession, QueryOutcome};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::{MockRuntime, sync::AbortSource};
@@ -26,7 +27,7 @@ fn cell(res: &QueryOutcome, row: usize, col: usize) -> String {
 fn olap_pruning_late_mat_wide_agg_distinct_and_regex() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -124,7 +125,7 @@ fn olap_pruning_late_mat_wide_agg_distinct_and_regex() -> TestResult {
 fn multilingual_fts_gin_pushdown_matches_seq_scan_with_params_and_self_join() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -292,7 +293,7 @@ fn multilingual_fts_gin_pushdown_matches_seq_scan_with_params_and_self_join() ->
 fn composite_pk_disjunctive_tuple_in_and_dml_ranges() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(

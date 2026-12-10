@@ -1,14 +1,20 @@
 use super::*;
+use crate::support;
 
 #[test]
 fn catalog_rows_support_lease_style_compare_and_put() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = EngineCtx::new_mock(&AnyDbConfig::default())?;
+    let engine = support::mock_engine(&AnyDbConfig::default())?;
     let (tenant, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut backend = engine.repl_backend(tenant.tenant_id.get(), database.db_id.get());
+    let mut backend = engine.repl_backend_with(
+      tenant.tenant_id.get(),
+      database.db_id.get(),
+      Some(mock_cdc_factory),
+      engine.sim_cluster().map(Rc::new),
+    );
     assert_eq!(backend.keyspace_id(), engine.keyspace.id().get());
     assert_eq!(backend.cluster_id(), 7);
     let key = b"repl/slot/s1";
@@ -72,7 +78,7 @@ fn parse_conninfo_supports_kv_quoted_and_uri() -> TestResult {
 fn subscription_ddl_parses_options_and_cleans_up() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -116,11 +122,16 @@ fn subscription_ddl_parses_options_and_cleans_up() -> TestResult {
 fn replication_slot_listing_reads_persisted_slots() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = EngineCtx::new_mock(&AnyDbConfig::default())?;
+    let engine = support::mock_engine(&AnyDbConfig::default())?;
     let (tenant, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let backend = engine.repl_backend(tenant.tenant_id.get(), database.db_id.get());
+    let backend = engine.repl_backend_with(
+      tenant.tenant_id.get(),
+      database.db_id.get(),
+      Some(mock_cdc_factory),
+      engine.sim_cluster().map(Rc::new),
+    );
     let slot = SlotState::new("slot_a", "pgoutput", 0x10_0000_0010);
     backend
       .put(

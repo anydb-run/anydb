@@ -201,7 +201,7 @@ impl<B: KvClient> ExecutorMeta for TableSampleExec<B> {
 }
 
 /// Alias matching the operator name used by the planner.
-pub type TableSampleExecutor<B = KvBackend> = TableSampleExec<B>;
+pub type TableSampleExecutor<B = TiKvClient> = TableSampleExec<B>;
 
 /// Converts one key range into its inclusive start and exclusive end.
 fn key_range_pair(range: &KeyRange) -> (Vec<u8>, Vec<u8>) {
@@ -375,7 +375,7 @@ const UNBOUNDED_SCAN_LIMIT: u32 = u32::MAX;
 pub type TableRangeLi = Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>;
 
 /// Extracted components of an unbounded plain [`TableScanExec`].
-pub type PlainScanPart<B = KvBackend> = (
+pub type PlainScanPart<B = TiKvClient> = (
   TableStore,
   Rc<Mutex<SqlTxn<B>>>,
   Vec<ColId>,
@@ -388,7 +388,7 @@ pub type PlainScanPart<B = KvBackend> = (
 /// Works identically against both mock clusters and real TiKV, always merges
 /// uncommitted [`SqlTxn`] overlay writes, and supports scanning across a list
 /// of child partition stores or multiple key ranges in order.
-pub struct TableScanExec<B: KvClient = KvBackend> {
+pub struct TableScanExec<B: KvClient = TiKvClient> {
   store_li: Vec<TableStore>,
   store_idx: usize,
   parent_meta: Option<TableMeta>,

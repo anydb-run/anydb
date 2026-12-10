@@ -1,10 +1,12 @@
 //! Integration tests for partition host CAS, lossless snapshots, paginated scans,
 //! key-family alignment, and cross-partition row movement.
 
+mod support;
 use std::{error, rc::Rc};
 
 use anydb_base::{ColId, DatabaseId, SqlType, TenantId, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, TableExtList};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_partition::{
   BoundValue, Error as PartError, PartBound, PartValue, PartitionCatalogReq, PartitionHost,
   PartitionMeta, PartitionState, ScanReq,
@@ -21,9 +23,16 @@ use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn new_session()
--> Result<(Rc<EngineCtx>, EmbedSqlSession, TenantId, DatabaseId), Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn new_session() -> Result<
+  (
+    Rc<EngineCtx<MockTiKvClient>>,
+    EmbedSqlSession<MockTiKvClient>,
+    TenantId,
+    DatabaseId,
+  ),
+  Box<dyn error::Error>,
+> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", Default::default())
     .await?;
@@ -35,7 +44,7 @@ async fn new_session()
 }
 
 async fn run(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql_text: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   let abort = AbortSource::new();

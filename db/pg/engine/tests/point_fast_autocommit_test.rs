@@ -1,11 +1,13 @@
 //! Zero-transaction point select and zero-clone point update fast paths.
 
+mod support;
 use std::error;
 
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
+use anydb_pg_engine::QueryOutcome;
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
+use support::MockInstance;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -20,7 +22,7 @@ fn cell(res: &QueryOutcome, row: usize, col: usize) -> String {
   )
 }
 
-async fn seed_point_table(instance: &AnyDbInstance) -> Result<(), Box<dyn error::Error>> {
+async fn seed_point_table(instance: &MockInstance) -> Result<(), Box<dyn error::Error>> {
   let mut session = instance.session()?;
   sql(
     session
@@ -39,7 +41,7 @@ async fn seed_point_table(instance: &AnyDbInstance) -> Result<(), Box<dyn error:
 fn autocommit_point_select_projects_identity_reordered_and_repeated() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     seed_point_table(&instance).await?;
     let mut session = instance.session()?;
 
@@ -70,7 +72,7 @@ fn autocommit_point_select_projects_identity_reordered_and_repeated() -> TestRes
 fn autocommit_point_select_handles_missing_key_and_residual_miss() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     seed_point_table(&instance).await?;
     let mut session = instance.session()?;
 
@@ -92,7 +94,7 @@ fn autocommit_point_select_handles_missing_key_and_residual_miss() -> TestResult
 fn explicit_transaction_reads_its_own_overlay() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     seed_point_table(&instance).await?;
     let mut session = instance.session()?;
 
@@ -116,7 +118,7 @@ fn explicit_transaction_reads_its_own_overlay() -> TestResult {
 fn point_select_reads_a_partitioned_parent_through_the_generic_path() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     sql(
       session
@@ -152,7 +154,7 @@ fn point_select_reads_a_partitioned_parent_through_the_generic_path() -> TestRes
 fn point_update_swaps_columns_from_the_original_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     sql(
       session

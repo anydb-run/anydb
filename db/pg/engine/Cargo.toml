@@ -15,8 +15,6 @@ workspace = true
 
 [features]
 default = []
-# Deterministic in-process TiKV/PD simulator. Release builds never enable it.
-mock = ["anydb_runtime/mock", "anydb_kv/mock", "anydb_store/mock"]
 builtin_all = [
   "pg_trgm",
   "pgcrypto",
@@ -93,299 +91,245 @@ anydb_tuple.workspace = true
 anydb_usage.workspace = true
 
 [dev-dependencies]
-anydb_kv = { workspace = true, features = ["mock"] }
-anydb_runtime = { workspace = true, features = ["mock", "sql"] }
+anydb_kv.workspace = true
+anydb_kv_mock.workspace = true
+anydb_runtime_mock.workspace = true
 anydb_net.workspace = true
-anydb_store = { workspace = true, features = ["mock"] }
 hio = { workspace = true, features = ["mock", "net", "tcp", "sync"] }
-
-# Every integration suite drives the embedded PostgreSQL engine over the mock
-# cluster, so the crate itself is only built with `mock` enabled.
 
 [[test]]
 name = "session_lifecycle_test"
 path = "tests/session_lifecycle_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "auth_test"
 path = "tests/auth_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "instance_test"
 path = "tests/instance_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "multi_db_test"
 path = "tests/multi_db_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue44_unification_test"
 path = "tests/issue44_unification_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue49_oltp_test"
 path = "tests/issue49_oltp_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue50_olap_fts_test"
 path = "tests/issue50_olap_fts_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "plugin_ext_test"
 path = "tests/plugin_ext_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "plugin_txn_test"
 path = "tests/plugin_txn_test.rs"
-required-features = ["mock", "pg_abi"]
+required-features = ["pg_abi"]
 
 [[test]]
 name = "portal_test"
 path = "tests/portal_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "rc_lock_and_gin_cfg_test"
 path = "tests/rc_lock_and_gin_cfg_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "gin_mvcc_elision_test"
 path = "tests/gin_mvcc_elision_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "repl_test"
 path = "tests/repl_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "sql_test"
 path = "tests/sql_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "tier2_test"
 path = "tests/tier2_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "routine_txn_test"
 path = "tests/routine_txn_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "pgadmin_compat_test"
 path = "tests/pgadmin_compat_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "base0_pg_compat_test"
 path = "tests/base0_pg_compat_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "compile_ops"
 path = "tests/compile_ops.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "copy_in"
 path = "tests/copy_in.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue06_sql_udf_jsonb_advisory_test"
 path = "tests/issue06_sql_udf_jsonb_advisory_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "schema_enum_test"
 path = "tests/schema_enum_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "unique_key_type_test"
 path = "tests/unique_key_type_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "app_compat_test"
 path = "tests/app_compat_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue07f_river"
 path = "tests/issue07f_river.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "multi_node_test"
 path = "tests/multi_node_test.rs"
-required-features = ["mock", "hstore"]
+required-features = ["hstore"]
 
 [[test]]
 name = "session_guc_test"
 path = "tests/session_guc_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "cdc_invalidation_test"
 path = "tests/cdc_invalidation_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "stage5_sql_seal_test"
 path = "tests/stage5_sql_seal_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "ddl_gc_task_test"
 path = "tests/ddl_gc_task_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "on_conflict_arbiter_test"
 path = "tests/on_conflict_arbiter_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "cluster_seal_test"
 path = "tests/cluster_seal_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "cluster_advisory_test"
 path = "tests/cluster_advisory_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "ddl_invalidation_reload_test"
 path = "tests/ddl_invalidation_reload_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "ddl_unification_test"
 path = "tests/ddl_unification_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "exec_bridge_review_test"
 path = "tests/exec_bridge_review_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "index_ddl_unification_test"
 path = "tests/index_ddl_unification_test.rs"
-required-features = ["mock", "pgvector"]
+required-features = ["pgvector"]
 
 [[test]]
 name = "infra_wakeup_test"
 path = "tests/infra_wakeup_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue07e_review_test"
 path = "tests/issue07e_review_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue07f0_review_test"
 path = "tests/issue07f0_review_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue07f0_test"
 path = "tests/issue07f0_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue07f1_review_test"
 path = "tests/issue07f1_review_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue07f3d_review_test"
 path = "tests/issue07f3d_review_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue07f3e2_pl_host_test"
 path = "tests/issue07f3e2_pl_host_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue07f3e3_acl_seq_opener_test"
 path = "tests/issue07f3e3_acl_seq_opener_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue08a4b_point_fastpath"
 path = "tests/issue08a4b_point_fastpath.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue09c2a_collapse_test"
 path = "tests/issue09c2a_collapse_test.rs"
-required-features = ["mock", "pg_trgm"]
+required-features = ["pg_trgm"]
 
 [[test]]
 name = "issue09c2b3_copy_stream_test"
 path = "tests/issue09c2b3_copy_stream_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue09c2b3_dml_host_test"
 path = "tests/issue09c2b3_dml_host_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue09c2b3_dml_partition_test"
 path = "tests/issue09c2b3_dml_partition_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue09c2b3_edge2_hnsw_test"
 path = "tests/issue09c2b3_edge2_hnsw_test.rs"
-required-features = ["mock", "pgvector"]
+required-features = ["pgvector"]
 
 [[test]]
 name = "issue09c2b3_edge2_test"
 path = "tests/issue09c2b3_edge2_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "issue09c2b3_edge_test"
 path = "tests/issue09c2b3_edge_test.rs"
-required-features = ["mock", "pgvector"]
+required-features = ["pgvector"]
 
 [[test]]
 name = "partition_host_cas_test"
 path = "tests/partition_host_cas_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "pl_host_review_test"
 path = "tests/pl_host_review_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "point_fast_autocommit_test"
 path = "tests/point_fast_autocommit_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "schema_fence_lease_test"
 path = "tests/schema_fence_lease_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "static_generic"

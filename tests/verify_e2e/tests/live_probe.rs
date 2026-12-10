@@ -7,6 +7,8 @@
 //! `127.0.0.1:0`, a real PostgreSQL 19 client connects over TCP and runs the
 //! wire-level smoke queries. No external container or network is involved.
 
+mod support;
+
 use std::{
   env,
   fs::{self, File},
@@ -17,14 +19,13 @@ use std::{
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anydb::{AnyDbConfig, EmbedReplBackend, EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb::{AnyDbConfig, PgTenantAuth};
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
-use anydb_engine_spi::SessionIdentity;
+use anydb_kv_mock::MockCluster;
 use anydb_net::{Shutdown, TlsMode};
 use anydb_pg_net::{Listener, NetCfg};
-use anydb_pg_proto::{PgResult, ServerSecret};
-use anydb_pg_repl::{PgReplService, ReplConfig};
-use anydb_pg_server::{Server, ServerCfg, SessionOpenSpi};
+use anydb_pg_proto::ServerSecret;
+use anydb_pg_server::{Server, ServerCfg};
 use anydb_srv::config::EngineCfg;
 use anydb_verify_e2e::{VerifyError, message};
 use hio::{Runtime, join, net::current_net_core, time::sleep};
@@ -38,40 +39,10 @@ const PSQL: &str = "/usr/bin/psql";
 /// Containers of the optional live stack.
 const COMPOSE_NAME_LI: [&str; 4] = ["anydb-pgadmin", "anydb-pd1", "anydb-tikv1", "anydb-pg"];
 
-/// Engine-side opener of one authenticated psql session.
-struct ProbeOpener {
-  engine: Rc<EngineCtx>,
-}
-
-impl SessionOpenSpi for ProbeOpener {
-  type Session = EmbedSqlSession;
-  type Repl = PgReplService<EmbedReplBackend>;
-
-  async fn open_session(
-    &mut self,
-    auth: &SessionIdentity,
-    bypass_rls: bool,
-  ) -> PgResult<Self::Session> {
-    Ok(EmbedSqlSession::new(Rc::clone(&self.engine), auth.clone()).with_bypass_rls(bypass_rls))
-  }
-
-  async fn open_repl(&mut self, auth: &SessionIdentity) -> PgResult<Self::Repl> {
-    let backend = EmbedReplBackend::new(
-      self.engine.backend.clone(),
-      self.engine.keyspace.clone(),
-      self.engine.catalog.clone(),
-      auth.tenant_id.get(),
-      auth.db_id.get(),
-    )
-    .with_dir(Rc::clone(&self.engine.dir));
-    let cfg = ReplConfig::new(auth.tenant_id, auth.db_id, auth.db_name.as_str());
-    Ok(PgReplService::new(backend, cfg))
-  }
-}
-
 /// Builds a deterministic mock engine with a password-authenticated role.
-async fn probe_engine() -> Result<Rc<EngineCtx>, VerifyError> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn probe_engine() -> Result<(Rc<support::MockEngine>, MockCluster), VerifyError> {
+  let (engine, cluster) = support::engine_parts(&AnyDbConfig::default())?;
+  let engine = Rc::new(engine);
   let (tenant, _database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
@@ -89,7 +60,7 @@ async fn probe_engine() -> Result<Rc<EngineCtx>, VerifyError> {
     .ok_or_else(|| message("seeded role missing"))?;
   role.set_scram_verifier(Some(secret.encode().into_bytes()));
   engine.alter_role(&role).await?;
-  Ok(engine)
+  Ok((engine, cluster))
 }
 
 /// Spawns the real psql client against the loopback listener.
@@ -274,7 +245,7 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), VerifyError>
   }
   let runtime = Runtime::new().map_err(|err| message(err.to_string()))?;
   runtime.block_on(async {
-    let engine = probe_engine().await?;
+    let (engine, cluster) = probe_engine().await?;
     let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme"))
       .map_err(|err| message(err.to_string()))?;
     let cfg = ServerCfg {
@@ -296,7 +267,7 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), VerifyError>
     let server_stop = stop.clone();
     let client_stop = stop.clone();
     let server_task = async move {
-      let opener = ProbeOpener { engine };
+      let opener = support::opener(engine, cluster);
       server
         .run(listener, server_stop, opener)
         .await

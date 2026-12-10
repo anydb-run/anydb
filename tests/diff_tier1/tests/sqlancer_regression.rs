@@ -5,7 +5,7 @@ mod test_support;
 
 use std::rc::Rc;
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb::{AnyDbConfig, auth::auth_lookup};
 use anydb_base::TimeoutCeiling;
 use anydb_diff_tier1::{execute, text_row_li, value};
 use hio::MockRuntime;
@@ -13,8 +13,8 @@ use test_support::TestError;
 
 type TestResult = Result<(), TestError>;
 
-async fn new_session() -> Result<EmbedSqlSession, TestError> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn new_session() -> Result<test_support::MockSession, TestError> {
+  let engine = Rc::new(test_support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed(
       "sqlancer",
@@ -23,23 +23,26 @@ async fn new_session() -> Result<EmbedSqlSession, TestError> {
       TimeoutCeiling::default(),
     )
     .await?;
-  Ok(EmbedSqlSession::new(
+  Ok(test_support::MockSession::new(
     engine,
     auth_lookup(tenant, database, role).identity.clone(),
   ))
 }
 
-async fn run(session: &mut EmbedSqlSession, sql: &str) -> Result<Vec<Vec<String>>, TestError> {
+async fn run(
+  session: &mut test_support::MockSession,
+  sql: &str,
+) -> Result<Vec<Vec<String>>, TestError> {
   let out = value(execute(session, sql).await)?;
   Ok(text_row_li(&out))
 }
 
-async fn exec_ok(session: &mut EmbedSqlSession, sql: &str) -> TestResult {
+async fn exec_ok(session: &mut test_support::MockSession, sql: &str) -> TestResult {
   value(execute(session, sql).await)?;
   Ok(())
 }
 
-async fn fixture(session: &mut EmbedSqlSession) -> TestResult {
+async fn fixture(session: &mut test_support::MockSession) -> TestResult {
   for sql in [
     "CREATE TABLE agg_t (id int4, v int4)",
     "CREATE TABLE agg_u (id int4)",

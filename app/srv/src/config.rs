@@ -10,8 +10,6 @@ use std::{
 use anydb::{AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg};
 use anydb_base::{EngineKind, KeyspaceId, TimeoutCeiling};
 use anydb_net::TlsMode;
-#[cfg(feature = "mock")]
-use clap_args::clap::ArgAction;
 use clap_args::clap::{Arg, ArgMatches, Command};
 use serde::Deserialize;
 
@@ -255,21 +253,6 @@ fn daemon_arg_li() -> Vec<Arg> {
     text_arg("autoid-ttl-ms", "auto-increment window lifetime"),
     text_arg("pd-endpoint-li", "comma separated PD endpoints"),
   ]
-  .into_iter()
-  .chain(mock_arg_li())
-  .collect()
-}
-
-/// Builds the optional mock simulator switch.
-#[cfg(feature = "mock")]
-fn mock_arg_li() -> Vec<Arg> {
-  vec![flag_arg("mock", "run the deterministic in-process cluster")]
-}
-
-/// Builds the optional mock simulator switch.
-#[cfg(not(feature = "mock"))]
-fn mock_arg_li() -> Vec<Arg> {
-  Vec::new()
 }
 
 /// Builds the per-engine `--<engine>-{enabled,plain-listen,tls-listen}` flags.
@@ -308,15 +291,6 @@ fn engine_arg_li() -> Vec<Arg> {
 /// Builds one value-taking argument.
 fn text_arg(name: &'static str, help: &'static str) -> Arg {
   Arg::new(name).long(name).num_args(1).help(help)
-}
-
-/// Builds one boolean switch.
-#[cfg(feature = "mock")]
-fn flag_arg(name: &'static str, help: &'static str) -> Arg {
-  Arg::new(name)
-    .long(name)
-    .action(ArgAction::SetTrue)
-    .help(help)
 }
 
 impl DaemonCfg {
@@ -439,12 +413,6 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     parse_or(matches, "autoid-ttl-ms", autoid_file.ttl_ms)?.unwrap_or(base.autoid.ttl_ms);
 
   let usage = file.usage.unwrap_or_default();
-  #[cfg(feature = "mock")]
-  let pd_raw = if matches.get_flag("mock") {
-    String::new()
-  } else {
-    pd_raw
-  };
   let pd_endpoint_li = split_csv(&pd_raw).map(str::to_owned).collect();
   let engine = AnyDbConfig {
     pd_endpoint_li,

@@ -24,7 +24,7 @@ impl DeleteCfg {
 }
 
 /// `DELETE` executor.
-pub struct DeleteExec<B: KvClient = KvBackend> {
+pub struct DeleteExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   store: Rc<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,

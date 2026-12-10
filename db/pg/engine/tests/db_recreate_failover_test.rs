@@ -1,7 +1,6 @@
 //! Local same-name recreation after a remote drop whose CDC event is delayed.
 
-#![cfg(feature = "mock")]
-
+mod support;
 use std::{
   future::{Future, poll_fn},
   pin::{Pin, pin},
@@ -24,14 +23,14 @@ use anydb_kv::{
   MutationEntry,
   rpc::{KvTxnRpc, PrewriteReq},
 };
-use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup, engine::seed_id,
-};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup, engine::seed_id};
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use anydb_tenant::tenant_key;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use support::SimEngine;
 
 type TestResult = Result<(), String>;
 
@@ -39,7 +38,10 @@ fn sql<T>(out: PgResult<T>) -> Result<T, String> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
 }
 
-async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), String> {
+async fn exec_all(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  batch: &str,
+) -> Result<(), String> {
   let abort = AbortSource::new();
   let token = abort.token();
   let _ = sql(
@@ -104,7 +106,7 @@ fn local_recreate_evicts_old_generation_and_ignores_delayed_drop() -> TestResult
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    let engine = Rc::new(support::mock_engine(&cfg).map_err(|err| err.to_string())?);
     let (tenant, db, role) = engine
       .seed(
         "recreate_local",
@@ -191,7 +193,7 @@ fn ensure_database_evicts_old_generation_seen_by_a_sibling_core() -> TestResult 
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let node_a = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    let node_a = Rc::new(support::mock_engine(&cfg).map_err(|err| err.to_string())?);
     let (tenant, db, role) = node_a
       .seed(
         "recreate_sibling",
@@ -208,7 +210,7 @@ fn ensure_database_evicts_old_generation_seen_by_a_sibling_core() -> TestResult 
     exec_all(&mut sess_a, "CREATE TABLE ghost(id bigint PRIMARY KEY)").await?;
 
     // A sibling core loads the same database before the remote drop.
-    let node_b = Rc::new(node_a.clone_mock(&cfg).map_err(|err| err.to_string())?);
+    let node_b = Rc::new(node_a.clone_core(&cfg).map_err(|err| err.to_string())?);
     node_b
       .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
       .await
@@ -299,7 +301,7 @@ fn older_same_generation_load_does_not_overwrite_a_newer_snapshot() -> TestResul
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    let engine = Rc::new(support::mock_engine(&cfg).map_err(|err| err.to_string())?);
     let (tenant, db, _role) = engine
       .seed(
         "recreate_race",
@@ -363,7 +365,7 @@ fn drop_database_sql_removes_rows_and_evicts_the_scope() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    let engine = Rc::new(support::mock_engine(&cfg).map_err(|err| err.to_string())?);
     let (tenant, db, role) = engine
       .seed("drop_sql", "postgres", "admin", TimeoutCeiling::default())
       .await
@@ -408,7 +410,7 @@ fn failed_rollback_keeps_the_existence_fence() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    let engine = Rc::new(support::mock_engine(&cfg).map_err(|err| err.to_string())?);
     let (tenant, db, role) = engine
       .seed(
         "rollback_fence",
@@ -435,10 +437,7 @@ fn failed_rollback_keeps_the_existence_fence() -> TestResult {
       schema_ver_key(tenant_id.get(), db_id.get()),
     ];
     {
-      let backend = engine.kv_backend();
-      let client = backend
-        .mock_client()
-        .ok_or("expected a mock-backed engine")?;
+      let client = engine.kv_backend();
       client
         .prewrite(PrewriteReq {
           mutation_li: Rc::new(
@@ -507,7 +506,7 @@ fn uncommitted_node_lease_does_not_fake_liveness() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    let engine = Rc::new(support::mock_engine(&cfg).map_err(|err| err.to_string())?);
     engine
       .publish_node_lease(TimeoutBudget::empty())
       .await

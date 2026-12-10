@@ -6,7 +6,8 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
-use anydb_kv::{KvError, MockCluster, MockTiKvClient, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv::{KvError, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
   Error, GcDrain, KeyValue, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem,
   ZRangeBy, ZRangeCfg, ZSET_BCT_LEAF_MAX, ZScoreBound, decode_meta, meta_key, sub_key, version_end,
@@ -520,7 +521,7 @@ fn rebalance_merges_a_small_tail_into_its_left_neighbour() {
 fn hold_meta_lock(f: &Fixture) -> TiKvTxn<MockTiKvClient> {
   let codec = f.cluster.codec("anydb").unwrap();
   let guard_key = meta_key(tenant(), db(), b"z");
-  let mut guard = block_on(TiKvTxn::begin_mock(
+  let mut guard = block_on(begin_mock(
     f.cluster.clone(),
     codec,
     TxnCfg {

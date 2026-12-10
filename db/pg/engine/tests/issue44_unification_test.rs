@@ -6,3 +6,4 @@
 //! The cases are grouped by topic in [`issue44_suite`].
 
 mod issue44_suite;
+mod support;

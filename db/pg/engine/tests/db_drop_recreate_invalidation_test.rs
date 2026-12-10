@@ -1,8 +1,7 @@
 //! Regression tests for delayed `DatabaseDropped` invalidations arriving
 //! after a same-name database with deterministic `DatabaseId` is recreated.
 
-#![cfg(feature = "mock")]
-
+mod support;
 use std::{
   future::{Future, poll_fn},
   pin::{Pin, pin},
@@ -13,6 +12,7 @@ use std::{
 use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation, engine::seed_id,
 };
@@ -27,7 +27,10 @@ fn sql<T>(out: PgResult<T>) -> Result<T, String> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
 }
 
-async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), String> {
+async fn exec_all(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  batch: &str,
+) -> Result<(), String> {
   let abort = AbortSource::new();
   let token = abort.token();
   let _ = sql(
@@ -39,7 +42,7 @@ async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), Stri
 }
 
 async fn login(
-  auth: &PgTenantAuth,
+  auth: &PgTenantAuth<MockTiKvClient>,
   tenant: &str,
   role: &str,
   db: &str,
@@ -71,8 +74,17 @@ async fn poll_ready<F: Future>(mut fut: Pin<&mut F>) -> F::Output {
 
 async fn setup_recreated_site_db(
   tenant_name: &str,
-) -> Result<(Rc<EngineCtx>, TenantId, DatabaseId, Tso, PgTenantAuth), String> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
+) -> Result<
+  (
+    Rc<EngineCtx<MockTiKvClient>>,
+    TenantId,
+    DatabaseId,
+    Tso,
+    PgTenantAuth<MockTiKvClient>,
+  ),
+  String,
+> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
   let (tenant, .., admin_role) = engine
     .seed(tenant_name, "postgres", "admin", TimeoutCeiling::default())
     .await

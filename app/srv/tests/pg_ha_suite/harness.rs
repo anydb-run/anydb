@@ -3,28 +3,22 @@
 use core::{cell::Cell, error, fmt::Debug, net::SocketAddr, str::from_utf8};
 use std::{rc::Rc, thread::Builder};
 
-use anydb::{
-  AnyDbConfig, EmbedReplBackend, EmbedSqlSession, EngineCtx, PgTenantAuth,
-  cluster::EmbedClusterHook,
-};
+use anydb::{AnyDbConfig, PgTenantAuth};
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget, TimeoutCeiling};
 use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
 };
 use anydb_engine_spi::RawConn;
+use anydb_kv_mock::MockCluster;
 use anydb_net::{ListenerCfg, NetListener, Shutdown, TlsMode};
 use anydb_pg_net::{Endpoint, Listener, NetCfg, PgStream, StreamCfg, dial};
 use anydb_pg_proto::{
   BeMessage, ClientExchange, FeMessage, FeStartupPacket, ProtocolVersion, SCRAM_SHA_256,
   SaslInitialResponse, SaslResponse, ServerSecret, StartupParamBuilder,
 };
-use anydb_pg_repl::PgReplService;
-use anydb_pg_server::{Server, ServerCfg};
-use anydb_srv::{
-  admin::{MetricsSnapshot, route_with_health},
-  server::TikvOpener,
-};
+use anydb_pg_server::ServerCfg;
+use anydb_srv::admin::{MetricsSnapshot, route_with_health};
 use hio::{
   Either,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
@@ -32,6 +26,8 @@ use hio::{
   select, spawn_local,
   tcp::TcpStream,
 };
+
+use crate::support::{MockEngine, MockServer, clone_node, engine_parts, hook, opener};
 
 /// Result alias of every scenario in this suite.
 pub(crate) type TestResult = Result<(), Box<dyn error::Error>>;
@@ -72,7 +68,7 @@ pub(crate) fn err_str(err: impl Debug) -> String {
 /// One running compute node of the suite.
 pub(crate) struct Peer {
   /// Engine of the node.
-  pub(crate) engine: Rc<EngineCtx>,
+  pub(crate) engine: Rc<MockEngine>,
   /// PostgreSQL wire address.
   pub(crate) addr: SocketAddr,
   /// Admin HTTP address.
@@ -109,7 +105,7 @@ pub(crate) async fn start_cluster() -> Result<HaCluster, String> {
 /// Starts two peers with an explicit server configuration.
 pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluster, String> {
   let cfg = AnyDbConfig::default();
-  let mut node_a = EngineCtx::new_mock(&cfg).map_err(err_str)?;
+  let (mut node_a, cluster) = engine_parts(&cfg).map_err(err_str)?;
   node_a.node_id = NODE_A;
   node_a.set_core_id(0);
   let engine_a = Rc::new(node_a);
@@ -123,17 +119,14 @@ pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluste
     .into_bytes();
   role.set_scram_verifier(Some(verifier));
   engine_a.alter_role(&role).await.map_err(err_str)?;
-  let mut node_b = engine_a.clone_mock_node(&cfg).map_err(err_str)?;
-  node_b.node_id = NODE_B;
-  node_b.set_core_id(0);
-  let engine_b = Rc::new(node_b);
+  let engine_b = Rc::new(clone_node(&engine_a, &cfg, NODE_B).map_err(err_str)?);
   engine_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
   engine_b
     .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
     .await
     .map_err(err_str)?;
-  let a = start_peer(Rc::clone(&engine_a), NODE_A, server_cfg.clone()).await?;
-  let b = start_peer(Rc::clone(&engine_b), NODE_B, server_cfg).await?;
+  let a = start_peer(Rc::clone(&engine_a), cluster.clone(), NODE_A, server_cfg.clone()).await?;
+  let b = start_peer(Rc::clone(&engine_b), cluster, NODE_B, server_cfg).await?;
   Ok(HaCluster {
     a,
     b,
@@ -144,7 +137,8 @@ pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluste
 
 /// Starts one compute node on top of an initialized engine.
 async fn start_peer(
-  engine: Rc<EngineCtx>,
+  engine: Rc<MockEngine>,
+  cluster: MockCluster,
   node_id: u32,
   mut server_cfg: ServerCfg,
 ) -> Result<Peer, String> {
@@ -154,12 +148,10 @@ async fn start_peer(
   let addr = listener.tcp_addr().map_err(err_str)?;
   let stop = Shutdown::new();
   let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(TENANT)).map_err(err_str)?;
-  let server = Server::<EmbedSqlSession, PgReplService<EmbedReplBackend>, PgTenantAuth>::new(
-    server_cfg, auth, None,
-  )
-  .map_err(err_str)?
-  .with_cluster_hook(EmbedClusterHook::new(Rc::clone(&engine)));
-  let opener = TikvOpener::new(Rc::clone(&engine));
+  let server = MockServer::new(server_cfg, auth, None)
+    .map_err(err_str)?
+    .with_cluster_hook(hook(Rc::clone(&engine)));
+  let opener = opener(Rc::clone(&engine), cluster);
   let server_stop = stop.clone();
   spawn_local(async move {
     let _ = server.run(listener, server_stop, opener).await;

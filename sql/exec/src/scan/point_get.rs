@@ -256,7 +256,7 @@ pub enum SampleMethod {
 /// table range on cached region boundaries. `REGIONS()` reads one row per
 /// region; `BERNOULLI` filters individual rows and `SYSTEM` selects whole
 /// regions deterministically from their start key.
-pub struct TableSampleExec<B: KvClient = KvBackend> {
+pub struct TableSampleExec<B: KvClient = TiKvClient> {
   store: Box<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,
   method: SampleMethod,

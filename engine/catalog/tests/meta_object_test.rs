@@ -1,10 +1,9 @@
 //! Object-level catalog tables and schema CRUD.
-
 use std::error;
 
 use anydb_base::{DatabaseId, RoleId, SchemaId, TenantId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, DatabaseMeta, Error, FIRST_USER_OID, MetaKind, MetaObject};
-use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

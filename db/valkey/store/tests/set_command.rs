@@ -8,7 +8,8 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
-use anydb_kv::{KvError, MockCluster, MockTiKvClient, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv::{KvError, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
   Error, GcDrain, KeyValue, SRandMember, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore,
   decode_meta, encode_meta, meta_key, set_data_key, set_index_end, set_index_start,
@@ -115,7 +116,7 @@ impl Fixture {
 fn hold_meta_lock(f: &Fixture, key: &[u8]) -> TiKvTxn<MockTiKvClient> {
   let codec = f.cluster.codec("anydb").unwrap();
   let guard_key = meta_key(tenant(), db(), key);
-  let mut guard = block_on(TiKvTxn::begin_mock(
+  let mut guard = block_on(begin_mock(
     f.cluster.clone(),
     codec,
     TxnCfg {

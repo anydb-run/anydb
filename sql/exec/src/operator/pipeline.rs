@@ -27,7 +27,7 @@ impl<T: ExecutorMeta + ?Sized> ExecutorMeta for Box<T> {
 
 /// One physical operator.
 #[enum_dispatch(ExecutorMeta)]
-pub enum PhysExec<B: KvClient = KvBackend> {
+pub enum PhysExec<B: KvClient = TiKvClient> {
   /// One row with no columns.
   SingleRow(SingleRowExec),
   /// Literal rows.
@@ -226,7 +226,7 @@ impl ExecutorMeta for SingleRowExec {
 }
 
 /// One data-modifying CTE materialized on first pull and replayed afterwards.
-pub struct CteExec<B: KvClient = KvBackend> {
+pub struct CteExec<B: KvClient = TiKvClient> {
   inner: Option<Box<PhysExec<B>>>,
   state: Rc<RefCell<Option<Vec<DataRow>>>>,
   out_ty: Vec<SqlType>,
@@ -346,7 +346,7 @@ impl ExecutorMeta for ValuesExec {
 }
 
 /// Row filter with SQL three-valued logic.
-pub struct FilterExec<B: KvClient = KvBackend> {
+pub struct FilterExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   pred: Box<Predicate>,
@@ -438,7 +438,7 @@ pub fn unnest_item_li(value: OwnedDatum) -> Vec<OwnedDatum> {
 }
 
 /// Projection.
-pub struct ProjectExec<B: KvClient = KvBackend> {
+pub struct ProjectExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   item_li: Vec<ScalarExpr>,
@@ -526,7 +526,7 @@ impl<B: KvClient> ExecutorMeta for ProjectExec<B> {
 }
 
 /// Row limit with an optional offset.
-pub struct LimitExec<B: KvClient = KvBackend> {
+pub struct LimitExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   limit: usize,

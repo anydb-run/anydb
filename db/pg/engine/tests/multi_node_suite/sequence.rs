@@ -1,4 +1,7 @@
+use support::SimEngine;
+
 use super::*;
+use crate::support;
 
 #[test]
 fn concurrent_serial_inserts_produce_disjoint_ids() -> TestResult {
@@ -6,11 +9,11 @@ fn concurrent_serial_inserts_produce_disjoint_ids() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("ser_t", "ser_db", "ser_u", TimeoutCeiling::default())
         .await?;
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let auth = auth_lookup(tenant.clone(), db.clone(), role)
         .identity
         .clone();
@@ -50,11 +53,11 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("seq_t", "seq_db", "seq_u", TimeoutCeiling::default())
         .await?;
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let auth = auth_lookup(tenant.clone(), db.clone(), role)
         .identity
         .clone();
@@ -166,7 +169,7 @@ fn repeated_nextval_in_one_expression_advances_each_call() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node
         .seed("rep_t", "rep_db", "rep_u", TimeoutCeiling::default())
         .await?;
@@ -217,11 +220,11 @@ fn plpgsql_nextval_function_refills_across_nodes() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("plseq_t", "plseq_db", "plseq_u", TimeoutCeiling::default())
         .await?;
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let auth = auth_lookup(tenant.clone(), db.clone(), role)
         .identity
         .clone();
@@ -277,7 +280,7 @@ fn trigger_nextval_refills_without_duplicating_writes() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node
         .seed(
           "trgseq_t",

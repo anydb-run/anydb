@@ -1,9 +1,10 @@
 //! Issue 49 integration tests: composite PK range/reverse scans, equivalence propagation,
 //! `PkLookupJoinExec`, secondary B-Tree index scans with overlay writes, and PK `GROUP BY`.
 
+mod support;
 use std::error;
 
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
+use anydb_pg_engine::QueryOutcome;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 
@@ -24,7 +25,7 @@ fn cell(res: &QueryOutcome, row: usize, col: usize) -> String {
 fn composite_pk_range_multi_prefix_and_reverse_limit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -85,7 +86,7 @@ fn composite_pk_range_multi_prefix_and_reverse_limit() -> TestResult {
 fn equivalence_class_propagation_and_pk_lookup_join() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -143,7 +144,7 @@ fn equivalence_class_propagation_and_pk_lookup_join() -> TestResult {
 fn secondary_btree_index_range_reverse_and_rw_overlay() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -222,7 +223,7 @@ fn secondary_btree_index_range_reverse_and_rw_overlay() -> TestResult {
 fn group_by_full_pk_functional_dependency() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(

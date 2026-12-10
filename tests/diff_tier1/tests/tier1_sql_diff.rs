@@ -9,7 +9,7 @@ mod test_support;
 
 use std::rc::Rc;
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb::{AnyDbConfig, auth::auth_lookup};
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_diff_tier1::{column_li, execute, fail, text_row_li, value};
 use anydb_engine_spi::SessionIdentity;
@@ -25,8 +25,8 @@ use test_support::TestError;
 type TestResult = Result<(), TestError>;
 
 /// Opens a fresh mock engine and its default authenticated login.
-async fn new_seed() -> Result<(Rc<EngineCtx>, SessionIdentity), TestError> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn new_seed() -> Result<(Rc<test_support::MockEngine>, SessionIdentity), TestError> {
+  let engine = Rc::new(test_support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
     .await?;
@@ -37,9 +37,9 @@ async fn new_seed() -> Result<(Rc<EngineCtx>, SessionIdentity), TestError> {
 }
 
 /// Opens a fresh mock engine and one authenticated session.
-async fn new_session() -> Result<EmbedSqlSession, TestError> {
+async fn new_session() -> Result<test_support::MockSession, TestError> {
   let (engine, auth) = new_seed().await?;
-  Ok(EmbedSqlSession::new(engine, auth))
+  Ok(test_support::MockSession::new(engine, auth))
 }
 
 /// Runs one `AggregateExec` over the three-row grouping-set input.
@@ -69,7 +69,7 @@ async fn grouping_row_li(set_li: Vec<Vec<usize>>) -> Result<Vec<DataRow>, TestEr
 
 /// Runs one statement and returns its tag, columns and text rows.
 async fn run(
-  session: &mut EmbedSqlSession,
+  session: &mut test_support::MockSession,
   sql: &str,
 ) -> Result<(String, Vec<String>, Vec<Vec<String>>), TestError> {
   let out = value(execute(session, sql).await)?;
@@ -643,8 +643,8 @@ fn transaction_state_failed_block_and_sqlstate_contract() -> TestResult {
     // disjoint row form a classic write skew; the second commit must abort
     // with `40001`.
     let (engine, auth) = new_seed().await?;
-    let mut left = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
-    let mut right = EmbedSqlSession::new(engine, auth);
+    let mut left = test_support::MockSession::new(Rc::clone(&engine), auth.clone());
+    let mut right = test_support::MockSession::new(engine, auth);
     run(&mut left, "CREATE TABLE sk (k int8 PRIMARY KEY, v int8)").await?;
     run(&mut left, "INSERT INTO sk VALUES (1, 0), (2, 0)").await?;
     run(&mut left, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;

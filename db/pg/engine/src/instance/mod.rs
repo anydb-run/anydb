@@ -14,17 +14,17 @@ use anydb_catalog::{CatalogInvalidation, DatabaseMeta};
 use anydb_cdc::{InvalidationKey, WatchEvent, WatchKind, WatchPayload};
 use anydb_ddl::{GcAdvance, GcQueue};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity, UsageSinkSpi};
-use anydb_kv::{GcPd, KvBackend, KvClient};
+use anydb_kv::{GcPd, KvClient, PdClient, TiKvClient};
 use anydb_pg_proto::PgResult;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
   AnyDbConfig, Error, Result, RuntimeCdcFeed,
-  runtime::{
-    CdcFactory, CdcFeedSpi, FeedKind, RuntimeGc, advance_gc_with_pd, coalesce_batch_invalidation_li,
-  },
+  runtime::{CdcFactory, CdcFeedSpi, GrpcFeed, advance_gc_with_pd, coalesce_batch_invalidation_li},
 };
 use anydb_tenant::{TenantMeta, TenantRole};
-use anydb_usage::{TiKvUsageStore, UsageCollector, UsageRollup, UsageSink, channel_pair};
+use anydb_usage::{
+  TiKvUsageStore, UsageCollector, UsageRollup, UsageSender, UsageSink, channel_pair,
+};
 use hio::{
   Either,
   chan::{AsyncRx, MAsyncRx, MAsyncTx, mpmc, mpsc},
@@ -39,9 +39,19 @@ use topology::{
   CONTROL_RING_CAP, MESH_RING_CAP, USAGE_FLUSH_TIMEOUT_MS, USAGE_RING_CAP, usage_flush_budget,
 };
 pub use topology::{
-  CoreBoot, CoreRole, CoreSpec, InvalidationRx, run_topology, run_topology_with_plugin_set,
-  run_topology_with_plugin_set_and_usage,
+  CoreBoot, CoreRole, CoreSpec, InvalidationRx, run_topology, run_topology_with_boot,
+  run_topology_with_plugin_set, run_topology_with_plugin_set_and_usage,
 };
+
+/// Engine boot and plugin wiring of one topology run.
+pub struct TopologyRuntime<'a, Boot> {
+  /// Plugin set applied to every SQL worker core.
+  pub plugin_set: &'a PluginSet,
+  /// Optional usage mirror of the Infra ring.
+  pub usage_mirror: Option<UsageSender>,
+  /// Per-core engine factory.
+  pub boot: Boot,
+}
 
 use crate::{
   auth::{PgTenantAuth, auth_diag, session_identity},
@@ -134,7 +144,7 @@ impl Drop for SingletonGuard {
 /// The backend, the CDC feed body and the GC source are static generics with
 /// production defaults, so a boot path may inject the simulator or a recording
 /// source without naming any storage enum.
-pub struct AnyDbInstance<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind, G: GcPd = RuntimeGc> {
+pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: GcPd = PdClient> {
   cfg: AnyDbConfig,
   core_li: Vec<CoreSpec>,
   engine: Rc<EngineCtx<B>>,
@@ -167,9 +177,9 @@ pub struct AnyDbInstance<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind, G: G
   cdc_factory: Option<CdcFactory<B, S>>,
   /// GC control-plane source of this instance.
   ///
-  /// The concrete boot path installs the PD client or the simulator it owns;
-  /// a purely injected engine may leave it unset and advance GC itself.
-  gc: Option<G>,
+  /// The concrete boot path installs the PD client; a purely injected engine
+  /// may leave it unset and advance GC itself.
+  gc: Option<Rc<G>>,
   /// Last commit timestamp consumed from the feed.
   cdc_checkpoint: u64,
   /// Monotonic lease epoch held by the embedded coordinator.
@@ -184,15 +194,14 @@ pub struct AnyDbInstance<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind, G: G
   _guard: SingletonGuard,
 }
 
-impl AnyDbInstance<KvBackend, FeedKind, RuntimeGc> {
+impl AnyDbInstance<TiKvClient, GrpcFeed, PdClient> {
   /// Starts a fluent builder for customizing plugins and native C-ABI search paths.
   #[must_use]
   pub fn builder(cfg: AnyDbConfig) -> AnyDbBuilder {
     AnyDbBuilder::new(cfg)
   }
 
-  /// Creates the instance from `cfg`, seeding a default tenant when the mock
-  /// cluster starts empty.
+  /// Creates the instance from `cfg` over the configured PD/TiKV cluster.
   ///
   /// # Errors
   ///
@@ -205,31 +214,12 @@ impl AnyDbInstance<KvBackend, FeedKind, RuntimeGc> {
   /// Boots an embedded instance applying `plugin_set` during engine initialization.
   async fn build_with_plugin_set(cfg: AnyDbConfig, plugin_set: &PluginSet) -> Result<Self> {
     let cfg = cfg.validate()?;
-    let (engine, cdc_start_ts, gc) = if cfg.is_mock() {
-      #[cfg(feature = "mock")]
-      {
-        let ctx = EngineCtx::new_mock(&cfg)?;
-        let gc = ctx
-          .mock_cluster()
-          .map(|cluster| RuntimeGc::Mock(cluster.clone()));
-        (ctx, Tso::ZERO, gc)
-      }
-      #[cfg(not(feature = "mock"))]
-      {
-        let _ = plugin_set;
-        return Err(Error::Config(String::from(
-          "the mock engine is not compiled into this build",
-        )));
-      }
-    } else {
-      let ctx = EngineCtx::new_real(&cfg).await?;
-      // Capture the feed start before any database is loaded lazily, so an
-      // object event committed between boot and the first load is replayed.
-      let start_ts = Tso::new(ctx.tso.tso().await?);
-      let gc = ctx.real_pd.clone().map(RuntimeGc::Real);
-      (ctx, start_ts, gc)
-    };
+    let engine = EngineCtx::new_real(&cfg).await?;
+    // Capture the feed start before any database is loaded lazily, so an
+    // object event committed between boot and the first load is replayed.
+    let cdc_start_ts = Tso::new(engine.tso.tso().await?);
     let factory = engine.cdc_factory();
+    let gc = engine.gc.clone();
     Self::from_engine(cfg, engine, plugin_set, cdc_start_ts, factory, gc).await
   }
 }
@@ -238,8 +228,8 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   /// Boots an embedded instance over an already built static engine.
   ///
   /// The caller owns engine construction, so an injected backend never has to
-  /// be expressed as the production `KvBackend` enum. The ordered CDC factory
-  /// and the GC source are injected the same way.
+  /// be expressed as a storage enum. The ordered CDC factory and the GC source
+  /// are injected the same way.
   ///
   /// # Errors
   ///
@@ -252,7 +242,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     plugin_set: &PluginSet,
     cdc_start_ts: Tso,
     cdc_factory: Option<CdcFactory<B, S>>,
-    gc: Option<G>,
+    gc: Option<Rc<G>>,
   ) -> Result<Self> {
     let cfg = cfg.validate()?;
     let guard = SingletonGuard::acquire()?;
@@ -633,8 +623,15 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
             ttl: GC_ADVANCE_TTL_MS,
           };
           let abort = self.usage_abort.token();
-          let _ = advance_gc_with_pd(self.engine.gc_queue(), &coord, gc, &backend, policy, &abort)
-            .await?;
+          let _ = advance_gc_with_pd(
+            self.engine.gc_queue(),
+            &coord,
+            gc.as_ref(),
+            &backend,
+            policy,
+            &abort,
+          )
+          .await?;
         }
       }
     }

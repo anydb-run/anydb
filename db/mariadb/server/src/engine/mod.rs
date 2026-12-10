@@ -23,9 +23,7 @@ use anydb_catalog::{
   TableKey, TableMeta, TenantPolicy,
 };
 use anydb_exec::AutoIdCache;
-use anydb_kv::{KvBackend, KvClient};
-#[cfg(feature = "mock")]
-use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_plan::{CatalogView, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
 use anydb_sql_ir::{
   ConstraintKind as IrConstraintKind, IrExpr, ObjectName, TableConstraint, TableDef, TypeMod,
@@ -36,9 +34,6 @@ use hipstr::LocalHipStr;
 
 use crate::{acl::AclStore, error::Error};
 
-/// Default keyspace of the deterministic mock backend.
-#[cfg(feature = "mock")]
-const MOCK_KEYSPACE: &str = "anydb";
 /// First physical table identifier accepted by the storage layer.
 const FIRST_PHYS_TABLE_ID: i64 = 1024;
 /// Name of the implicit primary key of a table declared without one.
@@ -241,7 +236,7 @@ pub struct CreateTableReq<'a> {
 }
 
 /// One listener's shared storage handles.
-pub struct MariaDbEngine<B: KvClient = KvBackend> {
+pub struct MariaDbEngine<B: KvClient = TiKvClient> {
   acl: RefCell<AclStore>,
   catalog: Catalog<B>,
   auto_id: Rc<AutoIdCache<B>>,
@@ -250,27 +245,6 @@ pub struct MariaDbEngine<B: KvClient = KvBackend> {
   next_table: Cell<u64>,
   next_index: Cell<u64>,
   next_phys: Cell<i64>,
-}
-
-impl MariaDbEngine {
-  /// Builds the engine over the deterministic mock backend.
-  ///
-  /// Returns `None` only when the reserved keyspace or the auto-id cache is
-  /// unavailable, which cannot happen for a fresh mock cluster.
-  #[cfg(feature = "mock")]
-  pub fn try_new() -> Option<Self> {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec(MOCK_KEYSPACE).ok()?;
-    let backend = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone()));
-    let auto_client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
-    Self::try_from_backend(backend, auto_client)
-  }
-
-  /// Reports the storage engine unavailable in a production build.
-  #[cfg(not(feature = "mock"))]
-  pub const fn try_new() -> Option<Self> {
-    None
-  }
 }
 
 impl<B: KvClient> MariaDbEngine<B> {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::support;
 
 #[test]
 fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
@@ -166,9 +167,9 @@ fn non_mock_engine_repl_and_instance_gc_readiness() -> TestResult {
     assert!(EngineCtx::new_real(&bad_cfg).await.is_err());
 
     let cfg = AnyDbConfig::default();
-    let mut instance = AnyDbInstance::new(cfg).await?;
+    let mut instance = support::new_instance(cfg).await?;
 
-    // EmbedReplBackend over EngineCtx supports slot persistence and poll.
+    // EmbedReplBackend<MockTiKvClient> over EngineCtx<MockTiKvClient> supports slot persistence and poll.
     let mut session = instance.session()?;
     let _ = session
       .execute("CREATE TABLE repl_t (id int8 PRIMARY KEY, v text)")

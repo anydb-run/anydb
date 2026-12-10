@@ -1,10 +1,17 @@
-//! Single-process service assembly for the embedded and mock daemon mode.
+//! Single-process service assembly for an already built embedded instance.
+//!
+//! The production daemon builds its instance from the configured PD/TiKV
+//! cluster, while the standalone development binary injects a deterministic
+//! storage plane. Both share one launcher so the admin endpoint, the per-core
+//! stat publication, the infra tick, the signal bridge and the drain follow the
+//! same lifecycle.
 
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb::AnyDbInstance;
+use anydb::{AnyDbInstance, CdcFeedSpi, EngineCtx, cluster::EmbedClusterHook};
 use anydb_base::EngineKind;
+use anydb_kv::{GcPd, KvClient};
 use anydb_net::{CancelHub, CancelRegistry, Shutdown};
 use anydb_plugin_spi::PluginSet;
 use hio::{
@@ -15,9 +22,8 @@ use hio::{
   time::{sleep, timeout},
 };
 
-#[cfg(feature = "mock")]
-use super::opener::seed_mock_password;
 use super::{
+  opener::TikvOpener,
   topology::{CancelPlan, worker_server_cnt},
   worker::{WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
@@ -27,6 +33,7 @@ use crate::{
   error::{Error, Result},
   server::{
     bootstrap::{ServerBootstrap, finish_serve},
+    generic::{ModuleListener, RealModuleListener},
     lease::spawn_lease_renew_task,
     lease_core_id,
     scope::ModuleScope,
@@ -47,7 +54,7 @@ pub(crate) async fn serve_with_plugin_set(
   // heap-allocated task so a default thread stack cannot overflow at boot.
   let (tx, rx) = oneshot::channel();
   spawn_local(async move {
-    let _ = tx.send(serve_inner(cfg, plugin_set, stop).await);
+    let _ = tx.send(serve_production(cfg, plugin_set, stop).await);
   });
   match rx.await {
     Ok(result) => result,
@@ -57,19 +64,50 @@ pub(crate) async fn serve_with_plugin_set(
   }
 }
 
-/// Heap-boxed body of [`serve_with_plugin_set`].
-async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> Result<()> {
+/// Heap-boxed production body of [`serve_with_plugin_set`].
+async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> Result<()> {
   let instance = AnyDbInstance::builder(cfg.engine.clone())
     .with_plugin_set(plugin_set)
     .build()
     .await?;
+  serve_instance(
+    cfg,
+    instance,
+    stop,
+    TikvOpener::new,
+    EmbedClusterHook::new,
+    RealModuleListener,
+  )
+  .await
+}
+
+/// Serves one built instance until `stop` hits.
+///
+/// The opener and hook factories let a caller inject its storage plane without
+/// naming it in this crate, while the module listener supplies the remaining
+/// enabled protocol engines of each worker core.
+///
+/// # Errors
+///
+/// Returns the first listener, server, bind or shutdown failure.
+pub async fn serve_instance<B, S, G, O, H, M>(
+  cfg: DaemonCfg,
+  instance: AnyDbInstance<B, S, G>,
+  stop: Shutdown,
+  opener: O,
+  hook: H,
+  module: M,
+) -> Result<()>
+where
+  B: KvClient + 'static,
+  S: CdcFeedSpi + 'static,
+  G: GcPd + 'static,
+  O: Fn(Rc<EngineCtx<B>>) -> TikvOpener<B, S, G> + Clone + 'static,
+  H: Fn(Rc<EngineCtx<B>>) -> EmbedClusterHook<B, S> + Clone + 'static,
+  M: ModuleListener + Clone + 'static,
+{
   let engine = instance.engine_handle();
   let usage_rollup = instance.usage_rollup();
-  // Only the `mock` feature installs a known default password, and only for
-  // local debugging: a production build authenticates against the verifiers
-  // already stored in `<prefix>_sys` and never seeds one here.
-  #[cfg(feature = "mock")]
-  seed_mock_password(&engine).await?;
   let worker_cnt = instance.worker_core_cnt().max(1);
   let pg_enabled = cfg
     .engine_cfg(EngineKind::Pg)
@@ -140,8 +178,8 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
   let failure = boot.failure_handle();
   let stat_li = Rc::clone(boot.stat_li());
   // The workers of this event loop share one module scope, so the TLS
-  // certificate and the Valkey runtime are resolved once and released when the
-  // serve call returns.
+  // certificate and the module runtimes are resolved once and released when
+  // the serve call returns.
   let scope = Rc::new(ModuleScope::new());
   // Every worker of this instance shares one engine context, so their
   // listeners must share one cancel registry and one notification pipeline.
@@ -159,6 +197,9 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
     let worker_scope = Rc::clone(&scope);
     let worker_net = net.clone();
     let worker_tls = tls_cfg.clone();
+    let worker_opener = opener.clone();
+    let worker_hook = hook.clone();
+    let worker_module = module.clone();
     handle_li.push(spawn_local(async move {
       let result = match lease_core_id(worker_core_id, EngineKind::Pg)
         .and_then(|lease_core| auth_of(&worker_engine, lease_core))
@@ -182,6 +223,9 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
             inv: None,
             peer_db: None,
             is_first: local == 0,
+            opener: worker_opener,
+            hook: worker_hook,
+            module: worker_module,
           })
           .await
         }

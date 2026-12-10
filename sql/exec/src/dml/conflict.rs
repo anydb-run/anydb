@@ -86,7 +86,7 @@ pub(crate) struct ConflictApply<'a> {
 }
 
 /// `INSERT` executor.
-pub struct InsertExec<B: KvClient = KvBackend> {
+pub struct InsertExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   store: Rc<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,

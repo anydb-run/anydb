@@ -1,8 +1,10 @@
 //! Prometheus rendering and admin routing.
 
+mod support;
+
 use std::error;
 
-use anydb::{AnyDbConfig, AnyDbInstance};
+use anydb::AnyDbConfig;
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
 use anydb_srv::admin::{
   CoreStatReport, MetricsSnapshot, route, route_with_health, route_with_usage,
@@ -76,7 +78,7 @@ fn health_and_liveness_are_plain_ok() {
 fn live_query_increments_the_exported_counter() -> Result<(), Box<dyn error::Error>> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let (instance, _cluster) = support::new_instance(AnyDbConfig::default()).await?;
     let metrics = instance.engine().metric.clone();
     let mut session = instance.session()?;
     session

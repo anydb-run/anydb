@@ -127,7 +127,7 @@ pub struct AnalyzeResp {
 }
 
 /// Executor for one `ANALYZE` request.
-pub struct AnalyzeExec<B: KvClient = KvBackend> {
+pub struct AnalyzeExec<B: KvClient = TiKvClient> {
   store: Box<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,
   copr: Option<CoprClient<B>>,

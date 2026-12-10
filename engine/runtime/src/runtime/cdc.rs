@@ -1,9 +1,8 @@
 //! Ordered catalog CDC feeds and their projection onto worker invalidations.
 //!
-//! One feed observes exactly one API v2 keyspace. The mock source polls
-//! synchronously so a deterministic test sees every committed row, while the
-//! real gRPC source runs behind a background poller and only hands ready
-//! batches to the Infra loop. Both variants expose the same
+//! One feed observes exactly one API v2 keyspace. The gRPC source runs behind a
+//! background poller and only hands ready batches to the Infra loop, while an
+//! injected simulator may poll synchronously. Both variants expose the same
 //! [`RuntimeCdcFeed::next`] seam, so callers never branch on the storage mode.
 
 use anydb_base::{DatabaseId, KeyspaceSlot, SchemaId, TableId, TenantId, Tso};
@@ -14,9 +13,7 @@ use anydb_catalog::{
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
 };
-#[cfg(feature = "mock")]
-use anydb_kv::MockCluster;
-use anydb_kv::{GcPd, GrpcCdcSource, KeyspaceCodec, KvBackend, KvClient, TiKvClient};
+use anydb_kv::{GcPd, GrpcCdcSource, KeyspaceCodec, KvClient, TiKvClient};
 use anydb_tenant::{TenantInvalidation, TenantInvalidationTarget, TenantStream};
 use hio::{
   Either, JoinHandle,
@@ -48,7 +45,7 @@ pub trait CdcFeedSpi {
 }
 
 /// Persistent ordered CDC feed consumed by one engine front end.
-pub struct RuntimeCdcFeed<S: CdcFeedSpi = FeedKind> {
+pub struct RuntimeCdcFeed<S: CdcFeedSpi = GrpcFeed> {
   inner: S,
 }
 
@@ -74,35 +71,6 @@ impl<S: CdcFeedSpi> RuntimeCdcFeed<S> {
   }
 }
 
-/// Storage-specific feed body.
-pub enum FeedKind {
-  /// In-memory mock CDC stream polled synchronously for deterministic tests.
-  #[cfg(feature = "mock")]
-  Mock(Box<CdcPipeline<MockCluster>>),
-  /// Real gRPC TiCDC stream drained from a background poller.
-  Grpc(GrpcFeed),
-}
-
-impl CdcFeedSpi for FeedKind {
-  async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
-    match self {
-      #[cfg(feature = "mock")]
-      Self::Mock(pipeline) => pipeline.next().await,
-      Self::Grpc(feed) => feed.next().await,
-    }
-  }
-
-  fn abort(&mut self) {
-    abort_kind(self);
-  }
-}
-
-impl Drop for FeedKind {
-  fn drop(&mut self) {
-    abort_kind(self);
-  }
-}
-
 /// Background real-cluster poller and its ready-result ring.
 pub struct GrpcFeed {
   /// Cancellation source raced by the background poll loop.
@@ -113,42 +81,29 @@ pub struct GrpcFeed {
   task: Option<JoinHandle<()>>,
 }
 
-impl RuntimeCdcFeed<FeedKind> {
+impl RuntimeCdcFeed<GrpcFeed> {
   /// Wraps one real TiKV client subscription.
   #[must_use]
   pub fn from_client(client: &TiKvClient, cfg: PipelineCfg) -> Self {
-    Self::new(FeedKind::Grpc(GrpcFeed::from_client(client, cfg)))
+    Self::new(GrpcFeed::from_client(client, cfg))
   }
+}
 
-  /// Wraps one mock-cluster subscription with an explicit keyspace.
-  #[cfg(feature = "mock")]
-  #[must_use]
-  pub fn from_mock(cluster: MockCluster, keyspace: KeyspaceCodec, cfg: PipelineCfg) -> Self {
-    Self::new(FeedKind::Mock(Box::new(CdcPipeline::new(
-      cluster, keyspace, cfg,
-    ))))
-  }
-
-  /// Opens one feed over the active storage of `backend`.
-  ///
-  /// A real TiKV client and the mock cluster are the only CDC sources, so the
-  /// caller never branches on the storage mode itself.
-  ///
-  /// # Errors
-  ///
-  /// Returns a configuration failure when `backend` carries neither source.
-  pub fn open(backend: &KvBackend, _keyspace: &KeyspaceCodec, cfg: PipelineCfg) -> Result<Self> {
-    if let Some(client) = backend.tikv_client() {
-      return Ok(Self::from_client(client, cfg));
-    }
-    #[cfg(feature = "mock")]
-    if let Some(cluster) = backend.mock_cluster() {
-      return Ok(Self::from_mock(cluster.clone(), _keyspace.clone(), cfg));
-    }
-    Err(Error::Config(String::from(
-      "CDC requires a real TiKV client or the mock cluster",
-    )))
-  }
+/// Opens one gRPC CDC feed over a TiKV client.
+///
+/// This is the production [`CdcFactory`] installed by the real runtime; a test
+/// deployment injects its own factory through
+/// [`CoreClusterRuntime::with_cdc_factory`].
+///
+/// # Errors
+///
+/// The real gRPC source has no construction failure, so this always succeeds.
+pub fn open_tikv_cdc(
+  client: &TiKvClient,
+  _keyspace: &KeyspaceCodec,
+  cfg: PipelineCfg,
+) -> Result<RuntimeCdcFeed<GrpcFeed>> {
+  Ok(RuntimeCdcFeed::from_client(client, cfg))
 }
 
 impl GrpcFeed {
@@ -171,7 +126,7 @@ impl Drop for GrpcFeed {
 impl CdcFeedSpi for GrpcFeed {
   async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
     // An aborted feed must report the abort even while its ready ring is still
-    // draining, matching the mock branch's cancellation contract.
+    // draining, so every feed body keeps the same cancellation contract.
     if self.abort.is_aborted() {
       return Err(AnydbCdcError::Aborted);
     }
@@ -187,31 +142,6 @@ impl CdcFeedSpi for GrpcFeed {
     self.abort.abort();
     if let Some(task) = self.task.take() {
       task.abort();
-    }
-  }
-}
-
-#[cfg(feature = "mock")]
-impl CdcFeedSpi for CdcPipeline<MockCluster> {
-  async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
-    Box::pin(self.poll()).await.map(Some)
-  }
-
-  fn abort(&mut self) {
-    CdcPipeline::abort(self);
-  }
-}
-
-/// Aborts one feed body in place.
-fn abort_kind(kind: &mut FeedKind) {
-  match kind {
-    #[cfg(feature = "mock")]
-    FeedKind::Mock(pipeline) => pipeline.abort(),
-    FeedKind::Grpc(feed) => {
-      feed.abort.abort();
-      if let Some(task) = feed.task.take() {
-        task.abort();
-      }
     }
   }
 }

@@ -1,17 +1,16 @@
 //! Optimistic `WATCH`/`MULTI`/`EXEC`, dirty aborts and dehydration safety.
 
 mod support;
-
 use anydb_base::{TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_engine_spi::IdleSessionSpi;
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{SessionControl, ValkeyIdle, ValkeyServer, ValkeySession};
+use anydb_valkey_server::{SessionControl, ValkeyIdle, ValkeySession};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{auth, server},
+  snapshot::{MockServer, auth, server},
 };
 
 fn session(id: u64) -> ValkeySession {
@@ -19,7 +18,7 @@ fn session(id: u64) -> ValkeySession {
 }
 
 fn run(
-  server: &ValkeyServer,
+  server: &MockServer,
   session: &mut ValkeySession,
   arg_li: &[&str],
 ) -> (Vec<u8>, SessionControl) {
@@ -184,7 +183,7 @@ fn queued_unwatch_replays_as_ok() {
 
 #[test]
 fn acl_denied_queued_command_marks_the_transaction_dirty() {
-  let server = ValkeyServer::with_auth(auth(&["-get"]));
+  let server = MockServer::with_auth(auth(&["-get"]));
   let mut session = session(35);
   run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
   run(&server, &mut session, &["MULTI"]);
@@ -256,7 +255,7 @@ fn reset_with_extra_arguments_marks_the_transaction_dirty() {
 
 #[test]
 fn acl_denied_queued_channel_uses_the_channel_error() {
-  let server = ValkeyServer::with_auth(auth(&["~allowed:*"]));
+  let server = MockServer::with_auth(auth(&["~allowed:*"]));
   let mut session = session(40);
   run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
   run(&server, &mut session, &["MULTI"]);

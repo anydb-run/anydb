@@ -1,5 +1,4 @@
 //! Multi-transaction, savepoint and cross-session GIN semantics over the mock cluster.
-
 use std::{
   error::Error as StdError,
   time::{Duration, Instant},
@@ -13,7 +12,7 @@ use anydb_fts::{
 };
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
-use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
 
@@ -31,9 +30,9 @@ fn allocator(cluster: &MockCluster) -> Result<Alloc, TestError> {
 }
 
 /// Opens one mock transaction over `cluster`.
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn, TestError> {
+async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, TestError> {
   let codec = cluster.codec("anydb")?;
-  let backend = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
+  let backend = MockTiKvClient::new(cluster.clone(), codec);
   Ok(SqlTxn::begin(backend, SqlTxnCfg::new()).await?)
 }
 
@@ -52,7 +51,7 @@ fn handle(index: usize) -> Handle {
 
 async fn insert_text(
   gin: &ShardedGin,
-  txn: &mut SqlTxn,
+  txn: &mut SqlTxn<MockTiKvClient>,
   alloc: &Alloc,
   handle: &Handle,
   text: &str,
@@ -63,7 +62,11 @@ async fn insert_text(
     .await
 }
 
-async fn search(gin: &ShardedGin, txn: &mut SqlTxn, query: &TsQuery) -> GinResult<Vec<u64>> {
+async fn search(
+  gin: &ShardedGin,
+  txn: &mut SqlTxn<MockTiKvClient>,
+  query: &TsQuery,
+) -> GinResult<Vec<u64>> {
   let mut store = TiKvGinStore::new(txn);
   gin.search(&mut store, query, TimeoutBudget::empty()).await
 }

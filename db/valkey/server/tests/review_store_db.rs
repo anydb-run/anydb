@@ -1,25 +1,25 @@
 //! Regression tests for sorted-set option validation and database scoping.
 
 mod support;
-
 use anydb_base::{AuthCredential, KeyspaceId};
-use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
+use anydb_kv::KeyspaceCodec;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{SessionControl, ValkeyAuth, ValkeyServer, ValkeySession};
+use anydb_valkey_server::{SessionControl, ValkeySession};
 use anydb_valkey_store::ValkeyKeyspace;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
-use support::snapshot::{DEFAULT_USER, TENANT, snapshot};
+use support::snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, snapshot};
 
-fn mock_server() -> ValkeyServer {
+fn mock_server() -> MockServer {
   let cluster = MockCluster::new();
   let keyspace_id = KeyspaceId::new(1).expect("ks");
   let client = MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, "valkey"));
   let keyspace = ValkeyKeyspace::new(keyspace_id, "valkey");
-  ValkeyServer::with_auth(auth_default_nopass()).with_mock_store(client, keyspace)
+  MockServer::with_auth(auth_default_nopass()).with_backend(client, keyspace)
 }
 
-fn auth_default_nopass() -> ValkeyAuth {
+fn auth_default_nopass() -> MockAuthPlane {
   let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
@@ -33,7 +33,7 @@ fn auth_default_nopass() -> ValkeyAuth {
   auth
 }
 
-async fn default_session(server: &ValkeyServer, client_id: u64) -> ValkeySession {
+async fn default_session(server: &MockServer, client_id: u64) -> ValkeySession {
   let mut session = ValkeySession::new(RespVersion::Resp2, client_id, [7; 16], 0);
   let (out, _) = run_cmd(server, &mut session, &[b"AUTH", b"default@acme", b""]).await;
   assert_eq!(out, b"+OK\r\n");
@@ -41,7 +41,7 @@ async fn default_session(server: &ValkeyServer, client_id: u64) -> ValkeySession
 }
 
 async fn run_cmd(
-  server: &ValkeyServer,
+  server: &MockServer,
   session: &mut ValkeySession,
   arg_li: &[&[u8]],
 ) -> (Vec<u8>, SessionControl) {

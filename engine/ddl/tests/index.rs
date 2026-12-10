@@ -9,7 +9,8 @@ use anydb_ddl::{
   GcDrain, GcQueue, JobCheckpoint, load_table, table_range,
 };
 use anydb_index::{Handle, Maintainer, Row};
-use anydb_kv::{GcCoordinator, KvClient, MockCluster};
+use anydb_kv::{GcCoordinator, KvClient};
+use anydb_kv_mock::MockCluster;
 use anydb_store::{TableStore, index_scope_range};
 use common::{
   DB_ID, SCHEMA_ID, TestResult, abort_token, backend, begin, row_a, row_n, seed_parent, table_meta,

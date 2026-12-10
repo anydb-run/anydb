@@ -1,3 +1,4 @@
-#![cfg(all(feature = "mock", feature = "pg"))]
+#![cfg(feature = "pg")]
 
 mod pg_ha_suite;
+mod support;

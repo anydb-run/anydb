@@ -1,11 +1,13 @@
 //! Regression tests for expression-GIN residual elision safety: rollback and
 //! snapshot visibility, raw-text tokenization, non-text casts and RLS guards.
 
+mod support;
 use std::{error, rc::Rc, thread::Builder, time::Instant};
 
 use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId, TimeoutCeiling};
 use anydb_catalog::DatabaseMeta;
 use anydb_expr::ExprNode;
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_pg_err::PgDiag;
@@ -35,9 +37,16 @@ where
     .map_err(Into::into)
 }
 
-async fn new_engine()
--> Result<(Rc<EngineCtx>, TenantMeta, DatabaseMeta, TenantRole), Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn new_engine() -> Result<
+  (
+    Rc<EngineCtx<MockTiKvClient>>,
+    TenantMeta,
+    DatabaseMeta,
+    TenantRole,
+  ),
+  Box<dyn error::Error>,
+> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, db, role) = engine
     .seed(
       "gin_tenant",
@@ -51,11 +60,11 @@ async fn new_engine()
 
 async fn new_pair() -> Result<
   (
-    Rc<EngineCtx>,
+    Rc<EngineCtx<MockTiKvClient>>,
     TenantMeta,
     DatabaseMeta,
-    EmbedSqlSession,
-    EmbedSqlSession,
+    EmbedSqlSession<MockTiKvClient>,
+    EmbedSqlSession<MockTiKvClient>,
   ),
   Box<dyn error::Error>,
 > {
@@ -68,7 +77,10 @@ async fn new_pair() -> Result<
   Ok((engine, tenant, db, s1, s2))
 }
 
-async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOutcome, Box<PgDiag>> {
+async fn try_exec(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  query: &str,
+) -> Result<QueryOutcome, Box<PgDiag>> {
   let abort = AbortSource::new();
   let token = abort.token();
   let budget = session.budget_at(Instant::now());
@@ -82,7 +94,7 @@ async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOut
 }
 
 async fn exec(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   query: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   try_exec(session, query)
@@ -102,7 +114,9 @@ fn id_li(res: &QueryOutcome) -> Vec<String> {
 }
 
 /// Creates the shared FTS document table and its expression index.
-async fn setup_docs(session: &mut EmbedSqlSession) -> Result<(), Box<dyn error::Error>> {
+async fn setup_docs(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+) -> Result<(), Box<dyn error::Error>> {
   exec(
     session,
     "CREATE TABLE docs (id int8 PRIMARY KEY, body text)",
@@ -123,7 +137,7 @@ async fn setup_docs(session: &mut EmbedSqlSession) -> Result<(), Box<dyn error::
 
 /// Selects ids whose `simple` expression matches `term`.
 async fn match_ids(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   term: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let sql = format!(

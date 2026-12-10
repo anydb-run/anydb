@@ -1,10 +1,7 @@
 //! Valkey startup validation without the deterministic simulator.
 //!
 //! A production build must never fall back to an in-memory store when no PD
-//! endpoint is configured. This suite only compiles without the `mock` feature,
-//! so the explicit rejection path is exercised instead of the simulator path.
-
-#![cfg(not(feature = "mock"))]
+//! endpoint is configured. The suite exercises the explicit rejection path.
 
 use std::{error, time::Duration};
 

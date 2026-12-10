@@ -1,130 +1,14 @@
 //! GIN shard merge, compaction and phrase-verification tests.
+mod support;
 
-use std::error::Error as StdError;
-
-use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
-use anydb_base::{DatabaseId, IndexId, TenantId, TimeoutBudget};
-use anydb_fts::{
-  Result as GinResult,
-  gin::{CompactReport, DocSet, GinConfig, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore},
-};
+use anydb_base::{IndexId, TimeoutBudget};
+use anydb_fts::gin::{CompactReport, GinConfig, ShardedGin, TiKvGinStore};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, WeightMask};
 use anydb_index::Handle;
-use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
-use anydb_store::{SqlTxn, SqlTxnCfg};
+use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
+use support::*;
 
-type TestError = Box<dyn StdError>;
-type Alloc = BoundedAutoIdCache<TiKvAutoIdStore<MockTiKvClient>>;
-
-/// Builds one shared document-number sequence over the mock cluster.
-fn allocator(cluster: &MockCluster) -> Result<Alloc, TestError> {
-  let keyspace = cluster.codec("anydb")?;
-  let client = MockTiKvClient::new(cluster.clone(), keyspace);
-  Ok(BoundedAutoIdCache::new(
-    TiKvAutoIdStore::new(client),
-    AutoIdCfg::default(),
-  )?)
-}
-
-/// Opens one mock transaction over `cluster`.
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn, TestError> {
-  let codec = cluster.codec("anydb")?;
-  let backend = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
-  Ok(SqlTxn::begin(backend, SqlTxnCfg::new()).await?)
-}
-
-/// Document-number context shared by every test write.
-fn write() -> GinWriteKey {
-  GinWriteKey::new(
-    GinDocKey::new(TenantId(1), DatabaseId(1)),
-    0,
-    TimeoutBudget::empty(),
-  )
-}
-
-fn handle(index: usize) -> Handle {
-  Handle::Int(index as i64)
-}
-
-async fn insert_text(
-  gin: &ShardedGin,
-  txn: &mut SqlTxn,
-  alloc: &Alloc,
-  handle: &Handle,
-  text: &str,
-) -> GinResult<u64> {
-  let mut store = TiKvGinStore::new(txn);
-  gin
-    .insert_text(&mut store, alloc, write(), handle, text)
-    .await
-}
-
-async fn insert_vector(
-  gin: &ShardedGin,
-  txn: &mut SqlTxn,
-  alloc: &Alloc,
-  handle: &Handle,
-  vector: &TsVector,
-) -> GinResult<u64> {
-  let mut store = TiKvGinStore::new(txn);
-  gin.insert(&mut store, alloc, write(), handle, vector).await
-}
-
-async fn search(gin: &ShardedGin, txn: &mut SqlTxn, query: &TsQuery) -> GinResult<Vec<u64>> {
-  let mut store = TiKvGinStore::new(txn);
-  gin.search(&mut store, query, TimeoutBudget::empty()).await
-}
-
-async fn search_handle_li(
-  gin: &ShardedGin,
-  txn: &mut SqlTxn,
-  query: &TsQuery,
-) -> GinResult<Vec<Handle>> {
-  let mut store = TiKvGinStore::new(txn);
-  gin
-    .search_handle_li(&mut store, query, TimeoutBudget::empty())
-    .await
-}
-
-async fn resolve_handle_li(
-  gin: &ShardedGin,
-  txn: &mut SqlTxn,
-  doc_id_li: &[u64],
-) -> GinResult<Vec<Handle>> {
-  let mut store = TiKvGinStore::new(txn);
-  gin
-    .resolve_handle_li(&mut store, doc_id_li, TimeoutBudget::empty())
-    .await
-}
-
-async fn delete(gin: &ShardedGin, txn: &mut SqlTxn, handle: &Handle) -> GinResult<Option<u64>> {
-  let mut store = TiKvGinStore::new(txn);
-  gin.delete(&mut store, handle, TimeoutBudget::empty()).await
-}
-
-async fn compact(gin: &ShardedGin, txn: &mut SqlTxn) -> GinResult<CompactReport> {
-  let mut store = TiKvGinStore::new(txn);
-  gin.compact(&mut store, TimeoutBudget::empty()).await
-}
-
-async fn compact_pages(
-  gin: &ShardedGin,
-  txn: &mut SqlTxn,
-  max_page: u32,
-) -> GinResult<CompactReport> {
-  let mut store = TiKvGinStore::new(txn);
-  gin
-    .compact_pages(&mut store, max_page, TimeoutBudget::empty())
-    .await
-}
-
-async fn lexeme_doc_set(gin: &ShardedGin, txn: &mut SqlTxn, lexeme: &str) -> GinResult<DocSet> {
-  let mut store = TiKvGinStore::new(txn);
-  gin
-    .lexeme_doc_set(&mut store, lexeme, TimeoutBudget::empty())
-    .await
-}
 #[test]
 fn every_utf8_lexeme_is_indexable() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;

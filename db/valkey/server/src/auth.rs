@@ -10,18 +10,15 @@
 use core::{cell::RefCell, fmt, result::Result as CoreResult};
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, TenantId,
-  TimeoutBudget,
+  AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, RoleScope,
+  TenantId, TimeoutBudget, TimeoutCeiling, Tso,
 };
-#[cfg(feature = "mock")]
-use anydb_base::{RoleScope, TimeoutCeiling, Tso};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_tenant::{
-  AclRecord, AuthLookup, ConnLeaseStore, TenantLoader, TenantPlane, TenantSnapshot, TiKvTenantStore,
+  AclRecord, AuthLookup, ConnLeaseStore, EnabledEngineSet, EngineAllocation, TenantLoader,
+  TenantMeta, TenantPlane, TenantRole, TenantSnapshot, TiKvTenantStore,
 };
-#[cfg(feature = "mock")]
-use anydb_tenant::{EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
@@ -122,10 +119,10 @@ type UserMap = HashMap<UserKey, AclUserRecord>;
 type TenantIdMap = HashMap<LocalHipStr<'static>, TenantId>;
 
 /// Tenant loader and quota store bound to the shared KV backend.
-pub type ValkeyTenantStore<B = KvBackend> = TiKvTenantStore<B>;
+pub type ValkeyTenantStore<B = TiKvClient> = TiKvTenantStore<B>;
 
 /// Login plane bound to one static backend.
-pub type ValkeyAuthPlane<B = KvBackend> = ValkeyAuth<ValkeyTenantStore<B>, ValkeyTenantStore<B>>;
+pub type ValkeyAuthPlane<B = TiKvClient> = ValkeyAuth<ValkeyTenantStore<B>, ValkeyTenantStore<B>>;
 
 /// Valkey login resolver and connection-slot accounting.
 pub struct ValkeyAuth<L = ValkeyTenantStore, S = ValkeyTenantStore> {
@@ -186,7 +183,6 @@ impl<B: KvClient> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
   /// # Errors
   ///
   /// Returns the tenant cache or worker identity construction failure.
-  #[cfg(feature = "mock")]
   pub fn with_tikv_default(
     cap: usize,
     store: ValkeyTenantStore<B>,

@@ -6,7 +6,8 @@ use anydb_base::TimeoutBudget;
 use anydb_exec::{
   ExecContext, NoSysViewProvider, PhysExec, ScanExec, SequenceState, TiKvDagExec, ValuesExec,
 };
-use anydb_kv::{DagPlan, MockCluster, MockTiKvClient};
+use anydb_kv::DagPlan;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_sql_dialect::PgDialect;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::{MockRuntime, sync::Mutex};

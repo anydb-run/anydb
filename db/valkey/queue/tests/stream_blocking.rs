@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anydb_base::{DatabaseId, TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
-use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{
   AddId, GroupReadId, GroupStart, KeyWakeInbox, QueueCfg, StreamId, StreamReadId, ValkeyQueue,
   XAddCfg, XReadCfg, XReadGroupCfg,

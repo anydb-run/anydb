@@ -1,8 +1,8 @@
 //! pgAdmin 4 introspection queries that the live GUI suite depends on.
 
+mod support;
 use std::str::from_utf8;
 
-use anydb_pg_engine::AnyDbInstance;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 
@@ -36,7 +36,7 @@ fn scalar(row_li: &[RawRow], index: usize) -> Option<String> {
 fn pgadmin_introspection_queries_work_end_to_end() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;

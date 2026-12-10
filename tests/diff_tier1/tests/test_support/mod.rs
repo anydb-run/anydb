@@ -9,10 +9,21 @@ use std::{
   fmt::{self, Display, Formatter},
   io,
   num::ParseIntError,
+  rc::Rc,
   string::FromUtf8Error,
 };
 
+use anydb::{
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx,
+  PgTenantAuth, TikvOpener,
+};
+use anydb_base::{KeyspaceId, Tso};
+use anydb_kv::KeyspaceCodec;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_proto::{ProtoError, ScramError};
+use anydb_pg_repl::PgReplService;
+use anydb_pg_server::Server;
+use anydb_runtime_mock::{MockCdcFeed, mock_cdc_factory};
 
 /// Failure raised by one differential integration test.
 #[derive(Debug)]
@@ -177,3 +188,97 @@ impl From<&'static str> for TestError {
     Self::Message(message.to_owned())
   }
 }
+
+/// Engine context over the deterministic simulator.
+pub type MockEngine = EngineCtx<MockTiKvClient>;
+
+/// SQL session over the deterministic simulator.
+pub type MockSession = EmbedSqlSession<MockTiKvClient>;
+
+/// Embedded instance over the simulator client and its CDC body.
+pub type MockInstance = AnyDbInstance<MockTiKvClient, MockCdcFeed, MockCluster>;
+
+/// Session opener over the simulator client.
+pub type MockOpener = TikvOpener<MockTiKvClient, MockCdcFeed, MockCluster>;
+
+/// PostgreSQL session server over the simulator client.
+pub type MockServer = Server<
+  EmbedSqlSession<MockTiKvClient>,
+  PgReplService<EmbedReplBackend<MockTiKvClient, MockCdcFeed, MockCluster>>,
+  PgTenantAuth<MockTiKvClient>,
+>;
+
+/// Resolves the configured keyspace, auto-creating it when requested.
+fn resolve_keyspace(cluster: &MockCluster, cfg: &AnyDbConfig) -> Result<KeyspaceCodec, TestError> {
+  if let Some(id) = cfg.keyspace_id {
+    return Ok(KeyspaceCodec::new(id, &cfg.keyspace));
+  }
+  match cluster.codec(&cfg.keyspace) {
+    Ok(codec) => Ok(codec),
+    Err(err) if cfg.auto_create_keyspace => {
+      let meta = cluster.add_keyspace(&cfg.keyspace);
+      let raw = meta.id.unwrap_or(1).max(1);
+      let id = KeyspaceId::new(raw.min(0x00FF_FFFF))
+        .map_err(|err| TestError::Message(format!("invalid keyspace id: {err}")))?;
+      let _ = err;
+      Ok(KeyspaceCodec::new(id, &meta.name))
+    }
+    Err(err) => Err(TestError::Kv(err)),
+  }
+}
+
+/// Builds one engine and its backing simulator cluster.
+pub fn engine_parts(cfg: &AnyDbConfig) -> Result<(MockEngine, MockCluster), TestError> {
+  let cluster = MockCluster::new();
+  let codec = resolve_keyspace(&cluster, cfg)?;
+  let engine = EngineCtx::from_backend(MockTiKvClient::new(cluster.clone(), codec), cfg)?;
+  Ok((engine, cluster))
+}
+
+/// Builds one engine over a fresh simulator cluster.
+pub fn mock_engine(cfg: &AnyDbConfig) -> Result<MockEngine, TestError> {
+  engine_parts(cfg).map(|(engine, _)| engine)
+}
+
+/// Builds one embedded instance over a fresh simulator cluster.
+///
+/// # Errors
+///
+/// Returns a configuration, topology, catalog, plugin or watcher failure.
+pub async fn new_instance(cfg: AnyDbConfig) -> Result<(MockInstance, MockCluster), TestError> {
+  let (engine, cluster) = engine_parts(&cfg)?;
+  let instance = AnyDbBuilder::new(cfg)
+    .build_with_engine(
+      engine,
+      Tso::ZERO,
+      Some(mock_cdc_factory),
+      Some(Rc::new(cluster.clone())),
+    )
+    .await?;
+  Ok((instance, cluster))
+}
+
+/// Builds the production-shaped opener over one simulator cluster.
+#[must_use]
+pub fn opener(engine: Rc<MockEngine>, cluster: MockCluster) -> MockOpener {
+  TikvOpener::with_cdc_and_gc(engine, Some(mock_cdc_factory), Some(Rc::new(cluster)))
+}
+
+/// Wraps one engine handle for a session.
+#[must_use]
+pub fn engine_rc(engine: MockEngine) -> Rc<MockEngine> {
+  Rc::new(engine)
+}
+
+/// Compile-time references keeping every helper reachable from any suite.
+const _: () = {
+  let _ = engine_parts;
+  let _ = mock_engine;
+  let _ = engine_rc;
+  let _ = new_instance;
+  let _ = opener;
+  let _: Option<MockSession> = None;
+  let _: Option<MockInstance> = None;
+  let _: Option<MockOpener> = None;
+  let _: Option<MockServer> = None;
+};

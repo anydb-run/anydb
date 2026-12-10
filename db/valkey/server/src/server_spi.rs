@@ -8,7 +8,7 @@ use anydb_engine_spi::{
   ConnLease, EngineAuthSpi, HandshakeOutcome, InlineOutcome, ProtocolServerSpi, RawConn,
   ResumedConn, RunOutcome,
 };
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_net::{CoreCfg, CoreHook};
 use anydb_valkey_proto::{CmdArgList, Request, RequestDecoder, put_pong};
 use hio::{
@@ -28,7 +28,7 @@ use crate::{
 };
 
 /// Driver hook that releases the connection slot of a parked socket.
-pub struct ValkeyHook<B: KvClient = KvBackend> {
+pub struct ValkeyHook<B: KvClient = TiKvClient> {
   /// Shared per-core login resolver.
   pub(crate) auth: Rc<ValkeyAuthPlane<B>>,
   /// Reserved connection slot of every live driver identifier.

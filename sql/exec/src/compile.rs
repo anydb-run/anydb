@@ -15,7 +15,7 @@ use std::{
 
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_expr::{BinaryOp, EvalEffect, ExprId, ExprNode, FuncId};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_plan::{
   AggFunc, AggregateNode, ConflictAction, FrameBoundKind, HierarchyPlan, JoinNode, MergeActionPlan,
   PlanId, PlanIr, PlanNode, PlanRef, SequencePlan, Slot, SortKey, SubqueryKind, SubqueryRef,

@@ -24,9 +24,8 @@ use anydb_exec::{
   encode_pk_col_bytes,
 };
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into};
-use anydb_kv::{
-  CoprRow, CoprValue, DagPlan, KvBackend, LocalRegionCache, MockCluster, MockTiKvClient,
-};
+use anydb_kv::{CoprRow, CoprValue, DagPlan, LocalRegionCache};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_kv_proto::tipb;
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::PgDialect;
@@ -41,11 +40,11 @@ use prost::Message;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn ctx() -> ExecContext<PgDialect, NoSysViewProvider> {
-  ExecContext::new(TimeoutBudget::empty())
+fn ctx() -> ExecContext<PgDialect, NoSysViewProvider, MockTiKvClient> {
+  ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty())
 }
 
-fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
@@ -53,7 +52,7 @@ fn int(row: &[i64]) -> Vec<OwnedDatum> {
   row.iter().map(|value| OwnedDatum::Int8(*value)).collect()
 }
 
-async fn collect(exec: &mut PhysExec) -> Result<Vec<DataRow>, Error> {
+async fn collect(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataRow>, Error> {
   let mut ctx = ctx();
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -92,15 +91,12 @@ fn table_meta() -> TableMeta {
   }
 }
 
-async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn, Box<dyn error::Error>> {
+async fn begin(
+  cluster: &MockCluster,
+  cfg: SqlTxnCfg,
+) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(
-    SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
-      cfg,
-    )
-    .await?,
-  )
+  Ok(SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?)
 }
 
 include!("exec/pipeline.rs");

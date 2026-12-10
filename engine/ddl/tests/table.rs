@@ -16,7 +16,8 @@ use anydb_ddl::{
   Error as DdlError, load_table, shard_of, table_range, validate_range,
 };
 use anydb_index::Handle;
-use anydb_kv::{CdcPollReq, CdcSource, MockCluster};
+use anydb_kv::{CdcPollReq, CdcSource};
+use anydb_kv_mock::MockCluster;
 use anydb_store::TableStore;
 use common::{
   DB_ID, SCHEMA_ID, TestResult, abort_token, backend, begin, row_a, row_n, seed_parent, table_meta,

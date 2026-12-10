@@ -1,5 +1,6 @@
 //! End-to-end tests for Rust-as-config `PgPlugin`, built-in feature plugins, and PG 19 C-ABI extensions.
 
+mod support;
 use std::error;
 #[cfg(feature = "pg_abi")]
 use std::{
@@ -11,6 +12,8 @@ use std::{
 };
 
 use anydb_base::{OwnedDatum, SqlType};
+#[cfg(feature = "builtin_all")]
+use anydb_kv_mock::MockTiKvClient;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
 use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
@@ -20,6 +23,8 @@ use anydb_plugin_spi::{
 };
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
+
+use crate::support::BuildMock as _;
 
 mod plugin_ext_suite;
 
@@ -120,7 +125,7 @@ fn builtin_dependency_check_is_database_scoped() -> TestResult {
     let mut instance = AnyDbInstance::builder(AnyDbConfig::default())
       .with_plugin_factory(|| DepBasePlugin)
       .with_plugin_factory(|| DepUserPlugin)
-      .build()
+      .build_mock()
       .await?;
     let mut db1 = instance.session()?;
     sql(db1.execute("CREATE DATABASE dep_other").await)?;
@@ -164,7 +169,7 @@ fn custom_rust_plugin_builder_e2e() -> TestResult {
   rt.block_on(async {
     let instance = AnyDbInstance::builder(AnyDbConfig::default())
       .with_auto_plugin(CustomMathPlugin)
-      .build()
+      .build_mock()
       .await?;
     let mut session = instance.session()?;
 
@@ -198,7 +203,7 @@ fn custom_rust_plugin_builder_e2e() -> TestResult {
 fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     let avail = sql(
@@ -429,7 +434,6 @@ fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
     )?;
     assert!(dropped.row_li.is_empty());
 
-
     let restored = sql(
       session
         .execute("SELECT extname FROM pg_extension WHERE extname = 'pg_trgm'")
@@ -443,7 +447,7 @@ fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
 
 #[cfg(feature = "builtin_all")]
 async fn ext_count(
-  session: &mut anydb_pg_engine::SessionHandle,
+  session: &mut anydb_pg_engine::SessionHandle<MockTiKvClient>,
   name: &str,
 ) -> Result<usize, Box<dyn error::Error>> {
   let out = sql(
@@ -473,7 +477,7 @@ fn assert_undefined(out: PgResult<QueryOutcome>) -> TestResult {
 fn extension_state_is_database_scoped() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut db1 = instance.session()?;
     sql(db1.execute("CREATE DATABASE iso_other").await)?;
     sql(db1.execute("CREATE EXTENSION hstore").await)?;
@@ -506,7 +510,7 @@ fn extension_state_is_database_scoped() -> TestResult {
 fn extension_install_rolls_back_with_the_transaction() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(session.execute("BEGIN").await)?;
@@ -547,7 +551,7 @@ fn failed_extension_install_leaks_nothing() -> TestResult {
     let instance = AnyDbInstance::builder(AnyDbConfig::default())
       .with_plugin_factory(|| DepBasePlugin)
       .with_plugin_factory(|| DepUserPlugin)
-      .build()
+      .build_mock()
       .await?;
     let mut session = instance.session()?;
 

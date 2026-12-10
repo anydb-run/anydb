@@ -4,14 +4,17 @@
 //! pruning, streaming `INSERT ... SELECT` coercion, cross-partition partial
 //! uniqueness, HNSW transactional guards and RFC 4180 `COPY FROM STDIN`.
 
+mod support;
 use std::{error, rc::Rc, thread::Builder};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use support::MockInstance;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -44,8 +47,8 @@ fn row_li(out: &QueryOutcome) -> Vec<Vec<String>> {
     .collect()
 }
 
-async fn instance() -> Result<AnyDbInstance, String> {
-  AnyDbInstance::new(AnyDbConfig::default())
+async fn instance() -> Result<MockInstance, String> {
+  support::new_instance(AnyDbConfig::default())
     .await
     .map_err(|error| error.to_string())
 }
@@ -68,8 +71,8 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn new_spi_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn new_spi_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("edge", "edge_db", "edge_user", TimeoutCeiling::default())
     .await?;
@@ -77,7 +80,10 @@ async fn new_spi_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
   Ok(EmbedSqlSession::new(engine, auth))
 }
 
-async fn run_spi(session: &mut EmbedSqlSession, sql: &str) -> Result<(), Box<dyn error::Error>> {
+async fn run_spi(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  sql: &str,
+) -> Result<(), Box<dyn error::Error>> {
   session
     .execute_simple(sql, TimeoutBudget::empty(), &AbortSource::new().token())
     .await
