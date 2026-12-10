@@ -73,7 +73,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     self.finish_txn(txn, mutation_li).await?;
     if rebalance {
-      self.zset_bct_maintain(key).await;
+      self.zset_bct_maintain(key).await?;
     }
     Ok(removed)
   }
@@ -115,7 +115,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     self.finish_txn(txn, mutation_li).await?;
     if rebalance {
-      self.zset_bct_maintain(key).await;
+      self.zset_bct_maintain(key).await?;
     }
     Ok(removed)
   }
@@ -161,7 +161,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     self.finish_txn(txn, mutation_li).await?;
     if rebalance {
-      self.zset_bct_maintain(key).await;
+      self.zset_bct_maintain(key).await?;
     }
     Ok(removed)
   }
@@ -207,7 +207,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .await?;
     self.finish_txn(txn, mutation_li).await?;
     if rebalance {
-      self.zset_bct_maintain(key).await;
+      self.zset_bct_maintain(key).await?;
     }
     Ok(popped_li)
   }
@@ -259,7 +259,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     self.finish_txn(txn, mutation_li).await?;
     if rebalance && let Some((key, _)) = &popped {
-      self.zset_bct_maintain(key).await;
+      self.zset_bct_maintain(key).await?;
     }
     Ok(popped)
   }

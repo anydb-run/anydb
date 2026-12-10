@@ -326,7 +326,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         // A hash without a container-level TTL can still have every field
         // expired; such a container is absent from the key space just like an
         // expired container.
-        if is_expired(&meta, now) || hash_all_expired(&meta, now) {
+        if is_expired(&meta, now) || hash_all_expired(&meta, now)? {
           expired_li.push((user_key.to_vec(), meta));
           continue;
         }

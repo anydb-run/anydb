@@ -17,8 +17,8 @@ use crate::{
   key::counter_shard_of,
   store::View,
   zset::{
-    ZAddCfg, ZAddOutcome, ZItem, zset_inline_decode, zset_is_inline, zset_score_norm,
-    zset_sortable_encode,
+    ZAddCfg, ZAddOutcome, ZItem, zset_inline_decode, zset_is_inline, zset_score_encode,
+    zset_score_norm, zset_sortable_encode,
   },
   zset_bct::ZBctChange,
 };
@@ -57,7 +57,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     self.finish_txn(txn, mutation_li).await?;
     if rebalance {
-      self.zset_bct_maintain(key).await;
+      self.zset_bct_maintain(key).await?;
     }
     Ok(outcome)
   }
@@ -163,7 +163,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     self.finish_txn(txn, mutation_li).await?;
     if rebalance {
-      self.zset_bct_maintain(key).await;
+      self.zset_bct_maintain(key).await?;
     }
     Ok(removed)
   }
@@ -335,7 +335,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       };
       let next_sortable = zset_sortable_encode(next);
       let data_key = self.zset_data_key_of(meta.version, member);
-      mutation_li.push(MutationEntry::put(&data_key, &next.to_le_bytes()));
+      mutation_li.push(MutationEntry::put(&data_key, &zset_score_encode(next)));
       let index_key = self.zset_index_key_of(meta.version, next_sortable, member);
       mutation_li.push(MutationEntry::put(&index_key, &[]));
       match old {

@@ -74,12 +74,12 @@ pub use counter::{
   CounterPlan, CounterShardKey, ONE_PC_MAX_MUTATION_CNT,
 };
 pub use error::{Error, Result};
-pub use gc::{GC_RANGE_SCAN_LIMIT, GcDrain, GcTask};
+pub use gc::{GC_TASK_LEN, GcDrain, GcTask};
 pub use geo::{
   GEO_LAT_MAX, GEO_LAT_MIN, GEO_LON_MAX, GEO_LON_MIN, GeoAddCfg, GeoFrom, GeoItem, GeoPos,
   GeoResult, GeoSearchCfg, GeoShape, GeoSort, GeoUnit, geo_decode, geo_encode, geo_hash_string,
 };
-pub use hash::{FieldExpireCond, HRandField, HRandFieldCfg};
+pub use hash::{FieldExpireCond, HRandField, HRandFieldCfg, HashField, hash_inline_decode};
 pub use hash_meta::hash_meta_empty;
 pub use hash_scan::{
   HSCAN_DEFAULT_COUNT, HSCAN_MAX_COUNT, HSCAN_WORK_FACTOR, HScanCfg, HScanCursor, HScanPage,
@@ -103,7 +103,7 @@ pub use meta::{
   BCT_ENABLED_FLAG, ENCODING_MASK, STRING_ENC_INT64, STRING_INT64_BYTES, ValkeyMeta, decode_meta,
   encode_meta,
 };
-pub use set::{SET_ENC_EXTERNAL, SET_ENC_INLINE};
+pub use set::{SET_ENC_EXTERNAL, SET_ENC_INLINE, set_inline_decode};
 pub use set_algebra::SET_BATCH_MAX;
 pub use set_scan::{
   SRandMember, SSCAN_DEFAULT_COUNT, SSCAN_MAX_COUNT, SScanCfg, SScanCursor, SScanPage,
@@ -120,6 +120,6 @@ pub use zset::{
   ZRankOutcome, ZSET_BCT_LEAF_MAX, ZSET_BCT_LEAF_MIN, ZSET_BCT_LEVEL_LEAF, ZSET_BCT_MIN_CARD,
   ZSET_ENC_EXTERNAL, ZSET_ENC_INLINE, ZScanCfg, ZScanCursor, ZScanPage, ZScoreBound, zset_bct_key,
   zset_data_end, zset_data_key, zset_data_start, zset_index_end, zset_index_key, zset_index_start,
-  zset_meta_empty, zset_sortable_decode, zset_sortable_encode,
+  zset_inline_decode, zset_meta_empty, zset_sortable_decode, zset_sortable_encode,
 };
 pub use zset_scan::{ZSCAN_DEFAULT_COUNT, ZSCAN_MAX_COUNT};

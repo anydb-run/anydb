@@ -13,6 +13,7 @@
 //! deadline, which lets `HLEN` count expired fields without sweeping the data
 //! rows and lets point lookups clean both rows together.
 
+use anydb_base::WireReader;
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 use ihash::{HashMap, HashMapExt};
 
@@ -37,7 +38,7 @@ const HASH_SWEEP_PAGE: u32 = 1_024;
 
 /// One decoded hash field with its absolute expiry deadline.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HashField {
+pub struct HashField {
   /// Absolute Unix-millisecond deadline; zero means persistent.
   pub expire_at_ms: u64,
   /// Raw field bytes.
@@ -161,26 +162,32 @@ pub(crate) fn hash_inline_encode(field_li: &[HashField]) -> Result<Vec<u8>> {
 }
 
 /// Decodes an inline field sequence produced by [`hash_inline_encode`].
-pub(crate) fn hash_inline_decode(raw: &[u8]) -> Result<Vec<HashField>> {
+pub fn hash_inline_decode(raw: &[u8]) -> Result<Vec<HashField>> {
   if raw.is_empty() {
     return Ok(Vec::new());
   }
-  let mut idx = 0_usize;
-  let cnt = usize::from(read_u16(raw, &mut idx)?);
+  let mut reader = WireReader::new(raw);
+  let cnt = usize::from(reader.u16().map_err(|_| Error::CorruptHash)?);
   let mut out = Vec::with_capacity(cnt);
   for _ in 0..cnt {
-    let expire_at_ms = read_u64(raw, &mut idx)?;
-    let field_len = usize::from(read_u16(raw, &mut idx)?);
-    let field = take(raw, &mut idx, field_len)?.to_vec();
-    let value_len = usize::from(read_u16(raw, &mut idx)?);
-    let value = take(raw, &mut idx, value_len)?.to_vec();
+    let expire_at_ms = reader.u64().map_err(|_| Error::CorruptHash)?;
+    let field_len = usize::from(reader.u16().map_err(|_| Error::CorruptHash)?);
+    let field = reader
+      .take(field_len)
+      .map_err(|_| Error::CorruptHash)?
+      .to_vec();
+    let value_len = usize::from(reader.u16().map_err(|_| Error::CorruptHash)?);
+    let value = reader
+      .take(value_len)
+      .map_err(|_| Error::CorruptHash)?
+      .to_vec();
     out.push(HashField {
       expire_at_ms,
       field,
       value,
     });
   }
-  if idx != raw.len() {
+  if !reader.is_empty() {
     return Err(Error::CorruptHash);
   }
   Ok(out)
@@ -264,29 +271,6 @@ pub(crate) fn hash_inline_live(field_li: Vec<HashField>, now: u64) -> (Vec<HashF
     .collect();
   let changed = live.len() != total;
   (live, changed)
-}
-
-fn read_u16(raw: &[u8], idx: &mut usize) -> Result<u16> {
-  let end = idx.checked_add(2).ok_or(Error::CorruptHash)?;
-  let bytes = raw.get(*idx..end).ok_or(Error::CorruptHash)?;
-  *idx = end;
-  let arr: [u8; 2] = bytes.try_into().map_err(|_| Error::CorruptHash)?;
-  Ok(u16::from_be_bytes(arr))
-}
-
-fn read_u64(raw: &[u8], idx: &mut usize) -> Result<u64> {
-  let end = idx.checked_add(8).ok_or(Error::CorruptHash)?;
-  let bytes = raw.get(*idx..end).ok_or(Error::CorruptHash)?;
-  *idx = end;
-  let arr: [u8; 8] = bytes.try_into().map_err(|_| Error::CorruptHash)?;
-  Ok(u64::from_be_bytes(arr))
-}
-
-fn take<'a>(raw: &'a [u8], idx: &mut usize, len: usize) -> Result<&'a [u8]> {
-  let end = idx.checked_add(len).ok_or(Error::CorruptHash)?;
-  let bytes = raw.get(*idx..end).ok_or(Error::CorruptHash)?;
-  *idx = end;
-  Ok(bytes)
 }
 
 impl<B: KvClient + 'static> ValkeyStore<B> {

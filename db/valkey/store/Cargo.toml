@@ -15,7 +15,6 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
-anydb_ddl.workspace = true
 anydb_frame.workspace = true
 anydb_kv.workspace = true
 anydb_tuple.workspace = true
@@ -25,6 +24,7 @@ zerocopy.workspace = true
 zmij = "1.0.23"
 
 [dev-dependencies]
+anydb_ddl.workspace = true
 anydb_store.workspace = true
 
 

@@ -10,7 +10,7 @@ use anydb_ddl::{GcQueue, GcTask as DdlGcTask, valkey_version_range};
 use anydb_kv::{KvError, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
-  DEFERRED_EXPIRE_MAX, Expire, GC_RANGE_SCAN_LIMIT, GcDrain, GcTask, STRING_CHUNK_BYTES, SetCfg,
+  DEFERRED_EXPIRE_MAX, Error, Expire, GC_TASK_LEN, GcDrain, GcTask, STRING_CHUNK_BYTES, SetCfg,
   ValkeyKeyspace, ValkeyStore, chunk_key, decode_meta, gc_key, meta_key,
 };
 
@@ -97,8 +97,9 @@ fn overwrite_queues_and_drains_the_old_version() {
 
   let drain = block_on(store.drain_gc(16)).unwrap();
   assert_eq!(drain.task_cnt, 1);
-  assert!(drain.key_cnt >= 3);
-  assert!(chunk_value(&cluster, &keyspace, first, 0).is_none());
+  for idx in 0..3 {
+    assert!(chunk_value(&cluster, &keyspace, first, idx).is_none());
+  }
   assert!(chunk_value(&cluster, &keyspace, second, 0).is_some());
   assert_eq!(block_on(store.get(b"k")).unwrap(), Some(large(b'b')));
 
@@ -117,8 +118,9 @@ fn del_enqueues_gc_without_a_foreground_sweep() {
 
   let drain = block_on(store.drain_gc(8)).unwrap();
   assert_eq!(drain.task_cnt, 1);
-  assert!(drain.key_cnt >= 3);
-  assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
+  for idx in 0..3 {
+    assert!(chunk_value(&cluster, &keyspace, version, idx).is_none());
+  }
 }
 
 #[test]
@@ -198,29 +200,30 @@ fn small_version_is_reclaimed_by_one_range_destroy() {
 
   let drain = block_on(store.drain_gc(1)).unwrap();
   assert_eq!(drain.task_cnt, 1);
-  assert_eq!(drain.key_cnt, 2);
   // Every version, however small, is reclaimed by one O(1) range destroy.
   assert_eq!(cluster.destroy_li().len(), 1);
-  assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
+  for idx in 0..2 {
+    assert!(chunk_value(&cluster, &keyspace, version, idx).is_none());
+  }
   assert_eq!(block_on(store.drain_gc(1)).unwrap(), GcDrain::default());
 }
 
 #[test]
 fn large_version_is_reclaimed_by_one_range_destroy() {
   let (store, cluster, keyspace) = store();
-  let value = vec![b'a'; (GC_RANGE_SCAN_LIMIT + 1) * STRING_CHUNK_BYTES];
+  let chunk_cnt = 129_u32;
+  let value = vec![b'a'; chunk_cnt as usize * STRING_CHUNK_BYTES];
   block_on(store.set(b"k", &value, SetCfg::default())).unwrap();
   let version = version_of(&cluster, &keyspace, b"k");
   block_on(store.del(&[b"k".to_vec()])).unwrap();
 
-  // A full scan window proves the container is large: one O(1) range destroy
-  // reclaims the whole version and removes the task in a single round.
+  // One O(1) range destroy reclaims the whole version without a row pre-scan
+  // and removes the task in a single round.
   let drain = block_on(store.drain_gc(1)).unwrap();
   assert_eq!(drain.task_cnt, 1);
-  assert_eq!(drain.key_cnt, GC_RANGE_SCAN_LIMIT);
   assert_eq!(cluster.destroy_li().len(), 1);
   assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
-  assert!(chunk_value(&cluster, &keyspace, version, GC_RANGE_SCAN_LIMIT as u32).is_none());
+  assert!(chunk_value(&cluster, &keyspace, version, chunk_cnt - 1).is_none());
   assert_eq!(block_on(store.drain_gc(1)).unwrap(), GcDrain::default());
 }
 
@@ -294,21 +297,57 @@ fn flush_db_deletes_more_than_one_batch() {
 }
 
 #[test]
-fn cluster_queue_task_is_reclaimed_by_the_same_range_destroy() {
+fn gc_task_codec_carries_every_field() {
+  let task = GcTask::new(tenant(), db(), 7, 1_234);
+  let raw = task.encode();
+  assert_eq!(raw.len(), GC_TASK_LEN);
+  assert_eq!(GcTask::decode(&raw).unwrap(), task);
+  assert_eq!(task.key(), gc_key(tenant(), db(), 7));
+  // The key is the ordered index, never a second partial source of truth.
+  assert!(GcTask::decode(&raw[..GC_TASK_LEN - 1]).is_err());
+  assert!(GcTask::decode(&[raw.as_slice(), &[0_u8]].concat()).is_err());
+}
+
+#[test]
+fn corrupt_queue_value_reports_instead_of_destroying() {
   let (store, cluster, keyspace) = store();
   block_on(store.set(b"k", &large(b'a'), SetCfg::default())).unwrap();
   let version = version_of(&cluster, &keyspace, b"k");
-  let codec = cluster.codec("anydb").unwrap();
-  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let task = GcTask::new(tenant(), db(), version, 0);
+  let mut txn = block_on(begin_mock(
+    cluster.clone(),
+    cluster.codec("anydb").unwrap(),
+    TxnCfg::new(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  txn.put(&task.key(), &[0_u8; 8]).unwrap();
+  block_on(txn.commit()).unwrap();
+
+  assert!(matches!(
+    block_on(store.drain_gc(1)),
+    Err(Error::CorruptMeta)
+  ));
+  assert_eq!(cluster.destroy_li().len(), 0);
+  assert!(chunk_value(&cluster, &keyspace, version, 0).is_some());
+}
+
+#[test]
+fn ddl_queue_rows_are_not_drained_by_the_store_queue() {
+  let (store, cluster, keyspace) = store();
+  block_on(store.set(b"k", &large(b'a'), SetCfg::default())).unwrap();
+  let version = version_of(&cluster, &keyspace, b"k");
+  let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb").unwrap());
   let range = valkey_version_range(tenant().get(), db().get(), version);
   let task = DdlGcTask::valkey(version, tenant().get(), 0, db().get(), version, vec![range]);
   block_on(GcQueue::new().persist(&client, &task, TimeoutBudget::empty())).unwrap();
 
+  // The store owns the single SYS_VALKEY_GC track; a task that only lives in
+  // the cluster DDL queue is left to its owner and never destroys the version.
   let drain = block_on(store.drain_gc(4)).unwrap();
-  assert_eq!(drain.task_cnt, 1);
-  assert!(drain.key_cnt >= 3);
-  assert_eq!(cluster.destroy_li().len(), 1);
-  assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
+  assert_eq!(drain.task_cnt, 0);
+  assert_eq!(cluster.destroy_li().len(), 0);
+  assert!(chunk_value(&cluster, &keyspace, version, 0).is_some());
 }
 
 #[test]

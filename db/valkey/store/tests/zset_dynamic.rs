@@ -3,6 +3,7 @@ use core::{
   future::Future,
   pin::pin,
   slice::from_ref,
+  str,
   task::{Context, Poll, Waker},
 };
 
@@ -155,6 +156,23 @@ fn range_cfg(rev: bool) -> ZRangeCfg {
     rev,
     limit: None,
     with_score: false,
+  }
+}
+
+#[test]
+fn external_score_rows_share_the_big_endian_codec() {
+  let f = fixture();
+  // More than `INLINE_MAX_ITEMS` elements promote the set to external rows.
+  let item_li = score_li(1, 66);
+  block_on(f.store.zadd(b"z", &item_li, ZAddCfg::default())).unwrap();
+  let version = f.meta(b"z").unwrap().version;
+  let data_li = f.tag_pair_li(version, SubTag::Data);
+  assert_eq!(data_li.len(), item_li.len());
+  for (key, raw) in data_li {
+    let member = key.get(27..).unwrap();
+    let idx: usize = str::from_utf8(&member[1..]).unwrap().parse().unwrap();
+    // The primary row and the inline payload share one score encoding.
+    assert_eq!(raw, (idx as f64).to_le_bytes().to_vec());
   }
 }
 

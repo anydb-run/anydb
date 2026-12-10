@@ -117,20 +117,22 @@ pub fn hash_meta_empty() -> Vec<u8> {
 /// Whether every stored field of one live hash already expired.
 ///
 /// An inline hash is decoded directly; an external hash answers from its fixed
-/// metadata record without touching a data row.
-pub(crate) fn hash_all_expired(meta: &ValkeyMeta, now: u64) -> bool {
+/// metadata record without touching a data row. A malformed payload is a real
+/// corruption error, never an absent container.
+pub(crate) fn hash_all_expired(meta: &ValkeyMeta, now: u64) -> Result<bool> {
   if meta.kind != ValkeyType::Hash {
-    return false;
+    return Ok(false);
   }
   if hash_is_external(meta) {
-    return hash_meta_decode(meta).is_ok_and(|record| record.all_expired(now));
+    return Ok(hash_meta_decode(meta)?.all_expired(now));
   }
-  hash_inline_decode(&meta.ext_header).is_ok_and(|field_li| {
+  let field_li = hash_inline_decode(&meta.ext_header)?;
+  Ok(
     !field_li.is_empty()
       && field_li
         .iter()
-        .all(|field| field.expire_at_ms != 0 && field.expire_at_ms <= now)
-  })
+        .all(|field| field.expire_at_ms != 0 && field.expire_at_ms <= now),
+  )
 }
 
 /// Incremental change set of one hash metadata record.
@@ -221,7 +223,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let current = hash_meta_decode(&base)?;
     let mut next = current;
     let persist = i128::from(current.persist_cnt.get()) + i128::from(delta.persist_delta);
-    next.persist_cnt = U64::new(u64::try_from(persist.max(0)).map_err(|_| Error::Overflow)?);
+    next.persist_cnt = U64::new(u64::try_from(persist).map_err(|_| Error::Overflow)?);
     let drop_set: HashSet<&[u8]> = delta.drop_row_li.iter().map(Vec::as_slice).collect();
     let (mut min, mut max) = (current.min_exptime.get(), current.max_exptime.get());
     if !drop_set.is_empty() {
