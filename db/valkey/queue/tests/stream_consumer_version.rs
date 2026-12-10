@@ -280,6 +280,75 @@ fn claiming_to_a_deleted_consumer_before_recreate_keeps_it_deleted() {
 }
 
 #[test]
+fn force_claim_reclaims_a_deleted_consumer_tombstone() {
+  let Fixture { queue, .. } = setup();
+  add(&queue, b"s", 1);
+  create_group(&queue, b"s");
+  assert_eq!(read_new(&queue, b"s", "c1"), vec![StreamId::new(1, 0)]);
+  assert_eq!(group_pending(&queue, b"s"), 1);
+  assert_eq!(
+    block_on(queue.xgroup_delconsumer(b"s", b"g", b"c1")).unwrap(),
+    1
+  );
+  assert_eq!(group_pending(&queue, b"s"), 0);
+
+  // The deleted consumer leaves a group-wide tombstone whose idle time can
+  // never pass the filter, so only FORCE may reclaim it.
+  let out = block_on(queue.xclaim(
+    b"s",
+    b"g",
+    b"c2",
+    &[StreamId::new(1, 0)],
+    &XClaimCfg {
+      min_idle_ms: u64::MAX,
+      force: true,
+      ..XClaimCfg::default()
+    },
+  ))
+  .unwrap();
+  assert_eq!(
+    out.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+    vec![StreamId::new(1, 0)]
+  );
+  assert_eq!(consumer_pending(&queue, b"s", b"c2"), 1);
+  assert_eq!(group_pending(&queue, b"s"), 1);
+}
+
+#[test]
+fn force_claim_reclaims_a_recreated_consumer_tombstone() {
+  let Fixture { queue, .. } = setup();
+  add(&queue, b"s", 1);
+  create_group(&queue, b"s");
+  assert_eq!(read_new(&queue, b"s", "c1"), vec![StreamId::new(1, 0)]);
+  assert_eq!(
+    block_on(queue.xgroup_delconsumer(b"s", b"g", b"c1")).unwrap(),
+    1
+  );
+  // The rebuilt consumer carries a fresh PEL index version, so the old row is
+  // still a tombstone despite the matching consumer name.
+  assert!(block_on(queue.xgroup_createconsumer(b"s", b"g", b"c1")).unwrap());
+
+  let out = block_on(queue.xclaim(
+    b"s",
+    b"g",
+    b"c1",
+    &[StreamId::new(1, 0)],
+    &XClaimCfg {
+      min_idle_ms: u64::MAX,
+      force: true,
+      ..XClaimCfg::default()
+    },
+  ))
+  .unwrap();
+  assert_eq!(
+    out.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+    vec![StreamId::new(1, 0)]
+  );
+  assert_eq!(consumer_pending(&queue, b"s", b"c1"), 1);
+  assert_eq!(group_pending(&queue, b"s"), 1);
+}
+
+#[test]
 fn pending_tombstone_cleanup_conflicts_with_an_in_flight_del() {
   let fixture = setup();
   let queue = &fixture.queue;

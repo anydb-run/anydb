@@ -425,7 +425,14 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       version: arg.group_version,
       group: arg.group,
     };
-    let Some(pending) = row.pending else {
+    let mut pending = row.pending;
+    if pending.is_some() && matches!(arg.owner_state, OwnerState::Tombstone) {
+      // The recorded owner consumer was deleted, so the group-wide row is a
+      // tombstone: it is logically absent and is removed before the claim.
+      self.pel_delete_group(ctx, arg.group_version, arg.group, arg.id)?;
+      pending = None;
+    }
+    let Some(pending) = pending else {
       if !arg.force {
         return Ok(ClaimOutcome::Skipped);
       }
@@ -462,27 +469,28 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if idle < arg.min_idle_ms {
       return Ok(ClaimOutcome::Skipped);
     }
-    let owner_ref = match arg.owner_state {
-      OwnerState::Tombstone => {
-        // The recorded consumer version is gone, so the pending row is stale and
-        // may neither be claimed nor reported; only the group-wide row is left.
-        self.pel_delete_group(ctx, arg.group_version, arg.group, arg.id)?;
-        return Ok(ClaimOutcome::Skipped);
-      }
-      OwnerState::Acting => ConsumerRef {
-        version: self.consumer_slot_version(ctx, slot).await?,
-        consumer: arg.consumer,
-      },
-      OwnerState::Live(version) => ConsumerRef {
-        version,
-        consumer: pending.consumer.as_slice(),
-      },
+    // A live pending row is owned either by the acting consumer or by a live
+    // peer; a tombstone was folded into the missing-row path above.
+    let (owner_ref, owner_is_acting) = if let OwnerState::Live(version) = arg.owner_state {
+      (
+        ConsumerRef {
+          version,
+          consumer: pending.consumer.as_slice(),
+        },
+        false,
+      )
+    } else {
+      (
+        ConsumerRef {
+          version: self.consumer_slot_version(ctx, slot).await?,
+          consumer: arg.consumer,
+        },
+        true,
+      )
     };
-    let owner_is_acting = matches!(arg.owner_state, OwnerState::Acting);
     let Some(entry) = row.entry else {
-      // The entry row is gone, so the pending row is dropped. A live owner also
-      // loses one pending count; a stale owner was already deducted when its
-      // consumer was deleted.
+      // The entry row is gone, so the pending row is dropped and the owner,
+      // either the acting consumer or a live peer, loses one pending count.
       self.pel_delete(ctx, group_ref, owner_ref, arg.id)?;
       add_consumer_delta(delta, pending.consumer.as_slice(), -1);
       group_meta.pel_cnt = group_meta.pel_cnt.saturating_sub(1);
