@@ -283,6 +283,10 @@ impl PluginHost for ContribHost {
     self.registry.set_guc(name, value);
     Ok(())
   }
+
+  fn is_aborted(&self) -> bool {
+    false
+  }
 }
 
 fn is_create_function(sql: &str) -> bool {

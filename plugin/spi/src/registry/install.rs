@@ -173,9 +173,13 @@ impl PluginRegistry {
     }
     for req in &manifest.require_li {
       let req_key = normalize_ext_name(req);
-      let present = self
-        .target_state(target)
-        .is_some_and(|state| state.installed_map.contains_key(&req_key));
+      // A scope install also sees the core-wide preinstalled view, so a
+      // preinstalled prerequisite is already satisfied and must not be
+      // installed a second time under CASCADE.
+      let present = match target {
+        PluginTarget::Preinstalled => self.preinstalled.installed_map.contains_key(&req_key),
+        PluginTarget::Scope(scope) => self.is_installed_in(scope, &req_key),
+      };
       if !present {
         if opt.cascade {
           self.install_builtin_inner(

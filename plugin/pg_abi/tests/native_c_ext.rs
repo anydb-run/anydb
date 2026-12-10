@@ -79,6 +79,10 @@ impl PluginHost for MockSqlHost {
     self.registry.set_guc(name, value);
     Ok(())
   }
+
+  fn is_aborted(&self) -> bool {
+    false
+  }
 }
 
 fn parse_fixture_create_fn(
@@ -498,8 +502,8 @@ fn native_calls_restore_the_calling_session_guc() -> Result<(), Box<dyn StdError
   map_a.insert(String::from("c_ext_fixture.multiplier"), String::from("3"));
   let mut map_b = HashMap::default();
   map_b.insert(String::from("c_ext_fixture.multiplier"), String::from("7"));
-  let mut host_a = LocalPluginCallCtx::new(Some(&mut map_a));
-  let mut host_b = LocalPluginCallCtx::new(Some(&mut map_b));
+  let mut host_a = LocalPluginCallCtx::new(Some(&mut map_a), None);
+  let mut host_b = LocalPluginCallCtx::new(Some(&mut map_b), None);
   let arg_li = [OwnedDatum::Int4(1), OwnedDatum::Int4(2)];
 
   assert_eq!(
@@ -567,7 +571,7 @@ fn c_set_config_option_updates_the_host_guc() -> Result<(), Box<dyn StdError>> {
   )?;
   let mut map = HashMap::default();
   map.insert(String::from("c_ext_fixture.multiplier"), String::from("3"));
-  let mut host = LocalPluginCallCtx::new(Some(&mut map));
+  let mut host = LocalPluginCallCtx::new(Some(&mut map), None);
 
   set_fn
     .eval_scalar(&[OwnedDatum::Int4(7)], &mut host)

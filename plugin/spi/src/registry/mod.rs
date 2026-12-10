@@ -181,16 +181,8 @@ impl PluginRegistry {
     }
   }
 
-  /// Looks up one function overload list in `scope`, then in the preinstalled view.
-  fn func_cand_li(&self, scope: PluginScope, key: &str) -> Option<&Vec<PluginFuncDef>> {
-    self
-      .state_in(scope)
-      .and_then(|state| state.func_map.get(key))
-      .or_else(|| self.preinstalled.func_map.get(key))
-  }
-
   /// Registers an available built-in Rust [`PgPlugin`] provider, capturing its descriptor once.
-  pub fn register_builtin(&mut self, plugin: &dyn PgPlugin) {
+  pub fn register_builtin<P: PgPlugin + ?Sized>(&mut self, plugin: &P) {
     self.register_spec(plugin.spec());
   }
 
@@ -334,8 +326,24 @@ impl PluginRegistry {
   }
 
   /// Direct mutable access to the active GUC map for building [`crate::LocalPluginCallCtx`].
+  ///
+  /// Preinstalled defaults fill every key the active scope has not overridden
+  /// yet, so a caller holding only the mutable map still sees the core-wide
+  /// extension settings.
   pub fn guc_map_mut(&mut self) -> &mut HashMap<String, String> {
-    &mut self.state_mut().guc_map
+    let scope = self.active_scope;
+    let preinstalled = &self.preinstalled.guc_map;
+    let state = self
+      .db_map
+      .entry(scope)
+      .or_insert_with(|| DbPluginState::new(scope));
+    for (key, value) in preinstalled {
+      state
+        .guc_map
+        .entry(key.clone())
+        .or_insert_with(|| value.clone());
+    }
+    &mut state.guc_map
   }
 
   /// Captures the exact objects of one explicitly installed extension inside `scope`.

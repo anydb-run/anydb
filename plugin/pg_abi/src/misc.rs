@@ -3,22 +3,32 @@
 //! sorting and cooperative interrupt delivery.
 
 use core::{
-  cell::Cell,
   ffi::{c_char, c_int, c_uint, c_void},
   mem::size_of,
   ptr::{copy_nonoverlapping, null_mut, read_unaligned, write_unaligned},
   slice,
 };
 
-use anydb_pg_err::{SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_QUERY_CANCELED};
+use anydb_pg_err::{
+  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_QUERY_CANCELED, SQLSTATE_STATEMENT_TOO_COMPLEX,
+};
 
 use crate::{
   array::PgArrayHeader,
   error_shim::{raise_error, raise_now},
   ffi::ffi_guard,
   memctx::{palloc, palloc0, repalloc},
+  spi_shim::active_host_is_aborted,
   stringinfo::{StringInfoData, append_binary_string_info, init_string_info},
 };
+
+/// Maximum C call-chain stack growth before `check_stack_depth` aborts.
+const STACK_DEPTH_LIMIT: usize = 2 * 1024 * 1024;
+
+unsafe extern "C" {
+  /// Outermost C trampoline frame address recorded for the active call chain.
+  fn anydb_abi_stack_base() -> usize;
+}
 
 /// Mirrors the head of PostgreSQL `local_relopts` (`access/reloptions.h`).
 #[repr(C)]
@@ -269,48 +279,39 @@ pub unsafe extern "C" fn pg_qsort(
   });
 }
 
-/// Exported PostgreSQL `check_stack_depth`; AnyDB sessions are bounded by the executor.
+/// Exported PostgreSQL `check_stack_depth`: rejects runaway C recursion.
+///
+/// The outermost C trampoline records the stack base of the active call chain,
+/// so the check measures the real C nesting depth instead of the Rust caller
+/// depth.
 #[unsafe(export_name = "check_stack_depth")]
 pub extern "C" fn check_stack_depth() {
-  ffi_guard((), || {});
-}
-
-thread_local! {
-  /// Pending cooperative cancellation for the current worker core.
-  static INTERRUPT_PENDING: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Requests cancellation of the current core's native extension work.
-///
-/// The next `ProcessInterrupts` call raises `query_canceled`, matching the
-/// behaviour of `CHECK_FOR_INTERRUPTS` inside a PostgreSQL backend.
-pub fn request_interrupt() {
-  INTERRUPT_PENDING.with(|pending| pending.set(true));
-}
-
-/// Clears a pending cancellation before a new statement starts.
-pub fn clear_interrupt() {
-  INTERRUPT_PENDING.with(|pending| pending.set(false));
-}
-
-/// Whether the current core has a pending cancellation.
-#[must_use]
-pub fn interrupt_pending() -> bool {
-  INTERRUPT_PENDING.with(Cell::get)
+  ffi_guard((), || {
+    // SAFETY: The C trampoline owns the thread-local base for the active chain.
+    let base = unsafe { anydb_abi_stack_base() };
+    if base == 0 {
+      return;
+    }
+    let marker = 0u8;
+    let frame = (&raw const marker).addr();
+    if base.abs_diff(frame) > STACK_DEPTH_LIMIT {
+      // SAFETY: Raised inside the enclosing C trampoline frame.
+      raise_now(SQLSTATE_STATEMENT_TOO_COMPLEX, "stack depth limit exceeded");
+    }
+  });
 }
 
 /// Exported PostgreSQL `ProcessInterrupts`.
 ///
-/// Raises `query_canceled` when a cancellation was requested on this core and
-/// returns normally otherwise, so extension polling loops observe a real
-/// abort instead of an unconditional no-op stub.
+/// The C trampoline keeps `InterruptPending` set while a `PluginHost` is
+/// mounted, so extension polling loops reach this function. It raises
+/// `query_canceled` only when the active host reports a real cancellation.
 #[unsafe(export_name = "ProcessInterrupts")]
 pub extern "C" fn process_interrupts() {
   ffi_guard((), || {
-    if !interrupt_pending() {
+    if !active_host_is_aborted() {
       return;
     }
-    clear_interrupt();
     // SAFETY: Raised inside the enclosing C trampoline frame.
     raise_now(
       SQLSTATE_QUERY_CANCELED,
@@ -320,6 +321,9 @@ pub extern "C" fn process_interrupts() {
 }
 
 /// Exported PostgreSQL `generic_restriction_selectivity`: returns the caller default.
+///
+/// `ltree` calls it from its restriction estimator; AnyDB carries no per-type
+/// statistics here, so the estimator's own default is the only accurate value.
 ///
 /// # Safety
 /// All pointer arguments are accepted for ABI compatibility and are not dereferenced.
@@ -337,8 +341,12 @@ pub unsafe extern "C" fn generic_restriction_selectivity(
 
 /// Exported PostgreSQL `has_fn_opclass_options`.
 ///
+/// AnyDB indexes carry no per-opclass GIST options, so `ltree`'s
+/// `PG_HAS_OPCLASS_OPTIONS()` macro must observe `false` and fall back to its
+/// compiled-in signature length.
+///
 /// # Safety
-/// `_flinfo` is accepted for ABI compatibility.
+/// `_flinfo` is accepted for ABI compatibility and is not dereferenced.
 #[unsafe(export_name = "has_fn_opclass_options")]
 pub unsafe extern "C" fn has_fn_opclass_options(_flinfo: *mut c_void) -> bool {
   ffi_guard(false, || false)
@@ -346,14 +354,20 @@ pub unsafe extern "C" fn has_fn_opclass_options(_flinfo: *mut c_void) -> bool {
 
 /// Exported PostgreSQL `get_fn_opclass_options`.
 ///
+/// Paired with [`has_fn_opclass_options`]: it always reports no option block.
+///
 /// # Safety
-/// `_flinfo` is accepted for ABI compatibility.
+/// `_flinfo` is accepted for ABI compatibility and is not dereferenced.
 #[unsafe(export_name = "get_fn_opclass_options")]
 pub unsafe extern "C" fn get_fn_opclass_options(_flinfo: *mut c_void) -> *mut c_void {
   ffi_guard(null_mut(), null_mut)
 }
 
 /// Exported PostgreSQL `init_local_reloptions`.
+///
+/// `ltree` registers its GIST signature length through this entry point; the
+/// returned `local_relopts` header is zeroed and sized so later option
+/// registration stays ABI-safe even though AnyDB stores no reloptions.
 ///
 /// # Safety
 /// `relopts` must point to a writable `local_relopts`.
@@ -373,6 +387,10 @@ pub unsafe extern "C" fn init_local_reloptions(relopts: *mut c_void, relopt_stru
 
 /// Exported PostgreSQL `add_local_int_reloption`.
 ///
+/// `ltree` declares `siglen` here. AnyDB does not persist reloptions, so the
+/// option is accepted without recording it; callers fall back to the declared
+/// default at use sites.
+///
 /// # Safety
 /// All arguments are accepted for ABI compatibility; `relopts` is not dereferenced.
 #[unsafe(export_name = "add_local_int_reloption")]
@@ -390,8 +408,12 @@ pub unsafe extern "C" fn add_local_int_reloption(
 
 /// Exported PostgreSQL `register_reloptions_validator`.
 ///
+/// The companion of [`add_local_int_reloption`]: no option value exists to
+/// validate, so the validator is accepted and never invoked.
+///
 /// # Safety
-/// Both pointer arguments are accepted for ABI compatibility.
+/// Both pointer arguments are accepted for ABI compatibility and are not
+/// dereferenced.
 #[unsafe(export_name = "register_reloptions_validator")]
 pub unsafe extern "C" fn register_reloptions_validator(
   _relopts: *mut c_void,

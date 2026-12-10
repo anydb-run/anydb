@@ -53,9 +53,9 @@ impl<'a> PluginCatalogView<'a> {
     self.reg.resolve_type(name)
   }
 
-  /// Resolves one index access method.
+  /// Resolves one index access method, merging opclasses from every visible view.
   #[inline]
-  pub fn index_am(&self, name: &str) -> Option<&PluginIndexAmDef> {
+  pub fn index_am(&self, name: &str) -> Option<PluginIndexAmDef> {
     self.reg.index_am(name)
   }
 

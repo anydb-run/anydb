@@ -1,7 +1,7 @@
 //! Thread-safe Rust-as-config plugin recipes populated per worker core.
 
 use core::fmt;
-use std::{path::PathBuf, rc::Rc};
+use std::path::PathBuf;
 
 use crate::{
   def::{
@@ -112,8 +112,11 @@ pub trait PgPlugin {
   fn spec(&self) -> PluginSpec;
 }
 
-/// Thread-safe factory producing a single-core `!Send` plugin instance on each worker thread.
-pub type PluginFactory = Box<dyn Fn() -> Rc<dyn PgPlugin> + Send + Sync>;
+/// Thread-safe factory producing one plugin descriptor per worker core.
+///
+/// Capturing the descriptor directly removes the intermediate `Rc<dyn PgPlugin>`
+/// allocation; the plugin value only lives inside the factory closure.
+pub type PluginFactory = Box<dyn Fn() -> PluginSpec + Send + Sync>;
 
 struct PluginEntry {
   factory: PluginFactory,
@@ -165,7 +168,7 @@ impl PluginSet {
     P: PgPlugin + Clone + Send + Sync + 'static,
   {
     self.entry_li.push(PluginEntry {
-      factory: Box::new(move || Rc::new(plugin.clone())),
+      factory: Box::new(move || plugin.spec()),
       auto_install: false,
     });
     self
@@ -178,7 +181,7 @@ impl PluginSet {
     P: PgPlugin + Clone + Send + Sync + 'static,
   {
     self.entry_li.push(PluginEntry {
-      factory: Box::new(move || Rc::new(plugin.clone())),
+      factory: Box::new(move || plugin.spec()),
       auto_install: true,
     });
     self
@@ -192,7 +195,7 @@ impl PluginSet {
     F: Fn() -> P + Send + Sync + 'static,
   {
     self.entry_li.push(PluginEntry {
-      factory: Box::new(move || Rc::new(factory())),
+      factory: Box::new(move || factory().spec()),
       auto_install: false,
     });
     self
@@ -206,7 +209,7 @@ impl PluginSet {
     F: Fn() -> P + Send + Sync + 'static,
   {
     self.entry_li.push(PluginEntry {
-      factory: Box::new(move || Rc::new(factory())),
+      factory: Box::new(move || factory().spec()),
       auto_install: true,
     });
     self
@@ -260,8 +263,7 @@ impl PluginSet {
   pub fn populate(&self, registry: &mut PluginRegistry) -> Result<()> {
     let mut auto_name_li = Vec::new();
     for entry in &self.entry_li {
-      let plugin = (entry.factory)();
-      let spec = plugin.spec();
+      let spec = (entry.factory)();
       let name = normalize_ext_name(&spec.manifest.name);
       if entry.auto_install {
         auto_name_li.push(name);

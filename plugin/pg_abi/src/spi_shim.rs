@@ -61,6 +61,8 @@ pub const SPI_ERROR_ARGUMENT: c_int = -6;
 
 unsafe extern "C" {
   fn anydb_abi_set_spi_state(processed: u64, tuptable: *mut c_void, result: c_int);
+  fn anydb_abi_host_enter();
+  fn anydb_abi_host_leave();
 }
 
 /// Mirrors the public PostgreSQL 19 `SPITupleTable` prefix (`executor/spi.h`).
@@ -112,6 +114,24 @@ thread_local! {
   static SPI_CTX: RefCell<Option<ActiveSpiState>> = const { RefCell::new(None) };
 }
 
+/// Whether the [`PluginHost`] mounted for the current C call reports cancellation.
+///
+/// `ProcessInterrupts` polls this on every `CHECK_FOR_INTERRUPTS`, so the
+/// answer must come from the same host that owns the running statement.
+#[must_use]
+pub(crate) fn active_host_is_aborted() -> bool {
+  let host_ptr = SPI_CTX.with(|cell| cell.borrow().as_ref().map(|state| state.host_ptr));
+  let Some(host_ptr) = host_ptr else {
+    return false;
+  };
+  if host_ptr.is_null() {
+    return false;
+  }
+  // SAFETY: `SpiHostGuard` keeps the borrowed host alive for the whole C call.
+  let host: &mut &mut dyn PluginHost = unsafe { &mut *host_ptr.cast::<&mut dyn PluginHost>() };
+  (**host).is_aborted()
+}
+
 /// Forwards a GUC change made inside C extension code to the active SQL host.
 pub(crate) fn notify_host_guc(name: &str, value: &str) {
   let host_ptr = SPI_CTX.with(|cell| cell.borrow().as_ref().map(|state| state.host_ptr));
@@ -144,6 +164,9 @@ impl<'a> SpiHostGuard<'a> {
         tuptable_li: Vec::new(),
       })
     });
+    // SAFETY: The C trampoline only increments its thread-local host depth so a
+    // nested call keeps `InterruptPending` set.
+    unsafe { anydb_abi_host_enter() };
     Self {
       _marker: PhantomData,
       prev,
@@ -153,6 +176,8 @@ impl<'a> SpiHostGuard<'a> {
 
 impl Drop for SpiHostGuard<'_> {
   fn drop(&mut self) {
+    // SAFETY: Balances the matching enter issued by `SpiHostGuard::enter`.
+    unsafe { anydb_abi_host_leave() };
     let prev = self.prev.take();
     let old = SPI_CTX.with(|cell| cell.borrow_mut().take());
     if let Some(old) = old {

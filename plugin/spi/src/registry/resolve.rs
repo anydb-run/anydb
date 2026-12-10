@@ -73,23 +73,101 @@ impl PluginRegistry {
     [self.state_in(scope), Some(&self.preinstalled)]
   }
 
+  /// Function overloads of `key` in `scope`, explicit view first.
+  ///
+  /// An overload already contributed by the explicit view is skipped in the
+  /// preinstalled view, while non-conflicting overloads of the same name stay
+  /// visible.
+  fn func_cand_iter<'a>(
+    &'a self,
+    scope: PluginScope,
+    key: &str,
+  ) -> impl Iterator<Item = &'a PluginFuncDef> + 'a {
+    let explicit = self
+      .state_in(scope)
+      .and_then(|state| state.func_map.get(key));
+    let preinstalled = self.preinstalled.func_map.get(key);
+    explicit
+      .into_iter()
+      .flat_map(|cand_li| cand_li.iter())
+      .chain(preinstalled.into_iter().flat_map(move |cand_li| {
+        cand_li.iter().filter(move |func| {
+          explicit.is_none_or(|existing_li| {
+            !existing_li
+              .iter()
+              .any(|existing| same_overload(existing, func))
+          })
+        })
+      }))
+  }
+
+  /// Operator overloads of `symbol` in `scope`, explicit view first.
+  ///
+  /// Matching operand types are deduplicated across views while unrelated
+  /// overloads from the preinstalled view stay visible.
+  fn op_cand_iter<'a>(
+    &'a self,
+    scope: PluginScope,
+    symbol: &str,
+  ) -> impl Iterator<Item = &'a PluginOpDef> + 'a {
+    let explicit = self
+      .state_in(scope)
+      .and_then(|state| state.op_map.get(symbol));
+    let preinstalled = self.preinstalled.op_map.get(symbol);
+    explicit
+      .into_iter()
+      .flat_map(|cand_li| cand_li.iter())
+      .chain(preinstalled.into_iter().flat_map(move |cand_li| {
+        cand_li.iter().filter(move |op| {
+          explicit.is_none_or(|existing_li| {
+            !existing_li
+              .iter()
+              .any(|existing| existing.left_ty == op.left_ty && existing.right_ty == op.right_ty)
+          })
+        })
+      }))
+  }
+
   /// Looks up a registered custom index access method in the active database.
-  pub fn index_am(&self, name: &str) -> Option<&PluginIndexAmDef> {
+  pub fn index_am(&self, name: &str) -> Option<PluginIndexAmDef> {
     self.index_am_in(self.active_scope(), name)
   }
 
   /// Looks up a registered custom index access method in `scope` or preinstalled view.
-  pub fn index_am_in(&self, scope: PluginScope, name: &str) -> Option<&PluginIndexAmDef> {
+  ///
+  /// Opclasses contributed by both views for the same access method are merged,
+  /// with explicit opclasses first and preinstalled opclasses appended.
+  pub fn index_am_in(&self, scope: PluginScope, name: &str) -> Option<PluginIndexAmDef> {
     let key = ascii_lower(name);
-    self
+    let explicit = self
       .state_in(scope)
-      .and_then(|state| state.index_am_map.get(key.as_ref()))
-      .or_else(|| self.preinstalled.index_am_map.get(key.as_ref()))
+      .and_then(|state| state.index_am_map.get(key.as_ref()));
+    let preinstalled = self.preinstalled.index_am_map.get(key.as_ref());
+    match (explicit, preinstalled) {
+      (None, None) => None,
+      (Some(am), None) | (None, Some(am)) => Some(am.clone()),
+      (Some(am), Some(pre)) => {
+        let mut opclass_li = am.opclass_li.clone();
+        for opclass in pre.opclass_li.iter() {
+          if !opclass_li.contains(opclass) {
+            opclass_li.to_mut().push(opclass.clone());
+          }
+        }
+        Some(PluginIndexAmDef {
+          name: am.name.clone(),
+          opclass_li,
+        })
+      }
+    }
   }
 
   /// Returns whether a custom index access method is currently registered.
   pub fn has_index_am(&self, name: &str) -> bool {
-    self.index_am(name).is_some()
+    let key = ascii_lower(name);
+    self
+      .state()
+      .is_some_and(|state| state.index_am_map.contains_key(key.as_ref()))
+      || self.preinstalled.index_am_map.contains_key(key.as_ref())
   }
 
   /// Looks up the registered definition of a custom GUC.
@@ -107,23 +185,28 @@ impl PluginRegistry {
   }
 
   /// Iterates every registered custom GUC definition visible in the active database.
+  ///
+  /// The explicit view wins over the preinstalled view for the same key without
+  /// materializing a temporary vector.
   pub fn guc_def_iter(&self) -> impl Iterator<Item = &PluginGucDef> {
-    let mut out: Vec<&PluginGucDef> = Vec::new();
-    for state in self
-      .scope_view_li(self.active_scope())
+    let explicit = self.state();
+    let preinstalled = &self.preinstalled;
+    explicit
       .into_iter()
-      .flatten()
-    {
-      for guc in state.guc_def_map.values() {
-        if !out.iter().any(|existing| existing.name == guc.name) {
-          out.push(guc);
-        }
-      }
-    }
-    out.into_iter()
+      .flat_map(|state| state.guc_def_map.values())
+      .chain(
+        preinstalled
+          .guc_def_map
+          .iter()
+          .filter_map(move |(key, guc)| {
+            explicit
+              .is_none_or(|state| !state.guc_def_map.contains_key(key))
+              .then_some(guc)
+          }),
+      )
   }
 
-  /// Looks up a single explicitly installed extension record by name.
+  /// Looks up a single installed extension record visible in the active database.
   pub fn installed(&self, name: &str) -> Option<&InstalledExtension> {
     self.installed_in(self.active_scope(), name)
   }
@@ -149,15 +232,16 @@ impl PluginRegistry {
     arg_cnt: usize,
   ) -> Option<&PluginFuncDef> {
     let key = func_key(name);
-    let cand_li = self.func_cand_li(scope, key.as_ref())?;
-    cand_li
-      .iter()
-      .find(|func| func.arg_ty_li.len() == arg_cnt)
-      .or_else(|| {
-        cand_li
-          .iter()
-          .find(|func| func.variadic && arg_cnt >= func.arg_ty_li.len())
-      })
+    let mut variadic = None;
+    for func in self.func_cand_iter(scope, key.as_ref()) {
+      if func.arg_ty_li.len() == arg_cnt {
+        return Some(func);
+      }
+      if variadic.is_none() && func.variadic && arg_cnt >= func.arg_ty_li.len() {
+        variadic = Some(func);
+      }
+    }
+    variadic
   }
 
   /// Resolves a plugin function by exact argument types in the active database.
@@ -173,9 +257,8 @@ impl PluginRegistry {
     arg_ty_li: &[SqlType],
   ) -> Option<&PluginFuncDef> {
     let key = func_key(name);
-    let cand_li = self.func_cand_li(scope, key.as_ref())?;
     let mut best: Option<(u32, &PluginFuncDef)> = None;
-    for func in cand_li {
+    for func in self.func_cand_iter(scope, key.as_ref()) {
       let Some(score) = func_match_score(arg_ty_li, func) else {
         continue;
       };
@@ -204,49 +287,16 @@ impl PluginRegistry {
     left_ty: Option<SqlType>,
     right_ty: SqlType,
   ) -> Option<&PluginOpDef> {
-    let cand_li = self
-      .state_in(scope)
-      .and_then(|state| state.op_map.get(symbol))
-      .or_else(|| self.preinstalled.op_map.get(symbol))?;
-    cand_li
-      .iter()
-      .find(|op| op.left_ty == left_ty && op.right_ty == right_ty)
-      .or_else(|| {
-        if left_ty == Some(SqlType::Unknown) || right_ty == SqlType::Unknown {
-          let norm_left = left_ty.map(|ty| {
-            if ty == SqlType::Unknown {
-              SqlType::Text
-            } else {
-              ty
-            }
-          });
-          let norm_right = if right_ty == SqlType::Unknown {
-            SqlType::Text
-          } else {
-            right_ty
-          };
-          cand_li
-            .iter()
-            .find(|op| op.left_ty == norm_left && op.right_ty == norm_right)
-        } else {
-          None
-        }
-      })
-      .or_else(|| {
-        cand_li
-          .iter()
-          .find(|op| op.left_ty == left_ty && op.right_ty == SqlType::AnyElement)
-      })
-      .or_else(|| {
-        cand_li
-          .iter()
-          .find(|op| op.left_ty == Some(SqlType::AnyElement) && op.right_ty == right_ty)
-      })
-      .or_else(|| {
-        cand_li
-          .iter()
-          .find(|op| op.left_ty == Some(SqlType::AnyElement) && op.right_ty == SqlType::AnyElement)
-      })
+    let mut best: Option<(u8, &PluginOpDef)> = None;
+    for op in self.op_cand_iter(scope, symbol) {
+      let Some(rank) = op_match_rank(op, left_ty, right_ty) else {
+        continue;
+      };
+      if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+        best = Some((rank, op));
+      }
+    }
+    best.map(|(_, op)| op)
   }
 
   /// Resolves a custom type registered by an installed extension in the active database.
@@ -265,38 +315,47 @@ impl PluginRegistry {
 
   /// Borrows every installed extension record visible in the active database.
   pub fn installed_iter(&self) -> impl Iterator<Item = &InstalledExtension> {
-    let mut out: Vec<&InstalledExtension> = Vec::new();
-    for state in self
-      .scope_view_li(self.active_scope())
+    let explicit = self.state();
+    let preinstalled = &self.preinstalled;
+    explicit
       .into_iter()
-      .flatten()
-    {
-      for ext in state.installed_map.values() {
-        if !out.iter().any(|existing| existing.name == ext.name) {
-          out.push(ext);
-        }
-      }
-    }
-    out.into_iter()
+      .flat_map(|state| state.installed_map.values())
+      .chain(
+        preinstalled
+          .installed_map
+          .iter()
+          .filter_map(move |(key, ext)| {
+            explicit
+              .is_none_or(|state| !state.installed_map.contains_key(key))
+              .then_some(ext)
+          }),
+      )
   }
 
   /// Borrows every registered function overload visible in the active database.
   pub fn func_iter(&self) -> impl Iterator<Item = &PluginFuncDef> {
-    let mut out: Vec<&PluginFuncDef> = Vec::new();
-    for state in self
-      .scope_view_li(self.active_scope())
+    let explicit = self.state();
+    let preinstalled = &self.preinstalled;
+    explicit
       .into_iter()
+      .flat_map(|state| state.func_map.values())
       .flatten()
-    {
-      for cand_li in state.func_map.values() {
-        for func in cand_li {
-          if !out.iter().any(|existing| same_overload(existing, func)) {
-            out.push(func);
-          }
-        }
-      }
-    }
-    out.into_iter()
+      .chain(
+        preinstalled
+          .func_map
+          .iter()
+          .flat_map(move |(key, cand_li)| {
+            cand_li.iter().filter(move |func| {
+              explicit.is_none_or(|state| {
+                state.func_map.get(key).is_none_or(|existing_li| {
+                  !existing_li
+                    .iter()
+                    .any(|existing| same_overload(existing, func))
+                })
+              })
+            })
+          }),
+      )
   }
 
   /// Lists every installed extension sorted by OID (`pg_extension`).
@@ -360,14 +419,26 @@ impl PluginRegistry {
   }
 
   /// Lists every registered plugin function visible inside `scope`.
+  ///
+  /// Preinstalled overloads are deduplicated against the explicit view with a
+  /// hash lookup per name instead of a linear scan over the growing result.
   pub fn all_func_li_in(&self, scope: PluginScope) -> Vec<PluginFuncDef> {
+    let explicit = self.state_in(scope);
     let mut out: Vec<PluginFuncDef> = Vec::new();
-    for state in self.scope_view_li(scope).into_iter().flatten() {
+    if let Some(state) = explicit {
       for cand_li in state.func_map.values() {
-        for func in cand_li {
-          if !out.iter().any(|existing| same_overload(existing, func)) {
-            out.push(func.clone());
-          }
+        out.extend(cand_li.iter().cloned());
+      }
+    }
+    for (key, cand_li) in &self.preinstalled.func_map {
+      let existing_li = explicit.and_then(|state| state.func_map.get(key));
+      for func in cand_li {
+        if existing_li.is_none_or(|existing_li| {
+          !existing_li
+            .iter()
+            .any(|existing| same_overload(existing, func))
+        }) {
+          out.push(func.clone());
         }
       }
     }
@@ -398,6 +469,43 @@ impl PluginRegistry {
 /// Whether two function definitions name the same overload.
 fn same_overload(left: &PluginFuncDef, right: &PluginFuncDef) -> bool {
   left.name == right.name && left.arg_ty_li == right.arg_ty_li && left.variadic == right.variadic
+}
+
+/// Match priority of one operator overload; `None` means no match.
+///
+/// Lower ranks bind first: exact operand types, `Unknown` normalization, then
+/// widening to `AnyElement` on either side.
+fn op_match_rank(op: &PluginOpDef, left_ty: Option<SqlType>, right_ty: SqlType) -> Option<u8> {
+  if op.left_ty == left_ty && op.right_ty == right_ty {
+    return Some(0);
+  }
+  if left_ty == Some(SqlType::Unknown) || right_ty == SqlType::Unknown {
+    let norm_left = left_ty.map(|ty| {
+      if ty == SqlType::Unknown {
+        SqlType::Text
+      } else {
+        ty
+      }
+    });
+    let norm_right = if right_ty == SqlType::Unknown {
+      SqlType::Text
+    } else {
+      right_ty
+    };
+    if op.left_ty == norm_left && op.right_ty == norm_right {
+      return Some(1);
+    }
+  }
+  if op.left_ty == left_ty && op.right_ty == SqlType::AnyElement {
+    return Some(2);
+  }
+  if op.left_ty == Some(SqlType::AnyElement) && op.right_ty == right_ty {
+    return Some(3);
+  }
+  if op.left_ty == Some(SqlType::AnyElement) && op.right_ty == SqlType::AnyElement {
+    return Some(4);
+  }
+  None
 }
 
 /// Scores how well `actual_li` matches one function signature; `None` means no match.

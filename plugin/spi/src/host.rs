@@ -8,6 +8,7 @@ use core::result::Result as StdResult;
 use std::borrow::Cow;
 
 use anydb_base::{SQLSTATE_FEATURE_NOT_SUPPORTED, SqlDiag};
+use hio_sync::AbortToken;
 use ihash::HashMap;
 
 use crate::def::{PluginSqlResult, ascii_lower};
@@ -40,6 +41,12 @@ pub trait PluginHost {
 
   /// Writes a session GUC setting.
   fn set_guc(&mut self, name: &str, value: &str) -> Result<()>;
+
+  /// Whether the statement owning this call has been cancelled.
+  ///
+  /// Native extension polling loops call it through `ProcessInterrupts`, and a
+  /// `true` result becomes `query_canceled`.
+  fn is_aborted(&self) -> bool;
 }
 
 /// Default lightweight [`PluginHost`] backed by an in-memory GUC map when no SQL host is active.
@@ -49,12 +56,16 @@ pub trait PluginHost {
 #[derive(Debug, Default)]
 pub struct LocalPluginCallCtx<'a> {
   guc_map: Option<&'a mut HashMap<String, String>>,
+  abort: Option<&'a AbortToken>,
 }
 
 impl<'a> LocalPluginCallCtx<'a> {
-  /// Wraps an optional mutable GUC map.
-  pub const fn new(guc_map: Option<&'a mut HashMap<String, String>>) -> Self {
-    Self { guc_map }
+  /// Wraps an optional mutable GUC map and cancellation token.
+  pub const fn new(
+    guc_map: Option<&'a mut HashMap<String, String>>,
+    abort: Option<&'a AbortToken>,
+  ) -> Self {
+    Self { guc_map, abort }
   }
 }
 
@@ -87,5 +98,9 @@ impl PluginHost for LocalPluginCallCtx<'_> {
       SQLSTATE_FEATURE_NOT_SUPPORTED,
       "SPI SQL execution requires an active SQL session host",
     ))
+  }
+
+  fn is_aborted(&self) -> bool {
+    self.abort.is_some_and(AbortToken::is_aborted)
   }
 }
