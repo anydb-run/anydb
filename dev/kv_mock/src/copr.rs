@@ -3,7 +3,9 @@
 use std::{cmp::Ordering, collections::BinaryHeap};
 
 use anydb_base::SqlDecimal;
-use anydb_kv::{CoprBatch, CoprReq, CoprRow, CoprValue, DagPlan, ExecNode, KvResult};
+use anydb_kv::{
+  CoprBatch, CoprReq, CoprRow, CoprValue, DagPlan, ExecNode, KvResult, REQ_TYPE_ANALYZE,
+};
 use anydb_kv_proto::tipb;
 use ihash::{HashMap, HashMapExt};
 use smallvec::SmallVec;
@@ -542,21 +544,42 @@ fn plan_table_id(plan: &DagPlan) -> Option<i64> {
 }
 
 impl MockCluster {
-  /// Runs one DAG plan against the seeded tables.
+  /// Runs one coprocessor request against the seeded tables.
   ///
-  /// The wire bytes are decoded back into a plan so the simulator executes the
+  /// DAG wire bytes are decoded back into a plan so the simulator executes the
   /// exact structure a real TiKV would receive; it never relies on a parallel
-  /// Rust-level copy carried beside the request.
+  /// Rust-level copy carried beside the request. Analyze requests carry a
+  /// different payload and are answered with an empty native result.
   pub(super) fn run_plan(&self, req: &CoprReq) -> KvResult<CoprBatch> {
-    let plan = DagPlan::from_dag_bytes(&req.dag_data)?;
     let state = self.state.borrow();
+    // An analyze request carries an `AnalyzeReq` payload, not a DAG. The
+    // simulator has no native statistics engine, so it reports an empty native
+    // payload and the caller samples rows through its scan path instead.
+    if req.req_type == REQ_TYPE_ANALYZE {
+      return Ok(CoprBatch {
+        region_cnt: req.task_li.len(),
+        is_cache_hit: req.is_cache_enabled,
+        cache_last_version: if req.is_cache_enabled { 1 } else { 0 },
+        paging_size: req.paging_size,
+        slow_score: state.slow_score.max(1),
+        ..CoprBatch::default()
+      });
+    }
+    let plan = DagPlan::from_dag_bytes(&req.dag_data)?;
     let table_id = plan_table_id(&plan);
     let empty: &[CoprRow] = &[];
     let input_li = table_id
       .and_then(|id| state.table_li.get(&id))
       .map_or(empty, Vec::as_slice);
     let row_li = eval_node(&plan.root, RowView::Slice(input_li)).into_vec();
-    let mut batch = CoprBatch::with_col_cnt(plan.out_col_cnt());
+    // A table or index scan yields the whole seeded row, which can be wider
+    // than a pruned `column_li`. The flat batch must describe the width it
+    // actually stores, so a scan-only plan follows the evaluated row width and
+    // every transforming executor already produces exactly `out_col_cnt` values.
+    let col_cnt = row_li
+      .first()
+      .map_or_else(|| plan.out_col_cnt(), |row| row.col_li.len());
+    let mut batch = CoprBatch::with_col_cnt(col_cnt);
     for row in row_li {
       batch.push_row_owned(row.handle, row.col_li);
     }
