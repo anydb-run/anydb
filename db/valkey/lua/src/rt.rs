@@ -373,7 +373,7 @@ pub enum RetTarget {
   Capture(usize),
 }
 
-/// Error protection attached to one call frame.
+/// One error protection wrapping a call.
 #[derive(Debug, Clone)]
 pub enum Protect {
   /// `pcall`: a normal return prepends `true`, an error yields `false, err`.
@@ -401,8 +401,8 @@ pub struct Frame {
   pub up_li: Vec<UpCell>,
   /// Open captured registers.
   pub open_up_li: Vec<Option<UpCell>>,
-  /// Error protection installed by an enclosing `pcall`/`xpcall`.
-  pub protect: Option<Protect>,
+  /// Protections installed by enclosing `pcall`/`xpcall`, outermost first.
+  pub protect_li: Vec<Protect>,
 }
 
 impl Frame {
@@ -436,7 +436,7 @@ impl Frame {
       var_arg_li,
       up_li,
       open_up_li,
-      protect: None,
+      protect_li: Vec::new(),
     })
   }
 
@@ -542,8 +542,9 @@ pub struct Thread {
   pub entry: Option<Value>,
   /// Suspended async host call waiting for its reply.
   pub pending: Option<HostCall>,
-  /// Protection wrapping the reply of a direct native `pcall` target.
-  pub pending_protect: Option<Protect>,
+  /// Protections wrapping the reply of a suspended native `pcall` target,
+  /// outermost first.
+  pub pending_protect_li: Vec<Protect>,
 }
 
 impl Thread {
@@ -560,7 +561,7 @@ impl Thread {
       capture_li: Vec::new(),
       entry: None,
       pending: None,
-      pending_protect: None,
+      pending_protect_li: Vec::new(),
     }
     .with_root(proto)
   }
@@ -578,7 +579,7 @@ impl Thread {
       capture_li: Vec::new(),
       entry: Some(entry),
       pending: None,
-      pending_protect: None,
+      pending_protect_li: Vec::new(),
     }
   }
 

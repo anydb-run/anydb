@@ -94,8 +94,14 @@ pub(super) fn invoke<H: LuaHost>(
     },
     Native::SetMetaTable => set_meta(arg_li)?,
     Native::GetMetaTable => get_meta(ctx, arg_li),
-    Native::PCall => pcall(thread, ctx, arg_li)?,
-    Native::Xpcall => xpcall(thread, ctx, arg_li)?,
+    Native::PCall => {
+      let rest = arg_li.get(1..).unwrap_or_default().to_vec();
+      protected_sync(thread, ctx, arg(arg_li, 0), rest, None)?
+    }
+    Native::Xpcall => {
+      let rest = arg_li.get(2..).unwrap_or_default().to_vec();
+      protected_sync(thread, ctx, arg(arg_li, 0), rest, Some(arg(arg_li, 1)))?
+    }
     Native::ErrorFn => return Err(Error::RaisedValue(arg(arg_li, 0).to_public())),
     Native::Assert => assert_value(arg_li)?,
     Native::Print => {
@@ -265,37 +271,19 @@ fn get_meta<H: LuaHost>(ctx: &Ctx<'_, H>, arg_li: &[Value]) -> Vec<Value> {
   vec![meta.map_or(Value::Nil, Value::Table)]
 }
 
-fn pcall<H: LuaHost>(
+/// Runs one `pcall`/`xpcall` reached through a synchronous caller.
+///
+/// Metamethods, sort comparators, `string.gsub` replacements and coroutine
+/// entries reach natives through [`call_sync`], which cannot suspend. The
+/// instruction path installs protection frames instead; both share the same
+/// `Protect` markers and result layout.
+fn protected_sync<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
-  arg_li: &[Value],
+  func: Value,
+  rest: Vec<Value>,
+  handler: Option<Value>,
 ) -> Result<Vec<Value>> {
-  let func = arg(arg_li, 0);
-  let rest = arg_li.get(1..).unwrap_or_default().to_vec();
-  match call_sync(thread, ctx, func, rest) {
-    Ok(mut value_li) => {
-      let mut out = Vec::with_capacity(value_li.len() + 1);
-      out.push(Value::Bool(true));
-      out.append(&mut value_li);
-      Ok(out)
-    }
-    Err(err) => {
-      if fatal_error(&err) {
-        return Err(err);
-      }
-      Ok(vec![Value::Bool(false), error_value(&err)])
-    }
-  }
-}
-
-fn xpcall<H: LuaHost>(
-  thread: &mut Thread,
-  ctx: &mut Ctx<'_, H>,
-  arg_li: &[Value],
-) -> Result<Vec<Value>> {
-  let func = arg(arg_li, 0);
-  let handler = arg(arg_li, 1);
-  let rest = arg_li.get(2..).unwrap_or_default().to_vec();
   match call_sync(thread, ctx, func, rest) {
     Ok(mut value_li) => {
       let mut out = Vec::with_capacity(value_li.len() + 1);
@@ -308,6 +296,9 @@ fn xpcall<H: LuaHost>(
         return Err(err);
       }
       let message = error_value(&err);
+      let Some(handler) = handler else {
+        return Ok(vec![Value::Bool(false), message]);
+      };
       let mut value_li = call_sync(thread, ctx, handler, vec![message])?;
       let mut out = Vec::with_capacity(value_li.len() + 1);
       out.push(Value::Bool(false));

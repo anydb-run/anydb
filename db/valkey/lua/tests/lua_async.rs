@@ -194,6 +194,65 @@ fn xpcall_returns_pending_host_success() {
 }
 
 #[test]
+fn nested_pcall_suspends_and_resumes_a_pending_host_call() {
+  let (out, parked) = run_host(
+    PendingHost::default(),
+    b"local a, b, value = pcall(pcall, function() return redis.call('GET', 'k') end) \
+      return tostring(a) .. ':' .. tostring(b) .. ':' .. value",
+  );
+  assert_eq!(out.expect("nested pcall"), LuaValue::text("true:true:42"));
+  assert!(parked, "the host future must suspend once");
+}
+
+#[test]
+fn nested_pcall_keeps_the_inner_error() {
+  let (out, parked) = run_host(
+    PendingHost::failing(),
+    b"local a, b, err = pcall(pcall, function() return redis.call('GET', 'k') end) \
+      return tostring(a) .. ':' .. tostring(b) .. ':' .. type(err)",
+  );
+  assert_eq!(
+    out.expect("nested pcall error"),
+    LuaValue::text("true:false:string")
+  );
+  assert!(parked, "the host future must suspend once");
+}
+
+#[test]
+fn nested_pcall_wraps_a_direct_host_call_target() {
+  let (out, _) = run_host(
+    PendingHost::default(),
+    b"local a, b, value = pcall(pcall, redis.call, 'GET', 'k') \
+      return tostring(a) .. ':' .. tostring(b) .. ':' .. value",
+  );
+  assert_eq!(
+    out.expect("nested direct pcall"),
+    LuaValue::text("true:true:42")
+  );
+}
+
+#[test]
+fn nested_xpcall_over_pcall_covers_success_and_error() {
+  let (out, _) = run_host(
+    PendingHost::default(),
+    b"local a, b, value = xpcall(pcall, function() return 'handled' end, \
+       function() return redis.call('GET', 'k') end) \
+      return tostring(a) .. ':' .. tostring(b) .. ':' .. value",
+  );
+  assert_eq!(out.expect("nested xpcall"), LuaValue::text("true:true:42"));
+  let (out, _) = run_host(
+    PendingHost::failing(),
+    b"local a, b, err = xpcall(pcall, function() return 'handled' end, \
+       function() return redis.call('GET', 'k') end) \
+      return tostring(a) .. ':' .. tostring(b) .. ':' .. type(err)",
+  );
+  assert_eq!(
+    out.expect("nested xpcall error"),
+    LuaValue::text("true:false:string")
+  );
+}
+
+#[test]
 fn async_execution_honors_abort_and_timeout() {
   let proto =
     compile_source(b"local i = 0 while i < 100000 do i = i + 1 end return i").expect("compile");
