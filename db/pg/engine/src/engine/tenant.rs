@@ -498,9 +498,11 @@ impl EngineCtx {
     if let Some(meta) = meta_opt {
       // The storage row proves the database exists again. Any resident scope of
       // a previous generation (whose `DatabaseDropped` CDC event is still in
-      // flight) must be evicted before this metadata is restored, while
-      // `record_db_created` below keeps the existence fence ahead of that drop.
+      // flight) must be evicted before this metadata is restored. Recording the
+      // existence TSO before the schema probe awaits keeps the fence ahead of
+      // that delayed drop for the whole restore.
       self.evict_stale_db_gen(tenant_id, meta.db_id);
+      self.record_db_created(tenant_id, meta.db_id, read_ts);
       let public_schema = SchemaMeta {
         schema_id: DEFAULT_SCHEMA_ID,
         db_id: meta.db_id,
@@ -530,7 +532,6 @@ impl EngineCtx {
         .dir
         .borrow_mut()
         .insert_database_meta(tenant_id, meta.clone());
-      self.record_db_created(tenant_id, meta.db_id, read_ts);
       self.invalidate_tenant_cache(tenant_id);
       return Ok(meta);
     }
@@ -589,6 +590,10 @@ impl EngineCtx {
     // The deterministic id was reusable as soon as the previous row vanished,
     // so a remote drop not yet delivered by CDC can still be resident here.
     self.evict_stale_db_gen(tenant_id, db_id);
+    // Record the existence TSO before the public-schema write awaits. A
+    // `DatabaseDropped` delivered across that await must observe the new
+    // generation as newer instead of briefly evicting the fresh database.
+    self.record_db_created(tenant_id, db_id, create_ts);
     let public_schema = SchemaMeta {
       schema_id: DEFAULT_SCHEMA_ID,
       db_id,
@@ -601,7 +606,6 @@ impl EngineCtx {
       dir.insert_database_meta(tenant_id, meta.clone());
       dir.insert_schema(tenant_id, public_schema);
     }
-    self.record_db_created(tenant_id, db_id, create_ts);
     self.invalidate_tenant_cache(tenant_id);
     let _ = self.bump_catalog_epoch(tenant_id, db_id, None);
     Ok(meta)

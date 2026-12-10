@@ -226,9 +226,11 @@ impl EngineCtx {
       }
       InvalidationKey::Tenant { tenant_id } => {
         // A tenant-plane change covers role, membership and database rows, so
-        // only this tenant's identity caches are dropped. Resident database
-        // descriptors stay until a reload or `apply_tenant_dbs` replaces them.
-        let _ = self.catalog.cache().remove_tenant(tenant_id.get());
+        // only this tenant's identity caches are dropped. The L1 cache and the
+        // schema proof are invalidated through the same path as the table,
+        // schema and database keys. Resident database descriptors stay until a
+        // reload or `apply_tenant_dbs` replaces them.
+        self.apply_catalog_invalidation(CatalogInvalidation::tenant(tenant_id.get()));
         self.dir.borrow_mut().evict_tenant(tenant_id);
         self.invalidate_tenant_cache(tenant_id);
         let db_li: Vec<DatabaseId> = self

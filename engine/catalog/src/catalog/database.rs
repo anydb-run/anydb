@@ -181,8 +181,9 @@ impl<B: KvClient> Catalog<B> {
     let db_row_key = db_key(tenant_id.get(), db_id.get());
     let ver_key = schema_ver_key(tenant_id.get(), db_id.get());
     let start_ts = self.backend.tso().await?;
-    let present = self.get_at(&db_row_key, start_ts, budget).await?.is_some();
+    let mut present = self.get_at(&db_row_key, start_ts, budget).await?.is_some();
     let prefix_li = db_child_prefix_li(tenant_id, db_id);
+    let mut drop_start_ts = start_ts;
     if present {
       // The descriptor still exists, so it fences the whole sweep. Every round
       // writes that row, which conflicts with a concurrent drop or recreation.
@@ -191,13 +192,24 @@ impl<B: KvClient> Catalog<B> {
           .delete_prefix_chunked_fenced(begin.clone(), &db_row_key, true, budget)
           .await?;
       }
+      // Each pre-clean round committed a lock record on `db_row_key` at a
+      // timestamp newer than `start_ts`. Committing the descriptor delete at
+      // the initial `start_ts` would therefore conflict with this call's own
+      // write on real TiKV, so the descriptor transaction takes a fresh
+      // snapshot and re-checks the row it is about to remove.
+      drop_start_ts = self.backend.tso().await?;
+      present = self
+        .get_at(&db_row_key, drop_start_ts, budget)
+        .await?
+        .is_some();
     }
     // The descriptor and its version fence are removed atomically. A database
-    // that was already gone is only re-checked for absence, so a row committed
-    // by a concurrent recreation survives.
+    // that vanished while the children were swept was dropped concurrently, so
+    // only its absence is re-asserted and a row committed by a concurrent
+    // recreation survives.
     let mutation_li = if present {
       vec![
-        MutationEntry::delete(&db_row_key),
+        MutationEntry::delete(&db_row_key).with_assertion(Assertion::Exist),
         MutationEntry::delete(&ver_key),
       ]
     } else {
@@ -207,14 +219,14 @@ impl<B: KvClient> Catalog<B> {
       ]
     };
     let drop_ts = match self
-      .mutate_at(start_ts, mutation_li, &db_row_key, budget)
+      .mutate_at(drop_start_ts, mutation_li, &db_row_key, budget)
       .await
     {
       Ok(ts) => Tso::new(ts),
       // A row that was already gone can only have reappeared through a
       // concurrent recreation: the current row belongs to a newer generation,
       // so the absence fence below stops before touching it.
-      Err(Error::Kv(err)) if is_cas_conflict(&err) && !present => Tso::new(start_ts),
+      Err(Error::Kv(err)) if is_cas_conflict(&err) && !present => Tso::new(drop_start_ts),
       // The row was observed present but changed before the commit. Reporting
       // the conflict keeps this call from silently claiming a drop it never
       // committed, and from deleting a newer generation.

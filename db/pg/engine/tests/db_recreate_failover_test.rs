@@ -7,22 +7,29 @@ use std::{
   pin::{Pin, pin},
   rc::Rc,
   task::Poll,
+  time::Instant,
 };
 
 use anydb_base::{
-  ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
-  TimeoutCeiling,
+  ColId, DatabaseId, LeaseOwnerId, NodeId, RoleId, SchemaId, SqlType, TableId, TenantId,
+  TierPolicy, TimeoutBudget, TimeoutCeiling, Tso, tso_physical_ms,
 };
 use anydb_catalog::{
-  ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, ReplicaIdentity, TableExtList, TableMeta,
+  ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, NodeLease, ReplicaIdentity, TableExtList,
+  TableMeta, node_lease_key, schema_ver_key,
 };
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::SessionIdentity;
+use anydb_kv::{
+  MutationEntry,
+  rpc::{KvTxnRpc, PrewriteReq},
+};
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup, engine::seed_id,
 };
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
+use anydb_tenant::tenant_key;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -197,7 +204,7 @@ fn ensure_database_evicts_old_generation_seen_by_a_sibling_core() -> TestResult 
     let tenant_id = tenant.tenant_id;
     let db_id = db.db_id;
     let auth = session_identity(&tenant, &db, &role);
-    let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth);
+    let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
     exec_all(&mut sess_a, "CREATE TABLE ghost(id bigint PRIMARY KEY)").await?;
 
     // A sibling core loads the same database before the remote drop.
@@ -213,6 +220,14 @@ fn ensure_database_evicts_old_generation_seen_by_a_sibling_core() -> TestResult 
         .table(tenant_id, db_id, "ghost")
         .is_some(),
       "the sibling core must have loaded the first generation"
+    );
+    // A sibling DDL fills that core's L1 descriptor cache with the old
+    // generation, which the recreation below must not inherit.
+    let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
+    exec_all(&mut sess_b, "CREATE TABLE sibling(id bigint PRIMARY KEY)").await?;
+    assert!(
+      !node_b.catalog.cache().is_empty(),
+      "the sibling DDL must populate the L1 table cache"
     );
 
     // Drop and recreate only in storage (through node A), while node B keeps
@@ -238,6 +253,10 @@ fn ensure_database_evicts_old_generation_seen_by_a_sibling_core() -> TestResult 
       .await
       .map_err(|err| err.to_string())?;
     assert_eq!(restored.db_id, db_id);
+    assert!(
+      node_b.catalog.cache().is_empty(),
+      "recreating the database must evict cached descriptors of the old generation"
+    );
     assert!(
       node_b
         .dir
@@ -379,6 +398,166 @@ fn drop_database_sql_removes_rows_and_evicts_the_scope() -> TestResult {
         .database_meta(tenant_id, scratch_id)
         .is_none(),
       "the dropped scope must be evicted locally"
+    );
+    Ok(())
+  }))
+}
+
+#[test]
+fn failed_rollback_keeps_the_existence_fence() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    let (tenant, db, role) = engine
+      .seed(
+        "rollback_fence",
+        "postgres",
+        "admin",
+        TimeoutCeiling::default(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    let tenant_id = tenant.tenant_id;
+    let auth = session_identity(&tenant, &db, &role);
+    let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    exec_all(&mut sess, "CREATE ROLE rollback_owner LOGIN").await?;
+
+    let name = "rollback_db";
+    let db_id = DatabaseId::new(seed_id(&format!("{}.db", tenant_id.get()), name));
+    let stale_ts = engine.tso.tso().await.map_err(|err| err.to_string())?;
+    // A foreign owner holds live locks on the tenant row and on the new
+    // database's schema-version row. The first makes the owner update fail, the
+    // second makes the rollback deletion fail, so the descriptor row survives.
+    let lock_ts = engine.tso.tso().await.map_err(|err| err.to_string())?;
+    let lock_key_li = [
+      tenant_key(tenant_id),
+      schema_ver_key(tenant_id.get(), db_id.get()),
+    ];
+    {
+      let backend = engine.kv_backend();
+      let client = backend
+        .mock_client()
+        .ok_or("expected a mock-backed engine")?;
+      client
+        .prewrite(PrewriteReq {
+          mutation_li: Rc::new(
+            lock_key_li
+              .iter()
+              .map(|key| MutationEntry::lock(key))
+              .collect(),
+          ),
+          primary: lock_key_li[0].clone(),
+          secondary_li: Vec::new(),
+          start_ts: lock_ts,
+          lock_ttl: 60_000,
+          txn_size: u64::try_from(lock_key_li.len()).map_err(|err| err.to_string())?,
+          min_commit_ts: 0,
+          try_one_pc: false,
+          use_async_commit: false,
+          max_commit_ts: 0,
+          for_update_ts: 0,
+          txn_source: 0,
+          budget: TimeoutBudget::empty(),
+          now: Instant::now(),
+          request_source: None,
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+    }
+
+    let out = exec_all(
+      &mut sess,
+      "CREATE DATABASE rollback_db OWNER rollback_owner",
+    )
+    .await;
+    assert!(
+      out.is_err(),
+      "the foreign tenant-row lock must fail the owner update"
+    );
+    assert!(
+      engine
+        .catalog
+        .get_database(tenant_id, db_id, TimeoutBudget::empty())
+        .await
+        .map_err(|err| err.to_string())?
+        .is_some(),
+      "the descriptor row must survive the failed rollback deletion"
+    );
+
+    // A delayed drop at a timestamp older than the creation must stay causally
+    // stale. It would advance the scope epoch if the failed rollback had zeroed
+    // `exist_ts`.
+    let epoch = engine.db_epoch(tenant_id, db_id);
+    let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::DatabaseDropped { tenant_id, db_id },
+      Tso::new(stale_ts),
+    ));
+    assert_eq!(
+      engine.db_epoch(tenant_id, db_id),
+      epoch,
+      "a stale drop must not evict the database whose failed rollback kept its existence fence"
+    );
+    Ok(())
+  }))
+}
+
+#[test]
+fn uncommitted_node_lease_does_not_fake_liveness() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|err| err.to_string())?);
+    engine
+      .publish_node_lease(TimeoutBudget::empty())
+      .await
+      .map_err(|err| err.to_string())?;
+    let node_id = u64::from(engine.node_id);
+    assert!(
+      engine
+        .cluster_view
+        .borrow()
+        .node_lease_li
+        .iter()
+        .any(|lease| lease.node_id.get() == node_id),
+      "a committed heartbeat must be visible in the cluster view"
+    );
+
+    // Another incarnation took over this node id while this core was paused.
+    let ts = engine.tso.tso().await.map_err(|err| err.to_string())?;
+    let stolen = NodeLease {
+      node_id: NodeId::new(node_id).ok_or("zero node id")?,
+      owner_id: LeaseOwnerId::new([0x5A; 16]),
+      expire_ts_ms: tso_physical_ms(ts).saturating_add(60_000),
+      applied_schema_ver: 0,
+      oldest_active_start_ts: 0,
+    };
+    engine
+      .catalog
+      .put_raw(
+        &node_lease_key(node_id),
+        &stolen.encode(),
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+
+    engine
+      .publish_node_lease(TimeoutBudget::empty())
+      .await
+      .map_err(|err| err.to_string())?;
+    assert!(
+      !engine.schema_validator_live(),
+      "a heartbeat that was not committed must not keep the local proof alive"
+    );
+    assert!(
+      engine
+        .cluster_view
+        .borrow()
+        .node_lease_li
+        .iter()
+        .all(|lease| lease.node_id.get() != node_id),
+      "the cluster view must drop this node's stale observation"
     );
     Ok(())
   }))

@@ -48,13 +48,17 @@ pub(super) async fn rollback_created_database(
     Ok(drop_ts) => evict_dropped_db(engine, auth.tenant_id, db_id, drop_ts),
     Err(err) => {
       // The durable rows may still exist, so the next load will observe them;
-      // the local partial view must not survive the failed creation.
+      // the local partial view must not survive the failed creation. The
+      // existence and drop fences are preserved: zeroing them would let a
+      // delayed `DatabaseDropped` evict a later recreation of this database.
       log::warn!(
         "anydb: rollback failed to delete database {} of tenant {}: {err}",
         db_id.get(),
         auth.tenant_id.get()
       );
-      evict_dropped_db_unfenced(engine, auth.tenant_id, db_id, Tso::ZERO);
+      engine.evict_stale_db_gen(auth.tenant_id, db_id);
+      engine.dir.borrow_mut().drop_database(auth.tenant_id, db_id);
+      engine.invalidate_tenant_cache(auth.tenant_id);
     }
   }
 }
@@ -80,9 +84,13 @@ fn evict_dropped_db_unfenced(
   db_id: DatabaseId,
   drop_ts: Tso,
 ) {
-  engine.dir.borrow_mut().drop_database(tenant_id, db_id);
   engine.invalidate_tenant_cache(tenant_id);
+  // The scope eviction must run while the directory still lists this
+  // database's tables, so `evict_db_scope_inner` can read their identifiers and
+  // evict the matching `table_store` and Tier-2 state. Only the directory-level
+  // metadata is removed afterwards.
   engine.evict_db_scope_at(tenant_id, db_id, drop_ts);
+  engine.dir.borrow_mut().drop_database(tenant_id, db_id);
   let _ = engine.bump_catalog_epoch(tenant_id, db_id, None);
   // Evict every per-database cache after the durable rows are gone, so a
   // database recreated under the same name starts from empty state and the
