@@ -24,6 +24,8 @@ mod array;
 mod fts;
 mod func_call;
 mod json;
+mod json_mutate;
+mod json_strip;
 mod math;
 pub(crate) mod op;
 #[cfg(feature = "oracle")]

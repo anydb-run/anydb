@@ -32,6 +32,131 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         .any(|routine| routine.oid == oid)
   }
 
+  /// Resolves one `regtype`, `regproc` or `regrole` name to its OID.
+  pub fn resolve_reg_id(&self, target: SqlType, text: &str) -> Result<u32> {
+    let name = unquote_ident(text);
+    match target {
+      SqlType::Regtype => {
+        if let Some(row) = dict::type_by_name(&name) {
+          return Ok(row.oid);
+        }
+        let mut index = 0;
+        while let Some(item) = self.source.enum_at(self.tenant(), self.db(), index) {
+          if item.name.as_str() == name {
+            return Ok(item.pg_oid);
+          }
+          index += 1;
+        }
+      }
+      SqlType::Regproc => {
+        if let Some(row) = dict::proc_by_name(&name) {
+          return Ok(row.oid);
+        }
+        if let Some(routine) = self
+          .source
+          .routine_li(self.tenant(), self.db())
+          .iter()
+          .find(|routine| routine.name.as_str() == name)
+        {
+          return Ok(routine.oid);
+        }
+      }
+      SqlType::Regrole => {
+        let mut index = 0;
+        while let Some(role) = self.source.role_at(self.tenant(), index) {
+          if role.name.as_str() == name {
+            return Ok(role.pg_oid);
+          }
+          index += 1;
+        }
+      }
+      SqlType::Regnamespace => {
+        if let Some(schema_id) = self.schema_id(&name) {
+          return Ok(schema_pg_oid(schema_id));
+        }
+      }
+      _ => {}
+    }
+    Err(Error::NotFound(format!("{} {name}", target.name())))
+  }
+
+  /// Renders one OID as the catalog name of a `reg*` target type.
+  pub fn render_reg_name(&self, target: SqlType, oid: u32) -> Result<String> {
+    match target {
+      SqlType::Regtype => Ok(self.format_type(oid, -1)),
+      SqlType::Regproc => Ok(
+        dict::proc_by_oid(oid)
+          .map(|row| String::from(row.name))
+          .or_else(|| {
+            self
+              .source
+              .routine_li(self.tenant(), self.db())
+              .iter()
+              .find(|routine| routine.oid == oid)
+              .map(|routine| routine.name.to_string())
+          })
+          .unwrap_or_else(|| oid.to_string()),
+      ),
+      SqlType::Regrole => Ok(
+        self
+          .find_in_scope(|tenant, _| self.source.role_by_oid(tenant, oid))
+          .map_or_else(|| oid.to_string(), |role| role.name.to_string()),
+      ),
+      SqlType::Regclass => Ok(self.render_relation_name(oid)),
+      SqlType::Regnamespace => Ok(self.render_namespace_name(oid)),
+      _ => Ok(oid.to_string()),
+    }
+  }
+
+  /// Renders a relation OID as its unqualified name.
+  fn render_relation_name(&self, oid: u32) -> String {
+    if let Some(spec) = relation_by_oid(oid) {
+      return String::from(spec.name);
+    }
+    let tenant = self.tenant();
+    let db = self.db();
+    let mut table_index = 0;
+    while let Some(table) = self.source.table_at(tenant, db, table_index) {
+      if table.meta.pg_oid == oid {
+        return table.meta.name.to_string();
+      }
+      table_index += 1;
+    }
+    let mut view_index = 0;
+    while let Some(view) = self.source.view_at(tenant, db, view_index) {
+      if view.view_id == oid {
+        return view.name.to_string();
+      }
+      view_index += 1;
+    }
+    let mut sequence_index = 0;
+    while let Some(sequence) = self.source.sequence_at(tenant, db, sequence_index) {
+      if sequence.pg_oid == oid {
+        return sequence.name.to_string();
+      }
+      sequence_index += 1;
+    }
+    oid.to_string()
+  }
+
+  /// Renders a namespace OID as its schema name.
+  fn render_namespace_name(&self, oid: u32) -> String {
+    if oid == schema_pg_oid(SchemaId::new(0)) {
+      return String::from(PG_CATALOG);
+    }
+    if oid == schema_pg_oid(SchemaId::new(u64::MAX)) {
+      return String::from(INFORMATION_SCHEMA);
+    }
+    let mut index = 0;
+    while let Some(schema) = self.source.schema_at(self.tenant(), self.db(), index) {
+      if schema_pg_oid(schema.schema_id) == oid {
+        return schema.name.to_string();
+      }
+      index += 1;
+    }
+    oid.to_string()
+  }
+
   pub(super) fn parse_ident(&self, arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
     if nullable(arg_li, 0) {
       return Ok(OwnedDatum::Null);
@@ -485,4 +610,19 @@ fn hash_any_extended(byte_li: &[u8], seed: u64) -> u64 {
   c = c.wrapping_add(u32::from_le_bytes([z0, z1, z2, z3]));
   jenkins_final(&mut a, &mut b, &mut c);
   (u64::from(b) << 32) | u64::from(c)
+}
+
+/// Normalizes one `reg*` name: quoted identifiers keep their case and
+/// unescape `""`, while an unquoted qualified name folds to lower case and
+/// drops its schema prefix.
+fn unquote_ident(text: &str) -> String {
+  let trimmed = text.trim();
+  if let Some(body) = trimmed
+    .strip_prefix('"')
+    .and_then(|rest| rest.strip_suffix('"'))
+  {
+    return body.replace("\"\"", "\"");
+  }
+  let name = trimmed.rsplit('.').next().unwrap_or(trimmed);
+  name.to_ascii_lowercase()
 }

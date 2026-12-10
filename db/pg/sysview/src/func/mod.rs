@@ -357,11 +357,25 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       "has_database_privilege"
       | "has_schema_privilege"
       | "has_function_privilege"
-      | "has_sequence_privilege" => {
+      | "has_sequence_privilege"
+      | "has_parameter_privilege" => {
         if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
         Ok(OwnedDatum::Bool(true))
+      }
+      "pg_relation_is_updatable" => {
+        if arg_li.iter().any(OwnedDatum::is_null) {
+          return Ok(OwnedDatum::Null);
+        }
+        let oid = self.relation_oid_arg(arg_li.first());
+        // PostgreSQL reports the bitmask of INSERT|UPDATE|DELETE (8|4|16) for
+        // an ordinary table and zero for a relation without an updatable path.
+        let updatable = self
+          .source
+          .table_by_oid(self.tenant(), self.db(), oid)
+          .is_some();
+        Ok(OwnedDatum::Int4(if updatable { 28 } else { 0 }))
       }
       "pg_has_role" => self.eval_pg_has_role(arg_li),
       "pg_table_is_visible" => {

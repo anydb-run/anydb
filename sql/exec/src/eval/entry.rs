@@ -63,7 +63,11 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
     }
     ExprNode::Cast {
       arg,
-      to: to @ (SqlType::Regclass | SqlType::Regnamespace),
+      to: to @ (SqlType::Regclass
+      | SqlType::Regnamespace
+      | SqlType::Regtype
+      | SqlType::Regproc
+      | SqlType::Regrole),
       ..
     } => {
       let val = eval_node_sys(plan, *arg, col_li, lane, env, sys_flag_li)?;
@@ -71,6 +75,25 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
         .host
         .ok_or(Error::Invalid("session context is missing for reg* cast"))?;
       eval_reg_oid_cast(val, *to, host)
+    }
+    ExprNode::Cast {
+      arg,
+      to: SqlType::Text | SqlType::Varchar | SqlType::Name,
+      ..
+    } if reg_source_type(plan.expr_ty(*arg).sql_type).is_some() => {
+      let source = reg_source_type(plan.expr_ty(*arg).sql_type)
+        .ok_or(Error::Invalid("missing reg* source type"))?;
+      let val = eval_node_sys(plan, *arg, col_li, lane, env, sys_flag_li)?;
+      let host = env
+        .host
+        .ok_or(Error::Invalid("session context is missing for reg* render"))?;
+      match val {
+        OwnedDatum::Null => Ok(OwnedDatum::Null),
+        OwnedDatum::Oid(oid) => host
+          .render_reg_name(source, oid)
+          .map(|name| OwnedDatum::Text(name.into())),
+        _ => Err(Error::Invalid("reg* value is not an OID")),
+      }
     }
     ExprNode::And(left, right) => {
       let left_val = datum_bool_opt(&eval_node_sys(plan, *left, col_li, lane, env, sys_flag_li)?)?;
@@ -443,4 +466,17 @@ pub async fn eval_expr_async<D: SqlDialect, P: SysViewHostSpi>(
     eval_expr_with_env(&plan_ref, expr, row, slot, scratch, env)
   })
   .await
+}
+
+/// `reg*` catalog type carried by a cast source, if any.
+fn reg_source_type(sql_type: SqlType) -> Option<SqlType> {
+  matches!(
+    sql_type,
+    SqlType::Regclass
+      | SqlType::Regnamespace
+      | SqlType::Regtype
+      | SqlType::Regproc
+      | SqlType::Regrole
+  )
+  .then_some(sql_type)
 }

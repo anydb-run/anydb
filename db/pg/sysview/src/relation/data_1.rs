@@ -69,7 +69,7 @@ pub(super) const RELATION_CHUNK_1: &[RelationSpec] = &[
     [
       c!("setdatabase", Oid),
       c!("setrole", Oid),
-      c!("setconfig", Text, null),
+      c!("setconfig", TextArray, null),
     ]
   ),
   rel!(
@@ -679,16 +679,16 @@ pub(super) const RELATION_CHUNK_1: &[RelationSpec] = &[
       c!("pronargs", Int2),
       c!("pronargdefaults", Int2),
       c!("prorettype", Oid),
-      c!("proargtypes", OidVector),
-      c!("proallargtypes", Text, null),
-      c!("proargmodes", Text, null),
-      c!("proargnames", Text, null),
+      c!("proargtypes", OidArray),
+      c!("proallargtypes", OidArray, null),
+      c!("proargmodes", TextArray, null),
+      c!("proargnames", TextArray, null),
       c!("proargdefaults", PgNodeTree, null),
-      c!("protrftypes", Text, null),
+      c!("protrftypes", OidArray, null),
       c!("prosrc", Text),
       c!("probin", Text, null),
       c!("prosqlbody", PgNodeTree, null),
-      c!("proconfig", Text, null),
+      c!("proconfig", TextArray, null),
       c!("proacl", Text, null),
     ]
   ),

@@ -9,6 +9,7 @@ mod array;
 mod decode;
 mod net;
 mod numeric;
+mod record;
 mod temporal;
 
 use core::{
@@ -40,6 +41,11 @@ use jiff::{
 use memchr::memchr;
 use net::{parse_inet, read_inet_binary, require_cidr, write_cidr, write_inet, write_inet_binary};
 use numeric::{read_numeric_binary, write_numeric_binary, write_numeric_text};
+pub use record::{
+  ArrayDimHead, ArrayHead, RECORD_ARRAY_OID, RECORD_OID, RecordField, RecordFieldHead,
+  RecordFieldValue, RecordHead, UNKNOWN_OID, decode_record_array_binary, decode_record_binary,
+  encode_record_array_binary, encode_record_binary,
+};
 use smallvec::SmallVec;
 use temporal::{
   decode_timestamp, parse_date, parse_interval, parse_time_of_day, parse_time_tz, parse_timestamp,

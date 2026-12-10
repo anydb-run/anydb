@@ -6,7 +6,6 @@
 
 use anydb_base::SqlType;
 use anydb_expr::FuncSig;
-use phf::phf_map;
 
 /// One PostgreSQL system function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,6 +114,12 @@ pub(crate) enum PgSysFunc {
   HasSequencePrivilege,
   /// `pg_has_role`
   PgHasRole,
+  /// `has_parameter_privilege`
+  HasParameterPrivilege,
+  /// `pg_relation_is_updatable`
+  PgRelationIsUpdatable,
+  /// `parse_ident`
+  ParseIdent,
   /// `pg_relation_is_publishable`
   PgRelationIsPublishable,
   /// `pg_advisory_lock`
@@ -207,6 +212,9 @@ impl PgSysFunc {
       Self::HasFunctionPrivilege => "has_function_privilege",
       Self::HasSequencePrivilege => "has_sequence_privilege",
       Self::PgHasRole => "pg_has_role",
+      Self::HasParameterPrivilege => "has_parameter_privilege",
+      Self::PgRelationIsUpdatable => "pg_relation_is_updatable",
+      Self::ParseIdent => "parse_ident",
       Self::PgRelationIsPublishable => "pg_relation_is_publishable",
       Self::PgAdvisoryLock => "pg_advisory_lock",
       Self::PgTryAdvisoryLock => "pg_try_advisory_lock",
@@ -490,6 +498,21 @@ impl PgSysFunc {
         ret: SqlType::Bool,
         variadic: true,
       },
+      Self::HasParameterPrivilege => FuncSig {
+        arg_li: &[SqlType::AnyElement, SqlType::Text],
+        ret: SqlType::Bool,
+        variadic: true,
+      },
+      Self::PgRelationIsUpdatable => FuncSig {
+        arg_li: &[SqlType::AnyElement, SqlType::Bool],
+        ret: SqlType::Int4,
+        variadic: false,
+      },
+      Self::ParseIdent => FuncSig {
+        arg_li: &[SqlType::Text],
+        ret: SqlType::TextArray,
+        variadic: true,
+      },
       Self::PgRelationIsPublishable => FuncSig {
         arg_li: &[SqlType::Oid],
         ret: SqlType::Bool,
@@ -570,7 +593,7 @@ impl PgSysFunc {
 
   /// Resolves one SQL name.
   pub(crate) fn from_name(name: &str) -> Option<Self> {
-    SYS_FUNC_BY_NAME.get(name).copied()
+    super::sys_func_name::SYS_FUNC_BY_NAME.get(name).copied()
   }
 
   /// Whether the function is folded to a session constant at binding time.
@@ -607,7 +630,10 @@ impl PgSysFunc {
       | Self::HasSchemaPrivilege
       | Self::HasFunctionPrivilege
       | Self::HasSequencePrivilege
+      | Self::HasParameterPrivilege
       | Self::PgHasRole => arg_cnt >= 2 && arg_cnt <= 3,
+      Self::ParseIdent => arg_cnt >= 1 && arg_cnt <= 2,
+      Self::PgRelationIsUpdatable => arg_cnt == 2,
       Self::PgAdvisoryLock
       | Self::PgTryAdvisoryLock
       | Self::PgAdvisoryUnlock
@@ -658,6 +684,7 @@ impl PgSysFunc {
         | Self::HasSchemaPrivilege
         | Self::HasFunctionPrivilege
         | Self::HasSequencePrivilege
+        | Self::HasParameterPrivilege
         | Self::PgHasRole,
         idx,
       ) => {
@@ -684,6 +711,10 @@ impl PgSysFunc {
       } else {
         SqlType::Int8
       }),
+      (Self::PgRelationIsUpdatable, 0) => Some(SqlType::Regclass),
+      (Self::PgRelationIsUpdatable, 1) => Some(SqlType::Bool),
+      (Self::ParseIdent, 0) => Some(SqlType::Text),
+      (Self::ParseIdent, 1) => Some(SqlType::Bool),
       _ => {
         let sig = self.signature();
         if index >= sig.arg_li.len() {
@@ -699,76 +730,3 @@ impl PgSysFunc {
 pub fn is_sys_func_name(name: &str) -> bool {
   PgSysFunc::from_name(&name.to_ascii_lowercase()).is_some()
 }
-
-/// SQL-name lookup table.
-static SYS_FUNC_BY_NAME: phf::Map<&'static str, PgSysFunc> = phf_map! {
-  "version" => PgSysFunc::Version,
-  "current_database" => PgSysFunc::CurrentDatabase,
-  "current_catalog" => PgSysFunc::CurrentCatalog,
-  "current_schema" => PgSysFunc::CurrentSchema,
-  "current_schemas" => PgSysFunc::CurrentSchemas,
-  "current_user" | "user" => PgSysFunc::CurrentUser,
-  "session_user" => PgSysFunc::SessionUser,
-  "current_role" => PgSysFunc::CurrentRole,
-  "current_tenant" => PgSysFunc::CurrentTenant,
-  "current_setting" => PgSysFunc::CurrentSetting,
-  "set_config" => PgSysFunc::SetConfig,
-  "pg_backend_pid" => PgSysFunc::PgBackendPid,
-  "pg_is_in_recovery" => PgSysFunc::PgIsInRecovery,
-  "pg_is_other_temp_schema" => PgSysFunc::PgIsOtherTempSchema,
-  "pg_encoding_to_char" => PgSysFunc::PgEncodingToChar,
-  "pg_tablespace_location" => PgSysFunc::PgTablespaceLocation,
-  "format" => PgSysFunc::Format,
-  "format_type" => PgSysFunc::FormatType,
-  "pg_typeof" => PgSysFunc::PgTypeof,
-  "nextval" => PgSysFunc::NextVal,
-  "setval" => PgSysFunc::SetVal,
-  "to_regclass" => PgSysFunc::ToRegclass,
-  "pg_get_expr" => PgSysFunc::PgGetExpr,
-  "pg_get_indexdef" => PgSysFunc::PgGetIndexdef,
-  "pg_get_constraintdef" => PgSysFunc::PgGetConstraintdef,
-  "pg_get_triggerdef" => PgSysFunc::PgGetTriggerdef,
-  "pg_get_ruledef" => PgSysFunc::PgGetRuledef,
-  "pg_get_partkeydef" => PgSysFunc::PgGetPartkeydef,
-  "pg_get_partbounddef" => PgSysFunc::PgGetPartbounddef,
-  "pg_get_functiondef" => PgSysFunc::PgGetFunctiondef,
-  "pg_get_function_arguments" => PgSysFunc::PgGetFunctionArguments,
-  "pg_get_function_identity_arguments" => PgSysFunc::PgGetFunctionIdentityArguments,
-  "pg_get_function_result" => PgSysFunc::PgGetFunctionResult,
-  "pg_get_viewdef" => PgSysFunc::PgGetViewdef,
-  "pg_get_userbyid" => PgSysFunc::PgGetUserbyid,
-  "quote_ident" => PgSysFunc::QuoteIdent,
-  "quote_literal" => PgSysFunc::QuoteLiteral,
-  "obj_description" => PgSysFunc::ObjDescription,
-  "shobj_description" => PgSysFunc::ShobjDescription,
-  "col_description" => PgSysFunc::ColDescription,
-  "pg_relation_size" => PgSysFunc::PgRelationSize,
-  "pg_table_size" => PgSysFunc::PgTableSize,
-  "pg_total_relation_size" => PgSysFunc::PgTotalRelationSize,
-  "pg_database_size" => PgSysFunc::PgDatabaseSize,
-  "pg_tablespace_size" => PgSysFunc::PgTablespaceSize,
-  "pg_size_pretty" => PgSysFunc::PgSizePretty,
-  "has_table_privilege" => PgSysFunc::HasTablePrivilege,
-  "has_database_privilege" => PgSysFunc::HasDatabasePrivilege,
-  "has_schema_privilege" => PgSysFunc::HasSchemaPrivilege,
-  "has_function_privilege" => PgSysFunc::HasFunctionPrivilege,
-  "has_sequence_privilege" => PgSysFunc::HasSequencePrivilege,
-  "pg_has_role" => PgSysFunc::PgHasRole,
-  "pg_relation_is_publishable" => PgSysFunc::PgRelationIsPublishable,
-  "pg_advisory_lock" => PgSysFunc::PgAdvisoryLock,
-  "pg_try_advisory_lock" => PgSysFunc::PgTryAdvisoryLock,
-  "pg_advisory_unlock" => PgSysFunc::PgAdvisoryUnlock,
-  "pg_advisory_unlock_all" => PgSysFunc::PgAdvisoryUnlockAll,
-  "pg_advisory_xact_lock" => PgSysFunc::PgAdvisoryXactLock,
-  "pg_try_advisory_xact_lock" => PgSysFunc::PgTryAdvisoryXactLock,
-  "pg_advisory_lock_shared" => PgSysFunc::PgAdvisoryLockShared,
-  "pg_try_advisory_lock_shared" => PgSysFunc::PgTryAdvisoryLockShared,
-  "pg_advisory_unlock_shared" => PgSysFunc::PgAdvisoryUnlockShared,
-  "pg_advisory_xact_lock_shared" => PgSysFunc::PgAdvisoryXactLockShared,
-  "pg_try_advisory_xact_lock_shared" => PgSysFunc::PgTryAdvisoryXactLockShared,
-  "pg_listening_channels" => PgSysFunc::PgListeningChannels,
-  "pg_cancel_backend" => PgSysFunc::PgCancelBackend,
-  "pg_terminate_backend" => PgSysFunc::PgTerminateBackend,
-  "hashtext" => PgSysFunc::HashText,
-  "hashtextextended" => PgSysFunc::HashTextExtended,
-};

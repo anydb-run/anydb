@@ -428,7 +428,14 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
   }
   if override_kind.is_none()
     && let Some(ExprNode::Cast { arg, to, type_mod }) = plan.expr.node(expr)
-    && !matches!(*to, SqlType::Regclass | SqlType::Regnamespace)
+    && !matches!(
+      *to,
+      SqlType::Regclass
+        | SqlType::Regnamespace
+        | SqlType::Regtype
+        | SqlType::Regproc
+        | SqlType::Regrole
+    )
     && let Some(inner) = eval_leaf_fast(
       plan,
       *arg,
@@ -603,6 +610,10 @@ pub fn eval_reg_oid_cast<P: SysViewHostSpi>(
     OwnedDatum::Text(name) => {
       let oid = match target {
         SqlType::Regnamespace => host.resolve_namespace_id(name.as_str())?,
+        SqlType::Regclass => host.resolve_relation_id(name.as_str())?,
+        SqlType::Regtype | SqlType::Regproc | SqlType::Regrole => {
+          host.resolve_reg_id(target, name.as_str())?
+        }
         _ => host.resolve_relation_id(name.as_str())?,
       };
       Ok(OwnedDatum::Oid(oid))

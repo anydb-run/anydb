@@ -204,6 +204,8 @@ pub enum CatalogKind {
   StatSubscriptionStats,
   /// `pg_stat_ssl`.
   StatSsl,
+  /// `pg_timezone_names`.
+  TimeZoneName,
 }
 
 /// `information_schema` relation.
