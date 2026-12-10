@@ -65,7 +65,7 @@ fn call_arg_li(plan: &PlanIr, name: &str) -> Option<Vec<ExprId>> {
 }
 
 #[test]
-fn set_config_reorders_named_arguments_into_declared_slots() -> Result<(), Error> {
+fn set_config_reorder_named_arg_into_declared_slot() -> Result<(), Error> {
   let plan = bind("SELECT set_config(is_local => true, new_value => '1', setting_name => 'x')")?;
   let arg_li = call_arg_li(&plan, "set_config").ok_or(Error::Internal("set_config call"))?;
   assert_eq!(arg_li.len(), 3);
@@ -86,7 +86,7 @@ fn set_config_reorders_named_arguments_into_declared_slots() -> Result<(), Error
 }
 
 #[test]
-fn system_function_named_arguments_validate_names_and_defaults() -> Result<(), Error> {
+fn system_function_named_arg_validate_name_and_default() -> Result<(), Error> {
   // `current_setting` fills its `missing_ok` default in the host when the
   // caller omits the trailing parameter.
   assert!(bind("SELECT current_setting(setting_name => 'work_mem')").is_ok());
@@ -119,7 +119,7 @@ fn system_function_named_arguments_validate_names_and_defaults() -> Result<(), E
 }
 
 #[test]
-fn builtin_srf_fills_omitted_trailing_defaults() -> Result<(), Error> {
+fn builtin_srf_fill_omitted_trailing_default() -> Result<(), Error> {
   // `generate_series` defaults `step` at runtime, so a named call may omit it
   // while still reordering the parameters it does pass.
   let plan = bind("SELECT * FROM generate_series(stop => 3, start => 1)")?;
@@ -141,7 +141,7 @@ fn builtin_srf_fills_omitted_trailing_defaults() -> Result<(), Error> {
 }
 
 #[test]
-fn vector_subscripts_keep_their_declared_element_type() -> Result<(), Error> {
+fn vector_subscript_keep_declared_element_type() -> Result<(), Error> {
   // A parenthesized cast keeps the subscript on the vector value; a bare
   // `::int2vector[0]` is parsed as an array-dimension suffix by the type-name
   // grammar.
@@ -237,7 +237,7 @@ impl CatalogView for RoutineCatalog {
 }
 
 #[test]
-fn lateral_set_returning_routine_reorders_named_arguments() -> Result<(), Error> {
+fn lateral_set_returning_routine_reorder_named_arg() -> Result<(), Error> {
   let catalog = RoutineCatalog {
     base: SchemaSnapshot::from_ddl("CREATE SCHEMA s; CREATE TABLE public.t (id int4);")?,
   };
@@ -270,7 +270,7 @@ fn lateral_set_returning_routine_reorders_named_arguments() -> Result<(), Error>
 }
 
 #[test]
-fn lateral_set_returning_routine_rejects_bad_names() -> Result<(), Error> {
+fn lateral_set_returning_routine_reject_bad_name() -> Result<(), Error> {
   let catalog = RoutineCatalog {
     base: SchemaSnapshot::from_ddl("CREATE SCHEMA s; CREATE TABLE public.t (id int4);")?,
   };
