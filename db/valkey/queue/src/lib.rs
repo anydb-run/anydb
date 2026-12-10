@@ -18,6 +18,7 @@ mod engine;
 mod error;
 mod list;
 mod list_block;
+mod list_chunk_row;
 mod list_store;
 mod list_trim;
 mod stream;
@@ -35,15 +36,15 @@ pub use cfg::{
   DEFAULT_CHUNK_ITEM_MAX, DEFAULT_MAX_ITEM_CNT, QueueCfg, chunk_key, decode_i64, encode_i64,
   queue_head_seq_key, queue_seq_key,
 };
-pub use chunk::{ListChunk, decode_chunk, decode_list_chunk, encode_chunk};
+pub use chunk::{ListChunk, decode_chunk, decode_inline_item_li, decode_list_chunk, encode_chunk};
 pub use engine::ValkeyQueue;
 pub use error::{Error, Result};
 pub use list::{ListPop, ListSide};
 pub use stream::{
-  AddId, ClaimedEntry, ConsumerInfo, ConsumerPending, GroupInfo, GroupReadId, GroupStart, IdBound,
-  PendingEntry, PendingRangeCfg, PendingSummary, STREAM_ID_LEN, StreamEntry, StreamId, StreamInfo,
-  StreamRead, StreamReadId, TrimBy, TrimCfg, XAddCfg, XAutoClaimCfg, XAutoClaimOutcome, XClaimCfg,
-  XReadCfg, XReadGroupCfg,
+  AddId, CONSUMER_INACTIVE_NONE, ClaimedEntry, ConsumerInfo, ConsumerPending, GroupInfo,
+  GroupReadId, GroupStart, IdBound, PendingEntry, PendingRangeCfg, PendingSummary, STREAM_ID_LEN,
+  StreamEntry, StreamId, StreamInfo, StreamRead, StreamReadId, TrimBy, TrimCfg, XAddCfg,
+  XAutoClaimCfg, XAutoClaimOutcome, XClaimCfg, XReadCfg, XReadGroupCfg,
 };
 pub use wake::{KeyWakeHandle, KeyWakeInbox, KeyWakeMsg, Waiter};
 pub use zset_block::{ZPair, ZSetPop, decode_score, encode_score};

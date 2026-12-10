@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_valkey_queue::{QueueCfg, ValkeyQueue};
+use anydb_valkey_queue::{Error, QueueCfg, ValkeyQueue};
 use anydb_valkey_store::{
   ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem, decode_meta, meta_key,
 };
@@ -128,6 +128,24 @@ fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Valk
   let physical = keyspace.pack(&meta_key(tenant(), db(), key));
   let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
   decode_meta(&raw).unwrap()
+}
+
+#[test]
+fn non_zset_keys_report_wrong_type() {
+  let (queue, ..) = setup();
+  block_on(queue.rpush(b"l", &[v("a")])).unwrap();
+  assert!(matches!(
+    block_on(queue.zadd(b"l", &[pair(1.0, "a")])),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(queue.zpopmin(b"l", 1)),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(queue.bzpopmin(&[b"l".to_vec()], Some(Duration::from_millis(1)))),
+    Err(Error::WrongType)
+  ));
 }
 
 #[test]

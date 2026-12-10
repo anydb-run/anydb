@@ -7,7 +7,7 @@ use core::{
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_valkey_queue::{QueueCfg, ValkeyQueue, chunk_key, encode_i64};
+use anydb_valkey_queue::{QueueCfg, ValkeyQueue, chunk_key, decode_inline_item_li, encode_i64};
 use anydb_valkey_store::{SubTag, ValkeyKeyspace, ValkeyMeta, decode_meta, meta_key, sub_key};
 
 thread_local! {
@@ -160,6 +160,22 @@ fn head_rewrite_after_pop_keeps_positions() {
   let all = block_on(queue.lrange(b"l", 0, 4)).unwrap();
   assert_eq!(all, vec![b"x".to_vec(), item(3), item(4), item(5), item(6)]);
   assert_eq!(block_on(queue.llen(b"l")).unwrap(), 78);
+}
+
+#[test]
+fn public_inline_decoder_reads_a_length_prefixed_sequence() {
+  let mut raw = Vec::new();
+  raw.extend_from_slice(&2_u32.to_be_bytes());
+  raw.extend_from_slice(&1_u32.to_be_bytes());
+  raw.push(b'a');
+  raw.extend_from_slice(&2_u32.to_be_bytes());
+  raw.extend_from_slice(b"bc");
+  assert_eq!(
+    decode_inline_item_li(&raw).unwrap(),
+    vec![b"a".to_vec(), b"bc".to_vec()]
+  );
+  assert!(decode_inline_item_li(&[]).unwrap().is_empty());
+  assert!(decode_inline_item_li(&raw[..4]).is_err());
 }
 
 #[test]

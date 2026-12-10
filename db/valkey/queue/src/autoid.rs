@@ -111,12 +111,16 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     self.auto_counter_apply(ctx, meta, &delta, &mut shard_li)?;
     Ok(
       usize::try_from(total_before)
-        .unwrap_or(usize::MAX)
+        .map_err(|_| Error::CorruptList)?
         .saturating_add(item_li.len()),
     )
   }
 
   /// Pops up to `count` elements from one side of an AutoID list.
+  ///
+  /// Only the boundary chunks needed to satisfy `count` are read: a forward
+  /// sweep from the head or a reverse sweep from the tail stops as soon as the
+  /// requested elements are collected, so one pop never materializes the list.
   pub(crate) async fn auto_pop_txn(
     &self,
     ctx: &mut TxnCtx<'_, B>,
@@ -125,57 +129,82 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     side: ListSide,
     count: usize,
   ) -> Result<Vec<Vec<u8>>> {
-    let pair_li = self.auto_scan(ctx, meta.version).await?;
-    let mut chunk_li = Vec::with_capacity(pair_li.len());
-    for (seq, raw) in pair_li {
-      chunk_li.push((seq, decode_list_chunk(&raw)?));
-    }
     let mut shard_li = self.auto_shard_li(ctx, meta.version).await?;
     let total_before =
       usize::try_from(AdaptiveCounter::total(&shard_li)).map_err(|_| Error::CorruptList)?;
     if total_before == 0 {
       self.store.push_drop(key, meta, ctx.mutation_li)?;
+      self.forget_append(key);
       return Ok(Vec::new());
     }
+    if count == 0 {
+      return Ok(Vec::new());
+    }
+    let prefix = self.data_start(meta.version);
+    let end = self.data_end(meta.version);
+    let page = AUTOID_SWEEP_PAGE;
+    let mut cursor_front = prefix.clone();
+    let mut cursor_back = end.clone();
     let mut delta = [0_i64; SHARD_CNT];
     let mut out = Vec::new();
-    match side {
-      ListSide::Left => {
-        for (seq, chunk) in &mut chunk_li {
-          if out.len() >= count {
-            break;
+    while out.len() < count {
+      let pair_li = match side {
+        ListSide::Left => {
+          self
+            .store
+            .view_scan(&ctx.view(), &cursor_front, &end, page)
+            .await?
+        }
+        ListSide::Right => {
+          self
+            .store
+            .view_scan_reverse(&ctx.view(), &prefix, &cursor_back, page)
+            .await?
+        }
+      };
+      if pair_li.is_empty() {
+        break;
+      }
+      let page_len = pair_li.len();
+      for (row_key, raw) in pair_li {
+        let seq = decode_i64(
+          row_key
+            .strip_prefix(prefix.as_slice())
+            .ok_or(Error::CorruptList)?,
+        )
+        .ok_or(Error::CorruptList)?;
+        match side {
+          ListSide::Left => {
+            cursor_front = row_key;
+            cursor_front.push(0);
           }
-          let take = (count - out.len()).min(chunk.item_li.len());
-          if take == 0 {
-            continue;
+          ListSide::Right => cursor_back = row_key,
+        }
+        let mut chunk = decode_list_chunk(&raw)?;
+        let take = (count - out.len()).min(chunk.item_li.len());
+        if take == 0 {
+          continue;
+        }
+        match side {
+          ListSide::Left => out.extend(chunk.item_li.drain(..take)),
+          ListSide::Right => {
+            let split = chunk.item_li.len() - take;
+            let mut popped = chunk.item_li.split_off(split);
+            popped.reverse();
+            out.extend(popped);
           }
-          out.extend(chunk.item_li.drain(..take));
-          let slot =
-            usize::try_from(seq.rem_euclid(SHARD_CNT as i64)).map_err(|_| Error::CorruptList)?;
-          delta[slot] =
-            delta[slot].saturating_sub(i64::try_from(take).map_err(|_| Error::CorruptList)?);
-          self.auto_chunk_after_pop(ctx, meta.version, *seq, chunk)?;
+        }
+        let slot =
+          usize::try_from(seq.rem_euclid(SHARD_CNT as i64)).map_err(|_| Error::CorruptList)?;
+        delta[slot] =
+          delta[slot].saturating_sub(i64::try_from(take).map_err(|_| Error::CorruptList)?);
+        self.auto_chunk_after_pop(ctx, meta.version, seq, &chunk)?;
+        if out.len() >= count {
+          break;
         }
       }
-      ListSide::Right => {
-        for (seq, chunk) in &mut chunk_li.iter_mut().rev() {
-          if out.len() >= count {
-            break;
-          }
-          let take = (count - out.len()).min(chunk.item_li.len());
-          if take == 0 {
-            continue;
-          }
-          let split = chunk.item_li.len() - take;
-          let mut popped = chunk.item_li.split_off(split);
-          popped.reverse();
-          out.extend(popped);
-          let slot =
-            usize::try_from(seq.rem_euclid(SHARD_CNT as i64)).map_err(|_| Error::CorruptList)?;
-          delta[slot] =
-            delta[slot].saturating_sub(i64::try_from(take).map_err(|_| Error::CorruptList)?);
-          self.auto_chunk_after_pop(ctx, meta.version, *seq, chunk)?;
-        }
+      if page_len < AUTOID_SWEEP_PAGE as usize {
+        break;
       }
     }
     self.auto_counter_apply(ctx, meta, &delta, &mut shard_li)?;
@@ -188,8 +217,37 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     }
     if out.len() >= total_before {
       self.store.push_drop(key, meta, ctx.mutation_li)?;
+      self.forget_append(key);
     }
     Ok(out)
+  }
+
+  /// Reads the element at one boundary of an AutoID list.
+  pub(crate) async fn auto_peek_one(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    meta: &ValkeyMeta,
+    side: ListSide,
+  ) -> Result<Option<Vec<u8>>> {
+    let begin = self.data_start(meta.version);
+    let end = self.data_end(meta.version);
+    let pair_li = if side.is_left() {
+      self.store.view_scan(&ctx.view(), &begin, &end, 1).await?
+    } else {
+      self
+        .store
+        .view_scan_reverse(&ctx.view(), &begin, &end, 1)
+        .await?
+    };
+    let Some((_, raw)) = pair_li.into_iter().next() else {
+      return Ok(None);
+    };
+    let chunk = decode_list_chunk(&raw)?;
+    Ok(if side.is_left() {
+      chunk.item_li.into_iter().next()
+    } else {
+      chunk.item_li.into_iter().next_back()
+    })
   }
 
   /// Rewrites one list into AutoID mode under a fresh version.
@@ -200,7 +258,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     old: &ValkeyMeta,
     item_li: &[Vec<u8>],
   ) -> Result<()> {
-    let version = self.store.next_version(ctx.txn, Some(old)).await?;
+    let version = self.alloc_version(ctx, Some(old)).await?;
     let mut meta = ValkeyMeta::new(ValkeyType::List, version);
     meta.expire_at_ms = old.expire_at_ms;
     meta.encoding = LIST_ENC_AUTOID;

@@ -93,19 +93,59 @@ fn pop_and_move_only_touch_the_boundary_chunks() {
   let queue = &fixture.queue;
   let item_li: Vec<Vec<u8>> = (0..200).map(item).collect();
   assert_eq!(block_on(queue.rpush(b"l", &item_li)).unwrap(), 200);
+  let dst_item_li: Vec<Vec<u8>> = (0..100).map(item).collect();
+  assert_eq!(block_on(queue.rpush(b"m", &dst_item_li)).unwrap(), 100);
   let version = meta_of(&fixture, b"l").unwrap().version;
+  let dst_version = meta_of(&fixture, b"m").unwrap().version;
   assert_eq!(block_on(queue.lpop(b"l", 1)).unwrap(), vec![item(0)]);
   assert_eq!(block_on(queue.rpop(b"l", 1)).unwrap(), vec![item(199)]);
   // The interior chunks stay untouched by a single-element pop.
   assert!(chunk_value(&fixture, version, 1).is_some());
   let moved = block_on(queue.lmove(b"l", b"m", true, false)).unwrap();
   assert_eq!(moved, Some(item(1)));
+  // A chunked move rewrites only the boundary chunks and keeps both versions.
+  let src_after = meta_of(&fixture, b"l").unwrap();
+  let dst_after = meta_of(&fixture, b"m").unwrap();
+  assert_eq!(src_after.version, version);
+  assert_eq!(dst_after.version, dst_version);
+  assert!(chunk_value(&fixture, version, 1).is_some());
+  assert!(chunk_value(&fixture, dst_version, 0).is_some());
   assert_eq!(
     block_on(queue.lrange(b"l", 0, 1)).unwrap(),
     vec![item(2), item(3)]
   );
-  assert_eq!(block_on(queue.lrange(b"m", 0, -1)).unwrap(), vec![item(1)]);
+  let dst_all = block_on(queue.lrange(b"m", 0, -1)).unwrap();
+  assert_eq!(dst_all.len(), 101);
+  assert_eq!(dst_all.last(), Some(&item(1)));
   assert_eq!(block_on(queue.llen(b"l")).unwrap(), 197);
+  assert_eq!(block_on(queue.llen(b"m")).unwrap(), 101);
+}
+
+#[test]
+fn self_move_rotates_in_place_without_changing_the_version() {
+  let fixture = setup();
+  let queue = &fixture.queue;
+  let item_li: Vec<Vec<u8>> = (0..150).map(item).collect();
+  assert_eq!(block_on(queue.rpush(b"l", &item_li)).unwrap(), 150);
+  let version = meta_of(&fixture, b"l").unwrap().version;
+  assert_eq!(
+    block_on(queue.lmove(b"l", b"l", true, false)).unwrap(),
+    Some(item(0))
+  );
+  assert_eq!(meta_of(&fixture, b"l").unwrap().version, version);
+  let all = block_on(queue.lrange(b"l", 0, -1)).unwrap();
+  assert_eq!(all.len(), 150);
+  assert_eq!(all.first(), Some(&item(1)));
+  assert_eq!(all.last(), Some(&item(0)));
+
+  assert_eq!(
+    block_on(queue.lmove(b"l", b"l", false, true)).unwrap(),
+    Some(item(0))
+  );
+  assert_eq!(meta_of(&fixture, b"l").unwrap().version, version);
+  let all = block_on(queue.lrange(b"l", 0, -1)).unwrap();
+  assert_eq!(all.first(), Some(&item(0)));
+  assert_eq!(all.last(), Some(&item(149)));
 }
 
 #[test]

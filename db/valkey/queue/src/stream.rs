@@ -21,10 +21,12 @@ use crate::error::{Error, Result};
 
 /// Byte width of one encoded stream identifier.
 pub const STREAM_ID_LEN: usize = 16;
-/// Byte width of one encoded group metadata row.
+/// Byte width of the fixed head of one group metadata row.
 pub(crate) const GROUP_META_LEN: usize = 48;
 /// Byte width of one encoded consumer metadata row.
-pub(crate) const CONSUMER_META_LEN: usize = 24;
+pub(crate) const CONSUMER_META_LEN: usize = 32;
+/// `active_ms` value of a consumer that has never delivered an entry.
+pub const CONSUMER_INACTIVE_NONE: u64 = u64::MAX;
 /// Byte width of the stream-specific metadata extension.
 pub(crate) const STREAM_STATE_LEN: usize = 48;
 
@@ -64,6 +66,7 @@ struct GroupMetaWire {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct ConsumerMetaWire {
+  version: U64,
   seen_ms: U64,
   active_ms: U64,
   pel_cnt: U64,
@@ -374,7 +377,8 @@ pub struct ConsumerInfo {
   pub pending: u64,
   /// Milliseconds since the last attempted interaction.
   pub idle_ms: u64,
-  /// Milliseconds since the last successful interaction.
+  /// Milliseconds since the last successful interaction, or
+  /// [`CONSUMER_INACTIVE_NONE`] when the consumer never delivered an entry.
   pub inactive_ms: u64,
 }
 
@@ -553,7 +557,11 @@ impl StreamState {
 }
 
 /// Group metadata row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The row carries the independent version of every consumer PEL index, so
+/// `XGROUP DESTROY` and stream deletion can hand every consumer version to the
+/// shared GC queue without scanning the consumer rows one by one.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GroupMeta {
   /// Version owning every consumer, pending and index row of this group.
   pub version: u64,
@@ -565,11 +573,13 @@ pub(crate) struct GroupMeta {
   pub pel_cnt: u64,
   /// Number of consumers.
   pub consumer_cnt: u64,
+  /// Version owning the PEL index rows of every live consumer.
+  pub consumer_version_li: Vec<u64>,
 }
 
 impl GroupMeta {
   /// Serializes the group row.
-  pub(crate) fn encode(&self) -> [u8; GROUP_META_LEN] {
+  pub(crate) fn encode(&self) -> Vec<u8> {
     let wire = GroupMetaWire {
       version: U64::new(self.version),
       last_ms: U64::new(self.last_id.ms),
@@ -578,16 +588,35 @@ impl GroupMeta {
       pel_cnt: U64::new(self.pel_cnt),
       consumer_cnt: U64::new(self.consumer_cnt),
     };
-    let mut out = [0_u8; GROUP_META_LEN];
-    out.copy_from_slice(wire.as_bytes());
+    let mut out = Vec::with_capacity(GROUP_META_LEN + 4 + self.consumer_version_li.len() * 8);
+    out.extend_from_slice(wire.as_bytes());
+    let cnt = u32::try_from(self.consumer_version_li.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&cnt.to_be_bytes());
+    for version in &self.consumer_version_li {
+      out.extend_from_slice(&version.to_be_bytes());
+    }
     out
   }
 
   /// Reads one group row.
   pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
     let (wire, rest) = GroupMetaWire::ref_from_prefix(raw).map_err(|_| Error::CorruptStream)?;
+    let (cnt_raw, version_raw) = rest.split_at_checked(4).ok_or(Error::CorruptStream)?;
+    let cnt = u32::from_be_bytes(cnt_raw.try_into().map_err(|_| Error::CorruptStream)?);
+    let want = usize::try_from(cnt)
+      .map_err(|_| Error::CorruptStream)?
+      .checked_mul(8)
+      .ok_or(Error::CorruptStream)?;
+    if version_raw.len() != want {
+      return Err(Error::CorruptStream);
+    }
+    let (chunk_li, rest) = version_raw.as_chunks::<8>();
     if !rest.is_empty() {
       return Err(Error::CorruptStream);
+    }
+    let mut consumer_version_li = Vec::with_capacity(want / 8);
+    for chunk in chunk_li {
+      consumer_version_li.push(u64::from_be_bytes(*chunk));
     }
     Ok(Self {
       version: wire.version.get(),
@@ -595,6 +624,7 @@ impl GroupMeta {
       entries_read: wire.entries_read.get(),
       pel_cnt: wire.pel_cnt.get(),
       consumer_cnt: wire.consumer_cnt.get(),
+      consumer_version_li,
     })
   }
 }
@@ -602,9 +632,11 @@ impl GroupMeta {
 /// Consumer metadata row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConsumerMeta {
+  /// Version owning the PEL index rows of this consumer.
+  pub version: u64,
   /// Last attempted interaction.
   pub seen_ms: u64,
-  /// Last successful interaction.
+  /// Last successful interaction, or [`CONSUMER_INACTIVE_NONE`].
   pub active_ms: u64,
   /// Number of pending entries owned by the consumer.
   pub pel_cnt: u64,
@@ -614,6 +646,7 @@ impl ConsumerMeta {
   /// Serializes the consumer row.
   pub(crate) fn encode(&self) -> [u8; CONSUMER_META_LEN] {
     let wire = ConsumerMetaWire {
+      version: U64::new(self.version),
       seen_ms: U64::new(self.seen_ms),
       active_ms: U64::new(self.active_ms),
       pel_cnt: U64::new(self.pel_cnt),
@@ -630,6 +663,7 @@ impl ConsumerMeta {
       return Err(Error::CorruptStream);
     }
     Ok(Self {
+      version: wire.version.get(),
       seen_ms: wire.seen_ms.get(),
       active_ms: wire.active_ms.get(),
       pel_cnt: wire.pel_cnt.get(),
@@ -667,11 +701,7 @@ impl PendingMeta {
   pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
     let (head, body) = PendingLen::ref_from_prefix(raw).map_err(|_| Error::CorruptStream)?;
     let len = usize::from(head.len.get());
-    let consumer_end = len.checked_add(2).ok_or(Error::CorruptStream)?;
-    let consumer = raw
-      .get(2..consumer_end)
-      .ok_or(Error::CorruptStream)?
-      .to_vec();
+    let consumer = body.get(..len).ok_or(Error::CorruptStream)?.to_vec();
     let tail = body.get(len..).ok_or(Error::CorruptStream)?;
     let (delivery, rest) =
       PendingDelivery::ref_from_prefix(tail).map_err(|_| Error::CorruptStream)?;

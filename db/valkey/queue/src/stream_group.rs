@@ -8,10 +8,11 @@ use crate::{
   engine::{TxnCtx, ValkeyQueue},
   error::{Error, Result},
   stream::{
-    ConsumerMeta, ConsumerPending, GroupMeta, GroupStart, IdBound, PendingEntry, PendingMeta,
-    PendingRangeCfg, PendingSummary, StreamId, unique_id_li,
+    CONSUMER_INACTIVE_NONE, ConsumerMeta, ConsumerPending, GroupMeta, GroupStart, IdBound,
+    PendingEntry, PendingMeta, PendingRangeCfg, PendingSummary, StreamId, add_consumer_delta,
+    unique_id_li,
   },
-  stream_group_store::GroupRef,
+  stream_group_store::{ConsumerRef, GroupRef},
   stream_key::{id_of_pending_key, pel_key, pel_range},
   stream_meta::STREAM_SWEEP_PAGE,
 };
@@ -30,6 +31,9 @@ struct GroupCreateArg<'a> {
 
 impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// `XGROUP CREATE`: creates one consumer group, optionally creating the key.
+  ///
+  /// The stream and the group are written by one transaction, so a failed group
+  /// creation can never leave an empty stream behind.
   pub async fn xgroup_create(
     &self,
     key: &[u8],
@@ -41,30 +45,17 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
     let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
-    let Some(meta) = self.stream_load_meta(&mut ctx, key).await? else {
-      if !mkstream {
-        return Err(Error::NoStream);
+    let (meta, stream_created) = match self.stream_load_meta(&mut ctx, key).await? {
+      Some(meta) => (meta, false),
+      None => {
+        if !mkstream {
+          return Err(Error::NoStream);
+        }
+        let version = self.alloc_version(&ctx, None).await?;
+        let fresh = self.stream_new_meta(version);
+        self.store.push_meta(key, &fresh, ctx.mutation_li)?;
+        (fresh, true)
       }
-      // Create the stream in its own transaction: the group then receives a
-      // version strictly newer than the stream row, so destroying the group
-      // can never reclaim stream data.
-      let version = self.store.next_version(ctx.txn, None).await?;
-      let fresh = self.stream_new_meta(version);
-      self.store.push_meta(key, &fresh, ctx.mutation_li)?;
-      self.store.finish_txn(txn, mutation_li).await?;
-      let txn = self.store.begin_txn().await?;
-      let mut load_mutation_li = Vec::new();
-      let mut load_ctx = TxnCtx::new(&txn, &mut load_mutation_li);
-      let Some(meta) = self.stream_load_meta(&mut load_ctx, key).await? else {
-        return Err(Error::NoStream);
-      };
-      let arg = GroupCreateArg {
-        key,
-        group,
-        start,
-        entries_read,
-      };
-      return self.xgroup_create_commit(txn, Vec::new(), meta, arg).await;
     };
     let arg = GroupCreateArg {
       key,
@@ -72,7 +63,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       start,
       entries_read,
     };
-    self.xgroup_create_commit(txn, mutation_li, meta, arg).await
+    self
+      .xgroup_create_commit(txn, mutation_li, meta, arg, stream_created)
+      .await
   }
 
   /// Creates one group whose child rows are owned by a fresh data version.
@@ -82,6 +75,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     mut mutation_li: Vec<MutationEntry>,
     mut meta: ValkeyMeta,
     arg: GroupCreateArg<'_>,
+    stream_created: bool,
   ) -> Result<bool> {
     let GroupCreateArg {
       key,
@@ -90,6 +84,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       entries_read,
     } = arg;
     let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
+    // The stream version was already allocated by this command when the key had
+    // to be created, so the group must take the next distinct version.
+    ctx.version_used.set(stream_created);
     if self
       .stream_group_get(&mut ctx, meta.version, group)
       .await?
@@ -97,7 +94,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     {
       return Err(Error::BusyGroup);
     }
-    let group_version = self.store.next_version(ctx.txn, Some(&meta)).await?;
+    let group_version = self.alloc_version(&ctx, Some(&meta)).await?;
     let mut state = self.stream_state(&meta)?;
     let last_id = match start {
       GroupStart::Last => state.last_id,
@@ -115,6 +112,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       }),
       pel_cnt: 0,
       consumer_cnt: 0,
+      consumer_version_li: Vec::new(),
     };
     self.group_store(&mut ctx, meta.version, group, &group_meta)?;
     state.group_cnt = state.group_cnt.saturating_add(1);
@@ -124,7 +122,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     Ok(true)
   }
 
-  /// `XGROUP DESTROY`: drops the group in O(1) and reclaims its rows lazily.
+  /// `XGROUP DESTROY`: drops the group and reclaims every owned version.
+  ///
+  /// The group row already lists the independent PEL index version of every
+  /// consumer, so destroying a group only reads two rows and never sweeps the
+  /// pending list or the consumer rows.
   pub async fn xgroup_destroy(&self, key: &[u8], group: &[u8]) -> Result<bool> {
     let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
@@ -137,11 +139,15 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       self.store.finish_txn(txn, mutation_li).await?;
       return Ok(false);
     };
-    // The group metadata row disappears immediately, while every consumer and
-    // pending row of the group version is handed to the shared GC queue.
+    let enqueued_ms = self.gc_ms(&ctx);
     self
       .store
-      .push_gc_task(group_meta.version, self.gc_ms(&ctx), ctx.mutation_li)?;
+      .push_gc_task(group_meta.version, enqueued_ms, ctx.mutation_li)?;
+    for consumer_version in &group_meta.consumer_version_li {
+      self
+        .store
+        .push_gc_task(*consumer_version, enqueued_ms, ctx.mutation_li)?;
+    }
     self.group_delete(&mut ctx, meta.version, group)?;
     let mut state = self.stream_state(&meta)?;
     state.group_cnt = state.group_cnt.saturating_sub(1);
@@ -168,7 +174,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let Some(mut group_meta) = self.stream_group_get(&mut ctx, meta.version, group).await? else {
       return Err(Error::NoGroup);
     };
-    self.stream_share_meta(key, ctx.mutation_li);
+    self.store.share_meta(key, ctx.mutation_li);
     let state = self.stream_state(&meta)?;
     group_meta.last_id = match start {
       GroupStart::Last => {
@@ -209,11 +215,13 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       self.store.finish_txn(txn, mutation_li).await?;
       return Ok(false);
     }
-    self.stream_share_meta(key, ctx.mutation_li);
+    self.store.share_meta(key, ctx.mutation_li);
     let now = self.store.now_ms(&ctx.view());
+    let version = self.alloc_version(&ctx, None).await?;
     let consumer_meta = ConsumerMeta {
+      version,
       seen_ms: now,
-      active_ms: now,
+      active_ms: CONSUMER_INACTIVE_NONE,
       pel_cnt: 0,
     };
     self.consumer_store(
@@ -224,12 +232,17 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       &consumer_meta,
     )?;
     group_meta.consumer_cnt = group_meta.consumer_cnt.saturating_add(1);
+    group_meta.consumer_version_li.push(version);
     self.group_store(&mut ctx, meta.version, group, &group_meta)?;
     self.store.finish_txn(txn, mutation_li).await?;
     Ok(true)
   }
 
   /// `XGROUP DELCONSUMER`: removes one consumer and returns its pending count.
+  ///
+  /// The consumer PEL index owns an independent version, so one transaction
+  /// deletes the metadata row, decrements the counters and hands that version
+  /// to the GC queue without ever scanning the pending list.
   pub async fn xgroup_delconsumer(&self, key: &[u8], group: &[u8], consumer: &[u8]) -> Result<u64> {
     let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
@@ -240,45 +253,26 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let Some(mut group_meta) = self.stream_group_get(&mut ctx, meta.version, group).await? else {
       return Err(Error::NoGroup);
     };
-    if self
+    let Some(consumer_meta) = self
       .consumer_get(&mut ctx, group_meta.version, group, consumer)
       .await?
-      .is_none()
-    {
+    else {
       self.store.finish_txn(txn, mutation_li).await?;
       return Ok(0);
-    }
-    self.stream_share_meta(key, ctx.mutation_li);
-    let page = usize::try_from(STREAM_SWEEP_PAGE).unwrap_or(usize::MAX);
-    let group_ref = GroupRef {
-      version: group_meta.version,
-      group,
     };
-    let mut cursor = StreamId::ZERO;
-    let mut removed = 0_u64;
-    loop {
-      let id_li = self
-        .consumer_pel_page(&mut ctx, group_ref, consumer, cursor, STREAM_SWEEP_PAGE)
-        .await?;
-      if id_li.is_empty() {
-        break;
-      }
-      let last = *id_li.last().ok_or(Error::CorruptStream)?;
-      for id in &id_li {
-        self.pel_delete(&mut ctx, group_meta.version, group, consumer, *id)?;
-        removed = removed.saturating_add(1);
-      }
-      if id_li.len() < page {
-        break;
-      }
-      cursor = last;
-    }
+    self.store.share_meta(key, ctx.mutation_li);
+    self
+      .store
+      .push_gc_task(consumer_meta.version, self.gc_ms(&ctx), ctx.mutation_li)?;
     self.consumer_delete(&mut ctx, group_meta.version, group, consumer)?;
     group_meta.consumer_cnt = group_meta.consumer_cnt.saturating_sub(1);
-    group_meta.pel_cnt = group_meta.pel_cnt.saturating_sub(removed);
+    group_meta.pel_cnt = group_meta.pel_cnt.saturating_sub(consumer_meta.pel_cnt);
+    group_meta
+      .consumer_version_li
+      .retain(|version| *version != consumer_meta.version);
     self.group_store(&mut ctx, meta.version, group, &group_meta)?;
     self.store.finish_txn(txn, mutation_li).await?;
-    Ok(removed)
+    Ok(consumer_meta.pel_cnt)
   }
 
   /// `XACK`: removes identifiers from one group pending list.
@@ -293,33 +287,56 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let Some(mut group_meta) = self.stream_group_get(&mut ctx, meta.version, group).await? else {
       return Err(Error::NoGroup);
     };
-    self.stream_share_meta(key, ctx.mutation_li);
+    self.store.share_meta(key, ctx.mutation_li);
     let id_li = unique_id_li(id_li);
     let pending_li = self
       .pel_li(&mut ctx, group_meta.version, group, &id_li)
       .await?;
+    let owner_li: Vec<Vec<u8>> = pending_li
+      .iter()
+      .flatten()
+      .map(|pending| pending.consumer.clone())
+      .collect();
+    let version_by_owner = self
+      .consumer_version_map(&mut ctx, group_meta.version, group, &owner_li)
+      .await?;
     let mut delta_by_consumer: HashMap<Vec<u8>, i64> = HashMap::with_capacity(4);
     let mut removed = 0_u64;
+    let mut live_removed = 0_u64;
     for (id, pending) in id_li.into_iter().zip(pending_li) {
       let Some(pending) = pending else {
         continue;
       };
-      self.pel_delete(
-        &mut ctx,
-        group_meta.version,
-        group,
-        pending.consumer.as_slice(),
-        id,
-      )?;
-      let delta = delta_by_consumer.entry(pending.consumer).or_insert(0);
-      *delta = delta.saturating_sub(1);
+      match version_by_owner.get(&pending.consumer) {
+        Some(consumer_version) => {
+          self.pel_delete(
+            &mut ctx,
+            GroupRef {
+              version: group_meta.version,
+              group,
+            },
+            ConsumerRef {
+              version: *consumer_version,
+              consumer: pending.consumer.as_slice(),
+            },
+            id,
+          )?;
+          add_consumer_delta(&mut delta_by_consumer, pending.consumer.as_slice(), -1);
+          live_removed = live_removed.saturating_add(1);
+        }
+        None => {
+          // The consumer was already deleted, so its index rows are owned by a
+          // version the GC queue will reclaim; only the stale group row is left.
+          self.pel_delete_group(&mut ctx, group_meta.version, group, id)?;
+        }
+      }
       removed = removed.saturating_add(1);
     }
     let delta_li: Vec<(Vec<u8>, i64)> = delta_by_consumer.into_iter().collect();
     self
       .consumer_adjust_li(&mut ctx, group_meta.version, group, &delta_li)
       .await?;
-    group_meta.pel_cnt = group_meta.pel_cnt.saturating_sub(removed);
+    group_meta.pel_cnt = group_meta.pel_cnt.saturating_sub(live_removed);
     self.group_store(&mut ctx, meta.version, group, &group_meta)?;
     self.store.finish_txn(txn, mutation_li).await?;
     Ok(removed)
@@ -407,10 +424,26 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       if pair_li.is_empty() {
         break;
       }
-      let last = pair_li.last().map(|(key, _)| key.clone());
-      for (key, raw) in pair_li {
-        let id = id_of_pending_key(&key)?;
+      let mut last = None;
+      let mut row_li = Vec::with_capacity(pair_li.len());
+      for (row_key, raw) in pair_li {
+        let id = id_of_pending_key(&row_key)?;
         let pending = PendingMeta::decode(&raw)?;
+        last = Some(row_key);
+        row_li.push((id, pending));
+      }
+      let owner_li: Vec<Vec<u8>> = row_li
+        .iter()
+        .map(|(_, pending)| pending.consumer.clone())
+        .collect();
+      let version_by_owner = self
+        .consumer_version_map(&mut ctx, group_meta.version, group, &owner_li)
+        .await?;
+      for (id, pending) in row_li {
+        if !version_by_owner.contains_key(&pending.consumer) {
+          self.pel_delete_group(&mut ctx, group_meta.version, group, id)?;
+          continue;
+        }
         let idle_ms = now.saturating_sub(pending.delivery_ms);
         if cfg.idle_ms.is_some_and(|min_idle| idle_ms < min_idle) {
           continue;
@@ -430,11 +463,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
           break;
         }
       }
-      let Some(last) = last else {
+      let Some(mut last) = last else {
         break;
       };
+      last.push(0);
       cursor = last;
-      cursor.push(0);
     }
     self.store.finish_txn(txn, mutation_li).await?;
     Ok(out)

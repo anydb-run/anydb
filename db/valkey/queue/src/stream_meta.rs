@@ -13,7 +13,7 @@ use crate::{
   chunk::{decode_chunk, encode_chunk},
   engine::{TxnCtx, ValkeyQueue},
   error::{Error, Result},
-  stream::{GroupMeta, StreamEntry, StreamId, StreamState, TrimBy, TrimCfg},
+  stream::{GroupMeta, PendingMeta, StreamEntry, StreamId, StreamState, TrimBy, TrimCfg},
   stream_key::{entry_high, entry_key, entry_low, group_meta_key, id_of_pending_key, pel_range},
 };
 
@@ -21,6 +21,8 @@ use crate::{
 pub(crate) const STREAM_TRIM_WORK_MAX: usize = 1 << 14;
 /// Rows read by one page of an unbounded row sweep.
 pub(crate) const STREAM_SWEEP_PAGE: u32 = 1_024;
+/// [`STREAM_SWEEP_PAGE`] as a native-width count.
+pub(crate) const STREAM_SWEEP_PAGE_USIZE: usize = STREAM_SWEEP_PAGE as usize;
 
 /// Outcome of one bounded trimming call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +44,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       .store
       .load_meta_view(&ctx.view(), &[key.to_vec()])
       .await?;
-    self.drop_expired(&expired_li, ctx.mutation_li)?;
+    self.drop_expired(ctx, &expired_li).await?;
     let meta = meta_li.pop().flatten();
     if let Some(meta) = &meta {
       stream_check(meta)?;
@@ -66,18 +68,6 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let mut meta = ValkeyMeta::new(ValkeyType::Stream, version);
     meta.ext_header = StreamState::new().encode().to_vec();
     meta
-  }
-
-  /// Shares one stream metadata row when a command writes only its sub-keys.
-  ///
-  /// Concurrent group and pending-list writers still commit together, while a
-  /// `DEL` that deletes the metadata row conflicts with every in-flight row
-  /// write instead of letting it commit orphan group or pending data.
-  pub(crate) fn stream_share_meta(&self, key: &[u8], mutation_li: &mut Vec<MutationEntry>) {
-    let meta_key = self.meta_key_of(key);
-    if !mutation_li.iter().any(|entry| entry.key == meta_key) {
-      mutation_li.push(MutationEntry::shared_lock(&meta_key));
-    }
   }
 
   /// Reads one half-open entry range in stream or reverse order.
@@ -133,12 +123,10 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       return Ok(Vec::new());
     }
     let begin = match after {
-      Some(id) => entry_key(
-        self.tenant_id(),
-        self.db_id(),
-        version,
-        id.succ().ok_or(Error::InvalidId)?,
-      ),
+      Some(id) => match id.succ() {
+        Some(next) => entry_key(self.tenant_id(), self.db_id(), version, next),
+        None => return Ok(Vec::new()),
+      },
       None => entry_low(self.tenant_id(), self.db_id(), version),
     };
     let end = entry_high(self.tenant_id(), self.db_id(), version);
@@ -297,7 +285,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let mut cursor = None;
     let mut exhausted = false;
     loop {
-      let page = budget.min(usize::try_from(STREAM_SWEEP_PAGE).unwrap_or(usize::MAX));
+      let page = budget.min(STREAM_SWEEP_PAGE_USIZE);
       let id_li = self
         .stream_id_window_after(ctx, meta.version, cursor, page)
         .await?;
@@ -343,7 +331,10 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     Ok(TrimOutcome { removed, exhausted })
   }
 
-  /// Reads the smallest or largest pending identifier of one group.
+  /// Reads the smallest or largest live pending identifier of one group.
+  ///
+  /// A pending row left behind by a deleted consumer is skipped and removed, so
+  /// the reported edge always belongs to a consumer that still exists.
   pub(crate) async fn stream_pel_edge(
     &self,
     ctx: &mut TxnCtx<'_, B>,
@@ -352,17 +343,60 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     reverse: bool,
   ) -> Result<Option<StreamId>> {
     let (begin, end) = pel_range(self.tenant_id(), self.db_id(), version, group)?;
-    let pair_li = if reverse {
-      self
-        .store
-        .view_scan_reverse(&ctx.view(), &begin, &end, 1)
-        .await?
-    } else {
-      self.store.view_scan(&ctx.view(), &begin, &end, 1).await?
-    };
-    match pair_li.first() {
-      Some((key, _)) => Ok(Some(id_of_pending_key(key)?)),
-      None => Ok(None),
+    let mut forward = begin.clone();
+    let mut backward = end.clone();
+    loop {
+      let pair_li = if reverse {
+        self
+          .store
+          .view_scan_reverse(&ctx.view(), &begin, &backward, STREAM_SWEEP_PAGE)
+          .await?
+      } else {
+        self
+          .store
+          .view_scan(&ctx.view(), &forward, &end, STREAM_SWEEP_PAGE)
+          .await?
+      };
+      if pair_li.is_empty() {
+        return Ok(None);
+      }
+      let page_len = pair_li.len();
+      let next_cursor = if reverse {
+        pair_li.last().map(|(key, _)| key.clone())
+      } else {
+        let mut key = pair_li.last().map(|(key, _)| key.clone());
+        if let Some(key) = key.as_mut() {
+          key.push(0);
+        }
+        key
+      };
+      let mut row_li = Vec::with_capacity(pair_li.len());
+      let mut owner_li = Vec::with_capacity(pair_li.len());
+      for (key, raw) in pair_li {
+        let pending = PendingMeta::decode(&raw)?;
+        owner_li.push(pending.consumer);
+        row_li.push((id_of_pending_key(&key)?, key));
+      }
+      let version_by_owner = self
+        .consumer_version_map(ctx, version, group, &owner_li)
+        .await?;
+      for (idx, (id, key)) in row_li.iter().enumerate() {
+        if version_by_owner.contains_key(&owner_li[idx]) {
+          return Ok(Some(*id));
+        }
+        ctx.mutation_li.push(MutationEntry::delete(key));
+      }
+      if page_len < STREAM_SWEEP_PAGE_USIZE {
+        return Ok(None);
+      }
+      let Some(next_cursor) = next_cursor else {
+        return Ok(None);
+      };
+      if reverse {
+        backward = next_cursor;
+      } else {
+        forward = next_cursor;
+      }
     }
   }
 
