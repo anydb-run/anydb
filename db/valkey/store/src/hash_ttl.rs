@@ -12,9 +12,10 @@ use ihash::HashMap;
 use crate::{
   Error, Result, ValkeyStore,
   hash::{
-    FieldExpireCond, HashViewCtx, field_index, hash_has_ttl, hash_inline_decode, hash_inline_live,
-    hash_is_inline, hash_live, hash_mark_ttl, unique_field_li,
+    FieldExpireCond, HashViewCtx, field_position, field_position_map, hash_inline_decode,
+    hash_inline_live, hash_is_inline, hash_live, unique_field_li,
   },
+  hash_meta::HashMetaDelta,
   key::counter_shard_of,
   store::View,
 };
@@ -308,15 +309,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<Vec<i64>> {
     let unique_li = unique_field_li(field_li);
+    let position_map = field_position_map(&unique_li);
     let mut row_li = self
       .hash_field_row_li(ctx.view, ctx.meta.version, &unique_li)
       .await?;
     let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
+    let mut meta_delta = HashMetaDelta::default();
     for (idx, row) in row_li.iter_mut().enumerate() {
       if let Some((expire, _)) = row
         && !hash_live(*expire, ctx.now)
       {
         self.push_row_cleanup(ctx.meta.version, *expire, &unique_li[idx], mutation_li);
+        meta_delta.drop_row(self.hash_index_row(ctx.meta.version, *expire, &unique_li[idx]));
         *delta_by_slot
           .entry(counter_shard_of(&unique_li[idx]))
           .or_insert(0) -= 1;
@@ -325,9 +329,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let mut dirty_li = vec![false; unique_li.len()];
     let mut status_li = Vec::with_capacity(field_li.len());
-    let mut ttl_meta = false;
+    let mut changed = !meta_delta.is_empty();
     for field in field_li {
-      let idx = field_index(&unique_li, field)?;
+      let idx = field_position(&position_map, field)?;
       let Some((current, _)) = row_li[idx].as_ref() else {
         status_li.push(-2);
         continue;
@@ -339,21 +343,31 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       if deadline == 0 || deadline <= ctx.now {
         self.push_row_cleanup(ctx.meta.version, current, field, mutation_li);
+        if current > 0 {
+          meta_delta.drop_row(self.hash_index_row(ctx.meta.version, current, field));
+        } else {
+          meta_delta.persist(-1);
+        }
         *delta_by_slot.entry(counter_shard_of(field)).or_insert(0) -= 1;
         row_li[idx] = None;
         status_li.push(2);
+        changed = true;
       } else {
         if current != deadline {
           if current > 0 {
             self.push_index_delete(ctx.meta.version, current, field, mutation_li);
+            meta_delta.drop_row(self.hash_index_row(ctx.meta.version, current, field));
+          } else {
+            meta_delta.persist(-1);
           }
           self.push_index_put(ctx.meta.version, deadline, field, mutation_li);
+          meta_delta.add_deadline(deadline);
         }
         if let Some(slot) = row_li[idx].as_mut() {
           slot.0 = deadline;
         }
         dirty_li[idx] = true;
-        ttl_meta = true;
+        changed = true;
         status_li.push(1);
       }
     }
@@ -371,24 +385,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         );
       }
     }
-    // The TTL flag and the inline cardinality share one metadata row, so the
-    // flag is staged on the metadata handed to the counter writer instead of
-    // being written twice.
-    let ttl_changed = ttl_meta && !hash_has_ttl(ctx.meta);
-    let mut flagged;
-    let next_meta = if ttl_changed {
-      flagged = ctx.meta.clone();
-      hash_mark_ttl(&mut flagged);
-      &flagged
-    } else {
-      ctx.meta
-    };
-    if ttl_changed && next_meta.len_mode != 0 {
-      self.push_meta(ctx.key, next_meta, mutation_li)?;
-    }
-    if !delta_by_slot.is_empty() || ttl_meta || dirty_li.iter().any(|dirty| *dirty) {
+    if !delta_by_slot.is_empty() || changed {
       self
-        .counter_apply(ctx.view, ctx.key, next_meta, &delta_by_slot, mutation_li)
+        .counter_apply(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
+        .await?;
+      self
+        .hash_meta_finish(ctx.view, ctx.key, ctx.meta, &meta_delta, mutation_li)
         .await?;
     }
     Ok(status_li)
@@ -469,10 +471,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<Vec<i64>> {
     let unique_li = unique_field_li(field_li);
+    let position_map = field_position_map(&unique_li);
     let row_li = self
       .hash_field_row_li(ctx.view, ctx.meta.version, &unique_li)
       .await?;
     let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
+    let mut meta_delta = HashMetaDelta::default();
     let mut value_li = Vec::with_capacity(unique_li.len());
     for (idx, row) in row_li.into_iter().enumerate() {
       match row {
@@ -481,6 +485,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         }
         Some((expire, _)) => {
           self.push_row_cleanup(ctx.meta.version, expire, &unique_li[idx], mutation_li);
+          meta_delta.drop_row(self.hash_index_row(ctx.meta.version, expire, &unique_li[idx]));
           *delta_by_slot
             .entry(counter_shard_of(&unique_li[idx]))
             .or_insert(0) -= 1;
@@ -493,10 +498,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self
         .counter_apply(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
         .await?;
+      self
+        .hash_meta_finish(ctx.view, ctx.key, ctx.meta, &meta_delta, mutation_li)
+        .await?;
     }
     let mut status_li = Vec::with_capacity(field_li.len());
     for field in field_li {
-      let idx = field_index(&unique_li, field)?;
+      let idx = field_position(&position_map, field)?;
       status_li.push(value_li.get(idx).copied().unwrap_or(-2));
     }
     Ok(status_li)
@@ -551,20 +559,23 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<Vec<i64>> {
     let unique_li = unique_field_li(field_li);
+    let position_map = field_position_map(&unique_li);
     let mut row_li = self
       .hash_field_row_li(ctx.view, ctx.meta.version, &unique_li)
       .await?;
     let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
+    let mut meta_delta = HashMetaDelta::default();
     let mut dirty_li = vec![false; unique_li.len()];
     let mut status_li = Vec::with_capacity(field_li.len());
     for field in field_li {
-      let idx = field_index(&unique_li, field)?;
+      let idx = field_position(&position_map, field)?;
       let Some(current) = row_li[idx].as_ref().map(|(expire, _)| *expire) else {
         status_li.push(-2);
         continue;
       };
       if !hash_live(current, ctx.now) {
         self.push_row_cleanup(ctx.meta.version, current, field, mutation_li);
+        meta_delta.drop_row(self.hash_index_row(ctx.meta.version, current, field));
         *delta_by_slot.entry(counter_shard_of(field)).or_insert(0) -= 1;
         row_li[idx] = None;
         status_li.push(-2);
@@ -572,6 +583,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         status_li.push(-1);
       } else {
         self.push_index_delete(ctx.meta.version, current, field, mutation_li);
+        meta_delta.drop_row(self.hash_index_row(ctx.meta.version, current, field));
+        meta_delta.persist(1);
         if let Some(slot) = row_li[idx].as_mut() {
           slot.0 = 0;
         }
@@ -593,19 +606,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         );
       }
     }
-    if !delta_by_slot.is_empty() {
+    if !delta_by_slot.is_empty() || dirty_li.iter().any(|dirty| *dirty) {
       self
         .counter_apply(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
         .await?;
-    } else if dirty_li.iter().any(|dirty| *dirty) {
       self
-        .counter_apply(
-          ctx.view,
-          ctx.key,
-          ctx.meta,
-          &HashMap::default(),
-          mutation_li,
-        )
+        .hash_meta_finish(ctx.view, ctx.key, ctx.meta, &meta_delta, mutation_li)
         .await?;
     }
     Ok(status_li)

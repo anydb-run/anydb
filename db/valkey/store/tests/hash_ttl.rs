@@ -466,10 +466,18 @@ fn hrandfield_prunes_expired_external_fields_and_updates_the_counter() {
     vec![1, 1]
   );
   set_now(base + 1_001);
-  assert!(matches!(
-    block_on(f.store.hrandfield(b"h", &HRandFieldCfg::default())).unwrap(),
-    HRandField::Field(Some(_))
-  ));
+  // Sampling reads O(count) random slots instead of sweeping the whole hash,
+  // so it returns one live field without promising to prune every expired row.
+  let HRandField::Field(Some(field)) =
+    block_on(f.store.hrandfield(b"h", &HRandFieldCfg::default())).unwrap()
+  else {
+    panic!("expected one live field");
+  };
+  assert_ne!(field, b"f00".to_vec());
+  assert_ne!(field, b"f01".to_vec());
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 63);
+  // A full read lazily removes both expired rows and settles the metadata.
+  assert_eq!(block_on(f.store.hgetall(b"h")).unwrap().len(), 63);
   assert!(f.row(version, b"f00").is_none());
   assert_eq!(f.meta(b"h").unwrap().exact_len, 63);
   assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 63);

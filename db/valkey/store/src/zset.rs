@@ -13,12 +13,15 @@
 //! serializing on a single row.
 
 use anydb_base::{DatabaseId, TenantId};
+use anydb_tuple::{decode_comparable_f64, encode_value_f64};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
+};
 
 use crate::{
   Error, Result, ValkeyMeta,
   key::{
-    ByteRange, INLINE_MAX_ITEMS, STRING_CHUNK_BYTES, SubTag, chunk_end, counter_shard_of,
-    set_index_end, sub_key,
+    ByteRange, INLINE_MAX_ITEMS, STRING_CHUNK_BYTES, SubTag, chunk_end, set_index_end, sub_key,
   },
 };
 
@@ -28,16 +31,16 @@ pub const ZSET_ENC_INLINE: u8 = 0;
 pub const ZSET_ENC_EXTERNAL: u8 = 1;
 /// Largest cardinality that keeps the adaptive bucket count tree absent.
 pub const ZSET_BCT_MIN_CARD: u64 = 8_192;
-/// Number of shards one bucket count is spread over.
-pub const ZSET_BCT_SHARD_CNT: u8 = 16;
-/// Level tag of a coarse score bucket.
-pub const ZSET_BCT_LEVEL_ONE: u8 = 1;
-/// Level tag of a fine score bucket.
-pub const ZSET_BCT_LEVEL_TWO: u8 = 2;
+/// Level tag of the dynamic leaf anchors.
+pub const ZSET_BCT_LEVEL_LEAF: u8 = 0;
+/// Largest element count of one leaf before it splits at its local median.
+pub const ZSET_BCT_LEAF_MAX: u64 = 4_096;
+/// Smallest element count of one leaf before it merges with a neighbour.
+pub const ZSET_BCT_LEAF_MIN: u64 = 512;
 /// Rows read by one page of a full sorted-set sweep.
 pub(crate) const ZSET_SWEEP_PAGE: u32 = 1_024;
-/// Number of tree shards as a `usize`.
-pub(crate) const ZSET_BCT_SHARD_USIZE: usize = ZSET_BCT_SHARD_CNT as usize;
+/// Encoded width of one dynamic anchor record.
+pub(crate) const ZSET_ANCHOR_BYTES: usize = 16;
 
 /// One sorted-set element with its score.
 #[derive(Debug, Clone, PartialEq)]
@@ -230,48 +233,103 @@ pub(crate) fn zset_score_norm(score: f64) -> Result<f64> {
 
 /// Maps a score onto the order-preserving unsigned 64-bit encoding.
 ///
-/// Flipping every bit of a negative value and only the sign bit of a
+/// The tuple codec already implements the TiKV comparable float encoding:
+/// flipping every bit of a negative value and only the sign bit of a
 /// non-negative value turns IEEE-754 total order into unsigned integer order,
 /// so `-inf < finite < +inf` compares exactly like a big-endian byte string.
 #[inline]
 #[must_use]
 pub fn zset_sortable_encode(score: f64) -> u64 {
-  let bits = score.to_bits();
-  if bits & (1_u64 << 63) != 0 {
-    !bits
-  } else {
-    bits ^ (1_u64 << 63)
-  }
+  encode_value_f64(score)
 }
 
 /// Inverse of [`zset_sortable_encode`].
 #[inline]
 #[must_use]
 pub fn zset_sortable_decode(sortable: u64) -> f64 {
-  let bits = if sortable & (1_u64 << 63) != 0 {
-    sortable ^ (1_u64 << 63)
-  } else {
-    !sortable
-  };
-  f64::from_bits(bits)
+  decode_comparable_f64(sortable)
 }
 
-/// Coarse bucket index of one sortable score.
-#[inline]
-pub(crate) fn zset_bucket_one(sortable: u64) -> u64 {
-  sortable >> 48
+/// Fixed external sorted-set header carried in `ValkeyMeta::ext_header`.
+///
+/// A geo container is an ordinary sorted set over 52-bit geohash scores, so the
+/// same fixed header serves both. The record counts the materialized dynamic
+/// anchors so a rebuild knows how many rows to reclaim without scanning the
+/// whole tree.
+#[repr(C)]
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  Default,
+  PartialEq,
+  Eq,
+  FromBytes,
+  Immutable,
+  IntoBytes,
+  KnownLayout,
+  Unaligned,
+)]
+pub(crate) struct ZSetHeader {
+  /// Number of leaf anchor rows.
+  pub leaf_cnt: U64,
 }
 
-/// Fine bucket index of one sortable score.
-#[inline]
-pub(crate) fn zset_bucket_two(sortable: u64) -> u64 {
-  sortable >> 32
+impl ZSetHeader {
+  /// Encodes the header into one metadata row.
+  pub(crate) fn encode(self, meta: &mut ValkeyMeta) {
+    meta.ext_header.clear();
+    meta.ext_header.extend_from_slice(self.as_bytes());
+  }
 }
 
-/// Tree shard of one member, spread over [`ZSET_BCT_SHARD_CNT`] rows.
-#[inline]
-pub(crate) fn zset_bucket_shard(member: &[u8]) -> u8 {
-  counter_shard_of(member) % ZSET_BCT_SHARD_CNT
+/// Fixed record of an external sorted set that never materialized a tree.
+#[must_use]
+pub fn zset_meta_empty() -> Vec<u8> {
+  ZSetHeader::default().as_bytes().to_vec()
+}
+
+/// One dynamic bucket anchor: first score of the bucket and its element count.
+#[repr(C)]
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  Default,
+  PartialEq,
+  Eq,
+  FromBytes,
+  Immutable,
+  IntoBytes,
+  KnownLayout,
+  Unaligned,
+)]
+pub(crate) struct ZBctAnchor {
+  /// First sortable score covered by this bucket.
+  pub start: U64,
+  /// Number of elements covered by this bucket.
+  pub count: U64,
+}
+
+impl ZBctAnchor {
+  /// Builds one anchor record.
+  #[inline]
+  #[must_use]
+  pub(crate) const fn new(start: u64, count: u64) -> Self {
+    Self {
+      start: U64::new(start),
+      count: U64::new(count),
+    }
+  }
+
+  /// Decodes one stored anchor record.
+  pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
+    let (anchor, rest) = Self::read_from_prefix(raw).map_err(|_| Error::CorruptZSet)?;
+    if !rest.is_empty() || raw.len() != ZSET_ANCHOR_BYTES {
+      return Err(Error::CorruptZSet);
+    }
+    Ok(anchor)
+  }
 }
 
 /// Whether one metadata row is an inline sorted set.
@@ -403,47 +461,53 @@ pub fn zset_data_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Ve
   chunk_end(tenant_id, db_id, version)
 }
 
-/// Builds one bucket count row of the adaptive tree.
+/// Builds one dynamic anchor row keyed by level and first score.
 #[must_use]
 pub fn zset_bct_key(
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: u64,
   level: u8,
-  bucket: u64,
-  shard: u8,
+  start: u64,
 ) -> Vec<u8> {
-  let mut payload = [0_u8; 6];
+  let mut payload = [0_u8; 9];
   payload[0] = level;
-  payload[1..5].copy_from_slice(&(bucket as u32).to_be_bytes());
-  payload[5] = shard;
+  payload[1..9].copy_from_slice(&start.to_be_bytes());
   sub_key(tenant_id, db_id, version, SubTag::Bct, &payload)
 }
 
-/// Builds the common prefix of every bucket count row of one version.
+/// Builds the common prefix of every anchor row of one version.
 #[must_use]
 pub(crate) fn zset_bct_row_prefix(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
   sub_key(tenant_id, db_id, version, SubTag::Bct, b"")
 }
 
-/// Builds the bucket prefix that bounds a tree range.
+/// Builds the exclusive end of one anchor level.
+#[must_use]
+pub(crate) fn zset_bct_level_end(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  level: u8,
+) -> Vec<u8> {
+  let mut payload = [0_u8; 9];
+  payload[0] = level.saturating_add(1);
+  sub_key(tenant_id, db_id, version, SubTag::Bct, &payload)
+}
+
+/// Builds the prefix that bounds one anchor level.
 #[must_use]
 pub(crate) fn zset_bct_prefix(
   tenant_id: TenantId,
   db_id: DatabaseId,
   version: u64,
   level: u8,
-  bucket: u64,
+  start: u64,
 ) -> Vec<u8> {
-  let mut payload = [0_u8; 5];
+  let mut payload = [0_u8; 9];
   payload[0] = level;
-  payload[1..5].copy_from_slice(&(bucket as u32).to_be_bytes());
+  payload[1..9].copy_from_slice(&start.to_be_bytes());
   sub_key(tenant_id, db_id, version, SubTag::Bct, &payload)
-}
-
-/// Builds the lower score-order key of one fine bucket.
-pub(crate) fn zset_bucket_base(sortable: u64) -> u64 {
-  sortable & 0xFFFF_FFFF_0000_0000
 }
 
 /// Strips one index row into its sortable score and member bytes.
@@ -458,28 +522,22 @@ pub(crate) fn zset_index_decode(prefix: &[u8], key: &[u8]) -> Result<(u64, Vec<u
   Ok((u64::from_be_bytes(raw_bits), member))
 }
 
-/// Strips one tree row into its level and bucket index.
+/// Strips one anchor row into its level and first score.
 pub(crate) fn zset_bct_decode(prefix: &[u8], key: &[u8]) -> Result<(u8, u64)> {
   let payload = key.strip_prefix(prefix).ok_or(Error::CorruptZSet)?;
   let level = *payload.first().ok_or(Error::CorruptZSet)?;
-  let raw: [u8; 4] = payload
-    .get(1..5)
+  let raw: [u8; 8] = payload
+    .get(1..9)
     .ok_or(Error::CorruptZSet)?
     .try_into()
     .map_err(|_| Error::CorruptZSet)?;
-  Ok((level, u64::from(u32::from_be_bytes(raw))))
+  Ok((level, u64::from_be_bytes(raw)))
 }
 
 /// Decodes one stored little-endian score.
 pub(crate) fn zset_score_decode(raw: &[u8]) -> Result<f64> {
   let bits: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptZSet)?;
   Ok(f64::from_le_bytes(bits))
-}
-
-/// Decodes one bucket counter row.
-pub(crate) fn zset_count_decode(raw: &[u8]) -> Result<u64> {
-  let bits: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptZSet)?;
-  Ok(u64::from_be_bytes(bits))
 }
 
 /// Shifts one counter without wrapping below zero.
@@ -513,7 +571,15 @@ fn zset_score_lower(
 ) -> Option<Vec<u8>> {
   match min {
     ZScoreBound::NegInf => Some(zset_index_start(tenant_id, db_id, version)),
-    ZScoreBound::PosInf => None,
+    // An unbounded positive side as a lower bound still admits elements whose
+    // stored score is exactly `+inf`, so the range starts at that encoding.
+    ZScoreBound::PosInf => Some(zset_index_key(
+      tenant_id,
+      db_id,
+      version,
+      zset_sortable_encode(f64::INFINITY),
+      b"",
+    )),
     ZScoreBound::Incl(score) => {
       let sortable = zset_sortable_encode(zset_score_norm(score).ok()?);
       Some(zset_index_key(tenant_id, db_id, version, sortable, b""))
@@ -534,7 +600,14 @@ fn zset_score_upper(
 ) -> Option<Vec<u8>> {
   match max {
     ZScoreBound::PosInf => Some(zset_index_end(tenant_id, db_id, version)),
-    ZScoreBound::NegInf => None,
+    // Symmetrically, `-inf` as the upper bound keeps elements scored `-inf`.
+    ZScoreBound::NegInf => Some(zset_index_key(
+      tenant_id,
+      db_id,
+      version,
+      zset_sortable_encode(f64::NEG_INFINITY).saturating_add(1),
+      b"",
+    )),
     ZScoreBound::Incl(score) => {
       let sortable = zset_sortable_encode(zset_score_norm(score).ok()?);
       match sortable.checked_add(1) {

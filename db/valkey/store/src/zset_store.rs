@@ -15,8 +15,8 @@ use crate::{
   zset::{
     ZItem, ZSET_ENC_EXTERNAL, ZSET_ENC_INLINE, ZSET_SWEEP_PAGE, zset_data_key, zset_index_decode,
     zset_index_end, zset_index_key, zset_index_start, zset_inline_decode, zset_inline_encode,
-    zset_inline_fits, zset_is_external, zset_is_inline, zset_item_sort, zset_score_decode,
-    zset_sortable_decode, zset_sortable_encode,
+    zset_inline_fits, zset_is_external, zset_is_inline, zset_item_sort, zset_meta_empty,
+    zset_score_decode, zset_sortable_decode, zset_sortable_encode,
   },
 };
 
@@ -165,6 +165,21 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(out)
   }
 
+  /// Whether each member owns a primary row in one sorted-set version.
+  pub(crate) async fn zset_member_exists_li(
+    &self,
+    view: &View<'_, B>,
+    version: u64,
+    member_li: &[Vec<u8>],
+  ) -> Result<Vec<bool>> {
+    let key_li: Vec<Vec<u8>> = member_li
+      .iter()
+      .map(|member| self.zset_data_key_of(version, member))
+      .collect();
+    let value_li = self.view_get_li(view, key_li).await?;
+    Ok(value_li.iter().map(Option::is_some).collect())
+  }
+
   /// Cardinality of one live sorted set.
   pub(crate) async fn zset_card_view(&self, view: &View<'_, B>, meta: &ValkeyMeta) -> Result<u64> {
     self.counter_total(view, meta).await
@@ -249,7 +264,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       encoding: ZSET_ENC_EXTERNAL,
       len_mode: 0,
       exact_len: i64::try_from(item_li.len()).map_err(|_| Error::TooLarge)?,
-      ext_header: Vec::new(),
+      ext_header: zset_meta_empty(),
     };
     self.push_meta(key, &meta, mutation_li)?;
     if let Some(old) = dst.old {

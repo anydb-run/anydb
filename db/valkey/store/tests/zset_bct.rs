@@ -151,7 +151,7 @@ fn queue_workload_keeps_the_tree_absent_until_a_rank_query() {
 }
 
 #[test]
-fn rank_queries_materialize_l1_l2_and_fold_sixteen_shards() {
+fn rank_queries_materialize_dynamic_leaf_anchors() {
   let f = fixture();
   let seed_li = scale_li(8_200);
   block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
@@ -167,15 +167,18 @@ fn rank_queries_materialize_l1_l2_and_fold_sixteen_shards() {
   let meta = f.meta(b"z").unwrap();
   assert!(meta.bct_enabled());
   let tree_li = f.tag_pair_li(meta.version, SubTag::Bct);
-  assert!(!tree_li.is_empty());
+  // 8_199 elements split into buckets of at most 4_096 rows: two full leaves
+  // plus the seven remaining elements.
+  assert_eq!(tree_li.len(), 3);
   let level_li: Vec<u8> = tree_li.iter().map(|(key, _)| key[27]).collect();
-  assert!(level_li.contains(&1));
-  assert!(level_li.contains(&2));
-  let shard_li: Vec<u8> = tree_li.iter().map(|(key, _)| key[32]).collect();
-  let mut shard_set = shard_li;
-  shard_set.sort_unstable();
-  shard_set.dedup();
-  assert_eq!(shard_set.len(), 16);
+  assert!(level_li.iter().all(|level| *level == 0));
+  let mut count_sum = 0_u64;
+  for (_, raw) in &tree_li {
+    let count = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+    assert!((1..=4_096).contains(&count));
+    count_sum += count;
+  }
+  assert_eq!(count_sum, 8_199);
 
   assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 8_199);
   assert_eq!(
@@ -366,7 +369,7 @@ fn rank_stays_exact_across_add_update_remove_and_pop() {
 }
 
 #[test]
-fn rank_trim_keeps_partial_bucket_shard_counts_exact() {
+fn rank_trim_keeps_partial_bucket_counts_exact() {
   let f = fixture();
   let mut seed_li: Vec<ZItem> = (0..4_100)
     .map(|idx| ZItem::new(0.0, format!("a{idx:05}").into_bytes()))
