@@ -3,7 +3,7 @@
 use std::{io, net::Ipv4Addr, time::Duration};
 
 use anydb_net::{IoStream, TlsAcceptorSlot, TlsMode, TlsSource};
-use anydb_pg_net::{Conn, Error, Incoming, Listener, NetCfg, PgStream, StreamCfg, connect_tcp};
+use anydb_pg_net::{Error, Incoming, Listener, NetCfg, PgStream, StreamCfg, connect_tcp};
 use hio::{
   buf::WriteRentExt, net::current_net_core, tcp::connect, time::timeout, tls::TlsConnector,
 };
@@ -341,7 +341,7 @@ async fn require_mode_still_accepts_a_plaintext_cancel_request() -> io::Result<(
 }
 
 #[hio::test]
-async fn idle_tls_stream_with_buffered_record_dehydrates_and_resumes() -> io::Result<()> {
+async fn idle_tls_stream_with_buffered_records_is_not_dehydrated() -> io::Result<()> {
   let material = Material::new("idle.local")?;
   let slot = TlsAcceptorSlot::with_pool(material.source(), current_net_core().shared_pool())
     .map_err(io::Error::other)?;
@@ -375,21 +375,12 @@ async fn idle_tls_stream_with_buffered_record_dehydrates_and_resumes() -> io::Re
     if first != b"a\0" {
       return Err(io::Error::other("unexpected first frame"));
     }
-    // The second frame stays parked in the userspace TLS state; dehydration
-    // hands that state over, so the resumed channel must still decode it.
-    let peer = conn.peer;
-    let idle = conn.into_idle().map_err(io::Error::other)?;
-    let mut conn = Conn::from_idle(peer, idle);
-    let second = conn
-      .read_frame()
-      .await?
-      .ok_or_else(|| io::Error::other("missing second frame"))?
-      .body
-      .to_vec();
-    if second != [b'x'; 24] {
-      return Err(io::Error::other("buffered TLS frame was lost"));
+    match conn.into_idle() {
+      Err(Error::IdleWouldBlock) => Ok(()),
+      _ => Err(io::Error::other(
+        "a TLS stream with buffered records must not dehydrate",
+      )),
     }
-    Ok(())
   };
 
   let client = async move {

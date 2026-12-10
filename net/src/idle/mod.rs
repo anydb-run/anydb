@@ -10,15 +10,16 @@
 
 mod arena;
 mod outcome;
+mod slot;
 
 use core::{
   cell::{Cell, RefCell},
-  mem::{replace, size_of},
+  mem::replace,
   time::Duration,
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleTls, ResumedConn};
+use anydb_engine_spi::{IdleParkReq, IdleSessionSpi, IdleTls, ResumedConn};
 use hio::{
   ReclaimHook, ReclaimId,
   idle::{IdleEvent, IdleKey, IdleTcpSet, idle_set_with},
@@ -28,8 +29,12 @@ use hio::{
 };
 use hio_trait::ErrorKind;
 pub use outcome::{IdleResume, IdleSweep, IdleTake};
+pub use slot::{IDLE_SLOT_META_BYTE, IdleSlot};
 
-use self::arena::{DeepArena, DeepOverlay};
+use self::{
+  arena::DeepArena,
+  slot::{IdleOverlayState, deadline_after, swap_remove_slot},
+};
 use crate::{
   error::{Error, Result},
   server::CoreStat,
@@ -99,108 +104,12 @@ impl ReclaimHook for ReclaimTick {
   }
 }
 
-/// Serialized overlay retained by one parked connection.
-///
-/// Both tiers live inline: a million parked connections thus hold no
-/// per-connection overlay wrapper allocation, and a cold Tier 2A slot carries
-/// only the arena block index, offset and length.
-enum IdleOverlayState {
-  /// No overlay is retained.
-  None,
-  /// Tier 1 hot serialized overlay.
-  Hot(DehydratedOverlay),
-  /// Tier 2A cold overlay packed into the shared arena.
-  Deep(DeepOverlay),
-}
-
-/// One dehydrated connection stored inline inside [`IdleTcpSet`].
-pub struct IdleSlot<S> {
-  /// Position in `key_li`, maintained by O(1) swap-remove.
-  slot_idx: usize,
-  /// Unique connection identifier owned by the caller.
-  id: u64,
-  /// Protocol-specific compact session payload.
-  pub session: S,
-  /// Parked TLS mode and optional userspace state.
-  pub tls: IdleTls,
-  /// Abort broadcast observed while parked.
-  pub abort: AbortToken,
-  /// Tier 1 hot or Tier 2A cold serialized overlay.
-  overlay: IdleOverlayState,
-  /// Monotonic millisecond deadline when `idle_session_timeout` expires (`0` = unlimited).
-  idle_deadline_ms: u64,
-  /// Monotonic millisecond deadline when Tier 1 moves to Tier 2A (`0` = disabled).
-  deep_at_ms: u64,
-}
-
-/// Hard ceiling for the fixed per-connection slot metadata of Tier 1.
-const IDLE_SLOT_META_LIMIT_BYTE: usize = 112;
-
-/// Fixed metadata bytes of one parked slot, excluding the protocol session `S`.
-///
-/// The Tier 1 slot and the Tier 2A handle share this fixed footprint; the
-/// protocol payload is counted separately so every engine meets the same
-/// 112-byte metadata ceiling.
-pub const IDLE_SLOT_META_BYTE: usize = size_of::<IdleSlot<()>>();
-
-const _: () = assert!(IDLE_SLOT_META_BYTE <= IDLE_SLOT_META_LIMIT_BYTE);
-
-impl<S> IdleSlot<S> {
-  /// Returns the caller-assigned connection identifier.
-  #[inline]
-  pub const fn id(&self) -> u64 {
-    self.id
-  }
-
-  /// Resident bytes retained by the Tier 1 hot payload or the Tier 2A arena.
-  ///
-  /// Tier 1 reports the exact payload capacity. Tier 2A reports the page
-  /// granule that still holds encoded bytes; the deep-sleep transition shares
-  /// one mapping across many overlays and returns an empty block to the kernel.
-  #[inline]
-  pub fn overlay_byte(&self) -> usize {
-    match &self.overlay {
-      IdleOverlayState::None => 0,
-      IdleOverlayState::Hot(overlay) => overlay.payload.len(),
-      IdleOverlayState::Deep(deep) => deep.overlay_byte(),
-    }
-  }
-
-  /// Recomputes both monotonic deadlines after an inline request was served.
-  pub(crate) fn rearm_deadline(&mut self, now_ms: u64, idle_timeout_ms: u64, deep_delay_ms: u64) {
-    self.idle_deadline_ms = deadline_after(now_ms, idle_timeout_ms);
-    if self.deep_at_ms != 0 {
-      self.deep_at_ms = deadline_after(now_ms, deep_delay_ms);
-    }
-  }
-}
-
-/// Turns a relative millisecond duration into a monotonic deadline (`0` = disabled).
-#[inline]
-fn deadline_after(now_ms: u64, delay_ms: u64) -> u64 {
-  if delay_ms == 0 {
-    0
-  } else {
-    now_ms.saturating_add(delay_ms)
-  }
-}
-
 /// Result of awaiting [`IdleConnPool::next_event_into`] or [`IdleConnPool::next_event`].
 pub enum IdleWake {
   /// `n` ready events were written into the caller buffer.
   Ready(usize),
   /// The coarse sweep interval elapsed.
   Sweep,
-}
-
-/// Swaps the tail key into `slot_idx` and returns the moved key, if any.
-fn swap_remove_slot(key_li: &mut Vec<IdleKey>, slot_idx: usize) -> Option<IdleKey> {
-  let last = key_li.len().checked_sub(1)?;
-  if slot_idx > last {
-    return None;
-  }
-  key_li.swap_remove(slot_idx);
-  (slot_idx < last).then(|| key_li[slot_idx])
 }
 
 impl<S: IdleSessionSpi> Drop for IdleConnPool<S> {
@@ -296,8 +205,9 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   ///
   /// # Errors
   ///
-  /// Returns [`Error::IdleWouldBlock`] if `can_dehydrate()` is false or a
-  /// driver error when the socket cannot join the idle set.
+  /// Returns [`Error::IdleWouldBlock`] if `can_dehydrate()` is false, parked
+  /// userspace TLS still buffers unread bytes, or a driver error when the
+  /// socket cannot join the idle set.
   pub fn park(&mut self, id: u64, req: IdleParkReq<S>) -> Result<()> {
     self.park_keyed(id, req).map(|_key| ())
   }
@@ -309,10 +219,12 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   ///
   /// # Errors
   ///
-  /// Returns [`Error::IdleWouldBlock`] when the transport stays busy for every
-  /// probe, or a driver error when the socket cannot join the idle set.
+  /// Returns [`Error::IdleWouldBlock`] when the session cannot dehydrate, the
+  /// parked userspace TLS still buffers unread bytes, or the transport stays
+  /// busy for every probe, and a driver error when the socket cannot join the
+  /// idle set.
   pub async fn park_settled(&mut self, id: u64, mut req: IdleParkReq<S>) -> Result<()> {
-    if !req.session.can_dehydrate() {
+    if !req.session.can_dehydrate() || req.tls.has_buffered_read() {
       return Err(Error::IdleWouldBlock);
     }
     for attempt in 0..PARK_PROBE_CNT {
@@ -377,7 +289,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   ///
   /// Same conditions as [`Self::park`].
   pub fn park_keyed(&mut self, id: u64, req: IdleParkReq<S>) -> Result<IdleKey> {
-    if !req.session.can_dehydrate() {
+    if !req.session.can_dehydrate() || req.tls.has_buffered_read() {
       return Err(Error::IdleWouldBlock);
     }
     let slot = self.make_slot(id, req.session, req.tls, req.abort, req.deep_delay_ms);
@@ -665,7 +577,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       if let IdleOverlayState::Deep(deep) = &slot.overlay {
         self.arena.release(deep);
       }
-      id_li.push(slot.id);
+      id_li.push(slot.id());
     }
     self.mark_reclaim_dirty();
     id_li
@@ -719,7 +631,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// Returns the connection identifier that was released.
   pub(crate) fn close_key(&mut self, key: IdleKey) -> Option<u64> {
     let slot = self.set.get(key).and_then(Option::as_ref)?;
-    let (id, slot_idx) = (slot.id, slot.slot_idx);
+    let (id, slot_idx) = (slot.id(), slot.slot_idx);
     self.remove_slot(slot_idx);
     let slot = self.set.close(key).flatten()?;
     if let IdleOverlayState::Deep(deep) = &slot.overlay {
@@ -742,7 +654,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     let Some(slot) = self.set.get(key).and_then(Option::as_ref) else {
       return IdleResume::default();
     };
-    let (id, slot_idx) = (slot.id, slot.slot_idx);
+    let (id, slot_idx) = (slot.id(), slot.slot_idx);
     self.mark_reclaim_dirty();
     self.remove_slot(slot_idx);
     if hup {
