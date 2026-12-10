@@ -1,18 +1,22 @@
 //! Aggregation, grouping sets, windows and recursive CTEs.
 
 use std::{
+  cell::RefCell,
   error,
+  rc::Rc,
   time::{Duration, Instant},
 };
 
 use anydb_base::{OwnedDatum, SchemaId, SqlType, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, ExecContext, FrameBound, FrameSpec, NoSysViewProvider,
-  PartialAvg, PartialStateCol, PartialVar, PhysExec, RecursiveExec, ScalarExpr, SortKeySpec,
-  ValuesExec, WindowExec, WindowFuncSpec, WindowSpec, rollup_set_li,
+  AggSpec, AggregateExec, DataRow, DeltaExec, ExecContext, FilterExec, FrameBound, FrameSpec,
+  PartialAvg, PartialStateCol, PartialVar, PhysExec, Predicate, ProjectExec, RecursiveCteExec,
+  RecursiveFactory, ScalarExpr, SlotValue, SortKeySpec, ValuesExec, WindowExec, WindowFuncSpec,
+  WindowSpec, rollup_set_li,
 };
-use anydb_plan::AggFunc;
-use anydb_sql_dialect::PgDialect;
+use anydb_expr::{BinaryOp as PlanBinaryOp, ExprNode};
+use anydb_plan::{AggFunc, PlanIr};
+use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{FrameExclusion, FrameUnit, NullOrder, SortDir};
 use hio::MockRuntime;
 
@@ -26,9 +30,16 @@ fn int(value: i64) -> OwnedDatum {
   OwnedDatum::Int8(value)
 }
 
+/// One `string_agg` item with the SQL default comma separator.
+fn string_agg(col: usize) -> AggSpec {
+  let mut spec = AggSpec::new(AggFunc::StringAgg, Some(ScalarExpr::Col(col)));
+  spec.delim = Some(ScalarExpr::Const(OwnedDatum::Text(",".into())));
+  spec
+}
+
 async fn collect(
   exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysViewProvider>,
+  ctx: &mut ExecContext<PgDialect, NoSysView>,
 ) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {

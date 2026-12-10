@@ -526,6 +526,12 @@ pub struct PreparedRow<'a> {
 }
 
 impl<'a> PreparedRow<'a> {
+  /// Writing transaction id stored beside the row trailer, if any.
+  #[inline]
+  pub fn xmin(&self) -> Option<u32> {
+    self.row.extra()
+  }
+
   /// Decodes a single column from the parsed row, falling back to NULL or catalog default.
   #[inline]
   pub fn decode_col(&self, col_id: ColId) -> Result<OwnedDatum> {
@@ -623,6 +629,45 @@ pub fn decode_row_with_lookup_opt(
     out.push((col_id, prepared.decode_col(col_id)?));
   }
   Ok(out)
+}
+
+/// Decoded `(column, value)` pairs plus the row's writing transaction id.
+pub type DecodedRowXmin = (Vec<(ColId, OwnedDatum)>, Option<u32>);
+
+/// Decoded dense values plus the row's writing transaction id.
+pub type DecodedValueXmin = (Vec<OwnedDatum>, Option<u32>);
+
+/// Decodes selected columns together with the row's writing transaction id.
+pub fn decode_row_with_xmin(
+  raw: &[u8],
+  projection: &[ColId],
+  meta: &TableMeta,
+  col_type_by_id: &[SqlType],
+  verify_checksum: bool,
+) -> Result<DecodedRowXmin> {
+  let prepared = parse_prepared_row(raw, meta, col_type_by_id, verify_checksum)?;
+  let mut out = Vec::with_capacity(projection.len());
+  for &col_id in projection {
+    out.push((col_id, prepared.decode_col(col_id)?));
+  }
+  Ok((out, prepared.xmin()))
+}
+
+/// Decodes `projection` directly into dense values together with the row's
+/// writing transaction id.
+pub fn decode_row_projected_with_xmin(
+  raw: &[u8],
+  projection: &[ColId],
+  meta: &TableMeta,
+  col_type_by_id: &[SqlType],
+  verify_checksum: bool,
+) -> Result<DecodedValueXmin> {
+  let prepared = parse_prepared_row(raw, meta, col_type_by_id, verify_checksum)?;
+  let mut out = Vec::with_capacity(projection.len());
+  for &col_id in projection {
+    out.push(prepared.decode_col(col_id)?);
+  }
+  Ok((out, prepared.xmin()))
 }
 
 /// Decodes `projection` directly into dense values without intermediate `(ColId, OwnedDatum)` pairs.

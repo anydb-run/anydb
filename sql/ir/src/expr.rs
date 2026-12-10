@@ -385,4 +385,19 @@ pub enum IrExpr {
     /// Qualifier chain before the star.
     qualifier_li: Vec<Ident>,
   },
+  /// Oracle `PRIOR` operand of a `CONNECT BY` predicate.
+  Prior {
+    /// Expression evaluated on the parent row.
+    expr: Box<IrExpr>,
+  },
+  /// Legacy Oracle `(+)` operand that may be null-extended.
+  OuterMark {
+    /// Operand that may be null-extended.
+    expr: Box<IrExpr>,
+  },
+  /// Oracle `ORDER SIBLINGS BY` key list carried by the leading order item.
+  OrderSibling {
+    /// Sibling ordering keys.
+    item_li: Vec<OrderByItem>,
+  },
 }

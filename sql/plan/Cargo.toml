@@ -13,9 +13,6 @@ homepage.workspace = true
 [lints]
 workspace = true
 
-[features]
-test-support = []
-
 [dependencies]
 hipstr = "0.8.2"
 ihash = "0.2.5"
@@ -38,4 +35,3 @@ anydb_kv_proto.workspace = true
 
 [dev-dependencies.anydb_plan]
 path = "."
-features = ["test-support"]

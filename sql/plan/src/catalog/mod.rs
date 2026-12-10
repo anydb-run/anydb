@@ -6,8 +6,12 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
-use anydb_catalog::{ColumnMeta, DatabaseMeta, EnumTypeMeta, IndexMeta, TableMeta};
+use anydb_base::{
+  ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
+};
+use anydb_catalog::{
+  ColumnMeta, DatabaseMeta, EnumTypeMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
+};
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef};
 use anydb_sql_dialect::{NoSysView, SysViewProviderSpi};
 use anydb_sql_ir::PolicyCommand;
@@ -63,6 +67,27 @@ pub struct ForeignKey {
   pub ref_col_name_li: Vec<LocalHipStr<'static>>,
 }
 
+/// Primitive description of one detached Mode A table.
+#[derive(Debug, Clone, Copy)]
+pub struct DetachedTableSpec<'a> {
+  /// Owning tenant.
+  pub tenant_id: TenantId,
+  /// Owning database.
+  pub db_id: DatabaseId,
+  /// Owning schema.
+  pub schema_id: SchemaId,
+  /// Logical table identifier.
+  pub table_id: TableId,
+  /// Table name.
+  pub name: &'a str,
+  /// Mode A isolation scope.
+  pub scope_id: ScopeId,
+  /// Shared physical template id.
+  pub phys_table_id: i64,
+  /// Columns in declaration order.
+  pub col_li: &'a [(&'a str, SqlType)],
+}
+
 /// One table and every object it owns, detached from a live catalog handle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableSnapshot {
@@ -85,6 +110,55 @@ impl TableSnapshot {
       fk_li: Vec::new(),
       auto_id_col_li: Vec::new(),
     }
+  }
+
+  /// Builds a detached Mode A snapshot from primitive catalog facts.
+  ///
+  /// Test fixtures and offline tooling can describe a table without depending
+  /// on the storage catalog crate.
+  pub fn from_columns(spec: DetachedTableSpec<'_>) -> Self {
+    let DetachedTableSpec {
+      tenant_id,
+      db_id,
+      schema_id,
+      table_id,
+      name,
+      scope_id,
+      phys_table_id,
+      col_li,
+    } = spec;
+    let column_li = col_li
+      .iter()
+      .enumerate()
+      .filter_map(|(index, (col_name, ty))| {
+        let col_id = u32::try_from(index + 1).ok()?;
+        Some(ColumnMeta::new(ColId::new(col_id), col_name, *ty))
+      })
+      .collect();
+    Self::from_meta(TableMeta {
+      tenant_id,
+      db_id,
+      schema_id,
+      table_id,
+      name: LocalHipStr::from(name),
+      pg_oid: FIRST_USER_OID + table_id.get() as u32,
+      phys_table_id,
+      scope_id: Some(scope_id),
+      temporary: false,
+      unlogged: false,
+      replica_identity: ReplicaIdentity::Default,
+      relallfrozen: 0,
+      table_version: 1,
+      identity_col: None,
+      column_li,
+      constraint_li: Vec::new(),
+      foreign_key_li: Vec::new(),
+      index_li: Vec::new(),
+      tier_policy: TierPolicy::HOT_ONLY,
+      rls: false,
+      force_rls: false,
+      owner: RoleId::new(1),
+    })
   }
 
   /// Recomputes the deterministic schema signature for this snapshot.
@@ -231,18 +305,15 @@ pub trait CatalogView {
   fn is_role_member(&self, _user: &str, _target_role: &str) -> bool {
     false
   }
-  /// Resolves an installed extension scalar or set-returning function.
-  fn plugin_func(&self, _name: &str, _arg_cnt: usize) -> Option<PluginFuncDef> {
-    None
-  }
-  /// Resolves an installed extension or SQL routine matching an optional schema, name and argument types.
+  /// Resolves an installed extension or SQL routine matching an optional
+  /// schema, name and argument types.
   fn resolve_plugin_func(
     &self,
     _schema: Option<&str>,
-    name: &str,
-    arg_ty_li: &[SqlType],
+    _name: &str,
+    _arg_ty_li: &[SqlType],
   ) -> Option<PluginFuncDef> {
-    self.plugin_func(name, arg_ty_li.len())
+    None
   }
   /// Argument names of a routine, used to reorder `name => value` call sites.
   fn func_arg_name_li(
@@ -279,57 +350,7 @@ pub trait SysCatalogProvider: SysViewProviderSpi {
   fn relation(schema: &str, name: &str) -> Option<TableSnapshot>;
 }
 
-/// Provider used by dialects without a synthesized system catalog.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct NoSysCatalog;
-
-impl SysViewProviderSpi for NoSysCatalog {
-  fn is_system_schema(schema: &str) -> bool {
-    NoSysView::is_system_schema(schema)
-  }
-
-  fn implicit_system_schema() -> Option<&'static str> {
-    NoSysView::implicit_system_schema()
-  }
-
-  fn system_schema_id() -> SchemaId {
-    NoSysView::system_schema_id()
-  }
-
-  fn system_schema_name() -> &'static str {
-    NoSysView::system_schema_name()
-  }
-
-  fn system_schema_of(schema: &str) -> Option<SchemaId> {
-    NoSysView::system_schema_of(schema)
-  }
-
-  fn system_schema_name_of(schema: &str) -> Option<&'static str> {
-    NoSysView::system_schema_name_of(schema)
-  }
-
-  fn system_schema_name_of_id(schema_id: SchemaId) -> Option<&'static str> {
-    NoSysView::system_schema_name_of_id(schema_id)
-  }
-
-  fn is_system_relation(schema: &str, name: &str) -> bool {
-    NoSysView::is_system_relation(schema, name)
-  }
-
-  fn is_billing_view(view_id: u32) -> bool {
-    NoSysView::is_billing_view(view_id)
-  }
-
-  fn is_tenant_scope_view(view_id: u32) -> bool {
-    NoSysView::is_tenant_scope_view(view_id)
-  }
-
-  fn is_readonly_system_id(id: u32) -> bool {
-    NoSysView::is_readonly_system_id(id)
-  }
-}
-
-impl SysCatalogProvider for NoSysCatalog {
+impl SysCatalogProvider for NoSysView {
   fn relation(_schema: &str, _name: &str) -> Option<TableSnapshot> {
     None
   }

@@ -410,7 +410,9 @@ fn hierarchy_and_sequence_carriers_block_tikv_pushdown() {
     "connect_by",
     vec![binary(
       BinaryOp::Eq,
-      call("$oracle_prior$", vec![col("ID")]),
+      IrExpr::Prior {
+        expr: Box::new(col("ID")),
+      },
       col("MGR"),
     )],
   );
@@ -510,7 +512,9 @@ fn order_siblings_without_connect_by_is_rejected() {
       having: None,
     })),
     order_by_li: vec![OrderByItem {
-      expr: call("$oracle_order_siblings$", Vec::new()),
+      expr: IrExpr::OrderSibling {
+        item_li: Vec::new(),
+      },
       direction: SortDir::Default,
       null_order: NullOrder::Default,
     }],
@@ -539,7 +543,9 @@ fn connect_by_pseudo_functions_reject_arguments() {
     "connect_by",
     vec![binary(
       BinaryOp::Eq,
-      call("$oracle_prior$", vec![col("ID")]),
+      IrExpr::Prior {
+        expr: Box::new(col("ID")),
+      },
       col("MGR"),
     )],
   );

@@ -314,15 +314,8 @@ impl AggState {
           *current = Some(current.map_or(raw, |current| current | raw));
         }
       }
-      Self::StringAgg { item_li } => {
-        if let Some(value) = non_null(value) {
-          // A one-argument `string_agg` keeps the legacy comma separator.
-          item_li.push_back((
-            datum_text(value),
-            key_li.to_vec(),
-            Some(String::from(STRING_AGG_DEFAULT_DELIM)),
-          ));
-        }
+      Self::StringAgg { .. } => {
+        return Err(Error::Invalid("string_agg requires a delimiter argument"));
       }
       Self::ArrayAgg { item_li } => {
         // `array_agg` keeps SQL `NULL` elements.

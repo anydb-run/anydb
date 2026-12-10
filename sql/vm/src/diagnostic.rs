@@ -62,10 +62,10 @@ impl SqlState {
 
 impl fmt::Display for SqlState {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match from_utf8(&self.0) {
-      Ok(text) => formatter.write_str(text),
-      Err(_) => formatter.write_str("XX000"),
-    }
+    // Every code is ASCII by construction, so an invalid sequence is a
+    // formatting failure rather than a silent `XX000` substitution.
+    let text = from_utf8(&self.0).map_err(|_| fmt::Error)?;
+    formatter.write_str(text)
   }
 }
 

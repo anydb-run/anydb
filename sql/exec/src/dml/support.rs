@@ -2,9 +2,8 @@ use anydb_plan::SystemColumn;
 
 use crate::eval::eval_row_async;
 
-/// Row slot, column, expression text and stored fallback of one omitted
-/// `DEFAULT nextval` value.
-type DefaultNextvalSlot = (usize, ColId, String, OwnedDatum);
+/// Row slot, column and expression text of one omitted `DEFAULT nextval` value.
+type DefaultNextvalSlot = (usize, ColId, String);
 
 /// Whether a catalog default expression calls `nextval`.
 fn is_nextval_default(expr: &str) -> bool {
@@ -18,19 +17,21 @@ fn is_nextval_default(expr: &str) -> bool {
 
 /// Evaluates one deferred or eager `nextval` default into the target row.
 ///
-/// A host without sequence services returns `None`; the stored expression is
-/// then preserved instead of inventing a value.
+/// A host without sequence services is an error: the stored `nextval(...)`
+/// expression text must never become a column value.
 async fn eval_default_nextval_li<B: KvClient, H: DmlHostSpi<B>>(
   entry_li: &mut [DefaultNextvalSlot],
   full_row: &mut DataRow,
   host: &mut H,
   store: &TableStore,
 ) -> Result<()> {
-  for (slot, col, expr, fallback) in entry_li.iter() {
+  for (slot, col, expr) in entry_li.iter() {
     let value = host
       .eval_default(expr)
       .await?
-      .unwrap_or_else(|| fallback.clone());
+      .ok_or(Error::Invalid(
+        "sequence default requires a sequence-capable DML host",
+      ))?;
     // A sequence returns an integer; the declared column may be narrower or
     // wider, so the assigned default follows the same coercion as any other
     // write to that column.

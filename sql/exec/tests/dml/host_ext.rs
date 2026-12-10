@@ -78,7 +78,7 @@ fn insert_without_primary_key_uses_the_host_handle() -> TestResult {
       next_id: Cell::new(100),
       index_log: Rc::clone(&log),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -142,7 +142,7 @@ fn update_without_primary_key_decodes_the_scanned_handle() -> TestResult {
       )?
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("b")))]),
     ));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk(&mut ctx).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -185,7 +185,7 @@ fn delete_without_primary_key_decodes_the_scanned_handle() -> TestResult {
       input,
       cfg,
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk(&mut ctx).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -230,7 +230,7 @@ fn update_from_evaluates_assignments_over_the_extra_row() -> TestResult {
       )?
       .with_assignment_li(vec![(2, ScalarExpr::Col(3))]),
     ));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk(&mut ctx).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -273,7 +273,7 @@ fn delete_using_filters_over_the_extra_row() -> TestResult {
       input,
       cfg,
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk(&mut ctx).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -433,7 +433,7 @@ fn route_partition_remaps_column_ids_and_captures_transitions() -> TestResult {
       target: child_table_meta(),
       captured: Rc::clone(&captured),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let target_store = TableStore::new(child_table_meta(), ColId::new(11))?;
     let source_store = TableStore::new(table_meta(), ColId::new(1))?;
@@ -469,7 +469,7 @@ fn copy_to_formats_the_child_pipeline() -> TestResult {
       vec![vec![int(1), text("a")], vec![int(2), text("b")]],
     )));
     let mut exec = PhysExec::CopyTo(Box::new(CopyToExec::new(input, CopyFormat::Text)));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut payload = String::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       for row in chunk.into_row_li() {

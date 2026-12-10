@@ -7,8 +7,8 @@ use std::rc::Rc;
 use anydb_base::{ColId, Error as BaseError, SqlType};
 use anydb_catalog::TableMeta;
 use anydb_exec::{
-  Compiler, DataRow, Error as ExecError, ExecContext, NoSysViewProvider, PhysExec, ValuesExec,
-  collect_all_async, pk_col_li,
+  Compiler, DataRow, Error as ExecError, ExecContext, PhysExec, ValuesExec, collect_all_async,
+  pk_col_li,
 };
 use anydb_expr::Error as ExprError;
 use anydb_kv::KvClient;
@@ -16,7 +16,7 @@ use anydb_mariadb_err::Error as MariaDbError;
 use anydb_plan::{
   BindContext, CatalogView, IrBinder, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
 };
-use anydb_sql_dialect::{MariaDbDialect, SqlDialect};
+use anydb_sql_dialect::{MariaDbDialect, NoSysView, SqlDialect};
 use anydb_sql_ir::IrStmt;
 use anydb_store::TableStore;
 
@@ -63,7 +63,7 @@ pub(crate) async fn materialize<B: KvClient>(
     .map(|col| col.sql_type)
     .collect::<Vec<_>>();
   let mut exec = compile_plan(Rc::clone(&plan_rc), scan_li)?;
-  let mut exec_ctx = ExecContext::<MariaDbDialect, NoSysViewProvider>::new_in(ctx.budget);
+  let mut exec_ctx = ExecContext::<MariaDbDialect, NoSysView>::new_in(ctx.budget);
   exec_ctx.abort = Some(ctx.abort.clone());
   exec_ctx.tenant_id = ctx.tenant_id;
   exec_ctx.db_id = ctx.db.db_id;
@@ -112,7 +112,7 @@ fn compile_plan(plan: Rc<PlanIr>, scan_li: Vec<ScanRows>) -> Result<PhysExec> {
       row_li.clone(),
     )))))
   };
-  Compiler::<MariaDbDialect, NoSysViewProvider, _>::new_rc(plan, Rc::new(RefCell::new(leaf)))
+  Compiler::<MariaDbDialect, NoSysView, _>::new_rc(plan, Rc::new(RefCell::new(leaf)))
     .build_root()
     .map_err(|err| Error::from(SqlErr::internal(format!("plan compile failed: {err}"))))
 }

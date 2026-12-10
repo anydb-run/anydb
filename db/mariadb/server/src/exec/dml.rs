@@ -14,9 +14,8 @@ use anydb_base::{ColId, SqlType, TableId};
 use anydb_catalog::TableMeta;
 use anydb_exec::{
   ConflictActionSpec, ConflictSpec, DataRow, DeferredAutoId, DeleteCfg, DeleteExec,
-  Error as AnydbExecError, ExecContext, InsertCfg, InsertExec, NoSysViewProvider, PhysExec,
-  Predicate, ScalarExpr, SlotValue, UpdateCfg, UpdateExec, ValuesExec, collect_all_async,
-  deferred_auto_id, pk_col_li,
+  Error as AnydbExecError, ExecContext, InsertCfg, InsertExec, PhysExec, Predicate, ScalarExpr,
+  SlotValue, UpdateCfg, UpdateExec, ValuesExec, collect_all_async, deferred_auto_id, pk_col_li,
 };
 use anydb_expr::ExprId;
 use anydb_kv::KvClient;
@@ -24,7 +23,7 @@ use anydb_plan::{
   BindContext, ConflictAction as PlanConflictAction, InsertNode, IrBinder, OnConflictPlan, PlanIr,
   PlanNode, RoleContext,
 };
-use anydb_sql_dialect::MariaDbDialect;
+use anydb_sql_dialect::{MariaDbDialect, NoSysView};
 use anydb_sql_ir::{
   DeleteStmt, FromItem, Ident, InsertStmt, IrExpr, IrStmt, ObjectName, QueryStmt, SelectCore,
   SelectItem, SetExpr, UpdateStmt,
@@ -287,7 +286,7 @@ pub(crate) async fn run_delete<B: KvClient>(
 
 /// Pulls one DML operator to completion.
 async fn pull<B: KvClient>(phys: &mut PhysExec<B>, ctx: &QueryCtx<'_, B>) -> Result<()> {
-  let mut exec_ctx = ExecContext::<MariaDbDialect, NoSysViewProvider, B>::new_in(ctx.budget);
+  let mut exec_ctx = ExecContext::<MariaDbDialect, NoSysView, B>::new_in(ctx.budget);
   exec_ctx.abort = Some(ctx.abort.clone());
   collect_all_async(phys, &mut exec_ctx)
     .await
@@ -349,7 +348,7 @@ async fn eval_source_li<B: KvClient>(
     .expr_ref_li
     .get(node.source_li.start as usize..node.source_li.end as usize)
     .ok_or_else(|| Error::from(SqlErr::internal("insert source range is invalid")))?;
-  let mut exec_ctx = ExecContext::<MariaDbDialect, NoSysViewProvider>::new_in(ctx.budget);
+  let mut exec_ctx = ExecContext::<MariaDbDialect, NoSysView>::new_in(ctx.budget);
   exec_ctx.abort = Some(ctx.abort.clone());
   let width = usize::try_from(node.row_len).unwrap_or(0).max(1);
   let mut out = Vec::new();

@@ -17,18 +17,17 @@ use anydb_catalog::{
 use anydb_exec::{
   AggSpec, AggregateExec, DEFAULT_CHUNK_ROW_CNT, DataRow, DistinctExec, Error, ExecContext,
   ExecutorMeta, FilterExec, HashJoinExec, IndexLookUpExec, JoinKind, LimitExec, MemSpillDevice,
-  MergeJoinExec, NoSysViewProvider, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec,
-  PointGetExec, Predicate, ProjectExec, SampleMethod, ScalarExpr, ScanExec, SortKeySpec,
-  SortedExec, SpillBackend, SpillManager, TableSampleExec, TableScanExec, TiKvDagExec, ValuesExec,
-  cmp_datum, cmp_row, datum_text, decode_response, decode_response_with_default,
-  encode_pk_col_bytes,
+  MergeJoinExec, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, PointGetExec, Predicate,
+  ProjectExec, SampleMethod, ScalarExpr, ScanExec, SortKeySpec, SortedExec, SpillBackend,
+  SpillManager, TableSampleExec, TableScanExec, TiKvDagExec, ValuesExec, cmp_datum, cmp_row,
+  datum_text, decode_response, decode_response_with_default, encode_pk_col_bytes,
 };
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into};
 use anydb_kv::{CoprRow, CoprValue, DagPlan, LocalRegionCache};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_kv_proto::tipb;
 use anydb_plan::AggFunc;
-use anydb_sql_dialect::PgDialect;
+use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, TxnStateTag};
 use anydb_tuple::KeyDatum;
@@ -40,8 +39,8 @@ use prost::Message;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn ctx() -> ExecContext<PgDialect, NoSysViewProvider, MockTiKvClient> {
-  ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty())
+fn ctx() -> ExecContext<PgDialect, NoSysView, MockTiKvClient> {
+  ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
 }
 
 fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {

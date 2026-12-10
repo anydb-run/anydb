@@ -544,6 +544,111 @@ fn plan_table_id(plan: &DagPlan) -> Option<i64> {
   walk(&plan.root)
 }
 
+/// Encodes one protobuf `tipb.Datum` byte cell.
+fn datum_bytes(value: &[u8]) -> Vec<u8> {
+  let mut out = vec![(4 << 3) | 2];
+  let mut len = value.len() as u64;
+  loop {
+    let byte = (len & 0x7f) as u8;
+    len >>= 7;
+    if len == 0 {
+      out.push(byte);
+      break;
+    }
+    out.push(byte | 0x80);
+  }
+  out.extend_from_slice(value);
+  out
+}
+
+/// Textual form of one seeded value used by heavy hitters.
+fn value_text(value: &CoprValue) -> String {
+  match value {
+    CoprValue::Null => String::new(),
+    CoprValue::Int(value) => value.to_string(),
+    CoprValue::Uint(value) => value.to_string(),
+    CoprValue::Float(value) => value.to_string(),
+    CoprValue::Bytea(value) => String::from_utf8_lossy(value).into_owned(),
+    CoprValue::Text(value) => value.to_string(),
+    CoprValue::Vector(_) | CoprValue::Decimal(_) => String::new(),
+  }
+}
+
+/// Builds one native sample collector over the seeded rows.
+fn analyze_collector(rows: &[CoprRow], col_idx: usize, null_count: i64) -> tipb::SampleCollector {
+  let mut freq: HashMap<String, u64> = HashMap::new();
+  for row in rows {
+    if let Some(value) = row.col_li.get(col_idx)
+      && !matches!(value, CoprValue::Null)
+    {
+      *freq.entry(value_text(value)).or_default() += 1;
+    }
+  }
+  let ndv = freq.len() as u64;
+  let mask = if ndv == 0 {
+    0
+  } else {
+    1_u64 << (u64::BITS - 1 - ndv.leading_zeros())
+  };
+  let mut mcv_li: Vec<(String, u64)> = freq.into_iter().collect();
+  mcv_li.sort_unstable_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+  mcv_li.truncate(8);
+  let top_n_li = mcv_li
+    .into_iter()
+    .map(|(text, count)| tipb::CmSketchTopN {
+      data: datum_bytes(text.as_bytes()),
+      count,
+    })
+    .collect();
+  tipb::SampleCollector {
+    sample_li: Vec::new(),
+    null_count,
+    count: rows.len() as i64,
+    fm_sketch: Some(Box::new(tipb::FmSketch {
+      mask,
+      hashset_li: Vec::new(),
+    })),
+    cm_sketch: Some(Box::new(tipb::CmSketch {
+      row_li: Vec::new(),
+      top_n_li,
+      default_value: 0,
+    })),
+    total_size: None,
+  }
+}
+
+/// Builds the native response payload for one analyze request.
+fn analyze_response(req: &tipb::AnalyzeReq, rows: &[CoprRow]) -> Vec<u8> {
+  if let Some(col_req) = &req.col_req {
+    let mut collector_li = Vec::with_capacity(col_req.column_info_li.len());
+    for column in &col_req.column_info_li {
+      let col_idx = usize::try_from(column.column_id.saturating_sub(1)).unwrap_or(usize::MAX);
+      let null_count = rows
+        .iter()
+        .filter(|row| match row.col_li.get(col_idx) {
+          Some(CoprValue::Null) | None => true,
+          Some(_) => false,
+        })
+        .count() as i64;
+      collector_li.push(analyze_collector(rows, col_idx, null_count));
+    }
+    tipb::AnalyzeColumnsResp {
+      collector_li,
+      pk_hist: None,
+      row_collector: None,
+    }
+    .encode_to_vec()
+  } else {
+    let collector = analyze_collector(rows, 0, 0);
+    tipb::AnalyzeIndexResp {
+      hist: None,
+      cms: None,
+      collector: Some(Box::new(collector)),
+    }
+    .encode_to_vec()
+  }
+}
+
 impl MockCluster {
   /// Runs one coprocessor request against the seeded tables.
   ///
@@ -554,19 +659,22 @@ impl MockCluster {
   pub(super) fn run_plan(&self, req: &CoprReq) -> KvResult<CoprBatch> {
     let state = self.state.borrow();
     // An analyze request carries an `AnalyzeReq` payload, not a DAG. The
-    // simulator has no native statistics engine, so it reports an empty native
-    // payload and the caller samples rows through its scan path instead.
+    // simulator answers it with a native statistics payload built from the
+    // seeded rows, matching the encoding TiKV returns.
     if req.req_type == REQ_TYPE_ANALYZE {
-      tipb::AnalyzeReq::decode(req.dag_data.as_slice())
+      let analyze = tipb::AnalyzeReq::decode(req.dag_data.as_slice())
         .map_err(|_| KvError::Coprocessor("malformed analyze request"))?;
-      return Ok(CoprBatch {
+      let rows: &[CoprRow] = state.table_li.values().next().map_or(&[], Vec::as_slice);
+      let mut batch = CoprBatch {
         region_cnt: req.task_li.len(),
         is_cache_hit: false,
         cache_last_version: 0,
         paging_size: req.paging_size,
         slow_score: state.slow_score.max(1),
         ..CoprBatch::default()
-      });
+      };
+      batch.raw_li.push(analyze_response(&analyze, rows));
+      return Ok(batch);
     }
     let plan = DagPlan::from_dag_bytes(&req.dag_data)?;
     let table_id = plan_table_id(&plan);

@@ -131,7 +131,7 @@ impl<B: KvClient> HashJoinExec<B> {
       self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown),
       self.collation_is_binary,
       self.build_has_null,
-    )));
+    )?));
     self.matched = vec![false; self.build_row_li.len()];
     self.initialized = true;
     Ok(())

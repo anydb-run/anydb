@@ -240,11 +240,12 @@ pub struct SysScanExec {
   attrelid: Option<u32>,
   scan_id: Option<u32>,
   /// Type-erased close hook, used only when the operator is dropped before
-  /// exhausting the scan.
+  /// exhausting the scan. The provider keeps the scan registry alive with the
+  /// same `Rc`, so the hook cannot dangle.
   closer: Option<Rc<dyn ScanCloser>>,
 }
 
-/// Cold close hook of one open system scan.
+/// Close hook of one open system scan.
 trait ScanCloser {
   fn close_scan(&self, scan_id: u32);
 }
@@ -319,52 +320,6 @@ impl SysScanExec {
       return Ok(None);
     }
     Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
-  }
-}
-
-/// Cold-tier reader stub compiled only with the `cold_tier` feature.
-#[cfg(feature = "cold_tier")]
-pub struct ColdSegmentReader {
-  /// Declared output types.
-  pub out_ty: Vec<SqlType>,
-  /// Materialized cold rows.
-  pub row_li: Vec<Vec<OwnedDatum>>,
-  cursor: usize,
-}
-
-#[cfg(feature = "cold_tier")]
-impl ColdSegmentReader {
-  /// Wraps materialized cold rows.
-  pub fn new(out_ty: Vec<SqlType>, row_li: Vec<Vec<OwnedDatum>>) -> Self {
-    Self {
-      out_ty,
-      row_li,
-      cursor: 0,
-    }
-  }
-
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
-    &mut self,
-    ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<Option<DataChunk>> {
-    if self.cursor >= self.row_li.len() {
-      return Ok(None);
-    }
-    ctx.checkpoint().await?;
-    let Some(row_li) = take_row_slice(&mut self.row_li, &mut self.cursor) else {
-      return Ok(None);
-    };
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
-  }
-}
-
-#[cfg(feature = "cold_tier")]
-impl ExecutorMeta for ColdSegmentReader {
-  fn name(&self) -> &'static str {
-    "ColdSegment"
-  }
-  fn out_ty(&self) -> &[SqlType] {
-    &self.out_ty
   }
 }
 

@@ -28,7 +28,7 @@ pub use pipeline::{
   DEFAULT_NDV, DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT, JoinRel, OptimizerPipeline,
 };
 pub use prune::prune_columns;
-pub use read::{ReadStrategy, ReplicaRead, StaleRead};
+pub use read::{CoprDispatch, ReadStrategy, ReplicaRead, StaleRead};
 pub use splitter::{
   AggAnalysis, DagRuntimeStat, LeafPushdown, LocalExec, PartialAggKind, PartialColumn,
   PartitionTopN, PlanCost, PushdownPlan, RuntimeFilterHint, RuntimeFilterKind, SplitterCtx,

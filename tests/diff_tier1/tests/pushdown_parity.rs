@@ -25,9 +25,8 @@ use anydb_base::{
 use anydb_copr::{column_ref, order_by};
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, ExecContext, FilterExec, LimitExec, NoSysViewProvider, PhysExec,
-  Predicate, ProjectExec, ScalarExpr, ScanExec, SlotValue, SortKeySpec, SortedExec, TiKvDagExec,
-  ValuesExec,
+  AggSpec, AggregateExec, DataRow, ExecContext, FilterExec, LimitExec, PhysExec, Predicate,
+  ProjectExec, ScalarExpr, ScanExec, SlotValue, SortKeySpec, SortedExec, TiKvDagExec, ValuesExec,
 };
 use anydb_kv::{CoprRow, CoprValue, DagPlan, KvClient};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -35,12 +34,11 @@ use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   AggFunc, BindContext, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
   opt::{LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
-  test_support::{SharedTableSpec, shared_table},
 };
-use anydb_sql_dialect::PgDialect;
+use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use hio::MockRuntime;
-use test_support::TestError;
+use test_support::{SharedTableSpec, TestError, shared_table};
 
 type TestResult = Result<(), TestError>;
 
@@ -187,7 +185,7 @@ fn dag_exec(plan: DagPlan, out_ty: Vec<SqlType>) -> Result<PhysExec<MockTiKvClie
 
 /// Pulls every row of one operator tree.
 async fn collect<B: KvClient>(exec: &mut PhysExec<B>) -> Result<Vec<DataRow>, TestError> {
-  let mut exec_ctx: ExecContext<PgDialect, NoSysViewProvider, B> =
+  let mut exec_ctx: ExecContext<PgDialect, NoSysView, B> =
     ExecContext::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut exec_ctx).await? {

@@ -1,5 +1,7 @@
 //! Four-level namespace, Mode A injection, system columns and DDL binding.
 
+mod support;
+
 use anydb_base::{
   RoleId, SQLSTATE_AMBIGUOUS_COLUMN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_COLUMN,
   SQLSTATE_UNDEFINED_DATABASE, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_TABLE, ScopeId,

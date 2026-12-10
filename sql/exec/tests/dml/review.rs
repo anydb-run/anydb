@@ -128,7 +128,7 @@ fn cross_partition_update_skips_a_row_deleted_after_the_scan() -> TestResult {
       transition_cnt: Rc::clone(&transition_cnt),
       index_cnt: Rc::clone(&index_cnt),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let out = exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert!(out.is_none(), "a vanished row returns no `RETURNING` row");
     assert_eq!(exec.affected_cnt(), 0);
@@ -214,7 +214,7 @@ fn locked_do_select_rejects_a_row_inserted_by_the_statement() -> TestResult {
       }),
     ));
     let error = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(
         TimeoutBudget::empty(),
       ))
       .await
@@ -359,7 +359,7 @@ fn insert_on_conflict_probes_a_reordered_child_partition() -> TestResult {
       projection: vec![ColId::new(11), ColId::new(12), ColId::new(13)],
       hook_li: Rc::clone(&hook_li),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let chunk = exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let row_li = chunk.map(|chunk| chunk.into_row_li()).unwrap_or_default();
     assert_eq!(row_li, vec![vec![text("y")]]);
@@ -411,7 +411,7 @@ fn insert_routed_child_passes_full_projection_order_to_custom_index() -> TestRes
       projection: vec![ColId::new(11), ColId::new(12), ColId::new(13)],
       hook_li: Rc::clone(&hook_li),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let hook_li = hook_li.borrow();
     let (old_row, new_row) = hook_li.first().ok_or("missing index maintenance")?;
@@ -504,7 +504,7 @@ fn routed_update_validates_with_parent_column_ids() -> TestResult {
       target: child_meta,
       seen: Rc::clone(&seen),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(
       seen.borrow().as_slice(),
@@ -616,7 +616,7 @@ fn pk_less_update_keeps_partition_handles_distinct() -> TestResult {
       inner: DmlHost::<MockTiKvClient>::with_backend(&parent_store),
       part_li: vec![part_a, part_b],
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(exec.affected_cnt(), 2);
     let mut guard = txn.lock().await;

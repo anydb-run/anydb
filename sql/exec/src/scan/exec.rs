@@ -24,9 +24,6 @@ pub enum ScanExec<B: KvClient = TiKvClient> {
   Sample(TableSampleExec<B>),
   /// Virtual `pg_catalog` / billing relation.
   Virtual(SysScanExec),
-  /// Cold-tier segment reader.
-  #[cfg(feature = "cold_tier")]
-  Cold(ColdSegmentReader),
 }
 
 impl<B: KvClient> ScanExec<B> {
@@ -35,15 +32,25 @@ impl<B: KvClient> ScanExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
+    #[cfg(debug_assertions)]
+    {
+      match self {
+        Self::Dag(exec) => box_dag(exec, ctx).await,
+        Self::Table(exec) => box_table(exec, ctx).await,
+        Self::Point(exec) => box_point(exec, ctx).await,
+        Self::IndexLookUp(exec) => box_index_lookup(exec, ctx).await,
+        Self::Sample(exec) => box_sample(exec, ctx).await,
+        Self::Virtual(exec) => box_virtual(exec, ctx).await,
+      }
+    }
+    #[cfg(not(debug_assertions))]
     match self {
-      Self::Dag(exec) => box_dag(exec, ctx).await,
-      Self::Table(exec) => box_table(exec, ctx).await,
-      Self::Point(exec) => box_point(exec, ctx).await,
-      Self::IndexLookUp(exec) => box_index_lookup(exec, ctx).await,
-      Self::Sample(exec) => box_sample(exec, ctx).await,
-      Self::Virtual(exec) => box_virtual(exec, ctx).await,
-      #[cfg(feature = "cold_tier")]
-      Self::Cold(exec) => box_cold(exec, ctx).await,
+      Self::Dag(exec) => exec.next_chunk(ctx).await,
+      Self::Table(exec) => exec.next_chunk(ctx).await,
+      Self::Point(exec) => exec.next_chunk(ctx).await,
+      Self::IndexLookUp(exec) => exec.next_chunk(ctx).await,
+      Self::Sample(exec) => exec.next_chunk(ctx).await,
+      Self::Virtual(exec) => exec.next_chunk(ctx).await,
     }
   }
 
@@ -60,6 +67,7 @@ impl<B: KvClient> ScanExec<B> {
 /// that much stack per poll. The helper builds and boxes the future on its own
 /// transient frame, so the dispatch state machine only stores a pointer.
 #[inline(never)]
+#[cfg(debug_assertions)]
 fn box_dag<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut TiKvDagExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
@@ -68,6 +76,7 @@ fn box_dag<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 #[inline(never)]
+#[cfg(debug_assertions)]
 fn box_table<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut TableScanExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
@@ -76,6 +85,7 @@ fn box_table<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 #[inline(never)]
+#[cfg(debug_assertions)]
 fn box_point<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut PointGetExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
@@ -84,6 +94,7 @@ fn box_point<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 #[inline(never)]
+#[cfg(debug_assertions)]
 fn box_index_lookup<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut IndexLookUpExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
@@ -92,6 +103,7 @@ fn box_index_lookup<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 #[inline(never)]
+#[cfg(debug_assertions)]
 fn box_sample<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut TableSampleExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
@@ -100,17 +112,9 @@ fn box_sample<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 #[inline(never)]
+#[cfg(debug_assertions)]
 fn box_virtual<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut SysScanExec,
-  ctx: &'a mut ExecContext<D, P, B>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[cfg(feature = "cold_tier")]
-#[inline(never)]
-fn box_cold<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
-  exec: &'a mut ColdSegmentReader,
   ctx: &'a mut ExecContext<D, P, B>,
 ) -> PullFut<'a> {
   Box::pin(exec.next_chunk(ctx))
@@ -125,8 +129,6 @@ impl<B: KvClient> ExecutorMeta for ScanExec<B> {
       Self::IndexLookUp(_) => "IndexLookUp",
       Self::Sample(_) => "TableSample",
       Self::Virtual(_) => "VirtualSys",
-      #[cfg(feature = "cold_tier")]
-      Self::Cold(_) => "ColdSegment",
     }
   }
 
@@ -138,8 +140,6 @@ impl<B: KvClient> ExecutorMeta for ScanExec<B> {
       Self::IndexLookUp(exec) => &exec.out_ty,
       Self::Sample(exec) => &exec.out_ty,
       Self::Virtual(exec) => &exec.out_ty,
-      #[cfg(feature = "cold_tier")]
-      Self::Cold(exec) => &exec.out_ty,
     }
   }
 }
@@ -181,12 +181,8 @@ impl<B: KvClient> TiKvDagExec<B> {
   ) -> Self {
     // TiKV only encodes the columns projected by the pushed DAG; trailing
     // implicit system columns in `out_ty` stay unread and are backfilled as
-    // `NULL` by `copr_row_li_of`. Keep `out_ty.len()` when a mock plan omits
-    // explicit scan columns (`plan.out_col_cnt() == 0`).
-    let wire_col_cnt = match plan.out_col_cnt() {
-      0 => out_ty.len(),
-      cnt => cnt.min(out_ty.len()),
-    };
+    // `NULL` by `copr_row_li_of`.
+    let wire_col_cnt = plan.out_col_cnt().min(out_ty.len());
     let field_li = out_ty[..wire_col_cnt]
       .iter()
       .map(|ty| field_type(*ty))

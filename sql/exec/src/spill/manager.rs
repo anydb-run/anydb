@@ -80,6 +80,17 @@ pub fn context_spill<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   ))
 }
 
+impl SpillManager<SpillBackend> {
+  /// Builds an independent empty manager over the same device configuration.
+  pub fn fresh(&self) -> Option<Self> {
+    let device = self.device()?.fresh();
+    Some(
+      Self::new(device, self.work_mem)
+        .with_collation_is_binary(self.collation_is_binary),
+    )
+  }
+}
+
 impl<D: SpillDevice + 'static> SpillManager<D> {
   /// Wraps one device with the operator's memory budget.
   pub fn new(device: D, work_mem: usize) -> Self {
@@ -198,7 +209,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
         } else {
           // Read the key column straight from the columnar batch.
           let key_li = chunk.col_slice(*key_col).unwrap_or(&[]);
-          RuntimeFilter::build(key_li, *ty, true)
+          RuntimeFilter::build(key_li, *ty, true)?
             .to_blob()
             .map_or((None, 0), |blob| (Some(blob), 1))
         }

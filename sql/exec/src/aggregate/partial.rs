@@ -1,5 +1,3 @@
-/// Separator used by a one-argument `string_agg`.
-const STRING_AGG_DEFAULT_DELIM: &str = ",";
 
 /// Columns carrying one pushed-down partial aggregate state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,8 +287,7 @@ fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
             };
             (!delim_val.is_null()).then(|| datum_text(&delim_val))
           }
-          // A one-argument `string_agg` keeps the legacy comma separator.
-          None => Some(String::from(STRING_AGG_DEFAULT_DELIM)),
+          None => return Err(Error::Invalid("string_agg requires a delimiter argument")),
         };
         slot.feed_string(value.as_ref(), &order_value_li, delim);
       } else {
@@ -309,17 +306,23 @@ fn feed_partial(
   row: &[OwnedDatum],
   partial: PartialStateCol,
 ) -> Result<()> {
-  let count = row.get(partial.count).and_then(as_u64).unwrap_or_default();
-  let sum = row.get(partial.sum).map_or(0.0, |value| {
-    if value.is_null() {
-      0.0
-    } else {
-      to_f64(value).unwrap_or(0.0)
-    }
-  });
-  let Some(slot) = state.state_li.get_mut(agg_index) else {
-    return Ok(());
+  let count_value = row
+    .get(partial.count)
+    .ok_or(Error::Invalid("partial state is missing its count column"))?;
+  let count = as_u64(count_value)
+    .ok_or(Error::Invalid("partial state count column is not an integer"))?;
+  let sum_value = row
+    .get(partial.sum)
+    .ok_or(Error::Invalid("partial state is missing its sum column"))?;
+  let sum = if sum_value.is_null() {
+    0.0
+  } else {
+    to_f64(sum_value)?
   };
+  let slot = state
+    .state_li
+    .get_mut(agg_index)
+    .ok_or(Error::Invalid("partial state slot is out of range"))?;
   match func {
     AggFunc::Count => {
       if let AggState::Count(total) = slot {
@@ -327,31 +330,27 @@ fn feed_partial(
       }
     }
     AggFunc::Sum => {
-      let value = row.get(partial.sum).cloned().unwrap_or(OwnedDatum::Null);
-      slot.merge_partial_sum(&value)?;
+      slot.merge_partial_sum(sum_value)?;
     }
     AggFunc::Min | AggFunc::Max => {
-      let value = row.get(partial.sum).cloned().unwrap_or(OwnedDatum::Null);
-      slot.merge_partial_extreme(&value, func == AggFunc::Min);
+      slot.merge_partial_extreme(sum_value, func == AggFunc::Min);
     }
     AggFunc::BitAnd | AggFunc::BitOr => {
-      let value = row.get(partial.sum).cloned().unwrap_or(OwnedDatum::Null);
-      slot.merge_partial_bit(&value, func)?;
+      slot.merge_partial_bit(sum_value, func)?;
     }
     AggFunc::Avg => slot.merge_avg(PartialAvg { count, sum }),
     AggFunc::VarPop | AggFunc::VarSamp => {
-      let Some(variance_col) = partial.variance else {
-        return Err(Error::Invalid(
-          "partial variance state requires a variance column",
-        ));
+      let variance_col = partial.variance.ok_or(Error::Invalid(
+        "partial variance state requires a variance column",
+      ))?;
+      let variance_value = row.get(variance_col).ok_or(Error::Invalid(
+        "partial state is missing its variance column",
+      ))?;
+      let variance = if variance_value.is_null() {
+        0.0
+      } else {
+        to_f64(variance_value)?
       };
-      let variance = row.get(variance_col).map_or(0.0, |value| {
-        if value.is_null() {
-          0.0
-        } else {
-          to_f64(value).unwrap_or(0.0)
-        }
-      });
       slot.merge_var(PartialVar::from_variance(
         count,
         sum,

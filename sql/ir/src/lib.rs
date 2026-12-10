@@ -35,8 +35,7 @@ pub use expr::{
 pub use ident::{Ident, ObjectName};
 pub use oracle::{
   ConnectByClause, HierarchyQuery, HierarchySplit, MARK_CONNECT_BY, MARK_CONNECT_BY_NOCYCLE,
-  MARK_ORDER_SIBLINGS, MARK_OUTER, MARK_PRIOR, MARK_START_WITH, OracleMarker, OuterJoinMark,
-  PriorOperand,
+  MARK_START_WITH, OracleMarker, OuterJoinMark, PriorOperand,
 };
 pub use parse_guard::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODE_CNT, ParseGuard, TokenCursor};
 pub use parser::{SqlParserSpi, parse_sql, parse_sql_with};

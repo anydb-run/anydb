@@ -1,5 +1,4 @@
 //! Cached primary-key point update fast path.
-
 use core::time::Duration;
 
 use anydb_catalog::{GeneratedKind, SchemaFence};
@@ -7,6 +6,7 @@ use anydb_exec::predicate_holds_env;
 use anydb_kv::{KvClient, KvError};
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
 use anydb_plan::{CatalogView, StmtKind};
+use anydb_sql_dialect::NoSysView;
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxnCfg};
 use hio::time::sleep;
 
@@ -477,7 +477,7 @@ fn apply_assignments<B: KvClient>(
   slot: &SlotValue,
   mut row_val_li: Vec<OwnedDatum>,
 ) -> PgResult<Option<RowValueLi>> {
-  let env: EvalEnv<'_, NoSysViewProvider> = EvalEnv {
+  let env: EvalEnv<'_, NoSysView> = EvalEnv {
     host: None,
     policy: dialect_policy::<PgDialect>(),
     now_micro: Some(ctx.stmt_now_micro),

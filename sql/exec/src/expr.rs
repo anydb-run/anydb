@@ -11,7 +11,7 @@ use anydb_base::{Datum, OwnedDatum, SqlDecimal, SqlType, write_date, write_time}
 use anydb_expr::ExprId;
 use anydb_kv::KvClient;
 use anydb_plan::PlanIr;
-use anydb_sql_dialect::SqlDialect;
+use anydb_sql_dialect::{NoSysView, SqlDialect};
 use bigdecimal::BigDecimal;
 use jiff::Timestamp;
 use zmij::Buffer as ZmijBuffer;
@@ -20,9 +20,8 @@ use crate::{
   context::ExecContext,
   error::{Error, Result},
   eval::{
-    EvalEnv, EvalInput, EvalScratch, LaneOverride, NoSysViewProvider, SlotValue, SysViewHostSpi,
-    eval_expr_offset_env, eval_expr_with_col_li_env, eval_expr_with_lane,
-    eval_expr_with_offset_env,
+    EvalEnv, EvalInput, EvalScratch, LaneOverride, SlotValue, SysViewHostSpi, eval_expr_offset_env,
+    eval_expr_with_col_li_env, eval_expr_with_lane, eval_expr_with_offset_env,
   },
   runtime_filter::canonical_encode,
 };

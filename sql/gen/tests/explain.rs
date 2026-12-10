@@ -79,7 +79,7 @@ fn json_output_uses_pg_field_name_for_pgadmin() {
       ..NodeStat::default()
     },
   );
-  let text = explain::<PgDialect>(
+  let text = explain(
     &plan_ref,
     &explain_option(&[
       ("analyze", "true"),
@@ -125,7 +125,7 @@ fn explain_without_analyze_has_no_actual_field() {
     width: 8.0,
   };
   let stat_src = RuntimeExplain::default().with_cost(plan.root(), cost);
-  let text = explain::<PgDialect>(
+  let text = explain(
     &plan.as_ref(),
     &explain_option(&[("format", "json")]),
     &(),
@@ -187,7 +187,7 @@ fn tikv_dag_is_attached_and_rendered() {
     process_ms: 4,
     cpu_us: 9,
   };
-  let text = explain::<PgDialect>(
+  let text = explain(
     &plan_ref,
     &explain_option(&[("analyze", "true"), ("tikv", "true"), ("format", "json")]),
     &(),
@@ -245,7 +245,7 @@ fn insert_conflict_select_is_annotated() {
     })))
     .expect("insert node");
   let plan = plan.with_root(node);
-  let text = explain::<PgDialect>(
+  let text = explain(
     &plan.as_ref(),
     &explain_option(&[("analyze", "true"), ("format", "json")]),
     &(),
@@ -277,7 +277,7 @@ fn invalid_option_combination_reports_22023() {
 fn xml_and_yaml_format_report_0a000() {
   let plan = sample_plan();
   for format in ["xml", "yaml"] {
-    let err = explain::<PgDialect>(
+    let err = explain(
       &plan.as_ref(),
       &explain_option(&[("format", format)]),
       &(),
@@ -294,14 +294,14 @@ fn analyze_defaults_to_summary_and_emits_planning_time() {
   let option = explain_option(&[("analyze", "true"), ("format", "json")]);
   assert!(option.summary);
   let plan = sample_plan();
-  let text = explain::<PgDialect>(&plan.as_ref(), &option, &(), &(), None).expect("json");
+  let text = explain(&plan.as_ref(), &option, &(), &(), None).expect("json");
   assert!(text.contains("Planning Time"));
 }
 
 #[test]
 fn summary_off_suppresses_planning_and_execution_time() {
   let plan = sample_plan();
-  let text = explain::<PgDialect>(
+  let text = explain(
     &plan.as_ref(),
     &explain_option(&[
       ("analyze", "true"),
@@ -400,7 +400,7 @@ fn index_scan_label_and_relation_are_emitted() {
   let name_src = NamedExplain::default()
     .with_relation(TableId::new(2), RelationName::new("public", "orders"))
     .with_index(IndexId::new(3), "orders_pkey");
-  let text = explain::<PgDialect>(
+  let text = explain(
     &plan.as_ref(),
     &explain_option(&[("format", "json")]),
     &name_src,
@@ -472,7 +472,7 @@ fn cbo_cost_and_physical_join_are_rendered() {
     .with_cost(right, leaf_cost)
     .with_cost(join, join_cost)
     .with_join_kind(join, JoinKindPlan::HashJoin);
-  let text = explain::<PgDialect>(
+  let text = explain(
     &plan.as_ref(),
     &explain_option(&[("format", "text")]),
     &(),
@@ -482,7 +482,7 @@ fn cbo_cost_and_physical_join_are_rendered() {
   .expect("text explain");
   assert!(text.contains("Hash Join"));
   assert!(text.contains("cost=220.00..240.00 rows=40 width=32"));
-  let json = explain::<PgDialect>(
+  let json = explain(
     &plan.as_ref(),
     &explain_option(&[("format", "json")]),
     &(),
@@ -509,7 +509,7 @@ fn render_depth_limit_reports_program_limit() {
       .expect("limit");
   }
   let plan = plan.with_root(input);
-  let err = explain::<PgDialect>(
+  let err = explain(
     &plan.as_ref(),
     &explain_option(&[("format", "json")]),
     &(),
@@ -565,7 +565,7 @@ fn dag_maps_read_strategy_and_tikv_exec_detail() {
 #[test]
 fn missing_cbo_cost_omits_cost_field() {
   let plan = sample_plan();
-  let text = explain::<PgDialect>(
+  let text = explain(
     &plan.as_ref(),
     &explain_option(&[("format", "text")]),
     &(),

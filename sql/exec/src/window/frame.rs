@@ -18,13 +18,7 @@ fn scan_aggregate_pair_expr<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     if excluded(offset, position, frame_view.frame, part.layout) {
       continue;
     }
-    let Some(row) = part
-      .index_li
-      .get(offset)
-      .and_then(|row_index| part.row_li.get(*row_index))
-    else {
-      continue;
-    };
+    let row = &part.row_li[part.index_li[offset]];
     let first_val = first.eval_in(row, ctx)?;
     let second_val = second.eval_in(row, ctx)?;
     match func {
@@ -97,13 +91,9 @@ fn peer_layout(row_li: &[DataRow], index_li: &[usize], key_li: &[SortKeySpec]) -
   let mut group_start = 0usize;
   let mut group_id = 0usize;
   for position in 1..row_cnt {
-    let previous = index_li
-      .get(position - 1)
-      .and_then(|index| row_li.get(*index));
-    let current = index_li.get(position).and_then(|index| row_li.get(*index));
-    if let (Some(previous), Some(current)) = (previous, current)
-      && cmp_row(previous, current, key_li) != Ordering::Equal
-    {
+    let previous = &row_li[index_li[position - 1]];
+    let current = &row_li[index_li[position]];
+    if cmp_row(previous, current, key_li) != Ordering::Equal {
       for slot in start_li.iter_mut().take(position).skip(group_start) {
         *slot = group_start;
       }
@@ -113,9 +103,7 @@ fn peer_layout(row_li: &[DataRow], index_li: &[usize], key_li: &[SortKeySpec]) -
       group_start = position;
       group_id += 1;
     }
-    if let Some(slot) = group_id_li.get_mut(position) {
-      *slot = group_id;
-    }
+    group_id_li[position] = group_id;
   }
   for slot in start_li.iter_mut().skip(group_start) {
     *slot = group_start;
@@ -141,41 +129,39 @@ fn order_value_li(
   };
   index_li
     .iter()
-    .map(|index| {
-      row_li
-        .get(*index)
-        .and_then(|row| row.get(key.col))
-        .cloned()
-        .unwrap_or(OwnedDatum::Null)
-    })
+    .map(|index| row_li[*index][key.col].clone())
     .collect()
 }
 
-fn frame_li(frame: &FrameSpec, part: &PartitionView<'_>) -> Vec<(usize, usize)> {
+fn frame_li(frame: &FrameSpec, part: &PartitionView<'_>) -> Result<Vec<(usize, usize)>> {
   (0..part.row_cnt)
     .map(|position| frame_range(position, frame, part))
     .collect()
 }
 
-fn frame_range(position: usize, frame: &FrameSpec, part: &PartitionView<'_>) -> (usize, usize) {
+fn frame_range(
+  position: usize,
+  frame: &FrameSpec,
+  part: &PartitionView<'_>,
+) -> Result<(usize, usize)> {
   let start = match frame.unit {
     FrameUnit::Rows => bound_row_position(frame.start, position, part.row_cnt, false),
-    FrameUnit::Range => bound_range_position(frame.start, position, part, false),
+    FrameUnit::Range => bound_range_position(frame.start, position, part, false)?,
     FrameUnit::Groups => bound_group_position(frame.start, position, part.layout, false),
   };
   let end_bound = frame.end.unwrap_or(FrameBound::CurrentRow);
   let end = match frame.unit {
     FrameUnit::Rows => bound_row_position(end_bound, position, part.row_cnt, true),
-    FrameUnit::Range => bound_range_position(end_bound, position, part, true),
+    FrameUnit::Range => bound_range_position(end_bound, position, part, true)?,
     FrameUnit::Groups => bound_group_position(end_bound, position, part.layout, true),
   };
   let start = start.clamp(0, part.row_cnt as i64) as usize;
   let end = end.clamp(0, part.row_cnt as i64) as usize;
-  if end < start {
+  Ok(if end < start {
     (start, start)
   } else {
     (start, end)
-  }
+  })
 }
 
 /// Signed row offset; an end bound `n PRECEDING` may land before the frame
@@ -211,7 +197,7 @@ fn bound_group_position(
   layout: &PeerLayout,
   is_end: bool,
 ) -> i64 {
-  let current_group = layout.group_id_li.get(position).copied().unwrap_or(0) as i64;
+  let current_group = layout.group_id_li[position] as i64;
   let group_cnt = layout.group_cnt as i64;
   let target = match bound {
     FrameBound::UnboundedPreceding => 0,
@@ -234,32 +220,22 @@ fn bound_range_position(
   position: usize,
   part: &PartitionView<'_>,
   is_end: bool,
-) -> i64 {
-  let current = part
-    .order_value_li
-    .get(position)
-    .unwrap_or(&OwnedDatum::Null);
-  if part.order_value_li.is_empty() || current.is_null() {
-    return bound_range_peer_position(bound, position, part, is_end);
+) -> Result<i64> {
+  if part.order_value_li.is_empty() {
+    return Ok(bound_range_peer_position(bound, position, part, is_end));
+  }
+  let current = &part.order_value_li[position];
+  if current.is_null() {
+    return Ok(bound_range_peer_position(bound, position, part, is_end));
   }
   match bound {
-    FrameBound::UnboundedPreceding => 0,
-    FrameBound::UnboundedFollowing => part.row_cnt as i64,
+    FrameBound::UnboundedPreceding => Ok(0),
+    FrameBound::UnboundedFollowing => Ok(part.row_cnt as i64),
     FrameBound::CurrentRow => {
       if is_end {
-        part
-          .layout
-          .end_li
-          .get(position)
-          .copied()
-          .unwrap_or(position + 1) as i64
+        Ok(part.layout.end_li[position] as i64)
       } else {
-        part
-          .layout
-          .start_li
-          .get(position)
-          .copied()
-          .unwrap_or(position) as i64
+        Ok(part.layout.start_li[position] as i64)
       }
     }
     FrameBound::Preceding(offset) | FrameBound::Following(offset) => {
@@ -269,16 +245,11 @@ fn bound_range_position(
       } else {
         -1
       };
-      let Some(delta) = offset.max(0).checked_mul(sign) else {
-        return if is_end { part.row_cnt as i64 } else { 0 };
-      };
-      let Some(target) = offset_datum(current, delta) else {
-        // Out-of-range arithmetic means the boundary lies entirely outside the
-        // partition; clamp in the direction the ordering actually moves. A
-        // positive delta moves toward larger values, which is past the end for
-        // ascending order but before the start for descending order.
-        let beyond_end = (delta >= 0) == (part.dir != SortDir::Desc);
-        return if beyond_end { part.row_cnt as i64 } else { 0 };
+      let delta = offset.saturating_mul(sign);
+      let target = match offset_datum(current, delta)? {
+        OffsetOutcome::Value(target) => target,
+        OffsetOutcome::Below => return Ok(0),
+        OffsetOutcome::Above => return Ok(part.row_cnt as i64),
       };
       // `RANGE` frames compare values in the ordering domain, so the boundary
       // is a binary search over the `ORDER BY` values rather than a peer scan.
@@ -291,7 +262,7 @@ fn bound_range_position(
           .order_value_li
           .partition_point(|value| cmp_order(value, &target, part) == Ordering::Less)
       };
-      found as i64
+      Ok(found as i64)
     }
   }
 }
@@ -304,96 +275,165 @@ fn bound_range_peer_position(
   part: &PartitionView<'_>,
   is_end: bool,
 ) -> i64 {
-  let current = part
-    .order_value_li
-    .get(position)
-    .unwrap_or(&OwnedDatum::Null);
+  let current_null =
+    part.order_value_li.is_empty() || part.order_value_li[position].is_null();
   match bound {
     FrameBound::UnboundedPreceding => 0,
     FrameBound::UnboundedFollowing => part.row_cnt as i64,
     FrameBound::CurrentRow => {
       if is_end {
-        part
-          .layout
-          .end_li
-          .get(position)
-          .copied()
-          .unwrap_or(position + 1) as i64
+        part.layout.end_li[position] as i64
       } else {
-        part
-          .layout
-          .start_li
-          .get(position)
-          .copied()
-          .unwrap_or(position) as i64
+        part.layout.start_li[position] as i64
       }
     }
     _ => {
-      if current.is_null() {
+      if current_null {
         bound_range_peer_position(FrameBound::CurrentRow, position, part, is_end)
       } else if is_end {
-        part
-          .layout
-          .end_li
-          .get(position)
-          .copied()
-          .unwrap_or(position + 1) as i64
+        part.layout.end_li[position] as i64
       } else {
-        part
-          .layout
-          .start_li
-          .get(position)
-          .copied()
-          .unwrap_or(position) as i64
+        part.layout.start_li[position] as i64
       }
     }
   }
 }
 
-fn offset_datum(value: &OwnedDatum, delta: i64) -> Option<OwnedDatum> {
-  Some(match value {
-    OwnedDatum::Int1(value) => {
-      OwnedDatum::Int1(i8::try_from(i64::from(*value).checked_add(delta)?).ok()?)
+/// Result of adding a `RANGE` offset to one ordering value.
+enum OffsetOutcome {
+  /// The offset produced an in-range value.
+  Value(OwnedDatum),
+  /// The offset moved below the smallest value of the type.
+  Below,
+  /// The offset moved above the largest value of the type.
+  Above,
+}
+
+/// Adds one signed offset to a `RANGE` ordering value.
+///
+/// Overflow is reported in the direction the boundary moved, so the caller can
+/// clamp `RANGE` frames without confusing overflow with an unsupported type.
+/// A type the frame cannot offset is a statement error, never an empty frame.
+fn offset_datum(value: &OwnedDatum, delta: i64) -> Result<OffsetOutcome> {
+  let overflow = |delta: i64| {
+    if delta < 0 {
+      Ok(OffsetOutcome::Below)
+    } else {
+      Ok(OffsetOutcome::Above)
     }
-    OwnedDatum::Int2(value) => {
-      OwnedDatum::Int2(i16::try_from(i64::from(*value).checked_add(delta)?).ok()?)
+  };
+  match value {
+    OwnedDatum::Int1(value) => match i64::from(*value).checked_add(delta) {
+      Some(sum) => match i8::try_from(sum) {
+        Ok(narrow) => Ok(OffsetOutcome::Value(OwnedDatum::Int1(narrow))),
+        Err(_) => overflow(delta),
+      },
+      None => overflow(delta),
+    },
+    OwnedDatum::Int2(value) => match i64::from(*value).checked_add(delta) {
+      Some(sum) => match i16::try_from(sum) {
+        Ok(narrow) => Ok(OffsetOutcome::Value(OwnedDatum::Int2(narrow))),
+        Err(_) => overflow(delta),
+      },
+      None => overflow(delta),
+    },
+    OwnedDatum::Int4(value) => match i64::from(*value).checked_add(delta) {
+      Some(sum) => match i32::try_from(sum) {
+        Ok(narrow) => Ok(OffsetOutcome::Value(OwnedDatum::Int4(narrow))),
+        Err(_) => overflow(delta),
+      },
+      None => overflow(delta),
+    },
+    OwnedDatum::Int8(value) => match value.checked_add(delta) {
+      Some(sum) => Ok(OffsetOutcome::Value(OwnedDatum::Int8(sum))),
+      None => overflow(delta),
+    },
+    OwnedDatum::Uint1(value) => match i128::from(*value).checked_add(i128::from(delta)) {
+      Some(sum) => match u8::try_from(sum) {
+        Ok(narrow) => Ok(OffsetOutcome::Value(OwnedDatum::Uint1(narrow))),
+        Err(_) => overflow(delta),
+      },
+      None => overflow(delta),
+    },
+    OwnedDatum::Uint2(value) => match i128::from(*value).checked_add(i128::from(delta)) {
+      Some(sum) => match u16::try_from(sum) {
+        Ok(narrow) => Ok(OffsetOutcome::Value(OwnedDatum::Uint2(narrow))),
+        Err(_) => overflow(delta),
+      },
+      None => overflow(delta),
+    },
+    OwnedDatum::Uint4(value) => match i128::from(*value).checked_add(i128::from(delta)) {
+      Some(sum) => match u32::try_from(sum) {
+        Ok(narrow) => Ok(OffsetOutcome::Value(OwnedDatum::Uint4(narrow))),
+        Err(_) => overflow(delta),
+      },
+      None => overflow(delta),
+    },
+    OwnedDatum::Uint8(value) => match value.checked_add_signed(delta) {
+      Some(sum) => Ok(OffsetOutcome::Value(OwnedDatum::Uint8(sum))),
+      None => overflow(delta),
+    },
+    OwnedDatum::Int128(value) => match value.get().checked_add(i128::from(delta)) {
+      Some(sum) => Ok(OffsetOutcome::Value(OwnedDatum::Int128(sum.into()))),
+      None => overflow(delta),
+    },
+    OwnedDatum::Uint128(value) => match value.get().checked_add_signed(i128::from(delta)) {
+      Some(sum) => Ok(OffsetOutcome::Value(OwnedDatum::Uint128(sum.into()))),
+      None => overflow(delta),
+    },
+    OwnedDatum::Float4(value) => {
+      let sum = f64::from(*value) + delta as f64;
+      if sum.is_finite() {
+        Ok(OffsetOutcome::Value(OwnedDatum::Float4(sum as f32)))
+      } else {
+        overflow(delta)
+      }
     }
-    OwnedDatum::Int4(value) => {
-      OwnedDatum::Int4(i32::try_from(i64::from(*value).checked_add(delta)?).ok()?)
+    OwnedDatum::Float8(value) => {
+      let sum = *value + delta as f64;
+      if sum.is_finite() {
+        Ok(OffsetOutcome::Value(OwnedDatum::Float8(sum)))
+      } else {
+        overflow(delta)
+      }
     }
-    OwnedDatum::Int8(value) => OwnedDatum::Int8(value.checked_add(delta)?),
-    OwnedDatum::Uint1(value) => {
-      OwnedDatum::Uint1(u8::try_from(i128::from(*value).checked_add(i128::from(delta))?).ok()?)
-    }
-    OwnedDatum::Uint2(value) => {
-      OwnedDatum::Uint2(u16::try_from(i128::from(*value).checked_add(i128::from(delta))?).ok()?)
-    }
-    OwnedDatum::Uint4(value) => {
-      OwnedDatum::Uint4(u32::try_from(i128::from(*value).checked_add(i128::from(delta))?).ok()?)
-    }
-    OwnedDatum::Uint8(value) => OwnedDatum::Uint8(value.checked_add_signed(delta)?),
-    OwnedDatum::Int128(value) => OwnedDatum::Int128(value.get().checked_add(i128::from(delta))?.into()),
-    OwnedDatum::Uint128(value) => OwnedDatum::Uint128(value.get().checked_add_signed(i128::from(delta))?.into()),
-    OwnedDatum::Float4(value) => OwnedDatum::Float4(*value + delta as f32),
-    OwnedDatum::Float8(value) => OwnedDatum::Float8(*value + delta as f64),
     OwnedDatum::Numeric(value) => {
-      let decimal = value.to_big_decimal()?;
-      OwnedDatum::Numeric(SqlDecimal::finite(decimal + BigDecimal::from(delta)))
+      let decimal = value
+        .to_big_decimal()
+        .ok_or(Error::Invalid("RANGE offset on a non-finite numeric"))?;
+      Ok(OffsetOutcome::Value(OwnedDatum::Numeric(
+        SqlDecimal::finite(decimal + BigDecimal::from(delta)),
+      )))
     }
-    OwnedDatum::Date(value) => {
-      OwnedDatum::Date(i32::try_from(i64::from(*value).checked_add(delta)?).ok()?)
+    OwnedDatum::Date(value) => match i64::from(*value).checked_add(delta) {
+      Some(sum) => match i32::try_from(sum) {
+        Ok(narrow) => Ok(OffsetOutcome::Value(OwnedDatum::Date(narrow))),
+        Err(_) => overflow(delta),
+      },
+      None => overflow(delta),
+    },
+    OwnedDatum::Time(value) => match value.checked_add(delta) {
+      Some(sum) => Ok(OffsetOutcome::Value(OwnedDatum::Time(sum))),
+      None => overflow(delta),
+    },
+    OwnedDatum::Timestamp(value) => {
+      match value.as_microsecond().checked_add(delta) {
+        Some(sum) => match Timestamp::from_microsecond(sum) {
+          Ok(timestamp) => Ok(OffsetOutcome::Value(OwnedDatum::Timestamp(timestamp))),
+          Err(_) => overflow(delta),
+        },
+        None => overflow(delta),
+      }
     }
-    OwnedDatum::Time(value) => OwnedDatum::Time(value.checked_add(delta)?),
-    OwnedDatum::Timestamp(value) => OwnedDatum::Timestamp(
-      Timestamp::from_microsecond(value.as_microsecond().checked_add(delta)?).ok()?,
-    ),
-    _ => return None,
-  })
+    _ => Err(Error::Invalid(
+      "RANGE offset is not supported for this ordering type",
+    )),
+  }
 }
 
 fn excluded(offset: usize, position: usize, frame: &FrameSpec, layout: &PeerLayout) -> bool {
-  let current_group = layout.group_id_li.get(position).copied().unwrap_or(0);
-  let offset_group = layout.group_id_li.get(offset).copied().unwrap_or(0);
+  let current_group = layout.group_id_li[position];
+  let offset_group = layout.group_id_li[offset];
   match frame.exclusion {
     FrameExclusion::NoOthers => false,
     FrameExclusion::CurrentRow => offset == position,
@@ -404,10 +444,9 @@ fn excluded(offset: usize, position: usize, frame: &FrameSpec, layout: &PeerLayo
 
 /// Whether both frame edges only move forward as the row cursor advances.
 fn monotone(frame_li: &[(usize, usize)]) -> bool {
-  frame_li.windows(2).all(|pair| match pair {
-    [left, right] => left.0 <= right.0 && left.1 <= right.1,
-    _ => true,
-  })
+  frame_li
+    .windows(2)
+    .all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 <= pair[1].1)
 }
 
 /// Computes the default window frame for one item.

@@ -105,7 +105,7 @@ impl ScalarExpr {
 
   /// Evaluates the expression against one row under PostgreSQL semantics.
   pub fn eval(&self, row: &[OwnedDatum]) -> Result<OwnedDatum> {
-    self.eval_at_offset(row, 0, EvalEnv::<NoSysViewProvider>::pg())
+    self.eval_at_offset(row, 0, EvalEnv::<NoSysView>::pg())
   }
 
   /// Evaluates the expression against one row using the statement context.
@@ -131,7 +131,7 @@ impl ScalarExpr {
     row: &'a [OwnedDatum],
     col_li: &'a [Datum<'a>],
   ) -> Result<OwnedDatum> {
-    self.eval_with_col_li_env(row, col_li, EvalEnv::<NoSysViewProvider>::pg())
+    self.eval_with_col_li_env(row, col_li, EvalEnv::<NoSysView>::pg())
   }
 
   /// Evaluates reusing a column view under an explicit environment.
@@ -359,7 +359,7 @@ impl Predicate {
 
   /// Evaluates the predicate with SQL three-valued logic.
   pub fn test(&self, row: &[OwnedDatum]) -> Result<Option<bool>> {
-    self.test_env(row, EvalEnv::<NoSysViewProvider>::pg())
+    self.test_env(row, EvalEnv::<NoSysView>::pg())
   }
 
   /// Evaluates the predicate under `ctx`.

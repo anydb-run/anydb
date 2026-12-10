@@ -434,7 +434,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
 
   /// Whether every sort key is exactly ordered the way TiKV's top-N sorts.
   fn sort_pushdown_safe(&self, state: &WalkState) -> bool {
-    let (col_hint_li, param_hint_li) = self.schema_hint(state);
+    let (col_hint_li, param_hint_li) = self.schema_hint();
     let hint = SchemaHint::new(&col_hint_li, &param_hint_li);
     state.sort_key_li.iter().all(|key| {
       resolve_null_order::<D>(key.dir, key.null_order) == natural_scan_null(key.dir)
@@ -445,7 +445,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   /// Whether every grouping expression and aggregate argument is safe to
   /// evaluate inside TiKV, keeping row-security predicates leakproof.
   fn aggregate_pushdown_safe(&self, state: &WalkState, agg: &AggregateNode) -> bool {
-    let (col_hint_li, param_hint_li) = self.schema_hint(state);
+    let (col_hint_li, param_hint_li) = self.schema_hint();
     let hint = SchemaHint::new(&col_hint_li, &param_hint_li);
     if let Some(group_li) = self
       .plan
@@ -514,7 +514,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
 
   /// Whether every projection expression is safe to evaluate inside TiKV.
   fn projection_safe(&self, state: &WalkState) -> bool {
-    let (col_hint_li, param_hint_li) = self.schema_hint(state);
+    let (col_hint_li, param_hint_li) = self.schema_hint();
     let hint = SchemaHint::new(&col_hint_li, &param_hint_li);
     state.project_item_li.iter().all(|expr| {
       if state.rls && !is_leakproof(&self.plan, *expr) {
@@ -583,7 +583,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     let mut local_cnt = state.above_filter_cnt;
     let mut local_pred_li = state.above_pred_li.clone();
     if !state.filter_li.is_empty() {
-      let (col_hint_li, param_hint_li) = self.schema_hint(state);
+      let (col_hint_li, param_hint_li) = self.schema_hint();
       let hint = SchemaHint::new(&col_hint_li, &param_hint_li);
       let mut push_li = Vec::new();
       // Evaluate RLS predicates ahead of user filters to preserve
@@ -621,7 +621,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     local_cnt
   }
 
-  fn schema_hint(&self, state: &WalkState) -> (Vec<ColumnHint>, Vec<ColumnHint>) {
+  fn schema_hint(&self) -> (Vec<ColumnHint>, Vec<ColumnHint>) {
     let mut col_hint_li = self.ctx.col_hint_li.clone();
     let max_slot = self
       .plan
@@ -659,7 +659,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         *hint = ColumnHint::new(ty);
       }
     }
-    let _ = state;
     // `ExprNode::Param` indexes the runtime slot pool, not the parameter
     // table, so every hint must be built over `slot_li` and only then map
     // through `Slot::Param`.

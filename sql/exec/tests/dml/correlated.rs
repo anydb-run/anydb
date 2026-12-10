@@ -81,7 +81,7 @@ fn update_correlated_subquery_reads_the_locked_row() -> TestResult {
       .with_correlated(corr),
     ));
     exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(
         TimeoutBudget::empty(),
       ))
       .await?;
@@ -132,7 +132,7 @@ fn delete_correlated_subquery_filters_the_locked_row() -> TestResult {
       .with_correlated(corr),
     ));
     exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(
         TimeoutBudget::empty(),
       ))
       .await?;
@@ -367,8 +367,8 @@ fn compiled_update_evaluates_an_in_subquery_per_row() -> TestResult {
       input_ty: vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
       input_row_li: vec![vec![int(1), text("a"), int(10)]],
     }));
-    let mut exec = compile_as::<PgDialect, NoSysViewProvider, MockTiKvClient, _>(&plan, leaf)?;
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut exec = compile_as::<PgDialect, NoSysView, MockTiKvClient, _>(&plan, leaf)?;
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk(&mut ctx).await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -436,8 +436,8 @@ fn compiled_update_evaluates_an_outer_ref_subquery_per_row() -> TestResult {
       input_ty: vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
       input_row_li: vec![vec![int(1), text("a"), int(10)]],
     }));
-    let mut exec = compile_as::<PgDialect, NoSysViewProvider, MockTiKvClient, _>(&plan, leaf)?;
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut exec = compile_as::<PgDialect, NoSysView, MockTiKvClient, _>(&plan, leaf)?;
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk(&mut ctx).await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -503,7 +503,7 @@ fn merge_correlated_subquery_reads_the_locked_target() -> TestResult {
       .with_correlated(corr),
     ));
     exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(
         TimeoutBudget::empty(),
       ))
       .await?;

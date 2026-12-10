@@ -62,7 +62,7 @@ pub(crate) async fn execute_explain<B: KvClient>(
     let tikv_dag = TiKvDag::from_pushdown(&pushdown, stat_guard.as_deref());
     let name_src = build_explain_name_src(ctx.engine, ctx.auth);
     let plan_ref = PlanIr::as_ref(plan);
-    explain::<PgDialect>(
+    explain(
       &plan_ref,
       &option,
       &name_src,

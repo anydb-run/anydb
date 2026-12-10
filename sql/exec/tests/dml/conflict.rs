@@ -33,7 +33,7 @@ fn merge_when_enforces_per_branch_using_and_check_rls() -> TestResult {
       MergeExec::new(store, txn, target, source, on, merge_cfg()).with_when_li(when),
     ));
     let err = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await
       .expect_err("per-branch USING failure must return PolicyViolation");
     assert_eq!(err.sqlstate(), "42501");
@@ -47,7 +47,16 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let codec = cluster.codec("anydb")?;
+    let backend = AnalyzeBackend {
+      inner: MockTiKvClient::new(cluster.clone(), codec),
+      raw_li: vec![analyze_columns_raw(
+        3,
+        1,
+        &[("alpha", 2), ("beta", 1)],
+      )],
+    };
+    let mut txn = SqlTxn::begin(backend.clone(), SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     for (id, name) in [(1, "alpha"), (2, "beta"), (3, "alpha")] {
       seed_row(&store, &mut txn, id, name, 0).await?;
@@ -60,9 +69,11 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
       100,
       vec![SqlType::Text],
     );
-    let mut exec = PhysExec::Analyze(Box::new(AnalyzeExec::new(store, Rc::clone(&txn), plan)));
+    let copr = CoprClient::new(backend);
+    let mut exec =
+      PhysExec::Analyze(Box::new(AnalyzeExec::new(store, Rc::clone(&txn), copr, plan)));
     let chunk = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, AnalyzeBackend>::new_in(TimeoutBudget::empty()))
       .await?;
     assert!(chunk.is_none());
 
@@ -176,7 +187,7 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
     ));
     assert!(
       exec
-        .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+        .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
         .await?
         .is_none()
     );
@@ -192,7 +203,7 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
       insert_cfg(Vec::new()),
     )?));
     let error = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await
       .expect_err("unique conflict");
     assert_eq!(error.sqlstate(), "23505");
@@ -247,7 +258,7 @@ fn read_committed_insert_detects_a_late_unique_commit() -> TestResult {
       }),
     ));
     let chunk = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await?;
     assert!(chunk.is_none(), "the late commit must be absorbed");
     // Absorbing the conflict leaves no buffered insert; a missed conflict
@@ -382,7 +393,7 @@ fn deferred_autoid_rebase_uses_the_explicit_identifier() -> TestResult {
     let mut exec =
       PhysExec::Insert(Box::new(InsertExec::new(store, Rc::clone(&txn), input, cfg)?.with_auto_id(auto_id)));
     exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await?;
     let mut txn_guard = txn.lock().await;
     let row = TableStore::new(table_meta(), ColId::new(1))?
@@ -425,7 +436,7 @@ fn explicit_int4_maximum_does_not_overflow_the_watermark() -> TestResult {
       InsertExec::new(store, txn, input, insert_cfg(Vec::new()))?.with_auto_id(auto_id),
     ));
     exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -507,7 +518,7 @@ fn update_detects_secondary_unique_conflict() -> TestResult {
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("y")))]),
     ));
     let error = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await
       .expect_err("secondary unique conflict");
     assert_eq!(error.sqlstate(), "23505");
@@ -543,7 +554,7 @@ fn on_conflict_do_update_enforces_with_check() -> TestResult {
       }),
     ));
     let error = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
       .await
       .expect_err("WITH CHECK rejects the new row");
     assert_eq!(error.sqlstate(), "42501");
@@ -557,7 +568,12 @@ fn analyze_index_samples_the_index_prefix() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let codec = cluster.codec("anydb")?;
+    let backend = AnalyzeBackend {
+      inner: MockTiKvClient::new(cluster.clone(), codec),
+      raw_li: vec![analyze_index_raw(3, 1, &[("x", 2), ("y", 1)])],
+    };
+    let mut txn = SqlTxn::begin(backend.clone(), SqlTxnCfg::new()).await?;
     let mut index = IndexMeta::new(
       IndexId::new(1),
       "idx_name",
@@ -573,13 +589,15 @@ fn analyze_index_samples_the_index_prefix() -> TestResult {
     seed_row(&store, &mut txn, 3, "x", 0).await?;
     let txn = Rc::new(Mutex::new(txn));
     let plan = AnalyzePlan::index(1024, 1, vec![ColId::new(2)], 100, vec![SqlType::Text]);
+    let copr = CoprClient::new(backend);
     let mut exec = PhysExec::Analyze(Box::new(AnalyzeExec::new(
       TableStore::new(meta, ColId::new(1))?,
       Rc::clone(&txn),
+      copr,
       plan,
     )));
     exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, AnalyzeBackend>::new_in(TimeoutBudget::empty()))
       .await?;
     let PhysExec::Analyze(analyze) = &exec else {
       return Err("wrong operator".into());

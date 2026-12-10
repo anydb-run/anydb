@@ -15,6 +15,8 @@ use xor_filter::{
   Bf8, Bf8Ref, Error as XorError, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch,
 };
 
+use crate::error::{Error, Result};
+
 /// Builds at or below this key count use a single-pass cache-line Bloom.
 pub const MAX_BLOOM_KEY_CNT: usize = 65_536;
 
@@ -272,19 +274,21 @@ fn encode_canonical_jsonb_val(val: JsonbValRef<'_>, out: &mut impl ByteSink) {
   }
 }
 
-/// One static runtime filter with a safe fallback chain.
+/// One static runtime filter.
 pub struct RuntimeFilter {
   body: Option<FilterBody>,
-  enabled: bool,
   build_has_null: bool,
 }
 
 impl RuntimeFilter {
-  /// Builds a filter, silently degrading when construction fails.
+  /// Builds a filter.
   ///
   /// A non-binary collation disables the filter because equal strings may then
-  /// have different bytes. Duplicate and unsorted hashes are accepted.
-  pub fn build(key_li: &[OwnedDatum], ty: SqlType, collation_is_binary: bool) -> Self {
+  /// have different bytes. The key count selects exactly one implementation:
+  /// at or below [`MAX_BLOOM_KEY_CNT`] the single-pass Bloom filter, above it
+  /// the compact `Bf8` body. A construction failure is reported instead of
+  /// silently switching to the other implementation.
+  pub fn build(key_li: &[OwnedDatum], ty: SqlType, collation_is_binary: bool) -> Result<Self> {
     Self::build_with_null(key_li, ty, collation_is_binary, false)
   }
 
@@ -294,47 +298,42 @@ impl RuntimeFilter {
     ty: SqlType,
     collation_is_binary: bool,
     build_has_null: bool,
-  ) -> Self {
+  ) -> Result<Self> {
     if !collation_is_binary {
-      return Self {
+      return Ok(Self {
         body: None,
-        enabled: false,
         build_has_null,
-      };
+      });
     }
     let hash_li: Vec<u64> = key_li
       .iter()
       .filter_map(|key| canonical_hash(key, ty))
       .collect();
     if hash_li.is_empty() {
-      return Self {
+      return Ok(Self {
         body: None,
-        enabled: false,
         build_has_null,
-      };
+      });
     }
     let body = if hash_li.len() <= MAX_BLOOM_KEY_CNT {
-      FastLocalBloom::from_hashes(&hash_li)
-        .ok()
-        .map(FilterBody::Bloom)
-        .or_else(|| bf8_from_hash_li(&hash_li).map(FilterBody::Bf8))
-    } else {
-      bf8_from_hash_li(&hash_li).map(FilterBody::Bf8).or_else(|| {
+      FilterBody::Bloom(
         FastLocalBloom::from_hashes(&hash_li)
-          .ok()
-          .map(FilterBody::Bloom)
-      })
+          .map_err(|_| Error::Invalid("runtime filter construction failed"))?,
+      )
+    } else {
+      FilterBody::Bf8(
+        bf8_from_hash_li(&hash_li).ok_or(Error::Invalid("runtime filter construction failed"))?,
+      )
     };
-    Self {
-      enabled: body.is_some(),
-      body,
+    Ok(Self {
+      body: Some(body),
       build_has_null,
-    }
+    })
   }
 
   /// Whether the filter can reject candidates safely.
   pub const fn is_enabled(&self) -> bool {
-    self.enabled
+    self.body.is_some()
   }
 
   /// Whether the build side held SQL `NULL`.

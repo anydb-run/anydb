@@ -21,8 +21,9 @@ pub use write::{MoveDestImage, MoveIndexEntry, SourceIndexKeyLi};
 
 use crate::{
   datum::{
-    PreparedRow, decode_row_projected, decode_row_sparse_opt, decode_row_with_lookup_opt,
-    parse_prepared_row,
+    DecodedRowXmin, DecodedValueXmin, PreparedRow, decode_row_projected,
+    decode_row_projected_with_xmin, decode_row_sparse_opt, decode_row_with_lookup_opt,
+    decode_row_with_xmin, parse_prepared_row,
   },
   error::{Error, Result},
   scope::{row_prefix, row_scope_range},
@@ -229,9 +230,38 @@ impl TableStore {
     )
   }
 
+  /// Decodes a stored row together with its writing transaction id.
+  ///
+  /// The row trailer is parsed once, so callers that expose `xmin` never scan
+  /// the encoded row a second time.
+  pub fn decode_with_xmin(&self, raw: &[u8], projection: &[ColId]) -> Result<DecodedRowXmin> {
+    decode_row_with_xmin(
+      raw,
+      projection,
+      &self.meta,
+      &self.col_type_by_id,
+      self.verify_checksum,
+    )
+  }
+
   /// Decodes `projection` directly into dense values in projection order.
   pub fn decode_projected(&self, raw: &[u8], projection: &[ColId]) -> Result<Vec<OwnedDatum>> {
     decode_row_projected(
+      raw,
+      projection,
+      &self.meta,
+      &self.col_type_by_id,
+      self.verify_checksum,
+    )
+  }
+
+  /// Decodes `projection` into dense values together with its writing transaction id.
+  pub fn decode_projected_with_xmin(
+    &self,
+    raw: &[u8],
+    projection: &[ColId],
+  ) -> Result<DecodedValueXmin> {
+    decode_row_projected_with_xmin(
       raw,
       projection,
       &self.meta,

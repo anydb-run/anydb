@@ -3,12 +3,10 @@
 use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::TimeoutBudget;
-use anydb_exec::{
-  ExecContext, NoSysViewProvider, PhysExec, ScanExec, SequenceState, TiKvDagExec, ValuesExec,
-};
+use anydb_exec::{ExecContext, PhysExec, ScanExec, SequenceState, TiKvDagExec, ValuesExec};
 use anydb_kv::DagPlan;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_sql_dialect::PgDialect;
+use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::{MockRuntime, sync::Mutex};
 
@@ -37,7 +35,7 @@ fn pipeline_instantiates_over_simulator_backend() -> TestResult {
     let mut phys: PhysExec<MockTiKvClient> = PhysExec::Scan(Box::new(scan));
     let state: Rc<RefCell<SequenceState<MockTiKvClient>>> =
       Rc::new(RefCell::new(SequenceState::new()));
-    let mut ctx: ExecContext<PgDialect, NoSysViewProvider, MockTiKvClient> =
+    let mut ctx: ExecContext<PgDialect, NoSysView, MockTiKvClient> =
       ExecContext::new_in(TimeoutBudget::empty()).with_sequence_state(state);
     let empty: PhysExec<MockTiKvClient> = PhysExec::Values(ValuesExec::new(Vec::new(), Vec::new()));
     assert_eq!(empty.schema().len(), 0);

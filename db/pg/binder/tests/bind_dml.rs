@@ -1,5 +1,7 @@
 //! DML, `RETURNING`, `MERGE` and PostgreSQL 19 binder behavior.
 
+mod support;
+
 use anydb_base::{
   ColId, DatabaseId, LockStrength, LockWait, PrivFlag, RoleId, SQLSTATE_DATATYPE_MISMATCH,
   SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_DATABASE, SchemaId, ScopeId, SqlType, TableId,

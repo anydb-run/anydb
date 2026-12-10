@@ -9,8 +9,8 @@ use core::{cell::RefCell, fmt, future::Future, str::FromStr};
 use std::{borrow::Cow, rc::Rc};
 
 use anydb_base::{
-  Datum, OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SchemaId, SqlArrayBuilder, SqlDecimal,
-  SqlType, parse_array_text,
+  Datum, OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SqlArrayBuilder, SqlDecimal, SqlType,
+  parse_array_text,
 };
 use anydb_expr::{
   EvalCtx, EvalEffect, EvalPolicy, ExprId, ExprIr, ExprNode, RegexStore, cast_datum_mod, eval_row,

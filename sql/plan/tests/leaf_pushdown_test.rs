@@ -144,7 +144,8 @@ fn each_leaf_resolves_its_own_context() -> Result<(), Error> {
   for leaf in &leaf_li {
     let expected = leaf.scan_plan_id == Some(right);
     assert_eq!(
-      leaf.plan.read.cop_cache, expected,
+      leaf.plan.read.is_cop_cache(),
+      expected,
       "leaf {:?} must use its own read strategy",
       leaf.scan_plan_id
     );

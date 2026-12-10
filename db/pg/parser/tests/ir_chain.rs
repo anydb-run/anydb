@@ -1,15 +1,17 @@
 //! PostgreSQL parser -> shared IR -> generic binder chain.
 
+mod support;
+
 use anydb_base::{DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
 use anydb_parser::PgParser;
 use anydb_plan::{
   BindContext, CatalogSnapshotView, IrBinder, RoleContext, SchemaMeta, SchemaSnapshot,
   SchemaSnapshotContent,
-  test_support::{SharedTableSpec, shared_table},
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{Error, IrStmt, SqlParserSpi};
 use hipstr::LocalHipStr;
+use support::{SharedTableSpec, shared_table};
 
 fn schema() -> anydb_plan::SchemaSnapshot {
   let schema = SchemaMeta {

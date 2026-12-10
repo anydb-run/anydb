@@ -4,10 +4,10 @@
 //! it was prepared against. Resolving the store and the projection slots once
 //! lets a cache hit skip the splitter, the compiler and the generic row
 //! pipeline. An autocommit statement can even skip the transaction entirely.
-
 use anydb_exec::predicate_holds_env;
 use anydb_kv::{GetReq, KvClient};
 use anydb_plan::{CatalogView, StmtKind};
+use anydb_sql_dialect::NoSysView;
 
 use super::{prelude::*, *};
 use crate::{engine::PRIV_SELECT, sql::diag::store_error_diag};
@@ -303,7 +303,7 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
   let Some(row) = row else {
     return Ok(Some(Vec::new()));
   };
-  let env: EvalEnv<'_, NoSysViewProvider> = EvalEnv {
+  let env: EvalEnv<'_, NoSysView> = EvalEnv {
     host: None,
     policy: dialect_policy::<PgDialect>(),
     now_micro: Some(ctx.stmt_now_micro),
@@ -389,7 +389,7 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
     .store
     .decode_projected(&raw, &fast.projection)
     .map_err(store_error_diag)?;
-  let env: EvalEnv<'_, NoSysViewProvider> = EvalEnv {
+  let env: EvalEnv<'_, NoSysView> = EvalEnv {
     host: None,
     policy: dialect_policy::<PgDialect>(),
     now_micro: Some(stmt_now_micro),

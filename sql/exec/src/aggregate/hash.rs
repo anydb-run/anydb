@@ -237,9 +237,6 @@ pub struct AggregateExec<B: KvClient = TiKvClient> {
   grouping_set_li: Vec<Vec<usize>>,
   agg_li: Vec<AggSpec>,
   spill: Option<SpillManager<SpillBackend>>,
-  /// Factory for recursive sub-partition managers when the outer device
-  /// cannot be cloned (in-memory tests).
-  spill_factory: Option<SpillFactory>,
   work_mem: usize,
   initialized: bool,
   output: AggOut,
@@ -263,7 +260,6 @@ impl<B: KvClient> AggregateExec<B> {
       grouping_set_li,
       agg_li,
       spill: None,
-      spill_factory: None,
       work_mem: 64 * 1024 * 1024,
       initialized: false,
       output: AggOut::Empty,
@@ -275,19 +271,6 @@ impl<B: KvClient> AggregateExec<B> {
   /// Uses a caller-provided device for spilled group input.
   pub fn with_spill(mut self, spill: SpillManager<SpillBackend>) -> Self {
     self.spill = Some(spill);
-    self
-  }
-
-  /// Uses a factory for recursive overflow sub-partitions.
-  ///
-  /// In-memory test devices cannot be cloned, so the caller supplies a fresh
-  /// manager per recursive stage. An operator without a factory falls back to
-  /// the statement spill directory.
-  pub fn with_spill_factory(
-    mut self,
-    factory: SpillFactory,
-  ) -> Self {
-    self.spill_factory = Some(factory);
     self
   }
 

@@ -83,16 +83,9 @@ impl<B: KvClient> AggregateExec<B> {
           &mut distinct_buf,
           ctx,
         )?;
-        if group_table_byte(&group_li) > work_mem {
-          if out.depth < MAX_SUB_DEPTH
-            && (self.spill_factory.is_some() || ctx.spill_dir.is_some())
-          {
-            overflow = true;
-            break;
-          }
-          if self.spill_factory.is_none() && ctx.spill_dir.is_none() {
-            return Err(Error::WorkMemExceeded);
-          }
+        if group_table_byte(&group_li) > work_mem && out.depth < MAX_SUB_DEPTH {
+          overflow = true;
+          break;
         }
       }
       if overflow {
@@ -127,10 +120,7 @@ impl<B: KvClient> AggregateExec<B> {
       .salt
       .wrapping_mul(0x9e37_79b9_7f4a_7c15)
       .wrapping_add(u64::from(out.depth).saturating_add(1));
-    let mut manager = match &self.spill_factory {
-      Some(factory) => factory(),
-      None => context_spill(ctx)?,
-    };
+    let mut manager = out.manager.fresh().ok_or(Error::WorkMemExceeded)?;
     let dense: Vec<usize> = (0..out.set.len()).collect();
     let mut key_buf = SmallVec::<[u8; 32]>::new();
     let mut buf_li: Vec<Vec<DataRow>> = (0..usize::from(SUB_PART_CNT))

@@ -10,14 +10,14 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
   DataRow, Error as ExecError, ExecContext, LeafBuilder, MergeActionSpec, MergeCfg, MergeExec,
-  MergeWhen, NoSysViewProvider, PhysExec, Predicate, ScalarExpr, ValuesExec, compile,
+  MergeWhen, PhysExec, Predicate, ScalarExpr, ValuesExec, compile,
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error as PlanError, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
   OFFLINE_TENANT_ID, PlanId, PlanIr, PlanRef, RoleContext, SchemaMeta, TableSnapshot,
 };
-use anydb_sql_dialect::OracleDialect;
+use anydb_sql_dialect::{NoSysView, OracleDialect};
 use anydb_sql_ir::{
   BinaryOp, FromItem, FuncCall, Ident, IrExpr, IrStmt, JoinCondition, JoinKind, MergeMatch,
   NullOrder, ObjectName, OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr, SortDir,
@@ -212,8 +212,8 @@ async fn run_plan_multi(
   let leaf = Rc::new(RefCell::new(FixtureLeaf {
     source_li: source_li.into(),
   }));
-  let mut exec = compile::<OracleDialect, NoSysViewProvider, _>(plan, leaf)?;
-  let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+  let mut exec = compile::<OracleDialect, NoSysView, _>(plan, leaf)?;
+  let mut ctx = ExecContext::<OracleDialect, NoSysView>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.into_row_li());
@@ -452,7 +452,9 @@ fn hierarchy_where(nocycle: bool) -> IrExpr {
     },
     vec![binary(
       BinaryOp::Eq,
-      call("$oracle_prior$", vec![col("EMPNO")]),
+      IrExpr::Prior {
+        expr: Box::new(col("EMPNO")),
+      },
       col("MGR"),
     )],
   );
@@ -539,9 +541,8 @@ fn merge_duplicate_source_rows_report_instability() -> TestResult {
     )
     .with_when_li(when);
     let mut exec = PhysExec::Merge(Box::new(exec));
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(
-      TimeoutBudget::empty(),
-    );
+    let mut ctx =
+      ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let err = exec
       .next_chunk(&mut ctx)
       .await
@@ -629,7 +630,9 @@ fn connect_by_walks_depth_first_with_pseudo_columns() -> TestResult {
       emp_row(7788, Some(7566), "SCOTT"),
     ];
     let sibling_marker = OrderByItem {
-      expr: call("$oracle_order_siblings$", Vec::new()),
+      expr: IrExpr::OrderSibling {
+        item_li: vec![order(col("ENAME"), SortDir::Asc)],
+      },
       direction: SortDir::Default,
       null_order: NullOrder::Default,
     };
@@ -708,7 +711,9 @@ fn connect_by_detects_cycles_and_nocycle_marks_them() -> TestResult {
         "connect_by",
         vec![binary(
           BinaryOp::Eq,
-          call("$oracle_prior$", vec![col("EMPNO")]),
+          IrExpr::Prior {
+            expr: Box::new(col("EMPNO")),
+          },
           col("MGR"),
         )],
       ),
@@ -743,7 +748,9 @@ fn connect_by_detects_cycles_and_nocycle_marks_them() -> TestResult {
           "connect_by_nocycle",
           vec![binary(
             BinaryOp::Eq,
-            call("$oracle_prior$", vec![col("EMPNO")]),
+            IrExpr::Prior {
+              expr: Box::new(col("EMPNO")),
+            },
             col("MGR"),
           )],
         ),

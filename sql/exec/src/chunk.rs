@@ -153,7 +153,10 @@ impl DataChunk {
       let live = &lane[start..self.len];
       let mut out = Vec::with_capacity(row_li.len());
       for &row in row_li {
-        out.push(live.get(row).cloned().unwrap_or(OwnedDatum::Null));
+        let value = live
+          .get(row)
+          .ok_or(Error::Invalid("chunk select index is out of range"))?;
+        out.push(value.clone());
       }
       col_li.push(out);
     }

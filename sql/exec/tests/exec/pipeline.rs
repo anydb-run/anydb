@@ -54,7 +54,7 @@ fn abort_token_and_failed_txn_state_map_to_sqlstate() -> TestResult {
     assert_eq!(error.sqlstate(), "57014");
 
     let past = Instant::now() - Duration::from_millis(1);
-    let mut context = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::new(Some(past), None, None));
+    let mut context = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::new(Some(past), None, None));
     let mut exec = PhysExec::Values(ValuesExec::new(vec![SqlType::Int8], vec![int(&[1])]));
     let error = exec.next_chunk(&mut context).await.expect_err("timeout");
     assert_eq!(error.sqlstate(), "57014");

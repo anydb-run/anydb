@@ -10,14 +10,12 @@ use anydb_base::{
   ColId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
-use anydb_exec::{
-  DataRow, ExecContext, LeafBuilder, NoSysViewProvider, PhysExec, ValuesExec, compile,
-};
+use anydb_exec::{DataRow, ExecContext, LeafBuilder, PhysExec, ValuesExec, compile};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID,
   PlanId, PlanIr, PlanRef, RoleContext, SchemaMeta, TableSnapshot,
 };
-use anydb_sql_dialect::OracleDialect;
+use anydb_sql_dialect::{NoSysView, OracleDialect};
 use anydb_sql_ir::{
   BinaryOp, FromItem, Ident, IrExpr, IrStmt, ObjectName, QueryStmt, SelectCore, SelectItem, SetExpr,
 };
@@ -153,8 +151,8 @@ fn else_guard_keeps_rows_whose_when_condition_is_null() -> TestResult {
         vec![OwnedDatum::Null],
       ],
     }));
-    let mut exec = compile::<OracleDialect, NoSysViewProvider, _>(&plan, leaf)?;
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut exec = compile::<OracleDialect, NoSysView, _>(&plan, leaf)?;
+    let mut ctx = ExecContext::<OracleDialect, NoSysView>::new_in(TimeoutBudget::empty());
     let mut out = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       out.extend(chunk.into_row_li());

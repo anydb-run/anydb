@@ -4,10 +4,11 @@ use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId,
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, Error, ForeignKey, OFFLINE_DB_NAME, PlanIr, RoleContext, SchemaSnapshot,
-  test_support::{SharedTableSpec, shared_table},
 };
 use anydb_sql_dialect::PgDialect;
 use hipstr::LocalHipStr;
+
+use super::support::{SharedTableSpec, shared_table};
 
 pub fn ctx() -> BindContext<PgDialect> {
   BindContext::<PgDialect>::new(

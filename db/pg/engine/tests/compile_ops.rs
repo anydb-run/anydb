@@ -5,12 +5,12 @@ use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TenantId, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, ExecContext, NoSysViewProvider, PhysExec, ScalarExpr,
-  SortKeySpec, SortedExec, ValuesExec, compile,
+  AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ScalarExpr, SortKeySpec, SortedExec,
+  ValuesExec, compile,
 };
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{AggFunc, BindContext, CatalogView, PlanNode, RoleContext, SchemaSnapshot};
-use anydb_sql_dialect::PgDialect;
+use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use hio::MockRuntime;
 
@@ -26,7 +26,7 @@ fn int(value: i64) -> OwnedDatum {
 
 async fn collect(
   exec: &mut PhysExec,
-  context: &mut ExecContext<PgDialect, NoSysViewProvider>,
+  context: &mut ExecContext<PgDialect, NoSysView>,
 ) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(context).await? {
@@ -144,7 +144,7 @@ fn compiler_join_rebases_right_keys() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
+    let mut exec = compile::<PgDialect, NoSysView, _>(&plan, Rc::clone(&leaf))?;
     let mut context = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(row_li, vec![vec![int(7), int(7)]]);
@@ -176,7 +176,7 @@ fn compiler_rejects_invalid_window_frame() -> TestResult {
       )))))
     },
   ));
-  assert!(compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf)).is_err());
+  assert!(compile::<PgDialect, NoSysView, _>(&plan, Rc::clone(&leaf)).is_err());
   Ok(())
 }
 
@@ -227,7 +227,7 @@ fn compiler_lowers_pure_operators() -> TestResult {
       )))))
     },
   ));
-  let exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
+  let exec = compile::<PgDialect, NoSysView, _>(&plan, Rc::clone(&leaf))?;
   assert_eq!(exec.schema(), &[SqlType::Int8]);
   Ok(())
 }
@@ -300,7 +300,7 @@ fn compiler_applies_having_over_aggregate_results() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
+    let mut exec = compile::<PgDialect, NoSysView, _>(&plan, Rc::clone(&leaf))?;
     let mut context = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(row_li, vec![vec![int(1), int(2)]]);
@@ -361,7 +361,7 @@ fn compiler_applies_qualify_after_window_results() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
+    let mut exec = compile::<PgDialect, NoSysView, _>(&plan, Rc::clone(&leaf))?;
     let mut context = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(row_li, vec![vec![int(1)]]);
@@ -422,7 +422,7 @@ fn compiler_splits_composite_join_predicate() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
+    let mut exec = compile::<PgDialect, NoSysView, _>(&plan, Rc::clone(&leaf))?;
     let mut context = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut context).await?;
     let mut pair_li: Vec<(i64, i64)> = row_li
@@ -531,7 +531,7 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
+    let mut exec = compile::<PgDialect, NoSysView, _>(&plan, Rc::clone(&leaf))?;
     let mut context = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(row_li, vec![vec![int(5)]]);
@@ -610,7 +610,7 @@ fn compiler_reexecutes_correlated_lateral_per_row() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, leaf)?;
+    let mut exec = compile::<PgDialect, NoSysView, _>(&plan, leaf)?;
     let mut context = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut context).await?;
     let mut pair_li: Vec<(i64, i64)> = row_li
@@ -639,7 +639,7 @@ fn compiler_iterates_recursive_cte_work_table() -> TestResult {
     let leaf = Rc::new(RefCell::new(
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| Ok(None),
     ));
-    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, leaf)?;
+    let mut exec = compile::<PgDialect, NoSysView, _>(&plan, leaf)?;
     let mut context = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut context).await?;
     let value_li: Vec<i64> = row_li
@@ -707,7 +707,7 @@ fn compiler_lowers_lag_and_lead_with_offset_and_default() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, leaf)?;
+    let mut exec = compile::<PgDialect, NoSysView, _>(&plan, leaf)?;
     let mut context = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(

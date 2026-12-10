@@ -50,15 +50,14 @@ fn table_name(item: &FromItem) -> String {
   }
 }
 
-/// Whether the expression carries a `$oracle_outer$` marker.
+/// Whether the expression carries a `(+)` marker.
 fn has_marker(expr: &IrExpr) -> bool {
   match expr {
+    IrExpr::OuterMark { .. } => true,
+    IrExpr::Prior { expr } => has_marker(expr),
+    IrExpr::OrderSibling { item_li } => item_li.iter().any(|item| has_marker(&item.expr)),
     IrExpr::FuncCall(call) => {
-      call
-        .name
-        .last()
-        .is_some_and(|part| part.as_str() == "$oracle_outer$")
-        || call.arg_li.iter().any(has_marker)
+      call.arg_li.iter().any(has_marker)
         || call.filter.as_deref().is_some_and(has_marker)
         || call.order_by_li.iter().any(|item| has_marker(&item.expr))
     }

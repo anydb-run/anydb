@@ -332,6 +332,20 @@ pub enum SpillBackend {
   Hio(HioSpillDevice),
 }
 
+impl SpillBackend {
+  /// Builds an independent empty device over the same storage configuration.
+  ///
+  /// Recursive overflow stages need a fresh manager; an in-memory test device
+  /// and a file-backed device both describe how to clone their configuration
+  /// without sharing sealed runs.
+  pub fn fresh(&self) -> Self {
+    match self {
+      Self::Mem(_) => Self::Mem(MemSpillDevice::new()),
+      Self::Hio(device) => Self::Hio(HioSpillDevice::new(device.root().clone())),
+    }
+  }
+}
+
 impl SpillDevice for SpillBackend {
   async fn write(&mut self, id: u64, raw: &[u8]) -> Result<()> {
     match self {
