@@ -61,7 +61,7 @@ pub async fn seed_mock_password(engine: &EngineCtx) -> Result<()> {
 ///
 /// The backend, the CDC feed body and the GC source are static generics with
 /// production defaults, so a boot path keeps [`TikvOpener::new`] while an
-/// injected assembly names its own ports through [`TikvOpener::with_ports`].
+/// injected assembly names its own CDC and GC handles through [`TikvOpener::with_cdc_and_gc`].
 pub struct TikvOpener<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind, G: GcPd = RuntimeGc> {
   engine: Rc<EngineCtx<B>>,
   cdc_factory: Option<CdcFactory<B, S>>,
@@ -74,14 +74,14 @@ impl<B: KvClient> TikvOpener<B, FeedKind, RuntimeGc> {
   pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
     let cdc_factory = engine.cdc_factory();
     let gc = engine.gc.clone();
-    Self::with_ports(engine, cdc_factory, gc)
+    Self::with_cdc_and_gc(engine, cdc_factory, gc)
   }
 }
 
 impl<B: KvClient, S: CdcFeedSpi, G: GcPd> TikvOpener<B, S, G> {
-  /// Binds the opener to explicit CDC and GC ports.
+  /// Binds the opener to explicit CDC and GC handles.
   #[must_use]
-  pub fn with_ports(
+  pub fn with_cdc_and_gc(
     engine: Rc<EngineCtx<B>>,
     cdc_factory: Option<CdcFactory<B, S>>,
     gc: Option<Rc<G>>,

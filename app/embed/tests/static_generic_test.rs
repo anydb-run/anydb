@@ -12,10 +12,10 @@ use anydb::{
   mariadb_server, runtime::FeedKind, session_identity,
 };
 use anydb_base::{
-  DatabaseId, EngineKind, KeyspaceId, RoleId, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling,
+  DatabaseId, EngineKind, RoleId, RoleScope, SqlDiag, TenantId, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient, TikvCluster};
+use anydb_kv::{MockCluster, MockTiKvClient, TikvCluster};
 use anydb_mariadb_server::{
   MariaDbAuth, MariaDbServer, MariaDbSession, MariaDbTenantStore, engine::MariaDbEngine,
   execute_sql,
@@ -54,7 +54,7 @@ fn mariadb_identity() -> SessionIdentity {
 }
 
 /// Formats one PostgreSQL diagnostic into a boxed test error.
-fn pg_err(diag: Box<anydb_base::SqlDiag>) -> Box<dyn error::Error> {
+fn pg_err(diag: Box<SqlDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", diag.message, diag.sqlstate).into()
 }
 
@@ -115,9 +115,8 @@ fn facade_runs_valkey_set_and_get() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let raw = cluster.add_keyspace("anydb").id.unwrap_or(1).max(1);
-    let keyspace_id = KeyspaceId::new(raw.min(0x00FF_FFFF)).unwrap_or_default();
-    let codec = KeyspaceCodec::new(keyspace_id, "anydb");
+    let codec = cluster.codec("anydb").expect("keyspace");
+    let keyspace_id = codec.id();
     let store: ValkeyTenantStore<MockTiKvClient> =
       TiKvTenantStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
     let bootstrap = ValkeyBootstrapReq {
@@ -205,7 +204,7 @@ fn facade_runs_pg_session_and_generic_opener() -> TestResult {
     assert_eq!(out.row_li[0][0].as_deref(), Some(b"1".as_slice()));
 
     let mut opener: TikvOpener<MockTiKvClient, FeedKind, MockCluster> =
-      TikvOpener::with_ports(Rc::clone(&engine), None, Some(Rc::new(cluster.clone())));
+      TikvOpener::with_cdc_and_gc(Rc::clone(&engine), None, Some(Rc::new(cluster.clone())));
     let opened = opener.open_session(&identity, true).await.map_err(pg_err)?;
     assert_eq!(opened.auth().role_name.as_str(), "root");
     let repl = opener.open_repl(&identity).await.map_err(pg_err)?;

@@ -233,11 +233,12 @@ fn static_generic_instance_boots_with_an_injected_gc() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let (cluster, codec) = cluster();
+    let keyspace_id = codec.id().get();
     let engine: EngineCtx<MockTiKvClient> = EngineCtx::from_backend(
       MockTiKvClient::new(cluster.clone(), codec),
       &AnyDbConfig::default(),
     )?;
-    let instance: AnyDbInstance<MockTiKvClient, MockFeed, MockCluster> =
+    let mut instance: AnyDbInstance<MockTiKvClient, MockFeed, MockCluster> =
       AnyDbInstance::from_engine(
         AnyDbConfig::default(),
         engine,
@@ -254,13 +255,19 @@ fn static_generic_instance_boots_with_an_injected_gc() -> TestResult {
       .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
     assert_eq!(out.row_li.len(), 1);
     assert_eq!(out.row_li[0][0].as_deref(), Some(b"1".as_slice()));
+    let _ = instance.infra_tick().await?;
+    let gc_state = cluster.get_gc_state(keyspace_id).await?;
+    assert!(
+      gc_state.gc_safe_point > 0,
+      "infra_tick must advance GC safe point through injected MockCluster"
+    );
     instance.shutdown().await?;
     Ok::<(), Box<dyn error::Error>>(())
   })
 }
 
 #[test]
-fn static_generic_opener_opens_session_and_repl_over_injected_ports() -> TestResult {
+fn static_generic_opener_opens_session_and_repl_over_injected_cdc_and_gc() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let (cluster, codec) = cluster();
@@ -269,7 +276,7 @@ fn static_generic_opener_opens_session_and_repl_over_injected_ports() -> TestRes
       &AnyDbConfig::default(),
     )?);
     let (identity, ..) = seed(&engine).await?;
-    let mut opener: TikvOpener<MockTiKvClient, MockFeed, MockCluster> = TikvOpener::with_ports(
+    let mut opener: TikvOpener<MockTiKvClient, MockFeed, MockCluster> = TikvOpener::with_cdc_and_gc(
       Rc::clone(&engine),
       Some(mock_cdc),
       Some(Rc::new(cluster.clone())),
@@ -292,36 +299,20 @@ fn static_generic_opener_opens_session_and_repl_over_injected_ports() -> TestRes
       .open_repl(&identity)
       .await
       .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
-    drop(repl);
-    Ok::<(), Box<dyn error::Error>>(())
-  })
-}
-
-#[test]
-fn static_generic_instance_boots_over_the_simulator() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let (cluster, codec) = cluster();
-    let engine: EngineCtx<MockTiKvClient> =
-      EngineCtx::from_backend(MockTiKvClient::new(cluster, codec), &AnyDbConfig::default())?;
-    let instance: AnyDbInstance<MockTiKvClient, CdcPipeline<MockCluster>> =
-      AnyDbInstance::from_engine(
-        AnyDbConfig::default(),
-        engine,
-        &PluginSet::new(),
-        Tso::ZERO,
-        Some(mock_cdc),
-        None,
-      )
+    // The barrier must reach the injected cluster through the opener ports.
+    let keyspace_id = engine.keyspace.id().get();
+    repl
+      .backend()
+      .update_service_safe_point("static-opener", 7, 30)
       .await?;
-    let mut session = instance.session()?;
-    let out = session
-      .execute("SELECT 1 AS one")
-      .await
-      .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
-    assert_eq!(out.row_li.len(), 1);
-    assert_eq!(out.row_li[0][0].as_deref(), Some(b"1".as_slice()));
-    instance.shutdown().await?;
+    let state = cluster.get_gc_state(keyspace_id).await?;
+    assert!(
+      state
+        .barrier_li
+        .iter()
+        .any(|barrier| barrier.barrier_id == "static-opener" && barrier.barrier_ts == 7),
+      "the opener must forward its injected GC source to the replication backend"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })
 }
