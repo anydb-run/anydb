@@ -7,7 +7,7 @@
 
 use anydb_base::Tso;
 use anydb_cdc::InvalidationKey;
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_runtime::{
   AnyDbConfig, Error, RuntimeCdcFeed,
   runtime::{CdcFactory, CdcFeedSpi, sys_meta_cfg},
@@ -42,7 +42,7 @@ pub(crate) fn build_feed<B: KvClient, S: CdcFeedSpi>(
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi> AnyDbInstance<B, S> {
+impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   /// Marks every catalog cache dirty and restarts the feed after a poll failure.
   pub(crate) fn recover_cdc(&mut self, err: anydb_cdc::Error) -> Error {
     let ts = Tso::new(self.cdc_checkpoint);

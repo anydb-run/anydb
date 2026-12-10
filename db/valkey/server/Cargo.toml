@@ -49,6 +49,9 @@ zmij = "1.0.23"
 [dev-dependencies]
 anydb_kv = { workspace = true, features = ["mock"] }
 anydb_store = { workspace = true, features = ["mock"] }
+# The suite drives engine futures on the deterministic runtime so a timer or a
+# parked spawn never busy-polls the thread.
+hio = { workspace = true, features = ["mock"] }
 
 [[test]]
 name = "base0_compat_test"

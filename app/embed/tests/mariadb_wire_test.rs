@@ -5,12 +5,13 @@
 
 use std::{
   net::{Ipv4Addr, SocketAddr},
+  rc::Rc,
   time::Duration,
 };
 
 use anydb::{mariadb_server, module_desc};
 use anydb_base::{AuthCredential, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso};
-use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
+use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_mariadb_proto::{
   AuthPlugin, CLIENT_CONNECT_ATTRS, CLIENT_CONNECT_WITH_DB, CLIENT_DEPRECATE_EOF,
   CLIENT_PLUGIN_AUTH, CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA, CLIENT_PROTOCOL_41,
@@ -18,7 +19,9 @@ use anydb_mariadb_proto::{
   MAX_SCRAMBLE_LEN, OkPacket, PacketHeader, PacketSplitter, TextRow, mysql_native_password,
   sha1_digest,
 };
-use anydb_mariadb_server::{MariaDbAuth, MariaDbTenantStore, core_cfg, engine::MariaDbEngine};
+use anydb_mariadb_server::{
+  MariaDbAuth, MariaDbAuthPlane, MariaDbTenantStore, core_cfg, engine::MariaDbEngine,
+};
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_tenant::{
   AclRecord, EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot,
@@ -238,11 +241,11 @@ fn ok(frame: &[u8]) -> OkPacket<'_> {
 }
 
 /// Builds an auth plane over a fresh mock tenant store.
-fn auth_plane() -> MariaDbAuth {
+fn auth_plane() -> MariaDbAuthPlane<MockTiKvClient> {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").expect("keyspace");
-  let store: MariaDbTenantStore =
-    TiKvTenantStore::new(KvBackend::Mock(MockTiKvClient::new(cluster, codec)));
+  let store: MariaDbTenantStore<MockTiKvClient> =
+    TiKvTenantStore::new(MockTiKvClient::new(cluster, codec));
   MariaDbAuth::with_tikv_node(8, store, 1, 0).expect("auth plane")
 }
 
@@ -254,8 +257,17 @@ async fn embedded_mariadb_module_executes_sql_over_the_wire() {
 
   let auth = auth_plane();
   auth.install_snapshot(snapshot());
+  // Build the engine from the simulator client directly: the wire suite must
+  // run in a build that does not enable the server crate's `mock` factory.
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").expect("keyspace");
+  let engine: MariaDbEngine<MockTiKvClient> = MariaDbEngine::try_from_backend(
+    MockTiKvClient::new(cluster.clone(), codec.clone()),
+    MockTiKvClient::new(cluster, codec),
+  )
+  .expect("static generic engine");
   let server = mariadb_server(auth)
-    .with_engine_factory(MariaDbEngine::try_new)
+    .with_engine(Rc::new(engine))
     .with_node_id(1);
   let listener = NetListener::bind_tcp(
     current_net_core(),

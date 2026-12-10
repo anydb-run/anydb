@@ -1,7 +1,10 @@
 //! Engine construction and core runtime plumbing.
 
 use anydb_cdc::PipelineCfg;
-use anydb_runtime::runtime::{RuntimeCdcFeed, RuntimeGc, compression_cfg, unique_node_id};
+use anydb_kv::GcPd;
+use anydb_runtime::runtime::{
+  CdcFeedSpi, RuntimeCdcFeed, RuntimeGc, compression_cfg, unique_node_id,
+};
 
 use super::*;
 
@@ -61,6 +64,44 @@ impl<B: KvClient> EngineCtx<B> {
   pub fn attach_cdc_factory(mut self, factory: CdcFactory<B, FeedKind>) -> Self {
     self.cdc_factory = Some(factory);
     self
+  }
+
+  /// Attaches the GC control-plane source used by replication safe points.
+  ///
+  /// A purely injected backend has no boot path that resolves PD, so its owner
+  /// installs the source here instead.
+  #[must_use]
+  pub fn attach_gc(mut self, gc: Rc<RuntimeGc>) -> Self {
+    self.gc = Some(gc);
+    self
+  }
+
+  /// Opens one replication backend over explicit CDC and GC sources.
+  ///
+  /// Both ports stay statically dispatched: a caller may inject any
+  /// [`CdcFeedSpi`] body and [`GcPd`] source, while the keyspace, catalog and
+  /// tenant directory always come from this core.
+  #[must_use]
+  pub fn repl_backend_with<S: CdcFeedSpi, G: GcPd>(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    cdc_factory: Option<CdcFactory<B, S>>,
+    gc: Option<Rc<G>>,
+  ) -> EmbedReplBackend<B, S, G> {
+    let backend = EmbedReplBackend::new(
+      self.backend.clone(),
+      self.keyspace.clone(),
+      Rc::clone(&self.catalog),
+      tenant_id,
+      db_id,
+    )
+    .with_dir(Rc::clone(&self.dir))
+    .with_gc(gc);
+    match cdc_factory {
+      Some(factory) => backend.with_cdc_factory(factory),
+      None => backend,
+    }
   }
 
   /// Opens one independent system transaction on this core's storage.

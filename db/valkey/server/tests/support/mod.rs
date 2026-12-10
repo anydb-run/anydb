@@ -5,18 +5,20 @@ pub mod snapshot;
 use core::{
   future::{Future, poll_fn},
   pin::pin,
-  task::{Context, Poll, Waker},
+  task::Poll,
 };
 
-/// Drives one future that never yields to an external reactor.
+use hio::MockRuntime;
+
+/// Drives one future on the deterministic runtime.
+///
+/// The runtime owns the simulated clock and driver, so a future awaiting a
+/// store read or a timer makes progress instead of being repolled in a busy
+/// loop with a no-op waker.
 pub fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
-      return value;
-    }
-  }
+  MockRuntime::new()
+    .expect("deterministic runtime")
+    .block_on(fut)
 }
 
 /// Drives two futures concurrently, re-polling both until each completes.

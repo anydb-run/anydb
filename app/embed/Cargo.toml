@@ -99,7 +99,7 @@ required-features = ["pg"]
 [[test]]
 name = "mariadb_wire_test"
 path = "tests/mariadb_wire_test.rs"
-required-features = ["pg", "mariadb", "valkey"]
+required-features = ["mariadb"]
 
 [[test]]
 name = "static_generic_test"

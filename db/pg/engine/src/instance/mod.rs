@@ -13,7 +13,7 @@ use anydb_catalog::{CatalogInvalidation, DatabaseMeta};
 use anydb_cdc::{InvalidationKey, WatchEvent, WatchKind, WatchPayload};
 use anydb_ddl::{GcAdvance, GcQueue};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity, UsageSinkSpi};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{GcPd, KvBackend, KvClient};
 use anydb_pg_proto::PgResult;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
@@ -129,7 +129,11 @@ impl Drop for SingletonGuard {
 }
 
 /// Embedded engine instance owning the Infra core and the SQL worker topology.
-pub struct AnyDbInstance<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
+///
+/// The backend, the CDC feed body and the GC source are static generics with
+/// production defaults, so a boot path may inject the simulator or a recording
+/// source without naming any storage enum.
+pub struct AnyDbInstance<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind, G: GcPd = RuntimeGc> {
   cfg: AnyDbConfig,
   core_li: Vec<CoreSpec>,
   engine: Rc<EngineCtx<B>>,
@@ -164,7 +168,7 @@ pub struct AnyDbInstance<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
   ///
   /// The concrete boot path installs the PD client or the simulator it owns;
   /// a purely injected engine may leave it unset and advance GC itself.
-  gc: Option<RuntimeGc>,
+  gc: Option<G>,
   /// Last commit timestamp consumed from the feed.
   cdc_checkpoint: u64,
   /// Monotonic lease epoch held by the embedded coordinator.
@@ -179,7 +183,7 @@ pub struct AnyDbInstance<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
   _guard: SingletonGuard,
 }
 
-impl AnyDbInstance<KvBackend, FeedKind> {
+impl AnyDbInstance<KvBackend, FeedKind, RuntimeGc> {
   /// Starts a fluent builder for customizing plugins and native C-ABI search paths.
   #[must_use]
   pub fn builder(cfg: AnyDbConfig) -> AnyDbBuilder {
@@ -229,12 +233,12 @@ impl AnyDbInstance<KvBackend, FeedKind> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi> AnyDbInstance<B, S> {
+impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   /// Boots an embedded instance over an already built static engine.
   ///
   /// The caller owns engine construction, so an injected backend never has to
   /// be expressed as the production `KvBackend` enum. The ordered CDC factory
-  /// is injected the same way.
+  /// and the GC source are injected the same way.
   ///
   /// # Errors
   ///
@@ -247,7 +251,7 @@ impl<B: KvClient, S: CdcFeedSpi> AnyDbInstance<B, S> {
     plugin_set: &PluginSet,
     cdc_start_ts: Tso,
     cdc_factory: Option<CdcFactory<B, S>>,
-    gc: Option<RuntimeGc>,
+    gc: Option<G>,
   ) -> Result<Self> {
     let cfg = cfg.validate()?;
     let guard = SingletonGuard::acquire()?;
@@ -734,7 +738,7 @@ impl<B: KvClient, S: CdcFeedSpi> AnyDbInstance<B, S> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi> Drop for AnyDbInstance<B, S> {
+impl<B: KvClient, S: CdcFeedSpi, G: GcPd> Drop for AnyDbInstance<B, S, G> {
   fn drop(&mut self) {
     self.usage_abort.abort();
     self.advisory_abort.abort();

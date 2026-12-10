@@ -13,9 +13,10 @@ use std::{
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::{CdcPipeline, PipelineCfg};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv::{KeyspaceCodec, KvClient, MockCluster, MockTiKvClient};
+use anydb_kv::{GcPd, KeyspaceCodec, KvClient, MockCluster, MockTiKvClient};
 use anydb_pg_engine::{
-  AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, PgTenantAuth, auth::session_identity,
+  AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, PgTenantAuth, TikvOpener,
+  auth::session_identity,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::ReplBackend;
@@ -25,6 +26,9 @@ use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Feed body of the simulator, used without the production `FeedKind` enum.
+type MockFeed = CdcPipeline<MockCluster>;
 
 /// Creates a mock cluster, its first keyspace and a client bound to it.
 fn cluster() -> (MockCluster, KeyspaceCodec) {
@@ -177,6 +181,118 @@ fn static_generic_repl_backend_round_trips_catalog_rows() -> TestResult {
     let second = backend.current_tso().await?;
     assert!(second >= first, "the timestamp source must be monotonic");
     assert!(backend.poll(0).await.is_ok());
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}
+
+#[test]
+fn static_generic_repl_safe_points_use_the_injected_gc() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (cluster, codec) = cluster();
+    let engine: EngineCtx<MockTiKvClient> = EngineCtx::from_backend(
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
+      &AnyDbConfig::default(),
+    )?;
+    let (_, tenant_id, db_id) = seed(&engine).await?;
+    let backend: EmbedReplBackend<MockTiKvClient, MockFeed, MockCluster> = EmbedReplBackend::new(
+      MockTiKvClient::new(cluster.clone(), codec),
+      engine.keyspace.clone(),
+      Rc::clone(&engine.catalog),
+      tenant_id,
+      db_id,
+    )
+    .with_gc(Some(Rc::new(cluster.clone())));
+    let keyspace_id = engine.keyspace.id().get();
+    backend
+      .update_service_safe_point("static-generic", 42, 60)
+      .await?;
+    let state = cluster.get_gc_state(keyspace_id).await?;
+    assert!(
+      state
+        .barrier_li
+        .iter()
+        .any(|barrier| barrier.barrier_id == "static-generic" && barrier.barrier_ts == 42),
+      "the injected GC source must record the safe point"
+    );
+    backend.delete_service_safe_point("static-generic").await?;
+    let state = cluster.get_gc_state(keyspace_id).await?;
+    assert!(
+      state
+        .barrier_li
+        .iter()
+        .all(|barrier| barrier.barrier_id != "static-generic"),
+      "deleting the safe point must drop the barrier"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}
+
+#[test]
+fn static_generic_instance_boots_with_an_injected_gc() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (cluster, codec) = cluster();
+    let engine: EngineCtx<MockTiKvClient> = EngineCtx::from_backend(
+      MockTiKvClient::new(cluster.clone(), codec),
+      &AnyDbConfig::default(),
+    )?;
+    let instance: AnyDbInstance<MockTiKvClient, MockFeed, MockCluster> =
+      AnyDbInstance::from_engine(
+        AnyDbConfig::default(),
+        engine,
+        &PluginSet::new(),
+        Tso::ZERO,
+        Some(mock_cdc),
+        Some(cluster.clone()),
+      )
+      .await?;
+    let mut session = instance.session()?;
+    let out = session
+      .execute("SELECT 1 AS one")
+      .await
+      .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+    assert_eq!(out.row_li.len(), 1);
+    assert_eq!(out.row_li[0][0].as_deref(), Some(b"1".as_slice()));
+    instance.shutdown().await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}
+
+#[test]
+fn static_generic_opener_opens_session_and_repl_over_injected_ports() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (cluster, codec) = cluster();
+    let engine: Rc<EngineCtx<MockTiKvClient>> = Rc::new(EngineCtx::from_backend(
+      MockTiKvClient::new(cluster.clone(), codec),
+      &AnyDbConfig::default(),
+    )?);
+    let (identity, ..) = seed(&engine).await?;
+    let mut opener: TikvOpener<MockTiKvClient, MockFeed, MockCluster> = TikvOpener::with_ports(
+      Rc::clone(&engine),
+      Some(mock_cdc),
+      Some(Rc::new(cluster.clone())),
+    );
+    let mut session = opener
+      .open_session(&identity, true)
+      .await
+      .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+    let abort = AbortSource::new();
+    let out_li = session
+      .execute_simple("SELECT 1", TimeoutBudget::empty(), &abort.token())
+      .await
+      .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+    assert!(
+      out_li
+        .iter()
+        .any(|out| matches!(out, ExecOutput::RowSet(_)))
+    );
+    let repl = opener
+      .open_repl(&identity)
+      .await
+      .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+    drop(repl);
     Ok::<(), Box<dyn error::Error>>(())
   })
 }

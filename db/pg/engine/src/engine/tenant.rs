@@ -26,22 +26,12 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Opens a logical replication backend bound to `tenant_id` and `db_id`.
+  ///
+  /// This keeps the production defaults of [`Self::repl_backend_with`]: the
+  /// core's own CDC factory and GC source are installed when present.
   #[must_use]
   pub fn repl_backend(&self, tenant_id: u64, db_id: u64) -> EmbedReplBackend<B> {
-    let backend = EmbedReplBackend::new(
-      self.backend.clone(),
-      self.keyspace.clone(),
-      Rc::clone(&self.catalog),
-      tenant_id,
-      db_id,
-    )
-    .with_dir(Rc::clone(&self.dir))
-    .with_pd(self.real_pd.clone())
-    .with_gc(self.gc.clone());
-    match self.cdc_factory {
-      Some(factory) => backend.with_cdc_factory(factory),
-      None => backend,
-    }
+    self.repl_backend_with(tenant_id, db_id, self.cdc_factory, self.gc.clone())
   }
 
   /// Ordered CDC factory attached to this core, when a constructor installed one.

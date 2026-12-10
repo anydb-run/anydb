@@ -19,7 +19,7 @@ use anydb_catalog::{
 use anydb_cdc::{CdcChangeBatch, PipelineCfg};
 use anydb_engine_spi::ChangeOp;
 use anydb_kv::{
-  CdcEvent, CdcOp, GetReq, KeyspaceCodec, KvBackend, KvClient, PdClient, ReadMode, ScanReq,
+  CdcEvent, CdcOp, GcPd, GetReq, KeyspaceCodec, KvBackend, KvClient, ReadMode, ScanReq,
 };
 use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState};
 use anydb_runtime::runtime::{
@@ -68,15 +68,18 @@ fn into_change_batch(batch: CdcChangeBatch) -> ChangeBatch {
 }
 
 /// Replication backend bound to one tenant and database.
-pub struct EmbedReplBackend<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
+///
+/// The GC source is a static generic with the production default, so a caller
+/// may inject the simulator or a recording PD without naming `RuntimeGc`.
+pub struct EmbedReplBackend<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind, G: GcPd = RuntimeGc>
+{
   backend: B,
   keyspace: KeyspaceCodec,
   catalog: Rc<Catalog<B>>,
   tenant_id: u64,
   db_id: u64,
   dir: Option<Rc<RefCell<TenantCatalog>>>,
-  real_pd: Option<Rc<PdClient>>,
-  gc: Option<Rc<RuntimeGc>>,
+  gc: Option<Rc<G>>,
   cdc: Rc<RefCell<Option<RuntimeCdcFeed<S>>>>,
   cdc_factory: Option<CdcFactory<B, S>>,
   cdc_checkpoint: Rc<Cell<u64>>,
@@ -86,7 +89,7 @@ pub struct EmbedReplBackend<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
 
 /// A replication backend clones the per-core handles without duplicating the
 /// feed or its checkpoint, so two stream handles observe one pipeline.
-impl<B: KvClient, S: CdcFeedSpi> Clone for EmbedReplBackend<B, S> {
+impl<B: KvClient, S: CdcFeedSpi, G: GcPd> Clone for EmbedReplBackend<B, S, G> {
   fn clone(&self) -> Self {
     Self {
       backend: self.backend.clone(),
@@ -95,7 +98,6 @@ impl<B: KvClient, S: CdcFeedSpi> Clone for EmbedReplBackend<B, S> {
       tenant_id: self.tenant_id,
       db_id: self.db_id,
       dir: self.dir.clone(),
-      real_pd: self.real_pd.clone(),
       gc: self.gc.clone(),
       cdc: Rc::clone(&self.cdc),
       cdc_factory: self.cdc_factory,
@@ -106,7 +108,7 @@ impl<B: KvClient, S: CdcFeedSpi> Clone for EmbedReplBackend<B, S> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi> EmbedReplBackend<B, S> {
+impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
   /// Builds one backend for a tenant and database over `backend`.
   #[must_use]
   pub fn new(
@@ -123,7 +125,6 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedReplBackend<B, S> {
       tenant_id,
       db_id,
       dir: None,
-      real_pd: None,
       gc: None,
       cdc: Rc::new(RefCell::new(None)),
       cdc_factory: None,
@@ -189,15 +190,8 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedReplBackend<B, S> {
 
   /// Attaches the GC control-plane source used for safe points.
   #[must_use]
-  pub fn with_gc(mut self, gc: Option<Rc<RuntimeGc>>) -> Self {
+  pub fn with_gc(mut self, gc: Option<Rc<G>>) -> Self {
     self.gc = gc;
-    self
-  }
-
-  /// Attaches the PD client used for real-cluster GC safe points.
-  #[must_use]
-  pub fn with_pd(mut self, pd: Option<Rc<PdClient>>) -> Self {
-    self.real_pd = pd;
     self
   }
 
@@ -222,7 +216,7 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedReplBackend<B, S> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi> EmbedReplBackend<B, S> {
+impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
   /// Current cluster timestamp of this backend.
   ///
   /// # Errors
@@ -244,7 +238,7 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedReplBackend<B, S> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi> ReplBackend for EmbedReplBackend<B, S> {
+impl<B: KvClient, S: CdcFeedSpi, G: GcPd> ReplBackend for EmbedReplBackend<B, S, G> {
   fn keyspace_id(&self) -> u32 {
     self.keyspace.id().get()
   }
