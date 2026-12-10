@@ -9,8 +9,8 @@ use core::marker::PhantomData;
 
 use anydb_catalog::TableMeta;
 use anydb_exec::{
-  BeforeOutcome, DataRow, DmlEvent, DmlHostSpi, IndexHandle, PartitionTarget, PhysExec, Result,
-  SysViewHostSpi,
+  BeforeOutcome, DataRow, DmlEvent, DmlHostSpi, Error, IndexHandle, PartitionTarget, PhysExec,
+  Result, SysViewHostSpi,
 };
 use anydb_kv::KvClient;
 
@@ -51,7 +51,7 @@ impl<B: KvClient> DmlHostSpi<B> for BaseHost<B> {
         continue;
       };
       if !column.dropped && column.not_null && value.is_null() {
-        return Err(anydb_exec::Error::Invalid(
+        return Err(Error::Invalid(
           "null value in column violates not-null constraint",
         ));
       }
@@ -68,19 +68,18 @@ impl<B: KvClient> DmlHostSpi<B> for BaseHost<B> {
   ) -> Result<anydb_index::Handle> {
     let mut val_li = Vec::with_capacity(pk_col_li.len());
     for col in pk_col_li {
-      let slot =
-        projection
-          .iter()
-          .position(|item| item == col)
-          .ok_or(anydb_exec::Error::Invalid(
-            "primary key column is not projected",
-          ))?;
-      val_li.push(row.get(slot).ok_or(anydb_exec::Error::Invalid(
-        "primary key column is missing from the row",
-      ))?);
+      let slot = projection
+        .iter()
+        .position(|item| item == col)
+        .ok_or(Error::Invalid("primary key column is not projected"))?;
+      val_li.push(
+        row
+          .get(slot)
+          .ok_or(Error::Invalid("primary key column is missing from the row"))?,
+      );
     }
     anydb_exec::encode_pk_handle_for_col_li(store.meta(), pk_col_li, &val_li)
-      .ok_or(anydb_exec::Error::Invalid("unsupported primary key type"))
+      .ok_or(Error::Invalid("unsupported primary key type"))
   }
 
   fn coerce_value(

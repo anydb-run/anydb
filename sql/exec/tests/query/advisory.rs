@@ -1,5 +1,3 @@
-use anydb_exec::Error;
-
 #[test]
 fn window_jsonb_object_agg_rejects_null_keys_and_slides() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -74,7 +72,7 @@ fn window_jsonb_object_agg_rejects_null_keys_and_slides() -> TestResult {
       .await
       .expect_err("jsonb_object_agg must reject a NULL key");
     assert!(matches!(
-      err.downcast_ref::<anydb_exec::Error>(),
+      err.downcast_ref::<Error>(),
       Some(Error::NullValueNotAllowed(_))
     ));
     Ok(())

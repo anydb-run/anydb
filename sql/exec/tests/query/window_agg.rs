@@ -905,8 +905,8 @@ fn partial_avg_rejects_a_non_numeric_sum_column() -> TestResult {
       .await
       .expect_err("a non-numeric avg sum column must fail");
     assert!(matches!(
-      err.downcast_ref::<anydb_exec::Error>(),
-      Some(anydb_exec::Error::Invalid(_))
+      err.downcast_ref::<Error>(),
+      Some(Error::Invalid(_))
     ));
     Ok::<(), Box<dyn error::Error>>(())
   })?;

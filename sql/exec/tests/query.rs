@@ -9,10 +9,10 @@ use std::{
 
 use anydb_base::{OwnedDatum, SchemaId, SqlType, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, DeltaExec, ExecContext, FilterExec, FrameBound, FrameSpec,
-  PartialAvg, PartialStateCol, PartialVar, PhysExec, Predicate, ProjectExec, RecursiveCteExec,
-  ScalarExpr, SlotValue, SortKeySpec, ValuesExec, WindowExec, WindowFuncSpec, WindowSpec,
-  rollup_set_li,
+  AggSpec, AggregateExec, DataRow, DeltaExec, Error, ExecContext, FilterExec, FrameBound,
+  FrameSpec, PartialAvg, PartialStateCol, PartialVar, PhysExec, Predicate, ProjectExec,
+  RecursiveCteExec, ScalarExpr, SlotValue, SortKeySpec, ValuesExec, WindowExec, WindowFuncSpec,
+  WindowSpec, rollup_set_li,
 };
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprNode};
 use anydb_plan::{AggFunc, PlanIr};
