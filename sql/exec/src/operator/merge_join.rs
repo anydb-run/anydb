@@ -322,6 +322,16 @@ impl<B: KvClient> MergeJoinExec<B> {
     out
   }
 
+  /// Restarts both inputs and clears the materialized join output.
+  pub fn reset(&mut self) -> Result<()> {
+    self.left.reset()?;
+    self.right.reset()?;
+    self.initialized = false;
+    self.output_li.clear();
+    self.cursor = 0;
+    Ok(())
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
@@ -532,6 +542,17 @@ impl<B: KvClient> SetOpExec<B> {
     Ok(())
   }
 
+  /// Restarts both inputs and clears the set-operation output.
+  pub fn reset(&mut self) -> Result<()> {
+    self.left.reset()?;
+    self.right.reset()?;
+    self.initialized = false;
+    self.output_li.clear();
+    self.cursor = 0;
+    self.left_done = false;
+    Ok(())
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
@@ -613,6 +634,17 @@ impl<B: KvClient> SubqueryExec<B> {
     }
   }
 
+  /// Restarts the input and every pre-executed subquery plan.
+  pub fn reset(&mut self) -> Result<()> {
+    self.input.reset()?;
+    for plan in &mut self.plan_li {
+      plan.child.reset()?;
+    }
+    self.subquery.borrow_mut().clear();
+    self.initialized = false;
+    Ok(())
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
@@ -684,6 +716,3 @@ impl<B: KvClient> ExecutorMeta for SubqueryExec<B> {
     &self.out_ty
   }
 }
-
-/// Rebuilds one correlated subquery plan for a single outer row.
-pub type SubqueryFactory<B = TiKvClient> = Box<dyn FnMut() -> Result<Box<PhysExec<B>>>>;

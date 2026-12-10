@@ -59,7 +59,7 @@ fn deferred_nextval_without_auto_id_skips_the_sequence_on_conflict() -> TestResu
     .with_conflict(conflict)
     .with_conflict_target(vec![ColId::new(2)]);
     let mut host = RecordHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::new(RefCell::new(Vec::new())),
       before_trigger: false,
       partition_key: false,
@@ -169,7 +169,7 @@ fn eager_nextval_columns_run_before_the_first_conflict_probe() -> TestResult {
     .with_conflict(conflict.clone())
     .with_conflict_target(vec![ColId::new(2)]);
     let mut host = RecordHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::new(RefCell::new(Vec::new())),
       before_trigger: false,
       partition_key: false,

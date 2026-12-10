@@ -273,6 +273,13 @@ impl<B: KvClient> SequenceExec<B> {
     &self.state
   }
 
+  /// Restarts the input scan.
+  pub fn reset(&mut self) -> Result<()> {
+    self.input.reset()?;
+    self.done = false;
+    Ok(())
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,

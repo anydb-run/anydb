@@ -134,43 +134,36 @@ fn recursive_cte_dedups_union_and_guards_depth() -> TestResult {
     )?;
     let plan = Rc::new(plan);
     let delta = Rc::new(RefCell::new(Vec::new()));
-    let step_delta = Rc::clone(&delta);
-    let step_plan = Rc::clone(&plan);
-    let factory: RecursiveFactory = Box::new(move || {
-      let delta_exec = DeltaExec::new(Rc::clone(&step_delta), vec![SqlType::Int8]);
-      let filter = FilterExec::new(
-        Box::new(PhysExec::Delta(delta_exec)),
-        Predicate::Lt(ScalarExpr::Col(0), ScalarExpr::Const(int(8))),
-        vec![SqlType::Int8],
-      );
-      let project = ProjectExec::new(
-        Box::new(PhysExec::Filter(filter)),
-        vec![ScalarExpr::Bound {
-          plan: Rc::clone(&step_plan),
-          expr: doubled,
-          slot: SlotValue::default(),
-        }],
-        vec![SqlType::Int8],
-      );
-      Ok(Box::new(PhysExec::Project(project)))
-    });
+    let delta_exec = DeltaExec::new(Rc::clone(&delta), vec![SqlType::Int8]);
+    let filter = FilterExec::new(
+      Box::new(PhysExec::Delta(delta_exec)),
+      Predicate::Lt(ScalarExpr::Col(0), ScalarExpr::Const(int(8))),
+      vec![SqlType::Int8],
+    );
+    let project = ProjectExec::new(
+      Box::new(PhysExec::Filter(filter)),
+      vec![ScalarExpr::Bound {
+        plan: Rc::clone(&plan),
+        expr: doubled,
+        slot: SlotValue::default(),
+      }],
+      vec![SqlType::Int8],
+    );
+    let step = Box::new(PhysExec::Project(project));
     let seed = value_exec(vec![SqlType::Int8], vec![vec![int(1)]]);
-    let exec = RecursiveCteExec::new(seed, factory, true, vec![SqlType::Int8], delta);
+    let exec = RecursiveCteExec::new(seed, step, true, vec![SqlType::Int8], delta);
     let mut exec = PhysExec::RecursiveCte(Box::new(exec));
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li.len(), 4);
 
     let delta = Rc::new(RefCell::new(Vec::new()));
-    let factory: RecursiveFactory =
-      Box::new(|| {
-        Ok(Box::new(PhysExec::Values(ValuesExec::new(
-          vec![SqlType::Int8],
-          vec![vec![int(1)]],
-        ))))
-      });
+    let step = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8],
+      vec![vec![int(1)]],
+    )));
     let seed = value_exec(vec![SqlType::Int8], vec![vec![int(1)]]);
-    let exec = RecursiveCteExec::new(seed, factory, false, vec![SqlType::Int8], delta);
+    let exec = RecursiveCteExec::new(seed, step, false, vec![SqlType::Int8], delta);
     let mut exec = PhysExec::RecursiveCte(Box::new(exec));
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li.len(), 1);
@@ -178,15 +171,12 @@ fn recursive_cte_dedups_union_and_guards_depth() -> TestResult {
     let past = Instant::now() - Duration::from_millis(1);
     let mut timed = ExecContext::new(TimeoutBudget::new(Some(past), None, None));
     let delta = Rc::new(RefCell::new(Vec::new()));
-    let factory: RecursiveFactory =
-      Box::new(|| {
-        Ok(Box::new(PhysExec::Values(ValuesExec::new(
-          vec![SqlType::Int8],
-          vec![vec![int(2)]],
-        ))))
-      });
+    let step = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8],
+      vec![vec![int(2)]],
+    )));
     let seed = value_exec(vec![SqlType::Int8], vec![vec![int(1)]]);
-    let exec = RecursiveCteExec::new(seed, factory, true, vec![SqlType::Int8], delta);
+    let exec = RecursiveCteExec::new(seed, step, true, vec![SqlType::Int8], delta);
     let mut exec = PhysExec::RecursiveCte(Box::new(exec));
     let error = exec.next_chunk(&mut timed).await.expect_err("timeout");
     assert_eq!(error.sqlstate(), "57014");
@@ -537,6 +527,206 @@ fn window_range_desc_and_nulls_first_use_the_order_domain() -> TestResult {
 }
 
 #[test]
+fn window_range_offset_never_joins_nulls_first_rows() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let spec = WindowSpec {
+      partition_col_li: Vec::new(),
+      order_key_li: vec![SortKeySpec {
+        col: 0,
+        dir: SortDir::Asc,
+        null_order: NullOrder::First,
+      }],
+      func: WindowFuncSpec::Aggregate(AggFunc::Sum, 1),
+      frame: Some(FrameSpec {
+        unit: FrameUnit::Range,
+        start: FrameBound::Preceding(1),
+        end: Some(FrameBound::CurrentRow),
+        exclusion: FrameExclusion::NoOthers,
+      }),
+    };
+    let input = value_exec(
+      vec![SqlType::Int8, SqlType::Int8],
+      vec![
+        vec![OwnedDatum::Null, int(100)],
+        vec![int(1), int(1)],
+        vec![int(2), int(2)],
+        vec![int(3), int(3)],
+      ],
+    );
+    let exec = WindowExec::new(
+      input,
+      vec![spec],
+      2,
+      vec![SqlType::Int8, SqlType::Int8, SqlType::Float8],
+    );
+    let mut exec = PhysExec::Window(Box::new(exec));
+    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut ctx).await?;
+    let sum_of = |key: &OwnedDatum| {
+      row_li
+        .iter()
+        .find(|row| &row[0] == key)
+        .map(|row| row[2].clone())
+        .unwrap_or(OwnedDatum::Null)
+    };
+    assert_eq!(sum_of(&int(1)), OwnedDatum::Float8(1.0));
+    assert_eq!(sum_of(&int(2)), OwnedDatum::Float8(3.0));
+    assert_eq!(sum_of(&int(3)), OwnedDatum::Float8(5.0));
+    assert_eq!(sum_of(&OwnedDatum::Null), OwnedDatum::Float8(100.0));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn window_range_desc_overflow_stays_inside_the_non_null_segment() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    // Descending default order places `NULL` first.
+    let leading_null = WindowSpec {
+      partition_col_li: Vec::new(),
+      order_key_li: vec![SortKeySpec {
+        col: 0,
+        dir: SortDir::Desc,
+        null_order: NullOrder::Default,
+      }],
+      func: WindowFuncSpec::Aggregate(AggFunc::Sum, 1),
+      frame: Some(FrameSpec {
+        unit: FrameUnit::Range,
+        start: FrameBound::Preceding(10),
+        end: Some(FrameBound::CurrentRow),
+        exclusion: FrameExclusion::NoOthers,
+      }),
+    };
+    let input = value_exec(
+      vec![SqlType::Int1, SqlType::Int8],
+      vec![
+        vec![OwnedDatum::Null, int(100)],
+        vec![OwnedDatum::Int1(127), int(1)],
+        vec![OwnedDatum::Int1(1), int(2)],
+        vec![OwnedDatum::Int1(-128), int(4)],
+      ],
+    );
+    let exec = WindowExec::new(
+      input,
+      vec![leading_null],
+      2,
+      vec![SqlType::Int1, SqlType::Int8, SqlType::Float8],
+    );
+    let mut exec = PhysExec::Window(Box::new(exec));
+    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut ctx).await?;
+    let sum_of = |key: OwnedDatum| {
+      row_li
+        .iter()
+        .find(|row| row[0] == key)
+        .map(|row| row[2].clone())
+        .unwrap_or(OwnedDatum::Null)
+    };
+    // `127 + 10` overflows `int1` above the type range, which lands before the
+    // non-NULL head under descending order and must skip the leading `NULL`.
+    assert_eq!(sum_of(OwnedDatum::Int1(127)), OwnedDatum::Float8(1.0));
+    assert_eq!(sum_of(OwnedDatum::Int1(1)), OwnedDatum::Float8(2.0));
+    assert_eq!(sum_of(OwnedDatum::Int1(-128)), OwnedDatum::Float8(4.0));
+
+    // Descending `NULLS LAST` with a following offset overflowing below the
+    // type range: the tail boundary must stay before the trailing `NULL`.
+    let trailing_null = WindowSpec {
+      partition_col_li: Vec::new(),
+      order_key_li: vec![SortKeySpec {
+        col: 0,
+        dir: SortDir::Desc,
+        null_order: NullOrder::Last,
+      }],
+      func: WindowFuncSpec::Aggregate(AggFunc::Sum, 1),
+      frame: Some(FrameSpec {
+        unit: FrameUnit::Range,
+        start: FrameBound::CurrentRow,
+        end: Some(FrameBound::Following(10)),
+        exclusion: FrameExclusion::NoOthers,
+      }),
+    };
+    let input = value_exec(
+      vec![SqlType::Int1, SqlType::Int8],
+      vec![
+        vec![OwnedDatum::Int1(127), int(1)],
+        vec![OwnedDatum::Int1(1), int(2)],
+        vec![OwnedDatum::Int1(-128), int(4)],
+        vec![OwnedDatum::Null, int(100)],
+      ],
+    );
+    let exec = WindowExec::new(
+      input,
+      vec![trailing_null],
+      2,
+      vec![SqlType::Int1, SqlType::Int8, SqlType::Float8],
+    );
+    let mut exec = PhysExec::Window(Box::new(exec));
+    let row_li = collect(&mut exec, &mut ctx).await?;
+    let sum_of = |key: OwnedDatum| {
+      row_li
+        .iter()
+        .find(|row| row[0] == key)
+        .map(|row| row[2].clone())
+        .unwrap_or(OwnedDatum::Null)
+    };
+    assert_eq!(sum_of(OwnedDatum::Int1(-128)), OwnedDatum::Float8(4.0));
+    assert_eq!(sum_of(OwnedDatum::Int1(1)), OwnedDatum::Float8(2.0));
+    assert_eq!(sum_of(OwnedDatum::Null), OwnedDatum::Float8(100.0));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn window_range_float_overflow_yields_an_empty_frame() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let spec = WindowSpec {
+      partition_col_li: Vec::new(),
+      order_key_li: vec![SortKeySpec::asc(0)],
+      func: WindowFuncSpec::Aggregate(AggFunc::Sum, 1),
+      frame: Some(FrameSpec {
+        unit: FrameUnit::Range,
+        start: FrameBound::CurrentRow,
+        end: Some(FrameBound::Following(1)),
+        exclusion: FrameExclusion::NoOthers,
+      }),
+    };
+    // `f32::INFINITY + 1` is not representable; the offset must clamp to the
+    // segment tail instead of emitting a `Float4(inf)` boundary value.
+    let input = value_exec(
+      vec![SqlType::Float4, SqlType::Int8],
+      vec![
+        vec![OwnedDatum::Float4(f32::INFINITY), int(7)],
+        vec![OwnedDatum::Float4(1.0), int(3)],
+      ],
+    );
+    let exec = WindowExec::new(
+      input,
+      vec![spec],
+      2,
+      vec![SqlType::Float4, SqlType::Int8, SqlType::Float8],
+    );
+    let mut exec = PhysExec::Window(Box::new(exec));
+    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut ctx).await?;
+    let sum_of = |key: f32| {
+      row_li
+        .iter()
+        .find(|row| row[0] == OwnedDatum::Float4(key))
+        .map(|row| row[2].clone())
+        .unwrap_or(OwnedDatum::Null)
+    };
+    assert_eq!(sum_of(1.0), OwnedDatum::Float8(3.0));
+    assert_eq!(sum_of(f32::INFINITY), OwnedDatum::Float8(7.0));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn window_huge_following_offset_does_not_panic() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
@@ -609,6 +799,115 @@ fn window_sliding_min_max_skips_null() -> TestResult {
         vec![int(5), int(10), int(5)],
       ]
     );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+async fn run_partial(
+  func: AggFunc,
+  ty: SqlType,
+  row_li: Vec<DataRow>,
+) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
+  let input = value_exec(vec![SqlType::Int8, ty], row_li);
+  let spec = AggSpec::new(func, None).with_partial_state(PartialStateCol {
+    count: 0,
+    sum: 1,
+    variance: None,
+  });
+  let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
+    input,
+    Vec::new(),
+    Vec::new(),
+    vec![spec],
+    vec![ty],
+  )));
+  let mut ctx = ExecContext::new(TimeoutBudget::empty());
+  collect(&mut exec, &mut ctx).await
+}
+
+#[test]
+fn partial_min_max_support_non_numeric_columns() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let case_li = [
+      (
+        SqlType::Text,
+        vec![
+          vec![int(1), OwnedDatum::Text("b".into())],
+          vec![int(1), OwnedDatum::Text("a".into())],
+        ],
+        OwnedDatum::Text("a".into()),
+        OwnedDatum::Text("b".into()),
+      ),
+      (
+        SqlType::Date,
+        vec![
+          vec![int(1), OwnedDatum::Date(20)],
+          vec![int(1), OwnedDatum::Date(10)],
+        ],
+        OwnedDatum::Date(10),
+        OwnedDatum::Date(20),
+      ),
+      (
+        SqlType::Uuid,
+        vec![
+          vec![
+            int(1),
+            OwnedDatum::Uuid("00000000-0000-0000-0000-000000000002".parse()?),
+          ],
+          vec![
+            int(1),
+            OwnedDatum::Uuid("00000000-0000-0000-0000-000000000001".parse()?),
+          ],
+        ],
+        OwnedDatum::Uuid("00000000-0000-0000-0000-000000000001".parse()?),
+        OwnedDatum::Uuid("00000000-0000-0000-0000-000000000002".parse()?),
+      ),
+    ];
+    for (ty, row_li, min, max) in case_li {
+      assert_eq!(
+        run_partial(AggFunc::Min, ty, row_li.clone()).await?,
+        vec![vec![min]]
+      );
+      assert_eq!(
+        run_partial(AggFunc::Max, ty, row_li).await?,
+        vec![vec![max]]
+      );
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn partial_avg_rejects_a_non_numeric_sum_column() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let input = value_exec(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(1), OwnedDatum::Text("x".into())]],
+    );
+    let spec = AggSpec::new(AggFunc::Avg, None).with_partial_state(PartialStateCol {
+      count: 0,
+      sum: 1,
+      variance: None,
+    });
+    let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
+      input,
+      Vec::new(),
+      Vec::new(),
+      vec![spec],
+      vec![SqlType::Float8],
+    )));
+    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let err = collect(&mut exec, &mut ctx)
+      .await
+      .expect_err("a non-numeric avg sum column must fail");
+    assert!(matches!(
+      err.downcast_ref::<anydb_exec::Error>(),
+      Some(anydb_exec::Error::Invalid(_))
+    ));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

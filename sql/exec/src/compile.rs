@@ -39,10 +39,10 @@ use crate::{
   operator::{
     CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
     CorrelatedSubquerySpec, CteExec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec,
-    DistinctExec, FilterExec, HashJoinExec, JoinKind, LateralFactory, LateralJoinExec, LimitExec,
-    OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec,
-    RecursiveCteExec, RecursiveFactory, SetOpExec, SingleRowExec, SortKeySpec, SortedExec,
-    SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec, default_null_order,
+    DistinctExec, FilterExec, HashJoinExec, JoinKind, LateralJoinCfg, LateralJoinExec,
+    LateralRebuild, LimitExec, OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg,
+    PkLookupJoinExec, ProjectExec, RecursiveCteExec, SetOpExec, SingleRowExec, SortKeySpec,
+    SortedExec, SubqueryExec, SubqueryPlan, ValuesExec, default_null_order,
   },
   scan::{
     ScanExec, TableScanExec, column_info_of, column_ty, datum_to_i64, index_scan_col_li, pk_col_li,

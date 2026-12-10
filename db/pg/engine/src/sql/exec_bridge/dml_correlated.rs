@@ -46,7 +46,7 @@ pub(crate) async fn build_dml_correlated<B: KvClient>(
   if let Some(host) = sys_host {
     compiler = compiler.with_sys_host(host);
   }
-  Ok(compiler.build_dml_correlated(root))
+  compiler.build_dml_correlated(root).map_err(exec_diag)
 }
 
 /// Compiles one DML input subplan into a streaming operator.

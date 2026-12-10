@@ -6,7 +6,8 @@ use core::{
 };
 
 use anydb_exec::{
-  BeforeOutcome, DmlHost, DmlHostSpi, Error as ExecError, PartitionTarget, Result as ExecResult,
+  BeforeOutcome, DmlHostSpi, Error as ExecError, PartitionTarget, Result as ExecResult,
+  defer_default_for,
 };
 use anydb_kv::KvClient;
 
@@ -52,7 +53,6 @@ pub(super) struct HostCfg {
 pub(super) struct EmbedDmlHost<'a, B: KvClient> {
   pub(super) bridge: &'a BridgeCtx<'a, B>,
   pub(super) table: TableMeta,
-  pub(super) store: TableStore,
   pub(super) full_proj: Vec<ColId>,
   pub(super) kind: HostKind,
   target_col_li: Vec<ColId>,
@@ -121,7 +121,6 @@ impl<'a, B: KvClient> EmbedDmlHost<'a, B> {
       bridge,
       full_proj,
       table,
-      store,
       kind,
       target_col_li,
       conflict_update_col_li,
@@ -372,7 +371,7 @@ impl<B: KvClient> DmlHostSpi<B> for EmbedDmlHost<'_, B> {
     self.defer_autoid
       && !self.has_trigger
       && !self.is_partitioned()
-      && DmlHost::new(&self.store).defer_default(conflict, target, projection, pk_col_li, col_id)
+      && defer_default_for(self, conflict, target, projection, pk_col_li, col_id)
   }
 
   async fn eval_default(&mut self, expr: &str) -> ExecResult<Option<OwnedDatum>> {

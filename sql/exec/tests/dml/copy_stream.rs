@@ -3,7 +3,7 @@ async fn copy_payload(
   ctx: &mut ExecContext<PgDialect, NoSysView, MockTiKvClient>,
 ) -> Result<String, Box<dyn error::Error>> {
   let mut payload = String::new();
-  while let Some(chunk) = exec.next_chunk(ctx).await? {
+  while let Some(chunk) = pull(exec, ctx).await? {
     for row in chunk.into_row_li() {
       if let Some(OwnedDatum::Text(text)) = row.first() {
         payload.push_str(text.as_str());
@@ -65,8 +65,7 @@ fn copy_to_accounts_the_formatted_chunk_against_work_mem() -> TestResult {
     let mut exec = PhysExec::CopyTo(Box::new(CopyToExec::new(input, CopyFormat::Text)));
     let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     ctx.work_mem = 1;
-    let error = exec
-      .next_chunk(&mut ctx)
+    let error = pull(&mut exec, &mut ctx)
       .await
       .expect_err("the formatted chunk exceeds work_mem");
     assert_eq!(error.sqlstate(), "22000");

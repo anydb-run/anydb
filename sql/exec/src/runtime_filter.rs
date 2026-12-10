@@ -11,9 +11,7 @@ use core::{hash::Hasher, iter::repeat_n, str::from_utf8};
 use anydb_base::{JsonbContainer, JsonbKind, JsonbValRef, OwnedDatum, SqlDecimal, SqlType};
 use ihash::IHasher;
 use smallvec::SmallVec;
-use xor_filter::{
-  Bf8, Bf8Ref, Error as XorError, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch,
-};
+use xor_filter::{Bf8, Bf8Ref, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch};
 
 use crate::error::{Error, Result};
 
@@ -416,11 +414,7 @@ fn bf8_from_hash_li(hash_li: &[u64]) -> Option<Bf8> {
   sorted.sort_unstable();
   sorted.dedup();
   let mut scratch = Scratch::new();
-  match Bf8::from_sorted_hashes_with(&mut scratch, &sorted) {
-    Ok(filter) => Some(filter),
-    Err(XorError::BuildFailed | XorError::TooLarge | XorError::NotSorted) => None,
-    Err(_) => None,
-  }
+  Bf8::from_sorted_hashes_with(&mut scratch, &sorted).ok()
 }
 
 /// Probes a serialized filter blob; `None` means the blob is unusable.

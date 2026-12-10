@@ -214,6 +214,18 @@ impl<B: KvClient> TableScanExec<B> {
     self.page_cursor = Some(handle);
   }
 
+  /// Restarts the scan from the first range and store.
+  pub fn reset(&mut self) {
+    self.store_idx = 0;
+    self.range_idx = 0;
+    self.emitted = 0;
+    self.pending.clear();
+    self.page_cursor = None;
+    self.row_seq = 0;
+    self.done = false;
+    self.proj_cache.clear();
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
@@ -292,9 +304,8 @@ impl<B: KvClient> TableScanExec<B> {
       )?;
 
       if let Some((strength, policy)) = self.lock {
-        let (pair_li, start_ts, is_rc) = {
+        let (pair_li, is_rc) = {
           let mut txn = ctx.race(self.txn.lock()).await?;
-          let ts = txn.start_ts();
           let rc = txn.isolation().is_read_committed();
           let pair_li = ctx
             .race(Box::pin(store.scan_raw_dir(
@@ -305,14 +316,13 @@ impl<B: KvClient> TableScanExec<B> {
             )))
             .await?
             .map_err(Error::Store)?;
-          (pair_li, ts, rc)
+          (pair_li, rc)
         };
         let decode_spec = LockedDecodeSpec {
           store,
           projection: effective_proj.as_ref(),
           sys_col_li: &self.sys_col_li,
           residual: self.residual.as_ref(),
-          start_ts,
         };
         let page_cnt = pair_li.len();
         let last_key = pair_li.last().map(|(key, _)| key.clone());
@@ -420,10 +430,9 @@ impl<B: KvClient> TableScanExec<B> {
         && !self.sys_col_li.contains(&SystemColumn::Xmin)
         && let Some(slot_li) = &self.decode_slot_li
       {
-        let (pair_li, _start_ts) = {
+        let pair_li = {
           let mut txn = ctx.race(self.txn.lock()).await?;
-          let ts = txn.start_ts();
-          let pair_li = if self.reverse {
+          if self.reverse {
             ctx
               .race(Box::pin(store.scan_sparse_reverse(
                 &mut txn,
@@ -445,8 +454,7 @@ impl<B: KvClient> TableScanExec<B> {
               )))
               .await?
               .map_err(Error::Store)?
-          };
-          (pair_li, ts)
+          }
         };
         let slot_li_cloned = slot_li.clone();
         let page_cnt = pair_li.len();
@@ -489,10 +497,9 @@ impl<B: KvClient> TableScanExec<B> {
       }
 
       if same_schema {
-        let (pair_li, start_ts) = {
+        let pair_li = {
           let mut txn = ctx.race(self.txn.lock()).await?;
-          let ts = txn.start_ts();
-          let pair_li = ctx
+          ctx
             .race(Box::pin(store.scan_raw_dir(
               &mut txn,
               (cur_start, cur_stop),
@@ -500,8 +507,7 @@ impl<B: KvClient> TableScanExec<B> {
               self.reverse,
             )))
             .await?
-            .map_err(Error::Store)?;
-          (pair_li, ts)
+            .map_err(Error::Store)?
         };
         let page_cnt = pair_li.len();
         let last_key = pair_li.last().map(|(key, _)| key.clone());
@@ -513,7 +519,7 @@ impl<B: KvClient> TableScanExec<B> {
             .decode_projected_with_xmin(&raw, &self.projection)
             .map_err(Error::Store)?;
           if !self.sys_col_li.is_empty() {
-            append_sys_col(&mut row, &self.sys_col_li, oid, start_ts, row_no, xmin);
+            append_sys_col(&mut row, &self.sys_col_li, oid, row_no, xmin);
           }
           if let Some(residual) = &self.residual
             && !residual.matches_in(&row, ctx)?
@@ -542,10 +548,9 @@ impl<B: KvClient> TableScanExec<B> {
         proj
       });
       let scan_proj = decode_proj.as_deref().unwrap_or(effective_proj.as_ref());
-      let (pair_li, start_ts) = {
+      let pair_li = {
         let mut txn = ctx.race(self.txn.lock()).await?;
-        let ts = txn.start_ts();
-        let pair_li = ctx
+        ctx
           .race(Box::pin(store.scan_raw_dir(
             &mut txn,
             (cur_start, cur_stop),
@@ -553,8 +558,7 @@ impl<B: KvClient> TableScanExec<B> {
             self.reverse,
           )))
           .await?
-          .map_err(Error::Store)?;
-        (pair_li, ts)
+          .map_err(Error::Store)?
       };
       let page_cnt = pair_li.len();
       let last_key = pair_li.last().map(|(key, _)| key.clone());
@@ -586,9 +590,7 @@ impl<B: KvClient> TableScanExec<B> {
             if slot_li.contains(&slot) {
               sparse[slot] = match sys {
                 SystemColumn::TableOid => OwnedDatum::Oid(oid),
-                SystemColumn::Xmin => {
-                  OwnedDatum::Uint4(xmin.unwrap_or_else(|| xmin_of(start_ts)))
-                }
+                SystemColumn::Xmin => OwnedDatum::Uint4(xmin.unwrap_or(0)),
                 SystemColumn::Xmax | SystemColumn::Cmin | SystemColumn::Cmax => {
                   OwnedDatum::Uint4(0)
                 }
@@ -599,7 +601,7 @@ impl<B: KvClient> TableScanExec<B> {
           sparse
         } else {
           let mut full = project_row_owned(value_li, effective_proj.as_ref());
-          append_sys_col(&mut full, &self.sys_col_li, oid, start_ts, row_no, xmin);
+          append_sys_col(&mut full, &self.sys_col_li, oid, row_no, xmin);
           full
         };
         if let Some(residual) = &self.residual
@@ -625,7 +627,6 @@ struct LockedDecodeSpec<'a> {
   projection: &'a [ColId],
   sys_col_li: &'a [SystemColumn],
   residual: Option<&'a Predicate>,
-  start_ts: u64,
 }
 
 /// Effective projection of one partition child, memoized per logical table.
@@ -692,7 +693,6 @@ fn decode_and_filter_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
       &mut row,
       spec.sys_col_li,
       spec.store.meta().pg_oid,
-      spec.start_ts,
       row_no,
       xmin,
     );

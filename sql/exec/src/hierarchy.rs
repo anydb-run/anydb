@@ -147,6 +147,24 @@ impl<B: KvClient> HierarchyExec<B> {
     }
   }
 
+  /// Restarts the input scan and the depth-first walk.
+  pub fn reset(&mut self) -> Result<()> {
+    self.input.reset()?;
+    self.row_li.clear();
+    self.pair_li.clear();
+    self.index = None;
+    self.active.clear();
+    for path in &mut self.path_buf_li {
+      path.clear();
+    }
+    self.path_valid_li.fill(true);
+    self.stack.clear();
+    self.pending.clear();
+    self.started = false;
+    self.finished = false;
+    Ok(())
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,

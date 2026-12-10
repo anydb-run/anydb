@@ -21,6 +21,10 @@ use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::{MockRuntime, sync::Mutex};
 use hipstr::LocalHipStr;
 
+mod support;
+
+use support::pull;
+
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 const SCHEMA_ID: SchemaId = SchemaId::new(2);
@@ -126,7 +130,7 @@ async fn run_merge(delete_where: Predicate) -> Result<Option<DataRow>, Box<dyn e
   let mut exec = PhysExec::Merge(Box::new(exec));
   let mut ctx =
     ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-  let _ = exec.next_chunk(&mut ctx).await?;
+  let _ = pull(&mut exec, &mut ctx).await?;
   let read_store = TableStore::new(table_meta(), ColId::new(1))?;
   let mut txn = txn.lock().await;
   let row = read_store

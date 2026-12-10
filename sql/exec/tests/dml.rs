@@ -20,12 +20,12 @@ use anydb_catalog::{
 use anydb_exec::{
   AnalyzeExec, AutoIdCache, BeforeOutcome, ConflictActionSpec, ConflictSpec, CopyCfg, CopyFormat,
   CopyFromExec, CopyToExec, CorrelatedExecMode, CorrelatedSubqueryPlan, DataRow, DeleteCfg,
-  DeleteExec, DmlCorrelatedSubquery, DmlEvent, DmlHost, DmlHostSpi, Error as ExecError,
-  ExecContext, IndexHandle, InsertCfg, InsertExec, LeafBuildCtx, LeafBuilder, MergeActionSpec,
-  MergeCfg, MergeExec, MergeWhen, OuterRowCell, PartitionTarget, PhysExec, Predicate,
-  Result as ExecResult, ReturningSpec, ScalarExpr, SlotValue, SubqueryCell, SubqueryFactory,
-  UpdateCfg, UpdateExec, ValuesExec, compile_as, copy_to_text, decode_analyze_resp,
-  deferred_auto_id, encode_pk_handle_for_col_li, parse_copy, pk_handle_of_value, stats_key,
+  DeleteExec, DmlCorrelatedSubquery, DmlEvent, DmlHostSpi, Error as ExecError, ExecContext,
+  IndexHandle, InsertCfg, InsertExec, LeafBuildCtx, LeafBuilder, MergeActionSpec, MergeCfg,
+  MergeExec, MergeWhen, OuterRowCell, PartitionTarget, PhysExec, Predicate, Result as ExecResult,
+  ReturningSpec, ScalarExpr, SlotValue, SubqueryCell, UpdateCfg, UpdateExec, ValuesExec,
+  compile_as, copy_to_text, decode_analyze_resp, deferred_auto_id, encode_pk_handle_for_col_li,
+  parse_copy, pk_handle_of_value, stats_key,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{Handle, encode_expr};
@@ -326,6 +326,9 @@ fn insert_cfg(out_ty: Vec<SqlType>) -> InsertCfg {
   }
 }
 
+mod support;
+
+use support::{BaseHost, DmlProbe, pull};
 include!("dml/write_returning.rs");
 
 include!("dml/conflict.rs");

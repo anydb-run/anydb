@@ -440,7 +440,9 @@ impl<B: KvClient> MariaDbServer<B> {
   fn park_conn(&self, mut conn: MariaDbConn<B>, abort: AbortToken) -> RunOutcome<MariaDbIdle<B>> {
     conn.session.flush_usage();
     let peer = conn.wire.peer();
-    let (io, tls) = conn.wire.into_idle();
+    let Ok((io, tls)) = conn.wire.into_idle() else {
+      return RunOutcome::Closed;
+    };
     RunOutcome::Idle(Box::new(IdleParkReq {
       io,
       tls,

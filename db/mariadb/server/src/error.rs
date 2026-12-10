@@ -22,6 +22,8 @@ const ER_CONNECTION_KILLED: u32 = 1927;
 const ER_UNSUPPORTED_EXTENSION: u32 = 1112;
 /// Native errno of `ER_SERVER_SHUTDOWN`.
 const ER_SERVER_SHUTDOWN: u32 = 1053;
+/// Native errno of `ER_UNKNOWN_ERROR`.
+const ER_UNKNOWN_ERROR: u32 = 1105;
 
 /// MariaDB server-side failure.
 #[derive(Debug, Error)]
@@ -53,6 +55,9 @@ pub enum Error {
   /// The requested transport or feature is unavailable.
   #[error("unsupported: {0}")]
   Unsupported(&'static str),
+  /// A transport still holds buffered input and cannot be parked idle.
+  #[error("idle park would block on buffered input")]
+  IdleWouldBlock,
   /// Engine-level SQL failure with a rendered diagnostic.
   #[error("{message}")]
   Sql {
@@ -91,6 +96,11 @@ impl Error {
         ER_UNSUPPORTED_EXTENSION,
         "42000",
         "This version doesn't yet support this feature",
+      ),
+      Self::IdleWouldBlock => MariaDbDiag::new(
+        ER_UNKNOWN_ERROR,
+        "HY000",
+        "Connection still holds buffered input",
       ),
       Self::Sql {
         code,
@@ -161,6 +171,7 @@ impl From<Error> for BaseError {
       Error::Auth => BaseError::Auth,
       Error::Protocol(text) => BaseError::Protocol(text),
       Error::Unsupported(text) => BaseError::Unsupported(text),
+      Error::IdleWouldBlock => BaseError::Protocol("mariadb idle park would block"),
       Error::Sql { .. } => BaseError::Protocol("mariadb sql error"),
       Error::Canceled => BaseError::Canceled,
       Error::Timeout(kind) => BaseError::Timeout(kind),

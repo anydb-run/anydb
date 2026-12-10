@@ -3,13 +3,17 @@ type IndexLog = Rc<RefCell<Vec<(Handle, i64)>>>;
 
 /// Host that allocates a synthetic row id for a primary-key-less table and
 /// records the handle and target store of every index maintenance call.
-struct SyntheticHost<'a> {
-  inner: DmlHost<'a, MockTiKvClient>,
+struct SyntheticHost {
+  inner: BaseHost,
   next_id: Cell<i64>,
   index_log: IndexLog,
 }
 
-impl DmlHostSpi<MockTiKvClient> for SyntheticHost<'_> {
+impl DmlHostSpi<MockTiKvClient> for SyntheticHost {
+  delegate_simple!(inner);
+  delegate_row_hooks!(inner);
+  delegate_route!(inner);
+
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.inner.validate_row(projection, row)
   }
@@ -74,7 +78,7 @@ fn insert_without_primary_key_uses_the_host_handle() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = SyntheticHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       next_id: Cell::new(100),
       index_log: Rc::clone(&log),
     };
@@ -143,7 +147,7 @@ fn update_without_primary_key_decodes_the_scanned_handle() -> TestResult {
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("b")))]),
     ));
     let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    exec.next_chunk(&mut ctx).await?;
+    pull(&mut exec, &mut ctx).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
     let row = read_store
@@ -186,7 +190,7 @@ fn delete_without_primary_key_decodes_the_scanned_handle() -> TestResult {
       cfg,
     )));
     let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    exec.next_chunk(&mut ctx).await?;
+    pull(&mut exec, &mut ctx).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
     assert!(
@@ -231,7 +235,7 @@ fn update_from_evaluates_assignments_over_the_extra_row() -> TestResult {
       .with_assignment_li(vec![(2, ScalarExpr::Col(3))]),
     ));
     let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    exec.next_chunk(&mut ctx).await?;
+    pull(&mut exec, &mut ctx).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
     let row = read_store
@@ -274,7 +278,7 @@ fn delete_using_filters_over_the_extra_row() -> TestResult {
       cfg,
     )));
     let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    exec.next_chunk(&mut ctx).await?;
+    pull(&mut exec, &mut ctx).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
     assert!(
@@ -348,13 +352,19 @@ fn returning_appends_system_columns() -> TestResult {
 
 /// Host that routes into a child whose column identifiers differ from the
 /// parent and records transition captures.
-struct RemapHost<'a> {
-  inner: DmlHost<'a, MockTiKvClient>,
+struct RemapHost {
+  inner: BaseHost,
   target: TableMeta,
   captured: Rc<Cell<u32>>,
 }
 
-impl DmlHostSpi<MockTiKvClient> for RemapHost<'_> {
+impl DmlHostSpi<MockTiKvClient> for RemapHost {
+  delegate_simple!(inner);
+  delegate_index!(inner);
+  delegate_before_row!(inner);
+  delegate_validate_fk!(inner);
+  delegate_after_row!(inner);
+
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.inner.validate_row(projection, row)
   }
@@ -429,7 +439,7 @@ fn route_partition_remaps_column_ids_and_captures_transitions() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let captured = Rc::new(Cell::new(0));
     let mut host = RemapHost {
-      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
+      inner: BaseHost::new(host_store.meta().clone()),
       target: child_table_meta(),
       captured: Rc::clone(&captured),
     };
@@ -471,7 +481,7 @@ fn copy_to_formats_the_child_pipeline() -> TestResult {
     let mut exec = PhysExec::CopyTo(Box::new(CopyToExec::new(input, CopyFormat::Text)));
     let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut payload = String::new();
-    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+    while let Some(chunk) = pull(&mut exec, &mut ctx).await? {
       for row in chunk.into_row_li() {
         if let Some(OwnedDatum::Text(text)) = row.first() {
           payload.push_str(text.as_str());

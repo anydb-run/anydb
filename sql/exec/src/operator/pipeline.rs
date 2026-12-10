@@ -164,14 +164,91 @@ impl<B: KvClient> PhysExec<B> {
       Self::RecursiveCte(exec) => exec.next_chunk(ctx).await,
       Self::Delta(exec) => exec.next_chunk(ctx).await,
       Self::Scan(exec) => exec.next_chunk(ctx).await,
-      Self::Insert(exec) => exec.next_chunk(ctx).await,
-      Self::Update(exec) => exec.next_chunk(ctx).await,
-      Self::Delete(exec) => exec.next_chunk(ctx).await,
-      Self::Merge(exec) => exec.next_chunk(ctx).await,
+      Self::Insert(_) | Self::Update(_) | Self::Delete(_) | Self::Merge(_) => Err(Error::Invalid(
+        "data-modifying execution requires an explicit DML host",
+      )),
       Self::CopyTo(exec) => exec.next_chunk(ctx).await,
       Self::Analyze(exec) => exec.next_chunk(ctx).await,
       Self::Hierarchy(exec) => exec.next_chunk(ctx).await,
       Self::Sequence(exec) => exec.next_chunk(ctx).await,
+    }
+  }
+
+  /// Pulls the next batch through an explicit host.
+  ///
+  /// Read operators ignore the host; the four data-modifying variants require
+  /// it, so no implicit host can bypass triggers, constraints or routing.
+  pub async fn next_chunk_with_host<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(
+    &mut self,
+    ctx: &mut ExecContext<D, P, B>,
+    host: &mut H,
+  ) -> Result<Option<DataChunk>> {
+    match self {
+      Self::Insert(exec) => exec.next_chunk_with_host(ctx, host).await,
+      Self::Update(exec) => exec.next_chunk_with_host(ctx, host).await,
+      Self::Delete(exec) => exec.next_chunk_with_host(ctx, host).await,
+      Self::Merge(exec) => exec.next_chunk_with_host(ctx, host).await,
+      _ => self.next_chunk(ctx).await,
+    }
+  }
+
+  /// Restarts the operator tree from its initial state.
+  ///
+  /// A precompiled subplan reused across outer rows resets its cursors, cached
+  /// batches and `initialized` flags without rebuilding the tree.
+  pub fn reset(&mut self) -> Result<()> {
+    match self {
+      Self::SingleRow(exec) => {
+        exec.reset();
+        Ok(())
+      }
+      Self::Values(exec) => {
+        exec.reset();
+        Ok(())
+      }
+      Self::Cte(exec) => exec.reset(),
+      Self::Filter(exec) => exec.reset(),
+      Self::Project(exec) => exec.reset(),
+      Self::Limit(exec) => exec.reset(),
+      Self::Distinct(exec) => exec.reset(),
+      Self::Sort(exec) => exec.reset(),
+      Self::HashJoin(exec) => exec.reset(),
+      Self::PkLookupJoin(exec) => exec.reset(),
+      Self::MergeJoin(exec) => exec.reset(),
+      Self::Aggregate(exec) => exec.reset(),
+      Self::Window(exec) => exec.reset(),
+      Self::SetOp(exec) => exec.reset(),
+      Self::Subquery(exec) => exec.reset(),
+      Self::CorrelatedSubquery(exec) => exec.reset(),
+      Self::LateralJoin(exec) => exec.reset(),
+      Self::RecursiveCte(exec) => exec.reset(),
+      Self::Delta(exec) => {
+        exec.reset();
+        Ok(())
+      }
+      Self::Scan(exec) => exec.reset(),
+      Self::Insert(exec) => exec.reset(),
+      Self::Update(exec) => exec.reset(),
+      Self::Delete(exec) => exec.reset(),
+      Self::Merge(exec) => exec.reset(),
+      Self::CopyTo(exec) => exec.reset(),
+      Self::Analyze(exec) => {
+        exec.reset();
+        Ok(())
+      }
+      Self::Hierarchy(exec) => exec.reset(),
+      Self::Sequence(exec) => exec.reset(),
+    }
+  }
+
+  /// Store handle of a data-modifying node, `None` for a read operator.
+  pub fn store_handle(&self) -> Option<Rc<TableStore>> {
+    match self {
+      Self::Insert(exec) => Some(exec.store_handle()),
+      Self::Update(exec) => Some(exec.store_handle()),
+      Self::Delete(exec) => Some(exec.store_handle()),
+      Self::Merge(exec) => Some(exec.store_handle()),
+      _ => None,
     }
   }
 
@@ -210,6 +287,11 @@ impl SingleRowExec {
       self.out_ty.clone(),
       vec![row],
     )?))
+  }
+
+  /// Restarts the operator.
+  pub fn reset(&mut self) {
+    self.emitted = false;
   }
 }
 
@@ -271,6 +353,15 @@ impl<B: KvClient> CteExec<B> {
     self.cursor = row_li.len();
     Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out_li)?))
   }
+
+  /// Replays the materialized rows from the start.
+  pub fn reset(&mut self) -> Result<()> {
+    if let Some(inner) = self.inner.as_mut() {
+      inner.reset()?;
+    }
+    self.cursor = 0;
+    Ok(())
+  }
 }
 
 impl<B: KvClient> ExecutorMeta for CteExec<B> {
@@ -287,6 +378,7 @@ pub struct ValuesExec {
   out_ty: Vec<SqlType>,
   row_li: Vec<DataRow>,
   expr_row_li: Vec<Vec<ScalarExpr>>,
+  emitted: bool,
 }
 
 impl ValuesExec {
@@ -296,6 +388,7 @@ impl ValuesExec {
       out_ty,
       row_li,
       expr_row_li: Vec::new(),
+      emitted: false,
     }
   }
 
@@ -305,6 +398,7 @@ impl ValuesExec {
       out_ty,
       row_li: Vec::new(),
       expr_row_li,
+      emitted: false,
     }
   }
 
@@ -312,13 +406,16 @@ impl ValuesExec {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
+    if self.emitted {
+      return Ok(None);
+    }
     ctx.checkpoint().await?;
+    self.emitted = true;
     if !self.expr_row_li.is_empty() {
-      let expr_row_li = take(&mut self.expr_row_li);
-      let mut row_li = Vec::with_capacity(expr_row_li.len());
-      for expr_row in expr_row_li {
+      let mut row_li = Vec::with_capacity(self.expr_row_li.len());
+      for expr_row in &self.expr_row_li {
         let mut out = Vec::with_capacity(expr_row.len());
-        for expr in &expr_row {
+        for expr in expr_row {
           out.push(eval_row_async(ctx, |ctx| expr.eval_in(&[], ctx)).await?);
         }
         row_li.push(out);
@@ -328,8 +425,15 @@ impl ValuesExec {
     if self.row_li.is_empty() {
       return Ok(None);
     }
-    let row_li = take(&mut self.row_li);
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
+    Ok(Some(DataChunk::from_row_li(
+      self.out_ty.clone(),
+      self.row_li.clone(),
+    )?))
+  }
+
+  /// Restarts the operator from its first row.
+  pub fn reset(&mut self) {
+    self.emitted = false;
   }
 }
 
@@ -398,6 +502,11 @@ impl<B: KvClient> FilterExec<B> {
         return Ok(Some(DataChunk::from_column(self.out_ty.clone(), col_li)?));
       }
     }
+  }
+
+  /// Restarts the input scan.
+  pub fn reset(&mut self) -> Result<()> {
+    self.input.reset()
   }
 }
 
@@ -511,6 +620,11 @@ impl<B: KvClient> ProjectExec<B> {
     }
     Ok(Some(DataChunk::from_column(self.out_ty.clone(), out_col_li)?))
   }
+
+  /// Restarts the input scan.
+  pub fn reset(&mut self) -> Result<()> {
+    self.input.reset()
+  }
 }
 
 impl<B: KvClient> ExecutorMeta for ProjectExec<B> {
@@ -579,6 +693,14 @@ impl<B: KvClient> LimitExec<B> {
       return Ok(Some(chunk));
     }
     Ok(None)
+  }
+
+  /// Restarts the input scan and the limit counters.
+  pub fn reset(&mut self) -> Result<()> {
+    self.input.reset()?;
+    self.skipped = 0;
+    self.emitted = 0;
+    Ok(())
   }
 }
 

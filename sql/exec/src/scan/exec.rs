@@ -54,6 +54,19 @@ impl<B: KvClient> ScanExec<B> {
     }
   }
 
+  /// Restarts the scan from its first range.
+  pub fn reset(&mut self) -> Result<()> {
+    match self {
+      Self::Dag(exec) => exec.reset(),
+      Self::Table(exec) => exec.reset(),
+      Self::Point(exec) => exec.reset(),
+      Self::IndexLookUp(exec) => exec.reset(),
+      Self::Sample(exec) => exec.reset(),
+      Self::Virtual(exec) => exec.reset(),
+    }
+    Ok(())
+  }
+
   /// Rejects a cold-tier scan when the feature is not compiled.
   pub fn cold_unavailable() -> Error {
     Error::Unsupported("cold tier is not compiled into this build")
@@ -318,6 +331,14 @@ impl<B: KvClient> TiKvDagExec<B> {
       .await?
       .map_err(Error::Store)?;
     Ok(())
+  }
+
+  /// Restarts the DAG stream from the first range.
+  pub fn reset(&mut self) {
+    self.range_index = 0;
+    self.cursor = self.range_start();
+    self.pending.clear();
+    self.stream = None;
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(

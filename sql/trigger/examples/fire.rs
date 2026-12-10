@@ -75,6 +75,10 @@ struct DemoHost;
 impl TriggerHost for DemoHost {
   type Error = DemoError;
 
+  async fn checkpoint(&mut self) -> Result<(), DemoError> {
+    Ok(())
+  }
+
   async fn eval_when(
     &mut self,
     _expr: &str,

@@ -40,6 +40,7 @@ pub use analyze::{
   AnalyzeColumnResp, AnalyzeExec, AnalyzeResp, FmSketch, REQUEST_SOURCE, TABLE_STAT_COL,
   decode_analyze_resp, decode_native_analyze_response, encode_analyze_resp, stats_key,
 };
+pub use anydb_index::Handle;
 pub use builtin::eval_builtin;
 pub use chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
 pub use compile::{
@@ -55,9 +56,9 @@ pub use copy::{
 pub use ddl::{ddl_implicit_commit, ddl_post_commit, ddl_pre_commit, txn_ddl_policy};
 pub use dml::{
   AutoIdCache, BeforeOutcome, ConflictActionSpec, ConflictSpec, DeferredAutoId, DeleteCfg,
-  DeleteExec, DmlCorrelatedSubquery, DmlEvent, DmlHost, DmlHostSpi, IndexHandle, InsertCfg,
-  InsertExec, MergeActionSpec, MergeCfg, MergeExec, MergeWhen, PartitionTarget, ReturningSpec,
-  UpdateCfg, UpdateExec, defer_auto_id_default, deferred_auto_id,
+  DeleteExec, DmlCorrelatedSubquery, DmlEvent, DmlHostSpi, IndexHandle, InsertCfg, InsertExec,
+  MergeActionSpec, MergeCfg, MergeExec, MergeWhen, PartitionTarget, ReturningSpec, UpdateCfg,
+  UpdateExec, defer_auto_id_default, defer_default_for, deferred_auto_id,
 };
 pub use error::{Error, Result, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_UNIQUE_VIOLATION};
 pub use eval::{
@@ -72,15 +73,15 @@ pub use hierarchy::{HierarchyCfg, HierarchyExec, SiblingKey};
 pub use operator::{
   CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
   CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec, DistinctExec,
-  ExecutorMeta, FilterExec, HashJoinExec, JoinKind, LateralFactory, LateralJoinExec, LimitExec,
-  MergeJoinExec, OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec,
-  ProjectExec, RecursiveCteExec, RecursiveFactory, SetOpExec, SingleRowExec, SortKeySpec,
-  SortedExec, SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec, cmp_row, collect_all_async,
+  ExecutorMeta, FilterExec, HashJoinExec, JoinKind, LateralJoinCfg, LateralJoinExec,
+  LateralRebuild, LimitExec, MergeJoinExec, OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg,
+  PkLookupJoinExec, ProjectExec, RecursiveCteExec, SetOpExec, SingleRowExec, SortKeySpec,
+  SortedExec, SubqueryExec, SubqueryPlan, ValuesExec, cmp_row, collect_all_async,
   default_null_order, unnest_item_li,
 };
 pub use runtime_filter::{
-  MAX_BLOOM_KEY_CNT, RuntimeFilter, canonical_encode, canonical_hash, probe_blob, probe_range_blob,
-  range_blob,
+  BLOB_BF8, MAX_BLOOM_KEY_CNT, RuntimeFilter, canonical_encode, canonical_hash, probe_blob,
+  probe_range_blob, range_blob,
 };
 pub use scan::{
   IndexLookUpExec, PointGetExec, SampleMethod, ScanExec, SysScanExec, TableRangeLi,

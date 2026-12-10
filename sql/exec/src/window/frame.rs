@@ -246,51 +246,90 @@ fn bound_range_position(
         -1
       };
       let delta = offset.saturating_mul(sign);
+      let (seg_start, seg_end) = non_null_bounds(part);
       let target = match offset_datum(current, delta)? {
         OffsetOutcome::Value(target) => target,
-        OffsetOutcome::Below => return Ok(0),
-        OffsetOutcome::Above => return Ok(part.row_cnt as i64),
+        OffsetOutcome::Below => {
+          return Ok(overflow_position(OverflowSide::Below, part, seg_start, seg_end));
+        }
+        OffsetOutcome::Above => {
+          return Ok(overflow_position(OverflowSide::Above, part, seg_start, seg_end));
+        }
       };
       // `RANGE` frames compare values in the ordering domain, so the boundary
-      // is a binary search over the `ORDER BY` values rather than a peer scan.
+      // is a binary search over the in-range `ORDER BY` values. Search only the
+      // non-NULL segment so a `NULLS FIRST`/`NULLS LAST` tail never joins the
+      // frame of a non-NULL row.
+      let segment = &part.order_value_li[seg_start..seg_end];
       let found = if is_end {
-        part
-          .order_value_li
-          .partition_point(|value| cmp_order(value, &target, part) != Ordering::Greater)
+        segment.partition_point(|value| cmp_order(value, &target, part) != Ordering::Greater)
       } else {
-        part
-          .order_value_li
-          .partition_point(|value| cmp_order(value, &target, part) == Ordering::Less)
+        segment.partition_point(|value| cmp_order(value, &target, part) == Ordering::Less)
       };
-      Ok(found as i64)
+      Ok((seg_start + found) as i64)
     }
   }
 }
 
-/// Fallback `RANGE` boundary for `NULL`, descending order or unsupported
-/// offset arithmetic: use the peer group instead of a value search.
+/// The raw arithmetic direction in which a `RANGE` offset overflowed.
+#[derive(Clone, Copy)]
+enum OverflowSide {
+  /// The offset moved below the smallest value of the ordering type.
+  Below,
+  /// The offset moved above the largest value of the ordering type.
+  Above,
+}
+
+/// Returns the `[start, end)` bounds of the contiguous non-NULL segment.
+///
+/// A sorted partition places every `NULL` value on one side, so the non-NULL
+/// rows form a single contiguous run.
+fn non_null_bounds(part: &PartitionView<'_>) -> (usize, usize) {
+  if part.order_value_li.first().is_none_or(|value| !value.is_null()) {
+    let end = part
+      .order_value_li
+      .partition_point(|value| !value.is_null());
+    (0, end)
+  } else {
+    let start = part
+      .order_value_li
+      .partition_point(|value| value.is_null());
+    (start, part.row_cnt)
+  }
+}
+
+/// Maps an offset overflow to the non-NULL segment edge in ordering order.
+///
+/// The raw arithmetic overflows below or above the type's range, which maps to
+/// the head or the tail of the ordering domain depending on the sort direction:
+/// a descending sort reverses an overflow that lands before the non-NULL head
+/// (`Above`) or after the non-NULL tail (`Below`).
+fn overflow_position(
+  side: OverflowSide,
+  part: &PartitionView<'_>,
+  seg_start: usize,
+  seg_end: usize,
+) -> i64 {
+  let before = match (side, part.dir) {
+    (OverflowSide::Below, SortDir::Desc) | (OverflowSide::Above, SortDir::Asc | SortDir::Default) => false,
+    (OverflowSide::Above, SortDir::Desc) | (OverflowSide::Below, SortDir::Asc | SortDir::Default) => true,
+  };
+  if before { seg_start as i64 } else { seg_end as i64 }
+}
+
+/// Peer-based `RANGE` boundary for a `NULL` order value or an empty ordering
+/// key, where an offset cannot move the boundary.
 fn bound_range_peer_position(
   bound: FrameBound,
   position: usize,
   part: &PartitionView<'_>,
   is_end: bool,
 ) -> i64 {
-  let current_null =
-    part.order_value_li.is_empty() || part.order_value_li[position].is_null();
   match bound {
     FrameBound::UnboundedPreceding => 0,
     FrameBound::UnboundedFollowing => part.row_cnt as i64,
-    FrameBound::CurrentRow => {
+    FrameBound::CurrentRow | FrameBound::Preceding(_) | FrameBound::Following(_) => {
       if is_end {
-        part.layout.end_li[position] as i64
-      } else {
-        part.layout.start_li[position] as i64
-      }
-    }
-    _ => {
-      if current_null {
-        bound_range_peer_position(FrameBound::CurrentRow, position, part, is_end)
-      } else if is_end {
         part.layout.end_li[position] as i64
       } else {
         part.layout.start_li[position] as i64
@@ -383,8 +422,9 @@ fn offset_datum(value: &OwnedDatum, delta: i64) -> Result<OffsetOutcome> {
     },
     OwnedDatum::Float4(value) => {
       let sum = f64::from(*value) + delta as f64;
-      if sum.is_finite() {
-        Ok(OffsetOutcome::Value(OwnedDatum::Float4(sum as f32)))
+      let narrow = sum as f32;
+      if narrow.is_finite() {
+        Ok(OffsetOutcome::Value(OwnedDatum::Float4(narrow)))
       } else {
         overflow(delta)
       }

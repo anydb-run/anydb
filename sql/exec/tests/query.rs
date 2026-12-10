@@ -11,8 +11,8 @@ use anydb_base::{OwnedDatum, SchemaId, SqlType, TimeoutBudget};
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, DeltaExec, ExecContext, FilterExec, FrameBound, FrameSpec,
   PartialAvg, PartialStateCol, PartialVar, PhysExec, Predicate, ProjectExec, RecursiveCteExec,
-  RecursiveFactory, ScalarExpr, SlotValue, SortKeySpec, ValuesExec, WindowExec, WindowFuncSpec,
-  WindowSpec, rollup_set_li,
+  ScalarExpr, SlotValue, SortKeySpec, ValuesExec, WindowExec, WindowFuncSpec, WindowSpec,
+  rollup_set_li,
 };
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprNode};
 use anydb_plan::{AggFunc, PlanIr};

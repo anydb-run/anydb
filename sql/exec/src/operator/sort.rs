@@ -418,6 +418,17 @@ impl<B: KvClient> SortedExec<B> {
     Ok(())
   }
 
+  /// Restarts the input scan and clears the sorted runs.
+  pub fn reset(&mut self) -> Result<()> {
+    self.input.reset()?;
+    self.initialized = false;
+    self.mem_row_li.clear();
+    self.mem_cursor = 0;
+    self.reader_li.clear();
+    self.heap.clear();
+    Ok(())
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,

@@ -22,25 +22,40 @@ fn subquery_expr(shared: &SubqueryCell) -> ScalarExpr {
 
 /// Scalar subquery returning the second column of the current outer row.
 fn outer_name_correlated(outer: &OuterRowCell, shared: &SubqueryCell) -> DmlCorrelatedSubquery<MockTiKvClient> {
-  let outer_ref = Rc::clone(outer);
-  let factory: SubqueryFactory<MockTiKvClient> = Box::new(move || {
-    let value = outer_ref
-      .borrow()
-      .first()
-      .and_then(|row| row.get(1))
-      .cloned()
-      .unwrap_or(OwnedDatum::Null);
-    Ok(Box::new(PhysExec::Values(ValuesExec::new(
-      vec![SqlType::Text],
-      vec![vec![value]],
-    ))))
-  });
+  let mut plan = PlanIr::default();
+  let outer_slot = plan
+    .push_slot(Slot::OuterRef(OuterRef {
+      depth: 1,
+      col_slot: 1,
+    }))
+    .expect("outer slot");
+  let outer_expr = plan
+    .push_expr(
+      ExprNode::Param(outer_slot),
+      ExprTy {
+        sql_type: SqlType::Text,
+        nullable: true,
+      },
+    )
+    .expect("outer expr");
+  let bound = ScalarExpr::Bound {
+    plan: Rc::new(plan),
+    expr: outer_expr,
+    slot: SlotValue {
+      outer_shared: Some(Rc::clone(outer)),
+      ..SlotValue::default()
+    },
+  };
+  let child = Box::new(PhysExec::Values(ValuesExec::from_expr_li(
+    vec![SqlType::Text],
+    vec![vec![bound]],
+  )));
   DmlCorrelatedSubquery::new(
     vec![CorrelatedSubqueryPlan {
       kind: SubqueryKind::Scalar,
       left_li: Vec::new(),
       elem_ty: SqlType::Unknown,
-      mode: CorrelatedExecMode::PerRow(factory),
+      mode: CorrelatedExecMode::PerRow(child),
       index: 0,
     }],
     Rc::clone(outer),
@@ -80,8 +95,7 @@ fn update_correlated_subquery_reads_the_locked_row() -> TestResult {
       .with_assignment_li(vec![(1, subquery_expr(&shared))])
       .with_correlated(corr),
     ));
-    exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(
+    pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(
         TimeoutBudget::empty(),
       ))
       .await?;
@@ -131,8 +145,7 @@ fn delete_correlated_subquery_filters_the_locked_row() -> TestResult {
       )
       .with_correlated(corr),
     ));
-    exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(
+    pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(
         TimeoutBudget::empty(),
       ))
       .await?;
@@ -369,7 +382,7 @@ fn compiled_update_evaluates_an_in_subquery_per_row() -> TestResult {
     }));
     let mut exec = compile_as::<PgDialect, NoSysView, MockTiKvClient, _>(&plan, leaf)?;
     let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    exec.next_chunk(&mut ctx).await?;
+    pull(&mut exec, &mut ctx).await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
     let row = read
@@ -438,7 +451,7 @@ fn compiled_update_evaluates_an_outer_ref_subquery_per_row() -> TestResult {
     }));
     let mut exec = compile_as::<PgDialect, NoSysView, MockTiKvClient, _>(&plan, leaf)?;
     let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    exec.next_chunk(&mut ctx).await?;
+    pull(&mut exec, &mut ctx).await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
     let row = read
@@ -502,8 +515,7 @@ fn merge_correlated_subquery_reads_the_locked_target() -> TestResult {
       .with_when_li(when)
       .with_correlated(corr),
     ));
-    exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(
+    pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(
         TimeoutBudget::empty(),
       ))
       .await?;

@@ -163,7 +163,7 @@ where
       if corr_li.is_empty() {
         child = PhysExec::<B>::Project(ProjectExec::new(Box::new(child), item_li, out_ty));
       } else {
-        let (plan_li, outer) = self.build_correlated_plan_li(&dedupe_subquery_li(corr_li));
+        let (plan_li, outer) = self.build_correlated_plan_li(&dedupe_subquery_li(corr_li))?;
         child = PhysExec::<B>::CorrelatedSubquery(Box::new(CorrelatedSubqueryExec::new(
           CorrelatedSubquerySpec {
             out_ty,
@@ -223,7 +223,7 @@ where
         let out_ty = exec.schema().to_vec();
         exec = PhysExec::<B>::Filter(FilterExec::new(Box::new(exec), pred, out_ty));
       } else {
-        exec = self.wrap_correlated_filter(exec, pred, corr_li);
+        exec = self.wrap_correlated_filter(exec, pred, corr_li)?;
       }
     }
     Ok(exec)

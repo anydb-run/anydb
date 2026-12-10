@@ -86,13 +86,17 @@ impl<B: KvClient> DeleteExec<B> {
     self
   }
 
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
-    &mut self,
-    ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<Option<DataChunk>> {
-    let store = Rc::clone(&self.store);
-    let mut host = DmlHost::<B>::with_backend(store.as_ref());
-    self.next_chunk_with_host(ctx, &mut host).await
+  /// Restarts the input scan and the statement counters.
+  pub fn reset(&mut self) -> Result<()> {
+    self.input.reset()?;
+    self.affected_cnt = 0;
+    self.done = false;
+    Ok(())
+  }
+
+  /// Store handle the statement writes through.
+  pub fn store_handle(&self) -> Rc<TableStore> {
+    Rc::clone(&self.store)
   }
 
   /// Pulls the next batch through an explicit host implementation.

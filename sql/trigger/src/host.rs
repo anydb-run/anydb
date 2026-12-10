@@ -95,7 +95,5 @@ pub trait TriggerHost {
   ) -> impl Future<Output = Result<Option<TableId>, Self::Error>>;
 
   /// Cooperative cancellation and deadline checkpoint.
-  fn checkpoint(&mut self) -> impl Future<Output = Result<(), Self::Error>> {
-    async { Ok(()) }
-  }
+  fn checkpoint(&mut self) -> impl Future<Output = Result<(), Self::Error>>;
 }
