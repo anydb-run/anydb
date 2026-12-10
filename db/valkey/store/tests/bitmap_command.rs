@@ -319,7 +319,6 @@ fn del_queues_the_whole_bitmap_version() {
   assert!(chunk_value(&cluster, &keyspace, version, 3).is_some());
   let drain = block_on(store.drain_gc(8)).unwrap();
   assert_eq!(drain.task_cnt, 1);
-  assert!(drain.key_cnt >= 2);
   assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
   assert!(chunk_value(&cluster, &keyspace, version, 3).is_none());
 }

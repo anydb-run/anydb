@@ -56,17 +56,21 @@ impl ZBctChange {
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Runs the post-commit tree maintenance as a bounded best effort.
   ///
-  /// The caller already committed its primary write, so a conflict in this
-  /// separate transaction must not surface as a command error and make the
-  /// client replay the primary write. Retrying absorbs a transient conflict;
-  /// if every attempt loses, the committed anchors stay consistent and the next
-  /// write runs the same bounded pass again.
-  pub(crate) async fn zset_bct_maintain(&self, key: &[u8]) {
+  /// The caller already committed its primary write, so a retryable transaction
+  /// conflict in this separate transaction must not surface as a command error
+  /// and make the client replay the primary write. Retrying absorbs it; if every
+  /// attempt loses, the committed anchors stay consistent and the next write
+  /// runs the same bounded pass again. Every other failure is real data
+  /// corruption or a namespace violation and is reported to the caller.
+  pub(crate) async fn zset_bct_maintain(&self, key: &[u8]) -> Result<()> {
     for _ in 0..BCT_MAINTAIN_RETRY {
-      if self.zset_bct_rebalance(key).await.is_ok() {
-        return;
+      match self.zset_bct_rebalance(key).await {
+        Ok(()) => return Ok(()),
+        Err(Error::Kv(err)) if err.is_retryable() => {}
+        Err(err) => return Err(err),
       }
     }
+    Ok(())
   }
 
   /// Builds the anchor level before a rank query needs it.
@@ -108,7 +112,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self.finish_txn(txn, mutation_li).await?;
     // An equal-score run can make the initial buckets larger than the target,
     // so the same bounded split pass runs once right after the build.
-    self.zset_bct_maintain(key).await;
+    self.zset_bct_maintain(key).await?;
     Ok(())
   }
 

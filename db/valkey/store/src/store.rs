@@ -293,7 +293,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let key = db_map_key(self.tenant_id, logical_db_id);
     self.keyspace.guard_db_map_key(self.tenant_id, &key)?;
     let raw = self.view_get_system(&view, key).await?;
-    Ok(db_map_decode(logical_db_id, raw.as_deref()))
+    db_map_decode(logical_db_id, raw.as_deref())
   }
 
   /// Captures one standalone read snapshot.
@@ -439,9 +439,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let now = self.now_ms(view);
     let mut expired_li = Vec::new();
     for (key, slot) in key_li.iter().zip(meta_li.iter_mut()) {
-      let expired = slot
-        .as_ref()
-        .is_some_and(|meta| is_expired(meta, now) || hash_all_expired(meta, now));
+      let expired = match slot.as_ref() {
+        Some(meta) => is_expired(meta, now) || hash_all_expired(meta, now)?,
+        None => false,
+      };
       if !expired {
         continue;
       }
@@ -532,7 +533,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Appends a meta delete plus its GC task to one mutation batch.
-  pub(crate) fn push_drop(
+  pub fn push_drop(
     &self,
     key: &[u8],
     meta: &ValkeyMeta,
@@ -563,7 +564,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Appends the GC task of one explicit container version.
-  pub(crate) fn push_gc_task(
+  pub fn push_gc_task(
     &self,
     version: u64,
     enqueued_ts: u64,

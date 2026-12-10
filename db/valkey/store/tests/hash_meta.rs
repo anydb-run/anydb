@@ -5,11 +5,12 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_kv::TxnCfg;
+use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
-  FieldExpireCond, HRandField, HRandFieldCfg, KeyValue, ValkeyKeyspace, ValkeyMeta, ValkeyStore,
-  ValkeyType, decode_meta, meta_key,
+  Error, FieldExpireCond, HRandField, HRandFieldCfg, KeyValue, ValkeyKeyspace, ValkeyMeta,
+  ValkeyStore, ValkeyType, decode_meta, encode_meta, meta_key,
 };
 
 thread_local! {
@@ -236,6 +237,31 @@ fn interior_deadline_removal_skips_the_bound_index_scan() {
     vec![1]
   );
   assert!(f.scan_call_cnt() > before);
+}
+
+#[test]
+fn corrupt_external_hash_metadata_is_reported() {
+  let f = fixture();
+  block_on(f.store.hset(b"h", &pair_li("f", 200, b"v"))).unwrap();
+  let mut meta = f.meta(b"h").unwrap();
+  assert!(meta.owns_external_rows());
+  // A present but truncated fixed record is corruption, not an absent hash.
+  meta.ext_header.truncate(4);
+  let key = meta_key(tenant(), db(), b"h");
+  let mut txn = block_on(begin_mock(
+    f.cluster.clone(),
+    f.cluster.codec("anydb").unwrap(),
+    TxnCfg::new(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  txn.put(&key, &encode_meta(&meta).unwrap()).unwrap();
+  block_on(txn.commit()).unwrap();
+
+  assert!(matches!(
+    block_on(f.store.exists(&[b"h".to_vec()])),
+    Err(Error::CorruptHash)
+  ));
 }
 
 #[test]

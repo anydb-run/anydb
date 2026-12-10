@@ -274,7 +274,7 @@ fn overwriting_external_non_set_destination_queues_gc() {
       block_on(f.store.smembers(b"dst")).unwrap(),
       byte_li(&[b"1"])
     );
-    assert!(block_on(f.store.drain_gc(16)).unwrap().key_cnt > 0);
+    assert!(block_on(f.store.drain_gc(16)).unwrap().task_cnt > 0);
   }
 }
 

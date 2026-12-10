@@ -12,7 +12,7 @@
 //! [`ZSET_BCT_SHARD_CNT`] shards, which keeps hot score buckets from
 //! serializing on a single row.
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, TenantId, WireReader};
 use anydb_tuple::{decode_comparable_f64, encode_value_f64};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
@@ -376,26 +376,27 @@ pub(crate) fn zset_inline_encode(item_li: &[ZItem]) -> Result<Vec<u8>> {
     let len = u32::try_from(item.member.len()).map_err(|_| Error::TooLarge)?;
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&item.member);
-    out.extend_from_slice(&item.score.to_bits().to_be_bytes());
+    out.extend_from_slice(&item.score.to_bits().to_le_bytes());
   }
   Ok(out)
 }
 
 /// Decodes an inline element sequence produced by [`zset_inline_encode`].
-pub(crate) fn zset_inline_decode(raw: &[u8]) -> Result<Vec<ZItem>> {
-  let mut idx = 0_usize;
-  let cnt = zset_read_u32(raw, &mut idx)?;
-  let cnt = usize::try_from(cnt).map_err(|_| Error::CorruptZSet)?;
+pub fn zset_inline_decode(raw: &[u8]) -> Result<Vec<ZItem>> {
+  let mut reader = WireReader::new(raw);
+  let cnt = usize::try_from(reader.u32().map_err(|_| Error::CorruptZSet)?)
+    .map_err(|_| Error::CorruptZSet)?;
   let mut out = Vec::with_capacity(cnt.min(INLINE_MAX_ITEMS));
   for _ in 0..cnt {
-    let len = usize::try_from(zset_read_u32(raw, &mut idx)?).map_err(|_| Error::CorruptZSet)?;
-    let member = zset_take(raw, &mut idx, len)?.to_vec();
-    let raw_bit = zset_take(raw, &mut idx, 8)?;
+    let len = usize::try_from(reader.u32().map_err(|_| Error::CorruptZSet)?)
+      .map_err(|_| Error::CorruptZSet)?;
+    let member = reader.take(len).map_err(|_| Error::CorruptZSet)?.to_vec();
+    let raw_bit = reader.take(8).map_err(|_| Error::CorruptZSet)?;
     let bit: [u8; 8] = raw_bit.try_into().map_err(|_| Error::CorruptZSet)?;
-    let score = zset_score_norm(f64::from_bits(u64::from_be_bytes(bit)))?;
+    let score = zset_score_norm(f64::from_bits(u64::from_le_bytes(bit)))?;
     out.push(ZItem { score, member });
   }
-  if idx != raw.len() {
+  if !reader.is_empty() {
     return Err(Error::CorruptZSet);
   }
   Ok(out)
@@ -534,7 +535,14 @@ pub(crate) fn zset_bct_decode(prefix: &[u8], key: &[u8]) -> Result<(u8, u64)> {
   Ok((level, u64::from_be_bytes(raw)))
 }
 
-/// Decodes one stored little-endian score.
+/// Encodes one stored score as the shared little-endian representation.
+#[inline]
+#[must_use]
+pub(crate) fn zset_score_encode(score: f64) -> [u8; 8] {
+  score.to_le_bytes()
+}
+
+/// Decodes one stored score from the shared little-endian representation.
 pub(crate) fn zset_score_decode(raw: &[u8]) -> Result<f64> {
   let bit: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptZSet)?;
   Ok(f64::from_le_bytes(bit))
@@ -651,19 +659,4 @@ pub(crate) fn zset_lex_range(
     ZLexBound::Excl(member) => zset_data_key(tenant_id, db_id, version, member),
   };
   (start < end).then_some((start, end))
-}
-
-fn zset_read_u32(raw: &[u8], idx: &mut usize) -> Result<u32> {
-  let end = idx.checked_add(4).ok_or(Error::CorruptZSet)?;
-  let bytes = raw.get(*idx..end).ok_or(Error::CorruptZSet)?;
-  *idx = end;
-  let arr: [u8; 4] = bytes.try_into().map_err(|_| Error::CorruptZSet)?;
-  Ok(u32::from_be_bytes(arr))
-}
-
-fn zset_take<'a>(raw: &'a [u8], idx: &mut usize, len: usize) -> Result<&'a [u8]> {
-  let end = idx.checked_add(len).ok_or(Error::CorruptZSet)?;
-  let bytes = raw.get(*idx..end).ok_or(Error::CorruptZSet)?;
-  *idx = end;
-  Ok(bytes)
 }

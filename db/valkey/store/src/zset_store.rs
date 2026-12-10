@@ -16,7 +16,7 @@ use crate::{
     ZItem, ZSET_ENC_EXTERNAL, ZSET_ENC_INLINE, ZSET_SWEEP_PAGE, zset_data_key, zset_index_decode,
     zset_index_end, zset_index_key, zset_index_start, zset_inline_decode, zset_inline_encode,
     zset_inline_fits, zset_is_external, zset_is_inline, zset_item_sort, zset_meta_empty,
-    zset_score_decode, zset_sortable_decode, zset_sortable_encode,
+    zset_score_decode, zset_score_encode, zset_sortable_decode, zset_sortable_encode,
   },
 };
 
@@ -253,7 +253,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     for item in item_li {
       let sortable = zset_sortable_encode(item.score);
       let data_key = self.zset_data_key_of(version, &item.member);
-      mutation_li.push(MutationEntry::put(&data_key, &item.score.to_le_bytes()));
+      mutation_li.push(MutationEntry::put(
+        &data_key,
+        &zset_score_encode(item.score),
+      ));
       let index_key = self.zset_index_key_of(version, sortable, &item.member);
       mutation_li.push(MutationEntry::put(&index_key, &[]));
     }

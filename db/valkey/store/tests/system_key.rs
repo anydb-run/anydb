@@ -8,7 +8,7 @@ use anydb_base::{DatabaseId, KeyspaceId, TenantId, TimeoutBudget};
 use anydb_kv::TxnCfg;
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
-  DbMapEntry, PUBSUB_RETENTION_MS, SHA1_LEN, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END,
+  DbMapEntry, Error, PUBSUB_RETENTION_MS, SHA1_LEN, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END,
   SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC, SYS_VALKEY_GC_END, SYS_VALKEY_PUBSUB,
   SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, ValkeyKeyspace, ValkeyStore,
   db_map_decode, db_map_encode, db_map_key, func_key, pubsub_expired, pubsub_key, pubsub_key_ts,
@@ -76,13 +76,22 @@ fn system_keys_use_fixed_zerocopy_layouts() {
     db_epoch: 33,
   });
   assert_eq!(
-    db_map_decode(5, Some(&value)),
+    db_map_decode(5, Some(&value)).unwrap(),
     DbMapEntry {
       phys_db_id: 11,
       db_epoch: 33
     }
   );
-  assert_eq!(db_map_decode(5, None), DbMapEntry::identity(5));
+  assert_eq!(db_map_decode(5, None).unwrap(), DbMapEntry::identity(5));
+  // A present but truncated row is corrupt; it must not fall back to identity.
+  assert!(matches!(
+    db_map_decode(5, Some(&value[..15])),
+    Err(Error::CorruptMeta)
+  ));
+  assert!(matches!(
+    db_map_decode(5, Some(&[0_u8; 17])),
+    Err(Error::CorruptMeta)
+  ));
   assert!(!pubsub_expired(
     PUBSUB_RETENTION_MS - 1,
     PUBSUB_RETENTION_MS
@@ -218,6 +227,27 @@ fn db_map_falls_back_to_identity_and_reads_the_persisted_row() {
   assert!(cluster.get_value(&physical, cluster.tso_one()).is_some());
 }
 
+#[test]
+fn corrupt_db_map_row_is_reported_instead_of_mapping_to_identity() {
+  let (store, cluster, keyspace) = fixture();
+  let key = db_map_key(tenant(), 4);
+  let mut txn = block_on(begin_mock(
+    cluster.clone(),
+    cluster.codec("anydb").unwrap(),
+    TxnCfg::new(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  txn.put(&key, &[0_u8; 15]).unwrap();
+  block_on(txn.commit()).unwrap();
+  assert!(matches!(
+    block_on(store.resolve_db_map(4)),
+    Err(Error::CorruptMeta)
+  ));
+  let physical = keyspace.pack(&key);
+  assert!(cluster.get_value(&physical, cluster.tso_one()).is_some());
+}
+
 fn fixed_now() -> u64 {
   1_000_000
 }
@@ -256,4 +286,34 @@ fn pubsub_registry_rows_expire_by_retention() {
       .get_value(&keyspace.pack(&fresh), cluster.tso_one())
       .is_some()
   );
+}
+
+#[test]
+fn corrupt_pubsub_row_is_reported_instead_of_skipped() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace, tenant(), db())
+    .unwrap()
+    .with_clock(fixed_now);
+  // The fixed head without a timestamp tail is not a registry row.
+  let mut corrupt = SYS_VALKEY_PUBSUB.to_vec();
+  corrupt.extend_from_slice(&tenant().get().to_be_bytes());
+  corrupt.push(0);
+  let mut txn = block_on(begin_mock(
+    cluster.clone(),
+    cluster.codec("anydb").unwrap(),
+    TxnCfg::new(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  txn.put(&corrupt, b"payload").unwrap();
+  block_on(txn.commit()).unwrap();
+
+  assert!(matches!(
+    block_on(store.drain_pubsub_gc(8)),
+    Err(Error::CorruptMeta)
+  ));
+  assert!(pubsub_key_ts(&corrupt).is_none());
 }

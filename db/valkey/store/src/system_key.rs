@@ -11,8 +11,11 @@ use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
 };
 
-use crate::key::{
-  SYS_VALKEY_DB_MAP, SYS_VALKEY_FUNC, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT,
+use crate::{
+  Error, Result,
+  key::{
+    SYS_VALKEY_DB_MAP, SYS_VALKEY_FUNC, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT,
+  },
 };
 
 /// Width of a SHA-1 script digest.
@@ -116,19 +119,20 @@ pub fn db_map_encode(entry: DbMapEntry) -> [u8; 16] {
   out
 }
 
-/// Decodes one `SYS_VALKEY_DB_MAP` value, falling back to identity.
-#[must_use]
-pub fn db_map_decode(logical_db_id: u64, raw: Option<&[u8]>) -> DbMapEntry {
+/// Decodes one `SYS_VALKEY_DB_MAP` value.
+///
+/// A missing row means the tenant never moved the database, so the identity
+/// mapping applies. A present row that is not exactly one fixed record is
+/// corrupt and must fail instead of silently reverting to identity.
+pub fn db_map_decode(logical_db_id: u64, raw: Option<&[u8]>) -> Result<DbMapEntry> {
   let Some(raw) = raw else {
-    return DbMapEntry::identity(logical_db_id);
+    return Ok(DbMapEntry::identity(logical_db_id));
   };
-  let Ok(value) = DbMapValue::ref_from_bytes(raw) else {
-    return DbMapEntry::identity(logical_db_id);
-  };
-  DbMapEntry {
+  let value = DbMapValue::read_from_bytes(raw).map_err(|_| Error::CorruptMeta)?;
+  Ok(DbMapEntry {
     phys_db_id: value.phys_db_id.get(),
     db_epoch: value.db_epoch.get(),
-  }
+  })
 }
 
 /// Builds the key of one tenant script cache entry.

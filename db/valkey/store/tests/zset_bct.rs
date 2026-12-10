@@ -94,8 +94,7 @@ fn drain_all(store: &ValkeyStore<MockTiKvClient>) -> GcDrain {
   for _ in 0..512 {
     let drain = block_on(store.drain_gc(16)).unwrap();
     total.task_cnt += drain.task_cnt;
-    total.key_cnt += drain.key_cnt;
-    if drain.task_cnt == 0 && drain.key_cnt == 0 {
+    if drain.task_cnt == 0 {
       break;
     }
   }

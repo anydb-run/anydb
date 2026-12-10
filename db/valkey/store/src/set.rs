@@ -11,6 +11,7 @@
 //! `ValkeyMeta::exact_len` until a writer conflict or the split threshold
 //! lazily promotes it to 64 `SubTag::Counter` shards.
 
+use anydb_base::WireReader;
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 use ihash::{HashSet, hash64};
 
@@ -73,18 +74,18 @@ pub(crate) fn set_inline_encode(member_li: &[Vec<u8>]) -> Result<Vec<u8>> {
 }
 
 /// Decodes an inline member sequence produced by [`set_inline_encode`].
-pub(crate) fn set_inline_decode(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
+pub fn set_inline_decode(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
   if raw.is_empty() {
     return Ok(Vec::new());
   }
-  let mut idx = 0_usize;
-  let cnt = usize::from(set_read_u16(raw, &mut idx)?);
+  let mut reader = WireReader::new(raw);
+  let cnt = usize::from(reader.u16().map_err(|_| Error::CorruptSet)?);
   let mut out = Vec::with_capacity(cnt);
   for _ in 0..cnt {
-    let len = usize::from(set_read_u16(raw, &mut idx)?);
-    out.push(set_take(raw, &mut idx, len)?.to_vec());
+    let len = usize::from(reader.u16().map_err(|_| Error::CorruptSet)?);
+    out.push(reader.take(len).map_err(|_| Error::CorruptSet)?.to_vec());
   }
-  if idx != raw.len() {
+  if !reader.is_empty() {
     return Err(Error::CorruptSet);
   }
   Ok(out)
@@ -421,19 +422,4 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     Ok(())
   }
-}
-
-fn set_read_u16(raw: &[u8], idx: &mut usize) -> Result<u16> {
-  let end = idx.checked_add(2).ok_or(Error::CorruptSet)?;
-  let bytes = raw.get(*idx..end).ok_or(Error::CorruptSet)?;
-  *idx = end;
-  let arr: [u8; 2] = bytes.try_into().map_err(|_| Error::CorruptSet)?;
-  Ok(u16::from_be_bytes(arr))
-}
-
-fn set_take<'a>(raw: &'a [u8], idx: &mut usize, len: usize) -> Result<&'a [u8]> {
-  let end = idx.checked_add(len).ok_or(Error::CorruptSet)?;
-  let bytes = raw.get(*idx..end).ok_or(Error::CorruptSet)?;
-  *idx = end;
-  Ok(bytes)
 }

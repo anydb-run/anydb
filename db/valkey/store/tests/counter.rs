@@ -95,7 +95,11 @@ impl Fixture {
     meta.len_mode = 1;
     meta.exact_len = -1;
     meta.ext_header = match kind {
-      ValkeyType::Hash => hash_meta_empty(),
+      // Promotion keeps the fixed hash record, so the persistent field count
+      // still describes the rows the container already owns.
+      ValkeyType::Hash => self
+        .meta(key)
+        .map_or_else(hash_meta_empty, |current| current.ext_header),
       ValkeyType::ZSet => zset_meta_empty(),
       _ => Vec::new(),
     };

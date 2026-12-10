@@ -6,14 +6,13 @@
 //! million rows costs the same as one with a handful. No row-level delete is
 //! ever issued before the range destroy.
 //!
-//! The same drain observes the cluster-wide `anydb_ddl::GcQueue`: a Valkey task
-//! persisted by the DDL plane for this database is destroyed through the same
-//! O(1) path, and the durable DDL task row is retired by its owner.
+//! `SYS_VALKEY_GC` is the single GC track of the Valkey plane: every discarded
+//! version is recorded there, and the drain observes no other queue.
 
+use core::mem::size_of;
 use std::time::Instant;
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget, tso_physical_ms};
-use anydb_ddl::{GcPrefix, GcQueue, valkey_version_range};
 use anydb_kv::{
   KvClient, MIN_PHYSICAL_TABLE_ID, MutationEntry, ReadMode, ScanReq, unsafe_destroy_range,
 };
@@ -28,8 +27,6 @@ use crate::{
   system_key::{pubsub_end, pubsub_expired, pubsub_key_ts, pubsub_prefix},
 };
 
-/// Rows one drain reads to report the reclaimed row count.
-pub const GC_RANGE_SCAN_LIMIT: usize = 128;
 /// Grace window before a queued version may be swept.
 ///
 /// This mirrors Kvrocks' subkey-filter safety window: a writer that started
@@ -45,26 +42,27 @@ const GC_QUEUE_SCAN_MAX: usize = 4_096;
 
 /// Fixed queue value of one GC task.
 ///
-/// The queue key already carries `(tenant, database, version)`, so the value
-/// holds only the grace timestamp.
+/// The complete task travels in the value, so a drain decodes the identity and
+/// the grace timestamp in one `zerocopy` read instead of combining a half
+/// decoded key with a half decoded value. The key stays the ordered index that
+/// bounds one tenant/database queue.
 #[repr(C)]
-#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-struct GcValue {
-  enqueued_ts: U64,
-}
-
-/// One discarded container version waiting for background cleanup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+)]
 pub struct GcTask {
   /// Owning tenant.
-  pub tenant_id: TenantId,
+  pub tenant_id: U64,
   /// Owning database.
-  pub db_id: DatabaseId,
+  pub db_id: U64,
   /// Discarded version.
-  pub version: u64,
+  pub version: U64,
   /// PD TSO physical milliseconds when the version was enqueued.
-  pub enqueued_ts: u64,
+  pub enqueued_ts: U64,
 }
+
+/// Encoded width of [`GcTask`].
+pub const GC_TASK_LEN: usize = size_of::<GcTask>();
 
 impl GcTask {
   /// Builds one GC task.
@@ -72,58 +70,34 @@ impl GcTask {
   #[must_use]
   pub const fn new(tenant_id: TenantId, db_id: DatabaseId, version: u64, enqueued_ts: u64) -> Self {
     Self {
-      tenant_id,
-      db_id,
-      version,
-      enqueued_ts,
+      tenant_id: U64::new(tenant_id.get()),
+      db_id: U64::new(db_id.get()),
+      version: U64::new(version),
+      enqueued_ts: U64::new(enqueued_ts),
     }
   }
 
   /// Logical queue key of this task.
   #[must_use]
   pub fn key(&self) -> Vec<u8> {
-    gc_key(self.tenant_id, self.db_id, self.version)
+    gc_key(
+      TenantId::new(self.tenant_id.get()),
+      DatabaseId::new(self.db_id.get()),
+      self.version.get(),
+    )
   }
 
-  /// Encodes the task as its 8-byte queue value.
-  ///
-  /// The key already carries `(tenant, database, version)`, so the value holds
-  /// only the grace timestamp.
+  /// Encodes the complete task as its fixed queue value.
   #[must_use]
-  pub fn encode(&self) -> Vec<u8> {
-    let value = GcValue {
-      enqueued_ts: U64::new(self.enqueued_ts),
-    };
-    value.as_bytes().to_vec()
+  pub fn encode(&self) -> [u8; GC_TASK_LEN] {
+    let mut out = [0_u8; GC_TASK_LEN];
+    out.copy_from_slice(self.as_bytes());
+    out
   }
 
   /// Decodes one queue value produced by [`Self::encode`].
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    let (value, tail) = GcValue::ref_from_prefix(raw).map_err(|_| Error::CorruptMeta)?;
-    if !tail.is_empty() {
-      return Err(Error::CorruptMeta);
-    }
-    Ok(Self {
-      tenant_id: TenantId::new(0),
-      db_id: DatabaseId::new(0),
-      version: 0,
-      enqueued_ts: value.enqueued_ts.get(),
-    })
-  }
-
-  /// Decodes the task identity carried by one queue key.
-  pub fn from_key(key: &[u8]) -> Result<Self> {
-    let raw = key.strip_prefix(SYS_VALKEY_GC).ok_or(Error::Namespace)?;
-    let (tail, rest) = GcKeyTail::ref_from_prefix(raw).map_err(|_| Error::Namespace)?;
-    if !rest.is_empty() {
-      return Err(Error::Namespace);
-    }
-    Ok(Self {
-      tenant_id: TenantId::new(tail.tenant_id.get()),
-      db_id: DatabaseId::new(tail.db_id.get()),
-      version: tail.version.get(),
-      enqueued_ts: 0,
-    })
+    Self::read_from_bytes(raw).map_err(|_| Error::CorruptMeta)
   }
 }
 
@@ -132,8 +106,6 @@ impl GcTask {
 pub struct GcDrain {
   /// Tasks whose version interval was fully removed.
   pub task_cnt: usize,
-  /// Physical rows observed in the reclaimed intervals.
-  pub key_cnt: usize,
 }
 
 impl<B: KvClient + 'static> ValkeyStore<B> {
@@ -150,17 +122,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     // TSO observed afterwards is the first snapshot that can see every task.
     self.flush_deferred_expire().await?;
     self.observe_tso().await?;
-    let mut drain = GcDrain::default();
-    let ddl = self
-      .drain_ddl_gc(max_task.saturating_sub(drain.task_cnt))
-      .await?;
-    drain.task_cnt = ddl.task_cnt;
-    drain.key_cnt = ddl.key_cnt;
-    let local = self
-      .drain_local_gc(max_task.saturating_sub(drain.task_cnt))
-      .await?;
-    drain.task_cnt += local.task_cnt;
-    drain.key_cnt += local.key_cnt;
+    let drain = self.drain_local_gc(max_task).await?;
     // The pub/sub registry keeps a short retention window; sweep a bounded page
     // on every drain so a disconnected channel is reclaimed automatically.
     self.drain_pubsub_gc(PUBSUB_SWEEP_PAGE as usize).await?;
@@ -170,37 +132,44 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Drains the tenant/database queue written by foreground mutations.
   async fn drain_local_gc(&self, max_task: usize) -> Result<GcDrain> {
     let mut drain = GcDrain::default();
-    let mut done = 0_usize;
     let mut begin = None;
     let mut scanned = 0_usize;
-    'scan: while done < max_task && scanned < GC_QUEUE_SCAN_MAX {
-      let task_li = self.scan_gc(begin.as_deref(), GC_QUEUE_SCAN_PAGE).await?;
-      let page_len = task_li.len();
+    'scan: while drain.task_cnt < max_task && scanned < GC_QUEUE_SCAN_MAX {
+      let pair_li = self.scan_gc(begin.as_deref(), GC_QUEUE_SCAN_PAGE).await?;
+      let page_len = pair_li.len();
       if page_len == 0 {
         break;
       }
       scanned = scanned.saturating_add(page_len);
-      let next_begin = task_li.last().map(|(key, _)| {
+      let next_begin = pair_li.last().map(|(key, _)| {
         let mut next = key.clone();
         next.push(0);
         next
       });
-      for (queue_key, value) in task_li {
-        if done >= max_task {
+      for (queue_key, value) in pair_li {
+        if drain.task_cnt >= max_task {
           break 'scan;
         }
-        let key_task = GcTask::from_key(&queue_key)?;
-        if key_task.tenant_id != self.tenant_id || key_task.db_id != self.db_id {
-          continue;
-        }
         let task = GcTask::decode(&value)?;
-        if !self.gc_ready(task.enqueued_ts) {
+        // The ordered key and the value describe the same task; a mismatch
+        // would destroy an interval the queue never named.
+        let key_tail = queue_key
+          .strip_prefix(SYS_VALKEY_GC)
+          .ok_or(Error::CorruptMeta)?;
+        let (tail, rest) = GcKeyTail::ref_from_prefix(key_tail).map_err(|_| Error::CorruptMeta)?;
+        if !rest.is_empty()
+          || tail.tenant_id.get() != task.tenant_id.get()
+          || tail.db_id.get() != task.db_id.get()
+          || tail.version.get() != task.version.get()
+        {
+          return Err(Error::CorruptMeta);
+        }
+        if !self.gc_ready(task.enqueued_ts.get()) {
           continue;
         }
-        drain.key_cnt += self.destroy_version(key_task.version).await?.len();
+        self.destroy_version(task.version.get()).await?;
         self.delete_task(&queue_key).await?;
         drain.task_cnt += 1;
-        done += 1;
       }
       begin = next_begin;
       if page_len < GC_QUEUE_SCAN_PAGE as usize {
@@ -210,50 +179,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(drain)
   }
 
-  /// Destroys the Valkey ranges of `anydb_ddl::GcQueue` tasks for this database.
-  ///
-  /// The durable DDL task row stays owned by the DDL drain, which retires it
-  /// after its safe point; destroying the same interval twice is idempotent.
-  async fn drain_ddl_gc(&self, max_task: usize) -> Result<GcDrain> {
-    let mut drain = GcDrain::default();
-    if max_task == 0 {
-      return Ok(drain);
-    }
-    let queue = GcQueue::new();
-    let task_li = queue
-      .pending_li(&self.backend, TimeoutBudget::empty())
-      .await?;
-    for task in task_li {
-      if drain.task_cnt >= max_task {
-        break;
-      }
-      if task.tenant_id != self.tenant_id.get() {
-        continue;
-      }
-      let GcPrefix::Valkey { db_id, version } = task.prefix else {
-        continue;
-      };
-      if db_id != self.db_id.get() || !self.gc_ready(tso_physical_ms(task.drop_start_ts)) {
-        continue;
-      }
-      let row_li = self.destroy_version(version).await?;
-      // The DDL owner retires the durable task row; an already-empty interval
-      // must not consume the budget on every later drain.
-      if row_li.is_empty() {
-        continue;
-      }
-      drain.key_cnt += row_li.len();
-      drain.task_cnt += 1;
-    }
-    Ok(drain)
-  }
-
   /// Reclaims expired `SYS_VALKEY_PUBSUB` registry rows.
   ///
   /// The registry keeps a short retention window, so a disconnected channel is
   /// removed by the same background pass instead of leaking forever. Each page
   /// is read and deleted in one optimistic transaction, so a row refreshed by a
-  /// concurrent publisher conflicts instead of being deleted.
+  /// concurrent publisher conflicts instead of being deleted. A row that does
+  /// not carry the fixed registry layout is reported instead of being skipped.
   pub async fn drain_pubsub_gc(&self, max_task: usize) -> Result<usize> {
     if max_task == 0 {
       return Ok(0);
@@ -272,7 +204,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let mut mutation_li = Vec::new();
       for (key, _) in &pair_li {
         self.keyspace.guard_pubsub_key(self.tenant_id, key)?;
-        if pubsub_key_ts(key).is_some_and(|ts| pubsub_expired(ts, now)) {
+        let ts_seq_ms = pubsub_key_ts(key).ok_or(Error::CorruptMeta)?;
+        if pubsub_expired(ts_seq_ms, now) {
           mutation_li.push(MutationEntry::delete(key));
           done += 1;
         }
@@ -299,20 +232,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     now.saturating_sub(enqueued_ts) >= GC_GRACE_MS
   }
 
-  /// Destroys one version interval with a single range call and returns the
-  /// rows observed in its first scan window.
-  async fn destroy_version(&self, version: u64) -> Result<Vec<KeyValue>> {
+  /// Destroys one version interval with a single range call.
+  async fn destroy_version(&self, version: u64) -> Result<()> {
     let (version_begin, end) = self.version_range(version)?;
-    let ddl = valkey_version_range(self.tenant_id.get(), self.db_id.get(), version);
-    if ddl.0 != version_begin || ddl.1 != end {
-      return Err(Error::CorruptMeta);
-    }
-    // Reuse the TSO observed by the drain instead of spending another round
-    // trip on every page.
-    let view = View::Snapshot(self.last_ts());
-    let pair_li = self
-      .view_scan(&view, &version_begin, &end, GC_RANGE_SCAN_LIMIT as u32)
-      .await?;
     unsafe_destroy_range(
       &self.backend,
       &version_begin,
@@ -322,7 +244,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       Instant::now(),
     )
     .await?;
-    Ok(pair_li)
+    Ok(())
   }
 
   /// Validates one queued version interval against the bound namespace.

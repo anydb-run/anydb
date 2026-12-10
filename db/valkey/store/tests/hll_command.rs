@@ -298,7 +298,6 @@ fn del_drops_inline_dense_without_gc() {
   }
   let drain = block_on(store.drain_gc(8)).unwrap();
   assert_eq!(drain.task_cnt, 0);
-  assert_eq!(drain.key_cnt, 0);
 }
 
 #[test]
