@@ -4,12 +4,12 @@ use std::net::SocketAddr;
 
 use anydb_base::Error;
 use anydb_engine_spi::{DehydratedOverlay, IdleSessionSpi};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 
 use crate::session::MariaDbSession;
 
 /// MariaDB session state retained while a socket rests in the idle pool.
-pub struct MariaDbIdle<B: KvClient = KvBackend> {
+pub struct MariaDbIdle<B: KvClient = TiKvClient> {
   /// Live session state; `None` only when dehydration dropped it.
   pub(crate) session: Option<Box<MariaDbSession<B>>>,
   /// Peer address used to rebuild the connection.

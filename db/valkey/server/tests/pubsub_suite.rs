@@ -1,7 +1,6 @@
 //! Pub/sub fan-out, push framing, channel ACLs and cross-core delivery.
 
 mod support;
-
 use core::{
   future::Future,
   pin::pin,
@@ -11,17 +10,20 @@ use core::{
 use anydb_base::{TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{SessionControl, ValkeyServer, ValkeySession};
+use anydb_valkey_server::{SessionControl, ValkeySession};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
-use support::{block_on, snapshot::server};
+use support::{
+  block_on,
+  snapshot::{MockServer, server},
+};
 
 fn session(id: u64) -> ValkeySession {
   ValkeySession::new(RespVersion::Resp2, id, [1; 16], 0)
 }
 
 fn run(
-  server: &ValkeyServer,
+  server: &MockServer,
   session: &mut ValkeySession,
   arg_li: &[&str],
 ) -> (Vec<u8>, SessionControl) {
@@ -119,7 +121,7 @@ fn pubsub_introspection_reports_local_state() {
 
 #[test]
 fn channel_acl_blocks_subscribe_and_publish() {
-  let server = ValkeyServer::with_auth(support::snapshot::auth(&["~allowed:*"]));
+  let server = MockServer::with_auth(support::snapshot::auth(&["~allowed:*"]));
   let mut sub = session(9);
   let (out, _) = run(&server, &mut sub, &["AUTH", "alice@acme", "secret"]);
   assert_eq!(out, b"+OK\r\n");
@@ -208,7 +210,7 @@ fn shard_ack_counts_only_shard_subscriptions() {
 
 #[test]
 fn channels_and_patterns_never_cross_a_tenant_boundary() {
-  let server = ValkeyServer::with_auth(support::snapshot::auth_two_tenant());
+  let server = MockServer::with_auth(support::snapshot::auth_two_tenant());
   let mut sub_a = session(40);
   let mut sub_b = session(41);
   assert_eq!(
@@ -251,7 +253,7 @@ fn channels_and_patterns_never_cross_a_tenant_boundary() {
 
 #[test]
 fn shard_channels_and_cdc_events_stay_inside_one_tenant() {
-  let server = ValkeyServer::with_auth(support::snapshot::auth_two_tenant());
+  let server = MockServer::with_auth(support::snapshot::auth_two_tenant());
   let mut sub_a = session(43);
   let mut sub_b = session(44);
   run(&server, &mut sub_a, &["AUTH", "alice@acme", "secret"]);
@@ -280,7 +282,7 @@ fn shard_channels_and_cdc_events_stay_inside_one_tenant() {
 
 #[test]
 fn reauthentication_drops_subscriptions_of_the_previous_tenant() {
-  let server = ValkeyServer::with_auth(support::snapshot::auth_two_tenant());
+  let server = MockServer::with_auth(support::snapshot::auth_two_tenant());
   let mut sub = session(45);
   run(&server, &mut sub, &["HELLO", "3"]);
   run(&server, &mut sub, &["AUTH", "alice@acme", "secret"]);

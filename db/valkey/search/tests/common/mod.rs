@@ -5,7 +5,8 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
-use anydb_kv::{MockCluster, MockTiKvClient, TiKvTxn, TxnCfg};
+use anydb_kv::{TiKvTxn, TxnCfg};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_search::SearchEngine;
 use anydb_valkey_store::ValkeyKeyspace;
 

@@ -18,13 +18,14 @@ use anydb_catalog::{
 };
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
-  MockCluster, MockTiKvClient, MutOp, Route, ScanReq,
+  MutOp, Route, ScanReq,
   rpc::{
     BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
     CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
     PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
   },
 };
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

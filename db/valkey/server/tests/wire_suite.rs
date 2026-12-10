@@ -1,7 +1,6 @@
 //! Loopback RESP suites over `anydb_net::CoreServer` and the idle pool.
 
 mod support;
-
 use std::{
   io,
   net::{Ipv4Addr, SocketAddr},
@@ -13,7 +12,6 @@ use anydb_base::{AuthCredential, EngineKind, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_net::{CoreCfg, CoreServer, CoreStat, ListenerCfg, NetListener, Shutdown};
 use anydb_valkey_proto::{Error as RespError, RespDecoder};
-use anydb_valkey_server::{ValkeyAuth, ValkeyServer};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   net::current_net_core,
@@ -24,7 +22,7 @@ use hio::{
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{DEFAULT_USER, TENANT, USER, auth_with_limit, snapshot},
+  snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, USER, auth_with_limit, snapshot},
 };
 
 /// Grace period that keeps a session active between two commands.
@@ -54,7 +52,7 @@ fn idle_cfg() -> CoreCfg {
   }
 }
 
-fn auth_default_nopass() -> ValkeyAuth {
+fn auth_default_nopass() -> MockAuthPlane {
   let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
   let mut snapshot = snapshot(&[]);
   if let Some(role) = snapshot
@@ -68,7 +66,7 @@ fn auth_default_nopass() -> ValkeyAuth {
   auth
 }
 
-fn spawn_server(auth: Rc<ValkeyAuth>, cfg: CoreCfg) -> io::Result<ServerHandle> {
+fn spawn_server(auth: Rc<MockAuthPlane>, cfg: CoreCfg) -> io::Result<ServerHandle> {
   let listener = NetListener::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
@@ -77,7 +75,7 @@ fn spawn_server(auth: Rc<ValkeyAuth>, cfg: CoreCfg) -> io::Result<ServerHandle> 
   .map_err(io::Error::other)?;
   let addr = listener.tcp_addr().map_err(io::Error::other)?;
   let stop = Shutdown::new();
-  let server = ValkeyServer::from_shared(auth);
+  let server = MockServer::from_shared(auth);
   let hook = server.hook();
   let mut core =
     CoreServer::with_hook(listener, server, hook, cfg, stop.clone()).map_err(io::Error::other)?;

@@ -53,7 +53,7 @@ impl RecursiveRun {
 }
 
 /// Recursive CTE work-table iteration.
-pub struct RecursiveExec<B: KvClient = KvBackend> {
+pub struct RecursiveExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   seed: Box<PhysExec<B>>,
   step: Rc<RefCell<RecursiveStep>>,
@@ -146,7 +146,7 @@ pub enum PkKeySource {
 }
 
 /// Batched primary-key lookup join (`batch_get` in 256-row batches) over an inner [`TableStore`].
-pub struct PkLookupJoinExec<B: KvClient = KvBackend> {
+pub struct PkLookupJoinExec<B: KvClient = TiKvClient> {
   outer: Box<PhysExec<B>>,
   store: Box<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,

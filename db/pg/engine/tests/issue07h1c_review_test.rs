@@ -1,13 +1,14 @@
 //! `07h1c`: named-argument routing for routine-backed SRFs and system
 //! functions, privilege object checks and catalog vector subscripts.
 
-#![cfg(feature = "mock")]
+mod support;
 
 use std::{rc::Rc, str::from_utf8};
 
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, PgTenantAuth};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -19,7 +20,7 @@ fn sql<T>(out: PgResult<T>) -> Result<T, String> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
 }
 
-async fn exec(session: &mut EmbedSqlSession, text: &str) -> Result<(), String> {
+async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, text: &str) -> Result<(), String> {
   let abort = AbortSource::new();
   let token = abort.token();
   sql(
@@ -31,7 +32,7 @@ async fn exec(session: &mut EmbedSqlSession, text: &str) -> Result<(), String> {
 }
 
 async fn row_li(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   query: &str,
 ) -> Result<Vec<Vec<Option<String>>>, String> {
   let abort = AbortSource::new();
@@ -63,7 +64,10 @@ async fn row_li(
   )
 }
 
-async fn cell(session: &mut EmbedSqlSession, query: &str) -> Result<String, String> {
+async fn cell(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  query: &str,
+) -> Result<String, String> {
   Ok(
     row_li(session, query)
       .await?
@@ -76,7 +80,7 @@ async fn cell(session: &mut EmbedSqlSession, query: &str) -> Result<String, Stri
 }
 
 async fn login(
-  auth: &PgTenantAuth,
+  auth: &PgTenantAuth<MockTiKvClient>,
   tenant: &str,
   role: &str,
   db: &str,
@@ -98,8 +102,8 @@ async fn login(
     .map_err(|err| format!("{err:?}"))
 }
 
-async fn build() -> Result<EmbedSqlSession, String> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
+async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
   engine
     .seed("h1c", "h1c_db", "admin", TimeoutCeiling::default())
     .await

@@ -3,6 +3,7 @@
 #![cfg(feature = "pg_abi")]
 
 use super::*;
+use crate::support;
 
 #[cfg(feature = "pg_abi")]
 struct TempExtDir {
@@ -74,7 +75,7 @@ CREATE FUNCTION spi_eval_int(text) RETURNS int4 AS 'MODULE_PATHNAME', 'spi_eval_
     if let Some(dir) = &upstream {
       builder = builder.with_native_dir(dir).with_native_dir(dir.join("share"));
     }
-    let instance = builder.build().await?;
+    let instance = support::BuildMock::build_mock(builder).await?;
     let mut session = instance.session()?;
 
     // Direct CREATE FUNCTION ... LANGUAGE C

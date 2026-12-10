@@ -230,7 +230,7 @@ enum AggOut {
 
 
 /// Hash aggregation with grouping sets, exact `DISTINCT` and Grace spilling.
-pub struct AggregateExec<B: KvClient = KvBackend> {
+pub struct AggregateExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   group_col_li: Vec<usize>,

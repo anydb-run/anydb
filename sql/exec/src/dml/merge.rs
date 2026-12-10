@@ -87,7 +87,7 @@ struct MergeRow<'a> {
 }
 
 /// PG 19 `MERGE` executor.
-pub struct MergeExec<B: KvClient = KvBackend> {
+pub struct MergeExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   store: Rc<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,

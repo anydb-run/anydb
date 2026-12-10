@@ -1,8 +1,8 @@
 //! Transaction-scoped visibility of `CREATE FUNCTION` / `CREATE PROCEDURE`.
 
+mod support;
 use std::error;
 
-use anydb_pg_engine::AnyDbInstance;
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -27,7 +27,7 @@ fn function_sql(name: &str, value: i32) -> String {
 fn routine_ddl_rolls_back_with_transaction() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(session.execute("BEGIN").await)?;
@@ -45,7 +45,7 @@ fn routine_ddl_rolls_back_with_transaction() -> TestResult {
 fn routine_ddl_rolls_back_to_savepoint() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(session.execute("BEGIN").await)?;
@@ -64,7 +64,7 @@ fn routine_ddl_rolls_back_to_savepoint() -> TestResult {
 fn routine_ddl_commit_publishes_function() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(session.execute("BEGIN").await)?;
@@ -83,7 +83,7 @@ fn routine_ddl_commit_publishes_function() -> TestResult {
 fn routine_replace_rolls_back_to_savepoint() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(session.execute("BEGIN").await)?;
@@ -115,7 +115,7 @@ fn routine_replace_rolls_back_to_savepoint() -> TestResult {
 fn routine_replace_rollback_keeps_old_body() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(session.execute(&function_sql("txn_replace_fn", 1)).await)?;

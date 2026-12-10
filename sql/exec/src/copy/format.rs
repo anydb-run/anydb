@@ -49,7 +49,7 @@ pub struct CopyCfg {
 /// The payload is not owned by the operator: `run` borrows the caller's buffer
 /// and streams it one row at a time, so a large `COPY` never keeps a second
 /// copy of the input alive for the duration of the statement.
-pub struct CopyFromExec<B: KvClient = KvBackend> {
+pub struct CopyFromExec<B: KvClient = TiKvClient> {
   store: TableStore,
   txn: Rc<Mutex<SqlTxn<B>>>,
   cfg: CopyCfg,

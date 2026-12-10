@@ -7,7 +7,7 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId};
-use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   COUNTER_SHARD_CNT, CounterDelta, KeyValue, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType,
   ZAddCfg, ZItem, counter_shard_of, counter_slot_key, decode_meta, encode_meta, hash_meta_empty,

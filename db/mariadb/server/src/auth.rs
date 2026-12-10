@@ -13,7 +13,7 @@ use anydb_base::{
   AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, TenantId, TimeoutBudget,
 };
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_mariadb_proto::AuthPlugin;
 use anydb_tenant::{
   AuthLookup, ConnLeaseStore, TenantLoader, TenantPlane, TenantSnapshot, TiKvTenantStore,
@@ -48,10 +48,10 @@ pub struct MariaDbLogin {
 }
 
 /// Tenant loader and quota store bound to the shared KV backend.
-pub type MariaDbTenantStore<B = KvBackend> = TiKvTenantStore<B>;
+pub type MariaDbTenantStore<B = TiKvClient> = TiKvTenantStore<B>;
 
 /// Login plane bound to one static backend.
-pub type MariaDbAuthPlane<B = KvBackend> =
+pub type MariaDbAuthPlane<B = TiKvClient> =
   MariaDbAuth<MariaDbTenantStore<B>, MariaDbTenantStore<B>>;
 
 /// MariaDB login resolver and connection-slot accounting.

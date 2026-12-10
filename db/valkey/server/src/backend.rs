@@ -8,11 +8,7 @@ use anydb_base::{
 };
 use anydb_grpc::{GrpcCompression, GrpcCompressionCfg};
 pub use anydb_kv::TiKvClient;
-#[cfg(feature = "mock")]
-use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
-use anydb_kv::{KvBackend, KvClient, PdClient, connect_transport, resolve_keyspace};
-#[cfg(feature = "mock")]
-use anydb_tenant::TiKvTenantStore;
+use anydb_kv::{KvClient, PdClient, connect_transport, resolve_keyspace};
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_store::{Result as StoreResult, ValkeyKeyspace, ValkeyStore};
 use hio::{
@@ -129,52 +125,6 @@ pub(crate) struct TenantLuaState {
   pub(crate) last_sync_ms: u64,
 }
 
-/// Process-local shared mock storage handle for `anydbd --mock`.
-#[cfg(feature = "mock")]
-#[derive(Clone)]
-pub struct SharedMockValkey {
-  cluster: MockCluster,
-  keyspace_id: KeyspaceId,
-}
-
-#[cfg(feature = "mock")]
-impl Default for SharedMockValkey {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
-#[cfg(feature = "mock")]
-impl SharedMockValkey {
-  /// Allocates a fresh in-memory cluster holding a default Valkey keyspace.
-  #[must_use]
-  pub fn new() -> Self {
-    let cluster = MockCluster::new();
-    let meta = cluster.add_keyspace("valkey");
-    let raw_id = meta.id.unwrap_or(1).max(1);
-    let keyspace_id = KeyspaceId::new(raw_id.min(0x00FF_FFFF)).unwrap_or_default();
-    Self {
-      cluster,
-      keyspace_id,
-    }
-  }
-
-  /// Borrows the underlying shared mock cluster for failover and conflict tests.
-  #[must_use]
-  pub fn cluster(&self) -> &MockCluster {
-    &self.cluster
-  }
-
-  /// Builds the tenant control-plane store over this shared mock cluster.
-  #[must_use]
-  pub fn tenant_store(&self, prefix: &str) -> TiKvTenantStore<KvBackend> {
-    TiKvTenantStore::new(KvBackend::Mock(MockTiKvClient::new(
-      self.cluster.clone(),
-      KeyspaceCodec::new(self.keyspace_id, prefix),
-    )))
-  }
-}
-
 /// Connection parameters for wiring a real PD/TiKV cluster into [`ValkeyServer`].
 #[derive(Debug, Clone)]
 pub struct ValkeyTikvCfg {
@@ -284,7 +234,7 @@ pub async fn connect_tikv(cfg: &ValkeyTikvCfg) -> Result<ValkeyTikvConn> {
 /// The client is a static generic, so the wire and Lua paths call the concrete
 /// backend directly and never dispatch through a storage enum.
 #[derive(Clone)]
-pub(crate) struct ValkeyBackend<B: KvClient = KvBackend> {
+pub(crate) struct ValkeyBackend<B: KvClient = TiKvClient> {
   client: B,
   keyspace: ValkeyKeyspace,
   touched_db: RefCell<HashMap<TenantId, HashSet<u64>>>,
@@ -339,16 +289,10 @@ impl<B: KvClient> ValkeyBackend<B> {
   }
 }
 
-impl ValkeyBackend<KvBackend> {
+impl ValkeyBackend<TiKvClient> {
   /// Wraps one live TiKV client and keyspace codec.
   pub(crate) fn tikv(client: TiKvClient, keyspace: ValkeyKeyspace) -> Self {
-    Self::new(KvBackend::TiKv(client), keyspace)
-  }
-
-  /// Wraps one mock TiKV cluster client for in-memory integration tests.
-  #[cfg(feature = "mock")]
-  pub(crate) fn mock(client: MockTiKvClient, keyspace: ValkeyKeyspace) -> Self {
-    Self::new(KvBackend::Mock(client), keyspace)
+    Self::new(client, keyspace)
   }
 }
 
@@ -374,19 +318,7 @@ impl<B: KvClient> ValkeyServer<B> {
   }
 }
 
-impl ValkeyServer<KvBackend> {
-  /// Attaches a shared in-memory mock TiKV cluster scoped to `prefix`.
-  #[cfg(feature = "mock")]
-  #[must_use]
-  pub fn with_shared_mock(self, mock: &SharedMockValkey, prefix: &str) -> Self {
-    let client = MockTiKvClient::new(
-      mock.cluster.clone(),
-      KeyspaceCodec::new(mock.keyspace_id, prefix),
-    );
-    let keyspace = ValkeyKeyspace::new(mock.keyspace_id, prefix);
-    self.with_backend(KvBackend::Mock(client), keyspace)
-  }
-
+impl ValkeyServer<TiKvClient> {
   /// Attaches a live TiKV client scoped to `keyspace_id` and `prefix`.
   #[must_use]
   pub fn with_tikv_prefix(self, client: TiKvClient, keyspace_id: KeyspaceId, prefix: &str) -> Self {

@@ -7,6 +7,7 @@ use anydb_base::{ColId, SqlType, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_fts::TiKvGinStore;
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{
   EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
   parse_conninfo,
@@ -21,14 +22,17 @@ use anydb_pg_repl::{
   slot_key, snapshot_key,
 };
 use anydb_runtime::AnyDbConfig;
+use anydb_runtime_mock::mock_cdc_factory;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+
+use crate::{support, support::SimEngine};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Searches one committed GIN index through an independent snapshot.
 async fn gin_hit_li(
-  engine: &EngineCtx,
+  engine: &EngineCtx<MockTiKvClient>,
   parent_id: u64,
   col_id: ColId,
   query: &TsQuery,
@@ -48,11 +52,16 @@ async fn gin_hit_li(
 fn catalog_rows_support_lease_style_compare_and_put() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = EngineCtx::new_mock(&AnyDbConfig::default())?;
+    let engine = support::mock_engine(&AnyDbConfig::default())?;
     let (tenant, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut backend = engine.repl_backend(tenant.tenant_id.get(), database.db_id.get());
+    let mut backend = engine.repl_backend_with(
+      tenant.tenant_id.get(),
+      database.db_id.get(),
+      Some(mock_cdc_factory),
+      engine.sim_cluster().map(Rc::new),
+    );
     assert_eq!(backend.keyspace_id(), engine.keyspace.id().get());
     assert_eq!(backend.cluster_id(), 7);
     let key = b"repl/slot/s1";
@@ -97,7 +106,7 @@ fn cell_txt(row: &[Option<Vec<u8>>], idx: usize) -> String {
 }
 
 async fn run_sql(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
   let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);

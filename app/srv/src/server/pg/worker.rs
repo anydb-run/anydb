@@ -4,16 +4,16 @@ use core::{cell::RefCell, time::Duration};
 use std::{path::PathBuf, rc::Rc};
 
 use anydb::{
-  EmbedReplBackend, EmbedSqlSession, EngineCtx, PgTenantAuth,
+  CdcFeedSpi, EngineCtx, PgTenantAuth,
   cluster::{EmbedClusterHook, IdleDbAction},
   instance::{DEFAULT_TENANT, InvalidationRx},
 };
 use anydb_base::{DatabaseId, EngineKind, TenantId};
+use anydb_kv::{GcPd, KvClient};
 use anydb_net::{
   CancelRegistry, CoreStat as ServerStat, Shutdown, TlsAcceptorSlot, TlsMode, TlsSource,
 };
 use anydb_pg_net::{Listener, NetCfg};
-use anydb_pg_repl::PgReplService;
 use anydb_pg_server::{
   CancelCfg, IdleCancelMap, IdleSweepSlot, Server, ServerCfg, idle_cancel_map,
 };
@@ -30,14 +30,11 @@ use crate::{
   config::DaemonCfg,
   error::{Error, Result},
   net_tune::tune_tcp,
-  server::{bootstrap::await_listener_li, generic::spawn_module_listener_li, scope::ModuleScope},
+  server::{bootstrap::await_listener_li, generic::ModuleListener, scope::ModuleScope},
 };
 
 /// Direct TLS ALPN identifier mandated by PostgreSQL 17 and later.
 const POSTGRES_ALPN: &[u8] = b"postgresql";
-
-/// Concrete session server of one SQL worker core.
-type TikvServer = Server<EmbedSqlSession, PgReplService<EmbedReplBackend>, PgTenantAuth>;
 
 /// Cross-core database-session count or forced-termination request.
 pub(super) struct PeerDbReq {
@@ -54,13 +51,17 @@ pub(super) struct PeerDbBus {
 }
 
 /// Everything one SQL worker core needs to bind and serve.
-pub(super) struct WorkerCtx {
+pub(super) struct WorkerCtx<B, M, O, H>
+where
+  B: KvClient,
+  M: ModuleListener,
+{
   /// Daemon configuration.
   pub(super) cfg: DaemonCfg,
   /// Engine of this worker core.
-  pub(super) engine: Rc<EngineCtx>,
+  pub(super) engine: Rc<EngineCtx<B>>,
   /// Login resolver of this worker core.
-  pub(super) auth: PgTenantAuth,
+  pub(super) auth: PgTenantAuth<B>,
   /// Zero-based worker core index shared by every engine of this core.
   pub(super) worker_core_id: u32,
   /// Plaintext listener configuration.
@@ -85,10 +86,24 @@ pub(super) struct WorkerCtx {
   pub(super) peer_db: Option<PeerDbBus>,
   /// First worker core owns the local socket and the admin endpoint.
   pub(super) is_first: bool,
+  /// Session opener factory of this engine.
+  pub(super) opener: O,
+  /// Cluster hook factory binding the CDC source of this engine.
+  pub(super) hook: H,
+  /// Listener assembly of the remaining enabled engine modules.
+  pub(super) module: M,
 }
 
 /// Serves one SQL worker core's listeners.
-pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
+pub(super) async fn serve_worker<B, S, G, M, O, H>(ctx: WorkerCtx<B, M, O, H>) -> Result<()>
+where
+  B: KvClient + 'static,
+  S: CdcFeedSpi + 'static,
+  G: GcPd + 'static,
+  M: ModuleListener,
+  O: Fn(Rc<EngineCtx<B>>) -> TikvOpener<B, S, G>,
+  H: Fn(Rc<EngineCtx<B>>) -> EmbedClusterHook<B, S>,
+{
   let WorkerCtx {
     cfg,
     engine,
@@ -105,6 +120,9 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     inv,
     peer_db,
     is_first,
+    opener,
+    hook,
+    module,
   } = ctx;
   let core = current_net_core();
   let mut handle_li = Vec::new();
@@ -219,13 +237,13 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
       }
     };
     let plain_core = plain_cancel.core;
-    let plain_hook = EmbedClusterHook::new(Rc::clone(&engine)).with_cancel_core(plain_core);
+    let plain_hook = hook(Rc::clone(&engine)).with_cancel_core(plain_core);
     let plain_hook = if notify {
       plain_hook
     } else {
       plain_hook.without_notify()
     };
-    let server = TikvServer::new(
+    let server = Server::new(
       server_cfg(&cfg, engine.node_id),
       auth.clone(),
       Some(plain_cancel),
@@ -235,12 +253,12 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     .with_idle_cancel(Rc::clone(&idle_cancel), idle_sweep.clone())
     .with_cluster_hook(plain_hook);
     stat_li.borrow_mut().push(server.stat());
-    let opener = TikvOpener::new(Rc::clone(&engine));
+    let plain_opener = opener(Rc::clone(&engine));
     let plain_stop = stop.clone();
     let task_stop = stop.clone();
     handle_li.push(spawn_local(async move {
       let result = server
-        .run(listener, plain_stop, opener)
+        .run(listener, plain_stop, plain_opener)
         .await
         .map_err(|err| Error::Server(err.to_string()));
       if result.is_err() {
@@ -252,15 +270,16 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
 
   // Every other enabled engine shares this worker core's event loop and the
   // core's explicit worker index, so their lease slots stay disjoint from PG.
-  match spawn_module_listener_li(
-    &cfg,
-    &scope,
-    engine.node_id,
-    worker_core_id,
-    &stop,
-    &stat_li,
-  )
-  .await
+  match module
+    .spawn_li(crate::server::generic::ModuleCoreCtx {
+      cfg: &cfg,
+      scope: &scope,
+      node_id: engine.node_id,
+      core_id: worker_core_id,
+      stop: &stop,
+      stat_li: &stat_li,
+    })
+    .await
   {
     Ok(handle_li_extra) => handle_li.extend(handle_li_extra),
     Err(err) => {
@@ -283,7 +302,7 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
       }
     };
     let tls_core = tls_cancel.core;
-    let tls_server = TikvServer::new(
+    let tls_server = Server::new(
       ServerCfg {
         tls_mode: TlsMode::Require,
         ..tls_server_cfg
@@ -295,12 +314,12 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     .with_cancel_registry(registry.clone())
     .with_idle_cancel(Rc::clone(&idle_cancel), idle_sweep.clone())
     .with_cluster_hook(
-      EmbedClusterHook::new(Rc::clone(&engine))
+      hook(Rc::clone(&engine))
         .with_cancel_core(tls_core)
         .without_notify(),
     );
     stat_li.borrow_mut().push(tls_server.stat());
-    let tls_opener = TikvOpener::new(Rc::clone(&engine));
+    let tls_opener = opener(Rc::clone(&engine));
     let tls_stop = stop.clone();
     let task_stop = stop.clone();
     handle_li.push(spawn_local(async move {
@@ -327,6 +346,8 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     let uds_registry = registry.clone();
     let uds_idle_cancel = Rc::clone(&idle_cancel);
     let uds_idle_sweep = idle_sweep.clone();
+    let uds_opener = opener(Rc::clone(&engine));
+    let uds_hook = hook(Rc::clone(&engine));
     let task_stop = stop.clone();
     handle_li.push(spawn_local(async move {
       let result = serve_uds(UdsCtx {
@@ -340,6 +361,8 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
         registry: uds_registry,
         idle_cancel: uds_idle_cancel,
         idle_sweep: uds_idle_sweep,
+        opener: uds_opener,
+        hook: uds_hook,
       })
       .await;
       if result.is_err() {
@@ -353,13 +376,18 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
 }
 
 /// Inputs of the optional PostgreSQL Unix-socket server.
-struct UdsCtx {
+struct UdsCtx<B, S, G>
+where
+  B: KvClient,
+  S: CdcFeedSpi,
+  G: GcPd,
+{
   /// Daemon configuration.
   cfg: DaemonCfg,
   /// Engine of the first worker core.
-  engine: Rc<EngineCtx>,
+  engine: Rc<EngineCtx<B>>,
   /// Login resolver of the first worker core.
-  auth: PgTenantAuth,
+  auth: PgTenantAuth<B>,
   /// Local socket path.
   path: PathBuf,
   /// Shutdown latch.
@@ -374,10 +402,19 @@ struct UdsCtx {
   idle_cancel: IdleCancelMap,
   /// Idle sweep wakers shared with the TCP listeners of the same worker core.
   idle_sweep: IdleSweepSlot,
+  /// Session opener of the local socket.
+  opener: TikvOpener<B, S, G>,
+  /// Cluster hook of the local socket.
+  hook: EmbedClusterHook<B, S>,
 }
 
 /// Serves the optional PostgreSQL Unix socket on its own server instance.
-async fn serve_uds(ctx: UdsCtx) -> Result<()> {
+async fn serve_uds<B, S, G>(ctx: UdsCtx<B, S, G>) -> Result<()>
+where
+  B: KvClient + 'static,
+  S: CdcFeedSpi + 'static,
+  G: GcPd + 'static,
+{
   let UdsCtx {
     cfg,
     engine,
@@ -389,6 +426,8 @@ async fn serve_uds(ctx: UdsCtx) -> Result<()> {
     registry,
     idle_cancel,
     idle_sweep,
+    opener,
+    hook,
   } = ctx;
   let core = current_net_core();
   let mut local_cfg = server_cfg(&cfg, engine.node_id);
@@ -401,17 +440,12 @@ async fn serve_uds(ctx: UdsCtx) -> Result<()> {
   let listener = Listener::bind_uds(core, path, net_cfg).map_err(Error::PgNet)?;
   // The plain TCP listener of this engine is the primary one, so the local
   // socket only contributes a cancel listener.
-  let server = TikvServer::new(local_cfg, auth, Some(cancel))
+  let server = Server::new(local_cfg, auth, Some(cancel))
     .map_err(|err| Error::Server(err.to_string()))?
     .with_cancel_registry(registry)
     .with_idle_cancel(idle_cancel, idle_sweep)
-    .with_cluster_hook(
-      EmbedClusterHook::new(Rc::clone(&engine))
-        .with_cancel_core(cancel_core)
-        .without_notify(),
-    );
+    .with_cluster_hook(hook.with_cancel_core(cancel_core).without_notify());
   stat_li.borrow_mut().push(server.stat());
-  let opener = TikvOpener::new(engine);
   server
     .run(listener, stop, opener)
     .await
@@ -419,7 +453,10 @@ async fn serve_uds(ctx: UdsCtx) -> Result<()> {
 }
 
 /// Builds one worker core's tenant login resolver.
-pub(super) fn auth_of(engine: &Rc<EngineCtx>, core_id: u32) -> Result<PgTenantAuth> {
+pub(super) fn auth_of<B: KvClient>(
+  engine: &Rc<EngineCtx<B>>,
+  core_id: u32,
+) -> Result<PgTenantAuth<B>> {
   PgTenantAuth::new(Rc::clone(engine), core_id, Some(DEFAULT_TENANT))
     .map_err(|err| Error::Server(err.to_string()))
 }

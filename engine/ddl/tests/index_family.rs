@@ -1,4 +1,5 @@
 //! Index-family dispatch: HNSW, GIN and definition fencing.
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 
 mod common;
 
@@ -11,7 +12,6 @@ use anydb_ddl::{
 use anydb_fts::{GinConfig, ShardedGin, TiKvGinStore};
 use anydb_fts_core::TsQuery;
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, VectorMetric};
-use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_store::TableStore;
 use common::{TestResult, abort_token, backend, begin, row_a, row_n, seed_parent, table_meta};
 use hio::MockRuntime;

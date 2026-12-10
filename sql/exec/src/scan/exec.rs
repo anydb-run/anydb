@@ -11,7 +11,7 @@ type KeyPair = (Vec<u8>, Vec<u8>);
 type EpochSource<B> = (Rc<Mutex<SqlTxn<B>>>, i64, Option<anydb_base::ScopeId>);
 
 /// One static scan source.
-pub enum ScanExec<B: KvClient = KvBackend> {
+pub enum ScanExec<B: KvClient = TiKvClient> {
   /// TiKV coprocessor DAG pull.
   Dag(TiKvDagExec<B>),
   /// Transactional table scan backed by `TableStore` (observes local overlay).
@@ -150,7 +150,7 @@ impl<B: KvClient> ExecutorMeta for ScanExec<B> {
 /// never materialises the whole table and a `LIMIT` above it stops pulling
 /// early. Rows beyond [`DEFAULT_CHUNK_ROW_CNT`] are buffered and emitted batch
 /// by batch; once a stream is exhausted the next configured range is opened.
-pub struct TiKvDagExec<B: KvClient = KvBackend> {
+pub struct TiKvDagExec<B: KvClient = TiKvClient> {
   client: Rc<CoprClient<B>>,
   cop_cache: bool,
   read_mode: ReadMode,
@@ -685,7 +685,7 @@ fn record_dag_stat<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Direct point or batch point lookup with residual filtering and row locks.
-pub struct PointGetExec<B: KvClient = KvBackend> {
+pub struct PointGetExec<B: KvClient = TiKvClient> {
   store: TableStore,
   txn: Rc<Mutex<SqlTxn<B>>>,
   handle_li: Vec<Handle>,

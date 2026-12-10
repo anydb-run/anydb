@@ -42,7 +42,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Shared state of one admin listener task set.
-pub(crate) struct AdminState {
+pub struct AdminState {
   /// Metrics snapshot of the topology.
   snapshot: Rc<RefCell<MetricsSnapshot>>,
   /// Fallback runtime metrics of the admin core.
@@ -61,7 +61,7 @@ pub(crate) struct AdminState {
 
 impl AdminState {
   /// Builds admin state from per-core handles.
-  pub(crate) fn new(
+  pub fn new(
     snapshot: Rc<RefCell<MetricsSnapshot>>,
     metrics: Option<Rc<RuntimeMetric>>,
     stat_li: Option<Rc<RefCell<Vec<ServerStat>>>>,
@@ -110,7 +110,7 @@ impl Drop for ActiveGuard {
 /// # Errors
 ///
 /// Returns a bind, accept, read or write failure.
-pub(crate) async fn serve_with_report_and_usage(
+pub async fn serve_with_report_and_usage(
   addr: SocketAddr,
   state: AdminState,
   stop: Shutdown,

@@ -7,7 +7,8 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
-use anydb_kv::{KvError, MockCluster, MockTiKvClient, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv::{KvError, TxnCfg, TxnMode};
+use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
   Error, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem, ZRangeBy, ZRangeCfg,
   ZScoreBound, decode_meta, encode_meta, meta_key, version_end, zset_sortable_decode,
@@ -634,7 +635,7 @@ fn del_conflicts_with_a_held_shared_writer_lock() {
   f.seed_shard(version, 0, 100);
   let codec = f.cluster.codec("anydb").unwrap();
   let guard_key = meta_key(tenant(), db(), b"z");
-  let mut guard = block_on(TiKvTxn::begin_mock(
+  let mut guard = block_on(begin_mock(
     f.cluster.clone(),
     codec,
     TxnCfg {

@@ -26,11 +26,6 @@ use crate::{
   error::{KvError, KvResult},
   real::TiKvClient,
 };
-#[cfg(feature = "mock")]
-use crate::{
-  keyspace::KeyspaceCodec,
-  mock::{MockCluster, MockTiKvClient},
-};
 
 /// Commit shape chosen at commit time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,35 +496,5 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
   /// Publishes the current primary to the heartbeat task.
   fn sync_primary(&self) {
     *self.primary_cell.borrow_mut() = self.state.primary.clone();
-  }
-}
-
-#[cfg(feature = "mock")]
-impl TiKvTxn<MockTiKvClient> {
-  /// Starts a deterministic in-memory transaction over a shared cluster.
-  pub async fn begin_mock(
-    cluster: MockCluster,
-    keyspace: KeyspaceCodec,
-    cfg: TxnCfg,
-    budget: TimeoutBudget,
-  ) -> KvResult<Self> {
-    Self::begin_mock_at(cluster, keyspace, cfg, budget, 0).await
-  }
-
-  /// Starts a deterministic in-memory transaction at an explicit `start_ts`.
-  pub async fn begin_mock_at(
-    cluster: MockCluster,
-    keyspace: KeyspaceCodec,
-    cfg: TxnCfg,
-    budget: TimeoutBudget,
-    start_ts: u64,
-  ) -> KvResult<Self> {
-    Self::begin_at(
-      MockTiKvClient::new(cluster, keyspace),
-      cfg,
-      budget,
-      start_ts,
-    )
-    .await
   }
 }

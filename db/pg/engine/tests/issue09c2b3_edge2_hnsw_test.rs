@@ -4,10 +4,12 @@
 //! mutations reach the index only after the owning transaction commits, and a
 //! nested routine or trigger write is rejected inside an explicit block.
 
+mod support;
 use std::{error, rc::Rc, thread::Builder};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -32,8 +34,8 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn spi_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn spi_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("edge2", "edge2_db", "edge2_user", TimeoutCeiling::default())
     .await?;
@@ -42,8 +44,14 @@ async fn spi_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
 }
 
 /// Opens two sessions over one engine so their transactions can interleave.
-async fn spi_session_pair() -> Result<(EmbedSqlSession, EmbedSqlSession), Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn spi_session_pair() -> Result<
+  (
+    EmbedSqlSession<MockTiKvClient>,
+    EmbedSqlSession<MockTiKvClient>,
+  ),
+  Box<dyn error::Error>,
+> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("edge2", "edge2_db", "edge2_user", TimeoutCeiling::default())
     .await?;
@@ -53,7 +61,10 @@ async fn spi_session_pair() -> Result<(EmbedSqlSession, EmbedSqlSession), Box<dy
   Ok((writer, observer))
 }
 
-async fn run_spi(session: &mut EmbedSqlSession, sql: &str) -> Result<(), Box<dyn error::Error>> {
+async fn run_spi(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  sql: &str,
+) -> Result<(), Box<dyn error::Error>> {
   session
     .execute_simple(sql, TimeoutBudget::empty(), &AbortSource::new().token())
     .await
@@ -62,7 +73,7 @@ async fn run_spi(session: &mut EmbedSqlSession, sql: &str) -> Result<(), Box<dyn
 }
 
 /// Creates the extension and an HNSW-indexed table shared by several cases.
-async fn hnsw_table(session: &mut EmbedSqlSession, table: &str) -> TestResult {
+async fn hnsw_table(session: &mut EmbedSqlSession<MockTiKvClient>, table: &str) -> TestResult {
   run_spi(session, "CREATE EXTENSION IF NOT EXISTS vector").await?;
   run_spi(
     session,
@@ -79,7 +90,7 @@ async fn hnsw_table(session: &mut EmbedSqlSession, table: &str) -> TestResult {
 
 /// Ids returned by an approximate nearest-neighbour probe.
 async fn ann_id_li(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   table: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let budget = TimeoutBudget::empty();

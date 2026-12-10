@@ -4,22 +4,20 @@ mod support;
 
 use std::time::Duration;
 
-use anydb::{
-  EmbedSqlSession,
-  cluster::{EmbedCancelListener, EmbedNotifyListener},
-};
+use anydb::cluster::{EmbedCancelListener, EmbedNotifyListener};
 use anydb_base::TimeoutBudget;
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_pg_server::cluster::{CancelListenerSpi, NotifyListenerSpi};
+use anydb_runtime_mock::mock_cdc_factory;
 use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime};
 use hio::{join, time::sleep};
 use support::{NodeSet, exec, on_test_stack, scalar};
 
 /// Opens one superuser session for administrative statements.
-fn admin_session(set: &NodeSet, index: usize) -> EmbedSqlSession {
+fn admin_session(set: &NodeSet, index: usize) -> support::MockSession {
   let mut auth = set.auth.clone();
   auth.is_superuser = true;
-  EmbedSqlSession::new(set.node(index), auth)
+  support::MockSession::new(set.node(index), auth)
 }
 
 #[test]
@@ -32,7 +30,7 @@ fn listen_notify_reaches_a_remote_node() -> TestResult {
       let mut sender = set.session(0);
       exec(&mut listener_sess, "LISTEN verify_chan").await?;
       set.reload_all().await?;
-      let mut listener = EmbedNotifyListener::new(set.node(1));
+      let mut listener = EmbedNotifyListener::with_cdc_factory(set.node(1), Some(mock_cdc_factory));
       listener
         .poll()
         .await

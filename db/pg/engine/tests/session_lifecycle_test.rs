@@ -1,9 +1,10 @@
 //! Idle-dehydration preconditions of the embedded session.
 
+mod support;
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -19,7 +20,7 @@ fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> 
 fn dehydration_requires_a_stateless_idle_session() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;

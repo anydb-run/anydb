@@ -24,6 +24,7 @@ use std::{
 
 use anydb::{EmbedSqlSession, QueryOutcome, own_output};
 use anydb_base::TimeoutBudget;
+use anydb_kv::KvClient;
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{CopyOutStep, ExecOutput, PgResult, SqlSessionSpi};
 use hio::sync::AbortSource;
@@ -128,7 +129,10 @@ pub fn text_row_li_of(row_li: &[Row]) -> Vec<TextRow> {
 /// # Errors
 ///
 /// Returns the PostgreSQL diagnostic of the failed statement.
-pub async fn execute(session: &mut EmbedSqlSession, sql: &str) -> PgResult<QueryOutcome> {
+pub async fn execute<B: KvClient>(
+  session: &mut EmbedSqlSession<B>,
+  sql: &str,
+) -> PgResult<QueryOutcome> {
   let abort = AbortSource::new();
   let token = abort.token();
   let out_li = session

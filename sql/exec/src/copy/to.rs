@@ -3,7 +3,7 @@
 /// Each output row carries the formatted frame of one input chunk, so a front
 /// end can stream a large relation without the executor ever materializing the
 /// whole table or its formatted text at once.
-pub struct CopyToExec<B: KvClient = KvBackend> {
+pub struct CopyToExec<B: KvClient = TiKvClient> {
   input: Box<PhysExec<B>>,
   format: CopyFormat,
   delimiter: u8,

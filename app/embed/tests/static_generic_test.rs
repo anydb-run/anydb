@@ -9,22 +9,24 @@ use std::{any::type_name, error, rc::Rc};
 use anydb::{
   AnyDbConfig, AnyDbInstance, CdcFactory, CdcFeedSpi, ClusterRuntimeOf, EmbedReplBackend,
   EmbedSqlSession, EngineCtx, KeyspaceSetOf, PgTenantAuth, SessionHandle, TikvOpener,
-  mariadb_server, runtime::FeedKind, session_identity,
+  mariadb_server, runtime::GrpcFeed, session_identity,
 };
 use anydb_base::{
   DatabaseId, EngineKind, RoleId, RoleScope, SqlDiag, TenantId, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv::{MockCluster, MockTiKvClient, TikvCluster};
+use anydb_kv::TikvCluster;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_mariadb_server::{
-  MariaDbAuth, MariaDbServer, MariaDbSession, MariaDbTenantStore, engine::MariaDbEngine,
+  MariaDbAuthPlane, MariaDbServer, MariaDbSession, MariaDbTenantStore, engine::MariaDbEngine,
   execute_sql,
 };
 use anydb_net::Shutdown;
+use anydb_runtime_mock::MockCdcFeed;
 use anydb_tenant::TiKvTenantStore;
 use anydb_valkey_server::{
-  SessionControl, ValkeyAuth, ValkeyBootstrapReq, ValkeyServer, ValkeySession, ValkeyTenantStore,
-  bootstrap_default_valkey,
+  SessionControl, ValkeyAuthPlane, ValkeyBootstrapReq, ValkeyServer, ValkeySession,
+  ValkeyTenantStore, bootstrap_default_valkey,
 };
 use hio::{MockRuntime, buf::LocalBufMut, sync::AbortSource};
 
@@ -63,7 +65,8 @@ fn facade_exports_static_generic_seams() {
   let _ = type_name::<ClusterRuntimeOf<TikvCluster>>();
   let _ = type_name::<KeyspaceSetOf<TikvCluster>>();
   let _: Option<CdcFactory<MockTiKvClient>> = None;
-  let _ = assert_feed::<FeedKind> as fn();
+  let _ = assert_feed::<GrpcFeed> as fn();
+  let _ = assert_feed::<MockCdcFeed> as fn();
 }
 
 #[test]
@@ -78,7 +81,8 @@ fn facade_runs_mariadb_sql_over_the_simulator() -> TestResult {
       MariaDbEngine::try_from_backend(catalog_client, auto_client).expect("static generic engine");
     let tenant_store: MariaDbTenantStore<MockTiKvClient> =
       TiKvTenantStore::new(MockTiKvClient::new(cluster, codec));
-    let auth = MariaDbAuth::with_tikv_node(4, tenant_store, 1, 0).expect("static generic auth");
+    let auth = MariaDbAuthPlane::<MockTiKvClient>::with_tikv_node(4, tenant_store, 1, 0)
+      .expect("static generic auth");
     let engine = Rc::new(engine);
     let server: MariaDbServer<MockTiKvClient> =
       mariadb_server(auth).with_engine(Rc::clone(&engine));
@@ -128,7 +132,8 @@ fn facade_runs_valkey_set_and_get() -> TestResult {
     bootstrap_default_valkey(&store, &bootstrap, &Shutdown::new())
       .await
       .expect("valkey bootstrap");
-    let auth = ValkeyAuth::with_tikv_node(8, store, 1, 0).expect("static generic auth");
+    let auth = ValkeyAuthPlane::<MockTiKvClient>::with_tikv_node(8, store, 1, 0)
+      .expect("static generic auth");
     let server: ValkeyServer<MockTiKvClient> = ValkeyServer::with_auth(auth).with_backend_prefix(
       MockTiKvClient::new(cluster, codec),
       keyspace_id,
@@ -203,7 +208,7 @@ fn facade_runs_pg_session_and_generic_opener() -> TestResult {
     assert_eq!(out.row_li.len(), 1);
     assert_eq!(out.row_li[0][0].as_deref(), Some(b"1".as_slice()));
 
-    let mut opener: TikvOpener<MockTiKvClient, FeedKind, MockCluster> =
+    let mut opener: TikvOpener<MockTiKvClient, MockCdcFeed, MockCluster> =
       TikvOpener::with_cdc_and_gc(Rc::clone(&engine), None, Some(Rc::new(cluster.clone())));
     let opened = opener.open_session(&identity, true).await.map_err(pg_err)?;
     assert_eq!(opened.auth().role_name.as_str(), "root");
@@ -218,5 +223,5 @@ fn facade_exports_generic_engine_handles() {
   let _: Option<EmbedSqlSession<MockTiKvClient>> = None;
   let _: Option<PgTenantAuth<MockTiKvClient>> = None;
   let _: Option<EmbedReplBackend<MockTiKvClient>> = None;
-  let _: Option<AnyDbInstance<MockTiKvClient, FeedKind>> = None;
+  let _: Option<AnyDbInstance<MockTiKvClient, GrpcFeed>> = None;
 }

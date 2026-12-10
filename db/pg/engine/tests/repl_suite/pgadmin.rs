@@ -1,10 +1,11 @@
 use super::*;
+use crate::support;
 
 #[test]
 fn pgadmin_catalog_surfaces_publication_subscription_and_trigger() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;

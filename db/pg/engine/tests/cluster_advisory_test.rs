@@ -1,6 +1,7 @@
 //! Advisory-lock, cancel, notification and shutdown behaviour of the cluster
 //! session lifecycle.
 
+mod support;
 use std::{
   error,
   rc::Rc,
@@ -11,8 +12,9 @@ use std::{
 use anydb_base::{LeaseOwnerId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal};
 use anydb_engine_spi::SessionIdentity;
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{
-  AnyDbInstance, EmbedSqlSession, EngineCtx, QueryOutcome,
+  EmbedSqlSession, EngineCtx, QueryOutcome,
   auth::auth_lookup,
   cluster::{EmbedCancelListener, EmbedNotifyListener},
   own_output,
@@ -21,8 +23,10 @@ use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{BindReq, ExecOutput, PgResult, SqlSessionSpi};
 use anydb_pg_server::cluster::{CancelListenerSpi, NotifyListenerSpi};
 use anydb_runtime::AnyDbConfig;
+use anydb_runtime_mock::mock_cdc_factory;
 use hio::{MockRuntime, time::sleep};
 use hio_sync::AbortSource;
+use support::SimEngine;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type TaskResult = Result<(), Box<dyn error::Error>>;
@@ -42,7 +46,10 @@ where
     .map_err(Into::into)
 }
 
-async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOutcome, Box<PgDiag>> {
+async fn try_exec(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  query: &str,
+) -> Result<QueryOutcome, Box<PgDiag>> {
   let abort = AbortSource::new();
   let token = abort.token();
   let budget = session.budget_at(Instant::now());
@@ -55,7 +62,7 @@ async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOut
   )
 }
 
-async fn exec(session: &mut EmbedSqlSession, query: &str) -> TaskResult {
+async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, query: &str) -> TaskResult {
   try_exec(session, query)
     .await
     .map(|_| ())
@@ -63,7 +70,7 @@ async fn exec(session: &mut EmbedSqlSession, query: &str) -> TaskResult {
 }
 
 async fn query_text(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   query: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let out = try_exec(session, query)
@@ -85,7 +92,10 @@ fn cell(res: &QueryOutcome, row: usize, col: usize) -> String {
     .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned())
 }
 
-fn session_for(engine: &Rc<EngineCtx>, auth: SessionIdentity) -> EmbedSqlSession {
+fn session_for(
+  engine: &Rc<EngineCtx<MockTiKvClient>>,
+  auth: SessionIdentity,
+) -> EmbedSqlSession<MockTiKvClient> {
   EmbedSqlSession::new(Rc::clone(engine), auth)
 }
 
@@ -95,7 +105,7 @@ fn multi_call_advisory_expression_holds_every_key() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let engine = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let engine = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = engine
         .seed("multi_t", "multi_db", "multi_u", TimeoutCeiling::default())
         .await?;
@@ -123,7 +133,7 @@ fn big_and_pair_key_spaces_do_not_collide_end_to_end() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let engine = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let engine = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = engine
         .seed("space_t", "space_db", "space_u", TimeoutCeiling::default())
         .await?;
@@ -183,7 +193,7 @@ fn xact_lock_survives_until_commit_is_durable() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let engine = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let engine = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = engine
         .seed("xact_t", "xact_db", "xact_u", TimeoutCeiling::default())
         .await?;
@@ -231,7 +241,7 @@ fn xact_lock_is_released_after_rollback() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let engine = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let engine = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = engine
         .seed("rb_t", "rb_db", "rb_u", TimeoutCeiling::default())
         .await?;
@@ -279,8 +289,8 @@ fn blocking_advisory_lock_waits_for_a_remote_node() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("block_t", "block_db", "block_u", TimeoutCeiling::default())
         .await?;
@@ -322,7 +332,7 @@ fn disconnecting_a_session_releases_its_advisory_locks() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let engine = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let engine = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = engine
         .seed("drop_t", "drop_db", "drop_u", TimeoutCeiling::default())
         .await?;
@@ -351,7 +361,7 @@ fn notify_isolated_between_tenant_and_database() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let engine = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let engine = Rc::new(support::mock_engine(&cfg)?);
       let (tenant_a, db_a, role_a) = engine
         .seed("iso_ta", "iso_da", "iso_ua", TimeoutCeiling::default())
         .await?;
@@ -390,14 +400,15 @@ fn disconnected_sender_still_suppresses_local_echo() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let engine = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let engine = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = engine
         .seed("echo_t", "echo_db", "echo_u", TimeoutCeiling::default())
         .await?;
       let auth = auth_lookup(tenant, db, role).identity;
       let mut listener_sess = session_for(&engine, auth.clone());
       exec(&mut listener_sess, "LISTEN echo_chan").await?;
-      let mut listener = EmbedNotifyListener::new(Rc::clone(&engine));
+      let mut listener =
+        EmbedNotifyListener::with_cdc_factory(Rc::clone(&engine), Some(mock_cdc_factory));
       listener.poll().await?;
 
       let mut sender = session_for(&engine, auth);
@@ -424,8 +435,8 @@ fn remote_cancel_aborts_an_in_flight_query() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let (tenant, db, role) = node_a
         .seed(
           "flight_t",
@@ -488,8 +499,8 @@ fn remote_terminate_marks_the_session_permanently() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("term2_t", "term2_db", "term2_u", TimeoutCeiling::default())
         .await?;
@@ -551,7 +562,7 @@ fn extended_query_runs_the_cluster_hooks_and_restores_idle() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let engine = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let engine = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, mut role) = engine
         .seed(
           "portal_t",
@@ -632,7 +643,7 @@ fn extended_query_runs_the_cluster_hooks_and_restores_idle() -> TestResult {
         "an error must still restore the idle state"
       );
 
-      let peer = Rc::new(engine.clone_mock(&cfg)?);
+      let peer = Rc::new(engine.clone_core(&cfg)?);
       peer.publish_node_lease(budget).await?;
       engine.refresh_cluster_view(budget).await?;
       let peer_pid = peer.node_pid();
@@ -680,7 +691,7 @@ fn pre_aborted_extended_portal_trips_query_canceled() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let engine = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let engine = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = engine
         .seed("pre_t", "pre_db", "pre_u", TimeoutCeiling::default())
         .await?;
@@ -721,7 +732,7 @@ fn clean_instance_shutdown_releases_the_node_lease() -> TestResult {
   on_test_stack(|| {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
-      let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+      let instance = support::new_instance(AnyDbConfig::default()).await?;
       let engine = instance.engine_handle();
       let node = u64::from(engine.node_id);
       engine.publish_node_lease(TimeoutBudget::empty()).await?;

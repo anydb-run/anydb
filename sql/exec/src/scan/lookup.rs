@@ -41,7 +41,7 @@ impl BoundedDedupe {
 }
 
 /// Streaming index side of a two-stage lookup.
-struct IndexSide<B: KvClient = KvBackend> {
+struct IndexSide<B: KvClient = TiKvClient> {
   spec: IndexSpec,
   meta: anydb_catalog::IndexMeta,
   pk_col_li: Vec<ColId>,
@@ -234,7 +234,7 @@ impl<B: KvClient> IndexSide<B> {
 /// stream key-only index pages itself. Streamed pages ramp their size, dedupe
 /// handles in a bounded window and yield one bounded table batch per pull, so a
 /// large index never materializes every handle before the first row appears.
-pub struct IndexLookUpExec<B: KvClient = KvBackend> {
+pub struct IndexLookUpExec<B: KvClient = TiKvClient> {
   store: Box<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,
   handle_li: Vec<Handle>,

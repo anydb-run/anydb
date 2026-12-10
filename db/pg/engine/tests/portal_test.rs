@@ -1,14 +1,17 @@
 //! Extended-protocol portal limits and command/rowset separation.
 
+mod support;
 use std::{error, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
 use anydb_plugin_spi::{PgPlugin, PluginFuncDef, PluginHost, PluginManifest};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+
+use crate::support::BuildMock as _;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -59,7 +62,7 @@ fn portal_stream_errors_and_extension_spi_keep_txn_clean() -> TestResult {
   rt.block_on(async {
     let instance = AnyDbInstance::builder(AnyDbConfig::default())
       .with_auto_plugin(PortalSpiPlugin)
-      .build()
+      .build_mock()
       .await?;
     let engine = instance.engine_handle();
     let (tenant, database, role) = engine
@@ -231,7 +234,7 @@ fn portal_stream_errors_and_extension_spi_keep_txn_clean() -> TestResult {
 fn zero_max_row_means_unlimited_not_empty() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -282,7 +285,7 @@ fn zero_max_row_means_unlimited_not_empty() -> TestResult {
 fn command_after_select_does_not_reuse_columns() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -315,7 +318,7 @@ fn portal_streams_incrementally_and_sync_respects_explicit_txn() -> TestResult {
   use anydb_pg_proto::TransactionStatus;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;

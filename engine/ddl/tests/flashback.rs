@@ -11,9 +11,8 @@ use anydb_ddl::{
   Result as DdlResult,
 };
 use anydb_index::{Handle, IndexEntry, IndexSpec, ScalarValue};
-use anydb_kv::{
-  GcBarrier, GcCoordinator, GcPd, GcState, KvResult, MockCluster, TxnSafePointAdvance,
-};
+use anydb_kv::{GcBarrier, GcCoordinator, GcPd, GcState, KvResult, TxnSafePointAdvance};
+use anydb_kv_mock::MockCluster;
 use anydb_store::TableStore;
 use common::{TestResult, abort_token, backend, begin, row_a, row_n, seed_parent, table_meta};
 use hio::MockRuntime;

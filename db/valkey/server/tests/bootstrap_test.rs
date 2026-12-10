@@ -1,7 +1,6 @@
 //! Regression tests for idempotent Valkey default-tenant bootstrapping.
 
 mod support;
-
 use core::time::Duration;
 use std::time::Instant;
 
@@ -12,10 +11,13 @@ use anydb_base::{
 use anydb_engine_spi::EngineLoginReq;
 use anydb_net::Shutdown;
 use anydb_tenant::{EnabledEngineSet, TenantLoader, TenantMeta, TenantRole};
-use anydb_valkey_server::{ValkeyAuth, ValkeyBootstrapReq, bootstrap_default_valkey, sha256};
+use anydb_valkey_server::{ValkeyBootstrapReq, bootstrap_default_valkey, sha256};
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
-use support::{block_on, snapshot::tenant_store};
+use support::{
+  block_on,
+  snapshot::{MockAuthPlane, tenant_store},
+};
 
 fn request<'a>(tenant_name: &'a str, keyspace_id: KeyspaceId) -> ValkeyBootstrapReq<'a> {
   ValkeyBootstrapReq {
@@ -40,7 +42,7 @@ fn bootstrap_default_valkey_seeds_once_and_never_overwrites_existing_role() {
   };
   block_on(bootstrap_default_valkey(&store, &second, &Shutdown::new())).expect("idempotent retry");
 
-  let auth = ValkeyAuth::with_tikv_node(8, store, 1, 0)
+  let auth = MockAuthPlane::with_tikv_node(8, store, 1, 0)
     .expect("auth plane")
     .with_default_tenant("anydb");
   let abort = AbortSource::new();

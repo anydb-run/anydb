@@ -12,14 +12,11 @@ mod keyspace;
 mod safepoint;
 
 pub use cdc::{
-  CdcFeedSpi, FeedKind, GrpcFeed, RuntimeCdcFeed, coalesce_batch_invalidation_li, sys_meta_cfg,
+  CdcFeedSpi, GrpcFeed, RuntimeCdcFeed, coalesce_batch_invalidation_li, open_tikv_cdc, sys_meta_cfg,
 };
 pub use cluster::{
   CdcFactory, ClusterRuntimeOf, CoreClusterRuntime, CoreTenantPlane, KeyspaceSetOf, unique_node_id,
 };
-pub use gc::{advance_gc_with_backend, advance_gc_with_pd};
+pub use gc::advance_gc_with_pd;
 pub use keyspace::{CoreKeyspaceSet, compression_cfg};
-pub use safepoint::{
-  RuntimeGc, SafePointRegistration, delete_gc_barrier, delete_gc_barrier_with, set_gc_barrier,
-  set_gc_barrier_with,
-};
+pub use safepoint::{SafePointRegistration, delete_gc_barrier, set_gc_barrier};

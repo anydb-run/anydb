@@ -6,7 +6,7 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId};
-use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   Error, ValkeyKeyspace, ValkeyStore, ZAddCfg, ZItem, ZLexBound, ZRandMember, ZRangeBy, ZRangeCfg,
   ZScanCfg, ZScanCursor, ZScoreBound,

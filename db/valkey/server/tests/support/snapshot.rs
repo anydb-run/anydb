@@ -3,14 +3,13 @@
 use anydb_base::{
   AuthCredential, EngineKind, KeyspaceId, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso,
 };
-use anydb_kv::{KeyspaceCodec, KvBackend, MockCluster, MockTiKvClient};
+use anydb_kv::KeyspaceCodec;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_tenant::{
   AclRecord, EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot,
   TiKvTenantStore,
 };
-#[cfg(feature = "mock")]
-use anydb_valkey_server::SharedMockValkey;
-use anydb_valkey_server::{ValkeyAuth, ValkeyServer, ValkeyTenantStore, sha256};
+use anydb_valkey_server::{ValkeyAuth, ValkeyAuthPlane, ValkeyServer, ValkeyTenantStore, sha256};
 use hipstr::LocalHipStr;
 
 /// Cluster node identifier of the fixture auth plane.
@@ -18,36 +17,44 @@ const FIXTURE_NODE_ID: u32 = 1;
 /// Worker core identifier of the fixture auth plane.
 const FIXTURE_CORE_ID: u32 = 0;
 
+/// Tenant control-plane store bound to the simulator client.
+pub type MockTenantStore = ValkeyTenantStore<MockTiKvClient>;
+
+/// Login plane bound to the simulator client.
+pub type MockAuthPlane = ValkeyAuthPlane<MockTiKvClient>;
+
+/// Server over the simulator client.
+pub type MockServer = ValkeyServer<MockTiKvClient>;
+
 /// Builds one mock-backed tenant control-plane store.
 #[must_use]
-pub fn tenant_store() -> ValkeyTenantStore {
+pub fn tenant_store() -> MockTenantStore {
   let cluster = MockCluster::new();
   let raw = cluster.add_keyspace("valkey").id.unwrap_or(1).max(1);
   let keyspace_id = KeyspaceId::new(raw.min(0x00FF_FFFF)).unwrap_or_default();
-  TiKvTenantStore::new(KvBackend::Mock(MockTiKvClient::new(
+  TiKvTenantStore::new(MockTiKvClient::new(
     cluster,
     KeyspaceCodec::new(keyspace_id, "valkey"),
-  )))
+  ))
 }
 
 /// Builds one auth plane over a fresh mock tenant store.
 #[must_use]
-pub fn auth_plane(cap: usize) -> ValkeyAuth {
+pub fn auth_plane(cap: usize) -> MockAuthPlane {
   ValkeyAuth::with_tikv_node(cap, tenant_store(), FIXTURE_NODE_ID, FIXTURE_CORE_ID)
     .expect("auth plane")
 }
 
 /// Builds a fully initialized server over a fresh per-core auth plane.
 #[must_use]
-pub fn server() -> ValkeyServer {
+pub fn server() -> MockServer {
   ValkeyServer::with_auth(auth_plane(8))
 }
 
 /// Builds a server whose store commands run against a live mock data keyspace.
-#[cfg(feature = "mock")]
 #[must_use]
-pub fn server_with_store() -> ValkeyServer {
-  let shared = SharedMockValkey::new();
+pub fn server_with_store() -> MockServer {
+  let shared = super::shared::SharedMockValkey::new();
   let auth = ValkeyAuth::with_tikv_node(
     8,
     shared.tenant_store("valkey"),
@@ -55,7 +62,7 @@ pub fn server_with_store() -> ValkeyServer {
     FIXTURE_CORE_ID,
   )
   .expect("auth plane");
-  ValkeyServer::with_auth(auth).with_shared_mock(&shared, "valkey")
+  shared.attach(ValkeyServer::with_auth(auth), "valkey")
 }
 
 /// Routing tenant of the fixture catalog.
@@ -159,7 +166,7 @@ pub fn tenant_snapshot(
 
 /// Builds a local auth plane with two tenants sharing one verifier.
 #[must_use]
-pub fn auth_two_tenant() -> ValkeyAuth {
+pub fn auth_two_tenant() -> MockAuthPlane {
   let auth = auth_plane(8).with_default_tenant(TENANT);
   auth
     .install_snapshot(tenant_snapshot(TENANT, TENANT_ID, ROLE_ID, USER, &[]))
@@ -194,13 +201,13 @@ fn role(tenant_id: TenantId, role_id: RoleId, name: &str) -> TenantRole {
 
 /// Builds a local auth plane serving the fixture snapshot.
 #[must_use]
-pub fn auth(acl_li: &[&str]) -> ValkeyAuth {
+pub fn auth(acl_li: &[&str]) -> MockAuthPlane {
   auth_with_limit(acl_li, 0)
 }
 
 /// Builds a local auth plane whose tenant caps its connection count.
 #[must_use]
-pub fn auth_with_limit(acl_li: &[&str], max_conn: u32) -> ValkeyAuth {
+pub fn auth_with_limit(acl_li: &[&str], max_conn: u32) -> MockAuthPlane {
   let auth = auth_plane(8).with_default_tenant(TENANT);
   let mut snapshot = snapshot(acl_li);
   snapshot.meta.max_conn = max_conn;

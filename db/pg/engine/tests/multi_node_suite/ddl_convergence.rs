@@ -1,4 +1,7 @@
+use support::SimEngine;
+
 use super::*;
+use crate::support;
 
 #[test]
 fn two_nodes_converge_on_ddl_and_respect_rollback() -> TestResult {
@@ -6,12 +9,12 @@ fn two_nodes_converge_on_ddl_and_respect_rollback() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("multi_t", "multi_db", "multi_u", TimeoutCeiling::default())
         .await?;
       // A second independent node over the same MockCluster.
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       assert_ne!(node_a.node_id, node_b.node_id, "node ids must be unique");
       node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
       node_b
@@ -94,11 +97,11 @@ fn two_node_concurrent_ddl_and_autoid_disjoint() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("conc_t", "conc_db", "conc_u", TimeoutCeiling::default())
         .await?;
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       assert_ne!(node_a.node_id, node_b.node_id, "node ids must be unique");
       node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
       node_b.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
@@ -314,11 +317,11 @@ fn concurrent_same_name_ddl_is_rejected() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("dup_t", "dup_db", "dup_u", TimeoutCeiling::default())
         .await?;
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let auth = auth_lookup(tenant.clone(), db.clone(), role)
         .identity
         .clone();
@@ -347,11 +350,11 @@ fn cross_node_same_name_objects_conflict_and_replace() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("dup_t", "dup_db", "dup_u", TimeoutCeiling::default())
         .await?;
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let auth = auth_lookup(tenant.clone(), db.clone(), role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);

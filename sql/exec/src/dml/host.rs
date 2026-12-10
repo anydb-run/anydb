@@ -103,7 +103,7 @@ pub type PartialUniqueProbe<'a> = (
 /// make the embedding host opt-in per feature: a table without triggers,
 /// generated columns, foreign keys or partitions pays only a direct call
 /// returning the unchanged row.
-pub trait DmlHostSpi<B: KvClient = KvBackend> {
+pub trait DmlHostSpi<B: KvClient = TiKvClient> {
   /// Validates `NOT NULL` and row-level policy over one projected row.
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> Result<()>;
 
@@ -358,13 +358,13 @@ pub trait DmlHostSpi<B: KvClient = KvBackend> {
 /// generic over their client, so the implicit host they build for a plain write
 /// must name the same backend instead of relying on the trait default. A
 /// dialect front end that owns no backend keeps the default.
-pub struct DmlHost<'a, B: KvClient = KvBackend> {
+pub struct DmlHost<'a, B: KvClient = TiKvClient> {
   /// Store whose catalog metadata drives validation and handle encoding.
   pub store: &'a TableStore,
   _kv: PhantomData<B>,
 }
 
-impl<'a> DmlHost<'a, KvBackend> {
+impl<'a> DmlHost<'a, TiKvClient> {
   /// Borrows one target table under the production backend.
   pub const fn new(store: &'a TableStore) -> Self {
     Self::with_backend(store)

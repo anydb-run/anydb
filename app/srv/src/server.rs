@@ -19,21 +19,25 @@ use hio::chan::{MAsyncRx, mpmc};
 
 use crate::{config::DaemonCfg, error::Result};
 
-pub(crate) mod bootstrap;
+pub mod bootstrap;
 mod generic;
-#[cfg(any(
-  feature = "pg",
-  feature = "valkey",
-  all(feature = "mariadb", feature = "mock")
-))]
-pub(crate) mod lease;
+#[cfg(any(feature = "pg", feature = "valkey", feature = "mariadb"))]
+pub mod lease;
 #[cfg(feature = "pg")]
-mod pg;
-mod scope;
-pub(crate) mod stat;
-pub use generic::lease_core_id;
+pub mod pg;
+pub mod scope;
+pub mod stat;
+pub use bootstrap::ListenerHandle;
+#[cfg(any(feature = "valkey", feature = "oracle"))]
+pub use generic::tls_acceptor;
+pub use generic::{ModuleCoreCtx, ModuleListener, RealModuleListener, lease_core_id};
+#[cfg(feature = "oracle")]
+pub use generic::{spawn_placeholder_listener, spawn_placeholder_tls_listener};
+#[cfg(any(feature = "pg", feature = "valkey", feature = "mariadb"))]
+pub use lease::{LeaseAuth, spawn_lease_renew_task};
 #[cfg(feature = "pg")]
-pub use pg::TikvOpener;
+pub use pg::{TikvOpener, serve_instance};
+pub use scope::ModuleScope;
 
 /// Runs the daemon until a shutdown signal or manual trigger with default built-in plugins.
 ///
@@ -62,7 +66,7 @@ pub async fn run_with_plugin_set(cfg: DaemonCfg, plugin_set: PluginSet) -> Resul
   serve_with_plugin_set(cfg, plugin_set, stop).await
 }
 
-/// Boots the non-mock daemon on the pinned topology with default built-in plugins.
+/// Boots the daemon on the pinned topology with default built-in plugins.
 ///
 /// # Errors
 ///
@@ -72,7 +76,7 @@ pub fn run_topology(cfg: DaemonCfg) -> Result<()> {
   run_topology_until(cfg, stop_rx)
 }
 
-/// Boots the non-mock daemon on the pinned topology applying `plugin_set` per worker core.
+/// Boots the daemon on the pinned topology applying `plugin_set` per worker core.
 ///
 /// # Errors
 ///

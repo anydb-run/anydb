@@ -29,7 +29,7 @@ impl UpdateCfg {
 }
 
 /// `UPDATE` executor.
-pub struct UpdateExec<B: KvClient = KvBackend> {
+pub struct UpdateExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   store: Rc<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,

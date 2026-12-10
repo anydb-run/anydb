@@ -263,7 +263,7 @@ fn tikv_dag_decodes_blob_cells_by_target_type() -> TestResult {
       SqlType::Raw,
     ];
     let exec = TiKvDagExec::new(
-      KvBackend::Mock(client),
+      client,
       DagPlan::table_scan(1024, Vec::new()),
       Vec::new(),
       Vec::new(),
@@ -311,7 +311,7 @@ fn tikv_dag_decodes_text_cell_by_target_type() -> TestResult {
     );
     let client = MockTiKvClient::new(cluster.clone(), codec);
     let exec = TiKvDagExec::new(
-      KvBackend::Mock(client),
+      client,
       DagPlan::table_scan(1024, Vec::new()),
       Vec::new(),
       Vec::new(),
@@ -364,7 +364,7 @@ fn tikv_dag_decodes_uint_cell_to_scalar_type() -> TestResult {
       SqlType::Text,
     ];
     let exec = TiKvDagExec::new(
-      KvBackend::Mock(client),
+      client,
       DagPlan::table_scan(1024, Vec::new()),
       Vec::new(),
       Vec::new(),
@@ -498,7 +498,7 @@ fn tikv_dag_exec_truncates_field_li_for_unread_sys_columns() -> TestResult {
       },
     ];
     let exec = TiKvDagExec::new(
-      KvBackend::Mock(client),
+      client,
       DagPlan::table_scan(1024, col_li),
       Vec::new(),
       Vec::new(),

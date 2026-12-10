@@ -1,6 +1,6 @@
 //! Process-local Tier-2 state and its index bookkeeping types.
 
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 
 use super::*;
 
@@ -8,7 +8,7 @@ use super::*;
 type HnswMap<B> = Rc<RefCell<HashMap<GinKey, HnswEntry<B>>>>;
 
 /// Process-local Tier-2 state owned by one engine core.
-pub struct Tier2State<B: KvClient = KvBackend> {
+pub struct Tier2State<B: KvClient = TiKvClient> {
   /// Next session identifier handed to a new login.
   pub(crate) next_session: Cell<u64>,
   /// Listener sets and pending deliveries, keyed by session identifier.
@@ -295,7 +295,7 @@ pub(crate) struct GinWriteCtx {
 }
 
 /// Adapts the core auto-increment cache to the GIN document sequence.
-pub(crate) struct GinDocAllocator<'a, B: KvClient = KvBackend>(&'a AutoIdCache<B>);
+pub(crate) struct GinDocAllocator<'a, B: KvClient = TiKvClient>(&'a AutoIdCache<B>);
 
 impl<'a, B: KvClient> GinDocAllocator<'a, B> {
   /// Binds the adapter to one per-core cache.
@@ -318,7 +318,7 @@ impl<B: KvClient> GinDocAlloc for GinDocAllocator<'_, B> {
 }
 
 /// Registered KV HNSW vector index runtime entry.
-pub(crate) struct HnswEntry<B: KvClient = KvBackend> {
+pub(crate) struct HnswEntry<B: KvClient = TiKvClient> {
   pub(crate) index: KvHnswIndex<B>,
   pub(crate) col_id: ColId,
   pub(crate) metric: VectorMetric,

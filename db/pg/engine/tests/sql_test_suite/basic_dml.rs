@@ -1,10 +1,11 @@
 use super::*;
+use crate::support;
 
 #[test]
 fn filter_join_update_delete_and_catalog() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     sql(
       session
@@ -90,7 +91,7 @@ fn filter_join_update_delete_and_catalog() -> TestResult {
 fn explicit_transaction_rolls_back() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     sql(session.execute("CREATE TABLE t (id int8, v text)").await)?;
     sql(session.execute("BEGIN").await)?;
@@ -111,7 +112,7 @@ fn explicit_transaction_rolls_back() -> TestResult {
 fn non_returning_dml_reports_the_affected_row_count() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     sql(session.execute("CREATE TABLE t (id int8, v text)").await)?;
     let inserted = sql(
@@ -133,7 +134,7 @@ fn non_returning_dml_reports_the_affected_row_count() -> TestResult {
 fn on_conflict_update_preserves_unmentioned_columns_and_resolves_excluded() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     sql(
       session
@@ -171,7 +172,7 @@ fn on_conflict_update_preserves_unmentioned_columns_and_resolves_excluded() -> T
 fn deferred_identity_is_not_consumed_by_a_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     sql(
       session
@@ -285,7 +286,7 @@ fn multi_statement_error_rolls_back_the_explicit_transaction() -> TestResult {
 fn window_merge_and_copy_execute() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     sql(session.execute("CREATE TABLE t (id int8, v text)").await)?;
     sql(

@@ -4,6 +4,7 @@ use std::{cell::RefCell, rc::Rc, str, time::Instant};
 
 use anydb_base::{OwnedDatum, TableId, TimeoutBudget};
 use anydb_catalog::{IndexMeta, TableMeta};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, tier2::Tier2Error};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_sql_vm::{
@@ -47,7 +48,7 @@ impl RoutineCursorSpi for SessionCursor {
 
 /// Routine host that executes every SQL operation through the embedded engine.
 pub struct SessionRoutineHost {
-  pub session: Rc<RefCell<Option<EmbedSqlSession>>>,
+  pub session: SharedSession,
   pub savepoint_li: Vec<String>,
   pub abort: AbortToken,
   pub budget: TimeoutBudget,
@@ -200,11 +201,14 @@ impl RoutineHostSpi for SessionRoutineHost {
   }
 }
 
+/// Session slot shared by the trigger and routine hosts.
+pub type SharedSession = Rc<RefCell<Option<EmbedSqlSession<MockTiKvClient>>>>;
+
 /// Trigger host that drains the captured transition table.
 pub struct SpillTriggerHost {
   pub counted: usize,
   /// Session used to run a routine from inside the trigger dispatch.
-  pub session: Option<Rc<RefCell<Option<EmbedSqlSession>>>>,
+  pub session: Option<SharedSession>,
   /// Scalar returned by the routine run inside the trigger.
   pub vm_out: Option<OwnedDatum>,
   pub abort: AbortToken,
@@ -326,7 +330,7 @@ impl TriggerHost for SpillTriggerHost {
 
 /// Executes one simple-protocol statement and copies its rows out.
 async fn session_exec(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
   budget: TimeoutBudget,
   abort: &AbortToken,

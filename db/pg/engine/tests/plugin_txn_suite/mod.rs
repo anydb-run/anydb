@@ -1,6 +1,7 @@
 //! Savepoint and C-handler rollback cases.
 
 use super::*;
+use crate::support;
 
 /// `ROLLBACK TO` must discard nested savepoint marks and keep outer saves.
 #[cfg(feature = "builtin_all")]
@@ -8,7 +9,7 @@ use super::*;
 fn nested_savepoint_rollback_truncates_child_plugin_marks() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(session.execute("BEGIN").await)?;
@@ -49,10 +50,10 @@ fn rollback_restores_dropped_c_func_catalog_row() -> TestResult {
   let (so_path, fixture_dir) = fixture_paths()?;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::builder(AnyDbConfig::default())
-      .with_native_dir(fixture_dir)
-      .build()
-      .await?;
+    let instance = support::BuildMock::build_mock(
+      AnyDbInstance::builder(AnyDbConfig::default()).with_native_dir(fixture_dir),
+    )
+    .await?;
     let mut session = instance.session()?;
     sql(
       session
@@ -90,7 +91,6 @@ fn rollback_restores_dropped_c_func_catalog_row() -> TestResult {
       "50"
     );
 
-
     assert_eq!(
       cell_text(
         &sql(session.execute("SELECT txn_direct_add(2, 3)").await)?,
@@ -118,10 +118,10 @@ fn rollback_restores_replaced_c_func_handler() -> TestResult {
   let (so_path, fixture_dir) = fixture_paths()?;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::builder(AnyDbConfig::default())
-      .with_native_dir(fixture_dir)
-      .build()
-      .await?;
+    let instance = support::BuildMock::build_mock(
+      AnyDbInstance::builder(AnyDbConfig::default()).with_native_dir(fixture_dir),
+    )
+    .await?;
     let mut session = instance.session()?;
     sql(
       session

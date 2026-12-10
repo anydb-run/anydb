@@ -7,7 +7,7 @@ use anydb_base::{OwnedDatum, SqlArray, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{Error as ExecError, EvalEnv, SlotValue, dialect_policy, eval_expr_env};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_binder::bind_sql;
 use anydb_plan::{BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext};
 use anydb_plpgsql::{Error as PlError, Result as PlResult};
@@ -31,7 +31,7 @@ use crate::{
 type BoundRowExpr = (PlanIr, Vec<OwnedDatum>, SlotValue);
 
 /// Evaluation inputs shared by every row expression of one host.
-pub(crate) struct RowEvalHost<B: KvClient = KvBackend> {
+pub(crate) struct RowEvalHost<B: KvClient = TiKvClient> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: SessionIdentity,
   pub(crate) catalog: Rc<EmbedCatalog>,

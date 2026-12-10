@@ -4,14 +4,17 @@
 //! rejection, streaming `COPY` framing and the remaining trigger and partial
 //! unique boundaries.
 
+mod support;
 use std::{error, rc::Rc, thread::Builder};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
 use anydb_pg_proto::{CopyOutStep, ExecOutput, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use support::MockInstance;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -37,8 +40,8 @@ fn row_li(out: &QueryOutcome) -> Vec<Vec<String>> {
     .collect()
 }
 
-async fn instance() -> Result<AnyDbInstance, String> {
-  AnyDbInstance::new(AnyDbConfig::default())
+async fn instance() -> Result<MockInstance, String> {
+  support::new_instance(AnyDbConfig::default())
     .await
     .map_err(|error| error.to_string())
 }
@@ -75,8 +78,8 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn spi_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn spi_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("edge2", "edge2_db", "edge2_user", TimeoutCeiling::default())
     .await?;
@@ -84,7 +87,10 @@ async fn spi_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
   Ok(EmbedSqlSession::new(engine, auth))
 }
 
-async fn run_spi(session: &mut EmbedSqlSession, sql: &str) -> Result<(), Box<dyn error::Error>> {
+async fn run_spi(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  sql: &str,
+) -> Result<(), Box<dyn error::Error>> {
   session
     .execute_simple(sql, TimeoutBudget::empty(), &AbortSource::new().token())
     .await
@@ -93,7 +99,7 @@ async fn run_spi(session: &mut EmbedSqlSession, sql: &str) -> Result<(), Box<dyn
 }
 
 async fn run_copy_in(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   copy_sql: &str,
   payload: &[u8],
 ) -> Result<u64, Box<dyn error::Error>> {
@@ -113,7 +119,7 @@ async fn run_copy_in(
 }
 
 async fn collect_copy_out(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   copy_sql: &str,
 ) -> Result<Vec<Vec<u8>>, Box<dyn error::Error>> {
   let budget = TimeoutBudget::empty();

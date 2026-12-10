@@ -3,10 +3,12 @@
 //! The cases cover leaf-partition scans, `TEXT`/RFC 4180 `CSV` encoding and the
 //! single-transaction `COPY FROM` path.
 
+mod support;
 use std::{error, rc::Rc, thread::Builder};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{CopyOutStep, ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -31,8 +33,8 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn new_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
@@ -41,12 +43,14 @@ async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
 }
 
 /// Opens one session whose `work_mem` bounds the `COPY FROM STDIN` buffer.
-async fn new_session_work_mem(work_mem: usize) -> Result<EmbedSqlSession, Box<dyn error::Error>> {
+async fn new_session_work_mem(
+  work_mem: usize,
+) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
   let cfg = AnyDbConfig {
     work_mem,
     ..AnyDbConfig::default()
   };
-  let engine = Rc::new(EngineCtx::new_mock(&cfg)?);
+  let engine = Rc::new(support::mock_engine(&cfg)?);
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
@@ -54,7 +58,10 @@ async fn new_session_work_mem(work_mem: usize) -> Result<EmbedSqlSession, Box<dy
   Ok(EmbedSqlSession::new(engine, auth))
 }
 
-async fn run(session: &mut EmbedSqlSession, sql: &str) -> Result<(), Box<dyn error::Error>> {
+async fn run(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  sql: &str,
+) -> Result<(), Box<dyn error::Error>> {
   session
     .execute_simple(sql, TimeoutBudget::empty(), &AbortSource::new().token())
     .await
@@ -64,7 +71,7 @@ async fn run(session: &mut EmbedSqlSession, sql: &str) -> Result<(), Box<dyn err
 
 /// Collects every `COPY TO STDOUT` text frame.
 async fn copy_out(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let budget = TimeoutBudget::empty();
@@ -97,7 +104,7 @@ async fn copy_out(
 
 /// Collects every `COPY TO STDOUT` binary frame.
 async fn copy_out_binary(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
 ) -> Result<Vec<u8>, Box<dyn error::Error>> {
   let budget = TimeoutBudget::empty();
@@ -342,7 +349,7 @@ fn copy_rejects_multibyte_delimiter_and_unknown_format() -> TestResult {
 
 /// Runs one `COPY FROM STDIN` statement over a fixed payload.
 async fn copy_in(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
   payload: &[u8],
 ) -> Result<u64, Box<dyn error::Error>> {
@@ -363,7 +370,7 @@ async fn copy_in(
 
 /// Renders every cell of one query as text.
 async fn select_row_li(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
 ) -> Result<Vec<Vec<String>>, Box<dyn error::Error>> {
   let out = session

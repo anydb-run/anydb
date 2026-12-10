@@ -1,7 +1,8 @@
 //! Issue 07g1: session-zone calendar SQL, ordered-set aggregates, grouping
 //! sets, aggregate windows, lateral JSONB expansion and bit conversions.
 
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
+mod support;
+use anydb_pg_engine::QueryOutcome;
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -34,7 +35,7 @@ macro_rules! run {
 fn interval_arithmetic_and_grouping_sets() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -91,7 +92,7 @@ fn interval_arithmetic_and_grouping_sets() -> TestResult {
 fn calendar_fields_and_session_zone() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -241,7 +242,7 @@ fn calendar_fields_and_session_zone() -> TestResult {
 fn ordered_set_aggregates_and_windows() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -322,7 +323,7 @@ fn ordered_set_aggregates_and_windows() -> TestResult {
 fn lateral_jsonb_and_bit64_conversion() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;

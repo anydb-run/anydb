@@ -12,7 +12,7 @@ use anydb_engine_spi::{
   ConnLease, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq, InlineOutcome,
   ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_mariadb_err::MariaDbDiag;
 use anydb_mariadb_proto::{
   AUTH_MYSQL_NATIVE_PASSWORD, AuthPlugin, CLIENT_DEPRECATE_EOF, CLIENT_MULTI_STATEMENTS,
@@ -28,7 +28,7 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  auth::{MariaDbAuth, MariaDbAuthPlane},
+  auth::MariaDbAuthPlane,
   command::{self, Control},
   engine::MariaDbEngine,
   error::{Error, Result},
@@ -54,7 +54,7 @@ const AUTH_MORE_DATA_FAST_OK: [u8; 2] = [0x01, 0x03];
 const AUTH_MORE_DATA_FULL_AUTH: [u8; 2] = [0x01, 0x04];
 
 /// Active MariaDB session transport and state.
-pub struct MariaDbConn<B: KvClient = KvBackend> {
+pub struct MariaDbConn<B: KvClient = TiKvClient> {
   /// Buffered wire transport.
   pub(crate) wire: MariaDbWire,
   /// Session state.
@@ -66,7 +66,7 @@ pub struct MariaDbConn<B: KvClient = KvBackend> {
 }
 
 /// Per-core MariaDB protocol server.
-pub struct MariaDbServer<B: KvClient = KvBackend> {
+pub struct MariaDbServer<B: KvClient = TiKvClient> {
   /// Login resolver and connection-slot accounting.
   auth: Rc<MariaDbAuthPlane<B>>,
   /// Reserved connection slot of every live driver identifier.
@@ -451,20 +451,12 @@ impl<B: KvClient> MariaDbServer<B> {
   }
 }
 
-impl MariaDbServer<KvBackend> {
-  /// Builds a plaintext listener over the default backend and lazy engine.
-  #[must_use]
-  pub fn new(auth: MariaDbAuth) -> Self {
-    Self::from_shared(Rc::new(auth)).with_engine_factory(MariaDbEngine::try_new)
-  }
-}
-
 /// Driver hook that releases the connection slot of a parked socket.
 ///
 /// The driver never reopens the executor of a parked connection it closes, so
 /// the durable `SYS_CONN_LEASE` row must be released here instead of in
 /// [`MariaDbIdle`].
-pub struct MariaDbHook<B: KvClient = KvBackend> {
+pub struct MariaDbHook<B: KvClient = TiKvClient> {
   /// Shared per-core login resolver.
   auth: Rc<MariaDbAuthPlane<B>>,
   /// Reserved connection slot of every live driver identifier.

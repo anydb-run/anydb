@@ -1,5 +1,6 @@
 //! Dropped table and index ranges are queued for safe-point destruction.
 
+mod support;
 use std::{error, mem, rc::Rc};
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
@@ -7,18 +8,27 @@ use anydb_catalog::{TableExtList, commit_mutation_li_at, gc_task_key, obj_key};
 use anydb_ddl::{GcDrain, GcQueue, GcTask, physical_range_li};
 use anydb_index::index_prefix;
 use anydb_kv::{GcCoordinator, KvClient, MutationEntry};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use support::SimEngine;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn new_session()
--> Result<(Rc<EngineCtx>, EmbedSqlSession, TenantId, DatabaseId), Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn new_session() -> Result<
+  (
+    Rc<EngineCtx<MockTiKvClient>>,
+    EmbedSqlSession<MockTiKvClient>,
+    TenantId,
+    DatabaseId,
+  ),
+  Box<dyn error::Error>,
+> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", Default::default())
     .await?;
@@ -29,7 +39,10 @@ async fn new_session()
   Ok((engine, session, tenant_id, db_id))
 }
 
-async fn run(session: &mut EmbedSqlSession, text: &str) -> Result<(), Box<dyn error::Error>> {
+async fn run(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  text: &str,
+) -> Result<(), Box<dyn error::Error>> {
   let abort = AbortSource::new();
   session
     .execute_simple(text, TimeoutBudget::empty(), &abort.token())
@@ -337,7 +350,7 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
     let abort = abort_source.token();
     let bound = coordinator
       .advance(
-        engine.mock_cluster().expect("mock engine"),
+        &engine.sim_cluster().expect("mock engine"),
         repaired.drop_ts,
         600,
         TimeoutBudget::empty(),

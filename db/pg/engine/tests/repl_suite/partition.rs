@@ -1,10 +1,11 @@
 use super::*;
+use crate::support;
 
 #[test]
 fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;

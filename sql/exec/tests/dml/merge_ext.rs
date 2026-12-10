@@ -45,11 +45,11 @@ fn merge_insert_pk_less_uses_resolve_handle() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = SyntheticHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       next_id: Cell::new(100),
       index_log: Rc::clone(&log),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -107,7 +107,7 @@ fn merge_update_pk_less_reads_the_scanned_handle() -> TestResult {
       )
       .with_when_li(when),
     ));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk(&mut ctx).await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -165,13 +165,13 @@ fn merge_delete_skips_returning_when_the_row_is_gone() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = RecordHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::clone(&log),
       before_trigger: false,
       partition_key: false,
       default_seq: Rc::new(Cell::new(0)),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let out = exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert!(out.is_none(), "a vanished row must not be returned");
     assert!(
@@ -231,13 +231,13 @@ fn merge_insert_evaluates_a_volatile_default_through_the_host() -> TestResult {
     let host_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let seq = Rc::new(Cell::new(0));
     let mut host = RecordHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::new(RefCell::new(Vec::new())),
       before_trigger: false,
       partition_key: false,
       default_seq: Rc::clone(&seq),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(seq.get(), 1, "the omitted nextval default must be evaluated");
     let read = TableStore::new(meta, ColId::new(1))?;
@@ -297,11 +297,11 @@ fn merge_update_moves_a_partitioned_row() -> TestResult {
     .with_when_li(when);
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = ReadOnlyRouteHost {
-      inner: DmlHost::new(&host_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&host_store),
       log: Rc::new(RefCell::new(Vec::new())),
       target: target_meta,
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     assert!(
@@ -336,7 +336,7 @@ fn partitioned_merge_host<'a>(
   child_meta: TableMeta,
 ) -> SyntheticRouteHost<'a> {
   SyntheticRouteHost {
-    inner: DmlHost::new(parent_store),
+    inner: DmlHost::<MockTiKvClient>::with_backend(parent_store),
     target: child_meta,
     handle_col: ColId::new(11),
     next_id: Cell::new(100),
@@ -383,7 +383,7 @@ fn merge_update_routes_a_partitioned_target_to_its_child() -> TestResult {
     .with_when_li(when);
     let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = partitioned_merge_host(&parent_store, child_meta);
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     let row = child_store
@@ -406,7 +406,7 @@ type MergeHookLog = Rc<RefCell<Vec<DataRow>>>;
 /// Host that routes an insert into a child whose physical column order differs
 /// from the parent projection and records every row handed to an insert hook.
 struct ReorderedMergeHost<'a> {
-  inner: DmlHost<'a>,
+  inner: DmlHost<'a, MockTiKvClient>,
   target: TableMeta,
   validate_fk_li: MergeHookLog,
   capture_li: MergeHookLog,
@@ -414,7 +414,7 @@ struct ReorderedMergeHost<'a> {
   index_li: MergeHookLog,
 }
 
-impl DmlHostSpi for ReorderedMergeHost<'_> {
+impl DmlHostSpi<MockTiKvClient> for ReorderedMergeHost<'_> {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.inner.validate_row(projection, row)
   }
@@ -555,14 +555,14 @@ fn merge_insert_remaps_a_reordered_child_pk_and_hook_rows() -> TestResult {
     let after_li = Rc::new(RefCell::new(Vec::new()));
     let index_li = Rc::new(RefCell::new(Vec::new()));
     let mut host = ReorderedMergeHost {
-      inner: DmlHost::new(&parent_store),
+      inner: DmlHost::<MockTiKvClient>::with_backend(&parent_store),
       target: child_meta,
       validate_fk_li: Rc::clone(&validate_fk_li),
       capture_li: Rc::clone(&capture_li),
       after_li: Rc::clone(&after_li),
       index_li: Rc::clone(&index_li),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let parent_order_li = vec![vec![int(7), text("a"), int(42)]];
     let child_order_li = vec![vec![int(42), int(7), text("a")]];
@@ -638,7 +638,7 @@ fn merge_delete_routes_a_partitioned_target_to_its_child() -> TestResult {
     .with_when_li(when);
     let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = partitioned_merge_host(&parent_store, child_meta);
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     assert!(

@@ -1,4 +1,7 @@
+use support::SimEngine;
+
 use super::*;
+use crate::support;
 
 #[test]
 fn multi_database_isolation_for_extensions_and_indexes() -> TestResult {
@@ -6,7 +9,7 @@ fn multi_database_isolation_for_extensions_and_indexes() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("iso_t", "iso_db", "iso_u", TimeoutCeiling::default())
         .await?;
@@ -118,14 +121,14 @@ fn extension_names_are_unique_per_database_across_schemas() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("xdb_t", "xdb_db", "xdb_u", TimeoutCeiling::default())
         .await?;
       let db2 = node_a
         .create_database(tenant.tenant_id, "xdb_db2", role.role_id)
         .await?;
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let auth1 = auth_lookup(tenant.clone(), db.clone(), role.clone()).identity;
       let auth2 = auth_lookup(tenant, db2, role).identity;
       let mut sess1 = EmbedSqlSession::new(Rc::clone(&node_a), auth1.clone());
@@ -204,7 +207,7 @@ fn failed_builtin_extension_install_leaves_no_row() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node
         .seed(
           "ext_fail_t",
@@ -258,11 +261,11 @@ fn cross_node_plpgsql_function_conflict_and_replace() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("plx_t", "plx_db", "plx_u", TimeoutCeiling::default())
         .await?;
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let auth = auth_lookup(tenant, db, role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());

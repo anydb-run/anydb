@@ -4,13 +4,14 @@ use std::collections::BTreeMap;
 
 use anydb_base::TimeoutBudget;
 use anydb_kv::{TiKvTxn, TxnCfg};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_valkey_search::{Error, FieldValue, ParamBag};
 use common::{Fixture, block_on};
 use ihash::{HashMap, HashMapExt};
 
 const INVALID_JSON: &[u8] = b"{not a json document";
 
-fn begin(fixture: &Fixture) -> TiKvTxn<anydb_kv::MockTiKvClient> {
+fn begin(fixture: &Fixture) -> TiKvTxn<MockTiKvClient> {
   block_on(TiKvTxn::begin(
     fixture.client(),
     TxnCfg::optimistic(),

@@ -25,7 +25,8 @@ zerocopy.workspace = true
 zmij = "1.0.23"
 
 [dev-dependencies]
-anydb_store = { workspace = true, features = ["mock"] }
+anydb_store.workspace = true
 
 
-anydb_kv = { workspace = true, features = ["mock"] }
+anydb_kv.workspace = true
+anydb_kv_mock.workspace = true

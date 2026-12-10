@@ -8,9 +8,8 @@ use anydb_index::{
   Error, KvHnsw, KvHnswIndex, VectorMetric, decode_adjacency, decode_vector, encode_adjacency,
   encode_vector,
 };
-use anydb_kv::{
-  KeyspaceCodec, KvError, MockCluster, MockTiKvClient, MutationEntry, TiKvTxn, TxnCfg,
-};
+use anydb_kv::{KeyspaceCodec, KvError, MutationEntry, TxnCfg};
+use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -552,7 +551,7 @@ fn uncommitted_tombstone_is_invisible_and_leaves_the_queue_unchanged() -> TestRe
       .await?;
     assert!(found.iter().any(|(id, _)| *id == 1));
 
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::default(),
@@ -568,7 +567,7 @@ fn uncommitted_tombstone_is_invisible_and_leaves_the_queue_unchanged() -> TestRe
       .await?;
     assert!(found.iter().any(|(id, _)| *id == 1));
 
-    let mut txn = TiKvTxn::begin_mock(
+    let mut txn = begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::default(),

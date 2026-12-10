@@ -426,7 +426,7 @@ fn sort_by_expr<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Set operation over two inputs with exact duplicate handling.
-pub struct SetOpExec<B: KvClient = KvBackend> {
+pub struct SetOpExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   left: Box<PhysExec<B>>,
   right: Box<PhysExec<B>>,
@@ -573,7 +573,7 @@ impl<B: KvClient> ExecutorMeta for SetOpExec<B> {
 }
 
 /// One pre-bound subquery executed before the enclosing plan emits rows.
-pub struct SubqueryPlan<B: KvClient = KvBackend> {
+pub struct SubqueryPlan<B: KvClient = TiKvClient> {
   /// Evaluation kind.
   pub kind: SubqueryKind,
   /// Left operands of an `IN` / row-`IN` test.
@@ -588,7 +588,7 @@ pub struct SubqueryPlan<B: KvClient = KvBackend> {
 
 /// Publishes scalar subquery results into the cell shared by every bound
 /// expression, then streams the wrapped plan unchanged.
-pub struct SubqueryExec<B: KvClient = KvBackend> {
+pub struct SubqueryExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   plan_li: Vec<SubqueryPlan<B>>,
@@ -686,4 +686,4 @@ impl<B: KvClient> ExecutorMeta for SubqueryExec<B> {
 }
 
 /// Rebuilds one correlated subquery plan for a single outer row.
-pub type SubqueryFactory<B = KvBackend> = Box<dyn FnMut() -> Result<Box<PhysExec<B>>>>;
+pub type SubqueryFactory<B = TiKvClient> = Box<dyn FnMut() -> Result<Box<PhysExec<B>>>>;

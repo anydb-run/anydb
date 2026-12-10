@@ -7,7 +7,7 @@ use anydb_valkey_search::{
 };
 use common::{Fixture, block_on};
 
-fn corpus() -> SearchEngine<anydb_kv::MockTiKvClient> {
+fn corpus() -> SearchEngine<anydb_kv_mock::MockTiKvClient> {
   let engine = Fixture::new().engine();
   block_on(async {
     let mut schema = IndexSchema::new("idx", TsConfig::Simple).unwrap();

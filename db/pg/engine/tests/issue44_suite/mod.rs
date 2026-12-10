@@ -9,13 +9,16 @@ use std::{
 };
 
 use anydb_base::{Oid, RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{
   AuthLookup, BindReq, CopyOutStep, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus,
 };
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+
+use crate::support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -29,7 +32,7 @@ fn diag_code(error: Box<anydb_pg_err::PgDiag>) -> String {
 
 async fn new_seeded_engine() -> Result<
   (
-    Rc<EngineCtx>,
+    Rc<EngineCtx<MockTiKvClient>>,
     AuthLookup,
     anydb_tenant::TenantMeta,
     anydb_catalog::DatabaseMeta,
@@ -37,7 +40,7 @@ async fn new_seeded_engine() -> Result<
   ),
   Box<dyn error::Error>,
 > {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
@@ -50,14 +53,20 @@ async fn new_seeded_engine() -> Result<
   ))
 }
 
-async fn new_session() -> Result<(Rc<EngineCtx>, EmbedSqlSession), Box<dyn error::Error>> {
+async fn new_session() -> Result<
+  (
+    Rc<EngineCtx<MockTiKvClient>>,
+    EmbedSqlSession<MockTiKvClient>,
+  ),
+  Box<dyn error::Error>,
+> {
   let (engine, lookup, ..) = new_seeded_engine().await?;
   let session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity);
   Ok((engine, session))
 }
 
 async fn run_rows(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -83,7 +92,7 @@ async fn run_rows(
 }
 
 async fn exec_ok(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -113,7 +122,10 @@ async fn exec_ok(
   }
 }
 
-async fn exec_err(session: &mut EmbedSqlSession, sql: &str) -> Box<anydb_pg_err::PgDiag> {
+async fn exec_err(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  sql: &str,
+) -> Box<anydb_pg_err::PgDiag> {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())

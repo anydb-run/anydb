@@ -5,3 +5,4 @@
 //! shared.
 
 mod sql_test_suite;
+mod support;

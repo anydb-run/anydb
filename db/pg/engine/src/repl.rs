@@ -1,4 +1,4 @@
-//! Replication backend over the embedded catalog, real/mock KV backend, and CDC stream.
+//! Replication backend over the embedded catalog, static KV backend, and CDC stream.
 //!
 //! Leases and slot watermarks live in `SYS_REPL_*` rows and are persisted with
 //! optimistic Percolator transactions, while snapshot reads resolve at the
@@ -19,12 +19,11 @@ use anydb_catalog::{
 use anydb_cdc::{CdcChangeBatch, PipelineCfg};
 use anydb_engine_spi::ChangeOp;
 use anydb_kv::{
-  CdcEvent, CdcOp, GcPd, GetReq, KeyspaceCodec, KvBackend, KvClient, ReadMode, ScanReq,
+  CdcEvent, CdcOp, GcPd, GetReq, KeyspaceCodec, KvClient, PdClient, ReadMode, ScanReq, TiKvClient,
 };
 use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState};
 use anydb_runtime::runtime::{
-  CdcFactory, CdcFeedSpi, FeedKind, RuntimeCdcFeed, RuntimeGc, delete_gc_barrier_with,
-  set_gc_barrier_with,
+  CdcFactory, CdcFeedSpi, GrpcFeed, RuntimeCdcFeed, delete_gc_barrier, set_gc_barrier,
 };
 use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
 use hio::time::sleep;
@@ -70,8 +69,8 @@ fn into_change_batch(batch: CdcChangeBatch) -> ChangeBatch {
 /// Replication backend bound to one tenant and database.
 ///
 /// The GC source is a static generic with the production default, so a caller
-/// may inject the simulator or a recording PD without naming `RuntimeGc`.
-pub struct EmbedReplBackend<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind, G: GcPd = RuntimeGc>
+/// may inject any `GcPd` source without naming a concrete PD client.
+pub struct EmbedReplBackend<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: GcPd = PdClient>
 {
   backend: B,
   keyspace: KeyspaceCodec,
@@ -463,7 +462,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> ReplBackend for EmbedReplBackend<B, S,
       .gc
       .as_deref()
       .ok_or_else(|| Error::Backend(String::from("no GC source for barrier")))?;
-    set_gc_barrier_with(gc, keyspace_id, service_id, safe_point, ttl)
+    set_gc_barrier(gc, keyspace_id, service_id, safe_point, ttl)
       .await
       .map_err(|err| Error::Backend(err.to_string()))
   }
@@ -474,7 +473,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> ReplBackend for EmbedReplBackend<B, S,
       .gc
       .as_deref()
       .ok_or_else(|| Error::Backend(String::from("no GC source for barrier")))?;
-    delete_gc_barrier_with(gc, keyspace_id, service_id)
+    delete_gc_barrier(gc, keyspace_id, service_id)
       .await
       .map_err(|err| Error::Backend(err.to_string()))
   }

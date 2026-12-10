@@ -1,6 +1,7 @@
 //! UNIQUE enforcement across numeric, inet, jsonb and range key columns.
 
-use anydb_pg_engine::AnyDbInstance;
+mod support;
+
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -15,7 +16,7 @@ fn sql<T>(out: PgResult<T>) -> Result<T, String> {
 fn unique_index_backfill_rejects_duplicates_for_each_key_type() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -48,7 +49,7 @@ fn unique_index_backfill_rejects_duplicates_for_each_key_type() -> TestResult {
 fn unique_constraints_reject_equivalent_values_on_insert() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;

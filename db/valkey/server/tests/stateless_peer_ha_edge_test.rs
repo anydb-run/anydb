@@ -1,7 +1,6 @@
 //! Multi-tenant routing, binary Lua payloads, CAS conflict recovery, and codec validation tests.
 
-#![cfg(feature = "mock")]
-
+mod support;
 use core::time::Duration;
 use std::{
   io,
@@ -21,8 +20,7 @@ use anydb_tenant::{
 };
 use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
 use anydb_valkey_server::{
-  AclPolicy, AclUserRecord, ActiveSessionTable, SharedMockValkey, ValkeyAuth, ValkeyServer,
-  core_cfg,
+  AclPolicy, AclUserRecord, ActiveSessionTable, core_cfg,
   meta_codec::{ACU_PREFIX, decode_acl_user, decode_epoch, encode_acl_user, tenant_prefix_range},
   sha256,
 };
@@ -34,6 +32,10 @@ use hio::{
 };
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
+use support::{
+  shared::SharedMockValkey,
+  snapshot::{MockAuthPlane, MockServer},
+};
 
 fn encode_command(arg_li: &[&[u8]]) -> Vec<u8> {
   let mut out = format!("*{}\r\n", arg_li.len()).into_bytes();
@@ -89,7 +91,7 @@ async fn call_tcp(
   recv_frame(stream, read_buf).await
 }
 
-fn install_tenant(auth: &ValkeyAuth, tenant_id: u64, name: &str) {
+fn install_tenant(auth: &MockAuthPlane, tenant_id: u64, name: &str) {
   let tid = TenantId::new(tenant_id);
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::Valkey);
@@ -136,7 +138,7 @@ fn spawn_multi_tenant_peer(shared: &SharedMockValkey, node_id: u64) -> (SocketAd
   let addr = listener.tcp_addr().expect("tcp addr");
   let stop = Shutdown::new();
 
-  let auth = ValkeyAuth::with_tikv_default(
+  let auth = MockAuthPlane::with_tikv_default(
     16,
     shared.tenant_store("valkey"),
     "default",
@@ -147,10 +149,12 @@ fn spawn_multi_tenant_peer(shared: &SharedMockValkey, node_id: u64) -> (SocketAd
   .expect("local auth");
   install_tenant(&auth, 2, "acme");
   let active = ActiveSessionTable::new();
-  let server = ValkeyServer::from_shared(Rc::new(auth))
-    .with_shared_active_table(Rc::new(active))
-    .with_node_id(node_id)
-    .with_shared_mock(shared, "valkey");
+  let server = shared.attach(
+    MockServer::from_shared(Rc::new(auth))
+      .with_shared_active_table(Rc::new(active))
+      .with_node_id(node_id),
+    "valkey",
+  );
 
   let hook = server.hook();
   let mut cfg = core_cfg();
@@ -535,8 +539,8 @@ async fn cold_kv_snapshot_load_enforces_max_conn_across_nodes() {
 
   // Neither plane installs the snapshot in memory, so both logins must load it
   // from `<prefix>_sys` through `load_by_name` on a cold cache.
-  let auth_a = ValkeyAuth::with_tikv_node(8, store.clone(), 11, 0).expect("node a auth");
-  let auth_b = ValkeyAuth::with_tikv_node(8, store, 12, 0).expect("node b auth");
+  let auth_a = MockAuthPlane::with_tikv_node(8, store.clone(), 11, 0).expect("node a auth");
+  let auth_b = MockAuthPlane::with_tikv_node(8, store, 12, 0).expect("node b auth");
   assert_eq!(auth_a.plane().cached_tenant_cnt(), 0);
   assert_eq!(auth_b.plane().cached_tenant_cnt(), 0);
 

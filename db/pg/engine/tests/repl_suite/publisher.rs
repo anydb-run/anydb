@@ -1,10 +1,13 @@
+use support::SimEngine;
+
 use super::*;
+use crate::support;
 
 #[test]
 fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -76,8 +79,8 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
     assert_eq!(cell_txt(&merged[0], 0), "{10,20}");
 
     // 4) `SET TRANSACTION SNAPSHOT` pins read timestamp to exported snapshot_ts.
-    let snap_ts = engine.mock_cluster().expect("mock engine").tso_one();
-    let backend = engine.repl_backend(tenant.tenant_id.get(), database.db_id.get());
+    let snap_ts = engine.sim_cluster().expect("mock engine").tso_one();
+    let backend = engine.repl_backend_with(tenant.tenant_id.get(), database.db_id.get(), Some(mock_cdc_factory), engine.sim_cluster().map(Rc::new));
     let snap_now_ms = Tso::new(snap_ts).physical_ms();
     let snap_rec = SnapshotRecord::new(
       "slot_snap",

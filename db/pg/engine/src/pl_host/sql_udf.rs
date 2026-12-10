@@ -11,7 +11,7 @@ use anydb_base::{OwnedDatum, SqlType};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{EvalEnv, SlotValue, dialect_policy, eval_expr_env};
 use anydb_expr::{ExprId, ExprNode, FuncId};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_binder::bind_sql;
 use anydb_plan::{
   AggFunc, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, Slot, TableFunc,
@@ -40,7 +40,7 @@ use crate::{
 const SQL_UDF_DEPTH: u8 = 32;
 
 /// Inputs to construct one synchronous `LANGUAGE sql` routine evaluator.
-pub(crate) struct SqlUdfReq<'a, B: KvClient = KvBackend> {
+pub(crate) struct SqlUdfReq<'a, B: KvClient = TiKvClient> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: &'a SessionIdentity,
   pub(crate) catalog: Rc<EmbedCatalog>,

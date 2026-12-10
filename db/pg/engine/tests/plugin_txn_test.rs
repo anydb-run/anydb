@@ -3,6 +3,8 @@
 
 #![cfg(any(feature = "builtin_all", feature = "pg_abi"))]
 
+mod support;
+
 use std::error;
 #[cfg(feature = "pg_abi")]
 use std::path::Path;
@@ -20,11 +22,13 @@ use std::{rc::Rc, thread::Builder, time::Instant};
 
 #[cfg(feature = "builtin_all")]
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
+#[cfg(feature = "builtin_all")]
+use anydb_kv_mock::MockTiKvClient;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::PgAbiHost;
 use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
 #[cfg(feature = "builtin_all")]
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, own_output};
+use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, own_output};
 #[cfg(feature = "builtin_all")]
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::PgResult;
@@ -38,6 +42,8 @@ use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 #[cfg(feature = "builtin_all")]
 use hio_sync::AbortSource;
+#[cfg(feature = "builtin_all")]
+use support::SimEngine;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -91,7 +97,10 @@ where
 }
 
 #[cfg(feature = "builtin_all")]
-async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOutcome, Box<PgDiag>> {
+async fn try_exec(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  query: &str,
+) -> Result<QueryOutcome, Box<PgDiag>> {
   let abort = AbortSource::new();
   let token = abort.token();
   let budget = session.budget_at(Instant::now());
@@ -106,7 +115,7 @@ async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOut
 
 #[cfg(feature = "builtin_all")]
 async fn exec(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   query: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   try_exec(session, query)
@@ -117,7 +126,7 @@ async fn exec(
 /// Whether the session's scope currently reports `name` in `pg_extension`.
 #[cfg(feature = "builtin_all")]
 async fn ext_in_session(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   name: &str,
 ) -> Result<bool, Box<dyn error::Error>> {
   let out = exec(
@@ -131,7 +140,7 @@ async fn ext_in_session(
 /// Counts `pg_extension` rows named `name` in the session's database.
 #[cfg(feature = "builtin_all")]
 async fn session_ext_count(
-  session: &mut anydb_pg_engine::SessionHandle,
+  session: &mut anydb_pg_engine::SessionHandle<MockTiKvClient>,
   name: &str,
 ) -> Result<usize, Box<dyn error::Error>> {
   let query = format!("SELECT count(*) FROM pg_extension WHERE extname = '{name}'");
@@ -146,7 +155,7 @@ async fn session_ext_count(
 fn drop_database_releases_only_its_extension_scope() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut db1 = instance.session()?;
     sql(db1.execute("CREATE DATABASE txn_iso").await)?;
     let db2_id = {
@@ -187,11 +196,11 @@ fn reload_catalog_releases_removed_scope_while_peer_keeps_extension() -> TestRes
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db1_meta, role) = node_a
         .seed("txn_t", "txn_a", "txn_u", TimeoutCeiling::default())
         .await?;
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       node_b.mark_db_stale(tenant.tenant_id, db1_meta.db_id, 0, None);
       node_b
         .ensure_db_loaded(tenant.tenant_id, db1_meta.db_id, TimeoutBudget::empty())
@@ -270,7 +279,7 @@ fn interleaved_tenant_extension_lifecycle_leaks_nothing() -> TestResult {
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node = Rc::new(support::mock_engine(&cfg)?);
       let (tenant_a, db_a, role_a) = node
         .seed(
           "s6c_iso_a",
@@ -361,8 +370,8 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       for node in [&node_a, &node_b] {
         node.apply_plugin_set(&PluginSet::new().with_native_dir(&fixture_dir))?;
       }
@@ -390,7 +399,6 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
         "50"
       );
 
-
       node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
       node_b.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
       exec(&mut sess_b, "DROP FUNCTION reload_direct_add(int4, int4)").await?;
@@ -400,7 +408,6 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
           .is_err(),
         "the dropping node still resolved the function"
       );
-
 
       node_a.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
       node_a.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
@@ -430,7 +437,7 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
 fn query_scoped_set_limit_does_not_leak() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     sql(session.execute("CREATE EXTENSION pg_trgm").await)?;
     let baseline = cell_text(&sql(session.execute("SELECT show_limit()").await)?, 0, 0);
@@ -477,10 +484,10 @@ fn failed_c_function_leaves_no_catalog_row_or_handler() -> TestResult {
   let (so_path, fixture_dir) = fixture_paths()?;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::builder(AnyDbConfig::default())
-      .with_native_dir(fixture_dir)
-      .build()
-      .await?;
+    let instance = support::BuildMock::build_mock(
+      AnyDbInstance::builder(AnyDbConfig::default()).with_native_dir(fixture_dir),
+    )
+    .await?;
     let mut session = instance.session()?;
     let create = format!(
       "CREATE FUNCTION txn_missing(int4, int4) RETURNS int4 AS '{so_path}', 'missing_symbol' LANGUAGE C STRICT"
@@ -572,11 +579,12 @@ fn failed_script_rolls_back_repeated_c_func_mutations_in_lifo_order() -> TestRes
   )?;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::builder(AnyDbConfig::default())
-      .with_native_dir(&ext_dir.path)
-      .with_native_dir(&fixture_dir)
-      .build()
-      .await?;
+    let instance = support::BuildMock::build_mock(
+      AnyDbInstance::builder(AnyDbConfig::default())
+        .with_native_dir(&ext_dir.path)
+        .with_native_dir(&fixture_dir),
+    )
+    .await?;
     let mut session = instance.session()?;
     session
       .execute("CREATE EXTENSION lifo_demo")

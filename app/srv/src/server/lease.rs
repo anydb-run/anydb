@@ -22,7 +22,7 @@ use hio::{
 const LEASE_RENEW_STEP: Duration = Duration::from_millis(LEASE_RENEW_MARGIN_MS / 2);
 
 /// Borrowed lease plane of one engine authentication adapter.
-pub(crate) trait LeaseAuth {
+pub trait LeaseAuth {
   /// Number of quota scopes currently holding at least one connection.
   fn lease_cnt(&self) -> usize;
 
@@ -42,7 +42,7 @@ pub(crate) trait LeaseAuth {
 }
 
 /// Renews the durable connection slices of one engine core until `stop` latches.
-pub(crate) fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
+pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
   auth: Rc<A>,
   engine: &'static str,
   stop: &Shutdown,
@@ -78,7 +78,7 @@ pub(crate) fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
 }
 
 #[cfg(feature = "pg")]
-impl LeaseAuth for anydb::PgTenantAuth {
+impl<B: anydb_kv::KvClient> LeaseAuth for anydb::PgTenantAuth<B> {
   #[inline]
   fn lease_cnt(&self) -> usize {
     self.active_lease_cnt()
@@ -103,7 +103,7 @@ impl LeaseAuth for anydb::PgTenantAuth {
   }
 }
 
-#[cfg(all(feature = "mariadb", feature = "mock"))]
+#[cfg(feature = "mariadb")]
 impl<L, S> LeaseAuth for anydb_mariadb_server::MariaDbAuth<L, S>
 where
   L: anydb_tenant::TenantLoader,

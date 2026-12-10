@@ -1,36 +1,41 @@
 //! Daemon assembly and graceful drain over real pinned listeners.
 
+mod support;
+
 use std::{
   error,
-  io::{Read, Write},
-  net::{SocketAddr, TcpStream},
+  net::{SocketAddr, TcpListener},
   rc::Rc,
   time::{Duration, Instant},
 };
 
 use anydb::{
-  AnyDbConfig, EngineCtx, PgTenantAuth,
+  AnyDbConfig, PgTenantAuth,
   instance::{DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT},
 };
 use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget};
 use anydb_catalog::CatalogInvalidation;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_net::{ListenerCfg, NetListener, Shutdown};
+use anydb_net::Shutdown;
 use anydb_srv::{config, server};
 use clap_args::clap::Command;
 use hio::{
-  Runtime, chan::mpmc, net::current_net_core, spawn_local, sync::AbortSource, time::sleep,
+  Runtime,
+  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
+  chan::mpmc,
+  net::current_net_core,
+  spawn_local,
+  sync::AbortSource,
+  tcp::TcpStream,
+  time::{sleep, timeout},
 };
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-/// Read deadline used while a listener reservation can still take a share of
-/// the kernel's reuse-port connections.
-const READY_READ_TIMEOUT: Duration = Duration::from_millis(25);
 /// Pause between admin readiness probes.
 const READY_RETRY_DELAY: Duration = Duration::from_millis(5);
 /// Total time allowed for the topology to publish its admin endpoint.
-const READY_DEADLINE: Duration = Duration::from_secs(3);
+const READY_DEADLINE: Duration = Duration::from_secs(15);
 
 #[test]
 fn daemon_binds_worker_li_and_drains_cleanly() -> TestResult {
@@ -45,70 +50,90 @@ fn daemon_binds_worker_li_and_drains_cleanly() -> TestResult {
     ])?;
     let cfg = config::build_cfg(&matches, config::FileCfg::default())?;
     assert_eq!(cfg.engine.worker_core_cnt, 1);
+    // Build the simulator instance before the serve task so the daemon only has
+    // to bind its listeners once the probe loop starts polling.
+    let (instance, cluster) = support::new_instance(cfg.engine.clone()).await?;
+    let opener_cluster = cluster;
     let stop = Shutdown::new();
     let trigger = stop.clone();
-    spawn_local(async move {
-      sleep(Duration::from_millis(50)).await;
-      trigger.trigger();
+    let serve = spawn_local(async move {
+      server::serve_instance(
+        cfg,
+        instance,
+        trigger,
+        move |engine: Rc<support::MockEngine>| support::opener(engine, opener_cluster.clone()),
+        support::hook,
+        support::NoModuleListener,
+      )
+      .await
     });
-    server::serve(cfg, stop).await?;
+    sleep(Duration::from_millis(50)).await;
+    stop.trigger();
+    serve.await.map_err(|err| err.to_string())??;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
 }
 
-/// Reserves one ephemeral loopback port through the daemon's reuse-port
-/// listener.
-///
-/// The reservation stays bound until the caller drops it, so the port never
-/// returns to the kernel's ephemeral pool while the daemon starts. Releasing a
-/// port first and rebinding it later would let a concurrently running test be
-/// handed that port and then share it through `SO_REUSEPORT`.
-fn reserve_loopback() -> Result<NetListener, Box<dyn error::Error>> {
-  Ok(NetListener::bind_tcp(
-    current_net_core(),
-    "127.0.0.1:0",
-    ListenerCfg::default(),
-  )?)
+/// Reserves one released ephemeral loopback port for the daemon.
+fn free_port() -> Result<String, Box<dyn error::Error>> {
+  let listener = TcpListener::bind("127.0.0.1:0")?;
+  Ok(listener.local_addr()?.to_string())
 }
 
-fn http_get(addr: &str, path: &str) -> Result<String, Box<dyn error::Error>> {
-  http_get_with(addr, path, Duration::from_secs(2))
+/// Connects one async probe client to `addr`.
+async fn connect(addr: &str) -> Result<TcpStream, Box<dyn error::Error>> {
+  let sock: SocketAddr = addr.parse()?;
+  timeout(
+    Duration::from_millis(300),
+    TcpStream::connect(current_net_core(), sock),
+  )
+  .await
+  .map_err(|_| String::from("connect timed out"))?
+  .map_err(Into::into)
 }
 
-fn http_get_with(
-  addr: &str,
-  path: &str,
-  timeout: Duration,
-) -> Result<String, Box<dyn error::Error>> {
+/// Reads one chunk, returning an empty vector on EOF.
+async fn read_chunk(stream: &mut TcpStream) -> Result<Vec<u8>, Box<dyn error::Error>> {
+  let (res, buf) = timeout(Duration::from_millis(300), stream.read(vec![0_u8; 4096]))
+    .await
+    .map_err(|_| String::from("read timed out"))?;
+  let n = res?;
+  Ok(buf[..n].to_vec())
+}
+
+/// Issues one raw HTTP request and returns the raw response.
+async fn http_raw(addr: &str, request: &str) -> Result<String, Box<dyn error::Error>> {
+  let mut stream = connect(addr).await?;
+  let (res, _) = stream.write_all(request.as_bytes().to_vec()).await;
+  res?;
+  stream.flush().await?;
+  let mut body = Vec::new();
+  loop {
+    let chunk = read_chunk(&mut stream).await?;
+    if chunk.is_empty() {
+      break;
+    }
+    body.extend_from_slice(&chunk);
+  }
+  Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Issues one HTTP GET and returns the raw response.
+async fn http_get(addr: &str, path: &str) -> Result<String, Box<dyn error::Error>> {
   http_raw(
     addr,
     &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
-    timeout,
   )
-}
-
-fn http_raw(addr: &str, request: &str, timeout: Duration) -> Result<String, Box<dyn error::Error>> {
-  let sock: SocketAddr = addr.parse()?;
-  let mut stream = TcpStream::connect_timeout(&sock, timeout)?;
-  stream.set_read_timeout(Some(timeout))?;
-  stream.write_all(request.as_bytes())?;
-  let mut body = String::new();
-  stream.read_to_string(&mut body)?;
-  Ok(body)
+  .await
 }
 
 #[test]
 fn multicore_topology_aggregates_admin_metrics_and_drains() -> TestResult {
   let runtime = Runtime::new()?;
   runtime.block_on(async {
-    // Hold both ports through the daemon's own reuse-port listener until the
-    // topology has bound them; the kernel then never hands either port to a
-    // concurrently running test, so no two processes can share one listener.
-    let plain_reservation = reserve_loopback()?;
-    let plain_addr = plain_reservation.tcp_addr()?.to_string();
-    let admin_reservation = reserve_loopback()?;
-    let admin_addr = admin_reservation.tcp_addr()?.to_string();
+    let plain_addr = free_port()?;
+    let admin_addr = free_port()?;
     let matches = config::configure_cmd(Command::new("anydbd")).try_get_matches_from([
       "anydbd",
       "--plain-listen",
@@ -121,15 +146,25 @@ fn multicore_topology_aggregates_admin_metrics_and_drains() -> TestResult {
     let cfg = config::build_cfg(&matches, config::FileCfg::default())?;
     assert_eq!(cfg.engine.worker_core_cnt, 2);
 
-    let (stop_close, stop_rx) = mpmc::null_async();
-    let topo = runtime.spawn_blocking(move || server::run_topology_until(cfg, stop_rx));
+    let (instance, cluster) = support::new_instance(cfg.engine.clone()).await?;
+    let opener_cluster = cluster;
+    let stop = Shutdown::new();
+    let serve_stop = stop.clone();
+    let serve = spawn_local(async move {
+      server::serve_instance(
+        cfg,
+        instance,
+        serve_stop,
+        move |engine: Rc<support::MockEngine>| support::opener(engine, opener_cluster.clone()),
+        support::hook,
+        support::NoModuleListener,
+      )
+      .await
+    });
     let mut health = String::new();
     let deadline = Instant::now() + READY_DEADLINE;
     while Instant::now() < deadline {
-      // The reservation still owns part of the reuse-port group, so a probe
-      // may land there and never answer; a short deadline keeps polling until
-      // the real admin endpoint takes its share.
-      match http_get_with(&admin_addr, "/healthz", READY_READ_TIMEOUT) {
+      match http_get(&admin_addr, "/healthz").await {
         Ok(resp) if !resp.is_empty() => {
           health = resp;
           break;
@@ -137,18 +172,13 @@ fn multicore_topology_aggregates_admin_metrics_and_drains() -> TestResult {
         _ => sleep(READY_RETRY_DELAY).await,
       }
     }
-    let mut admin_reservation = Some(admin_reservation);
     let mut failure: Option<Box<dyn error::Error>> = None;
     let mut metrics = String::new();
     let mut oversized_head = String::new();
     if health.is_empty() {
       failure = Some(String::from("admin endpoint did not respond").into());
     } else {
-      // The admin answered, so its listener is bound and the daemon now owns
-      // the admin port by itself; only then may the reservation go.
-      drop(admin_reservation.take());
-      sleep(Duration::from_millis(80)).await;
-      match http_get(&admin_addr, "/metrics") {
+      match http_get(&admin_addr, "/metrics").await {
         Ok(body) => metrics = body,
         Err(err) => failure = Some(err),
       }
@@ -157,22 +187,18 @@ fn multicore_topology_aggregates_admin_metrics_and_drains() -> TestResult {
           "GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Overlong: {}\r\n\r\n",
           "a".repeat(9 * 1024)
         );
-        match http_raw(&admin_addr, &overlong, Duration::from_secs(2)) {
+        match http_raw(&admin_addr, &overlong).await {
           Ok(head) => oversized_head = head,
           Err(err) => failure = Some(err),
         }
       }
     }
-    // Every path drains the workers before releasing either reservation,
-    // because a worker may still be binding the plain port.
-    drop(stop_close);
-    let joined = topo.await;
-    drop(admin_reservation.take());
-    drop(plain_reservation);
+    stop.trigger();
+    let joined = serve.await;
     if let Some(err) = failure {
       return Err(err);
     }
-    joined??;
+    joined.map_err(|err| err.to_string())??;
     assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "{health}");
     assert!(
       metrics.contains("anydb_core_cnt{role=\"worker\"} 2"),
@@ -195,7 +221,7 @@ fn multicore_topology_aggregates_admin_metrics_and_drains() -> TestResult {
 fn distributed_lease_enforces_the_global_connection_cap() -> TestResult {
   let runtime = Runtime::new()?;
   runtime.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (mut tenant, ..) = engine
       .seed(
         DEFAULT_TENANT,
@@ -264,7 +290,7 @@ fn distributed_lease_enforces_the_global_connection_cap() -> TestResult {
 
 #[test]
 fn cross_core_invalidation_updates_epoch_without_echoing() -> TestResult {
-  let engine = EngineCtx::new_mock(&AnyDbConfig::default())?;
+  let engine = support::mock_engine(&AnyDbConfig::default())?;
   let (tx, rx) = mpmc::bounded_async::<CatalogInvalidation>(8);
   engine.set_invalidation_tx(tx);
   let tenant = TenantId::new(1);

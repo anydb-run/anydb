@@ -24,7 +24,7 @@ fn cancel_cfg(start: Tso, local_node: u64) -> CdcResult<PipelineCfg> {
 }
 
 /// One cross-node cancel-signal listener fed by `SYS_CANCEL_SIGNAL`.
-pub struct EmbedCancelListener<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
+pub struct EmbedCancelListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> {
   engine: Rc<EngineCtx<B>>,
   /// Local backend pids aborted by the latest poll.
   pid_li: Vec<u32>,
@@ -43,7 +43,7 @@ pub struct EmbedCancelListener<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind
   started: bool,
 }
 
-impl<B: KvClient> EmbedCancelListener<B, FeedKind> {
+impl<B: KvClient> EmbedCancelListener<B, GrpcFeed> {
   /// Builds one listener over a core engine and its installed CDC factory.
   #[must_use]
   pub fn new(engine: Rc<EngineCtx<B>>) -> Self {

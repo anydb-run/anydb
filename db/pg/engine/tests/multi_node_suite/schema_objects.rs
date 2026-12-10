@@ -1,4 +1,7 @@
+use support::SimEngine;
+
 use super::*;
+use crate::support;
 
 #[test]
 fn routines_round_trip_into_non_public_schema() -> TestResult {
@@ -6,11 +9,11 @@ fn routines_round_trip_into_non_public_schema() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("rout_t", "rout_db", "rout_u", TimeoutCeiling::default())
         .await?;
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let auth = auth_lookup(tenant.clone(), db.clone(), role)
         .identity
         .clone();
@@ -57,11 +60,11 @@ fn alter_table_set_schema_moves_policies_and_triggers() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("move_t", "move_db", "move_u", TimeoutCeiling::default())
         .await?;
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let auth = auth_lookup(tenant.clone(), db.clone(), role).identity.clone();
       let tenant_id = auth.tenant_id;
       let db_id = auth.db_id;
@@ -137,7 +140,7 @@ fn drop_schema_rejects_public_and_cascades_routines_and_partitions() -> TestResu
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("drop_t", "drop_db", "drop_u", TimeoutCeiling::default())
         .await?;
@@ -195,7 +198,7 @@ fn drop_database_evicts_extension_and_routine_state() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node
         .seed("evict_t", "evict_db", "evict_u", TimeoutCeiling::default())
         .await?;

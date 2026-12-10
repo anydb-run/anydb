@@ -5,75 +5,32 @@
 //! - Cleanup of `SYS_META_EXT` `acl:t:*` entries on `DROP TABLE` and multi-target `GRANT` `search_path` resolution
 //! - Synchronous local `pg_cancel_backend` skipping unnecessary `SYS_CANCEL_SIGNAL` KV writes
 
+#[path = "support/pl_sql.rs"]
+mod pl_sql;
+mod support;
 use core::time::Duration;
-use std::{cell::Cell, rc::Rc, str::from_utf8};
+use std::{cell::Cell, rc::Rc};
 
 use anydb_base::{DatabaseId, EngineKind, SchemaId, TenantId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::MetaKind;
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation, cluster::IdleDbAction,
 };
-use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
+use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use anydb_sysview::{Error, SetvalRequest};
 use hio::{MockRuntime, chan::mpmc, join, time::sleep};
 use hio_sync::AbortSource;
+use pl_sql::{cell_str, exec_all, exec_err};
+use support::SimEngine;
 
 type TestResult = Result<(), String>;
 
-fn sql<T>(out: PgResult<T>) -> Result<T, String> {
-  out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
-}
-
-async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), String> {
-  let abort = AbortSource::new();
-  let token = abort.token();
-  let _ = sql(
-    session
-      .execute_simple(batch, TimeoutBudget::empty(), &token)
-      .await,
-  )?;
-  Ok(())
-}
-
-async fn exec_err(session: &mut EmbedSqlSession, text: &str) -> Result<String, String> {
-  let abort = AbortSource::new();
-  let token = abort.token();
-  match session
-    .execute_simple(text, TimeoutBudget::empty(), &token)
-    .await
-  {
-    Ok(_) => Err(format!("expected failure: {text}")),
-    Err(diag) => Ok(diag.sqlstate.to_owned()),
-  }
-}
-
-async fn cell_str(session: &mut EmbedSqlSession, query: &str) -> Result<Option<String>, String> {
-  let abort = AbortSource::new();
-  let token = abort.token();
-  let mut out = sql(
-    session
-      .execute_simple(query, TimeoutBudget::empty(), &token)
-      .await,
-  )?;
-  let Some(ExecOutput::RowSet(batch)) = out.pop() else {
-    return Ok(None);
-  };
-  Ok(
-    batch
-      .row_li
-      .first()
-      .and_then(|row| row.first())
-      .and_then(|cell| cell.as_ref())
-      .and_then(|raw| from_utf8(raw).ok())
-      .map(str::to_owned),
-  )
-}
-
 async fn login(
-  auth: &PgTenantAuth,
+  auth: &PgTenantAuth<MockTiKvClient>,
   tenant: &str,
   role: &str,
   db: &str,
@@ -96,16 +53,16 @@ async fn login(
 }
 
 struct Fixture {
-  engine: Rc<EngineCtx>,
-  auth: PgTenantAuth,
-  admin: EmbedSqlSession,
+  engine: Rc<EngineCtx<MockTiKvClient>>,
+  auth: PgTenantAuth<MockTiKvClient>,
+  admin: EmbedSqlSession<MockTiKvClient>,
   db_id: DatabaseId,
   tenant_id: TenantId,
 }
 
 async fn build(tenant_name: &str) -> Result<Fixture, String> {
   let cfg = AnyDbConfig::default();
-  let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|e| e.to_string())?);
+  let engine = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
   let (tenant, db, ..) = engine
     .seed(tenant_name, "main_db", "admin", TimeoutCeiling::default())
     .await
@@ -199,7 +156,7 @@ fn role_default_guc_enforces_switch_rules_db_scope_and_revocation() -> TestResul
     exec_all(&mut admin_b, "DROP DATABASE main_db").await?;
 
     let peer_cfg = AnyDbConfig::default();
-    let peer = Rc::new(f.engine.clone_mock(&peer_cfg).map_err(|e| e.to_string())?);
+    let peer = Rc::new(f.engine.clone_core(&peer_cfg).map_err(|e| e.to_string())?);
     let db_b_id = f
       .engine
       .dir
@@ -543,7 +500,7 @@ fn add_column_if_not_exists_re_adds_dropped_column() -> TestResult {
 
 /// Asserts that a non-drop invalidation left the resident view readable.
 fn assert_dir_resident(
-  engine: &EngineCtx,
+  engine: &EngineCtx<MockTiKvClient>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,

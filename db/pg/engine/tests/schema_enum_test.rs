@@ -1,8 +1,10 @@
 //! Multi-schema namespaces, `search_path` switching and user-defined enum types.
 
+mod support;
 use std::{error, str::from_utf8};
 
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome, SessionHandle};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{QueryOutcome, SessionHandle};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 
@@ -12,20 +14,20 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn session() -> Result<SessionHandle, Box<dyn error::Error>> {
-  let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+async fn session() -> Result<SessionHandle<MockTiKvClient>, Box<dyn error::Error>> {
+  let instance = support::new_instance(AnyDbConfig::default()).await?;
   Ok(instance.session()?)
 }
 
 async fn exec(
-  session: &mut SessionHandle,
+  session: &mut SessionHandle<MockTiKvClient>,
   sql: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   session.execute(sql).await.map_err(diag)
 }
 
 async fn row_text_li(
-  session: &mut SessionHandle,
+  session: &mut SessionHandle<MockTiKvClient>,
   sql: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let out = exec(session, sql).await?;
@@ -46,7 +48,7 @@ async fn row_text_li(
 }
 
 async fn expect_error(
-  session: &mut SessionHandle,
+  session: &mut SessionHandle<MockTiKvClient>,
   sql: &str,
   sqlstate: &str,
 ) -> Result<(), Box<dyn error::Error>> {

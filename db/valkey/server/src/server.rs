@@ -16,9 +16,7 @@ use anydb_engine_spi::{
   ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq, IdleParkReq, IdleSessionSpi,
   RawConn, RunOutcome,
 };
-#[cfg(feature = "mock")]
-use anydb_kv::MockTiKvClient;
-use anydb_kv::{KvBackend, KvClient, TiKvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_net::TlsAcceptorSlot;
 use anydb_usage::UsageSender;
 use anydb_valkey_proto::RespVersion;
@@ -145,7 +143,7 @@ impl IdleSessionSpi for ValkeyIdle {
 ///
 /// The key-value backend is a static generic with a production default, so the
 /// server keeps monomorphised storage calls and no storage enum dispatch.
-pub struct ValkeyServer<B: KvClient = KvBackend> {
+pub struct ValkeyServer<B: KvClient = TiKvClient> {
   /// Dialect a fresh connection starts in.
   version: RespVersion,
   /// Login resolver and connection-slot accounting.
@@ -499,19 +497,11 @@ impl<B: KvClient> ValkeyServer<B> {
   }
 }
 
-impl ValkeyServer<KvBackend> {
+impl ValkeyServer<TiKvClient> {
   /// Attaches a live TiKV client so store and Lua commands run against storage.
   #[must_use]
   pub fn with_tikv(mut self, client: TiKvClient, keyspace: ValkeyKeyspace) -> Self {
     self.backend = Some(ValkeyBackend::tikv(client, keyspace));
-    self
-  }
-
-  /// Attaches an in-memory mock TiKV client for local and integration tests.
-  #[cfg(feature = "mock")]
-  #[must_use]
-  pub fn with_mock_store(mut self, client: MockTiKvClient, keyspace: ValkeyKeyspace) -> Self {
-    self.backend = Some(ValkeyBackend::mock(client, keyspace));
     self
   }
 }

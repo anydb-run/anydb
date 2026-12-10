@@ -12,6 +12,7 @@ use std::{
 
 use anydb::{EmbedSqlSession, Error as EngineError};
 use anydb_base::TimeoutBudget;
+use anydb_kv::KvClient;
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_srv::config::DaemonCfg;
@@ -148,7 +149,7 @@ pub fn loopback_pair() -> Result<LoopbackPair, VerifyError> {
 /// # Errors
 ///
 /// Returns the PostgreSQL diagnostic of the statement.
-pub async fn exec_sql(session: &mut EmbedSqlSession, text: &str) -> TestResult {
+pub async fn exec_sql<B: KvClient>(session: &mut EmbedSqlSession<B>, text: &str) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(text, TimeoutBudget::empty(), &abort.token())

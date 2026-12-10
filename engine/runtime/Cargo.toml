@@ -15,8 +15,6 @@ workspace = true
 
 [features]
 default = []
-# Deterministic in-process TiKV/PD simulator. Release builds never enable it.
-mock = ["anydb_kv/mock", "anydb_store/mock"]
 # Protocol-neutral SQL base shared by the PostgreSQL, MariaDB and Oracle
 # executors: the execution context, dialect policy, FTS, partitioning and tuple
 # keys. Wire protocols never enter this crate.
@@ -56,10 +54,3 @@ anydb_tenant.workspace = true
 anydb_tuple = { workspace = true, optional = true }
 anydb_usage.workspace = true
 
-[[test]]
-name = "static_generic"
-path = "tests/static_generic.rs"
-required-features = ["mock"]
-
-[dev-dependencies]
-hio = { workspace = true, features = ["chan", "mesh", "mock", "sync"] }

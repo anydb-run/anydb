@@ -675,7 +675,7 @@ fn finish_pk_lookup_join<B: KvClient>(
   ))))
 }
 
-struct PkLookupBuildReq<'a, B: KvClient = KvBackend> {
+struct PkLookupBuildReq<'a, B: KvClient = TiKvClient> {
   inner: &'a PhysExec<B>,
   inner_offset: usize,
   outer_offset: usize,

@@ -15,7 +15,8 @@ use anydb_ddl::{
   GcQueue, GcRun, GcTask, load_table, table_range, valkey_version_range,
 };
 use anydb_index::Handle;
-use anydb_kv::{GcCoordinator, GcPd, MockCluster, MutationEntry};
+use anydb_kv::{GcCoordinator, GcPd, MutationEntry};
+use anydb_kv_mock::MockCluster;
 use anydb_store::TableStore;
 use common::{
   DB_ID, SCHEMA_ID, TestResult, abort_token, backend, begin, row_a, row_n, seed_parent, table_meta,

@@ -8,11 +8,11 @@ use anydb_valkey_search::{
 };
 use common::{Fixture, block_on};
 
-fn engine() -> SearchEngine<anydb_kv::MockTiKvClient> {
+fn engine() -> SearchEngine<anydb_kv_mock::MockTiKvClient> {
   Fixture::new().engine()
 }
 
-fn create(metric: &str) -> SearchEngine<anydb_kv::MockTiKvClient> {
+fn create(metric: &str) -> SearchEngine<anydb_kv_mock::MockTiKvClient> {
   let engine = engine();
   block_on(async {
     engine
@@ -73,7 +73,11 @@ fn blob(value: &[f32]) -> Vec<u8> {
     .collect()
 }
 
-fn knn(engine: &SearchEngine<anydb_kv::MockTiKvClient>, raw: &str, value: &[f32]) -> SearchReply {
+fn knn(
+  engine: &SearchEngine<anydb_kv_mock::MockTiKvClient>,
+  raw: &str,
+  value: &[f32],
+) -> SearchReply {
   let mut param_bag = ParamBag::new();
   param_bag.insert_blob("blob", blob(value));
   block_on(engine.ft_search("idx", raw, &["WITHSCORES"], &param_bag)).unwrap()

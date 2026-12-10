@@ -54,7 +54,7 @@ fn abort_token_and_failed_txn_state_map_to_sqlstate() -> TestResult {
     assert_eq!(error.sqlstate(), "57014");
 
     let past = Instant::now() - Duration::from_millis(1);
-    let mut context = ExecContext::new(TimeoutBudget::new(Some(past), None, None));
+    let mut context = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::new(Some(past), None, None));
     let mut exec = PhysExec::Values(ValuesExec::new(vec![SqlType::Int8], vec![int(&[1])]));
     let error = exec.next_chunk(&mut context).await.expect_err("timeout");
     assert_eq!(error.sqlstate(), "57014");
@@ -133,7 +133,7 @@ fn tikv_dag_pull_returns_seeded_rows() -> TestResult {
     let client = MockTiKvClient::new(cluster.clone(), codec);
     let plan = DagPlan::table_scan(1024, Vec::new());
     let exec = TiKvDagExec::new(
-      KvBackend::Mock(client),
+      client,
       plan,
       Vec::new(),
       Vec::new(),
@@ -192,7 +192,7 @@ fn tikv_scan_decodes_stage_one_extended_types() -> TestResult {
       SqlType::Clob,
     ];
     let exec = TiKvDagExec::new(
-      KvBackend::Mock(client),
+      client,
       DagPlan::table_scan(1024, Vec::new()),
       Vec::new(),
       Vec::new(),
@@ -268,7 +268,7 @@ fn executor_type_layout_budget() {
   // Cold, heap-only payloads are boxed so the enum and its pull future stay
   // small; the error stays copy-cheap too.
   assert!(size_of::<Error>() <= 64);
-  assert!(size_of::<PhysExec>() <= 384);
+  assert!(size_of::<PhysExec<MockTiKvClient>>() <= 384);
 }
 
 #[test]
@@ -299,9 +299,9 @@ fn pull_future_stays_small() -> TestResult {
 fn phys_exec_and_pull_future_stay_within_the_frame_budget() {
   use core::mem::{size_of, size_of_val};
   assert!(
-    size_of::<PhysExec>() <= 256,
-    "PhysExec is {} bytes",
-    size_of::<PhysExec>()
+    size_of::<PhysExec<MockTiKvClient>>() <= 256,
+    "PhysExec<MockTiKvClient> is {} bytes",
+    size_of::<PhysExec<MockTiKvClient>>()
   );
   let rt = MockRuntime::new().expect("runtime");
   rt.block_on(async {
