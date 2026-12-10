@@ -1,7 +1,7 @@
 use core::str::from_utf8;
 
 use anydb_base::{JsonbDoc, JsonbRef};
-use hipstr::LocalHipByt;
+use hipstr::{LocalHipByt, LocalHipStr};
 use uuid::Uuid;
 
 /// One half-open logical key range.
@@ -494,11 +494,11 @@ fn copr_bytea(raw: &LocalHipByt<'static>, ty: SqlType) -> Result<OwnedDatum> {
   })
 }
 
-/// Decodes UTF-8 text, keeping the raw bytes when the payload is not UTF-8.
-fn utf8_or_bytea(raw: &[u8]) -> OwnedDatum {
+/// Decodes UTF-8 text, sharing the raw bytes when the payload is not UTF-8.
+fn utf8_or_bytea(raw: &LocalHipByt<'static>) -> OwnedDatum {
   from_utf8(raw).map_or_else(
-    |_| OwnedDatum::Bytea(raw.to_vec().into()),
-    |text| OwnedDatum::Text(text.to_owned().into()),
+    |_| OwnedDatum::Bytea(raw.clone()),
+    |text| OwnedDatum::Text(LocalHipStr::from(text)),
   )
 }
 

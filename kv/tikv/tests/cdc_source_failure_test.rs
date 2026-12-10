@@ -1,6 +1,7 @@
 //! `GrpcCdcSource` failure paths: empty discovery and failed re-registration.
 
 use std::{
+  io,
   net::Ipv4Addr,
   rc::Rc,
   time::{Duration, Instant},
@@ -73,12 +74,15 @@ impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
     let mut pos = 0;
     while pos < raw.len() {
       let buf = LocalBuf::copy_from_slice(&raw[pos..]);
-      let total = buf.len();
       let (res, _) = self.tx.write(buf).await;
-      pos += res?;
-      if pos >= total {
-        break;
+      let written = res?;
+      if written == 0 {
+        return Err(IoError::from(io::Error::new(
+          io::ErrorKind::WriteZero,
+          "h2 peer made no write progress",
+        )));
       }
+      pos += written;
     }
     Ok(())
   }
