@@ -57,8 +57,9 @@ use anydb_pg_proto::{
   BindReq, CLIENT_ENCODING, CopyOutStart, CopyOutStep, DATE_STYLE, DecodeBuf, ExecOutput,
   FieldDescription, FormatCode, GucDelta, GucSetting, INTEGER_DATETIMES, NotificationItem,
   PgResult, RowBatch, SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM,
-  STANDARD_CONFORMING_STRINGS, SqlSessionSpi, StmtDescription, TIME_ZONE, TransactionStatus,
-  decode_pg_array_binary_with, decode_pg_array_text, encode_datum_text, encode_datum_typed,
+  STANDARD_CONFORMING_STRINGS, SqlSessionSpi, StmtDescription, TIME_ZONE, TimeZoneSpec,
+  TransactionStatus, decode_pg_array_binary_with, decode_pg_array_text, encode_datum_text,
+  encode_datum_typed_tz,
 };
 use anydb_pg_repl::{SnapshotRecord, snapshot_key};
 use anydb_pg_server::notify::{

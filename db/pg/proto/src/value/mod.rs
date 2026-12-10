@@ -35,7 +35,7 @@ use itoa::Buffer as ItoaBuffer;
 use jiff::{
   Error as JiffError, Timestamp,
   fmt::{Write as JiffWrite, strtime::BrokenDownTime},
-  tz::TimeZone,
+  tz::{Offset, TimeZone},
 };
 use memchr::memchr;
 use net::{parse_inet, read_inet_binary, require_cidr, write_cidr, write_inet, write_inet_binary};
@@ -232,6 +232,71 @@ pub fn encode_datum_typed(
   format: FormatCode,
   out: &mut Vec<u8>,
 ) -> Result<()> {
+  encode_datum_typed_tz(sql_type, datum, format, out, None)
+}
+
+/// Session time zone prepared once and reused for every result cell.
+///
+/// The wrapper keeps the wire codec independent from the engine's dependency
+/// graph while still parsing an IANA name or numeric offset only once.
+#[derive(Debug, Clone)]
+pub struct TimeZoneSpec(TimeZone);
+
+impl TimeZoneSpec {
+  /// Parses an IANA name or numeric offset, falling back to UTC.
+  pub fn parse(raw: &str) -> Self {
+    let raw = raw.trim();
+    if let Ok(zone) = TimeZone::get(raw) {
+      return Self(zone);
+    }
+    if let Some(zone) = parse_fixed_offset(raw) {
+      return Self(zone);
+    }
+    Self(TimeZone::UTC)
+  }
+
+  /// Fixed-offset zone built from seconds east of UTC.
+  pub fn from_seconds(seconds: i32) -> Option<Self> {
+    Offset::from_seconds(seconds)
+      .ok()
+      .map(|offset| Self(TimeZone::fixed(offset)))
+  }
+}
+
+fn parse_fixed_offset(raw: &str) -> Option<TimeZone> {
+  let (sign, rest) = if let Some(rest) = raw.strip_prefix('+') {
+    (1_i32, rest)
+  } else {
+    (-1_i32, raw.strip_prefix('-')?)
+  };
+  let (hour, minute, second): (i32, i32, i32) = if let Some((hour, minute)) = rest.split_once(':') {
+    let mut part_iter = minute.split(':');
+    let minute = part_iter.next()?.parse().ok()?;
+    let second = part_iter.next().map_or(Some(0), |part| part.parse().ok())?;
+    (hour.parse().ok()?, minute, second)
+  } else if rest.len() == 4 {
+    (rest[..2].parse().ok()?, rest[2..].parse().ok()?, 0)
+  } else {
+    (rest.parse().ok()?, 0, 0)
+  };
+  if !(0..=15).contains(&hour) || minute > 59 || second > 59 {
+    return None;
+  }
+  let total = sign * (hour * 3_600 + minute * 60 + second);
+  Offset::from_seconds(total).ok().map(TimeZone::fixed)
+}
+
+/// Writes a scalar in the requested wire format under a session time zone.
+///
+/// `timestamptz` text carries the numeric offset of `time_zone`; `None` keeps
+/// the stateless UTC rendering.
+pub fn encode_datum_typed_tz(
+  sql_type: SqlType,
+  datum: Datum<'_>,
+  format: FormatCode,
+  out: &mut Vec<u8>,
+  time_zone: Option<&TimeZoneSpec>,
+) -> Result<()> {
   if let Some(actual) = datum.sql_type()
     && !datum_matches(sql_type, actual)
   {
@@ -247,17 +312,14 @@ pub fn encode_datum_typed(
     && sql_type == SqlType::TimestampTz
     && format == FormatCode::Text
   {
-    // PostgreSQL renders every `timestamptz` with a numeric UTC offset; the
-    // session TimeZone is UTC, so the suffix is always `+00`.
-    write_timestamp(out, value)?;
-    out.extend_from_slice(b"+00");
+    write_timestamp_tz(out, value, time_zone)?;
     return Ok(());
   }
   if let Datum::Array(arr) = datum
     && format == FormatCode::Text
     && matches!(sql_type, SqlType::TimestampTzArray | SqlType::CidrArray)
   {
-    write_typed_array_text(arr, sql_type.array_element(), out)?;
+    write_typed_array_text(arr, sql_type.array_element(), out, time_zone)?;
     return Ok(());
   }
   match (sql_type, format, datum) {
@@ -278,6 +340,45 @@ pub fn encode_datum_typed(
   }
 }
 
+/// Renders a `timestamptz` as wall-clock text plus its numeric UTC offset.
+fn write_timestamp_tz(
+  out: &mut Vec<u8>,
+  timestamp: Timestamp,
+  time_zone: Option<&TimeZoneSpec>,
+) -> Result<()> {
+  let Some(time_zone) = time_zone else {
+    write_timestamp(out, timestamp)?;
+    out.extend_from_slice(b"+00");
+    return Ok(());
+  };
+  let offset = time_zone.0.to_offset(timestamp).seconds();
+  let local_micro = timestamp
+    .as_microsecond()
+    .checked_add(i64::from(offset).saturating_mul(1_000_000))
+    .ok_or(ProtoError::BadValue("timestamptz"))?;
+  let local =
+    Timestamp::from_microsecond(local_micro).map_err(|_| ProtoError::BadValue("timestamptz"))?;
+  write_timestamp(out, local)?;
+  write_utc_offset(out, offset);
+  Ok(())
+}
+
+/// Appends one PostgreSQL numeric UTC offset, such as `+08` or `-05:30`.
+fn write_utc_offset(out: &mut Vec<u8>, offset: i32) {
+  let sign = if offset < 0 { '-' } else { '+' };
+  let abs = offset.unsigned_abs();
+  let hour = abs / 3_600;
+  let minute = (abs % 3_600) / 60;
+  let second = abs % 60;
+  let _ = write!(VecWriter(out), "{sign}{hour:02}");
+  if minute != 0 || second != 0 {
+    let _ = write!(VecWriter(out), ":{minute:02}");
+  }
+  if second != 0 {
+    let _ = write!(VecWriter(out), ":{second:02}");
+  }
+}
+
 /// Renders a one-dimensional array whose elements need the typed scalar codec.
 ///
 /// `timestamptz[]` and `cidr[]` cannot use the shared array text writer: the
@@ -287,6 +388,7 @@ fn write_typed_array_text(
   arr: SqlArrayRef<'_>,
   elem_type: Option<SqlType>,
   out: &mut Vec<u8>,
+  time_zone: Option<&TimeZoneSpec>,
 ) -> Result<()> {
   let Some(elem_type) = elem_type else {
     return encode_datum(Datum::Array(arr), FormatCode::Text, out);
@@ -306,7 +408,13 @@ fn write_typed_array_text(
       continue;
     }
     scratch.clear();
-    encode_datum_typed(elem_type, value.as_datum(), FormatCode::Text, &mut scratch)?;
+    encode_datum_typed_tz(
+      elem_type,
+      value.as_datum(),
+      FormatCode::Text,
+      &mut scratch,
+      time_zone,
+    )?;
     write_quoted_array_elem(&scratch, out);
   }
   out.push(b'}');

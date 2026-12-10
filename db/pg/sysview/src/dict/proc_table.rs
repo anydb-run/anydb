@@ -739,6 +739,24 @@ pub static PROC_LI: &[PgProcRow] = &[
     'i',
     false
   ),
+  p!(
+    11092,
+    "percentile_cont",
+    OidMap::FLOAT8,
+    &[OidMap::FLOAT8],
+    'a',
+    'i',
+    false
+  ),
+  p!(
+    11093,
+    "percentile_disc",
+    OidMap::ANY_ELEMENT,
+    &[OidMap::ANY_ELEMENT],
+    'a',
+    'i',
+    false
+  ),
 ];
 
 /// Looks up a function row by OID.

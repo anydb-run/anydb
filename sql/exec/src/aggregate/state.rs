@@ -125,6 +125,12 @@ pub(crate) enum AggState {
     cnt: u64,
   },
   Var(PartialVar),
+  Percentile {
+    /// Direct-argument fraction in `[0, 1]`.
+    fraction: f64,
+    /// Non-null ordered values collected from the input.
+    item_li: Vec<OwnedDatum>,
+  },
 }
 impl AggState {
   pub(crate) fn new(func: AggFunc) -> Self {
@@ -168,6 +174,10 @@ impl AggState {
       },
       AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg => Self::JsonbObjectAgg {
         pair_li: VecDeque::new(),
+      },
+      AggFunc::PercentileCont | AggFunc::PercentileDisc => Self::Percentile {
+        fraction: 0.0,
+        item_li: Vec::new(),
       },
     }
   }
@@ -322,7 +332,31 @@ impl AggState {
           item_li.push_back((value.clone(), key_li.to_vec()));
         }
       }
-      Self::JsonbObjectAgg { .. } => {}
+      Self::JsonbObjectAgg { .. } | Self::Percentile { .. } => {}
+    }
+    Ok(())
+  }
+
+  /// Feeds one ordered-set percentile input and its direct fraction argument.
+  pub(crate) fn feed_percentile(
+    &mut self,
+    value: Option<&OwnedDatum>,
+    fraction: f64,
+  ) -> Result<()> {
+    if !(0.0..=1.0).contains(&fraction) {
+      return Err(Error::Invalid(
+        "percentile value is not between 0 and 1",
+      ));
+    }
+    if let Self::Percentile {
+      fraction: current,
+      item_li,
+    } = self
+    {
+      *current = fraction;
+      if let Some(value) = non_null(value) {
+        item_li.push(value.clone());
+      }
     }
     Ok(())
   }
@@ -452,7 +486,7 @@ impl AggState {
           pair_li.pop_front();
         }
       }
-      Self::Min(_) | Self::Max(_) => {}
+      Self::Min(_) | Self::Max(_) | Self::Percentile { .. } => {}
     }
     Ok(())
   }

@@ -299,7 +299,7 @@ fn uuid_and_time_builtin() {
     eval(&node_li, &[ExprId(1), ExprId(0)], ExprId(2))
       .unwrap()
       .as_datum(),
-    Datum::Float8(_)
+    Datum::Numeric(_)
   ));
 }
 

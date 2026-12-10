@@ -20,11 +20,14 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     }
     let mut spec_li = Vec::with_capacity(item_li.len());
     let mut result_ty = out_ty.clone();
+    // A window over an aggregate reads the aggregate results from the columns
+    // its input operator appends, not from the runtime aggregate lane.
+    let lane = self.lane_info(window.input);
     for item in item_li {
       let partition_col_li = self.column_slot_li(item.partition_li.start, item.partition_li.end)?;
       let order_key_li = self.window_order_li(item.order_li.start, item.order_li.end)?;
       let frame = self.frame_spec(item.frame)?;
-      let (func, ty) = self.window_func(item)?;
+      let (func, ty) = self.window_func(item, &lane)?;
       spec_li.push(WindowSpec {
         partition_col_li,
         order_key_li,
@@ -620,7 +623,11 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     Ok(((build_key_li, probe_key_li), residual_li))
   }
 
-  fn window_func(&self, item: WindowItem) -> Result<(WindowFuncSpec, SqlType)> {
+  fn window_func(
+    &self,
+    item: WindowItem,
+    lane: &Option<LaneInfo>,
+  ) -> Result<(WindowFuncSpec, SqlType)> {
     match item.func {
       WindowFunc::RowNumber => Ok((WindowFuncSpec::RowNumber, SqlType::Int8)),
       WindowFunc::Rank => Ok((WindowFuncSpec::Rank, SqlType::Int8)),
@@ -688,7 +695,11 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           && let Some(second) = item.offset
         {
           Ok((
-            WindowFuncSpec::AggregatePairExpr(func, self.expr(arg), self.expr(second)),
+            WindowFuncSpec::AggregatePairExpr(
+              func,
+              self.window_arg(arg, lane),
+              self.window_arg(second, lane),
+            ),
             ty,
           ))
         } else if let Some(arg) = item.arg
@@ -697,11 +708,23 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           Ok((WindowFuncSpec::Aggregate(func, col), ty))
         } else {
           Ok((
-            WindowFuncSpec::AggregateExpr(func, item.arg.map(|expr| self.expr(expr))),
+            WindowFuncSpec::AggregateExpr(func, item.arg.map(|expr| self.window_arg(expr, lane))),
             ty,
           ))
         }
       }
+    }
+  }
+
+  /// Binds one window argument, reading aggregate results from input columns
+  /// when the window sits above an aggregate.
+  fn window_arg(&self, expr: ExprId, lane: &Option<LaneInfo>) -> ScalarExpr {
+    let bound = self.expr(expr);
+    match lane {
+      Some((lane, base, index_li)) => {
+        ScalarExpr::lane_bound(bound, *lane, *base, index_li.clone())
+      }
+      None => bound,
     }
   }
 

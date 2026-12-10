@@ -133,6 +133,9 @@ impl EmbedSqlSession {
     let backend_pid = self.backend_pid();
     let pending_sql_cpu_us = self.usage.pending().sql_cpu_us;
     let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
+    eval_effect
+      .borrow_mut()
+      .set_time_zone_name(&self.effective_time_zone());
     let guc_update_li = Rc::new(RefCell::new(Vec::new()));
     let stream_res = {
       let bridge = BridgeCtx {

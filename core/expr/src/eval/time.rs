@@ -1,16 +1,17 @@
 //! Calendar and time-zone built-ins backed by `jiff`.
 
-use anydb_base::{Datum, MICRO_PER_DAY, SEC_PER_DAY, SqlInterval, now_us};
+use anydb_base::{Datum, MICRO_PER_DAY, SEC_PER_DAY, SqlDecimal, SqlInterval, now_us};
 use jiff::{
-  Timestamp,
+  Span, Timestamp, ZonedDateTime,
   civil::{Date, DateTime},
-  tz::{Offset, TimeZone},
+  tz::TimeZone,
 };
 
 use super::{
   EvalCtx,
   func_call::arg,
   op::{as_f64, as_text, type_name},
+  zone::resolve_zone_datum,
 };
 use crate::{
   error::{Error, Result},
@@ -33,8 +34,18 @@ pub(crate) fn call<'a>(
     FuncId::ClockTimestamp => Ok(Datum::Timestamp(Timestamp::from_microsecond(now_us())?)),
     FuncId::CurrentDate => current_date(ctx),
     FuncId::CurrentTime | FuncId::LocalTime => current_time(ctx),
-    FuncId::DateTrunc => truncate(arg_li, id),
-    FuncId::DatePart | FuncId::Extract => extract(arg_li, id),
+    FuncId::DateTrunc => truncate(arg_li, id, ctx.time_zone()),
+    // A `timestamp without time zone` keeps its wall-clock fields, so its
+    // truncation never consults the session zone.
+    FuncId::DateTruncTs => truncate(arg_li, id, TimeZone::UTC),
+    FuncId::DateTruncTz => {
+      let zone = resolve_zone_datum(arg(arg_li, 2, id)?)?;
+      truncate(arg_li, id, zone)
+    }
+    FuncId::DateTruncInterval => truncate_interval(arg_li, id),
+    FuncId::DatePart => date_part(arg_li, id, TimeZone::UTC, ctx),
+    FuncId::Extract => extract(arg_li, id, ctx.time_zone(), ctx),
+    FuncId::ExtractTs => extract(arg_li, id, TimeZone::UTC, ctx),
     FuncId::Age => age(arg_li, id, ctx),
     FuncId::Timezone => timezone(arg_li, id),
     FuncId::TimestampToTz => timestamp_to_tz(arg_li, id),
@@ -69,26 +80,44 @@ fn to_timestamp(value: Datum<'_>) -> Result<Datum<'static>> {
   Ok(Datum::Timestamp(Timestamp::from_microsecond(micro as i64)?))
 }
 
-/// `current_date`: UTC calendar day of the statement timestamp.
+/// `current_date`: calendar day of the statement timestamp in the session zone.
 fn current_date(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
-  let day_cnt = ctx.now_micro().div_euclid(MICRO_PER_DAY);
+  let stamp = Timestamp::from_microsecond(ctx.now_micro())?;
+  let date = stamp.to_zoned_datetime(ctx.time_zone()).date();
+  let day_cnt = date
+    .to_zoned_datetime(TimeZone::UTC)?
+    .timestamp()
+    .as_microsecond()
+    .div_euclid(MICRO_PER_DAY);
   let day_cnt = i32::try_from(day_cnt).map_err(|_| Error::NumericOutOfRange("date"))?;
   Ok(Datum::Date(day_cnt))
 }
 
 /// `current_time`/`localtime`: wall-clock time of the statement timestamp.
 fn current_time(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
-  Ok(Datum::Time(ctx.now_micro().rem_euclid(MICRO_PER_DAY)))
+  let stamp = Timestamp::from_microsecond(ctx.now_micro())?;
+  let zoned = stamp.to_zoned_datetime(ctx.time_zone());
+  Ok(Datum::Time(
+    clock_micro(zoned.datetime()).rem_euclid(MICRO_PER_DAY),
+  ))
 }
 
 /// Unit accepted by `date_trunc`.
 enum TruncUnit {
+  /// Calendar millennium.
+  Millennium,
+  /// Calendar century.
+  Century,
+  /// Calendar decade.
+  Decade,
   /// Calendar year.
   Year,
   /// Calendar quarter.
   Quarter,
   /// Calendar month.
   Month,
+  /// ISO week starting Monday.
+  Week,
   /// Calendar day.
   Day,
   /// Clock hour.
@@ -105,58 +134,68 @@ enum TruncUnit {
 
 /// Parses a `date_trunc` unit without allocating a lowercased copy.
 fn trunc_unit(field: &str) -> Option<TruncUnit> {
-  Some(if field.eq_ignore_ascii_case("year") {
+  let singular = field.strip_suffix('s').unwrap_or(field);
+  Some(if singular.eq_ignore_ascii_case("millennium") {
+    TruncUnit::Millennium
+  } else if singular.eq_ignore_ascii_case("century") {
+    TruncUnit::Century
+  } else if singular.eq_ignore_ascii_case("decade") {
+    TruncUnit::Decade
+  } else if singular.eq_ignore_ascii_case("year") {
     TruncUnit::Year
-  } else if field.eq_ignore_ascii_case("quarter") {
+  } else if singular.eq_ignore_ascii_case("quarter") {
     TruncUnit::Quarter
-  } else if field.eq_ignore_ascii_case("month") {
+  } else if singular.eq_ignore_ascii_case("month") {
     TruncUnit::Month
-  } else if field.eq_ignore_ascii_case("day") {
+  } else if singular.eq_ignore_ascii_case("week") {
+    TruncUnit::Week
+  } else if singular.eq_ignore_ascii_case("day") {
     TruncUnit::Day
-  } else if field.eq_ignore_ascii_case("hour") {
+  } else if singular.eq_ignore_ascii_case("hour") {
     TruncUnit::Hour
-  } else if field.eq_ignore_ascii_case("minute") {
+  } else if singular.eq_ignore_ascii_case("minute") {
     TruncUnit::Minute
-  } else if field.eq_ignore_ascii_case("second") {
+  } else if singular.eq_ignore_ascii_case("second") {
     TruncUnit::Second
-  } else if field.eq_ignore_ascii_case("millisecond") {
+  } else if singular.eq_ignore_ascii_case("millisecond") {
     TruncUnit::Millisecond
-  } else if field.eq_ignore_ascii_case("microsecond") {
+  } else if singular.eq_ignore_ascii_case("microsecond") {
     TruncUnit::Microsecond
   } else {
     return None;
   })
 }
 
-/// `date_trunc`.
-fn truncate<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
+/// `date_trunc` for a timestamp value, interpreted in `zone`.
+fn truncate<'a>(arg_li: &[Datum<'a>], id: FuncId, zone: TimeZone) -> Result<Datum<'a>> {
   let field = as_text(arg(arg_li, 0, id)?)?;
   let unit = trunc_unit(field).ok_or(Error::InvalidArgument("unsupported date_trunc unit"))?;
   let stamp = as_timestamp(arg(arg_li, 1, id)?)?;
-  let zoned = stamp.to_zoned_datetime(TimeZone::UTC);
+  let zoned = stamp.to_zoned_datetime(zone.clone());
   let truncated = match unit {
+    TruncUnit::Millennium => first_year(zoned.year(), 1000, true, zone)?,
+    TruncUnit::Century => first_year(zoned.year(), 100, true, zone)?,
+    TruncUnit::Decade => first_year(zoned.year(), 10, false, zone)?,
     TruncUnit::Year => zoned.first_of_year()?.timestamp(),
     TruncUnit::Quarter => {
       let month = (zoned.month() - 1) / 3 * 3 + 1;
       Date::new(zoned.year(), month, 1)?
-        .to_zoned_datetime(TimeZone::UTC)?
+        .to_zoned_datetime(zone)?
+        .start_of_day()?
         .timestamp()
     }
     TruncUnit::Month => zoned.first_of_month()?.timestamp(),
+    TruncUnit::Week => {
+      let date = zoned.date();
+      let back = i64::from(date.weekday().to_monday_zero_offset());
+      let start = date
+        .checked_sub(Span::new().days(back))
+        .map_err(|_| Error::NumericOutOfRange("date"))?;
+      start.to_zoned_datetime(zone)?.start_of_day()?.timestamp()
+    }
     TruncUnit::Day => zoned.start_of_day()?.timestamp(),
-    TruncUnit::Hour => zoned
-      .with()
-      .minute(0)
-      .second(0)
-      .subsec_nanosecond(0)
-      .build()?
-      .timestamp(),
-    TruncUnit::Minute => zoned
-      .with()
-      .second(0)
-      .subsec_nanosecond(0)
-      .build()?
-      .timestamp(),
+    TruncUnit::Hour => set_clock(&zoned, zoned.hour(), 0, 0)?.timestamp(),
+    TruncUnit::Minute => set_clock(&zoned, zoned.hour(), zoned.minute(), 0)?.timestamp(),
     TruncUnit::Second => zoned.with().subsec_nanosecond(0).build()?.timestamp(),
     TruncUnit::Millisecond => zoned
       .with()
@@ -172,12 +211,129 @@ fn truncate<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
   Ok(Datum::Timestamp(truncated))
 }
 
+/// Start of the calendar period containing `year` for `width` years.
+///
+/// Centuries and millennia start at year 1 (`1901`, `2001`), while decades
+/// align to the year divisible by ten (`2020`).
+fn first_year(year: i16, width: i32, from_one: bool, zone: TimeZone) -> Result<Timestamp> {
+  let year = i32::from(year);
+  let start = if from_one {
+    year - (year - 1).rem_euclid(width)
+  } else {
+    year - year.rem_euclid(width)
+  };
+  let start = i16::try_from(start).map_err(|_| Error::NumericOutOfRange("date"))?;
+  Ok(
+    Date::new(start, 1, 1)?
+      .to_zoned_datetime(zone)?
+      .start_of_day()?
+      .timestamp(),
+  )
+}
+
+/// Rebuilds a zoned value with a truncated clock time.
+fn set_clock(zoned: &ZonedDateTime, hour: i8, minute: i8, second: i8) -> Result<ZonedDateTime> {
+  Ok(
+    zoned
+      .with()
+      .hour(hour)
+      .minute(minute)
+      .second(second)
+      .subsec_nanosecond(0)
+      .build()?,
+  )
+}
+
+/// `date_trunc` for an interval value; fields above the unit are preserved.
+fn truncate_interval<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
+  let field = as_text(arg(arg_li, 0, id)?)?;
+  let unit = trunc_unit(field).ok_or(Error::InvalidArgument("unsupported date_trunc unit"))?;
+  let interval = match arg(arg_li, 1, id)? {
+    Datum::Interval(value) => value,
+    other => {
+      return Err(Error::TypeMismatch {
+        expected: "interval",
+        actual: type_name(other),
+      });
+    }
+  };
+  let out = match unit {
+    TruncUnit::Millennium => clear_below_month(&interval, 12_000),
+    TruncUnit::Century => clear_below_month(&interval, 1_200),
+    TruncUnit::Decade => clear_below_month(&interval, 120),
+    TruncUnit::Year => clear_below_month(&interval, 12),
+    TruncUnit::Quarter => clear_below_month(&interval, 3),
+    TruncUnit::Month => clear_below_month(&interval, 1),
+    TruncUnit::Week => SqlInterval {
+      month: interval.month,
+      day: trunc_multiple(interval.day, 7),
+      micro: 0,
+    },
+    TruncUnit::Day => SqlInterval {
+      month: interval.month,
+      day: interval.day,
+      micro: 0,
+    },
+    TruncUnit::Hour => SqlInterval {
+      month: interval.month,
+      day: interval.day,
+      micro: trunc_multiple_i64(interval.micro, 3_600_000_000),
+    },
+    TruncUnit::Minute => SqlInterval {
+      month: interval.month,
+      day: interval.day,
+      micro: trunc_multiple_i64(interval.micro, 60_000_000),
+    },
+    TruncUnit::Second => SqlInterval {
+      month: interval.month,
+      day: interval.day,
+      micro: trunc_multiple_i64(interval.micro, 1_000_000),
+    },
+    TruncUnit::Millisecond => SqlInterval {
+      month: interval.month,
+      day: interval.day,
+      micro: trunc_multiple_i64(interval.micro, 1_000),
+    },
+    TruncUnit::Microsecond => interval,
+  };
+  Ok(Datum::Interval(out))
+}
+
+/// Zeroes the day and clock fields and truncates months to `width` months.
+fn clear_below_month(interval: &SqlInterval, width: i32) -> SqlInterval {
+  SqlInterval {
+    month: interval.month / width * width,
+    day: 0,
+    micro: 0,
+  }
+}
+
+/// Truncates an `i32` component to a multiple of `width`, toward zero.
+fn trunc_multiple(value: i32, width: i32) -> i32 {
+  value / width * width
+}
+
+/// Truncates an `i64` component to a multiple of `width`, toward zero.
+fn trunc_multiple_i64(value: i64, width: i64) -> i64 {
+  value / width * width
+}
+
 /// Field accepted by `extract` and `date_part`.
 enum ExtractUnit {
   /// Seconds since the Unix epoch.
   Epoch,
+  /// Julian day number.
+  Julian,
+  /// Calendar millennium.
+  Millennium,
+  /// Calendar century.
+  Century,
+  /// Calendar decade.
+  Decade,
   /// Calendar year.
   Year,
+  /// ISO 8601 week-numbering year.
+  IsoYear,
   /// Calendar month.
   Month,
   /// Calendar day.
@@ -204,106 +360,227 @@ enum ExtractUnit {
   Week,
   /// Calendar quarter.
   Quarter,
+  /// UTC offset in seconds.
+  Timezone,
+  /// Hour component of the UTC offset.
+  TimezoneHour,
+  /// Minute component of the UTC offset.
+  TimezoneMinute,
 }
 
 /// Parses an `extract` field without allocating a lowercased copy.
 fn extract_unit(field: &str) -> Option<ExtractUnit> {
-  Some(if field.eq_ignore_ascii_case("epoch") {
+  let singular = field.strip_suffix('s').unwrap_or(field);
+  Some(if singular.eq_ignore_ascii_case("epoch") {
     ExtractUnit::Epoch
-  } else if field.eq_ignore_ascii_case("year") {
+  } else if singular.eq_ignore_ascii_case("julian") {
+    ExtractUnit::Julian
+  } else if singular.eq_ignore_ascii_case("millennium") {
+    ExtractUnit::Millennium
+  } else if singular.eq_ignore_ascii_case("century") {
+    ExtractUnit::Century
+  } else if singular.eq_ignore_ascii_case("decade") {
+    ExtractUnit::Decade
+  } else if singular.eq_ignore_ascii_case("year") {
     ExtractUnit::Year
-  } else if field.eq_ignore_ascii_case("month") {
+  } else if singular.eq_ignore_ascii_case("isoyear") {
+    ExtractUnit::IsoYear
+  } else if singular.eq_ignore_ascii_case("month") {
     ExtractUnit::Month
-  } else if field.eq_ignore_ascii_case("day") {
+  } else if singular.eq_ignore_ascii_case("day") {
     ExtractUnit::Day
-  } else if field.eq_ignore_ascii_case("hour") {
+  } else if singular.eq_ignore_ascii_case("hour") {
     ExtractUnit::Hour
-  } else if field.eq_ignore_ascii_case("minute") {
+  } else if singular.eq_ignore_ascii_case("minute") {
     ExtractUnit::Minute
-  } else if field.eq_ignore_ascii_case("second") {
+  } else if singular.eq_ignore_ascii_case("second") {
     ExtractUnit::Second
-  } else if field.eq_ignore_ascii_case("millisecond") {
+  } else if singular.eq_ignore_ascii_case("millisecond") {
     ExtractUnit::Millisecond
-  } else if field.eq_ignore_ascii_case("microsecond") {
+  } else if singular.eq_ignore_ascii_case("microsecond") {
     ExtractUnit::Microsecond
-  } else if field.eq_ignore_ascii_case("nanosecond") {
+  } else if singular.eq_ignore_ascii_case("nanosecond") {
     ExtractUnit::Nanosecond
-  } else if field.eq_ignore_ascii_case("dow") {
+  } else if singular.eq_ignore_ascii_case("dow") {
     ExtractUnit::Dow
-  } else if field.eq_ignore_ascii_case("isodow") {
+  } else if singular.eq_ignore_ascii_case("isodow") {
     ExtractUnit::IsoDow
-  } else if field.eq_ignore_ascii_case("doy") {
+  } else if singular.eq_ignore_ascii_case("doy") {
     ExtractUnit::Doy
-  } else if field.eq_ignore_ascii_case("week") {
+  } else if singular.eq_ignore_ascii_case("week") {
     ExtractUnit::Week
-  } else if field.eq_ignore_ascii_case("quarter") {
+  } else if singular.eq_ignore_ascii_case("quarter") {
     ExtractUnit::Quarter
+  } else if singular.eq_ignore_ascii_case("timezone") {
+    ExtractUnit::Timezone
+  } else if singular.eq_ignore_ascii_case("timezone_hour") {
+    ExtractUnit::TimezoneHour
+  } else if singular.eq_ignore_ascii_case("timezone_minute") {
+    ExtractUnit::TimezoneMinute
   } else {
     return None;
   })
 }
 
-/// `extract` and `date_part`.
-fn extract<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
+/// `extract` returns `numeric`; `date_part` narrows the same value to `float8`.
+fn date_part<'a>(
+  arg_li: &[Datum<'a>],
+  id: FuncId,
+  zone: TimeZone,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  let value = extract(arg_li, id, zone, ctx)?;
+  let Datum::Numeric(numeric) = value else {
+    return Ok(Datum::Null);
+  };
+  let value = numeric
+    .to_f64_lossy()
+    .ok_or(Error::NumericOutOfRange("date_part"))?;
+  Ok(Datum::Float8(value))
+}
+
+/// `extract`.
+fn extract<'a>(
+  arg_li: &[Datum<'a>],
+  id: FuncId,
+  zone: TimeZone,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
   let field = as_text(arg(arg_li, 0, id)?)?;
   let unit = extract_unit(field).ok_or(Error::InvalidArgument("unsupported extract field"))?;
   let source = arg(arg_li, 1, id)?;
-  if let Datum::Interval(iv) = source {
-    // Intervals use PostgreSQL's month = 30 days convention for `epoch`.
-    let value = match unit {
-      ExtractUnit::Epoch => {
-        f64::from(iv.month) * 2_592_000.0
-          + f64::from(iv.day) * 86_400.0
-          + iv.micro as f64 / 1_000_000.0
-      }
-      ExtractUnit::Year => f64::from(iv.month / 12),
-      ExtractUnit::Month => f64::from(iv.month % 12),
-      ExtractUnit::Day => f64::from(iv.day),
-      ExtractUnit::Hour => (iv.micro / 3_600_000_000) as f64,
-      ExtractUnit::Minute => ((iv.micro / 60_000_000) % 60) as f64,
-      ExtractUnit::Second => (iv.micro % 60_000_000) as f64 / 1_000_000.0,
-      ExtractUnit::Millisecond => (iv.micro % 60_000_000) as f64 / 1_000.0,
-      ExtractUnit::Microsecond => (iv.micro % 60_000_000) as f64,
-      ExtractUnit::Nanosecond => (iv.micro % 60_000_000) as f64 * 1_000.0,
-      ExtractUnit::Quarter => f64::from(if iv.month >= 0 {
-        (iv.month % 12) / 3 + 1
-      } else {
-        -((iv.month.unsigned_abs() % 12) as i32 / 3 + 1)
-      }),
-      ExtractUnit::Dow | ExtractUnit::IsoDow | ExtractUnit::Doy | ExtractUnit::Week => {
-        return Err(Error::InvalidArgument(
-          "unsupported extract field for interval",
-        ));
-      }
-    };
-    return Ok(Datum::Float8(value));
-  }
-  let stamp = as_timestamp(source)?;
-  let zoned = stamp.to_zoned_datetime(TimeZone::UTC);
+  let value = match source {
+    Datum::Interval(interval) => interval_extract_value(&unit, &interval)?,
+    Datum::Time(micro) => time_extract(&unit, micro, 0)?,
+    Datum::TimeTz(micro, offset) => time_extract(&unit, micro, offset)?,
+    // A `date` is timezone-less, so its calendar fields never shift.
+    Datum::Date(day_cnt) => timestamp_extract(&unit, date_to_timestamp(day_cnt)?, TimeZone::UTC)?,
+    other => timestamp_extract(&unit, as_timestamp(other)?, zone)?,
+  };
+  Ok(Datum::Numeric(ctx.alloc_numeric(value)))
+}
+
+/// Extracts one field from an interval value into an owned decimal.
+fn interval_extract_value(unit: &ExtractUnit, interval: &SqlInterval) -> Result<SqlDecimal> {
+  let month = i128::from(interval.month);
   let value = match unit {
-    ExtractUnit::Epoch => stamp.as_microsecond() as f64 / 1_000_000.0,
-    ExtractUnit::Year => f64::from(zoned.year()),
-    ExtractUnit::Month => f64::from(zoned.month()),
-    ExtractUnit::Day => f64::from(zoned.day()),
-    ExtractUnit::Hour => f64::from(zoned.hour()),
-    ExtractUnit::Minute => f64::from(zoned.minute()),
-    ExtractUnit::Second => f64::from(zoned.second()) + f64::from(zoned.subsec_nanosecond()) / 1e9,
+    // PostgreSQL's interval `epoch` uses the month = 30 days convention.
+    ExtractUnit::Epoch => {
+      let total = month * 30 * i128::from(MICRO_PER_DAY)
+        + i128::from(interval.day) * i128::from(MICRO_PER_DAY)
+        + i128::from(interval.micro);
+      SqlDecimal::small(total, 6)
+    }
+    ExtractUnit::Millennium => SqlDecimal::from(month / 12_000),
+    ExtractUnit::Century => SqlDecimal::from(month / 1_200),
+    ExtractUnit::Decade => SqlDecimal::from(month / 120),
+    ExtractUnit::Year => SqlDecimal::from(month / 12),
+    ExtractUnit::Month => SqlDecimal::from(month % 12),
+    ExtractUnit::Day => SqlDecimal::from(i128::from(interval.day)),
+    ExtractUnit::Hour => SqlDecimal::from(i128::from(interval.micro / 3_600_000_000)),
+    ExtractUnit::Minute => SqlDecimal::from(i128::from((interval.micro / 60_000_000) % 60)),
+    ExtractUnit::Second => SqlDecimal::small(i128::from(interval.micro % 60_000_000), 6),
+    ExtractUnit::Millisecond => SqlDecimal::small(i128::from(interval.micro % 60_000_000), 3),
+    ExtractUnit::Microsecond => SqlDecimal::from(i128::from(interval.micro % 60_000_000)),
+    ExtractUnit::Nanosecond => SqlDecimal::from(i128::from(interval.micro % 60_000_000) * 1_000),
+    ExtractUnit::Quarter => {
+      let quarter = if interval.month >= 0 {
+        (interval.month % 12) / 3 + 1
+      } else {
+        -((interval.month.unsigned_abs() % 12) as i32 / 3 + 1)
+      };
+      SqlDecimal::from(i128::from(quarter))
+    }
+    ExtractUnit::Timezone
+    | ExtractUnit::TimezoneHour
+    | ExtractUnit::TimezoneMinute
+    | ExtractUnit::Julian
+    | ExtractUnit::IsoYear
+    | ExtractUnit::Dow
+    | ExtractUnit::IsoDow
+    | ExtractUnit::Doy
+    | ExtractUnit::Week => {
+      return Err(Error::InvalidArgument(
+        "unsupported extract field for interval",
+      ));
+    }
+  };
+  Ok(value)
+}
+
+/// Extracts one field from a `time` or `timetz` value.
+fn time_extract(unit: &ExtractUnit, micro: i64, offset: i32) -> Result<SqlDecimal> {
+  let value = match unit {
+    ExtractUnit::Epoch => SqlDecimal::small(i128::from(micro), 6),
+    ExtractUnit::Hour => SqlDecimal::from(i128::from(micro / 3_600_000_000)),
+    ExtractUnit::Minute => SqlDecimal::from(i128::from((micro / 60_000_000) % 60)),
+    ExtractUnit::Second => SqlDecimal::small(i128::from(micro % 60_000_000), 6),
+    ExtractUnit::Millisecond => SqlDecimal::small(i128::from(micro % 60_000_000), 3),
+    ExtractUnit::Microsecond => SqlDecimal::from(i128::from(micro % 60_000_000)),
+    ExtractUnit::Nanosecond => SqlDecimal::from(i128::from(micro % 60_000_000) * 1_000),
+    ExtractUnit::Timezone => SqlDecimal::from(i128::from(offset)),
+    ExtractUnit::TimezoneHour => SqlDecimal::from(i128::from(offset / 3_600)),
+    ExtractUnit::TimezoneMinute => SqlDecimal::from(i128::from((offset % 3_600) / 60)),
+    _ => {
+      return Err(Error::InvalidArgument("unsupported extract field for time"));
+    }
+  };
+  Ok(value)
+}
+
+/// Extracts one field from a timestamp rendered in `zone`.
+fn timestamp_extract(unit: &ExtractUnit, stamp: Timestamp, zone: TimeZone) -> Result<SqlDecimal> {
+  let offset = zone.to_offset(stamp).seconds();
+  let zoned = stamp.to_zoned_datetime(zone);
+  let micro = stamp.as_microsecond();
+  let value = match unit {
+    ExtractUnit::Epoch => SqlDecimal::small(i128::from(micro), 6),
+    // Julian day zero is noon on 4713-11-24 BC; the Unix epoch is JD
+    // 2440587.5, and one day is 86.4 billion microseconds.
+    ExtractUnit::Julian => {
+      let julian = 2_440_587.5 + micro as f64 / 86_400_000_000.0;
+      SqlDecimal::small((julian * 1_000_000.0).round() as i128, 6)
+    }
+    ExtractUnit::Millennium => {
+      SqlDecimal::from(i128::from((i32::from(zoned.year()) - 1) / 1_000 + 1))
+    }
+    ExtractUnit::Century => SqlDecimal::from(i128::from((i32::from(zoned.year()) - 1) / 100 + 1)),
+    ExtractUnit::Decade => SqlDecimal::from(i128::from(zoned.year() / 10)),
+    ExtractUnit::Year => SqlDecimal::from(i128::from(zoned.year())),
+    ExtractUnit::IsoYear => SqlDecimal::from(i128::from(zoned.iso_week_date().year())),
+    ExtractUnit::Month => SqlDecimal::from(i128::from(zoned.month())),
+    ExtractUnit::Day => SqlDecimal::from(i128::from(zoned.day())),
+    ExtractUnit::Hour => SqlDecimal::from(i128::from(zoned.hour())),
+    ExtractUnit::Minute => SqlDecimal::from(i128::from(zoned.minute())),
+    ExtractUnit::Second => {
+      let second =
+        i128::from(zoned.second()) * 1_000_000 + i128::from(zoned.subsec_nanosecond() / 1_000);
+      SqlDecimal::small(second, 6)
+    }
     ExtractUnit::Millisecond => {
-      f64::from(zoned.second()) * 1e3 + f64::from(zoned.subsec_nanosecond()) / 1e6
+      let milli =
+        i128::from(zoned.second()) * 1_000 + i128::from(zoned.subsec_nanosecond() / 1_000_000);
+      SqlDecimal::from(milli)
     }
     ExtractUnit::Microsecond => {
-      f64::from(zoned.second()) * 1e6 + f64::from(zoned.subsec_nanosecond()) / 1e3
+      let part =
+        i128::from(zoned.second()) * 1_000_000 + i128::from(zoned.subsec_nanosecond() / 1_000);
+      SqlDecimal::from(part)
     }
     ExtractUnit::Nanosecond => {
-      f64::from(zoned.second()) * 1e9 + f64::from(zoned.subsec_nanosecond())
+      let part = i128::from(zoned.second()) * 1_000_000_000 + i128::from(zoned.subsec_nanosecond());
+      SqlDecimal::from(part)
     }
-    ExtractUnit::Dow => f64::from(zoned.weekday() as i16 % 7),
-    ExtractUnit::IsoDow => f64::from(zoned.weekday() as i16),
-    ExtractUnit::Doy => f64::from(zoned.day_of_year()),
-    ExtractUnit::Week => f64::from(zoned.iso_week_date().week()),
-    ExtractUnit::Quarter => f64::from((zoned.month() - 1) / 3 + 1),
+    ExtractUnit::Dow => SqlDecimal::from(i128::from(zoned.weekday() as i16 % 7)),
+    ExtractUnit::IsoDow => SqlDecimal::from(i128::from(zoned.weekday() as i16)),
+    ExtractUnit::Doy => SqlDecimal::from(i128::from(zoned.day_of_year())),
+    ExtractUnit::Week => SqlDecimal::from(i128::from(zoned.iso_week_date().week())),
+    ExtractUnit::Quarter => SqlDecimal::from(i128::from((zoned.month() - 1) / 3 + 1)),
+    ExtractUnit::Timezone => SqlDecimal::from(i128::from(offset)),
+    ExtractUnit::TimezoneHour => SqlDecimal::from(i128::from(offset / 3_600)),
+    ExtractUnit::TimezoneMinute => SqlDecimal::from(i128::from((offset % 3_600) / 60)),
   };
-  Ok(Datum::Float8(value))
+  Ok(value)
 }
 
 /// `age` renders the day/time difference as text.
@@ -383,52 +660,9 @@ fn days_in_month(year: i32, month: i32) -> Result<i8> {
     .map_err(|_| Error::NumericOutOfRange("date"))
 }
 
-fn parse_offset_zone(zone: &str) -> Option<TimeZone> {
-  let (sign, rest) = if let Some(rest) = zone.strip_prefix('+') {
-    (1_i32, rest)
-  } else {
-    let rest = zone.strip_prefix('-')?;
-    (-1_i32, rest)
-  };
-  let mut iter = rest.split(':');
-  let hour_str = iter.next()?;
-  let min_str = iter.next();
-  let sec_str = iter.next();
-  if iter.next().is_some() {
-    return None;
-  }
-  let (hour, min, sec): (i32, i32, i32) = match (min_str, sec_str) {
-    (None, None) => {
-      if hour_str.len() == 4 && hour_str.is_ascii() {
-        (hour_str[..2].parse().ok()?, hour_str[2..].parse().ok()?, 0)
-      } else {
-        (hour_str.parse().ok()?, 0, 0)
-      }
-    }
-    (Some(m), None) => (hour_str.parse().ok()?, m.parse().ok()?, 0),
-    (Some(m), Some(s)) => (hour_str.parse().ok()?, m.parse().ok()?, s.parse().ok()?),
-    (None, Some(_)) => return None,
-  };
-  if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=59).contains(&sec) {
-    return None;
-  }
-  let total = sign * (hour * 3_600 + min * 60 + sec);
-  Offset::from_seconds(total).ok().map(TimeZone::fixed)
-}
-
-fn resolve_zone(zone: &str) -> Result<TimeZone> {
-  if let Ok(tz) = TimeZone::get(zone) {
-    return Ok(tz);
-  }
-  if let Some(tz) = parse_offset_zone(zone) {
-    return Ok(tz);
-  }
-  TimeZone::posix(zone).map_err(Error::Time)
-}
-
 /// `timezone(zone, timestamptz)` renders the instant as local wall-clock time.
 fn timezone<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
-  let zone = resolve_zone(as_text(arg(arg_li, 0, id)?)?)?;
+  let zone = resolve_zone_datum(arg(arg_li, 0, id)?)?;
   let stamp = as_timestamp(arg(arg_li, 1, id)?)?;
   let local = stamp.to_zoned_datetime(zone);
   let wall = local
@@ -440,7 +674,7 @@ fn timezone<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
 
 /// `timestamp_to_tz(zone, timestamp)` interprets a wall-clock time in `zone` as a UTC instant.
 fn timestamp_to_tz<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
-  let zone = resolve_zone(as_text(arg(arg_li, 0, id)?)?)?;
+  let zone = resolve_zone_datum(arg(arg_li, 0, id)?)?;
   let wall = as_timestamp(arg(arg_li, 1, id)?)?
     .to_zoned_datetime(TimeZone::UTC)
     .datetime();
@@ -478,16 +712,19 @@ fn date_bin<'a>(arg_li: &[Datum<'a>], id: FuncId) -> Result<Datum<'a>> {
   Ok(Datum::Timestamp(Timestamp::from_microsecond(micro_us)?))
 }
 
+/// Converts a day count into a UTC midnight timestamp.
+fn date_to_timestamp(day_cnt: i32) -> Result<Timestamp> {
+  let micro_us = i64::from(day_cnt)
+    .checked_mul(SEC_PER_DAY * 1_000_000)
+    .ok_or(Error::NumericOutOfRange("timestamp"))?;
+  Timestamp::from_microsecond(micro_us).map_err(|_| Error::NumericOutOfRange("timestamp"))
+}
+
 /// Extracts a timestamp value.
 fn as_timestamp(datum: Datum<'_>) -> Result<Timestamp> {
   match datum {
     Datum::Timestamp(value) => Ok(value),
-    Datum::Date(day_cnt) => {
-      let micro_us = i64::from(day_cnt)
-        .checked_mul(SEC_PER_DAY * 1_000_000)
-        .ok_or(Error::NumericOutOfRange("timestamp"))?;
-      Timestamp::from_microsecond(micro_us).map_err(|_| Error::NumericOutOfRange("timestamp"))
-    }
+    Datum::Date(day_cnt) => date_to_timestamp(day_cnt),
     other => Err(Error::TypeMismatch {
       expected: "timestamptz",
       actual: type_name(other),

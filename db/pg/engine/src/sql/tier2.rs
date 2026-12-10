@@ -577,7 +577,13 @@ impl EmbedSqlSession {
       sequence: Rc::clone(&self.sequence),
       guc: self.guc.clone(),
       guc_update_li: Rc::new(RefCell::new(Vec::new())),
-      effect: Rc::new(RefCell::new(EvalEffect::default())),
+      effect: {
+        let effect = Rc::new(RefCell::new(EvalEffect::default()));
+        effect
+          .borrow_mut()
+          .set_time_zone_name(&self.effective_time_zone());
+        effect
+      },
       listening_channel_li: self.engine.tier2.listening_channel_li(
         self.tier2_id,
         self.auth.tenant_id,

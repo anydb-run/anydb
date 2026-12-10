@@ -46,7 +46,7 @@ impl<C: CatalogView> Binder<'_, C> {
         self.push_scope(Scope {
           col_li: out.col_li.clone(),
           relation_li: out.relation_li.clone(),
-          query_level: self.query_level,
+          query_level: lateral_scope_level(arena, node_id, self.query_level),
         });
       }
       let right = self.bind_from_node(arena, node_id)?;
@@ -536,6 +536,19 @@ pub(super) fn table_key_slot(table: &TableSnapshot) -> Option<u32> {
     .enumerate()
     .find(|(_, col)| Some(col.col_id) == pk_id)
     .and_then(|(index, _)| u32::try_from(index).ok())
+}
+
+/// Query level recorded for the outer scope of one lateral FROM item.
+///
+/// A subquery enters a new query level while binding, so its enclosing scope
+/// already sits one level below. A table function stays in the same level, so
+/// its left-hand columns must be pushed one level down to become outer refs.
+pub(super) fn lateral_scope_level(arena: &AstArena<'_>, node_id: NodeId, level: u32) -> u32 {
+  if matches!(arena.node(node_id), Node::From(item) if matches!(item.kind, FromKind::Function(_))) {
+    level.saturating_sub(1)
+  } else {
+    level
+  }
 }
 
 pub(super) fn from_is_lateral(arena: &AstArena<'_>, node_id: NodeId) -> bool {

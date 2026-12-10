@@ -59,8 +59,8 @@ fn date_cast_extract_group_by_and_comma_join_work_end_to_end() -> TestResult {
     let Some(ExecOutput::RowSet(ext_batch)) = ext_res.first() else {
       return Err("expected RowSet for extract".into());
     };
-    assert_eq!(ext_batch.row_li[0][0], Some(b"34.0".as_slice()));
-    assert_eq!(ext_batch.row_li[0][1], Some(b"2013.0".as_slice()));
+    assert_eq!(ext_batch.row_li[0][0], Some(b"34".as_slice()));
+    assert_eq!(ext_batch.row_li[0][1], Some(b"2013".as_slice()));
 
     // BUG-2: GROUP BY on non-leading columns, reversed order, expression key,
     // arithmetic over group key, and HAVING on non-0 group slot.
@@ -90,8 +90,8 @@ fn date_cast_extract_group_by_and_comma_join_work_end_to_end() -> TestResult {
       return Err("expected RowSet for expression GROUP BY".into());
     };
     assert_eq!(ext_grp_batch.row_li.len(), 2);
-    assert_eq!(ext_grp_batch.row_li[0][0], Some(b"2.0".as_slice()));
-    assert_eq!(ext_grp_batch.row_li[1][0], Some(b"34.0".as_slice()));
+    assert_eq!(ext_grp_batch.row_li[0][0], Some(b"2".as_slice()));
+    assert_eq!(ext_grp_batch.row_li[1][0], Some(b"34".as_slice()));
     assert_eq!(ext_grp_batch.row_li[1][1], Some(b"2".as_slice()));
 
     // OPT-4: Sparse scan decoding preserves exact aggregate output when 0/1 columns referenced.
