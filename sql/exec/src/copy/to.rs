@@ -111,6 +111,15 @@ impl ExecutorMeta for CopyToExec {
 /// representation and then field escaping, so `numeric`, `bytea`, temporal and
 /// boolean values never leak a debug rendering.
 pub fn copy_to_text(row_li: &[DataRow], delimiter: char) -> String {
+  copy_to_text_tz(row_li, delimiter, None)
+}
+
+/// Formats rows as PostgreSQL `COPY TO` text under a session time zone.
+pub fn copy_to_text_tz(
+  row_li: &[DataRow],
+  delimiter: char,
+  time_zone: Option<&TimeZone>,
+) -> String {
   let mut out = String::new();
   for row in row_li {
     format_copy_row(
@@ -120,7 +129,7 @@ pub fn copy_to_text(row_li: &[DataRow], delimiter: char) -> String {
         delimiter,
         null_str: "\\N",
         col_ty_li: &[],
-        time_zone: None,
+        time_zone,
       },
       &mut out,
     );
@@ -149,12 +158,106 @@ pub fn copy_to_text_row_li(row_li: &[DataRow], delimiter: char) -> Vec<Vec<u8>> 
   out
 }
 
-/// Renders one cell, honoring the session zone for `timestamptz`.
+/// Renders one cell, honoring the session zone for `timestamptz` scalars and
+/// arrays whose elements carry a `timestamptz` value.
 fn copy_cell_text(value: &OwnedDatum, ty: Option<&SqlType>, zone: Option<&TimeZone>) -> String {
-  if let (Some(SqlType::TimestampTz), OwnedDatum::Timestamp(stamp)) = (ty, value) {
-    return timestamptz_text(*stamp, zone);
+  match (ty, value) {
+    (Some(SqlType::TimestampTz), OwnedDatum::Timestamp(stamp)) => timestamptz_text(*stamp, zone),
+    (_, OwnedDatum::Array(array)) => {
+      let array = array.as_ref();
+      if array.elem_type() == SqlType::TimestampTz
+        || matches!(ty, Some(SqlType::TimestampTzArray))
+      {
+        timestamptz_array_text(array, zone)
+      } else {
+        datum_text(value)
+      }
+    }
+    _ => datum_text(value),
   }
-  datum_text(value)
+}
+
+/// `timestamptz[]` output as nested PostgreSQL array literals.
+fn timestamptz_array_text(array: SqlArrayRef<'_>, zone: Option<&TimeZone>) -> String {
+  let ndim = array.ndim();
+  if ndim == 0 || array.is_empty() {
+    return String::from("{}");
+  }
+  let mut out = String::with_capacity(array.len().saturating_mul(32).saturating_add(4));
+  let mut flat_idx = 0_usize;
+  write_array_dim_text(&array, 0, ndim, &mut flat_idx, zone, &mut out);
+  out
+}
+
+/// Writes one dimension, recursing into nested braces.
+fn write_array_dim_text(
+  array: &SqlArrayRef<'_>,
+  dim: usize,
+  ndim: usize,
+  flat_idx: &mut usize,
+  zone: Option<&TimeZone>,
+  out: &mut String,
+) {
+  out.push('{');
+  let len = array
+    .dim_len(dim)
+    .and_then(|value| usize::try_from(value).ok())
+    .unwrap_or(0);
+  for idx in 0..len {
+    if idx != 0 {
+      out.push(',');
+    }
+    if dim.saturating_add(1) == ndim {
+      write_array_elem_text(array, *flat_idx, zone, out);
+      *flat_idx = flat_idx.saturating_add(1);
+    } else {
+      write_array_dim_text(array, dim.saturating_add(1), ndim, flat_idx, zone, out);
+    }
+  }
+  out.push('}');
+}
+
+/// Writes one array element with PostgreSQL array-literal quoting.
+fn write_array_elem_text(
+  array: &SqlArrayRef<'_>,
+  idx: usize,
+  zone: Option<&TimeZone>,
+  out: &mut String,
+) {
+  let Some(value) = array.get_owned(idx) else {
+    out.push_str("NULL");
+    return;
+  };
+  let text = match value {
+    OwnedDatum::Null => {
+      out.push_str("NULL");
+      return;
+    }
+    OwnedDatum::Timestamp(stamp) => timestamptz_text(stamp, zone),
+    other => datum_text(&other),
+  };
+  push_array_elem_text(&text, out);
+}
+
+/// Appends one array element, quoting it when the literal syntax requires it.
+fn push_array_elem_text(elem: &str, out: &mut String) {
+  let needs_quote = elem.is_empty()
+    || elem.eq_ignore_ascii_case("NULL")
+    || elem.chars().any(|ch| {
+      matches!(ch, '{' | '}' | ',' | '"' | '\\') || ch.is_whitespace()
+    });
+  if !needs_quote {
+    out.push_str(elem);
+    return;
+  }
+  out.push('"');
+  for ch in elem.chars() {
+    if ch == '"' || ch == '\\' {
+      out.push('\\');
+    }
+    out.push(ch);
+  }
+  out.push('"');
 }
 
 /// `timestamptz` output as `YYYY-MM-DD HH:MM:SS[.ffffff]±HH[:MM[:SS]]`.

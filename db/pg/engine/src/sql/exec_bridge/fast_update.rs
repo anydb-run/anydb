@@ -478,7 +478,7 @@ fn apply_assignments(
     host: None,
     policy: dialect_policy::<PgDialect>(),
     now_micro: Some(ctx.stmt_now_micro),
-    effect: None,
+    effect: Some(ctx.effect.as_ref()),
   };
   if !predicate_holds_env(plan_ref, fast.filter, &row_val_li, slot, env).map_err(exec_diag)? {
     return Ok(None);

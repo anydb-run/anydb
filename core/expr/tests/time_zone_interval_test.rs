@@ -394,8 +394,11 @@ fn fixed_offset_zones_reject_malformed_offsets() -> TestResult {
     ("+08:00:00:99", 0),
     ("+08", 28_800),
     ("+05:30", 19_800),
-    ("UTC+8", 28_800),
-    ("GMT-5", -18_000),
+    // POSIX zone offsets have the opposite sign: `UTC+8` is UTC-08:00.
+    ("UTC+8", -28_800),
+    ("GMT+8", -28_800),
+    ("GMT-5", 18_000),
+    ("EST5", -18_000),
   ] {
     assert_eq!(offset(name), want, "{name}");
   }

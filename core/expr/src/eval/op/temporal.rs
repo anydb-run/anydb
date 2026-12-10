@@ -203,10 +203,10 @@ fn trunc_i32(value: f64) -> Result<i32> {
   Ok(value as i32)
 }
 
-/// Rounds to the nearest integer, matching PostgreSQL's `TSROUND`
-/// (`rint`, which breaks ties to even).
+/// Rounds to microsecond precision, matching PostgreSQL's `TSROUND`
+/// (`rint(j * 1_000_000.0) / 1_000_000.0`, which breaks ties to even).
 fn tsround(value: f64) -> f64 {
-  value.round_ties_even()
+  (value * MICRO_PER_SEC_F64).round_ties_even() / MICRO_PER_SEC_F64
 }
 
 /// Shifts a `time` value by an interval, wrapping inside one day.

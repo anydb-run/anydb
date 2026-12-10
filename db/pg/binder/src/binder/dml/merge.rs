@@ -26,7 +26,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let target_bound_li = Self::table_col_li(table);
     let mut source = match &merge.source {
       MergeSource::Relation(name_li) => self.bind_relation(arena, *name_li)?,
-      MergeSource::Item(node_id) => self.bind_from_node(arena, *node_id)?,
+      MergeSource::Item(node_id) => self.bind_from_node(arena, *node_id, None)?,
       MergeSource::Query(stmt_id) => {
         let out = self.bind_query_stmt(arena, *stmt_id)?;
         let col_li = self.out_to_bound(&out.col_li);

@@ -4,8 +4,8 @@ use core::{fmt::Write as _, mem::take as mem_take, str::FromStr};
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, JsonbDoc, LockStrength, LockWait, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlDecimal,
-  SqlType, write_date, write_time,
+  ColId, JsonbDoc, LockStrength, LockWait, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayRef,
+  SqlDecimal, SqlType, write_date, write_time,
 };
 use anydb_index::Handle;
 use anydb_sql_dialect::SqlDialect;

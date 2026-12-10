@@ -82,8 +82,12 @@ impl EmbedSqlSession {
       {
         check_plan_table_priv(&self.engine, &self.auth, Some(catalog.as_ref()), &plan)?;
         let started = Instant::now();
+        let time_zone = self.effective_time_zone();
         let exec = execute_point_select_autocommit(
-          &self.engine,
+          AutocommitSelectCtx {
+            engine: &self.engine,
+            time_zone: &time_zone,
+          },
           fast,
           &plan,
           &param_li,

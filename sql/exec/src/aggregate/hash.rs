@@ -14,13 +14,25 @@ pub(crate) fn new_group_state(agg_li: &[AggSpec]) -> GroupState {
   }
 }
 
-pub(crate) fn finalize_group_agg(
+pub(crate) fn finalize_group_agg<D: SqlDialect, P: SysViewHostSpi>(
   agg_li: &[AggSpec],
   agg_ty_li: &[SqlType],
   state: &GroupState,
   out: &mut Vec<OwnedDatum>,
+  ctx: &ExecContext<D, P>,
 ) -> Result<()> {
   for (agg_index, agg) in agg_li.iter().enumerate() {
+    // A `FILTER` that dropped every row never evaluates the direct fraction;
+    // validate an independent fraction here so an out-of-range argument still
+    // fails without disturbing a correlated column fraction.
+    if matches!(agg.func, AggFunc::PercentileCont | AggFunc::PercentileDisc)
+      && state
+        .state_li
+        .get(agg_index)
+        .is_some_and(AggState::percentile_sample_absent)
+    {
+      check_filtered_percentile(agg, ctx)?;
+    }
     let ty = agg_ty_li
       .get(agg_index)
       .copied()
@@ -518,11 +530,12 @@ impl AggregateExec {
     new_group_state(&self.agg_li)
   }
 
-  fn build_group_output(
+  fn build_group_output<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     set: &[usize],
     group_value: Vec<OwnedDatum>,
     state: &GroupState,
+    ctx: &ExecContext<D, P>,
   ) -> Result<DataRow> {
     let mut row = Vec::with_capacity(self.out_ty.len());
     for col in &self.group_col_li {
@@ -539,7 +552,7 @@ impl AggregateExec {
       }
     }
     let agg_ty_slice = self.out_ty.get(self.group_col_li.len()..).unwrap_or(&[]);
-    finalize_group_agg(&self.agg_li, agg_ty_slice, state, &mut row)?;
+    finalize_group_agg(&self.agg_li, agg_ty_slice, state, &mut row, ctx)?;
     Ok(row)
   }
 
@@ -573,7 +586,7 @@ impl AggregateExec {
           for slot in &mut group_li[cursor..end] {
             let value = take(&mut slot.0);
             let state = take(&mut slot.1);
-            let row = self.build_group_output(&set, value, &state)?;
+            let row = self.build_group_output(&set, value, &state, ctx)?;
             for (col, value) in col_li.iter_mut().zip(row) {
               col.push(value);
             }
