@@ -1,10 +1,8 @@
 //! Add-only tenant seeding used by protocol cold-start bootstraps.
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-
 use std::error;
 
 use anydb_base::{TenantId, TimeoutBudget, TimeoutCeiling};
-
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_tenant::{EnabledEngineSet, Error, TenantLoader, TenantMeta, TiKvTenantStore};
 use hio::MockRuntime;
 

@@ -1,6 +1,7 @@
 //! Regression coverage for the issue 07f1 review findings.
 
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
+mod support;
+use anydb_pg_engine::QueryOutcome;
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -31,7 +32,7 @@ fn parse_u64(text: &str) -> u64 {
 fn on_conflict_update_checks_a_second_partial_unique_index() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -70,7 +71,7 @@ fn on_conflict_update_checks_a_second_partial_unique_index() -> TestResult {
 fn on_conflict_arbiter_checks_a_second_partial_unique_index() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -106,7 +107,7 @@ fn on_conflict_arbiter_checks_a_second_partial_unique_index() -> TestResult {
 fn persisted_xmin_matches_point_get_and_partition_scan() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -160,7 +161,7 @@ fn persisted_xmin_matches_point_get_and_partition_scan() -> TestResult {
 fn cast_type_mod_survives_expression_rewrites() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -231,7 +232,7 @@ fn cast_type_mod_survives_expression_rewrites() -> TestResult {
 fn cross_partition_update_still_checks_partial_unique() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -280,7 +281,7 @@ fn cross_partition_update_still_checks_partial_unique() -> TestResult {
 fn bit_cast_truncates_while_storage_assignment_rejects() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -350,7 +351,7 @@ fn bit_cast_truncates_while_storage_assignment_rejects() -> TestResult {
 fn invalid_bit_typmod_is_rejected() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -382,7 +383,7 @@ fn invalid_bit_typmod_is_rejected() -> TestResult {
 fn huge_lock_timeout_does_not_panic() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -402,7 +403,7 @@ fn huge_lock_timeout_does_not_panic() -> TestResult {
 fn bit64_to_int8_uses_twos_complement() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;

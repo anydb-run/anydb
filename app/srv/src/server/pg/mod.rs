@@ -12,5 +12,6 @@ mod topology;
 mod worker;
 
 pub use opener::TikvOpener;
+pub use serve::serve_instance;
 pub(crate) use serve::serve_with_plugin_set;
 pub(crate) use topology::topology_until_with_plugin_set;

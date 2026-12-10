@@ -1,10 +1,11 @@
 use super::*;
+use crate::support;
 
 #[test]
 fn pg19_sys_functions_regclass_and_catalog_metadata_work_end_to_end() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(

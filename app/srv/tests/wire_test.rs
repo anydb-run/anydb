@@ -1,9 +1,11 @@
 //! Live PostgreSQL Wire end-to-end against the embedded engine.
 
 use core::time::Duration;
+mod support;
+
 use std::{error, rc::Rc, thread::Builder};
 
-use anydb::{AnyDbConfig, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, PgTenantAuth};
+use anydb::{AnyDbConfig, PgTenantAuth};
 use anydb_base::{EngineKind, RoleScope, TimeoutBudget};
 use anydb_cli::{
   cfg::SslMode,
@@ -12,9 +14,7 @@ use anydb_cli::{
 use anydb_net::{Shutdown, TlsMode};
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::ServerSecret;
-use anydb_pg_repl::PgReplService;
-use anydb_pg_server::{Server, ServerCfg};
-use anydb_srv::server::TikvOpener;
+use anydb_pg_server::ServerCfg;
 use hio::{Runtime, net::current_net_core, spawn_local, time::sleep};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -40,7 +40,7 @@ fn wire_session_runs_sql_and_billing_guard() -> TestResult {
     let runtime = Runtime::new().map_err(|err| err.to_string())?;
     runtime
       .block_on(async {
-        let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+        let (instance, cluster) = support::new_instance(AnyDbConfig::default()).await?;
         let engine = instance.engine_handle();
         let tenant_id = engine
           .dir
@@ -82,11 +82,9 @@ fn wire_session_runs_sql_and_billing_guard() -> TestResult {
         let server_stop = stop.clone();
         let auth =
           PgTenantAuth::new(Rc::clone(&engine), 0, Some("anydb")).map_err(|err| err.to_string())?;
-        let server = Server::<EmbedSqlSession, PgReplService<EmbedReplBackend>, PgTenantAuth>::new(
-          server_cfg, auth, None,
-        )
-        .map_err(|err| err.to_string())?;
-        let opener = TikvOpener::new(engine);
+        let server =
+          support::MockServer::new(server_cfg, auth, None).map_err(|err| err.to_string())?;
+        let opener = support::opener(engine, cluster);
         spawn_local(async move {
           let _ = server.run(listener, server_stop, opener).await;
         });

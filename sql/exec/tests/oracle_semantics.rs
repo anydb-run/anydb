@@ -2,8 +2,6 @@
 //!
 //! The fixtures materialize a table scan from literal rows, so every test
 //! exercises the real binder, compiler and operators without touching TiKV.
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-
 use std::{cell::RefCell, collections::VecDeque, error, rc::Rc};
 
 use anydb_base::{
@@ -14,7 +12,7 @@ use anydb_exec::{
   DataRow, Error as ExecError, ExecContext, LeafBuilder, MergeActionSpec, MergeCfg, MergeExec,
   MergeWhen, NoSysViewProvider, PhysExec, Predicate, ScalarExpr, ValuesExec, compile,
 };
-
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error as PlanError, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
   OFFLINE_TENANT_ID, PlanId, PlanIr, PlanRef, RoleContext, SchemaMeta, TableSnapshot,
@@ -541,7 +539,9 @@ fn merge_duplicate_source_rows_report_instability() -> TestResult {
     )
     .with_when_li(when);
     let mut exec = PhysExec::Merge(Box::new(exec));
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(
+      TimeoutBudget::empty(),
+    );
     let err = exec
       .next_chunk(&mut ctx)
       .await

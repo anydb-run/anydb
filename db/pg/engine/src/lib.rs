@@ -34,13 +34,12 @@ pub mod tier2;
 pub use auth::{EmbedTenantPlane, PgTenantAuth, auth_diag, session_identity};
 pub use engine::{EngineCtx, RuntimeInvalidation, TenantCatalog};
 pub use instance::{
-  AnyDbBuilder, AnyDbInstance, CoreBoot, CoreRole, CoreSpec, SessionHandle, WorkerReq, own_output,
-  run_topology, run_topology_with_plugin_set, run_topology_with_plugin_set_and_usage,
+  AnyDbBuilder, AnyDbInstance, CoreBoot, CoreRole, CoreSpec, SessionHandle, TopologyRuntime,
+  WorkerReq, own_output, run_topology, run_topology_with_boot, run_topology_with_plugin_set,
+  run_topology_with_plugin_set_and_usage,
 };
 pub use module::PgModule;
 pub use opener::TikvOpener;
-#[cfg(feature = "mock")]
-pub use opener::seed_mock_password;
 pub use repl::EmbedReplBackend;
 pub use repl_sub::{ConnInfoSpec, EmbedInboundSink, InboundSinkStorage, parse_conninfo};
 pub use sql::{EmbedSqlSession, EmbedTable, QueryOutcome};

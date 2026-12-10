@@ -1,10 +1,12 @@
 //! Regression tests for expression GIN `TsConfig` propagation, `ReadCommitted`
 //! pessimistic row locking, `NOWAIT`/`SKIP LOCKED`, and EPQ re-evaluation.
 
+mod support;
 use std::{error, rc::Rc, thread::Builder, time::Instant};
 
 use anydb_base::TimeoutCeiling;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -30,9 +32,14 @@ where
     .map_err(Into::into)
 }
 
-async fn new_engine_session_pair()
--> Result<(EmbedSqlSession, EmbedSqlSession), Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn new_engine_session_pair() -> Result<
+  (
+    EmbedSqlSession<MockTiKvClient>,
+    EmbedSqlSession<MockTiKvClient>,
+  ),
+  Box<dyn error::Error>,
+> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, db, role) = engine
     .seed("rc_tenant", "rc_db", "rc_user", TimeoutCeiling::default())
     .await?;
@@ -42,7 +49,10 @@ async fn new_engine_session_pair()
   Ok((s1, s2))
 }
 
-async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOutcome, Box<PgDiag>> {
+async fn try_exec(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  query: &str,
+) -> Result<QueryOutcome, Box<PgDiag>> {
   let abort = AbortSource::new();
   let token = abort.token();
   let budget = session.budget_at(Instant::now());
@@ -56,7 +66,7 @@ async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOut
 }
 
 async fn exec(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   query: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   try_exec(session, query)

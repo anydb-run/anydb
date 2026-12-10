@@ -1,18 +1,15 @@
 //! SaaS usage accumulation and billing-ring emission of one Valkey session.
 
-#![cfg(feature = "mock")]
-
 mod support;
-
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId};
 use anydb_usage::channel;
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{ValkeyServer, ValkeySession};
+use anydb_valkey_server::ValkeySession;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{auth, server_with_store},
+  snapshot::{MockServer, auth, server_with_store},
 };
 
 fn session() -> ValkeySession {
@@ -36,7 +33,7 @@ fn usage_slice_carries_engine_tenant_database_and_user() {
 
 #[test]
 fn authenticated_usage_slice_carries_identity_scope() {
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let mut session = session();
   let source = AbortSource::new();
   let arg_li = vec![b"AUTH".to_vec(), b"alice@acme".to_vec(), b"secret".to_vec()];

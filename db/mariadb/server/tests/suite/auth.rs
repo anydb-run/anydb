@@ -3,7 +3,6 @@
 use anydb_base::{AuthCredential, EngineKind, Error as BaseError, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_mariadb_proto::{AuthPlugin, verify_client_ed25519};
-use anydb_mariadb_server::MariaDbServer;
 use hio_sync::AbortSource;
 
 use crate::support::{
@@ -176,7 +175,7 @@ async fn host_acl_rejects_a_foreign_address() {
 async fn deployment_default_tenant_routes_without_a_hint() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let server = harness::spawn_server(
-    MariaDbServer::new(harness::auth(&identity)).with_default_tenant("acme"),
+    harness::server(harness::auth(&identity)).with_default_tenant("acme"),
     harness::active_cfg(),
   )
   .expect("server");

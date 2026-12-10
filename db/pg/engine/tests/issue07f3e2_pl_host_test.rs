@@ -6,69 +6,26 @@
 //! - Overloaded PL/pgSQL routines, `search_path` dispatch, and `TEMPLATE` cloning
 //! - `GENERATED ALWAYS` update rejection (`428C9`) and recomputation inside `PlSessionHost`
 
-use std::{rc::Rc, str::from_utf8};
+#[path = "support/pl_sql.rs"]
+mod pl_sql;
+mod support;
+use std::rc::Rc;
 
 use anydb_base::{EngineKind, Oid, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
-use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
+use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use pl_sql::{cell_str, exec_all, exec_err, sql};
+use support::SimEngine;
 
 type TestResult = Result<(), String>;
 
-fn sql<T>(out: PgResult<T>) -> Result<T, String> {
-  out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
-}
-
-async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), String> {
-  let abort = AbortSource::new();
-  let token = abort.token();
-  let _ = sql(
-    session
-      .execute_simple(batch, TimeoutBudget::empty(), &token)
-      .await,
-  )?;
-  Ok(())
-}
-
-async fn exec_err(session: &mut EmbedSqlSession, text: &str) -> Result<String, String> {
-  let abort = AbortSource::new();
-  let token = abort.token();
-  match session
-    .execute_simple(text, TimeoutBudget::empty(), &token)
-    .await
-  {
-    Ok(_) => Err(format!("expected failure: {text}")),
-    Err(diag) => Ok(diag.sqlstate.to_owned()),
-  }
-}
-
-async fn cell_str(session: &mut EmbedSqlSession, query: &str) -> Result<Option<String>, String> {
-  let abort = AbortSource::new();
-  let token = abort.token();
-  let mut out = sql(
-    session
-      .execute_simple(query, TimeoutBudget::empty(), &token)
-      .await,
-  )?;
-  let Some(ExecOutput::RowSet(batch)) = out.pop() else {
-    return Ok(None);
-  };
-  Ok(
-    batch
-      .row_li
-      .first()
-      .and_then(|row| row.first())
-      .and_then(|cell| cell.as_ref())
-      .and_then(|raw| from_utf8(raw).ok())
-      .map(str::to_owned),
-  )
-}
-
 async fn login(
-  auth: &PgTenantAuth,
+  auth: &PgTenantAuth<MockTiKvClient>,
   tenant: &str,
   role: &str,
   db: &str,
@@ -91,16 +48,16 @@ async fn login(
 }
 
 struct Fixture {
-  engine: Rc<EngineCtx>,
-  auth: PgTenantAuth,
-  admin: EmbedSqlSession,
+  engine: Rc<EngineCtx<MockTiKvClient>>,
+  auth: PgTenantAuth<MockTiKvClient>,
+  admin: EmbedSqlSession<MockTiKvClient>,
   db_id: anydb_base::DatabaseId,
   tenant_id: anydb_base::TenantId,
 }
 
 async fn build() -> Result<Fixture, String> {
   let cfg = AnyDbConfig::default();
-  let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|e| e.to_string())?);
+  let engine = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
   let (tenant, db, ..) = engine
     .seed(
       "review07f3e2",
@@ -285,7 +242,7 @@ fn security_definer_persists_real_owner_and_blocks_schema_create() -> TestResult
     // Second independent node reloads from `SYS_META_EXT` and keeps creator `owner_role_id`
     // even if schema ownership later transfers to `admin`.
     exec_all(&mut admin, "ALTER SCHEMA alice_s OWNER TO admin;").await?;
-    let node_b = Rc::new(f.engine.clone_mock(&cfg).map_err(|e| e.to_string())?);
+    let node_b = Rc::new(f.engine.clone_core(&cfg).map_err(|e| e.to_string())?);
     node_b.mark_db_stale(f.tenant_id, f.db_id, 0, None);
     node_b.ensure_db_loaded(f.tenant_id, f.db_id, TimeoutBudget::empty()).await
       .map_err(|e| e.to_string())?;
@@ -588,7 +545,7 @@ fn pl_host_update_generated_always_rejects_and_recomputes() -> TestResult {
 }
 
 async fn ext_rowset(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql_text: &str,
   param_oid_li: &[Oid],
   param_fmt_li: &[FormatCode],

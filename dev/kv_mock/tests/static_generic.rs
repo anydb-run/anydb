@@ -3,8 +3,11 @@
 use std::{error, slice, time::Instant};
 
 use anydb_base::TimeoutBudget;
-use anydb_kv::{ClusterBackend, GetReq, GrpcCdcSource, KvClient, KvError, PdClient, ReadMode, TiKvClient, TikvCluster, TxnCfg, TxnMode};
-use anydb_kv_mock::{begin_mock, MockCluster, MockTiKvClient};
+use anydb_kv::{
+  ClusterBackend, GetReq, GrpcCdcSource, KvClient, KvError, PdClient, ReadMode, TiKvClient,
+  TikvCluster, TxnCfg, TxnMode,
+};
+use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -85,8 +88,7 @@ fn check_ts_read_reports_live_lock_as_locked() -> TestResult {
       mode: TxnMode::Pessimistic,
       ..TxnCfg::new()
     };
-    let mut owner =
-      begin_mock(cluster.clone(), codec.clone(), cfg, TimeoutBudget::empty()).await?;
+    let mut owner = begin_mock(cluster.clone(), codec.clone(), cfg, TimeoutBudget::empty()).await?;
     owner.put(&key, b"pending")?;
     owner.lock(slice::from_ref(&key), false).await?;
     let client = MockTiKvClient::new(cluster.clone(), codec);

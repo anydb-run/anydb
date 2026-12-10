@@ -1,7 +1,8 @@
 //! Issue 07g1a: interval cascades, session-zone `date_part`, ordered-set
 //! aggregates, empty grouping sets and implicit `LATERAL` regressions.
 
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
+mod support;
+use anydb_pg_engine::QueryOutcome;
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -34,7 +35,7 @@ macro_rules! run {
 fn interval_fraction_cascade_and_division() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -79,7 +80,7 @@ fn interval_fraction_cascade_and_division() -> TestResult {
 fn date_part_and_extract_follow_the_session_zone() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -186,7 +187,7 @@ fn date_part_and_extract_follow_the_session_zone() -> TestResult {
 fn table_projection_uses_the_session_zone_without_a_sys_host() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -219,7 +220,7 @@ fn table_projection_uses_the_session_zone_without_a_sys_host() -> TestResult {
 fn cached_plan_is_invalidated_by_set_time_zone() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -238,7 +239,7 @@ fn cached_plan_is_invalidated_by_set_time_zone() -> TestResult {
 fn ordered_set_aggregates_honor_direction_and_interval() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -318,7 +319,7 @@ fn ordered_set_aggregates_honor_direction_and_interval() -> TestResult {
 fn point_scan_and_dml_evaluate_calendar_predicates_in_the_session_zone() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -362,7 +363,7 @@ fn point_scan_and_dml_evaluate_calendar_predicates_in_the_session_zone() -> Test
 fn point_lookup_uses_the_session_zone_for_a_timestamptz_primary_key() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -392,7 +393,7 @@ fn point_lookup_uses_the_session_zone_for_a_timestamptz_primary_key() -> TestRes
 fn duplicate_empty_grouping_sets_are_preserved() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;
@@ -409,7 +410,7 @@ fn duplicate_empty_grouping_sets_are_preserved() -> TestResult {
 fn lateral_table_functions_are_implicit() -> TestResult {
   let rt = MockRuntime::new().map_err(|error| error.to_string())?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default())
+    let instance = support::new_instance(AnyDbConfig::default())
       .await
       .map_err(|error| error.to_string())?;
     let mut session = instance.session().map_err(|error| error.to_string())?;

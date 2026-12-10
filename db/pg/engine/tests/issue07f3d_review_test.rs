@@ -1,9 +1,11 @@
 //! Regression coverage for the two `07f3d` review passes.
 
+mod support;
 use std::{rc::Rc, str::from_utf8};
 
 use anydb_base::{EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -16,7 +18,10 @@ fn sql<T>(out: PgResult<T>) -> Result<T, String> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
 }
 
-async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), String> {
+async fn exec_all(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  batch: &str,
+) -> Result<(), String> {
   let abort = AbortSource::new();
   let token = abort.token();
   let _ = sql(
@@ -27,7 +32,10 @@ async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), Stri
   Ok(())
 }
 
-async fn exec_err(session: &mut EmbedSqlSession, text: &str) -> Result<String, String> {
+async fn exec_err(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  text: &str,
+) -> Result<String, String> {
   let abort = AbortSource::new();
   let token = abort.token();
   match session
@@ -39,7 +47,10 @@ async fn exec_err(session: &mut EmbedSqlSession, text: &str) -> Result<String, S
   }
 }
 
-async fn cell_str(session: &mut EmbedSqlSession, query: &str) -> Result<Option<String>, String> {
+async fn cell_str(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  query: &str,
+) -> Result<Option<String>, String> {
   let abort = AbortSource::new();
   let token = abort.token();
   let mut out = sql(
@@ -62,7 +73,7 @@ async fn cell_str(session: &mut EmbedSqlSession, query: &str) -> Result<Option<S
 }
 
 async fn login(
-  auth: &PgTenantAuth,
+  auth: &PgTenantAuth<MockTiKvClient>,
   tenant: &str,
   role: &str,
   db: &str,
@@ -85,14 +96,14 @@ async fn login(
 }
 
 struct Fixture {
-  engine: Rc<EngineCtx>,
-  auth: PgTenantAuth,
-  admin: EmbedSqlSession,
+  engine: Rc<EngineCtx<MockTiKvClient>>,
+  auth: PgTenantAuth<MockTiKvClient>,
+  admin: EmbedSqlSession<MockTiKvClient>,
   tenant_id: anydb_base::TenantId,
 }
 
 async fn build() -> Result<Fixture, String> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
   let (tenant, ..) = engine
     .seed("review", "main_db", "admin", TimeoutCeiling::default())
     .await

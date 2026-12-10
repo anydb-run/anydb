@@ -2,7 +2,10 @@
 
 use anydb_base::EngineKind;
 use anydb_net::TlsMode;
-use anydb_srv::config::{self, FileCfg, configure_cmd};
+use anydb_srv::{
+  app::ServerApp,
+  config::{self, FileCfg, configure_cmd},
+};
 use clap_args::clap::{ArgMatches, Command};
 
 fn matches(arg_li: &[&str]) -> ArgMatches {
@@ -382,4 +385,16 @@ fn postgresql_engine_is_not_required() {
   assert!(!cfg.engine_cfg(EngineKind::Pg).expect("pg").enabled);
   assert!(cfg.engine_cfg(EngineKind::Valkey).expect("valkey").enabled);
   assert_eq!(cfg.plain_listen.to_string(), "127.0.0.1:5432");
+}
+
+#[test]
+fn release_daemon_rejects_an_empty_pd_endpoint() {
+  let cfg =
+    config::build_cfg(&matches(&["anydbd"]), FileCfg::default()).expect("empty configuration");
+  assert!(cfg.engine.pd_endpoint_li.is_empty());
+  let err = ServerApp::new()
+    .with_config(cfg)
+    .run()
+    .expect_err("an empty pd_endpoint_li must never boot the release daemon");
+  assert!(err.to_string().contains("pd_endpoint_li must not be empty"));
 }

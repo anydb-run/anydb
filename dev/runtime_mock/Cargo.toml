@@ -15,18 +15,13 @@ publish = false
 workspace = true
 
 [dependencies]
-ihash = "0.2.5"
 anydb_base.workspace = true
-anydb_catalog.workspace = true
 anydb_cdc.workspace = true
 anydb_kv.workspace = true
 anydb_kv_mock.workspace = true
 anydb_runtime.workspace = true
-hio = { workspace = true, features = ["sync", "chan"] }
-hio_sync.workspace = true
 
 [dev-dependencies]
-anydb_store.workspace = true
 hio = { workspace = true, features = ["mock", "chan", "sync"] }
 
 [[test]]

@@ -21,7 +21,7 @@ use std::{
 
 use anydb_base::{ColId, OwnedDatum, SqlArray, SqlDecimal, SqlType};
 use anydb_index::Handle;
-use anydb_kv::{TiKvClient, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_plan::SubqueryKind;
 use anydb_sql_dialect::{DefaultNullOrder, SqlDialect};
 use anydb_sql_ir::{NullOrder, SetOpKind, SortDir};

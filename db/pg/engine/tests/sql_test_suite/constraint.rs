@@ -1,10 +1,11 @@
 use super::*;
+use crate::support;
 
 #[test]
 fn merge_and_on_conflict_enforce_rls_filters_and_checks() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -105,7 +106,7 @@ fn merge_and_on_conflict_enforce_rls_filters_and_checks() -> TestResult {
 fn create_unique_index_duplicate_fails_cleanly_and_respects_nulls() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     sql(
       session
@@ -155,7 +156,7 @@ fn create_unique_index_duplicate_fails_cleanly_and_respects_nulls() -> TestResul
 fn pkless_and_composite_pk_rows_stay_distinct_across_dml_and_ddl() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     // PK-less table with multiple NULLs and duplicate values in column 0.

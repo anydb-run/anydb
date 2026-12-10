@@ -7,19 +7,22 @@
 //! Tier-2 session, no idle slot and no resident auto-increment window beyond
 //! the configured cap.
 
+mod support;
+
 use std::{
   rc::Rc,
   slice,
   time::{Duration, Instant},
 };
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, tier2::Tier2State};
+use anydb::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup, tier2::Tier2State};
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
   DatabaseId, LockStrength, LockWait, SQLSTATE_IDLE_IN_TXN_TIMEOUT, SQLSTATE_LOCK_NOT_AVAILABLE,
   SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TenantId, TimeoutBudget, TimeoutCeiling,
 };
-use anydb_kv::{KeyspaceCodec, KvBackend, MockCluster, MockTiKvClient};
+use anydb_kv::KeyspaceCodec;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{
   DeterministicRng, TestResult, VerifyError, exec_sql, loopback_pair, message, mock_runtime,
@@ -41,7 +44,7 @@ async fn savepoint_round_trip(
   seq: u64,
 ) -> Result<(), VerifyError> {
   let mut txn = SqlTxn::begin(
-    KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+    MockTiKvClient::new(cluster.clone(), codec.clone()),
     SqlTxnCfg::new(),
   )
   .await?;
@@ -59,7 +62,7 @@ async fn savepoint_round_trip(
 fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -68,7 +71,7 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
     let mut ddl_session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec_sql(&mut listener_session, "LISTEN soak_chan").await?;
 
-    let cluster = engine.mock_cluster().expect("mock engine").clone();
+    let cluster = engine.backend.cluster().clone();
     let codec = engine.keyspace.clone();
     let mut rng = DeterministicRng::new(0xC0FF_EE35);
     let mut key = Vec::with_capacity(24);
@@ -81,7 +84,7 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
       match rng.below(6) {
         0 => {
           let mut txn = SqlTxn::begin(
-            KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+            MockTiKvClient::new(cluster.clone(), codec.clone()),
             SqlTxnCfg::new().optimistic(),
           )
           .await?;
@@ -90,7 +93,7 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
         }
         1 => {
           let mut txn = SqlTxn::begin(
-            KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+            MockTiKvClient::new(cluster.clone(), codec.clone()),
             SqlTxnCfg::new().optimistic(),
           )
           .await?;
@@ -100,7 +103,7 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
         }
         2 => {
           let mut txn = SqlTxn::begin(
-            KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+            MockTiKvClient::new(cluster.clone(), codec.clone()),
             SqlTxnCfg::new().optimistic(),
           )
           .await?;
@@ -109,7 +112,7 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
         }
         3 => {
           let mut txn = SqlTxn::begin(
-            KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+            MockTiKvClient::new(cluster.clone(), codec.clone()),
             SqlTxnCfg::new().optimistic(),
           )
           .await?;
@@ -119,7 +122,7 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
         4 => savepoint_round_trip(&cluster, &codec, &key, step).await?,
         _ => {
           let mut txn = SqlTxn::begin(
-            KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+            MockTiKvClient::new(cluster.clone(), codec.clone()),
             SqlTxnCfg::new().optimistic(),
           )
           .await?;
@@ -189,7 +192,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
     ];
     for (budget, code) in case_li {
       let mut txn = SqlTxn::begin(
-        KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+        MockTiKvClient::new(cluster.clone(), codec.clone()),
         SqlTxnCfg::new().with_budget(budget),
       )
       .await?;
@@ -203,7 +206,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
       assert_eq!(cluster.lock_cnt(), 0);
     }
     let mut txn = SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
       SqlTxnCfg::new().with_idle_deadline(Some(past)),
     )
     .await?;
@@ -220,7 +223,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
     let owner_key = b"soak/lock/owner".to_vec();
     let waiter_key = b"soak/lock/waiter".to_vec();
     let mut owner = SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
       SqlTxnCfg::new().pessimistic(),
     )
     .await?;
@@ -237,7 +240,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
     // call still backs off for the whole budget before reporting `55P03`.
     let deadline = Instant::now() + Duration::from_millis(200);
     let mut waiter = SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
       SqlTxnCfg::new()
         .pessimistic()
         .with_budget(TimeoutBudget::new(None, None, Some(deadline))),
@@ -293,7 +296,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
 fn tier2_session_and_autoid_cache_stay_bounded() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let tier2 = Tier2State::new();
+    let tier2 = Tier2State::<MockTiKvClient>::new();
     let tenant = TenantId::new(1);
     let db = DatabaseId::new(1);
     for step in 0..5_000_u64 {

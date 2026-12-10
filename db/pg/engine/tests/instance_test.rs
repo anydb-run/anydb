@@ -1,5 +1,8 @@
 //! Instance assembly, cross-core routing and embedded SQL behaviour.
 
+mod support;
+#[path = "support/topology.rs"]
+mod support_topology;
 use std::{error, rc::Rc};
 
 use anydb_base::{
@@ -8,7 +11,7 @@ use anydb_base::{
 };
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, InvalidationKey};
-use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, WorkerReq, auth::auth_lookup};
+use anydb_pg_engine::{EmbedSqlSession, WorkerReq, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi, TransactionStatus};
 use anydb_runtime::{AnyDbConfig, Error};
 use anydb_usage::{
@@ -17,6 +20,7 @@ use anydb_usage::{
 };
 use hio::{MockRuntime, chan::mpmc};
 use hio_sync::AbortSource;
+use support::SimEngine;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -36,7 +40,7 @@ fn instance_owns_one_infra_core_plus_worker() -> TestResult {
       worker_core_cnt: 2,
       ..AnyDbConfig::default()
     };
-    let instance = AnyDbInstance::new(cfg).await?;
+    let instance = support::new_instance(cfg).await?;
     assert_eq!(instance.worker_core_cnt(), 2);
     assert_eq!(instance.core_cnt(), instance.core_li().len());
     assert!(instance.infra_core().is_infra());
@@ -50,13 +54,13 @@ fn instance_owns_one_infra_core_plus_worker() -> TestResult {
 fn duplicate_instance_is_rejected_until_the_first_is_dropped() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let first = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let first = support::new_instance(AnyDbConfig::default()).await?;
     assert!(matches!(
-      AnyDbInstance::new(AnyDbConfig::default()).await,
+      support::new_instance(AnyDbConfig::default()).await,
       Err(Error::DuplicateInstance)
     ));
     drop(first);
-    let _second = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let _second = support::new_instance(AnyDbConfig::default()).await?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -70,7 +74,7 @@ fn cross_core_invalidation_reaches_every_worker() -> TestResult {
       worker_core_cnt: 2,
       ..AnyDbConfig::default()
     };
-    let mut instance = AnyDbInstance::new(cfg).await?;
+    let mut instance = support::new_instance(cfg).await?;
     let msg = CatalogInvalidation::Table {
       tenant_id: 7,
       db_id: 9,
@@ -101,7 +105,7 @@ fn cross_core_invalidation_reaches_every_worker() -> TestResult {
 fn usage_and_control_queues_cross_to_the_infra_core() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut slice = UsageSlice::new(
       EngineKind::Pg,
       1,
@@ -141,7 +145,7 @@ fn usage_and_control_queues_cross_to_the_infra_core() -> TestResult {
 fn embedded_session_executes_constant_and_guc() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     let out = sql(session.execute("SELECT 1 AS one, 'x' AS two").await)?;
     assert_eq!(out.col_li, vec!["one", "two"]);
@@ -170,7 +174,7 @@ fn embedded_session_executes_constant_and_guc() -> TestResult {
 fn four_layer_timeout_never_exceeds_the_tenant_ceiling() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let ceiling = TimeoutCeiling {
       statement_ms: 100,
       ..TimeoutCeiling::default()
@@ -208,7 +212,7 @@ fn four_layer_timeout_never_exceeds_the_tenant_ceiling() -> TestResult {
 fn billing_views_require_privilege() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let tenant = instance
       .engine()
       .create_tenant("acme", TimeoutCeiling::default())
@@ -242,7 +246,7 @@ fn billing_views_require_privilege() -> TestResult {
 fn identity_insert_allocates_sequentially_and_reads_back() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     sql(
       session
@@ -267,7 +271,7 @@ fn identity_insert_allocates_sequentially_and_reads_back() -> TestResult {
 
 #[test]
 fn n_plus_one_pinned_topology_boots_and_reaches_every_core() -> TestResult {
-  use anydb_pg_engine::instance::{CoreRole, run_topology};
+  use anydb_pg_engine::instance::CoreRole;
 
   let (_close, stop) = mpmc::null_async();
   let (_src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(8);
@@ -275,11 +279,12 @@ fn n_plus_one_pinned_topology_boots_and_reaches_every_core() -> TestResult {
     worker_core_cnt: 2,
     ..AnyDbConfig::default()
   };
-  let boot_li = run_topology(cfg, &stop, &src_rx, |worker, engine, rx| async move {
-    assert!(worker > 0);
-    let _ = (&engine, &rx);
-    Ok(())
-  })?;
+  let boot_li =
+    support_topology::run_mock_topology(cfg, &stop, &src_rx, |worker, engine, rx| async move {
+      assert!(worker > 0);
+      let _ = (&engine, &rx);
+      Ok(())
+    })?;
   assert_eq!(boot_li.len(), 3);
   assert_eq!(boot_li[0].core_idx, 0);
   assert_eq!(boot_li[0].role, CoreRole::Infra);
@@ -361,7 +366,7 @@ fn cross_core_sys_meta_embed_reloads_on_invalidation() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let engine_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+    let engine_a = Rc::new(support::mock_engine(&cfg)?);
     let (tenant, database, role) = engine_a
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -383,7 +388,7 @@ fn cross_core_sys_meta_embed_reloads_on_invalidation() -> TestResult {
       )?;
     }
 
-    let engine_b = Rc::new(engine_a.clone_mock(&cfg)?);
+    let engine_b = Rc::new(engine_a.clone_core(&cfg)?);
     engine_b.apply_invalidation(CatalogInvalidation::All { new_epoch: 99 });
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine_b), auth);
     // Test routine invocation first to verify `exec_tier2` syncs the embedded snapshot row before lookup.
@@ -423,7 +428,7 @@ fn cross_core_sys_meta_embed_reloads_on_invalidation() -> TestResult {
 fn usage_slice_persists_and_mirrors_into_the_rollup() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let node_id = u64::from(instance.engine().node_id);
     let mut slice = UsageSlice::new(
       EngineKind::Pg,
@@ -491,7 +496,7 @@ fn usage_slice_persists_and_mirrors_into_the_rollup() -> TestResult {
 fn internal_usage_is_observed_but_not_billed() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let node_id = u64::from(instance.engine().node_id);
     let mut slice = UsageSlice::new(
       EngineKind::Pg,
@@ -523,7 +528,6 @@ fn internal_usage_is_observed_but_not_billed() -> TestResult {
 #[test]
 fn topology_worker_receives_invalidation_through_the_watcher() -> TestResult {
   use anydb_cdc::InvalidationKey;
-  use anydb_pg_engine::instance::run_topology;
 
   let (_close, stop) = mpmc::null_async();
   let (src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
@@ -540,20 +544,21 @@ fn topology_worker_receives_invalidation_through_the_watcher() -> TestResult {
     worker_core_cnt: 1,
     ..AnyDbConfig::default()
   };
-  let boot_li = run_topology(cfg, &stop, &src_rx, move |worker, engine, inv| {
-    let got_tx = got_tx.clone();
-    async move {
-      assert_eq!(worker, 1);
-      let _ = &engine;
-      let event = inv.recv().await.map_err(|err| err.to_string())?;
-      let key = event.invalidation().ok_or("invalidation payload")?;
-      got_tx
-        .send(key)
-        .await
-        .map_err(|_| String::from("result channel closed"))?;
-      Ok(())
-    }
-  })?;
+  let boot_li =
+    support_topology::run_mock_topology(cfg, &stop, &src_rx, move |worker, engine, inv| {
+      let got_tx = got_tx.clone();
+      async move {
+        assert_eq!(worker, 1);
+        let _ = &engine;
+        let event = inv.recv().await.map_err(|err| err.to_string())?;
+        let key = event.invalidation().ok_or("invalidation payload")?;
+        got_tx
+          .send(key)
+          .await
+          .map_err(|_| String::from("result channel closed"))?;
+        Ok(())
+      }
+    })?;
   assert_eq!(boot_li.len(), 2);
   let key = got_rx.try_recv()?;
   assert_eq!(
@@ -573,7 +578,7 @@ fn topology_worker_receives_invalidation_through_the_watcher() -> TestResult {
 fn full_worker_ring_degrades_to_a_full_invalidation() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let msg = CatalogInvalidation::Table {
       tenant_id: 1,
       db_id: 2,

@@ -5,19 +5,22 @@
 //! cluster reproduces TSO outages, region errors, stale locks and CDC replays
 //! without any external Docker container.
 
+mod support;
+
 use core::cell::Cell;
 use std::{collections::BTreeMap, rc::Rc, slice, time::Instant};
 
-use anydb::{AnyDbConfig, EmbedReplBackend, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb::{AnyDbConfig, EmbedReplBackend, EmbedSqlSession, auth::auth_lookup};
 use anydb_base::{SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling};
 use anydb_kv::{
-  CdcBatch, CdcClient, CdcOp, KeyspaceCodec, KvBackend, KvError, KvResult, LocalRegionCache,
-  LockResolver, MockCluster, MockTiKvClient, ReadMode, ResolveOutcome, TiKvTxn, TsoAlloc,
-  TsoBatcher, TsoSource, TxnCfg, TxnMode,
+  CdcBatch, CdcClient, CdcOp, KeyspaceCodec, KvError, KvResult, LocalRegionCache, LockResolver,
+  ReadMode, ResolveOutcome, TiKvTxn, TsoAlloc, TsoBatcher, TsoSource, TxnCfg, TxnMode,
   rpc::{CheckTxnStatusReq, KvTxnRpc, PessimisticReq},
 };
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_proto::{ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
 use anydb_pg_repl::{Origin, PgReplService, REPL_INBOUND_SOURCE, ReplCommand, ReplConfig, parse};
+use anydb_runtime_mock::{MockCdcFeed, mock_cdc_factory};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{
   DeterministicRng, TestResult, VerifyError, exec_sql, message, mock_runtime, pg_error, row_key,
@@ -130,9 +133,8 @@ fn stale_read_and_region_split_recover_in_place() -> TestResult {
     );
 
     // A stale-read fallback returns the leader value and records the retry.
-    let mut writer = TiKvTxn::begin_mock(
-      cluster.clone(),
-      codec.clone(),
+    let mut writer = TiKvTxn::begin(
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
       TxnCfg::new(),
       TimeoutBudget::empty(),
     )
@@ -141,9 +143,8 @@ fn stale_read_and_region_split_recover_in_place() -> TestResult {
     writer.put(logical, b"fresh")?;
     writer.commit().await?;
     cluster.set_stale_not_ready(true);
-    let reader = TiKvTxn::begin_mock(
-      cluster.clone(),
-      codec,
+    let reader = TiKvTxn::begin(
+      MockTiKvClient::new(cluster.clone(), codec),
       TxnCfg {
         read_mode: ReadMode::StaleRead,
         ..TxnCfg::new()
@@ -167,12 +168,12 @@ fn injected_write_conflict_recovers_on_retry() -> TestResult {
     // Two overlapping optimistic transactions: the loser sees the write
     // conflict and the caller retries in a fresh transaction.
     let mut winner = SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
       SqlTxnCfg::new().optimistic(),
     )
     .await?;
     let mut loser = SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
       SqlTxnCfg::new().optimistic(),
     )
     .await?;
@@ -187,7 +188,7 @@ fn injected_write_conflict_recovers_on_retry() -> TestResult {
     );
     // The caller retries in a fresh transaction; the retry succeeds.
     let mut retry = SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec)),
+      MockTiKvClient::new(cluster.clone(), codec),
       SqlTxnCfg::new().optimistic(),
     )
     .await?;
@@ -214,8 +215,12 @@ async fn resolve_pessimistic_primary(
     mode,
     ..TxnCfg::new()
   };
-  let mut owner =
-    TiKvTxn::begin_mock(cluster.clone(), codec.clone(), cfg, TimeoutBudget::empty()).await?;
+  let mut owner = TiKvTxn::begin(
+    MockTiKvClient::new(cluster.clone(), codec.clone()),
+    cfg,
+    TimeoutBudget::empty(),
+  )
+  .await?;
   owner.put(&key, b"v")?;
   owner.lock(slice::from_ref(&key), false).await?;
   let Some(locked) = cluster.txn_lock_li(owner.start_ts()).into_iter().next() else {
@@ -240,9 +245,8 @@ async fn resolve_async_secondary(
 ) -> Result<(), VerifyError> {
   let primary = row_key(1024, &seed.to_le_bytes());
   let secondary = row_key(1025, &seed.to_le_bytes());
-  let mut owner = TiKvTxn::begin_mock(
-    cluster.clone(),
-    codec.clone(),
+  let mut owner = TiKvTxn::begin(
+    MockTiKvClient::new(cluster.clone(), codec.clone()),
     TxnCfg {
       mode: TxnMode::Pessimistic,
       ..TxnCfg::new()
@@ -284,9 +288,8 @@ async fn force_lock_and_resolve(
   seed: u64,
 ) -> Result<(), VerifyError> {
   let key = row_key(1026, &seed.to_le_bytes());
-  let mut owner = TiKvTxn::begin_mock(
-    cluster.clone(),
-    codec.clone(),
+  let mut owner = TiKvTxn::begin(
+    MockTiKvClient::new(cluster.clone(), codec.clone()),
     TxnCfg {
       mode: TxnMode::Pessimistic,
       ..TxnCfg::new()
@@ -435,7 +438,7 @@ async fn drain_cdc(
 fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -456,7 +459,7 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
       .await?;
     }
 
-    let cluster = engine.mock_cluster().expect("mock engine").clone();
+    let cluster = engine.backend.cluster().clone();
     let codec = engine.keyspace.clone();
     let mut map = BTreeMap::new();
     let mut client = CdcClient::subscribe(cluster.clone(), codec.clone(), 0, true, true);
@@ -493,7 +496,7 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
     // feed while `txn_source & 0xFF != 0`, and visible only without filtering.
     let inbound_key = row_key(9_999, b"inbound");
     let mut inbound = SqlTxn::begin(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
       SqlTxnCfg::new()
         .optimistic()
         .with_txn_source(REPL_INBOUND_SOURCE),
@@ -531,14 +534,17 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
 
     // The shared replication handler serves IDENTIFY_SYSTEM, creates a slot,
     // and streams `origin 'none'` frames across a disconnect/reconnect pair.
-    let backend = EmbedReplBackend::new(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
-      codec.clone(),
-      engine.catalog.clone(),
-      tenant.tenant_id.get(),
-      database.db_id.get(),
-    )
-    .with_dir(Rc::clone(&engine.dir));
+    let backend: EmbedReplBackend<MockTiKvClient, MockCdcFeed, MockCluster> =
+      EmbedReplBackend::new(
+        MockTiKvClient::new(cluster.clone(), codec.clone()),
+        codec.clone(),
+        engine.catalog.clone(),
+        tenant.tenant_id.get(),
+        database.db_id.get(),
+      )
+      .with_dir(Rc::clone(&engine.dir))
+      .with_gc(Some(Rc::new(cluster.clone())))
+      .with_cdc_factory(mock_cdc_factory);
     let repl_cfg = ReplConfig::new(tenant.tenant_id, database.db_id, "acme_db");
     let mut service = PgReplService::new(backend, repl_cfg);
     service

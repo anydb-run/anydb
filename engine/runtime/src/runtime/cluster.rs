@@ -14,8 +14,7 @@ use anydb_catalog::Catalog;
 use anydb_cdc::PipelineCfg;
 use anydb_ddl::GcQueue;
 use anydb_kv::{
-  ClusterBackend, GcCoordinator, GcPd, KeyspaceCodec, KvClient, PdClient, TiKvClient,
-  TiKvTransport,
+  ClusterBackend, GcCoordinator, GcPd, KeyspaceCodec, KvClient, PdClient, TiKvClient, TiKvTransport,
 };
 use anydb_net::{CancelHub, CancelPort, CancelRegistry};
 use anydb_tenant::{TenantPlane, TiKvTenantStore};
@@ -129,7 +128,7 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   /// Assembles one runtime from already resolved views and a GC source.
   ///
   /// The caller owns keyspace resolution and the GC control plane, so the
-  /// runtime never inspects a storage enum to discover a simulator.
+  /// runtime never has to discover a storage variant at runtime.
   ///
   /// # Errors
   ///

@@ -34,12 +34,6 @@ impl<B: KvClient> EngineCtx<B> {
     self.repl_backend_with(tenant_id, db_id, self.cdc_factory, self.gc.clone())
   }
 
-  /// Ordered CDC factory attached to this core, when a constructor installed one.
-  #[inline]
-  pub(crate) const fn cdc_factory(&self) -> Option<CdcFactory<B, FeedKind>> {
-    self.cdc_factory
-  }
-
   /// Materializes a binder catalog snapshot for `(tenant_id, db_id)`.
   pub(crate) fn build_catalog_snapshot(
     &self,

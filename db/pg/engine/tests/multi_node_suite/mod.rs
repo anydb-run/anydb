@@ -1,4 +1,4 @@
-//! Two independent `EngineCtx` nodes sharing one `MockCluster`.
+//! Two independent `EngineCtx<MockTiKvClient>` nodes sharing one `MockCluster`.
 //!
 //! Each node owns its own catalog cache, Tier-2 state and transaction
 //! coordinator; the only shared resource is the storage cluster. The tests
@@ -7,7 +7,8 @@
 use std::{collections::BTreeSet, error, rc::Rc, thread::Builder, time::Instant};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -31,7 +32,10 @@ where
     .map_err(Into::into)
 }
 
-async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOutcome, Box<PgDiag>> {
+async fn try_exec(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  query: &str,
+) -> Result<QueryOutcome, Box<PgDiag>> {
   let abort = AbortSource::new();
   let token = abort.token();
   let budget = session.budget_at(Instant::now());
@@ -45,7 +49,7 @@ async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOut
 }
 
 async fn exec(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   query: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   try_exec(session, query)

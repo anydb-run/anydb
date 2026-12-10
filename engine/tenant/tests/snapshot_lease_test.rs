@@ -12,7 +12,7 @@ use anydb_base::{
 };
 use anydb_catalog::commit_mutation_li;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv::{MutationEntry};
+use anydb_kv::MutationEntry;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_tenant::{
   AclRecord, ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, EnabledEngineSet, EngineAllocation,

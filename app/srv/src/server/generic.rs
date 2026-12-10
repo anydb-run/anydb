@@ -6,9 +6,9 @@
 //! [`ModuleScope`]; Oracle keeps a placeholder listener until its wire server
 //! lands, and an engine whose listener is missing fails the boot explicitly.
 
-use core::cell::RefCell;
 #[cfg(feature = "oracle")]
 use core::net::SocketAddr;
+use core::{cell::RefCell, future::Future};
 use std::{process, rc::Rc};
 
 use anydb::{RuntimeMetric, module_li};
@@ -16,11 +16,7 @@ use anydb_base::EngineKind;
 use anydb_net::{CoreStat as ServerStat, Shutdown};
 #[cfg(feature = "oracle")]
 use anydb_net::{ListenerCfg, NetListener};
-#[cfg(any(
-  feature = "valkey",
-  feature = "oracle",
-  all(feature = "mariadb", feature = "mock")
-))]
+#[cfg(any(feature = "valkey", feature = "oracle"))]
 use anydb_net::{TlsAcceptorSlot, TlsSource};
 #[cfg(feature = "oracle")]
 use hio::{Either, net::current_net_core, select};
@@ -75,6 +71,56 @@ pub(crate) struct ModuleCtx<'a> {
   pub(crate) stat_li: &'a Rc<RefCell<Vec<ServerStat>>>,
 }
 
+/// Borrowed core state shared by every module listener of one worker.
+pub struct ModuleCoreCtx<'a> {
+  /// Daemon configuration.
+  pub cfg: &'a DaemonCfg,
+  /// Module scope of this event loop.
+  pub scope: &'a ModuleScope,
+  /// Cluster node identifier.
+  pub node_id: u32,
+  /// Zero-based worker core index.
+  pub core_id: u32,
+  /// Shutdown latch of this worker core.
+  pub stop: &'a Shutdown,
+  /// Per-listener connection counters.
+  pub stat_li: &'a Rc<RefCell<Vec<ServerStat>>>,
+}
+
+/// Spawns the listeners of every non-PostgreSQL engine enabled in a build.
+///
+/// The daemon implements this with its real cluster adapters, while a
+/// development binary replaces the storage plane without touching the shared
+/// lifecycle. The future completes with the listeners bound by one worker
+/// core, so the caller can drain them with the rest of that core.
+pub trait ModuleListener {
+  /// Binds the module listeners of one worker core.
+  fn spawn_li<'a>(
+    &'a self,
+    ctx: ModuleCoreCtx<'a>,
+  ) -> impl Future<Output = Result<Vec<ListenerHandle>>> + 'a;
+}
+
+/// Production module listener assembly over the configured PD/TiKV cluster.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RealModuleListener;
+
+impl ModuleListener for RealModuleListener {
+  fn spawn_li<'a>(
+    &'a self,
+    ctx: ModuleCoreCtx<'a>,
+  ) -> impl Future<Output = Result<Vec<ListenerHandle>>> + 'a {
+    spawn_module_listener_li(
+      ctx.cfg,
+      ctx.scope,
+      ctx.node_id,
+      ctx.core_id,
+      ctx.stop,
+      ctx.stat_li,
+    )
+  }
+}
+
 /// Number of per-engine lease slots reserved for one worker core.
 const LEASE_SLOT_CNT: u32 = 4;
 
@@ -117,8 +163,11 @@ fn unwired(kind: EngineKind) -> Error {
 }
 
 /// Binds one placeholder listener on its protocol port.
+///
+/// An engine without a wire server keeps its port reserved so clients fail
+/// with a connection reset instead of a refused connection.
 #[cfg(feature = "oracle")]
-pub(crate) fn spawn_listener(addr: SocketAddr, stop: &Shutdown) -> Result<ListenerHandle> {
+pub fn spawn_placeholder_listener(addr: SocketAddr, stop: &Shutdown) -> Result<ListenerHandle> {
   spawn_plain_listener(addr, listener_cfg(), stop)
 }
 
@@ -149,7 +198,7 @@ fn spawn_plain_listener(
 
 /// Binds one dedicated TLS placeholder listener.
 #[cfg(feature = "oracle")]
-fn spawn_tls_listener(
+pub fn spawn_placeholder_tls_listener(
   addr: SocketAddr,
   slot: TlsAcceptorSlot,
   stop: &Shutdown,
@@ -173,11 +222,7 @@ fn spawn_tls_listener(
 }
 
 /// Builds the certificate source shared by every enabled engine.
-#[cfg(any(
-  feature = "valkey",
-  feature = "oracle",
-  all(feature = "mariadb", feature = "mock")
-))]
+#[cfg(any(feature = "valkey", feature = "oracle"))]
 fn tls_source(cfg: &DaemonCfg) -> Result<TlsSource> {
   match (&cfg.engine.tls_cert, &cfg.engine.tls_key) {
     (Some(cert), Some(key)) => Ok(TlsSource::pem(
@@ -194,12 +239,8 @@ fn tls_source(cfg: &DaemonCfg) -> Result<TlsSource> {
 ///
 /// The certificate material is identical across engines, so the SIGHUP reload
 /// watch is armed exactly once per scope and released with it.
-#[cfg(any(
-  feature = "valkey",
-  feature = "oracle",
-  all(feature = "mariadb", feature = "mock")
-))]
-pub(crate) fn tls_acceptor(cfg: &DaemonCfg, scope: &ModuleScope) -> Result<TlsAcceptorSlot> {
+#[cfg(any(feature = "valkey", feature = "oracle"))]
+pub fn tls_acceptor(cfg: &DaemonCfg, scope: &ModuleScope) -> Result<TlsAcceptorSlot> {
   let mut slot = scope.tls_slot.borrow_mut();
   if let Some(slot) = slot.as_ref() {
     return Ok(slot.clone());
@@ -288,10 +329,10 @@ pub(crate) async fn spawn_module_listener_li(
       EngineKind::Oracle => {
         #[cfg(feature = "oracle")]
         {
-          handle_li.push(spawn_listener(engine_cfg.plain_listen, stop)?);
+          handle_li.push(spawn_placeholder_listener(engine_cfg.plain_listen, stop)?);
           if let Some(addr) = engine_cfg.tls_listen {
             let slot = tls_acceptor(cfg, scope)?;
-            handle_li.push(spawn_tls_listener(addr, slot, stop)?);
+            handle_li.push(spawn_placeholder_tls_listener(addr, slot, stop)?);
           }
           continue;
         }

@@ -8,7 +8,7 @@ use std::{
 use anydb_base::{EngineKind, KeyspaceSlot, Tso};
 use anydb_cdc::{Error, SAFE_POINT_TTL_S, SafePointRegistration, service_id_wide};
 use anydb_kv::{GcBarrier, GcCoordinator, GcPd, GcState, KvError, KvResult, TxnSafePointAdvance};
-use anydb_kv_mock::{MockCluster};
+use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

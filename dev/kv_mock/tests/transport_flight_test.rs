@@ -10,7 +10,7 @@ use std::{
 use anydb_base::TimeoutBudget;
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{KvClient, KvError, PdClient, RegionMeta, TiKvClient, TiKvTransport};
-use anydb_kv_mock::{MockCluster};
+use anydb_kv_mock::MockCluster;
 use anydb_kv_proto::metapb;
 use hio::{
   IoError, IoResult, Runtime,

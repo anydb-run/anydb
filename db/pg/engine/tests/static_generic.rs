@@ -4,6 +4,7 @@
 //! tenant auth plane, the replication backend and the assembled instance are
 //! built directly over `MockTiKvClient` and one static CDC pipeline body.
 
+mod support;
 use std::{
   error,
   rc::Rc,
@@ -11,9 +12,9 @@ use std::{
 };
 
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling, Tso};
-use anydb_cdc::{CdcPipeline, PipelineCfg};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv::{GcPd, KeyspaceCodec, KvClient, MockCluster, MockTiKvClient};
+use anydb_kv::{GcPd, KeyspaceCodec, KvClient};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{
   AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, PgTenantAuth, TikvOpener,
   auth::session_identity,
@@ -21,33 +22,21 @@ use anydb_pg_engine::{
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::ReplBackend;
 use anydb_plugin_spi::PluginSet;
-use anydb_runtime::{AnyDbConfig, RuntimeCdcFeed};
+use anydb_runtime::AnyDbConfig;
+use anydb_runtime_mock::{MockCdcFeed, mock_cdc_factory};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Feed body of the simulator, used without the production `FeedKind` enum.
-type MockFeed = CdcPipeline<MockCluster>;
+type MockFeed = MockCdcFeed;
 
 /// Creates a mock cluster, its first keyspace and a client bound to it.
 fn cluster() -> (MockCluster, KeyspaceCodec) {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").expect("keyspace");
   (cluster, codec)
-}
-
-/// Opens an ordered CDC feed over the simulator cluster behind `client`.
-fn mock_cdc(
-  client: &MockTiKvClient,
-  keyspace: &KeyspaceCodec,
-  cfg: PipelineCfg,
-) -> anydb_runtime::Result<RuntimeCdcFeed<CdcPipeline<MockCluster>>> {
-  Ok(RuntimeCdcFeed::new(CdcPipeline::new(
-    client.cluster().clone(),
-    keyspace.clone(),
-    cfg,
-  )))
 }
 
 /// Runs one statement and returns its materialized rows.
@@ -148,15 +137,14 @@ fn static_generic_repl_backend_round_trips_catalog_rows() -> TestResult {
     let engine: EngineCtx<MockTiKvClient> =
       EngineCtx::from_backend(client.clone(), &AnyDbConfig::default())?;
     let (_, tenant_id, db_id) = seed(&engine).await?;
-    let mut backend: EmbedReplBackend<MockTiKvClient, CdcPipeline<MockCluster>> =
-      EmbedReplBackend::new(
-        MockTiKvClient::new(cluster, codec),
-        engine.keyspace.clone(),
-        Rc::clone(&engine.catalog),
-        tenant_id,
-        db_id,
-      )
-      .with_cdc_factory(mock_cdc);
+    let mut backend: EmbedReplBackend<MockTiKvClient, MockCdcFeed> = EmbedReplBackend::new(
+      MockTiKvClient::new(cluster, codec),
+      engine.keyspace.clone(),
+      Rc::clone(&engine.catalog),
+      tenant_id,
+      db_id,
+    )
+    .with_cdc_factory(mock_cdc_factory);
     assert_eq!(backend.keyspace_id(), engine.keyspace.id().get());
     let first = backend.current_tso().await?;
     let key = b"repl/slot/static-generic";
@@ -244,8 +232,8 @@ fn static_generic_instance_boots_with_an_injected_gc() -> TestResult {
         engine,
         &PluginSet::new(),
         Tso::ZERO,
-        Some(mock_cdc),
-        Some(cluster.clone()),
+        Some(mock_cdc_factory),
+        Some(Rc::new(cluster.clone())),
       )
       .await?;
     let mut session = instance.session()?;
@@ -278,7 +266,7 @@ fn static_generic_opener_opens_session_and_repl_over_injected_cdc_and_gc() -> Te
     let (identity, ..) = seed(&engine).await?;
     let mut opener: TikvOpener<MockTiKvClient, MockFeed, MockCluster> = TikvOpener::with_cdc_and_gc(
       Rc::clone(&engine),
-      Some(mock_cdc),
+      Some(mock_cdc_factory),
       Some(Rc::new(cluster.clone())),
     );
     let mut session = opener

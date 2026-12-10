@@ -1,6 +1,7 @@
 //! Stage 5 SQL compute seal: splitter pushdown, DAG statistics, composite
 //! primary keys and trigger/savepoint cooperation through the executor bridge.
 
+mod support;
 use std::{
   cell::RefCell,
   env, error, fs, process,
@@ -11,7 +12,8 @@ use std::{
 use anydb_base::{DatabaseId, OwnedDatum, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{DatabaseMeta, TableMeta};
 use anydb_exec::{TABLE_STAT_COL, decode_analyze_resp, stats_key};
-use anydb_kv::{CoprClient, CoprRow, CoprValue, KvBackend, MockTiKvClient};
+use anydb_kv::{CoprClient, CoprRow, CoprValue};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, tier2::HioSpill};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -24,6 +26,7 @@ use anydb_trigger::{
 };
 use hio::{MockRuntime, Runtime, fs as hio_fs};
 use hio_sync::AbortSource;
+use support::SimEngine;
 
 mod stage5_seal_support;
 
@@ -39,8 +42,8 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn new_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
@@ -50,8 +53,8 @@ async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
 
 /// One mock engine plus the session and identity that own it.
 struct TestEngine {
-  engine: Rc<EngineCtx>,
-  session: EmbedSqlSession,
+  engine: Rc<EngineCtx<MockTiKvClient>>,
+  session: EmbedSqlSession<MockTiKvClient>,
   tenant: TenantMeta,
   database: DatabaseMeta,
   tenant_id: TenantId,
@@ -68,13 +71,13 @@ impl TestEngine {
       work_mem,
       ..AnyDbConfig::default()
     };
-    let mut engine = EngineCtx::new_mock(&cfg)?;
+    let mut engine = support::mock_engine(&cfg)?;
     if copr {
       let client = MockTiKvClient::new(
-        engine.mock_cluster().expect("mock engine").clone(),
+        engine.sim_cluster().expect("mock engine").clone(),
         engine.keyspace.clone(),
       );
-      engine.copr_client = Some(Rc::new(CoprClient::new(KvBackend::Mock(client))));
+      engine.copr_client = Some(Rc::new(CoprClient::new(client)));
     }
     let engine = Rc::new(engine);
     let (tenant, database, role) = engine
@@ -103,7 +106,10 @@ impl TestEngine {
   }
 
   /// Opens a session for a fresh non-owner role so row security applies.
-  async fn role_session(&self, name: &str) -> Result<EmbedSqlSession, Box<dyn error::Error>> {
+  async fn role_session(
+    &self,
+    name: &str,
+  ) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
     let role = self
       .engine
       .create_role(
@@ -150,14 +156,14 @@ fn seed_metrics(engine: &TestEngine, meta: &TableMeta) -> Result<(), Box<dyn err
   }
   engine
     .engine
-    .mock_cluster()
+    .sim_cluster()
     .expect("mock engine")
     .seed_table(meta.phys_table_id, row_li);
   Ok(())
 }
 
 async fn run_row_li(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
 ) -> Result<Vec<EncodedRow>, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -182,7 +188,10 @@ async fn run_row_li(
   }
 }
 
-async fn exec_ok(session: &mut EmbedSqlSession, sql: &str) -> Result<(), Box<dyn error::Error>> {
+async fn exec_ok(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  sql: &str,
+) -> Result<(), Box<dyn error::Error>> {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -516,7 +525,7 @@ fn dag_scan_reapplies_row_security_predicate() -> TestResult {
       ));
     }
     te.engine
-      .mock_cluster()
+      .sim_cluster()
       .expect("mock engine")
       .seed_table(meta.phys_table_id, row_li);
     let mut bob = te.role_session("bob").await?;

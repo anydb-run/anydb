@@ -1,13 +1,14 @@
 //! Fail-closed verification for `TikvOpener::open_session` and `open_repl`.
 
+mod support;
+
 use std::rc::Rc;
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb::{AnyDbConfig, EmbedSqlSession, PgTenantAuth};
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_kv::KvClient;
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
-use anydb_pg_server::SessionOpenSpi;
-use anydb_srv::server::TikvOpener;
 use hio::{MockRuntime, sync::AbortSource};
 
 type TestResult = Result<(), String>;
@@ -16,7 +17,10 @@ fn sql<T>(out: PgResult<T>) -> Result<T, String> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
 }
 
-async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), String> {
+async fn exec_all<B: KvClient>(
+  session: &mut EmbedSqlSession<B>,
+  batch: &str,
+) -> Result<(), String> {
   let abort = AbortSource::new();
   let token = abort.token();
   let _ = sql(
@@ -27,8 +31,8 @@ async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), Stri
   Ok(())
 }
 
-async fn login(
-  auth: &PgTenantAuth,
+async fn login<B: KvClient>(
+  auth: &PgTenantAuth<B>,
   tenant: &str,
   role: &str,
   db: &str,
@@ -55,7 +59,8 @@ fn opener_fails_closed_for_db_access_allow_connections_repl_and_deleted_entities
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|e| e.to_string())?);
+    let (engine, cluster) = support::engine_parts(&cfg).map_err(|e| e.to_string())?;
+    let engine = Rc::new(engine);
     engine
       .seed(
         "rev07f3e3_open",
@@ -85,7 +90,7 @@ fn opener_fails_closed_for_db_access_allow_connections_repl_and_deleted_entities
     )
     .await?;
 
-    let mut opener = TikvOpener::new(Rc::clone(&engine));
+    let mut opener = support::opener(Rc::clone(&engine), cluster);
     let base_open = login(&auth, "rev07f3e3_open", "admin", "db_open").await?;
 
     // Missing database access must be rejected even with a fabricated SessionIdentity.

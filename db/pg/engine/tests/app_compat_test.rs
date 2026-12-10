@@ -3,9 +3,11 @@
 //! One embedded instance is process-wide, so the whole suite shares one
 //! session and runs its sections sequentially.
 
+mod support;
 use std::{error, str::from_utf8};
 
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome, SessionHandle};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{QueryOutcome, SessionHandle};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 
@@ -16,14 +18,14 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
 }
 
 async fn exec(
-  session: &mut SessionHandle,
+  session: &mut SessionHandle<MockTiKvClient>,
   sql: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   session.execute(sql).await.map_err(diag)
 }
 
 async fn exec_all(
-  session: &mut SessionHandle,
+  session: &mut SessionHandle<MockTiKvClient>,
   sql_li: &[&str],
 ) -> Result<(), Box<dyn error::Error>> {
   for sql in sql_li {
@@ -33,7 +35,7 @@ async fn exec_all(
 }
 
 async fn first_col(
-  session: &mut SessionHandle,
+  session: &mut SessionHandle<MockTiKvClient>,
   sql: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let out = exec(session, sql).await?;
@@ -51,7 +53,10 @@ async fn first_col(
   )
 }
 
-async fn scalar(session: &mut SessionHandle, sql: &str) -> Result<String, Box<dyn error::Error>> {
+async fn scalar(
+  session: &mut SessionHandle<MockTiKvClient>,
+  sql: &str,
+) -> Result<String, Box<dyn error::Error>> {
   let out = exec(session, sql).await?;
   Ok(
     out
@@ -69,7 +74,7 @@ async fn scalar(session: &mut SessionHandle, sql: &str) -> Result<String, Box<dy
 fn miniflux_compat_suite() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     // ALTER TABLE ... RENAME TO followed by ADD COLUMN ... DEFAULT.

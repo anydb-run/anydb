@@ -1,7 +1,5 @@
 //! Batched pessimistic reads: `batch_get_for_update` on the transaction and
 //! the table store.
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-
 use core::slice::from_ref;
 
 use anydb_base::{
@@ -10,7 +8,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
-
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag};
 use hio::MockRuntime;
 
@@ -48,11 +46,7 @@ fn table_meta(scope: Option<u64>) -> TableMeta {
 
 async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<MockTiKvClient>, Error> {
   let codec = cluster.codec("anydb")?;
-  SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    cfg,
-  )
-  .await
+  SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await
 }
 
 fn projection() -> Vec<ColId> {

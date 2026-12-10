@@ -9,7 +9,7 @@ use anydb_index::{
   encode_vector,
 };
 use anydb_kv::{KeyspaceCodec, KvError, MutationEntry, TxnCfg};
-use anydb_kv_mock::{begin_mock, MockCluster, MockTiKvClient};
+use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

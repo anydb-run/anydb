@@ -16,11 +16,10 @@ workspace = true
 [features]
 default = ["all"]
 all = ["pg", "mariadb", "oracle", "valkey", "builtin_all", "pg_abi"]
-# Opt-in deterministic simulator. It stays off the daemon default tree.
-mock = ["anydb/mock", "anydb_valkey_server?/mock"]
 pg = [
   "anydb/pg",
   "dep:anydb_catalog",
+  "dep:anydb_kv",
   "dep:anydb_engine_spi",
   "dep:anydb_pg_net",
   "dep:anydb_pg_proto",
@@ -98,6 +97,9 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 anydb_cli.workspace = true
+anydb_kv.workspace = true
+anydb_kv_mock.workspace = true
+anydb_runtime_mock.workspace = true
 hio = { workspace = true, features = ["mock"] }
 
 # These suites drive the PostgreSQL wire stack, the embedded engine and the
@@ -105,32 +107,32 @@ hio = { workspace = true, features = ["mock"] }
 [[test]]
 name = "admin_test"
 path = "tests/admin_test.rs"
-required-features = ["pg", "mock"]
+required-features = ["pg"]
 
 [[test]]
 name = "pg_opener_test"
 path = "tests/pg_opener_test.rs"
-required-features = ["pg", "mock"]
+required-features = ["pg"]
 
 [[test]]
 name = "server_test"
 path = "tests/server_test.rs"
-required-features = ["pg", "mock"]
+required-features = ["pg"]
 
 [[test]]
 name = "tls_test"
 path = "tests/tls_test.rs"
-required-features = ["pg", "mock"]
+required-features = ["pg"]
 
 [[test]]
 name = "wire_test"
 path = "tests/wire_test.rs"
-required-features = ["pg", "mock"]
+required-features = ["pg"]
 
 [[test]]
 name = "generic_engine_test"
 path = "tests/generic_engine_test.rs"
-required-features = ["mock"]
+required-features = ["pg", "oracle"]
 
 [[test]]
 name = "valkey_real_test"

@@ -1,8 +1,6 @@
 //! Two-phase-commit RPC implementations of the mock client.
 
 use anydb_base::TSO_LOGICAL_BIT;
-use anydb_kv_proto::kvrpcpb;
-
 use anydb_kv::{
   KvError, KvResult, MutOp,
   rpc::{
@@ -11,6 +9,7 @@ use anydb_kv::{
     PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
   },
 };
+use anydb_kv_proto::kvrpcpb;
 
 use super::{
   MockLock, MockTiKvClient, ValueLi, insert_holder, mutation_lock_type, mutation_write_li,

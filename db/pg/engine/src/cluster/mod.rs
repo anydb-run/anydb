@@ -24,7 +24,7 @@ use anydb_catalog::{
 };
 use anydb_cdc::{Error as AnydbCdcError, PipelineCfg, Result as CdcResult};
 use anydb_engine_spi::ChangeOp;
-use anydb_kv::{KvBackend, KvClient, ReadMode, ScanReq};
+use anydb_kv::{KvClient, ReadMode, ScanReq, TiKvClient};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::{
   Error as AnydbPgServerError, Result as ServerResult,
@@ -33,7 +33,7 @@ use anydb_pg_server::{
 };
 use anydb_runtime::{
   Error, Result,
-  runtime::{CdcFactory, CdcFeedSpi, FeedKind, RuntimeCdcFeed},
+  runtime::{CdcFactory, CdcFeedSpi, GrpcFeed, RuntimeCdcFeed},
 };
 use anydb_sysview::{ActivityMeta, BackendSignal, BackendSignalKind, ReplicationMeta};
 pub use cancel::EmbedCancelListener;
@@ -547,13 +547,13 @@ fn parse_repl_slot_key(key: &[u8]) -> Option<(u64, u64, u64)> {
 }
 
 /// One node-level notification listener fed by the `SYS_NOTIFY_LOG` CDC stream.
-pub struct EmbedNotifyListener<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
+pub struct EmbedNotifyListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> {
   engine: Rc<EngineCtx<B>>,
   cdc: Option<RuntimeCdcFeed<S>>,
   cdc_factory: Option<CdcFactory<B, S>>,
 }
 
-impl<B: KvClient> EmbedNotifyListener<B, FeedKind> {
+impl<B: KvClient> EmbedNotifyListener<B, GrpcFeed> {
   /// Builds one listener over a core engine and its installed CDC factory.
   #[must_use]
   pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
@@ -660,7 +660,7 @@ fn notify_cfg(start: Tso) -> PipelineCfg {
 }
 
 /// Node-level cluster hook assembled from the embedded engine.
-pub struct EmbedClusterHook<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
+pub struct EmbedClusterHook<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> {
   engine: Rc<EngineCtx<B>>,
   /// Cancel-hub core of the listener server built by this hook.
   cancel_core: Option<usize>,
@@ -670,7 +670,7 @@ pub struct EmbedClusterHook<B: KvClient = KvBackend, S: CdcFeedSpi = FeedKind> {
   cdc_factory: Option<CdcFactory<B, S>>,
 }
 
-impl<B: KvClient> EmbedClusterHook<B, FeedKind> {
+impl<B: KvClient> EmbedClusterHook<B, GrpcFeed> {
   /// Builds the hook over one core engine.
   #[must_use]
   pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
@@ -685,6 +685,17 @@ impl<B: KvClient> EmbedClusterHook<B, FeedKind> {
 }
 
 impl<B: KvClient, S: CdcFeedSpi> EmbedClusterHook<B, S> {
+  /// Builds the hook over one engine and an injected ordered CDC source.
+  #[must_use]
+  pub fn new_with_cdc(engine: Rc<EngineCtx<B>>, factory: CdcFactory<B, S>) -> Self {
+    Self {
+      engine,
+      cancel_core: None,
+      notify: true,
+      cdc_factory: Some(factory),
+    }
+  }
+
   /// Attaches the ordered CDC source of the listeners built by this hook.
   #[must_use]
   pub fn with_cdc_factory(mut self, factory: CdcFactory<B, S>) -> Self {

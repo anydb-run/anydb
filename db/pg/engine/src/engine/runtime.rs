@@ -3,7 +3,7 @@
 use anydb_cdc::PipelineCfg;
 use anydb_kv::GcPd;
 use anydb_runtime::runtime::{
-  CdcFeedSpi, RuntimeCdcFeed, RuntimeGc, compression_cfg, unique_node_id,
+  CdcFeedSpi, RuntimeCdcFeed, compression_cfg, open_tikv_cdc, unique_node_id,
 };
 
 use super::*;
@@ -41,13 +41,34 @@ impl<B: KvClient> EngineCtx<B> {
   /// Builds one engine over an injected static backend.
   ///
   /// The constructor never inspects a storage enum: catalog, auto-increment,
-  /// advisory locks and the timestamp source all come from `backend`.
+  /// advisory locks and the timestamp source all come from `backend`. The
+  /// caller owns any CDC factory or GC source and passes them to the handles
+  /// that need them.
   ///
   /// # Errors
   ///
   /// Returns a catalog, auto-increment or advisory construction failure.
   pub fn from_backend(backend: B, cfg: &AnyDbConfig) -> Result<Self> {
-    Self::from_parts(backend, cfg, 1, 0, None, Rc::new(MeshLockWake::new()?))
+    Self::from_backend_with_wake(backend, cfg, 1, Rc::new(MeshLockWake::new()?))
+  }
+
+  /// Builds one engine over an injected static backend with an explicit node
+  /// identity and advisory release signal.
+  ///
+  /// Two contexts sharing one storage cluster use distinct node identities and
+  /// either a shared signal (sibling cores of one process) or a fresh one (two
+  /// independent compute nodes).
+  ///
+  /// # Errors
+  ///
+  /// Returns a catalog, auto-increment or advisory construction failure.
+  pub fn from_backend_with_wake(
+    backend: B,
+    cfg: &AnyDbConfig,
+    node_id: u32,
+    lock_wake: Rc<MeshLockWake>,
+  ) -> Result<Self> {
+    Self::from_parts(backend, cfg, node_id, 0, None, lock_wake)
   }
 
   /// Current active KV backend.
@@ -56,24 +77,17 @@ impl<B: KvClient> EngineCtx<B> {
     self.backend.clone()
   }
 
-  /// Attaches the ordered CDC source used by replication and cluster listeners.
-  ///
-  /// A purely injected backend has no way to open a feed by itself, so its owner
-  /// installs the factory here.
+  /// Advisory release signal shared by the sibling cores of this process.
+  #[inline]
   #[must_use]
-  pub fn attach_cdc_factory(mut self, factory: CdcFactory<B, FeedKind>) -> Self {
-    self.cdc_factory = Some(factory);
-    self
+  pub fn lock_wake(&self) -> Rc<MeshLockWake> {
+    Rc::clone(&self.lock_wake)
   }
 
-  /// Attaches the GC control-plane source used by replication safe points.
-  ///
-  /// A purely injected backend has no boot path that resolves PD, so its owner
-  /// installs the source here instead.
-  #[must_use]
-  pub fn attach_gc(mut self, gc: Rc<RuntimeGc>) -> Self {
-    self.gc = Some(gc);
-    self
+  /// Ordered CDC factory attached to this core, when a constructor installed one.
+  #[inline]
+  pub(crate) const fn cdc_factory(&self) -> Option<CdcFactory<B, GrpcFeed>> {
+    self.cdc_factory
   }
 
   /// Opens one replication backend over explicit CDC and GC sources.
@@ -236,11 +250,11 @@ impl<B: KvClient> EngineCtx<B> {
 
 /// Opens one ordered feed over the active storage of a concrete backend.
 fn open_backend_cdc(
-  backend: &KvBackend,
+  backend: &TiKvClient,
   keyspace: &KeyspaceCodec,
   cfg: PipelineCfg,
-) -> Result<RuntimeCdcFeed<FeedKind>> {
-  RuntimeCdcFeed::open(backend, keyspace, cfg)
+) -> Result<RuntimeCdcFeed<GrpcFeed>> {
+  open_tikv_cdc(backend, keyspace, cfg)
 }
 
 /// Builds one bounded auto-increment cache over `backend`.
@@ -252,22 +266,6 @@ fn bounded_auto_id<B: KvClient>(
 }
 
 impl EngineCtx {
-  /// Builds a mock-backed engine context.
-  ///
-  /// # Errors
-  ///
-  /// Returns a keyspace or auto-increment configuration failure.
-  #[cfg(feature = "mock")]
-  pub fn new_mock(cfg: &AnyDbConfig) -> Result<Self> {
-    let cluster = MockCluster::new();
-    let keyspace = resolve_mock_keyspace(&cluster, cfg)?;
-    let backend = mock_backend(&cluster, &keyspace);
-    let mut engine = Self::from_parts(backend, cfg, 1, 0, None, Rc::new(MeshLockWake::new()?))?;
-    engine.cdc_factory = Some(open_backend_cdc);
-    engine.gc = Some(Rc::new(RuntimeGc::Mock(cluster)));
-    Ok(engine)
-  }
-
   /// Builds an engine over a real PD/TiKV cluster.
   ///
   /// Connects across all configured `pd_endpoint_li` until one responds,
@@ -318,84 +316,22 @@ impl EngineCtx {
     // metadata and user data, so it occupies the system slot.
     transport.register_keyspace(KeyspaceSlot::Sys, keyspace.clone());
     let client = transport.client_for(keyspace.clone());
-    let backend = KvBackend::TiKv(client);
     let node_id = cfg.node_id.unwrap_or_else(unique_node_id);
-    let gc = Rc::new(RuntimeGc::Real(Rc::clone(&pd)));
     let mut engine = Self::from_parts(
-      backend,
+      client,
       cfg,
       node_id,
       core_id,
-      Some((transport, pd)),
+      Some((transport, Rc::clone(&pd))),
       Rc::new(MeshLockWake::new()?),
     )?;
     engine.cdc_factory = Some(open_backend_cdc);
-    engine.gc = Some(gc);
+    engine.gc = Some(pd);
     Ok(engine)
-  }
-
-  /// Creates a fresh mock context sharing `cluster`.
-  ///
-  /// Used to open an independent catalog cache for another logical core while
-  /// keeping one deterministic storage backend.
-  ///
-  /// # Errors
-  ///
-  /// Returns a catalog or auto-increment configuration failure.
-  #[cfg(feature = "mock")]
-  pub fn clone_mock(&self, cfg: &AnyDbConfig) -> Result<Self> {
-    self.clone_mock_with_wake(cfg, Rc::clone(&self.lock_wake))
-  }
-
-  /// Creates a fresh mock context modeling one independent compute node.
-  ///
-  /// The node shares the storage cluster with this one but owns its own advisory
-  /// release signal, exactly like a separate process. Use [`Self::clone_mock`]
-  /// for another core of the same process, which shares that signal.
-  ///
-  /// # Errors
-  ///
-  /// Returns a catalog or auto-increment configuration failure.
-  #[cfg(feature = "mock")]
-  pub fn clone_mock_node(&self, cfg: &AnyDbConfig) -> Result<Self> {
-    self.clone_mock_with_wake(cfg, Rc::new(MeshLockWake::new()?))
-  }
-
-  #[cfg(feature = "mock")]
-  fn clone_mock_with_wake(&self, cfg: &AnyDbConfig, lock_wake: Rc<MeshLockWake>) -> Result<Self> {
-    let cluster = match self.mock_cluster() {
-      Some(cluster) => cluster.clone(),
-      None => {
-        return Err(Error::Config(String::from(
-          "clone_mock requires a mock-backed engine",
-        )));
-      }
-    };
-    // Each cloned context models an independent compute node sharing the
-    // same storage cluster, so it must carry its own node identity.
-    let node_id = unique_node_id();
-    let backend = mock_backend(&cluster, &self.keyspace);
-    let mut engine = Self::from_parts(
-      backend,
-      cfg,
-      node_id,
-      0,
-      self.real_transport.clone().zip(self.real_pd.clone()),
-      lock_wake,
-    )?;
-    engine.cdc_factory = Some(open_backend_cdc);
-    engine.gc = Some(Rc::new(RuntimeGc::Mock(cluster)));
-    Ok(engine)
-  }
-
-  /// Mock simulator behind this backend, when it is mock-backed.
-  #[cfg(feature = "mock")]
-  pub fn mock_cluster(&self) -> Option<&MockCluster> {
-    self.backend.mock_cluster()
   }
 
   /// Real TiKV client behind this backend, when it is cluster-backed.
   pub fn tikv_client(&self) -> Option<&TiKvClient> {
-    self.backend.tikv_client()
+    Some(&self.backend)
   }
 }

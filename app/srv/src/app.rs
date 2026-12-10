@@ -6,17 +6,11 @@ use std::{path::PathBuf, process::ExitCode};
 use anydb_plugin::builtin_plugin_set;
 #[cfg(feature = "pg")]
 use anydb_plugin_spi::{PgPlugin, PluginSet};
-#[cfg(feature = "mock")]
-use hio::Runtime;
 
-#[cfg(all(not(feature = "pg"), feature = "mock"))]
-use crate::server::run;
 #[cfg(not(feature = "pg"))]
 use crate::server::run_topology;
 #[cfg(feature = "pg")]
 use crate::server::run_topology_with_plugin_set;
-#[cfg(all(feature = "pg", feature = "mock"))]
-use crate::server::run_with_plugin_set;
 use crate::{
   config::{self, DaemonCfg},
   error::{Error, Result},
@@ -179,38 +173,17 @@ impl ServerApp {
         "ServerApp::run requires with_config(...); use run_cli() for CLI arguments",
       ))
     })?;
-    #[cfg(all(feature = "pg", feature = "mock"))]
-    {
-      if !cfg.engine.is_mock() {
-        return run_topology_with_plugin_set(cfg, &self.plugin_set);
-      }
-      let runtime = Runtime::new()?;
-      runtime.block_on(run_with_plugin_set(cfg, self.plugin_set))
+    if cfg.engine.is_mock() {
+      return Err(Error::Invalid(String::from(
+        "pd_endpoint_li must not be empty",
+      )));
     }
-    #[cfg(all(feature = "pg", not(feature = "mock")))]
+    #[cfg(feature = "pg")]
     {
-      if cfg.engine.is_mock() {
-        return Err(Error::Invalid(String::from(
-          "pd_endpoint_li must not be empty in a release build",
-        )));
-      }
       run_topology_with_plugin_set(cfg, &self.plugin_set)
     }
-    #[cfg(all(not(feature = "pg"), feature = "mock"))]
+    #[cfg(not(feature = "pg"))]
     {
-      if !cfg.engine.is_mock() {
-        return run_topology(cfg);
-      }
-      let runtime = Runtime::new()?;
-      runtime.block_on(run(cfg))
-    }
-    #[cfg(all(not(feature = "pg"), not(feature = "mock")))]
-    {
-      if cfg.engine.is_mock() {
-        return Err(Error::Invalid(String::from(
-          "pd_endpoint_li must not be empty in a release build",
-        )));
-      }
       run_topology(cfg)
     }
   }

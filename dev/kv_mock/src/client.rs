@@ -6,14 +6,13 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_kv_proto::{coprocessor, kvrpcpb};
-
 use anydb_kv::{
   CoprBatch, CoprReq, DEFAULT_REGION_CAPACITY, DestroyReq, GetReq, KeyspaceCodec, KvClient,
   KvError, KvIdentity, KvResult, LocalRegionCache, LockedKey, MIN_PHYSICAL_TABLE_ID, ReadMode,
   Route, ScanReq,
   rpc::{ForceLockResult, PessimisticReq, PessimisticResp},
 };
+use anydb_kv_proto::{coprocessor, kvrpcpb};
 
 use super::{
   MOCK_LOG_CAP, MockCluster, MockCoprCall, MockLock, PairLi, ValueLi, compose, insert_holder,

@@ -1,10 +1,11 @@
 //! Ordered CDC invalidation delivery across independent nodes.
 //!
-//! Two `EngineCtx` nodes share only the TiKV mock cluster. The Infra core polls
+//! Two `EngineCtx<MockTiKvClient>` nodes share only the TiKV mock cluster. The Infra core polls
 //! the committed stream through `engine/cdc`, projects each change onto the
 //! worker invalidation families, and the second node applies the drained events
 //! without any node-to-node RPC.
 
+mod support;
 use std::{error, rc::Rc, time::Instant};
 
 use anydb_autoid::AutoIdKey;
@@ -14,16 +15,17 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, SYS_META_DB, TableKey, table_boundary};
 use anydb_cdc::{Error as AnydbCdcError, InvalidationKey, WatchPayload};
-use anydb_kv::{TiKvTxn, TxnCfg};
+use anydb_kv::TxnCfg;
+use anydb_kv_mock::{MockTiKvClient, begin_mock};
 use anydb_pg_engine::{
-  AnyDbInstance, EmbedSqlSession, EngineCtx, QueryOutcome, RuntimeInvalidation, auth::auth_lookup,
-  own_output,
+  EmbedSqlSession, QueryOutcome, RuntimeInvalidation, auth::auth_lookup, own_output,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::{AnyDbConfig, Error as AnydbError};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
+use support::{MockInstance, SimEngine};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -32,7 +34,7 @@ fn rt() -> Result<MockRuntime, Box<dyn error::Error>> {
 }
 
 async fn exec(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   query: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -60,7 +62,7 @@ fn scalar(out: &QueryOutcome) -> String {
 }
 
 /// Drains every virtual worker and returns `(core, event)` in publication order.
-fn drain_in_order(instance: &AnyDbInstance) -> Vec<(usize, anydb_cdc::WatchEvent)> {
+fn drain_in_order(instance: &MockInstance) -> Vec<(usize, anydb_cdc::WatchEvent)> {
   let mut out_li = Vec::new();
   for core in 1..instance.core_cnt() {
     out_li.extend(
@@ -75,7 +77,7 @@ fn drain_in_order(instance: &AnyDbInstance) -> Vec<(usize, anydb_cdc::WatchEvent
 
 /// Polls the Infra core until it stops producing invalidations and returns them.
 async fn drain_after_commit(
-  instance: &mut AnyDbInstance,
+  instance: &mut MockInstance,
 ) -> Result<Vec<(usize, anydb_cdc::WatchEvent)>, Box<dyn error::Error>> {
   let mut out_li = Vec::new();
   let mut idle = 0_u32;
@@ -99,7 +101,7 @@ async fn drain_after_commit(
 fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
     let tenant = engine
       .create_tenant("cdc_t", TimeoutCeiling::default())
@@ -187,9 +189,9 @@ fn second_node_converges_after_applying_cdc_invalidation() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let mut instance = AnyDbInstance::new(cfg.clone()).await?;
+    let mut instance = support::new_instance(cfg.clone()).await?;
     let node_a = instance.engine_handle();
-    let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+    let node_b = Rc::new(node_a.clone_core(&cfg)?);
     assert_ne!(node_a.node_id, node_b.node_id);
 
     let (tenant, db, role) = node_a
@@ -282,7 +284,7 @@ fn partition_table(
 fn partition_invalidation_evicts_a_non_zero_schema_entry() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let engine = EngineCtx::new_mock(&AnyDbConfig::default())?;
+    let engine = support::mock_engine(&AnyDbConfig::default())?;
     let cache = engine.catalog.cache();
     cache.put(partition_table(1, 2, 7, 42));
     cache.put(partition_table(1, 2, 8, 42));
@@ -319,7 +321,7 @@ fn partition_invalidation_evicts_a_non_zero_schema_entry() -> TestResult {
 fn cdc_checkpoint_advances_on_empty_frames() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     // Drain the bootstrap catalog writes so later frames carry no metadata row.
     for _ in 0..8 {
       instance.infra_tick().await?;
@@ -342,15 +344,15 @@ fn cdc_checkpoint_advances_on_empty_frames() -> TestResult {
 fn cdc_poll_failure_marks_engine_and_workers_dirty() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
     let cache = engine.catalog.cache();
     cache.put(partition_table(1, 2, 7, 42));
 
     // One transaction with more changes than the spill bound forces a
     // `SpillOverflow` on the very first Infra poll.
-    let mut txn = TiKvTxn::begin_mock(
-      engine.mock_cluster().expect("mock engine").clone(),
+    let mut txn = begin_mock(
+      engine.sim_cluster().expect("mock engine").clone(),
       engine.keyspace.clone(),
       TxnCfg::new(),
       TimeoutBudget::empty(),
@@ -393,7 +395,7 @@ fn runtime_invalidation_fences_the_catalog_epoch() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let engine = EngineCtx::new_mock(&cfg)?;
+    let engine = support::mock_engine(&cfg)?;
     let before = engine.bump_catalog_epoch(TenantId::new(1), DatabaseId::new(1), None);
     let applied = engine.apply_invalidation(RuntimeInvalidation {
       key: InvalidationKey::Table {
@@ -413,7 +415,7 @@ fn runtime_invalidation_fences_the_catalog_epoch() -> TestResult {
 }
 
 async fn lookup(
-  auth: &anydb_pg_engine::PgTenantAuth,
+  auth: &anydb_pg_engine::PgTenantAuth<MockTiKvClient>,
   role: &str,
   database: &str,
   tenant: &str,
@@ -446,7 +448,7 @@ fn tenant_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let mut instance = AnyDbInstance::new(cfg.clone()).await?;
+    let mut instance = support::new_instance(cfg.clone()).await?;
     let node_a = instance.engine_handle();
     let (tenant, db, role) = node_a
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -455,7 +457,7 @@ fn tenant_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
     capped.max_conn = 1;
     node_a.update_tenant(&capped).await?;
 
-    let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+    let node_b = Rc::new(node_a.clone_core(&cfg)?);
     let auth = PgTenantAuth::new(Rc::clone(&node_b), 1, Some("acme"))?;
     let first = lookup(&auth, "alice", "acme_db", "acme").await?;
     let abort = AbortSource::new();
@@ -504,7 +506,7 @@ fn tenant_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
 fn template_clone_cdc_burst_keeps_sibling_db_autoid_window() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
     let (tenant, site0_db, role) = engine
       .seed("site_cdc", "site0", "admin", TimeoutCeiling::default())
@@ -575,7 +577,7 @@ fn table_invalidation_and_do_ddl_loop_reload_evicted_scope() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let mut instance = AnyDbInstance::new(cfg).await?;
+    let mut instance = support::new_instance(cfg).await?;
     let engine = instance.engine_handle();
     let (tenant, db, role) = engine
       .seed("do_t", "do_db", "alice", TimeoutCeiling::default())
@@ -649,7 +651,7 @@ fn cross_core_template_clone_inherits_durable_sequence_watermark() -> TestResult
   let rt = rt()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+    let node_a = Rc::new(support::mock_engine(&cfg)?);
     let (tenant, site0_db, role) = node_a
       .seed("wm_t", "site0", "admin", TimeoutCeiling::default())
       .await?;
@@ -670,7 +672,7 @@ fn cross_core_template_clone_inherits_durable_sequence_watermark() -> TestResult
     exec(&mut tpl_sess, "INSERT INTO public.mig (ver) VALUES (1)").await?;
 
     // Clone on a fresh core whose in-memory SequenceEntry still starts at called=false.
-    let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+    let node_b = Rc::new(node_a.clone_core(&cfg)?);
     let mut clone_sess = EmbedSqlSession::new(
       Rc::clone(&node_b),
       auth_lookup(tenant.clone(), site0_db, role.clone()).identity,
@@ -709,7 +711,7 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
   let rt = rt()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let mut instance = AnyDbInstance::new(cfg.clone()).await?;
+    let mut instance = support::new_instance(cfg.clone()).await?;
     let engine = instance.engine_handle();
     let (tenant, site0_db, role) = engine
       .seed("echo_t", "site0", "admin", TimeoutCeiling::default())
@@ -761,7 +763,7 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
     );
     assert_eq!(scalar(&exec(&mut dst_sess, "SELECT nextval('u_seq')").await?), "3");
 
-    let node_b = Rc::new(engine.clone_mock(&cfg)?);
+    let node_b = Rc::new(engine.clone_core(&cfg)?);
     let mut node_b_sess = EmbedSqlSession::new(
       Rc::clone(&node_b),
       auth_lookup(tenant.clone(), dst_db.clone(), role).identity,

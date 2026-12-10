@@ -6,7 +6,7 @@ use anydb_base::{EngineKind, TimeoutBudget, Tso};
 use anydb_cdc::{CdcPipeline, PipelineCfg};
 use anydb_engine_spi::{LogicalBatch, ReplSinkSpi};
 use anydb_kv::{CdcPollReq, CdcPollResp, CdcSource, KeyspaceCodec, KvError};
-use anydb_kv_mock::{MockCluster};
+use anydb_kv_mock::MockCluster;
 use anydb_kv_proto::cdcpb;
 use hio::MockRuntime;
 use hio_sync::AbortToken;

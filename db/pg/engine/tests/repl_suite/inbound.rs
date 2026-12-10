@@ -1,11 +1,12 @@
 use super::*;
+use crate::support;
 
 #[test]
 fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_echo() -> TestResult
 {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -306,7 +307,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     assert_eq!(cell_txt(&left[0], 0), "1");
 
     // 5) Outbound CDC stream with Origin::None must emit ZERO data frames for REPL_INBOUND_SOURCE writes!
-    let repl_backend = engine.repl_backend(tenant.tenant_id.get(), database.db_id.get());
+    let repl_backend = engine.repl_backend_with(tenant.tenant_id.get(), database.db_id.get(), Some(mock_cdc_factory), engine.sim_cluster().map(Rc::new));
     let slot = SlotState::new("slot_loop_check", "pgoutput", 0);
     repl_backend
       .put(
@@ -359,7 +360,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
 fn inbound_composite_pk_missing_or_null_part_is_a_hook_error() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -498,7 +499,7 @@ fn inbound_composite_pk_missing_or_null_part_is_a_hook_error() -> TestResult {
 fn inbound_null_handle_column_is_a_hook_error() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;

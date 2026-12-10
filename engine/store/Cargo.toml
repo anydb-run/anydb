@@ -15,9 +15,6 @@ workspace = true
 
 [features]
 default = []
-# Reserved placeholder removed in the next pass; the simulator moved to
-# `anydb_kv_mock`.
-mock = []
 
 [dependencies]
 crc32fast = "1.5.6"

@@ -70,7 +70,7 @@ pub struct SqlTxn<B: KvClient = TiKvClient> {
 impl<B: KvClient> SqlTxn<B> {
   /// Starts a transaction over one KV backend.
   ///
-  /// The backend already carries its keyspace, so the mock simulator and a
+  /// The backend already carries its keyspace, so an injected simulator and a
   /// real TiKV cluster share this single entry point.
   pub async fn begin(backend: B, mut cfg: SqlTxnCfg) -> Result<Self> {
     if cfg.isolation == IsolationLevel::ReadCommitted && cfg.enable_rc_check_ts {

@@ -3,12 +3,15 @@
 use std::{
   io,
   net::{Ipv4Addr, SocketAddr},
+  rc::Rc,
   time::Duration,
 };
 
 use anydb_base::{AuthCredential, RoleScope};
-use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
-use anydb_mariadb_server::{MariaDbAuth, MariaDbServer, MariaDbTenantStore};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_mariadb_server::{
+  MariaDbAuthPlane, MariaDbServer, MariaDbTenantStore, engine::MariaDbEngine,
+};
 use anydb_net::{
   CoreCfg, CoreServer, CoreStat, ListenerCfg, NetListener, Shutdown, TlsAcceptorSlot, TlsSource,
 };
@@ -55,29 +58,51 @@ pub fn idle_cfg() -> CoreCfg {
   }
 }
 
+/// Tenant control-plane store bound to the simulator client.
+pub type MockTenantStore = MariaDbTenantStore<MockTiKvClient>;
+
+/// Login plane bound to the simulator client.
+pub type MockAuth = MariaDbAuthPlane<MockTiKvClient>;
+
+/// Storage engine bound to the simulator client.
+pub type MockEngine = MariaDbEngine<MockTiKvClient>;
+
+/// Server over the simulator client.
+pub type MockServer = MariaDbServer<MockTiKvClient>;
+
 /// Builds one mock-backed tenant control-plane store.
 #[must_use]
-pub fn tenant_store() -> MariaDbTenantStore {
+pub fn tenant_store() -> MockTenantStore {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").expect("keyspace");
-  TiKvTenantStore::new(KvBackend::Mock(MockTiKvClient::new(cluster, codec)))
+  TiKvTenantStore::new(MockTiKvClient::new(cluster, codec))
+}
+
+/// Builds one storage engine over a fresh simulator cluster.
+#[must_use]
+pub fn engine() -> Rc<MockEngine> {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").expect("keyspace");
+  let catalog = MockTiKvClient::new(cluster.clone(), codec.clone());
+  let auto = MockTiKvClient::new(cluster, codec);
+  Rc::new(MariaDbEngine::try_from_backend(catalog, auto).expect("storage engine"))
 }
 
 /// Builds a bare auth plane over a fresh mock tenant store.
 #[must_use]
-pub fn auth_plane() -> MariaDbAuth {
-  MariaDbAuth::with_tikv_node(8, tenant_store(), 1, 0).expect("auth plane")
+pub fn auth_plane() -> MockAuth {
+  MariaDbAuthPlane::with_tikv_node(8, tenant_store(), 1, 0).expect("auth plane")
 }
 
 /// Builds an auth plane serving one account snapshot.
-pub fn auth(identity: &Identity) -> MariaDbAuth {
+pub fn auth(identity: &Identity) -> MockAuth {
   let auth = auth_plane();
   auth.install_snapshot(snapshot(identity));
   auth
 }
 
 /// Builds an auth plane serving one tenant-administrative account snapshot.
-pub fn auth_admin(identity: &Identity) -> MariaDbAuth {
+pub fn auth_admin(identity: &Identity) -> MockAuth {
   let auth = auth_plane();
   auth.install_snapshot(snapshot_for(
     identity,
@@ -91,14 +116,14 @@ pub fn auth_admin(identity: &Identity) -> MariaDbAuth {
 }
 
 /// Builds an auth plane serving several roles of one tenant.
-pub fn auth_with_roles(identity: &Identity, role_li: &[(&str, u64, RoleScope)]) -> MariaDbAuth {
+pub fn auth_with_roles(identity: &Identity, role_li: &[(&str, u64, RoleScope)]) -> MockAuth {
   let auth = auth_plane();
   auth.install_snapshot(snapshot_with_roles(identity, role_li));
   auth
 }
 
 /// Builds an auth plane serving one host-restricted account snapshot.
-pub fn auth_with_acl(identity: &Identity, pattern_li: &[&str]) -> MariaDbAuth {
+pub fn auth_with_acl(identity: &Identity, pattern_li: &[&str]) -> MockAuth {
   let auth = auth_plane();
   auth.install_snapshot(snapshot_with_acl(identity, pattern_li));
   auth
@@ -110,7 +135,7 @@ pub fn auth_with_credentials(
   role_credential: AuthCredential,
   pattern: &str,
   acl_credential: AuthCredential,
-) -> MariaDbAuth {
+) -> MockAuth {
   let auth = auth_plane();
   auth.install_snapshot(snapshot_with_credentials(
     identity,
@@ -122,26 +147,32 @@ pub fn auth_with_credentials(
 }
 
 /// Builds an auth plane whose tenant caps the statement deadline.
-pub fn auth_with_statement(identity: &Identity, statement_ms: u64) -> MariaDbAuth {
+pub fn auth_with_statement(identity: &Identity, statement_ms: u64) -> MockAuth {
   let auth = auth_plane();
   auth.install_snapshot(snapshot_with_statement(identity, &[], statement_ms));
   auth
 }
 
 /// Builds an auth plane whose tenant caps the connection count.
-pub fn auth_with_limit(identity: &Identity, max_conn: u32) -> MariaDbAuth {
+pub fn auth_with_limit(identity: &Identity, max_conn: u32) -> MockAuth {
   let auth = auth_plane();
   auth.install_snapshot(snapshot_with_limit(identity, max_conn));
   auth
 }
 
 /// Binds and serves one MariaDB listener on the calling core.
-pub fn spawn(auth: MariaDbAuth, cfg: CoreCfg) -> io::Result<ServerHandle> {
-  spawn_server(MariaDbServer::new(auth), cfg)
+pub fn spawn(auth: MockAuth, cfg: CoreCfg) -> io::Result<ServerHandle> {
+  spawn_server(server(auth), cfg)
+}
+
+/// Builds a listener over `auth` and a fresh simulator storage engine.
+#[must_use]
+pub fn server(auth: MockAuth) -> MockServer {
+  MariaDbServer::from_shared(Rc::new(auth)).with_engine(engine())
 }
 
 /// Serves one already configured MariaDB server on a fresh loopback listener.
-pub fn spawn_server(server: MariaDbServer, cfg: CoreCfg) -> io::Result<ServerHandle> {
+pub fn spawn_server(server: MockServer, cfg: CoreCfg) -> io::Result<ServerHandle> {
   let listener = NetListener::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),

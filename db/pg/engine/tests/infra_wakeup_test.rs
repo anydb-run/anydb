@@ -1,5 +1,8 @@
 //! Infra-core wakeup latency and clean shutdown of a closed invalidation source.
 
+mod support;
+#[path = "support/topology.rs"]
+mod support_topology;
 use std::{
   error,
   rc::Rc,
@@ -9,10 +12,8 @@ use std::{
 use anydb_base::{DatabaseId, SchemaId, TableId, TenantId};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::InvalidationKey;
-use anydb_pg_engine::{
-  EngineCtx,
-  instance::{InvalidationRx, run_topology},
-};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EngineCtx, instance::InvalidationRx};
 use anydb_runtime::AnyDbConfig;
 use hio::{MockRuntime, chan::mpmc, time::sleep};
 
@@ -54,35 +55,36 @@ fn local_invalidation_wakes_the_infra_core_without_sleep_latency() -> TestResult
       worker_core_cnt: 1,
       ..AnyDbConfig::default()
     };
-    let worker = move |_worker: usize, _engine: Rc<EngineCtx>, inv: InvalidationRx| {
-      let src_tx = src_tx.clone();
-      let elapsed_tx = elapsed_tx.clone();
-      async move {
-        let mut measured = None;
-        for round in 0..ROUND_CNT {
-          src_tx
-            .send(sample_msg())
+    let worker =
+      move |_worker: usize, _engine: Rc<EngineCtx<MockTiKvClient>>, inv: InvalidationRx| {
+        let src_tx = src_tx.clone();
+        let elapsed_tx = elapsed_tx.clone();
+        async move {
+          let mut measured = None;
+          for round in 0..ROUND_CNT {
+            src_tx
+              .send(sample_msg())
+              .await
+              .map_err(|_| String::from("source closed"))?;
+            let event = inv.recv().await.map_err(|err| err.to_string())?;
+            let key = event.invalidation().ok_or("invalidation payload")?;
+            if key != expected_key() {
+              return Err(format!("unexpected key: {key:?}"));
+            }
+            // Exclude the cold first round that still publishes the node lease.
+            if round == 0 {
+              measured = Some(Instant::now());
+            }
+          }
+          let elapsed = measured.map_or(Duration::ZERO, |start| start.elapsed());
+          elapsed_tx
+            .send(elapsed)
             .await
-            .map_err(|_| String::from("source closed"))?;
-          let event = inv.recv().await.map_err(|err| err.to_string())?;
-          let key = event.invalidation().ok_or("invalidation payload")?;
-          if key != expected_key() {
-            return Err(format!("unexpected key: {key:?}"));
-          }
-          // Exclude the cold first round that still publishes the node lease.
-          if round == 0 {
-            measured = Some(Instant::now());
-          }
+            .map_err(|_| String::from("elapsed channel closed"))?;
+          Ok(())
         }
-        let elapsed = measured.map_or(Duration::ZERO, |start| start.elapsed());
-        elapsed_tx
-          .send(elapsed)
-          .await
-          .map_err(|_| String::from("elapsed channel closed"))?;
-        Ok(())
-      }
-    };
-    let boot_li = run_topology(cfg, &stop, &src_rx, worker)?;
+      };
+    let boot_li = support_topology::run_mock_topology(cfg, &stop, &src_rx, worker)?;
     assert_eq!(boot_li.len(), 2);
     let elapsed = elapsed_rx.try_recv()?;
     assert!(
@@ -108,11 +110,11 @@ fn dropped_source_shuts_the_infra_core_down_cleanly() -> TestResult {
       worker_core_cnt: 1,
       ..AnyDbConfig::default()
     };
-    let worker = |_worker: usize, _engine: Rc<EngineCtx>, _inv: InvalidationRx| async move {
+    let worker = |_worker: usize, _engine: Rc<EngineCtx<MockTiKvClient>>, _inv: InvalidationRx| async move {
       sleep(Duration::from_millis(30)).await;
       Ok::<(), String>(())
     };
-    let boot_li = run_topology(cfg, &stop, &src_rx, worker)?;
+    let boot_li = support_topology::run_mock_topology(cfg, &stop, &src_rx, worker)?;
     assert_eq!(boot_li.len(), 2);
     Ok::<(), Box<dyn error::Error>>(())
   })?;

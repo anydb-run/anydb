@@ -1,10 +1,12 @@
 //! Tier-2 wiring: PL/pgSQL, triggers, hash partitioning, FTS and `NOTIFY`.
 
+mod support;
 use std::error;
 
 use anydb_base::{DatabaseId, TenantId};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{
-  AnyDbInstance, QueryOutcome,
+  QueryOutcome,
   tier2::{PartitionRoot, Tier2State},
 };
 use anydb_pg_proto::PgResult;
@@ -28,7 +30,7 @@ fn rt() -> Result<MockRuntime, Box<dyn error::Error>> {
 fn plpgsql_do_and_routines_run() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     let out = sql(
@@ -62,7 +64,7 @@ fn plpgsql_do_and_routines_run() -> TestResult {
 fn statement_trigger_fires_around_insert() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
     let mut session = instance.session()?;
 
@@ -113,7 +115,7 @@ fn statement_trigger_fires_around_insert() -> TestResult {
 fn hash_partition_routes_a_key() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
     let out = sql(
       session
@@ -135,7 +137,7 @@ fn hash_partition_routes_a_key() -> TestResult {
 fn row_security_policies_gate_visibility() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
     let mut session = instance.session()?;
     sql(session.execute("CREATE TABLE secured (id int)").await)?;
@@ -181,7 +183,7 @@ fn row_security_policies_gate_visibility() -> TestResult {
 fn text_search_and_notify_are_wired() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut listener = instance.session()?;
     let mut sender = instance.session()?;
 
@@ -210,7 +212,7 @@ fn text_search_and_notify_are_wired() -> TestResult {
 fn statement_trigger_fires_once_per_timing() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
     let mut session = instance.session()?;
 
@@ -276,7 +278,7 @@ fn statement_trigger_fires_once_per_timing() -> TestResult {
 fn create_or_replace_and_drop_if_exists() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(
@@ -314,7 +316,7 @@ fn create_or_replace_and_drop_if_exists() -> TestResult {
 fn text_search_splits_arguments_at_top_level_commas() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     let out = sql(
@@ -368,7 +370,7 @@ fn text_search_splits_arguments_at_top_level_commas() -> TestResult {
 fn notify_expression_evaluates_in_projection_filter_and_cte() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut listener = instance.session()?;
     let mut sender = instance.session()?;
 
@@ -421,7 +423,7 @@ fn notify_expression_evaluates_in_projection_filter_and_cte() -> TestResult {
 
 #[test]
 fn notification_reaches_the_issuing_session_with_its_backend_pid() -> TestResult {
-  let tier2 = Tier2State::<anydb_kv::KvBackend>::new();
+  let tier2 = Tier2State::<MockTiKvClient>::new();
   let session = tier2.new_session();
   let channel = "self_events";
   let tenant = TenantId::new(1);
@@ -448,7 +450,7 @@ fn notification_reaches_the_issuing_session_with_its_backend_pid() -> TestResult
 fn notify_committed_in_an_explicit_transaction_is_delivered_once() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut listener = instance.session()?;
     let mut sender = instance.session()?;
 
@@ -477,7 +479,7 @@ fn notify_committed_in_an_explicit_transaction_is_delivered_once() -> TestResult
 fn notify_staged_in_a_rolled_back_transaction_is_discarded() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut listener = instance.session()?;
     let mut sender = instance.session()?;
 
@@ -498,7 +500,7 @@ fn notify_staged_in_a_rolled_back_transaction_is_discarded() -> TestResult {
 fn failed_statement_discards_staged_notifications() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut listener = instance.session()?;
     let mut sender = instance.session()?;
 
@@ -528,7 +530,7 @@ fn failed_statement_discards_staged_notifications() -> TestResult {
 fn dropping_a_session_releases_its_tier2_state() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
     let baseline = engine.tier2.session_cnt();
     let listener = instance.session()?;
@@ -546,7 +548,7 @@ fn dropping_a_session_releases_its_tier2_state() -> TestResult {
 
 #[test]
 fn partition_invalidation_drops_affected_scheme() -> TestResult {
-  let state = Tier2State::<anydb_kv::KvBackend>::new();
+  let state = Tier2State::<MockTiKvClient>::new();
   let tenant_id = TenantId::new(1);
   let db_id = DatabaseId::new(2);
   let root = PartitionRoot {
@@ -589,7 +591,7 @@ fn partition_invalidation_drops_affected_scheme() -> TestResult {
 fn pg_listening_channels_and_sequence_refill_inside_exception_block() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     sql(session.execute("LISTEN chan_alpha").await)?;

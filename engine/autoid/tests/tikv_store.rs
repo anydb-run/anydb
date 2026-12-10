@@ -8,7 +8,7 @@ use anydb_autoid::{
 };
 use anydb_base::{TimeoutBudget, TimeoutKind, now_ms};
 use anydb_catalog::autoid_key;
-use anydb_kv::{KvError};
+use anydb_kv::KvError;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 

@@ -3,19 +3,26 @@
 use anydb_base::EngineKind;
 mod test_support;
 
-use std::{process::Command, rc::Rc, time::Duration};
+use std::{path::Path, process::Command, rc::Rc, time::Duration};
 
-use anydb::{AnyDbConfig, AnyDbInstance, EmbedSqlSession, PgTenantAuth};
+use anydb::{AnyDbConfig, PgTenantAuth};
 use anydb_base::TimeoutBudget;
 use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::ServerSecret;
-use anydb_pg_server::{Server, ServerCfg};
-use anydb_srv::server::TikvOpener;
+use anydb_pg_server::ServerCfg;
 use hio::{Runtime, net::current_net_core, spawn_local, time::sleep};
 use test_support::TestError;
 
 type TestResult = Result<(), TestError>;
+
+/// Absolute path of the host PostgreSQL client.
+const PSQL: &str = "/usr/bin/psql";
+
+/// Whether the host client is available; the suite reports a skip otherwise.
+fn psql_missing() -> bool {
+  !Path::new(PSQL).exists()
+}
 
 /// One captured `psql` invocation.
 #[derive(Debug, Clone)]
@@ -38,7 +45,7 @@ struct PsqlOut {
 fn psql_script(port: u16, sslmode: &str, query_li: &[&'static str]) -> Vec<PsqlOut> {
   let mut out_li = Vec::with_capacity(query_li.len());
   for sql in query_li {
-    let output = Command::new("/usr/bin/psql")
+    let output = Command::new(PSQL)
       .arg("-X")
       .arg("-q")
       .arg("-A")
@@ -80,8 +87,10 @@ fn psql_script(port: u16, sslmode: &str, query_li: &[&'static str]) -> Vec<PsqlO
 }
 
 /// Starts the in-process server and returns its loopback port.
-async fn start_server(tls: TlsMode) -> Result<(u16, Shutdown, AnyDbInstance), TestError> {
-  let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+async fn start_server(
+  tls: TlsMode,
+) -> Result<(u16, Shutdown, test_support::MockInstance), TestError> {
+  let (instance, cluster) = test_support::new_instance(AnyDbConfig::default()).await?;
   let engine = instance.engine_handle();
   let tenant_id = engine
     .dir
@@ -116,9 +125,9 @@ async fn start_server(tls: TlsMode) -> Result<(u16, Shutdown, AnyDbInstance), Te
   let server_stop = stop.clone();
   let auth =
     PgTenantAuth::new(Rc::clone(&engine), 0, Some("anydb")).map_err(|err| err.to_string())?;
-  let server = Server::<EmbedSqlSession, _, PgTenantAuth>::new(server_cfg, auth, None)
-    .map_err(|err| err.to_string())?;
-  let opener = TikvOpener::new(engine);
+  let server =
+    test_support::MockServer::new(server_cfg, auth, None).map_err(|err| err.to_string())?;
+  let opener = test_support::opener(engine, cluster);
   spawn_local(async move {
     let _ = server.run(listener, server_stop, opener).await;
   });
@@ -127,6 +136,9 @@ async fn start_server(tls: TlsMode) -> Result<(u16, Shutdown, AnyDbInstance), Te
 
 #[test]
 fn psql_runs_pg19_query_over_plaintext_tcp() -> TestResult {
+  if psql_missing() {
+    return Ok(());
+  }
   let runtime = Runtime::new()?;
   runtime.block_on(async {
     let (port, stop, _instance) = start_server(TlsMode::Disabled).await?;
@@ -193,6 +205,9 @@ fn psql_runs_pg19_query_over_plaintext_tcp() -> TestResult {
 
 #[test]
 fn psql_talks_pg19_wire_over_required_tls() -> TestResult {
+  if psql_missing() {
+    return Ok(());
+  }
   let runtime = Runtime::new()?;
   runtime.block_on(async {
     let (port, stop, _instance) = start_server(TlsMode::Require).await?;

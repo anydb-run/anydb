@@ -71,7 +71,11 @@ fn blob(value: &[f32]) -> Vec<u8> {
     .collect()
 }
 
-fn knn(engine: &SearchEngine<anydb_kv_mock::MockTiKvClient>, raw: &str, value: &[f32]) -> SearchReply {
+fn knn(
+  engine: &SearchEngine<anydb_kv_mock::MockTiKvClient>,
+  raw: &str,
+  value: &[f32],
+) -> SearchReply {
   let mut param_bag = ParamBag::new();
   param_bag.insert_blob("blob", blob(value));
   block_on(engine.ft_search("idx", raw, &["WITHSCORES"], &param_bag)).unwrap()

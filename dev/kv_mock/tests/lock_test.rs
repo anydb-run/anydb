@@ -7,8 +7,10 @@ use std::{
 };
 
 use anydb_base::{TimeoutBudget, TimeoutKind};
-use anydb_kv::{KvError, LockResolver, LockedKey, ResolveOutcome, ResolvedLockCache, TiKvClient, TxnCfg, TxnMode};
-use anydb_kv_mock::{begin_mock, MockCluster, MockTiKvClient};
+use anydb_kv::{
+  KvError, LockResolver, LockedKey, ResolveOutcome, ResolvedLockCache, TiKvClient, TxnCfg, TxnMode,
+};
+use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_kv_proto::kvrpcpb;
 use anydb_tuple::encode_i64;
 use hio::MockRuntime;

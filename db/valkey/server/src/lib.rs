@@ -40,10 +40,9 @@ mod wire;
 pub use acl::{ACL_FLAG_ALLOW, ACL_FLAG_DB, AclPolicy};
 pub use acl_category::CommandCategory;
 pub use auth::{
-  AclUserRecord, ValkeyAclUser, ValkeyAuth, ValkeyTenantStore, constant_time_eq, sha256,
+  AclUserRecord, ValkeyAclUser, ValkeyAuth, ValkeyAuthPlane, ValkeyTenantStore, constant_time_eq,
+  sha256,
 };
-#[cfg(feature = "mock")]
-pub use backend::SharedMockValkey;
 pub use backend::{ActiveSessionTable, TiKvClient, ValkeyTikvCfg, ValkeyTikvConn, connect_tikv};
 pub use bootstrap::{ValkeyBootstrapReq, bootstrap_default_valkey};
 pub use command::SessionControl;

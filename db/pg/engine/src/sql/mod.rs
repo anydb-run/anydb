@@ -44,7 +44,7 @@ use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
 use anydb_exec::UsageAccumulator;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
 use anydb_fts::TiKvGinStore;
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_parser::{CopyDirection, Expr, Parsed, Stmt, StmtId, parse};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
@@ -193,7 +193,7 @@ struct Prepared {
 }
 
 /// One bound portal.
-struct Portal<B: KvClient = KvBackend> {
+struct Portal<B: KvClient = TiKvClient> {
   stmt: String,
   param_format_li: Vec<FormatCode>,
   param_buf: Vec<u8>,
@@ -526,7 +526,7 @@ impl SqlCursor {
 }
 
 /// Embedded executor bound to one authenticated session.
-pub struct EmbedSqlSession<B: KvClient = KvBackend> {
+pub struct EmbedSqlSession<B: KvClient = TiKvClient> {
   engine: Rc<EngineCtx<B>>,
   auth: SessionIdentity,
   /// Immutable login identity restored by `RESET ROLE` and `session_user`.

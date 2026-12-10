@@ -6,7 +6,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
-use anydb_kv::{KvError};
+use anydb_kv::KvError;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_kv_proto::kvrpcpb::Op;
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag, row_prefix};
@@ -76,11 +76,7 @@ fn null_row(id: i64) -> Vec<(ColId, OwnedDatum)> {
 
 async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> TxnResult {
   let codec = cluster.codec("anydb")?;
-  SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    cfg,
-  )
-  .await
+  SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await
 }
 
 fn serial_cfg() -> SqlTxnCfg {

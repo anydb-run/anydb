@@ -8,7 +8,7 @@ use std::{path::PathBuf, rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us};
 use anydb_expr::{EvalEffect, EvalPolicy};
-use anydb_kv::{TiKvClient, KvClient, RpcUsage};
+use anydb_kv::{KvClient, RpcUsage, TiKvClient};
 use anydb_plan::opt::DagRuntimeStat;
 use anydb_sql_dialect::{DialectDiag, DivByZeroMode, OverflowMode, PgDialect, SqlDialect};
 use hio::{Either, rt::tuning::SchedGroup, sync::AbortToken, time::timeout_at};

@@ -1,12 +1,10 @@
 //! Table store access: batching, scoping, projections and index maintenance.
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-
 use std::{error, slice};
 
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, IndexState};
 use anydb_index::{Handle, Maintainer, Row};
-
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{
   SqlTxn, SqlTxnCfg, TableStore, decode_row_projected, encode_row, parse_prepared_row,
 };
@@ -275,10 +273,7 @@ fn table_store_checksum_toggle_empty_proj_and_two_phase_prepared_decode() -> Tes
 
     // Roundtrip scan_projected_row_li against MockCluster overlay + snapshot.
     let mut txn = SqlTxn::begin(
-      MockTiKvClient::new(
-        cluster.clone(),
-        cluster.codec("anydb")?,
-      ),
+      MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
       SqlTxnCfg::new(),
     )
     .await?;

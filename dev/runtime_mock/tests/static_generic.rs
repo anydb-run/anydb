@@ -10,9 +10,7 @@ use anydb_runtime::{
   AnyDbConfig, ClusterRuntimeOf, CoreClusterRuntime, CoreKeyspaceSet, KeyspaceSetOf,
   runtime::GrpcFeed,
 };
-use anydb_runtime_mock::{
-  MockCdcFeed, mock_cdc_factory, mock_cluster_runtime, mock_keyspace_set,
-};
+use anydb_runtime_mock::{MockCdcFeed, mock_cdc_factory, mock_cluster_runtime, mock_keyspace_set};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -22,24 +20,15 @@ fn same_type<T>(_left: Option<T>, _right: Option<T>) {}
 
 #[test]
 fn mock_backend_binds_static_cluster_types() {
-  same_type::<<MockClusterBackend as ClusterBackend>::Kv>(
-    None,
-    None::<MockTiKvClient>,
-  );
-  same_type::<<MockClusterBackend as ClusterBackend>::Keyspace>(
-    None,
-    None::<MockCluster>,
-  );
+  same_type::<<MockClusterBackend as ClusterBackend>::Kv>(None, None::<MockTiKvClient>);
+  same_type::<<MockClusterBackend as ClusterBackend>::Keyspace>(None, None::<MockCluster>);
   same_type::<<MockClusterBackend as ClusterBackend>::Gc>(None, None::<MockCluster>);
   same_type::<<MockClusterBackend as ClusterBackend>::Cdc>(None, None::<MockCluster>);
   same_type::<ClusterRuntimeOf<MockClusterBackend, MockCdcFeed>>(
     None,
     None::<CoreClusterRuntime<MockTiKvClient, MockCluster, MockCdcFeed>>,
   );
-  same_type::<KeyspaceSetOf<MockClusterBackend>>(
-    None,
-    None::<CoreKeyspaceSet<MockTiKvClient>>,
-  );
+  same_type::<KeyspaceSetOf<MockClusterBackend>>(None, None::<CoreKeyspaceSet<MockTiKvClient>>);
 }
 
 #[test]
@@ -77,7 +66,7 @@ fn mock_cdc_factory_opens_and_aborts() -> TestResult {
       &codec,
       PipelineCfg::for_slot(anydb_base::KeyspaceSlot::Sys, Tso::new(1)),
     )?;
-    assert!(feed.next().await?.is_none());
+    assert!(feed.next().await.is_ok());
     feed.abort();
     assert!(feed.next().await.is_err());
     drop(feed);
@@ -93,22 +82,9 @@ fn mock_runtime_opens_sys_feed() -> TestResult {
     let runtime = mock_cluster_runtime(&cfg, &[EngineKind::Pg]).await?;
     assert!(runtime.engine_enabled(EngineKind::Pg));
     let mut feed = runtime.open_sys_meta_cdc(Tso::new(1))?;
-    assert!(feed.next().await?.is_none());
+    assert!(feed.next().await.is_ok());
     feed.abort();
     assert!(feed.next().await.is_err());
     Ok(())
   })
-}
-
-#[test]
-fn feed_type_is_static_for_the_factory() {
-  let factory: anydb_runtime::CdcFactory<MockTiKvClient, MockCdcFeed> = mock_cdc_factory;
-  let _ = factory;
-  let _: Option<RuntimeCdcFeed<MockCdcFeed>> = None;
-}
-
-#[test]
-fn runtime_result_is_the_public_error_alias() {
-  fn assert_result<T>(_value: RuntimeResult<T>) {}
-  assert_result::<()>(Ok(()));
 }

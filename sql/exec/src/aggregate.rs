@@ -13,7 +13,7 @@ use anydb_base::{
   Datum, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType, jsonb_build_array,
   jsonb_build_object,
 };
-use anydb_kv::{TiKvClient, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{NullOrder, SortDir};

@@ -2,7 +2,6 @@
 
 use anydb_base::{EngineKind, TimeoutBudget};
 use anydb_mariadb_proto::AuthPlugin;
-use anydb_mariadb_server::MariaDbServer;
 use anydb_usage::channel_pair;
 use hio_sync::AbortSource;
 
@@ -30,7 +29,7 @@ async fn usage_slice_reports_the_session_delta() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let (sender, mut receiver) = channel_pair(64);
   let server = harness::spawn_server(
-    MariaDbServer::new(harness::auth(&identity))
+    harness::server(harness::auth(&identity))
       .with_usage(sender)
       .with_node_id(9),
     harness::active_cfg(),

@@ -318,7 +318,7 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
 }
 
 /// Session facts the autocommit fast path needs before the bridge exists.
-pub(crate) struct AutocommitSelectCtx<'a, B: KvClient = anydb_kv::KvBackend> {
+pub(crate) struct AutocommitSelectCtx<'a, B: KvClient = anydb_kv::TiKvClient> {
   /// Engine owning the storage backend.
   pub engine: &'a EngineCtx<B>,
   /// Effective session `timezone`, used by calendar predicates.

@@ -1,8 +1,10 @@
 //! Regression coverage for the issue 07f0 review findings.
 
+mod support;
 use std::{error, fmt::Display, rc::Rc, str::from_utf8};
 
 use anydb_base::{EngineKind, Oid, RoleScope, TimeoutBudget, TimeoutCeiling};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
@@ -21,7 +23,10 @@ fn boxed(error: impl Display) -> Box<dyn error::Error> {
   error.to_string().into()
 }
 
-async fn exec(session: &mut EmbedSqlSession, sql: &str) -> Result<String, Box<dyn error::Error>> {
+async fn exec(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  sql: &str,
+) -> Result<String, Box<dyn error::Error>> {
   let abort = AbortSource::new();
   let out = session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -39,7 +44,7 @@ async fn exec(session: &mut EmbedSqlSession, sql: &str) -> Result<String, Box<dy
 }
 
 async fn query(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -64,7 +69,7 @@ async fn query(
 }
 
 async fn text_li(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   Ok(
@@ -84,7 +89,7 @@ async fn text_li(
 }
 
 async fn row_text_li(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
 ) -> Result<Vec<Vec<String>>, Box<dyn error::Error>> {
   Ok(
@@ -106,7 +111,7 @@ async fn row_text_li(
 }
 
 async fn expect_sqlstate(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
   sqlstate: &str,
 ) -> Result<(), Box<dyn error::Error>> {
@@ -127,8 +132,8 @@ async fn expect_sqlstate(
 }
 
 async fn superuser_session(
-  engine: &Rc<EngineCtx>,
-) -> Result<EmbedSqlSession, Box<dyn error::Error>> {
+  engine: &Rc<EngineCtx<MockTiKvClient>>,
+) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
   let (tenant, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await
@@ -138,7 +143,7 @@ async fn superuser_session(
 }
 
 async fn portal_tag(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   name: &str,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
@@ -173,7 +178,7 @@ async fn portal_tag(
 fn set_config_local_outside_transaction_does_not_leak() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let mut session = superuser_session(&engine).await?;
     exec(&mut session, "SET work_mem = '64MB'").await?;
     exec(&mut session, "SELECT set_config('work_mem', '32MB', true)").await?;
@@ -191,7 +196,7 @@ fn set_config_local_outside_transaction_does_not_leak() -> TestResult {
 fn session_set_role_supersedes_local_undo() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, alice) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -238,7 +243,7 @@ fn session_set_role_supersedes_local_undo() -> TestResult {
 fn reset_all_and_discard_all_keep_session_authorization() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let mut session = superuser_session(&engine).await?;
     exec(&mut session, "RESET ALL").await?;
     assert_eq!(
@@ -259,7 +264,7 @@ fn reset_all_and_discard_all_keep_session_authorization() -> TestResult {
 fn superuser_set_config_role_skips_membership_check() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, _root) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -288,7 +293,7 @@ fn superuser_set_config_role_skips_membership_check() -> TestResult {
 fn database_scoped_role_cannot_raise_own_timeout_ceiling() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, _root) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -318,7 +323,7 @@ fn database_scoped_role_cannot_raise_own_timeout_ceiling() -> TestResult {
 fn tenant_admin_without_flags_cannot_create_roles_or_databases() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, _root) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -363,7 +368,7 @@ fn tenant_admin_without_flags_cannot_create_roles_or_databases() -> TestResult {
 fn dual_txn_control_portals_keep_the_executing_one() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let mut session = superuser_session(&engine).await?;
     assert_eq!(
       portal_tag(&mut session, "open_txn", "BEGIN").await?,
@@ -393,7 +398,7 @@ fn dual_txn_control_portals_keep_the_executing_one() -> TestResult {
 fn custom_enum_wire_oids_decode_arrays() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let mut session = superuser_session(&engine).await?;
     exec(&mut session, "CREATE TYPE mood AS ENUM ('happy', 'sad')").await?;
     let rows = row_text_li(
@@ -449,7 +454,7 @@ fn custom_enum_wire_oids_decode_arrays() -> TestResult {
 fn views_expose_columns_and_check_constraints_have_null_conkey() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let mut session = superuser_session(&engine).await?;
     exec(
       &mut session,
@@ -497,7 +502,7 @@ fn views_expose_columns_and_check_constraints_have_null_conkey() -> TestResult {
 fn pg_inherits_reports_partition_edges() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let mut session = superuser_session(&engine).await?;
     exec(
       &mut session,
@@ -532,7 +537,7 @@ fn pg_inherits_reports_partition_edges() -> TestResult {
 fn pg_inherits_is_scoped_to_one_database() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let mut session = superuser_session(&engine).await?;
     exec(
       &mut session,
@@ -569,7 +574,7 @@ fn pg_inherits_is_scoped_to_one_database() -> TestResult {
 fn routine_argument_evaluation_does_not_leak_output() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let mut session = superuser_session(&engine).await?;
     exec(
       &mut session,
@@ -598,7 +603,7 @@ fn routine_argument_evaluation_does_not_leak_output() -> TestResult {
 fn quoted_routine_arguments_are_evaluated_expressions() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let mut session = superuser_session(&engine).await?;
     exec(
       &mut session,
@@ -625,7 +630,7 @@ fn quoted_routine_arguments_are_evaluated_expressions() -> TestResult {
 fn update_from_without_where_is_a_cross_join() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let mut session = superuser_session(&engine).await?;
     exec(&mut session, "CREATE TABLE tgt (a int)").await?;
     exec(&mut session, "CREATE TABLE src (b int)").await?;
@@ -646,7 +651,7 @@ fn update_from_without_where_is_a_cross_join() -> TestResult {
 fn dollar_quoted_utf8_survives_session_user_rewrite() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let mut session = superuser_session(&engine).await?;
     assert_eq!(
       row_text_li(&mut session, "SELECT session_user, $$中文$$ -- tail").await?,

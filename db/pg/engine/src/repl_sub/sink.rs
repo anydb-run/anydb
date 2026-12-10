@@ -7,14 +7,14 @@ use super::*;
 type MappedRow = (Handle, Vec<(ColId, OwnedDatum)>);
 
 /// Storage binding of one inbound replication sink.
-pub struct InboundSinkStorage<B: KvClient = KvBackend> {
+pub struct InboundSinkStorage<B: KvClient = TiKvClient> {
   /// Storage backend of the target database.
   pub backend: B,
 }
 
 /// Applies replicated changes from a remote publisher straight into local
 /// [`TableStore`] with `txn_source = REPL_INBOUND_SOURCE` for loop avoidance.
-pub struct EmbedInboundSink<B: KvClient = KvBackend> {
+pub struct EmbedInboundSink<B: KvClient = TiKvClient> {
   backend: B,
   dir: Rc<RefCell<TenantCatalog>>,
   tenant_id: TenantId,

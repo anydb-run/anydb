@@ -2,7 +2,7 @@
 
 use core::cell::{Cell, OnceCell};
 
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_sysview::{GucWrite, SequenceState};
 
 use super::{
@@ -33,7 +33,7 @@ pub(super) type KeySpanLi = Vec<KeySpan>;
 pub(crate) type GucUpdateLi = Rc<RefCell<Vec<GucWrite>>>;
 
 /// Shared execution inputs passed from the session into query compilation.
-pub(crate) struct BridgeCtx<'a, B: KvClient = KvBackend> {
+pub(crate) struct BridgeCtx<'a, B: KvClient = TiKvClient> {
   pub engine: &'a EngineCtx<B>,
   /// Shared engine handle used to build detached routine hosts.
   pub engine_rc: Rc<EngineCtx<B>>,

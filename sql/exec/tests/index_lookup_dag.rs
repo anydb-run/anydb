@@ -76,15 +76,12 @@ async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn 
   )
 }
 
-async fn begin_cfg(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
+async fn begin_cfg(
+  cluster: &MockCluster,
+  cfg: SqlTxnCfg,
+) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(
-    SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      cfg,
-    )
-    .await?,
-  )
+  Ok(SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?)
 }
 
 /// Table meta with one extra non-indexed column.
@@ -270,7 +267,8 @@ fn pushed_index_scan_feeds_the_handle_lookup() -> TestResult {
     let txn = Rc::new(Mutex::new(txn));
     let exec = lookup(store, txn, &cluster)?;
     let mut exec = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut row_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       row_li.extend(chunk.into_row_li());
@@ -337,7 +335,8 @@ fn pushed_index_scan_serves_a_non_covering_projection() -> TestResult {
     )?
     .with_copr(copr(&cluster)?);
     let mut exec = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut row_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       row_li.extend(chunk.into_row_li());
@@ -365,7 +364,8 @@ fn empty_serializable_dag_lookup_tracks_the_table_epoch() -> TestResult {
     let txn = Rc::new(Mutex::new(reader));
     let exec = lookup(store, Rc::clone(&txn), &cluster)?;
     let mut exec = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     // The index side is empty, so only opening the stream can record the
     // predicate epoch the serializable scan depends on.
     assert!(exec.next_chunk(&mut ctx).await?.is_none());

@@ -5,7 +5,7 @@ fn same_core_sessions_hold_shared_locks_independently() -> TestResult {
   on_test_stack(|| {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
-      let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+      let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
       let (tenant, db, role) = engine
         .seed("shared_t", "shared_db", "shared_u", TimeoutCeiling::default())
         .await?;
@@ -44,7 +44,7 @@ fn same_core_concurrent_exclusive_requests_grant_exactly_one() -> TestResult {
   on_test_stack(|| {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
-      let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+      let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
       let (tenant, db, role) = engine
         .seed(
           "race_x_t",
@@ -89,7 +89,7 @@ fn same_core_concurrent_shared_and_exclusive_requests_exclude() -> TestResult {
   on_test_stack(|| {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
-      let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+      let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
       let (tenant, db, role) = engine
         .seed(
           "race_s_t",
@@ -142,7 +142,7 @@ fn one_session_mixes_exclusive_and_shared_counts() -> TestResult {
   on_test_stack(|| {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
-      let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+      let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
       let (tenant, db, role) = engine
         .seed("mixed_t", "mixed_db", "mixed_u", TimeoutCeiling::default())
         .await?;
@@ -185,3 +185,4 @@ fn one_session_mixes_exclusive_and_shared_counts() -> TestResult {
     Ok(())
   })
 }
+

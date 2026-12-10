@@ -7,7 +7,7 @@
 
 use anydb_base::{ColId, DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us};
 use anydb_fts::{GinDocAlloc, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore};
-use anydb_kv::{TiKvClient, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_store::SqlTxn;
 use hio_sync::AbortToken;
 

@@ -1,6 +1,7 @@
 //! Regression tests ensuring owner/ACL DDL statements reload evicted
 //! per-DB metadata (`dir`, `tier2`, `acl`) across internal `.await` points.
 
+mod support;
 use std::{
   future::{Future, poll_fn},
   pin::{Pin, pin},
@@ -14,11 +15,13 @@ use anydb_base::{DatabaseId, EngineKind, SchemaId, TenantId, TimeoutBudget, Time
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv::KvClient;
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::{MockRuntime, join, time::sleep};
 use hio_sync::AbortSource;
+use support::SimEngine;
 
 type TestResult = Result<(), String>;
 
@@ -26,7 +29,10 @@ fn sql<T>(out: PgResult<T>) -> Result<T, String> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
 }
 
-async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), String> {
+async fn exec_all(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  batch: &str,
+) -> Result<(), String> {
   let abort = AbortSource::new();
   let token = abort.token();
   let _ = sql(
@@ -37,7 +43,10 @@ async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), Stri
   Ok(())
 }
 
-async fn cell_str(session: &mut EmbedSqlSession, query: &str) -> Result<Option<String>, String> {
+async fn cell_str(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  query: &str,
+) -> Result<Option<String>, String> {
   let abort = AbortSource::new();
   let token = abort.token();
   let mut out = sql(
@@ -60,7 +69,7 @@ async fn cell_str(session: &mut EmbedSqlSession, query: &str) -> Result<Option<S
 }
 
 async fn login(
-  auth: &PgTenantAuth,
+  auth: &PgTenantAuth<MockTiKvClient>,
   tenant: &str,
   role: &str,
   db: &str,
@@ -84,7 +93,7 @@ async fn login(
 
 /// Applies a non-drop database invalidation and asserts the resident view stays
 /// readable until the next entry point replaces it atomically.
-fn evict_db(engine: &EngineCtx, tenant_id: TenantId, db_id: DatabaseId) {
+fn evict_db(engine: &EngineCtx<MockTiKvClient>, tenant_id: TenantId, db_id: DatabaseId) {
   let before = engine.db_inv_gen(tenant_id, db_id);
   let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
     InvalidationKey::Database { tenant_id, db_id },
@@ -114,7 +123,7 @@ fn database_invalidation_keeps_resident_view_until_atomic_reload() -> TestResult
   let rt = MockRuntime::new().map_err(|e| e.to_string())?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|e| e.to_string())?);
+    let engine = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
     let (tenant, db, ..) = engine
       .seed("ddl_inv_res", "app_db", "admin", TimeoutCeiling::default())
       .await
@@ -182,7 +191,7 @@ fn ddl_owner_and_grant_survive_database_eviction() -> TestResult {
   let rt = MockRuntime::new().map_err(|e| e.to_string())?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|e| e.to_string())?);
+    let engine = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
     let (tenant, db, ..) = engine
       .seed("ddl_inv_t", "app_db", "admin", TimeoutCeiling::default())
       .await
@@ -264,15 +273,15 @@ async fn seed_engine(
   tenant_name: &str,
 ) -> Result<
   (
-    Rc<EngineCtx>,
+    Rc<EngineCtx<MockTiKvClient>>,
     TenantId,
     DatabaseId,
-    PgTenantAuth,
-    EmbedSqlSession,
+    PgTenantAuth<MockTiKvClient>,
+    EmbedSqlSession<MockTiKvClient>,
   ),
   String,
 > {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
   let (tenant, db, ..) = engine
     .seed(tenant_name, "app_db", "admin", TimeoutCeiling::default())
     .await
@@ -286,7 +295,7 @@ async fn seed_engine(
 
 /// Deletes one database descriptor and every dependent catalog row.
 async fn delete_stored_database(
-  engine: &EngineCtx,
+  engine: &EngineCtx<MockTiKvClient>,
   tenant_id: TenantId,
   db_id: DatabaseId,
 ) -> Result<(), String> {
@@ -299,7 +308,7 @@ async fn delete_stored_database(
 
 /// Deletes one database from catalog storage and evicts its resident scope.
 async fn drop_stored_database(
-  engine: &EngineCtx,
+  engine: &EngineCtx<MockTiKvClient>,
   tenant_id: TenantId,
   db_id: DatabaseId,
 ) -> Result<(), String> {
@@ -319,7 +328,7 @@ async fn drop_stored_database(
 /// `Database` invalidations delivered on the same core.
 async fn cold_load_invalidation_case(case: u8) -> TestResult {
   // Seed without a login: resolving a session already loads the scope.
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
   let (tenant, db, ..) = engine
     .seed("ddl_inv_cold", "app_db", "admin", TimeoutCeiling::default())
     .await
@@ -608,7 +617,7 @@ fn reload_refreshes_the_database_scoped_role_default() -> TestResult {
     // in-memory entry of this engine.
     let peer = Rc::new(
       engine
-        .clone_mock(&AnyDbConfig::default())
+        .clone_core(&AnyDbConfig::default())
         .map_err(|e| e.to_string())?,
     );
     let peer_auth =

@@ -3,11 +3,10 @@
 use std::{cmp::Ordering, collections::BinaryHeap};
 
 use anydb_base::SqlDecimal;
+use anydb_kv::{CoprBatch, CoprReq, CoprRow, CoprValue, DagPlan, ExecNode, RpcUsage};
 use anydb_kv_proto::tipb;
 use ihash::{HashMap, HashMapExt};
 use smallvec::SmallVec;
-
-use anydb_kv::{CoprBatch, CoprReq, CoprRow, CoprValue, DagPlan, ExecNode, RpcUsage};
 
 use super::{
   MockCluster,

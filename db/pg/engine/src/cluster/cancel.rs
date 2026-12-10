@@ -1,7 +1,7 @@
 use super::*;
 
 /// One cross-node cancel-signal listener fed by `SYS_CANCEL_SIGNAL`.
-pub struct EmbedCancelListener<B: KvClient = KvBackend> {
+pub struct EmbedCancelListener<B: KvClient = TiKvClient> {
   engine: Rc<EngineCtx<B>>,
   /// Local backend pids aborted by the latest poll.
   pid_li: Vec<u32>,

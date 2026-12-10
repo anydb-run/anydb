@@ -23,8 +23,9 @@ use anydb_exec::{
   ExecContext, IndexHandle, InsertCfg, InsertExec, LeafBuildCtx, LeafBuilder, MergeActionSpec,
   MergeCfg, MergeExec, MergeWhen, NoSysViewProvider, OuterRowCell, PartitionTarget, PhysExec,
   Predicate, Result as ExecResult, ReturningSpec, ScalarExpr, SlotValue, SubqueryCell,
-  SubqueryFactory, UpdateCfg, UpdateExec, ValuesExec, compile_as, copy_to_text, decode_analyze_resp,
-  deferred_auto_id, encode_pk_handle_for_col_li, parse_copy, pk_handle_of_value, stats_key,
+  SubqueryFactory, UpdateCfg, UpdateExec, ValuesExec, compile_as, copy_to_text,
+  decode_analyze_resp, deferred_auto_id, encode_pk_handle_for_col_li, parse_copy,
+  pk_handle_of_value, stats_key,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{Handle, encode_expr};
@@ -72,19 +73,18 @@ fn table_meta() -> TableMeta {
   }
 }
 
-async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
+async fn begin(
+  cluster: &MockCluster,
+  cfg: SqlTxnCfg,
+) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(
-    SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      cfg,
-    )
-    .await?,
-  )
+  Ok(SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?)
 }
 
 /// Builds the TiKV-backed auto-increment cache shared by every executor test.
-fn auto_id_cache(cluster: &MockCluster) -> Result<AutoIdCache<MockTiKvClient>, Box<dyn error::Error>> {
+fn auto_id_cache(
+  cluster: &MockCluster,
+) -> Result<AutoIdCache<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
   let client = MockTiKvClient::new(cluster.clone(), codec);
   let store = TiKvAutoIdStore::new(client);

@@ -6,9 +6,11 @@
 //! writes the same logical key into two API v2 keyspaces and proves scans,
 //! destroy-range and GC safe points never cross the physical prefix.
 
+mod support;
+
 use std::{rc::Rc, time::Instant};
 
-use anydb::{AnyDbConfig, EngineCtx, PgTenantAuth, engine::seed_id};
+use anydb::{AnyDbConfig, PgTenantAuth, engine::seed_id};
 use anydb_base::{
   DatabaseId, EffectiveTimeout, EngineKind, Error as BaseError, RoleId, RoleScope,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TenantId,
@@ -16,10 +18,8 @@ use anydb_base::{
 };
 use anydb_catalog::{Error as CatalogError, TenantPolicy};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv::{
-  GcPd, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster, MockTiKvClient, TiKvTxn, TxnCfg,
-  unsafe_destroy_range,
-};
+use anydb_kv::{GcPd, KvError, MIN_PHYSICAL_TABLE_ID, TiKvTxn, TxnCfg, unsafe_destroy_range};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, Error as PlanError, PlanId, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
@@ -139,7 +139,7 @@ fn four_layer_timeout_resolves_to_the_documented_sqlstate() {
 fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let engine = EngineCtx::new_mock(&AnyDbConfig::default())?;
+    let engine = support::mock_engine(&AnyDbConfig::default())?;
     let (tenant, database, _role) = engine
       .seed("acme", "acme_db", "alice", TENANT_CEILING)
       .await?;
@@ -199,7 +199,7 @@ fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
 fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant_a, database_a, _role_a) = engine
       .seed("tenant_a", "db_a", "admin_a", TimeoutCeiling::default())
       .await?;
@@ -469,9 +469,8 @@ fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
     let key = row_key(1024, b"same");
 
     for (codec, value) in [(&alpha, b"alpha".as_slice()), (&beta, b"beta".as_slice())] {
-      let mut txn = TiKvTxn::begin_mock(
-        cluster.clone(),
-        codec.clone(),
+      let mut txn = TiKvTxn::begin(
+        MockTiKvClient::new(cluster.clone(), codec.clone()),
         TxnCfg::new(),
         TimeoutBudget::empty(),
       )
@@ -479,16 +478,14 @@ fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
       txn.put(&key, value)?;
       txn.commit().await?;
     }
-    let alpha_reader = TiKvTxn::begin_mock(
-      cluster.clone(),
-      alpha.clone(),
+    let alpha_reader = TiKvTxn::begin(
+      MockTiKvClient::new(cluster.clone(), alpha.clone()),
       TxnCfg::new(),
       TimeoutBudget::empty(),
     )
     .await?;
-    let beta_reader = TiKvTxn::begin_mock(
-      cluster.clone(),
-      beta.clone(),
+    let beta_reader = TiKvTxn::begin(
+      MockTiKvClient::new(cluster.clone(), beta.clone()),
       TxnCfg::new(),
       TimeoutBudget::empty(),
     )

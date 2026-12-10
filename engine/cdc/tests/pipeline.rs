@@ -6,7 +6,7 @@ use anydb_base::{EngineKind, Error as AnydbBaseError, KeyspaceSlot, TimeoutBudge
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, Error, PipelineCfg};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, ReplSinkSpi, ReplicaTag};
 use anydb_kv::{CdcPollReq, CdcPollResp, CdcSource, KvError, TxnCfg};
-use anydb_kv_mock::{begin_mock, MockCluster};
+use anydb_kv_mock::{MockCluster, begin_mock};
 use anydb_kv_proto::cdcpb;
 use anydb_tuple::encode_i64;
 use hio::MockRuntime;

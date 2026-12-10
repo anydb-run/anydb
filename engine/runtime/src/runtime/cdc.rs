@@ -1,9 +1,8 @@
 //! Ordered catalog CDC feeds and their projection onto worker invalidations.
 //!
-//! One feed observes exactly one API v2 keyspace. The mock source polls
-//! synchronously so a deterministic test sees every committed row, while the
-//! real gRPC source runs behind a background poller and only hands ready
-//! batches to the Infra loop. Both variants expose the same
+//! One feed observes exactly one API v2 keyspace. The gRPC source runs behind a
+//! background poller and only hands ready batches to the Infra loop, while an
+//! injected simulator may poll synchronously. Both variants expose the same
 //! [`RuntimeCdcFeed::next`] seam, so callers never branch on the storage mode.
 
 use anydb_base::{DatabaseId, KeyspaceSlot, SchemaId, TableId, TenantId, Tso};
@@ -127,7 +126,7 @@ impl Drop for GrpcFeed {
 impl CdcFeedSpi for GrpcFeed {
   async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
     // An aborted feed must report the abort even while its ready ring is still
-    // draining, matching the mock branch's cancellation contract.
+    // draining, so every feed body keeps the same cancellation contract.
     if self.abort.is_aborted() {
       return Err(AnydbCdcError::Aborted);
     }

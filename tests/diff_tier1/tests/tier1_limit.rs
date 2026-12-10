@@ -14,7 +14,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb::{AnyDbConfig, auth::auth_lookup};
 use anydb_base::{EffectiveTimeout, RoleScope, TimeoutBudget, TimeoutCeiling, TimeoutCfg};
 use anydb_catalog::DatabaseMeta;
 use anydb_diff_tier1::{execute, fail, text_row_li, value};
@@ -27,17 +27,17 @@ type TestResult = Result<(), TestError>;
 
 /// Opens one session for an already seeded tenant, database and role.
 fn session_for(
-  engine: &Rc<EngineCtx>,
+  engine: &Rc<test_support::MockEngine>,
   tenant: TenantMeta,
   database: DatabaseMeta,
   role: TenantRole,
-) -> EmbedSqlSession {
+) -> test_support::MockSession {
   let auth = auth_lookup(tenant, database, role).identity.clone();
-  EmbedSqlSession::new(Rc::clone(engine), auth)
+  test_support::MockSession::new(Rc::clone(engine), auth)
 }
 
 /// Reads one `SHOW` value.
-async fn show(session: &mut EmbedSqlSession, key: &str) -> Result<String, TestError> {
+async fn show(session: &mut test_support::MockSession, key: &str) -> Result<String, TestError> {
   let out = value(execute(session, &format!("SHOW {key}")).await)?;
   let row = text_row_li(&out);
   row
@@ -48,7 +48,7 @@ async fn show(session: &mut EmbedSqlSession, key: &str) -> Result<String, TestEr
 }
 
 /// Runs one statement and returns its completion tag.
-async fn tag(session: &mut EmbedSqlSession, sql: &str) -> Result<String, TestError> {
+async fn tag(session: &mut test_support::MockSession, sql: &str) -> Result<String, TestError> {
   Ok(value(execute(session, sql).await)?.tag)
 }
 
@@ -64,7 +64,7 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
       idle_session_ms: 5_000,
       lock_ttl_cap_ms: 6_000,
     };
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(test_support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine.seed("acme", "acme_db", "alice", ceiling).await?;
     let tenant_id = tenant.tenant_id;
     let db_id = database.db_id;
@@ -219,7 +219,7 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
 fn billing_view_is_read_only_and_tenant_scoped() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(test_support::mock_engine(&AnyDbConfig::default())?);
     let (acme, acme_db, alice) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;

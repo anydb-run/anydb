@@ -75,7 +75,8 @@ members = [
   "tests/diff_tier1",
   "tests/verify_e2e",
   "dev/kv_mock",
-  "dev/runtime_mock"
+  "dev/runtime_mock",
+  "dev/srv_mock"
 ]
 
 [workspace.package]

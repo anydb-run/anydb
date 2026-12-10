@@ -1,6 +1,4 @@
 //! Multi-transaction, savepoint and cross-session GIN semantics over the mock cluster.
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-
 use std::{
   error::Error as StdError,
   time::{Duration, Instant},
@@ -14,7 +12,7 @@ use anydb_fts::{
 };
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
-
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
 
@@ -64,7 +62,11 @@ async fn insert_text(
     .await
 }
 
-async fn search(gin: &ShardedGin, txn: &mut SqlTxn<MockTiKvClient>, query: &TsQuery) -> GinResult<Vec<u64>> {
+async fn search(
+  gin: &ShardedGin,
+  txn: &mut SqlTxn<MockTiKvClient>,
+  query: &TsQuery,
+) -> GinResult<Vec<u64>> {
   let mut store = TiKvGinStore::new(txn);
   gin.search(&mut store, query, TimeoutBudget::empty()).await
 }

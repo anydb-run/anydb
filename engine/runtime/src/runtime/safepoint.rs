@@ -38,11 +38,7 @@ pub async fn set_gc_barrier<G: GcPd>(
 /// # Errors
 ///
 /// Forwards the PD request failure.
-pub async fn delete_gc_barrier<G: GcPd>(
-  pd: &G,
-  keyspace_id: u32,
-  service_id: &str,
-) -> Result<()> {
+pub async fn delete_gc_barrier<G: GcPd>(pd: &G, keyspace_id: u32, service_id: &str) -> Result<()> {
   pd.delete_gc_barrier(keyspace_id, service_id)
     .await
     .map_err(Error::Kv)?;

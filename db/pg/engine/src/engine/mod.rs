@@ -44,14 +44,10 @@ use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
 use anydb_exec::AutoIdCache;
 use anydb_expr::{CastContext, can_cast};
 use anydb_index::{KvHnsw, KvHnswIndex};
-#[cfg(feature = "mock")]
-use anydb_kv::KvError;
 use anydb_kv::{
-  CoprClient, KeyspaceCodec, KvBackend, KvClient, KvResult, LocalRegionCache, PdClient, TiKvClient,
+  CoprClient, KeyspaceCodec, KvClient, KvResult, LocalRegionCache, PdClient, TiKvClient,
   TiKvTransport, connect_transport, resolve_keyspace,
 };
-#[cfg(feature = "mock")]
-use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_pg_server::pid_core;
 use anydb_plan::{
   CatalogView, ForeignKey, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta, resolve_role_member,
@@ -60,7 +56,7 @@ use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
 use anydb_runtime::{
   AnyDbConfig, Error, Result, RuntimeMetric, SqlRuntimeEnv,
-  runtime::{CdcFactory, FeedKind, RuntimeGc},
+  runtime::{CdcFactory, GrpcFeed},
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
@@ -82,8 +78,6 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, hash64};
 pub use invalidation::RuntimeInvalidation;
 pub use util::seed_id;
-#[cfg(feature = "mock")]
-pub(crate) use util::{mock_backend, resolve_mock_keyspace};
 pub(crate) use util::{overload_match_score, seed_oid};
 
 use crate::{
@@ -392,7 +386,7 @@ pub(crate) struct CancelReg {
   /// Secret a `CancelAuth::WireSecret` signal must reproduce, if any.
   pub wire_secret: Option<Vec<u8>>,
 }
-pub struct EngineCtx<B: KvClient = KvBackend> {
+pub struct EngineCtx<B: KvClient = TiKvClient> {
   /// Node identifier stamped into usage messages.
   pub node_id: u32,
   /// Worker core index of this engine inside its compute node.
@@ -415,9 +409,8 @@ pub struct EngineCtx<B: KvClient = KvBackend> {
   pub acl: RefCell<PgAclState>,
   /// Active storage backend of this core.
   ///
-  /// The single handle is either a real TiKV client or the deterministic mock
-  /// simulator selected at construction; every engine path reads it directly
-  /// instead of branching on a compile-time feature.
+  /// The handle is a static generic, so an injected client keeps monomorphised
+  /// storage calls and no storage enum dispatch.
   pub backend: B,
   /// Shared per-core transport behind every real TiKV client.
   pub real_transport: Option<TiKvTransport>,
@@ -435,7 +428,7 @@ pub struct EngineCtx<B: KvClient = KvBackend> {
   pub enable_rc_check_ts: bool,
   /// Per-core region routing cache.
   pub region_cache: LocalRegionCache,
-  /// Timestamp source of this core, mock or transport-backed.
+  /// Timestamp source of this core, backed by its static client.
   pub tso: EmbedTso<B>,
   /// Table stores opened by DDL and DML of this core.
   pub table_store: RefCell<HashMap<TableId, TableStore>>,
@@ -504,11 +497,11 @@ pub struct EngineCtx<B: KvClient = KvBackend> {
   /// Only a constructor that knows how to open a feed over its static backend
   /// installs a factory; a purely injected backend stays `None` until the
   /// caller attaches one through [`EngineCtx::attach_cdc_factory`].
-  pub(crate) cdc_factory: Option<CdcFactory<B, FeedKind>>,
+  pub(crate) cdc_factory: Option<CdcFactory<B, GrpcFeed>>,
   /// GC control-plane source of this core, installed by the concrete boot path.
   ///
   /// A purely injected backend leaves it unset and owns its GC control plane.
-  pub(crate) gc: Option<Rc<RuntimeGc>>,
+  pub(crate) gc: Option<Rc<PdClient>>,
   /// Active background inbound subscription abort handles keyed by `(tenant, db, name)`.
   pub(crate) sub_abort: Rc<RefCell<SubAbortMap>>,
   /// Monotonic id generator for inbound subscription worker registrations.
@@ -583,7 +576,7 @@ fn init_plugin_set() -> (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>) {
 /// The client owns the single micro-batcher of its transport, so every backend
 /// allocates timestamps through the same static `KvClient::tso` seam.
 #[derive(Clone)]
-pub struct EmbedTso<B: KvClient = KvBackend>(B);
+pub struct EmbedTso<B: KvClient = TiKvClient>(B);
 
 impl<B: KvClient> EmbedTso<B> {
   /// Wraps one backend as this core's timestamp source.

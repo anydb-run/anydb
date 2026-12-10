@@ -1,5 +1,6 @@
 //! Regression coverage for the scoped lazy catalog and unified advisory locks.
 
+mod support;
 use std::{
   cell::Cell,
   error,
@@ -14,9 +15,9 @@ use anydb_base::{
 use anydb_catalog::DatabaseMeta;
 use anydb_cdc::{InvalidationKey, WatchEvent};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{
-  AnyDbInstance, EmbedSqlSession, EngineCtx, PgTenantAuth, QueryOutcome, RuntimeInvalidation,
-  auth::auth_lookup,
+  EmbedSqlSession, EngineCtx, PgTenantAuth, QueryOutcome, RuntimeInvalidation, auth::auth_lookup,
 };
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
@@ -24,10 +25,14 @@ use anydb_runtime::AnyDbConfig;
 use hio::{MockRuntime, time::sleep};
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
+use support::{MockInstance, SimEngine};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOutcome, Box<PgDiag>> {
+async fn try_exec(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  query: &str,
+) -> Result<QueryOutcome, Box<PgDiag>> {
   let abort = AbortSource::new();
   let token = abort.token();
   let budget = session.budget_at(Instant::now());
@@ -40,7 +45,7 @@ async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOut
   )
 }
 
-async fn exec(session: &mut EmbedSqlSession, query: &str) -> TestResult {
+async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, query: &str) -> TestResult {
   try_exec(session, query)
     .await
     .map(|_| ())
@@ -48,7 +53,7 @@ async fn exec(session: &mut EmbedSqlSession, query: &str) -> TestResult {
 }
 
 async fn query_text(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   query: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let out = try_exec(session, query)
@@ -64,12 +69,15 @@ async fn query_text(
   )
 }
 
-fn session_for(engine: &Rc<EngineCtx>, auth: &SessionIdentity) -> EmbedSqlSession {
+fn session_for(
+  engine: &Rc<EngineCtx<MockTiKvClient>>,
+  auth: &SessionIdentity,
+) -> EmbedSqlSession<MockTiKvClient> {
   EmbedSqlSession::new(Rc::clone(engine), auth.clone())
 }
 
 /// Drains every virtual worker in publication order.
-fn drain_watch_li(instance: &AnyDbInstance) -> Vec<(usize, WatchEvent)> {
+fn drain_watch_li(instance: &MockInstance) -> Vec<(usize, WatchEvent)> {
   let mut out_li = Vec::new();
   for core in 1..instance.core_cnt() {
     out_li.extend(
@@ -84,7 +92,7 @@ fn drain_watch_li(instance: &AnyDbInstance) -> Vec<(usize, WatchEvent)> {
 
 /// Polls the Infra core until it stops producing invalidations.
 async fn drain_after_commit(
-  instance: &mut AnyDbInstance,
+  instance: &mut MockInstance,
 ) -> Result<Vec<(usize, WatchEvent)>, Box<dyn error::Error>> {
   let mut out_li = Vec::new();
   let mut idle = 0_u32;
@@ -105,7 +113,7 @@ async fn drain_after_commit(
 }
 
 async fn lookup(
-  auth: &PgTenantAuth,
+  auth: &PgTenantAuth<MockTiKvClient>,
   role: &str,
   database: &str,
   tenant: &str,
@@ -133,7 +141,7 @@ async fn lookup(
 fn tenant_ddl_leaves_a_peer_tenant_caches_untouched() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant_a, db_a, role_a) = engine
       .seed("iso_a", "iso_a_db", "iso_a_u", TimeoutCeiling::default())
       .await?;
@@ -199,7 +207,7 @@ fn tenant_ddl_leaves_a_peer_tenant_caches_untouched() -> TestResult {
 fn scoped_reload_preserves_role_defaults_and_extensions() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, db, role) = engine
       .seed(
         "preserve_t",
@@ -269,7 +277,7 @@ fn scoped_reload_preserves_role_defaults_and_extensions() -> TestResult {
 fn blocking_shared_advisory_acquire_wakes_without_polling() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, db, role) = engine
       .seed("wake_t", "wake_db", "wake_u", TimeoutCeiling::default())
       .await?;
@@ -307,10 +315,10 @@ fn peer_node_advisory_release_wakes_a_separate_process() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let mut instance = AnyDbInstance::new(cfg.clone()).await?;
+    let mut instance = support::new_instance(cfg.clone()).await?;
     let node_a = instance.engine_handle();
     // A separate process shares the cluster but owns its own release signal.
-    let node_b = Rc::new(node_a.clone_mock_node(&cfg)?);
+    let node_b = Rc::new(node_a.clone_node(&cfg)?);
     let (tenant, db, role) = node_a
       .seed("peer_t", "peer_db", "peer_u", TimeoutCeiling::default())
       .await?;
@@ -373,12 +381,12 @@ fn database_allow_connections_false_reaches_peer_login() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let mut instance = AnyDbInstance::new(cfg.clone()).await?;
+    let mut instance = support::new_instance(cfg.clone()).await?;
     let node_a = instance.engine_handle();
     let (tenant, db, role) = node_a
       .seed("conn_t", "conn_db", "conn_u", TimeoutCeiling::default())
       .await?;
-    let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+    let node_b = Rc::new(node_a.clone_core(&cfg)?);
     let auth = PgTenantAuth::new(Rc::clone(&node_b), 1, Some("conn_t"))?;
     // Consume the bootstrap stream first, so only the ALTER below can invalidate
     // the peer snapshot primed by the next login.
@@ -411,7 +419,7 @@ fn database_allow_connections_false_reaches_peer_login() -> TestResult {
 fn sibling_database_survives_one_database_lazy_load() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, db_a, role) = engine
       .seed("sib_t", "sib_a", "sib_u", TimeoutCeiling::default())
       .await?;
@@ -459,7 +467,7 @@ fn sibling_database_survives_one_database_lazy_load() -> TestResult {
 fn local_catalog_bump_advances_the_schema_proof() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let engine = EngineCtx::new_mock(&AnyDbConfig::default())?;
+    let engine = support::mock_engine(&AnyDbConfig::default())?;
     let fence = anydb_catalog::SchemaFence {
       tenant_id: TenantId::new(1),
       db_id: DatabaseId::new(1),
@@ -486,7 +494,7 @@ fn local_catalog_bump_advances_the_schema_proof() -> TestResult {
 fn tenant_invalidation_keeps_resident_objects_until_reload() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, db, role) = engine
       .seed("tinv_t", "tinv_db", "tinv_u", TimeoutCeiling::default())
       .await?;
@@ -549,7 +557,7 @@ fn tenant_invalidation_keeps_resident_objects_until_reload() -> TestResult {
 fn ensure_db_loaded_does_not_mask_sibling_pg_database() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, db, role) = engine
       .seed("dbs_t", "dbs_primary", "dbs_u", TimeoutCeiling::default())
       .await?;

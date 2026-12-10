@@ -1,4 +1,3 @@
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use core::{
   cell::Cell,
   future::Future,
@@ -7,7 +6,7 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId, tso_physical_ms};
-
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{
   AddId, Error, GroupStart, IdBound, QueueCfg, StreamId, StreamReadId, TrimBy, TrimCfg,
   ValkeyQueue, XAddCfg, XReadCfg,

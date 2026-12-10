@@ -1,7 +1,6 @@
 //! TLS upgrade and SNI tenant routing tests.
 
 use anydb_mariadb_proto::AuthPlugin;
-use anydb_mariadb_server::MariaDbServer;
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 
 use crate::support::{
@@ -42,7 +41,7 @@ async fn ssl_request_upgrades_and_routes_by_sni() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let (slot, cert) = harness::tls_acceptor(HOST).expect("tls acceptor");
   let server = harness::spawn_server(
-    MariaDbServer::new(harness::auth(&identity)).with_tls(slot, false),
+    harness::server(harness::auth(&identity)).with_tls(slot, false),
     harness::active_cfg(),
   )
   .expect("server");
@@ -65,7 +64,7 @@ async fn tls_listener_negotiates_before_the_handshake() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let (slot, cert) = harness::tls_acceptor(HOST).expect("tls acceptor");
   let server = harness::spawn_server(
-    MariaDbServer::new(harness::auth(&identity)).with_tls(slot, true),
+    harness::server(harness::auth(&identity)).with_tls(slot, true),
     harness::active_cfg(),
   )
   .expect("server");

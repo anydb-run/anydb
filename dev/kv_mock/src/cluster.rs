@@ -3,15 +3,14 @@
 use std::{cell::RefCell, collections::BTreeMap, ops::Bound, rc::Rc};
 
 use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, TSO_LOGICAL_BIT};
+use anydb_kv::{
+  CoprRow, KeyspaceCodec, KvError, KvResult, LockedKey, TsoAlloc, resolve_keyspace_layout,
+};
 use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState},
   kvrpcpb,
 };
 use ihash::{HashMap, HashMapExt};
-
-use anydb_kv::{
-  CoprRow, KeyspaceCodec, KvError, KvResult, LockedKey, TsoAlloc, resolve_keyspace_layout,
-};
 
 use super::{
   ClusterState, MockChange, MockCluster, MockCommit, MockRegion, MockTiKvClient, PairLi,

@@ -22,7 +22,7 @@ use crate::admin::CoreStatReport;
 const CORE_STAT_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Spawns the periodic per-core stat reporter.
-pub(crate) fn spawn_stat_reporter(
+pub fn spawn_stat_reporter(
   worker_idx: usize,
   metrics: &Rc<RuntimeMetric>,
   stat_li: &Rc<RefCell<Vec<ServerStat>>>,

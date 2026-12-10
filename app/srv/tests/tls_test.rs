@@ -1,8 +1,10 @@
 //! Dedicated TLS listener end-to-end over the real PEM certificate pair.
 
+mod support;
+
 use std::{error, rc::Rc, thread::Builder, time::Duration};
 
-use anydb::{AnyDbConfig, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, PgTenantAuth};
+use anydb::{AnyDbConfig, PgTenantAuth};
 use anydb_base::{EngineKind, RoleScope, TimeoutBudget};
 use anydb_cli::{
   cfg::SslMode,
@@ -11,9 +13,7 @@ use anydb_cli::{
 use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::ServerSecret;
-use anydb_pg_repl::PgReplService;
-use anydb_pg_server::{Server, ServerCfg};
-use anydb_srv::server::TikvOpener;
+use anydb_pg_server::ServerCfg;
 use hio::{Runtime, net::current_net_core, spawn_local, time::sleep};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -43,7 +43,7 @@ fn dedicated_tls_listener_accepts_a_verified_handshake() -> TestResult {
     let runtime = Runtime::new().map_err(|err| err.to_string())?;
     runtime
       .block_on(async {
-        let instance = AnyDbInstance::new(AnyDbConfig::default())
+        let (instance, cluster) = support::new_instance(AnyDbConfig::default())
           .await
           .map_err(|err| err.to_string())?;
         let engine = instance.engine_handle();
@@ -91,11 +91,9 @@ fn dedicated_tls_listener_accepts_a_verified_handshake() -> TestResult {
         let server_stop = stop.clone();
         let auth =
           PgTenantAuth::new(Rc::clone(&engine), 0, Some("anydb")).map_err(|err| err.to_string())?;
-        let server = Server::<EmbedSqlSession, PgReplService<EmbedReplBackend>, PgTenantAuth>::new(
-          server_cfg, auth, None,
-        )
-        .map_err(|err| err.to_string())?;
-        let opener = TikvOpener::new(engine);
+        let server =
+          support::MockServer::new(server_cfg, auth, None).map_err(|err| err.to_string())?;
+        let opener = support::opener(engine, cluster);
         spawn_local(async move {
           let _ = server.run(listener, server_stop, opener).await;
         });

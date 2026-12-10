@@ -1,15 +1,17 @@
 //! Issue 07e review: target-list SRFs, row 3VL and empty `VALUES` expansion.
 
+mod support;
 use std::error;
 
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::QueryOutcome;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn run(
-  session: &mut anydb_pg_engine::SessionHandle,
+  session: &mut anydb_pg_engine::SessionHandle<MockTiKvClient>,
   statement: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   session
@@ -33,7 +35,7 @@ fn cell(out: &QueryOutcome, row: usize, col: usize) -> String {
 fn target_list_jsonb_array_elements_expands_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     let out = run(
@@ -63,7 +65,7 @@ fn target_list_jsonb_array_elements_expands_rows() -> TestResult {
 fn row_any_uses_three_valued_logic_per_column() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     // `(NULL, 1)` is definitely unequal to `(3, 2)` because the second column
@@ -86,7 +88,7 @@ fn row_any_uses_three_valued_logic_per_column() -> TestResult {
 fn correlated_update_filter_and_assignment_use_the_current_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     run(
@@ -126,7 +128,7 @@ fn correlated_update_filter_and_assignment_use_the_current_row() -> TestResult {
 fn row_any_over_unnest_cross_product_keeps_null_array_semantics() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     run(&mut session, "CREATE TABLE cp_item (a INT4, b INT4)").await?;
@@ -164,7 +166,7 @@ fn row_any_over_unnest_cross_product_keeps_null_array_semantics() -> TestResult 
 fn empty_unnest_in_values_inserts_no_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let mut session = instance.session()?;
 
     run(&mut session, "CREATE TABLE unnest_insert (x INT4)").await?;

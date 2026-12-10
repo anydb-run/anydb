@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache};
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget, TimeoutKind};
-use anydb_kv::{TiKvClient, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_store::SqlTxn;
 
 use crate::{

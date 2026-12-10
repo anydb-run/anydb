@@ -293,7 +293,8 @@ fn compiled_dag_runs_over_the_mock_coprocessor() -> TestResult {
       )
       .with_paging_size(compiled.paging_size()),
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut row_li: Vec<DataRow> = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       row_li.extend(chunk.into_row_li());
@@ -516,8 +517,9 @@ fn dag_execution_fills_the_runtime_counters() -> TestResult {
     .with_paging_size(64);
     let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(dag)));
     let stat = Rc::new(RefCell::new(DagRuntimeStat::default()));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty())
-      .with_dag_stat(Rc::clone(&stat));
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty())
+        .with_dag_stat(Rc::clone(&stat));
     while exec.next_chunk(&mut ctx).await?.is_some() {}
     let stat = stat.borrow();
     assert_eq!(stat.request_cnt, 1);

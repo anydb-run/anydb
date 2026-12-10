@@ -2,7 +2,6 @@
 
 use hio_buf::LocalBufMut;
 mod support;
-
 use core::time::Duration;
 use std::{
   fs::read as read_file,
@@ -12,10 +11,11 @@ use std::{
 };
 
 use anydb_base::{AuthCredential, DatabaseId, KeyspaceId};
-use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
+use anydb_kv::KeyspaceCodec;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::{CoreCfg, CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame, RespVersion};
-use anydb_valkey_server::{SessionControl, ValkeyAuth, ValkeyServer, ValkeySession};
+use anydb_valkey_server::{SessionControl, ValkeySession};
 use anydb_valkey_store::ValkeyKeyspace;
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
@@ -27,19 +27,19 @@ use hio::{
 };
 use support::{
   block_on,
-  snapshot::{DEFAULT_USER, TENANT, snapshot},
+  snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, snapshot},
 };
 
-fn mock_server() -> ValkeyServer {
+fn mock_server() -> MockServer {
   let cluster = MockCluster::new();
   let keyspace_id = KeyspaceId::new(1).expect("ks");
   let client = MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, "valkey"));
   let keyspace = ValkeyKeyspace::new(keyspace_id, "valkey");
   let auth = auth_default_nopass();
-  ValkeyServer::with_auth(auth).with_mock_store(client, keyspace)
+  MockServer::with_auth(auth).with_backend(client, keyspace)
 }
 
-fn auth_default_nopass() -> ValkeyAuth {
+fn auth_default_nopass() -> MockAuthPlane {
   let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
@@ -54,7 +54,7 @@ fn auth_default_nopass() -> ValkeyAuth {
 }
 
 async fn default_session(
-  server: &ValkeyServer,
+  server: &MockServer,
   version: RespVersion,
   client_id: u64,
 ) -> ValkeySession {
@@ -65,7 +65,7 @@ async fn default_session(
 }
 
 async fn run_cmd(
-  server: &ValkeyServer,
+  server: &MockServer,
   session: &mut ValkeySession,
   arg_li: &[&[u8]],
 ) -> (Vec<u8>, SessionControl) {

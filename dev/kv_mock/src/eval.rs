@@ -2,10 +2,9 @@
 
 use std::cmp::Ordering;
 
+use anydb_kv::{CoprRow, CoprValue};
 use anydb_kv_proto::tipb;
 use anydb_tuple::{decode_comparable_f64, decode_i64};
-
-use anydb_kv::{CoprRow, CoprValue};
 
 /// MySQL `FieldTypeTp::Blob`, the wire tag the simulator compares against.
 const TP_BLOB: i32 = 252;

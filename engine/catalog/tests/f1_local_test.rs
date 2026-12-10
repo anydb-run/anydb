@@ -10,7 +10,7 @@ use anydb_catalog::{
   DatabaseMeta, Error, LockMode, LockReq, LockWake, NodeLease, SchemaFence, SchemaValidator,
   node_lease_key, view_key,
 };
-use anydb_kv::{KvClient};
+use anydb_kv::KvClient;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 

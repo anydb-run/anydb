@@ -8,9 +8,10 @@ use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
+use anydb_kv::KeyspaceCodec;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_mariadb_server::{
-  MariaDbAuth, MariaDbServer, MariaDbSession, MariaDbTenantStore, engine::MariaDbEngine,
+  MariaDbAuthPlane, MariaDbServer, MariaDbSession, MariaDbTenantStore, engine::MariaDbEngine,
   execute_sql,
 };
 use anydb_tenant::TiKvTenantStore;
@@ -55,7 +56,8 @@ fn static_generic_engine_runs_ddl_and_dml() -> TestResult {
 
     let tenant_store: MariaDbTenantStore<MockTiKvClient> =
       TiKvTenantStore::new(MockTiKvClient::new(cluster, codec));
-    let auth = MariaDbAuth::with_tikv_node(4, tenant_store, 1, 0).expect("static generic auth");
+    let auth =
+      MariaDbAuthPlane::with_tikv_node(4, tenant_store, 1, 0).expect("static generic auth");
     let engine = Rc::new(engine);
     let server: MariaDbServer<MockTiKvClient> =
       MariaDbServer::from_shared(Rc::new(auth)).with_engine(Rc::clone(&engine));

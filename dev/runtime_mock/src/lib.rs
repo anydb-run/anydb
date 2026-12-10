@@ -78,13 +78,9 @@ pub async fn mock_keyspace_set(
   let mut view_li = Vec::with_capacity(enabled_li.len().saturating_add(1));
   match cfg.keyspace_id {
     Some(id) => {
-      let codec = resolve_keyspace(
-        cluster,
-        &RootScope::Id(id),
-        cfg.auto_create_keyspace,
-      )
-      .await
-      .map_err(Error::Kv)?;
+      let codec = resolve_keyspace(cluster, &RootScope::Id(id), cfg.auto_create_keyspace)
+        .await
+        .map_err(Error::Kv)?;
       for slot in slot_li(enabled_li) {
         view_li.push((
           slot,
@@ -153,4 +149,3 @@ fn slot_li(enabled_li: &[EngineKind]) -> Vec<KeyspaceSlot> {
   }
   out
 }
-

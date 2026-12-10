@@ -1,6 +1,6 @@
 //! GIN candidate pushdown and text-search predicate matching.
 
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 
 use super::{prelude::*, *};
 
@@ -109,7 +109,7 @@ pub(super) async fn build_gin_pushdown<B: KvClient>(
 }
 
 /// Projection, session state, slot, budget and statement timestamp of one GIN lookup.
-type GinExtractOpt<'a, B = KvBackend> = (
+type GinExtractOpt<'a, B = TiKvClient> = (
   &'a [ColId],
   &'a Tier2State<B>,
   &'a SlotValue,

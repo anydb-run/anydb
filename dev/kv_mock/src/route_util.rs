@@ -8,12 +8,7 @@ use anydb_kv::{RegionMeta, Route};
 pub(crate) type RegionSplitLi = Vec<(Rc<RegionMeta>, Vec<u8>, Vec<u8>)>;
 
 /// Appends the routes of one region piece, split at its bucket boundaries.
-pub(crate) fn push_route_li(
-  out: &mut Vec<Route>,
-  meta: &RegionMeta,
-  begin: Vec<u8>,
-  end: Vec<u8>,
-) {
+pub(crate) fn push_route_li(out: &mut Vec<Route>, meta: &RegionMeta, begin: Vec<u8>, end: Vec<u8>) {
   match meta.bucket.as_ref() {
     Some(bucket) if !bucket.key_li.is_empty() => {
       for (start, end) in bucket.sub_range_li(&begin, &end) {

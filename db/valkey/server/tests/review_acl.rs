@@ -2,14 +2,13 @@
 
 use anydb_base::{AuthCredential, RoleId, TenantId};
 mod support;
-
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{AclPolicy, SessionControl, ValkeyServer, ValkeySession};
+use anydb_valkey_server::{AclPolicy, SessionControl, ValkeySession};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{auth, server},
+  snapshot::{MockServer, auth, server},
 };
 
 fn session(client_id: u64) -> ValkeySession {
@@ -17,7 +16,7 @@ fn session(client_id: u64) -> ValkeySession {
 }
 
 fn run(
-  server: &ValkeyServer,
+  server: &MockServer,
   session: &mut ValkeySession,
   arg_li: &[&str],
 ) -> (Vec<u8>, SessionControl) {
@@ -89,7 +88,7 @@ fn multi_queues_mset_and_zlexcount() {
 
 #[test]
 fn resetpass_on_a_resident_role_disables_password_login() {
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let mut admin = session(1);
   assert_eq!(
     run(&server, &mut admin, &["AUTH", "alice@acme", "secret"]).0,
@@ -181,7 +180,7 @@ fn acl_channel_clauses_and_getuser_render_match_valkey() {
   let decoded = AclPolicy::try_from_record_li(&rec_li).expect("roundtrip channel ACL");
   assert_eq!(decoded, restricted);
 
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let mut admin = session(1);
   assert_eq!(
     run(&server, &mut admin, &["AUTH", "alice@acme", "secret"]).0,

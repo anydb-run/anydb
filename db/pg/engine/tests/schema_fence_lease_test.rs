@@ -1,9 +1,11 @@
 //! Zero-RPC local schema validator lifecycle.
 
+mod support;
 use std::{error, time::Instant};
 
 use anydb_base::{DatabaseId, SchemaId, TableId, TenantId};
 use anydb_catalog::{CatalogInvalidation, SchemaFence};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::EngineCtx;
 use anydb_runtime::AnyDbConfig;
 
@@ -19,8 +21,8 @@ fn sample_fence(version: u64) -> SchemaFence {
   }
 }
 
-fn mock_engine() -> Result<EngineCtx, Box<dyn error::Error>> {
-  Ok(EngineCtx::new_mock(&AnyDbConfig::default())?)
+fn mock_engine() -> Result<EngineCtx<MockTiKvClient>, Box<dyn error::Error>> {
+  Ok(support::mock_engine(&AnyDbConfig::default())?)
 }
 
 #[test]

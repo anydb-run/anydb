@@ -91,15 +91,12 @@ fn table_meta() -> TableMeta {
   }
 }
 
-async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
+async fn begin(
+  cluster: &MockCluster,
+  cfg: SqlTxnCfg,
+) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(
-    SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      cfg,
-    )
-    .await?,
-  )
+  Ok(SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?)
 }
 
 include!("exec/pipeline.rs");

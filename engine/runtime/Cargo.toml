@@ -15,9 +15,6 @@ workspace = true
 
 [features]
 default = []
-# Reserved placeholder removed in the next pass; the simulator moved to
-# `anydb_runtime_mock`.
-mock = []
 # Protocol-neutral SQL base shared by the PostgreSQL, MariaDB and Oracle
 # executors: the execution context, dialect policy, FTS, partitioning and tuple
 # keys. Wire protocols never enter this crate.

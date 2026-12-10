@@ -12,7 +12,6 @@ use anydb_ddl::{
 use anydb_fts::{GinConfig, ShardedGin, TiKvGinStore};
 use anydb_fts_core::TsQuery;
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, VectorMetric};
-
 use anydb_store::TableStore;
 use common::{TestResult, abort_token, backend, begin, row_a, row_n, seed_parent, table_meta};
 use hio::MockRuntime;

@@ -47,33 +47,3 @@ pub fn seed_id(namespace: &str, name: &str) -> u64 {
 pub(crate) fn seed_oid(name: &str) -> u32 {
   FIRST_USER_OID.saturating_add((hash64(name.as_bytes()) & 0x3fff_ffff) as u32)
 }
-
-/// Creates one mock client over `cluster`.
-#[cfg(feature = "mock")]
-#[inline]
-pub(crate) fn mock_backend(cluster: &MockCluster, keyspace: &KeyspaceCodec) -> KvBackend {
-  KvBackend::Mock(MockTiKvClient::new(cluster.clone(), keyspace.clone()))
-}
-
-/// Resolves the configured keyspace against the mock cluster.
-///
-/// Only a missing keyspace may be auto-created. A keyspace the control plane
-/// disabled or archived is reported instead of being silently re-created under
-/// a fresh identifier, which would route the engine into fenced-off storage.
-#[cfg(feature = "mock")]
-pub(crate) fn resolve_mock_keyspace(
-  cluster: &MockCluster,
-  cfg: &AnyDbConfig,
-) -> Result<KeyspaceCodec> {
-  if let Some(id) = cfg.keyspace_id {
-    return Ok(KeyspaceCodec::new(id, &cfg.keyspace));
-  }
-  match cluster.codec(&cfg.keyspace) {
-    Ok(codec) => Ok(codec),
-    Err(KvError::InvalidKeyspace("keyspace does not exist")) if cfg.auto_create_keyspace => {
-      cluster.add_keyspace(&cfg.keyspace);
-      cluster.codec(&cfg.keyspace).map_err(Error::Kv)
-    }
-    Err(err) => Err(Error::Kv(err)),
-  }
-}

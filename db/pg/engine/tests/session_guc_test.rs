@@ -1,9 +1,11 @@
 //! Session GUC isolation, `SET LOCAL`, `RESET ALL` and `DISCARD ALL`.
 
+mod support;
 use std::{error, rc::Rc, thread::Builder, time::Instant};
 
 use anydb_base::TimeoutCeiling;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -26,7 +28,10 @@ where
     .map_err(Into::into)
 }
 
-async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOutcome, Box<PgDiag>> {
+async fn try_exec(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  query: &str,
+) -> Result<QueryOutcome, Box<PgDiag>> {
   let abort = AbortSource::new();
   let token = abort.token();
   let budget = session.budget_at(Instant::now());
@@ -40,7 +45,7 @@ async fn try_exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOut
 }
 
 async fn exec(
-  session: &mut EmbedSqlSession,
+  session: &mut EmbedSqlSession<MockTiKvClient>,
   query: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   try_exec(session, query)
@@ -62,7 +67,7 @@ fn custom_gucs_are_session_scoped_and_local_changes_roll_back() -> TestResult {
   on_test_stack(|| {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
-      let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+      let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
       let (tenant, db, role) = engine
         .seed("guc_t", "guc_db", "guc_u", TimeoutCeiling::default())
         .await?;

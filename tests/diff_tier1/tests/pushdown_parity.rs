@@ -17,7 +17,7 @@ mod test_support;
 
 use std::rc::Rc;
 
-use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
+use anydb::{AnyDbConfig, QueryOutcome, auth::auth_lookup};
 use anydb_base::{
   DatabaseId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, StorageTier, TableId, TenantId,
   TierPolicy, TimeoutBudget, TimeoutCeiling,
@@ -25,10 +25,12 @@ use anydb_base::{
 use anydb_copr::{column_ref, order_by};
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, ExecContext, FilterExec, LimitExec, PhysExec, Predicate,
-  ProjectExec, ScalarExpr, ScanExec, SlotValue, SortKeySpec, SortedExec, TiKvDagExec, ValuesExec,
+  AggSpec, AggregateExec, DataRow, ExecContext, FilterExec, LimitExec, NoSysViewProvider, PhysExec,
+  Predicate, ProjectExec, ScalarExpr, ScanExec, SlotValue, SortKeySpec, SortedExec, TiKvDagExec,
+  ValuesExec,
 };
-use anydb_kv::{CoprRow, CoprValue, DagPlan, KvBackend, MockCluster, MockTiKvClient};
+use anydb_kv::{CoprRow, CoprValue, DagPlan, KvClient};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   AggFunc, BindContext, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
@@ -167,13 +169,13 @@ fn local_dataset() -> Vec<DataRow> {
 }
 
 /// Builds a DAG pull rooted at one plan over the seeded mock cluster.
-fn dag_exec(plan: DagPlan, out_ty: Vec<SqlType>) -> Result<PhysExec, TestError> {
+fn dag_exec(plan: DagPlan, out_ty: Vec<SqlType>) -> Result<PhysExec<MockTiKvClient>, TestError> {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb")?;
   cluster.seed_table(PHYS_TABLE_ID, copr_row_li());
   let client = MockTiKvClient::new(cluster.clone(), codec);
   let exec = TiKvDagExec::new(
-    KvBackend::Mock(client),
+    client,
     plan,
     Vec::new(),
     Vec::new(),
@@ -184,8 +186,9 @@ fn dag_exec(plan: DagPlan, out_ty: Vec<SqlType>) -> Result<PhysExec, TestError> 
 }
 
 /// Pulls every row of one operator tree.
-async fn collect(exec: &mut PhysExec) -> Result<Vec<DataRow>, TestError> {
-  let mut exec_ctx = ExecContext::new(TimeoutBudget::empty());
+async fn collect<B: KvClient>(exec: &mut PhysExec<B>) -> Result<Vec<DataRow>, TestError> {
+  let mut exec_ctx: ExecContext<PgDialect, NoSysViewProvider, B> =
+    ExecContext::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut exec_ctx).await? {
     out.extend(chunk.into_row_li());
@@ -194,18 +197,21 @@ async fn collect(exec: &mut PhysExec) -> Result<Vec<DataRow>, TestError> {
 }
 
 /// Runs one statement on the embedded session and owns its first output.
-async fn run_sql(session: &mut EmbedSqlSession, sql: &str) -> Result<QueryOutcome, TestError> {
+async fn run_sql(
+  session: &mut test_support::MockSession,
+  sql: &str,
+) -> Result<QueryOutcome, TestError> {
   Ok(value(Box::pin(execute(session, sql)).await)?)
 }
 
 /// Opens the embedded session with the shared four-row table.
-async fn seeded_session() -> Result<EmbedSqlSession, TestError> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn seeded_session() -> Result<test_support::MockSession, TestError> {
+  let engine = Rc::new(test_support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
     .await?;
   let auth = auth_lookup(tenant, database, role).identity.clone();
-  let mut session = EmbedSqlSession::new(engine, auth);
+  let mut session = test_support::MockSession::new(engine, auth);
   run_sql(
     &mut session,
     "CREATE TABLE m (id int8 PRIMARY KEY, v float8, score float8, name text)",
@@ -343,7 +349,7 @@ fn pushdown_and_local_filter_agree_on_rows() -> TestResult {
     )));
     let pushed_row_li = collect(&mut coord).await?;
 
-    let mut local = PhysExec::Sort(Box::new(SortedExec::new(
+    let mut local: PhysExec<MockTiKvClient> = PhysExec::Sort(Box::new(SortedExec::new(
       Box::new(PhysExec::Project(ProjectExec::new(
         Box::new(PhysExec::Filter(FilterExec::new(
           Box::new(PhysExec::Values(ValuesExec::new(
@@ -404,16 +410,17 @@ fn pushdown_and_local_aggregate_agree_on_rows() -> TestResult {
     )));
     let pushed_row_li = collect(&mut push_agg).await?;
 
-    let mut local_agg = PhysExec::Aggregate(Box::new(AggregateExec::new(
-      Box::new(PhysExec::Values(ValuesExec::new(
-        dataset_ty(),
-        local_dataset(),
-      ))),
-      Vec::new(),
-      Vec::new(),
-      agg_spec_li(),
-      agg_ty,
-    )));
+    let mut local_agg: PhysExec<MockTiKvClient> =
+      PhysExec::Aggregate(Box::new(AggregateExec::new(
+        Box::new(PhysExec::Values(ValuesExec::new(
+          dataset_ty(),
+          local_dataset(),
+        ))),
+        Vec::new(),
+        Vec::new(),
+        agg_spec_li(),
+        agg_ty,
+      )));
     assert_eq!(push_agg.schema(), local_agg.schema());
     let local_row_li = collect(&mut local_agg).await?;
     assert_eq!(pushed_row_li, local_row_li);
@@ -452,7 +459,7 @@ fn pushdown_top_n_and_local_sort_limit_agree_on_rows() -> TestResult {
     let mut push_exec = dag_exec(pushed, vec![SqlType::Int8])?;
     let pushed_row_li = collect(&mut push_exec).await?;
 
-    let mut local = PhysExec::Limit(LimitExec::new(
+    let mut local: PhysExec<MockTiKvClient> = PhysExec::Limit(LimitExec::new(
       Box::new(PhysExec::Sort(Box::new(SortedExec::new(
         Box::new(PhysExec::Project(ProjectExec::new(
           Box::new(PhysExec::Values(ValuesExec::new(

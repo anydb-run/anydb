@@ -11,7 +11,7 @@ use anydb_base::{OwnedDatum, SqlType, TableId};
 use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{DataRow, EvalEnv, SlotValue, dialect_policy, eval_expr_env, predicate_holds_env};
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_binder::bind_sql;
 use anydb_plan::{
   AggFunc, BindContext, CatalogView, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
@@ -41,7 +41,7 @@ struct CachedTable {
 }
 
 /// Session-scoped cache backing synchronous `SPI_execute`.
-pub(crate) struct SpiCache<B: KvClient = KvBackend> {
+pub(crate) struct SpiCache<B: KvClient = TiKvClient> {
   engine: Rc<EngineCtx<B>>,
   auth: SessionIdentity,
   bypass_rls: bool,

@@ -13,7 +13,7 @@ use std::{rc::Rc, time::Instant};
 use anydb_base::{ColId, DatabaseId, OwnedDatum, SqlType, TenantId, strinc};
 use anydb_catalog::SYS_STATS;
 use anydb_index::{IndexEntry, IndexSpec, ScalarValue, compile_expr};
-use anydb_kv::{AnalyzeRun, CoprClient, TiKvClient, KvClient, ReadMode, ScanReq};
+use anydb_kv::{AnalyzeRun, CoprClient, KvClient, ReadMode, ScanReq, TiKvClient};
 use anydb_kv_proto::tipb;
 use anydb_plan::opt::{AnalyzeKind, AnalyzePlan, Histogram};
 use anydb_sql_dialect::SqlDialect;

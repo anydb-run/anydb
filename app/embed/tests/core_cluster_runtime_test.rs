@@ -1,14 +1,14 @@
-//! Protocol-neutral cluster runtime across the mock keyspace matrix.
+//! Protocol-neutral cluster runtime across the simulator keyspace matrix.
 //!
-//! The suite is gated only on `mock`, so the same assertions run under
-//! `mariadb`, `oracle`, `valkey` and `pg`: the runtime must never depend on a
-//! wire protocol to resolve keyspaces, tenants, usage, CDC or GC.
+//! The same assertions run under `mariadb`, `oracle`, `valkey` and `pg`: the
+//! runtime must never depend on a wire protocol to resolve keyspaces, tenants,
+//! usage, CDC or GC.
 
 use std::{error, time::Instant};
 
 use anydb::{
   config::AnyDbConfig,
-  runtime::{CoreClusterRuntime, FeedKind, RuntimeGc, SafePointRegistration},
+  runtime::{CoreClusterRuntime, GrpcFeed, SafePointRegistration},
 };
 use anydb_base::{
   DatabaseId, EngineKind, KeyspaceId, KeyspaceSlot, RoleId, TenantId, TimeoutBudget, Tso,
@@ -18,16 +18,39 @@ use anydb_catalog::{SYS_ADVISORY_LOCK, SYS_AUTOID, SYS_META_DB, table_boundary, 
 use anydb_cdc::{CdcChange, InvalidationKey};
 use anydb_ddl::GcAdvance;
 use anydb_engine_spi::{CdcOrigin, ChangeOp, UsageSinkSpi};
-use anydb_kv::{
-  GetReq, KeyspaceCodec, KvBackend, KvClient, MockCluster, ReadMode, TiKvTxn, TxnCfg,
+use anydb_kv::{GetReq, KeyspaceCodec, KvClient, ReadMode, TxnCfg};
+use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
+use anydb_runtime_mock::{
+  MockCdcFeed, mock_cluster_runtime, mock_cluster_runtime_with, mock_keyspace_set,
 };
 use hio::{MockRuntime, sync::AbortSource};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-/// Deterministic runtime over the mock cluster with every engine enabled.
-async fn runtime() -> Result<CoreClusterRuntime, Box<dyn error::Error>> {
-  Ok(CoreClusterRuntime::new_mock(&AnyDbConfig::default(), &EngineKind::ALL).await?)
+/// Deterministic runtime type of the simulator assembly.
+type SimRuntime = CoreClusterRuntime<MockTiKvClient, MockCluster, MockCdcFeed>;
+
+/// Deterministic runtime over a fresh mock cluster with every engine enabled.
+async fn runtime() -> Result<SimRuntime, Box<dyn error::Error>> {
+  Ok(mock_cluster_runtime(&AnyDbConfig::default(), &EngineKind::ALL).await?)
+}
+
+/// Deterministic runtime over an existing mock cluster.
+async fn runtime_with(cluster: &MockCluster) -> Result<SimRuntime, Box<dyn error::Error>> {
+  Ok(mock_cluster_runtime_with(&AnyDbConfig::default(), &EngineKind::ALL, cluster.clone()).await?)
+}
+
+/// Runtime whose feed body keeps the production default, so the safe-point and
+/// GC entry points defined for `CoreClusterRuntime<B, G>` apply.
+type GrpcRuntime = CoreClusterRuntime<MockTiKvClient, MockCluster, GrpcFeed>;
+
+/// Builds one safe-point-capable runtime over `cluster`.
+async fn grpc_runtime(
+  cluster: &MockCluster,
+  enabled_li: &[EngineKind],
+) -> Result<GrpcRuntime, Box<dyn error::Error>> {
+  let keyspace = mock_keyspace_set(&AnyDbConfig::default(), enabled_li, cluster).await?;
+  Ok(CoreClusterRuntime::from_part(1, keyspace, cluster.clone())?)
 }
 
 /// TiKV-comparable signed integer used by the tuple key layout.
@@ -68,7 +91,7 @@ async fn put(
   key: &[u8],
   value: &[u8],
 ) -> Result<(), Box<dyn error::Error>> {
-  let mut txn = TiKvTxn::begin_mock(
+  let mut txn = begin_mock(
     cluster.clone(),
     codec.clone(),
     TxnCfg::new(),
@@ -82,7 +105,7 @@ async fn put(
 
 /// Reads one logical key at a fresh timestamp.
 async fn get(
-  backend: &KvBackend,
+  backend: &MockTiKvClient,
   cluster: &MockCluster,
   key: &[u8],
 ) -> Result<Option<Vec<u8>>, Box<dyn error::Error>> {
@@ -101,10 +124,10 @@ async fn get(
 fn five_keyspace_views_stay_isolated() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let runtime = runtime().await?;
+    let cluster = MockCluster::new();
+    let runtime = runtime_with(&cluster).await?;
     let set = runtime.keyspace();
     assert_eq!(set.sys_codec().name(), "anydb_sys");
-    let cluster = set.mock_cluster().ok_or("mock cluster is missing")?.clone();
     let mut id_li = vec![
       set
         .keyspace_id(KeyspaceSlot::Sys)
@@ -165,7 +188,7 @@ fn explicit_keyspace_id_resolves_one_shared_view() -> TestResult {
       keyspace_id: Some(id),
       ..AnyDbConfig::default()
     };
-    let runtime = CoreClusterRuntime::new_mock(&cfg, &EngineKind::ALL).await?;
+    let runtime = mock_cluster_runtime(&cfg, &EngineKind::ALL).await?;
     let set = runtime.keyspace();
     // A single-keyspace deployment shares one codec across the control plane
     // and every engine plane, and the reported name must match that codec.
@@ -199,7 +222,7 @@ fn disabled_keyspace_is_rejected_not_recreated() -> TestResult {
     // A disabled keyspace must surface as an error instead of being silently
     // re-created under a fresh identifier.
     assert!(
-      CoreClusterRuntime::from_mock(&cfg, &EngineKind::ALL, cluster)
+      mock_cluster_runtime_with(&cfg, &EngineKind::ALL, cluster)
         .await
         .is_err()
     );
@@ -261,10 +284,10 @@ fn usage_channel_feeds_the_shared_rollup() -> TestResult {
 fn control_plane_cdc_delivers_the_committed_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let runtime = runtime().await?;
+    let cluster = MockCluster::new();
+    let runtime = runtime_with(&cluster).await?;
     let mut feed = runtime.open_sys_meta_cdc(Tso::ZERO)?;
     let set = runtime.keyspace();
-    let cluster = set.mock_cluster().ok_or("mock cluster is missing")?.clone();
     let codec = set.sys_codec().clone();
     let key = row_key(SYS_META_DB, b"cdc");
     put(&cluster, &codec, &key, b"row").await?;
@@ -286,12 +309,12 @@ fn control_plane_cdc_delivers_the_committed_row() -> TestResult {
 fn key_range_cdc_stays_inside_the_requested_window() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let runtime = runtime().await?;
+    let cluster = MockCluster::new();
+    let runtime = runtime_with(&cluster).await?;
     let start = table_boundary(SYS_META_DB);
     let end = table_boundary(SYS_AUTOID.saturating_add(1));
     let mut feed = runtime.open_key_range_cdc(EngineKind::Valkey, Tso::ZERO, start, end)?;
     let set = runtime.keyspace();
-    let cluster = set.mock_cluster().ok_or("mock cluster is missing")?.clone();
     let codec = set
       .engine_codec(EngineKind::Valkey)
       .ok_or("valkey keyspace is missing")?
@@ -330,7 +353,9 @@ fn project_invalidation_li_routes_metadata_and_drops_user_rows() {
     change(user_key, Some(vec![2]), 13, 12),
   ];
   let out_li =
-    CoreClusterRuntime::<KvBackend, RuntimeGc, FeedKind>::project_invalidation_li(&change_li);
+    CoreClusterRuntime::<MockTiKvClient, MockCluster, MockCdcFeed>::project_invalidation_li(
+      &change_li,
+    );
   assert_eq!(
     out_li.len(),
     2,
@@ -355,9 +380,10 @@ fn project_invalidation_li_routes_metadata_and_drops_user_rows() {
 fn safe_point_register_update_and_unregister() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let runtime = runtime().await?;
+    let cluster = MockCluster::new();
+    let runtime = grpc_runtime(&cluster, &EngineKind::ALL).await?;
     let keyspace_id = runtime.keyspace().sys_codec().id().get();
-    let registration: SafePointRegistration = runtime
+    let registration: SafePointRegistration<MockCluster> = runtime
       .register_safe_point(KeyspaceSlot::Sys, 1, 1, Tso::new(100), 60)
       .await?;
     assert_eq!(
@@ -392,8 +418,8 @@ fn safe_point_register_update_and_unregister() -> TestResult {
       "removing one barrier must leave no floor on an otherwise idle keyspace"
     );
     // A slot this runtime did not resolve owns no keyspace to protect.
-    let restricted =
-      CoreClusterRuntime::new_mock(&AnyDbConfig::default(), &[EngineKind::Pg]).await?;
+    let restricted_cluster = MockCluster::new();
+    let restricted = grpc_runtime(&restricted_cluster, &[EngineKind::Pg]).await?;
     assert!(
       restricted
         .register_safe_point(
@@ -447,7 +473,8 @@ fn sql_runtime_env_owns_real_fts_and_partition_tools() {
 fn cancel_hub_and_gc_tick_are_protocol_neutral() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let runtime = runtime().await?;
+    let cluster = MockCluster::new();
+    let runtime = grpc_runtime(&cluster, &EngineKind::ALL).await?;
     let (hub, port_li) = runtime.cancel_hub(2);
     assert_eq!(hub.core_cnt(), 2);
     assert_eq!(port_li.len(), 2);

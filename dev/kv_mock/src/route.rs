@@ -1,8 +1,7 @@
 //! Region layout, cache warming and range routing of the mock cluster.
 
-use anydb_kv_proto::metapb;
-
 use anydb_kv::{LocalRegionCache, RegionMeta, Route};
+use anydb_kv_proto::metapb;
 
 use super::{MockCluster, MockRegion};
 

@@ -10,8 +10,10 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_kv::{CdcClient, CdcOp, CdcPollReq, CdcPollResp, CdcSource, KeyspaceCodec, KvError, TxnCfg};
-use anydb_kv_mock::{begin_mock, MockCluster};
+use anydb_kv::{
+  CdcClient, CdcOp, CdcPollReq, CdcPollResp, CdcSource, KeyspaceCodec, KvError, TxnCfg,
+};
+use anydb_kv_mock::{MockCluster, begin_mock};
 use anydb_kv_proto::cdcpb;
 use anydb_tuple::encode_i64;
 use hio::MockRuntime;

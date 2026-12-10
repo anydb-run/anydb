@@ -13,7 +13,7 @@ use anydb_catalog::{
 };
 use anydb_ddl::Error as DdlError;
 use anydb_index::Error as IndexError;
-use anydb_kv::{KvError};
+use anydb_kv::KvError;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{Error as StoreError, SqlTxn, SqlTxnCfg};
 use hio_sync::{AbortSource, AbortToken};

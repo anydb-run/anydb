@@ -1,5 +1,6 @@
 //! Tenant-plane login routing and durable connection admission.
 
+mod support;
 use std::{
   error,
   rc::Rc,
@@ -10,6 +11,7 @@ use anydb_base::{
   AuthCredential, EngineKind, Error as BaseError, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
+use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EngineCtx, PgTenantAuth};
 use anydb_pg_proto::AuthLookup;
 use anydb_runtime::AnyDbConfig;
@@ -18,7 +20,10 @@ use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn lookup(auth: &PgTenantAuth, req: &EngineLoginReq<'_>) -> Result<AuthLookup, BaseError> {
+async fn lookup(
+  auth: &PgTenantAuth<MockTiKvClient>,
+  req: &EngineLoginReq<'_>,
+) -> Result<AuthLookup, BaseError> {
   let abort = AbortSource::new();
   let token = abort.token();
   auth.resolve_auth(req, TimeoutBudget::empty(), &token).await
@@ -42,8 +47,10 @@ fn login_req<'a>(
 }
 
 /// Builds one mock engine with the `acme` tenant capped at `max_conn`.
-async fn capped_engine(max_conn: u32) -> Result<Rc<EngineCtx>, Box<dyn error::Error>> {
-  let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+async fn capped_engine(
+  max_conn: u32,
+) -> Result<Rc<EngineCtx<MockTiKvClient>>, Box<dyn error::Error>> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (tenant, ..) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
@@ -57,7 +64,7 @@ async fn capped_engine(max_conn: u32) -> Result<Rc<EngineCtx>, Box<dyn error::Er
 fn login_route_selects_the_expected_tenant() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -92,7 +99,7 @@ fn login_route_selects_the_expected_tenant() -> TestResult {
 fn unknown_tenant_is_rejected_with_28000() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -110,7 +117,7 @@ fn unknown_tenant_is_rejected_with_28000() -> TestResult {
 fn non_login_role_is_rejected() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (tenant, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -177,7 +184,7 @@ fn connection_slot_respects_the_tenant_cap() -> TestResult {
 fn zero_role_conn_limit_denies_every_login() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (_tenant, _database, mut role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;

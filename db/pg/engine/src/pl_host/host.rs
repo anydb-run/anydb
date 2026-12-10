@@ -12,7 +12,7 @@ use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::DataRow;
 use anydb_expr::EvalEffect;
-use anydb_kv::{KvBackend, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
 use anydb_pg_proto::{PgResult, pg_error};
@@ -44,7 +44,7 @@ use crate::{
 };
 
 /// Inputs copied from one session or bridge context to build a live host.
-pub(crate) struct HostReq<B: KvClient = KvBackend> {
+pub(crate) struct HostReq<B: KvClient = TiKvClient> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: SessionIdentity,
   pub(crate) login_role_name: String,
@@ -115,7 +115,7 @@ pub(crate) struct SpMark {
 }
 
 /// Live PL/pgSQL, trigger and SQL-routine execution host.
-pub(crate) struct EmbedRoutineHost<B: KvClient = KvBackend> {
+pub(crate) struct EmbedRoutineHost<B: KvClient = TiKvClient> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: SessionIdentity,
   pub(crate) login_role_name: String,

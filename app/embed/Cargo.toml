@@ -16,14 +16,6 @@ workspace = true
 [features]
 default = ["all"]
 all = ["pg", "mariadb", "oracle", "valkey", "builtin_all", "pg_abi"]
-# Deterministic in-process TiKV/PD simulator. The daemon disables defaults, so
-# release builds of `anydb_srv` never compile the mock cluster.
-mock = [
-  "anydb_runtime/mock",
-  "anydb_pg_engine?/mock",
-  "anydb_mariadb_server?/mock",
-  "anydb_valkey_server?/mock"
-]
 # Protocol-neutral SQL base shared by the PostgreSQL, MariaDB and Oracle
 # executors. PostgreSQL-only crates stay behind `pg`, so the other engines never
 # link a ghost dependency.
@@ -69,7 +61,8 @@ anydb_autoid.workspace = true
 anydb_catalog.workspace = true
 anydb_cdc.workspace = true
 anydb_ddl.workspace = true
-anydb_kv = { workspace = true, features = ["mock"] }
+anydb_kv_mock.workspace = true
+anydb_runtime_mock.workspace = true
 anydb_kv_proto.workspace = true
 anydb_mariadb_proto.workspace = true
 anydb_net.workspace = true
@@ -89,7 +82,6 @@ path = "tests/config_test.rs"
 [[test]]
 name = "core_cluster_runtime_test"
 path = "tests/core_cluster_runtime_test.rs"
-required-features = ["mock"]
 
 [[test]]
 name = "engine_module_test"

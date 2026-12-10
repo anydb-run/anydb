@@ -98,6 +98,13 @@ impl AnyDbBuilder {
     self
   }
 
+  /// Configured instance options.
+  #[inline]
+  #[must_use]
+  pub fn cfg(&self) -> &AnyDbConfig {
+    &self.cfg
+  }
+
   /// Boots the [`AnyDbInstance`] with the configured plugins and native ABI directories.
   ///
   /// # Errors
@@ -105,6 +112,33 @@ impl AnyDbBuilder {
   /// Returns a configuration, topology, catalog, plugin or watcher failure.
   pub async fn build(self) -> Result<AnyDbInstance> {
     AnyDbInstance::build_with_plugin_set(self.cfg, &self.plugin_set).await
+  }
+
+  /// Boots the instance over an already built engine.
+  ///
+  /// The configured plugin set is applied to the injected engine, so an
+  /// embedded or test caller keeps the same extension surface as [`Self::build`]
+  /// without connecting to PD.
+  ///
+  /// # Errors
+  ///
+  /// Returns a configuration, topology, catalog, plugin or watcher failure.
+  pub async fn build_with_engine<B: KvClient, S: CdcFeedSpi, G: GcPd>(
+    self,
+    engine: EngineCtx<B>,
+    cdc_start_ts: Tso,
+    cdc_factory: Option<CdcFactory<B, S>>,
+    gc: Option<Rc<G>>,
+  ) -> Result<AnyDbInstance<B, S, G>> {
+    AnyDbInstance::from_engine(
+      self.cfg,
+      engine,
+      &self.plugin_set,
+      cdc_start_ts,
+      cdc_factory,
+      gc,
+    )
+    .await
   }
 }
 

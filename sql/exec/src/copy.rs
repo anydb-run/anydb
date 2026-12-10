@@ -8,7 +8,7 @@ use anydb_base::{
   SqlDecimal, SqlType, write_date, write_time,
 };
 use anydb_index::Handle;
-use anydb_kv::{TiKvClient, KvClient};
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_sql_dialect::SqlDialect;
 use anydb_store::{SqlTxn, TableStore};
 use hio::sync::Mutex;

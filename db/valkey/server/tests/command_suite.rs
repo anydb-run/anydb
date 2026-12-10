@@ -1,16 +1,15 @@
 //! RESP command dispatch, multi-tenant authentication and ACL enforcement.
 
 mod support;
-
 use anydb_base::{AuthCredential, DatabaseId, RoleId, TenantId};
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{AclPolicy, SessionControl, ValkeyServer, ValkeySession};
+use anydb_valkey_server::{AclPolicy, SessionControl, ValkeySession};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
 use support::{
   block_on,
-  snapshot::{auth, server},
+  snapshot::{MockServer, auth, server},
 };
 
 fn open_session() -> ValkeySession {
@@ -18,7 +17,7 @@ fn open_session() -> ValkeySession {
 }
 
 fn run(
-  server: &ValkeyServer,
+  server: &MockServer,
   session: &mut ValkeySession,
   arg_li: &[&str],
 ) -> (Vec<u8>, SessionControl) {
@@ -27,7 +26,7 @@ fn run(
 }
 
 fn run_owned(
-  server: &ValkeyServer,
+  server: &MockServer,
   session: &mut ValkeySession,
   arg_li: &[Vec<u8>],
 ) -> (Vec<u8>, SessionControl) {
@@ -77,7 +76,7 @@ fn ping_and_select_u64() {
 
 #[test]
 fn auth_supports_user_at_tenant_and_tenant_colon_password() {
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let mut session = open_session();
   let (out, control) = run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
   assert_eq!(out, b"+OK\r\n");
@@ -98,7 +97,7 @@ fn auth_supports_user_at_tenant_and_tenant_colon_password() {
 
 #[test]
 fn sni_routes_above_the_tenant_hint() {
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let mut session = open_session();
   session.is_tls = true;
   session.sni = Some(LocalHipStr::from("acme.example.com"));
@@ -110,7 +109,7 @@ fn sni_routes_above_the_tenant_hint() {
 
 #[test]
 fn acl_enforces_key_pattern_and_command_category() {
-  let server = ValkeyServer::with_auth(auth(&["~allowed:*", "+@read", "-@dangerous"]));
+  let server = MockServer::with_auth(auth(&["~allowed:*", "+@read", "-@dangerous"]));
   let mut session = open_session();
   let (out, _) = run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
   assert_eq!(out, b"+OK\r\n");
@@ -126,7 +125,7 @@ fn acl_enforces_key_pattern_and_command_category() {
 
 #[test]
 fn acl_administration_command_work() {
-  let server = ValkeyServer::with_auth(auth(&[]));
+  let server = MockServer::with_auth(auth(&[]));
   let mut session = open_session();
   let (out, _) = run(&server, &mut session, &["ACL", "WHOAMI"]);
   assert!(text(&out).starts_with("-NOAUTH"));

@@ -11,7 +11,7 @@ use std::{
 
 use anydb::{mariadb_server, module_desc};
 use anydb_base::{AuthCredential, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso};
-use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_mariadb_proto::{
   AuthPlugin, CLIENT_CONNECT_ATTRS, CLIENT_CONNECT_WITH_DB, CLIENT_DEPRECATE_EOF,
   CLIENT_PLUGIN_AUTH, CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA, CLIENT_PROTOCOL_41,
@@ -19,9 +19,7 @@ use anydb_mariadb_proto::{
   MAX_SCRAMBLE_LEN, OkPacket, PacketHeader, PacketSplitter, TextRow, mysql_native_password,
   sha1_digest,
 };
-use anydb_mariadb_server::{
-  MariaDbAuth, MariaDbAuthPlane, MariaDbTenantStore, core_cfg, engine::MariaDbEngine,
-};
+use anydb_mariadb_server::{MariaDbAuthPlane, MariaDbTenantStore, core_cfg, engine::MariaDbEngine};
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_tenant::{
   AclRecord, EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot,
@@ -246,7 +244,7 @@ fn auth_plane() -> MariaDbAuthPlane<MockTiKvClient> {
   let codec = cluster.codec("anydb").expect("keyspace");
   let store: MariaDbTenantStore<MockTiKvClient> =
     TiKvTenantStore::new(MockTiKvClient::new(cluster, codec));
-  MariaDbAuth::with_tikv_node(8, store, 1, 0).expect("auth plane")
+  MariaDbAuthPlane::<MockTiKvClient>::with_tikv_node(8, store, 1, 0).expect("auth plane")
 }
 
 #[hio::test]

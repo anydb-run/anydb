@@ -1,4 +1,4 @@
-//! Backend abstraction shared by the real TiKV client and the mock cluster.
+//! Backend abstraction shared by every KV client implementation.
 
 mod req;
 
@@ -173,7 +173,7 @@ pub trait KvClient: KvIdentity + KvTxnRpc {
   ///
   /// A real cluster detects lock loss through its transaction state and
   /// returns `None`, so the caller falls back to the local lock set. The
-  /// in-memory simulator consults its authoritative lock table and answers
+  /// deterministic simulator can consult its authoritative lock table and answer
   /// `Some(false)` once the lock is gone.
   fn server_holds_lock(&self, key: &[u8], start_ts: u64) -> Option<bool> {
     let _ = (key, start_ts);
@@ -330,4 +330,3 @@ impl ClusterBackend for TikvCluster {
   type Gc = PdClient;
   type Cdc = GrpcCdcSource;
 }
-

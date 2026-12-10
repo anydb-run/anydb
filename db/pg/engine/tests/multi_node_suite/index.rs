@@ -1,4 +1,7 @@
+use support::SimEngine;
+
 use super::*;
+use crate::support;
 
 #[test]
 fn hnsw_index_survives_catalog_reload() -> TestResult {
@@ -6,11 +9,11 @@ fn hnsw_index_survives_catalog_reload() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (tenant, db, role) = node_a
         .seed("vec_t", "vec_db", "vec_u", TimeoutCeiling::default())
         .await?;
-      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let auth = auth_lookup(tenant.clone(), db.clone(), role)
         .identity
         .clone();

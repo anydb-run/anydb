@@ -4,10 +4,12 @@
 //! through the shared executors, including correlated subqueries re-evaluated
 //! against each freshly locked row.
 
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
+mod support;
+use anydb_pg_engine::QueryOutcome;
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
+use support::MockInstance;
 
 type TestResult = Result<(), String>;
 
@@ -40,8 +42,8 @@ fn row_li(out: &QueryOutcome) -> Vec<Vec<String>> {
     .collect()
 }
 
-async fn instance() -> Result<AnyDbInstance, String> {
-  AnyDbInstance::new(AnyDbConfig::default())
+async fn instance() -> Result<MockInstance, String> {
+  support::new_instance(AnyDbConfig::default())
     .await
     .map_err(|error| error.to_string())
 }

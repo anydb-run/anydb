@@ -433,7 +433,7 @@ pub struct PartitionChild {
 }
 
 /// Pre-built KV HNSW index registration.
-pub(crate) struct HnswBuiltReq<B: KvClient = KvBackend> {
+pub(crate) struct HnswBuiltReq<B: KvClient = TiKvClient> {
   /// Owning table id.
   pub table_id: u64,
   /// Owning index id.

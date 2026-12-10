@@ -47,8 +47,8 @@ impl<B: KvClient> CoreKeyspaceSet<B> {
   /// Builds a set from views a caller already resolved.
   ///
   /// This is the pure injection seam: the caller owns keyspace resolution and
-  /// supplies one backend per enabled slot, so the runtime never probes the
-  /// storage enum for a simulator or a transport.
+  /// supplies one backend per enabled slot, so the runtime never probes for a
+  /// simulator or a transport.
   ///
   /// # Errors
   ///
@@ -247,7 +247,6 @@ fn fill_single(
     });
   }
 }
-
 
 /// Error raised when the mandatory control plane never resolved.
 fn missing_sys() -> Error {

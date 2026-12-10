@@ -1,9 +1,11 @@
 //! Multi-database catalog routing: `CREATE`/`DROP DATABASE`, the seeded
 //! compatibility `test` database and superuser session routing.
 
+mod support;
 use std::error;
 
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::QueryOutcome;
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -15,7 +17,7 @@ fn sql<T>(out: PgResult<T>) -> Result<T, Box<dyn error::Error>> {
 }
 
 async fn exec(
-  session: &mut anydb_pg_engine::SessionHandle,
+  session: &mut anydb_pg_engine::SessionHandle<MockTiKvClient>,
   statement: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   sql(session.execute(statement).await)
@@ -25,7 +27,7 @@ async fn exec(
 fn create_and_drop_database_route_superuser_sessions() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
 
     // The compatibility database SQLancer enters through must already exist.
     {
