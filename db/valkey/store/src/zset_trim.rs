@@ -2,10 +2,10 @@
 //!
 //! Range trimming resolves the affected index or primary-row range first, then
 //! removes every matched element through the same dual-index path as `ZREM`.
-//! `ZPOPMIN`/`ZPOPMAX` never materialize the adaptive tree, so a delayed-queue
-//! workload that only pushes and pops keeps the tree absent.
-
-use std::collections::VecDeque;
+//! The scanned sortable score is passed straight to the removal helper, so a
+//! trim never re-reads the primary rows it just indexed. `ZPOPMIN` walks the
+//! index forward and `ZPOPMAX` walks it backward, which keeps both pop ends
+//! bounded by the requested count instead of the container size.
 
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 
@@ -15,8 +15,10 @@ use crate::{
   store_ctx::MetaDst,
   zset::{
     ZItem, ZLexBound, ZSET_SWEEP_PAGE, ZScoreBound, zset_data_start, zset_index_decode,
-    zset_is_inline, zset_item_sort, zset_lex_range, zset_score_range, zset_sortable_decode,
+    zset_is_inline, zset_item_sort, zset_lex_range, zset_score_decode, zset_score_range,
+    zset_sortable_decode, zset_sortable_encode,
   },
+  zset_bound::{zset_lex_match, zset_rank_bounds, zset_score_bound_check, zset_score_match},
 };
 
 /// Borrowed state shared by one inline sorted-set trim.
@@ -35,7 +37,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     min: ZScoreBound,
     max: ZScoreBound,
   ) -> Result<u64> {
-    zset_trim_bound_check(min, max)?;
+    zset_score_bound_check(min, max)?;
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
@@ -43,33 +45,36 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     };
-    let removed = if zset_is_inline(&meta) {
-      self
-        .zset_trim_inline_score(
-          &TrimCtx {
-            txn: &txn,
-            view: &view,
-            key,
-            meta: &meta,
-          },
-          (min, max),
-          &mut mutation_li,
-        )
-        .await?
+    let ctx = TrimCtx {
+      txn: &txn,
+      view: &view,
+      key,
+      meta: &meta,
+    };
+    let (removed, rebalance) = if zset_is_inline(&meta) {
+      (
+        self
+          .zset_trim_inline_score(&ctx, (min, max), &mut mutation_li)
+          .await?,
+        false,
+      )
     } else {
       let Some((start, end)) = zset_score_range(self.tenant_id, self.db_id, meta.version, min, max)
       else {
         self.finish_txn(txn, mutation_li).await?;
         return Ok(0);
       };
-      let member_li = self
-        .zset_scan_index_member(&view, meta.version, &start, &end)
+      let scored_li = self
+        .zset_scan_index_scored(&view, meta.version, &start, &end)
         .await?;
       self
-        .zset_remove_external(&view, key, &meta, &member_li, &mut mutation_li)
+        .zset_remove_scored(&view, key, &meta, &scored_li, &mut mutation_li)
         .await?
     };
     self.finish_txn(txn, mutation_li).await?;
+    if rebalance {
+      self.zset_bct_rebalance(key).await?;
+    }
     Ok(removed)
   }
 
@@ -82,38 +87,42 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     };
-    let removed = if zset_is_inline(&meta) {
-      self
-        .zset_trim_inline_lex(
-          &TrimCtx {
-            txn: &txn,
-            view: &view,
-            key,
-            meta: &meta,
-          },
-          (min, max),
-          &mut mutation_li,
-        )
-        .await?
+    let ctx = TrimCtx {
+      txn: &txn,
+      view: &view,
+      key,
+      meta: &meta,
+    };
+    let (removed, rebalance) = if zset_is_inline(&meta) {
+      (
+        self
+          .zset_trim_inline_lex(&ctx, (min, max), &mut mutation_li)
+          .await?,
+        false,
+      )
     } else {
       let Some((start, end)) = zset_lex_range(self.tenant_id, self.db_id, meta.version, min, max)
       else {
         self.finish_txn(txn, mutation_li).await?;
         return Ok(0);
       };
-      let member_li = self
-        .zset_scan_data_member(&view, meta.version, &start, &end)
+      let scored_li = self
+        .zset_scan_data_scored(&view, meta.version, &start, &end)
         .await?;
       self
-        .zset_remove_external(&view, key, &meta, &member_li, &mut mutation_li)
+        .zset_remove_scored(&view, key, &meta, &scored_li, &mut mutation_li)
         .await?
     };
     self.finish_txn(txn, mutation_li).await?;
+    if rebalance {
+      self.zset_bct_rebalance(key).await?;
+    }
     Ok(removed)
   }
 
   /// `ZREMRANGEBYRANK`: removes every element inside the rank interval.
   pub async fn zremrangebyrank(&self, key: &[u8], start: i64, stop: i64) -> Result<u64> {
+    self.zset_bct_ensure(key).await?;
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
@@ -121,33 +130,39 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     };
-    let removed = if zset_is_inline(&meta) {
-      self
-        .zset_trim_inline_rank(
-          &TrimCtx {
-            txn: &txn,
-            view: &view,
-            key,
-            meta: &meta,
-          },
-          (start, stop),
-          &mut mutation_li,
-        )
-        .await?
+    let ctx = TrimCtx {
+      txn: &txn,
+      view: &view,
+      key,
+      meta: &meta,
+    };
+    let (removed, rebalance) = if zset_is_inline(&meta) {
+      (
+        self
+          .zset_trim_inline_rank(&ctx, (start, stop), &mut mutation_li)
+          .await?,
+        false,
+      )
     } else {
       let (item_li, meta) = self
-        .zset_range_index(&view, key, &meta, (start, stop, false), &mut mutation_li)
+        .zset_range_index(&view, &meta, (start, stop, false))
         .await?;
       if item_li.is_empty() {
-        0
+        (0, false)
       } else {
-        let member_li: Vec<Vec<u8>> = item_li.into_iter().map(|item| item.member).collect();
+        let scored_li: Vec<(u64, Vec<u8>)> = item_li
+          .into_iter()
+          .map(|item| (zset_sortable_encode(item.score), item.member))
+          .collect();
         self
-          .zset_remove_external(&view, key, &meta, &member_li, &mut mutation_li)
+          .zset_remove_scored(&view, key, &meta, &scored_li, &mut mutation_li)
           .await?
       }
     };
     self.finish_txn(txn, mutation_li).await?;
+    if rebalance {
+      self.zset_bct_rebalance(key).await?;
+    }
     Ok(removed)
   }
 
@@ -178,49 +193,130 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(Vec::new());
     }
-    let (popped_li, kept_li) = if zset_is_inline(&meta) {
-      let mut item_li = self.zset_item_li(&view, &meta).await?;
-      zset_item_sort(&mut item_li);
-      let tail = zset_split_tail(item_li, cnt, max);
-      let mut popped = tail.0;
-      if max {
-        popped.reverse();
-      }
-      (popped, tail.1)
-    } else {
-      let mut popped = if max {
-        self.zset_tail_item_li(&view, &meta, cnt).await?
-      } else {
-        self.zset_head_item_li(&view, &meta, cnt).await?
+    let (popped_li, rebalance) = self
+      .zset_pop_limited(
+        &TrimCtx {
+          txn: &txn,
+          view: &view,
+          key,
+          meta: &meta,
+        },
+        (cnt, max),
+        &mut mutation_li,
+      )
+      .await?;
+    self.finish_txn(txn, mutation_li).await?;
+    if rebalance {
+      self.zset_bct_rebalance(key).await?;
+    }
+    Ok(popped_li)
+  }
+
+  /// `ZMPOP`: pops from the first non-empty key of a list.
+  pub async fn zmpop(
+    &self,
+    key_li: &[Vec<u8>],
+    min: bool,
+    count: Option<i64>,
+  ) -> Result<Option<(Vec<u8>, Vec<ZItem>)>> {
+    let raw_cnt = count.unwrap_or(1);
+    if raw_cnt < 0 {
+      return Err(Error::BadCount);
+    }
+    let cnt = usize::try_from(raw_cnt).unwrap_or(usize::MAX);
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let mut mutation_li = Vec::new();
+    let meta_li = self
+      .zset_load_key_li(&view, key_li, &mut mutation_li)
+      .await?;
+    let mut popped = None;
+    let mut rebalance = false;
+    for (key, slot) in key_li.iter().zip(meta_li) {
+      let Some(meta) = slot else {
+        continue;
       };
+      if self.zset_card_view(&view, &meta).await? == 0 {
+        continue;
+      }
+      let (item_li, needs_fix) = self
+        .zset_pop_limited(
+          &TrimCtx {
+            txn: &txn,
+            view: &view,
+            key,
+            meta: &meta,
+          },
+          (cnt, !min),
+          &mut mutation_li,
+        )
+        .await?;
+      rebalance = needs_fix;
+      if !item_li.is_empty() {
+        popped = Some((key.clone(), item_li));
+        break;
+      }
+    }
+    self.finish_txn(txn, mutation_li).await?;
+    if rebalance && let Some((key, _)) = &popped {
+      self.zset_bct_rebalance(key).await?;
+    }
+    Ok(popped)
+  }
+
+  /// Pops up to `cnt` elements from one already loaded sorted set.
+  async fn zset_pop_limited(
+    &self,
+    ctx: &TrimCtx<'_, '_, B>,
+    span: (usize, bool),
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<(Vec<ZItem>, bool)> {
+    let (cnt, max) = span;
+    let TrimCtx {
+      txn,
+      view,
+      key,
+      meta,
+    } = *ctx;
+    if zset_is_inline(meta) {
+      let mut item_li = self.zset_item_li(view, meta).await?;
+      zset_item_sort(&mut item_li);
+      let (mut popped, kept) = zset_split_tail(item_li, cnt, max);
       if max {
         popped.reverse();
       }
-      (popped, Vec::new())
-    };
-    if zset_is_inline(&meta) {
-      if !popped_li.is_empty() {
+      if !popped.is_empty() {
         self
           .zset_store(
-            &txn,
+            txn,
             key,
             MetaDst {
-              old: Some(&meta),
+              old: Some(meta),
               expire_at_ms: meta.expire_at_ms,
             },
-            kept_li,
-            &mut mutation_li,
+            kept,
+            mutation_li,
           )
           .await?;
       }
-    } else if !popped_li.is_empty() {
-      let member_li: Vec<Vec<u8>> = popped_li.iter().map(|item| item.member.clone()).collect();
-      self
-        .zset_remove_external(&view, key, &meta, &member_li, &mut mutation_li)
-        .await?;
+      return Ok((popped, false));
     }
-    self.finish_txn(txn, mutation_li).await?;
-    Ok(popped_li)
+    let popped = if max {
+      self.zset_top_item_li(view, meta, cnt).await?
+    } else {
+      self.zset_head_item_li(view, meta, cnt).await?
+    };
+    if popped.is_empty() {
+      return Ok((popped, false));
+    }
+    let scored_li: Vec<(u64, Vec<u8>)> = popped
+      .iter()
+      .map(|item| (zset_sortable_encode(item.score), item.member.clone()))
+      .collect();
+    let (_, rebalance) = self
+      .zset_remove_scored(view, key, meta, &scored_li, mutation_li)
+      .await?;
+    Ok((popped, rebalance))
   }
 
   async fn zset_trim_inline_score(
@@ -234,7 +330,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let total = item_li.len();
     let kept: Vec<ZItem> = item_li
       .into_iter()
-      .filter(|item| !zset_score_in(item.score, min, max))
+      .filter(|item| !zset_score_match(item.score, min, max))
       .collect();
     let removed = u64::try_from(total - kept.len()).map_err(|_| Error::TooLarge)?;
     if removed > 0 {
@@ -265,7 +361,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let total = item_li.len();
     let kept: Vec<ZItem> = item_li
       .into_iter()
-      .filter(|item| !zset_lex_in(&item.member, min, max))
+      .filter(|item| !zset_lex_match(&item.member, min, max))
       .collect();
     let removed = u64::try_from(total - kept.len()).map_err(|_| Error::TooLarge)?;
     if removed > 0 {
@@ -295,7 +391,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let mut item_li = self.zset_item_li(ctx.view, ctx.meta).await?;
     zset_item_sort(&mut item_li);
     let card = u64::try_from(item_li.len()).map_err(|_| Error::TooLarge)?;
-    let Some((first, last)) = zset_trim_bounds(start, stop, card) else {
+    let Some((first, last)) = zset_rank_bounds(start, stop, card) else {
       return Ok(0);
     };
     let begin = usize::try_from(first).map_err(|_| Error::TooLarge)?;
@@ -318,14 +414,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(removed)
   }
 
-  /// Scans index rows in one range and returns their members.
-  async fn zset_scan_index_member(
+  /// Scans index rows in one range and returns their sortable scores.
+  async fn zset_scan_index_scored(
     &self,
     view: &View<'_, B>,
     version: u64,
     start: &[u8],
     end: &[u8],
-  ) -> Result<Vec<Vec<u8>>> {
+  ) -> Result<Vec<(u64, Vec<u8>)>> {
     if start >= end {
       return Ok(Vec::new());
     }
@@ -339,8 +435,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       let page_len = pair_li.len();
       for (row_key, _) in pair_li {
-        let (_, member) = zset_index_decode(&prefix, &row_key)?;
-        out.push(member);
+        let (sortable, member) = zset_index_decode(&prefix, &row_key)?;
+        out.push((sortable, member));
         cursor = row_key;
         cursor.push(0);
       }
@@ -351,14 +447,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(out)
   }
 
-  /// Scans primary rows in one range and returns their member bytes.
-  async fn zset_scan_data_member(
+  /// Scans primary rows in one range and returns their stored sortable score.
+  async fn zset_scan_data_scored(
     &self,
     view: &View<'_, B>,
     version: u64,
     start: &[u8],
     end: &[u8],
-  ) -> Result<Vec<Vec<u8>>> {
+  ) -> Result<Vec<(u64, Vec<u8>)>> {
     if start >= end {
       return Ok(Vec::new());
     }
@@ -371,12 +467,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         break;
       }
       let page_len = pair_li.len();
-      for (row_key, _) in pair_li {
+      for (row_key, value) in pair_li {
         let member = row_key
           .strip_prefix(prefix.as_slice())
           .ok_or(Error::CorruptZSet)?
           .to_vec();
-        out.push(member);
+        let score = zset_score_decode(&value)?;
+        out.push((zset_sortable_encode(score), member));
         cursor = row_key;
         cursor.push(0);
       }
@@ -387,6 +484,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(out)
   }
 
+  /// Streams `count` index elements from the lowest score upwards.
   async fn zset_head_item_li(
     &self,
     view: &View<'_, B>,
@@ -406,7 +504,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         let (sortable, member) = zset_index_decode(&start, &row_key)?;
         out.push(ZItem::new(zset_sortable_decode(sortable), member));
         if out.len() >= cnt {
-          break;
+          return Ok(out);
         }
         cursor = row_key;
         cursor.push(0);
@@ -418,35 +516,41 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(out)
   }
 
-  async fn zset_tail_item_li(
+  /// Streams `count` index elements from the highest score downwards.
+  ///
+  /// The reverse scan starts at the exclusive end of the index, so the work is
+  /// bounded by the requested count instead of the container cardinality.
+  async fn zset_top_item_li(
     &self,
     view: &View<'_, B>,
     meta: &ValkeyMeta,
     cnt: usize,
   ) -> Result<Vec<ZItem>> {
     let (start, end) = self.zset_index_range(meta.version);
-    let mut cursor = start.clone();
-    let mut ring: VecDeque<ZItem> = VecDeque::new();
-    loop {
-      let pair_li = self.view_scan(view, &cursor, &end, ZSET_SWEEP_PAGE).await?;
+    let mut cursor = end;
+    let mut out = Vec::new();
+    while out.len() < cnt {
+      let pair_li = self
+        .view_scan_reverse(view, &start, &cursor, ZSET_SWEEP_PAGE)
+        .await?;
       if pair_li.is_empty() {
         break;
       }
       let page_len = pair_li.len();
+      let next_cursor = pair_li.last().map(|(row_key, _)| row_key.clone());
       for (row_key, _) in pair_li {
         let (sortable, member) = zset_index_decode(&start, &row_key)?;
-        if ring.len() >= cnt {
-          ring.pop_front();
+        out.push(ZItem::new(zset_sortable_decode(sortable), member));
+        if out.len() >= cnt {
+          return Ok(out);
         }
-        ring.push_back(ZItem::new(zset_sortable_decode(sortable), member));
-        cursor = row_key;
-        cursor.push(0);
       }
       if page_len < ZSET_SWEEP_PAGE as usize {
         break;
       }
+      cursor = next_cursor.ok_or(Error::CorruptZSet)?;
     }
-    Ok(ring.into_iter().collect())
+    Ok(out)
   }
 }
 
@@ -460,70 +564,4 @@ fn zset_split_tail(mut item_li: Vec<ZItem>, cnt: usize, max: bool) -> (Vec<ZItem
     let popped: Vec<ZItem> = item_li.drain(..take).collect();
     (popped, item_li)
   }
-}
-
-/// Normalizes one inclusive rank interval against the current cardinality.
-fn zset_trim_bounds(start: i64, stop: i64, card: u64) -> Option<(u64, u64)> {
-  if card == 0 {
-    return None;
-  }
-  let card_i = i128::from(card);
-  let mut first = i128::from(start);
-  let mut last = i128::from(stop);
-  if first < 0 {
-    first = first.saturating_add(card_i);
-  }
-  if last < 0 {
-    last = last.saturating_add(card_i);
-  }
-  first = first.max(0);
-  last = last.min(card_i.saturating_sub(1));
-  if first > last || first >= card_i {
-    return None;
-  }
-  Some((u64::try_from(first).ok()?, u64::try_from(last).ok()?))
-}
-
-/// Validates score bounds before a trim starts.
-fn zset_trim_bound_check(min: ZScoreBound, max: ZScoreBound) -> Result<()> {
-  for bound in [min, max] {
-    if let ZScoreBound::Incl(value) | ZScoreBound::Excl(value) = bound
-      && value.is_nan()
-    {
-      return Err(Error::BadFloat);
-    }
-  }
-  Ok(())
-}
-
-fn zset_score_in(score: f64, min: ZScoreBound, max: ZScoreBound) -> bool {
-  let lower = match min {
-    ZScoreBound::NegInf => true,
-    ZScoreBound::PosInf => false,
-    ZScoreBound::Incl(value) => score >= value,
-    ZScoreBound::Excl(value) => score > value,
-  };
-  let upper = match max {
-    ZScoreBound::PosInf => true,
-    ZScoreBound::NegInf => false,
-    ZScoreBound::Incl(value) => score <= value,
-    ZScoreBound::Excl(value) => score < value,
-  };
-  lower && upper
-}
-
-fn zset_lex_in(member: &[u8], min: &ZLexBound, max: &ZLexBound) -> bool {
-  let lower = match min {
-    ZLexBound::NegInf => true,
-    ZLexBound::PosInf => false,
-    ZLexBound::Incl(value) => member >= value.as_slice(),
-    ZLexBound::Excl(value) => member > value.as_slice(),
-  };
-  let upper = match max {
-    ZLexBound::PosInf => true,
-    ZLexBound::NegInf => false,
-    ZLexBound::Incl(value) => member <= value.as_slice(),
-    ZLexBound::Excl(value) => member < value.as_slice(),
-  };
-  lower && upper
 }

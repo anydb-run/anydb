@@ -12,7 +12,7 @@ use anydb_valkey_store::{
   ADAPTIVE_COUNTER_SHARD_CNT, ADAPTIVE_COUNTER_SPLIT_THRESHOLD, AdaptiveCounter, COUNTER_SHARD_CNT,
   CounterDelta, CounterPlan, KeyValue, ONE_PC_MAX_MUTATION_CNT, ValkeyKeyspace, ValkeyMeta,
   ValkeyStore, ValkeyType, ZAddCfg, ZItem, counter_shard_of, counter_slot_key, decode_meta,
-  encode_meta, meta_key,
+  encode_meta, hash_meta_empty, meta_key, zset_meta_empty,
 };
 
 thread_local! {
@@ -94,6 +94,11 @@ impl Fixture {
     meta.encoding = 1;
     meta.len_mode = 1;
     meta.exact_len = -1;
+    meta.ext_header = match kind {
+      ValkeyType::Hash => hash_meta_empty(),
+      ValkeyType::ZSet => zset_meta_empty(),
+      _ => Vec::new(),
+    };
     let mut write_li = vec![(
       self.keyspace.pack(&meta_key(tenant(), db(), key)),
       Some(encode_meta(&meta).unwrap()),
@@ -117,6 +122,11 @@ impl Fixture {
     meta.encoding = 1;
     meta.len_mode = 0;
     meta.exact_len = len;
+    meta.ext_header = match kind {
+      ValkeyType::Hash => hash_meta_empty(),
+      ValkeyType::ZSet => zset_meta_empty(),
+      _ => Vec::new(),
+    };
     let write_li = vec![(
       self.keyspace.pack(&meta_key(tenant(), db(), key)),
       Some(encode_meta(&meta).unwrap()),

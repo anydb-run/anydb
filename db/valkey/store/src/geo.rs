@@ -24,7 +24,7 @@ const GEO_STEP: u64 = 26;
 /// Number of cells per axis.
 const GEO_CELL_CNT: u64 = 1 << GEO_STEP;
 /// Earth radius in meters used by the haversine formula.
-const EARTH_RADIUS_M: f64 = 6_372_797.560_856;
+pub(crate) const EARTH_RADIUS_M: f64 = 6_372_797.560_856;
 /// Standard geohash alphabet.
 const GEO_ALPHABET: &[u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz";
 /// Meters in one mile.
@@ -241,7 +241,7 @@ pub(crate) fn geo_lat_distance(lat1: f64, lat2: f64) -> f64 {
 }
 
 /// Maps one coordinate onto a fixed-point cell index.
-fn geo_step_offset(value: f64, min: f64, max: f64) -> u64 {
+pub(crate) fn geo_step_offset(value: f64, min: f64, max: f64) -> u64 {
   let scale = GEO_CELL_CNT as f64;
   let offset = ((value - min) / (max - min) * scale).floor();
   if offset <= 0.0 {
@@ -260,7 +260,7 @@ fn geo_cell_center(offset: u64, min: f64, max: f64) -> f64 {
 }
 
 /// Interleaves latitude bits in even positions and longitude bits in odd.
-fn geo_interleave(lat: u64, lon: u64) -> u64 {
+pub(crate) fn geo_interleave(lat: u64, lon: u64) -> u64 {
   let mut bits = 0_u64;
   for step in 0..GEO_STEP {
     bits |= ((lat >> step) & 1) << (2 * step);
@@ -270,7 +270,7 @@ fn geo_interleave(lat: u64, lon: u64) -> u64 {
 }
 
 /// Splits an interleaved geohash into its latitude and longitude parts.
-fn geo_deinterleave(bits: u64) -> (u64, u64) {
+pub(crate) fn geo_deinterleave(bits: u64) -> (u64, u64) {
   let mut lat = 0_u64;
   let mut lon = 0_u64;
   for step in 0..GEO_STEP {

@@ -8,7 +8,6 @@
 //! distinct members; a negative `SRANDMEMBER` count repeats with replacement.
 
 use anydb_kv::KvClient;
-use ihash::HashSet;
 
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore,
@@ -27,12 +26,8 @@ pub const SSCAN_MAX_COUNT: usize = 4_096;
 const SSCAN_WORK_FACTOR: usize = 10;
 /// Largest negative repeat count accepted by one `SRANDMEMBER`.
 const SRANDMEMBER_MAX: u64 = 1_000_000;
-/// External sets at or below this cardinality are sampled from a full load.
-const SAMPLE_LOAD_MAX: usize = 64;
-/// Extra random `Seek` attempts per requested distinct member.
-const SAMPLE_ATTEMPT_FACTOR: usize = 8;
-/// Fixed random `Seek` attempts granted before the full-load fallback.
-const SAMPLE_ATTEMPT_BASE: usize = 64;
+/// Members fetched by one page of a random-cursor sample.
+const SAMPLE_PAGE: usize = 1_024;
 
 /// Opaque `SSCAN` cursor built from the last examined member.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -273,45 +268,63 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if take == 0 {
       return Ok(Vec::new());
     }
-    if card <= SAMPLE_LOAD_MAX || take >= card {
-      return self.set_sample_load(view, meta, take, state).await;
+    if take >= card {
+      // The reply itself is bounded by the cardinality, so reading every
+      // member is output-bound rather than a sampling fallback.
+      let mut live = self.set_member_li(view, meta).await?;
+      partial_shuffle(&mut live, take, state);
+      return Ok(live);
     }
+    // One random cursor on the uniformly ranked sampling index reaches a
+    // random rank; a contiguous block of index rows is then a uniform sample
+    // of distinct members and costs one bounded scan per page.
+    let rank = rand_next(state).to_be_bytes();
+    let begin = self.set_index_seek_of(meta.version, &rank);
+    let end = self.set_index_end_of(meta.version);
     let mut out = Vec::with_capacity(take);
-    let mut seen: HashSet<Vec<u8>> = HashSet::default();
-    let max_attempt = take
-      .saturating_mul(SAMPLE_ATTEMPT_FACTOR)
-      .saturating_add(SAMPLE_ATTEMPT_BASE);
-    let mut attempt = 0_usize;
-    while out.len() < take && attempt < max_attempt {
-      attempt += 1;
-      match self.set_seek_one(view, meta, state).await? {
-        Some(member) => {
-          if seen.insert(member.clone()) {
-            out.push(member);
-          }
-        }
-        None => break,
-      }
-    }
+    self
+      .set_sample_index_scan(view, &begin, &end, take, &mut out)
+      .await?;
     if out.len() < take {
-      return self.set_sample_load(view, meta, take, state).await;
+      let start = self.set_index_start_of(meta.version);
+      self
+        .set_sample_index_scan(view, &start, &end, take - out.len(), &mut out)
+        .await?;
     }
     Ok(out)
   }
 
-  /// Loads every external member and keeps a uniform partial shuffle.
-  async fn set_sample_load(
+  /// Streams distinct members out of one sampling-index range.
+  async fn set_sample_index_scan(
     &self,
     view: &View<'_, B>,
-    meta: &ValkeyMeta,
+    begin: &[u8],
+    end: &[u8],
     take: usize,
-    state: &mut u64,
-  ) -> Result<Vec<Vec<u8>>> {
-    let mut live = self.set_member_li(view, meta).await?;
-    let take = take.min(live.len());
-    partial_shuffle(&mut live, take, state);
-    live.truncate(take);
-    Ok(live)
+    out: &mut Vec<Vec<u8>>,
+  ) -> Result<()> {
+    let mut cursor = begin.to_vec();
+    while out.len() < take {
+      let need = (take - out.len()).min(SAMPLE_PAGE);
+      let need = u32::try_from(need).unwrap_or(u32::MAX);
+      let pair_li = self.view_scan(view, &cursor, end, need).await?;
+      if pair_li.is_empty() {
+        break;
+      }
+      let page_len = pair_li.len();
+      for (row_key, member) in pair_li {
+        cursor = row_key;
+        cursor.push(0);
+        out.push(member);
+        if out.len() >= take {
+          return Ok(());
+        }
+      }
+      if page_len < usize::try_from(need).unwrap_or(usize::MAX) {
+        break;
+      }
+    }
+    Ok(())
   }
 
   /// Draws `take` members with replacement.

@@ -18,6 +18,7 @@ anydb_base.workspace = true
 anydb_ddl.workspace = true
 anydb_frame.workspace = true
 anydb_kv.workspace = true
+anydb_tuple.workspace = true
 ihash.workspace = true
 thiserror = "2.0.21"
 zerocopy.workspace = true

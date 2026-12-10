@@ -10,10 +10,16 @@ use anydb_kv::{KvClient, MutationEntry};
 use ihash::HashMap;
 
 use crate::{
-  Error, Result, ValkeyStore,
+  Error, Result, ValkeyMeta, ValkeyStore,
   store::View,
-  zset::{ZAggregate, ZItem, zset_item_sort},
+  zset::{
+    ZAggregate, ZItem, zset_data_end, zset_data_start, zset_inline_decode, zset_is_inline,
+    zset_item_sort,
+  },
 };
+
+/// Largest member batch submitted to one membership probe.
+const ZSET_BATCH_MAX: usize = 1_024;
 
 /// Algebra operation selected by one command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +65,143 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self
       .zset_algebra_read(key_li, &[], ZAggregate::Sum, ZSetOp::Diff)
       .await
+  }
+
+  /// `ZINTERCARD`: intersection cardinality, capped by `limit` when non-zero.
+  ///
+  /// The smallest source is streamed in bounded batches and the count stops as
+  /// soon as the requested limit is reached.
+  pub async fn zintercard(&self, key_li: &[Vec<u8>], limit: usize) -> Result<u64> {
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let mut mutation_li = Vec::new();
+    let meta_li = self
+      .zset_load_key_li(&view, key_li, &mut mutation_li)
+      .await?;
+    let cnt = self.zset_intersect_card(&view, &meta_li, limit).await?;
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(cnt)
+  }
+
+  async fn zset_intersect_card(
+    &self,
+    view: &View<'_, B>,
+    meta_li: &[Option<ValkeyMeta>],
+    limit: usize,
+  ) -> Result<u64> {
+    let mut live_li = Vec::with_capacity(meta_li.len());
+    for slot in meta_li {
+      let Some(meta) = slot else {
+        return Ok(0);
+      };
+      live_li.push(meta);
+    }
+    if live_li.is_empty() {
+      return Ok(0);
+    }
+    let mut best = 0_usize;
+    let mut best_card = u64::MAX;
+    for (idx, meta) in live_li.iter().enumerate() {
+      let card = self.zset_card_view(view, meta).await?;
+      if card == 0 {
+        return Ok(0);
+      }
+      if card < best_card {
+        best = idx;
+        best_card = card;
+      }
+    }
+    let cap = if limit == 0 {
+      u64::MAX
+    } else {
+      u64::try_from(limit).unwrap_or(u64::MAX)
+    };
+    let base = live_li[best];
+    let other_li: Vec<&ValkeyMeta> = live_li
+      .iter()
+      .enumerate()
+      .filter(|(idx, _)| *idx != best)
+      .map(|(_, meta)| *meta)
+      .collect();
+    let mut cnt = 0_u64;
+    if zset_is_inline(base) {
+      let member_li: Vec<Vec<u8>> = zset_inline_decode(&base.ext_header)?
+        .into_iter()
+        .map(|item| item.member)
+        .collect();
+      for batch in member_li.chunks(ZSET_BATCH_MAX) {
+        cnt = cnt.saturating_add(
+          self
+            .zset_count_member_batch(view, &other_li, batch.to_vec())
+            .await?,
+        );
+        if cnt >= cap {
+          return Ok(cap);
+        }
+      }
+      return Ok(cnt);
+    }
+    let (start, end) = (
+      zset_data_start(self.tenant_id, self.db_id, base.version),
+      zset_data_end(self.tenant_id, self.db_id, base.version),
+    );
+    let prefix = start.clone();
+    let mut cursor = start;
+    while cursor.as_slice() < end.as_slice() {
+      let pair_li = self
+        .view_scan(view, &cursor, &end, ZSET_BATCH_MAX as u32)
+        .await?;
+      if pair_li.is_empty() {
+        return Ok(cnt);
+      }
+      let page_len = pair_li.len();
+      let mut batch_li = Vec::with_capacity(page_len);
+      for (row_key, _) in pair_li {
+        batch_li.push(
+          row_key
+            .strip_prefix(prefix.as_slice())
+            .ok_or(Error::CorruptZSet)?
+            .to_vec(),
+        );
+        cursor = row_key;
+        cursor.push(0);
+      }
+      cnt = cnt.saturating_add(
+        self
+          .zset_count_member_batch(view, &other_li, batch_li)
+          .await?,
+      );
+      if cnt >= cap {
+        return Ok(cap);
+      }
+      if page_len < ZSET_BATCH_MAX {
+        return Ok(cnt);
+      }
+    }
+    Ok(cnt)
+  }
+
+  async fn zset_count_member_batch(
+    &self,
+    view: &View<'_, B>,
+    other_li: &[&ValkeyMeta],
+    mut member_li: Vec<Vec<u8>>,
+  ) -> Result<u64> {
+    for meta in other_li {
+      if member_li.is_empty() {
+        break;
+      }
+      let exists_li = self
+        .zset_member_exists_li(view, meta.version, &member_li)
+        .await?;
+      member_li = member_li
+        .into_iter()
+        .zip(exists_li)
+        .filter(|(_, exists)| *exists)
+        .map(|(member, _)| member)
+        .collect();
+    }
+    u64::try_from(member_li.len()).map_err(|_| Error::TooLarge)
   }
 
   /// `ZUNIONSTORE`: replaces `dst` with the weighted union and returns its size.

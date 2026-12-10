@@ -12,9 +12,10 @@ use ihash::HashSet;
 use crate::{
   Error, Result, ValkeyStore,
   hash::{
-    HashField, HashViewCtx, field_index, hash_has_ttl, hash_inline_decode, hash_inline_live,
-    hash_is_inline, hash_live, unique_field_li,
+    HashField, HashViewCtx, field_position, field_position_map, hash_inline_decode,
+    hash_inline_live, hash_is_inline, hash_live, hash_row_expire, unique_field_li,
   },
+  hash_meta::hash_meta_decode,
   key::KeyValue,
   number::{format_float, normalize_zero, parse_f64, parse_i64},
   store::{View, pair_last_index_li},
@@ -177,8 +178,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           _ => None,
         });
       }
+      let position_map = field_position_map(&unique_li);
       for field in field_li {
-        let idx = field_index(&unique_li, field)?;
+        let idx = field_position(&position_map, field)?;
         out.push(value_li.get(idx).cloned().flatten());
       }
     }
@@ -484,8 +486,31 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// `HEXISTS`: whether one field is live.
+  ///
+  /// Only the eight-byte deadline prefix of the field row is examined, so the
+  /// value bytes are never copied.
   pub async fn hexists(&self, key: &[u8], field: &[u8]) -> Result<bool> {
-    Ok(self.hget(key, field).await?.is_some())
+    let view = self.snapshot_view().await?;
+    let (meta, expired_li) = self.hash_load_read(&view, key).await?;
+    let Some(meta) = meta else {
+      self.defer_expired(expired_li);
+      return Ok(false);
+    };
+    let now = self.now_ms(&view);
+    let found = if hash_is_inline(&meta) {
+      let (live, _) = hash_inline_live(hash_inline_decode(&meta.ext_header)?, now);
+      live.iter().any(|item| item.field.as_slice() == field)
+    } else {
+      let raw_li = self
+        .view_get_li(&view, vec![self.hash_field_key_of(meta.version, field)])
+        .await?;
+      raw_li
+        .first()
+        .and_then(Option::as_ref)
+        .is_some_and(|raw| hash_row_expire(raw).is_some_and(|expire| hash_live(expire, now)))
+    };
+    self.defer_expired(expired_li);
+    Ok(found)
   }
 
   /// `HLEN`: number of live fields.
@@ -500,14 +525,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let cnt = if hash_is_inline(&meta) {
       let (live, _) = hash_inline_live(hash_inline_decode(&meta.ext_header)?, now);
       u64::try_from(live.len()).map_err(|_| Error::TooLarge)?
-    } else if hash_has_ttl(&meta) {
-      // The counters include every stored row; only the bounded expired index
-      // prefix has to be read to discard fields whose deadline already passed.
-      let total = self.counter_total(&view, &meta).await?;
-      let expired = self.hash_expired_cnt(&view, meta.version, now).await?;
-      total.saturating_sub(expired)
     } else {
-      self.counter_total(&view, &meta).await?
+      let record = hash_meta_decode(&meta)?;
+      let total = self.counter_total(&view, &meta).await?;
+      // A persistent count that covers every stored row, or a smallest deadline
+      // still in the future, proves that no field expired: the answer is O(1).
+      if record.persist_cnt.get() >= total || record.min_exptime.get() > now {
+        total
+      } else {
+        let expired = self.hash_expired_cnt(&view, meta.version, now).await?;
+        total.saturating_sub(expired)
+      }
     };
     self.defer_expired(expired_li);
     Ok(cnt)

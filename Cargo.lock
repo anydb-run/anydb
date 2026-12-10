@@ -1334,6 +1334,7 @@ dependencies = [
  "anydb_frame",
  "anydb_kv",
  "anydb_store",
+ "anydb_tuple",
  "ihash",
  "thiserror",
  "zerocopy",

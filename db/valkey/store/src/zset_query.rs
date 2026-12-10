@@ -5,15 +5,19 @@
 //! adaptive tree before streaming the requested span. Rank queries materialize
 //! the tree lazily once a set exceeds [`ZSET_BCT_MIN_CARD`].
 
-use anydb_kv::{KvClient, MutationEntry};
+use anydb_kv::KvClient;
 
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore,
   store::View,
+  store_ctx::MetaDst,
   zset::{
     ZItem, ZLexBound, ZRangeBy, ZRangeCfg, ZRankOutcome, ZSET_SWEEP_PAGE, ZScoreBound,
     zset_data_start, zset_index_decode, zset_is_inline, zset_item_sort, zset_lex_range,
     zset_score_decode, zset_score_range, zset_sortable_decode, zset_sortable_encode,
+  },
+  zset_bound::{
+    zset_apply_limit, zset_bound_check, zset_lex_match, zset_rank_bounds, zset_score_match,
   },
 };
 
@@ -21,6 +25,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `ZRANGE` family: returns elements selected by rank, score or member bytes.
   pub async fn zrange(&self, key: &[u8], by: &ZRangeBy, cfg: ZRangeCfg) -> Result<Vec<ZItem>> {
     zset_bound_check(by)?;
+    if matches!(by, ZRangeBy::Index { .. }) {
+      self.zset_bct_ensure(key).await?;
+    }
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
@@ -28,27 +35,78 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(Vec::new());
     };
+    let item_li = self.zset_range_compute(&view, &meta, by, cfg).await?;
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(item_li)
+  }
+
+  /// `ZRANGESTORE`: replaces `dst` with the selected range of `src`.
+  pub async fn zrange_store(
+    &self,
+    dst: &[u8],
+    src: &[u8],
+    by: &ZRangeBy,
+    cfg: ZRangeCfg,
+  ) -> Result<u64> {
+    zset_bound_check(by)?;
+    if matches!(by, ZRangeBy::Index { .. }) {
+      self.zset_bct_ensure(src).await?;
+    }
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let mut mutation_li = Vec::new();
+    let item_li = match self.zset_load_view(&view, src, &mut mutation_li).await? {
+      Some(meta) => self.zset_range_compute(&view, &meta, by, cfg).await?,
+      None => Vec::new(),
+    };
+    let cnt = u64::try_from(item_li.len()).map_err(|_| Error::TooLarge)?;
+    let dst_meta = self
+      .zset_load_dst_view(&view, dst, &mut mutation_li)
+      .await?;
+    self
+      .zset_store(
+        &txn,
+        dst,
+        MetaDst {
+          old: dst_meta.as_ref(),
+          expire_at_ms: 0,
+        },
+        item_li,
+        &mut mutation_li,
+      )
+      .await?;
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(cnt)
+  }
+
+  async fn zset_range_compute(
+    &self,
+    view: &View<'_, B>,
+    meta: &ValkeyMeta,
+    by: &ZRangeBy,
+    cfg: ZRangeCfg,
+  ) -> Result<Vec<ZItem>> {
     let mut item_li = match by {
       ZRangeBy::Index { start, stop } => {
         self
-          .zset_range_index(
-            &view,
-            key,
-            &meta,
-            (*start, *stop, cfg.rev),
-            &mut mutation_li,
-          )
+          .zset_range_index(view, meta, (*start, *stop, cfg.rev))
           .await?
           .0
       }
-      ZRangeBy::Score { min, max } => self.zset_range_score(&view, &meta, *min, *max).await?,
-      ZRangeBy::Lex { min, max } => self.zset_range_lex(&view, &meta, min, max).await?,
+      ZRangeBy::Score { min, max } => {
+        let take = cfg
+          .limit
+          .map_or(usize::MAX, |(offset, count)| offset.saturating_add(count));
+        self
+          .zset_range_score(view, meta, (*min, *max), (cfg.rev, take))
+          .await?
+      }
+      ZRangeBy::Lex { min, max } => self.zset_range_lex(view, meta, min, max).await?,
     };
     if cfg.rev {
       item_li.reverse();
     }
     zset_apply_limit(&mut item_li, cfg.limit);
-    self.finish_txn(txn, mutation_li).await?;
     Ok(item_li)
   }
 
@@ -128,6 +186,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     member: &[u8],
     rev: bool,
   ) -> Result<Option<ZRankOutcome>> {
+    self.zset_bct_ensure(key).await?;
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
@@ -140,13 +199,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(None);
     };
     let card = self.zset_card_view(&view, &meta).await?;
-    let (meta, fresh) = self
-      .zset_bct_prepare(&view, key, &meta, &mut mutation_li)
-      .await?;
     let asc = if zset_is_inline(&meta) {
       let live = self.zset_item_li(&view, &meta).await?;
       zset_inline_rank(&live, member).ok_or(Error::CorruptZSet)?
-    } else if meta.bct_enabled() && !fresh {
+    } else if meta.bct_enabled() {
       self
         .zset_bct_rank(&view, &meta, zset_sortable_encode(score), member)
         .await?
@@ -197,10 +253,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   pub(crate) async fn zset_range_index(
     &self,
     view: &View<'_, B>,
-    key: &[u8],
     meta: &ValkeyMeta,
     span: (i64, i64, bool),
-    mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<(Vec<ZItem>, ValkeyMeta)> {
     let (start, stop, rev) = span;
     let card = self.zset_card_view(view, meta).await?;
@@ -215,9 +269,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     } else {
       (first, last)
     };
-    let (meta, fresh) = self.zset_bct_prepare(view, key, meta, mutation_li).await?;
-    if !meta.bct_enabled() || fresh {
-      let item_li = self.zset_item_li(view, &meta).await?;
+    if !meta.bct_enabled() {
+      let item_li = self.zset_item_li(view, meta).await?;
       let begin = usize::try_from(first).map_err(|_| Error::TooLarge)?;
       let end = usize::try_from(last).map_err(|_| Error::TooLarge)?;
       let item_li = item_li
@@ -225,16 +278,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .skip(begin)
         .take(end.saturating_sub(begin).saturating_add(1))
         .collect();
-      return Ok((item_li, meta));
+      return Ok((item_li, meta.clone()));
     }
-    let Some(first_item) = self.zset_bct_seek(view, &meta, first).await? else {
-      return Ok((Vec::new(), meta));
+    let Some(first_item) = self.zset_bct_seek(view, meta, first).await? else {
+      return Ok((Vec::new(), meta.clone()));
     };
     let cnt = last.saturating_sub(first).saturating_add(1);
     let item_li = self
-      .zset_index_item_from(view, &meta, &first_item, cnt)
+      .zset_index_item_from(view, meta, &first_item, cnt)
       .await?;
-    Ok((item_li, meta))
+    Ok((item_li, meta.clone()))
   }
 
   /// Score-based range in ascending score order.
@@ -242,9 +295,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     &self,
     view: &View<'_, B>,
     meta: &ValkeyMeta,
-    min: ZScoreBound,
-    max: ZScoreBound,
+    bound: (ZScoreBound, ZScoreBound),
+    window: (bool, usize),
   ) -> Result<Vec<ZItem>> {
+    let (min, max) = bound;
+    let (rev, take) = window;
     if zset_is_inline(meta) {
       let mut item_li = self.zset_item_li(view, meta).await?;
       item_li.retain(|item| zset_score_match(item.score, min, max));
@@ -259,9 +314,38 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(Vec::new());
     }
     let prefix = self.zset_index_range(meta.version).0;
-    let mut cursor = start.clone();
     let mut out = Vec::new();
-    loop {
+    if rev {
+      // A reverse `BYSCORE` with `LIMIT` starts at the exclusive upper bound,
+      // so the work is bounded by the requested window instead of the whole
+      // score interval.
+      let mut cursor = end;
+      while out.len() < take {
+        let pair_li = self
+          .view_scan_reverse(view, &start, &cursor, ZSET_SWEEP_PAGE)
+          .await?;
+        if pair_li.is_empty() {
+          break;
+        }
+        let page_len = pair_li.len();
+        let next_cursor = pair_li.last().map(|(row_key, _)| row_key.clone());
+        for (row_key, _) in pair_li {
+          let (sortable, member) = zset_index_decode(&prefix, &row_key)?;
+          out.push(ZItem::new(zset_sortable_decode(sortable), member));
+          if out.len() >= take {
+            break;
+          }
+        }
+        if page_len < ZSET_SWEEP_PAGE as usize {
+          break;
+        }
+        cursor = next_cursor.ok_or(Error::CorruptZSet)?;
+      }
+      out.reverse();
+      return Ok(out);
+    }
+    let mut cursor = start.clone();
+    while out.len() < take {
       let pair_li = self.view_scan(view, &cursor, &end, ZSET_SWEEP_PAGE).await?;
       if pair_li.is_empty() {
         break;
@@ -270,6 +354,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       for (row_key, _) in pair_li {
         let (sortable, member) = zset_index_decode(&prefix, &row_key)?;
         out.push(ZItem::new(zset_sortable_decode(sortable), member));
+        if out.len() >= take {
+          break;
+        }
         cursor = row_key;
         cursor.push(0);
       }
@@ -368,89 +455,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     Ok(out)
   }
-}
-
-/// Normalized half-open rank interval of one inclusive rank request.
-fn zset_rank_bounds(start: i64, stop: i64, card: u64) -> Option<(u64, u64)> {
-  if card == 0 {
-    return None;
-  }
-  let card_i = i128::from(card);
-  let mut first = i128::from(start);
-  let mut last = i128::from(stop);
-  if first < 0 {
-    first = first.saturating_add(card_i);
-  }
-  if last < 0 {
-    last = last.saturating_add(card_i);
-  }
-  first = first.max(0);
-  last = last.min(card_i.saturating_sub(1));
-  if first > last || first >= card_i {
-    return None;
-  }
-  Some((u64::try_from(first).ok()?, u64::try_from(last).ok()?))
-}
-
-/// Applies one post-ordering `LIMIT` clause.
-fn zset_apply_limit(item_li: &mut Vec<ZItem>, limit: Option<(usize, usize)>) {
-  let Some((offset, count)) = limit else {
-    return;
-  };
-  if offset >= item_li.len() {
-    item_li.clear();
-    return;
-  }
-  item_li.drain(..offset);
-  item_li.truncate(count);
-}
-
-/// Validates score bounds before a range scan starts.
-fn zset_bound_check(by: &ZRangeBy) -> Result<()> {
-  if let ZRangeBy::Score { min, max } = by {
-    for bound in [min, max] {
-      if let ZScoreBound::Incl(value) | ZScoreBound::Excl(value) = bound
-        && value.is_nan()
-      {
-        return Err(Error::BadFloat);
-      }
-    }
-  }
-  Ok(())
-}
-
-/// Whether one score falls inside the given bounds.
-fn zset_score_match(score: f64, min: ZScoreBound, max: ZScoreBound) -> bool {
-  let lower = match min {
-    ZScoreBound::NegInf => true,
-    ZScoreBound::PosInf => false,
-    ZScoreBound::Incl(value) => score >= value,
-    ZScoreBound::Excl(value) => score > value,
-  };
-  let upper = match max {
-    ZScoreBound::PosInf => true,
-    ZScoreBound::NegInf => false,
-    ZScoreBound::Incl(value) => score <= value,
-    ZScoreBound::Excl(value) => score < value,
-  };
-  lower && upper
-}
-
-/// Whether one member falls inside the given lexicographic bounds.
-fn zset_lex_match(member: &[u8], min: &ZLexBound, max: &ZLexBound) -> bool {
-  let lower = match min {
-    ZLexBound::NegInf => true,
-    ZLexBound::PosInf => false,
-    ZLexBound::Incl(value) => member >= value.as_slice(),
-    ZLexBound::Excl(value) => member > value.as_slice(),
-  };
-  let upper = match max {
-    ZLexBound::PosInf => true,
-    ZLexBound::NegInf => false,
-    ZLexBound::Incl(value) => member <= value.as_slice(),
-    ZLexBound::Excl(value) => member < value.as_slice(),
-  };
-  lower && upper
 }
 
 /// Position of one member in an ascending inline element slice.

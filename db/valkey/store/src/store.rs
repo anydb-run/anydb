@@ -16,6 +16,7 @@ use ihash::{HashMap, HashMapExt};
 use crate::{
   Error, Result, ValkeyKeyspace, ValkeyMeta, ValkeyType, db_map_decode, decode_meta, encode_meta,
   gc::GcTask,
+  hash_meta::hash_all_expired,
   key::{
     KEY_HASH_LEN, KeyValue, META_TAG, STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_GC,
     SYS_VALKEY_PREFIX_LI, chunk_key, db_prefix, meta_key, meta_key_hashed,
@@ -373,6 +374,39 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
   }
 
+  /// Scans one logical user range in descending key order through `view`.
+  pub(crate) async fn view_scan_reverse(
+    &self,
+    view: &View<'_, B>,
+    begin: &[u8],
+    end: &[u8],
+    limit: u32,
+  ) -> Result<Vec<KeyValue>> {
+    self
+      .keyspace
+      .guard_user_range(self.tenant_id, self.db_id, begin, end)?;
+    match view {
+      View::Snapshot(ts) => Ok(
+        self
+          .backend
+          .scan_reverse(ScanReq {
+            begin: begin.to_vec(),
+            end: end.to_vec(),
+            limit,
+            ts: *ts,
+            mode: ReadMode::Leader,
+            busy_threshold_ms: 0,
+            not_fill_cache: false,
+            request_source: "internal_valkey".into(),
+            budget: TimeoutBudget::empty(),
+            now: Instant::now(),
+          })
+          .await?,
+      ),
+      View::Txn(txn) => Ok(txn.scan_reverse(begin, end, limit).await?),
+    }
+  }
+
   /// Loads metadata rows through `view` without applying lazy expiry.
   pub(crate) async fn fetch_meta_view(
     &self,
@@ -405,7 +439,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let now = self.now_ms(view);
     let mut expired_li = Vec::new();
     for (key, slot) in key_li.iter().zip(meta_li.iter_mut()) {
-      let expired = slot.as_ref().is_some_and(|meta| is_expired(meta, now));
+      let expired = slot
+        .as_ref()
+        .is_some_and(|meta| is_expired(meta, now) || hash_all_expired(meta, now));
       if !expired {
         continue;
       }

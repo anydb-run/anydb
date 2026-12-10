@@ -8,9 +8,14 @@
 //! fast path; larger values are split into 64 KiB chunk rows. Hashes, sets and
 //! sorted sets keep a serialized metadata payload of at most 64 KiB inline and
 //! otherwise promote to one data row per element plus an ordered expiry or
-//! sampling index, and lazily to 64 length-counter shards. Bitmaps are plain strings, so every
-//! bit command shares the same chunk layout, while HyperLogLogs pack 16,384
-//! registers into 12 KiB carried inline in `ext_header`.
+//! sampling index, and lazily to 64 length-counter shards. An external hash also
+//! carries a fixed Kvrocks-style metadata record with its persistent field count
+//! and deadline bounds, keeping `HLEN` and whole-hash expiry O(1). Large sorted
+//! sets lazily build dynamic anchor buckets that split and merge at local
+//! medians instead of using fixed bit offsets, and spatial searches scan the
+//! nine geohash cells covering the requested box. Bitmaps are plain strings, so
+//! every bit command shares the same chunk layout, while HyperLogLogs pack
+//! 16,384 registers into 12 KiB carried inline in `ext_header`.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
@@ -29,6 +34,7 @@ mod glob;
 mod hash;
 mod hash_command;
 mod hash_external;
+mod hash_meta;
 mod hash_scan;
 mod hash_ttl;
 mod hll;
@@ -52,6 +58,7 @@ mod system_key;
 mod zset;
 mod zset_algebra;
 mod zset_bct;
+mod zset_bound;
 mod zset_command;
 mod zset_query;
 mod zset_scan;
@@ -73,6 +80,7 @@ pub use geo::{
   GeoResult, GeoSearchCfg, GeoShape, GeoSort, GeoUnit, geo_decode, geo_encode, geo_hash_string,
 };
 pub use hash::{FieldExpireCond, HRandField, HRandFieldCfg};
+pub use hash_meta::hash_meta_empty;
 pub use hash_scan::{
   HSCAN_DEFAULT_COUNT, HSCAN_MAX_COUNT, HSCAN_WORK_FACTOR, HScanCfg, HScanCursor, HScanPage,
 };
@@ -96,6 +104,7 @@ pub use meta::{
   encode_meta,
 };
 pub use set::{SET_ENC_EXTERNAL, SET_ENC_INLINE};
+pub use set_algebra::SET_BATCH_MAX;
 pub use set_scan::{
   SRandMember, SSCAN_DEFAULT_COUNT, SSCAN_MAX_COUNT, SScanCfg, SScanCursor, SScanPage,
 };
@@ -108,9 +117,9 @@ pub use system_key::{
 };
 pub use zset::{
   ZAddCfg, ZAddOutcome, ZAggregate, ZItem, ZLexBound, ZRandMember, ZRangeBy, ZRangeCfg,
-  ZRankOutcome, ZSET_BCT_LEVEL_ONE, ZSET_BCT_LEVEL_TWO, ZSET_BCT_MIN_CARD, ZSET_BCT_SHARD_CNT,
+  ZRankOutcome, ZSET_BCT_LEAF_MAX, ZSET_BCT_LEAF_MIN, ZSET_BCT_LEVEL_LEAF, ZSET_BCT_MIN_CARD,
   ZSET_ENC_EXTERNAL, ZSET_ENC_INLINE, ZScanCfg, ZScanCursor, ZScanPage, ZScoreBound, zset_bct_key,
   zset_data_end, zset_data_key, zset_data_start, zset_index_end, zset_index_key, zset_index_start,
-  zset_sortable_decode, zset_sortable_encode,
+  zset_meta_empty, zset_sortable_decode, zset_sortable_encode,
 };
 pub use zset_scan::{ZSCAN_DEFAULT_COUNT, ZSCAN_MAX_COUNT};
