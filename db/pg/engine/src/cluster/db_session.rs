@@ -83,9 +83,7 @@ impl<B: KvClient> EngineCtx<B> {
       .collect();
     let mut signaled = 0_usize;
     for pid in local_pid_li {
-      if let Ok(raw) = i32::try_from(pid)
-        && self.cancel_backend_with(raw, CancelReason::Terminate)
-      {
+      if self.cancel_backend_with(pid, CancelReason::Terminate) {
         signaled += 1;
       }
     }

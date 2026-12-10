@@ -383,8 +383,6 @@ struct DbState {
 pub(crate) struct CancelReg {
   /// Abort source observed by the owning session.
   pub source: Rc<AbortSource>,
-  /// Secret a `CancelAuth::WireSecret` signal must reproduce, if any.
-  pub wire_secret: Option<Vec<u8>>,
 }
 pub struct EngineCtx<B: KvClient = TiKvClient> {
   /// Node identifier stamped into usage messages.

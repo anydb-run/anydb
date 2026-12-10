@@ -329,37 +329,57 @@ struct CancelWindow {
   cnt: u32,
 }
 
+impl CancelWindow {
+  /// Counts one request in this window, returning `false` once it is exhausted.
+  fn hit(&mut self, now: Instant) -> bool {
+    if now.saturating_duration_since(self.start) >= CANCEL_RATE_WINDOW {
+      self.start = now;
+      self.cnt = 0;
+    }
+    if self.cnt >= CANCEL_RATE_LIMIT {
+      return false;
+    }
+    self.cnt += 1;
+    true
+  }
+}
+
 /// Per-source limiter guarding cross-node cancel forwarding.
 #[derive(Default)]
 pub struct CancelRateLimiter {
   /// Window counters keyed by source address.
   window_map: HashMap<IpAddr, CancelWindow>,
+  /// Last sweep of the full table; `None` until the first overflow.
+  swept_at: Option<Instant>,
 }
 
 impl CancelRateLimiter {
   /// Counts one forwarded request from `source`, returning `false` when the
   /// source exceeded its window.
   pub fn allow(&mut self, source: IpAddr, now: Instant) -> bool {
+    if let Some(window) = self.window_map.get_mut(&source) {
+      // A tracked source is never displaced by unrelated flood traffic.
+      return window.hit(now);
+    }
     if self.window_map.len() >= CANCEL_RATE_ENTRY_MAX {
-      self
-        .window_map
-        .retain(|_, window| now.saturating_duration_since(window.start) < CANCEL_RATE_ENTRY_TTL);
+      // A new source only sweeps the full table once per window, so a sustained
+      // flood does not rescan every tracked entry for each packet.
+      let cooled = self
+        .swept_at
+        .is_some_and(|swept| now.saturating_duration_since(swept) < CANCEL_RATE_WINDOW);
+      if !cooled {
+        self
+          .window_map
+          .retain(|_, window| now.saturating_duration_since(window.start) < CANCEL_RATE_ENTRY_TTL);
+        self.swept_at = Some(now);
+      }
       if self.window_map.len() >= CANCEL_RATE_ENTRY_MAX {
         return false;
       }
     }
-    let window = self
+    self
       .window_map
-      .entry(source)
-      .or_insert(CancelWindow { start: now, cnt: 0 });
-    if now.saturating_duration_since(window.start) >= CANCEL_RATE_WINDOW {
-      window.start = now;
-      window.cnt = 0;
-    }
-    if window.cnt >= CANCEL_RATE_LIMIT {
-      return false;
-    }
-    window.cnt += 1;
+      .insert(source, CancelWindow { start: now, cnt: 1 });
     true
   }
 }

@@ -80,7 +80,9 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
       return Ok(());
     }
     let Some(factory) = self.cdc_factory else {
-      return Ok(());
+      return Err(AnydbPgServerError::State(
+        "cancel signal CDC factory missing",
+      ));
     };
     let ts = self
       .engine
@@ -97,8 +99,8 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
     Ok(())
   }
 
-  /// Executes one full prefix scan, used as the startup catch-up and by the
-  /// listeners built without a CDC factory in unit tests.
+  /// Executes one full prefix scan as the startup catch-up of the ordered
+  /// stream.
   async fn scan_once(&mut self) -> ServerResult<bool> {
     let ts = self
       .engine
@@ -136,11 +138,12 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
     }
     let deleted = !delete_li.is_empty();
     if deleted {
-      let _ = self
+      self
         .engine
         .catalog
         .delete_raw_li(&delete_li, TimeoutBudget::empty())
-        .await;
+        .await
+        .map_err(|_| AnydbPgServerError::State("cancel signal delete failed"))?;
     }
     Ok(deleted)
   }
@@ -165,7 +168,6 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
     {
       return;
     }
-    let pid = i32::try_from(signal.pid).unwrap_or(0);
     if signal.pid == node_pid {
       // A broadcast has no session secret, so only a trusted in-process signal
       // may abort every backend; an unauthenticated wire broadcast is
@@ -174,16 +176,15 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
         delete_li.push(key);
         return;
       }
-      let affected_li: Vec<u32> = self.engine.cancel_map.borrow().keys().copied().collect();
-      if self.engine.cancel_backend_with(pid, signal.reason) {
-        self.pid_li.extend(affected_li);
-        delete_li.push(key);
-      }
+      self
+        .pid_li
+        .extend(self.engine.cancel_node_backends(signal.reason));
+      delete_li.push(key);
       return;
     }
     match signal.auth {
       CancelAuth::Trusted => {
-        if self.engine.cancel_backend_with(pid, signal.reason) {
+        if self.engine.cancel_backend_with(signal.pid, signal.reason) {
           self.pid_li.push(signal.pid);
         }
         // A trusted signal is spent once it is owned, even when the backend
@@ -191,31 +192,15 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
         delete_li.push(key);
       }
       CancelAuth::WireSecret(wire) => {
-        // A direct embedded session registers its own secret; a wire session
-        // leaves it to the protocol server, which owns the active registry and
-        // the idle cancel table. Either way the row is consumed exactly once,
-        // and a forged wire secret never aborts a real session.
-        let secret = self
-          .engine
-          .cancel_map
-          .borrow()
-          .get(&signal.pid)
-          .and_then(|reg| reg.wire_secret.clone());
-        match secret {
-          Some(secret) => {
-            if signal.auth.verify(&secret) && self.engine.cancel_backend_with(pid, signal.reason) {
-              self.pid_li.push(signal.pid);
-            }
-            delete_li.push(key);
-          }
-          None => {
-            self.wire_li.push(WireCancel {
-              pid: signal.pid,
-              secret: wire,
-            });
-            delete_li.push(key);
-          }
-        }
+        // A wire signal is verified by the protocol server, which owns the
+        // active registry and the idle cancel table. It stays single-track
+        // here and is consumed exactly once by the listener owning the pid, so
+        // a forged secret never aborts a real session.
+        self.wire_li.push(WireCancel {
+          pid: signal.pid,
+          secret: wire,
+        });
+        delete_li.push(key);
       }
     }
   }
@@ -250,11 +235,12 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
       self.apply_signal(change.key.clone(), value, now_ms, &mut delete_li);
     }
     if !delete_li.is_empty() {
-      let _ = self
+      self
         .engine
         .catalog
         .delete_raw_li(&delete_li, TimeoutBudget::empty())
-        .await;
+        .await
+        .map_err(|_| AnydbPgServerError::State("cancel signal delete failed"))?;
     }
     Ok(())
   }
@@ -262,12 +248,6 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
 
 impl<B: KvClient, S: CdcFeedSpi> CancelListenerSpi for EmbedCancelListener<B, S> {
   async fn poll(&mut self) -> ServerResult<()> {
-    if self.cdc_factory.is_none() {
-      // Unit listeners built without a CDC source degrade to one bounded scan
-      // per poll; production listeners always carry the shared factory.
-      self.scan_once().await?;
-      return Ok(());
-    }
     if !self.started {
       // Build the stream before the catch-up scan: a signal committed in this
       // window is either seen by the scan or replayed by the stream.

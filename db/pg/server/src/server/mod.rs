@@ -455,17 +455,15 @@ where
   }
 
   /// Dispatches one cancel request against this core's tables.
-  pub(super) fn dispatch_cancel(&self, req: &CancelReq) -> bool {
-    match cancel::dispatch(req, &self.registry, &self.idle_cancel) {
-      CancelMatch::Active | CancelMatch::Idle => true,
-      CancelMatch::Miss => {
-        log::debug!(
-          "anydb_pg_server: rejected cancel request for pid {}",
-          req.pid
-        );
-        false
-      }
+  pub(super) fn dispatch_cancel(&self, req: &CancelReq) -> CancelMatch {
+    let matched = cancel::dispatch(req, &self.registry, &self.idle_cancel);
+    if matched == CancelMatch::Miss {
+      log::debug!(
+        "anydb_pg_server: rejected cancel request for pid {}",
+        req.pid
+      );
     }
+    matched
   }
 
   /// Routes one protocol-level cancel frame that arrived on this core.
@@ -474,7 +472,7 @@ where
   /// which would only loop back into the same mailbox. A pid stamped with
   /// another compute node must not be routed into this node's hub either.
   pub(super) fn route_cancel(&self, req: &CancelReq) -> bool {
-    if self.dispatch_cancel(req) {
+    if self.dispatch_cancel(req) != CancelMatch::Miss {
       return true;
     }
     let Some(cancel) = &self.cancel else {
@@ -509,15 +507,10 @@ where
   }
 
   /// Persists one authenticated wire cancel request for another compute node.
-  pub(super) async fn forward_cancel(
-    &self,
-    target_node_id: u32,
-    pid: u32,
-    secret: &[u8],
-  ) -> Result<()> {
+  pub(super) async fn forward_cancel(&self, target_node_id: u32, req: &CancelReq) -> Result<()> {
     self
       .cluster
-      .forward_cancel(target_node_id, pid, secret)
+      .forward_cancel(target_node_id, req.pid, req.secret_slice())
       .await
   }
 
@@ -598,9 +591,6 @@ fn spawn_cancel_listener<S, R, A, H, C>(
   let Some(mut listener) = listener else {
     return;
   };
-  let registry = server.registry.clone();
-  let idle_cancel = Rc::clone(&server.idle_cancel);
-  let idle_sweep = server.idle_sweep.clone();
   spawn_local(async move {
     loop {
       // The catalog scan and delete futures are large; box them so the task
@@ -608,29 +598,18 @@ fn spawn_cancel_listener<S, R, A, H, C>(
       let poll = Box::pin(listener.poll());
       match select(poll, stop.wait()).await {
         Either::Left(Ok(())) => {
-          // A wire-secret signal carries no registry entry of its own; the
-          // server verifies it against the active and idle cancel tables.
-          for wire in listener.take_wire_cancel_li() {
-            let len = usize::from(wire.secret.len);
-            if let Some(req) = CancelReq::new(wire.pid, &wire.secret.bytes[..len]) {
-              let _ = server.dispatch_cancel(&req);
-            }
-          }
-          let mut woke_idle = false;
-          for pid in listener.take_pid_li() {
-            registry.abort(pid);
-            if let Some(entry) = idle_cancel.borrow().get(&pid) {
-              entry.source.abort();
-              woke_idle = true;
-            }
-          }
-          if woke_idle {
-            idle_sweep.wake_all();
+          if drain_cancel_batch(&mut listener, &server) {
+            server.idle_sweep.wake_all();
           }
           hio::yield_now().await;
         }
         Either::Left(Err(err)) => {
           log::debug!("anydb_pg_server: cancel listener poll failed: {err:?}");
+          // Every signal decoded before the failing delete must still reach
+          // the tables instead of waiting for the retry after the backoff.
+          if drain_cancel_batch(&mut listener, &server) {
+            server.idle_sweep.wake_all();
+          }
           sleep(Duration::from_millis(10)).await;
         }
         Either::Right(()) => break,
@@ -640,6 +619,43 @@ fn spawn_cancel_listener<S, R, A, H, C>(
       }
     }
   });
+}
+
+/// Dispatches every cancel signal queued by the latest listener poll.
+///
+/// Returns whether an idle connection matched, so the caller can request an
+/// immediate idle-pool sweep instead of waiting for the coarse one-hertz pass.
+fn drain_cancel_batch<S, R, A, H, C>(listener: &mut C, server: &Server<S, R, A, H>) -> bool
+where
+  S: SqlSessionSpi + 'static,
+  R: ReplHandlerSpi + 'static,
+  A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
+  H: ClusterHookSpi + 'static,
+  C: CancelListenerSpi,
+{
+  let mut woke_idle = false;
+  // A wire-secret signal carries no registry entry of its own; the server
+  // verifies it against the active and idle cancel tables.
+  for wire in listener.take_wire_cancel_li() {
+    let len = usize::from(wire.secret.len);
+    let Some(secret) = wire.secret.bytes.get(..len) else {
+      continue;
+    };
+    let Some(req) = CancelReq::new(wire.pid, secret) else {
+      continue;
+    };
+    if server.dispatch_cancel(&req) == CancelMatch::Idle {
+      woke_idle = true;
+    }
+  }
+  for pid in listener.take_pid_li() {
+    server.registry.abort(pid);
+    if let Some(entry) = server.idle_cancel.borrow().get(&pid) {
+      entry.source.abort();
+      woke_idle = true;
+    }
+  }
+  woke_idle
 }
 
 /// Converts a network-layer failure into the shared engine error.
