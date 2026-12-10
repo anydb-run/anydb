@@ -627,7 +627,7 @@ where
   };
   let mut done_cnt = 0_usize;
   let mut gc_epoch = 1_u64;
-  let gc_owner_id = LeaseOwnerId::generate();
+  let gc_owner_id = LeaseOwnerId::generate().map_err(|err| err.to_string())?;
   let usage_flush_ms = cfg.usage_flush_interval_ms.max(1);
   let mut last_usage_flush_ms = unix_now_ms();
   let mut last_prune_ms = last_usage_flush_ms;

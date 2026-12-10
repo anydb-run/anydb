@@ -9,8 +9,8 @@
 
 use std::{cell::Cell, rc::Rc, time::Instant};
 
-use anydb_base::{TimeoutBudget, strinc};
-use anydb_catalog::{BoundedLru, commit_mutation_li, commit_mutation_li_at};
+use anydb_base::{BoundedLru, TimeoutBudget, strinc};
+use anydb_catalog::{commit_mutation_li, commit_mutation_li_at};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -61,7 +61,7 @@ impl UpperLayerCache {
   /// Creates a cache with the given node capacity.
   pub fn new(cap: usize) -> Result<Self> {
     Ok(Self {
-      entry: BoundedLru::new(cap)?,
+      entry: BoundedLru::new(cap).map_err(|_| Error::InvalidSpec("hnsw cache capacity"))?,
     })
   }
 
@@ -172,7 +172,8 @@ impl<B: KvClient> KvHnswIndex<B> {
       spec,
       metric,
       upper: UpperLayerCache::new(cache_cap)?,
-      vector_cache: BoundedLru::new(cache_cap)?,
+      vector_cache: BoundedLru::new(cache_cap)
+        .map_err(|_| Error::InvalidSpec("hnsw vector cache capacity"))?,
       prefix,
       m: DEFAULT_HNSW_M,
       ef_construction: DEFAULT_HNSW_EF_CONSTRUCTION,

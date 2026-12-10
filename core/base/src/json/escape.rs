@@ -3,6 +3,13 @@
 pub(crate) trait JsonSink {
   fn push_ascii(&mut self, byte: u8);
   fn push_str_slice(&mut self, text: &str);
+
+  /// Appends ASCII bytes such as a JSON number token or an escape sequence.
+  fn push_ascii_bytes(&mut self, bytes: &[u8]) {
+    for &byte in bytes {
+      self.push_ascii(byte);
+    }
+  }
 }
 
 impl JsonSink for Vec<u8> {
@@ -15,6 +22,11 @@ impl JsonSink for Vec<u8> {
   fn push_str_slice(&mut self, text: &str) {
     self.extend_from_slice(text.as_bytes());
   }
+
+  #[inline]
+  fn push_ascii_bytes(&mut self, bytes: &[u8]) {
+    self.extend_from_slice(bytes);
+  }
 }
 
 impl JsonSink for String {
@@ -26,6 +38,14 @@ impl JsonSink for String {
   #[inline]
   fn push_str_slice(&mut self, text: &str) {
     self.push_str(text);
+  }
+
+  #[inline]
+  fn push_ascii_bytes(&mut self, bytes: &[u8]) {
+    // Callers only pass validated ASCII JSON number tokens.
+    for &byte in bytes {
+      self.push(char::from(byte));
+    }
   }
 }
 

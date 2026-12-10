@@ -14,8 +14,7 @@
 use core::{array, fmt};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_base::{EngineKind, RoleId, TenantId, Tso};
-use anydb_catalog::BoundedLru;
+use anydb_base::{BoundedLru, EngineKind, RoleId, TenantId, Tso};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 

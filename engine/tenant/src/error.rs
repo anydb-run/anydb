@@ -1,8 +1,8 @@
 //! Structured errors for the tenant control plane.
 
-use core::result;
+use core::{convert::Infallible, result};
 
-use anydb_base::{EngineKind, Error as BaseError, RoleId, TenantId, TimeoutKind};
+use anydb_base::{EngineKind, Error as BaseError, GuardedError, RoleId, TenantId, TimeoutKind};
 use thiserror::Error;
 
 /// Result alias carrying [`Error`].
@@ -11,6 +11,10 @@ pub type Result<T> = result::Result<T, Error>;
 /// Failure raised by tenant metadata, caching, leases or authentication.
 #[derive(Debug, Error)]
 pub enum Error {
+  /// A shared core primitive failed.
+  #[error(transparent)]
+  Base(#[from] BaseError),
+
   /// A cache capacity is zero or cannot hold the requested entry count.
   #[error("tenant cache capacity {cap} is invalid")]
   Capacity {
@@ -181,6 +185,7 @@ impl Error {
       // serialization failures: both map onto `BaseError::Protocol`.
       Self::TenantNotResident | Self::LeaseUnderflow | Self::LeaseLost => "08P01",
       Self::Kv(err) => err.sqlstate(),
+      Self::Base(err) => err.sqlstate(),
       Self::Capacity { .. } => "54000",
       Self::CorruptValue | Self::CorruptKey => "22000",
       Self::InvalidDatabaseId | Self::InvalidLeaseTtl | Self::InvalidWorkerId => "22023",
@@ -198,6 +203,7 @@ impl Error {
       Self::Kv(err) => err.is_retryable(),
       Self::Timeout(_)
       | Self::Canceled
+      | Self::Base(_)
       | Self::Capacity { .. }
       | Self::CorruptValue
       | Self::CorruptKey
@@ -263,6 +269,29 @@ impl Error {
       Self::Canceled => BaseError::Canceled,
       Self::Conflict { .. } => BaseError::Conflict,
       Self::Kv(err) => BaseError::from(err),
+      Self::Base(err) => err,
+    }
+  }
+}
+
+impl From<GuardedError<Error>> for Error {
+  #[inline]
+  fn from(error: GuardedError<Error>) -> Self {
+    match error {
+      GuardedError::Aborted => Self::Canceled,
+      GuardedError::Expired(kind) => Self::Timeout(kind),
+      GuardedError::Inner(inner) => inner,
+    }
+  }
+}
+
+impl From<GuardedError<Infallible>> for Error {
+  #[inline]
+  fn from(error: GuardedError<Infallible>) -> Self {
+    match error {
+      GuardedError::Aborted => Self::Canceled,
+      GuardedError::Expired(kind) => Self::Timeout(kind),
+      GuardedError::Inner(never) => match never {},
     }
   }
 }

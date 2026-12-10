@@ -8,7 +8,7 @@
 
 use core::{hash::Hasher, iter::repeat_n, str::from_utf8};
 
-use anydb_base::{JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, OwnedDatum, SqlDecimal, SqlType};
+use anydb_base::{JsonbContainer, JsonbKind, JsonbValRef, OwnedDatum, SqlDecimal, SqlType};
 use ihash::IHasher;
 use smallvec::SmallVec;
 use xor_filter::{
@@ -169,15 +169,7 @@ fn encode_into(key: &OwnedDatum, ty: SqlType, out: &mut impl ByteSink) -> Option
     // `oid` compares numerically with every integer width, so it must share the
     // numeric hash domain instead of its own byte layout.
     OwnedDatum::Oid(value) => encode_number(out, f64::from(*value)),
-    OwnedDatum::Jsonb(raw) => {
-      if let Some(doc) = JsonbRef::from_bytes(raw) {
-        encode_canonical_jsonb_ref(doc, out);
-      } else if let Ok(doc) = JsonbDoc::from_json_bytes(raw) {
-        encode_canonical_jsonb_ref(doc.as_ref(), out);
-      } else {
-        out.push_slice(raw);
-      }
-    }
+    OwnedDatum::Jsonb(doc) => encode_canonical_jsonb_ref(doc.as_ref().container(), out),
     OwnedDatum::Inet(value) => out.push_slice(value.to_string().as_bytes()),
     OwnedDatum::Numeric(value) => match value {
       SqlDecimal::NaN => encode_number(out, f64::NAN),
@@ -206,7 +198,7 @@ pub fn canonical_hash(key: &OwnedDatum, ty: SqlType) -> Option<u64> {
   Some(sink.0.finish())
 }
 
-fn encode_canonical_jsonb_ref(doc: JsonbRef<'_>, out: &mut impl ByteSink) {
+fn encode_canonical_jsonb_ref(doc: JsonbContainer<'_>, out: &mut impl ByteSink) {
   match doc.kind() {
     JsonbKind::Array => {
       let cnt = doc.array_len().unwrap_or(0);

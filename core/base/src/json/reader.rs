@@ -1,65 +1,169 @@
-//! Zero-copy JSONB reader, containment and ordering semantics.
+//! Zero-copy JSONB document and container readers.
 
 use core::{cmp::Ordering, str::from_utf8};
-
-use ihash::{HashSet, HashSetExt};
-use itoa::Buffer;
 
 use super::{
   COUNT_MASK, JSONB_BIN_MAGIC, JsonbKind, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT,
   OFF_MASK, TAG_CONTAINER, TAG_FALSE, TAG_INT64, TAG_NULL, TAG_NUMBER, TAG_SHIFT, TAG_STRING,
-  TAG_TRUE, cmp_key_bytes,
-  num_cmp::{cmp_decimal_text, write_canonical_decimal_text},
-  read_jentry,
-  validate::{MAX_JSON_DEPTH, validate_container},
+  TAG_TRUE, cmp_key_bytes, read_jentry,
+  validate::{container_depth, validate_container},
 };
-use crate::numeric::SqlDecimal;
 
-/// Zero-copy reader over an indexed binary JSONB container.
+/// Zero-copy reader over one complete indexed binary JSONB document.
+///
+/// The borrowed slice keeps the leading `JSONB_BIN_MAGIC`, so persistence and
+/// wire encoders copy the exact bytes that were validated once at the parse
+/// boundary. Nested containers are exposed as [`JsonbContainer`].
 #[derive(Debug, Clone, Copy)]
 pub struct JsonbRef<'a> {
-  pub(super) container: &'a [u8],
+  raw: &'a [u8],
 }
 
 impl<'a> JsonbRef<'a> {
-  /// Validates the magic byte and container header.
+  /// Validates a complete document, including `JSONB_BIN_MAGIC`.
   #[inline]
   pub fn from_bytes(raw: &'a [u8]) -> Option<Self> {
     if raw.first().copied() != Some(JSONB_BIN_MAGIC) {
       return None;
     }
-    Self::from_container(&raw[1..])
+    validate_container(&raw[1..], 0)?;
+    Some(Self { raw })
   }
 
-  /// Validates a container block without a leading `JSONB_BIN_MAGIC`.
+  /// Wraps a document whose bytes already passed [`Self::from_bytes`].
   ///
-  /// Rejects a truncated payload, trailing bytes, non-monotonic offsets,
-  /// unknown tags and nesting deeper than [`MAX_JSON_DEPTH`]. A client-supplied
-  /// buffer therefore cannot pass validation and reach TiKV while decoding to
-  /// an empty or `null` document later.
-  pub(crate) fn from_container(container: &'a [u8]) -> Option<Self> {
-    validate_container(container, 0)?;
-    Some(Self { container })
+  /// Arena allocators use this to hand back a stable view without validating
+  /// the same bytes twice; `raw` must be a complete document that previously
+  /// passed [`Self::from_bytes`].
+  #[inline]
+  pub fn from_doc_validated(raw: &'a [u8]) -> Self {
+    debug_assert_eq!(raw.first().copied(), Some(JSONB_BIN_MAGIC));
+    Self { raw }
   }
 
+  /// Complete document bytes, including `JSONB_BIN_MAGIC`.
+  #[inline]
+  pub fn as_bytes(&self) -> &'a [u8] {
+    self.raw
+  }
+
+  /// Nested container block without the leading magic byte.
+  #[inline]
+  pub fn container(&self) -> JsonbContainer<'a> {
+    JsonbContainer::from_validated(&self.raw[1..])
+  }
+
+  /// Raw container bytes without the leading magic byte.
+  #[inline]
+  pub(crate) fn container_bytes(&self) -> &'a [u8] {
+    &self.raw[1..]
+  }
+
+  /// Nesting depth measured by a trusted walk over the validated bytes.
+  #[inline]
+  pub(crate) fn depth(&self) -> usize {
+    container_depth(&self.raw[1..])
+  }
+
+  /// PostgreSQL `jsonb_typeof` classification in `O(1)` time.
+  #[inline]
+  pub fn kind(&self) -> JsonbKind {
+    self.container().kind()
+  }
+
+  /// Length if this document is an array (`O(1)`).
+  #[inline]
+  pub fn array_len(&self) -> Option<usize> {
+    self.container().array_len()
+  }
+
+  /// Pair count if this document is an object (`O(1)`).
+  #[inline]
+  pub fn object_len(&self) -> Option<usize> {
+    self.container().object_len()
+  }
+
+  /// Returns array element at `idx` (`O(1)`), or `None` if not an array or out of bounds.
+  #[inline]
+  pub fn get_index_usize(&self, idx: usize) -> Option<JsonbValRef<'a>> {
+    self.container().get_index_usize(idx)
+  }
+
+  /// Returns array element at signed PostgreSQL index `idx` (negative indexing supported).
+  #[inline]
+  pub fn get_index(&self, idx: i64) -> Option<JsonbValRef<'a>> {
+    self.container().get_index(idx)
+  }
+
+  /// Returns object entry value for `key` via `O(log K)` binary search.
+  #[inline]
+  pub fn get_key(&self, key: &str) -> Option<JsonbValRef<'a>> {
+    self.container().get_key(key)
+  }
+
+  /// Returns `(key, val)` pair `idx` of an object in `O(1)` time.
+  #[inline]
+  pub fn object_pair(&self, idx: usize) -> Option<(&'a str, JsonbValRef<'a>)> {
+    self.container().object_pair(idx)
+  }
+
+  /// Navigates one object key or signed array index, matching PostgreSQL `->`.
+  #[inline]
+  pub fn navigate(&self, key: &str) -> Option<JsonbValRef<'a>> {
+    self.container().navigate(key)
+  }
+
+  /// Navigates a multi-segment path (`#>` / `#>>`).
+  #[inline]
+  pub fn navigate_path(&self, path_li: &[&str]) -> Option<JsonbValRef<'a>> {
+    self.container().navigate_path(path_li)
+  }
+
+  /// Whether object key or top-level array string element exists (`?`).
+  #[inline]
+  pub fn exists_key(&self, key: &str) -> bool {
+    self.container().exists_key(key)
+  }
+
+  /// PostgreSQL `@>` containment test (`self @> needle`).
+  #[inline]
+  pub fn contains(&self, needle: JsonbRef<'_>) -> bool {
+    self.container().contains_at(needle.container(), 0)
+  }
+
+  /// Exposes the document as a uniform value for path traversal.
+  #[inline]
+  pub fn as_value(&self) -> JsonbValRef<'a> {
+    self.container().as_val()
+  }
+
+  /// Exposes the document as a uniform value for structural comparison.
+  #[inline]
+  pub(crate) fn as_val(&self) -> JsonbValRef<'a> {
+    self.container().as_val()
+  }
+}
+
+/// Zero-copy view over one validated container block.
+///
+/// Every view is produced by a parent that already validated the whole
+/// document, so traversal never re-validates nested bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct JsonbContainer<'a> {
+  raw: &'a [u8],
+}
+
+impl<'a> JsonbContainer<'a> {
   /// Wraps a nested container whose parent was fully validated.
-  ///
-  /// Validation is transitive, so re-validating every nested view would make
-  /// depth-first traversal quadratic in the document size.
   #[inline]
-  pub(crate) fn from_validated(container: &'a [u8]) -> Self {
-    debug_assert!(container.len() >= 4);
-    Self { container }
+  pub(super) fn from_validated(raw: &'a [u8]) -> Self {
+    debug_assert!(raw.len() >= 4);
+    Self { raw }
   }
 
   #[inline]
-  fn header(&self) -> (u32, usize) {
-    let raw = u32::from_le_bytes([
-      self.container[0],
-      self.container[1],
-      self.container[2],
-      self.container[3],
-    ]);
+  pub(super) fn header(&self) -> (u32, usize) {
+    let raw = u32::from_le_bytes([self.raw[0], self.raw[1], self.raw[2], self.raw[3]]);
     (raw >> KIND_SHIFT, (raw & COUNT_MASK) as usize)
   }
 
@@ -80,12 +184,12 @@ impl<'a> JsonbRef<'a> {
   }
 
   #[inline]
-  fn raw_jentry(&self, idx: usize) -> Option<u32> {
-    read_jentry(self.container, idx)
+  pub(super) fn raw_jentry(&self, idx: usize) -> Option<u32> {
+    read_jentry(self.raw, idx)
   }
 
   #[inline]
-  fn entry(&self, idx: usize) -> Option<JsonbValRef<'a>> {
+  pub(super) fn entry(&self, idx: usize) -> Option<JsonbValRef<'a>> {
     let entry = self.raw_jentry(idx)?;
     let tag = entry >> TAG_SHIFT;
     let end = (entry & OFF_MASK) as usize;
@@ -97,13 +201,13 @@ impl<'a> JsonbRef<'a> {
     if end < start {
       return None;
     }
-    let payload = self.container.get(self.payload_base()..)?;
+    let payload = self.raw.get(self.payload_base()..)?;
     let slice = payload.get(start..end)?;
     Some(JsonbValRef { tag, data: slice })
   }
 
   #[inline]
-  fn scalar_val(&self) -> Option<JsonbValRef<'a>> {
+  pub(super) fn scalar_val(&self) -> Option<JsonbValRef<'a>> {
     let (kind_tag, _) = self.header();
     if kind_tag == KIND_SCALAR {
       self.entry(0)
@@ -148,7 +252,7 @@ impl<'a> JsonbRef<'a> {
     self.entry(idx)
   }
 
-  /// Returns array element at signed PostgreSQL index `idx` (supports negative indexing, `O(1)`).
+  /// Returns array element at signed PostgreSQL index `idx` (negative indexing supported).
   #[inline]
   pub fn get_index(&self, idx: i64) -> Option<JsonbValRef<'a>> {
     let len = self.array_len()?;
@@ -200,7 +304,7 @@ impl<'a> JsonbRef<'a> {
     if path_li.is_empty() {
       return self.scalar_val().or(Some(JsonbValRef {
         tag: TAG_CONTAINER,
-        data: self.container,
+        data: self.raw,
       }));
     }
     let mut cur = *self;
@@ -237,208 +341,6 @@ impl<'a> JsonbRef<'a> {
     }
   }
 
-  /// PostgreSQL `@>` containment test (`self @> needle`).
-  pub fn contains(&self, needle: JsonbRef<'_>) -> bool {
-    self.contains_at(needle, 0)
-  }
-
-  fn contains_at(&self, needle: JsonbRef<'_>, depth: usize) -> bool {
-    if depth > MAX_JSON_DEPTH {
-      return false;
-    }
-    let (l_kind, l_cnt) = self.header();
-    let (r_kind, r_cnt) = needle.header();
-    match (l_kind, r_kind) {
-      (KIND_OBJECT, KIND_OBJECT) => {
-        // Both sides are key-sorted, so one merge pass replaces `R` binary
-        // searches.
-        let mut l_idx = 0_usize;
-        for r_idx in 0..r_cnt {
-          let Some((r_key, r_val)) = needle.object_pair(r_idx) else {
-            return false;
-          };
-          let mut found = false;
-          while l_idx < l_cnt {
-            let Some((l_key, l_val)) = self.object_pair(l_idx) else {
-              return false;
-            };
-            match cmp_key_bytes(l_key.as_bytes(), r_key.as_bytes()) {
-              Ordering::Less => l_idx += 1,
-              Ordering::Equal => {
-                if !val_contains(l_val, r_val, depth) {
-                  return false;
-                }
-                l_idx += 1;
-                found = true;
-                break;
-              }
-              Ordering::Greater => break,
-            }
-          }
-          if !found {
-            return false;
-          }
-        }
-        true
-      }
-      (KIND_ARRAY, KIND_ARRAY) => {
-        if l_cnt.saturating_mul(r_cnt) > 256 {
-          return self.array_contains_indexed(l_cnt, &needle, r_cnt, depth);
-        }
-        for r_idx in 0..r_cnt {
-          let Some(r_item) = needle.entry(r_idx) else {
-            return false;
-          };
-          let mut found = false;
-          for l_idx in 0..l_cnt {
-            if let Some(l_item) = self.entry(l_idx)
-              && val_contains(l_item, r_item, depth)
-            {
-              found = true;
-              break;
-            }
-          }
-          if !found {
-            return false;
-          }
-        }
-        true
-      }
-      (KIND_ARRAY, KIND_SCALAR) => {
-        let Some(r_val) = needle.scalar_val() else {
-          return false;
-        };
-        for l_idx in 0..l_cnt {
-          if let Some(l_item) = self.entry(l_idx)
-            && val_contains(l_item, r_val, depth)
-          {
-            return true;
-          }
-        }
-        false
-      }
-      (KIND_SCALAR, KIND_SCALAR) => match (self.scalar_val(), needle.scalar_val()) {
-        (Some(l), Some(r)) => val_contains(l, r, depth),
-        _ => false,
-      },
-      _ => false,
-    }
-  }
-
-  /// Indexes left scalars by canonical key so large array `@>` stays `O(N + M)`.
-  fn array_contains_indexed(
-    &self,
-    l_cnt: usize,
-    needle: &Self,
-    r_cnt: usize,
-    depth: usize,
-  ) -> bool {
-    let mut scalar_set: HashSet<Vec<u8>> = HashSet::with_capacity(l_cnt);
-    let (mut container_li, mut probe) = (Vec::new(), Vec::new());
-    for l_item in (0..l_cnt).filter_map(|l_idx| self.entry(l_idx)) {
-      if l_item.tag == TAG_CONTAINER {
-        container_li.push(l_item);
-        continue;
-      }
-      probe.clear();
-      l_item.write_canonical_json(&mut probe);
-      scalar_set.insert(probe.clone());
-    }
-    (0..r_cnt).all(|r_idx| {
-      let Some(r_item) = needle.entry(r_idx) else {
-        return false;
-      };
-      if r_item.tag == TAG_CONTAINER {
-        let hit = |&l_item| val_contains(l_item, r_item, depth);
-        return container_li.iter().any(hit);
-      }
-      probe.clear();
-      r_item.write_canonical_json(&mut probe);
-      scalar_set.contains(&probe)
-    })
-  }
-
-  /// Formats the container as canonical UTF-8 JSON text into `out`.
-  pub fn write_json(&self, out: &mut Vec<u8>) {
-    let (kind_tag, count) = self.header();
-    match kind_tag {
-      KIND_SCALAR => {
-        if let Some(val) = self.scalar_val() {
-          val.write_json(out);
-        }
-      }
-      KIND_ARRAY => {
-        out.push(b'[');
-        for idx in 0..count {
-          if idx != 0 {
-            out.push(b',');
-          }
-          if let Some(item) = self.entry(idx) {
-            item.write_json(out);
-          }
-        }
-        out.push(b']');
-      }
-      KIND_OBJECT => {
-        out.push(b'{');
-        for idx in 0..count {
-          if idx != 0 {
-            out.push(b',');
-          }
-          if let Some((key, val)) = self.object_pair(idx) {
-            super::escape::write_escaped_json_str(key, out);
-            out.push(b':');
-            val.write_json(out);
-          }
-        }
-        out.push(b'}');
-      }
-      _ => {}
-    }
-  }
-
-  /// Writes a canonical byte form whose equality matches [`Ord`].
-  ///
-  /// Numbers are normalized through [`SqlDecimal`], so `1` and `1.0` share one
-  /// key. Used by array containment hash sets.
-  pub(crate) fn write_canonical_json(&self, out: &mut Vec<u8>) {
-    let (kind_tag, count) = self.header();
-    match kind_tag {
-      KIND_SCALAR => {
-        if let Some(val) = self.scalar_val() {
-          val.write_canonical_json(out);
-        }
-      }
-      KIND_ARRAY => {
-        out.push(b'[');
-        for idx in 0..count {
-          if idx != 0 {
-            out.push(b',');
-          }
-          if let Some(item) = self.entry(idx) {
-            item.write_canonical_json(out);
-          }
-        }
-        out.push(b']');
-      }
-      KIND_OBJECT => {
-        out.push(b'{');
-        for idx in 0..count {
-          if idx != 0 {
-            out.push(b',');
-          }
-          if let Some((key, val)) = self.object_pair(idx) {
-            super::escape::write_escaped_json_str(key, out);
-            out.push(b':');
-            val.write_canonical_json(out);
-          }
-        }
-        out.push(b'}');
-      }
-      _ => {}
-    }
-  }
-
   #[inline]
   fn find_key_index(&self, count: usize, key: &[u8]) -> Option<usize> {
     let mut lo = 0_usize;
@@ -455,15 +357,9 @@ impl<'a> JsonbRef<'a> {
     None
   }
 
-  /// Exposes any root container as a uniform [`JsonbValRef`] for path traversal.
+  /// Exposes the container as a uniform value for path traversal and comparison.
   #[inline]
-  pub fn as_value(&self) -> JsonbValRef<'a> {
-    self.as_val()
-  }
-
-  /// Exposes any root container as a uniform [`JsonbValRef`] for structural comparison.
-  #[inline]
-  fn as_val(&self) -> JsonbValRef<'a> {
+  pub(super) fn as_val(&self) -> JsonbValRef<'a> {
     let (kind_tag, _) = self.header();
     if kind_tag == KIND_SCALAR {
       self.scalar_val().unwrap_or(JsonbValRef {
@@ -473,32 +369,9 @@ impl<'a> JsonbRef<'a> {
     } else {
       JsonbValRef {
         tag: TAG_CONTAINER,
-        data: self.container,
+        data: self.raw,
       }
     }
-  }
-}
-
-impl PartialEq for JsonbRef<'_> {
-  #[inline]
-  fn eq(&self, other: &Self) -> bool {
-    self.cmp(other) == Ordering::Equal
-  }
-}
-
-impl Eq for JsonbRef<'_> {}
-
-impl PartialOrd for JsonbRef<'_> {
-  #[inline]
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-impl Ord for JsonbRef<'_> {
-  #[inline]
-  fn cmp(&self, other: &Self) -> Ordering {
-    cmp_val(self.as_val(), other.as_val(), 0)
   }
 }
 
@@ -506,7 +379,7 @@ impl Ord for JsonbRef<'_> {
 #[derive(Debug, Clone, Copy)]
 pub struct JsonbValRef<'a> {
   pub(crate) tag: u32,
-  data: &'a [u8],
+  pub(super) data: &'a [u8],
 }
 
 impl<'a> JsonbValRef<'a> {
@@ -518,7 +391,7 @@ impl<'a> JsonbValRef<'a> {
       TAG_FALSE | TAG_TRUE => JsonbKind::Bool,
       TAG_INT64 | TAG_NUMBER => JsonbKind::Number,
       TAG_STRING => JsonbKind::String,
-      TAG_CONTAINER => JsonbRef::from_validated(self.data).kind(),
+      TAG_CONTAINER => JsonbContainer::from_validated(self.data).kind(),
       _ => JsonbKind::Null,
     }
   }
@@ -559,237 +432,7 @@ impl<'a> JsonbValRef<'a> {
 
   /// Nested object or array reader, if this value is a container.
   #[inline]
-  pub fn as_container(&self) -> Option<JsonbRef<'a>> {
-    if self.tag == TAG_CONTAINER {
-      Some(JsonbRef::from_validated(self.data))
-    } else {
-      None
-    }
-  }
-
-  /// Appends PostgreSQL `->>` / `#>>` text form to `out`.
-  ///
-  /// Returns `false` when the value is JSON `null` (which maps to SQL `NULL`).
-  pub fn write_text(&self, out: &mut Vec<u8>) -> bool {
-    match self.tag {
-      TAG_NULL => return false,
-      TAG_STRING => out.extend_from_slice(self.data),
-      _ => self.write_json(out),
-    }
-    true
-  }
-
-  /// Writes a standalone root binary `[JSONB_BIN_MAGIC, ...]` document for `->` / `#>`.
-  pub fn write_root_bin(&self, out: &mut Vec<u8>) {
-    out.push(JSONB_BIN_MAGIC);
-    if self.tag == TAG_CONTAINER {
-      out.extend_from_slice(self.data);
-      return;
-    }
-    let header = (KIND_SCALAR << KIND_SHIFT) | 1;
-    let entry = (self.tag << TAG_SHIFT) | (self.data.len() as u32 & OFF_MASK);
-    out.extend_from_slice(&header.to_le_bytes());
-    out.extend_from_slice(&entry.to_le_bytes());
-    out.extend_from_slice(self.data);
-  }
-
-  /// Formats this value as canonical JSON UTF-8 text into `out`.
-  pub fn write_json(&self, out: &mut Vec<u8>) {
-    match self.tag {
-      TAG_NULL => out.extend_from_slice(b"null"),
-      TAG_FALSE => out.extend_from_slice(b"false"),
-      TAG_TRUE => out.extend_from_slice(b"true"),
-      TAG_INT64 => {
-        if let Some(val) = self.as_i64() {
-          out.extend_from_slice(Buffer::new().format(val).as_bytes());
-        }
-      }
-      TAG_NUMBER => out.extend_from_slice(self.data),
-      TAG_STRING => {
-        if let Ok(text) = from_utf8(self.data) {
-          super::escape::write_escaped_json_str(text, out);
-        }
-      }
-      TAG_CONTAINER => {
-        JsonbRef::from_validated(self.data).write_json(out);
-      }
-      _ => {}
-    }
-  }
-
-  /// Writes the canonical equality key form of this value.
-  pub(crate) fn write_canonical_json(&self, out: &mut Vec<u8>) {
-    match self.tag {
-      TAG_NULL => out.extend_from_slice(b"null"),
-      TAG_FALSE => out.extend_from_slice(b"false"),
-      TAG_TRUE => out.extend_from_slice(b"true"),
-      TAG_INT64 | TAG_NUMBER => {
-        if let Some(value) = val_to_numeric(*self) {
-          value.write_canonical_bytes(out);
-        } else {
-          write_canonical_decimal_text(self.data, out);
-        }
-      }
-      TAG_STRING => {
-        if let Ok(text) = from_utf8(self.data) {
-          super::escape::write_escaped_json_str(text, out);
-        }
-      }
-      TAG_CONTAINER => JsonbRef::from_validated(self.data).write_canonical_json(out),
-      _ => {}
-    }
-  }
-}
-
-#[inline]
-fn val_type_rank(val: JsonbValRef<'_>) -> u8 {
-  match val.kind() {
-    JsonbKind::Null => 0,
-    JsonbKind::String => 1,
-    JsonbKind::Number => 2,
-    JsonbKind::Bool => 3,
-    JsonbKind::Array => 4,
-    JsonbKind::Object => 5,
-  }
-}
-
-fn cmp_val(lhs: JsonbValRef<'_>, rhs: JsonbValRef<'_>, depth: usize) -> Ordering {
-  if depth > MAX_JSON_DEPTH {
-    return Ordering::Equal;
-  }
-  let rank_ord = val_type_rank(lhs).cmp(&val_type_rank(rhs));
-  if rank_ord != Ordering::Equal {
-    return rank_ord;
-  }
-  match (lhs.kind(), rhs.kind()) {
-    (JsonbKind::Null, JsonbKind::Null) => Ordering::Equal,
-    (JsonbKind::String, JsonbKind::String) => lhs.data.cmp(rhs.data),
-    (JsonbKind::Number, JsonbKind::Number) => {
-      if lhs.tag == TAG_INT64 && rhs.tag == TAG_INT64 {
-        lhs.as_i64().cmp(&rhs.as_i64())
-      } else {
-        match (val_to_numeric(lhs), val_to_numeric(rhs)) {
-          (Some(l), Some(r)) => l.cmp(&r),
-          (Some(l), None) => {
-            let mut key = Vec::with_capacity(24);
-            l.write_canonical_bytes(&mut key);
-            cmp_decimal_text(&key, rhs.data)
-          }
-          (None, Some(r)) => {
-            let mut key = Vec::with_capacity(24);
-            r.write_canonical_bytes(&mut key);
-            cmp_decimal_text(lhs.data, &key)
-          }
-          (None, None) => cmp_decimal_text(lhs.data, rhs.data),
-        }
-      }
-    }
-    (JsonbKind::Bool, JsonbKind::Bool) => lhs.as_bool().cmp(&rhs.as_bool()),
-    (JsonbKind::Array, JsonbKind::Array) => {
-      let (Some(la), Some(ra)) = (lhs.as_container(), rhs.as_container()) else {
-        return Ordering::Equal;
-      };
-      let (_, l_cnt) = la.header();
-      let (_, r_cnt) = ra.header();
-      let len_ord = l_cnt.cmp(&r_cnt);
-      if len_ord != Ordering::Equal {
-        return len_ord;
-      }
-      for idx in 0..l_cnt {
-        let ord = cmp_val(
-          la.entry(idx).unwrap_or(JsonbValRef {
-            tag: TAG_NULL,
-            data: &[],
-          }),
-          ra.entry(idx).unwrap_or(JsonbValRef {
-            tag: TAG_NULL,
-            data: &[],
-          }),
-          depth + 1,
-        );
-        if ord != Ordering::Equal {
-          return ord;
-        }
-      }
-      Ordering::Equal
-    }
-    (JsonbKind::Object, JsonbKind::Object) => {
-      let (Some(lo), Some(ro)) = (lhs.as_container(), rhs.as_container()) else {
-        return Ordering::Equal;
-      };
-      let (_, l_cnt) = lo.header();
-      let (_, r_cnt) = ro.header();
-      let len_ord = l_cnt.cmp(&r_cnt);
-      if len_ord != Ordering::Equal {
-        return len_ord;
-      }
-      for idx in 0..l_cnt {
-        let (Some((lk, lv)), Some((rk, rv))) = (lo.object_pair(idx), ro.object_pair(idx)) else {
-          return Ordering::Equal;
-        };
-        let key_ord = cmp_key_bytes(lk.as_bytes(), rk.as_bytes());
-        if key_ord != Ordering::Equal {
-          return key_ord;
-        }
-        let val_ord = cmp_val(lv, rv, depth + 1);
-        if val_ord != Ordering::Equal {
-          return val_ord;
-        }
-      }
-      Ordering::Equal
-    }
-    _ => Ordering::Equal,
-  }
-}
-
-fn val_contains(outer: JsonbValRef<'_>, inner: JsonbValRef<'_>, depth: usize) -> bool {
-  if depth > MAX_JSON_DEPTH {
-    return false;
-  }
-  if outer.tag == TAG_CONTAINER && inner.tag == TAG_CONTAINER {
-    if let (Some(lc), Some(rc)) = (outer.as_container(), inner.as_container()) {
-      return lc.contains_at(rc, depth + 1);
-    }
-    return false;
-  }
-  match (outer.tag, inner.tag) {
-    (TAG_NULL, TAG_NULL) | (TAG_FALSE, TAG_FALSE) | (TAG_TRUE, TAG_TRUE) => true,
-    (TAG_STRING, TAG_STRING) => outer.data == inner.data,
-    (TAG_INT64, TAG_INT64) => outer.data == inner.data,
-    (TAG_INT64 | TAG_NUMBER, TAG_INT64 | TAG_NUMBER) => {
-      match (val_to_numeric(outer), val_to_numeric(inner)) {
-        (Some(l), Some(r)) => l == r,
-        // A number outside the `SqlDecimal` range still has an exact decimal
-        // token, so compare the rendered forms instead of reporting a miss.
-        _ => {
-          let (mut l_buf, mut r_buf) = (Buffer::new(), Buffer::new());
-          let (Some(l), Some(r)) = (
-            numeric_token(outer, &mut l_buf),
-            numeric_token(inner, &mut r_buf),
-          ) else {
-            return false;
-          };
-          cmp_decimal_text(l, r) == Ordering::Equal
-        }
-      }
-    }
-    _ => false,
-  }
-}
-
-/// Renders a JSON number value as its decimal token bytes.
-fn numeric_token<'a>(val: JsonbValRef<'a>, buf: &'a mut Buffer) -> Option<&'a [u8]> {
-  match val.tag {
-    TAG_INT64 => Some(buf.format(val.as_i64()?).as_bytes()),
-    TAG_NUMBER => Some(val.data),
-    _ => None,
-  }
-}
-
-fn val_to_numeric(val: JsonbValRef<'_>) -> Option<SqlDecimal> {
-  match val.tag {
-    TAG_INT64 => val.as_i64().map(SqlDecimal::from),
-    TAG_NUMBER => from_utf8(val.data).ok()?.parse::<SqlDecimal>().ok(),
-    _ => None,
+  pub fn as_container(&self) -> Option<JsonbContainer<'a>> {
+    (self.tag == TAG_CONTAINER).then(|| JsonbContainer::from_validated(self.data))
   }
 }

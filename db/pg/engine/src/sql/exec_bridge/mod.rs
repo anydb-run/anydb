@@ -11,7 +11,7 @@ use std::{rc::Rc, time::Instant};
 pub(super) type LeafOuter<'a> = Option<&'a OuterRowCell>;
 
 use anydb_base::{
-  ColId, DatabaseId, Error, IndexId, JsonbDoc, JsonbRef, JsonbValRef, KeyBound, KeyRange,
+  ColId, DatabaseId, Error, IndexId, JsonbContainer, JsonbDoc, JsonbValRef, KeyBound, KeyRange,
   LockStrength as AstLockStrength, LockStrength as StoreLockStrength, LockWait as AstLockWait,
   LockWait, OwnedDatum, RoleScope, SqlDiag, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
   now_us, strinc,

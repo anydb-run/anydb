@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::{
   array::{SqlArray, SqlArrayRef},
+  json::{JsonbDoc, JsonbRef},
   numeric::{CompactI128, CompactU128, SqlDecimal},
   sql_type::SqlType,
 };
@@ -249,8 +250,8 @@ pub enum Datum<'a> {
   Vector(&'a [f32]),
   /// Engine-neutral 32-bit catalog object identifier.
   Oid(u32),
-  /// `jsonb`, stored as a validated indexed binary [`JsonbDoc`](crate::JsonbDoc).
-  Jsonb(&'a [u8]),
+  /// `jsonb`, stored as a validated indexed binary reader.
+  Jsonb(JsonbRef<'a>),
   /// `inet` or `cidr`.
   Inet(IpNet),
   /// `numeric`.
@@ -337,7 +338,7 @@ impl<'a> Datum<'a> {
       Self::Interval(value) => OwnedDatum::Interval(value),
       Self::Vector(value) => OwnedDatum::Vector(value.to_vec()),
       Self::Oid(value) => OwnedDatum::Oid(value),
-      Self::Jsonb(value) => OwnedDatum::Jsonb(LocalHipByt::from(value)),
+      Self::Jsonb(value) => OwnedDatum::Jsonb(JsonbDoc::from_ref(&value)),
       Self::Inet(value) => OwnedDatum::Inet(value),
       Self::Numeric(value) => OwnedDatum::Numeric(value.clone()),
       Self::Array(value) => OwnedDatum::Array(SqlArray::from_validated(LocalHipByt::from(
@@ -398,8 +399,8 @@ pub enum OwnedDatum {
   Vector(Vec<f32>),
   /// Engine-neutral 32-bit catalog object identifier.
   Oid(u32),
-  /// `jsonb`, stored as a validated indexed binary [`JsonbDoc`](crate::JsonbDoc).
-  Jsonb(LocalHipByt<'static>),
+  /// `jsonb`, stored as a validated indexed binary document.
+  Jsonb(JsonbDoc),
   /// `inet` or `cidr`.
   Inet(IpNet),
   /// `numeric`.
@@ -442,7 +443,7 @@ impl OwnedDatum {
       Self::Interval(value) => Datum::Interval(*value),
       Self::Vector(value) => Datum::Vector(value.as_slice()),
       Self::Oid(value) => Datum::Oid(*value),
-      Self::Jsonb(value) => Datum::Jsonb(value.as_slice()),
+      Self::Jsonb(value) => Datum::Jsonb(value.as_ref()),
       Self::Inet(value) => Datum::Inet(*value),
       Self::Numeric(value) => Datum::Numeric(value),
       Self::Array(value) => Datum::Array(value.as_ref()),

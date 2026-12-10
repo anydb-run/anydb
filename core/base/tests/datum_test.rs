@@ -1,7 +1,8 @@
 use core::mem::size_of;
 
 use anydb_base::{
-  Datum, MICRO_PER_DAY, OwnedDatum, SqlInterval, SqlType, write_date, write_time, write_time_tz,
+  Datum, JsonbDoc, MICRO_PER_DAY, OwnedDatum, SqlInterval, SqlType, write_date, write_time,
+  write_time_tz,
 };
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -76,7 +77,11 @@ fn new_datum_variant_maps_to_sql_type() {
   );
   assert_eq!(Datum::Vector(&[1.0]).sql_type(), Some(SqlType::Vector));
   assert_eq!(Datum::Oid(26).sql_type(), Some(SqlType::Oid));
-  assert_eq!(Datum::Jsonb(b"{}").sql_type(), Some(SqlType::Jsonb));
+  let empty = JsonbDoc::from_json_str("{}").unwrap();
+  assert_eq!(
+    Datum::Jsonb(empty.as_ref()).sql_type(),
+    Some(SqlType::Jsonb)
+  );
 
   assert_eq!(
     SqlType::from_type_id(SqlType::Vector.type_id()),
@@ -116,9 +121,11 @@ fn new_datum_variant_round_trips_through_owned() {
     Datum::Oid(u32::MAX).into_owned().as_datum(),
     Datum::Oid(u32::MAX)
   );
+  let doc = JsonbDoc::from_json_str(r#"{"a":1}"#).unwrap();
+  let view = doc.as_ref();
   assert_eq!(
-    Datum::Jsonb(br#"{"a":1}"#).into_owned().as_datum(),
-    Datum::Jsonb(br#"{"a":1}"#)
+    Datum::Jsonb(view).into_owned().as_datum(),
+    Datum::Jsonb(view)
   );
 }
 

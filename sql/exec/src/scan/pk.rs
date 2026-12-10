@@ -161,7 +161,7 @@ fn coerce_pk_datum(val: &OwnedDatum, col_ty: SqlType) -> Option<Datum<'_>> {
       _ => return None,
     },
     SqlType::Jsonb => match val {
-      OwnedDatum::Jsonb(v) => Datum::Jsonb(v.as_slice()),
+      OwnedDatum::Jsonb(v) => Datum::Jsonb(v.as_ref()),
       _ => return None,
     },
     SqlType::Numeric | SqlType::Money => match val {

@@ -370,10 +370,7 @@ fn indexed_jsonb_and_packed_array_builtin() {
   let doc =
     JsonbDoc::from_json_str(r#"{"a": {"b": [10, 20, "ok"]}, "k": "v", "num": 42}"#).unwrap();
   let needle = JsonbDoc::from_json_str(r#"{"num": 42.0}"#).unwrap();
-  let col_li = [
-    Datum::Jsonb(doc.as_bytes()),
-    Datum::Jsonb(needle.as_bytes()),
-  ];
+  let col_li = [Datum::Jsonb(doc.as_ref()), Datum::Jsonb(needle.as_ref())];
 
   let path_txt = [
     ExprNode::Column(0),
@@ -528,8 +525,8 @@ fn issue47_regression_jsonb_vector_and_array_edge() {
       &jb_eq_node,
       ExprId(2),
       &[
-        Datum::Jsonb(doc_int.as_bytes()),
-        Datum::Jsonb(doc_dec.as_bytes())
+        Datum::Jsonb(doc_int.as_ref()),
+        Datum::Jsonb(doc_dec.as_ref())
       ]
     )
     .unwrap()
@@ -546,8 +543,8 @@ fn issue47_regression_jsonb_vector_and_array_edge() {
       &jb_lt_node,
       ExprId(2),
       &[
-        Datum::Jsonb(doc_arr.as_bytes()),
-        Datum::Jsonb(doc_int.as_bytes())
+        Datum::Jsonb(doc_arr.as_ref()),
+        Datum::Jsonb(doc_int.as_ref())
       ]
     )
     .unwrap()
@@ -564,11 +561,11 @@ fn issue47_regression_jsonb_vector_and_array_edge() {
       &path_node,
       &[ExprId(0), ExprId(1)],
       ExprId(2),
-      &[Datum::Jsonb(doc_int.as_bytes())]
+      &[Datum::Jsonb(doc_int.as_ref())]
     )
     .unwrap()
     .as_datum(),
-    Datum::Jsonb(doc_int.as_bytes())
+    Datum::Jsonb(doc_int.as_ref())
   );
 
   // 2. `vector[]` construction, subscript, and structural equality.

@@ -316,7 +316,10 @@ impl EngineCtx {
     // metadata and user data, so it occupies the system slot.
     transport.register_keyspace(KeyspaceSlot::Sys, keyspace.clone());
     let client = transport.client_for(keyspace.clone());
-    let node_id = cfg.node_id.unwrap_or_else(unique_node_id);
+    let node_id = match cfg.node_id {
+      Some(node_id) => node_id,
+      None => unique_node_id()?,
+    };
     let mut engine = Self::from_parts(
       client,
       cfg,

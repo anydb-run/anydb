@@ -6,7 +6,6 @@ use core::{
   str::from_utf8,
 };
 
-use hipstr::LocalHipByt;
 use ipnet::IpNet;
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -15,7 +14,7 @@ use super::temporal::{interval_cmp_micro, time_tz_utc, time_tz_utc_micro};
 use crate::{
   datum::{Datum, OwnedDatum, SqlInterval},
   error::Error,
-  json::JsonbRef,
+  json::{JsonbDoc, JsonbRef},
   numeric::{CompactI128, CompactU128, SqlDecimal},
   sql_type::SqlType,
 };
@@ -249,7 +248,7 @@ pub(super) fn decode_zero_copy_elem<'a>(ty: SqlType, slice: &'a [u8]) -> Option<
       let micro = i64::from_le_bytes(slice.get(8..16)?.try_into().ok()?);
       Some(Datum::Interval(SqlInterval { month, day, micro }))
     }
-    SqlType::Jsonb => JsonbRef::from_bytes(slice).map(|_| Datum::Jsonb(slice)),
+    SqlType::Jsonb => JsonbRef::from_bytes(slice).map(Datum::Jsonb),
     _ if is_bytea_like_elem(ty) => Some(Datum::Bytea(slice)),
     _ if is_text_like_elem(ty) => from_utf8(slice).ok().map(Datum::Text),
     _ => None,
@@ -274,7 +273,7 @@ pub(super) fn decode_owned_varlen_elem(ty: SqlType, slice: &[u8]) -> Option<Owne
       Some(OwnedDatum::Vector(out))
     }
     SqlType::Jsonb => {
-      JsonbRef::from_bytes(slice).map(|_| OwnedDatum::Jsonb(LocalHipByt::from(slice)))
+      JsonbRef::from_bytes(slice).map(|view| OwnedDatum::Jsonb(JsonbDoc::from_ref(&view)))
     }
     // Fixed, text-like and byte-like elements are decoded zero-copy; anything
     // else is an invalid element type rather than an opaque byte string.
@@ -331,9 +330,8 @@ pub(super) fn set_key_of_elem(ty: SqlType, item: &OwnedDatum) -> Option<Vec<u8>>
       Some(key)
     }
     (SqlType::Jsonb, OwnedDatum::Jsonb(value)) => {
-      let reader = JsonbRef::from_bytes(value.as_slice())?;
-      let mut key = Vec::with_capacity(value.len());
-      reader.write_canonical_json(&mut key);
+      let mut key = Vec::with_capacity(value.as_bytes().len());
+      value.as_ref().write_canonical_json(&mut key);
       Some(key)
     }
     (SqlType::Year, OwnedDatum::Int2(value)) => Some(value.to_le_bytes().to_vec()),
@@ -492,13 +490,7 @@ pub(super) fn owned_array_elem_eq(left: &OwnedDatum, right: &OwnedDatum) -> bool
           .zip(b)
           .all(|(x, y)| float_eq_pg(f64::from(*x), f64::from(*y)))
     }
-    (OwnedDatum::Jsonb(a), OwnedDatum::Jsonb(b)) => match (
-      JsonbRef::from_bytes(a.as_slice()),
-      JsonbRef::from_bytes(b.as_slice()),
-    ) {
-      (Some(a), Some(b)) => a == b,
-      _ => a == b,
-    },
+    (OwnedDatum::Jsonb(a), OwnedDatum::Jsonb(b)) => a.as_ref() == b.as_ref(),
     _ => match (owned_signed_i128(left), owned_signed_i128(right)) {
       (Some(a), Some(b)) => a == b,
       _ => match (owned_unsigned_u128(left), owned_unsigned_u128(right)) {
@@ -618,10 +610,7 @@ pub(super) fn cmp_elem_slice(ty: SqlType, l: &[u8], r: &[u8]) -> Ordering {
       _ => l.cmp(r),
     },
     SqlType::Vector => cmp_vector(l, r),
-    SqlType::Jsonb => match (JsonbRef::from_bytes(l), JsonbRef::from_bytes(r)) {
-      (Some(lv), Some(rv)) => lv.cmp(&rv),
-      _ => l.cmp(r),
-    },
+    SqlType::Jsonb => JsonbRef::from_doc_validated(l).cmp(&JsonbRef::from_doc_validated(r)),
     _ => l.cmp(r),
   }
 }

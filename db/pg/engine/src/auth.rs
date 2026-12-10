@@ -78,7 +78,7 @@ impl<B: KvClient> PgTenantAuth<B> {
       engine.tenant_store()?,
       engine.node_id,
       core_id,
-      LeaseOwnerId::generate(),
+      LeaseOwnerId::generate().map_err(|err| RuntimeError::Runtime(err.to_string()))?,
     )?);
     engine.register_tenant_plane(&plane);
     Ok(Self {

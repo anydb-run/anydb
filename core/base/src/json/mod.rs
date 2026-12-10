@@ -8,11 +8,14 @@
 //! - Payload: contiguous bytes (object keys sorted by `(len, bytes)`, then object values, then payload).
 
 mod build;
+mod contains;
 mod encode;
 mod escape;
 mod mutate;
 mod num_cmp;
+mod order;
 mod reader;
+mod render;
 mod validate;
 
 use core::cmp::Ordering;
@@ -20,7 +23,7 @@ use core::cmp::Ordering;
 pub use build::{jsonb_build_array, jsonb_build_object, jsonb_from_datum, write_datum_json};
 use hipstr::LocalHipByt;
 pub use mutate::{jsonb_insert, jsonb_set, jsonb_strip_nulls};
-pub use reader::{JsonbRef, JsonbValRef};
+pub use reader::{JsonbContainer, JsonbRef, JsonbValRef};
 use sonic_rs::{Value, from_slice};
 
 use crate::error::Error;
@@ -80,7 +83,9 @@ impl JsonbKind {
 
 /// Owned indexed binary JSONB document stored in one contiguous byte buffer.
 #[derive(Debug, Clone)]
-pub struct JsonbDoc(LocalHipByt<'static>);
+pub struct JsonbDoc {
+  raw: LocalHipByt<'static>,
+}
 
 impl PartialEq for JsonbDoc {
   #[inline]
@@ -117,7 +122,7 @@ impl JsonbDoc {
     let mut out = Vec::with_capacity(raw.len().saturating_add(16));
     out.push(JSONB_BIN_MAGIC);
     encode::encode_value(&parsed, &mut out, 0)?;
-    Ok(Self(LocalHipByt::from(out)))
+    Ok(Self::from_validated(LocalHipByt::from(out)))
   }
 
   /// Parses a JSON string into an indexed binary JSONB document.
@@ -130,7 +135,7 @@ impl JsonbDoc {
   #[inline]
   pub fn from_raw_bytes(raw: LocalHipByt<'static>) -> Option<Self> {
     JsonbRef::from_bytes(raw.as_slice())?;
-    Some(Self(raw))
+    Some(Self { raw })
   }
 
   /// Wraps an owned byte buffer after validating it.
@@ -139,29 +144,37 @@ impl JsonbDoc {
     Self::from_raw_bytes(LocalHipByt::from(raw))
   }
 
+  /// Copies a validated borrowed document into its owning form.
+  #[inline]
+  pub fn from_ref(view: &JsonbRef<'_>) -> Self {
+    Self {
+      raw: LocalHipByt::from(view.as_bytes()),
+    }
+  }
+
   /// Borrows a zero-copy reader over this document.
   #[inline]
   pub fn as_ref(&self) -> JsonbRef<'_> {
-    JsonbRef::from_validated(&self.0.as_slice()[1..])
+    JsonbRef::from_doc_validated(self.raw.as_slice())
   }
 
   /// Borrows the complete binary representation including `JSONB_BIN_MAGIC`.
   #[inline]
   pub fn as_bytes(&self) -> &[u8] {
-    self.0.as_slice()
+    self.raw.as_slice()
   }
 
   /// Consumes this document into its backing byte buffer.
   #[inline]
   pub fn into_bytes(self) -> LocalHipByt<'static> {
-    self.0
+    self.raw
   }
 
   /// Formats the document as canonical UTF-8 JSON text.
   pub fn to_json_string(&self) -> String {
-    let mut out = Vec::with_capacity(self.0.len());
-    self.as_ref().write_json(&mut out);
-    String::from_utf8(out).unwrap_or_default()
+    let mut out = String::with_capacity(self.raw.len());
+    self.as_ref().write_json_string(&mut out);
+    out
   }
 
   /// Encodes an already parsed JSON value into the indexed binary representation.
@@ -169,23 +182,13 @@ impl JsonbDoc {
     let mut out = Vec::with_capacity(64);
     out.push(JSONB_BIN_MAGIC);
     encode::encode_value(value, &mut out, 0)?;
-    Ok(Self(LocalHipByt::from(out)))
+    Ok(Self::from_validated(LocalHipByt::from(out)))
   }
 
-  /// Wraps a payload that the caller already validated.
+  /// Wraps a payload that the caller already encoded into a valid container.
   #[inline]
   pub(crate) fn from_validated(raw: LocalHipByt<'static>) -> Self {
-    Self(raw)
-  }
-
-  /// Parses either an indexed binary document or UTF-8 JSON text.
-  pub(crate) fn parse_either(raw: &[u8]) -> Result<Value, Error> {
-    if let Some(reader) = JsonbRef::from_bytes(raw) {
-      let mut text = Vec::with_capacity(raw.len().saturating_add(16));
-      reader.write_json(&mut text);
-      return from_slice(&text).map_err(|_| Error::InvalidText("invalid jsonb document"));
-    }
-    from_slice(raw).map_err(|_| Error::InvalidText("invalid jsonb document"))
+    Self { raw }
   }
 }
 

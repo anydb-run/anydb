@@ -9,12 +9,8 @@
 //! previous incarnation left behind.
 
 use core::{fmt, num::NonZeroU64};
-use std::{
-  process,
-  time::{SystemTime, UNIX_EPOCH},
-};
 
-use crate::crypto::random_fill;
+use crate::{crypto::random_fill, error::Result};
 
 /// Globally assigned non-zero 64-bit compute node identifier.
 ///
@@ -74,16 +70,16 @@ impl LeaseOwnerId {
 
   /// Generates a fresh owner nonce for this process start.
   ///
-  /// One CSPRNG call fills the whole nonce. When the operating-system source is
-  /// unavailable a clock-and-process mix keeps two concurrently started
-  /// processes distinct instead of returning a fixed value.
+  /// # Errors
+  ///
+  /// Returns [`Error::Io`](crate::Error::Io) when the operating-system CSPRNG is unavailable.
+  /// Process identity must never fall back to a predictable clock-and-process
+  /// mix, so the caller has to refuse to start instead.
   #[inline]
-  pub fn generate() -> Self {
+  pub fn generate() -> Result<Self> {
     let mut raw = [0_u8; 16];
-    if !random_fill(&mut raw) {
-      raw = fallback_nonce();
-    }
-    Self(raw)
+    random_fill(&mut raw)?;
+    Ok(Self(raw))
   }
 }
 
@@ -94,12 +90,4 @@ impl fmt::Display for LeaseOwnerId {
     }
     Ok(())
   }
-}
-
-/// Clock-and-process fallback used only when the CSPRNG is unavailable.
-fn fallback_nonce() -> [u8; 16] {
-  let nano = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0_u128, |elapsed| elapsed.as_nanos());
-  (nano ^ u128::from(process::id()).rotate_left(64)).to_le_bytes()
 }

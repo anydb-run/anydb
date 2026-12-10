@@ -172,7 +172,7 @@ fn encode_value(value: &OwnedDatum, out: &mut Vec<u8>) {
     }
     OwnedDatum::Jsonb(v) => {
       out.push(TAG_JSONB);
-      put_byte(out, v);
+      put_byte(out, v.as_bytes());
     }
     OwnedDatum::Inet(v) => {
       out.push(TAG_INET);
@@ -281,7 +281,8 @@ fn decode_value(raw: &[u8], offset: usize) -> Result<(OwnedDatum, usize)> {
     TAG_OID => (OwnedDatum::Oid(read_u32(raw, body)?), 4),
     TAG_JSONB => {
       let (payload, used) = read_byte(raw, body)?;
-      (OwnedDatum::Jsonb(payload.to_vec().into()), used)
+      let doc = JsonbDoc::from_vec(payload.to_vec()).ok_or(Error::CorruptSpill("jsonb"))?;
+      (OwnedDatum::Jsonb(doc), used)
     }
     TAG_INET => {
       let (payload, used) = read_byte(raw, body)?;

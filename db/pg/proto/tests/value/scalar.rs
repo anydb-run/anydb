@@ -286,11 +286,11 @@ fn vector_codec_matches_pgvector_text_and_binary() {
 fn jsonb_codec_prefixes_the_binary_version() {
   let doc = JsonbDoc::from_json_str(r#"{"a":1}"#).unwrap();
   let mut out = Vec::new();
-  encode_datum_text(Datum::Jsonb(doc.as_bytes()), &mut out).unwrap();
+  encode_datum_text(Datum::Jsonb(doc.as_ref()), &mut out).unwrap();
   assert_eq!(out, br#"{"a":1}"#);
 
   out.clear();
-  encode_datum_binary(Datum::Jsonb(doc.as_bytes()), &mut out).unwrap();
+  encode_datum_binary(Datum::Jsonb(doc.as_ref()), &mut out).unwrap();
   let mut expected = Vec::with_capacity(doc.as_bytes().len() + 1);
   expected.push(1);
   expected.extend_from_slice(br#"{"a":1}"#);
@@ -299,7 +299,7 @@ fn jsonb_codec_prefixes_the_binary_version() {
   out.clear();
   encode_datum_typed(
     SqlType::Jsonb,
-    Datum::Jsonb(doc.as_bytes()),
+    Datum::Jsonb(doc.as_ref()),
     FormatCode::Binary,
     &mut out,
   )
@@ -353,7 +353,7 @@ fn packed_array_jsonb_and_small_numeric_round_trip() {
 
   let jb = decode_jsonb_text(br#"{"b": 2, "a": [1, "x"]}"#).unwrap();
   let mut wire_bin = Vec::new();
-  encode_datum_binary(Datum::Jsonb(jb.as_bytes()), &mut wire_bin).unwrap();
+  encode_datum_binary(Datum::Jsonb(jb.as_ref()), &mut wire_bin).unwrap();
   let jb2 = decode_jsonb_binary(&wire_bin).unwrap();
   assert_eq!(jb, jb2);
 

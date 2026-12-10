@@ -87,7 +87,7 @@ pub fn clone_engine(engine: &MockEngine, cfg: &AnyDbConfig) -> Result<MockEngine
   EngineCtx::from_backend_with_wake(
     engine.backend.clone(),
     cfg,
-    unique_node_id(),
+    unique_node_id().map_err(|err| message(err.to_string()))?,
     engine.lock_wake(),
   )
   .map_err(|err| message(err.to_string()))

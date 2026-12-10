@@ -46,6 +46,10 @@ pub enum Error {
   #[error(transparent)]
   AutoId(#[from] AutoIdErr),
 
+  /// A shared core primitive rejected the request.
+  #[error(transparent)]
+  Base(#[from] anydb_base::Error),
+
   /// Secondary-index maintenance failed.
   #[error(transparent)]
   Index(#[from] anydb_index::Error),
@@ -193,6 +197,7 @@ impl Error {
       Self::Fts(_) => SQLSTATE_INTERNAL_ERROR,
       Self::Catalog(err) => err.sqlstate(),
       Self::AutoId(err) => err.sqlstate(),
+      Self::Base(err) => err.sqlstate(),
       Self::Index(err) => err.sqlstate(),
       Self::Timeout(kind) => kind.sqlstate(),
       Self::TableNotFound(_) => SQLSTATE_UNDEFINED_TABLE,

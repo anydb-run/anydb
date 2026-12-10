@@ -544,7 +544,7 @@ pub fn cmp_datum(left: &OwnedDatum, right: &OwnedDatum) -> Ordering {
     }
     (OwnedDatum::Vector(a), OwnedDatum::Vector(b)) => cmp_vector(a, b),
     (OwnedDatum::Inet(a), OwnedDatum::Inet(b)) => a.cmp(b),
-    (OwnedDatum::Jsonb(a), OwnedDatum::Jsonb(b)) => cmp_jsonb_bytes(a.as_slice(), b.as_slice()),
+    (OwnedDatum::Jsonb(a), OwnedDatum::Jsonb(b)) => a.cmp(b),
     (OwnedDatum::Oid(a), OwnedDatum::Oid(b)) => a.cmp(b),
     (OwnedDatum::Numeric(a), OwnedDatum::Numeric(b)) => a.cmp(b),
     (OwnedDatum::Array(a), OwnedDatum::Array(b)) => a.cmp(b),
@@ -586,11 +586,3 @@ fn cmp_vector(left: &[f32], right: &[f32]) -> Ordering {
   left.len().cmp(&right.len())
 }
 
-fn cmp_jsonb_bytes(left: &[u8], right: &[u8]) -> Ordering {
-  match (JsonbRef::from_bytes(left), JsonbRef::from_bytes(right)) {
-    (Some(left), Some(right)) => left.cmp(&right),
-    (None, None) => left.cmp(right),
-    (Some(_), None) => Ordering::Greater,
-    (None, Some(_)) => Ordering::Less,
-  }
-}

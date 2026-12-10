@@ -81,10 +81,10 @@ fn nested_container_rejects_scalar_wrapper() {
 fn embedded_jsonb_respects_remaining_depth() {
   let deep = format!("{}{}", "[".repeat(64), "]".repeat(64));
   let deep_doc = JsonbDoc::from_json_str(&deep).unwrap();
-  assert!(jsonb_build_array(&[Datum::Jsonb(deep_doc.as_bytes())]).is_err());
+  assert!(jsonb_build_array(&[Datum::Jsonb(deep_doc.as_ref())]).is_err());
 
   let shallow = JsonbDoc::from_json_str("[[1]]").unwrap();
-  let array = jsonb_build_array(&[Datum::Jsonb(shallow.as_bytes())]).unwrap();
+  let array = jsonb_build_array(&[Datum::Jsonb(shallow.as_ref())]).unwrap();
   assert_eq!(array.to_json_string(), "[[[1]]]");
 }
 
@@ -204,7 +204,7 @@ fn wide_integer_keeps_full_precision() {
 #[test]
 fn embedded_scalar_jsonb_keeps_scalar_semantics() {
   let scalar = JsonbDoc::from_json_str("7").unwrap();
-  let obj = jsonb_build_object(&[("n", Datum::Jsonb(scalar.as_bytes()))]).unwrap();
+  let obj = jsonb_build_object(&[("n", Datum::Jsonb(scalar.as_ref()))]).unwrap();
   assert_eq!(obj.to_json_string(), r#"{"n":7}"#);
 
   // `?` and `->>` see a plain scalar, not a nested scalar container.
@@ -224,11 +224,8 @@ fn embedded_scalar_jsonb_keeps_scalar_semantics() {
       .contains(JsonbDoc::from_json_str(r#"{"n":7}"#).unwrap().as_ref())
   );
 
-  let array = jsonb_build_array(&[
-    Datum::Jsonb(obj.as_bytes()),
-    Datum::Jsonb(scalar.as_bytes()),
-  ])
-  .unwrap();
+  let array =
+    jsonb_build_array(&[Datum::Jsonb(obj.as_ref()), Datum::Jsonb(scalar.as_ref())]).unwrap();
   assert_eq!(array.to_json_string(), r#"[{"n":7},7]"#);
   assert_eq!(array.as_ref().get_index(1).unwrap().as_i64(), Some(7));
   assert!(

@@ -4,7 +4,7 @@
 //! backtracking matcher with no intermediate pattern array. Number formatting
 //! goes through `itoa` and `zmij` instead of `format!`.
 
-use anydb_base::{Datum, JsonbRef, write_date, write_hex_bytea, write_time, write_time_tz};
+use anydb_base::{Datum, write_date, write_time, write_time_tz};
 use itoa::Buffer as ItoaBuffer;
 use memchr::memmem;
 use zmij::Buffer as ZmijBuffer;
@@ -320,21 +320,28 @@ pub(crate) fn split_part<'a>(text: &'a str, delim: &str, field: i64) -> Option<&
   }
 }
 
+/// Appends lowercase hexadecimal digits for `raw`.
+fn push_hex(raw: &[u8], out: &mut String) {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  for &byte in raw {
+    out.push(char::from(HEX[usize::from(byte >> 4)]));
+    out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+  }
+}
+
 /// Encodes bytes as lowercase hexadecimal digits.
 pub(crate) fn hex_encode(raw: &[u8]) -> String {
-  let mut raw_out = Vec::with_capacity(raw.len().saturating_mul(2).saturating_add(2));
-  write_hex_bytea(raw, &mut raw_out);
-  // Drop the `\x` prefix that the shared `bytea` renderer emits.
-  let mut out = String::from_utf8(raw_out).unwrap_or_default();
-  out.drain(..2);
+  let mut out = String::with_capacity(raw.len().saturating_mul(2));
+  push_hex(raw, &mut out);
   out
 }
 
 /// Encodes bytes as the `bytea` text form with the `\x` prefix.
 pub(crate) fn bytea_text(raw: &[u8]) -> String {
-  let mut out = Vec::with_capacity(raw.len().saturating_mul(2).saturating_add(2));
-  write_hex_bytea(raw, &mut out);
-  String::from_utf8(out).unwrap_or_default()
+  let mut out = String::with_capacity(raw.len().saturating_mul(2).saturating_add(2));
+  out.push_str("\\x");
+  push_hex(raw, &mut out);
+  out
 }
 
 /// Decodes PostgreSQL `bytea` hex or escape input.
@@ -472,14 +479,10 @@ pub fn datum_to_text(datum: Datum<'_>) -> Option<String> {
     Datum::Interval(value) => value.to_string(),
     Datum::Vector(value) => format_vector(value),
     Datum::Oid(value) => ItoaBuffer::new().format(value).to_owned(),
-    Datum::Jsonb(raw) => {
-      if let Some(jb) = JsonbRef::from_bytes(raw) {
-        let mut out = Vec::with_capacity(raw.len());
-        jb.write_json(&mut out);
-        String::from_utf8(out).unwrap_or_default()
-      } else {
-        String::from_utf8_lossy(raw).into_owned()
-      }
+    Datum::Jsonb(view) => {
+      let mut out = String::with_capacity(view.as_bytes().len());
+      view.write_json_string(&mut out);
+      out
     }
     Datum::Inet(value) => value.to_string(),
     Datum::Numeric(value) => value.to_string(),

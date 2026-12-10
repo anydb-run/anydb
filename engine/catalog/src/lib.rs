@@ -16,7 +16,6 @@ mod error;
 mod fence;
 mod key;
 mod lease;
-mod lru;
 mod model;
 mod txn;
 mod validator;
@@ -54,7 +53,6 @@ pub use lease::{
   CancelReason, CancelSignal, DDL_LEASE_LEN, DdlLease, GC_LEASE_LEN, GcLease,
   MAX_CANCEL_SECRET_LEN, NODE_LEASE_LEN, NodeLease, SUB_LEASE_LEN, SubLease, WireSecret,
 };
-pub use lru::BoundedLru;
 pub use model::{
   ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumLabelMeta, EnumOidExt,
   EnumTypeMeta, FkAction, FkMatch, ForeignKeyMeta, GeneratedKind, IndexKeyAttr, IndexKind,

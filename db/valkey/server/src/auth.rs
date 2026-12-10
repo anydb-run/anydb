@@ -165,7 +165,7 @@ impl<B: KvClient> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
       store,
       cluster_node_id,
       core_id,
-      LeaseOwnerId::generate(),
+      LeaseOwnerId::generate()?,
     )
     .map_err(BaseError::from)?;
     Ok(Self::new(plane))

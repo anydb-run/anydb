@@ -173,13 +173,13 @@ fn jsonb_datum_and_mutation_edge_case() {
   let obj = JsonbDoc::from_json_str(r#"{"a":1}"#).unwrap();
   let patch = JsonbDoc::from_json_str("2").unwrap();
   assert_eq!(
-    jsonb_set(obj.as_bytes(), &[], patch.as_bytes(), true)
+    jsonb_set(obj.as_ref(), &[], patch.as_ref(), true)
       .unwrap()
       .to_json_string(),
     r#"{"a":1}"#
   );
   assert_eq!(
-    jsonb_set(obj.as_bytes(), &["b", "c"], patch.as_bytes(), true)
+    jsonb_set(obj.as_ref(), &["b", "c"], patch.as_ref(), true)
       .unwrap()
       .to_json_string(),
     r#"{"a":1}"#
@@ -188,41 +188,41 @@ fn jsonb_datum_and_mutation_edge_case() {
   // jsonb_set on final array with create_missing = true appends/prepends out-of-bounds.
   let arr = JsonbDoc::from_json_str("[10,20]").unwrap();
   assert_eq!(
-    jsonb_set(arr.as_bytes(), &["5"], patch.as_bytes(), true)
+    jsonb_set(arr.as_ref(), &["5"], patch.as_ref(), true)
       .unwrap()
       .to_json_string(),
     "[10,20,2]"
   );
   assert_eq!(
-    jsonb_set(arr.as_bytes(), &["-5"], patch.as_bytes(), true)
+    jsonb_set(arr.as_ref(), &["-5"], patch.as_ref(), true)
       .unwrap()
       .to_json_string(),
     "[2,10,20]"
   );
   assert_eq!(
-    jsonb_set(arr.as_bytes(), &["5"], patch.as_bytes(), false)
+    jsonb_set(arr.as_ref(), &["5"], patch.as_ref(), false)
       .unwrap()
       .to_json_string(),
     "[10,20]"
   );
 
   // jsonb_insert rejects replacing an existing key and handles out-of-bounds array indices.
-  let err = jsonb_insert(obj.as_bytes(), &["a"], patch.as_bytes(), false).unwrap_err();
+  let err = jsonb_insert(obj.as_ref(), &["a"], patch.as_ref(), false).unwrap_err();
   assert_eq!(err.sqlstate(), "22023");
   assert_eq!(
-    jsonb_insert(arr.as_bytes(), &["-5"], patch.as_bytes(), true)
+    jsonb_insert(arr.as_ref(), &["-5"], patch.as_ref(), true)
       .unwrap()
       .to_json_string(),
     "[2,10,20]"
   );
   assert_eq!(
-    jsonb_insert(arr.as_bytes(), &["2"], patch.as_bytes(), true)
+    jsonb_insert(arr.as_ref(), &["2"], patch.as_ref(), true)
       .unwrap()
       .to_json_string(),
     "[10,20,2]"
   );
   assert_eq!(
-    jsonb_insert(arr.as_bytes(), &["2"], patch.as_bytes(), false)
+    jsonb_insert(arr.as_ref(), &["2"], patch.as_ref(), false)
       .unwrap()
       .to_json_string(),
     "[10,20,2]"
@@ -265,7 +265,7 @@ fn jsonb_array_canonical_key_matches_huge_exponent() {
 fn jsonb_array(text_li: &[&str]) -> SqlArray {
   let item_li: Vec<OwnedDatum> = text_li
     .iter()
-    .map(|text| OwnedDatum::Jsonb(JsonbDoc::from_json_str(text).unwrap().into_bytes()))
+    .map(|text| OwnedDatum::Jsonb(JsonbDoc::from_json_str(text).unwrap()))
     .collect();
   SqlArray::from_owned_slice(SqlType::Jsonb, &item_li).unwrap()
 }

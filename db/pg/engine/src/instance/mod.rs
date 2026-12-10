@@ -327,7 +327,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       gc,
       cdc_checkpoint: cdc_start_ts.get(),
       gc_lease_epoch: 1,
-      gc_owner_id: LeaseOwnerId::generate(),
+      gc_owner_id: LeaseOwnerId::generate().map_err(|err| Error::Runtime(err.to_string()))?,
       last_gc_ms: 0,
       last_node_lease_ms: 0,
       shutdown: false,

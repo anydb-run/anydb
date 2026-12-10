@@ -97,7 +97,7 @@ fn datum_heap_byte(value: &OwnedDatum) -> usize {
   match value {
     OwnedDatum::Text(text) => text.len(),
     OwnedDatum::Bytea(raw) => raw.len(),
-    OwnedDatum::Jsonb(raw) => raw.len(),
+    OwnedDatum::Jsonb(doc) => doc.as_bytes().len(),
     OwnedDatum::Array(array) => array.as_bytes().len(),
     OwnedDatum::Vector(items) => items.len().saturating_mul(4),
     OwnedDatum::Numeric(SqlDecimal::Big(_)) => 64,

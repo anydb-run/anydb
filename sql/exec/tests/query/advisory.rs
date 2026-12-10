@@ -2,8 +2,6 @@ use anydb_exec::Error;
 
 #[test]
 fn window_jsonb_object_agg_rejects_null_keys_and_slides() -> TestResult {
-  use anydb_base::JsonbDoc;
-
   let rt = MockRuntime::new()?;
   let res: TestResult = rt.block_on(async {
     let input = value_exec(
@@ -41,9 +39,7 @@ fn window_jsonb_object_agg_rejects_null_keys_and_slides() -> TestResult {
       let OwnedDatum::Jsonb(raw) = &row_li[row_idx][2] else {
         panic!("expected jsonb");
       };
-      JsonbDoc::from_raw_bytes(raw.clone())
-        .expect("jsonb")
-        .to_json_string()
+      raw.to_json_string()
     };
     assert_eq!(json_at(0), r#"{"a":1,"b":2}"#);
     assert_eq!(json_at(1), r#"{"b":2}"#);

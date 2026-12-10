@@ -248,9 +248,7 @@ fn interval_jsonb_and_array_value_compare() {
 
   let jsonb = |raw: &str| {
     RoutineExpr::Constant(OwnedDatum::Jsonb(
-      JsonbDoc::from_json_str(raw)
-        .expect("valid jsonb document")
-        .into_bytes(),
+      JsonbDoc::from_json_str(raw).expect("valid jsonb document"),
     ))
   };
   assert_eq!(

@@ -11,7 +11,6 @@ use std::time::Instant;
 use hio::time::sleep;
 
 use crate::{
-  crypto::random_fill,
   error::{Error, Result},
   timeout::TimeoutBudget,
 };
@@ -31,12 +30,7 @@ pub fn cas_backoff_dur(attempt: u32, remaining: Option<Duration>) -> Duration {
     .checked_shl(shift)
     .unwrap_or(CAS_BACKOFF_CAP_US)
     .min(CAS_BACKOFF_CAP_US);
-  let mut raw = [0_u8; 8];
-  let jitter = if random_fill(&mut raw) {
-    u64::from_le_bytes(raw) % ceiling
-  } else {
-    u64::from(attempt) % ceiling
-  };
+  let jitter = fastrand::u64(0..ceiling);
   let mut delay = Duration::from_micros(1 + jitter);
   if let Some(remaining) = remaining {
     delay = delay.min(remaining);

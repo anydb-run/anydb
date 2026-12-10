@@ -10,7 +10,7 @@ use core::{
   str::{FromStr, from_utf8},
 };
 
-use anydb_base::{OwnedDatum, SqlArray, SqlDecimal, SqlInterval};
+use anydb_base::{JsonbDoc, OwnedDatum, SqlArray, SqlDecimal, SqlInterval};
 use anydb_frame::Frame;
 use hipstr::{LocalHipByt, LocalHipStr};
 use jiff::Timestamp;
@@ -205,7 +205,7 @@ fn encode_value(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<(), EngineError
     }
     OwnedDatum::Jsonb(value) => {
       out.push(TAG_JSONB);
-      push_raw(out, value.as_slice())?;
+      push_raw(out, value.as_bytes())?;
     }
     OwnedDatum::Inet(value) => {
       out.push(TAG_INET);
@@ -266,7 +266,9 @@ fn decode_value(cursor: &mut Cursor<'_>) -> Result<OwnedDatum, EngineError> {
       OwnedDatum::Vector(value)
     }
     TAG_OID => OwnedDatum::Oid(u32::from_le_bytes(cursor.array()?)),
-    TAG_JSONB => OwnedDatum::Jsonb(LocalHipByt::from(cursor.raw_slice()?)),
+    TAG_JSONB => OwnedDatum::Jsonb(
+      JsonbDoc::from_raw_bytes(LocalHipByt::from(cursor.raw_slice()?)).ok_or_else(corrupt)?,
+    ),
     TAG_INET => {
       let inet = cursor
         .text()?

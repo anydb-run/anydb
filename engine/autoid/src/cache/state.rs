@@ -117,13 +117,23 @@ impl CacheState {
   /// Borrows one resident window without changing recency.
   #[inline]
   pub(super) fn slot_of(&self, key: AutoIdKey) -> Option<AutoIdSlot> {
-    self.entry.peek(&key).copied()
+    self.entry.peek(&key)
   }
 
   /// Mutably borrows one resident window and marks it most recently used.
   #[inline]
-  pub(super) fn slot_mut(&mut self, key: AutoIdKey) -> Option<&mut AutoIdSlot> {
-    self.entry.get_mut(&key)
+  pub(super) fn with_slot_mut<R>(
+    &self,
+    key: AutoIdKey,
+    visit: impl FnOnce(&mut AutoIdSlot) -> R,
+  ) -> Option<R> {
+    self.entry.with_mut(&key, visit)
+  }
+
+  /// Applies one in-place window update and marks it most recently used.
+  #[inline]
+  pub(super) fn update_slot(&self, key: AutoIdKey, visit: impl FnOnce(&mut AutoIdSlot)) -> bool {
+    self.entry.update(&key, visit)
   }
 
   /// Fences one key only when a refill for it is still in flight.
@@ -228,7 +238,7 @@ impl CacheState {
       commit_ts,
     } = window;
     let eff = self.eff_step(kind);
-    if let Some(slot) = self.entry.get_mut(&key) {
+    let updated = self.entry.with_mut(&key, |slot| {
       // A newer reservation must never move `next` backward, and an
       // out-of-order concurrent reservation must never shrink the window.
       let start = start.max(slot.next);
@@ -240,6 +250,8 @@ impl CacheState {
       slot.fetched_at_ms = now_ms;
       slot.commit_ts = slot.commit_ts.max(commit_ts);
       slot.has_batch = start <= slot.end;
+    });
+    if updated.is_some() {
       return;
     }
     let slot = AutoIdSlot {
@@ -255,20 +267,23 @@ impl CacheState {
     };
     let old = self.entry.insert(key, slot);
     self.resident_map.insert(key, ());
-    if let Some(old) = old {
-      self.resident_map.remove(&old.key);
+    if let Some((old_key, _)) = old {
+      self.resident_map.remove(&old_key);
     }
   }
 
   /// Validates the resident window and reports whether it can serve now.
   pub(super) fn probe(&mut self, key: AutoIdKey, kind: AutoIdKind, now_ms: u64) -> Probe {
-    let Some(slot) = self.entry.get_mut(&key) else {
+    let Some(slot) = self.entry.peek(&key) else {
       return Probe::Refill;
     };
     if slot.kind != kind {
-      slot.kind = kind;
-      slot.step = self.min_step;
-      slot.has_batch = false;
+      let min_step = self.min_step;
+      self.entry.with_mut(&key, |slot| {
+        slot.kind = kind;
+        slot.step = min_step;
+        slot.has_batch = false;
+      });
       return Probe::Refill;
     }
     if !slot.has_batch {
@@ -288,10 +303,10 @@ impl CacheState {
       }
       let used = u64::try_from(next.saturating_sub(batch_start)).unwrap_or(0);
       let new_step = self.shrink(used, elapsed, step);
-      if let Some(slot) = self.entry.get_mut(&key) {
+      self.entry.with_mut(&key, |slot| {
         slot.step = new_step;
         slot.has_batch = false;
-      }
+      });
       return Probe::Refill;
     }
     if end >= kind.max_val() {
@@ -303,10 +318,10 @@ impl CacheState {
       let used = u64::try_from(next.saturating_sub(batch_start)).unwrap_or(0);
       self.shrink(used, elapsed, step)
     };
-    if let Some(slot) = self.entry.get_mut(&key) {
+    self.entry.with_mut(&key, |slot| {
       slot.step = new_step;
       slot.has_batch = false;
-    }
+    });
     Probe::Refill
   }
 
@@ -315,13 +330,13 @@ impl CacheState {
     match self.probe(key, kind, now_ms) {
       Probe::Live(window) => {
         let id = window.next;
-        if let Some(slot) = self.entry.get_mut(&key) {
+        self.entry.with_mut(&key, |slot| {
           if let Some(after) = id.checked_add(1) {
             slot.next = after;
           } else {
             slot.has_batch = false;
           }
-        }
+        });
         Take::Id(id)
       }
       Probe::Refill => Take::Refill,
@@ -353,13 +368,13 @@ impl CacheState {
     if remaining >= count {
       let span = i64::try_from(count - 1).map_err(|_| AutoIdErr::BadCount { count })?;
       let last = window.next.saturating_add(span).min(window.end);
-      if let Some(slot) = self.entry.get_mut(&key) {
+      self.entry.with_mut(&key, |slot| {
         if let Some(after) = last.checked_add(1) {
           slot.next = after;
         } else {
           slot.has_batch = false;
         }
-      }
+      });
       return Ok(BatchTake::Range(window.next..=last));
     }
     // A batch is all-or-nothing: when the type headroom cannot satisfy `count`,
@@ -371,10 +386,10 @@ impl CacheState {
     // The short window is discarded inside the TTL, so grow the step now to
     // avoid one TiKV CAS round trip per batch forever.
     let grown = window.step.saturating_mul(2).min(self.eff_step(kind));
-    if let Some(slot) = self.entry.get_mut(&key) {
+    self.entry.with_mut(&key, |slot| {
       slot.step = grown;
       slot.has_batch = false;
-    }
+    });
     Ok(BatchTake::Refill)
   }
 
@@ -452,7 +467,7 @@ impl CacheState {
       .resident_map
       .keys()
       .copied()
-      .filter(|key| self.entry.peek(key).is_some_and(&mut pred))
+      .filter(|key| self.entry.peek(key).is_some_and(|slot| pred(&slot)))
       .collect()
   }
 

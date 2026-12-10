@@ -16,8 +16,8 @@ fn concat(left: &str, right: &str) -> String {
     },
   ];
   let col_li = [
-    Datum::Jsonb(left_doc.as_bytes()),
-    Datum::Jsonb(right_doc.as_bytes()),
+    Datum::Jsonb(left_doc.as_ref()),
+    Datum::Jsonb(right_doc.as_ref()),
   ];
   let arg_li = [ExprId(0), ExprId(1)];
   let ir = ExprIr::new(&node_li, &arg_li);
@@ -28,9 +28,7 @@ fn concat(left: &str, right: &str) -> String {
   else {
     panic!("expected jsonb");
   };
-  JsonbDoc::from_raw_bytes(raw)
-    .expect("result document")
-    .to_json_string()
+  raw.to_json_string()
 }
 
 #[test]

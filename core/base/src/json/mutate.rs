@@ -2,27 +2,27 @@
 
 use sonic_rs::{JsonType, JsonValueMutTrait, JsonValueTrait, Value};
 
-use super::{JsonbDoc, validate::MAX_JSON_DEPTH};
+use super::{JsonbDoc, JsonbRef, validate::MAX_JSON_DEPTH};
 use crate::error::Error;
 
 /// Removes object members whose value is JSON `null`, recursively.
 ///
 /// When `strip_in_arrays` is set, `null` array elements are removed as well.
-pub fn jsonb_strip_nulls(value: &[u8], strip_in_arrays: bool) -> Result<JsonbDoc, Error> {
-  let mut parsed = JsonbDoc::parse_either(value)?;
+pub fn jsonb_strip_nulls(value: JsonbRef<'_>, strip_in_arrays: bool) -> Result<JsonbDoc, Error> {
+  let mut parsed = to_value(value)?;
   strip_object_null(&mut parsed, 0, strip_in_arrays)?;
   JsonbDoc::from_value(&parsed)
 }
 
 /// Replaces the value addressed by `path_li`, optionally creating missing final keys/elements.
 pub fn jsonb_set(
-  target: &[u8],
+  target: JsonbRef<'_>,
   path_li: &[&str],
-  value: &[u8],
+  value: JsonbRef<'_>,
   create_missing: bool,
 ) -> Result<JsonbDoc, Error> {
-  let mut root = JsonbDoc::parse_either(target)?;
-  let patch = JsonbDoc::parse_either(value)?;
+  let mut root = to_value(target)?;
+  let patch = to_value(value)?;
   let Some((last, prefix)) = path_li.split_last() else {
     return JsonbDoc::from_value(&root);
   };
@@ -34,13 +34,13 @@ pub fn jsonb_set(
 
 /// Inserts `value` at `path_li` before or after an array element, or as a new object key.
 pub fn jsonb_insert(
-  target: &[u8],
+  target: JsonbRef<'_>,
   path_li: &[&str],
-  value: &[u8],
+  value: JsonbRef<'_>,
   insert_after: bool,
 ) -> Result<JsonbDoc, Error> {
-  let mut root = JsonbDoc::parse_either(target)?;
-  let patch = JsonbDoc::parse_either(value)?;
+  let mut root = to_value(target)?;
+  let patch = to_value(value)?;
   let Some((last, prefix)) = path_li.split_last() else {
     return JsonbDoc::from_value(&root);
   };
@@ -48,6 +48,13 @@ pub fn jsonb_insert(
     insert_member(container, last, patch, insert_after)?;
   }
   JsonbDoc::from_value(&root)
+}
+
+/// Parses one validated binary document into a mutable JSON value.
+fn to_value(view: JsonbRef<'_>) -> Result<Value, Error> {
+  let mut text = String::with_capacity(view.as_bytes().len());
+  view.write_json_string(&mut text);
+  sonic_rs::from_str(&text).map_err(|_| Error::InvalidText("invalid jsonb document"))
 }
 
 fn strip_object_null(value: &mut Value, depth: usize, strip_in_arrays: bool) -> Result<(), Error> {

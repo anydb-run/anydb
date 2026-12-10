@@ -63,8 +63,9 @@ pub use id::{
 };
 pub use identity::{LeaseOwnerId, NodeId};
 pub use json::{
-  JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, jsonb_build_array, jsonb_build_object,
-  jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls, write_datum_json,
+  JsonbContainer, JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, jsonb_build_array,
+  jsonb_build_object, jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls,
+  write_datum_json,
 };
 pub use key::{KeyBound, KeyRange, strinc};
 pub use lock::{LockStrength, LockWait};

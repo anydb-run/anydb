@@ -1,6 +1,6 @@
 use core::cmp::Ordering;
 
-use anydb_base::{JsonbDoc, JsonbRef, OwnedDatum};
+use anydb_base::OwnedDatum;
 
 use super::{
   EvalPolicy,
@@ -39,25 +39,6 @@ fn float_order(left: f64, right: f64) -> Ordering {
     None if left.is_nan() && right.is_nan() => Ordering::Equal,
     None if left.is_nan() => Ordering::Greater,
     None => Ordering::Less,
-  }
-}
-
-fn jsonb_order(left: &[u8], right: &[u8]) -> Result<Ordering> {
-  match (JsonbRef::from_bytes(left), JsonbRef::from_bytes(right)) {
-    (Some(left), Some(right)) => Ok(left.cmp(&right)),
-    (Some(left), None) => {
-      let right = JsonbDoc::from_json_bytes(right).map_err(|_| Error::TypeMismatch)?;
-      Ok(left.cmp(&right.as_ref()))
-    }
-    (None, Some(right)) => {
-      let left = JsonbDoc::from_json_bytes(left).map_err(|_| Error::TypeMismatch)?;
-      Ok(left.as_ref().cmp(&right))
-    }
-    (None, None) => {
-      let left = JsonbDoc::from_json_bytes(left).map_err(|_| Error::TypeMismatch)?;
-      let right = JsonbDoc::from_json_bytes(right).map_err(|_| Error::TypeMismatch)?;
-      Ok(left.as_ref().cmp(&right.as_ref()))
-    }
   }
 }
 
@@ -118,7 +99,7 @@ pub(crate) fn compare(
       }
       (OwnedDatum::Interval(a), OwnedDatum::Interval(b)) => a.cmp_micro().cmp(&b.cmp_micro()),
       (OwnedDatum::Inet(a), OwnedDatum::Inet(b)) => a.cmp(b),
-      (OwnedDatum::Jsonb(a), OwnedDatum::Jsonb(b)) => jsonb_order(a.as_slice(), b.as_slice())?,
+      (OwnedDatum::Jsonb(a), OwnedDatum::Jsonb(b)) => a.cmp(b),
       (OwnedDatum::Array(a), OwnedDatum::Array(b)) => a.cmp(b),
       _ => return Err(Error::TypeMismatch),
     }

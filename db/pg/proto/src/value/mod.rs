@@ -21,7 +21,7 @@ use core::{
 use std::net::IpAddr;
 
 use anydb_base::{
-  Datum, JsonbDoc, JsonbRef, MAX_SMALL_SCALE, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayBuilder,
+  Datum, JsonbDoc, MAX_SMALL_SCALE, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayBuilder,
   SqlArrayRef, SqlDecimal, SqlInterval, SqlType, write_date, write_time, write_time_tz,
 };
 use anydb_int::{
@@ -126,10 +126,7 @@ pub fn encode_datum_text(datum: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
     }
     Datum::Vector(value) => write_vector(out, value),
     Datum::Oid(value) => push_int(out, value),
-    Datum::Jsonb(raw) => {
-      let jb = JsonbRef::from_bytes(raw).ok_or(ProtoError::BadValue("jsonb"))?;
-      jb.write_json(out);
-    }
+    Datum::Jsonb(view) => view.write_json(out),
     Datum::Inet(value) => write_inet(out, &value)?,
     Datum::Numeric(value) => write_numeric_text(out, value)?,
     Datum::Array(arr) => arr.write_pg_text(out),
@@ -191,11 +188,10 @@ pub fn encode_datum_binary(datum: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
       }
     }
     Datum::Oid(value) => out.extend_from_slice(&value.to_be_bytes()),
-    Datum::Jsonb(raw) => {
+    Datum::Jsonb(view) => {
       // The binary `jsonb` format starts with a version byte.
-      let jb = JsonbRef::from_bytes(raw).ok_or(ProtoError::BadValue("jsonb"))?;
       out.push(1);
-      jb.write_json(out);
+      view.write_json(out);
     }
     Datum::Inet(value) => write_inet_binary(out, &value, false),
     Datum::Numeric(value) => write_numeric_binary(out, value)?,

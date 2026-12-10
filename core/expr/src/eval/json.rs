@@ -73,10 +73,8 @@ pub(crate) fn call<'a>(
     return array_element_li(id, arg(arg_li, 0, id)?, ctx);
   }
   let lhs = arg(arg_li, 0, id)?;
-  if let Datum::Jsonb(raw) = lhs
-    && let Some(jb) = JsonbRef::from_bytes(raw)
-  {
-    return call_binary(id, jb, arg_li, ctx);
+  if let Datum::Jsonb(view) = lhs {
+    return call_binary(id, view, arg_li, ctx);
   }
   call_text(id, lhs, arg_li, ctx)
 }
@@ -93,9 +91,7 @@ fn call_binary<'a>(
       let Some(val) = jb.navigate(key) else {
         return Ok(Datum::Null);
       };
-      let mut out = Vec::new();
-      val.write_root_bin(&mut out);
-      Ok(Datum::Jsonb(ctx.alloc_raw_owned(out)))
+      Ok(Datum::Jsonb(ctx.alloc_jsonb_owned(val.to_doc())))
     }
     FuncId::JsonbGetText => {
       let key = as_text(arg(arg_li, 1, id)?)?;
@@ -115,9 +111,7 @@ fn call_binary<'a>(
       let Some(val) = jb.navigate_path(&ref_li) else {
         return Ok(Datum::Null);
       };
-      let mut out = Vec::new();
-      val.write_root_bin(&mut out);
-      Ok(Datum::Jsonb(ctx.alloc_raw_owned(out)))
+      Ok(Datum::Jsonb(ctx.alloc_jsonb_owned(val.to_doc())))
     }
     FuncId::JsonbPathGetText => {
       let seg_li = path_segment_li(arg(arg_li, 1, id)?)?;
@@ -299,13 +293,10 @@ fn call_text<'a>(
 
 /// Parses a JSON document.
 pub(super) fn parse(datum: Datum<'_>) -> Result<Value> {
-  if let Datum::Jsonb(raw) = datum {
-    if let Some(jb) = JsonbRef::from_bytes(raw) {
-      let mut buf = Vec::with_capacity(raw.len());
-      jb.write_json(&mut buf);
-      return sonic_rs::from_slice::<Value>(&buf).map_err(|_| Error::Json("malformed document"));
-    }
-    return sonic_rs::from_slice::<Value>(raw).map_err(|_| Error::Json("malformed document"));
+  if let Datum::Jsonb(view) = datum {
+    let mut text = String::with_capacity(view.as_bytes().len());
+    view.write_json_string(&mut text);
+    return sonic_rs::from_str::<Value>(&text).map_err(|_| Error::Json("malformed document"));
   }
   let raw = as_text(datum)?;
   sonic_rs::from_str::<Value>(raw).map_err(|_| Error::Json("malformed document"))
@@ -314,10 +305,9 @@ pub(super) fn parse(datum: Datum<'_>) -> Result<Value> {
 /// Expands a `jsonb` array into a SQL array of elements; the projection
 /// executor expands the returned array into one row per element.
 fn array_element_li<'a>(id: FuncId, value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
-  let Datum::Jsonb(raw) = value else {
+  let Datum::Jsonb(reader) = value else {
     return Ok(Datum::Null);
   };
-  let reader = JsonbRef::from_bytes(raw).ok_or(Error::Json("malformed jsonb document"))?;
   let count = reader
     .array_len()
     .ok_or(Error::Json("jsonb_array_elements expects a jsonb array"))?;
@@ -325,13 +315,13 @@ fn array_element_li<'a>(id: FuncId, value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> R
   let elem_ty = if text { SqlType::Text } else { SqlType::Jsonb };
   let mut builder = SqlArrayBuilder::with_capacity(elem_ty, count, true, 0)
     .map_err(|_| Error::InvalidArgument("cannot build jsonb element array"))?;
-  let mut buf = Vec::new(); // `push_datum` copies, so reuse one buffer per element.
+  let mut buf = Vec::new();
   for index in 0..count {
     let element = reader
       .get_index_usize(index)
       .ok_or(Error::Json("corrupt jsonb array"))?;
-    buf.clear();
     if text {
+      buf.clear();
       if !element.write_text(&mut buf) {
         builder
           .push_null()
@@ -343,9 +333,9 @@ fn array_element_li<'a>(id: FuncId, value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> R
         .push_datum(Datum::Text(text))
         .map_err(|_| Error::InvalidArgument("cannot append jsonb element"))?;
     } else {
-      element.write_root_bin(&mut buf);
+      let doc = element.to_doc();
       builder
-        .push_datum(Datum::Jsonb(&buf))
+        .push_datum(Datum::Jsonb(doc.as_ref()))
         .map_err(|_| Error::InvalidArgument("cannot append jsonb element"))?;
     }
   }
@@ -365,9 +355,7 @@ fn array_element_li<'a>(id: FuncId, value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> R
 /// text instead of the binary container.
 fn parse_jsonb_doc(datum: Datum<'_>) -> Result<JsonbDoc> {
   match datum {
-    Datum::Jsonb(raw) => {
-      JsonbDoc::from_json_bytes(raw).map_err(|_| Error::Json("malformed document"))
-    }
+    Datum::Jsonb(view) => Ok(JsonbDoc::from_ref(&view)),
     other => {
       JsonbDoc::from_json_str(as_text(other)?).map_err(|_| Error::Json("malformed document"))
     }
@@ -379,9 +367,7 @@ fn parse_jsonb_doc(datum: Datum<'_>) -> Result<JsonbDoc> {
 /// A binary right operand is borrowed in place; textual JSON is encoded once
 /// and then evaluated by the same key-sorted/indexed routine.
 fn eval_contains(left: JsonbRef<'_>, rhs: Datum<'_>) -> Result<Datum<'static>> {
-  if let Datum::Jsonb(raw) = rhs
-    && let Some(needle) = JsonbRef::from_bytes(raw)
-  {
+  if let Datum::Jsonb(needle) = rhs {
     return Ok(Datum::Bool(left.contains(needle)));
   }
   let doc = parse_jsonb_doc(rhs)?;
@@ -441,7 +427,7 @@ fn concat_doc<'a>(mut left: Value, mut right: Value, ctx: &'a EvalCtx<'a>) -> Re
   };
   let doc =
     JsonbDoc::from_value(&merged).map_err(|_| Error::Json("cannot encode jsonb document"))?;
-  Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
+  Ok(Datum::Jsonb(ctx.alloc_jsonb_owned(doc)))
 }
 
 /// Serialises a JSON fragment.
@@ -549,7 +535,7 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
   match id {
     FuncId::JsonbBuildArray => {
       let doc = jsonb_build_array(arg_li).map_err(|_| Error::Json("cannot build jsonb array"))?;
-      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
+      Ok(Datum::Jsonb(ctx.alloc_jsonb_owned(doc)))
     }
     FuncId::JsonBuildArray => {
       // `json` keeps every element verbatim and renders SQL `NULL` as `null`.
@@ -583,7 +569,7 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
         .collect::<Result<SmallVec<[(&str, Datum<'a>); 8]>>>()?;
       let doc =
         jsonb_build_object(&pair_li).map_err(|_| Error::Json("cannot build jsonb object"))?;
-      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
+      Ok(Datum::Jsonb(ctx.alloc_jsonb_owned(doc)))
     }
     FuncId::JsonBuildObject => {
       if arg_li.len() % 2 != 0 {
@@ -619,7 +605,7 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
     FuncId::ToJsonb => {
       let value = arg(arg_li, 0, id)?;
       let doc = jsonb_from_datum(value).map_err(|_| Error::Json("cannot convert to jsonb"))?;
-      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
+      Ok(Datum::Jsonb(ctx.alloc_jsonb_owned(doc)))
     }
     FuncId::JsonbStripNulls => {
       let value = arg(arg_li, 0, id)?;
@@ -640,7 +626,7 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
       let raw = jsonb_raw(value)?;
       let doc = jsonb_strip_nulls(raw, strip_in_arrays)
         .map_err(|_| Error::Json("cannot strip jsonb nulls"))?;
-      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
+      Ok(Datum::Jsonb(ctx.alloc_jsonb_owned(doc)))
     }
     FuncId::JsonbSet | FuncId::JsonbInsert => {
       let target = arg(arg_li, 0, id)?;
@@ -678,15 +664,15 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
         | AnydbBaseError::InvalidParameter(msg) => Error::InvalidArgument(msg),
         _ => Error::Json("cannot mutate jsonb document"),
       })?;
-      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
+      Ok(Datum::Jsonb(ctx.alloc_jsonb_owned(doc)))
     }
     _ => Err(Error::InvalidArgument("not a jsonb constructor")),
   }
 }
 
-fn jsonb_raw<'a>(datum: Datum<'a>) -> Result<&'a [u8]> {
+fn jsonb_raw<'a>(datum: Datum<'a>) -> Result<JsonbRef<'a>> {
   match datum {
-    Datum::Jsonb(raw) => Ok(raw),
+    Datum::Jsonb(view) => Ok(view),
     other => Err(Error::TypeMismatch {
       expected: "jsonb",
       actual: type_name(other),

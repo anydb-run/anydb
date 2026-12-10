@@ -271,7 +271,7 @@ impl AggState {
               .collect();
             let doc = jsonb_build_array(&value_li)
               .map_err(|_| Error::Invalid("jsonb_agg could not build a JSON array"))?;
-            OwnedDatum::Jsonb(doc.into_bytes())
+            OwnedDatum::Jsonb(doc)
           }
         }
       }
@@ -301,7 +301,7 @@ impl AggState {
               .collect();
             let doc = jsonb_build_object(&value_li)
               .map_err(|_| Error::Invalid("jsonb_object_agg could not build a JSON object"))?;
-            OwnedDatum::Jsonb(doc.into_bytes())
+            OwnedDatum::Jsonb(doc)
           }
         }
       }

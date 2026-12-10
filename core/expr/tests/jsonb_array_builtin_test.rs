@@ -26,8 +26,7 @@ fn jsonb_text(value: &OwnedDatum) -> String {
   let OwnedDatum::Jsonb(raw) = value else {
     panic!("expected jsonb, got {value:?}");
   };
-  let doc = JsonbDoc::from_raw_bytes(raw.clone()).expect("jsonb document");
-  doc.to_json_string()
+  raw.to_json_string()
 }
 
 fn array_text(value: &OwnedDatum) -> String {
@@ -69,16 +68,16 @@ fn jsonb_constructor_and_mutator() {
   let updated = call(
     FuncId::JsonbSet,
     &[
-      Datum::Jsonb(target.as_bytes()),
+      Datum::Jsonb(target.as_ref()),
       Datum::Array(path.as_ref()),
-      Datum::Jsonb(patch.as_bytes()),
+      Datum::Jsonb(patch.as_ref()),
     ],
   )
   .expect("jsonb_set");
   assert_eq!(jsonb_text(&updated), r#"{"a":{"b":2},"c":null}"#);
 
   let stripped =
-    call(FuncId::JsonbStripNulls, &[Datum::Jsonb(target.as_bytes())]).expect("jsonb_strip_nulls");
+    call(FuncId::JsonbStripNulls, &[Datum::Jsonb(target.as_ref())]).expect("jsonb_strip_nulls");
   assert_eq!(jsonb_text(&stripped), r#"{"a":{"b":1}}"#);
 
   let list = JsonbDoc::from_json_str("[1,3]").expect("list");
@@ -86,9 +85,9 @@ fn jsonb_constructor_and_mutator() {
   let inserted = call(
     FuncId::JsonbInsert,
     &[
-      Datum::Jsonb(list.as_bytes()),
+      Datum::Jsonb(list.as_ref()),
       Datum::Array(insert_path.as_ref()),
-      Datum::Jsonb(patch.as_bytes()),
+      Datum::Jsonb(patch.as_ref()),
     ],
   )
   .expect("jsonb_insert");
@@ -193,9 +192,9 @@ fn jsonb_set_accepts_text_path() {
   let updated = call(
     FuncId::JsonbSet,
     &[
-      Datum::Jsonb(target.as_bytes()),
+      Datum::Jsonb(target.as_ref()),
       Datum::Text("{a}"),
-      Datum::Jsonb(patch.as_bytes()),
+      Datum::Jsonb(patch.as_ref()),
     ],
   )
   .expect("jsonb_set text path");
@@ -235,9 +234,9 @@ fn jsonb_pg19_edge_case() {
   let unchanged_empty = call(
     FuncId::JsonbSet,
     &[
-      Datum::Jsonb(target.as_bytes()),
+      Datum::Jsonb(target.as_ref()),
       Datum::Array(empty_path.as_ref()),
-      Datum::Jsonb(patch.as_bytes()),
+      Datum::Jsonb(patch.as_ref()),
     ],
   )
   .expect("jsonb_set empty path");
@@ -246,9 +245,9 @@ fn jsonb_pg19_edge_case() {
   let no_intermediate = call(
     FuncId::JsonbSet,
     &[
-      Datum::Jsonb(target.as_bytes()),
+      Datum::Jsonb(target.as_ref()),
       Datum::Text("{b,c}"),
-      Datum::Jsonb(patch.as_bytes()),
+      Datum::Jsonb(patch.as_ref()),
       Datum::Bool(true),
     ],
   )
@@ -258,9 +257,9 @@ fn jsonb_pg19_edge_case() {
   let null_flag = call(
     FuncId::JsonbSet,
     &[
-      Datum::Jsonb(target.as_bytes()),
+      Datum::Jsonb(target.as_ref()),
       Datum::Text("{a}"),
-      Datum::Jsonb(patch.as_bytes()),
+      Datum::Jsonb(patch.as_ref()),
       Datum::Null,
     ],
   )
@@ -270,9 +269,9 @@ fn jsonb_pg19_edge_case() {
   let bad_flag = call(
     FuncId::JsonbInsert,
     &[
-      Datum::Jsonb(target.as_bytes()),
+      Datum::Jsonb(target.as_ref()),
       Datum::Text("{b}"),
-      Datum::Jsonb(patch.as_bytes()),
+      Datum::Jsonb(patch.as_ref()),
       Datum::Int4(1),
     ],
   );
@@ -281,9 +280,9 @@ fn jsonb_pg19_edge_case() {
   let dup_key = call(
     FuncId::JsonbInsert,
     &[
-      Datum::Jsonb(target.as_bytes()),
+      Datum::Jsonb(target.as_ref()),
       Datum::Text("{a}"),
-      Datum::Jsonb(patch.as_bytes()),
+      Datum::Jsonb(patch.as_ref()),
       Datum::Bool(false),
     ],
   );
@@ -294,9 +293,9 @@ fn jsonb_pg19_edge_case() {
   let ins_prepend = call(
     FuncId::JsonbInsert,
     &[
-      Datum::Jsonb(arr_doc.as_bytes()),
+      Datum::Jsonb(arr_doc.as_ref()),
       Datum::Text("{-9}"),
-      Datum::Jsonb(patch.as_bytes()),
+      Datum::Jsonb(patch.as_ref()),
       Datum::Bool(true),
     ],
   )
@@ -306,9 +305,9 @@ fn jsonb_pg19_edge_case() {
   let ins_append = call(
     FuncId::JsonbInsert,
     &[
-      Datum::Jsonb(arr_doc.as_bytes()),
+      Datum::Jsonb(arr_doc.as_ref()),
       Datum::Text("{2}"),
-      Datum::Jsonb(patch.as_bytes()),
+      Datum::Jsonb(patch.as_ref()),
       Datum::Bool(true),
     ],
   )

@@ -19,7 +19,7 @@ use core::{
 };
 use std::{borrow::Cow, fs, path::PathBuf, rc::Rc};
 
-use anydb_base::{OwnedDatum, SqlArray, SqlDecimal, SqlType, crc32};
+use anydb_base::{JsonbDoc, OwnedDatum, SqlArray, SqlDecimal, SqlType, crc32};
 use anydb_frame::Frame;
 use anydb_kv::KvClient;
 use anydb_sql_dialect::SqlDialect;

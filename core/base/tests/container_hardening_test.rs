@@ -270,14 +270,11 @@ fn numeric_scale_is_clamped_and_negative_fraction_truncates_to_zero() {
 }
 
 #[test]
-fn jsonb_document_reject_unvalidated_text_in_datum_json() {
+fn jsonb_document_renders_validated_binary_datum() {
   let doc = JsonbDoc::from_json_str(r#"{"a":1}"#).unwrap();
   let mut out = String::new();
-  anydb_base::write_datum_json(Datum::Jsonb(doc.as_bytes()), &mut out).unwrap();
+  anydb_base::write_datum_json(Datum::Jsonb(doc.as_ref()), &mut out).unwrap();
   assert_eq!(out, r#"{"a":1}"#);
-
-  let err = anydb_base::write_datum_json(Datum::Jsonb(br#"{"a":1}"#), &mut out);
-  assert!(err.is_err());
 }
 
 #[test]
@@ -296,7 +293,7 @@ fn jsonb_nesting_at_limit_round_trip() {
 
   assert!(JsonbRef::from_bytes(deep_one.as_bytes()).is_some());
   assert_eq!(
-    jsonb_strip_nulls(deep_one.as_bytes(), false).unwrap(),
+    jsonb_strip_nulls(deep_one.as_ref(), false).unwrap(),
     deep_one
   );
 
@@ -309,9 +306,8 @@ fn jsonb_nesting_at_limit_round_trip() {
 
 #[test]
 fn jsonb_nesting_over_limit_is_rejected() {
-  // Encoding and null stripping both refuse the 65th container level.
+  // Encoding refuses the 65th container level before any document exists.
   assert!(JsonbDoc::from_json_str(&nested_json_text(65, "1")).is_err());
-  assert!(jsonb_strip_nulls(nested_json_text(65, "1").as_bytes(), false).is_err());
 
   // Binary validation accepts 64 containers and rejects the 65th.
   let mut at_limit = vec![JSONB_BIN_MAGIC];

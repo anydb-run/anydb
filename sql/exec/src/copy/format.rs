@@ -628,7 +628,7 @@ fn parse_field(field: CopyField, ty: SqlType) -> Result<OwnedDatum> {
     SqlType::Jsonb => {
       let doc = JsonbDoc::from_json_str(&field)
         .map_err(|_| Error::Invalid("COPY jsonb value is invalid"))?;
-      OwnedDatum::Jsonb(doc.into_bytes())
+      OwnedDatum::Jsonb(doc)
     }
     // `json` keeps the original text; wrapping it in the binary `jsonb` form
     // would silently change the declared type and its duplicate-key hex_raw.
