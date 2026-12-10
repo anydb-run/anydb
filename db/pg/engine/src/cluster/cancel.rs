@@ -178,7 +178,7 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
       }
       self
         .pid_li
-        .extend(self.engine.cancel_node_backends(signal.reason));
+        .extend(self.engine.cancel_node_backend_li(signal.reason));
       delete_li.push(key);
       return;
     }
