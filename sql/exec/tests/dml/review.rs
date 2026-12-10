@@ -310,8 +310,7 @@ impl DmlHostSpi<MockTiKvClient> for ReorderedRouteHost {
       hook_li.borrow_mut().push(entry);
       Ok(())
     }
-  }
-}
+  }}
 
 #[test]
 fn insert_on_conflict_probes_a_reordered_child_partition() -> TestResult {
@@ -477,8 +476,7 @@ impl DmlHostSpi<MockTiKvClient> for ValidateRecordHost {
       projection,
       fence: SchemaFence::from_meta(&self.target),
     }))
-  }
-}
+  }}
 
 #[test]
 fn routed_update_validates_with_parent_column_ids() -> TestResult {
@@ -577,8 +575,7 @@ impl DmlHostSpi<MockTiKvClient> for TwoPartitionHost {
       projection,
       fence: SchemaFence::from_meta(&meta),
     }))
-  }
-}
+  }}
 
 #[test]
 fn pk_less_update_keeps_partition_handles_distinct() -> TestResult {

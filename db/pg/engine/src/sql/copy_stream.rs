@@ -16,10 +16,12 @@ use anydb_exec::{CopyFormat, CopyParser, DataRow, ExecContext, PhysExec};
 use anydb_expr::EvalEffect;
 use anydb_pg_proto::{DecodeBuf, PgResult, encode_datum_binary, pg_error};
 use anydb_sql_dialect::PgDialect;
-use anydb_sysview::PgSysViewProvider;
 use hio_sync::AbortToken;
 
-use super::{exec_bridge::exec_diag, *};
+use super::{
+  exec_bridge::{PgExecProvider, exec_diag},
+  *,
+};
 use crate::sql::dml_host::split_record_li;
 
 /// Hard cap of the in-flight `COPY FROM STDIN` buffer.
@@ -83,7 +85,7 @@ impl<B: KvClient> CopyOutStream<B> {
     if let Some(record) = self.pending.pop_front() {
       return Ok(Some(record));
     }
-    let mut ctx = ExecContext::<PgDialect, PgSysViewProvider, B>::new_in(budget)
+    let mut ctx = ExecContext::<PgDialect, PgExecProvider<B>, B>::new_in(budget)
       .with_abort(abort.clone())
       .with_effect(Rc::clone(&self.effect));
     ctx.now_micro = now_micro;

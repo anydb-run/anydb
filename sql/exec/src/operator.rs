@@ -49,6 +49,7 @@ use crate::{
   scan::{ScanExec, encode_pk_handle_ordered},
   sequence::SequenceExec,
   spill::{RunFilterKind, SpillBackend, SpillManager, SpillRunReader, context_spill},
+  table_func::TableFuncExec,
   window::WindowExec,
 };
 
@@ -65,5 +66,7 @@ include!("operator/hash_join_grace.rs");
 include!("operator/merge_join.rs");
 
 include!("operator/correlated.rs");
+
+include!("operator/lateral.rs");
 
 include!("operator/recursive.rs");

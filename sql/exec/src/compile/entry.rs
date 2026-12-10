@@ -58,7 +58,7 @@ pub struct LeafBuildCtx<'a, B: KvClient = TiKvClient> {
 ///
 /// Returning `None` asks the compiler to report the node as unsupported.
 /// Implementations are static: the compiler is generic over the builder type
-/// instead of carrying a `dyn FnMut`.
+/// instead of carrying a boxed closure.
 pub trait LeafBuilder<B: KvClient = TiKvClient> {
   /// Builds the leaf for `id`, or `None` when `id` is not a storage leaf.
   fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> Result<Option<Box<PhysExec<B>>>>;

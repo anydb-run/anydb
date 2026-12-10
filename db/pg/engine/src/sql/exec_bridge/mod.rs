@@ -11,19 +11,18 @@ use std::{rc::Rc, time::Instant};
 pub(super) type LeafOuter<'a> = Option<&'a OuterRowCell>;
 
 use anydb_base::{
-  ColId, DatabaseId, Error, IndexId, JsonbContainer, JsonbDoc, JsonbValRef, KeyBound, KeyRange,
-  LockStrength as AstLockStrength, LockStrength as StoreLockStrength, LockWait as AstLockWait,
-  LockWait, OwnedDatum, RoleScope, SqlDiag, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
-  now_us, strinc,
+  ColId, DatabaseId, Error, IndexId, KeyBound, KeyRange, LockStrength as AstLockStrength,
+  LockStrength as StoreLockStrength, LockWait as AstLockWait, LockWait, OwnedDatum, RoleScope,
+  SqlDiag, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget, now_us, strinc,
 };
 use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   AnalyzeExec, CompiledDag, Compiler, CteStateMap, DagCompileCtx, DataChunk, DataRow,
   Error as ExecError, EvalEnv, ExecContext, FilterExec, IndexLookUpExec, LeafBuilder, OuterRowCell,
-  PhysExec, PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr, ScanExec, SlotValue, SpiExecFn,
-  SysEvalHost, SysScanExec, TableRangeLi, TableScanExec, TiKvDagExec, ValuesExec, compile_dag_plan,
-  dialect_policy, eval_expr_env, eval_plugin_srf,
+  PhysExec, PointGetExec, Predicate, ScalarExpr, ScanExec, SlotValue, SysEvalHost, SysScanExec,
+  TableFuncExec, TableFuncSpec, TableRangeLi, TableScanExec, TiKvDagExec, ValuesExec,
+  compile_dag_plan, dialect_policy, eval_expr_env, ext_srf_out_ty, table_func_out_ty,
 };
 use anydb_expr::{BinaryOp, EvalEffect, ExprId, ExprIr, ExprNode, FuncId};
 use anydb_fts::{GinStore, TiKvGinStore};
@@ -57,7 +56,7 @@ use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_ir::{JoinKind as AstJoinKind, SortDir};
 use anydb_store::{SqlTxn, TableStore};
 use anydb_sysview::{
-  AvailableExtensionMeta, ExtensionMeta, PgSysViewProvider, RELATION_LI, RoutineMeta,
+  AvailableExtensionMeta, ExtensionMeta, RELATION_LI, RoutineMeta,
   SessionAuth as AnyDbSysviewSessionIdentity, SnapshotSource, SysContext, UsageCounter,
   UsageSnapshot, is_billing_view, relation_by_oid, schema_pg_oid,
 };
@@ -76,6 +75,7 @@ mod analyze;
 mod ctx;
 mod diag;
 mod dml_correlated;
+mod exec_provider;
 mod explain;
 mod fast_select;
 mod fast_update;
@@ -91,17 +91,17 @@ mod range;
 mod row;
 mod splitter_ctx;
 mod sql_srf;
-mod srf;
 mod stream;
 
 pub(crate) use self::{
   analyze::{AnalyzeTarget, check_one_table_priv, check_plan_table_priv, execute_analyze},
   ctx::{
-    BridgeCtx, PgHost, PgHostProvider, TransitionTableMap, execute_query_plan,
-    execute_query_plan_rc, execute_query_plan_with_cte, prepare_exec_host,
+    BridgeCtx, GucUpdateLi, PgHost, PgHostProvider, PgQueryHost, TransitionTableMap,
+    execute_query_plan, execute_query_plan_rc, execute_query_plan_with_cte, prepare_exec_host,
   },
   diag::{engine_diag, exec_diag, internal, is_schema_fence_err, store_diag},
   dml_correlated::{build_dml_correlated, compile_dml_input},
+  exec_provider::PgExecProvider,
   explain::execute_explain,
   fast_select::{
     AutocommitSelectCtx, PointSelectFastPlan, execute_point_select_autocommit,
@@ -113,10 +113,6 @@ pub(crate) use self::{
   row::{
     assignment_li, build_usage_snapshot, col_ref_li, encode_pk_handle, expr_ref_li, handle_col,
     pk_col_li, row_handle_for_insert,
-  },
-  srf::{
-    datum_element_li, generate_series, jsonb_array_element_li, jsonb_each_col_li,
-    jsonb_object_key_li,
   },
   stream::{PortalStream, StreamInit, prepare_query_stream_rc, pull_portal_fut},
 };

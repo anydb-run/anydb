@@ -192,6 +192,13 @@ impl<B: KvClient> DmlHostSpi<B> for BaseHost<B> {
   async fn eval_default(&mut self, _expr: &str) -> Result<Option<anydb_base::OwnedDatum>> {
     Ok(None)
   }
+  fn has_before_insert_trigger(&self) -> bool {
+    false
+  }
+
+  fn has_partition_key(&self) -> bool {
+    false
+  }
 }
 
 /// Pulls one batch through a stateless base host.
@@ -266,6 +273,14 @@ macro_rules! delegate_simple {
 
     async fn before_stmt(&mut self, event: anydb_exec::DmlEvent) -> anydb_exec::Result<()> {
       self.$field.before_stmt(event).await
+    }
+
+    fn has_before_insert_trigger(&self) -> bool {
+      self.$field.has_before_insert_trigger()
+    }
+
+    fn has_partition_key(&self) -> bool {
+      self.$field.has_partition_key()
     }
 
     async fn compute_generated_col_li(

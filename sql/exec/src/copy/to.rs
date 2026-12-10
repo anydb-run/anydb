@@ -53,7 +53,6 @@ const fn default_null_str(format: CopyFormat) -> &'static str {
 }
 
 impl<B: KvClient> CopyToExec<B> {
-  /// Pulls one child chunk and returns its formatted payload.
   /// Restarts the input payload.
   pub fn reset(&mut self) -> Result<()> {
     self.input.reset()?;
@@ -61,6 +60,7 @@ impl<B: KvClient> CopyToExec<B> {
     Ok(())
   }
 
+  /// Pulls one child chunk and returns its formatted payload.
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,

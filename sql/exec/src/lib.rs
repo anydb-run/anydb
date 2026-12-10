@@ -30,6 +30,7 @@ pub(crate) mod runtime_filter;
 pub(crate) mod scan;
 pub(crate) mod sequence;
 pub(crate) mod spill;
+pub(crate) mod table_func;
 pub(crate) mod window;
 
 pub use aggregate::{
@@ -62,37 +63,43 @@ pub use dml::{
 };
 pub use error::{Error, Result, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_UNIQUE_VIOLATION};
 pub use eval::{
-  EvalEnv, EvalScratch, OuterRowCell, PluginGucSyncFn, SlotValue, SpiExecFn, SubqueryCell,
+  EvalEnv, EvalScratch, OuterRowCell, PluginResult, PluginSqlResult, SlotValue, SubqueryCell,
   SysEvalHost, SysViewHostSpi, eval_bool, eval_bool_env, eval_expr, eval_expr_async, eval_expr_env,
   eval_expr_offset, eval_expr_offset_env, eval_expr_with, eval_expr_with_col_li,
   eval_expr_with_col_li_env, eval_expr_with_env, eval_expr_with_offset, eval_expr_with_offset_env,
-  eval_plugin_srf, eval_reg_oid_cast, eval_row_async, predicate_holds, predicate_holds_env,
+  eval_plugin_srf, eval_reg_oid_cast, eval_row_async, plugin_feature_not_supported,
+  predicate_holds, predicate_holds_env,
 };
 pub use expr::{Predicate, ScalarExpr, cmp_datum, datum_text};
 pub use hierarchy::{HierarchyCfg, HierarchyExec, SiblingKey};
 pub use operator::{
   CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
   CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec, DistinctExec,
-  ExecutorMeta, FilterExec, HashJoinExec, JoinKind, LateralJoinCfg, LateralJoinExec,
-  LateralRebuild, LimitExec, MergeJoinExec, OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg,
-  PkLookupJoinExec, ProjectExec, RecursiveCteExec, SetOpExec, SingleRowExec, SortKeySpec,
-  SortedExec, SubqueryExec, SubqueryPlan, ValuesExec, cmp_row, collect_all_async,
-  default_null_order, unnest_item_li,
+  ExecutorMeta, FilterExec, HashJoinExec, JoinKind, LateralJoinCfg, LateralJoinExec, LimitExec,
+  MergeJoinExec, OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec,
+  ProjectExec, RecursiveCteExec, SetOpExec, SingleRowExec, SortKeySpec, SortedExec, SubqueryExec,
+  SubqueryPlan, ValuesExec, cmp_row, collect_all_async, default_null_order, unnest_item_li,
 };
 pub use runtime_filter::{
   BLOB_BF8, MAX_BLOOM_KEY_CNT, RuntimeFilter, canonical_encode, canonical_hash, probe_blob,
   probe_range_blob, range_blob,
 };
 pub use scan::{
-  IndexLookUpExec, PointGetExec, SampleMethod, ScanExec, SysScanExec, TableRangeLi,
-  TableSampleExec, TableSampleExecutor, TableScanExec, TiKvDagExec, datum_to_i64, decode_response,
-  decode_response_with_default, encode_pk_col_bytes, encode_pk_handle_for_col_li,
-  encode_pk_handle_ordered, pk_col_li, pk_handle_of_value, project_row,
+  IndexLookUpExec, PointGetExec, SampleMethod, ScanExec, SysScanExec, SysScanHandle,
+  SysScanRegistry, TableRangeLi, TableSampleExec, TableSampleExecutor, TableScanExec, TiKvDagExec,
+  datum_to_i64, decode_response, decode_response_with_default, encode_pk_col_bytes,
+  encode_pk_handle_for_col_li, encode_pk_handle_ordered, pk_col_li, pk_handle_of_value,
+  project_row,
 };
 pub use sequence::{SequenceExec, SequenceMeta, SequenceState};
 pub use spill::{
   HioSpillDevice, MemSpillDevice, RunFilterKind, RunProbe, SpillBackend, SpillDevice, SpillManager,
   SpillRun, SpillRunReader, context_spill, decode_row_li, encode_row_li, sorted_key,
+};
+pub use table_func::{
+  TableFuncExec, TableFuncSpec, datum_element_li, datum_i64, ext_srf_out_ty, generate_series,
+  json_each_col_li, json_record_col_li, jsonb_array_element_li, jsonb_each_col_li,
+  jsonb_object_key_li, table_func_out_ty,
 };
 pub use window::{
   FrameBound, FrameSpec, WindowExec, WindowFuncSpec, WindowSpec, default_frame, validate_frame,

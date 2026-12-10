@@ -459,6 +459,14 @@ impl<B: KvClient> DmlHostSpi<B> for MariaDmlHost<B> {
   async fn eval_default(&mut self, _expr: &str) -> ExecResult<Option<OwnedDatum>> {
     Ok(None)
   }
+
+  fn has_before_insert_trigger(&self) -> bool {
+    false
+  }
+
+  fn has_partition_key(&self) -> bool {
+    false
+  }
 }
 
 /// Pulls one DML operator to completion through the plain MariaDB host.

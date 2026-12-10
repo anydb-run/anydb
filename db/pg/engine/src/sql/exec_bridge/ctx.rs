@@ -16,10 +16,12 @@ use crate::{
   sql::dml_host::{HnswBuffer, run_dml_cte},
 };
 
-/// System-view host provider used by embedded execution.
-pub(crate) type PgHostProvider = PgSysViewProvider;
-/// System-view host used by the embedded PostgreSQL engine.
-pub(crate) type PgHost = SysEvalHost<PgSysViewProvider>;
+/// System-view host provider used by standalone routine evaluation.
+pub(crate) type PgHostProvider = PgExecProvider<TiKvClient>;
+/// System-view host used by standalone routine evaluation.
+pub(crate) type PgHost = SysEvalHost<PgHostProvider>;
+/// System-view host provider used by one compiled statement.
+pub(crate) type PgQueryHost<B> = SysEvalHost<PgExecProvider<B>>;
 /// Mounted trigger transition tables keyed by their synthetic [`TableId`].
 pub(crate) type TransitionTableMap = HashMap<TableId, (TableMeta, Vec<DataRow>)>;
 
@@ -168,7 +170,7 @@ pub(crate) async fn execute_query_plan_with_cte<B: KvClient>(
 pub(crate) async fn prepare_exec_host<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
-) -> PgResult<(Option<Rc<PgHost>>, Option<Rc<RefCell<SpiCache<B>>>>)> {
+) -> PgResult<(Option<Rc<PgQueryHost<B>>>, Option<Rc<RefCell<SpiCache<B>>>>)> {
   let spi_cache = if plan_uses_ext(plan) {
     // An extension call must resolve against the real snapshot; a fabricated
     // empty catalog would silently hide the table it needs.
@@ -187,15 +189,7 @@ pub(crate) async fn prepare_exec_host<B: KvClient>(
   } else {
     None
   };
-  let spi_cb = spi_cache.as_ref().map(|cache| {
-    let cache = Rc::clone(cache);
-    let cb: SpiExecFn = Rc::new(move |sql, read_only, max_row| {
-      let mut cache = cache.borrow_mut();
-      cache.exec(sql, read_only, max_row)
-    });
-    cb
-  });
-  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cb);
+  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cache.clone());
   Ok((sys_host, spi_cache))
 }
 
@@ -211,7 +205,7 @@ pub(super) type ChunkOutcome = Result<Option<DataChunk>, ExecError>;
 #[inline(never)]
 pub(super) fn next_chunk_fut<'a, B: KvClient>(
   exec: &'a mut PhysExec<B>,
-  ctx: &'a mut ExecContext<PgDialect, PgSysViewProvider, B>,
+  ctx: &'a mut ExecContext<PgDialect, PgExecProvider<B>, B>,
 ) -> Pin<Box<impl Future<Output = ChunkOutcome> + 'a>> {
   Box::pin(exec.next_chunk(ctx))
 }
@@ -271,7 +265,7 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
         sql_srf: sql_srf.clone(),
       };
       let mut exec = compile_plan_rc_with_spi(ctx, Rc::clone(&plan_rc), &param_li, compile_cfg)?;
-      let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider, B>::new_in(ctx.budget)
+      let mut exec_ctx = ExecContext::<PgDialect, PgExecProvider<B>, B>::new_in(ctx.budget)
         .with_abort(ctx.abort.clone())
         .with_effect(Rc::clone(&ctx.effect));
       // Every operator of the statement observes the same `now()`.
@@ -384,9 +378,9 @@ pub(super) fn transition_scan_exec<B: KvClient>(
 
 /// Compiles `plan_rc` into a [`PhysExec<B>`] tree backed by live `EngineCtx` leaves.
 /// Session state and optimizer products passed to one plan compilation.
-pub(super) struct PlanCompileCfg {
+pub(super) struct PlanCompileCfg<B: KvClient = TiKvClient> {
   /// Optional PL/SQL and system-view host.
-  pub(super) sys_host: Option<Rc<PgHost>>,
+  pub(super) sys_host: Option<Rc<PgQueryHost<B>>>,
   /// Rows already materialized by data-modifying CTEs.
   pub(super) cte_state: CteStateMap,
   /// GIN candidates and the conjuncts they fully cover.
@@ -403,7 +397,7 @@ pub(super) fn compile_plan_rc_with_spi<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
   param_li: &[OwnedDatum],
-  cfg: PlanCompileCfg,
+  cfg: PlanCompileCfg<B>,
 ) -> PgResult<PhysExec<B>> {
   let PlanCompileCfg {
     sys_host,
@@ -453,7 +447,7 @@ pub(super) fn compile_plan_rc_with_spi<B: KvClient>(
     gin.cand_map,
   );
   let mut compiler =
-    Compiler::<PgDialect, PgSysViewProvider, _, B>::new_rc(Rc::clone(&plan_rc), leaf)
+    Compiler::<PgDialect, PgExecProvider<B>, _, B>::new_rc(Rc::clone(&plan_rc), leaf)
       .with_param_li(param_li.to_vec())
       .with_cte_state(cte_state)
       .with_effect(Rc::clone(&ctx.effect));

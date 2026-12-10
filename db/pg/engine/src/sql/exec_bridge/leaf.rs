@@ -3,12 +3,7 @@
 use anydb_exec::{Error as ExecError, Result as ExecResult};
 use anydb_kv::KvClient;
 
-use super::{
-  LeafOuter,
-  prelude::*,
-  sql_srf::{ExtSrfBuildReq, build_ext_srf_exec},
-  *,
-};
+use super::{LeafOuter, prelude::*, *};
 
 /// Plan artifacts the leaf builder needs: the bound plan, the splitter output
 /// and the DAG compiled once from it.
@@ -48,7 +43,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   leaf_plan: LeafPlan<'_>,
   param_li: &[OwnedDatum],
-  sys_host: Option<Rc<PgHost>>,
+  sys_host: Option<Rc<PgQueryHost<B>>>,
   gin_cand_map: HashMap<PlanId, Vec<Handle>>,
 ) -> Rc<RefCell<impl LeafBuilder<B> + 'static>> {
   let LeafPlan {
@@ -576,92 +571,51 @@ pub(super) fn make_leaf_fn<B: KvClient>(
       })
       .map(|exec| Some(Box::new(exec))),
       PlanNode::TableFunc(func) => {
-        let arg_li = extract_expr_ref_li(plan, func.arg_li.clone())?;
+        let expr_li = extract_expr_ref_li(plan, func.arg_li.clone())?;
         let slot = SlotValue {
           param_li: param_owned.clone(),
           outer_shared: outer.cloned(),
           ..SlotValue::default()
         };
-        let env = EvalEnv {
-          host: sys_host.as_deref(),
-          policy: dialect_policy::<PgDialect>(),
-          now_micro: Some(stmt_now_micro),
-          effect: Some(effect.as_ref()),
-        };
-        let mut eval_arg_li = Vec::with_capacity(arg_li.len());
-        for expr in arg_li {
-          eval_arg_li.push(eval_expr_env(plan, expr, &[], &slot, env)?);
-        }
-        if func.func == TableFunc::ExtSrf {
-          return build_ext_srf_exec(ExtSrfBuildReq {
-            plan_id: id,
-            func,
-            eval_arg_li: &eval_arg_li,
-            sys_host: sys_host.as_ref(),
-            sql_srf: &sql_srf,
+        let arg_li = expr_li
+          .iter()
+          .map(|expr| ScalarExpr::Bound {
+            plan: Rc::clone(&plan_for_leaf),
+            expr: *expr,
+            slot: slot.clone(),
           })
-          .map(|exec| Some(Box::new(exec)));
-        }
-        let col_li: Vec<Vec<OwnedDatum>> = match func.func {
-          TableFunc::GenerateSeries => vec![generate_series(&eval_arg_li)?],
-          TableFunc::Unnest | TableFunc::RowsFrom => {
-            eval_arg_li.iter().map(datum_element_li).collect()
-          }
-          TableFunc::JsonbEach | TableFunc::JsonbEachText => {
-            jsonb_each_col_li(func.func, eval_arg_li.first().cloned())?
-          }
-          TableFunc::JsonbArrayElements | TableFunc::JsonbArrayElementsText => {
-            vec![jsonb_array_element_li(
-              func.func,
-              eval_arg_li.first().cloned(),
-            )?]
-          }
-          TableFunc::JsonbObjectKeys => {
-            vec![jsonb_object_key_li(eval_arg_li.first().cloned())?]
-          }
-          TableFunc::JsonEach => json_each_col_li(eval_arg_li.first().cloned())?,
-          TableFunc::JsonToRecord
-          | TableFunc::JsonToRecordset
-          | TableFunc::JsonbToRecord
-          | TableFunc::JsonbToRecordset => {
-            json_record_col_li(func.func, eval_arg_li.first().cloned(), &func.col_def_li)?
-          }
-          TableFunc::ExtSrf => {
-            return Err(ExecError::Unsupported(
-              "extension set-returning function reached the builtin table-function path",
-            ));
-          }
+          .collect();
+        let outcome = sql_srf.get(&id);
+        let out_ty = match outcome {
+          Some(outcome) => ext_srf_out_ty(
+            func.col_len as usize,
+            func.ordinality,
+            &outcome.out_col_ty_li,
+            outcome.ret_ty,
+          ),
+          None => table_func_out_ty(plan, func),
         };
-        let row_cnt = col_li.iter().map(Vec::len).max().unwrap_or(0);
-        let col_cnt = (col_li.len() + usize::from(func.ordinality)).max(func.col_len as usize);
-        let mut row_li = Vec::with_capacity(row_cnt);
-        let mut out_ty = vec![SqlType::Unknown; col_cnt];
-        for row_idx in 0..row_cnt {
-          let mut row = Vec::with_capacity(col_cnt);
-          for (col_idx, col) in col_li.iter().enumerate() {
-            let val = col.get(row_idx).cloned().unwrap_or(OwnedDatum::Null);
-            if out_ty[col_idx] == SqlType::Unknown
-              && let Some(ty) = val.as_datum().sql_type()
-            {
-              out_ty[col_idx] = ty;
-            }
-            row.push(val);
-          }
-          if func.ordinality {
-            if let Some(ty_slot) = out_ty.get_mut(col_li.len()) {
-              *ty_slot = SqlType::Int8;
-            }
-            row.push(OwnedDatum::Int8(
-              i64::try_from(row_idx + 1).unwrap_or(i64::MAX),
-            ));
-          }
-          while row.len() < col_cnt {
-            row.push(OwnedDatum::Null);
-          }
-          row_li.push(row);
-        }
-        Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-          out_ty, row_li,
+        let sql_srf_row_li = outcome.map(|outcome| outcome.row_li.clone());
+        let col_def_li = func
+          .col_def_li
+          .iter()
+          .map(|(name, ty)| (name.as_str().to_owned(), *ty))
+          .collect();
+        let ext_name = func
+          .ext_func_name
+          .as_ref()
+          .map(|name| name.as_str().to_owned());
+        Ok(Some(Box::new(PhysExec::TableFunc(Box::new(
+          TableFuncExec::new(TableFuncSpec {
+            func: func.func,
+            arg_li,
+            col_def_li,
+            ordinality: func.ordinality,
+            col_len: func.col_len as usize,
+            out_ty,
+            ext_name,
+            sql_srf_row_li,
+          }),
         )))))
       }
       PlanNode::ViewScan(view) => {
@@ -733,7 +687,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             param_owned: &param_owned,
           });
           let mut compiler =
-            Compiler::<PgDialect, PgSysViewProvider, _, B>::new_rc(sub_rc, sub_leaf)
+            Compiler::<PgDialect, PgExecProvider<B>, _, B>::new_rc(sub_rc, sub_leaf)
               .with_param_li(param_owned.clone())
               .with_effect(Rc::clone(&effect));
           if let Some(host) = sys_host.as_ref() {

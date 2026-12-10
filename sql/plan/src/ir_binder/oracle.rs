@@ -1,10 +1,10 @@
-//! Oracle marker interpretation: hierarchy, sequence pseudocolumns and
+//! Oracle clause binding: hierarchy, sequence pseudocolumns and
 //! pre-projection `ROWNUM`.
 //!
-//! `START WITH` and `CONNECT BY` are boolean calls conjoined into the filter,
-//! `PRIOR`, `(+)` and `ORDER SIBLINGS BY` are typed expression nodes, and
-//! `ROWNUM`/`LEVEL` stay ordinary column references. This module unwraps the
-//! hierarchy markers before ordinary name resolution sees them.
+//! `START WITH` and `CONNECT BY` are bound into the filter, `PRIOR` and `(+)`
+//! are typed expression nodes, `ORDER SIBLINGS BY` becomes a sort key list,
+//! and `ROWNUM`/`LEVEL` stay ordinary column references. This module lowers
+//! the typed clause nodes before ordinary name resolution sees them.
 
 use core::mem::take;
 

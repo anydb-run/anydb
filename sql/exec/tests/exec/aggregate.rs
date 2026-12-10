@@ -165,6 +165,47 @@ fn distinct_spills_to_partitions_under_tight_work_mem() -> TestResult {
 }
 
 #[test]
+fn distinct_reset_discards_a_partially_read_spill() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let delta = Rc::new(RefCell::new(
+      (0..64)
+        .map(|value| vec![OwnedDatum::Int8(1_000 + value)])
+        .collect::<Vec<_>>(),
+    ));
+    let input = Box::new(PhysExec::Delta(DeltaExec::new(
+      Rc::clone(&delta),
+      vec![SqlType::Int8],
+    )));
+    let exec = DistinctExec::new(input, vec![SqlType::Int8], vec![0])
+      .with_work_mem(1)
+      .with_spill(SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), 1));
+    let mut exec = PhysExec::Distinct(Box::new(exec));
+    let mut ctx = ctx();
+    let first = exec.next_chunk(&mut ctx).await?.expect("first spilled chunk");
+    assert!(!first.is_empty());
+    // Leave the remaining spilled runs unread and switch to a disjoint input.
+    exec.reset()?;
+    *delta.borrow_mut() = (0..8)
+      .map(|value| vec![OwnedDatum::Int8(value)])
+      .collect();
+    let mut row_li = Vec::new();
+    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+      row_li.extend(chunk.into_row_li());
+    }
+    row_li.sort_by(|left, right| cmp_datum(&left[0], &right[0]));
+    assert_eq!(
+      row_li,
+      (0..8)
+        .map(|value| vec![OwnedDatum::Int8(value)])
+        .collect::<Vec<_>>()
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn spilled_group_keeps_one_row_per_key() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

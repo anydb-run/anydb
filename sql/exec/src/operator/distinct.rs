@@ -63,6 +63,11 @@ impl<B: KvClient> DistinctExec<B> {
   /// Restarts the input scan and clears the duplicate set.
   pub fn reset(&mut self) -> Result<()> {
     self.input.reset()?;
+    // A previous round may have been interrupted before every spilled run was
+    // consumed; dropping them keeps stale rows out of the next round.
+    if let Some(spill) = self.spill.as_mut() {
+      spill.clear();
+    }
     self.seen.clear();
     self.seen_byte = 0;
     self.pending.clear();

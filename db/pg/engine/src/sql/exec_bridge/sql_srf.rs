@@ -2,7 +2,6 @@
 
 use core::{cell::Cell, future::Future, pin::Pin};
 
-use anydb_exec::Result as ExecResult;
 use anydb_kv::KvClient;
 use anydb_plpgsql::Error as PlError;
 use anydb_sysview::SequenceState;
@@ -67,15 +66,6 @@ struct PendingSqlSrf {
   eval_arg_li: Vec<OwnedDatum>,
 }
 
-/// Inputs to build one `TableFunc::ExtSrf` physical operator.
-pub(super) struct ExtSrfBuildReq<'a> {
-  pub(super) plan_id: PlanId,
-  pub(super) func: &'a TableFuncNode,
-  pub(super) eval_arg_li: &'a [OwnedDatum],
-  pub(super) sys_host: Option<&'a Rc<PgHost>>,
-  pub(super) sql_srf: &'a SqlSrfMap,
-}
-
 /// Evaluates all non-correlated `__sql_udf:*` `TableFunc::ExtSrf` nodes in `plan_rc`.
 ///
 /// Correlated `LATERAL` invocations whose arguments fail standalone evaluation
@@ -84,7 +74,7 @@ pub(super) fn eval_sql_srf_map<'a, B: KvClient>(
   ctx: &'a BridgeCtx<'a, B>,
   plan_rc: &'a Rc<PlanIr>,
   param_li: &'a [OwnedDatum],
-  sys_host: Option<&'a Rc<PgHost>>,
+  sys_host: Option<&'a Rc<PgQueryHost<B>>>,
 ) -> SqlSrfMapFut<'a> {
   Box::pin(async move {
     let has_sql_srf = plan_rc.node_li.iter().any(|node| {
@@ -231,81 +221,4 @@ async fn exec_sql_srf_body<B: KvClient>(
     }
   }
   Ok(last_rows)
-}
-
-/// Builds a [`ValuesExec`] for either a pre-evaluated SQL SRF or an extension SRF.
-pub(super) fn build_ext_srf_exec<B: KvClient>(req: ExtSrfBuildReq<'_>) -> ExecResult<PhysExec<B>> {
-  let ExtSrfBuildReq {
-    plan_id,
-    func,
-    eval_arg_li,
-    sys_host,
-    sql_srf,
-  } = req;
-  if let Some(outcome) = sql_srf.get(&plan_id) {
-    return Ok(shape_srf_values(
-      func,
-      outcome.ret_ty,
-      &outcome.out_col_ty_li,
-      outcome.row_li.clone(),
-    ));
-  }
-  let host = sys_host.ok_or(ExecError::Invalid(
-    "session context missing for extension set-returning function",
-  ))?;
-  let fname = func.ext_func_name.as_ref().map_or("", LocalHipStr::as_str);
-  let (func_def, raw_row_li) = eval_plugin_srf(host, fname, eval_arg_li)?;
-  let out_col_ty_li: Vec<SqlType> = func_def.out_col_li.iter().map(|(_, ty)| *ty).collect();
-  Ok(shape_srf_values(
-    func,
-    func_def.ret_ty,
-    &out_col_ty_li,
-    raw_row_li,
-  ))
-}
-
-fn shape_srf_values<B: KvClient>(
-  func: &TableFuncNode,
-  ret_ty: SqlType,
-  out_col_ty_li: &[SqlType],
-  raw_row_li: Vec<Vec<OwnedDatum>>,
-) -> PhysExec<B> {
-  let base_col_li = func.col_len.max(1) as usize;
-  let col_cnt = if func.ordinality {
-    base_col_li + 1
-  } else {
-    base_col_li
-  };
-  let mut out_ty = vec![SqlType::Unknown; col_cnt];
-  for (i, ty) in out_ty.iter_mut().take(base_col_li).enumerate() {
-    *ty = out_col_ty_li.get(i).copied().unwrap_or(ret_ty);
-  }
-  if func.ordinality
-    && let Some(last) = out_ty.last_mut()
-  {
-    *last = SqlType::Int8;
-  }
-  let mut row_li = Vec::with_capacity(raw_row_li.len());
-  for (row_idx, mut row) in raw_row_li.into_iter().enumerate() {
-    while row.len() < base_col_li {
-      row.push(OwnedDatum::Null);
-    }
-    for (col_idx, val) in row.iter().take(base_col_li).enumerate() {
-      if out_ty[col_idx] == SqlType::Unknown
-        && let Some(ty) = val.as_datum().sql_type()
-      {
-        out_ty[col_idx] = ty;
-      }
-    }
-    if func.ordinality {
-      row.truncate(base_col_li);
-      row.push(OwnedDatum::Int8(
-        i64::try_from(row_idx + 1).unwrap_or(i64::MAX),
-      ));
-    } else {
-      row.truncate(base_col_li);
-    }
-    row_li.push(row);
-  }
-  PhysExec::Values(ValuesExec::new(out_ty, row_li))
 }

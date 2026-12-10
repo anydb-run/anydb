@@ -80,14 +80,14 @@ pub(super) fn build_sub_leaf<B: KvClient>(
   }))
 }
 
-pub(super) struct SysScanCfg<'a> {
+pub(super) struct SysScanCfg<'a, B: KvClient> {
   pub(super) scan_id: PlanId,
   pub(super) scan: &'a SysViewScanNode,
   /// Session effect collector carrying the statement time zone.
   pub(super) effect: Option<&'a RefCell<EvalEffect>>,
   pub(super) plan_rc: &'a Rc<PlanIr>,
   pub(super) param_owned: &'a [OwnedDatum],
-  pub(super) sys_host: Option<Rc<PgHost>>,
+  pub(super) sys_host: Option<Rc<PgQueryHost<B>>>,
   /// Statement timestamp shared by the system-view filter.
   pub(super) now_micro: i64,
 }
@@ -209,12 +209,12 @@ pub(super) fn collect_conjunct_li(ir: &ExprIr<'_>, pred_li: &[ExprId]) -> Vec<Ex
 }
 
 /// Extracts an equality point lookup on the leading `attrelid` column.
-pub(super) fn extract_sys_attrelid(
+pub(super) fn extract_sys_attrelid<B: KvClient>(
   plan: &PlanRef<'_>,
   scan_id: PlanId,
   scan_filter: Option<ExprId>,
   slot: &SlotValue,
-  env: EvalEnv<'_, PgSysViewProvider>,
+  env: EvalEnv<'_, PgExecProvider<B>>,
 ) -> Option<u32> {
   let pred_li = collect_scan_pred_li(plan, scan_id, scan_filter);
   for expr_id in collect_conjunct_li(&plan.expr, &pred_li) {
@@ -250,7 +250,7 @@ pub(super) fn extract_sys_attrelid(
 }
 
 pub(super) fn build_sys_scan_exec<B: KvClient>(
-  cfg: SysScanCfg<'_>,
+  cfg: SysScanCfg<'_, B>,
 ) -> Result<PhysExec<B>, ExecError> {
   let Some(spec) = relation_by_oid(cfg.scan.view_id) else {
     return Err(ExecError::Invalid("virtual relation is not registered"));
@@ -278,7 +278,7 @@ pub(super) fn build_sys_scan_exec<B: KvClient>(
   let out_ty: Vec<SqlType> = spec.col_li.iter().map(|col| col.sql_type).collect();
   // The execution context carries the linked provider; the operator opens a
   // streaming scan handle on its first pull.
-  let mut scan_exec = SysScanExec::new::<PgSysViewProvider>(cfg.scan.view_id, out_ty.clone())?;
+  let mut scan_exec = SysScanExec::new(cfg.scan.view_id, out_ty.clone())?;
   if let Some(attrelid) = attrelid {
     scan_exec = scan_exec.with_attrelid(attrelid);
   }

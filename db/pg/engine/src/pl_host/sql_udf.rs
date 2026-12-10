@@ -9,7 +9,10 @@ use std::{borrow::Cow, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_engine_spi::SessionIdentity;
-use anydb_exec::{EvalEnv, SlotValue, dialect_policy, eval_expr_env};
+use anydb_exec::{
+  EvalEnv, SlotValue, datum_element_li, dialect_policy, eval_expr_env, generate_series,
+  jsonb_array_element_li, jsonb_each_col_li, jsonb_object_key_li,
+};
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_binder::bind_sql;
@@ -28,10 +31,7 @@ use ihash::HashMap;
 use crate::{
   engine::{EmbedCatalog, EngineCtx},
   sql::{
-    exec_bridge::{
-      PartSysHostReq, PgHost, build_sys_host_for_part, datum_element_li, generate_series,
-      jsonb_array_element_li, jsonb_each_col_li, jsonb_object_key_li,
-    },
+    exec_bridge::{PartSysHostReq, PgHost, build_sys_host_for_part},
     util::effective_search_path,
   },
   tier2::SqlRoutine,

@@ -89,15 +89,22 @@ impl SysViewHostSpi for RegProvider {
     None
   }
 
-  fn open_scan(&self, oid: u32, _key_opt: Option<u32>) -> ExecResult<u32> {
+  fn materialize_scan(&self, oid: u32, _key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
     Err(ExecError::UnknownRelation(oid.to_string()))
   }
 
-  fn next_batch(&self, _scan_id: u32, _limit: usize) -> ExecResult<Vec<DataRow>> {
-    Ok(Vec::new())
+  fn exec_spi(
+    &self,
+    _sql: &str,
+    _read_only: bool,
+    _max_row: u64,
+  ) -> anydb_exec::PluginResult<anydb_exec::PluginSqlResult> {
+    Err(anydb_exec::plugin_feature_not_supported(
+      "reg cast test host has no SPI sink",
+    ))
   }
 
-  fn close_scan(&self, _scan_id: u32) {}
+  fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
 
   fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
     Ok(OwnedDatum::Text(

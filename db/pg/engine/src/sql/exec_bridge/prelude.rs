@@ -2,8 +2,11 @@
 
 pub(super) use super::{
   analyze::check_billing_privilege,
-  ctx::{BridgeCtx, PgHost, execute_query_plan, pushdown_index_range, pushdown_row_span_li},
+  ctx::{
+    BridgeCtx, PgHost, PgQueryHost, execute_query_plan, pushdown_index_range, pushdown_row_span_li,
+  },
   diag::{exec_diag, internal, is_schema_fence_err, now_sec, plan_diag_err, store_diag},
+  exec_provider::PgExecProvider,
   explain::{collect_expr_col, compute_scan_used_slot_li, unique_plan_parent},
   gin::{GinPushdown, build_gin_pushdown, plan_has_tsvector_match},
   host::{build_sys_host_if_needed_with_pl, plan_uses_ext},
@@ -32,8 +35,4 @@ pub(super) use super::{
     pk_col_li, table_meta_for,
   },
   splitter_ctx::build_splitter_ctx_for_leaf,
-  srf::{
-    datum_element_li, generate_series, json_each_col_li, json_record_col_li,
-    jsonb_array_element_li, jsonb_each_col_li, jsonb_object_key_li,
-  },
 };

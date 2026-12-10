@@ -157,15 +157,22 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
       None
     }
 
-    fn open_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<u32> {
-      Ok(0)
-    }
-
-    fn next_batch(&self, _scan_id: u32, _limit: usize) -> ExecResult<Vec<DataRow>> {
+    fn materialize_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
       Ok(Vec::new())
     }
 
-    fn close_scan(&self, _scan_id: u32) {}
+    fn exec_spi(
+      &self,
+      _sql: &str,
+      _read_only: bool,
+      _max_row: u64,
+    ) -> anydb_exec::PluginResult<anydb_exec::PluginSqlResult> {
+      Err(anydb_exec::plugin_feature_not_supported(
+        "advisory test host has no SPI sink",
+      ))
+    }
+
+    fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
 
     fn eval_typeof(
       &self,
