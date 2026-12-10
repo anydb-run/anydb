@@ -46,7 +46,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let expire_at_ms = meta.as_ref().map_or(0, |meta| meta.expire_at_ms);
     let version = match &meta {
       Some(meta) => meta.version,
-      None => self.next_version_from_txn(None).await?,
+      None => self.next_version(&txn, None).await?,
     };
     match data {
       HllData::Sparse(pair_li) if hll_sparse_fits(&pair_li) => {
@@ -126,7 +126,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let expire_at_ms = dst_meta.as_ref().map_or(0, |meta| meta.expire_at_ms);
     let version = match &dst_meta {
       Some(meta) => meta.version,
-      None => self.next_version_from_txn(None).await?,
+      None => self.next_version(&txn, None).await?,
     };
     let pair_li = hll_raw_sparse(&raw);
     if !hll_sparse_fits(&pair_li) {
@@ -228,7 +228,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(());
     };
-    if meta.version != observed.version || hll_cached(&meta)?.is_some() {
+    // A concurrent `PFADD`/`PFMERGE` reuses the same container version but
+    // rewrites the registers and resets the cached estimate. Comparing only the
+    // version would therefore persist a stale estimate, so the register payload
+    // and encoding must be unchanged as well.
+    if hll_cache_stale(observed, &meta) || hll_cached(&meta)?.is_some() {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(());
     }
@@ -236,6 +240,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self.push_meta(&key, &meta, &mut mutation_li)?;
     self.finish_txn(txn, mutation_li).await
   }
+}
+
+/// Whether the registers changed between the estimate read and the cache write.
+///
+/// `PFADD` and `PFMERGE` keep the container version but rewrite the register
+/// payload and reset the cached estimate, so the version alone cannot tell
+/// whether the observed estimate is still valid.
+fn hll_cache_stale(observed: &ValkeyMeta, current: &ValkeyMeta) -> bool {
+  current.version != observed.version
+    || current.encoding != observed.encoding
+    || current.ext_header != observed.ext_header
 }
 
 /// Validates one live HyperLogLog metadata row.
@@ -257,4 +272,36 @@ fn hll_cached(meta: &ValkeyMeta) -> Result<Option<u64>> {
   Ok(Some(
     u64::try_from(meta.exact_len).map_err(|_| Error::CorruptHll)?,
   ))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::hll_cache_stale;
+  use crate::{ValkeyMeta, ValkeyType};
+
+  #[test]
+  fn cache_is_rejected_when_the_registers_change() {
+    let observed = ValkeyMeta {
+      kind: ValkeyType::Hll,
+      version: 7,
+      expire_at_ms: 0,
+      encoding: 0,
+      len_mode: 0,
+      exact_len: -1,
+      ext_header: vec![1, 2, 3],
+    };
+    assert!(!hll_cache_stale(&observed, &observed.clone()));
+
+    let mut rewritten = observed.clone();
+    rewritten.ext_header = vec![1, 2, 4];
+    assert!(hll_cache_stale(&observed, &rewritten));
+
+    let mut upgraded = observed.clone();
+    upgraded.encoding = 1;
+    assert!(hll_cache_stale(&observed, &upgraded));
+
+    let mut replaced = observed.clone();
+    replaced.version = 8;
+    assert!(hll_cache_stale(&observed, &replaced));
+  }
 }

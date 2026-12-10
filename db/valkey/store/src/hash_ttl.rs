@@ -30,6 +30,15 @@ struct ExpireSpec {
   relative: bool,
 }
 
+/// One field deadline edit with its condition.
+#[derive(Debug, Clone, Copy)]
+struct ExpireEdit {
+  /// Absolute deadline in Unix milliseconds.
+  deadline: u64,
+  /// Condition guarding the write.
+  cond: FieldExpireCond,
+}
+
 /// TTL read shape selected by the four read commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HashTtlKind {
@@ -43,6 +52,7 @@ enum HashTtlKind {
   AbsMs,
 }
 
+use crate::store_ctx::MetaDst;
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `HEXPIRE`: sets a relative TTL in seconds on one or more fields.
   pub async fn hexpire(
@@ -168,10 +178,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(vec![-2; field_li.len()]);
     };
     let now = self.now_ms(&view);
-    if meta.owns_external_rows() {
+    if meta.owns_external_rows() && meta.len_mode != 0 {
       self.share_meta(key, &mut mutation_li);
     }
     let ctx = HashViewCtx {
+      txn: &txn,
       view: &view,
       key,
       meta: &meta,
@@ -210,10 +221,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(vec![-2; field_li.len()]);
     };
-    if meta.owns_external_rows() {
+    if meta.owns_external_rows() && meta.len_mode != 0 {
       self.share_meta(key, &mut mutation_li);
     }
     let ctx = HashViewCtx {
+      txn: &txn,
       view: &view,
       key,
       meta: &meta,
@@ -221,7 +233,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     let status_li = if hash_is_inline(&meta) {
       self
-        .hash_expire_inline(&ctx, field_li, deadline, cond, &mut mutation_li)
+        .hash_expire_inline(
+          &ctx,
+          field_li,
+          ExpireEdit { deadline, cond },
+          &mut mutation_li,
+        )
         .await?
     } else {
       self
@@ -236,8 +253,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     &self,
     ctx: &HashViewCtx<'_, '_, B>,
     field_li: &[Vec<u8>],
-    deadline: u64,
-    cond: FieldExpireCond,
+    edit: ExpireEdit,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<Vec<i64>> {
     let (mut live, mut changed) =
@@ -252,16 +268,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         continue;
       };
       let current = live[idx].expire_at_ms;
-      if !expire_accept(cond, current, deadline) {
+      if !expire_accept(edit.cond, current, edit.deadline) {
         status_li.push(0);
         continue;
       }
-      if deadline == 0 || deadline <= ctx.now {
+      if edit.deadline == 0 || edit.deadline <= ctx.now {
         live.remove(idx);
         changed = true;
         status_li.push(2);
       } else {
-        live[idx].expire_at_ms = deadline;
+        live[idx].expire_at_ms = edit.deadline;
         changed = true;
         status_li.push(1);
       }
@@ -269,10 +285,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if changed || live.is_empty() {
       self
         .hash_store(
+          ctx.txn,
           ctx.key,
-          Some(ctx.meta),
+          MetaDst {
+            old: Some(ctx.meta),
+            expire_at_ms: ctx.meta.expire_at_ms,
+          },
           live,
-          ctx.meta.expire_at_ms,
           mutation_li,
         )
         .await?;
@@ -352,14 +371,24 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         );
       }
     }
-    if ttl_meta && !hash_has_ttl(ctx.meta) {
-      let mut next = ctx.meta.clone();
-      hash_mark_ttl(&mut next);
-      self.push_meta(ctx.key, &next, mutation_li)?;
+    // The TTL flag and the inline cardinality share one metadata row, so the
+    // flag is staged on the metadata handed to the counter writer instead of
+    // being written twice.
+    let ttl_changed = ttl_meta && !hash_has_ttl(ctx.meta);
+    let mut flagged;
+    let next_meta = if ttl_changed {
+      flagged = ctx.meta.clone();
+      hash_mark_ttl(&mut flagged);
+      &flagged
+    } else {
+      ctx.meta
+    };
+    if ttl_changed && next_meta.len_mode != 0 {
+      self.push_meta(ctx.key, next_meta, mutation_li)?;
     }
-    if !delta_by_slot.is_empty() {
+    if !delta_by_slot.is_empty() || ttl_meta || dirty_li.iter().any(|dirty| *dirty) {
       self
-        .hash_counter_update(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
+        .counter_apply(ctx.view, ctx.key, next_meta, &delta_by_slot, mutation_li)
         .await?;
     }
     Ok(status_li)
@@ -380,6 +409,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     let now = self.now_ms(&view);
     let ctx = HashViewCtx {
+      txn: &txn,
       view: &view,
       key,
       meta: &meta,
@@ -409,10 +439,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if changed || live.is_empty() {
       self
         .hash_store(
+          ctx.txn,
           ctx.key,
-          Some(ctx.meta),
+          MetaDst {
+            old: Some(ctx.meta),
+            expire_at_ms: ctx.meta.expire_at_ms,
+          },
           live.clone(),
-          ctx.meta.expire_at_ms,
           mutation_li,
         )
         .await?;
@@ -458,7 +491,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     if !delta_by_slot.is_empty() {
       self
-        .hash_counter_update(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
+        .counter_apply(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
         .await?;
     }
     let mut status_li = Vec::with_capacity(field_li.len());
@@ -497,10 +530,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if changed {
       self
         .hash_store(
+          ctx.txn,
           ctx.key,
-          Some(ctx.meta),
+          MetaDst {
+            old: Some(ctx.meta),
+            expire_at_ms: ctx.meta.expire_at_ms,
+          },
           live,
-          ctx.meta.expire_at_ms,
           mutation_li,
         )
         .await?;
@@ -559,7 +595,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     if !delta_by_slot.is_empty() {
       self
-        .hash_counter_update(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
+        .counter_apply(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
+        .await?;
+    } else if dirty_li.iter().any(|dirty| *dirty) {
+      self
+        .counter_apply(
+          ctx.view,
+          ctx.key,
+          ctx.meta,
+          &HashMap::default(),
+          mutation_li,
+        )
         .await?;
     }
     Ok(status_li)

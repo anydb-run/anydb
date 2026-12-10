@@ -17,10 +17,13 @@ use anydb_ddl::{GcPrefix, GcQueue, valkey_version_range};
 use anydb_kv::{
   KvClient, MIN_PHYSICAL_TABLE_ID, MutationEntry, ReadMode, ScanReq, unsafe_destroy_range,
 };
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
+};
 
 use crate::{
   Error, Result, ValkeyStore,
-  key::{ByteRange, KeyValue, SYS_VALKEY_GC, gc_key, gc_queue_end, gc_queue_prefix},
+  key::{ByteRange, GcKeyTail, KeyValue, SYS_VALKEY_GC, gc_key, gc_queue_end, gc_queue_prefix},
   store::View,
   system_key::{pubsub_end, pubsub_expired, pubsub_key_ts, pubsub_prefix},
 };
@@ -39,8 +42,16 @@ const GC_QUEUE_SCAN_PAGE: u32 = 64;
 const PUBSUB_SWEEP_PAGE: u32 = 64;
 /// Upper bound of queue rows examined by one drain call.
 const GC_QUEUE_SCAN_MAX: usize = 4_096;
-/// Encoded width of one queue value: version guard plus grace timestamp.
-const GC_TASK_VALUE_LEN: usize = 16;
+
+/// Fixed queue value of one GC task.
+///
+/// The queue key already carries `(tenant, database, version)`, so the value
+/// holds only the grace timestamp.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct GcValue {
+  enqueued_ts: U64,
+}
 
 /// One discarded container version waiting for background cleanup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,42 +85,43 @@ impl GcTask {
     gc_key(self.tenant_id, self.db_id, self.version)
   }
 
-  /// Encodes the task as its queue value.
+  /// Encodes the task as its 8-byte queue value.
   ///
   /// The key already carries `(tenant, database, version)`, so the value holds
-  /// only the version guard and the grace timestamp instead of repeating the
-  /// full 24-byte identity with tenant and database identifiers.
+  /// only the grace timestamp.
   #[must_use]
   pub fn encode(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(GC_TASK_VALUE_LEN);
-    out.extend_from_slice(&self.version.to_be_bytes());
-    out.extend_from_slice(&self.enqueued_ts.to_be_bytes());
-    out
+    let value = GcValue {
+      enqueued_ts: U64::new(self.enqueued_ts),
+    };
+    value.as_bytes().to_vec()
   }
 
   /// Decodes one queue value produced by [`Self::encode`].
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != GC_TASK_VALUE_LEN {
+    let (value, tail) = GcValue::ref_from_prefix(raw).map_err(|_| Error::CorruptMeta)?;
+    if !tail.is_empty() {
       return Err(Error::CorruptMeta);
     }
     Ok(Self {
       tenant_id: TenantId::new(0),
       db_id: DatabaseId::new(0),
-      version: read_u64(raw, 0)?,
-      enqueued_ts: read_u64(raw, 8)?,
+      version: 0,
+      enqueued_ts: value.enqueued_ts.get(),
     })
   }
 
   /// Decodes the task identity carried by one queue key.
   pub fn from_key(key: &[u8]) -> Result<Self> {
     let raw = key.strip_prefix(SYS_VALKEY_GC).ok_or(Error::Namespace)?;
-    if raw.len() != 24 {
+    let (tail, rest) = GcKeyTail::ref_from_prefix(raw).map_err(|_| Error::Namespace)?;
+    if !rest.is_empty() {
       return Err(Error::Namespace);
     }
     Ok(Self {
-      tenant_id: TenantId::new(read_u64(raw, 0)?),
-      db_id: DatabaseId::new(read_u64(raw, 8)?),
-      version: read_u64(raw, 16)?,
+      tenant_id: TenantId::new(tail.tenant_id.get()),
+      db_id: DatabaseId::new(tail.db_id.get()),
+      version: tail.version.get(),
       enqueued_ts: 0,
     })
   }
@@ -134,10 +146,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if max_task == 0 {
       return Ok(GcDrain::default());
     }
-    // Refresh the observed TSO before evaluating grace windows, so a drain that
-    // runs before any user command still sees a current clock.
-    self.observe_tso().await?;
+    // Flush deferred expiry first: those commits enqueue their GC tasks, and the
+    // TSO observed afterwards is the first snapshot that can see every task.
     self.flush_deferred_expire().await?;
+    self.observe_tso().await?;
     let mut drain = GcDrain::default();
     let ddl = self
       .drain_ddl_gc(max_task.saturating_sub(drain.task_cnt))
@@ -182,9 +194,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           continue;
         }
         let task = GcTask::decode(&value)?;
-        if task.version != key_task.version {
-          return Err(Error::CorruptMeta);
-        }
         if !self.gc_ready(task.enqueued_ts) {
           continue;
         }
@@ -227,13 +236,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       if db_id != self.db_id.get() || !self.gc_ready(tso_physical_ms(task.drop_start_ts)) {
         continue;
       }
-      let rows = self.destroy_version(version).await?;
+      let row_li = self.destroy_version(version).await?;
       // The DDL owner retires the durable task row; an already-empty interval
       // must not consume the budget on every later drain.
-      if rows.is_empty() {
+      if row_li.is_empty() {
         continue;
       }
-      drain.key_cnt += rows.len();
+      drain.key_cnt += row_li.len();
       drain.task_cnt += 1;
     }
     Ok(drain)
@@ -298,7 +307,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if ddl.0 != version_begin || ddl.1 != end {
       return Err(Error::CorruptMeta);
     }
-    let view = self.snapshot_view().await?;
+    // Reuse the TSO observed by the drain instead of spending another round
+    // trip on every page.
+    let view = View::Snapshot(self.last_ts());
     let pair_li = self
       .view_scan(&view, &version_begin, &end, GC_RANGE_SCAN_LIMIT as u32)
       .await?;
@@ -331,7 +342,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self
       .keyspace
       .guard_gc_range(self.tenant_id, self.db_id, &begin, &end)?;
-    let ts = self.backend.tso().await?;
+    // Every page of one drain shares the TSO observed at its start.
+    let ts = self.last_ts();
     Ok(
       self
         .backend
@@ -356,11 +368,4 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   async fn delete_task(&self, queue_key: &[u8]) -> Result<()> {
     self.commit(vec![MutationEntry::delete(queue_key)]).await
   }
-}
-
-fn read_u64(raw: &[u8], off: usize) -> Result<u64> {
-  let end = off.checked_add(8).ok_or(Error::CorruptMeta)?;
-  let raw = raw.get(off..end).ok_or(Error::CorruptMeta)?;
-  let arr: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptMeta)?;
-  Ok(u64::from_be_bytes(arr))
 }

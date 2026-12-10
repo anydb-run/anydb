@@ -75,7 +75,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     }
-    let version = self.next_version_from_txn(dst_meta.as_ref()).await?;
+    let version = self.next_version(&txn, dst_meta.as_ref()).await?;
     let total_chunk = max_len.div_ceil(STRING_CHUNK_BYTES);
     for chunk_idx in 0..total_chunk {
       let chunk_idx_u32 = u32::try_from(chunk_idx).map_err(|_| Error::TooLarge)?;

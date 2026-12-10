@@ -26,6 +26,7 @@ enum ZSetOp {
   Diff,
 }
 
+use crate::store_ctx::MetaDst;
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `ZUNION`: weighted union of the source sets.
   pub async fn zunion(
@@ -129,7 +130,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .zset_load_dst_view(&view, dst, &mut mutation_li)
       .await?;
     self
-      .zset_store(dst, dst_meta.as_ref(), item_li, 0, &mut mutation_li)
+      .zset_store(
+        &txn,
+        dst,
+        MetaDst {
+          old: dst_meta.as_ref(),
+          expire_at_ms: 0,
+        },
+        item_li,
+        &mut mutation_li,
+      )
       .await?;
     self.finish_txn(txn, mutation_li).await?;
     Ok(cnt)

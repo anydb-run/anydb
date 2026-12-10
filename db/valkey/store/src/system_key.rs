@@ -217,7 +217,10 @@ pub fn pubsub_end(tenant_id: TenantId) -> Vec<u8> {
 #[must_use]
 pub fn pubsub_key_ts(key: &[u8]) -> Option<u64> {
   let raw = key.strip_prefix(SYS_VALKEY_PUBSUB)?;
-  let tail = raw.get(raw.len().checked_sub(8)?..)?;
+  if raw.len() < size_of::<PubSubKeyHead>() + size_of::<PubSubKeyTail>() {
+    return None;
+  }
+  let tail = raw.get(raw.len() - size_of::<PubSubKeyTail>()..)?;
   let (tail, _) = PubSubKeyTail::ref_from_prefix(tail).ok()?;
   Some(tail.ts_seq.get())
 }

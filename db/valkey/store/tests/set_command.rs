@@ -168,7 +168,8 @@ fn inline_set_promotes_past_the_byte_threshold() {
   assert_eq!(block_on(f.store.sadd(b"s", &extra_li)).unwrap(), 1);
   let meta = f.meta(b"s").unwrap();
   assert_eq!(meta.encoding_tag(), 1);
-  assert_eq!(meta.exact_len, -1);
+  // The external set keeps its cardinality inline until the split threshold.
+  assert_eq!(meta.exact_len, 43);
   assert_eq!(block_on(f.store.scard(b"s")).unwrap(), 43);
   assert!(f.row(meta.version, &extra).is_some());
   let index_li = f.index_pair_li(meta.version);
@@ -261,10 +262,12 @@ fn ttl_expiry_drops_the_container_and_queues_gc() {
   assert!(block_on(f.store.expire(b"s", 1)).unwrap());
 
   set_now(now_ms() + 2_000);
+  // The read path reports zero but leaves cleanup to the bounded GC drain.
   assert_eq!(block_on(f.store.scard(b"s")).unwrap(), 0);
-  assert!(f.meta(b"s").is_none());
+  assert!(f.meta(b"s").is_some());
 
   drain_all(&f.store);
+  assert!(f.meta(b"s").is_none());
   assert!(f.index_pair_li(meta.version).is_empty());
   set_now(1_700_000_000_000);
 }

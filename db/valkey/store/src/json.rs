@@ -17,6 +17,7 @@ use crate::{
   key::{STRING_CHUNK_BYTES, STRING_MAX_BYTES, chunk_key},
   meta::encode_meta,
   store::View,
+  store_ctx::VersionSeq,
 };
 
 /// Encoding tag of an inline JSON document.
@@ -160,7 +161,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if !unchanged {
       match &next {
         Some(doc) => {
-          let version = self.next_version_from_txn(old_meta.as_ref()).await?;
+          let version = self.next_version(&txn, old_meta.as_ref()).await?;
           self.push_json_write(key, old_meta.as_ref(), doc, version, &mut mutation_li)?;
         }
         None => {
@@ -191,6 +192,7 @@ impl<B: KvClient + 'static> JsonBlobStore for ValkeyStore<B> {
   {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
+    let mut alloc = VersionSeq::new(&txn);
     let (meta_li, expired_li) = self.load_meta_view(&view, key_li).await?;
     let mut doc_li = Vec::with_capacity(meta_li.len());
     for meta in &meta_li {
@@ -219,7 +221,11 @@ impl<B: KvClient + 'static> JsonBlobStore for ValkeyStore<B> {
       }
       match next {
         Some(doc) => {
-          let version = self.unique_version().await?;
+          // The first written document reuses the transaction start timestamp;
+          // later documents get their own globally unique version.
+          let version = self
+            .next_version_from_txn(&mut alloc, old_meta.as_ref())
+            .await?;
           self.push_json_write(key, old_meta.as_ref(), doc, version, &mut mutation_li)?;
         }
         None => {

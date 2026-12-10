@@ -25,6 +25,7 @@ struct GeoPoint {
   dist_m: f64,
 }
 
+use crate::store_ctx::MetaDst;
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `GEOSEARCH`: elements inside the configured radius or box.
   pub async fn geosearch(&self, key: &[u8], cfg: &GeoSearchCfg) -> Result<Vec<GeoResult>> {
@@ -78,7 +79,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .zset_load_dst_view(&view, dst, &mut mutation_li)
       .await?;
     self
-      .zset_store(dst, old.as_ref(), item_li, 0, &mut mutation_li)
+      .zset_store(
+        &txn,
+        dst,
+        MetaDst {
+          old: old.as_ref(),
+          expire_at_ms: 0,
+        },
+        item_li,
+        &mut mutation_li,
+      )
       .await?;
     self.finish_txn(txn, mutation_li).await?;
     Ok(count)

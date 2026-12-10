@@ -6,10 +6,7 @@
 //! Read-only commands use one snapshot timestamp for both the metadata row and
 //! its chunk rows, so a value is never assembled from two snapshots.
 
-use core::{
-  cell::{Cell, RefCell},
-  mem,
-};
+use core::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget, tso_physical_ms};
@@ -25,6 +22,7 @@ use crate::{
   },
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE, STRING_ENC_INT64, STRING_INT64_BYTES},
   number::parse_i64,
+  store_ctx::{DeferredExpire, ExpiredEntry, ExpiredList, MetaLoad, VersionSeq},
   system_key::{DbMapEntry, db_map_key},
 };
 
@@ -50,21 +48,11 @@ pub struct ValkeyStore<B> {
   /// Expired containers discovered by a foreground read.
   ///
   /// Read commands return immediately and leave their cleanup here; the next
-  /// GC drain revalidates and removes them in the background.
-  deferred_expire: RefCell<ExpiredList>,
-  /// Container versions allocated by the current transaction.
-  ///
-  /// The first write reuses the transaction start timestamp; a second container
-  /// in the same transaction needs its own globally unique version.
-  version_seq: Cell<u64>,
+  /// GC drain revalidates and removes them in the background. Entries are
+  /// deduplicated by key and the queue is bounded, so a hot read path cannot
+  /// accumulate an unbounded backlog of repeated GC mutations.
+  deferred_expire: RefCell<DeferredExpire>,
 }
-
-/// User key and metadata of one expired container.
-pub(crate) type ExpiredEntry = (Vec<u8>, ValkeyMeta);
-/// Expired containers discovered by one read.
-pub(crate) type ExpiredList = Vec<ExpiredEntry>;
-/// Metadata slots and their expired containers.
-pub(crate) type MetaLoad = (Vec<Option<ValkeyMeta>>, ExpiredList);
 
 /// Version and TTL of one string write.
 #[derive(Debug, Clone, Copy)]
@@ -123,8 +111,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       clock: None,
       last_ts: Cell::new(0),
       sample_seed: Cell::new(SAMPLE_SEED_STEP),
-      deferred_expire: RefCell::new(Vec::new()),
-      version_seq: Cell::new(0),
+      deferred_expire: RefCell::new(DeferredExpire::default()),
     })
   }
 
@@ -187,20 +174,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(())
   }
 
-  /// Allocates one globally unique version from the cluster TSO.
-  ///
-  /// Multi-key writes need one distinct version per container because the
-  /// versioned interval identifies the container; a single-key write reuses the
-  /// transaction start timestamp instead.
-  pub(crate) async fn unique_version(&self) -> Result<u64> {
-    let version = self.backend.tso().await?;
-    self.last_ts.set(version);
-    if version == 0 {
-      return Err(Error::VersionReuse);
-    }
-    Ok(version)
-  }
-
   /// Advances the atomic-free local seed of the sampling commands.
   #[inline]
   pub(crate) fn next_sample_seed(&self) -> u64 {
@@ -242,24 +215,26 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     )
     .await?;
     self.last_ts.set(txn.start_ts());
-    self.version_seq.set(0);
     Ok(txn)
   }
 
   /// Version of one container write inside an already started transaction.
   ///
-  /// The first write reuses the transaction start timestamp recorded by
-  /// `begin_txn`, cutting one PD TSO round trip. A transaction that writes two
-  /// containers (`SMOVE`, for example) needs a distinct globally unique version
-  /// for the second one, so only the first allocation is free.
-  pub(crate) async fn next_version_from_txn(&self, old: Option<&ValkeyMeta>) -> Result<u64> {
-    let seq = self.version_seq.get();
-    let version = if seq == 0 && self.last_ts.get() != 0 {
-      self.version_seq.set(1);
-      self.last_ts.get()
+  /// The first allocation reuses `alloc`'s transaction start timestamp, cutting
+  /// one PD TSO round trip. A transaction that writes two containers (`SMOVE`,
+  /// for example) needs a distinct globally unique version for the second one,
+  /// so only the first allocation is free.
+  pub(crate) async fn next_version_from_txn(
+    &self,
+    alloc: &mut VersionSeq<'_, B>,
+    old: Option<&ValkeyMeta>,
+  ) -> Result<u64> {
+    let version = if alloc.seq == 0 && alloc.txn.start_ts() != 0 {
+      alloc.seq = 1;
+      alloc.txn.start_ts()
     } else {
-      let version = self.unique_version().await?;
-      self.version_seq.set(seq.saturating_add(1));
+      let version = self.backend.tso().await?;
+      alloc.seq = alloc.seq.saturating_add(1);
       version
     };
     if version == 0 || old.is_some_and(|meta| version <= meta.version) {
@@ -268,22 +243,32 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(version)
   }
 
+  /// Version of a single container write inside one transaction.
+  pub(crate) async fn next_version(
+    &self,
+    txn: &TiKvTxn<B>,
+    old: Option<&ValkeyMeta>,
+  ) -> Result<u64> {
+    let mut alloc = VersionSeq::new(txn);
+    self.next_version_from_txn(&mut alloc, old).await
+  }
+
   /// Defers expired cleanup discovered by a foreground read.
   pub(crate) fn defer_expired(&self, expired_li: ExpiredList) {
     if expired_li.is_empty() {
       return;
     }
-    self.deferred_expire.borrow_mut().extend(expired_li);
+    self.deferred_expire.borrow_mut().push(expired_li);
   }
 
   /// Commits every deferred lazy expiry in one conflict-checked transaction.
   pub(crate) async fn flush_deferred_expire(&self) -> Result<()> {
     let expired_li = {
       let mut pending = self.deferred_expire.borrow_mut();
-      if pending.is_empty() {
+      if pending.entry_by_key.is_empty() {
         return Ok(());
       }
-      mem::take(&mut *pending)
+      pending.take()
     };
     self.purge_expired(&expired_li).await
   }
@@ -531,12 +516,24 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if !meta.owns_external_rows() {
       return Ok(());
     }
-    let task = GcTask::new(
-      self.tenant_id,
-      self.db_id,
-      meta.version,
-      self.gc_enqueued_ms(),
-    );
+    self.push_gc_task(meta.version, self.gc_enqueued_ms(), mutation_li)
+  }
+
+  /// Queues one abandoned container version for background cleanup.
+  pub(crate) async fn enqueue_gc_version(&self, version: u64) -> Result<()> {
+    let mut mutation_li = Vec::new();
+    self.push_gc_task(version, self.gc_enqueued_ms(), &mut mutation_li)?;
+    self.commit(mutation_li).await
+  }
+
+  /// Appends the GC task of one explicit container version.
+  pub(crate) fn push_gc_task(
+    &self,
+    version: u64,
+    enqueued_ts: u64,
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<()> {
+    let task = GcTask::new(self.tenant_id, self.db_id, version, enqueued_ts);
     let key = task.key();
     self
       .keyspace
@@ -700,10 +697,18 @@ pub(crate) fn is_expired(meta: &ValkeyMeta, now_ms: u64) -> bool {
 
 /// Decimal text of one inline `STRING_ENC_INT64` value.
 pub(crate) fn int64_text(meta: &ValkeyMeta) -> Result<String> {
+  Ok(int64_value(meta)?.to_string())
+}
+
+/// Decoded value of one inline `STRING_ENC_INT64` metadata row.
+///
+/// The eight big-endian header bytes are decoded in place, so an integer read
+/// does not allocate an intermediate `String` or parse it back.
+pub(crate) fn int64_value(meta: &ValkeyMeta) -> Result<i64> {
   let raw: [u8; STRING_INT64_BYTES] = meta
     .ext_header
     .as_slice()
     .try_into()
     .map_err(|_| Error::CorruptMeta)?;
-  Ok(i64::from_be_bytes(raw).to_string())
+  Ok(i64::from_be_bytes(raw))
 }

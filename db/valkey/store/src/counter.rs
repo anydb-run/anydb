@@ -5,18 +5,19 @@
 //! 64-mutation one-phase-commit budget. Only a concurrent-writer conflict or a
 //! cardinality above [`ADAPTIVE_COUNTER_SPLIT_THRESHOLD`] promotes the counter
 //! to 64 independent shard rows; every later increment then touches exactly one
-//! shard.
+//! shard and accumulates onto the value read in the same snapshot.
 
 use anydb_base::{DatabaseId, TenantId};
-use anydb_kv::MutationEntry;
-use ihash::hash64;
+use anydb_kv::{KvClient, MutationEntry};
+use ihash::{HashMap, hash64};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::I64,
 };
 
 use crate::{
-  Error, Result, ValkeyMeta,
-  key::{COUNTER_SHARD_CNT, counter_shard_key, counter_slot_key},
+  Error, Result, ValkeyMeta, ValkeyStore,
+  key::{COUNTER_SHARD_CNT, counter_slot_key},
+  store::View,
 };
 
 /// Number of counter shards after promotion.
@@ -26,6 +27,9 @@ pub const ADAPTIVE_COUNTER_SPLIT_THRESHOLD: i64 = 1 << 20;
 /// Largest mutation count a one-phase commit accepts.
 pub const ONE_PC_MAX_MUTATION_CNT: usize = 64;
 
+/// Number of shards as a `usize`.
+const SHARD_CNT: usize = COUNTER_SHARD_CNT as usize;
+
 /// Fixed one-byte payload selecting a counter shard.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
@@ -34,16 +38,16 @@ pub struct CounterShardKey {
   pub slot: u8,
 }
 
-/// Fixed big-endian increment stored in one shard row.
+/// Fixed big-endian count stored in one shard row and signed increment value.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub struct CounterDelta {
-  /// Increment applied to the shard.
+  /// Shard count or signed increment.
   pub delta: I64,
 }
 
 impl CounterDelta {
-  /// Encodes one signed increment.
+  /// Encodes one signed shard count.
   #[inline]
   #[must_use]
   pub fn encode(delta: i64) -> [u8; 8] {
@@ -53,6 +57,12 @@ impl CounterDelta {
     let mut out = [0_u8; 8];
     out.copy_from_slice(raw.as_bytes());
     out
+  }
+
+  /// Decodes one signed shard count.
+  pub fn decode(raw: &[u8]) -> Result<i64> {
+    let arr: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptMeta)?;
+    Ok(i64::from_be_bytes(arr))
   }
 }
 
@@ -154,12 +164,17 @@ impl AdaptiveCounter {
     self.sharded
   }
 
-  /// Applies one cardinality delta and returns the mutation plan.
+  /// Applies one cardinality delta selected by its member key.
+  #[inline]
+  pub fn apply(&mut self, key: &[u8], delta: i64) -> Result<CounterPlan> {
+    self.apply_slot(Self::shard_of(key), delta)
+  }
+
+  /// Applies one cardinality delta to an explicit shard.
   ///
   /// A result above the split threshold promotes the counter lazily; the
   /// previous inline total seeds shard zero so no count is lost.
-  pub fn apply(&mut self, key: &[u8], delta: i64) -> Result<CounterPlan> {
-    let slot = Self::shard_of(key);
+  pub fn apply_slot(&mut self, slot: u8, delta: i64) -> Result<CounterPlan> {
     if self.sharded {
       return Ok(CounterPlan::Shard { slot, delta });
     }
@@ -190,47 +205,172 @@ impl AdaptiveCounter {
     true
   }
 
+  /// Sums one snapshot of the 64 shard rows.
+  #[inline]
+  #[must_use]
+  pub fn total(shard_li: &[i64]) -> u64 {
+    let total = shard_li
+      .iter()
+      .fold(0_i64, |sum, value| sum.saturating_add(*value));
+    u64::try_from(total.max(0)).unwrap_or(u64::MAX)
+  }
+
   /// Appends the shard mutations of one plan.
   ///
   /// `scope` is `(tenant, database, version)` of the container that owns the
-  /// counter.
-  pub fn push_mutations(
+  /// counter. `shard_li` is the shard snapshot read in the same transaction, so
+  /// a shard increment accumulates onto its stored value instead of replacing
+  /// it with a single delta.
+  pub fn push_mutation_li(
     &self,
     scope: (TenantId, DatabaseId, u64),
-    key: &[u8],
     plan: CounterPlan,
+    shard_li: &[i64],
     mutation_li: &mut Vec<MutationEntry>,
   ) {
     let (tenant_id, db_id, version) = scope;
     match plan {
       CounterPlan::Inline { .. } => {}
       CounterPlan::Shard { slot, delta } => {
-        push_shard(tenant_id, db_id, version, slot, delta, mutation_li);
+        push_shard(
+          (tenant_id, db_id, version),
+          slot,
+          delta,
+          shard_li,
+          mutation_li,
+        );
       }
       CounterPlan::Promote { base, slot, delta } => {
-        if base != 0 {
-          let seed = counter_shard_key(tenant_id, db_id, version, key);
-          mutation_li.push(MutationEntry::put(&seed, &CounterDelta::encode(base)));
+        // The inline total always seeds shard zero; the promoting increment is
+        // merged into that same row when it targets shard zero.
+        let seed_delta = if slot == 0 { delta } else { 0 };
+        if base != 0 || slot == 0 {
+          let seed = base.saturating_add(seed_delta).max(0);
+          let key = counter_slot_key(tenant_id, db_id, version, 0);
+          mutation_li.push(MutationEntry::put(&key, &CounterDelta::encode(seed)));
         }
         if slot != 0 {
-          push_shard(tenant_id, db_id, version, slot, delta, mutation_li);
+          push_shard(
+            (tenant_id, db_id, version),
+            slot,
+            delta,
+            shard_li,
+            mutation_li,
+          );
         }
       }
     }
   }
 }
 
+impl<B: KvClient + 'static> ValkeyStore<B> {
+  /// Reads all 64 counter shards of one container version.
+  pub(crate) async fn counter_value_li(
+    &self,
+    view: &View<'_, B>,
+    version: u64,
+  ) -> Result<Vec<i64>> {
+    let key_li: Vec<Vec<u8>> = (0..SHARD_CNT)
+      .map(|slot| counter_slot_key(self.tenant_id, self.db_id, version, slot as u8))
+      .collect();
+    let value_li = self.view_get_li(view, key_li).await?;
+    let mut out = Vec::with_capacity(SHARD_CNT);
+    for raw in value_li {
+      out.push(match raw {
+        Some(raw) => CounterDelta::decode(&raw)?,
+        None => 0,
+      });
+    }
+    Ok(out)
+  }
+
+  /// Total cardinality of one container, inline or sharded.
+  pub(crate) async fn counter_total(&self, view: &View<'_, B>, meta: &ValkeyMeta) -> Result<u64> {
+    if meta.len_mode == 0 {
+      return u64::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta);
+    }
+    let shard_li = self.counter_value_li(view, meta.version).await?;
+    Ok(AdaptiveCounter::total(&shard_li))
+  }
+
+  /// Applies one delta-by-shard change set and returns the next total.
+  ///
+  /// A cold counter stays inline in the metadata row; crossing the split
+  /// threshold lazily writes the inline total into shard zero and then touches
+  /// only the shards named by `delta_by_slot`. A sharded counter reads all 64
+  /// shard rows once and accumulates each touched shard onto its stored value.
+  pub(crate) async fn counter_apply(
+    &self,
+    view: &View<'_, B>,
+    key: &[u8],
+    meta: &ValkeyMeta,
+    delta_by_slot: &HashMap<u8, i64>,
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<u64> {
+    if delta_by_slot.is_empty() {
+      // A write that does not change the cardinality still pins the metadata
+      // row while the counter is inline, so it stays conflict-checked against a
+      // concurrent delete without the shared lock that would force two-phase
+      // commit.
+      if meta.len_mode == 0 {
+        self.push_meta(key, meta, mutation_li)?;
+      }
+      return self.counter_total(view, meta).await;
+    }
+    let delta_sum = delta_by_slot
+      .values()
+      .fold(0_i128, |sum, delta| sum.saturating_add(i128::from(*delta)));
+    let inline = meta.len_mode == 0;
+    let (total, shard_li) = if inline {
+      let total = u64::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
+      (total, vec![0_i64; SHARD_CNT])
+    } else {
+      let shard_li = self.counter_value_li(view, meta.version).await?;
+      (AdaptiveCounter::total(&shard_li), shard_li)
+    };
+    let next = i128::from(total).saturating_add(delta_sum);
+    if next <= 0 {
+      self.push_drop(key, meta, mutation_li)?;
+      return Ok(0);
+    }
+    let mut counter = AdaptiveCounter::from_meta(meta);
+    for (slot, delta) in delta_by_slot {
+      let plan = counter.apply_slot(*slot, *delta)?;
+      counter.push_mutation_li(
+        (self.tenant_id, self.db_id, meta.version),
+        plan,
+        &shard_li,
+        mutation_li,
+      );
+    }
+    if inline {
+      let mut next_meta = meta.clone();
+      if counter.sharded() {
+        next_meta.len_mode = 1;
+        next_meta.exact_len = -1;
+      } else {
+        next_meta.len_mode = 0;
+        next_meta.exact_len = counter.len();
+      }
+      self.push_meta(key, &next_meta, mutation_li)?;
+    }
+    u64::try_from(next).map_err(|_| Error::Overflow)
+  }
+}
+
 fn push_shard(
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  version: u64,
+  scope: (TenantId, DatabaseId, u64),
   slot: u8,
   delta: i64,
+  shard_li: &[i64],
   mutation_li: &mut Vec<MutationEntry>,
 ) {
   if delta == 0 {
     return;
   }
+  let (tenant_id, db_id, version) = scope;
+  let cur = shard_li.get(usize::from(slot)).copied().unwrap_or(0);
+  let next = cur.saturating_add(delta).max(0);
   let key = counter_slot_key(tenant_id, db_id, version, slot);
-  mutation_li.push(MutationEntry::put(&key, &CounterDelta::encode(delta)));
+  mutation_li.push(MutationEntry::put(&key, &CounterDelta::encode(next)));
 }

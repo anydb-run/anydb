@@ -7,8 +7,8 @@
 //! inline in the metadata row and canonical integers take an 8-byte inline
 //! fast path; larger values are split into 64 KiB chunk rows. Hashes, sets and
 //! sorted sets keep a serialized metadata payload of at most 64 KiB inline and
-//! otherwise promote to one data row per element plus 64 length-counter shards
-//! and an ordered expiry or sampling index. Bitmaps are plain strings, so every
+//! otherwise promote to one data row per element plus an ordered expiry or
+//! sampling index, and lazily to 64 length-counter shards. Bitmaps are plain strings, so every
 //! bit command shares the same chunk layout, while HyperLogLogs pack 16,384
 //! registers into 12 KiB carried inline in `ext_header`.
 
@@ -28,6 +28,7 @@ mod geo_search;
 mod glob;
 mod hash;
 mod hash_command;
+mod hash_external;
 mod hash_scan;
 mod hash_ttl;
 mod hll;
@@ -43,6 +44,7 @@ mod set_algebra;
 mod set_command;
 mod set_scan;
 mod store;
+mod store_ctx;
 mod string;
 mod string_chunk;
 mod string_read;
@@ -98,6 +100,7 @@ pub use set_scan::{
   SRandMember, SSCAN_DEFAULT_COUNT, SSCAN_MAX_COUNT, SScanCfg, SScanCursor, SScanPage,
 };
 pub use store::ValkeyStore;
+pub use store_ctx::DEFERRED_EXPIRE_MAX;
 pub use string::{Expire, SetCfg, SetOutcome};
 pub use system_key::{
   DbMapEntry, PUBSUB_RETENTION_MS, SHA1_LEN, db_map_decode, db_map_encode, db_map_key, func_key,

@@ -7,9 +7,11 @@
 //! 64 counter shards. The adaptive tree only receives deltas when it is already
 //! materialized, which keeps plain add/remove workloads free of tree writes.
 
-use anydb_kv::{KvClient, MutationEntry};
+use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 use ihash::{HashMap, HashSet};
 
+/// Applies one `ZADD` call.
+use crate::store_ctx::MetaDst;
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore,
   key::counter_shard_of,
@@ -20,8 +22,6 @@ use crate::{
   },
   zset_bct::ZBctChange,
 };
-
-/// Applies one `ZADD` call.
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `ZADD`: inserts or updates elements according to `cfg`.
   pub async fn zadd(&self, key: &[u8], item_li: &[ZItem], cfg: ZAddCfg) -> Result<ZAddOutcome> {
@@ -38,12 +38,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         None if cfg.xx => ZAddOutcome::default(),
         None => {
           self
-            .zset_add_new(key, &item_li, cfg, &mut mutation_li)
+            .zset_add_new(&txn, key, &item_li, cfg, &mut mutation_li)
             .await?
         }
         Some(meta) if zset_is_inline(meta) => {
           self
-            .zset_add_inline(key, meta, &item_li, cfg, &mut mutation_li)
+            .zset_add_inline(&txn, key, meta, (&item_li, cfg), &mut mutation_li)
             .await?
         }
         Some(meta) => {
@@ -70,11 +70,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `ZSCORE`: score of one member.
   pub async fn zscore(&self, key: &[u8], member: &[u8]) -> Result<Option<f64>> {
-    let txn = self.begin_txn().await?;
-    let view = View::Txn(&txn);
-    let mut mutation_li = Vec::new();
-    let Some(meta) = self.zset_load_view(&view, key, &mut mutation_li).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+    let view = self.snapshot_view().await?;
+    let (meta, expired_li) = self.zset_load_read(&view, key).await?;
+    let Some(meta) = meta else {
+      self.defer_expired(expired_li);
       return Ok(None);
     };
     let score = if zset_is_inline(&meta) {
@@ -90,19 +89,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .next()
         .flatten()
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self.defer_expired(expired_li);
     Ok(score)
   }
 
   /// `ZMSCORE`: scores of several members, `None` for missing ones.
   pub async fn zmscore(&self, key: &[u8], member_li: &[Vec<u8>]) -> Result<Vec<Option<f64>>> {
-    let txn = self.begin_txn().await?;
-    let view = View::Txn(&txn);
-    let mut mutation_li = Vec::new();
-    let Some(meta) = self.zset_load_view(&view, key, &mut mutation_li).await? else {
-      let out = vec![None; member_li.len()];
-      self.finish_txn(txn, mutation_li).await?;
-      return Ok(out);
+    let view = self.snapshot_view().await?;
+    let (meta, expired_li) = self.zset_load_read(&view, key).await?;
+    let Some(meta) = meta else {
+      self.defer_expired(expired_li);
+      return Ok(vec![None; member_li.len()]);
     };
     let out = if zset_is_inline(&meta) {
       let live = zset_inline_decode(&meta.ext_header)?;
@@ -117,22 +114,21 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     } else {
       self.zset_score_li(&view, meta.version, member_li).await?
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self.defer_expired(expired_li);
     Ok(out)
   }
 
   /// `ZCARD`: number of elements.
   pub async fn zcard(&self, key: &[u8]) -> Result<u64> {
-    let txn = self.begin_txn().await?;
-    let view = View::Txn(&txn);
-    let mut mutation_li = Vec::new();
-    let Some(meta) = self.zset_load_view(&view, key, &mut mutation_li).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+    let view = self.snapshot_view().await?;
+    let (meta, expired_li) = self.zset_load_read(&view, key).await?;
+    let Some(meta) = meta else {
+      self.defer_expired(expired_li);
       return Ok(0);
     };
-    let card = self.zset_card_view(&view, &meta).await?;
-    self.finish_txn(txn, mutation_li).await?;
-    Ok(card)
+    let card = self.zset_card_view(&view, &meta).await;
+    self.defer_expired(expired_li);
+    card
   }
 
   /// `ZREM`: removes members and returns how many existed.
@@ -150,7 +146,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     let removed = if zset_is_inline(&meta) {
       self
-        .zset_remove_inline(key, &meta, &member_li, &mut mutation_li)
+        .zset_remove_inline(&txn, key, &meta, &member_li, &mut mutation_li)
         .await?
     } else {
       self
@@ -164,13 +160,23 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Inserts the first version of one sorted set.
   async fn zset_add_new(
     &self,
+    txn: &TiKvTxn<B>,
     key: &[u8],
     item_li: &[ZItem],
     cfg: ZAddCfg,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<ZAddOutcome> {
     self
-      .zset_store(key, None, item_li.to_vec(), 0, mutation_li)
+      .zset_store(
+        txn,
+        key,
+        MetaDst {
+          old: None,
+          expire_at_ms: 0,
+        },
+        item_li.to_vec(),
+        mutation_li,
+      )
       .await?;
     Ok(ZAddOutcome {
       added: u64::try_from(item_li.len()).map_err(|_| Error::TooLarge)?,
@@ -182,12 +188,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Applies `ZADD` to one inline container.
   async fn zset_add_inline(
     &self,
+    txn: &TiKvTxn<B>,
     key: &[u8],
     meta: &ValkeyMeta,
-    item_li: &[ZItem],
-    cfg: ZAddCfg,
+    batch: (&[ZItem], ZAddCfg),
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<ZAddOutcome> {
+    let (item_li, cfg) = batch;
     let mut live = zset_inline_decode(&meta.ext_header)?;
     let mut added = 0_u64;
     let mut changed = 0_u64;
@@ -217,7 +224,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     if added > 0 || changed > 0 {
       self
-        .zset_store(key, Some(meta), live, meta.expire_at_ms, mutation_li)
+        .zset_store(
+          txn,
+          key,
+          MetaDst {
+            old: Some(meta),
+            expire_at_ms: meta.expire_at_ms,
+          },
+          live,
+          mutation_li,
+        )
         .await?;
     }
     Ok(ZAddOutcome {
@@ -284,15 +300,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         incr_score = Some(next);
       }
     }
-    if added > 0 || changed > 0 {
+    if (added > 0 || changed > 0) && meta.len_mode != 0 {
       self.share_meta(key, mutation_li);
     }
-    let remain = if delta_by_slot.is_empty() {
-      0
-    } else {
+    let remain = if added > 0 || changed > 0 {
       self
-        .zset_counter_update(view, key, meta, &delta_by_slot, mutation_li)
+        .counter_apply(view, key, meta, &delta_by_slot, mutation_li)
         .await?
+    } else {
+      0
     };
     if !change_li.is_empty() && (delta_by_slot.is_empty() || remain > 0) {
       self
@@ -309,6 +325,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Removes members from one inline container.
   pub(crate) async fn zset_remove_inline(
     &self,
+    txn: &TiKvTxn<B>,
     key: &[u8],
     meta: &ValkeyMeta,
     member_li: &[Vec<u8>],
@@ -324,7 +341,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let removed = u64::try_from(total - kept.len()).map_err(|_| Error::TooLarge)?;
     if removed > 0 {
       self
-        .zset_store(key, Some(meta), kept, meta.expire_at_ms, mutation_li)
+        .zset_store(
+          txn,
+          key,
+          MetaDst {
+            old: Some(meta),
+            expire_at_ms: meta.expire_at_ms,
+          },
+          kept,
+          mutation_li,
+        )
         .await?;
     }
     Ok(removed)
@@ -357,9 +383,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       removed += 1;
     }
     if removed > 0 {
-      self.share_meta(key, mutation_li);
+      if meta.len_mode != 0 {
+        self.share_meta(key, mutation_li);
+      }
       let remain = self
-        .zset_counter_update(view, key, meta, &delta_by_slot, mutation_li)
+        .counter_apply(view, key, meta, &delta_by_slot, mutation_li)
         .await?;
       if remain > 0 {
         self

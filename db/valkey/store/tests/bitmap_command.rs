@@ -236,35 +236,35 @@ fn bitpos_covers_unbounded_and_bounded_ranges() {
     1
   );
   assert_eq!(
-    block_on(store.bit_pos(b"k", true, Some((1, 2)), BitUnit::Byte)).unwrap(),
+    block_on(store.bit_pos(b"k", true, Some((1, Some(2))), BitUnit::Byte)).unwrap(),
     9
   );
   assert_eq!(
-    block_on(store.bit_pos(b"k", true, Some((1, 2)), BitUnit::Bit)).unwrap(),
+    block_on(store.bit_pos(b"k", true, Some((1, Some(2))), BitUnit::Bit)).unwrap(),
     -1
   );
   assert_eq!(
-    block_on(store.bit_pos(b"k", true, Some((9, 9)), BitUnit::Bit)).unwrap(),
+    block_on(store.bit_pos(b"k", true, Some((9, Some(9))), BitUnit::Bit)).unwrap(),
     9
   );
   assert_eq!(
-    block_on(store.bit_pos(b"k", true, Some((10, 10)), BitUnit::Bit)).unwrap(),
+    block_on(store.bit_pos(b"k", true, Some((10, Some(10))), BitUnit::Bit)).unwrap(),
     -1
   );
   assert_eq!(
-    block_on(store.bit_pos(b"k", false, Some((0, 0)), BitUnit::Bit)).unwrap(),
+    block_on(store.bit_pos(b"k", false, Some((0, Some(0))), BitUnit::Bit)).unwrap(),
     -1
   );
   assert_eq!(
-    block_on(store.bit_pos(b"k", false, Some((1, 1)), BitUnit::Bit)).unwrap(),
+    block_on(store.bit_pos(b"k", false, Some((1, Some(1))), BitUnit::Bit)).unwrap(),
     1
   );
   assert_eq!(
-    block_on(store.bit_pos(b"k", true, Some((-7, -7)), BitUnit::Bit)).unwrap(),
+    block_on(store.bit_pos(b"k", true, Some((-7, Some(-7))), BitUnit::Bit)).unwrap(),
     9
   );
   assert_eq!(
-    block_on(store.bit_pos(b"k", true, Some((-1, -1)), BitUnit::Bit)).unwrap(),
+    block_on(store.bit_pos(b"k", true, Some((-1, Some(-1))), BitUnit::Bit)).unwrap(),
     -1
   );
 }
@@ -284,7 +284,26 @@ fn bitpos_returns_padding_bit_after_all_ones() {
     0
   );
   assert_eq!(
-    block_on(store.bit_pos(b"k", false, Some((0, 15)), BitUnit::Bit)).unwrap(),
+    block_on(store.bit_pos(b"k", false, Some((0, Some(15))), BitUnit::Bit)).unwrap(),
+    -1
+  );
+  // An omitted end searches to the end of the string and reports len * 8,
+  // while an explicit `-1` end reports `-1` when every searched bit is one.
+  assert_eq!(
+    block_on(store.bit_pos(b"k", false, Some((0, None)), BitUnit::Bit)).unwrap(),
+    16
+  );
+  assert_eq!(
+    block_on(store.bit_pos(b"k", false, Some((-1, None)), BitUnit::Bit)).unwrap(),
+    16
+  );
+  assert_eq!(
+    block_on(store.bit_pos(b"k", false, Some((0, Some(-1))), BitUnit::Bit)).unwrap(),
+    -1
+  );
+  // A reversed negative range is empty instead of collapsing onto byte zero.
+  assert_eq!(
+    block_on(store.bit_pos(b"k", false, Some((-1, Some(-2))), BitUnit::Bit)).unwrap(),
     -1
   );
 }

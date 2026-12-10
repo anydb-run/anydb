@@ -2,9 +2,9 @@
 //!
 //! Every mutation runs in one optimistic transaction that also reads the
 //! metadata row, so a concurrent writer of the same container forces a
-//! prewrite conflict instead of losing an update. Reads share the same
-//! transaction shape so an already expired container is removed lazily and an
-//! empty set is dropped together with its pending GC task.
+//! prewrite conflict instead of losing an update. Reads use one snapshot and
+//! defer expired containers to the background GC drain instead of committing
+//! a delete.
 
 use anydb_kv::{KvClient, MutationEntry};
 use ihash::{HashMap, HashSet};
@@ -14,8 +14,8 @@ use crate::{
   key::counter_shard_of,
   set::{set_inline_decode, set_is_inline, unique_member_li},
   store::View,
+  store_ctx::{MetaDst, TxnCtx},
 };
-
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `SADD`: adds members and returns the number of newly inserted ones.
   pub async fn sadd(&self, key: &[u8], member_li: &[Vec<u8>]) -> Result<u64> {
@@ -24,11 +24,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
     let meta = self.set_load_view(&view, key, &mut mutation_li).await?;
-    if meta.as_ref().is_some_and(ValkeyMeta::owns_external_rows) {
+    if meta
+      .as_ref()
+      .is_some_and(|meta| meta.owns_external_rows() && meta.len_mode != 0)
+    {
       self.share_meta(key, &mut mutation_li);
     }
+    let ctx = TxnCtx {
+      txn: &txn,
+      view: &view,
+    };
     let added = self
-      .set_add_member_li(&view, key, meta.as_ref(), &member_li, &mut mutation_li)
+      .set_add_member_li(&ctx, key, meta.as_ref(), &member_li, &mut mutation_li)
       .await?;
     self.finish_txn(txn, mutation_li).await?;
     Ok(added)
@@ -44,11 +51,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     };
-    if meta.owns_external_rows() {
+    if meta.owns_external_rows() && meta.len_mode != 0 {
       self.share_meta(key, &mut mutation_li);
     }
+    let ctx = TxnCtx {
+      txn: &txn,
+      view: &view,
+    };
     let removed = self
-      .set_remove_member_li(&view, key, &meta, &member_li, &mut mutation_li)
+      .set_remove_member_li(&ctx, key, &meta, &member_li, &mut mutation_li)
       .await?;
     self.finish_txn(txn, mutation_li).await?;
     Ok(removed)
@@ -56,58 +67,54 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `SISMEMBER`: whether one member belongs to the set.
   pub async fn sismember(&self, key: &[u8], member: &[u8]) -> Result<bool> {
-    let txn = self.begin_txn().await?;
-    let view = View::Txn(&txn);
-    let mut mutation_li = Vec::new();
-    let Some(meta) = self.set_load_view(&view, key, &mut mutation_li).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+    let view = self.snapshot_view().await?;
+    let (meta, expired_li) = self.set_load_read(&view, key).await?;
+    let Some(meta) = meta else {
+      self.defer_expired(expired_li);
       return Ok(false);
     };
-    let found = self.set_contains_member(&view, &meta, member).await?;
-    self.finish_txn(txn, mutation_li).await?;
-    Ok(found)
+    let found = self.set_contains_member(&view, &meta, member).await;
+    self.defer_expired(expired_li);
+    found
   }
 
   /// `SMISMEMBER`: membership flags preserving request order.
   pub async fn smismember(&self, key: &[u8], member_li: &[Vec<u8>]) -> Result<Vec<bool>> {
-    let txn = self.begin_txn().await?;
-    let view = View::Txn(&txn);
-    let mut mutation_li = Vec::new();
-    let Some(meta) = self.set_load_view(&view, key, &mut mutation_li).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+    let view = self.snapshot_view().await?;
+    let (meta, expired_li) = self.set_load_read(&view, key).await?;
+    let Some(meta) = meta else {
+      self.defer_expired(expired_li);
       return Ok(vec![false; member_li.len()]);
     };
-    let found_li = self.set_contains_li(&view, &meta, member_li).await?;
-    self.finish_txn(txn, mutation_li).await?;
-    Ok(found_li)
+    let found_li = self.set_contains_li(&view, &meta, member_li).await;
+    self.defer_expired(expired_li);
+    found_li
   }
 
   /// `SCARD`: number of live members.
   pub async fn scard(&self, key: &[u8]) -> Result<u64> {
-    let txn = self.begin_txn().await?;
-    let view = View::Txn(&txn);
-    let mut mutation_li = Vec::new();
-    let Some(meta) = self.set_load_view(&view, key, &mut mutation_li).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+    let view = self.snapshot_view().await?;
+    let (meta, expired_li) = self.set_load_read(&view, key).await?;
+    let Some(meta) = meta else {
+      self.defer_expired(expired_li);
       return Ok(0);
     };
-    let card = self.set_card_view(&view, &meta).await?;
-    self.finish_txn(txn, mutation_li).await?;
-    Ok(card)
+    let card = self.set_card_view(&view, &meta).await;
+    self.defer_expired(expired_li);
+    card
   }
 
   /// `SMEMBERS`: every live member.
   pub async fn smembers(&self, key: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let txn = self.begin_txn().await?;
-    let view = View::Txn(&txn);
-    let mut mutation_li = Vec::new();
-    let Some(meta) = self.set_load_view(&view, key, &mut mutation_li).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+    let view = self.snapshot_view().await?;
+    let (meta, expired_li) = self.set_load_read(&view, key).await?;
+    let Some(meta) = meta else {
+      self.defer_expired(expired_li);
       return Ok(Vec::new());
     };
-    let member_li = self.set_member_li(&view, &meta).await?;
-    self.finish_txn(txn, mutation_li).await?;
-    Ok(member_li)
+    let member_li = self.set_member_li(&view, &meta).await;
+    self.defer_expired(expired_li);
+    member_li
   }
 
   /// `SMOVE`: moves one member atomically from `src` to `dst`.
@@ -135,11 +142,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(false);
     }
     let member_li = [member.to_vec()];
+    let ctx = TxnCtx {
+      txn: &txn,
+      view: &view,
+    };
     self
-      .set_remove_member_li(&view, src, &src_meta, &member_li, &mut mutation_li)
+      .set_remove_member_li(&ctx, src, &src_meta, &member_li, &mut mutation_li)
       .await?;
     self
-      .set_add_member_li(&view, dst, dst_meta.as_ref(), &member_li, &mut mutation_li)
+      .set_add_member_li(&ctx, dst, dst_meta.as_ref(), &member_li, &mut mutation_li)
       .await?;
     self.finish_txn(txn, mutation_li).await?;
     Ok(true)
@@ -148,7 +159,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Adds members to one set that is already part of the transaction.
   pub(crate) async fn set_add_member_li(
     &self,
-    view: &View<'_, B>,
+    ctx: &TxnCtx<'_, '_, B>,
     key: &[u8],
     meta: Option<&ValkeyMeta>,
     member_li: &[Vec<u8>],
@@ -160,7 +171,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     match meta {
       None => {
         self
-          .set_store(key, None, member_li.to_vec(), 0, mutation_li)
+          .set_store(
+            ctx.txn,
+            key,
+            MetaDst {
+              old: None,
+              expire_at_ms: 0,
+            },
+            member_li.to_vec(),
+            mutation_li,
+          )
           .await?;
         u64::try_from(member_li.len()).map_err(|_| Error::TooLarge)
       }
@@ -175,14 +195,23 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         }
         if cnt > 0 {
           self
-            .set_store(key, Some(meta), live, meta.expire_at_ms, mutation_li)
+            .set_store(
+              ctx.txn,
+              key,
+              MetaDst {
+                old: Some(meta),
+                expire_at_ms: meta.expire_at_ms,
+              },
+              live,
+              mutation_li,
+            )
             .await?;
         }
         Ok(cnt)
       }
       Some(meta) => {
         let row_li = self
-          .set_member_row_li(view, meta.version, member_li)
+          .set_member_row_li(ctx.view, meta.version, member_li)
           .await?;
         let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
         let mut cnt = 0_u64;
@@ -199,7 +228,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         }
         if !delta_by_slot.is_empty() {
           self
-            .set_counter_update(view, key, meta, &delta_by_slot, mutation_li)
+            .counter_apply(ctx.view, key, meta, &delta_by_slot, mutation_li)
             .await?;
         }
         Ok(cnt)
@@ -210,7 +239,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Removes members from one set that is already part of the transaction.
   pub(crate) async fn set_remove_member_li(
     &self,
-    view: &View<'_, B>,
+    ctx: &TxnCtx<'_, '_, B>,
     key: &[u8],
     meta: &ValkeyMeta,
     member_li: &[Vec<u8>],
@@ -230,13 +259,22 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let removed = u64::try_from(total - kept.len()).map_err(|_| Error::TooLarge)?;
       if removed > 0 {
         self
-          .set_store(key, Some(meta), kept, meta.expire_at_ms, mutation_li)
+          .set_store(
+            ctx.txn,
+            key,
+            MetaDst {
+              old: Some(meta),
+              expire_at_ms: meta.expire_at_ms,
+            },
+            kept,
+            mutation_li,
+          )
           .await?;
       }
       return Ok(removed);
     }
     let row_li = self
-      .set_member_row_li(view, meta.version, member_li)
+      .set_member_row_li(ctx.view, meta.version, member_li)
       .await?;
     let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
     let mut cnt = 0_u64;
@@ -253,7 +291,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     if !delta_by_slot.is_empty() {
       self
-        .set_counter_update(view, key, meta, &delta_by_slot, mutation_li)
+        .counter_apply(ctx.view, key, meta, &delta_by_slot, mutation_li)
         .await?;
     }
     Ok(cnt)
