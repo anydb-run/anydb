@@ -1,9 +1,9 @@
 //! Oracle expression parser lowering onto [`anydb_sql_ir::IrExpr`].
 //!
 //! The Pratt loop binds `OR` < `AND` < `NOT` < comparison < `||` < `+`/`-`
-//! < `*`/`/` < unary. Oracle-specific forms are preserved as function-shaped
-//! IR nodes: `PRIOR` becomes `$oracle_prior$`, and the legacy `(+)` marker
-//! becomes `$oracle_outer$` until the outer-join pass folds it into a join.
+//! < `*`/`/` < unary. Oracle-specific forms use typed IR nodes: `PRIOR`
+//! becomes [`IrExpr::Prior`], and the legacy `(+)` marker becomes
+//! [`IrExpr::OuterMark`] until the outer-join pass folds it into a join.
 
 use core::num::NonZeroU32;
 
@@ -19,12 +19,6 @@ use crate::{
   sql_type::parse_type,
   stmt::Parser,
 };
-
-/// Marker wrapped around a `(+)`-annotated operand.
-pub(crate) const MARK_OUTER: &str = "$oracle_outer$";
-
-/// Marker wrapped around a `CONNECT BY ... PRIOR` operand.
-pub(crate) const MARK_PRIOR: &str = "$oracle_prior$";
 
 const BP_OR: u8 = 1;
 const BP_AND: u8 = 2;
@@ -442,7 +436,9 @@ fn parse_word_prefix(parser: &mut Parser<'_>) -> IrResult<IrExpr> {
   if parser.at_word("PRIOR") {
     parser.advance();
     let expr = parse_bp(parser, BP_UNARY)?;
-    return Ok(call(MARK_PRIOR, vec![expr]));
+    return Ok(IrExpr::Prior {
+      expr: Box::new(expr),
+    });
   }
   if parser.at_word("CAST") {
     return parse_cast(parser);
@@ -560,7 +556,9 @@ fn parse_column_or_call(parser: &mut Parser<'_>) -> IrResult<IrExpr> {
   }
   if parser.eat_symbol("(+)") {
     let column = build_column(parser, part_li)?;
-    return Ok(call(MARK_OUTER, vec![column]));
+    return Ok(IrExpr::OuterMark {
+      expr: Box::new(column),
+    });
   }
   if parser.at_symbol("(") {
     parser.advance();

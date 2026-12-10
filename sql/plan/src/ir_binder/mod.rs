@@ -11,7 +11,7 @@ use core::{iter, marker::PhantomData, ops::Range};
 use anydb_base::{ColId, DatabaseId, EngineKind, PrivFlag, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ReplicaIdentity};
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode, FuncId, UnaryOp as PlanUnaryOp};
-use anydb_sql_dialect::{NamespaceModel, SqlDialect};
+use anydb_sql_dialect::{NamespaceModel, NoSysView, SqlDialect};
 use anydb_sql_ir::{
   BinaryOp, ConflictAction as IrConflictAction, ConflictClause as IrConflictClause,
   ConflictTarget as IrConflictTarget, DeleteStmt, FromItem, FuncCall, Ident, InsertSource,
@@ -23,7 +23,7 @@ use hipstr::LocalHipStr;
 
 use crate::{
   BindContext, CatalogView, Error, Result, RoleContext,
-  catalog::{NoSysCatalog, SequenceMeta, SysCatalogProvider, TableSnapshot, ViewMeta},
+  catalog::{SequenceMeta, SysCatalogProvider, TableSnapshot, ViewMeta},
   context::resolve_null_order,
   ir::{
     Assignment, BoundValue, ConflictAction as PlanConflictAction, DeleteNode, DmlSequencePlan,
@@ -150,7 +150,7 @@ pub(super) struct SequenceSlot {
 }
 
 /// Shared IR binder parameterized over the dialect policy and system catalog.
-pub struct IrBinder<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider = NoSysCatalog> {
+pub struct IrBinder<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider = NoSysView> {
   catalog: &'c C,
   ctx: BindContext<D>,
   role: RoleContext,

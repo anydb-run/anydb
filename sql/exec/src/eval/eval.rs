@@ -261,7 +261,7 @@ pub fn eval_expr_with<'a>(
     row,
     slot,
     scratch,
-    EvalEnv::<NoSysViewProvider>::pg(),
+    EvalEnv::<NoSysView>::pg(),
   )
 }
 
@@ -298,7 +298,7 @@ pub fn eval_expr_with_col_li<'a>(
     row,
     col_li,
     scratch,
-    EvalInput::new(slot, EvalEnv::<NoSysViewProvider>::pg()),
+    EvalInput::new(slot, EvalEnv::<NoSysView>::pg()),
   )
 }
 
@@ -335,7 +335,7 @@ pub fn eval_expr_with_offset<'a>(
     row,
     col_offset,
     scratch,
-    EvalInput::new(slot, EvalEnv::<NoSysViewProvider>::pg()),
+    EvalInput::new(slot, EvalEnv::<NoSysView>::pg()),
   )
 }
 

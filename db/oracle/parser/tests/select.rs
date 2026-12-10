@@ -184,9 +184,9 @@ fn hierarchical_queries_lower_to_filter_annotations() {
   assert!(contains_call(filter, "connect_by_nocycle"), "{filter:?}");
   // The sibling-order marker leads the sort list, followed by the real keys.
   assert_eq!(parsed.order_by_li.len(), 2);
-  assert!(contains_call(
-    &parsed.order_by_li[0].expr,
-    "$oracle_order_siblings$"
+  assert!(matches!(
+    parsed.order_by_li[0].expr,
+    IrExpr::OrderSibling { .. }
   ));
   assert!(matches!(core(&parsed).item_li[1].expr, IrExpr::FuncCall(_)));
 }

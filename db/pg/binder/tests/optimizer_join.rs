@@ -58,8 +58,8 @@ fn joins_never_reach_the_coprocessor() -> Result<(), Error> {
 #[test]
 fn cop_cache_forbids_store_batch() {
   let strategy = ReadStrategy::cop_cache().with_store_batch(true);
-  assert!(strategy.cop_cache);
-  assert!(!strategy.use_store_batch);
+  assert!(strategy.is_cop_cache());
+  assert!(!strategy.is_store_batch());
   assert!(strategy.is_consistent());
 
   let strategy = ReadStrategy::cop_cache()
@@ -78,8 +78,8 @@ fn splitter_read_strategy_honors_cop_cache() -> Result<(), Error> {
     ..SplitterCtx::default()
   };
   let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root())?;
-  assert!(split.read.cop_cache);
-  assert!(!split.read.use_store_batch);
+  assert!(split.read.is_cop_cache());
+  assert!(!split.read.is_store_batch());
   Ok(())
 }
 

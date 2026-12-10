@@ -31,5 +31,5 @@ thiserror = "2.0.21"
 anydb_pg_err = { version = "0.1.0", path = "../err" }
 
 [dev-dependencies]
-anydb_plan = { workspace = true, features = ["test-support"] }
+anydb_plan.workspace = true
 

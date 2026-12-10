@@ -1,15 +1,15 @@
 //! Oracle marker interpretation: hierarchy, sequence pseudocolumns and
 //! pre-projection `ROWNUM`.
 //!
-//! The shared IR keeps Oracle-only clauses on existing nodes: `START WITH` and
-//! `CONNECT BY` are boolean calls conjoined into the filter, `PRIOR` is
-//! `$oracle_prior$` and `ROWNUM`/`LEVEL` stay ordinary column references. This
-//! module unwraps those markers before ordinary name resolution sees them.
+//! `START WITH` and `CONNECT BY` are boolean calls conjoined into the filter,
+//! `PRIOR`, `(+)` and `ORDER SIBLINGS BY` are typed expression nodes, and
+//! `ROWNUM`/`LEVEL` stay ordinary column references. This module unwraps the
+//! hierarchy markers before ordinary name resolution sees them.
 
 use core::mem::take;
 
 use anydb_base::EngineKind;
-use anydb_sql_ir::{ConnectByClause, OracleMarker};
+use anydb_sql_ir::ConnectByClause;
 
 use super::*;
 
@@ -75,7 +75,7 @@ pub(super) fn call_is(name: &str, marker: &str) -> bool {
 /// Extracts the hierarchy markers from a filter expression.
 ///
 /// The typed decoder lives in `anydb_sql_ir`, so the generic binder and every
-/// front end share one interpretation of the legacy `$oracle_*` markers. The
+/// front end share one interpretation of the hierarchy markers. The
 /// residual filter keeps the non-hierarchy predicates.
 pub(super) fn split_hierarchy_where(expr: Option<&IrExpr>) -> Result<HierarchySplit> {
   Ok(ConnectByClause::from_filter(expr)?)
@@ -83,19 +83,12 @@ pub(super) fn split_hierarchy_where(expr: Option<&IrExpr>) -> Result<HierarchySp
 
 /// Removes the `ORDER SIBLINGS BY` marker from the query tail.
 pub(super) fn split_sibling_order(item_li: &[OrderByItem]) -> (bool, Vec<OrderByItem>) {
-  let sibling_order = item_li.first().is_some_and(|item| {
-    matches!(
-      &item.expr,
-      IrExpr::FuncCall(call)
-        if OracleMarker::of_call(call) == Some(OracleMarker::OrderSiblings)
-    )
-  });
-  let keep = if sibling_order {
-    item_li.get(1..).unwrap_or(&[])
-  } else {
-    item_li
-  };
-  (sibling_order, keep.to_vec())
+  match item_li.first().map(|item| &item.expr) {
+    Some(IrExpr::OrderSibling {
+      item_li: sibling_li,
+    }) => (true, sibling_li.clone()),
+    _ => (false, item_li.to_vec()),
+  }
 }
 
 /// Whether an expression references the unqualified `ROWNUM` pseudocolumn.
@@ -319,9 +312,7 @@ pub(super) fn collect_sequence_call_li_of_exprs<'e>(
 pub(super) fn contains_prior(expr: &IrExpr) -> bool {
   let mut found = false;
   walk_expr(expr, &mut |node| {
-    if let IrExpr::FuncCall(call) = node
-      && prior_operand(call).is_some()
-    {
+    if matches!(node, IrExpr::Prior { .. }) {
       found = true;
     }
   });
@@ -395,6 +386,12 @@ pub(super) fn walk_expr(expr: &IrExpr, visit: &mut impl FnMut(&IrExpr)) {
         walk_expr(field, visit);
       }
     }
+    IrExpr::Prior { expr } | IrExpr::OuterMark { expr } => walk_expr(expr, visit),
+    IrExpr::OrderSibling { item_li } => {
+      for item in item_li {
+        walk_expr(&item.expr, visit);
+      }
+    }
     IrExpr::Null
     | IrExpr::Bool(_)
     | IrExpr::Int(_)
@@ -410,15 +407,6 @@ pub(super) fn walk_expr(expr: &IrExpr, visit: &mut impl FnMut(&IrExpr)) {
     | IrExpr::Exists { .. }
     | IrExpr::Star
     | IrExpr::QualifiedStar { .. } => {}
-  }
-}
-
-/// Resolves the `PRIOR` marker while binding a `CONNECT BY` predicate.
-pub(super) fn prior_operand(call: &FuncCall) -> Option<&IrExpr> {
-  if OracleMarker::of_call(call) == Some(OracleMarker::Prior) && call.arg_li.len() == 1 {
-    call.arg_li.first()
-  } else {
-    None
   }
 }
 

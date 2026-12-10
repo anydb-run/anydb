@@ -3,10 +3,9 @@
 use anydb_base::SqlType;
 use anydb_sql_ir::{
   AutoIncrement, BinaryOp, CommentStmt, CommentTarget, ConnectByClause, FuncCall, HierarchyQuery,
-  Ident, IrExpr, MARK_CONNECT_BY, MARK_OUTER, MARK_PRIOR, MARK_START_WITH, NullOrder, ObjectName,
-  OracleMarker, OrderByItem, OuterJoinMark, PriorOperand, QueryStmt, SetScope, SetStmt, SetValue,
-  SetofColumn, SetofShape, SortDir, StorageOption, SynonymStmt, TableFunction, UseStmt,
-  VarAssignment,
+  Ident, IrExpr, MARK_CONNECT_BY, MARK_START_WITH, NullOrder, ObjectName, OracleMarker,
+  OrderByItem, OuterJoinMark, PriorOperand, QueryStmt, SetScope, SetStmt, SetValue, SetofColumn,
+  SetofShape, SortDir, StorageOption, SynonymStmt, TableFunction, UseStmt, VarAssignment,
 };
 
 fn call(name: &str, arg_li: Vec<IrExpr>) -> IrExpr {
@@ -106,8 +105,6 @@ fn legacy_marker_calls_decode_into_typed_clauses() {
     OracleMarker::of_name(MARK_CONNECT_BY),
     Some(OracleMarker::ConnectBy)
   );
-  assert_eq!(OracleMarker::of_name(MARK_PRIOR), Some(OracleMarker::Prior));
-  assert_eq!(OracleMarker::of_name(MARK_OUTER), Some(OracleMarker::Outer));
 
   let start = call(MARK_START_WITH, vec![col("manager_id")]);
   let connect = call(MARK_CONNECT_BY, vec![col("employee_id")]);
@@ -132,20 +129,18 @@ fn legacy_marker_calls_decode_into_typed_clauses() {
   assert_eq!(clause.connect_by.as_ref(), &col("employee_id"));
   assert!(!clause.nocycle);
 
-  let prior_call = match call(MARK_PRIOR, vec![col("manager_id")]) {
-    IrExpr::FuncCall(call) => call,
-    _ => panic!("expected a call"),
+  let prior_expr = IrExpr::Prior {
+    expr: Box::new(col("manager_id")),
   };
   assert_eq!(
-    PriorOperand::from_call(&prior_call).map(|operand| operand.into_expr()),
+    PriorOperand::from_expr(&prior_expr).map(|operand| operand.into_expr()),
     Some(col("manager_id"))
   );
-  let outer_call = match call(MARK_OUTER, vec![col("dept_id")]) {
-    IrExpr::FuncCall(call) => call,
-    _ => panic!("expected a call"),
+  let outer_expr = IrExpr::OuterMark {
+    expr: Box::new(col("dept_id")),
   };
   assert_eq!(
-    OuterJoinMark::from_call(&outer_call).map(|mark| mark.into_operand()),
+    OuterJoinMark::from_expr(&outer_expr).map(|mark| mark.into_operand()),
     Some(col("dept_id"))
   );
 }

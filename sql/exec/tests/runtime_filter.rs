@@ -19,7 +19,7 @@ fn numeric(text: &str) -> OwnedDatum {
 #[test]
 fn small_build_uses_bloom_without_false_negative() {
   let key_li: Vec<OwnedDatum> = (0..1_000_i64).map(int).collect();
-  let filter = RuntimeFilter::build(&key_li, SqlType::Int8, true);
+  let filter = RuntimeFilter::build(&key_li, SqlType::Int8, true).expect("filter");
   assert!(filter.is_enabled());
   for value in [0_i64, 1, 500, 999] {
     assert!(filter.may_contain(&int(value), SqlType::Int8));
@@ -32,7 +32,7 @@ fn large_build_uses_binary_fuse_or_bloom_fallback() {
   let key_li: Vec<OwnedDatum> = (0..MAX_BLOOM_KEY_CNT + 5_000)
     .map(|value| int(value as i64))
     .collect();
-  let filter = RuntimeFilter::build(&key_li, SqlType::Int8, true);
+  let filter = RuntimeFilter::build(&key_li, SqlType::Int8, true).expect("filter");
   assert!(filter.is_enabled());
   assert!(filter.may_contain(&int(MAX_BLOOM_KEY_CNT as i64), SqlType::Int8));
   assert!(!filter.may_contain(&int(-9_999_999), SqlType::Int8));
@@ -40,17 +40,20 @@ fn large_build_uses_binary_fuse_or_bloom_fallback() {
 
 #[test]
 fn zero_sign_and_numeric_scale_are_canonical() {
-  let filter = RuntimeFilter::build(&[OwnedDatum::Float8(-0.0)], SqlType::Float8, true);
+  let filter =
+    RuntimeFilter::build(&[OwnedDatum::Float8(-0.0)], SqlType::Float8, true).expect("filter");
   assert!(filter.may_contain(&OwnedDatum::Float8(0.0), SqlType::Float8));
 
-  let numeric_filter = RuntimeFilter::build(&[numeric("1.0")], SqlType::Numeric, true);
+  let numeric_filter =
+    RuntimeFilter::build(&[numeric("1.0")], SqlType::Numeric, true).expect("filter");
   assert!(numeric_filter.may_contain(&numeric("1.00"), SqlType::Numeric));
   assert!(!numeric_filter.may_contain(&numeric("2.0"), SqlType::Numeric));
 }
 
 #[test]
 fn non_binary_collation_disables_the_filter() {
-  let filter = RuntimeFilter::build(&[OwnedDatum::Text("a".into())], SqlType::Text, false);
+  let filter =
+    RuntimeFilter::build(&[OwnedDatum::Text("a".into())], SqlType::Text, false).expect("filter");
   assert!(!filter.is_enabled());
   // A disabled filter never rejects a probe: it answers "may contain".
   assert!(filter.may_contain(&OwnedDatum::Text("zzz".into()), SqlType::Text));
@@ -59,7 +62,7 @@ fn non_binary_collation_disables_the_filter() {
 #[test]
 fn null_build_disables_not_in_short_circuit() {
   let key_li = vec![int(1), OwnedDatum::Null];
-  let filter = RuntimeFilter::build_with_null(&key_li, SqlType::Int8, true, true);
+  let filter = RuntimeFilter::build_with_null(&key_li, SqlType::Int8, true, true).expect("filter");
   assert!(filter.build_has_null());
   assert!(filter.forbids_anti_shortcut());
   // Even a key absent from the build must not be pruned for `NOT IN`.
@@ -69,7 +72,7 @@ fn null_build_disables_not_in_short_circuit() {
 #[test]
 fn probe_blob_roundtrip_rejects_absent_key_only() {
   let key_li: Vec<OwnedDatum> = (0..100_i64).map(int).collect();
-  let filter = RuntimeFilter::build(&key_li, SqlType::Int8, true);
+  let filter = RuntimeFilter::build(&key_li, SqlType::Int8, true).expect("filter");
   let blob = filter.to_blob().expect("blob");
   let present = anydb_exec::canonical_hash(&int(42), SqlType::Int8).expect("hash");
   let absent = anydb_exec::canonical_hash(&int(4_242), SqlType::Int8).expect("hash");

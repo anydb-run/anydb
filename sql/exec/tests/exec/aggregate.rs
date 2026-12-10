@@ -248,16 +248,9 @@ fn aggregate_streams_disk_spill_partitions_within_work_mem() -> TestResult {
       .with_spill(SpillManager::new(
         SpillBackend::Mem(MemSpillDevice::new()),
         1_024,
-      ))
-      .with_spill_factory(Rc::new(|| {
-        SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), 1_024)
-      }));
+      ));
     let mut exec = PhysExec::Aggregate(Box::new(exec));
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    let mut out = Vec::new();
-    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
-      out.extend(chunk.into_row_li());
-    }
+    let out = collect(&mut exec).await?;
     assert_eq!(out.len(), usize::try_from(row_cnt).unwrap_or(usize::MAX));
     assert!(out.iter().all(|row| row[1] == OwnedDatum::Int8(1)));
     Ok::<(), Box<dyn error::Error>>(())
@@ -269,8 +262,8 @@ fn aggregate_streams_disk_spill_partitions_within_work_mem() -> TestResult {
 fn spilled_partition_without_a_device_reports_the_memory_limit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    // Unique keys spill after the first fold, so reopening a partition still
-    // exceeds work_mem with neither a spill factory nor a statement spill dir.
+    // Unique keys spill after the first fold; without a device or a statement
+    // spill directory the operator must report the memory limit.
     let row_li: Vec<DataRow> = (0..64i64)
       .map(|value| vec![OwnedDatum::Int8(value), OwnedDatum::Int8(1)])
       .collect();
@@ -281,8 +274,7 @@ fn spilled_partition_without_a_device_reports_the_memory_limit() -> TestResult {
       vec![AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1)))],
       vec![SqlType::Int8, SqlType::Int8],
     )
-    .with_work_mem(1)
-    .with_spill(SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), 1));
+    .with_work_mem(1);
     let mut exec = PhysExec::Aggregate(Box::new(exec));
     let err = collect(&mut exec)
       .await
@@ -312,10 +304,7 @@ fn aggregate_sub_spills_a_skewed_partition_under_tight_memory() -> TestResult {
     .with_spill(SpillManager::new(
       SpillBackend::Mem(MemSpillDevice::new()),
       1,
-    ))
-    .with_spill_factory(Rc::new(|| {
-      SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), 1)
-    }));
+    ));
     let mut exec = PhysExec::Aggregate(Box::new(exec));
     let out = collect(&mut exec).await?;
     assert_eq!(out.len(), 200);

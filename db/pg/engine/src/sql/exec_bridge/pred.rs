@@ -1,4 +1,5 @@
 //! Scan predicate collection and column-slot resolution.
+use anydb_sql_dialect::NoSysView;
 
 use super::{prelude::*, *};
 
@@ -104,7 +105,7 @@ pub(super) fn eval_const_expr(
   slot: &SlotValue,
   now_micro: Option<i64>,
 ) -> Option<OwnedDatum> {
-  let mut env = EvalEnv::<NoSysViewProvider>::pg();
+  let mut env = EvalEnv::<NoSysView>::pg();
   env.now_micro = now_micro;
   env.effect = slot.effect.as_deref();
   eval_expr_env(plan, expr, &[], slot, env).ok()

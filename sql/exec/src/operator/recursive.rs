@@ -1,6 +1,3 @@
-/// One recursive step over the delta produced by the previous iteration.
-pub type RecursiveStep = Box<dyn FnMut(&[DataRow]) -> Result<Vec<DataRow>>>;
-
 /// Work-table state shared by both recursive CTE operators.
 ///
 /// The seed is emitted immediately; each iteration dedups the new rows against
@@ -49,90 +46,6 @@ impl RecursiveRun {
 
   fn finish(self) -> Vec<DataRow> {
     self.output
-  }
-}
-
-/// Recursive CTE work-table iteration.
-pub struct RecursiveExec<B: KvClient = TiKvClient> {
-  out_ty: Vec<SqlType>,
-  seed: Box<PhysExec<B>>,
-  step: Rc<RefCell<RecursiveStep>>,
-  union_all: bool,
-  max_depth: u32,
-  initialized: bool,
-  output_li: Vec<DataRow>,
-  cursor: usize,
-}
-
-impl<B: KvClient> RecursiveExec<B> {
-  /// Creates the operator.
-  pub fn new(
-    seed: Box<PhysExec<B>>,
-    step: RecursiveStep,
-    union_all: bool,
-    max_depth: u32,
-    out_ty: Vec<SqlType>,
-  ) -> Self {
-    Self {
-      out_ty,
-      seed,
-      step: Rc::new(RefCell::new(step)),
-      union_all,
-      max_depth,
-      initialized: false,
-      output_li: Vec::new(),
-      cursor: 0,
-    }
-  }
-
-  async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
-    &mut self,
-    ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<()> {
-    let mut run = RecursiveRun::new(self.out_ty.len(), self.union_all);
-    run.seed(collect_all_async(&mut self.seed, ctx).await?)?;
-    let mut depth = 0u32;
-    while !run.delta.is_empty() {
-      ctx.checkpoint().await?;
-      if depth >= self.max_depth {
-        return Err(Error::Invalid("recursive CTE exceeded its depth guard"));
-      }
-      let next = {
-        let mut step = self.step.borrow_mut();
-        step(&run.delta)?
-      };
-      run.accept(next)?;
-      depth = depth.saturating_add(1);
-    }
-    self.output_li = run.finish();
-    self.initialized = true;
-    Ok(())
-  }
-
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
-    &mut self,
-    ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<Option<DataChunk>> {
-    if !self.initialized {
-      self.initialize(ctx).await?;
-    }
-    ctx.checkpoint().await?;
-    if self.cursor >= self.output_li.len() {
-      return Ok(None);
-    }
-    let Some(row_li) = take_row_slice(&mut self.output_li, &mut self.cursor) else {
-      return Ok(None);
-    };
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
-  }
-}
-
-impl<B: KvClient> ExecutorMeta for RecursiveExec<B> {
-  fn name(&self) -> &'static str {
-    "Recursive"
-  }
-  fn out_ty(&self) -> &[SqlType] {
-    &self.out_ty
   }
 }
 

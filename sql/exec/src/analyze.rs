@@ -10,28 +10,25 @@
 use core::{hash::Hasher, str::from_utf8};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{ColId, DatabaseId, OwnedDatum, SqlType, TenantId, strinc};
+use anydb_base::{ColId, DatabaseId, SqlType, TenantId, strinc};
 use anydb_catalog::SYS_STATS;
-use anydb_index::{IndexEntry, IndexSpec, ScalarValue, compile_expr};
-use anydb_kv::{AnalyzeRun, CoprClient, KvClient, ReadMode, ScanReq, TiKvClient};
+use anydb_index::IndexSpec;
+use anydb_kv::{AnalyzeRun, CoprClient, KvClient, TiKvClient};
 use anydb_kv_proto::tipb;
 use anydb_plan::opt::{AnalyzeKind, AnalyzePlan, Histogram};
 use anydb_sql_dialect::SqlDialect;
 use anydb_store::{SqlTxn, TableStore};
 use anydb_tuple::{KeyDatum, decode as decode_key_datum, encode_i64};
 use hio::sync::Mutex;
-use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, IHasher};
 use prost::Message as _;
 
 use crate::{
-  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk},
+  chunk::DataChunk,
   context::ExecContext,
   error::{Error, Result},
   eval::SysViewHostSpi,
-  expr::datum_text,
   operator::ExecutorMeta,
-  runtime_filter::canonical_encode,
 };
 
 include!("analyze/sketch.rs");

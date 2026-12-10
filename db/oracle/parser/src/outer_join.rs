@@ -1,7 +1,7 @@
 //! Legacy Oracle `(+)` outer-join lowering.
 //!
-//! The expression parser records every `(+)` operand as a `$oracle_outer$`
-//! call. [`lower`] splits a `SELECT ... WHERE` filter on `AND`, classifies each
+//! The expression parser records every `(+)` operand as an
+//! [`IrExpr::OuterMark`] node. [`lower`] splits a `SELECT ... WHERE` filter on `AND`, classifies each
 //! marked predicate, rejects two-sided and unsupported markers, and rewrites
 //! the `FROM` list into a left-deep join tree.
 //!
@@ -12,15 +12,15 @@
 //! therefore every folded predicate becomes a `LEFT JOIN ... ON` condition.
 //!
 //! The companion `outer_mark` module rejects leftover markers in every clause
-//! that cannot host a legacy marker, so the internal `$oracle_outer$` sentinel
-//! never leaves the parser.
+//! that cannot host a legacy marker, so the internal marker never leaves the
+//! parser.
 
 use anydb_sql_ir::{
   BinaryOp, Error as IrError, FromItem, FuncCall, Ident, IrExpr, JoinCondition, JoinKind,
   OrderByItem, Result as IrResult, WindowFrameBound, WindowSpec,
 };
 
-use crate::outer_mark::{contains_marker, is_outer};
+use crate::outer_mark::contains_marker;
 
 /// Rewritten `FROM` list and the remaining filter.
 type Lowered = (Vec<FromItem>, Option<Box<IrExpr>>);
@@ -269,18 +269,12 @@ fn is_comparison(op: BinaryOp) -> bool {
 
 /// Resolves the table index of a marker that wraps a column reference.
 fn marked_table(expr: &IrExpr, from_li: &[FromItem], offset: usize) -> IrResult<usize> {
-  let IrExpr::FuncCall(call) = expr else {
+  let IrExpr::OuterMark { expr: operand } = expr else {
     return Err(syntax(offset, "(+) must wrap a column reference"));
   };
-  if !is_outer(call) {
+  if !matches!(operand.as_ref(), IrExpr::Column { .. }) {
     return Err(syntax(offset, "(+) must wrap a column reference"));
   }
-  let [operand] = call.arg_li.as_slice() else {
-    return Err(syntax(offset, "(+) must wrap a column reference"));
-  };
-  let IrExpr::Column { .. } = operand else {
-    return Err(syntax(offset, "(+) must wrap a column reference"));
-  };
   item_index(from_li, operand)
     .ok_or_else(|| syntax(offset, "(+) column does not resolve to a table"))
 }
@@ -358,13 +352,19 @@ fn collect_table_li(
     IrExpr::InSubquery { expr, .. } => {
       collect_table_li(expr, from_li, offset, out_li)?;
     }
-    IrExpr::FuncCall(call) => {
-      if is_outer(call) {
-        return Err(syntax(
-          offset,
-          "outer join operator (+) must appear on exactly one side",
-        ));
+    IrExpr::OuterMark { .. } => {
+      return Err(syntax(
+        offset,
+        "outer join operator (+) must appear on exactly one side",
+      ));
+    }
+    IrExpr::OrderSibling { item_li } => {
+      for item in item_li {
+        collect_table_li(&item.expr, from_li, offset, out_li)?;
       }
+    }
+    IrExpr::Prior { expr } => collect_table_li(expr, from_li, offset, out_li)?,
+    IrExpr::FuncCall(call) => {
       for arg in &call.arg_li {
         collect_table_li(arg, from_li, offset, out_li)?;
       }
@@ -601,14 +601,15 @@ fn item_match(item: &FromItem, qualifier: &Ident) -> bool {
 /// Removes every `(+)` marker while rebuilding the expression tree.
 fn strip_marker(expr: IrExpr) -> IrExpr {
   match expr {
+    IrExpr::OuterMark { expr } => strip_marker(*expr),
+    IrExpr::Prior { expr } => IrExpr::Prior {
+      expr: Box::new(strip_marker(*expr)),
+    },
+    IrExpr::OrderSibling { item_li } => IrExpr::OrderSibling {
+      item_li: item_li.into_iter().map(strip_order_item).collect(),
+    },
     IrExpr::FuncCall(boxed) => {
       let call = *boxed;
-      if is_outer(&call) {
-        let Some(operand) = call.arg_li.into_iter().next() else {
-          return IrExpr::Null;
-        };
-        return strip_marker(operand);
-      }
       let arg_li = call.arg_li.into_iter().map(strip_marker).collect();
       let filter = call
         .filter

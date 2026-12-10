@@ -16,11 +16,9 @@ mod ir_binder;
 pub mod opt;
 pub mod plan_cache;
 pub mod rls;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support;
 
 pub use catalog::{
-  CatalogSnapshotView, CatalogView, DefaultValue, ForeignKey, NoStatsCatalog, NoSysCatalog,
+  CatalogSnapshotView, CatalogView, DefaultValue, DetachedTableSpec, ForeignKey, NoStatsCatalog,
   OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta,
   SchemaSnapshot, SchemaSnapshotContent, SequenceMeta, StatsCatalog, StatsCatalogSpi,
   SysCatalogProvider, TableSnapshot, ViewColumn, ViewMeta, resolve_role_member,
@@ -38,7 +36,9 @@ pub use ir::{
   ViewScanNode, WindowFrame, WindowFunc, WindowItem, WindowNode,
 };
 pub use ir_binder::IrBinder;
-pub use plan_cache::{PlanCache, PlanKey, PlanScope, SharedPlanCache, shared_plan_cache};
+pub use plan_cache::{
+  PlanCache, PlanKey, PlanKeyRef, PlanScope, SharedPlanCache, shared_plan_cache,
+};
 pub use rls::{
   PolicyOp, PolicyRequest, PolicySelection, PolicySet, PolicyState, SecurityMode, evaluate_policy,
   policy_applies, select_check_policy, select_policy, select_using_policy,

@@ -89,27 +89,6 @@ impl CatalogView for EmbedCatalog {
     resolve_role_member(&self.role_member_li, user, target_role)
   }
 
-  fn plugin_func(&self, name: &str, arg_cnt: usize) -> Option<PluginFuncDef> {
-    let lower = name.to_ascii_lowercase();
-    if let Some(routine) = self
-      .sql_func_li
-      .iter()
-      .find(|r| r.name == lower && r.arg_ty_li.len() == arg_cnt && r.schema == "public")
-      .or_else(|| {
-        self
-          .sql_func_li
-          .iter()
-          .find(|r| r.name == lower && r.arg_ty_li.len() == arg_cnt)
-      })
-    {
-      return Some(routine.to_plugin_def());
-    }
-    self
-      .plugin_reg
-      .as_ref()
-      .and_then(|reg| reg.borrow().resolve_func(name, arg_cnt).cloned())
-  }
-
   /// Declared argument names of the routine an `arg_cnt`-argument call targets.
   ///
   /// An exact arity match wins. When the call omits trailing parameters, the

@@ -4,11 +4,11 @@ use std::error::Error;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, ExecContext, NoSysViewProvider, PhysExec, ScalarExpr,
-  ValuesExec, WindowExec, WindowFuncSpec, WindowSpec,
+  AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ScalarExpr, ValuesExec, WindowExec,
+  WindowFuncSpec, WindowSpec,
 };
 use anydb_plan::AggFunc;
-use anydb_sql_dialect::PgDialect;
+use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
 
 type TestResult<T> = Result<T, Box<dyn Error>>;
@@ -19,7 +19,7 @@ fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
 
 async fn collect(
   exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysViewProvider>,
+  ctx: &mut ExecContext<PgDialect, NoSysView>,
 ) -> TestResult<Vec<DataRow>> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {

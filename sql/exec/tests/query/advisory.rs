@@ -184,7 +184,29 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
         Ok(())
       }
     }
+
+  fn resolve_namespace_id(&self, _text: &str) -> ExecResult<u32> {
+    Err(Error::Invalid("regnamespace resolution is unavailable"))
   }
+
+  fn resolve_reg_id(&self, _target: SqlType, _text: &str) -> ExecResult<u32> {
+    Err(Error::Invalid("reg* name resolution is unavailable"))
+  }
+
+  fn render_reg_name(&self, _target: SqlType, _oid: u32) -> ExecResult<String> {
+    Err(Error::Invalid("reg* name rendering is unavailable"))
+  }
+
+  async fn refill_sequence(&self) -> ExecResult<()> {
+    Err(Error::SequenceRefill)
+  }
+
+  fn begin_eval(&self) {}
+
+  fn reset_eval_cursor(&self) {}
+
+  fn finish_eval(&self) {}
+}
 
   let rt = MockRuntime::new()?;
   let res: TestResult = rt.block_on(async {

@@ -8,13 +8,13 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
   DEFAULT_CHUNK_ROW_CNT, DataRow, Error, ExecContext, HierarchyCfg, HierarchyExec, LeafBuilder,
-  NoSysViewProvider, PhysExec, Predicate, ScalarExpr, ValuesExec, compile,
+  PhysExec, Predicate, ScalarExpr, ValuesExec, compile,
 };
 use anydb_plan::{
   BindContext, CatalogSnapshotView, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID,
   PlanId, PlanIr, PlanRef, RoleContext, SchemaMeta, TableSnapshot,
 };
-use anydb_sql_dialect::OracleDialect;
+use anydb_sql_dialect::{NoSysView, OracleDialect};
 use anydb_sql_ir::{
   BinaryOp, FromItem, FuncCall, Ident, IrExpr, IrStmt, ObjectName, QueryStmt, SelectCore,
   SelectItem, SetExpr,
@@ -165,8 +165,8 @@ async fn run(plan: &PlanIr, source_li: Vec<FixtureSource>) -> anydb_exec::Result
   let leaf = Rc::new(RefCell::new(FixtureLeaf {
     source_li: source_li.into(),
   }));
-  let mut exec = compile::<OracleDialect, NoSysViewProvider, _>(plan, leaf)?;
-  let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+  let mut exec = compile::<OracleDialect, NoSysView, _>(plan, leaf)?;
+  let mut ctx = ExecContext::<OracleDialect, NoSysView>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.into_row_li());
@@ -206,19 +206,25 @@ fn prior_in_select_and_where_reads_parent_columns() -> TestResult {
       "connect_by",
       vec![binary(
         BinaryOp::Eq,
-        call("$oracle_prior$", vec![col("EMPNO")]),
+        IrExpr::Prior {
+          expr: Box::new(col("EMPNO")),
+        },
         col("MGR"),
       )],
     );
     let residual = binary(
       BinaryOp::Eq,
-      call("$oracle_prior$", vec![col("ENAME")]),
+      IrExpr::Prior {
+        expr: Box::new(col("ENAME")),
+      },
       IrExpr::Text(LocalHipStr::from(String::from("KING"))),
     );
     let stmt = select(
       vec![
         item(col("EMPNO")),
-        item(call("$oracle_prior$", vec![col("ENAME")])),
+        item(IrExpr::Prior {
+          expr: Box::new(col("ENAME")),
+        }),
         item(col("LEVEL")),
       ],
       vec![FromItem::Table {
@@ -299,7 +305,7 @@ fn a_leaf_at_the_depth_limit_is_not_an_error() -> TestResult {
       uses_prior: false,
     };
     let mut exec = PhysExec::Hierarchy(Box::new(HierarchyExec::new(input, cfg)));
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysView>::new_in(TimeoutBudget::empty());
     let chunk = exec
       .next_chunk(&mut ctx)
       .await?
@@ -348,7 +354,7 @@ fn hierarchy_streams_bounded_chunks() -> TestResult {
       uses_prior: false,
     };
     let mut exec = PhysExec::Hierarchy(Box::new(HierarchyExec::new(input, cfg)));
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysView>::new_in(TimeoutBudget::empty());
     let mut chunk_cnt = 0;
     let mut total = 0;
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -402,7 +408,7 @@ fn deep_chain_uses_the_equi_index_and_streams_paths() -> TestResult {
       uses_prior: true,
     };
     let mut exec = PhysExec::Hierarchy(Box::new(HierarchyExec::new(input, cfg)));
-    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<OracleDialect, NoSysView>::new_in(TimeoutBudget::empty());
     let mut row_cnt = 0usize;
     let mut last_path = String::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {

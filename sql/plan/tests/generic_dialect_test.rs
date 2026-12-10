@@ -1,11 +1,12 @@
 //! `IrBinder<D>` and `TiKvPushdownSplitter<D>` across the three SQL dialects.
 
+mod support;
+
 use anydb_base::{DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
   OFFLINE_TENANT_ID, PlanIr, PlanNode, RoleContext, SchemaMeta, TableSnapshot,
   opt::{LocalExec, PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
-  test_support::{SharedTableSpec, shared_table},
 };
 use anydb_sql_dialect::{MariaDbDialect, OracleDialect, PgDialect, SqlDialect};
 use anydb_sql_ir::{
@@ -13,6 +14,7 @@ use anydb_sql_ir::{
   OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr, SortDir,
 };
 use hipstr::LocalHipStr;
+use support::{SharedTableSpec, shared_table};
 
 fn hip(text: &str) -> LocalHipStr<'static> {
   LocalHipStr::from(String::from(text))

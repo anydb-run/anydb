@@ -1,6 +1,6 @@
 //! `ANALYZE` execution over table stores.
 
-use anydb_kv::KvClient;
+use anydb_kv::{CoprClient, KvClient};
 
 use super::{prelude::*, *};
 
@@ -18,9 +18,8 @@ pub(crate) struct AnalyzeTarget {
 /// Collects statistics for every `ANALYZE` target and publishes them to
 /// `SYS_STATS`.
 ///
-/// A real cluster answers through the native `REQ_TYPE_ANALYZE` coprocessor
-/// path; the mock backend and any cluster without an encoded plan fall back to
-/// the same local sampling over the open transaction.
+/// Statistics always come from the native `REQ_TYPE_ANALYZE` coprocessor path;
+/// a response that violates the native schema fails the statement.
 pub(crate) async fn execute_analyze<B: KvClient>(
   engine: &EngineCtx<B>,
   txn: Rc<Mutex<SqlTxn<B>>>,
@@ -49,9 +48,12 @@ pub(crate) async fn execute_analyze<B: KvClient>(
       ANALYZE_SAMPLE_ROW_CNT,
       out_field_li,
     );
-    let mut exec = PhysExec::Analyze(Box::new(
-      AnalyzeExec::new(store, Rc::clone(&txn), plan).with_backend(backend.clone()),
-    ));
+    let mut exec = PhysExec::Analyze(Box::new(AnalyzeExec::new(
+      store,
+      Rc::clone(&txn),
+      CoprClient::new(backend.clone()),
+      plan,
+    )));
     let mut exec_ctx =
       ExecContext::<PgDialect, PgSysViewProvider, B>::new_in(budget).with_abort(abort.clone());
     while exec

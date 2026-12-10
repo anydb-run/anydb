@@ -192,7 +192,7 @@ fn insert_runs_the_host_lifecycle_in_order() -> TestResult {
       partition_key: false,
       default_seq: Rc::new(Cell::new(0)),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(log.borrow().as_slice(), INSERT_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
@@ -212,7 +212,7 @@ async fn seed(cluster: &MockCluster, txn: &Rc<Mutex<SqlTxn<MockTiKvClient>>>, st
     insert_cfg(Vec::new()),
   )?;
   let mut exec = PhysExec::Insert(Box::new(exec));
-  let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
   exec.next_chunk(&mut ctx).await?;
   let _ = (cluster, store);
   Ok(())
@@ -248,7 +248,7 @@ fn update_runs_the_host_lifecycle_in_order() -> TestResult {
       partition_key: false,
       default_seq: Rc::new(Cell::new(0)),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(log.borrow().as_slice(), ROUTED_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
@@ -285,7 +285,7 @@ fn delete_runs_the_host_lifecycle_in_order() -> TestResult {
       partition_key: false,
       default_seq: Rc::new(Cell::new(0)),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(log.borrow().as_slice(), ROUTED_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
@@ -338,7 +338,7 @@ fn merge_runs_the_host_lifecycle_in_order() -> TestResult {
       partition_key: false,
       default_seq: Rc::new(Cell::new(0)),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     // `MERGE` resolves the physical source leaf before locking, then routes
     // the rewritten target row again, matching `UPDATE` / `DELETE`.
@@ -472,7 +472,7 @@ fn rejected_storage_write_does_not_maintain_custom_index() -> TestResult {
       log: Rc::clone(&log),
       target,
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     assert!(exec.next_chunk_with_host(&mut ctx, &mut host).await.is_err());
     assert!(
       !log.borrow().contains(&"index"),
@@ -518,7 +518,7 @@ fn cross_partition_update_deletes_the_old_row_and_inserts_the_new_one() -> TestR
       log: Rc::new(RefCell::new(Vec::new())),
       target: target_meta,
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     assert!(
@@ -572,7 +572,7 @@ fn failed_delete_does_not_maintain_custom_index() -> TestResult {
       log: Rc::clone(&log),
       target,
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     assert!(exec.next_chunk_with_host(&mut ctx, &mut host).await.is_err());
     assert!(
       !log.borrow().contains(&"index"),
@@ -630,7 +630,7 @@ fn cross_partition_update_checks_the_target_secondary_unique_index() -> TestResu
       log: Rc::new(RefCell::new(Vec::new())),
       target: target_meta,
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let error = exec
       .next_chunk_with_host(&mut ctx, &mut host)
       .await

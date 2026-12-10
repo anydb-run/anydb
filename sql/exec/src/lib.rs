@@ -61,9 +61,9 @@ pub use dml::{
 };
 pub use error::{Error, Result, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_UNIQUE_VIOLATION};
 pub use eval::{
-  EvalEnv, EvalScratch, NoSysViewProvider, OuterRowCell, PluginGucSyncFn, SlotValue, SpiExecFn,
-  SubqueryCell, SysEvalHost, SysViewHostSpi, eval_bool, eval_bool_env, eval_expr, eval_expr_async,
-  eval_expr_env, eval_expr_offset, eval_expr_offset_env, eval_expr_with, eval_expr_with_col_li,
+  EvalEnv, EvalScratch, OuterRowCell, PluginGucSyncFn, SlotValue, SpiExecFn, SubqueryCell,
+  SysEvalHost, SysViewHostSpi, eval_bool, eval_bool_env, eval_expr, eval_expr_async, eval_expr_env,
+  eval_expr_offset, eval_expr_offset_env, eval_expr_with, eval_expr_with_col_li,
   eval_expr_with_col_li_env, eval_expr_with_env, eval_expr_with_offset, eval_expr_with_offset_env,
   eval_plugin_srf, eval_reg_oid_cast, eval_row_async, predicate_holds, predicate_holds_env,
 };
@@ -74,9 +74,9 @@ pub use operator::{
   CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec, DistinctExec,
   ExecutorMeta, FilterExec, HashJoinExec, JoinKind, LateralFactory, LateralJoinExec, LimitExec,
   MergeJoinExec, OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec,
-  ProjectExec, RecursiveCteExec, RecursiveExec, RecursiveFactory, RecursiveStep, SetOpExec,
-  SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec,
-  cmp_row, collect_all_async, default_null_order, unnest_item_li,
+  ProjectExec, RecursiveCteExec, RecursiveFactory, SetOpExec, SingleRowExec, SortKeySpec,
+  SortedExec, SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec, cmp_row, collect_all_async,
+  default_null_order, unnest_item_li,
 };
 pub use runtime_filter::{
   MAX_BLOOM_KEY_CNT, RuntimeFilter, canonical_encode, canonical_hash, probe_blob, probe_range_blob,

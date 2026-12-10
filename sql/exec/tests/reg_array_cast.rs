@@ -104,6 +104,20 @@ impl SysViewHostSpi for RegProvider {
       value.sql_type().unwrap_or(fallback_ty).name().into(),
     ))
   }
+
+  async fn wait_advisory(&self) -> ExecResult<()> {
+    Ok(())
+  }
+
+  async fn refill_sequence(&self) -> ExecResult<()> {
+    Err(ExecError::SequenceRefill)
+  }
+
+  fn begin_eval(&self) {}
+
+  fn reset_eval_cursor(&self) {}
+
+  fn finish_eval(&self) {}
 }
 
 fn text_slot(plan: &mut PlanIr, text: &str) -> anydb_expr::ExprId {

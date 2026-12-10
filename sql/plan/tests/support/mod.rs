@@ -4,9 +4,8 @@ use anydb_base::{
   ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_plan::TableSnapshot;
 use hipstr::LocalHipStr;
-
-use crate::TableSnapshot;
 
 /// Description of a Mode A table built by [`shared_table`].
 #[derive(Debug, Clone, Copy)]

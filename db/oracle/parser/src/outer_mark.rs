@@ -1,27 +1,19 @@
 //! Detection and rejection of leftover `(+)` markers.
 //!
-//! The expression parser records a `(+)` operand as a `$oracle_outer$` call.
-//! [`crate::outer_join`] consumes those calls inside a `SELECT ... WHERE`
+//! The expression parser records a `(+)` operand as [`IrExpr::OuterMark`].
+//! [`crate::outer_join`] consumes those nodes inside a `SELECT ... WHERE`
 //! filter. Every other clause uses the checked parsers below, so a marker can
 //! never reach the returned IR. Subqueries open a new scope and are left to
 //! their own `SELECT` lowering.
 
 use anydb_sql_ir::{
-  Error as IrError, FuncCall, IrExpr, OrderByItem, Result as IrResult, WindowFrameBound, WindowSpec,
+  Error as IrError, IrExpr, OrderByItem, Result as IrResult, WindowFrameBound, WindowSpec,
 };
 
 use crate::{
-  expr::{MARK_OUTER, parse_expr, parse_expr_li, parse_order_li},
+  expr::{parse_expr, parse_expr_li, parse_order_li},
   stmt::Parser,
 };
-
-/// Whether one call node is the `(+)` marker.
-pub(crate) fn is_outer(call: &FuncCall) -> bool {
-  call
-    .name
-    .last()
-    .is_some_and(|part| part.as_str() == MARK_OUTER)
-}
 
 /// Returns whether the expression carries a `(+)` marker outside a subquery.
 pub(crate) fn contains_marker(expr: &IrExpr) -> bool {
@@ -47,9 +39,11 @@ pub(crate) fn contains_marker(expr: &IrExpr) -> bool {
       contains_marker(expr) || item_li.iter().any(contains_marker)
     }
     IrExpr::InSubquery { expr, .. } => contains_marker(expr),
+    IrExpr::OuterMark { .. } => true,
+    IrExpr::Prior { expr } => contains_marker(expr),
+    IrExpr::OrderSibling { item_li } => item_li.iter().any(|item| contains_marker(&item.expr)),
     IrExpr::FuncCall(call) => {
-      is_outer(call)
-        || call.arg_li.iter().any(contains_marker)
+      call.arg_li.iter().any(contains_marker)
         || call.filter.as_deref().is_some_and(contains_marker)
         || call
           .order_by_li

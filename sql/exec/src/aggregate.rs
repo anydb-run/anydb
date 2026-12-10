@@ -7,7 +7,7 @@ use core::{
   pin::Pin,
   slice::from_ref,
 };
-use std::{collections::VecDeque, rc::Rc};
+use std::collections::VecDeque;
 
 use anydb_base::{
   Datum, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType, jsonb_build_array,
@@ -30,14 +30,11 @@ use crate::{
   eval::SysViewHostSpi,
   expr::{Predicate, ScalarExpr, as_bool, cmp_datum, datum_text},
   operator::{ExecutorMeta, PhysExec, encode_row_key_into_small, next_boxed},
-  spill::{HioSpillDevice, RunFilterKind, SpillBackend, SpillManager, context_spill},
+  spill::{HioSpillDevice, RunFilterKind, SpillBackend, SpillManager},
 };
 
 /// Boxed future of one recursive spilled-output pull.
 type SpillFut<'a> = Pin<Box<dyn Future<Output = Result<Option<DataChunk>>> + 'a>>;
-
-/// Factory producing one recursive overflow spill stage.
-type SpillFactory = Rc<dyn Fn() -> SpillManager<SpillBackend>>;
 
 include!("aggregate/state.rs");
 

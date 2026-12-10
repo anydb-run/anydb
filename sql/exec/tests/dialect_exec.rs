@@ -5,14 +5,15 @@ use std::{cmp::Ordering, error::Error as StdError, rc::Rc};
 
 use anydb_base::{OwnedDatum, SchemaId, SqlType, TimeoutBudget};
 use anydb_exec::{
-  DataRow, Error, EvalEnv, ExecContext, LimitExec, NoSysViewProvider, PhysExec,
-  Result as ExecResult, ScanExec, SlotValue, SortKeySpec, SysEvalHost, SysScanExec, SysViewHostSpi,
-  cmp_row, default_null_order, dialect_policy, eval_expr_env, txn_ddl_policy,
+  DataRow, Error, EvalEnv, ExecContext, LimitExec, PhysExec, Result as ExecResult, ScanExec,
+  SlotValue, SortKeySpec, SysEvalHost, SysScanExec, SysViewHostSpi, cmp_row, default_null_order,
+  dialect_policy, eval_expr_env, txn_ddl_policy,
 };
 use anydb_expr::{ExprNode, FuncId};
 use anydb_plan::{ExprTy, PlanIr};
 use anydb_sql_dialect::{
-  DefaultNullOrder, MariaDbDialect, OracleDialect, PgDialect, SqlDialect, SysViewProviderSpi,
+  DefaultNullOrder, MariaDbDialect, NoSysView, OracleDialect, PgDialect, SqlDialect,
+  SysViewProviderSpi,
 };
 use anydb_sql_ir::{NullOrder, SortDir};
 use anydb_store::TxnDdlPolicy;
@@ -99,10 +100,36 @@ impl SysViewHostSpi for MockProvider {
     let ty = value.sql_type().unwrap_or(fallback_ty);
     Ok(OwnedDatum::Text(format!("mock_type({})", ty.name()).into()))
   }
+
+  fn resolve_namespace_id(&self, _text: &str) -> ExecResult<u32> {
+    Err(Error::Invalid("regnamespace resolution is unavailable"))
+  }
+
+  fn resolve_reg_id(&self, _target: SqlType, _text: &str) -> ExecResult<u32> {
+    Err(Error::Invalid("reg* name resolution is unavailable"))
+  }
+
+  fn render_reg_name(&self, _target: SqlType, _oid: u32) -> ExecResult<String> {
+    Err(Error::Invalid("reg* name rendering is unavailable"))
+  }
+
+  async fn wait_advisory(&self) -> ExecResult<()> {
+    Ok(())
+  }
+
+  async fn refill_sequence(&self) -> ExecResult<()> {
+    Err(Error::SequenceRefill)
+  }
+
+  fn begin_eval(&self) {}
+
+  fn reset_eval_cursor(&self) {}
+
+  fn finish_eval(&self) {}
 }
 
 fn policy<D: SqlDialect>() -> anydb_expr::EvalPolicy {
-  let ctx = ExecContext::<D, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+  let ctx = ExecContext::<D, NoSysView>::new_in(TimeoutBudget::empty());
   ctx.policy()
 }
 
@@ -153,7 +180,7 @@ fn mock_provider_serves_host_services() {
   assert_eq!(value, OwnedDatum::Text("mockdb".into()));
   assert_eq!(host.resolve_relation_id("mock_rel").expect("regclass"), 7);
   assert_eq!(host.setting("search_path"), Some(String::from("mock")));
-  assert!(!NoSysViewProvider::is_billing_view(42));
+  assert!(!NoSysView::is_billing_view(42));
 }
 
 fn eval_typeof_of(host: &SysEvalHost<MockProvider>, node: ExprNode, ty: SqlType) -> OwnedDatum {
@@ -314,6 +341,32 @@ impl SysViewHostSpi for TrackingProvider {
   fn eval_typeof(&self, _value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
     Ok(OwnedDatum::Text(fallback_ty.name().into()))
   }
+
+  fn resolve_namespace_id(&self, _text: &str) -> ExecResult<u32> {
+    Err(Error::Invalid("regnamespace resolution is unavailable"))
+  }
+
+  fn resolve_reg_id(&self, _target: SqlType, _text: &str) -> ExecResult<u32> {
+    Err(Error::Invalid("reg* name resolution is unavailable"))
+  }
+
+  fn render_reg_name(&self, _target: SqlType, _oid: u32) -> ExecResult<String> {
+    Err(Error::Invalid("reg* name rendering is unavailable"))
+  }
+
+  async fn wait_advisory(&self) -> ExecResult<()> {
+    Ok(())
+  }
+
+  async fn refill_sequence(&self) -> ExecResult<()> {
+    Err(Error::SequenceRefill)
+  }
+
+  fn begin_eval(&self) {}
+
+  fn reset_eval_cursor(&self) {}
+
+  fn finish_eval(&self) {}
 }
 
 #[test]

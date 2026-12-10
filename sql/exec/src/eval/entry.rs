@@ -284,7 +284,7 @@ pub fn eval_expr_offset<'a>(
     row,
     col_offset,
     slot,
-    EvalEnv::<NoSysViewProvider>::pg(),
+    EvalEnv::<NoSysView>::pg(),
   )
 }
 
@@ -357,7 +357,7 @@ pub fn eval_bool(
   row: &[OwnedDatum],
   slot: &SlotValue,
 ) -> Result<Option<bool>> {
-  eval_bool_env(plan, expr, row, slot, EvalEnv::<NoSysViewProvider>::pg())
+  eval_bool_env(plan, expr, row, slot, EvalEnv::<NoSysView>::pg())
 }
 
 /// Evaluates one expression to a boolean under `env`.

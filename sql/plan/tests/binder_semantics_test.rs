@@ -1,5 +1,7 @@
 //! Binder semantics: folding, symmetric BETWEEN, limit scope and types.
 
+mod support;
+
 use anydb_base::{
   DatabaseId, EngineKind, Error as BaseError, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
 };
@@ -8,7 +10,6 @@ use anydb_plan::{
   BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
   OFFLINE_TENANT_ID, PlanIr, PlanNode, RoleContext, SchemaMeta, SysCatalogProvider, TableSnapshot,
   opt::{LocalExec, SplitterCtx, TiKvPushdownSplitter, scope_range},
-  test_support::{SharedTableSpec, shared_table},
 };
 use anydb_sql_dialect::{
   CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
@@ -20,6 +21,7 @@ use anydb_sql_ir::{
   ObjectName, OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr, SortDir,
 };
 use hipstr::LocalHipStr;
+use support::{SharedTableSpec, shared_table};
 
 fn hip(text: &str) -> LocalHipStr<'static> {
   LocalHipStr::from(String::from(text))

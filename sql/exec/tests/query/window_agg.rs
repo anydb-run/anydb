@@ -117,52 +117,77 @@ fn window_groups_frame_excludes_current_row() -> TestResult {
 fn recursive_cte_dedups_union_and_guards_depth() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
+    let mut plan = PlanIr::default();
+    let int_ty = || anydb_plan::ExprTy {
+      sql_type: SqlType::Int8,
+      nullable: true,
+    };
+    let col = plan.push_expr(ExprNode::Column(0), int_ty())?;
+    let two = plan.push_expr(ExprNode::Int8(2), int_ty())?;
+    let doubled = plan.push_expr(
+      ExprNode::Binary {
+        op: PlanBinaryOp::Mul,
+        left: col,
+        right: two,
+      },
+      int_ty(),
+    )?;
+    let plan = Rc::new(plan);
+    let delta = Rc::new(RefCell::new(Vec::new()));
+    let step_delta = Rc::clone(&delta);
+    let step_plan = Rc::clone(&plan);
+    let factory: RecursiveFactory = Box::new(move || {
+      let delta_exec = DeltaExec::new(Rc::clone(&step_delta), vec![SqlType::Int8]);
+      let filter = FilterExec::new(
+        Box::new(PhysExec::Delta(delta_exec)),
+        Predicate::Lt(ScalarExpr::Col(0), ScalarExpr::Const(int(8))),
+        vec![SqlType::Int8],
+      );
+      let project = ProjectExec::new(
+        Box::new(PhysExec::Filter(filter)),
+        vec![ScalarExpr::Bound {
+          plan: Rc::clone(&step_plan),
+          expr: doubled,
+          slot: SlotValue::default(),
+        }],
+        vec![SqlType::Int8],
+      );
+      Ok(Box::new(PhysExec::Project(project)))
+    });
     let seed = value_exec(vec![SqlType::Int8], vec![vec![int(1)]]);
-    let exec = RecursiveExec::new(
-      seed,
-      Box::new(|delta| {
-        let mut out = Vec::new();
-        for row in delta {
-          if let Some(OwnedDatum::Int8(value)) = row.first()
-            && *value < 8
-          {
-            out.push(vec![int(value * 2)]);
-          }
-        }
-        Ok(out)
-      }),
-      true,
-      10,
-      vec![SqlType::Int8],
-    );
-    let mut exec = PhysExec::Recursive(Box::new(exec));
+    let exec = RecursiveCteExec::new(seed, factory, true, vec![SqlType::Int8], delta);
+    let mut exec = PhysExec::RecursiveCte(Box::new(exec));
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li.len(), 4);
 
+    let delta = Rc::new(RefCell::new(Vec::new()));
+    let factory: RecursiveFactory =
+      Box::new(|| {
+        Ok(Box::new(PhysExec::Values(ValuesExec::new(
+          vec![SqlType::Int8],
+          vec![vec![int(1)]],
+        ))))
+      });
     let seed = value_exec(vec![SqlType::Int8], vec![vec![int(1)]]);
-    let exec = RecursiveExec::new(
-      seed,
-      Box::new(|_| Ok(vec![vec![int(1)]])),
-      false,
-      3,
-      vec![SqlType::Int8],
-    );
-    let mut exec = PhysExec::Recursive(Box::new(exec));
+    let exec = RecursiveCteExec::new(seed, factory, false, vec![SqlType::Int8], delta);
+    let mut exec = PhysExec::RecursiveCte(Box::new(exec));
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li.len(), 1);
 
     let past = Instant::now() - Duration::from_millis(1);
     let mut timed = ExecContext::new(TimeoutBudget::new(Some(past), None, None));
+    let delta = Rc::new(RefCell::new(Vec::new()));
+    let factory: RecursiveFactory =
+      Box::new(|| {
+        Ok(Box::new(PhysExec::Values(ValuesExec::new(
+          vec![SqlType::Int8],
+          vec![vec![int(2)]],
+        ))))
+      });
     let seed = value_exec(vec![SqlType::Int8], vec![vec![int(1)]]);
-    let exec = RecursiveExec::new(
-      seed,
-      Box::new(|_| Ok(vec![vec![int(2)]])),
-      true,
-      3,
-      vec![SqlType::Int8],
-    );
-    let mut exec = PhysExec::Recursive(Box::new(exec));
+    let exec = RecursiveCteExec::new(seed, factory, true, vec![SqlType::Int8], delta);
+    let mut exec = PhysExec::RecursiveCte(Box::new(exec));
     let error = exec.next_chunk(&mut timed).await.expect_err("timeout");
     assert_eq!(error.sqlstate(), "57014");
     Ok::<(), Box<dyn error::Error>>(())
@@ -281,7 +306,7 @@ fn aggregate_count_string_and_array_semantics() -> TestResult {
       vec![
         AggSpec::new(AggFunc::Count, Some(ScalarExpr::Col(0))),
         AggSpec::count_star(),
-        AggSpec::new(AggFunc::StringAgg, Some(ScalarExpr::Col(1))),
+        string_agg(1),
         AggSpec::new(AggFunc::ArrayAgg, Some(ScalarExpr::Col(0))),
       ],
       vec![SqlType::Int8, SqlType::Int8, SqlType::Text, SqlType::Text],
@@ -300,7 +325,7 @@ fn aggregate_count_string_and_array_semantics() -> TestResult {
       null_input,
       Vec::new(),
       Vec::new(),
-      vec![AggSpec::new(AggFunc::StringAgg, Some(ScalarExpr::Col(0)))],
+      vec![string_agg(0)],
       vec![SqlType::Text],
     );
     let mut exec = PhysExec::Aggregate(Box::new(exec));
@@ -408,7 +433,7 @@ fn string_agg_keeps_separator_after_an_empty_first_item() -> TestResult {
       input,
       Vec::new(),
       Vec::new(),
-      vec![AggSpec::new(AggFunc::StringAgg, Some(ScalarExpr::Col(0)))],
+      vec![string_agg(0)],
       vec![SqlType::Text],
     );
     let mut exec = PhysExec::Aggregate(Box::new(exec));

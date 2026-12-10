@@ -11,7 +11,7 @@ fn write_read_only_clears_every_relaxing_hint() {
     .with_read_only(false);
   assert_eq!(strategy.replica_read, ReplicaRead::Leader);
   assert_eq!(strategy.stale_read, StaleRead::None);
-  assert!(!strategy.cop_cache);
+  assert!(!strategy.is_cop_cache());
   assert!(!strategy.rc_check_ts);
   assert!(strategy.is_consistent());
 }

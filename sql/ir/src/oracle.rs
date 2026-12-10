@@ -4,56 +4,38 @@
 //! node set, because the PostgreSQL and MariaDB binders must stay exhaustive.
 //! These wrapper types give a front end a typed home for `START WITH`,
 //! `CONNECT BY`, `PRIOR`, `ORDER SIBLINGS BY` and the legacy `(+)` outer-join
-//! mark, so a binder never has to recognise a `$oracle_*` call name or re-parse
+//! mark, so a binder never has to recognise a legacy marker call name or re-parse
 //! rendered SQL text.
 
 use crate::{BinaryOp, Error, FuncCall, IrExpr, OrderByItem, QueryStmt, Result};
 
-/// Marker wrapped around a `(+)`-annotated operand.
-pub const MARK_OUTER: &str = "$oracle_outer$";
-/// Marker wrapped around a `CONNECT BY ... PRIOR` operand.
-pub const MARK_PRIOR: &str = "$oracle_prior$";
 /// Marker call naming `START WITH`.
 pub const MARK_START_WITH: &str = "start_with";
 /// Marker call naming `CONNECT BY`.
 pub const MARK_CONNECT_BY: &str = "connect_by";
 /// Marker call naming `CONNECT BY NOCYCLE`.
 pub const MARK_CONNECT_BY_NOCYCLE: &str = "connect_by_nocycle";
-/// Marker call naming `ORDER SIBLINGS BY`.
-pub const MARK_ORDER_SIBLINGS: &str = "$oracle_order_siblings$";
 
-/// Oracle-only call marker carried by the shared expression tree.
+/// Oracle-only hierarchy call marker carried by the shared expression tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OracleMarker {
-  /// `PRIOR` operand of a `CONNECT BY` predicate.
-  Prior,
   /// `START WITH` clause.
   StartWith,
   /// `CONNECT BY` clause.
   ConnectBy,
   /// `CONNECT BY NOCYCLE` clause.
   ConnectByNoCycle,
-  /// `ORDER SIBLINGS BY` clause.
-  OrderSiblings,
-  /// Legacy `(+)` outer-join mark.
-  Outer,
 }
 
 impl OracleMarker {
   /// Decodes one call name, ignoring the dialect identifier fold.
   pub fn of_name(name: &str) -> Option<Self> {
-    let marker = if name.eq_ignore_ascii_case(MARK_PRIOR) {
-      Self::Prior
-    } else if name.eq_ignore_ascii_case(MARK_START_WITH) {
+    let marker = if name.eq_ignore_ascii_case(MARK_START_WITH) {
       Self::StartWith
     } else if name.eq_ignore_ascii_case(MARK_CONNECT_BY) {
       Self::ConnectBy
     } else if name.eq_ignore_ascii_case(MARK_CONNECT_BY_NOCYCLE) {
       Self::ConnectByNoCycle
-    } else if name.eq_ignore_ascii_case(MARK_ORDER_SIBLINGS) {
-      Self::OrderSiblings
-    } else if name.eq_ignore_ascii_case(MARK_OUTER) {
-      Self::Outer
     } else {
       return None;
     };
@@ -248,6 +230,8 @@ fn push_child_li<'a>(expr: &'a IrExpr, out: &mut Vec<&'a IrExpr>) {
     }
     IrExpr::Array { elem_li } => out.extend(elem_li),
     IrExpr::Row { field_li } => out.extend(field_li),
+    IrExpr::Prior { expr } | IrExpr::OuterMark { expr } => out.push(expr),
+    IrExpr::OrderSibling { item_li } => out.extend(item_li.iter().map(|item| &item.expr)),
     IrExpr::Null
     | IrExpr::Bool(_)
     | IrExpr::Int(_)
@@ -293,15 +277,12 @@ impl PriorOperand {
     *self.expr
   }
 
-  /// Decodes a `$oracle_prior$` marker call.
-  ///
-  /// A marker call with a non-single argument list is malformed and decodes to
-  /// `None`, so the caller can fall back to an ordinary function call.
-  pub fn from_call(call: &FuncCall) -> Option<Self> {
-    if OracleMarker::of_call(call) != Some(OracleMarker::Prior) || call.arg_li.len() != 1 {
-      return None;
+  /// Decodes one typed `PRIOR` node.
+  pub fn from_expr(expr: &IrExpr) -> Option<Self> {
+    match expr {
+      IrExpr::Prior { expr } => Some(Self { expr: expr.clone() }),
+      _ => None,
     }
-    call.arg_li.first().cloned().map(Self::new)
   }
 }
 
@@ -336,12 +317,14 @@ impl OuterJoinMark {
     *self.operand
   }
 
-  /// Decodes a `$oracle_outer$` marker call.
-  pub fn from_call(call: &FuncCall) -> Option<Self> {
-    if OracleMarker::of_call(call) != Some(OracleMarker::Outer) || call.arg_li.len() != 1 {
-      return None;
+  /// Decodes one typed `(+)` operand.
+  pub fn from_expr(expr: &IrExpr) -> Option<Self> {
+    match expr {
+      IrExpr::OuterMark { expr } => Some(Self {
+        operand: expr.clone(),
+      }),
+      _ => None,
     }
-    call.arg_li.first().cloned().map(Self::new)
   }
 }
 

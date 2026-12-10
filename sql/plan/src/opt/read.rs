@@ -31,12 +31,26 @@ pub enum StaleRead {
 }
 
 /// How the coordinator dispatches one scan DAG to TiKV.
+///
+/// The coprocessor cache and `StoreBatchTask` batching are mutually exclusive
+/// on the TiKV side, so the dispatch mode is one value instead of two flags
+/// that could disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoprDispatch {
+  /// Single unary coprocessor request per region.
+  Plain,
+  /// Single-region unary coprocessor with the cache enabled.
+  CopCache,
+  /// Batched `StoreBatchTask` dispatch.
+  #[default]
+  StoreBatch,
+}
+
+/// How the coordinator dispatches one scan DAG to TiKV.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadStrategy {
-  /// Enable the coprocessor cache.
-  pub cop_cache: bool,
-  /// Enable `StoreBatchTask` batching.
-  pub use_store_batch: bool,
+  /// Dispatch mode of the scan DAG.
+  pub dispatch: CoprDispatch,
   /// Replica routing.
   pub replica_read: ReplicaRead,
   /// Stale-read hint.
@@ -52,8 +66,7 @@ pub struct ReadStrategy {
 impl Default for ReadStrategy {
   fn default() -> Self {
     Self {
-      cop_cache: false,
-      use_store_batch: true,
+      dispatch: CoprDispatch::StoreBatch,
       replica_read: ReplicaRead::Leader,
       stale_read: StaleRead::None,
       read_only: true,
@@ -67,8 +80,7 @@ impl ReadStrategy {
   /// Single-region unary coprocessor with the cache enabled.
   pub const fn cop_cache() -> Self {
     Self {
-      cop_cache: true,
-      use_store_batch: false,
+      dispatch: CoprDispatch::CopCache,
       replica_read: ReplicaRead::Leader,
       stale_read: StaleRead::None,
       read_only: true,
@@ -80,8 +92,7 @@ impl ReadStrategy {
   /// Batched store tasks with no cache.
   pub const fn store_batch() -> Self {
     Self {
-      cop_cache: false,
-      use_store_batch: true,
+      dispatch: CoprDispatch::StoreBatch,
       replica_read: ReplicaRead::Leader,
       stale_read: StaleRead::None,
       read_only: true,
@@ -92,16 +103,32 @@ impl ReadStrategy {
 
   /// Enables the coprocessor cache and disables batching.
   pub const fn with_cop_cache(mut self) -> Self {
-    self.cop_cache = true;
-    // A cached DAG must stay a single-region unary coprocessor.
-    self.use_store_batch = false;
+    self.dispatch = CoprDispatch::CopCache;
     self
   }
 
   /// Requests store batching; ignored when the cache is enabled.
   pub const fn with_store_batch(mut self, enabled: bool) -> Self {
-    self.use_store_batch = enabled && !self.cop_cache;
+    if !matches!(self.dispatch, CoprDispatch::CopCache) {
+      self.dispatch = if enabled {
+        CoprDispatch::StoreBatch
+      } else {
+        CoprDispatch::Plain
+      };
+    }
     self
+  }
+
+  /// Whether the scan DAG uses the coprocessor cache.
+  #[inline]
+  pub const fn is_cop_cache(&self) -> bool {
+    matches!(self.dispatch, CoprDispatch::CopCache)
+  }
+
+  /// Whether the scan DAG is dispatched as batched store tasks.
+  #[inline]
+  pub const fn is_store_batch(&self) -> bool {
+    matches!(self.dispatch, CoprDispatch::StoreBatch)
   }
 
   /// Sets the replica routing hint.
@@ -123,7 +150,9 @@ impl ReadStrategy {
   pub const fn with_read_only(mut self, read_only: bool) -> Self {
     self.read_only = read_only;
     if !read_only {
-      self.cop_cache = false;
+      if matches!(self.dispatch, CoprDispatch::CopCache) {
+        self.dispatch = CoprDispatch::Plain;
+      }
       self.replica_read = ReplicaRead::Leader;
       self.stale_read = StaleRead::None;
       self.rc_check_ts = false;
@@ -145,12 +174,10 @@ impl ReadStrategy {
 
   /// Whether the strategy satisfies every dispatch invariant.
   pub const fn is_consistent(&self) -> bool {
-    let dispatch_ok = !(self.cop_cache && self.use_store_batch);
-    let linearizable = self.read_only
-      || (!self.cop_cache
+    self.read_only
+      || (!self.is_cop_cache()
         && matches!(self.replica_read, ReplicaRead::Leader)
         && matches!(self.stale_read, StaleRead::None)
-        && !self.rc_check_ts);
-    dispatch_ok && linearizable
+        && !self.rc_check_ts)
   }
 }

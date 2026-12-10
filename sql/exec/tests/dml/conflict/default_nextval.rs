@@ -37,7 +37,7 @@ fn deferred_nextval_without_auto_id_skips_the_sequence_on_conflict() -> TestResu
     };
     let seq = Rc::new(Cell::new(0));
     let host_store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let conflict = ConflictSpec {
       action: ConflictActionSpec::Nothing,
       using_filter: None,
@@ -147,7 +147,7 @@ fn eager_nextval_columns_run_before_the_first_conflict_probe() -> TestResult {
     };
     let seq = Rc::new(Cell::new(0));
     let host_store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let conflict = ConflictSpec {
       action: ConflictActionSpec::Nothing,
       using_filter: None,

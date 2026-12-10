@@ -326,7 +326,7 @@ fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
       .map_or(NullOrder::Default, |key| key.null_order),
     row_cnt,
   };
-  let frame_li = frame_li(&frame, &part);
+  let frame_li = frame_li(&frame, &part)?;
   let frame_view = FrameView {
     part: &part,
     frame: &frame,
@@ -337,7 +337,7 @@ fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   let mut slide_end = 0usize;
   let mut min_deque: VecDeque<usize> = VecDeque::new();
   let mut max_deque: VecDeque<usize> = VecDeque::new();
-  for position in 0..row_cnt {
+  for (position, range) in frame_li.iter().copied().enumerate() {
     let value = match &spec.func {
       WindowFuncSpec::RowNumber => OwnedDatum::Int8(position as i64 + 1),
       WindowFuncSpec::Rank => OwnedDatum::Int8(
@@ -413,15 +413,15 @@ fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
         None => default.clone().unwrap_or(OwnedDatum::Null),
       },
       WindowFuncSpec::FirstValue(col) => {
-        let (start, end) = frame_li.get(position).copied().unwrap_or((0, 0));
+        let (start, end) = range;
         first_value(&frame_view, start, end, position, *col)
       }
       WindowFuncSpec::LastValue(col) => {
-        let (start, end) = frame_li.get(position).copied().unwrap_or((0, 0));
+        let (start, end) = range;
         last_value(&frame_view, start, end, position, *col)
       }
       WindowFuncSpec::Aggregate(func, col) => {
-        let (start, end) = frame_li.get(position).copied().unwrap_or((0, 0));
+        let (start, end) = range;
         if frame.exclusion == FrameExclusion::NoOthers && sliding {
           match func {
             AggFunc::Min | AggFunc::Max => {
@@ -504,7 +504,7 @@ fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
         }
       }
       WindowFuncSpec::AggregateExpr(func, expr) => {
-        let (start, end) = frame_li.get(position).copied().unwrap_or((0, 0));
+        let (start, end) = range;
         if frame.exclusion == FrameExclusion::NoOthers && sliding {
           match func {
             AggFunc::Min | AggFunc::Max => {
@@ -607,7 +607,7 @@ fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
         }
       }
       WindowFuncSpec::AggregatePairExpr(func, first, second) => {
-        let (start, end) = frame_li.get(position).copied().unwrap_or((0, 0));
+        let (start, end) = range;
         scan_aggregate_pair_expr(
           &frame_view,
           FramePos {

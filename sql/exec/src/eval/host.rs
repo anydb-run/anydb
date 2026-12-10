@@ -1,6 +1,7 @@
 use core::cell::Cell;
 use std::thread_local;
 
+use anydb_sql_dialect::NoSysView;
 use hio::sync::AbortToken;
 
 /// Instance services a linked system-view provider lends to expression
@@ -18,22 +19,13 @@ pub trait SysViewHostSpi: SysViewProviderSpi + 'static {
   fn resolve_relation_id(&self, text: &str) -> Result<u32>;
 
   /// Resolves one schema spelling such as `regnamespace` against the visible catalog.
-  fn resolve_namespace_id(&self, text: &str) -> Result<u32> {
-    let _ = text;
-    Err(Error::Invalid("regnamespace resolution is unavailable"))
-  }
+  fn resolve_namespace_id(&self, text: &str) -> Result<u32>;
 
   /// Resolves one name to an OID for a `regtype`, `regproc` or `regrole` cast.
-  fn resolve_reg_id(&self, target: SqlType, text: &str) -> Result<u32> {
-    let _ = (target, text);
-    Err(Error::Invalid("reg* name resolution is unavailable"))
-  }
+  fn resolve_reg_id(&self, target: SqlType, text: &str) -> Result<u32>;
 
   /// Renders one OID as the catalog name of a `reg*` target type.
-  fn render_reg_name(&self, target: SqlType, oid: u32) -> Result<String> {
-    let _ = (target, oid);
-    Err(Error::Invalid("reg* name rendering is unavailable"))
-  }
+  fn render_reg_name(&self, target: SqlType, oid: u32) -> Result<String>;
 
   /// Reads one session or server setting.
   fn setting(&self, name: &str) -> Option<String>;
@@ -55,75 +47,26 @@ pub trait SysViewHostSpi: SysViewProviderSpi + 'static {
   fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> Result<OwnedDatum>;
 
   /// Waits until any contended advisory lock changes state.
-  fn wait_advisory(&self) -> impl Future<Output = Result<()>> {
-    async { Ok(()) }
-  }
+  fn wait_advisory(&self) -> impl Future<Output = Result<()>>;
 
   /// Reserves the distributed value requested by a failed `nextval` call.
-  ///
-  /// The default implementation reports the same cooperative signal again so a
-  /// provider without distributed sequences never silently loops forever.
-  fn refill_sequence(&self) -> impl Future<Output = Result<()>> {
-    async { Err(Error::SequenceRefill) }
-  }
+  fn refill_sequence(&self) -> impl Future<Output = Result<()>>;
 
   /// Marks the start of one retryable expression evaluation.
-  fn begin_eval(&self) {}
+  fn begin_eval(&self);
 
   /// Rewinds the per-sequence replay cursors before retrying an expression.
-  fn reset_eval_cursor(&self) {}
+  fn reset_eval_cursor(&self);
 
   /// Marks the end of one retryable expression evaluation.
-  fn finish_eval(&self) {}
+  fn finish_eval(&self);
 }
 
-/// Default provider used when the statement needs no linked system catalog.
+/// Session-bound hooks of the no-catalog marker.
 ///
-/// Every context-free classification is negative and every session-bound
-/// lookup reports the missing context, so an unsupported relation yields a
-/// regular undefined-relation diagnostic instead of a silent empty scan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct NoSysViewProvider;
-
-impl SysViewProviderSpi for NoSysViewProvider {
-  fn is_system_schema(_schema: &str) -> bool {
-    false
-  }
-
-  fn implicit_system_schema() -> Option<&'static str> {
-    None
-  }
-
-  fn system_schema_id() -> SchemaId {
-    SchemaId::new(0)
-  }
-
-  fn system_schema_name() -> &'static str {
-    ""
-  }
-
-  fn system_schema_name_of_id(_schema_id: SchemaId) -> Option<&'static str> {
-    None
-  }
-
-  fn is_system_relation(_schema: &str, _name: &str) -> bool {
-    false
-  }
-
-  fn is_billing_view(_view_id: u32) -> bool {
-    false
-  }
-
-  fn is_tenant_scope_view(_view_id: u32) -> bool {
-    false
-  }
-
-  fn is_readonly_system_id(_id: u32) -> bool {
-    false
-  }
-}
-
-impl SysViewHostSpi for NoSysViewProvider {
+/// Every lookup reports the missing context, so an unsupported relation yields
+/// a regular undefined-relation diagnostic instead of a silent empty scan.
+impl SysViewHostSpi for NoSysView {
   fn eval_builtin(&self, _name: &str, _arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
     Err(Error::Invalid(
       "session context is missing for system function",
@@ -153,11 +96,37 @@ impl SysViewHostSpi for NoSysViewProvider {
       "session context is missing for type introspection",
     ))
   }
+
+  fn resolve_namespace_id(&self, _text: &str) -> Result<u32> {
+    Err(Error::Invalid("regnamespace resolution is unavailable"))
+  }
+
+  fn resolve_reg_id(&self, _target: SqlType, _text: &str) -> Result<u32> {
+    Err(Error::Invalid("reg* name resolution is unavailable"))
+  }
+
+  fn render_reg_name(&self, _target: SqlType, _oid: u32) -> Result<String> {
+    Err(Error::Invalid("reg* name rendering is unavailable"))
+  }
+
+  async fn wait_advisory(&self) -> Result<()> {
+    Err(Error::Invalid("advisory locks require a session host"))
+  }
+
+  async fn refill_sequence(&self) -> Result<()> {
+    Err(Error::SequenceRefill)
+  }
+
+  fn begin_eval(&self) {}
+
+  fn reset_eval_cursor(&self) {}
+
+  fn finish_eval(&self) {}
 }
 
 /// Evaluation environment: dialect policy, statement time, optional host and
 /// the session effect collector bound to the running statement.
-pub struct EvalEnv<'a, P: SysViewHostSpi = NoSysViewProvider> {
+pub struct EvalEnv<'a, P: SysViewHostSpi = NoSysView> {
   /// Linked system-view host, when the statement needs one.
   pub host: Option<&'a SysEvalHost<P>>,
   /// Dialect expression policy.
@@ -178,7 +147,7 @@ impl<P: SysViewHostSpi> Copy for EvalEnv<'_, P> {}
 
 /// Runtime slot values plus the evaluation environment.
 #[derive(Clone, Copy)]
-pub struct EvalInput<'a, P: SysViewHostSpi = NoSysViewProvider> {
+pub struct EvalInput<'a, P: SysViewHostSpi = NoSysView> {
   /// Bound parameters, lanes and shared subquery state.
   pub slot: &'a SlotValue,
   /// Dialect policy and optional system-view host.
@@ -248,7 +217,7 @@ pub type PluginGucSyncFn = Rc<dyn Fn(&str, &str)>;
 
 /// System-view provider plus plugin services used by one statement.
 #[derive(Clone)]
-pub struct SysEvalHost<P: SysViewProviderSpi = NoSysViewProvider> {
+pub struct SysEvalHost<P: SysViewProviderSpi = NoSysView> {
   /// Dialect provider carrying the session and catalog snapshot.
   pub provider: P,
   /// Optional per-core extension function/GUC registry.

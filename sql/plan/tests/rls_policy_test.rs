@@ -1,13 +1,15 @@
 //! Protocol-neutral row-security policy selection.
 
+mod support;
+
 use anydb_base::{DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
 use anydb_plan::{
   PolicyMeta, PolicyOp, PolicyRequest, PolicySelection, PolicySet, PolicyState, SecurityMode,
   TableSnapshot, evaluate_policy, policy_applies, select_policy, select_using_policy,
-  test_support::{SharedTableSpec, shared_table},
 };
 use anydb_sql_ir::PolicyCommand;
 use hipstr::LocalHipStr;
+use support::{SharedTableSpec, shared_table};
 
 /// Permissive `USING` predicates of every branch, in evaluation order.
 fn permissive_using_li<'a>(set: &'a PolicySet<'a>) -> Vec<&'a str> {

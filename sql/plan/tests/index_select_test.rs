@@ -1,5 +1,7 @@
 //! Static scan range, composite-PK and secondary-index selection.
 
+mod support;
+
 use core::num::NonZeroU32;
 
 use anydb_base::{ColId, DatabaseId, IndexId, SchemaId, ScopeId, SqlType, TableId, TenantId};
@@ -10,9 +12,9 @@ use anydb_plan::{
     IndexPredicate, IndexProbe, PredClass, is_plain_btree, pk_point_col_li, primary_key_col_li,
     select_index,
   },
-  test_support::{SharedTableSpec, shared_table},
 };
 use hipstr::LocalHipStr;
+use support::{SharedTableSpec, shared_table};
 
 fn table() -> TableSnapshot {
   let mut snapshot = shared_table(SharedTableSpec {

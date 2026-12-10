@@ -11,8 +11,8 @@ use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
 };
 use anydb_exec::{
-  CompiledDag, Compiler, DagCompileCtx, DataRow, ExecContext, LeafBuilder, NoSysViewProvider,
-  PhysExec, ScanExec, TiKvDagExec, compile_dag_plan,
+  CompiledDag, Compiler, DagCompileCtx, DataRow, ExecContext, LeafBuilder, PhysExec, ScanExec,
+  TiKvDagExec, compile_dag_plan,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_kv::{CoprRow, CoprValue, DagPlan, ExecNode};
@@ -21,7 +21,7 @@ use anydb_plan::{
   AggFunc, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, ScanRoute,
   opt::{DagRuntimeStat, PushdownPlan, REQ_TYPE_DAG, ReadStrategy, TiKvExec},
 };
-use anydb_sql_dialect::PgDialect;
+use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use hio::MockRuntime;
 
@@ -170,7 +170,7 @@ fn pushdown_with(exec_li: Vec<TiKvExec>) -> PushdownPlan {
 fn compile(pushdown: &PushdownPlan) -> anydb_exec::Result<CompiledDag> {
   let plan = plan();
   let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
-  let compiler = Compiler::<PgDialect, NoSysViewProvider, NoLeaf, MockTiKvClient>::new(&plan, leaf);
+  let compiler = Compiler::<PgDialect, NoSysView, NoLeaf, MockTiKvClient>::new(&plan, leaf);
   compiler.compile_dag(pushdown, DagCompileCtx::new(&table_meta()))
 }
 
@@ -295,7 +295,7 @@ fn compiled_dag_runs_over_the_mock_coprocessor() -> TestResult {
       .with_paging_size(compiled.paging_size()),
     )));
     let mut ctx =
-      ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut row_li: Vec<DataRow> = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       row_li.extend(chunk.into_row_li());
@@ -343,7 +343,7 @@ fn compiler_lowers_an_index_scan_with_handle_columns() -> TestResult {
   pushdown.output_offset_li = vec![0, 1];
   pushdown.out_field_li = vec![SqlType::Text, SqlType::Int8];
   let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
-  let compiled = Compiler::<PgDialect, NoSysViewProvider, NoLeaf, MockTiKvClient>::new(&plan, leaf)
+  let compiled = Compiler::<PgDialect, NoSysView, NoLeaf, MockTiKvClient>::new(&plan, leaf)
     .compile_dag(&pushdown, DagCompileCtx::new(&index_meta()))?;
   let ExecNode::IndexScan {
     table_id,
@@ -395,7 +395,7 @@ fn partial_aggregate_lowers_to_a_streamed_aggregation() -> TestResult {
   pushdown.output_offset_li = vec![0];
   pushdown.out_field_li = vec![SqlType::Int8];
   let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
-  let compiled = Compiler::<PgDialect, NoSysViewProvider, NoLeaf, MockTiKvClient>::new(&plan, leaf)
+  let compiled = Compiler::<PgDialect, NoSysView, NoLeaf, MockTiKvClient>::new(&plan, leaf)
     .compile_dag(&pushdown, DagCompileCtx::new(&table_meta()))?;
   let ExecNode::Aggregation {
     agg_func_li,
@@ -435,7 +435,7 @@ fn top_n_lowers_to_a_global_top_n_and_disables_paging() -> TestResult {
   ]);
   pushdown.output_offset_li = vec![0, 1];
   let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
-  let compiled = Compiler::<PgDialect, NoSysViewProvider, NoLeaf, MockTiKvClient>::new(&plan, leaf)
+  let compiled = Compiler::<PgDialect, NoSysView, NoLeaf, MockTiKvClient>::new(&plan, leaf)
     .compile_dag(&pushdown, DagCompileCtx::new(&table_meta()))?;
   let ExecNode::TopN {
     limit,
@@ -519,7 +519,7 @@ fn dag_execution_fills_the_runtime_counters() -> TestResult {
     let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(dag)));
     let stat = Rc::new(RefCell::new(DagRuntimeStat::default()));
     let mut ctx =
-      ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty())
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
         .with_dag_stat(Rc::clone(&stat));
     while exec.next_chunk(&mut ctx).await?.is_some() {}
     let stat = stat.borrow();
@@ -565,7 +565,7 @@ fn common_handle_index_scan_requests_every_handle_column() -> TestResult {
   }]);
   pushdown.output_offset_li = vec![0, 1];
   let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
-  let compiled = Compiler::<PgDialect, NoSysViewProvider, NoLeaf, MockTiKvClient>::new(&plan, leaf)
+  let compiled = Compiler::<PgDialect, NoSysView, NoLeaf, MockTiKvClient>::new(&plan, leaf)
     .compile_dag(&pushdown, DagCompileCtx::new(&table))?;
   let ExecNode::IndexScan {
     column_li,
@@ -608,7 +608,7 @@ fn index_lookup_lowers_to_an_index_scan_leaf() -> TestResult {
   }]);
   pushdown.output_offset_li = vec![0, 1];
   let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
-  let compiled = Compiler::<PgDialect, NoSysViewProvider, NoLeaf, MockTiKvClient>::new(&plan, leaf)
+  let compiled = Compiler::<PgDialect, NoSysView, NoLeaf, MockTiKvClient>::new(&plan, leaf)
     .compile_dag(&pushdown, DagCompileCtx::new(&index_meta()))?;
   let ExecNode::IndexScan {
     desc, column_li, ..
@@ -651,7 +651,7 @@ fn partial_average_compiles_with_the_wire_expanded_width() -> TestResult {
   pushdown.output_offset_li = vec![0];
   pushdown.out_field_li = vec![SqlType::Float8];
   let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
-  let compiled = Compiler::<PgDialect, NoSysViewProvider, NoLeaf, MockTiKvClient>::new(&plan, leaf)
+  let compiled = Compiler::<PgDialect, NoSysView, NoLeaf, MockTiKvClient>::new(&plan, leaf)
     .compile_dag(&pushdown, DagCompileCtx::new(&table_meta()))?;
   let ExecNode::Aggregation { agg_func_li, .. } = &compiled.plan.root else {
     return Err("expected an aggregation root".into());
@@ -689,7 +689,7 @@ fn non_covering_lookup_compiles_against_its_logical_projection() -> TestResult {
   pushdown.output_offset_li = vec![0, 1, 2];
   pushdown.out_field_li = Vec::new();
   let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
-  let compiled = Compiler::<PgDialect, NoSysViewProvider, NoLeaf, MockTiKvClient>::new(&plan, leaf)
+  let compiled = Compiler::<PgDialect, NoSysView, NoLeaf, MockTiKvClient>::new(&plan, leaf)
     .compile_dag(&pushdown, DagCompileCtx::new(&index_meta()))?;
   let ExecNode::IndexScan { column_li, .. } = &compiled.plan.root else {
     return Err("expected an index scan root".into());

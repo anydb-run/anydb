@@ -123,7 +123,7 @@ fn native_responses_merge_histograms_and_heavy_hitters() -> TestResult {
     index_resp(10, 1 << 2, &[("x", 3), ("y", 1)], 5),
     index_resp(20, 1 << 3, &[("x", 4), ("z", 2)], 9),
   ];
-  let resp = decode_native_analyze_response(&plan, &raw_li).ok_or("missing response")?;
+  let resp = decode_native_analyze_response(&plan, &raw_li)?;
   assert_eq!(resp.row_cnt, 30);
   let column = &resp.column_li[0];
   assert_eq!(column.row_cnt, 30);
@@ -157,7 +157,7 @@ fn native_column_sketch_sets_a_non_zero_ndv() -> TestResult {
     row_collector: None,
   }
   .encode_to_vec();
-  let resp = decode_native_analyze_response(&plan, &[raw]).ok_or("missing response")?;
+  let resp = decode_native_analyze_response(&plan, &[raw])?;
   assert_eq!(resp.column_li[0].row_cnt, 8);
   assert!(resp.column_li[0].ndv > 0);
   assert_eq!(resp.column_li[0].mcv_li[0].0, "a");
@@ -195,7 +195,7 @@ fn primary_key_histogram_bounds_decode_from_memcomparable_bytes() -> TestResult 
     row_collector: None,
   }
   .encode_to_vec();
-  let resp = decode_native_analyze_response(&plan, &[raw]).ok_or("missing response")?;
+  let resp = decode_native_analyze_response(&plan, &[raw])?;
   let histogram = resp.column_li[0]
     .histogram
     .as_ref()

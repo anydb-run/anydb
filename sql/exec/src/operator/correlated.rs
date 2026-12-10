@@ -672,6 +672,7 @@ impl<B: KvClient> RecursiveCteExec<B> {
     run.seed(seed)?;
     let mut depth = 0_u32;
     while !run.delta.is_empty() {
+      ctx.checkpoint().await?;
       if depth >= RECURSIVE_MAX_DEPTH {
         return Err(Error::Invalid("recursive CTE exceeded its depth guard"));
       }

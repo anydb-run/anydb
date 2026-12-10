@@ -1,5 +1,7 @@
 //! TiKV 9 range pruning, pushdown legality, read strategy and join ordering.
 
+mod support;
+
 use anydb_base::{
   ColId, DatabaseId, IndexId, KeyBound, KeyRange, SchemaId, ScopeId, SqlType, TableId, TenantId,
   TierPolicy,
@@ -15,10 +17,10 @@ use anydb_plan::{
     TiKvExec, TiKvPushdownSplitter, analyze_aggregate, detect_partition_top_n, normalize,
     prune_scan, register_scope_col, scope_range,
   },
-  test_support::{SharedTableSpec, shared_table},
 };
 use anydb_sql_dialect::PgDialect;
 use hipstr::LocalHipStr;
+use support::{SharedTableSpec, shared_table};
 
 mod optimizer_support;
 use optimizer_support::{bind, filter_pred, first_node, plain_schema};

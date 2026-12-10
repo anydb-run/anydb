@@ -56,8 +56,6 @@ pub enum PhysExec<B: KvClient = TiKvClient> {
   Window(Box<WindowExec<B>>),
   /// Set operation.
   SetOp(Box<SetOpExec<B>>),
-  /// Recursive CTE work-table iteration.
-  Recursive(Box<RecursiveExec<B>>),
   /// Pre-executed scalar, `EXISTS` and `IN` subqueries.
   Subquery(Box<SubqueryExec<B>>),
   /// Per-row correlated scalar, `EXISTS` and `IN` subqueries.
@@ -119,7 +117,7 @@ impl<B: KvClient> PhysExec<B> {
         return Ok(None);
       }
       if let Some(buffer) = ctx.take_portal_buffer() {
-        let (chunk, _) = ctx.apply_portal(buffer);
+        let (chunk, _) = ctx.apply_portal(buffer)?;
         if !chunk.is_empty() {
           return Ok(Some(chunk));
         }
@@ -133,7 +131,7 @@ impl<B: KvClient> PhysExec<B> {
       if chunk.is_empty() {
         continue;
       }
-      let (chunk, _) = ctx.apply_portal(chunk);
+      let (chunk, _) = ctx.apply_portal(chunk)?;
       if !chunk.is_empty() {
         return Ok(Some(chunk));
       }
@@ -160,7 +158,6 @@ impl<B: KvClient> PhysExec<B> {
       Self::Aggregate(exec) => exec.next_chunk(ctx).await,
       Self::Window(exec) => exec.next_chunk(ctx).await,
       Self::SetOp(exec) => exec.next_chunk(ctx).await,
-      Self::Recursive(exec) => exec.next_chunk(ctx).await,
       Self::Subquery(exec) => exec.next_chunk(ctx).await,
       Self::CorrelatedSubquery(exec) => exec.next_chunk(ctx).await,
       Self::LateralJoin(exec) => exec.next_chunk(ctx).await,

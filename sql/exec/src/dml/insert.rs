@@ -449,9 +449,8 @@ impl<B: KvClient> InsertExec<B> {
 
   /// Omitted columns whose catalog default calls `nextval`.
   ///
-  /// The returned slot is the row position, the column identity, the
-  /// expression text and the stored expression datum used when the host
-  /// cannot evaluate it.
+  /// The returned slot is the row position, the column identity and the
+  /// expression text evaluated by the host.
   fn default_nextval_li(
     &self,
     value_li: &[(ColId, OwnedDatum)],
@@ -473,12 +472,7 @@ impl<B: KvClient> InsertExec<B> {
       if !is_nextval_default(expr.as_str()) {
         continue;
       }
-      out.push((
-        slot,
-        *col,
-        expr.to_string(),
-        OwnedDatum::Text(expr.clone()),
-      ));
+      out.push((slot, *col, expr.to_string()));
     }
     out
   }

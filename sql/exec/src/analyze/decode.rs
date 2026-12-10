@@ -85,24 +85,6 @@ pub fn decode_analyze_resp(data: &[u8]) -> Result<AnalyzeResp> {
   })
 }
 
-/// Inserts one row into a bounded deterministic reservoir.
-fn reservoir_insert<T>(sample: &mut Vec<T>, target: usize, seen: u64, key: &[u8], row: T) {
-  if target == 0 {
-    return;
-  }
-  if sample.len() < target {
-    sample.push(row);
-    return;
-  }
-  if seen == 0 {
-    return;
-  }
-  let slot = usize::try_from(ihash::hash64(key) % seen).unwrap_or(usize::MAX);
-  if slot < sample.len() {
-    sample[slot] = row;
-  }
-}
-
 /// Decodes and merges the native `REQ_TYPE_ANALYZE` responses of every region.
 ///
 /// Every region contributes its own histogram, heavy hitters and sketch; a
@@ -110,27 +92,28 @@ fn reservoir_insert<T>(sample: &mut Vec<T>, target: usize, seen: u64, key: &[u8]
 pub fn decode_native_analyze_response(
   plan: &AnalyzePlan,
   raw_li: &[Vec<u8>],
-) -> Option<AnalyzeResp> {
+) -> Result<AnalyzeResp> {
   decode_native_analyze(plan, raw_li)
 }
 
-fn decode_native_analyze(plan: &AnalyzePlan, raw_li: &[Vec<u8>]) -> Option<AnalyzeResp> {
+fn decode_native_analyze(plan: &AnalyzePlan, raw_li: &[Vec<u8>]) -> Result<AnalyzeResp> {
+  if raw_li.is_empty() {
+    return Err(Error::Analyze("analyze returned no region response"));
+  }
   let mut acc: Option<AnalyzeResp> = None;
   for raw in raw_li {
     let resp = if plan.is_index() {
-      match Message::decode(raw.as_slice()) {
-        Ok(decoded) => native_index_resp(plan, &decoded),
-        Err(_) => continue,
-      }
+      let decoded = Message::decode(raw.as_slice())
+        .map_err(|_| Error::Analyze("malformed analyze index response"))?;
+      native_index_resp(plan, &decoded)?
     } else {
-      match Message::decode(raw.as_slice()) {
-        Ok(decoded) => native_column_resp(plan, &decoded),
-        Err(_) => continue,
-      }
+      let decoded = Message::decode(raw.as_slice())
+        .map_err(|_| Error::Analyze("malformed analyze column response"))?;
+      native_column_resp(plan, &decoded)?
     };
     merge_analyze_resp(&mut acc, resp);
   }
-  acc
+  acc.ok_or(Error::Analyze("analyze response is empty"))
 }
 
 /// Flajolet-Martin sketch of one sample collector.
@@ -154,7 +137,7 @@ fn collector_mcv(collector: Option<&tipb::SampleCollector>) -> Vec<(String, u64)
     .unwrap_or_default()
 }
 
-fn native_column_resp(plan: &AnalyzePlan, resp: &tipb::AnalyzeColumnsResp) -> AnalyzeResp {
+fn native_column_resp(plan: &AnalyzePlan, resp: &tipb::AnalyzeColumnsResp) -> Result<AnalyzeResp> {
   let row_cnt = resp.row_collector.as_ref().map_or_else(
     || {
       resp
@@ -167,50 +150,44 @@ fn native_column_resp(plan: &AnalyzePlan, resp: &tipb::AnalyzeColumnsResp) -> An
     |collector| u64::try_from(collector.count.max(0)).unwrap_or(0),
   );
   let pk_hist = resp.pk_hist.as_deref().and_then(tipb_histogram_to_local);
-  let column_li = plan
-    .column_id_li
-    .iter()
-    .enumerate()
-    .map(|(position, col)| {
-      let collector = resp.collector_li.get(position);
-      let sketch = collector_sketch(collector);
-      let histogram = (plan.primary_col_id.get() == col.get())
-        .then(|| pk_hist.clone())
-        .flatten();
-      AnalyzeColumnResp {
-        column_id: i64::from(col.get()),
-        row_cnt: collector.map_or(row_cnt, |collector| {
-          u64::try_from(collector.count.max(0)).unwrap_or(0)
-        }),
-        null_cnt: collector.map_or(0, |collector| {
-          u64::try_from(collector.null_count.max(0)).unwrap_or(0)
-        }),
-        ndv: sketch.as_ref().map_or(0, FmSketch::ndv),
-        histogram,
-        sketch,
-        mcv_li: collector_mcv(collector),
-      }
-    })
-    .collect();
-  AnalyzeResp {
+  let mut column_li = Vec::with_capacity(plan.column_id_li.len());
+  for (position, col) in plan.column_id_li.iter().enumerate() {
+    let collector = resp
+      .collector_li
+      .get(position)
+      .ok_or(Error::Analyze("analyze response is missing a column collector"))?;
+    let sketch = collector_sketch(Some(collector));
+    let histogram = (plan.primary_col_id.get() == col.get())
+      .then(|| pk_hist.clone())
+      .flatten();
+    column_li.push(AnalyzeColumnResp {
+      column_id: i64::from(col.get()),
+      row_cnt: u64::try_from(collector.count.max(0)).unwrap_or(0),
+      null_cnt: u64::try_from(collector.null_count.max(0)).unwrap_or(0),
+      ndv: sketch.as_ref().map_or(0, FmSketch::ndv),
+      histogram,
+      sketch,
+      mcv_li: collector_mcv(Some(collector)),
+    });
+  }
+  Ok(AnalyzeResp {
     table_id: plan.table_id,
     row_cnt,
     column_li,
-  }
+  })
 }
 
-fn native_index_resp(plan: &AnalyzePlan, resp: &tipb::AnalyzeIndexResp) -> AnalyzeResp {
-  let collector = resp.collector.as_deref();
-  let row_cnt = collector.map_or(0, |collector| {
-    u64::try_from(collector.count.max(0)).unwrap_or(0)
-  });
-  let null_cnt = collector.map_or(0, |collector| {
-    u64::try_from(collector.null_count.max(0)).unwrap_or(0)
-  });
-  let sketch = collector_sketch(collector);
+fn native_index_resp(plan: &AnalyzePlan, resp: &tipb::AnalyzeIndexResp) -> Result<AnalyzeResp> {
+  let collector = resp
+    .collector
+    .as_deref()
+    .ok_or(Error::Analyze("analyze index response is missing its collector"))?;
+  let row_cnt = u64::try_from(collector.count.max(0)).unwrap_or(0);
+  let null_cnt = u64::try_from(collector.null_count.max(0)).unwrap_or(0);
+  let sketch = collector_sketch(Some(collector));
   let ndv = sketch.as_ref().map_or(0, FmSketch::ndv);
   let histogram = resp.hist.as_deref().and_then(tipb_histogram_to_local);
-  let mcv_li = collector_mcv(collector);
+  let mcv_li = collector_mcv(Some(collector));
   let column_li = plan
     .column_id_li
     .iter()
@@ -229,11 +206,11 @@ fn native_index_resp(plan: &AnalyzePlan, resp: &tipb::AnalyzeIndexResp) -> Analy
       },
     })
     .collect();
-  AnalyzeResp {
+  Ok(AnalyzeResp {
     table_id: plan.table_id,
     row_cnt,
     column_li,
-  }
+  })
 }
 
 fn merge_analyze_resp(acc: &mut Option<AnalyzeResp>, resp: AnalyzeResp) {
@@ -458,52 +435,6 @@ fn read_varint(raw: &[u8], mut pos: usize) -> Option<(u64, usize)> {
     if shift >= 64 {
       return None;
     }
-  }
-}
-
-/// Converts one decoded index key value into the datum type of its column.
-fn scalar_owned(value: &ScalarValue, ty: SqlType) -> OwnedDatum {
-  match value {
-    ScalarValue::Null => OwnedDatum::Null,
-    ScalarValue::Int(value) => OwnedDatum::Int8(*value),
-    ScalarValue::Uint(value) => OwnedDatum::Uint8(*value),
-    ScalarValue::Float(value) => OwnedDatum::Float8(*value),
-    ScalarValue::Raw(value) => match ty {
-      SqlType::Text => OwnedDatum::Text(String::from_utf8_lossy(value).into_owned().into()),
-      _ => OwnedDatum::Bytea(value.clone().into()),
-    },
-    ScalarValue::Vector(_) => OwnedDatum::Null,
-  }
-}
-
-/// Numeric projection of one datum for the histogram.
-fn datum_f64(value: &OwnedDatum) -> f64 {
-  match value {
-    OwnedDatum::Bool(value) => f64::from(u8::from(*value)),
-    OwnedDatum::Int1(value) => f64::from(*value),
-    OwnedDatum::Int2(value) => f64::from(*value),
-    OwnedDatum::Int4(value) => f64::from(*value),
-    OwnedDatum::Int8(value) => *value as f64,
-    OwnedDatum::Uint1(value) => f64::from(*value),
-    OwnedDatum::Uint2(value) => f64::from(*value),
-    OwnedDatum::Uint4(value) => f64::from(*value),
-    OwnedDatum::Uint8(value) => *value as f64,
-    OwnedDatum::Float4(value) => f64::from(*value),
-    OwnedDatum::Float8(value) => *value,
-    OwnedDatum::Date(value) => f64::from(*value),
-    OwnedDatum::Time(value) => *value as f64,
-    OwnedDatum::Timestamp(value) => value.as_microsecond() as f64,
-    OwnedDatum::Oid(value) => f64::from(*value),
-    OwnedDatum::Numeric(value) => value
-      .to_f64_lossy()
-      .filter(|f| f.is_finite())
-      .unwrap_or(0.0),
-    _ => canonical_encode(value, SqlType::Unknown).map_or(0.0, |raw| {
-      let mut head = [0_u8; 8];
-      let take = raw.len().min(head.len());
-      head[..take].copy_from_slice(&raw[..take]);
-      u64::from_be_bytes(head) as f64
-    }),
   }
 }
 

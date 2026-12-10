@@ -420,7 +420,7 @@ impl<B: KvClient> TableScanExec<B> {
         && !self.sys_col_li.contains(&SystemColumn::Xmin)
         && let Some(slot_li) = &self.decode_slot_li
       {
-        let (pair_li, start_ts) = {
+        let (pair_li, _start_ts) = {
           let mut txn = ctx.race(self.txn.lock()).await?;
           let ts = txn.start_ts();
           let pair_li = if self.reverse {
@@ -462,7 +462,8 @@ impl<B: KvClient> TableScanExec<B> {
               if slot_li_cloned.contains(&slot) {
                 row[slot] = match sys {
                   SystemColumn::TableOid => OwnedDatum::Oid(oid),
-                  SystemColumn::Xmin => OwnedDatum::Uint4(xmin_of(start_ts)),
+                  // `xmin` requests never take this sparse path.
+                  SystemColumn::Xmin => OwnedDatum::Null,
                   SystemColumn::Xmax
                   | SystemColumn::Cmin
                   | SystemColumn::Cmax => OwnedDatum::Uint4(0),
@@ -508,11 +509,10 @@ impl<B: KvClient> TableScanExec<B> {
         for (_, raw) in pair_li {
           self.row_seq = self.row_seq.saturating_add(1);
           let row_no = self.row_seq;
-          let mut row = store
-            .decode_projected(&raw, &self.projection)
+          let (mut row, xmin) = store
+            .decode_projected_with_xmin(&raw, &self.projection)
             .map_err(Error::Store)?;
           if !self.sys_col_li.is_empty() {
-            let xmin = anydb_store::row_xmin(&raw).ok().flatten();
             append_sys_col(&mut row, &self.sys_col_li, oid, start_ts, row_no, xmin);
           }
           if let Some(residual) = &self.residual
@@ -560,14 +560,9 @@ impl<B: KvClient> TableScanExec<B> {
       let last_key = pair_li.last().map(|(key, _)| key.clone());
       let mut hit_limit = false;
       for (_, raw) in pair_li {
-        let value_li = store.decode(&raw, scan_proj).map_err(Error::Store)?;
-        // The persisted row tag carries the real `xmin`; the snapshot timestamp
-        // is only a fallback for rows written without one.
-        let xmin = if self.sys_col_li.is_empty() {
-          None
-        } else {
-          anydb_store::row_xmin(&raw).ok().flatten()
-        };
+        let (value_li, xmin) = store
+          .decode_with_xmin(&raw, scan_proj)
+          .map_err(Error::Store)?;
         self.row_seq = self.row_seq.saturating_add(1);
         let row_no = self.row_seq;
         let row = if let Some(slot_li) = &self.decode_slot_li {
@@ -688,12 +683,11 @@ fn decode_and_filter_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   row_no: u64,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<Option<DataRow>> {
-  let mut row = spec
+  let (mut row, xmin) = spec
     .store
-    .decode_projected(raw_val, spec.projection)
+    .decode_projected_with_xmin(raw_val, spec.projection)
     .map_err(Error::Store)?;
   if !spec.sys_col_li.is_empty() {
-    let xmin = anydb_store::row_xmin(raw_val).ok().flatten();
     append_sys_col(
       &mut row,
       spec.sys_col_li,

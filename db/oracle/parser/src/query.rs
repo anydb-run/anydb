@@ -46,12 +46,14 @@ impl Parser<'_> {
       self.expect_word("BY")?;
       let mut item_li = parse_order_li_checked(self, "ORDER BY")?;
       if siblings {
-        // The shared IR has no sibling-order marker, so a leading pseudo key
-        // carries it to the binder, which folds it into the hierarchy plan.
+        // A typed leading node carries the sibling key list to the binder,
+        // which folds it into the hierarchy plan.
         item_li.insert(
           0,
           OrderByItem {
-            expr: call("$oracle_order_siblings$", Vec::new()),
+            expr: IrExpr::OrderSibling {
+              item_li: item_li.clone(),
+            },
             direction: SortDir::Default,
             null_order: NullOrder::Default,
           },

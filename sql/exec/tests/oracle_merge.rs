@@ -9,13 +9,13 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
-  DataRow, ExecContext, MergeActionSpec, MergeCfg, MergeExec, MergeWhen, NoSysViewProvider,
-  PhysExec, Predicate, ScalarExpr, ValuesExec,
+  DataRow, ExecContext, MergeActionSpec, MergeCfg, MergeExec, MergeWhen, PhysExec, Predicate,
+  ScalarExpr, ValuesExec,
 };
 use anydb_index::Handle;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_plan::{OFFLINE_DB_ID, OFFLINE_TENANT_ID};
-use anydb_sql_dialect::OracleDialect;
+use anydb_sql_dialect::{NoSysView, OracleDialect};
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::{MockRuntime, sync::Mutex};
@@ -125,7 +125,7 @@ async fn run_merge(delete_where: Predicate) -> Result<Option<DataRow>, Box<dyn e
   .with_when_li(when_li(delete_where));
   let mut exec = PhysExec::Merge(Box::new(exec));
   let mut ctx =
-    ExecContext::<OracleDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
   let _ = exec.next_chunk(&mut ctx).await?;
   let read_store = TableStore::new(table_meta(), ColId::new(1))?;
   let mut txn = txn.lock().await;

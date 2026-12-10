@@ -10,7 +10,9 @@ use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, n
 use anydb_expr::{EvalEffect, EvalPolicy};
 use anydb_kv::{KvClient, RpcUsage, TiKvClient};
 use anydb_plan::opt::DagRuntimeStat;
-use anydb_sql_dialect::{DialectDiag, DivByZeroMode, OverflowMode, PgDialect, SqlDialect};
+use anydb_sql_dialect::{
+  DialectDiag, DivByZeroMode, NoSysView, OverflowMode, PgDialect, SqlDialect,
+};
 use hio::{Either, rt::tuning::SchedGroup, sync::AbortToken, time::timeout_at};
 use ihash::HashMap;
 
@@ -18,7 +20,7 @@ use crate::{
   chunk::{DataChunk, DataRow},
   dml::AutoIdCache,
   error::{Error, Result},
-  eval::{NoSysViewProvider, SysEvalHost, SysViewHostSpi},
+  eval::{SysEvalHost, SysViewHostSpi},
   sequence::SequenceState,
 };
 
@@ -190,7 +192,7 @@ pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvClient = TiKvClien
   _dialect: PhantomData<D>,
 }
 
-impl ExecContext<PgDialect, NoSysViewProvider> {
+impl ExecContext<PgDialect, NoSysView> {
   /// Builds a PostgreSQL context with no deadline and OLTP scheduling.
   pub fn new(budget: TimeoutBudget) -> Self {
     Self::new_in(budget)
@@ -415,10 +417,10 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
   /// Applies extended-protocol `max_row` to one input batch.
   ///
   /// Returns the rows the portal may expose and whether the portal suspended.
-  pub fn apply_portal(&mut self, mut chunk: DataChunk) -> (DataChunk, bool) {
+  pub fn apply_portal(&mut self, mut chunk: DataChunk) -> Result<(DataChunk, bool)> {
     let Some(max_row) = self.max_row else {
       self.emitted_row = self.emitted_row.saturating_add(chunk.row_len());
-      return (chunk, false);
+      return Ok((chunk, false));
     };
     if self.suspended {
       // Keep rows produced while the portal is suspended instead of dropping
@@ -426,7 +428,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
       match self.portal_buffer.as_mut() {
         Some(buffer) => {
           for row in chunk.into_row_li() {
-            let _ = buffer.push_row(row);
+            buffer.push_row(row)?;
           }
         }
         None => self.portal_buffer = Some(chunk),
@@ -435,7 +437,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
         .portal_buffer
         .as_ref()
         .map_or_else(Vec::new, |buffer| buffer.col_ty.clone());
-      return (DataChunk::new(col_ty), true);
+      return Ok((DataChunk::new(col_ty), true));
     }
     let remaining = max_row.saturating_sub(self.emitted_row);
     if chunk.row_len() > remaining {
@@ -447,10 +449,10 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
         .portal_buffer
         .as_ref()
         .map_or_else(Vec::new, |buffer| buffer.col_ty.clone());
-      return (head.unwrap_or_else(|| DataChunk::new(col_ty)), true);
+      return Ok((head.unwrap_or_else(|| DataChunk::new(col_ty)), true));
     }
     self.emitted_row = self.emitted_row.saturating_add(chunk.row_len());
-    (chunk, false)
+    Ok((chunk, false))
   }
 
   /// Resumes a suspended portal with a fresh row allowance.

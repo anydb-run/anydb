@@ -1,7 +1,7 @@
 //! Expression lowering for the shared IR binder.
 
 use super::{
-  oracle::{is_oracle, prior_operand, pseudo_fn_slot, sequence_call},
+  oracle::{is_oracle, pseudo_fn_slot, sequence_call},
   oracle_func::{SessionValue, oracle_func_id, session_value},
   *,
 };
@@ -186,18 +186,24 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         };
         Ok((id, bool_ty))
       }
+      IrExpr::Prior { expr } => {
+        let Some(hier) = self.hier_out.as_ref() else {
+          return Err(Error::Unsupported("PRIOR outside CONNECT BY"));
+        };
+        let shift = hier.base_width;
+        let previous = self.prior_offset.replace(shift);
+        let out = self.lower_expr_at(expr, scope, next);
+        self.prior_offset = previous;
+        out
+      }
+      IrExpr::OuterMark { .. } => Err(Error::Unsupported(
+        "outer join marker outside a legacy join predicate",
+      )),
+      IrExpr::OrderSibling { .. } => Err(Error::Unsupported(
+        "ORDER SIBLINGS BY outside a hierarchical query",
+      )),
       IrExpr::FuncCall(call) => {
         if is_oracle::<D>() {
-          if let Some(operand) = prior_operand(call) {
-            let Some(hier) = self.hier_out.as_ref() else {
-              return Err(Error::Unsupported("PRIOR outside CONNECT BY"));
-            };
-            let shift = hier.base_width;
-            let previous = self.prior_offset.replace(shift);
-            let out = self.lower_expr_at(operand, scope, next);
-            self.prior_offset = previous;
-            return out;
-          }
           let pseudo = match self.hier_out.as_ref() {
             Some(hier) => pseudo_fn_slot(hier, call)?,
             None => None,

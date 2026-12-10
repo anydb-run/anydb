@@ -383,7 +383,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             out_ty.clone(),
           )
           .with_range_li(dag_range_li)
-          .with_cop_cache(pushdown.read.cop_cache)
+          .with_cop_cache(pushdown.read.is_cop_cache())
           .with_read_mode(read_mode)
           .with_busy_threshold_ms(busy_ms)
           .with_paging_size(paging_size)

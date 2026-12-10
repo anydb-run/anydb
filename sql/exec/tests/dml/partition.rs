@@ -114,7 +114,7 @@ fn insert_on_conflict_routes_to_the_child_partition() -> TestResult {
       next_id: Cell::new(0),
       index_log: Rc::new(RefCell::new(Vec::new())),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     let row = child_store
@@ -166,7 +166,7 @@ fn update_routes_to_a_child_with_different_column_ids() -> TestResult {
       next_id: Cell::new(0),
       index_log: Rc::new(RefCell::new(Vec::new())),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     let row = child_store
@@ -221,7 +221,7 @@ fn update_pk_less_cross_partition_uses_the_host_handle() -> TestResult {
       next_id: Cell::new(100),
       index_log: Rc::new(RefCell::new(Vec::new())),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     assert!(
