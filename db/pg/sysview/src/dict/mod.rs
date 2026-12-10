@@ -20,6 +20,30 @@ macro_rules! p {
       name: $name,
       rettype: $rettype,
       arg_li: $arg_li,
+      all_arg_li: &[],
+      arg_mode_li: &[],
+      default_node: None,
+      narg_defaults: 0,
+      config_li: &[],
+      kind: $kind,
+      volatile: $volatile,
+      secdef: $secdef,
+      src: $name,
+      lang: 12,
+    }
+  };
+  ($oid:expr, $name:literal, $rettype:expr, $arg_li:expr, $kind:literal, $volatile:literal, $secdef:expr,
+   all: $all:expr, modes: $modes:expr) => {
+    PgProcRow {
+      oid: $oid,
+      name: $name,
+      rettype: $rettype,
+      arg_li: $arg_li,
+      all_arg_li: $all,
+      arg_mode_li: $modes,
+      default_node: None,
+      narg_defaults: 0,
+      config_li: &[],
       kind: $kind,
       volatile: $volatile,
       secdef: $secdef,
@@ -37,6 +61,7 @@ macro_rules! adv {
 }
 
 mod catalog_table;
+mod proc_aggregate;
 mod proc_oid;
 mod proc_table;
 mod type_table;

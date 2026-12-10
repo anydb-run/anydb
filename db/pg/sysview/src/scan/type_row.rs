@@ -1,5 +1,6 @@
 use super::{
-  composite_row::{name_array, oid_array},
+  class_row::*,
+  composite_row::{default_tree, mode_array, name_array, oid_array},
   *,
 };
 use crate::oid::derived_rel_type;
@@ -130,18 +131,18 @@ pub(super) fn proc_row(row: &dict::PgProcRow) -> Row {
     datum::text(String::from(row.volatile)),
     datum::text("s"),
     datum::int(row.arg_li.len() as i64),
-    datum::int(0),
+    datum::int(i64::from(row.narg_defaults)),
     datum::oid(row.rettype),
     oid_array(row.arg_li, 0),
+    all_arg_array(row.all_arg_li),
+    mode_array(row.arg_mode_li),
     OwnedDatum::Null,
-    OwnedDatum::Null,
-    OwnedDatum::Null,
-    OwnedDatum::Null,
+    row.default_node.map_or(OwnedDatum::Null, datum::text),
     OwnedDatum::Null,
     datum::text(row.src),
     OwnedDatum::Null,
     OwnedDatum::Null,
-    OwnedDatum::Null,
+    name_array(&config_string_li(row.config_li)),
     OwnedDatum::Null,
   ]
 }
@@ -163,25 +164,29 @@ pub(super) fn routine_row(row: &RoutineMeta) -> Row {
     datum::oid(0),
     datum::oid(0),
     datum::text(String::from(row.kind)),
-    datum::boolean(false),
+    datum::boolean(row.secdef),
     datum::boolean(false),
     datum::boolean(row.strict),
     datum::boolean(row.retset),
     datum::text(String::from(row.volatile)),
     datum::text("s"),
     datum::int(row.arg_ty_li.len() as i64),
-    datum::int(0),
+    datum::int(i64::from(row.narg_defaults)),
     datum::oid(row.rettype),
     oid_array(&row.arg_ty_li, 0),
-    OwnedDatum::Null,
-    OwnedDatum::Null,
+    if row.all_arg_ty_li.is_empty() {
+      OwnedDatum::Null
+    } else {
+      oid_array(&row.all_arg_ty_li, 1)
+    },
+    mode_array(&row.arg_mode_li),
     name_array(&row.arg_name_li),
-    OwnedDatum::Null,
+    default_tree(&row.arg_default_li),
     OwnedDatum::Null,
     datum::text(row.src.as_str()),
     OwnedDatum::Null,
     OwnedDatum::Null,
-    OwnedDatum::Null,
+    name_array(&row.config_li),
     OwnedDatum::Null,
   ]
 }
@@ -221,7 +226,7 @@ pub(super) fn table_row_as<S: MetaSource>(
 ) -> Option<(Row, usize)> {
   match row_ctx.kind {
     CatalogKind::Class => (inner == 0).then(|| {
-      let rel_type = derived_rel_type(table.meta.pg_oid);
+      let rel_type = row_ctx.oid_map.rel_type(table.meta.pg_oid).unwrap_or(0);
       (
         class_row(row_ctx.source, row_ctx.scope.tenant, table, rel_type),
         1,
@@ -328,182 +333,6 @@ pub(super) fn table_row_as<S: MetaSource>(
   }
 }
 
-pub(super) struct ClassEntry<'a> {
-  pub(super) oid: u32,
-  pub(super) name: &'a str,
-  pub(super) schema_id: SchemaId,
-  pub(super) rel_type: u32,
-  pub(super) relowner: u32,
-  pub(super) relam: u32,
-  pub(super) relfilenode: i64,
-  pub(super) relallfrozen: i64,
-  pub(super) relhasindex: bool,
-  pub(super) relpersistence: &'static str,
-  pub(super) relkind: &'static str,
-  pub(super) relnatts: usize,
-  pub(super) relchecks: usize,
-  pub(super) relrowsecurity: bool,
-  pub(super) relforcerowsecurity: bool,
-  pub(super) relreplident: char,
-}
-
-pub(super) fn build_class_row(entry: ClassEntry<'_>) -> Row {
-  vec![
-    datum::oid(entry.oid),
-    datum::text(entry.name),
-    datum::oid(schema_pg_oid(entry.schema_id)),
-    datum::oid(entry.rel_type),
-    datum::oid(0),
-    datum::oid(entry.relowner),
-    datum::oid(entry.relam),
-    datum::int(entry.relfilenode),
-    datum::oid(0),
-    datum::int(0),
-    datum::float(-1.0),
-    datum::int(0),
-    datum::int(entry.relallfrozen),
-    datum::oid(0),
-    datum::boolean(entry.relhasindex),
-    datum::boolean(false),
-    datum::text(entry.relpersistence),
-    datum::text(entry.relkind),
-    datum::int(entry.relnatts as i64),
-    datum::int(entry.relchecks as i64),
-    datum::boolean(false),
-    datum::boolean(false),
-    datum::boolean(false),
-    datum::boolean(entry.relrowsecurity),
-    datum::boolean(entry.relforcerowsecurity),
-    datum::boolean(true),
-    datum::text(String::from(entry.relreplident)),
-    datum::boolean(false),
-    datum::oid(0),
-    datum::int(0),
-    datum::int(0),
-    OwnedDatum::Null,
-    OwnedDatum::Null,
-    OwnedDatum::Null,
-    datum::oid(1_259),
-    datum::int(0),
-  ]
-}
-
-pub(super) fn class_row<S: MetaSource>(
-  source: &S,
-  tenant: TenantId,
-  table: &TableSnapshot,
-  rel_type: u32,
-) -> Row {
-  let meta = &table.meta;
-  let live_col_cnt = meta.column_li.iter().filter(|col| !col.dropped).count();
-  let check_cnt = meta
-    .constraint_li
-    .iter()
-    .filter(|constraint| matches!(constraint.kind, ConstraintKind::Check))
-    .count();
-  build_class_row(ClassEntry {
-    oid: meta.pg_oid,
-    name: meta.name.as_str(),
-    schema_id: meta.schema_id,
-    rel_type,
-    relowner: oid_state::role_pg_oid(source, tenant, meta.owner),
-    relam: 2,
-    relfilenode: meta.phys_table_id,
-    relallfrozen: meta.relallfrozen,
-    relhasindex: !meta.index_li.is_empty()
-      || meta
-        .constraint_li
-        .iter()
-        .any(|constraint| constraint.kind == ConstraintKind::PrimaryKey),
-    relpersistence: if meta.temporary {
-      "t"
-    } else if meta.unlogged {
-      "u"
-    } else {
-      "p"
-    },
-    relkind: "r",
-    relnatts: live_col_cnt,
-    relchecks: check_cnt,
-    relrowsecurity: table.meta.rls,
-    relforcerowsecurity: table.meta.force_rls,
-    relreplident: meta.replica_identity.as_char(),
-  })
-}
-
-pub(super) fn index_class_row<S: MetaSource>(
-  source: &S,
-  tenant: TenantId,
-  table: &TableMeta,
-  index: &IndexMeta,
-) -> Row {
-  build_class_row(ClassEntry {
-    oid: index.pg_oid,
-    name: index.name.as_str(),
-    schema_id: table.schema_id,
-    rel_type: 0,
-    relowner: oid_state::role_pg_oid(source, tenant, table.owner),
-    relam: 403,
-    relfilenode: 0,
-    relallfrozen: 0,
-    relhasindex: false,
-    relpersistence: "p",
-    relkind: "i",
-    relnatts: index.key_col_li.len() + index.include_col_li.len(),
-    relchecks: 0,
-    relrowsecurity: false,
-    relforcerowsecurity: false,
-    relreplident: 'n',
-  })
-}
-
-pub(super) fn view_class_row<S: MetaSource>(source: &S, scope: Scope, view: &ViewMeta) -> Row {
-  build_class_row(ClassEntry {
-    oid: view.view_id,
-    name: view.name.as_str(),
-    schema_id: view.schema_id,
-    rel_type: 0,
-    relowner: oid_state::owner_pg_oid(source, scope, view.schema_id),
-    relam: 0,
-    relfilenode: 0,
-    relallfrozen: 0,
-    relhasindex: false,
-    relpersistence: "p",
-    relkind: "v",
-    relnatts: view.col_li.len(),
-    relchecks: 0,
-    relrowsecurity: false,
-    relforcerowsecurity: false,
-    relreplident: 'n',
-  })
-}
-
-pub(super) fn sequence_class_row<S: MetaSource>(
-  source: &S,
-  scope: Scope,
-  sequence: &SequenceMeta,
-  oid: u32,
-) -> Row {
-  build_class_row(ClassEntry {
-    oid,
-    name: sequence.name.as_str(),
-    schema_id: sequence.schema_id,
-    rel_type: 0,
-    relowner: oid_state::owner_pg_oid(source, scope, sequence.schema_id),
-    relam: 0,
-    relfilenode: 0,
-    relallfrozen: 0,
-    relhasindex: false,
-    relpersistence: "p",
-    relkind: "S",
-    relnatts: 3,
-    relchecks: 0,
-    relrowsecurity: false,
-    relforcerowsecurity: false,
-    relreplident: 'n',
-  })
-}
-
 pub(super) fn sequence_oid(
   sequence: &SequenceMeta,
   scope: Scope,
@@ -527,7 +356,8 @@ pub(super) fn lookup_non_table_class_by_oid<S: MetaSource>(
 ) -> Option<Row> {
   for scope in scope_li {
     if let Some(view) = source.view_by_oid(scope.tenant, scope.db, oid) {
-      return Some(view_class_row(source, *scope, &view));
+      let rel_type = derived_rel_type(view.view_id);
+      return Some(view_class_row(source, *scope, &view, rel_type));
     }
   }
   let oid_map = snapshot_oid_map(source, ctx);
@@ -569,7 +399,8 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
     let mut index = 0;
     while let Some(view) = source.view_at(scope.tenant, scope.db, index) {
       if view.schema_id == schema_id && view.name.as_str() == name {
-        return Some(view_class_row(source, *scope, &view));
+        let rel_type = derived_rel_type(view.view_id);
+        return Some(view_class_row(source, *scope, &view, rel_type));
       }
       index += 1;
     }
@@ -616,7 +447,7 @@ pub(super) fn class_row_li<S: MetaSource>(
   for scope in scope_li {
     let mut table_idx = 0;
     while let Some(table) = source.table_at(scope.tenant, scope.db, table_idx) {
-      let rel_type = derived_rel_type(table.meta.pg_oid);
+      let rel_type = oid_map.rel_type(table.meta.pg_oid).unwrap_or(0);
       out.push(class_row(source, scope.tenant, &table, rel_type));
       for (idx, _) in effective_index_li(&table, &oid_map) {
         out.push(index_class_row(source, scope.tenant, &table.meta, &idx));
@@ -625,7 +456,8 @@ pub(super) fn class_row_li<S: MetaSource>(
     }
     let mut view_idx = 0;
     while let Some(view) = source.view_at(scope.tenant, scope.db, view_idx) {
-      out.push(view_class_row(source, *scope, &view));
+      let rel_type = oid_map.rel_type(view.view_id).unwrap_or(0);
+      out.push(view_class_row(source, *scope, &view, rel_type));
       view_idx += 1;
     }
     let mut seq_idx = 0;
@@ -759,4 +591,19 @@ pub(super) fn attribute_row<S: MetaSource>(
     ],
     next_inner,
   ))
+}
+
+/// `proallargtypes` cell: a one-based array when at least one non-`IN` argument
+/// exists, otherwise SQL NULL like PostgreSQL.
+fn all_arg_array(all_arg_li: &[u32]) -> OwnedDatum {
+  if all_arg_li.is_empty() {
+    OwnedDatum::Null
+  } else {
+    oid_array(all_arg_li, 1)
+  }
+}
+
+/// Owns a `proconfig` list so it can be packed by [`name_array`].
+fn config_string_li(config_li: &[&str]) -> Vec<String> {
+  config_li.iter().map(|item| (*item).to_owned()).collect()
 }

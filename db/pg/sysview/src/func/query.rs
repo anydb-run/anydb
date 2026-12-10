@@ -313,24 +313,33 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   }
 
   /// Resolves a possibly qualified relation name (table, view, index, sequence) to its OID.
+  ///
+  /// A numeric argument is accepted only when it names a visible relation.
+  /// Quoted segments keep their exact case; unquoted segments fold before the
+  /// catalog lookup.
   pub fn regclass_oid(&self, text: &str) -> Option<u32> {
-    if let Ok(oid) = text.trim().parse::<u32>() {
+    let raw = text.trim();
+    if raw.bytes().all(|byte| byte.is_ascii_digit()) {
+      let oid = raw.parse::<u32>().ok()?;
       return self.relation_exists(oid).then_some(oid);
     }
-    let (schema_name, rel_name) = split_qualified(text)?;
-    if let Some(schema) = schema_name {
-      if let Some(spec) = relation_in(&schema, &rel_name) {
+    let part_li = ident_part_li(raw, 2)?;
+    let (schema, rel_name) = split_name_part(&part_li)?;
+    if let Some(schema_part) = schema {
+      let schema_id = self.schema_id_matching(schema_part)?;
+      if let Some(system_schema) = system_schema_name(schema_id)
+        && let Some(spec) = relation_in(system_schema, &rel_name.text)
+      {
         return Some(spec.oid);
       }
-      let schema_id = self.schema_id(&schema)?;
-      return self.relation_oid_in_schema(schema_id, &rel_name);
+      return self.relation_oid_in_schema(schema_id, &rel_name.text);
     }
     for schema in self.search_path() {
-      if let Some(spec) = relation_in(&schema, &rel_name) {
+      if let Some(spec) = relation_in(&schema, &rel_name.text) {
         return Some(spec.oid);
       }
       if let Some(schema_id) = self.schema_id(&schema)
-        && let Some(oid) = self.relation_oid_in_schema(schema_id, &rel_name)
+        && let Some(oid) = self.relation_oid_in_schema(schema_id, &rel_name.text)
       {
         return Some(oid);
       }

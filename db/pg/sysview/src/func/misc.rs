@@ -32,54 +32,6 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         .any(|routine| routine.oid == oid)
   }
 
-  /// Resolves one `regtype`, `regproc` or `regrole` name to its OID.
-  pub fn resolve_reg_id(&self, target: SqlType, text: &str) -> Result<u32> {
-    let name = unquote_ident(text);
-    match target {
-      SqlType::Regtype => {
-        if let Some(row) = dict::type_by_name(&name) {
-          return Ok(row.oid);
-        }
-        let mut index = 0;
-        while let Some(item) = self.source.enum_at(self.tenant(), self.db(), index) {
-          if item.name.as_str() == name {
-            return Ok(item.pg_oid);
-          }
-          index += 1;
-        }
-      }
-      SqlType::Regproc => {
-        if let Some(row) = dict::proc_by_name(&name) {
-          return Ok(row.oid);
-        }
-        if let Some(routine) = self
-          .source
-          .routine_li(self.tenant(), self.db())
-          .iter()
-          .find(|routine| routine.name.as_str() == name)
-        {
-          return Ok(routine.oid);
-        }
-      }
-      SqlType::Regrole => {
-        let mut index = 0;
-        while let Some(role) = self.source.role_at(self.tenant(), index) {
-          if role.name.as_str() == name {
-            return Ok(role.pg_oid);
-          }
-          index += 1;
-        }
-      }
-      SqlType::Regnamespace => {
-        if let Some(schema_id) = self.schema_id(&name) {
-          return Ok(schema_pg_oid(schema_id));
-        }
-      }
-      _ => {}
-    }
-    Err(Error::NotFound(format!("{} {name}", target.name())))
-  }
-
   /// Renders one OID as the catalog name of a `reg*` target type.
   pub fn render_reg_name(&self, target: SqlType, oid: u32) -> Result<String> {
     match target {
@@ -157,43 +109,22 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     oid.to_string()
   }
 
+  /// Splits a qualified identifier into its array of normalized segments.
+  ///
+  /// Quoted segments keep their case and unescape `""`; unquoted segments lose
+  /// surrounding whitespace and fold to lower case. `strict` (the PostgreSQL
+  /// default) rejects trailing junk after the last identifier; when false, a
+  /// trailing dot yields an empty final element.
   pub(super) fn parse_ident(&self, arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
     if nullable(arg_li, 0) {
       return Ok(OwnedDatum::Null);
     }
     let raw = self.text_arg(arg_li, 0, "parse_ident")?;
-    let strict = arg_li.get(1).and_then(datum::as_bool).unwrap_or(false);
-    let mut part_li = Vec::new();
-    let mut current = String::new();
-    let mut iter = raw.chars().peekable();
-    let mut in_quote = false;
-    while let Some(ch) = iter.next() {
-      if in_quote {
-        if ch == '"' {
-          if iter.peek() == Some(&'"') {
-            let _ = iter.next();
-            current.push('"');
-          } else {
-            in_quote = false;
-          }
-        } else {
-          current.push(ch);
-        }
-      } else if ch == '"' {
-        in_quote = true;
-      } else if ch == '.' {
-        part_li.push(take(&mut current));
-      } else {
-        current.push(ch);
-      }
-    }
-    if in_quote || (strict && current.is_empty()) {
-      return Err(Error::InvalidArgument {
-        function: String::from("parse_ident"),
-        reason: "malformed qualified identifier",
-      });
-    }
-    part_li.push(current);
+    let strict = arg_li.get(1).and_then(datum::as_bool).unwrap_or(true);
+    let part_li = parse_ident_part_li(raw, strict).ok_or_else(|| Error::InvalidArgument {
+      function: String::from("parse_ident"),
+      reason: "malformed qualified identifier",
+    })?;
     let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
     SqlArray::from_text_slice(&ref_li)
       .map(OwnedDatum::Array)
@@ -610,19 +541,4 @@ fn hash_any_extended(byte_li: &[u8], seed: u64) -> u64 {
   c = c.wrapping_add(u32::from_le_bytes([z0, z1, z2, z3]));
   jenkins_final(&mut a, &mut b, &mut c);
   (u64::from(b) << 32) | u64::from(c)
-}
-
-/// Normalizes one `reg*` name: quoted identifiers keep their case and
-/// unescape `""`, while an unquoted qualified name folds to lower case and
-/// drops its schema prefix.
-fn unquote_ident(text: &str) -> String {
-  let trimmed = text.trim();
-  if let Some(body) = trimmed
-    .strip_prefix('"')
-    .and_then(|rest| rest.strip_suffix('"'))
-  {
-    return body.replace("\"\"", "\"");
-  }
-  let name = trimmed.rsplit('.').next().unwrap_or(trimmed);
-  name.to_ascii_lowercase()
 }

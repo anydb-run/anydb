@@ -679,7 +679,7 @@ pub(super) const RELATION_CHUNK_1: &[RelationSpec] = &[
       c!("pronargs", Int2),
       c!("pronargdefaults", Int2),
       c!("prorettype", Oid),
-      c!("proargtypes", OidArray),
+      c!("proargtypes", OidVector),
       c!("proallargtypes", OidArray, null),
       c!("proargmodes", TextArray, null),
       c!("proargnames", TextArray, null),
@@ -736,41 +736,6 @@ pub(super) const RELATION_CHUNK_1: &[RelationSpec] = &[
       c!("laninline", Oid),
       c!("lanvalidator", Oid),
       c!("lanacl", Text, null),
-    ]
-  ),
-  rel!(
-    3456,
-    PG_CATALOG,
-    "pg_collation",
-    Table,
-    RelSource::Dictionary(DictKind::Collation),
-    [
-      c!("oid", Oid),
-      c!("collname", Name),
-      c!("collnamespace", Oid),
-      c!("collowner", Oid),
-      c!("collprovider", Char),
-      c!("collisdeterministic", Bool),
-      c!("collencoding", Int4),
-      c!("collcollate", Text, null),
-      c!("collctype", Text, null),
-      c!("colllocale", Text, null),
-      c!("collicurules", Text, null),
-      c!("collversion", Text, null),
-    ]
-  ),
-  rel!(
-    1213,
-    PG_CATALOG,
-    "pg_tablespace",
-    Table,
-    RelSource::Dictionary(DictKind::TableSpace),
-    [
-      c!("oid", Oid),
-      c!("spcname", Name),
-      c!("spcowner", Oid),
-      c!("spcacl", Text, null),
-      c!("spcoptions", Text, null),
     ]
   ),
 ];

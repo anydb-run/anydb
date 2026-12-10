@@ -745,37 +745,4 @@ pub(super) const RELATION_CHUNK_0: &[RelationSpec] = &[
       c!("rngsubdiff", Regproc),
     ]
   ),
-  rel!(
-    2607,
-    PG_CATALOG,
-    "pg_conversion",
-    Table,
-    RelSource::Catalog(CatalogKind::Conversion),
-    [
-      c!("oid", Oid),
-      c!("conname", Name),
-      c!("connamespace", Oid),
-      c!("conowner", Oid),
-      c!("conforencoding", Int4),
-      c!("contoencoding", Int4),
-      c!("conproc", Regproc),
-      c!("condefault", Bool),
-    ]
-  ),
-  rel!(
-    3466,
-    PG_CATALOG,
-    "pg_event_trigger",
-    Table,
-    RelSource::Catalog(CatalogKind::EventTrigger),
-    [
-      c!("oid", Oid),
-      c!("evtname", Name),
-      c!("evtevent", Name),
-      c!("evtowner", Oid),
-      c!("evtfoid", Oid),
-      c!("evtenabled", Char),
-      c!("evttags", Text, null),
-    ]
-  ),
 ];

@@ -29,7 +29,7 @@ use crate::{
   error::{Error, Result},
   oid::snapshot_oid_map,
   relation::{INFORMATION_SCHEMA, PG_CATALOG, relation_by_oid, relation_in},
-  scan::{GucWrite, SysContext, effective_index_li},
+  scan::{GucWrite, Scope, SysContext, effective_index_li},
   source::{ActivityMeta, BackendSignal, BackendSignalKind, MetaSource, schema_pg_oid},
   usage,
 };
@@ -362,20 +362,13 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
-        Ok(OwnedDatum::Bool(true))
+        self.eval_has_object_privilege(&lower, arg_li)
       }
       "pg_relation_is_updatable" => {
         if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
-        let oid = self.relation_oid_arg(arg_li.first());
-        // PostgreSQL reports the bitmask of INSERT|UPDATE|DELETE (8|4|16) for
-        // an ordinary table and zero for a relation without an updatable path.
-        let updatable = self
-          .source
-          .table_by_oid(self.tenant(), self.db(), oid)
-          .is_some();
-        Ok(OwnedDatum::Int4(if updatable { 28 } else { 0 }))
+        self.eval_relation_is_updatable(arg_li)
       }
       "pg_has_role" => self.eval_pg_has_role(arg_li),
       "pg_table_is_visible" => {
@@ -451,7 +444,9 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         };
         Ok(OwnedDatum::Int4(value))
       }
-      "obj_description" | "shobj_description" | "col_description" => Ok(OwnedDatum::Null),
+      "obj_description" | "shobj_description" | "col_description" => {
+        self.eval_description(&lower, arg_li)
+      }
       "pg_relation_size" | "pg_table_size" | "pg_total_relation_size" => {
         if nullable(arg_li, 0) {
           return Ok(OwnedDatum::Null);
@@ -599,11 +594,14 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
 }
 
 mod backend;
+mod ident;
 mod misc;
+mod privilege;
 mod query;
+mod reg;
 mod support;
 
-use self::support::*;
+use self::{ident::*, support::*};
 
 /// Extracts `(atttypid, atttypmod, typ.oid, typ.typbasetype, typ.typtypmod)`.
 ///
