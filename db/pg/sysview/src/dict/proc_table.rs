@@ -1,4 +1,7 @@
-use super::{proc_oid::PROC_OID, *};
+use super::{proc_aggregate::PROC_TAIL_LI, proc_oid::PROC_OID, *};
+
+/// `_aclitem` array type OID.
+const ACL_ITEM_ARRAY: u32 = 1_034;
 
 /// One `pg_proc` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,8 +12,18 @@ pub struct PgProcRow {
   pub name: &'static str,
   /// `pg_proc.prorettype`.
   pub rettype: u32,
-  /// `pg_proc.proargtypes`, one OID per argument.
+  /// `pg_proc.proargtypes`, one OID per input argument.
   pub arg_li: &'static [u32],
+  /// `pg_proc.proallargtypes`; empty when every argument is `IN`.
+  pub all_arg_li: &'static [u32],
+  /// `pg_proc.proargmodes`; empty when every argument is `IN`.
+  pub arg_mode_li: &'static [char],
+  /// `pg_proc.proargdefaults` node text; absent for built-ins without defaults.
+  pub default_node: Option<&'static str>,
+  /// `pg_proc.pronargdefaults`.
+  pub narg_defaults: i16,
+  /// `pg_proc.proconfig` settings.
+  pub config_li: &'static [&'static str],
   /// `pg_proc.prokind`: `f`, `p` or `a`.
   pub kind: char,
   /// `pg_proc.provolatile`.
@@ -40,7 +53,7 @@ impl PgProcRow {
 }
 
 /// Every builtin and information function exposed by `pg_proc`.
-pub static PROC_LI: &[PgProcRow] = &[
+static PROC_HEAD_LI: &[PgProcRow] = &[
   p!(11001, "version", OidMap::TEXT, &[], 'f', 's', false),
   p!(
     11002,
@@ -115,7 +128,9 @@ pub static PROC_LI: &[PgProcRow] = &[
     &[],
     'f',
     's',
-    false
+    false,
+    all: &[OidMap::TEXT, OidMap::CHAR, OidMap::TEXT],
+    modes: &['o', 'o', 'o']
   ),
   p!(
     11013,
@@ -436,10 +451,18 @@ pub static PROC_LI: &[PgProcRow] = &[
     11048,
     "aclexplode",
     OidMap::RECORD,
-    &[OidMap::TEXT],
+    &[ACL_ITEM_ARRAY],
     'f',
     's',
-    false
+    false,
+    all: &[
+      ACL_ITEM_ARRAY,
+      OidMap::OID,
+      OidMap::OID,
+      OidMap::TEXT,
+      OidMap::BOOL,
+    ],
+    modes: &['i', 'o', 'o', 'o']
   ),
   p!(
     11049,
@@ -567,197 +590,30 @@ pub static PROC_LI: &[PgProcRow] = &[
     'v',
     false
   ),
-  p!(
-    11062,
-    "array_agg",
-    OidMap::ANY_ARRAY,
-    &[OidMap::ANY],
-    'a',
-    'i',
-    false
-  ),
-  p!(
-    11063,
-    "array_to_string",
-    OidMap::TEXT,
-    &[OidMap::ANY_ARRAY, OidMap::TEXT],
-    'f',
-    'i',
-    false
-  ),
-  p!(
-    11064,
-    "string_agg",
-    OidMap::TEXT,
-    &[OidMap::TEXT, OidMap::TEXT],
-    'a',
-    'i',
-    false
-  ),
-  p!(
-    11065,
-    "string_to_array",
-    1009,
-    &[OidMap::TEXT, OidMap::TEXT],
-    'f',
-    'i',
-    false
-  ),
-  p!(
-    11066,
-    "unnest",
-    OidMap::ANY_ELEMENT,
-    &[OidMap::ANY_ARRAY],
-    'f',
-    'i',
-    false
-  ),
-  p!(
-    11067,
-    "generate_series",
-    OidMap::INT8,
-    &[OidMap::INT8, OidMap::INT8],
-    'f',
-    'i',
-    false
-  ),
-  p!(
-    11068,
-    "generate_subscripts",
-    OidMap::INT4,
-    &[OidMap::ANY_ARRAY, OidMap::INT4],
-    'f',
-    'i',
-    false
-  ),
-  p!(
-    11069,
-    "row_to_json",
-    OidMap::JSON,
-    &[OidMap::RECORD],
-    'f',
-    's',
-    false
-  ),
-  p!(
-    11070,
-    "to_char",
-    OidMap::TEXT,
-    &[OidMap::TIMESTAMP_TZ, OidMap::TEXT],
-    'f',
-    's',
-    false
-  ),
-  p!(
-    11071,
-    "pg_relation_filenode",
-    OidMap::OID,
-    &[OidMap::REGCLASS],
-    'f',
-    's',
-    false
-  ),
-  p!(
-    11073,
-    "pg_get_serial_sequence",
-    OidMap::TEXT,
-    &[OidMap::TEXT, OidMap::TEXT],
-    'f',
-    's',
-    false
-  ),
-  p!(
-    11074,
-    "pg_get_statisticsobjdef",
-    OidMap::TEXT,
-    &[OidMap::OID],
-    'f',
-    's',
-    false
-  ),
-  p!(
-    11075,
-    "pg_indexes_size",
-    OidMap::INT8,
-    &[OidMap::REGCLASS],
-    'f',
-    's',
-    false
-  ),
-  adv!(11076, "pg_advisory_lock", OidMap::VOID),
-  adv!(11077, "pg_try_advisory_lock", OidMap::BOOL),
-  adv!(11078, "pg_advisory_unlock", OidMap::BOOL),
-  p!(
-    11079,
-    "pg_advisory_unlock_all",
-    OidMap::BOOL,
-    &[],
-    'f',
-    'v',
-    false
-  ),
-  adv!(11080, "pg_advisory_xact_lock", OidMap::VOID),
-  adv!(11081, "pg_try_advisory_xact_lock", OidMap::BOOL),
-  adv!(11082, "pg_advisory_lock_shared", OidMap::VOID),
-  adv!(11083, "pg_try_advisory_lock_shared", OidMap::BOOL),
-  adv!(11084, "pg_advisory_unlock_shared", OidMap::BOOL),
-  adv!(11085, "pg_advisory_xact_lock_shared", OidMap::VOID),
-  adv!(11086, "pg_try_advisory_xact_lock_shared", OidMap::BOOL),
-  p!(
-    11087,
-    "pg_listening_channels",
-    OidMap::TEXT,
-    &[],
-    'f',
-    's',
-    false
-  ),
-  p!(
-    11088,
-    "format",
-    OidMap::TEXT,
-    &[OidMap::TEXT],
-    'f',
-    's',
-    false
-  ),
-  p!(
-    11090,
-    "hashtext",
-    OidMap::INT4,
-    &[OidMap::TEXT],
-    'f',
-    'i',
-    false
-  ),
-  p!(
-    11091,
-    "hashtextextended",
-    OidMap::INT8,
-    &[OidMap::TEXT, OidMap::INT8],
-    'f',
-    'i',
-    false
-  ),
-  p!(
-    11092,
-    "percentile_cont",
-    OidMap::FLOAT8,
-    &[OidMap::FLOAT8],
-    'a',
-    'i',
-    false
-  ),
-  p!(
-    11093,
-    "percentile_disc",
-    OidMap::ANY_ELEMENT,
-    &[OidMap::ANY_ELEMENT],
-    'a',
-    'i',
-    false
-  ),
 ];
+
+/// Total number of builtin `pg_proc` rows.
+const PROC_LEN: usize = PROC_HEAD_LI.len() + PROC_TAIL_LI.len();
+
+const PROC_ALL_LI: [PgProcRow; PROC_LEN] = concat_proc(PROC_HEAD_LI, PROC_TAIL_LI);
+
+/// Every builtin and information function exposed by `pg_proc`.
+pub static PROC_LI: &[PgProcRow] = &PROC_ALL_LI;
+
+const fn concat_proc(head: &[PgProcRow], tail: &[PgProcRow]) -> [PgProcRow; PROC_LEN] {
+  let mut out = [PROC_HEAD_LI[0]; PROC_LEN];
+  let mut index = 0;
+  while index < head.len() {
+    out[index] = head[index];
+    index += 1;
+  }
+  index = 0;
+  while index < tail.len() {
+    out[head.len() + index] = tail[index];
+    index += 1;
+  }
+  out
+}
 
 /// Looks up a function row by OID.
 pub fn proc_by_oid(oid: u32) -> Option<&'static PgProcRow> {

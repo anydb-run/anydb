@@ -148,6 +148,24 @@ pub struct PgCastRow {
   pub method: char,
 }
 
+const fn cast(
+  oid: u32,
+  source: u32,
+  target: u32,
+  func: u32,
+  context: char,
+  method: char,
+) -> PgCastRow {
+  PgCastRow {
+    oid,
+    source,
+    target,
+    func,
+    context,
+    method,
+  }
+}
+
 /// Common builtin casts.
 pub static CAST_LI: &[PgCastRow] = &[
   PgCastRow {
@@ -222,6 +240,22 @@ pub static CAST_LI: &[PgCastRow] = &[
     context: 'i',
     method: 'b',
   },
+  // json/jsonb conversion and the I/O casts catalog clients rely on.
+  cast(3_804, OidMap::JSON, OidMap::JSONB, 3_804, 'a', 'f'),
+  cast(3_805, OidMap::JSONB, OidMap::JSON, 3_805, 'a', 'f'),
+  cast(3_806, OidMap::INT4, OidMap::TEXT, 0, 'a', 'i'),
+  // Binary-coercible `reg*` to `oid` conversions.
+  cast(3_810, OidMap::REGCLASS, OidMap::OID, 0, 'i', 'b'),
+  cast(3_811, OidMap::REGPROC, OidMap::OID, 0, 'i', 'b'),
+  cast(3_812, OidMap::REGTYPE, OidMap::OID, 0, 'i', 'b'),
+  cast(3_813, OidMap::REGPROCEDURE, OidMap::OID, 0, 'i', 'b'),
+  cast(3_814, OidMap::REGOPER, OidMap::OID, 0, 'i', 'b'),
+  cast(3_815, OidMap::REGOPERATOR, OidMap::OID, 0, 'i', 'b'),
+  cast(3_816, OidMap::REGNAMESPACE, OidMap::OID, 0, 'i', 'b'),
+  cast(3_817, OidMap::REGROLE, OidMap::OID, 0, 'i', 'b'),
+  cast(3_818, OidMap::REGCOLLATION, OidMap::OID, 0, 'i', 'b'),
+  cast(3_819, OidMap::REGCONFIG, OidMap::OID, 0, 'i', 'b'),
+  cast(3_820, OidMap::REGDICTIONARY, OidMap::OID, 0, 'i', 'b'),
 ];
 
 /// One `pg_language` row.
@@ -363,6 +397,17 @@ pub struct PgAggregateRow {
 }
 
 /// Builtin aggregate implementations.
+const fn aggregate(func: u32, transfn: u32, finalfn: u32, transtype: u32) -> PgAggregateRow {
+  PgAggregateRow {
+    func,
+    kind: 'n',
+    direct_arg_cnt: 0,
+    transfn,
+    finalfn,
+    transtype,
+  }
+}
+
 pub static AGGREGATE_LI: &[PgAggregateRow] = &[
   PgAggregateRow {
     func: 11062,
@@ -380,6 +425,16 @@ pub static AGGREGATE_LI: &[PgAggregateRow] = &[
     finalfn: 0,
     transtype: OidMap::TEXT,
   },
+  // Builtin aggregate implementations used by ordinary reporting queries.
+  aggregate(12_101, 0, 0, OidMap::INT8),
+  aggregate(12_102, 0, 0, OidMap::NUMERIC),
+  aggregate(12_103, 0, 0, OidMap::NUMERIC),
+  aggregate(12_104, 0, 0, OidMap::INT4),
+  aggregate(12_105, 0, 0, OidMap::INT4),
+  aggregate(12_106, 0, 0, OidMap::BOOL),
+  aggregate(12_107, 0, 0, OidMap::BOOL),
+  aggregate(12_108, 0, 0, OidMap::JSON),
+  aggregate(12_109, 0, 0, OidMap::JSONB),
 ];
 
 /// One `pg_opclass` row.

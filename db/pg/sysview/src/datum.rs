@@ -189,7 +189,9 @@ fn coerce(value: OwnedDatum, sql_type: SqlType) -> OwnedDatum {
         .map_or(value, OwnedDatum::Oid)
     }
     SqlType::Tid | SqlType::PgLsn | SqlType::AclItem => text_of(&value),
-    SqlType::Int2Vector | SqlType::OidVector => text_of(&value),
+    // `int2vector` and `oidvector` are space-separated vectors, not `{...}`
+    // arrays, so their packed element list must not leak array syntax.
+    SqlType::Int2Vector | SqlType::OidVector => vector_text_of(&value),
     SqlType::Name
     | SqlType::Char
     | SqlType::Text
@@ -253,6 +255,25 @@ fn to_i32(value: &OwnedDatum) -> Option<i32> {
 
 fn numeric_i64(value: i64) -> OwnedDatum {
   OwnedDatum::Numeric(SqlDecimal::finite(BigDecimal::from(value)))
+}
+
+/// Renders a packed element list in `int2vector` / `oidvector` text form.
+fn vector_text_of(value: &OwnedDatum) -> OwnedDatum {
+  let OwnedDatum::Array(array) = value else {
+    return text_of(value);
+  };
+  let view = array.as_ref();
+  let mut out = String::new();
+  for index in 0..view.len() {
+    if index != 0 {
+      out.push(' ');
+    }
+    let element = view.get_owned(index).unwrap_or(OwnedDatum::Null);
+    if let Some(raw) = to_text(&element) {
+      out.push_str(&raw);
+    }
+  }
+  text(out)
 }
 
 fn text_of(value: &OwnedDatum) -> OwnedDatum {

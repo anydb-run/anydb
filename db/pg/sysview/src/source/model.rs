@@ -351,10 +351,21 @@ pub struct RoutineMeta {
   pub name: String,
   /// `pg_proc.pronamespace`.
   pub namespace_oid: u32,
-  /// `pg_proc.proargtypes`, one type OID per argument.
+  /// `pg_proc.proargtypes`, one type OID per input argument.
   pub arg_ty_li: Vec<u32>,
+  /// `pg_proc.proallargtypes`; empty when every argument is `IN`.
+  pub all_arg_ty_li: Vec<u32>,
+  /// `pg_proc.proargmodes`; parallel to `all_arg_ty_li`.
+  pub arg_mode_li: Vec<char>,
   /// `pg_proc.proargnames`, one name per argument.
   pub arg_name_li: Vec<String>,
+  /// `pg_proc.proargdefaults` expression texts, in declaration order.
+  pub arg_default_li: Vec<String>,
+  /// `pg_proc.pronargdefaults`; may exceed `arg_default_li.len()` when the
+  /// catalog retains the count but not the expression text.
+  pub narg_defaults: i16,
+  /// `pg_proc.proconfig` settings in `name=value` form.
+  pub config_li: Vec<String>,
   /// `pg_proc.prorettype`.
   pub rettype: u32,
   /// `pg_proc.prokind`.
@@ -365,6 +376,8 @@ pub struct RoutineMeta {
   pub volatile: char,
   /// `pg_proc.proisstrict`.
   pub strict: bool,
+  /// `pg_proc.prosecdef`.
+  pub secdef: bool,
   /// `pg_proc.prolang`.
   pub lang: u32,
   /// `pg_proc.prosrc`.

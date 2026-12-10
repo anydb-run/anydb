@@ -4,7 +4,8 @@ use anydb_base::{DatabaseId, OwnedDatum, RoleId, SqlType, TenantId};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_plan::SchemaSnapshot;
 use anydb_sysview::{
-  Lookup, SessionAuth, SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan, relation_in,
+  Lookup, MetaSource, SessionAuth, SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan,
+  relation_in,
 };
 
 const DDL: &str = "
@@ -27,7 +28,12 @@ impl DatumExt for OwnedDatum {
 
 fn setup() -> (SnapshotSource, SysContext) {
   let snapshot = SchemaSnapshot::from_ddl(DDL).expect("snapshot");
-  let source = SnapshotSource::from_snapshot(&snapshot);
+  let mut source = SnapshotSource::from_snapshot(&snapshot);
+  // A real catalog always records the defining SQL of a view; the offline
+  // snapshot builder does not, so attach it for updatability and `ev_action`.
+  if let Some(view) = source.view_at(TenantId::new(1), DatabaseId::new(1), 0) {
+    source = source.with_view_definition(view.view_id, "SELECT id, name FROM public.orders");
+  }
   let session = SessionAuth::database_scoped(
     TenantId::new(1),
     DatabaseId::new(1),
@@ -127,8 +133,13 @@ fn views_expose_a_return_rule_with_a_target_list() {
 }
 
 #[test]
-fn proc_argtypes_use_a_zero_based_oid_array() {
+fn proc_argtypes_use_the_real_oidvector_type() {
   let (source, ctx) = setup();
+  let spec = relation_in("pg_catalog", "pg_proc").expect("pg_proc");
+  let declared = spec.column("proargtypes").expect("proargtypes column");
+  assert_eq!(declared.sql_type, SqlType::OidVector);
+  assert_eq!(anydb_pg_err::OidMap::oid(SqlType::OidVector).0, 30);
+
   let row_li = row_li_for("pg_catalog", "pg_proc", &source, &ctx);
   let proname = column("pg_proc", "proname");
   let proargtypes = column("pg_proc", "proargtypes");
@@ -136,13 +147,18 @@ fn proc_argtypes_use_a_zero_based_oid_array() {
     .iter()
     .find(|row| row[proname].as_text() == Some("current_setting"))
     .expect("current_setting row");
-  let OwnedDatum::Array(array) = &current_setting[proargtypes] else {
-    panic!("proargtypes is not an array");
-  };
-  let view = array.as_ref();
-  assert_eq!(view.elem_type(), SqlType::Oid);
-  assert_eq!(view.lbound(0), Some(0));
-  assert_eq!(view.get_owned(0), Some(OwnedDatum::Oid(25)));
+  // An `oidvector` prints as space-separated elements with a zero lower bound.
+  assert_eq!(current_setting[proargtypes].as_text(), Some("25"));
+  let two_arg = row_li
+    .iter()
+    .find(|row| row[proname].as_text() == Some("has_database_privilege"))
+    .expect("has_database_privilege row");
+  assert!(
+    two_arg[proargtypes]
+      .as_text()
+      .is_some_and(|text| text.contains(' ')),
+    "vector text must separate elements with spaces"
+  );
 }
 
 #[test]
@@ -168,7 +184,7 @@ fn session_functions_answer_schema_cache_questions() {
       ],
     )
     .expect("pg_relation_is_updatable");
-  assert_eq!(view, OwnedDatum::Int4(0));
+  assert_eq!(view, OwnedDatum::Int4(28));
   let privilege = eval
     .eval(
       "has_parameter_privilege",

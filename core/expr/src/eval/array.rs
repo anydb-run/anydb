@@ -24,8 +24,15 @@ pub(crate) fn call<'a>(
 ) -> Result<Datum<'a>> {
   match id {
     FuncId::ArrayGet => {
-      let arr = as_array(arg(arg_li, 0, id)?)?;
+      let base = arg(arg_li, 0, id)?;
       let idx = as_i64(arg(arg_li, 1, id)?)?;
+      // `oidvector` travels as its canonical space-separated text, and its
+      // first element is addressed at subscript zero. `int2vector` uses the
+      // same syntax, so the element width is inferred from the literal.
+      if let Datum::Text(raw) = base {
+        return vector_get(raw, idx);
+      }
+      let arr = as_array(base)?;
       if arr.ndim() != 1 {
         return Ok(Datum::Null);
       }
@@ -357,6 +364,45 @@ fn elem_equal<'a>(
       value_equal(owned.as_datum(), needle, ctx)
     }
   }
+}
+
+/// Reads one element of a canonical `oidvector` / `int2vector` literal.
+///
+/// Both vector types use space-separated decimal elements with a zero lower
+/// bound. A negative element can only come from `int2vector`; otherwise the
+/// value is reported as `oid`, the catalog vector this accessor serves.
+fn vector_get<'a>(raw: &str, index: i64) -> Result<Datum<'a>> {
+  let malformed = || Error::TypeMismatch {
+    expected: "anyarray",
+    actual: "text",
+  };
+  if raw.is_empty() {
+    return Ok(Datum::Null);
+  }
+  let mut value_li: Vec<i64> = Vec::new();
+  for token in raw.split(' ') {
+    if token.is_empty() {
+      return Err(malformed());
+    }
+    value_li.push(token.parse::<i64>().map_err(|_| malformed())?);
+  }
+  if value_li.is_empty() {
+    return Ok(Datum::Null);
+  }
+  let Ok(position) = usize::try_from(index) else {
+    return Ok(Datum::Null);
+  };
+  let Some(&value) = value_li.get(position) else {
+    return Ok(Datum::Null);
+  };
+  if value_li.iter().any(|item| *item < 0) {
+    return i16::try_from(value)
+      .map(Datum::Int2)
+      .map_err(|_| malformed());
+  }
+  u32::try_from(value)
+    .map(Datum::Oid)
+    .map_err(|_| malformed())
 }
 
 fn bound_of(datum: Option<Datum<'_>>, default: i64) -> Result<i64> {

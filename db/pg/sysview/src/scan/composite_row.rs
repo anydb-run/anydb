@@ -1,15 +1,14 @@
 //! Composite row types and the array cells used by `pg_proc`.
 
-use anydb_base::{Datum, OwnedDatum, SqlArray, SqlArrayBuilder, SqlType};
-use anydb_plan::TableSnapshot;
+use anydb_base::{Datum, OwnedDatum, SchemaId, SqlArray, SqlArrayBuilder, SqlType};
 
-use super::{MetaSource, Row, Scope};
-use crate::{datum, oid::derived_rel_type, source::schema_pg_oid};
+use super::{MetaSource, Row, Scope, SysContext};
+use crate::{datum, oid::snapshot_oid_map, source::schema_pg_oid};
 
 /// Packs one OID list as an array with an explicit lower bound.
 ///
-/// `pg_proc.proargtypes` is an `oidvector`, whose first element is addressed at
-/// subscript zero, so its synthesized array keeps `lbound = 0`.
+/// `pg_proc.proargtypes` is synthesized as the `oidvector` text form, while the
+/// one-based `proallargtypes` / `protrftypes` arrays keep `lbound = 1`.
 pub(super) fn oid_array(item_li: &[u32], lbound: i32) -> OwnedDatum {
   let Ok(len) = i32::try_from(item_li.len()) else {
     return OwnedDatum::Null;
@@ -35,12 +34,36 @@ pub(super) fn name_array(item_li: &[String]) -> OwnedDatum {
   SqlArray::from_text_slice(&ref_li).map_or(OwnedDatum::Null, OwnedDatum::Array)
 }
 
-/// One composite row type backing a table's `pg_class.reltype`.
-fn composite_type_row(table: &TableSnapshot, oid: u32) -> Row {
+/// Packs one argument-mode list as a single-character array.
+pub(super) fn mode_array(mode_li: &[char]) -> OwnedDatum {
+  if mode_li.is_empty() {
+    return OwnedDatum::Null;
+  }
+  let item_li: Vec<String> = mode_li.iter().map(char::to_string).collect();
+  name_array(&item_li)
+}
+
+/// Renders stored default expressions as the opaque `proargdefaults` node tree.
+pub(super) fn default_tree(default_li: &[String]) -> OwnedDatum {
+  if default_li.is_empty() {
+    return OwnedDatum::Null;
+  }
+  let mut out = String::from("{LIST");
+  for default in default_li {
+    out.push_str(" :item {DEFAULTEXPR :expr ");
+    out.push_str(default);
+    out.push('}');
+  }
+  out.push('}');
+  datum::text(out)
+}
+
+/// One composite row type backing a relation's `pg_class.reltype`.
+fn composite_type_row(name: &str, schema_id: SchemaId, relid: u32, oid: u32) -> Row {
   vec![
     datum::oid(oid),
-    datum::text(table.meta.name.as_str()),
-    datum::oid(schema_pg_oid(table.meta.schema_id)),
+    datum::text(name),
+    datum::oid(schema_pg_oid(schema_id)),
     datum::oid(10),
     datum::int(-1),
     datum::boolean(false),
@@ -49,7 +72,7 @@ fn composite_type_row(table: &TableSnapshot, oid: u32) -> Row {
     datum::boolean(false),
     datum::boolean(true),
     datum::text(","),
-    datum::oid(table.meta.pg_oid),
+    datum::oid(relid),
     datum::oid(0),
     datum::oid(0),
     datum::oid(0),
@@ -72,17 +95,42 @@ fn composite_type_row(table: &TableSnapshot, oid: u32) -> Row {
   ]
 }
 
-/// Every visible table's composite row type in `pg_type`.
-pub(super) fn composite_type_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
+/// Every visible table and view composite row type in `pg_type`.
+///
+/// Introspection clients such as PostgREST resolve rows through
+/// `pg_class.reltype = pg_type.oid` for tables and views alike, so a view must
+/// advertise the same kind of composite row type as a table.
+pub(super) fn composite_type_row_li<S: MetaSource>(
+  source: &S,
+  ctx: &SysContext,
+  scope_li: &[Scope],
+) -> Vec<Row> {
+  let oid_map = snapshot_oid_map(source, ctx);
   let mut row_li = Vec::new();
   for scope in scope_li {
     let mut index = 0;
     while let Some(table) = source.table_at(scope.tenant, scope.db, index) {
-      row_li.push(composite_type_row(
-        &table,
-        derived_rel_type(table.meta.pg_oid),
-      ));
+      if let Some(rel_type) = oid_map.rel_type(table.meta.pg_oid) {
+        row_li.push(composite_type_row(
+          table.meta.name.as_str(),
+          table.meta.schema_id,
+          table.meta.pg_oid,
+          rel_type,
+        ));
+      }
       index += 1;
+    }
+    let mut view_index = 0;
+    while let Some(view) = source.view_at(scope.tenant, scope.db, view_index) {
+      if let Some(rel_type) = oid_map.rel_type(view.view_id) {
+        row_li.push(composite_type_row(
+          view.name.as_str(),
+          view.schema_id,
+          view.view_id,
+          rel_type,
+        ));
+      }
+      view_index += 1;
     }
   }
   row_li
