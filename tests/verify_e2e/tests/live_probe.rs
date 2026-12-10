@@ -202,6 +202,8 @@ fn daemon_config_is_constructible_for_a_loopback_stack() {
       enabled: true,
       plain_listen,
       tls_listen: None,
+      inline_value_max_bytes: 0,
+      gc_batch_size: 0,
     }],
     plain_listen,
     tls_listen: None,

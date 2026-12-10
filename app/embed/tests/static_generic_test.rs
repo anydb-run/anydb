@@ -133,7 +133,8 @@ fn facade_runs_valkey_set_and_get() -> TestResult {
       .expect("valkey bootstrap");
     let auth = ValkeyAuthPlane::<MockTiKvClient>::with_tikv_node(8, store, 1, 0)
       .expect("static generic auth");
-    let server: ValkeyServer<MockTiKvClient> = ValkeyServer::with_auth(auth).with_backend_prefix(
+    let server: ValkeyServer<MockTiKvClient> = ValkeyServer::new_prefix(
+      Rc::new(auth),
       MockTiKvClient::new(cluster, codec),
       keyspace_id,
       "anydb",

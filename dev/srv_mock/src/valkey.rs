@@ -161,13 +161,13 @@ pub(crate) async fn spawn_listener_li(ctx: MockListenerCtx<'_>) -> Result<Vec<Li
 
 /// Builds one server sharing the auth plane, session table and data backend.
 fn build_server(shared: &SharedValkey, prefix: &str, node_id: u64) -> ValkeyServer<MockTiKvClient> {
-  ValkeyServer::from_shared(Rc::clone(&shared.auth))
-    .with_shared_active_table(Rc::clone(&shared.active))
-    .with_backend(
-      shared.mock.client(prefix),
-      ValkeyKeyspace::new(shared.mock.keyspace_id, prefix),
-    )
-    .with_node_id(node_id)
+  ValkeyServer::new(
+    Rc::clone(&shared.auth),
+    shared.mock.client(prefix),
+    ValkeyKeyspace::new(shared.mock.keyspace_id, prefix),
+  )
+  .with_shared_active_table(Rc::clone(&shared.active))
+  .with_node_id(node_id)
 }
 
 /// Serves one bound Valkey listener until shutdown.

@@ -23,6 +23,7 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_proto::{ProtoError, ScramError};
 use anydb_pg_repl::PgReplService;
 use anydb_pg_server::Server;
+use anydb_plan::TableSnapshot;
 use anydb_runtime_mock::MockCdcFeed;
 
 /// Failure raised by one differential integration test.
@@ -346,5 +347,5 @@ pub fn shared_table(spec: SharedTableSpec<'_>) -> anydb_plan::TableSnapshot {
     force_rls: false,
     owner: RoleId::new(1),
   };
-  anydb_plan::TableSnapshot::from_meta(meta)
+  TableSnapshot::from_meta(meta)
 }
