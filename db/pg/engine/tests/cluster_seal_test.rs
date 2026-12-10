@@ -220,7 +220,8 @@ fn cross_node_cancel_signal_aborts_target_backend() -> TestResult {
         .await?;
       assert!(signal.is_some());
 
-      let mut listener = EmbedCancelListener::new(Rc::clone(&node_b));
+      let mut listener =
+        EmbedCancelListener::with_cdc_factory(Rc::clone(&node_b), Some(mock_cdc_factory));
       listener.poll().await?;
       let err = try_exec(&mut sess_b, "SELECT 1")
         .await
@@ -271,7 +272,8 @@ fn cross_node_terminate_marks_the_target_session() -> TestResult {
         )
         .await?;
 
-      let mut listener = EmbedCancelListener::new(Rc::clone(&node_b));
+      let mut listener =
+        EmbedCancelListener::with_cdc_factory(Rc::clone(&node_b), Some(mock_cdc_factory));
       listener.poll().await?;
       assert!(sess_b.is_terminated());
       assert_eq!(listener.take_pid_li(), vec![4242]);

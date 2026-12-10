@@ -476,7 +476,8 @@ fn remote_cancel_aborts_an_in_flight_query() -> TestResult {
             TimeoutBudget::empty(),
           )
           .await?;
-        let mut listener = EmbedCancelListener::new(Rc::clone(&node_b));
+        let mut listener =
+          EmbedCancelListener::with_cdc_factory(Rc::clone(&node_b), Some(mock_cdc_factory));
         listener.poll().await?;
         Ok::<(), Box<dyn error::Error>>(())
       };
@@ -535,7 +536,8 @@ fn remote_terminate_marks_the_session_permanently() -> TestResult {
             TimeoutBudget::empty(),
           )
           .await?;
-        let mut listener = EmbedCancelListener::new(Rc::clone(&node_b));
+        let mut listener =
+          EmbedCancelListener::with_cdc_factory(Rc::clone(&node_b), Some(mock_cdc_factory));
         listener.poll().await?;
         Ok::<(), Box<dyn error::Error>>(())
       };
