@@ -5,20 +5,18 @@
 //! its absolute deadline. Producers wake the owner core through the shared key
 //! inbox, so an idle stream never polls.
 
-use std::time::Instant;
-
 use anydb_kv::KvClient;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  block::{BlockOutcome, await_wake, deadline_of},
-  engine::{TxnCtx, ValkeyQueue, View},
+  block::deadline_of,
+  engine::{TxnCtx, ValkeyQueue},
   error::{Error, Result},
   stream::{
     GroupReadId, PendingMeta, StreamEntry, StreamId, StreamRead, StreamReadId, XReadCfg,
     XReadGroupCfg, add_consumer_delta, check_count,
   },
-  stream_group_store::{GroupRef, shift_count},
+  stream_group_store::{ConsumerTouch, GroupRef, shift_count},
   stream_meta::STREAM_SWEEP_PAGE,
 };
 
@@ -59,40 +57,26 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     }
     let blocking = cfg.block.is_some();
     let deadline = deadline_of(cfg.block);
-    loop {
-      if let Some(read_li) = self.stream_read_any(key_li, &last_id_li, count).await? {
-        return Ok(Some(read_li));
-      }
-      if !blocking || deadline.is_some_and(|at| Instant::now() >= at) {
-        return Ok(None);
-      }
-      let mut guard = self.register_guard(key_li);
-      if let Some(read_li) = self.stream_read_any(key_li, &last_id_li, count).await? {
-        guard.mark_handled();
-        return Ok(Some(read_li));
-      }
-      let Some(mut rx) = guard.take_rx() else {
-        guard.mark_handled();
-        continue;
-      };
-      match await_wake(&mut rx, deadline).await {
-        BlockOutcome::Woken => guard.mark_handled(),
-        BlockOutcome::TimedOut | BlockOutcome::Closed => return Ok(None),
-      }
+    if !blocking {
+      return self.stream_read_any(key_li, &last_id_li, count).await;
     }
+    self
+      .wait_for_key_change(key_li, deadline, async || {
+        self.stream_read_any(key_li, &last_id_li, count).await
+      })
+      .await
   }
 
   /// Resolves the `$` sentinel to one stream tail in its own snapshot.
   async fn stream_tail_id(&self, key: &[u8]) -> Result<StreamId> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let last_id = match self.stream_load_meta(&mut ctx, key).await? {
       Some(meta) => self.stream_state(&meta)?.last_id,
       None => StreamId::ZERO,
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(last_id)
   }
 
@@ -114,34 +98,19 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     }
     let blocking = cfg.block.is_some() && id_li.iter().all(|id| matches!(id, GroupReadId::New));
     let deadline = deadline_of(cfg.block);
-    loop {
-      let consumer_ref = ConsumerRef { group, consumer };
-      if let Some(read_li) = self
+    let consumer_ref = ConsumerRef { group, consumer };
+    if !blocking {
+      return self
         .stream_group_read_any(consumer_ref, key_li, id_li, count, cfg.noack)
-        .await?
-      {
-        return Ok(Some(read_li));
-      }
-      if !blocking || deadline.is_some_and(|at| Instant::now() >= at) {
-        return Ok(None);
-      }
-      let mut guard = self.register_guard(key_li);
-      if let Some(read_li) = self
-        .stream_group_read_any(consumer_ref, key_li, id_li, count, cfg.noack)
-        .await?
-      {
-        guard.mark_handled();
-        return Ok(Some(read_li));
-      }
-      let Some(mut rx) = guard.take_rx() else {
-        guard.mark_handled();
-        continue;
-      };
-      match await_wake(&mut rx, deadline).await {
-        BlockOutcome::Woken => guard.mark_handled(),
-        BlockOutcome::TimedOut | BlockOutcome::Closed => return Ok(None),
-      }
+        .await;
     }
+    self
+      .wait_for_key_change(key_li, deadline, async || {
+        self
+          .stream_group_read_any(consumer_ref, key_li, id_li, count, cfg.noack)
+          .await
+      })
+      .await
   }
 
   async fn stream_read_any(
@@ -150,21 +119,21 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     last_id_li: &[StreamId],
     count: usize,
   ) -> Result<Option<Vec<StreamRead>>> {
+    let txn = self.store.begin_txn().await?;
+    let mut mutation_li = Vec::new();
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
+    // One `BatchGet` loads every metadata row, so reading N keys never turns
+    // into N metadata round trips.
+    let (meta_li, expired_li) = self.store.load_meta_view(&ctx.view(), key_li).await?;
+    self.drop_expired(&expired_li, ctx.mutation_li)?;
     let mut out = Vec::new();
-    for (key, last_id) in key_li.iter().zip(last_id_li) {
-      let txn = self.begin_txn().await?;
-      let view = View(&txn);
-      let mut mutation_li = Vec::new();
-      let mut ctx = TxnCtx::new(&view, &mut mutation_li);
-      let entry_li = match self.stream_load_meta(&mut ctx, key).await? {
-        Some(meta) => {
-          self
-            .stream_read_after(&mut ctx, &meta, *last_id, count)
-            .await?
-        }
-        None => Vec::new(),
+    for ((key, last_id), meta) in key_li.iter().zip(last_id_li).zip(meta_li) {
+      let Some(meta) = meta else {
+        continue;
       };
-      self.finish_txn(txn, mutation_li).await?;
+      let entry_li = self
+        .stream_read_after(&mut ctx, &meta, *last_id, count)
+        .await?;
       if !entry_li.is_empty() {
         out.push(StreamRead {
           key: key.clone(),
@@ -172,6 +141,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         });
       }
     }
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(if out.is_empty() { None } else { Some(out) })
   }
 
@@ -221,10 +191,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     count: usize,
     noack: bool,
   ) -> Result<Vec<StreamEntry>> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(meta) = self.stream_load_meta(&mut ctx, key).await? else {
       return Err(Error::NoGroup);
     };
@@ -234,79 +203,82 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let entry_li = self
       .stream_read_after(&mut ctx, &meta, group_meta.last_id, count)
       .await?;
-    if entry_li.is_empty() {
-      self.finish_txn(txn, mutation_li).await?;
-      return Ok(entry_li);
-    }
     self.stream_share_meta(key, ctx.mutation_li);
-    let now = self.now_ms(ctx.view);
-    let Some(last) = entry_li.last() else {
-      self.finish_txn(txn, mutation_li).await?;
-      return Ok(entry_li);
-    };
+    let now = self.store.now_ms(&ctx.view());
     let group_ref = GroupRef {
-      version: meta.version,
+      version: group_meta.version,
       group,
     };
     let mut delta: HashMap<Vec<u8>, i64> = HashMap::with_capacity(4);
     let mut added = 0_i64;
-    if !noack {
-      for entry in &entry_li {
-        let delivery_cnt = match self
-          .pel_get(&mut ctx, meta.version, group, entry.id)
-          .await?
-        {
-          Some(pending) => {
-            if pending.consumer.as_slice() != consumer {
-              self.pel_delete(
-                &mut ctx,
-                meta.version,
-                group,
-                pending.consumer.as_slice(),
-                entry.id,
-              )?;
-              add_consumer_delta(&mut delta, pending.consumer.as_slice(), -1);
-              add_consumer_delta(&mut delta, consumer, 1);
+    if let Some(last) = entry_li.last() {
+      if !noack {
+        let id_li: Vec<StreamId> = entry_li.iter().map(|entry| entry.id).collect();
+        let pending_li = self
+          .pel_li(&mut ctx, group_meta.version, group, &id_li)
+          .await?;
+        for (entry, pending) in entry_li.iter().zip(pending_li) {
+          let delivery_cnt = match pending {
+            Some(pending) => {
+              if pending.consumer.as_slice() != consumer {
+                self.pel_delete(
+                  &mut ctx,
+                  group_meta.version,
+                  group,
+                  pending.consumer.as_slice(),
+                  entry.id,
+                )?;
+                add_consumer_delta(&mut delta, pending.consumer.as_slice(), -1);
+                add_consumer_delta(&mut delta, consumer, 1);
+              }
+              pending.delivery_cnt.saturating_add(1)
             }
-            pending.delivery_cnt.saturating_add(1)
-          }
-          None => {
-            added = added.saturating_add(1);
-            add_consumer_delta(&mut delta, consumer, 1);
-            1
-          }
-        };
-        let pending = PendingMeta {
-          consumer: consumer.to_vec(),
-          delivery_ms: now,
-          delivery_cnt,
-        };
-        self.pel_store(&mut ctx, group_ref, consumer, entry.id, &pending)?;
+            None => {
+              added = added.saturating_add(1);
+              add_consumer_delta(&mut delta, consumer, 1);
+              1
+            }
+          };
+          let pending = PendingMeta {
+            consumer: consumer.to_vec(),
+            delivery_ms: now,
+            delivery_cnt,
+          };
+          self.pel_store(&mut ctx, group_ref, consumer, entry.id, &pending)?;
+        }
       }
+      group_meta.last_id = last.id;
+      let state = self.stream_state(&meta)?;
+      let delivered = i64::try_from(entry_li.len()).unwrap_or(i64::MAX);
+      group_meta.entries_read = if last.id == state.last_id {
+        i64::try_from(state.entries_added).unwrap_or(i64::MAX)
+      } else {
+        group_meta.entries_read.saturating_add(delivered)
+      };
+      group_meta.pel_cnt = shift_count(group_meta.pel_cnt, added);
     }
-    group_meta.last_id = last.id;
-    let state = self.stream_state(&meta)?;
-    let delivered = i64::try_from(entry_li.len()).unwrap_or(i64::MAX);
-    group_meta.entries_read = if last.id == state.last_id {
-      i64::try_from(state.entries_added).unwrap_or(i64::MAX)
-    } else {
-      group_meta.entries_read.saturating_add(delivered)
-    };
-    group_meta.pel_cnt = shift_count(group_meta.pel_cnt, added);
     let acting = delta.remove(consumer).unwrap_or(0);
-    for (name, value) in &delta {
-      self
-        .consumer_adjust(&mut ctx, meta.version, group, name, *value)
-        .await?;
-    }
+    let delta_li: Vec<(Vec<u8>, i64)> = delta.into_iter().collect();
+    self
+      .consumer_adjust_li(&mut ctx, group_meta.version, group, &delta_li)
+      .await?;
     let created = self
-      .consumer_touch(&mut ctx, group_ref, consumer, now, acting)
+      .consumer_touch(
+        &mut ctx,
+        ConsumerTouch {
+          group: group_ref,
+          consumer,
+          now_ms: now,
+          delta: acting,
+          active: !entry_li.is_empty(),
+        },
+      )
       .await?;
     if created {
       group_meta.consumer_cnt = group_meta.consumer_cnt.saturating_add(1);
     }
     self.group_store(&mut ctx, meta.version, group, &group_meta)?;
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(entry_li)
   }
 
@@ -318,10 +290,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     after: StreamId,
     count: usize,
   ) -> Result<Vec<StreamEntry>> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(meta) = self.stream_load_meta(&mut ctx, key).await? else {
       return Err(Error::NoGroup);
     };
@@ -329,7 +300,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       return Err(Error::NoGroup);
     };
     let group_ref = GroupRef {
-      version: meta.version,
+      version: group_meta.version,
       group,
     };
     self.stream_share_meta(key, ctx.mutation_li);
@@ -350,20 +321,33 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       }
       let page_len = id_li.len();
       let last = *id_li.last().ok_or(Error::CorruptStream)?;
-      let mut full = false;
-      for id in id_li {
-        let Some(pending) = self.pel_get(&mut ctx, meta.version, group, id).await? else {
-          continue;
-        };
-        if pending.consumer.as_slice() != consumer {
-          continue;
+      let pending_li = self
+        .pel_li(&mut ctx, group_meta.version, group, &id_li)
+        .await?;
+      let mut owned_id_li = Vec::with_capacity(id_li.len());
+      for (id, pending) in id_li.iter().zip(pending_li) {
+        if pending.is_some_and(|pending| pending.consumer.as_slice() == consumer) {
+          owned_id_li.push(*id);
         }
-        if let Some(entry) = self.stream_entry_get(&mut ctx, meta.version, id).await? {
-          entry_li.push(entry);
-          if entry_li.len() >= count {
-            full = true;
-            break;
-          }
+      }
+      let entry_page = self
+        .stream_entry_li(&mut ctx, meta.version, &owned_id_li)
+        .await?;
+      let mut full = false;
+      for (id, entry) in owned_id_li.into_iter().zip(entry_page) {
+        // A pending identifier whose entry row is gone is reported as `nil`
+        // with the identifier preserved, and it still spends the count.
+        entry_li.push(match entry {
+          Some(entry) => entry,
+          None => StreamEntry {
+            id,
+            field_li: Vec::new(),
+            deleted: true,
+          },
+        });
+        if entry_li.len() >= count {
+          full = true;
+          break;
         }
       }
       if full || page_len < want {
@@ -371,15 +355,24 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       }
       cursor = last;
     }
-    let now = self.now_ms(ctx.view);
+    let now = self.store.now_ms(&ctx.view());
     let created = self
-      .consumer_touch(&mut ctx, group_ref, consumer, now, 0)
+      .consumer_touch(
+        &mut ctx,
+        ConsumerTouch {
+          group: group_ref,
+          consumer,
+          now_ms: now,
+          delta: 0,
+          active: !entry_li.is_empty(),
+        },
+      )
       .await?;
     if created {
       group_meta.consumer_cnt = group_meta.consumer_cnt.saturating_add(1);
       self.group_store(&mut ctx, meta.version, group, &group_meta)?;
     }
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(entry_li)
   }
 }

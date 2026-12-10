@@ -1,15 +1,14 @@
 use core::cell::Cell;
 
-use anydb_base::{DatabaseId, EngineKind, KeyspaceId, TenantId, Tso};
+use anydb_base::{DatabaseId, KeyspaceId, TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_frame::Frame;
 use anydb_valkey_queue::{
-  KeyWakeInbox, QueueWake, Waiter, WakeInbox, blocking_watch_kind, chunk_key, decode_chunk,
-  decode_i64, encode_chunk, encode_i64, queue_seq_key, stream_watch_kind, watch_cfg,
+  KeyWakeInbox, Waiter, chunk_key, decode_chunk, decode_i64, encode_chunk, encode_i64,
+  queue_seq_key,
 };
 use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key};
 use hio::IoResult;
-use hio_sync::AbortSource;
 
 thread_local! {
   static REMOTE_WAKE_CNT: Cell<u32> = const { Cell::new(0) };
@@ -71,30 +70,7 @@ fn waiter_notifies_exactly_once() {
 }
 
 #[test]
-fn wake_inbox_drains_until_abort() {
-  let inbox = WakeInbox::new();
-  inbox.push(QueueWake {
-    key_hash: [1; 8],
-    waiter: Waiter::new(),
-  });
-  inbox.push(QueueWake {
-    key_hash: [2; 8],
-    waiter: Waiter::new(),
-  });
-  let source = AbortSource::new();
-  let abort = source.token();
-  assert_eq!(inbox.drain(8, &abort), 2);
-  assert!(!inbox.has_pending());
-  inbox.push(QueueWake {
-    key_hash: [3; 8],
-    waiter: Waiter::new(),
-  });
-  source.abort();
-  assert_eq!(inbox.drain(8, &abort), 0);
-}
-
-#[test]
-fn keys_and_watch_cfg_target_valkey() {
+fn chunk_key_targets_valkey_keyspace() {
   let keyspace = ValkeyKeyspace::new(KeyspaceId::new(5).unwrap(), "valkey");
   let key = chunk_key(&keyspace, TenantId::new(1), DatabaseId::new(2), 3, -1);
   let logical = sub_key(
@@ -105,9 +81,6 @@ fn keys_and_watch_cfg_target_valkey() {
     &encode_i64(-1),
   );
   assert_eq!(key, keyspace.pack(&logical));
-  assert_eq!(watch_cfg(Tso::ZERO).engine(), Some(EngineKind::Valkey));
-  assert_eq!(blocking_watch_kind(), WatchKind::BlockingList);
-  assert_eq!(stream_watch_kind(), WatchKind::StreamRead);
   let seq = queue_seq_key(TenantId::new(1), DatabaseId::new(2), 9);
   assert_eq!(seq.seq_id(), 9);
 }

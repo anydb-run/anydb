@@ -9,10 +9,13 @@
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::{ValkeyMeta, ValkeyType};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::I64,
+};
 
 use crate::{
   cfg::{LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE},
-  engine::{TxnCtx, ValkeyQueue, View},
+  engine::{TxnCtx, ValkeyQueue},
   error::{Error, Result},
 };
 
@@ -54,30 +57,36 @@ pub(crate) fn list_check(meta: &ValkeyMeta) -> Result<()> {
   }
 }
 
+/// Fixed big-endian head/tail cursor of one chunked list.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct ListCursorWire {
+  head: I64,
+  tail: I64,
+}
+
 /// Position head and tail of one chunked list.
 pub(crate) fn head_tail(meta: &ValkeyMeta) -> Result<(i64, i64)> {
-  if meta.ext_header.len() != 16 {
+  let (cursor, rest) =
+    ListCursorWire::ref_from_prefix(meta.ext_header.as_slice()).map_err(|_| Error::CorruptList)?;
+  if !rest.is_empty() {
     return Err(Error::CorruptList);
   }
-  let head = raw_i64(meta.ext_header.get(..8).ok_or(Error::CorruptList)?)?;
-  let tail = raw_i64(meta.ext_header.get(8..16).ok_or(Error::CorruptList)?)?;
+  let head = cursor.head.get();
+  let tail = cursor.tail.get();
   if head > tail {
     return Err(Error::CorruptList);
   }
   Ok((head, tail))
 }
 
-fn raw_i64(raw: &[u8]) -> Result<i64> {
-  let arr: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptList)?;
-  Ok(i64::from_be_bytes(arr))
-}
-
 /// Stores the head and tail of one chunked list.
 pub(crate) fn set_head_tail(meta: &mut ValkeyMeta, head: i64, tail: i64) {
-  let mut ext = Vec::with_capacity(16);
-  ext.extend_from_slice(&head.to_be_bytes());
-  ext.extend_from_slice(&tail.to_be_bytes());
-  meta.ext_header = ext;
+  let cursor = ListCursorWire {
+    head: I64::new(head),
+    tail: I64::new(tail),
+  };
+  meta.ext_header = cursor.as_bytes().to_vec();
 }
 
 /// Serialized byte count of one inline list payload.
@@ -89,7 +98,8 @@ pub(crate) fn inline_len(item_li: &[Vec<u8>]) -> usize {
 
 /// Whether one list still fits inline.
 pub(crate) fn inline_fits(item_li: &[Vec<u8>], inline_max: usize, chunk: i64) -> bool {
-  item_li.len() <= usize::try_from(chunk).unwrap_or(0) && inline_len(item_li) <= inline_max
+  // `chunk` comes from `cfg.chunk_item_max`, validated to `1..=64`.
+  item_li.len() <= chunk as usize && inline_len(item_li) <= inline_max
 }
 
 impl<B: KvClient + 'static> ValkeyQueue<B> {
@@ -125,25 +135,23 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
 
   /// `LLEN`: number of live elements.
   pub async fn llen(&self, key: &[u8]) -> Result<u64> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let meta = self.list_load_meta(&mut ctx, key).await?;
     let len = match &meta {
       Some(meta) => self.list_len_view(&mut ctx, meta).await?,
       None => 0,
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(u64::try_from(len).unwrap_or(u64::MAX))
   }
 
   /// `LINDEX`: element at a positive or negative index.
   pub async fn lindex(&self, key: &[u8], index: i64) -> Result<Option<Vec<u8>>> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let meta = self.list_load_meta(&mut ctx, key).await?;
     let out = match &meta {
       None => None,
@@ -155,16 +163,15 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         }
       }
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(out)
   }
 
   /// `LRANGE`: inclusive range with negative index support.
   pub async fn lrange(&self, key: &[u8], start: i64, stop: i64) -> Result<Vec<Vec<u8>>> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let meta = self.list_load_meta(&mut ctx, key).await?;
     let out = match &meta {
       None => Vec::new(),
@@ -176,18 +183,17 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         }
       }
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(out)
   }
 
   /// `LSET`: overwrites one element.
   pub async fn lset(&self, key: &[u8], index: i64, value: &[u8]) -> Result<bool> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(meta) = self.list_load_meta(&mut ctx, key).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+      self.store.finish_txn(txn, mutation_li).await?;
       return Ok(false);
     };
     let len = self.list_len_view(&mut ctx, &meta).await?;
@@ -195,45 +201,38 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       return Err(Error::BadIndex);
     };
     self.list_set(&mut ctx, key, &meta, idx, value).await?;
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(true)
   }
 
   /// `LTRIM`: keeps the inclusive range and discards everything else.
   pub async fn ltrim(&self, key: &[u8], start: i64, stop: i64) -> Result<()> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(meta) = self.list_load_meta(&mut ctx, key).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+      self.store.finish_txn(txn, mutation_li).await?;
       return Ok(());
     };
-    let len = self.list_len_view(&mut ctx, &meta).await?;
-    let item_li = match normalize_range(start, stop, len) {
-      Some((begin, end)) => self.list_read_range(&mut ctx, &meta, begin, end).await?,
-      None => Vec::new(),
-    };
     self
-      .list_rewrite_txn(&mut ctx, key, &meta, &item_li)
+      .list_trim_txn(&mut ctx, key, &meta, start, stop)
       .await?;
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(())
   }
 
   /// `LINSERT`: inserts before or after the first pivot occurrence.
   pub async fn linsert(&self, key: &[u8], before: bool, pivot: &[u8], value: &[u8]) -> Result<i64> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(meta) = self.list_load_meta(&mut ctx, key).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+      self.store.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     };
     let mut item_li = self.list_read_all(&mut ctx, &meta).await?;
     let Some(pos) = item_li.iter().position(|item| item.as_slice() == pivot) else {
-      self.finish_txn(txn, mutation_li).await?;
+      self.store.finish_txn(txn, mutation_li).await?;
       return Ok(-1);
     };
     let at = if before { pos } else { pos + 1 };
@@ -241,19 +240,18 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let len = self
       .list_rewrite_txn(&mut ctx, key, &meta, &item_li)
       .await?;
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     self.dispatch_key(key, 1);
     Ok(i64::try_from(len).unwrap_or(i64::MAX))
   }
 
   /// `LREM`: removes matching elements and returns the removed count.
   pub async fn lrem(&self, key: &[u8], count: i64, element: &[u8]) -> Result<u64> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(meta) = self.list_load_meta(&mut ctx, key).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+      self.store.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     };
     let item_li = self.list_read_all(&mut ctx, &meta).await?;
@@ -261,7 +259,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     self
       .list_rewrite_txn(&mut ctx, key, &meta, &removed.item_li)
       .await?;
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(removed.cnt)
   }
 
@@ -277,16 +275,15 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if rank == 0 {
       return Err(Error::BadOption);
     }
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(meta) = self.list_load_meta(&mut ctx, key).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+      self.store.finish_txn(txn, mutation_li).await?;
       return Ok(Vec::new());
     };
     let item_li = self.list_read_all(&mut ctx, &meta).await?;
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(lpos_scan(&item_li, element, rank, count, maxlen))
   }
 
@@ -298,27 +295,26 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     from_left: bool,
     to_left: bool,
   ) -> Result<Option<Vec<u8>>> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let key_li = if src == dst {
       vec![src.to_vec()]
     } else {
       vec![src.to_vec(), dst.to_vec()]
     };
-    let (meta_li, expired_li) = self.load_meta_view(ctx.view, &key_li).await?;
+    let (meta_li, expired_li) = self.store.load_meta_view(&ctx.view(), &key_li).await?;
     self.drop_expired(&expired_li, ctx.mutation_li)?;
     let src_meta = meta_li.first().cloned().flatten();
     let dst_meta = meta_li.get(1).cloned().flatten();
     let Some(src_meta) = src_meta else {
-      self.finish_txn(txn, mutation_li).await?;
+      self.store.finish_txn(txn, mutation_li).await?;
       return Ok(None);
     };
     list_check(&src_meta)?;
     let mut src_item_li = self.list_read_all(&mut ctx, &src_meta).await?;
     if src_item_li.is_empty() {
-      self.finish_txn(txn, mutation_li).await?;
+      self.store.finish_txn(txn, mutation_li).await?;
       return Ok(None);
     }
     let item = if from_left {
@@ -349,7 +345,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         .list_store_txn(&mut ctx, dst, dst_meta.as_ref(), &dst_item_li)
         .await?;
     }
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     self.dispatch_key(dst, 1);
     Ok(Some(item))
   }

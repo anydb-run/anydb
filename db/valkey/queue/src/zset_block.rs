@@ -6,13 +6,13 @@
 //! Valkey engine. A sorted set populated through any `ValkeyStore` path can be
 //! popped here without a format conversion.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::{ZAddCfg, ZItem, zset_sortable_decode, zset_sortable_encode};
 
 use crate::{
-  block::{BlockOutcome, await_wake, deadline_of},
+  block::deadline_of,
   engine::ValkeyQueue,
   error::{Error, Result},
 };
@@ -113,27 +113,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     timeout: Option<Duration>,
   ) -> Result<Option<ZSetPop>> {
     let deadline = deadline_of(timeout);
-    loop {
-      if let Some(pop) = self.zset_pop_any(key_li, min, count).await? {
-        return Ok(Some(pop));
-      }
-      if deadline.is_some_and(|at| Instant::now() >= at) {
-        return Ok(None);
-      }
-      let mut guard = self.register_guard(key_li);
-      if let Some(pop) = self.zset_pop_any(key_li, min, count).await? {
-        guard.mark_handled();
-        return Ok(Some(pop));
-      }
-      let Some(mut rx) = guard.take_rx() else {
-        guard.mark_handled();
-        continue;
-      };
-      match await_wake(&mut rx, deadline).await {
-        BlockOutcome::Woken => guard.mark_handled(),
-        BlockOutcome::TimedOut | BlockOutcome::Closed => return Ok(None),
-      }
-    }
+    self
+      .wait_for_key_change(key_li, deadline, async || {
+        self.zset_pop_any(key_li, min, count).await
+      })
+      .await
   }
 
   async fn zset_pop_any(

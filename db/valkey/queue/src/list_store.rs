@@ -16,7 +16,7 @@ use crate::{
   chunk::{
     ListChunk, decode_inline_item_li, decode_list_chunk, encode_inline_item_li, encode_list_chunk,
   },
-  engine::{TxnCtx, ValkeyQueue, View},
+  engine::{TxnCtx, ValkeyQueue},
   error::{Error, Result},
   list::{ListPop, ListSide, head_tail, inline_fits, list_check, set_head_tail},
 };
@@ -28,10 +28,13 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Loads one list metadata row and drops it when it already expired.
   pub(crate) async fn list_load_meta(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     key: &[u8],
   ) -> Result<Option<ValkeyMeta>> {
-    let (mut meta_li, expired_li) = self.load_meta_view(ctx.view, &[key.to_vec()]).await?;
+    let (mut meta_li, expired_li) = self
+      .store
+      .load_meta_view(&ctx.view(), &[key.to_vec()])
+      .await?;
     self.drop_expired(&expired_li, ctx.mutation_li)?;
     let meta = meta_li.pop().flatten();
     if let Some(meta) = &meta {
@@ -43,7 +46,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Number of live elements under the stored encoding.
   pub(crate) async fn list_len_view(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     meta: &ValkeyMeta,
   ) -> Result<usize> {
     match meta.encoding_tag() {
@@ -61,7 +64,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads every live element of one list.
   pub(crate) async fn list_read_all(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     meta: &ValkeyMeta,
   ) -> Result<Vec<Vec<u8>>> {
     match meta.encoding_tag() {
@@ -78,7 +81,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads positions `[begin, end)` of one list.
   pub(crate) async fn list_read_range(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     meta: &ValkeyMeta,
     begin: usize,
     end: usize,
@@ -109,7 +112,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads one position of one list.
   pub(crate) async fn list_get(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     meta: &ValkeyMeta,
     index: usize,
   ) -> Result<Option<Vec<u8>>> {
@@ -130,7 +133,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Overwrites one position.
   pub(crate) async fn list_set(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     key: &[u8],
     meta: &ValkeyMeta,
     index: usize,
@@ -141,13 +144,22 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         let mut item_li = decode_inline_item_li(&meta.ext_header)?;
         let slot = item_li.get_mut(index).ok_or(Error::BadIndex)?;
         *slot = value.to_vec();
+        // A larger replacement can push the payload past the inline ceiling;
+        // migrate to chunk rows instead of writing an oversized metadata row.
+        if !inline_fits(&item_li, self.cfg.inline_max_bytes, self.chunk()) {
+          return self
+            .list_rewrite_txn(ctx, key, meta, &item_li)
+            .await
+            .map(|_| ());
+        }
         let mut next = meta.clone();
         next.kind = ValkeyType::List;
         next.encoding = LIST_ENC_INLINE;
         next.len_mode = 0;
         next.exact_len = i64::try_from(item_li.len()).map_err(|_| Error::BadCount)?;
         next.ext_header = encode_inline_item_li(&item_li)?;
-        self.push_meta(key, &next, ctx.mutation_li)
+        self.store.push_meta(key, &next, ctx.mutation_li)?;
+        Ok(())
       }
       LIST_ENC_CHUNKED => {
         let (head, _tail) = head_tail(meta)?;
@@ -167,7 +179,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
           .and_then(|off| chunk.item_li.get_mut(off))
           .ok_or(Error::CorruptList)?;
         *slot = value.to_vec();
-        self.share_meta(key, ctx.mutation_li);
+        self.store.share_meta(key, ctx.mutation_li);
         self.list_write_chunk(ctx, meta.version, seq, &chunk)
       }
       LIST_ENC_AUTOID => {
@@ -184,7 +196,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Rewrites a list under the best fitting encoding.
   pub(crate) async fn list_rewrite_txn(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     key: &[u8],
     old: &ValkeyMeta,
     item_li: &[Vec<u8>],
@@ -195,7 +207,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Creates or rewrites a list from an optional previous container.
   pub(crate) async fn list_store_txn(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     key: &[u8],
     old: Option<&ValkeyMeta>,
     item_li: &[Vec<u8>],
@@ -203,7 +215,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let len = item_li.len();
     if len == 0 {
       if let Some(old) = old {
-        self.push_drop(key, old, ctx.mutation_li)?;
+        self.store.push_drop(key, old, ctx.mutation_li)?;
       }
       return Ok(0);
     }
@@ -226,22 +238,22 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         next.len_mode = 0;
         next.exact_len = i64::try_from(len).map_err(|_| Error::BadCount)?;
         next.ext_header = ext_header;
-        self.push_meta(key, &next, ctx.mutation_li)?;
+        self.store.push_meta(key, &next, ctx.mutation_li)?;
         return Ok(len);
       }
-      let version = self.next_version(old).await?;
+      let version = self.store.next_version(ctx.txn, old).await?;
       let mut meta = ValkeyMeta::new(ValkeyType::List, version);
       meta.expire_at_ms = expire_at_ms;
       meta.encoding = LIST_ENC_INLINE;
       meta.exact_len = i64::try_from(len).map_err(|_| Error::BadCount)?;
       meta.ext_header = ext_header;
-      self.push_meta(key, &meta, ctx.mutation_li)?;
+      self.store.push_meta(key, &meta, ctx.mutation_li)?;
       if let Some(old) = old {
-        self.push_gc(old, ctx.mutation_li)?;
+        self.push_version_gc(old, self.gc_ms(ctx), ctx.mutation_li)?;
       }
       return Ok(len);
     }
-    let version = self.next_version(old).await?;
+    let version = self.store.next_version(ctx.txn, old).await?;
     let mut meta = ValkeyMeta::new(ValkeyType::List, version);
     meta.expire_at_ms = expire_at_ms;
     meta.encoding = LIST_ENC_CHUNKED;
@@ -252,9 +264,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       i64::try_from(len).map_err(|_| Error::BadCount)?,
     );
     self.write_chunk_li(ctx, version, item_li)?;
-    self.push_meta(key, &meta, ctx.mutation_li)?;
+    self.store.push_meta(key, &meta, ctx.mutation_li)?;
     if let Some(old) = old {
-      self.push_gc(old, ctx.mutation_li)?;
+      self.push_version_gc(old, self.gc_ms(ctx), ctx.mutation_li)?;
     }
     Ok(len)
   }
@@ -262,20 +274,20 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Rewrites an AutoID list without leaving the lock-free append mode.
   async fn list_rewrite_autoid_txn(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     key: &[u8],
     old: &ValkeyMeta,
     item_li: &[Vec<u8>],
   ) -> Result<usize> {
     let len = item_li.len();
-    let version = self.next_version(Some(old)).await?;
+    let version = self.store.next_version(ctx.txn, Some(old)).await?;
     let mut meta = ValkeyMeta::new(ValkeyType::List, version);
     meta.expire_at_ms = old.expire_at_ms;
     meta.encoding = LIST_ENC_AUTOID;
     meta.len_mode = LIST_LEN_MODE_SHARDED;
     meta.exact_len = -1;
-    self.push_meta(key, &meta, ctx.mutation_li)?;
-    self.push_gc(old, ctx.mutation_li)?;
+    self.store.push_meta(key, &meta, ctx.mutation_li)?;
+    self.push_version_gc(old, self.gc_ms(ctx), ctx.mutation_li)?;
     self
       .auto_push_txn(ctx, key, &meta, ListSide::Right, item_li)
       .await?;
@@ -296,14 +308,13 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if item_li.is_empty() {
       return self.llen(key).await;
     }
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let meta = self.list_load_meta(&mut ctx, key).await?;
     let len = match meta {
       None if only_existing => {
-        self.finish_txn(txn, mutation_li).await?;
+        self.store.finish_txn(txn, mutation_li).await?;
         return Ok(0);
       }
       None => {
@@ -338,7 +349,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         _ => return Err(Error::CorruptList),
       },
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     self.dispatch_key(key, item_li.len());
     Ok(u64::try_from(len).unwrap_or(u64::MAX))
   }
@@ -346,7 +357,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Appends or prepends to an inline or chunked list.
   async fn list_push_existing_txn(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     key: &[u8],
     meta: &ValkeyMeta,
     side: ListSide,
@@ -365,7 +376,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
 
   async fn list_push_chunked_txn(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     key: &[u8],
     meta: &ValkeyMeta,
     side: ListSide,
@@ -394,7 +405,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     next.kind = ValkeyType::List;
     next.exact_len = span;
     set_head_tail(&mut next, new_head, new_tail);
-    self.push_meta(key, &next, ctx.mutation_li)?;
+    self.store.push_meta(key, &next, ctx.mutation_li)?;
     Ok(usize::try_from(span).unwrap_or(usize::MAX))
   }
 
@@ -408,12 +419,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if count == 0 {
       return Ok(Vec::new());
     }
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(meta) = self.list_load_meta(&mut ctx, key).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+      self.store.finish_txn(txn, mutation_li).await?;
       return Ok(Vec::new());
     };
     let take = usize::try_from(count).unwrap_or(usize::MAX);
@@ -430,12 +440,12 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
           popped
         };
         if rest_item_li.is_empty() {
-          self.push_drop(key, &meta, ctx.mutation_li)?;
+          self.store.push_drop(key, &meta, ctx.mutation_li)?;
         } else {
           let mut next = meta.clone();
           next.exact_len = i64::try_from(rest_item_li.len()).map_err(|_| Error::BadCount)?;
           next.ext_header = encode_inline_item_li(&rest_item_li)?;
-          self.push_meta(key, &next, ctx.mutation_li)?;
+          self.store.push_meta(key, &next, ctx.mutation_li)?;
         }
         out
       }
@@ -447,7 +457,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       LIST_ENC_AUTOID => self.auto_pop_txn(&mut ctx, key, &meta, side, take).await?,
       _ => return Err(Error::CorruptList),
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(out)
   }
 
@@ -472,7 +482,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
 
   async fn list_pop_chunked(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     key: &[u8],
     meta: &ValkeyMeta,
     side: ListSide,
@@ -525,13 +535,13 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       }
     }
     if head >= tail {
-      self.push_drop(key, meta, ctx.mutation_li)?;
+      self.store.push_drop(key, meta, ctx.mutation_li)?;
     } else {
       let span = tail.checked_sub(head).ok_or(Error::CorruptList)?;
       let mut next = meta.clone();
       next.exact_len = span;
       set_head_tail(&mut next, head, tail);
-      self.push_meta(key, &next, ctx.mutation_li)?;
+      self.store.push_meta(key, &next, ctx.mutation_li)?;
     }
     Ok(out)
   }
@@ -539,7 +549,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads absolute positions `[begin, end)` of a chunked list.
   async fn list_read_range_i64(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     meta: &ValkeyMeta,
     begin: i64,
     end: i64,
@@ -554,14 +564,14 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let mut seq = first_seq;
     while seq <= last_seq {
       key_li.push(list_chunk_key(
-        self.tenant_id,
-        self.db_id,
+        self.tenant_id(),
+        self.db_id(),
         meta.version,
         seq,
       ));
       seq += 1;
     }
-    let value_li = self.view_get_li(ctx.view, key_li).await?;
+    let value_li = self.store.view_get_li(&ctx.view(), key_li).await?;
     let mut out = Vec::new();
     for (offset, value) in value_li.into_iter().enumerate() {
       let seq = first_seq + i64::try_from(offset).map_err(|_| Error::CorruptList)?;
@@ -584,7 +594,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads one absolute position through a chunk row.
   async fn list_chunk_get(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     pos: i64,
   ) -> Result<Option<Vec<u8>>> {
@@ -602,7 +612,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
 
   async fn list_rpush_chunk_li(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     tail: i64,
     item_li: &[Vec<u8>],
@@ -638,7 +648,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
 
   async fn list_lpush_chunk_li(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     head: i64,
     item_li: &[Vec<u8>],
@@ -692,14 +702,14 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     Ok(())
   }
 
-  async fn list_read_chunk(
+  pub(crate) async fn list_read_chunk(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     seq: i64,
   ) -> Result<Option<ListChunk>> {
-    let key = list_chunk_key(self.tenant_id, self.db_id, version, seq);
-    let mut value_li = self.view_get_li(ctx.view, vec![key]).await?;
+    let key = list_chunk_key(self.tenant_id(), self.db_id(), version, seq);
+    let mut value_li = self.store.view_get_li(&ctx.view(), vec![key]).await?;
     match value_li.pop().flatten() {
       Some(raw) => Ok(Some(decode_list_chunk(&raw)?)),
       None => Ok(None),
@@ -708,25 +718,25 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
 
   pub(crate) fn list_write_chunk(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     seq: i64,
     chunk: &ListChunk,
   ) -> Result<()> {
-    let key = list_chunk_key(self.tenant_id, self.db_id, version, seq);
+    let key = list_chunk_key(self.tenant_id(), self.db_id(), version, seq);
     let raw = encode_list_chunk(chunk)?;
     ctx.mutation_li.push(MutationEntry::put(&key, &raw));
     Ok(())
   }
 
-  pub(crate) fn list_delete_chunk(&self, ctx: &mut TxnCtx<'_, '_, B>, version: u64, seq: i64) {
-    let key = list_chunk_key(self.tenant_id, self.db_id, version, seq);
+  pub(crate) fn list_delete_chunk(&self, ctx: &mut TxnCtx<'_, B>, version: u64, seq: i64) {
+    let key = list_chunk_key(self.tenant_id(), self.db_id(), version, seq);
     ctx.mutation_li.push(MutationEntry::delete(&key));
   }
 
   fn write_chunk_li(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     item_li: &[Vec<u8>],
   ) -> Result<()> {

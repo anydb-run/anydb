@@ -4,12 +4,12 @@
 //! registers one waiter per key, re-checks once to close the lost-wake window,
 //! then awaits the one-shot wake raced against its absolute client deadline.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anydb_kv::KvClient;
 
 use crate::{
-  block::{BlockOutcome, await_wake, deadline_of},
+  block::deadline_of,
   engine::ValkeyQueue,
   error::{Error, Result},
   list::{ListPop, ListSide},
@@ -51,29 +51,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       ListSide::Right
     };
     let deadline = deadline_of(timeout);
-    loop {
-      if let Some(pop) = self.list_pop_any(key_li, side, count).await? {
-        return Ok(Some(pop));
-      }
-      if deadline.is_some_and(|at| Instant::now() >= at) {
-        return Ok(None);
-      }
-      let mut guard = self.register_guard(key_li);
-      if let Some(pop) = self.list_pop_any(key_li, side, count).await? {
-        guard.mark_handled();
-        return Ok(Some(pop));
-      }
-      let Some(mut rx) = guard.take_rx() else {
-        // The entry was dispatched between the recheck and this take; retry
-        // the pop instead of reporting a spurious timeout.
-        guard.mark_handled();
-        continue;
-      };
-      match await_wake(&mut rx, deadline).await {
-        BlockOutcome::Woken => guard.mark_handled(),
-        BlockOutcome::TimedOut | BlockOutcome::Closed => return Ok(None),
-      }
-    }
+    self
+      .wait_for_key_change(key_li, deadline, async || {
+        self.list_pop_any(key_li, side, count).await
+      })
+      .await
   }
 
   /// `BLMOVE`: blocks on the source list, then moves one element.
@@ -87,29 +69,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   ) -> Result<Option<Vec<u8>>> {
     let deadline = deadline_of(timeout);
     let key_li = [src.to_vec()];
-    loop {
-      if let Some(item) = self.lmove(src, dst, from_left, to_left).await? {
-        return Ok(Some(item));
-      }
-      if deadline.is_some_and(|at| Instant::now() >= at) {
-        return Ok(None);
-      }
-      let mut guard = self.register_guard(&key_li);
-      if let Some(item) = self.lmove(src, dst, from_left, to_left).await? {
-        guard.mark_handled();
-        return Ok(Some(item));
-      }
-      let Some(mut rx) = guard.take_rx() else {
-        // The entry was dispatched between the recheck and this take; retry
-        // the pop instead of reporting a spurious timeout.
-        guard.mark_handled();
-        continue;
-      };
-      match await_wake(&mut rx, deadline).await {
-        BlockOutcome::Woken => guard.mark_handled(),
-        BlockOutcome::TimedOut | BlockOutcome::Closed => return Ok(None),
-      }
-    }
+    self
+      .wait_for_key_change(&key_li, deadline, async || {
+        self.lmove(src, dst, from_left, to_left).await
+      })
+      .await
   }
 
   async fn list_block_pop(
@@ -119,28 +83,10 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     timeout: Option<Duration>,
   ) -> Result<Option<ListPop>> {
     let deadline = deadline_of(timeout);
-    loop {
-      if let Some(pop) = self.list_pop_any(key_li, side, 1).await? {
-        return Ok(Some(pop));
-      }
-      if deadline.is_some_and(|at| Instant::now() >= at) {
-        return Ok(None);
-      }
-      let mut guard = self.register_guard(key_li);
-      if let Some(pop) = self.list_pop_any(key_li, side, 1).await? {
-        guard.mark_handled();
-        return Ok(Some(pop));
-      }
-      let Some(mut rx) = guard.take_rx() else {
-        // The entry was dispatched between the recheck and this take; retry
-        // the pop instead of reporting a spurious timeout.
-        guard.mark_handled();
-        continue;
-      };
-      match await_wake(&mut rx, deadline).await {
-        BlockOutcome::Woken => guard.mark_handled(),
-        BlockOutcome::TimedOut | BlockOutcome::Closed => return Ok(None),
-      }
-    }
+    self
+      .wait_for_key_change(key_li, deadline, async || {
+        self.list_pop_any(key_li, side, 1).await
+      })
+      .await
   }
 }

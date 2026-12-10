@@ -35,10 +35,13 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Loads one stream metadata row and drops it when it already expired.
   pub(crate) async fn stream_load_meta(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     key: &[u8],
   ) -> Result<Option<ValkeyMeta>> {
-    let (mut meta_li, expired_li) = self.load_meta_view(ctx.view, &[key.to_vec()]).await?;
+    let (mut meta_li, expired_li) = self
+      .store
+      .load_meta_view(&ctx.view(), &[key.to_vec()])
+      .await?;
     self.drop_expired(&expired_li, ctx.mutation_li)?;
     let meta = meta_li.pop().flatten();
     if let Some(meta) = &meta {
@@ -80,7 +83,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads one half-open entry range in stream or reverse order.
   pub(crate) async fn stream_entry_list(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     range: &ByteRange,
     count: usize,
@@ -93,11 +96,14 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     };
     let (begin, end) = range;
     let pair_li = if reverse {
-      self.view_scan_reverse(ctx.view, begin, end, limit).await?
+      self
+        .store
+        .view_scan_reverse(&ctx.view(), begin, end, limit)
+        .await?
     } else {
-      self.view_scan(ctx.view, begin, end, limit).await?
+      self.store.view_scan(&ctx.view(), begin, end, limit).await?
     };
-    let prefix_len = entry_low(self.tenant_id, self.db_id, version).len();
+    let prefix_len = entry_low(self.tenant_id(), self.db_id(), version).len();
     let mut out = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
       let payload = key.get(prefix_len..).ok_or(Error::CorruptStream)?;
@@ -105,26 +111,46 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       out.push(StreamEntry {
         id,
         field_li: decode_chunk(&raw)?,
+        deleted: false,
       });
     }
     Ok(out)
   }
 
-  /// Reads the identifiers of the oldest entries without decoding payloads.
-  pub(crate) async fn stream_id_window(
+  /// Reads one identifier page strictly after `after`.
+  ///
+  /// A trimmed page is invisible to the transaction snapshot, so the caller
+  /// advances the cursor to the last deleted identifier instead of rescanning
+  /// rows this command already buffered a delete for.
+  async fn stream_id_window_after(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
+    after: Option<StreamId>,
     count: usize,
   ) -> Result<Vec<StreamId>> {
     if count == 0 {
       return Ok(Vec::new());
     }
-    let begin = entry_low(self.tenant_id, self.db_id, version);
-    let end = entry_high(self.tenant_id, self.db_id, version);
+    let begin = match after {
+      Some(id) => entry_key(
+        self.tenant_id(),
+        self.db_id(),
+        version,
+        id.succ().ok_or(Error::InvalidId)?,
+      ),
+      None => entry_low(self.tenant_id(), self.db_id(), version),
+    };
+    let end = entry_high(self.tenant_id(), self.db_id(), version);
+    if begin >= end {
+      return Ok(Vec::new());
+    }
     let limit = u32::try_from(count).unwrap_or(u32::MAX);
-    let pair_li = self.view_scan(ctx.view, &begin, &end, limit).await?;
-    let prefix_len = begin.len();
+    let pair_li = self
+      .store
+      .view_scan(&ctx.view(), &begin, &end, limit)
+      .await?;
+    let prefix_len = entry_low(self.tenant_id(), self.db_id(), version).len();
     let mut out = Vec::with_capacity(pair_li.len());
     for (key, _) in pair_li {
       let id = StreamId::decode(key.get(prefix_len..).ok_or(Error::CorruptStream)?)?;
@@ -136,7 +162,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads entries after one identifier in ascending order.
   pub(crate) async fn stream_read_after(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     meta: &ValkeyMeta,
     after: StreamId,
     count: usize,
@@ -144,8 +170,8 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let Some(next) = after.succ() else {
       return Ok(Vec::new());
     };
-    let begin = entry_key(self.tenant_id, self.db_id, meta.version, next);
-    let end = entry_high(self.tenant_id, self.db_id, meta.version);
+    let begin = entry_key(self.tenant_id(), self.db_id(), meta.version, next);
+    let end = entry_high(self.tenant_id(), self.db_id(), meta.version);
     self
       .stream_entry_list(ctx, meta.version, &(begin, end), count, false)
       .await
@@ -154,11 +180,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads the oldest live entry.
   pub(crate) async fn stream_first_entry(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
   ) -> Result<Option<StreamEntry>> {
-    let begin = entry_low(self.tenant_id, self.db_id, version);
-    let end = entry_high(self.tenant_id, self.db_id, version);
+    let begin = entry_low(self.tenant_id(), self.db_id(), version);
+    let end = entry_high(self.tenant_id(), self.db_id(), version);
     let mut entry_li = self
       .stream_entry_list(ctx, version, &(begin, end), 1, false)
       .await?;
@@ -168,127 +194,171 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads the newest live entry.
   pub(crate) async fn stream_last_entry(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
   ) -> Result<Option<StreamEntry>> {
-    let begin = entry_low(self.tenant_id, self.db_id, version);
-    let end = entry_high(self.tenant_id, self.db_id, version);
+    let begin = entry_low(self.tenant_id(), self.db_id(), version);
+    let end = entry_high(self.tenant_id(), self.db_id(), version);
     let mut entry_li = self
       .stream_entry_list(ctx, version, &(begin, end), 1, true)
       .await?;
     Ok(entry_li.pop())
   }
 
-  /// Reads one live entry by identifier.
-  pub(crate) async fn stream_entry_get(
+  /// Reads a batch of live entries in one `BatchGet`.
+  ///
+  /// A missing entry becomes `None`, so a pending history reader can report a
+  /// deleted identifier as `nil` instead of doing one round trip per id.
+  pub(crate) async fn stream_entry_li(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
-    id: StreamId,
-  ) -> Result<Option<StreamEntry>> {
-    let key = entry_key(self.tenant_id, self.db_id, version, id);
-    let mut value_li = self.view_get_li(ctx.view, vec![key]).await?;
-    match value_li.pop().flatten() {
-      Some(raw) => Ok(Some(StreamEntry {
-        id,
-        field_li: decode_chunk(&raw)?,
-      })),
-      None => Ok(None),
+    id_li: &[StreamId],
+  ) -> Result<Vec<Option<StreamEntry>>> {
+    if id_li.is_empty() {
+      return Ok(Vec::new());
     }
+    let key_li: Vec<Vec<u8>> = id_li
+      .iter()
+      .map(|id| entry_key(self.tenant_id(), self.db_id(), version, *id))
+      .collect();
+    let value_li = self.store.view_get_li(&ctx.view(), key_li).await?;
+    value_li
+      .into_iter()
+      .zip(id_li)
+      .map(|(raw, id)| match raw {
+        Some(raw) => Ok(Some(StreamEntry {
+          id: *id,
+          field_li: decode_chunk(&raw)?,
+          deleted: false,
+        })),
+        None => Ok(None),
+      })
+      .collect()
   }
 
   /// Appends one entry row.
   pub(crate) fn stream_add_entry(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     id: StreamId,
     field_li: &[Vec<u8>],
   ) -> Result<()> {
-    let key = entry_key(self.tenant_id, self.db_id, version, id);
+    let key = entry_key(self.tenant_id(), self.db_id(), version, id);
     let raw = encode_chunk(field_li)?;
     ctx.mutation_li.push(MutationEntry::put(&key, &raw));
     Ok(())
   }
 
   /// Deletes one entry row.
-  pub(crate) fn stream_delete_entry(
-    &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
-    version: u64,
-    id: StreamId,
-  ) {
-    let key = entry_key(self.tenant_id, self.db_id, version, id);
+  pub(crate) fn stream_delete_entry(&self, ctx: &mut TxnCtx<'_, B>, version: u64, id: StreamId) {
+    let key = entry_key(self.tenant_id(), self.db_id(), version, id);
     ctx.mutation_li.push(MutationEntry::delete(&key));
   }
 
-  /// Trims one stream and reports how much of the work window it spent.
+  /// Trims one stream under the criterion of `cfg`.
   ///
-  /// The scan reads at most one work window of oldest rows, so a trimming
-  /// command never turns into an unbounded sweep of a 100M-entry stream.
+  /// An exact trim keeps scanning pages until the criterion is met, so it can
+  /// remove a stream far larger than one work window; only approximate mode
+  /// spends the explicit `LIMIT` budget.
   pub(crate) async fn stream_trim(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     meta: &mut ValkeyMeta,
     cfg: &TrimCfg,
   ) -> Result<TrimOutcome> {
-    let work = trim_work(cfg)?;
-    if work == 0 {
-      return Ok(TrimOutcome {
-        removed: 0,
-        exhausted: false,
-      });
-    }
-    let live = u64::try_from(meta.exact_len).unwrap_or(0);
-    let take = match cfg.by {
-      TrimBy::MaxLen(max) => {
-        let need = live.saturating_sub(max);
-        usize::try_from(need).unwrap_or(usize::MAX).min(work)
-      }
-      TrimBy::MinId(_) => work,
+    let live = u64::try_from(meta.exact_len).map_err(|_| Error::CorruptStream)?;
+    let target = match cfg.by {
+      TrimBy::MaxLen(max) => Some(live.saturating_sub(max)),
+      TrimBy::MinId(_) => None,
     };
-    if take == 0 {
+    if target == Some(0) {
       return Ok(TrimOutcome {
         removed: 0,
         exhausted: false,
       });
     }
-    let id_li = self.stream_id_window(ctx, meta.version, take).await?;
+    let mut budget = match (cfg.approx, cfg.limit) {
+      (false, None) => usize::MAX,
+      (false, Some(_)) => return Err(Error::BadOption),
+      (true, limit) => limit.map_or(STREAM_TRIM_WORK_MAX, |limit| {
+        limit.min(STREAM_TRIM_WORK_MAX)
+      }),
+    };
+    if budget == 0 {
+      return Ok(TrimOutcome {
+        removed: 0,
+        exhausted: false,
+      });
+    }
     let mut state = self.stream_state(meta)?;
     let mut removed = 0_u64;
-    for id in id_li {
-      let remove = match cfg.by {
-        TrimBy::MaxLen(max) => u64::try_from(meta.exact_len).is_ok_and(|live| live > max),
-        TrimBy::MinId(min) => id < min,
-      };
-      if !remove {
+    let mut cursor = None;
+    let mut exhausted = false;
+    loop {
+      let page = budget.min(usize::try_from(STREAM_SWEEP_PAGE).unwrap_or(usize::MAX));
+      let id_li = self
+        .stream_id_window_after(ctx, meta.version, cursor, page)
+        .await?;
+      if id_li.is_empty() {
         break;
       }
-      self.stream_delete_entry(ctx, meta.version, id);
-      meta.exact_len = meta.exact_len.saturating_sub(1);
-      if state.max_deleted_id < id {
-        state.max_deleted_id = id;
+      let page_len = id_li.len();
+      let mut removed_page = 0_usize;
+      for id in id_li {
+        let remove = match cfg.by {
+          TrimBy::MaxLen(max) => u64::try_from(meta.exact_len).is_ok_and(|live| live > max),
+          TrimBy::MinId(min) => id < min,
+        };
+        if !remove {
+          break;
+        }
+        self.stream_delete_entry(ctx, meta.version, id);
+        meta.exact_len = meta.exact_len.saturating_sub(1);
+        if state.max_deleted_id < id {
+          state.max_deleted_id = id;
+        }
+        removed = removed.saturating_add(1);
+        removed_page = removed_page.saturating_add(1);
+        budget = budget.saturating_sub(1);
+        cursor = Some(id);
+        if target.is_some_and(|target| removed >= target) {
+          self.stream_set_state(meta, &state);
+          return Ok(TrimOutcome {
+            removed,
+            exhausted: false,
+          });
+        }
+        if budget == 0 {
+          exhausted = true;
+          break;
+        }
       }
-      removed = removed.saturating_add(1);
+      if removed_page < page_len || exhausted {
+        break;
+      }
     }
     self.stream_set_state(meta, &state);
-    let exhausted = removed == u64::try_from(take).unwrap_or(u64::MAX);
     Ok(TrimOutcome { removed, exhausted })
   }
 
   /// Reads the smallest or largest pending identifier of one group.
   pub(crate) async fn stream_pel_edge(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     group: &[u8],
     reverse: bool,
   ) -> Result<Option<StreamId>> {
-    let (begin, end) = pel_range(self.tenant_id, self.db_id, version, group)?;
+    let (begin, end) = pel_range(self.tenant_id(), self.db_id(), version, group)?;
     let pair_li = if reverse {
-      self.view_scan_reverse(ctx.view, &begin, &end, 1).await?
+      self
+        .store
+        .view_scan_reverse(&ctx.view(), &begin, &end, 1)
+        .await?
     } else {
-      self.view_scan(ctx.view, &begin, &end, 1).await?
+      self.store.view_scan(&ctx.view(), &begin, &end, 1).await?
     };
     match pair_li.first() {
       Some((key, _)) => Ok(Some(id_of_pending_key(key)?)),
@@ -299,12 +369,12 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads one group metadata row.
   pub(crate) async fn stream_group_get(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
     group: &[u8],
   ) -> Result<Option<GroupMeta>> {
-    let key = group_meta_key(self.tenant_id, self.db_id, version, group)?;
-    let mut value_li = self.view_get_li(ctx.view, vec![key]).await?;
+    let key = group_meta_key(self.tenant_id(), self.db_id(), version, group)?;
+    let mut value_li = self.store.view_get_li(&ctx.view(), vec![key]).await?;
     match value_li.pop().flatten() {
       Some(raw) => Ok(Some(GroupMeta::decode(&raw)?)),
       None => Ok(None),
@@ -318,19 +388,4 @@ pub(crate) fn stream_check(meta: &ValkeyMeta) -> Result<()> {
     return Err(Error::WrongType);
   }
   Ok(())
-}
-
-/// Resolves the bounded work window of one trimming request.
-fn trim_work(cfg: &TrimCfg) -> Result<usize> {
-  if cfg.approx {
-    let limit = match cfg.limit {
-      Some(0) | None => STREAM_TRIM_WORK_MAX,
-      Some(limit) => limit.min(STREAM_TRIM_WORK_MAX),
-    };
-    return Ok(limit);
-  }
-  if cfg.limit.is_some() {
-    return Err(Error::BadOption);
-  }
-  Ok(STREAM_TRIM_WORK_MAX)
 }

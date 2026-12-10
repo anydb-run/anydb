@@ -16,6 +16,7 @@ use core::{
 };
 use std::{collections::VecDeque, rc::Rc, time::Instant};
 
+use anydb_kv::KvClient;
 use anydb_valkey_store::key_hash8;
 use hio::{
   chan::{RecvTimeoutErr, oneshot::OneshotRx},
@@ -23,7 +24,7 @@ use hio::{
 };
 use ihash::{HashMap, HashMapExt};
 
-use crate::wake::Waiter;
+use crate::{engine::ValkeyQueue, error::Result, wake::Waiter};
 
 /// One registered waiter.
 struct BlockEntry {
@@ -243,6 +244,48 @@ pub(crate) enum BlockOutcome {
   TimedOut,
   /// The waiter channel closed.
   Closed,
+}
+
+impl<B: KvClient + 'static> ValkeyQueue<B> {
+  /// Repeats `attempt` until it returns a value, the deadline elapses or the
+  /// wake channel closes.
+  ///
+  /// Every blocking list, sorted-set and stream command funnels through this
+  /// one combinator: it retries once after registration to close the lost-wake
+  /// window and then parks on the one-shot wake raced against the deadline.
+  pub(crate) async fn wait_for_key_change<T, F>(
+    &self,
+    key_li: &[Vec<u8>],
+    deadline: Option<Instant>,
+    mut attempt: F,
+  ) -> Result<Option<T>>
+  where
+    F: AsyncFnMut() -> Result<Option<T>>,
+  {
+    loop {
+      if let Some(value) = attempt().await? {
+        return Ok(Some(value));
+      }
+      if deadline.is_some_and(|at| Instant::now() >= at) {
+        return Ok(None);
+      }
+      let mut guard = self.register_guard(key_li);
+      if let Some(value) = attempt().await? {
+        guard.mark_handled();
+        return Ok(Some(value));
+      }
+      let Some(mut rx) = guard.take_rx() else {
+        // The entry was dispatched between the recheck and this take; retry
+        // the attempt instead of reporting a spurious timeout.
+        guard.mark_handled();
+        continue;
+      };
+      match await_wake(&mut rx, deadline).await {
+        BlockOutcome::Woken => guard.mark_handled(),
+        BlockOutcome::TimedOut | BlockOutcome::Closed => return Ok(None),
+      }
+    }
+  }
 }
 
 /// Awaits one wake or the absolute client deadline.

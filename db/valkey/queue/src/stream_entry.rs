@@ -4,7 +4,7 @@ use anydb_kv::KvClient;
 use anydb_valkey_store::ValkeyMeta;
 
 use crate::{
-  engine::{TxnCtx, ValkeyQueue, View},
+  engine::{TxnCtx, ValkeyQueue},
   error::{Error, Result},
   stream::{
     AddId, ConsumerInfo, GroupInfo, IdBound, StreamEntry, StreamId, StreamInfo, StreamState,
@@ -32,33 +32,32 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if field_li.len() > self.cfg.max_item_cnt {
       return Err(Error::BadCount);
     }
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(mut meta) = self.stream_load_meta(&mut ctx, key).await? else {
       if cfg.nomkstream {
-        self.finish_txn(txn, mutation_li).await?;
+        self.store.finish_txn(txn, mutation_li).await?;
         return Ok(None);
       }
-      let version = self.next_version(None).await?;
+      let version = self.store.next_version(ctx.txn, None).await?;
       let mut fresh = self.stream_new_meta(version);
-      let id = resolve_add_id(id, StreamState::new().last_id, self.now_ms(&view))?;
+      let id = resolve_add_id(id, StreamState::new().last_id, self.now_ms(&ctx.view()))?;
       let added = append_entry(self, &mut ctx, &mut fresh, id, field_li, cfg).await?;
       finish_add(self, &mut fresh, id)?;
-      self.push_meta(key, &fresh, ctx.mutation_li)?;
-      self.finish_txn(txn, mutation_li).await?;
+      self.store.push_meta(key, &fresh, ctx.mutation_li)?;
+      self.store.finish_txn(txn, mutation_li).await?;
       if added > 0 {
         self.dispatch_key_all(key);
       }
       return Ok(Some(id));
     };
     let state = self.stream_state(&meta)?;
-    let id = resolve_add_id(id, state.last_id, self.now_ms(&view))?;
+    let id = resolve_add_id(id, state.last_id, self.now_ms(&ctx.view()))?;
     let added = append_entry(self, &mut ctx, &mut meta, id, field_li, cfg).await?;
     finish_add(self, &mut meta, id)?;
-    self.push_meta(key, &meta, ctx.mutation_li)?;
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.push_meta(key, &meta, ctx.mutation_li)?;
+    self.store.finish_txn(txn, mutation_li).await?;
     if added > 0 {
       self.dispatch_key_all(key);
     }
@@ -67,16 +66,15 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
 
   /// `XLEN`: number of live entries.
   pub async fn xlen(&self, key: &[u8]) -> Result<u64> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let meta = self.stream_load_meta(&mut ctx, key).await?;
     let len = match &meta {
-      Some(meta) => u64::try_from(meta.exact_len).unwrap_or(0),
+      Some(meta) => u64::try_from(meta.exact_len).map_err(|_| Error::CorruptStream)?,
       None => 0,
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(len)
   }
 
@@ -104,20 +102,19 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
 
   /// `XDEL`: removes entries and returns the removed count.
   pub async fn xdel(&self, key: &[u8], id_li: &[StreamId]) -> Result<u64> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(mut meta) = self.stream_load_meta(&mut ctx, key).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+      self.store.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     };
     let unique_id_li = unique_id_li(id_li);
     let key_li: Vec<Vec<u8>> = unique_id_li
       .iter()
-      .map(|id| entry_key(self.tenant_id, self.db_id, meta.version, *id))
+      .map(|id| entry_key(self.tenant_id(), self.db_id(), meta.version, *id))
       .collect();
-    let value_li = self.view_get_li(ctx.view, key_li).await?;
+    let value_li = self.store.view_get_li(&ctx.view(), key_li).await?;
     let mut state = self.stream_state(&meta)?;
     let mut removed = 0_u64;
     for (id, value) in unique_id_li.into_iter().zip(value_li) {
@@ -135,27 +132,26 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         .exact_len
         .saturating_sub(i64::try_from(removed).unwrap_or(i64::MAX));
       self.stream_set_state(&mut meta, &state);
-      self.push_meta(key, &meta, ctx.mutation_li)?;
+      self.store.push_meta(key, &meta, ctx.mutation_li)?;
     }
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(removed)
   }
 
   /// `XTRIM`: trims one stream under a bounded work window.
   pub async fn xtrim(&self, key: &[u8], cfg: &TrimCfg) -> Result<u64> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(mut meta) = self.stream_load_meta(&mut ctx, key).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+      self.store.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     };
     let outcome = self.stream_trim(&mut ctx, &mut meta, cfg).await?;
     if outcome.removed > 0 {
-      self.push_meta(key, &meta, ctx.mutation_li)?;
+      self.store.push_meta(key, &meta, ctx.mutation_li)?;
     }
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(outcome.removed)
   }
 
@@ -167,10 +163,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     entries_added: Option<u64>,
     max_deleted_id: Option<StreamId>,
   ) -> Result<()> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(mut meta) = self.stream_load_meta(&mut ctx, key).await? else {
       return Err(Error::NoStream);
     };
@@ -188,26 +183,25 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       state.max_deleted_id = max_deleted_id;
     }
     self.stream_set_state(&mut meta, &state);
-    self.push_meta(key, &meta, ctx.mutation_li)?;
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.push_meta(key, &meta, ctx.mutation_li)?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(())
   }
 
   /// `XINFO STREAM`: metadata, tail state and live boundary entries.
   pub async fn xinfo_stream(&self, key: &[u8]) -> Result<StreamInfo> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(meta) = self.stream_load_meta(&mut ctx, key).await? else {
       return Err(Error::NoStream);
     };
     let state = self.stream_state(&meta)?;
     let first = self.stream_first_entry(&mut ctx, meta.version).await?;
     let last = self.stream_last_entry(&mut ctx, meta.version).await?;
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(StreamInfo {
-      len: u64::try_from(meta.exact_len).unwrap_or(0),
+      len: u64::try_from(meta.exact_len).map_err(|_| Error::CorruptStream)?,
       first,
       last,
       last_id: state.last_id,
@@ -219,16 +213,15 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
 
   /// `XINFO GROUPS`: every consumer group of one stream.
   pub async fn xinfo_groups(&self, key: &[u8]) -> Result<Vec<GroupInfo>> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(meta) = self.stream_load_meta(&mut ctx, key).await? else {
       return Err(Error::NoStream);
     };
     let state = self.stream_state(&meta)?;
     let group_li = self.group_scan(&mut ctx, meta.version).await?;
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(
       group_li
         .into_iter()
@@ -246,23 +239,20 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
 
   /// `XINFO CONSUMERS`: every consumer of one group.
   pub async fn xinfo_consumers(&self, key: &[u8], group: &[u8]) -> Result<Vec<ConsumerInfo>> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(meta) = self.stream_load_meta(&mut ctx, key).await? else {
       return Err(Error::NoStream);
     };
-    if self
-      .stream_group_get(&mut ctx, meta.version, group)
-      .await?
-      .is_none()
-    {
+    let Some(group_meta) = self.stream_group_get(&mut ctx, meta.version, group).await? else {
       return Err(Error::NoGroup);
-    }
-    let consumer_li = self.consumer_scan(&mut ctx, meta.version, group).await?;
-    let now = self.now_ms(ctx.view);
-    self.finish_txn(txn, mutation_li).await?;
+    };
+    let consumer_li = self
+      .consumer_scan(&mut ctx, group_meta.version, group)
+      .await?;
+    let now = self.store.now_ms(&ctx.view());
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(
       consumer_li
         .into_iter()
@@ -284,17 +274,16 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     count: Option<usize>,
     reverse: bool,
   ) -> Result<Vec<StreamEntry>> {
-    let txn = self.begin_txn().await?;
-    let view = View(&txn);
+    let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
-    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
     let Some(meta) = self.stream_load_meta(&mut ctx, key).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+      self.store.finish_txn(txn, mutation_li).await?;
       return Ok(Vec::new());
     };
     let count = check_count(count, self.cfg.max_item_cnt)?;
-    let begin = bound_low(self.tenant_id, self.db_id, meta.version, low);
-    let end = bound_high(self.tenant_id, self.db_id, meta.version, high);
+    let begin = bound_low(self.tenant_id(), self.db_id(), meta.version, low);
+    let end = bound_high(self.tenant_id(), self.db_id(), meta.version, high);
     let entry_li = if begin >= end {
       Vec::new()
     } else {
@@ -302,7 +291,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         .stream_entry_list(&mut ctx, meta.version, &(begin, end), count, reverse)
         .await?
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self.store.finish_txn(txn, mutation_li).await?;
     Ok(entry_li)
   }
 }
@@ -342,7 +331,7 @@ fn resolve_add_id(add: AddId, last: StreamId, now_ms: u64) -> Result<StreamId> {
 /// Appends one entry and applies the optional trimming request.
 async fn append_entry<B: KvClient + 'static>(
   queue: &ValkeyQueue<B>,
-  ctx: &mut TxnCtx<'_, '_, B>,
+  ctx: &mut TxnCtx<'_, B>,
   meta: &mut ValkeyMeta,
   id: StreamId,
   field_li: &[Vec<u8>],
@@ -405,5 +394,5 @@ fn group_lag(entries_read: i64, entries_added: u64) -> u64 {
   if entries_read < 0 {
     return 0;
   }
-  entries_added.saturating_sub(u64::try_from(entries_read).unwrap_or(0))
+  entries_added.saturating_sub(entries_read as u64)
 }

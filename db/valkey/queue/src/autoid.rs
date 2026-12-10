@@ -2,14 +2,15 @@
 //!
 //! Promotion rewrites the list once into versioned chunks whose sequence comes
 //! from an `anydb_autoid` window: every producer owns its own chunk row, so a
-//! multi-core append never contends on the shared metadata key. The length
-//! lives in the same 64 counter shards used by large hashes, and a consumer
-//! scans the ascending data range so head, tail and interior chunks keep their
-//! logical order.
+//! multi-core append never contends on the shared metadata key. The length is
+//! the shared `AdaptiveCounter` over the same 64 shards large hashes use, read
+//! once per command in `i64` form, so a write never scans the shards twice.
 
 use anydb_autoid::AutoIdKind;
-use anydb_kv::{KvClient, MutationEntry};
-use anydb_valkey_store::{COUNTER_SHARD_CNT, ValkeyMeta, ValkeyType, key_hash8};
+use anydb_kv::KvClient;
+use anydb_valkey_store::{
+  ADAPTIVE_COUNTER_SHARD_CNT, AdaptiveCounter, CounterDelta, ValkeyMeta, ValkeyType, key_hash8,
+};
 
 use crate::{
   cfg::{LIST_ENC_AUTOID, LIST_LEN_MODE_SHARDED, decode_i64, queue_head_seq_key, queue_seq_key},
@@ -22,30 +23,23 @@ use crate::{
 /// Rows read by one page of an AutoID chunk sweep.
 const AUTOID_SWEEP_PAGE: u32 = 1_024;
 /// Number of length counter shards as a `usize`.
-const SHARD_CNT: usize = COUNTER_SHARD_CNT as usize;
+const SHARD_CNT: usize = ADAPTIVE_COUNTER_SHARD_CNT as usize;
 
 impl<B: KvClient + 'static> ValkeyQueue<B> {
-  /// Sums the 64 length counter shards of one AutoID list.
-  pub(crate) async fn auto_len(
-    &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
-    meta: &ValkeyMeta,
-  ) -> Result<usize> {
-    let value_li = self.auto_counter_li(ctx, meta.version).await?;
-    Ok(
-      usize::try_from(
-        value_li
-          .iter()
-          .fold(0_u64, |acc, value| acc.saturating_add(*value)),
-      )
-      .unwrap_or(usize::MAX),
-    )
+  /// Sums the adaptive counter of one AutoID list.
+  pub(crate) async fn auto_len(&self, ctx: &mut TxnCtx<'_, B>, meta: &ValkeyMeta) -> Result<usize> {
+    let counter = AdaptiveCounter::from_meta(meta);
+    if !counter.sharded() {
+      return usize::try_from(counter.len()).map_err(|_| Error::CorruptList);
+    }
+    let shard_li = self.auto_shard_li(ctx, meta.version).await?;
+    usize::try_from(AdaptiveCounter::total(&shard_li)).map_err(|_| Error::CorruptList)
   }
 
   /// Reads every live chunk of one AutoID list in logical order.
   pub(crate) async fn auto_read_all(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     meta: &ValkeyMeta,
   ) -> Result<Vec<Vec<u8>>> {
     let pair_li = self.auto_scan(ctx, meta.version).await?;
@@ -60,7 +54,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Appends or prepends a batch under one reserved AutoID window.
   pub(crate) async fn auto_push_txn(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     key: &[u8],
     meta: &ValkeyMeta,
     side: ListSide,
@@ -69,19 +63,15 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if item_li.is_empty() {
       return self.auto_len(ctx, meta).await;
     }
-    let meta_key = self.meta_key_of(key);
-    if !ctx.mutation_li.iter().any(|entry| entry.key == meta_key) {
-      // A shared lock lets concurrent appends commit together while an empty
-      // pop deleting the metadata row still conflicts with every in-flight
-      // append instead of dropping chunks of a replaced version.
-      ctx.mutation_li.push(MutationEntry::shared_lock(&meta_key));
-    }
+    // A shared lock lets concurrent appends commit together while an empty pop
+    // deleting the metadata row still conflicts with every in-flight append.
+    self.store.share_meta(key, ctx.mutation_li);
     let width = usize::try_from(self.chunk()).map_err(|_| Error::CorruptList)?;
     let group_cnt = item_li.len().div_ceil(width);
     let queue_seq = u64::from_be_bytes(key_hash8(key));
     let seq_key = match side {
-      ListSide::Right => queue_seq_key(self.tenant_id, self.db_id, queue_seq),
-      ListSide::Left => queue_head_seq_key(self.tenant_id, self.db_id, queue_seq),
+      ListSide::Right => queue_seq_key(self.tenant_id(), self.db_id(), queue_seq),
+      ListSide::Left => queue_head_seq_key(self.tenant_id(), self.db_id(), queue_seq),
     };
     let range = self
       .autoid
@@ -89,11 +79,12 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         seq_key,
         AutoIdKind::Sequence,
         u64::try_from(group_cnt).map_err(|_| Error::BadCount)?,
-        self.now_ms(ctx.view),
+        self.store.now_ms(&ctx.view()),
       )
       .await?;
+    let mut shard_li = self.auto_shard_li(ctx, meta.version).await?;
+    let total_before = AdaptiveCounter::total(&shard_li);
     let start = *range.start();
-    let total_before = self.auto_len(ctx, meta).await?;
     let mut delta = [0_i64; SHARD_CNT];
     for (idx, group) in item_li.chunks(width).enumerate() {
       let id = start
@@ -117,14 +108,18 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       delta[slot] =
         delta[slot].saturating_add(i64::try_from(group.len()).map_err(|_| Error::BadCount)?);
     }
-    self.auto_counter_apply(ctx, meta.version, &delta).await?;
-    Ok(total_before.saturating_add(item_li.len()))
+    self.auto_counter_apply(ctx, meta, &delta, &mut shard_li)?;
+    Ok(
+      usize::try_from(total_before)
+        .unwrap_or(usize::MAX)
+        .saturating_add(item_li.len()),
+    )
   }
 
   /// Pops up to `count` elements from one side of an AutoID list.
   pub(crate) async fn auto_pop_txn(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     key: &[u8],
     meta: &ValkeyMeta,
     side: ListSide,
@@ -135,9 +130,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     for (seq, raw) in pair_li {
       chunk_li.push((seq, decode_list_chunk(&raw)?));
     }
-    let total_before = self.auto_len(ctx, meta).await?;
+    let mut shard_li = self.auto_shard_li(ctx, meta.version).await?;
+    let total_before =
+      usize::try_from(AdaptiveCounter::total(&shard_li)).map_err(|_| Error::CorruptList)?;
     if total_before == 0 {
-      self.push_drop(key, meta, ctx.mutation_li)?;
+      self.store.push_drop(key, meta, ctx.mutation_li)?;
       return Ok(Vec::new());
     }
     let mut delta = [0_i64; SHARD_CNT];
@@ -157,11 +154,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
             usize::try_from(seq.rem_euclid(SHARD_CNT as i64)).map_err(|_| Error::CorruptList)?;
           delta[slot] =
             delta[slot].saturating_sub(i64::try_from(take).map_err(|_| Error::CorruptList)?);
-          if chunk.item_li.is_empty() {
-            self.list_delete_chunk(ctx, meta.version, *seq);
-          } else {
-            self.list_write_chunk(ctx, meta.version, *seq, chunk)?;
-          }
+          self.auto_chunk_after_pop(ctx, meta.version, *seq, chunk)?;
         }
       }
       ListSide::Right => {
@@ -181,24 +174,20 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
             usize::try_from(seq.rem_euclid(SHARD_CNT as i64)).map_err(|_| Error::CorruptList)?;
           delta[slot] =
             delta[slot].saturating_sub(i64::try_from(take).map_err(|_| Error::CorruptList)?);
-          if chunk.item_li.is_empty() {
-            self.list_delete_chunk(ctx, meta.version, *seq);
-          } else {
-            self.list_write_chunk(ctx, meta.version, *seq, chunk)?;
-          }
+          self.auto_chunk_after_pop(ctx, meta.version, *seq, chunk)?;
         }
       }
     }
-    self.auto_counter_apply(ctx, meta.version, &delta).await?;
+    self.auto_counter_apply(ctx, meta, &delta, &mut shard_li)?;
     if !out.is_empty() && out.len() < total_before {
       // A partial pop rewrites chunk and counter rows without touching the
       // metadata row, so it must share-lock it against a concurrent DEL,
       // EXPIRE, LTRIM, LREM or LMOVE. An emptying pop replaces this same key
       // with an exclusive delete through `push_drop` instead.
-      self.share_meta(key, ctx.mutation_li);
+      self.store.share_meta(key, ctx.mutation_li);
     }
     if out.len() >= total_before {
-      self.push_drop(key, meta, ctx.mutation_li)?;
+      self.store.push_drop(key, meta, ctx.mutation_li)?;
     }
     Ok(out)
   }
@@ -206,20 +195,20 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Rewrites one list into AutoID mode under a fresh version.
   pub(crate) async fn auto_promote_txn(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     key: &[u8],
     old: &ValkeyMeta,
     item_li: &[Vec<u8>],
   ) -> Result<()> {
-    let version = self.next_version(Some(old)).await?;
+    let version = self.store.next_version(ctx.txn, Some(old)).await?;
     let mut meta = ValkeyMeta::new(ValkeyType::List, version);
     meta.expire_at_ms = old.expire_at_ms;
     meta.encoding = LIST_ENC_AUTOID;
     meta.len_mode = LIST_LEN_MODE_SHARDED;
     meta.exact_len = -1;
     meta.ext_header.clear();
-    self.push_meta(key, &meta, ctx.mutation_li)?;
-    self.push_gc(old, ctx.mutation_li)?;
+    self.store.push_meta(key, &meta, ctx.mutation_li)?;
+    self.push_version_gc(old, self.gc_ms(ctx), ctx.mutation_li)?;
     self
       .auto_push_txn(ctx, key, &meta, ListSide::Right, item_li)
       .await?;
@@ -227,56 +216,72 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     Ok(())
   }
 
-  /// Reads all 64 counter shards of one version.
-  async fn auto_counter_li(&self, ctx: &mut TxnCtx<'_, '_, B>, version: u64) -> Result<Vec<u64>> {
+  /// Reads all 64 counter shards of one version in `i64` form.
+  async fn auto_shard_li(&self, ctx: &mut TxnCtx<'_, B>, version: u64) -> Result<Vec<i64>> {
     let key_li: Vec<Vec<u8>> = (0..SHARD_CNT)
-      .map(|slot| self.counter_key(version, u8::try_from(slot).unwrap_or(0)))
+      .map(|slot| self.counter_key(version, slot as u8))
       .collect();
-    let value_li = self.view_get_li(ctx.view, key_li).await?;
+    let value_li = self.store.view_get_li(&ctx.view(), key_li).await?;
     let mut out = Vec::with_capacity(SHARD_CNT);
     for raw in value_li {
       out.push(match raw {
-        Some(raw) => decode_counter(&raw)?,
+        Some(raw) => CounterDelta::decode(&raw)?,
         None => 0,
       });
     }
     Ok(out)
   }
 
-  /// Applies signed shard deltas and rewrites the touched counter rows.
-  async fn auto_counter_apply(
+  /// Applies signed shard deltas onto one shard snapshot already read.
+  fn auto_counter_apply(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
-    version: u64,
+    ctx: &mut TxnCtx<'_, B>,
+    meta: &ValkeyMeta,
     delta: &[i64; SHARD_CNT],
+    shard_li: &mut [i64],
   ) -> Result<()> {
-    let value_li = self.auto_counter_li(ctx, version).await?;
-    for (slot, cur) in value_li.into_iter().enumerate() {
-      let next = shift_counter(cur, delta[slot]);
-      if next == cur {
+    let mut counter = AdaptiveCounter::from_meta(meta);
+    for (slot, delta) in delta.iter().enumerate() {
+      if *delta == 0 {
         continue;
       }
-      let key = self.counter_key(version, u8::try_from(slot).unwrap_or(0));
-      ctx
-        .mutation_li
-        .push(MutationEntry::put(&key, &next.to_be_bytes()));
+      let plan = counter.apply_slot(slot as u8, *delta)?;
+      counter.push_mutation_li(
+        (self.tenant_id(), self.db_id(), meta.version),
+        plan,
+        shard_li,
+        ctx.mutation_li,
+      );
     }
     Ok(())
   }
 
-  /// Scans every data row of one AutoID version in key order.
-  async fn auto_scan(
+  /// Deletes an emptied chunk or rewrites the surviving prefix.
+  fn auto_chunk_after_pop(
     &self,
-    ctx: &mut TxnCtx<'_, '_, B>,
+    ctx: &mut TxnCtx<'_, B>,
     version: u64,
-  ) -> Result<Vec<(i64, Vec<u8>)>> {
+    seq: i64,
+    chunk: &ListChunk,
+  ) -> Result<()> {
+    if chunk.item_li.is_empty() {
+      self.list_delete_chunk(ctx, version, seq);
+      Ok(())
+    } else {
+      self.list_write_chunk(ctx, version, seq, chunk)
+    }
+  }
+
+  /// Scans every data row of one AutoID version in key order.
+  async fn auto_scan(&self, ctx: &mut TxnCtx<'_, B>, version: u64) -> Result<Vec<(i64, Vec<u8>)>> {
     let prefix = self.data_start(version);
     let end = self.data_end(version);
     let mut cursor = prefix.clone();
     let mut out = Vec::new();
     loop {
       let pair_li = self
-        .view_scan(ctx.view, &cursor, &end, AUTOID_SWEEP_PAGE)
+        .store
+        .view_scan(&ctx.view(), &cursor, &end, AUTOID_SWEEP_PAGE)
         .await?;
       if pair_li.is_empty() {
         break;
@@ -296,18 +301,5 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       }
     }
     Ok(out)
-  }
-}
-
-fn decode_counter(raw: &[u8]) -> Result<u64> {
-  let arr: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptList)?;
-  Ok(u64::from_be_bytes(arr))
-}
-
-fn shift_counter(cur: u64, delta: i64) -> u64 {
-  if delta >= 0 {
-    cur.saturating_add(u64::try_from(delta).unwrap_or(u64::MAX))
-  } else {
-    cur.saturating_sub(delta.unsigned_abs())
   }
 }
