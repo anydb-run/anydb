@@ -5,7 +5,7 @@ use sonic_rs::{Array, JsonValueMutTrait, Value};
 
 use crate::{
   command::{JsonEngine, command_path_li, single_match},
-  edit::{doc_value, loc_value_mut, parse_text, value_doc, value_eq},
+  edit::{doc_value, loc_value_mut, parse_text, value_doc},
   error::{Error, Result},
   eval::eval_values,
   path::parse_path,
@@ -121,7 +121,7 @@ impl<S: JsonBlobStore> JsonEngine<S> {
         if array.is_empty() {
           return Ok((Some(old.clone()), None));
         }
-        let len = array.len() as i64;
+        let len = i64::try_from(array.len()).map_err(|_| Error::IndexRange)?;
         let raw = index.unwrap_or(-1);
         let resolved = if raw < 0 { len + raw } else { raw };
         let pos = resolved.clamp(0, len - 1) as usize;
@@ -194,11 +194,14 @@ impl<S: JsonBlobStore> JsonEngine<S> {
     let Some((first, end)) = search_bound(start, stop, len) else {
       return Ok(-1);
     };
-    let target = query_doc.as_ref().as_value();
+    let target = query_doc.as_ref();
+    let mut item_bin = Vec::new();
     for idx in first..end {
-      if let Some(child) = container.get_index_usize(idx)
-        && value_eq(child, target)
-      {
+      let Some(child) = container.get_index_usize(idx) else {
+        continue;
+      };
+      item_bin.clear();
+      if child.write_root_bin_ref(&mut item_bin) == target {
         return i64::try_from(idx).map_err(|_| Error::IndexRange);
       }
     }

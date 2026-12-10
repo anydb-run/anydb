@@ -200,19 +200,19 @@ impl<'a> Parser<'a> {
   }
 
   fn parse_bracket(&mut self) -> Result<Vec<Selector>> {
-    self.expect(b'[')?;
+    self.take_byte(b'[')?;
     self.skip_ws();
     if self.bytes.get(self.pos) == Some(&b'*') {
       self.pos += 1;
       self.skip_ws();
-      self.expect(b']')?;
+      self.take_byte(b']')?;
       return Ok(vec![Selector::Wildcard]);
     }
     if self.bytes.get(self.pos) == Some(&b'?') {
       self.pos += 1;
       let filter = self.parse_filter()?;
       self.skip_ws();
-      self.expect(b']')?;
+      self.take_byte(b']')?;
       return Ok(vec![Selector::Filter(filter)]);
     }
     let mut out = Vec::new();
@@ -249,7 +249,7 @@ impl<'a> Parser<'a> {
   }
 
   fn parse_slice(&mut self, start: Option<i64>) -> Result<SliceSpec> {
-    self.expect(b':')?;
+    self.take_byte(b':')?;
     self.skip_ws();
     let end = if self.at_int() {
       Some(self.parse_int()?)
@@ -309,7 +309,7 @@ impl<'a> Parser<'a> {
       self.pos += 1;
       let filter = self.parse_or()?;
       self.skip_ws();
-      self.expect(b')')?;
+      self.take_byte(b')')?;
       return Ok(filter);
     }
     self.parse_comparison()
@@ -422,7 +422,7 @@ impl<'a> Parser<'a> {
             seg_li.push(TestSeg::Index(self.parse_int()?));
           }
           self.skip_ws();
-          self.expect(b']')?;
+          self.take_byte(b']')?;
         }
         _ => return Ok(TestPath { root, seg_li }),
       }
@@ -548,7 +548,7 @@ impl<'a> Parser<'a> {
     false
   }
 
-  fn expect(&mut self, byte: u8) -> Result<()> {
+  fn take_byte(&mut self, byte: u8) -> Result<()> {
     if self.bytes.get(self.pos) == Some(&byte) {
       self.pos += 1;
       return Ok(());

@@ -54,5 +54,14 @@ pub enum Error {
   RootCreation,
 }
 
+impl Error {
+  /// Rejects an internally inconsistent layout that a validated JSONB value
+  /// can never expose.
+  #[inline]
+  pub(crate) fn layout() -> Self {
+    Self::Base(BaseError::InvalidText("jsonb layout is inconsistent"))
+  }
+}
+
 /// Result alias for Valkey JSON operations.
 pub type Result<T> = CoreResult<T, Error>;
