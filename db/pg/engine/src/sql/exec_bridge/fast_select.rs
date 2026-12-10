@@ -272,8 +272,11 @@ pub(crate) async fn execute_point_select_fast(
     PRIV_SELECT,
   )?;
   let plan_ref = PlanIr::as_ref(plan);
+  // The key predicate may cast a calendar value, so constant folding needs the
+  // session effect that carries the statement time zone.
   let slot = SlotValue {
     param_li: param_li.to_vec(),
+    effect: Some(Rc::clone(&ctx.effect)),
     ..SlotValue::default()
   };
   let Some(handle_li) = extract_pk_point_handle_li(
@@ -341,9 +344,10 @@ pub(crate) async fn execute_point_select_autocommit(
   // session effect from the effective `timezone` for calendar predicates.
   let mut effect = EvalEffect::default();
   effect.set_time_zone_name(time_zone);
-  let effect_cell = RefCell::new(effect);
+  let effect_cell = Rc::new(RefCell::new(effect));
   let slot = SlotValue {
     param_li: param_li.to_vec(),
+    effect: Some(Rc::clone(&effect_cell)),
     ..SlotValue::default()
   };
   let Some(handle_li) = extract_pk_point_handle_li(

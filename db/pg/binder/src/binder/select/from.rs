@@ -61,7 +61,7 @@ impl<C: CatalogView> Binder<'_, C> {
 
   /// Pushes every lateral scope of `lateral` at `level`, returning how many
   /// scopes were pushed so the caller can pop exactly those.
-  pub(super) fn push_lateral_scopes(
+  pub(super) fn push_lateral_scope_li(
     &mut self,
     lateral: Option<&LateralScope<'_>>,
     level: u32,
@@ -85,8 +85,8 @@ impl<C: CatalogView> Binder<'_, C> {
     chain_li.len()
   }
 
-  /// Pops `cnt` lateral scopes pushed by [`Self::push_lateral_scopes`].
-  pub(super) fn pop_lateral_scopes(&mut self, cnt: usize) -> Result<()> {
+  /// Pops `cnt` lateral scopes pushed by [`Self::push_lateral_scope_li`].
+  pub(super) fn pop_lateral_scope_li(&mut self, cnt: usize) -> Result<()> {
     for _ in 0..cnt {
       self.pop_scope()?;
     }
@@ -121,9 +121,9 @@ impl<C: CatalogView> Binder<'_, C> {
       FromKind::Subquery(_) => Some(self.query_level),
       _ => Some(self.query_level.saturating_sub(1)),
     };
-    let pushed = scope_level.map_or(0, |level| self.push_lateral_scopes(lateral, level));
+    let pushed = scope_level.map_or(0, |level| self.push_lateral_scope_li(lateral, level));
     let bound = self.bind_from_kind(arena, item, lateral);
-    self.pop_lateral_scopes(pushed)?;
+    self.pop_lateral_scope_li(pushed)?;
     let mut out = bound?;
     // A single-column table function aliased without a column list names its
     // output column after the table alias, matching PostgreSQL.
