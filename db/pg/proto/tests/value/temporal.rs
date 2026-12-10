@@ -26,13 +26,13 @@ fn timestamp_round_trip() {
 #[test]
 fn timestamptz_text_uses_the_session_offset() {
   let instant = Timestamp::from_microsecond(1_704_067_200_000_000).unwrap();
-  let cases = [
+  let case_li = [
     ("UTC", "2024-01-01 00:00:00+00"),
     ("Asia/Shanghai", "2024-01-01 08:00:00+08"),
     ("+05:30", "2024-01-01 05:30:00+05:30"),
     ("America/New_York", "2023-12-31 19:00:00-05"),
   ];
-  for (zone, want) in cases {
+  for (zone, want) in case_li {
     let zone = TimeZoneSpec::parse(zone);
     let mut out = Vec::new();
     encode_datum_typed_tz(

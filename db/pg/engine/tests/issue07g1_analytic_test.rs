@@ -156,7 +156,7 @@ fn calendar_fields_and_session_zone() -> TestResult {
         "true",
       ),
       (
-        "SELECT (extract(julian FROM date '2000-01-01') = 2451544.5)::text",
+        "SELECT (extract(julian FROM date '2000-01-01') = 2451545)::text",
         "true",
       ),
       (

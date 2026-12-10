@@ -23,6 +23,9 @@ pub struct AggSpec {
   pub distinct: bool,
   /// `FILTER (WHERE ...)`.
   pub filter: Option<Predicate>,
+  /// Direction of the `WITHIN GROUP (ORDER BY ...)` key of an ordered-set
+  /// aggregate.
+  pub within_group_dir: Option<SortDir>,
   /// Pushed-down partial state, when TiKV already aggregated the input.
   pub partial: Option<PartialStateCol>,
 }
@@ -37,6 +40,7 @@ impl AggSpec {
       order_li: Vec::new(),
       distinct: false,
       filter: None,
+      within_group_dir: None,
       partial: None,
     }
   }
@@ -126,8 +130,8 @@ pub(crate) enum AggState {
   },
   Var(PartialVar),
   Percentile {
-    /// Direct-argument fraction in `[0, 1]`.
-    fraction: f64,
+    /// Direct-argument fraction in `[0, 1]`, or `None` when it is SQL `NULL`.
+    fraction: Option<f64>,
     /// Non-null ordered values collected from the input.
     item_li: Vec<OwnedDatum>,
   },
@@ -176,7 +180,7 @@ impl AggState {
         pair_li: VecDeque::new(),
       },
       AggFunc::PercentileCont | AggFunc::PercentileDisc => Self::Percentile {
-        fraction: 0.0,
+        fraction: None,
         item_li: Vec::new(),
       },
     }
@@ -338,12 +342,17 @@ impl AggState {
   }
 
   /// Feeds one ordered-set percentile input and its direct fraction argument.
+  ///
+  /// A `NULL` fraction selects a `NULL` result instead of failing the type
+  /// conversion; a non-null fraction must be within `[0, 1]` and not `NaN`.
   pub(crate) fn feed_percentile(
     &mut self,
     value: Option<&OwnedDatum>,
-    fraction: f64,
+    fraction: Option<f64>,
   ) -> Result<()> {
-    if !(0.0..=1.0).contains(&fraction) {
+    if let Some(fraction) = fraction
+      && !(0.0..=1.0).contains(&fraction)
+    {
       return Err(Error::Invalid(
         "percentile value is not between 0 and 1",
       ));
@@ -357,6 +366,27 @@ impl AggState {
       if let Some(value) = non_null(value) {
         item_li.push(value.clone());
       }
+    }
+    Ok(())
+  }
+
+  /// Records the direct fraction of an empty ordered-set percentile group.
+  ///
+  /// The fraction is a group-level constant, so an input with no rows still
+  /// validates it instead of silently returning `NULL`.
+  pub(crate) fn set_percentile_fraction(&mut self, fraction: Option<f64>) -> Result<()> {
+    if let Some(fraction) = fraction
+      && !(0.0..=1.0).contains(&fraction)
+    {
+      return Err(Error::Invalid(
+        "percentile value is not between 0 and 1",
+      ));
+    }
+    if let Self::Percentile {
+      fraction: current, ..
+    } = self
+    {
+      *current = fraction;
     }
     Ok(())
   }

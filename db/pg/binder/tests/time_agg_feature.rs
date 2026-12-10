@@ -8,6 +8,7 @@ use anydb_plan::{
   SchemaSnapshot, ir::AggFunc,
 };
 use anydb_sql_dialect::PgDialect;
+use anydb_sql_ir::SortDir;
 
 fn schema() -> SchemaSnapshot {
   SchemaSnapshot::from_ddl(
@@ -16,14 +17,18 @@ fn schema() -> SchemaSnapshot {
   .expect("schema")
 }
 
-fn bind(sql: &str) -> PlanIr {
+fn try_bind(sql: &str) -> Result<PlanIr, anydb_plan::Error> {
   let ctx = BindContext::<PgDialect>::new(
     TenantId::new(1),
     DatabaseId::new(1),
     OFFLINE_DB_NAME,
     "alice",
   );
-  bind_sql(&schema(), ctx, RoleContext::role(RoleId::new(1)), sql).expect("bind")
+  bind_sql(&schema(), ctx, RoleContext::role(RoleId::new(1)), sql)
+}
+
+fn bind(sql: &str) -> PlanIr {
+  try_bind(sql).expect("bind")
 }
 
 fn func_in_plan(plan: &PlanIr, id: FuncId) -> bool {
@@ -103,4 +108,31 @@ fn at_time_zone_accepts_an_interval_offset() {
   let plan = bind("SELECT tsn AT TIME ZONE INTERVAL '+08:00' FROM t");
   assert!(func_in_plan(&plan, FuncId::TimestampToTz));
   assert_eq!(plan.output_li()[0].sql_type, SqlType::TimestampTz);
+}
+
+#[test]
+fn date_part_and_date_trunc_align_with_pg_overloads() {
+  let plan = bind("SELECT date_part('hour', ts) FROM t");
+  assert!(func_in_plan(&plan, FuncId::DatePart));
+  let plan = bind("SELECT date_part('hour', tsn) FROM t");
+  assert!(func_in_plan(&plan, FuncId::DatePartTs));
+  let plan = bind("SELECT date_trunc('day', date '2024-01-01') FROM t");
+  assert!(func_in_plan(&plan, FuncId::DateTrunc));
+  assert_eq!(plan.output_li()[0].sql_type, SqlType::TimestampTz);
+}
+
+#[test]
+fn ordered_set_direction_and_interval_result_are_preserved() {
+  let plan = bind("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY v DESC) FROM t");
+  let agg = find_aggregate(&plan);
+  let item = &plan.agg_item_li[agg.agg_li.start as usize];
+  assert_eq!(item.within_group_dir, Some(SortDir::Desc));
+  let plan = bind("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY iv) FROM t");
+  assert_eq!(plan.output_li()[0].sql_type, SqlType::Interval);
+}
+
+#[test]
+fn ordered_set_fraction_must_be_grouped() {
+  let err = try_bind("SELECT percentile_cont(v) WITHIN GROUP (ORDER BY v) FROM t GROUP BY g");
+  assert!(err.is_err());
 }

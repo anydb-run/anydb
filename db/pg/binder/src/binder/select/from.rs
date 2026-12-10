@@ -544,10 +544,33 @@ pub(super) fn table_key_slot(table: &TableSnapshot) -> Option<u32> {
 /// already sits one level below. A table function stays in the same level, so
 /// its left-hand columns must be pushed one level down to become outer refs.
 pub(super) fn lateral_scope_level(arena: &AstArena<'_>, node_id: NodeId, level: u32) -> u32 {
-  if matches!(arena.node(node_id), Node::From(item) if matches!(item.kind, FromKind::Function(_))) {
+  if lateral_is_function(arena, node_id) {
     level.saturating_sub(1)
   } else {
     level
+  }
+}
+
+/// Whether the top-level relational shape of a `FROM` item is a table function.
+///
+/// Parentheses and joins keep the same query level, so a function nested in
+/// either still needs the left-hand scope pushed one level down.
+fn lateral_is_function(arena: &AstArena<'_>, node_id: NodeId) -> bool {
+  match arena.node(node_id) {
+    Node::From(item) => match &item.kind {
+      FromKind::Function(_) | FromKind::RowsFrom(_) => true,
+      FromKind::Paren(inner) => lateral_is_function(arena, *inner),
+      FromKind::Join(join_id) => matches!(
+        arena.node(*join_id),
+        Node::Join(join)
+          if lateral_is_function(arena, join.left) || lateral_is_function(arena, join.right)
+      ),
+      _ => false,
+    },
+    Node::Join(join) => {
+      lateral_is_function(arena, join.left) || lateral_is_function(arena, join.right)
+    }
+    _ => false,
   }
 }
 
@@ -556,8 +579,13 @@ pub(super) fn from_is_lateral(arena: &AstArena<'_>, node_id: NodeId) -> bool {
   while let Some(id) = pending_li.pop() {
     match arena.node(id) {
       Node::From(item) => {
-        if item.lateral {
+        // A table function in `FROM` is implicitly `LATERAL`: it may reference
+        // columns of preceding items without the keyword.
+        if item.lateral || matches!(item.kind, FromKind::Function(_) | FromKind::RowsFrom(_)) {
           return true;
+        }
+        if let FromKind::Paren(inner) = &item.kind {
+          pending_li.push(*inner);
         }
       }
       Node::Join(join) => {

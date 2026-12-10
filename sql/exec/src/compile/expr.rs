@@ -207,6 +207,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         order_li,
         distinct: item.distinct,
         filter,
+        within_group_dir: item.within_group_dir,
         partial: None,
       });
     }
@@ -279,6 +280,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           let builder_outer = Rc::clone(&outer);
           let param_li = self.param_li.clone();
           let sys_host = self.sys_host.clone();
+          let effect = self.effect.clone();
           let cte_state = self.cte_state.clone();
           let sequence_state = self.sequence_state.clone();
           let spill = SpillCfg {
@@ -295,6 +297,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
               SharedCfg {
                 param_li: param_li.clone(),
                 sys_host: sys_host.clone(),
+            effect: effect.clone(),
                 cte_state: cte_state.clone(),
                 spill: spill.clone(),
                 sequence_state: sequence_state.clone(),
@@ -575,30 +578,6 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     ))))
   }
 
-  fn int_const(&self, expr: anydb_expr::ExprId) -> Result<i64> {
-    self
-      .int_const_opt(expr)?
-      .ok_or(Error::Invalid("constant is not an integer"))
-  }
-
-  /// Evaluates one integer constant, treating SQL `NULL` as absent.
-  ///
-  /// `LIMIT NULL` means "no limit" and `OFFSET NULL` means zero, so callers
-  /// distinguish a NULL constant from a non-constant expression.
-  fn int_const_opt(&self, expr: ExprId) -> Result<Option<i64>> {
-    let plan_ref = PlanIr::as_ref(&self.plan);
-    let slot = SlotValue {
-      param_li: self.param_li.clone(),
-      ..SlotValue::default()
-    };
-    let value = eval_expr_env(&plan_ref, expr, &[], &slot, self.env())?;
-    if value.is_null() {
-      return Ok(None);
-    }
-    datum_to_i64(&value)
-      .map(Some)
-      .ok_or(Error::Invalid("constant is not an integer"))
-  }
 }
 
 /// Children of one plan node, restricted to the operators a CTE can nest in.

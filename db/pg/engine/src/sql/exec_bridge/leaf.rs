@@ -60,6 +60,7 @@ pub(super) fn make_leaf_fn(
   let copr_client = ctx.engine.copr_client.clone();
   let txn_start_ts = ctx.txn_start_ts;
   let txn = Rc::clone(&ctx.txn);
+  let effect = Rc::clone(&ctx.effect);
   let auth = ctx.auth.clone();
   let bypass_rls = ctx.bypass_rls;
   let search_li = util::effective_search_path(Some(ctx.guc));
@@ -225,13 +226,18 @@ pub(super) fn make_leaf_fn(
         }
 
         // 2. Collect local + equivalence-propagated predicates across enclosing filters and inner joins.
+        let pred_slot = SlotValue {
+          param_li: param_owned.clone(),
+          effect: Some(Rc::clone(&effect)),
+          ..SlotValue::default()
+        };
         let pred_ctx = collect_scan_context_pred(&ScanPredReq {
           plan,
           scan_id: id,
           scan_filter: scan.filter,
           meta: &meta,
           projection: &projection,
-          slot: &eval_slot_val(&param_owned),
+          slot: &pred_slot,
           now_micro: Some(stmt_now_micro),
         });
         let eval_slot = SlotValue {
@@ -482,7 +488,11 @@ pub(super) fn make_leaf_fn(
           .find(|item| item.index_id == scan.index_id)
           .cloned()
         {
-          let eval_slot = eval_slot_val(&param_owned);
+          let eval_slot = SlotValue {
+            param_li: param_owned.clone(),
+            effect: Some(Rc::clone(&effect)),
+            ..SlotValue::default()
+          };
           let pred_ctx = collect_scan_context_pred(&ScanPredReq {
             plan,
             scan_id: id,
@@ -556,6 +566,7 @@ pub(super) fn make_leaf_fn(
       PlanNode::SysViewScan(scan) => build_sys_scan_exec(SysScanCfg {
         scan_id: id,
         scan,
+        effect: Some(effect.as_ref()),
         plan_rc: &plan_for_leaf,
         param_owned: &param_owned,
         sys_host: sys_host.clone(),
@@ -573,7 +584,7 @@ pub(super) fn make_leaf_fn(
           host: sys_host.as_deref(),
           policy: dialect_policy::<PgDialect>(),
           now_micro: Some(stmt_now_micro),
-          effect: sys_host.as_ref().and_then(|host| host.effect()),
+          effect: Some(effect.as_ref()),
         };
         let mut eval_arg_li = Vec::with_capacity(arg_li.len());
         for expr in arg_li {
@@ -713,7 +724,8 @@ pub(super) fn make_leaf_fn(
             param_owned: &param_owned,
           });
           let mut compiler = Compiler::<PgDialect, PgSysViewProvider, _>::new_rc(sub_rc, sub_leaf)
-            .with_param_li(param_owned.clone());
+            .with_param_li(param_owned.clone())
+            .with_effect(Rc::clone(&effect));
           if let Some(host) = sys_host.as_ref() {
             compiler = compiler.with_sys_host(Rc::clone(host));
           }

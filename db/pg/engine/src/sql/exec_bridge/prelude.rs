@@ -5,7 +5,7 @@ pub(super) use super::{
   ctx::{BridgeCtx, PgHost, execute_query_plan, pushdown_index_range, pushdown_row_span_li},
   diag::{exec_diag, internal, is_schema_fence_err, now_sec, plan_diag_err, store_diag},
   explain::{collect_expr_col, compute_scan_used_slot_li, unique_plan_parent},
-  gin::{GinPushdown, build_gin_pushdown, eval_slot_val, plan_has_tsvector_match},
+  gin::{GinPushdown, build_gin_pushdown, plan_has_tsvector_match},
   host::{build_sys_host_if_needed_with_pl, plan_uses_ext},
   leaf::{LeafPlan, make_leaf_fn},
   leaf_sub::{

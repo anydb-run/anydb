@@ -117,6 +117,7 @@ func_table! {
   DateTruncTz => "__date_trunc_tz", [SqlType::Text, SqlType::TimestampTz, SqlType::Text], SqlType::TimestampTz, false;
   DateTruncInterval => "__date_trunc_interval", [SqlType::Text, SqlType::Interval], SqlType::Interval, false;
   DatePart => "date_part", [SqlType::Text, SqlType::AnyElement], SqlType::Float8, false;
+  DatePartTs => "__date_part_ts", [SqlType::Text, SqlType::AnyElement], SqlType::Float8, false;
   Extract => "extract", [SqlType::Text, SqlType::AnyElement], SqlType::Numeric, false;
   ExtractTs => "__extract_ts", [SqlType::Text, SqlType::AnyElement], SqlType::Numeric, false;
   Age => "age", [SqlType::TimestampTz], SqlType::Interval, true;

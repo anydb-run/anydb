@@ -79,9 +79,9 @@ impl<C: CatalogView> Binder<'_, C> {
         col_li.push(slot);
       }
     }
-    if expr_li.is_empty() {
-      return Ok((expr_li, col_li, Vec::new()));
-    }
+    // Keep every empty set: `GROUPING SETS ((), ())` produces two rows, while
+    // the single-set fast path below still collapses one `()` to the implicit
+    // grouping set.
     let mut grouping_set_li = Vec::new();
     let mut seen = HashSet::new();
     for set in &set_li {

@@ -10,7 +10,9 @@
 //!
 //! [`EvalCtx`]: crate::EvalCtx
 
-use jiff::tz::{Offset, TimeZone};
+use jiff::tz::TimeZone;
+
+use crate::eval::zone::parse_fixed_offset;
 
 /// Effects and session facts bound to one evaluated statement.
 #[derive(Debug, Default, PartialEq)]
@@ -58,27 +60,4 @@ fn parse_time_zone(raw: &str) -> TimeZone {
     return zone;
   }
   TimeZone::UTC
-}
-
-fn parse_fixed_offset(raw: &str) -> Option<TimeZone> {
-  let (sign, rest) = if let Some(rest) = raw.strip_prefix('+') {
-    (1_i32, rest)
-  } else {
-    (-1_i32, raw.strip_prefix('-')?)
-  };
-  let (hour, minute, second): (i32, i32, i32) = if let Some((hour, minute)) = rest.split_once(':') {
-    let mut part_iter = minute.split(':');
-    let minute = part_iter.next()?.parse().ok()?;
-    let second = part_iter.next().map_or(Some(0), |part| part.parse().ok())?;
-    (hour.parse().ok()?, minute, second)
-  } else if rest.len() == 4 {
-    (rest[..2].parse().ok()?, rest[2..].parse().ok()?, 0)
-  } else {
-    (rest.parse().ok()?, 0, 0)
-  };
-  if !(0..=15).contains(&hour) || minute > 59 || second > 59 {
-    return None;
-  }
-  let total = sign * (hour * 3_600 + minute * 60 + second);
-  Offset::from_seconds(total).ok().map(TimeZone::fixed)
 }

@@ -617,3 +617,23 @@ fn copy_to_rejects_multibyte_delimiter() -> TestResult {
     Ok(())
   })
 }
+
+#[test]
+fn copy_to_renders_timestamptz_in_the_session_zone() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let mut session = new_session().await?;
+      run(&mut session, "SET timezone = 'Asia/Shanghai'").await?;
+      let frame_li = copy_out(
+        &mut session,
+        "COPY (SELECT timestamptz '2024-01-01 00:00:00+00' AS ts) TO STDOUT",
+      )
+      .await?;
+      assert_eq!(frame_li.concat(), "2024-01-01 08:00:00+08\n");
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}

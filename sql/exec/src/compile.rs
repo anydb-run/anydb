@@ -14,11 +14,11 @@ use std::{
 };
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
+use anydb_expr::{BinaryOp, EvalEffect, ExprId, ExprNode, FuncId};
 use anydb_plan::{
   AggFunc, AggregateNode, ConflictAction, FrameBoundKind, HierarchyPlan, JoinNode, MergeActionPlan,
   PlanId, PlanIr, PlanNode, PlanRef, SequencePlan, Slot, SortKey, SubqueryKind, SubqueryRef,
-  WindowFrame, WindowFunc, WindowItem, WindowNode, opt::DagRuntimeStat,
+  TableFunc, TableFuncNode, WindowFrame, WindowFunc, WindowItem, WindowNode, opt::DagRuntimeStat,
 };
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{JoinKind as AstJoinKind, NullOrder, SetOpKind};
@@ -60,6 +60,8 @@ include!("compile/aggregate.rs");
 include!("compile/oracle.rs");
 
 include!("compile/join.rs");
+
+include!("compile/lateral.rs");
 
 include!("compile/expr.rs");
 

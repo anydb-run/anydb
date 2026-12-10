@@ -124,6 +124,9 @@ impl<C: CatalogView> Binder<'_, C> {
       if func == FuncId::Extract {
         return self.bind_extract(arg_id_li);
       }
+      if func == FuncId::DatePart {
+        return self.bind_date_part(arg_id_li);
+      }
       let fixed = signature.arg_li.len();
       if (arg_cnt < fixed && !signature.variadic)
         || (arg_cnt > fixed && !signature.variadic)

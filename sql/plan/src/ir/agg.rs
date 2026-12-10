@@ -3,6 +3,7 @@
 use core::ops::Range;
 
 use anydb_expr::ExprId;
+use anydb_sql_ir::SortDir;
 
 /// Aggregate function identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +130,9 @@ pub struct AggItem {
   ///
   /// An empty range means the aggregate has no local ordering.
   pub order_li: Range<u32>,
+  /// Direction of the `WITHIN GROUP (ORDER BY ...)` key of an ordered-set
+  /// aggregate, which sorts the collected values itself.
+  pub within_group_dir: Option<SortDir>,
 }
 
 /// One window function invocation.

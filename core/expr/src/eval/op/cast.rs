@@ -9,11 +9,13 @@ use anydb_base::{
 use anydb_fts_core::{TsConfig, parse_or_tokenize_vector, to_tsquery};
 use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
 use ipnet::IpNet;
+use jiff::tz::TimeZone;
 use uuid::Uuid;
 
 use super::{
   super::EvalCtx,
   bit::{cast_bit_to_integer, cast_to_bit},
+  temporal::date_to_timestamp,
   *,
 };
 use crate::{
@@ -63,6 +65,19 @@ pub(crate) fn cast_value_mod<'a>(
   }
   if matches!(from, SqlType::Bit | SqlType::VarBit) && to.is_integer() {
     return cast_bit_to_integer(value, to);
+  }
+  // `date -> timestamptz` interprets midnight in the session zone, unlike the
+  // timezone-less `date -> timestamp` cast that keeps the wall clock.
+  if from == SqlType::Date
+    && to == SqlType::TimestampTz
+    && let Datum::Date(day_cnt) = value
+  {
+    let wall = date_to_timestamp(day_cnt)?
+      .to_zoned_datetime(TimeZone::UTC)
+      .datetime();
+    return Ok(Datum::Timestamp(
+      wall.to_zoned_datetime(ctx.time_zone())?.timestamp(),
+    ));
   }
   if from == to {
     return Ok(value);

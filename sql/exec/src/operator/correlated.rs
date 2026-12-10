@@ -210,7 +210,8 @@ async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSpi>(
   if agg.result_map.is_some() {
     return Ok(());
   }
-  let empty_state = new_group_state(&agg.agg_li);
+  let mut empty_state = new_group_state(&agg.agg_li);
+  init_empty_percentile(&agg.agg_li, &mut empty_state, ctx)?;
   let mut agg_row = Vec::with_capacity(agg.agg_li.len());
   finalize_group_agg(&agg.agg_li, &agg.agg_out_ty, &empty_state, &mut agg_row)?;
   agg.empty_value = eval_agg_scalar(&agg_row, agg.top_project.as_ref(), ctx)?;

@@ -208,6 +208,9 @@ impl EmbedSqlSession {
             .get(&bound.stmt)
             .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
           let epoch = self.catalog_epoch();
+          // A plan may fold `timestamptz` literals and functions under the
+          // session zone, so `SET TIME ZONE` invalidates the cached plan.
+          let time_zone = self.effective_time_zone();
           let hit = prepared
             .cached_plan
             .as_ref()
@@ -215,6 +218,7 @@ impl EmbedSqlSession {
               cached.epoch == epoch
                 && cached.role_id == self.auth.role_id
                 && cached.bypass_rls == self.bypass_rls
+                && cached.time_zone == time_zone
             })
             .map(|cached| {
               (
@@ -253,11 +257,13 @@ impl EmbedSqlSession {
               let fast = entry.point_fast.clone();
               let update = entry.point_update.clone();
               let epoch = self.catalog_epoch();
+              let time_zone = self.effective_time_zone();
               if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
                 prepared.cached_plan = Some(CachedPlan {
                   epoch,
                   role_id: self.auth.role_id,
                   bypass_rls: self.bypass_rls,
+                  time_zone,
                   plan: Rc::clone(&bound_plan),
                   point_fast: fast.clone(),
                   point_update: update.clone(),

@@ -140,6 +140,7 @@ fn count_sum_plan() -> Result<PlanIr, Error> {
     distinct: false,
     filter: None,
     order_li: 0..0,
+    within_group_dir: None,
   })?;
   let sum = plan.push_agg_item(AggItem {
     func: AggFunc::Sum,
@@ -148,6 +149,7 @@ fn count_sum_plan() -> Result<PlanIr, Error> {
     distinct: false,
     filter: None,
     order_li: 0..0,
+    within_group_dir: None,
   })?;
   let count_ref = plan.push_agg_ref(count)?;
   let sum_ref = plan.push_agg_ref(sum)?;

@@ -32,8 +32,9 @@ mod regex_cache;
 mod row;
 pub(crate) mod text;
 mod time;
+mod time_extract;
 mod vector;
-mod zone;
+pub(crate) mod zone;
 
 pub(crate) use op::type_name;
 pub(crate) use regex_cache::CompiledRegex;
