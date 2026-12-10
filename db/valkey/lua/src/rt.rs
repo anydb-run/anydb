@@ -373,6 +373,17 @@ pub enum RetTarget {
   Capture(usize),
 }
 
+/// Error protection attached to one call frame.
+#[derive(Debug, Clone)]
+pub enum Protect {
+  /// `pcall`: a normal return prepends `true`, an error yields `false, err`.
+  PCall,
+  /// `xpcall`: an error runs the stored handler and prepends `false`.
+  Xpcall(Value),
+  /// Running an `xpcall` handler: a normal return prepends `false`.
+  Handler,
+}
+
 /// One active call frame.
 #[derive(Debug)]
 pub struct Frame {
@@ -390,6 +401,8 @@ pub struct Frame {
   pub up_li: Vec<UpCell>,
   /// Open captured registers.
   pub open_up_li: Vec<Option<UpCell>>,
+  /// Error protection installed by an enclosing `pcall`/`xpcall`.
+  pub protect: Option<Protect>,
 }
 
 impl Frame {
@@ -423,6 +436,7 @@ impl Frame {
       var_arg_li,
       up_li,
       open_up_li,
+      protect: None,
     })
   }
 
@@ -528,6 +542,8 @@ pub struct Thread {
   pub entry: Option<Value>,
   /// Suspended async host call waiting for its reply.
   pub pending: Option<HostCall>,
+  /// Protection wrapping the reply of a direct native `pcall` target.
+  pub pending_protect: Option<Protect>,
 }
 
 impl Thread {
@@ -544,6 +560,7 @@ impl Thread {
       capture_li: Vec::new(),
       entry: None,
       pending: None,
+      pending_protect: None,
     }
     .with_root(proto)
   }
@@ -561,6 +578,7 @@ impl Thread {
       capture_li: Vec::new(),
       entry: Some(entry),
       pending: None,
+      pending_protect: None,
     }
   }
 

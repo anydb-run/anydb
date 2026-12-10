@@ -24,6 +24,7 @@ pub struct Table {
   pos: HashMap<Key, usize>,
   array_len: u32,
   meta: Option<TableRef>,
+  readonly: bool,
 }
 
 impl Table {
@@ -42,7 +43,21 @@ impl Table {
       pos: HashMap::new(),
       array_len: 0,
       meta: None,
+      readonly: false,
     }
+  }
+
+  /// Whether script writes must be rejected for this table.
+  #[inline]
+  #[must_use]
+  pub const fn is_readonly(&self) -> bool {
+    self.readonly
+  }
+
+  /// Freezes this table against every script write path.
+  #[inline]
+  pub fn set_readonly(&mut self) {
+    self.readonly = true;
   }
 
   /// Reads one raw field.

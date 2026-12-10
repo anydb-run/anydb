@@ -58,7 +58,7 @@ fn script_store_loads_evaluates_and_evicts_by_sha1() {
 
   let proto = store.find(hex.as_ref()).expect("find");
   assert_eq!(
-    vm.execute_sync(&proto, &abort).expect("execute"),
+    block_on(vm.execute(&proto, &abort)).expect("execute"),
     LuaValue::Number(2.0)
   );
   assert_eq!(digest.len(), 20);
@@ -234,63 +234,5 @@ fn server_global_registers_and_calls_functions_like_redis() {
   assert_eq!(ro, LuaValue::text("k:v"));
 }
 
-use core::{
-  future::{Future as ShimFuture, ready as shim_ready},
-  pin::pin as shim_pin,
-  task::{Context as ShimCtx, Poll as ShimPoll, Waker as ShimWaker},
-};
-use std::rc::Rc as ShimRc;
-
-use anydb_valkey_lua::{
-  Error as ShimLuaError, LuaHost as ShimLuaHost, LuaProto as ShimProto, LuaVm as ShimVm,
-  Result as ShimResult,
-};
-use hio_sync::AbortToken as ShimAbort;
-
-struct NullHost;
-
-impl ShimLuaHost for NullHost {
-  fn call(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
-    shim_ready(Err(ShimLuaError::Runtime("redis.call is not available")))
-  }
-
-  fn pcall(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
-    shim_ready(Err(ShimLuaError::Runtime("redis.pcall is not available")))
-  }
-
-  fn log(&mut self, _level: i32, _msg: &[u8]) {}
-}
-
-fn new_vm() -> ShimVm<NullHost> {
-  ShimVm::with_host(NullHost)
-}
-
-fn block_on<F: ShimFuture>(future: F) -> F::Output {
-  let mut future = shim_pin!(future);
-  let waker = ShimWaker::noop();
-  let mut cx = ShimCtx::from_waker(waker);
-  loop {
-    match future.as_mut().poll(&mut cx) {
-      ShimPoll::Ready(value) => return value,
-      ShimPoll::Pending => {}
-    }
-  }
-}
-
-trait ExecExt {
-  fn execute_sync(&mut self, proto: &ShimRc<ShimProto>, abort: &ShimAbort) -> ShimResult<LuaValue>;
-}
-
-impl<H: ShimLuaHost> ExecExt for ShimVm<H> {
-  fn execute_sync(&mut self, proto: &ShimRc<ShimProto>, abort: &ShimAbort) -> ShimResult<LuaValue> {
-    block_on(ShimVm::execute(self, proto, abort))
-  }
-}
+mod support;
+pub use support::{NullHost, block_on, new_vm};

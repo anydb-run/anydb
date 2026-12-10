@@ -227,20 +227,5 @@ fn redisson_rate_limiter_release_runs_unmodified() {
   assert_eq!(set.1.get(1), Some(&LuaValue::Number(10.0)));
 }
 
-use core::{
-  future::Future as ShimFuture,
-  pin::pin as shim_pin,
-  task::{Context as ShimCtx, Poll as ShimPoll, Waker as ShimWaker},
-};
-
-fn block_on<F: ShimFuture>(future: F) -> F::Output {
-  let mut future = shim_pin!(future);
-  let waker = ShimWaker::noop();
-  let mut cx = ShimCtx::from_waker(waker);
-  loop {
-    match future.as_mut().poll(&mut cx) {
-      ShimPoll::Ready(value) => return value,
-      ShimPoll::Pending => {}
-    }
-  }
-}
+mod support;
+pub use support::{NullHost, block_on, new_vm};

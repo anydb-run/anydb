@@ -33,9 +33,9 @@ pub use proto::{
   DEFAULT_INSTR_BUDGET, Instr, LuaProto, MAX_CALL_DEPTH, MAX_CONST, MAX_STACK, MULTI, UpDesc,
 };
 pub use registry::{FcallArgs, FunctionInfo, FunctionRegistry, ScriptStore};
-pub use reply::{ScriptReply, clean_line};
+pub use reply::{ScriptReply, clean_line, error_table};
 pub use value::{LuaKey, LuaTable, LuaValue};
-pub use vm::{ExecState, LuaVm};
+pub use vm::{ExecState, LuaVm, SharedLuaEnv};
 
 /// Compiles one Lua 5.1 source chunk into its shared top-level prototype.
 pub fn compile_source(src: &[u8]) -> Result<Rc<LuaProto>> {

@@ -4,20 +4,20 @@ use core::mem::take;
 use std::rc::Rc;
 
 use super::{
-  CallSpec, Ctx, ExecState, drive_until, frame, frame_mut,
+  CallSpec, Ctx, ExecState, deliver, drive_until, fatal_error, frame, frame_mut,
   meta::{
     ArithOp, CmpOp, MAX_META_DEPTH, arith, compare, concat, get_table, len_value, metamethod,
     set_table, unary_minus,
   },
-  native::invoke_native,
-  reg, set_reg, value_public,
+  native::{error_value, invoke_native},
+  reg, set_reg, start_handler, value_public,
 };
 use crate::{
   Error, Result,
   builtin::Native,
   host::{HostCall, LuaHost},
   proto::{Instr, MAX_CALL_DEPTH, MAX_STACK, UpDesc, is_multi, multi_fixed},
-  rt::{Closure, Frame, Key, ResumeSlot, RetTarget, Table, Thread, ThreadStatus, Value},
+  rt::{Closure, Frame, Key, Protect, ResumeSlot, RetTarget, Table, Thread, ThreadStatus, Value},
 };
 
 /// How one call instruction resolved.
@@ -140,7 +140,8 @@ pub(super) fn step<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Res
         .ok_or(Error::Constant(kidx as usize))?;
       let key = Key::from_value(&Value::from_public(value))
         .ok_or(Error::Runtime("global name must be a string"))?;
-      let value = ctx.global().borrow().raw_get(&key);
+      let global = ctx.global();
+      let value = get_table(thread, ctx, Value::Table(global), key.to_value())?;
       set_reg(thread, dst, value)?;
     }
     Instr::SetGlobal(kidx, src) => {
@@ -185,6 +186,9 @@ pub(super) fn step<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Res
       let Value::Table(table) = table else {
         return Err(Error::Runtime("table append on a non-table"));
       };
+      if table.borrow().is_readonly() {
+        return Err(Error::Runtime("attempt to modify a read-only table"));
+      }
       let total = if is_multi(cnt) {
         multi_fixed(cnt) + thread.multi_cnt
       } else {
@@ -209,6 +213,9 @@ pub(super) fn step<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Res
       let Value::Table(table) = table else {
         return Err(Error::Runtime("list store on a non-table"));
       };
+      if table.borrow().is_readonly() {
+        return Err(Error::Runtime("attempt to modify a read-only table"));
+      }
       let total = if is_multi(cnt) {
         multi_fixed(cnt) + thread.multi_cnt
       } else {
@@ -381,11 +388,15 @@ pub(super) fn write_result(
   Ok(())
 }
 
-fn finish_return(thread: &mut Thread, value_li: Vec<Value>) -> Result<ExecState> {
+fn finish_return(thread: &mut Thread, mut value_li: Vec<Value>) -> Result<ExecState> {
   let Some(callee) = thread.frame_li.pop() else {
     thread.status = ThreadStatus::Dead;
     return Ok(ExecState::Done);
   };
+  if let Some(protect) = &callee.protect {
+    let prefix = Value::Bool(!matches!(protect, Protect::Handler));
+    value_li.insert(0, prefix);
+  }
   if let RetTarget::Capture(slot) = callee.ret {
     if let Some(entry) = thread.capture_li.get_mut(slot) {
       *entry = value_li;
@@ -438,6 +449,9 @@ fn do_call<H: LuaHost>(
     arg_li.push(reg(thread, base + idx)?);
   }
   if matches!(func, Value::Native(Native::CoroutineYield)) {
+    if thread.frame_li.iter().any(|item| item.protect.is_some()) {
+      return Err(Error::Runtime("attempt to yield across a C-call boundary"));
+    }
     let frame_idx = thread.frame_li.len() - 1;
     thread.yield_li = arg_li;
     thread.resume = Some(ResumeSlot {
@@ -447,6 +461,9 @@ fn do_call<H: LuaHost>(
     });
     thread.status = ThreadStatus::Suspended;
     return Ok(CallFlow::Yielded);
+  }
+  if let Value::Native(native @ (Native::PCall | Native::Xpcall)) = func {
+    return begin_protect(thread, ctx, native, arg_li, dst, retc);
   }
   if let Value::Native(native @ (Native::RedisCall | Native::RedisPCall)) = func {
     let cmd = arg_li.first().cloned().unwrap_or_default();
@@ -508,6 +525,108 @@ fn do_call<H: LuaHost>(
       Err(Error::Runtime("attempt to call a non-function value"))
     }
   }
+}
+
+/// Starts one protected `pcall`/`xpcall` call on the main frame stack.
+fn begin_protect<H: LuaHost>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+  native: Native,
+  arg_li: Vec<Value>,
+  dst: u32,
+  retc: u32,
+) -> Result<CallFlow> {
+  let is_pcall = native == Native::PCall;
+  let mut target = arg_li.first().cloned().unwrap_or_default();
+  let protect = if is_pcall {
+    Protect::PCall
+  } else {
+    Protect::Xpcall(arg_li.get(1).cloned().unwrap_or_default())
+  };
+  let start = if is_pcall { 1 } else { 2 };
+  let mut args = arg_li.get(start..).unwrap_or_default().to_vec();
+  let ret = RetTarget::Register { dst, cnt: retc };
+  for _ in 0..MAX_META_DEPTH {
+    match target {
+      Value::Func(closure) => {
+        if thread.frame_li.len() >= MAX_CALL_DEPTH {
+          return Err(Error::StackOverflow);
+        }
+        let mut frame = Frame::new(
+          Rc::clone(&closure.proto),
+          take(&mut args),
+          closure.up_li.clone(),
+          ret,
+        )?;
+        frame.protect = Some(protect);
+        thread.frame_li.push(frame);
+        return Ok(CallFlow::Continue);
+      }
+      Value::Native(item) => {
+        if matches!(item, Native::RedisCall | Native::RedisPCall) {
+          let cmd = args.first().cloned().unwrap_or_default();
+          let Some(mut cmd) = cmd.to_bytes() else {
+            let err = Error::Runtime("redis command name must be a string");
+            return protect_catch(thread, ctx, protect, err, ret);
+          };
+          cmd.make_ascii_uppercase();
+          let host_arg_li = args.iter().skip(1).map(value_public).collect();
+          thread.pending = Some(HostCall {
+            cmd,
+            arg_li: host_arg_li,
+            is_pcall: item == Native::RedisPCall,
+            dst,
+            retc,
+          });
+          thread.pending_protect = Some(protect);
+          return Ok(CallFlow::HostCall);
+        }
+        return match invoke_native(thread, ctx, item, &args) {
+          Ok(mut value_li) => {
+            value_li.insert(0, Value::Bool(true));
+            deliver(thread, ret, value_li)?;
+            Ok(CallFlow::Continue)
+          }
+          Err(err) => protect_catch(thread, ctx, protect, err, ret),
+        };
+      }
+      Value::Table(_) => {
+        ctx.charge()?;
+        let Some(meta) = metamethod(ctx, &target, "__call") else {
+          let err = Error::Runtime("attempt to call a table value");
+          return protect_catch(thread, ctx, protect, err, ret);
+        };
+        let mut call_arg = Vec::with_capacity(args.len() + 1);
+        call_arg.push(target.clone());
+        call_arg.append(&mut args);
+        args = call_arg;
+        target = meta;
+      }
+      Value::Nil | Value::Bool(_) | Value::Number(_) | Value::Str(_) | Value::Thread(_) => {
+        let err = Error::Runtime("attempt to call a non-function value");
+        return protect_catch(thread, ctx, protect, err, ret);
+      }
+    }
+  }
+  Err(Error::Runtime("metamethod chain is too deep"))
+}
+
+fn protect_catch<H: LuaHost>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+  protect: Protect,
+  err: Error,
+  ret: RetTarget,
+) -> Result<CallFlow> {
+  if fatal_error(&err) {
+    return Err(err);
+  }
+  match protect {
+    Protect::PCall => deliver(thread, ret, vec![Value::Bool(false), error_value(&err)])?,
+    Protect::Xpcall(handler) => start_handler(thread, ctx, handler, error_value(&err), ret)?,
+    Protect::Handler => return Err(err),
+  }
+  Ok(CallFlow::Continue)
 }
 
 pub(super) fn call_sync<H: LuaHost>(

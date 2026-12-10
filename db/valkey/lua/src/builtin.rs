@@ -176,6 +176,8 @@ pub enum Native {
   JsonEncode,
   /// `cjson.decode`
   JsonDecode,
+  /// `cjson.encode_empty_table_as_array` option writer.
+  JsonEmptyArrayOption,
   /// `cjson.null` sentinel.
   JsonNull,
   /// `coroutine.create`

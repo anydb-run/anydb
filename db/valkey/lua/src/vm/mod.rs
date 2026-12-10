@@ -16,14 +16,20 @@ use anydb_base::{Error as BaseError, TimeoutBudget};
 use anydb_valkey_proto::RespVersion;
 use hio_sync::AbortToken;
 
-use self::{native::install_global, op::step};
+use self::{
+  meta::{MAX_META_DEPTH, metamethod},
+  native::{error_value, install_global, invoke_native},
+  op::step,
+};
 use crate::{
-  DEFAULT_INSTR_BUDGET, Error, Result, compile_source,
+  DEFAULT_INSTR_BUDGET, Error, Result,
+  builtin::Native,
+  compile_source,
   host::{HostCall, LuaHost},
-  proto::{LuaProto, MAX_CONST, MAX_STACK},
+  proto::{LuaProto, MAX_CALL_DEPTH, MAX_CONST, MAX_STACK},
   registry::Registration,
   reply::error_table,
-  rt::{Frame, Key, RetTarget, Table, TableRef, Thread, ThreadStatus, Value},
+  rt::{Frame, Key, Protect, RetTarget, Table, TableRef, Thread, ThreadStatus, Value},
   value::{LuaTable, LuaValue},
 };
 
@@ -65,6 +71,8 @@ pub struct Ctx<'a, H: LuaHost> {
   reg: &'a mut Vec<Registration>,
   /// Per-invocation RESP protocol dialect controlled by `setresp`.
   resp_version: &'a mut RespVersion,
+  /// Whether `cjson.encode` renders an empty table as an array.
+  pub(super) cjson_empty_as_array: bool,
 }
 
 impl<H: LuaHost> Ctx<'_, H> {
@@ -148,10 +156,8 @@ pub enum ExecState {
 /// `PhantomData<*mut ()>` keeps the VM `!Send` even when the host type is
 /// `Send`: one script always runs on the core that owns its session.
 pub struct LuaVm<H: LuaHost> {
-  /// Shared read-only `_G` prototype built once per VM.
-  base_global: TableRef,
-  /// String metatable installed alongside [`Self::base_global`].
-  str_meta: Option<TableRef>,
+  /// Immutable standard-library prototype shared by executions.
+  shared: SharedLuaEnv,
   global_map: LuaTable,
   host: H,
   budget: u32,
@@ -160,6 +166,34 @@ pub struct LuaVm<H: LuaHost> {
   rng: u64,
   resp_version: RespVersion,
   _not_send: PhantomData<*mut ()>,
+}
+
+/// Immutable global prototype shared by every execution on one core.
+///
+/// The prototype carries `_G` and the whole standard library, each sealed
+/// against script writes. Executions mount a lightweight per-call environment
+/// on top of it, so `EVALSHA` never rebuilds the library and no script can
+/// observe another script's globals.
+#[derive(Clone)]
+pub struct SharedLuaEnv {
+  global: TableRef,
+  str_meta: Option<TableRef>,
+}
+
+impl SharedLuaEnv {
+  /// Builds and seals one standard-library prototype.
+  #[must_use]
+  pub fn new() -> Self {
+    let global = Table::new_shared();
+    let str_meta = install_global(&global);
+    Self { global, str_meta }
+  }
+}
+
+impl Default for SharedLuaEnv {
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 impl<H: LuaHost> LuaVm<H> {
@@ -174,10 +208,19 @@ impl<H: LuaHost> LuaVm<H> {
   #[inline]
   #[must_use]
   pub fn with_host_budget(host: H, budget: u32) -> Self {
-    let (base_global, str_meta) = build_base_global();
+    Self::assemble(SharedLuaEnv::new(), host, budget)
+  }
+
+  /// Builds a VM over a standard-library prototype reused across executions.
+  #[inline]
+  #[must_use]
+  pub fn with_shared_env(shared: &SharedLuaEnv, host: H) -> Self {
+    Self::assemble(shared.clone(), host, DEFAULT_INSTR_BUDGET)
+  }
+
+  fn assemble(shared: SharedLuaEnv, host: H, budget: u32) -> Self {
     Self {
-      base_global,
-      str_meta,
+      shared,
       global_map: LuaTable::new(),
       host,
       budget,
@@ -272,14 +315,42 @@ impl<H: LuaHost> LuaVm<H> {
     if proto.code.is_empty() {
       return Err(Error::Runtime("lua chunk has no instruction"));
     }
-    let global = Rc::clone(&self.base_global);
-    seed_global(&global, &self.global_map);
+    let global = self.call_env();
     let quota = Quota {
       left: self.budget,
       tick: 0,
     };
     let thread = Thread::main(Rc::clone(proto));
-    Ok((global, self.str_meta.clone(), quota, thread))
+    Ok((global, self.shared.str_meta.clone(), quota, thread))
+  }
+
+  /// Builds the lightweight per-call environment mounted over the prototype.
+  fn call_env(&self) -> TableRef {
+    let env = Table::new_shared();
+    let meta = Table::new_shared();
+    {
+      let mut meta_table = meta.borrow_mut();
+      meta_table.raw_set(
+        Key::Str(Rc::from(b"__index".as_slice())),
+        Value::Table(Rc::clone(&self.shared.global)),
+      );
+      meta_table.raw_set(
+        Key::Str(Rc::from(b"__newindex".as_slice())),
+        Value::Native(Native::GlobalGuard),
+      );
+    }
+    env.borrow_mut().set_meta(Some(meta));
+    {
+      let mut table = env.borrow_mut();
+      for name in ["KEYS", "ARGV"] {
+        table.raw_set(
+          Key::Str(Rc::from(name.as_bytes())),
+          Value::Table(Table::new_shared()),
+        );
+      }
+    }
+    seed_global(&env, &self.global_map);
+    env
   }
 
   async fn run(
@@ -304,23 +375,13 @@ impl<H: LuaHost> LuaVm<H> {
         rng: self.rng,
         reg: &mut self.reg_out,
         resp_version: &mut self.resp_version,
+        cjson_empty_as_array: false,
       };
       ctx.check_timeout()?;
       drive_async(&mut thread, &mut ctx).await
     };
     finish(outcome, thread)
   }
-}
-
-/// Builds the shared standard-library environment of one VM.
-fn build_base_global() -> (TableRef, Option<TableRef>) {
-  let global = Table::new_shared();
-  let str_meta = install_global(&global);
-  global.borrow_mut().raw_set(
-    Key::Str(Rc::from(b"_G".as_slice())),
-    Value::Table(Rc::clone(&global)),
-  );
-  (global, str_meta)
 }
 
 fn finish(outcome: Result<ExecState>, thread: Thread) -> Result<LuaValue> {
@@ -347,36 +408,161 @@ fn seed_global(global: &TableRef, host: &LuaTable) {
   }
 }
 
-fn apply_host(thread: &mut Thread, call: HostCall, out: Result<LuaValue>) -> Result<()> {
+fn apply_host<H: LuaHost>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+  call: HostCall,
+  out: Result<LuaValue>,
+) -> Result<()> {
+  let protect = thread.pending_protect.take();
+  let ret = RetTarget::Register {
+    dst: call.dst,
+    cnt: call.retc,
+  };
   let value_li = match out {
-    Ok(raw) => vec![value_internal(&raw)],
+    Ok(raw) => {
+      let mut item_li = vec![value_internal(&raw)];
+      if let Some(item) = &protect {
+        item_li.insert(0, Value::Bool(!matches!(item, Protect::Handler)));
+      }
+      item_li
+    }
     Err(err) => {
       if fatal_error(&err) {
         return Err(err);
       }
-      if call.is_pcall {
-        vec![value_internal(&error_table(format!("{err}").as_bytes()))]
-      } else {
-        return Err(err);
+      match protect {
+        None if call.is_pcall => {
+          vec![value_internal(&error_table(format!("{err}").as_bytes()))]
+        }
+        None => return Err(err),
+        Some(Protect::PCall) => vec![Value::Bool(false), error_value(&err)],
+        Some(Protect::Xpcall(handler)) => {
+          return start_handler(thread, ctx, handler, error_value(&err), ret);
+        }
+        Some(Protect::Handler) => return Err(err),
       }
     }
   };
-  let Thread {
-    frame_li,
-    multi_cnt,
-    ..
-  } = thread;
-  let Some(caller) = frame_li.last_mut() else {
-    return Err(Error::Runtime("lua frame stack is empty"));
+  deliver(thread, ret, value_li)
+}
+
+/// Writes one call result into its destination.
+pub(super) fn deliver(thread: &mut Thread, ret: RetTarget, value_li: Vec<Value>) -> Result<()> {
+  match ret {
+    RetTarget::Capture(slot) => {
+      if let Some(entry) = thread.capture_li.get_mut(slot) {
+        *entry = value_li;
+      }
+      Ok(())
+    }
+    RetTarget::Register { dst, cnt } => {
+      let Some(caller) = thread.frame_li.last_mut() else {
+        thread.ret_li = value_li;
+        thread.status = ThreadStatus::Dead;
+        return Ok(());
+      };
+      op::write_result(caller, dst, cnt, &value_li, &mut thread.multi_cnt)
+    }
+  }
+}
+
+/// Runs one `xpcall` handler over an error value.
+pub(super) fn start_handler<H: LuaHost>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+  mut handler: Value,
+  message: Value,
+  ret: RetTarget,
+) -> Result<()> {
+  let mut arg_li = vec![message];
+  for _ in 0..MAX_META_DEPTH {
+    match handler {
+      Value::Func(closure) => {
+        if thread.frame_li.len() >= MAX_CALL_DEPTH {
+          return Err(Error::StackOverflow);
+        }
+        let mut frame = Frame::new(
+          Rc::clone(&closure.proto),
+          take(&mut arg_li),
+          closure.up_li.clone(),
+          ret,
+        )?;
+        frame.protect = Some(Protect::Handler);
+        thread.frame_li.push(frame);
+        return Ok(());
+      }
+      Value::Native(native) => {
+        if matches!(native, Native::RedisCall | Native::RedisPCall) {
+          return Err(Error::Runtime(
+            "xpcall handler cannot run an async host call",
+          ));
+        }
+        let value_li = invoke_native(thread, ctx, native, &arg_li)?;
+        let mut out = Vec::with_capacity(value_li.len() + 1);
+        out.push(Value::Bool(false));
+        out.extend(value_li);
+        return deliver(thread, ret, out);
+      }
+      Value::Table(_) => {
+        ctx.charge()?;
+        let meta = metamethod(ctx, &handler, "__call")
+          .ok_or(Error::Runtime("attempt to call a table value"))?;
+        let mut call_arg = Vec::with_capacity(arg_li.len() + 1);
+        call_arg.push(handler.clone());
+        call_arg.append(&mut arg_li);
+        arg_li = call_arg;
+        handler = meta;
+      }
+      Value::Nil | Value::Bool(_) | Value::Number(_) | Value::Str(_) | Value::Thread(_) => {
+        return Err(Error::Runtime("attempt to call a non-function value"));
+      }
+    }
+  }
+  Err(Error::Runtime("metamethod chain is too deep"))
+}
+
+/// Unwinds the frame stack to the nearest `pcall`/`xpcall` protection.
+pub(super) fn recover<H: LuaHost>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+  err: Error,
+) -> Result<()> {
+  if fatal_error(&err) {
+    return Err(err);
+  }
+  let Some(idx) = thread
+    .frame_li
+    .iter()
+    .rposition(|item| matches!(item.protect, Some(Protect::PCall | Protect::Xpcall(_))))
+  else {
+    return Err(err);
   };
-  op::write_result(caller, call.dst, call.retc, &value_li, multi_cnt)
+  let tail = thread.frame_li.split_off(idx);
+  let Some(callee) = tail.into_iter().next() else {
+    return Err(err);
+  };
+  let ret = callee.ret;
+  thread.pending = None;
+  match callee.protect {
+    Some(Protect::PCall) => deliver(thread, ret, vec![Value::Bool(false), error_value(&err)]),
+    Some(Protect::Xpcall(handler)) => start_handler(thread, ctx, handler, error_value(&err), ret),
+    _ => Err(err),
+  }
 }
 
 async fn drive_async<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
   loop {
     let mut slice = YIELD_EVERY;
     loop {
-      match step(thread, ctx)? {
+      let state = match step(thread, ctx) {
+        Ok(state) => state,
+        Err(err) => {
+          recover(thread, ctx, err)?;
+          break;
+        }
+      };
+      match state {
         ExecState::Running => {
           slice -= 1;
           if slice == 0 {
@@ -392,7 +578,9 @@ async fn drive_async<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> R
           } else {
             ctx.host.call(&call.cmd, &call.arg_li).await
           };
-          apply_host(thread, call, out)?;
+          if let Err(err) = apply_host(thread, ctx, call, out) {
+            recover(thread, ctx, err)?;
+          }
           break;
         }
         other => return Ok(other),
@@ -427,9 +615,10 @@ pub(super) fn set_reg(thread: &mut Thread, idx: u32, value: Value) -> Result<()>
 /// Drives one thread until it finishes or yields.
 pub fn drive<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
   loop {
-    let state = step(thread, ctx)?;
-    if state != ExecState::Running {
-      return Ok(state);
+    match step(thread, ctx) {
+      Ok(state) if state != ExecState::Running => return Ok(state),
+      Ok(_) => {}
+      Err(err) => recover(thread, ctx, err)?,
     }
   }
 }
@@ -470,8 +659,7 @@ fn prepare_call_once<H: LuaHost>(
   func: Value,
   arg_li: Vec<Value>,
 ) -> Result<Setup> {
-  let global = Rc::clone(&vm.base_global);
-  seed_global(&global, &vm.global_map);
+  let global = vm.call_env();
   let quota = Quota {
     left: vm.budget,
     tick: 0,
@@ -491,7 +679,7 @@ fn prepare_call_once<H: LuaHost>(
     _ => return Err(Error::Runtime("function callback is not callable")),
   }
   vm.reg_out.clear();
-  Ok((global, vm.str_meta.clone(), quota, thread))
+  Ok((global, vm.shared.str_meta.clone(), quota, thread))
 }
 
 /// Executes one callable value on a fresh thread and returns its first result.
@@ -516,6 +704,7 @@ pub(crate) async fn call_once<H: LuaHost>(
       rng: vm.rng,
       reg: &mut vm.reg_out,
       resp_version: &mut vm.resp_version,
+      cjson_empty_as_array: false,
     };
     ctx.check_timeout()?;
     drive_async(&mut thread, &mut ctx).await

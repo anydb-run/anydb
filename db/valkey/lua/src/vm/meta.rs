@@ -324,19 +324,31 @@ pub(super) fn set_table<H: LuaHost>(
     let Value::Table(shared) = current else {
       return Err(Error::Runtime("attempt to index a non-table value"));
     };
+    let readonly = shared.borrow().is_readonly();
     let exists = !matches!(shared.borrow().raw_get(&index), Value::Nil);
     if exists {
+      if readonly {
+        return Err(Error::Runtime("attempt to modify a read-only table"));
+      }
       shared.borrow_mut().raw_set(index.clone(), value);
       return Ok(());
     }
     let table_value = Value::Table(Rc::clone(&shared));
     match metamethod(ctx, &table_value, "__newindex") {
-      Some(Value::Table(target)) => current = Value::Table(target),
+      Some(Value::Table(target)) => {
+        if readonly {
+          return Err(Error::Runtime("attempt to modify a read-only table"));
+        }
+        current = Value::Table(target);
+      }
       Some(meta) => {
         let _ = call_sync(thread, ctx, meta, vec![table_value, key, value])?;
         return Ok(());
       }
       None => {
+        if readonly {
+          return Err(Error::Runtime("attempt to modify a read-only table"));
+        }
         shared.borrow_mut().raw_set(index, value);
         return Ok(());
       }
