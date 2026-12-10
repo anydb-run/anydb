@@ -6,7 +6,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling};
+use anydb_base::{DatabaseId, EngineKind, KeyspaceId, RoleId, RoleScope, TenantId, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
 use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
 use anydb_mariadb_server::{
@@ -46,7 +46,7 @@ fn static_generic_engine_runs_ddl_and_dml() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let raw = cluster.add_keyspace("anydb").id.unwrap_or(1).max(1);
-    let keyspace_id = anydb_base::KeyspaceId::new(raw.min(0x00FF_FFFF)).unwrap_or_default();
+    let keyspace_id = KeyspaceId::new(raw.min(0x00FF_FFFF)).unwrap_or_default();
     let codec = KeyspaceCodec::new(keyspace_id, "anydb");
     let catalog_client = MockTiKvClient::new(cluster.clone(), codec.clone());
     let auto_client = MockTiKvClient::new(cluster.clone(), codec.clone());

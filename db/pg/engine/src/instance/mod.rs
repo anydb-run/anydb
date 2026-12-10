@@ -1,5 +1,6 @@
 //! Per-process engine instance and the `N + 1` core topology.
 
+use anydb_kv::GcCoordinator;
 mod builder;
 mod cdc;
 mod session;
@@ -622,7 +623,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
           && let Some(gc) = &self.gc
         {
           let backend = self.engine.kv_backend();
-          let coord = anydb_kv::GcCoordinator::new(
+          let coord = GcCoordinator::new(
             &self.engine.keyspace,
             u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
           );

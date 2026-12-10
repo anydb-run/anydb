@@ -8,7 +8,7 @@
 use core::cell::Cell;
 use std::{collections::BTreeMap, rc::Rc, slice, time::Instant};
 
-use anydb::{AnyDbConfig, EmbedReplBackend, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling};
 use anydb_kv::{
   CdcBatch, CdcClient, CdcOp, KeyspaceCodec, KvBackend, KvError, KvResult, LocalRegionCache,
@@ -531,14 +531,7 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
 
     // The shared replication handler serves IDENTIFY_SYSTEM, creates a slot,
     // and streams `origin 'none'` frames across a disconnect/reconnect pair.
-    let backend = EmbedReplBackend::new(
-      KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone())),
-      codec.clone(),
-      engine.catalog.clone(),
-      tenant.tenant_id.get(),
-      database.db_id.get(),
-    )
-    .with_dir(Rc::clone(&engine.dir));
+    let backend = engine.repl_backend(tenant.tenant_id.get(), database.db_id.get());
     let repl_cfg = ReplConfig::new(tenant.tenant_id, database.db_id, "acme_db");
     let mut service = PgReplService::new(backend, repl_cfg);
     service

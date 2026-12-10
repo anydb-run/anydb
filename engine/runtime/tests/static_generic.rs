@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_base::{EngineKind, KeyspaceLayout, KeyspaceSlot, Tso};
-use anydb_cdc::{CdcChangeBatch, PipelineCfg};
+use anydb_cdc::{CdcChangeBatch, Error, PipelineCfg};
 use anydb_kv::{
   KeyspaceCodec, KvClient, MockCluster, MockTiKvClient, PdClient, TiKvClient, TikvCluster,
 };
@@ -24,7 +24,7 @@ struct ProbeFeed {
 impl CdcFeedSpi for ProbeFeed {
   async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
     if self.aborted {
-      return Err(anydb_cdc::Error::Aborted);
+      return Err(Error::Aborted);
     }
     Ok(None)
   }

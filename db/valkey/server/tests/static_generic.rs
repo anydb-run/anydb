@@ -4,6 +4,7 @@
 //! and the session directly over `MockTiKvClient`, proving the Valkey engine
 //! core is monomorphised on `KvClient` alone.
 
+use anydb_base::TenantId;
 mod support;
 
 use anydb_base::{
@@ -40,7 +41,7 @@ fn mock_cluster(name: &str) -> (MockCluster, KeyspaceId) {
 
 /// Builds the resident `<prefix>_sys` snapshot of the default tenant.
 fn tenant_snapshot(tenant: &str) -> TenantSnapshot {
-  let tenant_id = anydb_base::TenantId::new(1);
+  let tenant_id = TenantId::new(1);
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::Valkey);
   TenantSnapshot {

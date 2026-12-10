@@ -293,7 +293,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
 fn tier2_session_and_autoid_cache_stay_bounded() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let tier2 = Tier2State::new();
+    let tier2 = Tier2State::<KvBackend>::new();
     let tenant = TenantId::new(1);
     let db = DatabaseId::new(1);
     for step in 0..5_000_u64 {
