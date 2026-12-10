@@ -97,6 +97,23 @@ impl IoStream {
       Self::Tcp(_) | Self::Uds(_) | Self::Ktls(_) => None,
     }
   }
+
+  /// Whether unread bytes live only in the socket's managed read window.
+  ///
+  /// A userspace TLS record machine keeps the decrypted plaintext, the unread
+  /// ciphertext and a peer close inside its detached TLS state, which
+  /// dehydration hands over intact beside the transport. Only bytes parked
+  /// below it in the socket window would be dropped when the idle pool rebuilds
+  /// the socket from its raw descriptor, so the check must not include the TLS
+  /// state itself.
+  #[inline]
+  fn has_transport_buffered_read(&self) -> bool {
+    match self {
+      Self::Tcp(io) | Self::Ktls(io) => io.has_buffered_read(),
+      Self::Tls(io) => io.get_ref().has_buffered_read(),
+      Self::Uds(_) => false,
+    }
+  }
 }
 
 impl AsyncReadable for IoStream {
@@ -297,10 +314,12 @@ impl NetConn {
   ///
   /// # Errors
   ///
-  /// Returns [`Error::IdleWouldBlock`] when unread data remains buffered in the
-  /// transport or kTLS cannot yield the socket, and [`Error::NotTcp`] for UDS.
+  /// Returns [`Error::IdleWouldBlock`] when unread bytes remain in the socket's
+  /// managed read window or kTLS cannot yield the socket, and [`Error::NotTcp`]
+  /// for UDS. Userspace TLS state travels with the transport, so decrypted or
+  /// record bytes parked inside it do not block dehydration.
   pub fn into_idle_transport(self) -> Result<IdleTransport> {
-    if self.io.has_buffered_read() {
+    if self.io.has_transport_buffered_read() {
       return Err(Error::IdleWouldBlock);
     }
     let Self { io, pool, .. } = self;
