@@ -1,6 +1,6 @@
 //! Integration tests for the built-in `vector` (`pgvector`) extension provider.
 
-use std::{rc::Rc, slice::from_ref};
+use std::slice::from_ref;
 
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_plugin::PgVectorPlugin;
@@ -9,7 +9,7 @@ use anydb_tuple::VectorFloat32Ref;
 
 fn registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();
-  registry.register_builtin(Rc::new(PgVectorPlugin));
+  registry.register_builtin(&PgVectorPlugin);
   registry
     .install_builtin("vector", None, None, false, false)
     .expect("install vector");

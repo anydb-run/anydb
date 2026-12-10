@@ -43,6 +43,9 @@ pub trait PluginHost {
 }
 
 /// Default lightweight [`PluginHost`] backed by an in-memory GUC map when no SQL host is active.
+///
+/// Without a map the context still evaluates pure functions, but a GUC write
+/// reports `feature_not_supported` instead of silently discarding the value.
 #[derive(Debug, Default)]
 pub struct LocalPluginCallCtx<'a> {
   guc_map: Option<&'a mut HashMap<String, String>>,
@@ -68,10 +71,14 @@ impl PluginHost for LocalPluginCallCtx<'_> {
   }
 
   fn set_guc(&mut self, name: &str, value: &str) -> Result<()> {
-    if let Some(map) = self.guc_map.as_mut() {
-      let key = ascii_lower(name);
-      map.insert(key.into_owned(), value.to_owned());
-    }
+    let Some(map) = self.guc_map.as_mut() else {
+      return Err(plugin_err(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "GUC writes require a plugin GUC map",
+      ));
+    };
+    let key = ascii_lower(name);
+    map.insert(key.into_owned(), value.to_owned());
     Ok(())
   }
 

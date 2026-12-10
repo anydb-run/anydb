@@ -16,7 +16,7 @@ use anydb_base::{
 };
 use anydb_plugin_spi::{
   PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef,
-  PluginTypeDef, Result, arity_err, plugin_err,
+  PluginSpec, PluginTypeDef, Result, arity_err, plugin_err,
 };
 use anydb_tuple::{Error, VectorFloat32Ref};
 
@@ -35,8 +35,8 @@ type VecPair<'a> = (VecCow<'a>, VecCow<'a>);
 pub struct PgVectorPlugin;
 
 impl PgPlugin for PgVectorPlugin {
-  fn manifest(&self) -> PluginManifest {
-    PluginManifest {
+  fn spec(&self) -> PluginSpec {
+    let manifest = PluginManifest {
       name: String::from("vector"),
       default_version: String::from("0.8.0"),
       comment: String::from("vector data type and ivfflat and hnsw access methods"),
@@ -46,170 +46,176 @@ impl PgPlugin for PgVectorPlugin {
       require_li: Vec::new(),
       module_pathname: None,
       feature_name: Some("pgvector"),
-    }
-  }
+    };
+    let type_li = {
+      const LI: &[PluginTypeDef] = &[
+        PluginTypeDef::static_def(
+          "vector",
+          SqlType::Vector,
+          false,
+          Some("vector_in"),
+          Some("vector_out"),
+        ),
+        PluginTypeDef::static_def(
+          "halfvec",
+          SqlType::Vector,
+          false,
+          Some("halfvec_in"),
+          Some("halfvec_out"),
+        ),
+      ];
+      LI.to_vec()
+    };
 
-  fn type_li(&self) -> Vec<PluginTypeDef> {
-    const LI: &[PluginTypeDef] = &[
-      PluginTypeDef::static_def(
-        "vector",
-        SqlType::Vector,
-        false,
-        Some("vector_in"),
-        Some("vector_out"),
-      ),
-      PluginTypeDef::static_def(
-        "halfvec",
-        SqlType::Vector,
-        false,
-        Some("halfvec_in"),
-        Some("halfvec_out"),
-      ),
-    ];
-    LI.to_vec()
-  }
+    let func_li = {
+      const LI: &[PluginFuncDef] = &[
+        PluginFuncDef::static_scalar(
+          "l2_distance",
+          &[SqlType::Vector, SqlType::Vector],
+          SqlType::Float8,
+          fn_l2_distance,
+        ),
+        PluginFuncDef::static_scalar(
+          "cosine_distance",
+          &[SqlType::Vector, SqlType::Vector],
+          SqlType::Float8,
+          fn_cosine_distance,
+        ),
+        PluginFuncDef::static_scalar(
+          "inner_product",
+          &[SqlType::Vector, SqlType::Vector],
+          SqlType::Float8,
+          fn_inner_product,
+        ),
+        PluginFuncDef::static_scalar(
+          "vector_negative_inner_product",
+          &[SqlType::Vector, SqlType::Vector],
+          SqlType::Float8,
+          fn_negative_inner_product,
+        ),
+        PluginFuncDef::static_scalar(
+          "l1_distance",
+          &[SqlType::Vector, SqlType::Vector],
+          SqlType::Float8,
+          fn_l1_distance,
+        ),
+        PluginFuncDef::static_scalar(
+          "vector_dims",
+          &[SqlType::Vector],
+          SqlType::Int4,
+          fn_vector_dim,
+        ),
+        PluginFuncDef::static_scalar(
+          "vector_norm",
+          &[SqlType::Vector],
+          SqlType::Float8,
+          fn_vector_norm,
+        ),
+        PluginFuncDef::static_scalar(
+          "l2_normalize",
+          &[SqlType::Vector],
+          SqlType::Vector,
+          fn_l2_normalize,
+        ),
+        PluginFuncDef::static_scalar(
+          "subvector",
+          &[SqlType::Vector, SqlType::Int4, SqlType::Int4],
+          SqlType::Vector,
+          fn_subvector,
+        ),
+        PluginFuncDef::static_scalar(
+          "binary_quantize",
+          &[SqlType::Vector],
+          SqlType::Text,
+          fn_binary_quantize,
+        ),
+      ];
+      LI.to_vec()
+    };
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    const LI: &[PluginFuncDef] = &[
-      PluginFuncDef::static_scalar(
-        "l2_distance",
-        &[SqlType::Vector, SqlType::Vector],
-        SqlType::Float8,
-        fn_l2_distance,
-      ),
-      PluginFuncDef::static_scalar(
-        "cosine_distance",
-        &[SqlType::Vector, SqlType::Vector],
-        SqlType::Float8,
-        fn_cosine_distance,
-      ),
-      PluginFuncDef::static_scalar(
-        "inner_product",
-        &[SqlType::Vector, SqlType::Vector],
-        SqlType::Float8,
-        fn_inner_product,
-      ),
-      PluginFuncDef::static_scalar(
-        "vector_negative_inner_product",
-        &[SqlType::Vector, SqlType::Vector],
-        SqlType::Float8,
-        fn_negative_inner_product,
-      ),
-      PluginFuncDef::static_scalar(
-        "l1_distance",
-        &[SqlType::Vector, SqlType::Vector],
-        SqlType::Float8,
-        fn_l1_distance,
-      ),
-      PluginFuncDef::static_scalar(
-        "vector_dims",
-        &[SqlType::Vector],
-        SqlType::Int4,
-        fn_vector_dim,
-      ),
-      PluginFuncDef::static_scalar(
-        "vector_norm",
-        &[SqlType::Vector],
-        SqlType::Float8,
-        fn_vector_norm,
-      ),
-      PluginFuncDef::static_scalar(
-        "l2_normalize",
-        &[SqlType::Vector],
-        SqlType::Vector,
-        fn_l2_normalize,
-      ),
-      PluginFuncDef::static_scalar(
-        "subvector",
-        &[SqlType::Vector, SqlType::Int4, SqlType::Int4],
-        SqlType::Vector,
-        fn_subvector,
-      ),
-      PluginFuncDef::static_scalar(
-        "binary_quantize",
-        &[SqlType::Vector],
-        SqlType::Text,
-        fn_binary_quantize,
-      ),
-    ];
-    LI.to_vec()
-  }
+    let op_li = {
+      const LI: &[PluginOpDef] = &[
+        vec_op("<->", "l2_distance"),
+        vec_op("<=>", "cosine_distance"),
+        vec_op("<#>", "vector_negative_inner_product"),
+        vec_op("<+>", "l1_distance"),
+      ];
+      LI.to_vec()
+    };
 
-  fn op_li(&self) -> Vec<PluginOpDef> {
-    const LI: &[PluginOpDef] = &[
-      vec_op("<->", "l2_distance"),
-      vec_op("<=>", "cosine_distance"),
-      vec_op("<#>", "vector_negative_inner_product"),
-      vec_op("<+>", "l1_distance"),
-    ];
-    LI.to_vec()
-  }
+    let guc_li = {
+      const LI: &[PluginGucDef] = &[
+        PluginGucDef::static_def(
+          "hnsw.ef_search",
+          "40",
+          "Sets the size of the dynamic candidate list for search.",
+        ),
+        PluginGucDef::static_def(
+          "hnsw.iterative_scan",
+          "off",
+          "Sets the mode for iterative scans.",
+        ),
+        PluginGucDef::static_def(
+          "hnsw.max_scan_tuples",
+          "20000",
+          "Sets the maximum number of tuples to scan for iterative scans.",
+        ),
+        PluginGucDef::static_def(
+          "hnsw.scan_mem_multiplier",
+          "1",
+          "Sets the multiplier for the scanned tuples in iterative scans.",
+        ),
+        PluginGucDef::static_def(
+          "ivfflat.probes",
+          "1",
+          "Sets the number of probes for search.",
+        ),
+        PluginGucDef::static_def(
+          "ivfflat.iterative_scan",
+          "off",
+          "Sets the mode for iterative scans.",
+        ),
+        PluginGucDef::static_def(
+          "ivfflat.max_probes",
+          "32768",
+          "Sets the maximum number of probes for iterative scans.",
+        ),
+      ];
+      LI.to_vec()
+    };
 
-  fn guc_li(&self) -> Vec<PluginGucDef> {
-    const LI: &[PluginGucDef] = &[
-      PluginGucDef::static_def(
-        "hnsw.ef_search",
-        "40",
-        "Sets the size of the dynamic candidate list for search.",
-      ),
-      PluginGucDef::static_def(
-        "hnsw.iterative_scan",
-        "off",
-        "Sets the mode for iterative scans.",
-      ),
-      PluginGucDef::static_def(
-        "hnsw.max_scan_tuples",
-        "20000",
-        "Sets the maximum number of tuples to scan for iterative scans.",
-      ),
-      PluginGucDef::static_def(
-        "hnsw.scan_mem_multiplier",
-        "1",
-        "Sets the multiplier for the scanned tuples in iterative scans.",
-      ),
-      PluginGucDef::static_def(
-        "ivfflat.probes",
-        "1",
-        "Sets the number of probes for search.",
-      ),
-      PluginGucDef::static_def(
-        "ivfflat.iterative_scan",
-        "off",
-        "Sets the mode for iterative scans.",
-      ),
-      PluginGucDef::static_def(
-        "ivfflat.max_probes",
-        "32768",
-        "Sets the maximum number of probes for iterative scans.",
-      ),
-    ];
-    LI.to_vec()
-  }
+    let index_am_li = {
+      const HNSW: &[Cow<'static, str>] = &[
+        Cow::Borrowed("vector_l2_ops"),
+        Cow::Borrowed("vector_cosine_ops"),
+        Cow::Borrowed("vector_ip_ops"),
+        Cow::Borrowed("vector_l1_ops"),
+        Cow::Borrowed("halfvec_l2_ops"),
+        Cow::Borrowed("halfvec_cosine_ops"),
+        Cow::Borrowed("halfvec_ip_ops"),
+        Cow::Borrowed("halfvec_l1_ops"),
+      ];
+      const IVFFLAT: &[Cow<'static, str>] = &[
+        Cow::Borrowed("vector_l2_ops"),
+        Cow::Borrowed("vector_cosine_ops"),
+        Cow::Borrowed("vector_ip_ops"),
+        Cow::Borrowed("halfvec_l2_ops"),
+        Cow::Borrowed("halfvec_cosine_ops"),
+        Cow::Borrowed("halfvec_ip_ops"),
+      ];
+      const LI: &[PluginIndexAmDef] = &[
+        PluginIndexAmDef::static_def("hnsw", HNSW),
+        PluginIndexAmDef::static_def("ivfflat", IVFFLAT),
+      ];
+      LI.to_vec()
+    };
 
-  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
-    const HNSW: &[Cow<'static, str>] = &[
-      Cow::Borrowed("vector_l2_ops"),
-      Cow::Borrowed("vector_cosine_ops"),
-      Cow::Borrowed("vector_ip_ops"),
-      Cow::Borrowed("vector_l1_ops"),
-      Cow::Borrowed("halfvec_l2_ops"),
-      Cow::Borrowed("halfvec_cosine_ops"),
-      Cow::Borrowed("halfvec_ip_ops"),
-      Cow::Borrowed("halfvec_l1_ops"),
-    ];
-    const IVFFLAT: &[Cow<'static, str>] = &[
-      Cow::Borrowed("vector_l2_ops"),
-      Cow::Borrowed("vector_cosine_ops"),
-      Cow::Borrowed("vector_ip_ops"),
-      Cow::Borrowed("halfvec_l2_ops"),
-      Cow::Borrowed("halfvec_cosine_ops"),
-      Cow::Borrowed("halfvec_ip_ops"),
-    ];
-    const LI: &[PluginIndexAmDef] = &[
-      PluginIndexAmDef::static_def("hnsw", HNSW),
-      PluginIndexAmDef::static_def("ivfflat", IVFFLAT),
-    ];
-    LI.to_vec()
+    PluginSpec::new(manifest)
+      .with_type_li(type_li)
+      .with_func_li(func_li)
+      .with_op_li(op_li)
+      .with_guc_li(guc_li)
+      .with_index_am_li(index_am_li)
   }
 }
 

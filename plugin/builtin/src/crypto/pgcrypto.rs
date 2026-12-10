@@ -21,8 +21,8 @@ use core::str::from_utf8;
 
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
 use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginVolatility, Result, arity_err,
-  datum_i32, datum_str, plugin_err,
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec, PluginVolatility, Result,
+  arity_err, datum_i32, datum_str, plugin_err,
 };
 use pwhash::unix::crypt as crypt_password;
 use uuid::Uuid;
@@ -45,8 +45,8 @@ const CRYPT_ALPH: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij
 pub struct PgCryptoPlugin;
 
 impl PgPlugin for PgCryptoPlugin {
-  fn manifest(&self) -> PluginManifest {
-    PluginManifest {
+  fn spec(&self) -> PluginSpec {
+    let manifest = PluginManifest {
       name: String::from("pgcrypto"),
       default_version: String::from("1.3"),
       comment: String::from("cryptographic functions"),
@@ -56,101 +56,100 @@ impl PgPlugin for PgCryptoPlugin {
       require_li: Vec::new(),
       module_pathname: None,
       feature_name: Some("pgcrypto"),
-    }
-  }
-
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    const LI: &[PluginFuncDef] = &[
-      PluginFuncDef::static_scalar("gen_random_uuid", &[], SqlType::Uuid, fn_gen_random_uuid)
+    };
+    PluginSpec::new(manifest).with_func_li({
+      const LI: &[PluginFuncDef] = &[
+        PluginFuncDef::static_scalar("gen_random_uuid", &[], SqlType::Uuid, fn_gen_random_uuid)
+          .with_volatility(PluginVolatility::Volatile),
+        PluginFuncDef::static_scalar(
+          "gen_random_bytes",
+          &[SqlType::Int4],
+          SqlType::Bytea,
+          fn_gen_random_bytes,
+        )
         .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::static_scalar(
-        "gen_random_bytes",
-        &[SqlType::Int4],
-        SqlType::Bytea,
-        fn_gen_random_bytes,
-      )
-      .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::static_scalar(
-        "digest",
-        &[SqlType::AnyNonArray, SqlType::Text],
-        SqlType::Bytea,
-        fn_digest,
-      ),
-      PluginFuncDef::static_scalar(
-        "hmac",
-        &[SqlType::AnyNonArray, SqlType::AnyNonArray, SqlType::Text],
-        SqlType::Bytea,
-        fn_hmac,
-      ),
-      PluginFuncDef::static_scalar("gen_salt", &[SqlType::Text], SqlType::Text, fn_gen_salt)
+        PluginFuncDef::static_scalar(
+          "digest",
+          &[SqlType::AnyNonArray, SqlType::Text],
+          SqlType::Bytea,
+          fn_digest,
+        ),
+        PluginFuncDef::static_scalar(
+          "hmac",
+          &[SqlType::AnyNonArray, SqlType::AnyNonArray, SqlType::Text],
+          SqlType::Bytea,
+          fn_hmac,
+        ),
+        PluginFuncDef::static_scalar("gen_salt", &[SqlType::Text], SqlType::Text, fn_gen_salt)
+          .with_volatility(PluginVolatility::Volatile),
+        PluginFuncDef::static_scalar(
+          "gen_salt",
+          &[SqlType::Text, SqlType::Int4],
+          SqlType::Text,
+          fn_gen_salt,
+        )
         .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::static_scalar(
-        "gen_salt",
-        &[SqlType::Text, SqlType::Int4],
-        SqlType::Text,
-        fn_gen_salt,
-      )
-      .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::static_scalar(
-        "crypt",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Text,
-        fn_crypt,
-      ),
-      PluginFuncDef::static_scalar(
-        "pgp_sym_encrypt",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Bytea,
-        fn_pgp_sym_encrypt,
-      )
-      .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::static_scalar(
-        "pgp_sym_encrypt",
-        &[SqlType::Text, SqlType::Text, SqlType::Text],
-        SqlType::Bytea,
-        fn_pgp_sym_encrypt,
-      )
-      .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::static_scalar(
-        "pgp_sym_encrypt_bytea",
-        &[SqlType::Bytea, SqlType::Text],
-        SqlType::Bytea,
-        fn_pgp_sym_encrypt,
-      )
-      .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::static_scalar(
-        "pgp_sym_encrypt_bytea",
-        &[SqlType::Bytea, SqlType::Text, SqlType::Text],
-        SqlType::Bytea,
-        fn_pgp_sym_encrypt,
-      )
-      .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::static_scalar(
-        "pgp_sym_decrypt",
-        &[SqlType::Bytea, SqlType::Text],
-        SqlType::Text,
-        fn_pgp_sym_decrypt,
-      ),
-      PluginFuncDef::static_scalar(
-        "pgp_sym_decrypt",
-        &[SqlType::Bytea, SqlType::Text, SqlType::Text],
-        SqlType::Text,
-        fn_pgp_sym_decrypt,
-      ),
-      PluginFuncDef::static_scalar(
-        "pgp_sym_decrypt_bytea",
-        &[SqlType::Bytea, SqlType::Text],
-        SqlType::Bytea,
-        fn_pgp_sym_decrypt_bytea,
-      ),
-      PluginFuncDef::static_scalar(
-        "pgp_sym_decrypt_bytea",
-        &[SqlType::Bytea, SqlType::Text, SqlType::Text],
-        SqlType::Bytea,
-        fn_pgp_sym_decrypt_bytea,
-      ),
-    ];
-    LI.to_vec()
+        PluginFuncDef::static_scalar(
+          "crypt",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Text,
+          fn_crypt,
+        ),
+        PluginFuncDef::static_scalar(
+          "pgp_sym_encrypt",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Bytea,
+          fn_pgp_sym_encrypt,
+        )
+        .with_volatility(PluginVolatility::Volatile),
+        PluginFuncDef::static_scalar(
+          "pgp_sym_encrypt",
+          &[SqlType::Text, SqlType::Text, SqlType::Text],
+          SqlType::Bytea,
+          fn_pgp_sym_encrypt,
+        )
+        .with_volatility(PluginVolatility::Volatile),
+        PluginFuncDef::static_scalar(
+          "pgp_sym_encrypt_bytea",
+          &[SqlType::Bytea, SqlType::Text],
+          SqlType::Bytea,
+          fn_pgp_sym_encrypt,
+        )
+        .with_volatility(PluginVolatility::Volatile),
+        PluginFuncDef::static_scalar(
+          "pgp_sym_encrypt_bytea",
+          &[SqlType::Bytea, SqlType::Text, SqlType::Text],
+          SqlType::Bytea,
+          fn_pgp_sym_encrypt,
+        )
+        .with_volatility(PluginVolatility::Volatile),
+        PluginFuncDef::static_scalar(
+          "pgp_sym_decrypt",
+          &[SqlType::Bytea, SqlType::Text],
+          SqlType::Text,
+          fn_pgp_sym_decrypt,
+        ),
+        PluginFuncDef::static_scalar(
+          "pgp_sym_decrypt",
+          &[SqlType::Bytea, SqlType::Text, SqlType::Text],
+          SqlType::Text,
+          fn_pgp_sym_decrypt,
+        ),
+        PluginFuncDef::static_scalar(
+          "pgp_sym_decrypt_bytea",
+          &[SqlType::Bytea, SqlType::Text],
+          SqlType::Bytea,
+          fn_pgp_sym_decrypt_bytea,
+        ),
+        PluginFuncDef::static_scalar(
+          "pgp_sym_decrypt_bytea",
+          &[SqlType::Bytea, SqlType::Text, SqlType::Text],
+          SqlType::Bytea,
+          fn_pgp_sym_decrypt_bytea,
+        ),
+      ];
+      LI.to_vec()
+    })
   }
 }
 

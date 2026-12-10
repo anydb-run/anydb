@@ -124,7 +124,7 @@ extern int SPI_finish(void);
 extern int SPI_execute(const char *src, bool read_only, int64_t count);
 extern char *SPI_getvalue(void *tuple, void *tupdesc, int fnumber);
 extern void SPI_freetuptable(SPITupleTable *tuptable);
-extern int SetConfigOption(const char *name, const char *value, int context, int source);
+extern int set_config_option(const char *name, const char *value, int context, int source, int action, bool change_val, int elevel, bool is_reload);
 extern uint64_t SPI_processed;
 extern SPITupleTable *SPI_tuptable;
 extern void *CurrentMemoryContext;
@@ -322,7 +322,7 @@ Datum set_multiplier(FunctionCallInfo fcinfo) {
   int32_t value = (int32_t)fcinfo->args[0].value;
   char buf[16];
   snprintf(buf, sizeof(buf), "%d", value);
-  int rc = SetConfigOption("c_ext_fixture.multiplier", buf, 0, 0);
+  int rc = set_config_option("c_ext_fixture.multiplier", buf, 0, 0, 0, true, 0, false);
   return (Datum)(int64_t)rc;
 }
 
@@ -342,4 +342,13 @@ Datum spi_free_tuptable_clears(FunctionCallInfo fcinfo) {
   int cleared = SPI_tuptable == NULL;
   SPI_finish();
   return (Datum)(int64_t)cleared;
+}
+
+extern void ProcessInterrupts(void);
+
+EXPORT_V1(process_interrupts_probe)
+Datum process_interrupts_probe(FunctionCallInfo fcinfo) {
+  (void)fcinfo;
+  ProcessInterrupts();
+  return (Datum)(int64_t)1;
 }

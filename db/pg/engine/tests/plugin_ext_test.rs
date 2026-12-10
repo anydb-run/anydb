@@ -19,7 +19,7 @@ use anydb_pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
 use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
 use anydb_pg_proto::PgResult;
 use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginManifest, PluginOpDef,
+  PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginManifest, PluginOpDef, PluginSpec,
 };
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -45,35 +45,30 @@ fn cell_text(out: &QueryOutcome, row: usize, col: usize) -> String {
 struct CustomMathPlugin;
 
 impl PgPlugin for CustomMathPlugin {
-  fn manifest(&self) -> PluginManifest {
-    PluginManifest::simple("custom_math", "1.0", "Custom Rust plugin test extension")
-  }
-
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    vec![PluginFuncDef::scalar_fn(
+  fn spec(&self) -> PluginSpec {
+    PluginSpec::new(PluginManifest::simple(
+      "custom_math",
+      "1.0",
+      "Custom Rust plugin test extension",
+    ))
+    .with_func_li(vec![PluginFuncDef::scalar_fn(
       "custom_scale_add",
       vec![SqlType::Int4, SqlType::Int4],
       SqlType::Int8,
       fn_custom_scale_add,
-    )]
-  }
-
-  fn op_li(&self) -> Vec<PluginOpDef> {
-    vec![PluginOpDef {
+    )])
+    .with_op_li(vec![PluginOpDef {
       symbol: "#+#".into(),
       left_ty: Some(SqlType::Int4),
       right_ty: SqlType::Int4,
       ret_ty: SqlType::Int8,
       func_name: "custom_scale_add".into(),
-    }]
-  }
-
-  fn guc_li(&self) -> Vec<PluginGucDef> {
-    vec![PluginGucDef {
+    }])
+    .with_guc_li(vec![PluginGucDef {
       name: "custom_math.scale".into(),
       default_val: "3".into(),
       short_desc: "Scale factor for custom_scale_add".into(),
-    }]
+    }])
   }
 }
 
@@ -102,8 +97,12 @@ fn fn_custom_scale_add(
 struct DepBasePlugin;
 
 impl PgPlugin for DepBasePlugin {
-  fn manifest(&self) -> PluginManifest {
-    PluginManifest::simple("dep_base", "1.0", "Dependency target for install checks")
+  fn spec(&self) -> PluginSpec {
+    PluginSpec::new(PluginManifest::simple(
+      "dep_base",
+      "1.0",
+      "Dependency target for install checks",
+    ))
   }
 }
 
@@ -111,10 +110,10 @@ impl PgPlugin for DepBasePlugin {
 struct DepUserPlugin;
 
 impl PgPlugin for DepUserPlugin {
-  fn manifest(&self) -> PluginManifest {
+  fn spec(&self) -> PluginSpec {
     let mut manifest = PluginManifest::simple("dep_user", "1.0", "Depends on dep_base");
     manifest.require_li = vec![String::from("dep_base")];
-    manifest
+    PluginSpec::new(manifest)
   }
 }
 

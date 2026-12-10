@@ -5,8 +5,8 @@ use std::borrow::Cow;
 
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginTypeDef, Result,
-  ScalarPluginFnPtr, arity_err, ascii_lower, datum_str,
+  PgPlugin, PluginFuncDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginSpec, PluginTypeDef,
+  Result, ScalarPluginFnPtr, arity_err, ascii_lower, datum_str,
 };
 
 /// PostgreSQL `citext` built-in extension provider.
@@ -14,8 +14,8 @@ use anydb_plugin_spi::{
 pub struct CitextPlugin;
 
 impl PgPlugin for CitextPlugin {
-  fn manifest(&self) -> PluginManifest {
-    PluginManifest {
+  fn spec(&self) -> PluginSpec {
+    let manifest = PluginManifest {
       name: String::from("citext"),
       default_version: String::from("1.8"),
       comment: String::from("data type for case-insensitive character strings"),
@@ -25,58 +25,62 @@ impl PgPlugin for CitextPlugin {
       require_li: Vec::new(),
       module_pathname: None,
       feature_name: Some("citext"),
-    }
-  }
+    };
+    let type_li = {
+      const LI: &[PluginTypeDef] = &[PluginTypeDef::static_def(
+        "citext",
+        SqlType::Text,
+        true,
+        Some("citextin"),
+        Some("citextout"),
+      )];
+      LI.to_vec()
+    };
 
-  fn type_li(&self) -> Vec<PluginTypeDef> {
-    const LI: &[PluginTypeDef] = &[PluginTypeDef::static_def(
-      "citext",
-      SqlType::Text,
-      true,
-      Some("citextin"),
-      Some("citextout"),
-    )];
-    LI.to_vec()
-  }
+    let func_li = {
+      const LI: &[PluginFuncDef] = &[
+        plugin_fn2("citext_eq", SqlType::Bool, fn_citext_eq),
+        plugin_fn2("citext_ne", SqlType::Bool, fn_citext_ne),
+        plugin_fn2("citext_lt", SqlType::Bool, fn_citext_lt),
+        plugin_fn2("citext_le", SqlType::Bool, fn_citext_le),
+        plugin_fn2("citext_gt", SqlType::Bool, fn_citext_gt),
+        plugin_fn2("citext_ge", SqlType::Bool, fn_citext_ge),
+        plugin_fn2("citext_cmp", SqlType::Int4, fn_citext_cmp),
+        plugin_fn2("citext_pattern_lt", SqlType::Bool, fn_pattern_lt),
+        plugin_fn2("citext_pattern_le", SqlType::Bool, fn_pattern_le),
+        plugin_fn2("citext_pattern_gt", SqlType::Bool, fn_pattern_gt),
+        plugin_fn2("citext_pattern_ge", SqlType::Bool, fn_pattern_ge),
+        plugin_fn2("citext_pattern_cmp", SqlType::Int4, fn_pattern_cmp),
+        plugin_fn2("citext_smaller", SqlType::Text, fn_citext_smaller),
+        plugin_fn2("citext_larger", SqlType::Text, fn_citext_larger),
+        plugin_fn1("citext_hash", SqlType::Int4, fn_citext_hash),
+        PluginFuncDef::static_scalar(
+          "citext_hash_extended",
+          &[SqlType::Text, SqlType::Int8],
+          SqlType::Int8,
+          fn_citext_hash_extended,
+        ),
+      ];
+      LI.to_vec()
+    };
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    const LI: &[PluginFuncDef] = &[
-      plugin_fn2("citext_eq", SqlType::Bool, fn_citext_eq),
-      plugin_fn2("citext_ne", SqlType::Bool, fn_citext_ne),
-      plugin_fn2("citext_lt", SqlType::Bool, fn_citext_lt),
-      plugin_fn2("citext_le", SqlType::Bool, fn_citext_le),
-      plugin_fn2("citext_gt", SqlType::Bool, fn_citext_gt),
-      plugin_fn2("citext_ge", SqlType::Bool, fn_citext_ge),
-      plugin_fn2("citext_cmp", SqlType::Int4, fn_citext_cmp),
-      plugin_fn2("citext_pattern_lt", SqlType::Bool, fn_pattern_lt),
-      plugin_fn2("citext_pattern_le", SqlType::Bool, fn_pattern_le),
-      plugin_fn2("citext_pattern_gt", SqlType::Bool, fn_pattern_gt),
-      plugin_fn2("citext_pattern_ge", SqlType::Bool, fn_pattern_ge),
-      plugin_fn2("citext_pattern_cmp", SqlType::Int4, fn_pattern_cmp),
-      plugin_fn2("citext_smaller", SqlType::Text, fn_citext_smaller),
-      plugin_fn2("citext_larger", SqlType::Text, fn_citext_larger),
-      plugin_fn1("citext_hash", SqlType::Int4, fn_citext_hash),
-      PluginFuncDef::static_scalar(
-        "citext_hash_extended",
-        &[SqlType::Text, SqlType::Int8],
-        SqlType::Int8,
-        fn_citext_hash_extended,
-      ),
-    ];
-    LI.to_vec()
-  }
+    let index_am_li = {
+      const BTREE: &[Cow<'static, str>] = &[
+        Cow::Borrowed("citext_ops"),
+        Cow::Borrowed("citext_pattern_ops"),
+      ];
+      const HASH: &[Cow<'static, str>] = &[Cow::Borrowed("citext_ops")];
+      const LI: &[PluginIndexAmDef] = &[
+        PluginIndexAmDef::static_def("btree", BTREE),
+        PluginIndexAmDef::static_def("hash", HASH),
+      ];
+      LI.to_vec()
+    };
 
-  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
-    const BTREE: &[Cow<'static, str>] = &[
-      Cow::Borrowed("citext_ops"),
-      Cow::Borrowed("citext_pattern_ops"),
-    ];
-    const HASH: &[Cow<'static, str>] = &[Cow::Borrowed("citext_ops")];
-    const LI: &[PluginIndexAmDef] = &[
-      PluginIndexAmDef::static_def("btree", BTREE),
-      PluginIndexAmDef::static_def("hash", HASH),
-    ];
-    LI.to_vec()
+    PluginSpec::new(manifest)
+      .with_type_li(type_li)
+      .with_func_li(func_li)
+      .with_index_am_li(index_am_li)
   }
 }
 

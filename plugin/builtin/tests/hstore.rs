@@ -1,7 +1,6 @@
 //! Integration tests for the built-in `hstore` extension.
 
 use core::slice::from_ref;
-use std::rc::Rc;
 
 use anydb_base::{
   OwnedDatum, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_SYNTAX_ERROR, SqlArray, SqlArrayBuilder, SqlType,
@@ -14,7 +13,7 @@ use anydb_plugin_spi::{LocalPluginCallCtx, PluginFuncHandler, PluginRegistry};
 
 fn registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();
-  registry.register_builtin(Rc::new(HstorePlugin));
+  registry.register_builtin(&HstorePlugin);
   registry
     .install_builtin("hstore", None, None, false, false)
     .unwrap();

@@ -33,9 +33,6 @@ use crate::{
   error_shim, fmgr, guc, hash, memctx, misc, spi_shim, srf, stringinfo, text_abi, varlena,
 };
 
-/// Minimum PostgreSQL major version (`15.0`) accepted by dynamic `.so` compatibility mode.
-const MIN_COMPAT_MAJOR: i32 = 1500;
-
 /// Offset of the `abi_fields` member inside `Pg_magic_struct`.
 const MAGIC_ABI_OFFSET: usize = offset_of!(PgMagicStruct, abi_fields);
 /// Minimum `len` that still exposes all `PgAbiValues` fields.
@@ -166,7 +163,6 @@ pub fn ensure_abi_symbol_link() {
     guc::anydb_abi_define_custom_guc as *const () as usize,
     guc::get_config_option_by_name as *const () as usize,
     guc::set_config_option as *const () as usize,
-    guc::set_config_option_legacy as *const () as usize,
     guc::emit_warnings_on_placeholders as *const () as usize,
     guc::mark_guc_prefix_reserved as *const () as usize,
     srf::context::init_multi_func_call as *const () as usize,
@@ -337,7 +333,7 @@ impl PgSharedLib {
         "Pg_magic_func returned null",
       )));
     }
-    // Read `len` first: PG 15-17 magic blocks are only 56 bytes and lack `name`/`version`.
+    // Read `len` first: the magic block is versioned and older layouts lack `name`/`version`.
     // SAFETY: The first four bytes of every `Pg_magic_struct` are `len`.
     let magic_len = unsafe { read(magic_ptr.cast::<i32>()) };
     let Ok(magic_len_usize) = usize::try_from(magic_len) else {
@@ -361,10 +357,12 @@ impl PgSharedLib {
       );
       abi.assume_init()
     };
-    if abi.version < MIN_COMPAT_MAJOR {
+    let host_major = PG_VERSION_NUM / 100;
+    if abi.version != host_major {
       return Err(AbiError::MagicMismatch(format!(
-        "extension built for older PostgreSQL version {} (expected >= 15)",
-        abi.version / 100
+        "extension built for PostgreSQL {} but this host implements PostgreSQL {}",
+        abi.version / 100,
+        host_major / 100
       )));
     }
     if abi.funcmaxargs != 100 {

@@ -10,7 +10,8 @@ use std::borrow::Cow;
 
 use anydb_base::{OwnedDatum, SQLSTATE_UNDEFINED_OBJECT, SqlType};
 use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, Result, arity_err, datum_str, plugin_err,
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec, Result, arity_err, datum_str,
+  plugin_err,
 };
 
 /// PostgreSQL `unaccent` built-in extension provider.
@@ -18,8 +19,8 @@ use anydb_plugin_spi::{
 pub struct UnaccentPlugin;
 
 impl PgPlugin for UnaccentPlugin {
-  fn manifest(&self) -> PluginManifest {
-    PluginManifest {
+  fn spec(&self) -> PluginSpec {
+    let manifest = PluginManifest {
       name: String::from("unaccent"),
       default_version: String::from("1.1"),
       comment: String::from("text search dictionary that removes accents"),
@@ -29,20 +30,19 @@ impl PgPlugin for UnaccentPlugin {
       require_li: Vec::new(),
       module_pathname: None,
       feature_name: Some("unaccent"),
-    }
-  }
-
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    const LI: &[PluginFuncDef] = &[
-      PluginFuncDef::static_scalar("unaccent", &[SqlType::Text], SqlType::Text, fn_unaccent),
-      PluginFuncDef::static_scalar(
-        "unaccent",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Text,
-        fn_unaccent_dict,
-      ),
-    ];
-    LI.to_vec()
+    };
+    PluginSpec::new(manifest).with_func_li({
+      const LI: &[PluginFuncDef] = &[
+        PluginFuncDef::static_scalar("unaccent", &[SqlType::Text], SqlType::Text, fn_unaccent),
+        PluginFuncDef::static_scalar(
+          "unaccent",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Text,
+          fn_unaccent_dict,
+        ),
+      ];
+      LI.to_vec()
+    })
   }
 }
 

@@ -3,11 +3,11 @@
 use core::cell::Cell;
 use std::{borrow::Cow, rc::Rc};
 
-use anydb_base::{OwnedDatum, SQLSTATE_INTERNAL_ERROR, SqlType};
+use anydb_base::{OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SqlType};
 use anydb_plugin_spi::{
   InstallExtOpt, LocalPluginCallCtx, PgPlugin, PluginFuncDef, PluginGucDef, PluginHost,
-  PluginIndexAmDef, PluginManifest, PluginOpDef, PluginRegistry, PluginSet, PluginSqlResult,
-  PluginTypeDef, Result as PluginResult, normalize_ext_name, plugin_err,
+  PluginIndexAmDef, PluginManifest, PluginOpDef, PluginRegistry, PluginSet, PluginSpec,
+  PluginSqlResult, PluginTypeDef, Result as PluginResult, normalize_ext_name, plugin_err,
 };
 
 fn as_int(datum: Option<&OwnedDatum>) -> i32 {
@@ -30,11 +30,18 @@ fn demo_series(
   Ok((1..=n).map(|value| vec![OwnedDatum::Int4(value)]).collect())
 }
 
+fn install_ok(_host: &mut dyn PluginHost) -> PluginResult<()> {
+  Ok(())
+}
+
+fn install_boom(_host: &mut dyn PluginHost) -> PluginResult<()> {
+  Err(plugin_err(SQLSTATE_INTERNAL_ERROR, "boom"))
+}
+
 /// `Send + Sync` marker plugin used through [`PluginSet`] (no stored handlers).
 #[derive(Clone)]
 struct MarkerPlugin {
   manifest: PluginManifest,
-  auto: bool,
   fail_install: bool,
 }
 
@@ -42,7 +49,6 @@ impl MarkerPlugin {
   fn new(name: &str) -> Self {
     Self {
       manifest: PluginManifest::simple(name, "1.0", name),
-      auto: false,
       fail_install: false,
     }
   }
@@ -54,19 +60,13 @@ impl MarkerPlugin {
 }
 
 impl PgPlugin for MarkerPlugin {
-  fn manifest(&self) -> PluginManifest {
-    self.manifest.clone()
-  }
-
-  fn auto_install(&self) -> bool {
-    self.auto
-  }
-
-  fn on_install(&self, _host: &mut dyn PluginHost) -> PluginResult<()> {
+  fn spec(&self) -> PluginSpec {
+    let spec = PluginSpec::new(self.manifest.clone());
     if self.fail_install {
-      return Err(plugin_err(SQLSTATE_INTERNAL_ERROR, "boom"));
+      spec.with_install_hook(install_boom)
+    } else {
+      spec.with_install_hook(install_ok)
     }
-    Ok(())
   }
 }
 
@@ -102,35 +102,18 @@ impl TestPlugin {
 }
 
 impl PgPlugin for TestPlugin {
-  fn manifest(&self) -> PluginManifest {
-    self.manifest.clone()
-  }
-
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    self.func_li.clone()
-  }
-
-  fn op_li(&self) -> Vec<PluginOpDef> {
-    self.op_li.clone()
-  }
-
-  fn type_li(&self) -> Vec<PluginTypeDef> {
-    self.type_li.clone()
-  }
-
-  fn guc_li(&self) -> Vec<PluginGucDef> {
-    self.guc_li.clone()
-  }
-
-  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
-    self.am_li.clone()
-  }
-
-  fn on_install(&self, _host: &mut dyn PluginHost) -> PluginResult<()> {
+  fn spec(&self) -> PluginSpec {
+    let spec = PluginSpec::new(self.manifest.clone())
+      .with_func_li(self.func_li.clone())
+      .with_op_li(self.op_li.clone())
+      .with_type_li(self.type_li.clone())
+      .with_guc_li(self.guc_li.clone())
+      .with_index_am_li(self.am_li.clone());
     if self.fail_install {
-      return Err(plugin_err(SQLSTATE_INTERNAL_ERROR, "boom"));
+      spec.with_install_hook(install_boom)
+    } else {
+      spec
     }
-    Ok(())
   }
 }
 
@@ -139,13 +122,14 @@ struct LocalStatePlugin {
 }
 
 impl PgPlugin for LocalStatePlugin {
-  fn manifest(&self) -> PluginManifest {
-    PluginManifest::simple("local_counter", "0.1", "core-local counter plugin")
-  }
-
-  fn func_li(&self) -> Vec<PluginFuncDef> {
+  fn spec(&self) -> PluginSpec {
     let counter = Rc::clone(&self.counter);
-    vec![PluginFuncDef::scalar(
+    PluginSpec::new(PluginManifest::simple(
+      "local_counter",
+      "0.1",
+      "core-local counter plugin",
+    ))
+    .with_func_li(vec![PluginFuncDef::scalar(
       "next_local_tick",
       Vec::new(),
       SqlType::Int4,
@@ -154,7 +138,7 @@ impl PgPlugin for LocalStatePlugin {
         counter.set(next);
         Ok(OwnedDatum::Int4(next))
       }),
-    )]
+    )])
   }
 }
 
@@ -225,9 +209,19 @@ fn demo_plugin() -> TestPlugin {
 
 fn install(registry: &mut PluginRegistry, plugin: TestPlugin) -> PluginResult<()> {
   let name = plugin.manifest.name.clone();
-  registry.register_builtin(Rc::new(plugin));
+  registry.register_builtin(&plugin);
   registry.install_builtin(&name, None, None, false, false)?;
   Ok(())
+}
+
+#[test]
+fn local_context_rejects_guc_write_without_map() {
+  let mut ctx = LocalPluginCallCtx::new(None);
+  let err = ctx
+    .set_guc("demo_ext.limit", "3")
+    .expect_err("a missing GUC map must surface an error");
+  assert_eq!(err.sqlstate, SQLSTATE_FEATURE_NOT_SUPPORTED);
+  assert!(ctx.get_guc("demo_ext.limit").is_none());
 }
 
 #[test]
@@ -333,7 +327,7 @@ fn install_rolls_back_when_hook_fails() -> PluginResult<()> {
   let mut plugin = demo_plugin();
   plugin.fail_install = true;
   let mut reg = PluginRegistry::new();
-  reg.register_builtin(Rc::new(plugin));
+  reg.register_builtin(&plugin);
   let mut host = DummySqlHost::default();
   let err = reg
     .install_builtin_with_host("demo_ext", InstallExtOpt::default(), Some(&mut host))
@@ -465,7 +459,7 @@ fn drop_rejects_dependents_without_cascade() -> PluginResult<()> {
 #[test]
 fn oid_overflow_is_an_error_not_a_saturation() -> PluginResult<()> {
   let mut reg = PluginRegistry::new();
-  reg.register_builtin(Rc::new(TestPlugin::new("oid_ext")));
+  reg.register_builtin(&TestPlugin::new("oid_ext"));
   reg.set_next_oid(u32::MAX);
   let err = reg
     .install_builtin("oid_ext", None, None, false, false)
@@ -491,7 +485,7 @@ fn eval_rejects_srf_in_scalar_context_and_bad_arity() -> PluginResult<()> {
 #[test]
 fn install_with_host_executes_lifecycle_hook() -> PluginResult<()> {
   let mut reg = PluginRegistry::new();
-  reg.register_builtin(Rc::new(MarkerPlugin::new("hook_ext")));
+  reg.register_builtin(&MarkerPlugin::new("hook_ext"));
   let mut host = DummySqlHost::default();
   reg.install_builtin_with_host(
     "hook_ext",

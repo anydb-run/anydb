@@ -6,7 +6,7 @@ use std::{error, rc::Rc};
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
-use anydb_plugin_spi::{PgPlugin, PluginFuncDef, PluginHost, PluginManifest};
+use anydb_plugin_spi::{PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -42,17 +42,18 @@ fn spi_count_fn(
 struct PortalSpiPlugin;
 
 impl PgPlugin for PortalSpiPlugin {
-  fn manifest(&self) -> PluginManifest {
-    PluginManifest::simple("portal_spi_ext", "1.0", "Portal SPI test plugin")
-  }
-
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    vec![PluginFuncDef::scalar_fn(
+  fn spec(&self) -> PluginSpec {
+    PluginSpec::new(PluginManifest::simple(
+      "portal_spi_ext",
+      "1.0",
+      "Portal SPI test plugin",
+    ))
+    .with_func_li(vec![PluginFuncDef::scalar_fn(
       "portal_spi_cnt",
       Vec::new(),
       SqlType::Int8,
       spi_count_fn,
-    )]
+    )])
   }
 }
 

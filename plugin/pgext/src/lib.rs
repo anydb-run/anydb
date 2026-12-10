@@ -23,7 +23,7 @@ pgrx::pg_module_magic!();
 pgrx::extension_sql_file!("../sql/anydb_pgext.sql", name = "anydb_pgext_sql", finalize);
 
 /// Runtime hooks required by `cargo pgrx test`.
-#[cfg(test)]
+#[doc(hidden)]
 pub mod pg_test {
   /// Performs one-off initialization before the test framework starts.
   pub fn setup(_option_li: Vec<&str>) {}

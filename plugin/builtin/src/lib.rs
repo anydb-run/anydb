@@ -5,16 +5,13 @@
 //! `fuzzystrmatch`, `pgvector` and `hstore`. [`builtin_plugin_set`] assembles
 //! the enabled providers into one [`anydb_plugin_spi::PluginSet`], while SQL
 //! `CREATE EXTENSION` binds directly to the pure-Rust provider with no `.so`
-//! setup. `pgfdb_pgext` is registered unconditionally because it carries the
-//! base0 operator-class and extension compatibility surface. Enabling `pg_abi`
-//! only advertises native discovery; the C-ABI host itself lives in
-//! `anydb_pg_abi`.
+//! setup. Enabling `pg_abi` only advertises native discovery; the C-ABI host
+//! itself lives in `anydb_pg_abi`.
 
 #[cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
 mod crypto;
 #[cfg(feature = "hstore")]
 mod hstore;
-mod pgfdb_pgext;
 #[cfg(any(feature = "citext", feature = "unaccent", feature = "fuzzystrmatch"))]
 mod text;
 #[cfg(feature = "pg_trgm")]
@@ -29,7 +26,6 @@ pub use crypto::PgCryptoPlugin;
 pub use crypto::UuidOsspPlugin;
 #[cfg(feature = "hstore")]
 pub use hstore::HstorePlugin;
-pub use pgfdb_pgext::PgFdbPgExtPlugin;
 #[cfg(feature = "citext")]
 pub use text::CitextPlugin;
 #[cfg(feature = "fuzzystrmatch")]
@@ -65,7 +61,5 @@ pub fn builtin_plugin_set() -> PluginSet {
   #[cfg(feature = "hstore")]
   let set = set.with_plugin(HstorePlugin);
 
-  set
-    .with_plugin(PgFdbPgExtPlugin)
-    .with_native_abi(cfg!(feature = "pg_abi"))
+  set.with_native_abi(cfg!(feature = "pg_abi"))
 }

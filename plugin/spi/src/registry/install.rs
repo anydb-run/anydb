@@ -6,7 +6,7 @@ use anydb_base::{
 };
 
 use super::{
-  FuncSig, InstallExtOpt, InstalledExtension, PluginRegistry, merge_index_am_into,
+  FuncSig, InstallExtOpt, InstalledExtension, PluginRegistry, PluginTarget, merge_index_am_into,
   normalize_type_key, register_func_into, register_guc_into, register_op_into, register_type_into,
 };
 use crate::{
@@ -20,7 +20,7 @@ const SQLSTATE_DEPENDENT_OBJECTS_EXIST: &str = "2BP01";
 
 /// Mutable state threaded through a recursive built-in install.
 struct InstallCtx<'h, 'd> {
-  scope: PluginScope,
+  target: PluginTarget,
   host: Option<&'h mut dyn PluginHost>,
   in_progress: Vec<String>,
   delta: Option<&'d mut PluginDelta>,
@@ -57,7 +57,7 @@ impl PluginRegistry {
   }
 
   /// Installs a compiled-in Rust plugin into `scope`, executing its
-  /// [`crate::set::PgPlugin::on_install`] hook when `host` is active.
+  /// [`crate::set::PluginSpec::install_hook`] hook when `host` is active.
   pub fn install_builtin_in(
     &mut self,
     scope: PluginScope,
@@ -67,7 +67,7 @@ impl PluginRegistry {
   ) -> Result<bool> {
     let mut scratch = PluginDelta::new(scope);
     let mut ctx = InstallCtx {
-      scope,
+      target: PluginTarget::Scope(scope),
       host,
       in_progress: Vec::new(),
       delta: Some(&mut scratch),
@@ -75,12 +75,39 @@ impl PluginRegistry {
     let outcome = self.install_builtin_inner(name, opt, &mut ctx);
     if outcome.is_err() {
       let undo_li = scratch.take_all();
-      self.apply_undo_li_in(scope, undo_li);
+      self.apply_undo_target(PluginTarget::Scope(scope), undo_li);
     }
     outcome
   }
 
-  /// Installs a compiled-in Rust plugin, executing its [`crate::set::PgPlugin::on_install`] hook when `host` is active.
+  /// Installs a compiled-in Rust plugin into the core-wide preinstalled view.
+  ///
+  /// Used by [`crate::PluginSet::populate`] for providers enabled with
+  /// `with_auto_plugin`; prerequisites are installed under `CASCADE` and a
+  /// failure rolls every contribution back.
+  pub fn install_preinstalled(&mut self, name: &str) -> Result<bool> {
+    let mut scratch = PluginDelta::new(PluginScope::default());
+    let mut ctx = InstallCtx {
+      target: PluginTarget::Preinstalled,
+      host: None,
+      in_progress: Vec::new(),
+      delta: Some(&mut scratch),
+    };
+    let opt = InstallExtOpt {
+      schema: None,
+      version: None,
+      if_not_exists: true,
+      cascade: true,
+    };
+    let outcome = self.install_builtin_inner(name, opt, &mut ctx);
+    if outcome.is_err() {
+      let undo_li = scratch.take_all();
+      self.apply_undo_target(PluginTarget::Preinstalled, undo_li);
+    }
+    outcome
+  }
+
+  /// Installs a compiled-in Rust plugin, executing its [`crate::set::PluginSpec::install_hook`] hook when `host` is active.
   pub fn install_builtin_with_host(
     &mut self,
     name: &str,
@@ -96,10 +123,10 @@ impl PluginRegistry {
     opt: InstallExtOpt<'_>,
     ctx: &mut InstallCtx<'_, '_>,
   ) -> Result<bool> {
-    let scope = ctx.scope;
+    let target = ctx.target;
     let key = normalize_ext_name(name);
     if self
-      .state_in(scope)
+      .target_state(target)
       .is_some_and(|state| state.installed_map.contains_key(&key))
     {
       if opt.if_not_exists {
@@ -128,7 +155,7 @@ impl PluginRegistry {
     opt: InstallExtOpt<'_>,
     ctx: &mut InstallCtx<'_, '_>,
   ) -> Result<bool> {
-    let scope = ctx.scope;
+    let target = ctx.target;
     let entry = self.builtin.get(key).cloned().ok_or_else(|| {
       plugin_err(
         SQLSTATE_UNDEFINED_OBJECT,
@@ -147,7 +174,7 @@ impl PluginRegistry {
     for req in &manifest.require_li {
       let req_key = normalize_ext_name(req);
       let present = self
-        .state_in(scope)
+        .target_state(target)
         .is_some_and(|state| state.installed_map.contains_key(&req_key));
       if !present {
         if opt.cascade {
@@ -181,11 +208,12 @@ impl PluginRegistry {
     // Allocate before mutating the scope so an exhausted OID space leaves no
     // contributed functions, operators, types, GUCs or index AMs behind.
     let oid = self.alloc_oid()?;
-    let contribution = register_contribution_into(self.state_in_mut(scope), &entry);
+    let contribution = register_contribution_into(self.target_state_mut(target), &entry);
     if let Some(sql_host) = ctx.host.as_deref_mut()
-      && let Err(err) = entry.plugin.on_install(sql_host)
+      && let Some(hook) = entry.install_hook
+      && let Err(err) = hook(sql_host)
     {
-      undo_contribution_in(self.state_in_mut(scope), &contribution);
+      undo_contribution_in(self.target_state_mut(target), &contribution);
       return Err(err);
     }
     let Contribution {
@@ -196,7 +224,7 @@ impl PluginRegistry {
       guc_name_li,
       index_am_li,
     } = contribution;
-    self.state_in_mut(scope).insert(InstalledExtension {
+    self.target_state_mut(target).insert(InstalledExtension {
       oid,
       name: key.to_owned(),
       schema: target_schema,
@@ -279,7 +307,7 @@ impl PluginRegistry {
     self.drop_extension_cascade_in(scope, name, if_exists, None, false)
   }
 
-  /// Removes an installed extension, running [`crate::set::PgPlugin::on_drop`] when `host` is supplied.
+  /// Removes an installed extension, running [`crate::set::PluginSpec::drop_hook`] when `host` is supplied.
   pub fn drop_extension_with_host(
     &mut self,
     name: &str,
@@ -389,10 +417,10 @@ impl PluginRegistry {
       || DbPluginState::new(scope).snapshot_of(&ext),
       |state| state.snapshot_of(&ext),
     );
-    if let Some(plugin) = self.builtin.get(key).map(|entry| entry.plugin.clone())
+    if let Some(hook) = self.builtin.get(key).and_then(|entry| entry.drop_hook)
       && let Some(sql_host) = host.as_mut()
     {
-      plugin.on_drop(&mut **sql_host)?;
+      hook(&mut **sql_host)?;
     }
     if let Some(removed) = self.state_in_mut(scope).remove(key) {
       self.state_in_mut(scope).remove_owned(&removed);
@@ -475,7 +503,7 @@ impl PluginRegistry {
     let scope = delta.scope();
     let mark = delta.savepoint();
     let mut ctx = InstallCtx {
-      scope,
+      target: PluginTarget::Scope(scope),
       host,
       in_progress: Vec::new(),
       delta: Some(delta),

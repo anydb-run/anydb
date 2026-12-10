@@ -339,7 +339,7 @@ pub unsafe extern "C" fn spi_execute(src: *const c_char, read_only: bool, count:
 ///
 /// The scanner skips single-quoted literals, double-quoted identifiers, line
 /// comments, and nested block comments so their contents never count.
-fn sql_has_returning(sql: &str) -> bool {
+pub(crate) fn sql_has_returning(sql: &str) -> bool {
   const NEEDLE: &[u8] = b"returning";
   let bytes = sql.as_bytes();
   let mut idx = 0;
@@ -721,27 +721,4 @@ pub unsafe extern "C" fn spi_result_code_string(res: c_int) -> *const c_char {
     SPI_ERROR_ARGUMENT => c"SPI_ERROR_ARGUMENT".as_ptr(),
     _ => c"SPI_ERROR".as_ptr(),
   })
-}
-
-#[cfg(test)]
-mod scan {
-  use super::sql_has_returning;
-
-  #[test]
-  fn returning_scanner_ignores_quoted_text_and_comment() {
-    assert!(!sql_has_returning("INSERT INTO t VALUES ('returning')"));
-    assert!(!sql_has_returning(
-      "INSERT INTO t (returning_id) VALUES (1)"
-    ));
-    assert!(!sql_has_returning(
-      "/* returning */ INSERT INTO t VALUES (1)"
-    ));
-    assert!(sql_has_returning("INSERT INTO t VALUES (1) RETURNING id"));
-    assert!(!sql_has_returning("-- returning\nINSERT INTO t VALUES (1)"));
-    assert!(!sql_has_returning("INSERT INTO \"returning\" VALUES (1)"));
-    assert!(sql_has_returning("insert into t values (1) returning id"));
-    assert!(!sql_has_returning(
-      "/* outer /* returning */ still */ INSERT INTO t VALUES (1)"
-    ));
-  }
 }

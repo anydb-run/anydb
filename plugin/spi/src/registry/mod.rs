@@ -1,11 +1,14 @@
 //! Per-core extension registry.
 //!
 //! The registry splits cleanly into focused submodules:
-//! 1. `mod` owns the per-core state, the immutable built-in catalog handle and
-//!    the per-`(tenant, database)` view map;
+//! 1. `mod` owns the per-core state, the immutable built-in catalog handle, the
+//!    core-wide preinstalled view and the per-`(tenant, database)` explicit view map;
 //! 2. `install` installs, records, reconciles and drops extensions;
 //! 3. `resolve` resolves functions, operators, types and GUCs and lists views;
 //! 4. `undo` applies the savepoint-aware reverse operations of `PluginDelta`.
+//!
+//! Preinstalled providers and per-database installs live in separate fields, so
+//! lookups never guess a database by consulting a sentinel scope.
 //!
 //! Runtime session GUC overrides do not live here; callers pass them through
 //! [`crate::PluginHost`] so concurrent sessions never share mutable GUC state.
@@ -15,7 +18,6 @@ mod resolve;
 mod undo;
 
 use core::fmt;
-use std::rc::Rc;
 
 use anydb_base::{SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlType};
 use ihash::{HashMap, HashMapExt};
@@ -32,7 +34,7 @@ use crate::{
   func::PluginFuncDef,
   host::{Result, plugin_err},
   scope::{BuiltinCatalog, DbPluginState, InstalledSnapshot, PluginDelta, PluginScope},
-  set::PgPlugin,
+  set::{PgPlugin, PluginSpec},
 };
 
 /// Options passed to [`PluginRegistry::install_builtin_with_host`].
@@ -48,18 +50,24 @@ pub struct InstallExtOpt<'a> {
   pub cascade: bool,
 }
 
-/// View shared by every scope for auto-installed providers.
-fn global_scope() -> PluginScope {
-  PluginScope::default()
+/// Runtime view that one install or undo mutation targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PluginTarget {
+  /// Core-wide view shared by every database.
+  Preinstalled,
+  /// Explicit install view owned by one `(tenant, database)`.
+  Scope(PluginScope),
 }
 
 /// Single-core extension & custom C-function registry shared across SQL bind and execution.
 pub struct PluginRegistry {
   next_oid: u32,
   builtin: BuiltinCatalog,
+  /// Providers preinstalled on boot and visible to every database on this core.
+  preinstalled: DbPluginState,
   /// Database view selected by scope-less lookups.
   active_scope: PluginScope,
-  /// Per-`(tenant, database)` runtime object views.
+  /// Per-`(tenant, database)` explicit install views.
   db_map: HashMap<PluginScope, DbPluginState>,
 }
 
@@ -74,6 +82,7 @@ impl fmt::Debug for PluginRegistry {
     let state = self.state();
     f.debug_struct("PluginRegistry")
       .field("builtin_cnt", &self.builtin.len())
+      .field("preinstalled_cnt", &self.preinstalled.len())
       .field("scope_cnt", &self.db_map.len())
       .field("installed_cnt", &state.map_or(0, DbPluginState::len))
       .field("func_cnt", &state.map_or(0, |state| state.func_map.len()))
@@ -85,12 +94,14 @@ impl PluginRegistry {
   /// First synthetic `pg_extension.oid` assigned to installed extensions.
   const FIRST_EXT_OID: u32 = 16_384;
 
-  /// Creates an empty registry bound to the global scope.
+  /// Creates an empty registry bound to the default database view.
   pub fn new() -> Self {
+    let scope = PluginScope::default();
     Self {
       next_oid: Self::FIRST_EXT_OID,
       builtin: BuiltinCatalog::new(),
-      active_scope: global_scope(),
+      preinstalled: DbPluginState::new(scope),
+      active_scope: scope,
       db_map: HashMap::new(),
     }
   }
@@ -154,34 +165,38 @@ impl PluginRegistry {
       .or_insert_with(|| DbPluginState::new(scope))
   }
 
-  /// Looks up one map in `scope`, falling back to the global auto-install view.
-  fn func_cand_li<'a>(&'a self, scope: PluginScope, key: &str) -> Option<&'a Vec<PluginFuncDef>> {
+  /// Runtime view selected by an install or undo target.
+  fn target_state(&self, target: PluginTarget) -> Option<&DbPluginState> {
+    match target {
+      PluginTarget::Preinstalled => Some(&self.preinstalled),
+      PluginTarget::Scope(scope) => self.state_in(scope),
+    }
+  }
+
+  /// Mutable runtime view selected by an install or undo target.
+  fn target_state_mut(&mut self, target: PluginTarget) -> &mut DbPluginState {
+    match target {
+      PluginTarget::Preinstalled => &mut self.preinstalled,
+      PluginTarget::Scope(scope) => self.state_in_mut(scope),
+    }
+  }
+
+  /// Looks up one function overload list in `scope`, then in the preinstalled view.
+  fn func_cand_li(&self, scope: PluginScope, key: &str) -> Option<&Vec<PluginFuncDef>> {
     self
       .state_in(scope)
       .and_then(|state| state.func_map.get(key))
-      .or_else(|| {
-        self
-          .state_in(global_scope())
-          .and_then(|state| state.func_map.get(key))
-      })
+      .or_else(|| self.preinstalled.func_map.get(key))
   }
 
-  /// Registers an available built-in Rust [`PgPlugin`] provider, capturing its manifest once.
-  pub fn register_builtin(&mut self, plugin: Rc<dyn PgPlugin>) {
-    let manifest = plugin.manifest();
-    let name = normalize_ext_name(&manifest.name);
-    self.register_builtin_with_manifest(name, plugin, manifest);
+  /// Registers an available built-in Rust [`PgPlugin`] provider, capturing its descriptor once.
+  pub fn register_builtin(&mut self, plugin: &dyn PgPlugin) {
+    self.register_spec(plugin.spec());
   }
 
-  /// Registers an available built-in provider with an already captured manifest.
-  pub fn register_builtin_with_manifest(
-    &mut self,
-    name: impl Into<String>,
-    plugin: Rc<dyn PgPlugin>,
-    manifest: PluginManifest,
-  ) {
-    let key = normalize_ext_name(&name.into());
-    self.builtin.register(key, plugin, manifest);
+  /// Registers an already captured built-in descriptor.
+  pub fn register_spec(&mut self, spec: PluginSpec) {
+    self.builtin.register(spec);
   }
 
   /// Borrows the immutable compiled-in catalog shared by every database.
@@ -207,19 +222,34 @@ impl PluginRegistry {
     self.is_installed_in(self.active_scope, name)
   }
 
-  /// Returns whether an extension is installed in `scope`.
-  ///
-  /// The global auto-install view is consulted as a fallback so plugins loaded
-  /// without `CREATE EXTENSION` stay visible to every database.
+  /// Returns whether an extension is explicitly installed in `scope` or preinstalled.
+  #[must_use]
   pub fn is_installed_in(&self, scope: PluginScope, name: &str) -> bool {
     let key = normalize_ext_name(name);
     self
       .state_in(scope)
       .is_some_and(|state| state.installed_map.contains_key(&key))
-      || (scope != global_scope()
-        && self
-          .state_in(global_scope())
-          .is_some_and(|state| state.installed_map.contains_key(&key)))
+      || self.preinstalled.installed_map.contains_key(&key)
+  }
+
+  /// Returns whether `name` names a core-wide preinstalled extension.
+  #[must_use]
+  pub fn is_preinstalled(&self, name: &str) -> bool {
+    let key = normalize_ext_name(name);
+    self.preinstalled.installed_map.contains_key(&key)
+  }
+
+  /// Every preinstalled extension, sorted by OID.
+  #[must_use]
+  pub fn preinstalled_li(&self) -> Vec<InstalledExtension> {
+    self.preinstalled.installed_li()
+  }
+
+  /// Snapshot of one preinstalled extension's exact objects.
+  #[must_use]
+  pub fn preinstalled_snapshot(&self, name: &str) -> Option<InstalledSnapshot> {
+    let ext = self.preinstalled.get(name)?;
+    Some(self.preinstalled.snapshot_of(ext))
   }
 
   /// Registers a scalar or set-returning function in the active database.
@@ -280,16 +310,13 @@ impl PluginRegistry {
     self.get_guc_in(self.active_scope, name)
   }
 
-  /// Reads a registered extension GUC value inside `scope`.
+  /// Reads a registered extension GUC value inside `scope` or the preinstalled view.
   pub fn get_guc_in(&self, scope: PluginScope, name: &str) -> Option<&str> {
+    let key = ascii_lower(name);
     self
       .state_in(scope)
-      .and_then(|state| state.guc_map.get(ascii_lower(name).as_ref()))
-      .or_else(|| {
-        self
-          .state_in(global_scope())
-          .and_then(|state| state.guc_map.get(ascii_lower(name).as_ref()))
-      })
+      .and_then(|state| state.guc_map.get(key.as_ref()))
+      .or_else(|| self.preinstalled.guc_map.get(key.as_ref()))
       .map(String::as_str)
   }
 
@@ -311,7 +338,7 @@ impl PluginRegistry {
     &mut self.state_mut().guc_map
   }
 
-  /// Captures the exact objects of one installed extension inside `scope`.
+  /// Captures the exact objects of one explicitly installed extension inside `scope`.
   #[must_use]
   pub fn installed_snapshot_in(&self, scope: PluginScope, name: &str) -> Option<InstalledSnapshot> {
     let state = self.state_in(scope)?;

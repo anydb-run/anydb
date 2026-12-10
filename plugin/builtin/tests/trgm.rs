@@ -1,7 +1,5 @@
 //! Integration tests for the built-in `pg_trgm` extension provider.
 
-use std::rc::Rc;
-
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_plugin::PgTrgmPlugin;
 use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry, Result};
@@ -12,7 +10,7 @@ const GUC_STRICT: &str = "pg_trgm.strict_word_similarity_threshold";
 
 fn registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();
-  registry.register_builtin(Rc::new(PgTrgmPlugin));
+  registry.register_builtin(&PgTrgmPlugin);
   registry
     .install_builtin("pg_trgm", None, None, false, false)
     .expect("install pg_trgm");

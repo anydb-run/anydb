@@ -8,7 +8,6 @@
 //! touching another database's view.
 
 use core::fmt;
-use std::rc::Rc;
 
 use anydb_base::{DatabaseId, TenantId};
 use ihash::{HashMap, HashMapExt};
@@ -19,7 +18,7 @@ use crate::{
   },
   func::PluginFuncDef,
   registry::{InstalledExtension, normalize_type_key},
-  set::PgPlugin,
+  set::{PluginHook, PluginSpec},
 };
 
 /// Strict `(tenant, database)` isolation key for every plugin runtime view.
@@ -249,63 +248,6 @@ impl DbPluginState {
     self.installed_map.is_empty()
   }
 
-  /// Overwrites this view with every entry of `other`.
-  pub(crate) fn merge_from(&mut self, other: &DbPluginState) {
-    self.installed_map = other.installed_map.clone();
-    self.func_map = other.func_map.clone();
-    self.op_map = other.op_map.clone();
-    self.type_map = other.type_map.clone();
-    self.guc_map = other.guc_map.clone();
-    self.guc_def_map = other.guc_def_map.clone();
-    self.index_am_map = other.index_am_map.clone();
-  }
-
-  /// Fills entries missing from this view with the values of `other`.
-  pub(crate) fn merge_absent(&mut self, other: &DbPluginState) {
-    for (key, value) in &other.installed_map {
-      self
-        .installed_map
-        .entry(key.clone())
-        .or_insert_with(|| value.clone());
-    }
-    for (key, value) in &other.func_map {
-      self
-        .func_map
-        .entry(key.clone())
-        .or_insert_with(|| value.clone());
-    }
-    for (key, value) in &other.op_map {
-      self
-        .op_map
-        .entry(key.clone())
-        .or_insert_with(|| value.clone());
-    }
-    for (key, value) in &other.type_map {
-      self
-        .type_map
-        .entry(key.clone())
-        .or_insert_with(|| value.clone());
-    }
-    for (key, value) in &other.guc_map {
-      self
-        .guc_map
-        .entry(key.clone())
-        .or_insert_with(|| value.clone());
-    }
-    for (key, value) in &other.guc_def_map {
-      self
-        .guc_def_map
-        .entry(key.clone())
-        .or_insert_with(|| value.clone());
-    }
-    for (key, value) in &other.index_am_map {
-      self
-        .index_am_map
-        .entry(key.clone())
-        .or_insert_with(|| value.clone());
-    }
-  }
-
   /// Removes every object contributed by one extension record.
   pub(crate) fn remove_owned(&mut self, ext: &InstalledExtension) {
     if ext.func_sig_li.is_empty() {
@@ -429,11 +371,9 @@ pub struct BuiltinCatalog {
   pub(crate) map: HashMap<String, BuiltinEntry>,
 }
 
-/// Captured provider plus its immutable descriptor lists.
+/// Captured descriptor of one compiled-in provider.
 #[derive(Clone)]
 pub(crate) struct BuiltinEntry {
-  /// Lifecycle provider used by `CREATE`/`DROP EXTENSION`.
-  pub(crate) plugin: Rc<dyn PgPlugin>,
   /// Extension metadata.
   pub(crate) manifest: PluginManifest,
   /// Functions contributed on install.
@@ -446,6 +386,10 @@ pub(crate) struct BuiltinEntry {
   pub(crate) guc_li: Vec<PluginGucDef>,
   /// Index access methods contributed on install.
   pub(crate) index_am_li: Vec<PluginIndexAmDef>,
+  /// Lifecycle callback run during `CREATE EXTENSION`.
+  pub(crate) install_hook: Option<PluginHook>,
+  /// Lifecycle callback run during `DROP EXTENSION`.
+  pub(crate) drop_hook: Option<PluginHook>,
 }
 
 impl fmt::Debug for BuiltinEntry {
@@ -471,23 +415,30 @@ impl BuiltinCatalog {
     }
   }
 
-  /// Captures one built-in provider under its normalized manifest name.
-  pub fn register(&mut self, key: String, plugin: Rc<dyn PgPlugin>, manifest: PluginManifest) {
-    let func_li = plugin.func_li();
-    let op_li = plugin.op_li();
-    let type_li = plugin.type_li();
-    let guc_li = plugin.guc_li();
-    let index_am_li = plugin.index_am_li();
+  /// Captures one built-in descriptor under its normalized manifest name.
+  pub fn register(&mut self, spec: PluginSpec) {
+    let key = normalize_ext_name(&spec.manifest.name);
+    let PluginSpec {
+      manifest,
+      func_li,
+      op_li,
+      type_li,
+      guc_li,
+      index_am_li,
+      install_hook,
+      drop_hook,
+    } = spec;
     self.map.insert(
       key,
       BuiltinEntry {
-        plugin,
         manifest,
         func_li,
         op_li,
         type_li,
         guc_li,
         index_am_li,
+        install_hook,
+        drop_hook,
       },
     );
   }

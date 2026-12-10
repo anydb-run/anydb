@@ -2,8 +2,6 @@
 
 #![cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
 
-use std::rc::Rc;
-
 use anydb_base::OwnedDatum;
 #[cfg(feature = "pgcrypto")]
 use anydb_plugin::PgCryptoPlugin;
@@ -17,7 +15,7 @@ use uuid::Uuid;
 
 fn registry<P: PgPlugin + 'static>(plugin: P, name: &str) -> PluginRegistry {
   let mut registry = PluginRegistry::new();
-  registry.register_builtin(Rc::new(plugin));
+  registry.register_builtin(&plugin);
   registry
     .install_builtin(name, None, None, false, false)
     .unwrap();
@@ -379,7 +377,7 @@ fn handler_validates_arity_without_panicking() {
   let plugin = PgCryptoPlugin;
   let mut host = LocalPluginCallCtx::default();
   for name in ["digest", "crypt", "gen_random_bytes"] {
-    let func_li = plugin.func_li();
+    let func_li = plugin.spec().func_li;
     let def = func_li
       .iter()
       .find(|def| def.name == name)
@@ -483,8 +481,8 @@ fn gen_random_uuid_is_version_4() {
 #[test]
 fn uuid_and_pgcrypto_plugin_are_usable_together() {
   let mut registry = PluginRegistry::new();
-  registry.register_builtin(Rc::new(PgCryptoPlugin));
-  registry.register_builtin(Rc::new(UuidOsspPlugin));
+  registry.register_builtin(&PgCryptoPlugin);
+  registry.register_builtin(&UuidOsspPlugin);
   registry
     .install_builtin("pgcrypto", None, None, false, false)
     .unwrap();
