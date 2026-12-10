@@ -8,7 +8,11 @@
 //! per-core [`CancelPort`] and this module aborts either table.
 
 use core::cell::RefCell;
-use std::rc::Rc;
+use std::{
+  net::IpAddr,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_net::{
@@ -301,6 +305,63 @@ pub enum CancelMatch {
   Idle,
   /// No entry matched, or the secret did not verify.
   Miss,
+}
+
+/// Cross-node cancel requests accepted from one source address per window.
+///
+/// The limit sheds a flood of unauthenticated `CancelRequest` packets before
+/// any of them reaches the cluster forwarder. The window table is bounded and
+/// expired sources are evicted, so a spoofed or churning source set cannot grow
+/// the limiter without bound.
+const CANCEL_RATE_LIMIT: u32 = 32;
+/// Counting window over which one source may forward cancel requests.
+const CANCEL_RATE_WINDOW: Duration = Duration::from_secs(10);
+/// Upper bound on tracked source addresses.
+const CANCEL_RATE_ENTRY_MAX: usize = 4096;
+/// Idle lifetime of one tracked source address.
+const CANCEL_RATE_ENTRY_TTL: Duration = Duration::from_secs(60);
+
+/// One source's counter inside the current rate window.
+struct CancelWindow {
+  /// Start of the window the counter belongs to.
+  start: Instant,
+  /// Requests forwarded during this window.
+  cnt: u32,
+}
+
+/// Per-source limiter guarding cross-node cancel forwarding.
+#[derive(Default)]
+pub struct CancelRateLimiter {
+  /// Window counters keyed by source address.
+  window_map: HashMap<IpAddr, CancelWindow>,
+}
+
+impl CancelRateLimiter {
+  /// Counts one forwarded request from `source`, returning `false` when the
+  /// source exceeded its window.
+  pub fn allow(&mut self, source: IpAddr, now: Instant) -> bool {
+    if self.window_map.len() >= CANCEL_RATE_ENTRY_MAX {
+      self
+        .window_map
+        .retain(|_, window| now.saturating_duration_since(window.start) < CANCEL_RATE_ENTRY_TTL);
+      if self.window_map.len() >= CANCEL_RATE_ENTRY_MAX {
+        return false;
+      }
+    }
+    let window = self
+      .window_map
+      .entry(source)
+      .or_insert(CancelWindow { start: now, cnt: 0 });
+    if now.saturating_duration_since(window.start) >= CANCEL_RATE_WINDOW {
+      window.start = now;
+      window.cnt = 0;
+    }
+    if window.cnt >= CANCEL_RATE_LIMIT {
+      return false;
+    }
+    window.cnt += 1;
+    true
+  }
 }
 
 /// Verifies and dispatches one cancel request.

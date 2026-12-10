@@ -47,13 +47,28 @@ where
     raw: RawConn,
     abort: AbortToken,
   ) -> StdResult<HandshakeOutcome<Self::Conn>, BaseError> {
+    // The source address is only available before `negotiate` consumes the
+    // transport. A Unix-socket peer is a trusted local source.
+    let source = match &raw {
+      RawConn::Tcp(_, peer) => Some(peer.ip()),
+      RawConn::Uds(_) => None,
+    };
     let incoming = match select(abort.aborted(), negotiate(raw, &self.net)).await {
       Either::Left(()) => return Err(BaseError::Protocol("handshake cancelled")),
       Either::Right(res) => res.map_err(net_to_base)?,
     };
     match incoming {
       Incoming::Cancel(req) => {
-        let _ = self.server.route_cancel(&req);
+        if !self.server.route_cancel(&req)
+          && let Some(target) = self.server.remote_cancel_node(&req)
+          && self.server.cancel_rate_allow(source)
+          && let Err(err) = self
+            .server
+            .forward_cancel(target, req.pid, req.secret_slice())
+            .await
+        {
+          log::debug!("anydb_pg_server: cross-node cancel forward failed: {err:?}");
+        }
         Ok(HandshakeOutcome::Cancel)
       }
       Incoming::Conn(mut conn) => {

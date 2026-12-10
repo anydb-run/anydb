@@ -9,6 +9,7 @@ use core::{
   cell::{Cell, RefCell},
   future::Future,
   marker::PhantomData,
+  net::IpAddr,
   time::Duration,
 };
 use std::{borrow::Cow, io::Error as IoError, rc::Rc, time::Instant};
@@ -38,8 +39,8 @@ use ihash::HashMap;
 use crate::{
   ADMIN_SHUTDOWN_MSG, auth,
   cancel::{
-    self, CancelCfg, CancelMatch, IdleCancelMap, IdleSweepSlot, PidAlloc, idle_cancel_map,
-    register_active,
+    self, CancelCfg, CancelMatch, CancelRateLimiter, IdleCancelMap, IdleSweepSlot, PidAlloc,
+    idle_cancel_map, register_active,
   },
   cluster::{CancelListenerSpi, ClusterHookSpi, NoClusterHook, NotifyListenerSpi},
   encode,
@@ -140,12 +141,6 @@ const READY_IDLE: [u8; 6] = *b"Z\0\0\0\x05I";
 const MIN_FRAME_LEN: usize = 4;
 /// Bounded time allowed to write a rejection diagnostic to a slow peer.
 const REJECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Interval between cross-node cancel listener polls.
-///
-/// A cancel signal is only latency-sensitive after `pg_cancel_backend`; polling
-/// every 250 ms keeps an idle core from paying the catalog scan twelve times as
-/// often as a notify poll.
-const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Phantom marker binding the session and replication types.
 type PairMark<S, R> = PhantomData<fn() -> (S, R)>;
@@ -164,6 +159,8 @@ pub struct Server<S, R, A, H = NoClusterHook> {
   registry: CancelRegistry,
   /// Cancel entries of parked connections.
   idle_cancel: IdleCancelMap,
+  /// Per-source limit on cross-node cancel forwarding.
+  cancel_rate: Rc<RefCell<CancelRateLimiter>>,
   /// Wakers triggering immediate idle-pool sweeps across listeners of this engine.
   idle_sweep: IdleSweepSlot,
   /// Frame-channel tuning of the listener, reused when a parked transport is
@@ -204,6 +201,7 @@ where
       cancel,
       registry,
       idle_cancel: idle_cancel_map(),
+      cancel_rate: Rc::new(RefCell::new(CancelRateLimiter::default())),
       idle_sweep: IdleSweepSlot::default(),
       stream: Cell::new(StreamCfg::default()),
       pid: RefCell::new(PidAlloc::new(core, node_id)),
@@ -240,6 +238,7 @@ where
       cancel,
       registry,
       idle_cancel,
+      cancel_rate,
       idle_sweep,
       stream,
       pid,
@@ -257,6 +256,7 @@ where
       cancel,
       registry,
       idle_cancel,
+      cancel_rate,
       idle_sweep,
       stream,
       pid,
@@ -471,15 +471,54 @@ where
   /// Routes one protocol-level cancel frame that arrived on this core.
   ///
   /// A request already owned by this core is never forwarded through the hub,
-  /// which would only loop back into the same mailbox.
+  /// which would only loop back into the same mailbox. A pid stamped with
+  /// another compute node must not be routed into this node's hub either.
   pub(super) fn route_cancel(&self, req: &CancelReq) -> bool {
     if self.dispatch_cancel(req) {
       return true;
     }
-    match &self.cancel {
-      Some(cancel) if cancel.hub.owner_of(req.pid) != cancel.core => cancel.hub.route(req),
-      _ => false,
+    let Some(cancel) = &self.cancel else {
+      return false;
+    };
+    if !cancel::is_local_pid(cancel.hub.core_cnt(), self.node_id, req.pid) {
+      return false;
     }
+    cancel.hub.owner_of(req.pid) != cancel.core && cancel.hub.route(req)
+  }
+
+  /// Compute node addressed by one wire pid, when it is not this node.
+  ///
+  /// The wire pid allocator stamps the node into the routed slot, so only the
+  /// node-aware decoder recovers it; the fixed high bits of the pid belong to
+  /// the local allocation sequence.
+  pub(super) fn remote_cancel_node(&self, req: &CancelReq) -> Option<u32> {
+    let core_cnt = self
+      .cancel
+      .as_ref()
+      .map_or(1, |cancel| cancel.hub.core_cnt());
+    let target = cancel::pid_node_id(core_cnt, req.pid)?;
+    (target != 0 && target != self.node_id & cancel::PID_NODE_MASK).then_some(target)
+  }
+
+  /// Whether one source address may forward another cross-node cancel.
+  ///
+  /// A Unix-socket peer is local and trusted; a TCP flood is counted per source
+  /// and shed once its window is exhausted.
+  pub(super) fn cancel_rate_allow(&self, source: Option<IpAddr>) -> bool {
+    source.is_none_or(|ip| self.cancel_rate.borrow_mut().allow(ip, Instant::now()))
+  }
+
+  /// Persists one authenticated wire cancel request for another compute node.
+  pub(super) async fn forward_cancel(
+    &self,
+    target_node_id: u32,
+    pid: u32,
+    secret: &[u8],
+  ) -> Result<()> {
+    self
+      .cluster
+      .forward_cancel(target_node_id, pid, secret)
+      .await
   }
 
   /// Releases one admission lease acquired during login.
@@ -550,6 +589,10 @@ fn spawn_cancel_listener<S, R, A, H, C>(
   server: Rc<Server<S, R, A, H>>,
   stop: Shutdown,
 ) where
+  S: SqlSessionSpi + 'static,
+  R: ReplHandlerSpi + 'static,
+  A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
+  H: ClusterHookSpi + 'static,
   C: CancelListenerSpi + 'static,
 {
   let Some(mut listener) = listener else {
@@ -565,6 +608,14 @@ fn spawn_cancel_listener<S, R, A, H, C>(
       let poll = Box::pin(listener.poll());
       match select(poll, stop.wait()).await {
         Either::Left(Ok(())) => {
+          // A wire-secret signal carries no registry entry of its own; the
+          // server verifies it against the active and idle cancel tables.
+          for wire in listener.take_wire_cancel_li() {
+            let len = usize::from(wire.secret.len);
+            if let Some(req) = CancelReq::new(wire.pid, &wire.secret.bytes[..len]) {
+              let _ = server.dispatch_cancel(&req);
+            }
+          }
           let mut woke_idle = false;
           for pid in listener.take_pid_li() {
             registry.abort(pid);
@@ -576,16 +627,17 @@ fn spawn_cancel_listener<S, R, A, H, C>(
           if woke_idle {
             idle_sweep.wake_all();
           }
+          hio::yield_now().await;
         }
         Either::Left(Err(err)) => {
           log::debug!("anydb_pg_server: cancel listener poll failed: {err:?}");
+          sleep(Duration::from_millis(10)).await;
         }
         Either::Right(()) => break,
       }
       if stop.hit() {
         break;
       }
-      sleep(CANCEL_POLL_INTERVAL).await;
     }
   });
 }
