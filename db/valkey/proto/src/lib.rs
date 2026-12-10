@@ -2,15 +2,17 @@
 //!
 //! The crate owns the byte-level dialect only: it decodes a receive buffer into
 //! borrowed [`RespFrame`] values, encodes replies into `hio_buf` buffers,
-//! splits inline command lines, recognizes the core connection commands and
-//! carries the official Valkey error catalogue. Command dispatch, storage and
-//! authentication live in `anydb_valkey_server`.
+//! splits inline command lines, recognizes the core connection commands,
+//! carries the generated Valkey 9.2.1 command catalogue and the official
+//! error replies. Command dispatch, storage and authentication live in
+//! `anydb_valkey_server`.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 use anydb_base::EngineKind;
 
 mod command;
+mod command_table;
 mod error;
 mod frame;
 mod inline;
@@ -18,6 +20,10 @@ mod reply;
 
 pub use command::{
   AuthArg, AuthPair, CmdArgList, CommandArg, CoreCmd, HelloArg, InfoArg, PingArg, SelectArg, SubArg,
+};
+pub use command_table::{
+  AclCatFlags, COMMAND_SPEC_TABLE, ChannelFlags, ChannelSpec, CmdFlags, CommandSpec, DbIdArgs,
+  KeyBeginSearch, KeyFind, KeySpec, KeySpecFlags, command_spec, command_spec_sub,
 };
 pub use error::{Error, Result};
 pub use frame::{

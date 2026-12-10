@@ -50,9 +50,10 @@ pub enum Request<'a> {
 /// Splits one inline command line into arguments.
 ///
 /// The line may include its trailing `\r\n` or `\n`; at most one terminator is
-/// stripped. Blank-only lines yield an empty argument list. Unbalanced quotes
-/// fail with [`Error::Inline`] and a line longer than [`INLINE_MAX_BYTES`]
-/// fails with [`Error::InlineTooLong`].
+/// stripped. Blank-only lines yield an empty argument list. Every other byte,
+/// including NUL, is payload, so binary arguments survive the split. Unbalanced
+/// quotes fail with [`Error::Inline`] and a line longer than
+/// [`INLINE_MAX_BYTES`] fails with [`Error::InlineTooLong`].
 pub fn parse_inline(line: &[u8]) -> Result<Vec<CmdArg<'_>>> {
   let line = strip_terminator(line);
   if line.len() > INLINE_MAX_BYTES {
@@ -64,7 +65,7 @@ pub fn parse_inline(line: &[u8]) -> Result<Vec<CmdArg<'_>>> {
     while idx < line.len() && is_blank(line[idx]) {
       idx += 1;
     }
-    if idx >= line.len() || line[idx] == 0 {
+    if idx >= line.len() {
       break;
     }
     let (arg, next) = parse_token(line, idx)?;
@@ -124,10 +125,8 @@ fn parse_token(line: &[u8], start: usize) -> Result<(CmdArg<'_>, usize)> {
       }
     } else {
       match byte {
-        b' ' | b'\n' | b'\r' | b'\t' | 0 => {
-          if byte != 0 {
-            idx += 1;
-          }
+        b' ' | b'\n' | b'\r' | b'\t' => {
+          idx += 1;
           break;
         }
         b'"' => {

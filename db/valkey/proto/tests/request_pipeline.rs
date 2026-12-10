@@ -202,6 +202,18 @@ fn fuzz_batch(seed: u64, cmd_cnt: usize) -> Vec<u8> {
 }
 
 #[test]
+fn inline_nul_reaches_the_dispatcher() {
+  let mut decoder = RequestDecoder::new(b"SET key a\0b\r\n");
+  let Some(Request::Inline(arg_li)) = decoder.next_request().unwrap() else {
+    panic!("expected one inline request");
+  };
+  assert_eq!(arg_li.len(), 3);
+  assert_eq!(arg_li[1].as_bytes(), b"key");
+  assert_eq!(arg_li[2].as_bytes(), b"a\0b");
+  assert_eq!(decoder.position(), 13);
+}
+
+#[test]
 fn deterministic_fuzz_matches_across_chunking() {
   for seed in [1_u64, 7, 42, 0xdead_beef] {
     let wire = fuzz_batch(seed, 40);

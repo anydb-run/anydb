@@ -10,7 +10,8 @@ use hio_buf::LocalBufMut;
 use crate::{
   error::{Error, Result},
   frame::{
-    CRLF, RespFrame, RespVersion, put_double_text, put_i64, put_len, reject_crlf, validate_verbatim,
+    CRLF, MAX_DEPTH, RespFrame, RespMap, RespVersion, put_double_text, put_i64, put_len,
+    reject_crlf, validate_verbatim,
   },
 };
 
@@ -398,11 +399,27 @@ pub fn put_queued(out: &mut LocalBufMut) -> Result<()> {
 }
 
 /// Writes one decoded/script reply frame, downgrading RESP3 variants under RESP2.
+///
+/// Nesting is capped at [`MAX_DEPTH`] like the decoder, so a hostile or
+/// accidental deep frame returns [`Error::Depth`] instead of overflowing the
+/// stack.
 pub fn put_reply_frame(
   out: &mut LocalBufMut,
   frame: &RespFrame<'_>,
   version: RespVersion,
 ) -> Result<()> {
+  put_reply_frame_depth(out, frame, version, 0)
+}
+
+fn put_reply_frame_depth(
+  out: &mut LocalBufMut,
+  frame: &RespFrame<'_>,
+  version: RespVersion,
+  depth: usize,
+) -> Result<()> {
+  if depth > MAX_DEPTH {
+    return Err(Error::Depth);
+  }
   match frame {
     RespFrame::Simple(raw) => put_simple(out, raw),
     RespFrame::Error(raw) => put_error(out, raw),
@@ -415,32 +432,25 @@ pub fn put_reply_frame(
     RespFrame::Verbatim(raw) => put_verbatim(out, version, raw),
     RespFrame::BlobError(raw) => put_blob_error(out, version, raw),
     RespFrame::Array(None) => put_array_len(out, None),
-    RespFrame::Array(Some(item_li)) => put_frame_seq(out, item_li, version),
+    RespFrame::Array(Some(item_li)) => put_frame_seq(out, item_li, version, depth),
     RespFrame::Set(None) => put_set_len(out, version, None),
     RespFrame::Set(Some(item_li)) => {
       put_set_len(out, version, Some(item_li.len()))?;
-      put_frame_item_li(out, item_li, version)
+      put_frame_item_li(out, item_li, version, depth)
     }
     RespFrame::Map(None) => put_map_len(out, version, None),
     RespFrame::Map(Some(pair_li)) => {
       put_map_len(out, version, Some(pair_li.len()))?;
-      for (key, value) in pair_li {
-        put_reply_frame(out, key, version)?;
-        put_reply_frame(out, value, version)?;
-      }
-      Ok(())
+      put_frame_pair_li(out, pair_li, version, depth)
     }
     RespFrame::Push(item_li) => {
       put_push_len(out, version, item_li.len())?;
-      put_frame_item_li(out, item_li, version)
+      put_frame_item_li(out, item_li, version, depth)
     }
     RespFrame::Attribute(pair_li) => {
       put_attribute_len(out, version, pair_li.len())?;
       if version == RespVersion::Resp3 {
-        for (key, value) in pair_li {
-          put_reply_frame(out, key, version)?;
-          put_reply_frame(out, value, version)?;
-        }
+        put_frame_pair_li(out, pair_li, version, depth)?;
       }
       Ok(())
     }
@@ -451,18 +461,33 @@ fn put_frame_seq(
   out: &mut LocalBufMut,
   item_li: &[RespFrame<'_>],
   version: RespVersion,
+  depth: usize,
 ) -> Result<()> {
   put_array_len(out, Some(item_li.len()))?;
-  put_frame_item_li(out, item_li, version)
+  put_frame_item_li(out, item_li, version, depth)
 }
 
 fn put_frame_item_li(
   out: &mut LocalBufMut,
   item_li: &[RespFrame<'_>],
   version: RespVersion,
+  depth: usize,
 ) -> Result<()> {
   for item in item_li {
-    put_reply_frame(out, item, version)?;
+    put_reply_frame_depth(out, item, version, depth + 1)?;
+  }
+  Ok(())
+}
+
+fn put_frame_pair_li(
+  out: &mut LocalBufMut,
+  pair_li: &RespMap<'_>,
+  version: RespVersion,
+  depth: usize,
+) -> Result<()> {
+  for (key, value) in pair_li {
+    put_reply_frame_depth(out, key, version, depth + 1)?;
+    put_reply_frame_depth(out, value, version, depth + 1)?;
   }
   Ok(())
 }
