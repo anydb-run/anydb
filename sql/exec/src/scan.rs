@@ -8,6 +8,7 @@
 //! it only moves the existing per-batch hand-off allocation, it does not add
 //! a second one.
 
+use core::{cell::RefCell, future::Future, pin::Pin};
 use std::{collections::VecDeque, mem::size_of, rc::Rc, time::Instant};
 
 use anydb_base::{
@@ -35,10 +36,12 @@ use crate::{
   chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow},
   context::ExecContext,
   error::{Error, Result},
-  eval::{SysEvalHost, SysViewHostSpi},
+  eval::SysViewHostSpi,
   expr::Predicate,
-  operator::{ExecutorMeta, PullFut},
+  operator::ExecutorMeta,
 };
+
+include!("scan/registry.rs");
 
 include!("scan/exec.rs");
 

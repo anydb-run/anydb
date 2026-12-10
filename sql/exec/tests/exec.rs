@@ -1,6 +1,7 @@
 //! End-to-end executor behaviour over the deterministic mock cluster.
 
 use std::{
+  cell::RefCell,
   cmp::Ordering,
   error,
   rc::Rc,
@@ -15,12 +16,13 @@ use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
 };
 use anydb_exec::{
-  AggSpec, AggregateExec, DEFAULT_CHUNK_ROW_CNT, DataRow, DistinctExec, Error, ExecContext,
-  ExecutorMeta, FilterExec, HashJoinExec, IndexLookUpExec, JoinKind, LimitExec, MemSpillDevice,
-  MergeJoinExec, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, PointGetExec, Predicate,
-  ProjectExec, SampleMethod, ScalarExpr, ScanExec, SortKeySpec, SortedExec, SpillBackend,
-  SpillManager, TableSampleExec, TableScanExec, TiKvDagExec, ValuesExec, cmp_datum, cmp_row,
-  datum_text, decode_response, decode_response_with_default, encode_pk_col_bytes,
+  AggSpec, AggregateExec, DEFAULT_CHUNK_ROW_CNT, DataRow, DeltaExec, DistinctExec, Error,
+  ExecContext, ExecutorMeta, FilterExec, HashJoinExec, IndexLookUpExec, JoinKind, LimitExec,
+  MemSpillDevice, MergeJoinExec, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec,
+  PointGetExec, Predicate, ProjectExec, SampleMethod, ScalarExpr, ScanExec, SortKeySpec,
+  SortedExec, SpillBackend, SpillManager, TableSampleExec, TableScanExec, TiKvDagExec, ValuesExec,
+  cmp_datum, cmp_row, datum_text, decode_response, decode_response_with_default,
+  encode_pk_col_bytes,
 };
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into};
 use anydb_kv::{CoprRow, CoprValue, DagPlan, LocalRegionCache};

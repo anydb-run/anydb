@@ -170,7 +170,7 @@ impl<B: KvClient> AggregateExec<B> {
     &'a self,
     out: &'a mut SpillOut,
     ctx: &'a mut ExecContext<D, P, B>,
-  ) -> SpillFut<'a> {
+  ) -> Pin<Box<impl Future<Output = Result<Option<DataChunk>>> + 'a>> {
     Box::pin(async move {
       loop {
         if out.child.is_some() {

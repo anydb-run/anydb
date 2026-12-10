@@ -84,7 +84,7 @@ impl<B: KvClient> ScanExec<B> {
 fn box_dag<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut TiKvDagExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
-) -> PullFut<'a> {
+) -> Pin<Box<impl Future<Output = Result<Option<DataChunk>>> + 'a>> {
   Box::pin(exec.next_chunk(ctx))
 }
 
@@ -93,7 +93,7 @@ fn box_dag<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 fn box_table<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut TableScanExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
-) -> PullFut<'a> {
+) -> Pin<Box<impl Future<Output = Result<Option<DataChunk>>> + 'a>> {
   Box::pin(exec.next_chunk(ctx))
 }
 
@@ -102,7 +102,7 @@ fn box_table<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 fn box_point<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut PointGetExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
-) -> PullFut<'a> {
+) -> Pin<Box<impl Future<Output = Result<Option<DataChunk>>> + 'a>> {
   Box::pin(exec.next_chunk(ctx))
 }
 
@@ -111,7 +111,7 @@ fn box_point<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 fn box_index_lookup<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut IndexLookUpExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
-) -> PullFut<'a> {
+) -> Pin<Box<impl Future<Output = Result<Option<DataChunk>>> + 'a>> {
   Box::pin(exec.next_chunk(ctx))
 }
 
@@ -120,7 +120,7 @@ fn box_index_lookup<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 fn box_sample<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut TableSampleExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
-) -> PullFut<'a> {
+) -> Pin<Box<impl Future<Output = Result<Option<DataChunk>>> + 'a>> {
   Box::pin(exec.next_chunk(ctx))
 }
 
@@ -129,7 +129,7 @@ fn box_sample<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 fn box_virtual<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   exec: &'a mut SysScanExec,
   ctx: &'a mut ExecContext<D, P, B>,
-) -> PullFut<'a> {
+) -> Pin<Box<impl Future<Output = Result<Option<DataChunk>>> + 'a>> {
   Box::pin(exec.next_chunk(ctx))
 }
 

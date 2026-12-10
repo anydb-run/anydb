@@ -84,6 +84,8 @@ pub enum PhysExec<B: KvClient = TiKvClient> {
   Hierarchy(Box<HierarchyExec<B>>),
   /// Dialect sequence pseudocolumn projection.
   Sequence(Box<SequenceExec<B>>),
+  /// Static set-returning table function.
+  TableFunc(Box<TableFuncExec>),
 }
 
 /// Boxes one child pull.
@@ -93,12 +95,10 @@ pub enum PhysExec<B: KvClient = TiKvClient> {
 /// still dispatches through `match self`. `ANALYZE` and the scan variants use
 /// the same hand-off because their debug-profile futures are several hundred
 /// kilobytes, which would otherwise exceed the default 2 MiB test stack.
-pub(crate) type PullFut<'a> = Pin<Box<dyn Future<Output = Result<Option<DataChunk>>> + 'a>>;
-
 pub(crate) fn next_boxed<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   input: &'a mut PhysExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
-) -> PullFut<'a> {
+) -> Pin<Box<impl Future<Output = Result<Option<DataChunk>>> + 'a>> {
   Box::pin(input.next_chunk(ctx))
 }
 
@@ -171,6 +171,7 @@ impl<B: KvClient> PhysExec<B> {
       Self::Analyze(exec) => exec.next_chunk(ctx).await,
       Self::Hierarchy(exec) => exec.next_chunk(ctx).await,
       Self::Sequence(exec) => exec.next_chunk(ctx).await,
+      Self::TableFunc(exec) => exec.next_chunk(ctx).await,
     }
   }
 
@@ -238,6 +239,10 @@ impl<B: KvClient> PhysExec<B> {
       }
       Self::Hierarchy(exec) => exec.reset(),
       Self::Sequence(exec) => exec.reset(),
+      Self::TableFunc(exec) => {
+        exec.reset();
+        Ok(())
+      }
     }
   }
 

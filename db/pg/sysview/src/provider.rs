@@ -5,13 +5,14 @@
 //! builtin evaluation and relation materialization lives on [`PgSysViewProvider`]
 //! through [`SysViewHostSpi`], so the executor never names a PostgreSQL type.
 
-use core::cell::{Cell, RefCell};
-use std::{collections::VecDeque, rc::Rc};
+use std::rc::Rc;
 
 use anydb_base::{OwnedDatum, SchemaId, SqlType};
-use anydb_exec::{DataRow, Error as ExecError, Result as ExecResult, SysViewHostSpi};
+use anydb_exec::{
+  DataRow, Error as ExecError, PluginResult, PluginSqlResult, Result as ExecResult, SysViewHostSpi,
+  plugin_feature_not_supported,
+};
 use anydb_sql_dialect::SysViewProviderSpi;
-use ihash::HashMap;
 
 use crate::{
   Error, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, Lookup, PG_CATALOG, PG_CATALOG_SCHEMA_ID,
@@ -27,31 +28,12 @@ pub struct PgSysViewProvider {
   pub ctx: SysContext,
   /// Catalog snapshot of visible objects.
   pub source: SnapshotSource,
-  /// Open streaming scans, keyed by handle.
-  pub scan_map: RefCell<HashMap<u32, ScanCursor>>,
-  /// Next scan handle.
-  pub scan_seq: Cell<u32>,
-}
-
-/// One open virtual scan.
-#[derive(Debug, Clone)]
-pub enum ScanCursor {
-  /// Materialization deferred until the first batch is requested, retaining
-  /// the optional `attrelid` point-lookup key.
-  Pending { view_id: u32, attrelid: Option<u32> },
-  /// Materialized rows consumed from the front one batch at a time.
-  Ready(VecDeque<DataRow>),
 }
 
 impl PgSysViewProvider {
   /// Builds a provider over one session and catalog snapshot.
   pub fn new(ctx: SysContext, source: SnapshotSource) -> Self {
-    Self {
-      ctx,
-      source,
-      scan_map: RefCell::new(HashMap::default()),
-      scan_seq: Cell::new(1),
-    }
+    Self { ctx, source }
   }
 
   /// Ends the transaction-local GUC overlay on commit.
@@ -188,39 +170,17 @@ impl SysViewHostSpi for PgSysViewProvider {
     guc.get(name).map(str::to_owned)
   }
 
-  fn open_scan(&self, view_id: u32, key_opt: Option<u32>) -> ExecResult<u32> {
-    let scan_id = self.scan_seq.get();
-    self.scan_seq.set(scan_id.wrapping_add(1));
-    self.scan_map.borrow_mut().insert(
-      scan_id,
-      ScanCursor::Pending {
-        view_id,
-        attrelid: key_opt,
-      },
-    );
-    Ok(scan_id)
+  fn materialize_scan(&self, view_id: u32, key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
+    self.scan_row_attrelid(view_id, key_opt)
   }
 
-  fn next_batch(&self, scan_id: u32, limit: usize) -> ExecResult<Vec<DataRow>> {
-    let mut map = self.scan_map.borrow_mut();
-    let cursor = map
-      .get_mut(&scan_id)
-      .ok_or_else(|| ExecError::Invalid("system scan handle is closed"))?;
-    if let ScanCursor::Pending { view_id, attrelid } = *cursor {
-      *cursor = ScanCursor::Ready(self.scan_row_attrelid(view_id, attrelid)?.into());
-    }
-    let ScanCursor::Ready(row_li) = cursor else {
-      return Ok(Vec::new());
-    };
-    let take = limit.min(row_li.len());
-    // Draining the front keeps one copy per row; slicing a `Vec` on every
-    // batch would copy the whole remaining tail.
-    Ok(row_li.drain(..take).collect())
+  fn exec_spi(&self, _sql: &str, _read_only: bool, _max_row: u64) -> PluginResult<PluginSqlResult> {
+    Err(plugin_feature_not_supported(
+      "SPI SQL execution requires an active SQL session host",
+    ))
   }
 
-  fn close_scan(&self, scan_id: u32) {
-    self.scan_map.borrow_mut().remove(&scan_id);
-  }
+  fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
 
   fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
     let name = value.as_datum().sql_type().unwrap_or(fallback_ty).name();

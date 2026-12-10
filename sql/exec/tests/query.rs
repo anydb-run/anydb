@@ -50,4 +50,8 @@ async fn collect(
 
 include!("query/window_agg.rs");
 
+include!("query/partial_agg.rs");
+
+include!("query/window_range.rs");
+
 include!("query/advisory.rs");

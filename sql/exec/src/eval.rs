@@ -18,8 +18,7 @@ use anydb_expr::{
 use anydb_kv::KvClient;
 use anydb_plan::{BoundValue, PlanIr, PlanRef, Slot};
 use anydb_plugin_spi::{
-  PluginCatalogView, PluginErr, PluginFuncDef, PluginHost, PluginRegistry, PluginSqlResult,
-  Result as PluginResult, plugin_err,
+  PluginCatalogView, PluginErr, PluginFuncDef, PluginHost, PluginRegistry, plugin_err,
 };
 use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
 use bigdecimal::BigDecimal;
@@ -31,7 +30,19 @@ use crate::{
   chunk::DataRow,
   context::ExecContext,
   error::{Error, Result},
+  scan::SysScanRegistry,
 };
+
+/// Result payload of one plugin `SPI_execute` call.
+pub type PluginSqlResult = anydb_plugin_spi::PluginSqlResult;
+
+/// Fallible plugin result.
+pub type PluginResult<T> = anydb_plugin_spi::Result<T>;
+
+/// Builds the plugin diagnostic reported by a host without an SPI sink.
+pub fn plugin_feature_not_supported(message: &str) -> PluginErr {
+  plugin_err(SQLSTATE_FEATURE_NOT_SUPPORTED, message)
+}
 
 include!("eval/host.rs");
 

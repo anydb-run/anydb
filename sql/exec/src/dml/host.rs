@@ -301,14 +301,10 @@ pub trait DmlHostSpi<B: KvClient = TiKvClient> {
   }
 
   /// Whether the target carries a `BEFORE INSERT` row trigger.
-  fn has_before_insert_trigger(&self) -> bool {
-    false
-  }
+  fn has_before_insert_trigger(&self) -> bool;
 
   /// Whether the target is partitioned on one of its columns.
-  fn has_partition_key(&self) -> bool {
-    false
-  }
+  fn has_partition_key(&self) -> bool;
 }
 
 /// Evaluates the catalog default deferral rule against a host view.

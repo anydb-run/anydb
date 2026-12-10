@@ -1,6 +1,5 @@
 //! Dialect-generic execution policy and static system-view provider dispatch.
 
-use core::cell::Cell;
 use std::{cmp::Ordering, error::Error as StdError, rc::Rc};
 
 use anydb_base::{OwnedDatum, SchemaId, SqlType, TimeoutBudget};
@@ -78,23 +77,26 @@ impl SysViewHostSpi for MockProvider {
     (name == "search_path").then(|| String::from("mock"))
   }
 
-  fn open_scan(&self, oid: u32, _key_opt: Option<u32>) -> ExecResult<u32> {
+  fn materialize_scan(&self, oid: u32, _key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
     if Self::is_billing_view(oid) {
-      Ok(oid)
+      Ok(vec![vec![OwnedDatum::Text("billing".into())]])
     } else {
       Err(Error::UnknownRelation(oid.to_string()))
     }
   }
 
-  fn next_batch(&self, scan_id: u32, _limit: usize) -> ExecResult<Vec<DataRow>> {
-    if Self::is_billing_view(scan_id) {
-      Ok(vec![vec![OwnedDatum::Text("billing".into())]])
-    } else {
-      Err(Error::UnknownRelation(scan_id.to_string()))
-    }
+  fn exec_spi(
+    &self,
+    _sql: &str,
+    _read_only: bool,
+    _max_row: u64,
+  ) -> anydb_exec::PluginResult<anydb_exec::PluginSqlResult> {
+    Err(anydb_exec::plugin_feature_not_supported(
+      "mock provider has no SPI sink",
+    ))
   }
 
-  fn close_scan(&self, _scan_id: u32) {}
+  fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
 
   fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
     let ty = value.sql_type().unwrap_or(fallback_ty);
@@ -239,12 +241,12 @@ fn system_typeof_delegates_formatting_to_the_host() {
 #[test]
 fn mock_provider_materializes_and_validates_billing_views() {
   assert!(MockProvider::is_system_relation("pg_catalog", "pg_class"));
-  let scan_id = MockProvider.open_scan(42, None).expect("billing rows");
   assert_eq!(
-    MockProvider.next_batch(scan_id, 8).expect("billing batch"),
+    MockProvider
+      .materialize_scan(42, None)
+      .expect("billing rows"),
     vec![vec![OwnedDatum::Text("billing".into())]]
   );
-  MockProvider.close_scan(scan_id);
 
   let exec = SysScanExec::billing::<MockProvider>(42, Vec::new()).expect("billing scan");
   assert!(matches!(
@@ -253,7 +255,7 @@ fn mock_provider_materializes_and_validates_billing_views() {
   ));
   drop(exec);
   assert!(matches!(
-    MockProvider.open_scan(7, None),
+    MockProvider.materialize_scan(7, None),
     Err(Error::UnknownRelation(_))
   ));
 }
@@ -273,10 +275,8 @@ fn ddl_policy_maps_to_the_protocol_neutral_store_hook() {
   );
 }
 
-/// Provider that counts live virtual scans.
-struct TrackingProvider {
-  open_cnt: Rc<Cell<usize>>,
-}
+/// Provider backing the live virtual-scan cursor test.
+struct TrackingProvider;
 
 impl SysViewProviderSpi for TrackingProvider {
   fn is_system_schema(_schema: &str) -> bool {
@@ -325,18 +325,22 @@ impl SysViewHostSpi for TrackingProvider {
     None
   }
 
-  fn open_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<u32> {
-    self.open_cnt.set(self.open_cnt.get().saturating_add(1));
-    Ok(1)
-  }
-
-  fn next_batch(&self, _scan_id: u32, _limit: usize) -> ExecResult<Vec<DataRow>> {
+  fn materialize_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
     Ok((0..4).map(|value| vec![OwnedDatum::Int8(value)]).collect())
   }
 
-  fn close_scan(&self, _scan_id: u32) {
-    self.open_cnt.set(self.open_cnt.get().saturating_sub(1));
+  fn exec_spi(
+    &self,
+    _sql: &str,
+    _read_only: bool,
+    _max_row: u64,
+  ) -> anydb_exec::PluginResult<anydb_exec::PluginSqlResult> {
+    Err(anydb_exec::plugin_feature_not_supported(
+      "tracking provider has no SPI sink",
+    ))
   }
+
+  fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
 
   fn eval_typeof(&self, _value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
     Ok(OwnedDatum::Text(fallback_ty.name().into()))
@@ -373,11 +377,8 @@ impl SysViewHostSpi for TrackingProvider {
 fn limit_drop_closes_the_unfinished_virtual_scan() -> Result<(), Box<dyn StdError>> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let open_cnt = Rc::new(Cell::new(0));
-    let host = Rc::new(SysEvalHost::new(TrackingProvider {
-      open_cnt: Rc::clone(&open_cnt),
-    }));
-    let scan = SysScanExec::new::<TrackingProvider>(42, vec![SqlType::Int8])?;
+    let host = Rc::new(SysEvalHost::new(TrackingProvider));
+    let scan = SysScanExec::new(42, vec![SqlType::Int8])?;
     let mut exec = PhysExec::Limit(LimitExec::new(
       Box::new(PhysExec::Scan(Box::new(ScanExec::Virtual(scan)))),
       vec![SqlType::Int8],
@@ -388,9 +389,13 @@ fn limit_drop_closes_the_unfinished_virtual_scan() -> Result<(), Box<dyn StdErro
       .with_sys_host(Rc::clone(&host));
     let chunk = exec.next_chunk(&mut ctx).await?.expect("one row");
     assert_eq!(chunk.row_len(), 1);
-    assert_eq!(open_cnt.get(), 1);
+    assert_eq!(host.open_scan_cnt(), 1);
     drop(exec);
-    assert_eq!(open_cnt.get(), 0, "dropping the limit must close the scan");
+    assert_eq!(
+      host.open_scan_cnt(),
+      0,
+      "dropping the limit must close the scan"
+    );
     Ok::<(), Box<dyn StdError>>(())
   })?;
   Ok(())

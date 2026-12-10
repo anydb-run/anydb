@@ -19,7 +19,7 @@ use anydb_kv::{KvClient, TiKvClient};
 use anydb_plan::{
   AggFunc, AggregateNode, ConflictAction, FrameBoundKind, HierarchyPlan, JoinNode, MergeActionPlan,
   PlanId, PlanIr, PlanNode, PlanRef, SequencePlan, Slot, SortKey, SubqueryKind, SubqueryRef,
-  TableFunc, TableFuncNode, WindowFrame, WindowFunc, WindowItem, WindowNode, opt::DagRuntimeStat,
+  WindowFrame, WindowFunc, WindowItem, WindowNode, opt::DagRuntimeStat,
 };
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{JoinKind as AstJoinKind, NullOrder, SetOpKind};
@@ -39,10 +39,10 @@ use crate::{
   operator::{
     CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
     CorrelatedSubquerySpec, CteExec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec,
-    DistinctExec, FilterExec, HashJoinExec, JoinKind, LateralJoinCfg, LateralJoinExec,
-    LateralRebuild, LimitExec, OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg,
-    PkLookupJoinExec, ProjectExec, RecursiveCteExec, SetOpExec, SingleRowExec, SortKeySpec,
-    SortedExec, SubqueryExec, SubqueryPlan, ValuesExec, default_null_order,
+    DistinctExec, FilterExec, HashJoinExec, JoinKind, LateralJoinCfg, LateralJoinExec, LimitExec,
+    OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec,
+    RecursiveCteExec, SetOpExec, SingleRowExec, SortKeySpec, SortedExec, SubqueryExec,
+    SubqueryPlan, ValuesExec, default_null_order,
   },
   scan::{
     ScanExec, TableScanExec, column_info_of, column_ty, datum_to_i64, index_scan_col_li, pk_col_li,

@@ -539,7 +539,7 @@ fn merge_insert_remaps_a_reordered_child_pk_and_hook_rows() -> TestResult {
       pk_col_li: vec![ColId::new(3)],
       out_ty: Vec::new(),
       where_pred: None,
-    };
+};
     let mut exec = MergeExec::new(
       TableStore::new(table_meta(), ColId::new(1))?,
       Rc::clone(&txn),

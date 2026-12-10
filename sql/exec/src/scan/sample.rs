@@ -245,48 +245,23 @@ pub struct SysScanExec {
   view_id: u32,
   /// Optional point-lookup key pushed into the provider, such as `attrelid`.
   attrelid: Option<u32>,
-  scan_id: Option<u32>,
-  /// Type-erased close hook, used only when the operator is dropped before
-  /// exhausting the scan. The provider keeps the scan registry alive with the
-  /// same `Rc`, so the hook cannot dangle.
-  closer: Option<Rc<dyn ScanCloser>>,
-}
-
-/// Close hook of one open system scan.
-trait ScanCloser {
-  fn close_scan(&self, scan_id: u32);
-}
-
-impl<P: SysViewHostSpi> ScanCloser for SysEvalHost<P> {
-  fn close_scan(&self, scan_id: u32) {
-    SysEvalHost::close_scan(self, scan_id);
-  }
-}
-
-impl Drop for SysScanExec {
-  fn drop(&mut self) {
-    if let (Some(scan_id), Some(closer)) = (self.scan_id.take(), self.closer.take()) {
-      closer.close_scan(scan_id);
-    }
-  }
+  /// Open cursor; dropping it closes the scan even on early termination.
+  handle: Option<SysScanHandle>,
 }
 
 impl SysScanExec {
   /// Closes the open cursor so the next pull opens a fresh scan.
   pub fn reset(&mut self) {
-    if let (Some(scan_id), Some(closer)) = (self.scan_id.take(), self.closer.take()) {
-      closer.close_scan(scan_id);
-    }
+    self.handle = None;
   }
 
   /// Opens a scan over one virtual relation.
-  pub fn new<P: SysViewProviderSpi>(view_id: u32, out_ty: Vec<SqlType>) -> Result<Self> {
+  pub fn new(view_id: u32, out_ty: Vec<SqlType>) -> Result<Self> {
     Ok(Self {
       out_ty,
       view_id,
       attrelid: None,
-      scan_id: None,
-      closer: None,
+      handle: None,
     })
   }
 
@@ -302,7 +277,7 @@ impl SysScanExec {
     if !P::is_billing_view(view_id) {
       return Err(Error::Unsupported("relation is not a billing view"));
     }
-    Self::new::<P>(view_id, out_ty)
+    Self::new(view_id, out_ty)
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
@@ -310,27 +285,23 @@ impl SysScanExec {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
-    let host = Rc::clone(
-      ctx
+    if self.handle.is_none() {
+      let host = ctx
         .sys_host
         .as_ref()
-        .ok_or(Error::Invalid("system context is missing"))?,
-    );
-    let scan_id = match self.scan_id {
-      Some(scan_id) => scan_id,
-      None => {
-        let scan_id = host.open_scan(self.view_id, self.attrelid)?;
-        self.scan_id = Some(scan_id);
-        let closer = Rc::clone(&host) as Rc<dyn ScanCloser>;
-        self.closer = Some(closer);
-        scan_id
+        .ok_or(Error::Invalid("system context is missing"))?;
+      let row_li = host.materialize_scan(self.view_id, self.attrelid)?;
+      if row_li.is_empty() {
+        return Ok(None);
       }
+      self.handle = Some(host.scan_reg.open(row_li));
+    }
+    let Some(handle) = self.handle.as_ref() else {
+      return Ok(None);
     };
-    let row_li = host.next_batch(scan_id, DEFAULT_CHUNK_ROW_CNT)?;
+    let row_li = handle.next_batch(DEFAULT_CHUNK_ROW_CNT);
     if row_li.is_empty() {
-      host.close_scan(scan_id);
-      self.scan_id = None;
-      self.closer = None;
+      self.handle = None;
       return Ok(None);
     }
     Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))

@@ -78,7 +78,7 @@ pub(super) struct DmlExecCtx<'a, B: KvClient> {
   /// Plan node of the DML statement being executed (top-level or CTE).
   pub(super) root: PlanId,
   pub(super) slot: &'a SlotValue,
-  pub(super) sys_host: Option<Rc<PgHost>>,
+  pub(super) sys_host: Option<Rc<PgQueryHost<B>>>,
   pub(super) param_li: &'a [OwnedDatum],
   pub(super) cte_state: &'a CteStateMap,
 }
@@ -264,9 +264,9 @@ pub(super) fn bound_pred(plan: &Rc<PlanIr>, expr: ExprId, slot: &SlotValue) -> P
 /// Builds the evaluation-only execution context used by one DML operator.
 pub(super) fn exec_context<B: KvClient>(
   bridge: &BridgeCtx<'_, B>,
-  sys_host: Option<&Rc<PgHost>>,
-) -> ExecContext<PgDialect, PgSysViewProvider, B> {
-  let mut ctx = ExecContext::<PgDialect, PgSysViewProvider, B>::new_in(bridge.budget)
+  sys_host: Option<&Rc<PgQueryHost<B>>>,
+) -> ExecContext<PgDialect, PgExecProvider<B>, B> {
+  let mut ctx = ExecContext::<PgDialect, PgExecProvider<B>, B>::new_in(bridge.budget)
     .with_abort(bridge.abort.clone())
     .with_effect(Rc::clone(&bridge.effect));
   ctx.now_micro = bridge.stmt_now_micro;
@@ -280,7 +280,7 @@ pub(super) fn exec_context<B: KvClient>(
 pub(super) async fn pull_exec<B: KvClient, H: anydb_exec::DmlHostSpi<B>>(
   exec: &mut impl PullHost<B>,
   host: &mut H,
-  ctx: &mut ExecContext<PgDialect, PgSysViewProvider, B>,
+  ctx: &mut ExecContext<PgDialect, PgExecProvider<B>, B>,
 ) -> PgResult<Vec<DataRow>> {
   let chunk = exec.pull(host, ctx).await.map_err(exec_diag)?;
   Ok(chunk.map(DataChunk::into_row_li).unwrap_or_default())
@@ -291,7 +291,7 @@ pub(super) trait PullHost<B: KvClient> {
   async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
-    ctx: &mut ExecContext<PgDialect, PgSysViewProvider, B>,
+    ctx: &mut ExecContext<PgDialect, PgExecProvider<B>, B>,
   ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>>;
 }
 
@@ -299,7 +299,7 @@ impl<B: KvClient> PullHost<B> for InsertExec<B> {
   async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
-    ctx: &mut ExecContext<PgDialect, PgSysViewProvider, B>,
+    ctx: &mut ExecContext<PgDialect, PgExecProvider<B>, B>,
   ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>> {
     self.next_chunk_with_host(ctx, host).await
   }
@@ -309,7 +309,7 @@ impl<B: KvClient> PullHost<B> for UpdateExec<B> {
   async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
-    ctx: &mut ExecContext<PgDialect, PgSysViewProvider, B>,
+    ctx: &mut ExecContext<PgDialect, PgExecProvider<B>, B>,
   ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>> {
     self.next_chunk_with_host(ctx, host).await
   }
@@ -319,7 +319,7 @@ impl<B: KvClient> PullHost<B> for DeleteExec<B> {
   async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
-    ctx: &mut ExecContext<PgDialect, PgSysViewProvider, B>,
+    ctx: &mut ExecContext<PgDialect, PgExecProvider<B>, B>,
   ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>> {
     self.next_chunk_with_host(ctx, host).await
   }
@@ -329,7 +329,7 @@ impl<B: KvClient> PullHost<B> for MergeExec<B> {
   async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
-    ctx: &mut ExecContext<PgDialect, PgSysViewProvider, B>,
+    ctx: &mut ExecContext<PgDialect, PgExecProvider<B>, B>,
   ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>> {
     self.next_chunk_with_host(ctx, host).await
   }

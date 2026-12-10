@@ -4,11 +4,11 @@ use core::{cell::RefCell, time::Duration};
 
 use anydb_kv::KvClient;
 use anydb_plpgsql::ParamMode;
-use anydb_sysview::{GucWrite, SequenceState};
+use anydb_sysview::{PgSysViewProvider, SequenceState};
 use hio_sync::AbortToken;
 
 use super::{prelude::*, *};
-use crate::pl_host::{SqlUdfEval, SqlUdfReq, build_udf_def};
+use crate::pl_host::{SpiCache, SqlUdfEval, SqlUdfReq, build_udf_def};
 
 impl<B: KvClient> BridgeCtx<'_, B> {
   pub fn sys_context(&self, now_ts: i64) -> SysContext {
@@ -579,14 +579,12 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
     ))
     .with_sequence(Rc::clone(sequence))
     .with_sequence_refill(engine.sequence_refill_hook_for(sequence, budget));
-  let host_guc = Rc::clone(&engine.plugin_host);
-  let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {
-    host_guc.sync_guc_to_abi(name, value);
-  });
   let plugin_reg = build_plugin_reg_for_query(engine, auth.tenant_id, auth.db_id, udf_eval, guc);
-  let mut host = SysEvalHost::new(PgSysViewProvider::new(sys_ctx, source))
-    .with_plugin_reg(plugin_reg)
-    .with_guc_cb(guc_cb);
+  let provider = PgExecProvider::base(
+    PgSysViewProvider::new(sys_ctx, source),
+    Rc::clone(&engine.plugin_host),
+  );
+  let mut host = SysEvalHost::new(provider).with_plugin_reg(plugin_reg);
   if let Some(abort) = abort {
     host = host.with_abort(abort);
   }
@@ -595,8 +593,8 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
 
 pub(super) fn build_sys_host_with_pl<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
-  spi_cb: Option<SpiExecFn>,
-) -> Option<Rc<PgHost>> {
+  spi_cache: Option<Rc<RefCell<SpiCache<B>>>>,
+) -> Option<Rc<PgQueryHost<B>>> {
   let catalog = ctx.catalog.clone()?;
   let source = build_snapshot_source(ctx.engine, ctx.auth, catalog.as_ref());
   let udf_eval = SqlUdfEval::new(SqlUdfReq {
@@ -611,18 +609,6 @@ pub(super) fn build_sys_host_with_pl<B: KvClient>(
     now_micro: ctx.stmt_now_micro,
     abort: Some(ctx.abort.clone()),
   });
-  let host_guc = Rc::clone(&ctx.engine.plugin_host);
-  let staged_guc = Rc::clone(&ctx.guc_update_li);
-  let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {
-    // Never write the core-shared registry: stage the assignment so the
-    // owning session can apply it to its private GUC map after the statement.
-    staged_guc.borrow_mut().push(GucWrite {
-      key: name.to_ascii_lowercase(),
-      value: Some(value.to_owned()),
-      is_local: false,
-    });
-    host_guc.sync_guc_to_abi(name, value);
-  });
   let plugin_reg = build_plugin_reg_for_query(
     ctx.engine,
     ctx.auth.tenant_id,
@@ -631,23 +617,25 @@ pub(super) fn build_sys_host_with_pl<B: KvClient>(
     ctx.guc,
   );
   let sys_ctx = ctx.sys_context(now_sec());
-  let mut host = SysEvalHost::new(PgSysViewProvider::new(sys_ctx, source))
+  let provider = PgExecProvider::new(
+    PgSysViewProvider::new(sys_ctx, source),
+    Rc::clone(&ctx.engine.plugin_host),
+    Some(Rc::clone(&ctx.guc_update_li)),
+    spi_cache,
+  );
+  let host = SysEvalHost::new(provider)
     .with_plugin_reg(plugin_reg)
-    .with_guc_cb(guc_cb)
     .with_abort(ctx.abort.clone())
     .with_effect(Rc::clone(&ctx.effect));
-  if let Some(cb) = spi_cb {
-    host = host.with_spi_cb(cb);
-  }
   Some(Rc::new(host))
 }
 
 pub(super) fn build_sys_host_if_needed_with_pl<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
-  spi_cb: Option<SpiExecFn>,
-) -> Option<Rc<PgHost>> {
+  spi_cache: Option<Rc<RefCell<SpiCache<B>>>>,
+) -> Option<Rc<PgQueryHost<B>>> {
   plan_needs_sys_host(plan)
-    .then(|| build_sys_host_with_pl(ctx, spi_cb))
+    .then(|| build_sys_host_with_pl(ctx, spi_cache))
     .flatten()
 }

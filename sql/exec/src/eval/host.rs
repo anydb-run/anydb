@@ -30,15 +30,17 @@ pub trait SysViewHostSpi: SysViewProviderSpi + 'static {
   /// Reads one session or server setting.
   fn setting(&self, name: &str) -> Option<String>;
 
-  /// Opens one streaming scan over a virtual relation.
+  /// Materializes one virtual relation.
   ///
   /// `key_opt` carries an optional point-lookup key, such as the
   /// `pg_attribute.attrelid` OID pushed down from a filter.
-  fn open_scan(&self, view_id: u32, key_opt: Option<u32>) -> Result<u32>;
-  /// Pulls up to `limit` rows of one open scan.
-  fn next_batch(&self, scan_id: u32, limit: usize) -> Result<Vec<DataRow>>;
-  /// Releases one open scan.
-  fn close_scan(&self, scan_id: u32);
+  fn materialize_scan(&self, view_id: u32, key_opt: Option<u32>) -> Result<Vec<DataRow>>;
+
+  /// Executes one plugin `SPI_execute` call.
+  fn exec_spi(&self, sql: &str, read_only: bool, max_row: u64) -> PluginResult<PluginSqlResult>;
+
+  /// Propagates one plugin GUC assignment to the session sinks.
+  fn sync_plugin_guc(&self, name: &str, value: &str);
 
   /// Renders the SQL type name of `value` in this dialect.
   ///
@@ -81,15 +83,18 @@ impl SysViewHostSpi for NoSysView {
     None
   }
 
-  fn open_scan(&self, view_id: u32, _key_opt: Option<u32>) -> Result<u32> {
+  fn materialize_scan(&self, view_id: u32, _key_opt: Option<u32>) -> Result<Vec<DataRow>> {
     Err(Error::UnknownRelation(view_id.to_string()))
   }
 
-  fn next_batch(&self, _scan_id: u32, _limit: usize) -> Result<Vec<DataRow>> {
-    Err(Error::Invalid("session context is missing for system scan"))
+  fn exec_spi(&self, _sql: &str, _read_only: bool, _max_row: u64) -> PluginResult<PluginSqlResult> {
+    Err(plugin_err(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "SPI SQL execution requires an active SQL session host",
+    ))
   }
 
-  fn close_scan(&self, _scan_id: u32) {}
+  fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
 
   fn eval_typeof(&self, _value: &OwnedDatum, _fallback_ty: SqlType) -> Result<OwnedDatum> {
     Err(Error::Invalid(
@@ -209,12 +214,6 @@ impl<'a, P: SysViewHostSpi> EvalEnv<'a, P> {
 /// Rows up to this width evaluate without touching the heap.
 const LANE_INLINE_CNT: usize = 32;
 
-/// Callback invoked when a plugin function executes internal SQL via `SPI_execute`.
-pub type SpiExecFn = Rc<dyn Fn(&str, bool, u64) -> PluginResult<PluginSqlResult>>;
-
-/// Callback invoked when a plugin mutates an extension GUC (syncing both registry and C ABI globals).
-pub type PluginGucSyncFn = Rc<dyn Fn(&str, &str)>;
-
 /// System-view provider plus plugin services used by one statement.
 #[derive(Clone)]
 pub struct SysEvalHost<P: SysViewProviderSpi = NoSysView> {
@@ -222,10 +221,8 @@ pub struct SysEvalHost<P: SysViewProviderSpi = NoSysView> {
   pub provider: P,
   /// Optional per-core extension function/GUC registry.
   pub plugin_reg: Option<Rc<RefCell<PluginRegistry>>>,
-  /// Optional synchronous SQL callback backing C `SPI_execute`.
-  pub spi_cb: Option<SpiExecFn>,
-  /// Optional GUC sync callback propagated to native C variables.
-  pub guc_cb: Option<PluginGucSyncFn>,
+  /// Open virtual-scan cursors shared by every operator of the statement.
+  pub scan_reg: SysScanRegistry,
   /// Cancellation token of the statement owning this host.
   pub abort: Option<AbortToken>,
   /// Session collector for deferred statement effects.
@@ -238,8 +235,7 @@ impl<P: SysViewProviderSpi> SysEvalHost<P> {
     Self {
       provider,
       plugin_reg: None,
-      spi_cb: None,
-      guc_cb: None,
+      scan_reg: SysScanRegistry::default(),
       abort: None,
       effect: None,
     }
@@ -262,20 +258,6 @@ impl<P: SysViewProviderSpi> SysEvalHost<P> {
   #[must_use]
   pub fn with_plugin_reg(mut self, reg: Rc<RefCell<PluginRegistry>>) -> Self {
     self.plugin_reg = Some(reg);
-    self
-  }
-
-  /// Attaches an SPI SQL execution callback for native C/extension calls.
-  #[must_use]
-  pub fn with_spi_cb(mut self, cb: SpiExecFn) -> Self {
-    self.spi_cb = Some(cb);
-    self
-  }
-
-  /// Attaches a GUC sync callback propagated to native C variables.
-  #[must_use]
-  pub fn with_guc_cb(mut self, cb: PluginGucSyncFn) -> Self {
-    self.guc_cb = Some(cb);
     self
   }
 
@@ -323,19 +305,14 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
     self.provider.setting(name)
   }
 
-  /// Opens one streaming system scan with an optional point-lookup key.
-  pub fn open_scan(&self, view_id: u32, key_opt: Option<u32>) -> Result<u32> {
-    self.provider.open_scan(view_id, key_opt)
+  /// Materializes one virtual system relation with an optional point lookup.
+  pub fn materialize_scan(&self, view_id: u32, key_opt: Option<u32>) -> Result<Vec<DataRow>> {
+    self.provider.materialize_scan(view_id, key_opt)
   }
 
-  /// Pulls up to `limit` rows of one open scan.
-  pub fn next_batch(&self, scan_id: u32, limit: usize) -> Result<Vec<DataRow>> {
-    self.provider.next_batch(scan_id, limit)
-  }
-
-  /// Releases one open scan.
-  pub fn close_scan(&self, scan_id: u32) {
-    self.provider.close_scan(scan_id);
+  /// Number of virtual scans that are open but not exhausted.
+  pub fn open_scan_cnt(&self) -> usize {
+    self.scan_reg.open_scan_cnt()
   }
 
   /// Waits until any contended advisory lock changes state.
@@ -416,18 +393,14 @@ impl<P: SysViewHostSpi> PluginHost for ExecPluginCallCtx<'_, P> {
   }
 
   fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()> {
-    if self.host.plugin_reg.is_none() && self.host.guc_cb.is_none() {
+    let Some(reg) = &self.host.plugin_reg else {
       return Err(plugin_err(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "GUC writes require an active plugin registry or GUC sink",
+        "GUC writes require an active plugin registry",
       ));
-    }
-    if let Some(reg) = &self.host.plugin_reg {
-      reg.borrow_mut().set_guc(name, value);
-    }
-    if let Some(cb) = &self.host.guc_cb {
-      cb(name, value);
-    }
+    };
+    reg.borrow_mut().set_guc(name, value);
+    self.host.provider.sync_plugin_guc(name, value);
     Ok(())
   }
 
@@ -445,13 +418,7 @@ impl<P: SysViewHostSpi> PluginHost for ExecPluginCallCtx<'_, P> {
     read_only: bool,
     max_row: u64,
   ) -> PluginResult<PluginSqlResult> {
-    match &self.host.spi_cb {
-      Some(cb) => cb(sql, read_only, max_row),
-      None => Err(plugin_err(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "SPI SQL execution requires an active SQL session host",
-      )),
-    }
+    self.host.provider.exec_spi(sql, read_only, max_row)
   }
 }
 

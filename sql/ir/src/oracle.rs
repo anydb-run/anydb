@@ -1,10 +1,11 @@
-//! Typed Oracle clauses that used to travel as marker function names.
+//! Typed Oracle-only clauses.
 //!
-//! Oracle-only syntax cannot widen the shared [`IrExpr`] or [`crate::QueryStmt`]
-//! node set, because the PostgreSQL and MariaDB binders must stay exhaustive.
-//! These wrapper types give a front end a typed home for `START WITH`,
-//! `CONNECT BY`, `PRIOR` and the legacy `(+)` outer-join mark, so a binder never
-//! has to recognise a legacy marker call name or re-parse rendered SQL text.
+//! Oracle syntax has no dedicated carrier in [`IrExpr`] or [`crate::QueryStmt`],
+//! because the PostgreSQL and MariaDB binders must stay exhaustive over the
+//! shared nodes. These wrapper types give a front end a typed home for
+//! `START WITH`, `CONNECT BY`, `PRIOR` and the legacy `(+)` outer-join mark,
+//! so the binder consumes the typed operands instead of re-parsing rendered
+//! SQL text.
 
 use crate::IrExpr;
 

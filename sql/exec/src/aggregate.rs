@@ -33,9 +33,6 @@ use crate::{
   spill::{HioSpillDevice, RunFilterKind, SpillBackend, SpillManager},
 };
 
-/// Boxed future of one recursive spilled-output pull.
-type SpillFut<'a> = Pin<Box<dyn Future<Output = Result<Option<DataChunk>>> + 'a>>;
-
 include!("aggregate/state.rs");
 
 include!("aggregate/finalize.rs");

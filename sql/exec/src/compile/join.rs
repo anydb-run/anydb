@@ -58,8 +58,9 @@ where
 
   /// Lowers a join whose right input is a correlated `LATERAL` subplan.
   ///
-  /// The subplan is rebuilt for every left row against a shared slot cell that
-  /// receives the outer row, so `Slot::OuterRef` resolves to that row.
+  /// The subplan is compiled once against a shared slot cell that receives the
+  /// current left row, so `Slot::OuterRef` resolves at evaluation time. Each
+  /// iteration only resets the pipeline and replaces the cell contents.
   fn build_lateral_join(&mut self, join: JoinNode, right: PlanId, depth: u16) -> Result<PhysExec<B>> {
     if depth > 1 {
       return Err(Error::Unsupported("nested LATERAL binding"));
@@ -76,55 +77,33 @@ where
     };
     let left = self.build(join.left)?;
     let mut out_ty = left.schema().to_vec();
-    // A table function evaluates its arguments against the current left row,
-    // so derive the template schema from bound column metadata instead of a
-    // build with an empty outer scope.
-    let plan_ref = PlanIr::as_ref(&self.plan);
-    let right_ty = if subtree_has_table_func(&plan_ref, right) {
-      self.lateral_schema(&plan_ref, right)?
-        .unwrap_or_else(|| vec![SqlType::Unknown; self.plan_width(right).unwrap_or(0)])
-    } else {
-      self.build(right)?.schema().to_vec()
-    };
-    let right_width = right_ty.len();
-    out_ty.extend_from_slice(&right_ty);
     let outer: OuterRowCell = Rc::new(RefCell::new(Vec::new()));
-    let plan = Rc::clone(&self.plan);
-    let leaf = Rc::clone(&self.leaf);
-    let builder_outer = Rc::clone(&outer);
-    let on = join.on;
-    let param_li = self.param_li.clone();
-    let sys_host = self.sys_host.clone();
-    let effect = self.effect.clone();
-    let cte_state = self.cte_state.clone();
-    let sequence_state = self.sequence_state.clone();
-    let spill = SpillCfg {
-      dir: self.spill_dir.clone(),
-      work_mem: self.spill_work_mem,
-      dag_stat: self.dag_stat.clone(),
-    };
-    let factory: LateralRebuild<B> = Box::new(move || {
-      let mut compiler = Compiler::<D, P, L, B>::with_outer(
-        Rc::clone(&plan),
-        Rc::clone(&leaf),
-        Rc::clone(&builder_outer),
-        SharedCfg {
-          param_li: param_li.clone(),
-          sys_host: sys_host.clone(),
-          effect: effect.clone(),
-          cte_state: cte_state.clone(),
-          spill: spill.clone(),
-          sequence_state: sequence_state.clone(),
+    let mut compiler = Compiler::<D, P, L, B>::with_outer(
+      Rc::clone(&self.plan),
+      Rc::clone(&self.leaf),
+      Rc::clone(&outer),
+      SharedCfg {
+        param_li: self.param_li.clone(),
+        sys_host: self.sys_host.clone(),
+        effect: self.effect.clone(),
+        cte_state: self.cte_state.clone(),
+        spill: SpillCfg {
+          dir: self.spill_dir.clone(),
+          work_mem: self.spill_work_mem,
+          dag_stat: self.dag_stat.clone(),
         },
-      );
-      let child = compiler.build(right)?;
-      let child = compiler.wrap_subquery(right, child)?;
-      let pred = on.map(|expr| compiler.pred(expr));
-      Ok((Box::new(child), pred))
-    });
+        sequence_state: self.sequence_state.clone(),
+      },
+    );
+    let child = compiler.build(right)?;
+    let child = compiler.wrap_subquery(right, child)?;
+    let right_width = child.schema().len();
+    out_ty.extend_from_slice(child.schema());
+    let on = join.on.map(|expr| compiler.pred(expr));
     Ok(PhysExec::<B>::LateralJoin(Box::new(LateralJoinExec::new(
       Box::new(left),
-      factory,
+      Box::new(child),
+      on,
       outer,
       LateralJoinCfg {
         kind,
