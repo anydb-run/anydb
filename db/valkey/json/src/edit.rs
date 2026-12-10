@@ -23,58 +23,46 @@ pub(crate) fn parse_text(raw: &[u8]) -> Result<Value> {
 /// Converts a stored document into a mutable value by walking its typed
 /// container layout, without serializing and re-parsing the whole document.
 pub(crate) fn doc_value(doc: &JsonbDoc) -> Result<Value> {
-  value_of(doc.as_ref().as_value())
+  let mut scratch = Vec::new();
+  value_of(doc.as_ref().as_value(), &mut scratch)
 }
 
-fn value_of(val: JsonbValRef<'_>) -> Result<Value> {
+fn value_of(val: JsonbValRef<'_>, scratch: &mut Vec<u8>) -> Result<Value> {
   match val.kind() {
     JsonbKind::Object => {
-      let container = val.as_container().expect("object kind exposes a container");
-      let len = container
-        .object_len()
-        .expect("object container reports its pair count");
+      let container = val.as_container().ok_or_else(Error::layout)?;
+      let len = container.object_len().ok_or_else(Error::layout)?;
       let mut object = Object::with_capacity(len);
       for idx in 0..len {
-        let (key, child) = container
-          .object_pair(idx)
-          .expect("object index is in range");
-        object.insert(key, value_of(child)?);
+        let (key, child) = container.object_pair(idx).ok_or_else(Error::layout)?;
+        object.insert(key, value_of(child, scratch)?);
       }
       Ok(Value::from(object))
     }
     JsonbKind::Array => {
-      let container = val.as_container().expect("array kind exposes a container");
-      let len = container
-        .array_len()
-        .expect("array container reports its length");
+      let container = val.as_container().ok_or_else(Error::layout)?;
+      let len = container.array_len().ok_or_else(Error::layout)?;
       let mut array = Array::with_capacity(len);
       for idx in 0..len {
-        array.push(value_of(
-          container
-            .get_index_usize(idx)
-            .expect("array index is in range"),
-        )?);
+        let child = container.get_index_usize(idx).ok_or_else(Error::layout)?;
+        array.push(value_of(child, scratch)?);
       }
       Ok(Value::from(array))
     }
-    JsonbKind::String => Ok(Value::from(
-      val.as_str().expect("validated jsonb string is utf-8"),
-    )),
-    JsonbKind::Number => number_value(val),
-    JsonbKind::Bool => Ok(Value::from(
-      val.as_bool().expect("boolean kind carries a value"),
-    )),
+    JsonbKind::String => Ok(Value::from(val.as_str().ok_or_else(Error::layout)?)),
+    JsonbKind::Number => number_value(val, scratch),
+    JsonbKind::Bool => Ok(Value::from(val.as_bool().ok_or_else(Error::layout)?)),
     JsonbKind::Null => Ok(Value::new_null()),
   }
 }
 
-fn number_value(val: JsonbValRef<'_>) -> Result<Value> {
+fn number_value(val: JsonbValRef<'_>, scratch: &mut Vec<u8>) -> Result<Value> {
   if let Some(int_val) = val.as_i64() {
     return Ok(Value::from(int_val));
   }
-  let mut buf = Vec::with_capacity(24);
-  val.write_json(&mut buf);
-  sonic_rs::from_slice(&buf).map_err(|err| Error::Text(err.to_string()))
+  scratch.clear();
+  val.write_json(scratch);
+  sonic_rs::from_slice(scratch).map_err(|err| Error::Text(err.to_string()))
 }
 
 /// Encodes a mutable value back into the stored binary form.
@@ -209,13 +197,4 @@ pub(crate) fn clear_value(value: &mut Value) -> bool {
     }
     _ => false,
   }
-}
-
-/// Structural equality of two borrowed JSON values.
-pub(crate) fn value_eq(left: JsonbValRef<'_>, right: JsonbValRef<'_>) -> bool {
-  let mut left_bin = Vec::new();
-  let mut right_bin = Vec::new();
-  let left = left.write_root_bin_ref(&mut left_bin);
-  let right = right.write_root_bin_ref(&mut right_bin);
-  left == right
 }

@@ -42,6 +42,37 @@ fn unrelated_edits_preserve_decimal_text() {
 }
 
 #[test]
+fn boundary_number_text_survives_unrelated_edit() {
+  let engine = engine();
+  let case_li = [
+    ("-0.0", "number"),
+    ("18446744073709551615", "number"),
+    ("-9223372036854775808", "integer"),
+    ("1e400", "number"),
+  ];
+  for (idx, (number, kind)) in case_li.iter().enumerate() {
+    let key = format!("k{idx}");
+    seed(
+      &engine,
+      key.as_bytes(),
+      &format!(r#"{{"t":true,"n":{number}}}"#),
+    );
+    assert_eq!(
+      block_on(engine.toggle(key.as_bytes(), "$.t")).unwrap(),
+      Some(false)
+    );
+    assert_eq!(
+      text(&engine, key.as_bytes(), "$.n").as_deref(),
+      Some(*number)
+    );
+    assert_eq!(
+      block_on(engine.type_li(key.as_bytes(), &["$.n"])).unwrap(),
+      vec![Some((*kind).to_owned())]
+    );
+  }
+}
+
+#[test]
 fn integer_overflow_is_rejected() {
   let engine = engine();
   seed(&engine, b"k", r#"{"n":9223372036854775807}"#);

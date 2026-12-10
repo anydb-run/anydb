@@ -82,10 +82,10 @@ impl<S: JsonBlobStore> JsonEngine<S> {
       let found = eval_values(doc.as_ref(), &parsed_path_li[0]);
       return Ok(match found.len() {
         0 => None,
-        1 => Some(format_value(found[0], cfg)),
+        1 => Some(format_value(found[0], cfg)?),
         _ => {
           let mut writer = Writer::new(cfg);
-          writer.value_li(&found);
+          writer.value_li(&found)?;
           Some(writer.into_string())
         }
       });
@@ -101,9 +101,9 @@ impl<S: JsonBlobStore> JsonEngine<S> {
       writer.before_member(&mut first);
       writer.member_key(raw);
       if found.len() == 1 {
-        writer.value(found[0]);
+        writer.value(found[0])?;
       } else {
-        writer.value_li(&found);
+        writer.value_li(&found)?;
       }
     }
     writer.end_object(first);
@@ -114,25 +114,26 @@ impl<S: JsonBlobStore> JsonEngine<S> {
   pub async fn mget(&self, key_li: &[Vec<u8>], path: &str) -> Result<Vec<Option<String>>> {
     let path = parse_path(path)?;
     let doc_li = self.store.json_load_many(key_li).await?;
-    Ok(
-      doc_li
-        .iter()
-        .map(|doc| {
-          let doc = doc.as_ref()?;
-          let found = eval_values(doc.as_ref(), &path);
-          match found.len() {
-            0 => None,
-            1 => Some(json_text(found[0])),
-            _ => {
-              let cfg = GetCfg::default();
-              let mut writer = Writer::new(&cfg);
-              writer.value_li(&found);
-              Some(writer.into_string())
-            }
-          }
-        })
-        .collect(),
-    )
+    let mut out = Vec::with_capacity(doc_li.len());
+    for doc in &doc_li {
+      let Some(doc) = doc.as_ref() else {
+        out.push(None);
+        continue;
+      };
+      let found = eval_values(doc.as_ref(), &path);
+      let text = match found.len() {
+        0 => None,
+        1 => Some(json_text(found[0])),
+        _ => {
+          let cfg = GetCfg::default();
+          let mut writer = Writer::new(&cfg);
+          writer.value_li(&found)?;
+          Some(writer.into_string())
+        }
+      };
+      out.push(text);
+    }
+    Ok(out)
   }
 
   /// `JSON.MSET`: atomically writes several `key path value` triples.
@@ -290,16 +291,15 @@ impl<S: JsonBlobStore> JsonEngine<S> {
     let Some(doc) = self.doc(key).await? else {
       return Ok(vec![None; parsed_path_li.len()]);
     };
-    Ok(
-      parsed_path_li
-        .iter()
-        .map(|path| {
-          eval_values(doc.as_ref(), path)
-            .first()
-            .map(|value| resp_of(*value))
-        })
-        .collect(),
-    )
+    let mut out = Vec::with_capacity(parsed_path_li.len());
+    for path in &parsed_path_li {
+      let resp = match eval_values(doc.as_ref(), path).first() {
+        Some(value) => Some(resp_of(*value)?),
+        None => None,
+      };
+      out.push(resp);
+    }
+    Ok(out)
   }
 
   /// `JSON.DEBUG MEMORY`: standalone byte size of one selected value.
@@ -324,16 +324,15 @@ impl<S: JsonBlobStore> JsonEngine<S> {
     &self,
     key: &[u8],
     path: &JsonPath,
-    metric: fn(JsonbValRef<'_>) -> usize,
+    metric: fn(JsonbValRef<'_>) -> Result<usize>,
   ) -> Result<Option<usize>> {
     let Some(doc) = self.doc(key).await? else {
       return Ok(None);
     };
-    Ok(
-      eval_values(doc.as_ref(), path)
-        .first()
-        .map(|value| metric(*value)),
-    )
+    match eval_values(doc.as_ref(), path).first() {
+      Some(value) => Ok(Some(metric(*value)?)),
+      None => Ok(None),
+    }
   }
 }
 
