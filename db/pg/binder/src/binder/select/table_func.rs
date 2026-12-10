@@ -19,6 +19,25 @@ impl<C: CatalogView> Binder<'_, C> {
     expr: ExprAstId,
     ordinality: bool,
   ) -> Result<FromOut> {
+    // Arguments may reference an enclosing FROM item, which makes the whole
+    // function lateral. Track that usage independently of the outer counter.
+    let saved = self.uses_outer;
+    self.uses_outer = false;
+    let result = self.bind_table_func_inner(arena, expr, ordinality);
+    let uses_outer = self.uses_outer;
+    self.uses_outer = saved || uses_outer;
+    result.map(|mut out| {
+      out.uses_outer = uses_outer;
+      out
+    })
+  }
+
+  fn bind_table_func_inner(
+    &mut self,
+    arena: &AstArena<'_>,
+    expr: ExprAstId,
+    ordinality: bool,
+  ) -> Result<FromOut> {
     let (schema_opt, name, raw_arg_li) = match arena.expr(expr) {
       Expr::Func { name, arg_li, .. } => {
         let part_li = name_text(arena, *name);

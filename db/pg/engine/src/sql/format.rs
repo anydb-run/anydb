@@ -50,6 +50,7 @@ pub(super) fn encode_row_cell_into(
   val: &OwnedDatum,
   col_ty: SqlType,
   fmt: FormatCode,
+  time_zone: Option<&TimeZoneSpec>,
 ) -> PgResult<()> {
   if fmt == FormatCode::Text && matches!(val, OwnedDatum::Float4(_) | OwnedDatum::Float8(_)) {
     push_datum_text_into(buf, val);
@@ -61,7 +62,7 @@ pub(super) fn encode_row_cell_into(
   } else {
     col_ty
   };
-  if encode_datum_typed(effective_ty, val.as_datum(), fmt, buf).is_ok() {
+  if encode_datum_typed_tz(effective_ty, val.as_datum(), fmt, buf, time_zone).is_ok() {
     return Ok(());
   }
   buf.truncate(start);

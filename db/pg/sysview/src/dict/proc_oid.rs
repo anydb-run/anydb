@@ -81,4 +81,6 @@ pub static PROC_OID: phf::Map<&'static str, u32> = phf::phf_map! {
   "format" => 11088,
   "hashtext" => 11090,
   "hashtextextended" => 11091,
+  "percentile_cont" => 11092,
+  "percentile_disc" => 11093,
 };

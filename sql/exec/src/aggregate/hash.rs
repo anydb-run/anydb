@@ -308,6 +308,10 @@ fn state_slot_byte(state: &AggState) -> usize {
       })
       .sum(),
     AggState::Var(_) => 64,
+    AggState::Percentile { item_li, .. } => item_li
+      .iter()
+      .map(|value| size_of::<OwnedDatum>().saturating_add(datum_heap_byte(value)))
+      .sum(),
   }
 }
 

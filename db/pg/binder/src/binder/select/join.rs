@@ -23,7 +23,7 @@ impl<C: CatalogView> Binder<'_, C> {
       self.push_scope(Scope {
         col_li: left.col_li.clone(),
         relation_li: left.relation_li.clone(),
-        query_level: self.query_level,
+        query_level: super::from::lateral_scope_level(arena, join.right, self.query_level),
       });
     }
     let right = self.bind_from_node(arena, join.right)?;

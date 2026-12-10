@@ -110,8 +110,15 @@ func_table! {
   LocalTime => "localtime", [], SqlType::Time, false;
   LocalTimestamp => "localtimestamp", [], SqlType::Timestamp, false;
   DateTrunc => "date_trunc", [SqlType::Text, SqlType::TimestampTz], SqlType::TimestampTz, false;
+  // Internal variants selected by the binder from the argument types; they are
+  // not reachable by name so the session-time-zone and wall-clock semantics
+  // stay distinct at runtime.
+  DateTruncTs => "__date_trunc_ts", [SqlType::Text, SqlType::Timestamp], SqlType::Timestamp, false;
+  DateTruncTz => "__date_trunc_tz", [SqlType::Text, SqlType::TimestampTz, SqlType::Text], SqlType::TimestampTz, false;
+  DateTruncInterval => "__date_trunc_interval", [SqlType::Text, SqlType::Interval], SqlType::Interval, false;
   DatePart => "date_part", [SqlType::Text, SqlType::AnyElement], SqlType::Float8, false;
-  Extract => "extract", [SqlType::Text, SqlType::AnyElement], SqlType::Float8, false;
+  Extract => "extract", [SqlType::Text, SqlType::AnyElement], SqlType::Numeric, false;
+  ExtractTs => "__extract_ts", [SqlType::Text, SqlType::AnyElement], SqlType::Numeric, false;
   Age => "age", [SqlType::TimestampTz], SqlType::Interval, true;
   Timezone => "timezone", [SqlType::Text, SqlType::TimestampTz], SqlType::Timestamp, false;
   TimestampToTz => "timestamp_to_tz", [SqlType::Text, SqlType::Timestamp], SqlType::TimestampTz, false;

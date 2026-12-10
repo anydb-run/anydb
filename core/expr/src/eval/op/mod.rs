@@ -4,6 +4,7 @@
 //! re-exported here so callers keep a single stable path.
 
 mod arith;
+mod bit;
 mod cast;
 mod cmp;
 mod common;

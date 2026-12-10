@@ -1,9 +1,6 @@
 //! One slice of the scalar operator kernel.
 
-use core::{
-  iter::repeat_n,
-  str::{FromStr, from_utf8},
-};
+use core::str::{FromStr, from_utf8};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use anydb_base::{
@@ -14,7 +11,11 @@ use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
 use ipnet::IpNet;
 use uuid::Uuid;
 
-use super::{super::EvalCtx, *};
+use super::{
+  super::EvalCtx,
+  bit::{cast_bit_to_integer, cast_to_bit},
+  *,
+};
 use crate::{
   cast::{CastContext, cast_kind},
   error::{Error, Result},
@@ -220,152 +221,6 @@ pub(crate) fn store_array<'a>(builder: SqlArrayBuilder, ctx: &'a EvalCtx<'a>) ->
     .alloc_array(built.as_bytes())
     .ok_or(Error::InvalidArgument("corrupt array literal"))?;
   Ok(Datum::Array(stored))
-}
-
-/// Casts a value to `bit`/`varbit` text representation.
-///
-/// Bit values are stored as `'0'`/`'1'` text. Integer sources are reduced to
-/// their two's-complement low `n` bits, so `5::bit(8)` is `00000101` and
-/// `-1::bit(4)` is `1111`. Without a modifier `bit` defaults to one bit while
-/// `varbit` keeps the minimal representation.
-fn cast_to_bit<'a>(
-  value: Datum<'a>,
-  to: SqlType,
-  type_mod: i32,
-  ctx: &'a EvalCtx<'a>,
-) -> Result<Datum<'a>> {
-  let width = bit_width_of(type_mod, to);
-  match value {
-    Datum::Text(text) => {
-      if text.is_empty() || !text.bytes().all(|byte| matches!(byte, b'0' | b'1')) {
-        return Err(Error::InvalidCast {
-          from: "text",
-          to: to.name(),
-        });
-      }
-      let rendered = fit_bit_text(text, to, width)?;
-      Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
-    }
-    other => {
-      let Datum::Int8(number) = cast_to_integer(other, SqlType::Int8)? else {
-        return Err(Error::InvalidCast {
-          from: type_name(other),
-          to: to.name(),
-        });
-      };
-      let width = match width {
-        Some(width) => width,
-        None => minimal_bit_width(number),
-      };
-      Ok(Datum::Text(
-        ctx.alloc_text_owned(bit_pattern(number, width)),
-      ))
-    }
-  }
-}
-
-/// Fixed width requested by a `bit`/`varbit` modifier.
-fn bit_width_of(type_mod: i32, to: SqlType) -> Option<usize> {
-  match type_mod {
-    width if width > 0 => Some(width as usize),
-    _ if to == SqlType::Bit => Some(1),
-    _ => None,
-  }
-}
-
-/// Applies PostgreSQL's right zero padding and truncation to a bit string.
-///
-/// Both `bit(n)` and `varbit(n)` drop excess bits on the right, but only
-/// `bit(n)` zero-pads a shorter value to the declared width.
-fn fit_bit_text(text: &str, to: SqlType, width: Option<usize>) -> Result<String> {
-  let Some(width) = width else {
-    return Ok(String::from(text));
-  };
-  let len = text.len();
-  if len == width {
-    return Ok(String::from(text));
-  }
-  if len > width {
-    return Ok(String::from(&text[..width]));
-  }
-  if to == SqlType::VarBit {
-    return Ok(String::from(text));
-  }
-  let mut out = String::with_capacity(width);
-  out.push_str(text);
-  out.extend(repeat_n('0', width - len));
-  Ok(out)
-}
-
-/// Width of the minimal two's-complement spelling of one integer.
-fn minimal_bit_width(value: i64) -> usize {
-  if value < 0 {
-    64
-  } else {
-    (64 - (value as u64).leading_zeros()).max(1) as usize
-  }
-}
-
-/// Renders the low `width` bits of one integer, most significant first.
-fn bit_pattern(value: i64, width: usize) -> String {
-  let raw = value as u128;
-  let width = width.min(128);
-  let mut out = String::with_capacity(width);
-  for shift in (0..width).rev() {
-    out.push(if (raw >> shift) & 1 == 1 { '1' } else { '0' });
-  }
-  out
-}
-
-/// Parses a `bit`/`varbit` text value as an unsigned binary integer.
-fn cast_bit_to_integer(value: Datum<'_>, to: SqlType) -> Result<Datum<'static>> {
-  let Datum::Text(text) = value else {
-    return Err(Error::InvalidCast {
-      from: type_name(value),
-      to: to.name(),
-    });
-  };
-  let mut acc = 0_u128;
-  for byte in text.bytes() {
-    if !matches!(byte, b'0' | b'1') {
-      return Err(Error::InvalidCast {
-        from: "bit",
-        to: to.name(),
-      });
-    }
-    acc = acc
-      .checked_mul(2)
-      .and_then(|value| value.checked_add(u128::from(byte == b'1')))
-      .ok_or_else(out_of_range)?;
-  }
-  // A bit string wider than the target cannot be represented.
-  if let Some(width) = signed_width(to).or_else(|| unsigned_width(to))
-    && u32::try_from(text.len()).is_ok_and(|len| len > width)
-  {
-    return Err(out_of_range());
-  }
-  if matches!(
-    to,
-    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128
-  ) {
-    return unsigned_datum(to, acc);
-  }
-  // A value exactly as wide as the signed target is a two's-complement
-  // pattern, so a set most significant bit yields a negative value.
-  let len = u32::try_from(text.len()).ok();
-  let value = match signed_width(to) {
-    Some(width) if len == Some(width) => {
-      if width == 128 {
-        acc as i128
-      } else if (acc >> (width - 1)) & 1 == 1 {
-        (acc | (!0_u128 << width)) as i128
-      } else {
-        acc as i128
-      }
-    }
-    _ => i128::try_from(acc).map_err(|_| out_of_range())?,
-  };
-  signed_datum(to, value)
 }
 
 /// Casts to an integer target.

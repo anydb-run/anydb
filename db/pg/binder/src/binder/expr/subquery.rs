@@ -33,7 +33,13 @@ impl<C: CatalogView> Binder<'_, C> {
     let zone = match zone {
       Some(zone) => {
         let zone = self.bind_expr(arena, zone)?;
-        self.cast_expr(zone, SqlType::Text, CastContext::Assignment)?
+        // `AT TIME ZONE INTERVAL '+08:00'` carries the offset as an interval;
+        // the evaluator accepts either spelling directly.
+        if self.ty_of(zone).sql_type == SqlType::Interval {
+          zone
+        } else {
+          self.cast_expr(zone, SqlType::Text, CastContext::Assignment)?
+        }
       }
       None => {
         let tz = if self.ctx.time_zone.is_empty() {

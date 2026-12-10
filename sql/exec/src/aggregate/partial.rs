@@ -263,7 +263,17 @@ fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi>(
       continue;
     }
     if let Some(slot) = state.state_li.get_mut(agg_index) {
-      if agg.func == AggFunc::StringAgg {
+      if matches!(agg.func, AggFunc::PercentileCont | AggFunc::PercentileDisc) {
+        let Some(fraction_expr) = &agg.delim else {
+          return Err(Error::Invalid("percentile requires a fraction argument"));
+        };
+        let fraction = if has_bound {
+          fraction_expr.eval_with_col_li_in(row, col_slice, ctx)?
+        } else {
+          fraction_expr.eval_in(row, ctx)?
+        };
+        slot.feed_percentile(value.as_ref(), to_f64(&fraction)?)?;
+      } else if agg.func == AggFunc::StringAgg {
         let delim = match &agg.delim {
           Some(delim_expr) => {
             let delim_val = if has_bound {

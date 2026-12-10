@@ -11,6 +11,11 @@ impl AggState {
     ty: SqlType,
     order_li: &[AggOrderKey],
   ) -> Result<OwnedDatum> {
+    if matches!(func, AggFunc::PercentileCont | AggFunc::PercentileDisc)
+      && let Self::Percentile { fraction, item_li } = self
+    {
+      return percentile_value(func, *fraction, item_li);
+    }
     if matches!(func, AggFunc::BitAnd | AggFunc::BitOr) {
       let value = match self {
         Self::BitAnd(value) | Self::BitOr(value) => *value,
@@ -239,6 +244,7 @@ impl AggState {
           .var_samp()
           .map_or(OwnedDatum::Null, OwnedDatum::Float8),
       },
+      Self::Percentile { fraction, item_li } => percentile_value(func, *fraction, item_li)?,
       Self::JsonbAgg { item_li } => {
         if item_li.is_empty() {
           OwnedDatum::Null
@@ -298,6 +304,38 @@ impl AggState {
       }
     })
   }
+}
+
+/// Computes an ordered-set percentile over the collected non-null values.
+fn percentile_value(
+  func: AggFunc,
+  fraction: f64,
+  item_li: &[OwnedDatum],
+) -> Result<OwnedDatum> {
+  if item_li.is_empty() {
+    return Ok(OwnedDatum::Null);
+  }
+  let mut value_li: Vec<&OwnedDatum> = item_li.iter().collect();
+  value_li.sort_by(|left, right| cmp_datum(left, right));
+  let len = value_li.len();
+  if func == AggFunc::PercentileDisc {
+    // The first value whose cumulative distribution reaches the fraction.
+    let index = ((fraction * len as f64).ceil() as usize)
+      .saturating_sub(1)
+      .min(len - 1);
+    return Ok(value_li[index].clone());
+  }
+  let rank = fraction * (len as f64 - 1.0);
+  let low = rank.floor() as usize;
+  let high = rank.ceil() as usize;
+  let low_value = to_f64(value_li[low])?;
+  if low == high {
+    return Ok(OwnedDatum::Float8(low_value));
+  }
+  let high_value = to_f64(value_li[high])?;
+  Ok(OwnedDatum::Float8(
+    low_value + (high_value - low_value) * (rank - low as f64),
+  ))
 }
 
 /// Accumulated item carrying its aggregate-local sort key.

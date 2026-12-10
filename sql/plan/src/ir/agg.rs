@@ -43,12 +43,16 @@ pub enum AggFunc {
   JsonAgg,
   /// `json_object_agg`.
   JsonObjectAgg,
+  /// `percentile_cont` ordered-set aggregate.
+  PercentileCont,
+  /// `percentile_disc` ordered-set aggregate.
+  PercentileDisc,
 }
 
 impl AggFunc {
   /// Resolves an aggregate name, ignoring ASCII case without allocating.
   pub fn from_name(name: &str) -> Option<Self> {
-    const NAME_LI: [(&str, AggFunc); 18] = [
+    const NAME_LI: [(&str, AggFunc); 20] = [
       ("count", AggFunc::Count),
       ("sum", AggFunc::Sum),
       ("avg", AggFunc::Avg),
@@ -67,6 +71,8 @@ impl AggFunc {
       ("jsonb_object_agg", AggFunc::JsonbObjectAgg),
       ("json_agg", AggFunc::JsonAgg),
       ("json_object_agg", AggFunc::JsonObjectAgg),
+      ("percentile_cont", AggFunc::PercentileCont),
+      ("percentile_disc", AggFunc::PercentileDisc),
     ];
     if let Some((_, func)) = NAME_LI
       .iter()
@@ -100,6 +106,8 @@ impl AggFunc {
       Self::JsonbObjectAgg => "jsonb_object_agg",
       Self::JsonAgg => "json_agg",
       Self::JsonObjectAgg => "json_object_agg",
+      Self::PercentileCont => "percentile_cont",
+      Self::PercentileDisc => "percentile_disc",
     }
   }
 }

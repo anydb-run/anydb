@@ -1,7 +1,7 @@
 use anydb_base::{Datum, JsonbDoc, JsonbRef, MICRO_PER_DAY, SqlInterval, SqlType};
 use anydb_pg_proto::{
-  DecodeBuf, FormatCode, PG_EPOCH_UNIX_DAY, PG_EPOCH_UNIX_MICRO, encode_datum_binary,
-  encode_datum_text, encode_datum_typed,
+  DecodeBuf, FormatCode, PG_EPOCH_UNIX_DAY, PG_EPOCH_UNIX_MICRO, TimeZoneSpec, encode_datum_binary,
+  encode_datum_text, encode_datum_typed, encode_datum_typed_tz,
 };
 use jiff::Timestamp;
 
@@ -21,6 +21,42 @@ fn timestamp_round_trip() {
   encode_datum_binary(Datum::Timestamp(timestamp), &mut out).unwrap();
   let expected = (micro - PG_EPOCH_UNIX_MICRO).to_be_bytes();
   assert_eq!(out, expected);
+}
+
+#[test]
+fn timestamptz_text_uses_the_session_offset() {
+  let instant = Timestamp::from_microsecond(1_704_067_200_000_000).unwrap();
+  let cases = [
+    ("UTC", "2024-01-01 00:00:00+00"),
+    ("Asia/Shanghai", "2024-01-01 08:00:00+08"),
+    ("+05:30", "2024-01-01 05:30:00+05:30"),
+    ("America/New_York", "2023-12-31 19:00:00-05"),
+  ];
+  for (zone, want) in cases {
+    let zone = TimeZoneSpec::parse(zone);
+    let mut out = Vec::new();
+    encode_datum_typed_tz(
+      SqlType::TimestampTz,
+      Datum::Timestamp(instant),
+      FormatCode::Text,
+      &mut out,
+      Some(&zone),
+    )
+    .unwrap();
+    assert_eq!(out, want.as_bytes(), "{zone:?}");
+  }
+
+  // The stateless path keeps the historical UTC spelling.
+  let mut out = Vec::new();
+  encode_datum_typed_tz(
+    SqlType::TimestampTz,
+    Datum::Timestamp(instant),
+    FormatCode::Text,
+    &mut out,
+    None,
+  )
+  .unwrap();
+  assert_eq!(out, b"2024-01-01 00:00:00+00");
 }
 
 #[test]
