@@ -60,7 +60,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     &self,
     key: &[u8],
     field_li: &[Vec<u8>],
-    seconds: i64,
+    second: i64,
     cond: FieldExpireCond,
   ) -> Result<Vec<i64>> {
     self
@@ -68,7 +68,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         key,
         field_li,
         ExpireSpec {
-          amount: seconds,
+          amount: second,
           unit_ms: 1_000,
           relative: true,
         },
@@ -82,7 +82,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     &self,
     key: &[u8],
     field_li: &[Vec<u8>],
-    millis: i64,
+    milli: i64,
     cond: FieldExpireCond,
   ) -> Result<Vec<i64>> {
     self
@@ -90,7 +90,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         key,
         field_li,
         ExpireSpec {
-          amount: millis,
+          amount: milli,
           unit_ms: 1,
           relative: true,
         },
@@ -104,7 +104,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     &self,
     key: &[u8],
     field_li: &[Vec<u8>],
-    seconds: i64,
+    second: i64,
     cond: FieldExpireCond,
   ) -> Result<Vec<i64>> {
     self
@@ -112,7 +112,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         key,
         field_li,
         ExpireSpec {
-          amount: seconds,
+          amount: second,
           unit_ms: 1_000,
           relative: false,
         },
@@ -126,7 +126,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     &self,
     key: &[u8],
     field_li: &[Vec<u8>],
-    millis: i64,
+    milli: i64,
     cond: FieldExpireCond,
   ) -> Result<Vec<i64>> {
     self
@@ -134,7 +134,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         key,
         field_li,
         ExpireSpec {
-          amount: millis,
+          amount: milli,
           unit_ms: 1,
           relative: false,
         },
@@ -320,7 +320,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         && !hash_live(*expire, ctx.now)
       {
         self.push_row_cleanup(ctx.meta.version, *expire, &unique_li[idx], mutation_li);
-        meta_delta.drop_row(self.hash_index_row(ctx.meta.version, *expire, &unique_li[idx]));
+        meta_delta.drop_row(
+          self.hash_index_row(ctx.meta.version, *expire, &unique_li[idx]),
+          *expire,
+        );
         *delta_by_slot
           .entry(counter_shard_of(&unique_li[idx]))
           .or_insert(0) -= 1;
@@ -344,7 +347,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       if deadline == 0 || deadline <= ctx.now {
         self.push_row_cleanup(ctx.meta.version, current, field, mutation_li);
         if current > 0 {
-          meta_delta.drop_row(self.hash_index_row(ctx.meta.version, current, field));
+          meta_delta.drop_row(
+            self.hash_index_row(ctx.meta.version, current, field),
+            current,
+          );
         } else {
           meta_delta.persist(-1);
         }
@@ -356,7 +362,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         if current != deadline {
           if current > 0 {
             self.push_index_delete(ctx.meta.version, current, field, mutation_li);
-            meta_delta.drop_row(self.hash_index_row(ctx.meta.version, current, field));
+            meta_delta.drop_row(
+              self.hash_index_row(ctx.meta.version, current, field),
+              current,
+            );
           } else {
             meta_delta.persist(-1);
           }
@@ -410,6 +419,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(vec![-2; field_li.len()]);
     };
     let now = self.now_ms(&view);
+    // Lazy expiry removes field rows and counter credit without rewriting the
+    // sharded metadata row, so pin it under a shared lock to conflict with a
+    // concurrent container delete.
+    if meta.owns_external_rows() && meta.len_mode != 0 {
+      self.share_meta(key, &mut mutation_li);
+    }
     let ctx = HashViewCtx {
       txn: &txn,
       view: &view,
@@ -485,7 +500,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         }
         Some((expire, _)) => {
           self.push_row_cleanup(ctx.meta.version, expire, &unique_li[idx], mutation_li);
-          meta_delta.drop_row(self.hash_index_row(ctx.meta.version, expire, &unique_li[idx]));
+          meta_delta.drop_row(
+            self.hash_index_row(ctx.meta.version, expire, &unique_li[idx]),
+            expire,
+          );
           *delta_by_slot
             .entry(counter_shard_of(&unique_li[idx]))
             .or_insert(0) -= 1;
@@ -575,7 +593,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       };
       if !hash_live(current, ctx.now) {
         self.push_row_cleanup(ctx.meta.version, current, field, mutation_li);
-        meta_delta.drop_row(self.hash_index_row(ctx.meta.version, current, field));
+        meta_delta.drop_row(
+          self.hash_index_row(ctx.meta.version, current, field),
+          current,
+        );
         *delta_by_slot.entry(counter_shard_of(field)).or_insert(0) -= 1;
         row_li[idx] = None;
         status_li.push(-2);
@@ -583,7 +604,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         status_li.push(-1);
       } else {
         self.push_index_delete(ctx.meta.version, current, field, mutation_li);
-        meta_delta.drop_row(self.hash_index_row(ctx.meta.version, current, field));
+        meta_delta.drop_row(
+          self.hash_index_row(ctx.meta.version, current, field),
+          current,
+        );
         meta_delta.persist(1);
         if let Some(slot) = row_li[idx].as_mut() {
           slot.0 = 0;

@@ -17,7 +17,7 @@ use crate::{
     zset_score_decode, zset_score_range, zset_sortable_decode, zset_sortable_encode,
   },
   zset_bound::{
-    zset_apply_limit, zset_bound_check, zset_lex_match, zset_rank_bounds, zset_score_match,
+    zset_apply_limit, zset_bound_check, zset_lex_match, zset_rank_bound, zset_score_match,
   },
 };
 
@@ -258,7 +258,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   ) -> Result<(Vec<ZItem>, ValkeyMeta)> {
     let (start, stop, rev) = span;
     let card = self.zset_card_view(view, meta).await?;
-    let Some((first, last)) = zset_rank_bounds(start, stop, card) else {
+    let Some((first, last)) = zset_rank_bound(start, stop, card) else {
       return Ok((Vec::new(), meta.clone()));
     };
     let (first, last) = if rev {

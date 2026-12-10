@@ -20,7 +20,7 @@ use crate::{
   },
   hash_meta::HashMetaDelta,
   key::{KeyValue, counter_shard_of},
-  rand::{rand_below, rand_next},
+  rand::{partial_shuffle, rand_below, rand_next},
   store::View,
 };
 
@@ -157,6 +157,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(empty_rand(cfg));
     };
     let now = self.now_ms(&view);
+    // Sampling prunes expired rows and counter credit without rewriting the
+    // sharded metadata row, so pin it under a shared lock to conflict with a
+    // concurrent container delete.
+    if meta.owns_external_rows() && meta.len_mode != 0 {
+      self.share_meta(key, &mut mutation_li);
+    }
     let ctx = HashViewCtx {
       txn: &txn,
       view: &view,
@@ -267,7 +273,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let card = usize::try_from(card).unwrap_or(usize::MAX);
     if target.saturating_mul(2) >= card {
-      let scan = self
+      let mut scan = self
         .hash_live_scan(ctx.view, ctx.meta, ctx.now, mutation_li)
         .await?;
       if scan.changed {
@@ -284,6 +290,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .hash_meta_finish(ctx.view, ctx.key, ctx.meta, &scan.meta_delta, mutation_li)
           .await?;
       }
+      // A plain prefix truncation would always drop the dictionary-order tail,
+      // so shuffle `target` slots before taking the reply.
+      partial_shuffle(&mut scan.field_li, target, state);
       return Ok(scan.field_li.into_iter().take(target).collect());
     }
     let mut out: Vec<HashField> = Vec::with_capacity(target);
@@ -452,7 +461,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self.push_row_cleanup(version, expire, field, mutation_li);
     delta
       .meta_delta
-      .drop_row(self.hash_index_row(version, expire, field));
+      .drop_row(self.hash_index_row(version, expire, field), expire);
     *delta
       .delta_by_slot
       .entry(counter_shard_of(field))
@@ -603,7 +612,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         let (expire, value) = hash_row_decode(&raw)?;
         if !hash_live(expire, ctx.now) {
           self.push_row_cleanup(ctx.meta.version, expire, &field, mutation_li);
-          meta_delta.drop_row(self.hash_index_row(ctx.meta.version, expire, &field));
+          meta_delta.drop_row(
+            self.hash_index_row(ctx.meta.version, expire, &field),
+            expire,
+          );
           *delta_by_slot.entry(counter_shard_of(&field)).or_insert(0) -= 1;
           continue;
         }

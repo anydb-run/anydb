@@ -385,6 +385,39 @@ fn hrandfield_samples_external_hash() {
 }
 
 #[test]
+fn hrandfield_large_distinct_sample_reaches_the_dictionary_tail() {
+  let f = fixture();
+  let pair_li = field_pair_li("f", 80);
+  block_on(f.store.hset(b"h", &pair_li)).unwrap();
+  // With a reply of half the cardinality the sweep path materializes every
+  // field; the truncation must not always keep the dictionary-order prefix.
+  let mut saw_tail = false;
+  for _ in 0..8 {
+    let HRandField::FieldList(field_li) = block_on(f.store.hrandfield(
+      b"h",
+      &HRandFieldCfg {
+        count: Some(40),
+        with_value: false,
+      },
+    ))
+    .unwrap() else {
+      panic!("expected a field list");
+    };
+    assert_eq!(field_li.len(), 40);
+    if field_li
+      .iter()
+      .any(|field| field.as_slice() > b"f39".as_slice())
+    {
+      saw_tail = true;
+    }
+  }
+  assert!(
+    saw_tail,
+    "large samples never reached the dictionary-order tail"
+  );
+}
+
+#[test]
 fn hscan_and_hrandfield_reject_other_types() {
   let f = fixture();
   block_on(f.store.set(b"str", b"v", SetCfg::default())).unwrap();

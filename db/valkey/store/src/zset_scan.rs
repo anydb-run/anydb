@@ -129,12 +129,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       )
       .await?;
     if out.len() < take {
+      // The wrap scan resumes before the random cursor, so it must target the
+      // absolute `take` count; the helper stops once `out.len()` reaches it.
       self
         .zset_sample_index_scan(
           view,
           meta.version,
           (&start, &begin),
-          take - out.len(),
+          take,
           &mut ZSampleSink {
             out: &mut out,
             seen: &mut seen,

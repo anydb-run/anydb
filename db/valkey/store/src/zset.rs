@@ -390,9 +390,9 @@ pub(crate) fn zset_inline_decode(raw: &[u8]) -> Result<Vec<ZItem>> {
   for _ in 0..cnt {
     let len = usize::try_from(zset_read_u32(raw, &mut idx)?).map_err(|_| Error::CorruptZSet)?;
     let member = zset_take(raw, &mut idx, len)?.to_vec();
-    let raw_bits = zset_take(raw, &mut idx, 8)?;
-    let bits: [u8; 8] = raw_bits.try_into().map_err(|_| Error::CorruptZSet)?;
-    let score = zset_score_norm(f64::from_bits(u64::from_be_bytes(bits)))?;
+    let raw_bit = zset_take(raw, &mut idx, 8)?;
+    let bit: [u8; 8] = raw_bit.try_into().map_err(|_| Error::CorruptZSet)?;
+    let score = zset_score_norm(f64::from_bits(u64::from_be_bytes(bit)))?;
     out.push(ZItem { score, member });
   }
   if idx != raw.len() {
@@ -513,13 +513,13 @@ pub(crate) fn zset_bct_prefix(
 /// Strips one index row into its sortable score and member bytes.
 pub(crate) fn zset_index_decode(prefix: &[u8], key: &[u8]) -> Result<(u64, Vec<u8>)> {
   let payload = key.strip_prefix(prefix).ok_or(Error::CorruptZSet)?;
-  let raw_bits: [u8; 8] = payload
+  let raw_bit: [u8; 8] = payload
     .get(..8)
     .ok_or(Error::CorruptZSet)?
     .try_into()
     .map_err(|_| Error::CorruptZSet)?;
   let member = payload.get(8..).ok_or(Error::CorruptZSet)?.to_vec();
-  Ok((u64::from_be_bytes(raw_bits), member))
+  Ok((u64::from_be_bytes(raw_bit), member))
 }
 
 /// Strips one anchor row into its level and first score.
@@ -536,8 +536,8 @@ pub(crate) fn zset_bct_decode(prefix: &[u8], key: &[u8]) -> Result<(u8, u64)> {
 
 /// Decodes one stored little-endian score.
 pub(crate) fn zset_score_decode(raw: &[u8]) -> Result<f64> {
-  let bits: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptZSet)?;
-  Ok(f64::from_le_bytes(bits))
+  let bit: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptZSet)?;
+  Ok(f64::from_le_bytes(bit))
 }
 
 /// Shifts one counter without wrapping below zero.

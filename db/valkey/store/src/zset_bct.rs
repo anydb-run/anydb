@@ -29,6 +29,8 @@ use crate::{
 const BCT_PAGE: u32 = 256;
 /// Largest number of splits and merges applied by one maintenance pass.
 const BCT_REBALANCE_BUDGET: usize = 64;
+/// Attempts of one post-commit maintenance pass.
+const BCT_MAINTAIN_RETRY: usize = 3;
 
 /// One score transition applied to the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +54,21 @@ impl ZBctChange {
 }
 
 impl<B: KvClient + 'static> ValkeyStore<B> {
+  /// Runs the post-commit tree maintenance as a bounded best effort.
+  ///
+  /// The caller already committed its primary write, so a conflict in this
+  /// separate transaction must not surface as a command error and make the
+  /// client replay the primary write. Retrying absorbs a transient conflict;
+  /// if every attempt loses, the committed anchors stay consistent and the next
+  /// write runs the same bounded pass again.
+  pub(crate) async fn zset_bct_maintain(&self, key: &[u8]) {
+    for _ in 0..BCT_MAINTAIN_RETRY {
+      if self.zset_bct_rebalance(key).await.is_ok() {
+        return;
+      }
+    }
+  }
+
   /// Builds the anchor level before a rank query needs it.
   ///
   /// The build runs in its own transaction, so the command that asked for the
@@ -91,7 +108,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self.finish_txn(txn, mutation_li).await?;
     // An equal-score run can make the initial buckets larger than the target,
     // so the same bounded split pass runs once right after the build.
-    self.zset_bct_rebalance(key).await?;
+    self.zset_bct_maintain(key).await;
     Ok(())
   }
 
@@ -245,27 +262,53 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .unwrap_or(u64::MAX);
       if anchor.count.get() > ZSET_BCT_LEAF_MAX {
         budget -= 1;
-        if let Some(split) = self
+        let Some(split) = self
           .zset_bct_split(&view, meta.version, anchor, next_start)
           .await?
-        {
-          self.zset_bct_put_anchor(meta.version, anchor.start.get(), split.0, &mut mutation_li);
-          self.zset_bct_put_anchor(meta.version, split.1, split.2, &mut mutation_li);
-          anchor_li[idx] = ZBctAnchor::new(anchor.start.get(), split.0);
-          anchor_li.insert(idx + 1, ZBctAnchor::new(split.1, split.2));
-          changed = true;
+        else {
+          // An equal-score run cannot split on a score boundary; advance so the
+          // pass does not burn its budget on the same bucket.
+          idx += 1;
+          continue;
+        };
+        self.zset_bct_put_anchor(meta.version, anchor.start.get(), split.0, &mut mutation_li);
+        self.zset_bct_put_anchor(meta.version, split.1, split.2, &mut mutation_li);
+        anchor_li[idx] = ZBctAnchor::new(anchor.start.get(), split.0);
+        anchor_li.insert(idx + 1, ZBctAnchor::new(split.1, split.2));
+        changed = true;
+        // The left half of a bucket larger than `2 * ZSET_BCT_LEAF_MAX` can
+        // still exceed the maximum; split it again before moving on.
+        if anchor_li[idx].count.get() <= ZSET_BCT_LEAF_MAX {
+          idx += 1;
         }
-      } else if anchor.count.get() < ZSET_BCT_LEAF_MIN
-        && let Some(next) = anchor_li.get(idx + 1).copied()
-      {
-        let combined = anchor.count.get().saturating_add(next.count.get());
-        if combined <= ZSET_BCT_LEAF_MAX {
-          budget -= 1;
-          self.zset_bct_delete_anchor(meta.version, next.start.get(), &mut mutation_li);
-          self.zset_bct_put_anchor(meta.version, anchor.start.get(), combined, &mut mutation_li);
-          anchor_li[idx] = ZBctAnchor::new(anchor.start.get(), combined);
-          anchor_li.remove(idx + 1);
-          changed = true;
+        continue;
+      }
+      if anchor.count.get() < ZSET_BCT_LEAF_MIN {
+        // Prefer merging a small bucket into its left neighbour, which removes
+        // the current anchor and keeps the smaller tail bucket from surviving.
+        if idx > 0 {
+          let prev = anchor_li[idx - 1];
+          let combined = prev.count.get().saturating_add(anchor.count.get());
+          if combined <= ZSET_BCT_LEAF_MAX {
+            budget -= 1;
+            self.zset_bct_delete_anchor(meta.version, anchor.start.get(), &mut mutation_li);
+            self.zset_bct_put_anchor(meta.version, prev.start.get(), combined, &mut mutation_li);
+            anchor_li[idx - 1] = ZBctAnchor::new(prev.start.get(), combined);
+            anchor_li.remove(idx);
+            changed = true;
+            continue;
+          }
+        }
+        if let Some(next) = anchor_li.get(idx + 1).copied() {
+          let combined = anchor.count.get().saturating_add(next.count.get());
+          if combined <= ZSET_BCT_LEAF_MAX {
+            budget -= 1;
+            self.zset_bct_delete_anchor(meta.version, next.start.get(), &mut mutation_li);
+            self.zset_bct_put_anchor(meta.version, anchor.start.get(), combined, &mut mutation_li);
+            anchor_li[idx] = ZBctAnchor::new(anchor.start.get(), combined);
+            anchor_li.remove(idx + 1);
+            changed = true;
+          }
         }
       }
       idx += 1;

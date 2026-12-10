@@ -79,7 +79,7 @@ pub enum GeoUnit {
 
 impl GeoUnit {
   /// Meters represented by one unit.
-  pub(crate) fn to_meters(self) -> f64 {
+  pub(crate) fn to_meter(self) -> f64 {
     match self {
       Self::Meter => 1.0,
       Self::Kilometer => 1_000.0,
@@ -89,8 +89,8 @@ impl GeoUnit {
   }
 
   /// Converts a meter distance into this unit.
-  pub(crate) fn convert_meters(self, meters: f64) -> f64 {
-    meters / self.to_meters()
+  pub(crate) fn convert_meter(self, meter: f64) -> f64 {
+    meter / self.to_meter()
   }
 }
 
@@ -198,14 +198,14 @@ pub fn geo_hash_string(score: f64) -> Option<String> {
   let pos = geo_decode(score)?;
   let lon_off = geo_step_offset(pos.lon, GEO_LON_MIN, GEO_LON_MAX);
   let lat_off = geo_step_offset(pos.lat, -90.0, 90.0);
-  let bits = geo_interleave(lat_off, lon_off);
+  let bit = geo_interleave(lat_off, lon_off);
   let mut out = String::with_capacity(11);
   for idx in 0..11_u64 {
     let value = if idx == 10 {
       0
     } else {
       let shift = 52 - 5 * (idx + 1);
-      ((bits >> shift) & 0x1f) as usize
+      ((bit >> shift) & 0x1f) as usize
     };
     out.push(char::from(GEO_ALPHABET[value]));
   }
@@ -213,7 +213,7 @@ pub fn geo_hash_string(score: f64) -> Option<String> {
 }
 
 /// Great-circle distance in meters between two coordinates.
-pub(crate) fn geo_distance_meters(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+pub(crate) fn geo_distance_meter(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
   let lon1r = lon1.to_radians();
   let lon2r = lon2.to_radians();
   let v = ((lon2r - lon1r) / 2.0).sin();
@@ -232,7 +232,7 @@ pub(crate) fn geo_distance_meters(lon1: f64, lat1: f64, lon2: f64, lat2: f64) ->
 
 /// Longitude distance in meters at one latitude.
 pub(crate) fn geo_lon_distance(lon1: f64, lon2: f64, lat: f64) -> f64 {
-  geo_distance_meters(lon1, lat, lon2, lat)
+  geo_distance_meter(lon1, lat, lon2, lat)
 }
 
 /// Latitude distance in meters.
@@ -261,21 +261,21 @@ fn geo_cell_center(offset: u64, min: f64, max: f64) -> f64 {
 
 /// Interleaves latitude bits in even positions and longitude bits in odd.
 pub(crate) fn geo_interleave(lat: u64, lon: u64) -> u64 {
-  let mut bits = 0_u64;
+  let mut bit = 0_u64;
   for step in 0..GEO_STEP {
-    bits |= ((lat >> step) & 1) << (2 * step);
-    bits |= ((lon >> step) & 1) << (2 * step + 1);
+    bit |= ((lat >> step) & 1) << (2 * step);
+    bit |= ((lon >> step) & 1) << (2 * step + 1);
   }
-  bits
+  bit
 }
 
 /// Splits an interleaved geohash into its latitude and longitude parts.
-pub(crate) fn geo_deinterleave(bits: u64) -> (u64, u64) {
+pub(crate) fn geo_deinterleave(bit: u64) -> (u64, u64) {
   let mut lat = 0_u64;
   let mut lon = 0_u64;
   for step in 0..GEO_STEP {
-    lat |= ((bits >> (2 * step)) & 1) << step;
-    lon |= ((bits >> (2 * step + 1)) & 1) << step;
+    lat |= ((bit >> (2 * step)) & 1) << step;
+    lon |= ((bit >> (2 * step + 1)) & 1) << step;
   }
   (lat, lon)
 }
