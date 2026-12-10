@@ -64,6 +64,52 @@ fn pcall_catches_nested_metamethod_errors() {
 }
 
 #[test]
+fn pcall_inside_a_metamethod_catches_its_own_error() {
+  let out = text(
+    "local t = setmetatable({}, {__index = function() \
+       local ok, err = pcall(function() error('inner') end) \
+       return tostring(ok) .. ':' .. type(err) end}) \
+     return t.x",
+  );
+  assert_eq!(out, Box::from(b"false:string".as_slice()));
+  let out = text(
+    "local t = setmetatable({}, {__tostring = function() \
+       local ok = pcall(function() error('inner') end) \
+       return 'ok=' .. tostring(ok) end}) \
+     return tostring(t)",
+  );
+  assert_eq!(out, Box::from(b"ok=false".as_slice()));
+}
+
+#[test]
+fn pcall_inside_a_sort_comparator_catches_its_own_error() {
+  let out = text(
+    "local li = {3, 1, 2} \
+     local caught = true \
+     table.sort(li, function(a, b) \
+       caught = pcall(function() error('cmp') end) \
+       return a < b end) \
+     return tostring(caught) .. ':' .. li[1] .. li[2] .. li[3]",
+  );
+  assert_eq!(out, Box::from(b"false:123".as_slice()));
+}
+
+#[test]
+fn nested_pcall_over_xpcall_keeps_the_handler_result() {
+  let out = text(
+    "local ok, inner, msg = pcall(xpcall, function() error('boom') end, \
+       function() return 'handled' end) \
+     return tostring(ok) .. ':' .. tostring(inner) .. ':' .. msg",
+  );
+  assert_eq!(out, Box::from(b"true:false:handled".as_slice()));
+  let out = text(
+    "local ok, err = pcall(xpcall, function() error('boom') end, 42) \
+     return tostring(ok) .. ':' .. type(err)",
+  );
+  assert_eq!(out, Box::from(b"false:string".as_slice()));
+}
+
+#[test]
 fn runtime_errors_are_errors() {
   let source = AbortSource::new();
   let abort = source.token();

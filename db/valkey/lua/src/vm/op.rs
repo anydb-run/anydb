@@ -4,13 +4,14 @@ use core::mem::take;
 use std::rc::Rc;
 
 use super::{
-  CallSpec, Ctx, ExecState, deliver, drive_until, fatal_error, frame, frame_mut,
+  CallSpec, Ctx, ExecState, deliver, drive_until, frame, frame_mut,
   meta::{
     ArithOp, CmpOp, MAX_META_DEPTH, arith, compare, concat, get_table, len_value, metamethod,
     set_table, unary_minus,
   },
-  native::{error_value, invoke_native},
-  reg, set_reg, start_handler, value_public,
+  native::invoke_native,
+  protect::{catch_error, prefix_return},
+  reg, set_reg, value_public,
 };
 use crate::{
   Error, Result,
@@ -28,6 +29,13 @@ enum CallFlow {
   Yielded,
   /// An async host command is now pending.
   HostCall,
+}
+
+/// Destination of one protected call plus the protections stacked outside it.
+struct ProtectSpec {
+  dst: u32,
+  retc: u32,
+  guard_li: Vec<Protect>,
 }
 
 pub(super) fn step<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
@@ -393,10 +401,7 @@ fn finish_return(thread: &mut Thread, mut value_li: Vec<Value>) -> Result<ExecSt
     thread.status = ThreadStatus::Dead;
     return Ok(ExecState::Done);
   };
-  if let Some(protect) = &callee.protect {
-    let prefix = Value::Bool(!matches!(protect, Protect::Handler));
-    value_li.insert(0, prefix);
-  }
+  prefix_return(&mut value_li, &callee.protect_li);
   if let RetTarget::Capture(slot) = callee.ret {
     if let Some(entry) = thread.capture_li.get_mut(slot) {
       *entry = value_li;
@@ -449,7 +454,11 @@ fn do_call<H: LuaHost>(
     arg_li.push(reg(thread, base + idx)?);
   }
   if matches!(func, Value::Native(Native::CoroutineYield)) {
-    if thread.frame_li.iter().any(|item| item.protect.is_some()) {
+    if thread
+      .frame_li
+      .iter()
+      .any(|item| !item.protect_li.is_empty())
+    {
       return Err(Error::Runtime("attempt to yield across a C-call boundary"));
     }
     let frame_idx = thread.frame_li.len() - 1;
@@ -536,38 +545,90 @@ fn begin_protect<H: LuaHost>(
   dst: u32,
   retc: u32,
 ) -> Result<CallFlow> {
+  protect_call(
+    thread,
+    ctx,
+    native,
+    arg_li,
+    ProtectSpec {
+      dst,
+      retc,
+      guard_li: Vec::new(),
+    },
+  )
+}
+
+/// Starts one protected call, stacking the spec's protections outermost first.
+///
+/// The target may itself be a native `pcall`/`xpcall`; the recursion stacks a
+/// second protection on the same frame so `pcall(pcall, ...)` keeps both
+/// result prefixes. A direct `redis.call` target parks its reply together with
+/// the whole protection stack, which keeps nesting asynchronous.
+fn protect_call<H: LuaHost>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+  native: Native,
+  arg_li: Vec<Value>,
+  spec: ProtectSpec,
+) -> Result<CallFlow> {
+  let ProtectSpec {
+    dst,
+    retc,
+    mut guard_li,
+  } = spec;
   let is_pcall = native == Native::PCall;
   let mut target = arg_li.first().cloned().unwrap_or_default();
-  let protect = if is_pcall {
+  let start = if is_pcall { 1 } else { 2 };
+  let mut args = arg_li.get(start..).unwrap_or_default().to_vec();
+  guard_li.push(if is_pcall {
     Protect::PCall
   } else {
     Protect::Xpcall(arg_li.get(1).cloned().unwrap_or_default())
-  };
-  let start = if is_pcall { 1 } else { 2 };
-  let mut args = arg_li.get(start..).unwrap_or_default().to_vec();
+  });
   let ret = RetTarget::Register { dst, cnt: retc };
   for _ in 0..MAX_META_DEPTH {
     match target {
       Value::Func(closure) => {
         if thread.frame_li.len() >= MAX_CALL_DEPTH {
-          return Err(Error::StackOverflow);
+          return protect_error(thread, ctx, guard_li, Error::StackOverflow, ret);
         }
-        let mut frame = Frame::new(
+        let mut frame = match Frame::new(
           Rc::clone(&closure.proto),
           take(&mut args),
           closure.up_li.clone(),
           ret,
-        )?;
-        frame.protect = Some(protect);
+        ) {
+          Ok(frame) => frame,
+          Err(err) => return protect_error(thread, ctx, guard_li, err, ret),
+        };
+        frame.protect_li = guard_li;
         thread.frame_li.push(frame);
         return Ok(CallFlow::Continue);
+      }
+      Value::Native(item @ (Native::PCall | Native::Xpcall)) => {
+        return protect_call(
+          thread,
+          ctx,
+          item,
+          args,
+          ProtectSpec {
+            dst,
+            retc,
+            guard_li,
+          },
+        );
       }
       Value::Native(item) => {
         if matches!(item, Native::RedisCall | Native::RedisPCall) {
           let cmd = args.first().cloned().unwrap_or_default();
           let Some(mut cmd) = cmd.to_bytes() else {
-            let err = Error::Runtime("redis command name must be a string");
-            return protect_catch(thread, ctx, protect, err, ret);
+            return protect_error(
+              thread,
+              ctx,
+              guard_li,
+              Error::Runtime("redis command name must be a string"),
+              ret,
+            );
           };
           cmd.make_ascii_uppercase();
           let host_arg_li = args.iter().skip(1).map(value_public).collect();
@@ -578,23 +639,28 @@ fn begin_protect<H: LuaHost>(
             dst,
             retc,
           });
-          thread.pending_protect = Some(protect);
+          thread.pending_protect_li = guard_li;
           return Ok(CallFlow::HostCall);
         }
         return match invoke_native(thread, ctx, item, &args) {
           Ok(mut value_li) => {
-            value_li.insert(0, Value::Bool(true));
+            prefix_return(&mut value_li, &guard_li);
             deliver(thread, ret, value_li)?;
             Ok(CallFlow::Continue)
           }
-          Err(err) => protect_catch(thread, ctx, protect, err, ret),
+          Err(err) => protect_error(thread, ctx, guard_li, err, ret),
         };
       }
       Value::Table(_) => {
         ctx.charge()?;
         let Some(meta) = metamethod(ctx, &target, "__call") else {
-          let err = Error::Runtime("attempt to call a table value");
-          return protect_catch(thread, ctx, protect, err, ret);
+          return protect_error(
+            thread,
+            ctx,
+            guard_li,
+            Error::Runtime("attempt to call a table value"),
+            ret,
+          );
         };
         let mut call_arg = Vec::with_capacity(args.len() + 1);
         call_arg.push(target.clone());
@@ -603,29 +669,34 @@ fn begin_protect<H: LuaHost>(
         target = meta;
       }
       Value::Nil | Value::Bool(_) | Value::Number(_) | Value::Str(_) | Value::Thread(_) => {
-        let err = Error::Runtime("attempt to call a non-function value");
-        return protect_catch(thread, ctx, protect, err, ret);
+        return protect_error(
+          thread,
+          ctx,
+          guard_li,
+          Error::Runtime("attempt to call a non-function value"),
+          ret,
+        );
       }
     }
   }
-  Err(Error::Runtime("metamethod chain is too deep"))
+  protect_error(
+    thread,
+    ctx,
+    guard_li,
+    Error::Runtime("metamethod chain is too deep"),
+    ret,
+  )
 }
 
-fn protect_catch<H: LuaHost>(
+/// Routes one protected-call setup error through the protection stack.
+fn protect_error<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
-  protect: Protect,
+  guard_li: Vec<Protect>,
   err: Error,
   ret: RetTarget,
 ) -> Result<CallFlow> {
-  if fatal_error(&err) {
-    return Err(err);
-  }
-  match protect {
-    Protect::PCall => deliver(thread, ret, vec![Value::Bool(false), error_value(&err)])?,
-    Protect::Xpcall(handler) => start_handler(thread, ctx, handler, error_value(&err), ret)?,
-    Protect::Handler => return Err(err),
-  }
+  catch_error(thread, ctx, guard_li, err, ret)?;
   Ok(CallFlow::Continue)
 }
 

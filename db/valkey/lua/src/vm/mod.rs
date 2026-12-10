@@ -8,6 +8,7 @@ mod coroutine;
 mod meta;
 mod native;
 mod op;
+mod protect;
 
 use core::{cell::RefCell, marker::PhantomData, mem::take};
 use std::{rc::Rc, time::Instant};
@@ -17,19 +18,19 @@ use anydb_valkey_proto::RespVersion;
 use hio_sync::AbortToken;
 
 use self::{
-  meta::{MAX_META_DEPTH, metamethod},
-  native::{error_value, install_global, invoke_native},
+  native::install_global,
   op::step,
+  protect::{catch_error, prefix_return},
 };
 use crate::{
   DEFAULT_INSTR_BUDGET, Error, Result,
   builtin::Native,
   compile_source,
   host::{HostCall, LuaHost},
-  proto::{LuaProto, MAX_CALL_DEPTH, MAX_CONST, MAX_STACK},
+  proto::{LuaProto, MAX_CONST, MAX_STACK},
   registry::Registration,
   reply::error_table,
-  rt::{Frame, Key, Protect, RetTarget, Table, TableRef, Thread, ThreadStatus, Value},
+  rt::{Frame, Key, RetTarget, Table, TableRef, Thread, ThreadStatus, Value},
   value::{LuaTable, LuaValue},
 };
 
@@ -170,10 +171,10 @@ pub struct LuaVm<H: LuaHost> {
 
 /// Immutable global prototype shared by every execution on one core.
 ///
-/// The prototype carries `_G` and the whole standard library, each sealed
-/// against script writes. Executions mount a lightweight per-call environment
-/// on top of it, so `EVALSHA` never rebuilds the library and no script can
-/// observe another script's globals.
+/// The prototype carries the whole standard library, each sealed against
+/// script writes. Executions mount a lightweight per-call environment on top
+/// of it, and `_G` points at that environment, so `EVALSHA` never rebuilds the
+/// library and no script can observe another script's globals.
 #[derive(Clone)]
 pub struct SharedLuaEnv {
   global: TableRef,
@@ -338,6 +339,12 @@ impl<H: LuaHost> LuaVm<H> {
         Key::Str(Rc::from(b"__newindex".as_slice())),
         Value::Native(Native::GlobalGuard),
       );
+      // Shield the environment metatable: a script may write its own fields
+      // through `_G`, but it can neither detach nor rewrite this metatable.
+      meta_table.raw_set(
+        Key::Str(Rc::from(b"__metatable".as_slice())),
+        Value::Bool(false),
+      );
     }
     env.borrow_mut().set_meta(Some(meta));
     {
@@ -350,6 +357,10 @@ impl<H: LuaHost> LuaVm<H> {
       }
     }
     seed_global(&env, &self.global_map);
+    env.borrow_mut().raw_set(
+      Key::Str(Rc::from(b"_G".as_slice())),
+      Value::Table(Rc::clone(&env)),
+    );
     env
   }
 
@@ -414,37 +425,35 @@ fn apply_host<H: LuaHost>(
   call: HostCall,
   out: Result<LuaValue>,
 ) -> Result<()> {
-  let protect = thread.pending_protect.take();
+  let guard_li = take(&mut thread.pending_protect_li);
   let ret = RetTarget::Register {
     dst: call.dst,
     cnt: call.retc,
   };
-  let value_li = match out {
+  match out {
     Ok(raw) => {
       let mut item_li = vec![value_internal(&raw)];
-      if let Some(item) = &protect {
-        item_li.insert(0, Value::Bool(!matches!(item, Protect::Handler)));
-      }
-      item_li
+      prefix_return(&mut item_li, &guard_li);
+      deliver(thread, ret, item_li)
     }
     Err(err) => {
       if fatal_error(&err) {
         return Err(err);
       }
-      match protect {
-        None if call.is_pcall => {
-          vec![value_internal(&error_table(format!("{err}").as_bytes()))]
-        }
-        None => return Err(err),
-        Some(Protect::PCall) => vec![Value::Bool(false), error_value(&err)],
-        Some(Protect::Xpcall(handler)) => {
-          return start_handler(thread, ctx, handler, error_value(&err), ret);
-        }
-        Some(Protect::Handler) => return Err(err),
+      if !guard_li.is_empty() {
+        return catch_error(thread, ctx, guard_li, err, ret);
+      }
+      if call.is_pcall {
+        deliver(
+          thread,
+          ret,
+          vec![value_internal(&error_table(format!("{err}").as_bytes()))],
+        )
+      } else {
+        Err(err)
       }
     }
-  };
-  deliver(thread, ret, value_li)
+  }
 }
 
 /// Writes one call result into its destination.
@@ -467,61 +476,6 @@ pub(super) fn deliver(thread: &mut Thread, ret: RetTarget, value_li: Vec<Value>)
   }
 }
 
-/// Runs one `xpcall` handler over an error value.
-pub(super) fn start_handler<H: LuaHost>(
-  thread: &mut Thread,
-  ctx: &mut Ctx<'_, H>,
-  mut handler: Value,
-  message: Value,
-  ret: RetTarget,
-) -> Result<()> {
-  let mut arg_li = vec![message];
-  for _ in 0..MAX_META_DEPTH {
-    match handler {
-      Value::Func(closure) => {
-        if thread.frame_li.len() >= MAX_CALL_DEPTH {
-          return Err(Error::StackOverflow);
-        }
-        let mut frame = Frame::new(
-          Rc::clone(&closure.proto),
-          take(&mut arg_li),
-          closure.up_li.clone(),
-          ret,
-        )?;
-        frame.protect = Some(Protect::Handler);
-        thread.frame_li.push(frame);
-        return Ok(());
-      }
-      Value::Native(native) => {
-        if matches!(native, Native::RedisCall | Native::RedisPCall) {
-          return Err(Error::Runtime(
-            "xpcall handler cannot run an async host call",
-          ));
-        }
-        let value_li = invoke_native(thread, ctx, native, &arg_li)?;
-        let mut out = Vec::with_capacity(value_li.len() + 1);
-        out.push(Value::Bool(false));
-        out.extend(value_li);
-        return deliver(thread, ret, out);
-      }
-      Value::Table(_) => {
-        ctx.charge()?;
-        let meta = metamethod(ctx, &handler, "__call")
-          .ok_or(Error::Runtime("attempt to call a table value"))?;
-        let mut call_arg = Vec::with_capacity(arg_li.len() + 1);
-        call_arg.push(handler.clone());
-        call_arg.append(&mut arg_li);
-        arg_li = call_arg;
-        handler = meta;
-      }
-      Value::Nil | Value::Bool(_) | Value::Number(_) | Value::Str(_) | Value::Thread(_) => {
-        return Err(Error::Runtime("attempt to call a non-function value"));
-      }
-    }
-  }
-  Err(Error::Runtime("metamethod chain is too deep"))
-}
-
 /// Unwinds the frame stack to the nearest `pcall`/`xpcall` protection.
 pub(super) fn recover<H: LuaHost>(
   thread: &mut Thread,
@@ -534,21 +488,20 @@ pub(super) fn recover<H: LuaHost>(
   let Some(idx) = thread
     .frame_li
     .iter()
-    .rposition(|item| matches!(item.protect, Some(Protect::PCall | Protect::Xpcall(_))))
+    .rposition(|item| !item.protect_li.is_empty())
   else {
     return Err(err);
   };
-  let tail = thread.frame_li.split_off(idx);
-  let Some(callee) = tail.into_iter().next() else {
+  let mut tail = thread.frame_li.split_off(idx);
+  let Some(callee) = tail.first_mut() else {
     return Err(err);
   };
   let ret = callee.ret;
+  let guard_li = take(&mut callee.protect_li);
+  tail.clear();
   thread.pending = None;
-  match callee.protect {
-    Some(Protect::PCall) => deliver(thread, ret, vec![Value::Bool(false), error_value(&err)]),
-    Some(Protect::Xpcall(handler)) => start_handler(thread, ctx, handler, error_value(&err), ret),
-    _ => Err(err),
-  }
+  thread.pending_protect_li.clear();
+  catch_error(thread, ctx, guard_li, err, ret)
 }
 
 async fn drive_async<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
@@ -624,18 +577,41 @@ pub fn drive<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<Ex
 }
 
 /// Runs instructions until the frame stack shrinks back to `depth`.
+///
+/// Errors raised inside the synchronous slice still unwind to a protection
+/// frame pushed at or above `depth`, so a `pcall` inside a metamethod or a
+/// `table.sort` comparator catches its own error instead of leaking it into
+/// the outer asynchronous driver.
 pub(super) fn drive_until<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   depth: usize,
 ) -> Result<ExecState> {
   while thread.frame_li.len() > depth {
-    let state = step(thread, ctx)?;
+    let state = match step(thread, ctx) {
+      Ok(state) => state,
+      Err(err) => {
+        if !has_protect(thread, depth) {
+          return Err(err);
+        }
+        recover(thread, ctx, err)?;
+        continue;
+      }
+    };
     if state != ExecState::Running {
       return Ok(state);
     }
   }
   Ok(ExecState::Done)
+}
+
+/// Whether a protection frame sits at or above `depth`.
+fn has_protect(thread: &Thread, depth: usize) -> bool {
+  thread
+    .frame_li
+    .iter()
+    .skip(depth)
+    .any(|item| !item.protect_li.is_empty())
 }
 
 /// Whether an engine-level error must escape `pcall` and `coroutine.resume`.

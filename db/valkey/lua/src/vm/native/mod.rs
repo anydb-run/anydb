@@ -24,8 +24,8 @@ use crate::{
 
 /// Installs the shared read-only standard library into one prototype table.
 ///
-/// `KEYS` and `ARGV` are mounted on the per-call environment instead, so this
-/// prototype never carries per-script state.
+/// `_G`, `KEYS` and `ARGV` are mounted on the per-call environment instead, so
+/// this prototype never carries per-script state.
 pub(super) fn install_global(global: &TableRef) -> Option<TableRef> {
   let math = Table::new_shared();
   math::install(&math);
@@ -103,10 +103,6 @@ pub(super) fn install_global(global: &TableRef) -> Option<TableRef> {
     table.raw_set(
       Key::Str(Rc::from(b"_VERSION".as_slice())),
       Value::Str(Rc::from(b"Lua 5.1".as_slice())),
-    );
-    table.raw_set(
-      Key::Str(Rc::from(b"_G".as_slice())),
-      Value::Table(Rc::clone(global)),
     );
   }
   let meta = Table::new_shared();

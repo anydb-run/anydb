@@ -1,6 +1,6 @@
-//! Read-only shared prototype regressions.
+//! Read-only shared prototype and per-call `_G` regressions.
 
-use anydb_valkey_lua::{LuaValue, LuaVm, Result, SharedLuaEnv};
+use anydb_valkey_lua::{LuaTable, LuaValue, LuaVm, Result, SharedLuaEnv};
 use hio_sync::AbortSource;
 
 mod support;
@@ -11,12 +11,17 @@ fn eval(vm: &mut LuaVm<NullHost>, src: &str) -> Result<LuaValue> {
   block_on(vm.eval(src.as_bytes(), &source.token()))
 }
 
+fn string_table(item_li: &[&[u8]]) -> LuaValue {
+  LuaValue::Table(Box::new(LuaTable::from_array(
+    item_li.iter().map(|raw| LuaValue::bytes(raw)),
+  )))
+}
+
 #[test]
 fn writes_to_the_shared_prototype_are_rejected() {
   let mut vm = new_vm();
   for src in [
     "setmetatable(_G, nil)",
-    "rawset(_G, 'leak', 1)",
     "math.abs = nil",
     "string.byte = nil",
     "redis.call = nil",
@@ -30,17 +35,64 @@ fn writes_to_the_shared_prototype_are_rejected() {
 }
 
 #[test]
+fn global_metatable_cannot_be_replaced() {
+  let mut vm = new_vm();
+  for src in [
+    "setmetatable(_G, nil)",
+    "setmetatable(_G, {__index = function() return 1 end})",
+  ] {
+    assert!(eval(&mut vm, src).is_err(), "must reject: {src}");
+  }
+  assert_eq!(
+    eval(&mut vm, "return tostring(getmetatable(_G))").expect("shielded metatable"),
+    LuaValue::text("false")
+  );
+}
+
+#[test]
+fn global_name_points_at_the_call_environment() {
+  let mut vm = new_vm();
+  vm.set_global("KEYS", string_table(&[b"key-1"]));
+  vm.set_global("ARGV", string_table(&[b"arg-1"]));
+  let out = eval(
+    &mut vm,
+    "return _G.KEYS[1] .. '|' .. _G.ARGV[1] .. '|' \
+     .. tostring(rawget(_G, 'KEYS') == KEYS) .. '|' .. type(_G.math.abs)",
+  )
+  .expect("global environment");
+  assert_eq!(out, LuaValue::text("key-1|arg-1|true|function"));
+}
+
+#[test]
+fn rawset_on_global_never_reaches_the_next_script() {
+  let mut vm = new_vm();
+  assert_eq!(
+    eval(&mut vm, "rawset(_G, 'leak', 1) return tostring(_G.leak)").expect("rawset"),
+    LuaValue::text("1")
+  );
+  let out = eval(
+    &mut vm,
+    "return tostring(rawget(_G, 'leak')) .. ':' .. tostring(leak) .. ':' .. type(math.abs)",
+  )
+  .expect("clean environment");
+  assert_eq!(out, LuaValue::text("nil:nil:function"));
+}
+
+#[test]
 fn every_library_stays_intact_after_the_attacks() {
   let mut vm = new_vm();
   for src in [
     "setmetatable(_G, nil)",
-    "rawset(_G, 'leak', 1)",
     "math.abs = nil",
     "string.byte = nil",
     "redis.call = nil",
   ] {
     assert!(eval(&mut vm, src).is_err(), "must reject: {src}");
   }
+  assert!(
+    eval(&mut vm, "rawset(_G, 'leak', 1)").is_ok(),
+    "rawset writes the per-call environment"
+  );
   let out = eval(
     &mut vm,
     "local names = {'abs', 'floor', 'max'} \
