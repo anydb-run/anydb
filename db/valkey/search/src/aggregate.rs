@@ -1,10 +1,11 @@
 //! `FT.AGGREGATE`: grouping, reducers and the bounded pipeline stages.
 
 use core::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use anydb_base::TimeoutBudget;
 use anydb_kv::{KvClient, TiKvTxn};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   cursor::DEFAULT_CURSOR_MAX_IDLE_MS,
@@ -208,13 +209,20 @@ impl AggPipeline {
         while let Some(token) = arg_li.get(pos) {
           if token.eq_ignore_ascii_case("COUNT") {
             pos += 1;
-            pipeline.cursor_count =
-              parse_usize(next_arg(arg_li, &mut pos, "COUNT")?, "COUNT")?.max(1);
+            let count = parse_usize(next_arg(arg_li, &mut pos, "COUNT")?, "COUNT")?;
+            if count == 0 {
+              return Err(Error::AggregateSyntax(Box::from("COUNT must be positive")));
+            }
+            pipeline.cursor_count = count;
           } else if token.eq_ignore_ascii_case("MAXIDLE") {
             pos += 1;
-            pipeline.max_idle_ms =
-              u64::try_from(parse_usize(next_arg(arg_li, &mut pos, "MAXIDLE")?, "MAXIDLE")?.max(1))
-                .unwrap_or(u64::MAX);
+            let max_idle = parse_u64(next_arg(arg_li, &mut pos, "MAXIDLE")?, "MAXIDLE")?;
+            if max_idle == 0 {
+              return Err(Error::AggregateSyntax(Box::from(
+                "MAXIDLE must be positive",
+              )));
+            }
+            pipeline.max_idle_ms = max_idle;
           } else {
             break;
           }
@@ -253,6 +261,26 @@ pub async fn aggregate<B: KvClient + Clone + 'static>(
   pipeline: &AggPipeline,
   budget: TimeoutBudget,
 ) -> Result<AggregateReply> {
+  let (row_li, _) = aggregate_page(index, txn, raw, pipeline, None, budget).await?;
+  Ok(AggregateReply {
+    row_li,
+    cursor: None,
+  })
+}
+
+/// Runs one aggregate pipeline and returns `(page, total)`.
+///
+/// `page` is applied after every declared stage, so a cursor read never
+/// materializes the rows it will skip and the caller learns the full result
+/// length for its exhaustion decision.
+pub(crate) async fn aggregate_page<B: KvClient + Clone + 'static>(
+  index: &SearchIndex,
+  txn: &mut TiKvTxn<B>,
+  raw: &str,
+  pipeline: &AggPipeline,
+  page: Option<Limit>,
+  budget: TimeoutBudget,
+) -> Result<(Vec<AggRow>, usize)> {
   let parsed = ParsedQuery::parse(raw)?;
   validate_expr(index, &parsed.filter)?;
   if parsed.knn.is_some() {
@@ -288,10 +316,16 @@ pub async fn aggregate<B: KvClient + Clone + 'static>(
   for stage in &pipeline.stage_li {
     row_li = apply_stage(row_li, stage)?;
   }
-  Ok(AggregateReply {
-    row_li,
-    cursor: None,
-  })
+  let total = row_li.len();
+  let row_li = match page {
+    Some(limit) => row_li
+      .into_iter()
+      .skip(limit.offset)
+      .take(limit.num)
+      .collect(),
+    None => row_li,
+  };
+  Ok((row_li, total))
 }
 
 async fn load_doc_li<B: KvClient + Clone + 'static>(
@@ -305,7 +339,12 @@ async fn load_doc_li<B: KvClient + Clone + 'static>(
     .collect();
   let raw_li = batch_get_chunk(txn, &key_li).await?;
   let mut out = Vec::with_capacity(raw_li.len());
-  for raw in raw_li.into_iter().flatten() {
+  for (node_id, raw) in node_li.iter().zip(raw_li) {
+    let raw = raw.ok_or_else(|| {
+      Error::Corrupt(Box::from(format!(
+        "aggregate node {node_id} has no document row"
+      )))
+    })?;
     out.push(StoredDoc::decode(&raw)?);
   }
   Ok(out)
@@ -381,7 +420,7 @@ fn reduce_value(spec: &ReduceSpec, row_li: &[AggRow]) -> AggValue {
       let Some(field) = &spec.field else {
         return AggValue::Null;
       };
-      let mut seen = BTreeSet::new();
+      let mut seen = HashSet::new();
       for row in row_li {
         if let Some(value) = row.value_map.get(field)
           && !matches!(value, AggValue::Null)
@@ -585,5 +624,11 @@ fn next_arg<'a>(arg_li: &'a [&str], pos: &mut usize, what: &str) -> Result<&'a s
 fn parse_usize(raw: &str, what: &str) -> Result<usize> {
   raw
     .parse::<usize>()
+    .map_err(|_| Error::AggregateSyntax(Box::from(format!("invalid {what}"))))
+}
+
+fn parse_u64(raw: &str, what: &str) -> Result<u64> {
+  raw
+    .parse::<u64>()
     .map_err(|_| Error::AggregateSyntax(Box::from(format!("invalid {what}"))))
 }

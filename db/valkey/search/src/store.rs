@@ -9,7 +9,7 @@ use anydb_fts::{Error as AnydbFtsError, GinDocAlloc, GinDocKey, GinStore, KvPair
 use anydb_index::Error as AnydbIndexError;
 use anydb_kv::{KvClient, TiKvTxn};
 
-use crate::{codec::SCAN_BATCH, error::Result};
+use crate::{codec::SCAN_PAGE, error::Result};
 
 /// Reads many keys in bounded chunks so one request stays within the wire
 /// batch size of the backend.
@@ -18,7 +18,7 @@ pub(crate) async fn batch_get_chunk<B: KvClient + Clone + 'static>(
   key_li: &[Vec<u8>],
 ) -> Result<Vec<Option<Vec<u8>>>> {
   let mut out = Vec::with_capacity(key_li.len());
-  for chunk in key_li.chunks(SCAN_BATCH) {
+  for chunk in key_li.chunks(SCAN_PAGE as usize) {
     out.extend(txn.batch_get(chunk).await?);
   }
   Ok(out)

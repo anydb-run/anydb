@@ -22,14 +22,15 @@ pub(crate) fn alias_pair<'a>(arg_li: &'a [&'a str]) -> Result<(&'a str, &'a str)
 pub(crate) fn cursor_arg<'a>(arg_li: &'a [&'a str]) -> Result<(&'a str, u64, usize)> {
   match arg_li {
     [name, cursor] => Ok((name, parse_cursor(cursor)?, CURSOR_COUNT_DEFAULT)),
-    [name, cursor, count_kw, count] if count_kw.eq_ignore_ascii_case("COUNT") => Ok((
-      name,
-      parse_cursor(cursor)?,
-      count
+    [name, cursor, count_kw, count] if count_kw.eq_ignore_ascii_case("COUNT") => {
+      let count = count
         .parse::<usize>()
-        .map_err(|_| Error::InvalidArg(Box::from("COUNT")))?
-        .max(1),
-    )),
+        .map_err(|_| Error::InvalidArg(Box::from("COUNT")))?;
+      if count == 0 {
+        return Err(Error::InvalidArg(Box::from("COUNT must be positive")));
+      }
+      Ok((name, parse_cursor(cursor)?, count))
+    }
     _ => Err(Error::InvalidArg(Box::from("FT.CURSOR READ args"))),
   }
 }
@@ -42,10 +43,16 @@ pub(crate) fn parse_cursor(raw: &str) -> Result<u64> {
 }
 
 /// Extracts the index name of one record key.
-pub(crate) fn record_name(key: &[u8], prefix: &[u8]) -> Option<Box<str>> {
-  let rest = key.strip_prefix(prefix)?;
+pub(crate) fn record_name(key: &[u8], prefix: &[u8]) -> Result<Box<str>> {
+  let rest = key
+    .strip_prefix(prefix)
+    .ok_or_else(|| Error::Corrupt(Box::from("record key prefix")))?;
   let mut reader = Reader::new(rest);
-  read_str(&mut reader).ok()
+  let name = read_str(&mut reader)?;
+  if !reader.is_empty() {
+    return Err(Error::Corrupt(Box::from("record key trailing bytes")));
+  }
+  Ok(name)
 }
 
 /// Renders one query tree for `FT.EXPLAIN`.

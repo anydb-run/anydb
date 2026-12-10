@@ -5,7 +5,7 @@
 //! statistics rows are adjusted by the same delta. No document map, posting
 //! map or vector map is ever resident, so any node can serve the next query.
 
-use anydb_base::{IndexId, TenantId, TimeoutBudget};
+use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{GinDocKey, GinWriteKey, ShardedGin};
 use anydb_fts_core::to_tsvector;
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, META_TAG};
@@ -30,20 +30,15 @@ pub struct SearchIndex {
   record: IndexRecord,
   /// Data key layout under `v{tid}{did}V{index_version}`.
   data_key: ValkeySearchKey,
-  tenant_id: TenantId,
 }
 
 impl SearchIndex {
   /// Binds one persisted definition to a keyspace scope.
   #[inline]
   #[must_use]
-  pub fn new(record: IndexRecord, key: ValkeySearchKey, tenant_id: TenantId) -> Self {
+  pub fn new(record: IndexRecord, key: ValkeySearchKey) -> Self {
     let data_key = key.with_version(record.index_version);
-    Self {
-      record,
-      data_key,
-      tenant_id,
-    }
+    Self { record, data_key }
   }
 
   /// Persisted definition.
@@ -141,7 +136,7 @@ impl SearchIndex {
 
   /// GIN operator of one text field.
   pub(crate) fn gin(&self, field_id: u32, spec: &FieldSpec) -> Result<ShardedGin> {
-    let cfg = SearchCfg::new().with_tokenizer(spec.tokenizer(self.record.schema.tokenizer));
+    let cfg = SearchCfg::new(spec.tokenizer(self.record.schema.tokenizer));
     cfg.gin(self.text_prefix(field_id))
   }
 
@@ -198,12 +193,11 @@ impl SearchIndex {
     txn: &TiKvTxn<B>,
     key: &[u8],
   ) -> Result<Option<u64>> {
-    Ok(
-      txn
-        .get(&self.data_key.by_key_key(self.record.index_id, key))
-        .await?
-        .and_then(|raw| node_of(&raw)),
-    )
+    let mapping = self.data_key.by_key_key(self.record.index_id, key)?;
+    match txn.get(&mapping).await? {
+      Some(raw) => Ok(Some(node_of(&raw)?)),
+      None => Ok(None),
+    }
   }
 
   /// Reads the internal node mapped to one stable document number.
@@ -212,12 +206,13 @@ impl SearchIndex {
     txn: &TiKvTxn<B>,
     doc_id: u64,
   ) -> Result<Option<u64>> {
-    Ok(
-      txn
-        .get(&self.data_key.by_id_key(self.record.index_id, doc_id))
-        .await?
-        .and_then(|raw| node_of(&raw)),
-    )
+    match txn
+      .get(&self.data_key.by_id_key(self.record.index_id, doc_id))
+      .await?
+    {
+      Some(raw) => Ok(Some(node_of(&raw)?)),
+      None => Ok(None),
+    }
   }
 
   /// Returns the stable document number bound to `key`, or reserves a free one.
@@ -231,14 +226,22 @@ impl SearchIndex {
     txn: &mut TiKvTxn<B>,
     key: &[u8],
   ) -> Result<u64> {
-    if let Some(node_id) = self.node_of_key(txn, key).await?
-      && let Some(stored) = self.read_doc(txn, node_id).await?
-    {
+    if let Some(node_id) = self.node_of_key(txn, key).await? {
+      let stored = self
+        .read_doc(txn, node_id)
+        .await?
+        .ok_or_else(|| Error::Corrupt(Box::from("key mapping points to a missing row")))?;
       return Ok(stored.doc_id);
     }
     let mut doc_id = txn.start_ts();
-    while self.node_of_id(txn, doc_id).await?.is_some() {
-      doc_id = doc_id.checked_add(1).unwrap_or(1);
+    while let Some(node_id) = self.node_of_id(txn, doc_id).await? {
+      self
+        .read_doc(txn, node_id)
+        .await?
+        .ok_or_else(|| Error::Corrupt(Box::from("number mapping points to a missing row")))?;
+      doc_id = doc_id
+        .checked_add(1)
+        .ok_or_else(|| Error::Corrupt(Box::from("document number overflow")))?;
     }
     Ok(doc_id)
   }
@@ -261,22 +264,30 @@ impl SearchIndex {
     let old_id_node = self.node_of_id(txn, doc.doc_id).await?;
     // A number already bound to a different key must never wipe that
     // document. Rejecting the write keeps both keys intact.
-    if let Some(node) = old_id_node
-      && let Some(stored) = self.read_doc(txn, node).await?
-      && stored.key.as_ref() != doc.key.as_ref()
-    {
-      return Err(Error::DuplicateDocId(doc.doc_id));
+    if let Some(node) = old_id_node {
+      let stored = self
+        .read_doc(txn, node)
+        .await?
+        .ok_or_else(|| Error::Corrupt(Box::from("number mapping points to a missing row")))?;
+      if stored.key.as_ref() != doc.key.as_ref() {
+        return Err(Error::DuplicateDocId(doc.doc_id));
+      }
     }
     let mut old_li = Vec::new();
-    if let Some(node) = old_key_node
-      && let Some(stored) = self.read_doc(txn, node).await?
-    {
+    if let Some(node) = old_key_node {
+      let stored = self
+        .read_doc(txn, node)
+        .await?
+        .ok_or_else(|| Error::Corrupt(Box::from("key mapping points to a missing row")))?;
       old_li.push((stored, node));
     }
     if let Some(node) = old_id_node
       && old_key_node != Some(node)
-      && let Some(stored) = self.read_doc(txn, node).await?
     {
+      let stored = self
+        .read_doc(txn, node)
+        .await?
+        .ok_or_else(|| Error::Corrupt(Box::from("number mapping points to a missing row")))?;
       old_li.push((stored, node));
     }
     let node_id = txn.client().tso().await?;
@@ -286,7 +297,7 @@ impl SearchIndex {
       // written, so an updated key never leaves an orphan document visible to
       // `*` or `NOT` scans.
       txn.delete(&self.data_key.doc_key(self.record.index_id, *old_node))?;
-      txn.delete(&self.data_key.by_key_key(self.record.index_id, &old.key))?;
+      txn.delete(&self.data_key.by_key_key(self.record.index_id, &old.key)?)?;
       txn.delete(&self.data_key.by_id_key(self.record.index_id, old.doc_id))?;
     }
     let new_doc = StoredDoc {
@@ -295,10 +306,10 @@ impl SearchIndex {
       field_map: doc.field_map.clone(),
     };
     self.write_posting(txn, &new_doc, node_id, budget).await?;
-    let raw = new_doc.encode();
+    let raw = new_doc.encode()?;
     txn.put(&self.data_key.doc_key(self.record.index_id, node_id), &raw)?;
     txn.put(
-      &self.data_key.by_key_key(self.record.index_id, &doc.key),
+      &self.data_key.by_key_key(self.record.index_id, &doc.key)?,
       &node_id.to_be_bytes(),
     )?;
     txn.put(
@@ -347,13 +358,18 @@ impl SearchIndex {
     node_id: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let Some(stored) = self.read_doc(txn, node_id).await? else {
-      return Ok(());
-    };
+    let stored = self
+      .read_doc(txn, node_id)
+      .await?
+      .ok_or_else(|| Error::Corrupt(Box::from("document row is missing")))?;
     self.remove_posting(txn, &stored, node_id, budget).await?;
     txn.delete(&self.data_key.doc_key(self.record.index_id, node_id))?;
     if self.node_of_key(txn, &stored.key).await? == Some(node_id) {
-      txn.delete(&self.data_key.by_key_key(self.record.index_id, &stored.key))?;
+      txn.delete(
+        &self
+          .data_key
+          .by_key_key(self.record.index_id, &stored.key)?,
+      )?;
     }
     if self.node_of_id(txn, stored.doc_id).await? == Some(node_id) {
       txn.delete(&self.data_key.by_id_key(self.record.index_id, stored.doc_id))?;
@@ -371,11 +387,8 @@ impl SearchIndex {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let handle = Handle::Common(doc.key.to_vec());
-    let write = GinWriteKey::new(
-      GinDocKey::new(self.tenant_id, self.data_key.scope().db_id),
-      0,
-      budget,
-    );
+    let scope = self.data_key.scope();
+    let write = GinWriteKey::new(GinDocKey::new(scope.tenant_id, scope.db_id), 0, budget);
     for (field_id, spec) in self.record.schema.field_li.iter().enumerate() {
       let field_id =
         u32::try_from(field_id).map_err(|_| Error::Schema(Box::from("field id overflow")))?;
@@ -422,7 +435,7 @@ impl SearchIndex {
             let key =
               self
                 .data_key
-                .tag_key(self.record.index_id, field_id, tag.as_bytes(), node_id);
+                .tag_key(self.record.index_id, field_id, tag.as_bytes(), node_id)?;
             txn.put(&key, &[])?;
           }
         }
@@ -498,7 +511,7 @@ impl SearchIndex {
               let key =
                 self
                   .data_key
-                  .tag_key(self.record.index_id, field_id, tag.as_bytes(), node_id);
+                  .tag_key(self.record.index_id, field_id, tag.as_bytes(), node_id)?;
               txn.delete(&key)?;
             }
           }
@@ -526,7 +539,7 @@ impl SearchIndex {
     let global_key = self.data_key.stat_key(self.record.index_id);
     let (mut doc_cnt, _) = read_stat(txn, &global_key).await?;
     let add_cnt = u64::from(new_doc.is_some());
-    let remove_cnt = u64::try_from(old_li.len()).unwrap_or(u64::MAX);
+    let remove_cnt = old_li.len() as u64;
     doc_cnt = doc_cnt.saturating_add(add_cnt).saturating_sub(remove_cnt);
     txn.put(&global_key, &encode_stat(doc_cnt, 0))?;
     for (field_id, spec) in self.record.schema.text_field_li() {
@@ -590,8 +603,11 @@ pub(crate) fn normalize_tag(raw: &str, case_sensitive: bool) -> Box<str> {
 }
 
 /// Decodes one internal node identifier.
-fn node_of(raw: &[u8]) -> Option<u64> {
-  raw.try_into().ok().map(u64::from_be_bytes)
+fn node_of(raw: &[u8]) -> Result<u64> {
+  let bytes: [u8; 8] = raw
+    .try_into()
+    .map_err(|_| Error::Corrupt(Box::from("node mapping width")))?;
+  Ok(u64::from_be_bytes(bytes))
 }
 
 /// Token count of one text field.
@@ -599,11 +615,7 @@ fn field_len(text: &str, cfg: anydb_fts_core::TsConfig) -> u64 {
   to_tsvector(text, cfg)
     .lexeme_li()
     .iter()
-    .map(|lexeme| {
-      u64::try_from(lexeme.position_cnt())
-        .unwrap_or(u64::MAX)
-        .max(1)
-    })
+    .map(|lexeme| (lexeme.position_cnt() as u64).max(1))
     .sum()
 }
 

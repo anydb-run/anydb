@@ -5,10 +5,10 @@
 //! read re-executes the bounded page request, so a cursor costs the same
 //! whether it has one row or a million left to return.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use anydb_base::WireWriter;
 
 use crate::{
-  codec::{Reader, put_raw, put_str, put_u32, put_u64, read_str},
+  codec::{Reader, read_str},
   error::{Error, Result},
   param::{ParamBag, ParamValue},
 };
@@ -21,6 +21,9 @@ pub const CURSOR_AGG: u8 = 1;
 pub const DEFAULT_CURSOR_MAX_IDLE_MS: u64 = 300_000;
 /// Default absolute lifetime of one cursor.
 pub const DEFAULT_CURSOR_EXPIRES_MS: u64 = 600_000;
+
+const MAX_CURSOR_ARG_CNT: usize = 1_024;
+const MAX_CURSOR_PARAM_CNT: usize = 256;
 
 /// Stream a cursor row belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +100,7 @@ pub struct CursorSeed<'a> {
   pub arg_li: &'a [&'a str],
   /// Parameters bound by the command itself.
   pub param_bag: ParamBag,
-  /// Current wall-clock milliseconds.
+  /// Current PD TSO physical milliseconds.
   pub now_ms: u64,
 }
 
@@ -108,8 +111,8 @@ impl CursorState {
     Self {
       kind: seed.kind,
       index_version: seed.index_version,
-      offset: u64::try_from(seed.offset).unwrap_or(u64::MAX),
-      count: u64::try_from(seed.count).unwrap_or(u64::MAX),
+      offset: seed.offset as u64,
+      count: seed.count as u64,
       max_idle_ms: seed.max_idle_ms,
       expires_ms: DEFAULT_CURSOR_EXPIRES_MS,
       idle_deadline_ms: seed.now_ms.saturating_add(seed.max_idle_ms),
@@ -128,15 +131,24 @@ impl CursorState {
 
   /// Advances the offset and refreshes the idle deadline.
   pub fn advance(&mut self, offset: usize, now_ms: u64) {
-    self.offset = u64::try_from(offset).unwrap_or(u64::MAX);
+    self.offset = offset as u64;
     self.idle_deadline_ms = now_ms.saturating_add(self.max_idle_ms);
   }
 
   /// Encodes the state row.
-  #[must_use]
-  pub fn encode(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(96);
-    out.push(self.kind.tag());
+  pub fn encode(&self) -> Result<Vec<u8>> {
+    if self.arg_li.len() > MAX_CURSOR_ARG_CNT {
+      return Err(Error::InvalidArg(Box::from(
+        "cursor argument count exceeds limit",
+      )));
+    }
+    if self.param_bag.iter().count() > MAX_CURSOR_PARAM_CNT {
+      return Err(Error::InvalidArg(Box::from(
+        "cursor parameter count exceeds limit",
+      )));
+    }
+    let mut out = WireWriter::with_capacity(96);
+    out.u8(self.kind.tag());
     for value in [
       self.index_version,
       self.offset,
@@ -146,34 +158,34 @@ impl CursorState {
       self.idle_deadline_ms,
       self.expire_at_ms,
     ] {
-      put_u64(&mut out, value);
+      out.u64(value);
     }
-    put_str(&mut out, &self.query);
-    put_u32(
-      &mut out,
-      u32::try_from(self.arg_li.len()).unwrap_or(u32::MAX),
+    out.text(&self.query)?;
+    out.u32(
+      u32::try_from(self.arg_li.len())
+        .map_err(|_| Error::Corrupt(Box::from("cursor argument count overflow")))?,
     );
     for arg in &self.arg_li {
-      put_str(&mut out, arg);
+      out.text(arg)?;
     }
-    put_u32(
-      &mut out,
-      u32::try_from(self.param_bag.iter().count()).unwrap_or(u32::MAX),
+    out.u32(
+      u32::try_from(self.param_bag.iter().count())
+        .map_err(|_| Error::Corrupt(Box::from("cursor parameter count overflow")))?,
     );
     for (name, value) in self.param_bag.iter() {
-      put_str(&mut out, name);
+      out.text(name)?;
       match value {
         ParamValue::Blob(raw) => {
-          out.push(0);
-          put_raw(&mut out, raw);
+          out.u8(0);
+          out.raw(raw)?;
         }
         ParamValue::Text(text) => {
-          out.push(1);
-          put_str(&mut out, text);
+          out.u8(1);
+          out.text(text)?;
         }
       }
     }
-    out
+    Ok(out.buf)
   }
 
   /// Decodes one state row.
@@ -184,17 +196,32 @@ impl CursorState {
     let index_version = reader.u64()?;
     let offset = reader.u64()?;
     let count = reader.u64()?;
+    if count == 0 {
+      return Err(Error::Corrupt(Box::from("cursor count must be positive")));
+    }
     let max_idle_ms = reader.u64()?;
     let expires_ms = reader.u64()?;
     let idle_deadline_ms = reader.u64()?;
     let expire_at_ms = reader.u64()?;
     let query = read_str(&mut reader)?;
-    let arg_cnt = reader.u32()?;
-    let mut arg_li = Vec::with_capacity((arg_cnt as usize).min(reader.remaining()));
+    let raw_arg_cnt = reader.u32()?;
+    let arg_cnt = bounded_cnt(
+      &reader,
+      raw_arg_cnt,
+      MAX_CURSOR_ARG_CNT,
+      "cursor argument count",
+    )?;
+    let mut arg_li = Vec::with_capacity(arg_cnt);
     for _ in 0..arg_cnt {
       arg_li.push(read_str(&mut reader)?);
     }
-    let param_cnt = reader.u32()?;
+    let raw_param_cnt = reader.u32()?;
+    let param_cnt = bounded_cnt(
+      &reader,
+      raw_param_cnt,
+      MAX_CURSOR_PARAM_CNT,
+      "cursor parameter count",
+    )?;
     let mut param_bag = ParamBag::new();
     for _ in 0..param_cnt {
       let name = read_str(&mut reader)?;
@@ -224,12 +251,12 @@ impl CursorState {
   }
 }
 
-/// Current wall-clock milliseconds used by cursor deadlines.
-#[must_use]
-pub fn now_ms() -> u64 {
-  SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |elapsed| {
-      u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-    })
+/// Rejects a count that exceeds its business limit or the remaining payload.
+fn bounded_cnt(reader: &Reader<'_>, raw: u32, max: usize, what: &str) -> Result<usize> {
+  let cnt =
+    usize::try_from(raw).map_err(|_| Error::Corrupt(Box::from(format!("{what} overflow"))))?;
+  if cnt > max || cnt > reader.remaining() {
+    return Err(Error::Corrupt(Box::from(format!("{what} out of range"))));
+  }
+  Ok(cnt)
 }

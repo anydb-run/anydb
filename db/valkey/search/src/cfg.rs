@@ -10,44 +10,26 @@ use anydb_base::IndexId;
 use anydb_fts::{GinConfig, ShardedGin};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, plainto_tsquery, to_tsvector};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
-/// Placeholder index identity accepted by the shared GIN kernel.
+/// Placeholder identity accepted by the shared GIN descriptor.
 ///
-/// The derived `t{phys}_i{index}` prefix is discarded by
-/// [`ShardedGin::with_logical_prefix`], so this value never reaches a
-/// persisted row.
+/// [`ShardedGin::with_prefix`] replaces the derived `t{phys}_i{index}` prefix,
+/// so this value never reaches a persisted row.
 pub(crate) const LOGICAL_TABLE_ID: i64 = i64::MAX;
 
-/// Static identity and tokenizer of one `FT.CREATE` index.
+/// Static tokenizer of one `FT.CREATE` index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchCfg {
   /// Multilingual tokenizer.
   pub tokenizer: TsConfig,
 }
 
-impl Default for SearchCfg {
-  fn default() -> Self {
-    Self {
-      tokenizer: TsConfig::Simple,
-    }
-  }
-}
-
 impl SearchCfg {
-  /// Starts a configuration with the simple tokenizer.
+  /// Builds one configuration with the given tokenizer.
   #[inline]
   #[must_use]
-  pub const fn new() -> Self {
-    Self {
-      tokenizer: TsConfig::Simple,
-    }
-  }
-
-  /// Selects one field tokenizer while keeping the configuration.
-  #[inline]
-  #[must_use]
-  pub const fn with_tokenizer(self, tokenizer: TsConfig) -> Self {
+  pub const fn new(tokenizer: TsConfig) -> Self {
     Self { tokenizer }
   }
 
@@ -55,7 +37,7 @@ impl SearchCfg {
   pub fn gin(self, logical_prefix: Vec<u8>) -> Result<ShardedGin> {
     let cfg =
       GinConfig::new(LOGICAL_TABLE_ID, IndexId::new(0), None).with_tokenizer(self.tokenizer);
-    Ok(ShardedGin::new(cfg)?.with_logical_prefix(logical_prefix)?)
+    ShardedGin::with_prefix(cfg, logical_prefix).map_err(Error::from)
   }
 }
 

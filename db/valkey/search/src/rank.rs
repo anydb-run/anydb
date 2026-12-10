@@ -5,11 +5,12 @@
 //! average field length is read from an O(1) statistics row, so a query never
 //! recomputes the vocabulary-wide average per hit.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::hash_map::Entry;
 
 use anydb_base::TimeoutBudget;
 use anydb_fts_core::TsVector;
 use anydb_kv::{KvClient, TiKvTxn};
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
   error::{Error, Result},
@@ -20,7 +21,7 @@ use crate::{
 };
 
 /// Document frequency keyed by field and term (or prefix).
-type DfMap = BTreeMap<(u32, Box<str>), u32>;
+type DfMap = HashMap<(u32, Box<str>), u32>;
 
 /// Text scoring model selected by `SCORER`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -72,19 +73,19 @@ pub(crate) async fn score_node_li<B: KvClient + Clone + 'static>(
   node_li: &[u64],
   mode: ScoringMode,
   budget: TimeoutBudget,
-) -> Result<BTreeMap<u64, f64>> {
+) -> Result<HashMap<u64, f64>> {
   if leaf_li.is_empty() || node_li.is_empty() {
-    return Ok(BTreeMap::new());
+    return Ok(HashMap::new());
   }
   let (doc_cnt, _) = index.index_stat(txn).await?;
   let field_id_li = used_field_li(leaf_li);
-  let mut field_stat_map: BTreeMap<u32, FieldStat> = BTreeMap::new();
+  let mut field_stat_map: HashMap<u32, FieldStat> = HashMap::new();
   for field_id in &field_id_li {
     field_stat_map.insert(*field_id, index.field_stat(txn, *field_id).await?);
   }
   let doc_vector_map = load_doc_vector_map(index, txn, &field_id_li, node_li).await?;
   let df_map = document_freq_map(index, txn, leaf_li, budget).await?;
-  let mut out = BTreeMap::new();
+  let mut out = HashMap::with_capacity(node_li.len());
   for &node_id in node_li {
     let mut total = 0.0_f64;
     for leaf in leaf_li {
@@ -126,8 +127,8 @@ async fn load_doc_vector_map<B: KvClient + Clone + 'static>(
   txn: &mut TiKvTxn<B>,
   field_id_li: &[u32],
   node_li: &[u64],
-) -> Result<BTreeMap<(u32, u64), TsVector>> {
-  let mut out = BTreeMap::new();
+) -> Result<HashMap<(u32, u64), TsVector>> {
+  let mut out = HashMap::with_capacity(node_li.len());
   for field_id in field_id_li {
     let spec = index
       .schema()
@@ -157,7 +158,7 @@ async fn document_freq_map<B: KvClient + Clone + 'static>(
   leaf_li: &[TextLeaf],
   budget: TimeoutBudget,
 ) -> Result<DfMap> {
-  let mut out = BTreeMap::new();
+  let mut out = HashMap::new();
   for leaf in leaf_li {
     for field_id in &leaf.field_id_li {
       let spec = index
@@ -171,12 +172,18 @@ async fn document_freq_map<B: KvClient + Clone + 'static>(
         && let Entry::Vacant(entry) = out.entry((*field_id, prefix.clone()))
       {
         let len = gin.prefix_doc_set(&mut store, prefix, budget).await?.len();
-        entry.insert(u32::try_from(len).unwrap_or(u32::MAX));
+        entry.insert(
+          u32::try_from(len)
+            .map_err(|_| Error::Corrupt(Box::from("document frequency overflow")))?,
+        );
       }
       for term in &leaf.term_li {
         if let Entry::Vacant(entry) = out.entry((*field_id, term.clone())) {
           let len = gin.lexeme_doc_set(&mut store, term, budget).await?.len();
-          entry.insert(u32::try_from(len).unwrap_or(u32::MAX));
+          entry.insert(
+            u32::try_from(len)
+              .map_err(|_| Error::Corrupt(Box::from("document frequency overflow")))?,
+          );
         }
       }
     }
@@ -206,8 +213,7 @@ fn score_field(
     let mut term_freq = 0_u64;
     for lexeme in vector.lexeme_li() {
       if lexeme.text().starts_with(prefix.as_ref()) {
-        term_freq =
-          term_freq.saturating_add(u64::try_from(lexeme.position_cnt()).unwrap_or(u64::MAX));
+        term_freq = term_freq.saturating_add(lexeme.position_cnt() as u64);
       }
     }
     if term_freq > 0 {
@@ -226,9 +232,7 @@ fn score_field(
       .lexeme_li()
       .iter()
       .find(|lexeme| lexeme.text() == term.as_ref())
-      .map_or(0, |lexeme| {
-        u64::try_from(lexeme.position_cnt()).unwrap_or(u64::MAX)
-      });
+      .map_or(0, |lexeme| lexeme.position_cnt() as u64);
     if term_freq == 0 {
       continue;
     }
@@ -252,11 +256,7 @@ fn doc_len(vector: &TsVector) -> u64 {
   vector
     .lexeme_li()
     .iter()
-    .map(|lexeme| {
-      u64::try_from(lexeme.position_cnt())
-        .unwrap_or(u64::MAX)
-        .max(1)
-    })
+    .map(|lexeme| (lexeme.position_cnt() as u64).max(1))
     .sum()
 }
 

@@ -201,20 +201,26 @@ impl SearchOption {
         let max = next_arg(arg_li, &mut pos, "FILTER max")?;
         opt.filter_li.push(NumericFilter {
           field: Box::from(field),
-          min: parse_filter_bound(min),
-          max: parse_filter_bound(max),
+          min: Some(parse_filter_bound(min)?),
+          max: Some(parse_filter_bound(max)?),
         });
       } else if arg.eq_ignore_ascii_case("WITHCURSOR") {
         opt.with_cursor = true;
         while let Some(token) = arg_li.get(pos) {
           if token.eq_ignore_ascii_case("COUNT") {
             pos += 1;
-            opt.cursor_count = parse_usize(next_arg(arg_li, &mut pos, "COUNT")?, "COUNT")?.max(1);
+            let count = parse_usize(next_arg(arg_li, &mut pos, "COUNT")?, "COUNT")?;
+            if count == 0 {
+              return Err(Error::InvalidArg(Box::from("COUNT must be positive")));
+            }
+            opt.cursor_count = count;
           } else if token.eq_ignore_ascii_case("MAXIDLE") {
             pos += 1;
-            opt.max_idle_ms =
-              u64::try_from(parse_usize(next_arg(arg_li, &mut pos, "MAXIDLE")?, "MAXIDLE")?.max(1))
-                .unwrap_or(u64::MAX);
+            let max_idle = parse_u64(next_arg(arg_li, &mut pos, "MAXIDLE")?, "MAXIDLE")?;
+            if max_idle == 0 {
+              return Err(Error::InvalidArg(Box::from("MAXIDLE must be positive")));
+            }
+            opt.max_idle_ms = max_idle;
           } else {
             break;
           }
@@ -353,7 +359,13 @@ fn parse_usize(raw: &str, what: &str) -> Result<usize> {
     .map_err(|_| Error::InvalidArg(Box::from(format!("invalid {what}"))))
 }
 
-fn parse_filter_bound(raw: &str) -> Option<Bound> {
+fn parse_u64(raw: &str, what: &str) -> Result<u64> {
+  raw
+    .parse::<u64>()
+    .map_err(|_| Error::InvalidArg(Box::from(format!("invalid {what}"))))
+}
+
+fn parse_filter_bound(raw: &str) -> Result<Bound> {
   let (raw, inclusive) = match raw.strip_prefix('(') {
     Some(rest) => (rest, false),
     None => (raw, true),
@@ -361,9 +373,14 @@ fn parse_filter_bound(raw: &str) -> Option<Bound> {
   let value = match raw {
     "-inf" => f64::NEG_INFINITY,
     "+inf" | "inf" => f64::INFINITY,
-    _ => raw.parse::<f64>().ok()?,
+    _ => raw
+      .parse::<f64>()
+      .map_err(|_| Error::InvalidArg(Box::from("FILTER bound")))?,
   };
-  Some(Bound { value, inclusive })
+  if value.is_nan() {
+    return Err(Error::InvalidArg(Box::from("FILTER bound")));
+  }
+  Ok(Bound { value, inclusive })
 }
 
 fn is_option(raw: &str) -> bool {

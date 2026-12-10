@@ -1,10 +1,37 @@
 mod common;
 
-use std::{thread::sleep, time::Duration};
-
 use anydb_fts_core::TsConfig;
-use anydb_valkey_search::{CursorReply, Document, Error, IndexSchema, ParamBag, SearchReply};
-use common::{Fixture, block_on};
+use anydb_valkey_search::{
+  CursorKind, CursorReply, CursorSeed, CursorState, Document, Error, IndexSchema, ParamBag,
+  SearchIndex, SearchReply,
+};
+use common::{Fixture, begin, block_on};
+
+/// Seeds one cursor row directly so a test can control its deadline.
+fn seed_cursor(
+  fixture: &Fixture,
+  index: &SearchIndex,
+  cursor_id: u64,
+  offset: usize,
+  now_ms: u64,
+) -> u64 {
+  let state = CursorState::open(CursorSeed {
+    kind: CursorKind::Search,
+    index_version: index.index_version(),
+    offset,
+    count: 2,
+    max_idle_ms: 1,
+    query: "*",
+    arg_li: &["SORTBY", "year", "ASC"],
+    param_bag: ParamBag::new(),
+    now_ms,
+  });
+  let key = index.key().cursor_key(index.index_id(), cursor_id);
+  let mut txn = begin(fixture);
+  txn.put(&key, &state.encode().unwrap()).unwrap();
+  block_on(txn.commit()).unwrap();
+  cursor_id
+}
 
 fn schema() -> IndexSchema {
   let mut schema = IndexSchema::new("idx", TsConfig::Simple).unwrap();
@@ -124,31 +151,80 @@ fn cursor_idle_timeout_removes_the_state() {
   open(&fixture);
   let engine = fixture.engine();
   block_on(async {
-    let first = engine
-      .ft_search(
-        "idx",
-        "*",
-        &[
-          "SORTBY",
-          "year",
-          "ASC",
-          "WITHCURSOR",
-          "COUNT",
-          "2",
-          "MAXIDLE",
-          "1",
-        ],
-        &ParamBag::new(),
-      )
-      .await
-      .unwrap();
-    let cursor = first.cursor.unwrap();
-    sleep(Duration::from_millis(20));
+    let index = engine.index("idx").await.unwrap();
+    let cursor = seed_cursor(&fixture, &index, 7, 1, 0);
     assert!(matches!(
       engine.ft_cursor_read("idx", cursor, 2).await,
       Err(Error::CursorMissing(_))
     ));
     assert!(!engine.ft_cursor_del("idx", cursor).await.unwrap());
+  });
+}
+
+#[test]
+fn cursor_expiry_follows_the_pd_tso_clock() {
+  let fixture = Fixture::new();
+  open(&fixture);
+  let engine = fixture.engine();
+  block_on(async {
+    let index = engine.index("idx").await.unwrap();
+    // A deadline above the mock PD physical clock stays alive, which would be
+    // impossible if the local wall clock drove the expiry check.
+    let live = seed_cursor(&fixture, &index, 11, 1, 2_000_000);
+    let CursorReply::Search(reply) = engine.ft_cursor_read("idx", live, 2).await.unwrap() else {
+      panic!("expected search cursor");
+    };
+    assert_eq!(reply.hit_li.len(), 2);
+    // A deadline below the PD physical clock is expired.
+    let dead = seed_cursor(&fixture, &index, 12, 1, 0);
+    assert!(matches!(
+      engine.ft_cursor_read("idx", dead, 2).await,
+      Err(Error::CursorMissing(_))
+    ));
+  });
+}
+
+#[test]
+fn corrupt_cursor_state_is_rejected() {
+  let fixture = Fixture::new();
+  open(&fixture);
+  let engine = fixture.engine();
+  block_on(async {
+    let index = engine.index("idx").await.unwrap();
+    let cursor_id = 9;
+    let key = index.key().cursor_key(index.index_id(), cursor_id);
+    let mut txn = begin(&fixture);
+    txn.put(&key, b"broken").unwrap();
+    txn.commit().await.unwrap();
+    assert!(matches!(
+      engine.ft_cursor_read("idx", cursor_id, 2).await,
+      Err(Error::Corrupt(_))
+    ));
+  });
+}
+
+#[test]
+fn zero_cursor_count_is_rejected() {
+  let fixture = Fixture::new();
+  open(&fixture);
+  let engine = fixture.engine();
+  block_on(async {
+    assert!(matches!(
+      engine.ft_cursor_read_arg(&["idx", "1", "COUNT", "0"]).await,
+      Err(Error::InvalidArg(_))
+    ));
+    assert!(matches!(
+      engine
+        .ft_search("idx", "*", &["WITHCURSOR", "COUNT", "0"], &ParamBag::new())
+        .await,
+      Err(Error::InvalidArg(_))
+    ));
+    assert!(matches!(
+      engine
+        .ft_aggregate("idx", "*", &["WITHCURSOR", "COUNT", "0"])
+        .await,
+      Err(Error::AggregateSyntax(_))
+    ));
   });
 }
 

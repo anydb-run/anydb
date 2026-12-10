@@ -48,7 +48,9 @@ pub use aggregate::{
   AggPipeline, AggRow, AggStage, AggregateReply, ReduceFunc, ReduceSpec, aggregate,
 };
 pub use cfg::{SearchCfg, document_vector, parse_query};
-pub use cursor::{DEFAULT_CURSOR_EXPIRES_MS, DEFAULT_CURSOR_MAX_IDLE_MS};
+pub use cursor::{
+  CursorKind, CursorSeed, CursorState, DEFAULT_CURSOR_EXPIRES_MS, DEFAULT_CURSOR_MAX_IDLE_MS,
+};
 pub use document::{Document, FieldValue};
 pub use engine::{CursorReply, IndexInfo, SearchEngine};
 pub use error::{Error, Result};

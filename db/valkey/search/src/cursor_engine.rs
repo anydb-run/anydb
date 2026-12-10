@@ -1,22 +1,23 @@
 //! Bounded `WITHCURSOR` pagination for search and aggregate replies.
 //!
-//! The first call stores only the query, the option tail and the next offset.
-//! Every later read re-executes at most one page, advances the offset and
-//! refreshes the idle deadline; the remaining results are never serialized or
-//! rewritten.
+//! The first call stores only the query, the option tail and the next offset in
+//! the same transaction that serves the first page. Every later read re-executes
+//! at most one page, advances the offset and refreshes the idle deadline; the
+//! remaining results are never serialized or rewritten.
 
-use anydb_base::TimeoutBudget;
-use anydb_kv::KvClient;
+use anydb_base::{TimeoutBudget, tso_physical_ms};
+use anydb_kv::{KvClient, TiKvTxn};
 
 use crate::{
-  aggregate::{AggPipeline, AggregateReply, aggregate},
+  aggregate::{AggPipeline, AggregateReply, aggregate_page},
   cmd::{CURSOR_COUNT_DEFAULT, cursor_arg, parse_cursor},
-  cursor::{CursorKind, CursorSeed, CursorState, now_ms},
+  cursor::{CursorKind, CursorSeed, CursorState},
   engine::{CursorReply, SearchEngine},
   error::{Error, Result},
   index::SearchIndex,
   option::{Limit, SearchOption},
   param::ParamBag,
+  record::IndexRecord,
   search::{SearchReply, search},
 };
 
@@ -33,7 +34,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     if !opt.with_cursor {
       return self.search(name, raw, &opt, param_bag).await;
     }
-    let count = opt.cursor_count.max(1);
+    let count = opt.cursor_count;
     let max_idle_ms = opt.max_idle_ms;
     opt.with_cursor = false;
     opt.limit = Limit {
@@ -61,9 +62,10 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
         query: raw,
         arg_li: opt_arg_li,
         param_bag: param_bag.clone(),
-        now_ms: now_ms(),
+        now_ms: tso_physical_ms(txn.start_ts()),
       });
-      reply.cursor = self.store_cursor(&index, &state).await?;
+      reply.cursor = Some(self.store_cursor(&mut txn, &index, &state).await?);
+      txn.commit().await?;
     }
     Ok(reply)
   }
@@ -79,13 +81,24 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     if !pipeline.with_cursor {
       return self.aggregate(name, raw, &pipeline).await;
     }
-    let count = pipeline.cursor_count.max(1);
+    let count = pipeline.cursor_count;
     let max_idle_ms = pipeline.max_idle_ms;
     let mut txn = self.begin().await?;
     let index = self.load_in_txn(&mut txn, name).await?;
-    let mut reply = aggregate(&index, &mut txn, raw, &pipeline, TimeoutBudget::empty()).await?;
-    if reply.row_li.len() > count {
-      reply.row_li.truncate(count);
+    let (row_li, total) = aggregate_page(
+      &index,
+      &mut txn,
+      raw,
+      &pipeline,
+      Some(Limit {
+        offset: 0,
+        num: count,
+      }),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    let mut cursor = None;
+    if total > count {
       let state = CursorState::open(CursorSeed {
         kind: CursorKind::Aggregate,
         index_version: index.index_version(),
@@ -95,11 +108,12 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
         query: raw,
         arg_li,
         param_bag: ParamBag::new(),
-        now_ms: now_ms(),
+        now_ms: tso_physical_ms(txn.start_ts()),
       });
-      reply.cursor = self.store_cursor(&index, &state).await?;
+      cursor = Some(self.store_cursor(&mut txn, &index, &state).await?);
+      txn.commit().await?;
     }
-    Ok(reply)
+    Ok(AggregateReply { row_li, cursor })
   }
 
   /// `FT.CURSOR READ`.
@@ -119,18 +133,20 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       .await?
       .ok_or_else(|| Error::CursorMissing(Box::from(cursor_id.to_string())))?;
     let mut state = CursorState::decode(&raw)?;
-    let now = now_ms();
-    if state.index_version != index.index_version() || state.expired(now) {
+    let now = tso_physical_ms(txn.start_ts());
+    if state.expired(now) {
       txn.delete(&key)?;
       txn.commit().await?;
       return Err(Error::CursorMissing(Box::from(cursor_id.to_string())));
     }
     let count = if count == CURSOR_COUNT_DEFAULT {
-      usize::try_from(state.count).unwrap_or(1).max(1)
+      usize::try_from(state.count)
+        .map_err(|_| Error::Corrupt(Box::from("cursor count overflow")))?
     } else {
-      count.max(1)
+      count
     };
-    let offset = usize::try_from(state.offset).unwrap_or(usize::MAX);
+    let offset = usize::try_from(state.offset)
+      .map_err(|_| Error::Corrupt(Box::from("cursor offset overflow")))?;
     match state.kind {
       CursorKind::Search => {
         let arg_li: Vec<&str> = state.arg_li.iter().map(|arg| arg.as_ref()).collect();
@@ -153,7 +169,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
           txn.delete(&key)?;
         } else {
           state.advance(next, now);
-          txn.put(&key, &state.encode())?;
+          txn.put(&key, &state.encode()?)?;
         }
         txn.commit().await?;
         Ok(CursorReply::Search(SearchReply {
@@ -165,23 +181,22 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       CursorKind::Aggregate => {
         let arg_li: Vec<&str> = state.arg_li.iter().map(|arg| arg.as_ref()).collect();
         let pipeline = AggPipeline::parse(&arg_li)?;
-        let reply = aggregate(
+        let (row_li, total) = aggregate_page(
           &index,
           &mut txn,
           &state.query,
           &pipeline,
+          Some(Limit { offset, num: count }),
           TimeoutBudget::empty(),
         )
         .await?;
-        let total = reply.row_li.len();
-        let row_li: Vec<_> = reply.row_li.into_iter().skip(offset).take(count).collect();
         let next = offset.saturating_add(row_li.len());
         let exhausted = row_li.len() < count || next >= total;
         if exhausted {
           txn.delete(&key)?;
         } else {
           state.advance(next, now);
-          txn.put(&key, &state.encode())?;
+          txn.put(&key, &state.encode()?)?;
         }
         txn.commit().await?;
         Ok(CursorReply::Aggregate(AggregateReply {
@@ -217,14 +232,27 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     }
   }
 
-  async fn store_cursor(&self, index: &SearchIndex, state: &CursorState) -> Result<Option<u64>> {
-    let cursor_id = self.backend.tso().await?;
-    let mut txn = self.begin().await?;
-    txn.put(
-      &index.key().cursor_key(index.index_id(), cursor_id),
-      &state.encode(),
-    )?;
-    txn.commit().await?;
-    Ok(Some(cursor_id))
+  /// Writes one cursor row in the transaction that served its first page.
+  async fn store_cursor(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    index: &SearchIndex,
+    state: &CursorState,
+  ) -> Result<u64> {
+    let record_key = self.key().record_key(index.schema().name.as_ref())?;
+    let raw = txn
+      .get(&record_key)
+      .await?
+      .ok_or_else(|| Error::IndexMissing(index.schema().name.clone()))?;
+    let record = IndexRecord::decode(&raw)?;
+    if record.index_version != index.index_version() {
+      return Err(Error::Corrupt(Box::from(
+        "index version changed while opening a cursor",
+      )));
+    }
+    let cursor_id = txn.start_ts();
+    let key = index.key().cursor_key(index.index_id(), cursor_id);
+    txn.put(&key, &state.encode()?)?;
+    Ok(cursor_id)
   }
 }

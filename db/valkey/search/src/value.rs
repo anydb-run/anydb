@@ -1,6 +1,11 @@
 //! Aggregate scalar value with a deterministic total order.
 
-use core::cmp::Ordering;
+use core::{
+  cmp::Ordering,
+  hash::{Hash, Hasher},
+};
+
+use crate::codec::norm_float;
 
 /// One aggregate scalar.
 #[derive(Debug, Clone, PartialEq)]
@@ -14,6 +19,22 @@ pub enum AggValue {
 }
 
 impl Eq for AggValue {}
+
+impl Hash for AggValue {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    match self {
+      Self::Null => state.write_u8(0),
+      Self::Number(value) => {
+        state.write_u8(1);
+        norm_float(*value).to_bits().hash(state);
+      }
+      Self::Text(value) => {
+        state.write_u8(2);
+        value.hash(state);
+      }
+    }
+  }
+}
 
 impl PartialOrd for AggValue {
   fn partial_cmp(&self, other: &Self) -> Option<Ordering> {

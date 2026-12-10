@@ -4,7 +4,8 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_kv::{TiKvTxn, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_search::SearchEngine;
 use anydb_valkey_store::ValkeyKeyspace;
@@ -17,6 +18,15 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
       return value;
     }
   }
+}
+
+pub fn begin(fixture: &Fixture) -> TiKvTxn<MockTiKvClient> {
+  block_on(TiKvTxn::begin(
+    fixture.client(),
+    TxnCfg::optimistic(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap()
 }
 
 pub fn tenant() -> TenantId {
@@ -88,4 +98,6 @@ fn helper_wiring_is_alive() {
   assert_eq!(block_on(scoped.ft_list()).unwrap().len(), 0);
   assert_eq!(fixture.physical(b"x"), fixture.keyspace.pack(b"x"));
   assert!(fixture.key_li().is_empty());
+  let txn = begin(&fixture);
+  assert!(block_on(txn.get(b"wiring")).unwrap().is_none());
 }

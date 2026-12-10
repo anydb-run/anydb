@@ -185,7 +185,11 @@ fn indexes_and_removes_documents() {
     let remaining = engine.ft_info("idx").await.unwrap();
     assert_eq!(remaining.doc_cnt, 1);
     assert_eq!(remaining.row_cnt, 1);
-    engine.ft_dropindex(&["idx", "DD"]).await.unwrap();
+    assert!(matches!(
+      engine.ft_dropindex(&["idx", "DD"]).await,
+      Err(Error::Unsupported(_))
+    ));
+    engine.ft_dropindex(&["idx"]).await.unwrap();
     assert!(matches!(
       engine.ft_info("idx").await,
       Err(Error::IndexMissing(_))

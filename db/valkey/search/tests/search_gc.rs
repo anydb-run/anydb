@@ -2,9 +2,9 @@ mod common;
 
 use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
-use anydb_valkey_search::{Document, IndexSchema, VectorAlgo};
+use anydb_valkey_search::{Document, IndexSchema, ParamBag, VectorAlgo};
 use anydb_valkey_store::{GcTask, ValkeyStore, version_end, version_start};
-use common::{Fixture, block_on, db, tenant};
+use common::{Fixture, begin, block_on, db, tenant};
 
 fn schema() -> IndexSchema {
   let mut schema = IndexSchema::new("idx", TsConfig::Simple).unwrap();
@@ -53,8 +53,8 @@ fn drop_index_enqueues_one_version_task_and_drain_reclaims_it() {
     let index = engine.index("idx").await.unwrap();
     let keep = engine.index("keep").await.unwrap();
     let version = index.index_version();
-    let record_key = fixture.physical(&engine.key().record_key("idx"));
-    let keep_record = fixture.physical(&engine.key().record_key("keep"));
+    let record_key = fixture.physical(&engine.key().record_key("idx").unwrap());
+    let keep_record = fixture.physical(&engine.key().record_key("keep").unwrap());
     let schema_gen = fixture.physical(&engine.key().schema_gen_key());
     let drop_begin = fixture.physical(&version_start(tenant(), db(), version));
     let drop_end = fixture.physical(&version_end(tenant(), db(), version));
@@ -65,8 +65,8 @@ fn drop_index_enqueues_one_version_task_and_drain_reclaims_it() {
 
     let scan_before = fixture.cluster.scan_call_cnt();
     engine.ft_dropindex(&["idx"]).await.unwrap();
-    // The foreground pass only scans the alias table; it never walks the data
-    // rows of the dropped index.
+    // The foreground pass reads only the record and its bounded alias list; it
+    // never scans the data rows of the dropped index.
     assert!(fixture.cluster.scan_call_cnt().saturating_sub(scan_before) <= 2);
     assert!(engine.ft_info("idx").await.is_err());
     assert!(value(&fixture, &record_key).is_none());
@@ -98,5 +98,64 @@ fn drop_index_enqueues_one_version_task_and_drain_reclaims_it() {
         .total,
       6
     );
+  });
+}
+
+#[test]
+fn gc_grace_window_protects_then_reclaims_alias_and_cursor() {
+  let fixture = Fixture::new();
+  let engine = fixture.engine();
+  block_on(async {
+    engine.create_index(keep_schema()).await.unwrap();
+    engine.ft_aliasadd("alias", "keep").await.unwrap();
+    for doc_id in 1..=3_u64 {
+      let doc = Document::new(doc_id, &format!("doc:{doc_id}")).text("title", "grace row");
+      engine.add_document("keep", doc).await.unwrap();
+    }
+    let index = engine.index("alias").await.unwrap();
+    let version = index.index_version();
+    let alias_key = fixture.physical(&engine.key().alias_key("alias").unwrap());
+    let first = engine
+      .ft_search(
+        "alias",
+        "*",
+        &["WITHCURSOR", "COUNT", "1"],
+        &ParamBag::new(),
+      )
+      .await
+      .unwrap();
+    let cursor = first.cursor.unwrap();
+    let cursor_key = fixture.physical(&index.key().cursor_key(index.index_id(), cursor));
+    assert!(value(&fixture, &cursor_key).is_some());
+
+    engine.ft_dropindex(&["alias"]).await.unwrap();
+    // The record and its aliases disappear in the foreground.
+    assert!(value(&fixture, &alias_key).is_none());
+    // Cursor rows live under the index version and wait for the GC drain.
+    assert!(value(&fixture, &cursor_key).is_some());
+
+    let store =
+      ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), tenant(), db()).unwrap();
+    let task = GcTask::new(tenant(), db(), version, 0);
+    let task_key = fixture.physical(&task.key());
+    // Inside the real TSO grace window the version stays intact.
+    let drain = block_on(store.drain_gc(8)).unwrap();
+    assert_eq!(drain.task_cnt, 0);
+    assert!(value(&fixture, &task_key).is_some());
+    assert!(value(&fixture, &cursor_key).is_some());
+
+    // Age the task past GC_GRACE_MS; the next drain reclaims the version.
+    let mut txn = begin(&fixture);
+    txn
+      .put(
+        &task.key(),
+        &GcTask::new(tenant(), db(), version, 1).encode(),
+      )
+      .unwrap();
+    txn.commit().await.unwrap();
+    let drain = block_on(store.drain_gc(8)).unwrap();
+    assert!(drain.task_cnt >= 1);
+    assert!(value(&fixture, &task_key).is_none());
+    assert!(value(&fixture, &cursor_key).is_none());
   });
 }
