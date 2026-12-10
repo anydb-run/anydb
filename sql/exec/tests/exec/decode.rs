@@ -69,17 +69,13 @@ fn select_response_decodes_blob_columns_by_target_type() -> TestResult {
       SqlType::Jsonb,
       SqlType::Jsonb,
       jsonb_bin.as_bytes().to_vec(),
-      OwnedDatum::Jsonb(jsonb_bin.clone().into_bytes()),
+      OwnedDatum::Jsonb(jsonb_bin.clone()),
     ),
     (
       SqlType::Jsonb,
       SqlType::Jsonb,
       b"{\"b\":[1,2]}".to_vec(),
-      OwnedDatum::Jsonb(
-        JsonbDoc::from_json_str("{\"b\":[1,2]}")
-          .expect("jsonb")
-          .into_bytes(),
-      ),
+      OwnedDatum::Jsonb(JsonbDoc::from_json_str("{\"b\":[1,2]}").expect("jsonb")),
     ),
     (
       SqlType::Json,
@@ -280,7 +276,7 @@ fn tikv_dag_decodes_blob_cells_by_target_type() -> TestResult {
             .parse()
             .expect("uuid")
         ),
-        OwnedDatum::Jsonb(jsonb.into_bytes()),
+        OwnedDatum::Jsonb(jsonb),
         OwnedDatum::Text("{\"j\":0}".into()),
         OwnedDatum::Inet("10.0.0.0/8".parse().expect("inet")),
         OwnedDatum::Bytea(vec![7, 7].into()),
@@ -324,7 +320,7 @@ fn tikv_dag_decodes_text_cell_by_target_type() -> TestResult {
       row_li,
       vec![vec![
         OwnedDatum::Text("{\"j\":0}".into()),
-        OwnedDatum::Jsonb(jsonb.into_bytes()),
+        OwnedDatum::Jsonb(jsonb),
         OwnedDatum::Text("plain".into()),
       ]]
     );
@@ -379,7 +375,7 @@ fn tikv_dag_decodes_uint_cell_to_scalar_type() -> TestResult {
         OwnedDatum::Float4(3.0),
         OwnedDatum::Float8(4.0),
         OwnedDatum::Numeric(SqlDecimal::from(5_i128)),
-        OwnedDatum::Jsonb(jsonb.into_bytes()),
+        OwnedDatum::Jsonb(jsonb),
         OwnedDatum::Text("7".into()),
         OwnedDatum::Text("8".into()),
       ]]

@@ -8,7 +8,7 @@ fn estimate_group_row_byte(row: &DataRow, set: &[usize]) -> usize {
       row.get(*col).map_or(0, |value| match value {
         OwnedDatum::Text(text) => text.len(),
         OwnedDatum::Bytea(raw) => raw.len(),
-        OwnedDatum::Jsonb(raw) => raw.len(),
+        OwnedDatum::Jsonb(doc) => doc.as_bytes().len(),
         _ => size_of::<OwnedDatum>(),
       })
     })

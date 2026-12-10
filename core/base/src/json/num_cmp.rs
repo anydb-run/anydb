@@ -6,11 +6,12 @@ use itoa::Buffer;
 
 /// Compares two decimal tokens exactly when [`SqlDecimal`](crate::numeric::SqlDecimal)
 /// cannot represent them.
+///
+/// Both sides come from validated JSON number tokens or from
+/// `SqlDecimal::write_canonical_bytes`, so the parse never fails and no raw
+/// byte fallback is needed.
 pub(super) fn cmp_decimal_text(left: &[u8], right: &[u8]) -> Ordering {
-  match (DecKey::parse(left), DecKey::parse(right)) {
-    (Some(left), Some(right)) => left.cmp(&right),
-    _ => left.cmp(right),
-  }
+  DecKey::parse(left).cmp(&DecKey::parse(right))
 }
 
 /// Appends the canonical equality key of a JSON number token that
@@ -19,13 +20,9 @@ pub(super) fn cmp_decimal_text(left: &[u8], right: &[u8]) -> Ordering {
 /// The `[-]<trimmed_sig>e<exp>` form matches
 /// [`SqlDecimal::write_canonical_bytes`](crate::numeric::SqlDecimal::write_canonical_bytes),
 /// so a value with a huge exponent keys the same as its normalized finite
-/// equivalent. Unparseable tokens keep the raw-bytes fallback.
+/// equivalent.
 pub(super) fn write_canonical_decimal_text(raw: &[u8], out: &mut Vec<u8>) {
-  let Some(key) = DecKey::parse(raw) else {
-    out.push(b'n');
-    out.extend_from_slice(raw);
-    return;
-  };
+  let key = DecKey::parse(raw);
   let DecKey {
     negative,
     zero,
@@ -61,6 +58,8 @@ fn write_dec_exp(exp: &DecExp, out: &mut Vec<u8>) {
 
 /// Largest decimal digit count whose value still fits below `10^37`.
 const SMALL_DIGIT_MAX: usize = 37;
+/// Exclusive upper bound of the exact `i128` representation.
+const SMALL_LIMIT: u128 = 10_u128.pow(SMALL_DIGIT_MAX as u32);
 
 /// Exact decimal exponent.
 ///
@@ -76,6 +75,11 @@ enum DecExp {
 impl DecExp {
   /// Normalizes `value` into the smallest exact representation.
   fn from_i128(value: i128) -> Self {
+    // The magnitude comparison decides `Small` before any decimal digit is
+    // materialized, so the common path performs no heap allocation.
+    if value.unsigned_abs() < SMALL_LIMIT {
+      return Self::Small(value);
+    }
     let (neg, mut mag) = if value < 0 {
       (true, value.unsigned_abs())
     } else {
@@ -89,12 +93,8 @@ impl DecExp {
         break;
       }
     }
-    if digit.len() <= SMALL_DIGIT_MAX {
-      Self::Small(value)
-    } else {
-      digit.reverse();
-      Self::Big { neg, digit }
-    }
+    digit.reverse();
+    Self::Big { neg, digit }
   }
 
   /// Normalizes an unsigned decimal magnitude with a sign.
@@ -267,7 +267,8 @@ struct DecKey {
 }
 
 impl DecKey {
-  fn parse(raw: &[u8]) -> Option<Self> {
+  /// Parses one validated JSON number token or canonical decimal key.
+  fn parse(raw: &[u8]) -> Self {
     let mut idx = 0_usize;
     let negative = match raw.first() {
       Some(b'-') => {
@@ -320,10 +321,6 @@ impl DecKey {
         idx += 1;
       }
     }
-    // A trailing sign, unit or fraction means the token is not one number.
-    if digit.is_empty() || idx != raw.len() {
-      return None;
-    }
     let leading = digit.iter().position(|&d| d != 0).unwrap_or(digit.len());
     let zero = leading == digit.len();
     if !zero {
@@ -344,12 +341,12 @@ impl DecKey {
     // `int_digit` and `leading` never exceed the token length, so the
     // adjustment cannot overflow `i128`.
     let delta = int_digit as i128 - leading as i128;
-    Some(Self {
+    Self {
       negative: negative && !zero,
       zero,
       point: exp.add_delta(delta),
       digit,
-    })
+    }
   }
 }
 

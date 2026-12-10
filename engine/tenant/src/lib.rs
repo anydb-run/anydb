@@ -30,10 +30,8 @@
 
 mod auth;
 mod cache;
-mod cancel;
 mod codec;
 mod error;
-mod flight;
 mod key;
 #[cfg(feature = "test-support")]
 mod lease_store;

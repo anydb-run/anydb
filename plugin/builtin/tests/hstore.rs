@@ -4,8 +4,7 @@ use core::slice::from_ref;
 use std::rc::Rc;
 
 use anydb_base::{
-  JsonbDoc, OwnedDatum, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_SYNTAX_ERROR, SqlArray,
-  SqlArrayBuilder, SqlType,
+  OwnedDatum, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_SYNTAX_ERROR, SqlArray, SqlArrayBuilder, SqlType,
 };
 /// PostgreSQL `null_value_not_allowed`.
 const SQLSTATE_NULL_VALUE_NOT_ALLOWED: &str = "22004";
@@ -63,7 +62,7 @@ fn array(value_li: &[Option<&str>]) -> OwnedDatum {
 
 fn jsonb_text(datum: OwnedDatum) -> String {
   match datum {
-    OwnedDatum::Jsonb(raw) => JsonbDoc::from_raw_bytes(raw).unwrap().to_json_string(),
+    OwnedDatum::Jsonb(doc) => doc.to_json_string(),
     _ => panic!("expected jsonb datum"),
   }
 }

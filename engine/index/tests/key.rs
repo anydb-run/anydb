@@ -2,7 +2,7 @@
 
 use std::error;
 
-use anydb_base::{ColId, Datum, IndexId, OwnedDatum, ScopeId, TenantId};
+use anydb_base::{ColId, Datum, IndexId, JsonbDoc, OwnedDatum, ScopeId, TenantId};
 use anydb_index::{
   Error, Handle, INDEX_INT_HANDLE_LEN, IndexEntry, IndexSpec, Row, decode_index_tail,
   decode_unique_value, encode_unique_value,
@@ -147,9 +147,12 @@ fn numeric_inet_and_jsonb_keys_are_ordered_and_canonical() -> TestResult {
   assert!(inet("10.0.0.0/8") < inet("10.1.0.0/16"));
   assert!(inet("10.0.0.1/8") < inet("10.0.0.0/32"));
 
-  let jsonb = |text: &'static [u8]| key(Datum::Jsonb(text).into_owned()).unwrap();
-  assert_eq!(jsonb(b"{\"a\":1}"), jsonb(b"{\"a\":1}"));
-  assert_ne!(jsonb(b"{\"a\":1}"), jsonb(b"{\"a\":2}"));
+  let jsonb = |text: &str| {
+    let doc = JsonbDoc::from_json_str(text).unwrap();
+    key(Datum::Jsonb(doc.as_ref()).into_owned()).unwrap()
+  };
+  assert_eq!(jsonb(r#"{"a":1}"#), jsonb(r#"{"a":1}"#));
+  assert_ne!(jsonb(r#"{"a":1}"#), jsonb(r#"{"a":2}"#));
   Ok(())
 }
 

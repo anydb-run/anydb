@@ -13,7 +13,7 @@ mod support;
 
 use std::str::FromStr;
 
-use anydb_base::{ColId, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType};
+use anydb_base::{ColId, JsonbDoc, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType};
 use anydb_trigger::{
   Event, EventSet, Level, ReplRole, RowImage, SpillHandle, Timing, TransitionBuffer,
   TransitionCapture, TriggerSet,
@@ -219,7 +219,7 @@ fn transition_segment_round_trips_every_scalar() {
     }),
     OwnedDatum::Vector(vec![1.5, -2.5]),
     OwnedDatum::Oid(42),
-    OwnedDatum::Jsonb(LocalHipByt::from(&br#"{"a":1}"#[..])),
+    OwnedDatum::Jsonb(JsonbDoc::from_json_str(r#"{"a":1}"#).unwrap()),
     OwnedDatum::Inet("10.0.0.0/8".parse().unwrap()),
     OwnedDatum::Numeric(SqlDecimal::from_str("1.25").unwrap()),
   ]);

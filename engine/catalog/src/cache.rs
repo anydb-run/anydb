@@ -1,11 +1,11 @@
 //! Per-core bounded LRU metadata cache and cross-core invalidation.
 //!
-//! The cache is a fixed-capacity intrusive list over `hio_slab::Slab` plus an
-//! `ihash` index, so a hit, an insert and an eviction are O(1) and allocate
-//! nothing once the capacity is reached. A reclaim hook returns half of the
-//! slots when the executor is idle or shutting down. Containers start small and
-//! grow lazily up to the configured bound instead of pre-allocating megabytes
-//! for an idle core.
+//! The cache is a fixed-capacity intrusive list over a compact slot table plus
+//! a `hashbrown` index, so a hit, an insert and an eviction are O(1) and
+//! allocate nothing once the capacity is reached. A reclaim hook returns half
+//! of the slots when the executor is idle or shutting down. Containers start
+//! small and grow lazily up to the configured bound instead of pre-allocating
+//! megabytes for an idle core.
 //!
 //! Invalidation travels as a plain `Copy` POD with no `Arc`, atomic or
 //! thread-local storage, which keeps every SQL worker core single-owner.
@@ -15,20 +15,19 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{DatabaseId, KeyRange, TableId, TenantId};
+use anydb_base::{BoundedLru, DatabaseId, KeyRange, TableId, TenantId};
 use anydb_kv::CdcEvent;
 use hipstr::LocalHipStr;
 use ihash::HashMap;
 
 use crate::{
-  error::Result,
+  error::{Error, Result},
   key::{
     META_OBJECT_TABLE_END, SYS_META_DB, SYS_META_OBJ, SYS_META_OID, SYS_META_SCHEMA, SYS_META_VIEW,
     SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, is_meta_table, meta_stream_range, parse_db_key,
     parse_meta_object_key, parse_obj_key, parse_oid_db_key, parse_schema_key, parse_schema_ver_key,
     table_id_of,
   },
-  lru::BoundedLru,
   model::{ObjHeader, SchemaDiff, TableExtList, TableKey, TableMeta},
 };
 
@@ -188,7 +187,7 @@ impl CatalogCache {
   /// Creates a cache with the given entry capacity.
   pub fn new(cap: usize) -> Result<Self> {
     Ok(Self {
-      entry: BoundedLru::new(cap)?,
+      entry: BoundedLru::with_reclaim(cap).map_err(|_| Error::Capacity { cap })?,
       epoch_tick: Cell::new(0),
       global_floor: Cell::new(0),
       min_epoch: RefCell::new(HashMap::default()),

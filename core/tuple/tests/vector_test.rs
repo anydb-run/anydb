@@ -30,9 +30,11 @@ fn layout_matches_tikv() -> TestResult {
 
   let empty_raw: &[u8] = &[];
   let mut empty_cursor = empty_raw;
-  let empty_ref = VectorFloat32Ref::decode(&mut empty_cursor)?;
-  assert!(empty_ref.is_empty());
-  assert!(empty_ref.as_raw().is_empty());
+  assert!(matches!(
+    VectorFloat32Ref::decode(&mut empty_cursor),
+    Err(Error::UnexpectedEof("vector dimension"))
+  ));
+  assert_eq!(empty_cursor, empty_raw);
   Ok(())
 }
 

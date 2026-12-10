@@ -448,7 +448,8 @@ fn decoded_row_byte(row: &DataRow) -> usize {
 fn datum_heap_byte(value: &OwnedDatum) -> usize {
   match value {
     OwnedDatum::Text(text) => text.len(),
-    OwnedDatum::Bytea(raw) | OwnedDatum::Jsonb(raw) => raw.len(),
+    OwnedDatum::Bytea(raw) => raw.len(),
+    OwnedDatum::Jsonb(doc) => doc.as_bytes().len(),
     OwnedDatum::Array(array) => array.as_bytes().len(),
     OwnedDatum::Vector(item_li) => item_li.len().saturating_mul(size_of::<f32>()),
     _ => 0,

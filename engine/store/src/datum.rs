@@ -102,7 +102,7 @@ pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&element.to_le_bytes());
       }
     }
-    OwnedDatum::Jsonb(value) => out.extend_from_slice(value.as_slice()),
+    OwnedDatum::Jsonb(value) => out.extend_from_slice(value.as_bytes()),
     OwnedDatum::Inet(value) => {
       let mut buf = [0_u8; INET_STACK_CAP];
       match stack_text(&mut buf, value) {
@@ -249,7 +249,7 @@ fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     SqlType::Jsonb => {
       let doc = JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
         .ok_or(Error::CorruptRow("jsonb payload"))?;
-      OwnedDatum::Jsonb(doc.into_bytes())
+      OwnedDatum::Jsonb(doc)
     }
     SqlType::Inet | SqlType::Cidr => OwnedDatum::Inet(
       from_utf8(raw)

@@ -7,7 +7,7 @@ use std::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{OwnedDatum, SqlArray, SqlType};
+use anydb_base::{LeaseOwnerId, OwnedDatum, SqlArray, SqlType};
 use anydb_oracle_plsql::builtin::{BuiltinHost, MemoryLobStore, MemoryLockStore, ScalarCursorSpi};
 use anydb_sql_vm::{
   Diagnostic, Error as VmError, HostOp, Result as VmResult, RoutineCursorSpi, RoutineHostSpi,
@@ -65,10 +65,11 @@ pub type BuiltinMockHost = BuiltinHost<MockHost, MemoryLockStore, MemoryLobStore
 
 /// Creates one built-in host over a fresh mock host.
 pub fn builtin_host() -> BuiltinMockHost {
-  BuiltinHost::new(
+  BuiltinHost::with_owner(
     MockHost::new(),
     MemoryLockStore::new(),
     MemoryLobStore::new(),
+    LeaseOwnerId::new([0x5a; 16]),
   )
 }
 

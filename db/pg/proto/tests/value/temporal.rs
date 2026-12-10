@@ -1,4 +1,4 @@
-use anydb_base::{Datum, JsonbDoc, JsonbRef, MICRO_PER_DAY, SqlInterval, SqlType};
+use anydb_base::{Datum, JsonbDoc, MICRO_PER_DAY, SqlInterval, SqlType};
 use anydb_pg_proto::{
   DecodeBuf, FormatCode, PG_EPOCH_UNIX_DAY, PG_EPOCH_UNIX_MICRO, TimeZoneSpec, encode_datum_binary,
   encode_datum_text, encode_datum_typed, encode_datum_typed_tz,
@@ -294,7 +294,7 @@ fn temporal_and_extension_text_decode() {
       panic!("jsonb decoded to a non-jsonb datum");
     };
     let expected = JsonbDoc::from_json_str(r#"{"a":1}"#).unwrap();
-    assert_eq!(JsonbRef::from_bytes(raw).unwrap(), expected.as_ref());
+    assert_eq!(raw, expected.as_ref());
   }
   assert_eq!(
     buf.decode_text(SqlType::PgLsn, b"1A2B3C4D/1").unwrap(),
@@ -323,7 +323,7 @@ fn temporal_and_extension_binary_decode() {
   let vector = [1.5_f32, -2.5];
   binary_round_trip(Datum::Vector(&vector), SqlType::Vector);
   let empty = JsonbDoc::from_json_str("{}").unwrap();
-  binary_round_trip(Datum::Jsonb(empty.as_bytes()), SqlType::Jsonb);
+  binary_round_trip(Datum::Jsonb(empty.as_ref()), SqlType::Jsonb);
 
   assert_eq!(
     buf
@@ -349,5 +349,5 @@ fn temporal_and_extension_binary_decode() {
     panic!("jsonb decoded to a non-jsonb datum");
   };
   let expected = JsonbDoc::from_json_str("{}").unwrap();
-  assert_eq!(JsonbRef::from_bytes(body).unwrap(), expected.as_ref());
+  assert_eq!(body, expected.as_ref());
 }

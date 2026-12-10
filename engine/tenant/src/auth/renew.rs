@@ -7,12 +7,11 @@
 //! renews live slices close to expiry and re-reserves an expired slice under the
 //! cross-node fence instead of silently extending a grant.
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{TimeoutBudget, guarded};
 use hio_sync::AbortToken;
 
 use super::{LEASE_RENEW_MARGIN_MS, LEASE_TTL_MS, TenantPlane};
 use crate::{
-  cancel::guarded,
   error::{Error, Result},
   key::ConnLeaseScope,
   lookup::TenantLoader,
@@ -89,8 +88,10 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
             continue;
           }
           // An expired slice must never be extended without the fence.
-          Err(Error::LeaseLost) => {}
-          Err(error) => return Err(error),
+          Err(error) => match Error::from(error) {
+            Error::LeaseLost => {}
+            error => return Err(error),
+          },
         }
       }
       // Only a slice that must be re-reserved needs the snapshot cap.

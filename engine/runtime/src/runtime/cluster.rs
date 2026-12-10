@@ -104,7 +104,10 @@ impl CoreClusterRuntime<TiKvClient, PdClient, GrpcFeed> {
     let keyspace = CoreKeyspaceSet::connect_real(cfg, enabled_li, &pd).await?;
     let transport = keyspace.transport().cloned();
     let catalog = Rc::new(Catalog::new(keyspace.sys().clone())?);
-    let node_id = cfg.node_id.unwrap_or_else(unique_node_id);
+    let node_id = match cfg.node_id {
+      Some(node_id) => node_id,
+      None => unique_node_id()?,
+    };
     log::debug!(
       "anydb: cluster runtime node {node_id} resolved {} engine keyspaces",
       keyspace.enabled_engine_li().count()
@@ -221,7 +224,7 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
       store,
       self.node_id,
       core_id,
-      LeaseOwnerId::generate(),
+      LeaseOwnerId::generate().map_err(|err| Error::Runtime(err.to_string()))?,
     )
     .map_err(Error::Tenant)
   }
@@ -329,9 +332,15 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
 }
 
 /// Builds one deterministic non-zero compute-node identifier.
-pub fn unique_node_id() -> u32 {
-  let raw = LeaseOwnerId::generate().get();
+///
+/// # Errors
+///
+/// Returns [`Error::Runtime`] when the operating-system CSPRNG is unavailable.
+pub fn unique_node_id() -> Result<u32> {
+  let raw = LeaseOwnerId::generate()
+    .map_err(|err| Error::Runtime(err.to_string()))?
+    .get();
   let mut bytes = [0_u8; 4];
   bytes.copy_from_slice(&raw[..4]);
-  u32::from_le_bytes(bytes).max(1)
+  Ok(u32::from_le_bytes(bytes).max(1))
 }

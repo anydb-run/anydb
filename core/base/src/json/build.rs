@@ -1,14 +1,14 @@
 //! Direct SQL-datum to indexed binary JSONB builders.
 
-use core::{fmt, fmt::Write as _, str::from_utf8};
+use core::{fmt, fmt::Write as _};
 
 use hipstr::LocalHipByt;
 use itoa::Buffer as ItoaBuffer;
 use zmij::Buffer as ZmijBuffer;
 
 use super::{
-  JSONB_BIN_MAGIC, JsonbDoc, JsonbRef, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT, OFF_MASK,
-  TAG_SHIFT, cmp_key_bytes, encode::write_datum_payload, escape::write_escaped_json_str,
+  JSONB_BIN_MAGIC, JsonbDoc, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT, OFF_MASK, TAG_SHIFT,
+  cmp_key_bytes, encode::write_datum_payload, escape::write_escaped_json_str,
   validate::MAX_JSON_DEPTH,
 };
 use crate::{
@@ -92,9 +92,8 @@ pub fn jsonb_build_object(pair_li: &[(&str, Datum<'_>)]) -> Result<JsonbDoc, Err
 
 /// Converts one SQL value into a JSONB document.
 pub fn jsonb_from_datum(datum: Datum<'_>) -> Result<JsonbDoc, Error> {
-  if let Datum::Jsonb(raw) = datum {
-    return JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
-      .ok_or(Error::InvalidText("invalid jsonb datum"));
+  if let Datum::Jsonb(view) = datum {
+    return Ok(JsonbDoc::from_ref(&view));
   }
   let mut out = Vec::with_capacity(16);
   out.push(JSONB_BIN_MAGIC);
@@ -171,17 +170,7 @@ pub fn write_datum_json(datum: Datum<'_>, out: &mut String) -> Result<(), Error>
       out.push(']');
     }
     Datum::Oid(value) => out.push_str(ItoaBuffer::new().format(value)),
-    Datum::Jsonb(raw) => {
-      let reader = JsonbRef::from_bytes(raw).ok_or(Error::InvalidText(
-        "jsonb datum is not a validated binary document",
-      ))?;
-      let mut text = Vec::with_capacity(raw.len());
-      reader.write_json(&mut text);
-      match from_utf8(&text) {
-        Ok(text) => out.push_str(text),
-        Err(_) => return Err(Error::InvalidText("jsonb text is not valid utf-8")),
-      }
-    }
+    Datum::Jsonb(view) => view.write_json_string(out),
     Datum::Numeric(value) => match value {
       SqlDecimal::NaN => out.push_str("\"NaN\""),
       SqlDecimal::Infinity => out.push_str("\"Infinity\""),

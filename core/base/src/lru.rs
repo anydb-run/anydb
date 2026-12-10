@@ -1,252 +1,184 @@
-//! Fixed-capacity least-recently-used map with intrusive recency links.
+//! Fixed-capacity least-recently-used map with a compact slot table.
 //!
-//! Insert, hit and eviction are O(1): a slot vector carries the intrusive
-//! `prev`/`next` links, a hash index maps each key to its slot and a free list
-//! recycles removed slots. Nothing allocates once the capacity is reached, so
-//! the map is safe for a per-core catalog or plan cache.
+//! A `hashbrown::HashTable<u32>` maps each key to one slot index, while the
+//! slot table stores the key exactly once next to its value and intrusive
+//! recency links. Insert, hit and eviction are O(1) and nothing allocates once
+//! the capacity is reached. A borrow-only lookup never clones the key, so the
+//! map serves per-core catalog, plan and tenant caches.
+//!
+//! The map is single-owner and uses `Rc<RefCell<_>>` so a reclaim hook can
+//! trim an idle cache while the owner still borrows it as `&self`.
 
-use core::{borrow, hash::Hash, mem::replace};
+use core::{
+  borrow::Borrow as StdBorrow,
+  hash::{Hash, Hasher},
+  mem::replace,
+};
+use std::{cell::RefCell, rc::Rc};
 
-use ihash::{HashMap, HashMapExt};
+use hashbrown::HashTable;
+use hio::{ReclaimId, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim};
+use ihash::IHasher;
 
 use crate::error::{Error, Result};
 
-/// Sentinel of an empty link.
+/// Sentinel of an empty link or free-list end.
 const NIL: u32 = u32::MAX;
+/// Smallest backing capacity allocated before the map grows.
+const INITIAL_CAP: usize = 64;
 
-/// One resident entry and its recency links.
+/// One resident entry or one free slot.
 #[derive(Debug)]
-struct Slot<K, V> {
-  key: K,
-  value: V,
-  prev: u32,
-  next: u32,
+enum Slot<K, V> {
+  /// Resident key, value and recency links.
+  Occupied {
+    key: K,
+    value: V,
+    prev: u32,
+    next: u32,
+  },
+  /// Recycled slot linking the next free slot.
+  Vacant { next_free: u32 },
 }
 
-/// Fixed-capacity least-recently-used map.
-#[derive(Debug)]
-pub struct BoundedLru<K, V> {
-  slot_li: Vec<Option<Slot<K, V>>>,
-  free_li: Vec<u32>,
-  index: HashMap<K, u32>,
+impl<K, V> Slot<K, V> {
+  /// Borrows the resident value.
+  #[inline]
+  fn value(&self) -> Option<&V> {
+    match self {
+      Self::Occupied { value, .. } => Some(value),
+      Self::Vacant { .. } => None,
+    }
+  }
+
+  /// Mutably borrows the resident value.
+  #[inline]
+  fn value_mut(&mut self) -> Option<&mut V> {
+    match self {
+      Self::Occupied { value, .. } => Some(value),
+      Self::Vacant { .. } => None,
+    }
+  }
+
+  /// Borrows the resident key.
+  #[inline]
+  fn key(&self) -> Option<&K> {
+    match self {
+      Self::Occupied { key, .. } => Some(key),
+      Self::Vacant { .. } => None,
+    }
+  }
+
+  /// Recency links of a resident slot.
+  #[inline]
+  fn link(&self) -> Option<(u32, u32)> {
+    match self {
+      Self::Occupied { prev, next, .. } => Some((*prev, *next)),
+      Self::Vacant { .. } => None,
+    }
+  }
+}
+
+/// Mutable LRU state shared with the optional reclaim hook.
+struct LruState<K, V> {
+  cap: usize,
+  slot_li: Vec<Slot<K, V>>,
+  index: HashTable<u32>,
   head: u32,
   tail: u32,
-  cap: usize,
+  free: u32,
 }
 
-impl<K, V> BoundedLru<K, V>
+impl<K, V> LruState<K, V>
 where
-  K: Eq + Hash + Clone,
+  K: Hash,
 {
-  /// Creates a map holding at most `cap` entries.
-  pub fn new(cap: usize) -> Result<Self> {
-    if cap == 0 || cap >= NIL as usize {
-      return Err(Error::LimitExceeded("lru capacity"));
-    }
-    Ok(Self {
-      slot_li: Vec::with_capacity(cap.min(64)),
-      free_li: Vec::new(),
-      index: HashMap::with_capacity(cap.min(64)),
-      head: NIL,
-      tail: NIL,
-      cap,
-    })
-  }
-
-  /// Capacity in entries.
+  /// Hashes one key through the shared non-cryptographic hasher.
   #[inline]
-  pub const fn capacity(&self) -> usize {
-    self.cap
+  fn hash_of<Q: Hash + ?Sized>(key: &Q) -> u64 {
+    let mut hasher = IHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
   }
 
-  /// Current entry count.
+  /// Finds the slot index of one borrowed key.
   #[inline]
-  pub fn len(&self) -> usize {
-    self.index.len()
-  }
-
-  /// Whether the map holds no entry.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.index.is_empty()
-  }
-
-  /// Borrows one value and marks it most recently used.
-  pub fn get<Q>(&mut self, key: &Q) -> Option<&V>
+  fn find<Q>(&self, key: &Q) -> Option<u32>
   where
-    K: borrow::Borrow<Q>,
-    Q: Eq + Hash + ?Sized,
+    K: StdBorrow<Q>,
+    Q: Hash + Eq + ?Sized,
   {
-    let idx = *self.index.get(key)?;
-    self.touch(idx);
-    self.slot(idx).map(|slot| &slot.value)
+    let hash = Self::hash_of(key);
+    self
+      .index
+      .find(hash, |&idx| {
+        self
+          .key_at(idx)
+          .is_some_and(|stored| StdBorrow::borrow(stored) == key)
+      })
+      .copied()
   }
 
-  /// Mutably borrows one value and marks it most recently used.
-  pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
-  where
-    K: borrow::Borrow<Q>,
-    Q: Eq + Hash + ?Sized,
-  {
-    let idx = *self.index.get(key)?;
-    self.touch(idx);
-    self.slot_mut(idx).map(|slot| &mut slot.value)
-  }
-
-  /// Borrows one value without changing recency.
+  /// Borrows the key stored at one slot.
   #[inline]
-  pub fn peek<Q>(&self, key: &Q) -> Option<&V>
-  where
-    K: borrow::Borrow<Q>,
-    Q: Eq + Hash + ?Sized,
-  {
-    let idx = *self.index.get(key)?;
-    self.slot(idx).map(|slot| &slot.value)
+  fn key_at(&self, idx: u32) -> Option<&K> {
+    self.slot_li.get(idx as usize).and_then(Slot::key)
   }
 
-  /// Whether the key is resident.
+  /// Borrows the value stored at one slot.
   #[inline]
-  pub fn contains<Q>(&self, key: &Q) -> bool
-  where
-    K: borrow::Borrow<Q>,
-    Q: Eq + Hash + ?Sized,
-  {
-    self.index.contains_key(key)
+  fn value_at(&self, idx: u32) -> Option<&V> {
+    self.slot_li.get(idx as usize).and_then(Slot::value)
   }
 
-  /// Inserts one value, returning the previous value for a resident key or the
-  /// evicted tail value when the map was full.
-  pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-    if let Some(&idx) = self.index.get(&key) {
-      let slot = self.slot_mut(idx)?;
-      let old = replace(&mut slot.value, value);
-      self.touch(idx);
-      return Some(old);
-    }
-    let mut evicted = None;
-    while self.index.len() >= self.cap {
-      let Some((_, old_value)) = self.evict_tail() else {
-        break;
-      };
-      evicted = Some(old_value);
-    }
-    let idx = self.alloc_slot();
-    self.init_slot(
-      idx,
-      Slot {
-        key: key.clone(),
-        value,
-        prev: NIL,
-        next: NIL,
-      },
-    );
-    self.index.insert(key, idx);
-    self.push_front(idx);
-    evicted
+  /// Mutably borrows the value stored at one slot.
+  #[inline]
+  fn value_at_mut(&mut self, idx: u32) -> Option<&mut V> {
+    self.slot_li.get_mut(idx as usize).and_then(Slot::value_mut)
   }
 
-  /// Removes one entry and returns its value.
-  pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
-  where
-    K: borrow::Borrow<Q>,
-    Q: Eq + Hash + ?Sized,
-  {
-    let idx = self.index.remove(key)?;
-    self.unlink(idx);
-    let slot = self.take_slot(idx)?;
-    self.free_li.push(idx);
-    Some(slot.value)
+  /// Recency links of one resident slot.
+  #[inline]
+  fn link_at(&self, idx: u32) -> Option<(u32, u32)> {
+    self.slot_li.get(idx as usize).and_then(Slot::link)
   }
 
-  /// Evicts entries down to half the capacity, releasing every backing
-  /// container once the map becomes empty.
-  pub fn reclaim(&mut self) {
-    let target = self.cap / 2;
-    while self.index.len() > target && self.evict_tail().is_some() {}
-    if self.index.is_empty() {
-      self.slot_li = Vec::with_capacity(self.cap.min(64));
-      self.free_li.clear();
-      self.index = HashMap::with_capacity(self.cap.min(64));
-      self.head = NIL;
-      self.tail = NIL;
+  /// Inserts one slot index into the key index.
+  #[inline]
+  fn index_insert(&mut self, hash: u64, idx: u32) {
+    let slot_li = &self.slot_li;
+    self.index.insert_unique(hash, idx, |&item| {
+      slot_li
+        .get(item as usize)
+        .and_then(Slot::key)
+        .map_or(0, |key| Self::hash_of(key))
+    });
+  }
+
+  /// Removes one slot index from the key index.
+  #[inline]
+  fn index_remove(&mut self, hash: u64, idx: u32) {
+    if let Ok(entry) = self.index.find_entry(hash, |&item| item == idx) {
+      entry.remove();
     }
   }
 
-  /// Whether a reclaim pass could release at least one entry.
-  #[inline]
-  pub fn needs_reclaim(&self) -> bool {
-    self.index.len() > self.cap / 2
-  }
-
-  /// Drops every entry while keeping the capacity.
-  pub fn clear(&mut self) {
-    self.slot_li.clear();
-    self.free_li.clear();
-    self.index.clear();
-    self.head = NIL;
-    self.tail = NIL;
-  }
-
-  /// Removes the least recently used entry.
-  fn evict_tail(&mut self) -> Option<(K, V)> {
-    let idx = self.tail;
-    if idx == NIL {
-      return None;
-    }
-    self.unlink(idx);
-    let slot = self.take_slot(idx)?;
-    self.index.remove(&slot.key);
-    self.free_li.push(idx);
-    Some((slot.key, slot.value))
-  }
-
-  /// Returns one slot by index.
-  #[inline]
-  fn slot(&self, idx: u32) -> Option<&Slot<K, V>> {
-    self.slot_li.get(idx as usize).and_then(Option::as_ref)
-  }
-
-  /// Returns one slot by index.
-  #[inline]
-  fn slot_mut(&mut self, idx: u32) -> Option<&mut Slot<K, V>> {
-    self.slot_li.get_mut(idx as usize).and_then(Option::as_mut)
-  }
-
-  /// Removes one slot from the vector, leaving a reusable hole.
-  #[inline]
-  fn take_slot(&mut self, idx: u32) -> Option<Slot<K, V>> {
-    self.slot_li.get_mut(idx as usize).and_then(Option::take)
-  }
-
-  /// Fills a freshly allocated or recycled slot.
-  #[inline]
-  fn init_slot(&mut self, idx: u32, slot: Slot<K, V>) {
-    if let Some(dst) = self.slot_li.get_mut(idx as usize) {
-      *dst = Some(slot);
-    }
-  }
-
-  /// Allocates one slot index from the free list or the tail of the vector.
-  fn alloc_slot(&mut self) -> u32 {
-    if let Some(idx) = self.free_li.pop() {
-      return idx;
-    }
-    let idx = self.slot_li.len() as u32;
-    self.slot_li.push(None);
-    idx
-  }
-
-  /// Links one slot at the head of the recency list.
+  /// Links one resident slot at the head of the recency list.
   fn push_front(&mut self, idx: u32) {
     let next = self.head;
-    if let Some(slot) = self.slot_mut(idx) {
-      slot.prev = NIL;
-      slot.next = next;
+    if let Some(Slot::Occupied {
+      prev,
+      next: slot_next,
+      ..
+    }) = self.slot_li.get_mut(idx as usize)
+    {
+      *prev = NIL;
+      *slot_next = next;
     }
     if next == NIL {
       self.tail = idx;
-    } else if let Some(slot) = self.slot_mut(next) {
-      slot.prev = idx;
+    } else if let Some(Slot::Occupied { prev, .. }) = self.slot_li.get_mut(next as usize) {
+      *prev = idx;
     }
     self.head = idx;
   }
@@ -262,22 +194,394 @@ where
 
   /// Unlinks one slot from the recency list.
   fn unlink(&mut self, idx: u32) {
-    let Some((prev, next)) = self.slot(idx).map(|slot| (slot.prev, slot.next)) else {
+    let Some((prev, next)) = self.link_at(idx) else {
       return;
     };
     if prev == NIL {
       self.head = next;
-    } else if let Some(slot) = self.slot_mut(prev) {
-      slot.next = next;
+    } else if let Some(Slot::Occupied {
+      next: prev_next, ..
+    }) = self.slot_li.get_mut(prev as usize)
+    {
+      *prev_next = next;
     }
     if next == NIL {
       self.tail = prev;
-    } else if let Some(slot) = self.slot_mut(next) {
-      slot.prev = prev;
+    } else if let Some(Slot::Occupied {
+      prev: next_prev, ..
+    }) = self.slot_li.get_mut(next as usize)
+    {
+      *next_prev = prev;
     }
-    if let Some(slot) = self.slot_mut(idx) {
-      slot.prev = NIL;
-      slot.next = NIL;
+    if let Some(Slot::Occupied { prev, next, .. }) = self.slot_li.get_mut(idx as usize) {
+      *prev = NIL;
+      *next = NIL;
+    }
+  }
+
+  /// Allocates one slot index from the free list or the table tail.
+  fn alloc_slot(&mut self) -> u32 {
+    if self.free != NIL {
+      let idx = self.free;
+      self.free = match self.slot_li.get(idx as usize) {
+        Some(Slot::Vacant { next_free }) => *next_free,
+        _ => NIL,
+      };
+      return idx;
+    }
+    let idx = self.slot_li.len() as u32;
+    self.slot_li.push(Slot::Vacant { next_free: NIL });
+    idx
+  }
+
+  /// Releases one slot back to the free list.
+  fn release_slot(&mut self, idx: u32) {
+    let next_free = self.free;
+    if let Some(dst) = self.slot_li.get_mut(idx as usize) {
+      *dst = Slot::Vacant { next_free };
+    }
+    self.free = idx;
+  }
+
+  /// Takes one resident slot out of the table.
+  fn take_occupied(&mut self, idx: u32) -> Option<(K, V)> {
+    let stored = self.slot_li.get_mut(idx as usize)?;
+    let slot = replace(stored, Slot::Vacant { next_free: NIL });
+    match slot {
+      Slot::Occupied { key, value, .. } => Some((key, value)),
+      Slot::Vacant { .. } => None,
+    }
+  }
+
+  /// Removes the least recently used entry.
+  fn evict_tail(&mut self) -> Option<(K, V)> {
+    let idx = self.tail;
+    if idx == NIL {
+      return None;
+    }
+    self.unlink(idx);
+    let key_hash = self.key_at(idx).map(Self::hash_of)?;
+    self.index_remove(key_hash, idx);
+    let pair = self.take_occupied(idx)?;
+    self.release_slot(idx);
+    Some(pair)
+  }
+
+  /// Removes the resident slot at `idx` and returns its key/value pair.
+  fn remove_at(&mut self, idx: u32) -> Option<(K, V)> {
+    self.unlink(idx);
+    let key_hash = self.key_at(idx).map(Self::hash_of)?;
+    self.index_remove(key_hash, idx);
+    let pair = self.take_occupied(idx)?;
+    self.release_slot(idx);
+    Some(pair)
+  }
+
+  /// Releases every backing container once no entry remains.
+  fn shrink_if_empty(&mut self) {
+    if !self.index.is_empty() {
+      return;
+    }
+    let cap = self.cap.min(INITIAL_CAP);
+    self.slot_li = Vec::with_capacity(cap);
+    self.index = HashTable::with_capacity(cap);
+    self.head = NIL;
+    self.tail = NIL;
+    self.free = NIL;
+  }
+
+  /// Trims the recency list down to `target` residents.
+  fn trim_to(&mut self, target: usize, out: &mut Vec<(K, V)>) {
+    while self.index.len() > target {
+      let Some(pair) = self.evict_tail() else {
+        break;
+      };
+      out.push(pair);
+    }
+  }
+}
+
+/// Reclaim hook that trims an idle cache to half its capacity.
+struct LruReclaim<K, V> {
+  state: Rc<RefCell<LruState<K, V>>>,
+}
+
+impl<K: Hash + 'static, V: 'static> ReclaimHook for LruReclaim<K, V> {
+  fn on_reclaim(&self, _now_ns: u64) {
+    let mut state = RefCell::borrow_mut(&self.state);
+    let target = state.cap / 2;
+    let mut evicted_li = Vec::new();
+    state.trim_to(target, &mut evicted_li);
+    state.shrink_if_empty();
+  }
+
+  fn has_reclaim(&self) -> bool {
+    let state = RefCell::borrow(&self.state);
+    state.index.len() > state.cap / 2
+  }
+}
+
+/// Fixed-capacity least-recently-used map.
+pub struct BoundedLru<K, V> {
+  state: Rc<RefCell<LruState<K, V>>>,
+  reclaim: Option<ReclaimId>,
+}
+
+impl<K, V> BoundedLru<K, V>
+where
+  K: Eq + Hash + 'static,
+  V: 'static,
+{
+  /// Creates a map holding at most `cap` entries without a reclaim hook.
+  pub fn new(cap: usize) -> Result<Self> {
+    Self::build(cap, false)
+  }
+
+  /// Creates a map that also registers an idle reclaim hook.
+  ///
+  /// A core without a running executor has no reclaim registry; the map still
+  /// works and [`Self::reclaim`] remains available to the owner.
+  pub fn with_reclaim(cap: usize) -> Result<Self> {
+    Self::build(cap, true)
+  }
+
+  fn build(cap: usize, hook: bool) -> Result<Self> {
+    if cap == 0 || cap >= NIL as usize {
+      return Err(Error::LimitExceeded("lru capacity"));
+    }
+    let initial = cap.min(INITIAL_CAP);
+    let state = Rc::new(RefCell::new(LruState {
+      cap,
+      slot_li: Vec::with_capacity(initial),
+      index: HashTable::with_capacity(initial),
+      head: NIL,
+      tail: NIL,
+      free: NIL,
+    }));
+    let reclaim = hook
+      .then(|| {
+        try_register_reclaim(Rc::new(LruReclaim {
+          state: Rc::clone(&state),
+        }))
+        .ok()
+      })
+      .flatten();
+    Ok(Self { state, reclaim })
+  }
+
+  /// Capacity in entries.
+  #[inline]
+  pub fn capacity(&self) -> usize {
+    RefCell::borrow(&self.state).cap
+  }
+
+  /// Current entry count.
+  #[inline]
+  pub fn len(&self) -> usize {
+    RefCell::borrow(&self.state).index.len()
+  }
+
+  /// Whether the map holds no entry.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    RefCell::borrow(&self.state).index.is_empty()
+  }
+
+  /// Allocated slot count; never above the capacity.
+  #[inline]
+  pub fn slot_cnt(&self) -> usize {
+    RefCell::borrow(&self.state).slot_li.len()
+  }
+
+  /// Whether a reclaim pass could release at least one entry.
+  #[inline]
+  pub fn needs_reclaim(&self) -> bool {
+    let state = RefCell::borrow(&self.state);
+    state.index.len() > state.cap / 2
+  }
+
+  /// Reads one value and marks it most recently used.
+  pub fn get<Q>(&self, key: &Q) -> Option<V>
+  where
+    K: StdBorrow<Q>,
+    Q: Hash + Eq + ?Sized,
+    V: Clone,
+  {
+    let mut state = RefCell::borrow_mut(&self.state);
+    let idx = state.find(key)?;
+    state.touch(idx);
+    state.value_at(idx).cloned()
+  }
+
+  /// Reads one value without changing recency.
+  pub fn peek<Q>(&self, key: &Q) -> Option<V>
+  where
+    K: StdBorrow<Q>,
+    Q: Hash + Eq + ?Sized,
+    V: Clone,
+  {
+    let state = RefCell::borrow(&self.state);
+    let idx = state.find(key)?;
+    state.value_at(idx).cloned()
+  }
+
+  /// Mutably borrows one value and marks it most recently used.
+  pub fn with_mut<Q, R>(&self, key: &Q, visit: impl FnOnce(&mut V) -> R) -> Option<R>
+  where
+    K: StdBorrow<Q>,
+    Q: Hash + Eq + ?Sized,
+  {
+    let mut state = RefCell::borrow_mut(&self.state);
+    let idx = state.find(key)?;
+    state.touch(idx);
+    state.value_at_mut(idx).map(visit)
+  }
+
+  /// Applies one in-place update and marks the entry most recently used.
+  ///
+  /// Returns `false` when the key is not resident.
+  pub fn update<Q>(&self, key: &Q, visit: impl FnOnce(&mut V)) -> bool
+  where
+    K: StdBorrow<Q>,
+    Q: Hash + Eq + ?Sized,
+  {
+    let mut state = RefCell::borrow_mut(&self.state);
+    let Some(idx) = state.find(key) else {
+      return false;
+    };
+    state.touch(idx);
+    if let Some(value) = state.value_at_mut(idx) {
+      visit(value);
+      return true;
+    }
+    false
+  }
+
+  /// Whether the key is resident.
+  pub fn contains<Q>(&self, key: &Q) -> bool
+  where
+    K: StdBorrow<Q>,
+    Q: Hash + Eq + ?Sized,
+  {
+    RefCell::borrow(&self.state).find(key).is_some()
+  }
+
+  /// Inserts or refreshes one entry and returns the evicted pair, if any.
+  pub fn insert(&self, key: K, value: V) -> Option<(K, V)> {
+    let mut state = RefCell::borrow_mut(&self.state);
+    let hash = LruState::<K, V>::hash_of(&key);
+    if let Some(idx) = state
+      .index
+      .find(hash, |&idx| {
+        state.key_at(idx).is_some_and(|stored| stored == &key)
+      })
+      .copied()
+    {
+      if let Some(slot) = state.value_at_mut(idx) {
+        let _old = replace(slot, value);
+      }
+      state.touch(idx);
+      return None;
+    }
+    let evicted_pair = if state.index.len() == state.cap {
+      state.evict_tail()
+    } else {
+      None
+    };
+    let idx = state.alloc_slot();
+    if let Some(slot) = state.slot_li.get_mut(idx as usize) {
+      *slot = Slot::Occupied {
+        key,
+        value,
+        prev: NIL,
+        next: NIL,
+      };
+    }
+    state.index_insert(hash, idx);
+    state.push_front(idx);
+    evicted_pair
+  }
+
+  /// Removes one entry and returns its value.
+  pub fn remove<Q>(&self, key: &Q) -> Option<V>
+  where
+    K: StdBorrow<Q>,
+    Q: Hash + Eq + ?Sized,
+  {
+    let mut state = RefCell::borrow_mut(&self.state);
+    let idx = state.find(key)?;
+    state.remove_at(idx).map(|(_, value)| value)
+  }
+
+  /// Trims the map to half its capacity and returns the evicted entries.
+  pub fn reclaim(&self) -> Vec<(K, V)> {
+    let mut state = RefCell::borrow_mut(&self.state);
+    let target = state.cap / 2;
+    let mut evicted_li = Vec::with_capacity(state.index.len().saturating_sub(target));
+    state.trim_to(target, &mut evicted_li);
+    state.shrink_if_empty();
+    evicted_li
+  }
+
+  /// Drops every entry and releases the backing containers.
+  pub fn clear(&self) {
+    let mut state = RefCell::borrow_mut(&self.state);
+    state.slot_li.clear();
+    state.index.clear();
+    state.head = NIL;
+    state.tail = NIL;
+    state.free = NIL;
+    state.shrink_if_empty();
+  }
+
+  /// Visits every resident entry in recency order without changing it.
+  pub fn for_each<F: FnMut(&K, &V)>(&self, mut visit: F) {
+    let state = RefCell::borrow(&self.state);
+    let mut cur = state.head;
+    while cur != NIL {
+      let Some(Slot::Occupied {
+        key, value, next, ..
+      }) = state.slot_li.get(cur as usize)
+      else {
+        break;
+      };
+      visit(key, value);
+      cur = *next;
+    }
+  }
+
+  /// Removes every entry matching `pred` and returns the removed pairs.
+  pub fn remove_where<F: FnMut(&K, &V) -> bool>(&self, mut pred: F) -> Vec<(K, V)> {
+    let mut state = RefCell::borrow_mut(&self.state);
+    let mut removed_idx_li = Vec::new();
+    let mut cur = state.head;
+    while cur != NIL {
+      let Some(Slot::Occupied {
+        key, value, next, ..
+      }) = state.slot_li.get(cur as usize)
+      else {
+        break;
+      };
+      if pred(key, value) {
+        removed_idx_li.push(cur);
+      }
+      cur = *next;
+    }
+    let mut out = Vec::with_capacity(removed_idx_li.len());
+    for idx in removed_idx_li {
+      if let Some(pair) = state.remove_at(idx) {
+        out.push(pair);
+      }
+    }
+    state.shrink_if_empty();
+    out
+  }
+}
+
+impl<K, V> Drop for BoundedLru<K, V> {
+  fn drop(&mut self) {
+    if let Some(id) = self.reclaim.take() {
+      unregister_reclaim(id);
     }
   }
 }

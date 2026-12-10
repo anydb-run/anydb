@@ -78,16 +78,7 @@ pub(crate) fn datum_element_li(value: &OwnedDatum) -> Vec<OwnedDatum> {
 pub(super) fn jsonb_doc(value: Option<OwnedDatum>) -> Result<Option<JsonbDoc>, ExecError> {
   match value {
     None | Some(OwnedDatum::Null) => Ok(None),
-    Some(OwnedDatum::Jsonb(raw)) => {
-      if JsonbRef::from_bytes(raw.as_slice()).is_some() {
-        return JsonbDoc::from_raw_bytes(raw)
-          .map(Some)
-          .ok_or(ExecError::Invalid("corrupt jsonb value"));
-      }
-      JsonbDoc::from_json_bytes(raw.as_slice())
-        .map(Some)
-        .map_err(|_| ExecError::Invalid("malformed jsonb value"))
-    }
+    Some(OwnedDatum::Jsonb(doc)) => Ok(Some(doc)),
     Some(OwnedDatum::Text(text)) => JsonbDoc::from_json_str(text.as_str())
       .map(Some)
       .map_err(|_| ExecError::Invalid("malformed jsonb text value")),
@@ -168,9 +159,7 @@ pub(crate) fn jsonb_object_key_li(value: Option<OwnedDatum>) -> Result<Vec<Owned
 }
 
 pub(super) fn jsonb_val_owned(value: JsonbValRef<'_>) -> OwnedDatum {
-  let mut raw = Vec::new();
-  value.write_root_bin(&mut raw);
-  OwnedDatum::Jsonb(raw.into())
+  OwnedDatum::Jsonb(value.to_doc())
 }
 
 pub(super) fn jsonb_val_text(value: JsonbValRef<'_>) -> OwnedDatum {
@@ -248,7 +237,11 @@ pub(crate) fn json_record_col_li(
     }
     let mut col_li = Vec::with_capacity(col_def_li.len());
     for (name, sql_type) in col_def_li {
-      col_li.push(vec![json_record_field(&reader, name.as_str(), *sql_type)?]);
+      col_li.push(vec![json_record_field(
+        &reader.container(),
+        name.as_str(),
+        *sql_type,
+      )?]);
     }
     Ok(col_li)
   }
@@ -256,7 +249,7 @@ pub(crate) fn json_record_col_li(
 
 /// Extracts one record field and converts it to its declared column type.
 fn json_record_field(
-  object: &JsonbRef<'_>,
+  object: &JsonbContainer<'_>,
   name: &str,
   sql_type: SqlType,
 ) -> Result<OwnedDatum, ExecError> {

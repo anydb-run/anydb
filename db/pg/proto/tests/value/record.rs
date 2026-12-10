@@ -269,7 +269,7 @@ fn json_and_jsonb_parameters_round_trip() {
   out.clear();
   encode_datum_typed(
     SqlType::Jsonb,
-    Datum::Jsonb(doc.as_bytes()),
+    Datum::Jsonb(doc.as_ref()),
     FormatCode::Binary,
     &mut out,
   )
@@ -279,11 +279,11 @@ fn json_and_jsonb_parameters_round_trip() {
   let mut buf = DecodeBuf::new();
   assert_eq!(
     buf.decode_binary(SqlType::Jsonb, &out).unwrap(),
-    Datum::Jsonb(doc.as_bytes())
+    Datum::Jsonb(doc.as_ref())
   );
 
   text_round_trip(Datum::Text(r#"{"b":2}"#), SqlType::Json);
-  binary_round_trip(Datum::Jsonb(doc.as_bytes()), SqlType::Jsonb);
+  binary_round_trip(Datum::Jsonb(doc.as_ref()), SqlType::Jsonb);
 }
 
 #[test]

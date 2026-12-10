@@ -28,9 +28,6 @@ pub struct VectorFloat32 {
 }
 
 impl<'a> VectorFloat32Ref<'a> {
-  /// The canonical empty vector payload.
-  const EMPTY: Self = Self { raw: &[] };
-
   /// Validates a raw little-endian payload.
   ///
   /// The element count must also fit the wire `u32` dimension header, so
@@ -118,13 +115,11 @@ impl<'a> VectorFloat32Ref<'a> {
 
   /// Reads a vector from `data`, consuming its wire payload.
   ///
-  /// An empty input maps to `Self::EMPTY`, matching TiKV's legacy empty
-  /// vector representation. The cursor advances only after the payload has
-  /// been fully validated.
+  /// Every payload starts with a four-byte little-endian dimension header, so
+  /// a shorter input is truncated instead of being accepted as an empty
+  /// vector. The cursor advances only after the payload has been fully
+  /// validated.
   pub fn decode(data: &mut &'a [u8]) -> Result<Self> {
-    if data.is_empty() {
-      return Ok(Self::EMPTY);
-    }
     let dim_raw = data
       .get(..DIM_LEN)
       .ok_or(Error::UnexpectedEof("vector dimension"))?;

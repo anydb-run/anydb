@@ -52,11 +52,6 @@ where
   L: LockStore,
   B: LobStore,
 {
-  /// Wraps one SQL host and generates a fresh lease owner.
-  pub fn new(inner: H, lock: L, lob: B) -> Self {
-    Self::with_owner(inner, lock, lob, LeaseOwnerId::generate())
-  }
-
   /// Wraps one SQL host with an explicit lease owner.
   pub fn with_owner(inner: H, lock: L, lob: B, owner_id: LeaseOwnerId) -> Self {
     Self {

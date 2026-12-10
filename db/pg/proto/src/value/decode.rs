@@ -94,7 +94,7 @@ impl DecodeBuf {
         self.jsonb =
           Some(JsonbDoc::from_json_bytes(raw).map_err(|_| ProtoError::BadValue("jsonb"))?);
         match self.jsonb.as_ref() {
-          Some(doc) => Ok(Datum::Jsonb(doc.as_bytes())),
+          Some(doc) => Ok(Datum::Jsonb(doc.as_ref())),
           None => Err(ProtoError::BadValue("jsonb")),
         }
       }
@@ -227,7 +227,7 @@ impl DecodeBuf {
           self.jsonb =
             Some(JsonbDoc::from_json_bytes(body).map_err(|_| ProtoError::BadValue("jsonb"))?);
           match self.jsonb.as_ref() {
-            Some(doc) => Ok(Datum::Jsonb(doc.as_bytes())),
+            Some(doc) => Ok(Datum::Jsonb(doc.as_ref())),
             None => Err(ProtoError::BadValue("jsonb")),
           }
         }

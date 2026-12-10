@@ -13,8 +13,7 @@
 
 use core::hash::Hash;
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
-use anydb_catalog::BoundedLru;
+use anydb_base::{BoundedLru, DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{

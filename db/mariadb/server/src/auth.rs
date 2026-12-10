@@ -85,7 +85,7 @@ impl<B: KvClient> MariaDbAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
       store,
       cluster_node_id,
       core_id,
-      LeaseOwnerId::generate(),
+      LeaseOwnerId::generate()?,
     )?;
     Ok(Self::new(plane))
   }

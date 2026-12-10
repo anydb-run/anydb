@@ -17,7 +17,9 @@ workspace = true
 bigdecimal = "0.4.11"
 coarsetime = "0.1.38"
 crc32fast = "1.5.6"
+fastrand = "2.5.0"
 getrandom = "0.4.3"
+hashbrown = "0.17.2"
 hipstr = "0.8.2"
 hio = { workspace = true, features = ["sync"] }
 ihash = "0.2.5"

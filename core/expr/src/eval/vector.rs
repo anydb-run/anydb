@@ -17,9 +17,8 @@ use crate::{
 pub(crate) fn call<'a>(
   id: FuncId,
   arg_li: &[Datum<'a>],
-  ctx: &'a EvalCtx<'a>,
+  _ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
-  let _ = ctx;
   match id {
     FuncId::VecL1Distance => {
       let left = vector(arg_li, 0, id)?;
@@ -62,21 +61,14 @@ pub(crate) fn call<'a>(
     #[cfg(feature = "mariadb")]
     FuncId::VecFromText => {
       let raw = as_text(arg(arg_li, 0, id)?)?;
-      maria_vector::from_text(raw, ctx)
+      maria_vector::from_text(raw, _ctx)
     }
     #[cfg(feature = "mariadb")]
     FuncId::VecToText => {
-      let datum = arg(arg_li, 0, id)?;
-      vector(arg_li, 0, id)?;
-      match datum {
-        Datum::Vector(value_li) => Ok(Datum::Text(
-          ctx.alloc_text_owned(maria_vector::to_text(value_li)),
-        )),
-        other => Err(Error::TypeMismatch {
-          expected: "vector",
-          actual: type_name(other),
-        }),
-      }
+      let value_li = vector_slice(arg_li, 0, id)?;
+      Ok(Datum::Text(
+        _ctx.alloc_text_owned(maria_vector::to_text(value_li)),
+      ))
     }
     _ => Err(Error::InvalidArgument("not a vector function")),
   }
@@ -84,13 +76,23 @@ pub(crate) fn call<'a>(
 
 /// Borrows argument `index` as a validated vector.
 fn vector<'a>(arg_li: &[Datum<'a>], index: usize, id: FuncId) -> Result<VectorFloat32Ref<'a>> {
+  Ok(VectorFloat32Ref::from_f32(vector_slice(
+    arg_li, index, id,
+  )?)?)
+}
+
+/// Borrows argument `index` as a validated `float4` slice.
+fn vector_slice<'a>(arg_li: &[Datum<'a>], index: usize, id: FuncId) -> Result<&'a [f32]> {
   let datum = arg_li.get(index).copied().ok_or(Error::ArgLen {
     name: id.sql_name(),
     expected: index + 1,
     actual: arg_li.len(),
   })?;
   match datum {
-    Datum::Vector(raw) => Ok(VectorFloat32Ref::from_f32(raw)?),
+    Datum::Vector(raw) => {
+      VectorFloat32Ref::from_f32(raw)?;
+      Ok(raw)
+    }
     other => Err(Error::TypeMismatch {
       expected: "vector",
       actual: type_name(other),

@@ -121,6 +121,51 @@ pub(crate) fn validate_container(container: &[u8], depth: usize) -> Option<usize
   Some(child_depth + 1)
 }
 
+/// Nesting depth of an already validated container block.
+///
+/// The caller must pass bytes that previously passed [`validate_container`],
+/// so the offsets and tags are trustworthy and the walk performs no checks.
+pub(crate) fn container_depth(container: &[u8]) -> usize {
+  let header = u32::from_le_bytes([container[0], container[1], container[2], container[3]]);
+  let kind_tag = header >> KIND_SHIFT;
+  let count = (header & COUNT_MASK) as usize;
+  let jentry_cnt = match kind_tag {
+    KIND_ARRAY => count,
+    KIND_OBJECT => count * 2,
+    _ => 1,
+  };
+  let payload_base = 4 + jentry_cnt * 4;
+  let mut child_depth = 0_usize;
+  for idx in 0..jentry_cnt {
+    let pos = 4 + idx * 4;
+    let entry = u32::from_le_bytes([
+      container[pos],
+      container[pos + 1],
+      container[pos + 2],
+      container[pos + 3],
+    ]);
+    if entry >> super::TAG_SHIFT != TAG_CONTAINER {
+      continue;
+    }
+    let end = (entry & OFF_MASK) as usize;
+    let start = if idx == 0 {
+      0
+    } else {
+      let prev = pos - 4;
+      let prior = u32::from_le_bytes([
+        container[prev],
+        container[prev + 1],
+        container[prev + 2],
+        container[prev + 3],
+      ]);
+      (prior & OFF_MASK) as usize
+    };
+    let nested = &container[payload_base + start..payload_base + end];
+    child_depth = child_depth.max(container_depth(nested));
+  }
+  child_depth + 1
+}
+
 /// Whether `raw` is one complete JSON number token.
 fn is_json_number(raw: &[u8]) -> bool {
   let mut idx = 0_usize;

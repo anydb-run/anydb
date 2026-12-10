@@ -35,6 +35,6 @@ fn hmac_sha1_matches_rfc_2202_case_one() {
 #[test]
 fn csprng_fills_the_whole_buffer() {
   let mut buf = [0_u8; 32];
-  assert!(random_fill(&mut buf));
+  random_fill(&mut buf).expect("operating-system CSPRNG");
   assert!(buf.iter().any(|byte| *byte != 0));
 }

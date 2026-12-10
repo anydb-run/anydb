@@ -12,7 +12,7 @@ use core::{
   slice, str,
 };
 
-use anydb_base::SqlDecimal;
+use anydb_base::{JsonbDoc, JsonbRef, SqlDecimal};
 
 /// Bytes reserved by one fresh byte chunk.
 const BYTE_CHUNK: usize = 4096;
@@ -26,6 +26,7 @@ const VECTOR_CHUNK: usize = 256;
 struct Arena {
   byte_chunk_li: Vec<Vec<u8>>,
   text_own_li: Vec<String>,
+  jsonb_own_li: Vec<JsonbDoc>,
   raw_own_li: Vec<Vec<u8>>,
   vector_chunk_li: Vec<Vec<f32>>,
   vector_owned_li: Vec<Vec<f32>>,
@@ -61,6 +62,19 @@ impl Scratch {
     drop(arena);
     // SAFETY: the string buffer lives in the arena and is never mutated again.
     unsafe { str::from_utf8_unchecked(slice::from_raw_parts(ptr, len)) }
+  }
+
+  /// Adopts one validated JSONB document and returns a stable view over it.
+  pub(crate) fn alloc_jsonb_owned(&self, doc: JsonbDoc) -> JsonbRef<'_> {
+    let mut arena = self.arena.borrow_mut();
+    let index = arena.jsonb_own_li.len();
+    arena.jsonb_own_li.push(doc);
+    let stored = &arena.jsonb_own_li[index];
+    let ptr = stored.as_bytes().as_ptr();
+    let len = stored.as_bytes().len();
+    drop(arena);
+    // SAFETY: the document lives in the arena and its bytes are never mutated.
+    JsonbRef::from_doc_validated(unsafe { slice::from_raw_parts(ptr, len) })
   }
 
   /// Copies bytes into the arena and returns a slice valid for `'s`.

@@ -7,9 +7,9 @@ use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
 use zmij::Buffer as ZmijBuffer;
 
 use super::{
-  COUNT_MASK, JSONB_BIN_MAGIC, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT, OFF_MASK,
-  TAG_CONTAINER, TAG_FALSE, TAG_INT64, TAG_NULL, TAG_NUMBER, TAG_SHIFT, TAG_STRING, TAG_TRUE,
-  cmp_key_bytes, read_jentry, validate::MAX_JSON_DEPTH,
+  COUNT_MASK, KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, KIND_SHIFT, OFF_MASK, TAG_CONTAINER, TAG_FALSE,
+  TAG_INT64, TAG_NULL, TAG_NUMBER, TAG_SHIFT, TAG_STRING, TAG_TRUE, cmp_key_bytes, read_jentry,
+  validate::MAX_JSON_DEPTH,
 };
 use crate::{array::SqlArrayRef, datum::write_hex_bytea, error::Error, numeric::SqlDecimal};
 
@@ -202,24 +202,12 @@ pub(crate) fn write_datum_payload(
       write_hex_bytea(raw, out);
       Ok(TAG_STRING)
     }
-    Datum::Jsonb(raw) => {
-      // Validate the borrowed document in place; an owned clone would double
-      // the copy cost before the bytes are appended anyway.
-      if raw.first().copied() != Some(JSONB_BIN_MAGIC) {
-        return Err(Error::InvalidText("invalid jsonb datum"));
-      }
-      let container = &raw[1..];
-      let doc_depth = super::validate::validate_container(container, 0)
-        .ok_or(Error::InvalidText("invalid jsonb datum"))?;
-      if depth + doc_depth > MAX_JSON_DEPTH {
+    Datum::Jsonb(view) => {
+      if depth + view.depth() > MAX_JSON_DEPTH {
         return Err(Error::LimitExceeded("jsonb nesting exceeds 64 levels"));
       }
-      let header = u32::from_le_bytes(
-        container
-          .get(..4)
-          .and_then(|raw| raw.try_into().ok())
-          .ok_or(Error::InvalidText("invalid jsonb datum"))?,
-      );
+      let container = view.container_bytes();
+      let header = u32::from_le_bytes([container[0], container[1], container[2], container[3]]);
       if header >> KIND_SHIFT != KIND_SCALAR {
         // Arrays and objects embed their container block unchanged.
         out.extend_from_slice(container);

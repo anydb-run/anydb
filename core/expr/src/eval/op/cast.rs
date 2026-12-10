@@ -1,11 +1,9 @@
 //! One slice of the scalar operator kernel.
 
-use core::str::{FromStr, from_utf8};
+use core::str::FromStr;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use anydb_base::{
-  Datum, JsonbDoc, JsonbRef, SqlArrayBuilder, SqlDecimal, SqlType, parse_array_text,
-};
+use anydb_base::{Datum, JsonbDoc, SqlArrayBuilder, SqlDecimal, SqlType, parse_array_text};
 use anydb_fts_core::{TsConfig, parse_or_tokenize_vector, to_tsquery};
 use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
 use ipnet::IpNet;
@@ -521,33 +519,19 @@ pub(crate) fn cast_to_json<'a>(
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
   match (to, value) {
-    (SqlType::Jsonb, Datum::Jsonb(raw)) => {
-      if JsonbRef::from_bytes(raw).is_some() {
-        return Ok(Datum::Jsonb(raw));
-      }
-      let doc = JsonbDoc::from_json_bytes(raw).map_err(|_| Error::Json("malformed document"))?;
-      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
-    }
+    (SqlType::Jsonb, Datum::Jsonb(view)) => Ok(Datum::Jsonb(view)),
     (SqlType::Jsonb, Datum::Text(raw)) => {
       let doc = JsonbDoc::from_json_str(raw).map_err(|_| Error::Json("malformed document"))?;
-      Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
+      Ok(Datum::Jsonb(ctx.alloc_jsonb_owned(doc)))
     }
     (_, Datum::Text(raw)) => {
       sonic_rs::from_str::<sonic_rs::Value>(raw).map_err(|_| Error::Json("malformed document"))?;
       Ok(Datum::Text(raw))
     }
-    (_, Datum::Jsonb(raw)) => {
-      if let Some(jb) = JsonbRef::from_bytes(raw) {
-        let mut out = Vec::with_capacity(raw.len());
-        jb.write_json(&mut out);
-        let text = String::from_utf8(out).map_err(|_| Error::Json("malformed document"))?;
-        Ok(Datum::Text(ctx.alloc_text_owned(text)))
-      } else {
-        let text = from_utf8(raw).map_err(|_| Error::Json("malformed document"))?;
-        sonic_rs::from_str::<sonic_rs::Value>(text)
-          .map_err(|_| Error::Json("malformed document"))?;
-        Ok(Datum::Text(text))
-      }
+    (_, Datum::Jsonb(view)) => {
+      let mut text = String::with_capacity(view.as_bytes().len());
+      view.write_json_string(&mut text);
+      Ok(Datum::Text(ctx.alloc_text_owned(text)))
     }
     (_, other) => Err(Error::TypeMismatch {
       expected: "jsonb",

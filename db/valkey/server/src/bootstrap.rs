@@ -162,7 +162,8 @@ fn retryable(err: &TenantError) -> bool {
     TenantError::Conflict { .. } | TenantError::RoleExists { .. } => true,
     TenantError::Kv(inner) => inner.is_retryable(),
     TenantError::Timeout(_) => true,
-    TenantError::Capacity { .. }
+    TenantError::Base(_)
+    | TenantError::Capacity { .. }
     | TenantError::CorruptValue
     | TenantError::CorruptKey
     | TenantError::UnknownTenant

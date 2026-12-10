@@ -9,7 +9,7 @@ use core::{
   slice,
 };
 
-use anydb_base::{OwnedDatum, SqlType};
+use anydb_base::{JsonbDoc, OwnedDatum, SqlType};
 use anydb_pg_err::SQLSTATE_FEATURE_NOT_SUPPORTED;
 use hipstr::{LocalHipByt, LocalHipStr};
 use uuid::Uuid;
@@ -456,7 +456,8 @@ pub fn owned_to_pg_datum(val: &OwnedDatum, expected_ty: SqlType) -> Result<(PgDa
       }
       ptr as usize
     }
-    OwnedDatum::Bytea(b) | OwnedDatum::Jsonb(b) => bytes_to_varlena(b.as_slice()) as usize,
+    OwnedDatum::Bytea(b) => bytes_to_varlena(b.as_slice()) as usize,
+    OwnedDatum::Jsonb(doc) => bytes_to_varlena(doc.as_bytes()) as usize,
     OwnedDatum::Uuid(u) => {
       // SAFETY: PostgreSQL `uuid` Datum points to 16 raw bytes in memory.
       let ptr = unsafe { palloc(16).cast::<u8>() };
@@ -548,9 +549,12 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
       if ptr.is_null() {
         OwnedDatum::Null
       } else {
-        // SAFETY: `varlena*` payload copied into `LocalHipByt`.
+        // SAFETY: `varlena*` payload copied out of PostgreSQL memory.
         let bytes = unsafe { varlena_to_bytes(ptr) };
-        OwnedDatum::Jsonb(LocalHipByt::from(bytes.to_vec()))
+        let doc = JsonbDoc::from_vec(bytes.to_vec()).ok_or_else(|| {
+          AbiError::UnsupportedType("jsonb value is not a validated document".to_owned())
+        })?;
+        OwnedDatum::Jsonb(doc)
       }
     }
     SqlType::Uuid => {

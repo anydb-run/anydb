@@ -5,6 +5,10 @@
 //! counter, so hashing a password or a namespace plus name never copies the
 //! payload onto the heap.
 
+use std::io;
+
+use crate::error::{Error, Result};
+
 /// SHA-1 block width in bytes.
 const BLOCK_LEN: usize = 64;
 /// SHA-1 digest width in bytes.
@@ -124,10 +128,12 @@ pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; DIGEST_LEN] {
 
 /// Fills `buf` from the operating-system CSPRNG.
 ///
-/// Returns `false` when the source is unavailable so a caller can fall back to
-/// its own clock-and-process mix instead of panicking.
-pub fn random_fill(buf: &mut [u8]) -> bool {
-  getrandom::fill(buf).is_ok()
+/// # Errors
+///
+/// Returns [`Error::Io`] carrying the operating-system entropy failure. A
+/// caller must refuse to start rather than fall back to a predictable nonce.
+pub fn random_fill(buf: &mut [u8]) -> Result<()> {
+  getrandom::fill(buf).map_err(|err| Error::Io(io::Error::other(err)))
 }
 
 fn compress(state: &mut [u32; 5], block: &[u8; BLOCK_LEN]) {

@@ -4,7 +4,7 @@
 //! the operator spellings the AST records and the text formatting the host
 //! adapter still needs for `LIKE` and notice arguments.
 
-use anydb_base::{JsonbRef, OwnedDatum, write_date, write_time, write_time_tz};
+use anydb_base::{OwnedDatum, write_date, write_time, write_time_tz};
 
 /// Binary operators recognised by the parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,13 +144,9 @@ pub fn format_datum(value: &OwnedDatum) -> String {
     }
     OwnedDatum::Oid(value) => value.to_string(),
     OwnedDatum::Jsonb(value) => {
-      if let Some(jb) = JsonbRef::from_bytes(value.as_slice()) {
-        let mut raw = Vec::with_capacity(value.len());
-        jb.write_json(&mut raw);
-        String::from_utf8(raw).unwrap_or_default()
-      } else {
-        String::from_utf8_lossy(value).into_owned()
-      }
+      let mut out = String::with_capacity(value.as_bytes().len());
+      value.as_ref().write_json_string(&mut out);
+      out
     }
     OwnedDatum::Inet(value) => value.to_string(),
     OwnedDatum::Numeric(value) => value.to_string(),

@@ -540,9 +540,8 @@ fn datum_to_spi_text(val: &OwnedDatum) -> Option<String> {
     OwnedDatum::Float4(f) => f.to_string(),
     OwnedDatum::Float8(f) => f.to_string(),
     OwnedDatum::Text(s) => s.to_string(),
-    OwnedDatum::Bytea(b) | OwnedDatum::Jsonb(b) => {
-      String::from_utf8_lossy(b.as_slice()).into_owned()
-    }
+    OwnedDatum::Bytea(b) => String::from_utf8_lossy(b.as_slice()).into_owned(),
+    OwnedDatum::Jsonb(doc) => doc.to_json_string(),
     other => format!("{other:?}"),
   })
 }

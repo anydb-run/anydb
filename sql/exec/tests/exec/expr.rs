@@ -28,16 +28,14 @@ fn cross_width_integer_comparison_is_exact() {
 }
 
 fn jsonb(raw: &str) -> OwnedDatum {
-  OwnedDatum::Jsonb(JsonbDoc::from_json_str(raw).expect("jsonb").into_bytes())
+  OwnedDatum::Jsonb(JsonbDoc::from_json_str(raw).expect("jsonb"))
 }
 
 fn jsonb_text(value: &OwnedDatum) -> String {
   let OwnedDatum::Jsonb(raw) = value else {
     panic!("expected jsonb");
   };
-  JsonbDoc::from_raw_bytes(raw.clone())
-    .expect("jsonb")
-    .to_json_string()
+  raw.to_json_string()
 }
 
 #[test]

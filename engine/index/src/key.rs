@@ -242,7 +242,7 @@ pub fn key_datum(value: Datum<'_>) -> Result<KeyDatum<'_>> {
     }
     // Canonical JSONB text is injective for equal documents, so uniqueness and
     // equality lookups share one byte representation.
-    Datum::Jsonb(value) => KeyDatum::Bytea(Cow::Borrowed(value)),
+    Datum::Jsonb(value) => KeyDatum::Bytea(Cow::Borrowed(value.as_bytes())),
     Datum::Array(_) | Datum::Interval(_) | Datum::TimeTz(..) => {
       return Err(Error::InvalidSpec("unsupported index key type"));
     }
@@ -288,7 +288,7 @@ pub fn include_datum(value: Datum<'_>) -> Result<KeyDatum<'_>> {
       KeyDatum::Bytea(Cow::Owned(out))
     }
     Datum::Inet(value) => KeyDatum::Bytea(Cow::Owned(value.to_string().into_bytes())),
-    Datum::Jsonb(value) => KeyDatum::Bytea(Cow::Borrowed(value)),
+    Datum::Jsonb(value) => KeyDatum::Bytea(Cow::Borrowed(value.as_bytes())),
     Datum::TimeTz(micro, offset) => {
       let mut out = Vec::with_capacity(12);
       out.extend_from_slice(&micro.to_be_bytes());

@@ -7,7 +7,7 @@
 
 use core::cell::{Cell, RefCell};
 
-use anydb_base::{Datum, SqlArrayRef, SqlDecimal, SqlType, now_us};
+use anydb_base::{Datum, JsonbDoc, JsonbRef, SqlArrayRef, SqlDecimal, SqlType, now_us};
 use itoa::Buffer;
 use jiff::tz::TimeZone;
 
@@ -100,7 +100,7 @@ impl Default for EvalPolicy {
 /// for the lifetime of one `eval_row` call, while arithmetic stays untouched.
 /// Result arena owned by the context or borrowed from a batch driver.
 enum ScratchSlot<'a> {
-  Owned(Scratch),
+  Owned(Box<Scratch>),
   Borrowed(&'a Scratch),
 }
 
@@ -131,7 +131,7 @@ impl<'a> EvalCtx<'a> {
     Self {
       col_li,
       param_li,
-      scratch: ScratchSlot::Owned(Scratch::default()),
+      scratch: ScratchSlot::Owned(Box::default()),
       now_micro: Cell::new(None),
       ext_regex: None,
       effect: None,
@@ -299,6 +299,12 @@ impl<'a> EvalCtx<'a> {
   #[inline]
   pub(crate) fn alloc_raw_owned(&self, raw: Vec<u8>) -> &[u8] {
     self.scratch.get().alloc_raw_owned(raw)
+  }
+
+  /// Adopts one validated JSONB document and returns a view valid for `'a`.
+  #[inline]
+  pub(crate) fn alloc_jsonb_owned(&self, doc: JsonbDoc) -> JsonbRef<'_> {
+    self.scratch.get().alloc_jsonb_owned(doc)
   }
 
   /// Allocates a value owned by the arena.

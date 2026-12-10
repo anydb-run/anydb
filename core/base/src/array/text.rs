@@ -16,7 +16,6 @@ use super::{
 use crate::{
   datum::{OwnedDatum, write_date, write_hex_bytea, write_time, write_time_tz},
   error::Error,
-  json::JsonbRef,
 };
 
 /// Adapts a byte buffer to [`fmt::Write`] without intermediate strings.
@@ -154,13 +153,7 @@ fn write_owned_elem_text(datum: &OwnedDatum, out: &mut Vec<u8>) {
     OwnedDatum::Interval(interval) => {
       let _ = write!(VecWriter(out), "{interval}");
     }
-    OwnedDatum::Jsonb(raw) => {
-      if let Some(reader) = JsonbRef::from_bytes(raw.as_slice()) {
-        reader.write_json(out);
-      } else {
-        out.extend_from_slice(raw.as_slice());
-      }
-    }
+    OwnedDatum::Jsonb(value) => value.as_ref().write_json(out),
     OwnedDatum::Inet(net) => {
       let _ = write!(VecWriter(out), "{net}");
     }

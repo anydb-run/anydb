@@ -20,7 +20,7 @@ fn call(id: FuncId, param_li: &[Datum<'_>]) -> Result<OwnedDatum, Error> {
 }
 
 fn jsonb(value: &str) -> OwnedDatum {
-  OwnedDatum::Jsonb(JsonbDoc::from_json_str(value).expect("json").into_bytes())
+  OwnedDatum::Jsonb(JsonbDoc::from_json_str(value).expect("json"))
 }
 
 #[test]
@@ -40,7 +40,7 @@ fn jsonb_array_elements_expands_to_an_array() {
   let OwnedDatum::Jsonb(raw) = &doc else {
     unreachable!();
   };
-  let out = call(FuncId::JsonbArrayElements, &[Datum::Jsonb(raw)]).expect("elements");
+  let out = call(FuncId::JsonbArrayElements, &[Datum::Jsonb(raw.as_ref())]).expect("elements");
   let OwnedDatum::Array(array) = &out else {
     panic!("expected array, got {out:?}");
   };
@@ -51,12 +51,16 @@ fn jsonb_array_elements_expands_to_an_array() {
       let OwnedDatum::Jsonb(raw) = view.get_owned(index).expect("element") else {
         panic!("expected jsonb element");
       };
-      JsonbDoc::from_raw_bytes(raw).expect("doc").to_json_string()
+      raw.to_json_string()
     })
     .collect();
   assert_eq!(text_li, vec![r#"{"a":1}"#, "2", r#""x""#]);
 
-  let out = call(FuncId::JsonbArrayElementsText, &[Datum::Jsonb(raw)]).expect("elements text");
+  let out = call(
+    FuncId::JsonbArrayElementsText,
+    &[Datum::Jsonb(raw.as_ref())],
+  )
+  .expect("elements text");
   let OwnedDatum::Array(array) = &out else {
     panic!("expected array, got {out:?}");
   };

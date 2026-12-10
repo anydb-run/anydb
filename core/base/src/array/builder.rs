@@ -15,13 +15,7 @@ use super::{
   },
   text::parse_hex_bytea,
 };
-use crate::{
-  datum::Datum,
-  error::Error,
-  json::{JsonbDoc, JsonbRef},
-  numeric::SqlDecimal,
-  sql_type::SqlType,
-};
+use crate::{datum::Datum, error::Error, json::JsonbDoc, numeric::SqlDecimal, sql_type::SqlType};
 
 /// Builder constructing a single-allocation flat [`SqlArray`].
 pub struct SqlArrayBuilder {
@@ -331,13 +325,8 @@ impl SqlArrayBuilder {
       Datum::Bytea(raw) if is_bytea_like_elem(self.elem_ty) => {
         self.push_varlen_bytes(raw)?;
       }
-      Datum::Jsonb(raw) if self.elem_ty == SqlType::Jsonb => {
-        if JsonbRef::from_bytes(raw).is_some() {
-          self.push_varlen_bytes(raw)?;
-        } else {
-          let doc = JsonbDoc::from_json_bytes(raw)?;
-          self.push_varlen_bytes(doc.as_bytes())?;
-        }
+      Datum::Jsonb(view) if self.elem_ty == SqlType::Jsonb => {
+        self.push_varlen_bytes(view.as_bytes())?;
       }
       Datum::Numeric(num) if self.elem_ty == SqlType::Numeric => {
         self.push_varlen_with(|blob| num.write_text_bytes(blob))?;

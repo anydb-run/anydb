@@ -290,18 +290,20 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
 
   /// Reclaims an unconsumed last identifier of the resident window.
   pub fn try_rollback_last(&self, key: AutoIdKey, allocated_id: i64) -> bool {
-    let mut state = self.state.borrow_mut();
-    let Some(slot) = state.slot_mut(key) else {
+    let state = self.state.borrow_mut();
+    let Some(rolled) = state.with_slot_mut(key, |slot| {
+      if !slot.has_batch || allocated_id < slot.batch_start {
+        return false;
+      }
+      if allocated_id.checked_add(1) != Some(slot.next) {
+        return false;
+      }
+      slot.next = allocated_id;
+      true
+    }) else {
       return false;
     };
-    if !slot.has_batch || allocated_id < slot.batch_start {
-      return false;
-    }
-    if allocated_id.checked_add(1) != Some(slot.next) {
-      return false;
-    }
-    slot.next = allocated_id;
-    true
+    rolled
   }
 
   /// Advances the durable watermark and the cached window past `min_next_val`.
@@ -336,16 +338,16 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
       .await?;
     let mut state = self.state.borrow_mut();
     state.fence_in_flight(key);
-    if let Some(slot) = state.slot_mut(key) {
-      // The durable watermark is authoritative: a reset can move it backward,
-      // and keeping the old `next` would spin through one refill RPC per step
-      // until the local cursor caught up again.
+    // The durable watermark is authoritative: a reset can move it backward,
+    // and keeping the old `next` would spin through one refill RPC per step
+    // until the local cursor caught up again.
+    state.update_slot(key, |slot| {
       slot.next = watermark.saturating_add(1);
       slot.batch_start = slot.next;
       slot.end = watermark;
       slot.has_batch = false;
       slot.fetched_at_ms = now_ms;
-    }
+    });
     Ok(watermark)
   }
 

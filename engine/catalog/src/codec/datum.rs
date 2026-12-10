@@ -105,7 +105,7 @@ pub(crate) fn encode_datum(w: &mut wire::Writer, value: &OwnedDatum) -> Result<(
     }
     OwnedDatum::Jsonb(value) => {
       w.u8(datum_tag::JSONB);
-      w.raw(value.as_slice())?;
+      w.raw(value.as_bytes())?;
     }
     OwnedDatum::Inet(value) => {
       w.u8(datum_tag::INET);
@@ -176,7 +176,7 @@ pub(crate) fn decode_datum(r: &mut wire::Reader<'_>) -> Result<OwnedDatum> {
     datum_tag::JSONB => {
       let raw = r.raw()?;
       let doc = JsonbDoc::from_raw_bytes(LocalHipByt::from(raw)).ok_or(Error::CorruptValue)?;
-      OwnedDatum::Jsonb(doc.into_bytes())
+      OwnedDatum::Jsonb(doc)
     }
     datum_tag::INET => OwnedDatum::Inet(
       r.str_ref()?

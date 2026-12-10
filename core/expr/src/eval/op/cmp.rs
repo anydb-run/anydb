@@ -2,7 +2,7 @@
 
 use core::cmp::Ordering;
 
-use anydb_base::{Datum, JsonbDoc, JsonbRef};
+use anydb_base::Datum;
 
 use super::{
   super::{CompiledRegex, EvalCtx, normalize},
@@ -68,7 +68,7 @@ pub(crate) fn compare_datum(left: Datum<'_>, right: Datum<'_>) -> Result<Orderin
     (Datum::Inet(a), Datum::Inet(b)) => a.cmp(&b),
     (Datum::Numeric(a), Datum::Numeric(b)) => a.cmp(b),
     (Datum::Array(a), Datum::Array(b)) => a.cmp(&b),
-    (Datum::Jsonb(a), Datum::Jsonb(b)) => compare_jsonb(a, b)?,
+    (Datum::Jsonb(a), Datum::Jsonb(b)) => a.cmp(&b),
     _ => {
       return Err(Error::TypeMismatch {
         expected: type_name(left),
@@ -200,24 +200,5 @@ pub(crate) fn predicate<'a>(
       Ok(Datum::Bool(result))
     }
     _ => Err(Error::InvalidArgument("unknown predicate")),
-  }
-}
-
-pub(crate) fn compare_jsonb(a: &[u8], b: &[u8]) -> Result<Ordering> {
-  match (JsonbRef::from_bytes(a), JsonbRef::from_bytes(b)) {
-    (Some(la), Some(rb)) => Ok(la.cmp(&rb)),
-    (Some(la), None) => {
-      let db = JsonbDoc::from_json_bytes(b).map_err(|_| Error::Json("malformed document"))?;
-      Ok(la.cmp(&db.as_ref()))
-    }
-    (None, Some(rb)) => {
-      let da = JsonbDoc::from_json_bytes(a).map_err(|_| Error::Json("malformed document"))?;
-      Ok(da.as_ref().cmp(&rb))
-    }
-    (None, None) => {
-      let da = JsonbDoc::from_json_bytes(a).map_err(|_| Error::Json("malformed document"))?;
-      let db = JsonbDoc::from_json_bytes(b).map_err(|_| Error::Json("malformed document"))?;
-      Ok(da.as_ref().cmp(&db.as_ref()))
-    }
   }
 }

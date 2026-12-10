@@ -14,7 +14,10 @@ mod spi;
 use core::cell::{Cell, RefCell};
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, EngineKind, LeaseOwnerId, NodeId, RoleId, TenantId, TimeoutBudget};
+use anydb_base::{
+  DatabaseId, EngineKind, FlightLead, LeaseOwnerId, NodeId, RoleId, SingleFlight, TenantId,
+  TimeoutBudget, guarded, guarded_wait,
+};
 use anydb_engine_spi::{ConnLease, EngineLoginReq};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -26,9 +29,7 @@ use crate::lease_store::LocalLeaseStore;
 use crate::lookup::NoopLoader;
 use crate::{
   cache::{CacheObserved, TenantCache, TenantInvalidation},
-  cancel::{guarded, guarded_wait},
   error::{Error, Result},
-  flight::{FlightLead, SingleFlight},
   key::ConnLeaseScope,
   lookup::{AuthLookup, DatabasePolicy, TenantLoader, build_lookup},
   model::{AclRecord, ConnLeaseSlice, TenantSnapshot},
@@ -115,7 +116,7 @@ impl<L: TenantLoader> TenantPlane<L, LocalLeaseStore> {
       loader,
       LocalLeaseStore::new(),
       node_id,
-      LeaseOwnerId::generate(),
+      LeaseOwnerId::generate()?,
       false,
     )
   }
@@ -664,8 +665,10 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
             self.conn.borrow_mut().entry(scope).or_default().slice = Some(renewed);
             continue;
           }
-          Err(Error::LeaseLost) => {}
-          Err(error) => return Err(error),
+          Err(error) => match Error::from(error) {
+            Error::LeaseLost => {}
+            error => return Err(error),
+          },
         }
       }
       let req = LeaseReq {
@@ -748,8 +751,11 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
         continue;
       };
       match guarded(self.store.release_slice(&slice, budget), budget, abort).await {
-        Ok(()) | Err(Error::LeaseLost) => released = released.saturating_add(1),
-        Err(error) => return Err(error),
+        Ok(()) => released = released.saturating_add(1),
+        Err(error) => match Error::from(error) {
+          Error::LeaseLost => released = released.saturating_add(1),
+          error => return Err(error),
+        },
       }
     }
     Ok(released)

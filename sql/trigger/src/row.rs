@@ -120,7 +120,8 @@ impl RowImage {
 fn external_byte_cnt(value: &OwnedDatum) -> usize {
   match value {
     OwnedDatum::Text(text) if !text.is_inline() => text.capacity(),
-    OwnedDatum::Bytea(raw) | OwnedDatum::Jsonb(raw) if !raw.is_inline() => raw.capacity(),
+    OwnedDatum::Bytea(raw) if !raw.is_inline() => raw.capacity(),
+    OwnedDatum::Jsonb(doc) => doc.as_bytes().len(),
     OwnedDatum::Vector(vec) => vec.capacity().saturating_mul(size_of::<f32>()),
     OwnedDatum::Numeric(SqlDecimal::Big(_)) => 64,
     OwnedDatum::Array(array) => array.as_bytes().len(),

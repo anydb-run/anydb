@@ -46,7 +46,7 @@ pub(crate) fn fn_hstore_to_jsonb(
     .collect();
   let doc = jsonb_build_object(&entry_li)
     .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "failed to encode hstore as jsonb"))?;
-  Ok(OwnedDatum::Jsonb(doc.into_bytes()))
+  Ok(OwnedDatum::Jsonb(doc))
 }
 
 pub(crate) fn fn_hstore_to_jsonb_loose(
@@ -60,7 +60,7 @@ pub(crate) fn fn_hstore_to_jsonb_loose(
   let json = hstore_json_loose_text(&pair_li)?;
   let doc = JsonbDoc::from_json_str(&json)
     .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "failed to encode hstore as jsonb"))?;
-  Ok(OwnedDatum::Jsonb(doc.into_bytes()))
+  Ok(OwnedDatum::Jsonb(doc))
 }
 
 fn push_json_text(out: &mut String, text: &str) -> Result<()> {

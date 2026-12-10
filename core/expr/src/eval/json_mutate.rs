@@ -73,7 +73,7 @@ pub(super) fn call_delete<'a>(
   }
   let doc =
     JsonbDoc::from_value(&value).map_err(|_| Error::Json("cannot encode jsonb document"))?;
-  Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
+  Ok(Datum::Jsonb(ctx.alloc_jsonb_owned(doc)))
 }
 
 /// Removes the value addressed by one navigation path.

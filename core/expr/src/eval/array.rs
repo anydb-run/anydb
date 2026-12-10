@@ -513,7 +513,7 @@ fn array_element<'a>(
     Some(OwnedDatum::Inet(value)) => Ok(Datum::Inet(value)),
     Some(OwnedDatum::Bytea(value)) => Ok(Datum::Bytea(ctx.alloc_raw(value.as_slice()))),
     Some(OwnedDatum::Vector(value)) => Ok(Datum::Vector(ctx.alloc_vector_owned(value))),
-    Some(OwnedDatum::Jsonb(value)) => Ok(Datum::Jsonb(ctx.alloc_raw(value.as_slice()))),
+    Some(OwnedDatum::Jsonb(value)) => Ok(Datum::Jsonb(ctx.alloc_jsonb_owned(value))),
     Some(_) => Err(Error::InvalidArgument("unsupported array element value")),
     None => Ok(Datum::Null),
   }

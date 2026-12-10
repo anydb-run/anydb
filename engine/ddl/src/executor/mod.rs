@@ -50,7 +50,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let queue = DdlQueue::new(
       backend.clone(),
       shard_cnt,
-      LeaseOwnerId::generate(),
+      LeaseOwnerId::generate()?,
       DEFAULT_DDL_LEASE_MS,
     )?;
     Ok(Self {
