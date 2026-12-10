@@ -55,9 +55,18 @@ fn table_func_out_ty(plan: &PlanRef<'_>, tf: &TableFuncNode) -> Vec<SqlType> {
         .collect()
     }
     TableFunc::JsonbEach => vec![SqlType::Text, SqlType::Jsonb],
+    TableFunc::JsonEach => vec![SqlType::Text, SqlType::Json],
     TableFunc::JsonbEachText => vec![SqlType::Text, SqlType::Text],
     TableFunc::JsonbArrayElements => vec![SqlType::Jsonb],
     TableFunc::JsonbArrayElementsText | TableFunc::JsonbObjectKeys => vec![SqlType::Text],
+    TableFunc::JsonToRecord
+    | TableFunc::JsonToRecordset
+    | TableFunc::JsonbToRecord
+    | TableFunc::JsonbToRecordset => tf
+      .col_def_li
+      .iter()
+      .map(|(_, sql_type)| *sql_type)
+      .collect(),
     // An extension SRF's column types live in the catalog, which the executor
     // compiler cannot read; the width is still known from the bound node.
     TableFunc::ExtSrf => vec![SqlType::Unknown; tf.col_len as usize],

@@ -242,6 +242,15 @@ pub trait CatalogView {
   ) -> Option<PluginFuncDef> {
     self.plugin_func(name, arg_ty_li.len())
   }
+  /// Argument names of a routine, used to reorder `name => value` call sites.
+  fn func_arg_name_li(
+    &self,
+    _schema: Option<&str>,
+    _name: &str,
+    _arg_cnt: usize,
+  ) -> Option<Vec<String>> {
+    None
+  }
   /// Resolves an installed extension operator by symbol and operand types.
   fn plugin_op(
     &self,

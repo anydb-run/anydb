@@ -295,7 +295,10 @@ fn jsonb_nesting_at_limit_round_trip() {
   let deep_two = JsonbDoc::from_json_str(&nested_json_text(64, "2")).unwrap();
 
   assert!(JsonbRef::from_bytes(deep_one.as_bytes()).is_some());
-  assert_eq!(jsonb_strip_nulls(deep_one.as_bytes()).unwrap(), deep_one);
+  assert_eq!(
+    jsonb_strip_nulls(deep_one.as_bytes(), false).unwrap(),
+    deep_one
+  );
 
   assert_ne!(deep_one, deep_two);
   assert!(deep_one < deep_two);
@@ -308,7 +311,7 @@ fn jsonb_nesting_at_limit_round_trip() {
 fn jsonb_nesting_over_limit_is_rejected() {
   // Encoding and null stripping both refuse the 65th container level.
   assert!(JsonbDoc::from_json_str(&nested_json_text(65, "1")).is_err());
-  assert!(jsonb_strip_nulls(nested_json_text(65, "1").as_bytes()).is_err());
+  assert!(jsonb_strip_nulls(nested_json_text(65, "1").as_bytes(), false).is_err());
 
   // Binary validation accepts 64 containers and rejects the 65th.
   let mut at_limit = vec![JSONB_BIN_MAGIC];

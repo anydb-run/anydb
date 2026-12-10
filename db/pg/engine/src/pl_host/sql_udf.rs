@@ -352,6 +352,16 @@ impl SqlUdfEval {
         jsonb_object_key_li(arg_val_li.first().cloned())
           .map_err(|err| plugin_err("XX000", err.to_string()))?,
       ],
+      TableFunc::JsonEach
+      | TableFunc::JsonToRecord
+      | TableFunc::JsonToRecordset
+      | TableFunc::JsonbToRecord
+      | TableFunc::JsonbToRecordset => {
+        return Err(plugin_err(
+          "0A000",
+          "record-producing table function inside a LANGUAGE sql body".to_owned(),
+        ));
+      }
       TableFunc::ExtSrf => {
         return Err(plugin_err(
           "0A000",

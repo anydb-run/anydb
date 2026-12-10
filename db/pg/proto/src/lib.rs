@@ -78,10 +78,11 @@ pub use startup::{
 };
 pub use value::{
   ArrayDimHead, ArrayHead, DecodeBuf, PG_EPOCH_UNIX_DAY, PG_EPOCH_UNIX_MICRO, RECORD_ARRAY_OID,
-  RECORD_OID, RecordField, RecordFieldHead, RecordFieldValue, RecordHead, TimeZoneSpec,
-  UNKNOWN_OID, datum_matches, decode_array_binary, decode_array_text, decode_jsonb_binary,
-  decode_jsonb_text, decode_pg_array_binary, decode_pg_array_binary_with, decode_pg_array_text,
-  decode_record_array_binary, decode_record_binary, encode_array_binary, encode_array_text,
-  encode_datum, encode_datum_binary, encode_datum_text, encode_datum_typed, encode_datum_typed_tz,
-  encode_record_array_binary, encode_record_binary, write_pg_array_binary,
+  RECORD_OID, RecordArrayData, RecordField, RecordFieldHead, RecordFieldValue, RecordHead,
+  TimeZoneSpec, UNKNOWN_OID, datum_matches, decode_array_binary, decode_array_text,
+  decode_jsonb_binary, decode_jsonb_text, decode_pg_array_binary, decode_pg_array_binary_with,
+  decode_pg_array_text, decode_record_array_binary, decode_record_binary, encode_array_binary,
+  encode_array_text, encode_datum, encode_datum_binary, encode_datum_text, encode_datum_typed,
+  encode_datum_typed_tz, encode_record_array_binary, encode_record_array_shaped,
+  encode_record_binary, write_pg_array_binary,
 };

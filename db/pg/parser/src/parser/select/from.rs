@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use super::Parser;
 use crate::{
   Alias, FromItem, FromKind, Ident, Join, Node, NodeId, NodeList,
-  error::{ErrorKind, Result},
+  error::{Error, ErrorKind, Result},
   keyword::word,
   token::Tag,
 };
@@ -320,25 +320,36 @@ impl<'a> Parser<'a> {
 
   /// Parses an optional `(name [type], ...)` alias column list.
   ///
-  /// The type list stays parallel to the name list and is dropped when any
-  /// column omits a type, matching PostgreSQL's all-or-nothing column
-  /// definition syntax.
+  /// The type list stays parallel to the name list. PostgreSQL requires an
+  /// all-or-nothing column definition list, so a mixed `(a int, b)` is a
+  /// syntax error instead of silently dropping the declared types.
   fn parse_alias_column_li(&mut self) -> Result<(NodeList, NodeList)> {
     if !self.eat_tag(Tag::LParen)? {
       return Ok((NodeList::EMPTY, NodeList::EMPTY));
     }
     let mut column_li: SmallVec<[NodeId; 4]> = SmallVec::new();
     let mut col_type_li: SmallVec<[NodeId; 4]> = SmallVec::new();
-    let mut all_typed = true;
+    let mut typed_opt: Option<bool> = None;
     loop {
       if self.eat_tag(Tag::RParen)? {
         break;
       }
       let column = self.parse_ident_any()?;
       column_li.push(self.arena.push_ident(column));
-      if matches!(self.tag(), Tag::Comma | Tag::RParen) {
-        all_typed = false;
-      } else {
+      let typed = !matches!(self.tag(), Tag::Comma | Tag::RParen);
+      match typed_opt {
+        None => typed_opt = Some(typed),
+        Some(expected) if expected != typed => {
+          return Err(Error::new(
+            self.src,
+            self.cur.span.start() as usize,
+            ErrorKind::Syntax,
+            String::from("column definition list must specify a type for every column or none"),
+          ));
+        }
+        Some(_) => {}
+      }
+      if typed {
         col_type_li.push(self.parse_type_name()?);
       }
       if !self.eat_tag(Tag::Comma)? {
@@ -346,7 +357,7 @@ impl<'a> Parser<'a> {
         break;
       }
     }
-    let col_type_li = if all_typed {
+    let col_type_li = if typed_opt == Some(true) {
       self.arena.push_list(col_type_li)
     } else {
       NodeList::EMPTY

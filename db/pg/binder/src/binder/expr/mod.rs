@@ -22,6 +22,8 @@ mod scalar;
 mod subquery;
 mod time_func;
 
+pub(crate) use scalar::order_named_arg;
+
 /// `BETWEEN` modifiers.
 #[derive(Debug, Clone, Copy)]
 struct BetweenFlag {

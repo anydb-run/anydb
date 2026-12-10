@@ -64,9 +64,15 @@ impl DecodeBuf {
       | SqlType::Name
       | SqlType::Varchar
       | SqlType::Bpchar
-      | SqlType::Json
       | SqlType::Cstring
       | SqlType::Unknown => Ok(Datum::Text(raw_str(raw)?)),
+      SqlType::Json => {
+        let text = raw_str(raw)?;
+        validate_json(text.as_bytes())?;
+        Ok(Datum::Text(text))
+      }
+      SqlType::Record => Ok(Datum::Text(raw_str(raw)?)),
+      SqlType::RecordArray => Ok(Datum::Text(raw_str(raw)?)),
       SqlType::Bytea => Ok(Datum::Bytea(decode_bytea(raw, &mut self.bytea)?)),
       SqlType::Uuid => Uuid::parse_str(raw_str(raw)?)
         .map(Datum::Uuid)
@@ -161,9 +167,21 @@ impl DecodeBuf {
       | SqlType::Name
       | SqlType::Varchar
       | SqlType::Bpchar
-      | SqlType::Json
       | SqlType::Cstring
       | SqlType::Unknown => Ok(Datum::Text(raw_str(raw)?)),
+      SqlType::Json => {
+        let text = raw_str(raw)?;
+        validate_json(text.as_bytes())?;
+        Ok(Datum::Text(text))
+      }
+      SqlType::Record => {
+        decode_record_binary(raw)?;
+        Ok(Datum::Bytea(raw))
+      }
+      SqlType::RecordArray => {
+        decode_record_array_binary(raw)?;
+        Ok(Datum::Bytea(raw))
+      }
       SqlType::Bytea => Ok(Datum::Bytea(raw)),
       SqlType::Uuid => Ok(Datum::Uuid(Uuid::from_bytes(fixed(raw)?))),
       SqlType::Timestamp | SqlType::TimestampTz => decode_timestamp(raw),
@@ -266,6 +284,17 @@ impl DecodeBuf {
       FormatCode::Binary => self.decode_binary(sql_type, raw),
     }
   }
+}
+
+/// Rejects malformed JSON input with a lightweight syntax check.
+///
+/// `json` keeps its original text, but a malformed document must fail at the
+/// protocol boundary instead of reaching the expression evaluator.
+#[inline]
+fn validate_json(raw: &[u8]) -> Result<()> {
+  JsonbDoc::from_json_bytes(raw)
+    .map(|_| ())
+    .map_err(|_| ProtoError::BadValue("json"))
 }
 
 #[inline]

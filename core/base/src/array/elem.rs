@@ -33,7 +33,12 @@ pub(super) const fn fixed_elem_width(ty: SqlType) -> Option<usize> {
     | SqlType::Float4
     | SqlType::BinaryFloat
     | SqlType::Date
-    | SqlType::Oid => Some(4),
+    | SqlType::Oid
+    | SqlType::Regclass
+    | SqlType::Regtype
+    | SqlType::Regproc
+    | SqlType::Regnamespace
+    | SqlType::Regrole => Some(4),
     SqlType::Int8
     | SqlType::Uint8
     | SqlType::PgLsn
@@ -105,6 +110,11 @@ pub(super) const fn is_byte_comparable(ty: SqlType) -> bool {
       | SqlType::Int128
       | SqlType::Uint128
       | SqlType::Oid
+      | SqlType::Regclass
+      | SqlType::Regtype
+      | SqlType::Regproc
+      | SqlType::Regnamespace
+      | SqlType::Regrole
       | SqlType::PgLsn
       | SqlType::Year
       | SqlType::Set64
@@ -146,6 +156,14 @@ pub(super) fn encode_fixed_datum(
       dst.copy_from_slice(&v.to_le_bytes());
     }
     (SqlType::Oid, Datum::Oid(v) | Datum::Uint4(v)) => dst.copy_from_slice(&v.to_le_bytes()),
+    (
+      SqlType::Regclass
+      | SqlType::Regtype
+      | SqlType::Regproc
+      | SqlType::Regnamespace
+      | SqlType::Regrole,
+      Datum::Oid(v) | Datum::Uint4(v),
+    ) => dst.copy_from_slice(&v.to_le_bytes()),
     (SqlType::Float4 | SqlType::BinaryFloat, Datum::Float4(v)) => {
       dst.copy_from_slice(&v.to_le_bytes());
     }
@@ -190,6 +208,11 @@ pub(super) fn decode_zero_copy_elem<'a>(ty: SqlType, slice: &'a [u8]) -> Option<
       Some(Datum::Uint4(u32::from_le_bytes(slice.try_into().ok()?)))
     }
     SqlType::Oid => Some(Datum::Oid(u32::from_le_bytes(slice.try_into().ok()?))),
+    SqlType::Regclass
+    | SqlType::Regtype
+    | SqlType::Regproc
+    | SqlType::Regnamespace
+    | SqlType::Regrole => Some(Datum::Oid(u32::from_le_bytes(slice.try_into().ok()?))),
     SqlType::Float4 | SqlType::BinaryFloat => {
       Some(Datum::Float4(f32::from_le_bytes(slice.try_into().ok()?)))
     }
@@ -388,6 +411,16 @@ pub(super) fn raw_matches_datum(ty: SqlType, raw: &[u8], needle: Datum<'_>) -> O
     (SqlType::Oid, Datum::Oid(value) | Datum::Uint4(value)) => read_le(raw)
       .map(u32::from_le_bytes)
       .is_some_and(|actual| actual == value),
+    (
+      SqlType::Regclass
+      | SqlType::Regtype
+      | SqlType::Regproc
+      | SqlType::Regnamespace
+      | SqlType::Regrole,
+      Datum::Oid(value) | Datum::Uint4(value),
+    ) => read_le(raw)
+      .map(u32::from_le_bytes)
+      .is_some_and(|actual| actual == value),
     (SqlType::Int8, Datum::Int8(value)) => read_le(raw)
       .map(i64::from_le_bytes)
       .is_some_and(|actual| actual == value),
@@ -526,7 +559,15 @@ pub(super) fn cmp_elem_slice(ty: SqlType, l: &[u8], r: &[u8]) -> Ordering {
       let rv = r.try_into().ok().map(i32::from_le_bytes);
       lv.cmp(&rv)
     }
-    SqlType::Uint4 | SqlType::Xid | SqlType::Cid | SqlType::Oid => {
+    SqlType::Uint4
+    | SqlType::Xid
+    | SqlType::Cid
+    | SqlType::Oid
+    | SqlType::Regclass
+    | SqlType::Regtype
+    | SqlType::Regproc
+    | SqlType::Regnamespace
+    | SqlType::Regrole => {
       let lv = l.try_into().ok().map(u32::from_le_bytes);
       let rv = r.try_into().ok().map(u32::from_le_bytes);
       lv.cmp(&rv)
@@ -644,12 +685,18 @@ pub(super) fn write_fixed_elem_text(ty: SqlType, raw: &[u8], out: &mut Vec<u8>) 
       Some(value) => push_int!(value),
       None => return false,
     },
-    SqlType::Uint4 | SqlType::Xid | SqlType::Cid | SqlType::Oid => {
-      match read_le!(4, u32::from_le_bytes) {
-        Some(value) => push_int!(value),
-        None => return false,
-      }
-    }
+    SqlType::Uint4
+    | SqlType::Xid
+    | SqlType::Cid
+    | SqlType::Oid
+    | SqlType::Regclass
+    | SqlType::Regtype
+    | SqlType::Regproc
+    | SqlType::Regnamespace
+    | SqlType::Regrole => match read_le!(4, u32::from_le_bytes) {
+      Some(value) => push_int!(value),
+      None => return false,
+    },
     SqlType::Int8 => match read_le!(8, i64::from_le_bytes) {
       Some(value) => push_int!(value),
       None => return false,

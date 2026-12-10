@@ -33,7 +33,7 @@ pub(super) use super::{
   },
   splitter_ctx::build_splitter_ctx_for_leaf,
   srf::{
-    datum_element_li, generate_series, jsonb_array_element_li, jsonb_each_col_li,
-    jsonb_object_key_li,
+    datum_element_li, generate_series, json_each_col_li, json_record_col_li,
+    jsonb_array_element_li, jsonb_each_col_li, jsonb_object_key_li,
   },
 };

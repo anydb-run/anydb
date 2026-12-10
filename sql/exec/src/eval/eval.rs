@@ -225,7 +225,7 @@ fn eval_subtree<'a, P: SysViewHostSpi>(
   lane: &[Datum<'_>],
   eval_input: EvalInput<'a, P>,
 ) -> Result<OwnedDatum> {
-  if !subtree_has_sys(&plan.expr, expr) {
+  if !subtree_has_sys(plan, expr) {
     let ir: ExprIr<'a> = plan.expr;
     let ctx = bind_effect(
       EvalCtx::new(col_li, lane)
@@ -428,14 +428,7 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
   }
   if override_kind.is_none()
     && let Some(ExprNode::Cast { arg, to, type_mod }) = plan.expr.node(expr)
-    && !matches!(
-      *to,
-      SqlType::Regclass
-        | SqlType::Regnamespace
-        | SqlType::Regtype
-        | SqlType::Regproc
-        | SqlType::Regrole
-    )
+    && !cast_requires_sys(plan, *arg, *to)
     && let Some(inner) = eval_leaf_fast(
       plan,
       *arg,
@@ -530,40 +523,41 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
   )
 }
 
-fn subtree_has_sys(ir: &ExprIr<'_>, id: ExprId) -> bool {
-  subtree_has_sys_at(ir, id, 0)
+fn subtree_has_sys(plan: &PlanRef<'_>, id: ExprId) -> bool {
+  subtree_has_sys_at(plan, id, 0)
 }
 
-fn subtree_has_sys_at(ir: &ExprIr<'_>, id: ExprId, depth: usize) -> bool {
+fn subtree_has_sys_at(plan: &PlanRef<'_>, id: ExprId, depth: usize) -> bool {
   if depth > EXPR_MAX_DEPTH {
     return false;
   }
+  let ir = plan.expr;
   let Some(node) = ir.node(id) else {
     return false;
   };
-  if node_is_sys(node) {
+  if node_is_sys(plan, node) {
     return true;
   }
   let next = depth.saturating_add(1);
   match node {
     ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
-      subtree_has_sys_at(ir, *arg, next)
+      subtree_has_sys_at(plan, *arg, next)
     }
     ExprNode::Binary { left, right, .. }
     | ExprNode::And(left, right)
     | ExprNode::Or(left, right)
     | ExprNode::IsDistinct { left, right, .. }
     | ExprNode::NullIf(left, right) => {
-      subtree_has_sys_at(ir, *left, next) || subtree_has_sys_at(ir, *right, next)
+      subtree_has_sys_at(plan, *left, next) || subtree_has_sys_at(plan, *right, next)
     }
     ExprNode::Case { when_li, default } => {
       ir.arg_slice(when_li.clone())
-        .is_some_and(|arg_li| arg_li.iter().any(|child| subtree_has_sys_at(ir, *child, next)))
-        || subtree_has_sys_at(ir, *default, next)
+        .is_some_and(|arg_li| arg_li.iter().any(|child| subtree_has_sys_at(plan, *child, next)))
+        || subtree_has_sys_at(plan, *default, next)
     }
     ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => ir
       .arg_slice(range.clone())
-      .is_some_and(|arg_li| arg_li.iter().any(|child| subtree_has_sys_at(ir, *child, next))),
+      .is_some_and(|arg_li| arg_li.iter().any(|child| subtree_has_sys_at(plan, *child, next))),
     _ => false,
   }
 }

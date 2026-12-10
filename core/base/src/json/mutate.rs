@@ -6,9 +6,11 @@ use super::{JsonbDoc, validate::MAX_JSON_DEPTH};
 use crate::error::Error;
 
 /// Removes object members whose value is JSON `null`, recursively.
-pub fn jsonb_strip_nulls(value: &[u8]) -> Result<JsonbDoc, Error> {
+///
+/// When `strip_in_arrays` is set, `null` array elements are removed as well.
+pub fn jsonb_strip_nulls(value: &[u8], strip_in_arrays: bool) -> Result<JsonbDoc, Error> {
   let mut parsed = JsonbDoc::parse_either(value)?;
-  strip_object_null(&mut parsed, 0)?;
+  strip_object_null(&mut parsed, 0, strip_in_arrays)?;
   JsonbDoc::from_value(&parsed)
 }
 
@@ -48,7 +50,7 @@ pub fn jsonb_insert(
   JsonbDoc::from_value(&root)
 }
 
-fn strip_object_null(value: &mut Value, depth: usize) -> Result<(), Error> {
+fn strip_object_null(value: &mut Value, depth: usize, strip_in_arrays: bool) -> Result<(), Error> {
   if depth > MAX_JSON_DEPTH {
     return Err(Error::LimitExceeded("jsonb nesting exceeds 64 levels"));
   }
@@ -65,14 +67,17 @@ fn strip_object_null(value: &mut Value, depth: usize) -> Result<(), Error> {
       object.remove(&key);
     }
     for (_, item) in object.iter_mut() {
-      strip_object_null(item, depth + 1)?;
+      strip_object_null(item, depth + 1, strip_in_arrays)?;
     }
   } else if value.get_type() == JsonType::Array {
     let Some(array) = value.as_array_mut() else {
       return Ok(());
     };
     for item in array.iter_mut() {
-      strip_object_null(item, depth + 1)?;
+      strip_object_null(item, depth + 1, strip_in_arrays)?;
+    }
+    if strip_in_arrays {
+      array.retain(|item| item.get_type() != JsonType::Null);
     }
   }
   Ok(())
