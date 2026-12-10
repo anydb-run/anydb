@@ -77,6 +77,10 @@ impl From<StoreError> for Error {
       StoreError::Base(err) => Self::Base(err),
       StoreError::Frame(err) => Self::Frame(err),
       StoreError::Kv(err) => Self::Kv(err),
+      StoreError::WrongType => Self::WrongType,
+      StoreError::BadOption => Self::BadOption,
+      StoreError::BadCount => Self::BadCount,
+      StoreError::CorruptZSet => Self::CorruptZSet,
       err => Self::Store(err),
     }
   }

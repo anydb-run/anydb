@@ -262,26 +262,37 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   where
     F: AsyncFnMut() -> Result<Option<T>>,
   {
+    let mut triggered: Option<BlockGuard> = None;
     loop {
       if let Some(value) = attempt().await? {
+        if let Some(mut guard) = triggered.take() {
+          guard.mark_handled();
+        }
         return Ok(Some(value));
       }
       if deadline.is_some_and(|at| Instant::now() >= at) {
+        // Dropping an unhandled triggered guard hands its wake to the next
+        // waiter of the same key instead of losing it across the cancel.
         return Ok(None);
       }
+      // A previous wake that produced no value is released here: dropping it
+      // unhandled re-dispatches the quota to the next waiter of that key.
+      drop(triggered.take());
       let mut guard = self.register_guard(key_li);
       if let Some(value) = attempt().await? {
         guard.mark_handled();
         return Ok(Some(value));
       }
       let Some(mut rx) = guard.take_rx() else {
-        // The entry was dispatched between the recheck and this take; retry
-        // the attempt instead of reporting a spurious timeout.
-        guard.mark_handled();
+        // The entry was dispatched between the recheck and this take; keep the
+        // guard so the next attempt consumes the wake or hands it on.
+        triggered = Some(guard);
         continue;
       };
       match await_wake(&mut rx, deadline).await {
-        BlockOutcome::Woken => guard.mark_handled(),
+        // Keep the guard until the next attempt decides whether this wake was
+        // consumed; only then may the quota be released or marked handled.
+        BlockOutcome::Woken => triggered = Some(guard),
         BlockOutcome::TimedOut | BlockOutcome::Closed => return Ok(None),
       }
     }

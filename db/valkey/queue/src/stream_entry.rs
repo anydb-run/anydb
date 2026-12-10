@@ -7,8 +7,8 @@ use crate::{
   engine::{TxnCtx, ValkeyQueue},
   error::{Error, Result},
   stream::{
-    AddId, ConsumerInfo, GroupInfo, IdBound, StreamEntry, StreamId, StreamInfo, StreamState,
-    TrimBy, TrimCfg, XAddCfg, check_count, unique_id_li,
+    AddId, CONSUMER_INACTIVE_NONE, ConsumerInfo, GroupInfo, IdBound, StreamEntry, StreamId,
+    StreamInfo, StreamState, TrimBy, TrimCfg, XAddCfg, check_count, unique_id_li,
   },
   stream_key::{bound_high, bound_low, entry_key},
 };
@@ -40,7 +40,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         self.store.finish_txn(txn, mutation_li).await?;
         return Ok(None);
       }
-      let version = self.store.next_version(ctx.txn, None).await?;
+      let version = self.alloc_version(&ctx, None).await?;
       let mut fresh = self.stream_new_meta(version);
       let id = resolve_add_id(id, StreamState::new().last_id, self.now_ms(&ctx.view()))?;
       let added = append_entry(self, &mut ctx, &mut fresh, id, field_li, cfg).await?;
@@ -260,7 +260,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
           name,
           pending: consumer.pel_cnt,
           idle_ms: now.saturating_sub(consumer.seen_ms),
-          inactive_ms: now.saturating_sub(consumer.active_ms),
+          inactive_ms: if consumer.active_ms == CONSUMER_INACTIVE_NONE {
+            CONSUMER_INACTIVE_NONE
+          } else {
+            now.saturating_sub(consumer.active_ms)
+          },
         })
         .collect(),
     )

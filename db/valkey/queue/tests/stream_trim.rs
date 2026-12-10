@@ -58,10 +58,10 @@ fn add(queue: &ValkeyQueue<MockTiKvClient>, idx: u64) {
 #[test]
 fn exact_xtrim_removes_more_than_one_work_window() {
   let queue = setup();
-  for idx in 1..=16_385_u64 {
+  for idx in 1..=16_500_u64 {
     add(&queue, idx);
   }
-  assert_eq!(block_on(queue.xlen(b"s")).unwrap(), 16_385);
+  assert_eq!(block_on(queue.xlen(b"s")).unwrap(), 16_500);
   let removed = block_on(queue.xtrim(
     b"s",
     &TrimCfg {
@@ -71,17 +71,17 @@ fn exact_xtrim_removes_more_than_one_work_window() {
     },
   ))
   .unwrap();
-  assert_eq!(removed, 16_384);
+  assert_eq!(removed, 16_499);
   assert_eq!(block_on(queue.xlen(b"s")).unwrap(), 1);
   let entry_li = block_on(queue.xrange(
     b"s",
-    IdBound::Included(StreamId::new(16_385, 0)),
-    IdBound::Included(StreamId::new(16_385, 0)),
+    IdBound::Included(StreamId::new(16_500, 0)),
+    IdBound::Included(StreamId::new(16_500, 0)),
     None,
   ))
   .unwrap();
   assert_eq!(entry_li.len(), 1);
-  assert_eq!(entry_li[0].id, StreamId::new(16_385, 0));
+  assert_eq!(entry_li[0].id, StreamId::new(16_500, 0));
 }
 
 #[test]

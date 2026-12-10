@@ -10,9 +10,9 @@ use crate::{
     ClaimedEntry, GroupMeta, PendingMeta, StreamEntry, StreamId, XAutoClaimCfg, XAutoClaimOutcome,
     XClaimCfg, add_consumer_delta, unique_id_li,
   },
-  stream_group_store::{ConsumerTouch, GroupRef},
+  stream_group_store::{ConsumerRef, ConsumerSlot, GroupRef, shift_count},
   stream_key::{id_of_pending_key, pel_key, pel_range},
-  stream_meta::STREAM_SWEEP_PAGE,
+  stream_meta::STREAM_SWEEP_PAGE_USIZE,
 };
 
 /// Outcome of claiming one identifier.
@@ -37,6 +37,10 @@ struct ClaimRow {
 struct ClaimArg<'a> {
   /// Group data version owning the pending rows.
   group_version: u64,
+  /// Version owning the claiming consumer PEL index.
+  consumer_version: u64,
+  /// Version owning the previous owner PEL index, when that owner is live.
+  owner_version: Option<u64>,
   /// Command timestamp.
   now_ms: u64,
   /// Group name.
@@ -61,18 +65,18 @@ struct ClaimArg<'a> {
 struct ClaimFinish<'a> {
   /// Stream version owning the group metadata row.
   stream_version: u64,
-  /// Group version owning the consumer and pending rows.
-  group_version: u64,
   /// Group name.
   group: &'a [u8],
   /// Acting consumer.
   consumer: &'a [u8],
   /// Command timestamp.
   now_ms: u64,
+  /// Consumer row resolved before the pending writes.
+  slot: ConsumerSlot,
   /// Pending count delta per consumer.
   delta: HashMap<Vec<u8>, i64>,
-  /// Whether the acting consumer interacted successfully.
-  touch: bool,
+  /// Whether the acting consumer delivered an entry.
+  active: bool,
 }
 
 impl<B: KvClient + 'static> ValkeyQueue<B> {
@@ -97,7 +101,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let Some(mut group_meta) = self.stream_group_get(&mut ctx, meta.version, group).await? else {
       return Err(Error::NoGroup);
     };
-    self.stream_share_meta(key, ctx.mutation_li);
+    self.store.share_meta(key, ctx.mutation_li);
     let now = self.store.now_ms(&ctx.view());
     let delivery_ms = claim_time(cfg, now);
     let id_li = unique_id_li(id_li);
@@ -105,11 +109,36 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       .pel_li(&mut ctx, group_meta.version, group, &id_li)
       .await?;
     let entry_li = self.stream_entry_li(&mut ctx, meta.version, &id_li).await?;
+    let group_ref = GroupRef {
+      version: group_meta.version,
+      group,
+    };
+    let slot = self
+      .consumer_slot(&mut ctx, group_ref, consumer, now, false)
+      .await?;
+    let owner_li: Vec<Vec<u8>> = pending_li
+      .iter()
+      .flatten()
+      .map(|pending| pending.consumer.clone())
+      .filter(|owner| owner.as_slice() != consumer)
+      .collect();
+    let version_by_owner = self
+      .consumer_version_map(&mut ctx, group_meta.version, group, &owner_li)
+      .await?;
     let mut delta: HashMap<Vec<u8>, i64> = HashMap::with_capacity(4);
     let mut out = Vec::new();
     for ((id, pending), entry) in id_li.into_iter().zip(pending_li).zip(entry_li) {
+      let owner_version = pending.as_ref().and_then(|pending| {
+        if pending.consumer.as_slice() == consumer {
+          None
+        } else {
+          version_by_owner.get(&pending.consumer).copied()
+        }
+      });
       let arg = ClaimArg {
         group_version: group_meta.version,
+        consumer_version: slot.meta.version,
+        owner_version,
         now_ms: now,
         group,
         consumer,
@@ -136,20 +165,19 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     {
       group_meta.last_id = last_id;
     }
-    let claimed = !out.is_empty();
-    let group_version = group_meta.version;
+    let active = !out.is_empty();
     self
       .finish_claim(
         &mut ctx,
         &mut group_meta,
         ClaimFinish {
           stream_version: meta.version,
-          group_version,
           group,
           consumer,
           now_ms: now,
+          slot,
           delta,
-          touch: claimed,
+          active,
         },
       )
       .await?;
@@ -158,6 +186,10 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   }
 
   /// `XAUTOCLAIM`: scans the pending list and claims idle entries.
+  ///
+  /// The cursor advances with the last entry actually examined in scan order.
+  /// A batch that stops after `count` claims therefore resumes exactly where it
+  /// stopped, so the remaining idle entries of the same page are never skipped.
   pub async fn xautoclaim(
     &self,
     key: &[u8],
@@ -181,8 +213,15 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let Some(mut group_meta) = self.stream_group_get(&mut ctx, meta.version, group).await? else {
       return Err(Error::NoGroup);
     };
-    self.stream_share_meta(key, ctx.mutation_li);
+    self.store.share_meta(key, ctx.mutation_li);
     let now = self.store.now_ms(&ctx.view());
+    let group_ref = GroupRef {
+      version: group_meta.version,
+      group,
+    };
+    let slot = self
+      .consumer_slot(&mut ctx, group_ref, consumer, now, false)
+      .await?;
     let mut delta: HashMap<Vec<u8>, i64> = HashMap::with_capacity(4);
     let mut entry_li = Vec::new();
     let mut deleted_id_li = Vec::new();
@@ -206,8 +245,8 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let mut scanned = 0_usize;
     let mut claimed = 0_usize;
     'scan: while scanned < budget && claimed < cfg.count && cursor < end {
-      let page = usize::try_from(STREAM_SWEEP_PAGE).unwrap_or(usize::MAX);
-      let limit = u32::try_from((budget - scanned).min(page)).unwrap_or(u32::MAX);
+      let limit =
+        u32::try_from((budget - scanned).min(STREAM_SWEEP_PAGE_USIZE)).unwrap_or(u32::MAX);
       let pair_li = self
         .store
         .view_scan(&ctx.view(), &cursor, &end, limit)
@@ -217,28 +256,51 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         break;
       }
       let page_len = pair_li.len();
-      let last = pair_li.last().map(|(key, _)| key.clone());
-      let mut ready_li: Vec<(StreamId, PendingMeta)> = Vec::new();
+      let last_key = pair_li.last().map(|(key, _)| key.clone());
+      let mut row_li: Vec<(StreamId, PendingMeta)> = Vec::with_capacity(page_len);
       for (row_key, raw) in pair_li {
-        let id = id_of_pending_key(&row_key)?;
-        let pending = PendingMeta::decode(&raw)?;
-        scanned = scanned.saturating_add(1);
-        next_start = id.succ().unwrap_or(StreamId::ZERO);
-        if now.saturating_sub(pending.delivery_ms) < cfg.min_idle_ms {
-          continue;
-        }
-        ready_li.push((id, pending));
-        if scanned >= budget {
-          break;
-        }
+        row_li.push((id_of_pending_key(&row_key)?, PendingMeta::decode(&raw)?));
       }
-      let ready_id_li: Vec<StreamId> = ready_li.iter().map(|(id, _)| *id).collect();
+      let ready_idx_li: Vec<usize> = row_li
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, pending))| now.saturating_sub(pending.delivery_ms) >= cfg.min_idle_ms)
+        .map(|(idx, _)| idx)
+        .collect();
+      let ready_id_li: Vec<StreamId> = ready_idx_li.iter().map(|idx| row_li[*idx].0).collect();
       let entry_page = self
         .stream_entry_li(&mut ctx, meta.version, &ready_id_li)
         .await?;
-      for ((id, pending), entry) in ready_li.into_iter().zip(entry_page) {
+      let owner_li: Vec<Vec<u8>> = ready_idx_li
+        .iter()
+        .map(|idx| row_li[*idx].1.consumer.clone())
+        .filter(|owner| owner.as_slice() != consumer)
+        .collect();
+      let version_by_owner = self
+        .consumer_version_map(&mut ctx, group_meta.version, group, &owner_li)
+        .await?;
+      let mut entry_iter = entry_page.into_iter();
+      let mut stop = false;
+      for (id, pending) in row_li {
+        scanned = scanned.saturating_add(1);
+        next_start = id.succ().unwrap_or(StreamId::ZERO);
+        if now.saturating_sub(pending.delivery_ms) < cfg.min_idle_ms {
+          if scanned >= budget {
+            stop = true;
+            break;
+          }
+          continue;
+        }
+        let entry = entry_iter.next().ok_or(Error::CorruptStream)?;
+        let owner_version = if pending.consumer.as_slice() == consumer {
+          None
+        } else {
+          version_by_owner.get(&pending.consumer).copied()
+        };
         let arg = ClaimArg {
           group_version: group_meta.version,
+          consumer_version: slot.meta.version,
+          owner_version,
           now_ms: now,
           group,
           consumer,
@@ -268,33 +330,35 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
           ClaimOutcome::Skipped => {}
         }
         if claimed >= cfg.count || scanned >= budget {
-          break 'scan;
+          stop = true;
+          break;
         }
+      }
+      if stop {
+        break 'scan;
       }
       if page_len < usize::try_from(limit).unwrap_or(usize::MAX) {
         next_start = StreamId::ZERO;
         break;
       }
-      let Some(last) = last else {
+      let Some(mut last_key) = last_key else {
         break;
       };
-      cursor = last;
-      cursor.push(0);
+      last_key.push(0);
+      cursor = last_key;
     }
-    let touched = claimed > 0;
-    let group_version = group_meta.version;
     self
       .finish_claim(
         &mut ctx,
         &mut group_meta,
         ClaimFinish {
           stream_version: meta.version,
-          group_version,
           group,
           consumer,
           now_ms: now,
+          slot,
           delta,
-          touch: touched,
+          active: claimed > 0,
         },
       )
       .await?;
@@ -315,6 +379,14 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     arg: &ClaimArg<'_>,
     row: ClaimRow,
   ) -> Result<ClaimOutcome> {
+    let group_ref = GroupRef {
+      version: arg.group_version,
+      group: arg.group,
+    };
+    let acting_ref = ConsumerRef {
+      version: arg.consumer_version,
+      consumer: arg.consumer,
+    };
     let Some(pending) = row.pending else {
       if !arg.force {
         return Ok(ClaimOutcome::Skipped);
@@ -327,11 +399,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         delivery_ms: arg.delivery_ms,
         delivery_cnt: arg.retry_count.unwrap_or(1),
       };
-      let group_ref = GroupRef {
-        version: arg.group_version,
-        group: arg.group,
-      };
-      self.pel_store(ctx, group_ref, arg.consumer, arg.id, &next)?;
+      self.pel_store(ctx, group_ref, acting_ref, arg.id, &next)?;
       group_meta.pel_cnt = group_meta.pel_cnt.saturating_add(1);
       add_consumer_delta(delta, arg.consumer, 1);
       return Ok(ClaimOutcome::Claimed(ClaimedEntry {
@@ -343,27 +411,41 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if idle < arg.min_idle_ms {
       return Ok(ClaimOutcome::Skipped);
     }
+    let owner_is_acting = pending.consumer.as_slice() == arg.consumer;
+    if !owner_is_acting && arg.owner_version.is_none() {
+      // The previous owner was deleted, so the pending row is stale and may not
+      // be claimed; only the group-wide row is left to drop.
+      self.pel_delete_group(ctx, arg.group_version, arg.group, arg.id)?;
+      return Ok(ClaimOutcome::Skipped);
+    }
+    let owner_ref = if owner_is_acting {
+      Some(acting_ref)
+    } else {
+      arg.owner_version.map(|version| ConsumerRef {
+        version,
+        consumer: pending.consumer.as_slice(),
+      })
+    };
     let Some(entry) = row.entry else {
-      self.pel_delete(
-        ctx,
-        arg.group_version,
-        arg.group,
-        pending.consumer.as_slice(),
-        arg.id,
-      )?;
-      group_meta.pel_cnt = group_meta.pel_cnt.saturating_sub(1);
-      add_consumer_delta(delta, pending.consumer.as_slice(), -1);
+      // The entry row is gone, so the pending row is dropped. A live owner also
+      // loses one pending count; a stale owner was already deducted when its
+      // consumer was deleted.
+      if owner_is_acting {
+        self.pel_delete(ctx, group_ref, acting_ref, arg.id)?;
+        add_consumer_delta(delta, arg.consumer, -1);
+        group_meta.pel_cnt = group_meta.pel_cnt.saturating_sub(1);
+      } else if let Some(owner_ref) = owner_ref {
+        self.pel_delete(ctx, group_ref, owner_ref, arg.id)?;
+        add_consumer_delta(delta, pending.consumer.as_slice(), -1);
+        group_meta.pel_cnt = group_meta.pel_cnt.saturating_sub(1);
+      }
       return Ok(ClaimOutcome::Deleted(arg.id));
     };
-    if pending.consumer.as_slice() != arg.consumer {
-      self.pel_delete(
-        ctx,
-        arg.group_version,
-        arg.group,
-        pending.consumer.as_slice(),
-        arg.id,
-      )?;
-      add_consumer_delta(delta, pending.consumer.as_slice(), -1);
+    if !owner_is_acting {
+      if let Some(owner_ref) = owner_ref {
+        self.pel_delete(ctx, group_ref, owner_ref, arg.id)?;
+        add_consumer_delta(delta, pending.consumer.as_slice(), -1);
+      }
       add_consumer_delta(delta, arg.consumer, 1);
     }
     let next = PendingMeta {
@@ -375,11 +457,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         None => pending.delivery_cnt.saturating_add(1),
       },
     };
-    let group_ref = GroupRef {
-      version: arg.group_version,
-      group: arg.group,
-    };
-    self.pel_store(ctx, group_ref, arg.consumer, arg.id, &next)?;
+    self.pel_store(ctx, group_ref, acting_ref, arg.id, &next)?;
     Ok(ClaimOutcome::Claimed(ClaimedEntry {
       id: arg.id,
       entry: if arg.justid { None } else { Some(entry) },
@@ -390,35 +468,35 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     &self,
     ctx: &mut TxnCtx<'_, B>,
     group_meta: &mut GroupMeta,
-    mut finish: ClaimFinish<'_>,
+    finish: ClaimFinish<'_>,
   ) -> Result<()> {
-    let acting = finish.delta.remove(finish.consumer).unwrap_or(0);
-    let delta_li: Vec<(Vec<u8>, i64)> = finish.delta.drain().collect();
-    self
-      .consumer_adjust_li(ctx, finish.group_version, finish.group, &delta_li)
-      .await?;
-    if finish.touch || acting != 0 {
-      let group_ref = GroupRef {
-        version: finish.group_version,
-        group: finish.group,
-      };
-      let created = self
-        .consumer_touch(
-          ctx,
-          ConsumerTouch {
-            group: group_ref,
-            consumer: finish.consumer,
-            now_ms: finish.now_ms,
-            delta: acting,
-            active: finish.touch,
-          },
-        )
-        .await?;
-      if created {
+    let ClaimFinish {
+      stream_version,
+      group,
+      consumer,
+      now_ms,
+      mut slot,
+      mut delta,
+      active,
+    } = finish;
+    let acting = delta.remove(consumer).unwrap_or(0);
+    if active {
+      slot.meta.active_ms = now_ms;
+    }
+    if active || acting != 0 {
+      slot.meta.seen_ms = now_ms;
+      slot.meta.pel_cnt = shift_count(slot.meta.pel_cnt, acting);
+      self.consumer_store(ctx, group_meta.version, group, consumer, &slot.meta)?;
+      if slot.created {
         group_meta.consumer_cnt = group_meta.consumer_cnt.saturating_add(1);
+        group_meta.consumer_version_li.push(slot.meta.version);
       }
     }
-    self.group_store(ctx, finish.stream_version, finish.group, group_meta)
+    let delta_li: Vec<(Vec<u8>, i64)> = delta.into_iter().collect();
+    self
+      .consumer_adjust_li(ctx, group_meta.version, group, &delta_li)
+      .await?;
+    self.group_store(ctx, stream_version, group, group_meta)
   }
 }
 

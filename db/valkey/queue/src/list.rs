@@ -14,10 +14,21 @@ use zerocopy::{
 };
 
 use crate::{
-  cfg::{LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE},
+  cfg::{LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE, chunk_seq_of},
+  chunk::{decode_inline_item_li, encode_inline_item_li},
   engine::{TxnCtx, ValkeyQueue},
   error::{Error, Result},
+  list_chunk_row::ChunkBound,
 };
+
+/// Source and destination sides of one list move.
+#[derive(Debug, Clone, Copy)]
+struct MoveSide {
+  /// Side popped from the source.
+  from: ListSide,
+  /// Side pushed onto the destination.
+  to: ListSide,
+}
 
 /// Side of a list one command reads or appends from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,6 +299,10 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   }
 
   /// `LMOVE`: atomically moves one element between two lists.
+  ///
+  /// A chunked source or destination only reads and rewrites its boundary
+  /// chunk and keeps its version, so moving one element of a huge list never
+  /// materializes the interior chunks.
   pub async fn lmove(
     &self,
     src: &[u8],
@@ -295,6 +310,16 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     from_left: bool,
     to_left: bool,
   ) -> Result<Option<Vec<u8>>> {
+    let side_from = if from_left {
+      ListSide::Left
+    } else {
+      ListSide::Right
+    };
+    let side_to = if to_left {
+      ListSide::Left
+    } else {
+      ListSide::Right
+    };
     let txn = self.store.begin_txn().await?;
     let mut mutation_li = Vec::new();
     let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
@@ -304,50 +329,298 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       vec![src.to_vec(), dst.to_vec()]
     };
     let (meta_li, expired_li) = self.store.load_meta_view(&ctx.view(), &key_li).await?;
-    self.drop_expired(&expired_li, ctx.mutation_li)?;
+    self.drop_expired(&mut ctx, &expired_li).await?;
     let src_meta = meta_li.first().cloned().flatten();
-    let dst_meta = meta_li.get(1).cloned().flatten();
+    let dst_meta = if src == dst {
+      src_meta.clone()
+    } else {
+      meta_li.get(1).cloned().flatten()
+    };
     let Some(src_meta) = src_meta else {
       self.store.finish_txn(txn, mutation_li).await?;
       return Ok(None);
     };
     list_check(&src_meta)?;
-    let mut src_item_li = self.list_read_all(&mut ctx, &src_meta).await?;
-    if src_item_li.is_empty() {
+    if let Some(dst_meta) = &dst_meta {
+      list_check(dst_meta)?;
+    }
+    let src_len = self.list_len_view(&mut ctx, &src_meta).await?;
+    if src_len == 0 {
       self.store.finish_txn(txn, mutation_li).await?;
       return Ok(None);
     }
-    let item = if from_left {
-      src_item_li.remove(0)
-    } else {
-      src_item_li.pop().ok_or(Error::CorruptList)?
-    };
-    if src == dst {
-      let at = if to_left { 0 } else { src_item_li.len() };
-      src_item_li.insert(at, item.clone());
-      self
-        .list_rewrite_txn(&mut ctx, src, &src_meta, &src_item_li)
-        .await?;
-    } else {
-      self
-        .list_rewrite_txn(&mut ctx, src, &src_meta, &src_item_li)
-        .await?;
-      let mut dst_item_li = match &dst_meta {
-        Some(meta) => {
-          list_check(meta)?;
-          self.list_read_all(&mut ctx, meta).await?
-        }
-        None => Vec::new(),
+    let item = if src == dst {
+      let move_side = MoveSide {
+        from: side_from,
+        to: side_to,
       };
-      let at = if to_left { 0 } else { dst_item_li.len() };
-      dst_item_li.insert(at, item.clone());
       self
-        .list_store_txn(&mut ctx, dst, dst_meta.as_ref(), &dst_item_li)
+        .lmove_self(&mut ctx, src, &src_meta, src_len, move_side)
+        .await?
+    } else {
+      let item = self.lmove_pop(&mut ctx, src, &src_meta, side_from).await?;
+      self
+        .lmove_push(&mut ctx, dst, dst_meta.as_ref(), side_to, &item)
         .await?;
-    }
+      item
+    };
     self.store.finish_txn(txn, mutation_li).await?;
     self.dispatch_key(dst, 1);
     Ok(Some(item))
+  }
+
+  /// Rotates one element inside a single list.
+  async fn lmove_self(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    key: &[u8],
+    meta: &ValkeyMeta,
+    len: usize,
+    move_side: MoveSide,
+  ) -> Result<Vec<u8>> {
+    let MoveSide {
+      from: side_from,
+      to: side_to,
+    } = move_side;
+    if side_from == side_to || len == 1 {
+      return self.list_peek_one(ctx, meta, side_from).await;
+    }
+    match meta.encoding_tag() {
+      LIST_ENC_CHUNKED => {
+        let (head, tail) = head_tail(meta)?;
+        let width = self.chunk();
+        if chunk_seq_of(head, width) == chunk_seq_of(tail - 1, width) {
+          let seq = chunk_seq_of(head, width);
+          let mut chunk = self
+            .list_read_chunk(ctx, meta.version, seq)
+            .await?
+            .ok_or(Error::CorruptList)?;
+          let item = match side_from {
+            ListSide::Left => {
+              let item = chunk.item_li.remove(0);
+              chunk.item_li.push(item.clone());
+              item
+            }
+            ListSide::Right => {
+              let item = chunk.item_li.pop().ok_or(Error::CorruptList)?;
+              chunk.item_li.insert(0, item.clone());
+              item
+            }
+          };
+          self.list_write_chunk(ctx, meta.version, seq, &chunk)?;
+          return Ok(item);
+        }
+        let (item, bound) = self
+          .list_chunk_pop_one(ctx, meta.version, ChunkBound { head, tail }, side_from)
+          .await?;
+        let bound = self
+          .list_chunk_push_one(ctx, meta.version, bound, side_to, &item)
+          .await?;
+        self.write_list_bounds(ctx, key, meta, bound)?;
+        Ok(item)
+      }
+      LIST_ENC_INLINE => {
+        let mut item_li = decode_inline_item_li(&meta.ext_header)?;
+        let item = match side_from {
+          ListSide::Left => {
+            let item = item_li.remove(0);
+            item_li.push(item.clone());
+            item
+          }
+          ListSide::Right => {
+            let item = item_li.pop().ok_or(Error::CorruptList)?;
+            item_li.insert(0, item.clone());
+            item
+          }
+        };
+        self.list_rewrite_txn(ctx, key, meta, &item_li).await?;
+        Ok(item)
+      }
+      LIST_ENC_AUTOID => {
+        let mut item_li = self.auto_read_all(ctx, meta).await?;
+        let item = match side_from {
+          ListSide::Left => {
+            let item = item_li.remove(0);
+            item_li.push(item.clone());
+            item
+          }
+          ListSide::Right => {
+            let item = item_li.pop().ok_or(Error::CorruptList)?;
+            item_li.insert(0, item.clone());
+            item
+          }
+        };
+        self.list_rewrite_txn(ctx, key, meta, &item_li).await?;
+        Ok(item)
+      }
+      _ => Err(Error::CorruptList),
+    }
+  }
+
+  /// Removes one element from the source list.
+  async fn lmove_pop(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    key: &[u8],
+    meta: &ValkeyMeta,
+    side: ListSide,
+  ) -> Result<Vec<u8>> {
+    match meta.encoding_tag() {
+      LIST_ENC_CHUNKED => {
+        let (head, tail) = head_tail(meta)?;
+        let (item, bound) = self
+          .list_chunk_pop_one(ctx, meta.version, ChunkBound { head, tail }, side)
+          .await?;
+        if bound.head >= bound.tail {
+          self.store.push_drop(key, meta, ctx.mutation_li)?;
+          self.forget_append(key);
+        } else {
+          self.write_list_bounds(ctx, key, meta, bound)?;
+        }
+        Ok(item)
+      }
+      LIST_ENC_INLINE => {
+        let mut item_li = decode_inline_item_li(&meta.ext_header)?;
+        let item = if side.is_left() {
+          item_li.remove(0)
+        } else {
+          item_li.pop().ok_or(Error::CorruptList)?
+        };
+        if item_li.is_empty() {
+          self.store.push_drop(key, meta, ctx.mutation_li)?;
+          self.forget_append(key);
+        } else {
+          let mut next = meta.clone();
+          next.kind = ValkeyType::List;
+          next.encoding = LIST_ENC_INLINE;
+          next.len_mode = 0;
+          next.exact_len = i64::try_from(item_li.len()).map_err(|_| Error::BadCount)?;
+          next.ext_header = encode_inline_item_li(&item_li)?;
+          self.store.push_meta(key, &next, ctx.mutation_li)?;
+        }
+        Ok(item)
+      }
+      LIST_ENC_AUTOID => {
+        let mut out = self.auto_pop_txn(ctx, key, meta, side, 1).await?;
+        out.pop().ok_or(Error::CorruptList)
+      }
+      _ => Err(Error::CorruptList),
+    }
+  }
+
+  /// Appends one element to the destination list.
+  async fn lmove_push(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    key: &[u8],
+    meta: Option<&ValkeyMeta>,
+    side: ListSide,
+    item: &[u8],
+  ) -> Result<()> {
+    let Some(meta) = meta else {
+      return self
+        .list_store_txn(ctx, key, None, &[item.to_vec()])
+        .await
+        .map(|_| ());
+    };
+    match meta.encoding_tag() {
+      LIST_ENC_CHUNKED => {
+        let (head, tail) = head_tail(meta)?;
+        let bound = self
+          .list_chunk_push_one(ctx, meta.version, ChunkBound { head, tail }, side, item)
+          .await?;
+        self.write_list_bounds(ctx, key, meta, bound)
+      }
+      LIST_ENC_INLINE => {
+        let mut item_li = decode_inline_item_li(&meta.ext_header)?;
+        if side.is_left() {
+          item_li.insert(0, item.to_vec());
+        } else {
+          item_li.push(item.to_vec());
+        }
+        if inline_fits(&item_li, self.cfg.inline_max_bytes, self.chunk()) {
+          let mut next = meta.clone();
+          next.kind = ValkeyType::List;
+          next.encoding = LIST_ENC_INLINE;
+          next.len_mode = 0;
+          next.exact_len = i64::try_from(item_li.len()).map_err(|_| Error::BadCount)?;
+          next.ext_header = encode_inline_item_li(&item_li)?;
+          self.store.push_meta(key, &next, ctx.mutation_li)?;
+          Ok(())
+        } else {
+          self
+            .list_store_txn(ctx, key, Some(meta), &item_li)
+            .await
+            .map(|_| ())
+        }
+      }
+      LIST_ENC_AUTOID => self
+        .auto_push_txn(ctx, key, meta, side, &[item.to_vec()])
+        .await
+        .map(|_| ()),
+      _ => Err(Error::CorruptList),
+    }
+  }
+
+  /// Writes the head/tail cursor of a surviving chunked list.
+  fn write_list_bounds(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    key: &[u8],
+    meta: &ValkeyMeta,
+    bound: ChunkBound,
+  ) -> Result<()> {
+    let span = bound
+      .tail
+      .checked_sub(bound.head)
+      .ok_or(Error::CorruptList)?;
+    let mut next = meta.clone();
+    next.kind = ValkeyType::List;
+    next.exact_len = span;
+    set_head_tail(&mut next, bound.head, bound.tail);
+    self.store.push_meta(key, &next, ctx.mutation_li)?;
+    Ok(())
+  }
+
+  /// Reads the element at one boundary of a list.
+  async fn list_peek_one(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    meta: &ValkeyMeta,
+    side: ListSide,
+  ) -> Result<Vec<u8>> {
+    match meta.encoding_tag() {
+      LIST_ENC_CHUNKED => {
+        let (head, tail) = head_tail(meta)?;
+        let width = self.chunk();
+        let pos = if side.is_left() { head } else { tail - 1 };
+        let seq = chunk_seq_of(pos, width);
+        let chunk = self
+          .list_read_chunk(ctx, meta.version, seq)
+          .await?
+          .ok_or(Error::CorruptList)?;
+        if side.is_left() {
+          chunk.item_li.into_iter().next()
+        } else {
+          chunk.item_li.into_iter().next_back()
+        }
+        .ok_or(Error::CorruptList)
+      }
+      LIST_ENC_INLINE => {
+        let item_li = decode_inline_item_li(&meta.ext_header)?;
+        if side.is_left() {
+          item_li.into_iter().next()
+        } else {
+          item_li.into_iter().next_back()
+        }
+        .ok_or(Error::CorruptList)
+      }
+      LIST_ENC_AUTOID => self
+        .auto_peek_one(ctx, meta, side)
+        .await?
+        .ok_or(Error::CorruptList),
+      _ => Err(Error::CorruptList),
+    }
   }
 
   /// `LMPOP`: pops from the first non-empty key in argument order.

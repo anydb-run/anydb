@@ -60,6 +60,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let len = usize::try_from(tail.saturating_sub(head)).map_err(|_| Error::CorruptList)?;
     let Some((begin, end)) = normalize_range(start, stop, len) else {
       self.store.push_drop(key, meta, ctx.mutation_li)?;
+      self.forget_append(key);
       return Ok(());
     };
     if begin == 0 && end == len {

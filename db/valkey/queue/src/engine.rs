@@ -5,7 +5,7 @@
 //! helpers. What remains here is the per-core waiter registry, the key-wake
 //! inbox and the AutoID cache that only make sense on one worker core.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use anydb_autoid::{BoundedAutoIdCache, TiKvAutoIdStore};
@@ -14,11 +14,11 @@ use anydb_cdc::{WatchEvent, WatchKind};
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 pub(crate) use anydb_valkey_store::View;
 use anydb_valkey_store::{
-  SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, counter_slot_key, hash_data_end, meta_key,
+  SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType, counter_slot_key, hash_data_end,
   sub_key,
 };
 use hio_sync::AbortToken;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet};
 
 use crate::{
   block::{BlockGuard, BlockState},
@@ -33,13 +33,19 @@ pub(crate) struct TxnCtx<'a, B: KvClient + 'static> {
   pub txn: &'a TiKvTxn<B>,
   /// Mutations committed when the command finishes.
   pub mutation_li: &'a mut Vec<MutationEntry>,
+  /// Whether this command already allocated a container version.
+  pub version_used: Cell<bool>,
 }
 
 impl<'a, B: KvClient + 'static> TxnCtx<'a, B> {
   /// Builds one context.
   #[inline]
   pub(crate) fn new(txn: &'a TiKvTxn<B>, mutation_li: &'a mut Vec<MutationEntry>) -> Self {
-    Self { txn, mutation_li }
+    Self {
+      txn,
+      mutation_li,
+      version_used: Cell::new(false),
+    }
   }
 
   /// Borrows this transaction as a store read view.
@@ -139,12 +145,6 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     self.cfg.chunk_item_max as i64
   }
 
-  /// Logical metadata key of one user key.
-  #[inline]
-  pub(crate) fn meta_key_of(&self, key: &[u8]) -> Vec<u8> {
-    meta_key(self.tenant_id(), self.db_id(), key)
-  }
-
   /// PD TSO physical milliseconds at the latest observed snapshot.
   #[inline]
   pub(crate) fn gc_ms(&self, ctx: &TxnCtx<'_, B>) -> u64 {
@@ -189,14 +189,73 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     Ok(())
   }
 
-  /// Drops every expired container found while loading metadata.
-  pub(crate) fn drop_expired(
+  /// Allocates one globally unique container version inside `ctx`.
+  ///
+  /// The first allocation reuses the transaction start timestamp. A command
+  /// that writes several containers needs a distinct version per container, so
+  /// a later allocation asks a fresh probe transaction for a strictly newer
+  /// timestamp instead of reusing the start of the current one.
+  pub(crate) async fn alloc_version(
     &self,
+    ctx: &TxnCtx<'_, B>,
+    old: Option<&ValkeyMeta>,
+  ) -> Result<u64> {
+    if !ctx.version_used.replace(true) {
+      return Ok(self.store.next_version(ctx.txn, old).await?);
+    }
+    let probe = self.store.begin_txn().await?;
+    let version = self.store.next_version(&probe, None).await?;
+    drop(probe);
+    Ok(version)
+  }
+
+  /// Queues every group and consumer version of one stream for reclaim.
+  ///
+  /// Group rows already list the independent version of every consumer PEL
+  /// index, so reclaiming a whole stream never scans consumer rows.
+  pub(crate) async fn release_stream_version(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    version: u64,
+  ) -> Result<()> {
+    let group_li = self.group_scan(ctx, version).await?;
+    let enqueued_ms = self.gc_ms(ctx);
+    for (_, group) in group_li {
+      self
+        .store
+        .push_gc_task(group.version, enqueued_ms, ctx.mutation_li)?;
+      for consumer_version in group.consumer_version_li {
+        self
+          .store
+          .push_gc_task(consumer_version, enqueued_ms, ctx.mutation_li)?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Drops one container, reclaiming every stream group version it owns.
+  async fn drop_container(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    key: &[u8],
+    meta: &ValkeyMeta,
+  ) -> Result<()> {
+    if meta.kind == ValkeyType::Stream {
+      self.release_stream_version(ctx, meta.version).await?;
+    }
+    self.store.push_drop(key, meta, ctx.mutation_li)?;
+    self.forget_append(key);
+    Ok(())
+  }
+
+  /// Drops every expired container found while loading metadata.
+  pub(crate) async fn drop_expired(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
     expired_li: &[(Vec<u8>, ValkeyMeta)],
-    mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
     for (key, meta) in expired_li {
-      self.store.push_drop(key, meta, mutation_li)?;
+      self.drop_container(ctx, key, meta).await?;
     }
     Ok(())
   }
@@ -313,7 +372,35 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   }
 
   /// `DEL`: removes containers and queues their external versions for GC.
+  ///
+  /// A deleted stream also owns independent consumer-group versions, so the
+  /// queue collects them from the group rows and hands every one to the shared
+  /// GC queue instead of leaving the sub-rows behind as permanent orphans.
   pub async fn del(&self, key_li: &[Vec<u8>]) -> Result<u64> {
-    Ok(self.store.del(key_li).await?)
+    let mut seen: HashSet<&[u8]> = HashSet::default();
+    let mut unique_key_li = Vec::with_capacity(key_li.len());
+    for key in key_li {
+      if seen.insert(key.as_slice()) {
+        unique_key_li.push(key.clone());
+      }
+    }
+    let txn = self.store.begin_txn().await?;
+    let mut mutation_li = Vec::new();
+    let mut ctx = TxnCtx::new(&txn, &mut mutation_li);
+    let (meta_li, expired_li) = self
+      .store
+      .load_meta_view(&ctx.view(), &unique_key_li)
+      .await?;
+    self.drop_expired(&mut ctx, &expired_li).await?;
+    let mut cnt = 0_u64;
+    for (key, meta) in unique_key_li.iter().zip(meta_li) {
+      let Some(meta) = meta else {
+        continue;
+      };
+      self.drop_container(&mut ctx, key, &meta).await?;
+      cnt = cnt.saturating_add(1);
+    }
+    self.store.finish_txn(txn, mutation_li).await?;
+    Ok(cnt)
   }
 }

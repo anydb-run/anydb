@@ -1,16 +1,19 @@
 //! Consumer-group, consumer and pending-entry row access.
 //!
-//! A group owns one metadata row, one metadata row per consumer, one pending
-//! row per identifier ordered by that identifier, and one consumer-scoped
-//! pending index row. The ordered rows let `XPENDING` and `XAUTOCLAIM` stream
-//! through a group's pending list without materializing it in memory.
+//! A group owns one metadata row under the stream version and one pending row
+//! per identifier under its own group version. A consumer additionally owns an
+//! independent version for its pending index, so deleting a consumer only
+//! removes its metadata row and hands that version to the shared GC queue
+//! instead of walking the pending list. Group-wide pending rows stay under the
+//! group version and are skipped lazily once their consumer is gone.
 
 use anydb_kv::{KvClient, MutationEntry};
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
   engine::{TxnCtx, ValkeyQueue},
   error::Result,
-  stream::{ConsumerMeta, GroupMeta, PendingMeta, StreamId},
+  stream::{CONSUMER_INACTIVE_NONE, ConsumerMeta, GroupMeta, PendingMeta, StreamId},
   stream_key::{
     consumer_key, consumer_name_of_key, consumer_pel_key, consumer_pel_range_for, consumer_range,
     group_meta_key, group_meta_range, group_name_of_meta_key, id_of_pending_key, pel_key,
@@ -27,18 +30,21 @@ pub(crate) struct GroupRef<'a> {
   pub group: &'a [u8],
 }
 
-/// One consumer interaction recorded by a group command.
-pub(crate) struct ConsumerTouch<'a> {
-  /// Group owning the consumer row.
-  pub group: GroupRef<'a>,
+/// Borrowed identity of one consumer and its PEL index version.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConsumerRef<'a> {
+  /// Version owning the consumer PEL index rows.
+  pub version: u64,
   /// Consumer name.
   pub consumer: &'a [u8],
-  /// Command timestamp.
-  pub now_ms: u64,
-  /// Pending count delta.
-  pub delta: i64,
-  /// Whether the interaction delivered or claimed an entry.
-  pub active: bool,
+}
+
+/// One consumer row read before a command writes its pending index.
+pub(crate) struct ConsumerSlot {
+  /// Current row, with the interaction time already advanced.
+  pub meta: ConsumerMeta,
+  /// Whether this command has to insert the row.
+  pub created: bool,
 }
 
 impl<B: KvClient + 'static> ValkeyQueue<B> {
@@ -119,6 +125,47 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     }
   }
 
+  /// Reads one consumer row, allocating a version when the row is new.
+  ///
+  /// The returned row is not written; callers that only need the version of
+  /// the pending index can keep it in memory until they store the row once.
+  pub(crate) async fn consumer_slot(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    group_ref: GroupRef<'_>,
+    consumer: &[u8],
+    now_ms: u64,
+    active: bool,
+  ) -> Result<ConsumerSlot> {
+    if let Some(mut meta) = self
+      .consumer_get(ctx, group_ref.version, group_ref.group, consumer)
+      .await?
+    {
+      meta.seen_ms = now_ms;
+      if active {
+        meta.active_ms = now_ms;
+      }
+      return Ok(ConsumerSlot {
+        meta,
+        created: false,
+      });
+    }
+    let version = self.alloc_version(ctx, None).await?;
+    Ok(ConsumerSlot {
+      meta: ConsumerMeta {
+        version,
+        seen_ms: now_ms,
+        active_ms: if active {
+          now_ms
+        } else {
+          CONSUMER_INACTIVE_NONE
+        },
+        pel_cnt: 0,
+      },
+      created: true,
+    })
+  }
+
   /// Reads a batch of consumer metadata rows in one `BatchGet`.
   pub(crate) async fn consumer_li(
     &self,
@@ -150,6 +197,30 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       .collect()
   }
 
+  /// Maps the live consumers of one group to their PEL index versions.
+  ///
+  /// A name missing from the result belongs to a consumer whose metadata row
+  /// was already deleted, so its group-wide pending rows are stale.
+  pub(crate) async fn consumer_version_map(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    version: u64,
+    group: &[u8],
+    name_li: &[Vec<u8>],
+  ) -> Result<HashMap<Vec<u8>, u64>> {
+    let mut out = HashMap::with_capacity(name_li.len());
+    if name_li.is_empty() {
+      return Ok(out);
+    }
+    let meta_li = self.consumer_li(ctx, version, group, name_li).await?;
+    for (name, meta) in name_li.iter().zip(meta_li) {
+      if let Some(meta) = meta {
+        out.insert(name.clone(), meta.version);
+      }
+    }
+    Ok(out)
+  }
+
   /// Writes one consumer metadata row.
   pub(crate) fn consumer_store(
     &self,
@@ -177,40 +248,6 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let key = consumer_key(self.tenant_id(), self.db_id(), version, group, consumer)?;
     ctx.mutation_li.push(MutationEntry::delete(&key));
     Ok(())
-  }
-
-  /// Updates one consumer interaction time and pending count.
-  ///
-  /// Returns `true` when the consumer row did not exist yet, so the caller can
-  /// keep the group consumer counter in sync.
-  pub(crate) async fn consumer_touch(
-    &self,
-    ctx: &mut TxnCtx<'_, B>,
-    touch: ConsumerTouch<'_>,
-  ) -> Result<bool> {
-    let ConsumerTouch {
-      group: group_ref,
-      consumer,
-      now_ms,
-      delta,
-      active,
-    } = touch;
-    let existing = self
-      .consumer_get(ctx, group_ref.version, group_ref.group, consumer)
-      .await?;
-    let created = existing.is_none();
-    let mut meta = existing.unwrap_or(ConsumerMeta {
-      seen_ms: now_ms,
-      active_ms: 0,
-      pel_cnt: 0,
-    });
-    meta.seen_ms = now_ms;
-    if active {
-      meta.active_ms = now_ms;
-    }
-    meta.pel_cnt = shift_count(meta.pel_cnt, delta);
-    self.consumer_store(ctx, group_ref.version, group_ref.group, consumer, &meta)?;
-    Ok(created)
   }
 
   /// Adjusts pending counts of several consumers in one `BatchGet`.
@@ -307,7 +344,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     &self,
     ctx: &mut TxnCtx<'_, B>,
     group_ref: GroupRef<'_>,
-    consumer: &[u8],
+    consumer_ref: ConsumerRef<'_>,
     id: StreamId,
     meta: &PendingMeta,
   ) -> Result<()> {
@@ -324,9 +361,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let index = consumer_pel_key(
       self.tenant_id(),
       self.db_id(),
-      group_ref.version,
+      consumer_ref.version,
       group_ref.group,
-      consumer,
+      consumer_ref.consumer,
       id,
     )?;
     ctx.mutation_li.push(MutationEntry::put(&index, b""));
@@ -337,15 +374,40 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   pub(crate) fn pel_delete(
     &self,
     ctx: &mut TxnCtx<'_, B>,
-    version: u64,
-    group: &[u8],
-    consumer: &[u8],
+    group_ref: GroupRef<'_>,
+    consumer_ref: ConsumerRef<'_>,
     id: StreamId,
   ) -> Result<()> {
-    let key = pel_key(self.tenant_id(), self.db_id(), version, group, id)?;
+    let key = pel_key(
+      self.tenant_id(),
+      self.db_id(),
+      group_ref.version,
+      group_ref.group,
+      id,
+    )?;
     ctx.mutation_li.push(MutationEntry::delete(&key));
-    let index = consumer_pel_key(self.tenant_id(), self.db_id(), version, group, consumer, id)?;
+    let index = consumer_pel_key(
+      self.tenant_id(),
+      self.db_id(),
+      consumer_ref.version,
+      group_ref.group,
+      consumer_ref.consumer,
+      id,
+    )?;
     ctx.mutation_li.push(MutationEntry::delete(&index));
+    Ok(())
+  }
+
+  /// Deletes a group-wide pending row whose consumer index is already gone.
+  pub(crate) fn pel_delete_group(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    group_version: u64,
+    group: &[u8],
+    id: StreamId,
+  ) -> Result<()> {
+    let key = pel_key(self.tenant_id(), self.db_id(), group_version, group, id)?;
+    ctx.mutation_li.push(MutationEntry::delete(&key));
     Ok(())
   }
 
@@ -353,17 +415,17 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   pub(crate) async fn consumer_pel_page(
     &self,
     ctx: &mut TxnCtx<'_, B>,
-    group_ref: GroupRef<'_>,
-    consumer: &[u8],
+    group: &[u8],
+    consumer_ref: ConsumerRef<'_>,
     after: StreamId,
     limit: u32,
   ) -> Result<Vec<StreamId>> {
     let (begin, end) = consumer_pel_range_for(
       self.tenant_id(),
       self.db_id(),
-      group_ref.version,
-      group_ref.group,
-      Some((consumer, after)),
+      consumer_ref.version,
+      group,
+      Some((consumer_ref.consumer, after)),
     )?;
     if begin >= end {
       return Ok(Vec::new());

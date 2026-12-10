@@ -5,17 +5,15 @@
 //! a head or tail mutation touches exactly one chunk row. Interior chunks stay
 //! full at the configured width and never carry a hole.
 
-use anydb_kv::{KvClient, MutationEntry};
+use anydb_kv::KvClient;
 use anydb_valkey_store::{ValkeyMeta, ValkeyType, key_hash8};
 
 use crate::{
   cfg::{
     LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE, LIST_LEN_MODE_SHARDED, chunk_seq_of,
-    chunk_start_of, list_chunk_key,
+    chunk_start_of,
   },
-  chunk::{
-    ListChunk, decode_inline_item_li, decode_list_chunk, encode_inline_item_li, encode_list_chunk,
-  },
+  chunk::{decode_inline_item_li, encode_inline_item_li},
   engine::{TxnCtx, ValkeyQueue},
   error::{Error, Result},
   list::{ListPop, ListSide, head_tail, inline_fits, list_check, set_head_tail},
@@ -35,7 +33,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       .store
       .load_meta_view(&ctx.view(), &[key.to_vec()])
       .await?;
-    self.drop_expired(&expired_li, ctx.mutation_li)?;
+    self.drop_expired(ctx, &expired_li).await?;
     let meta = meta_li.pop().flatten();
     if let Some(meta) = &meta {
       list_check(meta)?;
@@ -216,6 +214,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if len == 0 {
       if let Some(old) = old {
         self.store.push_drop(key, old, ctx.mutation_li)?;
+        self.forget_append(key);
       }
       return Ok(0);
     }
@@ -241,7 +240,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         self.store.push_meta(key, &next, ctx.mutation_li)?;
         return Ok(len);
       }
-      let version = self.store.next_version(ctx.txn, old).await?;
+      let version = self.alloc_version(ctx, old).await?;
       let mut meta = ValkeyMeta::new(ValkeyType::List, version);
       meta.expire_at_ms = expire_at_ms;
       meta.encoding = LIST_ENC_INLINE;
@@ -253,7 +252,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       }
       return Ok(len);
     }
-    let version = self.store.next_version(ctx.txn, old).await?;
+    let version = self.alloc_version(ctx, old).await?;
     let mut meta = ValkeyMeta::new(ValkeyType::List, version);
     meta.expire_at_ms = expire_at_ms;
     meta.encoding = LIST_ENC_CHUNKED;
@@ -280,7 +279,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     item_li: &[Vec<u8>],
   ) -> Result<usize> {
     let len = item_li.len();
-    let version = self.store.next_version(ctx.txn, Some(old)).await?;
+    let version = self.alloc_version(ctx, Some(old)).await?;
     let mut meta = ValkeyMeta::new(ValkeyType::List, version);
     meta.expire_at_ms = old.expire_at_ms;
     meta.encoding = LIST_ENC_AUTOID;
@@ -441,6 +440,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         };
         if rest_item_li.is_empty() {
           self.store.push_drop(key, &meta, ctx.mutation_li)?;
+          self.forget_append(key);
         } else {
           let mut next = meta.clone();
           next.exact_len = i64::try_from(rest_item_li.len()).map_err(|_| Error::BadCount)?;
@@ -515,7 +515,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
           } else {
             chunk.start_off = chunk
               .start_off
-              .saturating_add(u8::try_from(take).unwrap_or(u8::MAX));
+              .saturating_add(u8::try_from(take).map_err(|_| Error::CorruptList)?);
             self.list_write_chunk(ctx, meta.version, seq, &chunk)?;
           }
         }
@@ -536,6 +536,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     }
     if head >= tail {
       self.store.push_drop(key, meta, ctx.mutation_li)?;
+      self.forget_append(key);
     } else {
       let span = tail.checked_sub(head).ok_or(Error::CorruptList)?;
       let mut next = meta.clone();
@@ -544,212 +545,6 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       self.store.push_meta(key, &next, ctx.mutation_li)?;
     }
     Ok(out)
-  }
-
-  /// Reads absolute positions `[begin, end)` of a chunked list.
-  async fn list_read_range_i64(
-    &self,
-    ctx: &mut TxnCtx<'_, B>,
-    meta: &ValkeyMeta,
-    begin: i64,
-    end: i64,
-  ) -> Result<Vec<Vec<u8>>> {
-    if begin >= end {
-      return Ok(Vec::new());
-    }
-    let width = self.chunk();
-    let first_seq = chunk_seq_of(begin, width);
-    let last_seq = chunk_seq_of(end - 1, width);
-    let mut key_li = Vec::new();
-    let mut seq = first_seq;
-    while seq <= last_seq {
-      key_li.push(list_chunk_key(
-        self.tenant_id(),
-        self.db_id(),
-        meta.version,
-        seq,
-      ));
-      seq += 1;
-    }
-    let value_li = self.store.view_get_li(&ctx.view(), key_li).await?;
-    let mut out = Vec::new();
-    for (offset, value) in value_li.into_iter().enumerate() {
-      let seq = first_seq + i64::try_from(offset).map_err(|_| Error::CorruptList)?;
-      let Some(raw) = value else {
-        return Err(Error::CorruptList);
-      };
-      let chunk = decode_list_chunk(&raw)?;
-      let cstart = chunk_start_of(seq, width);
-      let chunk_begin = cstart + i64::from(chunk.start_off);
-      for (idx, item) in chunk.item_li.into_iter().enumerate() {
-        let pos = chunk_begin + i64::try_from(idx).map_err(|_| Error::CorruptList)?;
-        if pos >= begin && pos < end {
-          out.push(item);
-        }
-      }
-    }
-    Ok(out)
-  }
-
-  /// Reads one absolute position through a chunk row.
-  async fn list_chunk_get(
-    &self,
-    ctx: &mut TxnCtx<'_, B>,
-    version: u64,
-    pos: i64,
-  ) -> Result<Option<Vec<u8>>> {
-    let width = self.chunk();
-    let seq = chunk_seq_of(pos, width);
-    let Some(chunk) = self.list_read_chunk(ctx, version, seq).await? else {
-      return Ok(None);
-    };
-    let cstart = chunk_start_of(seq, width);
-    let off = usize::try_from(pos - cstart)
-      .ok()
-      .and_then(|off| off.checked_sub(usize::from(chunk.start_off)));
-    Ok(off.and_then(|off| chunk.item_li.get(off).cloned()))
-  }
-
-  async fn list_rpush_chunk_li(
-    &self,
-    ctx: &mut TxnCtx<'_, B>,
-    version: u64,
-    tail: i64,
-    item_li: &[Vec<u8>],
-  ) -> Result<()> {
-    let width = self.chunk();
-    let width_usize = usize::try_from(width).map_err(|_| Error::CorruptList)?;
-    let mut pos = tail;
-    let mut idx = 0_usize;
-    while idx < item_li.len() {
-      let seq = chunk_seq_of(pos, width);
-      let cstart = chunk_start_of(seq, width);
-      let off = usize::try_from(pos - cstart).map_err(|_| Error::CorruptList)?;
-      let mut chunk = match self.list_read_chunk(ctx, version, seq).await? {
-        Some(chunk) => chunk,
-        None => ListChunk {
-          start_off: u8::try_from(off).map_err(|_| Error::CorruptList)?,
-          item_li: Vec::new(),
-        },
-      };
-      let used = usize::from(chunk.start_off) + chunk.item_li.len();
-      if used != off {
-        return Err(Error::CorruptList);
-      }
-      let room = width_usize.saturating_sub(off);
-      let take = room.min(item_li.len() - idx);
-      chunk.item_li.extend_from_slice(&item_li[idx..idx + take]);
-      self.list_write_chunk(ctx, version, seq, &chunk)?;
-      pos += i64::try_from(take).map_err(|_| Error::CorruptList)?;
-      idx += take;
-    }
-    Ok(())
-  }
-
-  async fn list_lpush_chunk_li(
-    &self,
-    ctx: &mut TxnCtx<'_, B>,
-    version: u64,
-    head: i64,
-    item_li: &[Vec<u8>],
-  ) -> Result<()> {
-    let width = self.chunk();
-    let cnt = i64::try_from(item_li.len()).map_err(|_| Error::BadCount)?;
-    let new_head = head.checked_sub(cnt).ok_or(Error::BadCount)?;
-    let final_li: Vec<Vec<u8>> = item_li.iter().rev().cloned().collect();
-    let mut seq = chunk_seq_of(new_head, width);
-    let last_seq = chunk_seq_of(head - 1, width);
-    while seq <= last_seq {
-      let cstart = chunk_start_of(seq, width);
-      let seg_start = new_head.max(cstart);
-      let seg_end = head.min(cstart + width);
-      if seg_start >= seg_end {
-        seq += 1;
-        continue;
-      }
-      let first = usize::try_from(seg_start - new_head).map_err(|_| Error::CorruptList)?;
-      let take = usize::try_from(seg_end - seg_start).map_err(|_| Error::CorruptList)?;
-      let new_item_li: Vec<Vec<u8>> = final_li
-        .get(first..first + take)
-        .ok_or(Error::CorruptList)?
-        .to_vec();
-      let start_off = u8::try_from(seg_start - cstart).map_err(|_| Error::CorruptList)?;
-      let overlap = seg_end == head && head.rem_euclid(width) != 0;
-      let chunk = if overlap {
-        match self.list_read_chunk(ctx, version, seq).await? {
-          Some(mut old) => {
-            let mut merged_item_li = new_item_li;
-            merged_item_li.append(&mut old.item_li);
-            ListChunk {
-              start_off,
-              item_li: merged_item_li,
-            }
-          }
-          None => ListChunk {
-            start_off,
-            item_li: new_item_li,
-          },
-        }
-      } else {
-        ListChunk {
-          start_off,
-          item_li: new_item_li,
-        }
-      };
-      self.list_write_chunk(ctx, version, seq, &chunk)?;
-      seq += 1;
-    }
-    Ok(())
-  }
-
-  pub(crate) async fn list_read_chunk(
-    &self,
-    ctx: &mut TxnCtx<'_, B>,
-    version: u64,
-    seq: i64,
-  ) -> Result<Option<ListChunk>> {
-    let key = list_chunk_key(self.tenant_id(), self.db_id(), version, seq);
-    let mut value_li = self.store.view_get_li(&ctx.view(), vec![key]).await?;
-    match value_li.pop().flatten() {
-      Some(raw) => Ok(Some(decode_list_chunk(&raw)?)),
-      None => Ok(None),
-    }
-  }
-
-  pub(crate) fn list_write_chunk(
-    &self,
-    ctx: &mut TxnCtx<'_, B>,
-    version: u64,
-    seq: i64,
-    chunk: &ListChunk,
-  ) -> Result<()> {
-    let key = list_chunk_key(self.tenant_id(), self.db_id(), version, seq);
-    let raw = encode_list_chunk(chunk)?;
-    ctx.mutation_li.push(MutationEntry::put(&key, &raw));
-    Ok(())
-  }
-
-  pub(crate) fn list_delete_chunk(&self, ctx: &mut TxnCtx<'_, B>, version: u64, seq: i64) {
-    let key = list_chunk_key(self.tenant_id(), self.db_id(), version, seq);
-    ctx.mutation_li.push(MutationEntry::delete(&key));
-  }
-
-  fn write_chunk_li(
-    &self,
-    ctx: &mut TxnCtx<'_, B>,
-    version: u64,
-    item_li: &[Vec<u8>],
-  ) -> Result<()> {
-    let width = usize::try_from(self.chunk()).map_err(|_| Error::CorruptList)?;
-    for (idx, group) in item_li.chunks(width).enumerate() {
-      let seq = i64::try_from(idx).map_err(|_| Error::BadCount)?;
-      let chunk = ListChunk {
-        start_off: 0,
-        item_li: group.to_vec(),
-      };
-      self.list_write_chunk(ctx, version, seq, &chunk)?;
-    }
-    Ok(())
   }
 
   /// Increments the append counter of one key and returns the new value.

@@ -92,7 +92,7 @@ pub(crate) fn encode_inline_item_li(item_li: &[Vec<u8>]) -> Result<Vec<u8>> {
 }
 
 /// Decodes an inline item sequence produced by [`encode_inline_item_li`].
-pub(crate) fn decode_inline_item_li(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
+pub fn decode_inline_item_li(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
   if raw.is_empty() {
     return Ok(Vec::new());
   }
