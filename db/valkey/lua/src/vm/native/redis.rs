@@ -4,20 +4,22 @@ use std::rc::Rc;
 
 use anydb_valkey_proto::RespVersion;
 
-use super::{arg, bytes_arg, err_table, number_arg};
+use super::{arg, bytes_arg, number_arg};
 use crate::{
   Error, Result,
   builtin::Native,
-  host::{AsyncLuaHostSpi, wait_ready},
+  host::LuaHost,
   registry::Registration,
   rt::{Key, TableRef, Thread, Value},
   sha1,
   value::{LuaKey, LuaTable, LuaValue},
-  vm::{Ctx, fatal_error, value_internal, value_public},
+  vm::Ctx,
 };
 
 /// Lua version text reported to scripts.
-const SERVER_VERSION: &[u8] = b"9.0.0";
+const SERVER_VERSION: &[u8] = b"9.2.1";
+/// Numeric form of [`SERVER_VERSION`] as `0xMMmmpp`.
+const REDIS_VERSION_NUM: f64 = 0x0009_0201 as f64;
 
 /// Installs the `redis` library.
 pub(super) fn install(table: &TableRef) {
@@ -40,7 +42,10 @@ pub(super) fn install(table: &TableRef) {
     );
   }
   for name in ["REDIS_VERSION_NUM", "VALKEY_VERSION_NUM"] {
-    lib.raw_set(Key::Str(Rc::from(name.as_bytes())), Value::Number(90_000.0));
+    lib.raw_set(
+      Key::Str(Rc::from(name.as_bytes())),
+      Value::Number(REDIS_VERSION_NUM),
+    );
   }
 }
 
@@ -59,14 +64,13 @@ pub(super) const ENTRY_LI: &[(&str, Native)] = &[
 ];
 
 /// Dispatches one `redis` builtin.
-pub(super) fn invoke<H: AsyncLuaHostSpi>(
+pub(super) fn invoke<H: LuaHost>(
   _thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   native: Native,
   arg_li: &[Value],
 ) -> Result<Option<Vec<Value>>> {
   let out = match native {
-    Native::RedisCall | Native::RedisPCall => call_host(ctx, native == Native::RedisPCall, arg_li)?,
     Native::RedisLog => {
       let level = number_arg(arg_li, 0)? as i32;
       let msg = bytes_arg(arg_li, 1)?;
@@ -94,35 +98,7 @@ pub(super) fn invoke<H: AsyncLuaHostSpi>(
   Ok(Some(out))
 }
 
-fn call_host<H: AsyncLuaHostSpi>(
-  ctx: &mut Ctx<'_, H>,
-  is_pcall: bool,
-  arg_li: &[Value],
-) -> Result<Vec<Value>> {
-  let mut cmd = bytes_arg(arg_li, 0)?;
-  cmd.make_ascii_uppercase();
-  let host_arg_li: Vec<LuaValue> = arg_li.iter().skip(1).map(value_public).collect();
-  let out = if is_pcall {
-    wait_ready(ctx.host.pcall(&cmd, &host_arg_li))
-  } else {
-    wait_ready(ctx.host.call(&cmd, &host_arg_li))
-  };
-  match out {
-    Ok(raw) => Ok(vec![value_internal(&raw)]),
-    Err(err) => {
-      if fatal_error(&err) {
-        return Err(err);
-      }
-      if is_pcall {
-        Ok(vec![err_table(format!("{err}").as_bytes())])
-      } else {
-        Err(err)
-      }
-    }
-  }
-}
-
-fn set_resp<H: AsyncLuaHostSpi>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<()> {
+fn set_resp<H: LuaHost>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<()> {
   let [arg_val] = arg_li else {
     return Err(Error::Runtime("server.setresp() requires one argument."));
   };
@@ -141,7 +117,7 @@ fn reply_table(field: &[u8], raw: &[u8]) -> Value {
   Value::from_public(&LuaValue::Table(Box::new(table)))
 }
 
-fn register<H: AsyncLuaHostSpi>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<()> {
+fn register<H: LuaHost>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<()> {
   let first = arg(arg_li, 0);
   let (name, flag_li, callback) = if let Value::Table(spec) = &first {
     let name = spec

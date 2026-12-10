@@ -19,7 +19,7 @@ use hio_sync::AbortToken;
 use self::{native::install_global, op::step};
 use crate::{
   DEFAULT_INSTR_BUDGET, Error, Result, compile_source,
-  host::{AsyncLuaHostSpi, HostCall, NoopLuaHost, wait_ready},
+  host::{HostCall, LuaHost},
   proto::{LuaProto, MAX_CONST, MAX_STACK},
   registry::Registration,
   reply::error_table,
@@ -50,7 +50,7 @@ struct CallSpec {
 }
 
 /// Per-execution borrow bundle.
-pub struct Ctx<'a, H: AsyncLuaHostSpi> {
+pub struct Ctx<'a, H: LuaHost> {
   abort: &'a AbortToken,
   timeout: TimeoutBudget,
   quota: &'a mut Quota,
@@ -67,7 +67,7 @@ pub struct Ctx<'a, H: AsyncLuaHostSpi> {
   resp_version: &'a mut RespVersion,
 }
 
-impl<H: AsyncLuaHostSpi> Ctx<'_, H> {
+impl<H: LuaHost> Ctx<'_, H> {
   fn charge(&mut self) -> Result<()> {
     if self.quota.left == 0 {
       return Err(Error::BudgetExhausted);
@@ -147,7 +147,11 @@ pub enum ExecState {
 ///
 /// `PhantomData<*mut ()>` keeps the VM `!Send` even when the host type is
 /// `Send`: one script always runs on the core that owns its session.
-pub struct LuaVm<H: AsyncLuaHostSpi = NoopLuaHost> {
+pub struct LuaVm<H: LuaHost> {
+  /// Shared read-only `_G` prototype built once per VM.
+  base_global: TableRef,
+  /// String metatable installed alongside [`Self::base_global`].
+  str_meta: Option<TableRef>,
   global_map: LuaTable,
   host: H,
   budget: u32,
@@ -158,53 +162,22 @@ pub struct LuaVm<H: AsyncLuaHostSpi = NoopLuaHost> {
   _not_send: PhantomData<*mut ()>,
 }
 
-impl LuaVm<NoopLuaHost> {
-  /// Builds a VM with the default instruction budget.
-  #[inline]
-  #[must_use]
-  pub fn new() -> Self {
-    Self::with_budget(DEFAULT_INSTR_BUDGET)
-  }
-
-  /// Builds a VM with an explicit instruction budget.
-  #[inline]
-  #[must_use]
-  pub fn with_budget(budget: u32) -> Self {
-    Self {
-      global_map: LuaTable::new(),
-      host: NoopLuaHost,
-      budget,
-      timeout: TimeoutBudget::empty(),
-      reg_out: Vec::new(),
-      rng: 0x9E37_79B9_7F4A_7C15,
-      resp_version: RespVersion::Resp2,
-      _not_send: PhantomData,
-    }
-  }
-}
-
-impl<H: AsyncLuaHostSpi> LuaVm<H> {
+impl<H: LuaHost> LuaVm<H> {
   /// Builds a VM with a host callback implementation.
   #[inline]
   #[must_use]
   pub fn with_host(host: H) -> Self {
-    Self {
-      global_map: LuaTable::new(),
-      host,
-      budget: DEFAULT_INSTR_BUDGET,
-      timeout: TimeoutBudget::empty(),
-      reg_out: Vec::new(),
-      rng: 0x9E37_79B9_7F4A_7C15,
-      resp_version: RespVersion::Resp2,
-      _not_send: PhantomData,
-    }
+    Self::with_host_budget(host, DEFAULT_INSTR_BUDGET)
   }
 
   /// Builds a VM with a host implementation and an explicit budget.
   #[inline]
   #[must_use]
   pub fn with_host_budget(host: H, budget: u32) -> Self {
+    let (base_global, str_meta) = build_base_global();
     Self {
+      base_global,
+      str_meta,
       global_map: LuaTable::new(),
       host,
       budget,
@@ -267,46 +240,26 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
     take(&mut self.reg_out)
   }
 
-  /// Executes one chunk until it returns.
-  pub fn execute(&mut self, proto: &Rc<LuaProto>, abort: &AbortToken) -> Result<LuaValue> {
-    let timeout = self.timeout;
-    self.run(proto, abort, timeout)
-  }
-
-  /// Executes one chunk with an explicit deadline.
-  pub fn execute_with_timeout(
-    &mut self,
-    proto: &Rc<LuaProto>,
-    abort: &AbortToken,
-    timeout: TimeoutBudget,
-  ) -> Result<LuaValue> {
-    self.run(proto, abort, timeout)
-  }
-
   /// Executes one chunk cooperatively, yielding to the core between slices.
-  pub async fn execute_async(
-    &mut self,
-    proto: &Rc<LuaProto>,
-    abort: &AbortToken,
-  ) -> Result<LuaValue> {
+  pub async fn execute(&mut self, proto: &Rc<LuaProto>, abort: &AbortToken) -> Result<LuaValue> {
     let timeout = self.timeout;
-    self.run_async(proto, abort, timeout).await
+    self.run(proto, abort, timeout).await
   }
 
   /// Executes one chunk cooperatively with an explicit deadline.
-  pub async fn execute_async_with_timeout(
+  pub async fn execute_with_timeout(
     &mut self,
     proto: &Rc<LuaProto>,
     abort: &AbortToken,
     timeout: TimeoutBudget,
   ) -> Result<LuaValue> {
-    self.run_async(proto, abort, timeout).await
+    self.run(proto, abort, timeout).await
   }
 
   /// Compiles and executes one source chunk.
-  pub fn eval(&mut self, src: &[u8], abort: &AbortToken) -> Result<LuaValue> {
+  pub async fn eval(&mut self, src: &[u8], abort: &AbortToken) -> Result<LuaValue> {
     let proto = compile_source(src)?;
-    self.execute(&proto, abort)
+    self.execute(&proto, abort).await
   }
 
   fn setup(&self, proto: &Rc<LuaProto>) -> Result<Setup> {
@@ -319,53 +272,17 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
     if proto.code.is_empty() {
       return Err(Error::Runtime("lua chunk has no instruction"));
     }
-    let global = Table::new_shared();
-    let str_meta = install_global(&global);
+    let global = Rc::clone(&self.base_global);
     seed_global(&global, &self.global_map);
-    global.borrow_mut().raw_set(
-      Key::Str(Rc::from(b"_G".as_slice())),
-      Value::Table(Rc::clone(&global)),
-    );
     let quota = Quota {
       left: self.budget,
       tick: 0,
     };
     let thread = Thread::main(Rc::clone(proto));
-    Ok((global, str_meta, quota, thread))
+    Ok((global, self.str_meta.clone(), quota, thread))
   }
 
-  fn run(
-    &mut self,
-    proto: &Rc<LuaProto>,
-    abort: &AbortToken,
-    timeout: TimeoutBudget,
-  ) -> Result<LuaValue> {
-    let (global, str_meta, mut quota, mut thread) = self.setup(proto)?;
-    self.reg_out.clear();
-    self.resp_version = RespVersion::Resp2;
-    self.host.set_resp(RespVersion::Resp2);
-    let outcome = {
-      let mut ctx = Ctx {
-        abort,
-        timeout,
-        quota: &mut quota,
-        host: &mut self.host,
-        global: Rc::clone(&global),
-        str_meta,
-        running: None,
-        rng: self.rng,
-        reg: &mut self.reg_out,
-        resp_version: &mut self.resp_version,
-      };
-      match ctx.check_timeout() {
-        Ok(()) => drive_sync(&mut thread, &mut ctx),
-        Err(err) => Err(err),
-      }
-    };
-    finish(outcome, thread)
-  }
-
-  async fn run_async(
+  async fn run(
     &mut self,
     proto: &Rc<LuaProto>,
     abort: &AbortToken,
@@ -395,11 +312,15 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
   }
 }
 
-impl Default for LuaVm<NoopLuaHost> {
-  #[inline]
-  fn default() -> Self {
-    Self::new()
-  }
+/// Builds the shared standard-library environment of one VM.
+fn build_base_global() -> (TableRef, Option<TableRef>) {
+  let global = Table::new_shared();
+  let str_meta = install_global(&global);
+  global.borrow_mut().raw_set(
+    Key::Str(Rc::from(b"_G".as_slice())),
+    Value::Table(Rc::clone(&global)),
+  );
+  (global, str_meta)
 }
 
 fn finish(outcome: Result<ExecState>, thread: Thread) -> Result<LuaValue> {
@@ -451,30 +372,7 @@ fn apply_host(thread: &mut Thread, call: HostCall, out: Result<LuaValue>) -> Res
   op::write_result(caller, call.dst, call.retc, &value_li, multi_cnt)
 }
 
-fn drive_sync<H: AsyncLuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
-  loop {
-    match step(thread, ctx)? {
-      ExecState::HostCall => {
-        let Some(call) = thread.pending.take() else {
-          return Err(Error::Runtime("missing host call"));
-        };
-        let out = if call.is_pcall {
-          wait_ready(ctx.host.pcall(&call.cmd, &call.arg_li))
-        } else {
-          wait_ready(ctx.host.call(&call.cmd, &call.arg_li))
-        };
-        apply_host(thread, call, out)?;
-      }
-      ExecState::Running => {}
-      other => return Ok(other),
-    }
-  }
-}
-
-async fn drive_async<H: AsyncLuaHostSpi>(
-  thread: &mut Thread,
-  ctx: &mut Ctx<'_, H>,
-) -> Result<ExecState> {
+async fn drive_async<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
   loop {
     let mut slice = YIELD_EVERY;
     loop {
@@ -527,7 +425,7 @@ pub(super) fn set_reg(thread: &mut Thread, idx: u32, value: Value) -> Result<()>
 }
 
 /// Drives one thread until it finishes or yields.
-pub fn drive<H: AsyncLuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
+pub fn drive<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
   loop {
     let state = step(thread, ctx)?;
     if state != ExecState::Running {
@@ -537,7 +435,7 @@ pub fn drive<H: AsyncLuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> R
 }
 
 /// Runs instructions until the frame stack shrinks back to `depth`.
-pub(super) fn drive_until<H: AsyncLuaHostSpi>(
+pub(super) fn drive_until<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   depth: usize,
@@ -567,18 +465,13 @@ pub(super) fn value_public(raw: &Value) -> LuaValue {
 }
 
 /// Prepares environment, quota, and entry thread for one `call_once` invocation.
-fn prepare_call_once<H: AsyncLuaHostSpi>(
+fn prepare_call_once<H: LuaHost>(
   vm: &mut LuaVm<H>,
   func: Value,
   arg_li: Vec<Value>,
 ) -> Result<Setup> {
-  let global = Table::new_shared();
-  let str_meta = install_global(&global);
+  let global = Rc::clone(&vm.base_global);
   seed_global(&global, &vm.global_map);
-  global.borrow_mut().raw_set(
-    Key::Str(Rc::from(b"_G".as_slice())),
-    Value::Table(Rc::clone(&global)),
-  );
   let quota = Quota {
     left: vm.budget,
     tick: 0,
@@ -598,40 +491,11 @@ fn prepare_call_once<H: AsyncLuaHostSpi>(
     _ => return Err(Error::Runtime("function callback is not callable")),
   }
   vm.reg_out.clear();
-  Ok((global, str_meta, quota, thread))
+  Ok((global, vm.str_meta.clone(), quota, thread))
 }
 
 /// Executes one callable value on a fresh thread and returns its first result.
-pub(crate) fn call_once<H: AsyncLuaHostSpi>(
-  vm: &mut LuaVm<H>,
-  func: Value,
-  arg_li: Vec<Value>,
-  abort: &AbortToken,
-) -> Result<LuaValue> {
-  let (global, str_meta, mut quota, mut thread) = prepare_call_once(vm, func, arg_li)?;
-  vm.resp_version = RespVersion::Resp2;
-  vm.host.set_resp(RespVersion::Resp2);
-  let outcome = {
-    let mut ctx = Ctx {
-      abort,
-      timeout: vm.timeout,
-      quota: &mut quota,
-      host: &mut vm.host,
-      global,
-      str_meta,
-      running: None,
-      rng: vm.rng,
-      reg: &mut vm.reg_out,
-      resp_version: &mut vm.resp_version,
-    };
-    ctx.check_timeout()?;
-    drive_sync(&mut thread, &mut ctx)
-  };
-  finish(outcome, thread)
-}
-
-/// Asynchronously executes one callable value on a fresh thread and returns its first result.
-pub(crate) async fn call_once_async<H: AsyncLuaHostSpi>(
+pub(crate) async fn call_once<H: LuaHost>(
   vm: &mut LuaVm<H>,
   func: Value,
   arg_li: Vec<Value>,

@@ -13,7 +13,7 @@ use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, RoleScope,
   TenantId, TimeoutBudget, TimeoutCeiling, Tso,
 };
-use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_tenant::{
   AclRecord, AuthLookup, ConnLeaseStore, EnabledEngineSet, EngineAllocation, TenantLoader,
@@ -100,17 +100,11 @@ pub struct AclUserRecord {
   pub pass_reset: bool,
 }
 
-/// One indexed `SYS_TENANT_ACL` view of a resident role.
-#[derive(Debug, Clone)]
-struct AclBinding {
-  tenant_name: LocalHipStr<'static>,
-  role_id: RoleId,
-  role_name: LocalHipStr<'static>,
-  policy: AclPolicy,
-}
-
 /// Key of one runtime ACL user: tenant name and user name.
 type UserKey = (LocalHipStr<'static>, LocalHipStr<'static>);
+
+/// Key of one resident role: tenant name and role name.
+type RoleKey = (LocalHipStr<'static>, LocalHipStr<'static>);
 
 /// Runtime ACL users of one core.
 type UserMap = HashMap<UserKey, AclUserRecord>;
@@ -127,7 +121,7 @@ pub type ValkeyAuthPlane<B = TiKvClient> = ValkeyAuth<ValkeyTenantStore<B>, Valk
 /// Valkey login resolver and connection-slot accounting.
 pub struct ValkeyAuth<L = ValkeyTenantStore, S = ValkeyTenantStore> {
   plane: TenantPlane<L, S>,
-  binding_li: RefCell<Vec<AclBinding>>,
+  role_id_map: RefCell<HashMap<RoleKey, RoleId>>,
   user_map: RefCell<UserMap>,
   tenant_map: RefCell<TenantIdMap>,
   default_tenant: Option<LocalHipStr<'static>>,
@@ -137,7 +131,7 @@ impl<L, S> fmt::Debug for ValkeyAuth<L, S> {
   #[inline]
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("ValkeyAuth")
-      .field("binding_cnt", &self.binding_li.borrow().len())
+      .field("role_cnt", &self.role_id_map.borrow().len())
       .field("user_cnt", &self.user_map.borrow().len())
       .finish_non_exhaustive()
   }
@@ -237,7 +231,7 @@ impl<B: KvClient> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
   }
 }
 
-impl<L, S> ValkeyAuth<L, S> {
+impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
   /// Replaces the runtime ACL user overrides for `tenant_name` with `record_li`.
   pub(crate) fn replace_tenant_user_li(&self, tenant_name: &str, record_li: Vec<AclUserRecord>) {
     let mut map = self.user_map.borrow_mut();
@@ -259,7 +253,7 @@ impl<L, S> ValkeyAuth<L, S> {
   pub fn new(plane: TenantPlane<L, S>) -> Self {
     Self {
       plane,
-      binding_li: RefCell::new(Vec::new()),
+      role_id_map: RefCell::new(HashMap::new()),
       user_map: RefCell::new(UserMap::new()),
       tenant_map: RefCell::new(TenantIdMap::new()),
       default_tenant: None,
@@ -299,20 +293,21 @@ impl<L, S> ValkeyAuth<L, S> {
   #[must_use]
   pub fn user_li(&self, tenant_name: &str) -> Vec<AclUserRecord> {
     let mut user_li = Vec::new();
-    for binding in self
-      .binding_li
-      .borrow()
-      .iter()
-      .filter(|binding| binding.tenant_name.as_str() == tenant_name)
-    {
-      user_li.push(AclUserRecord {
-        tenant_name: binding.tenant_name.clone(),
-        name: binding.role_name.clone(),
-        enabled: true,
-        policy: binding.policy.clone(),
-        credential: None,
-        pass_reset: false,
-      });
+    let tenant_id = self.tenant_map.borrow().get(tenant_name).copied();
+    if let Some(tenant_id) = tenant_id {
+      for ((tenant, role_name), role_id) in self.role_id_map.borrow().iter() {
+        if tenant.as_str() != tenant_name {
+          continue;
+        }
+        user_li.push(AclUserRecord {
+          tenant_name: tenant.clone(),
+          name: role_name.clone(),
+          enabled: true,
+          policy: self.role_policy(tenant_id, *role_id),
+          credential: None,
+          pass_reset: false,
+        });
+      }
     }
     for record in self
       .user_map
@@ -334,19 +329,23 @@ impl<L, S> ValkeyAuth<L, S> {
     if let Some(record) = self.user(tenant_name, name) {
       return Some(record);
     }
-    self
-      .binding_li
+    let role_id = self
+      .role_id_map
       .borrow()
-      .iter()
-      .find(|binding| binding.tenant_name == tenant_name && binding.role_name == name)
-      .map(|binding| AclUserRecord {
-        tenant_name: binding.tenant_name.clone(),
-        name: binding.role_name.clone(),
-        enabled: true,
-        policy: binding.policy.clone(),
-        credential: None,
-        pass_reset: false,
-      })
+      .get(&(
+        LocalHipStr::from(tenant_name.to_owned()),
+        LocalHipStr::from(name.to_owned()),
+      ))
+      .copied()?;
+    let tenant_id = self.tenant_map.borrow().get(tenant_name).copied()?;
+    Some(AclUserRecord {
+      tenant_name: LocalHipStr::from(tenant_name.to_owned()),
+      name: LocalHipStr::from(name.to_owned()),
+      enabled: true,
+      policy: self.role_policy(tenant_id, role_id),
+      credential: None,
+      pass_reset: false,
+    })
   }
 
   /// Runtime ACL user of one tenant.
@@ -428,14 +427,23 @@ impl<L, S> ValkeyAuth<L, S> {
   }
 
   fn resident_policy(&self, tenant_name: &str, name: &str) -> AclPolicy {
-    self
-      .binding_li
-      .borrow()
-      .iter()
-      .find(|binding| {
-        binding.tenant_name.as_str() == tenant_name && binding.role_name.as_str() == name
-      })
-      .map_or_else(AclPolicy::default, |binding| binding.policy.clone())
+    let role_key = (
+      LocalHipStr::from(tenant_name.to_owned()),
+      LocalHipStr::from(name.to_owned()),
+    );
+    let Some(role_id) = self.role_id_map.borrow().get(&role_key).copied() else {
+      return AclPolicy::default();
+    };
+    let Some(tenant_id) = self.tenant_map.borrow().get(tenant_name).copied() else {
+      return AclPolicy::default();
+    };
+    self.role_policy(tenant_id, role_id)
+  }
+
+  /// Compiles the resident ACL records of one engine-local role.
+  fn role_policy(&self, tenant_id: TenantId, role_id: RoleId) -> AclPolicy {
+    let record_li = self.plane.acl_li(tenant_id, EngineKind::Valkey, role_id);
+    AclPolicy::try_from_record_li(&record_li).unwrap_or_default()
   }
 
   /// Removes one runtime ACL user.
@@ -464,7 +472,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
   /// leaves the indexed state untouched in that case.
   pub fn install_snapshot(&self, snapshot: TenantSnapshot) -> Result<(), Error> {
     let tenant_name = snapshot.meta.name.clone();
-    let mut binding_li = Vec::with_capacity(snapshot.role_li.len());
+    let mut role_li = Vec::with_capacity(snapshot.role_li.len());
     for role in &snapshot.role_li {
       if role.engine != EngineKind::Valkey {
         continue;
@@ -475,17 +483,16 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
         .filter(|acl| acl.engine == EngineKind::Valkey && acl.role_id == role.role_id)
         .cloned()
         .collect();
-      binding_li.push(AclBinding {
-        tenant_name: tenant_name.clone(),
-        role_id: role.role_id,
-        role_name: role.name.clone(),
-        policy: AclPolicy::try_from_record_li(&acl_li)?,
-      });
+      // Validate every persisted clause before the snapshot becomes visible.
+      let _ = AclPolicy::try_from_record_li(&acl_li)?;
+      role_li.push((role.name.clone(), role.role_id));
     }
     {
-      let mut slot = self.binding_li.borrow_mut();
-      slot.retain(|binding| binding.tenant_name != tenant_name);
-      slot.extend(binding_li);
+      let mut slot = self.role_id_map.borrow_mut();
+      slot.retain(|(tenant, _), _| tenant != &tenant_name);
+      for (role_name, role_id) in role_li {
+        slot.insert((tenant_name.clone(), role_name), role_id);
+      }
     }
     self
       .tenant_map
@@ -622,14 +629,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
             (auth, credential, record.policy)
           }
           None => {
-            let policy = self
-              .binding_li
-              .borrow()
-              .iter()
-              .find(|binding| {
-                binding.tenant_name == tenant_name && binding.role_id == auth.identity.role_id
-              })
-              .map_or_else(AclPolicy::default, |binding| binding.policy.clone());
+            let policy = AclPolicy::try_from_record_li(auth.acl_li())?;
             let credential = auth.credential.clone();
             (auth, credential, policy)
           }
@@ -683,13 +683,6 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
       credential,
       policy,
     })
-  }
-
-  /// Identity of one resolved lookup, kept for callers that only need routing.
-  #[inline]
-  #[must_use]
-  pub fn identity_of(lookup: &ValkeyAclUser) -> &SessionIdentity {
-    &lookup.auth.identity
   }
 }
 

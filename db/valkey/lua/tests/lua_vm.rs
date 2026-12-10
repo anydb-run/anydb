@@ -1,8 +1,6 @@
 use std::rc::Rc;
 
-use anydb_valkey_lua::{
-  Error, Instr, LuaChunk, LuaKey, LuaProto, LuaTable, LuaValue, LuaVm, ScriptReply,
-};
+use anydb_valkey_lua::{Error, Instr, LuaKey, LuaProto, LuaTable, LuaValue, LuaVm, ScriptReply};
 use anydb_valkey_proto::RespVersion;
 use hio_sync::AbortSource;
 
@@ -24,8 +22,8 @@ fn arithmetic_proto() -> Rc<LuaProto> {
 fn executes_arithmetic_bytecode() {
   let source = AbortSource::new();
   let abort = source.token();
-  let mut vm = LuaVm::new();
-  let result = vm.execute(&arithmetic_proto(), &abort).unwrap();
+  let mut vm = new_vm();
+  let result = vm.execute_sync(&arithmetic_proto(), &abort).unwrap();
   assert_eq!(result, LuaValue::Number(10.0));
 }
 
@@ -34,9 +32,9 @@ fn out_of_range_jump_targets_are_rejected() {
   let source = AbortSource::new();
   let abort = source.token();
   let proto = Rc::new(LuaProto::new(vec![Instr::Jump(9)], Vec::new(), 1));
-  let mut vm = LuaVm::new();
+  let mut vm = new_vm();
   assert!(matches!(
-    vm.execute(&proto, &abort),
+    vm.execute_sync(&proto, &abort),
     Err(Error::Runtime("bytecode jump target is out of range"))
   ));
 }
@@ -45,9 +43,9 @@ fn out_of_range_jump_targets_are_rejected() {
 fn instruction_budget_stops_runaway_chunk() {
   let source = AbortSource::new();
   let abort = source.token();
-  let mut vm = LuaVm::with_budget(2);
+  let mut vm = LuaVm::with_host_budget(NullHost, 2);
   assert!(matches!(
-    vm.execute(&arithmetic_proto(), &abort),
+    vm.execute_sync(&arithmetic_proto(), &abort),
     Err(Error::BudgetExhausted)
   ));
 }
@@ -57,9 +55,9 @@ fn abort_token_cancels_execution() {
   let source = AbortSource::new();
   source.abort();
   let abort = source.token();
-  let mut vm = LuaVm::new();
+  let mut vm = new_vm();
   assert!(matches!(
-    vm.execute(&arithmetic_proto(), &abort),
+    vm.execute_sync(&arithmetic_proto(), &abort),
     Err(Error::Base(_))
   ));
 }
@@ -77,9 +75,12 @@ fn globals_round_trip_through_the_vm() {
     vec![LuaValue::text("counter")],
     2,
   ));
-  let mut vm = LuaVm::new();
+  let mut vm = new_vm();
   vm.set_global("counter", LuaValue::Number(7.0));
-  assert_eq!(vm.execute(&proto, &abort).unwrap(), LuaValue::Number(7.0));
+  assert_eq!(
+    vm.execute_sync(&proto, &abort).unwrap(),
+    LuaValue::Number(7.0)
+  );
   assert_eq!(vm.global().get("counter"), Some(&LuaValue::Number(7.0)));
 }
 
@@ -105,18 +106,71 @@ fn table_and_reply_projection() {
 }
 
 #[test]
-fn chunk_owns_its_source_bytes() {
-  let chunk = LuaChunk::new(b"return 1");
-  assert_eq!(chunk.as_bytes(), b"return 1");
-  assert_eq!(chunk.len(), 8);
-  assert!(!chunk.is_empty());
-}
-
-#[test]
 fn truthiness_matches_lua_rules() {
   assert!(!LuaValue::Nil.truthy());
   assert!(!LuaValue::Bool(false).truthy());
   assert!(LuaValue::Bool(true).truthy());
   assert!(LuaValue::Number(0.0).truthy());
   assert!(LuaValue::text("").truthy());
+}
+
+use core::{
+  future::{Future as ShimFuture, ready as shim_ready},
+  pin::pin as shim_pin,
+  task::{Context as ShimCtx, Poll as ShimPoll, Waker as ShimWaker},
+};
+use std::rc::Rc as ShimRc;
+
+use anydb_valkey_lua::{
+  Error as ShimLuaError, LuaHost as ShimLuaHost, LuaProto as ShimProto, LuaVm as ShimVm,
+  Result as ShimResult,
+};
+use hio_sync::AbortToken as ShimAbort;
+
+struct NullHost;
+
+impl ShimLuaHost for NullHost {
+  fn call(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
+    shim_ready(Err(ShimLuaError::Runtime("redis.call is not available")))
+  }
+
+  fn pcall(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
+    shim_ready(Err(ShimLuaError::Runtime("redis.pcall is not available")))
+  }
+
+  fn log(&mut self, _level: i32, _msg: &[u8]) {}
+}
+
+fn new_vm() -> ShimVm<NullHost> {
+  ShimVm::with_host(NullHost)
+}
+
+fn block_on<F: ShimFuture>(future: F) -> F::Output {
+  let mut future = shim_pin!(future);
+  let waker = ShimWaker::noop();
+  let mut cx = ShimCtx::from_waker(waker);
+  loop {
+    match future.as_mut().poll(&mut cx) {
+      ShimPoll::Ready(value) => return value,
+      ShimPoll::Pending => {}
+    }
+  }
+}
+
+trait ExecExt {
+  fn execute_sync(&mut self, proto: &ShimRc<ShimProto>, abort: &ShimAbort) -> ShimResult<LuaValue>;
+}
+
+impl<H: ShimLuaHost> ExecExt for ShimVm<H> {
+  fn execute_sync(&mut self, proto: &ShimRc<ShimProto>, abort: &ShimAbort) -> ShimResult<LuaValue> {
+    block_on(ShimVm::execute(self, proto, abort))
+  }
 }

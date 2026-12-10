@@ -5,14 +5,15 @@ use core::{fmt::Write, str::from_utf8};
 use anydb_base::AuthCredential;
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
-  CmdArg, CommandArg, InfoArg, RespFrame, SubArg, encode, put_array_len, put_bulk, put_err_msg,
-  put_integer, put_map_len, put_noauth, put_ok,
+  COMMAND_SPEC_TABLE, CmdArg, CmdFlags, CommandArg, CommandSpec, InfoArg, KeyBeginSearch, KeyFind,
+  RespFrame, SubArg, command_spec, encode, put_array_len, put_bulk, put_err_msg, put_integer,
+  put_map_len, put_noauth, put_ok,
 };
 use hio_buf::LocalBufMut;
 use hipstr::LocalHipStr;
 
 use crate::{
-  acl_category::{COMMAND_TABLE, CommandCategory},
+  acl_category::CommandCategory,
   command::{SERVER_VERSION, SessionControl, clamp_i64, put_str},
   error::Result,
   server::ValkeyServer,
@@ -249,7 +250,7 @@ impl<B: KvClient> ValkeyServer<B> {
   ) -> Result<SessionControl> {
     match arg.sub {
       Some(sub) if sub.eq_ignore_ascii_case(b"COUNT") => {
-        put_integer(out, clamp_i64(COMMAND_TABLE.len() as u64))?;
+        put_integer(out, clamp_i64(top_level_spec().count() as u64))?;
       }
       Some(sub) if sub.eq_ignore_ascii_case(b"DOCS") => {
         let name_li: Vec<&[u8]> = arg.arg_li.iter().map(CmdArg::as_bytes).collect();
@@ -265,31 +266,29 @@ impl<B: KvClient> ValkeyServer<B> {
       }
       Some(sub) if sub.eq_ignore_ascii_case(b"INFO") => {
         let name_li: Vec<&[u8]> = arg.arg_li.iter().map(CmdArg::as_bytes).collect();
-        let entry_li: Vec<(&str, &[CommandCategory])> = if name_li.is_empty() {
-          COMMAND_TABLE.to_vec()
+        if name_li.is_empty() {
+          put_array_len(out, Some(top_level_spec().count()))?;
+          for spec in top_level_spec() {
+            put_command_entry(out, spec)?;
+          }
         } else {
-          COMMAND_TABLE
+          let spec_li: Vec<&CommandSpec> = name_li
             .iter()
-            .copied()
-            .filter(|(name, _)| {
-              name_li
-                .iter()
-                .any(|wanted| wanted.eq_ignore_ascii_case(name.as_bytes()))
-            })
-            .collect()
-        };
-        put_array_len(out, Some(entry_li.len()))?;
-        for (name, _) in entry_li {
-          put_command_entry(out, name)?;
+            .filter_map(|name| command_spec(name))
+            .collect();
+          put_array_len(out, Some(spec_li.len()))?;
+          for spec in spec_li {
+            put_command_entry(out, spec)?;
+          }
         }
       }
       Some(_) => {
         put_array_len(out, Some(0))?;
       }
       None => {
-        put_array_len(out, Some(COMMAND_TABLE.len()))?;
-        for (name, _) in COMMAND_TABLE {
-          put_command_entry(out, name)?;
+        put_array_len(out, Some(top_level_spec().count()))?;
+        for spec in top_level_spec() {
+          put_command_entry(out, spec)?;
         }
       }
     }
@@ -309,33 +308,90 @@ impl<B: KvClient> ValkeyServer<B> {
       .map_or("default", |identity| identity.role_name.as_str());
     let resp = session.version.hello_ver();
     let replication = self.replication_info(session);
+    let cpu_sec = self.cpu_us() as f64 / 1_000_000.0;
     let text = format!(
       "# Server\r\nredis_version:{SERVER_VERSION}\r\nvalkey_version:{SERVER_VERSION}\r\nresp:{resp}\r\n\
-       # Clients\r\nconnected_clients:1\r\nblocked_clients:0\r\n\
-       # Memory\r\nused_memory:0\r\n\
-       # Persistence\r\nloading:0\r\n\
-       # Stats\r\ntotal_connections_received:1\r\ntotal_commands_processed:1\r\n\
+       # Clients\r\nconnected_clients:{}\r\nblocked_clients:0\r\n\
+       # Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n\
        # Replication\r\n{replication}\
-       # CPU\r\nused_cpu_sys:0.0\r\nused_cpu_user:0.0\r\n\
-       # Keyspace\r\ndb{}:keys=0,expires=0,avg_ttl=0\r\n\
+       # CPU\r\nused_cpu_sys:0.000000\r\nused_cpu_user:{cpu_sec:.6}\r\n\
        # Users\r\nuser:{name}\r\n",
-      session.db_id.get()
+      self.live_conn(),
+      self.total_conn(),
+      self.total_cmd(),
     );
     put_bulk(out, Some(text.as_bytes()))?;
     Ok(SessionControl::Continue)
   }
 }
 
-/// Writes one `COMMAND` catalogue entry.
-fn put_command_entry(out: &mut LocalBufMut, name: &str) -> Result<()> {
+/// Every top-level command of the static catalogue.
+fn top_level_spec() -> impl Iterator<Item = &'static CommandSpec> {
+  COMMAND_SPEC_TABLE
+    .iter()
+    .filter(|spec| !spec.name.contains(&b'|'))
+}
+
+/// Writes one `COMMAND` catalogue entry from the static protocol metadata.
+fn put_command_entry(out: &mut LocalBufMut, spec: &CommandSpec) -> Result<()> {
   put_array_len(out, Some(6))?;
-  put_bulk(out, Some(name.as_bytes()))?;
-  put_integer(out, -1)?;
-  put_array_len(out, Some(0))?;
-  put_integer(out, 0)?;
-  put_integer(out, 0)?;
-  put_integer(out, 0)?;
+  put_bulk(out, Some(spec.name))?;
+  put_integer(out, i64::from(spec.arity))?;
+  let flag_li = command_flag_li(spec.command_flag);
+  put_array_len(out, Some(flag_li.len()))?;
+  for flag in &flag_li {
+    put_bulk(out, Some(flag.as_bytes()))?;
+  }
+  let (first, last, step) = legacy_key_range(spec);
+  put_integer(out, first)?;
+  put_integer(out, last)?;
+  put_integer(out, step)?;
   Ok(())
+}
+
+/// Client-visible flag names of one command.
+fn command_flag_li(flag: CmdFlags) -> Vec<&'static str> {
+  const FLAG_LI: &[(CmdFlags, &str)] = &[
+    (CmdFlags::CMD_WRITE, "write"),
+    (CmdFlags::CMD_READONLY, "readonly"),
+    (CmdFlags::CMD_DENYOOM, "denyoom"),
+    (CmdFlags::CMD_ADMIN, "admin"),
+    (CmdFlags::CMD_PUBSUB, "pubsub"),
+    (CmdFlags::CMD_NOSCRIPT, "noscript"),
+    (CmdFlags::CMD_BLOCKING, "blocking"),
+    (CmdFlags::CMD_LOADING, "loading"),
+    (CmdFlags::CMD_STALE, "stale"),
+    (CmdFlags::CMD_SKIP_MONITOR, "skip_monitor"),
+    (CmdFlags::CMD_ASKING, "asking"),
+    (CmdFlags::CMD_FAST, "fast"),
+    (CmdFlags::CMD_MOVABLE_KEYS, "movablekeys"),
+    (CmdFlags::CMD_NO_AUTH, "no_auth"),
+    (CmdFlags::CMD_MAY_REPLICATE, "may_replicate"),
+  ];
+  FLAG_LI
+    .iter()
+    .filter(|(known, _)| flag.contains(*known))
+    .map(|(_, name)| *name)
+    .collect()
+}
+
+/// Legacy `first_key`, `last_key` and `step` columns of one command.
+fn legacy_key_range(spec: &CommandSpec) -> (i64, i64, i64) {
+  let Some(key) = spec.key_spec_li.first() else {
+    return (0, 0, 0);
+  };
+  let first = match key.begin_search {
+    KeyBeginSearch::Index { pos } => i64::from(pos),
+    KeyBeginSearch::Keyword { start_from, .. } => i64::from(start_from),
+    KeyBeginSearch::Unknown => return (0, 0, 0),
+  };
+  match key.key_find {
+    KeyFind::Range { last_key, step, .. } => (first, i64::from(last_key), i64::from(step)),
+    KeyFind::KeyNum {
+      first_key, step, ..
+    } => (i64::from(first_key), i64::from(first_key), i64::from(step)),
+    KeyFind::Unknown => (0, 0, 0),
+  }
 }
 
 /// Stores one validated client name.

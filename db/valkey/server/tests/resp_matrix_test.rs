@@ -26,7 +26,7 @@ fn mock_server() -> MockServer {
     role.credential = AuthCredential::None;
   }
   auth.install_snapshot(snap).expect("valid ACL snapshot");
-  MockServer::with_auth(auth).with_backend(client, keyspace)
+  support::snapshot::server_data(auth, client, keyspace)
 }
 
 async fn authed_session(server: &MockServer, version: RespVersion, id: u64) -> ValkeySession {

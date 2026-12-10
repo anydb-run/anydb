@@ -14,7 +14,6 @@ use std::rc::Rc;
 
 mod ast;
 mod builtin;
-mod chunk;
 mod compile;
 mod error;
 mod host;
@@ -28,9 +27,8 @@ mod sha1;
 mod value;
 mod vm;
 
-pub use chunk::LuaChunk;
 pub use error::{Error, Result};
-pub use host::{AsyncLuaHostSpi, HostCall, NoopLuaHost};
+pub use host::{HostCall, LuaHost};
 pub use proto::{
   DEFAULT_INSTR_BUDGET, Instr, LuaProto, MAX_CALL_DEPTH, MAX_CONST, MAX_STACK, MULTI, UpDesc,
 };

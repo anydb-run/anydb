@@ -32,10 +32,7 @@ use hio::{
 };
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
-use support::{
-  shared::SharedMockValkey,
-  snapshot::{MockAuthPlane, MockServer},
-};
+use support::{shared::SharedMockValkey, snapshot::MockAuthPlane};
 
 fn encode_command(arg_li: &[&[u8]]) -> Vec<u8> {
   let mut out = format!("*{}\r\n", arg_li.len()).into_bytes();
@@ -149,12 +146,10 @@ fn spawn_multi_tenant_peer(shared: &SharedMockValkey, node_id: u64) -> (SocketAd
   .expect("local auth");
   install_tenant(&auth, 2, "acme");
   let active = ActiveSessionTable::new();
-  let server = shared.attach(
-    MockServer::from_shared(Rc::new(auth))
-      .with_shared_active_table(Rc::new(active))
-      .with_node_id(node_id),
-    "valkey",
-  );
+  let server = shared
+    .attach(Rc::new(auth), "valkey")
+    .with_shared_active_table(Rc::new(active))
+    .with_node_id(node_id);
 
   let hook = server.hook();
   let mut cfg = core_cfg();

@@ -15,7 +15,7 @@ use super::{
 use crate::{
   Error, Result,
   builtin::Native,
-  host::{AsyncLuaHostSpi, HostCall},
+  host::{HostCall, LuaHost},
   proto::{Instr, MAX_CALL_DEPTH, MAX_STACK, UpDesc, is_multi, multi_fixed},
   rt::{Closure, Frame, Key, ResumeSlot, RetTarget, Table, Thread, ThreadStatus, Value},
 };
@@ -30,10 +30,7 @@ enum CallFlow {
   HostCall,
 }
 
-pub(super) fn step<H: AsyncLuaHostSpi>(
-  thread: &mut Thread,
-  ctx: &mut Ctx<'_, H>,
-) -> Result<ExecState> {
+pub(super) fn step<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
   if thread.status == ThreadStatus::Dead {
     return Ok(ExecState::Done);
   }
@@ -422,7 +419,7 @@ fn arg_count(thread: &Thread, argc: u32) -> u32 {
   }
 }
 
-fn do_call<H: AsyncLuaHostSpi>(
+fn do_call<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   spec: CallSpec,
@@ -513,7 +510,7 @@ fn do_call<H: AsyncLuaHostSpi>(
   }
 }
 
-pub(super) fn call_sync<H: AsyncLuaHostSpi>(
+pub(super) fn call_sync<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   mut func: Value,
@@ -525,7 +522,7 @@ pub(super) fn call_sync<H: AsyncLuaHostSpi>(
   out
 }
 
-fn call_sync_inner<H: AsyncLuaHostSpi>(
+fn call_sync_inner<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   func: &mut Value,

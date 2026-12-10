@@ -246,9 +246,9 @@ fn arity_ok(name: &[u8], len: usize) -> bool {
   {
     return len == 1;
   }
-  if category_li.contains(&CommandCategory::Read)
-    || category_li.contains(&CommandCategory::Write)
-    || category_li.contains(&CommandCategory::KeySpace)
+  if category_li.contains(CommandCategory::Read)
+    || category_li.contains(CommandCategory::Write)
+    || category_li.contains(CommandCategory::KeySpace)
   {
     return len >= 2;
   }

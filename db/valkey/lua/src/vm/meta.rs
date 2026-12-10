@@ -5,7 +5,7 @@ use std::rc::Rc;
 use super::{Ctx, op::call_sync};
 use crate::{
   Error, Result,
-  host::AsyncLuaHostSpi,
+  host::LuaHost,
   rt::{Key, TableRef, Thread, Value, number_text},
 };
 
@@ -64,11 +64,7 @@ impl CmpOp {
 }
 
 /// Looks up one metamethod of a value.
-pub(super) fn metamethod<H: AsyncLuaHostSpi>(
-  ctx: &Ctx<'_, H>,
-  value: &Value,
-  name: &str,
-) -> Option<Value> {
+pub(super) fn metamethod<H: LuaHost>(ctx: &Ctx<'_, H>, value: &Value, name: &str) -> Option<Value> {
   let table = match value {
     Value::Table(table) => table.borrow().meta()?,
     Value::Str(_) => ctx.str_meta.clone()?,
@@ -88,7 +84,7 @@ fn lookup(table: &TableRef, name: &str) -> Option<Value> {
   (!matches!(value, Value::Nil)).then_some(value)
 }
 
-fn binary_meta<H: AsyncLuaHostSpi>(
+fn binary_meta<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   left: &Value,
@@ -103,7 +99,7 @@ fn binary_meta<H: AsyncLuaHostSpi>(
 }
 
 /// Evaluates one arithmetic operation.
-pub(super) fn arith<H: AsyncLuaHostSpi>(
+pub(super) fn arith<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   op: ArithOp,
@@ -130,7 +126,7 @@ pub(super) fn arith<H: AsyncLuaHostSpi>(
 }
 
 /// Evaluates one comparison.
-pub(super) fn compare<H: AsyncLuaHostSpi>(
+pub(super) fn compare<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   op: CmpOp,
@@ -188,7 +184,7 @@ pub(super) fn compare<H: AsyncLuaHostSpi>(
 }
 
 /// Evaluates `..`.
-pub(super) fn concat<H: AsyncLuaHostSpi>(
+pub(super) fn concat<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   left: Value,
@@ -207,7 +203,7 @@ pub(super) fn concat<H: AsyncLuaHostSpi>(
 }
 
 /// Evaluates `#value`.
-pub(super) fn len_value<H: AsyncLuaHostSpi>(
+pub(super) fn len_value<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   value: Value,
@@ -232,7 +228,7 @@ pub(super) fn len_value<H: AsyncLuaHostSpi>(
 }
 
 /// Evaluates unary `-`.
-pub(super) fn unary_minus<H: AsyncLuaHostSpi>(
+pub(super) fn unary_minus<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   value: Value,
@@ -248,7 +244,7 @@ pub(super) fn unary_minus<H: AsyncLuaHostSpi>(
 }
 
 /// Reads one indexed field.
-pub(super) fn get_table<H: AsyncLuaHostSpi>(
+pub(super) fn get_table<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   mut table: Value,
@@ -306,7 +302,7 @@ pub(super) fn get_table<H: AsyncLuaHostSpi>(
 }
 
 /// Writes one indexed field.
-pub(super) fn set_table<H: AsyncLuaHostSpi>(
+pub(super) fn set_table<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   table: Value,
@@ -350,7 +346,7 @@ pub(super) fn set_table<H: AsyncLuaHostSpi>(
 }
 
 /// Projects any value to bytes, honoring `__tostring`.
-pub(super) fn value_text<H: AsyncLuaHostSpi>(
+pub(super) fn value_text<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   value: &Value,

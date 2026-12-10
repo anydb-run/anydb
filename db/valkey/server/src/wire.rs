@@ -9,6 +9,7 @@ use core::mem::take;
 use std::{io::Error as StdIoError, net::SocketAddr};
 
 use anydb_engine_spi::IdleTls;
+use anydb_net::IoStream;
 use anydb_valkey_proto::{
   CmdArgList, Error as RespError, INLINE_MAX_BYTES, Request, RequestDecoder,
 };
@@ -33,90 +34,49 @@ pub const MAX_INLINE_LINE: usize = INLINE_MAX_BYTES;
 
 const _: () = assert!(MAX_PACKET_LEN > MAX_INLINE_LINE);
 
-/// Transport behind one Valkey session.
-pub enum ValkeyIo {
-  /// Plaintext TCP.
-  Tcp(TcpStream),
-  /// Userspace TLS over TCP.
-  Tls(TlsStream<TcpStream>),
-  /// Kernel-offloaded TLS over TCP.
-  Ktls(TcpStream),
-}
-
-impl ValkeyIo {
-  /// Whether the transport protects its records with TLS.
-  #[inline]
-  #[must_use]
-  pub const fn is_tls(&self) -> bool {
-    matches!(self, Self::Tls(_) | Self::Ktls(_))
-  }
-
-  async fn read(&mut self, buf: Vec<u8>) -> Result<(usize, Vec<u8>)> {
-    let (res, buf) = match self {
-      Self::Tcp(io) => io.read(buf).await,
-      Self::Tls(io) => io.read(buf).await,
-      Self::Ktls(io) => io.read(buf).await,
-    };
-    Ok((res.map_err(io_error)?, buf))
-  }
-
-  async fn write_all(&mut self, raw: Vec<u8>) -> Result<()> {
-    let (res, _buf) = match self {
-      Self::Tcp(io) => io.write_all(raw).await,
-      Self::Tls(io) => io.write_all(raw).await,
-      Self::Ktls(io) => io.write_all(raw).await,
-    };
-    res.map_err(io_error)?;
-    let res = match self {
-      Self::Tcp(io) => io.flush().await,
-      Self::Tls(io) => io.flush().await,
-      Self::Ktls(io) => io.flush().await,
-    };
-    res.map_err(io_error)
-  }
-
-  /// Detaches the plain transport and its parked TLS state.
-  #[must_use]
-  pub fn into_idle(self) -> (TcpStream, IdleTls) {
-    match self {
-      Self::Tcp(io) => (io, IdleTls::Plain),
-      Self::Ktls(io) => (io, IdleTls::Ktls),
-      Self::Tls(tls) => {
-        if tls.is_ktls_offloaded() {
-          match tls.into_inner_ktls() {
-            Ok(io) => (io, IdleTls::Ktls),
-            Err(tls) => {
-              let (io, state) = tls.into_parts();
-              (io, IdleTls::UserTls(Box::new(state)))
-            }
-          }
-        } else {
-          let (io, state) = tls.into_parts();
-          (io, IdleTls::UserTls(Box::new(state)))
-        }
-      }
-    }
-  }
-
-  /// Rebuilds a transport from its parked state.
-  #[must_use]
-  pub fn from_idle(io: TcpStream, tls: IdleTls) -> Self {
-    match tls {
-      IdleTls::Plain => Self::Tcp(io),
-      IdleTls::Ktls => Self::Ktls(io),
-      IdleTls::UserTls(state) => Self::Tls(TlsStream::from_parts(io, *state)),
-    }
-  }
-}
-
 /// Converts one driver failure into the crate error.
 fn io_error(err: HioError) -> Error {
   Error::Io(StdIoError::from(err))
 }
 
+/// Detaches one transport into its raw TCP handle and parked TLS state.
+///
+/// A local socket cannot be dehydrated into the idle pool, so it is rejected.
+pub fn detach_idle(io: IoStream) -> Result<(TcpStream, IdleTls)> {
+  match io {
+    IoStream::Tcp(io) => Ok((io, IdleTls::Plain)),
+    IoStream::Ktls(io) => Ok((io, IdleTls::Ktls)),
+    IoStream::Tls(tls) => {
+      if tls.is_ktls_offloaded() {
+        match tls.into_inner_ktls() {
+          Ok(io) => Ok((io, IdleTls::Ktls)),
+          Err(tls) => {
+            let (io, state) = tls.into_parts();
+            Ok((io, IdleTls::UserTls(Box::new(state))))
+          }
+        }
+      } else {
+        let (io, state) = tls.into_parts();
+        Ok((io, IdleTls::UserTls(Box::new(state))))
+      }
+    }
+    IoStream::Uds(_) => Err(Error::Uds),
+  }
+}
+
+/// Rebuilds one transport from its parked TCP handle and TLS state.
+#[must_use]
+pub fn stream_from_idle(io: TcpStream, tls: IdleTls) -> IoStream {
+  match tls {
+    IdleTls::Plain => IoStream::Tcp(io),
+    IdleTls::Ktls => IoStream::Ktls(io),
+    IdleTls::UserTls(state) => IoStream::Tls(TlsStream::from_parts(io, *state)),
+  }
+}
+
 /// Buffered RESP request reader over one Valkey transport.
 pub struct ValkeyWire {
-  io: ValkeyIo,
+  io: IoStream,
   peer: Option<SocketAddr>,
   buf: Vec<u8>,
   pos: usize,
@@ -126,7 +86,7 @@ pub struct ValkeyWire {
 impl ValkeyWire {
   /// Wraps one transport without any buffered prefix.
   #[must_use]
-  pub fn new(io: ValkeyIo, peer: Option<SocketAddr>) -> Self {
+  pub fn new(io: IoStream, peer: Option<SocketAddr>) -> Self {
     Self {
       io,
       peer,
@@ -138,7 +98,7 @@ impl ValkeyWire {
 
   /// Wraps one transport with bytes already drained from an inline attempt.
   #[must_use]
-  pub fn with_prefix(io: ValkeyIo, peer: Option<SocketAddr>, prefix: &[u8]) -> Self {
+  pub fn with_prefix(io: IoStream, peer: Option<SocketAddr>, prefix: &[u8]) -> Self {
     let mut wire = Self::new(io, peer);
     wire.buf.extend_from_slice(prefix);
     wire
@@ -173,9 +133,8 @@ impl ValkeyWire {
   }
 
   /// Detaches the transport for idle parking.
-  #[must_use]
-  pub fn into_idle(self) -> (TcpStream, IdleTls) {
-    self.io.into_idle()
+  pub fn into_idle(self) -> Result<(TcpStream, IdleTls)> {
+    detach_idle(self.io)
   }
 
   /// Reads one complete command as owned argument bytes.
@@ -194,7 +153,8 @@ impl ValkeyWire {
       if self.buffered_byte() > MAX_PACKET_LEN {
         return Err(Error::Protocol("command frame exceeds the limit"));
       }
-      let (cnt, chunk) = self.io.read(vec![0_u8; READ_CHUNK_BYTE]).await?;
+      let (res, chunk) = self.io.read(vec![0_u8; READ_CHUNK_BYTE]).await;
+      let cnt = res.map_err(io_error)?;
       if cnt == 0 {
         return Ok(None);
       }
@@ -219,7 +179,9 @@ impl ValkeyWire {
     self.tx_byte = self
       .tx_byte
       .saturating_add(u64::try_from(raw.len()).unwrap_or(u64::MAX));
-    self.io.write_all(raw).await
+    let (res, _raw) = self.io.write_all(raw).await;
+    res.map_err(io_error)?;
+    self.io.flush().await.map_err(io_error)
   }
 
   /// Takes the number of wire bytes written since the previous call.

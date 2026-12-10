@@ -18,9 +18,8 @@ use super::{Ctx, coroutine::invoke as coroutine_invoke, value_internal};
 use crate::{
   Error, Result,
   builtin::Native,
-  host::AsyncLuaHostSpi,
+  host::LuaHost,
   rt::{Key, Table, TableRef, Thread, Value},
-  value::{LuaKey, LuaTable, LuaValue},
 };
 
 /// Installs the standard libraries and returns the string metatable.
@@ -152,7 +151,7 @@ pub(super) fn error_value(err: &Error) -> Value {
 }
 
 /// Runs one native builtin.
-pub(super) fn invoke_native<H: AsyncLuaHostSpi>(
+pub(super) fn invoke_native<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   native: Native,
@@ -189,11 +188,4 @@ pub(super) fn invoke_native<H: AsyncLuaHostSpi>(
     return Ok(out);
   }
   Err(Error::Runtime("unknown native builtin"))
-}
-
-/// Builds the host `{ err = text }` table used by `redis.pcall`.
-pub(super) fn err_table(raw: &[u8]) -> Value {
-  let mut table = LuaTable::new();
-  table.set_key(LuaKey::text(b"err"), LuaValue::bytes(raw));
-  Value::from_public(&LuaValue::Table(Box::new(table)))
 }

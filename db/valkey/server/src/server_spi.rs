@@ -24,7 +24,7 @@ use crate::{
   backend::await_either_abort,
   command::SessionControl,
   server::{CANCEL_SECRET_BYTE, CancelMap, ValkeyConn, ValkeyIdle, ValkeyServer},
-  wire::{MAX_INLINE_LINE, ValkeyIo, ValkeyWire},
+  wire::{MAX_INLINE_LINE, ValkeyWire, stream_from_idle},
 };
 
 /// Driver hook that releases the connection slot of a parked socket.
@@ -204,6 +204,7 @@ impl<B: KvClient> ProtocolServerSpi for ValkeyServer<B> {
         acc.saturating_add(u64::try_from(arg.len()).unwrap_or(u64::MAX))
       });
       let cpu_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+      self.record_command(cpu_us);
       conn
         .session
         .add_usage(request_byte.saturating_add(reply_byte), 0, 0, cpu_us);
@@ -235,9 +236,12 @@ impl<B: KvClient> ProtocolServerSpi for ValkeyServer<B> {
     let Some(session) = session else {
       return Err(BaseError::Protocol("Valkey idle session state is gone"));
     };
+    let Ok(session) = Rc::try_unwrap(session) else {
+      return Err(BaseError::Protocol("Valkey idle session is still shared"));
+    };
     Ok(ValkeyConn {
-      wire: ValkeyWire::with_prefix(ValkeyIo::from_idle(io, tls), peer, &rx_prefix),
-      session,
+      wire: ValkeyWire::with_prefix(stream_from_idle(io, tls), peer, &rx_prefix),
+      session: Box::new(session),
       lease: None,
       id: 0,
     })

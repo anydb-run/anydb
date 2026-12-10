@@ -22,7 +22,7 @@ use hio::{
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, USER, auth_with_limit, snapshot},
+  snapshot::{DEFAULT_USER, MockAuthPlane, TENANT, USER, auth_with_limit, snapshot},
 };
 
 /// Grace period that keeps a session active between two commands.
@@ -75,7 +75,7 @@ fn spawn_server(auth: Rc<MockAuthPlane>, cfg: CoreCfg) -> io::Result<ServerHandl
   .map_err(io::Error::other)?;
   let addr = listener.tcp_addr().map_err(io::Error::other)?;
   let stop = Shutdown::new();
-  let server = MockServer::from_shared(auth);
+  let server = support::snapshot::server_shared(auth);
   let hook = server.hook();
   let mut core =
     CoreServer::build(listener, server, hook, cfg, stop.clone()).map_err(io::Error::other)?;

@@ -1,14 +1,14 @@
-use anydb_valkey_lua::{LuaTable, LuaValue, LuaVm};
+use anydb_valkey_lua::{LuaHost, LuaTable, LuaValue, LuaVm};
 use hio_sync::AbortSource;
 
-fn run(vm: &mut LuaVm, src: &[u8]) -> LuaValue {
+fn run<H: LuaHost>(vm: &mut LuaVm<H>, src: &[u8]) -> LuaValue {
   let source = AbortSource::new();
   let abort = source.token();
-  vm.eval(src, &abort)
+  vm.eval_sync(src, &abort)
     .unwrap_or_else(|err| panic!("eval failed: {err}"))
 }
 
-fn number(vm: &mut LuaVm, src: &[u8]) -> f64 {
+fn number<H: LuaHost>(vm: &mut LuaVm<H>, src: &[u8]) -> f64 {
   match run(vm, src) {
     LuaValue::Number(raw) => raw,
     other => panic!("expected number, got {other:?}"),
@@ -23,7 +23,7 @@ fn binary_table(item_li: Vec<Vec<u8>>) -> LuaValue {
 
 #[test]
 fn keys_and_argv_keep_embedded_nul_and_non_utf8_bytes() {
-  let mut vm = LuaVm::new();
+  let mut vm = new_vm();
   vm.set_global("KEYS", binary_table(vec![b"a\0b".to_vec(), vec![0xff]]));
   vm.set_global("ARGV", binary_table(vec![b"x".to_vec(), vec![0, 0, 0]]));
   assert_eq!(
@@ -39,7 +39,7 @@ fn keys_and_argv_keep_embedded_nul_and_non_utf8_bytes() {
 
 #[test]
 fn string_char_and_escapes_emit_raw_bytes() {
-  let mut vm = LuaVm::new();
+  let mut vm = new_vm();
   assert_eq!(
     number(
       &mut vm,
@@ -62,7 +62,7 @@ fn string_char_and_escapes_emit_raw_bytes() {
 
 #[test]
 fn cmsgpack_round_trips_binary_payloads() {
-  let mut vm = LuaVm::new();
+  let mut vm = new_vm();
   assert_eq!(
     number(
       &mut vm,
@@ -76,7 +76,7 @@ fn cmsgpack_round_trips_binary_payloads() {
 
 #[test]
 fn struct_round_trips_binary_payloads() {
-  let mut vm = LuaVm::new();
+  let mut vm = new_vm();
   assert_eq!(
     number(
       &mut vm,
@@ -90,7 +90,7 @@ fn struct_round_trips_binary_payloads() {
 
 #[test]
 fn unpack_accepts_a_full_8192_argument_batch() {
-  let mut vm = LuaVm::with_budget(1_000_000);
+  let mut vm = LuaVm::with_host_budget(NullHost, 1_000_000);
   let src = b"local t = {} \
     for i = 1, 8192 do t[i] = i end \
     local function f(...) return select('#', ...) end \
@@ -100,11 +100,11 @@ fn unpack_accepts_a_full_8192_argument_batch() {
 
 #[test]
 fn global_table_is_strict_and_isolated_per_execution() {
-  let mut vm = LuaVm::new();
+  let mut vm = new_vm();
   let source = AbortSource::new();
   let abort = source.token();
   let err = vm
-    .eval(b"leaked = 1", &abort)
+    .eval_sync(b"leaked = 1", &abort)
     .expect_err("creating a global must fail");
   assert!(format!("{err}").contains("global"));
 
@@ -118,4 +118,63 @@ fn global_table_is_strict_and_isolated_per_execution() {
     number(&mut vm, b"return type(leaked) == 'nil' and 1 or 0"),
     1.0
   );
+}
+
+use core::{
+  future::{Future as ShimFuture, ready as shim_ready},
+  pin::pin as shim_pin,
+  task::{Context as ShimCtx, Poll as ShimPoll, Waker as ShimWaker},
+};
+
+use anydb_valkey_lua::{
+  Error as ShimLuaError, LuaHost as ShimLuaHost, LuaVm as ShimVm, Result as ShimResult,
+};
+use hio_sync::AbortToken as ShimAbort;
+
+struct NullHost;
+
+impl ShimLuaHost for NullHost {
+  fn call(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
+    shim_ready(Err(ShimLuaError::Runtime("redis.call is not available")))
+  }
+
+  fn pcall(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
+    shim_ready(Err(ShimLuaError::Runtime("redis.pcall is not available")))
+  }
+
+  fn log(&mut self, _level: i32, _msg: &[u8]) {}
+}
+
+fn new_vm() -> ShimVm<NullHost> {
+  ShimVm::with_host(NullHost)
+}
+
+fn block_on<F: ShimFuture>(future: F) -> F::Output {
+  let mut future = shim_pin!(future);
+  let waker = ShimWaker::noop();
+  let mut cx = ShimCtx::from_waker(waker);
+  loop {
+    match future.as_mut().poll(&mut cx) {
+      ShimPoll::Ready(value) => return value,
+      ShimPoll::Pending => {}
+    }
+  }
+}
+
+trait EvalExt {
+  fn eval_sync(&mut self, src: &[u8], abort: &ShimAbort) -> ShimResult<LuaValue>;
+}
+
+impl<H: ShimLuaHost> EvalExt for ShimVm<H> {
+  fn eval_sync(&mut self, src: &[u8], abort: &ShimAbort) -> ShimResult<LuaValue> {
+    block_on(ShimVm::eval(self, src, abort))
+  }
 }

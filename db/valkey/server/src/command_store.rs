@@ -5,7 +5,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
-use anydb_valkey_lua::ScriptReply;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::{Error as StoreError, Expire, KeyValue, SetCfg};
 use itoa::Buffer as ItoaBuffer;
@@ -16,46 +15,47 @@ use crate::{
   backend::ValkeyBackend,
   command_acl::sanitize_reply_text,
   command_zset::exec_zset_cmd,
+  reply::OwnedReply,
 };
 
 /// Maximum logical database count advertised via `CONFIG GET databases`.
 const MAX_DATABASES_TEXT: &[u8] = b"4294967295";
 
 /// Writes a protocol-safe command arity error reply.
-pub(crate) fn arity_err(name: &[u8]) -> ScriptReply {
+pub(crate) fn arity_err(name: &[u8]) -> OwnedReply {
   let clean = sanitize_reply_text(name);
   let mut msg = Vec::with_capacity(clean.len() + 40);
   msg.extend_from_slice(b"ERR wrong number of arguments for '");
   msg.extend_from_slice(&clean);
   msg.extend_from_slice(b"' command");
-  ScriptReply::Error(msg)
+  OwnedReply::Error(msg)
 }
 
 /// Writes a generic syntax error reply.
-pub(crate) fn syntax_err() -> ScriptReply {
-  ScriptReply::error(b"ERR syntax error")
+pub(crate) fn syntax_err() -> OwnedReply {
+  OwnedReply::error(b"ERR syntax error")
 }
 
 /// Maps one storage layer error onto the matching RESP error string.
-pub(crate) fn store_err(err: StoreError) -> ScriptReply {
+pub(crate) fn store_err(err: StoreError) -> OwnedReply {
   match err {
     StoreError::WrongType => {
-      ScriptReply::error(b"WRONGTYPE Operation against a key holding the wrong kind of value")
+      OwnedReply::error(b"WRONGTYPE Operation against a key holding the wrong kind of value")
     }
-    StoreError::BadInteger => ScriptReply::error(b"ERR value is not an integer or out of range"),
-    StoreError::BadFloat => ScriptReply::error(b"ERR value is not a valid float"),
-    StoreError::NoSuchKey => ScriptReply::error(b"ERR no such key"),
-    StoreError::Overflow => ScriptReply::error(b"ERR increment or decrement would overflow"),
-    StoreError::BadOption => ScriptReply::error(b"ERR syntax error"),
-    other => ScriptReply::Error(format!("ERR {other}").into_bytes()),
+    StoreError::BadInteger => OwnedReply::error(b"ERR value is not an integer or out of range"),
+    StoreError::BadFloat => OwnedReply::error(b"ERR value is not a valid float"),
+    StoreError::NoSuchKey => OwnedReply::error(b"ERR no such key"),
+    StoreError::Overflow => OwnedReply::error(b"ERR increment or decrement would overflow"),
+    StoreError::BadOption => OwnedReply::error(b"ERR syntax error"),
+    other => OwnedReply::Error(format!("ERR {other}").into_bytes()),
   }
 }
 
 /// Protocol-aware null reply (`$-1` in RESP2, `_` in RESP3).
-pub(crate) const fn null_reply(version: RespVersion) -> ScriptReply {
+pub(crate) const fn null_reply(version: RespVersion) -> OwnedReply {
   match version {
-    RespVersion::Resp2 => ScriptReply::NullBulk,
-    RespVersion::Resp3 => ScriptReply::Null,
+    RespVersion::Resp2 => OwnedReply::NullBulk,
+    RespVersion::Resp3 => OwnedReply::Null,
   }
 }
 
@@ -107,8 +107,8 @@ pub(crate) fn is_read_only_cmd(name: &[u8], arg_li: &[Vec<u8>]) -> bool {
   }
   let category_li = command_category_li(name);
   !category_li.is_empty()
-    && !category_li.contains(&CommandCategory::Write)
-    && !category_li.contains(&CommandCategory::Dangerous)
+    && !category_li.contains(CommandCategory::Write)
+    && !category_li.contains(CommandCategory::Dangerous)
 }
 
 /// Executes one string, key, hash, sorted-set or server command.
@@ -119,7 +119,7 @@ pub(crate) async fn exec_data_cmd<B: KvClient>(
   version: RespVersion,
   name: &[u8],
   arg_li: &[Vec<u8>],
-) -> Option<ScriptReply> {
+) -> Option<OwnedReply> {
   if let Some(reply) = exec_server_cmd(backend, tenant_id, db_id, version, name, arg_li).await {
     return Some(reply);
   }
@@ -139,7 +139,7 @@ async fn exec_server_cmd<B: KvClient>(
   version: RespVersion,
   name: &[u8],
   arg_li: &[Vec<u8>],
-) -> Option<ScriptReply> {
+) -> Option<OwnedReply> {
   if name.eq_ignore_ascii_case(b"TIME") {
     if !arg_li.is_empty() {
       return Some(arity_err(b"TIME"));
@@ -151,9 +151,9 @@ async fn exec_server_cmd<B: KvClient>(
     let mut us_buf = ItoaBuffer::new();
     let secs = sec_buf.format(now.as_secs()).as_bytes().to_vec();
     let micros = us_buf.format(now.subsec_micros()).as_bytes().to_vec();
-    return Some(ScriptReply::Array(vec![
-      ScriptReply::Bulk(secs),
-      ScriptReply::Bulk(micros),
+    return Some(OwnedReply::Array(vec![
+      OwnedReply::Bulk(secs),
+      OwnedReply::Bulk(micros),
     ]));
   }
   if name.eq_ignore_ascii_case(b"CONFIG") {
@@ -161,29 +161,29 @@ async fn exec_server_cmd<B: KvClient>(
       return Some(arity_err(b"CONFIG"));
     };
     if !sub.eq_ignore_ascii_case(b"GET") {
-      return Some(ScriptReply::error(b"ERR unknown CONFIG subcommand"));
+      return Some(OwnedReply::error(b"ERR unknown CONFIG subcommand"));
     }
     let match_db = pat.eq_ignore_ascii_case(b"databases") || pat == b"*";
     if version == RespVersion::Resp3 {
       let pair_li = if match_db {
         vec![(
-          ScriptReply::Bulk(b"databases".to_vec()),
-          ScriptReply::Bulk(MAX_DATABASES_TEXT.to_vec()),
+          OwnedReply::Bulk(b"databases".to_vec()),
+          OwnedReply::Bulk(MAX_DATABASES_TEXT.to_vec()),
         )]
       } else {
         Vec::new()
       };
-      return Some(ScriptReply::Map(pair_li));
+      return Some(OwnedReply::Map(pair_li));
     }
     let item_li = if match_db {
       vec![
-        ScriptReply::Bulk(b"databases".to_vec()),
-        ScriptReply::Bulk(MAX_DATABASES_TEXT.to_vec()),
+        OwnedReply::Bulk(b"databases".to_vec()),
+        OwnedReply::Bulk(MAX_DATABASES_TEXT.to_vec()),
       ]
     } else {
       Vec::new()
     };
-    return Some(ScriptReply::Array(item_li));
+    return Some(OwnedReply::Array(item_li));
   }
   if name.eq_ignore_ascii_case(b"FLUSHDB") {
     if arg_li.len() > 1 {
@@ -195,7 +195,7 @@ async fn exec_server_cmd<B: KvClient>(
     };
     let res = handle.flush_db().await;
     return Some(match res {
-      Ok(_) => ScriptReply::status(b"OK"),
+      Ok(_) => OwnedReply::status(b"OK"),
       Err(err) => store_err(err),
     });
   }
@@ -204,7 +204,7 @@ async fn exec_server_cmd<B: KvClient>(
       return Some(arity_err(b"FLUSHALL"));
     }
     return Some(match backend.flush_all(tenant_id).await {
-      Ok(()) => ScriptReply::status(b"OK"),
+      Ok(()) => OwnedReply::status(b"OK"),
       Err(err) => store_err(err),
     });
   }
@@ -218,7 +218,7 @@ async fn exec_server_cmd<B: KvClient>(
     };
     let res = handle.db_size().await;
     return Some(match res {
-      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
+      Ok(cnt) => OwnedReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
       Err(err) => store_err(err),
     });
   }
@@ -241,7 +241,7 @@ async fn exec_string_key_cmd<B: KvClient>(
   version: RespVersion,
   name: &[u8],
   arg_li: &[Vec<u8>],
-) -> Option<ScriptReply> {
+) -> Option<OwnedReply> {
   if name.eq_ignore_ascii_case(b"GET") {
     let [key] = arg_li else {
       return Some(arity_err(b"GET"));
@@ -251,7 +251,7 @@ async fn exec_string_key_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.get(key).await {
-      Ok(Some(val)) => ScriptReply::Bulk(val),
+      Ok(Some(val)) => OwnedReply::Bulk(val),
       Ok(None) => null_reply(version),
       Err(err) => store_err(err),
     });
@@ -268,10 +268,10 @@ async fn exec_string_key_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.mget(arg_li).await {
-      Ok(val_li) => ScriptReply::Array(
+      Ok(val_li) => OwnedReply::Array(
         val_li
           .into_iter()
-          .map(|opt| opt.map_or_else(|| null_reply(version), ScriptReply::Bulk))
+          .map(|opt| opt.map_or_else(|| null_reply(version), OwnedReply::Bulk))
           .collect(),
       ),
       Err(err) => store_err(err),
@@ -287,7 +287,7 @@ async fn exec_string_key_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.mset(&pair_li).await {
-      Ok(()) => ScriptReply::status(b"OK"),
+      Ok(()) => OwnedReply::status(b"OK"),
       Err(err) => store_err(err),
     });
   }
@@ -307,7 +307,7 @@ async fn exec_string_key_cmd<B: KvClient>(
       handle.incr(key).await
     };
     return Some(match res {
-      Ok(val) => ScriptReply::Integer(val),
+      Ok(val) => OwnedReply::Integer(val),
       Err(err) => store_err(err),
     });
   }
@@ -318,7 +318,7 @@ async fn exec_string_key_cmd<B: KvClient>(
       return Some(arity_err(cmd_name));
     };
     let Some(delta) = parse_i64(raw_delta) else {
-      return Some(ScriptReply::error(
+      return Some(OwnedReply::error(
         b"ERR value is not an integer or out of range",
       ));
     };
@@ -332,7 +332,7 @@ async fn exec_string_key_cmd<B: KvClient>(
       handle.incr_by(key, delta).await
     };
     return Some(match res {
-      Ok(val) => ScriptReply::Integer(val),
+      Ok(val) => OwnedReply::Integer(val),
       Err(err) => store_err(err),
     });
   }
@@ -345,7 +345,7 @@ async fn exec_key_meta_cmd<B: KvClient>(
   db_id: DatabaseId,
   name: &[u8],
   arg_li: &[Vec<u8>],
-) -> Option<ScriptReply> {
+) -> Option<OwnedReply> {
   if name.eq_ignore_ascii_case(b"DEL") || name.eq_ignore_ascii_case(b"UNLINK") {
     if arg_li.is_empty() {
       return Some(arity_err(name));
@@ -355,7 +355,7 @@ async fn exec_key_meta_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.del(arg_li).await {
-      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
+      Ok(cnt) => OwnedReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
       Err(err) => store_err(err),
     });
   }
@@ -368,7 +368,7 @@ async fn exec_key_meta_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.exists(arg_li).await {
-      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
+      Ok(cnt) => OwnedReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
       Err(err) => store_err(err),
     });
   }
@@ -381,8 +381,8 @@ async fn exec_key_meta_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.type_of(key).await {
-      Ok(Some(tp)) => ScriptReply::status(tp.type_name().as_bytes()),
-      Ok(None) => ScriptReply::status(b"none"),
+      Ok(Some(tp)) => OwnedReply::status(tp.type_name().as_bytes()),
+      Ok(None) => OwnedReply::status(b"none"),
       Err(err) => store_err(err),
     });
   }
@@ -401,7 +401,7 @@ async fn exec_key_meta_cmd<B: KvClient>(
       handle.ttl(key).await
     };
     return Some(match res {
-      Ok(val) => ScriptReply::Integer(val),
+      Ok(val) => OwnedReply::Integer(val),
       Err(err) => store_err(err),
     });
   }
@@ -411,7 +411,7 @@ async fn exec_key_meta_cmd<B: KvClient>(
       return Some(arity_err(name));
     };
     let Some(ttl) = parse_i64(raw_ttl) else {
-      return Some(ScriptReply::error(
+      return Some(OwnedReply::error(
         b"ERR value is not an integer or out of range",
       ));
     };
@@ -425,7 +425,7 @@ async fn exec_key_meta_cmd<B: KvClient>(
       handle.expire(key, ttl).await
     };
     return Some(match res {
-      Ok(ok) => ScriptReply::Integer(i64::from(ok)),
+      Ok(ok) => OwnedReply::Integer(i64::from(ok)),
       Err(err) => store_err(err),
     });
   }
@@ -438,7 +438,7 @@ async fn exec_key_meta_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.persist(key).await {
-      Ok(ok) => ScriptReply::Integer(i64::from(ok)),
+      Ok(ok) => OwnedReply::Integer(i64::from(ok)),
       Err(err) => store_err(err),
     });
   }
@@ -451,7 +451,7 @@ async fn cmd_set<B: KvClient>(
   db_id: DatabaseId,
   version: RespVersion,
   arg_li: &[Vec<u8>],
-) -> ScriptReply {
+) -> OwnedReply {
   let (Some(key), Some(val)) = (arg_li.first(), arg_li.get(1)) else {
     return arity_err(b"SET");
   };
@@ -479,7 +479,7 @@ async fn cmd_set<B: KvClient>(
         return syntax_err();
       };
       let Some(num) = parse_u64(raw) else {
-        return ScriptReply::error(b"ERR value is not an integer or out of range");
+        return OwnedReply::error(b"ERR value is not an integer or out of range");
       };
       let expire = if opt.eq_ignore_ascii_case(b"EX") {
         Expire::Ex(num)
@@ -505,9 +505,9 @@ async fn cmd_set<B: KvClient>(
       if cfg.get {
         out
           .old
-          .map_or_else(|| null_reply(version), ScriptReply::Bulk)
+          .map_or_else(|| null_reply(version), OwnedReply::Bulk)
       } else if out.applied {
-        ScriptReply::status(b"OK")
+        OwnedReply::status(b"OK")
       } else {
         null_reply(version)
       }
@@ -523,7 +523,7 @@ async fn exec_hash_cmd<B: KvClient>(
   version: RespVersion,
   name: &[u8],
   arg_li: &[Vec<u8>],
-) -> Option<ScriptReply> {
+) -> Option<OwnedReply> {
   if name.eq_ignore_ascii_case(b"HSET") || name.eq_ignore_ascii_case(b"HMSET") {
     let hmset = name.eq_ignore_ascii_case(b"HMSET");
     let Some(key) = arg_li.first() else {
@@ -539,8 +539,8 @@ async fn exec_hash_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.hset(key, &pair_li).await {
-      Ok(_) if hmset => ScriptReply::status(b"OK"),
-      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
+      Ok(_) if hmset => OwnedReply::status(b"OK"),
+      Ok(cnt) => OwnedReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
       Err(err) => store_err(err),
     });
   }
@@ -553,7 +553,7 @@ async fn exec_hash_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.hsetnx(key, field, value).await {
-      Ok(ok) => ScriptReply::Integer(i64::from(ok)),
+      Ok(ok) => OwnedReply::Integer(i64::from(ok)),
       Err(err) => store_err(err),
     });
   }
@@ -566,7 +566,7 @@ async fn exec_hash_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.hget(key, field).await {
-      Ok(Some(val)) => ScriptReply::Bulk(val),
+      Ok(Some(val)) => OwnedReply::Bulk(val),
       Ok(None) => null_reply(version),
       Err(err) => store_err(err),
     });
@@ -584,10 +584,10 @@ async fn exec_hash_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.hmget(key, field_li).await {
-      Ok(val_li) => ScriptReply::Array(
+      Ok(val_li) => OwnedReply::Array(
         val_li
           .into_iter()
-          .map(|opt| opt.map_or_else(|| null_reply(version), ScriptReply::Bulk))
+          .map(|opt| opt.map_or_else(|| null_reply(version), OwnedReply::Bulk))
           .collect(),
       ),
       Err(err) => store_err(err),
@@ -606,7 +606,7 @@ async fn exec_hash_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.hdel(key, field_li).await {
-      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
+      Ok(cnt) => OwnedReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
       Err(err) => store_err(err),
     });
   }
@@ -619,7 +619,7 @@ async fn exec_hash_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.hexists(key, field).await {
-      Ok(ok) => ScriptReply::Integer(i64::from(ok)),
+      Ok(ok) => OwnedReply::Integer(i64::from(ok)),
       Err(err) => store_err(err),
     });
   }
@@ -632,7 +632,7 @@ async fn exec_hash_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.hlen(key).await {
-      Ok(cnt) => ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
+      Ok(cnt) => OwnedReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX)),
       Err(err) => store_err(err),
     });
   }
@@ -651,7 +651,7 @@ async fn exec_hash_cmd<B: KvClient>(
       handle.hvals(key).await
     };
     return Some(match res {
-      Ok(item_li) => ScriptReply::Array(item_li.into_iter().map(ScriptReply::Bulk).collect()),
+      Ok(item_li) => OwnedReply::Array(item_li.into_iter().map(OwnedReply::Bulk).collect()),
       Err(err) => store_err(err),
     });
   }
@@ -666,19 +666,19 @@ async fn exec_hash_cmd<B: KvClient>(
     return Some(match handle.hgetall(key).await {
       Ok(pair_li) => {
         if version == RespVersion::Resp3 {
-          ScriptReply::Map(
+          OwnedReply::Map(
             pair_li
               .into_iter()
-              .map(|(k, v)| (ScriptReply::Bulk(k), ScriptReply::Bulk(v)))
+              .map(|(k, v)| (OwnedReply::Bulk(k), OwnedReply::Bulk(v)))
               .collect(),
           )
         } else {
           let mut flat = Vec::with_capacity(pair_li.len() * 2);
           for (k, v) in pair_li {
-            flat.push(ScriptReply::Bulk(k));
-            flat.push(ScriptReply::Bulk(v));
+            flat.push(OwnedReply::Bulk(k));
+            flat.push(OwnedReply::Bulk(v));
           }
-          ScriptReply::Array(flat)
+          OwnedReply::Array(flat)
         }
       }
       Err(err) => store_err(err),
@@ -689,7 +689,7 @@ async fn exec_hash_cmd<B: KvClient>(
       return Some(arity_err(b"HINCRBY"));
     };
     let Some(delta) = parse_i64(raw_delta) else {
-      return Some(ScriptReply::error(
+      return Some(OwnedReply::error(
         b"ERR value is not an integer or out of range",
       ));
     };
@@ -698,7 +698,7 @@ async fn exec_hash_cmd<B: KvClient>(
       Err(err) => return Some(store_err(err)),
     };
     return Some(match handle.hincrby(key, field, delta).await {
-      Ok(val) => ScriptReply::Integer(val),
+      Ok(val) => OwnedReply::Integer(val),
       Err(err) => store_err(err),
     });
   }

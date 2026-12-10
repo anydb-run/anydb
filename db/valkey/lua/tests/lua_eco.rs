@@ -3,9 +3,7 @@ use std::mem::take;
 
 type CallLog = (Vec<u8>, Vec<LuaValue>);
 
-use anydb_valkey_lua::{
-  AsyncLuaHostSpi, Error, LuaKey, LuaTable, LuaValue, LuaVm, Result, ScriptStore,
-};
+use anydb_valkey_lua::{Error, LuaHost, LuaKey, LuaTable, LuaValue, LuaVm, Result, ScriptStore};
 use hio_sync::AbortSource;
 
 #[derive(Clone, Copy)]
@@ -84,7 +82,7 @@ impl EcoHost {
   }
 }
 
-impl AsyncLuaHostSpi for EcoHost {
+impl LuaHost for EcoHost {
   fn call(
     &mut self,
     cmd: &[u8],
@@ -133,8 +131,7 @@ fn run(kind: Kind, src: &str, keys: &[&str], args: &[&str]) -> (LuaValue, EcoHos
   let mut store = ScriptStore::new();
   let key_li: Vec<Vec<u8>> = keys.iter().map(|raw| raw.as_bytes().to_vec()).collect();
   let arg_li: Vec<Vec<u8>> = args.iter().map(|raw| raw.as_bytes().to_vec()).collect();
-  let out = store
-    .eval(&mut vm, src.as_bytes(), &key_li, &arg_li, &abort)
+  let out = block_on(store.eval(&mut vm, src.as_bytes(), &key_li, &arg_li, &abort))
     .unwrap_or_else(|err| panic!("script failed: {err}"));
   (out, take(vm.host_mut()))
 }
@@ -228,4 +225,22 @@ fn redisson_rate_limiter_release_runs_unmodified() {
   assert_eq!(payload.get(4..8), Some(2u32.to_le_bytes().as_slice()));
   let set = host.log.iter().find(|(cmd, _)| cmd == b"SET").expect("set");
   assert_eq!(set.1.get(1), Some(&LuaValue::Number(10.0)));
+}
+
+use core::{
+  future::Future as ShimFuture,
+  pin::pin as shim_pin,
+  task::{Context as ShimCtx, Poll as ShimPoll, Waker as ShimWaker},
+};
+
+fn block_on<F: ShimFuture>(future: F) -> F::Output {
+  let mut future = shim_pin!(future);
+  let waker = ShimWaker::noop();
+  let mut cx = ShimCtx::from_waker(waker);
+  loop {
+    match future.as_mut().poll(&mut cx) {
+      ShimPoll::Ready(value) => return value,
+      ShimPoll::Pending => {}
+    }
+  }
 }

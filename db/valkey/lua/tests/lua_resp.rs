@@ -105,7 +105,6 @@ fn replies_project_to_script_values() {
 
 #[test]
 fn resp3_aggregates_and_cjson_null_keep_their_shape() {
-  use anydb_valkey_lua::LuaVm;
   use hio_sync::AbortSource;
 
   let value = LuaValue::from_reply(
@@ -171,9 +170,9 @@ fn resp3_aggregates_and_cjson_null_keep_their_shape() {
 
   // Verify `cjson.null` survives inside Lua array return values & `setresp` validates args.
   let abort = AbortSource::new();
-  let mut vm = LuaVm::new();
+  let mut vm = new_vm();
   let row = vm
-    .eval(
+    .eval_sync(
       b"redis.setresp(3) return {1, cjson.null, true, false}",
       &abort.token(),
     )
@@ -190,7 +189,7 @@ fn resp3_aggregates_and_cjson_null_keep_their_shape() {
   );
   // Next invocation must reset cleanly to RESP2.
   let next = vm
-    .eval(b"return {true, false}", &abort.token())
+    .eval_sync(b"return {true, false}", &abort.token())
     .expect("eval");
   assert_eq!(vm.resp_version(), RespVersion::Resp2);
   assert_eq!(
@@ -199,13 +198,13 @@ fn resp3_aggregates_and_cjson_null_keep_their_shape() {
   );
 
   assert!(
-    vm.eval(b"server.setresp()", &abort.token())
+    vm.eval_sync(b"server.setresp()", &abort.token())
       .unwrap_err()
       .to_string()
       .contains("requires one argument")
   );
   assert!(
-    vm.eval(b"redis.setresp(4)", &abort.token())
+    vm.eval_sync(b"redis.setresp(4)", &abort.token())
       .unwrap_err()
       .to_string()
       .contains("RESP version must be 2 or 3.")
@@ -214,13 +213,12 @@ fn resp3_aggregates_and_cjson_null_keep_their_shape() {
 
 #[test]
 fn setresp_switches_both_ways_and_accepts_numeric_text() {
-  use anydb_valkey_lua::LuaVm;
   use hio_sync::AbortSource;
 
   let abort = AbortSource::new();
-  let mut vm = LuaVm::new();
+  let mut vm = new_vm();
   let row = vm
-    .eval(
+    .eval_sync(
       b"redis.setresp(3) redis.setresp(2) return {true, false}",
       &abort.token(),
     )
@@ -232,7 +230,7 @@ fn setresp_switches_both_ways_and_accepts_numeric_text() {
   );
 
   let flag = vm
-    .eval(
+    .eval_sync(
       b"server.setresp(2) server.setresp(3) return true",
       &abort.token(),
     )
@@ -241,37 +239,36 @@ fn setresp_switches_both_ways_and_accepts_numeric_text() {
   assert_eq!(flag.to_reply(vm.resp_version()), ScriptReply::Bool(true));
 
   // Numeric text follows `script_lua.c:1490` and switches like a number.
-  vm.eval(b"redis.setresp('3') return 1", &abort.token())
+  vm.eval_sync(b"redis.setresp('3') return 1", &abort.token())
     .expect("numeric text upgrade");
   assert_eq!(vm.resp_version(), RespVersion::Resp3);
-  vm.eval(b"server.setresp('2') return 1", &abort.token())
+  vm.eval_sync(b"server.setresp('2') return 1", &abort.token())
     .expect("numeric text downgrade");
   assert_eq!(vm.resp_version(), RespVersion::Resp2);
 }
 
 #[test]
 fn multi_line_status_error_and_big_number_are_cleaned() {
-  use anydb_valkey_lua::LuaVm;
   use hio_sync::AbortSource;
 
   let abort = AbortSource::new();
-  let mut vm = LuaVm::new();
+  let mut vm = new_vm();
   let ok = vm
-    .eval(b"return { ok = 'a\\r\\nb' }", &abort.token())
+    .eval_sync(b"return { ok = 'a\\r\\nb' }", &abort.token())
     .expect("ok table");
   assert_eq!(
     ok.to_reply(vm.resp_version()),
     ScriptReply::Simple(b"a  b".to_vec())
   );
   let err = vm
-    .eval(b"return { err = 'c\\nd' }", &abort.token())
+    .eval_sync(b"return { err = 'c\\nd' }", &abort.token())
     .expect("err table");
   assert_eq!(
     err.to_reply(vm.resp_version()),
     ScriptReply::Error(b"c d".to_vec())
   );
   let big = vm
-    .eval(
+    .eval_sync(
       b"redis.setresp(3) return { big_number = '1\\r\\n2' }",
       &abort.token(),
     )
@@ -313,4 +310,63 @@ fn integer_and_boolean_keys_round_trip_through_map_and_set() {
   assert_eq!(item_li.len(), 2);
   assert!(item_li.contains(&ScriptReply::Integer(7)));
   assert!(item_li.contains(&ScriptReply::Bool(false)));
+}
+
+use core::{
+  future::{Future as ShimFuture, ready as shim_ready},
+  pin::pin as shim_pin,
+  task::{Context as ShimCtx, Poll as ShimPoll, Waker as ShimWaker},
+};
+
+use anydb_valkey_lua::{
+  Error as ShimLuaError, LuaHost as ShimLuaHost, LuaVm as ShimVm, Result as ShimResult,
+};
+use hio_sync::AbortToken as ShimAbort;
+
+struct NullHost;
+
+impl ShimLuaHost for NullHost {
+  fn call(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
+    shim_ready(Err(ShimLuaError::Runtime("redis.call is not available")))
+  }
+
+  fn pcall(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
+    shim_ready(Err(ShimLuaError::Runtime("redis.pcall is not available")))
+  }
+
+  fn log(&mut self, _level: i32, _msg: &[u8]) {}
+}
+
+fn new_vm() -> ShimVm<NullHost> {
+  ShimVm::with_host(NullHost)
+}
+
+fn block_on<F: ShimFuture>(future: F) -> F::Output {
+  let mut future = shim_pin!(future);
+  let waker = ShimWaker::noop();
+  let mut cx = ShimCtx::from_waker(waker);
+  loop {
+    match future.as_mut().poll(&mut cx) {
+      ShimPoll::Ready(value) => return value,
+      ShimPoll::Pending => {}
+    }
+  }
+}
+
+trait EvalExt {
+  fn eval_sync(&mut self, src: &[u8], abort: &ShimAbort) -> ShimResult<LuaValue>;
+}
+
+impl<H: ShimLuaHost> EvalExt for ShimVm<H> {
+  fn eval_sync(&mut self, src: &[u8], abort: &ShimAbort) -> ShimResult<LuaValue> {
+    block_on(ShimVm::eval(self, src, abort))
+  }
 }

@@ -55,7 +55,7 @@ fn policy(clause_li: &[&[u8]]) -> AclPolicy {
 
 #[test]
 fn core_and_admin_commands_are_subject_to_the_command_acl() {
-  let server = MockServer::with_auth(auth(&["+@read"]));
+  let server = support::snapshot::server_from(auth(&["+@read"]));
   let mut session = authenticate(&server);
   for arg_li in [
     &["ACL", "WHOAMI"][..],
@@ -78,12 +78,16 @@ fn core_and_admin_commands_are_subject_to_the_command_acl() {
     );
   }
   let out = run(&server, &mut session, &["GET", "app:1"]);
-  assert!(text(&out).starts_with("-ERR unknown command"));
+  assert!(
+    !text(&out).starts_with("-NOPERM"),
+    "a read command must pass the command ACL, got {}",
+    text(&out)
+  );
 }
 
 #[test]
 fn acl_setuser_cannot_escalate_a_restricted_user() {
-  let server = MockServer::with_auth(auth(&["+@read"]));
+  let server = support::snapshot::server_from(auth(&["+@read"]));
   let mut session = authenticate(&server);
   let out = run(
     &server,
@@ -98,7 +102,7 @@ fn acl_setuser_cannot_escalate_a_restricted_user() {
 
 #[test]
 fn subcommand_acl_rules_are_enforced() {
-  let server = MockServer::with_auth(auth(&["+@all", "-acl|setuser"]));
+  let server = support::snapshot::server_from(auth(&["+@all", "-acl|setuser"]));
   let mut session = authenticate(&server);
   let out = run(&server, &mut session, &["ACL", "WHOAMI"]);
   assert_eq!(out, b"$5\r\nalice\r\n");
@@ -129,7 +133,7 @@ fn command_rules_follow_declared_order() {
 
 #[test]
 fn noauth_gate_covers_every_command_except_auth_quit_and_hello_auth() {
-  let server = MockServer::with_auth(auth(&[]));
+  let server = support::snapshot::server_from(auth(&[]));
   let mut session = open_session();
   session.auth_required = true;
   for arg_li in [
@@ -269,7 +273,7 @@ fn acl_setuser_rejects_control_bytes_in_every_clause() {
 
 #[test]
 fn control_bytes_in_login_tokens_are_rejected_without_dropping_the_client() {
-  let server = MockServer::with_auth(auth(&[]));
+  let server = support::snapshot::server_from(auth(&[]));
   let mut session = open_session();
   assert!(
     text(&run(
@@ -294,7 +298,7 @@ fn control_bytes_in_login_tokens_are_rejected_without_dropping_the_client() {
 
 #[test]
 fn noperm_frames_sanitize_control_bytes_in_command_names() {
-  let server = MockServer::with_auth(auth(&["+@read"]));
+  let server = support::snapshot::server_from(auth(&["+@read"]));
   let mut session = authenticate(&server);
   let (out, _) = run_owned(
     &server,
@@ -446,7 +450,7 @@ fn reauthentication_flushes_usage_before_the_identity_swap() {
 #[test]
 fn failed_reauthentication_fails_closed_without_a_lease() {
   let auth = auth_with_limit(&[], 1);
-  let server = MockServer::with_auth(auth);
+  let server = support::snapshot::server_from(auth);
   let mut session = open_session();
   let out = run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
   assert_eq!(out, b"+OK\r\n");
@@ -464,7 +468,7 @@ fn failed_reauthentication_fails_closed_without_a_lease() {
 
 #[test]
 fn reauthentication_keeps_a_lease_on_success() {
-  let server = MockServer::with_auth(auth(&[]));
+  let server = support::snapshot::server_from(auth(&[]));
   let mut session = open_session();
   assert_eq!(
     run(&server, &mut session, &["AUTH", "alice@acme", "secret"]),
@@ -480,9 +484,9 @@ fn reauthentication_keeps_a_lease_on_success() {
 
 #[test]
 fn inline_idle_ping_only_fast_paths_zero_argument_authenticated_commands() {
-  let server = MockServer::with_auth(auth(&[]));
+  let server = support::snapshot::server_from(auth(&[]));
   let session = authenticate(&server);
-  let mut idle = ValkeyIdle::new(Box::new(session), None, true);
+  let mut idle = ValkeyIdle::new(session, None, true);
   let mut tx = Vec::new();
   let outcome = server.try_inline_idle(&mut idle, b"PING\r\n", &mut tx);
   assert!(matches!(outcome, InlineOutcome::Handled { .. }));
@@ -495,7 +499,7 @@ fn inline_idle_ping_only_fast_paths_zero_argument_authenticated_commands() {
 
   let mut plain = ValkeySession::new(RespVersion::Resp2, 7, [1; 16], 0);
   plain.auth_required = true;
-  let mut idle = ValkeyIdle::new(Box::new(plain), None, true);
+  let mut idle = ValkeyIdle::new(plain, None, true);
   let mut tx = Vec::new();
   let outcome = server.try_inline_idle(&mut idle, b"PING\r\n", &mut tx);
   assert_eq!(outcome, InlineOutcome::Unpark);
@@ -503,9 +507,9 @@ fn inline_idle_ping_only_fast_paths_zero_argument_authenticated_commands() {
 
 #[test]
 fn inline_idle_ping_respects_the_command_acl() {
-  let server = MockServer::with_auth(auth(&["+@read"]));
+  let server = support::snapshot::server_from(auth(&["+@read"]));
   let session = authenticate(&server);
-  let mut idle = ValkeyIdle::new(Box::new(session), None, true);
+  let mut idle = ValkeyIdle::new(session, None, true);
   let mut tx = Vec::new();
   let outcome = server.try_inline_idle(&mut idle, b"PING\r\n", &mut tx);
   assert_eq!(outcome, InlineOutcome::Unpark);
@@ -514,10 +518,10 @@ fn inline_idle_ping_respects_the_command_acl() {
 
 #[test]
 fn inline_idle_ping_requires_an_authenticated_session() {
-  let server = MockServer::with_auth(auth(&[]));
+  let server = support::snapshot::server_from(auth(&[]));
   let mut plain = ValkeySession::new(RespVersion::Resp2, 7, [1; 16], 0);
   plain.auth_required = true;
-  let mut idle = ValkeyIdle::new(Box::new(plain), None, true);
+  let mut idle = ValkeyIdle::new(plain, None, true);
   let mut tx = Vec::new();
   let outcome = server.try_inline_idle(&mut idle, b"PING\r\n", &mut tx);
   assert_eq!(outcome, InlineOutcome::Unpark);
@@ -526,7 +530,7 @@ fn inline_idle_ping_requires_an_authenticated_session() {
 
 #[test]
 fn multi_key_commands_validate_every_key_argument() {
-  let server = MockServer::with_auth(auth(&["~allowed:*"]));
+  let server = support::snapshot::server_from(auth(&["~allowed:*"]));
   let mut session = authenticate(&server);
   let denied = [
     &["MGET", "allowed:1", "denied:2"][..],
@@ -567,7 +571,7 @@ fn multi_key_commands_validate_every_key_argument() {
   for arg_li in allowed {
     let out = run(&server, &mut session, arg_li);
     assert!(
-      text(&out).starts_with("-ERR unknown command"),
+      !text(&out).starts_with("-NOPERM"),
       "{arg_li:?} must reach the key check, got {}",
       text(&out)
     );

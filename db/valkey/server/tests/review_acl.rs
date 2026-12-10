@@ -88,7 +88,7 @@ fn multi_queues_mset_and_zlexcount() {
 
 #[test]
 fn resetpass_on_a_resident_role_disables_password_login() {
-  let server = MockServer::with_auth(auth(&[]));
+  let server = support::snapshot::server_from(auth(&[]));
   let mut admin = session(1);
   assert_eq!(
     run(&server, &mut admin, &["AUTH", "alice@acme", "secret"]).0,
@@ -180,7 +180,7 @@ fn acl_channel_clauses_and_getuser_render_match_valkey() {
   let decoded = AclPolicy::try_from_record_li(&rec_li).expect("roundtrip channel ACL");
   assert_eq!(decoded, restricted);
 
-  let server = MockServer::with_auth(auth(&[]));
+  let server = support::snapshot::server_from(auth(&[]));
   let mut admin = session(1);
   assert_eq!(
     run(&server, &mut admin, &["AUTH", "alice@acme", "secret"]).0,

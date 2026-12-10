@@ -133,7 +133,7 @@ fn snapshot_server(name: &str) -> (MockServer, MockCluster) {
     .install_snapshot(tenant_snapshot(TENANT))
     .expect("static generic snapshot");
   let server =
-    MockServer::with_auth(auth).with_backend(data_client, ValkeyKeyspace::new(keyspace_id, name));
+    support::snapshot::server_data(auth, data_client, ValkeyKeyspace::new(keyspace_id, name));
   (server, cluster)
 }
 

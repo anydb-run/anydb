@@ -246,14 +246,13 @@ impl ValkeySession {
       .client_name
       .as_ref()
       .map_or(0, |name| name.as_str().len().min(CLIENT_NAME_MAX_BYTE));
-    let mut out = Vec::with_capacity(19 + name_len);
+    let mut out = Vec::with_capacity(18 + name_len);
     out.push(match self.version {
       RespVersion::Resp2 => 2,
       RespVersion::Resp3 => 3,
     });
     out.extend_from_slice(&self.db_id.get().to_le_bytes());
     out.extend_from_slice(&self.client_id.to_le_bytes());
-    out.push(u8::from(self.identity.is_some()));
     out.push(name_len as u8);
     if let Some(name) = &self.client_name {
       let raw = name.as_str().as_bytes();
@@ -276,7 +275,7 @@ impl ValkeySession {
   ///
   /// Returns [`Error::Protocol`] for a truncated or trailing payload.
   pub fn restore_overlay(&mut self, payload: &[u8]) -> Result<()> {
-    if payload.len() < 19 {
+    if payload.len() < 18 {
       return Err(Error::Protocol("truncated session overlay"));
     }
     let version = match payload[0] {
@@ -298,12 +297,12 @@ impl ValkeySession {
       payload[15],
       payload[16],
     ]);
-    let name_len = usize::from(payload[18]);
-    let name_end = 19_usize
+    let name_len = usize::from(payload[17]);
+    let name_end = 18_usize
       .checked_add(name_len)
       .ok_or(Error::Protocol("session overlay overflow"))?;
     let name = payload
-      .get(19..name_end)
+      .get(18..name_end)
       .ok_or(Error::Protocol("truncated session overlay name"))?;
     if name_end != payload.len() {
       return Err(Error::Protocol("trailing session overlay bytes"));

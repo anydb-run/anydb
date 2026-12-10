@@ -5,7 +5,7 @@ use core::{
 };
 
 use anydb_base::{Error as BaseError, TimeoutKind};
-use anydb_valkey_lua::{AsyncLuaHostSpi, Error, LuaValue, LuaVm, NoopLuaHost, Result};
+use anydb_valkey_lua::{Error, LuaHost, LuaValue, LuaVm, Result};
 use hio_sync::AbortSource;
 
 #[derive(Default)]
@@ -13,7 +13,7 @@ struct TestHost {
   log_li: Vec<(i32, Vec<u8>)>,
 }
 
-impl AsyncLuaHostSpi for TestHost {
+impl LuaHost for TestHost {
   fn call(
     &mut self,
     cmd: &[u8],
@@ -43,7 +43,7 @@ struct FatalHost {
   err: Option<Error>,
 }
 
-impl AsyncLuaHostSpi for FatalHost {
+impl LuaHost for FatalHost {
   fn call(
     &mut self,
     _cmd: &[u8],
@@ -70,7 +70,7 @@ fn eval_with_host(src: &str) -> (Result<LuaValue>, TestHost) {
   let source = AbortSource::new();
   let abort = source.token();
   let mut vm = LuaVm::with_host(TestHost::default());
-  let out = vm.eval(src.as_bytes(), &abort);
+  let out = vm.eval_sync(src.as_bytes(), &abort);
   let host = take(vm.host_mut());
   (out, host)
 }
@@ -133,7 +133,7 @@ fn redis_pcall_with(err: Error) -> Result<LuaValue> {
   let source = AbortSource::new();
   let abort = source.token();
   let mut vm = LuaVm::with_host(FatalHost { err: Some(err) });
-  vm.eval(b"return redis.pcall('GET', 'k')", &abort)
+  vm.eval_sync(b"return redis.pcall('GET', 'k')", &abort)
 }
 
 #[test]
@@ -173,14 +173,75 @@ fn reply_helpers_versions_and_binary_echo_are_exposed() {
 fn noop_host_rejects_calls() {
   let source = AbortSource::new();
   let abort = source.token();
-  let mut vm = LuaVm::new();
-  assert!(vm.eval(b"return redis.call('GET', 'k')", &abort).is_err());
+  let mut vm = new_vm();
+  assert!(
+    vm.eval_sync(b"return redis.call('GET', 'k')", &abort)
+      .is_err()
+  );
   let out = vm
-    .eval(
+    .eval_sync(
       b"local ok = redis.pcall('GET', 'k') return tostring(ok ~= nil)",
       &abort,
     )
     .expect("pcall");
   assert_eq!(out, LuaValue::text("true"));
-  let _ = NoopLuaHost;
+}
+
+use core::{
+  future::{Future as ShimFuture, ready as shim_ready},
+  pin::pin as shim_pin,
+  task::{Context as ShimCtx, Poll as ShimPoll, Waker as ShimWaker},
+};
+
+use anydb_valkey_lua::{
+  Error as ShimLuaError, LuaHost as ShimLuaHost, LuaVm as ShimVm, Result as ShimResult,
+};
+use hio_sync::AbortToken as ShimAbort;
+
+struct NullHost;
+
+impl ShimLuaHost for NullHost {
+  fn call(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
+    shim_ready(Err(ShimLuaError::Runtime("redis.call is not available")))
+  }
+
+  fn pcall(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl ShimFuture<Output = ShimResult<LuaValue>> + '_ {
+    shim_ready(Err(ShimLuaError::Runtime("redis.pcall is not available")))
+  }
+
+  fn log(&mut self, _level: i32, _msg: &[u8]) {}
+}
+
+fn new_vm() -> ShimVm<NullHost> {
+  ShimVm::with_host(NullHost)
+}
+
+fn block_on<F: ShimFuture>(future: F) -> F::Output {
+  let mut future = shim_pin!(future);
+  let waker = ShimWaker::noop();
+  let mut cx = ShimCtx::from_waker(waker);
+  loop {
+    match future.as_mut().poll(&mut cx) {
+      ShimPoll::Ready(value) => return value,
+      ShimPoll::Pending => {}
+    }
+  }
+}
+
+trait EvalExt {
+  fn eval_sync(&mut self, src: &[u8], abort: &ShimAbort) -> ShimResult<LuaValue>;
+}
+
+impl<H: ShimLuaHost> EvalExt for ShimVm<H> {
+  fn eval_sync(&mut self, src: &[u8], abort: &ShimAbort) -> ShimResult<LuaValue> {
+    block_on(ShimVm::eval(self, src, abort))
+  }
 }

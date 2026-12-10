@@ -30,6 +30,7 @@ mod pubsub;
 mod pubsub_command;
 mod pubsub_hub;
 mod repl_command;
+mod reply;
 mod server;
 mod server_spi;
 mod session;
@@ -43,11 +44,11 @@ pub use auth::{
   AclUserRecord, ValkeyAclUser, ValkeyAuth, ValkeyAuthPlane, ValkeyTenantStore, constant_time_eq,
   sha256,
 };
-pub use backend::{ActiveSessionTable, TiKvClient, ValkeyTikvCfg, ValkeyTikvConn, connect_tikv};
-pub use bootstrap::{ValkeyBootstrapReq, bootstrap_default_valkey};
+pub use backend::{ActiveSessionTable, TiKvClient};
+pub use bootstrap::{ValkeyBootstrapReq, bootstrap_default_valkey, seed_tenant_id};
 pub use command::SessionControl;
 pub use error::{Error, Result};
-pub use module::{LISTEN_PORT, ValkeyCore, ValkeyModule};
+pub use module::{LISTEN_PORT, ValkeyModule};
 pub use server::{ValkeyConn, ValkeyIdle, ValkeyServer};
 pub use server_spi::{ValkeyHook, core_cfg};
 pub use session::ValkeySession;

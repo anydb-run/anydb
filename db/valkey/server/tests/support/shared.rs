@@ -1,10 +1,12 @@
 //! One deterministic simulation cluster shared by several Valkey peers.
 
+use std::rc::Rc;
+
 use anydb_base::KeyspaceId;
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_tenant::TiKvTenantStore;
-use anydb_valkey_server::{ValkeyServer, ValkeyTenantStore};
+use anydb_valkey_server::{ValkeyAuthPlane, ValkeyServer, ValkeyTenantStore};
 use anydb_valkey_store::ValkeyKeyspace;
 
 /// Process-local shared simulator storage handle for multi-peer HA suites.
@@ -49,14 +51,15 @@ impl SharedMockValkey {
     ))
   }
 
-  /// Attaches this shared data keyspace to `server`.
+  /// Builds a server over `auth` bound to this shared data keyspace.
   #[must_use]
   pub fn attach(
     &self,
-    server: ValkeyServer<MockTiKvClient>,
+    auth: Rc<ValkeyAuthPlane<MockTiKvClient>>,
     prefix: &str,
   ) -> ValkeyServer<MockTiKvClient> {
-    server.with_backend(
+    ValkeyServer::new(
+      auth,
       MockTiKvClient::new(
         self.cluster.clone(),
         KeyspaceCodec::new(self.keyspace_id, prefix),
