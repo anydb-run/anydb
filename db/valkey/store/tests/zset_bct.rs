@@ -526,7 +526,6 @@ fn hold_meta_lock(f: &Fixture) -> TiKvTxn<MockTiKvClient> {
     codec,
     TxnCfg {
       mode: TxnMode::Pessimistic,
-      wait_on_active_lock: true,
       ..TxnCfg::new()
     },
     TimeoutBudget::empty(),

@@ -204,9 +204,7 @@ impl<B: KvClient> AnalyzeExec<B> {
     };
     let request = self.build_request(start_ts);
     let mut native_resp = None;
-    if let Some(copr) = &self.copr
-      && copr.backend().uses_encoded_plan()
-    {
+    if let Some(copr) = &self.copr {
       // Dispatch native `REQ_TYPE_ANALYZE` against real TiKV clusters first.
       // An index analysis reads the index prefix, never the table row prefix:
       // passing the row prefix would analyze the base table while reporting it

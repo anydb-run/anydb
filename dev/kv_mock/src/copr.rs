@@ -3,7 +3,7 @@
 use std::{cmp::Ordering, collections::BinaryHeap};
 
 use anydb_base::SqlDecimal;
-use anydb_kv::{CoprBatch, CoprReq, CoprRow, CoprValue, DagPlan, ExecNode, RpcUsage};
+use anydb_kv::{CoprBatch, CoprReq, CoprRow, CoprValue, DagPlan, ExecNode, KvResult};
 use anydb_kv_proto::tipb;
 use ihash::{HashMap, HashMapExt};
 use smallvec::SmallVec;
@@ -51,7 +51,7 @@ impl GroupAtom {
       CoprValue::Uint(value) => Self::Uint(*value),
       CoprValue::Float(value) => Self::Float(value.to_bits()),
       CoprValue::Text(value) => Self::Text(value.to_string()),
-      CoprValue::Bytea(value) => Self::Bytea(value.clone()),
+      CoprValue::Bytea(value) => Self::Bytea(value.to_vec()),
       CoprValue::Vector(value) => Self::Vector(value.iter().map(|elem| elem.to_bits()).collect()),
       CoprValue::Decimal(value) => Self::Decimal(decimal_key(value)),
     }
@@ -544,29 +544,28 @@ fn plan_table_id(plan: &DagPlan) -> Option<i64> {
 impl MockCluster {
   /// Runs one DAG plan against the seeded tables.
   ///
-  /// The scan borrows the seeded rows instead of cloning the table, and every
-  /// executor consumes that view in place; only the rows actually returned
-  /// (selection survivors, projected output, the top-k of a sort) are moved
-  /// into the result.
-  pub(super) fn run_plan(&self, req: &CoprReq) -> CoprBatch {
+  /// The wire bytes are decoded back into a plan so the simulator executes the
+  /// exact structure a real TiKV would receive; it never relies on a parallel
+  /// Rust-level copy carried beside the request.
+  pub(super) fn run_plan(&self, req: &CoprReq) -> KvResult<CoprBatch> {
+    let plan = DagPlan::from_dag_bytes(&req.dag_data)?;
     let state = self.state.borrow();
-    let table_id = plan_table_id(&req.plan);
+    let table_id = plan_table_id(&plan);
     let empty: &[CoprRow] = &[];
     let input_li = table_id
       .and_then(|id| state.table_li.get(&id))
       .map_or(empty, Vec::as_slice);
-    let row_li = eval_node(&req.plan.root, RowView::Slice(input_li)).into_vec();
-    CoprBatch {
-      row_li,
-      raw_li: Vec::new(),
-      region_cnt: req.task_li.len(),
-      is_cache_hit: req.is_cache_enabled,
-      cache_last_version: if req.is_cache_enabled { 1 } else { 0 },
-      paging_size: req.paging_size,
-      slow_score: state.slow_score.max(1),
-      rtt_us: 0,
-      usage: RpcUsage::default(),
-      next_range: None,
+    let row_li = eval_node(&plan.root, RowView::Slice(input_li)).into_vec();
+    let mut batch = CoprBatch::with_col_cnt(plan.out_col_cnt());
+    for row in row_li {
+      batch.push_row_owned(row.handle, row.col_li);
     }
+    batch.raw_li = Vec::new();
+    batch.region_cnt = req.task_li.len();
+    batch.is_cache_hit = req.is_cache_enabled;
+    batch.cache_last_version = if req.is_cache_enabled { 1 } else { 0 };
+    batch.paging_size = req.paging_size;
+    batch.slow_score = state.slow_score.max(1);
+    Ok(batch)
   }
 }

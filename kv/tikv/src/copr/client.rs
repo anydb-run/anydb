@@ -43,7 +43,7 @@ impl CoprDispatch<'_> {
       dag_data: self.dag_data.to_vec(),
       out_field_li: self.out_field_li.to_vec(),
       task_li,
-      plan: self.plan.clone(),
+      desc: self.desc,
       start_ts: self.start_ts,
       paging_size,
       is_cache_enabled: self.opt.is_cache_enabled,
@@ -109,15 +109,11 @@ impl<B: KvClient + 'static> CoprClient<B> {
       run.out_field_li.clone()
     };
     let range = self.backend.keyspace().pack_range(run.begin, run.end);
-    // The simulator executes the Rust-level plan directly and never reads the
-    // encoded bytes, so only a real backend pays for the protobuf encoding.
-    let dag_data = if self.backend.uses_encoded_plan() {
-      plan.to_dag_request().encode_to_vec()
-    } else {
-      Vec::new()
-    };
+    // Every backend decodes and executes the same protobuf plan, so a
+    // simulator can never diverge from the wire representation.
+    let dag_data = plan.to_dag_request().encode_to_vec();
     let mut out = CoprBatch {
-      row_li: Vec::new(),
+      col_cnt: out_field_li.len(),
       raw_li: Vec::new(),
       region_cnt: 0,
       is_cache_hit: false,
@@ -127,6 +123,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
       rtt_us: 0,
       usage: RpcUsage::default(),
       next_range: None,
+      ..CoprBatch::default()
     };
     if desc {
       // A descending index scan consumes regions from the exclusive upper bound
@@ -316,11 +313,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
       run.out_field_li.clone()
     };
     let range = self.backend.keyspace().pack_range(run.begin, run.end);
-    let dag_data = if self.backend.uses_encoded_plan() {
-      plan.to_dag_request().encode_to_vec()
-    } else {
-      Vec::new()
-    };
+    let dag_data = plan.to_dag_request().encode_to_vec();
     let size = if plan.disables_paging() || opt.paging_size == 0 {
       0
     } else {
@@ -372,7 +365,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
         dag_data: run.analyze_data.to_vec(),
         out_field_li: Vec::new(),
         task_li,
-        plan: DagPlan::table_scan(0, Vec::new()),
+        desc: false,
         start_ts: run.start_ts,
         paging_size: 0,
         is_cache_enabled: false,
@@ -399,7 +392,13 @@ impl<B: KvClient + 'static> CoprClient<B> {
 
 /// Merges one backend batch into the accumulated result.
 fn merge(out: &mut CoprBatch, batch: CoprBatch) {
-  out.row_li.extend(batch.row_li);
+  out.append(CoprBatch {
+    col_cnt: batch.col_cnt,
+    value_li: batch.value_li,
+    handle_buf: batch.handle_buf,
+    handle_off: batch.handle_off,
+    ..CoprBatch::default()
+  });
   out.raw_li.extend(batch.raw_li);
   out.is_cache_hit |= batch.is_cache_hit;
   out.cache_last_version = out.cache_last_version.max(batch.cache_last_version);

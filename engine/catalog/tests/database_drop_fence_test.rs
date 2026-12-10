@@ -9,8 +9,8 @@ use std::{
 };
 
 use anydb_base::{
-  ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
-  TimeoutCeiling,
+  AdaptiveWindow, ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, DatabaseMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, MetaObject,
@@ -186,8 +186,24 @@ impl KvClient for FaultClient {
     self.inner.route_suffix(lower, upper, max_region)
   }
 
-  fn uses_encoded_plan(&self) -> bool {
-    self.inner.uses_encoded_plan()
+  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
+    self.inner.window(store_id)
+  }
+
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
+    self.inner.warm_prefix(start, end, max_region).await
+  }
+
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
+    self.inner.warm_suffix(lower, upper, max_region).await
+  }
+
+  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
+    self.inner.region_cnt(key_li)
+  }
+
+  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
+    self.inner.warm_region_cnt(key_li).await
   }
 }
 

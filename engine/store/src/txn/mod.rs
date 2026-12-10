@@ -76,7 +76,6 @@ impl<B: KvClient> SqlTxn<B> {
     if cfg.isolation == IsolationLevel::ReadCommitted && cfg.enable_rc_check_ts {
       cfg.kv.read_mode = ReadMode::RcCheckTs;
     }
-    cfg.kv.wait_on_active_lock = true;
     let txn = TiKvTxn::begin_at(
       backend.clone(),
       cfg.kv,

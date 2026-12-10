@@ -11,7 +11,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{TimeoutBudget, TimeoutKind};
+use anydb_base::{AdaptiveWindow, TimeoutBudget, TimeoutKind};
 use anydb_kv::{
   CommitKind, CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity,
   KvResult, ONE_PC_MAX_MUTATION_CNT, ReadMode, Route, ScanReq, TiKvTxn, TxnCfg, TxnMode,
@@ -159,8 +159,32 @@ impl KvClient for RpcClient {
     self.inner.route(start, end)
   }
 
-  fn uses_encoded_plan(&self) -> bool {
-    self.inner.uses_encoded_plan()
+  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
+    self.inner.route_prefix(start, end, max_region)
+  }
+
+  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
+    self.inner.route_suffix(lower, upper, max_region)
+  }
+
+  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
+    self.inner.window(store_id)
+  }
+
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
+    self.inner.warm_prefix(start, end, max_region).await
+  }
+
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
+    self.inner.warm_suffix(lower, upper, max_region).await
+  }
+
+  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
+    self.inner.region_cnt(key_li)
+  }
+
+  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
+    self.inner.warm_region_cnt(key_li).await
   }
 }
 

@@ -10,7 +10,7 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{AdaptiveWindow, TimeoutBudget};
 use anydb_kv::{
   CoprBatch, CoprClient, CoprOpt, CoprReq, CoprRow, CoprRun, CoprValue, DagPlan, DestroyReq,
   GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult, Route, ScanReq,
@@ -58,7 +58,7 @@ fn mock_client_refreshes_route_cache_after_region_split_and_clear() -> TestResul
       })
       .await?;
     assert_eq!(before.region_cnt, 1);
-    assert_eq!(before.row_li.len(), 3);
+    assert_eq!(before.row_cnt(), 3);
 
     let split_key = codec.pack_key(b"m");
     assert!(cluster.split_region(&split_key).is_some());
@@ -76,7 +76,7 @@ fn mock_client_refreshes_route_cache_after_region_split_and_clear() -> TestResul
       })
       .await?;
     assert!(after.region_cnt >= 2);
-    assert_eq!(after.row_li.len(), 3);
+    assert_eq!(after.row_cnt(), 3);
 
     cluster.clear_region();
     let cleared = copr
@@ -244,8 +244,28 @@ impl KvClient for FanOutClient {
     shard_route_li(start, end, FAN_OUT_CNT.min(max_region.max(1)))
   }
 
-  fn uses_encoded_plan(&self) -> bool {
-    false
+  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
+    self.inner.route_suffix(lower, upper, max_region)
+  }
+
+  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
+    self.inner.window(store_id)
+  }
+
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
+    self.inner.warm_prefix(start, end, max_region).await
+  }
+
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
+    self.inner.warm_suffix(lower, upper, max_region).await
+  }
+
+  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
+    self.inner.region_cnt(key_li)
+  }
+
+  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
+    self.inner.warm_region_cnt(key_li).await
   }
 }
 

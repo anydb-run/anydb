@@ -2,10 +2,11 @@
 
 use std::{
   cell::{Cell, RefCell},
+  rc::Rc,
   time::Instant,
 };
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{AdaptiveWindow, TimeoutBudget, WindowCfg};
 use anydb_kv::{
   CoprBatch, CoprReq, DEFAULT_REGION_CAPACITY, DestroyReq, GetReq, KeyspaceCodec, KvClient,
   KvError, KvIdentity, KvResult, LocalRegionCache, LockedKey, MIN_PHYSICAL_TABLE_ID, ReadMode,
@@ -13,6 +14,7 @@ use anydb_kv::{
   rpc::{ForceLockResult, PessimisticReq, PessimisticResp},
 };
 use anydb_kv_proto::{coprocessor, kvrpcpb};
+use ihash::{HashMap, HashMapExt};
 
 use super::{
   MOCK_LOG_CAP, MockCluster, MockCoprCall, MockLock, PairLi, ValueLi, compose, insert_holder,
@@ -26,6 +28,8 @@ pub struct MockTiKvClient {
   pub(super) cache: RefCell<LocalRegionCache>,
   pub(super) cache_gen: Cell<u64>,
   pub(super) capacity: usize,
+  /// Per-store adaptive windows shared with the coprocessor path.
+  pub(super) window_map: RefCell<HashMap<u64, Rc<AdaptiveWindow>>>,
 }
 
 impl Clone for MockTiKvClient {
@@ -54,6 +58,7 @@ impl MockTiKvClient {
       cache: RefCell::new(LocalRegionCache::new(capacity)),
       cache_gen,
       capacity,
+      window_map: RefCell::new(HashMap::new()),
     }
   }
 
@@ -252,13 +257,13 @@ impl KvClient for MockTiKvClient {
         store_id,
       });
     }
-    let mut batch = self.cluster.run_plan(&req);
+    let mut batch = self.cluster.run_plan(&req)?;
     // The simulator executes the plan against the whole seeded table, so a
     // multi-region dispatch must clip each task to the range it owns; without
     // this every region task would replay every row.
     if !req.task_li.is_empty() {
-      batch.row_li.retain(|row| {
-        let physical = self.keyspace.pack_key(&row.handle);
+      batch.retain_rows(|row| {
+        let physical = self.keyspace.pack_key(row.handle);
         req.task_li.iter().any(|task| {
           physical.as_slice() >= task.range.start.as_slice()
             && (task.range.end.is_empty() || physical.as_slice() < task.range.end.as_slice())
@@ -267,8 +272,8 @@ impl KvClient for MockTiKvClient {
     }
     // A descending index scan returns rows from the highest key downward, so a
     // stream merging regions in descending order stays strictly ordered.
-    if req.plan.root.is_desc_index_scan() {
-      batch.row_li.reverse();
+    if req.desc {
+      batch.reverse_rows();
     }
     // A single-page request is the only one that may stop inside a region;
     // `run_single_task` pages internally in the real backend instead.
@@ -278,25 +283,21 @@ impl KvClient for MockTiKvClient {
       && let Some(task) = req.task_li.first()
     {
       let keep = usize::try_from(req.paging_size).unwrap_or(usize::MAX);
-      if req.plan.root.is_desc_index_scan() {
+      if req.desc {
         // Descending rows are already ordered from the highest key downward,
         // so the page keeps the highest `keep` rows and resumes just below the
         // lowest row it returned.
-        let upper = self
-          .keyspace
-          .strip_key(&task.range.end)
-          .unwrap_or(&task.range.end);
-        batch
-          .row_li
-          .retain(|row| task.range.end.is_empty() || row.handle.as_slice() < upper);
-        if batch.row_li.len() > keep
+        let stored_upper = self.keyspace.strip_key(&task.range.end).ok();
+        let upper: &[u8] = stored_upper.unwrap_or(&task.range.end);
+        batch.retain_rows(|row| task.range.end.is_empty() || row.handle < upper);
+        if batch.row_cnt() > keep
           && let Some(last) = keep
             .checked_sub(1)
-            .and_then(|index| batch.row_li.get(index))
-            .map(|row| row.handle.clone())
+            .and_then(|index| batch.handle_at(index))
+            .map(<[u8]>::to_vec)
           && !last.is_empty()
         {
-          batch.row_li.truncate(keep);
+          batch.truncate_rows(keep);
           batch.next_range = Some(coprocessor::KeyRange {
             start: self.keyspace.pack_key(&last),
             end: task.range.end.clone(),
@@ -307,25 +308,22 @@ impl KvClient for MockTiKvClient {
       // One ascending page at a time. Rows carry opaque logical handles; the
       // covered range ends at the packed handle of the page's last row so the
       // next request resumes strictly after it.
-      let start = self
-        .keyspace
-        .strip_key(&task.range.start)
-        .unwrap_or(&task.range.start);
-      if let Some(index) = batch
-        .row_li
-        .iter()
-        .position(|row| !row.handle.is_empty() && row.handle.as_slice() == start)
-      {
-        batch.row_li.drain(..=index);
+      let stored_start = self.keyspace.strip_key(&task.range.start).ok();
+      let start: &[u8] = stored_start.unwrap_or(&task.range.start);
+      let start_index = batch
+        .row_li_iter()
+        .position(|row| !row.handle.is_empty() && row.handle == start);
+      if let Some(index) = start_index {
+        batch.drain_prefix_rows(index.saturating_add(1));
       }
-      if batch.row_li.len() > keep
+      if batch.row_cnt() > keep
         && let Some(last) = keep
           .checked_sub(1)
-          .and_then(|index| batch.row_li.get(index))
-          .map(|row| row.handle.clone())
+          .and_then(|index| batch.handle_at(index))
+          .map(<[u8]>::to_vec)
         && !last.is_empty()
       {
-        batch.row_li.truncate(keep);
+        batch.truncate_rows(keep);
         batch.next_range = Some(coprocessor::KeyRange {
           start: task.range.start.clone(),
           end: self.keyspace.pack_key(&last),
@@ -406,16 +404,48 @@ impl KvClient for MockTiKvClient {
     Ok(())
   }
 
-  fn uses_encoded_plan(&self) -> bool {
-    false
+  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
+    if let Some(window) = self.window_map.borrow().get(&store_id) {
+      return Rc::clone(window);
+    }
+    let window = Rc::new(AdaptiveWindow::new(WindowCfg::new()));
+    self
+      .window_map
+      .borrow_mut()
+      .insert(store_id, Rc::clone(&window));
+    window
   }
 
-  fn server_holds_lock(&self, key: &[u8], start_ts: u64) -> Option<bool> {
-    Some(
-      self
-        .cluster
-        .holds_lock(&self.keyspace.pack_key(key), start_ts),
-    )
+  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
+    if key_li.is_empty() {
+      return None;
+    }
+    let mut begin: Option<Vec<u8>> = None;
+    let mut end: Option<Vec<u8>> = None;
+    for key in key_li {
+      let physical = self.keyspace.pack_key(key);
+      if begin.as_ref().is_none_or(|cur| physical < *cur) {
+        begin = Some(physical.clone());
+      }
+      if end.as_ref().is_none_or(|cur| physical >= *cur) {
+        end = Some(physical);
+      }
+    }
+    let (Some(begin), Some(mut end)) = (begin, end) else {
+      return None;
+    };
+    end.push(0);
+    let mut id_li = Vec::new();
+    for route in self.route(&begin, &end) {
+      if !id_li.contains(&route.region_id) {
+        id_li.push(route.region_id);
+      }
+    }
+    (!id_li.is_empty()).then(|| id_li.len().max(1))
+  }
+
+  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
+    Ok(self.region_cnt(key_li).unwrap_or(1))
   }
 }
 
@@ -425,7 +455,6 @@ impl MockCluster {
     &self,
     req: PessimisticReq,
     single: bool,
-    wait_on_active: bool,
     keyspace: &KeyspaceCodec,
   ) -> KvResult<PessimisticResp> {
     let physical_li: Vec<Vec<u8>> = req
@@ -439,7 +468,8 @@ impl MockCluster {
     state.lock_force_single = single && req.force_single && !req.is_shared;
     state.lock_cnt += 1;
     let read_ts = req.for_update_ts.max(req.start_ts);
-    let can_steal_active = !wait_on_active && single && req.force_single && req.return_value;
+    // A competing active lock is always waited out; only a commit newer than
+    // `read_ts` may be force-locked.
     let can_force_commit = single && req.force_single && req.return_value;
     let lock_type = if req.is_shared {
       kvrpcpb::Op::SharedLock as i32
@@ -453,7 +483,6 @@ impl MockCluster {
         && let Some(lock) = holder_li
           .iter()
           .find(|lock| lock.start_ts != req.start_ts && !(req.is_shared && lock.is_shared()))
-        && !can_steal_active
       {
         return Err(KvError::KeyLocked(Box::new(lock.view(key))));
       }
@@ -477,33 +506,6 @@ impl MockCluster {
           .cloned()
       });
       if let Some(lock) = conflicting {
-        if can_steal_active {
-          // Force-lock acquires the key while reporting the conflicting value.
-          state.lock.insert(
-            key.clone(),
-            vec![MockLock {
-              start_ts: req.start_ts,
-              primary: primary.clone(),
-              ttl_ms: req.lock_ttl,
-              // Force-locking bumps `for_update_ts` past the conflicting lock
-              // so a later rollback must echo the bumped value.
-              for_update_ts: req.for_update_ts.max(lock.start_ts.saturating_add(1)),
-              value: lock.value.clone(),
-              lock_type,
-              min_commit_ts: 0,
-              use_async_commit: false,
-              secondary_li: Vec::new(),
-              txn_size: 0,
-            }],
-          );
-          force_li.push(ForceLockResult {
-            key: logical_li.get(index).cloned().unwrap_or_default(),
-            value: lock.value.clone(),
-            conflict_ts: lock.start_ts,
-          });
-          value_li.push(lock.value);
-          continue;
-        }
         return Err(KvError::KeyLocked(Box::new(lock.view(key))));
       }
       if can_force_commit

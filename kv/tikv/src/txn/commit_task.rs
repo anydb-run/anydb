@@ -1,10 +1,10 @@
 //! Commit-shape helpers and background commit tasks.
 
-use std::{rc::Rc, time::Instant};
+use std::time::Instant;
 
 use anydb_base::TimeoutBudget;
 use anydb_grpc::sched::{BACKGROUND_GROUP, OLTP_GROUP};
-use hio::try_spawn_local_in;
+use hio::{spawn_local_in, try_spawn_local_in};
 use ihash::{HashSet, HashSetExt};
 
 use super::MutationEntry;
@@ -37,15 +37,22 @@ pub(super) fn commit_outcome_unknown(err: &KvError) -> bool {
   )
 }
 
-/// Spawns the async-commit phase two, reporting whether a local executor exists.
+/// Whether the calling thread has a local executor to host phase two.
 ///
-/// The request is shared with the caller so a missing executor can fall back to
-/// a synchronous commit without cloning before the spawn attempt.
-pub(super) fn spawn_commit<C: KvClient + Clone + 'static>(client: C, req: Rc<CommitReq>) -> bool {
-  try_spawn_local_in(OLTP_GROUP, async move {
-    let _ = client.commit((*req).clone()).await;
-  })
-  .is_ok()
+/// A zero-sized probe task avoids cloning a commit request just to discover
+/// that no executor exists.
+pub(super) fn local_executor_ready() -> bool {
+  try_spawn_local_in(OLTP_GROUP, async {}).is_ok()
+}
+
+/// Spawns the async-commit phase two on the caller's local executor.
+///
+/// The request moves into the task, so phase two never clones the key list or
+/// the request envelope.
+pub(super) fn spawn_commit<C: KvClient + Clone + 'static>(client: C, req: CommitReq) {
+  let _task = spawn_local_in(OLTP_GROUP, async move {
+    let _ = client.commit(req).await;
+  });
 }
 
 /// Spawns a background rollback for a transaction that vanished during commit.

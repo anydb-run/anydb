@@ -7,7 +7,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLockId, AdvisoryLockManager, Catalog, LockMode, LockReq, advisory_lock_key,
 };
@@ -121,8 +121,24 @@ impl KvClient for GateClient {
     self.inner.route_suffix(lower, upper, max_region)
   }
 
-  fn uses_encoded_plan(&self) -> bool {
-    self.inner.uses_encoded_plan()
+  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
+    self.inner.window(store_id)
+  }
+
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
+    self.inner.warm_prefix(start, end, max_region).await
+  }
+
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
+    self.inner.warm_suffix(lower, upper, max_region).await
+  }
+
+  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
+    self.inner.region_cnt(key_li)
+  }
+
+  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
+    self.inner.warm_region_cnt(key_li).await
   }
 }
 

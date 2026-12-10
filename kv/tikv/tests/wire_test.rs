@@ -8,7 +8,9 @@ use anydb_copr::{
   column_ref, compare, compile_expr_ir, float_literal, int_literal, uint_literal, vector_literal,
 };
 use anydb_expr::{BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint};
-use anydb_kv::{CoprValue, DagPlan, ExecNode, PagingRamp, decode_select, field_type};
+use anydb_kv::{
+  CoprBatch, CoprRow, CoprValue, DagPlan, ExecNode, KvResult, PagingRamp, decode_select, field_type,
+};
 use anydb_kv_proto::tipb::{
   self, ColumnInfo, EncodeType, ExprType, FieldType, RowMeta, ScalarFuncSig,
 };
@@ -17,6 +19,20 @@ use prost::Message;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
+/// Decodes one response into owned rows for the assertions below.
+fn decode_row_li(data: &[u8], field_li: &[FieldType]) -> KvResult<Vec<CoprRow>> {
+  let mut batch = CoprBatch::with_col_cnt(field_li.len());
+  decode_select(&mut batch, data, field_li)?;
+  Ok(
+    batch
+      .row_li_iter()
+      .map(|row| CoprRow {
+        handle: row.handle.to_vec(),
+        col_li: row.col_li.to_vec(),
+      })
+      .collect(),
+  )
+}
 fn column(column_id: i64, tp: i32) -> ColumnInfo {
   ColumnInfo {
     column_id,
@@ -195,9 +211,7 @@ fn decode_select_read_chunk_column() -> TestResult {
     encode_type: EncodeType::TypeChunk as i32,
     ..Default::default()
   };
-  let mut row_li = Vec::new();
-  decode_select(
-    &mut row_li,
+  let row_li = decode_row_li(
     &resp.encode_to_vec(),
     &[field_type(SqlType::Int8), field_type(SqlType::Text)],
   )?;
@@ -267,9 +281,7 @@ fn decode_chunk_without_row_meta_uses_column_header() -> TestResult {
     encode_type: EncodeType::TypeChunk as i32,
     ..Default::default()
   };
-  let mut row_li = Vec::new();
-  decode_select(
-    &mut row_li,
+  let row_li = decode_row_li(
     &resp.encode_to_vec(),
     &[field_type(SqlType::Int8), field_type(SqlType::Float8)],
   )?;
@@ -309,9 +321,7 @@ fn decode_chunk_keeps_blob_and_unsigned_lossless() -> TestResult {
     encode_type: EncodeType::TypeChunk as i32,
     ..Default::default()
   };
-  let mut row_li = Vec::new();
-  decode_select(
-    &mut row_li,
+  let row_li = decode_row_li(
     &resp.encode_to_vec(),
     &[field_type(SqlType::Uint8), field_type(SqlType::Bytea)],
   )?;
@@ -320,12 +330,12 @@ fn decode_chunk_keeps_blob_and_unsigned_lossless() -> TestResult {
     row_li[0].col_li,
     vec![
       CoprValue::Uint(u64::MAX),
-      CoprValue::Bytea(vec![0, 0xFF, 0x01]),
+      CoprValue::Bytea(vec![0, 0xFF, 0x01].into()),
     ]
   );
   assert_eq!(
     row_li[1].col_li,
-    vec![CoprValue::Uint(42), CoprValue::Bytea(b"ab".to_vec())]
+    vec![CoprValue::Uint(42), CoprValue::Bytea(b"ab".to_vec().into())]
   );
   Ok(())
 }
@@ -343,9 +353,7 @@ fn decode_default_row_inside_chunk_data() -> TestResult {
     encode_type: EncodeType::TypeDefault as i32,
     ..Default::default()
   };
-  let mut row_li = Vec::new();
-  decode_select(
-    &mut row_li,
+  let row_li = decode_row_li(
     &resp.encode_to_vec(),
     &[field_type(SqlType::Int8), field_type(SqlType::Text)],
   )?;
@@ -433,9 +441,7 @@ fn decode_chunk_decodes_temporal_and_duration_cell() -> TestResult {
     encode_type: EncodeType::TypeChunk as i32,
     ..Default::default()
   };
-  let mut row_li = Vec::new();
-  decode_select(
-    &mut row_li,
+  let row_li = decode_row_li(
     &resp.encode_to_vec(),
     &[
       field_type(SqlType::Date),
@@ -472,12 +478,7 @@ fn decode_chunk_decodes_forty_byte_decimal() -> TestResult {
     encode_type: EncodeType::TypeChunk as i32,
     ..Default::default()
   };
-  let mut row_li = Vec::new();
-  decode_select(
-    &mut row_li,
-    &resp.encode_to_vec(),
-    &[field_type(SqlType::Numeric)],
-  )?;
+  let row_li = decode_row_li(&resp.encode_to_vec(), &[field_type(SqlType::Numeric)])?;
   assert_eq!(row_li.len(), 1);
   assert_eq!(
     row_li[0].col_li,
@@ -514,9 +515,7 @@ fn decode_default_decodes_temporal_duration_and_decimal() -> TestResult {
     encode_type: EncodeType::TypeDefault as i32,
     ..Default::default()
   };
-  let mut row_li = Vec::new();
-  decode_select(
-    &mut row_li,
+  let row_li = decode_row_li(
     &resp.encode_to_vec(),
     &[
       field_type(SqlType::Date),

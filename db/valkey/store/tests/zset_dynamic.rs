@@ -676,7 +676,6 @@ fn del_conflicts_with_a_held_shared_writer_lock() {
     codec,
     TxnCfg {
       mode: TxnMode::Pessimistic,
-      wait_on_active_lock: true,
       ..TxnCfg::new()
     },
     TimeoutBudget::empty(),

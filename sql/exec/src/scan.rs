@@ -20,8 +20,8 @@ use anydb_index::{
   supports_tikv_index_pushdown_type_li,
 };
 use anydb_kv::{
-  CoprClient, CoprOpt, CoprRow, CoprRun, CoprStream, CoprValue, DagPlan, KeyspaceCodec, KvClient,
-  LocalRegionCache, ReadMode, TiKvClient, decode_select, field_type,
+  CoprBatch, CoprClient, CoprOpt, CoprRowRef, CoprRun, CoprStream, CoprValue, DagPlan,
+  KeyspaceCodec, KvClient, LocalRegionCache, ReadMode, TiKvClient, decode_select, field_type,
 };
 use anydb_kv_proto::tipb::{ColumnInfo, FieldType};
 use anydb_plan::{SystemColumn, opt::SCOPE_COL_ID};

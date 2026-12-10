@@ -359,7 +359,7 @@ impl TiKvClient {
             if !resp.data.is_empty() {
               out.raw_li.push(resp.data);
             }
-          } else if let Err(error) = decode_select(&mut out.row_li, &resp.data, &req.out_field_li) {
+          } else if let Err(error) = decode_select(&mut out, &resp.data, &req.out_field_li) {
             return Err((RetryClass::Fatal, error));
           }
         }
@@ -423,9 +423,7 @@ impl TiKvClient {
           if !batch_resp.data.is_empty() {
             out.raw_li.push(batch_resp.data);
           }
-        } else if let Err(error) =
-          decode_select(&mut out.row_li, &batch_resp.data, &req.out_field_li)
-        {
+        } else if let Err(error) = decode_select(&mut out, &batch_resp.data, &req.out_field_li) {
           return Err((RetryClass::Fatal, error));
         }
       }

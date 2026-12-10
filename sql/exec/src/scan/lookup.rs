@@ -198,12 +198,12 @@ impl<B: KvClient> IndexSide<B> {
       return Ok(None);
     };
     ctx.usage.record_rpc(batch.usage, Some("external"));
-    if batch.region_cnt == 0 && batch.row_li.is_empty() {
+    if batch.region_cnt == 0 && batch.row_cnt() == 0 {
       return Ok(Some(Vec::new()));
     }
-    let mut handle_li = Vec::with_capacity(batch.row_li.len());
-    for row in &batch.row_li {
-      let Some(handle) = self.row_handle(row)? else {
+    let mut handle_li = Vec::with_capacity(batch.row_cnt());
+    for row in batch.row_li_iter() {
+      let Some(handle) = self.row_handle(&row)? else {
         continue;
       };
       if !self.dedupe || self.seen.insert(handle.encode_handle()) {
@@ -214,7 +214,7 @@ impl<B: KvClient> IndexSide<B> {
   }
 
   /// Rebuilds the storage handle of one DAG index row.
-  fn row_handle(&self, row: &CoprRow) -> Result<Option<Handle>> {
+  fn row_handle(&self, row: &CoprRowRef) -> Result<Option<Handle>> {
     if self.key_cnt == 0 || row.col_li.len() < self.key_cnt {
       return Ok(None);
     }

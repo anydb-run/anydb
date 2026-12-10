@@ -5,8 +5,7 @@ mod req;
 use core::{future::Future, pin::Pin};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, TimeoutBudget, WindowCfg};
-use ihash::HashSet;
+use anydb_base::{AdaptiveWindow, TimeoutBudget};
 pub use req::*;
 
 use crate::{
@@ -160,147 +159,37 @@ pub trait KvClient: KvIdentity + KvTxnRpc {
   fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route>;
 
   /// Adaptive concurrency window of one store.
-  ///
-  /// A real transport shares the window with its `BatchCmdMux` feedback, so
-  /// the coprocessor and KV paths throttle one store with one estimator. A
-  /// backend without a shared transport gets a private window.
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    let _ = store_id;
-    Rc::new(AdaptiveWindow::new(WindowCfg::new()))
-  }
-
-  /// Whether the server still holds one pessimistic lock of `start_ts`.
-  ///
-  /// A real cluster detects lock loss through its transaction state and
-  /// returns `None`, so the caller falls back to the local lock set. The
-  /// deterministic simulator can consult its authoritative lock table and answer
-  /// `Some(false)` once the lock is gone.
-  fn server_holds_lock(&self, key: &[u8], start_ts: u64) -> Option<bool> {
-    let _ = (key, start_ts);
-    None
-  }
-
-  /// Whether a coprocessor request needs the protobuf-encoded plan.
-  ///
-  /// The in-memory simulator executes the Rust-level plan and never reads
-  /// `CoprReq::dag_data`, so encoding it there is pure overhead on the hot
-  /// path.
-  #[inline]
-  fn uses_encoded_plan(&self) -> bool {
-    true
-  }
+  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow>;
 
   /// Routes the contiguous covered prefix of `[start, end)`.
-  ///
-  /// The default backend routes the whole range synchronously and truncates
-  /// the result to the first `max_region` contiguous pieces, so a mock whose
-  /// routing is complete by construction needs no override.
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    let mut out = Vec::new();
-    let mut cursor = start.to_vec();
-    for route in self.route(start, end) {
-      if route.start.as_slice() != cursor.as_slice() {
-        break;
-      }
-      cursor = route.end.clone();
-      out.push(route);
-      if out.len() >= max_region {
-        break;
-      }
-    }
-    out
-  }
+  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route>;
 
   /// Routes the contiguous covered suffix of `[lower, upper)` in descending
   /// region order.
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    let mut out = Vec::new();
-    let mut cursor = upper.to_vec();
-    for route in self.route(lower, upper).into_iter().rev() {
-      if route.end.as_slice() != cursor.as_slice() {
-        break;
-      }
-      cursor = route.start.clone();
-      out.push(route);
-      if out.len() >= max_region {
-        break;
-      }
-    }
-    out
-  }
+  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route>;
 
   /// Warms routing metadata for the covered prefix of `[start, end)`.
-  ///
-  /// The default backend is complete by construction, so this is a no-op.
   fn warm_prefix(
     &self,
     start: &[u8],
     end: &[u8],
     max_region: usize,
-  ) -> impl Future<Output = KvResult<()>> {
-    let _ = (start, end, max_region);
-    async { Ok(()) }
-  }
+  ) -> impl Future<Output = KvResult<()>>;
 
   /// Warms routing metadata for the covered suffix of `[lower, upper)`.
-  ///
-  /// The default backend is complete by construction, so this is a no-op.
   fn warm_suffix(
     &self,
     lower: &[u8],
     upper: &[u8],
     max_region: usize,
-  ) -> impl Future<Output = KvResult<()>> {
-    let _ = (lower, upper, max_region);
-    async { Ok(()) }
-  }
+  ) -> impl Future<Output = KvResult<()>>;
 
-  /// Number of distinct regions covering the routing probe.
-  ///
-  /// The probe is keyed by logical mutations, so the default packs every key
-  /// and counts the regions the backend routes the whole range through.
-  /// Returns `usize::MAX` when routing is unknown so the caller can warm it
-  /// through PD first. A backend with an authoritative cache overrides the
-  /// walk to answer in one pass.
-  fn region_cnt(&self, key_li: &[&[u8]]) -> usize {
-    if key_li.is_empty() {
-      return usize::MAX;
-    }
-    let mut begin: Option<Vec<u8>> = None;
-    let mut end: Option<Vec<u8>> = None;
-    for key in key_li {
-      let physical = self.keyspace().pack_key(key);
-      if begin.as_ref().is_none_or(|cur| physical < *cur) {
-        begin = Some(physical.clone());
-      }
-      if end.as_ref().is_none_or(|cur| physical >= *cur) {
-        end = Some(physical);
-      }
-    }
-    let (Some(begin), Some(mut end)) = (begin, end) else {
-      return usize::MAX;
-    };
-    end.push(0);
-    let id_set: HashSet<u64> = self
-      .route(&begin, &end)
-      .into_iter()
-      .map(|route| route.region_id)
-      .collect();
-    if id_set.is_empty() {
-      usize::MAX
-    } else {
-      id_set.len().max(1)
-    }
-  }
+  /// Number of distinct regions covering the routing probe, or `None` when
+  /// routing is unknown and the caller must warm it through PD first.
+  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize>;
 
   /// Warms routing metadata for the probe and reports the region count.
-  ///
-  /// The default backend is complete by construction, so it answers directly;
-  /// clients that resolve regions through PD override the walk.
-  fn warm_region_cnt(&self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<usize>> {
-    let cnt = self.region_cnt(key_li);
-    async move { Ok(cnt) }
-  }
+  fn warm_region_cnt(&self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<usize>>;
 }
 
 /// Zero-overhead static description of one cluster backend.

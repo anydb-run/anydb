@@ -9,7 +9,7 @@ use hio::try_spawn_local_in;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
-  REGION_REGROUP_MAX, TXN_PROTOCOL_VERSION, TiKvClient, is_shared_lock_codec_err,
+  REGION_REGROUP_MAX, TXN_PROTOCOL_VERSION, TiKvClient,
   retry::{
     PrewriteRegionOutcome, PrewriteShared, combined_min_commit_ts, prewrite_protocol_version,
   },
@@ -201,7 +201,7 @@ impl TiKvClient {
         out.min_commit_ts = combined_min_commit_ts(&resp_min_li, shared.req.use_async_commit);
         return Ok(out);
       };
-      if self.should_retry_prewrite(&shared, &out, &error, &mut regrouped) {
+      if self.should_retry_prewrite(&out, &error, &mut regrouped) {
         continue;
       }
       return Err(error);
@@ -305,7 +305,7 @@ impl TiKvClient {
           .collect::<KvResult<_>>()?;
         let sent_li = key_li.clone();
         let region_byte_cnt: usize = key_li.iter().map(Vec::len).sum();
-        let use_shared = req.is_shared && self.transport.supports_shared_lock();
+        let use_shared = req.is_shared;
         let lock_op = if use_shared {
           kvrpcpb::Op::SharedLock as i32
         } else {
@@ -381,10 +381,6 @@ impl TiKvClient {
                   )
                   .await,
               );
-            }
-            Err(err) if use_shared && is_shared_lock_codec_err(&err) => {
-              self.transport.disable_shared_lock();
-              continue 'regroup;
             }
             Err(err) => {
               return Err(

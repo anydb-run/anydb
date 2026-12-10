@@ -12,8 +12,8 @@ use std::{
 use anydb_base::TimeoutBudget;
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
-  CoprReq, CoprTask, DagPlan, ExecNode, KvClient, KvError, REQ_TYPE_DAG, ReadMode, RegionMeta,
-  ScanReq, TiKvClient, TiKvTransport,
+  CoprReq, CoprTask, DagPlan, ExecNode, KvClient, KvError, PdClient, REQ_TYPE_DAG, ReadMode,
+  RegionMeta, ScanReq, TiKvClient, TiKvTransport,
   rpc::{CheckTxnStatusReq, KvTxnRpc},
 };
 use anydb_kv_mock::{MockCluster, MockRegion, MockTiKvClient};
@@ -42,6 +42,40 @@ use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
 type TestResult = Result<(), KvError>;
+
+/// Builds a transport over one connected channel with a synthetic PD snapshot.
+///
+/// The PD channel is a closed mock pair: the tests never serve PD, and a
+/// closed peer makes any incidental TSO probe fail without touching the store
+/// connection.
+fn test_transport(
+  rt: &MockRuntime,
+  channel: GrpcChannel,
+  cluster_id: u64,
+  store_id: u64,
+) -> TiKvTransport {
+  let (pd_io, _dead_pd) = mock_pair(rt).expect("mock pd pair");
+  let pd_channel = Rc::new(
+    GrpcChannel::from_split("pd", pd_io.clone(), pd_io, H2Cfg::default()).expect("mock pd channel"),
+  );
+  let pd = Rc::new(PdClient::with_shared_channel(
+    pd_channel,
+    cluster_id,
+    String::new(),
+  ));
+  let channel = Rc::new(channel);
+  let addr = String::from("test://bootstrap");
+  TiKvTransport::from_pd(
+    pd,
+    channel,
+    vec![metapb::Store {
+      id: store_id,
+      address: addr.clone(),
+      ..metapb::Store::default()
+    }],
+    Some(addr),
+  )
+}
 
 fn check_txn_status_req(primary: Vec<u8>, lock_ts: u64) -> CheckTxnStatusReq {
   CheckTxnStatusReq {
@@ -617,7 +651,7 @@ fn scan_retry_body() -> TestResult {
     })
     .map_err(|_| KvError::RegionError("spawn tikv mock failed"))?;
 
-    let transport = TiKvTransport::new(channel, cluster.cluster_id());
+    let transport = test_transport(&rt, channel, cluster.cluster_id(), region.store_id);
     cluster.fill_cache(&mut transport.cache().borrow_mut());
     let client = transport.client_for(codec);
     let pair_li = client
@@ -726,7 +760,7 @@ fn desc_paging_body() -> TestResult {
     })
     .map_err(|_| KvError::RegionError("spawn tikv mock failed"))?;
 
-    let transport = TiKvTransport::new(channel, cluster.cluster_id());
+    let transport = test_transport(&rt, channel, cluster.cluster_id(), region.store_id);
     cluster.fill_cache(&mut transport.cache().borrow_mut());
     let client = transport.client_for(codec.clone());
     let task_range = codec.pack_range(b"a", b"z");
@@ -736,7 +770,7 @@ fn desc_paging_body() -> TestResult {
       _other => return Err(KvError::Coprocessor("not an index scan")),
     }
     let req = CoprReq {
-      dag_data: Vec::new(),
+      dag_data: plan.to_dag_request().encode_to_vec(),
       out_field_li: Vec::new(),
       task_li: vec![CoprTask {
         region_id: region.id,
@@ -746,7 +780,7 @@ fn desc_paging_body() -> TestResult {
           end: task_range.end.clone(),
         },
       }],
-      plan,
+      desc: true,
       start_ts: 1,
       paging_size: 2,
       is_cache_enabled: false,

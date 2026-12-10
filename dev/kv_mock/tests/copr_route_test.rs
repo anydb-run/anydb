@@ -6,8 +6,8 @@ use std::{cell::RefCell, error, rc::Rc, thread::Builder as ThreadBuilder, time::
 use anydb_base::TimeoutBudget;
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
-  CoprClient, CoprOpt, CoprReq, CoprRow, CoprRun, CoprStream, CoprTask, CoprValue, DagPlan,
-  ExecNode, KeyspaceCodec, KvClient, REQ_TYPE_DAG, ReadMode, TiKvTransport,
+  CoprBatch, CoprClient, CoprOpt, CoprReq, CoprRow, CoprRun, CoprStream, CoprTask, CoprValue,
+  DagPlan, ExecNode, KeyspaceCodec, KvClient, PdClient, REQ_TYPE_DAG, ReadMode, TiKvTransport,
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_kv_proto::{
@@ -31,6 +31,38 @@ use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Materializes one flat batch into owned rows for the assertions below.
+fn batch_to_row_li(batch: &CoprBatch) -> Vec<CoprRow> {
+  batch
+    .row_li_iter()
+    .map(|row| CoprRow {
+      handle: row.handle.to_vec(),
+      col_li: row.col_li.to_vec(),
+    })
+    .collect()
+}
+
+/// Builds a transport over one connected channel with a synthetic PD snapshot.
+fn test_transport(channel: GrpcChannel, cluster_id: u64, store_id: u64) -> TiKvTransport {
+  let channel = Rc::new(channel);
+  let addr = String::from("test://bootstrap");
+  let pd = Rc::new(PdClient::with_shared_channel(
+    Rc::clone(&channel),
+    cluster_id,
+    addr.clone(),
+  ));
+  TiKvTransport::from_pd(
+    pd,
+    channel,
+    vec![metapb::Store {
+      id: store_id,
+      address: addr.clone(),
+      ..metapb::Store::default()
+    }],
+    Some(addr),
+  )
+}
 
 /// Shared cluster plus the bounded-cache client under test.
 type BoundedClient = (MockCluster, MockTiKvClient);
@@ -135,7 +167,7 @@ fn client_scan_crosses_more_than_the_cache() -> TestResult {
     let copr = CoprClient::new(client);
     let plan = DagPlan::table_scan(TABLE_ID, Vec::new());
     let batch = copr.execute(run(&plan, scan_opt())).await?;
-    assert_strictly_increasing(&batch.row_li, "ascending client")?;
+    assert_strictly_increasing(&batch_to_row_li(&batch), "ascending client")?;
     // The cache holds 16 regions, so a 40-region scan must dispatch in chunks.
     if cluster.copr_call_li().len() < 3 {
       return Err("scan did not dispatch in bounded chunks".into());
@@ -152,14 +184,13 @@ fn client_descending_scan_keeps_strict_order() -> TestResult {
     let (_cluster, client) = bounded_client(CACHE_CAPACITY)?;
     let copr = CoprClient::new(client);
     let plan = descending_plan();
-    let mut batch = copr.execute(run(&plan, scan_opt())).await?;
+    let batch = copr.execute(run(&plan, scan_opt())).await?;
     // A descending client collects one region at a time from the highest key;
     // a stale sibling must never be replayed, so no row may repeat.
-    assert_strictly_decreasing(&batch.row_li, "descending client")?;
-    batch
-      .row_li
-      .sort_by(|left, right| left.handle.cmp(&right.handle));
-    for pair in batch.row_li.windows(2) {
+    let mut row_li = batch_to_row_li(&batch);
+    assert_strictly_decreasing(&row_li, "descending client")?;
+    row_li.sort_by(|left, right| left.handle.cmp(&right.handle));
+    for pair in row_li.windows(2) {
       if pair[0].handle == pair[1].handle {
         return Err("descending client returned a duplicate row".into());
       }
@@ -177,7 +208,7 @@ async fn drain_stream<B: KvClient + 'static>(
     .next_page(TimeoutBudget::empty(), Instant::now())
     .await?
   {
-    row_li.extend(batch.row_li);
+    row_li.extend(batch_to_row_li(&batch));
   }
   Ok(row_li)
 }
@@ -226,7 +257,7 @@ fn descending_paging_on_one_region() -> TestResult {
       ..CoprOpt::new()
     };
     let batch = copr.execute(run_range(&plan, opt, b"k000", b"z")).await?;
-    assert_strictly_decreasing(&batch.row_li, "descending paged client")?;
+    assert_strictly_decreasing(&batch_to_row_li(&batch), "descending paged client")?;
     let mut stream = copr.open_stream(run_range(&plan, opt, b"k000", b"z"));
     let row_li = drain_stream(&mut stream).await?;
     assert_strictly_decreasing(&row_li, "descending paged stream")?;
@@ -603,7 +634,7 @@ fn spawn_desc_split_server(
     }
   })
   .map_err(|_| "spawn desc split mock failed")?;
-  let transport = TiKvTransport::new(channel, 7);
+  let transport = test_transport(channel, 7, 1);
   Ok((transport, recorded))
 }
 
@@ -625,7 +656,7 @@ fn desc_split_body(use_stream: bool) -> TestResult {
       let mut stream = copr.open_stream(run);
       drain_stream(&mut stream).await?
     } else {
-      copr.execute(run).await?.row_li
+      batch_to_row_li(&copr.execute(run).await?)
     };
     assert_strictly_decreasing(
       &row_li,
@@ -724,7 +755,7 @@ fn spawn_store_busy_server(rt: &MockRuntime) -> Result<StoreBusyServer, Box<dyn 
     }
   })
   .map_err(|_| "spawn store busy mock failed")?;
-  let transport = TiKvTransport::new(channel, 7);
+  let transport = test_transport(channel, 7, 1);
   Ok((transport, task_cnt_li))
 }
 
@@ -743,8 +774,9 @@ fn store_busy_body() -> TestResult {
     let client = transport.client_for(codec.clone());
     let full = codec.pack_range(b"k000", b"k040");
     let mid = codec.pack_key(b"k020");
+    let plan = DagPlan::table_scan(TABLE_ID, Vec::new());
     let req = CoprReq {
-      dag_data: Vec::new(),
+      dag_data: plan.to_dag_request().encode_to_vec(),
       out_field_li: Vec::new(),
       task_li: vec![
         CoprTask {
@@ -764,7 +796,7 @@ fn store_busy_body() -> TestResult {
           },
         },
       ],
-      plan: DagPlan::table_scan(TABLE_ID, Vec::new()),
+      desc: false,
       start_ts: 1,
       paging_size: 0,
       is_cache_enabled: false,

@@ -112,7 +112,7 @@ pub(super) fn eval_expression(expr: &tipb::Expr, row: &CoprRow) -> CoprValue {
       // A `BLOB`/`bytea` literal is binary; decoding it as text would corrupt
       // non-UTF-8 bytes.
       if tp == ExprType::Bytes as i32 && field.tp == TP_BLOB {
-        return CoprValue::Bytea(expr.val.clone());
+        return CoprValue::Bytea(expr.val.clone().into());
       }
     }
     return CoprValue::Text(String::from_utf8_lossy(&expr.val).into_owned().into());
