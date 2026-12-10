@@ -4,7 +4,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, KeyspaceId, TenantId, TimeoutBudget};
 use anydb_kv::{MockCluster, MockTiKvClient, TiKvTxn, TxnCfg};
 use anydb_valkey_store::{
   DbMapEntry, PUBSUB_RETENTION_MS, SHA1_LEN, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END,
@@ -87,7 +87,7 @@ fn system_keys_use_fixed_zerocopy_layouts() {
 
 #[test]
 fn system_prefixes_are_disjoint_from_user_keys() {
-  let keyspace = ValkeyKeyspace::new(anydb_base::KeyspaceId::new(9).unwrap(), "valkey");
+  let keyspace = ValkeyKeyspace::new(KeyspaceId::new(9).unwrap(), "valkey");
   let mut end_li = [
     (SYS_VALKEY_GC, SYS_VALKEY_GC_END),
     (SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END),
@@ -117,7 +117,7 @@ fn system_prefixes_are_disjoint_from_user_keys() {
 
 #[test]
 fn tenant_guards_reject_foreign_system_keys() {
-  let keyspace = ValkeyKeyspace::new(anydb_base::KeyspaceId::new(9).unwrap(), "valkey");
+  let keyspace = ValkeyKeyspace::new(KeyspaceId::new(9).unwrap(), "valkey");
   let foreign = TenantId::new(8);
   let sha1 = [1_u8; SHA1_LEN];
   assert!(
