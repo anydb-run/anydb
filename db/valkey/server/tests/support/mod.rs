@@ -67,6 +67,7 @@ fn fixture_plane_build() {
   let _ = snapshot::server_with_store();
   let (client, keyspace) = snapshot::data_backend("valkey");
   let _ = snapshot::server_data(snapshot::auth(&[]), client, keyspace);
+  let _ = snapshot::seeded_auth(4, snapshot::tenant_store(), "anydb", None, 1, 0);
   let _ = snapshot::tenant_snapshot("fixture", 1, 1, "user", &[]);
 }
 

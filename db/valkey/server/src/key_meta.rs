@@ -27,61 +27,100 @@ pub(crate) fn keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>
 
 /// Validates every key selected by the static key specs, or `None` when a spec
 /// depends on runtime arguments that the legacy rules must resolve.
+///
+/// A malformed key count, a non-numeric count argument or an out-of-range key
+/// position fails closed with `Some(false)`; only a genuinely unknowable spec
+/// falls back to the legacy rules.
 fn spec_keys_allowed(
   policy: &AclPolicy,
   key_spec_li: &[KeySpec],
   arg_li: &[CmdArg<'_>],
 ) -> Option<bool> {
   for key_spec in key_spec_li {
-    let index_li = key_index_li(key_spec, arg_li)?;
-    if !index_li.iter().all(|&idx| arg_allowed(policy, arg_li, idx)) {
-      return Some(false);
+    match key_index_li(key_spec, arg_li) {
+      Ok(Some(index_li)) => {
+        if !index_li.iter().all(|&idx| arg_allowed(policy, arg_li, idx)) {
+          return Some(false);
+        }
+      }
+      Ok(None) => return None,
+      Err(()) => return Some(false),
     }
   }
   Some(true)
 }
 
 /// Key argument positions selected by one key spec.
-fn key_index_li(key_spec: &KeySpec, arg_li: &[CmdArg<'_>]) -> Option<Vec<usize>> {
+///
+/// Returns `Ok(None)` when the spec depends on runtime arguments the legacy
+/// rules must resolve, and `Err(())` when the arguments are malformed or the
+/// selected position is out of range.
+fn key_index_li(key_spec: &KeySpec, arg_li: &[CmdArg<'_>]) -> Result<Option<Vec<usize>>, ()> {
   let start = match key_spec.begin_search {
-    KeyBeginSearch::Index { pos } => usize::try_from(pos).ok()?,
+    KeyBeginSearch::Index { pos } => usize::try_from(pos).map_err(|_| ())?,
     KeyBeginSearch::Keyword {
       keyword,
       start_from,
     } => {
-      let from = usize::try_from(start_from).ok()?;
-      let at = arg_li
+      let from = usize::try_from(start_from).map_err(|_| ())?;
+      match arg_li
         .iter()
         .enumerate()
         .skip(from)
         .find(|(_, arg)| arg.as_bytes().eq_ignore_ascii_case(keyword))
-        .map(|(idx, _)| idx)?;
-      at.checked_add(1)?
+      {
+        Some((idx, _)) => idx.checked_add(1).ok_or(())?,
+        // An optional clause such as `STORE`, `KEYS` or `STREAMS` is absent,
+        // so this spec selects no key at all.
+        None => return Ok(Some(Vec::new())),
+      }
     }
-    KeyBeginSearch::Unknown => return None,
+    KeyBeginSearch::Unknown => return Ok(None),
   };
-  match key_spec.key_find {
+  let index_li = match key_spec.key_find {
     KeyFind::Range {
       last_key,
       step,
       limit,
-    } => range_index_li(start, last_key, step, limit, arg_li.len()),
+    } => range_index_li(start, last_key, step, limit, arg_li.len()).ok_or(())?,
     KeyFind::KeyNum {
       key_num_idx,
       first_key,
       step,
     } => {
-      let num_idx = usize::try_from(key_num_idx).ok()?;
-      let count = usize::try_from(parse_i64(arg_li.get(num_idx)?.as_bytes())?).ok()?;
-      let first = usize::try_from(first_key).ok()?;
-      let step = usize::try_from(step).ok()?;
+      let num_idx = start
+        .checked_add(usize::try_from(key_num_idx).map_err(|_| ())?)
+        .ok_or(())?;
+      let count_arg = arg_li.get(num_idx).ok_or(())?;
+      let count = usize::try_from(parse_i64(count_arg.as_bytes()).ok_or(())?).map_err(|_| ())?;
+      let first = start
+        .checked_add(usize::try_from(first_key).map_err(|_| ())?)
+        .ok_or(())?;
+      let step = usize::try_from(step).map_err(|_| ())?;
       if step == 0 {
-        return None;
+        return Err(());
       }
-      Some((0..count).map(|idx| first + idx * step).collect())
+      // The count cannot exceed the remaining argument span, so a hostile
+      // key count can never drive an unbounded allocation or a silent skip.
+      let span = arg_li.len().checked_sub(first).ok_or(())?;
+      if count > span {
+        return Err(());
+      }
+      let mut index_li = Vec::with_capacity(count);
+      for idx in 0..count {
+        let pos = first
+          .checked_add(idx.checked_mul(step).ok_or(())?)
+          .ok_or(())?;
+        if pos >= arg_li.len() {
+          return Err(());
+        }
+        index_li.push(pos);
+      }
+      index_li
     }
-    KeyFind::Unknown => None,
-  }
+    KeyFind::Unknown => return Ok(None),
+  };
+  Ok(Some(index_li))
 }
 
 /// Absolute key positions of one `Range` spec.

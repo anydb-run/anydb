@@ -76,7 +76,7 @@ pub(crate) fn put_subscribed_error(out: &mut LocalBufMut, name: &[u8]) -> Result
   Ok(())
 }
 
-impl<B: KvClient> ValkeyServer<B> {
+impl<B: KvClient + 'static> ValkeyServer<B> {
   /// Serves one pub/sub command.
   pub(crate) fn cmd_pubsub(
     &self,

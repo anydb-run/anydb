@@ -18,6 +18,7 @@ mod command;
 mod command_acl;
 mod command_admin;
 mod command_lua;
+mod command_set;
 mod command_store;
 mod command_zset;
 mod error;
@@ -30,7 +31,6 @@ mod pubsub;
 mod pubsub_command;
 mod pubsub_hub;
 mod repl_command;
-mod reply;
 mod server;
 mod server_spi;
 mod session;
@@ -44,7 +44,7 @@ pub use auth::{
   AclUserRecord, ValkeyAclUser, ValkeyAuth, ValkeyAuthPlane, ValkeyTenantStore, constant_time_eq,
   sha256,
 };
-pub use backend::{ActiveSessionTable, TiKvClient};
+pub use backend::{ActiveSessionTable, TiKvClient, ValkeyBackend};
 pub use bootstrap::{ValkeyBootstrapReq, bootstrap_default_valkey, seed_tenant_id};
 pub use command::SessionControl;
 pub use error::{Error, Result};

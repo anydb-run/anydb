@@ -26,7 +26,7 @@ use anydb_net::{Shutdown, TlsMode};
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Server, ServerCfg};
-use anydb_srv::config::EngineCfg;
+use anydb_srv::config::{EngineCfg, ValkeyCfg};
 use anydb_verify_e2e::{VerifyError, message};
 use hio::{Runtime, join, net::current_net_core, time::sleep};
 
@@ -202,9 +202,11 @@ fn daemon_config_is_constructible_for_a_loopback_stack() {
       enabled: true,
       plain_listen,
       tls_listen: None,
-      inline_value_max_bytes: 0,
-      gc_batch_size: 0,
     }],
+    valkey: ValkeyCfg {
+      inline_value_max_bytes: 1_024,
+      gc_batch_size: 256,
+    },
     plain_listen,
     tls_listen: None,
     admin_listen: "127.0.0.1:0".parse().expect("admin address"),

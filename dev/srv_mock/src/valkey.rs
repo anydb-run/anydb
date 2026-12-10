@@ -2,7 +2,9 @@
 
 use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc};
 
-use anydb_base::KeyspaceId;
+use anydb_base::{
+  AuthCredential, EngineKind, KeyspaceId, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso,
+};
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::{CoreServer, CoreStat as ServerStat, NetListener, Shutdown, TlsMode};
@@ -12,9 +14,12 @@ use anydb_srv::{
   net_tune::listener_cfg,
   server::{ListenerHandle, spawn_lease_renew_task, tls_acceptor},
 };
-use anydb_tenant::TiKvTenantStore;
+use anydb_tenant::{
+  EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot, TiKvTenantStore,
+};
 use anydb_valkey_server::{
   ActiveSessionTable, ValkeyAuth, ValkeyAuthPlane, ValkeyServer, ValkeyTenantStore, core_cfg,
+  sha256,
 };
 use anydb_valkey_store::ValkeyKeyspace;
 use hio::{net::current_net_core, spawn_local};
@@ -79,6 +84,65 @@ thread_local! {
   static SHARED: RefCell<Option<Rc<SharedValkey>>> = const { RefCell::new(None) };
 }
 
+/// Seeds one in-memory tenant with a `default` Valkey role.
+///
+/// A deterministic listener has no `<prefix>_sys` control plane, so the mock
+/// daemon owns this snapshot instead of the production server crate.
+fn seeded_auth(
+  cap: usize,
+  store: ValkeyTenantStore<MockTiKvClient>,
+  tenant: &str,
+  password: Option<&str>,
+  cluster_node_id: u32,
+  lease_slot: u32,
+) -> Result<ValkeyAuthPlane<MockTiKvClient>> {
+  let auth = ValkeyAuth::with_tikv_node(cap, store, cluster_node_id, lease_slot)
+    .map_err(|err| Error::Server(err.to_string()))?
+    .with_default_tenant(tenant.to_owned());
+  let tenant_id = TenantId::new(1);
+  let mut enabled = EnabledEngineSet::NONE;
+  enabled.insert(EngineKind::Valkey);
+  let credential = match password {
+    Some(pw) if !pw.is_empty() => AuthCredential::ValkeySha256(sha256(pw.as_bytes())),
+    _ => AuthCredential::None,
+  };
+  auth
+    .install_snapshot(TenantSnapshot {
+      meta: TenantMeta {
+        tenant_id,
+        name: tenant.to_owned().into(),
+        timeout_ceiling: TimeoutCeiling::default(),
+        max_conn: 0,
+        require_tls: false,
+        enabled_engine_set: enabled,
+      },
+      commit_ts: Tso::ZERO,
+      allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
+      role_li: vec![TenantRole {
+        tenant_id,
+        engine: EngineKind::Valkey,
+        role_id: RoleId::new(1),
+        pg_oid: 10,
+        name: String::from("default").into(),
+        scope: RoleScope::TenantAdmin,
+        allowed_db_id: None,
+        can_create_db: false,
+        can_create_role: false,
+        can_replicate: false,
+        credential,
+        bypass_rls: false,
+        can_login: true,
+        timeout_ceiling: TimeoutCeiling::default(),
+        conn_limit: -1,
+        valid_until_us: None,
+      }],
+      acl_li: Vec::new(),
+      binding_li: Vec::new(),
+    })
+    .map_err(|err| Error::Server(err.to_string()))?;
+  Ok(auth)
+}
+
 /// Returns the process-local Valkey plane, creating it on the first worker.
 fn shared_valkey(
   cfg: &DaemonCfg,
@@ -97,17 +161,14 @@ fn shared_valkey(
   let mock = MockValkey::new(prefix);
   let store: ValkeyTenantStore<MockTiKvClient> = TiKvTenantStore::new(mock.client(prefix));
   let passwd = var("ANYDB_VALKEY_PASSWORD").ok();
-  let auth = Rc::new(
-    ValkeyAuth::with_tikv_default(
-      AUTH_TENANT_CAP,
-      store,
-      DEFAULT_TENANT,
-      passwd.as_deref(),
-      cluster_node_id,
-      lease_slot,
-    )
-    .map_err(|err| Error::Server(err.to_string()))?,
-  );
+  let auth = Rc::new(seeded_auth(
+    AUTH_TENANT_CAP,
+    store,
+    DEFAULT_TENANT,
+    passwd.as_deref(),
+    cluster_node_id,
+    lease_slot,
+  )?);
   spawn_lease_renew_task(Rc::clone(&auth), "valkey", stop);
   let shared = Rc::new(SharedValkey {
     mock,

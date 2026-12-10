@@ -353,7 +353,12 @@ fn invalid_persisted_acl_clause_rejects_the_snapshot() {
     .install_snapshot(snapshot(&["~allowed:*", "bogus-clause"]))
     .expect_err("an unknown persisted ACL clause must be rejected");
   assert!(matches!(err, Error::Protocol(_)), "{err}");
-  assert!(auth.get_user(TENANT, USER).is_none());
+  assert!(
+    auth
+      .get_user(TENANT, USER)
+      .expect("resident lookup")
+      .is_none()
+  );
 }
 
 #[test]
@@ -370,7 +375,10 @@ fn rejected_reload_keeps_the_previous_binding_and_runtime_override() {
     .expect_err("an unknown persisted ACL clause must be rejected");
   assert!(matches!(err, Error::Protocol(_)), "{err}");
   // The failed reload must leave the resident binding untouched.
-  let binding = auth.get_user(TENANT, USER).expect("resident binding");
+  let binding = auth
+    .get_user(TENANT, USER)
+    .expect("resident lookup")
+    .expect("resident binding");
   assert!(binding.policy.allows_key(b"allowed:1"));
   assert!(!binding.policy.allows_key(b"other:1"));
   // The failed reload must leave every runtime override untouched.

@@ -185,9 +185,14 @@ pub struct EngineCfg {
   pub plain_listen: SocketAddr,
   /// Dedicated TLS listener address.
   pub tls_listen: Option<SocketAddr>,
-  /// Largest value stored inline before it moves to the chunk path (Valkey).
+}
+
+/// Resolved Valkey-specific store configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValkeyCfg {
+  /// Largest value stored inline before it moves to the chunk path.
   pub inline_value_max_bytes: usize,
-  /// Versions reclaimed by one background GC drain (Valkey).
+  /// Versions reclaimed by one background GC drain.
   pub gc_batch_size: usize,
 }
 
@@ -198,6 +203,8 @@ pub struct DaemonCfg {
   pub engine: AnyDbConfig,
   /// Per-engine listener configuration in canonical engine order.
   pub engine_li: Vec<EngineCfg>,
+  /// Valkey store quota and background GC configuration.
+  pub valkey: ValkeyCfg,
   /// Plaintext PostgreSQL listener.
   pub plain_listen: SocketAddr,
   /// Dedicated TLS listener.
@@ -343,6 +350,27 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     .or(file.keyspace_prefix.clone())
     .unwrap_or_else(|| String::from(DEFAULT_KEYSPACE_PREFIX));
   let engine_li = build_engine_li(matches, &file)?;
+  let valkey_section = file.valkey.as_ref();
+  let inline_value_max_bytes = valkey_section
+    .and_then(|section| section.inline_value_max_bytes)
+    .unwrap_or(DEFAULT_INLINE_VALUE_MAX_BYTE);
+  let gc_batch_size = valkey_section
+    .and_then(|section| section.gc_batch_size)
+    .unwrap_or(DEFAULT_GC_BATCH_SIZE);
+  if inline_value_max_bytes == 0 {
+    return Err(Error::Invalid(String::from(
+      "valkey inline_value_max_bytes must be greater than zero",
+    )));
+  }
+  if gc_batch_size == 0 {
+    return Err(Error::Invalid(String::from(
+      "valkey gc_batch_size must be greater than zero",
+    )));
+  }
+  let valkey = ValkeyCfg {
+    inline_value_max_bytes,
+    gc_batch_size,
+  };
   let keyspace_id = match text(matches, "keyspace-id") {
     Some(raw) => Some(parse_keyspace_id(&raw)?),
     None => match file.keyspace_id {
@@ -500,6 +528,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
   Ok(DaemonCfg {
     engine,
     engine_li,
+    valkey,
     plain_listen,
     tls_listen,
     admin_listen,
@@ -543,26 +572,11 @@ fn build_engine_li(matches: &ArgMatches, file: &FileCfg) -> Result<Vec<EngineCfg
       Some(raw) => Some(parse_addr(raw, arg.tls_listen)?),
       None => None,
     };
-    let valkey_cfg = kind == EngineKind::Valkey;
     engine_li.push(EngineCfg {
       kind,
       enabled,
       plain_listen,
       tls_listen,
-      inline_value_max_bytes: if valkey_cfg {
-        section
-          .and_then(|cfg| cfg.inline_value_max_bytes)
-          .unwrap_or(DEFAULT_INLINE_VALUE_MAX_BYTE)
-      } else {
-        0
-      },
-      gc_batch_size: if valkey_cfg {
-        section
-          .and_then(|cfg| cfg.gc_batch_size)
-          .unwrap_or(DEFAULT_GC_BATCH_SIZE)
-      } else {
-        0
-      },
     });
   }
   Ok(engine_li)
@@ -610,6 +624,12 @@ fn validate_listener_li(
   admin_listen: SocketAddr,
   engine: &AnyDbConfig,
 ) -> Result<()> {
+  if engine.tls_mode == TlsMode::Require && (engine.tls_cert.is_none() || engine.tls_key.is_none())
+  {
+    return Err(Error::Invalid(String::from(
+      "tls_mode require needs tls_cert and tls_key",
+    )));
+  }
   let tls_listener = engine_li
     .iter()
     .any(|cfg| cfg.enabled && cfg.tls_listen.is_some());

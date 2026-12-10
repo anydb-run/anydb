@@ -104,7 +104,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if version == 0 || old.is_some_and(|meta| version <= meta.version) {
       return Err(Error::VersionReuse);
     }
-    let inline = bytes.len() <= JSON_INLINE_MAX_BYTES;
+    let inline = bytes.len() <= self.inline_max_byte();
     let meta = ValkeyMeta {
       kind: ValkeyType::Json,
       version,

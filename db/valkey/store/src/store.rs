@@ -46,6 +46,8 @@ pub struct ValkeyStore<B> {
   /// A per-engine counter keeps `RANDOMKEY` varied without spending a TSO round
   /// trip; it is atomic-free because the engine is not shared across threads.
   sample_seed: Cell<u64>,
+  /// Largest string or JSON document stored inline in its metadata row.
+  inline_max_byte: usize,
   /// Expired containers discovered by a foreground read.
   ///
   /// Read commands return immediately and leave their cleanup here; the next
@@ -112,8 +114,26 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       clock: None,
       last_ts: Cell::new(0),
       sample_seed: Cell::new(SAMPLE_SEED_STEP),
+      inline_max_byte: STRING_CHUNK_BYTES,
       deferred_expire: RefCell::new(DeferredExpire::default()),
     })
+  }
+
+  /// Sets the largest value stored inline in its metadata row.
+  ///
+  /// The physical chunk width is the hard upper bound, so a larger configured
+  /// value is clamped instead of producing an oversized metadata row.
+  #[must_use]
+  pub fn with_inline_max_byte(mut self, inline_max_byte: usize) -> Self {
+    self.inline_max_byte = inline_max_byte.clamp(1, STRING_CHUNK_BYTES);
+    self
+  }
+
+  /// Largest value stored inline in its metadata row.
+  #[inline]
+  #[must_use]
+  pub fn inline_max_byte(&self) -> usize {
+    self.inline_max_byte
   }
 
   /// Overrides the wall clock, used by deterministic tests.
@@ -604,7 +624,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         ext_header: number.to_be_bytes().to_vec(),
       }
     } else {
-      let inline = value.len() <= STRING_CHUNK_BYTES;
+      let inline = value.len() <= self.inline_max_byte;
       ValkeyMeta {
         kind: ValkeyType::String,
         version: opt.version,

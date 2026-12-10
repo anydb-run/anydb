@@ -19,7 +19,7 @@ use anydb_base::KeyspaceId;
 #[cfg(any(feature = "valkey", feature = "oracle"))]
 use anydb_net::TlsAcceptorSlot;
 #[cfg(feature = "valkey")]
-use anydb_valkey_server::{ActiveSessionTable, TiKvClient, ValkeyAuth};
+use anydb_valkey_server::{ActiveSessionTable, TiKvClient, ValkeyAuth, ValkeyBackend};
 #[cfg(feature = "valkey")]
 use hio::sync::Mutex;
 
@@ -81,6 +81,6 @@ pub(crate) struct ValkeyRuntime {
   pub(crate) auth: Rc<ValkeyAuth>,
   /// Shared active-session registry.
   pub(crate) active: Rc<ActiveSessionTable>,
-  /// Resolved data plane of the cluster-backed listener.
-  pub(crate) data: ValkeyData,
+  /// Shared store cache used by every listener and the background GC.
+  pub(crate) backend: Rc<ValkeyBackend<TiKvClient>>,
 }

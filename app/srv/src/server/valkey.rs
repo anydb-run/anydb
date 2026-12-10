@@ -4,22 +4,23 @@
 //! [`CoreServer`] over [`ValkeyServer`]. The control plane and data plane are
 //! assembled once per [`ModuleScope`] through [`CoreClusterRuntime`], so the API
 //! v2 keyspace layout, an explicit `keyspace_id` and the TiKV clients follow
-//! the same resolution as every other engine instead of a private copy. A
-//! plaintext listener carries an immediate TLS acceptor only when the daemon
-//! enables TLS and supplies both the certificate and the key; Valkey has no
+//! the same resolution as every other engine instead of a private copy.
+//! `TlsMode::Require` is rejected before the runtime is built and before the
+//! background GC is spawned, so a listener without certificate material fails
+//! at the configuration boundary instead of leaking a task. Valkey has no
 //! in-band TLS upgrade frame, so a listener is either plain or encrypted for
 //! its lifetime.
 
 use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc, time::Duration};
 
 use anydb::CoreClusterRuntime;
-use anydb_base::{DatabaseId, EngineKind};
+use anydb_base::EngineKind;
 use anydb_net::{CoreServer, CoreStat as ServerStat, NetListener, Shutdown, TlsMode};
 use anydb_valkey_server::{
-  ActiveSessionTable, ValkeyAuth, ValkeyBootstrapReq, ValkeyServer, ValkeyTenantStore,
-  bootstrap_default_valkey, core_cfg, seed_tenant_id,
+  ActiveSessionTable, ValkeyAuth, ValkeyBackend, ValkeyBootstrapReq, ValkeyServer,
+  ValkeyTenantStore, bootstrap_default_valkey, core_cfg,
 };
-use hio::{net::current_net_core, spawn_local, time::sleep};
+use hio::{Either, net::current_net_core, select, spawn_local, time::sleep};
 
 use super::{ModuleCtx, lease_core_id, tls_acceptor};
 use crate::{
@@ -94,11 +95,17 @@ async fn shared_valkey_runtime(
   )
   .map_err(|err| Error::Server(err.to_string()))?
   .with_default_tenant(DEFAULT_VK_TENANT);
+  let backend = Rc::new(ValkeyBackend::from_parts(
+    plane_set.data.client.clone(),
+    plane_set.data.keyspace_id,
+    &plane_set.data.prefix,
+    cfg.valkey.inline_value_max_bytes,
+  ));
   *scope.valkey_plane.borrow_mut() = Some(plane_set.cluster);
   let runtime = ValkeyRuntime {
     auth: Rc::new(auth),
     active: Rc::new(ActiveSessionTable::new()),
-    data: plane_set.data,
+    backend,
   };
   spawn_lease_renew_task(Rc::clone(&runtime.auth), "valkey", stop);
   *scope.valkey_runtime.borrow_mut() = Some(runtime.clone());
@@ -153,18 +160,22 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
     stop,
     stat_li,
   } = ctx;
+  // Reject missing TLS material before the runtime is built and before the GC
+  // task is spawned, so a failed listener leaves no task behind.
+  if cfg.engine.tls_mode == TlsMode::Require
+    && (cfg.engine.tls_cert.is_none() || cfg.engine.tls_key.is_none())
+  {
+    return Err(Error::Invalid(String::from(
+      "TLS is required but tls_cert or tls_key is missing",
+    )));
+  }
   let mut handle_li = Vec::new();
   let node_id = u64::from(cluster_node_id);
   let lease_slot = lease_core_id(core_id, EngineKind::Valkey)?;
   let runtime = shared_valkey_runtime(scope, cfg, cluster_node_id, lease_slot, stop).await?;
-  spawn_store_gc(&runtime, engine_cfg.gc_batch_size, node_id, stop);
+  spawn_store_gc(&runtime, cfg.valkey.gc_batch_size, node_id, stop);
   let mut plain_server = build_server(&runtime, node_id);
   if cfg.engine.tls_mode == TlsMode::Require {
-    if cfg.engine.tls_cert.is_none() || cfg.engine.tls_key.is_none() {
-      return Err(Error::Invalid(String::from(
-        "TLS is required but tls_cert or tls_key is missing",
-      )));
-    }
     plain_server = plain_server.with_tls(tls_acceptor(cfg, scope)?);
   }
   handle_li.push(spawn_listener(
@@ -181,32 +192,31 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
   Ok(handle_li)
 }
 
-/// Spawns the background store GC drain of the default tenant.
+/// Spawns the background store GC drain of every active tenant and database.
+///
+/// The task shares the listener backend, so it drains the same deferred expiry
+/// queue the foreground commands fill instead of keeping a private store map.
 fn spawn_store_gc(runtime: &ValkeyRuntime, batch: usize, node_id: u64, stop: &Shutdown) {
   let server = build_server(runtime, node_id);
   let worker_stop = stop.clone();
-  let tenant_id = seed_tenant_id(DEFAULT_VK_TENANT);
   spawn_local(async move {
-    while !worker_stop.hit() {
-      let _ = server
-        .drain_store_gc(tenant_id, DatabaseId::new(0), batch)
-        .await;
-      sleep(GC_INTERVAL).await;
+    loop {
+      let failed = server.drain_all_gc(batch).await;
+      if failed > 0 {
+        log::warn!("valkey store GC failed for {failed} tenant/database pairs");
+      }
+      if let Either::Left(()) = select(worker_stop.wait(), sleep(GC_INTERVAL)).await {
+        return;
+      }
     }
   });
 }
 
-/// Builds one server sharing the scope-local auth plane and active-session registry.
+/// Builds one server sharing the scope-local auth, backend and active-session registry.
 fn build_server(runtime: &ValkeyRuntime, node_id: u64) -> ValkeyServer {
-  let data = &runtime.data;
-  ValkeyServer::new_prefix(
-    Rc::clone(&runtime.auth),
-    data.client.clone(),
-    data.keyspace_id,
-    &data.prefix,
-  )
-  .with_shared_active_table(Rc::clone(&runtime.active))
-  .with_node_id(node_id)
+  ValkeyServer::with_backend(Rc::clone(&runtime.auth), Rc::clone(&runtime.backend))
+    .with_shared_active_table(Rc::clone(&runtime.active))
+    .with_node_id(node_id)
 }
 
 /// Serves one bound Valkey listener until shutdown.

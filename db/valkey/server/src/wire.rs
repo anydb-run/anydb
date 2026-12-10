@@ -16,6 +16,7 @@ use anydb_valkey_proto::{
 use hio::{
   IoError as HioError,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
+  net::AsyncReadable,
   tcp::TcpStream,
   tls::TlsStream,
 };
@@ -43,6 +44,11 @@ fn io_error(err: HioError) -> Error {
 ///
 /// A local socket cannot be dehydrated into the idle pool, so it is rejected.
 pub fn detach_idle(io: IoStream) -> Result<(TcpStream, IdleTls)> {
+  if io.has_buffered_read() {
+    // Userspace TLS can hold plaintext the driver already decrypted, so parking
+    // the socket would strand that byte and hang the resumed connection.
+    return Err(Error::Protocol("tls read buffer is not drained"));
+  }
   match io {
     IoStream::Tcp(io) => Ok((io, IdleTls::Plain)),
     IoStream::Ktls(io) => Ok((io, IdleTls::Ktls)),
@@ -79,6 +85,8 @@ pub struct ValkeyWire {
   io: IoStream,
   peer: Option<SocketAddr>,
   buf: Vec<u8>,
+  /// Read scratch reused across refills, so a steady stream allocates nothing.
+  read_buf: Vec<u8>,
   pos: usize,
   tx_byte: u64,
 }
@@ -91,6 +99,7 @@ impl ValkeyWire {
       io,
       peer,
       buf: Vec::new(),
+      read_buf: Vec::with_capacity(READ_CHUNK_BYTE),
       pos: 0,
       tx_byte: 0,
     }
@@ -125,11 +134,11 @@ impl ValkeyWire {
     self.buf.len().saturating_sub(self.pos)
   }
 
-  /// Whether no byte of a command is buffered.
+  /// Whether no byte of a command is buffered, including userspace TLS plaintext.
   #[inline]
   #[must_use]
   pub fn is_clean_idle(&self) -> bool {
-    self.buffered_byte() == 0
+    self.buffered_byte() == 0 && !self.io.has_buffered_read()
   }
 
   /// Detaches the transport for idle parking.
@@ -153,16 +162,31 @@ impl ValkeyWire {
       if self.buffered_byte() > MAX_PACKET_LEN {
         return Err(Error::Protocol("command frame exceeds the limit"));
       }
-      let (res, chunk) = self.io.read(vec![0_u8; READ_CHUNK_BYTE]).await;
+      let mut scratch = take(&mut self.read_buf);
+      scratch.clear();
+      let (res, chunk) = self.io.read(scratch).await;
       let cnt = res.map_err(io_error)?;
+      self.buf.extend_from_slice(&chunk[..cnt]);
+      self.read_buf = chunk;
       if cnt == 0 {
         return Ok(None);
       }
-      self.buf.extend_from_slice(&chunk[..cnt]);
       if self.buffered_byte() > MAX_PACKET_LEN {
         return Err(Error::Protocol("command frame exceeds the limit"));
       }
     }
+  }
+
+  /// Takes one complete command already buffered by a pipelined read.
+  ///
+  /// Returns `None` when the buffer holds no complete frame, so the active loop
+  /// can flush the replies of every frame it executed in one write.
+  ///
+  /// # Errors
+  ///
+  /// Returns a malformed frame error.
+  pub fn take_buffered_command(&mut self) -> Result<Option<Vec<Vec<u8>>>> {
+    self.take_command()
   }
 
   /// Writes one encoded reply and clears the transmit buffer.

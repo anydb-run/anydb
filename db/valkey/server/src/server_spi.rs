@@ -10,6 +10,7 @@ use anydb_engine_spi::{
 };
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_net::{CoreCfg, CoreHook};
+use anydb_usage::UsageSender;
 use anydb_valkey_proto::{CmdArgList, Request, RequestDecoder, put_pong};
 use hio::{
   Either, select,
@@ -28,7 +29,7 @@ use crate::{
 };
 
 /// Driver hook that releases the connection slot of a parked socket.
-pub struct ValkeyHook<B: KvClient = TiKvClient> {
+pub struct ValkeyHook<B: KvClient + 'static = TiKvClient> {
   /// Shared per-core login resolver.
   pub(crate) auth: Rc<ValkeyAuthPlane<B>>,
   /// Reserved connection slot of every live driver identifier.
@@ -37,7 +38,7 @@ pub struct ValkeyHook<B: KvClient = TiKvClient> {
   pub(crate) cancel: Rc<RefCell<CancelMap>>,
 }
 
-impl<B: KvClient> CoreHook<ValkeyServer<B>> for ValkeyHook<B> {
+impl<B: KvClient + 'static> CoreHook<ValkeyServer<B>> for ValkeyHook<B> {
   fn conn_started(&self, id: u64, conn: &mut ValkeyConn) {
     conn.id = id;
     conn.session.driver_id = id;
@@ -64,7 +65,7 @@ impl<B: KvClient> CoreHook<ValkeyServer<B>> for ValkeyHook<B> {
   fn shutdown_abort(&self) {}
 }
 
-impl<B: KvClient> ProtocolServerSpi for ValkeyServer<B> {
+impl<B: KvClient + 'static> ProtocolServerSpi for ValkeyServer<B> {
   type Conn = ValkeyConn;
   type Idle = ValkeyIdle;
 
@@ -170,44 +171,61 @@ impl<B: KvClient> ProtocolServerSpi for ValkeyServer<B> {
           Either::Right(result) => result,
         }
       };
-      let arg_li = match read {
-        Ok(Some(arg_li)) => arg_li,
-        Ok(None) | Err(_) => {
-          self.close_conn(conn).await;
-          return RunOutcome::Closed;
-        }
+      let Ok(Some(arg_li)) = read else {
+        self.close_conn(conn).await;
+        return RunOutcome::Closed;
       };
       handled = true;
-      let started = Instant::now();
-      let mut out = LocalBufMut::new();
-      let control = match self
-        .execute(&mut conn.session, &arg_li, &mut out, &abort)
-        .await
-      {
-        Ok(control) => control,
-        Err(_) => {
-          self.close_conn(conn).await;
-          return RunOutcome::Closed;
+      conn.out.clear();
+      let mut arg_li = arg_li;
+      let mut control;
+      let mut request_byte = 0_u64;
+      let mut cpu_total = 0_u64;
+      // Execute every frame the pipeline already delivered into the same reply
+      // buffer, then flush them in one zero-copy write.
+      loop {
+        let started = Instant::now();
+        control = match self
+          .execute(&mut conn.session, &arg_li, &mut conn.out, &abort)
+          .await
+        {
+          Ok(control) => control,
+          Err(_) => {
+            self.close_conn(conn).await;
+            return RunOutcome::Closed;
+          }
+        };
+        request_byte = arg_li.iter().fold(request_byte, |acc, arg| {
+          acc.saturating_add(u64::try_from(arg.len()).unwrap_or(u64::MAX))
+        });
+        let cpu_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        cpu_total = cpu_total.saturating_add(cpu_us);
+        self.record_command(cpu_us);
+        self.active.sync(&conn.session);
+        if let Some(lease) = conn.session.lease.take() {
+          if conn.id != 0 {
+            self.guard.borrow_mut().insert(conn.id, lease);
+          } else {
+            conn.lease = Some(lease);
+          }
         }
-      };
-      self.active.sync(&conn.session);
-      if let Some(lease) = conn.session.lease.take() {
-        if conn.id != 0 {
-          self.guard.borrow_mut().insert(conn.id, lease);
-        } else {
-          conn.lease = Some(lease);
+        if control == SessionControl::Close || abort.is_aborted() || kill_tok.is_aborted() {
+          break;
+        }
+        match conn.wire.take_buffered_command() {
+          Ok(Some(next)) => arg_li = next,
+          Ok(None) => break,
+          Err(_) => {
+            self.close_conn(conn).await;
+            return RunOutcome::Closed;
+          }
         }
       }
-      let write = conn.wire.write_reply(&mut out).await;
+      let write = conn.wire.write_reply(&mut conn.out).await;
       let reply_byte = conn.wire.take_tx_byte();
-      let request_byte = arg_li.iter().fold(0_u64, |acc, arg| {
-        acc.saturating_add(u64::try_from(arg.len()).unwrap_or(u64::MAX))
-      });
-      let cpu_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-      self.record_command(cpu_us);
       conn
         .session
-        .add_usage(request_byte.saturating_add(reply_byte), 0, 0, cpu_us);
+        .add_usage(request_byte.saturating_add(reply_byte), 0, 0, cpu_total);
       if write.is_err() || control == SessionControl::Close {
         self.close_conn(conn).await;
         return RunOutcome::Closed;
@@ -232,16 +250,13 @@ impl<B: KvClient> ProtocolServerSpi for ValkeyServer<B> {
       rx_prefix,
       ..
     } = idle;
-    let ValkeyIdle { session, peer, .. } = session;
-    let Some(session) = session else {
-      return Err(BaseError::Protocol("Valkey idle session state is gone"));
-    };
-    let Ok(session) = Rc::try_unwrap(session) else {
-      return Err(BaseError::Protocol("Valkey idle session is still shared"));
-    };
+    let peer = session.peer;
+    let mut session = session.rebuild_session()?;
+    session.usage_sink = self.usage.as_ref().map(UsageSender::sink);
     Ok(ValkeyConn {
       wire: ValkeyWire::with_prefix(stream_from_idle(io, tls), peer, &rx_prefix),
       session: Box::new(session),
+      out: LocalBufMut::new(),
       lease: None,
       id: 0,
     })
@@ -253,10 +268,7 @@ impl<B: KvClient> ProtocolServerSpi for ValkeyServer<B> {
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
-    let Some(session) = slot.session.as_deref() else {
-      return InlineOutcome::Close;
-    };
-    if !session.authenticated() {
+    if slot.identity.is_none() {
       return InlineOutcome::Unpark;
     }
     let mut decoder = RequestDecoder::new(rx_buf);
@@ -284,7 +296,7 @@ impl<B: KvClient> ProtocolServerSpi for ValkeyServer<B> {
     };
     if !name.eq_ignore_ascii_case(b"PING")
       || arg_li.len() != 1
-      || !session.policy.allows_command(b"PING")
+      || !slot.policy.allows_command(b"PING")
     {
       // A message argument or a denied PING must reach the normal handler so
       // the echo and the ACL verdict stay identical to the active path.

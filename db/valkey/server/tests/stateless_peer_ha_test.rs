@@ -17,7 +17,7 @@ use hio::{
   spawn_local,
   tcp::TcpStream,
 };
-use support::{shared::SharedMockValkey, snapshot::MockAuthPlane};
+use support::shared::SharedMockValkey;
 
 const LUA_PING_LIB: &[u8] = b"#!lua name=peerha\nredis.register_function('kv_bump', function(keys, args)\n  return redis.call('INCRBY', keys[1], tonumber(args[1]))\nend)\n";
 const LUA_ECHO_LIB: &[u8] = b"#!lua name=peerecho\nredis.register_function('echo_val', function(keys, args)\n  return args[1]\nend)\n";
@@ -85,15 +85,14 @@ fn spawn_peer_node(shared: &SharedMockValkey, node_id: u64) -> (SocketAddr, Shut
 
   // Each peer owns an independent auth plane, session table, and Lua registry;
   // only the backing storage cluster (`shared`) is shared across nodes.
-  let auth = MockAuthPlane::with_tikv_default(
+  let auth = support::snapshot::seeded_auth(
     16,
     shared.tenant_store("valkey"),
     "default",
     None,
     u32::try_from(node_id).unwrap_or(1),
     0,
-  )
-  .expect("local auth");
+  );
   let active = ActiveSessionTable::new();
   let server = shared
     .attach(Rc::new(auth), "valkey")
