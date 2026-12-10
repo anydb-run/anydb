@@ -9,8 +9,8 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  COUNTER_SHARD_CNT, KeyValue, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType, ZAddCfg, ZItem,
-  counter_shard_of, counter_slot_key, decode_meta, encode_meta, meta_key,
+  COUNTER_SHARD_CNT, CounterDelta, KeyValue, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType,
+  ZAddCfg, ZItem, counter_shard_of, counter_slot_key, decode_meta, encode_meta, meta_key,
 };
 
 thread_local! {
@@ -69,18 +69,18 @@ impl Fixture {
       .map(|raw| decode_meta(&raw).unwrap())
   }
 
-  fn shard(&self, version: u64, slot: u8) -> u64 {
+  fn shard(&self, version: u64, slot: u8) -> i64 {
     let physical = self
       .keyspace
       .pack(&counter_slot_key(tenant(), db(), version, slot));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
-      .map(|raw| u64::from_be_bytes(raw.try_into().unwrap()))
+      .map(|raw| CounterDelta::decode(&raw).unwrap())
       .unwrap_or(0)
   }
 
-  fn shard_sum(&self, version: u64) -> u64 {
+  fn shard_sum(&self, version: u64) -> i64 {
     (0..COUNTER_SHARD_CNT)
       .map(|slot| self.shard(version, slot))
       .sum()
