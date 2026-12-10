@@ -367,7 +367,7 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Aborts every local backend of this node and returns the affected pids.
-  pub(crate) fn cancel_node_backends(&self, reason: CancelReason) -> Vec<u32> {
+  pub(crate) fn cancel_node_backend_li(&self, reason: CancelReason) -> Vec<u32> {
     let pid_li: Vec<u32> = self.cancel_map.borrow().keys().copied().collect();
     if pid_li.is_empty() {
       return pid_li;
@@ -391,7 +391,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// Aborts one local backend and records why the signal was delivered.
   pub(crate) fn cancel_backend_with(&self, pid: u32, reason: CancelReason) -> bool {
     if pid == u32::try_from(self.node_pid()).unwrap_or(0) {
-      self.cancel_node_backends(reason);
+      self.cancel_node_backend_li(reason);
       return true;
     }
     let hook = self.local_abort_hook.borrow().clone();
