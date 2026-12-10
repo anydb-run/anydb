@@ -53,6 +53,8 @@ fn acl_category_name_round_trip() {
     assert_eq!(flag.name(), Some(name));
   }
   assert_eq!(AclCatFlags::from_name(b"not-a-category"), None);
+  assert_eq!(AclCatFlags::EMPTY.name(), None);
+  assert_eq!((AclCatFlags::READ | AclCatFlags::WRITE).name(), None);
 }
 
 #[test]
@@ -73,7 +75,7 @@ fn get_spec_matches_upstream_metadata() {
   assert!(!get.accepts_arg_cnt(3));
   assert!(
     get
-      .command_flags
+      .command_flag
       .contains(CmdFlags::CMD_READONLY | CmdFlags::CMD_FAST)
   );
   assert!(
@@ -84,7 +86,7 @@ fn get_spec_matches_upstream_metadata() {
   let [key_spec] = get.key_spec_li else {
     panic!("GET must have one key spec");
   };
-  assert_eq!(key_spec.flags, KeySpecFlags::RO | KeySpecFlags::ACCESS);
+  assert_eq!(key_spec.flag, KeySpecFlags::RO | KeySpecFlags::ACCESS);
   assert_eq!(key_spec.begin_search, KeyBeginSearch::Index { pos: 1 });
   assert_eq!(
     key_spec.key_find,
@@ -122,30 +124,73 @@ fn subcommand_lookup_uses_the_container() {
 fn all_dbs_flag_is_exposed() {
   assert!(
     spec(b"FLUSHALL")
-      .command_flags
+      .command_flag
       .contains(CmdFlags::CMD_ALL_DBS)
   );
   assert!(
     spec(b"CLUSTER|MIGRATESLOTS")
-      .command_flags
+      .command_flag
       .contains(CmdFlags::CMD_ALL_DBS)
   );
-  assert!(!spec(b"GET").command_flags.contains(CmdFlags::CMD_ALL_DBS));
+  assert!(!spec(b"GET").command_flag.contains(CmdFlags::CMD_ALL_DBS));
+}
+
+#[test]
+fn movable_key_flag_is_synthesized() {
+  for name in [b"EVAL".as_slice(), b"SORT", b"ZUNIONSTORE", b"LMPOP"] {
+    assert!(
+      spec(name).command_flag.contains(CmdFlags::CMD_MOVABLE_KEYS),
+      "{name:?} must be movable",
+    );
+  }
+  for name in [b"GET".as_slice(), b"SET", b"SELECT", b"MSET"] {
+    assert!(
+      !spec(name).command_flag.contains(CmdFlags::CMD_MOVABLE_KEYS),
+      "{name:?} must have a legacy range",
+    );
+  }
+  let movable_cnt = COMMAND_SPEC_TABLE
+    .iter()
+    .filter(|spec| spec.command_flag.contains(CmdFlags::CMD_MOVABLE_KEYS))
+    .count();
+  assert_eq!(movable_cnt, 27);
+}
+
+#[test]
+fn command_tip_is_captured() {
+  const SCAN_TIP_LI: &[&[u8]] = &[
+    b"NONDETERMINISTIC_OUTPUT",
+    b"REQUEST_POLICY:SPECIAL",
+    b"RESPONSE_POLICY:SPECIAL",
+  ];
+  const SMEMBERS_TIP_LI: &[&[u8]] = &[b"NONDETERMINISTIC_OUTPUT_ORDER"];
+  assert_eq!(spec(b"SCAN").tip_li, SCAN_TIP_LI);
+  assert_eq!(spec(b"SMEMBERS").tip_li, SMEMBERS_TIP_LI);
+  assert!(spec(b"GET").tip_li.is_empty());
+  assert!(spec(b"SELECT").tip_li.is_empty());
+}
+
+#[test]
+fn flag_set_is_empty() {
+  assert!(KeySpecFlags::EMPTY.is_empty());
+  assert!(ChannelFlags::EMPTY.is_empty());
+  assert!(!KeySpecFlags::RO.is_empty());
+  assert!(!ChannelFlags::PUBLISH.is_empty());
 }
 
 #[test]
 fn db_id_arg_covers_database_command() {
-  assert_eq!(spec(b"SELECT").db_id_args, DbIdArgs::Position(&[1]));
-  assert_eq!(spec(b"SWAPDB").db_id_args, DbIdArgs::Position(&[1, 2]));
-  assert_eq!(spec(b"MOVE").db_id_args, DbIdArgs::Position(&[2]));
+  assert_eq!(spec(b"SELECT").db_id_arg, DbIdArgs::Position(&[1]));
+  assert_eq!(spec(b"SWAPDB").db_id_arg, DbIdArgs::Position(&[1, 2]));
+  assert_eq!(spec(b"MOVE").db_id_arg, DbIdArgs::Position(&[2]));
   assert_eq!(
-    spec(b"COPY").db_id_args,
+    spec(b"COPY").db_id_arg,
     DbIdArgs::Keyword {
       keyword: b"DB",
       from: 3,
     }
   );
-  assert_eq!(spec(b"GET").db_id_args, DbIdArgs::None);
+  assert_eq!(spec(b"GET").db_id_arg, DbIdArgs::None);
 }
 
 #[test]
@@ -153,13 +198,13 @@ fn channel_spec_records_pubsub_access() {
   let [subscribe] = spec(b"SUBSCRIBE").channel_spec_li else {
     panic!("SUBSCRIBE must have one channel spec");
   };
-  assert!(subscribe.flags.contains(ChannelFlags::SUBSCRIBE));
+  assert!(subscribe.flag.contains(ChannelFlags::SUBSCRIBE));
   assert_eq!((subscribe.start, subscribe.count), (1, -1));
 
   let [publish] = spec(b"PUBLISH").channel_spec_li else {
     panic!("PUBLISH must have one channel spec");
   };
-  assert_eq!(publish.flags, ChannelFlags::PUBLISH);
+  assert_eq!(publish.flag, ChannelFlags::PUBLISH);
   assert_eq!((publish.start, publish.count), (1, 1));
 
   let [pattern] = spec(b"PSUBSCRIBE").channel_spec_li else {
@@ -167,7 +212,7 @@ fn channel_spec_records_pubsub_access() {
   };
   assert!(
     pattern
-      .flags
+      .flag
       .contains(ChannelFlags::PATTERN | ChannelFlags::SUBSCRIBE)
   );
   assert!(spec(b"GET").channel_spec_li.is_empty());

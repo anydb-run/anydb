@@ -9,10 +9,11 @@ pub(super) const SPEC: &[CommandSpec] = &[
   CommandSpec {
     name: b"KEYS",
     arity: 2,
-    command_flags: CmdFlags::CMD_READONLY,
+    command_flag: CmdFlags::CMD_READONLY,
     acl_cat: AclCatFlags::DANGEROUS.union(AclCatFlags::KEYSPACE).union(AclCatFlags::READ).union(AclCatFlags::SLOW),
     key_spec_li: &[],
     channel_spec_li: &[],
-    db_id_args: DbIdArgs::None,
+    db_id_arg: DbIdArgs::None,
+    tip_li: &[b"NONDETERMINISTIC_OUTPUT_ORDER", b"REQUEST_POLICY:ALL_SHARDS"],
   },
 ];
