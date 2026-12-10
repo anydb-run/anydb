@@ -121,7 +121,7 @@ fn pubsub_introspection_reports_local_state() {
 
 #[test]
 fn channel_acl_blocks_subscribe_and_publish() {
-  let server = MockServer::with_auth(support::snapshot::auth(&["~allowed:*"]));
+  let server = support::snapshot::server_from(support::snapshot::auth(&["~allowed:*"]));
   let mut sub = session(9);
   let (out, _) = run(&server, &mut sub, &["AUTH", "alice@acme", "secret"]);
   assert_eq!(out, b"+OK\r\n");
@@ -210,7 +210,7 @@ fn shard_ack_counts_only_shard_subscriptions() {
 
 #[test]
 fn channels_and_patterns_never_cross_a_tenant_boundary() {
-  let server = MockServer::with_auth(support::snapshot::auth_two_tenant());
+  let server = support::snapshot::server_from(support::snapshot::auth_two_tenant());
   let mut sub_a = session(40);
   let mut sub_b = session(41);
   assert_eq!(
@@ -253,7 +253,7 @@ fn channels_and_patterns_never_cross_a_tenant_boundary() {
 
 #[test]
 fn shard_channels_and_cdc_events_stay_inside_one_tenant() {
-  let server = MockServer::with_auth(support::snapshot::auth_two_tenant());
+  let server = support::snapshot::server_from(support::snapshot::auth_two_tenant());
   let mut sub_a = session(43);
   let mut sub_b = session(44);
   run(&server, &mut sub_a, &["AUTH", "alice@acme", "secret"]);
@@ -282,7 +282,7 @@ fn shard_channels_and_cdc_events_stay_inside_one_tenant() {
 
 #[test]
 fn reauthentication_drops_subscriptions_of_the_previous_tenant() {
-  let server = MockServer::with_auth(support::snapshot::auth_two_tenant());
+  let server = support::snapshot::server_from(support::snapshot::auth_two_tenant());
   let mut sub = session(45);
   run(&server, &mut sub, &["HELLO", "3"]);
   run(&server, &mut sub, &["AUTH", "alice@acme", "secret"]);

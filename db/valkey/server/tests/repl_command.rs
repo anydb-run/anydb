@@ -46,7 +46,7 @@ fn replication_commands_obey_the_authentication_gate() {
 
 #[test]
 fn role_reports_master_then_slave_for_the_same_tenant() {
-  let server = MockServer::with_auth(auth(&[]));
+  let server = support::snapshot::server_from(auth(&[]));
   let mut session = session();
   assert_eq!(
     run(&server, &mut session, &["AUTH", "alice@acme", "secret"]).0,
@@ -83,7 +83,7 @@ fn role_reports_master_then_slave_for_the_same_tenant() {
 
 #[test]
 fn info_replication_reports_ascii_zero_id_before_full_resync() {
-  let server = MockServer::with_auth(auth(&[]));
+  let server = support::snapshot::server_from(auth(&[]));
   let mut session = session();
   assert_eq!(
     run(&server, &mut session, &["AUTH", "alice@acme", "secret"]).0,
@@ -111,7 +111,7 @@ fn role_rejects_trailing_arguments() {
 
 #[test]
 fn replication_state_is_isolated_per_tenant() {
-  let server = MockServer::with_auth(auth_two_tenant());
+  let server = support::snapshot::server_from(auth_two_tenant());
   let mut alice = session();
   let mut bob = session();
   assert_eq!(
@@ -153,7 +153,7 @@ fn replication_state_is_isolated_per_tenant() {
 
 #[test]
 fn admin_and_dangerous_acl_cover_the_replication_surface() {
-  let server = MockServer::with_auth(auth(&["-@dangerous", "-@admin"]));
+  let server = support::snapshot::server_from(auth(&["-@dangerous", "-@admin"]));
   let mut session = session();
   assert_eq!(
     run(&server, &mut session, &["AUTH", "alice@acme", "secret"]).0,
@@ -171,7 +171,7 @@ fn admin_and_dangerous_acl_cover_the_replication_surface() {
 
 #[test]
 fn malformed_replicaof_arguments_are_rejected() {
-  let server = MockServer::with_auth(auth(&[]));
+  let server = support::snapshot::server_from(auth(&[]));
   let mut session = session();
   assert_eq!(
     run(&server, &mut session, &["AUTH", "alice@acme", "secret"]).0,

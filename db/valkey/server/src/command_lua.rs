@@ -1,13 +1,16 @@
 //! Lua `FUNCTION`, `FCALL`, `EVAL`, `EVALSHA` and `SCRIPT` command dispatch.
 
-use core::{fmt::Write, future::Future};
+use core::{
+  fmt::Write,
+  future::{Future, ready},
+};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, Error, TenantId};
 use anydb_kv::KvClient;
 use anydb_valkey_lua::{
-  AsyncLuaHostSpi, Error as LuaError, FcallArgs, FunctionRegistry, LuaKey, LuaTable, LuaValue,
-  LuaVm, Result as LuaResult, ScriptReply, ScriptStore, clean_line,
+  Error as LuaError, FcallArgs, FunctionRegistry, LuaHost, LuaKey, LuaTable, LuaValue, LuaVm,
+  Result as LuaResult, ScriptReply, ScriptStore, clean_line,
 };
 use anydb_valkey_proto::{CmdArg, RespVersion};
 use hio::sync::AbortToken;
@@ -19,9 +22,40 @@ use crate::{
   command::is_db_independent_cmd,
   command_store::{arity_err, exec_data_cmd, is_read_only_cmd, parse_i64, syntax_err},
   key_meta::keys_allowed,
+  reply::OwnedReply,
   server::ValkeyServer,
   session::ValkeySession,
 };
+
+/// Host used while loading a function library.
+///
+/// A library body only registers callbacks, so an engine call there is a script
+/// error rather than a storage request.
+pub(crate) struct FunctionLoadHost;
+
+impl LuaHost for FunctionLoadHost {
+  fn call(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl Future<Output = LuaResult<LuaValue>> + '_ {
+    ready(Err(LuaError::Runtime(
+      "redis.call is not available during library load",
+    )))
+  }
+
+  fn pcall(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl Future<Output = LuaResult<LuaValue>> + '_ {
+    ready(Err(LuaError::Runtime(
+      "redis.pcall is not available during library load",
+    )))
+  }
+
+  fn log(&mut self, _level: i32, _msg: &[u8]) {}
+}
 
 /// Async host bridge exposing [`ValkeyServer`]'s store to Lua scripts.
 struct ServerLuaHost<'a, B: KvClient> {
@@ -70,9 +104,7 @@ impl<B: KvClient> ServerLuaHost<'_, B> {
         b"NOPERM this user has no permissions to access this database",
       );
     }
-    let Some(backend) = &self.server.backend else {
-      return lua_cmd_err(is_pcall, b"ERR storage backend unavailable");
-    };
+    let backend = &self.server.backend;
     let Some(reply) = Box::pin(exec_data_cmd(
       backend,
       self.tenant_id,
@@ -86,13 +118,16 @@ impl<B: KvClient> ServerLuaHost<'_, B> {
       return lua_cmd_err(is_pcall, b"Unknown Redis command called from script");
     };
     match reply {
-      ScriptReply::Error(msg) => lua_cmd_err(is_pcall, &msg),
-      other => Ok(LuaValue::from_reply(&other, self.version)),
+      OwnedReply::Error(msg) => lua_cmd_err(is_pcall, &msg),
+      other => {
+        let reply = ScriptReply::from(other);
+        Ok(LuaValue::from_reply(&reply, self.version))
+      }
     }
   }
 }
 
-impl<B: KvClient> AsyncLuaHostSpi for ServerLuaHost<'_, B> {
+impl<B: KvClient> LuaHost for ServerLuaHost<'_, B> {
   fn call(
     &mut self,
     cmd: &[u8],
@@ -197,7 +232,7 @@ impl<B: KvClient> ValkeyServer<B> {
     abort: &AbortToken,
   ) -> ScriptReply {
     let Some(sub) = arg_li.first() else {
-      return arity_err(b"FUNCTION");
+      return arity_err(b"FUNCTION").into();
     };
     let rest = arg_li.get(1..).unwrap_or(&[]);
     let tenant_id = session.tenant_id();
@@ -205,7 +240,7 @@ impl<B: KvClient> ValkeyServer<B> {
       let (replace, code) = match rest {
         [code] => (false, code.as_slice()),
         [flag, code] if flag.eq_ignore_ascii_case(b"REPLACE") => (true, code.as_slice()),
-        _ => return syntax_err(),
+        _ => return syntax_err().into(),
       };
       let budget = session.statement_budget(Instant::now());
       return match self
@@ -218,7 +253,7 @@ impl<B: KvClient> ValkeyServer<B> {
     }
     if sub.eq_ignore_ascii_case(b"DELETE") {
       let [lib_name] = rest else {
-        return arity_err(b"FUNCTION");
+        return arity_err(b"FUNCTION").into();
       };
       return match self.apply_function_delete(tenant_id, lib_name, abort).await {
         Ok(()) => ScriptReply::status(b"OK"),
@@ -227,13 +262,13 @@ impl<B: KvClient> ValkeyServer<B> {
     }
     if sub.eq_ignore_ascii_case(b"FLUSH") {
       if rest.len() > 1 {
-        return syntax_err();
+        return syntax_err().into();
       }
       if let Some(mode) = rest.first()
         && !mode.eq_ignore_ascii_case(b"ASYNC")
         && !mode.eq_ignore_ascii_case(b"SYNC")
       {
-        return syntax_err();
+        return syntax_err().into();
       }
       return match self.apply_function_flush(tenant_id).await {
         Ok(()) => ScriptReply::status(b"OK"),
@@ -264,7 +299,7 @@ impl<B: KvClient> ValkeyServer<B> {
       b"FCALL"
     };
     let (Some(fn_name), Some(raw_num_key)) = (arg_li.first(), arg_li.get(1)) else {
-      return arity_err(cmd_name);
+      return arity_err(cmd_name).into();
     };
     let rest = arg_li.get(2..).unwrap_or(&[]);
     let Some((key_li, call_arg_li)) = split_key_arg_li(raw_num_key, rest) else {
@@ -287,7 +322,7 @@ impl<B: KvClient> ValkeyServer<B> {
     let budget = session.statement_budget(Instant::now());
     let mut vm = LuaVm::with_host(host);
     vm.set_timeout(budget);
-    match Box::pin(vm.fcall_async(
+    match Box::pin(vm.fcall(
       &registry,
       fn_name,
       FcallArgs {
@@ -319,7 +354,7 @@ impl<B: KvClient> ValkeyServer<B> {
       (false, false) => b"EVAL".as_slice(),
     };
     let (Some(src_or_sha), Some(raw_num_key)) = (arg_li.first(), arg_li.get(1)) else {
-      return arity_err(cmd_name);
+      return arity_err(cmd_name).into();
     };
     let rest = arg_li.get(2..).unwrap_or(&[]);
     let Some((key_li, arg_li)) = split_key_arg_li(raw_num_key, rest) else {
@@ -353,7 +388,7 @@ impl<B: KvClient> ValkeyServer<B> {
       Ok(proto) => proto,
       Err(err) => return lua_err_reply(&err),
     };
-    match Box::pin(vm.execute_async(&proto, abort)).await {
+    match Box::pin(vm.execute(&proto, abort)).await {
       Ok(val) => val.to_reply(vm.resp_version()),
       Err(err) => lua_err_reply(&err),
     }
@@ -361,13 +396,13 @@ impl<B: KvClient> ValkeyServer<B> {
 
   fn cmd_script(&self, session: &ValkeySession, arg_li: &[Vec<u8>]) -> ScriptReply {
     let Some(sub) = arg_li.first() else {
-      return arity_err(b"SCRIPT");
+      return arity_err(b"SCRIPT").into();
     };
     let rest = arg_li.get(1..).unwrap_or(&[]);
     let tenant_id = session.tenant_id();
     if sub.eq_ignore_ascii_case(b"LOAD") {
       let [src] = rest else {
-        return arity_err(b"SCRIPT");
+        return arity_err(b"SCRIPT").into();
       };
       return self.with_tenant_lua_mut(tenant_id, |_, script_store| match script_store.load(src) {
         Ok(digest) => ScriptReply::Bulk(hex_sha1(&digest)),

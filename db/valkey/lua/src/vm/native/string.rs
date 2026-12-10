@@ -12,7 +12,7 @@ use super::{
 use crate::{
   Error, Result,
   builtin::Native,
-  host::AsyncLuaHostSpi,
+  host::LuaHost,
   rt::{Key, Table, TableRef, Thread, Value},
   vm::{Ctx, op::call_sync},
 };
@@ -43,7 +43,7 @@ pub(super) fn install(table: &TableRef) {
 }
 
 /// Dispatches one `string` builtin.
-pub(super) fn invoke<H: AsyncLuaHostSpi>(
+pub(super) fn invoke<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   native: Native,
@@ -245,7 +245,7 @@ fn capture_item_li(src: &[u8], found: &Match) -> Vec<Value> {
     .collect()
 }
 
-fn gsub<H: AsyncLuaHostSpi>(
+fn gsub<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   arg_li: &[Value],
@@ -292,7 +292,7 @@ fn gsub<H: AsyncLuaHostSpi>(
   Ok(vec![string_value(out), Value::Number(f64::from(count))])
 }
 
-fn replacement<H: AsyncLuaHostSpi>(
+fn replacement<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   repl: &Value,

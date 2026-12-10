@@ -183,7 +183,7 @@ fn queued_unwatch_replays_as_ok() {
 
 #[test]
 fn acl_denied_queued_command_marks_the_transaction_dirty() {
-  let server = MockServer::with_auth(auth(&["-get"]));
+  let server = support::snapshot::server_from(auth(&["-get"]));
   let mut session = session(35);
   run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
   run(&server, &mut session, &["MULTI"]);
@@ -213,11 +213,11 @@ fn open_transaction_and_watch_block_dehydration() {
   assert!(watcher.is_clean_idle());
   run(&server, &mut watcher, &["WATCH", "k"]);
   assert!(!watcher.is_clean_idle());
-  let idle = ValkeyIdle::new(Box::new(watcher), None, true);
+  let idle = ValkeyIdle::new(watcher, None, true);
   assert!(!idle.can_dehydrate());
   let mut multi = session(33);
   multi.in_multi = true;
-  let idle = ValkeyIdle::new(Box::new(multi), None, true);
+  let idle = ValkeyIdle::new(multi, None, true);
   assert!(!idle.can_dehydrate());
 }
 
@@ -255,7 +255,7 @@ fn reset_with_extra_arguments_marks_the_transaction_dirty() {
 
 #[test]
 fn acl_denied_queued_channel_uses_the_channel_error() {
-  let server = MockServer::with_auth(auth(&["~allowed:*"]));
+  let server = support::snapshot::server_from(auth(&["~allowed:*"]));
   let mut session = session(40);
   run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
   run(&server, &mut session, &["MULTI"]);

@@ -385,7 +385,13 @@ impl<'a> Lexer<'a> {
       b"true" => Token::True,
       b"until" => Token::Until,
       b"while" => Token::While,
-      _ => Token::Name(Box::from(str::from_utf8(raw).unwrap_or_default())),
+      _ => Token::Name(
+        raw
+          .iter()
+          .map(|&byte| char::from(byte))
+          .collect::<String>()
+          .into_boxed_str(),
+      ),
     }
   }
 
@@ -401,7 +407,7 @@ impl<'a> Lexer<'a> {
         return Err(self.err("malformed hexadecimal number"));
       }
       let raw = self.src.get(digit_start..self.pos).unwrap_or(&[]);
-      let text = str::from_utf8(raw).unwrap_or_default();
+      let text = str::from_utf8(raw).map_err(|_| self.err("malformed hexadecimal number"))?;
       let value =
         u64::from_str_radix(text, 16).map_err(|_| self.err("malformed hexadecimal number"))?;
       return Ok(value as f64);
@@ -429,7 +435,7 @@ impl<'a> Lexer<'a> {
       }
     }
     let raw = self.src.get(start..self.pos).unwrap_or(&[]);
-    let text = str::from_utf8(raw).unwrap_or_default();
+    let text = str::from_utf8(raw).map_err(|_| self.err("malformed number literal"))?;
     text
       .parse::<f64>()
       .map_err(|_| self.err("malformed number literal"))

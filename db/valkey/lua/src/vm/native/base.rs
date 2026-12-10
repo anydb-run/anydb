@@ -7,7 +7,7 @@ use super::{arg, error_value, number_arg, string_value, table_arg};
 use crate::{
   Error, Result,
   builtin::Native,
-  host::AsyncLuaHostSpi,
+  host::LuaHost,
   proto::MAX_STACK,
   rt::{Key, Thread, Value},
   value::LuaValue,
@@ -38,7 +38,7 @@ pub(super) const ENTRY_LI: &[(&str, Native)] = &[
 ];
 
 /// Dispatches one core builtin.
-pub(super) fn invoke<H: AsyncLuaHostSpi>(
+pub(super) fn invoke<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   native: Native,
@@ -199,7 +199,7 @@ fn select_value(arg_li: &[Value]) -> Result<Vec<Value>> {
   Ok(arg_li[index as usize..].to_vec())
 }
 
-fn unpack_value<H: AsyncLuaHostSpi>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Vec<Value>> {
+fn unpack_value<H: LuaHost>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Vec<Value>> {
   let table = table_arg(arg_li, 0)?;
   let len = i64::from(table.borrow().length());
   let start = arg_li.get(1).and_then(Value::to_number).unwrap_or(1.0) as i64;
@@ -240,7 +240,7 @@ fn set_meta(arg_li: &[Value]) -> Result<Vec<Value>> {
   Ok(vec![Value::Table(table)])
 }
 
-fn get_meta<H: AsyncLuaHostSpi>(ctx: &Ctx<'_, H>, arg_li: &[Value]) -> Vec<Value> {
+fn get_meta<H: LuaHost>(ctx: &Ctx<'_, H>, arg_li: &[Value]) -> Vec<Value> {
   let meta = match arg(arg_li, 0) {
     Value::Table(table) => table.borrow().meta(),
     Value::Str(_) => ctx.str_meta.clone(),
@@ -257,7 +257,7 @@ fn get_meta<H: AsyncLuaHostSpi>(ctx: &Ctx<'_, H>, arg_li: &[Value]) -> Vec<Value
   vec![meta.map_or(Value::Nil, Value::Table)]
 }
 
-fn pcall<H: AsyncLuaHostSpi>(
+fn pcall<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   arg_li: &[Value],
@@ -280,7 +280,7 @@ fn pcall<H: AsyncLuaHostSpi>(
   }
 }
 
-fn xpcall<H: AsyncLuaHostSpi>(
+fn xpcall<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   arg_li: &[Value],

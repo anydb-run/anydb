@@ -3,12 +3,9 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{
-  DatabaseId, EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlot, RootScope, TenantId,
-};
-use anydb_grpc::{GrpcCompression, GrpcCompressionCfg};
+use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::KvClient;
 pub use anydb_kv::TiKvClient;
-use anydb_kv::{KvClient, PdClient, connect_transport, resolve_keyspace};
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_store::{Result as StoreResult, ValkeyKeyspace, ValkeyStore};
 use hio::{
@@ -18,11 +15,7 @@ use hio::{
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use crate::{
-  error::{Error, Result},
-  server::ValkeyServer,
-  session::ValkeySession,
-};
+use crate::session::ValkeySession;
 
 /// Live connection identity and kill handle tracked per worker core.
 pub(crate) struct ActiveSession {
@@ -102,6 +95,18 @@ impl ActiveSessionTable {
     });
     killed
   }
+
+  /// Number of live connections tracked on this core.
+  #[must_use]
+  pub fn len(&self) -> usize {
+    self.0.borrow().len()
+  }
+
+  /// Whether no connection is tracked on this core.
+  #[must_use]
+  pub fn is_empty(&self) -> bool {
+    self.0.borrow().is_empty()
+  }
 }
 
 /// Resolves whenever either listener shutdown or session kill triggers.
@@ -125,119 +130,22 @@ pub(crate) struct TenantLuaState {
   pub(crate) last_sync_ms: u64,
 }
 
-/// Connection parameters for wiring a real PD/TiKV cluster into [`ValkeyServer`].
-#[derive(Debug, Clone)]
-pub struct ValkeyTikvCfg {
-  /// Configured PD endpoints.
-  pub pd_endpoint_li: Vec<String>,
-  /// Keyspace prefix (or explicit name when `keyspace_id` is unset).
-  pub keyspace: String,
-  /// Optional explicit 24-bit API v2 keyspace id.
-  pub keyspace_id: Option<KeyspaceId>,
-  /// Create the keyspace via PD if it does not yet exist.
-  pub auto_create_keyspace: bool,
-  /// Enable outbound gRPC gzip compression.
-  pub grpc_gzip: bool,
-  /// Gzip level when compression is enabled.
-  pub grpc_gzip_level: u8,
-  /// Minimum outbound message byte length before gzip kicks in.
-  pub grpc_compress_min_byte: usize,
-  /// Maximum decoded gRPC response body size in bytes.
-  pub grpc_max_decode_byte: usize,
-  /// Whether to advertise accepted response compression encodings.
-  pub grpc_accept_encoding: bool,
-}
+/// Key of one cached store: tenant and logical database.
+type StoreKey = (TenantId, DatabaseId);
 
-/// Control-plane and data-plane clients sharing one PD/TiKV transport.
-///
-/// The control plane owns `<prefix>_sys`, so tenant metadata and cluster-wide
-/// `SYS_CONN_LEASE` rows never land in the Valkey data keyspace; the data plane
-/// owns `<prefix>_valkey` and serves store commands and Lua `redis.call`.
-#[derive(Clone)]
-pub struct ValkeyTikvConn {
-  /// Client bound to the `<prefix>_sys` control plane.
-  pub sys_client: TiKvClient,
-  /// Client bound to the `<prefix>_valkey` data plane.
-  pub data_client: TiKvClient,
-  /// Resolved Valkey data keyspace identifier.
-  pub keyspace_id: KeyspaceId,
-  /// Resolved Valkey data keyspace name.
-  pub prefix: String,
-}
-
-/// Connects one real single-core transport and resolves both Valkey keyspaces.
-///
-/// A caller-provided `keyspace_id` selects one explicit keyspace for both
-/// planes; otherwise the control plane resolves `<prefix>_sys` and the data
-/// plane resolves `<prefix>_valkey`.
-///
-/// # Errors
-///
-/// Returns connection, keyspace resolution, or transport initialization errors.
-pub async fn connect_tikv(cfg: &ValkeyTikvCfg) -> Result<ValkeyTikvConn> {
-  if cfg.pd_endpoint_li.is_empty() {
-    return Err(Error::Protocol("pd_endpoint_li must not be empty"));
-  }
-  let pd = PdClient::connect_li(cfg.pd_endpoint_li.clone(), Default::default())
-    .await
-    .map_err(|_| Error::Protocol("valkey PD connection failed"))?;
-  let (sys_scope, data_scope) = match cfg.keyspace_id {
-    Some(id) => (RootScope::Id(id), RootScope::Id(id)),
-    None => {
-      let layout = KeyspaceLayout::new(&cfg.keyspace).map_err(Error::Base)?;
-      let sys_name = layout.sys_name();
-      let data_name = layout.engine_name(EngineKind::Valkey);
-      (
-        RootScope::named(sys_name.as_str()).map_err(Error::Base)?,
-        RootScope::named(data_name.as_str()).map_err(Error::Base)?,
-      )
-    }
-  };
-  let sys_keyspace = resolve_keyspace(&pd, &sys_scope, cfg.auto_create_keyspace)
-    .await
-    .map_err(|_| Error::Protocol("valkey sys keyspace resolution failed"))?;
-  let data_keyspace = resolve_keyspace(&pd, &data_scope, cfg.auto_create_keyspace)
-    .await
-    .map_err(|_| Error::Protocol("valkey keyspace resolution failed"))?;
-  let compression = GrpcCompressionCfg {
-    outbound: if cfg.grpc_gzip {
-      GrpcCompression::gzip(cfg.grpc_gzip_level, cfg.grpc_compress_min_byte)
-    } else {
-      GrpcCompression::None
-    },
-    max_decode_byte_cnt: cfg.grpc_max_decode_byte,
-    accept_encoding: cfg.grpc_accept_encoding,
-  };
-  let transport = connect_transport(Rc::new(pd), compression)
-    .await
-    .map_err(|_| Error::Protocol("valkey TiKV transport failed"))?;
-  transport.register_keyspace(KeyspaceSlot::Sys, sys_keyspace.clone());
-  transport.register_keyspace(
-    KeyspaceSlot::Engine(EngineKind::Valkey),
-    data_keyspace.clone(),
-  );
-  let sys_client = transport.client_for_slot_with(KeyspaceSlot::Sys, sys_keyspace);
-  let data_client = transport.client_for_slot_with(
-    KeyspaceSlot::Engine(EngineKind::Valkey),
-    data_keyspace.clone(),
-  );
-  Ok(ValkeyTikvConn {
-    sys_client,
-    data_client,
-    keyspace_id: data_keyspace.id(),
-    prefix: data_keyspace.name().to_owned(),
-  })
-}
+/// Shared handle of one cached store.
+type StoreHandle<B> = Rc<ValkeyStore<B>>;
 
 /// Per-core store configuration shared by wire commands and Lua `redis.call`.
 ///
 /// The client is a static generic, so the wire and Lua paths call the concrete
 /// backend directly and never dispatch through a storage enum.
 #[derive(Clone)]
-pub(crate) struct ValkeyBackend<B: KvClient = TiKvClient> {
+pub(crate) struct ValkeyBackend<B: KvClient> {
   client: B,
   keyspace: ValkeyKeyspace,
   touched_db: RefCell<HashMap<TenantId, HashSet<u64>>>,
+  store_map: RefCell<HashMap<StoreKey, StoreHandle<B>>>,
 }
 
 impl<B: KvClient> ValkeyBackend<B> {
@@ -247,6 +155,7 @@ impl<B: KvClient> ValkeyBackend<B> {
       client,
       keyspace,
       touched_db: RefCell::new(HashMap::new()),
+      store_map: RefCell::new(HashMap::new()),
     }
   }
 
@@ -282,47 +191,25 @@ impl<B: KvClient> ValkeyBackend<B> {
     li
   }
 
-  /// Opens a [`ValkeyStore`] scoped to `(tenant_id, db_id)`.
-  pub(crate) fn open(&self, tenant_id: TenantId, db_id: DatabaseId) -> StoreResult<ValkeyStore<B>> {
+  /// Returns the long-lived [`ValkeyStore`] of `(tenant_id, db_id)`.
+  ///
+  /// The cache keeps deferred expiry entries and the sampling seed alive across
+  /// commands instead of dropping them with a fresh store on every request.
+  pub(crate) fn open(&self, tenant_id: TenantId, db_id: DatabaseId) -> StoreResult<StoreHandle<B>> {
     self.record_db(tenant_id, db_id);
-    ValkeyStore::new(self.client.clone(), self.keyspace.clone(), tenant_id, db_id)
-  }
-}
-
-impl ValkeyBackend<TiKvClient> {
-  /// Wraps one live TiKV client and keyspace codec.
-  pub(crate) fn tikv(client: TiKvClient, keyspace: ValkeyKeyspace) -> Self {
-    Self::new(client, keyspace)
-  }
-}
-
-impl<B: KvClient> ValkeyServer<B> {
-  /// Attaches any static key-value client scoped to `keyspace`.
-  #[must_use]
-  pub fn with_backend(mut self, client: B, keyspace: ValkeyKeyspace) -> Self {
-    self.backend = Some(ValkeyBackend::new(client, keyspace));
+    if let Some(store) = self.store_map.borrow().get(&(tenant_id, db_id)) {
+      return Ok(Rc::clone(store));
+    }
+    let store = Rc::new(ValkeyStore::new(
+      self.client.clone(),
+      self.keyspace.clone(),
+      tenant_id,
+      db_id,
+    )?);
     self
-  }
-
-  /// Attaches any static key-value client scoped to `keyspace_id` and `prefix`.
-  #[must_use]
-  pub fn with_backend_prefix(self, client: B, keyspace_id: KeyspaceId, prefix: &str) -> Self {
-    self.with_backend(client, ValkeyKeyspace::new(keyspace_id, prefix))
-  }
-
-  /// Shares the active-session table across listeners on the same reactor.
-  #[must_use]
-  pub fn with_shared_active_table(mut self, active: Rc<ActiveSessionTable>) -> Self {
-    self.active = active;
-    self
-  }
-}
-
-impl ValkeyServer<TiKvClient> {
-  /// Attaches a live TiKV client scoped to `keyspace_id` and `prefix`.
-  #[must_use]
-  pub fn with_tikv_prefix(self, client: TiKvClient, keyspace_id: KeyspaceId, prefix: &str) -> Self {
-    let keyspace = ValkeyKeyspace::new(keyspace_id, prefix);
-    self.with_tikv(client, keyspace)
+      .store_map
+      .borrow_mut()
+      .insert((tenant_id, db_id), Rc::clone(&store));
+    Ok(store)
   }
 }

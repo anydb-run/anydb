@@ -10,14 +10,14 @@ use core::{
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, Error as BaseError, TenantId, TimeoutBudget,
+  AuthCredential, DatabaseId, EngineKind, Error as BaseError, KeyspaceId, TenantId, TimeoutBudget,
 };
 use anydb_engine_spi::{
   ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq, IdleParkReq, IdleSessionSpi,
   RawConn, RunOutcome,
 };
 use anydb_kv::{KvClient, TiKvClient};
-use anydb_net::TlsAcceptorSlot;
+use anydb_net::{IoStream, TlsAcceptorSlot};
 use anydb_usage::UsageSender;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::ValkeyKeyspace;
@@ -37,7 +37,7 @@ use crate::{
   server_spi::ValkeyHook,
   session::{OVERLAY_MAX_BYTE, ValkeySession},
   txn::WatchStore,
-  wire::{ValkeyIo, ValkeyWire},
+  wire::ValkeyWire,
 };
 
 const _: () = assert!(size_of::<ValkeyIdle>() <= OVERLAY_MAX_BYTE);
@@ -72,8 +72,8 @@ impl ValkeyConn {
 
 /// Idle Valkey session state kept while a socket rests in the idle pool.
 pub struct ValkeyIdle {
-  /// Live session state; `None` only when dehydration dropped it.
-  pub session: Option<Box<ValkeySession>>,
+  /// Shared live session state; `None` only when dehydration dropped it.
+  pub session: Option<Rc<ValkeySession>>,
   /// Peer address used to rebuild the connection.
   pub peer: Option<SocketAddr>,
   /// RESP dialect captured at dehydration time.
@@ -89,12 +89,12 @@ pub struct ValkeyIdle {
 impl ValkeyIdle {
   /// Wraps one session for idle parking.
   #[must_use]
-  pub fn new(session: Box<ValkeySession>, peer: Option<SocketAddr>, wire_clean: bool) -> Self {
+  pub fn new(session: ValkeySession, peer: Option<SocketAddr>, wire_clean: bool) -> Self {
     let idle_timeout_ms = session.idle_timeout_ms();
     Self {
       version: session.version,
       db_id: session.db_id,
-      session: Some(session),
+      session: Some(Rc::new(session)),
       peer,
       idle_timeout_ms,
       wire_clean,
@@ -117,7 +117,7 @@ impl IdleSessionSpi for ValkeyIdle {
   }
 
   fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
-    let session = self.session.as_mut()?;
+    let session = Rc::get_mut(self.session.as_mut()?)?;
     let payload = session.encode_overlay();
     session.clear_dehydrated();
     Some(DehydratedOverlay {
@@ -127,7 +127,7 @@ impl IdleSessionSpi for ValkeyIdle {
   }
 
   fn rehydrate_overlay(&mut self, _epoch: u64, payload: &[u8]) -> CoreResult<(), BaseError> {
-    let Some(session) = self.session.as_mut() else {
+    let Some(session) = self.session.as_mut().and_then(Rc::get_mut) else {
       return Err(BaseError::Protocol("Valkey idle session state is gone"));
     };
     if payload.is_empty() {
@@ -168,8 +168,8 @@ pub struct ValkeyServer<B: KvClient = TiKvClient> {
   pub(crate) repl: RefCell<ReplPlane>,
   /// Live sessions indexed by `client_id` for `CLIENT KILL`.
   pub(crate) active: Rc<ActiveSessionTable>,
-  /// Optional key-value backend serving store commands and Lua `redis.call`.
-  pub(crate) backend: Option<ValkeyBackend<B>>,
+  /// Key-value backend serving store commands and Lua `redis.call`.
+  pub(crate) backend: ValkeyBackend<B>,
   /// Per-tenant Lua function registries and script caches.
   pub(crate) lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
   /// Per-tenant cached ACL metadata epoch for cross-node sync.
@@ -178,30 +178,50 @@ pub struct ValkeyServer<B: KvClient = TiKvClient> {
   node_id: u64,
   /// Next wire connection identifier.
   conn_id: Cell<u64>,
+  /// Connections accepted by this core since start.
+  total_conn: Cell<u64>,
+  /// Commands processed by this core since start.
+  total_cmd: Cell<u64>,
+  /// Accumulated command CPU time in microseconds.
+  cpu_us: Cell<u64>,
+}
+
+impl<B: KvClient + 'static> ValkeyServer<B> {
+  /// Drains one bounded batch of queued GC versions of `(tenant_id, db_id)`.
+  pub async fn drain_store_gc(&self, tenant_id: TenantId, db_id: DatabaseId, batch: usize) -> bool {
+    let Ok(store) = self.backend.open(tenant_id, db_id) else {
+      return false;
+    };
+    store.drain_gc(batch).await.is_ok()
+  }
 }
 
 impl<B: KvClient> ValkeyServer<B> {
-  /// Builds a server sharing one per-core auth plane.
+  /// Builds a server over one shared auth plane, data client and keyspace.
   #[must_use]
-  pub fn with_auth(auth: ValkeyAuthPlane<B>) -> Self {
-    Self::with_auth_version(auth, RespVersion::Resp2)
+  pub fn new(auth: Rc<ValkeyAuthPlane<B>>, client: B, keyspace: ValkeyKeyspace) -> Self {
+    Self::new_version(auth, client, keyspace, RespVersion::Resp2)
   }
 
-  /// Builds a server sharing one already-shared per-core auth plane.
+  /// Builds a server over one shared auth plane, data client, keyspace id and prefix.
   #[must_use]
-  pub fn from_shared(auth: Rc<ValkeyAuthPlane<B>>) -> Self {
-    Self::from_shared_version(auth, RespVersion::Resp2)
+  pub fn new_prefix(
+    auth: Rc<ValkeyAuthPlane<B>>,
+    client: B,
+    keyspace_id: KeyspaceId,
+    prefix: &str,
+  ) -> Self {
+    Self::new(auth, client, ValkeyKeyspace::new(keyspace_id, prefix))
   }
 
-  /// Builds a server sharing one per-core auth plane and dialect.
+  /// Builds a server over one shared auth plane, data client, keyspace and dialect.
   #[must_use]
-  pub fn with_auth_version(auth: ValkeyAuthPlane<B>, version: RespVersion) -> Self {
-    Self::from_shared_version(Rc::new(auth), version)
-  }
-
-  /// Builds a server sharing an auth plane and starting dialect.
-  #[must_use]
-  pub fn from_shared_version(auth: Rc<ValkeyAuthPlane<B>>, version: RespVersion) -> Self {
+  pub fn new_version(
+    auth: Rc<ValkeyAuthPlane<B>>,
+    client: B,
+    keyspace: ValkeyKeyspace,
+    version: RespVersion,
+  ) -> Self {
     let default_tenant = auth
       .default_tenant()
       .map(|name| LocalHipStr::from(name.to_owned()));
@@ -218,12 +238,57 @@ impl<B: KvClient> ValkeyServer<B> {
       watch: Rc::new(RefCell::new(WatchStore::new())),
       repl: RefCell::new(ReplPlane::new()),
       active: Rc::new(ActiveSessionTable::new()),
-      backend: None,
+      backend: ValkeyBackend::new(client, keyspace),
       lua: Rc::new(RefCell::new(HashMap::new())),
       acl_epoch: AclEpochMap::default(),
       node_id: 0,
       conn_id: Cell::new(0),
+      total_conn: Cell::new(0),
+      total_cmd: Cell::new(0),
+      cpu_us: Cell::new(0),
     }
+  }
+
+  /// Records one accepted connection.
+  pub(crate) fn record_connection(&self) {
+    self.total_conn.set(self.total_conn.get().saturating_add(1));
+  }
+
+  /// Records one processed command and its CPU time.
+  pub(crate) fn record_command(&self, cpu_us: u64) {
+    self.total_cmd.set(self.total_cmd.get().saturating_add(1));
+    self.cpu_us.set(self.cpu_us.get().saturating_add(cpu_us));
+  }
+
+  /// Connections accepted by this core since start.
+  #[inline]
+  pub(crate) fn total_conn(&self) -> u64 {
+    self.total_conn.get()
+  }
+
+  /// Commands processed by this core since start.
+  #[inline]
+  pub(crate) fn total_cmd(&self) -> u64 {
+    self.total_cmd.get()
+  }
+
+  /// Accumulated command CPU time in microseconds.
+  #[inline]
+  pub(crate) fn cpu_us(&self) -> u64 {
+    self.cpu_us.get()
+  }
+
+  /// Live connection count of this core.
+  #[inline]
+  pub(crate) fn live_conn(&self) -> usize {
+    self.active.len()
+  }
+
+  /// Shares the active-session table across listeners of the same reactor.
+  #[must_use]
+  pub fn with_shared_active_table(mut self, active: Rc<ActiveSessionTable>) -> Self {
+    self.active = active;
+    self
   }
 
   /// Dialect this listener advertises in `HELLO`.
@@ -325,6 +390,7 @@ impl<B: KvClient> ValkeyServer<B> {
     if abort.is_aborted() {
       return Err(Error::Base(BaseError::Canceled));
     }
+    self.record_connection();
     let (stream, peer) = match raw {
       RawConn::Tcp(stream, peer) => (stream, Some(peer)),
       RawConn::Uds(_) => return Err(Error::Uds),
@@ -337,11 +403,11 @@ impl<B: KvClient> ValkeyServer<B> {
           .await
           .map_err(|_| Error::Protocol("TLS handshake failed"))?;
         (
-          ValkeyWire::new(ValkeyIo::Tls(tls), peer),
+          ValkeyWire::new(IoStream::Tls(tls), peer),
           captured.map(|host| LocalHipStr::from(String::from(host))),
         )
       }
-      None => (ValkeyWire::new(ValkeyIo::Tcp(stream), peer), None),
+      None => (ValkeyWire::new(IoStream::Tcp(stream), peer), None),
     };
     let client_id = self.next_client_id();
     let mut token = [0_u8; CANCEL_SECRET_BYTE];
@@ -468,12 +534,14 @@ impl<B: KvClient> ValkeyServer<B> {
     }
     let peer = conn.wire.peer();
     let wire_clean = conn.wire.is_clean_idle();
-    let (io, tls) = conn.wire.into_idle();
+    let Ok((io, tls)) = conn.wire.into_idle() else {
+      return RunOutcome::Closed;
+    };
     RunOutcome::Idle(Box::new(IdleParkReq {
       io,
       tls,
       abort,
-      session: ValkeyIdle::new(conn.session, peer, wire_clean),
+      session: ValkeyIdle::new(*conn.session, peer, wire_clean),
       deep_delay_ms: 0,
     }))
   }
@@ -494,14 +562,5 @@ impl<B: KvClient> ValkeyServer<B> {
     let reply_byte = conn.wire.take_tx_byte();
     conn.session.add_usage(reply_byte, 0, 0, 0);
     write.is_ok()
-  }
-}
-
-impl ValkeyServer<TiKvClient> {
-  /// Attaches a live TiKV client so store and Lua commands run against storage.
-  #[must_use]
-  pub fn with_tikv(mut self, client: TiKvClient, keyspace: ValkeyKeyspace) -> Self {
-    self.backend = Some(ValkeyBackend::tikv(client, keyspace));
-    self
   }
 }

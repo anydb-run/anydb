@@ -55,7 +55,9 @@ pub struct ValkeyBootstrapReq<'a> {
 }
 
 /// Derives the deterministic tenant identifier matching PostgreSQL seeding.
-fn seed_tenant_id(name: &str) -> TenantId {
+/// Derives the deterministic tenant identifier of a routing name.
+#[must_use]
+pub fn seed_tenant_id(name: &str) -> TenantId {
   let mut raw = Vec::with_capacity("tenant@".len() + name.len());
   raw.extend_from_slice(b"tenant@");
   raw.extend_from_slice(name.as_bytes());

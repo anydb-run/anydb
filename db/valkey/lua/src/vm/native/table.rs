@@ -7,7 +7,7 @@ use super::{arg, number_arg, string_value, table_arg};
 use crate::{
   Error, Result,
   builtin::Native,
-  host::AsyncLuaHostSpi,
+  host::LuaHost,
   rt::{Key, TableRef, Thread, Value},
   vm::{
     Ctx,
@@ -35,7 +35,7 @@ pub(super) fn install(table: &TableRef) {
 }
 
 /// Dispatches one `table` builtin.
-pub(super) fn invoke<H: AsyncLuaHostSpi>(
+pub(super) fn invoke<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   native: Native,
@@ -58,7 +58,7 @@ pub(super) fn invoke<H: AsyncLuaHostSpi>(
   Ok(Some(out))
 }
 
-fn insert<H: AsyncLuaHostSpi>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Vec<Value>> {
+fn insert<H: LuaHost>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Vec<Value>> {
   let table = table_arg(arg_li, 0)?;
   let len = table.borrow().length();
   let (pos, value) = if arg_li.len() >= 3 {
@@ -78,7 +78,7 @@ fn insert<H: AsyncLuaHostSpi>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<
   Ok(Vec::new())
 }
 
-fn remove<H: AsyncLuaHostSpi>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Vec<Value>> {
+fn remove<H: LuaHost>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Vec<Value>> {
   let table = table_arg(arg_li, 0)?;
   let len = table.borrow().length();
   if len == 0 {
@@ -107,7 +107,7 @@ fn remove<H: AsyncLuaHostSpi>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<
   Ok(vec![value])
 }
 
-fn concat<H: AsyncLuaHostSpi>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Vec<Value>> {
+fn concat<H: LuaHost>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Vec<Value>> {
   let table = table_arg(arg_li, 0)?;
   let sep = arg_li.get(1).and_then(Value::to_bytes).unwrap_or_default();
   let len = table.borrow().length();
@@ -150,7 +150,7 @@ fn max_n(table: &TableRef) -> i64 {
   best
 }
 
-fn less<H: AsyncLuaHostSpi>(
+fn less<H: LuaHost>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   comparator: &Option<Value>,
@@ -164,11 +164,7 @@ fn less<H: AsyncLuaHostSpi>(
   }
 }
 
-fn sort<H: AsyncLuaHostSpi>(
-  thread: &mut Thread,
-  ctx: &mut Ctx<'_, H>,
-  arg_li: &[Value],
-) -> Result<()> {
+fn sort<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<()> {
   let table = table_arg(arg_li, 0)?;
   let len = table.borrow().length();
   let mut item_li = Vec::with_capacity(len as usize);

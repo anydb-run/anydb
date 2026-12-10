@@ -13,7 +13,7 @@ use hipstr::LocalHipStr;
 use itoa::Buffer as ItoaBuffer;
 
 use crate::{
-  acl_category::{CommandCategory, command_category_li},
+  acl_category::{CategorySet, CommandCategory, command_category_li},
   acl_host::{canonical_host, host_match, key_glob_match},
   error::Error,
 };
@@ -67,9 +67,9 @@ struct CommandRule {
 
 impl CommandRule {
   /// Whether this rule matches one command invocation.
-  fn matches(&self, name: &[u8], category_li: &[CommandCategory], sub: Option<&[u8]>) -> bool {
+  fn matches(&self, name: &[u8], category_li: CategorySet, sub: Option<&[u8]>) -> bool {
     match &self.target {
-      CommandTarget::Category(category) => category_li.contains(category),
+      CommandTarget::Category(category) => category_li.contains(*category),
       CommandTarget::Command {
         name: rule_name,
         sub: rule_sub,

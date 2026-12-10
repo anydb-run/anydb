@@ -39,6 +39,10 @@ pub struct EngineFileCfg {
   pub plain_listen: Option<String>,
   /// Dedicated TLS listener address.
   pub tls_listen: Option<String>,
+  /// Largest value stored inline before it moves to the chunk path (Valkey).
+  pub inline_value_max_bytes: Option<usize>,
+  /// Versions reclaimed by one background GC drain (Valkey).
+  pub gc_batch_size: Option<usize>,
 }
 
 /// Nested `.nt` keys of the TiKV client.
@@ -165,6 +169,11 @@ pub struct FileCfg {
   pub cold_store: Option<ColdStoreFileCfg>,
 }
 
+/// Default inline value bound of the Valkey store.
+const DEFAULT_INLINE_VALUE_MAX_BYTE: usize = 1024;
+/// Default versions reclaimed by one Valkey GC drain.
+const DEFAULT_GC_BATCH_SIZE: usize = 256;
+
 /// Resolved listener configuration of one protocol engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineCfg {
@@ -176,6 +185,10 @@ pub struct EngineCfg {
   pub plain_listen: SocketAddr,
   /// Dedicated TLS listener address.
   pub tls_listen: Option<SocketAddr>,
+  /// Largest value stored inline before it moves to the chunk path (Valkey).
+  pub inline_value_max_bytes: usize,
+  /// Versions reclaimed by one background GC drain (Valkey).
+  pub gc_batch_size: usize,
 }
 
 /// Fully resolved daemon configuration.
@@ -530,11 +543,26 @@ fn build_engine_li(matches: &ArgMatches, file: &FileCfg) -> Result<Vec<EngineCfg
       Some(raw) => Some(parse_addr(raw, arg.tls_listen)?),
       None => None,
     };
+    let valkey_cfg = kind == EngineKind::Valkey;
     engine_li.push(EngineCfg {
       kind,
       enabled,
       plain_listen,
       tls_listen,
+      inline_value_max_bytes: if valkey_cfg {
+        section
+          .and_then(|cfg| cfg.inline_value_max_bytes)
+          .unwrap_or(DEFAULT_INLINE_VALUE_MAX_BYTE)
+      } else {
+        0
+      },
+      gc_batch_size: if valkey_cfg {
+        section
+          .and_then(|cfg| cfg.gc_batch_size)
+          .unwrap_or(DEFAULT_GC_BATCH_SIZE)
+      } else {
+        0
+      },
     });
   }
   Ok(engine_li)

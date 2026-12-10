@@ -7,7 +7,7 @@ use super::{arg, number_arg};
 use crate::{
   Error, Result,
   builtin::Native,
-  host::AsyncLuaHostSpi,
+  host::LuaHost,
   rt::{Key, TableRef, Value},
   vm::Ctx,
 };
@@ -55,7 +55,7 @@ pub(super) fn install(table: &TableRef) {
 }
 
 /// Dispatches one `math` builtin.
-pub(super) fn invoke<H: AsyncLuaHostSpi>(
+pub(super) fn invoke<H: LuaHost>(
   ctx: &mut Ctx<'_, H>,
   native: Native,
   arg_li: &[Value],
@@ -129,7 +129,7 @@ pub(super) fn invoke<H: AsyncLuaHostSpi>(
   Ok(Some(out))
 }
 
-fn random<H: AsyncLuaHostSpi>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Value> {
+fn random<H: LuaHost>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Value> {
   let bits = ctx.random_u64();
   let unit = (bits >> 11) as f64 / ((1u64 << 53) as f64);
   let Some(first) = arg_li.first() else {

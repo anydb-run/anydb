@@ -9,7 +9,7 @@ use super::{arg, bytes_arg, string_value};
 use crate::{
   Error, Result,
   builtin::Native,
-  host::AsyncLuaHostSpi,
+  host::LuaHost,
   rt::{Key, Table, TableRef, Value, number_text},
   vm::Ctx,
 };
@@ -37,7 +37,7 @@ pub(super) fn install(table: &TableRef) {
 }
 
 /// Dispatches one `cjson` builtin.
-pub(super) fn invoke<H: AsyncLuaHostSpi>(
+pub(super) fn invoke<H: LuaHost>(
   ctx: &mut Ctx<'_, H>,
   native: Native,
   arg_li: &[Value],
@@ -60,7 +60,7 @@ pub(super) fn invoke<H: AsyncLuaHostSpi>(
   Ok(Some(out))
 }
 
-fn empty_as_array<H: AsyncLuaHostSpi>(ctx: &Ctx<'_, H>) -> bool {
+fn empty_as_array<H: LuaHost>(ctx: &Ctx<'_, H>) -> bool {
   let global = ctx.global();
   let cjson = global
     .borrow()

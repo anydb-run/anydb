@@ -16,7 +16,7 @@ fn mock_server() -> MockServer {
   let keyspace_id = KeyspaceId::new(1).expect("ks");
   let client = MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, "valkey"));
   let keyspace = ValkeyKeyspace::new(keyspace_id, "valkey");
-  MockServer::with_auth(auth_default_nopass()).with_backend(client, keyspace)
+  support::snapshot::server_data(auth_default_nopass(), client, keyspace)
 }
 
 fn auth_default_nopass() -> MockAuthPlane {

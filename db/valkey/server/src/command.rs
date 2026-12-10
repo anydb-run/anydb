@@ -188,7 +188,6 @@ impl<B: KvClient> ValkeyServer<B> {
       }
       return self.cmd_reset(session, out);
     }
-    let started = Instant::now();
     let parsed = Parsed {
       name,
       core,
@@ -196,13 +195,13 @@ impl<B: KvClient> ValkeyServer<B> {
     };
     let control = self.dispatch_command(session, parsed, out, abort).await?;
     let category_li = command_category_li(name);
-    let read_op = u64::from(category_li.contains(&CommandCategory::Read));
+    let read_op = u64::from(category_li.contains(CommandCategory::Read));
     let write_op = u64::from(
-      category_li.contains(&CommandCategory::Write)
-        || category_li.contains(&CommandCategory::Dangerous),
+      category_li.contains(CommandCategory::Write)
+        || category_li.contains(CommandCategory::Dangerous),
     );
-    let cpu_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    session.add_usage(0, read_op, write_op, cpu_us);
+    // CPU time is measured once by the driver around the whole command.
+    session.add_usage(0, read_op, write_op, 0);
     let version = session.version;
     session.pubsub.drain(version, out)?;
     Ok(control)
@@ -317,11 +316,10 @@ impl<B: KvClient> ValkeyServer<B> {
           return Ok(SessionControl::Continue);
         }
         session.select(arg.db);
-        if let Some(backend) = &self.backend {
-          backend
-            .record_db_kv(session.tenant_id(), session.db_id)
-            .await?;
-        }
+        self
+          .backend
+          .record_db_kv(session.tenant_id(), session.db_id)
+          .await?;
         session.in_multi = false;
         session.txn.clear();
         put_ok(out)?;
@@ -589,10 +587,7 @@ impl<B: KvClient> ValkeyServer<B> {
       put_noperm_reply(out, name)?;
       return Ok(SessionControl::Continue);
     }
-    let Some(backend) = &self.backend else {
-      put_err_msg(out, b"unknown command")?;
-      return Ok(SessionControl::Continue);
-    };
+    let backend = &self.backend;
     if !is_db_independent_cmd(name)
       && (!session.policy.allows_db(session.db_id.get())
         || (name.eq_ignore_ascii_case(b"FLUSHALL") && !session.policy.allows_all_dbs()))

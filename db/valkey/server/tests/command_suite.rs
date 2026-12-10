@@ -76,7 +76,7 @@ fn ping_and_select_u64() {
 
 #[test]
 fn auth_supports_user_at_tenant_and_tenant_colon_password() {
-  let server = MockServer::with_auth(auth(&[]));
+  let server = support::snapshot::server_from(auth(&[]));
   let mut session = open_session();
   let (out, control) = run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
   assert_eq!(out, b"+OK\r\n");
@@ -97,7 +97,7 @@ fn auth_supports_user_at_tenant_and_tenant_colon_password() {
 
 #[test]
 fn sni_routes_above_the_tenant_hint() {
-  let server = MockServer::with_auth(auth(&[]));
+  let server = support::snapshot::server_from(auth(&[]));
   let mut session = open_session();
   session.is_tls = true;
   session.sni = Some(LocalHipStr::from("acme.example.com"));
@@ -109,12 +109,16 @@ fn sni_routes_above_the_tenant_hint() {
 
 #[test]
 fn acl_enforces_key_pattern_and_command_category() {
-  let server = MockServer::with_auth(auth(&["~allowed:*", "+@read", "-@dangerous"]));
+  let server = support::snapshot::server_from(auth(&["~allowed:*", "+@read", "-@dangerous"]));
   let mut session = open_session();
   let (out, _) = run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
   assert_eq!(out, b"+OK\r\n");
   let (out, _) = run(&server, &mut session, &["GET", "allowed:1"]);
-  assert!(text(&out).starts_with("-ERR unknown command"));
+  assert!(
+    !text(&out).starts_with("-NOPERM"),
+    "allowed key must pass, got {}",
+    text(&out)
+  );
   let (out, _) = run(&server, &mut session, &["GET", "denied:1"]);
   assert!(text(&out).starts_with("-NOPERM"));
   let (out, _) = run(&server, &mut session, &["SET", "allowed:1", "value"]);
@@ -125,7 +129,7 @@ fn acl_enforces_key_pattern_and_command_category() {
 
 #[test]
 fn acl_administration_command_work() {
-  let server = MockServer::with_auth(auth(&[]));
+  let server = support::snapshot::server_from(auth(&[]));
   let mut session = open_session();
   let (out, _) = run(&server, &mut session, &["ACL", "WHOAMI"]);
   assert!(text(&out).starts_with("-NOAUTH"));
@@ -165,7 +169,11 @@ fn acl_administration_command_work() {
   );
   assert_eq!(out, b"+OK\r\n");
   let (out, _) = run(&server, &mut session, &["GET", "app:1"]);
-  assert!(text(&out).starts_with("-ERR unknown command"));
+  assert!(
+    !text(&out).starts_with("-NOPERM"),
+    "allowed key must pass, got {}",
+    text(&out)
+  );
   let (out, _) = run(&server, &mut session, &["GET", "other:1"]);
   assert!(text(&out).starts_with("-NOPERM"));
   let (out, _) = run(&server, &mut session, &["SET", "app:1", "value"]);

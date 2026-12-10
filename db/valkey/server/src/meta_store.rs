@@ -13,6 +13,7 @@ use ihash::{HashSet, HashSetExt};
 
 use crate::{
   auth::ValkeyAclUser,
+  command_lua::FunctionLoadHost,
   error::{Error, Result},
   meta_codec::{
     ACE_PREFIX, ACU_PREFIX, FNE_PREFIX, FNL_PREFIX, decode_acl_user, encode_acl_user, entry_key,
@@ -46,9 +47,7 @@ impl<B: KvClient> ValkeyServer<B> {
     if abort.is_aborted() {
       return Err(Error::Base(BaseError::Canceled));
     }
-    let Some(backend) = &self.backend else {
-      return Ok(false);
-    };
+    let backend = &self.backend;
     let now = now_ms();
     let (local_epoch, last_sync_ms) = self
       .lua
@@ -71,7 +70,7 @@ impl<B: KvClient> ValkeyServer<B> {
       return Ok(false);
     };
     let mut fresh = FunctionRegistry::new();
-    let mut vm = LuaVm::new();
+    let mut vm = LuaVm::with_host(FunctionLoadHost);
     let mut seen_lib = HashSet::with_capacity(entry_li.len());
     for (lib_name, code) in entry_li {
       if abort.is_aborted() {
@@ -82,6 +81,7 @@ impl<B: KvClient> ValkeyServer<B> {
       }
       let loaded_name = vm
         .function_load_opt(&mut fresh, &code, false, abort)
+        .await
         .map_err(|_| Error::Protocol("corrupt lua library entry in KV"))?;
       if loaded_name != lib_name {
         return Err(Error::Protocol("mismatched lua library name in KV"));
@@ -104,16 +104,7 @@ impl<B: KvClient> ValkeyServer<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> CoreResult<Vec<u8>, LuaError> {
-    if self.backend.is_none() {
-      let mut vm = LuaVm::new();
-      vm.set_timeout(budget);
-      return self.with_tenant_lua_mut(tenant_id, |registry, _| {
-        vm.function_load_opt(registry, code, replace, abort)
-      });
-    }
-    let Some(backend) = &self.backend else {
-      return Err(LuaError::Runtime("storage backend unavailable"));
-    };
+    let backend = &self.backend;
     for _ in 0..META_CAS_MAX_RETRY {
       if let Err(err) = self.sync_func_if_stale(tenant_id, abort, true).await {
         return Err(server_err_to_lua(err));
@@ -124,9 +115,11 @@ impl<B: KvClient> ValkeyServer<B> {
         .get(&tenant_id)
         .map_or(0, |state| state.func_epoch);
       let mut candidate = (*self.registry_rc(tenant_id)).clone();
-      let mut vm = LuaVm::new();
+      let mut vm = LuaVm::with_host(FunctionLoadHost);
       vm.set_timeout(budget);
-      let lib_name = vm.function_load_opt(&mut candidate, code, replace, abort)?;
+      let lib_name = vm
+        .function_load_opt(&mut candidate, code, replace, abort)
+        .await?;
       let item_key = entry_key(FNL_PREFIX, tenant_id, &lib_name);
       let mutation_li = [MutationEntry::put(&item_key, code)];
       match backend
@@ -153,12 +146,7 @@ impl<B: KvClient> ValkeyServer<B> {
     lib_name: &[u8],
     abort: &AbortToken,
   ) -> CoreResult<(), LuaError> {
-    if self.backend.is_none() {
-      return self.with_tenant_lua_mut(tenant_id, |registry, _| registry.delete(lib_name));
-    }
-    let Some(backend) = &self.backend else {
-      return Err(LuaError::Runtime("storage backend unavailable"));
-    };
+    let backend = &self.backend;
     for _ in 0..META_CAS_MAX_RETRY {
       if let Err(err) = self.sync_func_if_stale(tenant_id, abort, true).await {
         return Err(server_err_to_lua(err));
@@ -217,10 +205,7 @@ impl<B: KvClient> ValkeyServer<B> {
 
   /// Atomically flushes all Lua libraries for `tenant_id` in KV before clearing memory.
   pub(crate) async fn apply_function_flush(&self, tenant_id: TenantId) -> Result<()> {
-    let Some(backend) = &self.backend else {
-      self.with_tenant_lua_mut(tenant_id, |registry, _| registry.flush());
-      return Ok(());
-    };
+    let backend = &self.backend;
     let next_epoch = backend
       .cas_clear_entry_li(FNE_PREFIX, FNL_PREFIX, tenant_id)
       .await?;
@@ -244,9 +229,7 @@ impl<B: KvClient> ValkeyServer<B> {
     tenant_name: &str,
     force: bool,
   ) -> Result<bool> {
-    let Some(backend) = &self.backend else {
-      return Ok(false);
-    };
+    let backend = &self.backend;
     let now = now_ms();
     let (local_epoch, last_sync_ms) = self.acl_epoch.epoch_and_last(tenant_id);
     if !force && within_cooldown(last_sync_ms, self.acl_epoch.cooldown_ms(), now) {
@@ -285,12 +268,7 @@ impl<B: KvClient> ValkeyServer<B> {
     user_name: &str,
     clause_li: &[Vec<u8>],
   ) -> Result<()> {
-    if self.backend.is_none() {
-      return self.auth().set_user(tenant_name, user_name, clause_li);
-    }
-    let Some(backend) = &self.backend else {
-      return Err(Error::Protocol("storage backend unavailable"));
-    };
+    let backend = &self.backend;
     for _ in 0..META_CAS_MAX_RETRY {
       self.sync_acl_if_stale(tenant_id, tenant_name, true).await?;
       let (local_epoch, _) = self.acl_epoch.epoch_and_last(tenant_id);
@@ -347,18 +325,7 @@ impl<B: KvClient> ValkeyServer<B> {
     if name_li.is_empty() {
       return Ok(0);
     }
-    if self.backend.is_none() {
-      let mut removed = 0_u64;
-      for name in name_li {
-        if self.auth().del_user(tenant_name, name) {
-          removed = removed.saturating_add(1);
-        }
-      }
-      return Ok(removed);
-    }
-    let Some(backend) = &self.backend else {
-      return Err(Error::Protocol("storage backend unavailable"));
-    };
+    let backend = &self.backend;
     for _ in 0..META_CAS_MAX_RETRY {
       self.sync_acl_if_stale(tenant_id, tenant_name, true).await?;
       let (local_epoch, _) = self.acl_epoch.epoch_and_last(tenant_id);
@@ -410,12 +377,6 @@ impl<B: KvClient> ValkeyServer<B> {
     abort: &AbortToken,
     session_stamp: &mut Option<(TenantId, u64)>,
   ) -> CoreResult<ValkeyAclUser, Error> {
-    if self.backend.is_none() {
-      return self
-        .auth()
-        .resolve_with_host(req, peer_host, timeout, abort)
-        .await;
-    }
     let (tenant_id, tenant_name) = self.auth().resolve_tenant(req, timeout, abort).await?;
     let role_name = req.resolve().role_name;
     let now = now_ms();
@@ -463,7 +424,6 @@ impl<B: KvClient> ValkeyServer<B> {
     ctx: AuthRefreshCtx<'_>,
     session_stamp: &mut Option<(TenantId, u64)>,
   ) -> Option<ValkeyAclUser> {
-    self.backend.as_ref()?;
     let AuthRefreshCtx {
       req,
       peer_host,

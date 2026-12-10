@@ -3,15 +3,21 @@
 use core::str;
 use std::rc::Rc;
 
+use anydb_base::BoundedLru;
 use hio_sync::AbortToken;
-use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  AsyncLuaHostSpi, Error, LuaProto, LuaTable, LuaValue, LuaVm, Result, compile_source,
+  Error, LuaHost, LuaProto, LuaTable, LuaValue, LuaVm, Result, compile_source,
   rt::Value,
   sha1,
-  vm::{call_once, call_once_async, value_internal},
+  vm::{call_once, value_internal},
 };
+
+/// Scripts one core keeps in its bounded `EVALSHA` cache.
+const SCRIPT_CACHE_CAP: usize = 1024;
+
+/// Hash-addressed prototype cache shared by the store and its clones.
+type ScriptLru = BoundedLru<[u8; 20], Rc<LuaProto>>;
 
 /// Return shape of one library load.
 type LibraryLoad = (Vec<u8>, Vec<Registration>);
@@ -26,15 +32,19 @@ pub(crate) struct Registration {
   pub callback: Value,
 }
 
+/// SHA-1 addressed `EVAL`/`EVALSHA` script cache.
+///
+/// One core owns the cache and evicts the least recently used prototype once
+/// the fixed capacity is reached, so a peer can never grow it without bound.
 #[derive(Clone)]
-struct ScriptEntry {
-  proto: Rc<LuaProto>,
+pub struct ScriptStore {
+  entry: Rc<ScriptLru>,
 }
 
-/// SHA-1 addressed `EVAL`/`EVALSHA` script cache.
-#[derive(Clone, Default)]
-pub struct ScriptStore {
-  entry: HashMap<[u8; 20], ScriptEntry>,
+impl Default for ScriptStore {
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 impl ScriptStore {
@@ -42,7 +52,7 @@ impl ScriptStore {
   #[must_use]
   pub fn new() -> Self {
     Self {
-      entry: HashMap::new(),
+      entry: Rc::new(BoundedLru::with_const_cap::<SCRIPT_CACHE_CAP>()),
     }
   }
 
@@ -56,14 +66,14 @@ impl ScriptStore {
   pub fn load(&mut self, src: &[u8]) -> Result<[u8; 20]> {
     let proto = compile_source(src)?;
     let digest = sha1::digest(src);
-    self.entry.insert(digest, ScriptEntry { proto });
+    self.entry.insert(digest, proto);
     Ok(digest)
   }
 
   /// Caches one already compiled script.
   pub fn insert(&mut self, src: &[u8], proto: Rc<LuaProto>) -> [u8; 20] {
     let digest = sha1::digest(src);
-    self.entry.insert(digest, ScriptEntry { proto });
+    self.entry.insert(digest, proto);
     digest
   }
 
@@ -72,7 +82,7 @@ impl ScriptStore {
   pub fn exists(&self, digest_li: &[&[u8]]) -> Vec<bool> {
     digest_li
       .iter()
-      .map(|digest| hex_digest(digest).is_some_and(|digest| self.entry.contains_key(&digest)))
+      .map(|digest| hex_digest(digest).is_some_and(|digest| self.entry.contains(&digest)))
       .collect()
   }
 
@@ -81,11 +91,7 @@ impl ScriptStore {
     let Some(digest) = hex_digest(digest) else {
       return Err(Error::NoScript);
     };
-    self
-      .entry
-      .get(&digest)
-      .map(|entry| Rc::clone(&entry.proto))
-      .ok_or(Error::NoScript)
+    self.entry.get(&digest).ok_or(Error::NoScript)
   }
 
   /// Drops every cached script.
@@ -99,7 +105,7 @@ impl ScriptStore {
   /// This stays synchronous so the caller can drop every `ScriptStore` borrow
   /// before awaiting the script: only the returned prototype is held across
   /// the await point, never the shared cache.
-  pub fn prepare_eval<H: AsyncLuaHostSpi>(
+  pub fn prepare_eval<H: LuaHost>(
     &mut self,
     vm: &mut LuaVm<H>,
     src: &[u8],
@@ -114,7 +120,7 @@ impl ScriptStore {
 
   /// Looks up one cached chunk, seeds `KEYS`/`ARGV` and returns the prepared
   /// prototype without borrowing the cache across the await point.
-  pub fn prepare_evalsha<H: AsyncLuaHostSpi>(
+  pub fn prepare_evalsha<H: LuaHost>(
     &self,
     vm: &mut LuaVm<H>,
     digest: &[u8],
@@ -127,7 +133,7 @@ impl ScriptStore {
   }
 
   /// Compiles, caches and executes one script.
-  pub fn eval<H: AsyncLuaHostSpi>(
+  pub async fn eval<H: LuaHost>(
     &mut self,
     vm: &mut LuaVm<H>,
     src: &[u8],
@@ -136,24 +142,11 @@ impl ScriptStore {
     abort: &AbortToken,
   ) -> Result<LuaValue> {
     let proto = self.prepare_eval(vm, src, key_li, arg_li)?;
-    vm.execute(&proto, abort)
-  }
-
-  /// Compiles, caches and asynchronously executes one script.
-  pub async fn eval_async<H: AsyncLuaHostSpi>(
-    &mut self,
-    vm: &mut LuaVm<H>,
-    src: &[u8],
-    key_li: &[Vec<u8>],
-    arg_li: &[Vec<u8>],
-    abort: &AbortToken,
-  ) -> Result<LuaValue> {
-    let proto = self.prepare_eval(vm, src, key_li, arg_li)?;
-    vm.execute_async(&proto, abort).await
+    vm.execute(&proto, abort).await
   }
 
   /// Executes one cached script by hex digest.
-  pub fn evalsha<H: AsyncLuaHostSpi>(
+  pub async fn evalsha<H: LuaHost>(
     &self,
     vm: &mut LuaVm<H>,
     digest: &[u8],
@@ -162,24 +155,11 @@ impl ScriptStore {
     abort: &AbortToken,
   ) -> Result<LuaValue> {
     let proto = self.prepare_evalsha(vm, digest, key_li, arg_li)?;
-    vm.execute(&proto, abort)
-  }
-
-  /// Asynchronously executes one cached script by hex digest.
-  pub async fn evalsha_async<H: AsyncLuaHostSpi>(
-    &self,
-    vm: &mut LuaVm<H>,
-    digest: &[u8],
-    key_li: &[Vec<u8>],
-    arg_li: &[Vec<u8>],
-    abort: &AbortToken,
-  ) -> Result<LuaValue> {
-    let proto = self.prepare_evalsha(vm, digest, key_li, arg_li)?;
-    vm.execute_async(&proto, abort).await
+    vm.execute(&proto, abort).await
   }
 }
 
-fn seed_arg<H: AsyncLuaHostSpi>(vm: &mut LuaVm<H>, key_li: &[Vec<u8>], arg_li: &[Vec<u8>]) {
+fn seed_arg<H: LuaHost>(vm: &mut LuaVm<H>, key_li: &[Vec<u8>], arg_li: &[Vec<u8>]) {
   vm.set_global("KEYS", array_value(key_li));
   vm.set_global("ARGV", array_value(arg_li));
 }
@@ -343,46 +323,46 @@ impl FunctionRegistry {
   }
 }
 
-impl<H: AsyncLuaHostSpi> LuaVm<H> {
+impl<H: LuaHost> LuaVm<H> {
   /// Loads one function library and returns its registered count.
-  pub fn function_load(
+  pub async fn function_load(
     &mut self,
     registry: &mut FunctionRegistry,
     src: &[u8],
     abort: &AbortToken,
   ) -> Result<usize> {
-    let (_, cnt) = self.load_and_install(registry, src, false, abort)?;
+    let (_, cnt) = self.load_and_install(registry, src, false, abort).await?;
     Ok(cnt)
   }
 
   /// Loads one function library, optionally replacing an existing one, and returns its name.
-  pub fn function_load_opt(
+  pub async fn function_load_opt(
     &mut self,
     registry: &mut FunctionRegistry,
     src: &[u8],
     replace: bool,
     abort: &AbortToken,
   ) -> Result<Vec<u8>> {
-    let (name, _) = self.load_and_install(registry, src, replace, abort)?;
+    let (name, _) = self.load_and_install(registry, src, replace, abort).await?;
     Ok(name)
   }
 
-  fn load_and_install(
+  async fn load_and_install(
     &mut self,
     registry: &mut FunctionRegistry,
     src: &[u8],
     replace: bool,
     abort: &AbortToken,
   ) -> Result<(Vec<u8>, usize)> {
-    let (name, reg_li) = self.load_library(src, abort)?;
+    let (name, reg_li) = self.load_library(src, abort).await?;
     let cnt = reg_li.len();
     registry.install_opt(&name, reg_li, replace)?;
     Ok((name, cnt))
   }
 
-  fn load_library(&mut self, src: &[u8], abort: &AbortToken) -> Result<LibraryLoad> {
+  async fn load_library(&mut self, src: &[u8], abort: &AbortToken) -> Result<LibraryLoad> {
     let (name, body) = split_shebang(src)?;
-    let _value = self.eval(body, abort)?;
+    let _value = self.eval(body, abort).await?;
     let reg_li = self.take_registration();
     Ok((name, reg_li))
   }
@@ -407,8 +387,8 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
     Ok((func.callback.clone(), vec![key_value, arg_value]))
   }
 
-  /// Runs one registered function synchronously.
-  pub fn fcall(
+  /// Runs one registered function.
+  pub async fn fcall(
     &mut self,
     registry: &FunctionRegistry,
     name: &[u8],
@@ -416,19 +396,7 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
     abort: &AbortToken,
   ) -> Result<LuaValue> {
     let (callback, arg_li) = self.prepare_fcall(registry, name, call)?;
-    call_once(self, callback, arg_li, abort)
-  }
-
-  /// Runs one registered function asynchronously.
-  pub async fn fcall_async(
-    &mut self,
-    registry: &FunctionRegistry,
-    name: &[u8],
-    call: FcallArgs<'_>,
-    abort: &AbortToken,
-  ) -> Result<LuaValue> {
-    let (callback, arg_li) = self.prepare_fcall(registry, name, call)?;
-    call_once_async(self, callback, arg_li, abort).await
+    call_once(self, callback, arg_li, abort).await
   }
 }
 

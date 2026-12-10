@@ -10,7 +10,7 @@ use super::{
 use crate::{
   Error, Result,
   builtin::Native,
-  host::AsyncLuaHostSpi,
+  host::LuaHost,
   proto::{is_multi, multi},
   rt::{Frame, RetTarget, Thread, ThreadStatus, Value},
 };
@@ -20,7 +20,7 @@ fn arg(arg_li: &[Value], idx: usize) -> Value {
 }
 
 /// Dispatches one coroutine builtin; `None` means the native is unrelated.
-pub(super) fn invoke<H: AsyncLuaHostSpi>(
+pub(super) fn invoke<H: LuaHost>(
   _thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   native: Native,
@@ -70,7 +70,7 @@ pub(super) fn invoke<H: AsyncLuaHostSpi>(
   }
 }
 
-fn resume<H: AsyncLuaHostSpi>(
+fn resume<H: LuaHost>(
   ctx: &mut Ctx<'_, H>,
   co_rc: &Rc<RefCell<Thread>>,
   arg_li: Vec<Value>,
@@ -102,7 +102,7 @@ fn resume<H: AsyncLuaHostSpi>(
   out
 }
 
-fn resume_active<H: AsyncLuaHostSpi>(
+fn resume_active<H: LuaHost>(
   co: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   arg_li: Vec<Value>,

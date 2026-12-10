@@ -1,5 +1,7 @@
 //! Tenant snapshots and verifier material shared by the Valkey suites.
 
+use std::rc::Rc;
+
 use anydb_base::{
   AuthCredential, EngineKind, KeyspaceId, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso,
 };
@@ -10,6 +12,7 @@ use anydb_tenant::{
   TiKvTenantStore,
 };
 use anydb_valkey_server::{ValkeyAuth, ValkeyAuthPlane, ValkeyServer, ValkeyTenantStore, sha256};
+use anydb_valkey_store::ValkeyKeyspace;
 use hipstr::LocalHipStr;
 
 /// Cluster node identifier of the fixture auth plane.
@@ -45,10 +48,43 @@ pub fn auth_plane(cap: usize) -> MockAuthPlane {
     .expect("auth plane")
 }
 
+/// Builds one fresh mock data client and keyspace under `prefix`.
+#[must_use]
+pub fn data_backend(prefix: &str) -> (MockTiKvClient, ValkeyKeyspace) {
+  let cluster = MockCluster::new();
+  let raw = cluster.add_keyspace(prefix).id.unwrap_or(1).max(1);
+  let keyspace_id = KeyspaceId::new(raw.min(0x00FF_FFFF)).unwrap_or_default();
+  let client = MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, prefix));
+  (client, ValkeyKeyspace::new(keyspace_id, prefix))
+}
+
+/// Builds a server over one auth plane and a fresh mock data keyspace.
+#[must_use]
+pub fn server_from(auth: MockAuthPlane) -> MockServer {
+  server_shared(Rc::new(auth))
+}
+
+/// Builds a server over a shared auth plane and a fresh mock data keyspace.
+#[must_use]
+pub fn server_shared(auth: Rc<MockAuthPlane>) -> MockServer {
+  let (client, keyspace) = data_backend("valkey");
+  ValkeyServer::new(auth, client, keyspace)
+}
+
+/// Builds a server over one auth plane, client and keyspace.
+#[must_use]
+pub fn server_data(
+  auth: MockAuthPlane,
+  client: MockTiKvClient,
+  keyspace: ValkeyKeyspace,
+) -> MockServer {
+  ValkeyServer::new(Rc::new(auth), client, keyspace)
+}
+
 /// Builds a fully initialized server over a fresh per-core auth plane.
 #[must_use]
 pub fn server() -> MockServer {
-  ValkeyServer::with_auth(auth_plane(8))
+  server_from(auth_plane(8))
 }
 
 /// Builds a server whose store commands run against a live mock data keyspace.
@@ -62,7 +98,7 @@ pub fn server_with_store() -> MockServer {
     FIXTURE_CORE_ID,
   )
   .expect("auth plane");
-  shared.attach(ValkeyServer::with_auth(auth), "valkey")
+  shared.attach(Rc::new(auth), "valkey")
 }
 
 /// Routing tenant of the fixture catalog.

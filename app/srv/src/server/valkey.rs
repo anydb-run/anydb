@@ -10,16 +10,16 @@
 //! in-band TLS upgrade frame, so a listener is either plain or encrypted for
 //! its lifetime.
 
-use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc};
+use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc, time::Duration};
 
 use anydb::CoreClusterRuntime;
-use anydb_base::EngineKind;
+use anydb_base::{DatabaseId, EngineKind};
 use anydb_net::{CoreServer, CoreStat as ServerStat, NetListener, Shutdown, TlsMode};
 use anydb_valkey_server::{
   ActiveSessionTable, ValkeyAuth, ValkeyBootstrapReq, ValkeyServer, ValkeyTenantStore,
-  bootstrap_default_valkey, core_cfg,
+  bootstrap_default_valkey, core_cfg, seed_tenant_id,
 };
-use hio::{net::current_net_core, spawn_local};
+use hio::{net::current_net_core, spawn_local, time::sleep};
 
 use super::{ModuleCtx, lease_core_id, tls_acceptor};
 use crate::{
@@ -37,6 +37,8 @@ use crate::{
 const AUTH_TENANT_CAP: usize = 64;
 /// Default tenant seeded for standalone Valkey listeners.
 const DEFAULT_VK_TENANT: &str = "anydb";
+/// Interval between background Valkey store GC drains.
+const GC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Resolved control plane, data plane and storage backend of one scope.
 struct ValkeyPlaneSet {
@@ -155,16 +157,16 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
   let node_id = u64::from(cluster_node_id);
   let lease_slot = lease_core_id(core_id, EngineKind::Valkey)?;
   let runtime = shared_valkey_runtime(scope, cfg, cluster_node_id, lease_slot, stop).await?;
-  let plain_server = attach_planes(build_server(&runtime, node_id), &runtime);
-  let plain_server = if cfg.engine.tls_mode == TlsMode::Require
-    && cfg.engine.tls_cert.is_some()
-    && cfg.engine.tls_key.is_some()
-  {
-    let slot = tls_acceptor(cfg, scope)?;
-    plain_server.with_tls(slot)
-  } else {
-    plain_server
-  };
+  spawn_store_gc(&runtime, engine_cfg.gc_batch_size, node_id, stop);
+  let mut plain_server = build_server(&runtime, node_id);
+  if cfg.engine.tls_mode == TlsMode::Require {
+    if cfg.engine.tls_cert.is_none() || cfg.engine.tls_key.is_none() {
+      return Err(Error::Invalid(String::from(
+        "TLS is required but tls_cert or tls_key is missing",
+      )));
+    }
+    plain_server = plain_server.with_tls(tls_acceptor(cfg, scope)?);
+  }
   handle_li.push(spawn_listener(
     engine_cfg.plain_listen,
     plain_server,
@@ -173,23 +175,38 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
   )?);
   if let Some(addr) = engine_cfg.tls_listen {
     let slot = tls_acceptor(cfg, scope)?;
-    let tls_server = attach_planes(build_server(&runtime, node_id), &runtime).with_tls(slot);
+    let tls_server = build_server(&runtime, node_id).with_tls(slot);
     handle_li.push(spawn_listener(addr, tls_server, stop, stat_li)?);
   }
   Ok(handle_li)
 }
 
-/// Builds one server sharing the scope-local auth plane and active-session registry.
-fn build_server(runtime: &ValkeyRuntime, node_id: u64) -> ValkeyServer {
-  ValkeyServer::from_shared(Rc::clone(&runtime.auth))
-    .with_shared_active_table(Rc::clone(&runtime.active))
-    .with_node_id(node_id)
+/// Spawns the background store GC drain of the default tenant.
+fn spawn_store_gc(runtime: &ValkeyRuntime, batch: usize, node_id: u64, stop: &Shutdown) {
+  let server = build_server(runtime, node_id);
+  let worker_stop = stop.clone();
+  let tenant_id = seed_tenant_id(DEFAULT_VK_TENANT);
+  spawn_local(async move {
+    while !worker_stop.hit() {
+      let _ = server
+        .drain_store_gc(tenant_id, DatabaseId::new(0), batch)
+        .await;
+      sleep(GC_INTERVAL).await;
+    }
+  });
 }
 
-/// Attaches the resolved data plane to `server`.
-fn attach_planes(server: ValkeyServer, runtime: &ValkeyRuntime) -> ValkeyServer {
+/// Builds one server sharing the scope-local auth plane and active-session registry.
+fn build_server(runtime: &ValkeyRuntime, node_id: u64) -> ValkeyServer {
   let data = &runtime.data;
-  server.with_tikv_prefix(data.client.clone(), data.keyspace_id, &data.prefix)
+  ValkeyServer::new_prefix(
+    Rc::clone(&runtime.auth),
+    data.client.clone(),
+    data.keyspace_id,
+    &data.prefix,
+  )
+  .with_shared_active_table(Rc::clone(&runtime.active))
+  .with_node_id(node_id)
 }
 
 /// Serves one bound Valkey listener until shutdown.

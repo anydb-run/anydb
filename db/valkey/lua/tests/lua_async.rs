@@ -6,7 +6,7 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_valkey_lua::{AsyncLuaHostSpi, LuaValue, LuaVm, Result, compile_source};
+use anydb_valkey_lua::{LuaHost, LuaValue, LuaVm, Result, compile_source};
 use hio_sync::AbortSource;
 
 /// Future that reports `Pending` once and then completes.
@@ -31,7 +31,7 @@ struct SlowHost {
   call_cnt: usize,
 }
 
-impl AsyncLuaHostSpi for SlowHost {
+impl LuaHost for SlowHost {
   fn call(
     &mut self,
     _cmd: &[u8],
@@ -74,7 +74,7 @@ fn async_execution_suspends_on_host_calls() {
   let abort = source.token();
   let mut vm = LuaVm::with_host(SlowHost::default());
   {
-    let mut future = pin!(vm.execute_async(&proto, &abort));
+    let mut future = pin!(vm.execute(&proto, &abort));
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
     assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
@@ -89,13 +89,13 @@ fn async_execution_suspends_on_host_calls() {
 }
 
 #[test]
-fn sync_execution_drives_ready_host_futures() {
+fn single_driver_completes_ready_host_futures() {
   let proto = compile_source(b"local x = redis.call('PING') return x").expect("compile");
   let source = AbortSource::new();
   let abort = source.token();
   let mut vm = LuaVm::with_host(SlowHost::default());
   assert_eq!(
-    vm.execute(&proto, &abort).expect("sync eval"),
+    block_on(vm.execute(&proto, &abort)).expect("single driver"),
     LuaValue::Number(42.0)
   );
 }
@@ -107,6 +107,32 @@ fn async_execution_honors_abort_and_timeout() {
   let source = AbortSource::new();
   source.abort();
   let abort = source.token();
-  let mut vm = LuaVm::with_budget(1_000_000);
-  assert!(block_on(vm.execute_async(&proto, &abort)).is_err());
+  let mut vm = LuaVm::with_host_budget(NullHost, 1_000_000);
+  assert!(block_on(vm.execute(&proto, &abort)).is_err());
+}
+
+use core::future::ready as shim_ready;
+
+use anydb_valkey_lua::Error as ShimLuaError;
+
+struct NullHost;
+
+impl LuaHost for NullHost {
+  fn call(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl Future<Output = Result<LuaValue>> + '_ {
+    shim_ready(Err(ShimLuaError::Runtime("redis.call is not available")))
+  }
+
+  fn pcall(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl Future<Output = Result<LuaValue>> + '_ {
+    shim_ready(Err(ShimLuaError::Runtime("redis.pcall is not available")))
+  }
+
+  fn log(&mut self, _level: i32, _msg: &[u8]) {}
 }
