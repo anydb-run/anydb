@@ -337,6 +337,11 @@ impl EngineCtx {
     entry.epoch = entry.epoch.max(epoch);
     entry.applied_inv_gen = Some(start_inv_gen);
     entry.exist_ts = entry.exist_ts.max(loaded.read_ts);
+    if loaded.read_ts > entry.dropped_ts {
+      // This snapshot was read after the known drop, so it is a live
+      // generation again; it must not stay a trim-eligible tombstone.
+      entry.dropped_ts = Tso::ZERO;
+    }
     entry.loaded = entry.inv_gen == start_inv_gen;
   }
 
@@ -430,11 +435,11 @@ impl EngineCtx {
   /// module state of that generation must not leak into the recreated database,
   /// while `exist_ts` is preserved so the delayed drop stays causally older.
   pub(crate) fn evict_stale_db_gen(&self, tenant_id: TenantId, db_id: DatabaseId) {
-    if !self.db_loaded(tenant_id, db_id)
-      && self.dir.borrow().database_meta(tenant_id, db_id).is_none()
-    {
-      return;
-    }
+    // A recreated database must not inherit a cached descriptor, name hint or
+    // resident object of the previous generation, even when the local
+    // directory never observed that generation. The eviction always runs, so
+    // the L1 cache is cleared as well, while `exist_ts` is preserved so the
+    // delayed drop stays causally older than the recreation.
     self.evict_db_scope_inner(tenant_id, db_id, Tso::ZERO, true);
   }
 
@@ -446,6 +451,9 @@ impl EngineCtx {
     drop_ts: Tso,
     keep_exist: bool,
   ) {
+    // The L1 table cache and its name hints still hold descriptors of the
+    // evicted generation; a recreated database must start from empty state.
+    self.catalog.cache().remove_db(tenant_id.get(), db_id.get());
     let table_id_li = self.dir.borrow().table_id_li(tenant_id, db_id);
     self.dir.borrow_mut().evict_db(tenant_id, db_id);
     self.acl.borrow_mut().clear_db(tenant_id, db_id);
@@ -493,7 +501,7 @@ impl EngineCtx {
       .db_state
       .borrow()
       .values()
-      .filter(|state| !state.loaded && state.dropped_ts > Tso::ZERO)
+      .filter(|state| !state.loaded && state.exist_ts == Tso::ZERO && state.dropped_ts > Tso::ZERO)
       .count()
   }
 
@@ -501,6 +509,9 @@ impl EngineCtx {
   ///
   /// Recent tombstones keep the causal fence for a delayed `DatabaseDropped`;
   /// only the oldest inactive entries are dropped once the map exceeds its cap.
+  /// A database that was recreated after a drop keeps a non-zero `exist_ts`
+  /// and is a live generation, not a pure tombstone, so a stale `loaded` flag
+  /// alone must never make it trim-eligible.
   fn trim_db_tombstone(&self) {
     let mut state = self.db_state.borrow_mut();
     if state.len() <= DB_TOMBSTONE_CAP {
@@ -508,7 +519,7 @@ impl EngineCtx {
     }
     let mut tomb_li: Vec<DbTomb> = state
       .iter()
-      .filter(|(_, item)| !item.loaded && item.dropped_ts > Tso::ZERO)
+      .filter(|(_, item)| !item.loaded && item.exist_ts == Tso::ZERO && item.dropped_ts > Tso::ZERO)
       .map(|(key, item)| (*key, item.dropped_ts))
       .collect();
     if tomb_li.is_empty() {

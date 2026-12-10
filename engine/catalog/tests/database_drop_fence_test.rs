@@ -1,7 +1,12 @@
 //! Database deletion must never erase a same-name database recreated while the
 //! tail of the previous deletion is still sweeping child rows.
 
-use std::{cell::Cell, error, rc::Rc, time::Instant};
+use std::{
+  cell::{Cell, RefCell},
+  error,
+  rc::Rc,
+  time::Instant,
+};
 
 use anydb_base::{
   ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
@@ -9,11 +14,11 @@ use anydb_base::{
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, DatabaseMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, MetaObject,
-  ReplicaIdentity, TableExtList, TableMeta, db_key,
+  ReplicaIdentity, TableExtList, TableMeta, db_key, schema_key,
 };
 use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult,
-  MockCluster, MockTiKvClient, Route, ScanReq,
+  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
+  MockCluster, MockTiKvClient, MutOp, Route, ScanReq,
   rpc::{
     BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
     CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
@@ -23,28 +28,70 @@ use anydb_kv::{
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 
-/// Mock client whose first read of one key reports the key as absent.
-///
-/// It models the delete path reading the database row at a snapshot taken
-/// before a concurrent same-name recreation committed.
-struct StaleReadClient {
-  inner: MockTiKvClient,
-  armed: Rc<Cell<bool>>,
-  probe: Vec<u8>,
+/// One same-name generation registered while the tail of the previous deletion
+/// is still sweeping.
+struct RecreatePlan {
+  catalog: Catalog<MockTiKvClient>,
+  tenant_id: TenantId,
+  meta: DatabaseMeta,
+  schema: MetaObject,
+  table: TableMeta,
 }
 
-impl Clone for StaleReadClient {
+/// Mock client that injects the storage-visible effects of the races the
+/// deletion path must survive.
+///
+/// A pre-clean round commits a `WriteType::Lock` record on the descriptor row,
+/// so a delete transaction that snapshots before that commit fails with
+/// `WriteConflict` exactly like real TiKV. The optional recreation models a
+/// same-name database committed inside the first tail-sweep scan.
+struct FaultClient {
+  inner: MockTiKvClient,
+  probe: Vec<u8>,
+  stale_armed: Rc<Cell<bool>>,
+  lock_commit_ts: Rc<Cell<u64>>,
+  lock_start_ts: Rc<Cell<u64>>,
+  delete_start_ts: Rc<Cell<u64>>,
+  tail_armed: Rc<Cell<bool>>,
+  recreate: Rc<RefCell<Option<RecreatePlan>>>,
+  tail_pair_li: Rc<RefCell<Option<PairLi>>>,
+}
+
+impl Clone for FaultClient {
   fn clone(&self) -> Self {
     Self {
       inner: self.inner.clone(),
-      armed: Rc::clone(&self.armed),
       probe: self.probe.clone(),
+      stale_armed: Rc::clone(&self.stale_armed),
+      lock_commit_ts: Rc::clone(&self.lock_commit_ts),
+      lock_start_ts: Rc::clone(&self.lock_start_ts),
+      delete_start_ts: Rc::clone(&self.delete_start_ts),
+      tail_armed: Rc::clone(&self.tail_armed),
+      recreate: Rc::clone(&self.recreate),
+      tail_pair_li: Rc::clone(&self.tail_pair_li),
     }
   }
 }
 
-impl KvIdentity for StaleReadClient {
+impl FaultClient {
+  fn new(inner: MockTiKvClient, probe: Vec<u8>) -> Self {
+    Self {
+      inner,
+      probe,
+      stale_armed: Rc::new(Cell::new(false)),
+      lock_commit_ts: Rc::new(Cell::new(0)),
+      lock_start_ts: Rc::new(Cell::new(0)),
+      delete_start_ts: Rc::new(Cell::new(0)),
+      tail_armed: Rc::new(Cell::new(false)),
+      recreate: Rc::new(RefCell::new(None)),
+      tail_pair_li: Rc::new(RefCell::new(None)),
+    }
+  }
+}
+
+impl KvIdentity for FaultClient {
   fn keyspace(&self) -> &KeyspaceCodec {
     self.inner.keyspace()
   }
@@ -54,13 +101,13 @@ impl KvIdentity for StaleReadClient {
   }
 }
 
-impl KvClient for StaleReadClient {
+impl KvClient for FaultClient {
   async fn tso(&self) -> KvResult<u64> {
     self.inner.tso().await
   }
 
   async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    let hit = self.armed.replace(false)
+    let hit = self.stale_armed.replace(false)
       && req
         .key_li
         .iter()
@@ -72,6 +119,31 @@ impl KvClient for StaleReadClient {
   }
 
   async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    if self.tail_armed.replace(false) {
+      let plan = self.recreate.borrow_mut().take();
+      if let Some(plan) = plan {
+        let budget = TimeoutBudget::empty();
+        plan
+          .catalog
+          .register_database(plan.tenant_id, &plan.meta, None, budget)
+          .await
+          .map_err(|_| KvError::RegionError("tail recreation failed"))?;
+        plan
+          .catalog
+          .put_schema(&plan.schema, budget)
+          .await
+          .map_err(|_| KvError::RegionError("tail recreation failed"))?;
+        plan
+          .catalog
+          .register_table_with_ext(&plan.table, 1, &TableExtList::default(), budget)
+          .await
+          .map_err(|_| KvError::RegionError("tail recreation failed"))?;
+      }
+      let pair_li = self.tail_pair_li.borrow_mut().take();
+      if let Some(pair_li) = pair_li {
+        return Ok(pair_li);
+      }
+    }
     self.inner.scan(req).await
   }
 
@@ -118,12 +190,54 @@ impl KvClient for StaleReadClient {
   }
 }
 
-impl KvTxnRpc for StaleReadClient {
+impl KvTxnRpc for FaultClient {
   async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
+    let mut has_lock = false;
+    let mut has_delete = false;
+    for entry in req.mutation_li.iter() {
+      if entry.key.as_slice() != self.probe.as_slice() {
+        continue;
+      }
+      match entry.op {
+        MutOp::Lock => has_lock = true,
+        MutOp::Delete => has_delete = true,
+        MutOp::Put | MutOp::SharedLock => {}
+      }
+    }
+    if has_delete {
+      // The pre-clean round committed a lock record on the descriptor row at a
+      // newer timestamp than this transaction's snapshot, so TiKV rejects the
+      // delete with a write conflict.
+      let lock_commit_ts = self.lock_commit_ts.get();
+      if lock_commit_ts != 0 && req.start_ts < lock_commit_ts {
+        return Err(KvError::Conflict);
+      }
+      self.delete_start_ts.set(req.start_ts);
+    }
+    if has_lock {
+      self.lock_start_ts.set(req.start_ts);
+    }
+    let resp = self.inner.prewrite(req).await?;
+    // A one-phase prewrite commits without a separate `Commit` RPC, so the
+    // committed timestamp is reported on the prewrite response.
+    if resp.one_pc_commit_ts != 0 {
+      if has_lock {
+        self.lock_commit_ts.set(resp.one_pc_commit_ts);
+      }
+      if has_delete {
+        self.tail_armed.set(true);
+      }
+    }
+    Ok(resp)
   }
 
   async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
+    if req.start_ts == self.lock_start_ts.get() {
+      self.lock_commit_ts.set(req.commit_ts);
+    }
+    if self.delete_start_ts.get() != 0 && req.start_ts == self.delete_start_ts.get() {
+      self.tail_armed.set(true);
+    }
     self.inner.commit(req).await
   }
 
@@ -195,13 +309,13 @@ fn public_schema(tenant_id: TenantId, db_id: DatabaseId) -> MetaObject {
   }
 }
 
-fn table_meta(tenant_id: TenantId, db_id: DatabaseId) -> TableMeta {
+fn table_meta(tenant_id: TenantId, db_id: DatabaseId, table_id: u64, name: &str) -> TableMeta {
   TableMeta {
     tenant_id,
     db_id,
     schema_id: SchemaId::new(1),
-    table_id: TableId::new(4),
-    name: "t".into(),
+    table_id: TableId::new(table_id),
+    name: name.into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: FIRST_USER_PHYS_TABLE_ID,
     scope_id: None,
@@ -223,18 +337,69 @@ fn table_meta(tenant_id: TenantId, db_id: DatabaseId) -> TableMeta {
 }
 
 #[test]
+fn non_empty_drop_snapshots_after_its_own_preclean_locks() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let tenant_id = TenantId::new(1);
+    let db_id = DatabaseId::new(2);
+    let inner = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let client = FaultClient::new(inner, db_key(tenant_id.get(), db_id.get()));
+    let lock_commit_ts = Rc::clone(&client.lock_commit_ts);
+    let delete_start_ts = Rc::clone(&client.delete_start_ts);
+    let catalog = Catalog::new(client)?;
+    let budget = TimeoutBudget::empty();
+    catalog
+      .register_database(tenant_id, &database_meta(db_id), None, budget)
+      .await?;
+    catalog
+      .register_schema(&public_schema(tenant_id, db_id), budget)
+      .await?;
+    catalog
+      .register_table_with_ext(&table_meta(tenant_id, db_id, 4, "t"), 1, &TableExtList::default(), budget)
+      .await?;
+
+    // The descriptor row is present, so the pre-clean sweep commits lock
+    // records on it before the descriptor transaction runs.
+    catalog.delete_database_ts(tenant_id, db_id, budget).await?;
+
+    let lock_ts = lock_commit_ts.get();
+    let delete_ts = delete_start_ts.get();
+    assert!(lock_ts > 0, "the non-empty sweep must have committed a lock");
+    assert!(
+      delete_ts > lock_ts,
+      "the descriptor delete must snapshot after the pre-clean lock commit ({delete_ts} <= {lock_ts})"
+    );
+    assert!(
+      catalog
+        .get_database(tenant_id, db_id, budget)
+        .await?
+        .is_none(),
+      "the descriptor must be gone after the drop"
+    );
+    assert!(catalog
+      .list_schema_li(tenant_id, db_id, budget)
+      .await?
+      .is_empty());
+    assert!(catalog
+      .list_table_with_ext_li(tenant_id, db_id, budget)
+      .await?
+      .is_empty());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn tail_sweep_stops_when_the_database_reappears() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let armed = Rc::new(Cell::new(false));
     let tenant_id = TenantId::new(1);
     let db_id = DatabaseId::new(2);
-    let client = StaleReadClient {
-      inner: MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
-      armed: Rc::clone(&armed),
-      probe: db_key(tenant_id.get(), db_id.get()),
-    };
+    let inner = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let client = FaultClient::new(inner, db_key(tenant_id.get(), db_id.get()));
+    let armed = Rc::clone(&client.stale_armed);
     let catalog = Catalog::new(client)?;
     let budget = TimeoutBudget::empty();
     catalog
@@ -245,7 +410,7 @@ fn tail_sweep_stops_when_the_database_reappears() -> TestResult {
       .await?;
     catalog
       .register_table_with_ext(
-        &table_meta(tenant_id, db_id),
+        &table_meta(tenant_id, db_id, 4, "t"),
         1,
         &TableExtList::default(),
         budget,
@@ -284,6 +449,83 @@ fn tail_sweep_stops_when_the_database_reappears() -> TestResult {
         .len(),
       1,
       "recreated table must not be swept"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn tail_sweep_conflicts_with_a_concurrent_registration() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let tenant_id = TenantId::new(1);
+    let db_id = DatabaseId::new(2);
+    let inner = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let client = FaultClient::new(inner.clone(), db_key(tenant_id.get(), db_id.get()));
+    let recreate = Rc::clone(&client.recreate);
+    let tail_pair_li = Rc::clone(&client.tail_pair_li);
+    let catalog = Catalog::new(client)?;
+    let budget = TimeoutBudget::empty();
+    catalog
+      .register_database(tenant_id, &database_meta(db_id), None, budget)
+      .await?;
+    catalog
+      .register_schema(&public_schema(tenant_id, db_id), budget)
+      .await?;
+    catalog
+      .register_table_with_ext(
+        &table_meta(tenant_id, db_id, 4, "t"),
+        1,
+        &TableExtList::default(),
+        budget,
+      )
+      .await?;
+
+    // The tail sweep scans a descriptor key left over from the old generation
+    // while a same-name database commits; the fence conflict must stop the
+    // sweep before the shared schema key is removed.
+    *recreate.borrow_mut() = Some(RecreatePlan {
+      catalog: Catalog::new(inner)?,
+      tenant_id,
+      meta: database_meta(db_id),
+      schema: public_schema(tenant_id, db_id),
+      table: table_meta(tenant_id, db_id, 4, "t"),
+    });
+    *tail_pair_li.borrow_mut() = Some(vec![(
+      schema_key(tenant_id.get(), db_id.get(), SchemaId::new(1).get()),
+      Vec::new(),
+    )]);
+
+    let drop_ts = catalog.delete_database_ts(tenant_id, db_id, budget).await?;
+    assert!(drop_ts.get() > 0);
+    assert!(
+      recreate.borrow().is_none(),
+      "the tail sweep must have observed the concurrent registration"
+    );
+    assert!(
+      catalog
+        .get_database(tenant_id, db_id, budget)
+        .await?
+        .is_some(),
+      "the concurrently registered database row must survive"
+    );
+    assert_eq!(
+      catalog
+        .list_schema_li(tenant_id, db_id, budget)
+        .await?
+        .len(),
+      1,
+      "the concurrently registered public schema must survive the tail sweep"
+    );
+    assert_eq!(
+      catalog
+        .list_table_with_ext_li(tenant_id, db_id, budget)
+        .await?
+        .len(),
+      1,
+      "the concurrently registered table must survive the tail sweep"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
