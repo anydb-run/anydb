@@ -274,11 +274,11 @@ impl<B: KvClient> EngineCtx<B> {
       };
       let pid = u32::try_from(request.pid).unwrap_or(0);
       if pid != 0 && pid != node_pid && self.cancel_map.borrow().contains_key(&pid) {
-        let _ = self.cancel_backend_with(request.pid, reason);
+        self.cancel_backend_with(pid, reason);
         continue;
       }
       if pid == node_pid {
-        let _ = self.cancel_backend_with(request.pid, reason);
+        self.cancel_backend_with(pid, reason);
       }
       let signal = CancelSignal {
         origin_id: self.advisory_origin(),
@@ -319,26 +319,11 @@ impl<B: KvClient> EngineCtx<B> {
     activity: SessionActivity,
     abort: Rc<AbortSource>,
   ) {
-    self.register_session_secret(pid, activity, abort, None);
-  }
-
-  /// Registers one local backend with the wire secret a remote cancel signal
-  /// must present.
-  pub(crate) fn register_session_secret(
-    &self,
-    pid: u32,
-    activity: SessionActivity,
-    abort: Rc<AbortSource>,
-    wire_secret: Option<Vec<u8>>,
-  ) {
     self.activity_map.borrow_mut().insert(pid, activity);
-    self.cancel_map.borrow_mut().insert(
-      pid,
-      CancelReg {
-        source: abort,
-        wire_secret,
-      },
-    );
+    self
+      .cancel_map
+      .borrow_mut()
+      .insert(pid, CancelReg { source: abort });
   }
 
   /// Removes one local backend from the activity view and cancel routing.
@@ -377,33 +362,39 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Aborts one local backend, or every local backend for this node's pid.
-  pub fn cancel_backend(&self, pid: i32) -> bool {
+  pub fn cancel_backend(&self, pid: u32) -> bool {
     self.cancel_backend_with(pid, CancelReason::Cancel)
   }
 
-  /// Aborts one local backend and records why the signal was delivered.
-  pub(crate) fn cancel_backend_with(&self, pid: i32, reason: CancelReason) -> bool {
-    let Ok(pid) = u32::try_from(pid) else {
-      return false;
-    };
-    let hook = self.local_abort_hook.borrow().clone();
-    if pid == u32::try_from(self.node_pid()).unwrap_or(0) {
-      let pid_li: Vec<u32> = self.cancel_map.borrow().keys().copied().collect();
-      let mut reason_map = self.cancel_reason_map.borrow_mut();
+  /// Aborts every local backend of this node and returns the affected pids.
+  pub(crate) fn cancel_node_backends(&self, reason: CancelReason) -> Vec<u32> {
+    let pid_li: Vec<u32> = self.cancel_map.borrow().keys().copied().collect();
+    if pid_li.is_empty() {
+      return pid_li;
+    }
+    let mut reason_map = self.cancel_reason_map.borrow_mut();
+    for &local_pid in &pid_li {
+      reason_map.insert(local_pid, reason);
+    }
+    drop(reason_map);
+    for reg in self.cancel_map.borrow().values() {
+      reg.source.abort();
+    }
+    if let Some(hook) = self.local_abort_hook.borrow().clone() {
       for &local_pid in &pid_li {
-        reason_map.insert(local_pid, reason);
+        hook(local_pid);
       }
-      drop(reason_map);
-      for reg in self.cancel_map.borrow().values() {
-        reg.source.abort();
-      }
-      if let Some(hook) = hook {
-        for local_pid in pid_li {
-          hook(local_pid);
-        }
-      }
+    }
+    pid_li
+  }
+
+  /// Aborts one local backend and records why the signal was delivered.
+  pub(crate) fn cancel_backend_with(&self, pid: u32, reason: CancelReason) -> bool {
+    if pid == u32::try_from(self.node_pid()).unwrap_or(0) {
+      self.cancel_node_backends(reason);
       return true;
     }
+    let hook = self.local_abort_hook.borrow().clone();
     let Some(source) = self
       .cancel_map
       .borrow()

@@ -17,6 +17,7 @@ use hio::{
 };
 
 use super::*;
+use crate::cancel::CancelMatch;
 
 /// Negotiated connection of one active PostgreSQL session.
 type PgConn<S, R> = SessionSeed<S, R>;
@@ -62,12 +63,12 @@ where
         if !self.server.route_cancel(&req)
           && let Some(target) = self.server.remote_cancel_node(&req)
           && self.server.cancel_rate_allow(source)
-          && let Err(err) = self
-            .server
-            .forward_cancel(target, req.pid, req.secret_slice())
-            .await
         {
-          log::debug!("anydb_pg_server: cross-node cancel forward failed: {err:?}");
+          self
+            .server
+            .forward_cancel(target, &req)
+            .await
+            .map_err(to_base)?;
         }
         Ok(HandshakeOutcome::Cancel)
       }
@@ -180,7 +181,8 @@ where
     let Ok(pid) = u32::try_from(id) else {
       return false;
     };
-    CancelReq::new(pid, secret).is_some_and(|req| self.server.dispatch_cancel(&req))
+    CancelReq::new(pid, secret)
+      .is_some_and(|req| self.server.dispatch_cancel(&req) != CancelMatch::Miss)
   }
 }
 
