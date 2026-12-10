@@ -291,8 +291,24 @@ where
     K: StdBorrow<Q>,
     Q: Hash + Eq + ?Sized,
   {
-    let (idx, hash) = self.find_hashed(key)?;
-    self.remove_at_hashed(idx, hash)
+    let hash = Self::hash_of(key);
+    // Borrow the slots separately so the predicate and the table entry borrow
+    // disjoint fields of the state.
+    let slot_li = &self.slot_li;
+    let entry = self
+      .index
+      .find_entry(hash, |&idx| {
+        slot_li
+          .get(idx as usize)
+          .and_then(Slot::key)
+          .is_some_and(|stored| StdBorrow::borrow(stored) == key)
+      })
+      .ok()?;
+    let (idx, _) = entry.remove();
+    self.unlink(idx);
+    let pair = self.take_occupied(idx)?;
+    self.release_slot(idx);
+    Some(pair)
   }
 
   /// Releases every backing container once no entry remains.

@@ -26,6 +26,7 @@ use hio::{
   time::{sleep, timeout_at},
   try_register_reclaim, unregister_reclaim,
 };
+use hio_trait::ErrorKind;
 pub use outcome::{IdleResume, IdleSweep, IdleTake};
 
 use self::arena::{DeepArena, DeepOverlay};
@@ -212,15 +213,8 @@ impl<S: IdleSessionSpi> Drop for IdleConnPool<S> {
 
 /// Protocol-agnostic per-core three-tier idle connection pool.
 pub struct IdleConnPool<S: IdleSessionSpi> {
-  /// Parked sockets with inline [`IdleSlot<S>`] metadata.
-  set: IdleTcpSet<IdleSlot<S>>,
-  /// Throwaway watch set used to prove a socket is detachable before it parks.
-  ///
-  /// A cancelled readiness request keeps a driver reference on its descriptor
-  /// until the reactor retires it. Parking reports that transient state as
-  /// `WouldBlock`, and the real set destroys the session metadata on failure,
-  /// so the probe parks and unparks the transport in this side set first.
-  probe: IdleTcpSet,
+  /// Parked sockets whose metadata a settled park fills in after detaching.
+  set: IdleTcpSet<Option<IdleSlot<S>>>,
   /// Live keys in `set`, enabling linear coarse sweeps and O(1) swap-remove.
   key_li: Vec<IdleKey>,
   /// Reusable scratch event buffer for [`IdleTcpSet::wait_ready`].
@@ -268,12 +262,10 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     stat: CoreStat,
   ) -> Result<Self> {
     let set = idle_set_with()?;
-    let probe = idle_set_with()?;
     let reclaim = Rc::new(ReclaimTick::new(wake, stat));
     let start = Instant::now();
     Ok(Self {
       set,
-      probe,
       key_li: Vec::new(),
       event_li: vec![
         IdleEvent {
@@ -312,25 +304,35 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
 
   /// Parks one connection only after its transport is provably detachable.
   ///
-  /// A session that just cancelled a readiness wait still holds a driver
-  /// reference on the descriptor until the reactor harvests the cancellation.
-  /// Parking in that window fails and discards the dehydrated session, so the
-  /// transport is first parked and unparked in a throwaway watch set; a failure
-  /// keeps the request intact for the next probe instead of losing it.
+  /// A cancelled readiness wait keeps a driver reference on the descriptor
+  /// until the reactor retires it; only that `WouldBlock` is retried.
   ///
   /// # Errors
   ///
   /// Returns [`Error::IdleWouldBlock`] when the transport stays busy for every
-  /// probe, or a driver error from the real park.
+  /// probe, or a driver error when the socket cannot join the idle set.
   pub async fn park_settled(&mut self, id: u64, mut req: IdleParkReq<S>) -> Result<()> {
+    if !req.session.can_dehydrate() {
+      return Err(Error::IdleWouldBlock);
+    }
     for attempt in 0..PARK_PROBE_CNT {
-      match self.probe.park_with(req.io, ()) {
+      match self.set.park_with(req.io, None) {
         Ok(key) => {
-          req.io = self.probe.unpark(key).map_err(Error::from)?;
-          return self.park_keyed(id, req).map(|_key| ());
+          let slot = self.make_slot(id, req.session, req.tls, req.abort, req.deep_delay_ms);
+          let Some(dst) = self.set.get_mut(key) else {
+            self.set.close(key);
+            return Err(Error::State("idle slot missing after park"));
+          };
+          *dst = Some(slot);
+          self.key_li.push(key);
+          self.mark_reclaim_dirty();
+          return Ok(());
         }
-        Err((io, _err)) => {
-          req.io = io;
+        Err((stream, err)) => {
+          if err.kind() != ErrorKind::WouldBlock {
+            return Err(Error::from(err));
+          }
+          req.io = stream;
           if attempt + 1 == PARK_PROBE_CNT {
             break;
           }
@@ -341,6 +343,31 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     Err(Error::IdleWouldBlock)
   }
 
+  fn make_slot(
+    &self,
+    id: u64,
+    mut session: S,
+    tls: IdleTls,
+    abort: AbortToken,
+    deep_delay_ms: u64,
+  ) -> IdleSlot<S> {
+    let now_ms = self.now_ms();
+    let idle_deadline_ms = deadline_after(now_ms, session.idle_timeout_ms());
+    let overlay = session
+      .dehydrate_overlay()
+      .map_or(IdleOverlayState::None, IdleOverlayState::Hot);
+    IdleSlot {
+      slot_idx: self.key_li.len(),
+      id,
+      session,
+      tls,
+      abort,
+      overlay,
+      idle_deadline_ms,
+      deep_at_ms: deadline_after(now_ms, deep_delay_ms),
+    }
+  }
+
   /// Dehydrates `req.session`, parks `req.io`, and returns the assigned key.
   ///
   /// The key addresses the parked connection for the inline fast path
@@ -349,29 +376,14 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// # Errors
   ///
   /// Same conditions as [`Self::park`].
-  pub fn park_keyed(&mut self, id: u64, mut req: IdleParkReq<S>) -> Result<IdleKey> {
+  pub fn park_keyed(&mut self, id: u64, req: IdleParkReq<S>) -> Result<IdleKey> {
     if !req.session.can_dehydrate() {
       return Err(Error::IdleWouldBlock);
     }
-    let now_ms = self.now_ms();
-    let idle_deadline_ms = deadline_after(now_ms, req.session.idle_timeout_ms());
-    let overlay = req
-      .session
-      .dehydrate_overlay()
-      .map_or(IdleOverlayState::None, IdleOverlayState::Hot);
-    let slot = IdleSlot {
-      slot_idx: self.key_li.len(),
-      id,
-      session: req.session,
-      tls: req.tls,
-      abort: req.abort,
-      overlay,
-      idle_deadline_ms,
-      deep_at_ms: deadline_after(now_ms, req.deep_delay_ms),
-    };
+    let slot = self.make_slot(id, req.session, req.tls, req.abort, req.deep_delay_ms);
     let key = self
       .set
-      .park_with(req.io, slot)
+      .park_with(req.io, Some(slot))
       .map_err(|(_stream, err)| Error::from(err))?;
     self.key_li.push(key);
     self.mark_reclaim_dirty();
@@ -381,13 +393,13 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// Borrows the metadata of one parked connection.
   #[inline]
   pub fn slot(&self, key: IdleKey) -> Option<&IdleSlot<S>> {
-    self.set.get(key)
+    self.set.get(key).and_then(Option::as_ref)
   }
 
   /// Mutably borrows the metadata of one parked connection.
   #[inline]
   pub fn slot_mut(&mut self, key: IdleKey) -> Option<&mut IdleSlot<S>> {
-    self.set.get_mut(key)
+    self.set.get_mut(key).and_then(Option::as_mut)
   }
 
   /// Non-blocking receive directly on a parked connection without unparking.
@@ -484,7 +496,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   ///
   /// Returns the driver failure of the readiness wait.
   pub(crate) async fn next_event_into(
-    set: &mut IdleTcpSet<IdleSlot<S>>,
+    set: &mut IdleTcpSet<Option<IdleSlot<S>>>,
     sweep: Duration,
     next_sweep: &mut Instant,
     out: &mut Vec<IdleEvent>,
@@ -542,7 +554,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// Packs one Tier 1 overlay into the shared cold arena in place.
   fn deep_sleep_key(&mut self, key: IdleKey) -> Result<()> {
     let overlay = {
-      let Some(slot) = self.set.get_mut(key) else {
+      let Some(slot) = self.set.get_mut(key).and_then(Option::as_mut) else {
         return Ok(());
       };
       match replace(&mut slot.overlay, IdleOverlayState::None) {
@@ -555,14 +567,14 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     };
     match self.arena.store(&overlay) {
       Ok(deep) => {
-        if let Some(slot) = self.set.get_mut(key) {
+        if let Some(slot) = self.set.get_mut(key).and_then(Option::as_mut) {
           slot.overlay = IdleOverlayState::Deep(deep);
         }
         self.mark_reclaim_dirty();
         Ok(())
       }
       Err(err) => {
-        if let Some(slot) = self.set.get_mut(key) {
+        if let Some(slot) = self.set.get_mut(key).and_then(Option::as_mut) {
           slot.overlay = IdleOverlayState::Hot(overlay);
         }
         Err(err)
@@ -586,7 +598,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     let mut expire_key_li = Vec::new();
     for step in 0..budget {
       let key = self.key_li[(start + step) % total];
-      let Some(slot) = self.set.get(key) else {
+      let Some(slot) = self.set.get(key).and_then(Option::as_ref) else {
         continue;
       };
       if slot.abort.is_aborted() {
@@ -647,7 +659,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   pub(crate) fn close_remaining(&mut self) -> Vec<u64> {
     let mut id_li = Vec::with_capacity(self.key_li.len());
     while let Some(key) = self.key_li.pop() {
-      let Some(slot) = self.set.close(key) else {
+      let Some(slot) = self.set.close(key).flatten() else {
         continue;
       };
       if let IdleOverlayState::Deep(deep) = &slot.overlay {
@@ -680,7 +692,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     self
       .key_li
       .iter()
-      .filter_map(|key| self.set.get(*key))
+      .filter_map(|key| self.set.get(*key).and_then(Option::as_ref))
       .map(IdleSlot::overlay_byte)
       .sum()
   }
@@ -706,9 +718,10 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   ///
   /// Returns the connection identifier that was released.
   pub(crate) fn close_key(&mut self, key: IdleKey) -> Option<u64> {
-    let (id, slot_idx) = self.set.get(key).map(|slot| (slot.id, slot.slot_idx))?;
+    let slot = self.set.get(key).and_then(Option::as_ref)?;
+    let (id, slot_idx) = (slot.id, slot.slot_idx);
     self.remove_slot(slot_idx);
-    let slot = self.set.close(key)?;
+    let slot = self.set.close(key).flatten()?;
     if let IdleOverlayState::Deep(deep) = &slot.overlay {
       self.arena.release(deep);
     }
@@ -718,7 +731,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// Removes `slot_idx` from `key_li` and updates the swapped tail's `slot_idx`.
   fn remove_slot(&mut self, slot_idx: usize) {
     if let Some(moved) = swap_remove_slot(&mut self.key_li, slot_idx)
-      && let Some(slot) = self.set.get_mut(moved)
+      && let Some(slot) = self.set.get_mut(moved).and_then(Option::as_mut)
     {
       slot.slot_idx = slot_idx;
     }
@@ -726,13 +739,14 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
 
   /// Unparks one connection and restores its dehydrated overlay, if any.
   fn resume_key(&mut self, key: IdleKey, hup: bool) -> IdleResume<S> {
-    let Some((id, slot_idx)) = self.set.get(key).map(|slot| (slot.id, slot.slot_idx)) else {
+    let Some(slot) = self.set.get(key).and_then(Option::as_ref) else {
       return IdleResume::default();
     };
+    let (id, slot_idx) = (slot.id, slot.slot_idx);
     self.mark_reclaim_dirty();
     self.remove_slot(slot_idx);
     if hup {
-      if let Some(slot) = self.set.close(key)
+      if let Some(slot) = self.set.close(key).flatten()
         && let IdleOverlayState::Deep(deep) = &slot.overlay
       {
         self.arena.release(deep);
@@ -742,6 +756,9 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     let (io, slot) = match self.set.unpark_with(key) {
       Ok(pair) => pair,
       Err(err) => return IdleResume::failed(id, Error::from(err)),
+    };
+    let Some(slot) = slot else {
+      return IdleResume::failed(id, Error::State("idle slot missing after unpark"));
     };
     let IdleSlot {
       mut session,
