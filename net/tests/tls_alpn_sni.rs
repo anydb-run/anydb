@@ -2,11 +2,16 @@
 
 use std::{io, net::Ipv4Addr, time::Duration};
 
-use anydb_engine_spi::{IdleTls, IdleTlsMode};
-use anydb_net::{IoStream, ListenerCfg, NetConn, NetListener, TlsAcceptorSlot, TlsSource};
+use anydb_base::Error as BaseError;
+use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleTls, IdleTlsMode};
+use anydb_net::{
+  Error, IdleConnPool, IdleTake, IdleTransport, IdleWake, IoStream, ListenerCfg, NetConn,
+  NetListener, TlsAcceptorSlot, TlsSource,
+};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   net::current_net_core,
+  sync::{AbortSource, oneshot},
   tcp::TcpStream,
   time::timeout,
   tls::{TlsAcceptor, TlsConnector},
@@ -57,6 +62,55 @@ fn client_cfg(material: &CertMaterial, alpn_li: Vec<Vec<u8>>) -> ClientConfig {
   cfg
 }
 
+struct MockSession;
+
+impl IdleSessionSpi for MockSession {
+  fn can_dehydrate(&self) -> bool {
+    true
+  }
+
+  fn idle_timeout_ms(&self) -> u64 {
+    0
+  }
+
+  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
+    None
+  }
+
+  fn rehydrate_overlay(&mut self, _epoch: u64, _payload: &[u8]) -> Result<(), BaseError> {
+    Ok(())
+  }
+}
+
+/// Accepts one userspace TLS connection and consumes its first plaintext byte.
+///
+/// The rest of the application record stays inside the detached TLS state, so
+/// every caller exercises a genuinely buffered record.
+async fn accept_buffered_userspace_tls(
+  listener: &NetListener,
+  acceptor: &TlsAcceptor,
+) -> io::Result<NetConn> {
+  let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+  let IoStream::Tcp(io) = conn.io else {
+    return Err(io::Error::other("expected plain TCP"));
+  };
+  let (tls, _sni) = acceptor
+    .accept_with_sni(io)
+    .await
+    .map_err(io::Error::other)?;
+  assert!(!tls.is_ktls_offloaded());
+  let mut conn = NetConn::new(conn.peer, IoStream::Tls(tls), conn.pool);
+  let (res, buf) = conn.io.read(vec![0u8; 1]).await;
+  if res? != 1 || buf[0] != b'p' {
+    return Err(io::Error::other("unexpected first plaintext byte"));
+  }
+  let IoStream::Tls(tls) = &conn.io else {
+    return Err(io::Error::other("expected userspace TLS"));
+  };
+  assert!(tls.has_buffered_read());
+  Ok(conn)
+}
+
 #[hio::test]
 async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
   let mat = CertMaterial::new("db.tenant.local")?;
@@ -72,6 +126,7 @@ async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
   .map_err(io::Error::other)?;
   let addr = listener.tcp_addr().map_err(io::Error::other)?;
 
+  let (parked_tx, parked_rx) = oneshot::channel::<()>();
   let server_slot = slot.clone();
   let server = async move {
     let mut conn = listener
@@ -90,14 +145,65 @@ async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
     assert_eq!(conn.sni_host(), None);
 
     let peer = conn.peer;
-    let transport = conn.into_idle_transport().map_err(io::Error::other)?;
-    if transport.tls.mode() == IdleTlsMode::UserTls {
-      assert!(matches!(transport.tls, IdleTls::UserTls(_)));
+    let IdleTransport { io, tls, pool } = conn.into_idle_transport().map_err(io::Error::other)?;
+    if tls.mode() == IdleTlsMode::UserTls {
+      assert!(matches!(tls, IdleTls::UserTls(_)));
     }
-    let mut restored = NetConn::from_idle_transport(peer, transport);
+    let mut idle_pool =
+      IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+    let abort = AbortSource::new();
+    idle_pool
+      .park_settled(
+        101,
+        IdleParkReq {
+          io,
+          tls,
+          abort: abort.token(),
+          session: MockSession,
+          deep_delay_ms: 0,
+        },
+      )
+      .await
+      .map_err(io::Error::other)?;
+    assert_eq!(idle_pool.len(), 1);
+    // A TLS 1.3 handshake read can capture application data that arrives before
+    // the server reaches its idle boundary. The client therefore waits until
+    // the transport is parked, keeping the strict buffered-read guard satisfied.
+    parked_tx
+      .send(())
+      .map_err(|_| io::Error::other("client gone"))?;
+
+    let event = loop {
+      match idle_pool.next_event().await.map_err(io::Error::other)? {
+        IdleWake::Ready(cnt) => {
+          break idle_pool
+            .event_slice(cnt)
+            .first()
+            .copied()
+            .ok_or_else(|| io::Error::other("missing ready event"))?;
+        }
+        IdleWake::Sweep => {}
+      }
+    };
+    let outcome = idle_pool.resume_event(event);
+    if let Some(err) = outcome.err {
+      return Err(io::Error::other(err));
+    }
+    let Some(IdleTake::Resumed(resumed)) = outcome.take else {
+      return Err(io::Error::other("expected resumed connection"));
+    };
+    let mut restored = NetConn::from_idle_transport(
+      peer,
+      IdleTransport {
+        io: resumed.io,
+        tls: resumed.tls,
+        pool,
+      },
+    );
     let (res, buf) = restored.io.read(vec![0u8; 4]).await;
     let n = res?;
-    restored.io.write_all(buf[..n].to_vec()).await.0?;
+    assert_eq!(&buf[..n], b"ping");
+    restored.io.write_all(b"pong".to_vec()).await.0?;
     restored.io.flush().await?;
     Ok(())
   };
@@ -111,11 +217,14 @@ async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
       .connect(&host, tcp)
       .await
       .map_err(io::Error::other)?;
+    parked_rx
+      .await
+      .map_err(|_| io::Error::other("server did not park"))?;
     tls.write_all(b"ping".to_vec()).await.0?;
     tls.flush().await?;
     let (res, buf) = tls.read(vec![0u8; 4]).await;
     let n = res?;
-    assert_eq!(&buf[..n], b"ping");
+    assert_eq!(&buf[..n], b"pong");
     Ok(())
   };
 
@@ -128,7 +237,7 @@ async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
 }
 
 #[hio::test]
-async fn dehydrates_userspace_tls_with_buffered_plaintext() -> io::Result<()> {
+async fn rejects_userspace_tls_dehydration_with_buffered_plaintext() -> io::Result<()> {
   let mat = CertMaterial::new("user.tls.local")?;
   let listener = NetListener::bind_tcp(
     current_net_core(),
@@ -151,52 +260,54 @@ async fn dehydrates_userspace_tls_with_buffered_plaintext() -> io::Result<()> {
   let acceptor = TlsAcceptor::new(server_cfg.into()).with_pool(current_net_core().shared_pool());
 
   let server = async move {
-    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
-    let IoStream::Tcp(io) = conn.io else {
-      return Err(io::Error::other("expected plain TCP"));
-    };
-    let (tls, _sni) = acceptor
-      .accept_with_sni(io)
-      .await
-      .map_err(io::Error::other)?;
-    assert!(!tls.is_ktls_offloaded());
-    let mut conn = NetConn::new(conn.peer, IoStream::Tls(tls), conn.pool);
-    // Consume one byte so the rest of the application record stays parked in
-    // the userspace TLS state; dehydration must carry that state, not reject it.
-    let (res, buf) = conn.io.read(vec![0u8; 1]).await;
-    assert_eq!(res?, 1);
-    assert_eq!(&buf[..1], b"p");
-    let IoStream::Tls(tls) = &conn.io else {
+    // Buffered decrypted plaintext must block the transport-level dehydration.
+    let conn = accept_buffered_userspace_tls(&listener, &acceptor).await?;
+    let err = conn
+      .into_idle_transport()
+      .err()
+      .ok_or_else(|| io::Error::other("buffered userspace TLS must not dehydrate"))?;
+    assert!(matches!(err, Error::IdleWouldBlock));
+
+    // The idle pool enforces the same guard at its parking boundary.
+    let conn = accept_buffered_userspace_tls(&listener, &acceptor).await?;
+    let IoStream::Tls(tls) = conn.io else {
       return Err(io::Error::other("expected userspace TLS"));
     };
     assert!(tls.has_buffered_read());
-
-    let peer = conn.peer;
-    let transport = conn.into_idle_transport().map_err(io::Error::other)?;
-    assert!(matches!(transport.tls, IdleTls::UserTls(_)));
-    let mut restored = NetConn::from_idle_transport(peer, transport);
-    let (res, buf) = restored.io.read(vec![0u8; 3]).await;
-    let n = res?;
-    assert_eq!(&buf[..n], b"ing");
-    restored.io.write_all(b"pong".to_vec()).await.0?;
-    restored.io.flush().await?;
+    let (io, state) = tls.into_parts();
+    let mut pool = IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+    let abort = AbortSource::new();
+    let err = pool
+      .park(
+        702,
+        IdleParkReq {
+          io,
+          tls: IdleTls::UserTls(Box::new(state)),
+          abort: abort.token(),
+          session: MockSession,
+          deep_delay_ms: 0,
+        },
+      )
+      .err()
+      .ok_or_else(|| io::Error::other("buffered userspace TLS must not park"))?;
+    assert!(matches!(err, Error::IdleWouldBlock));
+    assert!(pool.is_empty());
     Ok(())
   };
 
   let client_cfg = client_cfg(&mat, vec![b"valkey".to_vec()]);
   let host = mat.host.clone();
   let client = async move {
-    let tcp = TcpStream::connect(current_net_core(), addr).await?;
     let connector = TlsConnector::new(client_cfg.into());
-    let mut tls = connector
-      .connect(&host, tcp)
-      .await
-      .map_err(io::Error::other)?;
-    tls.write_all(b"ping".to_vec()).await.0?;
-    tls.flush().await?;
-    let (res, buf) = tls.read(vec![0u8; 4]).await;
-    let n = res?;
-    assert_eq!(&buf[..n], b"pong");
+    for _ in 0..2 {
+      let tcp = TcpStream::connect(current_net_core(), addr).await?;
+      let mut tls = connector
+        .connect(&host, tcp)
+        .await
+        .map_err(io::Error::other)?;
+      tls.write_all(b"ping".to_vec()).await.0?;
+      tls.flush().await?;
+    }
     Ok(())
   };
 

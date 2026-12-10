@@ -1,0 +1,104 @@
+//! Inline Tier 1 slot metadata and its Tier 2A cold-overlay handle.
+
+use core::mem::size_of;
+
+use anydb_engine_spi::{DehydratedOverlay, IdleTls};
+use hio::{idle::IdleKey, sync::AbortToken};
+
+use super::arena::DeepOverlay;
+
+/// Serialized overlay retained by one parked connection.
+///
+/// Both tiers live inline: a million parked connections thus hold no
+/// per-connection overlay wrapper allocation, and a cold Tier 2A slot carries
+/// only the arena block index, offset and length.
+pub(super) enum IdleOverlayState {
+  /// No overlay is retained.
+  None,
+  /// Tier 1 hot serialized overlay.
+  Hot(DehydratedOverlay),
+  /// Tier 2A cold overlay packed into the shared arena.
+  Deep(DeepOverlay),
+}
+
+/// One dehydrated connection stored inline inside the idle set.
+pub struct IdleSlot<S> {
+  /// Position in `key_li`, maintained by O(1) swap-remove.
+  pub(super) slot_idx: usize,
+  /// Unique connection identifier owned by the caller.
+  pub(super) id: u64,
+  /// Protocol-specific compact session payload.
+  pub session: S,
+  /// Parked TLS mode and optional userspace state.
+  pub tls: IdleTls,
+  /// Abort broadcast observed while parked.
+  pub abort: AbortToken,
+  /// Tier 1 hot or Tier 2A cold serialized overlay.
+  pub(super) overlay: IdleOverlayState,
+  /// Monotonic millisecond deadline when `idle_session_timeout` expires (`0` = unlimited).
+  pub(super) idle_deadline_ms: u64,
+  /// Monotonic millisecond deadline when Tier 1 moves to Tier 2A (`0` = disabled).
+  pub(super) deep_at_ms: u64,
+}
+
+/// Hard ceiling for the fixed per-connection slot metadata of Tier 1.
+const IDLE_SLOT_META_LIMIT_BYTE: usize = 112;
+
+/// Fixed metadata bytes of one parked slot, excluding the protocol session `S`.
+///
+/// The Tier 1 slot and the Tier 2A handle share this fixed footprint; the
+/// protocol payload is counted separately so every engine meets the same
+/// 112-byte metadata ceiling.
+pub const IDLE_SLOT_META_BYTE: usize = size_of::<IdleSlot<()>>();
+
+const _: () = assert!(IDLE_SLOT_META_BYTE <= IDLE_SLOT_META_LIMIT_BYTE);
+
+impl<S> IdleSlot<S> {
+  /// Returns the caller-assigned connection identifier.
+  #[inline]
+  pub const fn id(&self) -> u64 {
+    self.id
+  }
+
+  /// Resident bytes retained by the Tier 1 hot payload or the Tier 2A arena.
+  ///
+  /// Tier 1 reports the exact payload capacity. Tier 2A reports the page
+  /// granule that still holds encoded bytes; the deep-sleep transition shares
+  /// one mapping across many overlays and returns an empty block to the kernel.
+  #[inline]
+  pub fn overlay_byte(&self) -> usize {
+    match &self.overlay {
+      IdleOverlayState::None => 0,
+      IdleOverlayState::Hot(overlay) => overlay.payload.len(),
+      IdleOverlayState::Deep(deep) => deep.overlay_byte(),
+    }
+  }
+
+  /// Recomputes both monotonic deadlines after an inline request was served.
+  pub(crate) fn rearm_deadline(&mut self, now_ms: u64, idle_timeout_ms: u64, deep_delay_ms: u64) {
+    self.idle_deadline_ms = deadline_after(now_ms, idle_timeout_ms);
+    if self.deep_at_ms != 0 {
+      self.deep_at_ms = deadline_after(now_ms, deep_delay_ms);
+    }
+  }
+}
+
+/// Turns a relative millisecond duration into a monotonic deadline (`0` = disabled).
+#[inline]
+pub(super) fn deadline_after(now_ms: u64, delay_ms: u64) -> u64 {
+  if delay_ms == 0 {
+    0
+  } else {
+    now_ms.saturating_add(delay_ms)
+  }
+}
+
+/// Swaps the tail key into `slot_idx` and returns the moved key, if any.
+pub(super) fn swap_remove_slot(key_li: &mut Vec<IdleKey>, slot_idx: usize) -> Option<IdleKey> {
+  let last = key_li.len().checked_sub(1)?;
+  if slot_idx > last {
+    return None;
+  }
+  key_li.swap_remove(slot_idx);
+  (slot_idx < last).then(|| key_li[slot_idx])
+}

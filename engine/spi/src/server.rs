@@ -53,6 +53,21 @@ impl IdleTls {
       Self::UserTls(_) => IdleTlsMode::UserTls,
     }
   }
+
+  /// Whether a parked userspace TLS state still holds unread records or
+  /// decrypted plaintext.
+  ///
+  /// Plaintext and kernel TLS transports own no userspace record buffer, so
+  /// only [`Self::UserTls`] can answer true. A parked connection in that state
+  /// would never see a kernel readiness event for its buffered bytes, so the
+  /// idle pool must refuse it.
+  #[inline]
+  pub fn has_buffered_read(&self) -> bool {
+    match self {
+      Self::UserTls(state) => state.has_buffered_read(),
+      Self::Plain | Self::Ktls => false,
+    }
+  }
 }
 
 /// Request to park one dehydrated connection into the shared idle pool.
