@@ -7,6 +7,7 @@ use anydb_kv::{
   CoprBatch, CoprReq, CoprRow, CoprValue, DagPlan, ExecNode, KvError, KvResult, REQ_TYPE_ANALYZE,
 };
 use anydb_kv_proto::tipb;
+use anydb_tuple::{TABLE_PREFIX, decode_i64};
 use ihash::{HashMap, HashMapExt};
 use prost::Message;
 use smallvec::SmallVec;
@@ -15,6 +16,11 @@ use super::{
   MockCluster,
   eval::{cmp_value, eval_expression},
 };
+
+/// Width of the TiKV API v2 keyspace prefix `[b'x', id[2], id[1], id[0]]`.
+const KEYSPACE_PREFIX_LEN: usize = 4;
+/// Separator of the composite key text of a multi-column index.
+const INDEX_KEY_SEP: char = '\u{1f}';
 
 /// A grouping or partition key with no per-value formatting allocation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -574,15 +580,44 @@ fn value_text(value: &CoprValue) -> String {
   }
 }
 
-/// Builds one native sample collector over the seeded rows.
-fn analyze_collector(rows: &[CoprRow], col_idx: usize, null_count: i64) -> tipb::SampleCollector {
-  let mut freq: HashMap<String, u64> = HashMap::new();
-  for row in rows {
-    if let Some(value) = row.col_li.get(col_idx)
-      && !matches!(value, CoprValue::Null)
-    {
-      *freq.entry(value_text(value)).or_default() += 1;
+/// Table identifier encoded at the start of the first analyze task.
+///
+/// Every task begins with the fixed four-byte API v2 keyspace prefix followed
+/// by `b't' || encode_i64(table_id)`, so the identifier is decoded without
+/// guessing a seeded table.
+fn analyze_table_id(req: &CoprReq) -> Option<i64> {
+  let start = req.task_li.first()?.range.start.as_slice();
+  let logical = start.get(KEYSPACE_PREFIX_LEN..)?;
+  decode_i64(logical.strip_prefix(&[TABLE_PREFIX])?).ok()
+}
+
+/// Textual form of the selected columns of one row.
+fn row_text(row: &CoprRow, col_li: &[usize]) -> String {
+  let mut out = String::new();
+  for (position, &col) in col_li.iter().enumerate() {
+    if position > 0 {
+      out.push(INDEX_KEY_SEP);
     }
+    if let Some(value) = row.col_li.get(col) {
+      out.push_str(&value_text(value));
+    }
+  }
+  out
+}
+
+/// Builds one native sample collector over `col_li` of the seeded rows.
+fn analyze_collector(row_li: &[CoprRow], col_li: &[usize]) -> tipb::SampleCollector {
+  let mut freq: HashMap<String, u64> = HashMap::new();
+  let mut null_count = 0_i64;
+  for row in row_li {
+    let null = col_li
+      .iter()
+      .any(|&col| matches!(row.col_li.get(col), Some(CoprValue::Null) | None));
+    if null {
+      null_count = null_count.saturating_add(1);
+      continue;
+    }
+    *freq.entry(row_text(row, col_li)).or_default() += 1;
   }
   let ndv = freq.len() as u64;
   let mask = if ndv == 0 {
@@ -603,7 +638,7 @@ fn analyze_collector(rows: &[CoprRow], col_idx: usize, null_count: i64) -> tipb:
   tipb::SampleCollector {
     sample_li: Vec::new(),
     null_count,
-    count: rows.len() as i64,
+    count: i64::try_from(row_li.len()).unwrap_or(i64::MAX),
     fm_sketch: Some(Box::new(tipb::FmSketch {
       mask,
       hashset_li: Vec::new(),
@@ -618,34 +653,40 @@ fn analyze_collector(rows: &[CoprRow], col_idx: usize, null_count: i64) -> tipb:
 }
 
 /// Builds the native response payload for one analyze request.
-fn analyze_response(req: &tipb::AnalyzeReq, rows: &[CoprRow]) -> Vec<u8> {
+fn analyze_response(req: &tipb::AnalyzeReq, row_li: &[CoprRow]) -> KvResult<Vec<u8>> {
   if let Some(col_req) = &req.col_req {
     let mut collector_li = Vec::with_capacity(col_req.column_info_li.len());
     for column in &col_req.column_info_li {
       let col_idx = usize::try_from(column.column_id.saturating_sub(1)).unwrap_or(usize::MAX);
-      let null_count = rows
-        .iter()
-        .filter(|row| match row.col_li.get(col_idx) {
-          Some(CoprValue::Null) | None => true,
-          Some(_) => false,
-        })
-        .count() as i64;
-      collector_li.push(analyze_collector(rows, col_idx, null_count));
+      collector_li.push(analyze_collector(row_li, &[col_idx]));
     }
-    tipb::AnalyzeColumnsResp {
-      collector_li,
-      pk_hist: None,
-      row_collector: None,
-    }
-    .encode_to_vec()
+    Ok(
+      tipb::AnalyzeColumnsResp {
+        collector_li,
+        pk_hist: None,
+        row_collector: None,
+      }
+      .encode_to_vec(),
+    )
   } else {
-    let collector = analyze_collector(rows, 0, 0);
-    tipb::AnalyzeIndexResp {
-      hist: None,
-      cms: None,
-      collector: Some(Box::new(collector)),
-    }
-    .encode_to_vec()
+    let col_cnt = req
+      .idx_req
+      .as_deref()
+      .and_then(|idx_req| usize::try_from(idx_req.num_column).ok())
+      .filter(|col_cnt| *col_cnt > 0)
+      .ok_or(KvError::Coprocessor("analyze request has no index columns"))?;
+    // Seeded index rows carry the index columns first and the handle last,
+    // matching the row layout an `IndexScan` emits, so the index payload's
+    // column count selects exactly the analyzed index columns.
+    let col_li: Vec<usize> = (0..col_cnt).collect();
+    Ok(
+      tipb::AnalyzeIndexResp {
+        hist: None,
+        cms: None,
+        collector: Some(Box::new(analyze_collector(row_li, &col_li))),
+      }
+      .encode_to_vec(),
+    )
   }
 }
 
@@ -655,16 +696,20 @@ impl MockCluster {
   /// DAG wire bytes are decoded back into a plan so the simulator executes the
   /// exact structure a real TiKV would receive; it never relies on a parallel
   /// Rust-level copy carried beside the request. Analyze requests carry a
-  /// different payload and are answered with an empty native result.
+  /// different payload and are answered with the native statistics of the
+  /// table their first task addresses.
   pub(super) fn run_plan(&self, req: &CoprReq) -> KvResult<CoprBatch> {
     let state = self.state.borrow();
     // An analyze request carries an `AnalyzeReq` payload, not a DAG. The
-    // simulator answers it with a native statistics payload built from the
-    // seeded rows, matching the encoding TiKV returns.
+    // simulator answers it with a native statistics payload of the addressed
+    // table, matching the encoding TiKV returns.
     if req.req_type == REQ_TYPE_ANALYZE {
       let analyze = tipb::AnalyzeReq::decode(req.dag_data.as_slice())
         .map_err(|_| KvError::Coprocessor("malformed analyze request"))?;
-      let rows: &[CoprRow] = state.table_li.values().next().map_or(&[], Vec::as_slice);
+      let empty: &[CoprRow] = &[];
+      let row_li = analyze_table_id(req)
+        .and_then(|table_id| state.table_li.get(&table_id))
+        .map_or(empty, Vec::as_slice);
       let mut batch = CoprBatch {
         region_cnt: req.task_li.len(),
         is_cache_hit: false,
@@ -673,7 +718,7 @@ impl MockCluster {
         slow_score: state.slow_score.max(1),
         ..CoprBatch::default()
       };
-      batch.raw_li.push(analyze_response(&analyze, rows));
+      batch.raw_li.push(analyze_response(&analyze, row_li)?);
       return Ok(batch);
     }
     let plan = DagPlan::from_dag_bytes(&req.dag_data)?;
