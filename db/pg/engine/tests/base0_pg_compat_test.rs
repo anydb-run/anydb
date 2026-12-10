@@ -133,7 +133,6 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
     exec_all(
       &mut site0,
       r#"
-      CREATE EXTENSION IF NOT EXISTS pgfdb_pgext SCHEMA public;
       DO $$
       BEGIN
         IF NOT EXISTS (
@@ -228,7 +227,6 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
     exec_all(
       &mut tpl_sess,
       r#"
-      CREATE EXTENSION IF NOT EXISTS pgfdb_pgext SCHEMA public;
       CREATE SEQUENCE IF NOT EXISTS uid_id_seq AS BIGINT;
       CREATE TABLE IF NOT EXISTS uid (
         id u64 NOT NULL DEFAULT (nextval('uid_id_seq')::u64) PRIMARY KEY,

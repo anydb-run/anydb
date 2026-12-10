@@ -1,15 +1,16 @@
 //! Assorted PostgreSQL 19 backend shims required by upstream `contrib` extensions:
 //! overflow-checked allocation, array helpers, bit utilities, reloptions, binary send/recv,
-//! sorting and interrupt stubs.
+//! sorting and cooperative interrupt delivery.
 
 use core::{
+  cell::Cell,
   ffi::{c_char, c_int, c_uint, c_void},
   mem::size_of,
   ptr::{copy_nonoverlapping, null_mut, read_unaligned, write_unaligned},
   slice,
 };
 
-use anydb_pg_err::SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
+use anydb_pg_err::{SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_QUERY_CANCELED};
 
 use crate::{
   array::PgArrayHeader,
@@ -274,10 +275,48 @@ pub extern "C" fn check_stack_depth() {
   ffi_guard((), || {});
 }
 
-/// Exported PostgreSQL `ProcessInterrupts`; cancel delivery is owned by the session loop.
+thread_local! {
+  /// Pending cooperative cancellation for the current worker core.
+  static INTERRUPT_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Requests cancellation of the current core's native extension work.
+///
+/// The next `ProcessInterrupts` call raises `query_canceled`, matching the
+/// behaviour of `CHECK_FOR_INTERRUPTS` inside a PostgreSQL backend.
+pub fn request_interrupt() {
+  INTERRUPT_PENDING.with(|pending| pending.set(true));
+}
+
+/// Clears a pending cancellation before a new statement starts.
+pub fn clear_interrupt() {
+  INTERRUPT_PENDING.with(|pending| pending.set(false));
+}
+
+/// Whether the current core has a pending cancellation.
+#[must_use]
+pub fn interrupt_pending() -> bool {
+  INTERRUPT_PENDING.with(Cell::get)
+}
+
+/// Exported PostgreSQL `ProcessInterrupts`.
+///
+/// Raises `query_canceled` when a cancellation was requested on this core and
+/// returns normally otherwise, so extension polling loops observe a real
+/// abort instead of an unconditional no-op stub.
 #[unsafe(export_name = "ProcessInterrupts")]
 pub extern "C" fn process_interrupts() {
-  ffi_guard((), || {});
+  ffi_guard((), || {
+    if !interrupt_pending() {
+      return;
+    }
+    clear_interrupt();
+    // SAFETY: Raised inside the enclosing C trampoline frame.
+    raise_now(
+      SQLSTATE_QUERY_CANCELED,
+      "canceling statement due to user request",
+    );
+  });
 }
 
 /// Exported PostgreSQL `generic_restriction_selectivity`: returns the caller default.

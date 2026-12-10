@@ -12,54 +12,104 @@ use crate::{
   registry::PluginRegistry,
 };
 
+/// Lifecycle callback executed during `CREATE EXTENSION` or `DROP EXTENSION`.
+pub type PluginHook = fn(&mut dyn PluginHost) -> Result<()>;
+
+/// Complete declarative descriptor captured once when a provider joins a core.
+///
+/// The descriptor is the single contract of [`PgPlugin`]: installation copies
+/// every listed object into the target view, and the optional lifecycle hooks
+/// run only while the corresponding SQL command executes.
+#[derive(Debug, Clone)]
+pub struct PluginSpec {
+  /// Extension metadata and Cargo feature mapping.
+  pub manifest: PluginManifest,
+  /// SQL scalar / SRF functions registered on install.
+  pub func_li: Vec<PluginFuncDef>,
+  /// SQL operators registered on install.
+  pub op_li: Vec<PluginOpDef>,
+  /// Custom SQL types registered on install.
+  pub type_li: Vec<PluginTypeDef>,
+  /// Extension GUCs registered on install.
+  pub guc_li: Vec<PluginGucDef>,
+  /// Custom index access methods registered on install.
+  pub index_am_li: Vec<PluginIndexAmDef>,
+  /// Callback run during `CREATE EXTENSION`.
+  pub install_hook: Option<PluginHook>,
+  /// Callback run during `DROP EXTENSION`.
+  pub drop_hook: Option<PluginHook>,
+}
+
+impl PluginSpec {
+  /// Builds a descriptor with no contributed objects and no lifecycle hooks.
+  #[must_use]
+  pub fn new(manifest: PluginManifest) -> Self {
+    Self {
+      manifest,
+      func_li: Vec::new(),
+      op_li: Vec::new(),
+      type_li: Vec::new(),
+      guc_li: Vec::new(),
+      index_am_li: Vec::new(),
+      install_hook: None,
+      drop_hook: None,
+    }
+  }
+
+  /// Replaces the contributed function list.
+  #[must_use]
+  pub fn with_func_li(mut self, func_li: Vec<PluginFuncDef>) -> Self {
+    self.func_li = func_li;
+    self
+  }
+
+  /// Replaces the contributed operator list.
+  #[must_use]
+  pub fn with_op_li(mut self, op_li: Vec<PluginOpDef>) -> Self {
+    self.op_li = op_li;
+    self
+  }
+
+  /// Replaces the contributed type list.
+  #[must_use]
+  pub fn with_type_li(mut self, type_li: Vec<PluginTypeDef>) -> Self {
+    self.type_li = type_li;
+    self
+  }
+
+  /// Replaces the contributed GUC list.
+  #[must_use]
+  pub fn with_guc_li(mut self, guc_li: Vec<PluginGucDef>) -> Self {
+    self.guc_li = guc_li;
+    self
+  }
+
+  /// Replaces the contributed index access method list.
+  #[must_use]
+  pub fn with_index_am_li(mut self, index_am_li: Vec<PluginIndexAmDef>) -> Self {
+    self.index_am_li = index_am_li;
+    self
+  }
+
+  /// Attaches the `CREATE EXTENSION` lifecycle callback.
+  #[must_use]
+  pub fn with_install_hook(mut self, hook: PluginHook) -> Self {
+    self.install_hook = Some(hook);
+    self
+  }
+
+  /// Attaches the `DROP EXTENSION` lifecycle callback.
+  #[must_use]
+  pub fn with_drop_hook(mut self, hook: PluginHook) -> Self {
+    self.drop_hook = Some(hook);
+    self
+  }
+}
+
 /// Trait implemented by every built-in `plugin/*` provider and custom Rust plugin.
 pub trait PgPlugin {
-  /// Extension metadata and Cargo feature mapping.
-  fn manifest(&self) -> PluginManifest;
-
-  /// SQL scalar / SRF functions registered when installed.
-  ///
-  /// Returning an owned list lets plugins that capture per-core state build
-  /// descriptors on demand without leaking `'static` slices; static providers
-  /// clone their read-only descriptor tables instead.
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    Vec::new()
-  }
-
-  /// SQL operators registered when installed.
-  fn op_li(&self) -> Vec<PluginOpDef> {
-    Vec::new()
-  }
-
-  /// Custom SQL types registered when installed.
-  fn type_li(&self) -> Vec<PluginTypeDef> {
-    Vec::new()
-  }
-
-  /// Extension GUC settings registered when installed.
-  fn guc_li(&self) -> Vec<PluginGucDef> {
-    Vec::new()
-  }
-
-  /// Custom index access methods registered when installed.
-  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
-    Vec::new()
-  }
-
-  /// Whether core boot should automatically install this plugin without `CREATE EXTENSION`.
-  fn auto_install(&self) -> bool {
-    false
-  }
-
-  /// Lifecycle callback executed during `CREATE EXTENSION`.
-  fn on_install(&self, _host: &mut dyn PluginHost) -> Result<()> {
-    Ok(())
-  }
-
-  /// Lifecycle callback executed during `DROP EXTENSION`.
-  fn on_drop(&self, _host: &mut dyn PluginHost) -> Result<()> {
-    Ok(())
-  }
+  /// Complete descriptor captured once on the owning worker core.
+  fn spec(&self) -> PluginSpec;
 }
 
 /// Thread-safe factory producing a single-core `!Send` plugin instance on each worker thread.
@@ -108,21 +158,20 @@ impl PluginSet {
     }
   }
 
-  /// Registers a clonable plugin as available for `CREATE EXTENSION` (or auto-installed if `plugin.auto_install()`).
+  /// Registers a clonable plugin as available for `CREATE EXTENSION`.
   #[must_use]
   pub fn with_plugin<P>(mut self, plugin: P) -> Self
   where
     P: PgPlugin + Clone + Send + Sync + 'static,
   {
-    let auto_install = plugin.auto_install();
     self.entry_li.push(PluginEntry {
       factory: Box::new(move || Rc::new(plugin.clone())),
-      auto_install,
+      auto_install: false,
     });
     self
   }
 
-  /// Registers a clonable plugin and automatically installs it on core boot.
+  /// Registers a clonable plugin and preinstalls it on core boot.
   #[must_use]
   pub fn with_auto_plugin<P>(mut self, plugin: P) -> Self
   where
@@ -149,7 +198,7 @@ impl PluginSet {
     self
   }
 
-  /// Registers a per-core factory whose plugin is automatically installed on core boot.
+  /// Registers a per-core factory whose plugin is preinstalled on core boot.
   #[must_use]
   pub fn with_auto_plugin_factory<P, F>(mut self, factory: F) -> Self
   where
@@ -206,25 +255,21 @@ impl PluginSet {
 
   /// Instantiates every configured plugin on the calling SQL worker core into `registry`.
   ///
-  /// Runs in two passes so that an auto-installed plugin may depend on another
+  /// Runs in two passes so that a preinstalled plugin may depend on another
   /// plugin registered later in the same [`PluginSet`], regardless of order.
   pub fn populate(&self, registry: &mut PluginRegistry) -> Result<()> {
-    let mut manifest_once_li = Vec::with_capacity(self.entry_li.len());
     let mut auto_name_li = Vec::new();
     for entry in &self.entry_li {
       let plugin = (entry.factory)();
-      let manifest = plugin.manifest();
-      let name = normalize_ext_name(&manifest.name);
-      if entry.auto_install || plugin.auto_install() {
-        auto_name_li.push(name.clone());
+      let spec = plugin.spec();
+      let name = normalize_ext_name(&spec.manifest.name);
+      if entry.auto_install {
+        auto_name_li.push(name);
       }
-      manifest_once_li.push((name, manifest, plugin));
-    }
-    for (name, manifest, plugin) in manifest_once_li {
-      registry.register_builtin_with_manifest(name, plugin, manifest);
+      registry.register_spec(spec);
     }
     for name in auto_name_li {
-      registry.install_builtin(&name, None, None, true, true)?;
+      registry.install_preinstalled(&name)?;
     }
     Ok(())
   }

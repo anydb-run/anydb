@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlArrayBuilder, SqlType};
 use anydb_plugin_spi::{
   PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef,
-  PluginVolatility, Result, arity_err, datum_str, plugin_err,
+  PluginSpec, PluginVolatility, Result, arity_err, datum_str, plugin_err,
 };
 use ihash::{HashMap, HashMapExt};
 use zmij::Buffer as ZmijBuffer;
@@ -39,8 +39,8 @@ type Trgm = [char; 3];
 pub struct PgTrgmPlugin;
 
 impl PgPlugin for PgTrgmPlugin {
-  fn manifest(&self) -> PluginManifest {
-    PluginManifest {
+  fn spec(&self) -> PluginSpec {
+    let manifest = PluginManifest {
       name: String::from("pg_trgm"),
       default_version: String::from("1.6"),
       comment: String::from("text similarity measurement and index searching based on trigrams"),
@@ -50,166 +50,171 @@ impl PgPlugin for PgTrgmPlugin {
       require_li: Vec::new(),
       module_pathname: None,
       feature_name: Some("pg_trgm"),
-    }
-  }
-
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    const LI: &[PluginFuncDef] = &[
-      PluginFuncDef::static_scalar(
-        "similarity",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Float4,
-        fn_similarity,
-      ),
-      PluginFuncDef::static_scalar(
-        "word_similarity",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Float4,
-        fn_word_similarity,
-      ),
-      PluginFuncDef::static_scalar(
-        "strict_word_similarity",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Float4,
-        fn_strict_word_similarity,
-      ),
-      PluginFuncDef::static_scalar(
-        "similarity_dist",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Float4,
-        fn_similarity_dist,
-      ),
-      PluginFuncDef::static_scalar(
-        "word_similarity_dist_op",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Float4,
-        fn_word_similarity_dist,
-      ),
-      PluginFuncDef::static_scalar(
-        "word_similarity_dist_commutator_op",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Float4,
-        fn_word_similarity_dist_commutator,
-      ),
-      PluginFuncDef::static_scalar(
-        "strict_word_similarity_dist_op",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Float4,
-        fn_strict_word_similarity_dist,
-      ),
-      PluginFuncDef::static_scalar(
-        "strict_word_similarity_dist_commutator_op",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Float4,
-        fn_strict_word_similarity_dist_commutator,
-      ),
-      PluginFuncDef::static_scalar(
-        "similarity_op",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Bool,
-        fn_similarity_op,
-      )
-      .with_volatility(PluginVolatility::Stable),
-      PluginFuncDef::static_scalar(
-        "word_similarity_op",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Bool,
-        fn_word_similarity_op,
-      )
-      .with_volatility(PluginVolatility::Stable),
-      PluginFuncDef::static_scalar(
-        "word_similarity_commutator_op",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Bool,
-        fn_word_similarity_commutator_op,
-      )
-      .with_volatility(PluginVolatility::Stable),
-      PluginFuncDef::static_scalar(
-        "strict_word_similarity_op",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Bool,
-        fn_strict_word_similarity_op,
-      )
-      .with_volatility(PluginVolatility::Stable),
-      PluginFuncDef::static_scalar(
-        "strict_word_similarity_commutator_op",
-        &[SqlType::Text, SqlType::Text],
-        SqlType::Bool,
-        fn_strict_word_similarity_commutator_op,
-      )
-      .with_volatility(PluginVolatility::Stable),
-      PluginFuncDef::static_scalar(
-        "show_trgm",
-        &[SqlType::Text],
-        SqlType::TextArray,
-        fn_show_trgm,
-      ),
-      PluginFuncDef::static_scalar("show_limit", &[], SqlType::Float4, fn_show_limit)
+    };
+    let func_li = {
+      const LI: &[PluginFuncDef] = &[
+        PluginFuncDef::static_scalar(
+          "similarity",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Float4,
+          fn_similarity,
+        ),
+        PluginFuncDef::static_scalar(
+          "word_similarity",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Float4,
+          fn_word_similarity,
+        ),
+        PluginFuncDef::static_scalar(
+          "strict_word_similarity",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Float4,
+          fn_strict_word_similarity,
+        ),
+        PluginFuncDef::static_scalar(
+          "similarity_dist",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Float4,
+          fn_similarity_dist,
+        ),
+        PluginFuncDef::static_scalar(
+          "word_similarity_dist_op",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Float4,
+          fn_word_similarity_dist,
+        ),
+        PluginFuncDef::static_scalar(
+          "word_similarity_dist_commutator_op",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Float4,
+          fn_word_similarity_dist_commutator,
+        ),
+        PluginFuncDef::static_scalar(
+          "strict_word_similarity_dist_op",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Float4,
+          fn_strict_word_similarity_dist,
+        ),
+        PluginFuncDef::static_scalar(
+          "strict_word_similarity_dist_commutator_op",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Float4,
+          fn_strict_word_similarity_dist_commutator,
+        ),
+        PluginFuncDef::static_scalar(
+          "similarity_op",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Bool,
+          fn_similarity_op,
+        )
         .with_volatility(PluginVolatility::Stable),
-      PluginFuncDef::static_scalar(
-        "set_limit",
-        &[SqlType::Float4],
-        SqlType::Float4,
-        fn_set_limit,
-      )
-      .with_volatility(PluginVolatility::Volatile),
-    ];
-    LI.to_vec()
-  }
+        PluginFuncDef::static_scalar(
+          "word_similarity_op",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Bool,
+          fn_word_similarity_op,
+        )
+        .with_volatility(PluginVolatility::Stable),
+        PluginFuncDef::static_scalar(
+          "word_similarity_commutator_op",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Bool,
+          fn_word_similarity_commutator_op,
+        )
+        .with_volatility(PluginVolatility::Stable),
+        PluginFuncDef::static_scalar(
+          "strict_word_similarity_op",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Bool,
+          fn_strict_word_similarity_op,
+        )
+        .with_volatility(PluginVolatility::Stable),
+        PluginFuncDef::static_scalar(
+          "strict_word_similarity_commutator_op",
+          &[SqlType::Text, SqlType::Text],
+          SqlType::Bool,
+          fn_strict_word_similarity_commutator_op,
+        )
+        .with_volatility(PluginVolatility::Stable),
+        PluginFuncDef::static_scalar(
+          "show_trgm",
+          &[SqlType::Text],
+          SqlType::TextArray,
+          fn_show_trgm,
+        ),
+        PluginFuncDef::static_scalar("show_limit", &[], SqlType::Float4, fn_show_limit)
+          .with_volatility(PluginVolatility::Stable),
+        PluginFuncDef::static_scalar(
+          "set_limit",
+          &[SqlType::Float4],
+          SqlType::Float4,
+          fn_set_limit,
+        )
+        .with_volatility(PluginVolatility::Volatile),
+      ];
+      LI.to_vec()
+    };
 
-  fn op_li(&self) -> Vec<PluginOpDef> {
-    const LI: &[PluginOpDef] = &[
-      bin_op("%", SqlType::Bool, "similarity_op"),
-      bin_op("<%", SqlType::Bool, "word_similarity_op"),
-      bin_op("%>", SqlType::Bool, "word_similarity_commutator_op"),
-      bin_op("<<%", SqlType::Bool, "strict_word_similarity_op"),
-      bin_op("%>>", SqlType::Bool, "strict_word_similarity_commutator_op"),
-      bin_op("<->", SqlType::Float4, "similarity_dist"),
-      bin_op("<<->", SqlType::Float4, "word_similarity_dist_op"),
-      bin_op(
-        "<->>",
-        SqlType::Float4,
-        "word_similarity_dist_commutator_op",
-      ),
-      bin_op("<<<->", SqlType::Float4, "strict_word_similarity_dist_op"),
-      bin_op(
-        "<->>>",
-        SqlType::Float4,
-        "strict_word_similarity_dist_commutator_op",
-      ),
-    ];
-    LI.to_vec()
-  }
+    let op_li = {
+      const LI: &[PluginOpDef] = &[
+        bin_op("%", SqlType::Bool, "similarity_op"),
+        bin_op("<%", SqlType::Bool, "word_similarity_op"),
+        bin_op("%>", SqlType::Bool, "word_similarity_commutator_op"),
+        bin_op("<<%", SqlType::Bool, "strict_word_similarity_op"),
+        bin_op("%>>", SqlType::Bool, "strict_word_similarity_commutator_op"),
+        bin_op("<->", SqlType::Float4, "similarity_dist"),
+        bin_op("<<->", SqlType::Float4, "word_similarity_dist_op"),
+        bin_op(
+          "<->>",
+          SqlType::Float4,
+          "word_similarity_dist_commutator_op",
+        ),
+        bin_op("<<<->", SqlType::Float4, "strict_word_similarity_dist_op"),
+        bin_op(
+          "<->>>",
+          SqlType::Float4,
+          "strict_word_similarity_dist_commutator_op",
+        ),
+      ];
+      LI.to_vec()
+    };
 
-  fn guc_li(&self) -> Vec<PluginGucDef> {
-    const LI: &[PluginGucDef] = &[
-      PluginGucDef::static_def(
-        GUC_SIM_THRESH,
-        "0.3",
-        "Sets the threshold used by the % operator.",
-      ),
-      PluginGucDef::static_def(
-        GUC_WORD_THRESH,
-        "0.6",
-        "Sets the threshold used by the <% operator.",
-      ),
-      PluginGucDef::static_def(
-        GUC_STRICT_THRESH,
-        "0.5",
-        "Sets the threshold used by the <<% operator.",
-      ),
-    ];
-    LI.to_vec()
-  }
+    let guc_li = {
+      const LI: &[PluginGucDef] = &[
+        PluginGucDef::static_def(
+          GUC_SIM_THRESH,
+          "0.3",
+          "Sets the threshold used by the % operator.",
+        ),
+        PluginGucDef::static_def(
+          GUC_WORD_THRESH,
+          "0.6",
+          "Sets the threshold used by the <% operator.",
+        ),
+        PluginGucDef::static_def(
+          GUC_STRICT_THRESH,
+          "0.5",
+          "Sets the threshold used by the <<% operator.",
+        ),
+      ];
+      LI.to_vec()
+    };
 
-  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
-    const GIN: &[Cow<'static, str>] = &[Cow::Borrowed("gin_trgm_ops")];
-    const GIST: &[Cow<'static, str>] = &[Cow::Borrowed("gist_trgm_ops")];
-    const LI: &[PluginIndexAmDef] = &[
-      PluginIndexAmDef::static_def("gin", GIN),
-      PluginIndexAmDef::static_def("gist", GIST),
-    ];
-    LI.to_vec()
+    let index_am_li = {
+      const GIN: &[Cow<'static, str>] = &[Cow::Borrowed("gin_trgm_ops")];
+      const GIST: &[Cow<'static, str>] = &[Cow::Borrowed("gist_trgm_ops")];
+      const LI: &[PluginIndexAmDef] = &[
+        PluginIndexAmDef::static_def("gin", GIN),
+        PluginIndexAmDef::static_def("gist", GIST),
+      ];
+      LI.to_vec()
+    };
+
+    PluginSpec::new(manifest)
+      .with_func_li(func_li)
+      .with_op_li(op_li)
+      .with_guc_li(guc_li)
+      .with_index_am_li(index_am_li)
   }
 }
 

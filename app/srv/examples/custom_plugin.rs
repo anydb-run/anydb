@@ -7,26 +7,28 @@ use std::{cell::Cell, process::ExitCode, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginVolatility, Result as PluginResult,
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec, PluginVolatility,
+  Result as PluginResult,
 };
 use anydb_srv::app::ServerApp;
 
-/// Stateless extension auto-installed on every worker core.
+/// Stateless extension preinstalled on every worker core.
 #[derive(Clone, Default)]
 struct HelloPlugin;
 
 impl PgPlugin for HelloPlugin {
-  fn manifest(&self) -> PluginManifest {
-    PluginManifest::simple("hello_ext", "1.0", "Custom Rust plugin example")
-  }
-
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    vec![PluginFuncDef::scalar_fn(
+  fn spec(&self) -> PluginSpec {
+    PluginSpec::new(PluginManifest::simple(
+      "hello_ext",
+      "1.0",
+      "Custom Rust plugin example",
+    ))
+    .with_func_li(vec![PluginFuncDef::scalar_fn(
       "hello_ext",
       vec![SqlType::Text],
       SqlType::Text,
       greet,
-    )]
+    )])
   }
 }
 
@@ -44,13 +46,14 @@ struct TickPlugin {
 }
 
 impl PgPlugin for TickPlugin {
-  fn manifest(&self) -> PluginManifest {
-    PluginManifest::simple("tick_ext", "1.0", "Custom per-core state plugin example")
-  }
-
-  fn func_li(&self) -> Vec<PluginFuncDef> {
+  fn spec(&self) -> PluginSpec {
     let next = Rc::clone(&self.next);
-    vec![
+    PluginSpec::new(PluginManifest::simple(
+      "tick_ext",
+      "1.0",
+      "Custom per-core state plugin example",
+    ))
+    .with_func_li(vec![
       PluginFuncDef::scalar(
         "tick_ext",
         Vec::new(),
@@ -62,7 +65,7 @@ impl PgPlugin for TickPlugin {
         }),
       )
       .with_volatility(PluginVolatility::Volatile),
-    ]
+    ])
   }
 }
 

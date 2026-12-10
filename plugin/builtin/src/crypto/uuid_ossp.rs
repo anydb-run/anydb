@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
 use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginVolatility, Result, arity_err,
-  datum_str, plugin_err,
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec, PluginVolatility, Result,
+  arity_err, datum_str, plugin_err,
 };
 use md5::{Digest as _, Md5};
 use uuid::Uuid;
@@ -41,8 +41,8 @@ thread_local! {
 pub struct UuidOsspPlugin;
 
 impl PgPlugin for UuidOsspPlugin {
-  fn manifest(&self) -> PluginManifest {
-    PluginManifest {
+  fn spec(&self) -> PluginSpec {
+    let manifest = PluginManifest {
       name: String::from("uuid-ossp"),
       default_version: String::from("1.1"),
       comment: String::from("generate universally unique identifiers (UUIDs)"),
@@ -52,36 +52,35 @@ impl PgPlugin for UuidOsspPlugin {
       require_li: Vec::new(),
       module_pathname: None,
       feature_name: Some("uuid_ossp"),
-    }
-  }
-
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    const LI: &[PluginFuncDef] = &[
-      PluginFuncDef::static_scalar("uuid_generate_v1", &[], SqlType::Uuid, fn_uuid_v1)
-        .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::static_scalar("uuid_generate_v1mc", &[], SqlType::Uuid, fn_uuid_v1mc)
-        .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::static_scalar(
-        "uuid_generate_v3",
-        &[SqlType::AnyNonArray, SqlType::Text],
-        SqlType::Uuid,
-        fn_uuid_v3,
-      ),
-      PluginFuncDef::static_scalar("uuid_generate_v4", &[], SqlType::Uuid, fn_uuid_v4)
-        .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::static_scalar(
-        "uuid_generate_v5",
-        &[SqlType::AnyNonArray, SqlType::Text],
-        SqlType::Uuid,
-        fn_uuid_v5,
-      ),
-      PluginFuncDef::static_scalar("uuid_nil", &[], SqlType::Uuid, fn_uuid_nil),
-      PluginFuncDef::static_scalar("uuid_ns_dns", &[], SqlType::Uuid, fn_uuid_ns_dns),
-      PluginFuncDef::static_scalar("uuid_ns_url", &[], SqlType::Uuid, fn_uuid_ns_url),
-      PluginFuncDef::static_scalar("uuid_ns_oid", &[], SqlType::Uuid, fn_uuid_ns_oid),
-      PluginFuncDef::static_scalar("uuid_ns_x500", &[], SqlType::Uuid, fn_uuid_ns_x500),
-    ];
-    LI.to_vec()
+    };
+    PluginSpec::new(manifest).with_func_li({
+      const LI: &[PluginFuncDef] = &[
+        PluginFuncDef::static_scalar("uuid_generate_v1", &[], SqlType::Uuid, fn_uuid_v1)
+          .with_volatility(PluginVolatility::Volatile),
+        PluginFuncDef::static_scalar("uuid_generate_v1mc", &[], SqlType::Uuid, fn_uuid_v1mc)
+          .with_volatility(PluginVolatility::Volatile),
+        PluginFuncDef::static_scalar(
+          "uuid_generate_v3",
+          &[SqlType::AnyNonArray, SqlType::Text],
+          SqlType::Uuid,
+          fn_uuid_v3,
+        ),
+        PluginFuncDef::static_scalar("uuid_generate_v4", &[], SqlType::Uuid, fn_uuid_v4)
+          .with_volatility(PluginVolatility::Volatile),
+        PluginFuncDef::static_scalar(
+          "uuid_generate_v5",
+          &[SqlType::AnyNonArray, SqlType::Text],
+          SqlType::Uuid,
+          fn_uuid_v5,
+        ),
+        PluginFuncDef::static_scalar("uuid_nil", &[], SqlType::Uuid, fn_uuid_nil),
+        PluginFuncDef::static_scalar("uuid_ns_dns", &[], SqlType::Uuid, fn_uuid_ns_dns),
+        PluginFuncDef::static_scalar("uuid_ns_url", &[], SqlType::Uuid, fn_uuid_ns_url),
+        PluginFuncDef::static_scalar("uuid_ns_oid", &[], SqlType::Uuid, fn_uuid_ns_oid),
+        PluginFuncDef::static_scalar("uuid_ns_x500", &[], SqlType::Uuid, fn_uuid_ns_x500),
+      ];
+      LI.to_vec()
+    })
   }
 }
 

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use super::PluginRegistry;
+use super::{PluginRegistry, PluginTarget};
 use crate::{
   def::{PluginGucDef, PluginIndexAmDef, PluginOpDef, PluginTypeDef, normalize_ext_name},
   func::PluginFuncDef,
@@ -12,44 +12,53 @@ use crate::{
 impl PluginRegistry {
   /// Applies reverse operations in the order supplied by [`crate::PluginDelta`].
   pub fn apply_undo_li(&mut self, op_li: Vec<PluginUndoOp>) {
-    self.apply_undo_li_in(self.active_scope(), op_li);
+    self.apply_undo_target(PluginTarget::Scope(self.active_scope()), op_li);
   }
 
   /// Applies reverse operations to exactly one database scope.
   pub fn apply_undo_li_in(&mut self, scope: PluginScope, op_li: Vec<PluginUndoOp>) {
+    self.apply_undo_target(PluginTarget::Scope(scope), op_li);
+  }
+
+  /// Applies reverse operations to one runtime view.
+  pub(super) fn apply_undo_target(&mut self, target: PluginTarget, op_li: Vec<PluginUndoOp>) {
     for op in op_li {
       match op {
         PluginUndoOp::RemoveFunc(func) => {
           self
-            .state_in_mut(scope)
+            .target_state_mut(target)
             .remove_func_sig(&func.name, &func.arg_ty_li, func.variadic);
         }
-        PluginUndoOp::RestoreFunc(func) => register_func_into(self.state_in_mut(scope), func),
-        PluginUndoOp::RemoveOp(op) => self.state_in_mut(scope).remove_op(&op),
-        PluginUndoOp::RestoreOp(op) => register_op_into(self.state_in_mut(scope), op),
+        PluginUndoOp::RestoreFunc(func) => register_func_into(self.target_state_mut(target), func),
+        PluginUndoOp::RemoveOp(op) => self.target_state_mut(target).remove_op(&op),
+        PluginUndoOp::RestoreOp(op) => register_op_into(self.target_state_mut(target), op),
         PluginUndoOp::RemoveType(name) => {
           self
-            .state_in_mut(scope)
+            .target_state_mut(target)
             .type_map
             .remove(&normalize_type_key(&name));
         }
-        PluginUndoOp::RestoreType(ty) => register_type_into(self.state_in_mut(scope), ty),
+        PluginUndoOp::RestoreType(ty) => register_type_into(self.target_state_mut(target), ty),
         PluginUndoOp::RemoveGuc(name) => {
           let key = normalize_type_key(&name);
-          let state = self.state_in_mut(scope);
+          let state = self.target_state_mut(target);
           state.guc_map.remove(&key);
           state.guc_def_map.remove(&key);
         }
-        PluginUndoOp::RestoreGuc(guc) => register_guc_into(self.state_in_mut(scope), guc),
-        PluginUndoOp::RemoveIndexAm(am) => self.state_in_mut(scope).remove_index_am(&am),
-        PluginUndoOp::RestoreIndexAm(am) => merge_index_am_into(self.state_in_mut(scope), &am),
+        PluginUndoOp::RestoreGuc(guc) => register_guc_into(self.target_state_mut(target), guc),
+        PluginUndoOp::RemoveIndexAm(am) => self.target_state_mut(target).remove_index_am(&am),
+        PluginUndoOp::RestoreIndexAm(am) => {
+          merge_index_am_into(self.target_state_mut(target), &am);
+        }
         PluginUndoOp::RemoveInstalled(name) => {
           let key = normalize_ext_name(&name);
-          if let Some(ext) = self.state_in_mut(scope).remove(&key) {
-            self.state_in_mut(scope).remove_owned(&ext);
+          if let Some(ext) = self.target_state_mut(target).remove(&key) {
+            self.target_state_mut(target).remove_owned(&ext);
           }
         }
-        PluginUndoOp::RestoreInstalled(snapshot) => restore_snapshot_into(self, scope, *snapshot),
+        PluginUndoOp::RestoreInstalled(snapshot) => {
+          restore_snapshot_into(self, target, *snapshot);
+        }
       }
     }
   }
@@ -57,10 +66,10 @@ impl PluginRegistry {
 
 fn restore_snapshot_into(
   registry: &mut PluginRegistry,
-  scope: PluginScope,
+  target: PluginTarget,
   snapshot: InstalledSnapshot,
 ) {
-  let state = registry.state_in_mut(scope);
+  let state = registry.target_state_mut(target);
   for func in snapshot.func_li {
     register_func_into(state, func);
   }

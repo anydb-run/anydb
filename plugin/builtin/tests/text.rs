@@ -2,8 +2,6 @@
 
 #![cfg(any(feature = "citext", feature = "unaccent", feature = "fuzzystrmatch"))]
 
-use std::rc::Rc;
-
 use anydb_base::OwnedDatum;
 #[cfg(feature = "citext")]
 use anydb_plugin::CitextPlugin;
@@ -16,11 +14,11 @@ use anydb_plugin_spi::{LocalPluginCallCtx, PgPlugin, PluginFuncHandler, PluginRe
 fn all_registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();
   #[cfg(feature = "citext")]
-  registry.register_builtin(Rc::new(CitextPlugin));
+  registry.register_builtin(&CitextPlugin);
   #[cfg(feature = "unaccent")]
-  registry.register_builtin(Rc::new(UnaccentPlugin));
+  registry.register_builtin(&UnaccentPlugin);
   #[cfg(feature = "fuzzystrmatch")]
-  registry.register_builtin(Rc::new(FuzzyStrMatchPlugin));
+  registry.register_builtin(&FuzzyStrMatchPlugin);
   #[cfg(feature = "citext")]
   registry
     .install_builtin("citext", None, None, false, false)
@@ -204,7 +202,8 @@ fn citext_comparison_hash_and_extrema() {
   assert_ne!(ext_a, ext_b);
 
   let plugin = CitextPlugin;
-  let opclass_li = plugin.index_am_li();
+  let spec = plugin.spec();
+  let opclass_li = &spec.index_am_li;
   let btree = opclass_li
     .iter()
     .find(|am| am.name == "btree")
@@ -216,7 +215,7 @@ fn citext_comparison_hash_and_extrema() {
       .iter()
       .any(|name| name == "citext_pattern_ops")
   );
-  assert_eq!(plugin.manifest().default_version, "1.8");
+  assert_eq!(spec.manifest.default_version, "1.8");
 }
 
 #[cfg(feature = "unaccent")]
@@ -593,7 +592,7 @@ fn daitch_mokotoff_matches_postgres_example() {
 }
 
 fn check_handlers<P: PgPlugin>(plugin: P, host: &mut LocalPluginCallCtx<'_>) {
-  for def in plugin.func_li() {
+  for def in plugin.spec().func_li {
     let PluginFuncHandler::ScalarPtr(handler) = def.handler else {
       panic!("{} must use a bare function pointer", def.name);
     };

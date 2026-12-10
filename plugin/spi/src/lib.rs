@@ -37,5 +37,5 @@ pub use registry::{
 pub use scope::{
   BuiltinCatalog, DbPluginState, InstalledSnapshot, PluginDelta, PluginScope, PluginUndoOp,
 };
-pub use set::{PgPlugin, PluginFactory, PluginSet};
+pub use set::{PgPlugin, PluginFactory, PluginHook, PluginSet, PluginSpec};
 pub use view::PluginCatalogView;

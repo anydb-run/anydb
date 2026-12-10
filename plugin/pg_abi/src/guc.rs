@@ -1,7 +1,7 @@
 //! PostgreSQL extension custom GUC (`DefineCustom*Variable`, `GetConfigOptionByName`, `SetConfigOption`).
 
 use core::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   ffi::{CStr, c_char, c_int, c_void},
   ptr::{copy_nonoverlapping, null, null_mut},
 };
@@ -46,6 +46,52 @@ struct RegisteredGuc {
 thread_local! {
   static GUC_STORE: RefCell<HashMap<String, RegisteredGuc>> = RefCell::new(HashMap::new());
   static CURRENT_LIB: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+  /// Stable address backing the test-only string GUC target.
+  static TEST_STR_SLOT: Cell<*mut c_char> = const { Cell::new(null_mut()) };
+}
+
+/// Seeds one string GUC entry for the integration test suite.
+pub(crate) fn test_seed_string_guc(name: &str, default_val: &str) {
+  let key = name.to_ascii_lowercase();
+  let target = GucTarget::Str(TEST_STR_SLOT.with(Cell::as_ptr));
+  GUC_STORE.with(|store| {
+    store.borrow_mut().insert(
+      key.clone(),
+      RegisteredGuc {
+        def: PluginGucDef {
+          name: key.clone().into(),
+          default_val: default_val.to_owned().into(),
+          short_desc: String::new().into(),
+        },
+        val: default_val.to_owned(),
+        target,
+        int_min: 0,
+        int_max: 0,
+        real_min: 0.0,
+        real_max: 0.0,
+        owned_str: null_mut(),
+        owner: None,
+      },
+    );
+  });
+}
+
+/// Attempts one GUC write with an injected allocation failure and reports whether it surfaced.
+pub(crate) fn test_guc_write_fails(name: &str, value: &str) -> bool {
+  set_abi_guc_with(name, value, |_| {
+    Err(MemErr::ProgramLimit("injected allocation failure"))
+  })
+  .is_err()
+}
+
+/// Whether another caller can borrow the thread-local GUC store right now.
+pub(crate) fn test_guc_store_unborrowed() -> bool {
+  GUC_STORE.with(|store| store.try_borrow_mut().is_ok())
+}
+
+/// Clears every GUC entry registered on this thread.
+pub(crate) fn test_clear_guc_store() {
+  GUC_STORE.with(|store| store.borrow_mut().clear());
 }
 
 /// Fallible allocation of a NUL-terminated C string in `TopMemoryContext`.
@@ -535,23 +581,6 @@ pub unsafe extern "C" fn set_config_option(
   })
 }
 
-/// Exported PostgreSQL `SetConfigOption` (legacy backend spelling).
-///
-/// # Safety
-/// `name` and `value` must be valid C strings when non-null.
-#[unsafe(export_name = "SetConfigOption")]
-pub unsafe extern "C" fn set_config_option_legacy(
-  name: *const c_char,
-  value: *const c_char,
-  context: c_int,
-  source: c_int,
-) {
-  ffi_guard((), || {
-    // SAFETY: Forwards the legacy four-argument call to the full PostgreSQL 19 entry point.
-    let _ = unsafe { set_config_option(name, value, context, source, 0, true, 0, false) };
-  });
-}
-
 /// Exported PostgreSQL `EmitWarningsOnPlaceholders` no-op shim.
 ///
 /// # Safety
@@ -568,46 +597,4 @@ pub unsafe extern "C" fn emit_warnings_on_placeholders(_prefix: *const c_char) {
 #[unsafe(export_name = "MarkGUCPrefixReserved")]
 pub unsafe extern "C" fn mark_guc_prefix_reserved(_prefix: *const c_char) {
   ffi_guard((), || {});
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn failed_string_allocation_releases_the_store_borrow() {
-    let mut slot: *mut c_char = null_mut();
-    let target = GucTarget::Str(&raw mut slot);
-    GUC_STORE.with(|store| {
-      store.borrow_mut().insert(
-        String::from("demo.flag"),
-        RegisteredGuc {
-          def: PluginGucDef {
-            name: "demo.flag".into(),
-            default_val: String::new().into(),
-            short_desc: String::new().into(),
-          },
-          val: String::new(),
-          target,
-          int_min: 0,
-          int_max: 0,
-          real_min: 0.0,
-          real_max: 0.0,
-          owned_str: null_mut(),
-          owner: None,
-        },
-      );
-    });
-    let error = set_abi_guc_with("demo.flag", "value", |_| {
-      Err(MemErr::ProgramLimit("injected allocation failure"))
-    })
-    .expect_err("allocation must fail");
-    assert!(matches!(error, MemErr::ProgramLimit(_)));
-    // A live `RefMut` would make this `try_borrow_mut` fail, and a real
-    // `siglongjmp` would leave it live for every later call.
-    GUC_STORE.with(|store| {
-      assert!(store.try_borrow_mut().is_ok(), "store remained borrowed");
-    });
-    GUC_STORE.with(|store| store.borrow_mut().clear());
-  }
 }

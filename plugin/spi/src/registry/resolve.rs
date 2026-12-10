@@ -3,7 +3,7 @@
 use anydb_base::SqlType;
 use ihash::{HashSet, HashSetExt};
 
-use super::{PluginRegistry, global_scope};
+use super::PluginRegistry;
 use crate::{
   def::{PluginGucDef, PluginIndexAmDef, PluginOpDef, PluginTypeDef, ascii_lower},
   func::{PluginFuncDef, func_key},
@@ -68,21 +68,23 @@ pub struct AvailableExtension {
 }
 
 impl PluginRegistry {
+  /// Runtime views visible to `scope`, explicit installs first.
+  fn scope_view_li(&self, scope: PluginScope) -> [Option<&DbPluginState>; 2] {
+    [self.state_in(scope), Some(&self.preinstalled)]
+  }
+
   /// Looks up a registered custom index access method in the active database.
   pub fn index_am(&self, name: &str) -> Option<&PluginIndexAmDef> {
     self.index_am_in(self.active_scope(), name)
   }
 
-  /// Looks up a registered custom index access method in `scope`.
+  /// Looks up a registered custom index access method in `scope` or preinstalled view.
   pub fn index_am_in(&self, scope: PluginScope, name: &str) -> Option<&PluginIndexAmDef> {
+    let key = ascii_lower(name);
     self
       .state_in(scope)
-      .and_then(|state| state.index_am_map.get(ascii_lower(name).as_ref()))
-      .or_else(|| {
-        self
-          .state_in(global_scope())
-          .and_then(|state| state.index_am_map.get(ascii_lower(name).as_ref()))
-      })
+      .and_then(|state| state.index_am_map.get(key.as_ref()))
+      .or_else(|| self.preinstalled.index_am_map.get(key.as_ref()))
   }
 
   /// Returns whether a custom index access method is currently registered.
@@ -95,49 +97,43 @@ impl PluginRegistry {
     self.guc_def_in(self.active_scope(), name)
   }
 
-  /// Looks up a custom GUC definition inside `scope`.
+  /// Looks up a custom GUC definition inside `scope` or the preinstalled view.
   pub fn guc_def_in(&self, scope: PluginScope, name: &str) -> Option<&PluginGucDef> {
     let key = ascii_lower(name);
     self
       .state_in(scope)
       .and_then(|state| state.guc_def_map.get(key.as_ref()))
-      .or_else(|| {
-        self
-          .state_in(global_scope())
-          .and_then(|state| state.guc_def_map.get(key.as_ref()))
-      })
+      .or_else(|| self.preinstalled.guc_def_map.get(key.as_ref()))
   }
 
   /// Iterates every registered custom GUC definition visible in the active database.
   pub fn guc_def_iter(&self) -> impl Iterator<Item = &PluginGucDef> {
     let mut out: Vec<&PluginGucDef> = Vec::new();
-    for scope in [self.active_scope(), global_scope()] {
-      if let Some(state) = self.state_in(scope) {
-        for guc in state.guc_def_map.values() {
-          if !out.iter().any(|existing| existing.name == guc.name) {
-            out.push(guc);
-          }
+    for state in self
+      .scope_view_li(self.active_scope())
+      .into_iter()
+      .flatten()
+    {
+      for guc in state.guc_def_map.values() {
+        if !out.iter().any(|existing| existing.name == guc.name) {
+          out.push(guc);
         }
       }
     }
     out.into_iter()
   }
 
-  /// Looks up a single installed extension record by name.
+  /// Looks up a single explicitly installed extension record by name.
   pub fn installed(&self, name: &str) -> Option<&InstalledExtension> {
     self.installed_in(self.active_scope(), name)
   }
 
-  /// Looks up a single installed extension record inside `scope`.
+  /// Looks up a single installed extension record inside `scope` or the preinstalled view.
   pub fn installed_in(&self, scope: PluginScope, name: &str) -> Option<&InstalledExtension> {
     self
       .state_in(scope)
       .and_then(|state| state.get(name))
-      .or_else(|| {
-        self
-          .state_in(global_scope())
-          .and_then(|state| state.get(name))
-      })
+      .or_else(|| self.preinstalled.get(name))
   }
 
   /// Resolves a plugin function matching `name` and `arg_cnt` in the active database.
@@ -211,11 +207,7 @@ impl PluginRegistry {
     let cand_li = self
       .state_in(scope)
       .and_then(|state| state.op_map.get(symbol))
-      .or_else(|| {
-        self
-          .state_in(global_scope())
-          .and_then(|state| state.op_map.get(symbol))
-      })?;
+      .or_else(|| self.preinstalled.op_map.get(symbol))?;
     cand_li
       .iter()
       .find(|op| op.left_ty == left_ty && op.right_ty == right_ty)
@@ -262,27 +254,26 @@ impl PluginRegistry {
     self.resolve_type_in(self.active_scope(), name)
   }
 
-  /// Resolves a custom type registered inside `scope`.
+  /// Resolves a custom type registered inside `scope` or the preinstalled view.
   pub fn resolve_type_in(&self, scope: PluginScope, name: &str) -> Option<&PluginTypeDef> {
+    let key = ascii_lower(name);
     self
       .state_in(scope)
-      .and_then(|state| state.type_map.get(ascii_lower(name).as_ref()))
-      .or_else(|| {
-        self
-          .state_in(global_scope())
-          .and_then(|state| state.type_map.get(ascii_lower(name).as_ref()))
-      })
+      .and_then(|state| state.type_map.get(key.as_ref()))
+      .or_else(|| self.preinstalled.type_map.get(key.as_ref()))
   }
 
   /// Borrows every installed extension record visible in the active database.
   pub fn installed_iter(&self) -> impl Iterator<Item = &InstalledExtension> {
     let mut out: Vec<&InstalledExtension> = Vec::new();
-    for scope in [self.active_scope(), global_scope()] {
-      if let Some(state) = self.state_in(scope) {
-        for ext in state.installed_map.values() {
-          if !out.iter().any(|existing| existing.name == ext.name) {
-            out.push(ext);
-          }
+    for state in self
+      .scope_view_li(self.active_scope())
+      .into_iter()
+      .flatten()
+    {
+      for ext in state.installed_map.values() {
+        if !out.iter().any(|existing| existing.name == ext.name) {
+          out.push(ext);
         }
       }
     }
@@ -292,13 +283,15 @@ impl PluginRegistry {
   /// Borrows every registered function overload visible in the active database.
   pub fn func_iter(&self) -> impl Iterator<Item = &PluginFuncDef> {
     let mut out: Vec<&PluginFuncDef> = Vec::new();
-    for scope in [self.active_scope(), global_scope()] {
-      if let Some(state) = self.state_in(scope) {
-        for cand_li in state.func_map.values() {
-          for func in cand_li {
-            if !out.iter().any(|existing| same_overload(existing, func)) {
-              out.push(func);
-            }
+    for state in self
+      .scope_view_li(self.active_scope())
+      .into_iter()
+      .flatten()
+    {
+      for cand_li in state.func_map.values() {
+        for func in cand_li {
+          if !out.iter().any(|existing| same_overload(existing, func)) {
+            out.push(func);
           }
         }
       }
@@ -315,12 +308,10 @@ impl PluginRegistry {
   pub fn installed_li_in(&self, scope: PluginScope) -> Vec<InstalledExtension> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
-    for view in [scope, global_scope()] {
-      if let Some(state) = self.state_in(view) {
-        for ext in state.installed_map.values() {
-          if seen.insert(ext.name.clone()) {
-            out.push(ext.clone());
-          }
+    for state in self.scope_view_li(scope).into_iter().flatten() {
+      for ext in state.installed_map.values() {
+        if seen.insert(ext.name.clone()) {
+          out.push(ext.clone());
         }
       }
     }
@@ -346,19 +337,17 @@ impl PluginRegistry {
       });
     }
     let mut seen: HashSet<String> = HashSet::new();
-    for view in [scope, global_scope()] {
-      if let Some(state) = self.state_in(view) {
-        for (name, installed) in &state.installed_map {
-          if self.builtin.contains(name) || !seen.insert(name.clone()) {
-            continue;
-          }
-          out.push(AvailableExtension {
-            name: name.clone(),
-            default_version: installed.version.clone(),
-            installed_version: Some(installed.version.clone()),
-            comment: installed.comment.clone(),
-          });
+    for state in self.scope_view_li(scope).into_iter().flatten() {
+      for (name, installed) in &state.installed_map {
+        if self.builtin.contains(name) || !seen.insert(name.clone()) {
+          continue;
         }
+        out.push(AvailableExtension {
+          name: name.clone(),
+          default_version: installed.version.clone(),
+          installed_version: Some(installed.version.clone()),
+          comment: installed.comment.clone(),
+        });
       }
     }
     out.sort_by(|left, right| left.name.cmp(&right.name));
@@ -373,13 +362,11 @@ impl PluginRegistry {
   /// Lists every registered plugin function visible inside `scope`.
   pub fn all_func_li_in(&self, scope: PluginScope) -> Vec<PluginFuncDef> {
     let mut out: Vec<PluginFuncDef> = Vec::new();
-    for view in [scope, global_scope()] {
-      if let Some(state) = self.state_in(view) {
-        for cand_li in state.func_map.values() {
-          for func in cand_li {
-            if !out.iter().any(|existing| same_overload(existing, func)) {
-              out.push(func.clone());
-            }
+    for state in self.scope_view_li(scope).into_iter().flatten() {
+      for cand_li in state.func_map.values() {
+        for func in cand_li {
+          if !out.iter().any(|existing| same_overload(existing, func)) {
+            out.push(func.clone());
           }
         }
       }
@@ -390,24 +377,19 @@ impl PluginRegistry {
 
   /// Builds an isolated read view of `scope` for one query.
   ///
-  /// The returned registry shares the immutable built-in catalog but owns a
-  /// private copy of the scope's installed extensions, functions, operators,
-  /// types and GUCs, so query-time mutation cannot leak across databases.
+  /// The returned registry shares the immutable built-in catalog and a private
+  /// copy of the core-wide preinstalled view, and owns one private copy of the
+  /// scope's explicit installs, functions, operators, types and GUCs, so
+  /// query-time mutation cannot leak across databases.
   #[must_use]
   pub fn scoped_view(&self, scope: PluginScope) -> PluginRegistry {
     let mut out = Self::new();
     out.builtin = self.builtin.clone();
     out.next_oid = self.next_oid;
-    let mut state = DbPluginState::new(scope);
+    out.preinstalled = self.preinstalled.clone();
     if let Some(source) = self.state_in(scope) {
-      state.merge_from(source);
+      out.db_map.insert(scope, source.clone());
     }
-    if scope != global_scope()
-      && let Some(global) = self.state_in(global_scope())
-    {
-      state.merge_absent(global);
-    }
-    out.db_map.insert(scope, state);
     out.active_scope = scope;
     out
   }
