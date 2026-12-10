@@ -587,7 +587,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let scan = self
       .hash_live_scan(ctx.view, ctx.meta, ctx.now, mutation_li)
       .await?;
-    if scan.changed && !scan.field_li.is_empty() {
+    if scan.field_li.is_empty() {
+      // Every field either expired or never existed: the container itself is
+      // gone, so drop the metadata row and let GC reclaim the versioned rows.
+      self.push_drop(ctx.key, ctx.meta, mutation_li)?;
+      return Ok(scan.field_li);
+    }
+    if scan.changed {
       if ctx.meta.len_mode != 0 {
         self.share_meta(ctx.key, mutation_li);
       }
@@ -600,9 +606,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           mutation_li,
         )
         .await?;
-    }
-    if scan.field_li.is_empty() && !scan.changed {
-      self.push_drop(ctx.key, ctx.meta, mutation_li)?;
     }
     Ok(scan.field_li)
   }

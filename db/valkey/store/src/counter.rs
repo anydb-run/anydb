@@ -218,27 +218,20 @@ impl AdaptiveCounter {
   /// Appends the shard mutations of one plan.
   ///
   /// `scope` is `(tenant, database, version)` of the container that owns the
-  /// counter. `shard_li` is the shard snapshot read in the same transaction, so
-  /// a shard increment accumulates onto its stored value instead of replacing
-  /// it with a single delta.
+  /// counter. `shard_li` is the shard snapshot read in the same transaction and
+  /// is updated in place, so several plans that target one shard accumulate
+  /// onto its latest value instead of overwriting each other.
   pub fn push_mutation_li(
     &self,
     scope: (TenantId, DatabaseId, u64),
     plan: CounterPlan,
-    shard_li: &[i64],
+    shard_li: &mut [i64],
     mutation_li: &mut Vec<MutationEntry>,
   ) {
-    let (tenant_id, db_id, version) = scope;
     match plan {
       CounterPlan::Inline { .. } => {}
       CounterPlan::Shard { slot, delta } => {
-        push_shard(
-          (tenant_id, db_id, version),
-          slot,
-          delta,
-          shard_li,
-          mutation_li,
-        );
+        push_shard(scope, slot, delta, shard_li, mutation_li);
       }
       CounterPlan::Promote { base, slot, delta } => {
         // The inline total always seeds shard zero; the promoting increment is
@@ -246,17 +239,13 @@ impl AdaptiveCounter {
         let seed_delta = if slot == 0 { delta } else { 0 };
         if base != 0 || slot == 0 {
           let seed = base.saturating_add(seed_delta).max(0);
-          let key = counter_slot_key(tenant_id, db_id, version, 0);
-          mutation_li.push(MutationEntry::put(&key, &CounterDelta::encode(seed)));
+          push_slot(scope, 0, seed, mutation_li);
+          if let Some(value) = shard_li.get_mut(0) {
+            *value = seed;
+          }
         }
         if slot != 0 {
-          push_shard(
-            (tenant_id, db_id, version),
-            slot,
-            delta,
-            shard_li,
-            mutation_li,
-          );
+          push_shard(scope, slot, delta, shard_li, mutation_li);
         }
       }
     }
@@ -321,7 +310,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .values()
       .fold(0_i128, |sum, delta| sum.saturating_add(i128::from(*delta)));
     let inline = meta.len_mode == 0;
-    let (total, shard_li) = if inline {
+    let (total, mut shard_li) = if inline {
       let total = u64::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
       (total, vec![0_i64; SHARD_CNT])
     } else {
@@ -339,7 +328,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       counter.push_mutation_li(
         (self.tenant_id, self.db_id, meta.version),
         plan,
-        &shard_li,
+        &mut shard_li,
         mutation_li,
       );
     }
@@ -362,15 +351,38 @@ fn push_shard(
   scope: (TenantId, DatabaseId, u64),
   slot: u8,
   delta: i64,
-  shard_li: &[i64],
+  shard_li: &mut [i64],
   mutation_li: &mut Vec<MutationEntry>,
 ) {
   if delta == 0 {
     return;
   }
-  let (tenant_id, db_id, version) = scope;
-  let cur = shard_li.get(usize::from(slot)).copied().unwrap_or(0);
+  let idx = usize::from(slot);
+  let cur = shard_li.get(idx).copied().unwrap_or(0);
   let next = cur.saturating_add(delta).max(0);
+  if let Some(value) = shard_li.get_mut(idx) {
+    *value = next;
+  }
+  push_slot(scope, slot, next, mutation_li);
+}
+
+/// Appends one shard write, replacing an earlier write to the same row.
+///
+/// A batch processes its shards in map order, so shard zero can be seeded by a
+/// promotion and then touched again by a later increment. Keeping at most one
+/// mutation per row lets the last accumulated value win without sending a
+/// duplicate key to the transaction buffer.
+fn push_slot(
+  scope: (TenantId, DatabaseId, u64),
+  slot: u8,
+  value: i64,
+  mutation_li: &mut Vec<MutationEntry>,
+) {
+  let (tenant_id, db_id, version) = scope;
   let key = counter_slot_key(tenant_id, db_id, version, slot);
-  mutation_li.push(MutationEntry::put(&key, &CounterDelta::encode(next)));
+  let encoded = CounterDelta::encode(value);
+  match mutation_li.iter_mut().find(|entry| entry.key == key) {
+    Some(entry) => entry.value = encoded.to_vec(),
+    None => mutation_li.push(MutationEntry::put(&key, &encoded)),
+  }
 }

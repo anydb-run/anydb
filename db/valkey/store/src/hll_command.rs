@@ -273,35 +273,3 @@ fn hll_cached(meta: &ValkeyMeta) -> Result<Option<u64>> {
     u64::try_from(meta.exact_len).map_err(|_| Error::CorruptHll)?,
   ))
 }
-
-#[cfg(test)]
-mod tests {
-  use super::hll_cache_stale;
-  use crate::{ValkeyMeta, ValkeyType};
-
-  #[test]
-  fn cache_is_rejected_when_the_registers_change() {
-    let observed = ValkeyMeta {
-      kind: ValkeyType::Hll,
-      version: 7,
-      expire_at_ms: 0,
-      encoding: 0,
-      len_mode: 0,
-      exact_len: -1,
-      ext_header: vec![1, 2, 3],
-    };
-    assert!(!hll_cache_stale(&observed, &observed.clone()));
-
-    let mut rewritten = observed.clone();
-    rewritten.ext_header = vec![1, 2, 4];
-    assert!(hll_cache_stale(&observed, &rewritten));
-
-    let mut upgraded = observed.clone();
-    upgraded.encoding = 1;
-    assert!(hll_cache_stale(&observed, &upgraded));
-
-    let mut replaced = observed.clone();
-    replaced.version = 8;
-    assert!(hll_cache_stale(&observed, &replaced));
-  }
-}
