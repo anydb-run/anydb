@@ -1,0 +1,140 @@
+use core::{
+  cell::Cell,
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+
+use anydb_base::{DatabaseId, TenantId};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_valkey_queue::{
+  AddId, GroupReadId, GroupStart, QueueCfg, StreamId, ValkeyQueue, XAddCfg, XReadGroupCfg,
+};
+use anydb_valkey_store::ValkeyKeyspace;
+
+thread_local! {
+  static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
+}
+
+fn now_ms() -> u64 {
+  NOW_MS.with(Cell::get)
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+      return value;
+    }
+  }
+}
+
+fn tenant() -> TenantId {
+  TenantId::new(1)
+}
+
+fn db() -> DatabaseId {
+  DatabaseId::new(2)
+}
+
+fn setup() -> ValkeyQueue<MockTiKvClient> {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster, codec);
+  ValkeyQueue::new(client, keyspace, tenant(), db(), QueueCfg::default())
+    .unwrap()
+    .with_clock(now_ms)
+}
+
+fn v(text: &str) -> Vec<u8> {
+  text.as_bytes().to_vec()
+}
+
+fn add(queue: &ValkeyQueue<MockTiKvClient>, idx: u64) {
+  block_on(queue.xadd(
+    b"s",
+    AddId::Explicit(StreamId::new(idx, 0)),
+    &[v("f"), v("v")],
+    &XAddCfg::default(),
+  ))
+  .unwrap();
+}
+
+#[test]
+fn duplicate_group_read_advances_one_shared_group_row() {
+  let queue = setup();
+  for idx in 1..=3_u64 {
+    add(&queue, idx);
+  }
+  block_on(queue.xgroup_create(b"s", b"g", GroupStart::Id(StreamId::ZERO), false, None)).unwrap();
+
+  let key_li = [b"s".to_vec(), b"s".to_vec()];
+  let out = block_on(queue.xreadgroup(
+    b"g",
+    b"c1",
+    &key_li,
+    &[GroupReadId::New, GroupReadId::New],
+    &XReadGroupCfg {
+      count: Some(2),
+      ..XReadGroupCfg::default()
+    },
+  ))
+  .unwrap()
+  .unwrap();
+  // The two occurrences share one in-memory group row: the first uses the
+  // initial last-delivered identifier, the second continues from the advanced
+  // one instead of overwriting the first update with a stale snapshot.
+  assert_eq!(out.len(), 2);
+  assert_eq!(
+    out[0]
+      .entry_li
+      .iter()
+      .map(|entry| entry.id)
+      .collect::<Vec<_>>(),
+    vec![StreamId::new(1, 0), StreamId::new(2, 0)]
+  );
+  assert_eq!(
+    out[1]
+      .entry_li
+      .iter()
+      .map(|entry| entry.id)
+      .collect::<Vec<_>>(),
+    vec![StreamId::new(3, 0)]
+  );
+
+  let group_li = block_on(queue.xinfo_groups(b"s")).unwrap();
+  assert_eq!(group_li.len(), 1);
+  assert_eq!(group_li[0].consumer_cnt, 1);
+  assert_eq!(group_li[0].pending, 3);
+  assert_eq!(group_li[0].last_delivered_id, StreamId::new(3, 0));
+  assert_eq!(group_li[0].entries_read, 3);
+  assert_eq!(group_li[0].lag, 0);
+
+  let consumer_li = block_on(queue.xinfo_consumers(b"s", b"g")).unwrap();
+  assert_eq!(consumer_li.len(), 1);
+  assert_eq!(consumer_li[0].pending, 3);
+
+  let pending = block_on(queue.xpending(b"s", b"g")).unwrap();
+  assert_eq!(pending.cnt, 3);
+  assert_eq!(pending.min_id, Some(StreamId::new(1, 0)));
+  assert_eq!(pending.max_id, Some(StreamId::new(3, 0)));
+  assert_eq!(pending.consumer_pending_li.len(), 1);
+  assert_eq!(pending.consumer_pending_li[0].cnt, 3);
+
+  // A repeated command finds the group already at the tail.
+  assert!(
+    block_on(queue.xreadgroup(
+      b"g",
+      b"c1",
+      &key_li,
+      &[GroupReadId::New, GroupReadId::New],
+      &XReadGroupCfg::default(),
+    ))
+    .unwrap()
+    .is_none()
+  );
+  assert_eq!(block_on(queue.xinfo_groups(b"s")).unwrap()[0].pending, 3);
+  assert_eq!(block_on(queue.xpending(b"s", b"g")).unwrap().cnt, 3);
+}

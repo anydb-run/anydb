@@ -14,6 +14,7 @@ use crate::{
   engine::{TxnCtx, ValkeyQueue},
   error::{Error, Result},
   stream::{GroupMeta, PendingMeta, StreamEntry, StreamId, StreamState, TrimBy, TrimCfg},
+  stream_group_store::pending_owner_version,
   stream_key::{entry_high, entry_key, entry_low, group_meta_key, id_of_pending_key, pel_range},
 };
 
@@ -21,6 +22,8 @@ use crate::{
 pub(crate) const STREAM_TRIM_WORK_MAX: usize = 1 << 14;
 /// Rows read by one page of an unbounded row sweep.
 pub(crate) const STREAM_SWEEP_PAGE: u32 = 1_024;
+/// Rows read by the first pending-edge probe.
+const PEL_EDGE_PROBE_PAGE: u32 = 8;
 /// [`STREAM_SWEEP_PAGE`] as a native-width count.
 pub(crate) const STREAM_SWEEP_PAGE_USIZE: usize = STREAM_SWEEP_PAGE as usize;
 
@@ -334,10 +337,14 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Reads the smallest or largest live pending identifier of one group.
   ///
   /// A pending row left behind by a deleted consumer is skipped and removed, so
-  /// the reported edge always belongs to a consumer that still exists.
+  /// the reported edge always belongs to a consumer that still exists. The first
+  /// probe reads only a small window; the sweep widens to one full page only
+  /// when the whole window consisted of tombstones, so a healthy summary never
+  /// reads thousands of rows.
   pub(crate) async fn stream_pel_edge(
     &self,
     ctx: &mut TxnCtx<'_, B>,
+    key: &[u8],
     version: u64,
     group: &[u8],
     reverse: bool,
@@ -345,48 +352,55 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let (begin, end) = pel_range(self.tenant_id(), self.db_id(), version, group)?;
     let mut forward = begin.clone();
     let mut backward = end.clone();
+    let mut limit = PEL_EDGE_PROBE_PAGE;
+    let mut swept = false;
     loop {
       let pair_li = if reverse {
         self
           .store
-          .view_scan_reverse(&ctx.view(), &begin, &backward, STREAM_SWEEP_PAGE)
+          .view_scan_reverse(&ctx.view(), &begin, &backward, limit)
           .await?
       } else {
         self
           .store
-          .view_scan(&ctx.view(), &forward, &end, STREAM_SWEEP_PAGE)
+          .view_scan(&ctx.view(), &forward, &end, limit)
           .await?
       };
-      if pair_li.is_empty() {
+      let page_len = pair_li.len();
+      if page_len == 0 {
         return Ok(None);
       }
-      let page_len = pair_li.len();
       let next_cursor = if reverse {
-        pair_li.last().map(|(key, _)| key.clone())
+        pair_li.last().map(|(row_key, _)| row_key.clone())
       } else {
-        let mut key = pair_li.last().map(|(key, _)| key.clone());
-        if let Some(key) = key.as_mut() {
-          key.push(0);
+        let mut row_key = pair_li.last().map(|(row_key, _)| row_key.clone());
+        if let Some(row_key) = row_key.as_mut() {
+          row_key.push(0);
         }
-        key
+        row_key
       };
-      let mut row_li = Vec::with_capacity(pair_li.len());
-      let mut owner_li = Vec::with_capacity(pair_li.len());
-      for (key, raw) in pair_li {
+      let mut row_li = Vec::with_capacity(page_len);
+      let mut owner_li = Vec::with_capacity(page_len);
+      for (row_key, raw) in pair_li {
         let pending = PendingMeta::decode(&raw)?;
-        owner_li.push(pending.consumer);
-        row_li.push((id_of_pending_key(&key)?, key));
+        owner_li.push(pending.consumer.clone());
+        row_li.push((id_of_pending_key(&row_key)?, row_key, pending));
       }
       let version_by_owner = self
         .consumer_version_map(ctx, version, group, &owner_li)
         .await?;
-      for (idx, (id, key)) in row_li.iter().enumerate() {
-        if version_by_owner.contains_key(&owner_li[idx]) {
+      for (id, row_key, pending) in &row_li {
+        if pending_owner_version(&version_by_owner, pending).is_some() {
           return Ok(Some(*id));
         }
-        ctx.mutation_li.push(MutationEntry::delete(key));
+        if !swept {
+          // The tombstone removal has to conflict with a concurrent `DEL`.
+          self.store.share_meta(key, ctx.mutation_li);
+          swept = true;
+        }
+        ctx.mutation_li.push(MutationEntry::delete(row_key));
       }
-      if page_len < STREAM_SWEEP_PAGE_USIZE {
+      if page_len < usize::try_from(limit).map_err(|_| Error::BadCount)? {
         return Ok(None);
       }
       let Some(next_cursor) = next_cursor else {
@@ -397,6 +411,8 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       } else {
         forward = next_cursor;
       }
+      // The probe window was entirely stale, so continue with a full page.
+      limit = STREAM_SWEEP_PAGE;
     }
   }
 
