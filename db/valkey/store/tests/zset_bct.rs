@@ -10,7 +10,8 @@ use anydb_kv::{KvError, TiKvTxn, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
   Error, GcDrain, KeyValue, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem,
-  ZRangeBy, ZRangeCfg, ZSET_BCT_LEAF_MAX, ZScoreBound, decode_meta, meta_key, sub_key, version_end,
+  ZRangeBy, ZRangeCfg, ZSET_BCT_LEAF_MAX, ZScoreBound, decode_meta, encode_meta, meta_key, sub_key,
+  version_end, zset_index_start,
 };
 
 thread_local! {
@@ -568,6 +569,42 @@ fn bct_enabled_writes_still_share_the_metadata_lock() {
     .unwrap()
     .added,
     1
+  );
+}
+
+#[test]
+fn maintain_propagates_non_retryable_anchor_corruption() {
+  let f = fixture();
+  block_on(f.store.zadd(b"z", &scale_li(8_200), ZAddCfg::default())).unwrap();
+  let mut meta = f.meta(b"z").unwrap();
+  assert!(!meta.bct_enabled());
+  // Claim a materialized tree whose anchor level is empty, so the primary write
+  // succeeds and only the post-commit maintenance pass rebuilds the tree.
+  meta.set_bct_enabled(true);
+  let key = meta_key(tenant(), db(), b"z");
+  let broken = zset_index_start(tenant(), db(), meta.version);
+  let mut txn = block_on(begin_mock(
+    f.cluster.clone(),
+    f.cluster.codec("anydb").unwrap(),
+    TxnCfg::new(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  txn.put(&key, &encode_meta(&meta).unwrap()).unwrap();
+  txn.put(&broken, &[]).unwrap();
+  block_on(txn.commit()).unwrap();
+
+  let result = block_on(f.store.zadd(
+    b"z",
+    &[ZItem::new(9_000.0, b"fresh".to_vec())],
+    ZAddCfg::default(),
+  ));
+  // The primary write committed before the rebuild hit the malformed index row;
+  // the non-retryable corruption propagated instead of being retried or hidden.
+  assert!(matches!(result, Err(Error::CorruptZSet)));
+  assert_eq!(
+    block_on(f.store.zscore(b"z", b"fresh")).unwrap(),
+    Some(9_000.0)
   );
 }
 

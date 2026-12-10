@@ -80,7 +80,7 @@ pub fn set_inline_decode(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
   }
   let mut reader = WireReader::new(raw);
   let cnt = usize::from(reader.u16().map_err(|_| Error::CorruptSet)?);
-  let mut out = Vec::with_capacity(cnt);
+  let mut out = Vec::with_capacity(cnt.min(INLINE_MAX_ITEMS));
   for _ in 0..cnt {
     let len = usize::from(reader.u16().map_err(|_| Error::CorruptSet)?);
     out.push(reader.take(len).map_err(|_| Error::CorruptSet)?.to_vec());

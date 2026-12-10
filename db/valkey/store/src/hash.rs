@@ -29,9 +29,9 @@ use crate::{
 };
 
 /// Encoding tag of an inline hash.
-pub(crate) const HASH_ENC_INLINE: u8 = 0;
+pub const HASH_ENC_INLINE: u8 = 0;
 /// Encoding tag of an externally stored hash.
-pub(crate) const HASH_ENC_EXTERNAL: u8 = 1;
+pub const HASH_ENC_EXTERNAL: u8 = 1;
 
 /// Rows read by one page of a full hash sweep.
 const HASH_SWEEP_PAGE: u32 = 1_024;
@@ -168,7 +168,7 @@ pub fn hash_inline_decode(raw: &[u8]) -> Result<Vec<HashField>> {
   }
   let mut reader = WireReader::new(raw);
   let cnt = usize::from(reader.u16().map_err(|_| Error::CorruptHash)?);
-  let mut out = Vec::with_capacity(cnt);
+  let mut out = Vec::with_capacity(cnt.min(INLINE_MAX_ITEMS));
   for _ in 0..cnt {
     let expire_at_ms = reader.u64().map_err(|_| Error::CorruptHash)?;
     let field_len = usize::from(reader.u16().map_err(|_| Error::CorruptHash)?);
@@ -208,8 +208,8 @@ pub(crate) fn hash_row_expire(raw: &[u8]) -> Option<u64> {
   Some(u64::from_be_bytes(head))
 }
 
-/// Decodes one external field row.
-pub(crate) fn hash_row_decode(raw: &[u8]) -> Result<(u64, Vec<u8>)> {
+/// Decodes one external field row into its deadline and value bytes.
+pub fn hash_row_decode(raw: &[u8]) -> Result<(u64, Vec<u8>)> {
   if raw.len() < 8 {
     return Err(Error::CorruptHash);
   }

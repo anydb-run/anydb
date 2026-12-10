@@ -3,8 +3,8 @@ use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, Repli
 use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
 use anydb_valkey_repl::{Error, OutboundCfg, ValkeyCdcEncoder};
 use anydb_valkey_store::{
-  SubTag, ValkeyMeta, ValkeyType, encode_meta, hash_field_key, meta_key, set_data_key, sub_key,
-  zset_data_key,
+  Error as StoreError, SubTag, ValkeyMeta, ValkeyType, encode_meta, hash_field_key, meta_key,
+  set_data_key, sub_key, zset_data_key,
 };
 
 fn tenant() -> TenantId {
@@ -149,7 +149,8 @@ fn inline_zset_meta(version: u64, item_li: &[(&[u8], f64)]) -> Vec<u8> {
   for (member, score) in item_li {
     ext_header.extend_from_slice(&(member.len() as u32).to_be_bytes());
     ext_header.extend_from_slice(member);
-    ext_header.extend_from_slice(&score.to_bits().to_be_bytes());
+    // Scores use the little-endian layout shared with the store's `D` rows.
+    ext_header.extend_from_slice(&score.to_bits().to_le_bytes());
   }
   encode_meta(&ValkeyMeta {
     kind: ValkeyType::ZSet,
@@ -454,7 +455,14 @@ fn truncated_inline_headers_are_corrupt() {
     let key = meta_key(tenant(), db(), b"broken");
     let value = inline_body_meta(kind, 7, vec![0]);
     let result = encoder.encode_batch(&batch(EngineKind::Valkey, &[put(&key, &value)]));
-    assert!(matches!(result, Err(Error::Corrupt)), "kind {kind:?}");
+    let corrupt = match kind {
+      ValkeyType::Hash => matches!(result, Err(Error::Store(StoreError::CorruptHash))),
+      ValkeyType::List => matches!(result, Err(Error::Corrupt)),
+      ValkeyType::Set => matches!(result, Err(Error::Store(StoreError::CorruptSet))),
+      ValkeyType::ZSet => matches!(result, Err(Error::Store(StoreError::CorruptZSet))),
+      _ => false,
+    };
+    assert!(corrupt, "kind {kind:?}");
   }
 }
 
@@ -515,10 +523,7 @@ fn rejects_nan_scores() {
   let key = meta_key(tenant(), db(), b"zset");
   let value = inline_zset_meta(12, &[(b"m", f64::NAN)]);
   let result = encoder.encode_batch(&batch(EngineKind::Valkey, &[put(&key, &value)]));
-  assert!(matches!(
-    result,
-    Err(Error::Protocol("NaN sorted-set score"))
-  ));
+  assert!(matches!(result, Err(Error::Store(StoreError::CorruptZSet))));
 }
 
 #[test]

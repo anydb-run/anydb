@@ -156,9 +156,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         let key_tail = queue_key
           .strip_prefix(SYS_VALKEY_GC)
           .ok_or(Error::CorruptMeta)?;
-        let (tail, rest) = GcKeyTail::ref_from_prefix(key_tail).map_err(|_| Error::CorruptMeta)?;
-        if !rest.is_empty()
-          || tail.tenant_id.get() != task.tenant_id.get()
+        let tail = GcKeyTail::ref_from_bytes(key_tail).map_err(|_| Error::CorruptMeta)?;
+        if tail.tenant_id.get() != task.tenant_id.get()
           || tail.db_id.get() != task.db_id.get()
           || tail.version.get() != task.version.get()
         {

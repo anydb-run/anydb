@@ -65,7 +65,7 @@ pub(crate) struct WriteOpt {
 }
 
 /// Read view shared by metadata and chunk row reads.
-pub(crate) enum View<'a, B: KvClient + 'static> {
+pub enum View<'a, B: KvClient + 'static> {
   /// Standalone snapshot timestamp.
   Snapshot(u64),
   /// Transaction snapshot used by read-modify-write commands.
@@ -146,7 +146,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Current time in Unix milliseconds of one read view.
   #[inline]
-  pub(crate) fn now_ms(&self, view: &View<'_, B>) -> u64 {
+  pub fn now_ms(&self, view: &View<'_, B>) -> u64 {
     self.clock.map_or_else(|| view.now_ms(), |clock| clock())
   }
 
@@ -195,7 +195,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// concurrent `DEL` or lazy expiry could delete the row and strand the rows
   /// they commit. A shared lock lets independent writers coexist while an
   /// exclusive metadata delete still conflicts.
-  pub(crate) fn share_meta(&self, key: &[u8], mutation_li: &mut Vec<MutationEntry>) {
+  pub fn share_meta(&self, key: &[u8], mutation_li: &mut Vec<MutationEntry>) {
     let meta_key = self.meta_key_of(key);
     if !mutation_li.iter().any(|entry| entry.key == meta_key) {
       mutation_li.push(MutationEntry::shared_lock(&meta_key));
@@ -208,7 +208,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Starts one optimistic transaction for a read-modify-write command.
-  pub(crate) async fn begin_txn(&self) -> Result<TiKvTxn<B>> {
+  pub async fn begin_txn(&self) -> Result<TiKvTxn<B>> {
     let txn = TiKvTxn::begin(
       self.backend.clone(),
       TxnCfg::optimistic(),
@@ -245,11 +245,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Version of a single container write inside one transaction.
-  pub(crate) async fn next_version(
-    &self,
-    txn: &TiKvTxn<B>,
-    old: Option<&ValkeyMeta>,
-  ) -> Result<u64> {
+  pub async fn next_version(&self, txn: &TiKvTxn<B>, old: Option<&ValkeyMeta>) -> Result<u64> {
     let mut alloc = VersionSeq::new(txn);
     self.next_version_from_txn(&mut alloc, old).await
   }
@@ -297,14 +293,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Captures one standalone read snapshot.
-  pub(crate) async fn snapshot_view(&self) -> Result<View<'static, B>> {
+  pub async fn snapshot_view(&self) -> Result<View<'static, B>> {
     let ts = self.backend.tso().await?;
     self.last_ts.set(ts);
     Ok(View::Snapshot(ts))
   }
 
   /// Reads one batch of logical user rows through `view`.
-  pub(crate) async fn view_get_li(
+  pub async fn view_get_li(
     &self,
     view: &View<'_, B>,
     key_li: Vec<Vec<u8>>,
@@ -342,7 +338,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Scans one logical user range through `view`.
-  pub(crate) async fn view_scan(
+  pub async fn view_scan(
     &self,
     view: &View<'_, B>,
     begin: &[u8],
@@ -375,7 +371,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Scans one logical user range in descending key order through `view`.
-  pub(crate) async fn view_scan_reverse(
+  pub async fn view_scan_reverse(
     &self,
     view: &View<'_, B>,
     begin: &[u8],
@@ -408,7 +404,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Loads metadata rows through `view` without applying lazy expiry.
-  pub(crate) async fn fetch_meta_view(
+  pub async fn fetch_meta_view(
     &self,
     view: &View<'_, B>,
     key_li: &[Vec<u8>],
@@ -430,11 +426,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Expired slots become `None` and their metadata is returned so the caller
   /// can either discard it inside the same transaction or clean it up in a
   /// separate conflict-checked transaction.
-  pub(crate) async fn load_meta_view(
-    &self,
-    view: &View<'_, B>,
-    key_li: &[Vec<u8>],
-  ) -> Result<MetaLoad> {
+  pub async fn load_meta_view(&self, view: &View<'_, B>, key_li: &[Vec<u8>]) -> Result<MetaLoad> {
     let mut meta_li = self.fetch_meta_view(view, key_li).await?;
     let now = self.now_ms(view);
     let mut expired_li = Vec::new();
@@ -643,7 +635,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Commits one mutation batch read through `txn` and closes it.
-  pub(crate) async fn finish_txn(
+  pub async fn finish_txn(
     &self,
     mut txn: TiKvTxn<B>,
     mutation_li: Vec<MutationEntry>,
@@ -741,7 +733,7 @@ pub(crate) fn int64_text(meta: &ValkeyMeta) -> Result<String> {
 ///
 /// The eight big-endian header bytes are decoded in place, so an integer read
 /// does not allocate an intermediate `String` or parse it back.
-pub(crate) fn int64_value(meta: &ValkeyMeta) -> Result<i64> {
+pub fn int64_value(meta: &ValkeyMeta) -> Result<i64> {
   let raw: [u8; STRING_INT64_BYTES] = meta
     .ext_header
     .as_slice()

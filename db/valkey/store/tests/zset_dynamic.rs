@@ -160,7 +160,7 @@ fn range_cfg(rev: bool) -> ZRangeCfg {
 }
 
 #[test]
-fn external_score_rows_share_the_big_endian_codec() {
+fn inline_and_external_score_codec_is_little_endian() {
   let f = fixture();
   // More than `INLINE_MAX_ITEMS` elements promote the set to external rows.
   let item_li = score_li(1, 66);
@@ -168,12 +168,30 @@ fn external_score_rows_share_the_big_endian_codec() {
   let version = f.meta(b"z").unwrap().version;
   let data_li = f.tag_pair_li(version, SubTag::Data);
   assert_eq!(data_li.len(), item_li.len());
-  for (key, raw) in data_li {
+  let one_raw = data_li
+    .iter()
+    .find(|(key, _)| key.ends_with(b"q00001"))
+    .map(|(_, raw)| raw.clone())
+    .expect("q00001 primary row");
+  for (key, raw) in &data_li {
     let member = key.get(27..).unwrap();
     let idx: usize = str::from_utf8(&member[1..]).unwrap().parse().unwrap();
-    // The primary row and the inline payload share one score encoding.
-    assert_eq!(raw, (idx as f64).to_le_bytes().to_vec());
+    // Every primary row uses the shared little-endian score encoding.
+    assert_eq!(raw, &(idx as f64).to_le_bytes().to_vec());
   }
+
+  // The inline payload lays out one little-endian score after its member, so it
+  // matches the primary row of the same element byte for byte.
+  let inline_li = [ZItem::new(1.0, b"q00001".to_vec())];
+  block_on(f.store.zadd(b"zi", &inline_li, ZAddCfg::default())).unwrap();
+  let inline_meta = f.meta(b"zi").unwrap();
+  assert_eq!(inline_meta.encoding_tag(), 0);
+  let raw = inline_meta.ext_header.as_slice();
+  let member_len = u32::from_be_bytes(raw.get(4..8).unwrap().try_into().unwrap());
+  let member_len = usize::try_from(member_len).unwrap();
+  assert_eq!(raw.get(8..8 + member_len), Some(b"q00001".as_slice()));
+  let score_raw = raw.get(8 + member_len..16 + member_len).unwrap();
+  assert_eq!(score_raw, one_raw.as_slice());
 }
 
 #[test]
