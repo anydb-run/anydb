@@ -286,9 +286,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .set_sample_index_scan(view, &begin, &end, take, &mut out)
       .await?;
     if out.len() < take {
+      // Wrap to the rows before the random cursor. The continuation scan must
+      // target the absolute `take` count: `out` already holds the rows found
+      // after the cursor, and the helper stops once `out.len()` reaches it.
       let start = self.set_index_start_of(meta.version);
       self
-        .set_sample_index_scan(view, &start, &end, take - out.len(), &mut out)
+        .set_sample_index_scan(view, &start, &begin, take, &mut out)
         .await?;
     }
     Ok(out)

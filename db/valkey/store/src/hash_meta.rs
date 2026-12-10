@@ -58,7 +58,7 @@ pub(crate) struct HashMetadata {
 impl HashMetadata {
   /// Builds one record from a complete field list.
   #[must_use]
-  pub(crate) fn of_fields(field_li: &[HashField]) -> Self {
+  pub(crate) fn of_field_li(field_li: &[HashField]) -> Self {
     let mut persist_cnt = 0_u64;
     let mut min = u64::MAX;
     let mut max = 0_u64;
@@ -76,13 +76,6 @@ impl HashMetadata {
       min_exptime: U64::new(if min == u64::MAX { 0 } else { min }),
       max_exptime: U64::new(max),
     }
-  }
-
-  /// Whether at least one stored field carries a deadline.
-  #[inline]
-  #[must_use]
-  pub(crate) const fn has_ttl(self) -> bool {
-    self.flag & HASH_FLAG_TTL != 0
   }
 
   /// Whether every stored field deadline already passed.
@@ -149,6 +142,8 @@ pub(crate) struct HashMetaDelta {
   add_deadline_li: Vec<u64>,
   /// Expiry index rows removed by this command.
   drop_row_li: Vec<Vec<u8>>,
+  /// Deadlines carried by the removed expiry index rows.
+  drop_deadline_li: Vec<u64>,
 }
 
 impl HashMetaDelta {
@@ -157,6 +152,13 @@ impl HashMetaDelta {
   #[must_use]
   pub(crate) fn is_empty(&self) -> bool {
     self.persist_delta == 0 && self.add_deadline_li.is_empty() && self.drop_row_li.is_empty()
+  }
+
+  /// Deadlines removed by this change set.
+  #[inline]
+  #[must_use]
+  fn drop_deadline_li(&self) -> &[u64] {
+    &self.drop_deadline_li
   }
 
   /// Records one persistent field insertion or removal.
@@ -173,10 +175,13 @@ impl HashMetaDelta {
     }
   }
 
-  /// Records one removed expiry index row.
+  /// Records one removed expiry index row and its deadline.
   #[inline]
-  pub(crate) fn drop_row(&mut self, row: Vec<u8>) {
+  pub(crate) fn drop_row(&mut self, row: Vec<u8>, deadline: u64) {
     self.drop_row_li.push(row);
+    if deadline != 0 {
+      self.drop_deadline_li.push(deadline);
+    }
   }
 }
 
@@ -187,6 +192,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// inline counter update that may have promoted the length representation is
   /// preserved. A pending delete of the metadata row (the container became
   /// empty) suppresses the rewrite.
+  ///
+  /// Sharded external hashes keep this record in place while writers mutate
+  /// field rows under a shared metadata lock (`MutationEntry::SharedLock`). The
+  /// record update therefore runs inside the same transaction as the rows it
+  /// describes; a concurrent container delete takes the exclusive metadata lock
+  /// and conflicts instead of orphaning rows.
   pub(crate) async fn hash_meta_finish(
     &self,
     view: &View<'_, B>,
@@ -212,11 +223,33 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let persist = i128::from(current.persist_cnt.get()) + i128::from(delta.persist_delta);
     next.persist_cnt = U64::new(u64::try_from(persist.max(0)).map_err(|_| Error::Overflow)?);
     let drop_set: HashSet<&[u8]> = delta.drop_row_li.iter().map(Vec::as_slice).collect();
-    let (mut min, mut max) = if drop_set.is_empty() {
-      (current.min_exptime.get(), current.max_exptime.get())
-    } else {
-      self.hash_index_bound(view, base.version, &drop_set).await?
-    };
+    let (mut min, mut max) = (current.min_exptime.get(), current.max_exptime.get());
+    if !drop_set.is_empty() {
+      // Only a removed extreme deadline can change the recorded bounds; an
+      // interior deadline leaves both intact and needs no index scan.
+      let touch_min = delta
+        .drop_deadline_li()
+        .iter()
+        .any(|deadline| *deadline == current.min_exptime.get());
+      let touch_max = delta
+        .drop_deadline_li()
+        .iter()
+        .any(|deadline| *deadline == current.max_exptime.get());
+      let start = hash_index_start(self.tenant_id, self.db_id, base.version);
+      let end = set_index_end(self.tenant_id, self.db_id, base.version);
+      if touch_min {
+        min = self
+          .hash_bound_scan(view, &start, &end, &drop_set, false)
+          .await?
+          .unwrap_or(0);
+      }
+      if touch_max {
+        max = self
+          .hash_bound_scan(view, &start, &end, &drop_set, true)
+          .await?
+          .unwrap_or(0);
+      }
+    }
     for deadline in &delta.add_deadline_li {
       if *deadline == 0 {
         continue;
@@ -237,24 +270,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let mut written = base;
     hash_meta_encode(&mut written, next);
     self.push_meta(key, &written, mutation_li)
-  }
-
-  /// Finds the first and last stored deadline, ignoring removed index rows.
-  async fn hash_index_bound(
-    &self,
-    view: &View<'_, B>,
-    version: u64,
-    drop_set: &HashSet<&[u8]>,
-  ) -> Result<(u64, u64)> {
-    let start = hash_index_start(self.tenant_id, self.db_id, version);
-    let end = set_index_end(self.tenant_id, self.db_id, version);
-    let min = self
-      .hash_bound_scan(view, &start, &end, drop_set, false)
-      .await?;
-    let max = self
-      .hash_bound_scan(view, &start, &end, drop_set, true)
-      .await?;
-    Ok((min.unwrap_or(0), max.unwrap_or(0)))
   }
 
   /// Scans one index direction until the first row not removed by this command.

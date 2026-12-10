@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// Normalized inclusive rank interval of one rank request.
-pub(crate) fn zset_rank_bounds(start: i64, stop: i64, card: u64) -> Option<(u64, u64)> {
+pub(crate) fn zset_rank_bound(start: i64, stop: i64, card: u64) -> Option<(u64, u64)> {
   if card == 0 {
     return None;
   }
@@ -65,16 +65,21 @@ pub(crate) fn zset_bound_check(by: &ZRangeBy) -> Result<()> {
 }
 
 /// Whether one score falls inside the given bounds.
+///
+/// An unbounded positive side as the lower bound still admits a stored score
+/// that is exactly `+inf`, and symmetrically `-inf` survives as the upper
+/// bound. This mirrors the external index range, so an inline container returns
+/// the same members as the external scan path.
 pub(crate) fn zset_score_match(score: f64, min: ZScoreBound, max: ZScoreBound) -> bool {
   let lower = match min {
     ZScoreBound::NegInf => true,
-    ZScoreBound::PosInf => false,
+    ZScoreBound::PosInf => score == f64::INFINITY,
     ZScoreBound::Incl(value) => score >= value,
     ZScoreBound::Excl(value) => score > value,
   };
   let upper = match max {
     ZScoreBound::PosInf => true,
-    ZScoreBound::NegInf => false,
+    ZScoreBound::NegInf => score == f64::NEG_INFINITY,
     ZScoreBound::Incl(value) => score <= value,
     ZScoreBound::Excl(value) => score < value,
   };

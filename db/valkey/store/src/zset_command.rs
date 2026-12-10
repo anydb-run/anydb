@@ -57,7 +57,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     self.finish_txn(txn, mutation_li).await?;
     if rebalance {
-      self.zset_bct_rebalance(key).await?;
+      self.zset_bct_maintain(key).await;
     }
     Ok(outcome)
   }
@@ -163,7 +163,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     self.finish_txn(txn, mutation_li).await?;
     if rebalance {
-      self.zset_bct_rebalance(key).await?;
+      self.zset_bct_maintain(key).await;
     }
     Ok(removed)
   }

@@ -34,7 +34,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           // `HSET` overwrites the value and clears any field-level TTL.
           if *expire > 0 {
             self.push_index_delete(ctx.meta.version, *expire, field, mutation_li);
-            meta_delta.drop_row(self.hash_index_row(ctx.meta.version, *expire, field));
+            meta_delta.drop_row(
+              self.hash_index_row(ctx.meta.version, *expire, field),
+              *expire,
+            );
             meta_delta.persist(1);
           }
           self.hash_put_row(ctx.meta.version, field, 0, value, mutation_li);
@@ -79,7 +82,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       Some((expire, _)) => {
         if expire > 0 {
           self.push_index_delete(ctx.meta.version, expire, field, mutation_li);
-          meta_delta.drop_row(self.hash_index_row(ctx.meta.version, expire, field));
+          meta_delta.drop_row(self.hash_index_row(ctx.meta.version, expire, field), expire);
         }
         self.hash_put_row(ctx.meta.version, field, 0, value, mutation_li);
         meta_delta.persist(1);
@@ -152,7 +155,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       };
       self.push_row_cleanup(ctx.meta.version, expire, field, mutation_li);
       if expire > 0 {
-        meta_delta.drop_row(self.hash_index_row(ctx.meta.version, expire, field));
+        meta_delta.drop_row(self.hash_index_row(ctx.meta.version, expire, field), expire);
       } else {
         meta_delta.persist(-1);
       }
@@ -195,7 +198,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       Some((expire, _)) => {
         if expire > 0 {
           self.push_index_delete(ctx.meta.version, expire, field, mutation_li);
-          meta_delta.drop_row(self.hash_index_row(ctx.meta.version, expire, field));
+          meta_delta.drop_row(self.hash_index_row(ctx.meta.version, expire, field), expire);
         }
         meta_delta.persist(1);
         (delta, 0)
@@ -248,7 +251,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       Some((expire, _)) => {
         if expire > 0 {
           self.push_index_delete(ctx.meta.version, expire, field, mutation_li);
-          meta_delta.drop_row(self.hash_index_row(ctx.meta.version, expire, field));
+          meta_delta.drop_row(self.hash_index_row(ctx.meta.version, expire, field), expire);
         }
         meta_delta.persist(1);
         (delta, 0)

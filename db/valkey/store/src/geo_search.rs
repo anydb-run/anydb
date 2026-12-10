@@ -18,7 +18,7 @@ use crate::{
   Error, Result, ValkeyMeta, ValkeyStore,
   geo::{
     EARTH_RADIUS_M, GEO_LAT_MAX, GEO_LAT_MIN, GEO_LON_MAX, GEO_LON_MIN, GeoFrom, GeoPos, GeoResult,
-    GeoSearchCfg, GeoShape, GeoSort, GeoUnit, geo_decode, geo_distance_meters, geo_encode,
+    GeoSearchCfg, GeoShape, GeoSort, GeoUnit, geo_decode, geo_distance_meter, geo_encode,
     geo_interleave, geo_lat_distance, geo_lon_distance, geo_step_offset,
   },
   store::View,
@@ -28,8 +28,8 @@ use crate::{
   },
 };
 
-/// Interleaved bits per axis of one geohash score.
-const GEO_STEP_BITS: u32 = 26;
+/// Interleaved bit count per axis of one geohash score.
+const GEO_STEP_BIT: u32 = 26;
 /// Degrees per radian.
 const DEG_PER_RAD: f64 = 180.0 / PI;
 
@@ -66,7 +66,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .into_iter()
         .map(|point| GeoResult {
           member: point.member,
-          dist: cfg.with_dist.then(|| cfg.unit.convert_meters(point.dist_m)),
+          dist: cfg.with_dist.then(|| cfg.unit.convert_meter(point.dist_m)),
           hash: cfg.with_hash.then_some(point.hash),
           coord: cfg.with_coord.then_some(point.pos),
         })
@@ -98,7 +98,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .into_iter()
       .map(|point| {
         let score = if store_dist {
-          cfg.unit.convert_meters(point.dist_m)
+          cfg.unit.convert_meter(point.dist_m)
         } else {
           point.hash as f64
         };
@@ -163,7 +163,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let bbox = geo_box_of(center, cfg.shape, cfg.unit);
     let step = geo_precision(bbox);
-    let shift = GEO_STEP_BITS - step;
+    let shift = GEO_STEP_BIT - step;
     let cell_cnt = 1_u64 << step;
     let lat_idx = geo_step_offset(center.lat, GEO_LAT_MIN, GEO_LAT_MAX) >> shift;
     let lon_idx = geo_step_offset(center.lon, GEO_LON_MIN, GEO_LON_MAX) >> shift;
@@ -300,7 +300,7 @@ fn geo_push_match(out: &mut Vec<GeoPoint>, item: ZItem, center: GeoPos, cfg: &Ge
   let Some(pos) = geo_decode(item.score) else {
     return;
   };
-  let dist_m = geo_distance_meters(center.lon, center.lat, pos.lon, pos.lat);
+  let dist_m = geo_distance_meter(center.lon, center.lat, pos.lon, pos.lat);
   if geo_inside(cfg.shape, cfg.unit, center, pos, dist_m) {
     out.push(GeoPoint {
       member: item.member,
@@ -312,22 +312,51 @@ fn geo_push_match(out: &mut Vec<GeoPoint>, item: ZItem, center: GeoPos, cfg: &Ge
 }
 
 /// Half-extents in degrees of one search shape around its center.
+///
+/// The longitude half-extent follows the exact great-circle inversion at the
+/// poleward edge instead of the small-angle `meters / (radius * cos)` estimate.
+/// A high-latitude box whose height makes it reach the pole would otherwise
+/// report a too-narrow longitude band, choose an over-fine geohash grid and skip
+/// member cells at the box corners.
 fn geo_box_of(center: GeoPos, shape: GeoShape, unit: GeoUnit) -> GeoBox {
-  let radius_m = match shape {
-    GeoShape::Radius { radius } => radius * unit.to_meters(),
-    GeoShape::Box { width, height } => (width.max(height) * unit.to_meters()) / 2.0,
-  };
-  let lat_half = (radius_m / EARTH_RADIUS_M * DEG_PER_RAD).max(0.0);
-  let cos_lat = center.lat.to_radians().cos().abs().max(1.0e-12);
-  let lon_half = (radius_m / (EARTH_RADIUS_M * cos_lat) * DEG_PER_RAD).max(0.0);
-  GeoBox { lat_half, lon_half }
+  match shape {
+    GeoShape::Radius { radius } => {
+      let alpha = radius * unit.to_meter() / EARTH_RADIUS_M;
+      let lat_half = (alpha * DEG_PER_RAD).max(0.0);
+      let cos_lat = center.lat.to_radians().cos().abs();
+      // A cap that reaches a pole or whose central angle covers the whole
+      // latitude circle spans every longitude.
+      let lon_half = if alpha.sin() >= cos_lat || center.lat.abs() + lat_half >= 90.0 {
+        180.0
+      } else {
+        let ratio = (alpha.sin() / cos_lat).clamp(-1.0, 1.0);
+        ratio.asin() * DEG_PER_RAD
+      };
+      GeoBox { lat_half, lon_half }
+    }
+    GeoShape::Box { width, height } => {
+      let lat_half = ((height * unit.to_meter() / 2.0) / EARTH_RADIUS_M * DEG_PER_RAD).max(0.0);
+      // At the poleward edge a fixed longitude span covers the most meters, so
+      // invert the great-circle distance there to cover every box corner.
+      let edge_lat = (center.lat.abs() + lat_half).min(GEO_LAT_MAX);
+      let edge_cos = edge_lat.to_radians().cos().abs();
+      let half_width = width * unit.to_meter() / 2.0;
+      let lon_half = if edge_cos <= 1.0e-12 {
+        180.0
+      } else {
+        let ratio = ((half_width / (2.0 * EARTH_RADIUS_M)).sin() / edge_cos).clamp(-1.0, 1.0);
+        2.0 * ratio.asin() * DEG_PER_RAD
+      };
+      GeoBox { lat_half, lon_half }
+    }
+  }
 }
 
 /// Finest precision whose cell still covers the search box.
 fn geo_precision(bbox: GeoBox) -> u32 {
   let lat_span = (bbox.lat_half * 2.0).min(GEO_LAT_MAX - GEO_LAT_MIN);
   let lon_span = (bbox.lon_half * 2.0).min(GEO_LON_MAX - GEO_LON_MIN);
-  for step in (0..=GEO_STEP_BITS).rev() {
+  for step in (0..=GEO_STEP_BIT).rev() {
     let cell_cnt = f64::from(1_u32 << step);
     let lat_cell = (GEO_LAT_MAX - GEO_LAT_MIN) / cell_cnt;
     let lon_cell = (GEO_LON_MAX - GEO_LON_MIN) / cell_cnt;
@@ -362,12 +391,12 @@ fn validate_shape(shape: GeoShape) -> Result<()> {
 /// Whether one candidate lies inside the configured shape.
 fn geo_inside(shape: GeoShape, unit: GeoUnit, center: GeoPos, pos: GeoPos, dist_m: f64) -> bool {
   match shape {
-    GeoShape::Radius { radius } => dist_m <= radius * unit.to_meters(),
+    GeoShape::Radius { radius } => dist_m <= radius * unit.to_meter(),
     GeoShape::Box { width, height } => {
       let lat_distance = geo_lat_distance(center.lat, pos.lat);
       let lon_distance = geo_lon_distance(center.lon, pos.lon, pos.lat);
-      lat_distance <= height * unit.to_meters() / 2.0
-        && lon_distance <= width * unit.to_meters() / 2.0
+      lat_distance <= height * unit.to_meter() / 2.0
+        && lon_distance <= width * unit.to_meter() / 2.0
     }
   }
 }

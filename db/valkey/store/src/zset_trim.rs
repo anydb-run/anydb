@@ -18,7 +18,7 @@ use crate::{
     zset_is_inline, zset_item_sort, zset_lex_range, zset_score_decode, zset_score_range,
     zset_sortable_decode, zset_sortable_encode,
   },
-  zset_bound::{zset_lex_match, zset_rank_bounds, zset_score_bound_check, zset_score_match},
+  zset_bound::{zset_lex_match, zset_rank_bound, zset_score_bound_check, zset_score_match},
 };
 
 /// Borrowed state shared by one inline sorted-set trim.
@@ -73,7 +73,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     self.finish_txn(txn, mutation_li).await?;
     if rebalance {
-      self.zset_bct_rebalance(key).await?;
+      self.zset_bct_maintain(key).await;
     }
     Ok(removed)
   }
@@ -115,7 +115,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     self.finish_txn(txn, mutation_li).await?;
     if rebalance {
-      self.zset_bct_rebalance(key).await?;
+      self.zset_bct_maintain(key).await;
     }
     Ok(removed)
   }
@@ -161,7 +161,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     self.finish_txn(txn, mutation_li).await?;
     if rebalance {
-      self.zset_bct_rebalance(key).await?;
+      self.zset_bct_maintain(key).await;
     }
     Ok(removed)
   }
@@ -207,7 +207,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .await?;
     self.finish_txn(txn, mutation_li).await?;
     if rebalance {
-      self.zset_bct_rebalance(key).await?;
+      self.zset_bct_maintain(key).await;
     }
     Ok(popped_li)
   }
@@ -259,7 +259,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     self.finish_txn(txn, mutation_li).await?;
     if rebalance && let Some((key, _)) = &popped {
-      self.zset_bct_rebalance(key).await?;
+      self.zset_bct_maintain(key).await;
     }
     Ok(popped)
   }
@@ -391,7 +391,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let mut item_li = self.zset_item_li(ctx.view, ctx.meta).await?;
     zset_item_sort(&mut item_li);
     let card = u64::try_from(item_li.len()).map_err(|_| Error::TooLarge)?;
-    let Some((first, last)) = zset_rank_bounds(start, stop, card) else {
+    let Some((first, last)) = zset_rank_bound(start, stop, card) else {
       return Ok(0);
     };
     let begin = usize::try_from(first).map_err(|_| Error::TooLarge)?;

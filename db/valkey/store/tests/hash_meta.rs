@@ -194,6 +194,51 @@ fn hrandfield_cost_stays_bounded_by_the_requested_count() {
 }
 
 #[test]
+fn interior_deadline_removal_skips_the_bound_index_scan() {
+  let f = fixture();
+  block_on(f.store.hset(b"h", &pair_li("f", 200, b"v"))).unwrap();
+  for (field, milli) in [
+    (b"f0000".as_slice(), 1_000_i64),
+    (b"f0001".as_slice(), 2_000),
+    (b"f0002".as_slice(), 3_000),
+  ] {
+    assert_eq!(
+      block_on(
+        f.store
+          .hpexpire(b"h", &[field.to_vec()], milli, FieldExpireCond::Always)
+      )
+      .unwrap(),
+      vec![1]
+    );
+  }
+  // An interior deadline never becomes a recorded bound, so removing it must
+  // not scan either direction of the expiry index.
+  let before = f.scan_call_cnt();
+  assert_eq!(
+    block_on(f.store.hpersist(b"h", &[b"f0001".to_vec()])).unwrap(),
+    vec![1]
+  );
+  assert_eq!(
+    f.scan_call_cnt(),
+    before,
+    "interior deadline removal scanned the bound index"
+  );
+  // Dropping the minimum and then the maximum deadline must rescan that side.
+  let before = f.scan_call_cnt();
+  assert_eq!(
+    block_on(f.store.hpersist(b"h", &[b"f0000".to_vec()])).unwrap(),
+    vec![1]
+  );
+  assert!(f.scan_call_cnt() > before);
+  let before = f.scan_call_cnt();
+  assert_eq!(
+    block_on(f.store.hpersist(b"h", &[b"f0002".to_vec()])).unwrap(),
+    vec![1]
+  );
+  assert!(f.scan_call_cnt() > before);
+}
+
+#[test]
 fn hexists_tracks_liveness_without_reading_values() {
   let f = fixture();
   let base = now_ms();

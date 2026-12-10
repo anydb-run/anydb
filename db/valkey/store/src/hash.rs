@@ -18,7 +18,7 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
-  hash_meta::{HASH_META_LEN, HashMetaDelta, HashMetadata, hash_meta_decode, hash_meta_encode},
+  hash_meta::{HASH_META_LEN, HashMetaDelta, HashMetadata, hash_meta_encode},
   key::{
     INLINE_MAX_ITEMS, KeyValue, STRING_CHUNK_BYTES, counter_shard_of, hash_data_end,
     hash_data_start, hash_field_key, hash_index_key, hash_index_start,
@@ -221,12 +221,6 @@ pub(crate) fn hash_is_inline(meta: &ValkeyMeta) -> bool {
 #[inline]
 pub(crate) fn hash_is_external(meta: &ValkeyMeta) -> bool {
   meta.encoding_tag() == HASH_ENC_EXTERNAL
-}
-
-/// Whether one external hash owns at least one field TTL.
-#[inline]
-pub(crate) fn hash_has_ttl(meta: &ValkeyMeta) -> bool {
-  hash_is_external(meta) && hash_meta_decode(meta).is_ok_and(HashMetadata::has_ttl)
 }
 
 /// First occurrence of every distinct field in one multi-field command.
@@ -520,7 +514,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         live.push(field);
       } else {
         self.push_row_cleanup(meta.version, field.expire_at_ms, &field.field, mutation_li);
-        meta_delta.drop_row(self.hash_index_row(meta.version, field.expire_at_ms, &field.field));
+        meta_delta.drop_row(
+          self.hash_index_row(meta.version, field.expire_at_ms, &field.field),
+          field.expire_at_ms,
+        );
         *delta_by_slot
           .entry(counter_shard_of(&field.field))
           .or_insert(0) -= 1;
@@ -533,29 +530,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       delta_by_slot,
       meta_delta,
     })
-  }
-
-  /// Reads every live field of one hash without committing any cleanup.
-  pub(crate) async fn hash_all_live_read(
-    &self,
-    view: &View<'_, B>,
-    meta: &ValkeyMeta,
-    now: u64,
-  ) -> Result<Vec<HashField>> {
-    if hash_is_inline(meta) {
-      let (field_li, _) = hash_inline_live(hash_inline_decode(&meta.ext_header)?, now);
-      return Ok(field_li);
-    }
-    let field_li = self.hash_scan_all(view, meta.version).await?;
-    if !hash_has_ttl(meta) {
-      return Ok(field_li);
-    }
-    Ok(
-      field_li
-        .into_iter()
-        .filter(|field| hash_live(field.expire_at_ms, now))
-        .collect(),
-    )
   }
 
   /// Stores an inline or external hash body.
@@ -632,7 +606,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       exact_len: i64::try_from(field_li.len()).map_err(|_| Error::TooLarge)?,
       ext_header: Vec::with_capacity(HASH_META_LEN),
     };
-    hash_meta_encode(&mut meta, HashMetadata::of_fields(field_li));
+    hash_meta_encode(&mut meta, HashMetadata::of_field_li(field_li));
     self.push_meta(key, &meta, mutation_li)?;
     if let Some(old) = dst.old {
       self.push_gc(old, mutation_li)?;
