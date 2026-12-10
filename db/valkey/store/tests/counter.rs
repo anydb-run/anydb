@@ -2,6 +2,7 @@ use core::{
   cell::Cell,
   future::Future,
   pin::pin,
+  slice,
   task::{Context, Poll, Waker},
 };
 
@@ -70,21 +71,44 @@ impl Fixture {
       .map(|raw| decode_meta(&raw).unwrap())
   }
 
-  fn shard(&self, version: u64, slot: u8) -> u64 {
+  fn shard(&self, version: u64, slot: u8) -> i64 {
     let physical = self
       .keyspace
       .pack(&counter_slot_key(tenant(), db(), version, slot));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
-      .map(|raw| u64::from_be_bytes(raw.try_into().unwrap()))
+      .map(|raw| CounterDelta::decode(&raw).unwrap())
       .unwrap_or(0)
   }
 
-  fn shard_sum(&self, version: u64) -> u64 {
+  fn shard_sum(&self, version: u64) -> i64 {
     (0..COUNTER_SHARD_CNT)
       .map(|slot| self.shard(version, slot))
       .sum()
+  }
+
+  /// Writes a promoted metadata row plus the given signed shard values.
+  fn seed_sharded(&self, key: &[u8], kind: ValkeyType, version: u64, shard_li: &[(u8, i64)]) {
+    let mut meta = ValkeyMeta::new(kind, version);
+    meta.encoding = 1;
+    meta.len_mode = 1;
+    meta.exact_len = -1;
+    let mut write_li = vec![(
+      self.keyspace.pack(&meta_key(tenant(), db(), key)),
+      Some(encode_meta(&meta).unwrap()),
+    )];
+    for (slot, value) in shard_li {
+      write_li.push((
+        self
+          .keyspace
+          .pack(&counter_slot_key(tenant(), db(), version, *slot)),
+        Some(CounterDelta::encode(*value).to_vec()),
+      ));
+    }
+    let start_ts = self.cluster.tso_one();
+    let commit_ts = self.cluster.tso_one();
+    self.cluster.commit_write(write_li, start_ts, commit_ts, 0);
   }
 
   /// Writes one external metadata row whose counter is still inline.
@@ -310,10 +334,10 @@ fn shard_snapshot_sums_to_the_container_total() {
 fn a_cross_threshold_batch_keeps_shard_zero_and_exact_totals() {
   let f = fixture();
   let base = ADAPTIVE_COUNTER_SPLIT_THRESHOLD;
-  let batch_cnt = 5_u64;
+  let batch_cnt = 5_i64;
   let key_li = multi_shard_key_li("m", usize::try_from(batch_cnt).unwrap());
-  let total = u64::try_from(base + i64::try_from(batch_cnt).unwrap()).unwrap();
-  let seed0 = u64::try_from(base + 1).unwrap();
+  let total = base + batch_cnt;
+  let seed0 = base + 1;
   // The first visited shard crosses the threshold. Including shard zero and
   // several other shards in one batch exercises the promotion seed path for
   // every map iteration order.
@@ -323,19 +347,31 @@ fn a_cross_threshold_batch_keeps_shard_zero_and_exact_totals() {
     .iter()
     .map(|field| (field.clone(), b"v".to_vec()))
     .collect();
-  assert_eq!(block_on(f.store.hset(b"h", &pair_li)).unwrap(), batch_cnt);
+  assert_eq!(
+    block_on(f.store.hset(b"h", &pair_li)).unwrap(),
+    u64::try_from(batch_cnt).unwrap()
+  );
   let meta = f.meta(b"h").unwrap();
   assert_eq!(meta.len_mode, 1);
   assert_eq!(meta.exact_len, -1);
-  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), total);
+  assert_eq!(
+    block_on(f.store.hlen(b"h")).unwrap(),
+    u64::try_from(total).unwrap()
+  );
   assert_eq!(f.shard(41, 0), seed0);
   assert_eq!(f.shard_sum(41), total);
 
   f.seed_cold(b"s", ValkeyType::Set, 42, base);
-  assert_eq!(block_on(f.store.sadd(b"s", &key_li)).unwrap(), batch_cnt);
+  assert_eq!(
+    block_on(f.store.sadd(b"s", &key_li)).unwrap(),
+    u64::try_from(batch_cnt).unwrap()
+  );
   let meta = f.meta(b"s").unwrap();
   assert_eq!(meta.len_mode, 1);
-  assert_eq!(block_on(f.store.scard(b"s")).unwrap(), total);
+  assert_eq!(
+    block_on(f.store.scard(b"s")).unwrap(),
+    u64::try_from(total).unwrap()
+  );
   assert_eq!(f.shard(42, 0), seed0);
   assert_eq!(f.shard_sum(42), total);
 
@@ -345,10 +381,73 @@ fn a_cross_threshold_batch_keeps_shard_zero_and_exact_totals() {
     .map(|member| ZItem::new(1.0, member.clone()))
     .collect();
   let outcome = block_on(f.store.zadd(b"z", &item_li, ZAddCfg::default())).unwrap();
-  assert_eq!(outcome.added, batch_cnt);
+  assert_eq!(outcome.added, u64::try_from(batch_cnt).unwrap());
   let meta = f.meta(b"z").unwrap();
   assert_eq!(meta.len_mode, 1);
-  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), total);
+  assert_eq!(
+    block_on(f.store.zcard(b"z")).unwrap(),
+    u64::try_from(total).unwrap()
+  );
   assert_eq!(f.shard(43, 0), seed0);
   assert_eq!(f.shard_sum(43), total);
+}
+
+#[test]
+fn deleting_promoted_elements_in_any_shard_reaches_zero() {
+  let f = fixture();
+  let field_li = multi_shard_key_li("d", usize::from(COUNTER_SHARD_CNT));
+  // One kibibyte per value keeps the whole container external, so every field
+  // row exists before the counter promotes.
+  let pair_li: Vec<KeyValue> = field_li
+    .iter()
+    .map(|field| (field.clone(), vec![b'v'; 1_024]))
+    .collect();
+  let cnt = u64::try_from(field_li.len()).unwrap();
+  assert_eq!(block_on(f.store.hset(b"h", &pair_li)).unwrap(), cnt);
+  let meta = f.meta(b"h").unwrap();
+  let version = meta.version;
+  assert_eq!(meta.len_mode, 0);
+  // Promotion seeds the whole historical base into shard zero, leaving every
+  // other shard empty even though the old fields hash across all of them.
+  f.seed_sharded(
+    b"h",
+    ValkeyType::Hash,
+    version,
+    &[(0, i64::try_from(cnt).unwrap())],
+  );
+  assert_eq!(f.shard_sum(version), i64::try_from(cnt).unwrap());
+
+  let mut delete_li: Vec<&Vec<u8>> = field_li
+    .iter()
+    .filter(|field| counter_shard_of(field.as_slice()) != 0)
+    .collect();
+  delete_li.extend(
+    field_li
+      .iter()
+      .filter(|field| counter_shard_of(field.as_slice()) == 0),
+  );
+  let mut remaining = i64::try_from(cnt).unwrap();
+  for field in delete_li {
+    let slot = counter_shard_of(field);
+    let before = f.shard(version, slot);
+    remaining -= 1;
+    assert_eq!(
+      block_on(f.store.hdel(b"h", slice::from_ref(field))).unwrap(),
+      1
+    );
+    if remaining == 0 {
+      break;
+    }
+    // Removing a pre-promotion field that hashes to an empty shard drives that
+    // shard negative, keeping the summed total one lower per removal.
+    assert_eq!(f.shard(version, slot), before - 1);
+    assert_eq!(f.shard_sum(version), remaining);
+    assert_eq!(
+      block_on(f.store.hlen(b"h")).unwrap(),
+      u64::try_from(remaining).unwrap()
+    );
+  }
+  // The last removal zeroes the total and drops the container metadata.
+  assert!(f.meta(b"h").is_none());
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 0);
 }

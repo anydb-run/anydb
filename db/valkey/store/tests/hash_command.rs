@@ -8,8 +8,8 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  COUNTER_SHARD_CNT, Error, GcDrain, KeyValue, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore,
-  ValkeyType, counter_slot_key, decode_meta, hash_field_key, meta_key,
+  COUNTER_SHARD_CNT, CounterDelta, Error, GcDrain, KeyValue, SetCfg, ValkeyKeyspace, ValkeyMeta,
+  ValkeyStore, ValkeyType, counter_slot_key, decode_meta, hash_field_key, meta_key,
 };
 
 thread_local! {
@@ -75,7 +75,7 @@ impl Fixture {
     self.cluster.get_value(&physical, self.cluster.tso_one())
   }
 
-  fn counter_li(&self, version: u64) -> Vec<u64> {
+  fn counter_li(&self, version: u64) -> Vec<i64> {
     (0..COUNTER_SHARD_CNT)
       .map(|slot| {
         let physical = self
@@ -84,7 +84,7 @@ impl Fixture {
         self
           .cluster
           .get_value(&physical, self.cluster.tso_one())
-          .map(|raw| u64::from_be_bytes(raw.try_into().unwrap()))
+          .map(|raw| CounterDelta::decode(&raw).unwrap())
           .unwrap_or(0)
       })
       .collect()
@@ -215,7 +215,7 @@ fn inline_hash_promotes_at_the_value_byte_limit() {
   assert_eq!(external.exact_len, 1);
   assert_eq!(external.len_mode, 0);
   assert!(f.row(external.version, b"a").is_some());
-  assert_eq!(f.counter_li(external.version).iter().sum::<u64>(), 0);
+  assert_eq!(f.counter_li(external.version).iter().sum::<i64>(), 0);
 }
 
 #[test]
@@ -346,7 +346,7 @@ fn external_hash_updates_survive_and_keep_counters() {
   );
   assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 71);
   assert_eq!(f.meta(b"h").unwrap().exact_len, 71);
-  assert_eq!(f.counter_li(version).iter().sum::<u64>(), 0);
+  assert_eq!(f.counter_li(version).iter().sum::<i64>(), 0);
   assert_eq!(block_on(f.store.hdel(b"h", &[b"f70".to_vec()])).unwrap(), 1);
   assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 70);
   assert_eq!(f.meta(b"h").unwrap().exact_len, 70);

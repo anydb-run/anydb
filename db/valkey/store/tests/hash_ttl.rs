@@ -8,8 +8,9 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  COUNTER_SHARD_CNT, Error, FieldExpireCond, GcDrain, HRandField, HRandFieldCfg, KeyValue, SetCfg,
-  ValkeyKeyspace, ValkeyMeta, ValkeyStore, counter_slot_key, decode_meta, hash_field_key, meta_key,
+  COUNTER_SHARD_CNT, CounterDelta, Error, FieldExpireCond, GcDrain, HRandField, HRandFieldCfg,
+  KeyValue, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore, counter_slot_key, decode_meta,
+  hash_field_key, meta_key,
 };
 
 thread_local! {
@@ -79,7 +80,7 @@ impl Fixture {
     self.cluster.get_value(&physical, self.cluster.tso_one())
   }
 
-  fn counter_sum(&self, version: u64) -> u64 {
+  fn counter_sum(&self, version: u64) -> i64 {
     (0..COUNTER_SHARD_CNT)
       .map(|slot| {
         let physical = self
@@ -88,7 +89,7 @@ impl Fixture {
         self
           .cluster
           .get_value(&physical, self.cluster.tso_one())
-          .map(|raw| u64::from_be_bytes(raw.try_into().unwrap()))
+          .map(|raw| CounterDelta::decode(&raw).unwrap())
           .unwrap_or(0)
       })
       .sum()

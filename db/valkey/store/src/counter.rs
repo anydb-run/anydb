@@ -359,7 +359,10 @@ fn push_shard(
   }
   let idx = usize::from(slot);
   let cur = shard_li.get(idx).copied().unwrap_or(0);
-  let next = cur.saturating_add(delta).max(0);
+  // Keep the signed balance: a delete can land on a shard that never held an
+  // increment when the inline base was seeded into shard zero, and the summed
+  // total must still reach zero once every element is gone.
+  let next = cur.saturating_add(delta);
   if let Some(value) = shard_li.get_mut(idx) {
     *value = next;
   }
