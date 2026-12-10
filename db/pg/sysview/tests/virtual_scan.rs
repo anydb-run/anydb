@@ -1,6 +1,6 @@
 //! Virtual catalog scans: exact PG 19 columns, point lookup and tenant clamp.
 
-use core::cell::Cell;
+use core::{cell::Cell, num::NonZeroU32};
 
 use anydb_base::{
   ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId, TenantId,
@@ -144,6 +144,7 @@ fn pg_constraint_supports_pg17_not_null_row() {
     column_li: vec![id],
     constraint_li: vec![ConstraintMeta::not_null(
       "orders_id_not_null",
+      NonZeroU32::MIN,
       vec![ColId::new(1)],
     )],
     foreign_key_li: Vec::new(),

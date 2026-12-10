@@ -173,11 +173,6 @@ impl ServerApp {
         "ServerApp::run requires with_config(...); use run_cli() for CLI arguments",
       ))
     })?;
-    if cfg.engine.is_mock() {
-      return Err(Error::Invalid(String::from(
-        "pd_endpoint_li must not be empty",
-      )));
-    }
     #[cfg(feature = "pg")]
     {
       run_topology_with_plugin_set(cfg, &self.plugin_set)

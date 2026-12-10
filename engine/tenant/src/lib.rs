@@ -33,8 +33,6 @@ mod cache;
 mod codec;
 mod error;
 mod key;
-#[cfg(feature = "test-support")]
-mod lease_store;
 mod lookup;
 mod model;
 mod quota;
@@ -59,10 +57,6 @@ pub use key::{
   tenant_role_member_prefix, tenant_role_member_rev_key, tenant_role_member_rev_prefix,
   tenant_role_member_tenant_prefix, tenant_role_name_key, tenant_role_prefix, tenant_stream_range,
 };
-#[cfg(feature = "test-support")]
-pub use lease_store::LocalLeaseStore;
-#[cfg(feature = "test-support")]
-pub use lookup::NoopLoader;
 pub use lookup::{AuthLookup, DatabasePolicy, TenantLoader, host_match};
 pub use model::{
   AclDoc, AclDocKind, AclRecord, ConnLeaseSlice, EnabledEngineSet, EngineAllocation,

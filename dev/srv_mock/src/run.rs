@@ -10,7 +10,7 @@ use anydb_base::{KeyspaceId, Tso};
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::Shutdown;
-use anydb_runtime_mock::{MockCdcFeed, mock_cdc_factory};
+use anydb_runtime_mock::MockCdcFeed;
 use anydb_srv::{
   DaemonCfg,
   error::{Error, Result},
@@ -49,12 +49,7 @@ pub async fn run_until(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
   let engine = EngineCtx::from_backend(MockTiKvClient::new(cluster.clone(), codec), &cfg.engine)?;
   let instance: AnyDbInstance<MockTiKvClient, MockCdcFeed, MockCluster> =
     AnyDbBuilder::new(cfg.engine.clone())
-      .build_with_engine(
-        engine,
-        Tso::ZERO,
-        Some(mock_cdc_factory),
-        Some(Rc::new(cluster.clone())),
-      )
+      .build_with_engine(engine, Tso::ZERO, Some(Rc::new(cluster.clone())))
       .await?;
   pg::seed_default_password(&instance.engine_handle()).await?;
   let opener_cluster = cluster.clone();
@@ -64,7 +59,7 @@ pub async fn run_until(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
     stop,
     move |engine: Rc<EngineCtx<MockTiKvClient>>| opener(&engine, opener_cluster.clone()),
     |engine: Rc<EngineCtx<MockTiKvClient>>| {
-      EmbedClusterHook::new_with_cdc(engine, mock_cdc_factory)
+      EmbedClusterHook::<MockTiKvClient, MockCdcFeed>::with_feed(engine)
     },
     MockModuleListener,
   )
@@ -95,9 +90,5 @@ fn opener(
   engine: &Rc<EngineCtx<MockTiKvClient>>,
   cluster: MockCluster,
 ) -> anydb::TikvOpener<MockTiKvClient, MockCdcFeed, MockCluster> {
-  TikvOpener::with_cdc_and_gc(
-    Rc::clone(engine),
-    Some(mock_cdc_factory),
-    Some(Rc::new(cluster)),
-  )
+  TikvOpener::with_gc(Rc::clone(engine), Some(Rc::new(cluster)))
 }

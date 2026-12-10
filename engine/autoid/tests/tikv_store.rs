@@ -1,6 +1,6 @@
 //! Durable `SYS_AUTOID` store against the deterministic TiKV mock.
 
-use std::{error, time::Instant};
+use std::{error, ops::Deref, time::Instant};
 
 use anydb_autoid::{
   AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache, FetchReq,
@@ -13,6 +13,97 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Store wrapper that hides the commit timestamp from the assertions.
+struct Store(TiKvAutoIdStore<MockTiKvClient>);
+
+impl Store {
+  fn new(client: MockTiKvClient) -> Self {
+    Self(TiKvAutoIdStore::new(client))
+  }
+
+  async fn fetch_add(&self, req: FetchReq) -> Result<(i64, i64), AutoIdErr> {
+    let (start, end, _) = self.0.fetch_add(req, TimeoutBudget::empty()).await?;
+    Ok((start, end))
+  }
+
+  async fn fetch_add_budget(
+    &self,
+    req: FetchReq,
+    budget: TimeoutBudget,
+  ) -> Result<(i64, i64), AutoIdErr> {
+    let (start, end, _) = self.0.fetch_add(req, budget).await?;
+    Ok((start, end))
+  }
+}
+
+impl Deref for Store {
+  type Target = TiKvAutoIdStore<MockTiKvClient>;
+
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
+}
+
+impl AutoIdStore for Store {
+  async fn fetch_add(
+    &self,
+    req: FetchReq,
+    budget: TimeoutBudget,
+  ) -> Result<(i64, i64, u64), AutoIdErr> {
+    self.0.fetch_add(req, budget).await
+  }
+
+  async fn rebase(
+    &self,
+    key: AutoIdKey,
+    min_next_val: i64,
+    type_max: i64,
+    budget: TimeoutBudget,
+  ) -> Result<i64, AutoIdErr> {
+    self.0.rebase(key, min_next_val, type_max, budget).await
+  }
+
+  async fn force_rebase(
+    &self,
+    key: AutoIdKey,
+    next_val: i64,
+    type_max: i64,
+    budget: TimeoutBudget,
+  ) -> Result<i64, AutoIdErr> {
+    self.0.force_rebase(key, next_val, type_max, budget).await
+  }
+
+  async fn remove(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<(), AutoIdErr> {
+    self.0.remove(key, budget).await
+  }
+
+  async fn remove_table(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    table_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<(), AutoIdErr> {
+    self
+      .0
+      .remove_table(tenant_id, db_id, table_id, budget)
+      .await
+  }
+
+  async fn remove_tenant(&self, tenant_id: u64, budget: TimeoutBudget) -> Result<(), AutoIdErr> {
+    self.0.remove_tenant(tenant_id, budget).await
+  }
+
+  async fn remove_db(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<(), AutoIdErr> {
+    self.0.remove_db(tenant_id, db_id, budget).await
+  }
+}
 
 /// Builds one column key with `table_id` zero so the sequence id survives.
 fn auto_key(tenant_id: u64, db_id: u64, seq_id: u64) -> AutoIdKey {
@@ -32,7 +123,7 @@ fn tikv_store_reserves_rebases_and_purges() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let client = MockTiKvClient::new(cluster, codec);
-    let store = TiKvAutoIdStore::new(client);
+    let store = Store::new(client);
     let hot = auto_key(1, 1, 7);
 
     assert_eq!(
@@ -127,7 +218,7 @@ fn force_rebase_resets_and_remove_db_purges_one_database() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let store = TiKvAutoIdStore::new(MockTiKvClient::new(cluster, codec));
+    let store = Store::new(MockTiKvClient::new(cluster, codec));
     let hot = auto_key(1, 7, 1);
     assert_eq!(
       store
@@ -186,7 +277,7 @@ fn jittered_cas_retry_recovers_from_injected_conflict() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let store = TiKvAutoIdStore::new(MockTiKvClient::new(cluster.clone(), codec));
+    let store = Store::new(MockTiKvClient::new(cluster.clone(), codec));
     let key = auto_key(1, 1, 3);
     cluster.inject_prewrite_conflict();
     let result = store.fetch_add(FetchReq::new(key, 4, 1, 1, i64::MAX)).await;
@@ -203,7 +294,7 @@ fn cas_retry_stops_after_the_bounded_round_count() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let store = TiKvAutoIdStore::new(MockTiKvClient::new(cluster.clone(), codec));
+    let store = Store::new(MockTiKvClient::new(cluster.clone(), codec));
     let key = auto_key(1, 1, 4);
     // A version committed above every timestamp the store can observe makes
     // each optimistic prewrite conflict, so the bounded retry loop is
@@ -226,7 +317,7 @@ fn expired_statement_budget_is_propagated_before_any_round_trip() -> TestResult 
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let store = TiKvAutoIdStore::new(MockTiKvClient::new(cluster.clone(), codec));
+    let store = Store::new(MockTiKvClient::new(cluster.clone(), codec));
     let key = auto_key(1, 1, 5);
     let budget = TimeoutBudget::new(Some(Instant::now()), None, None);
     assert!(matches!(
@@ -248,7 +339,7 @@ fn remove_table_drops_only_that_table_columns() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let client = MockTiKvClient::new(cluster, codec);
-    let store = TiKvAutoIdStore::new(client);
+    let store = Store::new(client);
     let col_a = AutoIdKey::column(1, 1, 7, 1)?;
     let col_b = AutoIdKey::column(1, 1, 7, 2)?;
     let sibling = AutoIdKey::column(1, 1, 8, 1)?;
@@ -287,7 +378,7 @@ fn delayed_older_commit_ts_watermark_does_not_evict_newer_window() -> TestResult
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let store = TiKvAutoIdStore::new(MockTiKvClient::new(cluster, codec));
+    let store = Store::new(MockTiKvClient::new(cluster, codec));
     let cache = BoundedAutoIdCache::new(store, AutoIdCfg::default())?;
     let key = auto_key(1, 9, 42);
     let now = now_ms();

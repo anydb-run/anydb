@@ -4,6 +4,8 @@
 //! share. PostgreSQL-specific DDL parsing lives in `anydb_pg_binder`, which
 //! fills the snapshot through [`SchemaSnapshot::from_parts`].
 
+use core::num::NonZeroU32;
+
 use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
 use anydb_catalog::{ColumnMeta, DatabaseMeta, EnumTypeMeta, IndexMeta, TableMeta};
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef};
@@ -162,8 +164,8 @@ pub struct ViewMeta {
 /// One sequence catalog object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SequenceMeta {
-  /// PostgreSQL sequence OID (`0` triggers derived catalog OID fallback).
-  pub pg_oid: u32,
+  /// PostgreSQL sequence OID assigned at creation.
+  pub pg_oid: NonZeroU32,
   /// Owning schema.
   pub schema_id: SchemaId,
   /// Sequence name.

@@ -42,13 +42,19 @@ impl<B: KvClient> SqlTxn<B> {
       return Ok(0);
     }
     let key = ssi_epoch_key(phys_table_id, scope_id);
-    if let Some(epoch) = self.epoch_read_li.get(key.as_slice()) {
+    if let Some(epoch) = self
+      .write_ref()
+      .and_then(|state| state.epoch_read_li.get(key.as_slice()))
+    {
       return Ok(*epoch);
     }
     let raw = self.txn.get(&key).await.map_err(Error::from);
     let raw = self.settle(raw)?;
     let epoch = decode_epoch(raw.as_deref())?;
-    self.epoch_read_li.insert(KeyBuf::from_slice(&key), epoch);
+    self
+      .write()
+      .epoch_read_li
+      .insert(KeyBuf::from_slice(&key), epoch);
     Ok(epoch)
   }
 
@@ -75,13 +81,18 @@ impl<B: KvClient> SqlTxn<B> {
     }
     self.guard()?;
     let mut key_li: Vec<Vec<u8>> = Vec::with_capacity(2);
+    let known = |key: &[u8]| {
+      self
+        .write_ref()
+        .is_some_and(|state| state.epoch_read_li.contains_key(key))
+    };
     let unscoped = ssi_epoch_key(table_id, None);
-    if !self.epoch_read_li.contains_key(unscoped.as_slice()) {
+    if !known(unscoped.as_slice()) {
       key_li.push(unscoped);
     }
     if let Some(scope) = scope_of(begin).or_else(|| scope_of(end)) {
       let scoped = ssi_epoch_key(table_id, Some(scope));
-      if !self.epoch_read_li.contains_key(scoped.as_slice()) && key_li.first() != Some(&scoped) {
+      if !known(scoped.as_slice()) && key_li.first() != Some(&scoped) {
         key_li.push(scoped);
       }
     }
@@ -92,7 +103,10 @@ impl<B: KvClient> SqlTxn<B> {
     let raw_li = self.settle(raw_li)?;
     for (key, raw) in key_li.into_iter().zip(raw_li) {
       let epoch = decode_epoch(raw.as_deref())?;
-      self.epoch_read_li.insert(KeyBuf::from_slice(&key), epoch);
+      self
+        .write()
+        .epoch_read_li
+        .insert(KeyBuf::from_slice(&key), epoch);
     }
     Ok(())
   }
@@ -103,10 +117,12 @@ impl<B: KvClient> SqlTxn<B> {
   /// concurrent predicate writers collide deterministically.
   pub fn note_table_write(&mut self, phys_table_id: i64, scope_id: Option<ScopeId>) {
     if self.isolation.is_serializable() {
+      let depth = self.depth;
       self
+        .write()
         .epoch_write_li
         .entry(KeyBuf::from_slice(&ssi_epoch_key(phys_table_id, scope_id)))
-        .or_insert(self.depth);
+        .or_insert(depth);
     }
   }
 
@@ -116,14 +132,17 @@ impl<B: KvClient> SqlTxn<B> {
   /// lock already excludes conflicting writers until commit, and re-encoding a
   /// shared-locked key as `Op::Lock` would make TiKV 9 reject the prewrite.
   pub(super) fn lock_read_set(&mut self, written_li: &HashSet<KeyBuf>) -> Result<()> {
-    let mut read_li: Vec<KeyBuf> = self
+    let Some(state) = self.write_ref() else {
+      return Ok(());
+    };
+    let mut read_li: Vec<KeyBuf> = state
       .read_key_li
       .iter()
-      .chain(self.epoch_read_li.keys())
+      .chain(state.epoch_read_li.keys())
       .filter(|key| {
         !written_li.contains(*key)
-          && !self.epoch_write_li.contains_key(*key)
-          && !self.lock_mode.contains_key(*key)
+          && !state.epoch_write_li.contains_key(*key)
+          && !state.lock_mode.contains_key(*key)
       })
       .cloned()
       .collect();
@@ -138,7 +157,7 @@ impl<B: KvClient> SqlTxn<B> {
       .primary
       .clone()
       .or_else(|| read_li.first().map(|key| key.as_slice().to_vec()))
-      .unwrap_or_default();
+      .ok_or_else(|| Error::Serialization("read-set lock has no primary key"))?;
     let mutation_li: Vec<MutationEntry> = read_li
       .iter()
       .map(|key| {
@@ -165,15 +184,18 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Whether any unprotected read-set key changed after `start_ts`.
   async fn read_conflict(&self, start_ts: u64) -> Result<bool> {
-    let key_li: Vec<&[u8]> = self
+    let Some(state) = self.write_ref() else {
+      return Ok(false);
+    };
+    let key_li: Vec<&[u8]> = state
       .read_key_li
       .iter()
-      .chain(self.epoch_read_li.keys())
+      .chain(state.epoch_read_li.keys())
       .map(KeyBuf::as_slice)
       .filter(|key| {
-        !self.overlay.contains_key(*key)
-          && !self.epoch_write_li.contains_key(*key)
-          && !self.lock_mode.contains_key(*key)
+        !state.overlay.contains_key(*key)
+          && !state.epoch_write_li.contains_key(*key)
+          && !state.lock_mode.contains_key(*key)
           && !self.txn.state().is_flushed_key(key)
       })
       .collect();
@@ -203,10 +225,17 @@ impl<B: KvClient> SqlTxn<B> {
   /// current value. The prewrite carries `DoConstraintCheck` so a concurrent
   /// predicate writer cannot silently skip the version conflict.
   pub(super) async fn stage_ssi_write(&mut self) -> Result<()> {
-    if self.epoch_write_li.is_empty() {
+    let Some(state) = self.write_ref() else {
+      return Ok(());
+    };
+    if state.epoch_write_li.is_empty() {
       return Ok(());
     }
-    let key_li: Vec<Vec<u8>> = self.epoch_write_li.keys().map(|key| key.to_vec()).collect();
+    let key_li: Vec<Vec<u8>> = state
+      .epoch_write_li
+      .keys()
+      .map(|key| key.to_vec())
+      .collect();
     let raw_li = self
       .snapshot_batch_get(&key_li, self.start_ts(), ReadMode::Leader)
       .await?;
@@ -224,7 +253,7 @@ impl<B: KvClient> SqlTxn<B> {
       .primary
       .clone()
       .or_else(|| key_li.first().cloned())
-      .unwrap_or_default();
+      .ok_or_else(|| Error::Serialization("epoch write has no primary key"))?;
     self.txn.record_mutation_li(mutation_li, &primary)?;
     Ok(())
   }

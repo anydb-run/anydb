@@ -93,27 +93,23 @@ impl Default for CoreCfg {
   }
 }
 
-/// Lifecycle callbacks a protocol handler may observe beside [`CoreServer`].
+/// Lifecycle callbacks a protocol handler observes beside [`CoreServer`].
 ///
 /// The driver calls these from the core loop, never from a lock or a second
-/// thread. Defaults do nothing, so a protocol that needs no lifecycle hook
-/// plugs in [`NoHook`] and keeps the generic acceptance and idle behavior.
+/// thread. Every method is required, so a protocol explicitly states what its
+/// lifecycle behavior is instead of silently inheriting an empty default.
 pub trait CoreHook<H: ProtocolServerSpi>: 'static {
   /// Observes a negotiated connection before it starts running.
-  fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
+  fn conn_started(&self, id: u64, conn: &mut H::Conn);
 
   /// Releases the protocol state of a connection the driver closed.
-  fn conn_closed(&self, _id: u64) -> impl Future<Output = ()> {
-    async {}
-  }
+  fn conn_closed(&self, id: u64) -> impl Future<Output = ()>;
 
   /// Reports that shutdown started, before parked connections are drained.
-  fn shutdown_started(&self) {}
+  fn shutdown_started(&self);
 
   /// Delivers the protocol's shutdown diagnostic to one unparked connection.
-  fn shutdown_idle(&self, _conn: ResumedConn<H::Idle>) -> impl Future<Output = ()> {
-    async {}
-  }
+  fn shutdown_idle(&self, conn: ResumedConn<H::Idle>) -> impl Future<Output = ()>;
 
   /// Delivers the protocol's idle-timeout diagnostic to one unparked
   /// connection and closes it.
@@ -121,18 +117,28 @@ pub trait CoreHook<H: ProtocolServerSpi>: 'static {
   /// The executor session is never reopened: the driver calls this exactly
   /// when the parked `idle_session_timeout` deadline elapsed, so the protocol
   /// only has to report the fatal condition on the already-rehydrated session.
-  fn idle_timeout(&self, _conn: ResumedConn<H::Idle>) -> impl Future<Output = ()> {
-    async {}
-  }
+  fn idle_timeout(&self, conn: ResumedConn<H::Idle>) -> impl Future<Output = ()>;
 
   /// Aborts sessions that outlived the shutdown grace period.
-  fn shutdown_abort(&self) {}
+  fn shutdown_abort(&self);
 }
 
-/// Protocol lifecycle hook that ignores every event.
-pub struct NoHook;
+/// Cloneable callback that schedules an immediate idle-pool sweep on one core.
+#[derive(Clone)]
+pub struct IdleSweepWaker {
+  /// Latched when an external caller requests an immediate sweep.
+  requested: Rc<Cell<bool>>,
+  /// Producer half of the reclaim-tick wake signal.
+  wake: Sender<()>,
+}
 
-impl<H: ProtocolServerSpi> CoreHook<H> for NoHook {}
+impl IdleSweepWaker {
+  /// Latches the request and wakes the core loop.
+  pub fn wake(&self) {
+    self.requested.set(true);
+    let _ = self.wake.try_send(());
+  }
+}
 
 /// How one inline attempt ended.
 enum InlineStep {
@@ -145,7 +151,7 @@ enum InlineStep {
 }
 
 /// Generic per-core server driver over one protocol implementation.
-pub struct CoreServer<H: ProtocolServerSpi + 'static, K: CoreHook<H> = NoHook> {
+pub struct CoreServer<H: ProtocolServerSpi + 'static, K: CoreHook<H>> {
   /// Protocol implementation shared with every session task.
   handler: Rc<H>,
   /// Lifecycle observer called by the core loop.
@@ -193,44 +199,17 @@ pub struct CoreServer<H: ProtocolServerSpi + 'static, K: CoreHook<H> = NoHook> {
   tx_buf: Vec<u8>,
 }
 
-impl<H: ProtocolServerSpi + 'static> CoreServer<H> {
-  /// Creates a server on the calling core with the default lifecycle hook.
-  ///
-  /// # Errors
-  ///
-  /// Returns the idle-pool construction failure.
-  pub fn new(
-    listener: NetListener,
-    handler: H,
-    cfg: CoreCfg,
-    stop: Shutdown,
-  ) -> crate::Result<Self> {
-    CoreServer::build(listener, handler, NoHook, cfg, stop)
-  }
-}
-
 impl<H: ProtocolServerSpi + 'static, K: CoreHook<H>> CoreServer<H, K>
 where
   H::Conn: 'static,
   H::Idle: 'static,
 {
-  /// Creates a server on the calling core with a lifecycle hook.
+  /// Builds the driver around one listener, protocol handler and lifecycle hook.
   ///
   /// # Errors
   ///
   /// Returns the idle-pool construction failure.
-  pub fn with_hook(
-    listener: NetListener,
-    handler: H,
-    hook: K,
-    cfg: CoreCfg,
-    stop: Shutdown,
-  ) -> crate::Result<Self> {
-    Self::build(listener, handler, hook, cfg, stop)
-  }
-
-  /// Builds the driver around one listener and protocol handler.
-  fn build(
+  pub fn build(
     listener: NetListener,
     handler: H,
     hook: K,
@@ -298,13 +277,11 @@ where
 
   /// Returns a callback that schedules an immediate idle-pool sweep on this core.
   #[must_use]
-  pub fn idle_sweep_waker(&self) -> Rc<dyn Fn()> {
-    let flag = Rc::clone(&self.sweep_requested);
-    let tx = self.wake_tx.clone();
-    Rc::new(move || {
-      flag.set(true);
-      let _ = tx.try_send(());
-    })
+  pub fn idle_sweep_waker(&self) -> IdleSweepWaker {
+    IdleSweepWaker {
+      requested: Rc::clone(&self.sweep_requested),
+      wake: self.wake_tx.clone(),
+    }
   }
 
   /// Serves accepted connections until the stop latch fires.
@@ -716,9 +693,9 @@ where
 
   /// Publishes the live active and parked connection counts.
   fn publish_stat(&self) {
-    let active = u64::try_from(self.gate.active_cnt()).unwrap_or(u64::MAX);
-    let idle = u64::try_from(self.idle.len()).unwrap_or(u64::MAX);
-    self.stat.publish(active, idle);
+    self
+      .stat
+      .publish(self.gate.active_cnt() as u64, self.idle.len() as u64);
   }
 
   /// Allocates one connection identifier.

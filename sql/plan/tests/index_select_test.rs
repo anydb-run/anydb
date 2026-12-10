@@ -1,5 +1,7 @@
 //! Static scan range, composite-PK and secondary-index selection.
 
+use core::num::NonZeroU32;
+
 use anydb_base::{ColId, DatabaseId, IndexId, SchemaId, ScopeId, SqlType, TableId, TenantId};
 use anydb_catalog::{ConstraintKind, ConstraintMeta, IndexMeta};
 use anydb_plan::{
@@ -30,7 +32,7 @@ fn table() -> TableSnapshot {
   });
   snapshot.meta.constraint_li.push(ConstraintMeta {
     name: LocalHipStr::from("event_pkey"),
-    pg_oid: 1,
+    pg_oid: NonZeroU32::new(1).expect("non-zero test OID"),
     kind: ConstraintKind::PrimaryKey,
     conenforced: true,
     conperiod: false,

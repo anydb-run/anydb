@@ -80,7 +80,7 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
 
     // 4) `SET TRANSACTION SNAPSHOT` pins read timestamp to exported snapshot_ts.
     let snap_ts = engine.sim_cluster().expect("mock engine").tso_one();
-    let backend = engine.repl_backend_with(tenant.tenant_id.get(), database.db_id.get(), Some(mock_cdc_factory), engine.sim_cluster().map(Rc::new));
+    let backend = engine.repl_backend_with::<MockCdcFeed, _>(tenant.tenant_id.get(), database.db_id.get(), engine.sim_cluster().map(Rc::new));
     let snap_now_ms = Tso::new(snap_ts).physical_ms();
     let snap_rec = SnapshotRecord::new(
       "slot_snap",

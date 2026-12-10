@@ -23,6 +23,7 @@ anydb_base.workspace = true
 anydb_autoid.workspace = true
 anydb_catalog.workspace = true
 anydb_cdc.workspace = true
+anydb_engine_spi = { workspace = true, default-features = false }
 anydb_fts.workspace = true
 anydb_index.workspace = true
 anydb_kv.workspace = true

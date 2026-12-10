@@ -11,7 +11,7 @@ use anydb_engine_spi::SessionIdentity;
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime_mock::{MockCdcFeed, mock_cdc_factory};
+use anydb_runtime_mock::MockCdcFeed;
 use anydb_verify_e2e::{TestResult, VerifyError, message, pg_error};
 use hio::sync::AbortSource;
 
@@ -79,7 +79,7 @@ pub fn mock_engine(cfg: &AnyDbConfig) -> Result<MockEngine, VerifyError> {
 /// Builds the production-shaped opener over one simulator cluster.
 #[must_use]
 pub fn opener(engine: Rc<MockEngine>, cluster: MockCluster) -> MockOpener {
-  TikvOpener::with_cdc_and_gc(engine, Some(mock_cdc_factory), Some(Rc::new(cluster)))
+  TikvOpener::with_gc(engine, Some(Rc::new(cluster)))
 }
 
 /// Clones one engine core sharing the storage cluster and advisory signal.

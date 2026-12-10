@@ -13,9 +13,6 @@ homepage.workspace = true
 [lints]
 workspace = true
 
-[features]
-test-support = []
-
 [dependencies]
 anydb_base.workspace = true
 anydb_catalog.workspace = true
@@ -40,4 +37,3 @@ hio = { workspace = true, features = ["mock"] }
 
 [dev-dependencies.anydb_usage]
 path = "."
-features = ["test-support"]

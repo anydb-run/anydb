@@ -1,5 +1,7 @@
 //! Roundtrip tests for the AST deparser and catalog definition renderers.
 
+use core::num::NonZeroU32;
+
 use anydb_base::{
   ColId, DatabaseId, IndexId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
 };
@@ -104,13 +106,14 @@ fn index_and_constraint_definition_parse() {
   let column = pg_get_indexdef("public", &table, &index, 1, false).expect("index column");
   assert_eq!(column, "id");
 
-  let not_null = ConstraintMeta::not_null("orders_id_not_null", vec![ColId::new(1)]);
+  let not_null =
+    ConstraintMeta::not_null("orders_id_not_null", NonZeroU32::MIN, vec![ColId::new(1)]);
   let def = pg_get_constraintdef("public", &table, &not_null, false).expect("constraintdef");
   assert_eq!(def, "NOT NULL id");
 
   let check = ConstraintMeta {
     name: "orders_positive".into(),
-    pg_oid: 0,
+    pg_oid: NonZeroU32::MIN,
     kind: ConstraintKind::Check,
     conenforced: true,
     conperiod: false,

@@ -170,6 +170,19 @@ impl ProtocolServerSpi for MockServer {
   ) -> Result<Self::Conn, Error> {
     Err(Error::Protocol("not implemented"))
   }
+
+  fn try_inline_idle(
+    &self,
+    _slot: &mut Self::Idle,
+    _rx_buf: &[u8],
+    _tx_buf: &mut Vec<u8>,
+  ) -> InlineOutcome {
+    InlineOutcome::Unpark
+  }
+
+  fn handle_cancel(&self, _id: u64, _secret: &[u8]) -> bool {
+    false
+  }
 }
 
 struct MockUsageCollector {

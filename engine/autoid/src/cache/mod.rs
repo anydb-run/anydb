@@ -541,7 +541,7 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     let type_max = kind.max_val();
     let (start, end, commit_ts) = self
       .store
-      .fetch_add_versioned(
+      .fetch_add(
         FetchReq::new(key, req.step, req.min_count, kind.first_val(), type_max),
         budget,
       )

@@ -10,6 +10,12 @@ use anydb_plan::{DefaultValue, Error, ForeignKey, Result, TableSnapshot};
 
 use super::{Builder, hip, name_text, type_text};
 
+/// Constraint and foreign-key sinks of one table definition.
+pub(super) struct ConstraintOut<'a> {
+  constraint_li: &'a mut Vec<ConstraintMeta>,
+  fk_li: &'a mut Vec<ForeignKey>,
+}
+
 impl Builder {
   pub(super) fn create_table(
     &mut self,
@@ -61,7 +67,7 @@ impl Builder {
               Constraint::Identity { .. } => identity = true,
               Constraint::Unique => constraint_li.push(ConstraintMeta {
                 name: hip(format!("{}_{}_key", table_name, column.name.as_str())),
-                pg_oid: 0,
+                pg_oid: self.alloc_oid(),
                 kind: ConstraintKind::Unique,
                 conenforced: true,
                 conperiod: false,
@@ -79,7 +85,7 @@ impl Builder {
                 let fk_name = hip(format!("{}_fkey", column.name.as_str()));
                 constraint_li.push(ConstraintMeta {
                   name: fk_name.clone(),
-                  pg_oid: 0,
+                  pg_oid: self.alloc_oid(),
                   kind: ConstraintKind::ForeignKey,
                   conenforced: true,
                   conperiod: false,
@@ -132,12 +138,14 @@ impl Builder {
           });
         }
         Node::TableConstraint(table) => {
-          Self::apply_table_constraint(
+          self.apply_table_constraint(
             parsed,
             table,
             &mut column_li,
-            &mut constraint_li,
-            &mut fk_li,
+            ConstraintOut {
+              constraint_li: &mut constraint_li,
+              fk_li: &mut fk_li,
+            },
             sql,
           )?;
         }
@@ -151,7 +159,7 @@ impl Builder {
     {
       constraint_li.push(ConstraintMeta {
         name: hip(format!("{table_name}_pkey")),
-        pg_oid: 0,
+        pg_oid: self.alloc_oid(),
         kind: ConstraintKind::PrimaryKey,
         conenforced: true,
         conperiod: false,
@@ -181,13 +189,9 @@ impl Builder {
       if !covered {
         constraint_li.push(ConstraintMeta::not_null(
           &format!("{}_{}_not_null", table_name, col.name.as_str()),
+          self.alloc_oid(),
           vec![col.col_id],
         ));
-      }
-    }
-    for constraint in &mut constraint_li {
-      if constraint.pg_oid == 0 {
-        constraint.pg_oid = self.alloc_oid();
       }
     }
     let (scope_id, phys_table_id) = table_layout(parsed, def, table_id)?;
@@ -225,13 +229,17 @@ impl Builder {
   }
 
   pub(super) fn apply_table_constraint(
+    &mut self,
     parsed: &Parsed<'_>,
     table: &TableConstraint<'_>,
     col_li: &mut [ColumnMeta],
-    constraint_li: &mut Vec<ConstraintMeta>,
-    fk_li: &mut Vec<ForeignKey>,
+    out: ConstraintOut<'_>,
     sql: &str,
   ) -> Result<()> {
+    let ConstraintOut {
+      constraint_li,
+      fk_li,
+    } = out;
     let name_li = name_text(parsed, table.column_li);
     let col_id_li: Vec<ColId> = name_li
       .iter()
@@ -256,7 +264,7 @@ impl Builder {
         }
         constraint_li.push(ConstraintMeta {
           name: hip(&name),
-          pg_oid: 0,
+          pg_oid: self.alloc_oid(),
           kind: ConstraintKind::PrimaryKey,
           conenforced: true,
           conperiod: false,
@@ -266,7 +274,7 @@ impl Builder {
       }
       Constraint::Unique => constraint_li.push(ConstraintMeta {
         name: hip(&name),
-        pg_oid: 0,
+        pg_oid: self.alloc_oid(),
         kind: ConstraintKind::Unique,
         conenforced: true,
         conperiod: false,
@@ -275,7 +283,7 @@ impl Builder {
       }),
       Constraint::Check(_) => constraint_li.push(ConstraintMeta {
         name: hip(&name),
-        pg_oid: 0,
+        pg_oid: self.alloc_oid(),
         kind: ConstraintKind::Check,
         conenforced: true,
         conperiod: false,
@@ -288,7 +296,7 @@ impl Builder {
       } => {
         constraint_li.push(ConstraintMeta {
           name: hip(&name),
-          pg_oid: 0,
+          pg_oid: self.alloc_oid(),
           kind: ConstraintKind::ForeignKey,
           conenforced: true,
           conperiod: false,

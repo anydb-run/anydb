@@ -202,15 +202,13 @@ impl ShardedGin {
         EvalOp::Empty => stack.push(DocSet::new()),
         EvalOp::All => stack.push(self.all_doc_set(store, budget).await?),
         EvalOp::Not => {
-          let excluded = stack.pop().unwrap_or_default();
+          let excluded = stack.pop().ok_or(Error::InvalidQuery)?;
           stack.push(self.complement_doc_set(store, &excluded, budget).await?);
         }
         EvalOp::Intersect(cnt) => {
-          let mut out = stack.pop().unwrap_or_default();
+          let mut out = stack.pop().ok_or(Error::InvalidQuery)?;
           for _ in 1..cnt {
-            let Some(other) = stack.pop() else {
-              break;
-            };
+            let other = stack.pop().ok_or(Error::InvalidQuery)?;
             // An empty intersection still has to consume every operand the
             // compiler pushed, otherwise the leftovers corrupt the enclosing
             // `Or`, `Difference` or `Phrase`. Skip the work, not the pop.
@@ -222,24 +220,21 @@ impl ShardedGin {
           stack.push(out);
         }
         EvalOp::Union(cnt) => {
-          let mut out = stack.pop().unwrap_or_default();
+          let mut out = stack.pop().ok_or(Error::InvalidQuery)?;
           for _ in 1..cnt {
-            let Some(other) = stack.pop() else {
-              break;
-            };
+            let other = stack.pop().ok_or(Error::InvalidQuery)?;
             out.or_assign(&other);
           }
           stack.push(out);
         }
         EvalOp::Difference => {
-          let excluded = stack.pop().unwrap_or_default();
-          if let Some(out) = stack.last_mut() {
-            out.difference_assign(&excluded);
-          }
+          let excluded = stack.pop().ok_or(Error::InvalidQuery)?;
+          let out = stack.last_mut().ok_or(Error::InvalidQuery)?;
+          out.difference_assign(&excluded);
         }
       }
     }
-    Ok(stack.pop().unwrap_or_default())
+    stack.pop().ok_or(Error::InvalidQuery)
   }
 
   /// Every live document not in `excluded`, streamed from the document rows.

@@ -2,6 +2,7 @@
 //!
 //! Run with `cargo run -p anydb_trigger --example fire`.
 
+use core::num::NonZeroU32;
 use std::{
   error::Error as StdError,
   fmt,
@@ -148,7 +149,7 @@ fn demo_table() -> TableMeta {
   total.attgenerated = GeneratedKind::Stored;
   let check = ConstraintMeta {
     name: LocalHipStr::from("qty_positive"),
-    pg_oid: 0,
+    pg_oid: NonZeroU32::MIN,
     kind: ConstraintKind::Check,
     conenforced: true,
     conperiod: false,

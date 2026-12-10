@@ -1,6 +1,6 @@
 //! Table, column, constraint and lifecycle descriptors.
 
-use core::mem::size_of;
+use core::{mem::size_of, num::NonZeroU32};
 
 use anydb_base::{
   ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
@@ -312,8 +312,8 @@ impl ColumnMeta {
 pub struct ConstraintMeta {
   /// Constraint name.
   pub name: LocalHipStr<'static>,
-  /// PostgreSQL constraint OID (`0` triggers derived catalog OID fallback).
-  pub pg_oid: u32,
+  /// PostgreSQL constraint OID assigned at creation.
+  pub pg_oid: NonZeroU32,
   /// `contype`.
   pub kind: ConstraintKind,
   /// Whether the constraint is enforced for new rows.
@@ -328,10 +328,10 @@ pub struct ConstraintMeta {
 
 impl ConstraintMeta {
   /// Builds a PostgreSQL 17+ first-class `NOT NULL` constraint.
-  pub fn not_null(name: &str, col_li: Vec<ColId>) -> Self {
+  pub fn not_null(name: &str, pg_oid: NonZeroU32, col_li: Vec<ColId>) -> Self {
     Self {
       name: LocalHipStr::from(name),
-      pg_oid: 0,
+      pg_oid,
       kind: ConstraintKind::NotNull,
       conenforced: true,
       conperiod: false,
@@ -342,7 +342,7 @@ impl ConstraintMeta {
 
   /// Sets the explicit PostgreSQL constraint OID.
   #[must_use]
-  pub const fn with_pg_oid(mut self, pg_oid: u32) -> Self {
+  pub const fn with_pg_oid(mut self, pg_oid: NonZeroU32) -> Self {
     self.pg_oid = pg_oid;
     self
   }

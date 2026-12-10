@@ -38,7 +38,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     }
     let mut index = 0;
     while let Some(sequence) = self.source.sequence_at(tenant, db, index) {
-      if sequence.pg_oid == oid {
+      if sequence.pg_oid.get() == oid {
         return true;
       }
       index += 1;
@@ -305,7 +305,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let mut index = 0;
     while let Some(meta) = self.source.sequence_at(tenant, db, index) {
       index += 1;
-      if meta.pg_oid == oid {
+      if meta.pg_oid.get() == oid {
         return Some((meta.schema_id, meta.name.as_str().to_owned()));
       }
     }
@@ -364,11 +364,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let mut seq_idx = 0;
     while let Some(sequence) = self.source.sequence_at(tenant, db, seq_idx) {
       if sequence.schema_id == schema_id && sequence.name.as_str() == rel_name {
-        return if sequence.pg_oid > 0 {
-          Some(sequence.pg_oid)
-        } else {
-          oid_map.sequence(tenant, db, schema_id, seq_idx as u32)
-        };
+        return Some(sequence.pg_oid.get());
       }
       seq_idx += 1;
     }

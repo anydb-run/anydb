@@ -9,7 +9,7 @@
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb::{AnyDbInstance, CdcFeedSpi, EngineCtx, cluster::EmbedClusterHook};
+use anydb::{AnyDbInstance, CdcFeedSpi, CdcOpen, EngineCtx, cluster::EmbedClusterHook};
 use anydb_base::EngineKind;
 use anydb_kv::{GcPd, KvClient};
 use anydb_net::{CancelHub, CancelRegistry, Shutdown};
@@ -100,7 +100,7 @@ pub async fn serve_instance<B, S, G, O, H, M>(
 ) -> Result<()>
 where
   B: KvClient + 'static,
-  S: CdcFeedSpi + 'static,
+  S: CdcFeedSpi + CdcOpen<B> + 'static,
   G: GcPd + 'static,
   O: Fn(Rc<EngineCtx<B>>) -> TikvOpener<B, S, G> + Clone + 'static,
   H: Fn(Rc<EngineCtx<B>>) -> EmbedClusterHook<B, S> + Clone + 'static,

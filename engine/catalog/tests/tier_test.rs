@@ -168,13 +168,11 @@ fn database_flags_round_trip_both_bits() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn database_legacy_bytes_default_to_connectable_non_template() -> Result<(), Box<dyn Error>> {
+fn database_legacy_bytes_without_flags_are_rejected() -> Result<(), Box<dyn Error>> {
   let mut raw = base_database().encode()?;
-  // Legacy rows end before the flags byte.
+  // Legacy rows end before the flags byte and the format no longer accepts them.
   raw.pop();
-  let decoded = DatabaseMeta::decode(&raw)?;
-  assert!(!decoded.is_template);
-  assert!(decoded.allow_connections);
+  assert!(DatabaseMeta::decode(&raw).is_err());
   Ok(())
 }
 

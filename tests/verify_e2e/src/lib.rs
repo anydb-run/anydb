@@ -15,7 +15,6 @@ use anydb_base::TimeoutBudget;
 use anydb_kv::KvClient;
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_srv::config::DaemonCfg;
 use anydb_tuple::encode_i64;
 use hio::{MockRuntime, net::current_net_core, sync::AbortSource, tcp::TcpStream};
 
@@ -156,13 +155,4 @@ pub async fn exec_sql<B: KvClient>(session: &mut EmbedSqlSession<B>, text: &str)
     .await
     .map(|_out| ())
     .map_err(pg_error)
-}
-
-/// Whether one daemon configuration targets the deterministic mock cluster.
-///
-/// The live probe uses this to prove the same `anydbd` daemon configuration
-/// type drives the loopback smoke server and a real deployment.
-#[must_use]
-pub fn daemon_is_mock(cfg: &DaemonCfg) -> bool {
-  cfg.engine.is_mock()
 }

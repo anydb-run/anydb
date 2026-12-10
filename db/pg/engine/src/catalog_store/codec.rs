@@ -1,5 +1,7 @@
 //! Bounded binary encoders and decoders for object-level catalog payloads.
 
+use core::num::NonZeroU32;
+
 use anydb_base::{ColId, DatabaseId, Oid, RoleId, SchemaId, SqlType, TableId};
 use anydb_catalog::{
   EnumLabelMeta, EnumTypeMeta, IndexKind, MetaObject, PartitionMeta, PgTableExt, TableExt,
@@ -415,11 +417,8 @@ pub(crate) fn decode_seq_entry(obj: &MetaObject) -> Result<SequenceEntry> {
   let max_value = r.i64()?;
   let called = r.bool()?;
   r.finish()?;
-  let pg_oid = if obj.pg_oid != 0 {
-    obj.pg_oid
-  } else {
-    u32::try_from(obj.object_id).map_err(|_| corrupt("sequence oid overflow"))?
-  };
+  let pg_oid =
+    NonZeroU32::new(obj.pg_oid).ok_or_else(|| corrupt("sequence oid must be non-zero"))?;
   Ok(SequenceEntry {
     meta: SequenceMeta {
       pg_oid,

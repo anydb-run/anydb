@@ -776,7 +776,7 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
       .ok_or("missing u_seq")?
       .meta
       .pg_oid;
-    let seq_key = AutoIdKey::column(tenant.tenant_id.get(), dst_db.db_id.get(), 0, seq_oid)?;
+    let seq_key = AutoIdKey::column(tenant.tenant_id.get(), dst_db.db_id.get(), 0, seq_oid.get())?;
 
     drop(dst_sess);
     drop(node_b_sess);

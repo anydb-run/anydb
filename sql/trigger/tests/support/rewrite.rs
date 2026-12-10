@@ -1,5 +1,7 @@
 //! Table and row fixtures for the `BEFORE` row rewriting tests.
 
+use core::num::NonZeroU32;
+
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
 use anydb_catalog::{ConstraintKind, ConstraintMeta, GeneratedKind, IndexMeta, TableMeta};
 use anydb_trigger::RowImage;
@@ -17,7 +19,7 @@ pub fn rewrite_table() -> TableMeta {
   let name = col(4, "name", SqlType::Text);
   let check = ConstraintMeta {
     name: LocalHipStr::from("qty_positive"),
-    pg_oid: 0,
+    pg_oid: NonZeroU32::MIN,
     kind: ConstraintKind::Check,
     conenforced: true,
     conperiod: false,

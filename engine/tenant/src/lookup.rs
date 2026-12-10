@@ -35,30 +35,6 @@ pub trait TenantLoader {
   ) -> impl Future<Output = Result<Option<TenantSnapshot>>>;
 }
 
-/// Loader for a plane that only serves snapshots installed by its owner.
-#[cfg(feature = "test-support")]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoopLoader;
-
-#[cfg(feature = "test-support")]
-impl TenantLoader for NoopLoader {
-  async fn load_by_name(
-    &self,
-    _name: &str,
-    _budget: TimeoutBudget,
-  ) -> Result<Option<TenantSnapshot>> {
-    Ok(None)
-  }
-
-  async fn load_by_id(
-    &self,
-    _tenant_id: TenantId,
-    _budget: TimeoutBudget,
-  ) -> Result<Option<TenantSnapshot>> {
-    Ok(None)
-  }
-}
-
 /// Tenant metadata and verifier returned by [`anydb_engine_spi::EngineAuthSpi::resolve_auth`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthLookup {

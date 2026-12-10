@@ -8,6 +8,7 @@
 
 use core::{
   cell::{Cell, Ref, RefCell, RefMut},
+  num::NonZeroU32,
   result::Result as CoreResult,
 };
 use std::rc::Rc;
@@ -547,7 +548,7 @@ impl<B: KvClient> MariaDbEngine<B> {
       auto_id_col = Some(col_id);
       constraint_li.push(ConstraintMeta {
         name: LocalHipStr::from("PRIMARY"),
-        pg_oid: 0,
+        pg_oid: NonZeroU32::MIN,
         kind: ConstraintKind::PrimaryKey,
         conenforced: true,
         conperiod: false,

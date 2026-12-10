@@ -1,10 +1,12 @@
 //! `/v1/usage` filter parsing plus JSON and Prometheus rendering.
 
+pub mod support;
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, TimeoutBudget, UsageSlice};
 use anydb_engine_spi::UsageSinkSpi;
-use anydb_usage::{BucketKind, Error, MemoryUsageStore, UsageFilter, UsageRollup, channel};
+use anydb_usage::{BucketKind, Error, UsageFilter, UsageRollup, channel};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use support::MemoryUsageStore;
 
 fn slice(
   engine: EngineKind,

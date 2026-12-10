@@ -54,11 +54,7 @@ use anydb_plan::{
 };
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
-use anydb_runtime::{
-  AnyDbConfig, Error, Result, RuntimeMetric, SqlRuntimeEnv,
-  runtime::{CdcFactory, GrpcFeed},
-};
-use anydb_sql_dialect::PgDialect;
+use anydb_runtime::{AnyDbConfig, Error, Result, RuntimeMetric};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_sysview::{
   AdvisoryRemote, BackendSignal, Error as AnydbSysviewError, PublicationMeta, PublicationTableMeta,
@@ -202,7 +198,7 @@ pub(crate) struct SequenceSpecSig {
 impl SequenceSpecSig {
   pub(crate) fn from_entry(entry: &SequenceEntry) -> Self {
     Self {
-      pg_oid: entry.meta.pg_oid,
+      pg_oid: entry.meta.pg_oid.get(),
       start: entry.meta.start,
       increment_by: entry.increment_by,
       min_value: entry.min_value,
@@ -399,8 +395,8 @@ pub struct EngineCtx<B: KvClient = TiKvClient> {
   pub auto_id: Rc<AutoIdCache<B>>,
   /// Cluster-global identifier allocator over `SYS_AUTOID`.
   pub sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
-  /// Protocol-neutral SQL runtime shared by statements of this core.
-  pub sql: SqlRuntimeEnv<PgDialect>,
+  /// Per-operator memory budget in bytes.
+  pub work_mem: usize,
   /// Lazily loaded per-database catalog view of this core.
   pub dir: Rc<RefCell<TenantCatalog>>,
   /// Per-core PostgreSQL table ACL, default-privilege, and default-role table.
@@ -490,12 +486,6 @@ pub struct EngineCtx<B: KvClient = TiKvClient> {
   /// buffer only replays values already reserved by a retryable evaluation and
   /// never mints an authoritative sequence value on its own.
   pub sequence: Rc<RefCell<SequenceState>>,
-  /// Ordered CDC source shared by the replication and cluster listeners.
-  ///
-  /// Only a constructor that knows how to open a feed over its static backend
-  /// installs a factory; a purely injected backend stays `None` until the
-  /// caller attaches one through [`EngineCtx::attach_cdc_factory`].
-  pub(crate) cdc_factory: Option<CdcFactory<B, GrpcFeed>>,
   /// GC control-plane source of this core, installed by the concrete boot path.
   ///
   /// A purely injected backend leaves it unset and owns its GC control plane.

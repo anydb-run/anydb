@@ -82,7 +82,7 @@ fn savepoint_rolls_back_only_new_lock_and_write() -> TestResult {
     );
     assert_eq!(cluster.lock_owner(&codec.pack_key(b"row-b")), None);
     assert!(txn.notice_li().is_empty());
-    assert!(txn.overlay().is_empty());
+    assert!(txn.overlay().is_none_or(|overlay| overlay.is_empty()));
     txn.rollback().await?;
     assert_eq!(cluster.lock_cnt(), 0);
     Ok(())

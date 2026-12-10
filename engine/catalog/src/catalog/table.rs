@@ -295,23 +295,6 @@ impl<B: KvClient> Catalog<B> {
     Ok(())
   }
 
-  /// Loads one full table descriptor, serving hot entries from the L1 cache.
-  pub async fn get_table(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    schema_id: SchemaId,
-    table_id: TableId,
-    budget: TimeoutBudget,
-  ) -> Result<Option<TableMeta>> {
-    Ok(
-      self
-        .get_table_with_ext(tenant_id, db_id, schema_id, table_id, budget)
-        .await?
-        .map(|(meta, _)| meta),
-    )
-  }
-
   /// Loads one full table descriptor together with its dialect extensions.
   pub async fn get_table_with_ext(
     &self,
@@ -402,9 +385,12 @@ impl<B: KvClient> Catalog<B> {
       .name_lookup(tenant_id.get(), db_id.get(), schema_id.get(), name)
     {
       Some(Some(table_id)) => {
-        return self
-          .get_table(tenant_id, db_id, schema_id, table_id, budget)
-          .await;
+        return Ok(
+          self
+            .get_table_rc(tenant_id, db_id, schema_id, table_id, budget)
+            .await?
+            .map(|meta| (*meta).clone()),
+        );
       }
       Some(None) => return Ok(None),
       None => {}

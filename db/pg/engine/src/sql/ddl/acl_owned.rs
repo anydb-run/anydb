@@ -225,7 +225,7 @@ async fn drop_owned_sequence_li<B: KvClient>(
     .map(|entry| {
       (
         entry.meta.schema_id,
-        entry.meta.pg_oid,
+        entry.meta.pg_oid.get(),
         entry.meta.name.to_string(),
       )
     })

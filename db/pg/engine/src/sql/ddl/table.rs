@@ -1,5 +1,7 @@
 //! Table creation and partition-scheme registration.
 
+use core::num::NonZeroU32;
+
 use anydb_kv::KvClient;
 
 use super::{
@@ -141,6 +143,14 @@ pub(super) async fn exec_create_table<B: KvClient>(
     idx.pg_oid = oid;
     idx.index_id = IndexId::new(u64::from(oid));
   }
+  for constraint in &mut parsed.constraint_li {
+    let oid = engine
+      .alloc_oid(auth.tenant_id, auth.db_id, budget)
+      .await
+      .map_err(store_diag)?;
+    constraint.pg_oid = NonZeroU32::new(oid)
+      .ok_or_else(|| pg_error("XX000", "allocated constraint OID must be non-zero"))?;
+  }
   let meta = engine
     .create_table_with_ext(
       auth.tenant_id,
@@ -182,7 +192,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
       .is_none();
     if missing {
       let pg_oid = engine
-        .alloc_oid(auth.tenant_id, auth.db_id, budget)
+        .alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget)
         .await
         .map_err(store_diag)?;
       let entry = SequenceEntry {

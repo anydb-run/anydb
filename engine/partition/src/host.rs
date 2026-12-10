@@ -14,6 +14,7 @@
 use core::future::Future;
 
 use anydb_base::{ColId, KeyRange, TimeoutBudget};
+use anydb_engine_spi::DestroyHost;
 
 use crate::{
   error::Result,
@@ -161,20 +162,6 @@ pub struct TriggerEvent<'a> {
   pub value: &'a [u8],
   /// Proposed new value of a `BEFORE UPDATE` event.
   pub new_value: Option<&'a [u8]>,
-}
-
-/// Deferred range destruction handed to the durable `SYS_GC_TASK` queue.
-///
-/// The host writes the task inside the same catalog transaction that detaches
-/// the range, with `drop_ts = 0` and `drop_start_ts` set to the transaction
-/// start; the final commit timestamp is written back after the commit.
-pub trait DestroyHost {
-  /// Enqueues one physical table range for safe-point gated destruction.
-  fn enqueue_destroy(
-    &mut self,
-    phys_table_id: i64,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<()>>;
 }
 
 /// Catalogue transition of one partition level.

@@ -510,7 +510,7 @@ fn sequence_rename_invalidates_the_old_local_state() -> TestResult {
         tenant_id,
         db_id,
         schema_id,
-        u64::from(pg_oid),
+        u64::from(pg_oid.get()),
         TimeoutBudget::empty(),
       )
       .await

@@ -1,5 +1,7 @@
 //! Heap order, `pgoutput` framing and inbound message application.
 
+use core::num::NonZeroU32;
+
 use anydb_base::{
   ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
 };
@@ -42,7 +44,7 @@ fn table_meta(scope_id: Option<u64>) -> TableMeta {
     ],
     constraint_li: vec![ConstraintMeta {
       name: "orders_pkey".into(),
-      pg_oid: 0,
+      pg_oid: NonZeroU32::MIN,
       kind: ConstraintKind::PrimaryKey,
       conenforced: true,
       conperiod: false,

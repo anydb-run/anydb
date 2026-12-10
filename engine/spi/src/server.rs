@@ -183,19 +183,15 @@ pub trait ProtocolServerSpi {
   /// timeout.
   fn try_inline_idle(
     &self,
-    _slot: &mut Self::Idle,
-    _rx_buf: &[u8],
-    _tx_buf: &mut Vec<u8>,
-  ) -> InlineOutcome {
-    InlineOutcome::Unpark
-  }
+    slot: &mut Self::Idle,
+    rx_buf: &[u8],
+    tx_buf: &mut Vec<u8>,
+  ) -> InlineOutcome;
 
   /// Forwards one cross-core cancel request consumed from the core inbox.
   ///
   /// The identifier is the protocol-independent session token carried in the
   /// cancel payload. Returns `true` when the request matched a session owned by
   /// this core.
-  fn handle_cancel(&self, _id: u64, _secret: &[u8]) -> bool {
-    false
-  }
+  fn handle_cancel(&self, id: u64, secret: &[u8]) -> bool;
 }

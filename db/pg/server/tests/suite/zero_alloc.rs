@@ -13,7 +13,7 @@ use anydb_engine_spi::{
   DehydratedOverlay, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq, IdleSessionSpi,
   IdleTls, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
-use anydb_net::{CoreCfg, CoreServer, ListenerCfg, NetListener, Shutdown};
+use anydb_net::{CoreCfg, CoreHook, CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_pg_net::Incoming;
 use anydb_pg_proto::{
   BeMessage, BindMessage, BindReq, CopyOutStep, DataRowFieldList, DescribeMessage, ExecOutput,
@@ -476,6 +476,18 @@ struct InlineConn {
   prefix: Vec<u8>,
 }
 
+/// Hook that ignores every lifecycle event.
+struct NoopHook;
+
+impl<H: ProtocolServerSpi> CoreHook<H> for NoopHook {
+  fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
+  async fn conn_closed(&self, _id: u64) {}
+  fn shutdown_started(&self) {}
+  async fn shutdown_idle(&self, _conn: ResumedConn<H::Idle>) {}
+  async fn idle_timeout(&self, _conn: ResumedConn<H::Idle>) {}
+  fn shutdown_abort(&self) {}
+}
+
 /// Mock handler that records the inline transmit scratch buffer.
 struct InlineHandler {
   /// Address of the scratch buffer at handler entry.
@@ -545,6 +557,10 @@ impl ProtocolServerSpi for InlineHandler {
     })
   }
 
+  fn handle_cancel(&self, _id: u64, _secret: &[u8]) -> bool {
+    false
+  }
+
   fn try_inline_idle(
     &self,
     _slot: &mut Self::Idle,
@@ -586,7 +602,7 @@ async fn core_server_inline_reuses_the_transmit_scratch() -> io::Result<()> {
     shutdown_grace: Duration::ZERO,
   };
   let mut server =
-    CoreServer::new(listener, handler, cfg, stop.clone()).map_err(io::Error::other)?;
+    CoreServer::build(listener, handler, NoopHook, cfg, stop.clone()).map_err(io::Error::other)?;
   let stat = server.stat();
   let server_task = async move { server.run().await.map_err(io::Error::other) };
   let client_stop = stop.clone();

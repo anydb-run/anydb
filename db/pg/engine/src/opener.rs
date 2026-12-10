@@ -1,6 +1,6 @@
 //! Session and replication opener of one PostgreSQL worker core.
 
-use core::time::Duration;
+use core::{marker::PhantomData, time::Duration};
 use std::rc::Rc;
 
 use anydb_base::TimeoutBudget;
@@ -9,7 +9,7 @@ use anydb_kv::{GcPd, KvClient, PdClient, TiKvClient};
 use anydb_pg_proto::PgResult;
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::SessionOpenSpi;
-use anydb_runtime::runtime::{CdcFactory, CdcFeedSpi, GrpcFeed};
+use anydb_runtime::runtime::{CdcFeedSpi, CdcOpen, GrpcFeed};
 
 use crate::{EmbedReplBackend, EmbedSqlSession, EngineCtx};
 
@@ -17,40 +17,37 @@ use crate::{EmbedReplBackend, EmbedSqlSession, EngineCtx};
 ///
 /// The backend, the CDC feed body and the GC source are static generics with
 /// production defaults, so a boot path keeps [`TikvOpener::new`] while an
-/// injected assembly names its own CDC and GC handles through [`TikvOpener::with_cdc_and_gc`].
+/// injected assembly names its own CDC feed body and GC source through
+/// [`TikvOpener::with_gc`].
 pub struct TikvOpener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: GcPd = PdClient> {
   engine: Rc<EngineCtx<B>>,
-  cdc_factory: Option<CdcFactory<B, S>>,
   gc: Option<Rc<G>>,
+  /// Static CDC feed body opened for this replica stream.
+  cdc: PhantomData<S>,
 }
 
 impl<B: KvClient> TikvOpener<B, GrpcFeed, PdClient> {
   /// Binds the opener to one core's engine and its production ports.
   #[must_use]
   pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
-    let cdc_factory = engine.cdc_factory();
     let gc = engine.gc.clone();
-    Self::with_cdc_and_gc(engine, cdc_factory, gc)
+    Self::with_gc(engine, gc)
   }
 }
 
 impl<B: KvClient, S: CdcFeedSpi, G: GcPd> TikvOpener<B, S, G> {
-  /// Binds the opener to explicit CDC and GC handles.
+  /// Binds the opener to an explicit GC source.
   #[must_use]
-  pub fn with_cdc_and_gc(
-    engine: Rc<EngineCtx<B>>,
-    cdc_factory: Option<CdcFactory<B, S>>,
-    gc: Option<Rc<G>>,
-  ) -> Self {
+  pub fn with_gc(engine: Rc<EngineCtx<B>>, gc: Option<Rc<G>>) -> Self {
     Self {
       engine,
-      cdc_factory,
       gc,
+      cdc: PhantomData,
     }
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi + 'static, G: GcPd + 'static> TikvOpener<B, S, G> {
+impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B> + 'static, G: GcPd + 'static> TikvOpener<B, S, G> {
   /// Opens one embedded session, fail-closed on missing database access.
   ///
   /// # Errors
@@ -83,19 +80,14 @@ impl<B: KvClient, S: CdcFeedSpi + 'static, G: GcPd + 'static> TikvOpener<B, S, G
       .await?;
     let backend = self
       .engine
-      .repl_backend_with(
-        auth.tenant_id.get(),
-        auth.db_id.get(),
-        self.cdc_factory,
-        self.gc.clone(),
-      )
+      .repl_backend_with::<S, G>(auth.tenant_id.get(), auth.db_id.get(), self.gc.clone())
       .with_idle_poll(Duration::from_millis(10));
     let cfg = ReplConfig::new(auth.tenant_id, auth.db_id, auth.db_name.as_str());
     Ok(PgReplService::new(backend, cfg))
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi + 'static, G: GcPd + 'static> SessionOpenSpi
+impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B> + 'static, G: GcPd + 'static> SessionOpenSpi
   for TikvOpener<B, S, G>
 {
   type Session = EmbedSqlSession<B>;

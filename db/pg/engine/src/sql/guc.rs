@@ -173,7 +173,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
         // block; it must not become the default for every later transaction.
         if self.txn_state == TransactionStatus::InTransaction {
           let overlay_empty = match self.txn.as_ref() {
-            Some(rc) => rc.lock().await.overlay().is_empty(),
+            Some(rc) => rc
+              .lock()
+              .await
+              .overlay()
+              .is_none_or(|overlay| overlay.is_empty()),
             None => true,
           };
           if !overlay_empty {
@@ -231,7 +235,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         }
         let isolation = if let Some(txn_rc) = self.txn.take() {
           let mut guard = txn_rc.lock().await;
-          if !guard.overlay().is_empty() {
+          if guard.overlay().is_some_and(|overlay| !overlay.is_empty()) {
             self.txn = Some(Rc::clone(&txn_rc));
             return Err(pg_error(
               "25001",

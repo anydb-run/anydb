@@ -25,7 +25,7 @@ use anydb_pg_server::{
   notify::notify_scan_bound,
 };
 use anydb_runtime::AnyDbConfig;
-use anydb_runtime_mock::mock_cdc_factory;
+use anydb_runtime_mock::MockCdcFeed;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use support::SimEngine;
@@ -220,8 +220,7 @@ fn cross_node_cancel_signal_aborts_target_backend() -> TestResult {
         .await?;
       assert!(signal.is_some());
 
-      let mut listener =
-        EmbedCancelListener::with_cdc_factory(Rc::clone(&node_b), Some(mock_cdc_factory));
+      let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b));
       listener.poll().await?;
       let err = try_exec(&mut sess_b, "SELECT 1")
         .await
@@ -272,8 +271,7 @@ fn cross_node_terminate_marks_the_target_session() -> TestResult {
         )
         .await?;
 
-      let mut listener =
-        EmbedCancelListener::with_cdc_factory(Rc::clone(&node_b), Some(mock_cdc_factory));
+      let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b));
       listener.poll().await?;
       assert!(sess_b.is_terminated());
       assert_eq!(listener.take_pid_li(), vec![4242]);
@@ -303,8 +301,7 @@ fn notify_cdc_listener_delivers_across_nodes() -> TestResult {
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
       exec(&mut sess_a, "LISTEN seal_chan").await?;
-      let mut listener =
-        EmbedNotifyListener::with_cdc_factory(Rc::clone(&node_a), Some(mock_cdc_factory));
+      let mut listener = EmbedNotifyListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_a));
       listener.poll().await?;
       let start = node_a.tso.tso().await?;
       let mut raw = CdcPipeline::new(
@@ -382,8 +379,7 @@ fn notify_delivers_across_cores_of_one_node() -> TestResult {
       let mut sender = EmbedSqlSession::new(Rc::clone(&core_a), auth);
 
       exec(&mut listener_sess, "LISTEN core_chan").await?;
-      let mut listener =
-        EmbedNotifyListener::with_cdc_factory(Rc::clone(&core_b), Some(mock_cdc_factory));
+      let mut listener = EmbedNotifyListener::<_, MockCdcFeed>::with_feed(Rc::clone(&core_b));
       listener.poll().await?;
       exec(&mut sender, "NOTIFY core_chan, 'cross'").await?;
       listener.poll().await?;
@@ -421,8 +417,7 @@ fn notify_ignores_low_pid_bit_collisions_between_full_node_ids() -> TestResult {
       let mut sender = EmbedSqlSession::new(Rc::clone(&node_a), auth);
 
       exec(&mut listener_sess, "LISTEN coll_chan").await?;
-      let mut listener =
-        EmbedNotifyListener::with_cdc_factory(Rc::clone(&node_b), Some(mock_cdc_factory));
+      let mut listener = EmbedNotifyListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b));
       listener.poll().await?;
       exec(&mut sender, "NOTIFY coll_chan, 'distinct'").await?;
       listener.poll().await?;
@@ -455,9 +450,9 @@ fn sibling_hook_shares_one_notify_pipeline_and_wakes_shared_registry() -> TestRe
       let mut sender = EmbedSqlSession::new(Rc::clone(&node_a), auth);
 
       exec(&mut listener_sess, "LISTEN sib_chan").await?;
-      let mut primary = EmbedClusterHook::new_with_cdc(Rc::clone(&node_b), mock_cdc_factory);
+      let mut primary = EmbedClusterHook::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b));
       let mut sibling =
-        EmbedClusterHook::new_with_cdc(Rc::clone(&node_b), mock_cdc_factory).without_notify();
+        EmbedClusterHook::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b)).without_notify();
       let mut notify = primary.notify_listener().expect("primary notify listener");
       assert!(
         sibling.notify_listener().is_none(),
@@ -504,10 +499,10 @@ fn cluster_hook_builds_both_listeners() {
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(support::mock_engine(&cfg).expect("engine"));
-    let mut hook = EmbedClusterHook::new_with_cdc(Rc::clone(&engine), mock_cdc_factory);
+    let mut hook = EmbedClusterHook::<_, MockCdcFeed>::with_feed(Rc::clone(&engine));
     assert!(hook.notify_listener().is_some());
     assert!(hook.cancel_listener().is_some());
-    let mut sibling = EmbedClusterHook::new_with_cdc(engine, mock_cdc_factory).without_notify();
+    let mut sibling = EmbedClusterHook::<_, MockCdcFeed>::with_feed(engine).without_notify();
     assert!(sibling.notify_listener().is_none());
     assert!(sibling.cancel_listener().is_some());
   }));

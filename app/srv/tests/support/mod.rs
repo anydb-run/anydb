@@ -17,7 +17,7 @@ use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_repl::PgReplService;
 use anydb_pg_server::Server;
-use anydb_runtime_mock::{MockCdcFeed, mock_cdc_factory};
+use anydb_runtime_mock::MockCdcFeed;
 use anydb_srv::{
   error::Result as SvcResult,
   server::{ListenerHandle, ModuleCoreCtx, ModuleListener},
@@ -93,12 +93,7 @@ pub fn mock_engine(cfg: &anydb::AnyDbConfig) -> anydb::Result<MockEngine> {
 pub async fn new_instance(cfg: anydb::AnyDbConfig) -> anydb::Result<(MockInstance, MockCluster)> {
   let (engine, cluster) = engine_parts(&cfg)?;
   let instance = AnyDbBuilder::new(cfg)
-    .build_with_engine(
-      engine,
-      Tso::ZERO,
-      Some(mock_cdc_factory),
-      Some(Rc::new(cluster.clone())),
-    )
+    .build_with_engine(engine, Tso::ZERO, Some(Rc::new(cluster.clone())))
     .await?;
   Ok((instance, cluster))
 }
@@ -106,13 +101,13 @@ pub async fn new_instance(cfg: anydb::AnyDbConfig) -> anydb::Result<(MockInstanc
 /// Builds the production-shaped opener over one simulator cluster.
 #[must_use]
 pub fn opener(engine: Rc<MockEngine>, cluster: MockCluster) -> MockOpener {
-  TikvOpener::with_cdc_and_gc(engine, Some(mock_cdc_factory), Some(Rc::new(cluster)))
+  TikvOpener::with_gc(engine, Some(Rc::new(cluster)))
 }
 
 /// Builds the production-shaped cluster hook over one simulator engine.
 #[must_use]
 pub fn hook(engine: Rc<MockEngine>) -> MockHook {
-  EmbedClusterHook::new_with_cdc(engine, mock_cdc_factory)
+  EmbedClusterHook::<_, MockCdcFeed>::with_feed(engine)
 }
 
 /// Builds an independent node sharing `engine`'s cluster with its own wake handle.

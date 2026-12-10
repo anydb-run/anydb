@@ -1,9 +1,10 @@
 //! View and materialized view DDL.
 
 use anydb_ddl::{
-  DestroyHost, MATVIEW_COMMIT_BATCH, MatView, UniqueIndex, refresh_concurrently, refresh_full,
+  MATVIEW_COMMIT_BATCH, MatView, UniqueIndex, refresh_concurrently, refresh_full,
   validate_concurrent,
 };
+use anydb_engine_spi::DestroyHost;
 use anydb_fts::gin::{GinConfig, GinDocKey, GinWriteKey, ShardedGin};
 use anydb_fts_core::{TsVector, parse_or_tokenize_vector};
 use anydb_kv::KvClient;

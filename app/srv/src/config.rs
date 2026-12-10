@@ -7,7 +7,10 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use anydb::{AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg};
+use anydb::{
+  AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg,
+  config::DEFAULT_PD_ENDPOINT,
+};
 use anydb_base::{EngineKind, KeyspaceId, TimeoutCeiling};
 use anydb_net::TlsMode;
 use clap_args::clap::{Arg, ArgMatches, Command};
@@ -371,7 +374,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
   let tikv = file.tikv.unwrap_or_default();
   let pd_raw = text(matches, "pd-endpoint-li")
     .or(tikv.pd_endpoint_li.clone())
-    .unwrap_or_default();
+    .unwrap_or_else(|| String::from(DEFAULT_PD_ENDPOINT));
   let grpc_mode = match text(matches, "grpc-compression")
     .or(tikv.grpc_compression.clone())
     .as_deref()
@@ -427,7 +430,6 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     pin_cpu_li,
     default_tenant_timeout,
     tls_mode,
-    tls_mode_explicit: explicit_tls_mode.is_some(),
     tls_cert,
     tls_key,
     grpc_compression,

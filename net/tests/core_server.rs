@@ -176,7 +176,7 @@ impl ProtocolServerSpi for MockHandler {
 /// Bound mock server with its address and resume counter.
 struct MockServer {
   /// Server under test.
-  server: CoreServer<MockHandler>,
+  server: CoreServer<MockHandler, NoopHook>,
   /// Bound TCP address.
   addr: SocketAddr,
   /// Number of unpark resumes observed by the handler.
@@ -208,13 +208,26 @@ fn mock_server(stop: &Shutdown, idle_park_delay: Duration) -> io::Result<MockSer
     idle_batch: 16,
     shutdown_grace: Duration::ZERO,
   };
-  let server = CoreServer::new(listener, handler, cfg, stop.clone()).map_err(io::Error::other)?;
+  let server =
+    CoreServer::build(listener, handler, NoopHook, cfg, stop.clone()).map_err(io::Error::other)?;
   Ok(MockServer {
     server,
     addr,
     resume_cnt,
     cancel_cnt,
   })
+}
+
+/// Hook that ignores every lifecycle event.
+struct NoopHook;
+
+impl<H: ProtocolServerSpi> CoreHook<H> for NoopHook {
+  fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
+  async fn conn_closed(&self, _id: u64) {}
+  fn shutdown_started(&self) {}
+  async fn shutdown_idle(&self, _conn: ResumedConn<H::Idle>) {}
+  async fn idle_timeout(&self, _conn: ResumedConn<H::Idle>) {}
+  fn shutdown_abort(&self) {}
 }
 
 /// Hook counting idle-timeout diagnostics delivered by the driver.
@@ -224,9 +237,14 @@ struct TimeoutHook {
 }
 
 impl CoreHook<MockHandler> for TimeoutHook {
+  fn conn_started(&self, _id: u64, _conn: &mut MockConn) {}
+  async fn conn_closed(&self, _id: u64) {}
+  fn shutdown_started(&self) {}
+  async fn shutdown_idle(&self, _conn: ResumedConn<MockIdle>) {}
   async fn idle_timeout(&self, _conn: ResumedConn<MockIdle>) {
     self.timeout_cnt.set(self.timeout_cnt.get() + 1);
   }
+  fn shutdown_abort(&self) {}
 }
 
 /// Handler whose handshake stays pending until the driver aborts it.
@@ -267,6 +285,19 @@ impl ProtocolServerSpi for SlowHandler {
     _abort: AbortToken,
   ) -> Result<Self::Conn, BaseError> {
     Err(BaseError::Protocol("not implemented"))
+  }
+
+  fn try_inline_idle(
+    &self,
+    _slot: &mut Self::Idle,
+    _rx_buf: &[u8],
+    _tx_buf: &mut Vec<u8>,
+  ) -> InlineOutcome {
+    InlineOutcome::Unpark
+  }
+
+  fn handle_cancel(&self, _id: u64, _secret: &[u8]) -> bool {
+    false
   }
 }
 
@@ -366,7 +397,7 @@ async fn idle_deadline_closes_without_resume() -> io::Result<()> {
     shutdown_grace: Duration::ZERO,
   };
   let mut server =
-    CoreServer::with_hook(listener, handler, hook, cfg, stop.clone()).map_err(io::Error::other)?;
+    CoreServer::build(listener, handler, hook, cfg, stop.clone()).map_err(io::Error::other)?;
   let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
   let client_stop = stop.clone();
   let client = async move {
@@ -481,7 +512,7 @@ async fn accept_boundary_caps_pending_handshake() -> io::Result<()> {
     shutdown_grace: Duration::ZERO,
   };
   let mut server =
-    CoreServer::new(listener, handler, cfg, stop.clone()).map_err(io::Error::other)?;
+    CoreServer::build(listener, handler, NoopHook, cfg, stop.clone()).map_err(io::Error::other)?;
   let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
 
   let total = cap + 8;
@@ -545,7 +576,7 @@ async fn shutdown_cancels_a_pending_handshake() -> io::Result<()> {
     shutdown_grace: Duration::ZERO,
   };
   let mut server =
-    CoreServer::new(listener, handler, cfg, stop.clone()).map_err(io::Error::other)?;
+    CoreServer::build(listener, handler, NoopHook, cfg, stop.clone()).map_err(io::Error::other)?;
   let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
 
   // The client connects but never sends a startup packet, so its handshake
@@ -596,7 +627,7 @@ async fn shutdown_cancels_handshake_before_the_grace_period() -> io::Result<()> 
     shutdown_grace: Duration::from_secs(5),
   };
   let mut server =
-    CoreServer::new(listener, handler, cfg, stop.clone()).map_err(io::Error::other)?;
+    CoreServer::build(listener, handler, NoopHook, cfg, stop.clone()).map_err(io::Error::other)?;
   let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
 
   let _client = TcpStream::connect(current_net_core(), addr).await?;

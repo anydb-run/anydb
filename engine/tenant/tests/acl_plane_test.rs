@@ -1,4 +1,6 @@
 //! Cached ACL truth, generic ACL documents, local fast path and grace release.
+
+pub mod support;
 use std::{cell::Cell, error, rc::Rc, thread, time::Duration};
 
 use anydb_base::{
@@ -10,12 +12,13 @@ use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_tenant::{
   AclDoc, AclDocKind, AclRecord, ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, EnabledEngineSet,
-  EngineAllocation, LeaseReq, LocalLeaseStore, NoopLoader, TenantInvalidationTarget, TenantLoader,
-  TenantMeta, TenantPlane, TenantRole, TenantSnapshot, TenantStream, TiKvTenantStore, acl_doc_key,
-  acl_doc_prefix, acl_key, conn_lease_key, host_match,
+  EngineAllocation, LeaseReq, TenantInvalidationTarget, TenantLoader, TenantMeta, TenantPlane,
+  TenantRole, TenantSnapshot, TenantStream, TiKvTenantStore, acl_doc_key, acl_doc_prefix, acl_key,
+  conn_lease_key, host_match,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use support::*;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -89,7 +92,7 @@ fn plane_exposes_cached_acl_li_and_host_credentials() -> TestResult {
     flag: 1,
     credential: AuthCredential::ScramSha256(b"acl".to_vec()),
   };
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(vec![acl]));
   let cached = plane.acl_li(tenant_id, EngineKind::Pg, role_id);
   assert_eq!(cached.len(), 1);

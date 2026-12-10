@@ -1,5 +1,7 @@
 //! Table, column, index, foreign-key and dialect-extension codec.
 
+use core::num::NonZeroU32;
+
 use super::*;
 
 /// Encodes one table descriptor with no dialect extension.
@@ -253,6 +255,14 @@ fn decode_tier(r: &mut wire::Reader<'_>) -> Result<TierPolicy> {
   })
 }
 
+/// Decodes only the object header and returns the published table version.
+///
+/// Reading a version never needs the column, constraint, index or extension
+/// payloads, so a fence check avoids materializing the whole descriptor.
+pub(crate) fn decode_table_version(raw: &[u8]) -> Result<u64> {
+  Ok(ObjHeader::decode(raw)?.table_version)
+}
+
 /// Decodes one table descriptor, ignoring any optional dialect extension.
 pub(crate) fn decode_table_meta(raw: &[u8]) -> Result<TableMeta> {
   Ok(decode_table_meta_inner(raw)?.0)
@@ -415,7 +425,7 @@ fn decode_column(r: &mut wire::Reader<'_>) -> Result<ColumnMeta> {
 
 fn encode_constraint(w: &mut wire::Writer, constraint: &ConstraintMeta) -> Result<()> {
   w.text(constraint.name.as_str())?;
-  w.u32(constraint.pg_oid);
+  w.u32(constraint.pg_oid.get());
   w.u8(constraint.kind as u8);
   w.u8(u8::from(constraint.conenforced));
   w.u8(u8::from(constraint.conperiod));
@@ -428,7 +438,7 @@ fn encode_constraint(w: &mut wire::Writer, constraint: &ConstraintMeta) -> Resul
 
 fn decode_constraint(r: &mut wire::Reader<'_>) -> Result<ConstraintMeta> {
   let name = r.text()?;
-  let pg_oid = r.u32()?;
+  let pg_oid = NonZeroU32::new(r.u32()?).ok_or(Error::CorruptValue)?;
   let kind = ConstraintKind::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
   let conenforced = read_bool(r)?;
   let conperiod = read_bool(r)?;

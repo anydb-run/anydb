@@ -22,7 +22,7 @@ use anydb_pg_repl::{
   slot_key, snapshot_key,
 };
 use anydb_runtime::AnyDbConfig;
-use anydb_runtime_mock::mock_cdc_factory;
+use anydb_runtime_mock::MockCdcFeed;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -56,10 +56,9 @@ fn catalog_rows_support_lease_style_compare_and_put() -> TestResult {
     let (tenant, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut backend = engine.repl_backend_with(
+    let mut backend = engine.repl_backend_with::<MockCdcFeed, _>(
       tenant.tenant_id.get(),
       database.db_id.get(),
-      Some(mock_cdc_factory),
       engine.sim_cluster().map(Rc::new),
     );
     assert_eq!(backend.keyspace_id(), engine.keyspace.id().get());

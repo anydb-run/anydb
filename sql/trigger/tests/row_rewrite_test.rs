@@ -1,6 +1,7 @@
 //! `BEFORE` row rewriting, generated columns, partition routing, constraints
 //! and secondary-index maintenance.
 
+use core::num::NonZeroU32;
 #[path = "support/before_row.rs"]
 mod before_row;
 #[path = "support/rewrite.rs"]
@@ -166,7 +167,7 @@ fn not_null_constraint_skips_dropped_column() {
   id.dropped = true;
   let constraint = ConstraintMeta {
     name: LocalHipStr::from("id_not_null"),
-    pg_oid: 0,
+    pg_oid: NonZeroU32::MIN,
     kind: ConstraintKind::NotNull,
     conenforced: true,
     conperiod: false,

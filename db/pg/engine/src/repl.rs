@@ -23,7 +23,7 @@ use anydb_kv::{
 };
 use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState};
 use anydb_runtime::runtime::{
-  CdcFactory, CdcFeedSpi, GrpcFeed, RuntimeCdcFeed, delete_gc_barrier, set_gc_barrier,
+  CdcFeedSpi, CdcOpen, GrpcFeed, RuntimeCdcFeed, delete_gc_barrier, set_gc_barrier,
 };
 use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
 use hio::time::sleep;
@@ -80,7 +80,6 @@ pub struct EmbedReplBackend<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, 
   dir: Option<Rc<RefCell<TenantCatalog>>>,
   gc: Option<Rc<G>>,
   cdc: Rc<RefCell<Option<RuntimeCdcFeed<S>>>>,
-  cdc_factory: Option<CdcFactory<B, S>>,
   cdc_checkpoint: Rc<Cell<u64>>,
   last_tso: Rc<Cell<u64>>,
   idle_poll: Option<Duration>,
@@ -99,7 +98,6 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> Clone for EmbedReplBackend<B, S, G> {
       dir: self.dir.clone(),
       gc: self.gc.clone(),
       cdc: Rc::clone(&self.cdc),
-      cdc_factory: self.cdc_factory,
       cdc_checkpoint: Rc::clone(&self.cdc_checkpoint),
       last_tso: Rc::clone(&self.last_tso),
       idle_poll: self.idle_poll,
@@ -126,18 +124,10 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
       dir: None,
       gc: None,
       cdc: Rc::new(RefCell::new(None)),
-      cdc_factory: None,
       cdc_checkpoint: Rc::new(Cell::new(0)),
       last_tso: Rc::new(Cell::new(0)),
       idle_poll: None,
     }
-  }
-
-  /// Injects the ordered CDC source used by [`ReplBackend::poll`].
-  #[must_use]
-  pub fn with_cdc_factory(mut self, factory: CdcFactory<B, S>) -> Self {
-    self.cdc_factory = Some(factory);
-    self
   }
 
   /// Lists every durable logical replication slot of this tenant and database.
@@ -227,17 +217,17 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
     Ok(tso)
   }
 
-  /// Opens one ordered feed at `start_ts` through the injected factory.
-  fn open_cdc(&self, start_ts: u64) -> Result<RuntimeCdcFeed<S>> {
-    let factory = self
-      .cdc_factory
-      .ok_or_else(|| Error::Backend(String::from("no CDC source is attached to this backend")))?;
-    factory(&self.backend, &self.keyspace, repl_pipeline_cfg(start_ts))
+  /// Opens one ordered feed at `start_ts` through the feed body's constructor.
+  fn open_cdc(&self, start_ts: u64) -> Result<RuntimeCdcFeed<S>>
+  where
+    S: CdcOpen<B>,
+  {
+    S::open(&self.backend, &self.keyspace, repl_pipeline_cfg(start_ts))
       .map_err(|err| Error::Backend(err.to_string()))
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi, G: GcPd> ReplBackend for EmbedReplBackend<B, S, G> {
+impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedReplBackend<B, S, G> {
   fn keyspace_id(&self) -> u32 {
     self.keyspace.id().get()
   }

@@ -435,8 +435,7 @@ fn push_local_numeric(value: &SqlDecimal, out: &mut Vec<u8>) {
 /// Decodes one `numeric` payload, accepting the local tagged text fallback.
 fn decode_numeric_datum(raw: &[u8]) -> Result<OwnedDatum> {
   if raw.first() == Some(&LOCAL_DECIMAL_TAG) {
-    let text = from_utf8(raw.get(1..).unwrap_or_default())
-      .map_err(|_| Error::CorruptRow("decimal text payload"))?;
+    let text = from_utf8(&raw[1..]).map_err(|_| Error::CorruptRow("decimal text payload"))?;
     let value: SqlDecimal = text
       .parse()
       .map_err(|_| Error::CorruptRow("numeric payload"))?;
@@ -487,7 +486,10 @@ fn encode_row_meta(value_li: &[(ColId, OwnedDatum)], extra: Option<u32>) -> Resu
     let start = payload_buf.len();
     encode_v2_col(value, &mut payload_buf)?;
     let end = payload_buf.len();
-    let ty = value.as_datum().sql_type().unwrap_or(SqlType::Text);
+    let ty = value
+      .as_datum()
+      .sql_type()
+      .ok_or(Error::CorruptRow("datum without a SQL type"))?;
     span_li.push((id, start, end));
     type_li.push((id, ty));
   }
@@ -535,13 +537,13 @@ impl<'a> PreparedRow<'a> {
       .filter(|kind| *kind != SqlType::Unknown);
     // Resolve the catalog column at most once: the type lookup and the
     // default-value lookup share the same descriptor.
-    let column = if direct.is_some() {
-      None
-    } else {
-      Some(column_of(self.meta, col_id)?)
+    let (pg_type, column) = match direct {
+      Some(pg_type) => (pg_type, None),
+      None => {
+        let column = column_of(self.meta, col_id)?;
+        (column.pg_type, Some(column))
+      }
     };
-    let pg_type =
-      direct.unwrap_or_else(|| column.map_or(SqlType::Unknown, |column| column.pg_type));
     match self.row.get(id)? {
       Some(value) => decode_v2_col(value, pg_type),
       None if self.row.is_null(id) => Ok(OwnedDatum::Null),

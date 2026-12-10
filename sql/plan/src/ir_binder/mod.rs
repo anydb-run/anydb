@@ -6,7 +6,7 @@
 //! constants: identifier folding, the namespace model and the default null
 //! placement of `ORDER BY`.
 
-use core::{iter, marker::PhantomData, ops::Range};
+use core::{iter, marker::PhantomData, num::NonZeroU32, ops::Range};
 
 use anydb_base::{ColId, DatabaseId, EngineKind, PrivFlag, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ReplicaIdentity};
@@ -212,7 +212,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       }
     }
     SequenceMeta {
-      pg_oid: 0,
+      pg_oid: NonZeroU32::MIN,
       schema_id: SchemaId::new(0),
       name: LocalHipStr::from(name),
       start: 1,

@@ -10,7 +10,7 @@ use anydb_net::TlsMode;
 #[test]
 fn defaults_match_the_documented_contract() {
   let cfg = AnyDbConfig::default();
-  assert!(cfg.is_mock());
+  assert_eq!(cfg.pd_endpoint_li, [String::from("127.0.0.1:2379")]);
   assert_eq!(cfg.keyspace, "anydb");
   assert_eq!(cfg.worker_core_cnt, 1);
   assert_eq!(cfg.core_cnt(), 2);
@@ -41,7 +41,7 @@ fn validation_rejects_inverted_window_and_zero_core() {
 }
 
 #[test]
-fn certificate_pair_enables_allow_mode() {
+fn certificate_pair_does_not_enable_tls_mode() {
   let cfg = AnyDbConfig {
     tls_cert: Some("server.crt".into()),
     tls_key: Some("server.key".into()),
@@ -49,21 +49,18 @@ fn certificate_pair_enables_allow_mode() {
   }
   .validate()
   .expect("certificate pair is valid");
-  assert_eq!(cfg.tls_mode, TlsMode::Allow);
+  assert_eq!(cfg.tls_mode, TlsMode::Disabled);
 }
 
 #[test]
-fn explicit_disabled_mode_is_not_promoted_by_certificates() {
-  let cfg = AnyDbConfig {
-    tls_mode: TlsMode::Disabled,
-    tls_mode_explicit: true,
-    tls_cert: Some("server.crt".into()),
-    tls_key: Some("server.key".into()),
+fn tls_mode_requires_a_certificate_pair() {
+  let err = AnyDbConfig {
+    tls_mode: TlsMode::Require,
     ..AnyDbConfig::default()
   }
   .validate()
-  .expect("explicit disabled mode is valid");
-  assert_eq!(cfg.tls_mode, TlsMode::Disabled);
+  .expect_err("TLS without a certificate pair must be rejected");
+  assert!(err.to_string().contains("tls_cert"));
 }
 
 #[test]

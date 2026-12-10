@@ -1,5 +1,7 @@
 //! Multi-database clamps and catalog row alignment.
 
+use core::num::NonZeroU32;
+
 use anydb_base::{
   AuthCredential, ColId, DatabaseId, EngineKind, OwnedDatum, RoleId, RoleScope, SchemaId, ScopeId,
   SqlType, TableId, TenantId, TierPolicy, TimeoutCeiling,
@@ -380,7 +382,7 @@ fn current_view_uses_lazy_carry_forward_byte_seconds() {
 fn constraint(name: &str, kind: ConstraintKind, col_li: Vec<ColId>) -> ConstraintMeta {
   ConstraintMeta {
     name: hip(name),
-    pg_oid: 0,
+    pg_oid: NonZeroU32::MIN,
     kind,
     conenforced: true,
     conperiod: false,

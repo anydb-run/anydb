@@ -353,7 +353,7 @@ where
       server: Rc::clone(&server),
     };
     let mut core =
-      CoreServer::with_hook(net_listener, handler, hook, core_cfg, stop).map_err(from_net_err)?;
+      CoreServer::build(net_listener, handler, hook, core_cfg, stop).map_err(from_net_err)?;
     if let Some(port) = cancel_port {
       core = core.with_cancel(port);
     }

@@ -5,9 +5,10 @@ use std::{cell::RefCell, collections::hash_map::Entry};
 
 use anydb_base::TimeoutBudget;
 use anydb_ddl::{
-  DestroyHost, DiffOutcome, DiffReq, Error, IvmApplyReq, IvmHost, IvmLease, MatViewHost, Result,
-  SnapshotPage, SnapshotPageReq, SnapshotRow, SwapPhysReq,
+  DiffOutcome, DiffReq, Error, IvmApplyReq, IvmHost, IvmLease, MatViewHost, Result, SnapshotPage,
+  SnapshotPageReq, SnapshotRow, SwapPhysReq,
 };
+use anydb_engine_spi::DestroyHost;
 use ihash::{HashMap, HashMapExt};
 
 /// In-memory host shared by the materialized-view and IVM tests.
@@ -68,6 +69,8 @@ impl Default for MemHost {
 }
 
 impl DestroyHost for MemHost {
+  type Error = Error;
+
   fn enqueue_destroy(
     &mut self,
     phys_table_id: i64,

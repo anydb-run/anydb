@@ -24,5 +24,5 @@ mod sysid;
 pub use cache::{AutoIdSlot, BoundedAutoIdCache};
 pub use error::{AutoIdErr, Result};
 pub use model::{AutoIdCfg, AutoIdKey, AutoIdKind, SYS_DOMAIN_FLAG};
-pub use store::{AutoIdStore, FetchReq, MemAutoIdStore, TiKvAutoIdStore};
+pub use store::{AutoIdStore, FetchReq, TiKvAutoIdStore};
 pub use sysid::SysIdAllocator;

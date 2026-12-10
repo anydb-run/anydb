@@ -16,7 +16,8 @@ use std::{
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_net::{
-  CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq, MAX_CANCEL_SECRET_LEN,
+  CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq, IdleSweepWaker,
+  MAX_CANCEL_SECRET_LEN,
 };
 use anydb_pg_proto::PROTOCOL_VERSION_3_2;
 use hio::sync::{AbortSource, AbortToken};
@@ -88,9 +89,6 @@ pub struct IdleCancel {
   pub db_id: DatabaseId,
 }
 
-/// Per-listener callback scheduling an immediate idle-pool sweep.
-pub type IdleSweepWaker = Rc<dyn Fn()>;
-
 /// Shared callbacks waking every core idle pool bound to one worker engine.
 #[derive(Clone, Default)]
 pub struct IdleSweepSlot(Rc<RefCell<Vec<IdleSweepWaker>>>);
@@ -104,7 +102,7 @@ impl IdleSweepSlot {
   /// Schedules an immediate idle sweep on every registered core listener.
   pub fn wake_all(&self) {
     for waker in self.0.borrow().iter() {
-      waker();
+      waker.wake();
     }
   }
 }

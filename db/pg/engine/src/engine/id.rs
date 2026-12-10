@@ -4,6 +4,8 @@
 //! are coarse refill hints only. Durable ordering, CAS arbitration and lease
 //! expiry come from PD TSO timestamps, never from the caller's wall clock.
 
+use core::num::NonZeroU32;
+
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, LockMode, LockReq};
 use anydb_sysview::{AdvisoryCall, AdvisoryKey, Error as SysviewError};
 use hio::Either;
@@ -92,6 +94,22 @@ impl<B: KvClient> EngineCtx<B> {
       .map_err(Error::AutoId)
   }
 
+  /// Allocates one distributed PostgreSQL OID that is never zero.
+  ///
+  /// # Errors
+  ///
+  /// Returns the identifier allocation failure or a zero result, which the
+  /// allocator contract forbids.
+  pub async fn alloc_nonzero_oid(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<NonZeroU32> {
+    let oid = self.alloc_oid(tenant_id, db_id, budget).await?;
+    NonZeroU32::new(oid).ok_or_else(|| Error::Runtime(String::from("allocated OID is zero")))
+  }
+
   /// Allocates one distributed synthetic row handle inside `(tenant_id, db_id)`.
   pub async fn alloc_row_id(
     &self,
@@ -133,7 +151,7 @@ impl<B: KvClient> EngineCtx<B> {
     db_id: DatabaseId,
     schema_id: SchemaId,
     name: &str,
-    pg_oid: u32,
+    pg_oid: NonZeroU32,
   ) -> Result<(AutoIdKey, AutoIdKind)> {
     self
       .sequence_runtime()

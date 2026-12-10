@@ -6,6 +6,7 @@
 
 mod auth;
 mod cdc;
+mod host;
 mod metering;
 mod module;
 #[cfg(feature = "server")]
@@ -16,6 +17,7 @@ pub use auth::{ConnLease, EngineAuthSpi, EngineLoginReq, ResolvedLogin, SessionI
 pub use cdc::{
   CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
 };
+pub use host::DestroyHost;
 pub use metering::UsageSinkSpi;
 pub use module::EngineModuleSpi;
 #[cfg(feature = "server")]

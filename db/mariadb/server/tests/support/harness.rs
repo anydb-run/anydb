@@ -183,7 +183,7 @@ pub fn spawn_server(server: MockServer, cfg: CoreCfg) -> io::Result<ServerHandle
   let stop = Shutdown::new();
   let hook = server.hook();
   let mut core =
-    CoreServer::with_hook(listener, server, hook, cfg, stop.clone()).map_err(io::Error::other)?;
+    CoreServer::build(listener, server, hook, cfg, stop.clone()).map_err(io::Error::other)?;
   let stat = core.stat();
   spawn_local(async move {
     let _ = core.run().await;

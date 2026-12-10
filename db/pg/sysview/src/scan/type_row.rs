@@ -333,19 +333,8 @@ pub(super) fn table_row_as<S: MetaSource>(
   }
 }
 
-pub(super) fn sequence_oid(
-  sequence: &SequenceMeta,
-  scope: Scope,
-  index: usize,
-  oid_map: &DerivedOidMap,
-) -> u32 {
-  if sequence.pg_oid > 0 {
-    sequence.pg_oid
-  } else {
-    oid_map
-      .sequence(scope.tenant, scope.db, sequence.schema_id, index as u32)
-      .unwrap_or(0)
-  }
+pub(super) fn sequence_oid(sequence: &SequenceMeta) -> u32 {
+  sequence.pg_oid.get()
 }
 
 pub(super) fn lookup_non_table_class_by_oid<S: MetaSource>(
@@ -376,7 +365,7 @@ pub(super) fn lookup_non_table_class_by_oid<S: MetaSource>(
   for scope in scope_li {
     let mut index = 0;
     while let Some(sequence) = source.sequence_at(scope.tenant, scope.db, index) {
-      if sequence_oid(&sequence, *scope, index, &oid_map) == oid {
+      if sequence_oid(&sequence) == oid {
         return Some(sequence_class_row(source, *scope, &sequence, oid));
       }
       index += 1;
@@ -423,7 +412,7 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
     let mut index = 0;
     while let Some(sequence) = source.sequence_at(scope.tenant, scope.db, index) {
       if sequence.schema_id == schema_id && sequence.name.as_str() == name {
-        let oid = sequence_oid(&sequence, *scope, index, &oid_map);
+        let oid = sequence_oid(&sequence);
         return Some(sequence_class_row(source, *scope, &sequence, oid));
       }
       index += 1;
@@ -462,7 +451,7 @@ pub(super) fn class_row_li<S: MetaSource>(
     }
     let mut seq_idx = 0;
     while let Some(sequence) = source.sequence_at(scope.tenant, scope.db, seq_idx) {
-      let oid = sequence_oid(&sequence, *scope, seq_idx, &oid_map);
+      let oid = sequence_oid(&sequence);
       out.push(sequence_class_row(source, *scope, &sequence, oid));
       seq_idx += 1;
     }

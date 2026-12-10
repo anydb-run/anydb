@@ -3,6 +3,8 @@
 //! Parsing and catalog materialization stay in this crate so the shared
 //! `anydb_plan` crate keeps zero dependencies on the PostgreSQL parser.
 
+use core::num::NonZeroU32;
+
 use anydb_base::{DatabaseId, RoleId, SchemaId, SqlType, TenantId, TimeoutCeiling};
 use anydb_catalog::{DatabaseMeta, EnumTypeMeta, FIRST_USER_OID};
 use anydb_parser::{AlterObject, CreateObject, Parsed, Stmt, StmtId, TypeDefKind, parse};
@@ -51,7 +53,7 @@ struct Builder {
   next_table: u32,
   next_index: u32,
   next_view: u32,
-  next_oid: u32,
+  next_oid: NonZeroU32,
 }
 
 impl Builder {
@@ -75,13 +77,13 @@ impl Builder {
       next_table: 1,
       next_index: 1,
       next_view: 1,
-      next_oid: FIRST_USER_OID + 10_000,
+      next_oid: NonZeroU32::new(FIRST_USER_OID + 10_000).expect("first user OID is non-zero"),
     }
   }
 
-  pub(super) fn alloc_oid(&mut self) -> u32 {
+  pub(super) fn alloc_oid(&mut self) -> NonZeroU32 {
     let oid = self.next_oid;
-    self.next_oid = self.next_oid.saturating_add(1);
+    self.next_oid = oid.checked_add(1).unwrap_or(oid);
     oid
   }
 

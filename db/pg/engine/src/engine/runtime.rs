@@ -1,10 +1,7 @@
 //! Engine construction and core runtime plumbing.
 
-use anydb_cdc::PipelineCfg;
 use anydb_kv::GcPd;
-use anydb_runtime::runtime::{
-  CdcFeedSpi, RuntimeCdcFeed, compression_cfg, open_tikv_cdc, unique_node_id,
-};
+use anydb_runtime::runtime::{CdcOpen, compression_cfg, unique_node_id};
 
 use super::*;
 
@@ -84,26 +81,19 @@ impl<B: KvClient> EngineCtx<B> {
     Rc::clone(&self.lock_wake)
   }
 
-  /// Ordered CDC factory attached to this core, when a constructor installed one.
-  #[inline]
-  pub(crate) const fn cdc_factory(&self) -> Option<CdcFactory<B, GrpcFeed>> {
-    self.cdc_factory
-  }
-
-  /// Opens one replication backend over explicit CDC and GC sources.
+  /// Opens one replication backend over an explicit GC source.
   ///
-  /// Both ports stay statically dispatched: a caller may inject any
-  /// [`CdcFeedSpi`] body and [`GcPd`] source, while the keyspace, catalog and
+  /// Both ports stay statically dispatched: a caller may select any
+  /// [`CdcOpen`] feed body and [`GcPd`] source, while the keyspace, catalog and
   /// tenant directory always come from this core.
   #[must_use]
-  pub fn repl_backend_with<S: CdcFeedSpi, G: GcPd>(
+  pub fn repl_backend_with<S: CdcOpen<B>, G: GcPd>(
     &self,
     tenant_id: u64,
     db_id: u64,
-    cdc_factory: Option<CdcFactory<B, S>>,
     gc: Option<Rc<G>>,
   ) -> EmbedReplBackend<B, S, G> {
-    let backend = EmbedReplBackend::new(
+    EmbedReplBackend::new(
       self.backend.clone(),
       self.keyspace.clone(),
       Rc::clone(&self.catalog),
@@ -111,11 +101,7 @@ impl<B: KvClient> EngineCtx<B> {
       db_id,
     )
     .with_dir(Rc::clone(&self.dir))
-    .with_gc(gc);
-    match cdc_factory {
-      Some(factory) => backend.with_cdc_factory(factory),
-      None => backend,
-    }
+    .with_gc(gc)
   }
 
   /// Opens one independent system transaction on this core's storage.
@@ -200,7 +186,7 @@ impl<B: KvClient> EngineCtx<B> {
       catalog,
       auto_id,
       sys_id,
-      sql: SqlRuntimeEnv::new(cfg.work_mem),
+      work_mem: cfg.work_mem,
       dir: Rc::new(RefCell::new(TenantCatalog::default())),
       acl: RefCell::new(PgAclState::default()),
       backend,
@@ -237,7 +223,6 @@ impl<B: KvClient> EngineCtx<B> {
       peer_db_hook: RefCell::new(None),
       pid_route_core_cnt: Cell::new(0),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
-      cdc_factory: None,
       gc: None,
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
@@ -246,15 +231,6 @@ impl<B: KvClient> EngineCtx<B> {
       tenant_plane_li: RefCell::new(Vec::new()),
     })
   }
-}
-
-/// Opens one ordered feed over the active storage of a concrete backend.
-fn open_backend_cdc(
-  backend: &TiKvClient,
-  keyspace: &KeyspaceCodec,
-  cfg: PipelineCfg,
-) -> Result<RuntimeCdcFeed<GrpcFeed>> {
-  open_tikv_cdc(backend, keyspace, cfg)
 }
 
 /// Builds one bounded auto-increment cache over `backend`.
@@ -328,7 +304,6 @@ impl EngineCtx {
       Some((transport, Rc::clone(&pd))),
       Rc::new(MeshLockWake::new()?),
     )?;
-    engine.cdc_factory = Some(open_backend_cdc);
     engine.gc = Some(pd);
     Ok(engine)
   }

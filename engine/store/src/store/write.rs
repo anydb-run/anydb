@@ -419,7 +419,7 @@ fn insert_assertion<B: KvClient>(txn: &SqlTxn<B>, key: &[u8]) -> Option<Assertio
 fn prior_delete<B: KvClient>(txn: &SqlTxn<B>, key: &[u8]) -> bool {
   txn
     .overlay()
-    .get(key)
+    .and_then(|overlay| overlay.get(key))
     .and_then(|stack| stack.last())
     .is_some_and(|entry| entry.value.is_none())
 }

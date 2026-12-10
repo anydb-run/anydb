@@ -1,5 +1,6 @@
 //! Per-key reset fencing and follower statement-budget enforcement.
 
+pub mod support;
 use std::{
   cell::Cell,
   error,
@@ -8,11 +9,12 @@ use std::{
 
 use anydb_autoid::{
   AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache, FetchReq,
-  MemAutoIdStore, Result as AutoResult,
+  Result as AutoResult,
 };
 use anydb_base::TimeoutBudget;
 use anydb_kv::KvError;
 use hio::{MockRuntime, sync::Notify};
+use support::MemAutoIdStore;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -44,13 +46,13 @@ impl GatedStore {
 }
 
 impl AutoIdStore for GatedStore {
-  async fn fetch_add(&self, req: FetchReq) -> AutoResult<(i64, i64)> {
+  async fn fetch_add(&self, req: FetchReq, budget: TimeoutBudget) -> AutoResult<(i64, i64, u64)> {
     if self.gate.get() {
       self.gate.set(false);
       self.entered.notify_one();
       self.release.notified().await;
     }
-    self.inner.fetch_add(req).await
+    self.inner.fetch_add(req, budget).await
   }
 
   async fn rebase(

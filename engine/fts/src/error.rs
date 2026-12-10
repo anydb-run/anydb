@@ -55,13 +55,17 @@ pub enum Error {
   /// The caller-supplied allocator adapter rejected the request.
   #[error("GIN document number allocation failed: {0}")]
   Alloc(Box<str>),
+
+  /// The compiled postfix query underflowed the evaluator stack.
+  #[error("malformed full-text query program")]
+  InvalidQuery,
 }
 
 impl Error {
   /// PostgreSQL SQLSTATE exposed by the server layer.
   pub fn sqlstate(&self) -> &'static str {
     match self {
-      Self::Ts(TsError::Syntax(_)) => SQLSTATE_SYNTAX_ERROR,
+      Self::Ts(TsError::Syntax(_)) | Self::InvalidQuery => SQLSTATE_SYNTAX_ERROR,
       Self::Ts(_) => SQLSTATE_DATA_EXCEPTION,
       Self::Index(err) => err.sqlstate(),
       Self::Store(err) => err.sqlstate(),

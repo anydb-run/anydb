@@ -4,13 +4,14 @@ use std::error::Error as StdError;
 
 use anydb_base::{ColId, TimeoutBudget};
 use anydb_catalog::{Catalog, gc_task_key};
+use anydb_engine_spi::DestroyHost;
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_partition::{
-  BoundValue, DestroyHost, Error as PartError, PartBound, PartValue, Partition,
-  PartitionCatalogReq, PartitionDirectory, PartitionHost, PartitionMeta, PartitionScheme,
-  PartitionState, PartitionStrategy, Result as PartResult, ScanPartOutcome, ScanReq, SchemeCfg,
-  ValueKind, drop_partition,
+  BoundValue, Error as PartError, PartBound, PartValue, Partition, PartitionCatalogReq,
+  PartitionDirectory, PartitionHost, PartitionMeta, PartitionScheme, PartitionState,
+  PartitionStrategy, Result as PartResult, ScanPartOutcome, ScanReq, SchemeCfg, ValueKind,
+  drop_partition,
 };
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
@@ -73,6 +74,8 @@ fn map_store_error(_: anydb_store::Error) -> PartError {
 }
 
 impl DestroyHost for StoreHost {
+  type Error = PartError;
+
   async fn enqueue_destroy(
     &mut self,
     phys_table_id: i64,

@@ -20,7 +20,7 @@ use anydb_kv::{
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_proto::{ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
 use anydb_pg_repl::{Origin, PgReplService, REPL_INBOUND_SOURCE, ReplCommand, ReplConfig, parse};
-use anydb_runtime_mock::{MockCdcFeed, mock_cdc_factory};
+use anydb_runtime_mock::MockCdcFeed;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{
   DeterministicRng, TestResult, VerifyError, exec_sql, message, mock_runtime, pg_error, row_key,
@@ -540,8 +540,7 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
         database.db_id.get(),
       )
       .with_dir(Rc::clone(&engine.dir))
-      .with_gc(Some(Rc::new(cluster.clone())))
-      .with_cdc_factory(mock_cdc_factory);
+      .with_gc(Some(Rc::new(cluster.clone())));
     let repl_cfg = ReplConfig::new(tenant.tenant_id, database.db_id, "acme_db");
     let mut service = PgReplService::new(backend, repl_cfg);
     service

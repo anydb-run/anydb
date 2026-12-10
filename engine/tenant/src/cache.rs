@@ -11,7 +11,7 @@
 //! unrelated tenant invalidation must never reject a login for another tenant,
 //! while a racing invalidation of the same tenant must always reject it.
 
-use core::{array, fmt};
+use core::fmt;
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_base::{BoundedLru, EngineKind, RoleId, TenantId, Tso};
@@ -108,38 +108,38 @@ pub struct CacheObserved {
 /// One resident snapshot and the O(1) indices every hot path probes.
 pub struct TenantEntry {
   snapshot: TenantSnapshot,
-  role_name_slot: [HashMap<LocalHipStr<'static>, usize>; EngineKind::ALL.len()],
-  role_id_slot: [HashMap<RoleId, usize>; EngineKind::ALL.len()],
-  binding_slot: [HashMap<RoleId, usize>; EngineKind::ALL.len()],
-  acl_slot: [HashMap<RoleId, Vec<usize>>; EngineKind::ALL.len()],
-  allocation_slot: [Option<usize>; EngineKind::ALL.len()],
+  role_name_slot: HashMap<(EngineKind, LocalHipStr<'static>), usize>,
+  role_id_slot: HashMap<(EngineKind, RoleId), usize>,
+  binding_slot: HashMap<(EngineKind, RoleId), usize>,
+  acl_slot: HashMap<(EngineKind, RoleId), Vec<usize>>,
+  allocation_slot: HashMap<EngineKind, usize>,
 }
 
 impl TenantEntry {
   fn new(snapshot: TenantSnapshot) -> Self {
-    let mut role_name_slot = array::from_fn(|_| HashMap::new());
-    let mut role_id_slot = array::from_fn(|_| HashMap::new());
-    let mut binding_slot = array::from_fn(|_| HashMap::new());
-    let mut acl_slot: [HashMap<RoleId, Vec<usize>>; EngineKind::ALL.len()] =
-      array::from_fn(|_| HashMap::new());
-    let mut allocation_slot = [None; EngineKind::ALL.len()];
+    // One lazily grown table per index: a tenant with roles on a single engine
+    // never materializes the fifteen other engine maps.
+    let mut role_name_slot = HashMap::new();
+    let mut role_id_slot = HashMap::new();
+    let mut binding_slot = HashMap::new();
+    let mut acl_slot: HashMap<(EngineKind, RoleId), Vec<usize>> = HashMap::new();
+    let mut allocation_slot = HashMap::new();
     for (idx, role) in snapshot.role_li.iter().enumerate() {
-      let engine = role.engine as usize;
-      role_name_slot[engine].insert(role.name.clone(), idx);
-      role_id_slot[engine].insert(role.role_id, idx);
+      role_name_slot.insert((role.engine, role.name.clone()), idx);
+      role_id_slot.insert((role.engine, role.role_id), idx);
     }
     for (idx, record) in snapshot.acl_li.iter().enumerate() {
-      acl_slot[record.engine as usize]
-        .entry(record.role_id)
+      acl_slot
+        .entry((record.engine, record.role_id))
         .or_default()
         .push(idx);
     }
     for (idx, allocation) in snapshot.allocation_li.iter().enumerate() {
-      allocation_slot[allocation.engine as usize] = Some(idx);
+      allocation_slot.insert(allocation.engine, idx);
     }
     for (idx, binding) in snapshot.binding_li.iter().enumerate() {
       if binding.enabled {
-        binding_slot[binding.engine as usize].insert(binding.role_id, idx);
+        binding_slot.insert((binding.engine, binding.role_id), idx);
       }
     }
     Self {
@@ -167,28 +167,30 @@ impl TenantEntry {
   /// Finds one role by engine and name in O(1).
   #[inline]
   pub fn role(&self, engine: EngineKind, name: &str) -> Option<&TenantRole> {
-    let idx = *self.role_name_slot[engine as usize].get(name)?;
+    let idx = *self
+      .role_name_slot
+      .get(&(engine, LocalHipStr::from(name)))?;
     self.snapshot.role_li.get(idx)
   }
 
   /// Finds one role by engine and identifier in O(1).
   #[inline]
   pub fn role_by_id(&self, engine: EngineKind, role_id: RoleId) -> Option<&TenantRole> {
-    let idx = *self.role_id_slot[engine as usize].get(&role_id)?;
+    let idx = *self.role_id_slot.get(&(engine, role_id))?;
     self.snapshot.role_li.get(idx)
   }
 
   /// Finds one active platform binding by engine and role in O(1).
   #[inline]
   pub fn binding(&self, engine: EngineKind, role_id: RoleId) -> Option<&PlatformRoleBinding> {
-    let idx = *self.binding_slot[engine as usize].get(&role_id)?;
+    let idx = *self.binding_slot.get(&(engine, role_id))?;
     self.snapshot.binding_li.get(idx)
   }
 
   /// Finds one engine allocation in O(1) without cloning it.
   #[inline]
   pub fn allocation(&self, engine: EngineKind) -> Option<&EngineAllocation> {
-    let idx = self.allocation_slot[engine as usize]?;
+    let idx = *self.allocation_slot.get(&engine)?;
     self.snapshot.allocation_li.get(idx)
   }
 
@@ -199,8 +201,9 @@ impl TenantEntry {
     engine: EngineKind,
     role_id: RoleId,
   ) -> impl Iterator<Item = &AclRecord> + '_ {
-    self.acl_slot[engine as usize]
-      .get(&role_id)
+    self
+      .acl_slot
+      .get(&(engine, role_id))
       .into_iter()
       .flat_map(move |idx_li| {
         idx_li

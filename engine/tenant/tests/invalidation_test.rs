@@ -1,13 +1,15 @@
 //! Cache invalidation, watermarks and the unknown-tenant negative cache.
 
+pub mod support;
 use anydb_base::{
   AuthCredential, EngineKind, Error as BaseError, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso,
 };
 use anydb_engine_spi::EngineLoginReq;
 use anydb_tenant::{
   EnabledEngineSet, EngineAllocation, Error, TenantCache, TenantInvalidation, TenantMeta,
-  TenantPlane, TenantRole, TenantSnapshot,
+  TenantRole, TenantSnapshot,
 };
+use support::*;
 
 type TestResult = Result<(), BaseError>;
 
@@ -115,7 +117,7 @@ fn req<'a>(
 
 #[test]
 fn a_renamed_tenant_drops_the_old_routing_name() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 0, 0, -1));
   assert!(
     plane
@@ -140,7 +142,7 @@ fn a_renamed_tenant_drops_the_old_routing_name() -> TestResult {
 
 #[test]
 fn invalidation_evicts_the_snapshot_and_rejects_the_stale_reload() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   let stale = snapshot(EnabledEngineSet::ALL, false, 0, 0, -1);
   plane.install_snapshot(stale.clone());
   let request = req(EngineKind::Pg, "app@acme", "1", false);
@@ -170,7 +172,7 @@ fn invalidation_evicts_the_snapshot_and_rejects_the_stale_reload() -> TestResult
 
 #[test]
 fn name_invalidation_evicts_the_resident_tenant() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot_at(
     Tso::new(100),
     EnabledEngineSet::ALL,
@@ -194,7 +196,7 @@ fn name_invalidation_evicts_the_resident_tenant() -> TestResult {
 
 #[test]
 fn all_invalidation_clears_every_snapshot() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 0, 0, -1));
   let mut other = snapshot_at(Tso::new(100), EnabledEngineSet::ALL, false, 0, 0, -1);
   other.meta.tenant_id = TenantId::new(8);
@@ -217,7 +219,7 @@ fn all_invalidation_clears_every_snapshot() -> TestResult {
 
 #[test]
 fn reclaim_keeps_the_name_index_exact() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   for (id, name) in [(7_u64, "alpha"), (8, "beta"), (9, "gamma")] {
     plane.install_snapshot(tenant_snapshot(TenantId::new(id), name));
   }

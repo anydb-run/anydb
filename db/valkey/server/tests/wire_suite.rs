@@ -78,7 +78,7 @@ fn spawn_server(auth: Rc<MockAuthPlane>, cfg: CoreCfg) -> io::Result<ServerHandl
   let server = MockServer::from_shared(auth);
   let hook = server.hook();
   let mut core =
-    CoreServer::with_hook(listener, server, hook, cfg, stop.clone()).map_err(io::Error::other)?;
+    CoreServer::build(listener, server, hook, cfg, stop.clone()).map_err(io::Error::other)?;
   let stat = core.stat();
   spawn_local(async move {
     let _ = core.run().await;

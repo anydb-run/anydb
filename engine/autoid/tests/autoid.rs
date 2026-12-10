@@ -1,13 +1,15 @@
 //! Adaptive window sizing, bounded caching and zero-gap rollback behaviour.
 
+pub mod support;
 use std::{cell::Cell, error};
 
 use anydb_autoid::{
   AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache, FetchReq,
-  MemAutoIdStore, Result as AutoResult,
+  Result as AutoResult,
 };
 use anydb_base::{SQLSTATE_NUMERIC_OUT_OF_RANGE, TimeoutBudget};
 use hio::MockRuntime;
+use support::MemAutoIdStore;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -41,13 +43,13 @@ impl MockStore {
 }
 
 impl AutoIdStore for MockStore {
-  async fn fetch_add(&self, req: FetchReq) -> AutoResult<(i64, i64)> {
+  async fn fetch_add(&self, req: FetchReq, budget: TimeoutBudget) -> AutoResult<(i64, i64, u64)> {
     if self.fail_next_fetch.replace(false) {
       return Err(AutoIdErr::Config {
         reason: "injected fetch failure",
       });
     }
-    let window = self.inner.fetch_add(req).await?;
+    let window = self.inner.fetch_add(req, budget).await?;
     if self.pause_after_fetch.replace(false) {
       hio::yield_now().await;
     }
@@ -754,7 +756,10 @@ fn oversized_min_count_is_rejected_instead_of_truncated() -> TestResult {
   rt.block_on(async {
     let store = MemAutoIdStore::new();
     let err = store
-      .fetch_add(FetchReq::new(key(1), 8, u64::MAX, 1, i64::MAX))
+      .fetch_add(
+        FetchReq::new(key(1), 8, u64::MAX, 1, i64::MAX),
+        TimeoutBudget::empty(),
+      )
       .await
       .err();
     assert!(matches!(err, Some(AutoIdErr::BadCount { .. })));

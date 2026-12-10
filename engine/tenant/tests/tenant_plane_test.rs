@@ -1,5 +1,6 @@
 //! Per-core login resolution, connection leases and CDC invalidation.
 
+pub mod support;
 use core::cell::Cell;
 use std::rc::Rc;
 
@@ -10,11 +11,11 @@ use anydb_base::{
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
 use anydb_tenant::{
   AuthLookup, ConnLeaseScope, ConnLeaseSlice, DatabasePolicy, EnabledEngineSet, EngineAllocation,
-  Error, LocalLeaseStore, NoopLoader, PlatformRoleBinding, TenantLoader, TenantMeta, TenantPlane,
-  TenantRole, TenantSnapshot,
+  Error, PlatformRoleBinding, TenantLoader, TenantMeta, TenantPlane, TenantRole, TenantSnapshot,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use support::*;
 
 type TestResult = Result<(), BaseError>;
 
@@ -119,7 +120,7 @@ fn lease_slice(scope: ConnLeaseScope, granted: u32, expires_at_ms: u64) -> ConnL
 
 #[test]
 fn login_resolves_tenant_database_and_role_from_one_snapshot() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 0, 0, -1));
   let request = req(EngineKind::Pg, "app@acme", "9", false);
 
@@ -152,7 +153,7 @@ fn login_resolves_tenant_database_and_role_from_one_snapshot() -> TestResult {
 
 #[test]
 fn valkey_database_index_is_parsed_and_rejects_garbage() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 0, 0, -1));
   let lookup = plane.resolve_login(&req(EngineKind::Valkey, "app@acme", "42", false))?;
   assert_eq!(lookup.identity.db_id, DatabaseId::new(42));
@@ -173,7 +174,7 @@ fn platform_binding_widens_only_the_bound_engine() -> TestResult {
     scope: RoleScope::ClusterSuperuser,
     enabled: true,
   });
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot);
 
   let pg = plane.resolve_login(&req(EngineKind::Pg, "app@acme", "1", false))?;
@@ -198,7 +199,7 @@ fn platform_binding_never_narrows_the_tenant_role_scope() -> TestResult {
     scope: RoleScope::DatabaseScoped,
     enabled: true,
   });
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot);
   let lookup = plane.resolve_login(&req(EngineKind::Pg, "app@acme", "1", false))?;
   assert_eq!(lookup.identity.scope, RoleScope::TenantAdmin);
@@ -207,7 +208,7 @@ fn platform_binding_never_narrows_the_tenant_role_scope() -> TestResult {
 
 #[test]
 fn every_enabled_engine_uses_its_own_credential_row() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 0, 0, -1));
   for engine in EngineKind::ALL {
     let lookup = plane.resolve_login(&req(engine, "app@acme", "1", false))?;
@@ -219,7 +220,7 @@ fn every_enabled_engine_uses_its_own_credential_row() -> TestResult {
 
 #[test]
 fn tls_requirement_and_engine_enablement_are_enforced() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   let mut only_pg = EnabledEngineSet::NONE;
   only_pg.insert(EngineKind::Pg);
   plane.install_snapshot(snapshot(only_pg, true, 0, 0, -1));
@@ -245,7 +246,7 @@ fn tls_requirement_and_engine_enablement_are_enforced() -> TestResult {
 
 #[test]
 fn unknown_tenant_and_non_login_role_are_auth_failure() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   let mut snapshot = snapshot(EnabledEngineSet::ALL, false, 0, 0, -1);
   snapshot.role_li[0].can_login = false;
   plane.install_snapshot(snapshot);
@@ -264,12 +265,22 @@ fn unknown_tenant_and_non_login_role_are_auth_failure() -> TestResult {
 
 #[test]
 fn connection_cap_takes_the_smallest_tenant_allocation_and_role_layer() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   // tenant 3, allocation 2, role unlimited -> cap 2.
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 3, 2, -1));
   let tenant_id = TenantId::new(7);
   let db_id = DatabaseId::new(1);
   let role_id = RoleId::new(11);
+  plane.set_now_ms(1);
+  plane.install_conn_slice(lease_slice(ConnLeaseScope::Tenant { tenant_id }, 3, 1_000));
+  plane.install_conn_slice(lease_slice(
+    ConnLeaseScope::Engine {
+      tenant_id,
+      engine: EngineKind::Pg,
+    },
+    2,
+    1_000,
+  ));
 
   let first = plane.acquire_conn(EngineKind::Pg, tenant_id, db_id, role_id, 0)?;
   let second = plane.acquire_conn(EngineKind::Pg, tenant_id, db_id, role_id, 0)?;
@@ -294,11 +305,13 @@ fn connection_cap_takes_the_smallest_tenant_allocation_and_role_layer() -> TestR
 
 #[test]
 fn tenant_cap_is_shared_across_every_engine() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 1, 0, -1));
   let tenant_id = TenantId::new(7);
   let db_id = DatabaseId::new(1);
   let role_id = RoleId::new(11);
+  plane.set_now_ms(1);
+  plane.install_conn_slice(lease_slice(ConnLeaseScope::Tenant { tenant_id }, 1, 1_000));
 
   let first = plane.acquire_conn(EngineKind::Pg, tenant_id, db_id, role_id, 0)?;
   assert!(matches!(
@@ -316,11 +329,19 @@ fn tenant_cap_is_shared_across_every_engine() -> TestResult {
 
 #[test]
 fn engine_cap_is_counted_per_engine() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 0, 1, -1));
   let tenant_id = TenantId::new(7);
   let db_id = DatabaseId::new(1);
   let role_id = RoleId::new(11);
+  plane.set_now_ms(1);
+  for engine in [EngineKind::Pg, EngineKind::MariaDb] {
+    plane.install_conn_slice(lease_slice(
+      ConnLeaseScope::Engine { tenant_id, engine },
+      1,
+      1_000,
+    ));
+  }
 
   let pg = plane.acquire_conn(EngineKind::Pg, tenant_id, db_id, role_id, 0)?;
   assert!(matches!(
@@ -336,11 +357,21 @@ fn engine_cap_is_counted_per_engine() -> TestResult {
 
 #[test]
 fn role_connection_limit_tightens_an_unlimited_tenant() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 0, 0, 1));
   let tenant_id = TenantId::new(7);
   let db_id = DatabaseId::new(1);
   let role_id = RoleId::new(11);
+  plane.set_now_ms(1);
+  plane.install_conn_slice(lease_slice(
+    ConnLeaseScope::Role {
+      tenant_id,
+      engine: EngineKind::MariaDb,
+      role_id,
+    },
+    1,
+    1_000,
+  ));
 
   let lease = plane.acquire_conn(EngineKind::MariaDb, tenant_id, db_id, role_id, 0)?;
   assert!(matches!(
@@ -358,7 +389,7 @@ fn role_connection_limit_tightens_an_unlimited_tenant() -> TestResult {
 
 #[test]
 fn zero_role_connection_limit_forbids_every_connection() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   let snap = snapshot(EnabledEngineSet::ALL, false, 0, 0, 0);
   assert_eq!(snap.conn_cap(EngineKind::Pg, None), None);
   assert_eq!(snap.conn_cap(EngineKind::Pg, snap.role_li.first()), Some(0));
@@ -380,7 +411,7 @@ fn zero_role_connection_limit_forbids_every_connection() -> TestResult {
 
 #[test]
 fn disabled_engine_and_revoked_role_cannot_acquire_a_lease() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   let mut only_pg = EnabledEngineSet::NONE;
   only_pg.insert(EngineKind::Pg);
   plane.install_snapshot(snapshot(only_pg, false, 0, 0, -1));
@@ -408,7 +439,7 @@ fn disabled_engine_and_revoked_role_cannot_acquire_a_lease() -> TestResult {
 
 #[test]
 fn double_release_is_reported_as_underflow() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 0, 0, -1));
   let tenant_id = TenantId::new(7);
   let db_id = DatabaseId::new(1);
@@ -429,10 +460,22 @@ fn role_cap_is_accounted_per_role() -> TestResult {
   let mut second = snapshot.role_li[0].clone();
   second.role_id = RoleId::new(12);
   snapshot.role_li.push(second);
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot);
   let tenant_id = TenantId::new(7);
   let db_id = DatabaseId::new(1);
+  plane.set_now_ms(1);
+  for role_id in [RoleId::new(11), RoleId::new(12)] {
+    plane.install_conn_slice(lease_slice(
+      ConnLeaseScope::Role {
+        tenant_id,
+        engine: EngineKind::Pg,
+        role_id,
+      },
+      1,
+      1_000,
+    ));
+  }
 
   let first = plane.acquire_conn(EngineKind::Pg, tenant_id, db_id, RoleId::new(11), 0)?;
   let other = plane.acquire_conn(EngineKind::Pg, tenant_id, db_id, RoleId::new(12), 0)?;
@@ -460,7 +503,7 @@ fn role_cap_is_accounted_per_role() -> TestResult {
 fn engine_auth_spi_drives_the_async_contract() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let plane = TenantPlane::local(4)?;
+    let plane = local_plane(4)?;
     plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 4, 4, -1));
     let request = req(EngineKind::Pg, "app@acme", "5", false);
     let abort = AbortSource::new();
@@ -494,7 +537,7 @@ fn engine_auth_spi_drives_the_async_contract() -> TestResult {
 
 #[test]
 fn node_quota_slice_caps_a_finite_engine_until_it_expires() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 0, 8, -1));
   let tenant_id = TenantId::new(7);
   let db_id = DatabaseId::new(1);
@@ -603,7 +646,7 @@ fn distributed_plane_reserves_a_slice_on_demand() -> TestResult {
 
 #[test]
 fn db_cap_is_enforced_through_resolve_login_with_db() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 0, 0, -1));
   let request = req(EngineKind::Valkey, "app@acme", "3", false);
   let policy = DatabasePolicy::new(DatabaseId::new(3), TimeoutCeiling::default(), 1);
@@ -656,7 +699,7 @@ impl TenantLoader for StaticLoader {
 fn a_cold_login_reloads_through_the_loader_instead_of_failing_auth() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let plane = TenantPlane::with_loader(
+    let plane = plane_with_loader(
       4,
       StaticLoader {
         snapshot: snapshot(EnabledEngineSet::ALL, false, 0, 0, -1),
@@ -714,7 +757,7 @@ fn concurrent_cold_login_shares_one_flight() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let call_cnt = Rc::new(Cell::new(0));
-    let plane = TenantPlane::with_loader(
+    let plane = plane_with_loader(
       4,
       CountingLoader {
         snapshot: snapshot(EnabledEngineSet::ALL, false, 0, 0, -1),
@@ -740,11 +783,23 @@ fn concurrent_cold_login_shares_one_flight() -> TestResult {
 
 #[test]
 fn sync_acquire_conn_checks_the_database_layer() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 0, 0, -1));
   let tenant_id = TenantId::new(7);
   let role_id = RoleId::new(11);
   let db_id = DatabaseId::new(3);
+  plane.set_now_ms(1);
+  for db_id in [DatabaseId::new(3), DatabaseId::new(4)] {
+    plane.install_conn_slice(lease_slice(
+      ConnLeaseScope::Database {
+        tenant_id,
+        engine: EngineKind::Pg,
+        db_id,
+      },
+      1,
+      1_000,
+    ));
+  }
   let first = plane.acquire_conn(EngineKind::Pg, tenant_id, db_id, role_id, 1)?;
   assert!(matches!(
     plane.acquire_conn(EngineKind::Pg, tenant_id, db_id, role_id, 1),
@@ -761,7 +816,7 @@ fn sync_acquire_conn_checks_the_database_layer() -> TestResult {
 
 #[test]
 fn auth_lookup_is_complete_and_never_leaks_the_verifier() -> TestResult {
-  let plane = TenantPlane::local(4)?;
+  let plane = local_plane(4)?;
   plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 8, 4, 3));
   let lookup: AuthLookup = plane.resolve_login(&req(EngineKind::Pg, "app@acme", "1", false))?;
   assert_eq!(lookup.tenant_cap, 8);

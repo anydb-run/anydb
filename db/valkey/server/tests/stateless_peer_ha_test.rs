@@ -109,7 +109,7 @@ fn spawn_peer_node(shared: &SharedMockValkey, node_id: u64) -> (SocketAddr, Shut
   let mut cfg = core_cfg();
   cfg.idle_park_delay = Duration::from_secs(5);
   let mut core_srv =
-    CoreServer::with_hook(listener, server, hook, cfg, stop.clone()).expect("core server");
+    CoreServer::build(listener, server, hook, cfg, stop.clone()).expect("core server");
   spawn_local(async move {
     let _ = core_srv.run().await;
   });

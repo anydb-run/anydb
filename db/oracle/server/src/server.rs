@@ -4,8 +4,8 @@ use core::time::Duration;
 
 use anydb_base::Error;
 use anydb_engine_spi::{
-  DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, ProtocolServerSpi, RawConn, ResumedConn,
-  RunOutcome,
+  DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, InlineOutcome, ProtocolServerSpi, RawConn,
+  ResumedConn, RunOutcome,
 };
 use anydb_net::CoreCfg;
 use hio::tcp::TcpStream;
@@ -76,6 +76,21 @@ impl ProtocolServerSpi for OracleServer {
     _abort: AbortToken,
   ) -> Result<Self::Conn, Error> {
     Err(OracleError::Resume.into())
+  }
+
+  fn try_inline_idle(
+    &self,
+    _slot: &mut Self::Idle,
+    _rx_buf: &[u8],
+    _tx_buf: &mut Vec<u8>,
+  ) -> InlineOutcome {
+    // The TNS session state machine lands with the session wave, so no parked
+    // request can be served in place yet.
+    InlineOutcome::Unpark
+  }
+
+  fn handle_cancel(&self, _id: u64, _secret: &[u8]) -> bool {
+    false
   }
 }
 

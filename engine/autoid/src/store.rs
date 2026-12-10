@@ -4,11 +4,9 @@
 //! `SYS_AUTOID`, so a batch reservation never leaves the storage layer. The
 //! commit itself is delegated to the single catalog transaction kernel, which
 //! owns 1PC selection, `already_committed` detection and phase-two safety.
-//! [`MemAutoIdStore`] models the same contract with a local map for deterministic
-//! tests and single-node runs.
 
 use core::future::Future;
-use std::{cell::RefCell, rc::Rc, time::Instant};
+use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, cas_backoff_wait};
 use anydb_catalog::{
@@ -17,7 +15,6 @@ use anydb_catalog::{
 };
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use ihash::HashMap;
 
 use crate::{
   error::{AutoIdErr, Result},
@@ -68,34 +65,17 @@ impl FetchReq {
 /// by the caller can never be handed out again. `force_rebase` rewrites it in
 /// either direction for `TRUNCATE ... RESTART IDENTITY` and `setval`.
 pub trait AutoIdStore {
-  /// Reserves at most `step` values and returns the inclusive `(start, end)`.
-  fn fetch_add(&self, req: FetchReq) -> impl Future<Output = Result<(i64, i64)>> + '_;
-
-  /// Reserves identifiers under an explicit caller statement budget.
-  fn fetch_add_budget(
-    &self,
-    req: FetchReq,
-    _budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<(i64, i64)>> + '_ {
-    self.fetch_add(req)
-  }
-
-  /// Reserves identifiers under an explicit caller statement budget and returns
+  /// Reserves identifiers under the caller statement budget and returns
   /// `(start, end, commit_ts)`.
   ///
   /// MVCC-backed stores return the committed TSO so delayed CDC invalidations
   /// from older commits cannot evict a newer reserved window. Non-MVCC stores
-  /// default to `0`.
-  fn fetch_add_versioned(
+  /// return `0`.
+  fn fetch_add(
     &self,
     req: FetchReq,
     budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<(i64, i64, u64)>> + '_ {
-    async move {
-      let (start, end) = self.fetch_add_budget(req, budget).await?;
-      Ok((start, end, 0))
-    }
-  }
+  ) -> impl Future<Output = Result<(i64, i64, u64)>> + '_;
 
   /// Raises the monotonic watermark to at least `min_next_val`.
   fn rebase(
@@ -141,146 +121,6 @@ pub trait AutoIdStore {
     db_id: u64,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>> + '_;
-}
-
-/// In-memory watermark table shared by the cache and its tests.
-pub struct MemAutoIdStore {
-  state: Rc<RefCell<MemState>>,
-}
-
-#[derive(Default)]
-struct MemState {
-  water: HashMap<AutoIdKey, i64>,
-  fetch_cnt: u64,
-}
-
-impl MemAutoIdStore {
-  /// Creates an empty store.
-  pub fn new() -> Self {
-    Self {
-      state: Rc::new(RefCell::new(MemState::default())),
-    }
-  }
-
-  /// Number of `fetch_add` calls observed.
-  pub fn fetch_cnt(&self) -> u64 {
-    self.state.borrow().fetch_cnt
-  }
-}
-
-impl Default for MemAutoIdStore {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
-impl AutoIdStore for MemAutoIdStore {
-  async fn fetch_add(&self, req: FetchReq) -> Result<(i64, i64)> {
-    if req.step == 0 {
-      return Err(AutoIdErr::BadCount { count: 0 });
-    }
-    if req.min_count == 0 {
-      return Err(AutoIdErr::EmptyBatch);
-    }
-    let min_count = i64::try_from(req.min_count).map_err(|_| AutoIdErr::BadCount {
-      count: req.min_count,
-    })?;
-    let step = i64::try_from(req.step).map_err(|_| AutoIdErr::BadCount { count: req.step })?;
-    let mut state = self.state.borrow_mut();
-    state.fetch_cnt = state.fetch_cnt.saturating_add(1);
-    let floor = req.first.saturating_sub(1);
-    let current = state
-      .water
-      .get(&req.key)
-      .copied()
-      .unwrap_or(floor)
-      .max(floor);
-    if req.type_max.saturating_sub(current) < min_count {
-      return Err(AutoIdErr::Overflow { max: req.type_max });
-    }
-    let end = current.saturating_add(step).min(req.type_max);
-    if end <= current {
-      return Err(AutoIdErr::Overflow { max: req.type_max });
-    }
-    state.water.insert(req.key, end);
-    Ok((current + 1, end))
-  }
-
-  async fn rebase(
-    &self,
-    key: AutoIdKey,
-    min_next_val: i64,
-    type_max: i64,
-    _budget: TimeoutBudget,
-  ) -> Result<i64> {
-    if min_next_val > type_max {
-      return Err(AutoIdErr::Overflow { max: type_max });
-    }
-    let mut state = self.state.borrow_mut();
-    let current = state.water.get(&key).copied();
-    let current = current.unwrap_or(0);
-    let next = current.max(min_next_val);
-    // Never materialize the default zero row of a sequence that was only
-    // rebased to a non-positive watermark.
-    if state.water.contains_key(&key) || next > 0 {
-      state.water.insert(key, next);
-    }
-    Ok(next)
-  }
-
-  async fn force_rebase(
-    &self,
-    key: AutoIdKey,
-    next_val: i64,
-    type_max: i64,
-    _budget: TimeoutBudget,
-  ) -> Result<i64> {
-    if next_val > type_max {
-      return Err(AutoIdErr::Overflow { max: type_max });
-    }
-    let next = next_val.max(0);
-    self.state.borrow_mut().water.insert(key, next);
-    Ok(next)
-  }
-
-  async fn remove(&self, key: AutoIdKey, _budget: TimeoutBudget) -> Result<()> {
-    self.state.borrow_mut().water.remove(&key);
-    Ok(())
-  }
-
-  async fn remove_table(
-    &self,
-    tenant_id: u64,
-    db_id: u64,
-    table_id: u64,
-    _budget: TimeoutBudget,
-  ) -> Result<()> {
-    self.state.borrow_mut().water.retain(|key, _| {
-      !(key.tenant_id == tenant_id
-        && key.db_id == db_id
-        && key.is_column()
-        && key.column_table_id() == table_id)
-    });
-    Ok(())
-  }
-
-  async fn remove_tenant(&self, tenant_id: u64, _budget: TimeoutBudget) -> Result<()> {
-    self
-      .state
-      .borrow_mut()
-      .water
-      .retain(|key, _| key.tenant_id != tenant_id);
-    Ok(())
-  }
-
-  async fn remove_db(&self, tenant_id: u64, db_id: u64, _budget: TimeoutBudget) -> Result<()> {
-    self
-      .state
-      .borrow_mut()
-      .water
-      .retain(|key, _| key.tenant_id != tenant_id || key.db_id != db_id);
-    Ok(())
-  }
 }
 
 /// TiKV-backed watermark store running directly on `SYS_AUTOID`.
@@ -386,20 +226,7 @@ impl<B: KvClient> TiKvAutoIdStore<B> {
 }
 
 impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
-  async fn fetch_add(&self, req: FetchReq) -> Result<(i64, i64)> {
-    self.fetch_add_budget(req, TimeoutBudget::empty()).await
-  }
-
-  async fn fetch_add_budget(&self, req: FetchReq, budget: TimeoutBudget) -> Result<(i64, i64)> {
-    let (start, end, _) = self.fetch_add_versioned(req, budget).await?;
-    Ok((start, end))
-  }
-
-  async fn fetch_add_versioned(
-    &self,
-    req: FetchReq,
-    budget: TimeoutBudget,
-  ) -> Result<(i64, i64, u64)> {
+  async fn fetch_add(&self, req: FetchReq, budget: TimeoutBudget) -> Result<(i64, i64, u64)> {
     if req.step == 0 {
       return Err(AutoIdErr::BadCount { count: 0 });
     }

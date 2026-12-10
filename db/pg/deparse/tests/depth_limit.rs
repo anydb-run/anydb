@@ -6,6 +6,8 @@
 //! error, and an AST that parses but is deeper than the deparser may walk must
 //! be rejected by the deparser itself.
 
+use core::num::NonZeroU32;
+
 use anydb_base::{DatabaseId, RoleId, SchemaId, TableId, TenantId, TierPolicy};
 use anydb_catalog::{ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_gen::SqlWriter;
@@ -127,7 +129,7 @@ fn deep_check_constraint_reports_stack_limit() {
   let sql = format!("1 + {}", nested_paren("1", 400));
   let constraint = ConstraintMeta {
     name: "t_deep".into(),
-    pg_oid: 0,
+    pg_oid: NonZeroU32::MIN,
     kind: ConstraintKind::Check,
     conenforced: true,
     conperiod: false,

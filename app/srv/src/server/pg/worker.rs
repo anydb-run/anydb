@@ -4,7 +4,7 @@ use core::{cell::RefCell, time::Duration};
 use std::{path::PathBuf, rc::Rc};
 
 use anydb::{
-  CdcFeedSpi, EngineCtx, PgTenantAuth,
+  CdcFeedSpi, CdcOpen, EngineCtx, PgTenantAuth,
   cluster::{EmbedClusterHook, IdleDbAction},
   instance::{DEFAULT_TENANT, InvalidationRx},
 };
@@ -102,7 +102,7 @@ where
 pub(super) async fn serve_worker<B, S, G, M, O, H>(ctx: WorkerCtx<B, M, O, H>) -> Result<()>
 where
   B: KvClient + 'static,
-  S: CdcFeedSpi + 'static,
+  S: CdcFeedSpi + CdcOpen<B> + 'static,
   G: GcPd + 'static,
   M: ModuleListener,
   O: Fn(Rc<EngineCtx<B>>) -> TikvOpener<B, S, G>,
@@ -383,7 +383,7 @@ where
 struct UdsCtx<B, S, G>
 where
   B: KvClient,
-  S: CdcFeedSpi,
+  S: CdcFeedSpi + CdcOpen<B>,
   G: GcPd,
 {
   /// Daemon configuration.
@@ -416,7 +416,7 @@ where
 async fn serve_uds<B, S, G>(ctx: UdsCtx<B, S, G>) -> Result<()>
 where
   B: KvClient + 'static,
-  S: CdcFeedSpi + 'static,
+  S: CdcFeedSpi + CdcOpen<B> + 'static,
   G: GcPd + 'static,
 {
   let UdsCtx {

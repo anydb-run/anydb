@@ -472,7 +472,7 @@ pub(super) async fn exec_drop<B: KvClient>(
             auth.tenant_id,
             auth.db_id,
             schema_id,
-            entry.meta.pg_oid,
+            entry.meta.pg_oid.get(),
             budget,
           )
           .await

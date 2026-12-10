@@ -23,10 +23,6 @@ use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
-#[cfg(feature = "test-support")]
-use crate::lease_store::LocalLeaseStore;
-#[cfg(feature = "test-support")]
-use crate::lookup::NoopLoader;
 use crate::{
   cache::{CacheObserved, TenantCache, TenantInvalidation},
   error::{Error, Result},
@@ -51,10 +47,6 @@ pub const LEASE_RENEW_MARGIN_MS: u64 = 10_000;
 /// [`TenantPlane::flush_disconnect_grace`] periodically for the window to
 /// expire; a deployment can still set zero to release immediately.
 pub const DEFAULT_DISCONNECT_GRACE_MS: u64 = 5_000;
-/// Raw node identifier of a single-node plane.
-#[cfg(feature = "test-support")]
-const LOCAL_NODE_RAW: u64 = 1;
-
 /// Identity of one in-flight snapshot reload.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum FlightKey {
@@ -93,33 +85,8 @@ pub struct TenantPlane<L, S> {
   store: S,
   node_id: NodeId,
   owner_id: LeaseOwnerId,
-  require_lease: bool,
   flight: SingleFlight<FlightKey>,
   lease_flight: SingleFlight<ConnLeaseScope>,
-}
-
-#[cfg(feature = "test-support")]
-impl TenantPlane<NoopLoader, LocalLeaseStore> {
-  /// Creates a plane that only serves snapshots installed by its owner.
-  pub fn local(cap: usize) -> Result<Self> {
-    Self::with_loader(cap, NoopLoader)
-  }
-}
-
-#[cfg(feature = "test-support")]
-impl<L: TenantLoader> TenantPlane<L, LocalLeaseStore> {
-  /// Creates a plane whose per-core cache holds at most `cap` tenants.
-  pub fn with_loader(cap: usize, loader: L) -> Result<Self> {
-    let node_id = NodeId::new(LOCAL_NODE_RAW).ok_or(Error::CorruptValue)?;
-    Self::assemble(
-      cap,
-      loader,
-      LocalLeaseStore::new(),
-      node_id,
-      LeaseOwnerId::generate()?,
-      false,
-    )
-  }
 }
 
 impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
@@ -136,7 +103,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
     node_id: NodeId,
     owner_id: LeaseOwnerId,
   ) -> Result<Self> {
-    Self::assemble(cap, loader, store, node_id, owner_id, true)
+    Self::assemble(cap, loader, store, node_id, owner_id)
   }
 
   /// Binds the plane to a backend with a per-worker identity.
@@ -164,7 +131,6 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
     store: S,
     node_id: NodeId,
     owner_id: LeaseOwnerId,
-    require_lease: bool,
   ) -> Result<Self> {
     Ok(Self {
       cache: TenantCache::new(cap)?,
@@ -176,7 +142,6 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       store,
       node_id,
       owner_id,
-      require_lease,
       flight: SingleFlight::new(),
       lease_flight: SingleFlight::new(),
     })
@@ -329,6 +294,9 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
 
   /// Reserves one connection slot across the tenant, engine, database and role
   /// caps. `db_cap` is the resolved database cap; zero disables that layer.
+  ///
+  /// Every finite layer must already hold a live durable slice; the async login
+  /// path installs them through [`Self::acquire_conn_lease`].
   pub fn acquire_conn(
     &self,
     engine: EngineKind,
@@ -378,12 +346,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
     let mut conn = self.conn.borrow_mut();
     for (scope, cap) in plan.scope_slot.iter().zip(plan.cap_slot) {
       let slot = conn.get(scope);
-      let effective = effective_cap(
-        cap,
-        slot.and_then(|slot| slot.slice.as_ref()),
-        now_ms,
-        self.require_lease,
-      );
+      let effective = effective_cap(cap, slot.and_then(|slot| slot.slice.as_ref()), now_ms);
       let current = slot.map_or(0, |slot| slot.used);
       check_cap(plan.tenant_id, effective, current)?;
       if current.checked_add(1).is_none() {

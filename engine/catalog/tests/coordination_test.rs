@@ -251,7 +251,7 @@ fn non_pg_table_skips_the_reverse_oid_row() -> TestResult {
       .await?;
     assert!(
       catalog
-        .get_table(
+        .get_table_rc(
           TenantId::new(1),
           DatabaseId::new(2),
           SchemaId::new(3),
@@ -569,13 +569,13 @@ fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
       .await?;
     assert!(
       catalog
-        .get_table(tenant_id, db_id, src_schema, meta.table_id, budget)
+        .get_table_rc(tenant_id, db_id, src_schema, meta.table_id, budget)
         .await?
         .is_none()
     );
     assert!(
       catalog
-        .get_table(tenant_id, db_id, dst_schema, meta.table_id, budget)
+        .get_table_rc(tenant_id, db_id, dst_schema, meta.table_id, budget)
         .await?
         .is_some()
     );
@@ -622,7 +622,7 @@ fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
       .await?;
     assert!(
       catalog
-        .get_table(tenant_id, db_id, dst_schema, meta.table_id, budget)
+        .get_table_rc(tenant_id, db_id, dst_schema, meta.table_id, budget)
         .await?
         .is_none()
     );

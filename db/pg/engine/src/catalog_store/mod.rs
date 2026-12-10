@@ -188,10 +188,10 @@ pub(crate) async fn persist_sequence_row<B: KvClient>(
       tenant_id,
       db_id,
       schema_id: entry.meta.schema_id,
-      object_id: u64::from(entry.meta.pg_oid),
+      object_id: u64::from(entry.meta.pg_oid.get()),
     },
     entry.meta.name.as_str(),
-    entry.meta.pg_oid,
+    entry.meta.pg_oid.get(),
     encode_seq_payload(entry),
   );
   catalog.put_seq(&obj, budget).await?;

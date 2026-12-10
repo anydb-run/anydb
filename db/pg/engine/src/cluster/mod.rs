@@ -11,7 +11,7 @@
 mod cancel;
 mod db_session;
 
-use core::{future::Future, slice::from_ref};
+use core::{future::Future, marker::PhantomData, slice::from_ref};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
@@ -33,7 +33,7 @@ use anydb_pg_server::{
 };
 use anydb_runtime::{
   Error, Result,
-  runtime::{CdcFactory, CdcFeedSpi, GrpcFeed, RuntimeCdcFeed},
+  runtime::{CdcFeedSpi, CdcOpen, GrpcFeed, RuntimeCdcFeed},
 };
 use anydb_sysview::{ActivityMeta, BackendSignal, BackendSignalKind, ReplicationMeta};
 pub use cancel::EmbedCancelListener;
@@ -542,33 +542,25 @@ fn parse_repl_slot_key(key: &[u8]) -> Option<(u64, u64, u64)> {
 pub struct EmbedNotifyListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> {
   engine: Rc<EngineCtx<B>>,
   cdc: Option<RuntimeCdcFeed<S>>,
-  cdc_factory: Option<CdcFactory<B, S>>,
 }
 
 impl<B: KvClient> EmbedNotifyListener<B, GrpcFeed> {
-  /// Builds one listener over a core engine and its installed CDC factory.
+  /// Builds one listener over the production gRPC feed.
   #[must_use]
   pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
-    let cdc_factory = engine.cdc_factory();
-    Self {
-      engine,
-      cdc: None,
-      cdc_factory,
-    }
+    Self::with_feed(engine)
   }
 }
 
 impl<B: KvClient, S: CdcFeedSpi> EmbedNotifyListener<B, S> {
-  /// Builds one listener with an injected ordered CDC factory.
+  /// Builds one listener over the selected static feed body.
   #[must_use]
-  pub fn with_cdc_factory(engine: Rc<EngineCtx<B>>, cdc_factory: Option<CdcFactory<B, S>>) -> Self {
-    Self {
-      engine,
-      cdc: None,
-      cdc_factory,
-    }
+  pub fn with_feed(engine: Rc<EngineCtx<B>>) -> Self {
+    Self { engine, cdc: None }
   }
+}
 
+impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedNotifyListener<B, S> {
   /// Opens the ordered CDC pipeline on first poll.
   async fn ensure_cdc(&mut self) -> CdcResult<()> {
     if self.cdc.is_some() {
@@ -582,9 +574,8 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedNotifyListener<B, S> {
         .await
         .map_err(|_| AnydbCdcError::Aborted)?,
     );
-    let factory = self.cdc_factory.ok_or(AnydbCdcError::Aborted)?;
     self.cdc = Some(
-      factory(
+      S::open(
         &self.engine.backend,
         &self.engine.keyspace,
         notify_cfg(start),
@@ -595,7 +586,7 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedNotifyListener<B, S> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi> NotifyListenerSpi for EmbedNotifyListener<B, S> {
+impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> NotifyListenerSpi for EmbedNotifyListener<B, S> {
   async fn poll(&mut self) -> ServerResult<()> {
     self.ensure_cdc().await?;
     let Some(cdc) = self.cdc.as_mut() else {
@@ -658,41 +649,28 @@ pub struct EmbedClusterHook<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> 
   cancel_core: Option<usize>,
   /// Whether this hook builds the notification pipeline of its engine.
   notify: bool,
-  /// Ordered CDC source shared by every listener this hook builds.
-  cdc_factory: Option<CdcFactory<B, S>>,
+  /// Static CDC feed body selected by this hook.
+  cdc: PhantomData<S>,
 }
 
 impl<B: KvClient> EmbedClusterHook<B, GrpcFeed> {
   /// Builds the hook over one core engine.
   #[must_use]
   pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
-    let cdc_factory = engine.cdc_factory();
-    Self {
-      engine,
-      cancel_core: None,
-      notify: true,
-      cdc_factory,
-    }
+    Self::with_feed(engine)
   }
 }
 
 impl<B: KvClient, S: CdcFeedSpi> EmbedClusterHook<B, S> {
-  /// Builds the hook over one engine and an injected ordered CDC source.
+  /// Builds the hook over the selected static feed body.
   #[must_use]
-  pub fn new_with_cdc(engine: Rc<EngineCtx<B>>, factory: CdcFactory<B, S>) -> Self {
+  pub fn with_feed(engine: Rc<EngineCtx<B>>) -> Self {
     Self {
       engine,
       cancel_core: None,
       notify: true,
-      cdc_factory: Some(factory),
+      cdc: PhantomData,
     }
-  }
-
-  /// Attaches the ordered CDC source of the listeners built by this hook.
-  #[must_use]
-  pub fn with_cdc_factory(mut self, factory: CdcFactory<B, S>) -> Self {
-    self.cdc_factory = Some(factory);
-    self
   }
 
   /// Restricts the cancel listener to the rows of one cancel-hub core.
@@ -715,7 +693,7 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedClusterHook<B, S> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi> ClusterHookSpi for EmbedClusterHook<B, S> {
+impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> ClusterHookSpi for EmbedClusterHook<B, S> {
   type Notify = EmbedNotifyListener<B, S>;
   type Cancel = EmbedCancelListener<B, S>;
 
@@ -723,14 +701,11 @@ impl<B: KvClient, S: CdcFeedSpi> ClusterHookSpi for EmbedClusterHook<B, S> {
     if !self.notify {
       return None;
     }
-    Some(EmbedNotifyListener::with_cdc_factory(
-      Rc::clone(&self.engine),
-      self.cdc_factory,
-    ))
+    Some(EmbedNotifyListener::with_feed(Rc::clone(&self.engine)))
   }
 
   fn cancel_listener(&mut self) -> Option<Self::Cancel> {
-    let listener = EmbedCancelListener::with_cdc_factory(Rc::clone(&self.engine), self.cdc_factory);
+    let listener = EmbedCancelListener::with_feed(Rc::clone(&self.engine));
     Some(match self.cancel_core {
       Some(core) => listener.with_core(core),
       None => listener,

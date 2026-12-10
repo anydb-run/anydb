@@ -79,6 +79,9 @@ pub const SYS_SUB_LEASE: i64 = 69;
 pub const SYS_CANCEL_SIGNAL: i64 = 70;
 /// Per-keyspace GC coordinator lease table.
 pub const SYS_GC_LEASE: i64 = 73;
+/// Compact `SYS_GC_LEASE` identifier handed to the GC coordinator.
+pub const SYS_GC_LEASE_TABLE: u16 = SYS_GC_LEASE as u16;
+const _: () = assert!(SYS_GC_LEASE > 0 && SYS_GC_LEASE <= u16::MAX as i64);
 
 /// Background table and column statistics.
 pub const SYS_STATS: i64 = 132;

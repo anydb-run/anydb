@@ -113,7 +113,7 @@ impl<'a, B: KvClient> EmbedDmlHost<'a, B> {
       .flatten()
       .map(|host| RefCell::new(Some(host)));
     let capture = if has_trigger {
-      TransitionCapture::new(true, true, bridge.engine.sql.exec.work_mem)
+      TransitionCapture::new(true, true, bridge.engine.work_mem)
     } else {
       TransitionCapture::new(false, false, 0)
     };

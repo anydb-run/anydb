@@ -692,7 +692,7 @@ fn deferred_autoid_stays_safe_outside_probe_keys() -> TestResult {
   let mut checked = table_meta();
   checked.constraint_li.push(ConstraintMeta {
     name: "c_positive".into(),
-    pg_oid: 0,
+    pg_oid: NonZeroU32::MIN,
     kind: ConstraintKind::Check,
     conenforced: true,
     conperiod: false,

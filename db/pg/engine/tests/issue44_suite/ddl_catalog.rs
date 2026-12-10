@@ -163,7 +163,10 @@ fn non_mock_engine_repl_and_instance_gc_readiness() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     // Empty pd_endpoint_li is rejected cleanly without panicking.
-    let bad_cfg = AnyDbConfig::default();
+    let bad_cfg = AnyDbConfig {
+      pd_endpoint_li: Vec::new(),
+      ..AnyDbConfig::default()
+    };
     assert!(EngineCtx::new_real(&bad_cfg).await.is_err());
 
     let cfg = AnyDbConfig::default();
