@@ -513,21 +513,7 @@ fn chunk_row_iter(chunk: &DataChunk) -> impl Iterator<Item = Result<DataRow>> + 
 
 /// Heap bytes retained by one column batch.
 fn estimate_chunk_byte(chunk: &DataChunk) -> usize {
-  let base = chunk.row_len().saturating_mul(
-    chunk
-      .col_len()
-      .saturating_mul(size_of::<OwnedDatum>())
-      .saturating_add(24),
-  );
-  let mut heap = 0usize;
-  for row in 0..chunk.row_len() {
-    for col in 0..chunk.col_len() {
-      if let Some(value) = chunk.owned(row, col) {
-        heap = heap.saturating_add(datum_heap_byte(&value));
-      }
-    }
-  }
-  base.saturating_add(heap)
+  chunk.byte_len()
 }
 
 fn key_type_li(key_li: &[ScalarExpr], schema: &[SqlType]) -> Vec<SqlType> {

@@ -8,7 +8,7 @@
 
 use core::{hash::Hasher, iter::repeat_n, str::from_utf8};
 
-use anydb_base::{JsonbContainer, JsonbKind, JsonbValRef, OwnedDatum, SqlDecimal, SqlType};
+use anydb_base::{Datum, JsonbContainer, JsonbKind, JsonbValRef, OwnedDatum, SqlDecimal, SqlType};
 use ihash::IHasher;
 use smallvec::SmallVec;
 use xor_filter::{Bf8, Bf8Ref, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch};
@@ -94,8 +94,13 @@ enum FilterBody {
 ///
 /// `None` means SQL `NULL`, which never enters an equi-join filter.
 pub fn canonical_encode(key: &OwnedDatum, ty: SqlType) -> Option<Vec<u8>> {
+  canonical_encode_datum(key.as_datum(), ty)
+}
+
+/// Canonical byte encoding of one borrowed key under its common join type.
+pub fn canonical_encode_datum(key: Datum<'_>, ty: SqlType) -> Option<Vec<u8>> {
   let mut out = Vec::with_capacity(16);
-  encode_into(key, ty, &mut out)?;
+  encode_into_datum(key, ty, &mut out)?;
   Some(out)
 }
 
@@ -105,29 +110,29 @@ pub fn canonical_encode_into(
   ty: SqlType,
   out: &mut SmallVec<[u8; 64]>,
 ) -> Option<()> {
-  encode_into(key, ty, out)
+  encode_into_datum(key.as_datum(), ty, out)
 }
 
-fn encode_into(key: &OwnedDatum, ty: SqlType, out: &mut impl ByteSink) -> Option<()> {
+fn encode_into_datum(key: Datum<'_>, ty: SqlType, out: &mut impl ByteSink) -> Option<()> {
   match key {
-    OwnedDatum::Null => return None,
-    OwnedDatum::Bool(value) => {
+    Datum::Null => return None,
+    Datum::Bool(value) => {
       out.push_byte(0x10);
-      out.push_byte(u8::from(*value));
+      out.push_byte(u8::from(value));
     }
-    OwnedDatum::Int1(value) => encode_number(out, f64::from(*value)),
-    OwnedDatum::Int2(value) => encode_number(out, f64::from(*value)),
-    OwnedDatum::Int4(value) => encode_number(out, f64::from(*value)),
-    OwnedDatum::Int8(value) => encode_number(out, *value as f64),
-    OwnedDatum::Int128(value) => encode_number(out, value.get() as f64),
-    OwnedDatum::Uint1(value) => encode_number(out, f64::from(*value)),
-    OwnedDatum::Uint2(value) => encode_number(out, f64::from(*value)),
-    OwnedDatum::Uint4(value) => encode_number(out, f64::from(*value)),
-    OwnedDatum::Uint8(value) => encode_number(out, *value as f64),
-    OwnedDatum::Uint128(value) => encode_number(out, value.get() as f64),
-    OwnedDatum::Float4(value) => encode_number(out, f64::from(*value)),
-    OwnedDatum::Float8(value) => encode_number(out, *value),
-    OwnedDatum::Text(text) => {
+    Datum::Int1(value) => encode_number(out, f64::from(value)),
+    Datum::Int2(value) => encode_number(out, f64::from(value)),
+    Datum::Int4(value) => encode_number(out, f64::from(value)),
+    Datum::Int8(value) => encode_number(out, value as f64),
+    Datum::Int128(value) => encode_number(out, value.get() as f64),
+    Datum::Uint1(value) => encode_number(out, f64::from(value)),
+    Datum::Uint2(value) => encode_number(out, f64::from(value)),
+    Datum::Uint4(value) => encode_number(out, f64::from(value)),
+    Datum::Uint8(value) => encode_number(out, value as f64),
+    Datum::Uint128(value) => encode_number(out, value.get() as f64),
+    Datum::Float4(value) => encode_number(out, f64::from(value)),
+    Datum::Float8(value) => encode_number(out, value),
+    Datum::Text(text) => {
       let raw = text.as_bytes();
       if ty == SqlType::Bpchar || ty == SqlType::Char {
         let end = raw
@@ -139,24 +144,24 @@ fn encode_into(key: &OwnedDatum, ty: SqlType, out: &mut impl ByteSink) -> Option
         out.push_slice(raw);
       }
     }
-    OwnedDatum::Bytea(raw) => out.push_slice(raw),
-    OwnedDatum::Uuid(value) => out.push_slice(value.as_bytes()),
-    OwnedDatum::Timestamp(value) => {
+    Datum::Bytea(raw) => out.push_slice(raw),
+    Datum::Uuid(value) => out.push_slice(value.as_bytes()),
+    Datum::Timestamp(value) => {
       out.push_slice(&value.as_second().to_be_bytes());
       out.push_slice(&value.subsec_nanosecond().to_be_bytes());
     }
-    OwnedDatum::Date(value) => out.push_slice(&value.to_be_bytes()),
-    OwnedDatum::Time(value) => out.push_slice(&value.to_be_bytes()),
-    OwnedDatum::TimeTz(value, offset) => {
+    Datum::Date(value) => out.push_slice(&value.to_be_bytes()),
+    Datum::Time(value) => out.push_slice(&value.to_be_bytes()),
+    Datum::TimeTz(value, offset) => {
       out.push_slice(&value.to_be_bytes());
       out.push_slice(&offset.to_be_bytes());
     }
-    OwnedDatum::Interval(value) => {
+    Datum::Interval(value) => {
       out.push_slice(&value.month.to_be_bytes());
       out.push_slice(&value.day.to_be_bytes());
       out.push_slice(&value.micro.to_be_bytes());
     }
-    OwnedDatum::Vector(value) => {
+    Datum::Vector(value) => {
       for element in value {
         let bits = if *element == 0.0 {
           0.0_f32.to_bits()
@@ -168,10 +173,10 @@ fn encode_into(key: &OwnedDatum, ty: SqlType, out: &mut impl ByteSink) -> Option
     }
     // `oid` compares numerically with every integer width, so it must share the
     // numeric hash domain instead of its own byte layout.
-    OwnedDatum::Oid(value) => encode_number(out, f64::from(*value)),
-    OwnedDatum::Jsonb(doc) => encode_canonical_jsonb_ref(doc.as_ref().container(), out),
-    OwnedDatum::Inet(value) => out.push_slice(value.to_string().as_bytes()),
-    OwnedDatum::Numeric(value) => match value {
+    Datum::Oid(value) => encode_number(out, f64::from(value)),
+    Datum::Jsonb(doc) => encode_canonical_jsonb_ref(doc.container(), out),
+    Datum::Inet(value) => out.push_slice(value.to_string().as_bytes()),
+    Datum::Numeric(value) => match value {
       SqlDecimal::NaN => encode_number(out, f64::NAN),
       SqlDecimal::Infinity => encode_number(out, f64::INFINITY),
       SqlDecimal::NegInfinity => encode_number(out, f64::NEG_INFINITY),
@@ -186,15 +191,20 @@ fn encode_into(key: &OwnedDatum, ty: SqlType, out: &mut impl ByteSink) -> Option
         }
       }
     },
-    OwnedDatum::Array(value) => out.push_slice(value.as_bytes()),
+    Datum::Array(value) => out.push_slice(value.as_bytes()),
   }
   Some(())
 }
 
 /// Canonical hash shared by the build and probe sides.
 pub fn canonical_hash(key: &OwnedDatum, ty: SqlType) -> Option<u64> {
+  canonical_hash_datum(key.as_datum(), ty)
+}
+
+/// Canonical hash of one borrowed key.
+pub fn canonical_hash_datum(key: Datum<'_>, ty: SqlType) -> Option<u64> {
   let mut sink = HashSink(IHasher::new());
-  encode_into(key, ty, &mut sink)?;
+  encode_into_datum(key, ty, &mut sink)?;
   Some(sink.0.finish())
 }
 
@@ -287,7 +297,19 @@ impl RuntimeFilter {
   /// the compact `Bf8` body. A construction failure is reported instead of
   /// silently switching to the other implementation.
   pub fn build(key_li: &[OwnedDatum], ty: SqlType, collation_is_binary: bool) -> Result<Self> {
-    Self::build_with_null(key_li, ty, collation_is_binary, false)
+    Self::build_datum(
+      key_li.iter().map(OwnedDatum::as_datum),
+      ty,
+      collation_is_binary,
+    )
+  }
+
+  /// Builds a filter from borrowed keys without copying them.
+  pub fn build_datum<'a, I>(key_li: I, ty: SqlType, collation_is_binary: bool) -> Result<Self>
+  where
+    I: IntoIterator<Item = Datum<'a>>,
+  {
+    Self::build_with_null_datum(key_li, ty, collation_is_binary, false)
   }
 
   /// Builds a filter while recording whether the build side contained `NULL`.
@@ -297,6 +319,24 @@ impl RuntimeFilter {
     collation_is_binary: bool,
     build_has_null: bool,
   ) -> Result<Self> {
+    Self::build_with_null_datum(
+      key_li.iter().map(OwnedDatum::as_datum),
+      ty,
+      collation_is_binary,
+      build_has_null,
+    )
+  }
+
+  /// Builds a filter from borrowed keys and records whether `NULL` was seen.
+  pub fn build_with_null_datum<'a, I>(
+    key_li: I,
+    ty: SqlType,
+    collation_is_binary: bool,
+    build_has_null: bool,
+  ) -> Result<Self>
+  where
+    I: IntoIterator<Item = Datum<'a>>,
+  {
     if !collation_is_binary {
       return Ok(Self {
         body: None,
@@ -304,8 +344,8 @@ impl RuntimeFilter {
       });
     }
     let hash_li: Vec<u64> = key_li
-      .iter()
-      .filter_map(|key| canonical_hash(key, ty))
+      .into_iter()
+      .filter_map(|key| canonical_hash_datum(key, ty))
       .collect();
     if hash_li.is_empty() {
       return Ok(Self {

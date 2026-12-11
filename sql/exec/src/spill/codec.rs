@@ -14,8 +14,8 @@ pub fn encode_chunk_range(
   out.extend_from_slice(&row_cnt.to_le_bytes());
   for row in start..end {
     for col in 0..col_ty.len() {
-      let value = chunk.owned(row, col).ok_or(Error::RowWidth)?;
-      encode_value(&value, &mut out);
+      let value = chunk.datum(row, col).ok_or(Error::RowWidth)?;
+      encode_value(value, &mut out);
     }
   }
   Ok(out)
@@ -34,7 +34,7 @@ pub fn encode_row_li(col_ty: &[SqlType], row_li: &[DataRow]) -> Result<Vec<u8>> 
       return Err(Error::RowWidth);
     }
     for value in row {
-      encode_value(value, &mut out);
+      encode_value(value.as_datum(), &mut out);
     }
   }
   Ok(out)
@@ -68,117 +68,117 @@ pub fn decode_row_li(raw: &[u8], expected_row_cnt: usize) -> Result<Vec<DataRow>
   }
   Ok(row_li)
 }
-fn encode_value(value: &OwnedDatum, out: &mut Vec<u8>) {
+fn encode_value(value: Datum<'_>, out: &mut Vec<u8>) {
   match value {
-    OwnedDatum::Null => out.push(TAG_NULL),
-    OwnedDatum::Bool(v) => {
+    Datum::Null => out.push(TAG_NULL),
+    Datum::Bool(v) => {
       out.push(TAG_BOOL);
-      out.push(u8::from(*v));
+      out.push(u8::from(v));
     }
-    OwnedDatum::Int1(v) => {
+    Datum::Int1(v) => {
       out.push(TAG_I8);
       out.extend_from_slice(&v.to_le_bytes());
     }
-    OwnedDatum::Int2(v) => {
+    Datum::Int2(v) => {
       out.push(TAG_I16);
       out.extend_from_slice(&v.to_le_bytes());
     }
-    OwnedDatum::Int4(v) => {
+    Datum::Int4(v) => {
       out.push(TAG_I32);
       out.extend_from_slice(&v.to_le_bytes());
     }
-    OwnedDatum::Int8(v) => {
+    Datum::Int8(v) => {
       out.push(TAG_I64);
       out.extend_from_slice(&v.to_le_bytes());
     }
-    OwnedDatum::Uint1(v) => {
+    Datum::Uint1(v) => {
       out.push(TAG_U8);
-      out.push(*v);
+      out.push(v);
     }
-    OwnedDatum::Uint2(v) => {
+    Datum::Uint2(v) => {
       out.push(TAG_U16);
       out.extend_from_slice(&v.to_le_bytes());
     }
-    OwnedDatum::Uint4(v) => {
+    Datum::Uint4(v) => {
       out.push(TAG_U32);
       out.extend_from_slice(&v.to_le_bytes());
     }
-    OwnedDatum::Uint8(v) => {
+    Datum::Uint8(v) => {
       out.push(TAG_U64);
       out.extend_from_slice(&v.to_le_bytes());
     }
-    OwnedDatum::Int128(v) => {
+    Datum::Int128(v) => {
       out.push(TAG_I128);
       out.extend_from_slice(&v.get().to_le_bytes());
     }
-    OwnedDatum::Uint128(v) => {
+    Datum::Uint128(v) => {
       out.push(TAG_U128);
       out.extend_from_slice(&v.get().to_le_bytes());
     }
-    OwnedDatum::Float4(v) => {
+    Datum::Float4(v) => {
       out.push(TAG_F32);
       out.extend_from_slice(&v.to_bits().to_le_bytes());
     }
-    OwnedDatum::Float8(v) => {
+    Datum::Float8(v) => {
       out.push(TAG_F64);
       out.extend_from_slice(&v.to_bits().to_le_bytes());
     }
-    OwnedDatum::Text(v) => {
+    Datum::Text(v) => {
       out.push(TAG_TEXT);
       put_byte(out, v.as_bytes());
     }
-    OwnedDatum::Bytea(v) => {
+    Datum::Bytea(v) => {
       out.push(TAG_BYTEA);
       put_byte(out, v);
     }
-    OwnedDatum::Uuid(v) => {
+    Datum::Uuid(v) => {
       out.push(TAG_UUID);
       out.extend_from_slice(v.as_bytes());
     }
-    OwnedDatum::Timestamp(v) => {
+    Datum::Timestamp(v) => {
       out.push(TAG_TIMESTAMP);
       out.extend_from_slice(&v.as_second().to_le_bytes());
       out.extend_from_slice(&v.subsec_nanosecond().to_le_bytes());
     }
-    OwnedDatum::Date(v) => {
+    Datum::Date(v) => {
       out.push(TAG_DATE);
       out.extend_from_slice(&v.to_le_bytes());
     }
-    OwnedDatum::Time(v) => {
+    Datum::Time(v) => {
       out.push(TAG_TIME);
       out.extend_from_slice(&v.to_le_bytes());
     }
-    OwnedDatum::TimeTz(v, offset) => {
+    Datum::TimeTz(v, offset) => {
       out.push(TAG_TIMETZ);
       out.extend_from_slice(&v.to_le_bytes());
       out.extend_from_slice(&offset.to_le_bytes());
     }
-    OwnedDatum::Interval(v) => {
+    Datum::Interval(v) => {
       out.push(TAG_INTERVAL);
       out.extend_from_slice(&v.month.to_le_bytes());
       out.extend_from_slice(&v.day.to_le_bytes());
       out.extend_from_slice(&v.micro.to_le_bytes());
     }
-    OwnedDatum::Vector(v) => {
+    Datum::Vector(v) => {
       out.push(TAG_VECTOR);
       out.extend_from_slice(&(v.len() as u32).to_le_bytes());
       for element in v {
         out.extend_from_slice(&element.to_bits().to_le_bytes());
       }
     }
-    OwnedDatum::Oid(v) => {
+    Datum::Oid(v) => {
       out.push(TAG_OID);
       out.extend_from_slice(&v.to_le_bytes());
     }
-    OwnedDatum::Jsonb(v) => {
+    Datum::Jsonb(v) => {
       out.push(TAG_JSONB);
       put_byte(out, v.as_bytes());
     }
-    OwnedDatum::Inet(v) => {
+    Datum::Inet(v) => {
       out.push(TAG_INET);
       put_byte(out, v.to_string().as_bytes());
     }
-    OwnedDatum::Numeric(v) => {
+    Datum::Numeric(v) => {
       out.push(TAG_NUMERIC);
       match v {
         SqlDecimal::NaN => put_byte(out, b"NaN"),
@@ -191,7 +191,7 @@ fn encode_value(value: &OwnedDatum, out: &mut Vec<u8>) {
         }
       }
     }
-    OwnedDatum::Array(v) => {
+    Datum::Array(v) => {
       out.push(TAG_ARRAY);
       put_byte(out, v.as_bytes());
     }

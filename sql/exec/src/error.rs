@@ -148,6 +148,10 @@ pub enum Error {
   #[error("row width does not match the output schema")]
   RowWidth,
 
+  /// A columnar lane exceeded its 32-bit offset space.
+  #[error("columnar lane exceeds the 32-bit offset space")]
+  ChunkOverflow,
+
   /// A grouping set or window frame is invalid.
   #[error("invalid execution parameter: {0}")]
   Invalid(&'static str),
@@ -218,9 +222,11 @@ impl Error {
       Self::SysView { sqlstate, .. } => sqlstate,
       Self::UnknownRelation(_) => "42P01",
       Self::Index(err) => err.sqlstate(),
-      Self::WorkMemExceeded | Self::Invalid(_) | Self::CorruptSpill(_) | Self::Analyze(_) => {
-        anydb_base::SQLSTATE_DATA_EXCEPTION
-      }
+      Self::WorkMemExceeded
+      | Self::ChunkOverflow
+      | Self::Invalid(_)
+      | Self::CorruptSpill(_)
+      | Self::Analyze(_) => anydb_base::SQLSTATE_DATA_EXCEPTION,
       Self::Io(_) => anydb_base::SQLSTATE_IO_ERROR,
       Self::Frame(_) => anydb_base::SQLSTATE_DATA_EXCEPTION,
       Self::InFailedTransaction => SQLSTATE_IN_FAILED_TXN,

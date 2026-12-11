@@ -19,7 +19,7 @@ use core::{
 };
 use std::{borrow::Cow, fs, path::PathBuf, rc::Rc};
 
-use anydb_base::{JsonbDoc, OwnedDatum, SqlArray, SqlDecimal, SqlType, crc32};
+use anydb_base::{Datum, JsonbDoc, OwnedDatum, SqlArray, SqlDecimal, SqlType, crc32};
 use anydb_frame::Frame;
 use anydb_kv::KvClient;
 use anydb_sql_dialect::SqlDialect;
@@ -37,7 +37,7 @@ use crate::{
   error::{Error, Result},
   eval::SysViewHostSpi,
   runtime_filter::{
-    RuntimeFilter, canonical_encode, canonical_hash, probe_blob, probe_range_blob, range_blob,
+    RuntimeFilter, canonical_encode_datum, canonical_hash, probe_blob, probe_range_blob, range_blob,
   },
 };
 
