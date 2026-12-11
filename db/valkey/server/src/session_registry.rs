@@ -122,6 +122,22 @@ impl ActiveSessionTable {
     killed
   }
 
+  /// Kills every active connection of one tenant authenticated as `user`.
+  pub(crate) fn kill_user_in_tenant(&self, tenant_id: TenantId, user: &str) -> u64 {
+    let mut map = self.session.borrow_mut();
+    let mut killed = 0_u64;
+    map.retain(|_, entry| {
+      if entry.tenant_id == tenant_id && entry.user.as_str() == user {
+        entry.abort.abort();
+        killed = killed.saturating_add(1);
+        false
+      } else {
+        true
+      }
+    });
+    killed
+  }
+
   /// Number of live connections tracked on this core.
   #[must_use]
   pub fn len(&self) -> usize {

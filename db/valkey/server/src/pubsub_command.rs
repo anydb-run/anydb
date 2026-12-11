@@ -16,7 +16,7 @@ use hio::RemoteWake;
 use hio_buf::LocalBufMut;
 
 use crate::{
-  acl::AclPolicy,
+  acl::{AclPolicy, DenyReason},
   command::SessionControl,
   command_acl::{put_parse_error, sanitize_reply_text},
   error::Result,
@@ -61,9 +61,14 @@ pub(crate) fn is_allowed_in_subscribed_mode(name: &[u8]) -> bool {
   .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
 }
 
-/// Whether every channel argument is reachable under the ACL key patterns.
-pub(crate) fn channel_allowed(policy: &AclPolicy, arg_li: &[CmdArg<'_>]) -> bool {
-  arg_li.iter().all(|arg| policy.allows_key(arg.as_bytes()))
+/// Whether every channel argument is reachable under the ACL channel patterns.
+///
+/// A pattern subscription is matched literally against the stored channel
+/// patterns, while a plain channel performs glob matching.
+pub(crate) fn channel_allowed(policy: &AclPolicy, arg_li: &[CmdArg<'_>], is_pattern: bool) -> bool {
+  arg_li
+    .iter()
+    .all(|arg| policy.allows_channel_pattern(arg.as_bytes(), is_pattern))
 }
 
 /// Writes the RESP2 subscribed-mode command rejection.
@@ -133,7 +138,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     rest: &[CmdArg<'_>],
     out: &mut LocalBufMut,
   ) -> Result<SessionControl> {
-    if !channel_allowed(&session.policy, rest) {
+    let is_pattern = matches!(kind, SubKind::Pattern);
+    if !channel_allowed(&session.policy, rest, is_pattern) {
+      self.acl_log_record(session, DenyReason::Channel, b"SUBSCRIBE");
       put_channel_noperm(out)?;
       return Ok(SessionControl::Continue);
     }
@@ -207,7 +214,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_arity(out, name)?;
       return Ok(SessionControl::Continue);
     };
-    if !session.policy.allows_key(channel.as_bytes()) {
+    if !session.policy.allows_channel(channel.as_bytes()) {
+      self.acl_log_record(session, DenyReason::Channel, channel.as_bytes());
       put_channel_noperm(out)?;
       return Ok(SessionControl::Continue);
     }

@@ -7,10 +7,7 @@ use core::str::from_utf8;
 
 use anydb_valkey_proto::{CmdArg, KeyBeginSearch, KeyFind, KeySpec, command_spec};
 
-use crate::{
-  acl::AclPolicy,
-  acl_category::{CommandCategory, command_category_li},
-};
+use crate::acl::{AclPolicy, PERM_ALL, command_category_li, key_perm};
 
 /// Whether every key argument of `name` is reachable under `policy`.
 pub(crate) fn keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -> bool {
@@ -39,7 +36,11 @@ fn spec_keys_allowed(
   for key_spec in key_spec_li {
     match key_index_li(key_spec, arg_li) {
       Ok(Some(index_li)) => {
-        if !index_li.iter().all(|&idx| arg_allowed(policy, arg_li, idx)) {
+        let perm = key_perm(key_spec.flag);
+        if !index_li
+          .iter()
+          .all(|&idx| arg_allowed(policy, arg_li, idx, perm))
+        {
           return Some(false);
         }
       }
@@ -55,7 +56,10 @@ fn spec_keys_allowed(
 /// Returns `Ok(None)` when the spec depends on runtime arguments the legacy
 /// rules must resolve, and `Err(())` when the arguments are malformed or the
 /// selected position is out of range.
-fn key_index_li(key_spec: &KeySpec, arg_li: &[CmdArg<'_>]) -> Result<Option<Vec<usize>>, ()> {
+pub(crate) fn key_index_li(
+  key_spec: &KeySpec,
+  arg_li: &[CmdArg<'_>],
+) -> Result<Option<Vec<usize>>, ()> {
   let start = match key_spec.begin_search {
     KeyBeginSearch::Index { pos } => usize::try_from(pos).map_err(|_| ())?,
     KeyBeginSearch::Keyword {
@@ -159,14 +163,14 @@ fn range_index_li(
 
 /// Whether every key in the half-open argument span is allowed.
 fn span_allowed(policy: &AclPolicy, arg_li: &[CmdArg<'_>], start: usize, end: usize) -> bool {
-  (start..end.min(arg_li.len())).all(|idx| arg_allowed(policy, arg_li, idx))
+  (start..end.min(arg_li.len())).all(|idx| arg_allowed(policy, arg_li, idx, PERM_ALL))
 }
 
 /// Whether one positional argument is allowed as a key.
-fn arg_allowed(policy: &AclPolicy, arg_li: &[CmdArg<'_>], idx: usize) -> bool {
+fn arg_allowed(policy: &AclPolicy, arg_li: &[CmdArg<'_>], idx: usize, perm: u8) -> bool {
   arg_li
     .get(idx)
-    .is_none_or(|arg| policy.allows_key(arg.as_bytes()))
+    .is_none_or(|arg| policy.allows_key_access(arg.as_bytes(), perm))
 }
 
 /// Fallback key positions for a spec that depends on runtime arguments.
@@ -191,7 +195,7 @@ fn legacy_keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -
   if name.eq_ignore_ascii_case(b"MSET") || name.eq_ignore_ascii_case(b"MSETNX") {
     let mut idx = 1;
     while idx < len {
-      if !arg_allowed(policy, arg_li, idx) {
+      if !arg_allowed(policy, arg_li, idx, PERM_ALL) {
         return false;
       }
       idx = idx.saturating_add(2);
@@ -233,7 +237,7 @@ fn legacy_keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -
   {
     return json_keys_allowed(policy, name, arg_li);
   }
-  if command_category_li(name).contains(CommandCategory::KeySpace) {
+  if command_category_li(name, None).contains(anydb_valkey_proto::AclCatFlags::KEYSPACE) {
     return span_allowed(policy, arg_li, 1, 2);
   }
   true
@@ -288,7 +292,7 @@ fn json_keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -> 
     }
     let mut idx = 1_usize;
     while idx < arg_li.len() {
-      if !arg_allowed(policy, arg_li, idx) {
+      if !arg_allowed(policy, arg_li, idx, PERM_ALL) {
         return false;
       }
       idx += 3;
@@ -296,15 +300,15 @@ fn json_keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -> 
     return true;
   }
   if name.eq_ignore_ascii_case(b"JSON.DEBUG") {
-    return arg_allowed(policy, arg_li, 2);
+    return arg_allowed(policy, arg_li, 2, PERM_ALL);
   }
   if JSON_SINGLE_CMD_LI
     .iter()
     .any(|cmd| name.eq_ignore_ascii_case(cmd))
   {
-    return arg_allowed(policy, arg_li, 1);
+    return arg_allowed(policy, arg_li, 1, PERM_ALL);
   }
-  policy.allows_all_keys()
+  policy.allows_all_keys(PERM_ALL)
 }
 
 /// Parses a strict signed integer argument.

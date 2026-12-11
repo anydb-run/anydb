@@ -1,0 +1,305 @@
+//! Whole-invocation ACL evaluation with the Valkey DB/CMD/KEY/CHANNEL priority.
+
+use anydb_valkey_proto::{
+  AclCatFlags, ChannelFlags, CmdArg, CmdFlags, CommandSpec, DbIdArgs, KeySpec, KeySpecFlags,
+  command_spec,
+};
+
+use super::{
+  category::command_category_li,
+  policy::AclPolicy,
+  selector::{AclSelector, PERM_ALL, PERM_READ, PERM_WRITE},
+};
+use crate::key_meta::key_index_li;
+
+/// Dimension that denied one invocation, ordered by diagnostic priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DenyReason {
+  /// The logical database is outside the selector.
+  Db,
+  /// The command or subcommand is outside the selector.
+  Command,
+  /// One key argument is outside the selector.
+  Key,
+  /// One channel argument is outside the selector.
+  Channel,
+}
+
+impl DenyReason {
+  /// Client-visible reason string of the `ACL LOG` entry.
+  #[must_use]
+  pub(crate) const fn as_str(self) -> &'static str {
+    match self {
+      Self::Db => "database",
+      Self::Command => "command",
+      Self::Key => "key",
+      Self::Channel => "channel",
+    }
+  }
+}
+
+/// One denial together with the highest failing argument index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Deny {
+  /// Denied dimension.
+  pub(crate) reason: DenyReason,
+  /// Zero-based argument that caused the denial.
+  pub(crate) arg_idx: usize,
+}
+
+/// One parsed command invocation shared by every selector check.
+struct Invocation<'a, 'b> {
+  /// Command name.
+  name: &'a [u8],
+  /// Subcommand when the command is a container.
+  sub: Option<&'a [u8]>,
+  /// First argument after the command name.
+  first_arg: Option<&'a [u8]>,
+  /// Categories of the resolved command or subcommand.
+  categories: AclCatFlags,
+  /// Static catalogue row of the command.
+  spec: Option<&'static CommandSpec>,
+  /// Complete argument list including the command name.
+  arg_li: &'a [CmdArg<'b>],
+  /// Currently selected database.
+  db_id: u64,
+}
+
+impl AclPolicy {
+  /// Evaluates one complete command invocation against every selector.
+  ///
+  /// The selectors are OR-ed: the invocation is allowed as soon as one selector
+  /// allows the command, its keys, its channels and its databases. When every
+  /// selector denies, the highest-priority reason wins, and within one reason
+  /// the highest failing argument index is reported.
+  #[must_use]
+  pub(crate) fn check(
+    &self,
+    name: &[u8],
+    sub: Option<&[u8]>,
+    arg_li: &[CmdArg<'_>],
+    db_id: u64,
+  ) -> Option<Deny> {
+    if self.selector_li().is_empty() {
+      return None;
+    }
+    let invocation = Invocation {
+      name,
+      sub,
+      first_arg: arg_li.get(1).map(CmdArg::as_bytes),
+      categories: command_category_li(name, sub),
+      spec: command_spec(name),
+      arg_li,
+      db_id,
+    };
+    let mut worst: Option<Deny> = None;
+    for selector in self.selector_li() {
+      let deny = selector_deny(selector, &invocation)?;
+      if worst.is_none_or(|current| {
+        deny.reason > current.reason
+          || (deny.reason == current.reason && deny.arg_idx > current.arg_idx)
+      }) {
+        worst = Some(deny);
+      }
+    }
+    worst
+  }
+}
+
+/// Evaluates one selector and returns its first or highest-priority denial.
+fn selector_deny(selector: &AclSelector, invocation: &Invocation<'_, '_>) -> Option<Deny> {
+  if let Some(deny) = db_deny(selector, invocation) {
+    return Some(deny);
+  }
+  if !selector.allows_command(
+    invocation.name,
+    invocation.sub,
+    invocation.categories,
+    invocation.first_arg,
+  ) {
+    return Some(Deny {
+      reason: DenyReason::Command,
+      arg_idx: 0,
+    });
+  }
+  if let Some(spec) = invocation.spec {
+    if let Some(deny) = key_deny(selector, spec.key_spec_li, invocation.arg_li) {
+      return Some(deny);
+    }
+    if let Some(deny) = channel_deny(selector, spec.channel_spec_li, invocation.arg_li) {
+      return Some(deny);
+    }
+  }
+  None
+}
+
+/// Database-level denial of one selector.
+fn db_deny(selector: &AclSelector, invocation: &Invocation<'_, '_>) -> Option<Deny> {
+  let Some(spec) = invocation.spec else {
+    return (!selector.allows_db(invocation.db_id)).then_some(Deny {
+      reason: DenyReason::Db,
+      arg_idx: 0,
+    });
+  };
+  let has_keys = spec
+    .key_spec_li
+    .iter()
+    .any(|key| !key.flag.contains(KeySpecFlags::NOT_KEY));
+  if let Some(position_li) = db_arg_positions(spec.db_id_arg, invocation.arg_li) {
+    for pos in position_li {
+      let Some(arg) = invocation.arg_li.get(pos) else {
+        continue;
+      };
+      let Some(target) = parse_db(arg.as_bytes()) else {
+        // A malformed database argument is reported by the command handler,
+        // not by the ACL layer.
+        continue;
+      };
+      if !selector.allows_db(target) {
+        return Some(Deny {
+          reason: DenyReason::Db,
+          arg_idx: pos,
+        });
+      }
+    }
+    if has_keys && !selector.allows_db(invocation.db_id) {
+      return Some(Deny {
+        reason: DenyReason::Db,
+        arg_idx: 0,
+      });
+    }
+    return None;
+  }
+  if spec.command_flag.contains(CmdFlags::CMD_ALL_DBS) && !selector.allows_all_dbs() {
+    return Some(Deny {
+      reason: DenyReason::Db,
+      arg_idx: 0,
+    });
+  }
+  let restrict = has_keys
+    || invocation.categories.contains(AclCatFlags::KEYSPACE)
+    || invocation.categories.contains(AclCatFlags::READ)
+    || invocation.categories.contains(AclCatFlags::WRITE);
+  (restrict && !selector.allows_db(invocation.db_id)).then_some(Deny {
+    reason: DenyReason::Db,
+    arg_idx: 0,
+  })
+}
+
+/// Absolute argument positions named by a database-id declaration.
+fn db_arg_positions(db_id_arg: DbIdArgs, arg_li: &[CmdArg<'_>]) -> Option<Vec<usize>> {
+  match db_id_arg {
+    DbIdArgs::None => None,
+    DbIdArgs::Position(position_li) => {
+      Some(position_li.iter().map(|pos| usize::from(*pos)).collect())
+    }
+    DbIdArgs::Keyword { keyword, from } => {
+      let from = usize::from(from);
+      let (idx, _) = arg_li
+        .iter()
+        .enumerate()
+        .skip(from)
+        .find(|(_, arg)| arg.as_bytes().eq_ignore_ascii_case(keyword))?;
+      idx.checked_add(1).map(|pos| vec![pos])
+    }
+  }
+}
+
+/// Key-level denial of one selector.
+fn key_deny(
+  selector: &AclSelector,
+  key_spec_li: &[KeySpec],
+  arg_li: &[CmdArg<'_>],
+) -> Option<Deny> {
+  for key_spec in key_spec_li {
+    if key_spec.flag.contains(KeySpecFlags::NOT_KEY) {
+      continue;
+    }
+    let perm = key_perm(key_spec.flag);
+    if let Ok(Some(index_li)) = key_index_li(key_spec, arg_li) {
+      for idx in index_li {
+        let Some(arg) = arg_li.get(idx) else {
+          continue;
+        };
+        if !selector.allows_key_access(arg.as_bytes(), perm) {
+          return Some(Deny {
+            reason: DenyReason::Key,
+            arg_idx: idx,
+          });
+        }
+      }
+    }
+    // A runtime-dependent key range is resolved by the legacy key walker.
+  }
+  None
+}
+
+/// Channel-level denial of one selector.
+fn channel_deny(
+  selector: &AclSelector,
+  channel_spec_li: &[anydb_valkey_proto::ChannelSpec],
+  arg_li: &[CmdArg<'_>],
+) -> Option<Deny> {
+  for channel_spec in channel_spec_li {
+    let checked = ChannelFlags::PUBLISH.bits() | ChannelFlags::SUBSCRIBE.bits();
+    if channel_spec.flag.bits() & checked == 0 {
+      continue;
+    }
+    let start = usize::from(channel_spec.start);
+    let end = if channel_spec.count < 0 {
+      arg_li.len()
+    } else {
+      start.saturating_add(usize::try_from(channel_spec.count).unwrap_or_default())
+    };
+    let is_pattern = channel_spec.flag.contains(ChannelFlags::PATTERN);
+    for idx in start..end.min(arg_li.len()) {
+      let Some(arg) = arg_li.get(idx) else {
+        continue;
+      };
+      if !selector.allows_channel(arg.as_bytes(), is_pattern) {
+        return Some(Deny {
+          reason: DenyReason::Channel,
+          arg_idx: idx,
+        });
+      }
+    }
+  }
+  None
+}
+
+/// Key permission bits required by one declarative key spec.
+pub(crate) fn key_perm(flag: KeySpecFlags) -> u8 {
+  if flag.contains(KeySpecFlags::VARIABLE_FLAGS) {
+    return PERM_ALL;
+  }
+  let mut perm = 0;
+  if flag.contains(KeySpecFlags::ACCESS) {
+    perm |= PERM_READ;
+  }
+  if flag.contains(KeySpecFlags::INSERT)
+    || flag.contains(KeySpecFlags::DELETE)
+    || flag.contains(KeySpecFlags::UPDATE)
+    || flag.contains(KeySpecFlags::OW)
+    || flag.contains(KeySpecFlags::RM)
+  {
+    perm |= PERM_WRITE;
+  }
+  if perm == 0 { PERM_ALL } else { perm }
+}
+
+/// Parses a strict decimal database index.
+fn parse_db(raw: &[u8]) -> Option<u64> {
+  if raw.is_empty() {
+    return None;
+  }
+  let mut value = 0_u64;
+  for byte in raw {
+    if !byte.is_ascii_digit() {
+      return None;
+    }
+    value = value
+      .checked_mul(10)
+      .and_then(|acc| acc.checked_add(u64::from(byte - b'0')))?;
+  }
+  Some(value)
+}

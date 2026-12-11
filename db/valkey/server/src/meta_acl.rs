@@ -11,9 +11,9 @@ use hio::sync::AbortToken;
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
-  auth::{AclUserRecord, ValkeyAclUser},
+  auth::{AclRoleRecord, AclUserRecord, ValkeyAclUser},
   error::{Error, Result},
-  meta_codec::{decode_acl_user, encode_acl_user},
+  meta_codec::{decode_acl_role, decode_acl_user, encode_acl_role, encode_acl_user},
   meta_kv::{META_CAS_MAX_RETRY, SESSION_ACL_COOLDOWN_MS},
   meta_store::{AuthRefreshCtx, kv_error},
   server::ValkeyServer,
@@ -59,6 +59,7 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
       .map_err(|err| kv_error("valkey ACL scan begin failed", err))?;
     let mut cursor = begin;
     let mut record_li = Vec::new();
+    let mut role_li = Vec::new();
     while cursor < end {
       let page = txn
         .scan(&cursor, &end, 1_024)
@@ -77,22 +78,32 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
       for (_, raw) in page {
         let doc =
           AclDoc::decode(&raw).map_err(|_| Error::Protocol("corrupt valkey ACL document"))?;
-        if doc.kind != AclDocKind::User {
-          continue;
+        match doc.kind {
+          AclDocKind::User => record_li.push(decode_acl_user(
+            tenant_id,
+            tenant_name,
+            doc.name.as_str(),
+            &doc.rule_raw,
+          )?),
+          AclDocKind::Role => role_li.push(decode_acl_role(
+            tenant_name,
+            doc.name.as_str(),
+            &doc.rule_raw,
+          )?),
+          _ => continue,
         }
-        record_li.push(decode_acl_user(
-          tenant_id,
-          tenant_name,
-          doc.name.as_str(),
-          &doc.rule_raw,
-        )?);
       }
       if page_len < 1_024 {
         break;
       }
     }
     drop(txn);
+    self.auth().replace_tenant_role_li(tenant_name, role_li);
     self.auth().replace_tenant_user_li(tenant_name, record_li);
+    self
+      .auth()
+      .refresh_tenant_if_present(tenant_id, TimeoutBudget::empty())
+      .await?;
     self.acl_dirty.borrow_mut().remove(&tenant_id);
     self
       .acl_synced_gen
@@ -180,6 +191,10 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
     let updated = self
       .cas_set_acl_user(tenant_id, tenant_name, user_name, clause_li)
       .await?;
+    self
+      .auth()
+      .publish_runtime_role(&updated, tenant_id)
+      .await?;
     self.auth().upsert_user(updated);
     Ok(())
   }
@@ -211,14 +226,17 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
       return Ok(0);
     }
     self.sync_acl_if_dirty(tenant_id, tenant_name, true).await?;
-    let existing_li: Vec<&str> = name_li
+    let runtime_li: Vec<AclUserRecord> = name_li
       .iter()
-      .copied()
-      .filter(|name| self.auth().user(tenant_name, name).is_some())
+      .filter_map(|name| self.auth().user(tenant_name, name))
       .collect();
-    if existing_li.is_empty() {
+    if runtime_li.is_empty() {
       return Ok(0);
     }
+    let existing_li: Vec<&str> = runtime_li
+      .iter()
+      .map(|record| record.name.as_str())
+      .collect();
     let key_li: Vec<Vec<u8>> = existing_li
       .iter()
       .map(|name| {
@@ -266,6 +284,186 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
       .map_err(|_| Error::Protocol("valkey ACL delete count overflow"))?;
     for name in existing_li {
       let _removed = self.auth().del_user(tenant_name, name);
+    }
+    for record in runtime_li {
+      if !self
+        .auth()
+        .is_resident_role(tenant_name, record.name.as_str())
+      {
+        self
+          .auth()
+          .drop_runtime_role(tenant_id, record.role_id)
+          .await?;
+      }
+    }
+    Ok(removed)
+  }
+
+  /// Applies one runtime RBAC role with a transaction-scoped CAS.
+  async fn cas_set_acl_role(
+    &self,
+    tenant_id: TenantId,
+    tenant_name: &str,
+    role_name: &str,
+    clause_li: &[Vec<u8>],
+  ) -> Result<AclRoleRecord> {
+    let key = acl_doc_key(
+      tenant_id,
+      EngineKind::Valkey,
+      AclDocKind::Role.as_u8(),
+      role_name,
+    );
+    let client = self.control_client();
+    for attempt in 0..META_CAS_MAX_RETRY {
+      let mut txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
+        .await
+        .map_err(|err| kv_error("valkey ACL role txn begin failed", err))?;
+      let raw = txn
+        .get(&key)
+        .await
+        .map_err(|err| kv_error("valkey ACL role document read failed", err))?;
+      let existing = match raw {
+        Some(raw) => {
+          let doc =
+            AclDoc::decode(&raw).map_err(|_| Error::Protocol("corrupt valkey ACL document"))?;
+          Some(decode_acl_role(tenant_name, role_name, &doc.rule_raw)?)
+        }
+        None => None,
+      };
+      let updated =
+        self
+          .auth()
+          .preview_set_role_from(tenant_name, role_name, clause_li, existing)?;
+      let doc = acl_doc_from_role(tenant_id, &updated)?;
+      txn
+        .record_mutation_li(vec![MutationEntry::put(&key, &doc)], &key)
+        .map_err(|err| kv_error("valkey ACL role document record failed", err))?;
+      match txn.commit().await {
+        Ok(_) => return Ok(updated),
+        Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
+          cas_backoff_wait(attempt, TimeoutBudget::empty())
+            .await
+            .map_err(Error::Base)?;
+        }
+        Err(err) => return Err(kv_error("valkey ACL role document commit failed", err)),
+      }
+    }
+    Err(Error::Protocol(
+      "valkey ACL role document commit retry exhausted",
+    ))
+  }
+
+  /// Applies `ACL SETROLE` by CAS-updating the tenant role document.
+  ///
+  /// # Errors
+  ///
+  /// Returns clause validation, codec, or KV commit errors without diverging local memory.
+  pub(crate) async fn apply_acl_set_role(
+    &self,
+    tenant_id: TenantId,
+    tenant_name: &str,
+    role_name: &str,
+    clause_li: &[Vec<u8>],
+  ) -> Result<()> {
+    self.sync_acl_if_dirty(tenant_id, tenant_name, true).await?;
+    let updated = self
+      .cas_set_acl_role(tenant_id, tenant_name, role_name, clause_li)
+      .await?;
+    self.auth().upsert_role(updated);
+    Ok(())
+  }
+
+  /// Deletes a batch of runtime RBAC roles from `<prefix>_sys`.
+  ///
+  /// A role still assigned to a user is rejected before any document is
+  /// deleted, so a member never references a role that no longer exists.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Protocol`] when a role is still assigned, or a storage
+  /// error without mutating in-memory roles on a failed delete.
+  pub(crate) async fn apply_acl_del_role_li(
+    &self,
+    tenant_id: TenantId,
+    tenant_name: &str,
+    raw_name_li: &[CmdArg<'_>],
+  ) -> Result<u64> {
+    let mut name_li = Vec::with_capacity(raw_name_li.len());
+    let mut seen = HashSet::with_capacity(raw_name_li.len());
+    for raw in raw_name_li {
+      if let Ok(name) = from_utf8(raw.as_bytes())
+        && seen.insert(name)
+      {
+        name_li.push(name);
+      }
+    }
+    if name_li.is_empty() {
+      return Ok(0);
+    }
+    self.sync_acl_if_dirty(tenant_id, tenant_name, true).await?;
+    for name in &name_li {
+      if !self
+        .auth()
+        .user_name_li_with_role(tenant_name, name)
+        .is_empty()
+      {
+        return Err(Error::Protocol("ACL role is assigned to one or more users"));
+      }
+    }
+    let existing_li: Vec<&str> = name_li
+      .into_iter()
+      .filter(|name| self.auth().role(tenant_name, name).is_some())
+      .collect();
+    if existing_li.is_empty() {
+      return Ok(0);
+    }
+    let key_li: Vec<Vec<u8>> = existing_li
+      .iter()
+      .map(|name| {
+        acl_doc_key(
+          tenant_id,
+          EngineKind::Valkey,
+          AclDocKind::Role.as_u8(),
+          name,
+        )
+      })
+      .collect();
+    let mutation_li: Vec<MutationEntry> = key_li
+      .iter()
+      .map(|key| MutationEntry::delete(key))
+      .collect();
+    let primary = key_li
+      .first()
+      .ok_or(Error::Protocol("valkey ACL role delete batch is empty"))?;
+    let client = self.control_client();
+    let mut committed = false;
+    for attempt in 0..META_CAS_MAX_RETRY {
+      let mut txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
+        .await
+        .map_err(|err| kv_error("valkey ACL role delete txn begin failed", err))?;
+      txn
+        .record_mutation_li(mutation_li.clone(), primary)
+        .map_err(|err| kv_error("valkey ACL role delete record failed", err))?;
+      match txn.commit().await {
+        Ok(_) => {
+          committed = true;
+          break;
+        }
+        Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
+          cas_backoff_wait(attempt, TimeoutBudget::empty())
+            .await
+            .map_err(Error::Base)?;
+        }
+        Err(err) => return Err(kv_error("valkey ACL role delete commit failed", err)),
+      }
+    }
+    if !committed {
+      return Err(Error::Protocol("valkey ACL role delete retry exhausted"));
+    }
+    let removed = u64::try_from(existing_li.len())
+      .map_err(|_| Error::Protocol("valkey ACL role delete count overflow"))?;
+    for name in existing_li {
+      let _removed = self.auth().del_role(tenant_name, name);
     }
     Ok(removed)
   }
@@ -352,10 +550,27 @@ fn acl_doc_from_record(tenant_id: TenantId, record: &AclUserRecord) -> Result<Ve
     engine: EngineKind::Valkey,
     kind: AclDocKind::User,
     name: record.name.clone(),
-    verifier_li: record.credential.iter().cloned().collect(),
+    verifier_li: record.verifier_li.clone(),
+    selector_li: Vec::new(),
+    rbac_role_li: record.role_name_li.clone(),
+    rule_raw: encode_acl_user(tenant_id, record)?,
+    commit_ts: Tso::ZERO,
+  }
+  .encode()
+  .map_err(tenant_error)
+}
+
+/// Encodes one runtime RBAC role as its `<prefix>_sys` document row.
+fn acl_doc_from_role(tenant_id: TenantId, record: &AclRoleRecord) -> Result<Vec<u8>> {
+  AclDoc {
+    tenant_id,
+    engine: EngineKind::Valkey,
+    kind: AclDocKind::Role,
+    name: record.name.clone(),
+    verifier_li: Vec::new(),
     selector_li: Vec::new(),
     rbac_role_li: Vec::new(),
-    rule_raw: encode_acl_user(tenant_id, record)?,
+    rule_raw: encode_acl_role(record)?,
     commit_ts: Tso::ZERO,
   }
   .encode()

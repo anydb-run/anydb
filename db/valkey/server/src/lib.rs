@@ -9,8 +9,6 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod acl;
-mod acl_category;
-mod acl_host;
 mod auth;
 mod backend;
 mod bootstrap;
@@ -18,6 +16,7 @@ mod cdc_consumer;
 mod cdc_handle;
 mod command;
 mod command_acl;
+mod command_acl_cmd;
 mod command_admin;
 mod command_bitmap;
 mod command_geo_hll;
@@ -63,7 +62,6 @@ mod txn_command;
 mod wire;
 
 pub use acl::{ACL_FLAG_ALLOW, ACL_FLAG_DB, AclPolicy};
-pub use acl_category::CommandCategory;
 pub use auth::{
   AclUserRecord, ValkeyAclUser, ValkeyAuth, ValkeyAuthPlane, ValkeyTenantStore, constant_time_eq,
   sha256,

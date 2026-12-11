@@ -12,6 +12,7 @@ use anydb_valkey_store::ValkeyType;
 use ihash::HashMap;
 
 use crate::{
+  auth::ValkeyAuthPlane,
   backend::{TenantLuaState, TiKvClient, ValkeyBackend},
   cdc_consumer::PhysScope,
   error::Result,
@@ -40,6 +41,8 @@ pub struct ValkeyCdcHandle<B: KvClient + 'static = TiKvClient> {
   pub(crate) acl_dirty: Rc<RefCell<ihash::HashSet<TenantId>>>,
   /// Generation bumped by every feed reconnect.
   pub(crate) acl_resync_gen: Rc<Cell<u64>>,
+  /// Authoritative ACL cache used to revalidate role members.
+  pub(crate) auth: Rc<ValkeyAuthPlane<B>>,
   pub(crate) node_id: u64,
   pub(crate) core_id: u32,
 }
@@ -143,10 +146,23 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
   /// blocked queues with the kind implied by its persisted container type.
   pub fn apply_cdc_change(&self, change: &CdcChange) -> Result<usize> {
     let key = change.key.as_slice();
-    if let Some((tenant_id, engine, ..)) = anydb_tenant::parse_acl_doc_key(key)
+    if let Some((tenant_id, engine, kind, name)) = anydb_tenant::parse_acl_doc_key(key)
       && engine == EngineKind::Valkey
     {
       self.acl_dirty.borrow_mut().insert(tenant_id);
+      match anydb_tenant::AclDocKind::from_u8(kind) {
+        Some(anydb_tenant::AclDocKind::User) => {
+          let _killed = self.active.kill_user_in_tenant(tenant_id, name);
+        }
+        Some(anydb_tenant::AclDocKind::Role) => {
+          if let Some(tenant_name) = self.auth.tenant_name_of(tenant_id) {
+            for user in self.auth.user_name_li_with_role(&tenant_name, name) {
+              let _killed = self.active.kill_user_in_tenant(tenant_id, &user);
+            }
+          }
+        }
+        _ => {}
+      }
       return Ok(1);
     }
     if key.starts_with(anydb_valkey_store::SYS_VALKEY_DB_MAP) {
