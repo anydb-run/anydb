@@ -180,16 +180,30 @@ impl PartialEq for HeapItem {
   }
 }
 
+/// One selected row of a retained column batch.
+#[derive(Debug, Clone, Copy)]
+struct RowHandle {
+  chunk: u32,
+  row: u32,
+}
+
+/// One row retained in memory together with its extracted sort key.
+struct SortEntry {
+  handle: RowHandle,
+  key: DataRow,
+}
+
 /// One row retained by a bounded top-N heap; the greatest row is evicted.
 struct TopItem {
-  row: DataRow,
+  handle: RowHandle,
+  key: DataRow,
   key_li: Rc<[SortKeySpec]>,
   byte: usize,
 }
 
 impl Ord for TopItem {
   fn cmp(&self, other: &Self) -> Ordering {
-    cmp_row(&self.row, &other.row, &self.key_li)
+    cmp_row(&self.key, &other.key, &self.key_li)
   }
 }
 
@@ -220,7 +234,8 @@ pub struct SortedExec<B: KvClient = TiKvClient> {
   spill: Option<SpillManager<SpillBackend>>,
   work_mem: usize,
   initialized: bool,
-  mem_row_li: Vec<DataRow>,
+  mem_chunk_li: Vec<DataChunk>,
+  mem_entry_li: Vec<SortEntry>,
   mem_cursor: usize,
   reader_li: Vec<SpillRunReader<SpillBackend>>,
   heap: BinaryHeap<HeapItem>,
@@ -238,7 +253,8 @@ impl<B: KvClient> SortedExec<B> {
       spill: None,
       work_mem: 8 * 1024 * 1024,
       initialized: false,
-      mem_row_li: Vec::new(),
+      mem_chunk_li: Vec::new(),
+      mem_entry_li: Vec::new(),
       mem_cursor: 0,
       reader_li: Vec::new(),
       heap: BinaryHeap::new(),
@@ -307,23 +323,32 @@ impl<B: KvClient> SortedExec<B> {
       let mut top_byte = 0usize;
       while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
         ctx.checkpoint().await?;
-        for row in chunk.row_iter() {
-          let byte = estimate_row_byte(&row);
+        let chunk_idx =
+          u32::try_from(self.mem_chunk_li.len()).map_err(|_| Error::WorkMemExceeded)?;
+        for row in 0..chunk.row_len() {
+          let key = key_row_of(&chunk, row, &self.key_li)?;
+          let byte = estimate_row_byte(&key).saturating_add(size_of::<RowHandle>());
+          let handle = RowHandle {
+            chunk: chunk_idx,
+            row: u32::try_from(row).map_err(|_| Error::WorkMemExceeded)?,
+          };
           if top.len() < limit {
             top.push(TopItem {
-              row,
+              handle,
+              key,
               key_li: Rc::clone(&key_li),
               byte,
             });
             top_byte = top_byte.saturating_add(byte);
           } else if let Some(greatest) = top.peek()
-            && cmp_row(&row, &greatest.row, &key_li) == Ordering::Less
+            && cmp_row(&key, &greatest.key, &key_li) == Ordering::Less
           {
             if let Some(evicted) = top.pop() {
               top_byte = top_byte.saturating_sub(evicted.byte);
             }
             top.push(TopItem {
-              row,
+              handle,
+              key,
               key_li: Rc::clone(&key_li),
               byte,
             });
@@ -331,10 +356,17 @@ impl<B: KvClient> SortedExec<B> {
           }
           ensure_work_mem(top_byte, work_mem)?;
         }
+        self.mem_chunk_li.push(chunk);
       }
-      let mut row_li: Vec<DataRow> = top.drain().map(|item| item.row).collect();
-      sort_row_li(&mut row_li, &self.key_li);
-      self.mem_row_li = row_li;
+      let mut entry_li: Vec<SortEntry> = top
+        .drain()
+        .map(|item| SortEntry {
+          handle: item.handle,
+          key: item.key,
+        })
+        .collect();
+      sort_entry_li(&mut entry_li, &self.key_li);
+      self.mem_entry_li = entry_li;
       self.initialized = true;
       return Ok(());
     }
@@ -342,51 +374,62 @@ impl<B: KvClient> SortedExec<B> {
     // The spill device is opened lazily: a data set that fits in `work_mem`
     // must sort entirely in memory even when no spill directory is configured.
     let mut manager = self.spill.take();
-    let mut pending: Vec<DataRow> = Vec::new();
+    let mut chunk_li: Vec<DataChunk> = Vec::new();
+    let mut entry_li: Vec<SortEntry> = Vec::new();
     let mut pending_byte = 0usize;
     while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
       ctx.checkpoint().await?;
-      for row in chunk.row_iter() {
-        pending_byte = pending_byte.saturating_add(estimate_row_byte(&row));
-        pending.push(row);
-        if pending_byte > run_budget {
-          if manager.is_none() {
-            manager = Some(context_spill(ctx)?);
-          }
-          let manager = manager.as_mut().ok_or(Error::WorkMemExceeded)?;
-          sort_row_li(&mut pending, &self.key_li);
-          self.flush_run(manager, take(&mut pending), ctx).await?;
-          pending_byte = 0;
+      let chunk_idx = u32::try_from(chunk_li.len()).map_err(|_| Error::WorkMemExceeded)?;
+      for row in 0..chunk.row_len() {
+        let key = key_row_of(&chunk, row, &self.key_li)?;
+        pending_byte = pending_byte.saturating_add(
+          estimate_row_byte(&key).saturating_add(size_of::<SortEntry>()),
+        );
+        entry_li.push(SortEntry {
+          handle: RowHandle {
+            chunk: chunk_idx,
+            row: u32::try_from(row).map_err(|_| Error::WorkMemExceeded)?,
+          },
+          key,
+        });
+      }
+      chunk_li.push(chunk);
+      if pending_byte > run_budget {
+        if manager.is_none() {
+          manager = Some(context_spill(ctx)?);
         }
+        let manager = manager.as_mut().ok_or(Error::WorkMemExceeded)?;
+        sort_entry_li(&mut entry_li, &self.key_li);
+        let out_chunk = gather_chunk(&self.out_ty, &chunk_li, &entry_li)?;
+        manager
+          .write_run(0, &out_chunk, self.run_filter(), ctx)
+          .await?;
+        chunk_li.clear();
+        entry_li.clear();
+        pending_byte = 0;
       }
     }
-    sort_row_li(&mut pending, &self.key_li);
+    sort_entry_li(&mut entry_li, &self.key_li);
     let Some(mut manager) = manager else {
-      self.mem_row_li = pending;
+      self.mem_chunk_li = chunk_li;
+      self.mem_entry_li = entry_li;
       self.initialized = true;
       return Ok(());
     };
     if manager.run_cnt() == 0 {
-      self.mem_row_li = pending;
+      self.mem_chunk_li = chunk_li;
+      self.mem_entry_li = entry_li;
       self.initialized = true;
       return Ok(());
     }
-    if !pending.is_empty() {
-      self.flush_run(&mut manager, pending, ctx).await?;
+    if !entry_li.is_empty() {
+      let out_chunk = gather_chunk(&self.out_ty, &chunk_li, &entry_li)?;
+      manager
+        .write_run(0, &out_chunk, self.run_filter(), ctx)
+        .await?;
     }
     self.start_merge(manager, ctx).await?;
     self.initialized = true;
-    Ok(())
-  }
-
-  async fn flush_run<D: SqlDialect, P: SysViewHostSpi>(
-    &self,
-    manager: &mut SpillManager<SpillBackend>,
-    row_li: Vec<DataRow>,
-    ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<()> {
-    let chunk = DataChunk::from_row_iter(self.out_ty.clone(), row_li)?;
-    manager.write_run(0, &chunk, self.run_filter(), ctx).await?;
     Ok(())
   }
 
@@ -422,7 +465,8 @@ impl<B: KvClient> SortedExec<B> {
   pub fn reset(&mut self) -> Result<()> {
     self.input.reset()?;
     self.initialized = false;
-    self.mem_row_li.clear();
+    self.mem_chunk_li.clear();
+    self.mem_entry_li.clear();
     self.mem_cursor = 0;
     self.reader_li.clear();
     self.heap.clear();
@@ -437,11 +481,18 @@ impl<B: KvClient> SortedExec<B> {
       self.initialize(ctx).await?;
     }
     ctx.checkpoint().await?;
-    if !self.mem_row_li.is_empty() {
-      let Some(row_li) = take_row_slice(&mut self.mem_row_li, &mut self.mem_cursor) else {
-        return Ok(None);
-      };
-      return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?));
+    if self.mem_cursor < self.mem_entry_li.len() {
+      let end = self
+        .mem_cursor
+        .saturating_add(DEFAULT_CHUNK_ROW_CNT)
+        .min(self.mem_entry_li.len());
+      let chunk = gather_chunk(
+        &self.out_ty,
+        &self.mem_chunk_li,
+        &self.mem_entry_li[self.mem_cursor..end],
+      )?;
+      self.mem_cursor = end;
+      return Ok(Some(chunk));
     }
     let mut row_li = Vec::with_capacity(DEFAULT_CHUNK_ROW_CNT);
     while row_li.len() < DEFAULT_CHUNK_ROW_CNT {
@@ -463,7 +514,10 @@ impl<B: KvClient> SortedExec<B> {
     if row_li.is_empty() {
       return Ok(None);
     }
-    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
+    Ok(Some(DataChunk::from_owned_row_li(
+      self.out_ty.clone(),
+      row_li,
+    )?))
   }
 }
 
@@ -495,8 +549,54 @@ fn estimate_row_byte(row: &[OwnedDatum]) -> usize {
   base.saturating_add(heap)
 }
 
-fn sort_row_li(row_li: &mut [DataRow], key_li: &[SortKeySpec]) {
-  row_li.sort_by(|left, right| cmp_row(left, right, key_li));
+fn sort_entry_li(entry_li: &mut [SortEntry], key_li: &[SortKeySpec]) {
+  entry_li.sort_by(|left, right| cmp_row(&left.key, &right.key, key_li));
+}
+
+/// Extracts the sort key of one selected row into a key-aligned value list.
+///
+/// The returned row places every key at its column slot, so the existing
+/// [`cmp_row`] comparator applies without cloning the remaining columns.
+fn key_row_of(
+  chunk: &DataChunk,
+  row: usize,
+  key_li: &[SortKeySpec],
+) -> Result<DataRow> {
+  let width = key_li
+    .iter()
+    .map(|key| key.col)
+    .max()
+    .map_or(0, |col| col.saturating_add(1));
+  let mut out = vec![OwnedDatum::Null; width];
+  for key in key_li {
+    if let Some(value) = chunk.owned(row, key.col)
+      && let Some(slot) = out.get_mut(key.col)
+    {
+      *slot = value;
+    }
+  }
+  Ok(out)
+}
+
+/// Gathers the retained rows at `entry_li` into output lanes.
+fn gather_chunk(
+  out_ty: &[SqlType],
+  chunk_li: &[DataChunk],
+  entry_li: &[SortEntry],
+) -> Result<DataChunk> {
+  let mut out = DataChunk::with_lane_capacity(out_ty.to_vec(), entry_li.len());
+  for entry in entry_li {
+    let chunk = chunk_li
+      .get(entry.handle.chunk as usize)
+      .ok_or(Error::RowWidth)?;
+    let row = entry.handle.row as usize;
+    for col in 0..out_ty.len() {
+      let value = chunk.datum(row, col).ok_or(Error::RowWidth)?;
+      out.push_cell(col, value)?;
+    }
+  }
+  out.finish_row_cnt(entry_li.len());
+  Ok(out)
 }
 
 /// Join kind of the executor.
@@ -543,7 +643,8 @@ pub struct HashJoinExec<B: KvClient = TiKvClient> {
   residual: Option<Box<Predicate>>,
   collation_is_binary: bool,
   work_mem: usize,
-  build_row_li: Vec<DataRow>,
+  build_chunk_li: Vec<DataChunk>,
+  build_handle_li: Vec<RowHandle>,
   bucket_head: HashMap<u64, (u32, u32)>,
   bucket_next: Vec<u32>,
   filter: Option<Box<RuntimeFilter>>,

@@ -199,6 +199,17 @@ impl ColumnVec {
     }
   }
 
+  /// Checks that `extra` variable-width bytes fit the lane without mutation.
+  ///
+  /// Fixed-width lanes always accept another value, so only byte-backed lanes
+  /// can reject the append.
+  pub fn check_push_byte(&self, extra: usize) -> Result<()> {
+    match self {
+      Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.check_push(extra),
+      _ => Ok(()),
+    }
+  }
+
   /// Appends one value, encoding SQL `NULL` in the null bitmap.
   pub fn push_datum(&mut self, value: Datum<'_>) -> Result<()> {
     if value.is_null() {
@@ -474,7 +485,7 @@ impl ColumnVec {
   }
 }
 
-/// Owns a `String` copy of one UTF-8 text value.
+/// Owns one UTF-8 text value; short strings stay inline in `LocalHipStr`.
 fn text_owned(raw: &[u8]) -> Option<LocalHipStr<'static>> {
   let text = from_utf8(raw).ok()?;
   Some(LocalHipStr::from(text))

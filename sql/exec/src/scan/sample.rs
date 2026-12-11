@@ -116,8 +116,9 @@ impl<B: KvClient> TableSampleExec<B> {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     self.initialize();
-    let mut row_li = Vec::new();
-    while row_li.len() < DEFAULT_CHUNK_ROW_CNT && self.range_index < self.range_li.len() {
+    let mut chunk = DataChunk::with_lane_capacity(self.out_ty.clone(), DEFAULT_CHUNK_ROW_CNT);
+    let mut row_cnt = 0usize;
+    while row_cnt < DEFAULT_CHUNK_ROW_CNT && self.range_index < self.range_li.len() {
       ctx.checkpoint().await?;
       let Some((_, end)) = self.range_li.get(self.range_index).cloned() else {
         break;
@@ -165,8 +166,9 @@ impl<B: KvClient> TableSampleExec<B> {
         {
           continue;
         }
-        row_li.push(row);
-        if row_li.len() >= DEFAULT_CHUNK_ROW_CNT {
+        chunk.push_owned_li(&row)?;
+        row_cnt = row_cnt.saturating_add(1);
+        if row_cnt >= DEFAULT_CHUNK_ROW_CNT {
           break;
         }
       }
@@ -183,10 +185,11 @@ impl<B: KvClient> TableSampleExec<B> {
         }
       }
     }
-    if row_li.is_empty() {
+    if row_cnt == 0 {
       return Ok(None);
     }
-    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
+    chunk.finish_row_cnt(row_cnt);
+    Ok(Some(chunk))
   }
 
   fn advance_range(&mut self) {
@@ -304,7 +307,10 @@ impl SysScanExec {
       self.handle = None;
       return Ok(None);
     }
-    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
+    Ok(Some(DataChunk::from_owned_row_li(
+      self.out_ty.clone(),
+      row_li,
+    )?))
   }
 }
 
@@ -347,7 +353,7 @@ pub struct TableScanExec<B: KvClient = TiKvClient> {
   reverse: bool,
   limit: u32,
   emitted: usize,
-  pending: VecDeque<DataRow>,
+  pending: DataChunk,
   page_cursor: Option<Vec<u8>>,
   /// Effective projection of every partition child, keyed by logical table id.
   proj_cache: HashMap<TableId, Rc<[ColId]>>,

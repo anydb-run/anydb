@@ -323,6 +323,90 @@ fn byte_len_counts_lane_storage() -> TestResult {
 }
 
 #[test]
+fn selection_accessor_reports_physical_layout() -> TestResult {
+  let mut chunk = chunk()?;
+  assert_eq!(chunk.physical_row_len(), 3);
+  assert_eq!(chunk.sel_row_li(), None);
+  chunk.select_mask(&[0b101])?;
+  assert_eq!(chunk.physical_row_len(), 3);
+  assert_eq!(chunk.sel_row_li(), Some([0u32, 2].as_slice()));
+  Ok(())
+}
+
+#[test]
+fn set_col_ty_rejects_width_and_type_mismatch() -> TestResult {
+  let mut chunk = DataChunk::from_column(vec![SqlType::Int8], vec![vec![OwnedDatum::Int8(1)]])?;
+  assert!(
+    chunk
+      .set_col_ty(vec![SqlType::Int8, SqlType::Int8])
+      .is_err()
+  );
+  assert!(chunk.set_col_ty(vec![SqlType::Text]).is_err());
+  chunk.set_col_ty(vec![SqlType::Int8])?;
+  assert_eq!(chunk.col_ty(), [SqlType::Int8]);
+  Ok(())
+}
+
+/// One compact lane fixture: declared type, two values and the element width.
+type LaneCase = (SqlType, Vec<OwnedDatum>, usize);
+
+#[test]
+fn compact_lane_round_trip_and_size() -> TestResult {
+  let case_li: Vec<LaneCase> = vec![
+    (
+      SqlType::Int1,
+      vec![OwnedDatum::Int1(-3), OwnedDatum::Int1(7)],
+      size_of::<i8>(),
+    ),
+    (
+      SqlType::Uint1,
+      vec![OwnedDatum::Uint1(0), OwnedDatum::Uint1(255)],
+      size_of::<u8>(),
+    ),
+    (
+      SqlType::Uint2,
+      vec![OwnedDatum::Uint2(1), OwnedDatum::Uint2(65_535)],
+      size_of::<u16>(),
+    ),
+    (
+      SqlType::Uint4,
+      vec![OwnedDatum::Uint4(2), OwnedDatum::Uint4(u32::MAX)],
+      size_of::<u32>(),
+    ),
+    (
+      SqlType::Uint8,
+      vec![OwnedDatum::Uint8(3), OwnedDatum::Uint8(u64::MAX)],
+      size_of::<u64>(),
+    ),
+    (
+      SqlType::Time,
+      vec![OwnedDatum::Time(1_000), OwnedDatum::Time(2_000)],
+      size_of::<i64>(),
+    ),
+    (
+      SqlType::Uuid,
+      vec![
+        OwnedDatum::Uuid(uuid::Uuid::from_u128(1)),
+        OwnedDatum::Uuid(uuid::Uuid::from_u128(2)),
+      ],
+      size_of::<uuid::Uuid>(),
+    ),
+    (
+      SqlType::Oid,
+      vec![OwnedDatum::Oid(10), OwnedDatum::Oid(20)],
+      size_of::<u32>(),
+    ),
+  ];
+  for (ty, value_li, width) in case_li {
+    let chunk = DataChunk::from_column(vec![ty], vec![value_li.clone()])?;
+    assert_eq!(chunk.owned(0, 0), Some(value_li[0].clone()));
+    assert_eq!(chunk.owned(1, 0), Some(value_li[1].clone()));
+    assert_eq!(chunk.byte_len(), width.saturating_mul(2), "lane {ty:?}");
+  }
+  Ok(())
+}
+
+#[test]
 fn copr_projection_writes_compact_lane() -> TestResult {
   let mut batch = CoprBatch::with_col_cnt(2);
   batch.value_li = vec![

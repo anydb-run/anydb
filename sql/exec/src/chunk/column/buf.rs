@@ -2,7 +2,7 @@
 //!
 //! Every buffer keeps one contiguous value array plus a compact null bitmap.
 
-use core::mem::{replace, size_of, take};
+use core::mem::{replace, size_of};
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType};
 
@@ -254,21 +254,23 @@ impl ByteBuf {
   pub(crate) fn take_front(&mut self, at: usize) -> Result<Self> {
     let at = at.min(self.len());
     let byte = self.off_li.get(at).copied().unwrap_or(0) as usize;
-    let tail_buf = self.buf_li.split_off(byte);
-    let head_buf = replace(&mut self.buf_li, tail_buf);
-    let old_off_li = take(&mut self.off_li);
-    let head_off_li = old_off_li.get(..=at).ok_or(Error::ChunkOverflow)?.to_vec();
     let byte_u32 = u32::try_from(byte).map_err(|_| Error::ChunkOverflow)?;
-    let mut rest_off_li = Vec::with_capacity(old_off_li.len().saturating_sub(at));
-    for value in old_off_li.get(at..).unwrap_or(&[]) {
+    let head_off_li = self.off_li.get(..=at).ok_or(Error::ChunkOverflow)?.to_vec();
+    let mut rest_off_li = Vec::with_capacity(self.off_li.len().saturating_sub(at));
+    // Validate every shifted offset before mutating the buffer, so a rejected
+    // split leaves the lane unchanged for the caller to recover.
+    for value in self.off_li.get(at..).unwrap_or(&[]) {
       rest_off_li.push(value.checked_sub(byte_u32).ok_or(Error::ChunkOverflow)?);
     }
+    let tail_buf = self.buf_li.split_off(byte);
+    let head_buf = replace(&mut self.buf_li, tail_buf);
     self.off_li = rest_off_li;
+    let null = self.null.take_front(at);
     Ok(Self {
       ty: self.ty,
       buf_li: head_buf,
       off_li: head_off_li,
-      null: self.null.take_front(at),
+      null,
     })
   }
 

@@ -341,7 +341,13 @@ impl<B: KvClient> CteExec<B> {
       };
       let mut row_li = Vec::new();
       while let Some(chunk) = next_boxed(inner, ctx).await? {
-        row_li.extend(chunk.row_iter());
+        for row in 0..chunk.row_len() {
+          let mut value_li = Vec::with_capacity(chunk.col_len());
+          for col in 0..chunk.col_len() {
+            value_li.push(chunk.owned(row, col).unwrap_or(OwnedDatum::Null));
+          }
+          row_li.push(value_li);
+        }
       }
       *self.state.borrow_mut() = Some(row_li);
     }
@@ -354,7 +360,7 @@ impl<B: KvClient> CteExec<B> {
     }
     let out_li = row_li[self.cursor..].to_vec();
     self.cursor = row_li.len();
-    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), out_li)?))
+    Ok(Some(DataChunk::from_owned_row_li(self.out_ty.clone(), out_li)?))
   }
 
   /// Replays the materialized rows from the start.
@@ -423,15 +429,12 @@ impl ValuesExec {
         }
         row_li.push(out);
       }
-      return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?));
+      return Ok(Some(DataChunk::from_owned_row_li(self.out_ty.clone(), row_li)?));
     }
     if self.row_li.is_empty() {
       return Ok(None);
     }
-    Ok(Some(DataChunk::from_row_iter(
-      self.out_ty.clone(),
-      self.row_li.clone(),
-    )?))
+    Ok(Some(DataChunk::from_owned_row_li(self.out_ty.clone(), self.row_li.clone())?))
   }
 
   /// Restarts the operator from its first row.
@@ -476,12 +479,30 @@ impl<B: KvClient> FilterExec<B> {
         return Ok(None);
       };
       let row_cnt = chunk.row_len();
+      let needs_row = self.pred.needs_row();
+      let mut datum_li = Vec::with_capacity(chunk.col_len());
       let mut value_li = vec![OwnedDatum::Null; chunk.col_len()];
       let mut mask = vec![0u64; row_cnt.div_ceil(64)];
       let mut kept = 0usize;
       for row in 0..row_cnt {
-        chunk.fill_row(row, &mut value_li);
-        if eval_row_async(ctx, |ctx| self.pred.matches_in(&value_li, ctx)).await? {
+        let matched = if needs_row {
+          value_li.fill(OwnedDatum::Null);
+          for col in 0..value_li.len() {
+            if let Some(value) = chunk.owned(row, col)
+              && let Some(slot) = value_li.get_mut(col)
+            {
+              *slot = value;
+            }
+          }
+          eval_row_async(ctx, |ctx| self.pred.matches_in(&value_li, ctx)).await?
+        } else {
+          chunk.datum_li_into(row, &mut datum_li)?;
+          eval_row_async(ctx, |ctx| {
+            self.pred.holds_with_col_li_in(&[], &datum_li, ctx)
+          })
+          .await?
+        };
+        if matched {
           if let Some(word) = mask.get_mut(row / 64) {
             *word |= 1_u64 << (row % 64);
           }
@@ -516,131 +537,6 @@ impl<B: KvClient> ExecutorMeta for FilterExec<B> {
   }
 }
 
-/// One materialized projection column.
-enum ProjectColumn {
-  /// A scalar value repeated across every expanded row.
-  Scalar(OwnedDatum),
-  /// Elements of a set-returning expression.
-  Spread(Vec<OwnedDatum>),
-}
-
-/// Decomposes one unnested array datum into its elements.
-///
-/// SQL `NULL` and non-array values produce no rows, matching PostgreSQL's
-/// `unnest` on a null array.
-pub fn unnest_item_li(value: OwnedDatum) -> Vec<OwnedDatum> {
-  match value {
-    OwnedDatum::Array(arr) => {
-      let view = arr.as_ref();
-      (0..view.len())
-        .map(|idx| view.get_owned(idx).unwrap_or(OwnedDatum::Null))
-        .collect()
-    }
-    _ => Vec::new(),
-  }
-}
-
-/// Projection.
-pub struct ProjectExec<B: KvClient = TiKvClient> {
-  out_ty: Vec<SqlType>,
-  input: Box<PhysExec<B>>,
-  item_li: Vec<ScalarExpr>,
-  has_unnest: bool,
-}
-
-impl<B: KvClient> ProjectExec<B> {
-  /// Creates the operator.
-  pub fn new(input: Box<PhysExec<B>>, item_li: Vec<ScalarExpr>, out_ty: Vec<SqlType>) -> Self {
-    let has_unnest = item_li.iter().any(|item| item.unnest_arg().is_some());
-    Self {
-      out_ty,
-      input,
-      item_li,
-      has_unnest,
-    }
-  }
-
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
-    &mut self,
-    ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<Option<DataChunk>> {
-    ctx.checkpoint().await?;
-    let Some(chunk) = next_boxed(&mut self.input, ctx).await? else {
-      return Ok(None);
-    };
-    let mut out = DataChunk::new(self.out_ty.clone());
-    let mut out_row = vec![OwnedDatum::Null; self.out_ty.len()];
-    let mut value_li = vec![OwnedDatum::Null; chunk.col_len()];
-    let mut emitted = 0usize;
-    for row in 0..chunk.row_len() {
-      chunk.fill_row(row, &mut value_li);
-      out_row.fill(OwnedDatum::Null);
-      if !self.has_unnest {
-        for (col, item) in self.item_li.iter().enumerate() {
-          let value = eval_row_async(ctx, |ctx| item.eval_in(&value_li, ctx)).await?;
-          if let Some(slot) = out_row.get_mut(col) {
-            *slot = value;
-          }
-        }
-        if self.out_ty.is_empty() {
-          emitted = emitted.saturating_add(1);
-        } else {
-          out.push_owned_li(&out_row)?;
-        }
-        continue;
-      }
-      let mut column_li = Vec::with_capacity(self.item_li.len());
-      let mut spread_cnt = 0usize;
-      for item in &self.item_li {
-        let value = match item.unnest_arg() {
-          Some(inner) => eval_row_async(ctx, |ctx| inner.eval_in(&value_li, ctx)).await?,
-          None => eval_row_async(ctx, |ctx| item.eval_in(&value_li, ctx)).await?,
-        };
-        if item.unnest_arg().is_some() {
-          let item_li = unnest_item_li(value);
-          spread_cnt = spread_cnt.max(item_li.len());
-          column_li.push(ProjectColumn::Spread(item_li));
-        } else {
-          column_li.push(ProjectColumn::Scalar(value));
-        }
-      }
-      for index in 0..spread_cnt {
-        out_row.fill(OwnedDatum::Null);
-        for (slot, column) in out_row.iter_mut().zip(&column_li) {
-          *slot = match column {
-            ProjectColumn::Scalar(value) => value.clone(),
-            ProjectColumn::Spread(item_li) => {
-              item_li.get(index).cloned().unwrap_or(OwnedDatum::Null)
-            }
-          };
-        }
-        if self.out_ty.is_empty() {
-          emitted = emitted.saturating_add(1);
-        } else {
-          out.push_owned_li(&out_row)?;
-        }
-      }
-    }
-    if self.out_ty.is_empty() {
-      return Ok(Some(DataChunk::with_row_cnt(Vec::new(), emitted)?));
-    }
-    Ok(Some(out))
-  }
-
-  /// Restarts the input scan.
-  pub fn reset(&mut self) -> Result<()> {
-    self.input.reset()
-  }
-}
-
-impl<B: KvClient> ExecutorMeta for ProjectExec<B> {
-  fn name(&self) -> &'static str {
-    "Project"
-  }
-  fn out_ty(&self) -> &[SqlType] {
-    &self.out_ty
-  }
-}
 
 /// Row limit with an optional offset.
 pub struct LimitExec<B: KvClient = TiKvClient> {

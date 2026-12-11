@@ -281,7 +281,13 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
         .await
         .map_err(exec_diag)?
       {
-        row_li.extend(chunk.row_iter());
+        for row in 0..chunk.row_len() {
+          let mut value_li = Vec::with_capacity(chunk.col_len());
+          for col in 0..chunk.col_len() {
+            value_li.push(chunk.owned(row, col).unwrap_or(OwnedDatum::Null));
+          }
+          row_li.push(value_li);
+        }
       }
       drop(exec);
       drop(exec_ctx);

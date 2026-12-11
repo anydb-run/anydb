@@ -19,7 +19,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{ColId, OwnedDatum, SqlArray, SqlDecimal, SqlType};
+use anydb_base::{ColId, Datum, OwnedDatum, SqlArray, SqlDecimal, SqlType};
 use anydb_index::Handle;
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_plan::SubqueryKind;
@@ -37,7 +37,7 @@ use crate::{
     new_group_state,
   },
   analyze::AnalyzeExec,
-  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem, take_row_slice},
+  chunk::{ColumnVec, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem, take_row_slice},
   context::ExecContext,
   copy::CopyToExec,
   dml::{DeleteExec, DmlHostSpi, InsertExec, MergeExec, UpdateExec},
@@ -45,7 +45,9 @@ use crate::{
   eval::{OuterRowCell, SubqueryCell, SysViewHostSpi, eval_row_async},
   expr::{Predicate, ScalarExpr, cmp_datum},
   hierarchy::HierarchyExec,
-  runtime_filter::{RuntimeFilter, canonical_encode, canonical_encode_into},
+  runtime_filter::{
+    RuntimeFilter, canonical_encode, canonical_encode_datum_into, canonical_encode_into,
+  },
   scan::{ScanExec, encode_pk_handle_ordered},
   sequence::SequenceExec,
   spill::{RunFilterKind, SpillBackend, SpillManager, SpillRunReader, context_spill},
@@ -54,6 +56,8 @@ use crate::{
 };
 
 include!("operator/pipeline.rs");
+
+include!("operator/project.rs");
 
 include!("operator/distinct.rs");
 

@@ -459,15 +459,21 @@ pub fn copr_chunk_of(
   let mut row_cnt = 0usize;
   for row in batch.row_li_iter() {
     for (index, ty) in out_ty.iter().enumerate() {
-      let value = match row.col_li.get(index) {
-        Some(value) => copr_value(value, *ty)?,
-        None => default_li
-          .get(index)
-          .and_then(Option::as_ref)
-          .cloned()
-          .unwrap_or(OwnedDatum::Null),
-      };
-      chunk.push_cell(index, value.as_datum())?;
+      match row.col_li.get(index) {
+        Some(value) => {
+          let value = copr_value(value, *ty)?;
+          chunk.push_cell(index, value.as_datum())?;
+        }
+        None => {
+          // Borrow the catalog default straight from the schema instead of
+          // cloning an owning datum only for `push_cell` to copy it again.
+          let value = default_li
+            .get(index)
+            .and_then(Option::as_ref)
+            .map_or(Datum::Null, OwnedDatum::as_datum);
+          chunk.push_cell(index, value)?;
+        }
+      }
     }
     row_cnt = row_cnt.saturating_add(1);
   }

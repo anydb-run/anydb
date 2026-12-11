@@ -195,7 +195,7 @@ impl<B: KvClient> HashJoinExec<B> {
           self.grace_join_probe(&probe_row, &mut out, ctx).await?;
         }
         if !out.is_empty() {
-          return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), out)?));
+          return Ok(Some(DataChunk::from_owned_row_li(self.out_ty.clone(), out)?));
         }
         if matches!(self.kind, JoinKind::Right | JoinKind::Full)
           && self.grace_state.grace_emit_build_idx < self.grace_state.grace_build_row_li.len()
@@ -215,7 +215,7 @@ impl<B: KvClient> HashJoinExec<B> {
             }
           }
           if !out.is_empty() {
-            return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), out)?));
+            return Ok(Some(DataChunk::from_owned_row_li(self.out_ty.clone(), out)?));
           }
         }
         self.grace_finish_part();
@@ -478,7 +478,7 @@ impl<B: KvClient> HashJoinExec<B> {
     let Some(row_li) = take_row_slice(&mut self.grace_state.grace_out_li, &mut self.grace_state.grace_out_cursor) else {
       return Ok(None);
     };
-    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
+    Ok(Some(DataChunk::from_owned_row_li(self.out_ty.clone(), row_li)?))
   }
 
   fn grace_finish_part(&mut self) {

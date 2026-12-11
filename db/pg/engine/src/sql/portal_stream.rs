@@ -14,7 +14,7 @@ use super::{
 
 /// Outcome of pulling one batch from a [`PortalStream<B>`].
 pub(super) struct StreamPull {
-  pub(super) row_li: Vec<Vec<OwnedDatum>>,
+  pub(super) chunk_li: Vec<DataChunk>,
   pub(super) suspended: bool,
 }
 
@@ -233,7 +233,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if resume {
       stream.exec_ctx.resume(limit);
     }
-    let mut row_li = Vec::new();
+    let mut chunk_li = Vec::new();
     let cancel_tok = self.cancel_token();
     loop {
       let chunk_res = match &cancel_tok {
@@ -254,7 +254,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         None => pull_portal_fut(&mut stream.exec, &mut stream.exec_ctx).await,
       };
       match chunk_res {
-        Ok(Some(chunk)) => row_li.extend(chunk.row_iter()),
+        Ok(Some(chunk)) => chunk_li.push(chunk),
         Ok(None) => break,
         Err(err) => {
           if let Error::Store(ref store_err) = err
@@ -266,9 +266,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
         }
       }
     }
-    stream.row_cnt = stream.row_cnt.saturating_add(row_li.len());
+    let row_cnt: usize = chunk_li.iter().map(DataChunk::row_len).sum();
+    stream.row_cnt = stream.row_cnt.saturating_add(row_cnt);
     Ok(StreamPull {
-      row_li,
+      chunk_li,
       suspended: stream.exec_ctx.suspended,
     })
   }

@@ -35,13 +35,13 @@ use core::{
 use std::{borrow::Cow, rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, RoleScope, SchemaId,
-  SqlType, TenantId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso, UsageSlice,
-  now_us,
+  ColId, DatabaseId, Datum, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, RoleScope,
+  SchemaId, SqlType, TenantId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso,
+  UsageSlice, now_us,
 };
 use anydb_catalog::{SchemaFence, TableMeta};
 use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
-use anydb_exec::UsageAccumulator;
+use anydb_exec::{DataChunk, UsageAccumulator};
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
 use anydb_fts::TiKvGinStore;
 use anydb_kv::{KvClient, TiKvClient};
