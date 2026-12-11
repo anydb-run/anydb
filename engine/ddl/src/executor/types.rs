@@ -4,14 +4,15 @@ use std::time::Instant;
 
 use anydb_base::{ColId, DatabaseId, KeyRange, ScopeId, TableId, TenantId, TimeoutBudget};
 use anydb_catalog::{
-  ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, SchemaState,
-  TableExtList, TableMeta, obj_key, oid_key, oid_value,
+  ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, ObjHeader,
+  SchemaState, TableExtList, TableMeta, obj_key, oid_key, oid_value,
 };
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode};
 use anydb_store::{decode_row, index_scope_range};
 use anydb_tuple::RowV2;
 use hio_sync::{AbortSource, AbortToken};
 
+use super::DdlExecutor;
 use crate::error::{Error, Result};
 
 /// Maximum keys loaded per snapshot page during chunked flashback.
@@ -267,17 +268,18 @@ pub async fn load_table<B: KvClient>(
   Ok(
     read_table_at(backend, (tenant_id, db_id, schema_id, table_id), ts, budget)
       .await?
-      .map(|(meta, _)| meta),
+      .map(|(meta, ..)| meta),
   )
 }
 
-/// Reads one table descriptor and its dialect extensions at `ts`.
+/// Reads one table descriptor, its dialect extensions, and the catalog epoch
+/// its value was published under at `ts`.
 pub(crate) async fn read_table_at<B: KvClient>(
   backend: &B,
   id: (u64, u64, u64, u64),
   ts: u64,
   budget: TimeoutBudget,
-) -> Result<Option<(TableMeta, TableExtList)>> {
+) -> Result<Option<(TableMeta, TableExtList, u64)>> {
   let (tenant_id, db_id, schema_id, table_id) = id;
   let key = obj_key(tenant_id, db_id, schema_id, table_id);
   let value_li = backend
@@ -291,31 +293,56 @@ pub(crate) async fn read_table_at<B: KvClient>(
     })
     .await?;
   match value_li.into_iter().next().flatten() {
-    Some(raw) => Ok(Some(TableMeta::decode_with_ext(&raw)?)),
+    Some(raw) => {
+      let epoch = ObjHeader::decode(&raw).map_or(0, |header| header.catalog_epoch);
+      let (meta, ext_li) = TableMeta::decode_with_ext(&raw)?;
+      Ok(Some((meta, ext_li, epoch)))
+    }
     None => Ok(None),
   }
 }
 
-/// Reads the current descriptor and rejects a missing table.
-pub(crate) async fn read_required<B: KvClient>(
-  backend: &B,
-  meta: &TableMeta,
-  ts: u64,
-  budget: TimeoutBudget,
-) -> Result<(TableMeta, TableExtList)> {
-  read_table_at(
-    backend,
-    (
-      meta.tenant_id.get(),
-      meta.db_id.get(),
-      meta.schema_id.get(),
-      meta.table_id.get(),
-    ),
-    ts,
-    budget,
-  )
-  .await?
-  .ok_or(Error::TableNotFound(meta.table_id.get()))
+impl<B: KvClient> DdlExecutor<B> {
+  /// Reads one descriptor and raises the published epoch to the stored value.
+  ///
+  /// Another node or an earlier process incarnation may own a higher epoch
+  /// than the value this executor captured at construction; observing every
+  /// descriptor read keeps later rewrites monotonic without a second round
+  /// trip.
+  pub(crate) async fn read_table(
+    &self,
+    id: (u64, u64, u64, u64),
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<(TableMeta, TableExtList)>> {
+    let Some((meta, ext_li, epoch)) = read_table_at(&self.backend, id, ts, budget).await? else {
+      return Ok(None);
+    };
+    self.observe_catalog_epoch(epoch);
+    Ok(Some((meta, ext_li)))
+  }
+
+  /// Reads the current descriptor and rejects a missing table.
+  pub(crate) async fn read_current(
+    &self,
+    meta: &TableMeta,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<(TableMeta, TableExtList)> {
+    self
+      .read_table(
+        (
+          meta.tenant_id.get(),
+          meta.db_id.get(),
+          meta.schema_id.get(),
+          meta.table_id.get(),
+        ),
+        ts,
+        budget,
+      )
+      .await?
+      .ok_or(Error::TableNotFound(meta.table_id.get()))
+  }
 }
 
 /// Rejects a descriptor that moved its physical identity.

@@ -63,11 +63,31 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Advances one database epoch without touching any peer scope.
+  ///
+  /// `floor` carries the epoch persisted in the descriptors, so a cold core
+  /// continues the surviving sequence after a restart or on a peer node that
+  /// never observed the invalidations that advanced it.
   pub(crate) fn advance_db_epoch(&self, tenant_id: TenantId, db_id: DatabaseId, floor: u64) -> u64 {
-    let mut state = self.db_state.borrow_mut();
-    let entry = state.entry((tenant_id, db_id)).or_default();
-    entry.epoch = entry.epoch.saturating_add(1).max(floor);
-    entry.epoch
+    let epoch = {
+      let mut state = self.db_state.borrow_mut();
+      let entry = state.entry((tenant_id, db_id)).or_default();
+      entry.epoch = entry.epoch.saturating_add(1).max(floor);
+      entry.epoch
+    };
+    self.sync_executor_epoch(epoch);
+    epoch
+  }
+
+  /// Raises the shared DDL executor to the current database epoch.
+  ///
+  /// The executor keeps one epoch for every descriptor it publishes. Without
+  /// this hand-off a core that advanced its epoch through a restart load or a
+  /// peer invalidation would still stamp older epochs on later rewrites and
+  /// regress the persisted sequence.
+  fn sync_executor_epoch(&self, epoch: u64) {
+    if let Some(executor) = self.ddl_exec.borrow().as_ref() {
+      executor.observe_catalog_epoch(epoch);
+    }
   }
 
   /// Publishes one scoped local DDL invalidation to the other worker cores.
@@ -337,7 +357,7 @@ impl<B: KvClient> EngineCtx<B> {
         sequence.invalidate_seq(tenant_id, db_id, *schema_id, name.as_str());
       }
     }
-    let epoch = self.advance_db_epoch(tenant_id, db_id, 0);
+    let epoch = self.advance_db_epoch(tenant_id, db_id, loaded.catalog_epoch);
     let mut state = self.db_state.borrow_mut();
     let entry = state.entry((tenant_id, db_id)).or_default();
     entry.epoch = entry.epoch.max(epoch);
@@ -416,6 +436,7 @@ impl<B: KvClient> EngineCtx<B> {
       entry.loaded = false;
       entry.epoch
     };
+    self.sync_executor_epoch(epoch);
     if let Some(table_id) = drop_autoid {
       self
         .auto_id

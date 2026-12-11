@@ -9,7 +9,7 @@ use hio::maybe_yield;
 
 use super::{
   BackfillJob, BackfillRange, DdlCall, DdlExecutor, decode_projected, is_retryable_write,
-  read_table_at, row_has_column, successor,
+  row_has_column, successor,
 };
 use crate::{
   error::{Error, Result},
@@ -86,19 +86,19 @@ impl<B: KvClient> DdlExecutor<B> {
         if pair_li.is_empty() {
           break;
         }
-        let (latest, _) = read_table_at(
-          self.backend(),
-          (
-            job.table.tenant_id.get(),
-            job.table.db_id.get(),
-            job.table.schema_id.get(),
-            job.table.table_id.get(),
-          ),
-          ts,
-          budget,
-        )
-        .await?
-        .ok_or(Error::TableNotFound(job.table.table_id.get()))?;
+        let (latest, _) = self
+          .read_table(
+            (
+              job.table.tenant_id.get(),
+              job.table.db_id.get(),
+              job.table.schema_id.get(),
+              job.table.table_id.get(),
+            ),
+            ts,
+            budget,
+          )
+          .await?
+          .ok_or(Error::TableNotFound(job.table.table_id.get()))?;
         if latest.column(job.column.col_id).is_none() {
           return Err(Error::InvalidTable(
             "the column disappeared during backfill",

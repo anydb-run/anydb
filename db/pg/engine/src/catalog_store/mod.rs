@@ -85,6 +85,12 @@ pub(crate) struct LoadedDb {
   pub db: DatabaseMeta,
   /// Storage snapshot timestamp observed when `db` was read.
   pub read_ts: Tso,
+  /// Highest catalog epoch persisted by any descriptor of this database.
+  ///
+  /// A restarted process starts its in-memory epoch from this floor, so the
+  /// next rewrite continues the persisted monotonic sequence instead of
+  /// regressing to the fresh-process counter.
+  pub catalog_epoch: u64,
   pub schema_li: Vec<SchemaMeta>,
   pub table_li: Vec<(String, EmbedTable)>,
   pub view_li: Vec<ViewEntry>,

@@ -14,7 +14,7 @@ use hio_sync::AbortToken;
 
 use super::{
   DdlCall, DdlExecutor, FLASHBACK_COMMIT_BATCH, FLASHBACK_SCAN_PAGE, FlashbackOutcome,
-  FlashbackTarget, RegionFlashbackHook, index_range_li, read_table_at, validate_table,
+  FlashbackTarget, RegionFlashbackHook, index_range_li, validate_table,
 };
 use crate::{
   error::{Error, Result},
@@ -122,19 +122,19 @@ impl<B: KvClient> DdlExecutor<B> {
       budget,
       abort,
     } = ctx;
-    let (current, _) = read_table_at(
-      self.backend(),
-      (
-        meta.tenant_id.get(),
-        meta.db_id.get(),
-        meta.schema_id.get(),
-        meta.table_id.get(),
-      ),
-      current_ts,
-      budget,
-    )
-    .await?
-    .ok_or(Error::TableNotFound(meta.table_id.get()))?;
+    let (current, _) = self
+      .read_table(
+        (
+          meta.tenant_id.get(),
+          meta.db_id.get(),
+          meta.schema_id.get(),
+          meta.table_id.get(),
+        ),
+        current_ts,
+        budget,
+      )
+      .await?
+      .ok_or(Error::TableNotFound(meta.table_id.get()))?;
     if current.table_version != meta.table_version
       || current.scope_id != meta.scope_id
       || current.column_li != meta.column_li

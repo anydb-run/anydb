@@ -14,8 +14,8 @@ use hio_sync::AbortToken;
 use log::warn;
 
 use super::{
-  DdlExecutor, ResetTableByte, detached_abort, index_id_li, read_required, read_table_at,
-  table_pair_li, validate_column_li, validate_same_identity, validate_table,
+  DdlExecutor, ResetTableByte, detached_abort, index_id_li, table_pair_li, validate_column_li,
+  validate_same_identity, validate_table,
 };
 use crate::{
   error::{Error, Result},
@@ -46,7 +46,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let (commit_ts, ver) = self
       .retry_schema_cas(budget, |start_ts| async move {
         let mut parent_li = self.lock_parent_key_li(meta, start_ts, budget).await?;
-        let mut mutation_li = table_pair_li(meta, self.catalog_epoch, ext_li)?;
+        let mut mutation_li = table_pair_li(meta, self.catalog_epoch(), ext_li)?;
         // A concurrent CREATE of the same object or OID must conflict instead
         // of being silently overwritten.
         for entry in &mut mutation_li {
@@ -121,7 +121,7 @@ impl<B: KvClient> DdlExecutor<B> {
     // Allocate the replacement identity exactly once. Allocating inside the CAS
     // retry would leak one physical table or scope id per conflict.
     let probe_ts = self.backend.tso().await?;
-    let (probe, _) = read_required(&self.backend, meta, probe_ts, budget).await?;
+    let (probe, _) = self.read_current(meta, probe_ts, budget).await?;
     validate_same_identity(&probe, meta)?;
     if probe.table_version != meta.table_version {
       return Err(Error::InvalidTable(
@@ -140,7 +140,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let task_id = self.next_task_id(probe_ts, budget).await?;
     let (outcome, ver) = self
       .retry_schema_cas(budget, |start_ts| async move {
-        let (current, ext_li) = read_required(&self.backend, meta, start_ts, budget).await?;
+        let (current, ext_li) = self.read_current(meta, start_ts, budget).await?;
         validate_same_identity(&current, meta)?;
         if current.table_version != meta.table_version {
           return Err(Error::InvalidTable(
@@ -196,7 +196,7 @@ impl<B: KvClient> DdlExecutor<B> {
           next.table_id.get(),
         );
         mutation_li.push(
-          MutationEntry::put(&obj, &next.encode_with_ext(self.catalog_epoch, &ext_li)?)
+          MutationEntry::put(&obj, &next.encode_with_ext(self.catalog_epoch(), &ext_li)?)
             .with_assertion(Assertion::Exist),
         );
         let gc_key = gc_task_key(task.tenant_id, task.task_id);
@@ -239,7 +239,7 @@ impl<B: KvClient> DdlExecutor<B> {
     validate_table(meta)?;
     let (outcome, ver) = self
       .retry_schema_cas(budget, |start_ts| async move {
-        let (current, _ext_li) = read_required(&self.backend, meta, start_ts, budget).await?;
+        let (current, _ext_li) = self.read_current(meta, start_ts, budget).await?;
         validate_same_identity(&current, meta)?;
         if current.table_version != meta.table_version {
           return Err(Error::InvalidTable(
@@ -312,7 +312,7 @@ impl<B: KvClient> DdlExecutor<B> {
     budget: TimeoutBudget,
   ) -> Result<super::DdlOutcome> {
     let start_ts = self.backend.tso().await?;
-    let (_current, ext_li) = read_required(&self.backend, meta, start_ts, budget).await?;
+    let (_current, ext_li) = self.read_current(meta, start_ts, budget).await?;
     self.alter_table_with_ext(meta, &ext_li, budget).await
   }
 
@@ -327,7 +327,7 @@ impl<B: KvClient> DdlExecutor<B> {
     validate_column_li(meta)?;
     let (outcome, ver) = self
       .retry_schema_cas(budget, |start_ts| async move {
-        let (current, _) = read_required(&self.backend, meta, start_ts, budget).await?;
+        let (current, _) = self.read_current(meta, start_ts, budget).await?;
         validate_same_identity(&current, meta)?;
         if current.table_version != meta.table_version {
           return Err(Error::InvalidTable(
@@ -349,7 +349,7 @@ impl<B: KvClient> DdlExecutor<B> {
           next.table_id.get(),
         );
         mutation_li.push(
-          MutationEntry::put(&obj, &next.encode_with_ext(self.catalog_epoch, ext_li)?)
+          MutationEntry::put(&obj, &next.encode_with_ext(self.catalog_epoch(), ext_li)?)
             .with_assertion(Assertion::Exist),
         );
         let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
@@ -391,7 +391,7 @@ impl<B: KvClient> DdlExecutor<B> {
       return Err(Error::InvalidTable("column ids must be at least one"));
     }
     let start_ts = self.backend.tso().await?;
-    let (current, _ext_li) = read_required(&self.backend, meta, start_ts, budget).await?;
+    let (current, _ext_li) = self.read_current(meta, start_ts, budget).await?;
     validate_same_identity(&current, meta)?;
     if current.table_version != meta.table_version {
       return Err(Error::InvalidTable(
@@ -471,7 +471,7 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<super::DropColumnReport> {
     let super::DdlCall { budget, abort } = call;
     let start_ts = self.backend.tso().await?;
-    let (current, _ext_li) = read_required(&self.backend, meta, start_ts, budget).await?;
+    let (current, _ext_li) = self.read_current(meta, start_ts, budget).await?;
     validate_same_identity(&current, meta)?;
     if current.table_version != meta.table_version {
       return Err(Error::InvalidTable(
@@ -607,19 +607,19 @@ impl<B: KvClient> DdlExecutor<B> {
       .retry_schema_cas(budget, |start_ts| {
         let snapshot = meta.clone();
         async move {
-          let (current, ext_li) = read_table_at(
-            &self.backend,
-            (
-              snapshot.tenant_id.get(),
-              snapshot.db_id.get(),
-              snapshot.schema_id.get(),
-              snapshot.table_id.get(),
-            ),
-            start_ts,
-            budget,
-          )
-          .await?
-          .ok_or(Error::TableNotFound(snapshot.table_id.get()))?;
+          let (current, ext_li) = self
+            .read_table(
+              (
+                snapshot.tenant_id.get(),
+                snapshot.db_id.get(),
+                snapshot.schema_id.get(),
+                snapshot.table_id.get(),
+              ),
+              start_ts,
+              budget,
+            )
+            .await?
+            .ok_or(Error::TableNotFound(snapshot.table_id.get()))?;
           if current.phys_table_id != snapshot.phys_table_id
             || current.scope_id != snapshot.scope_id
           {
@@ -653,7 +653,7 @@ impl<B: KvClient> DdlExecutor<B> {
             next.table_id.get(),
           );
           mutation_li.push(
-            MutationEntry::put(&obj, &next.encode_with_ext(self.catalog_epoch, &ext_li)?)
+            MutationEntry::put(&obj, &next.encode_with_ext(self.catalog_epoch(), &ext_li)?)
               .with_assertion(Assertion::Exist),
           );
           let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;

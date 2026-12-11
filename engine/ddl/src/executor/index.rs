@@ -17,7 +17,7 @@ use super::{
   IndexBuildReq, NoGinHost, decode_projected,
   family::FamilyBuild,
   index_build::{BackfillCtx, BackfillRun, IndexBuild, RowPair, backfill_projection},
-  is_retryable_write, read_required, read_table_at, set_index_state, successor,
+  is_retryable_write, set_index_state, successor,
 };
 use crate::{
   error::{Error, Result},
@@ -78,7 +78,7 @@ impl<B: KvClient> DdlExecutor<B> {
       .ok_or(Error::LeaseLost)?;
     let outcome = async {
       let start_ts = self.backend().tso().await?;
-      let (current, _ext_li) = read_required(self.backend(), meta, start_ts, budget).await?;
+      let (current, _ext_li) = self.read_current(meta, start_ts, budget).await?;
       let index = current
         .index(IndexId::new(checkpoint.object_id))
         .cloned()
@@ -203,7 +203,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let mut state_li = Vec::new();
     loop {
       let start_ts = self.backend().tso().await?;
-      let (mut current, _ext_li) = read_required(self.backend(), meta, start_ts, budget).await?;
+      let (mut current, _ext_li) = self.read_current(meta, start_ts, budget).await?;
       let Some(index) = current.index(index_id).cloned() else {
         return Ok((start_ts, current, gc_task_id, state_li));
       };
@@ -564,18 +564,18 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<()> {
     loop {
       let start_ts = self.backend().tso().await?;
-      let Some((mut current, _ext_li)) = read_table_at(
-        self.backend(),
-        (
-          meta.tenant_id.get(),
-          meta.db_id.get(),
-          meta.schema_id.get(),
-          meta.table_id.get(),
-        ),
-        start_ts,
-        budget,
-      )
-      .await?
+      let Some((mut current, _ext_li)) = self
+        .read_table(
+          (
+            meta.tenant_id.get(),
+            meta.db_id.get(),
+            meta.schema_id.get(),
+            meta.table_id.get(),
+          ),
+          start_ts,
+          budget,
+        )
+        .await?
       else {
         return Ok(());
       };
@@ -617,7 +617,7 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<(u64, TableMeta, Option<u64>)> {
     let (commit_ts, current, task_id, ver) = self
       .retry_schema_cas(budget, |start_ts| async move {
-        let (mut current, ext_li) = read_required(self.backend(), meta, start_ts, budget).await?;
+        let (mut current, ext_li) = self.read_current(meta, start_ts, budget).await?;
         let Some(index) = current.index(index_id).cloned() else {
           return Err(Error::InvalidTable(
             "index disappeared before its final transition",
@@ -657,8 +657,11 @@ impl<B: KvClient> DdlExecutor<B> {
           current.table_id.get(),
         );
         mutation_li.push(
-          MutationEntry::put(&obj, &current.encode_with_ext(self.catalog_epoch, &ext_li)?)
-            .with_assertion(Assertion::Exist),
+          MutationEntry::put(
+            &obj,
+            &current.encode_with_ext(self.catalog_epoch(), &ext_li)?,
+          )
+          .with_assertion(Assertion::Exist),
         );
         let gc_key = gc_task_key(task.tenant_id, task.task_id);
         mutation_li

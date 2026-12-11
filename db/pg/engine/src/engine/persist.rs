@@ -131,7 +131,7 @@ impl<B: KvClient> EngineCtx<B> {
     task_li: Vec<GcTask>,
     budget: TimeoutBudget,
   ) -> Result<u64> {
-    let (commit_ts, committed_li) = catalog_store::put_table_with_gc(
+    let outcome = catalog_store::put_table_with_gc(
       &self.catalog,
       catalog_store::PutTableGcReq {
         meta,
@@ -144,10 +144,14 @@ impl<B: KvClient> EngineCtx<B> {
       budget,
     )
     .await?;
+    // The stored epoch may already be ahead of this core's floor, so the
+    // successful rewrite hands the surviving value back before later
+    // statements stamp another descriptor.
+    self.advance_db_epoch(meta.tenant_id, meta.db_id, outcome.catalog_epoch);
     // Finalisation is stateless, so a local queue avoids holding the
     // engine's `RefCell` borrow across the storage round trip.
     let queue = GcQueue::new();
-    for task in &committed_li {
+    for task in &outcome.task_li {
       if let Err(err) = queue.finalise(&self.kv_backend(), task, budget).await {
         // The range is already unreachable; leaving the task open lets a later
         // scan repair it from the durable row instead of failing the DDL.
@@ -158,7 +162,7 @@ impl<B: KvClient> EngineCtx<B> {
       }
     }
     self.table_store.borrow_mut().remove(&meta.table_id);
-    Ok(commit_ts)
+    Ok(outcome.commit_ts)
   }
 
   /// Moves one table across schemas in `SYS_META_OBJ`, `SYS_META_OID`, `SYS_META_POLICY`, and `SYS_META_TRIGGER`.

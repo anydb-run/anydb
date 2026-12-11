@@ -31,8 +31,8 @@ use crate::{
   },
   lease::{AdvisoryLock, AdvisoryLockId, CancelSignal, DdlLease, GcLease, NodeLease, SubLease},
   model::{
-    DatabaseMeta, MetaKind, MetaObject, MetaObjectKey, SchemaDiff, SchemaVer, TableExtList,
-    TableKey, TableMeta, TenantPolicy,
+    DatabaseMeta, MetaKind, MetaObject, MetaObjectKey, ObjHeader, SchemaDiff, SchemaVer,
+    TableExtList, TableKey, TableMeta, TenantPolicy,
   },
   txn::{REQUEST_SOURCE, commit_mutation_li, commit_mutation_li_at, is_cas_conflict},
 };
