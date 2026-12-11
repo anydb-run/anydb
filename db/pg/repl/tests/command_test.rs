@@ -1,7 +1,7 @@
 //! Replication command parser coverage.
 
 use anydb_pg_proto::PgOutputVersion;
-use anydb_pg_repl::{Origin, ReplCommand, SnapshotAction, parse};
+use anydb_pg_repl::{Error, Origin, ReplCommand, SnapshotAction, parse};
 
 #[test]
 fn parses_identify_and_timeline() {
@@ -106,6 +106,16 @@ fn keeps_commas_inside_quoted_publication_names() {
     .map(|name| name.as_ref())
     .collect();
   assert_eq!(name_li, vec!["a,b", "c"]);
+}
+
+#[test]
+fn rejects_the_unimplemented_reserve_wal_option() {
+  let error = parse("CREATE_REPLICATION_SLOT s LOGICAL pgoutput (RESERVE_WAL true)")
+    .expect_err("RESERVE_WAL has no persisted implementation");
+  assert!(matches!(
+    error,
+    Error::Unsupported("RESERVE_WAL slot option")
+  ));
 }
 
 #[test]

@@ -20,34 +20,6 @@ pub(super) fn daily_row(bucket: &UsageBucket) -> Row {
   ]
 }
 
-/// Emits the current counter once no historical bucket is available.
-pub(super) fn billing_fallback_row(
-  ctx: &SysContext,
-  scope: Scope,
-  counter: &UsageCounter,
-  hourly: bool,
-) -> Row {
-  vec![
-    datum::int(scope.tenant.get() as i64),
-    datum::int(scope.db.get() as i64),
-    datum::int(if hourly {
-      sec_micros(ctx.now_ts.div_euclid(3_600) * 3_600)
-    } else {
-      sec_day(ctx.now_ts)
-    }),
-    datum::numeric_u128(counter.carried_byte_sec(ctx.now_ts)),
-    datum::float(counter.cpu_ms),
-    datum::float(usage::cpu_hour(counter.cpu_ms)),
-    datum::int(counter.row_read_cnt as i64),
-    datum::int(counter.row_write_cnt as i64),
-    datum::int(counter.kv_read_byte as i64),
-    datum::int(counter.kv_write_byte as i64),
-    datum::int(counter.query_cnt as i64),
-    datum::int(counter.txn_commit_cnt as i64),
-    datum::int(counter.txn_rollback_cnt as i64),
-  ]
-}
-
 pub(super) fn accumulate_bucket(acc: &mut UsageBucket, bucket: &UsageBucket) {
   acc.storage_byte_sec = acc.storage_byte_sec.saturating_add(bucket.storage_byte_sec);
   acc.cpu_ms += bucket.cpu_ms;
@@ -60,41 +32,16 @@ pub(super) fn accumulate_bucket(acc: &mut UsageBucket, bucket: &UsageBucket) {
   acc.txn_rollback_cnt = acc.txn_rollback_cnt.saturating_add(bucket.txn_rollback_cnt);
 }
 
-pub(super) fn database_name<S: MetaSource>(
-  source: &S,
-  session: &SessionAuth,
-  scope: Scope,
-) -> String {
-  database_meta(source, scope).map_or_else(
-    || fallback_database_name(session, scope),
-    |db| db.name.to_string(),
-  )
+pub(super) fn database_name<S: MetaSource>(source: &S, scope: Scope) -> String {
+  source
+    .database_by_id(scope.tenant, scope.db)
+    .map_or_else(String::new, |db| db.name.to_string())
 }
 
 pub(super) fn database_oid<S: MetaSource>(source: &S, scope: Scope) -> u32 {
-  database_meta(source, scope).map_or(scope.db.get() as u32, |db| db.pg_oid)
-}
-
-pub(super) fn database_meta<S: MetaSource>(
-  source: &S,
-  scope: Scope,
-) -> Option<anydb_catalog::DatabaseMeta> {
-  let mut index = 0;
-  while let Some(db) = source.database_at(scope.tenant, index) {
-    if db.db_id == scope.db {
-      return Some(db);
-    }
-    index += 1;
-  }
-  None
-}
-
-pub(super) fn fallback_database_name(session: &SessionAuth, scope: Scope) -> String {
-  if scope.tenant == session.tenant_id && scope.db == session.db_id {
-    session.db_name.clone()
-  } else {
-    scope.db.get().to_string()
-  }
+  source
+    .database_by_id(scope.tenant, scope.db)
+    .map_or(0, |db| db.pg_oid)
 }
 
 pub(super) fn tenant_name<S: MetaSource>(
@@ -106,7 +53,7 @@ pub(super) fn tenant_name<S: MetaSource>(
     if tenant == session.tenant_id {
       session.tenant_name.clone()
     } else {
-      tenant.get().to_string()
+      String::new()
     }
   })
 }

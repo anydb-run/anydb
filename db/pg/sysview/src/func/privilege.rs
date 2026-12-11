@@ -156,23 +156,16 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     };
     match arg {
       OwnedDatum::Text(name) => {
-        let mut index = 0;
-        while let Some(role) = self.source.role_at(self.tenant(), index) {
-          if role.name.as_str().eq_ignore_ascii_case(name.as_str()) {
-            return Ok(PrivilegeSubject {
-              role_id: role.role_id.get(),
-              superuser: role.scope == RoleScope::ClusterSuperuser,
-            });
-          }
-          index += 1;
-        }
-        if name
-          .as_str()
-          .eq_ignore_ascii_case(&self.ctx.session.user_name)
-        {
-          return Ok(session);
-        }
-        Err(Error::NotFound(String::from("role")))
+        let role = self
+          .source
+          .role_li(self.tenant())
+          .iter()
+          .find(|role| role.name.as_str().eq_ignore_ascii_case(name.as_str()))
+          .ok_or_else(|| Error::NotFound(String::from("role")))?;
+        Ok(PrivilegeSubject {
+          role_id: role.role_id.get(),
+          superuser: role.scope == RoleScope::ClusterSuperuser,
+        })
       }
       other => {
         let oid = datum::as_i64(other)

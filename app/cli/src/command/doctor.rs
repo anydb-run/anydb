@@ -81,10 +81,15 @@ async fn pd_version(cfg: &GlobalCfg) -> Check {
   match http::get(&cfg.pd, "/pd/api/v1/version").await {
     Ok(response) => match response.ensure_success(&url) {
       Ok(response) => match sonic_rs::from_str::<Value>(&response.body) {
-        Ok(value) => {
-          let version = text_of(value.get("version")).unwrap_or_else(|| String::from("unknown"));
-          Check::default().row("pd", "ok", &format!("version {version}"))
-        }
+        Ok(value) => match text_of(value.get("version")) {
+          Some(version) => Check::default().row("pd", "ok", &format!("version {version}")),
+          None => {
+            let message = "PD version response is missing `version`";
+            Check::default()
+              .row("pd", "error", message)
+              .fail(Error::HttpProtocol(String::from(message)))
+          }
+        },
         Err(error) => Check::default()
           .row("pd", "error", &error.to_string())
           .fail(Error::Json(error)),
@@ -204,28 +209,50 @@ async fn store_report(cfg: &GlobalCfg) -> Check {
       )));
   };
   for item in array {
-    let store = item.get("store").unwrap_or(item);
-    let status = item.get("status").unwrap_or(item);
-    let id = store
-      .get("id")
-      .and_then(|value| value.as_u64())
-      .unwrap_or(0);
-    let state = text_of(store.get("state_name"))
+    let Some(store) = item.get("store") else {
+      let message = "PD store entry is missing `store`";
+      return check
+        .row("store", "error", message)
+        .fail(Error::HttpProtocol(String::from(message)));
+    };
+    let Some(status) = item.get("status") else {
+      let message = "PD store entry is missing `status`";
+      return check
+        .row("store", "error", message)
+        .fail(Error::HttpProtocol(String::from(message)));
+    };
+    let Some(id) = store.get("id").and_then(|value| value.as_u64()) else {
+      let message = "PD store entry is missing `id`";
+      return check
+        .row("store", "error", message)
+        .fail(Error::HttpProtocol(String::from(message)));
+    };
+    let Some(state) = text_of(store.get("state_name"))
       .or_else(|| text_of(store.get("state")))
       .or_else(|| {
         store
           .get("state")
           .and_then(|value| value.as_u64())
-          .map(store_state)
+          .and_then(store_state)
       })
-      .unwrap_or_else(|| String::from("unknown"));
+    else {
+      let message = "PD store entry is missing `state`";
+      return check
+        .row("store", "error", message)
+        .fail(Error::HttpProtocol(String::from(message)));
+    };
     let slow_score =
       score_of(status.get("slow_score")).or_else(|| score_of(store.get("slow_score")));
-    let region_cnt = status
+    let Some(region_cnt) = status
       .get("region_count")
       .and_then(|value| value.as_u64())
       .or_else(|| store.get("region_count").and_then(|value| value.as_u64()))
-      .unwrap_or(0);
+    else {
+      let message = "PD store entry is missing `region_count`";
+      return check
+        .row("store", "error", message)
+        .fail(Error::HttpProtocol(String::from(message)));
+    };
     let slow = slow_score.map_or_else(|| String::from("n/a"), |value| value.to_string());
     let healthy = state.eq_ignore_ascii_case("up");
     let slow_bad = slow_score.is_some_and(|score| score > 1.0);
@@ -287,12 +314,12 @@ fn score_of(value: Option<&Value>) -> Option<f64> {
   })
 }
 
-fn store_state(value: u64) -> String {
+fn store_state(value: u64) -> Option<String> {
   match value {
-    0 => String::from("up"),
-    1 => String::from("offline"),
-    2 => String::from("tombstone"),
-    _ => String::from("unknown"),
+    0 => Some(String::from("up")),
+    1 => Some(String::from("offline")),
+    2 => Some(String::from("tombstone")),
+    _ => None,
   }
 }
 

@@ -13,6 +13,7 @@ use anydb_exec::{
   plugin_feature_not_supported,
 };
 use anydb_sql_dialect::SysViewProviderSpi;
+use hio::sync::Notify;
 
 use crate::{
   Error, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, Lookup, PG_CATALOG, PG_CATALOG_SCHEMA_ID,
@@ -53,6 +54,16 @@ impl PgSysViewProvider {
   /// Clones the attached cluster advisory handle, if any.
   pub fn advisory_remote_cloned(&self) -> Option<Rc<crate::AdvisoryRemote>> {
     self.ctx.advisory_remote.clone()
+  }
+
+  /// Borrows the attached cluster advisory replay state, if any.
+  pub fn advisory_remote(&self) -> Option<&Rc<crate::AdvisoryRemote>> {
+    self.ctx.advisory_remote.as_ref()
+  }
+
+  /// Takes the pending local contention notifier.
+  pub fn take_advisory_notify(&self) -> Option<Rc<Notify>> {
+    self.ctx.advisory_wait.borrow_mut().take()
   }
 
   /// Replaces the attached cluster advisory handle so nested hosts share one session log.
@@ -188,11 +199,14 @@ impl SysViewHostSpi for PgSysViewProvider {
   }
 
   fn wait_advisory(&self) -> impl Future<Output = ExecResult<()>> {
-    let remote = self.ctx.advisory_remote.clone();
+    let remote_attached = self.ctx.advisory_remote.is_some();
     let notify = self.ctx.advisory_wait.borrow_mut().take();
     async move {
-      if let Some(remote) = remote {
-        return remote.run_pending().await.map_err(to_exec_error);
+      if remote_attached {
+        return Err(ExecError::SysView {
+          sqlstate: "0A000",
+          message: String::from("advisory lock host is not attached"),
+        });
       }
       if let Some(notify) = notify {
         notify.notified().await;
@@ -201,14 +215,11 @@ impl SysViewHostSpi for PgSysViewProvider {
     }
   }
 
-  fn refill_sequence(&self) -> impl Future<Output = ExecResult<()>> {
-    let hook = self.ctx.sequence_refill.clone();
-    async move {
-      let Some(hook) = hook else {
-        return Err(ExecError::SequenceRefill);
-      };
-      hook.call().await.map_err(to_exec_error)
-    }
+  async fn refill_sequence(&self) -> ExecResult<()> {
+    Err(ExecError::SysView {
+      sqlstate: "0A000",
+      message: String::from("sequence refill host is not attached"),
+    })
   }
 
   fn begin_eval(&self) {

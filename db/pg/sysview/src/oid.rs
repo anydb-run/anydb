@@ -232,10 +232,8 @@ fn reserve_stored_oid_li<S: MetaSource>(
       }
       enum_index += 1;
     }
-    let mut role_index = 0;
-    while let Some(role) = source.role_at(tenant, role_index) {
+    for role in source.role_li(tenant) {
       used.insert(role.pg_oid);
-      role_index += 1;
     }
     for trigger in source.trigger_li(tenant, db) {
       used.insert(trigger.oid);

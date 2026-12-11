@@ -6,7 +6,10 @@ use std::io::Write;
 use anydb_base::{Oid, SqlType};
 use anydb_pg_proto::{FormatCode, type_from_oid, type_oid};
 
-use crate::{cfg::OutputFormat, error::Result};
+use crate::{
+  cfg::OutputFormat,
+  error::{Error, Result},
+};
 
 /// One decoded column description.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,7 +123,10 @@ fn write_empty<W: Write + ?Sized>(
   set: &ResultSet,
   format: OutputFormat,
 ) -> Result<()> {
-  let tag = set.tag.as_deref().unwrap_or("OK");
+  let tag = set
+    .tag
+    .as_deref()
+    .ok_or_else(|| Error::Wire(String::from("result set has no completion tag")))?;
   match format {
     OutputFormat::Csv => {
       writeln!(out, "tag")?;

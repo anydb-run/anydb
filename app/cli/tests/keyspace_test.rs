@@ -11,11 +11,18 @@ fn encodes_path_segment() {
 #[test]
 fn maps_numeric_state() {
   let value = json!(1);
-  assert_eq!(state_of(Some(&value)), "DISABLED");
+  assert_eq!(state_of(Some(&value)).as_deref(), Some("DISABLED"));
 }
 
 #[test]
 fn maps_named_state_to_upper_case() {
   let value = json!("enabled");
-  assert_eq!(state_of(Some(&value)), "ENABLED");
+  assert_eq!(state_of(Some(&value)).as_deref(), Some("ENABLED"));
+}
+
+#[test]
+fn missing_state_is_not_fabricated() {
+  assert_eq!(state_of(None), None);
+  let value = json!(99);
+  assert_eq!(state_of(Some(&value)), None);
 }

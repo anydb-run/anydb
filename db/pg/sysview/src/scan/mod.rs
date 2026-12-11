@@ -8,10 +8,9 @@
 
 use core::{
   cell::RefCell,
-  fmt::{self, Write as _},
+  fmt::Write as _,
   future::Future,
   mem::{replace, take},
-  pin::Pin,
 };
 use std::rc::Rc;
 
@@ -46,29 +45,13 @@ use crate::{
   usage,
 };
 
-/// Future returned by one distributed sequence reservation.
-pub type SequenceRefillFuture = Pin<Box<dyn Future<Output = Result<()>>>>;
-
-/// Hook reserving values for queued sequence requests.
-#[derive(Clone)]
-pub struct SequenceRefillHook(Rc<dyn Fn() -> SequenceRefillFuture>);
-
-impl SequenceRefillHook {
-  /// Wraps one reservation callback.
-  pub fn new(callback: Rc<dyn Fn() -> SequenceRefillFuture>) -> Self {
-    Self(callback)
-  }
-
-  /// Runs the wrapped reservation callback.
-  pub fn call(&self) -> SequenceRefillFuture {
-    (self.0)()
-  }
-}
-
-impl fmt::Debug for SequenceRefillHook {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("SequenceRefillHook")
-  }
+/// Host callback reserving values for queued sequence requests.
+///
+/// A static generic trait keeps the engine's reservation runtime monomorphized
+/// into the host without a `dyn` table or a boxed future.
+pub trait SequenceRefill {
+  /// Reserves the value requested by a failed `nextval` call.
+  fn refill(&self) -> impl Future<Output = Result<()>>;
 }
 
 /// One `set_config` write staged for the owning session.
@@ -102,14 +85,12 @@ pub struct SysContext {
   pub usage: UsageSnapshot,
   /// Advisory lock table of the owning engine core.
   pub advisory: Option<Rc<RefCell<AdvisoryLockState>>>,
-  /// Cluster lease-store facade used instead of the local table.
+  /// Cluster lease-store replay state used instead of the local table.
   pub(crate) advisory_remote: Option<Rc<crate::AdvisoryRemote>>,
   /// Sequence counters of the owning engine core.
   pub sequence: Option<Rc<RefCell<crate::SequenceState>>>,
   /// Contended advisory lock notifier stashed for the async executor.
   pub advisory_wait: Rc<RefCell<Option<Rc<Notify>>>>,
-  /// Callback reserving distributed sequence values on demand.
-  pub(crate) sequence_refill: Option<SequenceRefillHook>,
   /// Staged `set_config` writes forwarded to the owning session.
   pub(crate) guc_write_li: Option<Rc<RefCell<Vec<GucWrite>>>>,
   /// Role membership pairs `(granted role, member role)` of the tenant.
@@ -165,7 +146,6 @@ impl SysContext {
       advisory_remote: None,
       sequence: None,
       advisory_wait: Rc::new(RefCell::new(None)),
-      sequence_refill: None,
       guc_write_li: None,
       role_member_li: Vec::new(),
       listening_channel_li: Vec::new(),
@@ -211,13 +191,6 @@ impl SysContext {
   #[must_use]
   pub fn with_sequence(mut self, sequence: Rc<RefCell<crate::SequenceState>>) -> Self {
     self.sequence = Some(sequence);
-    self
-  }
-
-  /// Attaches the distributed sequence reservation callback.
-  #[must_use]
-  pub fn with_sequence_refill(mut self, hook: SequenceRefillHook) -> Self {
-    self.sequence_refill = Some(hook);
     self
   }
 

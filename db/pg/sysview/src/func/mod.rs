@@ -410,15 +410,9 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       "information_schema._pg_truetypid" => {
         let (atttypid, _, typoid, typbase, _) = truetype_parts(arg_li);
         let (Some(atttypid), Some(typoid)) = (atttypid, typoid) else {
-          // Degrade to the first scalar argument when a composite row is not
-          // available, matching the direct-call form `_pg_truetypid(oid, oid)`.
-          return Ok(
-            arg_li
-              .first()
-              .filter(|value| !value.is_null())
-              .cloned()
-              .unwrap_or(OwnedDatum::Null),
-          );
+          // Both arguments must be `pg_attribute` and `pg_type` composite rows;
+          // a missing row is absent metadata, never the first argument.
+          return Ok(OwnedDatum::Null);
         };
         Ok(OwnedDatum::Oid(if atttypid != typoid {
           atttypid
@@ -429,13 +423,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       "information_schema._pg_truetypmod" => {
         let (atttypid, atttypmod, typoid, _, typtypmod) = truetype_parts(arg_li);
         let (Some(atttypid), Some(typoid)) = (atttypid, typoid) else {
-          return Ok(
-            arg_li
-              .first()
-              .filter(|value| !value.is_null())
-              .cloned()
-              .unwrap_or(OwnedDatum::Null),
-          );
+          return Ok(OwnedDatum::Null);
         };
         let value = if atttypid != typoid {
           atttypmod.unwrap_or(-1)
@@ -605,8 +593,8 @@ use self::{ident::*, support::*};
 
 /// Extracts `(atttypid, atttypmod, typ.oid, typ.typbasetype, typ.typtypmod)`.
 ///
-/// Composite `pg_attribute`/`pg_type` rows reach the evaluator as packed
-/// arrays; a direct scalar call is also accepted for the two-OID form.
+/// Both arguments must be composite `pg_attribute`/`pg_type` rows packed as
+/// arrays; a scalar argument carries no composite field and yields `None`.
 type TrueTypeParts = (
   Option<u32>,
   Option<i32>,
@@ -620,7 +608,6 @@ fn truetype_parts(arg_li: &[OwnedDatum]) -> TrueTypeParts {
   let typ = arg_li.get(1);
   let atttypid = att
     .and_then(|row| row_field(row, 2))
-    .or_else(|| att.cloned())
     .and_then(|value| datum::as_i64(&value))
     .and_then(|raw| u32::try_from(raw).ok());
   let atttypmod = att
@@ -629,7 +616,6 @@ fn truetype_parts(arg_li: &[OwnedDatum]) -> TrueTypeParts {
     .and_then(|raw| i32::try_from(raw).ok());
   let typoid = typ
     .and_then(|row| row_field(row, 0))
-    .or_else(|| typ.cloned())
     .and_then(|value| datum::as_i64(&value))
     .and_then(|raw| u32::try_from(raw).ok());
   let typbase = typ

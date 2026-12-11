@@ -205,6 +205,34 @@ async fn missing_region_count_fails_the_doctor() -> io::Result<()> {
 }
 
 #[hio::test]
+async fn missing_version_fails_the_doctor() -> io::Result<()> {
+  let reply_body = PdReply {
+    version: "{}",
+    keyspace: KEYSPACE_BODY,
+    region: REGION_BODY,
+    stores: r#"{"stores":[]}"#,
+  };
+  let (error, text) = run_doctor(reply_body, "disable").await?;
+  assert!(error.contains("missing `version`"), "{error}");
+  assert!(text.contains("pd"), "unexpected output: {text}");
+  Ok(())
+}
+
+#[hio::test]
+async fn store_without_an_id_fails_the_doctor() -> io::Result<()> {
+  let reply_body = PdReply {
+    version: VERSION_BODY,
+    keyspace: KEYSPACE_BODY,
+    region: REGION_BODY,
+    stores: r#"{"stores":[{"store":{"state_name":"Up"},"status":{"slow_score":0,"region_count":1}}]}"#,
+  };
+  let (error, text) = run_doctor(reply_body, "disable").await?;
+  assert!(error.contains("missing `id`"), "{error}");
+  assert!(text.contains("store"), "unexpected output: {text}");
+  Ok(())
+}
+
+#[hio::test]
 async fn required_tls_declined_by_postgres_fails_the_doctor() -> io::Result<()> {
   let reply_body = PdReply {
     version: VERSION_BODY,

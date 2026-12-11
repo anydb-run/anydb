@@ -59,10 +59,10 @@ use zmij::Buffer as ZmijBuffer;
 
 use super::{
   exec_bridge::{
-    BridgeCtx, PgExecProvider, PgQueryHost, assignment_li, build_dml_correlated, col_ref_li,
-    compile_dml_input, encode_pk_handle, exec_diag, execute_query_plan_with_cte, expr_ref_li,
-    extract_dml_pk_range_li, extract_pk_point_handle_li, handle_col, internal, pk_col_li,
-    prepare_exec_host, select_dml_secondary_index,
+    BridgeCtx, PgQueryHost, assignment_li, build_dml_correlated, col_ref_li, compile_dml_input,
+    encode_pk_handle, exec_diag, execute_query_plan_with_cte, expr_ref_li, extract_dml_pk_range_li,
+    extract_pk_point_handle_li, handle_col, internal, pk_col_li, prepare_exec_host,
+    select_dml_secondary_index,
   },
   pinned,
 };

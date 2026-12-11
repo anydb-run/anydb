@@ -57,9 +57,8 @@ use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, Pl
 use anydb_runtime::{AnyDbConfig, Error, Result, RuntimeMetric};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_sysview::{
-  AdvisoryRemote, BackendSignal, Error as AnydbSysviewError, PublicationMeta, PublicationTableMeta,
-  ReplicationSlotMeta, SequenceRefillHook, SequenceState, SetvalRequest, SubscriptionMeta,
-  TriggerMeta,
+  BackendSignal, PublicationMeta, PublicationTableMeta, ReplicationSlotMeta, SequenceState,
+  SetvalRequest, SubscriptionMeta, TriggerMeta,
 };
 use anydb_tenant::{
   EnabledEngineSet, EngineAllocation, RoleMember, TenantInvalidation, TenantMeta, TenantRole,

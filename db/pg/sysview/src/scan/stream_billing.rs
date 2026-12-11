@@ -31,19 +31,11 @@ pub(super) fn billing_row_li<S: MetaSource>(
         if !ctx.session.admits(scope.tenant, scope.db) {
           continue;
         }
-        let counter = ctx
-          .usage
-          .current_for(&ctx.session, scope.tenant, scope.db, ctx.now_ts);
-        let mut emitted = false;
         for bucket in ctx
           .usage
           .bucket_li_for(&ctx.session, scope.tenant, scope.db, None)
         {
-          emitted = true;
           row_li.push(hourly_row(bucket));
-        }
-        if !emitted {
-          row_li.push(billing_fallback_row(ctx, *scope, &counter, true));
         }
       }
       row_li
@@ -54,9 +46,6 @@ pub(super) fn billing_row_li<S: MetaSource>(
         if !ctx.session.admits(scope.tenant, scope.db) {
           continue;
         }
-        let counter = ctx
-          .usage
-          .current_for(&ctx.session, scope.tenant, scope.db, ctx.now_ts);
         let mut day_bucket_li: Vec<UsageBucket> = Vec::new();
         let mut day_index = HashMap::default();
         for bucket in ctx
@@ -73,12 +62,8 @@ pub(super) fn billing_row_li<S: MetaSource>(
             day_bucket_li.push(acc);
           }
         }
-        if day_bucket_li.is_empty() {
-          row_li.push(billing_fallback_row(ctx, *scope, &counter, false));
-        } else {
-          for bucket in &day_bucket_li {
-            row_li.push(daily_row(bucket));
-          }
+        for bucket in &day_bucket_li {
+          row_li.push(daily_row(bucket));
         }
       }
       row_li
@@ -169,7 +154,7 @@ pub(super) fn database_usage_row<S: MetaSource>(source: &S, ctx: &SysContext, sc
   vec![
     datum::int(scope.tenant.get() as i64),
     datum::int(scope.db.get() as i64),
-    datum::text(database_name(source, &ctx.session, scope)),
+    datum::text(database_name(source, scope)),
     datum::int(table_count(source, scope.tenant, scope.db) as i64),
     datum::int(0),
     datum::int(counter.storage_byte as i64),

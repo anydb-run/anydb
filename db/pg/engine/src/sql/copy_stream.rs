@@ -19,7 +19,7 @@ use anydb_sql_dialect::PgDialect;
 use hio_sync::AbortToken;
 
 use super::{
-  exec_bridge::{PgExecProvider, exec_diag},
+  exec_bridge::{PgQueryProvider, exec_diag},
   *,
 };
 use crate::sql::dml_host::split_record_li;
@@ -85,7 +85,7 @@ impl<B: KvClient> CopyOutStream<B> {
     if let Some(record) = self.pending.pop_front() {
       return Ok(Some(record));
     }
-    let mut ctx = ExecContext::<PgDialect, PgExecProvider<B>, B>::new_in(budget)
+    let mut ctx = ExecContext::<PgDialect, PgQueryProvider<B>, B>::new_in(budget)
       .with_abort(abort.clone())
       .with_effect(Rc::clone(&self.effect));
     ctx.now_micro = now_micro;

@@ -55,7 +55,7 @@ pub(crate) async fn execute_analyze<B: KvClient>(
       plan,
     )));
     let mut exec_ctx =
-      ExecContext::<PgDialect, PgExecProvider<B>, B>::new_in(budget).with_abort(abort.clone());
+      ExecContext::<PgDialect, PgQueryProvider<B>, B>::new_in(budget).with_abort(abort.clone());
     while exec
       .next_chunk(&mut exec_ctx)
       .await

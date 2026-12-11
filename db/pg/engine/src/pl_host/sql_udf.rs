@@ -49,7 +49,6 @@ pub(crate) struct SqlUdfReq<'a, B: KvClient = TiKvClient> {
   pub(crate) guc: &'a HashMap<String, String>,
   pub(crate) listening_channel_li: &'a [String],
   pub(crate) backend_pid: i32,
-  pub(crate) budget: anydb_base::TimeoutBudget,
   pub(crate) now_micro: i64,
   /// Cancellation token of the statement owning this evaluator.
   pub(crate) abort: Option<AbortToken>,
@@ -81,7 +80,6 @@ impl SqlUdfEval {
       guc,
       listening_channel_li,
       backend_pid,
-      budget,
       now_micro,
       abort,
     } = req;
@@ -111,7 +109,6 @@ impl SqlUdfEval {
       sequence,
       guc,
       backend_pid,
-      budget,
       listening_channel_li,
       udf_eval: None,
       abort: abort.clone(),

@@ -96,12 +96,15 @@ mod stream;
 pub(crate) use self::{
   analyze::{AnalyzeTarget, check_one_table_priv, check_plan_table_priv, execute_analyze},
   ctx::{
-    BridgeCtx, GucUpdateLi, PgHost, PgHostProvider, PgQueryHost, TransitionTableMap,
-    execute_query_plan, execute_query_plan_rc, execute_query_plan_with_cte, prepare_exec_host,
+    BridgeCtx, GucUpdateLi, PgHost, PgQueryHost, TransitionTableMap, execute_query_plan,
+    execute_query_plan_rc, execute_query_plan_with_cte, prepare_exec_host,
   },
   diag::{engine_diag, exec_diag, internal, is_schema_fence_err, store_diag},
   dml_correlated::{build_dml_correlated, compile_dml_input},
-  exec_provider::PgExecProvider,
+  exec_provider::{
+    EngineHooks, PgExecProvider, PgHostProvider, PgQueryProvider, UnavailableAdvisory,
+    UnavailableRefill,
+  },
   explain::execute_explain,
   fast_select::{
     AutocommitSelectCtx, PointSelectFastPlan, execute_point_select_autocommit,

@@ -64,7 +64,7 @@ pub async fn list(base: &str) -> Result<Vec<KeyspaceInfo>> {
       let array = keyspaces
         .as_array()
         .ok_or_else(|| Error::KeyspaceState(String::from("PD keyspace list has no array")))?;
-      out.extend(array.iter().map(parse_meta));
+      out.extend(array.iter().map(parse_meta).collect::<Result<Vec<_>>>()?);
     }
     let next = value
       .get("next_page_token")
@@ -91,8 +91,10 @@ pub async fn load(base: &str, name: &str) -> Result<Option<KeyspaceInfo>> {
   }
   let response = response.ensure_success(&url)?;
   let value: Value = sonic_rs::from_str(&response.body)?;
-  let meta = value.get("keyspace").unwrap_or(&value);
-  Ok(Some(parse_meta(meta)))
+  let meta = value
+    .get("keyspace")
+    .ok_or_else(|| missing_field("keyspace"))?;
+  Ok(Some(parse_meta(meta)?))
 }
 
 /// Creates one keyspace through the PD HTTP API v2.
@@ -156,14 +158,19 @@ pub fn info_result(info: &KeyspaceInfo) -> ResultSet {
   list_result(slice::from_ref(info))
 }
 
-fn parse_meta(value: &Value) -> KeyspaceInfo {
-  KeyspaceInfo {
-    id: u64_of(value.get("id")).unwrap_or(0),
-    name: text_of(value.get("name")).unwrap_or_default(),
-    state: state_of(value.get("state")),
-    created_at: i64_of(value.get("created_at")).unwrap_or(0),
-    state_changed_at: i64_of(value.get("state_changed_at")).unwrap_or(0),
-  }
+fn parse_meta(value: &Value) -> Result<KeyspaceInfo> {
+  Ok(KeyspaceInfo {
+    id: u64_of(value.get("id")).ok_or_else(|| missing_field("id"))?,
+    name: text_of(value.get("name")).ok_or_else(|| missing_field("name"))?,
+    state: state_of(value.get("state")).ok_or_else(|| missing_field("state"))?,
+    created_at: i64_of(value.get("created_at")).ok_or_else(|| missing_field("created_at"))?,
+    state_changed_at: i64_of(value.get("state_changed_at"))
+      .ok_or_else(|| missing_field("state_changed_at"))?,
+  })
+}
+
+fn missing_field(field: &str) -> Error {
+  Error::KeyspaceState(format!("PD keyspace is missing field `{field}`"))
 }
 
 fn text_of(value: Option<&Value>) -> Option<String> {
@@ -187,19 +194,17 @@ fn i64_of(value: Option<&Value>) -> Option<i64> {
 }
 
 /// Maps a wire state value to its upper-case name.
-pub fn state_of(value: Option<&Value>) -> String {
-  let Some(value) = value else {
-    return String::from("UNKNOWN");
-  };
+pub fn state_of(value: Option<&Value>) -> Option<String> {
+  let value = value?;
   if let Some(text) = value.as_str() {
-    return text.to_ascii_uppercase();
+    return Some(text.to_ascii_uppercase());
   }
   match value.as_u64() {
-    Some(0) => String::from("ENABLED"),
-    Some(1) => String::from("DISABLED"),
-    Some(2) => String::from("ARCHIVED"),
-    Some(3) => String::from("TOMBSTONE"),
-    _ => String::from("UNKNOWN"),
+    Some(0) => Some(String::from("ENABLED")),
+    Some(1) => Some(String::from("DISABLED")),
+    Some(2) => Some(String::from("ARCHIVED")),
+    Some(3) => Some(String::from("TOMBSTONE")),
+    _ => None,
   }
 }
 

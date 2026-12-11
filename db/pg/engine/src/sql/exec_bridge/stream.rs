@@ -15,7 +15,7 @@ use crate::sql::{GucWrite, dml_host::run_dml_cte};
 /// Ownable incremental query state held inside an extended-protocol portal.
 pub(crate) struct PortalStream<B: KvClient> {
   pub(crate) exec: PhysExec<B>,
-  pub(crate) exec_ctx: ExecContext<PgDialect, PgExecProvider<B>, B>,
+  pub(crate) exec_ctx: ExecContext<PgDialect, PgQueryProvider<B>, B>,
   pub(crate) guc_update_li: Rc<RefCell<Vec<GucWrite>>>,
   pub(crate) eval_effect: Rc<RefCell<EvalEffect>>,
   pub(crate) explicit: bool,
@@ -37,7 +37,7 @@ pub(crate) type PortalPullFut<'a> =
 #[inline(never)]
 pub(crate) fn pull_portal_fut<'a, B: KvClient>(
   exec: &'a mut PhysExec<B>,
-  ctx: &'a mut ExecContext<PgDialect, PgExecProvider<B>, B>,
+  ctx: &'a mut ExecContext<PgDialect, PgQueryProvider<B>, B>,
 ) -> PortalPullFut<'a> {
   Box::pin(exec.pull_portal(ctx))
 }
@@ -88,7 +88,7 @@ pub(crate) async fn prepare_query_stream_rc<B: KvClient>(
     sql_srf,
   };
   let exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, compile_cfg)?;
-  let mut exec_ctx = ExecContext::<PgDialect, PgExecProvider<B>, B>::new_in(ctx.budget)
+  let mut exec_ctx = ExecContext::<PgDialect, PgQueryProvider<B>, B>::new_in(ctx.budget)
     .with_abort(ctx.abort.clone())
     .with_effect(Rc::clone(&ctx.effect))
     .with_max_row(init.max_row);

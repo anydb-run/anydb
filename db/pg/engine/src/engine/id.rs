@@ -7,10 +7,13 @@
 use core::num::NonZeroU32;
 
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, LockMode, LockReq};
-use anydb_sysview::{AdvisoryCall, AdvisoryKey, Error as SysviewError};
+use anydb_sysview::{
+  AdvisoryCall, AdvisoryKey, AdvisoryOp, AdvisoryReply, Error as SysviewError, SequenceRefill,
+};
 use hio::Either;
 
 use super::*;
+use crate::sql::exec_bridge::EngineHooks;
 
 impl<B: KvClient> EngineCtx<B> {
   /// Highest invalidation epoch observed across resident databases.
@@ -253,62 +256,6 @@ impl<B: KvClient> EngineCtx<B> {
       .get(&pid)
       .map(|reg| reg.source.token())
   }
-
-  /// Builds the cluster advisory facade attached to one session's `SysContext`.
-  pub(crate) fn advisory_remote(
-    &self,
-    tenant: TenantId,
-    db: DatabaseId,
-    session: u64,
-    budget: TimeoutBudget,
-  ) -> Rc<AdvisoryRemote> {
-    let cancel = self.session_cancel_token(u32::try_from(session).unwrap_or(0));
-    let manager = Rc::clone(&self.advisory);
-    let wake = Rc::clone(&self.lock_wake);
-    let call = AdvisoryCall::new(Rc::new(move |op| {
-      let manager = Rc::clone(&manager);
-      let wake = Rc::clone(&wake);
-      let cancel = cancel.clone();
-      Box::pin(async move {
-        run_advisory(
-          &manager,
-          wake.as_ref(),
-          cancel.as_ref(),
-          AdvisoryScope {
-            tenant,
-            db,
-            session,
-            budget,
-          },
-          op,
-        )
-        .await
-      }) as anydb_sysview::AdvisoryFuture
-    }));
-    Rc::new(AdvisoryRemote::new(call))
-  }
-
-  /// Builds the callback a system-function host uses to reserve sequence values.
-  ///
-  /// The hook only fires mid-statement, after the statement entry already made
-  /// the scope resident, so it refills from that resident view without another
-  /// load.
-  pub(crate) fn sequence_refill_hook_for(
-    &self,
-    sequence: &Rc<RefCell<SequenceState>>,
-    budget: TimeoutBudget,
-  ) -> SequenceRefillHook {
-    let runtime = self.sequence_runtime_for(Rc::clone(sequence));
-    SequenceRefillHook::new(Rc::new(move || {
-      let runtime = runtime.clone();
-      Box::pin(async move {
-        runtime
-          .refill_pending(|_, _| Box::pin(async { Ok(()) }), budget)
-          .await
-          .map_err(|err| AnydbSysviewError::NotFound(err.to_string()))
-      })
-    }))
-  }
 }
 
 /// Result alias of the system-view host.
@@ -321,6 +268,81 @@ struct AdvisoryScope {
   db: DatabaseId,
   session: u64,
   budget: TimeoutBudget,
+}
+
+impl<B: KvClient> EngineHooks for EngineCtx<B> {
+  type Advisory = EngineAdvisoryCall<B>;
+  type Refill = EngineSequenceRefill<B>;
+
+  fn advisory_call(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    session: u64,
+    budget: TimeoutBudget,
+  ) -> Self::Advisory {
+    EngineAdvisoryCall {
+      manager: Rc::clone(&self.advisory),
+      wake: Rc::clone(&self.lock_wake),
+      cancel: self.session_cancel_token(u32::try_from(session).unwrap_or(0)),
+      scope: AdvisoryScope {
+        tenant,
+        db,
+        session,
+        budget,
+      },
+    }
+  }
+
+  fn sequence_refill(
+    &self,
+    sequence: &Rc<RefCell<SequenceState>>,
+    budget: TimeoutBudget,
+  ) -> Self::Refill {
+    EngineSequenceRefill {
+      runtime: self.sequence_runtime_for(Rc::clone(sequence)),
+      budget,
+    }
+  }
+}
+
+/// Lease-store callback of one session, monomorphized into the system host.
+#[derive(Clone)]
+pub(crate) struct EngineAdvisoryCall<B: KvClient> {
+  manager: Rc<AdvisoryLockManager<B>>,
+  wake: Rc<MeshLockWake>,
+  cancel: Option<AbortToken>,
+  scope: AdvisoryScope,
+}
+
+impl<B: KvClient> AdvisoryCall for EngineAdvisoryCall<B> {
+  async fn call(&self, op: AdvisoryOp) -> SysResult<AdvisoryReply> {
+    run_advisory(
+      &self.manager,
+      self.wake.as_ref(),
+      self.cancel.as_ref(),
+      self.scope,
+      op,
+    )
+    .await
+  }
+}
+
+/// Sequence reservation callback of one session.
+#[derive(Clone)]
+pub(crate) struct EngineSequenceRefill<B: KvClient> {
+  runtime: SequenceRuntime<B>,
+  budget: TimeoutBudget,
+}
+
+impl<B: KvClient> SequenceRefill for EngineSequenceRefill<B> {
+  async fn refill(&self) -> SysResult<()> {
+    self
+      .runtime
+      .refill_pending(|_, _| Box::pin(async { Ok(()) }), self.budget)
+      .await
+      .map_err(|err| SysviewError::NotFound(err.to_string()))
+  }
 }
 
 /// Executes one parked advisory request against the unified lock manager.
