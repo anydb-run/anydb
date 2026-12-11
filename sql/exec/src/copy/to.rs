@@ -76,15 +76,14 @@ impl<B: KvClient> CopyToExec<B> {
         self.done = true;
         return Ok(None);
       };
-      let row_li = chunk.into_row_li();
-      if row_li.is_empty() {
+      if chunk.is_empty() {
         continue;
       }
       let time_zone = ctx
         .effect()
         .and_then(|effect| effect.borrow().time_zone());
       let mut payload = String::new();
-      for row in &row_li {
+      for row in chunk.row_iter() {
         let cfg = CopyRowCfg {
           format: self.format,
           delimiter: char::from(self.delimiter),
@@ -92,10 +91,10 @@ impl<B: KvClient> CopyToExec<B> {
           col_ty_li: &self.col_ty_li,
           time_zone: time_zone.as_ref(),
         };
-        format_copy_row(row, &cfg, &mut payload);
+        format_copy_row(&row, &cfg, &mut payload);
       }
       ensure_work_mem(payload.len(), ctx.work_mem)?;
-      return Ok(Some(DataChunk::from_row_li(
+      return Ok(Some(DataChunk::from_row_iter(
         self.out_ty.clone(),
         vec![vec![OwnedDatum::Text(payload.into())]],
       )?));

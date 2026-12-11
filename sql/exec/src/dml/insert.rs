@@ -415,7 +415,7 @@ impl<B: KvClient> InsertExec<B> {
     if returning_row_li.is_empty() {
       return Ok(None);
     }
-    Ok(Some(DataChunk::from_row_li(
+    Ok(Some(DataChunk::from_row_iter(
       self.out_ty.clone(),
       returning_row_li,
     )?))

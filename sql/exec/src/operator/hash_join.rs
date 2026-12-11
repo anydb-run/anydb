@@ -97,7 +97,7 @@ impl<B: KvClient> HashJoinExec<B> {
         self.bucket_next.clear();
         self.null_build_idx_li.clear();
         let accumulated_chunk =
-          DataChunk::from_row_li(self.build.schema().to_vec(), accumulated)?;
+          DataChunk::from_row_iter(self.build.schema().to_vec(), accumulated)?;
         self
           .partition_build(&mut manager, &accumulated_chunk, ctx)
           .await?;
@@ -502,7 +502,7 @@ fn push_hash_chain(head: &mut HashMap<u64, (u32, u32)>, next: &mut Vec<u32>, has
 /// Copies one live row of `chunk` into `row`.
 fn fill_chunk_row(chunk: &DataChunk, index: usize, row: &mut [OwnedDatum]) {
   for (col, slot) in row.iter_mut().enumerate() {
-    *slot = chunk.value(index, col).cloned().unwrap_or(OwnedDatum::Null);
+    *slot = chunk.owned(index, col).unwrap_or(OwnedDatum::Null);
   }
 }
 
@@ -519,11 +519,14 @@ fn estimate_chunk_byte(chunk: &DataChunk) -> usize {
       .saturating_mul(size_of::<OwnedDatum>())
       .saturating_add(24),
   );
-  let heap: usize = (0..chunk.col_len())
-    .filter_map(|col| chunk.col_slice(col))
-    .flatten()
-    .map(datum_heap_byte)
-    .sum();
+  let mut heap = 0usize;
+  for row in 0..chunk.row_len() {
+    for col in 0..chunk.col_len() {
+      if let Some(value) = chunk.owned(row, col) {
+        heap = heap.saturating_add(datum_heap_byte(&value));
+      }
+    }
+  }
   base.saturating_add(heap)
 }
 

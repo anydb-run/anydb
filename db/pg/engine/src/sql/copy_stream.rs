@@ -100,7 +100,7 @@ impl<B: KvClient> CopyOutStream<B> {
         }
         return Ok(None);
       };
-      let row_li = chunk.into_row_li();
+      let row_li = chunk.row_iter().collect::<Vec<_>>();
       if row_li.is_empty() {
         continue;
       }

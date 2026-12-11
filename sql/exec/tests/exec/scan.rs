@@ -127,7 +127,7 @@ fn portal_limit_is_root_only_above_project_and_filter() -> TestResult {
     let mut context = ctx().with_max_row(Some(2));
     let mut row_li = Vec::new();
     while let Some(chunk) = exec.pull_portal(&mut context).await? {
-      row_li.extend(chunk.into_row_li());
+      row_li.extend(chunk.row_iter());
       if context.suspended {
         context.resume(Some(2));
       }

@@ -628,7 +628,7 @@ async fn write_raw_run<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   if row_li.is_empty() {
     return Ok(());
   }
-  let chunk = DataChunk::from_row_li(input_ty.to_vec(), row_li)?;
+  let chunk = DataChunk::from_row_iter(input_ty.to_vec(), row_li)?;
   manager
     .write_run(0, &chunk, RunFilterKind::None, ctx)
     .await?;

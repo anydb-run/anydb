@@ -161,7 +161,7 @@ async fn run(plan: &PlanIr, source_li: Vec<FixtureSource>) -> anydb_exec::Result
   let mut ctx = ExecContext::<OracleDialect, NoSysView>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
-    out.extend(chunk.into_row_li());
+    out.extend(chunk.row_iter());
   }
   Ok(out)
 }
@@ -301,7 +301,7 @@ fn a_leaf_at_the_depth_limit_is_not_an_error() -> TestResult {
       .await?
       .expect("a leaf at the depth limit still emits its row");
     assert_eq!(
-      chunk.into_row_li(),
+      chunk.row_iter().collect::<Vec<_>>(),
       vec![vec![
         OwnedDatum::Int8(1),
         OwnedDatum::Null,
@@ -402,7 +402,7 @@ fn deep_chain_uses_the_equi_index_and_streams_paths() -> TestResult {
     let mut row_cnt = 0usize;
     let mut last_path = String::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
-      let rows = chunk.into_row_li();
+      let rows = chunk.row_iter().collect::<Vec<_>>();
       row_cnt = row_cnt.saturating_add(rows.len());
       if let Some(row) = rows.last()
         && let Some(OwnedDatum::Text(text)) = row.get(7)

@@ -254,7 +254,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         None => pull_portal_fut(&mut stream.exec, &mut stream.exec_ctx).await,
       };
       match chunk_res {
-        Ok(Some(chunk)) => row_li.extend(chunk.into_row_li()),
+        Ok(Some(chunk)) => row_li.extend(chunk.row_iter()),
         Ok(None) => break,
         Err(err) => {
           if let Error::Store(ref store_err) = err

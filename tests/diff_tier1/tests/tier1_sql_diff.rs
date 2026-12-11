@@ -62,7 +62,7 @@ async fn grouping_row_li(set_li: Vec<Vec<usize>>) -> Result<Vec<DataRow>, TestEr
   let mut exec_ctx = ExecContext::new(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut exec_ctx).await? {
-    out.extend(chunk.into_row_li());
+    out.extend(chunk.row_iter());
   }
   Ok(out)
 }

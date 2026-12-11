@@ -95,7 +95,7 @@ impl<B: KvClient> DistinctExec<B> {
         self.done = true;
         break;
       };
-      let mut row_iter = chunk.into_row_li().into_iter();
+      let mut row_iter = chunk.row_iter();
       while let Some(row) = row_iter.next() {
         let key = row_key(&row, &self.key_col_li)?;
         let key_byte = key.len();
@@ -112,7 +112,7 @@ impl<B: KvClient> DistinctExec<B> {
         }
         if self.pending.len() >= DEFAULT_CHUNK_ROW_CNT {
           let row_li = take(&mut self.pending);
-          return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?));
+          return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?));
         }
       }
     }
@@ -120,7 +120,7 @@ impl<B: KvClient> DistinctExec<B> {
       return Ok(None);
     }
     let row_li = take(&mut self.pending);
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
+    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
   }
 
   /// Partitions every seen key and buffered row by key hash, then drains the
@@ -161,7 +161,7 @@ impl<B: KvClient> DistinctExec<B> {
     while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
       ctx.checkpoint().await?;
       self
-        .write_distinct_part_li(&mut manager, chunk.into_row_li(), ctx)
+        .write_distinct_part_li(&mut manager, chunk.row_iter().collect(), ctx)
         .await?;
     }
     self.done = true;
@@ -196,7 +196,7 @@ impl<B: KvClient> DistinctExec<B> {
       let Ok(part) = u16::try_from(part) else {
         continue;
       };
-      let chunk = DataChunk::from_row_li(self.out_ty.clone(), row_li)?;
+      let chunk = DataChunk::from_row_iter(self.out_ty.clone(), row_li)?;
       manager
         .write_run(part, &chunk, RunFilterKind::None, ctx)
         .await?;
@@ -247,7 +247,7 @@ impl<B: KvClient> DistinctExec<B> {
         }
       }
       if !out.is_empty() {
-        return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out)?));
+        return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), out)?));
       }
       self.part_reader_li.clear();
       self.part_reader_cursor = 0;

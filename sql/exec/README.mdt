@@ -50,6 +50,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   memcomparable digest.
 - `SpillManager` writes through `hio_buf::AlignedBuf`, removes each discarded
   `spill-{id}.run` file and releases its runs on `Drop`.
+- `DataChunk` keeps one typed lane per column: fixed-width scalars in a
+  contiguous native array, text, `bytea` and `jsonb` in one byte buffer with a
+  `u32` offset table, and a compact null bitmap per lane. A filter installs a
+  `SelVec` selection without copying column data, and `CoprBatch` projects
+  straight into these lanes.
 - `InsertExec` supports `ON CONFLICT DO NOTHING / DO UPDATE / DO SELECT`,
   `RETURNING WITH (OLD, NEW)`, primary and secondary unique conflict probes,
   exact lock strength for `DO SELECT` and AutoID allocation deferred until the

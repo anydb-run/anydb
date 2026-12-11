@@ -14,8 +14,8 @@ pub fn encode_chunk_range(
   out.extend_from_slice(&row_cnt.to_le_bytes());
   for row in start..end {
     for col in 0..col_ty.len() {
-      let value = chunk.value(row, col).ok_or(Error::RowWidth)?;
-      encode_value(value, &mut out);
+      let value = chunk.owned(row, col).ok_or(Error::RowWidth)?;
+      encode_value(&value, &mut out);
     }
   }
   Ok(out)

@@ -4,7 +4,7 @@ async fn copy_payload(
 ) -> Result<String, Box<dyn error::Error>> {
   let mut payload = String::new();
   while let Some(chunk) = pull(exec, ctx).await? {
-    for row in chunk.into_row_li() {
+    for row in chunk.row_iter().collect::<Vec<_>>() {
       if let Some(OwnedDatum::Text(text)) = row.first() {
         payload.push_str(text.as_str());
       }

@@ -179,7 +179,7 @@ async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B: KvClient>
   if let Some(inner) = exists.inner.as_mut() {
     while let Some(chunk) = next_boxed(inner, ctx).await? {
       ctx.checkpoint().await?;
-      for row in chunk.into_row_li() {
+      for row in chunk.row_iter() {
         if encode_inner_key_into(&exists.inner_key_li, &row, &mut key_buf, ctx)?
           && !set.contains(&key_buf)
         {
@@ -222,7 +222,7 @@ async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSpi, B: KvCli
   if let Some(inner) = agg.inner.as_mut() {
     while let Some(chunk) = next_boxed(inner, ctx).await? {
       ctx.checkpoint().await?;
-      for row in chunk.into_row_li() {
+      for row in chunk.row_iter() {
         if !encode_inner_key_into(&agg.inner_key_li, &row, &mut key_buf, ctx)? {
           continue;
         }
@@ -388,9 +388,8 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
-      let row_li = chunk.into_row_li();
-      let mut out_li = Vec::with_capacity(row_li.len());
-      for row in row_li {
+      let mut out_li = Vec::with_capacity(chunk.row_len());
+      for row in chunk.row_iter() {
         eval_correlated_plan_li(
           &mut self.plan_li,
           &self.outer,
@@ -416,7 +415,7 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
         }
       }
       if !out_li.is_empty() {
-        return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out_li)?));
+        return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), out_li)?));
       }
     }
     Ok(None)

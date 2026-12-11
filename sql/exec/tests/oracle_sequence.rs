@@ -180,7 +180,7 @@ async fn run_with_state<L: LeafBuilder<MockTiKvClient> + 'static>(
       .build_root()?;
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
-    out.extend(chunk.into_row_li());
+    out.extend(chunk.row_iter());
   }
   Ok(out)
 }
@@ -195,7 +195,7 @@ async fn run<L: LeafBuilder<MockTiKvClient> + 'static>(
       .build_root()?;
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
-    out.extend(chunk.into_row_li());
+    out.extend(chunk.row_iter());
   }
   Ok(out)
 }
@@ -350,15 +350,10 @@ fn distributed_sequence_state_advances_from_the_durable_window() -> TestResult {
       ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut value_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
-      value_li.extend(
-        chunk
-          .into_row_li()
-          .into_iter()
-          .filter_map(|row| match row.get(1) {
-            Some(OwnedDatum::Int8(value)) => Some(*value),
-            _ => None,
-          }),
-      );
+      value_li.extend(chunk.row_iter().filter_map(|row| match row.get(1) {
+        Some(OwnedDatum::Int8(value)) => Some(*value),
+        _ => None,
+      }));
     }
     assert_eq!(value_li.len(), 5);
     assert!(value_li.windows(2).all(|pair| pair[1] == pair[0] + 1));
@@ -395,15 +390,10 @@ fn standalone_sequence_meta_cycles_inside_its_bounds() -> TestResult {
       ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut value_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
-      value_li.extend(
-        chunk
-          .into_row_li()
-          .into_iter()
-          .filter_map(|row| match row.get(1) {
-            Some(OwnedDatum::Int8(value)) => Some(*value),
-            _ => None,
-          }),
-      );
+      value_li.extend(chunk.row_iter().filter_map(|row| match row.get(1) {
+        Some(OwnedDatum::Int8(value)) => Some(*value),
+        _ => None,
+      }));
     }
     assert_eq!(value_li, vec![10, 15, 20, 10]);
     Ok::<(), Box<dyn error::Error>>(())
@@ -515,7 +505,7 @@ fn per_occurrence_sequence_metadata_steps_independently() -> TestResult {
       ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut row_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
-      row_li.extend(chunk.into_row_li());
+      row_li.extend(chunk.row_iter());
     }
     assert_eq!(
       row_li,
@@ -579,10 +569,7 @@ async fn distributed_next_value(
     .next_chunk(ctx)
     .await?
     .ok_or(Error::Invalid("sequence produced no row"))?;
-  let row = chunk
-    .into_row_li()
-    .pop()
-    .ok_or(Error::Invalid("empty row"))?;
+  let row = chunk.row_iter().last().ok_or(Error::Invalid("empty row"))?;
   match row.get(1) {
     Some(OwnedDatum::Int8(value)) => Ok(*value),
     _ => Err(Error::Invalid("sequence value is missing")),

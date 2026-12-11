@@ -231,7 +231,7 @@ impl<B: KvClient> LateralJoinExec<B> {
     let Some(row_li) = take_row_slice(&mut self.output_li, &mut self.cursor) else {
       return Ok(None);
     };
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
+    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
   }
 }
 
@@ -324,7 +324,7 @@ impl<B: KvClient> RecursiveCteExec<B> {
     let Some(row_li) = take_row_slice(&mut self.output_li, &mut self.cursor) else {
       return Ok(None);
     };
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
+    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
   }
 }
 
@@ -372,7 +372,7 @@ impl DeltaExec {
     if row_li.is_empty() {
       return Ok(None);
     }
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
+    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
   }
 }
 

@@ -28,7 +28,7 @@ fn enum_dispatch_pipeline_filter_limit_and_portal() -> TestResult {
       .ok_or("missing portal batch")?;
     assert_eq!(first.row_len(), 1);
     assert!(context.suspended);
-    assert_eq!(first.value(0, 0), Some(&OwnedDatum::Int8(0)));
+    assert_eq!(first.owned(0, 0), Some(OwnedDatum::Int8(0)));
     let exhausted = portal.pull_portal(&mut context).await?;
     assert!(exhausted.is_none());
     context.resume(Some(10));
@@ -36,7 +36,7 @@ fn enum_dispatch_pipeline_filter_limit_and_portal() -> TestResult {
       .pull_portal(&mut context)
       .await?
       .ok_or("missing resumed batch")?;
-    assert_eq!(second.value(0, 0), Some(&OwnedDatum::Int8(1)));
+    assert_eq!(second.owned(0, 0), Some(OwnedDatum::Int8(1)));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

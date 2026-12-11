@@ -236,7 +236,7 @@ impl<B: KvClient> TableScanExec<B> {
       if remaining >= DEFAULT_CHUNK_ROW_CNT || (remaining > 0 && self.done) {
         let take_cnt = DEFAULT_CHUNK_ROW_CNT.min(remaining);
         let row_li: Vec<DataRow> = self.pending.drain(..take_cnt).collect();
-        return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?));
+        return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?));
       }
       if self.done {
         return Ok(None);

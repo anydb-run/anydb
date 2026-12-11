@@ -523,7 +523,7 @@ impl<B: KvClient> UpdateExec<B> {
     if row_li.is_empty() {
       return Ok(None);
     }
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
+    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
   }
 }
 

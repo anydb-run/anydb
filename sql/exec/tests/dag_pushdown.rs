@@ -298,7 +298,7 @@ fn compiled_dag_runs_over_the_mock_coprocessor() -> TestResult {
       ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut row_li: Vec<DataRow> = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
-      row_li.extend(chunk.into_row_li());
+      row_li.extend(chunk.row_iter());
     }
     assert_eq!(row_li, vec![vec![OwnedDatum::Text("b".into())]]);
     Ok::<(), Box<dyn error::Error>>(())

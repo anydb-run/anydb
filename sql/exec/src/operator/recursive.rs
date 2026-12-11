@@ -125,7 +125,7 @@ impl<B: KvClient> PkLookupJoinExec<B> {
     let target = self.batch_size.max(1);
     while self.outer_buf.len() < target && !self.outer_done {
       match next_boxed(&mut self.outer, ctx).await? {
-        Some(chunk) => self.outer_buf.extend(chunk.into_row_li()),
+        Some(chunk) => self.outer_buf.extend(chunk.row_iter()),
         None => self.outer_done = true,
       }
     }
@@ -261,7 +261,7 @@ impl<B: KvClient> PkLookupJoinExec<B> {
         out_row_li.push(combined);
       }
       if !out_row_li.is_empty() {
-        return Ok(Some(DataChunk::from_row_li(
+        return Ok(Some(DataChunk::from_row_iter(
           self.out_ty.clone(),
           out_row_li,
         )?));

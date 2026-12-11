@@ -208,8 +208,10 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
           (None, 0)
         } else {
           // Read the key column straight from the columnar batch.
-          let key_li = chunk.col_slice(*key_col).unwrap_or(&[]);
-          RuntimeFilter::build(key_li, *ty, true)?
+          let key_li: Vec<OwnedDatum> = (0..chunk.row_len())
+            .map(|row| chunk.owned(row, *key_col).unwrap_or(OwnedDatum::Null))
+            .collect();
+          RuntimeFilter::build(&key_li, *ty, true)?
             .to_blob()
             .map_or((None, 0), |blob| (Some(blob), 1))
         }
@@ -322,7 +324,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
     while let Some(row) = reader.next_row(ctx).await? {
       row_li.push(row);
     }
-    Ok(Some(DataChunk::from_row_li(col_ty.to_vec(), row_li)?))
+    Ok(Some(DataChunk::from_row_iter(col_ty.to_vec(), row_li)?))
   }
 
   /// Reads every run of one partition.
@@ -394,8 +396,8 @@ impl<D: SpillDevice + 'static> Drop for SpillManager<D> {
 fn sorted_key_at(chunk: &DataChunk, row: usize, key_col_li: &[usize]) -> Result<Vec<u8>> {
   let mut out = Vec::new();
   for col in key_col_li {
-    let value = chunk.value(row, *col).unwrap_or(&OwnedDatum::Null);
-    let key = key_datum(value);
+    let value = chunk.owned(row, *col).unwrap_or(OwnedDatum::Null);
+    let key = key_datum(&value);
     encode_key_li(&[key], &mut out).map_err(|_| Error::CorruptSpill("key encoding failed"))?;
   }
   Ok(out)
