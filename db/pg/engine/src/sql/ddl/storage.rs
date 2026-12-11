@@ -2,13 +2,13 @@
 
 use anydb_kv::KvClient;
 use anydb_sysview::SetvalRequest;
-use ihash::HashMap;
 
 use super::{
   context::{DdlCtx, node_id_part_li, resolve_object_schema},
   prelude::*,
 };
 use crate::{
+  auth::role_member_pair_li,
   engine::{EmbedCatalog, PRIV_TRUNCATE},
   sql::exec_bridge::check_one_table_priv,
 };
@@ -151,6 +151,56 @@ pub(super) async fn drop_table_storage<B: KvClient>(
       .dir
       .borrow_mut()
       .drop_sequence_in(auth.tenant_id, auth.db_id, seq_schema, &seq_name);
+    engine
+      .sequence
+      .borrow_mut()
+      .invalidate_seq(auth.tenant_id, auth.db_id, seq_schema, &seq_name);
+  }
+  Ok(())
+}
+
+/// Deletes every catalog and resident sequence owned by one dropped column.
+pub(super) async fn drop_owned_sequence_li<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  table_id: TableId,
+  col_id: ColId,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let owned_seq_li: Vec<(SchemaId, String, u32)> = engine
+    .dir
+    .borrow()
+    .sequence_li(auth.tenant_id, auth.db_id)
+    .filter_map(|entry| {
+      let (owner_table, owner_col) = entry.owned_by?;
+      (owner_table == table_id && owner_col == col_id).then(|| {
+        (
+          entry.meta.schema_id,
+          entry.meta.name.to_string(),
+          entry.meta.pg_oid.get(),
+        )
+      })
+    })
+    .collect();
+  for (seq_schema, seq_name, seq_oid) in owned_seq_li {
+    catalog_store::delete_sequence_row(
+      &engine.catalog,
+      auth.tenant_id,
+      auth.db_id,
+      seq_schema,
+      seq_oid,
+      budget,
+    )
+    .await
+    .map_err(engine_diag)?;
+    engine
+      .dir
+      .borrow_mut()
+      .drop_sequence_in(auth.tenant_id, auth.db_id, seq_schema, &seq_name);
+    engine
+      .sequence
+      .borrow_mut()
+      .invalidate_seq(auth.tenant_id, auth.db_id, seq_schema, &seq_name);
   }
   Ok(())
 }
@@ -291,20 +341,7 @@ pub(super) async fn exec_truncate<B: KvClient>(
     .tenant_snapshot(auth.tenant_id, budget)
     .await
     .map_err(engine_diag)?;
-  let mut role_name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
-  for role in &snapshot.role_li {
-    role_name_by_id.insert(role.role_id, role.name.clone());
-  }
-  let role_member_li = snapshot
-    .role_member_li
-    .iter()
-    .filter_map(|member| {
-      Some((
-        role_name_by_id.get(&member.role_id)?.clone(),
-        role_name_by_id.get(&member.member_id)?.clone(),
-      ))
-    })
-    .collect();
+  let role_member_li = role_member_pair_li(&snapshot);
   let cat = EmbedCatalog {
     role_li: snapshot.role_li.clone(),
     role_member_li,
@@ -369,18 +406,30 @@ pub(super) async fn exec_truncate<B: KvClient>(
         auth.db_id.get(),
         meta.table_id.get(),
       );
-      let dir = engine.dir.borrow();
-      for col in &meta.column_li {
-        if col.dropped {
-          continue;
-        }
-        let candidate = format!("{}_{}_seq", meta.name.as_str(), col.name.as_str());
-        if let Some(entry) = dir.sequence_in(auth.tenant_id, auth.db_id, meta.schema_id, &candidate)
-        {
-          let key = (meta.schema_id, entry.meta.name.to_string(), entry.min_value);
-          if !seq_reset_li.contains(&key) {
-            seq_reset_li.push(key);
-          }
+      // Ownership is the single source of truth: a renamed table still resets
+      // its identity sequences, while an unrelated same-named sequence with no
+      // owner is left untouched.
+      for (schema_id, seq_name, min_val) in engine
+        .dir
+        .borrow()
+        .sequence_li(auth.tenant_id, auth.db_id)
+        .filter(|entry| {
+          entry
+            .owned_by
+            .is_some_and(|(table_id, _)| table_id == meta.table_id)
+        })
+        .map(|entry| {
+          (
+            entry.meta.schema_id,
+            entry.meta.name.to_string(),
+            entry.min_value,
+          )
+        })
+        .collect::<Vec<_>>()
+      {
+        let key = (schema_id, seq_name, min_val);
+        if !seq_reset_li.contains(&key) {
+          seq_reset_li.push(key);
         }
       }
     }

@@ -219,8 +219,8 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Validates connection, database access, membership, and optional replication privilege.
   ///
-  /// Every failure keeps its own SQLSTATE: a storage or control-plane fault is
-  /// reported as an internal error instead of an administrative shutdown, a
+  /// Every failure keeps its own SQLSTATE: a KV read fault keeps the storage
+  /// layer's recovery class instead of collapsing into an internal error, a
   /// missing database is `3D000`, a disabled login is `28000` and a database
   /// refusing connections is `55000`.
   pub async fn validate_session_access(
@@ -284,11 +284,14 @@ impl<B: KvClient> EngineCtx<B> {
       ));
     }
     if !role_can_access_db(role, database, &snapshot) {
-      return Err(pg_error("42501", "permission denied for database"));
+      return Err(pg_error(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        "permission denied for database",
+      ));
     }
     if require_repl && role.scope != RoleScope::ClusterSuperuser && !role.can_replicate {
       return Err(pg_error(
-        "42501",
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
         "must be superuser or replication role to start replication",
       ));
     }
@@ -458,6 +461,9 @@ fn startup_role_diag(reject: StartupRoleReject<'_>, db_name: &str) -> Box<PgDiag
 fn session_access_diag(err: RuntimeError) -> Box<PgDiag> {
   match err {
     RuntimeError::Kv(kv) => pg_error(kv.sqlstate(), kv.to_string()),
+    // A catalog read wraps its storage failure, so unwrap it instead of
+    // reporting the recovery class as an internal error.
+    RuntimeError::Catalog(CatalogError::Kv(kv)) => pg_error(kv.sqlstate(), kv.to_string()),
     other => engine_diag(other),
   }
 }

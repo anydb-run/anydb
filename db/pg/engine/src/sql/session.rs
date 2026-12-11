@@ -21,7 +21,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let tier2_id = engine.tier2.new_session();
     let notify_wake = engine.tier2.wake_handle(tier2_id);
     let plan_cache = None;
-    let mut bypass_rls = auth.is_superuser;
+    // The login baseline is captured before any startup role widens
+    // `bypass_rls`, so `RESET ROLE` and `SET ROLE NONE` restore the privilege
+    // of the authenticated user rather than the startup role.
+    let login_bypass_rls = auth.is_superuser;
+    let mut bypass_rls = login_bypass_rls;
     let login_auth = auth.clone();
     let session_pid = embedded_pid(engine.node_id, engine.core_id.get(), tier2_id);
     let activity = SessionActivity {
@@ -83,7 +87,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       engine,
       auth: effective_auth,
       login_auth,
-      login_bypass_rls: bypass_rls,
+      login_bypass_rls,
       bypass_rls,
       session_timeout: TimeoutCfg::default(),
       txn: None,
@@ -177,6 +181,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
       LocalGucUndo::Role(auth, bypass_rls) => {
         self.auth = *auth;
         self.bypass_rls = bypass_rls;
+        // `SHOW role` must agree with the restored effective role: the login
+        // role clears the setting, any other role restores its name.
+        if self.auth.role_id == self.login_auth.role_id {
+          self.guc.remove("role");
+        } else {
+          self
+            .guc
+            .insert(String::from("role"), self.auth.role_name.to_string());
+        }
       }
     }
   }
@@ -358,6 +371,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         self.auth.scope = target.scope;
         self.auth.is_superuser = target.scope == RoleScope::ClusterSuperuser;
         self.auth.can_replicate = target.can_replicate;
+        self.auth.role_ceiling = target.timeout_ceiling;
         self.bypass_rls = target.bypass_rls || self.auth.is_superuser;
         self
           .guc

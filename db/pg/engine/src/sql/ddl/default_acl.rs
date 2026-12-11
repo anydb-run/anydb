@@ -4,16 +4,18 @@
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
 use anydb_tenant::TenantRole;
-use ihash::HashMap;
 
 use super::{
   acl_owner::{find_kw_pos, first_ident_token, resolve_owner_target},
   db_clone::resolve_role_by_name,
   prelude::*,
 };
-use crate::engine::{
-  DefaultAclKey, DefaultAclPayload, PRIV_ALL_TABLE, PRIV_DELETE, PRIV_INSERT, PRIV_REFERENCES,
-  PRIV_SELECT, PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE, PUBLIC_ROLE_ID, RoleDefaultPayload,
+use crate::{
+  auth::role_member_pair_li,
+  engine::{
+    DefaultAclKey, DefaultAclPayload, PRIV_ALL_TABLE, PRIV_DELETE, PRIV_INSERT, PRIV_REFERENCES,
+    PRIV_SELECT, PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE, PUBLIC_ROLE_ID, RoleDefaultPayload,
+  },
 };
 
 /// Inputs for persisting or clearing one `ALTER ROLE ... SET role` default.
@@ -74,7 +76,7 @@ pub(super) async fn exec_alter_default_priv<B: KvClient>(
   }
   mark_db_acl_strict(engine, auth.tenant_id, auth.db_id, budget).await?;
   let bits = if parsed.obj_kind == 0 {
-    parse_table_priv_bits(&parsed.priv_li)
+    parse_table_priv_bits(&parsed.priv_li)?
   } else {
     PRIV_ALL_TABLE
   };
@@ -159,20 +161,7 @@ pub(super) async fn sync_role_default_guc<B: KvClient>(
         .tenant_snapshot(auth.tenant_id, budget)
         .await
         .map_err(engine_diag)?;
-      let mut name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
-      for item in &snapshot.role_li {
-        name_by_id.insert(item.role_id, item.name.clone());
-      }
-      let member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)> = snapshot
-        .role_member_li
-        .iter()
-        .filter_map(|edge| {
-          Some((
-            name_by_id.get(&edge.role_id)?.clone(),
-            name_by_id.get(&edge.member_id)?.clone(),
-          ))
-        })
-        .collect();
+      let member_li = role_member_pair_li(&snapshot);
       if !anydb_plan::resolve_role_member(&member_li, role.name.as_str(), target.name.as_str()) {
         return Err(pg_error(
           SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -236,23 +225,33 @@ pub(super) async fn mark_db_acl_strict<B: KvClient>(
   Ok(())
 }
 
-pub(super) fn parse_table_priv_bits(priv_li: &[String]) -> u16 {
+/// Maps one privilege name list onto a table privilege bitmap.
+///
+/// An unknown name is a syntax error instead of a silently dropped grant, so a
+/// typo can never look like a successful `GRANT`.
+pub(super) fn parse_table_priv_bits(priv_li: &[String]) -> PgResult<u16> {
   let mut bits = 0_u16;
   for name in priv_li {
     let lower = name.to_ascii_lowercase();
-    match lower.as_str() {
-      "all" | "all privileges" => bits |= PRIV_ALL_TABLE,
-      "select" => bits |= PRIV_SELECT,
-      "insert" => bits |= PRIV_INSERT,
-      "update" => bits |= PRIV_UPDATE,
-      "delete" => bits |= PRIV_DELETE,
-      "truncate" => bits |= PRIV_TRUNCATE,
-      "references" => bits |= PRIV_REFERENCES,
-      "trigger" => bits |= PRIV_TRIGGER,
-      _ => {}
-    }
+    let bit = match lower.as_str() {
+      "all" | "all privileges" => PRIV_ALL_TABLE,
+      "select" => PRIV_SELECT,
+      "insert" => PRIV_INSERT,
+      "update" => PRIV_UPDATE,
+      "delete" => PRIV_DELETE,
+      "truncate" => PRIV_TRUNCATE,
+      "references" => PRIV_REFERENCES,
+      "trigger" => PRIV_TRIGGER,
+      _ => {
+        return Err(pg_error(
+          SQLSTATE_SYNTAX_ERROR,
+          format!("unrecognized privilege type \"{name}\""),
+        ));
+      }
+    };
+    bits |= bit;
   }
-  bits
+  Ok(bits)
 }
 
 struct ParsedDefaultPriv {
@@ -304,6 +303,10 @@ fn parse_alter_default_priv(sql: &str) -> Option<ParsedDefaultPriv> {
     .map(first_ident_token)
     .filter(|s| !s.is_empty())
     .collect();
+  // A missing privilege or grantee list is incomplete SQL, not an empty grant.
+  if priv_li.is_empty() || grantee_li.is_empty() {
+    return None;
+  }
   Some(ParsedDefaultPriv {
     owner_name,
     schema_name,

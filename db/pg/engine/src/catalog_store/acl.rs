@@ -89,7 +89,10 @@ pub(crate) async fn persist_db_acl_strict<B: KvClient>(
 ///
 /// `entry` carries the grantees to merge; a zero bitmap removes that grantee
 /// and an empty record removes the whole key, so `DROP TABLE` only needs the
-/// table identifier to delete the complete record.
+/// table identifier to delete the complete record. The read-modify-write runs
+/// through [`Catalog::update_raw_with_retry`], so concurrent `GRANT`/`REVOKE`
+/// statements from other sessions or nodes conflict at commit instead of
+/// losing one update.
 pub(crate) async fn persist_table_acl<B: KvClient>(
   catalog: &Catalog<B>,
   tenant_id: TenantId,
@@ -98,46 +101,49 @@ pub(crate) async fn persist_table_acl<B: KvClient>(
   budget: TimeoutBudget,
 ) -> Result<()> {
   let key = table_acl_raw_key(tenant_id, db_id, entry.table_id);
-  let mut grant_li = match catalog.get_raw(&key, budget).await? {
-    Some(raw) => match decode_ext_payload(&MetaObject::decode(&raw)?)? {
-      DecodedExtPayload::TableAcl(stored) if stored.table_id == entry.table_id => stored.grant_li,
-      _ => {
-        return Err(Error::Catalog(CatalogError::CorruptValue));
+  let name = table_acl_name(entry.table_id);
+  catalog
+    .update_raw_with_retry(&key, budget, |current| {
+      let mut grant_li = match current {
+        Some(raw) => match decode_ext_payload(&MetaObject::decode(raw)?)? {
+          DecodedExtPayload::TableAcl(stored) if stored.table_id == entry.table_id => {
+            stored.grant_li
+          }
+          _ => return Err(Error::Catalog(CatalogError::CorruptValue)),
+        },
+        None => Vec::new(),
+      };
+      for update in &entry.grant_li {
+        match grant_li
+          .iter_mut()
+          .find(|stored| stored.role_id == update.role_id)
+        {
+          Some(stored) => stored.bits = update.bits,
+          None if update.bits != 0 => grant_li.push(*update),
+          None => {}
+        }
       }
-    },
-    None => Vec::new(),
-  };
-  for update in &entry.grant_li {
-    match grant_li
-      .iter_mut()
-      .find(|stored| stored.role_id == update.role_id)
-    {
-      Some(stored) => stored.bits = update.bits,
-      None if update.bits != 0 => grant_li.push(*update),
-      None => {}
-    }
-  }
-  grant_li.retain(|grant| grant.bits != 0);
-  if grant_li.is_empty() {
-    catalog.delete_raw_li(&[key], budget).await?;
-    return Ok(());
-  }
-  let obj = meta_obj(
-    MetaKey {
-      tenant_id,
-      db_id,
-      schema_id: ACL_SCHEMA_ID,
-      object_id: entry.table_id.get(),
-    },
-    &table_acl_name(entry.table_id),
-    0,
-    encode_table_acl_payload(&TableAclPayload {
-      table_id: entry.table_id,
-      grant_li,
-    }),
-  );
-  catalog.put_raw(&key, &obj.encode()?, budget).await?;
-  Ok(())
+      grant_li.retain(|grant| grant.bits != 0);
+      if grant_li.is_empty() {
+        return Ok(None);
+      }
+      let obj = meta_obj(
+        MetaKey {
+          tenant_id,
+          db_id,
+          schema_id: ACL_SCHEMA_ID,
+          object_id: entry.table_id.get(),
+        },
+        &name,
+        0,
+        encode_table_acl_payload(&TableAclPayload {
+          table_id: entry.table_id,
+          grant_li,
+        }),
+      );
+      Ok(Some(obj.encode()?))
+    })
+    .await
 }
 
 /// Deletes the single ACL record owned by `table_id`.

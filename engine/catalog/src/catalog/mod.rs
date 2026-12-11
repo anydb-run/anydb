@@ -6,6 +6,7 @@
 //! Every compound write validates and mutates at one `start_ts`, so TiKV
 //! optimistic conflict detection covers the keys it read.
 
+use core::result::Result as CoreResult;
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
@@ -40,6 +41,8 @@ use crate::{
 pub const DEFAULT_CACHE_CAP: usize = 8192;
 /// Bounded page size of one catalog range scan.
 const CATALOG_SCAN_BATCH: u32 = 1_024;
+/// Bounded retries when a concurrent writer wins the single-key CAS.
+const UPDATE_CONFLICT_RETRY_MAX: u32 = 16;
 
 /// One logical key/value pair committed by the catalog.
 pub type RawPair = (Vec<u8>, Vec<u8>);
@@ -133,6 +136,56 @@ impl<B: KvClient> Catalog<B> {
       .map(|key| MutationEntry::delete(key))
       .collect();
     self.mutate(mutation_li, primary, budget).await.map(|_| ())
+  }
+
+  /// Atomically applies one read-modify-write to a single logical key.
+  ///
+  /// The read and the conditional write share one `start_ts`, so TiKV
+  /// optimistic conflict detection fences a concurrent writer instead of
+  /// letting this caller overwrite a newer value. `update` maps the observed
+  /// value to the next one (`None` deletes the key); a bounded retry loop
+  /// replays it after an optimistic conflict.
+  pub async fn update_raw_with_retry<E, F>(
+    &self,
+    key: &[u8],
+    budget: TimeoutBudget,
+    mut update: F,
+  ) -> CoreResult<(), E>
+  where
+    E: From<Error>,
+    F: FnMut(Option<&[u8]>) -> CoreResult<Option<Vec<u8>>, E>,
+  {
+    let mut attempt = 0_u32;
+    loop {
+      let start_ts = self
+        .backend
+        .tso()
+        .await
+        .map_err(Error::from)
+        .map_err(E::from)?;
+      let current = self.get_at(key, start_ts, budget).await.map_err(E::from)?;
+      let next = update(current.as_deref())?;
+      if next.as_deref() == current.as_deref() {
+        return Ok(());
+      }
+      let entry = match &next {
+        Some(value) => MutationEntry::put(key, value),
+        None => MutationEntry::delete(key),
+      };
+      let entry = if current.is_some() {
+        entry.with_assertion(Assertion::Exist)
+      } else {
+        entry.with_assertion(Assertion::NotExist)
+      };
+      match self.mutate_at(start_ts, vec![entry], key, budget).await {
+        Ok(_) => return Ok(()),
+        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < UPDATE_CONFLICT_RETRY_MAX => {
+          attempt = attempt.saturating_add(1);
+          hio::maybe_yield().await;
+        }
+        Err(err) => return Err(E::from(err)),
+      }
+    }
   }
 
   /// Commits one buffered mutation batch through the shared commit kernel.
