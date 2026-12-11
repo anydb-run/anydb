@@ -1,5 +1,6 @@
 //! Module registration, multi-tenant login resolution and idle dehydration.
 
+use anydb_base::Error;
 mod support;
 
 use core::mem::size_of;
@@ -195,10 +196,7 @@ fn empty_idle_overlay_is_rejected() {
   let session = ValkeySession::new(RespVersion::Resp2, 5, [0; 16], 0);
   let mut slot = park_idle(session, true);
   let err = slot.rehydrate_overlay(0, &[]).expect_err("empty overlay");
-  assert!(matches!(
-    err,
-    anydb_base::Error::Protocol("empty Valkey idle overlay")
-  ));
+  assert!(matches!(err, Error::Protocol("empty Valkey idle overlay")));
 }
 
 #[test]
