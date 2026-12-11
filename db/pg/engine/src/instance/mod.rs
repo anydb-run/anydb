@@ -6,7 +6,7 @@ mod cdc;
 mod session;
 mod topology;
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::{path::PathBuf, rc::Rc, time::Duration};
 
 use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, Tso, UsageSlice};
@@ -27,7 +27,7 @@ use anydb_usage::{
 };
 use hio::{
   Either,
-  chan::{AsyncRx, MAsyncRx, MAsyncTx, mpmc, mpsc},
+  chan::{AsyncRx, MAsyncTx, mpsc},
   select, spawn_local,
   time::sleep,
   topo::{Placement, Topology, pin_verify, probe},
@@ -78,6 +78,13 @@ pub const DEFAULT_TEST_DATABASE: &str = "test";
 pub const DEFAULT_ROLE: &str = "anydb";
 /// Interval between retention prunes of the in-memory usage rollup.
 pub(crate) const USAGE_PRUNE_INTERVAL_MS: u64 = 60_000;
+/// Longest time one Infra tick waits for a catalog change before it runs the
+/// remaining control-plane work.
+///
+/// The real catalog feed parks until a change arrives, so the tick races it
+/// against this window; otherwise a quiet cluster would stall the node lease
+/// heartbeat, usage flush and GC advance behind the feed forever.
+pub(crate) const CDC_POLL_WINDOW_MS: u64 = 10;
 
 /// Worker request forwarded to the Infra core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,27 +101,9 @@ pub struct WorkerReq {
   pub seq: u64,
 }
 
-type InfraTokenPair = (MAsyncTx<mpmc::Ring<()>>, MAsyncRx<mpmc::Ring<()>>);
-
-/// Token ring and occupancy flag owned by the reactor thread.
-struct InfraSlot {
-  _token: InfraTokenPair,
-  taken: bool,
-}
-
-impl InfraSlot {
-  fn new() -> Self {
-    let pair = mpmc::bounded_async::<()>(1);
-    let _ = pair.0.try_send(());
-    Self {
-      _token: pair,
-      taken: false,
-    }
-  }
-}
-
 thread_local! {
-  static INFRA_SLOT: RefCell<InfraSlot> = RefCell::new(InfraSlot::new());
+  /// Whether the calling reactor already owns the process Infra core.
+  static INFRA_SLOT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Releases the reactor-local singleton slot when the instance is dropped.
@@ -122,12 +111,11 @@ struct SingletonGuard;
 
 impl SingletonGuard {
   fn acquire() -> Result<Self> {
-    INFRA_SLOT.with(|slot| {
-      let mut slot = slot.borrow_mut();
-      if slot.taken {
+    INFRA_SLOT.with(|taken| {
+      if taken.get() {
         return Err(Error::DuplicateInstance);
       }
-      slot.taken = true;
+      taken.set(true);
       Ok(Self)
     })
   }
@@ -135,7 +123,7 @@ impl SingletonGuard {
 
 impl Drop for SingletonGuard {
   fn drop(&mut self) {
-    INFRA_SLOT.with(|slot| slot.borrow_mut().taken = false);
+    INFRA_SLOT.with(|taken| taken.set(false));
   }
 }
 
@@ -171,13 +159,10 @@ pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: 
   advisory_abort: AbortSource,
   control_tx: MAsyncTx<mpsc::Ring<WorkerReq>>,
   control_rx: AsyncRx<mpsc::Ring<WorkerReq>>,
-  /// Catalog CDC feed of the Infra core.
-  cdc: Option<RuntimeCdcFeed<S>>,
-  /// GC control-plane source of this instance.
-  ///
-  /// The concrete boot path installs the PD client; a purely injected engine
-  /// may leave it unset and advance GC itself.
-  gc: Option<Rc<G>>,
+  /// Mandatory catalog CDC feed of the Infra core.
+  cdc: RuntimeCdcFeed<S>,
+  /// Mandatory GC control-plane source of this instance.
+  gc: Rc<G>,
   /// Last commit timestamp consumed from the feed.
   cdc_checkpoint: u64,
   /// Monotonic lease epoch held by the embedded coordinator.
@@ -216,7 +201,10 @@ impl AnyDbInstance<TiKvClient, GrpcFeed, PdClient> {
     // Capture the feed start before any database is loaded lazily, so an
     // object event committed between boot and the first load is replayed.
     let cdc_start_ts = Tso::new(engine.tso.tso().await?);
-    let gc = engine.gc.clone();
+    let gc = engine
+      .gc
+      .clone()
+      .ok_or_else(|| Error::RealCluster(String::from("PD GC control plane is unavailable")))?;
     Self::from_engine(cfg, engine, plugin_set, cdc_start_ts, gc).await
   }
 }
@@ -237,7 +225,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     engine: EngineCtx<B>,
     plugin_set: &PluginSet,
     cdc_start_ts: Tso,
-    gc: Option<Rc<G>>,
+    gc: Rc<G>,
   ) -> Result<Self>
   where
     S: CdcOpen<B>,
@@ -271,10 +259,10 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     let (usage_sender, usage_receiver) = channel_pair(USAGE_RING_CAP);
     let usage_sink = usage_sender.sink();
     engine.set_usage_sink(usage_sink.clone());
-    let usage_collector = usage_receiver.into_collector(u64::from(engine.node_id), unix_now_ms());
+    let usage_collector = usage_receiver.into_collector(engine.node_id.get(), unix_now_ms());
     let usage_store = engine.usage_store()?;
     let (control_tx, control_rx) = mpsc::bounded_async(CONTROL_RING_CAP);
-    let cdc = cdc::build_feed(&cfg, &engine, cdc_start_ts);
+    let cdc = cdc::build_feed(&engine, cdc_start_ts)?;
     // Advisory leases outlive individual statements, so this core renews them
     // on the engine lifecycle instead of only at statement boundaries.
     let advisory_abort = AbortSource::new();
@@ -291,11 +279,13 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
           {
             Either::Right(()) => break,
             Either::Left(()) => {
-              if renew_engine.advisory.held_cnt() > 0 {
-                let _ = renew_engine
+              if renew_engine.advisory.held_cnt() > 0
+                && let Err(err) = renew_engine
                   .advisory
                   .renew_all(TimeoutBudget::empty())
-                  .await;
+                  .await
+              {
+                log::warn!("anydb: advisory lease renewal failed: {err}");
               }
             }
           }
@@ -468,7 +458,9 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   /// Drains every watch event parked for one SQL worker.
   pub fn drain_watch(&self, core: usize) -> Vec<WatchEvent> {
     let mut out_li = Vec::new();
-    let _ = self.watch.drain_to(core, &mut out_li, usize::MAX);
+    if let Err(err) = self.watch.drain_to(core, &mut out_li, usize::MAX) {
+      log::warn!("anydb: invalidation drain for core {core} failed: {err}");
+    }
     out_li
   }
 
@@ -557,12 +549,16 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     }
     let mut sent = 0_usize;
     let mut coalesced_li: Vec<(InvalidationKey, Tso)> = Vec::new();
-    let polled = match self.cdc.as_mut() {
-      Some(feed) => feed.next().await,
-      None => Ok(None),
-    };
+    // The real feed parks until a change arrives; the bounded window keeps the
+    // periodic control-plane work moving on a quiet cluster.
+    let polled = select(
+      sleep(Duration::from_millis(CDC_POLL_WINDOW_MS)),
+      self.cdc.next(),
+    )
+    .await;
     match polled {
-      Ok(Some(batch)) => {
+      Either::Left(()) => {}
+      Either::Right(Ok(Some(batch))) => {
         coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
         for &(key, commit_ts) in &coalesced_li {
           self.engine.apply_cdc_invalidation(key, None, commit_ts);
@@ -570,20 +566,18 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
         }
         self.cdc_checkpoint = self.cdc_checkpoint.max(batch.resolved_ts.get());
       }
-      Ok(None) => {}
-      Err(err) => return Err(self.recover_cdc(err)),
+      Either::Right(Ok(None)) => {}
+      Either::Right(Err(err)) => return Err(self.recover_cdc(err)),
     }
     let pumped = self.pump_watch();
     sent = sent.saturating_add(pumped);
     self.invalidation_cnt = self
       .invalidation_cnt
       .saturating_add(u64::try_from(pumped).unwrap_or(u64::MAX));
-    let _ = self.flush_usage_store().await?;
-    for req in self.drain_worker_req() {
-      if req.kind == 3 {
-        let _ = req.seq;
-      }
-    }
+    self.flush_usage_store().await?;
+    // Worker requests are drained on every tick so a producer never blocks on a
+    // full ring; queued GC work is folded into the periodic lease renewal below.
+    self.drain_worker_req();
     let keyspace_id = self.engine.keyspace.id().get();
     let now_ms = unix_now_ms();
     if self.last_node_lease_ms == 0
@@ -609,30 +603,27 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       .await?;
       if lease_held.is_some() {
         self.gc_lease_epoch = self.gc_lease_epoch.saturating_add(1);
-        if let Ok(ts) = self.engine.tso.tso().await
-          && let Some(gc) = &self.gc
-        {
-          let backend = self.engine.kv_backend();
-          let coord = GcCoordinator::new(
-            &self.engine.keyspace,
-            u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
-          );
-          let policy = GcAdvance {
-            lease_held: true,
-            candidate: ts,
-            ttl: GC_ADVANCE_TTL_MS,
-          };
-          let abort = self.usage_abort.token();
-          let _ = advance_gc_with_pd(
-            self.engine.gc_queue(),
-            &coord,
-            gc.as_ref(),
-            &backend,
-            policy,
-            &abort,
-          )
-          .await?;
-        }
+        let ts = self.engine.tso.tso().await?;
+        let backend = self.engine.kv_backend();
+        let coord = GcCoordinator::new(
+          &self.engine.keyspace,
+          u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
+        );
+        let policy = GcAdvance {
+          lease_held: true,
+          candidate: ts,
+          ttl: GC_ADVANCE_TTL_MS,
+        };
+        let abort = self.usage_abort.token();
+        advance_gc_with_pd(
+          self.engine.gc_queue(),
+          &coord,
+          self.gc.as_ref(),
+          &backend,
+          policy,
+          &abort,
+        )
+        .await?;
       }
     }
     Ok(sent)
@@ -643,17 +634,18 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     if self.shutdown {
       return Ok(());
     }
-    let _ = self.flush_usage_store().await?;
+    self.flush_usage_store().await?;
     self.usage_abort.abort();
     self.advisory_abort.abort();
-    if let Some(feed) = self.cdc.as_mut() {
-      feed.abort();
-    }
-    let _ = self.drain_worker_req();
+    self.cdc.abort();
+    self.drain_worker_req();
     self.engine.stop_all_subscription();
     // A clean shutdown removes this node from `pg_stat_activity` immediately
-    // instead of waiting for the lease TTL.
-    let _ = self.engine.release_node_lease(TimeoutBudget::empty()).await;
+    // instead of waiting for the lease TTL; a failed release is reported because
+    // the row then lingers until it expires.
+    if let Err(err) = self.engine.release_node_lease(TimeoutBudget::empty()).await {
+      log::warn!("anydb: node lease release failed during shutdown: {err}");
+    }
     self.shutdown = true;
     Ok(())
   }
@@ -740,9 +732,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> Drop for AnyDbInstance<B, S, G> {
   fn drop(&mut self) {
     self.usage_abort.abort();
     self.advisory_abort.abort();
-    if let Some(feed) = self.cdc.as_mut() {
-      feed.abort();
-    }
+    self.cdc.abort();
   }
 }
 

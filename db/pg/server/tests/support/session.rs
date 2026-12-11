@@ -311,6 +311,13 @@ impl SqlSessionSpi for MockSession {
     Ok(())
   }
 
+  async fn end_simple_batch(&mut self, _commit: bool) -> PgResult<()> {
+    self.txn = TransactionStatus::Idle;
+    Ok(())
+  }
+
+  fn set_backend_pid(&mut self, _pid: u32) {}
+
   async fn parse(
     &mut self,
     name: &str,

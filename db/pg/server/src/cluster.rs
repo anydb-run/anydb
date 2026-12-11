@@ -1,10 +1,10 @@
 //! Node-level cluster listener seam of one server core.
 //!
-//! A standalone PostgreSQL server keeps only its per-core cancel registry: it
-//! never polls a cluster change stream. An embedding application may attach a
-//! node-level listener fed by the `SYS_NOTIFY_LOG` change stream and a
-//! `SYS_CANCEL_SIGNAL` consumer instead. Both listeners are built through
-//! [`ClusterHookSpi`], whose default implementation returns `None`.
+//! Every server core takes a concrete [`ClusterHookSpi`]. A deployment that
+//! wires no cluster stream supplies a hook whose builders return `None`; a
+//! clustered deployment supplies listeners fed by the `SYS_NOTIFY_LOG` change
+//! stream and a `SYS_CANCEL_SIGNAL` consumer. The trait has no default body, so
+//! a hook can never silently degrade into a no-op listener.
 
 use core::future::Future;
 
@@ -53,26 +53,21 @@ pub trait CancelListenerSpi {
   /// The server aborts its per-core [`CancelRegistry`](anydb_net::CancelRegistry)
   /// for every returned pid, so a signal interrupts both an in-flight query
   /// and a session parked on `LISTEN`.
-  fn take_pid_li(&mut self) -> Vec<u32> {
-    Vec::new()
-  }
+  fn take_pid_li(&mut self) -> Vec<u32>;
 
   /// Drains the wire-secret signals the owning server must verify.
   ///
   /// A real wire session keeps its cancel secret in the server registry, so a
   /// signal that only carries `CancelAuth::WireSecret` has to reach
   /// [`Server`](crate::Server) before it can abort an active or parked
-  /// connection. The default listener never delegates a signal.
-  fn take_wire_cancel_li(&mut self) -> Vec<WireCancel> {
-    Vec::new()
-  }
+  /// connection.
+  fn take_wire_cancel_li(&mut self) -> Vec<WireCancel>;
 }
 
-/// Builds the optional node-level listeners of one server core.
+/// Builds the node-level listeners of one server core.
 ///
-/// Both builders are empty by default: a standalone server never constructs a
-/// cluster listener and therefore never polls `SYS_NOTIFY_LOG` or
-/// `SYS_CANCEL_SIGNAL`. The `app/embed` assembly overrides them in `04s6b`.
+/// Every method is a required contract: a hook that wires no stream returns
+/// `Ok(None)` explicitly instead of inheriting a silent no-op.
 pub trait ClusterHookSpi {
   /// Node-level notification listener type.
   type Notify: NotifyListenerSpi;
@@ -80,51 +75,32 @@ pub trait ClusterHookSpi {
   type Cancel: CancelListenerSpi;
 
   /// Builds the notification listener, or `None` when none is wired.
-  fn notify_listener(&mut self) -> Option<Self::Notify> {
-    None
-  }
+  ///
+  /// # Errors
+  ///
+  /// Returns the listener construction failure.
+  fn notify_listener(&mut self) -> impl Future<Output = Result<Option<Self::Notify>>>;
 
   /// Builds the cancel-signal listener, or `None` when none is wired.
-  fn cancel_listener(&mut self) -> Option<Self::Cancel> {
-    None
-  }
+  ///
+  /// # Errors
+  ///
+  /// Returns the listener construction failure.
+  fn cancel_listener(&mut self) -> impl Future<Output = Result<Option<Self::Cancel>>>;
 
   /// Persists one wire `CancelRequest` for the owning compute node.
   ///
-  /// A standalone server never forwards a cancel request, so the default
-  /// implementation succeeds without touching storage. A clustered hook writes
-  /// the authenticated signal into the target node's `SYS_CANCEL_SIGNAL`
-  /// prefix where that node's zero-polling listener consumes it.
+  /// A clustered hook writes the authenticated signal into the target node's
+  /// `SYS_CANCEL_SIGNAL` prefix where that node's zero-polling listener
+  /// consumes it; a hook that wires no stream still has to answer explicitly.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog write failure.
   fn forward_cancel(
     &self,
-    _target_node_id: u32,
-    _pid: u32,
-    _secret: &[u8],
-  ) -> impl Future<Output = Result<()>> {
-    async { Ok(()) }
-  }
-}
-
-/// No-op listener used by the standalone [`NoClusterHook`].
-pub struct NoClusterListener;
-
-impl NotifyListenerSpi for NoClusterListener {
-  async fn poll(&mut self) -> Result<()> {
-    Ok(())
-  }
-}
-
-impl CancelListenerSpi for NoClusterListener {
-  async fn poll(&mut self) -> Result<()> {
-    Ok(())
-  }
-}
-
-/// Cluster hook of a standalone server: it builds no listener.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoClusterHook;
-
-impl ClusterHookSpi for NoClusterHook {
-  type Notify = NoClusterListener;
-  type Cancel = NoClusterListener;
+    target_node_id: u32,
+    pid: u32,
+    secret: &[u8],
+  ) -> impl Future<Output = Result<()>>;
 }

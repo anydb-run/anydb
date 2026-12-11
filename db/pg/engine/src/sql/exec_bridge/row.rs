@@ -16,7 +16,7 @@ pub(crate) fn build_usage_snapshot<B: KvClient>(
     current_li: vec![UsageCounter {
       tenant_id,
       db_id,
-      node_id: engine.node_id,
+      node_id: engine.node_id_wire(),
       // Storage growth and row counts are not measured at the RPC boundary;
       // leaving them zero avoids billing read traffic as stored bytes or
       // write traffic as row writes.

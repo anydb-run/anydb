@@ -14,6 +14,7 @@ use support::{
   auth::MockAuth,
   client::Client,
   harness::{bind, cfg},
+  hook::NoHook,
   repl::MockRepl,
   session::{MockSession, Probe},
   wire::{error_response, expect_command, expect_ready, expect_tag, expect_value},
@@ -68,7 +69,7 @@ async fn cancelled_copy_in_aborts_the_executor_stream() {
   config.idle_sweep = Duration::from_millis(10);
   let probe = Rc::new(RefCell::new(Probe::default()));
   let open_probe = Rc::clone(&probe);
-  let server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
+  let server = Server::new(config, MockAuth::new(), Some(cancel), NoHook).expect("server");
   let server_stop = stop.clone();
   let server_task = async move {
     server

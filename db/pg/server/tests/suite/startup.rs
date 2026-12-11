@@ -15,6 +15,7 @@ use support::{
   auth::{AuthProbe, MockAuth},
   client::Client,
   harness::{bind, cfg, serve_one},
+  hook::NoHook,
   repl::MockOpen,
   wire::{
     error_response, expect_command, expect_ready, expect_row_description, expect_tag, expect_value,
@@ -29,7 +30,7 @@ async fn plain_login_and_parameter_burst() {
   config.tls_mode = TlsMode::Allow;
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -91,7 +92,7 @@ async fn option_and_compound_role_select_the_tenant() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -114,7 +115,7 @@ async fn option_and_compound_role_select_the_tenant() {
 
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -133,7 +134,7 @@ async fn sni_selects_the_tenant() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, Some("acme.example.com")).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -153,7 +154,7 @@ async fn require_mode_rejects_plaintext_with_28000() {
   config.tls_mode = TlsMode::Require;
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -175,7 +176,7 @@ async fn tenant_tls_requirement_rejects_plaintext() {
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
   let auth = MockAuth::new().with_require_tls(true);
-  let server = Server::new(config.clone(), auth, None).expect("server");
+  let server = Server::new(config.clone(), auth, None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -194,7 +195,7 @@ async fn password_failure_is_28p01() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -255,7 +256,7 @@ async fn unknown_tenant_is_rejected() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -277,7 +278,7 @@ async fn options_forward_session_replication_role() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -315,7 +316,7 @@ async fn missing_user_is_rejected_before_lookup_or_admission() {
   let auth = MockAuth::new().with_probe(Rc::clone(&probe));
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, auth, None).expect("server");
+  let server = Server::new(config, auth, None, NoHook).expect("server");
   let server_task = async move {
     let open = MockOpen;
     server
@@ -350,7 +351,7 @@ async fn closed_session_releases_its_admission_slot() {
   let auth = MockAuth::new().with_probe(Rc::clone(&probe));
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, auth, None).expect("server");
+  let server = Server::new(config, auth, None, NoHook).expect("server");
   let server_task = async move {
     let open = MockOpen;
     server
@@ -387,7 +388,7 @@ async fn newer_minor_negotiates_down_and_reports_pq_options() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -416,7 +417,7 @@ async fn expired_valid_until_is_28p01() {
   let addr = listener.tcp_addr().expect("addr");
   let mut auth = MockAuth::new();
   auth.role.valid_until_us = Some(0);
-  let server = Server::new(config.clone(), auth, None).expect("server");
+  let server = Server::new(config.clone(), auth, None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -437,7 +438,7 @@ async fn slow_scram_handshake_does_not_stall_another_login() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_task = async move {
     server
       .run(listener, server_stop, MockOpen)
@@ -483,7 +484,7 @@ async fn startup_option_syncs_the_server_owned_guc() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -518,7 +519,7 @@ async fn parameter_status_reports_live_session_values() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");

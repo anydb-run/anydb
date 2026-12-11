@@ -17,6 +17,7 @@ use support::{
   auth::MockAuth,
   client::Client,
   harness::{bind, cfg},
+  hook::NoHook,
   repl::MockRepl,
   session::MockSession,
   wire::{expect_command, expect_ready, expect_tag, expect_value},
@@ -120,7 +121,7 @@ async fn idle_set_rehydrates_and_restores_guc() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_task = async move {
     let open = support::repl::MockOpen;
     server
@@ -215,7 +216,7 @@ async fn deep_idle_serializes_the_overlay_into_a_page() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_task = async move {
     let open = support::repl::MockOpen;
     server
@@ -271,7 +272,7 @@ async fn parked_hangup_releases_the_connection_slot() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let stat = server.stat();
   let client_stat = stat.clone();
   let server_task = async move {
@@ -323,7 +324,7 @@ async fn parked_idle_deadline_reports_57p05_without_reopen() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let open_cnt = Rc::new(Cell::new(0));
   let server_cnt = Rc::clone(&open_cnt);
   let server_task = async move {
@@ -376,7 +377,7 @@ async fn prepared_stmt_survives_an_idle_cycle() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_task = async move {
     let open = support::repl::MockOpen;
     server
@@ -438,7 +439,7 @@ async fn hot_grace_serves_consecutive_queries_without_parking() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let stat = server.stat();
   let client_stat = stat.clone();
   let open_cnt = Rc::new(Cell::new(0));
@@ -489,7 +490,7 @@ async fn parked_connection_answers_a_bare_sync_in_place() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let stat = server.stat();
   let open_cnt = Rc::new(Cell::new(0));
   let server_cnt = Rc::clone(&open_cnt);
@@ -558,7 +559,7 @@ async fn restored_statement_reparses_on_first_use_only() {
   let open = ProbeOpen {
     probe: Rc::clone(&probe),
   };
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_stop = stop.clone();
   let server_task = async move {
     server

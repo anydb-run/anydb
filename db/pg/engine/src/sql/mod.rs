@@ -664,7 +664,7 @@ impl<B: KvClient> Drop for EmbedSqlSession<B> {
     self.rollback_plugin_in_memory();
     // A throttled statement may leave a billing delta pending; report it before
     // the session leaves the worker.
-    let _ = self.take_usage(u64::from(self.engine.node_id));
+    let _ = self.take_usage(self.engine.node_id.get());
     self.engine.tier2.drop_session(self.tier2_id);
     let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
     self.engine.unregister_session(pid);

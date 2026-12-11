@@ -49,7 +49,7 @@ pub async fn run_until(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
   let engine = EngineCtx::from_backend(MockTiKvClient::new(cluster.clone(), codec), &cfg.engine)?;
   let instance: AnyDbInstance<MockTiKvClient, MockCdcFeed, MockCluster> =
     AnyDbBuilder::new(cfg.engine.clone())
-      .build_with_engine(engine, Tso::ZERO, Some(Rc::new(cluster.clone())))
+      .build_with_engine(engine, Tso::ZERO, Rc::new(cluster.clone()))
       .await?;
   pg::seed_default_password(&instance.engine_handle()).await?;
   let opener_cluster = cluster.clone();

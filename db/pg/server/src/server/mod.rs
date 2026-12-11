@@ -16,7 +16,10 @@ use std::{borrow::Cow, io::Error as IoError, rc::Rc, time::Instant};
 
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind, now_us};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, ResumedConn as NetResumedConn, SessionIdentity};
-use anydb_net::{CancelRegistry, CancelReq, CoreCfg, CoreServer, CoreStat, IoStream, Shutdown};
+use anydb_net::{
+  CancelRegistry, CancelReq, CoreCfg, CoreServer, CoreStat, IoStream, PID_NODE_MASK, Shutdown,
+  is_local_pid, pid_node_id,
+};
 use anydb_pg_err::{
   PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
   SQLSTATE_INVALID_CATALOG_NAME, SQLSTATE_TOO_MANY_CONNECTIONS,
@@ -42,7 +45,7 @@ use crate::{
     self, CancelCfg, CancelMatch, CancelRateLimiter, IdleCancelMap, IdleSweepSlot, PidAlloc,
     idle_cancel_map, register_active,
   },
-  cluster::{CancelListenerSpi, ClusterHookSpi, NoClusterHook, NotifyListenerSpi},
+  cluster::{CancelListenerSpi, ClusterHookSpi, NotifyListenerSpi},
   encode,
   error::{Error, Result},
   guc,
@@ -146,7 +149,7 @@ const REJECT_TIMEOUT: Duration = Duration::from_secs(5);
 type PairMark<S, R> = PhantomData<fn() -> (S, R)>;
 
 /// One server core.
-pub struct Server<S, R, A, H = NoClusterHook> {
+pub struct Server<S, R, A, H> {
   /// Listener and session policy.
   cfg: ServerCfg,
   /// Compute node id stamped into wire backend pids.
@@ -182,14 +185,20 @@ pub struct Server<S, R, A, H = NoClusterHook> {
   marker: PairMark<S, R>,
 }
 
-impl<S, R, A> Server<S, R, A>
+impl<S, R, A, H> Server<S, R, A, H>
 where
   S: SqlSessionSpi + 'static,
   R: ReplHandlerSpi + 'static,
   A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
+  H: ClusterHookSpi + 'static,
 {
-  /// Creates a server on the calling core with no cluster listeners.
-  pub fn new(cfg: ServerCfg, auth: A, cancel: Option<CancelCfg>) -> Result<Self> {
+  /// Creates a server on the calling core with the mandatory cluster hook.
+  ///
+  /// # Errors
+  ///
+  /// Returns a state failure when the operating-system CSPRNG cannot produce
+  /// the per-process cancel key.
+  pub fn new(cfg: ServerCfg, auth: A, cancel: Option<CancelCfg>, cluster: H) -> Result<Self> {
     let core = cancel.as_ref().map_or(0, |cancel| cancel.core);
     let node_id = cfg.node_id;
     let registry =
@@ -209,64 +218,9 @@ where
       id_pid: Rc::new(RefCell::new(HashMap::default())),
       stat: CoreStat::new(),
       shutting_down: Rc::new(Cell::new(false)),
-      cluster: NoClusterHook,
+      cluster,
       marker: PhantomData,
     })
-  }
-}
-
-impl<S, R, A, H> Server<S, R, A, H>
-where
-  S: SqlSessionSpi + 'static,
-  R: ReplHandlerSpi + 'static,
-  A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
-  H: ClusterHookSpi + 'static,
-{
-  /// Attaches the node-level cluster listener builder of the application.
-  ///
-  /// The returned server still serves every connection on the calling core;
-  /// only the notification and cancel-signal construction hooks change.
-  #[must_use]
-  pub fn with_cluster_hook<H2>(self, cluster: H2) -> Server<S, R, A, H2>
-  where
-    H2: ClusterHookSpi + 'static,
-  {
-    let Self {
-      cfg,
-      node_id,
-      auth,
-      cancel,
-      registry,
-      idle_cancel,
-      cancel_rate,
-      idle_sweep,
-      stream,
-      pid,
-      guard_map,
-      id_pid,
-      stat,
-      shutting_down,
-      cluster: _,
-      marker,
-    } = self;
-    Server {
-      cfg,
-      node_id,
-      auth,
-      cancel,
-      registry,
-      idle_cancel,
-      cancel_rate,
-      idle_sweep,
-      stream,
-      pid,
-      guard_map,
-      id_pid,
-      stat,
-      shutting_down,
-      cluster,
-      marker,
-    }
   }
 
   /// Shares one cancel registry across sibling listeners of the same core.
@@ -297,13 +251,21 @@ where
   }
 
   /// Builds the node-level notification listener, or `None` when unwired.
-  pub fn build_notify_listener(&mut self) -> Option<H::Notify> {
-    self.cluster.notify_listener()
+  ///
+  /// # Errors
+  ///
+  /// Returns the listener construction failure of the application hook.
+  pub async fn build_notify_listener(&mut self) -> Result<Option<H::Notify>> {
+    self.cluster.notify_listener().await
   }
 
   /// Builds the cross-node cancel-signal listener, or `None` when unwired.
-  pub fn build_cancel_listener(&mut self) -> Option<H::Cancel> {
-    self.cluster.cancel_listener()
+  ///
+  /// # Errors
+  ///
+  /// Returns the listener construction failure of the application hook.
+  pub async fn build_cancel_listener(&mut self) -> Result<Option<H::Cancel>> {
+    self.cluster.cancel_listener().await
   }
 
   /// Compute node id stamped into every wire backend pid.
@@ -329,8 +291,8 @@ where
   where
     O: SessionOpenSpi<Session = S, Repl = R> + 'static,
   {
-    let notify_listener = self.build_notify_listener();
-    let cancel_listener = self.build_cancel_listener();
+    let notify_listener = self.build_notify_listener().await?;
+    let cancel_listener = self.build_cancel_listener().await?;
     let (net_listener, net_cfg) = listener.into_raw();
     let cancel_port = self.cancel.as_mut().and_then(|cancel| cancel.port.take());
     let stat = self.stat.clone();
@@ -478,7 +440,7 @@ where
     let Some(cancel) = &self.cancel else {
       return false;
     };
-    if !cancel::is_local_pid(cancel.hub.core_cnt(), self.node_id, req.pid) {
+    if !is_local_pid(self.node_id, req.pid) {
       return false;
     }
     cancel.hub.owner_of(req.pid) != cancel.core && cancel.hub.route(req)
@@ -486,16 +448,11 @@ where
 
   /// Compute node addressed by one wire pid, when it is not this node.
   ///
-  /// The wire pid allocator stamps the node into the routed slot, so only the
-  /// node-aware decoder recovers it; the fixed high bits of the pid belong to
-  /// the local allocation sequence.
+  /// The wire pid allocator stamps the node into the high bit field, so the
+  /// decoder recovers it with a single shift and mask.
   pub(super) fn remote_cancel_node(&self, req: &CancelReq) -> Option<u32> {
-    let core_cnt = self
-      .cancel
-      .as_ref()
-      .map_or(1, |cancel| cancel.hub.core_cnt());
-    let target = cancel::pid_node_id(core_cnt, req.pid)?;
-    (target != 0 && target != self.node_id & cancel::PID_NODE_MASK).then_some(target)
+    let target = pid_node_id(req.pid);
+    (target != 0 && target != self.node_id & PID_NODE_MASK).then_some(target)
   }
 
   /// Whether one source address may forward another cross-node cancel.

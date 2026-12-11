@@ -378,7 +378,7 @@ type DecodedNotification = (u32, NotifySender, Notification);
 /// Encodes one notification value with its full sender identity.
 ///
 /// The full node id and core index survive even when two nodes share the low
-/// [`PID_NODE_BITS`](crate::PID_NODE_BITS) of their identifiers.
+/// bits [`anydb_net::PID_NODE_BITS`] of their wire-pid identifiers.
 pub fn encode_notification_tagged(sender: NotifySender, notification: &Notification) -> Vec<u8> {
   let channel_len = u32::try_from(notification.channel().len()).unwrap_or(u32::MAX);
   let mut out =

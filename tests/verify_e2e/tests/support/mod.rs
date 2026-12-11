@@ -3,8 +3,8 @@
 use std::{rc::Rc, thread::Builder, time::Instant};
 
 use anydb::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, TikvOpener, auth::auth_lookup, own_output,
-  runtime::unique_node_id,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, TikvOpener, auth::auth_lookup,
+  cluster::EmbedClusterHook, own_output, runtime::unique_node_id,
 };
 use anydb_base::{KeyspaceId, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
@@ -82,12 +82,18 @@ pub fn opener(engine: Rc<MockEngine>, cluster: MockCluster) -> MockOpener {
   TikvOpener::with_gc(engine, Some(Rc::new(cluster)))
 }
 
+/// Builds the production-shaped cluster hook over one simulator engine.
+#[must_use]
+pub fn hook(engine: Rc<MockEngine>) -> EmbedClusterHook<MockTiKvClient, MockCdcFeed> {
+  EmbedClusterHook::with_feed(engine)
+}
+
 /// Clones one engine core sharing the storage cluster and advisory signal.
 pub fn clone_engine(engine: &MockEngine, cfg: &AnyDbConfig) -> Result<MockEngine, VerifyError> {
   EngineCtx::from_backend_with_wake(
     engine.backend.clone(),
     cfg,
-    unique_node_id().map_err(|err| message(err.to_string()))?,
+    unique_node_id().map_err(|err| message(err.to_string()))? | 1,
     engine.lock_wake(),
   )
   .map_err(|err| message(err.to_string()))
@@ -199,6 +205,7 @@ const _: () = {
   let _ = mock_engine;
   let _ = clone_engine;
   let _ = opener;
+  let _ = hook;
   let _ = NodeSet::new;
   let _ = NodeSet::node;
   let _ = NodeSet::session;

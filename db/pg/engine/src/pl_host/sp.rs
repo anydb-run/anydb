@@ -97,7 +97,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
           u64::try_from(seq).unwrap_or(0),
         );
         let sender = NotifySender {
-          node_id: self.engine.node_id,
+          node_id: self.engine.node_id_wire(),
           core_id: u32::try_from(self.engine.core_id.get()).unwrap_or(u32::MAX),
           pid,
         };

@@ -35,32 +35,39 @@ pub struct EmbedCancelListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFee
   /// When set, a row is claimed only when its wire pid routes to this core, so
   /// sibling listener cores never race over each other's cancel signals.
   core_id: Option<usize>,
-  /// Ordered change stream of the local node prefix once built.
-  cdc: Option<RuntimeCdcFeed<S>>,
+  /// Ordered change stream of the local node prefix.
+  cdc: RuntimeCdcFeed<S>,
   /// Whether the startup catch-up scan already ran.
   started: bool,
 }
 
-impl<B: KvClient> EmbedCancelListener<B, GrpcFeed> {
-  /// Builds one listener over the production gRPC feed.
-  #[must_use]
-  pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
-    Self::with_feed(engine)
-  }
-}
-
-impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
+impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
   /// Builds one listener over the selected static feed body.
-  #[must_use]
-  pub fn with_feed(engine: Rc<EngineCtx<B>>) -> Self {
-    Self {
+  ///
+  /// The ordered pipeline is opened eagerly, so a construction failure reaches
+  /// the server instead of leaving cross-node cancellation disabled.
+  ///
+  /// # Errors
+  ///
+  /// Returns the feed start timestamp, range or pipeline construction failure.
+  pub async fn with_feed(engine: Rc<EngineCtx<B>>) -> ServerResult<Self> {
+    let ts = engine
+      .tso
+      .tso()
+      .await
+      .map_err(|_| AnydbPgServerError::State("cancel signal timestamp failed"))?;
+    let cfg = cancel_cfg(Tso::new(ts), local_node_id(&engine))
+      .map_err(|_| AnydbPgServerError::State("cancel signal range failed"))?;
+    let cdc = S::open(&engine.backend, &engine.keyspace, cfg)
+      .map_err(|_| AnydbPgServerError::State("cancel signal pipeline failed"))?;
+    Ok(Self {
       engine,
       pid_li: Vec::new(),
       wire_li: Vec::new(),
       core_id: None,
-      cdc: None,
+      cdc,
       started: false,
-    }
+    })
   }
 
   /// Restricts this listener to the rows owned by one cancel-hub core.
@@ -68,28 +75,6 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedCancelListener<B, S> {
   pub fn with_core(mut self, core_id: usize) -> Self {
     self.core_id = Some(core_id);
     self
-  }
-}
-
-impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
-  /// Opens the ordered CDC pipeline on first poll.
-  async fn ensure_cdc(&mut self) -> ServerResult<()> {
-    if self.cdc.is_some() {
-      return Ok(());
-    }
-    let ts = self
-      .engine
-      .tso
-      .tso()
-      .await
-      .map_err(|_| AnydbPgServerError::State("cancel signal timestamp failed"))?;
-    let cfg = cancel_cfg(Tso::new(ts), local_node_id(&self.engine))
-      .map_err(|_| AnydbPgServerError::State("cancel signal range failed"))?;
-    self.cdc = Some(
-      S::open(&self.engine.backend, &self.engine.keyspace, cfg)
-        .map_err(|_| AnydbPgServerError::State("cancel signal pipeline failed"))?,
-    );
-    Ok(())
   }
 
   /// Executes one full prefix scan as the startup catch-up of the ordered
@@ -200,10 +185,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
 
   /// Blocks on the next ordered change batch of the local node prefix.
   async fn wait_batch(&mut self) -> ServerResult<()> {
-    let Some(cdc) = self.cdc.as_mut() else {
-      return Ok(());
-    };
-    let Some(batch) = cdc.next().await? else {
+    let Some(batch) = self.cdc.next().await? else {
       return Ok(());
     };
     let ts = self
@@ -242,9 +224,8 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
 impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> CancelListenerSpi for EmbedCancelListener<B, S> {
   async fn poll(&mut self) -> ServerResult<()> {
     if !self.started {
-      // Build the stream before the catch-up scan: a signal committed in this
-      // window is either seen by the scan or replayed by the stream.
-      self.ensure_cdc().await?;
+      // The stream is already open, so a signal committed across the scan is
+      // either seen by the scan or replayed by the stream.
       let deleted = self.scan_once().await?;
       self.started = true;
       if deleted || !self.pid_li.is_empty() || !self.wire_li.is_empty() {
@@ -322,15 +303,22 @@ impl SessionCancel {
     Self { source }
   }
 
-  /// Consumes one cancel signal and installs a fresh source for later requests.
+  /// Consumes one cancel signal and rearms the registration for later ones.
+  ///
+  /// The abort source is replaced in place on the existing `CancelReg`, so the
+  /// activity row, the server-side wire-secret registration and the recorded
+  /// cancel reason of `pid` all survive the rearm; rebuilding the whole
+  /// registration would drop them.
   pub(crate) fn take_cancelled<B: KvClient>(&mut self, engine: &EngineCtx<B>, pid: u32) -> bool {
     if !self.source.is_aborted() {
       return false;
     }
-    let activity = engine.activity_map.borrow().get(&pid).cloned();
-    if let Some(activity) = activity {
-      *self = Self::register(engine, pid, activity);
+    let fresh = Rc::new(AbortSource::new());
+    match engine.cancel_map.borrow_mut().get_mut(&pid) {
+      Some(reg) => reg.source = Rc::clone(&fresh),
+      None => log::warn!("anydb: cancel rearm for an unregistered backend {pid}"),
     }
+    self.source = fresh;
     true
   }
 

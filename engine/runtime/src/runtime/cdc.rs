@@ -17,7 +17,7 @@ use anydb_kv::{GcPd, GrpcCdcSource, KeyspaceCodec, KvClient, TiKvClient};
 use anydb_tenant::{TenantInvalidation, TenantInvalidationTarget, TenantStream};
 use hio::{
   Either, JoinHandle,
-  chan::{MAsyncRx, TryRecvErr, mpmc},
+  chan::{MAsyncRx, mpmc},
   select, spawn_local,
 };
 use hio_sync::AbortSource;
@@ -37,7 +37,9 @@ type CdcReady = anydb_cdc::Result<CdcChangeBatch>;
 /// The trait returns a concrete future instead of a boxed one, so a feed body
 /// stays monomorphised and the Infra loop never sees a `dyn` dispatch.
 pub trait CdcFeedSpi {
-  /// Returns the next ordered batch, or `None` when nothing is ready.
+  /// Waits for the next ordered batch, or yields `None` when a feed body has
+  /// no pending batch. A real cluster feed parks until a change arrives or the
+  /// feed aborts, so an idle core never spins on an empty ready ring.
   fn next(&mut self) -> impl Future<Output = anydb_cdc::Result<Option<CdcChangeBatch>>>;
 
   /// Cancels the feed and releases its background resources.
@@ -69,7 +71,10 @@ impl<S: CdcFeedSpi> RuntimeCdcFeed<S> {
     Self { inner }
   }
 
-  /// Returns the next ordered batch, or `None` when nothing is ready.
+  /// Waits for the next ordered batch.
+  ///
+  /// A real cluster feed parks until a change arrives; only an injected feed
+  /// body may report `None` when it has nothing ready.
   ///
   /// # Errors
   ///
@@ -137,11 +142,13 @@ impl CdcFeedSpi for GrpcFeed {
     if self.abort.is_aborted() {
       return Err(AnydbCdcError::Aborted);
     }
-    match self.rx.try_recv() {
-      Ok(Ok(batch)) => Ok(Some(batch)),
-      Ok(Err(err)) => Err(err),
-      Err(TryRecvErr::Empty) => Ok(None),
-      Err(TryRecvErr::Closed) => Err(AnydbCdcError::Aborted),
+    // Park on the ready ring instead of polling it: a quiet node must yield the
+    // worker core, and the abort source races the wait so cancellation still
+    // wakes the caller immediately.
+    match select(self.rx.recv(), self.abort.aborted()).await {
+      Either::Left(Ok(Ok(batch))) => Ok(Some(batch)),
+      Either::Left(Ok(Err(err))) => Err(err),
+      Either::Left(Err(_)) | Either::Right(()) => Err(AnydbCdcError::Aborted),
     }
   }
 

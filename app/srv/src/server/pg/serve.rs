@@ -24,7 +24,7 @@ use hio::{
 
 use super::{
   opener::TikvOpener,
-  topology::{CancelPlan, worker_server_cnt},
+  topology::{CancelPlan, check_cancel_core_cnt, worker_server_cnt},
   worker::{WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
 #[cfg(feature = "valkey")]
@@ -125,10 +125,8 @@ where
       .is_some();
   let uds_enabled = pg_enabled && cfg.uds_path().is_some();
   let server_cnt = (worker_cnt * worker_server_cnt(pg_enabled, tls_enabled, uds_enabled)).max(1);
+  check_cancel_core_cnt(server_cnt)?;
   let (hub, port_li) = CancelHub::new(server_cnt);
-  // The same engine serves every listener in this process, so one hub width
-  // decodes all wire pids allocated here.
-  engine.set_pid_route_core_cnt(server_cnt);
   let mut plan = CancelPlan {
     hub,
     port_li: port_li.into_iter().map(Some).collect(),
@@ -138,12 +136,12 @@ where
     uds_enabled,
   };
   let net = if pg_enabled {
-    Some(net_cfg(&cfg, engine.node_id)?)
+    Some(net_cfg(&cfg, engine.node_id_wire())?)
   } else {
     None
   };
   let tls_cfg = match &net {
-    Some(net) => tls_listener_cfg(&cfg, net, engine.node_id)?,
+    Some(net) => tls_listener_cfg(&cfg, net, engine.node_id_wire())?,
     None => None,
   };
   let boot = ServerBootstrap::new(&cfg, stop.clone(), Rc::clone(&engine.metric));
@@ -151,7 +149,7 @@ where
     cfg.admin_listen,
     AdminState::new(
       boot.snapshot(
-        engine.node_id,
+        engine.node_id_wire(),
         usize::from(instance.core_cnt() > instance.worker_core_cnt()),
       ),
       Some(Rc::clone(&engine.metric)),

@@ -135,8 +135,6 @@ pub struct AnyDbConfig {
   pub pin_cpu_li: Vec<u16>,
   /// Per-operator memory budget in bytes.
   pub work_mem: usize,
-  /// Whether the Infra core subscribes to TiKV CDC.
-  pub cdc_enabled: bool,
   /// Prefer the IME collation for text comparisons.
   pub ime_preferred: bool,
   /// First coprocessor paging size.
@@ -198,7 +196,6 @@ impl Default for AnyDbConfig {
       worker_core_cnt: 1,
       pin_cpu_li: Vec::new(),
       work_mem: DEFAULT_WORK_MEM,
-      cdc_enabled: true,
       ime_preferred: false,
       paging_min: DEFAULT_PAGING_MIN,
       paging_max: DEFAULT_PAGING_MAX,

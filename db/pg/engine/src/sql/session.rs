@@ -22,7 +22,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let plan_cache = None;
     let mut bypass_rls = auth.is_superuser;
     let login_auth = auth.clone();
-    let session_pid = embedded_pid(engine.node_id, tier2_id);
+    let session_pid = embedded_pid(engine.node_id, engine.core_id.get(), tier2_id);
     let activity = SessionActivity {
       tenant_id: auth.tenant_id,
       db_id: auth.db_id,
@@ -661,6 +661,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
       advance
     };
-    let _ = self.take_usage_window(u64::from(self.engine.node_id), advance_window);
+    let _ = self.take_usage_window(self.engine.node_id.get(), advance_window);
   }
 }

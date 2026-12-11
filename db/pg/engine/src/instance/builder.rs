@@ -1,6 +1,27 @@
 //! Fluent instance builder and core topology selection.
 
+use std::{env, time::Duration};
+
+use anydb_catalog::Error as CatalogError;
+use anydb_kv::{KvClient, KvError};
+use anydb_pg_proto::ServerSecret;
+use anydb_tenant::Error as TenantError;
+use hio::time::sleep;
+
 use super::*;
+
+/// Attempts granted to the default catalog bootstrap on a shared cluster.
+///
+/// A fresh TiKV cluster needs its directory initialized by whichever core wins
+/// the race; with 8+ cores booting concurrently, three attempts are exhausted
+/// before the directory is ready.
+const BOOTSTRAP_ATTEMPT_CNT: usize = 16;
+/// Delay between two conflicting catalog bootstrap attempts.
+const BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(200);
+/// Salt of the default login verifier.
+const DEFAULT_PASSWORD_SALT: &[u8] = b"anydb-salt";
+/// Iteration count of the default login verifier.
+const DEFAULT_PASSWORD_ITERATION: u32 = 4096;
 
 /// Fluent builder assembling a [`AnyDbInstance`] with Rust-as-config plugins.
 pub struct AnyDbBuilder {
@@ -127,10 +148,84 @@ impl AnyDbBuilder {
     self,
     engine: EngineCtx<B>,
     cdc_start_ts: Tso,
-    gc: Option<Rc<G>>,
+    gc: Rc<G>,
   ) -> Result<AnyDbInstance<B, S, G>> {
     AnyDbInstance::from_engine(self.cfg, engine, &self.plugin_set, cdc_start_ts, gc).await
   }
+}
+
+/// Seeds the default tenant, database, login role and verifier on one core.
+///
+/// Sibling cores bootstrap concurrently against the same cluster, so a
+/// retryable lock or fence conflict is backed off until the winning commit
+/// becomes visible. A fatal failure such as a malformed row or a rejected
+/// configuration is returned immediately instead of being retried.
+pub(crate) async fn bootstrap_default_catalog<B: KvClient>(engine: &EngineCtx<B>) -> Result<()> {
+  let mut attempt = 1;
+  loop {
+    match seed_default_catalog(engine).await {
+      Ok(()) => return Ok(()),
+      Err(err) if attempt < BOOTSTRAP_ATTEMPT_CNT && is_bootstrap_conflict(&err) => {
+        attempt += 1;
+        log::debug!("anydb: catalog bootstrap conflict, retrying: {err}");
+        sleep(BOOTSTRAP_RETRY_DELAY).await;
+      }
+      Err(err) => return Err(err),
+    }
+  }
+}
+
+/// Whether one bootstrap failure is a conflict a sibling core can resolve.
+///
+/// A retryable lock or fence conflict clears once the winning commit becomes
+/// visible. An `AlreadyExist` or taken-name failure means a sibling core won the
+/// same deterministic create race, so the retry observes its committed row.
+fn is_bootstrap_conflict(err: &Error) -> bool {
+  match err {
+    Error::Catalog(err) => match err {
+      CatalogError::Kv(err) => err.is_retryable() || matches!(err, KvError::AlreadyExist),
+      other => other.is_retryable(),
+    },
+    Error::Tenant(err) => {
+      err.is_retryable()
+        || matches!(
+          err,
+          TenantError::TenantNameTaken { .. } | TenantError::RoleExists { .. }
+        )
+    }
+    _ => false,
+  }
+}
+
+/// Performs one idempotent default catalog bootstrap pass.
+async fn seed_default_catalog<B: KvClient>(engine: &EngineCtx<B>) -> Result<()> {
+  let (tenant, _, mut role) = engine
+    .seed(
+      DEFAULT_TENANT,
+      DEFAULT_DATABASE,
+      DEFAULT_ROLE,
+      engine.default_tenant_timeout,
+    )
+    .await?;
+  // Seed standard `/postgres` and `/test` databases alongside `DEFAULT_DATABASE`.
+  engine
+    .ensure_database(tenant.tenant_id, DEFAULT_PG_DATABASE, role.role_id)
+    .await?;
+  engine
+    .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
+    .await?;
+  if role.scram_verifier().is_none() {
+    let pass = env::var("ANYDB_PASSWORD").unwrap_or_else(|_| String::from("secret"));
+    let secret = ServerSecret::from_password(
+      pass.as_bytes(),
+      DEFAULT_PASSWORD_SALT,
+      DEFAULT_PASSWORD_ITERATION,
+    )
+    .map_err(|err| Error::Session(err.to_string()))?;
+    role.set_scram_verifier(Some(secret.encode().into_bytes()));
+    engine.alter_role(&role).await?;
+  }
+  Ok(())
 }
 
 pub(crate) fn session_auth(

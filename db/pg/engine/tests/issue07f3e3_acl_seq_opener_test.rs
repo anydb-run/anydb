@@ -16,6 +16,7 @@ use anydb_catalog::MetaKind;
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
+use anydb_net::pid_node_id;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation, cluster::IdleDbAction,
 };
@@ -446,7 +447,7 @@ fn local_sync_cancel_skips_kv_write() -> TestResult {
       .await?
       .ok_or("missing pid")?;
     let pid: u32 = pid_str.parse().map_err(|e| format!("bad pid: {e}"))?;
-    let owner_node = u64::from((pid >> 16) & 0x7fff);
+    let owner_node = u64::from(pid_node_id(pid));
 
     assert_eq!(
       cell_str(

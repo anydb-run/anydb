@@ -230,9 +230,7 @@ pub trait SqlSessionSpi {
   /// When it returns `true` the server reports the next aborted operation as
   /// `FATAL 57P01` (`admin_shutdown`) and closes the connection instead of
   /// keeping the session alive with the ordinary `57014` query cancellation.
-  fn is_terminated(&self) -> bool {
-    false
-  }
+  fn is_terminated(&self) -> bool;
 
   /// Executes one fragment produced by the server's simple-query splitter.
   ///
@@ -254,16 +252,12 @@ pub trait SqlSessionSpi {
   /// the earlier writes instead of auto-committing them separately.
   fn begin_simple_batch(
     &mut self,
-    _timeout: TimeoutBudget,
-    _abort: &AbortToken,
-  ) -> impl Future<Output = PgResult<()>> {
-    async { Ok(()) }
-  }
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> impl Future<Output = PgResult<()>>;
 
   /// Commits or rolls back the implicit batch opened by [`Self::begin_simple_batch`].
-  fn end_simple_batch(&mut self, _commit: bool) -> impl Future<Output = PgResult<()>> {
-    async { Ok(()) }
-  }
+  fn end_simple_batch(&mut self, commit: bool) -> impl Future<Output = PgResult<()>>;
 
   /// Ends the implicit transaction of one extended-query pipeline at `Sync`.
   ///
@@ -271,9 +265,7 @@ pub trait SqlSessionSpi {
   /// implicit transaction: a clean series commits, while a series that reported
   /// an error first rolls back. An explicit transaction block is owned by the
   /// client and is never ended here.
-  fn sync(&mut self, commit: bool) -> impl Future<Output = PgResult<()>> {
-    self.end_simple_batch(commit)
-  }
+  fn sync(&mut self, commit: bool) -> impl Future<Output = PgResult<()>>;
 
   /// Parses a named prepared statement.
   ///
@@ -347,17 +339,13 @@ pub trait SqlSessionSpi {
   fn wait_notification(&mut self, abort: &AbortToken) -> impl Future<Output = ()>;
 
   /// Notifications delivered to this session and not yet consumed.
-  fn take_notification_li(&mut self) -> Vec<NotificationItem> {
-    Vec::new()
-  }
+  fn take_notification_li(&mut self) -> Vec<NotificationItem>;
 
   /// Whether the session listens on at least one notification channel.
-  fn has_listen(&self) -> bool {
-    false
-  }
+  fn has_listen(&self) -> bool;
 
   /// Publishes the wire backend process id to the session.
-  fn set_backend_pid(&mut self, _pid: u32) {}
+  fn set_backend_pid(&mut self, pid: u32);
 
   /// Closes a prepared statement.
   fn close_stmt(&mut self, stmt: &str) -> impl Future<Output = PgResult<()>>;
@@ -526,7 +514,5 @@ pub trait ReplHandlerSpi {
   ) -> impl Future<Output = PgResult<ReplOutcome<'s, Self::Stream>>>;
 
   /// Releases connection-scoped replication state when the session ends.
-  fn cleanup(&mut self) -> impl Future<Output = ()> {
-    async {}
-  }
+  fn cleanup(&mut self) -> impl Future<Output = ()>;
 }

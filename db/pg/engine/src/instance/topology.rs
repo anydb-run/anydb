@@ -1,7 +1,7 @@
 //! Pinned `N + 1` topology: one Infra core plus the SQL worker cores.
 
 use core::{future::Future, result::Result as CoreResult, time::Duration};
-use std::{env, rc::Rc, time::Instant};
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::CatalogInvalidation;
@@ -9,7 +9,6 @@ use anydb_cdc::{ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchRouter
 use anydb_ddl::{GcAdvance, GcQueue};
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv::{GcCoordinator, KvClient, TiKvClient};
-use anydb_pg_proto::ServerSecret;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
   AnyDbConfig, Error, Result,
@@ -29,9 +28,8 @@ use hio::{
 use hio_sync::AbortSource;
 
 use super::{
-  DEFAULT_DATABASE, DEFAULT_PG_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT, DEFAULT_TEST_DATABASE,
-  GC_ADVANCE_TTL_MS, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS, TopologyRuntime,
-  USAGE_PRUNE_INTERVAL_MS, cdc,
+  CDC_POLL_WINDOW_MS, GC_ADVANCE_TTL_MS, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS,
+  TopologyRuntime, USAGE_PRUNE_INTERVAL_MS, builder, cdc,
 };
 use crate::{
   cluster::NODE_LEASE_TTL_MS,
@@ -91,18 +89,6 @@ pub(crate) const USAGE_FLUSH_TIMEOUT_MS: u64 = 5_000;
 /// The heartbeat and GC lease must never block the loop on a slow peer during
 /// a failover, because that would also stall CDC and `input.source` delivery.
 const INFRA_RPC_TIMEOUT_MS: u64 = 5_000;
-/// Attempts granted to the default catalog bootstrap on a shared cluster.
-///
-/// A fresh TiKV cluster needs its directory initialized by whichever core wins
-/// the race; with 8+ cores booting concurrently, three attempts are exhausted
-/// before the directory is ready.
-const BOOTSTRAP_ATTEMPT_CNT: usize = 16;
-/// Delay between two conflicting catalog bootstrap attempts.
-const BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(200);
-/// Salt of the default login verifier.
-const DEFAULT_PASSWORD_SALT: &[u8] = b"anydb-salt";
-/// Iteration count of the default login verifier.
-const DEFAULT_PASSWORD_ITERATION: u32 = 4096;
 
 /// Builds a bounded statement budget for one usage flush round.
 pub(crate) fn usage_flush_budget(interval_ms: u64) -> TimeoutBudget {
@@ -278,7 +264,9 @@ where
   let worker_cnt = core_cnt.saturating_sub(1);
   let (usage_sender, usage_receiver) = channel_pair(USAGE_RING_CAP);
   let (usage_recv_tx, usage_recv_rx) = mpmc::bounded_async::<UsageReceiver>(1);
-  let _ = usage_recv_tx.try_send(usage_receiver);
+  usage_recv_tx
+    .try_send(usage_receiver)
+    .map_err(|_| Error::Runtime(String::from("usage receiver routing failed")))?;
   let (wake_tx, wake_rx) = mpmc::bounded_async::<WakePair>(core_cnt);
   let (done_tx, done_rx) = mpmc::bounded_async::<()>(core_cnt);
   let usage_mirror = runtime.usage_mirror.as_ref();
@@ -364,55 +352,6 @@ where
   }
 }
 
-/// Seeds the default tenant, database, login role and verifier on one core.
-///
-/// Sibling cores bootstrap concurrently against the same cluster, so a
-/// conflicting write is retried until the winning commit becomes visible.
-async fn bootstrap_default_catalog<B: KvClient>(engine: &EngineCtx<B>) -> Result<()> {
-  let mut attempt = 1;
-  loop {
-    match seed_default_catalog(engine).await {
-      Ok(()) => return Ok(()),
-      Err(_) if attempt < BOOTSTRAP_ATTEMPT_CNT => {
-        attempt += 1;
-        sleep(BOOTSTRAP_RETRY_DELAY).await;
-      }
-      Err(err) => return Err(err),
-    }
-  }
-}
-
-/// Performs one idempotent default catalog bootstrap pass.
-async fn seed_default_catalog<B: KvClient>(engine: &EngineCtx<B>) -> Result<()> {
-  let (tenant, _, mut role) = engine
-    .seed(
-      DEFAULT_TENANT,
-      DEFAULT_DATABASE,
-      DEFAULT_ROLE,
-      engine.default_tenant_timeout,
-    )
-    .await?;
-  // Seed standard `/postgres` and `/test` databases alongside `DEFAULT_DATABASE`.
-  engine
-    .ensure_database(tenant.tenant_id, DEFAULT_PG_DATABASE, role.role_id)
-    .await?;
-  engine
-    .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
-    .await?;
-  if role.scram_verifier().is_none() {
-    let pass = env::var("ANYDB_PASSWORD").unwrap_or_else(|_| String::from("secret"));
-    let secret = ServerSecret::from_password(
-      pass.as_bytes(),
-      DEFAULT_PASSWORD_SALT,
-      DEFAULT_PASSWORD_ITERATION,
-    )
-    .map_err(|err| Error::Session(err.to_string()))?;
-    role.set_scram_verifier(Some(secret.encode().into_bytes()));
-    engine.alter_role(&role).await?;
-  }
-  Ok(())
-}
-
 /// Runs one SQL worker core.
 async fn sql_core<B, Boot, Bf, W, Fut>(
   cfg: &AnyDbConfig,
@@ -458,7 +397,7 @@ where
     }
   };
   engine.set_usage_sink(channel.usage.sink());
-  if let Err(err) = bootstrap_default_catalog(&engine).await {
+  if let Err(err) = builder::bootstrap_default_catalog(&engine).await {
     let _ = channel.done.send(()).await;
     return Err(err.to_string());
   }
@@ -475,11 +414,13 @@ where
         {
           Either::Right(_) => break,
           Either::Left(()) => {
-            if renew_engine.advisory.held_cnt() > 0 {
-              let _ = renew_engine
+            if renew_engine.advisory.held_cnt() > 0
+              && let Err(err) = renew_engine
                 .advisory
                 .renew_all(TimeoutBudget::empty())
-                .await;
+                .await
+            {
+              log::warn!("anydb: advisory lease renewal failed: {err}");
             }
           }
         }
@@ -508,6 +449,21 @@ where
   outcome
 }
 
+/// Publishes one invalidation onto the worker mesh.
+///
+/// A publish or wake failure means a worker core can keep serving a stale
+/// descriptor, so the Infra core stops instead of swallowing it.
+fn publish_invalidation(
+  watch: &mut WatchRouter<PlatWake>,
+  key: InvalidationKey,
+  resolved_ts: Tso,
+) -> CoreResult<(), String> {
+  watch
+    .publish_invalidation(key, resolved_ts)
+    .map(|_| ())
+    .map_err(|err| format!("invalidation publish failed: {err}"))
+}
+
 /// Drains every locally submitted invalidation into the engine and the watcher.
 ///
 /// A local DDL wakes the Infra core through `source`, so draining it before
@@ -517,15 +473,18 @@ fn drain_source_invalidation<B: KvClient>(
   source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
   engine: &EngineCtx<B>,
   watch: &mut WatchRouter<PlatWake>,
-) {
+) -> CoreResult<(), String> {
   while let Ok(msg) = source.try_recv() {
     let invalidation = RuntimeInvalidation::from(msg);
-    let _ = engine.apply_invalidation(invalidation);
-    let _ = watch.publish_invalidation(invalidation.key, invalidation.commit_ts);
+    engine.apply_invalidation(invalidation);
+    publish_invalidation(watch, invalidation.key, invalidation.commit_ts)?;
   }
   if watch.has_pending() {
-    let _ = watch.pump(DEFAULT_PENDING_CAP);
+    watch
+      .pump(DEFAULT_PENDING_CAP)
+      .map_err(|err| format!("invalidation pump failed: {err}"))?;
   }
+  Ok(())
 }
 
 /// Runs the dedicated Infra core until the stop channel closes.
@@ -584,17 +543,13 @@ where
   }
   // Capture the feed start before publishing worker endpoints, so the SQL
   // workers' initial catalog snapshots never precede the CDC replay window.
-  let start_ts = if !cfg.cdc_enabled {
-    Tso::ZERO
-  } else {
-    Tso::new(
-      engine
-        .tso
-        .tso()
-        .await
-        .map_err(|err| format!("infra feed start timestamp: {err}"))?,
-    )
-  };
+  let start_ts = Tso::new(
+    engine
+      .tso
+      .tso()
+      .await
+      .map_err(|err| format!("infra feed start timestamp: {err}"))?,
+  );
   for worker in worker_li {
     let core = worker.core();
     let tx = endpoint_tx_li
@@ -607,12 +562,12 @@ where
   let backend = engine.kv_backend();
   let keyspace_id = engine.keyspace.id().get();
   let mut cdc_checkpoint = start_ts.get();
-  let mut cdc = cdc::build_feed::<B, S>(cfg, &engine, start_ts);
+  let mut cdc = cdc::build_feed::<B, S>(&engine, start_ts).map_err(|err| err.to_string())?;
   let receiver = input
     .usage_recv
     .try_recv()
     .map_err(|_| String::from("usage receiver was not routed to the Infra core"))?;
-  let mut collector = receiver.into_collector(u64::from(engine.node_id), unix_now_ms());
+  let mut collector = receiver.into_collector(engine.node_id.get(), unix_now_ms());
   let usage_store = engine.usage_store().map_err(|err| err.to_string())?;
   let mirror_sink = input.usage_mirror.map(UsageSender::sink);
   let usage_abort = AbortSource::new();
@@ -624,7 +579,7 @@ where
   });
   let mut mirror = |slice| {
     if let Some(sink) = &mirror_sink {
-      let _ = sink.record_slice(slice);
+      sink.record_slice(slice);
     }
   };
   let mut done_cnt = 0_usize;
@@ -649,32 +604,32 @@ where
     if done_cnt >= input.worker_cnt {
       break;
     }
-    let polled = match cdc.as_mut() {
-      Some(feed) => feed.next().await,
-      None => Ok(None),
-    };
+    // The real feed parks until a change arrives; the bounded window keeps the
+    // periodic lease, GC and usage work moving on a quiet cluster.
+    let polled = select(sleep(Duration::from_millis(CDC_POLL_WINDOW_MS)), cdc.next()).await;
     match polled {
-      Ok(Some(batch)) => {
+      Either::Left(()) => {}
+      Either::Right(Ok(Some(batch))) => {
         coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
         for &(key, commit_ts) in &coalesced_li {
           engine.apply_cdc_invalidation(key, None, commit_ts);
-          let _ = watch.publish_invalidation(key, commit_ts);
+          publish_invalidation(&mut watch, key, commit_ts)?;
         }
         cdc_checkpoint = cdc_checkpoint.max(batch.resolved_ts.get());
       }
-      Ok(None) => {}
-      Err(err) => {
+      Either::Right(Ok(None)) => {}
+      Either::Right(Err(err)) => {
         let ts = Tso::new(cdc_checkpoint);
         log::warn!(
           "anydb: infra catalog CDC feed failed, rebuilding from checkpoint {}: {err}",
           ts.get()
         );
-        let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
-        let _ = watch.publish_invalidation(InvalidationKey::All, ts);
-        cdc = cdc::build_feed::<B, S>(cfg, &engine, ts);
+        engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
+        publish_invalidation(&mut watch, InvalidationKey::All, ts)?;
+        cdc = cdc::build_feed::<B, S>(&engine, ts).map_err(|err| err.to_string())?;
       }
     }
-    drain_source_invalidation(input.source, &engine, &mut watch);
+    drain_source_invalidation(input.source, &engine, &mut watch)?;
     collector.drain_limit_with(DEFAULT_FLUSH_DRAIN_LIMIT, &mut mirror);
     let now_ms = unix_now_ms();
     // A slow RPC below must not hold a local DDL wakeup back, so the source is
@@ -732,7 +687,14 @@ where
       };
       if lease_held {
         gc_epoch = gc_epoch.saturating_add(1);
-        if let Ok(ts) = engine.tso.tso().await {
+        let ts = match engine.tso.tso().await {
+          Ok(ts) => Some(ts),
+          Err(err) => {
+            log::warn!("anydb: infra GC advance timestamp failed: {err}");
+            None
+          }
+        };
+        if let Some(ts) = ts {
           let policy = GcAdvance {
             lease_held: true,
             candidate: ts,
@@ -743,7 +705,7 @@ where
               &engine.keyspace,
               u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
             );
-            let _ = advance_gc_with_pd(
+            if let Err(err) = advance_gc_with_pd(
               engine.gc_queue(),
               &coord,
               pd,
@@ -751,13 +713,16 @@ where
               policy,
               &usage_abort_tok,
             )
-            .await;
+            .await
+            {
+              log::warn!("anydb: infra GC advance failed: {err}");
+            }
           }
         }
       }
     }
     if ran_rpc {
-      drain_source_invalidation(input.source, &engine, &mut watch);
+      drain_source_invalidation(input.source, &engine, &mut watch)?;
     }
     if source_open {
       // Wait for either the periodic tick or a local invalidation, so a DDL on
@@ -766,9 +731,9 @@ where
         Either::Left(()) => {}
         Either::Right(Ok(msg)) => {
           let invalidation = RuntimeInvalidation::from(msg);
-          let _ = engine.apply_invalidation(invalidation);
-          let _ = watch.publish_invalidation(invalidation.key, invalidation.commit_ts);
-          drain_source_invalidation(input.source, &engine, &mut watch);
+          engine.apply_invalidation(invalidation);
+          publish_invalidation(&mut watch, invalidation.key, invalidation.commit_ts)?;
+          drain_source_invalidation(input.source, &engine, &mut watch)?;
         }
         Either::Right(Err(_)) => source_open = false,
       }
@@ -777,11 +742,12 @@ where
     }
   }
   // A clean shutdown drops the node heartbeat immediately instead of leaving
-  // it to expire after the lease TTL.
-  let _ = engine.release_node_lease(TimeoutBudget::empty()).await;
-  if let Some(feed) = cdc.as_mut() {
-    feed.abort();
+  // it to expire after the lease TTL; a failed release is reported because the
+  // row then lingers until it expires.
+  if let Err(err) = engine.release_node_lease(TimeoutBudget::empty()).await {
+    log::warn!("anydb: infra node lease release failed: {err}");
   }
+  cdc.abort();
   collector.drain_limit_with(usize::MAX, &mut mirror);
   let shutdown_abort = AbortSource::new();
   let shutdown_tok = shutdown_abort.token();

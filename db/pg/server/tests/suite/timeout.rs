@@ -12,6 +12,7 @@ use support::{
   auth::MockAuth,
   client::Client,
   harness::{bind, cfg, serve_one},
+  hook::NoHook,
   repl::ProbeOpen,
   session::Probe,
   wire::{error_response, expect_command, expect_ready, expect_tag, expect_value},
@@ -24,7 +25,7 @@ async fn statement_timeout_cancels_only_the_statement() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -61,7 +62,7 @@ async fn lock_timeout_does_not_abort_a_non_lock_statement() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -92,7 +93,7 @@ async fn transaction_timeout_is_fatal_25p04() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -125,7 +126,7 @@ async fn idle_in_transaction_timeout_is_fatal_25p03() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -158,7 +159,7 @@ async fn tenant_ceiling_survives_a_zero_session_value() {
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
   let auth = MockAuth::new().with_statement_ceiling(40);
-  let server = Server::new(config.clone(), auth, None).expect("server");
+  let server = Server::new(config.clone(), auth, None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -205,7 +206,7 @@ async fn idle_session_timeout_is_fatal_57p05() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server_task = async move {
     let open = support::repl::MockOpen;
     server
@@ -254,7 +255,7 @@ async fn extended_protocol_set_updates_the_budget() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -296,7 +297,7 @@ async fn idle_session_timeout_covers_a_partial_frame() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_task = async move {
     let open = support::repl::MockOpen;
     server
@@ -350,7 +351,7 @@ async fn statement_timeout_aborts_before_rollback_and_rearm() {
   let probe = Rc::new(RefCell::new(Probe::default()));
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_probe = Rc::clone(&probe);
   let server_task = async move {
     let open = ProbeOpen {
@@ -409,7 +410,7 @@ async fn disconnect_aborts_before_rollback() {
   let probe = Rc::new(RefCell::new(Probe::default()));
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_probe = Rc::clone(&probe);
   let server_task = async move {
     let open = ProbeOpen {

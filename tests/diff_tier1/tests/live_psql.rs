@@ -125,8 +125,13 @@ async fn start_server(
   let server_stop = stop.clone();
   let auth =
     PgTenantAuth::new(Rc::clone(&engine), 0, Some("anydb")).map_err(|err| err.to_string())?;
-  let server =
-    test_support::MockServer::new(server_cfg, auth, None).map_err(|err| err.to_string())?;
+  let server = test_support::MockServer::new(
+    server_cfg,
+    auth,
+    None,
+    test_support::hook(Rc::clone(&engine)),
+  )
+  .map_err(|err| err.to_string())?;
   let opener = test_support::opener(engine, cluster);
   spawn_local(async move {
     let _ = server.run(listener, server_stop, opener).await;

@@ -299,9 +299,7 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Advances the local schema proof with one committed invalidation.
   pub(crate) fn observe_schema_invalidation(&self, msg: CatalogInvalidation) {
-    if let Some(validator) = &self.schema_validator {
-      validator.apply_invalidation(msg);
-    }
+    self.schema_validator.apply_invalidation(msg);
   }
 
   /// Clears every metadata cache after a full invalidation.

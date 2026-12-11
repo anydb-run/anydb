@@ -25,6 +25,7 @@ use anydb_catalog::{
 use anydb_cdc::{Error as AnydbCdcError, PipelineCfg, Result as CdcResult};
 use anydb_engine_spi::ChangeOp;
 use anydb_kv::{KvClient, ReadMode, ScanReq, TiKvClient};
+use anydb_net::{PID_SEQ_BROADCAST, PID_SEQ_MASK, encode_pid, pid_node_id};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::{
   Error as AnydbPgServerError, Result as ServerResult,
@@ -41,7 +42,7 @@ pub(crate) use cancel::SessionCancel;
 pub use db_session::{IdleDbAction, IdleDbHookFn, PeerDbHookFn, PeerDbReplyRx};
 use hio_sync::AbortSource;
 
-use crate::engine::{CancelReg, EngineCtx};
+use crate::engine::{CancelReg, EngineCtx, node_id_wire};
 
 /// Lifetime of one staged cross-node cancel signal.
 pub(crate) const CANCEL_SIGNAL_TTL_MS: u64 = 30_000;
@@ -52,30 +53,33 @@ const ACTIVITY_QUERY_MAX: usize = 128;
 
 /// Stable positive pid that represents one compute node in cluster views.
 ///
-/// Bit 15 of the low half is reserved for the node, so a node pid can never
-/// collide with a synthetic session pid.
-pub(crate) fn node_pid_of(node_id: u32) -> i32 {
-  let raw = ((node_id & 0x7fff) << 16) | 0x8000;
-  i32::try_from(raw).unwrap_or(i32::MAX).max(1)
+/// The pid uses the node-wide broadcast form of the frozen wire layout: the
+/// node id in the high field and the reserved zero sequence in the low field.
+pub(crate) fn node_pid_of(node_id: NodeId) -> i32 {
+  // The frozen layout tops out at i32::MAX, so the bit pattern reinterprets
+  // exactly; a validated node id always has a non-zero node field.
+  encode_pid(node_id_wire(node_id), 0, PID_SEQ_BROADCAST) as i32
 }
 
 /// Globally unique synthetic backend pid of one embedded session.
 ///
-/// The node identity occupies the high bits so two stateless nodes never share
-/// a `pg_stat_activity` pid or a notification sender pid, even though both
-/// start their Tier-2 session counter at one.
-pub(crate) fn embedded_pid(node_id: u32, tier2_id: u64) -> u32 {
-  let high = (node_id & 0x7fff) << 16;
-  let low = u32::try_from(tier2_id.saturating_add(1) & 0x7fff).unwrap_or(1);
-  (high | low).max(1)
+/// The node identity occupies the high field and the worker core the middle
+/// field, so two stateless nodes never share a `pg_stat_activity` pid or a
+/// notification sender pid, even though both start their Tier-2 session
+/// counter at one. The 13-bit sequence bounds one core to 8191 live synthetic
+/// pids, the same per-listener cap the wire allocator enforces.
+pub(crate) fn embedded_pid(node_id: NodeId, core_id: usize, tier2_id: u64) -> u32 {
+  // The remainder is below the sequence mask, so the narrowing cast is exact.
+  let seq = (tier2_id % u64::from(PID_SEQ_MASK)) as u32 + 1;
+  encode_pid(node_id_wire(node_id), core_id, seq)
 }
 
-/// Owning node identity encoded in the high bits of a synthetic pid.
+/// Owning node identity encoded in the high field of a synthetic pid.
 ///
-/// Both node pids and session pids reserve the high fifteen bits for their
+/// Both node pids and session pids reserve the high twelve bits for their
 /// node, so a cancel signal can address the owning node without a lookup.
 pub(crate) const fn node_id_of_pid(pid: u32) -> u64 {
-  ((pid >> 16) & 0x7fff) as u64
+  pid_node_id(pid) as u64
 }
 
 /// Cached cluster rows rendered by the virtual system views.
@@ -119,15 +123,19 @@ impl<B: KvClient> EngineCtx<B> {
     node_pid_of(self.node_id)
   }
 
+  /// Wire (32-bit) view of this core's node identity.
+  #[inline]
+  pub const fn node_id_wire(&self) -> u32 {
+    node_id_wire(self.node_id)
+  }
+
   /// Publishes or renews this compute node's `SYS_NODE_LEASE` heartbeat.
   ///
   /// # Errors
   ///
   /// Returns the catalog lease-store failure.
   pub async fn publish_node_lease(&self, budget: TimeoutBudget) -> Result<()> {
-    let Some(node_id) = NodeId::new(u64::from(self.node_id)) else {
-      return Ok(());
-    };
+    let node_id = self.node_id;
     let template = NodeLease {
       node_id,
       owner_id: LeaseOwnerId::new(self.node_owner_raw()),
@@ -135,10 +143,7 @@ impl<B: KvClient> EngineCtx<B> {
       applied_schema_ver: self.max_db_epoch(),
       oldest_active_start_ts: 0,
     };
-    let current = self
-      .catalog
-      .get_node_lease(u64::from(self.node_id), budget)
-      .await?;
+    let current = self.catalog.get_node_lease(node_id.get(), budget).await?;
     let committed = if current.is_some() {
       self
         .catalog
@@ -156,9 +161,7 @@ impl<B: KvClient> EngineCtx<B> {
       // the race, so no heartbeat was committed. The zero-RPC proof must expire
       // and the cluster view must drop this node's stale observation instead of
       // fabricating liveness.
-      if let Some(validator) = &self.schema_validator {
-        validator.expire_lease();
-      }
+      self.schema_validator.expire_lease();
       self
         .cluster_view
         .borrow_mut()
@@ -169,8 +172,8 @@ impl<B: KvClient> EngineCtx<B> {
     // A committed heartbeat is also the local lease observation: the zero-RPC
     // schema proof and the cluster view must see the value the store committed
     // without waiting for the next remote scan.
-    if let Some(validator) = &self.schema_validator {
-      let _ = validator.observe_lease(&lease, now);
+    if !self.schema_validator.observe_lease(&lease, now) {
+      log::warn!("anydb: committed node lease was rejected by the local schema proof");
     }
     {
       let mut view = self.cluster_view.borrow_mut();
@@ -233,12 +236,41 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Activity rows visible to `(tenant, db)`, including local backends.
-  pub fn cluster_activity_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<ActivityMeta> {
+  ///
+  /// The scope filters both row families at the entry point, so a direct
+  /// caller can never observe another tenant's or database's backends through
+  /// a stale cluster-view entry. The ACL-aware system view uses
+  /// [`Self::cluster_activity_all_li`] instead and applies the session clamp.
+  pub fn cluster_activity_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<ActivityMeta> {
+    self.activity_scope_li(Some((tenant, db)))
+  }
+
+  /// Activity rows of every scope, filtered later by the session clamp.
+  ///
+  /// Node rows keep the reserved system scope so the view's `admits` rule
+  /// decides their visibility exactly as it does for local backends.
+  pub fn cluster_activity_all_li(&self) -> Vec<ActivityMeta> {
+    self.activity_scope_li(None)
+  }
+
+  /// Collects activity rows under an optional exact `(tenant, db)` scope.
+  fn activity_scope_li(&self, scope: Option<(TenantId, DatabaseId)>) -> Vec<ActivityMeta> {
     let view = self.cluster_view.borrow();
-    let mut row_li: Vec<ActivityMeta> = view.node_lease_li.iter().map(node_activity).collect();
+    let mut row_li: Vec<ActivityMeta> = view
+      .node_lease_li
+      .iter()
+      .map(|lease| match scope {
+        Some((tenant, db)) => node_activity(lease, tenant, db),
+        None => node_activity(lease, TenantId::new(0), DatabaseId::new(0)),
+      })
+      .collect();
     let reg = self.activity_map.borrow();
     for (pid, activity) in reg.iter() {
-      row_li.push(local_activity(*pid, activity));
+      let visible =
+        scope.is_none_or(|(tenant, db)| activity.tenant_id == tenant && activity.db_id == db);
+      if visible {
+        row_li.push(local_activity(*pid, activity));
+      }
     }
     row_li
   }
@@ -302,12 +334,9 @@ impl<B: KvClient> EngineCtx<B> {
   ///
   /// Returns the catalog lease-store failure.
   pub async fn release_node_lease(&self, budget: TimeoutBudget) -> Result<()> {
-    let Some(node_id) = NodeId::new(u64::from(self.node_id)) else {
-      return Ok(());
-    };
-    let _ = self
+    self
       .catalog
-      .release_node_lease(node_id.get(), self.advisory_origin(), budget)
+      .release_node_lease(self.node_id.get(), self.advisory_origin(), budget)
       .await?;
     Ok(())
   }
@@ -424,20 +453,20 @@ impl<B: KvClient> EngineCtx<B> {
   /// Fixed owner bytes of this compute node.
   pub(crate) fn node_owner_raw(&self) -> [u8; 16] {
     let mut raw = [0_u8; 16];
-    raw[..4].copy_from_slice(&self.node_id.to_be_bytes());
+    raw[..4].copy_from_slice(&self.node_id_wire().to_be_bytes());
     raw
   }
 }
 
 /// One `pg_stat_activity` row per live compute node.
 ///
-/// Node rows are cluster-wide, so they are stamped with the reserved system
-/// scope instead of whichever tenant happened to refresh the view first.
-fn node_activity(lease: &NodeLease) -> ActivityMeta {
-  let pid = node_pid_of(u32::try_from(lease.node_id.get()).unwrap_or(u32::MAX));
+/// Node rows are cluster-wide, so they are rendered in the scope that asks for
+/// them instead of whichever tenant happened to refresh the view first.
+fn node_activity(lease: &NodeLease, tenant: TenantId, db: DatabaseId) -> ActivityMeta {
+  let pid = node_pid_of(lease.node_id);
   ActivityMeta {
-    tenant_id: TenantId::new(0),
-    db_id: DatabaseId::new(0),
+    tenant_id: tenant,
+    db_id: db,
     datid: 0,
     datname: String::new(),
     pid,
@@ -541,58 +570,36 @@ fn parse_repl_slot_key(key: &[u8]) -> Option<(u64, u64, u64)> {
 /// One node-level notification listener fed by the `SYS_NOTIFY_LOG` CDC stream.
 pub struct EmbedNotifyListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> {
   engine: Rc<EngineCtx<B>>,
-  cdc: Option<RuntimeCdcFeed<S>>,
-}
-
-impl<B: KvClient> EmbedNotifyListener<B, GrpcFeed> {
-  /// Builds one listener over the production gRPC feed.
-  #[must_use]
-  pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
-    Self::with_feed(engine)
-  }
-}
-
-impl<B: KvClient, S: CdcFeedSpi> EmbedNotifyListener<B, S> {
-  /// Builds one listener over the selected static feed body.
-  #[must_use]
-  pub fn with_feed(engine: Rc<EngineCtx<B>>) -> Self {
-    Self { engine, cdc: None }
-  }
+  cdc: RuntimeCdcFeed<S>,
 }
 
 impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedNotifyListener<B, S> {
-  /// Opens the ordered CDC pipeline on first poll.
-  async fn ensure_cdc(&mut self) -> CdcResult<()> {
-    if self.cdc.is_some() {
-      return Ok(());
-    }
+  /// Builds one listener over the selected static feed body.
+  ///
+  /// The ordered pipeline is opened eagerly, so a construction failure is
+  /// reported to the server instead of silently leaving the node without a
+  /// notification stream.
+  ///
+  /// # Errors
+  ///
+  /// Returns the feed start timestamp or pipeline construction failure.
+  pub async fn with_feed(engine: Rc<EngineCtx<B>>) -> ServerResult<Self> {
     let start = Tso::new(
-      self
-        .engine
+      engine
         .tso
         .tso()
         .await
-        .map_err(|_| AnydbCdcError::Aborted)?,
+        .map_err(|_| AnydbPgServerError::State("notify feed timestamp failed"))?,
     );
-    self.cdc = Some(
-      S::open(
-        &self.engine.backend,
-        &self.engine.keyspace,
-        notify_cfg(start),
-      )
-      .map_err(|_| AnydbCdcError::Aborted)?,
-    );
-    Ok(())
+    let cdc = S::open(&engine.backend, &engine.keyspace, notify_cfg(start))
+      .map_err(|_| AnydbPgServerError::State("notify pipeline failed"))?;
+    Ok(Self { engine, cdc })
   }
 }
 
 impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> NotifyListenerSpi for EmbedNotifyListener<B, S> {
   async fn poll(&mut self) -> ServerResult<()> {
-    self.ensure_cdc().await?;
-    let Some(cdc) = self.cdc.as_mut() else {
-      return Ok(());
-    };
-    let Some(batch) = cdc.next().await? else {
+    let Some(batch) = self.cdc.next().await? else {
       return Ok(());
     };
     for change in &batch.change_li {
@@ -612,7 +619,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> NotifyListenerSpi for EmbedNotifyL
       // commit. Full node and core ids are compared so neither a sibling core
       // of the same node nor a node whose low pid bits collide can be mistaken
       // for the publisher.
-      if sender.node_id == self.engine.node_id
+      if sender.node_id == node_id_wire(self.engine.node_id)
         && u32::try_from(self.engine.core_id.get()).ok() == Some(sender.core_id)
       {
         continue;
@@ -697,19 +704,21 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> ClusterHookSpi for EmbedClusterHoo
   type Notify = EmbedNotifyListener<B, S>;
   type Cancel = EmbedCancelListener<B, S>;
 
-  fn notify_listener(&mut self) -> Option<Self::Notify> {
+  async fn notify_listener(&mut self) -> ServerResult<Option<Self::Notify>> {
     if !self.notify {
-      return None;
+      return Ok(None);
     }
-    Some(EmbedNotifyListener::with_feed(Rc::clone(&self.engine)))
+    EmbedNotifyListener::with_feed(Rc::clone(&self.engine))
+      .await
+      .map(Some)
   }
 
-  fn cancel_listener(&mut self) -> Option<Self::Cancel> {
-    let listener = EmbedCancelListener::with_feed(Rc::clone(&self.engine));
-    Some(match self.cancel_core {
+  async fn cancel_listener(&mut self) -> ServerResult<Option<Self::Cancel>> {
+    let listener = EmbedCancelListener::with_feed(Rc::clone(&self.engine)).await?;
+    Ok(Some(match self.cancel_core {
       Some(core) => listener.with_core(core),
       None => listener,
-    })
+    }))
   }
 
   fn forward_cancel(

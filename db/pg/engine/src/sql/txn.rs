@@ -25,9 +25,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if self.backend_pid != 0 {
       return i32::try_from(self.backend_pid).unwrap_or(i32::MAX).max(1);
     }
-    i32::try_from(embedded_pid(self.engine.node_id, self.tier2_id))
-      .unwrap_or(i32::MAX)
-      .max(1)
+    i32::try_from(embedded_pid(
+      self.engine.node_id,
+      self.engine.core_id.get(),
+      self.tier2_id,
+    ))
+    .unwrap_or(i32::MAX)
+    .max(1)
   }
 
   /// Advisory lock session identifier matching [`Self::backend_pid`].
@@ -188,7 +192,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         u64::try_from(seq).unwrap_or(0),
       );
       let sender = NotifySender {
-        node_id: self.engine.node_id,
+        node_id: self.engine.node_id_wire(),
         core_id: u32::try_from(self.engine.core_id.get()).unwrap_or(u32::MAX),
         pid,
       };

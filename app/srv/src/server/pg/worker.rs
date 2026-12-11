@@ -187,19 +187,22 @@ where
         match select(my_rx.recv(), peer_stop.wait()).await {
           Either::Left(Ok(req)) => match req.action {
             IdleDbAction::Count => {
-              let _ = req
-                .reply
-                .try_send(peer_engine.local_db_session_cnt(req.tenant_id, req.db_id));
+              let cnt = peer_engine.local_db_session_cnt(req.tenant_id, req.db_id);
+              if req.reply.try_send(cnt).is_err() {
+                log::debug!("anydbd: cross-core database session count reply lost");
+              }
             }
             IdleDbAction::Terminate => {
-              let _ = peer_engine.terminate_local_db_sessions(req.tenant_id, req.db_id);
+              peer_engine.terminate_local_db_sessions(req.tenant_id, req.db_id);
               for _ in 0..16 {
                 if peer_engine.local_db_session_cnt(req.tenant_id, req.db_id) == 0 {
                   break;
                 }
                 sleep(Duration::from_millis(5)).await;
               }
-              let _ = req.reply.try_send(0);
+              if req.reply.try_send(0).is_err() {
+                log::debug!("anydbd: cross-core database terminate reply lost");
+              }
             }
           },
           Either::Left(Err(_)) | Either::Right(()) => break,
@@ -220,7 +223,7 @@ where
       while !inv_stop.hit() {
         match select(inv_rx.recv(), inv_stop.wait()).await {
           Either::Left(Ok(msg)) => {
-            let _ = inv_engine.apply_invalidation(msg);
+            inv_engine.apply_invalidation(msg);
           }
           Either::Left(Err(_)) | Either::Right(()) => break,
         }
@@ -248,14 +251,14 @@ where
       plain_hook.without_notify()
     };
     let server = Server::new(
-      server_cfg(&cfg, engine.node_id),
+      server_cfg(&cfg, engine.node_id_wire()),
       auth.clone(),
       Some(plain_cancel),
+      plain_hook,
     )
     .map_err(|err| Error::Server(err.to_string()))?
     .with_cancel_registry(registry.clone())
-    .with_idle_cancel(Rc::clone(&idle_cancel), idle_sweep.clone())
-    .with_cluster_hook(plain_hook);
+    .with_idle_cancel(Rc::clone(&idle_cancel), idle_sweep.clone());
     stat_li.borrow_mut().push(server.stat());
     let plain_opener = opener(Rc::clone(&engine));
     let plain_stop = stop.clone();
@@ -278,7 +281,7 @@ where
     .spawn_li(ModuleCoreCtx {
       cfg: &cfg,
       scope: &scope,
-      node_id: engine.node_id,
+      node_id: engine.node_id_wire(),
       core_id: worker_core_id,
       stop: &stop,
       stat_li: &stat_li,
@@ -313,15 +316,13 @@ where
       },
       auth.clone(),
       Some(tls_cancel),
-    )
-    .map_err(|err| Error::Server(err.to_string()))?
-    .with_cancel_registry(registry.clone())
-    .with_idle_cancel(Rc::clone(&idle_cancel), idle_sweep.clone())
-    .with_cluster_hook(
       hook(Rc::clone(&engine))
         .with_cancel_core(tls_core)
         .without_notify(),
-    );
+    )
+    .map_err(|err| Error::Server(err.to_string()))?
+    .with_cancel_registry(registry.clone())
+    .with_idle_cancel(Rc::clone(&idle_cancel), idle_sweep.clone());
     stat_li.borrow_mut().push(tls_server.stat());
     let tls_opener = opener(Rc::clone(&engine));
     let tls_stop = stop.clone();
@@ -434,7 +435,7 @@ where
     hook,
   } = ctx;
   let core = current_net_core();
-  let mut local_cfg = server_cfg(&cfg, engine.node_id);
+  let mut local_cfg = server_cfg(&cfg, engine.node_id_wire());
   // A Unix socket never upgrades to TLS, so a `require` policy must not reject
   // every local connection.
   local_cfg.tls_mode = TlsMode::Disabled;
@@ -444,11 +445,15 @@ where
   let listener = Listener::bind_uds(core, path, net_cfg).map_err(Error::PgNet)?;
   // The plain TCP listener of this engine is the primary one, so the local
   // socket only contributes a cancel listener.
-  let server = Server::new(local_cfg, auth, Some(cancel))
-    .map_err(|err| Error::Server(err.to_string()))?
-    .with_cancel_registry(registry)
-    .with_idle_cancel(idle_cancel, idle_sweep)
-    .with_cluster_hook(hook.with_cancel_core(cancel_core).without_notify());
+  let server = Server::new(
+    local_cfg,
+    auth,
+    Some(cancel),
+    hook.with_cancel_core(cancel_core).without_notify(),
+  )
+  .map_err(|err| Error::Server(err.to_string()))?
+  .with_cancel_registry(registry)
+  .with_idle_cancel(idle_cancel, idle_sweep);
   stat_li.borrow_mut().push(server.stat());
   server
     .run(listener, stop, opener)

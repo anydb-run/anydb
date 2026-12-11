@@ -1,23 +1,27 @@
 //! Engine construction and core runtime plumbing.
 
 use anydb_kv::GcPd;
+use anydb_net::PID_NODE_MASK;
 use anydb_runtime::runtime::{CdcOpen, compression_cfg, unique_node_id};
 
 use super::*;
 
 /// Builds the node-local schema proof and the process-unique lease owner.
 ///
-/// `max(1)` makes the node identifier non-zero, so the validator is always
+/// The caller supplies a non-zero [`NodeId`], so the validator is always
 /// available without an `unwrap` or a panic path.
-fn node_proof(node_id: u32) -> Option<Rc<SchemaValidator>> {
+fn node_proof(node_id: NodeId) -> Rc<SchemaValidator> {
   let owner_id = LeaseOwnerId::new(node_owner_raw_of(node_id));
-  NodeId::new(u64::from(node_id).max(1)).map(|id| Rc::new(SchemaValidator::new(id, owner_id)))
+  Rc::new(SchemaValidator::new(node_id, owner_id))
 }
 
 /// Deterministic lease owner bytes of one node identity.
-fn node_owner_raw_of(node_id: u32) -> [u8; 16] {
+///
+/// The catalog's advisory reaper decodes the node id from bytes `0..4` and the
+/// worker core from bytes `4..8`, so both stay in the 32-bit wire form.
+fn node_owner_raw_of(node_id: NodeId) -> [u8; 16] {
   let mut raw = [0_u8; 16];
-  raw[..4].copy_from_slice(&node_id.to_be_bytes());
+  raw[..4].copy_from_slice(&node_id_wire(node_id).to_be_bytes());
   raw
 }
 
@@ -27,9 +31,8 @@ fn node_owner_raw_of(node_id: u32) -> [u8; 16] {
 /// `SYS_NODE_LEASE`; worker cores `1..=N` carry their core index in bytes
 /// `4..8` so sibling cores on the same compute node exclude each other on
 /// durable advisory locks while remaining tied to the parent node's lease.
-fn core_owner_raw_of(node_id: u32, core_id: u32) -> [u8; 16] {
-  let mut raw = [0_u8; 16];
-  raw[..4].copy_from_slice(&node_id.to_be_bytes());
+fn core_owner_raw_of(node_id: NodeId, core_id: u32) -> [u8; 16] {
+  let mut raw = node_owner_raw_of(node_id);
   raw[4..8].copy_from_slice(&core_id.to_be_bytes());
   raw
 }
@@ -151,6 +154,13 @@ impl<B: KvClient> EngineCtx<B> {
     real: Option<(TiKvTransport, Rc<PdClient>)>,
     lock_wake: Rc<MeshLockWake>,
   ) -> Result<Self> {
+    let node_id = NodeId::new(u64::from(node_id))
+      .ok_or_else(|| Error::Config(String::from("node id must be non-zero")))?;
+    if node_id.get() & u64::from(PID_NODE_MASK) == 0 {
+      return Err(Error::Config(String::from(
+        "node id must map to a non-zero 12-bit wire field",
+      )));
+    }
     let keyspace = backend.keyspace().clone();
     let catalog = Rc::new(Catalog::new(backend.clone())?);
     let auto_id = Rc::new(AutoIdCache::new(bounded_auto_id(backend.clone(), cfg)?));
@@ -174,9 +184,7 @@ impl<B: KvClient> EngineCtx<B> {
     ));
     let advisory = Rc::new(AdvisoryLockManager::from_shared_opt(
       Rc::clone(&catalog),
-      schema_validator
-        .as_ref()
-        .map(|validator| validator.node_id()),
+      Some(schema_validator.node_id()),
       advisory_owner,
       ADVISORY_LOCK_TTL_MS,
     ));
@@ -221,7 +229,6 @@ impl<B: KvClient> EngineCtx<B> {
       local_abort_hook: RefCell::new(None),
       local_idle_db_hook: RefCell::new(None),
       peer_db_hook: RefCell::new(None),
-      pid_route_core_cnt: Cell::new(0),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
       gc: None,
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
@@ -294,7 +301,9 @@ impl EngineCtx {
     let client = transport.client_for(keyspace.clone());
     let node_id = match cfg.node_id {
       Some(node_id) => node_id,
-      None => unique_node_id()?,
+      // A generated id whose low wire bits are all zero would decode as the
+      // reserved node zero, so keep the random id but pin its low bit.
+      None => unique_node_id()? | 1,
     };
     let mut engine = Self::from_parts(
       client,

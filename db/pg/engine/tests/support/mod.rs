@@ -78,7 +78,7 @@ pub async fn boot(builder: AnyDbBuilder) -> Result<MockInstance> {
   let cfg = builder.cfg().clone();
   let (engine, cluster) = engine_parts(&cfg)?;
   builder
-    .build_with_engine(engine, Tso::ZERO, Some(Rc::new(cluster)))
+    .build_with_engine(engine, Tso::ZERO, Rc::new(cluster))
     .await
 }
 
@@ -138,7 +138,7 @@ impl SimEngine for EngineCtx<MockTiKvClient> {
     EngineCtx::from_backend_with_wake(
       self.backend.clone(),
       cfg,
-      unique_node_id()?,
+      unique_node_id()? | 1,
       self.lock_wake(),
     )
   }
@@ -147,7 +147,7 @@ impl SimEngine for EngineCtx<MockTiKvClient> {
     EngineCtx::from_backend_with_wake(
       self.backend.clone(),
       cfg,
-      unique_node_id()?,
+      unique_node_id()? | 1,
       Rc::new(MeshLockWake::new()?),
     )
   }

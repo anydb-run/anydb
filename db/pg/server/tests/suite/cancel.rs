@@ -11,6 +11,7 @@ use support::{
   auth::MockAuth,
   client::Client,
   harness::{bind, cfg},
+  hook::NoHook,
   wire::{error_response, expect_command, expect_ready, expect_tag, expect_value, frame_timeout},
 };
 
@@ -36,7 +37,7 @@ async fn cancel_aborts_a_running_statement() {
   let mut config = cfg(true);
   config.idle_sweep = Duration::from_millis(10);
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
+  let server = Server::new(config, MockAuth::new(), Some(cancel), NoHook).expect("server");
   let server_task = async move {
     let open = support::repl::MockOpen;
     server
@@ -78,7 +79,7 @@ async fn wrong_cancel_secret_is_ignored() {
   let mut config = cfg(true);
   config.idle_sweep = Duration::from_millis(10);
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
+  let server = Server::new(config, MockAuth::new(), Some(cancel), NoHook).expect("server");
   let server_task = async move {
     let open = support::repl::MockOpen;
     server
@@ -111,7 +112,7 @@ async fn protocol_3_2_uses_a_long_secret() {
   let mut config = cfg(true);
   config.idle_sweep = Duration::from_millis(10);
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
+  let server = Server::new(config, MockAuth::new(), Some(cancel), NoHook).expect("server");
   let server_task = async move {
     let open = support::repl::MockOpen;
     server
@@ -148,7 +149,7 @@ async fn cancel_wakes_a_parked_session() {
   config.idle_sweep = Duration::from_millis(10);
   config.idle_park_delay = Duration::ZERO;
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
+  let server = Server::new(config, MockAuth::new(), Some(cancel), NoHook).expect("server");
   let server_task = async move {
     let open = support::repl::MockOpen;
     server
@@ -190,7 +191,7 @@ async fn admission_limit_rejects_with_53300() {
   let auth = MockAuth::new().with_max_live(1);
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, auth, None).expect("server");
+  let server = Server::new(config, auth, None, NoHook).expect("server");
   let server_task = async move {
     let open = support::repl::MockOpen;
     server
