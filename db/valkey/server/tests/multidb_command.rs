@@ -239,6 +239,14 @@ async fn select_errors_split_syntax_and_range() {
       b"-1".as_slice(),
       b"-ERR DB index is out of range\r\n".as_slice(),
     ),
+    (
+      b"-9223372036854775809".as_slice(),
+      b"-ERR value is not an integer or out of range\r\n".as_slice(),
+    ),
+    (
+      b"18446744073709551616".as_slice(),
+      b"-ERR value is not an integer or out of range\r\n".as_slice(),
+    ),
   ] {
     let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", raw]).await;
     assert_eq!(out, expected, "SELECT {}", String::from_utf8_lossy(raw));
@@ -255,6 +263,17 @@ async fn swapdb_errors_name_the_offending_argument() {
   assert_eq!(out, b"-ERR invalid second DB index\r\n");
   let (out, _) = run_cmd(&server, &mut session, &[b"SWAPDB", b"-1", b"0"]).await;
   assert_eq!(out, b"-ERR DB index is out of range\r\n");
+  // The SWAPDB parser shares the SELECT integer rules: `-0` and an
+  // unrepresentable magnitude are invalid indexes, not range errors.
+  let (out, _) = run_cmd(&server, &mut session, &[b"SWAPDB", b"-0", b"1"]).await;
+  assert_eq!(out, b"-ERR invalid first DB index\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &[b"SWAPDB", b"0", b"18446744073709551616"],
+  )
+  .await;
+  assert_eq!(out, b"-ERR invalid second DB index\r\n");
 }
 
 #[hio::test]
@@ -321,6 +340,14 @@ async fn lua_select_errors_split_syntax_and_range() {
       b"ERR value is not an integer or out of range".as_slice(),
     ),
     (b"-1".as_slice(), b"ERR DB index is out of range".as_slice()),
+    (
+      b"'-0'".as_slice(),
+      b"ERR value is not an integer or out of range".as_slice(),
+    ),
+    (
+      b"'18446744073709551616'".as_slice(),
+      b"ERR value is not an integer or out of range".as_slice(),
+    ),
   ] {
     let mut script = b"return redis.call('SELECT', ".to_vec();
     script.extend_from_slice(db);
@@ -366,4 +393,224 @@ async fn flushdb_rotates_and_keeps_the_database_usable() {
   assert_eq!(out, b"+OK\r\n");
   let (out, _) = run_cmd(&server, &mut session, &[b"DBSIZE"]).await;
   assert_eq!(out, b":1\r\n");
+}
+
+/// Parses the `avg_ttl` field of one `INFO keyspace` database line.
+fn avg_ttl(text: &str, db: &str) -> Option<u64> {
+  text
+    .lines()
+    .find(|line| line.starts_with(db))
+    .and_then(|line| line.split("avg_ttl=").nth(1))
+    .and_then(|raw| raw.trim().parse().ok())
+}
+
+#[hio::test]
+async fn nonzero_json_and_search_write_is_discoverable_by_flushall() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  assert_eq!(
+    run_cmd(&server, &mut session, &[b"SELECT", b"4"]).await.0,
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    run_cmd(
+      &server,
+      &mut session,
+      &[b"JSON.SET", b"jd:1", b"$", br#"{"f":"x"}"#],
+    )
+    .await
+    .0,
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    run_cmd(
+      &server,
+      &mut session,
+      &[
+        b"FT.CREATE",
+        b"jidx",
+        b"ON",
+        b"JSON",
+        b"PREFIX",
+        b"1",
+        b"jd:",
+        b"SCHEMA",
+        b"$.f",
+        b"AS",
+        b"f",
+        b"TEXT",
+      ],
+    )
+    .await
+    .0,
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    run_cmd(
+      &server,
+      &mut session,
+      &[b"SET", b"ttl", b"v", b"PX", b"100000"]
+    )
+    .await
+    .0,
+    b"+OK\r\n"
+  );
+  let (out, _) = run_cmd(&server, &mut session, &[b"INFO", b"keyspace"]).await;
+  let info = String::from_utf8_lossy(&out);
+  assert!(info.contains("db4:keys="), "INFO keyspace {info}");
+  let avg = avg_ttl(&info, "db4").expect("db4 avg_ttl");
+  assert!(
+    avg > 0,
+    "INFO keyspace must report a real average TTL: {info}"
+  );
+
+  // `FLUSHALL` discovers the database through its identity map row even though
+  // its only writes were `JSON.SET` and `FT.CREATE`.
+  assert_eq!(
+    run_cmd(&server, &mut session, &[b"FLUSHALL"]).await.0,
+    b"+OK\r\n"
+  );
+  let (out, _) = run_cmd(&server, &mut session, &[b"INFO", b"keyspace"]).await;
+  let info = String::from_utf8_lossy(&out);
+  assert!(
+    !info.contains("db4:keys="),
+    "FLUSHALL must clear db4: {info}"
+  );
+}
+
+#[hio::test]
+async fn blocked_pop_wakes_on_a_rotated_database() {
+  let server = mock_server();
+  let mut rotator = login(&server, 1).await;
+  let mut consumer = login(&server, 2).await;
+  let mut producer = login(&server, 3).await;
+  for session in [&mut rotator, &mut consumer, &mut producer] {
+    assert_eq!(
+      run_cmd(&server, session, &[b"SELECT", b"5"]).await.0,
+      b"+OK\r\n"
+    );
+  }
+  assert_eq!(
+    run_cmd(&server, &mut rotator, &[b"SET", b"k", b"v"])
+      .await
+      .0,
+    b"+OK\r\n"
+  );
+  // The database now lives in the rotation namespace; the queue engine binds
+  // the rotated physical range and its waiters must still be woken.
+  assert_eq!(
+    run_cmd(&server, &mut rotator, &[b"FLUSHDB", b"ASYNC"])
+      .await
+      .0,
+    b"+OK\r\n"
+  );
+  let (blpop, push) = support::block_on(support::join2(
+    run_cmd(&server, &mut consumer, &[b"BLPOP", b"q", b"1"]),
+    run_cmd(&server, &mut producer, &[b"RPUSH", b"q", b"item"]),
+  ));
+  assert_eq!(push.0, b":1\r\n");
+  assert_eq!(blpop.0, b"*2\r\n$1\r\nq\r\n$4\r\nitem\r\n");
+}
+
+#[hio::test]
+async fn acl_checks_the_target_database_of_swapdb_and_queued_select() {
+  let server = mock_server();
+  let mut admin = login(&server, 1).await;
+  for clause in [
+    &[
+      b"ACL".as_slice(),
+      b"SETUSER",
+      b"only0",
+      b"reset",
+      b"on",
+      b">pw0",
+      b"allkeys",
+      b"db=0",
+      b"+@all",
+    ][..],
+    &[
+      b"ACL".as_slice(),
+      b"SETUSER",
+      b"dbs12",
+      b"reset",
+      b"on",
+      b">pw12",
+      b"allkeys",
+      b"db=1,2",
+      b"+@all",
+    ][..],
+  ] {
+    assert_eq!(run_cmd(&server, &mut admin, clause).await.0, b"+OK\r\n");
+  }
+
+  let mut only0 = ValkeySession::new(RespVersion::Resp2, 2, [2; 16], 0);
+  assert_eq!(
+    run_cmd(&server, &mut only0, &[b"AUTH", b"only0@acme", b"pw0"])
+      .await
+      .0,
+    b"+OK\r\n"
+  );
+  let (out, _) = run_cmd(&server, &mut only0, &[b"SWAPDB", b"1", b"2"]).await;
+  assert!(
+    out.starts_with(b"-NOPERM"),
+    "SWAPDB must check both target databases: {out:?}"
+  );
+
+  // A queued `SELECT` is checked against its destination, not the database the
+  // session still points at, and a denial marks the transaction dirty.
+  assert_eq!(
+    run_cmd(&server, &mut only0, &[b"SELECT", b"0"]).await.0,
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    run_cmd(&server, &mut only0, &[b"MULTI"]).await.0,
+    b"+OK\r\n"
+  );
+  let (out, _) = run_cmd(&server, &mut only0, &[b"SELECT", b"1"]).await;
+  assert!(
+    out.starts_with(b"-NOPERM"),
+    "queued SELECT must reject a denied database: {out:?}"
+  );
+  let (out, _) = run_cmd(&server, &mut only0, &[b"EXEC"]).await;
+  assert!(
+    out.starts_with(b"-EXECABORT"),
+    "a denied queued SELECT must mark the transaction dirty: {out:?}"
+  );
+
+  let mut dbs12 = ValkeySession::new(RespVersion::Resp2, 3, [3; 16], 0);
+  assert_eq!(
+    run_cmd(&server, &mut dbs12, &[b"AUTH", b"dbs12@acme", b"pw12"])
+      .await
+      .0,
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    run_cmd(&server, &mut dbs12, &[b"SWAPDB", b"1", b"2"])
+      .await
+      .0,
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    run_cmd(&server, &mut dbs12, &[b"MULTI"]).await.0,
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    run_cmd(&server, &mut dbs12, &[b"SELECT", b"1"]).await.0,
+    b"+QUEUED\r\n"
+  );
+  assert_eq!(
+    run_cmd(&server, &mut dbs12, &[b"SET", b"k", b"v"]).await.0,
+    b"+QUEUED\r\n"
+  );
+  let (out, _) = run_cmd(&server, &mut dbs12, &[b"EXEC"]).await;
+  assert!(
+    out.starts_with(b"*2\r\n"),
+    "an allowed queued SELECT must replay: {out:?}"
+  );
+  let (out, _) = run_cmd(&server, &mut dbs12, &[b"CLIENT", b"LIST"]).await;
+  let line = String::from_utf8_lossy(&out);
+  assert!(
+    line.contains("db=1"),
+    "CLIENT LIST must report the selected database: {line}"
+  );
 }

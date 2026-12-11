@@ -20,7 +20,7 @@ mod reply;
 
 pub use command::{
   AuthArg, AuthPair, CmdArgList, CommandArg, CoreCmd, HelloArg, InfoArg, PingArg, SelectArg,
-  SelectDb, SubArg,
+  SelectDb, SubArg, parse_select_db,
 };
 pub use command_table::{
   AclCatFlags, COMMAND_SPEC_TABLE, ChannelFlags, ChannelSpec, CmdFlags, CommandSpec, DbIdArgs,

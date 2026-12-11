@@ -69,6 +69,11 @@ struct WatchEntry {
   /// Number of sessions currently watching the scope.
   held: u32,
   /// Physical database the watched scope resolves to.
+  ///
+  /// This single value is only a same-core fast-path filter: a local or CDC
+  /// event bumps the stamp directly, while a rotation that reached another node
+  /// without an event is caught by the live `load_db_entry` point read inside
+  /// `watch_changed`, which is the authoritative fallback.
   phys: PhysDb,
 }
 

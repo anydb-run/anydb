@@ -6,13 +6,13 @@
 //! a key changed by another session, another core or a CDC event aborts the
 //! commit with the dialect's null array.
 
-use core::{mem::take, str::from_utf8};
+use core::mem::take;
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
-  CmdArgList, Error as ProtoError, RespVersion, put_array_len, put_err_code, put_err_msg, put_null,
-  put_ok, put_queued, put_simple,
+  CmdArgList, CoreCmd, Error as ProtoError, RespVersion, SelectDb, put_array_len, put_err_code,
+  put_err_msg, put_null, put_ok, put_queued, put_simple,
 };
 use anydb_valkey_store::DbMapEntry;
 use hio::RemoteWake;
@@ -40,12 +40,12 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     out: &mut LocalBufMut,
   ) -> Result<SessionControl> {
     let Parsed { name, core, list } = parsed;
-    if let Err(err) = core {
+    if let Err(err) = &core {
       session.txn.dirty = true;
       if name.eq_ignore_ascii_case(b"SELECT") {
-        put_select_parse_error(out, &err)?;
+        put_select_parse_error(out, err)?;
       } else {
-        put_parse_error(out, name, &err)?;
+        put_parse_error(out, name, err)?;
       }
       return Ok(SessionControl::Continue);
     }
@@ -74,28 +74,36 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_channel_noperm(out)?;
       return Ok(SessionControl::Continue);
     }
-    // A queued command is checked against the database the transaction has
-    // reached, not the one the session still points at before `EXEC`.
-    let target_db = session.transaction_db_id.unwrap_or(session.db_id);
-    if !is_db_independent_cmd(name)
-      && (!session.policy.allows_db(target_db.get())
-        || (name.eq_ignore_ascii_case(b"FLUSHALL") && !session.policy.allows_all_dbs()))
-    {
-      session.txn.dirty = true;
-      put_noperm_reply(out, name)?;
-      return Ok(SessionControl::Continue);
-    }
-    // A queued `SELECT` advances the database the transaction will reach at
-    // `EXEC`; the actual switch happens when the command is replayed. An
-    // out-of-range value is left for the replay to reject, so the queue stays
-    // ordered exactly like the wire.
-    if name.eq_ignore_ascii_case(b"SELECT")
-      && let [raw] = list.rest()
-      && let Ok(text) = from_utf8(raw.as_bytes())
-      && let Ok(db_id) = text.parse::<u64>()
-      && self.backend.db_in_range(db_id)
-    {
-      session.transaction_db_id = Some(DatabaseId::new(db_id));
+    // A queued `SELECT` names its own destination, so the database the
+    // transaction has already reached must not decide its ACL. The new index
+    // is checked explicitly: a denied database rejects the queue entry and
+    // marks the transaction dirty, while an out-of-range value is left for the
+    // replay to reject so the queue stays ordered exactly like the wire.
+    let select_db = match &core {
+      Ok(CoreCmd::Select(arg)) => Some(arg.db),
+      _ => None,
+    };
+    if let Some(SelectDb::Index(db_raw)) = select_db {
+      if !session.policy.allows_db(db_raw) {
+        session.txn.dirty = true;
+        put_noperm_reply(out, name)?;
+        return Ok(SessionControl::Continue);
+      }
+      if self.backend.db_in_range(db_raw) {
+        session.transaction_db_id = Some(DatabaseId::new(db_raw));
+      }
+    } else if select_db.is_none() {
+      // A queued command is checked against the database the transaction has
+      // reached, not the one the session still points at before `EXEC`.
+      let target_db = session.transaction_db_id.unwrap_or(session.db_id);
+      if !is_db_independent_cmd(name)
+        && (!session.policy.allows_db(target_db.get())
+          || (name.eq_ignore_ascii_case(b"FLUSHALL") && !session.policy.allows_all_dbs()))
+      {
+        session.txn.dirty = true;
+        put_noperm_reply(out, name)?;
+        return Ok(SessionControl::Continue);
+      }
     }
     session.txn.queue_li.push(arg_li.to_vec());
     put_queued(out)?;

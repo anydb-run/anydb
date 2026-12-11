@@ -452,7 +452,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       if !drained_phys_set.insert(phys) {
         continue;
       }
-      if !self.drain_store_gc(tenant_id, db_id, batch).await {
+      // The tenant-level pub/sub registry is swept once after the loops, so a
+      // scope drain only reclaims this database's queued versions.
+      if !self.drain_scope_gc(tenant_id, db_id, batch).await {
         failed = failed.saturating_add(1);
       }
     }
@@ -468,11 +470,25 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         failed = failed.saturating_add(1);
         continue;
       };
-      if store.drain_gc(batch).await.is_err() {
+      if store.drain_scope_gc(batch).await.is_err() {
         failed = failed.saturating_add(1);
       }
     }
+    let Ok(pubsub_store) = self.backend.physical_store(tenant_id, PhysDb::identity(0)) else {
+      return failed.saturating_add(1);
+    };
+    if pubsub_store.drain_pubsub_gc(batch).await.is_err() {
+      failed = failed.saturating_add(1);
+    }
     failed
+  }
+
+  /// Drains one bounded GC batch of one logical database's physical scope.
+  async fn drain_scope_gc(&self, tenant_id: TenantId, db_id: DatabaseId, batch: usize) -> bool {
+    let Ok(store) = self.backend.open(tenant_id, db_id) else {
+      return false;
+    };
+    store.drain_scope_gc(batch).await.is_ok()
   }
 
   /// Consumes every catalog cancel signal addressed to this node and reclaims

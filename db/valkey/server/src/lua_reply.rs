@@ -1,12 +1,12 @@
 //! Reply encoders and argument codecs shared by the Lua command dispatch.
 
-use core::{fmt::Write, result::Result as CoreResult, str::from_utf8};
+use core::{fmt::Write, result::Result as CoreResult};
 
 use anydb_valkey_lua::{
   Error as LuaError, FunctionInfo, LuaValue, Result as LuaResult, ScriptReply, clean_line,
   error_table,
 };
-use anydb_valkey_proto::RespVersion;
+use anydb_valkey_proto::{RespVersion, SelectDb, parse_select_db};
 use itoa::Buffer as ItoaBuffer;
 use zmij::Buffer as ZmijBuffer;
 
@@ -80,18 +80,9 @@ pub(crate) fn arg_bytes_li(arg_li: &[LuaValue]) -> LuaResult<Vec<Vec<u8>>> {
 pub(crate) fn parse_lua_select(raw: &[u8]) -> CoreResult<u64, &'static [u8]> {
   const INTEGER: &[u8] = b"ERR value is not an integer or out of range";
   const RANGE: &[u8] = b"ERR DB index is out of range";
-  let Ok(text) = from_utf8(raw) else {
-    return Err(INTEGER);
-  };
-  if let Some(digits) = text.strip_prefix('-') {
-    if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
-      return Err(RANGE);
-    }
-    return Err(INTEGER);
-  }
-  match text.parse::<u64>() {
-    Ok(db_raw) => Ok(db_raw),
-    Err(_) if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) => Err(RANGE),
+  match parse_select_db(raw) {
+    Ok(SelectDb::Index(db_raw)) => Ok(db_raw),
+    Ok(SelectDb::OutOfRange) => Err(RANGE),
     Err(_) => Err(INTEGER),
   }
 }

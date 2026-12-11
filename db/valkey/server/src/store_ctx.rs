@@ -32,6 +32,12 @@ pub(crate) struct StoreCtx<'a, B: KvClient + 'static> {
   pub(crate) watch: &'a Rc<RefCell<WatchStore>>,
   /// Net logical payload bytes written by this command.
   logical_byte: Cell<i64>,
+  /// Destination database a cross-database command reaches explicitly.
+  ///
+  /// `MOVE` and `COPY ... DB` resolve a second physical range. A rotation of
+  /// that range must be refreshed by the same retry that refreshes the source,
+  /// so the command records it here before the first map resolution.
+  aux_db: Cell<Option<DatabaseId>>,
 }
 
 impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
@@ -51,7 +57,42 @@ impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
       policy,
       watch,
       logical_byte: Cell::new(0),
+      aux_db: Cell::new(None),
     }
+  }
+
+  /// Records the destination database of a cross-database command.
+  #[inline]
+  pub(crate) fn set_aux_db(&self, db_id: DatabaseId) {
+    self.aux_db.set(Some(db_id));
+  }
+
+  /// Destination database reached by this command, if any.
+  #[inline]
+  pub(crate) fn aux_db(&self) -> Option<DatabaseId> {
+    self.aux_db.get()
+  }
+
+  /// Drops every cached binding of this command and resolves it again.
+  ///
+  /// A rejected write that raced a rotation is all-or-nothing, so the retry
+  /// re-reads the source map row and the explicit destination one. Refreshing
+  /// both is what keeps a `MOVE`/`COPY ... DB` retry from reusing a stale
+  /// target entry four times in a row.
+  pub(crate) async fn refresh_epoch(&self, is_write: bool) -> StoreResult<()> {
+    self.backend.invalidate_db(self.tenant_id, self.db_id);
+    self
+      .backend
+      .ensure_db(self.tenant_id, self.db_id, is_write)
+      .await?;
+    let aux = self.aux_db();
+    if let Some(aux) = aux
+      && aux != self.db_id
+    {
+      self.backend.invalidate_db(self.tenant_id, aux);
+      self.backend.ensure_db(self.tenant_id, aux, true).await?;
+    }
+    Ok(())
   }
 
   /// Aborts every watch of one logical database after a rotation.

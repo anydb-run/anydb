@@ -13,11 +13,12 @@ use anydb_valkey_lua::{
   ScriptReply, ScriptStore, bind_args, error_table,
 };
 use anydb_valkey_proto::{CmdArg, RespVersion};
+use anydb_valkey_store::Error as StoreError;
 use hio::{RemoteWake, sync::AbortToken};
 
 use crate::{
   acl::AclPolicy,
-  command::is_db_independent_cmd,
+  command::{DB_EPOCH_RETRY, is_db_independent_cmd},
   command_store::{exec_data_cmd, is_read_only_cmd},
   error::Error as SrvError,
   function_restore::FunctionRestoreMode,
@@ -133,58 +134,78 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
     }
     // A Lua write on a non-zero database has to register the identity map row
     // just like a wire command, so `FLUSHALL` and `INFO keyspace` never miss it.
-    if !is_db_independent_cmd(&cmd_upper) && self.tenant_id.get() != 0 {
-      let record = !is_read_only_cmd(&cmd_upper, &raw_arg_li);
-      self
-        .server
-        .backend
-        .ensure_db(self.tenant_id, self.db_id, record)
-        .await
-        .map_err(|err| LuaError::Base(BaseError::from(SrvError::from(err))))?;
-    }
-    let ctx = StoreCtx::new(
-      &self.server.backend,
-      self.tenant_id,
-      self.db_id,
-      self.policy,
-      &self.server.watch,
-    );
-    let mut sink = ReplySink::lua(self.version);
-    let result = guarded(
-      exec_data_cmd(
-        &ctx,
-        &cmd_upper,
-        &raw_arg_li,
-        &mut sink,
+    let is_write = !is_read_only_cmd(&cmd_upper, &raw_arg_li);
+    let mut attempt = 0_u32;
+    loop {
+      if !is_db_independent_cmd(&cmd_upper) && self.tenant_id.get() != 0 {
+        self
+          .server
+          .backend
+          .ensure_db(self.tenant_id, self.db_id, is_write)
+          .await
+          .map_err(|err| LuaError::Base(BaseError::from(SrvError::from(err))))?;
+      }
+      let ctx = StoreCtx::new(
+        &self.server.backend,
+        self.tenant_id,
+        self.db_id,
+        self.policy,
+        &self.server.watch,
+      );
+      let mut sink = ReplySink::lua(self.version);
+      let result = guarded(
+        exec_data_cmd(
+          &ctx,
+          &cmd_upper,
+          &raw_arg_li,
+          &mut sink,
+          self.budget,
+          self.abort,
+        ),
         self.budget,
         self.abort,
-      ),
-      self.budget,
-      self.abort,
-    )
-    .await;
-    // A script can issue many commands, so the payload delta accumulates across
-    // all of them and is recorded once when the script completes.
-    self
-      .logical_byte
-      .set(self.logical_byte.get().saturating_add(ctx.take_logical()));
-    let handled = match result {
-      Ok(handled) => handled,
-      Err(GuardedError::Inner(SrvError::Base(BaseError::Timeout(_)))) => {
-        return lua_cmd_err(is_pcall, b"ERR statement timeout");
+      )
+      .await;
+      // A script can issue many commands, so the payload delta accumulates
+      // across all of them and is recorded once when the script completes.
+      self
+        .logical_byte
+        .set(self.logical_byte.get().saturating_add(ctx.take_logical()));
+      if matches!(
+        &result,
+        Err(GuardedError::Inner(SrvError::Store(
+          StoreError::DbEpochMismatch
+        )))
+      ) && attempt < DB_EPOCH_RETRY
+      {
+        // A rotation won the race after this command resolved its map row. The
+        // rejected write is all-or-nothing, so the whole command re-runs against
+        // the refreshed source and destination bindings.
+        ctx
+          .refresh_epoch(is_write)
+          .await
+          .map_err(|err| LuaError::Base(BaseError::from(SrvError::from(err))))?;
+        attempt = attempt.saturating_add(1);
+        continue;
       }
-      Err(GuardedError::Inner(err)) => return Err(LuaError::Base(err.into())),
-      Err(GuardedError::Aborted) => return Err(LuaError::Base(BaseError::Canceled)),
-      Err(GuardedError::Expired(_)) => {
-        return lua_cmd_err(is_pcall, b"ERR statement timeout");
+      let handled = match result {
+        Ok(handled) => handled,
+        Err(GuardedError::Inner(SrvError::Base(BaseError::Timeout(_)))) => {
+          return lua_cmd_err(is_pcall, b"ERR statement timeout");
+        }
+        Err(GuardedError::Inner(err)) => return Err(LuaError::Base(err.into())),
+        Err(GuardedError::Aborted) => return Err(LuaError::Base(BaseError::Canceled)),
+        Err(GuardedError::Expired(_)) => {
+          return lua_cmd_err(is_pcall, b"ERR statement timeout");
+        }
+      };
+      if !handled {
+        return lua_cmd_err(is_pcall, b"Unknown Redis command called from script");
       }
-    };
-    if !handled {
-      return lua_cmd_err(is_pcall, b"Unknown Redis command called from script");
-    }
-    match sink.into_reply() {
-      ScriptReply::Error(msg) => lua_cmd_err(is_pcall, &msg),
-      other => Ok(LuaValue::from_reply(&other, self.version)),
+      return match sink.into_reply() {
+        ScriptReply::Error(msg) => lua_cmd_err(is_pcall, &msg),
+        other => Ok(LuaValue::from_reply(&other, self.version)),
+      };
     }
   }
 }

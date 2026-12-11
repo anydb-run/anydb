@@ -137,6 +137,23 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// destroy, regardless of its row count. A version inside the window is
   /// skipped without consuming the budget of the versions behind it.
   pub async fn drain_gc(&self, max_task: usize) -> Result<GcDrain> {
+    let drain = self.drain_scope_gc(max_task).await?;
+    if max_task == 0 {
+      return Ok(drain);
+    }
+    // The pub/sub registry keeps a short retention window; sweep a bounded page
+    // on every drain so a disconnected channel is reclaimed automatically.
+    self.drain_pubsub_gc(PUBSUB_SWEEP_PAGE as usize).await?;
+    Ok(drain)
+  }
+
+  /// Processes at most `max_task` queued versions of this physical scope.
+  ///
+  /// Unlike [`Self::drain_gc`], this pass never scans the tenant-level
+  /// `SYS_VALKEY_PUBSUB` registry. A tenant drain serves several logical and
+  /// physical scopes, so it sweeps the registry once after the loops instead of
+  /// repeating the same tenant-wide scan for every scope.
+  pub async fn drain_scope_gc(&self, max_task: usize) -> Result<GcDrain> {
     if max_task == 0 {
       return Ok(GcDrain::default());
     }
@@ -144,11 +161,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     // TSO observed afterwards is the first snapshot that can see every task.
     self.flush_deferred_expire().await?;
     self.observe_tso().await?;
-    let drain = self.drain_local_gc(max_task).await?;
-    // The pub/sub registry keeps a short retention window; sweep a bounded page
-    // on every drain so a disconnected channel is reclaimed automatically.
-    self.drain_pubsub_gc(PUBSUB_SWEEP_PAGE as usize).await?;
-    Ok(drain)
+    self.drain_local_gc(max_task).await
   }
 
   /// Drains the tenant/database queue written by foreground mutations.

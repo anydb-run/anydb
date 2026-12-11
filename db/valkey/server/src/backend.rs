@@ -192,9 +192,11 @@ pub struct ValkeyBackend<B: KvClient + 'static> {
   keyspace: ValkeyKeyspace,
   /// Per-core cache of the single-track `SYS_VALKEY_DB_MAP` relation.
   ///
-  /// A feed reconnect replaces the whole cache, so an entry that skipped a
-  /// rotation row is never trusted again.
-  db_map: RefCell<DbMapCache>,
+  /// The cache mutates through interior mutability, so the backend never swaps
+  /// it out across an await. A feed reconnect clears it in place, so a
+  /// concurrent resolution cannot write a stale snapshot back and an entry that
+  /// skipped a rotation row is never trusted again.
+  db_map: DbMapCache,
   /// Upper bound of logical databases; zero keeps the whole sparse `u64` space.
   max_databases: u64,
   store_map: BoundedLru<StoreKey, StoreHandle<B>>,
@@ -222,7 +224,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     Self {
       client,
       keyspace,
-      db_map: RefCell::new(DbMapCache::new()),
+      db_map: DbMapCache::new(),
       max_databases: 0,
       store_map: BoundedLru::with_const_cap::<STORE_CACHE_CAP>(),
       queue_map: BoundedLru::with_const_cap::<QUEUE_CACHE_CAP>(),
@@ -323,14 +325,10 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     db_id: DatabaseId,
     record: bool,
   ) -> StoreResult<DbMapEntry> {
-    // The cache is swapped out while it resolves so no `RefCell` borrow is
-    // held across the storage await point.
-    let cache = self.db_map.replace(DbMapCache::new());
-    let resolved = cache
+    let entry = self
+      .db_map
       .resolve(&self.client, &self.keyspace, tenant_id, db_id.get(), record)
-      .await;
-    *self.db_map.borrow_mut() = cache;
-    let entry = resolved?;
+      .await?;
     let phys = entry.phys;
     let key = (tenant_id, db_id);
     let stale = self
@@ -387,14 +385,14 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   /// released, so the next check opens a queue bound to the new range instead
   /// of waiting forever on a retired one.
   pub(crate) fn invalidate_db(&self, tenant_id: TenantId, db_id: DatabaseId) {
-    self.db_map.borrow().remove(tenant_id, db_id.get());
+    self.db_map.remove(tenant_id, db_id.get());
     self.release_blocked_key((tenant_id, db_id));
     self.evict_db(tenant_id, db_id);
   }
 
   /// Drops every cached engine and map entry of one tenant after `FLUSHALL`.
   pub(crate) fn invalidate_tenant(&self, tenant_id: TenantId) {
-    self.db_map.borrow().remove_tenant(tenant_id);
+    self.db_map.remove_tenant(tenant_id);
     let key_li: Vec<StoreKey> = self
       .blocked_queue_map
       .borrow()
@@ -422,7 +420,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     for queue in wake_li {
       let _ = queue.wake_all_blocked();
     }
-    *self.db_map.borrow_mut() = DbMapCache::new();
+    self.db_map.clear();
     self.store_map.clear();
     self.queue_map.clear();
     self.json_map.clear();
@@ -456,7 +454,6 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     }
     let entry = self
       .db_map
-      .borrow()
       .get(tenant_id, db_id.get())
       .unwrap_or_else(|| DbMapEntry::identity(db_id.get()));
     let store = Rc::new(
@@ -494,7 +491,6 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     // physical database, so a rotation moves its rows with the data plane.
     let entry = self
       .db_map
-      .borrow()
       .get(tenant_id, db_id.get())
       .unwrap_or_else(|| DbMapEntry::identity(db_id.get()));
     let queue = Rc::new(
@@ -604,7 +600,6 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     // the resolved map binding so every write transaction can fence it.
     let entry = self
       .db_map
-      .borrow()
       .get(tenant_id, db_id.get())
       .unwrap_or_else(|| DbMapEntry::identity(db_id.get()));
     let engine = Rc::new(SearchEngine::with_scope(

@@ -43,6 +43,14 @@ pub struct DbKeyStat {
 /// Maximum map rows read by one page while collecting a tenant rotation.
 const DB_MAP_SCAN_PAGE: u32 = 256;
 
+/// Extra grace sleeps allowed when the PD clock lags the runtime clock.
+///
+/// A small drift between the runtime timer and the PD physical clock can leave
+/// a few milliseconds of the window uncovered after the first sleep, so at most
+/// two catch-up sleeps close it. A simulator backend whose clock never advances
+/// returns after the first observation instead of spinning.
+const GC_GRACE_CATCHUP_RETRY: u32 = 2;
+
 /// Outcome of one map rotation commit, keeping conflicts retryable.
 pub(crate) enum RotationCommit {
   /// The transaction committed.
@@ -195,21 +203,23 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   ///
   /// A deterministic test clock implies the window already elapsed, so the
   /// wait is skipped there. Production sleeps exactly the remaining grace
-  /// period through the runtime clock instead of polling PD with a short
+  /// period through the runtime timer instead of polling PD with a short
   /// backoff, so a simulator backend whose physical clock does not advance can
-  /// never spin forever. One TSO observation afterwards confirms the new
-  /// timestamp; a stalled simulator clock completes safely because the
-  /// wall-clock sleep already covered the safety window.
+  /// never spin forever. A PD clock that advanced but still lags the runtime
+  /// clock by a few milliseconds of drift gets at most two catch-up sleeps; a
+  /// stalled simulator clock is detected on the first observation and released.
   async fn await_gc_grace(&self, enqueued_ts: u64) -> Result<()> {
     if self.clock_overridden() {
       return Ok(());
     }
-    let elapsed = tso_physical_ms(self.last_ts()).saturating_sub(enqueued_ts);
-    let remaining = GC_GRACE_MS.saturating_sub(elapsed);
-    if remaining != 0 {
-      // Sleep exactly the remaining grace through the runtime timer. A
-      // simulator backend whose PD clock does not advance then still finishes
-      // after real wall-clock time instead of spinning on a stale timestamp.
+    let mut prev_phys = tso_physical_ms(self.last_ts());
+    for _ in 0..=GC_GRACE_CATCHUP_RETRY {
+      let remaining = GC_GRACE_MS.saturating_sub(prev_phys.saturating_sub(enqueued_ts));
+      if remaining == 0 {
+        return Ok(());
+      }
+      // The budget timer is the runtime sleep: it parks until the deadline and
+      // then reports `Expired`, which is the only outcome this wait accepts.
       let budget = TimeoutBudget::new(
         Some(Instant::now() + Duration::from_millis(remaining)),
         None,
@@ -217,6 +227,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       );
       let _ = with_budget(pending::<()>(), budget, Instant::now(), None).await;
       self.observe_tso().await?;
+      let phys = tso_physical_ms(self.last_ts());
+      if phys <= prev_phys {
+        // The backend clock is stalled, so another sleep could never shorten
+        // the window; the runtime sleep already covered the safety period.
+        return Ok(());
+      }
+      prev_phys = phys;
     }
     Ok(())
   }

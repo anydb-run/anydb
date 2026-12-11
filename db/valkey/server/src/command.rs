@@ -49,7 +49,7 @@ use crate::{
 /// Bound on one `AUTH` lookup.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounded retries of one write after a database rotation raced its fence.
-const DB_EPOCH_RETRY: u32 = 4;
+pub(crate) const DB_EPOCH_RETRY: u32 = 4;
 /// Server version reported by `HELLO` and `INFO`.
 pub(crate) const SERVER_VERSION: &str = "9.2.1";
 
@@ -702,10 +702,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
           sink.rollback(mark);
           drop(sink);
           ctx.take_logical();
-          backend.invalidate_db(session.tenant_id(), session.db_id);
-          backend
-            .ensure_db(session.tenant_id(), session.db_id, is_write)
-            .await?;
+          // Refresh the source binding and any explicit destination database
+          // so a cross-database command never retries against a stale target.
+          ctx.refresh_epoch(is_write).await?;
           attempt = attempt.saturating_add(1);
         }
         Err(GuardedError::Inner(Error::Base(BaseError::Timeout(_)))) => {
