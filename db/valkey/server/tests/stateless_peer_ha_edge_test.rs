@@ -1,6 +1,7 @@
 //! Multi-tenant routing, binary Lua payloads, CAS conflict recovery, and codec validation tests.
 
 mod support;
+
 use core::time::Duration;
 use std::{
   io,
@@ -13,6 +14,7 @@ use anydb_base::{
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::KvError;
+use anydb_kv_mock::MockCluster;
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_tenant::{
   ConnLeaseScope, EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot,
@@ -32,7 +34,7 @@ use hio::{
 };
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
-use support::{shared::SharedMockValkey, snapshot::MockAuthPlane};
+use support::{cluster, snapshot::MockAuthPlane};
 
 fn encode_command(arg_li: &[&[u8]]) -> Vec<u8> {
   let mut out = format!("*{}\r\n", arg_li.len()).into_bytes();
@@ -128,7 +130,7 @@ fn install_tenant(auth: &MockAuthPlane, tenant_id: u64, name: &str) {
     .expect("valid tenant snapshot");
 }
 
-fn spawn_multi_tenant_peer(shared: &SharedMockValkey, node_id: u64) -> (SocketAddr, Shutdown) {
+fn spawn_multi_tenant_peer(cluster: &MockCluster, node_id: u64) -> (SocketAddr, Shutdown) {
   let core = current_net_core();
   let listener = NetListener::bind_tcp(core, (Ipv4Addr::LOCALHOST, 0), ListenerCfg::default())
     .expect("bind loopback");
@@ -137,7 +139,7 @@ fn spawn_multi_tenant_peer(shared: &SharedMockValkey, node_id: u64) -> (SocketAd
 
   let auth = support::snapshot::seeded_auth(
     16,
-    shared.tenant_store("valkey"),
+    cluster::tenant_store(cluster, "valkey"),
     "default",
     None,
     u32::try_from(node_id).unwrap_or(1),
@@ -145,8 +147,7 @@ fn spawn_multi_tenant_peer(shared: &SharedMockValkey, node_id: u64) -> (SocketAd
   );
   install_tenant(&auth, 2, "acme");
   let active = ActiveSessionTable::new();
-  let server = shared
-    .attach(Rc::new(auth), "valkey")
+  let server = cluster::attach(cluster, Rc::new(auth), "valkey")
     .with_shared_active_table(Rc::new(active))
     .with_node_id(node_id);
 
@@ -163,9 +164,9 @@ fn spawn_multi_tenant_peer(shared: &SharedMockValkey, node_id: u64) -> (SocketAd
 
 #[hio::test]
 async fn resolve_login_synced_tenant_suffix_host_and_default_off() {
-  let shared = SharedMockValkey::new();
-  let (addr_a, stop_a) = spawn_multi_tenant_peer(&shared, 1);
-  let (addr_b, stop_b) = spawn_multi_tenant_peer(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let (addr_a, stop_a) = spawn_multi_tenant_peer(&cluster, 1);
+  let (addr_b, stop_b) = spawn_multi_tenant_peer(&cluster, 2);
 
   let mut admin_acme = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -310,9 +311,9 @@ async fn resolve_login_synced_tenant_suffix_host_and_default_off() {
 
 #[hio::test]
 async fn binary_safe_lua_library_cross_node() {
-  let shared = SharedMockValkey::new();
-  let (addr_a, stop_a) = spawn_multi_tenant_peer(&shared, 1);
-  let (addr_b, stop_b) = spawn_multi_tenant_peer(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let (addr_a, stop_a) = spawn_multi_tenant_peer(&cluster, 1);
+  let (addr_b, stop_b) = spawn_multi_tenant_peer(&cluster, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -348,9 +349,9 @@ async fn binary_safe_lua_library_cross_node() {
 
 #[hio::test]
 async fn cas_conflict_retry_and_hard_failure_no_divergence() {
-  let shared = SharedMockValkey::new();
-  let (addr_a, stop_a) = spawn_multi_tenant_peer(&shared, 1);
-  let (addr_b, stop_b) = spawn_multi_tenant_peer(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let (addr_a, stop_a) = spawn_multi_tenant_peer(&cluster, 1);
+  let (addr_b, stop_b) = spawn_multi_tenant_peer(&cluster, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -362,14 +363,14 @@ async fn cas_conflict_retry_and_hard_failure_no_divergence() {
   let mut buf_b = Vec::new();
 
   // Single conflict triggers bounded CAS retry and still succeeds.
-  shared.cluster().inject_prewrite_conflict();
+  cluster.inject_prewrite_conflict();
   let lib_ok = b"#!lua name=retryok\nredis.register_function('okfn', function() return 'ok' end)\n";
   let loaded = call_tcp(&mut node_a, &mut buf_a, &[b"FUNCTION", b"LOAD", lib_ok])
     .await
     .expect("load retryok");
   assert_eq!(decode_one(&loaded), RespFrame::Bulk(Some(b"retryok")));
 
-  shared.cluster().inject_prewrite_conflict();
+  cluster.inject_prewrite_conflict();
   assert_eq!(
     call_tcp(
       &mut node_a,
@@ -389,7 +390,7 @@ async fn cas_conflict_retry_and_hard_failure_no_divergence() {
 
   // Exhausting 8 CAS retries must return an error AND keep local memory free of phantom entries.
   for _ in 0..8 {
-    shared.cluster().inject_prewrite_error(KvError::Conflict);
+    cluster.inject_prewrite_error(KvError::Conflict);
   }
   let lib_fail =
     b"#!lua name=phantomlib\nredis.register_function('pfn', function() return 1 end)\n";
@@ -403,7 +404,7 @@ async fn cas_conflict_retry_and_hard_failure_no_divergence() {
   assert!(String::from_utf8_lossy(&fcall_phantom).starts_with("-ERR"));
 
   for _ in 0..8 {
-    shared.cluster().inject_prewrite_error(KvError::Conflict);
+    cluster.inject_prewrite_error(KvError::Conflict);
   }
   let fail_acl = call_tcp(
     &mut node_a,
@@ -536,8 +537,8 @@ fn cold_snapshot(max_conn: u32) -> TenantSnapshot {
 
 #[hio::test]
 async fn cold_kv_snapshot_load_enforces_max_conn_across_nodes() {
-  let shared = SharedMockValkey::new();
-  let store = shared.tenant_store("valkey");
+  let cluster = cluster::new_cluster();
+  let store = cluster::tenant_store(&cluster, "valkey");
   store
     .put_snapshot(&cold_snapshot(2), TimeoutBudget::empty())
     .await
@@ -586,7 +587,7 @@ async fn cold_kv_snapshot_load_enforces_max_conn_across_nodes() {
       .acquire_conn_lease(&lookup_b, TimeoutBudget::empty(), &source.token())
       .await
       .is_err(),
-    "the tenant cap must be shared across node slices"
+    "the tenant cap must be cluster across node slices"
   );
 
   // Each node writes its own `SYS_CONN_LEASE` slice under its own `NodeId`.

@@ -4,7 +4,7 @@ use anydb_base::{JsonbContainer, JsonbKind, JsonbValRef};
 
 use crate::{
   error::{Error, Result},
-  types::GetCfg,
+  type_def::GetCfg,
 };
 
 /// Structured `JSON.RESP` value.

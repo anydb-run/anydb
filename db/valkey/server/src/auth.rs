@@ -16,7 +16,7 @@ use anydb_base::{
 use anydb_engine_spi::{EngineLoginReq, SessionIdentity};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_tenant::{
-  AuthLookup, ConnLeaseStore, TenantLoader, TenantMeta, TenantPlane, TenantSnapshot,
+  AuthLookup, ConnLeaseStore, TenantLoader, TenantMeta, TenantPlane, TenantRole, TenantSnapshot,
   TiKvTenantStore,
 };
 use hipstr::LocalHipStr;
@@ -268,25 +268,25 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
 }
 
 impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
-  /// Publishes the authoritative `SYS_TENANT_ROLE` row of one runtime ACL user.
+  /// Writes the authoritative `SYS_TENANT_ROLE` row of one runtime ACL user.
   ///
-  /// A runtime user is a real tenant role: connection leases and usage slices
-  /// are keyed by its role identifier, and the resident snapshot is refreshed
-  /// so every local login resolves the role directly instead of borrowing a
-  /// deployment role.
+  /// The row is written without touching the in-memory snapshot, so the caller
+  /// can run this inside the ACL guard critical section and install the result
+  /// only after every retryable conflict has converged.
+  ///
+  /// Returns `None` for an override of a resident role, which keeps its
+  /// authoritative row.
   ///
   /// # Errors
   ///
   /// Returns a control-plane failure; the caller keeps its previous state.
-  pub(crate) async fn publish_runtime_role(
+  pub(crate) async fn persist_runtime_role(
     &self,
     record: &AclUserRecord,
     tenant_id: TenantId,
-  ) -> CoreResult<(), Error> {
+  ) -> CoreResult<Option<TenantRole>, Error> {
     if !record.is_runtime_role {
-      // An override of a resident role keeps the authoritative row; the ACL
-      // document only carries credentials and policy.
-      return Ok(());
+      return Ok(None);
     }
     let budget = TimeoutBudget::empty();
     let existing = self
@@ -294,20 +294,7 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
       .get_role(tenant_id, EngineKind::Valkey, record.role_id, budget)
       .await
       .map_err(|err| Error::Base(err.to_base()))?;
-    let mut snapshot = {
-      let map = self.tenant_snapshot_map.borrow();
-      map.get(&tenant_id).cloned()
-    };
-    let Some(mut snapshot) = snapshot.take() else {
-      return Err(Error::Protocol("valkey tenant snapshot is not resident"));
-    };
     let role = runtime_tenant_role(record, tenant_id, existing.as_ref());
-    upsert_snapshot_role(&mut snapshot, role.clone());
-    self
-      .runtime_role_set
-      .borrow_mut()
-      .insert((tenant_id, role.role_id));
-    self.install_snapshot(snapshot)?;
     // A tenant persisted in `<prefix>_sys` also receives the role row, so a
     // peer or a restart resolves it from the authoritative snapshot.
     if self
@@ -331,32 +318,45 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
           .map_err(|err| Error::Base(err.to_base()))?;
       }
     }
-    Ok(())
+    Ok(Some(role))
+  }
+
+  /// Installs one role row already persisted by [`Self::persist_runtime_role`].
+  ///
+  /// # Errors
+  ///
+  /// Returns the snapshot validation failure without touching the role table.
+  pub(crate) fn install_runtime_role(&self, role: TenantRole) -> CoreResult<(), Error> {
+    let tenant_id = role.tenant_id;
+    let snapshot = {
+      let map = self.tenant_snapshot_map.borrow();
+      map.get(&tenant_id).cloned()
+    };
+    let Some(mut snapshot) = snapshot else {
+      return Err(Error::Protocol("valkey tenant snapshot is not resident"));
+    };
+    upsert_snapshot_role(&mut snapshot, role.clone());
+    self
+      .runtime_role_set
+      .borrow_mut()
+      .insert((tenant_id, role.role_id));
+    self.install_snapshot(snapshot)
   }
 
   /// Drops the authoritative `SYS_TENANT_ROLE` row of one removed runtime user.
   ///
+  /// The row is dropped without touching the in-memory snapshot, so the caller
+  /// can run this inside the ACL guard critical section.
+  ///
   /// # Errors
   ///
   /// Returns a control-plane failure; the caller keeps its previous state.
-  pub(crate) async fn drop_runtime_role(
+  pub(crate) async fn persist_drop_runtime_role(
     &self,
     tenant_id: TenantId,
     role_id: RoleId,
   ) -> CoreResult<(), Error> {
     let budget = TimeoutBudget::empty();
-    self
-      .runtime_role_set
-      .borrow_mut()
-      .remove(&(tenant_id, role_id));
-    let snapshot = {
-      let map = self.tenant_snapshot_map.borrow();
-      map.get(&tenant_id).cloned()
-    };
-    if let Some(mut snapshot) = snapshot {
-      snapshot.role_li.retain(|role| role.role_id != role_id);
-      self.install_snapshot(snapshot)?;
-    }
     if self
       .loader
       .load_by_id(tenant_id, budget)
@@ -369,6 +369,32 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
         .drop_role(tenant_id, EngineKind::Valkey, role_id, budget)
         .await
         .map_err(|err| Error::Base(err.to_base()))?;
+    }
+    Ok(())
+  }
+
+  /// Installs the removal of one role row dropped by
+  /// [`Self::persist_drop_runtime_role`].
+  ///
+  /// # Errors
+  ///
+  /// Returns the snapshot validation failure without touching the role table.
+  pub(crate) fn install_drop_runtime_role(
+    &self,
+    tenant_id: TenantId,
+    role_id: RoleId,
+  ) -> CoreResult<(), Error> {
+    self
+      .runtime_role_set
+      .borrow_mut()
+      .remove(&(tenant_id, role_id));
+    let snapshot = {
+      let map = self.tenant_snapshot_map.borrow();
+      map.get(&tenant_id).cloned()
+    };
+    if let Some(mut snapshot) = snapshot {
+      snapshot.role_li.retain(|role| role.role_id != role_id);
+      return self.install_snapshot(snapshot);
     }
     Ok(())
   }

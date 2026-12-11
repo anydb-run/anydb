@@ -52,6 +52,8 @@ pub struct ValkeyCdcHandle<B: KvClient + 'static = TiKvClient> {
   pub(crate) acl_user_change_tso: Rc<RefCell<AclUserChangeMap>>,
   /// Generation bumped by every feed reconnect.
   pub(crate) acl_resync_gen: Rc<Cell<u64>>,
+  /// Monotonic ACL snapshot TSO of the last post-reconnect reload per tenant.
+  pub(crate) acl_resync_tso: Rc<RefCell<HashMap<TenantId, u64>>>,
   /// Authoritative ACL cache used to revalidate role members.
   pub(crate) auth: Rc<ValkeyAuthPlane<B>>,
   pub(crate) node_id: u64,
@@ -64,6 +66,15 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
   #[must_use]
   pub const fn node_id(&self) -> u64 {
     self.node_id
+  }
+
+  /// Monotonic ACL resync baseline TSO of one tenant, when one exists.
+  ///
+  /// A parked session scanned before this TSO must never resume from its
+  /// cached policy, because the reconnect gap may have hidden an ACL commit.
+  #[must_use]
+  pub fn acl_resync_tso(&self, tenant_id: TenantId) -> Option<u64> {
+    self.acl_resync_tso.borrow().get(&tenant_id).copied()
   }
 
   /// Physical scopes holding at least one blocked consumer on this core.
@@ -285,7 +296,13 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
       let Ok(epoch) = decode_epoch(Some(value)) else {
         return Ok(0);
       };
-      map.insert(tenant_id, epoch);
+      // A delayed event may carry an older flush epoch. Accepting it would
+      // clear a cache that a newer local or peer flush already refreshed.
+      let slot = map.entry(tenant_id).or_insert(0);
+      if epoch <= *slot {
+        return Ok(1);
+      }
+      *slot = epoch;
       drop(map);
       if let Some(state) = self.lua.borrow_mut().get_mut(&tenant_id) {
         state.script_store = Rc::new(ScriptStore::new());

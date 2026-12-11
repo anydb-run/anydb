@@ -4,6 +4,7 @@ use anydb_base::TimeoutBudget;
 #[path = "support/peer.rs"]
 mod peer;
 mod support;
+
 use std::time::Instant;
 
 use anydb_base::{TenantId, Tso};
@@ -11,6 +12,7 @@ use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
+use anydb_kv_mock::MockCluster;
 use anydb_valkey_proto::RespFrame;
 use anydb_valkey_server::meta_codec::{
   client_node_id, db_map_range, decode_pubsub_value, pubsub_row_parts,
@@ -18,16 +20,16 @@ use anydb_valkey_server::meta_codec::{
 use anydb_valkey_store::{pubsub_end, pubsub_prefix};
 use hio::{net::current_net_core, tcp::TcpStream};
 use peer::{call_tcp, decode_one, spawn_peer_node};
-use support::shared::SharedMockValkey;
+use support::cluster;
 
 const LUA_PING_LIB: &[u8] = b"#!lua name=peerha\nredis.register_function('kv_bump', function(keys, args)\n  return redis.call('INCRBY', keys[1], tonumber(args[1]))\nend)\n";
 const LUA_ECHO_LIB: &[u8] = b"#!lua name=peerecho\nredis.register_function('echo_val', function(keys, args)\n  return args[1]\nend)\n";
 
 #[hio::test]
 async fn stateless_peer_ha_kv_lua_acl_failover() {
-  let shared = SharedMockValkey::new();
-  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&shared, 1);
-  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&cluster, 1);
+  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&cluster, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -252,9 +254,9 @@ async fn stateless_peer_ha_kv_lua_acl_failover() {
 
 #[hio::test]
 async fn acl_setuser_partial_update_preserves_peer_rules_and_password() {
-  let shared = SharedMockValkey::new();
-  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&shared, 1);
-  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&cluster, 1);
+  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&cluster, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -362,9 +364,9 @@ async fn acl_setuser_partial_update_preserves_peer_rules_and_password() {
 
 #[hio::test]
 async fn acl_multi_deluser_single_txn() {
-  let shared = SharedMockValkey::new();
-  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&shared, 1);
-  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&cluster, 1);
+  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&cluster, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -386,7 +388,7 @@ async fn acl_multi_deluser_single_txn() {
     );
   }
 
-  let prewrite_before = shared.cluster().prewrite_call_cnt();
+  let prewrite_before = cluster.prewrite_call_cnt();
   let del_reply = call_tcp(
     &mut node_a,
     &mut buf_a,
@@ -395,7 +397,7 @@ async fn acl_multi_deluser_single_txn() {
   .await
   .expect("multi deluser");
   assert_eq!(decode_one(&del_reply), RespFrame::Integer(2));
-  let prewrite_after = shared.cluster().prewrite_call_cnt();
+  let prewrite_after = cluster.prewrite_call_cnt();
   // Every distinct user is one `<prefix>_sys` document, and the whole batch
   // commits in a single transaction, so the duplicate name is ignored and the
   // prewrite count grows by exactly one.
@@ -422,9 +424,9 @@ async fn acl_multi_deluser_single_txn() {
 
 #[hio::test]
 async fn cross_node_sparse_flushall() {
-  let shared = SharedMockValkey::new();
-  let (addr_a, stop_a, cdc_a) = spawn_peer_node(&shared, 1);
-  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let (addr_a, stop_a, cdc_a) = spawn_peer_node(&cluster, 1);
+  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&cluster, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -465,7 +467,7 @@ async fn cross_node_sparse_flushall() {
   // Every rotated row reaches the peer through the database map feed. The mock
   // suite drives the same ordered changes the production consumer applies, so
   // node A drops its cached physical ranges before the verification commands.
-  for (key, value) in scan_db_map(&shared).await {
+  for (key, value) in scan_db_map(&cluster).await {
     assert_eq!(
       cdc_a
         .apply_cdc_change(&put_change(key, value))
@@ -496,8 +498,8 @@ async fn cross_node_sparse_flushall() {
 }
 
 /// Scans every `SYS_VALKEY_DB_MAP` row of the shared tenant.
-async fn scan_db_map(shared: &SharedMockValkey) -> Vec<(Vec<u8>, Vec<u8>)> {
-  let client = shared.data_client("valkey");
+async fn scan_db_map(cluster: &MockCluster) -> Vec<(Vec<u8>, Vec<u8>)> {
+  let client = cluster::data_client(cluster, "valkey");
   let ts = client.tso().await.expect("db map tso");
   let (begin, end) = db_map_range(TenantId::new(1));
   let mut cursor = begin;
@@ -532,8 +534,8 @@ async fn scan_db_map(shared: &SharedMockValkey) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 /// Scans every `SYS_VALKEY_PUBSUB` row of the shared tenant.
-async fn scan_pubsub(shared: &SharedMockValkey) -> Vec<(Vec<u8>, Vec<u8>)> {
-  let client = shared.data_client("valkey");
+async fn scan_pubsub(cluster: &MockCluster) -> Vec<(Vec<u8>, Vec<u8>)> {
+  let client = cluster::data_client(cluster, "valkey");
   let ts = client.tso().await.expect("pubsub tso");
   client
     .scan(ScanReq {
@@ -553,8 +555,8 @@ async fn scan_pubsub(shared: &SharedMockValkey) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 /// Scans every catalog cancel-signal row addressed to `node_id`.
-async fn scan_cancel(shared: &SharedMockValkey, node_id: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
-  let client = shared.data_client("valkey");
+async fn scan_cancel(cluster: &MockCluster, node_id: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+  let client = cluster::data_client(cluster, "valkey");
   let ts = client.tso().await.expect("cancel tso");
   let begin = cancel_signal_prefix(node_id);
   let mut end = begin.clone();
@@ -591,9 +593,9 @@ fn put_change(key: Vec<u8>, value: Vec<u8>) -> CdcChange {
 
 #[hio::test]
 async fn cross_node_pubsub_delivers_through_the_shared_registry() {
-  let shared = SharedMockValkey::new();
-  let (addr_a, stop_a, cdc_a) = spawn_peer_node(&shared, 1);
-  let (addr_b, stop_b, cdc_b) = spawn_peer_node(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let (addr_a, stop_a, cdc_a) = spawn_peer_node(&cluster, 1);
+  let (addr_b, stop_b, cdc_b) = spawn_peer_node(&cluster, 2);
 
   let mut sub = TcpStream::connect(current_net_core(), addr_b)
     .await
@@ -613,7 +615,7 @@ async fn cross_node_pubsub_delivers_through_the_shared_registry() {
   // Node A holds no local subscriber, so the reply counts only its own fan-out.
   assert_eq!(decode_one(&published), RespFrame::Integer(0));
 
-  let row_li = scan_pubsub(&shared).await;
+  let row_li = scan_pubsub(&cluster).await;
   let (key, value) = row_li
     .into_iter()
     .find(|(key, _)| pubsub_row_parts(key).is_ok_and(|(_, _, channel)| channel == b"news"))
@@ -651,9 +653,9 @@ async fn cross_node_pubsub_delivers_through_the_shared_registry() {
 
 #[hio::test]
 async fn cross_node_client_kill_uses_the_trusted_cancel_signal() {
-  let shared = SharedMockValkey::new();
-  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&shared, 1);
-  let (addr_b, stop_b, cdc_b) = spawn_peer_node(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&cluster, 1);
+  let (addr_b, stop_b, cdc_b) = spawn_peer_node(&cluster, 2);
 
   let mut victim = TcpStream::connect(current_net_core(), addr_b)
     .await
@@ -682,7 +684,7 @@ async fn cross_node_client_kill_uses_the_trusted_cancel_signal() {
   .expect("client kill");
   assert_eq!(decode_one(&kill_out), RespFrame::Integer(1));
 
-  let row_li = scan_cancel(&shared, 2).await;
+  let row_li = scan_cancel(&cluster, 2).await;
   let (key, value) = row_li.into_iter().next().expect("cancel signal row");
   let signal = CancelSignal::decode(&value).expect("cancel signal value");
   assert_eq!(signal.auth, CancelAuth::Trusted);
@@ -708,9 +710,9 @@ async fn cross_node_client_kill_uses_the_trusted_cancel_signal() {
 
 #[hio::test]
 async fn script_cache_is_shared_and_flush_epoch_invalidates_peers() {
-  let shared = SharedMockValkey::new();
-  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&shared, 1);
-  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&cluster, 1);
+  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&cluster, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
     .await

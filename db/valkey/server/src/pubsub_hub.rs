@@ -592,6 +592,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       acl_change_tso: Rc::clone(&self.acl_change_tso),
       acl_user_change_tso: Rc::clone(&self.acl_user_change_tso),
       acl_resync_gen: Rc::clone(&self.acl_resync_gen),
+      acl_resync_tso: Rc::clone(&self.acl_resync_tso),
       auth: Rc::clone(&self.auth),
       node_id: self.node_id(),
       core_id: self.core_id(),

@@ -24,7 +24,7 @@ use hio::{
   tcp::TcpStream,
   time::sleep,
 };
-use support::{shared::SharedMockValkey, snapshot};
+use support::{cluster, snapshot};
 
 /// Encodes one complete RESP command array.
 fn encode_command(arg_li: &[&[u8]]) -> Vec<u8> {
@@ -123,23 +123,21 @@ async fn client_id(addr: SocketAddr) -> (TcpStream, u64) {
 
 #[hio::test]
 async fn shared_table_keeps_listener_client_id_unique_and_killable() {
-  let shared = SharedMockValkey::new();
+  let cluster = cluster::new_cluster();
   let active = Rc::new(ActiveSessionTable::new());
   let auth: Rc<ValkeyAuthPlane<MockTiKvClient>> = Rc::new(snapshot::seeded_auth(
     16,
-    shared.tenant_store("valkey"),
+    cluster::tenant_store(&cluster, "valkey"),
     "anydb",
     None,
     u32::try_from(NODE_ID).expect("node id fits u32"),
     CORE_ID,
   ));
-  let plain = shared
-    .attach(Rc::clone(&auth), "valkey")
+  let plain = cluster::attach(&cluster, Rc::clone(&auth), "valkey")
     .with_shared_active_table(Rc::clone(&active))
     .with_node_id(NODE_ID)
     .with_core_id(CORE_ID);
-  let second = shared
-    .attach(auth, "valkey")
+  let second = cluster::attach(&cluster, auth, "valkey")
     .with_shared_active_table(active)
     .with_node_id(NODE_ID)
     .with_core_id(CORE_ID);

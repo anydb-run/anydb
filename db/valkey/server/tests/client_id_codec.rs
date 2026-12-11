@@ -11,13 +11,14 @@ use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
+use anydb_kv_mock::MockCluster;
 use anydb_valkey_proto::RespFrame;
 use anydb_valkey_server::meta_codec::{
   CLIENT_SEQ_MASK, client_core_id, client_node_id, make_client_id,
 };
 use hio::{net::current_net_core, tcp::TcpStream};
 use peer::{call_tcp, decode_one, spawn_peer_node};
-use support::shared::SharedMockValkey;
+use support::cluster;
 
 /// Every field of the 32/8/23 layout round-trips without truncation.
 #[test]
@@ -56,8 +57,8 @@ fn put_change(key: Vec<u8>, value: Vec<u8>) -> CdcChange {
 }
 
 /// Scans every catalog cancel-signal row addressed to `node_id`.
-async fn scan_cancel(shared: &SharedMockValkey, node_id: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
-  let client = shared.data_client("valkey");
+async fn scan_cancel(cluster: &MockCluster, node_id: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+  let client = cluster::data_client(cluster, "valkey");
   let ts = match client.tso().await {
     Ok(ts) => ts,
     Err(_) => panic!("cancel tso"),
@@ -86,11 +87,11 @@ async fn scan_cancel(shared: &SharedMockValkey, node_id: u64) -> Vec<(Vec<u8>, V
 
 #[hio::test]
 async fn high_node_client_kill_reaches_the_exact_peer() {
-  let shared = SharedMockValkey::new();
+  let cluster = cluster::new_cluster();
   let node_a = u64::from(u32::MAX);
   let node_b = 1_u64 << 20;
-  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&shared, node_a);
-  let (addr_b, stop_b, cdc_b) = spawn_peer_node(&shared, node_b);
+  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&cluster, node_a);
+  let (addr_b, stop_b, cdc_b) = spawn_peer_node(&cluster, node_b);
 
   let mut victim = match TcpStream::connect(current_net_core(), addr_b).await {
     Ok(stream) => stream,
@@ -120,7 +121,7 @@ async fn high_node_client_kill_reaches_the_exact_peer() {
   .expect("client kill");
   assert_eq!(decode_one(&kill_out), RespFrame::Integer(1));
 
-  let row_li = scan_cancel(&shared, node_b).await;
+  let row_li = scan_cancel(&cluster, node_b).await;
   let (key, value) = row_li.into_iter().next().expect("cancel signal row");
   let signal = CancelSignal::decode(&value).expect("cancel signal value");
   assert_eq!(signal.auth, CancelAuth::Trusted);
