@@ -76,6 +76,17 @@ impl DbMapCache {
     self.recorded.borrow_mut().remove(&key);
   }
 
+  /// Drops every cached entry and recorded marker in place.
+  ///
+  /// A CDC reconnect may have skipped rotation rows, so the whole per-core
+  /// cache is discarded. Clearing through `&self` keeps the cache object in
+  /// place across an await, so a concurrent resolution can never write a stale
+  /// snapshot back over a newer invalidation.
+  pub fn clear(&self) {
+    self.entry.borrow_mut().clear();
+    self.recorded.borrow_mut().clear();
+  }
+
   /// Drops every cached entry of one tenant after `FLUSHALL`.
   pub fn remove_tenant(&self, tenant_id: TenantId) {
     self

@@ -12,7 +12,10 @@ use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 use anydb_base::{TenantId, TimeoutBudget, WireWriter, tso_physical_ms};
 use anydb_kv::{KvClient, TiKvTxn, TxnCfg};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_valkey_store::{DbMapEntry, GcTask, PhysDb, ValkeyKeyspace, db_map_decode, db_map_key};
+use anydb_valkey_store::{
+  DbMapEntry, GcTask, PhysDb, ValkeyKeyspace, db_dir_decode, db_dir_encode, db_dir_key,
+  db_map_decode, db_map_encode, db_map_key,
+};
 
 use crate::{
   aggregate::{AggPipeline, AggregateReply, aggregate},
@@ -126,7 +129,26 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     if db_map_decode(self.logical_db_id, raw.as_deref())? != self.map_entry {
       return Err(Error::DbEpochMismatch);
     }
-    txn.shared_lock_key(&key)?;
+    if raw.is_none() && self.logical_db_id != 0 {
+      // A first write to a non-zero database stages the identity row in the
+      // same transaction, so a concurrent `FLUSHALL` discovers the database
+      // instead of missing it. The directory epoch advances with it, so the
+      // flush scan and this registration conflict at prewrite.
+      txn.put(&key, &db_map_encode(self.map_entry))?;
+      let dir_key = db_dir_key(self.scope.tenant_id);
+      self
+        .keyspace
+        .guard_system_key(self.scope.tenant_id, &dir_key)?;
+      let dir_raw = txn
+        .batch_get(slice::from_ref(&dir_key))
+        .await?
+        .pop()
+        .flatten();
+      let next_epoch = db_dir_decode(dir_raw.as_deref())?.saturating_add(1);
+      txn.put(&dir_key, &db_dir_encode(next_epoch))?;
+    } else {
+      txn.shared_lock_key(&key)?;
+    }
     Ok(())
   }
 

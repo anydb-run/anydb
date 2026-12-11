@@ -14,10 +14,11 @@ use anydb_valkey_search::{
   AggValue, AggregateReply, CursorReply, Error as SearchError, FieldValue, IndexInfo, OnKind,
   ParamBag, ParamValue, SearchOption, SearchReply,
 };
+use anydb_valkey_store::Error as StoreError;
 
 use crate::{
   command_store::{arity_err, format_f64, parse_i64, syntax_err},
-  error::Result,
+  error::{Error, Result},
   reply::ReplySink,
   store_ctx::StoreCtx,
 };
@@ -565,7 +566,18 @@ fn ok(sink: &mut ReplySink<'_>) -> Result<bool> {
 }
 
 /// Writes one search engine error as a RESP error reply.
+///
+/// A fence mismatch is not a client error: it means another core or node
+/// rotated the database after this engine resolved its binding. Propagating it
+/// as the store's `DbEpochMismatch` lets the command retry against the
+/// refreshed map instead of reporting a spurious failure.
 pub(crate) fn search_err(sink: &mut ReplySink<'_>, err: SearchError) -> Result<bool> {
+  if matches!(
+    err,
+    SearchError::DbEpochMismatch | SearchError::Store(StoreError::DbEpochMismatch)
+  ) {
+    return Err(Error::Store(StoreError::DbEpochMismatch));
+  }
   let body = format!("ERR {err}").into_bytes();
   sink.error_body(&body)?;
   Ok(true)

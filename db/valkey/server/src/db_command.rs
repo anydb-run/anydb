@@ -6,6 +6,7 @@
 
 use anydb_base::DatabaseId;
 use anydb_kv::KvClient;
+use anydb_valkey_proto::{SelectDb, parse_select_db};
 
 use crate::{
   command_store::{DB_INDEX_RANGE, arity_err, store_err, syntax_err},
@@ -32,28 +33,17 @@ enum DbArg {
 }
 
 /// Parses one strict signed `SWAPDB` database argument.
+///
+/// The wire parser owns the integer rules of `SELECT`, so `SWAPDB` shares them
+/// instead of accepting `-0` or an unrepresentable magnitude. A well-formed
+/// negative index is out of range, while text that is not a representable
+/// integer at all is an invalid index.
 fn parse_db_arg(raw: &[u8]) -> DbArg {
-  let (negative, digits) = match raw.split_first() {
-    Some((b'-', rest)) => (true, rest),
-    _ => (false, raw),
-  };
-  if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-    return DbArg::Invalid;
+  match parse_select_db(raw) {
+    Ok(SelectDb::Index(db)) => DbArg::Index(db),
+    Ok(SelectDb::OutOfRange) => DbArg::OutOfRange,
+    Err(_) => DbArg::Invalid,
   }
-  if negative {
-    return DbArg::OutOfRange;
-  }
-  let mut value = 0_u64;
-  for &byte in digits {
-    let Some(next) = value
-      .checked_mul(10)
-      .and_then(|acc| acc.checked_add(u64::from(byte - b'0')))
-    else {
-      return DbArg::OutOfRange;
-    };
-    value = next;
-  }
-  DbArg::Index(value)
 }
 
 /// Executes one multi-database command or returns `false` when `name` is not one.

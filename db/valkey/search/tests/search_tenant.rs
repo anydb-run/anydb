@@ -5,7 +5,7 @@ use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
 use anydb_kv_mock::MockTiKvClient;
 use anydb_valkey_search::{Document, IndexSchema, ParamBag, SearchEngine, VectorAlgo};
-use anydb_valkey_store::{PhysDb, SYS_VALKEY_GC};
+use anydb_valkey_store::{PhysDb, SYS_VALKEY_DB_MAP, SYS_VALKEY_GC, db_dir_key, db_map_key};
 use common::{Fixture, block_on};
 
 type Engine = SearchEngine<MockTiKvClient>;
@@ -92,12 +92,27 @@ fn same_name_indexes_are_isolated_across_tenant_and_database() {
     }
 
     // Every row, including the GIN postings and the HNSW graph, lives under
-    // its own versioned prefix. No PostgreSQL physical table key exists.
+    // its own versioned prefix. A first write to the non-zero database also
+    // registers its identity map row and directory epoch, which are the only
+    // unversioned system rows. No PostgreSQL physical table key exists.
     let index = tenant_one.index("idx").await.unwrap();
+    let dir_key_li = [db_dir_key(TenantId::new(1)), db_dir_key(TenantId::new(2))];
     let key_li = fixture.key_li();
+    // The first write to database 7 also stages its identity map row and the
+    // tenant directory epoch, so a concurrent `FLUSHALL` discovers it.
+    assert!(any_starts_with(
+      &key_li,
+      &fixture.physical(&db_map_key(TenantId::new(1), 7))
+    ));
+    assert!(any_starts_with(&key_li, &fixture.physical(&dir_key_li[0])));
     for logical in &key_li {
       let logical = fixture.keyspace.strip(logical).unwrap();
-      assert!(logical.starts_with(b"v") || logical.starts_with(SYS_VALKEY_GC));
+      assert!(
+        logical.starts_with(b"v")
+          || logical.starts_with(SYS_VALKEY_GC)
+          || logical.starts_with(SYS_VALKEY_DB_MAP)
+          || dir_key_li.iter().any(|key| key.as_slice() == logical)
+      );
     }
     let data_prefix = fixture.physical(&index.key().version_prefix());
     assert!(any_starts_with(&key_li, &data_prefix));

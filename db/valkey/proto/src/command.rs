@@ -330,7 +330,7 @@ fn parse_select(rest: &[CmdArg<'_>]) -> Result<SelectArg> {
 /// [`SelectDb::Index`]. `-0`, a negative magnitude below `i64::MIN` and a
 /// non-negative value above `u64::MAX` are not representable and are an
 /// [`Error::Integer`].
-fn parse_select_db(raw: &[u8]) -> Result<SelectDb> {
+pub fn parse_select_db(raw: &[u8]) -> Result<SelectDb> {
   let (negative, digits) = match raw.split_first() {
     Some((b'-', rest)) => (true, rest),
     Some((b'+', _)) => return Err(Error::Integer),
