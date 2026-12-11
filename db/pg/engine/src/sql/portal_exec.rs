@@ -67,8 +67,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
     meta: StreamOutMeta<'_>,
   ) -> PgResult<PortalCache> {
     if !meta.ty_li.is_empty() {
-      self.encode_flat_row_li(
-        &mut pull.row_li,
+      self.encode_flat_chunk_li(
+        &mut pull.chunk_li,
         meta.name_li,
         meta.ty_li,
         meta.tymod_li,

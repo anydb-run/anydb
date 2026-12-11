@@ -136,14 +136,6 @@ impl PartialVar {
   }
 }
 
-fn any_bound_expr(agg_li: &[AggSpec]) -> bool {
-  agg_li.iter().any(|agg| {
-    matches!(agg.arg, Some(ScalarExpr::Bound { .. }))
-      || matches!(agg.delim, Some(ScalarExpr::Bound { .. }))
-      || matches!(agg.filter, Some(Predicate::Bound(_)))
-  })
-}
-
 pub(crate) fn feed_group_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   agg_li: &[AggSpec],
   row: &[OwnedDatum],
@@ -151,64 +143,56 @@ pub(crate) fn feed_group_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   distinct_key_buf: &mut SmallVec<[u8; 32]>,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
-  feed_group_row_opt(
-    agg_li,
-    row,
-    state,
-    distinct_key_buf,
-    any_bound_expr(agg_li),
-    ctx,
-  )
+  let col_li: SmallVec<[Datum<'_>; 32]> = row.iter().map(OwnedDatum::as_datum).collect();
+  feed_group_row_opt(agg_li, &col_li, state, distinct_key_buf, ctx)
 }
 
+/// Folds one row read as borrowed column lanes into the group state.
 fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   agg_li: &[AggSpec],
-  row: &[OwnedDatum],
+  col_li: &[Datum<'_>],
   state: &mut GroupState,
   distinct_key_buf: &mut SmallVec<[u8; 32]>,
-  has_bound: bool,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
-  let shared_col: SmallVec<[Datum<'_>; 32]> = if has_bound {
-    row.iter().map(OwnedDatum::as_datum).collect()
+  let needs_row = agg_li.iter().any(|agg| {
+    agg.arg.as_ref().is_some_and(spec_needs_row)
+      || agg.delim.as_ref().is_some_and(spec_needs_row)
+      || agg.order_li.iter().any(|key| spec_needs_row(&key.expr))
+      || agg.filter.as_ref().is_some_and(Predicate::needs_row)
+  });
+  let row_li: Vec<OwnedDatum> = if needs_row {
+    col_li.iter().copied().map(Datum::into_owned).collect()
   } else {
-    SmallVec::new()
+    Vec::new()
   };
-  let col_slice = shared_col.as_slice();
   for (agg_index, agg) in agg_li.iter().enumerate() {
     if let Some(filter) = &agg.filter {
-      let pass = if has_bound {
-        filter.holds_with_col_li_in(row, col_slice, ctx)?
+      let pass = if filter.needs_row() {
+        filter.matches_in(&row_li, ctx)?
       } else {
-        filter.matches_in(row, ctx)?
+        filter.holds_with_col_li_in(&[], col_li, ctx)?
       };
       if !pass {
         continue;
       }
     }
     if let Some(partial) = agg.partial {
-      feed_partial(state, agg_index, agg.func, row, partial)?;
+      let partial_row: Vec<OwnedDatum> = col_li.iter().copied().map(Datum::into_owned).collect();
+      feed_partial(state, agg_index, agg.func, &partial_row, partial)?;
       continue;
     }
     let is_object = matches!(agg.func, AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg);
     let pair_value = if is_object {
       match &agg.delim {
-        Some(expr) => Some(if has_bound {
-          expr.eval_with_col_li_in(row, col_slice, ctx)?
-        } else {
-          expr.eval_in(row, ctx)?
-        }),
+        Some(expr) => Some(eval_spec(expr, &row_li, col_li, ctx)?),
         None => None,
       }
     } else {
       None
     };
     let value = match &agg.arg {
-      Some(expr) => Some(if has_bound {
-        expr.eval_with_col_li_in(row, col_slice, ctx)?
-      } else {
-        expr.eval_in(row, ctx)?
-      }),
+      Some(expr) => Some(eval_spec(expr, &row_li, col_li, ctx)?),
       None => None,
     };
     if is_object && value.as_ref().is_none_or(OwnedDatum::is_null) {
@@ -219,11 +203,7 @@ fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     } else {
       let mut key_li = Vec::with_capacity(agg.order_li.len());
       for key in &agg.order_li {
-        key_li.push(if has_bound {
-          key.expr.eval_with_col_li_in(row, col_slice, ctx)?
-        } else {
-          key.expr.eval_in(row, ctx)?
-        });
+        key_li.push(eval_spec(&key.expr, &row_li, col_li, ctx)?);
       }
       key_li
     };
@@ -265,11 +245,7 @@ fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
         let Some(fraction_expr) = &agg.delim else {
           return Err(Error::Invalid("percentile requires a fraction argument"));
         };
-        let fraction = if has_bound {
-          fraction_expr.eval_with_col_li_in(row, col_slice, ctx)?
-        } else {
-          fraction_expr.eval_in(row, ctx)?
-        };
+        let fraction = eval_spec(fraction_expr, &row_li, col_li, ctx)?;
         // A SQL `NULL` fraction yields a `NULL` result, not a type error.
         let fraction = if fraction.is_null() {
           None
@@ -280,11 +256,7 @@ fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
       } else if agg.func == AggFunc::StringAgg {
         let delim = match &agg.delim {
           Some(delim_expr) => {
-            let delim_val = if has_bound {
-              delim_expr.eval_with_col_li_in(row, col_slice, ctx)?
-            } else {
-              delim_expr.eval_in(row, ctx)?
-            };
+            let delim_val = eval_spec(delim_expr, &row_li, col_li, ctx)?;
             (!delim_val.is_null()).then(|| datum_text(&delim_val))
           }
           None => return Err(Error::Invalid("string_agg requires a delimiter argument")),
@@ -296,6 +268,26 @@ fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     }
   }
   Ok(())
+}
+
+/// Evaluates one aggregate expression from lanes, or from a row when the bound
+/// expression has no reusable scratch.
+fn eval_spec<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  expr: &ScalarExpr,
+  row: &[OwnedDatum],
+  col_li: &[Datum<'_>],
+  ctx: &ExecContext<D, P, B>,
+) -> Result<OwnedDatum> {
+  if spec_needs_row(expr) {
+    expr.eval_in(row, ctx)
+  } else {
+    expr.eval_with_col_li_in(&[], col_li, ctx)
+  }
+}
+
+/// Whether an aggregate expression must be evaluated against an owning row.
+fn spec_needs_row(expr: &ScalarExpr) -> bool {
+  expr.needs_row()
 }
 
 /// Folds one `(count, sum[, variance])` row into the local merge state.
@@ -399,19 +391,6 @@ fn as_u64(value: &OwnedDatum) -> Option<u64> {
     OwnedDatum::Text(text) => text.parse().ok(),
     _ => None,
   }
-}
-
-fn group_value_li(row: &[OwnedDatum], set: &[usize]) -> Result<Vec<OwnedDatum>> {
-  let mut out = Vec::with_capacity(set.len());
-  for col in set {
-    out.push(
-      row
-        .get(*col)
-        .ok_or(Error::Invalid("group column index is out of range"))?
-        .clone(),
-    );
-  }
-  Ok(out)
 }
 
 /// Evaluates a percentile direct argument that does not read the group row.

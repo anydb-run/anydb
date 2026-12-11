@@ -113,6 +113,18 @@ pub fn canonical_encode_into(
   encode_into_datum(key.as_datum(), ty, out)
 }
 
+/// Appends the canonical encoding of one borrowed key to an inline buffer.
+///
+/// Hash joins and grouping read a column lane directly, so the key is never
+/// copied into an owning datum before it reaches the encoder.
+pub(crate) fn canonical_encode_datum_into(
+  key: Datum<'_>,
+  ty: SqlType,
+  out: &mut SmallVec<[u8; 64]>,
+) -> Option<()> {
+  encode_into_datum(key, ty, out)
+}
+
 fn encode_into_datum(key: Datum<'_>, ty: SqlType, out: &mut impl ByteSink) -> Option<()> {
   match key {
     Datum::Null => return None,

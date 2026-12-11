@@ -6,6 +6,7 @@ impl<B: KvClient> TableScanExec<B> {
     projection: Vec<ColId>,
     out_ty: Vec<SqlType>,
   ) -> Self {
+    let pending = DataChunk::new(out_ty.clone());
     Self {
       store_li: vec![store],
       store_idx: 0,
@@ -25,7 +26,7 @@ impl<B: KvClient> TableScanExec<B> {
       reverse: false,
       limit: UNBOUNDED_SCAN_LIMIT,
       emitted: 0,
-      pending: VecDeque::new(),
+      pending,
       page_cursor: None,
       proj_cache: HashMap::default(),
       row_seq: 0,
@@ -219,7 +220,7 @@ impl<B: KvClient> TableScanExec<B> {
     self.store_idx = 0;
     self.range_idx = 0;
     self.emitted = 0;
-    self.pending.clear();
+    self.pending = DataChunk::new(self.out_ty.clone());
     self.page_cursor = None;
     self.row_seq = 0;
     self.done = false;
@@ -232,11 +233,14 @@ impl<B: KvClient> TableScanExec<B> {
   ) -> Result<Option<DataChunk>> {
     loop {
       ctx.checkpoint().await?;
-      let remaining = self.pending.len();
+      let remaining = self.pending.row_len();
       if remaining >= DEFAULT_CHUNK_ROW_CNT || (remaining > 0 && self.done) {
         let take_cnt = DEFAULT_CHUNK_ROW_CNT.min(remaining);
-        let row_li: Vec<DataRow> = self.pending.drain(..take_cnt).collect();
-        return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?));
+        let head = self
+          .pending
+          .split_off_front(take_cnt)?
+          .ok_or(Error::RowWidth)?;
+        return Ok(Some(head));
       }
       if self.done {
         return Ok(None);
@@ -351,7 +355,7 @@ impl<B: KvClient> TableScanExec<B> {
             row = fresh_row;
           }
           self.emitted = self.emitted.saturating_add(1);
-          self.pending.push_back(row);
+          self.pending.push_owned_li(&row)?;
           if self.emitted >= self.limit as usize {
             hit_limit = true;
             break;
@@ -414,7 +418,7 @@ impl<B: KvClient> TableScanExec<B> {
           self.finish_page(page_cnt, last_key, scan_lim, false);
           for row in hit_li {
             self.emitted = self.emitted.saturating_add(1);
-            self.pending.push_back(row);
+            self.pending.push_owned_li(&row)?;
             if self.emitted >= self.limit as usize {
               self.done = true;
               break;
@@ -486,7 +490,7 @@ impl<B: KvClient> TableScanExec<B> {
             continue;
           }
           self.emitted = self.emitted.saturating_add(1);
-          self.pending.push_back(row);
+          self.pending.push_owned_li(&row)?;
           if self.emitted >= self.limit as usize {
             hit_limit = true;
             break;
@@ -527,7 +531,7 @@ impl<B: KvClient> TableScanExec<B> {
             continue;
           }
           self.emitted = self.emitted.saturating_add(1);
-          self.pending.push_back(row);
+          self.pending.push_owned_li(&row)?;
           if self.emitted >= self.limit as usize {
             hit_limit = true;
             break;
@@ -610,7 +614,7 @@ impl<B: KvClient> TableScanExec<B> {
           continue;
         }
         self.emitted = self.emitted.saturating_add(1);
-        self.pending.push_back(row);
+        self.pending.push_owned_li(&row)?;
         if self.emitted >= self.limit as usize {
           hit_limit = true;
           break;

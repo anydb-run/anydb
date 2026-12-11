@@ -22,30 +22,40 @@ pub(crate) fn finalize_group_agg<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
   for (agg_index, agg) in agg_li.iter().enumerate() {
-    // A `FILTER` that dropped every row never evaluates the direct fraction;
-    // validate an independent fraction here so an out-of-range argument still
-    // fails without disturbing a correlated column fraction.
-    if matches!(agg.func, AggFunc::PercentileCont | AggFunc::PercentileDisc)
-      && state
-        .state_li
-        .get(agg_index)
-        .is_some_and(AggState::percentile_sample_absent)
-    {
-      check_filtered_percentile(agg, ctx)?;
-    }
     let ty = agg_ty_li
       .get(agg_index)
       .copied()
       .unwrap_or(SqlType::Numeric);
-    let value = state
-      .state_li
-      .get(agg_index)
-      .map_or(Ok(OwnedDatum::Null), |slot| {
-        slot.finalize_typed(agg.func, ty, &agg.order_li, agg.within_group_dir)
-      })?;
-    out.push(value);
+    out.push(finalize_group_value(agg, agg_index, state, ty, ctx)?);
   }
   Ok(())
+}
+
+/// Finalizes one aggregate slot of a group without materializing its row.
+fn finalize_group_value<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  agg: &AggSpec,
+  agg_index: usize,
+  state: &GroupState,
+  ty: SqlType,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<OwnedDatum> {
+  // A `FILTER` that dropped every row never evaluates the direct fraction;
+  // validate an independent fraction here so an out-of-range argument still
+  // fails without disturbing a correlated column fraction.
+  if matches!(agg.func, AggFunc::PercentileCont | AggFunc::PercentileDisc)
+    && state
+      .state_li
+      .get(agg_index)
+      .is_some_and(AggState::percentile_sample_absent)
+  {
+    check_filtered_percentile(agg, ctx)?;
+  }
+  state
+    .state_li
+    .get(agg_index)
+    .map_or(Ok(OwnedDatum::Null), |slot| {
+      slot.finalize_typed(agg.func, ty, &agg.order_li, agg.within_group_dir)
+    })
 }
 
 /// One finalized group value together with its aggregate state.
@@ -55,12 +65,31 @@ type GroupValueLi = Vec<(Vec<OwnedDatum>, GroupState)>;
 struct GroupFoldCfg<'a> {
   agg_li: &'a [AggSpec],
   set: &'a [usize],
-  has_bound: bool,
   key_buf: SmallVec<[u8; 32]>,
 }
 
-/// Folds one input row into a group table that outlives a single spill chunk.
+/// One selected row of a column batch.
+struct ChunkRow<'a> {
+  chunk: &'a DataChunk,
+  row: usize,
+}
+
+/// Folds one selected row of a column batch into a group table.
 fn fold_group_state<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  cfg: &mut GroupFoldCfg<'_>,
+  group_map: &mut HashMap<SmallVec<[u8; 32]>, usize>,
+  group_li: &mut GroupValueLi,
+  chunk_row: ChunkRow<'_>,
+  distinct_key_buf: &mut SmallVec<[u8; 32]>,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<()> {
+  let mut col_li = Vec::with_capacity(chunk_row.chunk.col_len());
+  chunk_row.chunk.datum_li_into(chunk_row.row, &mut col_li)?;
+  fold_group_col_li(cfg, group_map, group_li, &col_li, distinct_key_buf, ctx)
+}
+
+/// Folds one owning row, used by the row-based spill reader.
+fn fold_group_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   cfg: &mut GroupFoldCfg<'_>,
   group_map: &mut HashMap<SmallVec<[u8; 32]>, usize>,
   group_li: &mut GroupValueLi,
@@ -68,27 +97,70 @@ fn fold_group_state<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   distinct_key_buf: &mut SmallVec<[u8; 32]>,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
-  encode_row_key_into_small(row, cfg.set, &mut cfg.key_buf)?;
+  let col_li: SmallVec<[Datum<'_>; 32]> = row.iter().map(OwnedDatum::as_datum).collect();
+  fold_group_col_li(cfg, group_map, group_li, &col_li, distinct_key_buf, ctx)
+}
+
+/// Folds one row read as borrowed column lanes.
+fn fold_group_col_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  cfg: &mut GroupFoldCfg<'_>,
+  group_map: &mut HashMap<SmallVec<[u8; 32]>, usize>,
+  group_li: &mut GroupValueLi,
+  col_li: &[Datum<'_>],
+  distinct_key_buf: &mut SmallVec<[u8; 32]>,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<()> {
+  encode_col_key_into_small(col_li, cfg.set, &mut cfg.key_buf)?;
   let index = match group_map.get(cfg.key_buf.as_slice()) {
     Some(&index) => index,
     None => {
       let index = group_li.len();
       group_map.insert(cfg.key_buf.clone(), index);
-      group_li.push((group_value_li(row, cfg.set)?, new_group_state(cfg.agg_li)));
+      group_li.push((group_value_of_col_li(col_li, cfg.set)?, new_group_state(cfg.agg_li)));
       index
     }
   };
   if let Some((_, state)) = group_li.get_mut(index) {
-    feed_group_row_opt(
-      cfg.agg_li,
-      row,
-      state,
-      distinct_key_buf,
-      cfg.has_bound,
-      ctx,
-    )?;
+    feed_group_row_opt(cfg.agg_li, col_li, state, distinct_key_buf, ctx)?;
   }
   Ok(())
+}
+
+/// Encodes the grouping key straight from borrowed column lanes.
+fn encode_col_key_into_small(
+  col_li: &[Datum<'_>],
+  key_col_li: &[usize],
+  out: &mut SmallVec<[u8; 32]>,
+) -> Result<()> {
+  out.clear();
+  let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
+  for col in key_col_li {
+    let value = col_li.get(*col).copied().ok_or(Error::RowWidth)?;
+    raw.clear();
+    if canonical_encode_datum_into(value, SqlType::Unknown, &mut raw).is_none() {
+      // SQL `NULL` contributes no payload; the trailing flag records it.
+      raw.clear();
+    }
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&raw);
+    out.push(u8::from(value.is_null()));
+  }
+  Ok(())
+}
+
+/// Copies the grouped key values out of their lanes.
+fn group_value_of_col_li(col_li: &[Datum<'_>], set: &[usize]) -> Result<Vec<OwnedDatum>> {
+  let mut out = Vec::with_capacity(set.len());
+  for col in set {
+    out.push(
+      col_li
+        .get(*col)
+        .copied()
+        .map(Datum::into_owned)
+        .ok_or(Error::Invalid("group column index is out of range"))?,
+    );
+  }
+  Ok(out)
 }
 
 
@@ -203,11 +275,23 @@ fn group_part_salted(
   Ok(((ihash::hash64(out.as_slice()) ^ salt) % u64::from(AGG_PART_CNT)) as u16)
 }
 
-/// Input rows retained for multiple grouping sets.
+/// Salted partition of one full input row under its grouping set.
+fn group_part_set_salted(
+  row: &[OwnedDatum],
+  set: &[usize],
+  salt: u64,
+  out: &mut SmallVec<[u8; 32]>,
+) -> Result<u16> {
+  out.clear();
+  encode_row_key_into_small(row, set, out)?;
+  Ok(((ihash::hash64(out.as_slice()) ^ salt) % u64::from(AGG_PART_CNT)) as u16)
+}
+
+/// Input batches retained for multiple grouping sets.
 enum InputRows {
-  /// Rows small enough to stay in memory.
-  Memory(Vec<DataRow>),
-  /// Rows written to one spill partition and re-read per grouping set.
+  /// Column batches small enough to stay in memory.
+  Memory(Vec<DataChunk>),
+  /// Batches written to one spill partition and re-read per grouping set.
   Spill(SpillManager<SpillBackend>),
 }
 
@@ -309,8 +393,7 @@ impl<B: KvClient> AggregateExec<B> {
         .cloned()
         .unwrap_or_else(|| self.group_col_li.clone());
       let mut distinct_buf = SmallVec::<[u8; 32]>::new();
-      let has_bound = any_bound_expr(&self.agg_li);
-      let (mut group_li, manager) = self.fold_stream(ctx, &set, &mut distinct_buf, has_bound).await?;
+      let (mut group_li, manager) = self.fold_stream(ctx, &set, &mut distinct_buf).await?;
       if group_li.is_empty() && set.is_empty() {
         let mut state = self.new_state();
         init_empty_percentile(&self.agg_li, &mut state, ctx)?;
@@ -322,7 +405,6 @@ impl<B: KvClient> AggregateExec<B> {
           seed_li: group_li,
           set,
           input_ty: self.input.out_ty().to_vec(),
-          has_bound,
           part: 0,
           part_end: AGG_PART_CNT,
           loaded: false,
@@ -355,7 +437,6 @@ impl<B: KvClient> AggregateExec<B> {
     ctx: &mut ExecContext<D, P, B>,
     set: &[usize],
     distinct_buf: &mut SmallVec<[u8; 32]>,
-    has_bound: bool,
   ) -> Result<(GroupValueLi, Option<SpillManager<SpillBackend>>)> {
     let work_mem = self.work_mem.min(ctx.work_mem).max(1);
     let mut group_map: HashMap<SmallVec<[u8; 32]>, usize> = HashMap::default();
@@ -365,7 +446,6 @@ impl<B: KvClient> AggregateExec<B> {
     let mut fold_cfg = GroupFoldCfg {
       agg_li: &agg_li,
       set,
-      has_bound,
       key_buf: SmallVec::new(),
     };
     while let Some(mut chunk) = next_boxed(&mut self.input, ctx).await? {
@@ -377,12 +457,14 @@ impl<B: KvClient> AggregateExec<B> {
       let row_cnt = chunk.row_len();
       let mut spill_from = None;
       for index in 0..row_cnt {
-        let row = chunk.row(index).ok_or(Error::RowWidth)?;
         fold_group_state(
           &mut fold_cfg,
           &mut group_map,
           &mut group_li,
-          &row,
+          ChunkRow {
+            chunk: &chunk,
+            row: index,
+          },
           distinct_buf,
           ctx,
         )?;
@@ -392,7 +474,7 @@ impl<B: KvClient> AggregateExec<B> {
         }
       }
       if let Some(start) = spill_from {
-        let _ = chunk.split_off_front(start)?;
+        chunk.split_off_front(start)?.ok_or(Error::RowWidth)?;
         let mut next = self.take_spill(ctx)?;
         if !chunk.is_empty() {
           partition_group_chunk(&mut next, set, &chunk, ctx).await?;
@@ -409,8 +491,7 @@ impl<B: KvClient> AggregateExec<B> {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<InputRows> {
     let work_mem = self.work_mem.min(ctx.work_mem).max(1);
-    let input_ty = self.input.out_ty().to_vec();
-    let mut buffer: Vec<DataRow> = Vec::new();
+    let mut buffer: Vec<DataChunk> = Vec::new();
     let mut buffer_byte = 0usize;
     let mut manager: Option<SpillManager<SpillBackend>> = None;
     while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
@@ -419,14 +500,14 @@ impl<B: KvClient> AggregateExec<B> {
         write_raw_chunk(manager, &chunk, ctx).await?;
         continue;
       }
-      for index in 0..chunk.row_len() {
-        let row = chunk.row(index).ok_or(Error::RowWidth)?;
-        buffer_byte = buffer_byte.saturating_add(estimate_group_row_byte(&row, &[]));
-        buffer.push(row);
-      }
+      buffer_byte = buffer_byte.saturating_add(chunk.byte_len());
+      buffer.push(chunk);
       if buffer_byte > work_mem {
         let mut next = self.take_spill(ctx)?;
-        write_raw_run(&mut next, take(&mut buffer), &input_ty, ctx).await?;
+        for chunk in &buffer {
+          write_raw_chunk(&mut next, chunk, ctx).await?;
+        }
+        buffer.clear();
         buffer_byte = 0;
         manager = Some(next);
       }
@@ -451,30 +532,30 @@ impl<B: KvClient> AggregateExec<B> {
       return Ok(AggOut::Empty);
     };
     let work_mem = self.work_mem.min(ctx.work_mem).max(1);
-    let has_bound = any_bound_expr(&self.agg_li);
     let mut distinct_buf = SmallVec::<[u8; 32]>::new();
     let mut group_map: HashMap<SmallVec<[u8; 32]>, usize> = HashMap::default();
     let mut group_li: GroupValueLi = Vec::new();
     let mut fold_cfg = GroupFoldCfg {
       agg_li: &self.agg_li,
       set: &set,
-      has_bound,
       key_buf: SmallVec::new(),
     };
     match input {
-      InputRows::Memory(row_li) => {
-        for row in &row_li {
-          fold_group_state(
-            &mut fold_cfg,
-            &mut group_map,
-            &mut group_li,
-            row,
-            &mut distinct_buf,
-            ctx,
-          )?;
-          ensure_work_mem(group_table_byte(&group_li), work_mem)?;
+      InputRows::Memory(chunk_li) => {
+        for chunk in &chunk_li {
+          for row in 0..chunk.row_len() {
+            fold_group_state(
+              &mut fold_cfg,
+              &mut group_map,
+              &mut group_li,
+              ChunkRow { chunk, row },
+              &mut distinct_buf,
+              ctx,
+            )?;
+            ensure_work_mem(group_table_byte(&group_li), work_mem)?;
+          }
         }
-        self.multi_row = Some(InputRows::Memory(row_li));
+        self.multi_row = Some(InputRows::Memory(chunk_li));
       }
       InputRows::Spill(mut manager) => {
         let input_ty = self.input.out_ty().to_vec();
@@ -482,7 +563,7 @@ impl<B: KvClient> AggregateExec<B> {
         for reader in &mut reader_li {
           while let Some(row) = reader.next_row(ctx).await? {
             ctx.checkpoint().await?;
-            fold_group_state(
+            fold_group_row(
               &mut fold_cfg,
               &mut group_map,
               &mut group_li,
@@ -513,30 +594,34 @@ impl<B: KvClient> AggregateExec<B> {
     new_group_state(&self.agg_li)
   }
 
-  fn build_group_output<D: SqlDialect, P: SysViewHostSpi>(
+  /// Appends one finalized group directly into the output lanes.
+  fn push_group_output<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     set: &[usize],
-    group_value: Vec<OwnedDatum>,
+    group_value: &[OwnedDatum],
     state: &GroupState,
+    out: &mut DataChunk,
     ctx: &ExecContext<D, P, B>,
-  ) -> Result<DataRow> {
-    let mut row = Vec::with_capacity(self.out_ty.len());
-    for col in &self.group_col_li {
-      if set.contains(col) {
+  ) -> Result<()> {
+    for (out_col, col) in self.group_col_li.iter().enumerate() {
+      let value = if set.contains(col) {
         let position = set.iter().position(|item| item == col).unwrap_or(0);
-        row.push(
-          group_value
-            .get(position)
-            .cloned()
-            .unwrap_or(OwnedDatum::Null),
-        );
+        group_value.get(position).map_or(Datum::Null, OwnedDatum::as_datum)
       } else {
-        row.push(OwnedDatum::Null);
-      }
+        Datum::Null
+      };
+      out.push_cell(out_col, value)?;
     }
     let agg_ty_slice = self.out_ty.get(self.group_col_li.len()..).unwrap_or(&[]);
-    finalize_group_agg(&self.agg_li, agg_ty_slice, state, &mut row, ctx)?;
-    Ok(row)
+    for (agg_index, agg) in self.agg_li.iter().enumerate() {
+      let ty = agg_ty_slice
+        .get(agg_index)
+        .copied()
+        .unwrap_or(SqlType::Numeric);
+      let value = finalize_group_value(agg, agg_index, state, ty, ctx)?;
+      out.push_cell(self.group_col_li.len().saturating_add(agg_index), value.as_datum())?;
+    }
+    Ok(())
   }
 
   /// Restarts the input scan and clears the group state.
@@ -573,23 +658,20 @@ impl<B: KvClient> AggregateExec<B> {
           let end = cursor
             .saturating_add(DEFAULT_CHUNK_ROW_CNT)
             .min(group_li.len());
-          let mut col_li: Vec<Vec<OwnedDatum>> = (0..self.out_ty.len())
-            .map(|_| Vec::with_capacity(end.saturating_sub(cursor)))
-            .collect();
+          let row_cnt = end.saturating_sub(cursor);
+          let mut chunk = DataChunk::with_lane_capacity(self.out_ty.clone(), row_cnt);
           for slot in &mut group_li[cursor..end] {
             let value = take(&mut slot.0);
             let state = take(&mut slot.1);
-            let row = self.build_group_output(&set, value, &state, ctx)?;
-            for (col, value) in col_li.iter_mut().zip(row) {
-              col.push(value);
-            }
+            self.push_group_output(&set, &value, &state, &mut chunk, ctx)?;
           }
+          chunk.finish_row_cnt(row_cnt);
           self.output = AggOut::Memory {
             set,
             group_li,
             cursor: end,
           };
-          return Ok(Some(DataChunk::from_column(self.out_ty.clone(), col_li)?));
+          return Ok(Some(chunk));
         }
         AggOut::Spilled(mut out) => match self.spill_next(&mut out, ctx).await? {
           Some(chunk) => {
@@ -614,23 +696,6 @@ async fn write_raw_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   }
   manager
     .write_run(0, chunk, RunFilterKind::None, ctx)
-    .await?;
-  Ok(())
-}
-
-/// Writes raw input rows into partition zero of a spill manager.
-async fn write_raw_run<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
-  manager: &mut SpillManager<SpillBackend>,
-  row_li: Vec<DataRow>,
-  input_ty: &[SqlType],
-  ctx: &mut ExecContext<D, P, B>,
-) -> Result<()> {
-  if row_li.is_empty() {
-    return Ok(());
-  }
-  let chunk = DataChunk::from_row_iter(input_ty.to_vec(), row_li)?;
-  manager
-    .write_run(0, &chunk, RunFilterKind::None, ctx)
     .await?;
   Ok(())
 }

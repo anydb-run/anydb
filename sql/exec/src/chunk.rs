@@ -21,6 +21,9 @@ mod column;
 pub(crate) use column::ColumnVec;
 use column::WORD_BIT;
 
+/// Physical lanes, physical row count and sparse selection of one batch.
+pub(crate) type LaneTake = (Vec<ColumnVec>, usize, Option<Vec<u32>>);
+
 /// Preferred row count of one output batch.
 pub const DEFAULT_CHUNK_ROW_CNT: usize = 1024;
 
@@ -128,13 +131,83 @@ impl DataChunk {
     if col_li.len() != col_ty.len() || col_li.iter().any(|col| col.len() != row_cnt) {
       return Err(Error::RowWidth);
     }
-    let mut chunk = Self::new(col_ty);
+    let mut chunk = Self::with_lane_capacity(col_ty, row_cnt);
     for (lane, value_li) in chunk.col_li.iter_mut().zip(col_li) {
       for value in value_li {
         lane.push_datum(value.as_datum())?;
       }
     }
     chunk.row_cnt = row_cnt;
+    Ok(chunk)
+  }
+
+  /// Assembles a batch from typed lanes produced by an operator.
+  ///
+  /// Every lane must declare the matching output type and hold exactly
+  /// `row_cnt` physical values. A sparse selection is kept as physical row
+  /// indices, so identity projections and filters transfer lanes without
+  /// touching their data.
+  pub(crate) fn from_lane_li(
+    col_ty: Vec<SqlType>,
+    col_li: Vec<ColumnVec>,
+    row_cnt: usize,
+    sel_row_li: Option<Vec<u32>>,
+  ) -> Result<Self> {
+    if col_ty.len() != col_li.len() {
+      return Err(Error::RowWidth);
+    }
+    if col_li
+      .iter()
+      .zip(&col_ty)
+      .any(|(lane, ty)| lane.ty() != *ty || lane.len() != row_cnt)
+    {
+      return Err(Error::Invalid("chunk column type does not match its lane"));
+    }
+    if let Some(row_li) = &sel_row_li
+      && row_li.iter().any(|row| *row as usize >= row_cnt)
+    {
+      return Err(Error::Invalid("chunk selection index is out of range"));
+    }
+    Ok(Self {
+      col_ty,
+      col_li,
+      row_cnt,
+      sel_row_li,
+    })
+  }
+
+  /// Borrows one physical lane.
+  ///
+  /// The lane is indexed by physical row, not by selected row, so callers must
+  /// traverse it through [`Self::sel_row_li`] unless the batch has no
+  /// selection.
+  #[inline]
+  pub(crate) fn lane(&self, col: usize) -> Option<&ColumnVec> {
+    self.col_li.get(col)
+  }
+
+  /// Consumes the batch into its physical lanes, physical row count and
+  /// sparse selection.
+  ///
+  /// The returned lanes are indexed by physical row; use the selection to walk
+  /// the active rows.
+  pub(crate) fn take_lane_li(self) -> LaneTake {
+    (self.col_li, self.row_cnt, self.sel_row_li)
+  }
+
+  /// Creates a batch by appending already owned rows directly into their lanes.
+  ///
+  /// Decoders that inherently produce one owning row at a time use this; it
+  /// avoids a row-major intermediate batch before the values reach the lanes.
+  pub(crate) fn from_owned_row_li(col_ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Result<Self> {
+    if col_ty.is_empty() {
+      return Self::with_row_cnt(col_ty, row_li.len());
+    }
+    let mut chunk = Self::with_lane_capacity(col_ty, row_li.len());
+    for row in &row_li {
+      chunk.push_owned_li(row)?;
+    }
+    chunk.finish_row_cnt(row_li.len());
     Ok(chunk)
   }
 
@@ -174,6 +247,23 @@ impl DataChunk {
     }
     self.col_ty = col_ty;
     Ok(())
+  }
+
+  /// Number of physical rows stored in every lane.
+  ///
+  /// This can exceed [`Self::row_len`] while a sparse selection is active.
+  #[inline]
+  pub const fn physical_row_len(&self) -> usize {
+    self.row_cnt
+  }
+
+  /// Physical indices of the active sparse selection.
+  ///
+  /// Lane accessors index physical rows, so callers walking a lane directly
+  /// must traverse this selection instead of `0..physical_row_len()`.
+  #[inline]
+  pub fn sel_row_li(&self) -> Option<&[u32]> {
+    self.sel_row_li.as_deref()
   }
 
   /// Number of selected rows.
@@ -218,6 +308,43 @@ impl DataChunk {
   pub fn owned(&self, row: usize, col: usize) -> Option<OwnedDatum> {
     let physical = self.physical_row(row)?;
     self.col_li.get(col)?.owned(physical)
+  }
+
+  /// Copies one value by physical row and column.
+  ///
+  /// Operators that iterate physical rows to keep a sparse selection aligned
+  /// use this accessor instead of the selection-aware [`Self::owned`].
+  #[inline]
+  pub(crate) fn physical_owned(&self, physical: usize, col: usize) -> Option<OwnedDatum> {
+    self.col_li.get(col)?.owned(physical)
+  }
+
+  /// Fills `out` with borrowed views of one selected row.
+  ///
+  /// Every value borrows its lane, so evaluating several expressions against
+  /// the same row reuses the lane storage without materializing an owning row.
+  pub(crate) fn datum_li_into<'a>(&'a self, row: usize, out: &mut Vec<Datum<'a>>) -> Result<()> {
+    let physical = self.physical_row(row).ok_or(Error::RowWidth)?;
+    self.physical_datum_li_into(physical, out)
+  }
+
+  /// Fills `out` with borrowed views of one physical row.
+  ///
+  /// Operators that keep a sparse selection must write expression lanes in
+  /// physical order; this accessor bypasses the selection translation.
+  pub(crate) fn physical_datum_li_into<'a>(
+    &'a self,
+    physical: usize,
+    out: &mut Vec<Datum<'a>>,
+  ) -> Result<()> {
+    if physical >= self.row_cnt {
+      return Err(Error::RowWidth);
+    }
+    out.clear();
+    for lane in &self.col_li {
+      out.push(lane.datum(physical).ok_or(Error::RowWidth)?);
+    }
+    Ok(())
   }
 
   /// Renders one selected row into `out`, reusing its capacity.
@@ -318,11 +445,21 @@ impl DataChunk {
       }
     }
     for (target, lane) in self.col_li.iter().zip(&other.col_li) {
+      let mut extra_total = 0usize;
       for row in 0..row_cnt {
         let physical = other.physical_row(row).ok_or(Error::RowWidth)?;
         let value = lane.datum(physical).ok_or(Error::RowWidth)?;
-        target.check_push(value)?;
+        let extra = match value {
+          Datum::Text(text) => text.len(),
+          Datum::Bytea(raw) => raw.len(),
+          Datum::Jsonb(doc) => doc.as_bytes().len(),
+          _ => 0,
+        };
+        extra_total = extra_total.checked_add(extra).ok_or(Error::ChunkOverflow)?;
       }
+      // Validate the whole column against the `u32` offset space before any
+      // value is appended, so a multi-row overflow leaves every lane intact.
+      target.check_push_byte(extra_total)?;
     }
     for (target, lane) in self.col_li.iter_mut().zip(&other.col_li) {
       for row in 0..row_cnt {
@@ -527,24 +664,37 @@ impl DataChunk {
   }
 
   /// Borrows the contiguous `int8` values of one physical column.
+  ///
+  /// The slice is indexed by physical row: iterate it through
+  /// [`Self::sel_row_li`] and never assume the selected rows are contiguous.
   #[inline]
   pub fn i64_lane(&self, col: usize) -> Option<&[i64]> {
     self.col_li.get(col)?.i64_lane()
   }
 
   /// Borrows the byte payload of one physical variable-width column.
+  ///
+  /// The payload is indexed by physical row through
+  /// [`Self::byte_off_li`]; walk the rows through [`Self::sel_row_li`] so no
+  /// unselected payload is read.
   #[inline]
   pub fn byte_buf(&self, col: usize) -> Option<&[u8]> {
     self.col_li.get(col)?.byte_buf()
   }
 
   /// Borrows the offset table of one physical variable-width column.
+  ///
+  /// The table has one more entry than physical rows, so only rows admitted by
+  /// [`Self::sel_row_li`] are valid values.
   #[inline]
   pub fn byte_off_li(&self, col: usize) -> Option<&[u32]> {
     self.col_li.get(col)?.byte_off_li()
   }
 
   /// Borrows the null bitmap words of one physical column.
+  ///
+  /// The bitmap is indexed by physical row; traverse it with
+  /// [`Self::sel_row_li`] to avoid reading unselected null bits.
   #[inline]
   pub fn null_word_li(&self, col: usize) -> Option<&[u64]> {
     self.col_li.get(col)?.null_word_li()

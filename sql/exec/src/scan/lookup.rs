@@ -480,25 +480,28 @@ impl<B: KvClient> IndexLookUpExec<B> {
           .await?
           .map_err(Error::Store)?
       };
-      let mut row_li = Vec::with_capacity(value_li.len());
+      let mut chunk = DataChunk::with_lane_capacity(self.out_ty.clone(), value_li.len());
+      let mut row_cnt = 0usize;
       for row in value_li.into_iter().flatten() {
         if let Some(residual) = &self.residual
           && !residual.matches_in(&row, ctx)?
         {
           continue;
         }
-        row_li.push(row);
+        chunk.push_owned_li(&row)?;
+        row_cnt = row_cnt.saturating_add(1);
         if let Some(limit) = self.limit
-          && self.emitted.saturating_add(row_li.len()) >= limit as usize
+          && self.emitted.saturating_add(row_cnt) >= limit as usize
         {
           break;
         }
       }
-      if row_li.is_empty() {
+      if row_cnt == 0 {
         continue;
       }
-      self.emitted = self.emitted.saturating_add(row_li.len());
-      return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?));
+      chunk.finish_row_cnt(row_cnt);
+      self.emitted = self.emitted.saturating_add(row_cnt);
+      return Ok(Some(chunk));
     }
   }
 

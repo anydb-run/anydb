@@ -19,7 +19,6 @@ struct SpillOut {
   seed_li: GroupValueLi,
   set: Vec<usize>,
   input_ty: Vec<SqlType>,
-  has_bound: bool,
   part: u16,
   /// One past the highest partition this stage owns.
   part_end: u16,
@@ -67,7 +66,6 @@ impl<B: KvClient> AggregateExec<B> {
     let mut fold_cfg = GroupFoldCfg {
       agg_li: &self.agg_li,
       set: &out.set,
-      has_bound: out.has_bound,
       key_buf: SmallVec::new(),
     };
     let mut distinct_buf = SmallVec::<[u8; 32]>::new();
@@ -75,7 +73,7 @@ impl<B: KvClient> AggregateExec<B> {
     for reader in &mut reader_li {
       while let Some(row) = reader.next_row(ctx).await? {
         ctx.checkpoint().await?;
-        fold_group_state(
+        fold_group_row(
           &mut fold_cfg,
           &mut group_map,
           &mut group_li,
@@ -121,7 +119,6 @@ impl<B: KvClient> AggregateExec<B> {
       .wrapping_mul(0x9e37_79b9_7f4a_7c15)
       .wrapping_add(u64::from(out.depth).saturating_add(1));
     let mut manager = out.manager.fresh().ok_or(Error::WorkMemExceeded)?;
-    let dense: Vec<usize> = (0..out.set.len()).collect();
     let mut key_buf = SmallVec::<[u8; 32]>::new();
     let mut buf_li: Vec<Vec<DataRow>> = (0..usize::from(SUB_PART_CNT))
       .map(|_| Vec::new())
@@ -133,7 +130,7 @@ impl<B: KvClient> AggregateExec<B> {
     for reader in &mut reader_li {
       while let Some(row) = reader.next_row(ctx).await? {
         ctx.checkpoint().await?;
-        let part = usize::from(group_part_salted(&row, &dense, salt, &mut key_buf)?);
+        let part = usize::from(group_part_set_salted(&row, &out.set, salt, &mut key_buf)?);
         if let Some(buffer) = buf_li.get_mut(part) {
           buffer.push(row);
           if buffer.len() >= SUB_FLUSH_ROW_CNT {
@@ -153,7 +150,6 @@ impl<B: KvClient> AggregateExec<B> {
       seed_li,
       set: out.set.clone(),
       input_ty: out.input_ty.clone(),
-      has_bound: out.has_bound,
       part: 0,
       part_end: SUB_PART_CNT,
       loaded: false,
@@ -209,19 +205,16 @@ impl<B: KvClient> AggregateExec<B> {
       .cursor
       .saturating_add(DEFAULT_CHUNK_ROW_CNT)
       .min(out.group_li.len());
-    let mut col_li: Vec<Vec<OwnedDatum>> = (0..self.out_ty.len())
-      .map(|_| Vec::with_capacity(end.saturating_sub(out.cursor)))
-      .collect();
+    let row_cnt = end.saturating_sub(out.cursor);
+    let mut chunk = DataChunk::with_lane_capacity(self.out_ty.clone(), row_cnt);
     for slot in &mut out.group_li[out.cursor..end] {
       let value = take(&mut slot.0);
       let state = take(&mut slot.1);
-      let row = self.build_group_output(&out.set, value, &state, ctx)?;
-      for (col, value) in col_li.iter_mut().zip(row) {
-        col.push(value);
-      }
+      self.push_group_output(&out.set, &value, &state, &mut chunk, ctx)?;
     }
+    chunk.finish_row_cnt(row_cnt);
     out.cursor = end;
-    DataChunk::from_column(self.out_ty.clone(), col_li)
+    Ok(chunk)
   }
 }
 
@@ -240,7 +233,7 @@ async fn flush_sub_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     buffer.clear();
     return Ok(());
   };
-  let chunk = DataChunk::from_row_iter(input_ty.to_vec(), take(buffer))?;
+  let chunk = DataChunk::from_owned_row_li(input_ty.to_vec(), take(buffer))?;
   manager
     .write_run(part, &chunk, RunFilterKind::None, ctx)
     .await?;

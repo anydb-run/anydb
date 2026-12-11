@@ -24,7 +24,8 @@ impl<B: KvClient> HashJoinExec<B> {
       residual: None,
       collation_is_binary: true,
       work_mem: 64 * 1024 * 1024,
-      build_row_li: Vec::new(),
+      build_chunk_li: Vec::new(),
+      build_handle_li: Vec::new(),
       bucket_head: HashMap::default(),
       bucket_next: Vec::new(),
       filter: None,
@@ -83,7 +84,7 @@ impl<B: KvClient> HashJoinExec<B> {
       if grace_build.is_none() {
         if build_byte.saturating_add(incoming_byte) <= work_mem {
           build_byte = build_byte.saturating_add(incoming_byte);
-          self.absorb_build(chunk_row_iter(&chunk), ctx)?;
+          self.absorb_build(chunk, ctx)?;
           continue;
         }
         let mut manager = match self.spill.take() {
@@ -91,16 +92,15 @@ impl<B: KvClient> HashJoinExec<B> {
           None => context_spill(ctx)?,
         };
         manager = manager.with_collation_is_binary(self.collation_is_binary);
-        let accumulated = take(&mut self.build_row_li);
+        let accumulated_li = take(&mut self.build_chunk_li);
         // Drop the partial in-memory bucket map before Grace partitioning.
         self.bucket_head.clear();
         self.bucket_next.clear();
         self.null_build_idx_li.clear();
-        let accumulated_chunk =
-          DataChunk::from_row_iter(self.build.schema().to_vec(), accumulated)?;
-        self
-          .partition_build(&mut manager, &accumulated_chunk, ctx)
-          .await?;
+        self.build_handle_li.clear();
+        for accumulated in &accumulated_li {
+          self.partition_build(&mut manager, accumulated, ctx).await?;
+        }
         self.partition_build(&mut manager, &chunk, ctx).await?;
         grace_build = Some(manager);
         continue;
@@ -115,41 +115,44 @@ impl<B: KvClient> HashJoinExec<B> {
       self.initialized = true;
       return Ok(());
     }
-    let key_li: Vec<OwnedDatum> = self
-      .build_row_li
-      .iter()
-      .filter_map(|row| {
-        self
-          .build_key_li
-          .first()
-          .and_then(|key| key.eval_in(row, ctx).ok())
-          .filter(|value| !value.is_null())
-      })
-      .collect();
+    let mut key_li = Vec::with_capacity(self.build_handle_li.len());
+    if let Some(key) = self.build_key_li.first() {
+      for handle in &self.build_handle_li {
+        let chunk = self
+          .build_chunk_li
+          .get(handle.chunk as usize)
+          .ok_or(Error::RowWidth)?;
+        let value = match key {
+          ScalarExpr::Col(col) => chunk.owned(handle.row as usize, *col),
+          _ => Some(key.eval_in(&owned_row(chunk, handle.row as usize)?, ctx)?),
+        };
+        if let Some(value) = value.filter(|value| !value.is_null()) {
+          key_li.push(value);
+        }
+      }
+    }
     self.filter = Some(Box::new(RuntimeFilter::build_with_null(
       &key_li,
       self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown),
       self.collation_is_binary,
       self.build_has_null,
     )?));
-    self.matched = vec![false; self.build_row_li.len()];
+    self.matched = vec![false; self.build_handle_li.len()];
     self.initialized = true;
     Ok(())
   }
 
-  /// Absorbs build rows into the exact in-memory bucket map using intrusive flat chains.
-  fn absorb_build<D: SqlDialect, P: SysViewHostSpi, I>(
+  /// Absorbs one build batch into the exact in-memory bucket map.
+  fn absorb_build<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    rows: I,
+    chunk: DataChunk,
     ctx: &ExecContext<D, P, B>,
-  ) -> Result<()>
-  where
-    I: IntoIterator<Item = Result<DataRow>>,
-  {
-    for row in rows {
-      let row = row?;
-      let idx = u32::try_from(self.build_row_li.len()).map_err(|_| Error::WorkMemExceeded)?;
-      let hash = self.hash_of(&row, &self.build_key_li, ctx)?;
+  ) -> Result<()> {
+    let chunk_idx =
+      u32::try_from(self.build_chunk_li.len()).map_err(|_| Error::WorkMemExceeded)?;
+    for row in 0..chunk.row_len() {
+      let idx = u32::try_from(self.build_handle_li.len()).map_err(|_| Error::WorkMemExceeded)?;
+      let hash = self.hash_of_chunk(&chunk, row, &self.build_key_li, ctx)?;
       match hash {
         Some(hash) => {
           push_hash_chain(&mut self.bucket_head, &mut self.bucket_next, hash, idx);
@@ -160,12 +163,16 @@ impl<B: KvClient> HashJoinExec<B> {
           self.bucket_next.push(EMPTY_CHAIN);
         }
       }
-      self.build_row_li.push(row);
+      self.build_handle_li.push(RowHandle {
+        chunk: chunk_idx,
+        row: u32::try_from(row).map_err(|_| Error::WorkMemExceeded)?,
+      });
     }
+    self.build_chunk_li.push(chunk);
     Ok(())
   }
 
-  /// Writes build rows into their Grace partition.
+  /// Writes one build batch into its Grace partitions.
   async fn partition_build<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
@@ -173,10 +180,8 @@ impl<B: KvClient> HashJoinExec<B> {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
-    let mut row = vec![OwnedDatum::Null; chunk.col_len()];
     for index in 0..chunk.row_len() {
-      fill_chunk_row(chunk, index, &mut row);
-      let part = match self.hash_of(&row, &self.build_key_li, ctx)? {
+      let part = match self.hash_of_chunk(chunk, index, &self.build_key_li, ctx)? {
         Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
         None => {
           self.build_has_null = true;
@@ -214,10 +219,8 @@ impl<B: KvClient> HashJoinExec<B> {
     while let Some(chunk) = next_boxed(&mut self.probe, ctx).await? {
       ctx.checkpoint().await?;
       let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
-      let mut row = vec![OwnedDatum::Null; chunk.col_len()];
       for index in 0..chunk.row_len() {
-        fill_chunk_row(&chunk, index, &mut row);
-        let part = match self.hash_of(&row, &self.probe_key_li, ctx)? {
+        let part = match self.hash_of_chunk(&chunk, index, &self.probe_key_li, ctx)? {
           Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
           None => GRACE_NULL_PART,
         };
@@ -240,6 +243,58 @@ impl<B: KvClient> HashJoinExec<B> {
     }
     self.grace_state.grace_probe_spill = Some(probe_spill);
     Ok(())
+  }
+
+  /// Evaluates the join key of one selected row directly from its lanes.
+  fn hash_of_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    chunk: &DataChunk,
+    row: usize,
+    key_li: &[ScalarExpr],
+    ctx: &ExecContext<D, P, B>,
+  ) -> Result<Option<u64>> {
+    let mut out: SmallVec<[u8; 64]> = SmallVec::new();
+    if !self.encode_key_chunk(chunk, row, key_li, ctx, &mut out)? {
+      return Ok(None);
+    }
+    Ok(Some(ihash::hash64(&out)))
+  }
+
+  /// Encodes one join key from the column lanes into `out`.
+  fn encode_key_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    chunk: &DataChunk,
+    row: usize,
+    key_li: &[ScalarExpr],
+    ctx: &ExecContext<D, P, B>,
+    out: &mut SmallVec<[u8; 64]>,
+  ) -> Result<bool> {
+    let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
+    let mut row_buf: Option<DataRow> = None;
+    for (idx, key) in key_li.iter().enumerate() {
+      let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
+      raw.clear();
+      match key {
+        ScalarExpr::Col(col) => {
+          let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
+          if canonical_encode_datum_into(value, key_ty, &mut raw).is_none() {
+            return Ok(false);
+          }
+        }
+        _ => {
+          if row_buf.is_none() {
+            row_buf = Some(owned_row(chunk, row)?);
+          }
+          let value = key.eval_in(row_buf.as_ref().ok_or(Error::RowWidth)?, ctx)?;
+          if canonical_encode_into(&value, key_ty, &mut raw).is_none() {
+            return Ok(false);
+          }
+        }
+      }
+      out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+      out.extend_from_slice(&raw);
+    }
+    Ok(true)
   }
 
   fn hash_of<D: SqlDialect, P: SysViewHostSpi>(
@@ -268,7 +323,8 @@ impl<B: KvClient> HashJoinExec<B> {
   pub fn reset(&mut self) -> Result<()> {
     self.build.reset()?;
     self.probe.reset()?;
-    self.build_row_li.clear();
+    self.build_chunk_li.clear();
+    self.build_handle_li.clear();
     self.bucket_head.clear();
     self.bucket_next.clear();
     self.filter = None;
@@ -293,19 +349,28 @@ impl<B: KvClient> HashJoinExec<B> {
     }
     while let Some(chunk) = next_boxed(&mut self.probe, ctx).await? {
       ctx.checkpoint().await?;
-      let mut out: Vec<Vec<OwnedDatum>> = (0..self.out_ty.len()).map(|_| Vec::new()).collect();
-      for row_index in 0..chunk.row_len() {
-        let probe_row = chunk.row(row_index).ok_or(Error::RowWidth)?;
-        let hash = self.hash_of(&probe_row, &self.probe_key_li, ctx)?;
+      let mut out = DataChunk::with_lane_capacity(self.out_ty.clone(), chunk.row_len());
+      let mut out_row_cnt = 0usize;
+      for probe_row in 0..chunk.row_len() {
+        let hash = self.hash_of_chunk(&chunk, probe_row, &self.probe_key_li, ctx)?;
         let Some(hash) = hash else {
           let null_ok = self.kind != JoinKind::AntiNullAware
-            || !self.anti_probe_excluded(&probe_row, ctx)?;
+            || !self.anti_probe_excluded_chunk(&chunk, probe_row, ctx)?;
           match self.kind {
-            JoinKind::Left | JoinKind::Full => push_column_row(&mut out, self.join_row(&probe_row, None)),
-            JoinKind::Anti => push_column_row(&mut out, probe_row),
+            JoinKind::Left | JoinKind::Full => {
+              self.push_joined(&mut out, &chunk, probe_row, None)?;
+              out_row_cnt = out_row_cnt.saturating_add(1);
+            }
+            JoinKind::Anti => {
+              self.push_probe_only(&mut out, &chunk, probe_row)?;
+              out_row_cnt = out_row_cnt.saturating_add(1);
+            }
             // A multi-column `NOT IN` probe with a `NULL` key still passes when
             // every build row has a definitely unequal non-null column.
-            JoinKind::AntiNullAware if null_ok => push_column_row(&mut out, probe_row),
+            JoinKind::AntiNullAware if null_ok => {
+              self.push_probe_only(&mut out, &chunk, probe_row)?;
+              out_row_cnt = out_row_cnt.saturating_add(1);
+            }
             _ => {}
           }
           continue;
@@ -314,14 +379,21 @@ impl<B: KvClient> HashJoinExec<B> {
           && !(self.kind == JoinKind::AntiNullAware && filter.forbids_anti_shortcut())
         {
           let probe_key = match self.probe_key_li.first() {
-            Some(key) => key.eval_in(&probe_row, ctx)?,
+            Some(ScalarExpr::Col(col)) => chunk.owned(probe_row, *col).unwrap_or(OwnedDatum::Null),
+            Some(key) => key.eval_in(&owned_row(&chunk, probe_row)?, ctx)?,
             None => OwnedDatum::Null,
           };
           let key0_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
           if !filter.may_contain(&probe_key, key0_ty) {
             match self.kind {
-              JoinKind::Left | JoinKind::Full => push_column_row(&mut out, self.join_row(&probe_row, None)),
-              JoinKind::Anti | JoinKind::AntiNullAware => push_column_row(&mut out, probe_row),
+              JoinKind::Left | JoinKind::Full => {
+                self.push_joined(&mut out, &chunk, probe_row, None)?;
+                out_row_cnt = out_row_cnt.saturating_add(1);
+              }
+              JoinKind::Anti | JoinKind::AntiNullAware => {
+                self.push_probe_only(&mut out, &chunk, probe_row)?;
+                out_row_cnt = out_row_cnt.saturating_add(1);
+              }
               _ => {}
             }
             continue;
@@ -332,17 +404,22 @@ impl<B: KvClient> HashJoinExec<B> {
           while cursor != EMPTY_CHAIN {
             let index = cursor as usize;
             cursor = self.bucket_next.get(index).copied().unwrap_or(EMPTY_CHAIN);
-            let Some(build_row) = self.build_row_li.get(index) else {
+            let Some(handle) = self.build_handle_li.get(index).copied() else {
               continue;
             };
-            if !self.key_eq(&probe_row, build_row, ctx)? {
+            let build_chunk = self
+              .build_chunk_li
+              .get(handle.chunk as usize)
+              .ok_or(Error::RowWidth)?;
+            let build_row = handle.row as usize;
+            if !self.key_eq_chunk(&chunk, probe_row, build_chunk, build_row, ctx)? {
               continue;
             }
-            let joined = self.join_row(&probe_row, Some(build_row));
-            if let Some(residual) = &self.residual
-              && !residual.matches_in(&joined, ctx)?
-            {
-              continue;
+            if let Some(residual) = &self.residual {
+              let joined = self.joined_row(&chunk, probe_row, build_chunk, build_row)?;
+              if !residual.matches_in(&joined, ctx)? {
+                continue;
+              }
             }
             found = true;
             if let Some(slot) = self.matched.get_mut(index) {
@@ -354,55 +431,156 @@ impl<B: KvClient> HashJoinExec<B> {
             ) {
               break;
             }
-            push_column_row(&mut out, joined);
+            self.push_joined(
+              &mut out,
+              &chunk,
+              probe_row,
+              Some((build_chunk, build_row)),
+            )?;
+            out_row_cnt = out_row_cnt.saturating_add(1);
           }
         }
         match self.kind {
-          JoinKind::Semi if found => push_column_row(&mut out, probe_row),
-          JoinKind::Anti if !found => push_column_row(&mut out, probe_row),
+          JoinKind::Semi if found => {
+            self.push_probe_only(&mut out, &chunk, probe_row)?;
+            out_row_cnt = out_row_cnt.saturating_add(1);
+          }
+          JoinKind::Anti if !found => {
+            self.push_probe_only(&mut out, &chunk, probe_row)?;
+            out_row_cnt = out_row_cnt.saturating_add(1);
+          }
           JoinKind::AntiNullAware if !found => {
-            if !self.null_conflict_build(&probe_row, ctx)? {
-              push_column_row(&mut out, probe_row);
+            if !self.null_conflict_chunk(&chunk, probe_row, ctx)? {
+              self.push_probe_only(&mut out, &chunk, probe_row)?;
+              out_row_cnt = out_row_cnt.saturating_add(1);
             }
           }
           JoinKind::Left | JoinKind::Full if !found => {
-            push_column_row(&mut out, self.join_row(&probe_row, None));
+            self.push_joined(&mut out, &chunk, probe_row, None)?;
+            out_row_cnt = out_row_cnt.saturating_add(1);
           }
           _ => {}
         }
       }
-      if out.first().is_some_and(|col| !col.is_empty()) {
-        return Ok(Some(DataChunk::from_column(self.out_ty.clone(), out)?));
+      if out_row_cnt != 0 {
+        out.finish_row_cnt(out_row_cnt);
+        return Ok(Some(out));
       }
     }
     if matches!(self.kind, JoinKind::Right | JoinKind::Full) && !self.emitted_unmatched {
       self.emitted_unmatched = true;
-      let mut out: Vec<Vec<OwnedDatum>> =
-        (0..self.out_ty.len()).map(|_| Vec::new()).collect();
-      for (index, row) in self.build_row_li.iter().enumerate() {
-        if !self.matched.get(index).copied().unwrap_or(false) {
-          let mut joined = vec![OwnedDatum::Null; self.probe_width];
-          joined.extend(row.iter().cloned());
-          push_column_row(&mut out, joined);
+      let mut out = DataChunk::with_lane_capacity(self.out_ty.clone(), self.build_handle_li.len());
+      let mut out_row_cnt = 0usize;
+      for (index, handle) in self.build_handle_li.iter().copied().enumerate() {
+        if self.matched.get(index).copied().unwrap_or(false) {
+          continue;
         }
+        let build_chunk = self
+          .build_chunk_li
+          .get(handle.chunk as usize)
+          .ok_or(Error::RowWidth)?;
+        self.push_unmatched_build(&mut out, build_chunk, handle.row as usize)?;
+        out_row_cnt = out_row_cnt.saturating_add(1);
       }
-      if out.first().is_some_and(|col| !col.is_empty()) {
-        return Ok(Some(DataChunk::from_column(self.out_ty.clone(), out)?));
+      if out_row_cnt != 0 {
+        out.finish_row_cnt(out_row_cnt);
+        return Ok(Some(out));
       }
     }
     Ok(None)
   }
 
-  fn join_row(&self, probe_row: &[OwnedDatum], build_row: Option<&DataRow>) -> DataRow {
-    // One allocation for both sides; `to_vec` followed by `extend` would
-    // reallocate whenever the probe row's exact capacity is exceeded.
-    let mut out = Vec::with_capacity(probe_row.len().saturating_add(self.build_width));
-    out.extend_from_slice(probe_row);
-    match build_row {
-      Some(row) => out.extend(row.iter().cloned()),
-      None => out.extend(repeat_n(OwnedDatum::Null, self.build_width)),
+  /// Appends one probe row followed by the optional build row.
+  fn push_joined(
+    &self,
+    out: &mut DataChunk,
+    probe_chunk: &DataChunk,
+    probe_row: usize,
+    build: Option<(&DataChunk, usize)>,
+  ) -> Result<()> {
+    for col in 0..self.probe_width {
+      let value = probe_chunk.datum(probe_row, col).ok_or(Error::RowWidth)?;
+      out.push_cell(col, value)?;
     }
-    out
+    for col in 0..self.build_width {
+      let value = match build {
+        Some((chunk, row)) => chunk.datum(row, col).ok_or(Error::RowWidth)?,
+        None => Datum::Null,
+      };
+      out.push_cell(self.probe_width.saturating_add(col), value)?;
+    }
+    Ok(())
+  }
+
+  /// Appends a probe-only row of a semi or anti join.
+  fn push_probe_only(
+    &self,
+    out: &mut DataChunk,
+    probe_chunk: &DataChunk,
+    probe_row: usize,
+  ) -> Result<()> {
+    for col in 0..self.out_ty.len() {
+      let value = probe_chunk.datum(probe_row, col).ok_or(Error::RowWidth)?;
+      out.push_cell(col, value)?;
+    }
+    Ok(())
+  }
+
+  /// Appends an unmatched build row padded with `NULL` probe columns.
+  fn push_unmatched_build(
+    &self,
+    out: &mut DataChunk,
+    build_chunk: &DataChunk,
+    build_row: usize,
+  ) -> Result<()> {
+    for col in 0..self.probe_width {
+      out.push_cell(col, Datum::Null)?;
+    }
+    for col in 0..self.build_width {
+      let value = build_chunk.datum(build_row, col).ok_or(Error::RowWidth)?;
+      out.push_cell(self.probe_width.saturating_add(col), value)?;
+    }
+    Ok(())
+  }
+
+  /// Materializes one `probe || build` row only for a residual predicate.
+  fn joined_row(
+    &self,
+    probe_chunk: &DataChunk,
+    probe_row: usize,
+    build_chunk: &DataChunk,
+    build_row: usize,
+  ) -> Result<DataRow> {
+    let mut out = Vec::with_capacity(self.probe_width.saturating_add(self.build_width));
+    for col in 0..self.probe_width {
+      out.push(probe_chunk.owned(probe_row, col).ok_or(Error::RowWidth)?);
+    }
+    for col in 0..self.build_width {
+      out.push(build_chunk.owned(build_row, col).ok_or(Error::RowWidth)?);
+    }
+    Ok(out)
+  }
+
+  /// Whether two join keys read from their lanes are exactly equal.
+  ///
+  /// The hash is a lossy bucket selector, so equality compares the evaluated
+  /// values instead of their canonical hash encoding.
+  fn key_eq_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    probe_chunk: &DataChunk,
+    probe_row: usize,
+    build_chunk: &DataChunk,
+    build_row: usize,
+    ctx: &ExecContext<D, P, B>,
+  ) -> Result<bool> {
+    for (probe_key, build_key) in self.probe_key_li.iter().zip(&self.build_key_li) {
+      let left = eval_key_chunk(probe_chunk, probe_row, probe_key, ctx)?;
+      let right = eval_key_chunk(build_chunk, build_row, build_key, ctx)?;
+      if left.is_null() || right.is_null() || cmp_datum(&left, &right) != Ordering::Equal {
+        return Ok(false);
+      }
+    }
+    Ok(true)
   }
 
   /// Whether a `NOT IN` probe is UNKNOWN against one build row.
@@ -429,29 +607,62 @@ impl<B: KvClient> HashJoinExec<B> {
   /// A probe passes only when every build row has at least one non-null
   /// column pair that differs; any row comparison that is TRUE or UNKNOWN
   /// excludes it.
-  fn anti_probe_excluded<D: SqlDialect, P: SysViewHostSpi>(
+  fn anti_probe_excluded_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &self,
-    probe_row: &[OwnedDatum],
+    probe_chunk: &DataChunk,
+    probe_row: usize,
     ctx: &ExecContext<D, P, B>,
   ) -> Result<bool> {
-    for build_row in &self.build_row_li {
-      if self.null_unknown(probe_row, build_row, ctx)? {
+    let probe = owned_row(probe_chunk, probe_row)?;
+    for handle in &self.build_handle_li {
+      let build_chunk = self
+        .build_chunk_li
+        .get(handle.chunk as usize)
+        .ok_or(Error::RowWidth)?;
+      let build = owned_row(build_chunk, handle.row as usize)?;
+      if self.null_unknown(&probe, &build, ctx)? {
         return Ok(true);
       }
     }
     Ok(false)
   }
 
-  /// Whether any resident `NULL`-key build row makes `probe_row` UNKNOWN.
-  fn null_conflict_build<D: SqlDialect, P: SysViewHostSpi>(&self, probe_row: &[OwnedDatum], ctx: &ExecContext<D, P, B>) -> Result<bool> {
+  /// Whether any resident `NULL`-key build row makes the probe UNKNOWN.
+  fn null_conflict_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    probe_chunk: &DataChunk,
+    probe_row: usize,
+    ctx: &ExecContext<D, P, B>,
+  ) -> Result<bool> {
+    if self.null_build_idx_li.is_empty() {
+      return Ok(false);
+    }
+    let probe = owned_row(probe_chunk, probe_row)?;
     for index in &self.null_build_idx_li {
-      if let Some(build_row) = self.build_row_li.get(*index as usize)
-        && self.null_unknown(probe_row, build_row, ctx)?
-      {
+      let Some(handle) = self.build_handle_li.get(*index as usize) else {
+        continue;
+      };
+      let build_chunk = self
+        .build_chunk_li
+        .get(handle.chunk as usize)
+        .ok_or(Error::RowWidth)?;
+      let build = owned_row(build_chunk, handle.row as usize)?;
+      if self.null_unknown(&probe, &build, ctx)? {
         return Ok(true);
       }
     }
     Ok(false)
+  }
+
+  /// Materializes one joined row for the row-based Grace spill path.
+  fn join_row(&self, probe_row: &[OwnedDatum], build_row: Option<&DataRow>) -> DataRow {
+    let mut out = Vec::with_capacity(probe_row.len().saturating_add(self.build_width));
+    out.extend_from_slice(probe_row);
+    match build_row {
+      Some(row) => out.extend(row.iter().cloned()),
+      None => out.extend(repeat_n(OwnedDatum::Null, self.build_width)),
+    }
+    out
   }
 
   fn key_eq<D: SqlDialect, P: SysViewHostSpi>(
@@ -468,13 +679,6 @@ impl<B: KvClient> HashJoinExec<B> {
       }
     }
     Ok(true)
-  }
-}
-
-/// Appends one materialized row into a column-major output batch.
-fn push_column_row(out: &mut [Vec<OwnedDatum>], row: DataRow) {
-  for (col, value) in out.iter_mut().zip(row) {
-    col.push(value);
   }
 }
 
@@ -499,16 +703,26 @@ fn push_hash_chain(head: &mut HashMap<u64, (u32, u32)>, next: &mut Vec<u32>, has
   }
 }
 
-/// Copies one live row of `chunk` into `row`.
-fn fill_chunk_row(chunk: &DataChunk, index: usize, row: &mut [OwnedDatum]) {
-  for (col, slot) in row.iter_mut().enumerate() {
-    *slot = chunk.owned(index, col).unwrap_or(OwnedDatum::Null);
+/// Evaluates one join key of a selected row.
+fn eval_key_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  chunk: &DataChunk,
+  row: usize,
+  key: &ScalarExpr,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<OwnedDatum> {
+  match key {
+    ScalarExpr::Col(col) => chunk.owned(row, *col).ok_or(Error::RowWidth),
+    _ => key.eval_in(&owned_row(chunk, row)?, ctx),
   }
 }
 
-/// Streams the live rows of one column batch without materializing it whole.
-fn chunk_row_iter(chunk: &DataChunk) -> impl Iterator<Item = Result<DataRow>> + '_ {
-  (0..chunk.row_len()).map(move |index| chunk.row(index).ok_or(Error::RowWidth))
+/// Materializes one owning row only for an expression that cannot read lanes.
+fn owned_row(chunk: &DataChunk, row: usize) -> Result<DataRow> {
+  let mut out = Vec::with_capacity(chunk.col_len());
+  for col in 0..chunk.col_len() {
+    out.push(chunk.owned(row, col).ok_or(Error::RowWidth)?);
+  }
+  Ok(out)
 }
 
 /// Heap bytes retained by one column batch.

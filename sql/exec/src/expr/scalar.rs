@@ -135,6 +135,9 @@ impl ScalarExpr {
   }
 
   /// Evaluates reusing a column view under an explicit environment.
+  ///
+  /// `col_li` borrows one column lane per input slot, so a columnar operator
+  /// evaluates a whole expression without materializing an owning row.
   pub fn eval_with_col_li_env<'a, P: SysViewHostSpi>(
     &self,
     row: &'a [OwnedDatum],
@@ -142,22 +145,48 @@ impl ScalarExpr {
     env: EvalEnv<'a, P>,
   ) -> Result<OwnedDatum> {
     match self {
+      Self::Const(value) => Ok(value.clone()),
+      Self::Col(col) => col_li
+        .get(*col)
+        .copied()
+        .map(Datum::into_owned)
+        .ok_or(Error::UnresolvedSlot("column")),
       Self::Bound { plan, expr, slot } => {
-        if let Some(scratch) = &slot.scratch {
-          let plan_ref = PlanIr::as_ref(plan);
-          let mut scratch = scratch.borrow_mut();
-          return eval_expr_with_col_li_env(
-            &plan_ref,
-            *expr,
-            row,
-            col_li,
-            &mut scratch,
-            EvalInput::new(slot, env),
-          );
-        }
-        self.eval_at_offset(row, 0, env)
+        let Some(scratch) = &slot.scratch else {
+          return self.eval_at_offset(row, 0, env);
+        };
+        let plan_ref = PlanIr::as_ref(plan);
+        let mut scratch = scratch.borrow_mut();
+        eval_expr_with_col_li_env(
+          &plan_ref,
+          *expr,
+          row,
+          col_li,
+          &mut scratch,
+          EvalInput::new(slot, env),
+        )
       }
-      _ => self.eval_at_offset(row, 0, env),
+      Self::ColOffset { inner, offset } => inner.eval_with_col_li_env(
+        row,
+        col_li.get(*offset..).unwrap_or(&[]),
+        env,
+      ),
+      Self::LaneBound { .. } | Self::Unnest(_) => self.eval_at_offset(row, 0, env),
+    }
+  }
+
+  /// Whether the expression reads row slots outside the borrowed column view.
+  ///
+  /// Only aggregate/window lane bindings still need an owning row; every plain
+  /// column and bound expression evaluates directly from `col_li`.
+  pub fn needs_row(&self) -> bool {
+    match self {
+      Self::LaneBound { .. } => true,
+      Self::ColOffset { inner, .. } | Self::Unnest(inner) => inner.needs_row(),
+      Self::Const(_) | Self::Col(_) => false,
+      // A bound plan expression may read pseudo-columns or lane overrides that
+      // the borrowed lane view cannot reconstruct, so keep the owning row.
+      Self::Bound { .. } => true,
     }
   }
 
@@ -462,9 +491,114 @@ impl Predicate {
     row: &'a [OwnedDatum],
     col_li: &'a [Datum<'a>],
   ) -> Result<bool> {
+    Ok(
+      self
+        .test_with_col_li_env(row, col_li, EvalEnv::<NoSysView>::pg())?
+        .unwrap_or(false),
+    )
+  }
+
+  /// Evaluates the predicate against borrowed column lanes.
+  ///
+  /// A row stays available for aggregate/window lane bindings, while every
+  /// plain comparison reads the lanes instead of an owning row.
+  fn test_with_col_li_env<'a, P: SysViewHostSpi>(
+    &self,
+    row: &'a [OwnedDatum],
+    col_li: &'a [Datum<'a>],
+    env: EvalEnv<'a, P>,
+  ) -> Result<Option<bool>> {
     match self {
-      Self::Bound(expr) => Ok(as_bool(&expr.eval_with_col_li(row, col_li)?).unwrap_or(false)),
-      _ => self.holds(row),
+      Self::Always(value) => Ok(Some(*value)),
+      Self::IsNull(expr) => Ok(Some(
+        expr.eval_with_col_li_env(row, col_li, env)?.is_null(),
+      )),
+      Self::IsNotNull(expr) => Ok(Some(
+        !expr.eval_with_col_li_env(row, col_li, env)?.is_null(),
+      )),
+      Self::Eq(left, right) => compare_with_col_li(left, right, row, col_li, |order| {
+        order.is_eq()
+      }, env),
+      Self::Ne(left, right) => compare_with_col_li(left, right, row, col_li, |order| {
+        !order.is_eq()
+      }, env),
+      Self::Lt(left, right) => compare_with_col_li(left, right, row, col_li, Ordering::is_lt, env),
+      Self::Le(left, right) => compare_with_col_li(left, right, row, col_li, Ordering::is_le, env),
+      Self::Gt(left, right) => compare_with_col_li(left, right, row, col_li, Ordering::is_gt, env),
+      Self::Ge(left, right) => compare_with_col_li(left, right, row, col_li, Ordering::is_ge, env),
+      Self::In {
+        expr,
+        value_li,
+        negated,
+      } => {
+        let left = expr.eval_with_col_li_env(row, col_li, env)?;
+        if value_li.is_empty() {
+          return Ok(Some(*negated));
+        }
+        if left.is_null() {
+          return Ok(None);
+        }
+        let mut saw_null = false;
+        for candidate in value_li {
+          let right = candidate.eval_with_col_li_env(row, col_li, env)?;
+          if right.is_null() {
+            saw_null = true;
+            continue;
+          }
+          if cmp_value(&left, &right) == Some(Ordering::Equal) {
+            return Ok(Some(!negated));
+          }
+        }
+        if saw_null {
+          Ok(None)
+        } else {
+          Ok(Some(*negated))
+        }
+      }
+      Self::And(pred_li) => {
+        let mut saw_null = false;
+        for predicate in pred_li {
+          match predicate.test_with_col_li_env(row, col_li, env)? {
+            Some(false) => return Ok(Some(false)),
+            Some(true) => {}
+            None => saw_null = true,
+          }
+        }
+        Ok(if saw_null { None } else { Some(true) })
+      }
+      Self::Or(pred_li) => {
+        let mut saw_null = false;
+        for predicate in pred_li {
+          match predicate.test_with_col_li_env(row, col_li, env)? {
+            Some(true) => return Ok(Some(true)),
+            Some(false) => {}
+            None => saw_null = true,
+          }
+        }
+        Ok(if saw_null { None } else { Some(false) })
+      }
+      Self::Not(inner) => Ok(inner.test_with_col_li_env(row, col_li, env)?.map(|value| !value)),
+      Self::Bound(expr) => Ok(as_bool(&expr.eval_with_col_li_env(row, col_li, env)?)),
+    }
+  }
+
+  /// Whether the predicate needs an owning row for lane-bound evaluation.
+  pub fn needs_row(&self) -> bool {
+    match self {
+      Self::Always(_) => false,
+      Self::IsNull(expr) | Self::IsNotNull(expr) => expr.needs_row(),
+      Self::Eq(left, right)
+      | Self::Ne(left, right)
+      | Self::Lt(left, right)
+      | Self::Le(left, right)
+      | Self::Gt(left, right)
+      | Self::Ge(left, right) => left.needs_row() || right.needs_row(),
+      Self::In { expr, value_li, .. } => {
+        expr.needs_row() || value_li.iter().any(ScalarExpr::needs_row)
+      }
+      Self::And(pred_li) | Self::Or(pred_li) => pred_li.iter().any(Self::needs_row),
+      Self::Not(inner) => inner.needs_row(),
+      Self::Bound(expr) => expr.needs_row(),
     }
   }
 
@@ -475,12 +609,19 @@ impl Predicate {
     col_li: &'a [Datum<'a>],
     ctx: &'a ExecContext<D, P, B>,
   ) -> Result<bool> {
-    match self {
-      Self::Bound(expr) => {
-        Ok(as_bool(&expr.eval_with_col_li_in(row, col_li, ctx)?).unwrap_or(false))
-      }
-      _ => self.matches_in(row, ctx),
-    }
+    let env = EvalEnv {
+      host: ctx.sys_host.as_deref(),
+      policy: ctx.policy(),
+      now_micro: Some(ctx.now_micro),
+      effect: ctx
+        .effect()
+        .or_else(|| ctx.sys_host.as_ref().and_then(|host| host.effect())),
+    };
+    Ok(
+      self
+        .test_with_col_li_env(row, col_li, env)?
+        .unwrap_or(false),
+    )
   }
 }
 
@@ -493,6 +634,19 @@ fn compare<'a, F: Fn(Ordering) -> bool, P: SysViewHostSpi>(
 ) -> Result<Option<bool>> {
   let left = left.eval_at_offset(row, 0, env)?;
   let right = right.eval_at_offset(row, 0, env)?;
+  Ok(cmp_value(&left, &right).map(check))
+}
+
+fn compare_with_col_li<'a, F: Fn(Ordering) -> bool, P: SysViewHostSpi>(
+  left: &ScalarExpr,
+  right: &ScalarExpr,
+  row: &'a [OwnedDatum],
+  col_li: &'a [Datum<'a>],
+  check: F,
+  env: EvalEnv<'a, P>,
+) -> Result<Option<bool>> {
+  let left = left.eval_with_col_li_env(row, col_li, env)?;
+  let right = right.eval_with_col_li_env(row, col_li, env)?;
   Ok(cmp_value(&left, &right).map(check))
 }
 

@@ -76,7 +76,8 @@ impl<B: KvClient> PointGetExec<B> {
           sys_col_li: &self.sys_col_li,
           residual: self.residual.as_ref(),
         };
-        let mut row_li = Vec::with_capacity(self.handle_li.len());
+        let mut chunk = DataChunk::with_lane_capacity(self.out_ty.clone(), self.handle_li.len());
+        let mut row_cnt = 0usize;
         for (idx, key) in key_li.iter().enumerate() {
           let Some(raw) = ctx
             .race(txn.get_for_update(key, strength, policy))
@@ -94,13 +95,15 @@ impl<B: KvClient> PointGetExec<B> {
               ctx,
             )?
           {
-            row_li.push(row);
+            chunk.push_owned_li(&row)?;
+            row_cnt = row_cnt.saturating_add(1);
           }
         }
-        return if row_li.is_empty() {
+        return if row_cnt == 0 {
           Ok(None)
         } else {
-          Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
+          chunk.finish_row_cnt(row_cnt);
+          Ok(Some(chunk))
         };
       }
       ctx
@@ -143,7 +146,8 @@ impl<B: KvClient> PointGetExec<B> {
       }
       row_li
     };
-    let mut row_li = Vec::with_capacity(value_li.len());
+    let mut chunk = DataChunk::with_lane_capacity(self.out_ty.clone(), value_li.len());
+    let mut row_cnt = 0usize;
     for (idx, (mut row, xmin)) in value_li.into_iter().flatten().enumerate() {
       append_sys_col(
         &mut row,
@@ -157,12 +161,14 @@ impl<B: KvClient> PointGetExec<B> {
       {
         continue;
       }
-      row_li.push(row);
+      chunk.push_owned_li(&row)?;
+      row_cnt = row_cnt.saturating_add(1);
     }
-    if row_li.is_empty() {
+    if row_cnt == 0 {
       return Ok(None);
     }
-    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
+    chunk.finish_row_cnt(row_cnt);
+    Ok(Some(chunk))
   }
 }
 

@@ -1,10 +1,10 @@
 //! Data-modifying statement dispatch over the shared `anydb_exec` operators.
 
-use anydb_base::IndexId;
+use anydb_base::{IndexId, OwnedDatum};
 use anydb_exec::{
-  ConflictActionSpec, ConflictSpec, DataRow, DeleteExec, DmlEvent, ExecContext, InsertCfg,
-  InsertExec, MergeExec, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateExec, ValuesExec,
-  deferred_auto_id,
+  ConflictActionSpec, ConflictSpec, DataChunk, DataRow, DeleteExec, DmlEvent, ExecContext,
+  InsertCfg, InsertExec, MergeExec, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateExec,
+  ValuesExec, deferred_auto_id,
 };
 use anydb_kv::KvClient;
 use ihash::HashMap;
@@ -283,11 +283,20 @@ pub(super) async fn pull_exec<B: KvClient, H: anydb_exec::DmlHostSpi<B>>(
   ctx: &mut ExecContext<PgDialect, PgExecProvider<B>, B>,
 ) -> PgResult<Vec<DataRow>> {
   let chunk = exec.pull(host, ctx).await.map_err(exec_diag)?;
-  Ok(
-    chunk
-      .map(|chunk| chunk.row_iter().collect())
-      .unwrap_or_default(),
-  )
+  Ok(chunk.map(|chunk| chunk_row_li(&chunk)).unwrap_or_default())
+}
+
+/// Materializes one returned batch as rows for the DML host.
+fn chunk_row_li(chunk: &DataChunk) -> Vec<DataRow> {
+  let mut row_li = Vec::with_capacity(chunk.row_len());
+  for row in 0..chunk.row_len() {
+    let mut value_li = Vec::with_capacity(chunk.col_len());
+    for col in 0..chunk.col_len() {
+      value_li.push(chunk.owned(row, col).unwrap_or(OwnedDatum::Null));
+    }
+    row_li.push(value_li);
+  }
+  row_li
 }
 
 /// One operator that can be pulled with an explicit host.

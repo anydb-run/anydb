@@ -11,8 +11,8 @@ use core::{
 };
 use std::{collections::VecDeque, rc::Rc};
 
-use anydb_base::OwnedDatum;
-use anydb_exec::{CopyFormat, CopyParser, DataRow, ExecContext, PhysExec};
+use anydb_base::{Datum, OwnedDatum};
+use anydb_exec::{CopyFormat, CopyParser, DataChunk, DataRow, ExecContext, PhysExec};
 use anydb_expr::EvalEffect;
 use anydb_pg_proto::{DecodeBuf, PgResult, encode_datum_binary, pg_error};
 use anydb_sql_dialect::PgDialect;
@@ -100,24 +100,23 @@ impl<B: KvClient> CopyOutStream<B> {
         }
         return Ok(None);
       };
-      let row_li = chunk.row_iter().collect::<Vec<_>>();
-      if row_li.is_empty() {
+      if chunk.is_empty() {
         continue;
       }
       if self.binary {
-        self.row_cnt = self.row_cnt.saturating_add(row_li.len());
-        let frame = self.binary_frame(&row_li)?;
+        self.row_cnt = self.row_cnt.saturating_add(chunk.row_len());
+        let frame = self.binary_frame(&chunk)?;
         self.pending.push_back(frame);
       } else {
         // One formatted chunk may hold several records. Text escapes embedded
         // newlines, while CSV keeps quoted newlines, so the split follows the
         // wire format.
-        for row in row_li {
-          for cell in row {
-            let OwnedDatum::Text(payload) = cell else {
+        for row in 0..chunk.row_len() {
+          for col in 0..chunk.col_len() {
+            let Some(Datum::Text(payload)) = chunk.datum(row, col) else {
               continue;
             };
-            for record in split_record_li(payload.as_str().as_bytes(), self.format) {
+            for record in split_record_li(payload.as_bytes(), self.format) {
               self.row_cnt = self.row_cnt.saturating_add(1);
               self.pending.push_back(record);
             }
@@ -131,20 +130,23 @@ impl<B: KvClient> CopyOutStream<B> {
   }
 
   /// Encodes one chunk as PostgreSQL binary `COPY` frames.
-  fn binary_frame(&mut self, row_li: &[DataRow]) -> PgResult<Vec<u8>> {
+  fn binary_frame(&mut self, chunk: &DataChunk) -> PgResult<Vec<u8>> {
     let mut frame = self.header.take().unwrap_or_default();
     let mut field_buf = Vec::with_capacity(64);
-    for row in row_li {
-      let ncol = i16::try_from(row.len())
+    for row in 0..chunk.row_len() {
+      let ncol = i16::try_from(chunk.col_len())
         .map_err(|_| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "too many COPY columns"))?;
       frame.extend_from_slice(&ncol.to_be_bytes());
-      for cell in row {
+      for col in 0..chunk.col_len() {
+        let Some(cell) = chunk.datum(row, col) else {
+          continue;
+        };
         if cell.is_null() {
           frame.extend_from_slice(&(-1_i32).to_be_bytes());
           continue;
         }
         field_buf.clear();
-        encode_datum_binary(cell.as_datum(), &mut field_buf)
+        encode_datum_binary(cell, &mut field_buf)
           .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
         let len = i32::try_from(field_buf.len())
           .map_err(|_| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "COPY field exceeds i32"))?;
