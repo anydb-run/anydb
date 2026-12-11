@@ -22,7 +22,6 @@ use crate::{
   command_store::{exec_data_cmd, is_read_only_cmd},
   error::Error as SrvError,
   function_restore::FunctionRestoreMode,
-  key_meta::keys_allowed,
   lua_reply::{
     arg_bytes_li, arity_err_reply, format_function_list, hex_sha1, lua_cmd_err, lua_err_reply,
     parse_lua_select, split_key_arg_li, syntax_err_reply,
@@ -69,6 +68,10 @@ struct ServerLuaHost<'a, B: KvClient + 'static, W: RemoteWake> {
   read_only: bool,
   budget: TimeoutBudget,
   abort: &'a AbortToken,
+  /// Authenticated user reported by an `ACL LOG` entry.
+  username: &'a str,
+  /// Wire client identifier reported by an `ACL LOG` entry.
+  client_id: u64,
   /// Logical payload bytes accumulated by the script's commands.
   logical_byte: &'a Cell<i64>,
 }
@@ -93,7 +96,20 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
       if !self.server.backend.db_in_range(db_raw) {
         return lua_cmd_err(is_pcall, b"ERR DB index is out of range");
       }
-      if !self.policy.allows_command(b"SELECT") || !self.policy.allows_db(db_raw) {
+      let select_li = [
+        CmdArg::Borrowed(b"SELECT"),
+        CmdArg::Borrowed(raw_db.as_slice()),
+      ];
+      if let Some(deny) = self
+        .policy
+        .check(b"SELECT", None, &select_li, self.db_id.get())
+      {
+        let object = select_li
+          .get(deny.arg_idx)
+          .map_or(b"SELECT".as_slice(), CmdArg::as_bytes);
+        self
+          .server
+          .acl_log_entry(deny.reason, "lua", object, self.username, self.client_id);
         return lua_cmd_err(is_pcall, b"NOPERM database is not allowed");
       }
       self
@@ -122,12 +138,16 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
     } else {
       None
     };
-    if self
+    if let Some(deny) = self
       .policy
       .check(&cmd_upper, sub, &full_li, self.db_id.get())
-      .is_some()
-      || !keys_allowed(self.policy, &cmd_upper, &full_li)
     {
+      let object = full_li
+        .get(deny.arg_idx)
+        .map_or(cmd_upper.as_slice(), CmdArg::as_bytes);
+      self
+        .server
+        .acl_log_entry(deny.reason, "lua", object, self.username, self.client_id);
       return lua_cmd_err(
         is_pcall,
         b"NOPERM this user has no permissions to run this command or access this key",
@@ -462,6 +482,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       read_only,
       budget,
       abort,
+      username: session
+        .identity
+        .as_ref()
+        .map_or("default", |identity| identity.role_name.as_str()),
+      client_id: session.client_id,
       logical_byte: &logical_byte,
     };
     let mut vm = LuaVm::with_shared_env(&self.lua_env, host);
@@ -522,6 +547,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       read_only,
       budget,
       abort,
+      username: session
+        .identity
+        .as_ref()
+        .map_or("default", |identity| identity.role_name.as_str()),
+      client_id: session.client_id,
       logical_byte: &logical_byte,
     };
     let mut vm = LuaVm::with_shared_env(&self.lua_env, host);

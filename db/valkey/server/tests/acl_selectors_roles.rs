@@ -453,6 +453,7 @@ fn restrictive_user_document_round_trip_never_widens_commands() {
     nopass: false,
     pass_reset: false,
     verifier_li: Vec::new(),
+    is_runtime_role: true,
     role_id: RoleId::new(42),
     role_name_li: Vec::new(),
     policy: policy.clone(),

@@ -7,6 +7,7 @@
 //! database.
 
 mod category;
+mod command_rule;
 mod eval;
 mod host;
 mod log;
@@ -19,12 +20,12 @@ pub(crate) use anydb_valkey_proto::AclCatFlags;
 pub(crate) use category::{
   category_command_li, category_flag, category_name_li, command_category_li, command_has_sub,
 };
-pub(crate) use eval::{DenyReason, key_perm};
+pub(crate) use eval::{Deny, DenyReason, key_perm};
 pub(crate) use host::{canonical_host, key_glob_match};
 pub(crate) use log::{ACL_LOG_MAX_CNT, AclLog};
 pub(crate) use policy::hex_lower;
 pub use policy::{ACL_FLAG_ALLOW, ACL_FLAG_DB, AclPolicy};
-pub(crate) use selector::PERM_ALL;
+pub(crate) use selector::{AclSelector, PERM_ALL};
 
 use crate::error::{Error, Result};
 
@@ -43,7 +44,7 @@ pub(crate) fn merge_selector_argument_li(clause_li: &[Vec<u8>]) -> Result<Vec<Ve
   let mut open: Option<Vec<u8>> = None;
   for clause in clause_li {
     if let Some(mut selector) = open.take() {
-      if clause.contains(&b'(') {
+      if !parenthesis_free_clause(clause) && clause.contains(&b'(') {
         return Err(Error::Protocol("nested parenthesis in ACL selector"));
       }
       selector.push(b' ');
@@ -67,7 +68,7 @@ pub(crate) fn merge_selector_argument_li(clause_li: &[Vec<u8>]) -> Result<Vec<Ve
       }
       continue;
     }
-    if !parenthesis_balanced(clause) {
+    if !parenthesis_free_clause(clause) && !parenthesis_balanced(clause) {
       return Err(Error::Protocol("unbalanced parenthesis in ACL selector"));
     }
     merged_li.push(clause.clone());
@@ -76,6 +77,19 @@ pub(crate) fn merge_selector_argument_li(clause_li: &[Vec<u8>]) -> Result<Vec<Ve
     return Err(Error::Protocol("unmatched parenthesis in ACL selector"));
   }
   Ok(merged_li)
+}
+
+/// Whether one clause carries a credential or pattern payload whose
+/// parentheses are data rather than selector syntax.
+///
+/// A password such as `>p@ss(123` and a key glob such as `~foo(bar*` are valid
+/// arguments, so their parenthesis bytes must never be treated as unbalanced
+/// selector delimiters.
+fn parenthesis_free_clause(clause: &[u8]) -> bool {
+  matches!(
+    clause.first(),
+    Some(b'>' | b'<' | b'#' | b'!' | b'~' | b'%' | b'&')
+  )
 }
 
 /// Whether one standalone argument carries a balanced parenthesis pair.

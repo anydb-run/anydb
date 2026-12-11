@@ -7,6 +7,7 @@ use super::{
   category::{
     category_flag, command_category_li, command_has_sub, command_known, subcommand_known,
   },
+  command_rule::{CommandRule, CommandTarget},
   host::key_glob_match,
 };
 use crate::error::{Error, Result};
@@ -18,15 +19,14 @@ pub(crate) const PERM_WRITE: u8 = 2;
 /// Both key permission bits.
 pub(crate) const PERM_ALL: u8 = PERM_READ | PERM_WRITE;
 
-/// One key glob rule.
+/// One key glob rule. Every declared pattern grants access, so no per-rule
+/// allow bit is stored; a denial comes only from the absence of a match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KeyRule {
   /// Wildcard pattern without its permission prefix.
   glob: Vec<u8>,
   /// Permission bits the rule covers.
   perm: u8,
-  /// Whether a matching key is allowed.
-  allow: bool,
 }
 
 impl KeyRule {
@@ -34,36 +34,6 @@ impl KeyRule {
   fn merge(&mut self, perm: u8) {
     self.perm |= perm;
   }
-}
-
-/// Command surface one rule covers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CommandTarget {
-  /// Every command of one category.
-  Category(AclCatFlags),
-  /// One command, optionally narrowed to one subcommand.
-  Command {
-    /// Upper-case command name.
-    name: Vec<u8>,
-    /// Upper-case subcommand when the rule uses `cmd|sub`.
-    sub: Option<Vec<u8>>,
-  },
-  /// One first argument of an otherwise disabled command.
-  FirstArg {
-    /// Upper-case command name.
-    name: Vec<u8>,
-    /// Upper-case first argument.
-    arg: Vec<u8>,
-  },
-}
-
-/// One command-category or command-name rule.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CommandRule {
-  /// Command surface the rule covers.
-  target: CommandTarget,
-  /// Whether a matching invocation is allowed.
-  allow: bool,
 }
 
 /// One compiled permission selector.
@@ -234,19 +204,15 @@ impl AclSelector {
     if self.all_keys {
       return true;
     }
-    let mut decision = None;
-    let mut has_allow = false;
-    for rule in &self.key_rule_li {
-      has_allow |= rule.allow;
-      if rule.perm & required == required && key_glob_match(&rule.glob, key) {
-        decision = Some(rule.allow);
-      }
+    if self
+      .key_rule_li
+      .iter()
+      .any(|rule| rule.perm & required == required && key_glob_match(&rule.glob, key))
+    {
+      return true;
     }
-    match decision {
-      Some(allow) => allow,
-      None if has_allow => false,
-      None => self.key_default_allow,
-    }
+    // Only a selector that never declared a key pattern keeps a default.
+    self.key_rule_li.is_empty() && self.key_default_allow
   }
 
   /// Whether this selector grants access to every key with `required` bits.
@@ -261,7 +227,7 @@ impl AclSelector {
     self
       .key_rule_li
       .iter()
-      .any(|rule| rule.allow && rule.perm & required == required && rule.glob == b"*")
+      .any(|rule| rule.perm & required == required && rule.glob == b"*")
   }
 
   /// Whether `name` (optionally a specific subcommand) is runnable.
@@ -283,6 +249,15 @@ impl AclSelector {
       }
     }
     decision
+  }
+
+  /// Forces the command dimension to start from `-@all`.
+  ///
+  /// Replaying a persisted role that carries explicit command grants must not
+  /// inherit the implicit `+@all` of a fresh root.
+  pub(crate) fn deny_all_commands(&mut self) {
+    self.command_touched = true;
+    self.command_seed = Some(false);
   }
 
   /// Whether the command seed starts from allow.
@@ -415,6 +390,19 @@ impl AclSelector {
       out.push_str(buf.format(*db));
     }
     Some(out)
+  }
+
+  /// Database description used by `ACL GETUSER` and `ACL GETROLE`.
+  ///
+  /// Upstream reports an empty bulk string for a selector that grants no
+  /// database, while `alldbs` stays literal.
+  #[must_use]
+  pub(crate) fn db_field(&self) -> String {
+    match self.db_clause() {
+      None => String::from("alldbs"),
+      Some(clause) if clause == "resetdbs" => String::new(),
+      Some(clause) => clause,
+    }
   }
 
   /// Command and category rules formatted as one space-separated clause string.
@@ -558,15 +546,15 @@ impl AclSelector {
     if self.all_keys {
       return Err(Error::Protocol("ACL key pattern after allkeys"));
     }
-    let (perm, rest, allow) = if let Some(rest) = raw.strip_prefix(b"~") {
-      (PERM_ALL, rest, true)
+    let (perm, rest) = if let Some(rest) = raw.strip_prefix(b"~") {
+      (PERM_ALL, rest)
     } else {
       parse_permission_prefix(raw)?
     };
     if rest.is_empty() || rest.iter().any(|byte| byte.is_ascii_whitespace()) {
       return Err(Error::Protocol("invalid ACL key pattern"));
     }
-    if perm == PERM_ALL && allow && rest == b"*" {
+    if perm == PERM_ALL && rest == b"*" {
       self.key_touched = true;
       self.all_keys = true;
       self.key_default_allow = true;
@@ -575,18 +563,13 @@ impl AclSelector {
     }
     self.key_touched = true;
     self.all_keys = false;
-    if let Some(existing) = self
-      .key_rule_li
-      .iter_mut()
-      .find(|rule| rule.glob == rest && rule.allow == allow)
-    {
+    if let Some(existing) = self.key_rule_li.iter_mut().find(|rule| rule.glob == rest) {
       existing.merge(perm);
       return Ok(());
     }
     self.key_rule_li.push(KeyRule {
       glob: rest.to_vec(),
       perm,
-      allow,
     });
     Ok(())
   }
@@ -615,6 +598,13 @@ impl AclSelector {
   fn push_category(&mut self, raw: &[u8], allow: bool) -> Result<()> {
     let category = category_flag(raw).ok_or(Error::Protocol("unknown ACL command category"))?;
     self.command_touched = true;
+    // Freeze the seed before the rule set changes, otherwise a later `-@cat`
+    // that drops every allow rule would recompute a permissive seed and flip
+    // the grant set. The very first rule of an untouched dimension keeps the
+    // legacy "a grant list narrows a permissive root" behavior.
+    if self.command_seed.is_some() || !self.command_rule_li.is_empty() {
+      self.command_seed = Some(self.command_seed_allow());
+    }
     if !allow {
       self.command_rule_li.retain(|rule| match &rule.target {
         CommandTarget::FirstArg { name, .. } => !command_category_li(name, None).contains(category),
@@ -673,6 +663,12 @@ impl AclSelector {
       },
     };
     self.command_touched = true;
+    // A rule insertion or a `retain` removal below must not recompute the seed
+    // from the mutated rule list: `+set|foo -set` must never widen the grant
+    // set back to a permissive seed.
+    if self.command_seed.is_some() || !self.command_rule_li.is_empty() {
+      self.command_seed = Some(self.command_seed_allow());
+    }
     if !allow {
       self.command_rule_li.retain(|rule| match &rule.target {
         CommandTarget::FirstArg {
@@ -690,42 +686,8 @@ impl AclSelector {
   }
 }
 
-impl CommandRule {
-  /// Whether this rule matches one invocation.
-  fn matches(
-    &self,
-    name: &[u8],
-    sub: Option<&[u8]>,
-    categories: AclCatFlags,
-    first_arg: Option<&[u8]>,
-  ) -> bool {
-    match &self.target {
-      CommandTarget::Category(category) => categories.contains(*category),
-      CommandTarget::Command {
-        name: rule_name,
-        sub: rule_sub,
-      } => {
-        if !name.eq_ignore_ascii_case(rule_name) {
-          return false;
-        }
-        match rule_sub {
-          None => true,
-          Some(rule_sub) => sub.is_some_and(|sub| sub.eq_ignore_ascii_case(rule_sub)),
-        }
-      }
-      CommandTarget::FirstArg {
-        name: rule_name,
-        arg,
-      } => {
-        name.eq_ignore_ascii_case(rule_name)
-          && first_arg.is_some_and(|first_arg| arg.eq_ignore_ascii_case(first_arg))
-      }
-    }
-  }
-}
-
-/// Parsed key permission prefix: bits, pattern tail and allow flag.
-type KeyPrefix<'a> = (u8, &'a [u8], bool);
+/// Parsed key permission prefix: bits and pattern tail.
+type KeyPrefix<'a> = (u8, &'a [u8]);
 
 /// Parses a `%R~`, `%W~`, `%RW~` or `%WR~` key permission prefix.
 fn parse_permission_prefix(raw: &[u8]) -> Result<KeyPrefix<'_>> {
@@ -750,7 +712,7 @@ fn parse_permission_prefix(raw: &[u8]) -> Result<KeyPrefix<'_>> {
     return Err(Error::Protocol("invalid ACL key permission"));
   }
   let rest = raw.get(idx..).unwrap_or(&[]);
-  Ok((perm, rest, true))
+  Ok((perm, rest))
 }
 
 /// Strips a leading ASCII prefix case-insensitively.

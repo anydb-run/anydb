@@ -3,7 +3,7 @@
 use core::{cell::RefCell, result::Result as CoreResult, time::Duration};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::Error as BaseError;
+use anydb_base::{Error as BaseError, TenantId, Tso};
 use anydb_engine_spi::{
   ConnLease, EngineAuthSpi, HandshakeOutcome, InlineOutcome, ProtocolServerSpi, RawConn,
   ResumedConn, RunOutcome,
@@ -64,6 +64,54 @@ impl<B: KvClient + 'static, W: RemoteWake> CoreHook<ValkeyServer<B, W>> for Valk
   async fn idle_timeout(&self, _conn: ResumedConn<ValkeyIdle>) {}
 
   fn shutdown_abort(&self) {}
+}
+
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+  /// Re-synchronizes and revalidates the ACL of one parked session.
+  ///
+  /// Returns the watermark to install on the rebuilt session, or `None` when
+  /// the parked policy is still current.
+  async fn revalidate_idle_acl(
+    &self,
+    idle: &ValkeyIdle,
+  ) -> CoreResult<Option<(TenantId, Tso)>, BaseError> {
+    let Some(identity) = idle.identity.as_deref() else {
+      return Ok(None);
+    };
+    let tenant_id = identity.tenant_id;
+    let stale = self.acl_dirty.borrow().contains(&tenant_id)
+      || self
+        .acl_change_tso(tenant_id)
+        .is_some_and(|tso| !idle.acl_watermark_covers(tenant_id, tso));
+    if !stale {
+      return Ok(None);
+    }
+    let tenant_name = identity.tenant_name.as_str();
+    let role_name = identity.role_name.as_str();
+    let snapshot_tso = self
+      .sync_acl_if_dirty(tenant_id, tenant_name, true)
+      .await
+      .map_err(BaseError::from)?;
+    let record = self
+      .auth()
+      .get_user(tenant_name, role_name)
+      .map_err(BaseError::from)?;
+    let Some(record) = record else {
+      return Err(BaseError::Auth);
+    };
+    if !record.enabled {
+      return Err(BaseError::Auth);
+    }
+    let policy = self.auth().effective_policy(tenant_name, &record);
+    if policy != *idle.policy {
+      return Err(BaseError::Auth);
+    }
+    let tso = self
+      .acl_change_tso(tenant_id)
+      .or_else(|| snapshot_tso.map(Tso::get))
+      .unwrap_or(0);
+    Ok(Some((tenant_id, Tso::new(tso))))
+  }
 }
 
 impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B, W> {
@@ -261,7 +309,15 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
       ..
     } = idle;
     let peer = session.peer;
+    // A parked session may predate a local or CDC ACL commit. Re-sync the
+    // tenant documents and revalidate the authenticated user before the socket
+    // returns to the active loop; a deleted or disabled user and a changed
+    // policy close the connection instead of resuming with stale privileges.
+    let refreshed_wm = self.revalidate_idle_acl(&session).await?;
     let mut session = session.rebuild_session()?;
+    if let Some((tenant_id, tso)) = refreshed_wm {
+      session.acl_sync.watermark = Some((tenant_id, tso));
+    }
     session.usage_sink = self.usage.as_ref().map(UsageSender::sink);
     Ok(ValkeyConn {
       wire: ValkeyWire::with_prefix(stream_from_idle(io, tls), peer, &rx_prefix),
@@ -278,7 +334,18 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
-    if slot.identity.is_none() {
+    let Some(identity) = slot.identity.as_deref() else {
+      return InlineOutcome::Unpark;
+    };
+    // A dirty tenant or an ACL commit newer than the parked scan forces the
+    // full resume path, where the policy is re-synced and revalidated before
+    // the socket can serve even an inline `PING`.
+    let tenant_id = identity.tenant_id;
+    if self.acl_dirty.borrow().contains(&tenant_id)
+      || self
+        .acl_change_tso(tenant_id)
+        .is_some_and(|tso| !slot.acl_watermark_covers(tenant_id, tso))
+    {
       return InlineOutcome::Unpark;
     }
     let mut decoder = RequestDecoder::new(rx_buf);

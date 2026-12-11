@@ -1,22 +1,20 @@
 //! `PUBLISH`, `SUBSCRIBE`, `PSUBSCRIBE`, `SSUBSCRIBE` and `PUBSUB` handlers.
 //!
-//! Every handler runs after the authentication and command-ACL gate, so a
-//! denied command already produced `-NOAUTH` or `-NOPERM`. Channel names are
-//! checked against the key-pattern rules of the session before a subscription
-//! or publication is admitted. Acknowledgements and messages both use
+//! Every handler runs after the unified ACL check, so a denied command, channel
+//! or database already produced `-NOAUTH` or `-NOPERM` and the exact denied
+//! channel is already in `ACL LOG`. Acknowledgements and messages both use
 //! [`anydb_valkey_proto::put_push_len`], which emits a RESP3 push frame and a
 //! RESP2 array from the same call.
 
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   CmdArg, CmdArgList, Error as ProtoError, RespVersion, put_array_len, put_bulk, put_err_msg,
-  put_integer, put_noperm, put_null, put_push_len,
+  put_integer, put_null, put_push_len,
 };
 use hio::RemoteWake;
 use hio_buf::LocalBufMut;
 
 use crate::{
-  acl::{AclPolicy, DenyReason},
   command::SessionControl,
   command_acl::{put_parse_error, sanitize_reply_text},
   error::Result,
@@ -59,16 +57,6 @@ pub(crate) fn is_allowed_in_subscribed_mode(name: &[u8]) -> bool {
   ]
   .iter()
   .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
-}
-
-/// Whether every channel argument is reachable under the ACL channel patterns.
-///
-/// A pattern subscription is matched literally against the stored channel
-/// patterns, while a plain channel performs glob matching.
-pub(crate) fn channel_allowed(policy: &AclPolicy, arg_li: &[CmdArg<'_>], is_pattern: bool) -> bool {
-  arg_li
-    .iter()
-    .all(|arg| policy.allows_channel_pattern(arg.as_bytes(), is_pattern))
 }
 
 /// Writes the RESP2 subscribed-mode command rejection.
@@ -138,12 +126,6 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     rest: &[CmdArg<'_>],
     out: &mut LocalBufMut,
   ) -> Result<SessionControl> {
-    let is_pattern = matches!(kind, SubKind::Pattern);
-    if !channel_allowed(&session.policy, rest, is_pattern) {
-      self.acl_log_record(session, DenyReason::Channel, b"SUBSCRIBE");
-      put_channel_noperm(out)?;
-      return Ok(SessionControl::Continue);
-    }
     for arg in rest {
       session.pubsub.subscribe(kind, arg.as_bytes());
       let version = session.version;
@@ -214,11 +196,6 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_arity(out, name)?;
       return Ok(SessionControl::Continue);
     };
-    if !session.policy.allows_channel(channel.as_bytes()) {
-      self.acl_log_record(session, DenyReason::Channel, channel.as_bytes());
-      put_channel_noperm(out)?;
-      return Ok(SessionControl::Continue);
-    }
     let tenant_id = session.tenant_id();
     // The shared registry row carries the publisher node and core so every
     // peer can deliver it through its CDC consumer, while this node fans out
@@ -288,8 +265,6 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         put_bulk(out, Some(channel.as_bytes()))?;
         put_integer(out, clamp_i64(u64::try_from(cnt).unwrap_or(u64::MAX)))?;
       }
-    } else if !session.policy.allows_command_sub(b"PUBSUB", Some(sub)) {
-      put_channel_noperm(out)?;
     } else {
       let sub = sanitize_reply_text(sub);
       let mut msg = Vec::with_capacity(sub.len() + 64);
@@ -323,14 +298,5 @@ fn put_sub_ack(
 /// Writes the wrong-arity error of one pub/sub command.
 fn put_arity(out: &mut LocalBufMut, name: &[u8]) -> Result<()> {
   put_parse_error(out, name, &ProtoError::Arity)?;
-  Ok(())
-}
-
-/// Writes the channel ACL rejection.
-pub(crate) fn put_channel_noperm(out: &mut LocalBufMut) -> Result<()> {
-  put_noperm(
-    out,
-    b"this user has no permissions to access one of the channels used as arguments",
-  )?;
   Ok(())
 }

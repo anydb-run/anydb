@@ -451,6 +451,7 @@ fn meta_codec_rejects_corrupt_trailing_and_max_tenant() {
     nopass: false,
     pass_reset: false,
     verifier_li: vec![AuthCredential::ScramSha256(vec![1, 2, 3])],
+    is_runtime_role: true,
     role_id: RoleId::new(1),
     role_name_li: Vec::new(),
     policy: AclPolicy::default(),
@@ -467,6 +468,7 @@ fn meta_codec_rejects_corrupt_trailing_and_max_tenant() {
     nopass: false,
     pass_reset: false,
     verifier_li: vec![AuthCredential::ValkeySha256(sha256(b"pw"))],
+    is_runtime_role: true,
     role_id: RoleId::new(1),
     role_name_li: Vec::new(),
     policy,
@@ -488,7 +490,8 @@ fn meta_codec_rejects_corrupt_trailing_and_max_tenant() {
   assert!(decode_acl_user(TenantId::new(1), "default", "u", &bad_cred).is_err());
 
   let mut bad_ver = encoded;
-  bad_ver[0] = 2;
+  // 2 is the live payload version; only an unknown version must be rejected.
+  bad_ver[0] = 3;
   assert!(decode_acl_user(TenantId::new(1), "default", "u", &bad_ver).is_err());
 }
 

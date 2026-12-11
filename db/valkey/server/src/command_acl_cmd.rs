@@ -5,23 +5,21 @@ use core::str::from_utf8;
 use anydb_base::{AuthCredential, TenantId};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
-  CmdArg, RespFrame, RespVersion, SubArg, command_spec, encode, put_array_len, put_bulk,
-  put_double, put_err_msg, put_integer, put_map_len, put_noauth, put_ok,
+  CmdArg, RespFrame, RespVersion, SubArg, command_spec, command_spec_sub, encode, put_array_len,
+  put_bulk, put_double, put_err_msg, put_integer, put_map_len, put_noauth, put_ok, put_set_len,
 };
-use getrandom::fill as fill_random;
 use hio::RemoteWake;
 use hio_buf::LocalBufMut;
-use sha2::{Digest, Sha256};
 
 use crate::{
-  acl::{
-    ACL_LOG_MAX_CNT, AclPolicy, DenyReason, category_command_li, category_flag, category_name_li,
-    command_has_sub, hex_lower, role_name_validate,
-  },
+  acl::{ACL_LOG_MAX_CNT, command_has_sub, hex_lower, role_name_validate},
   auth::AclUserRecord,
-  command::{SessionControl, is_db_independent_cmd},
+  command::SessionControl,
+  command_acl_reply::{
+    acl_arity_ok, acl_cat, acl_genpass, acl_help, db_field_of, digest_add, dryrun_deny_message,
+    parse_i64, protocol_text, put_command_not_found, put_subcommand_syntax_error,
+  },
   error::Result,
-  key_meta::keys_allowed,
   login_reply::{clamp_i64, put_str},
   server::ValkeyServer,
   session::{CLIENT_NAME_MAX_BYTE, ValkeySession},
@@ -29,13 +27,9 @@ use crate::{
 
 /// Default number of `ACL LOG` entries.
 const ACL_LOG_DEFAULT_CNT: usize = 10;
-/// Largest `ACL GENPASS` size in bits.
-const GENPASS_MAX_BIT: u64 = 4_096;
-/// Default `ACL GENPASS` size in bits.
-const GENPASS_DEFAULT_BIT: i64 = 256;
 
 impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
-  /// Serves every `ACL` subcommand.
+  /// Serves every `ACL` subcommand with the upstream arity contract.
   pub(crate) async fn cmd_acl(
     &self,
     session: &mut ValkeySession,
@@ -49,6 +43,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let tenant_id = identity.tenant_id;
     let tenant_name = identity.tenant_name.clone();
     let sub = arg.sub;
+    if !acl_arity_ok(sub, arg.arg_li.len()) {
+      put_subcommand_syntax_error(out, sub)?;
+      return Ok(SessionControl::Continue);
+    }
     if sub.eq_ignore_ascii_case(b"WHOAMI") {
       put_bulk(out, Some(identity.role_name.as_str().as_bytes()))?;
     } else if sub.eq_ignore_ascii_case(b"LIST") {
@@ -85,9 +83,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     } else if sub.eq_ignore_ascii_case(b"CAT") {
       acl_cat(arg, out)?;
     } else if sub.eq_ignore_ascii_case(b"SETUSER") {
-      self
+      return self
         .acl_set_user(tenant_id, tenant_name.as_str(), arg, session, out)
-        .await?;
+        .await;
     } else if sub.eq_ignore_ascii_case(b"DELUSER") {
       self
         .acl_del_user(tenant_id, tenant_name.as_str(), arg, session, out)
@@ -144,7 +142,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     } else if sub.eq_ignore_ascii_case(b"HELP") {
       acl_help(out)?;
     } else {
-      put_err_msg(out, b"unknown ACL subcommand")?;
+      put_subcommand_syntax_error(out, sub)?;
     }
     Ok(SessionControl::Continue)
   }
@@ -237,7 +235,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     }
     put_map_len(out, session.version, Some(8))?;
     put_str(out, "flags")?;
-    put_array_len(out, Some(flag_li.len()))?;
+    // Upstream emits the flag list as a RESP3 set and degrades to an array.
+    put_set_len(out, session.version, Some(flag_li.len()))?;
     for flag in flag_li {
       put_bulk(out, Some(flag.as_bytes()))?;
     }
@@ -267,7 +266,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       Some(record.policy.channel_pattern_li().join(" ").as_bytes()),
     )?;
     put_str(out, "databases")?;
-    put_bulk(out, Some(db_clause_of(&record.policy).as_bytes()))?;
+    put_bulk(out, Some(db_field_of(&record.policy).as_bytes()))?;
     put_str(out, "selectors")?;
     let selector_li = record.policy.extra_selector_field_li();
     put_array_len(out, Some(selector_li.len()))?;
@@ -297,14 +296,14 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     arg: SubArg<'_>,
     session: &mut ValkeySession,
     out: &mut LocalBufMut,
-  ) -> Result<()> {
+  ) -> Result<SessionControl> {
     let Some(name) = arg.arg_li.first() else {
       put_err_msg(out, b"wrong number of arguments")?;
-      return Ok(());
+      return Ok(SessionControl::Continue);
     };
     let Some(name) = protocol_text(name.as_bytes(), CLIENT_NAME_MAX_BYTE) else {
       put_err_msg(out, b"invalid user name")?;
-      return Ok(());
+      return Ok(SessionControl::Continue);
     };
     let clause_li: Vec<Vec<u8>> = arg
       .arg_li
@@ -319,15 +318,27 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       Ok(commit_tso) => commit_tso,
       Err(err) => {
         put_err_msg(out, err.to_string().as_bytes())?;
-        return Ok(());
+        return Ok(SessionControl::Continue);
       }
     };
     let is_self = session
       .identity
       .as_ref()
       .is_some_and(|identity| identity.role_name.as_str() == name);
+    let mut close = false;
     if is_self && let Some(record) = self.auth().user(tenant_name, name) {
       session.policy = self.auth().effective_policy(tenant_name, &record);
+      // The local writer already carries this commit, so the watermark moves
+      // forward before the CDC event of the same change can arrive. Publishing
+      // it keeps the active table from treating the administrator as stale.
+      session.acl_sync.watermark = Some((tenant_id, commit_tso));
+      session.acl_sync.stamp = Some((tenant_id, anydb_base::now_ms()));
+      self.active.sync(session);
+      // A self-disable of a runtime-only user closes the connection because
+      // its authoritative role row is now disabled. A resident role keeps its
+      // session alive: its ACL document is only an override, and closing the
+      // only administrator able to re-enable the account would strand it.
+      close = !record.enabled && record.is_runtime_role;
     }
     // Every stale session of the changed user may hold a revoked credential,
     // command rule or channel pattern, so it reconnects before its next command.
@@ -336,7 +347,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         .active
         .kill_stale_user_in_tenant(tenant_id, name, commit_tso, Some(session.client_id));
     put_ok(out)?;
-    Ok(())
+    Ok(if close {
+      SessionControl::Close
+    } else {
+      SessionControl::Continue
+    })
   }
 
   async fn acl_del_user(
@@ -350,6 +365,28 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     if arg.arg_li.iter().any(|name| name.as_bytes() == b"default") {
       put_err_msg(out, b"The 'default' user cannot be removed")?;
       return Ok(());
+    }
+    // The resident/runtime split is restored from the persisted documents, so
+    // a peer may have created this user after the local cache was loaded.
+    if let Err(err) = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await {
+      put_err_msg(out, err.to_string().as_bytes())?;
+      return Ok(());
+    }
+    // A resident tenant role keeps the authoritative `SYS_TENANT_ROLE` row, so
+    // deleting only its ACL override would report success while the account
+    // remains able to log in. Refuse the delete instead of a fake removal.
+    for raw in arg.arg_li {
+      let Ok(name) = from_utf8(raw.as_bytes()) else {
+        continue;
+      };
+      if self.auth().is_resident_role(tenant_name, name) {
+        let mut msg = Vec::with_capacity(name.len() + 48);
+        msg.extend_from_slice(b"The '");
+        msg.extend_from_slice(name.as_bytes());
+        msg.extend_from_slice(b"' user is a resident role and cannot be removed");
+        put_err_msg(out, &msg)?;
+        return Ok(());
+      }
     }
     match self
       .apply_acl_del_user_li(tenant_id, tenant_name, arg.arg_li)
@@ -401,37 +438,46 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       return Ok(());
     };
     let name = name.as_bytes();
-    let Some(spec) = command_spec(name) else {
-      put_err_msg(out, b"Command not found")?;
+    // A container command resolves through its subcommand row, so
+    // `ACL DRYRUN u CONFIG GET *` checks the `CONFIG|GET` key and category
+    // surface exactly like the dispatcher.
+    let spec = if command_has_sub(name) {
+      invocation
+        .get(1)
+        .and_then(|sub| command_spec_sub(name, sub.as_bytes()))
+    } else {
+      command_spec(name)
+    };
+    let Some(spec) = spec else {
+      put_command_not_found(out, name)?;
       return Ok(());
     };
     if !spec.accepts_arg_cnt(invocation.len()) {
-      put_err_msg(out, b"wrong number of arguments")?;
+      put_err_msg(
+        out,
+        format!(
+          "wrong number of arguments for '{}' command",
+          String::from_utf8_lossy(spec.name)
+        )
+        .as_bytes(),
+      )?;
       return Ok(());
     }
-    let policy = self.auth().effective_policy(tenant_name, &record);
-    let sub = if command_has_sub(name) {
-      invocation.get(1).map(CmdArg::as_bytes)
+    let db_id = if session.in_multi {
+      session.transaction_db_id.unwrap_or(session.db_id)
     } else {
-      None
+      session.db_id
     };
-    if let Some(deny) = policy.check(name, sub, invocation, session.db_id.get()) {
-      let msg = deny_message(deny.reason, name);
+    let policy = self.auth().effective_policy(tenant_name, &record);
+    let sub = command_has_sub(name)
+      .then(|| invocation.get(1).map(CmdArg::as_bytes))
+      .flatten();
+    if let Some(deny) = policy.check(name, sub, invocation, db_id.get()) {
+      let object = invocation
+        .get(deny.arg_idx)
+        .map_or(spec.name, CmdArg::as_bytes);
+      let msg = dryrun_deny_message(deny.reason, user, spec.name, object);
       put_bulk(out, Some(&msg))?;
-      return Ok(());
-    }
-    if !keys_allowed(&policy, name, invocation) {
-      put_bulk(
-        out,
-        Some(b"permissions to access one of the keys used as arguments"),
-      )?;
-      return Ok(());
-    }
-    if !is_db_independent_cmd(name) && !policy.allows_db(session.db_id.get()) {
-      put_bulk(
-        out,
-        Some(b"permissions to access one of the databases used as arguments"),
-      )?;
       return Ok(());
     }
     put_ok(out)?;
@@ -457,7 +503,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         &mut digest,
         b"role ",
         role.name.as_str(),
-        role.policy.render_role(role.name.as_str()),
+        role.policy.describe_role(),
       );
     }
     for record in user_li {
@@ -465,8 +511,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         &mut digest,
         b"user ",
         record.name.as_str(),
-        record.policy.render_user(
-          record.name.as_str(),
+        record.policy.describe_user(
           record.enabled,
           record.nopass,
           &record.verifier_li,
@@ -513,10 +558,13 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_str(out, "username")?;
       put_bulk(out, Some(entry.username.as_bytes()))?;
       put_str(out, "age-seconds")?;
-      let age = now.saturating_sub(entry.created_ms) as f64 / 1_000.0;
+      // The age counts from the last identical event, matching upstream's
+      // `ctime` update on aggregation.
+      let age = now.saturating_sub(entry.last_ms) as f64 / 1_000.0;
       put_double(out, version, age)?;
       put_str(out, "client-info")?;
-      put_bulk(out, Some(b"id=0"))?;
+      let client_info = format!("id={}", entry.client_id);
+      put_bulk(out, Some(client_info.as_bytes()))?;
       put_str(out, "entry-id")?;
       put_integer(out, clamp_i64(entry.entry_id))?;
       put_str(out, "timestamp-created")?;
@@ -578,7 +626,22 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       .apply_acl_del_role_li(tenant_id, tenant_name, arg.arg_li)
       .await
     {
-      Ok(removed) => put_integer(out, clamp_i64(removed))?,
+      Ok((removed, commit_tso)) => {
+        // A role that lost its document must not stay alive in any session that
+        // still holds selectors merged from the old definition. The member scan
+        // above rejected assigned roles, so the user list is normally empty and
+        // the kill is a cheap safety net for a racing grant.
+        for raw in arg.arg_li {
+          if let Ok(name) = from_utf8(raw.as_bytes()) {
+            for user in self.auth().user_name_li_with_role(tenant_name, name) {
+              let _killed = self
+                .active
+                .kill_stale_user_in_tenant(tenant_id, &user, commit_tso, None);
+            }
+          }
+        }
+        put_integer(out, clamp_i64(removed))?;
+      }
       Err(err) => put_err_msg(out, err.to_string().as_bytes())?,
     }
     Ok(())
@@ -603,7 +666,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       encode(&RespFrame::Null, version, out)?;
       return Ok(());
     };
-    let user_li = self.auth().user_name_li_with_role(tenant_name, name);
+    let mut user_li = self.auth().user_name_li_with_role(tenant_name, name);
+    // Hash-map iteration is unordered, so sort the members for a deterministic
+    // reply that mirrors the upstream rax order.
+    user_li.sort();
     put_map_len(out, version, Some(6))?;
     put_str(out, "commands")?;
     put_bulk(out, Some(role.policy.command_rule_str().as_bytes()))?;
@@ -615,12 +681,20 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       Some(role.policy.channel_pattern_li().join(" ").as_bytes()),
     )?;
     put_str(out, "databases")?;
-    put_bulk(out, Some(db_clause_of(&role.policy).as_bytes()))?;
+    put_bulk(out, Some(db_field_of(&role.policy).as_bytes()))?;
     put_str(out, "selectors")?;
-    let selector_li = role.policy.extra_selector_text_li();
+    let selector_li = role.policy.extra_selector_field_li();
     put_array_len(out, Some(selector_li.len()))?;
-    for selector in selector_li {
-      put_bulk(out, Some(selector.as_bytes()))?;
+    for [commands, keys, channels, databases] in selector_li {
+      put_map_len(out, version, Some(4))?;
+      put_str(out, "commands")?;
+      put_bulk(out, Some(commands.as_bytes()))?;
+      put_str(out, "keys")?;
+      put_bulk(out, Some(keys.as_bytes()))?;
+      put_str(out, "channels")?;
+      put_bulk(out, Some(channels.as_bytes()))?;
+      put_str(out, "databases")?;
+      put_bulk(out, Some(databases.as_bytes()))?;
     }
     put_str(out, "users")?;
     put_array_len(out, Some(user_li.len()))?;
@@ -629,140 +703,4 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     }
     Ok(())
   }
-}
-
-fn acl_cat(arg: SubArg<'_>, out: &mut LocalBufMut) -> Result<()> {
-  match arg.arg_li.first() {
-    Some(category_arg) => {
-      let Some(flag) = category_flag(category_arg.as_bytes()) else {
-        put_err_msg(out, b"unknown command category")?;
-        return Ok(());
-      };
-      let command_li: Vec<&str> = category_command_li(flag).collect();
-      put_array_len(out, Some(command_li.len()))?;
-      for command in command_li {
-        put_bulk(out, Some(command.as_bytes()))?;
-      }
-    }
-    None => {
-      let name_li: Vec<&str> = category_name_li().collect();
-      put_array_len(out, Some(name_li.len()))?;
-      for name in name_li {
-        put_bulk(out, Some(name.as_bytes()))?;
-      }
-    }
-  }
-  Ok(())
-}
-
-fn acl_genpass(arg: SubArg<'_>, out: &mut LocalBufMut) -> Result<()> {
-  let bits = match arg.arg_li.first() {
-    Some(raw) => match parse_i64(raw.as_bytes()) {
-      Some(bits) => bits,
-      None => {
-        put_err_msg(out, b"value is not an integer or out of range")?;
-        return Ok(());
-      }
-    },
-    None => GENPASS_DEFAULT_BIT,
-  };
-  if bits <= 0 || u64::try_from(bits).unwrap_or_default() > GENPASS_MAX_BIT {
-    put_err_msg(
-      out,
-      b"ACL GENPASS argument must be the number of bits for the output password, a positive number up to 4096",
-    )?;
-    return Ok(());
-  }
-  let chars = usize::try_from(bits).unwrap_or_default().div_ceil(4);
-  let byte_cnt = chars.div_ceil(2);
-  let mut raw = vec![0_u8; byte_cnt];
-  if fill_random(&mut raw).is_err() {
-    put_err_msg(out, b"The crypto provider could not supply random bytes")?;
-    return Ok(());
-  }
-  let pass = hex_lower(&raw);
-  put_bulk(
-    out,
-    Some(pass.get(..chars).unwrap_or(pass.as_str()).as_bytes()),
-  )?;
-  Ok(())
-}
-
-fn acl_help(out: &mut LocalBufMut) -> Result<()> {
-  const HELP_LI: [&str; 18] = [
-    "CAT [<category>]",
-    "DELUSER <username> [<username> ...]",
-    "DIGEST",
-    "DRYRUN <username> <command> [<arg> ...]",
-    "GETUSER <username>",
-    "GENPASS [<bits>]",
-    "SETROLE <rolename> <rule> [<rule> ...]",
-    "DELROLE <rolename> [<rolename> ...]",
-    "GETROLE <rolename>",
-    "ROLES",
-    "LIST",
-    "LOAD",
-    "LOG [<count> | RESET]",
-    "SAVE",
-    "SETUSER <username> <rule> [<rule> ...]",
-    "USERS",
-    "WHOAMI",
-    "HELP",
-  ];
-  put_array_len(out, Some(HELP_LI.len()))?;
-  for line in HELP_LI {
-    put_bulk(out, Some(line.as_bytes()))?;
-  }
-  Ok(())
-}
-
-fn digest_add(digest: &mut [u8; 32], keyword: &[u8], name: &str, line: String) {
-  let mut hasher = Sha256::new();
-  hasher.update(keyword);
-  hasher.update(name.as_bytes());
-  hasher.update(b" ");
-  hasher.update(line.as_bytes());
-  let entry = hasher.finalize();
-  for (slot, byte) in digest.iter_mut().zip(entry.iter()) {
-    *slot ^= byte;
-  }
-}
-
-fn deny_message(reason: DenyReason, name: &[u8]) -> Vec<u8> {
-  let mut msg = Vec::new();
-  match reason {
-    DenyReason::Command => {
-      msg.extend_from_slice(b"permissions to run the '");
-      msg.extend_from_slice(name);
-      msg.extend_from_slice(b"' command");
-    }
-    DenyReason::Key => {
-      msg.extend_from_slice(b"permissions to access one of the keys used as arguments");
-    }
-    DenyReason::Channel => {
-      msg.extend_from_slice(b"permissions to access one of the channels used as arguments");
-    }
-    DenyReason::Db => {
-      msg.extend_from_slice(b"permissions to access one of the databases used as arguments");
-    }
-  }
-  msg
-}
-
-fn db_clause_of(policy: &AclPolicy) -> String {
-  policy.db_clause().unwrap_or_else(|| String::from("alldbs"))
-}
-
-fn parse_i64(raw: &[u8]) -> Option<i64> {
-  from_utf8(raw).ok()?.parse().ok()
-}
-
-fn protocol_text(raw: &[u8], max: usize) -> Option<&str> {
-  if raw.is_empty() || raw.len() > max {
-    return None;
-  }
-  if raw.iter().any(|byte| *byte < 0x21 || *byte > 0x7e) {
-    return None;
-  }
-  from_utf8(raw).ok()
 }

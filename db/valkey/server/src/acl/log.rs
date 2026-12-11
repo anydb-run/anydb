@@ -26,6 +26,8 @@ pub(crate) struct AclLogEntry {
   pub(crate) last_ms: u64,
   /// Time the entry was first recorded.
   pub(crate) created_ms: u64,
+  /// Wire client identifier of the denying session.
+  pub(crate) client_id: u64,
 }
 
 /// Bounded denial ring.
@@ -43,16 +45,23 @@ impl AclLog {
     context: &'static str,
     object: &[u8],
     username: &str,
+    client_id: u64,
   ) {
     let now = now_ms();
-    if let Some(entry) = self.entry_li.iter_mut().find(|entry| {
+    let matched = self.entry_li.iter().position(|entry| {
       entry.reason == reason
         && entry.context == context
         && entry.object == object
         && entry.username == username
-    }) {
+    });
+    if let Some(idx) = matched {
+      // An aggregated hit is the most recent event, so it moves to the head
+      // exactly like a fresh entry and the log stays newest-first.
+      let mut entry = self.entry_li.remove(idx);
       entry.count = entry.count.saturating_add(1);
       entry.last_ms = now;
+      entry.client_id = client_id;
+      self.entry_li.insert(0, entry);
       return;
     }
     self.next_id = self.next_id.saturating_add(1);
@@ -67,6 +76,7 @@ impl AclLog {
         username: username.to_owned(),
         last_ms: now,
         created_ms: now,
+        client_id,
       },
     );
     self.entry_li.truncate(ACL_LOG_MAX_CNT);

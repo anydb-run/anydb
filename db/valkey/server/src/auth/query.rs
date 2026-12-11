@@ -47,6 +47,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
           nopass: matches!(credential, AuthCredential::None),
           pass_reset: false,
           verifier_li: resident_verifier_li(&credential),
+          is_runtime_role: false,
           role_id,
           role_name_li: Vec::new(),
           policy: self.role_policy(tenant_id, role_id)?,
@@ -104,6 +105,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
       nopass: matches!(credential, AuthCredential::None),
       pass_reset: false,
       verifier_li: resident_verifier_li(&credential),
+      is_runtime_role: false,
       role_id,
       role_name_li: Vec::new(),
       policy: self.role_policy(tenant_id, role_id)?,
@@ -209,6 +211,9 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
         nopass: false,
         pass_reset: false,
         verifier_li: Vec::new(),
+        // A name absent from the resident snapshot becomes a runtime role;
+        // an override of a resident role never owns a role row.
+        is_runtime_role: !self.is_resident_role(tenant_name, name),
         role_id: self.user_role_id(tenant_name, name),
         role_name_li: Vec::new(),
         // An existing resident role keeps its compiled policy, while a brand

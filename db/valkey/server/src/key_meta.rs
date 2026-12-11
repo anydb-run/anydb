@@ -6,35 +6,60 @@
 use core::str::from_utf8;
 
 use anydb_valkey_proto::{
-  AclCatFlags, CmdArg, KeyBeginSearch, KeyFind, KeySpec, KeySpecFlags, command_spec,
+  AclCatFlags, CmdArg, CommandSpec, KeyBeginSearch, KeyFind, KeySpec, KeySpecFlags,
 };
 
-use crate::acl::{AclPolicy, PERM_ALL, command_category_li, key_perm};
+use crate::acl::{AclSelector, PERM_ALL, command_category_li, key_perm};
 
-/// Whether every key argument of `name` is reachable under `policy`.
-pub(crate) fn keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -> bool {
-  if let Some(spec) = command_spec(name) {
-    if spec.key_spec_li.is_empty() {
-      return true;
-    }
-    if let Some(ok) = spec_keys_allowed(policy, spec.key_spec_li, arg_li) {
-      return ok;
-    }
+/// First key argument of `name` that `selector` cannot access.
+///
+/// The declarative key specs of the static catalogue resolve most commands.
+/// A spec that depends on runtime arguments, such as the key count of a
+/// scripting command or a `JSON.*` key walk, falls back to the same legacy
+/// position rules the data path uses. The check stays per selector: a key that
+/// one selector denies cannot be allowed by another selector of the same user.
+pub(crate) fn selector_key_deny(
+  selector: &AclSelector,
+  name: &[u8],
+  spec: Option<&CommandSpec>,
+  arg_li: &[CmdArg<'_>],
+) -> Option<usize> {
+  // `allkeys` grants every key, so a malformed count or an unknown key spec of
+  // an administrative command must reach its handler instead of failing closed.
+  if selector.allows_all_keys(PERM_ALL) {
+    return None;
   }
-  legacy_keys_allowed(policy, name, arg_li)
+  let Some(spec) = spec else {
+    return legacy_key_deny(selector, name, arg_li);
+  };
+  match spec_key_verdict(selector, spec.key_spec_li, arg_li) {
+    KeyVerdict::Allow => None,
+    KeyVerdict::Deny(idx) => Some(idx),
+    KeyVerdict::Runtime => legacy_key_deny(selector, name, arg_li),
+  }
 }
 
-/// Validates every key selected by the static key specs, or `None` when a spec
-/// depends on runtime arguments that the legacy rules must resolve.
-///
-/// A malformed key count, a non-numeric count argument or an out-of-range key
-/// position fails closed with `Some(false)`; only a genuinely unknowable spec
-/// falls back to the legacy rules.
-fn spec_keys_allowed(
-  policy: &AclPolicy,
+/// Verdict of the declarative key specs of one selector.
+enum KeyVerdict {
+  /// Every statically known key argument is allowed.
+  Allow,
+  /// The key argument at the returned index is denied.
+  Deny(usize),
+  /// At least one spec depends on runtime arguments.
+  Runtime,
+}
+
+/// Evaluates the declarative key specs, or reports that a runtime rule is
+/// needed.
+fn spec_key_verdict(
+  selector: &AclSelector,
   key_spec_li: &[KeySpec],
   arg_li: &[CmdArg<'_>],
-) -> Option<bool> {
+) -> KeyVerdict {
+  if selector.allows_all_keys(PERM_ALL) {
+    return KeyVerdict::Allow;
+  }
+  let mut runtime = false;
   for key_spec in key_spec_li {
     // `NOT_KEY` marks an argument that resembles a key but is not one.
     if key_spec.flag.contains(KeySpecFlags::NOT_KEY) {
@@ -43,18 +68,22 @@ fn spec_keys_allowed(
     match key_index_li(key_spec, arg_li) {
       Ok(Some(index_li)) => {
         let perm = key_perm(key_spec.flag);
-        if !index_li
-          .iter()
-          .all(|&idx| arg_allowed(policy, arg_li, idx, perm))
+        if let Some(idx) = index_li
+          .into_iter()
+          .find(|&idx| !arg_allowed(selector, arg_li, idx, perm))
         {
-          return Some(false);
+          return KeyVerdict::Deny(idx);
         }
       }
-      Ok(None) => return None,
-      Err(()) => return Some(false),
+      Ok(None) => runtime = true,
+      Err(()) => return KeyVerdict::Deny(0),
     }
   }
-  Some(true)
+  if runtime {
+    KeyVerdict::Runtime
+  } else {
+    KeyVerdict::Allow
+  }
 }
 
 /// Key argument positions selected by one key spec.
@@ -172,20 +201,25 @@ fn range_index_li(
   Some(index_li)
 }
 
-/// Whether every key in the half-open argument span is allowed.
-fn span_allowed(policy: &AclPolicy, arg_li: &[CmdArg<'_>], start: usize, end: usize) -> bool {
-  (start..end.min(arg_li.len())).all(|idx| arg_allowed(policy, arg_li, idx, PERM_ALL))
+/// First index in the half-open argument span that `selector` denies.
+fn span_deny(
+  selector: &AclSelector,
+  arg_li: &[CmdArg<'_>],
+  start: usize,
+  end: usize,
+) -> Option<usize> {
+  (start..end.min(arg_li.len())).find(|&idx| !arg_allowed(selector, arg_li, idx, PERM_ALL))
 }
 
 /// Whether one positional argument is allowed as a key.
-fn arg_allowed(policy: &AclPolicy, arg_li: &[CmdArg<'_>], idx: usize, perm: u8) -> bool {
+fn arg_allowed(selector: &AclSelector, arg_li: &[CmdArg<'_>], idx: usize, perm: u8) -> bool {
   arg_li
     .get(idx)
-    .is_none_or(|arg| policy.allows_key_access(arg.as_bytes(), perm))
+    .is_none_or(|arg| selector.allows_key_access(arg.as_bytes(), perm))
 }
 
-/// Fallback key positions for a spec that depends on runtime arguments.
-fn legacy_keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -> bool {
+/// Runtime key positions of a command whose key spec depends on its arguments.
+fn legacy_key_deny(selector: &AclSelector, name: &[u8], arg_li: &[CmdArg<'_>]) -> Option<usize> {
   let len = arg_li.len();
   if name.eq_ignore_ascii_case(b"MGET")
     || name.eq_ignore_ascii_case(b"DEL")
@@ -201,36 +235,36 @@ fn legacy_keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -
     || name.eq_ignore_ascii_case(b"PFMERGE")
     || name.eq_ignore_ascii_case(b"WATCH")
   {
-    return span_allowed(policy, arg_li, 1, len);
+    return span_deny(selector, arg_li, 1, len);
   }
   if name.eq_ignore_ascii_case(b"MSET") || name.eq_ignore_ascii_case(b"MSETNX") {
     let mut idx = 1;
     while idx < len {
-      if !arg_allowed(policy, arg_li, idx, PERM_ALL) {
-        return false;
+      if !arg_allowed(selector, arg_li, idx, PERM_ALL) {
+        return Some(idx);
       }
       idx = idx.saturating_add(2);
     }
-    return true;
+    return None;
   }
   if name.eq_ignore_ascii_case(b"BITOP") {
-    return span_allowed(policy, arg_li, 2, len);
+    return span_deny(selector, arg_li, 2, len);
   }
   if name.eq_ignore_ascii_case(b"BLPOP") || name.eq_ignore_ascii_case(b"BRPOP") {
-    return span_allowed(policy, arg_li, 1, len.saturating_sub(1));
+    return span_deny(selector, arg_li, 1, len.saturating_sub(1));
   }
   if name.eq_ignore_ascii_case(b"LMPOP") {
     let end = arg_li
       .get(1)
       .and_then(|arg| parse_usize(arg.as_bytes()))
       .map_or(len, |count| 2_usize.saturating_add(count).min(len));
-    return span_allowed(policy, arg_li, 2, end);
+    return span_deny(selector, arg_li, 2, end);
   }
   // `SWAPDB` only names two database indexes, and the handler validates both
   // against the ACL database rule; treating an index as a key pattern would
   // wrongly deny a user that may access both databases.
   if name.eq_ignore_ascii_case(b"SWAPDB") {
-    return true;
+    return None;
   }
   if name.eq_ignore_ascii_case(b"RENAME")
     || name.eq_ignore_ascii_case(b"RENAMENX")
@@ -240,18 +274,18 @@ fn legacy_keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -
     || name.eq_ignore_ascii_case(b"COPY")
     || name.eq_ignore_ascii_case(b"ZRANGESTORE")
   {
-    return span_allowed(policy, arg_li, 1, 3);
+    return span_deny(selector, arg_li, 1, 3);
   }
   if name
     .get(..5)
     .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"JSON."))
   {
-    return json_keys_allowed(policy, name, arg_li);
+    return json_key_deny(selector, name, arg_li);
   }
   if command_category_li(name, None).contains(AclCatFlags::KEYSPACE) {
-    return span_allowed(policy, arg_li, 1, 2);
+    return span_deny(selector, arg_li, 1, 2);
   }
-  true
+  None
 }
 
 /// Single-key `JSON.*` commands.
@@ -285,41 +319,38 @@ const JSON_SINGLE_CMD_LI: [&[u8]; 21] = [
 /// closed instead of slipping through the generic key-space fallback. Known
 /// commands only validate the key positions that actually exist: a missing
 /// argument is left to the command handler, which answers with the precise
-/// arity error. An unknown name reaches the dispatcher as `unknown command`
-/// under an unrestricted key policy and fails closed under a restricted one.
-fn json_keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -> bool {
+/// arity error. An unknown name fails closed under a restricted key selector.
+fn json_key_deny(selector: &AclSelector, name: &[u8], arg_li: &[CmdArg<'_>]) -> Option<usize> {
   if name.eq_ignore_ascii_case(b"JSON.MGET") {
-    let Some(last) = arg_li.len().checked_sub(1) else {
-      return true;
-    };
-    return span_allowed(policy, arg_li, 1, last);
+    let last = arg_li.len().checked_sub(1)?;
+    return span_deny(selector, arg_li, 1, last);
   }
   if name.eq_ignore_ascii_case(b"JSON.MSET") {
-    let Some(item_cnt) = arg_li.len().checked_sub(1) else {
-      return true;
-    };
+    let item_cnt = arg_li.len().checked_sub(1)?;
     if item_cnt == 0 || !item_cnt.is_multiple_of(3) {
-      return true;
+      return None;
     }
     let mut idx = 1_usize;
     while idx < arg_li.len() {
-      if !arg_allowed(policy, arg_li, idx, PERM_ALL) {
-        return false;
+      if !arg_allowed(selector, arg_li, idx, PERM_ALL) {
+        return Some(idx);
       }
       idx += 3;
     }
-    return true;
+    return None;
   }
   if name.eq_ignore_ascii_case(b"JSON.DEBUG") {
-    return arg_allowed(policy, arg_li, 2, PERM_ALL);
+    return (!arg_allowed(selector, arg_li, 2, PERM_ALL)).then_some(2);
   }
   if JSON_SINGLE_CMD_LI
     .iter()
     .any(|cmd| name.eq_ignore_ascii_case(cmd))
   {
-    return arg_allowed(policy, arg_li, 1, PERM_ALL);
+    return (!arg_allowed(selector, arg_li, 1, PERM_ALL)).then_some(1);
   }
-  policy.allows_all_keys(PERM_ALL)
+  // An unknown `JSON.*` name has no declared key position, so a restricted
+  // selector fails closed at the first non-command argument.
+  Some(1)
 }
 
 /// Parses a strict signed integer argument.

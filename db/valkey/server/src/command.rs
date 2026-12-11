@@ -1,45 +1,35 @@
 //! RESP command dispatch over one authenticated or pending Valkey session.
 //!
-//! The connection and introspection commands (`HELLO`, `AUTH`, `SELECT`,
-//! `PING`, `ACL`, `CLIENT`, `COMMAND`, `INFO`) are served here. Every other
-//! command passes through the compiled [`AclPolicy`] first, so a key-pattern or
-//! command-category denial yields `-NOPERM` before the storage wave sees it.
+//! The connection and introspection commands (`SELECT`, `PING`, `ACL`,
+//! `CLIENT`, `COMMAND`, `INFO`) are served here, while `HELLO` and `AUTH` live
+//! in [`crate::command_auth`]. Every data command passes through the compiled
+//! [`AclPolicy`] first, so a database, command, key or channel denial yields
+//! `-NOPERM` before the storage wave sees it.
 //!
 //! This layer also owns the transaction gate: `MULTI` queues commands,
 //! `EXEC` replays them, and a subscribed RESP2 session is restricted to the
 //! pub/sub and connection commands the dialect allows.
 
-use core::{result::Result as CoreResult, str::from_utf8};
-use std::time::{Duration, Instant};
+use core::result::Result as CoreResult;
+use std::time::Instant;
 
-use anydb_base::{
-  DatabaseId, EngineKind, Error as BaseError, GuardedError, TimeoutBudget, guarded,
-};
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
+use anydb_base::{DatabaseId, Error as BaseError, GuardedError, TimeoutBudget, guarded};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
-  AuthArg, CmdArg, CmdArgList, CoreCmd, Error as ProtoError, HelloArg, RespVersion, SelectDb,
-  put_array_len, put_bulk, put_err_msg, put_integer, put_map_len, put_noauth, put_ok, put_pong,
-  put_push_len, put_reply_frame,
+  CmdArg, CmdArgList, CoreCmd, Error as ProtoError, RespVersion, SelectDb, command_spec_sub,
+  put_bulk, put_err_msg, put_noauth, put_ok, put_pong, put_push_len, put_reply_frame,
 };
 use anydb_valkey_store::Error as StoreError;
 use hio::RemoteWake;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
-use hipstr::LocalHipStr;
 
 use crate::{
-  acl::{AclCatFlags, AclPolicy, DenyReason, command_category_li},
-  command_acl::{
-    Access, access, put_deny_reply, put_noperm_reply, put_parse_error, valid_login_text,
-  },
-  command_admin::set_client_name,
+  acl::{AclCatFlags, Deny, DenyReason, command_category_li, command_has_sub},
+  command_acl::{Access, access, put_deny_reply, put_parse_error},
   command_list::is_blocking_cmd,
   command_store::{exec_data_cmd, is_read_only_cmd},
   error::{Error, Result},
-  key_meta::keys_allowed,
-  login_reply::{clamp_i64, put_str, put_wrongpass},
-  meta_store::AuthRefreshCtx,
   pubsub_command::{is_allowed_in_subscribed_mode, is_pubsub_command, put_subscribed_error},
   reply::ReplySink,
   server::ValkeyServer,
@@ -47,8 +37,6 @@ use crate::{
   store_ctx::StoreCtx,
 };
 
-/// Bound on one `AUTH` lookup.
-const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounded retries of one write after a database rotation raced its fence.
 pub(crate) const DB_EPOCH_RETRY: u32 = 4;
 /// Server version reported by `HELLO` and `INFO`.
@@ -73,17 +61,43 @@ pub(crate) struct Parsed<'a> {
   pub(crate) list: &'a CmdArgList<'a>,
 }
 
-/// One login attempt parsed from `AUTH` or `HELLO`.
-struct LoginSpec<'a> {
-  /// ACL user name, possibly carrying `<user>@<tenant>`.
-  user: &'a str,
-  /// Explicit tenant from `AUTH <tenant>:<password>`.
-  tenant_hint: Option<&'a str>,
-  /// Plain password credential.
-  password: &'a [u8],
-}
-
 impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+  /// Evaluates the unified ACL check of one invocation.
+  ///
+  /// Returns `true` after writing the denial, so the caller stops before any
+  /// handler or queue mutation. The check is skipped for an unauthenticated
+  /// session and for the two login commands.
+  fn check_invocation(
+    &self,
+    session: &ValkeySession,
+    name: &[u8],
+    list: &CmdArgList<'_>,
+    out: &mut LocalBufMut,
+  ) -> Result<bool> {
+    if session.identity.is_none()
+      || name.eq_ignore_ascii_case(b"AUTH")
+      || name.eq_ignore_ascii_case(b"HELLO")
+    {
+      return Ok(false);
+    }
+    let sub = sub_of(name, list);
+    // A command queued behind an earlier `SELECT` is evaluated against the
+    // database the transaction has reached, not the one still selected on the
+    // wire. `EXEC` replay clears `in_multi`, so it uses the replayed database.
+    let db_id = if session.in_multi {
+      session.transaction_db_id.unwrap_or(session.db_id)
+    } else {
+      session.db_id
+    };
+    let Some(deny) = session.policy.check(name, sub, list.arg_li(), db_id.get()) else {
+      return Ok(false);
+    };
+    let object = deny_object(name, sub, deny, list.arg_li());
+    self.acl_log_record(session, deny.reason, object);
+    put_deny_reply(out, name, deny.reason)?;
+    Ok(true)
+  }
+
   /// Serves one decoded command argument list.
   ///
   /// # Errors
@@ -119,27 +133,15 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       return Ok(SessionControl::Close);
     }
     let core = list.parse_core();
-    let sub = sub_of(name, core.as_ref().ok(), &list);
-    match access(
-      session,
-      name,
-      sub,
-      list.rest().first().map(CmdArg::as_bytes),
-      core.as_ref().ok(),
-    ) {
-      Access::Allow => {}
-      Access::NoAuth => {
-        put_noauth(out)?;
-        return Ok(SessionControl::Continue);
+    if access(session, name, core.as_ref().ok()) == Access::NoAuth {
+      put_noauth(out)?;
+      return Ok(SessionControl::Continue);
+    }
+    if self.check_invocation(session, name, &list, out)? {
+      if session.in_multi {
+        session.txn.dirty = true;
       }
-      Access::NoPerm => {
-        if session.in_multi {
-          session.txn.dirty = true;
-        }
-        self.acl_log_record(session, DenyReason::Command, name);
-        put_noperm_reply(out, name)?;
-        return Ok(SessionControl::Continue);
-      }
+      return Ok(SessionControl::Continue);
     }
     if version == RespVersion::Resp2 && session.subscribed && !is_allowed_in_subscribed_mode(name) {
       put_subscribed_error(out, name)?;
@@ -343,10 +345,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
           put_err_msg(out, b"DB index is out of range")?;
           return Ok(SessionControl::Continue);
         }
-        if !session.policy.allows_db(db) {
-          put_noperm_reply(out, name)?;
-          return Ok(SessionControl::Continue);
-        }
+        // The unified ACL check above already evaluated the target database of
+        // this `SELECT` through its `DbIdArgs::Position` row.
         // A `SELECT` inside `MULTI` is replayed by `EXEC`, so it must not clear
         // the queue or the `WATCH` set of the session. It only switches the
         // selected database and primes the physical map; the transaction
@@ -412,24 +412,15 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       return Ok(SessionControl::Close);
     }
     let core = list.parse_core();
-    let sub = sub_of(name, core.as_ref().ok(), &list);
-    match access(
-      session,
-      name,
-      sub,
-      list.rest().first().map(CmdArg::as_bytes),
-      core.as_ref().ok(),
-    ) {
-      Access::Allow => {}
-      Access::NoAuth => {
-        put_noauth(out)?;
-        return Ok(SessionControl::Continue);
-      }
-      Access::NoPerm => {
-        self.acl_log_record(session, DenyReason::Command, name);
-        put_noperm_reply(out, name)?;
-        return Ok(SessionControl::Continue);
-      }
+    if access(session, name, core.as_ref().ok()) == Access::NoAuth {
+      put_noauth(out)?;
+      return Ok(SessionControl::Continue);
+    }
+    // A replayed command passed the unified check when it was queued, but the
+    // transaction may have moved to another database and a peer may have
+    // changed the ACL since, so replay re-evaluates every dimension.
+    if self.check_invocation(session, name, &list, out)? {
+      return Ok(SessionControl::Continue);
     }
     let parsed = Parsed {
       name,
@@ -441,200 +432,6 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       .await
   }
 
-  /// Serves `HELLO [2|3] [AUTH user pass] [SETNAME name]`.
-  async fn cmd_hello(
-    &self,
-    session: &mut ValkeySession,
-    arg: HelloArg<'_>,
-    out: &mut LocalBufMut,
-    abort: &AbortToken,
-  ) -> Result<SessionControl> {
-    if let Some(version) = arg.version {
-      session.set_version(version);
-    }
-    if let Some(name) = arg.setname
-      && !set_client_name(session, name)
-    {
-      put_err_msg(out, b"invalid client name")?;
-      return Ok(SessionControl::Continue);
-    }
-    if let Some(auth) = arg.auth {
-      let spec = LoginSpec {
-        user: from_utf8(auth.user).unwrap_or(""),
-        tenant_hint: None,
-        password: auth.pass,
-      };
-      if !Box::pin(self.do_auth(session, spec, out, abort)).await? {
-        return Ok(SessionControl::Continue);
-      }
-    }
-    let version = session.version;
-    put_map_len(out, version, Some(7))?;
-    put_str(out, "server")?;
-    put_str(out, "valkey")?;
-    put_str(out, "version")?;
-    put_str(out, SERVER_VERSION)?;
-    put_str(out, "proto")?;
-    put_integer(out, i64::from(version.hello_ver()))?;
-    put_str(out, "id")?;
-    put_integer(out, clamp_i64(session.client_id))?;
-    put_str(out, "mode")?;
-    put_str(out, "standalone")?;
-    put_str(out, "role")?;
-    let role = if self.repl.borrow().is_replica(session.tenant_id()) {
-      "slave"
-    } else {
-      "master"
-    };
-    put_str(out, role)?;
-    put_str(out, "modules")?;
-    put_array_len(out, Some(0))?;
-    Ok(SessionControl::Continue)
-  }
-
-  /// Serves `AUTH [user] password` and `AUTH <tenant>:<password>`.
-  async fn cmd_auth(
-    &self,
-    session: &mut ValkeySession,
-    arg: AuthArg<'_>,
-    out: &mut LocalBufMut,
-    abort: &AbortToken,
-  ) -> Result<SessionControl> {
-    let spec = match arg.user {
-      Some(user) => LoginSpec {
-        user: from_utf8(user).unwrap_or(""),
-        tenant_hint: None,
-        password: arg.pass,
-      },
-      None => match arg.pass.iter().position(|byte| *byte == b':') {
-        Some(idx) => LoginSpec {
-          user: "default",
-          tenant_hint: Some(from_utf8(&arg.pass[..idx]).unwrap_or("")),
-          password: &arg.pass[idx + 1..],
-        },
-        None => LoginSpec {
-          user: "default",
-          tenant_hint: None,
-          password: arg.pass,
-        },
-      },
-    };
-    if Box::pin(self.do_auth(session, spec, out, abort)).await? {
-      put_ok(out)?;
-    }
-    Ok(SessionControl::Continue)
-  }
-
-  /// Resolves, verifies and installs one login.
-  async fn do_auth(
-    &self,
-    session: &mut ValkeySession,
-    spec: LoginSpec<'_>,
-    out: &mut LocalBufMut,
-    abort: &AbortToken,
-  ) -> Result<bool> {
-    if !valid_login_text(spec.user.as_bytes())
-      || spec
-        .tenant_hint
-        .is_some_and(|tenant| !valid_login_text(tenant.as_bytes()))
-    {
-      put_wrongpass(out)?;
-      return Ok(false);
-    }
-    let peer_host = session
-      .peer
-      .map(|addr| addr.ip().to_canonical().to_string());
-    let req = EngineLoginReq {
-      engine: EngineKind::Valkey,
-      role_name: spec.user,
-      database_name: session.db_name.as_str(),
-      tenant_hint: spec.tenant_hint,
-      sni_host: session.sni.as_ref().map(LocalHipStr::as_str),
-      is_tls: session.is_tls,
-      default_tenant: self.default_tenant(),
-    };
-    let now = Instant::now();
-    let mut budget = session.statement_budget(now);
-    if budget.stmt_deadline.is_none() {
-      budget = TimeoutBudget::new(Some(now + AUTH_TIMEOUT), None, None);
-    }
-    let mut lookup = match Box::pin(self.resolve_login_synced(
-      &req,
-      peer_host.as_deref(),
-      budget,
-      abort,
-      &mut session.acl_sync,
-    ))
-    .await
-    {
-      Ok(lookup) => lookup,
-      Err(Error::Auth) | Err(Error::Base(BaseError::Auth)) => {
-        put_wrongpass(out)?;
-        return Ok(false);
-      }
-      Err(err) => return Err(err),
-    };
-    if !lookup.verify_password(spec.password) {
-      let tenant_id = lookup.tenant_id();
-      let tenant_name = lookup.auth.identity.tenant_name.clone();
-      if let Some(refreshed) = Box::pin(self.refresh_acl_after_auth_miss(
-        AuthRefreshCtx {
-          req: &req,
-          peer_host: peer_host.as_deref(),
-          budget,
-          abort,
-          tenant_id,
-          tenant_name: tenant_name.as_str(),
-        },
-        &mut session.acl_sync,
-      ))
-      .await?
-      {
-        lookup = refreshed;
-      }
-      if !lookup.verify_password(spec.password) {
-        put_wrongpass(out)?;
-        return Ok(false);
-      }
-    }
-    if let Some(old) = session.lease.take() {
-      let _ = Box::pin(self.auth().release_conn_lease(old)).await;
-    }
-    if session.driver_id != 0 {
-      Box::pin(self.release_guard(session.driver_id)).await;
-    }
-    let lease = match Box::pin(self.auth().acquire_conn_lease(
-      &lookup,
-      TimeoutBudget::empty(),
-      abort,
-    ))
-    .await
-    {
-      Ok(lease) => lease,
-      Err(_) => {
-        // The previous slot is already gone, so fail closed instead of
-        // leaving an authenticated session without a connection lease.
-        session.identity = None;
-        session.policy = AclPolicy::default();
-        session.lease = None;
-        session.auth_required = true;
-        put_err_msg(out, b"max number of clients reached")?;
-        return Ok(false);
-      }
-    };
-    let old_tenant = session.tenant_id();
-    let new_tenant = lookup.auth.identity.tenant_id;
-    session.authenticate(lookup);
-    if old_tenant != new_tenant {
-      // A subscription belongs to the identity that created it, so a login that
-      // lands in another tenant starts with an empty pub/sub state.
-      session.pubsub.detach_all();
-      session.subscribed = false;
-    }
-    session.lease = Some(lease);
-    Ok(true)
-  }
-
   /// Serves every command outside the core connection and introspection set.
   async fn cmd_other(
     &self,
@@ -644,25 +441,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     out: &mut LocalBufMut,
     abort: &AbortToken,
   ) -> Result<SessionControl> {
-    let Parsed { name, core, list } = parsed;
-    let sub = sub_of(name, core.as_ref().ok(), list);
-    if let Some(deny) = session
-      .policy
-      .check(name, sub, list.arg_li(), session.db_id.get())
-    {
-      let object = list
-        .arg_li()
-        .get(deny.arg_idx)
-        .map_or(name, CmdArg::as_bytes);
-      self.acl_log_record(session, deny.reason, object);
-      put_deny_reply(out, name, deny.reason)?;
-      return Ok(SessionControl::Continue);
-    }
-    if !keys_allowed(&session.policy, name, list.arg_li()) {
-      self.acl_log_record(session, DenyReason::Key, name);
-      put_deny_reply(out, name, DenyReason::Key)?;
-      return Ok(SessionControl::Continue);
-    }
+    let Parsed { name, .. } = parsed;
+    // The unified ACL check of `dispatch_command` already evaluated the database,
+    // command, key and channel dimensions of this invocation.
     let backend = &self.backend;
     // Borrow the decoded request arguments instead of copying them.
     let arg_li = raw_li.get(1..).unwrap_or(&[]);
@@ -765,17 +546,40 @@ pub(crate) fn is_db_independent_cmd(name: &[u8]) -> bool {
     || name.eq_ignore_ascii_case(b"SWAPDB")
 }
 
+/// Object recorded in `ACL LOG` and rendered in the denial message.
+///
+/// A command denial names the full command (`CONFIG|GET`), while a database
+/// denial without a concrete argument index also falls back to the full name,
+/// matching the upstream log object.
+fn deny_object<'a>(
+  name: &'a [u8],
+  sub: Option<&[u8]>,
+  deny: Deny,
+  arg_li: &'a [CmdArg<'a>],
+) -> &'a [u8] {
+  let full_name = || {
+    sub
+      .and_then(|sub| command_spec_sub(name, sub))
+      .map_or(name, |spec| spec.name)
+  };
+  if deny.reason == DenyReason::Command || (deny.reason == DenyReason::Db && deny.arg_idx == 0) {
+    return full_name();
+  }
+  arg_li
+    .get(deny.arg_idx)
+    .map_or_else(full_name, CmdArg::as_bytes)
+}
+
 /// Subcommand used by the ACL rule of one invocation.
-fn sub_of<'a>(
-  name: &[u8],
-  core: Option<&CoreCmd<'a>>,
-  list: &'a CmdArgList<'a>,
-) -> Option<&'a [u8]> {
-  match core {
-    Some(CoreCmd::Acl(arg)) | Some(CoreCmd::Client(arg)) => Some(arg.sub),
-    Some(CoreCmd::Command(arg)) => arg.sub,
-    _ if name.eq_ignore_ascii_case(b"PUBSUB") => list.rest().first().map(CmdArg::as_bytes),
-    _ => None,
+///
+/// The static catalogue decides whether `name` is a container, so every path
+/// (main dispatch, `MULTI` queue, Lua and `ACL DRYRUN`) resolves a subcommand
+/// with the same rule.
+fn sub_of<'a>(name: &[u8], list: &'a CmdArgList<'a>) -> Option<&'a [u8]> {
+  if command_has_sub(name) {
+    list.rest().first().map(CmdArg::as_bytes)
+  } else {
+    None
   }
 }
 

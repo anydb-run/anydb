@@ -86,7 +86,21 @@ impl AclPolicy {
   ///
   /// Returns [`Error::Protocol`] if any persisted rule clause is invalid.
   pub fn try_from_record_li(record_li: &[AclRecord]) -> Result<Self> {
+    // A resident role that declares a command grant is replayed from the
+    // least-privilege command seed, so `+@read` grants exactly the read
+    // surface instead of layering onto an implicit `+@all`. A role with only
+    // deny rules, or only key, channel, host or database rows, keeps the
+    // permissive command surface those clauses narrow independently.
+    let command_scoped = record_li
+      .iter()
+      .any(|record| is_root_command_grant(record.pattern.as_bytes()));
     let mut policy = Self::default();
+    if command_scoped {
+      // Only the command dimension starts from `-@all`; keys, channels and
+      // databases keep their permissive defaults so a read grant such as
+      // `+@read` does not accidentally deny every key of the role.
+      policy.root_mut().deny_all_commands();
+    }
     for record in record_li {
       policy.apply_record_clause(record.pattern.as_bytes())?;
     }
@@ -200,15 +214,6 @@ impl AclPolicy {
       .selector_li
       .iter()
       .any(|selector| selector.allows_key_access(key, required))
-  }
-
-  /// Whether every key is reachable with the requested permission bits.
-  #[must_use]
-  pub(crate) fn allows_all_keys(&self, required: u8) -> bool {
-    self
-      .selector_li
-      .iter()
-      .any(|selector| selector.allows_all_keys(required))
   }
 
   /// Whether `name` is runnable under this policy.
@@ -350,9 +355,7 @@ impl AclPolicy {
           selector.command_rule_str(),
           selector.key_pattern_li().join(" "),
           selector.channel_pattern_li().join(" "),
-          selector
-            .db_clause()
-            .unwrap_or_else(|| String::from("alldbs")),
+          selector.db_field(),
         ]
       })
       .collect()
@@ -364,7 +367,14 @@ impl AclPolicy {
     let mut text = String::from("role ");
     text.push_str(name);
     text.push(' ');
-    text.push_str(&self.root().render());
+    text.push_str(&self.describe_role());
+    text
+  }
+
+  /// Renders the rules of one role without its `role <name>` prefix.
+  #[must_use]
+  pub(crate) fn describe_role(&self) -> String {
+    let mut text = self.root().render();
     for selector in self.selector_li.iter().skip(1) {
       text.push_str(" (");
       text.push_str(&selector.render());
@@ -391,7 +401,21 @@ impl AclPolicy {
   ) -> String {
     let mut text = String::from("user ");
     text.push_str(name);
-    text.push_str(if enabled { " on" } else { " off" });
+    text.push(' ');
+    text.push_str(&self.describe_user(enabled, nopass, verifier_li, role_name_li));
+    text
+  }
+
+  /// Renders the rules of one user without its `user <name>` prefix.
+  #[must_use]
+  pub(crate) fn describe_user(
+    &self,
+    enabled: bool,
+    nopass: bool,
+    verifier_li: &[AuthCredential],
+    role_name_li: &[LocalHipStr<'static>],
+  ) -> String {
+    let mut text = String::from(if enabled { "on" } else { "off" });
     if nopass {
       text.push_str(" nopass");
     }
@@ -464,10 +488,7 @@ impl AclPolicy {
   }
 
   fn root_mut(&mut self) -> &mut AclSelector {
-    if self.selector_li.is_empty() {
-      self.selector_li.push(AclSelector::root());
-    }
-    // The vector is non-empty after the push above.
+    // Every constructor and clause path keeps at least one root selector.
     &mut self.selector_li[0]
   }
 
@@ -522,6 +543,11 @@ fn strip_ascii_prefix_ignore_case<'a>(raw: &'a [u8], prefix: &[u8]) -> Option<&'
   } else {
     None
   }
+}
+
+/// Whether one persisted root row grants a command or category rule.
+fn is_root_command_grant(raw: &[u8]) -> bool {
+  !raw.starts_with(b"(") && raw.first() == Some(&b'+')
 }
 
 /// Flag bits implied by one rendered ACL clause.
