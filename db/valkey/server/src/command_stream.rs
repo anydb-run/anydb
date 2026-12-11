@@ -3,14 +3,18 @@
 use std::time::Duration;
 
 use anydb_kv::KvClient;
+use anydb_valkey_proto::RespVersion;
 use anydb_valkey_queue::{
   AddId, IdBound, StreamEntry, StreamId, StreamRead, StreamReadId, TrimBy, TrimCfg, XAddCfg,
   XReadCfg,
 };
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::StoreCtx,
-  command_store::{arity_err, integer_reply, parse_i64, parse_u64, queue_err, syntax_err},
+  command_store::{
+    arity_err, integer_reply, parse_positive_count, parse_u64, queue_err, syntax_err,
+  },
   command_stream_group::exec_stream_group_cmd,
   error::Result,
   reply::ReplySink,
@@ -129,11 +133,10 @@ async fn cmd_xrange<B: KvClient + 'static>(
   match arg_li.get(3..).unwrap_or(&[]) {
     [] => {}
     [flag, raw] if flag.eq_ignore_ascii_case(b"COUNT") => {
-      let Some(raw) = parse_i64(raw) else {
-        sink.error_body(b"ERR value is not an integer or out of range")?;
+      let Some(parsed) = parse_positive_count(Some(raw), sink)? else {
         return Ok(true);
       };
-      count = Some(usize::try_from(raw.max(0)).unwrap_or(usize::MAX));
+      count = Some(parsed);
     }
     _ => return syntax_err(sink),
   }
@@ -165,7 +168,13 @@ async fn cmd_xdel<B: KvClient + 'static>(
   if raw_li.is_empty() {
     return arity_err(sink, b"XDEL");
   }
-  let Some(id_li) = parse_stream_id_li(raw_li) else {
+  let mut seen: HashSet<&[u8]> = HashSet::new();
+  let unique_li: Vec<Vec<u8>> = raw_li
+    .iter()
+    .filter(|id| seen.insert(id.as_slice()))
+    .cloned()
+    .collect();
+  let Some(id_li) = parse_stream_id_li(&unique_li) else {
     sink.error_body(b"ERR Invalid stream ID specified as stream command argument")?;
     return Ok(true);
   };
@@ -184,7 +193,10 @@ async fn cmd_xdel<B: KvClient + 'static>(
   }
   match queue.xdel(key, &id_li).await {
     Ok(cnt) => {
-      ctx.add_removed(removed_byte);
+      // Only a successful delete reclaims the prefetched entry payloads.
+      if cnt > 0 {
+        ctx.add_removed(removed_byte);
+      }
       integer_reply(sink, cnt)
     }
     Err(err) => queue_err(sink, err),
@@ -238,10 +250,10 @@ async fn cmd_xread<B: KvClient + 'static>(
       break;
     }
     if token.eq_ignore_ascii_case(b"COUNT") {
-      let Some(raw) = arg_li.get(idx + 1).and_then(|raw| parse_i64(raw)) else {
-        return syntax_err(sink);
+      let Some(count) = parse_positive_count(arg_li.get(idx + 1), sink)? else {
+        return Ok(true);
       };
-      cfg.count = Some(usize::try_from(raw.max(0)).unwrap_or(usize::MAX));
+      cfg.count = Some(count);
       idx += 2;
       continue;
     }
@@ -310,13 +322,25 @@ pub(crate) fn put_entry(sink: &mut ReplySink<'_>, entry: &StreamEntry) -> Result
 }
 
 /// Writes one `XREAD` / `XREADGROUP` reply.
+///
+/// RESP3 streams the reply as a map from stream key to entries; RESP2 keeps the
+/// flat array of `[key, entries]` pairs.
 pub(crate) fn put_read_li(sink: &mut ReplySink<'_>, read_li: Vec<StreamRead>) -> Result<bool> {
-  sink.array_len(read_li.len())?;
+  let resp3 = sink.version() == RespVersion::Resp3;
+  if resp3 {
+    sink.map_len(read_li.len())?;
+  } else {
+    sink.array_len(read_li.len())?;
+  }
   for read in read_li {
-    sink.array_len(2)?;
+    if !resp3 {
+      sink.array_len(2)?;
+    }
     sink.bulk(Some(&read.key))?;
     put_entry_li(sink, read.entry_li)?;
-    sink.end()?;
+    if !resp3 {
+      sink.end()?;
+    }
   }
   sink.end()?;
   Ok(true)

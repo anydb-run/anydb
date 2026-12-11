@@ -631,7 +631,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     } else {
       budget
     };
-    let ctx = StoreCtx::new(backend, session.tenant_id(), session.db_id);
+    let ctx = StoreCtx::new(backend, session.tenant_id(), session.db_id, &session.policy);
     let mut sink = ReplySink::wire(out, session.version);
     let mark = sink.mark();
     let result = guarded(

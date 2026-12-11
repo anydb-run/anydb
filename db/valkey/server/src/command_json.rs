@@ -9,6 +9,7 @@ use core::str::from_utf8;
 
 use anydb_kv::KvClient;
 use anydb_valkey_json::{Error as JsonError, GetCfg, JsonEngine, JsonResp, MSetItem, SetCfg};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::{JsonHandle, JsonStore, StoreCtx},
@@ -265,9 +266,10 @@ async fn cmd_mset<B: KvClient + 'static>(
 
 /// Distinct keys of one `JSON.MSET` batch in first-seen order.
 fn unique_key_li(item_li: &[MSetItem]) -> Vec<Vec<u8>> {
+  let mut seen = HashSet::new();
   let mut out: Vec<Vec<u8>> = Vec::with_capacity(item_li.len());
   for item in item_li {
-    if !out.iter().any(|key| key == &item.key) {
+    if seen.insert(item.key.as_slice()) {
       out.push(item.key.clone());
     }
   }
@@ -326,8 +328,17 @@ async fn cmd_del<B: KvClient + 'static>(
     Err(err) => return json_err(sink, err),
   };
   if removed > 0 {
-    if let Some(before) = before {
-      ctx.add_removed(before);
+    // Removing a sub-path subtracts only the difference; deleting the root
+    // drops the whole document.
+    let after = doc_size(&engine, key).await;
+    match (before, after) {
+      (Some(before), Some(after)) => {
+        let delta =
+          i64::try_from(after).unwrap_or(i64::MAX) - i64::try_from(before).unwrap_or(i64::MAX);
+        ctx.add_logical(delta);
+      }
+      (Some(before), None) => ctx.add_removed(before),
+      (None, _) => {}
     }
     match sync_json_write(ctx, key).await {
       Ok(()) => {}
@@ -641,17 +652,23 @@ fn put_resp(sink: &mut ReplySink<'_>, resp: &JsonResp) -> Result<()> {
   match resp {
     JsonResp::Null => sink.null()?,
     JsonResp::Bool(value) => sink.bulk(Some(if *value { b"true" } else { b"false" }))?,
-    JsonResp::Number(text) => sink.bulk(Some(text.as_bytes()))?,
+    JsonResp::Number(text) => match text.parse::<i64>() {
+      Ok(value) => sink.integer(value)?,
+      Err(_) => sink.bulk(Some(text.as_bytes()))?,
+    },
     JsonResp::Text(text) => sink.bulk(Some(text.as_bytes()))?,
+    // Arrays and objects lead with the `[` or `{` marker, then their items.
     JsonResp::Array(item_li) => {
-      sink.array_len(item_li.len())?;
+      sink.array_len(item_li.len().saturating_add(1))?;
+      sink.bulk(Some(b"["))?;
       for item in item_li {
         put_resp(sink, item)?;
       }
       sink.end()?;
     }
     JsonResp::Object(pair_li) => {
-      sink.array_len(pair_li.len().saturating_mul(2))?;
+      sink.array_len(pair_li.len().saturating_mul(2).saturating_add(1))?;
+      sink.bulk(Some(b"{"))?;
       for (key, value) in pair_li {
         sink.bulk(Some(key.as_bytes()))?;
         put_resp(sink, value)?;

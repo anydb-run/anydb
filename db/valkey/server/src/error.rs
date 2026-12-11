@@ -5,6 +5,7 @@ use std::io::Error as IoError;
 
 use anydb_base::Error as BaseError;
 use anydb_valkey_proto::Error as RespError;
+use anydb_valkey_search::Error as SearchError;
 use anydb_valkey_store::Error as StoreError;
 use thiserror::Error;
 
@@ -23,6 +24,9 @@ pub enum Error {
   /// The Valkey metadata store failed.
   #[error(transparent)]
   Store(#[from] StoreError),
+  /// The Valkey search engine failed.
+  #[error(transparent)]
+  Search(#[from] SearchError),
   /// The listener received a login for another engine.
   #[error("valkey listener received a foreign engine login")]
   ForeignEngine,
@@ -55,6 +59,11 @@ impl From<Error> for BaseError {
       Error::Store(err) => match err {
         StoreError::Base(base) => base,
         StoreError::Kv(kv) => Self::from(kv),
+        other => Self::Io(IoError::other(other.to_string())),
+      },
+      Error::Search(err) => match err {
+        SearchError::Base(base) => base,
+        SearchError::Kv(kv) => Self::from(kv),
         other => Self::Io(IoError::other(other.to_string())),
       },
       Error::ForeignEngine => Self::Protocol("valkey listener received a foreign engine login"),

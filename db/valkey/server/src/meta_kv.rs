@@ -1,12 +1,14 @@
 //! Low-level KV snapshot scans, epoch CAS loops, and sparse database directory operations.
 
 use core::cell::{Cell, RefCell};
-use std::time::Instant;
+use std::{io::Error as IoError, time::Instant};
 
 use anydb_base::{DatabaseId, Error as BaseError, TenantId, TimeoutBudget, cas_backoff_wait};
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
+use anydb_valkey_search::Error as SearchError;
 use anydb_valkey_store::{
-  Result as StoreResult, db_end, parse_db_id_from_user_key, tenant_end, tenant_prefix,
+  Error as StoreError, Result as StoreResult, db_end, parse_db_id_from_user_key, tenant_end,
+  tenant_prefix,
 };
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
@@ -110,6 +112,15 @@ impl AclEpochMap {
 
 pub(crate) fn within_cooldown(last_sync_ms: u64, cooldown_ms: u64, now: u64) -> bool {
   last_sync_ms != 0 && cooldown_ms > 0 && now.saturating_sub(last_sync_ms) < cooldown_ms
+}
+
+/// Maps one search failure onto the store error reported by `FLUSHALL`.
+fn search_to_store(err: SearchError) -> StoreError {
+  match err {
+    SearchError::Base(base) => StoreError::Base(base),
+    SearchError::Kv(kv) => StoreError::Kv(kv),
+    other => StoreError::Base(BaseError::Io(IoError::other(other.to_string()))),
+  }
 }
 
 fn next_scan_key(key: &[u8]) -> Vec<u8> {
@@ -441,10 +452,15 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     let mut db_id_li: Vec<u64> = db_set.into_iter().collect();
     db_id_li.sort_unstable();
     for id in db_id_li {
+      let db_id = DatabaseId::new(id);
+      // Every flushed database also drops its search registry, aliases and
+      // index intervals so no zombie index survives a `FLUSHALL`.
       self
-        .open(tenant_id, DatabaseId::new(id))?
+        .open_search(tenant_id, db_id)
         .flush_db()
-        .await?;
+        .await
+        .map_err(search_to_store)?;
+      self.open(tenant_id, db_id)?.flush_db().await?;
     }
     if !delete_key_li.is_empty() {
       let mut txn =

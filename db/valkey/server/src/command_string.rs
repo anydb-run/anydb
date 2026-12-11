@@ -1,15 +1,17 @@
 //! Valkey string command dispatch over [`ValkeyStore`].
 
-use std::rc::Rc;
+use core::result::Result as CoreResult;
 
 use anydb_kv::KvClient;
-use anydb_valkey_store::{Expire, KeyValue, SetCfg, ValkeyStore};
+use anydb_valkey_store::{Expire, GetExOpt, SetCfg};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::StoreCtx,
+  command_search::{index_err, sync_delete},
   command_store::{
-    arity_err, bool_reply, format_f64, integer_reply, parse_f64, parse_i64, parse_u64, store_err,
-    syntax_err,
+    arity_err, bool_reply, format_f64, integer_reply, open, parse_f64, parse_i64, parse_kv_pair_li,
+    parse_u64, store_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
@@ -106,19 +108,19 @@ pub(crate) async fn exec_string_cmd<B: KvClient + 'static>(
     let Some(handle) = open(ctx, sink)? else {
       return Ok(true);
     };
-    let val = match handle.get(key).await {
+    // The read and the delete commit in one transaction, so a concurrent
+    // writer can never observe the value after it was returned.
+    let val = match handle.get_del(key).await {
       Ok(val) => val,
       Err(err) => return store_err(sink, err),
     };
-    let Some(val) = val else {
-      sink.null()?;
-      return Ok(true);
-    };
-    if let Err(err) = handle.del(&[key.to_vec()]).await {
-      return store_err(sink, err);
+    match val {
+      Some(val) => {
+        ctx.add_removed(val.len());
+        sink.bulk(Some(&val))?;
+      }
+      None => sink.null()?,
     }
-    ctx.add_removed(val.len());
-    sink.bulk(Some(&val))?;
     return Ok(true);
   }
   if name.eq_ignore_ascii_case(b"GETEX") {
@@ -252,20 +254,6 @@ pub(crate) async fn exec_string_cmd<B: KvClient + 'static>(
   Ok(false)
 }
 
-/// Opens the cached store of one command, writing any open error.
-fn open<B: KvClient + 'static>(
-  ctx: &StoreCtx<'_, B>,
-  sink: &mut ReplySink<'_>,
-) -> Result<Option<Rc<ValkeyStore<B>>>> {
-  match ctx.open() {
-    Ok(handle) => Ok(Some(handle)),
-    Err(err) => {
-      store_err(sink, err)?;
-      Ok(None)
-    }
-  }
-}
-
 /// Serves `SET key value [NX|XX] [GET] [KEEPTTL] [EX|PX|EXAT|PXAT ttl]`.
 async fn cmd_set<B: KvClient + 'static>(
   ctx: &StoreCtx<'_, B>,
@@ -326,6 +314,11 @@ async fn cmd_set<B: KvClient + 'static>(
         ctx.add_logical(
           i64::try_from(val.len()).unwrap_or(i64::MAX) - i64::try_from(old_len).unwrap_or(i64::MAX),
         );
+        // An overwrite can replace an indexed Hash or JSON container, so its
+        // search document must leave the engine.
+        if let Err(err) = sync_delete(ctx, key).await {
+          return index_err(sink, err);
+        }
       }
       if cfg.get {
         sink.bulk(out.old.as_deref())?;
@@ -370,8 +363,9 @@ async fn cmd_setex<B: KvClient + 'static>(
     Ok(out) => {
       if out.applied {
         ctx.add_written(value.len());
-      }
-      if out.applied {
+        if let Err(err) = sync_delete(ctx, key).await {
+          return index_err(sink, err);
+        }
         sink.status(b"OK")?;
       } else {
         sink.null()?;
@@ -411,6 +405,14 @@ async fn cmd_mset<B: KvClient + 'static>(
   match handle.mset(&pair_li).await {
     Ok(()) => {
       ctx.add_written(written);
+      let mut seen: HashSet<&[u8]> = HashSet::new();
+      for (key, _) in &pair_li {
+        if seen.insert(key.as_slice())
+          && let Err(err) = sync_delete(ctx, key).await
+        {
+          return index_err(sink, err);
+        }
+      }
       sink.status(b"OK")?;
       Ok(true)
     }
@@ -427,98 +429,62 @@ async fn cmd_getex<B: KvClient + 'static>(
   let Some(key) = arg_li.first() else {
     return arity_err(sink, b"GETEX");
   };
-  let mut expire = None;
-  let mut persist = false;
-  let rest = arg_li.get(1..).unwrap_or(&[]);
-  match rest {
-    [] => {}
-    [flag] if flag.eq_ignore_ascii_case(b"PERSIST") => persist = true,
-    [flag, raw] if flag.eq_ignore_ascii_case(b"EX") => {
-      let Some(ttl) = parse_i64(raw) else {
-        sink.error_body(b"ERR value is not an integer or out of range")?;
-        return Ok(true);
-      };
-      expire = Some(ExpireKind::Relative(ttl, 1));
+  let expire = match parse_getex_opt(arg_li.get(1..).unwrap_or(&[])) {
+    Ok(expire) => expire,
+    Err(body) => {
+      sink.error_body(body)?;
+      return Ok(true);
     }
-    [flag, raw] if flag.eq_ignore_ascii_case(b"PX") => {
-      let Some(ttl) = parse_i64(raw) else {
-        sink.error_body(b"ERR value is not an integer or out of range")?;
-        return Ok(true);
-      };
-      expire = Some(ExpireKind::Relative(ttl, 0));
-    }
-    [flag, raw] if flag.eq_ignore_ascii_case(b"EXAT") => {
-      let Some(ttl) = parse_i64(raw) else {
-        sink.error_body(b"ERR value is not an integer or out of range")?;
-        return Ok(true);
-      };
-      expire = Some(ExpireKind::Absolute(ttl, true));
-    }
-    [flag, raw] if flag.eq_ignore_ascii_case(b"PXAT") => {
-      let Some(ttl) = parse_i64(raw) else {
-        sink.error_body(b"ERR value is not an integer or out of range")?;
-        return Ok(true);
-      };
-      expire = Some(ExpireKind::Absolute(ttl, false));
-    }
-    _ => return syntax_err(sink),
-  }
+  };
   let Some(handle) = open(ctx, sink)? else {
     return Ok(true);
   };
-  let val = match handle.get(key).await {
+  // The TTL change and the value read commit in one transaction.
+  let val = match handle.get_ex(key, expire).await {
     Ok(val) => val,
     Err(err) => return store_err(sink, err),
   };
-  let Some(val) = val else {
-    sink.null()?;
-    return Ok(true);
+  match val {
+    Some(val) => {
+      sink.bulk(Some(&val))?;
+      Ok(true)
+    }
+    None => {
+      sink.null()?;
+      Ok(true)
+    }
+  }
+}
+
+/// Error body of one malformed `GETEX` expiry argument.
+const ERR_INTEGER: &[u8] = b"ERR value is not an integer or out of range";
+/// Error body of a non-positive `GETEX` expiry argument.
+const ERR_INVALID_EXPIRE: &[u8] = b"ERR invalid expire time";
+
+/// Parses the `GETEX` expiry clause into the store's four-variant option.
+fn parse_getex_opt(rest: &[Vec<u8>]) -> CoreResult<GetExOpt, &'static [u8]> {
+  let (flag, raw) = match rest {
+    [] => return Ok(GetExOpt::Keep),
+    [flag] if flag.eq_ignore_ascii_case(b"PERSIST") => return Ok(GetExOpt::Persist),
+    [flag, raw] => (flag, raw),
+    _ => return Err(b"ERR syntax error"),
   };
-  let res = if persist {
-    handle.persist(key).await.map(|_| ())
+  let Some(ttl) = parse_i64(raw) else {
+    return Err(ERR_INTEGER);
+  };
+  let opt = if flag.eq_ignore_ascii_case(b"EX") {
+    GetExOpt::Ex(ttl)
+  } else if flag.eq_ignore_ascii_case(b"PX") {
+    GetExOpt::Px(ttl)
+  } else if flag.eq_ignore_ascii_case(b"EXAT") {
+    GetExOpt::ExAt(ttl)
+  } else if flag.eq_ignore_ascii_case(b"PXAT") {
+    GetExOpt::PxAt(ttl)
   } else {
-    match expire {
-      Some(kind) => kind.apply(&handle, key).await,
-      None => Ok(()),
-    }
+    return Err(b"ERR syntax error");
   };
-  if let Err(err) = res {
-    return store_err(sink, err);
+  if ttl <= 0 {
+    return Err(ERR_INVALID_EXPIRE);
   }
-  sink.bulk(Some(&val))?;
-  Ok(true)
-}
-
-/// One `GETEX` expiry form.
-enum ExpireKind {
-  /// Relative deadline in seconds (`flag` 1) or milliseconds (`flag` 0).
-  Relative(i64, u8),
-  /// Absolute deadline in seconds (`true`) or milliseconds (`false`).
-  Absolute(i64, bool),
-}
-
-impl ExpireKind {
-  /// Applies this deadline to one existing key.
-  async fn apply<B: KvClient + 'static>(
-    self,
-    handle: &ValkeyStore<B>,
-    key: &[u8],
-  ) -> anydb_valkey_store::Result<()> {
-    match self {
-      Self::Relative(ttl, 1) => handle.expire(key, ttl).await.map(|_| ()),
-      Self::Relative(ttl, _) => handle.pexpire(key, ttl).await.map(|_| ()),
-      Self::Absolute(ttl, true) => handle.expire_at(key, ttl).await.map(|_| ()),
-      Self::Absolute(ttl, false) => handle.pexpire_at(key, ttl).await.map(|_| ()),
-    }
-  }
-}
-
-/// Parses alternating key/value arguments.
-fn parse_kv_pair_li(arg_li: &[Vec<u8>]) -> Vec<KeyValue> {
-  arg_li
-    .as_chunks::<2>()
-    .0
-    .iter()
-    .map(|[key, val]| (key.clone(), val.clone()))
-    .collect()
+  Ok(opt)
 }

@@ -1,6 +1,7 @@
 //! Lua `FUNCTION`, `FCALL`, `EVAL`, `EVALSHA` and `SCRIPT` command dispatch.
 
 use core::{
+  cell::Cell,
   fmt::Write,
   future::{Future, ready},
 };
@@ -69,6 +70,8 @@ struct ServerLuaHost<'a, B: KvClient + 'static> {
   read_only: bool,
   budget: TimeoutBudget,
   abort: &'a AbortToken,
+  /// Logical payload bytes accumulated by the script's commands.
+  logical_byte: &'a Cell<i64>,
 }
 
 impl<B: KvClient + 'static> ServerLuaHost<'_, B> {
@@ -107,7 +110,12 @@ impl<B: KvClient + 'static> ServerLuaHost<'_, B> {
         b"NOPERM this user has no permissions to access this database",
       );
     }
-    let ctx = StoreCtx::new(&self.server.backend, self.tenant_id, self.db_id);
+    let ctx = StoreCtx::new(
+      &self.server.backend,
+      self.tenant_id,
+      self.db_id,
+      self.policy,
+    );
     let mut sink = ReplySink::lua(self.version);
     let result = guarded(
       exec_data_cmd(
@@ -122,6 +130,11 @@ impl<B: KvClient + 'static> ServerLuaHost<'_, B> {
       self.abort,
     )
     .await;
+    // A script can issue many commands, so the payload delta accumulates across
+    // all of them and is recorded once when the script completes.
+    self
+      .logical_byte
+      .set(self.logical_byte.get().saturating_add(ctx.take_logical()));
     let handled = match result {
       Ok(handled) => handled,
       Err(GuardedError::Inner(SrvError::Base(BaseError::Timeout(_)))) => {
@@ -186,7 +199,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
   /// Dispatches one Lua library or script command when `name` matches.
   pub(crate) async fn exec_lua_cmd(
     &self,
-    session: &ValkeySession,
+    session: &mut ValkeySession,
     name: &[u8],
     arg_li: &[Vec<u8>],
     abort: &AbortToken,
@@ -304,7 +317,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
 
   async fn cmd_fcall(
     &self,
-    session: &ValkeySession,
+    session: &mut ValkeySession,
     arg_li: &[Vec<u8>],
     read_only: bool,
     abort: &AbortToken,
@@ -327,6 +340,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     }
     let registry = self.registry_rc(tenant_id);
     let budget = session.statement_budget(Instant::now());
+    let logical_byte = Cell::new(0_i64);
     let host = ServerLuaHost {
       server: self,
       tenant_id,
@@ -336,10 +350,11 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       read_only,
       budget,
       abort,
+      logical_byte: &logical_byte,
     };
     let mut vm = LuaVm::with_shared_env(&self.lua_env, host);
     vm.set_timeout(budget);
-    match Box::pin(vm.fcall(
+    let reply = match Box::pin(vm.fcall(
       &registry,
       fn_name,
       FcallArgs {
@@ -353,12 +368,14 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     {
       Ok(val) => val.to_reply(vm.resp_version()),
       Err(err) => lua_err_reply(&err),
-    }
+    };
+    session.add_logical_byte(logical_byte.get());
+    reply
   }
 
   async fn cmd_eval(
     &self,
-    session: &ValkeySession,
+    session: &mut ValkeySession,
     arg_li: &[Vec<u8>],
     is_sha: bool,
     read_only: bool,
@@ -379,6 +396,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     };
     let tenant_id = session.tenant_id();
     let budget = session.statement_budget(Instant::now());
+    let logical_byte = Cell::new(0_i64);
     let host = ServerLuaHost {
       server: self,
       tenant_id,
@@ -388,6 +406,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       read_only,
       budget,
       abort,
+      logical_byte: &logical_byte,
     };
     let mut vm = LuaVm::with_shared_env(&self.lua_env, host);
     vm.set_timeout(budget);
@@ -406,10 +425,12 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       Ok(proto) => proto,
       Err(err) => return lua_err_reply(&err),
     };
-    match Box::pin(vm.execute(&proto, abort)).await {
+    let reply = match Box::pin(vm.execute(&proto, abort)).await {
       Ok(val) => val.to_reply(vm.resp_version()),
       Err(err) => lua_err_reply(&err),
-    }
+    };
+    session.add_logical_byte(logical_byte.get());
+    reply
   }
 
   fn cmd_script(&self, session: &ValkeySession, arg_li: &[Vec<u8>]) -> ScriptReply {

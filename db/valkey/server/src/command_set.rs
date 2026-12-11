@@ -1,14 +1,22 @@
 //! Valkey set command dispatch over [`ValkeyStore`].
 
+use core::result::Result as CoreResult;
+
 use anydb_kv::KvClient;
-use anydb_valkey_store::{SRandMember, ValkeyStore};
+use anydb_valkey_store::{Error as StoreError, SRandMember, ValkeyStore, ValkeyType};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::StoreCtx,
-  command_store::{arity_err, parse_i64, store_err, syntax_err},
+  command_search::{index_err, sync_delete},
+  command_store::{arity_err, bool_reply, integer_reply, parse_i64, store_err, syntax_err},
+  command_zset::wake_pop_waiter,
   error::Result,
   reply::ReplySink,
 };
+
+/// Approximate logical payload bytes of one stored set member.
+const SET_MEMBER_BYTE_EST: usize = 16;
 
 /// Executes one set command or returns `false` when `name` is not a set command.
 pub(crate) async fn exec_set_cmd<B: KvClient + 'static>(
@@ -46,23 +54,32 @@ pub(crate) async fn exec_set_cmd<B: KvClient + 'static>(
     let Some(key) = arg_li.first() else {
       return arity_err(sink, name);
     };
-    let member_li = arg_li.get(1..).unwrap_or(&[]);
-    if member_li.is_empty() {
+    let raw_li = arg_li.get(1..).unwrap_or(&[]);
+    if raw_li.is_empty() {
       return arity_err(sink, name);
     }
-    let hit_li = match handle.smismember(key, member_li).await {
+    let mut seen: HashSet<&[u8]> = HashSet::new();
+    let member_li: Vec<Vec<u8>> = raw_li
+      .iter()
+      .filter(|member| seen.insert(member.as_slice()))
+      .cloned()
+      .collect();
+    let hit_li = match handle.smismember(key, &member_li).await {
       Ok(hit_li) => hit_li,
       Err(err) => return store_err(sink, err),
     };
-    return match handle.srem(key, member_li).await {
+    return match handle.srem(key, &member_li).await {
       Ok(cnt) => {
+        // A repeated member is removed once, so its payload is counted once.
         let removed: usize = member_li
           .iter()
           .zip(hit_li)
           .filter(|(_, hit)| *hit)
           .map(|(member, _)| member.len())
           .sum();
-        ctx.add_removed(removed);
+        if cnt > 0 {
+          ctx.add_removed(removed);
+        }
         integer_reply(sink, cnt)
       }
       Err(err) => store_err(sink, err),
@@ -163,6 +180,10 @@ pub(crate) async fn exec_set_cmd<B: KvClient + 'static>(
     if key_li.is_empty() {
       return arity_err(sink, name);
     }
+    let before = match store_dst_cnt(&handle, dst).await {
+      Ok(cnt) => cnt,
+      Err(err) => return store_err(sink, err),
+    };
     let res = if name.eq_ignore_ascii_case(b"SDIFFSTORE") {
       handle.sdiffstore(dst, key_li).await
     } else if name.eq_ignore_ascii_case(b"SINTERSTORE") {
@@ -171,7 +192,20 @@ pub(crate) async fn exec_set_cmd<B: KvClient + 'static>(
       handle.sunionstore(dst, key_li).await
     };
     return match res {
-      Ok(cnt) => integer_reply(sink, cnt),
+      Ok(cnt) => {
+        let delta =
+          i64::try_from(cnt).unwrap_or(i64::MAX) - i64::try_from(before).unwrap_or(i64::MAX);
+        ctx.add_logical(delta.saturating_mul(SET_MEMBER_BYTE_EST as i64));
+        if cnt > 0 {
+          wake_pop_waiter(ctx, dst);
+        }
+        // The destination is now a set, so a Hash or JSON document it replaced
+        // must leave the search engine.
+        if let Err(err) = sync_delete(ctx, dst).await {
+          return index_err(sink, err);
+        }
+        integer_reply(sink, cnt)
+      }
       Err(err) => store_err(sink, err),
     };
   }
@@ -287,14 +321,16 @@ fn parse_limit(rest: &[Vec<u8>]) -> Option<usize> {
   }
 }
 
-/// Formats one unsigned counter as an integer reply.
-fn integer_reply(sink: &mut ReplySink<'_>, raw: u64) -> Result<bool> {
-  sink.integer(i64::try_from(raw).unwrap_or(i64::MAX))?;
-  Ok(true)
-}
-
-/// Formats one boolean as an integer reply.
-fn bool_reply(sink: &mut ReplySink<'_>, ok: bool) -> Result<bool> {
-  sink.integer(i64::from(ok))?;
-  Ok(true)
+/// Cardinality of a destination that already holds a set.
+///
+/// A destination of any other type is about to be replaced, so its previous
+/// payload does not contribute to the set byte estimate.
+async fn store_dst_cnt<B: KvClient + 'static>(
+  handle: &ValkeyStore<B>,
+  key: &[u8],
+) -> CoreResult<u64, StoreError> {
+  match handle.type_of(key).await? {
+    Some(ValkeyType::Set) => handle.scard(key).await,
+    _ => Ok(0),
+  }
 }

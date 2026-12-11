@@ -8,16 +8,22 @@ use anydb_valkey_queue::{ListPop, ZSetPop};
 use crate::{
   backend::StoreCtx,
   command_store::{
-    arity_err, format_f64, integer_reply, parse_f64, parse_i64, queue_err, syntax_err,
+    arity_err, format_f64, integer_reply, parse_f64, parse_i64, parse_list_side, parse_mpop,
+    parse_zset_side, queue_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
 };
 
+/// Approximate logical payload bytes of one list element without its value.
+const LIST_ELEM_BYTE_EST: usize = 16;
+
 /// Whether one invocation may park the connection.
 ///
-/// The list and sorted-set blocking families always block; `XREAD` and
-/// `XREADGROUP` only block when their arguments carry a `BLOCK` clause.
+/// The list and sorted-set blocking families always block. `XREAD` and
+/// `XREADGROUP` only block when their option region carries a `BLOCK` clause;
+/// the stream key/id region after `STREAMS` may contain arbitrary user bytes,
+/// and `XREADGROUP` starts by skipping `GROUP <group> <consumer>`.
 pub(crate) fn is_blocking_cmd(name: &[u8], arg_li: &[Vec<u8>]) -> bool {
   if [
     b"BLPOP".as_slice(),
@@ -33,8 +39,34 @@ pub(crate) fn is_blocking_cmd(name: &[u8], arg_li: &[Vec<u8>]) -> bool {
   {
     return true;
   }
-  (name.eq_ignore_ascii_case(b"XREAD") || name.eq_ignore_ascii_case(b"XREADGROUP"))
-    && arg_li.iter().any(|arg| arg.eq_ignore_ascii_case(b"BLOCK"))
+  if name.eq_ignore_ascii_case(b"XREAD") {
+    return stream_option_has_block(arg_li, 0);
+  }
+  if name.eq_ignore_ascii_case(b"XREADGROUP") {
+    let start = if arg_li
+      .first()
+      .is_some_and(|flag| flag.eq_ignore_ascii_case(b"GROUP"))
+    {
+      3
+    } else {
+      0
+    };
+    return stream_option_has_block(arg_li, start);
+  }
+  false
+}
+
+/// Whether the option region before `STREAMS` carries a `BLOCK` clause.
+fn stream_option_has_block(arg_li: &[Vec<u8>], start: usize) -> bool {
+  for arg in arg_li.get(start..).unwrap_or(&[]) {
+    if arg.eq_ignore_ascii_case(b"STREAMS") {
+      return false;
+    }
+    if arg.eq_ignore_ascii_case(b"BLOCK") {
+      return true;
+    }
+  }
+  false
 }
 
 /// Executes one list or blocking command or returns `false` when `name` is not one.
@@ -144,8 +176,24 @@ pub(crate) async fn exec_list_cmd<B: KvClient + 'static>(
       Ok(queue) => queue,
       Err(err) => return queue_err(sink, err),
     };
+    let before = match queue.llen(key).await {
+      Ok(len) => len,
+      Err(err) => return queue_err(sink, err),
+    };
     return match queue.ltrim(key, start, stop).await {
       Ok(()) => {
+        let after = match queue.llen(key).await {
+          Ok(len) => len,
+          Err(err) => return queue_err(sink, err),
+        };
+        let removed = before.saturating_sub(after);
+        if removed > 0 {
+          ctx.add_removed(
+            usize::try_from(removed)
+              .unwrap_or(usize::MAX)
+              .saturating_mul(LIST_ELEM_BYTE_EST),
+          );
+        }
         sink.status(b"OK")?;
         Ok(true)
       }
@@ -209,7 +257,8 @@ pub(crate) async fn exec_list_cmd<B: KvClient + 'static>(
     let [src, dst, raw_from, raw_to] = arg_li else {
       return arity_err(sink, b"LMOVE");
     };
-    let (Some(from_left), Some(to_left)) = (parse_side(raw_from), parse_side(raw_to)) else {
+    let (Some(from_left), Some(to_left)) = (parse_list_side(raw_from), parse_list_side(raw_to))
+    else {
       return syntax_err(sink);
     };
     let queue = match ctx.open_queue() {
@@ -326,6 +375,18 @@ async fn cmd_pop<B: KvClient + 'static>(
       let removed: usize = item_li.iter().map(Vec::len).sum();
       ctx.add_removed(removed);
       if counted {
+        // A counted pop of a missing key is a null reply; only an existing key
+        // with `COUNT 0` yields the empty array.
+        if item_li.is_empty() {
+          match queue.llen(key).await {
+            Ok(0) => {
+              sink.null()?;
+              return Ok(true);
+            }
+            Ok(_) => {}
+            Err(err) => return queue_err(sink, err),
+          }
+        }
         sink.bulk_li(item_li)?;
       } else {
         sink.bulk(item_li.first().map(Vec::as_slice))?;
@@ -415,9 +476,10 @@ async fn cmd_lmpop<B: KvClient + 'static>(
   arg_li: &[Vec<u8>],
   sink: &mut ReplySink<'_>,
 ) -> Result<bool> {
-  let Some((key_li, from_left, count)) = parse_mpop(arg_li) else {
+  let Some((key_li, from_left, count)) = parse_mpop(arg_li, parse_list_side) else {
     return syntax_err(sink);
   };
+  let count = count.map_or(1, |cnt| u64::try_from(cnt).unwrap_or(u64::MAX));
   let queue = match ctx.open_queue() {
     Ok(queue) => queue,
     Err(err) => return queue_err(sink, err),
@@ -487,7 +549,8 @@ async fn cmd_blmove<B: KvClient + 'static>(
   let [src, dst, raw_from, raw_to, raw_timeout] = arg_li else {
     return arity_err(sink, b"BLMOVE");
   };
-  let (Some(from_left), Some(to_left)) = (parse_side(raw_from), parse_side(raw_to)) else {
+  let (Some(from_left), Some(to_left)) = (parse_list_side(raw_from), parse_list_side(raw_to))
+  else {
     return syntax_err(sink);
   };
   let Some(timeout) = parse_block_timeout(raw_timeout) else {
@@ -523,9 +586,10 @@ async fn cmd_blmpop<B: KvClient + 'static>(
     sink.error_body(b"ERR timeout is not a float or out of range")?;
     return Ok(true);
   };
-  let Some((key_li, from_left, count)) = parse_mpop(&arg_li[1..]) else {
+  let Some((key_li, from_left, count)) = parse_mpop(&arg_li[1..], parse_list_side) else {
     return syntax_err(sink);
   };
+  let count = count.map_or(1, |cnt| u64::try_from(cnt).unwrap_or(u64::MAX));
   let queue = match ctx.open_queue() {
     Ok(queue) => queue,
     Err(err) => return queue_err(sink, err),
@@ -618,9 +682,10 @@ async fn cmd_bzmpop<B: KvClient + 'static>(
     sink.error_body(b"ERR timeout is not a float or out of range")?;
     return Ok(true);
   };
-  let Some((key_li, min, count)) = parse_zmpop(&arg_li[1..]) else {
+  let Some((key_li, min, count)) = parse_mpop(&arg_li[1..], parse_zset_side) else {
     return syntax_err(sink);
   };
+  let count = count.map_or(1, |cnt| u64::try_from(cnt).unwrap_or(u64::MAX));
   let queue = match ctx.open_queue() {
     Ok(queue) => queue,
     Err(err) => return queue_err(sink, err),
@@ -681,81 +746,17 @@ fn put_zset_pop(sink: &mut ReplySink<'_>, pop: ZSetPop) -> Result<()> {
   Ok(())
 }
 
-/// Parsed `numkeys key... SIDE [COUNT n]` argument group.
-type MPopArg = (Vec<Vec<u8>>, bool, u64);
-
-/// Parses `numkeys key [key...] LEFT|RIGHT [COUNT count]`.
-fn parse_mpop(arg_li: &[Vec<u8>]) -> Option<MPopArg> {
-  let num_key = usize::try_from(parse_i64(arg_li.first()?)?).ok()?;
-  if num_key == 0 {
-    return None;
-  }
-  let key_li = arg_li.get(1..=num_key)?.to_vec();
-  let side = arg_li.get(num_key + 1)?;
-  let from_left = parse_side(side)?;
-  let mut count = 1_u64;
-  match arg_li.get(num_key + 2..)? {
-    [] => {}
-    [flag, raw] if flag.eq_ignore_ascii_case(b"COUNT") => {
-      count = u64::try_from(parse_i64(raw)?).ok()?;
-      if count == 0 {
-        return None;
-      }
-    }
-    _ => return None,
-  }
-  Some((key_li, from_left, count))
-}
-
-/// Parses `numkeys key [key...] MIN|MAX [COUNT count]`.
-fn parse_zmpop(arg_li: &[Vec<u8>]) -> Option<MPopArg> {
-  let num_key = usize::try_from(parse_i64(arg_li.first()?)?).ok()?;
-  if num_key == 0 {
-    return None;
-  }
-  let key_li = arg_li.get(1..=num_key)?.to_vec();
-  let side = arg_li.get(num_key + 1)?;
-  let min = if side.eq_ignore_ascii_case(b"MIN") {
-    true
-  } else if side.eq_ignore_ascii_case(b"MAX") {
-    false
-  } else {
-    return None;
-  };
-  let mut count = 1_u64;
-  match arg_li.get(num_key + 2..)? {
-    [] => {}
-    [flag, raw] if flag.eq_ignore_ascii_case(b"COUNT") => {
-      count = u64::try_from(parse_i64(raw)?).ok()?;
-      if count == 0 {
-        return None;
-      }
-    }
-    _ => return None,
-  }
-  Some((key_li, min, count))
-}
-
-/// Parses one `LEFT` or `RIGHT` list side.
-fn parse_side(raw: &[u8]) -> Option<bool> {
-  if raw.eq_ignore_ascii_case(b"LEFT") {
-    Some(true)
-  } else if raw.eq_ignore_ascii_case(b"RIGHT") {
-    Some(false)
-  } else {
-    None
-  }
-}
-
 /// Parses one blocking timeout in seconds; zero means block forever.
+///
+/// A non-finite value such as `inf` or an out-of-range magnitude has no valid
+/// `Duration`, so it is rejected instead of panicking inside the worker.
 fn parse_block_timeout(raw: &[u8]) -> Option<Option<Duration>> {
   let second = parse_f64(raw)?;
   if second < 0.0 {
     return None;
   }
   if second == 0.0 {
-    Some(None)
-  } else {
-    Some(Some(Duration::from_secs_f64(second)))
+    return Some(None);
   }
+  Duration::try_from_secs_f64(second).ok().map(Some)
 }

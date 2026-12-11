@@ -221,10 +221,87 @@ fn legacy_keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -
   {
     return span_allowed(policy, arg_li, 1, 3);
   }
+  if name
+    .get(..5)
+    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"JSON."))
+  {
+    return json_keys_allowed(policy, name, arg_li);
+  }
   if command_category_li(name).contains(CommandCategory::KeySpace) {
     return span_allowed(policy, arg_li, 1, 2);
   }
   true
+}
+
+/// Single-key `JSON.*` commands.
+const JSON_SINGLE_CMD_LI: [&[u8]; 21] = [
+  b"JSON.SET",
+  b"JSON.GET",
+  b"JSON.MERGE",
+  b"JSON.DEL",
+  b"JSON.FORGET",
+  b"JSON.TYPE",
+  b"JSON.STRLEN",
+  b"JSON.STRAPPEND",
+  b"JSON.NUMINCRBY",
+  b"JSON.NUMMULTBY",
+  b"JSON.TOGGLE",
+  b"JSON.CLEAR",
+  b"JSON.OBJKEYS",
+  b"JSON.OBJLEN",
+  b"JSON.RESP",
+  b"JSON.ARRAPPEND",
+  b"JSON.ARRINDEX",
+  b"JSON.ARRINSERT",
+  b"JSON.ARRLEN",
+  b"JSON.ARRPOP",
+  b"JSON.ARRTRIM",
+];
+
+/// Key positions of one `JSON.*` invocation.
+///
+/// Every command is matched explicitly so an unrecognized `JSON.*` name fails
+/// closed instead of slipping through the generic key-space fallback.
+fn json_keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -> bool {
+  if name.eq_ignore_ascii_case(b"JSON.MGET") {
+    let Some(last) = arg_li.len().checked_sub(1) else {
+      return false;
+    };
+    return last >= 2 && span_allowed(policy, arg_li, 1, last);
+  }
+  if name.eq_ignore_ascii_case(b"JSON.MSET") {
+    let Some(item_cnt) = arg_li.len().checked_sub(1) else {
+      return false;
+    };
+    if item_cnt == 0 || !item_cnt.is_multiple_of(3) {
+      return false;
+    }
+    let mut idx = 1_usize;
+    while idx < arg_li.len() {
+      if !positional_key_allowed(policy, arg_li, idx) {
+        return false;
+      }
+      idx += 3;
+    }
+    return true;
+  }
+  if name.eq_ignore_ascii_case(b"JSON.DEBUG") {
+    return positional_key_allowed(policy, arg_li, 2);
+  }
+  if JSON_SINGLE_CMD_LI
+    .iter()
+    .any(|cmd| name.eq_ignore_ascii_case(cmd))
+  {
+    return positional_key_allowed(policy, arg_li, 1);
+  }
+  false
+}
+
+/// Whether the argument at `idx` exists and is allowed as a user key.
+fn positional_key_allowed(policy: &AclPolicy, arg_li: &[CmdArg<'_>], idx: usize) -> bool {
+  arg_li
+    .get(idx)
+    .is_some_and(|arg| policy.allows_key(arg.as_bytes()))
 }
 
 /// Parses a strict signed integer argument.

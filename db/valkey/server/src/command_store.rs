@@ -5,13 +5,16 @@
 //! those modules, plus the commands that do not touch a logical database.
 
 use core::str::from_utf8;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::{
+  rc::Rc,
+  time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_queue::Error as QueueError;
-use anydb_valkey_store::Error as StoreError;
+use anydb_valkey_store::{Error as StoreError, KeyValue, ValkeyStore, ZLexBound, ZScoreBound};
 use hio_sync::AbortToken;
 use itoa::Buffer as ItoaBuffer;
 use zmij::Buffer as ZmijBuffer;
@@ -25,7 +28,7 @@ use crate::{
   command_json::exec_json_cmd,
   command_key::exec_key_cmd,
   command_list::exec_list_cmd,
-  command_search::exec_search_cmd,
+  command_search::{exec_search_cmd, search_err},
   command_set::exec_set_cmd,
   command_stream::exec_stream_cmd,
   command_string::exec_string_cmd,
@@ -126,6 +129,31 @@ pub(crate) fn format_f64(val: f64) -> String {
   }
 }
 
+/// Read-only `JSON.*` commands.
+const JSON_READ_CMD_LI: [&[u8]; 10] = [
+  b"JSON.GET",
+  b"JSON.MGET",
+  b"JSON.TYPE",
+  b"JSON.STRLEN",
+  b"JSON.ARRLEN",
+  b"JSON.ARRINDEX",
+  b"JSON.OBJKEYS",
+  b"JSON.OBJLEN",
+  b"JSON.RESP",
+  b"JSON.DEBUG",
+];
+
+/// Read-only `FT.*` commands.
+const FT_READ_CMD_LI: [&[u8]; 7] = [
+  b"FT.SEARCH",
+  b"FT.AGGREGATE",
+  b"FT.INFO",
+  b"FT._LIST",
+  b"FT.EXPLAIN",
+  b"FT.EXPLAINCLI",
+  b"FT.TAGVALS",
+];
+
 /// Whether `name` (with `arg_li`) is safe to run under `FCALL_RO` / read-only context.
 pub(crate) fn is_read_only_cmd(name: &[u8], arg_li: &[Vec<u8>]) -> bool {
   if name.eq_ignore_ascii_case(b"CONFIG") {
@@ -136,10 +164,150 @@ pub(crate) fn is_read_only_cmd(name: &[u8], arg_li: &[Vec<u8>]) -> bool {
   if name.eq_ignore_ascii_case(b"ZLEXCOUNT") || name.eq_ignore_ascii_case(b"TIME") {
     return true;
   }
+  if JSON_READ_CMD_LI
+    .iter()
+    .any(|cmd| name.eq_ignore_ascii_case(cmd))
+    || FT_READ_CMD_LI
+      .iter()
+      .any(|cmd| name.eq_ignore_ascii_case(cmd))
+  {
+    return true;
+  }
   let category_li = command_category_li(name);
   !category_li.is_empty()
     && !category_li.contains(CommandCategory::Write)
     && !category_li.contains(CommandCategory::Dangerous)
+}
+
+/// Opens the cached store of one command, writing any open error.
+pub(crate) fn open<B: KvClient + 'static>(
+  ctx: &StoreCtx<'_, B>,
+  sink: &mut ReplySink<'_>,
+) -> Result<Option<Rc<ValkeyStore<B>>>> {
+  match ctx.open() {
+    Ok(handle) => Ok(Some(handle)),
+    Err(err) => {
+      store_err(sink, err)?;
+      Ok(None)
+    }
+  }
+}
+
+/// Parses alternating key/value arguments.
+pub(crate) fn parse_kv_pair_li(arg_li: &[Vec<u8>]) -> Vec<KeyValue> {
+  arg_li
+    .as_chunks::<2>()
+    .0
+    .iter()
+    .map(|[key, val]| (key.clone(), val.clone()))
+    .collect()
+}
+
+/// Parses one sorted-set score bound.
+pub(crate) fn parse_score_bound(raw: &[u8]) -> Option<ZScoreBound> {
+  if raw.eq_ignore_ascii_case(b"-inf") {
+    return Some(ZScoreBound::NegInf);
+  }
+  if raw.eq_ignore_ascii_case(b"+inf") || raw.eq_ignore_ascii_case(b"inf") {
+    return Some(ZScoreBound::PosInf);
+  }
+  if let Some(rest) = raw.strip_prefix(b"(") {
+    return parse_f64(rest).map(ZScoreBound::Excl);
+  }
+  parse_f64(raw).map(ZScoreBound::Incl)
+}
+
+/// Parses one sorted-set lexicographic bound.
+pub(crate) fn parse_lex_bound(raw: &[u8]) -> Option<ZLexBound> {
+  if raw == b"-" {
+    return Some(ZLexBound::NegInf);
+  }
+  if raw == b"+" {
+    return Some(ZLexBound::PosInf);
+  }
+  if let Some(rest) = raw.strip_prefix(b"[") {
+    return Some(ZLexBound::Incl(rest.to_vec()));
+  }
+  if let Some(rest) = raw.strip_prefix(b"(") {
+    return Some(ZLexBound::Excl(rest.to_vec()));
+  }
+  None
+}
+
+/// Parses one `LEFT` or `RIGHT` list side as `true` for the left end.
+pub(crate) fn parse_list_side(raw: &[u8]) -> Option<bool> {
+  if raw.eq_ignore_ascii_case(b"LEFT") {
+    Some(true)
+  } else if raw.eq_ignore_ascii_case(b"RIGHT") {
+    Some(false)
+  } else {
+    None
+  }
+}
+
+/// Parses one `MIN` or `MAX` sorted-set side as `true` for the minimum.
+pub(crate) fn parse_zset_side(raw: &[u8]) -> Option<bool> {
+  if raw.eq_ignore_ascii_case(b"MIN") {
+    Some(true)
+  } else if raw.eq_ignore_ascii_case(b"MAX") {
+    Some(false)
+  } else {
+    None
+  }
+}
+
+/// Directional token projection of one multi-pop command.
+pub(crate) type SideParse = fn(&[u8]) -> Option<bool>;
+
+/// Parsed `numkeys key... <side> [COUNT n]` group.
+pub(crate) type MPopArg = (Vec<Vec<u8>>, bool, Option<i64>);
+
+/// Parses `numkeys key [key...] <side> [COUNT count]`.
+///
+/// `side` projects the directional token onto `true` for the smallest or
+/// leftmost end. The count is `None` when the clause is absent and always
+/// strictly positive when present.
+pub(crate) fn parse_mpop(arg_li: &[Vec<u8>], side: SideParse) -> Option<MPopArg> {
+  let num_key = usize::try_from(parse_i64(arg_li.first()?)?).ok()?;
+  if num_key == 0 {
+    return None;
+  }
+  let key_li = arg_li.get(1..=num_key)?.to_vec();
+  let end = side(arg_li.get(num_key + 1)?)?;
+  let count = match arg_li.get(num_key + 2..)? {
+    [] => None,
+    [flag, raw] if flag.eq_ignore_ascii_case(b"COUNT") => {
+      let cnt = parse_i64(raw)?;
+      if cnt <= 0 {
+        return None;
+      }
+      Some(cnt)
+    }
+    _ => return None,
+  };
+  Some((key_li, end, count))
+}
+
+/// Parses one strictly positive `COUNT` value or reports the protocol error.
+///
+/// Returns `Ok(None)` after writing the error reply.
+pub(crate) fn parse_positive_count(
+  raw: Option<&Vec<u8>>,
+  sink: &mut ReplySink<'_>,
+) -> Result<Option<usize>> {
+  let Some(raw) = raw else {
+    sink.error_body(b"ERR syntax error")?;
+    return Ok(None);
+  };
+  let Some(count) = parse_i64(raw) else {
+    sink.error_body(b"ERR value is not an integer or out of range")?;
+    return Ok(None);
+  };
+  if count <= 0 {
+    sink.error_body(b"ERR COUNT must be > 0")?;
+    return Ok(None);
+  }
+  Ok(Some(usize::try_from(count).unwrap_or(usize::MAX)))
 }
 
 /// Encodes one opaque scan cursor as the decimal-or-hex bulk string of the wire.
@@ -317,13 +485,18 @@ async fn exec_server_cmd<B: KvClient + 'static>(
       Ok(handle) => handle,
       Err(err) => return store_err(sink, err),
     };
-    return match handle.flush_db().await {
-      Ok(_) => {
-        sink.status(b"OK")?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
+    if let Err(err) = handle.flush_db().await {
+      return store_err(sink, err);
+    }
+    // A dropped database must not leave zombie search indexes behind: the
+    // registry, aliases, generation fence and every index interval are
+    // reclaimed through the same GC drain as an explicit drop.
+    if let Err(err) = ctx.open_search().flush_db().await {
+      return search_err(sink, err);
+    }
+    ctx.backend.evict_db(ctx.tenant_id, ctx.db_id);
+    sink.status(b"OK")?;
+    return Ok(true);
   }
   if name.eq_ignore_ascii_case(b"FLUSHALL") {
     if arg_li.len() > 1 {
