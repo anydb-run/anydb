@@ -11,8 +11,9 @@ use core::result::Result as CoreResult;
 use std::rc::Rc;
 
 use anydb_kv::{KvClient, TiKvTxn};
-use anydb_valkey_search::Error as SearchError;
+use anydb_valkey_search::{Error as SearchError, OnKind};
 use anydb_valkey_store::{Error as StoreError, TxnHook, ValkeyStore, ValkeyType};
+use ihash::{HashSet, HashSetExt};
 
 use crate::backend::SearchHandle;
 
@@ -46,12 +47,13 @@ impl<B: KvClient + 'static> TxnHook<B> for SearchHook<B> {
       match self.store.type_of_txn(txn, key).await? {
         Some(ValkeyType::Hash) => {
           // A rename or copy can replace a JSON document with a hash under the
-          // same key, so any document of the other kind is removed first.
+          // same key, so the stale document of the other kind is removed first.
+          // The hash index is rewritten in place, so it is never deleted here.
           if claim.json {
             flush_li.extend(
               self
                 .engine
-                .on_key_delete(txn, key)
+                .on_key_delete_kind(txn, key, OnKind::Json)
                 .await
                 .map_err(index_err)?,
             );
@@ -74,7 +76,7 @@ impl<B: KvClient + 'static> TxnHook<B> for SearchHook<B> {
             flush_li.extend(
               self
                 .engine
-                .on_key_delete(txn, key)
+                .on_key_delete_kind(txn, key, OnKind::Hash)
                 .await
                 .map_err(index_err)?,
             );
@@ -100,6 +102,10 @@ impl<B: KvClient + 'static> TxnHook<B> for SearchHook<B> {
         ),
       }
     }
+    // A batch transaction may touch the same vector index through several
+    // keys or through both an old and a new kind. Flush each index once.
+    let mut seen = HashSet::new();
+    flush_li.retain(|name| seen.insert(name.clone()));
     Ok(flush_li)
   }
 

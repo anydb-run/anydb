@@ -13,13 +13,19 @@ use anydb_base::DatabaseId;
 use anydb_kv::{KvClient, MutationEntry};
 
 use crate::{
-  Error, NoHook, Result, TxnHook, ValkeyStore,
+  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore,
   container::FLUSH_BATCH,
   decode_meta, encode_meta,
   hash_meta::hash_all_expired,
   key::{meta_key, version_end, version_start},
   store::{View, is_expired},
 };
+
+/// Metadata deletes of expired containers plus the keys actually dropped.
+type ExpiredDrop<'a> = (Vec<MutationEntry>, Vec<&'a [u8]>);
+
+/// Live and expired forms of one destination metadata row.
+type DstMetaPair = (Option<ValkeyMeta>, Option<ValkeyMeta>);
 
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `COPY`: duplicates one container, optionally replacing the target.
@@ -47,20 +53,20 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = View::Txn(&txn);
     let key_li = vec![src.to_vec(), dst.to_vec()];
     let (mut meta_li, expired_li) = self.load_meta_view(&view, &key_li).await?;
-    let mut mutation_li = Vec::new();
-    for (expired_key, meta) in &expired_li {
-      self.push_drop(expired_key, meta, &mut mutation_li)?;
-    }
     let dst_meta = meta_li.pop().flatten();
     let Some(src_meta) = meta_li.pop().flatten() else {
+      // Only the containers actually dropped may reach the hook: reporting an
+      // untouched destination would reindex a key this command never changed.
+      let (mutation_li, expired_key_li) = self.drop_expired_li(&expired_li)?;
       self
-        .finish_txn_with_hook(txn, mutation_li, &[dst], hook)
+        .finish_txn_with_hook(txn, mutation_li, &expired_key_li, hook)
         .await?;
       return Err(Error::NoSuchKey.into());
     };
     if dst_meta.is_some() && !replace {
+      let (mutation_li, expired_key_li) = self.drop_expired_li(&expired_li)?;
       self
-        .finish_txn_with_hook(txn, mutation_li, &[dst], hook)
+        .finish_txn_with_hook(txn, mutation_li, &expired_key_li, hook)
         .await?;
       return Ok(false);
     }
@@ -71,23 +77,79 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     {
       return Err(Error::VersionReuse.into());
     }
-    if let Some(meta) = &dst_meta {
-      self.push_drop(dst, meta, &mut mutation_li)?;
-    }
     let mut copied = src_meta.clone();
     copied.version = version;
     // Inline containers own no version rows, so the copy scan would always be
     // empty and only cost one `SCAN` round trip. An external container is
     // copied page by page in bounded transactions; the target metadata row is
     // written last, so no reader ever observes a half-copied container.
-    if src_meta.owns_external_rows()
-      && let Err(err) = self
+    if src_meta.owns_external_rows() {
+      if let Err(err) = self
         .copy_version_row_li(&view, src_meta.version, self.db_id, version)
         .await
-    {
-      // Rows already pre-committed by earlier pages must not leak.
-      self.enqueue_gc_version(version).await?;
-      return Err(err.into());
+      {
+        // Rows already pre-committed by earlier pages must not leak.
+        self.enqueue_gc_version(version).await?;
+        return Err(err.into());
+      }
+      // Every copied page committed after the source snapshot started, so the
+      // original transaction cannot see them. A fresh transaction starts after
+      // those commits and makes each copied row visible to the hook.
+      let commit_txn = self.begin_txn().await?;
+      let commit_view = View::Txn(&commit_txn);
+      let (mut check_li, check_expired) = self.load_meta_view(&commit_view, &key_li).await?;
+      let mut mutation_li = Vec::new();
+      let mut hook_key_li = Vec::with_capacity(check_expired.len() + 1);
+      for (expired_key, meta) in &check_expired {
+        self.push_drop(expired_key, meta, &mut mutation_li)?;
+        hook_key_li.push(expired_key.as_slice());
+      }
+      let check_dst = check_li.pop().flatten();
+      let check_src = check_li.pop().flatten();
+      // The copied rows belong to the source version read above; a concurrent
+      // rewrite would make the destination point at a stale snapshot.
+      let source_changed = check_src
+        .as_ref()
+        .is_none_or(|meta| meta.version != src_meta.version);
+      if check_dst.is_some() && !replace {
+        self.enqueue_gc_version(version).await?;
+        self
+          .finish_txn_with_hook(commit_txn, mutation_li, &hook_key_li, hook)
+          .await?;
+        return Ok(false);
+      }
+      if source_changed
+        || check_dst
+          .as_ref()
+          .is_some_and(|meta| version <= meta.version)
+      {
+        self.enqueue_gc_version(version).await?;
+        self
+          .finish_txn_with_hook(commit_txn, mutation_li, &hook_key_li, hook)
+          .await?;
+        return Err(Error::VersionReuse.into());
+      }
+      if let Some(meta) = &check_dst {
+        self.push_drop(dst, meta, &mut mutation_li)?;
+      }
+      self.push_meta(dst, &copied, &mut mutation_li)?;
+      // An expired destination is already in the list from `check_expired`.
+      if !hook_key_li.contains(&dst) {
+        hook_key_li.push(dst);
+      }
+      if let Err(err) = self
+        .finish_txn_with_hook(commit_txn, mutation_li, &hook_key_li, hook)
+        .await
+      {
+        // A conflicting metadata commit leaves the copied rows unreachable.
+        self.enqueue_gc_version(version).await?;
+        return Err(err.into());
+      }
+      return Ok(true);
+    }
+    let mut mutation_li = Vec::new();
+    if let Some(meta) = &dst_meta {
+      self.push_drop(dst, meta, &mut mutation_li)?;
     }
     self.push_meta(dst, &copied, &mut mutation_li)?;
     if let Err(err) = self
@@ -153,23 +215,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .pop()
       .flatten();
     let now = self.now_ms(&view);
-    let (dst_meta, expired_dst) = match raw {
-      Some(raw) => {
-        let meta = decode_meta(&raw)?;
-        if is_expired(&meta, now) || hash_all_expired(&meta, now)? {
-          (None, Some(meta))
-        } else {
-          (Some(meta), None)
-        }
-      }
-      None => (None, None),
-    };
+    let (dst_meta, expired_dst) = live_dst_meta(raw, now)?;
     if dst_meta.is_some() && !replace {
       return Ok(false);
-    }
-    let mut mutation_li = Vec::new();
-    if let Some(meta) = &expired_dst {
-      self.push_drop_db(dst_db, dst, meta, &mut mutation_li)?;
     }
     let version = self.next_version(&txn, Some(&src_meta)).await?;
     if dst_meta
@@ -178,18 +226,78 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     {
       return Err(Error::VersionReuse.into());
     }
-    if let Some(meta) = &dst_meta {
-      self.push_drop_db(dst_db, dst, meta, &mut mutation_li)?;
-    }
     let mut copied = src_meta.clone();
     copied.version = version;
-    if src_meta.owns_external_rows()
-      && let Err(err) = self
+    if src_meta.owns_external_rows() {
+      if let Err(err) = self
         .copy_version_row_li(&view, src_meta.version, dst_db, version)
         .await
-    {
-      self.enqueue_gc_version_db(dst_db, version).await?;
-      return Err(err.into());
+      {
+        self.enqueue_gc_version_db(dst_db, version).await?;
+        return Err(err.into());
+      }
+      // The copied pages committed after this snapshot started; the hook can
+      // only read them through a transaction opened after those commits.
+      let commit_txn = self.begin_txn().await?;
+      let commit_view = View::Txn(&commit_txn);
+      let (mut check_src_li, _) = self.load_meta_view(&commit_view, &[src.to_vec()]).await?;
+      let check_src = check_src_li.pop().flatten();
+      let dst_meta_key = meta_key(self.tenant_id, dst_db, dst);
+      self
+        .keyspace
+        .guard_user_key(self.tenant_id, dst_db, &dst_meta_key)?;
+      let raw = self
+        .view_get_raw(&commit_view, vec![dst_meta_key])
+        .await?
+        .pop()
+        .flatten();
+      let now = self.now_ms(&commit_view);
+      let (check_dst, expired_check_dst) = live_dst_meta(raw, now)?;
+      let mut mutation_li = Vec::new();
+      if let Some(meta) = &expired_check_dst {
+        self.push_drop_db(dst_db, dst, meta, &mut mutation_li)?;
+      }
+      let source_changed = check_src
+        .as_ref()
+        .is_none_or(|meta| meta.version != src_meta.version);
+      if check_dst.is_some() && !replace {
+        self.enqueue_gc_version_db(dst_db, version).await?;
+        self
+          .finish_txn_in_db_with_hook(dst_db, commit_txn, mutation_li, &[dst], hook)
+          .await?;
+        return Ok(false);
+      }
+      if source_changed
+        || check_dst
+          .as_ref()
+          .is_some_and(|meta| version <= meta.version)
+      {
+        self.enqueue_gc_version_db(dst_db, version).await?;
+        self
+          .finish_txn_in_db_with_hook(dst_db, commit_txn, mutation_li, &[dst], hook)
+          .await?;
+        return Err(Error::VersionReuse.into());
+      }
+      if let Some(meta) = &check_dst {
+        self.push_drop_db(dst_db, dst, meta, &mut mutation_li)?;
+      }
+      let dst_meta_key = meta_key(self.tenant_id, dst_db, dst);
+      mutation_li.push(MutationEntry::put(&dst_meta_key, &encode_meta(&copied)?));
+      if let Err(err) = self
+        .finish_txn_in_db_with_hook(dst_db, commit_txn, mutation_li, &[dst], hook)
+        .await
+      {
+        self.enqueue_gc_version_db(dst_db, version).await?;
+        return Err(err.into());
+      }
+      return Ok(true);
+    }
+    let mut mutation_li = Vec::new();
+    if let Some(meta) = &expired_dst {
+      self.push_drop_db(dst_db, dst, meta, &mut mutation_li)?;
+    }
+    if let Some(meta) = &dst_meta {
+      self.push_drop_db(dst_db, dst, meta, &mut mutation_li)?;
     }
     let dst_meta_key = meta_key(self.tenant_id, dst_db, dst);
     mutation_li.push(MutationEntry::put(&dst_meta_key, &encode_meta(&copied)?));
@@ -201,6 +309,20 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Err(err.into());
     }
     Ok(true)
+  }
+
+  /// Queues the metadata deletes of `expired_li` and returns the keys dropped.
+  fn drop_expired_li<'a>(
+    &self,
+    expired_li: &'a [(Vec<u8>, ValkeyMeta)],
+  ) -> Result<ExpiredDrop<'a>> {
+    let mut mutation_li = Vec::with_capacity(expired_li.len());
+    let mut expired_key_li = Vec::with_capacity(expired_li.len());
+    for (key, meta) in expired_li {
+      self.push_drop(key, meta, &mut mutation_li)?;
+      expired_key_li.push(key.as_slice());
+    }
+    Ok((mutation_li, expired_key_li))
   }
 
   /// Copies one source version interval into `dst_db` in bounded pages.
@@ -241,5 +363,20 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
     }
     Ok(())
+  }
+}
+
+/// Splits one destination metadata row into its live and expired forms.
+fn live_dst_meta(raw: Option<Vec<u8>>, now: u64) -> Result<DstMetaPair> {
+  match raw {
+    Some(raw) => {
+      let meta = decode_meta(&raw)?;
+      if is_expired(&meta, now) || hash_all_expired(&meta, now)? {
+        Ok((None, Some(meta)))
+      } else {
+        Ok((Some(meta), None))
+      }
+    }
+    None => Ok((None, None)),
   }
 }

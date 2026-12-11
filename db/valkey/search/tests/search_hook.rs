@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use anydb_base::TimeoutBudget;
 use anydb_kv::{TiKvTxn, TxnCfg};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_valkey_search::{Error, FieldValue, ParamBag};
+use anydb_valkey_search::{Error, FieldValue, OnKind, ParamBag};
 use common::{Fixture, block_on};
 use ihash::{HashMap, HashMapExt};
 
@@ -407,6 +407,85 @@ fn raw_hash_hook_flushes_every_vector_index_of_one_write() {
         .unwrap();
       assert_eq!(reply.total, 1);
     }
+  });
+}
+
+#[test]
+fn kind_filtered_delete_keeps_the_other_representation() {
+  let fixture = Fixture::new();
+  let engine = fixture.engine();
+  block_on(async {
+    engine
+      .ft_create(&["hidx", "PREFIX", "1", "doc:", "SCHEMA", "title", "TEXT"])
+      .await
+      .unwrap();
+    engine
+      .ft_create(&[
+        "jidx", "ON", "JSON", "PREFIX", "1", "doc:", "SCHEMA", "$.title", "AS", "title", "TEXT",
+      ])
+      .await
+      .unwrap();
+    // Both representations hold a document for the same key.
+    let mut field_map: BTreeMap<Box<str>, FieldValue> = BTreeMap::new();
+    field_map.insert(Box::from("title"), FieldValue::Text(Box::from("hashtitle")));
+    let mut txn = begin(&fixture);
+    engine
+      .on_hash_write(&mut txn, b"doc:1", &field_map)
+      .await
+      .unwrap();
+    txn.commit().await.unwrap();
+    let mut txn = begin(&fixture);
+    engine
+      .on_json_write(&mut txn, b"doc:1", br#"{"title":"jsontitle"}"#)
+      .await
+      .unwrap();
+    txn.commit().await.unwrap();
+
+    // Removing the JSON kind must leave the hash document untouched.
+    let mut txn = begin(&fixture);
+    engine
+      .on_key_delete_kind(&mut txn, b"doc:1", OnKind::Json)
+      .await
+      .unwrap();
+    txn.commit().await.unwrap();
+    for name in ["hidx", "jidx"] {
+      let index = engine.index(name).await.unwrap();
+      engine.flush_index(&index).await.unwrap();
+    }
+    assert_eq!(
+      engine
+        .ft_search("hidx", "hashtitle", &[], &ParamBag::new())
+        .await
+        .unwrap()
+        .total,
+      1
+    );
+    assert_eq!(
+      engine
+        .ft_search("jidx", "jsontitle", &[], &ParamBag::new())
+        .await
+        .unwrap()
+        .total,
+      0
+    );
+
+    // Removing the hash kind then clears the remaining document.
+    let mut txn = begin(&fixture);
+    engine
+      .on_key_delete_kind(&mut txn, b"doc:1", OnKind::Hash)
+      .await
+      .unwrap();
+    txn.commit().await.unwrap();
+    let index = engine.index("hidx").await.unwrap();
+    engine.flush_index(&index).await.unwrap();
+    assert_eq!(
+      engine
+        .ft_search("hidx", "hashtitle", &[], &ParamBag::new())
+        .await
+        .unwrap()
+        .total,
+      0
+    );
   });
 }
 
