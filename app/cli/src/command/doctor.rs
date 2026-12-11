@@ -4,10 +4,11 @@ use std::{io::Write, time::Duration};
 
 use anydb_base::{EngineKind, KeyspaceLayout};
 use anydb_pg_net::{Endpoint, StreamCfg, dial};
+use clap_args::clap::ArgMatches;
 use hio::time::timeout;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
-use super::write_set;
+use super::{text_li, write_set};
 use crate::{
   cfg::{GlobalCfg, Target},
   error::{Error, Result},
@@ -49,18 +50,24 @@ impl Check {
 }
 
 /// Runs the doctor subcommand.
-pub async fn run<W: Write>(cfg: &GlobalCfg, target: &Target, out: &mut W) -> Result<()> {
+pub async fn run<W: Write>(
+  matches: &ArgMatches,
+  cfg: &GlobalCfg,
+  target: &Target,
+  out: &mut W,
+) -> Result<()> {
+  let requested_li = engine_arg_li(matches)?;
+  // Keyspace discovery selects which engines are live, so it runs before the
+  // independent PD and PostgreSQL probes.
+  let (keyspace, active_li) = keyspace_report(cfg, &requested_li).await;
+  let probe = pg_probe_if(target, cfg, active_li.contains(&EngineKind::Pg));
   // Independent PD and PostgreSQL probes run concurrently; a dropped PD
   // packet no longer stalls the whole diagnosis for minutes.
-  let (pd_group, store_pg) = hio::join(
-    hio::join(
-      hio::join(pd_version(cfg), keyspace_report(cfg)),
-      region_count(cfg),
-    ),
-    hio::join(store_report(cfg), pg_probe(target, cfg)),
+  let ((pd, region), store_pg) = hio::join(
+    hio::join(pd_version(cfg), region_count(cfg)),
+    hio::join(store_report(cfg), probe),
   )
   .await;
-  let ((pd, keyspace), region) = pd_group;
   let (store, pg) = store_pg;
   let mut check = Check::default();
   check.absorb(pd);
@@ -74,6 +81,35 @@ pub async fn run<W: Write>(cfg: &GlobalCfg, target: &Target, out: &mut W) -> Res
     Some(error) => Err(error),
     None => Ok(()),
   }
+}
+
+/// Parses the repeatable, comma-separated `--engine` values.
+///
+/// An empty result means the caller did not restrict the engine set and the
+/// cluster is discovered from PD instead.
+fn engine_arg_li(matches: &ArgMatches) -> Result<Vec<EngineKind>> {
+  let raw_li = text_li(matches, "engine");
+  if raw_li.is_empty() {
+    return Ok(Vec::new());
+  }
+  let mut out = Vec::new();
+  for raw in raw_li {
+    for part in raw.split(',') {
+      let part = part.trim();
+      if part.is_empty() {
+        continue;
+      }
+      let kind = EngineKind::from_name(part)
+        .ok_or_else(|| Error::Invalid(format!("unknown engine `{part}`")))?;
+      if !out.contains(&kind) {
+        out.push(kind);
+      }
+    }
+  }
+  if out.is_empty() {
+    return Err(Error::Invalid(String::from("no engine specified")));
+  }
+  Ok(out)
 }
 
 async fn pd_version(cfg: &GlobalCfg) -> Check {
@@ -104,50 +140,133 @@ async fn pd_version(cfg: &GlobalCfg) -> Check {
   }
 }
 
-async fn keyspace_report(cfg: &GlobalCfg) -> Check {
+/// Verifies the control plane and the requested engine keyspaces.
+///
+/// An empty `requested_li` discovers every known engine keyspace from PD.
+async fn keyspace_report(cfg: &GlobalCfg, requested_li: &[EngineKind]) -> (Check, Vec<EngineKind>) {
   let layout = match KeyspaceLayout::new(&cfg.keyspace_prefix) {
     Ok(layout) => layout,
     Err(error) => {
-      return Check::default()
-        .row("keyspace", "error", &error.to_string())
-        .fail(Error::Invalid(error.to_string()));
+      return (
+        Check::default()
+          .row("keyspace", "error", &error.to_string())
+          .fail(Error::Invalid(error.to_string())),
+        Vec::new(),
+      );
     }
   };
-  let mut check = Check::default();
-  for (slot, name) in [
-    ("sys", layout.sys_name()),
-    ("pg", layout.engine_name(EngineKind::Pg)),
-  ] {
-    match ks::load(&cfg.pd, &name).await {
-      Ok(Some(info)) => {
-        let healthy = info.is_enabled();
-        check = check.row(
-          &format!("keyspace {slot}"),
-          if healthy { "ok" } else { "error" },
-          &format!("{} id={} state={}", info.name, info.id, info.state),
-        );
-        if !healthy {
-          check = check.fail(Error::UnhealthyCluster(format!(
-            "keyspace `{}` is not ENABLED",
-            info.name
-          )));
-        }
-      }
-      Ok(None) => {
-        check = check
-          .row(&format!("keyspace {slot}"), "missing", &name)
-          .fail(Error::UnhealthyCluster(format!(
-            "keyspace `{name}` is missing"
-          )));
-      }
-      Err(error) => {
-        check = check
-          .row(&format!("keyspace {slot}"), "error", &error.to_string())
-          .fail(error);
-      }
-    }
+  if requested_li.is_empty() {
+    discover_report(cfg, &layout).await
+  } else {
+    (
+      explicit_report(cfg, &layout, requested_li).await,
+      requested_li.to_vec(),
+    )
+  }
+}
+
+/// Verifies the given engine set without consulting the cluster listing.
+async fn explicit_report(
+  cfg: &GlobalCfg,
+  layout: &KeyspaceLayout,
+  engine_li: &[EngineKind],
+) -> Check {
+  let sys_name = layout.sys_name();
+  let mut check = load_keyspace(cfg, sys_name.as_str(), "sys").await;
+  for kind in engine_li {
+    let name = layout.engine_name(*kind);
+    check.absorb(load_keyspace(cfg, name.as_str(), kind.as_str()).await);
   }
   check
+}
+
+/// Discovers known engine keyspaces from the PD cluster listing.
+async fn discover_report(cfg: &GlobalCfg, layout: &KeyspaceLayout) -> (Check, Vec<EngineKind>) {
+  let info_li = match ks::list(&cfg.pd).await {
+    Ok(info_li) => info_li,
+    Err(error) => {
+      return (
+        Check::default()
+          .row("keyspace", "error", &error.to_string())
+          .fail(error),
+        Vec::new(),
+      );
+    }
+  };
+  let prefix = layout.prefix();
+  let sys_name = layout.sys_name();
+  let mut sys_info = None;
+  let mut engine_pair_li = Vec::new();
+  for info in &info_li {
+    if info.name == sys_name.as_str() {
+      sys_info = Some(info);
+    } else if let Some(kind) = engine_of_name(prefix, &info.name) {
+      engine_pair_li.push((kind, info));
+    }
+  }
+  let mut check = match sys_info {
+    Some(info) => keyspace_row(info, "sys"),
+    None => {
+      let message = format!("keyspace `{}` is missing", sys_name.as_str());
+      Check::default()
+        .row("keyspace sys", "missing", &message)
+        .fail(Error::UnhealthyCluster(message))
+    }
+  };
+  if engine_pair_li.is_empty() {
+    let message = format!("no engine keyspace under `{prefix}_`");
+    check = check
+      .row("keyspace", "missing", &message)
+      .fail(Error::UnhealthyCluster(message));
+  }
+  let mut engine_li = Vec::with_capacity(engine_pair_li.len());
+  for (kind, info) in engine_pair_li {
+    check.absorb(keyspace_row(info, kind.as_str()));
+    engine_li.push(kind);
+  }
+  (check, engine_li)
+}
+
+/// Loads one named keyspace and checks its lifecycle state.
+async fn load_keyspace(cfg: &GlobalCfg, name: &str, label: &str) -> Check {
+  match ks::load(&cfg.pd, name).await {
+    Ok(Some(info)) => keyspace_row(&info, label),
+    Ok(None) => {
+      let message = format!("keyspace `{name}` is missing");
+      Check::default()
+        .row(&format!("keyspace {label}"), "missing", name)
+        .fail(Error::UnhealthyCluster(message))
+    }
+    Err(error) => Check::default()
+      .row(&format!("keyspace {label}"), "error", &error.to_string())
+      .fail(error),
+  }
+}
+
+/// Builds one keyspace row, failing unless the keyspace is enabled.
+fn keyspace_row(info: &ks::KeyspaceInfo, label: &str) -> Check {
+  let healthy = info.is_enabled();
+  let check = Check::default().row(
+    &format!("keyspace {label}"),
+    if healthy { "ok" } else { "error" },
+    &format!("{} id={} state={}", info.name, info.id, info.state),
+  );
+  if healthy {
+    check
+  } else {
+    check.fail(Error::UnhealthyCluster(format!(
+      "keyspace `{}` is not ENABLED",
+      info.name
+    )))
+  }
+}
+
+/// Maps `<prefix>_<suffix>` to the engine it names, ignoring other keyspaces.
+fn engine_of_name(prefix: &str, name: &str) -> Option<EngineKind> {
+  let suffix = name.strip_prefix(prefix)?.strip_prefix('_')?;
+  EngineKind::ALL
+    .into_iter()
+    .find(|kind| kind.keyspace_suffix() == suffix)
 }
 
 async fn region_count(cfg: &GlobalCfg) -> Check {
@@ -269,6 +388,15 @@ async fn store_report(cfg: &GlobalCfg) -> Check {
     );
   }
   check
+}
+
+/// Probes PostgreSQL only when it is one of the diagnosed engines.
+async fn pg_probe_if(target: &Target, cfg: &GlobalCfg, enabled: bool) -> Check {
+  if enabled {
+    pg_probe(target, cfg).await
+  } else {
+    Check::default()
+  }
 }
 
 async fn pg_probe(target: &Target, cfg: &GlobalCfg) -> Check {
