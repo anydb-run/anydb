@@ -18,6 +18,7 @@ mod barrier;
 mod error;
 mod inbound;
 mod outbound;
+mod projection;
 mod psync;
 mod rdb;
 mod replica;
@@ -51,10 +52,10 @@ pub use rdb::{
   RDB_TYPE_HASH_2, RDB_TYPE_HASH_LISTPACK, RDB_TYPE_LIST, RDB_TYPE_LIST_QUICKLIST_2, RDB_TYPE_SET,
   RDB_TYPE_SET_INTSET, RDB_TYPE_SET_LISTPACK, RDB_TYPE_STREAM_LISTPACKS_2,
   RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING, RDB_TYPE_ZSET_2, RDB_TYPE_ZSET_LISTPACK, RdbAux,
-  RdbCfg, RdbDecoder, RdbItem, RdbLimit, RdbParser, RdbResize, RdbStreamer, RdbVersion, RdbWriter,
-  SnapshotCursor, SnapshotEntry, SnapshotList, SnapshotValue, StreamConsumer, StreamGroup,
-  StreamId, StreamListpack, StreamPending, StreamRecord, ZSetItem, crc64, decode_snapshot,
-  encode_snapshot,
+  RdbCfg, RdbDecoder, RdbEntry, RdbItem, RdbLimit, RdbParser, RdbResize, RdbStreamer, RdbVersion,
+  RdbWriter, SnapshotCursor, SnapshotEntry, SnapshotList, SnapshotValue, StreamConsumer,
+  StreamGroup, StreamId, StreamListpack, StreamPending, StreamRecord, ZSetItem, crc64,
+  decode_snapshot, encode_snapshot,
 };
 pub use replica::{ReplicaApply, replicaof_run};
 pub use replid::{REPL_ID_ENTROPY_LEN, ReplIdentity, is_repl_id};

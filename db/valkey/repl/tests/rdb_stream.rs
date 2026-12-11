@@ -339,7 +339,10 @@ fn rdb_v11_frames_all_container_types_with_crc64() {
   let parsed = parse(&raw);
   assert_eq!(parsed.header, b"REDIS0011");
   assert_eq!(parsed.checksum, parsed.computed);
-  assert_eq!(parsed.aux_li[0], (b"redis-ver".to_vec(), b"9.0.0".to_vec()));
+  assert_eq!(
+    parsed.aux_li[0],
+    (b"valkey-ver".to_vec(), b"9.0.0".to_vec())
+  );
   assert_eq!(parsed.db_li, vec![(0, 6, 1)]);
   assert_eq!(parsed.entry_li.len(), 6);
   assert_eq!(
@@ -528,7 +531,7 @@ fn streamer_emits_bounded_chunks_equal_to_the_oneshot_frame() {
     .collect();
   let expected = encode_snapshot(&entry_li, RdbVersion::V11, 200, 0).unwrap();
   let cursor = SnapshotList::new(entry_li);
-  let cfg = RdbCfg::new(RdbVersion::V11, 64).with_hints(200, 0);
+  let cfg = RdbCfg::new(RdbVersion::V11, 64).with_hint(200, 0);
   let source = AbortSource::new();
   let mut streamer = RdbStreamer::new(cursor, cfg, source.token());
   let mut chunk_li = Vec::new();
@@ -585,4 +588,22 @@ fn snapshot_list_reports_hints_and_watermark() {
   assert_eq!(cursor.db_size(), 6);
   assert_eq!(cursor.expires_size(), 1);
   assert_eq!(cursor.snapshot_ts(), Tso::new(9));
+}
+
+#[test]
+fn hash_field_deadline_above_the_signed_range_is_rejected() {
+  let entry = SnapshotEntry {
+    db_id: 0,
+    key: b"hash".to_vec(),
+    expire_at_ms: None,
+    value: SnapshotValue::Hash(vec![HashField {
+      field: b"f".to_vec(),
+      value: b"v".to_vec(),
+      expire_at_ms: Some(i64::MAX as u64 + 1),
+    }]),
+  };
+  assert!(matches!(
+    encode_snapshot(&[entry], RdbVersion::V81, 1, 0),
+    Err(Error::Rdb(_))
+  ));
 }

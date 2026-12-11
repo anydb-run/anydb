@@ -3,8 +3,9 @@
 use anydb_engine_spi::CdcOrigin;
 use anydb_valkey_proto::{RespFrame, RespVersion, encode_vec};
 use anydb_valkey_repl::{
-  Error, RdbVersion, ReplPos, ReplicaAction, ReplicaAuth, ReplicaCfg, ReplicaClient, ReplicaState,
-  ReplicaWrite, SnapshotEntry, SnapshotValue, encode_snapshot, source_tag,
+  Error, RDB_OPCODE_UPDATE, RDB_TYPE_STRING, RdbVersion, ReplPos, ReplicaAction, ReplicaAuth,
+  ReplicaCfg, ReplicaClient, ReplicaState, ReplicaWrite, SnapshotEntry, SnapshotValue, crc64,
+  encode_snapshot, source_tag,
 };
 
 const REPL_ID: [u8; 40] = [b'a'; 40];
@@ -331,18 +332,96 @@ fn empty_snapshot_payload_fails_instead_of_stalling() {
 }
 
 #[test]
-fn newline_heartbeats_advance_the_stream_offset() {
+fn newline_heartbeats_do_not_advance_the_stream_offset() {
   let mut client = begin();
   handshake(&mut client);
   client.feed(b"+CONTINUE\r\n").unwrap();
   assert_eq!(client.offset(), 0);
-  // A bare newline is a keepalive that still occupies one stream byte.
+  // A bare newline is an out-of-band keepalive, not a replicated command.
   assert!(client.feed(b"\n").unwrap().is_empty());
-  assert_eq!(client.offset(), 1);
+  assert_eq!(client.offset(), 0);
+  // An in-line RESP `PING` is a real frame and does advance the offset.
+  let ping = command(&[b"PING"]);
+  assert!(client.feed(&ping).unwrap().is_empty());
+  assert_eq!(client.offset(), ping.len() as u64);
   let set = command(&[b"SET", b"k", b"v"]);
   let action_li = client.feed(&set).unwrap();
   assert!(matches!(action_li[0], ReplicaAction::Write(_)));
-  assert_eq!(client.offset(), 1 + set.len() as u64);
+  assert_eq!(client.offset(), (ping.len() + set.len()) as u64);
+}
+
+#[test]
+fn pre_stream_heartbeats_are_ignored_in_psync_and_snapshot() {
+  let mut client = begin();
+  handshake(&mut client);
+  assert!(client.feed(b"\n\n").unwrap().is_empty());
+  assert_eq!(client.state(), ReplicaState::Psync);
+  let action_li = client.feed(b"+CONTINUE\r\n").unwrap();
+  assert_eq!(action_li, vec![ReplicaAction::Continue(None)]);
+  assert_eq!(client.state(), ReplicaState::Stream);
+
+  let mut client = begin();
+  handshake(&mut client);
+  client
+    .feed(
+      format!(
+        "+FULLRESYNC {} {}\r\n",
+        String::from_utf8_lossy(&REPL_ID),
+        0
+      )
+      .as_bytes(),
+    )
+    .unwrap();
+  let rdb = snapshot_rdb();
+  let mut payload = Vec::new();
+  payload.extend_from_slice(b"\n\n");
+  payload.extend_from_slice(format!("${}\r\n", rdb.len()).as_bytes());
+  payload.extend_from_slice(&rdb);
+  let action_li = client.feed(&payload).unwrap();
+  assert!(
+    action_li
+      .iter()
+      .any(|action| matches!(action, ReplicaAction::Snapshot(_)))
+  );
+  assert_eq!(client.state(), ReplicaState::Stream);
+}
+
+#[test]
+fn rdb_81_inline_update_becomes_a_tagged_write() {
+  let mut raw = b"VALKEY081".to_vec();
+  raw.push(RDB_OPCODE_UPDATE);
+  raw.extend_from_slice(b"*2\r\n$3\r\nDEL\r\n$1\r\nk\r\n");
+  raw.push(RDB_TYPE_STRING);
+  raw.extend_from_slice(&[1, b'k', 1, b'v']);
+  raw.push(0xFF);
+  let checksum = crc64(&raw);
+  raw.extend_from_slice(&checksum.to_le_bytes());
+
+  let mut client = begin();
+  handshake(&mut client);
+  let mut payload = Vec::new();
+  payload.extend_from_slice(
+    format!(
+      "+FULLRESYNC {} {}\r\n${}\r\n",
+      String::from_utf8_lossy(&REPL_ID),
+      MASTER_OFFSET,
+      raw.len()
+    )
+    .as_bytes(),
+  );
+  payload.extend_from_slice(&raw);
+  let action_li = client.feed(&payload).unwrap();
+  assert!(matches!(action_li[0], ReplicaAction::FullResync(_)));
+  assert!(matches!(
+    &action_li[1],
+    ReplicaAction::Write(write)
+      if write.arg_li == vec![b"DEL".to_vec(), b"k".to_vec()]
+        && write.origin == CdcOrigin::Replica(source_tag())
+  ));
+  assert!(matches!(
+    &action_li[2],
+    ReplicaAction::Snapshot(entry) if entry.key == b"k"
+  ));
 }
 
 #[test]

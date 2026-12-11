@@ -44,10 +44,10 @@ impl RdbCfg {
     }
   }
 
-  /// Attaches the `RESIZEDB` hints of the snapshot.
+  /// Attaches the `RESIZEDB` hint of the snapshot.
   #[inline]
   #[must_use]
-  pub const fn with_hints(mut self, db_size: u64, expires_size: u64) -> Self {
+  pub const fn with_hint(mut self, db_size: u64, expires_size: u64) -> Self {
     self.db_size = db_size;
     self.expires_size = expires_size;
     self
@@ -82,7 +82,7 @@ impl<C: SnapshotCursor> RdbStreamer<C> {
   #[must_use]
   pub fn new(cursor: C, cfg: RdbCfg, abort: AbortToken) -> Self {
     let mut writer = RdbWriter::new(cfg.version);
-    writer.aux(b"redis-ver", b"9.0.0");
+    writer.aux(b"valkey-ver", b"9.0.0");
     writer.aux(b"redis-bits", b"64");
     Self {
       writer,

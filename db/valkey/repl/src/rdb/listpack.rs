@@ -13,7 +13,10 @@ use zerocopy::{
   byteorder::little_endian::{U16 as LeU16, U32 as LeU32},
 };
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  rdb::decode::PREALLOC_CAP,
+};
 
 /// Terminator of one listpack.
 const LISTPACK_END: u8 = 0xFF;
@@ -35,7 +38,7 @@ const LP_32BIT_INT: u8 = 0xF3;
 const LP_64BIT_INT: u8 = 0xF4;
 
 /// One decoded entry: value bytes, encoding header width and data width.
-type EntryParts = (Vec<u8>, usize, usize);
+type EntryPart = (Vec<u8>, usize, usize);
 
 /// Fixed little-endian listpack header: total bytes and element count.
 #[repr(C)]
@@ -66,7 +69,7 @@ pub(super) fn decode_intset(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
   }
   let width = encoding as usize;
   // A count that does not fill the body exactly marks a corrupt header.
-  if body.len() != cnt * width {
+  if body.len() != cnt.checked_mul(width).ok_or(Error::Corrupt)? {
     return Err(Error::Corrupt);
   }
   let mut item_li = Vec::with_capacity(cnt);
@@ -87,21 +90,52 @@ pub(super) fn decode_intset(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
 }
 
 /// Decodes one listpack body into its element byte strings.
+///
+/// The element count of a listpack may be the `LP_HDR_NUMELE_UNKNOWN` sentinel,
+/// so such a body is walked until its `0xFF` terminator while every element is
+/// checked against the configured bound. The terminator must also be the exact
+/// last byte, rejecting trailing garbage.
 pub(super) fn decode_listpack(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
   let (head, _) = ListpackHead::ref_from_prefix(raw).map_err(|_| Error::Corrupt)?;
   let total = usize::try_from(head.total.get()).map_err(|_| Error::Corrupt)?;
-  let cnt = usize::from(head.cnt.get());
-  if total != raw.len() || u64::try_from(cnt).map_err(|_| Error::Corrupt)? > limit {
+  if total != raw.len() {
     return Err(Error::Corrupt);
   }
-  let mut item_li = Vec::with_capacity(cnt);
-  let mut pos = size_of::<ListpackHead>();
-  for _ in 0..cnt {
-    let (value, next) = read_entry(raw, pos)?;
-    item_li.push(value);
-    pos = next;
+  let declared = head.cnt.get();
+  let unknown = declared == u16::MAX;
+  if !unknown && u64::from(declared) > limit {
+    return Err(Error::Corrupt);
   }
-  if raw.get(pos) != Some(&LISTPACK_END) {
+  let cap = if unknown {
+    PREALLOC_CAP
+  } else {
+    usize::from(declared).min(PREALLOC_CAP)
+  };
+  let mut item_li = Vec::with_capacity(cap);
+  let mut pos = size_of::<ListpackHead>();
+  if unknown {
+    loop {
+      if raw.get(pos) == Some(&LISTPACK_END) {
+        break;
+      }
+      if u64::try_from(item_li.len()).map_err(|_| Error::Corrupt)? >= limit {
+        return Err(Error::Corrupt);
+      }
+      let (value, next) = read_entry(raw, pos)?;
+      item_li.push(value);
+      pos = next;
+    }
+  } else {
+    for _ in 0..declared {
+      if raw.get(pos) == Some(&LISTPACK_END) {
+        return Err(Error::Corrupt);
+      }
+      let (value, next) = read_entry(raw, pos)?;
+      item_li.push(value);
+      pos = next;
+    }
+  }
+  if raw.get(pos) != Some(&LISTPACK_END) || pos.checked_add(1) != Some(raw.len()) {
     return Err(Error::Corrupt);
   }
   Ok(item_li)
@@ -131,8 +165,11 @@ fn read_entry(raw: &[u8], at: usize) -> Result<(Vec<u8>, usize)> {
   } else {
     read_wide_entry(raw, at, first)?
   };
-  let entry_len = head_len + data_len;
-  let next = at + entry_len + backlen_width(entry_len);
+  let entry_len = head_len.checked_add(data_len).ok_or(Error::Corrupt)?;
+  let backlen_at = at.checked_add(entry_len).ok_or(Error::Corrupt)?;
+  let next = backlen_at
+    .checked_add(backlen_width(raw, backlen_at, entry_len)?)
+    .ok_or(Error::Corrupt)?;
   if next > raw.len() {
     return Err(Error::Corrupt);
   }
@@ -140,7 +177,7 @@ fn read_entry(raw: &[u8], at: usize) -> Result<(Vec<u8>, usize)> {
 }
 
 /// Decodes one entry with a wide integer or 32-bit string marker.
-fn read_wide_entry(raw: &[u8], at: usize, first: u8) -> Result<EntryParts> {
+fn read_wide_entry(raw: &[u8], at: usize, first: u8) -> Result<EntryPart> {
   match first {
     LP_32BIT_STR => {
       let len = usize::try_from(u32::from_le_bytes(read_array(raw, at + 1)?))
@@ -184,18 +221,31 @@ fn read_array<const N: usize>(raw: &[u8], at: usize) -> Result<[u8; N]> {
 }
 
 /// Width of the reverse-traversal length that follows one entry.
-fn backlen_width(entry_len: usize) -> usize {
-  let len = u64::try_from(entry_len).unwrap_or(u64::MAX);
-  if len <= 127 {
-    1
-  } else if len < 16_383 {
-    2
-  } else if len < 2_097_151 {
-    3
-  } else if len < 268_435_455 {
-    4
-  } else {
-    5
+///
+/// Valkey deliberately widens the encodings of 16,383, 2,097,151 and
+/// 268,435,455, so a reader must accept both widths at those boundaries. The
+/// first backlen byte is zero only in the wide form, which is exactly how the
+/// upstream `lpBacklenBytes` tells them apart.
+fn backlen_width(raw: &[u8], at: usize, entry_len: usize) -> Result<usize> {
+  let len = u64::try_from(entry_len).map_err(|_| Error::Corrupt)?;
+  match len {
+    0..=127 => Ok(1),
+    128..=16_382 => Ok(2),
+    16_383 => boundary_width(raw, at, 3),
+    16_384..=2_097_150 => Ok(3),
+    2_097_151 => boundary_width(raw, at, 4),
+    2_097_152..=268_435_454 => Ok(4),
+    268_435_455 => boundary_width(raw, at, 5),
+    _ => Ok(5),
+  }
+}
+
+/// Resolves the wide and narrow encodings of one boundary backlen.
+fn boundary_width(raw: &[u8], at: usize, canonical: usize) -> Result<usize> {
+  match raw.get(at) {
+    Some(0) => Ok(canonical),
+    Some(_) => Ok(canonical - 1),
+    None => Err(Error::Corrupt),
   }
 }
 

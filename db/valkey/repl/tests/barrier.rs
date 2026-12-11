@@ -82,3 +82,41 @@ fn zero_watermark_is_rejected_before_pin() {
     Err(Error::Barrier(_))
   ));
 }
+
+#[test]
+fn registration_handoff_advances_and_releases_real_safe_points() {
+  let keyspace = keyspace();
+  let registration = SafePointRegistration::new(
+    keyspace.codec(),
+    KeyspaceSlot::Engine(EngineKind::Valkey),
+    9,
+    42,
+  );
+  let mut barrier = SnapshotBarrier::from_registration(registration.clone(), Tso::new(10)).unwrap();
+  assert_eq!(barrier.registration(), &registration);
+  barrier.pin().unwrap();
+  assert_eq!(barrier.advance(Tso::new(20)).unwrap(), Tso::new(20));
+  assert_eq!(barrier.safe_point(), Tso::new(20));
+  assert_eq!(barrier.release().unwrap(), registration);
+  assert_eq!(barrier.into_registration(), registration);
+}
+
+#[test]
+fn foreign_or_zero_watermark_registrations_are_rejected() {
+  let keyspace = keyspace();
+  let sys = SafePointRegistration::new(keyspace.codec(), KeyspaceSlot::Sys, 1, 2);
+  assert!(matches!(
+    SnapshotBarrier::from_registration(sys, Tso::new(1)),
+    Err(Error::Barrier(_))
+  ));
+  let valkey = SafePointRegistration::new(
+    keyspace.codec(),
+    KeyspaceSlot::Engine(EngineKind::Valkey),
+    1,
+    2,
+  );
+  assert!(matches!(
+    SnapshotBarrier::from_registration(valkey, Tso::ZERO),
+    Err(Error::Barrier(_))
+  ));
+}

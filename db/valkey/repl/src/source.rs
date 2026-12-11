@@ -13,7 +13,7 @@ use crate::error::{Error as ReplError, Result};
 /// Width of a Valkey replication identifier.
 pub const REPL_ID_LEN: usize = 40;
 /// Fixed TiKV `txn_source` low byte of every inbound Valkey replication write.
-pub const REPL_SOURCE_TAG: u8 = 1;
+pub const REPL_SOURCE_TAG: u8 = ReplicaTag::MIN.get();
 
 /// Durable Valkey `(replid, offset)` checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

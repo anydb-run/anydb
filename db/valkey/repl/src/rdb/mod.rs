@@ -1,9 +1,10 @@
-//! Standard Valkey RDB v10/v11 snapshot framing.
+//! Standard Valkey RDB v10/v11 and Valkey 9 (80/81) snapshot framing.
 
 mod body;
 mod crc64;
 mod decode;
 mod listpack;
+mod lzf;
 mod model;
 mod stream;
 mod write;
@@ -11,7 +12,7 @@ mod write;
 pub use crc64::{Crc64, crc64};
 pub use decode::{
   DEFAULT_RDB_BUFFER_BYTES, DEFAULT_RDB_ELEMENT_CNT, DEFAULT_RDB_STRING_BYTES, RdbAux, RdbDecoder,
-  RdbItem, RdbLimit, RdbParser, RdbResize, decode_snapshot,
+  RdbEntry, RdbItem, RdbLimit, RdbParser, RdbResize, decode_snapshot,
 };
 pub use model::{
   HashField, SnapshotCursor, SnapshotEntry, SnapshotList, SnapshotValue, StreamConsumer,

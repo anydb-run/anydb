@@ -253,6 +253,154 @@ fn nan_sorted_set_score_is_rejected_by_the_writer() {
   ));
 }
 
+type DedupCase = (Vec<&'static [u8]>, AofEntry);
+
+fn to_arg_li(arg_li: &[&'static [u8]]) -> Vec<&'static [u8]> {
+  arg_li.to_vec()
+}
+
+#[test]
+fn single_command_and_cross_command_duplicates_collapse() {
+  let source = AbortSource::new();
+  let budget = TimeoutBudget::empty();
+  let abort = source.token();
+  let cases: Vec<DedupCase> = vec![
+    (
+      to_arg_li(&[b"HSET", b"k", b"f", b"1", b"f", b"2"]),
+      AofEntry::Put {
+        db_id: 0,
+        key: b"k".to_vec(),
+        expire_at_ms: None,
+        value: AofValue::Hash(vec![HashField {
+          field: b"f".to_vec(),
+          value: b"2".to_vec(),
+          expire_at_ms: None,
+        }]),
+      },
+    ),
+    (
+      to_arg_li(&[b"HSET", b"k", b"a", b"1", b"a", b"2", b"b", b"3"]),
+      AofEntry::Put {
+        db_id: 0,
+        key: b"k".to_vec(),
+        expire_at_ms: None,
+        value: AofValue::Hash(vec![
+          HashField {
+            field: b"a".to_vec(),
+            value: b"2".to_vec(),
+            expire_at_ms: None,
+          },
+          HashField {
+            field: b"b".to_vec(),
+            value: b"3".to_vec(),
+            expire_at_ms: None,
+          },
+        ]),
+      },
+    ),
+    (
+      to_arg_li(&[b"SADD", b"k", b"a", b"a", b"b"]),
+      AofEntry::Put {
+        db_id: 0,
+        key: b"k".to_vec(),
+        expire_at_ms: None,
+        value: AofValue::Set(vec![b"a".to_vec(), b"b".to_vec()]),
+      },
+    ),
+    (
+      to_arg_li(&[b"ZADD", b"k", b"1", b"m", b"2", b"m", b"3", b"n"]),
+      AofEntry::Put {
+        db_id: 0,
+        key: b"k".to_vec(),
+        expire_at_ms: None,
+        value: AofValue::ZSet(vec![
+          ZSetItem {
+            member: b"m".to_vec(),
+            score: 2.0,
+          },
+          ZSetItem {
+            member: b"n".to_vec(),
+            score: 3.0,
+          },
+        ]),
+      },
+    ),
+  ];
+  for (arg_li, expected) in cases {
+    let raw = command(&arg_li);
+    let mut reader = AofReader::new(&raw);
+    assert_eq!(reader.next_entry(budget, &abort).unwrap(), Some(expected));
+  }
+
+  let mut raw = command(&[b"HSET", b"k", b"a", b"1"]);
+  raw.extend_from_slice(&command(&[b"HSET", b"k", b"a", b"2", b"b", b"3"]));
+  let mut reader = AofReader::new(&raw);
+  let entry = reader.next_entry(budget, &abort).unwrap().unwrap();
+  assert_eq!(
+    entry,
+    AofEntry::Put {
+      db_id: 0,
+      key: b"k".to_vec(),
+      expire_at_ms: None,
+      value: AofValue::Hash(vec![
+        HashField {
+          field: b"a".to_vec(),
+          value: b"2".to_vec(),
+          expire_at_ms: None,
+        },
+        HashField {
+          field: b"b".to_vec(),
+          value: b"3".to_vec(),
+          expire_at_ms: None,
+        },
+      ]),
+    }
+  );
+}
+
+#[test]
+fn empty_or_invalid_record_never_emits_select() {
+  let source = AbortSource::new();
+  let budget = TimeoutBudget::empty();
+  let abort = source.token();
+  let mut writer = AofWriter::new();
+  let empty = AofEntry::Put {
+    db_id: 5,
+    key: b"list".to_vec(),
+    expire_at_ms: Some(1),
+    value: AofValue::List(Vec::new()),
+  };
+  writer.write(&empty, budget, &abort).unwrap();
+  assert!(writer.is_empty(), "an empty container emits no command");
+
+  let invalid = AofEntry::Put {
+    db_id: 6,
+    key: b"zset".to_vec(),
+    expire_at_ms: None,
+    value: AofValue::ZSet(vec![ZSetItem {
+      member: b"m".to_vec(),
+      score: f64::NAN,
+    }]),
+  };
+  assert!(matches!(
+    writer.write(&invalid, budget, &abort),
+    Err(Error::Aof("NaN sorted-set score"))
+  ));
+  assert!(
+    writer.is_empty(),
+    "a rejected record must not emit SELECT or pollute the buffer"
+  );
+
+  let valid = AofEntry::Delete {
+    db_id: 0,
+    key: b"gone".to_vec(),
+  };
+  writer.write(&valid, budget, &abort).unwrap();
+  let (decoded, db_id) = read_all(&writer.take()).unwrap();
+  assert_eq!(db_id, 0, "the rejected databases must not leak into SELECT");
+  assert_eq!(decoded, vec![valid]);
+}
+
 fn command(arg_li: &[&[u8]]) -> Vec<u8> {
   let element_li = arg_li
     .iter()

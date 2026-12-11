@@ -4,10 +4,11 @@ use core::slice::from_ref;
 
 use anydb_valkey_repl::{
   Error, HashField, RDB_OPCODE_FREQ, RDB_OPCODE_FUNCTION2, RDB_OPCODE_IDLE, RDB_OPCODE_SLOT_INFO,
-  RDB_OPCODE_UPDATE, RDB_TYPE_HASH_LISTPACK, RDB_TYPE_LIST_QUICKLIST_2, RDB_TYPE_SET_INTSET,
-  RDB_TYPE_SET_LISTPACK, RDB_TYPE_STRING, RDB_TYPE_ZSET_LISTPACK, RdbDecoder, RdbLimit, RdbVersion,
-  SnapshotEntry, SnapshotValue, StreamConsumer, StreamGroup, StreamId, StreamListpack,
-  StreamPending, StreamRecord, ZSetItem, crc64, decode_snapshot, encode_snapshot,
+  RDB_OPCODE_UPDATE, RDB_TYPE_HASH_2, RDB_TYPE_HASH_LISTPACK, RDB_TYPE_LIST_QUICKLIST_2,
+  RDB_TYPE_SET_INTSET, RDB_TYPE_SET_LISTPACK, RDB_TYPE_STRING, RDB_TYPE_ZSET_2,
+  RDB_TYPE_ZSET_LISTPACK, RdbDecoder, RdbEntry, RdbLimit, RdbVersion, SnapshotEntry, SnapshotValue,
+  StreamConsumer, StreamGroup, StreamId, StreamListpack, StreamPending, StreamRecord, ZSetItem,
+  crc64, decode_snapshot, encode_snapshot,
 };
 
 fn stream_record() -> StreamRecord {
@@ -114,6 +115,9 @@ fn v11_round_trips_every_container_type() {
   for chunk in raw.chunks(3) {
     decoder.feed(chunk);
     while let Some(entry) = decoder.next_entry().unwrap() {
+      let RdbEntry::Entry(entry) = entry else {
+        panic!("a plain snapshot has no inline update");
+      };
       assert_eq!(entry, entry_li[decoder_aux_offset(&entry_li, &entry)]);
     }
   }
@@ -122,7 +126,7 @@ fn v11_round_trips_every_container_type() {
   assert!(decoder.checksum().is_some());
   assert_eq!(decoder.version(), Some(RdbVersion::V11));
   assert_eq!(decoder.aux_li().len(), 2);
-  assert_eq!(decoder.aux_li()[0].key, b"redis-ver");
+  assert_eq!(decoder.aux_li()[0].key, b"valkey-ver");
   assert_eq!(decoder.resize_li().len(), 1);
   assert_eq!(decoder.resize_li()[0].db_size, 6);
 }
@@ -144,7 +148,9 @@ fn chunked_decode_matches_the_one_shot_decode() {
   let mut decoded = Vec::new();
   for byte in &raw {
     decoder.feed(from_ref(byte));
-    decoded.extend(decoder.next_entry().unwrap());
+    if let Some(RdbEntry::Entry(entry)) = decoder.next_entry().unwrap() {
+      decoded.push(entry);
+    }
   }
   decoder.finish().unwrap();
   assert_eq!(decoded, expected);
@@ -387,7 +393,9 @@ fn valkey_80_and_81_round_trip_field_deadlines() {
     assert_eq!(&raw[..9], magic);
     let mut decoder = RdbDecoder::new();
     decoder.feed(&raw);
-    let entry = decoder.next_entry().unwrap().unwrap();
+    let Some(RdbEntry::Entry(entry)) = decoder.next_entry().unwrap() else {
+      panic!("expected one snapshot entry");
+    };
     decoder.finish().unwrap();
     assert_eq!(entry, entry_li[0]);
     assert_eq!(decoder.version(), Some(version));
@@ -500,4 +508,155 @@ fn valkey_81_decodes_intset_listpack_and_quicklist2_bodies() {
     decoded[4].value,
     SnapshotValue::List(vec![b"x".to_vec(), b"y".to_vec()])
   );
+}
+
+/// Builds one `VALKEY081` hash body holding a single field deadline.
+fn hash2_body(deadline: u64) -> Vec<u8> {
+  let mut body = vec![RDB_TYPE_HASH_2];
+  body.extend_from_slice(&rdb_string(b"h"));
+  body.extend_from_slice(&rdb_len(1));
+  body.extend_from_slice(&rdb_string(b"f"));
+  body.extend_from_slice(&rdb_string(b"v"));
+  body.extend_from_slice(&deadline.to_le_bytes());
+  body
+}
+
+#[test]
+fn valkey_hash_field_deadlines_are_range_checked() {
+  for (deadline, expected) in [
+    (u64::MAX, None),
+    (0, Some(0)),
+    (i64::MAX as u64, Some(i64::MAX as u64)),
+  ] {
+    let decoded = decode_snapshot(&framed_valkey(&hash2_body(deadline))).unwrap();
+    let SnapshotValue::Hash(field_li) = &decoded[0].value else {
+      panic!("expected a hash");
+    };
+    assert_eq!(field_li[0].expire_at_ms, expected);
+  }
+  // -2 and every smaller negative deadline is out of range.
+  assert!(matches!(
+    decode_snapshot(&framed_valkey(&hash2_body(u64::MAX - 1))),
+    Err(Error::Corrupt)
+  ));
+}
+
+#[test]
+fn redis_magic_rejects_rdb_type_hash_2() {
+  assert!(matches!(
+    decode_snapshot(&framed(&hash2_body(1))),
+    Err(Error::Corrupt)
+  ));
+}
+
+#[test]
+fn zset_nan_scores_are_rejected_on_both_sides() {
+  let mut body = vec![RDB_TYPE_ZSET_2];
+  body.extend_from_slice(&rdb_string(b"z"));
+  body.extend_from_slice(&rdb_len(1));
+  body.extend_from_slice(&rdb_string(b"m"));
+  body.extend_from_slice(&f64::NAN.to_bits().to_le_bytes());
+  assert!(matches!(
+    decode_snapshot(&framed_valkey(&body)),
+    Err(Error::Corrupt)
+  ));
+
+  let entry = SnapshotEntry {
+    db_id: 0,
+    key: b"z".to_vec(),
+    expire_at_ms: None,
+    value: SnapshotValue::ZSet(vec![ZSetItem {
+      member: b"m".to_vec(),
+      score: f64::NAN,
+    }]),
+  };
+  assert!(matches!(
+    encode_snapshot(&[entry], RdbVersion::V81, 1, 0),
+    Err(Error::Rdb(_))
+  ));
+}
+
+/// Builds one hash-listpack body holding a single field/value pair.
+fn hash_listpack_body(listpack: &[u8]) -> Vec<u8> {
+  let mut body = vec![RDB_TYPE_HASH_LISTPACK];
+  body.extend_from_slice(&rdb_string(b"h"));
+  body.extend_from_slice(&rdb_string(listpack));
+  body
+}
+
+#[test]
+fn listpack_unknown_element_count_is_walked_to_the_terminator() {
+  let mut listpack = listpack(&[b"f", b"v"]);
+  listpack[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
+  let decoded = decode_snapshot(&framed_valkey(&hash_listpack_body(&listpack))).unwrap();
+  assert_eq!(
+    decoded[0].value,
+    SnapshotValue::Hash(vec![HashField {
+      field: b"f".to_vec(),
+      value: b"v".to_vec(),
+      expire_at_ms: None,
+    }])
+  );
+}
+
+#[test]
+fn listpack_rejects_trailing_garbage_and_a_premature_terminator() {
+  let mut trailing = listpack(&[b"f", b"v"]);
+  trailing.push(0);
+  let total = trailing.len() as u32;
+  trailing[..4].copy_from_slice(&total.to_le_bytes());
+  assert!(matches!(
+    decode_snapshot(&framed_valkey(&hash_listpack_body(&trailing))),
+    Err(Error::Corrupt)
+  ));
+
+  let mut premature = listpack(&[b"f", b"v"]);
+  premature[4..6].copy_from_slice(&3_u16.to_le_bytes());
+  assert!(matches!(
+    decode_snapshot(&framed_valkey(&hash_listpack_body(&premature))),
+    Err(Error::Corrupt)
+  ));
+}
+
+#[test]
+fn quicklist_node_totals_are_bounded_across_nodes() {
+  let listpack = listpack(&[b"x", b"y"]);
+  let mut body = vec![RDB_TYPE_LIST_QUICKLIST_2];
+  body.extend_from_slice(&rdb_string(b"l"));
+  body.extend_from_slice(&rdb_len(2));
+  for _ in 0..2 {
+    body.extend_from_slice(&rdb_len(2));
+    body.extend_from_slice(&rdb_string(&listpack));
+  }
+  let mut decoder = RdbDecoder::with_limit(RdbLimit {
+    element_cnt: 2,
+    ..RdbLimit::default()
+  });
+  decoder.feed(&framed_valkey(&body));
+  assert!(matches!(decoder.next_entry(), Err(Error::Corrupt)));
+}
+
+#[test]
+fn decoder_surfaces_rdb_81_inline_updates() {
+  let mut raw = b"VALKEY081".to_vec();
+  raw.push(RDB_OPCODE_UPDATE);
+  raw.extend_from_slice(b"*2\r\n$3\r\nDEL\r\n$1\r\nk\r\n");
+  raw.push(RDB_TYPE_STRING);
+  raw.extend_from_slice(&rdb_string(b"k"));
+  raw.extend_from_slice(&rdb_string(b"v"));
+  raw.push(0xFF);
+  let checksum = crc64(&raw);
+  raw.extend_from_slice(&checksum.to_le_bytes());
+
+  let mut decoder = RdbDecoder::new();
+  decoder.feed(&raw);
+  assert_eq!(
+    decoder.next_entry().unwrap(),
+    Some(RdbEntry::Update(vec![b"DEL".to_vec(), b"k".to_vec()]))
+  );
+  assert!(matches!(
+    decoder.next_entry().unwrap(),
+    Some(RdbEntry::Entry(entry)) if entry.key == b"k"
+  ));
+  decoder.finish().unwrap();
 }

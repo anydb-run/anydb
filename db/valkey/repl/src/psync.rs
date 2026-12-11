@@ -4,6 +4,7 @@ use core::str;
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_valkey_proto::{RespFrame, RespVersion, encode_vec};
+use itoa::Buffer;
 
 use crate::{
   backlog::ReplBacklog,
@@ -392,15 +393,21 @@ impl OutboundRepl {
     if !rest.is_empty() {
       return Err(Error::Protocol("ROLE takes no argument"));
     }
-    let port_text_li: Vec<String> = self
+    let port_text_li: Vec<Vec<u8>> = self
       .replica_li
       .iter()
-      .map(|replica| replica.port.to_string())
+      .map(|replica| {
+        let mut text = Buffer::new();
+        text.format(replica.port).as_bytes().to_vec()
+      })
       .collect();
-    let ack_text_li: Vec<String> = self
+    let ack_text_li: Vec<Vec<u8>> = self
       .replica_li
       .iter()
-      .map(|replica| replica.ack_offset.to_string())
+      .map(|replica| {
+        let mut text = Buffer::new();
+        text.format(replica.ack_offset).as_bytes().to_vec()
+      })
       .collect();
     let mut replica_frame_li = Vec::with_capacity(self.replica_li.len());
     for ((replica, port_text), ack_text) in self
@@ -411,8 +418,8 @@ impl OutboundRepl {
     {
       replica_frame_li.push(RespFrame::Array(Some(vec![
         RespFrame::Bulk(Some(replica.ip.as_bytes())),
-        RespFrame::Bulk(Some(port_text.as_bytes())),
-        RespFrame::Bulk(Some(ack_text.as_bytes())),
+        RespFrame::Bulk(Some(port_text.as_slice())),
+        RespFrame::Bulk(Some(ack_text.as_slice())),
       ])));
     }
     let offset = i64::try_from(self.identity.offset()).unwrap_or(i64::MAX);
@@ -455,7 +462,8 @@ impl OutboundRepl {
     line.extend_from_slice(b"FULLRESYNC ");
     line.extend_from_slice(self.identity.repl_id());
     line.push(b' ');
-    line.extend_from_slice(self.identity.offset().to_string().as_bytes());
+    let mut offset_text = Buffer::new();
+    line.extend_from_slice(offset_text.format(self.identity.offset()).as_bytes());
     let reply = encode_vec(&RespFrame::Simple(&line), self.cfg.version)?;
     Ok(ResyncPlan {
       reply,
