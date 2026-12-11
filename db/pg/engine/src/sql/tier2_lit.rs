@@ -10,11 +10,15 @@ use anydb_plpgsql::{
 use hipstr::LocalHipStr;
 
 use super::{
-  exec_bridge::internal, param::datum_from_text, prelude::value_type, text::starts_with_ci, *,
+  exec_bridge::internal,
+  param::datum_from_text,
+  prelude::value_type,
+  text::{is_simple_select_call, starts_with_ci},
+  *,
 };
 use crate::{
   pl_host::EmbedRoutineHost,
-  tier2::{SqlCallArgs, SqlRoutine},
+  tier2::{SqlRoutine, definer_identity, type_pg_oid},
 };
 
 /// Splits the argument list of one `CALL` / `SELECT fn(...)` call.
@@ -266,6 +270,12 @@ impl<B: KvClient> EmbedSqlSession<B> {
     routine: &SqlRoutine,
     budget: TimeoutBudget,
   ) -> PgResult<bool> {
+    // A `SECURITY DEFINER` body must run under its recorded owner identity:
+    // the synchronous `SqlUdfEval` path always evaluates as the caller, so it
+    // can never serve a definer routine.
+    if routine.security_definer {
+      return Ok(true);
+    }
     if routine.returns_set {
       return Ok(false);
     }
@@ -341,7 +351,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.auth.db_id,
       name,
       search_path,
-      SqlCallArgs::ValueLi(&arg_li),
+      &arg_li,
     ) else {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_FUNCTION,
@@ -361,8 +371,20 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let Some(txn_rc) = self.txn.clone() else {
         return Err(internal("transaction was not started"));
       };
+      let (routine_auth, routine_bypass) = if routine.security_definer {
+        definer_identity(
+          &self.engine,
+          &self.auth,
+          &routine.sig_key().sig_text(),
+          self.stmt_now_micro,
+          budget,
+        )
+        .await?
+      } else {
+        (self.auth.clone(), self.bypass_rls)
+      };
       let mut host = self
-        .build_routine_host(txn_rc, self.auth.clone(), self.bypass_rls, budget, abort)
+        .build_routine_host(txn_rc, routine_auth, routine_bypass, budget, abort)
         .await?;
       if explicit {
         host
@@ -710,5 +732,60 @@ impl<B: KvClient> EmbedSqlSession<B> {
         }
       })
       .collect()
+  }
+}
+
+/// Parameter OIDs and output metadata inferred for one `SELECT pl_fn(...)` call.
+pub(super) type PlSelectDesc = (Rc<Vec<u32>>, Rc<Vec<String>>, Rc<Vec<SqlType>>);
+
+impl<B: KvClient> EmbedSqlSession<B> {
+  /// Describes a top-level `SELECT pl_fn(...)` call for Extended Query `Parse`.
+  pub(super) fn pl_select_describe(&self, text: &str) -> Option<PlSelectDesc> {
+    if !is_simple_select_call(text) {
+      return None;
+    }
+    let name = qualified_routine_name(text)?;
+    let search_path = self.expanded_search_path();
+    let arg_text_li = routine_arg_text_li(text);
+    let max_slot = arg_text_li
+      .iter()
+      .filter_map(|arg| param_slot_index(arg))
+      .map(|idx| idx + 1)
+      .max()
+      .unwrap_or(0);
+    let col_label = name.rsplit('.').next().unwrap_or(&name).to_owned();
+    let cand_li = self.engine.tier2.pl_call_candidate_li(
+      self.auth.tenant_id,
+      self.auth.db_id,
+      &name,
+      &search_path,
+      arg_text_li.len(),
+    );
+    let sig_key = match cand_li.as_slice() {
+      [(key, _)] => key.clone(),
+      [] => return None,
+      // Ambiguous overloads cannot be ranked from unknown parameter types, so
+      // report every slot as `0` instead of trusting an arbitrary map order.
+      _ => {
+        return Some((
+          Rc::new(vec![0_u32; max_slot]),
+          Rc::new(vec![col_label]),
+          Rc::new(vec![SqlType::Unknown]),
+        ));
+      }
+    };
+    let mut inferred_param_li = vec![0_u32; max_slot];
+    for (arg_idx, arg) in arg_text_li.iter().enumerate() {
+      if let Some(slot) = param_slot_index(arg)
+        && let Some((ty, elem)) = sig_key.arg_ty_li.get(arg_idx)
+      {
+        inferred_param_li[slot] = type_pg_oid(*ty, *elem);
+      }
+    }
+    Some((
+      Rc::new(inferred_param_li),
+      Rc::new(vec![col_label]),
+      Rc::new(vec![SqlType::Unknown]),
+    ))
   }
 }

@@ -248,6 +248,8 @@ pub struct SqlRoutine {
   pub returns_set: bool,
   /// PostgreSQL `STRICT` (`RETURNS NULL ON NULL INPUT`).
   pub strict: bool,
+  /// Whether the routine runs under its owner instead of the caller.
+  pub security_definer: bool,
   /// Volatility marker (`'i'`, `'s'`, `'v'`).
   pub volatile: char,
   /// Raw SQL body from `CREATE FUNCTION ... AS ...`.

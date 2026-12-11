@@ -4,6 +4,7 @@ use anydb_exec::{Error as ExecError, Result as ExecResult};
 use anydb_kv::KvClient;
 
 use super::{LeafOuter, prelude::*, *};
+use crate::engine::PRIV_SELECT;
 
 /// Plan artifacts the leaf builder needs: the bound plan, the splitter output
 /// and the DAG compiled once from it.
@@ -64,6 +65,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
   let stmt_now_micro = ctx.stmt_now_micro;
   let plan_for_leaf = Rc::clone(plan_rc);
   let dir = Rc::clone(&ctx.engine.dir);
+  let engine_rc = Rc::clone(&ctx.engine_rc);
   let tier2_snapshot = &ctx.engine.tier2;
   let transition_table_map = ctx.transition_table_map.clone();
 
@@ -642,6 +644,16 @@ pub(super) fn make_leaf_fn<B: KvClient>(
           && let Some(backing_id) = entry.backing_table
           && let Some(backing_meta) = table_map.get(&backing_id).cloned()
         {
+          // A materialized view reads its backing relation directly, so the
+          // backing table's `SELECT` privilege must be enforced here.
+          check_one_table_priv(
+            &engine_rc,
+            &auth,
+            catalog_opt.as_deref(),
+            &backing_meta,
+            PRIV_SELECT,
+          )
+          .map_err(ExecError::Diag)?;
           let store = TableStore::new(backing_meta.clone(), handle_col(&backing_meta))
             .map_err(ExecError::Store)?;
           let projection = store.full_projection();
@@ -678,6 +690,16 @@ pub(super) fn make_leaf_fn<B: KvClient>(
           };
           let mut sub_plan = bind_sql(catalog.as_ref(), bind_ctx, role_ctx, &entry.query_sql)
             .map_err(|_err| ExecError::Unsupported("view definition could not bind"))?;
+          // The view definition may read tables the statement never named, so
+          // its freshly bound subplan is checked before it compiles or runs.
+          check_plan_table_priv_with_transition(
+            &engine_rc,
+            &auth,
+            catalog_opt.as_deref(),
+            &sub_plan,
+            transition_table_map.as_deref(),
+          )
+          .map_err(ExecError::Diag)?;
           let _ = prune_columns(&mut sub_plan);
           let sub_rc = Rc::new(sub_plan);
           let sub_leaf = build_sub_leaf(SubLeafCfg {

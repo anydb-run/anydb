@@ -106,6 +106,7 @@ fn sql_routine_from_def(
     out_col_li,
     returns_set: def.returns_set,
     strict: def.strict,
+    security_definer: def.security_definer,
     volatile,
     body,
     exec_body,

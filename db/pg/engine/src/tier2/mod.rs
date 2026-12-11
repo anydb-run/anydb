@@ -10,6 +10,8 @@ mod invalidate;
 mod model;
 mod partition;
 mod policy;
+mod routine_auth;
+mod routine_call;
 mod search;
 mod session;
 mod spill;
@@ -64,7 +66,6 @@ use anydb_trigger::{
   Timing, TransitionCapture, TransitionName, TransitionSpill, TransitionTable, TriggerHost,
   TriggerMeta, TriggerRunner, TriggerSet,
 };
-pub(crate) use function::SqlCallArgs;
 use hio::fs as hio_fs;
 use hio_sync::{AbortToken, Notify};
 use hipstr::LocalHipStr;
@@ -73,6 +74,7 @@ use itoa::Buffer as ItoaBuffer;
 pub use model::*;
 pub use partition::key_kind_li_for;
 pub(crate) use partition::*;
+pub(crate) use routine_auth::{definer_identity, require_routine_owner, role_inherits_owner};
 pub(crate) use search::RestoreHooks;
 pub use spill::*;
 pub(crate) use sql_routine::*;

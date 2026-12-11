@@ -37,8 +37,8 @@ use crate::{
     ddl::{PluginDdl, try_exec_ddl},
     dml_host::{HnswBuffer, run_dml},
     exec_bridge::{
-      BridgeCtx, StreamInit, TransitionTableMap, check_plan_table_priv, execute_query_plan_rc,
-      prepare_query_stream_rc,
+      BridgeCtx, StreamInit, TransitionTableMap, check_plan_table_priv_with_transition,
+      execute_query_plan_rc, prepare_query_stream_rc,
     },
   },
   tier2::GinPending,
@@ -102,11 +102,6 @@ impl<B: KvClient> HostReq<B> {
     })
   }
 }
-
-/// Erased future returned by `EmbedRoutineHost` statement execution entry points.
-type ExecBoundFut<'a> = Pin<Box<dyn Future<Output = PlResult<SqlOutcome>> + 'a>>;
-/// Erased future returned by `EmbedRoutineHost::open_query_cursor`.
-type OpenCursorFut<'a, B> = Pin<Box<dyn Future<Output = PlResult<EmbedCursor<B>>> + 'a>>;
 
 /// One open savepoint mark shared by transaction, GIN and notice state.
 #[derive(Clone)]
@@ -221,6 +216,32 @@ impl<B: KvClient> EmbedRoutineHost<B> {
     }
   }
 
+  /// Swaps the execution identity of this host, keeping the session state.
+  ///
+  /// A `SECURITY DEFINER` trigger routine runs under this identity and the
+  /// caller must restore the invoker afterwards, including on failure.
+  pub(crate) fn switch_identity(&mut self, auth: &SessionIdentity, bypass_rls: bool) {
+    self.auth = auth.clone();
+    self.bypass_rls = bypass_rls;
+    self.bind_ctx = bind_context(auth, &self.guc);
+    self.role_ctx = RoleContext {
+      role_id: auth.role_id,
+      is_superuser: auth.is_superuser,
+      bypass_rls,
+      scope: auth.scope,
+    };
+    self.row_eval = EmbedRowEval::new(RowEvalHost {
+      engine: Rc::clone(&self.engine),
+      auth: auth.clone(),
+      catalog: Rc::clone(&self.catalog),
+      sequence: Rc::clone(&self.sequence),
+      guc: self.guc.clone(),
+      listening_channel_li: self.listening_channel_li.clone(),
+      backend_pid: self.backend_pid,
+      now_micro: self.stmt_now_micro,
+    });
+  }
+
   /// Borrows this host as a statement execution bridge.
   pub(crate) fn bridge(&self) -> BridgeCtx<'_, B> {
     BridgeCtx {
@@ -301,13 +322,18 @@ impl<B: KvClient> EmbedRoutineHost<B> {
     &'a mut self,
     plan: PlanIr,
     param_li: &'a [OwnedDatum],
-  ) -> ExecBoundFut<'a> {
+  ) -> Pin<Box<impl Future<Output = PlResult<SqlOutcome>> + 'a>> {
     // Table privileges are enforced before the plan reaches storage. A plan
     // may pre-run data-modifying CTEs, so checking inside the executor would
     // let an unauthorized target be written before the violation surfaced.
-    let priv_res =
-      check_plan_table_priv(&self.engine, &self.auth, Some(self.catalog.as_ref()), &plan)
-        .map_err(pl_diag);
+    let priv_res = check_plan_table_priv_with_transition(
+      &self.engine,
+      &self.auth,
+      Some(self.catalog.as_ref()),
+      &plan,
+      self.transition_table_map.as_deref(),
+    )
+    .map_err(pl_diag);
     Box::pin(async move {
       priv_res?;
       let ctx = self.bridge();
@@ -405,7 +431,10 @@ impl<B: KvClient> EmbedRoutineHost<B> {
   }
 
   /// Executes one DDL/utility statement through the shared DDL dispatcher.
-  fn execute_ddl<'a>(&'a mut self, sql: &'a str) -> ExecBoundFut<'a> {
+  fn execute_ddl<'a>(
+    &'a mut self,
+    sql: &'a str,
+  ) -> Pin<Box<impl Future<Output = PlResult<SqlOutcome>> + 'a>> {
     Box::pin(async move {
       let ctx = self.bridge();
       let plugin = PluginDdl {
@@ -469,7 +498,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
     &'a mut self,
     sql: &'a str,
     param_li: &'a [OwnedDatum],
-  ) -> OpenCursorFut<'a, B> {
+  ) -> Pin<Box<impl Future<Output = PlResult<EmbedCursor<B>>> + 'a>> {
     Box::pin(async move {
       self.ensure_live_catalog().await?;
       let plan = bind_sql(
@@ -485,8 +514,14 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       }
       // The stream pre-runs data-modifying CTEs before compiling the query, so
       // the privilege guard must run before the stream is built.
-      check_plan_table_priv(&self.engine, &self.auth, Some(self.catalog.as_ref()), &plan)
-        .map_err(pl_diag)?;
+      check_plan_table_priv_with_transition(
+        &self.engine,
+        &self.auth,
+        Some(self.catalog.as_ref()),
+        &plan,
+        self.transition_table_map.as_deref(),
+      )
+      .map_err(pl_diag)?;
       let col_name_li = Rc::new(
         plan
           .output_li()

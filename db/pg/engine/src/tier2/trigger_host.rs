@@ -1,5 +1,7 @@
 //! Trigger host adapter and row bridge helpers.
 
+use anydb_engine_spi::SessionIdentity;
+
 use super::*;
 
 /// Extracts the host failure from one trigger-runner failure.
@@ -31,13 +33,44 @@ pub(crate) struct TriggerHostImpl<'a, B: KvClient> {
 }
 
 impl<B: KvClient> TriggerHostImpl<'_, B> {
+  /// Switches the live host to a definer routine's owner and returns the
+  /// caller identity to restore afterwards.
+  async fn enter_definer(
+    &mut self,
+    security_definer: bool,
+    sig_text: &str,
+  ) -> Result<Option<(SessionIdentity, bool)>, Tier2Error> {
+    if !security_definer {
+      return Ok(None);
+    }
+    let saved = (self.host.auth.clone(), self.host.bypass_rls);
+    let (auth, bypass) = definer_identity(
+      self.host.engine.as_ref(),
+      &saved.0,
+      sig_text,
+      self.host.stmt_now_micro,
+      self.budget,
+    )
+    .await
+    .map_err(|diag| Tier2Error::sql(diag.sqlstate, diag.message))?;
+    self.host.switch_identity(&auth, bypass);
+    Ok(Some(saved))
+  }
+
+  /// Restores the invoker identity after a definer routine returns or fails.
+  fn leave_definer(&mut self, saved: Option<(SessionIdentity, bool)>) {
+    if let Some((auth, bypass)) = saved {
+      self.host.switch_identity(&auth, bypass);
+    }
+  }
+
   async fn invoke_row_inner(
     &mut self,
     trigger: &TriggerMeta,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
   ) -> Result<Option<RowImage>, Tier2Error> {
-    let func = {
+    let (sig_text, func) = {
       let func_li = self.func_li.borrow();
       find_trigger_func(
         &func_li,
@@ -57,6 +90,7 @@ impl<B: KvClient> TriggerHostImpl<'_, B> {
       explicit_txn: self.host.explicit_txn,
       trigger: true,
     };
+    let saved = self.enter_definer(func.security_definer, &sig_text).await?;
     if func.ret == RetKind::Trigger {
       let old_rec = old.map(|img| row_image_to_record(self.meta, img));
       let new_rec = new.map(|img| row_image_to_record(self.meta, img));
@@ -64,7 +98,9 @@ impl<B: KvClient> TriggerHostImpl<'_, B> {
         &func, self.host, old_rec, new_rec, cfg,
       ))
       .await
-      .map_err(Tier2Error::from_pl)?;
+      .map_err(Tier2Error::from_pl);
+      self.leave_definer(saved);
+      let result = result?;
       self.fired = self.fired.saturating_add(1);
       return Ok(
         result
@@ -74,7 +110,9 @@ impl<B: KvClient> TriggerHostImpl<'_, B> {
     }
     let result = Box::pin(invoke_async(&func, self.host, &[], cfg))
       .await
-      .map_err(Tier2Error::from_pl)?;
+      .map_err(Tier2Error::from_pl);
+    self.leave_definer(saved);
+    let result = result?;
     self.fired = self.fired.saturating_add(1);
     let suppressed = matches!(
       (func.ret, &result.scalar),
@@ -137,7 +175,7 @@ impl<B: KvClient> TriggerHost for TriggerHostImpl<'_, B> {
     _event: Event,
     transition: Option<&TransitionTable<'_, S>>,
   ) -> Result<(), Self::Error> {
-    let func = {
+    let (sig_text, func) = {
       let func_li = self.func_li.borrow();
       find_trigger_func(
         &func_li,
@@ -157,6 +195,7 @@ impl<B: KvClient> TriggerHost for TriggerHostImpl<'_, B> {
       explicit_txn: self.host.explicit_txn,
       trigger: true,
     };
+    let saved = self.enter_definer(func.security_definer, &sig_text).await?;
     let mounted = mount_transition_li(self.host, self.meta, transition).await?;
     let res = if func.ret == RetKind::Trigger {
       Box::pin(invoke_trigger_async(&func, self.host, None, None, cfg)).await
@@ -164,6 +203,7 @@ impl<B: KvClient> TriggerHost for TriggerHostImpl<'_, B> {
       Box::pin(invoke_async(&func, self.host, &[], cfg)).await
     };
     unmount_transition_li(self.host, &mounted);
+    self.leave_definer(saved);
     res.map_err(Tier2Error::from_pl)?;
     self.fired = self.fired.saturating_add(1);
     Ok(())
@@ -307,7 +347,7 @@ fn find_trigger_func(
   tenant_id: TenantId,
   db_id: DatabaseId,
   name: &str,
-) -> Option<CompiledFunction> {
+) -> Option<(String, CompiledFunction)> {
   let lower = name.to_ascii_lowercase();
   let (qual, routine) = match lower.rsplit_once('.') {
     Some((s, r)) => (Some(s), r),
@@ -337,5 +377,5 @@ fn find_trigger_func(
       best = Some((key, func));
     }
   }
-  best.map(|(_, func)| func.clone())
+  best.map(|(key, func)| (key.sig_text(), func.clone()))
 }

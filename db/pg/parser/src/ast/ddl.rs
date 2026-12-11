@@ -314,6 +314,8 @@ pub struct FunctionDef {
   pub link_symbol: Option<ExprAstId>,
   /// `STRICT` / `RETURNS NULL ON NULL INPUT` flag.
   pub strict: bool,
+  /// Whether `SECURITY DEFINER` was declared instead of `SECURITY INVOKER`.
+  pub security_definer: bool,
   /// Volatility (`0` = Immutable, `1` = Stable, `2` = Volatile).
   pub volatility: u8,
   /// Option nodes.

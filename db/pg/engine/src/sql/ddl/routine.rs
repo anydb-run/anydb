@@ -1,7 +1,6 @@
 //! Function and routine DDL.
 
 use anydb_kv::KvClient;
-use ihash::HashMap;
 
 use super::{
   context::{
@@ -13,6 +12,7 @@ use super::{
 };
 #[cfg(feature = "pg_abi")]
 use crate::plugin_txn::revert_plugin_undo;
+use crate::tier2::{require_routine_owner, role_inherits_owner};
 pub(super) fn expr_unquoted_text(
   arena: &AstArena<'_>,
   expr_opt: Option<ExprAstId>,
@@ -33,7 +33,7 @@ pub(crate) fn default_routine_schema<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   search_li: &[String],
-) -> String {
+) -> PgResult<String> {
   let dir = engine.dir.borrow();
   for entry in search_li {
     let candidate = if entry == "$user" {
@@ -42,10 +42,13 @@ pub(crate) fn default_routine_schema<B: KvClient>(
       entry.as_str()
     };
     if let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, candidate) {
-      return schema.name.as_str().to_owned();
+      return Ok(schema.name.as_str().to_owned());
     }
   }
-  String::from("public")
+  Err(pg_error(
+    "3F000",
+    "no schema has been selected to create the routine in",
+  ))
 }
 
 pub(super) fn parse_drop_func_sig<B: KvClient>(
@@ -165,63 +168,10 @@ pub(crate) async fn require_routine_replace_owner<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sig_text: &str,
+  owner_role_id: Option<RoleId>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  if auth.is_superuser {
-    return Ok(());
-  }
-  let Some(owner_id) = engine
-    .tier2
-    .routine_owner_of(auth.tenant_id, auth.db_id, sig_text)
-  else {
-    return Ok(());
-  };
-  if owner_id == auth.role_id || role_inherits_owner(engine, auth, owner_id, budget).await? {
-    return Ok(());
-  }
-  Err(pg_error(
-    SQLSTATE_INSUFFICIENT_PRIVILEGE,
-    format!("must be owner of function {sig_text}"),
-  ))
-}
-
-async fn role_inherits_owner<B: KvClient>(
-  engine: &EngineCtx<B>,
-  auth: &SessionIdentity,
-  owner_id: RoleId,
-  budget: TimeoutBudget,
-) -> PgResult<bool> {
-  let snapshot = engine
-    .tenant_snapshot(auth.tenant_id, budget)
-    .await
-    .map_err(store_diag)?;
-  let Some(owner_name) = snapshot
-    .role_li
-    .iter()
-    .find(|r| r.role_id == owner_id)
-    .map(|r| r.name.clone())
-  else {
-    return Ok(false);
-  };
-  let mut name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
-  for role in &snapshot.role_li {
-    name_by_id.insert(role.role_id, role.name.clone());
-  }
-  let member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)> = snapshot
-    .role_member_li
-    .iter()
-    .filter_map(|edge| {
-      Some((
-        name_by_id.get(&edge.role_id)?.clone(),
-        name_by_id.get(&edge.member_id)?.clone(),
-      ))
-    })
-    .collect();
-  Ok(anydb_plan::resolve_role_member(
-    &member_li,
-    auth.role_name.as_str(),
-    owner_name.as_str(),
-  ))
+  require_routine_owner(engine, auth, sig_text, owner_role_id, budget).await
 }
 
 pub(crate) async fn persist_routine_obj<B: KvClient>(
@@ -231,6 +181,12 @@ pub(crate) async fn persist_routine_obj<B: KvClient>(
   src: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  // Preserve the recorded creator across `OR REPLACE`; only a fresh routine
+  // adopts the current caller as owner.
+  let owner_role_id = engine
+    .tier2
+    .routine_owner_of(auth.tenant_id, auth.db_id, sig_text)
+    .or(Some(auth.role_id));
   let schema_name = sig_text.split('.').next().unwrap_or("public");
   let schema_id = schema_id_for_name(engine, auth, schema_name)?;
   let existing = engine
@@ -254,7 +210,7 @@ pub(crate) async fn persist_routine_obj<B: KvClient>(
     },
     sig_text,
     src,
-    Some(auth.role_id),
+    owner_role_id,
   );
   match existing {
     Some((old_schema, _)) if old_schema != schema_id => {
@@ -275,9 +231,14 @@ pub(crate) async fn persist_routine_obj<B: KvClient>(
   engine
     .tier2
     .record_routine_meta(auth.tenant_id, auth.db_id, sig_text, schema_id, object_id);
-  engine
-    .tier2
-    .record_routine_owner(auth.tenant_id, auth.db_id, sig_text, auth.role_id);
+  match owner_role_id {
+    Some(owner) => engine
+      .tier2
+      .record_routine_owner(auth.tenant_id, auth.db_id, sig_text, owner),
+    None => engine
+      .tier2
+      .remove_routine_owner(auth.tenant_id, auth.db_id, sig_text),
+  }
   Ok(())
 }
 
@@ -295,26 +256,103 @@ pub(super) async fn exec_drop_function<B: KvClient>(
     budget,
   } = plugin;
   for &id in arena.list_slice(drop.name_li) {
-    let parts = node_id_part_li(arena, id);
-    let schema = (parts.len() >= 2).then(|| parts[parts.len() - 2].as_str());
-    let name = parts.last().map(String::as_str).unwrap_or_default();
+    let part_li = node_id_part_li(arena, id);
+    let name = part_li.last().map(String::as_str).unwrap_or_default();
     let raw = match arena.node(id) {
       Node::Name { span, .. } => span.slice(sql),
       _ => name,
     };
     let arg_sig = parse_drop_func_sig(engine, auth, search_li, raw)?;
-    let sig_li = engine
-      .tier2
-      .matching_function_sig_li(auth.tenant_id, auth.db_id, schema, name, arg_sig.as_deref())
-      .map_err(|err| pg_error("42725", err))?;
-    let c_func = engine
+    let c_meta = engine
       .plugin_host
       .c_func_meta_of(auth.tenant_id, auth.db_id, name);
+    let c_in_schema = |schema_name: &str| {
+      c_meta.filter(|(schema_id, _)| {
+        engine
+          .dir
+          .borrow()
+          .schema_by_id(auth.tenant_id, auth.db_id, *schema_id)
+          .is_some_and(|schema| schema.name.as_str().eq_ignore_ascii_case(schema_name))
+      })
+    };
+    // An unqualified `DROP FUNCTION` resolves the first schema along the
+    // session `search_path` that defines a matching routine. Deleting every
+    // same-named routine in every schema would drop unrelated overloads.
+    let (schema, sig_li, c_func) = match part_li
+      .len()
+      .checked_sub(2)
+      .map(|idx| part_li[idx].as_str())
+    {
+      Some(qualifier) => {
+        let sig_li = engine
+          .tier2
+          .matching_function_sig_li(
+            auth.tenant_id,
+            auth.db_id,
+            Some(qualifier),
+            name,
+            arg_sig.as_deref(),
+          )
+          .map_err(|err| pg_error("42725", err))?;
+        (
+          Some(qualifier.to_ascii_lowercase()),
+          sig_li,
+          c_in_schema(qualifier),
+        )
+      }
+      None => {
+        let mut resolved = None;
+        let mut sig_li = Vec::new();
+        let mut c_func = None;
+        for entry in search_li {
+          let candidate = if entry == "$user" {
+            auth.role_name.as_str()
+          } else {
+            entry.as_str()
+          };
+          if engine
+            .dir
+            .borrow()
+            .schema(auth.tenant_id, auth.db_id, candidate)
+            .is_none()
+          {
+            continue;
+          }
+          let candidate_sig_li = engine
+            .tier2
+            .matching_function_sig_li(
+              auth.tenant_id,
+              auth.db_id,
+              Some(candidate),
+              name,
+              arg_sig.as_deref(),
+            )
+            .map_err(|err| pg_error("42725", err))?;
+          let candidate_c = c_in_schema(candidate);
+          if !candidate_sig_li.is_empty() || candidate_c.is_some() {
+            resolved = Some(candidate.to_ascii_lowercase());
+            sig_li = candidate_sig_li;
+            c_func = candidate_c;
+            break;
+          }
+        }
+        (resolved, sig_li, c_func)
+      }
+    };
     if sig_li.is_empty() && c_func.is_none() && !drop.if_exists {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_FUNCTION,
         format!("function {raw} does not exist"),
       ));
+    }
+    // Ownership is verified for every target before any catalog row is
+    // deleted, so a multi-target `DROP FUNCTION` fails atomically on the first
+    // unauthorized signature.
+    for sig_text in &sig_li {
+      let owner = engine
+        .tier2
+        .routine_owner_of(auth.tenant_id, auth.db_id, sig_text);
+      require_routine_owner(engine, auth, sig_text, owner, budget).await?;
     }
     // Delete persisted rows first, then evict in-memory entries.
     for sig_text in &sig_li {
@@ -351,7 +389,7 @@ pub(super) async fn exec_drop_function<B: KvClient>(
       let _ = engine.tier2.drop_function_sig_li(
         auth.tenant_id,
         auth.db_id,
-        schema,
+        schema.as_deref(),
         name,
         arg_sig.as_deref(),
       );
@@ -420,7 +458,7 @@ pub(super) async fn exec_create_function<B: KvClient>(
     budget,
     ..
   } = *ctx;
-  let default_schema = default_routine_schema(engine, auth, search_li);
+  let default_schema = default_routine_schema(engine, auth, search_li)?;
   let Some(routine) = sql_routine_from_source_in(sql, &default_schema) else {
     return exec_create_c_function(ctx, def, plugin_txn).await;
   };
@@ -433,7 +471,7 @@ pub(super) async fn exec_create_function<B: KvClient>(
     .routine_sig_exists(auth.tenant_id, auth.db_id, &sig);
   let routine_schema_id = schema_id_for_name(engine, auth, &routine.schema)?;
   require_schema_create(engine, auth, routine_schema_id, &routine.schema, budget).await?;
-  let live_object_id = if local_exists {
+  let live_row = if local_exists {
     None
   } else {
     catalog_store::live_routine_sig_li(
@@ -446,8 +484,17 @@ pub(super) async fn exec_create_function<B: KvClient>(
     .await
     .map_err(store_diag)?
     .into_iter()
-    .find(|(stored_sig, _)| stored_sig.eq_ignore_ascii_case(&sig_text))
-    .map(|(_, oid)| oid)
+    .find(|(stored_sig, ..)| stored_sig.eq_ignore_ascii_case(&sig_text))
+  };
+  let live_object_id = live_row.as_ref().map(|(_, object_id, _)| *object_id);
+  // A routine persisted by another node keeps its recorded creator so that
+  // replacing a definer routine never silently transfers its ownership.
+  let existing_owner = if local_exists {
+    engine
+      .tier2
+      .routine_owner_of(auth.tenant_id, auth.db_id, &sig_text)
+  } else {
+    live_row.as_ref().and_then(|(_, _, owner)| *owner)
   };
   if !replace && (local_exists || live_object_id.is_some()) {
     return Err(pg_error(
@@ -456,7 +503,7 @@ pub(super) async fn exec_create_function<B: KvClient>(
     ));
   }
   if replace && (local_exists || live_object_id.is_some()) {
-    require_routine_replace_owner(engine, auth, &sig_text, budget).await?;
+    require_routine_replace_owner(engine, auth, &sig_text, existing_owner, budget).await?;
   }
   if let Some(object_id) = live_object_id {
     engine.tier2.record_routine_meta(
@@ -466,6 +513,11 @@ pub(super) async fn exec_create_function<B: KvClient>(
       routine_schema_id,
       object_id,
     );
+  }
+  if let Some(owner) = existing_owner {
+    engine
+      .tier2
+      .record_routine_owner(auth.tenant_id, auth.db_id, &sig_text, owner);
   }
   // Persist first, then apply to the in-memory registry.
   persist_routine_obj(engine, auth, &sig_text, &src, budget).await?;
@@ -507,8 +559,8 @@ pub(super) async fn exec_create_c_function<B: KvClient>(
   if !lang.eq_ignore_ascii_case("c") {
     return Ok(None);
   }
-  let parts = node_list_part_li(arena, def.name);
-  let (schema_id, sql_name) = resolve_create_schema(engine, auth, &parts, search_li)?;
+  let part_li = node_list_part_li(arena, def.name);
+  let (schema_id, sql_name) = resolve_create_schema(engine, auth, &part_li, search_li)?;
   let schema_name = engine
     .dir
     .borrow()

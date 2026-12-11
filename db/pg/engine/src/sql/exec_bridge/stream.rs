@@ -30,15 +30,14 @@ pub(crate) struct PortalStream<B: KvClient> {
   pub(crate) started: Instant,
 }
 
-/// Boxed pull future keeping `pull_portal` frames out of the caller stack.
-pub(crate) type PortalPullFut<'a> =
-  Pin<Box<dyn Future<Output = Result<Option<DataChunk>, ExecError>> + 'a>>;
+/// Result of one incremental portal pull.
+pub(crate) type PortalPullOut = Result<Option<DataChunk>, ExecError>;
 
 #[inline(never)]
 pub(crate) fn pull_portal_fut<'a, B: KvClient>(
   exec: &'a mut PhysExec<B>,
   ctx: &'a mut ExecContext<PgDialect, PgQueryProvider<B>, B>,
-) -> PortalPullFut<'a> {
+) -> Pin<Box<impl Future<Output = PortalPullOut> + 'a>> {
   Box::pin(exec.pull_portal(ctx))
 }
 
@@ -61,6 +60,16 @@ pub(crate) async fn prepare_query_stream_rc<B: KvClient>(
   param_li: Vec<OwnedDatum>,
   init: StreamInit,
 ) -> PgResult<PortalStream<B>> {
+  // The stream pre-runs data-modifying CTEs before compiling, so the guards
+  // must run first or a denied statement could already have written rows.
+  check_billing_privilege(&plan_rc, ctx.auth)?;
+  check_plan_table_priv_with_transition(
+    ctx.engine,
+    ctx.auth,
+    ctx.catalog.as_deref(),
+    &plan_rc,
+    ctx.transition_table_map.as_deref(),
+  )?;
   let (sys_host, _spi_cache) = {
     let plan_ref = PlanIr::as_ref(&plan_rc);
     pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
