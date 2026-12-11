@@ -93,17 +93,7 @@ pub fn db_map_cdc_range() -> (Vec<u8>, Vec<u8>) {
 /// Builds the half-open scan bounds of one tenant sparse database map.
 #[must_use]
 pub fn db_map_range(tenant_id: TenantId) -> (Vec<u8>, Vec<u8>) {
-  let mut start = anydb_valkey_store::SYS_VALKEY_DB_MAP.to_vec();
-  start.extend_from_slice(&tenant_id.get().to_be_bytes());
-  let end = match tenant_id.get().checked_add(1) {
-    Some(next_tid) => {
-      let mut end = anydb_valkey_store::SYS_VALKEY_DB_MAP.to_vec();
-      end.extend_from_slice(&next_tid.to_be_bytes());
-      end
-    }
-    None => anydb_valkey_store::SYS_VALKEY_DB_MAP_END.to_vec(),
-  };
-  (start, end)
+  anydb_valkey_store::db_map_tenant_range(tenant_id)
 }
 
 /// Logical database identifier carried by one sparse database map key.
@@ -322,8 +312,8 @@ pub fn cdc_logical_key(key: &[u8]) -> Option<&[u8]> {
 
 /// Extracts the `(tenant, physical database)` scope of one physical user key.
 #[must_use]
-pub fn user_key_scope(key: &[u8]) -> Option<(TenantId, u64)> {
-  anydb_valkey_store::parse_user_key_scope(key).map(|(tenant, phys)| (tenant, phys.id()))
+pub fn user_key_scope(key: &[u8]) -> Option<(TenantId, anydb_valkey_store::PhysDb)> {
+  anydb_valkey_store::parse_user_key_scope(key)
 }
 
 /// Encodes a metadata epoch counter in canonical big-endian layout.

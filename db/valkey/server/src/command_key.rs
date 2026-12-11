@@ -11,13 +11,13 @@ use anydb_valkey_store::{
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
-  backend::StoreCtx,
   command_store::{
     DB_INDEX_RANGE, arity_err, cursor_decode, cursor_text, integer_reply, open, open_hook,
     parse_i64, parse_positive_count, queue_err, store_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
+  store_ctx::StoreCtx,
 };
 
 /// Reply body of a `COPY ... DB` denied by the database ACL.
@@ -452,7 +452,13 @@ async fn cmd_copy<B: KvClient + 'static>(
     Ok(handle) => handle,
     Err(err) => return store_err(sink, err),
   };
-  let copied_byte = handle.str_len(src).await.unwrap_or(0);
+  // Only a non-string or missing source carries no string payload to account;
+  // every other read failure must surface instead of silently counting zero.
+  let copied_byte = match handle.str_len(src).await {
+    Ok(len) => len,
+    Err(StoreError::WrongType | StoreError::NoSuchKey) => 0,
+    Err(err) => return store_err(sink, err),
+  };
   let hook = match ctx.search_hook_db(db_id) {
     Ok(hook) => hook,
     Err(err) => return store_err(sink, err),

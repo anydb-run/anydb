@@ -12,13 +12,15 @@ use anydb_valkey_store::ValkeyType;
 use ihash::HashMap;
 
 use crate::{
-  backend::{ActiveSessionTable, TenantLuaState, TiKvClient, ValkeyBackend},
+  backend::{TenantLuaState, TiKvClient, ValkeyBackend},
+  cdc_consumer::PhysScope,
   error::Result,
   meta_codec::{
     cdc_logical_key, client_core_id, decode_cancel_signal_tail, decode_epoch, decode_pubsub_value,
     pubsub_row_parts, script_epoch_key, user_key_scope,
   },
   pubsub_hub::PubSubHub,
+  session_registry::ActiveSessionTable,
   txn::WatchStore,
 };
 
@@ -50,22 +52,27 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
     self.node_id
   }
 
-  /// Scopes holding at least one blocked consumer on this core.
+  /// Physical scopes holding at least one blocked consumer on this core.
   #[inline]
   #[must_use]
-  pub fn blocked_scope_li(&self) -> Vec<(TenantId, DatabaseId)> {
-    self.backend.blocked_scope_li()
+  pub fn blocked_scope_li(&self) -> Vec<(TenantId, PhysScope)> {
+    self
+      .backend
+      .blocked_scope_li()
+      .into_iter()
+      .map(|(tenant_id, phys_db)| (tenant_id, PhysScope::new(phys_db)))
+      .collect()
   }
 
-  /// Wakes every blocked consumer of one scope so each rechecks its keys.
+  /// Wakes every blocked consumer of one physical scope so each rechecks.
   ///
   /// A metadata feed opened after a waiter parked may start at a TSO newer
   /// than the commit the waiter missed, so one explicit wake after the feed
   /// opens closes that window.
-  pub fn wake_scope(&self, tenant_id: TenantId, db_id: DatabaseId) -> usize {
+  pub fn wake_scope(&self, tenant_id: TenantId, scope: PhysScope) -> usize {
     self
       .backend
-      .get_cached_queue(tenant_id, db_id)
+      .get_cached_queue_phys(tenant_id, scope.phys_db())
       .map_or(0, |queue| queue.wake_all_blocked())
   }
 
@@ -77,6 +84,9 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
   /// bumps for every loaded tenant, including pure key-value/ACL tenants that
   /// never executed a script.
   pub fn mark_resync(&self) {
+    // A skipped map row would leave every cached physical binding stale, so
+    // the map cache and all four engines are dropped together.
+    self.backend.clear_all_cached();
     for state in self.lua.borrow_mut().values_mut() {
       state.registry = Rc::new(FunctionRegistry::new());
       state.script_store = Rc::new(ScriptStore::new());
@@ -96,19 +106,21 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
     let Some(key) = event.key() else {
       return Ok(0);
     };
-    let Some((tenant_id, db_id)) = user_key_scope(key) else {
+    let Some((tenant_id, phys_db)) = user_key_scope(key) else {
       return Ok(0);
     };
     let Some(logical) = cdc_logical_key(key) else {
       return Ok(0);
     };
     // A cross-node CDC row invalidates the watched scope with the logical key
-    // the transaction registered, so `EXEC` observes the conflict.
-    self.watch.borrow_mut().touch_event(tenant_id, logical);
-    let Some(queue) = self
-      .backend
-      .get_cached_queue(tenant_id, DatabaseId::new(db_id))
-    else {
+    // the transaction registered, so `EXEC` observes the conflict. The
+    // physical scope keeps a same-named key of another database from aborting
+    // this transaction.
+    self
+      .watch
+      .borrow_mut()
+      .touch_event(tenant_id, phys_db, logical);
+    let Some(queue) = self.backend.get_cached_queue_phys(tenant_id, phys_db) else {
       return Ok(0);
     };
     if queue.blocked_cnt() == 0 {
@@ -241,7 +253,7 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
     self
       .watch
       .borrow_mut()
-      .touch_event(meta.tenant_id, meta.key);
+      .touch_event(meta.tenant_id, meta.phys_db, meta.key);
     let Ok(decoded) = anydb_valkey_store::decode_meta(value) else {
       return Ok(0);
     };
@@ -252,7 +264,7 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
     };
     let Some(queue) = self
       .backend
-      .get_cached_queue(meta.tenant_id, DatabaseId::new(meta.phys_db.id()))
+      .get_cached_queue_phys(meta.tenant_id, meta.phys_db)
     else {
       return Ok(0);
     };

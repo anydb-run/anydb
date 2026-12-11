@@ -11,11 +11,12 @@ use anydb_kv::KvClient;
 use anydb_valkey_json::{Error as JsonError, GetCfg, JsonEngine, JsonResp, MSetItem, SetCfg};
 
 use crate::{
-  backend::{JsonHandle, JsonStore, StoreCtx},
+  backend::{JsonHandle, JsonStore},
   command_json_array::exec_json_array_cmd,
   command_store::{arity_err, parse_i64, store_err, syntax_err},
   error::Result,
   reply::ReplySink,
+  store_ctx::StoreCtx,
 };
 
 /// Default JSONPath selecting the complete document.

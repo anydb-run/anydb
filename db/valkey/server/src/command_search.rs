@@ -16,10 +16,10 @@ use anydb_valkey_search::{
 };
 
 use crate::{
-  backend::StoreCtx,
   command_store::{arity_err, format_f64, parse_i64, syntax_err},
   error::Result,
   reply::ReplySink,
+  store_ctx::StoreCtx,
 };
 
 /// Executes one `FT.*` command or returns `false` when `name` is not one.

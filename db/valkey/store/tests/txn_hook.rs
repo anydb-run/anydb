@@ -350,6 +350,106 @@ fn move_hook_routes_each_flush_list_to_its_own_database() {
   );
 }
 
+/// Creates an external container under `key` that expired at the fixture clock.
+fn seed_expired_external(store: &ValkeyStore<MockTiKvClient>, key: &[u8]) {
+  let big = vec![b'z'; STRING_CHUNK_BYTES + 8];
+  COPY_NOW.with(|now| now.set(1_000));
+  block_on(store.set(
+    key,
+    &big,
+    SetCfg {
+      expire: Some(Expire::Px(10)),
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  COPY_NOW.with(|now| now.set(2_000));
+}
+
+#[test]
+fn move_cleans_an_expired_destination_through_the_dst_hook() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let src = store_in(&cluster, &keyspace, DatabaseId::new(2));
+  let dst = store_in(&cluster, &keyspace, DatabaseId::new(3));
+  seed_expired_external(&dst, b"d");
+  let big = vec![b'z'; STRING_CHUNK_BYTES + 8];
+  block_on(src.set(b"s", &big, SetCfg::default())).unwrap();
+
+  let src_hook = KeyRecordHook::default();
+  let dst_hook = KeyRecordHook::default();
+  let res: Result<bool, Error> = block_on(src.move_to_db_with_hook(
+    b"s",
+    DatabaseId::new(3),
+    b"d",
+    MoveCfg {
+      replace: false,
+      src_hook: &src_hook,
+      dst_hook: &dst_hook,
+    },
+  ));
+  assert!(res.unwrap());
+  assert_eq!(src_hook.key_li.borrow().as_slice(), &[b"s".to_vec()]);
+  // The expired destination was dropped before the publication, so the
+  // destination hook has to remove it in the same transaction.
+  assert_eq!(dst_hook.key_li.borrow().as_slice(), &[b"d".to_vec()]);
+}
+
+#[test]
+fn move_same_name_routes_both_hooks() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let src = store_in(&cluster, &keyspace, DatabaseId::new(2));
+  let dst = store_in(&cluster, &keyspace, DatabaseId::new(3));
+  seed_expired_external(&dst, b"k");
+  let big = vec![b'z'; STRING_CHUNK_BYTES + 8];
+  block_on(src.set(b"k", &big, SetCfg::default())).unwrap();
+
+  let src_hook = KeyRecordHook::default();
+  let dst_hook = KeyRecordHook::default();
+  let res: Result<bool, Error> = block_on(src.move_to_db_with_hook(
+    b"k",
+    DatabaseId::new(3),
+    b"k",
+    MoveCfg {
+      replace: false,
+      src_hook: &src_hook,
+      dst_hook: &dst_hook,
+    },
+  ));
+  assert!(res.unwrap());
+  assert_eq!(src_hook.key_li.borrow().as_slice(), &[b"k".to_vec()]);
+  assert_eq!(dst_hook.key_li.borrow().as_slice(), &[b"k".to_vec()]);
+}
+
+#[test]
+fn move_same_name_early_exit_keeps_the_source() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let src = store_in(&cluster, &keyspace, DatabaseId::new(2));
+  let dst = store_in(&cluster, &keyspace, DatabaseId::new(3));
+  let big = vec![b'z'; STRING_CHUNK_BYTES + 8];
+  block_on(src.set(b"k", &big, SetCfg::default())).unwrap();
+  block_on(dst.set(b"k", b"live", SetCfg::default())).unwrap();
+
+  let res: Result<bool, Error> = block_on(src.move_to_db_with_hook(
+    b"k",
+    DatabaseId::new(3),
+    b"k",
+    MoveCfg {
+      replace: false,
+      src_hook: &NoHook,
+      dst_hook: &NoHook,
+    },
+  ));
+  assert!(!res.unwrap());
+  assert_eq!(block_on(src.get(b"k")).unwrap(), Some(big));
+  assert_eq!(block_on(dst.get(b"k")).unwrap(), Some(b"live".to_vec()));
+}
+
 #[test]
 fn copy_inline_source_reclaims_an_expired_external_destination() {
   let cluster = MockCluster::new();

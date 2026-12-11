@@ -10,13 +10,13 @@ use anydb_valkey_queue::{
 };
 
 use crate::{
-  backend::StoreCtx,
   command_store::{
     arity_err, integer_reply, parse_positive_count, parse_u64, queue_err, syntax_err,
   },
   command_stream::{parse_stream_id_li, put_entry, put_read_li},
   error::Result,
   reply::ReplySink,
+  store_ctx::StoreCtx,
 };
 
 /// Executes one stream consumer-group command or returns `false` when unknown.

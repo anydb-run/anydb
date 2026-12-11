@@ -9,9 +9,10 @@ use anydb_base::{
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
 use anydb_valkey_store::{
-  Error as StoreError, GcTask, PhysDb, Result as StoreResult, SYS_VALKEY_GC, SYS_VALKEY_GC_END,
+  Error as StoreError, PhysDb, Result as StoreResult, gc_queue_end, gc_tenant_range, parse_gc_key,
 };
 use hio::RemoteWake;
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::ValkeyBackend,
@@ -387,46 +388,41 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   /// background drain must open. This replaces the former per-core touched
   /// database list with the durable queue itself.
   pub(crate) async fn gc_scope_li(&self, tenant_id: TenantId) -> StoreResult<Vec<PhysDb>> {
-    let mut begin = SYS_VALKEY_GC.to_vec();
-    begin.extend_from_slice(&tenant_id.get().to_be_bytes());
-    let end = match tenant_id.get().checked_add(1) {
-      Some(next_tid) => {
-        let mut end = SYS_VALKEY_GC.to_vec();
-        end.extend_from_slice(&next_tid.to_be_bytes());
-        end
-      }
-      None => SYS_VALKEY_GC_END.to_vec(),
-    };
+    let (begin, end) = gc_tenant_range(tenant_id);
     let ts = self.client().tso().await?;
-    let pair_li = kv_scan_at_ts(self.client(), begin, &end, ts)
-      .await
-      .map_err(BaseError::from)?;
+    let mut scope_set = HashSet::new();
     let mut scope_li: Vec<PhysDb> = Vec::new();
-    for (_, value) in pair_li {
-      let task = GcTask::decode(&value)?;
-      let phys = task.phys_db()?;
-      if !scope_li.contains(&phys) {
+    let mut cursor = begin;
+    while cursor.as_slice() < end.as_slice() {
+      let page = self
+        .client()
+        .scan(ScanReq {
+          begin: cursor,
+          end: end.clone(),
+          limit: META_SCAN_PAGE,
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: "internal_valkey_gc_scope".into(),
+          budget: TimeoutBudget::empty(),
+          now: Instant::now(),
+        })
+        .await
+        .map_err(BaseError::from)?;
+      let Some((key, _)) = page.first() else {
+        break;
+      };
+      let (_, phys, _) = parse_gc_key(key).ok_or(StoreError::CorruptMeta)?;
+      if scope_set.insert(phys) {
         scope_li.push(phys);
       }
+      // Every queue row of one physical database shares its prefix, so the
+      // cursor jumps straight to the end of that queue instead of paging
+      // through each queued version one row at a time.
+      cursor = gc_queue_end(tenant_id, phys);
     }
     Ok(scope_li)
-  }
-
-  /// Flushes every logical database belonging to `tenant_id` across all nodes.
-  ///
-  /// Each database is rotated in one metadata write, so no user key is ever
-  /// scanned. The set of databases comes from the single-track
-  /// `SYS_VALKEY_DB_MAP` directory, never from a node-local touched list, so a
-  /// peer that never selected a database still flushes it.
-  pub(crate) async fn flush_all(&self, tenant_id: TenantId) -> StoreResult<()> {
-    for id in self.db_logical_li(tenant_id).await? {
-      self
-        .open(tenant_id, DatabaseId::new(id))?
-        .flush_db()
-        .await?;
-    }
-    self.invalidate_tenant(tenant_id);
-    Ok(())
   }
 }
 
@@ -441,7 +437,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Returns the number of scopes whose drain failed.
   pub(crate) async fn drain_tenant_gc(&self, tenant_id: TenantId, batch: usize) -> usize {
     let mut failed = 0_usize;
-    let mut drained_phys_li: Vec<PhysDb> = Vec::new();
+    let mut drained_phys_set = HashSet::new();
     let db_id_li = match self.backend.db_logical_li(tenant_id).await {
       Ok(db_id_li) => db_id_li,
       Err(_) => return 1,
@@ -453,10 +449,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         continue;
       };
       let phys = entry.phys;
-      if drained_phys_li.contains(&phys) {
+      if !drained_phys_set.insert(phys) {
         continue;
       }
-      drained_phys_li.push(phys);
       if !self.drain_store_gc(tenant_id, db_id, batch).await {
         failed = failed.saturating_add(1);
       }
@@ -466,10 +461,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       Err(_) => return failed.saturating_add(1),
     };
     for phys in scope_li {
-      if drained_phys_li.contains(&phys) {
+      if !drained_phys_set.insert(phys) {
         continue;
       }
-      drained_phys_li.push(phys);
       let Ok(store) = self.backend.physical_store(tenant_id, phys) else {
         failed = failed.saturating_add(1);
         continue;

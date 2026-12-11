@@ -6,13 +6,13 @@ use anydb_valkey_store::{FieldExpireCond, HRandField, HRandFieldCfg, HScanCfg, H
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
-  backend::StoreCtx,
   command_store::{
     arity_err, bool_reply, cursor_decode, cursor_text, format_f64, integer_reply, open, open_hook,
     parse_f64, parse_i64, parse_kv_pair_li, parse_positive_count, store_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
+  store_ctx::StoreCtx,
 };
 
 /// Executes one hash command or returns `false` when `name` is not one.

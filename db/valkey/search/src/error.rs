@@ -27,6 +27,12 @@ pub enum Error {
   /// The TiKV transaction or client failed.
   #[error(transparent)]
   Kv(#[from] KvError),
+  /// The shared Valkey keyspace rejected a fence read or row layout.
+  #[error(transparent)]
+  Store(#[from] anydb_valkey_store::Error),
+  /// The persisted database map no longer matches the engine binding.
+  #[error("valkey database epoch changed")]
+  DbEpochMismatch,
   /// The index name is empty, too long or carries a reserved prefix.
   #[error("invalid valkey search index name")]
   InvalidName,

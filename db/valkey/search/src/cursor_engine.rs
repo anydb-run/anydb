@@ -65,6 +65,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
         now_ms: tso_physical_ms(txn.start_ts()),
       });
       reply.cursor = Some(self.store_cursor(&mut txn, &index, &state).await?);
+      self.fence(&mut txn).await?;
       txn.commit().await?;
     }
     Ok(reply)
@@ -111,6 +112,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
         now_ms: tso_physical_ms(txn.start_ts()),
       });
       cursor = Some(self.store_cursor(&mut txn, &index, &state).await?);
+      self.fence(&mut txn).await?;
       txn.commit().await?;
     }
     Ok(AggregateReply { row_li, cursor })
@@ -136,6 +138,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     let now = tso_physical_ms(txn.start_ts());
     if state.expired(now) {
       txn.delete(&key)?;
+      self.fence(&mut txn).await?;
       txn.commit().await?;
       return Err(Error::CursorMissing(Box::from(cursor_id.to_string())));
     }
@@ -171,6 +174,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
           state.advance(next, now);
           txn.put(&key, &state.encode()?)?;
         }
+        self.fence(&mut txn).await?;
         txn.commit().await?;
         Ok(CursorReply::Search(SearchReply {
           total: page_len,
@@ -198,6 +202,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
           state.advance(next, now);
           txn.put(&key, &state.encode()?)?;
         }
+        self.fence(&mut txn).await?;
         txn.commit().await?;
         Ok(CursorReply::Aggregate(AggregateReply {
           row_li,
@@ -214,6 +219,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     let key = index.key().cursor_key(index.index_id(), cursor_id);
     let existed = txn.get(&key).await?.is_some();
     txn.delete(&key)?;
+    self.fence(&mut txn).await?;
     txn.commit().await?;
     Ok(existed)
   }

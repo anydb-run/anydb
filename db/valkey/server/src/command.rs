@@ -13,15 +13,16 @@ use core::{result::Result as CoreResult, str::from_utf8};
 use std::time::{Duration, Instant};
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, Error as BaseError, GuardedError, TimeoutBudget, guarded,
+  DatabaseId, EngineKind, Error as BaseError, GuardedError, TimeoutBudget, guarded,
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   AuthArg, CmdArg, CmdArgList, CoreCmd, Error as ProtoError, HelloArg, RespVersion, SelectDb,
-  put_array_len, put_bulk, put_err_code, put_err_msg, put_integer, put_map_len, put_noauth, put_ok,
-  put_pong, put_push_len, put_reply_frame,
+  put_array_len, put_bulk, put_err_msg, put_integer, put_map_len, put_noauth, put_ok, put_pong,
+  put_push_len, put_reply_frame,
 };
+use anydb_valkey_store::Error as StoreError;
 use hio::RemoteWake;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
@@ -30,23 +31,25 @@ use hipstr::LocalHipStr;
 use crate::{
   acl::AclPolicy,
   acl_category::{CommandCategory, command_category_li},
-  auth::{constant_time_eq, sha256},
-  backend::StoreCtx,
   command_acl::{Access, access, put_noperm_reply, put_parse_error, valid_login_text},
   command_admin::set_client_name,
   command_list::is_blocking_cmd,
-  command_store::exec_data_cmd,
+  command_store::{exec_data_cmd, is_read_only_cmd},
   error::{Error, Result},
   key_meta::keys_allowed,
+  login_reply::{clamp_i64, put_str, put_wrongpass, verify_credential},
   meta_store::AuthRefreshCtx,
   pubsub_command::{is_allowed_in_subscribed_mode, is_pubsub_command, put_subscribed_error},
   reply::ReplySink,
   server::ValkeyServer,
   session::ValkeySession,
+  store_ctx::StoreCtx,
 };
 
 /// Bound on one `AUTH` lookup.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded retries of one write after a database rotation raced its fence.
+const DB_EPOCH_RETRY: u32 = 4;
 /// Server version reported by `HELLO` and `INFO`.
 pub(crate) const SERVER_VERSION: &str = "9.2.1";
 
@@ -366,7 +369,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         Box::pin(self.cmd_other(session, other, raw_li, out, abort)).await?
       }
       Err(err) => {
-        put_parse_error(out, name, &err)?;
+        if name.eq_ignore_ascii_case(b"SELECT") {
+          put_select_parse_error(out, &err)?;
+        } else {
+          put_parse_error(out, name, &err)?;
+        }
         SessionControl::Continue
       }
     };
@@ -636,12 +643,15 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_noperm_reply(out, name)?;
       return Ok(SessionControl::Continue);
     }
-    // A write command records the identity map row of a non-zero database so
-    // `FLUSHALL` can discover it without scanning the user keyspace; a read
-    // leaves an empty database at zero cost.
-    let category_li = command_category_li(name);
-    let is_write = category_li.contains(CommandCategory::Write)
-      || category_li.contains(CommandCategory::Dangerous);
+    // `raw_li` still owns the decoded request, so the argument slice borrows it
+    // instead of copying every argument into a second vector.
+    let arg_li = raw_li.get(1..).unwrap_or(&[]);
+    // One write predicate covers every family, including `JSON.*` and `FT.*`
+    // commands whose category table does not mark them as writes. A write
+    // records the identity map row of a non-zero database so `FLUSHALL` can
+    // discover it without scanning the user keyspace; a read leaves an empty
+    // database at zero cost.
+    let is_write = !is_read_only_cmd(name, arg_li);
     // The reserved system tenant owns no data keyspace; a pre-login command is
     // rejected by the store with `ZeroTenant` exactly like before.
     if session.tenant_id().get() != 0 {
@@ -649,9 +659,6 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         .ensure_db(session.tenant_id(), session.db_id, is_write)
         .await?;
     }
-    // `raw_li` still owns the decoded request, so the argument slice borrows it
-    // instead of copying every argument into a second vector.
-    let arg_li = raw_li.get(1..).unwrap_or(&[]);
     if let Some(reply) = Box::pin(self.exec_lua_cmd(session, name, arg_li, abort)).await {
       put_reply_frame(out, &reply.as_frame(), session.version)?;
       return Ok(SessionControl::Continue);
@@ -671,30 +678,52 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       &session.policy,
       &self.watch,
     );
-    let mut sink = ReplySink::wire(out, session.version);
-    let mark = sink.mark();
-    let result = guarded(
-      exec_data_cmd(&ctx, name, arg_li, &mut sink, run_budget, abort),
-      run_budget,
-      abort,
-    )
-    .await;
-    let handled = match result {
-      Ok(handled) => handled,
-      Err(GuardedError::Inner(Error::Base(BaseError::Timeout(_)))) => {
-        sink.rollback(mark);
-        sink.error_body(b"ERR statement timeout")?;
-        true
-      }
-      Err(GuardedError::Inner(err)) => return Err(err),
-      Err(GuardedError::Aborted) => return Err(Error::Base(BaseError::Canceled)),
-      Err(GuardedError::Expired(_)) => {
-        sink.rollback(mark);
-        sink.error_body(b"ERR statement timeout")?;
-        true
+    let mut attempt = 0_u32;
+    let handled = loop {
+      let mut sink = ReplySink::wire(out, session.version);
+      let mark = sink.mark();
+      let result = guarded(
+        exec_data_cmd(&ctx, name, arg_li, &mut sink, run_budget, abort),
+        run_budget,
+        abort,
+      )
+      .await;
+      match result {
+        Ok(handled) => {
+          drop(sink);
+          break handled;
+        }
+        Err(GuardedError::Inner(Error::Store(StoreError::DbEpochMismatch)))
+          if attempt < DB_EPOCH_RETRY =>
+        {
+          // A rotation won the race after this command resolved its map row.
+          // The rejected write is all-or-nothing, so the reply is rolled back
+          // and the whole command re-runs against the refreshed binding.
+          sink.rollback(mark);
+          drop(sink);
+          ctx.take_logical();
+          backend.invalidate_db(session.tenant_id(), session.db_id);
+          backend
+            .ensure_db(session.tenant_id(), session.db_id, is_write)
+            .await?;
+          attempt = attempt.saturating_add(1);
+        }
+        Err(GuardedError::Inner(Error::Base(BaseError::Timeout(_)))) => {
+          sink.rollback(mark);
+          sink.error_body(b"ERR statement timeout")?;
+          drop(sink);
+          break true;
+        }
+        Err(GuardedError::Inner(err)) => return Err(err),
+        Err(GuardedError::Aborted) => return Err(Error::Base(BaseError::Canceled)),
+        Err(GuardedError::Expired(_)) => {
+          sink.rollback(mark);
+          sink.error_body(b"ERR statement timeout")?;
+          drop(sink);
+          break true;
+        }
       }
     };
-    drop(sink);
     session.add_logical_byte(ctx.take_logical());
     if !handled {
       put_err_msg(out, b"unknown command")?;
@@ -712,6 +741,9 @@ pub(crate) fn is_db_independent_cmd(name: &[u8]) -> bool {
     || name.eq_ignore_ascii_case(b"TIME")
     || name.eq_ignore_ascii_case(b"FUNCTION")
     || name.eq_ignore_ascii_case(b"SCRIPT")
+    // `SWAPDB` names two databases, so the handler validates both ACLs itself
+    // instead of the generic gate checking only the selected one.
+    || name.eq_ignore_ascii_case(b"SWAPDB")
 }
 
 /// Subcommand used by the ACL rule of one invocation.
@@ -728,38 +760,22 @@ fn sub_of<'a>(
   }
 }
 
+/// Writes the error of one malformed `SELECT` argument.
+///
+/// A value that is not an integer at all is reported as an integer error,
+/// while a well-formed negative or out-of-range index is handled separately as
+/// `DB index is out of range`.
+pub(crate) fn put_select_parse_error(out: &mut LocalBufMut, err: &ProtoError) -> Result<()> {
+  if matches!(err, ProtoError::Integer) {
+    put_err_msg(out, b"value is not an integer or out of range")?;
+  } else {
+    put_parse_error(out, b"SELECT", err)?;
+  }
+  Ok(())
+}
+
 /// Writes the wrong-arity error of one command.
 pub(crate) fn put_arity_error(out: &mut LocalBufMut, name: &[u8]) -> Result<()> {
   put_parse_error(out, name, &ProtoError::Arity)?;
   Ok(())
-}
-
-/// Writes one bulk string from a static string.
-pub(crate) fn put_str(out: &mut LocalBufMut, raw: &str) -> Result<()> {
-  put_bulk(out, Some(raw.as_bytes()))?;
-  Ok(())
-}
-
-/// Writes `-WRONGPASS invalid username-password pair or user is disabled.`.
-fn put_wrongpass(out: &mut LocalBufMut) -> Result<()> {
-  put_err_code(
-    out,
-    b"WRONGPASS",
-    b"invalid username-password pair or user is disabled.",
-  )?;
-  Ok(())
-}
-
-/// Verifies one password against the stored Valkey verifier.
-fn verify_credential(credential: &AuthCredential, password: &[u8]) -> bool {
-  match credential {
-    AuthCredential::None => true,
-    AuthCredential::ValkeySha256(stored) => constant_time_eq(&sha256(password), stored),
-    _ => false,
-  }
-}
-
-/// Clamps one unsigned counter into the RESP integer range.
-pub(crate) fn clamp_i64(raw: u64) -> i64 {
-  i64::try_from(raw).unwrap_or(i64::MAX)
 }

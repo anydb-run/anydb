@@ -22,9 +22,10 @@ use ihash::HashMap;
 
 use crate::{
   auth::ValkeyAuthPlane,
-  backend::await_either_abort,
   command::SessionControl,
-  server::{CANCEL_SECRET_BYTE, CancelMap, ValkeyConn, ValkeyIdle, ValkeyServer},
+  idle::{ValkeyConn, ValkeyIdle},
+  server::{CANCEL_SECRET_BYTE, CancelMap, ValkeyServer},
+  session_registry::await_either_abort,
   wire::{MAX_INLINE_LINE, ValkeyWire, stream_from_idle},
 };
 

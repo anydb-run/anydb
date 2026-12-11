@@ -6,12 +6,12 @@ use anydb_kv::KvClient;
 use anydb_valkey_store::{BitFieldOffset, BitFieldOp, BitFieldType, BitOp, BitOverflow, BitUnit};
 
 use crate::{
-  backend::StoreCtx,
   command_store::{
     arity_err, integer_reply, open_hook, parse_i64, parse_u64, store_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
+  store_ctx::StoreCtx,
 };
 
 /// Executes one bitmap command or returns `false` when `name` is not one.

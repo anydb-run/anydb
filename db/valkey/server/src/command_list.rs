@@ -6,13 +6,13 @@ use anydb_kv::KvClient;
 use anydb_valkey_queue::{ListPop, ZSetPop};
 
 use crate::{
-  backend::StoreCtx,
   command_store::{
     arity_err, format_f64, integer_reply, parse_f64, parse_i64, parse_list_side, parse_mpop,
     parse_zset_side, queue_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
+  store_ctx::StoreCtx,
 };
 
 /// Approximate logical payload bytes of one list element without its value.

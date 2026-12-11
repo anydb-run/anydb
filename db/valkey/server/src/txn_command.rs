@@ -14,13 +14,14 @@ use anydb_valkey_proto::{
   CmdArgList, Error as ProtoError, RespVersion, put_array_len, put_err_code, put_err_msg, put_null,
   put_ok, put_queued, put_simple,
 };
+use anydb_valkey_store::DbMapEntry;
 use hio::RemoteWake;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
 
 use crate::{
   acl_category::{CommandCategory, command_category_li},
-  command::{Parsed, SessionControl},
+  command::{Parsed, SessionControl, is_db_independent_cmd, put_select_parse_error},
   command_acl::{put_noperm_reply, put_parse_error, sanitize_reply_text},
   error::Result,
   key_meta::keys_allowed,
@@ -41,7 +42,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let Parsed { name, core, list } = parsed;
     if let Err(err) = core {
       session.txn.dirty = true;
-      put_parse_error(out, name, &err)?;
+      if name.eq_ignore_ascii_case(b"SELECT") {
+        put_select_parse_error(out, &err)?;
+      } else {
+        put_parse_error(out, name, &err)?;
+      }
       return Ok(SessionControl::Continue);
     }
     if command_category_li(name).is_empty() {
@@ -67,6 +72,17 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     if !pubsub_channel_allowed(session, name, list) {
       session.txn.dirty = true;
       put_channel_noperm(out)?;
+      return Ok(SessionControl::Continue);
+    }
+    // A queued command is checked against the database the transaction has
+    // reached, not the one the session still points at before `EXEC`.
+    let target_db = session.transaction_db_id.unwrap_or(session.db_id);
+    if !is_db_independent_cmd(name)
+      && (!session.policy.allows_db(target_db.get())
+        || (name.eq_ignore_ascii_case(b"FLUSHALL") && !session.policy.allows_all_dbs()))
+    {
+      session.txn.dirty = true;
+      put_noperm_reply(out, name)?;
       return Ok(SessionControl::Continue);
     }
     // A queued `SELECT` advances the database the transaction will reach at
@@ -179,17 +195,21 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     // Prime the physical map before the snapshot so the observed versions come
     // from the same physical database a later `EXEC` will read. The reserved
     // system tenant owns no data keyspace and has no map row to resolve.
-    if tenant_id.get() != 0 {
+    let entry = if tenant_id.get() != 0 {
       self
         .backend
         .ensure_db(tenant_id, session.db_id, false)
-        .await?;
-    }
+        .await?
+    } else {
+      DbMapEntry::identity(session.db_id.get())
+    };
     let version_li = self
       .load_key_version_li(tenant_id, session.db_id, &owned_li)
       .await?;
     for (key, version) in owned_li.iter().zip(version_li) {
-      session.txn.watch(tenant_id, session.db_id, key, version);
+      session
+        .txn
+        .watch(tenant_id, session.db_id, key, version, entry);
     }
     put_ok(out)?;
     Ok(SessionControl::Continue)
@@ -203,6 +223,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   ) -> Result<SessionControl> {
     session.in_multi = false;
     session.txn.clear();
+    session.transaction_start_db_id = None;
+    session.transaction_db_id = None;
     session.pubsub.detach_all();
     session.subscribed = false;
     session.set_version(RespVersion::Resp2);

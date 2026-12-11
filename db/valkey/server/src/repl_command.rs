@@ -19,9 +19,7 @@ use hio::RemoteWake;
 use hio_buf::LocalBufMut;
 
 use crate::{
-  command::{SessionControl, clamp_i64},
-  error::Result,
-  server::ValkeyServer,
+  command::SessionControl, error::Result, login_reply::clamp_i64, server::ValkeyServer,
   session::ValkeySession,
 };
 

@@ -1,8 +1,9 @@
 //! Database rotation, tenant-wide flush and keyspace statistics.
 
-use core::slice;
+use core::{future::pending, slice, time::Duration};
+use std::time::Instant;
 
-use anydb_base::{TimeoutBudget, cas_backoff_wait, tso_physical_ms};
+use anydb_base::{TimeoutBudget, cas_backoff_wait, tso_physical_ms, with_budget};
 use anydb_kv::{KvClient, KvError, MutationEntry, TiKvTxn};
 
 use crate::{
@@ -159,34 +160,64 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `FLUSHALL SYNC`: rotates every registered database and destroys the old
   /// ranges before returning.
+  ///
+  /// Every retired range shares the same enqueue timestamp, so the safety
+  /// window is awaited once and the task removals are merged into one batch
+  /// commit instead of one round trip per database.
   pub async fn flush_all_db_sync(&self) -> Result<Vec<DbRotation>> {
     let rotation_li = self.flush_all_db().await?;
     let enqueued_ts = self.gc_enqueued_ms();
+    self.await_gc_grace(enqueued_ts).await?;
+    let mut task_key_li = Vec::with_capacity(rotation_li.len());
     for rotation in &rotation_li {
-      self.destroy_rotated(rotation.old, enqueued_ts).await?;
+      self.destroy_phys_now(rotation.old).await?;
+      task_key_li.push(MutationEntry::delete(&gc_key(
+        self.tenant_id,
+        rotation.old,
+        0,
+      )));
     }
+    self.commit(task_key_li).await?;
     Ok(rotation_li)
   }
 
   /// Waits out the GC safety window, destroys one retired range and removes
   /// its queued task.
-  ///
-  /// A deterministic test clock implies the window already elapsed, so the
-  /// wait is skipped there. Production polls the PD clock until the grace
-  /// period passed, so an in-flight read snapshot is never interrupted, and
-  /// then deletes the task so the background drain never repeats the destroy.
   async fn destroy_rotated(&self, old: PhysDb, enqueued_ts: u64) -> Result<()> {
-    if !self.clock_overridden() {
-      let mut attempt = 0;
-      while tso_physical_ms(self.last_ts()).saturating_sub(enqueued_ts) < GC_GRACE_MS {
-        cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
-        attempt = attempt.saturating_add(1);
-        self.observe_tso().await?;
-      }
-    }
+    self.await_gc_grace(enqueued_ts).await?;
     self.destroy_phys_now(old).await?;
     let task_key = gc_key(self.tenant_id, old, 0);
     self.commit(vec![MutationEntry::delete(&task_key)]).await?;
+    Ok(())
+  }
+
+  /// Waits until the GC safety window measured from `enqueued_ts` elapsed.
+  ///
+  /// A deterministic test clock implies the window already elapsed, so the
+  /// wait is skipped there. Production sleeps exactly the remaining grace
+  /// period through the runtime clock instead of polling PD with a short
+  /// backoff, so a simulator backend whose physical clock does not advance can
+  /// never spin forever. One TSO observation afterwards confirms the new
+  /// timestamp; a stalled simulator clock completes safely because the
+  /// wall-clock sleep already covered the safety window.
+  async fn await_gc_grace(&self, enqueued_ts: u64) -> Result<()> {
+    if self.clock_overridden() {
+      return Ok(());
+    }
+    let elapsed = tso_physical_ms(self.last_ts()).saturating_sub(enqueued_ts);
+    let remaining = GC_GRACE_MS.saturating_sub(elapsed);
+    if remaining != 0 {
+      // Sleep exactly the remaining grace through the runtime timer. A
+      // simulator backend whose PD clock does not advance then still finishes
+      // after real wall-clock time instead of spinning on a stale timestamp.
+      let budget = TimeoutBudget::new(
+        Some(Instant::now() + Duration::from_millis(remaining)),
+        None,
+        None,
+      );
+      let _ = with_budget(pending::<()>(), budget, Instant::now(), None).await;
+      self.observe_tso().await?;
+    }
     Ok(())
   }
 
