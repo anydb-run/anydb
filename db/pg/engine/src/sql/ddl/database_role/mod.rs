@@ -5,6 +5,7 @@ mod rollback;
 use anydb_base::{DatabaseId, EngineKind, TenantId};
 use anydb_catalog::TenantPolicy;
 use anydb_kv::KvClient;
+use anydb_net::pid_is_broadcast;
 use anydb_pg_proto::{ServerSecret, random_salt};
 use anydb_sysview::{BackendSignal, BackendSignalKind};
 use rollback::{evict_dropped_db, rollback_created_database};
@@ -669,7 +670,13 @@ async fn terminate_db_session_li<B: KvClient>(
   let remote_li = engine.cluster_activity_li(tenant_id, db_id);
   let mut staged = false;
   for item in remote_li {
-    if item.tenant_id == tenant_id && item.db_id == db_id && item.pid > 0 {
+    let Ok(pid) = u32::try_from(item.pid) else {
+      continue;
+    };
+    // Compute-node rows share the caller's scope in the activity view, but
+    // their reserved broadcast pid must never be turned into a session
+    // termination signal that would abort every backend of the node.
+    if item.tenant_id == tenant_id && item.db_id == db_id && pid != 0 && !pid_is_broadcast(pid) {
       engine.signal_li.borrow_mut().push(BackendSignal {
         tenant_id,
         db_id,

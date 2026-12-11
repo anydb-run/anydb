@@ -26,7 +26,7 @@ use anydb_runtime::runtime::{
   CdcFeedSpi, CdcOpen, GrpcFeed, RuntimeCdcFeed, delete_gc_barrier, set_gc_barrier,
 };
 use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
-use hio::time::sleep;
+use hio::{Either, select, time::sleep};
 
 use crate::engine::{DEFAULT_SCHEMA_ID, TenantCatalog};
 
@@ -83,6 +83,54 @@ pub struct EmbedReplBackend<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, 
   cdc_checkpoint: Rc<Cell<u64>>,
   last_tso: Rc<Cell<u64>>,
   idle_poll: Option<Duration>,
+}
+
+/// Temporarily owns the shared replication feed and restores it on drop.
+///
+/// A canceled `poll` drops the guard before its explicit put-back line runs, so
+/// an inbound `StandbyStatusUpdate` that wins the outer readiness race no
+/// longer destroys and re-subscribes the ordered pipeline.
+struct FeedGuard<'a, S: CdcFeedSpi> {
+  slot: &'a RefCell<Option<RuntimeCdcFeed<S>>>,
+  feed: Option<RuntimeCdcFeed<S>>,
+}
+
+impl<'a, S: CdcFeedSpi> FeedGuard<'a, S> {
+  fn take(slot: &'a RefCell<Option<RuntimeCdcFeed<S>>>) -> Option<Self> {
+    slot.borrow_mut().take().map(|feed| Self {
+      slot,
+      feed: Some(feed),
+    })
+  }
+
+  async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
+    match self.feed.as_mut() {
+      Some(feed) => feed.next().await,
+      None => Ok(None),
+    }
+  }
+}
+
+impl<S: CdcFeedSpi> Drop for FeedGuard<'_, S> {
+  fn drop(&mut self) {
+    if let Some(feed) = self.feed.take() {
+      let mut slot = self.slot.borrow_mut();
+      // A concurrent poll of a sibling stream may already have restored a
+      // newer pipeline; never replace it with this older handle.
+      if slot.is_none() {
+        *slot = Some(feed);
+      }
+    }
+  }
+}
+
+/// Empty change batch that keeps an idle live stream's keepalive and lease.
+fn idle_batch(resolved_ts: u64) -> ChangeBatch {
+  ChangeBatch {
+    event_li: Vec::new(),
+    meta_li: Vec::new(),
+    resolved_ts,
+  }
 }
 
 /// A replication backend clones the per-core handles without duplicating the
@@ -299,25 +347,29 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
       *self.cdc.borrow_mut() = Some(self.open_cdc(checkpoint_ts)?);
     }
     self.cdc_checkpoint.set(checkpoint_ts);
-    let mut feed = {
-      let mut slot = self.cdc.borrow_mut();
-      let Some(feed) = slot.take() else {
-        return Ok(None);
-      };
-      feed
+    let Some(mut feed) = FeedGuard::take(&self.cdc) else {
+      return Ok(None);
     };
-    let polled = feed.next().await;
-    *self.cdc.borrow_mut() = Some(feed);
-    let Some(polled) = polled.map_err(backend)? else {
-      // Nothing is ready: an idle live stream still has to keep its slot lease
-      // alive, so it reports an empty batch after the configured delay.
+    // A real cluster feed parks until a change arrives. Racing it with the
+    // configured idle window still yields an empty batch, so the walsender
+    // keeps sending keepalives and renewing its slot lease on a quiet stream.
+    let polled = match self.idle_poll {
+      Some(delay) => match select(sleep(delay), feed.next()).await {
+        Either::Left(()) => None,
+        Either::Right(result) => Some(result.map_err(backend)?),
+      },
+      None => Some(feed.next().await.map_err(backend)?),
+    };
+    drop(feed);
+    let Some(polled) = polled else {
+      return Ok(Some(idle_batch(checkpoint_ts)));
+    };
+    let Some(polled) = polled else {
+      // A feed body that reports "nothing ready" still yields the idle window
+      // when one is configured.
       if let Some(delay) = self.idle_poll {
         sleep(delay).await;
-        return Ok(Some(ChangeBatch {
-          event_li: Vec::new(),
-          meta_li: Vec::new(),
-          resolved_ts: checkpoint_ts,
-        }));
+        return Ok(Some(idle_batch(checkpoint_ts)));
       }
       return Ok(None);
     };
@@ -328,11 +380,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
     if batch.event_li.is_empty() {
       if let Some(delay) = self.idle_poll {
         sleep(delay).await;
-        return Ok(Some(ChangeBatch {
-          event_li: Vec::new(),
-          meta_li: Vec::new(),
-          resolved_ts: batch.resolved_ts,
-        }));
+        return Ok(Some(idle_batch(batch.resolved_ts)));
       }
       if batch.resolved_ts <= checkpoint_ts {
         return Ok(None);

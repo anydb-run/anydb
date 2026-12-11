@@ -12,6 +12,7 @@ use support::{
   auth::MockAuth,
   client::Client,
   harness::{bind, cfg, serve_one},
+  hook::NoHook,
   repl::{AbortGateOpen, GatedOpen},
   wire::{expect_command, expect_ready, expect_tag, expect_value, frame_timeout},
 };
@@ -23,7 +24,7 @@ async fn mixed_sql_and_replication_command_share_one_connection() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -88,7 +89,7 @@ async fn start_replication_emits_copy_both_frame() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -130,7 +131,7 @@ async fn replication_flushes_copy_both_and_accepts_chunked_status() {
   let stop = Shutdown::new();
   let server_stop = stop.clone();
   let server_gate = Rc::clone(&gate);
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_task = async move {
     let open = GatedOpen {
       gate: server_gate,
@@ -214,7 +215,7 @@ async fn client_copy_done_finishes_the_stream() {
   let stop = Shutdown::new();
   let server_stop = stop.clone();
   let server_gate = Rc::clone(&gate);
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_task = async move {
     let open = GatedOpen {
       gate: server_gate,
@@ -288,7 +289,7 @@ async fn cancel_before_stream_loop_finishes_the_stream_once() {
   let finish_cnt = Rc::new(Cell::new(0usize));
   let server_started = Rc::clone(&started);
   let server_finish = Rc::clone(&finish_cnt);
-  let server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
+  let server = Server::new(config, MockAuth::new(), Some(cancel), NoHook).expect("server");
   let server_task = async move {
     let open = AbortGateOpen {
       started: server_started,
@@ -344,7 +345,7 @@ async fn terminate_closes_a_replication_stream() {
   let stop = Shutdown::new();
   let server_stop = stop.clone();
   let server_gate = Rc::clone(&gate);
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_task = async move {
     let open = GatedOpen {
       gate: server_gate,

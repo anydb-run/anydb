@@ -511,7 +511,7 @@ fn uncommitted_node_lease_does_not_fake_liveness() -> TestResult {
       .publish_node_lease(TimeoutBudget::empty())
       .await
       .map_err(|err| err.to_string())?;
-    let node_id = u64::from(engine.node_id);
+    let node_id = engine.node_id.get();
     assert!(
       engine
         .cluster_view

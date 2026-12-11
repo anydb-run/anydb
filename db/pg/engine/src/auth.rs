@@ -76,7 +76,7 @@ impl<B: KvClient> PgTenantAuth<B> {
       DEFAULT_TENANT_CACHE_CAP,
       engine.tenant_store()?,
       engine.tenant_store()?,
-      engine.node_id,
+      engine.node_id_wire(),
       core_id,
       LeaseOwnerId::generate().map_err(|err| RuntimeError::Runtime(err.to_string()))?,
     )?);

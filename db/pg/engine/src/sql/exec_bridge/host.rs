@@ -447,7 +447,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     .with_extension_li(ext_meta_li)
     .with_available_extension_li(avail_meta_li)
     .with_routine_li(routine_li)
-    .with_activity_li(engine.cluster_activity_li(auth.tenant_id, auth.db_id))
+    .with_activity_li(engine.cluster_activity_all_li())
     .with_replication_li(engine.cluster_replication_li())
     .with_signal_li(Rc::clone(&engine.signal_li))
 }

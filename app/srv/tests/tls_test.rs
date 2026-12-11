@@ -92,7 +92,8 @@ fn dedicated_tls_listener_accepts_a_verified_handshake() -> TestResult {
         let auth =
           PgTenantAuth::new(Rc::clone(&engine), 0, Some("anydb")).map_err(|err| err.to_string())?;
         let server =
-          support::MockServer::new(server_cfg, auth, None).map_err(|err| err.to_string())?;
+          support::MockServer::new(server_cfg, auth, None, support::hook(Rc::clone(&engine)))
+            .map_err(|err| err.to_string())?;
         let opener = support::opener(engine, cluster);
         spawn_local(async move {
           let _ = server.run(listener, server_stop, opener).await;

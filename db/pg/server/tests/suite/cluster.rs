@@ -6,7 +6,7 @@ use anydb_net::{CancelHub, CancelRegistry, Shutdown};
 use anydb_pg_net::Listener;
 use anydb_pg_server::{
   CancelCfg, Result, Server, ServerCfg,
-  cluster::{CancelListenerSpi, ClusterHookSpi, NotifyListenerSpi},
+  cluster::{CancelListenerSpi, ClusterHookSpi, NotifyListenerSpi, WireCancel},
 };
 use hio::{sync::Notify, time::sleep};
 use support::{
@@ -14,6 +14,7 @@ use support::{
   auth::MockAuth,
   client::Client,
   harness::{bind, cfg},
+  hook::NoHook,
   repl::{MockOpen, MockRepl, TerminateOpen},
   session::MockSession,
   wire::error_response,
@@ -34,6 +35,14 @@ impl CancelListenerSpi for TestListener {
   async fn poll(&mut self) -> Result<()> {
     Ok(())
   }
+
+  fn take_pid_li(&mut self) -> Vec<u32> {
+    Vec::new()
+  }
+
+  fn take_wire_cancel_li(&mut self) -> Vec<WireCancel> {
+    Vec::new()
+  }
 }
 
 /// Hook that wires one listener of each kind.
@@ -43,32 +52,67 @@ impl ClusterHookSpi for TestHook {
   type Notify = TestListener;
   type Cancel = TestListener;
 
-  fn notify_listener(&mut self) -> Option<Self::Notify> {
-    Some(TestListener)
+  async fn notify_listener(&mut self) -> Result<Option<Self::Notify>> {
+    Ok(Some(TestListener))
   }
 
-  fn cancel_listener(&mut self) -> Option<Self::Cancel> {
-    Some(TestListener)
+  async fn cancel_listener(&mut self) -> Result<Option<Self::Cancel>> {
+    Ok(Some(TestListener))
+  }
+
+  async fn forward_cancel(&self, _target_node_id: u32, _pid: u32, _secret: &[u8]) -> Result<()> {
+    Ok(())
   }
 }
 
-#[test]
-fn standalone_server_builds_no_cluster_listener() {
-  let mut server =
-    Server::<MockSession, MockRepl, MockAuth>::new(cfg(false), MockAuth::new(), None)
-      .expect("server");
-  assert!(server.build_notify_listener().is_none());
-  assert!(server.build_cancel_listener().is_none());
+#[hio::test]
+async fn standalone_server_builds_no_cluster_listener() {
+  let mut server = Server::<MockSession, MockRepl, MockAuth, NoHook>::new(
+    cfg(false),
+    MockAuth::new(),
+    None,
+    NoHook,
+  )
+  .expect("server");
+  assert!(
+    server
+      .build_notify_listener()
+      .await
+      .expect("notify")
+      .is_none()
+  );
+  assert!(
+    server
+      .build_cancel_listener()
+      .await
+      .expect("cancel")
+      .is_none()
+  );
 }
 
-#[test]
-fn custom_hook_builds_both_listeners() {
-  let mut server =
-    Server::<MockSession, MockRepl, MockAuth>::new(cfg(false), MockAuth::new(), None)
-      .expect("server")
-      .with_cluster_hook(TestHook);
-  assert!(server.build_notify_listener().is_some());
-  assert!(server.build_cancel_listener().is_some());
+#[hio::test]
+async fn custom_hook_builds_both_listeners() {
+  let mut server = Server::<MockSession, MockRepl, MockAuth, TestHook>::new(
+    cfg(false),
+    MockAuth::new(),
+    None,
+    TestHook,
+  )
+  .expect("server");
+  assert!(
+    server
+      .build_notify_listener()
+      .await
+      .expect("notify")
+      .is_some()
+  );
+  assert!(
+    server
+      .build_cancel_listener()
+      .await
+      .expect("cancel")
+      .is_some()
+  );
 }
 
 /// Listener that counts the polls and pid drains of one server core.
@@ -101,6 +145,10 @@ impl CancelListenerSpi for CountingCancel {
     self.drain_cnt.set(self.drain_cnt.get().saturating_add(1));
     Vec::new()
   }
+
+  fn take_wire_cancel_li(&mut self) -> Vec<WireCancel> {
+    Vec::new()
+  }
 }
 
 /// Hook wiring the two counting listeners.
@@ -114,17 +162,21 @@ impl ClusterHookSpi for CountingHook {
   type Notify = CountingNotify;
   type Cancel = CountingCancel;
 
-  fn notify_listener(&mut self) -> Option<Self::Notify> {
-    Some(CountingNotify {
+  async fn notify_listener(&mut self) -> Result<Option<Self::Notify>> {
+    Ok(Some(CountingNotify {
       poll_cnt: Rc::clone(&self.notify_cnt),
-    })
+    }))
   }
 
-  fn cancel_listener(&mut self) -> Option<Self::Cancel> {
-    Some(CountingCancel {
+  async fn cancel_listener(&mut self) -> Result<Option<Self::Cancel>> {
+    Ok(Some(CountingCancel {
       poll_cnt: Rc::clone(&self.cancel_cnt),
       drain_cnt: Rc::clone(&self.drain_cnt),
-    })
+    }))
+  }
+
+  async fn forward_cancel(&self, _target_node_id: u32, _pid: u32, _secret: &[u8]) -> Result<()> {
+    Ok(())
   }
 }
 
@@ -140,9 +192,13 @@ async fn server_run_polls_cluster_listeners() {
     cancel_cnt: Rc::clone(&cancel_cnt),
     drain_cnt: Rc::clone(&drain_cnt),
   };
-  let server = Server::<MockSession, MockRepl, MockAuth>::new(cfg(false), MockAuth::new(), None)
-    .expect("server")
-    .with_cluster_hook(hook);
+  let server = Server::<MockSession, MockRepl, MockAuth, CountingHook>::new(
+    cfg(false),
+    MockAuth::new(),
+    None,
+    hook,
+  )
+  .expect("server");
   let server_stop = stop.clone();
   let server_task = async move {
     server
@@ -188,9 +244,13 @@ async fn plain_cancel_while_idle_keeps_the_connection() {
   let (cancel, listener) = cancel_listener(&config);
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
-  let server =
-    Server::<MockSession, MockRepl, MockAuth>::new(config, MockAuth::new(), Some(cancel))
-      .expect("server");
+  let server = Server::<MockSession, MockRepl, MockAuth, NoHook>::new(
+    config,
+    MockAuth::new(),
+    Some(cancel),
+    NoHook,
+  )
+  .expect("server");
   let server_stop = stop.clone();
   let server_task = async move {
     server
@@ -230,9 +290,13 @@ async fn terminate_while_idle_sends_fatal_and_closes() {
   let (cancel, listener) = cancel_listener(&config);
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
-  let server =
-    Server::<MockSession, MockRepl, MockAuth>::new(config, MockAuth::new(), Some(cancel))
-      .expect("server");
+  let server = Server::<MockSession, MockRepl, MockAuth, NoHook>::new(
+    config,
+    MockAuth::new(),
+    Some(cancel),
+    NoHook,
+  )
+  .expect("server");
   let server_stop = stop.clone();
   let server_task = async move {
     server
@@ -271,12 +335,22 @@ async fn terminate_while_idle_sends_fatal_and_closes() {
 #[test]
 fn shared_cancel_registry_reaches_sibling_servers() {
   let registry = CancelRegistry::new().expect("registry");
-  let first = Server::<MockSession, MockRepl, MockAuth>::new(cfg(false), MockAuth::new(), None)
-    .expect("first")
-    .with_cancel_registry(registry.clone());
-  let second = Server::<MockSession, MockRepl, MockAuth>::new(cfg(false), MockAuth::new(), None)
-    .expect("second")
-    .with_cancel_registry(registry.clone());
+  let first = Server::<MockSession, MockRepl, MockAuth, NoHook>::new(
+    cfg(false),
+    MockAuth::new(),
+    None,
+    NoHook,
+  )
+  .expect("first")
+  .with_cancel_registry(registry.clone());
+  let second = Server::<MockSession, MockRepl, MockAuth, NoHook>::new(
+    cfg(false),
+    MockAuth::new(),
+    None,
+    NoHook,
+  )
+  .expect("second")
+  .with_cancel_registry(registry.clone());
   let pid = 4242;
   let registrar = first.cancel_registry();
   let watcher = second.cancel_registry();
@@ -314,11 +388,19 @@ impl ClusterHookSpi for GatedHook {
   type Notify = GatedNotify;
   type Cancel = TestListener;
 
-  fn notify_listener(&mut self) -> Option<Self::Notify> {
-    Some(GatedNotify {
+  async fn notify_listener(&mut self) -> Result<Option<Self::Notify>> {
+    Ok(Some(GatedNotify {
       poll_cnt: Rc::clone(&self.poll_cnt),
       gate: Rc::clone(&self.gate),
-    })
+    }))
+  }
+
+  async fn cancel_listener(&mut self) -> Result<Option<Self::Cancel>> {
+    Ok(None)
+  }
+
+  async fn forward_cancel(&self, _target_node_id: u32, _pid: u32, _secret: &[u8]) -> Result<()> {
+    Ok(())
   }
 }
 
@@ -334,9 +416,13 @@ async fn notify_listener_is_change_gated_without_a_poll_timer() {
     poll_cnt: Rc::clone(&poll_cnt),
     gate,
   };
-  let server = Server::<MockSession, MockRepl, MockAuth>::new(cfg(false), MockAuth::new(), None)
-    .expect("server")
-    .with_cluster_hook(hook);
+  let server = Server::<MockSession, MockRepl, MockAuth, GatedHook>::new(
+    cfg(false),
+    MockAuth::new(),
+    None,
+    hook,
+  )
+  .expect("server");
   let server_stop = stop.clone();
   let server_task = async move {
     server

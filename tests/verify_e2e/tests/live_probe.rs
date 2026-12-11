@@ -384,7 +384,8 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), VerifyError>
     let addr = listener
       .tcp_addr()
       .map_err(|err| message(err.to_string()))?;
-    let server = Server::new(cfg, auth, None).map_err(|err| message(err.to_string()))?;
+    let server = Server::new(cfg, auth, None, support::hook(Rc::clone(&engine)))
+      .map_err(|err| message(err.to_string()))?;
     let stop = Shutdown::new();
     let server_stop = stop.clone();
     let client_stop = stop.clone();

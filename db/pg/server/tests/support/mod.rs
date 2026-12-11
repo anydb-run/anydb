@@ -16,6 +16,7 @@ const MANY_ROW_LI: [&str; 3] = ["0", "1", "2"];
 pub mod auth;
 pub mod client;
 pub mod harness;
+pub mod hook;
 pub mod repl;
 pub mod session;
 pub mod wire;

@@ -48,7 +48,7 @@ use anydb_kv::{
   CoprClient, KeyspaceCodec, KvClient, KvResult, LocalRegionCache, PdClient, TiKvClient,
   TiKvTransport, connect_transport, resolve_keyspace,
 };
-use anydb_pg_server::pid_core;
+use anydb_net::pid_core;
 use anydb_plan::{
   CatalogView, ForeignKey, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta, resolve_role_member,
 };
@@ -381,8 +381,8 @@ pub(crate) struct CancelReg {
   pub source: Rc<AbortSource>,
 }
 pub struct EngineCtx<B: KvClient = TiKvClient> {
-  /// Node identifier stamped into usage messages.
-  pub node_id: u32,
+  /// Non-zero node identifier stamped into usage messages and wire pids.
+  pub node_id: NodeId,
   /// Worker core index of this engine inside its compute node.
   ///
   /// Sibling cores share `node_id` but differ here, so a cluster listener can
@@ -427,7 +427,7 @@ pub struct EngineCtx<B: KvClient = TiKvClient> {
   /// Table stores opened by DDL and DML of this core.
   pub table_store: RefCell<HashMap<TableId, TableStore>>,
   /// Zero-RPC, lease-backed descriptor version proof of this node.
-  pub(crate) schema_validator: Option<Rc<SchemaValidator>>,
+  pub(crate) schema_validator: Rc<SchemaValidator>,
   /// Worker counters exposed by `/metrics`.
   pub metric: Rc<RuntimeMetric>,
   /// Worker sink forwarding usage slices to the Infra core.
@@ -475,11 +475,6 @@ pub struct EngineCtx<B: KvClient = TiKvClient> {
   pub(crate) local_idle_db_hook: LocalIdleDbHook,
   /// Multi-core callback counting or terminating sibling-core DB sessions.
   pub(crate) peer_db_hook: PeerDbHook,
-  /// Core count of the cancel hub that allocated this node's wire pids.
-  ///
-  /// Zero means sessions use the embedded pid layout instead of a server
-  /// allocator, so node ownership is decoded from the high bits.
-  pid_route_core_cnt: Cell<usize>,
   /// Per-core replay buffer shared by every session of this core.
   ///
   /// Values are reserved from the cluster-global `SYS_AUTOID` allocator; the
@@ -502,6 +497,15 @@ pub struct EngineCtx<B: KvClient = TiKvClient> {
   tenant_plane_li: RefCell<Vec<Weak<EmbedTenantPlane<B>>>>,
 }
 
+/// Wire (32-bit) view of a non-zero compute node identity.
+///
+/// Node identities originate from the 32-bit cluster allocator and are widened
+/// to [`NodeId`]; the wire pid, usage and lease layouts keep the 32-bit view.
+#[inline]
+pub(crate) const fn node_id_wire(node_id: NodeId) -> u32 {
+  node_id.get() as u32
+}
+
 /// Whether the lease map still holds a verification younger than the lease.
 impl<B: KvClient> EngineCtx<B> {
   /// Whether the node-local lease proof accepts `fence` at `now`.
@@ -509,10 +513,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// The validator is zero-RPC: a live lease whose applied version equals the
   /// planned descriptor version skips the commit-time catalog read entirely.
   pub fn is_schema_fence_fresh(&self, fence: &SchemaFence, _now: Instant) -> bool {
-    self
-      .schema_validator
-      .as_ref()
-      .is_some_and(|validator| validator.check(fence, now_ms()).is_ok())
+    self.schema_validator.check(fence, now_ms()).is_ok()
   }
 
   /// Records one successful commit-time verification of `fence`.
@@ -521,32 +522,28 @@ impl<B: KvClient> EngineCtx<B> {
   /// later commit can reuse it until the TTL elapses or an invalidation raises
   /// the applied floor.
   pub fn record_schema_fence_verified(&self, fence: &SchemaFence, _now: Instant) {
-    let Some(validator) = &self.schema_validator else {
-      return;
-    };
     let now = now_ms();
-    let _ = validator.record_table_verified(
+    // A rejected proof record only costs the next commit one catalog read, so a
+    // rejection is reported instead of silently disabling the zero-RPC path.
+    if !self.schema_validator.record_table_verified(
       LeaseOwnerId::new(self.node_owner_raw()),
       fence,
       now,
       now.saturating_add(SCHEMA_VALIDATOR_TTL_MS),
-    );
+    ) {
+      log::debug!("anydb: schema proof record was rejected");
+    }
   }
 
   /// Whether the node-local schema proof lease is still live.
   #[doc(hidden)]
   pub fn schema_validator_live(&self) -> bool {
-    self
-      .schema_validator
-      .as_ref()
-      .is_some_and(|validator| validator.lease_live(now_ms()))
+    self.schema_validator.lease_live(now_ms())
   }
 
   /// Attaches the current node-local fence proof to a transaction.
   pub(crate) fn attach_schema_validator(&self, txn: &mut SqlTxn<B>) {
-    if let Some(validator) = &self.schema_validator {
-      txn.attach_schema_validator(Rc::clone(validator));
-    }
+    txn.attach_schema_validator(Rc::clone(&self.schema_validator));
   }
 }
 

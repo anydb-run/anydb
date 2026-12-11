@@ -13,6 +13,7 @@ use anydb_base::{LeaseOwnerId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal};
 use anydb_engine_spi::SessionIdentity;
 use anydb_kv_mock::MockTiKvClient;
+use anydb_net::{PID_NODE_MASK, pid_node_id};
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, QueryOutcome,
   auth::auth_lookup,
@@ -407,7 +408,8 @@ fn disconnected_sender_still_suppresses_local_echo() -> TestResult {
       let auth = auth_lookup(tenant, db, role).identity;
       let mut listener_sess = session_for(&engine, auth.clone());
       exec(&mut listener_sess, "LISTEN echo_chan").await?;
-      let mut listener = EmbedNotifyListener::<_, MockCdcFeed>::with_feed(Rc::clone(&engine));
+      let mut listener =
+        EmbedNotifyListener::<_, MockCdcFeed>::with_feed(Rc::clone(&engine)).await?;
       listener.poll().await?;
 
       let mut sender = session_for(&engine, auth);
@@ -469,13 +471,14 @@ fn remote_cancel_aborts_an_in_flight_query() -> TestResult {
         node_a
           .catalog
           .put_cancel_signal(
-            u64::from(node_b.node_id & 0x7fff),
+            node_b.node_id.get() & u64::from(PID_NODE_MASK),
             4242,
             &signal,
             TimeoutBudget::empty(),
           )
           .await?;
-        let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b));
+        let mut listener =
+          EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b)).await?;
         listener.poll().await?;
         Ok::<(), Box<dyn error::Error>>(())
       };
@@ -528,13 +531,14 @@ fn remote_terminate_marks_the_session_permanently() -> TestResult {
         node_a
           .catalog
           .put_cancel_signal(
-            u64::from(node_b.node_id & 0x7fff),
+            node_b.node_id.get() & u64::from(PID_NODE_MASK),
             4343,
             &signal,
             TimeoutBudget::empty(),
           )
           .await?;
-        let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b));
+        let mut listener =
+          EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b)).await?;
         listener.poll().await?;
         Ok::<(), Box<dyn error::Error>>(())
       };
@@ -668,7 +672,7 @@ fn extended_query_runs_the_cluster_hooks_and_restores_idle() -> TestResult {
       let signal = engine
         .catalog
         .get_cancel_signal(
-          u64::from((peer_pid_u32 >> 16) & 0x7fff),
+          u64::from(pid_node_id(peer_pid_u32)),
           peer_pid_u32,
           TimeoutBudget::empty(),
         )
@@ -733,7 +737,7 @@ fn clean_instance_shutdown_releases_the_node_lease() -> TestResult {
     rt.block_on(Box::pin(async {
       let instance = support::new_instance(AnyDbConfig::default()).await?;
       let engine = instance.engine_handle();
-      let node = u64::from(engine.node_id);
+      let node = engine.node_id.get();
       engine.publish_node_lease(TimeoutBudget::empty()).await?;
       assert!(
         engine

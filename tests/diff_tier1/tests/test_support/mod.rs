@@ -15,7 +15,7 @@ use std::{
 
 use anydb::{
   AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx,
-  PgTenantAuth, TikvOpener,
+  PgTenantAuth, TikvOpener, cluster::EmbedClusterHook,
 };
 use anydb_base::{KeyspaceId, Tso};
 use anydb_kv::KeyspaceCodec;
@@ -203,10 +203,13 @@ pub type MockInstance = AnyDbInstance<MockTiKvClient, MockCdcFeed, MockCluster>;
 pub type MockOpener = TikvOpener<MockTiKvClient, MockCdcFeed, MockCluster>;
 
 /// PostgreSQL session server over the simulator client.
+pub type MockHook = EmbedClusterHook<MockTiKvClient, MockCdcFeed>;
+
 pub type MockServer = Server<
   EmbedSqlSession<MockTiKvClient>,
   PgReplService<EmbedReplBackend<MockTiKvClient, MockCdcFeed, MockCluster>>,
   PgTenantAuth<MockTiKvClient>,
+  MockHook,
 >;
 
 /// Resolves the configured keyspace, auto-creating it when requested.
@@ -249,7 +252,7 @@ pub fn mock_engine(cfg: &AnyDbConfig) -> Result<MockEngine, TestError> {
 pub async fn new_instance(cfg: AnyDbConfig) -> Result<(MockInstance, MockCluster), TestError> {
   let (engine, cluster) = engine_parts(&cfg)?;
   let instance = AnyDbBuilder::new(cfg)
-    .build_with_engine(engine, Tso::ZERO, Some(Rc::new(cluster.clone())))
+    .build_with_engine(engine, Tso::ZERO, Rc::new(cluster.clone()))
     .await?;
   Ok((instance, cluster))
 }
@@ -258,6 +261,12 @@ pub async fn new_instance(cfg: AnyDbConfig) -> Result<(MockInstance, MockCluster
 #[must_use]
 pub fn opener(engine: Rc<MockEngine>, cluster: MockCluster) -> MockOpener {
   TikvOpener::with_gc(engine, Some(Rc::new(cluster)))
+}
+
+/// Builds the production-shaped cluster hook over one simulator engine.
+#[must_use]
+pub fn hook(engine: Rc<MockEngine>) -> MockHook {
+  EmbedClusterHook::with_feed(engine)
 }
 
 /// Wraps one engine handle for a session.
@@ -273,6 +282,7 @@ const _: () = {
   let _ = engine_rc;
   let _ = new_instance;
   let _ = opener;
+  let _ = hook;
   let _: Option<MockSession> = None;
   let _: Option<MockInstance> = None;
   let _: Option<MockOpener> = None;

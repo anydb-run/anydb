@@ -17,9 +17,9 @@ use anydb_net::{CoreCfg, CoreHook, CoreServer, ListenerCfg, NetListener, Shutdow
 use anydb_pg_net::Incoming;
 use anydb_pg_proto::{
   BeMessage, BindMessage, BindReq, CopyOutStep, DataRowFieldList, DescribeMessage, ExecOutput,
-  ExecuteMessage, FeMessage, FieldDescription, FormatCode, GucDelta, PROTOCOL_VERSION_3,
-  ParseMessage, PgResult, RowBatch, SqlSessionSpi, StatementOrPortal, StmtDescription,
-  TransactionStatus,
+  ExecuteMessage, FeMessage, FieldDescription, FormatCode, GucDelta, NotificationItem,
+  PROTOCOL_VERSION_3, ParseMessage, PgResult, RowBatch, SqlSessionSpi, StatementOrPortal,
+  StmtDescription, TransactionStatus,
 };
 use anydb_pg_server::{ActiveSession, PrepTable, prep_upsert};
 use hio::{
@@ -187,6 +187,26 @@ impl SqlSessionSpi for GateSession {
     true
   }
 
+  fn is_terminated(&self) -> bool {
+    false
+  }
+
+  async fn begin_simple_batch(
+    &mut self,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> PgResult<()> {
+    Ok(())
+  }
+
+  async fn end_simple_batch(&mut self, _commit: bool) -> PgResult<()> {
+    Ok(())
+  }
+
+  async fn sync(&mut self, _commit: bool) -> PgResult<()> {
+    Ok(())
+  }
+
   async fn execute_simple<'s>(
     &'s mut self,
     _sql: &str,
@@ -315,6 +335,16 @@ impl SqlSessionSpi for GateSession {
   async fn mark_failed(&mut self) -> PgResult<()> {
     Ok(())
   }
+
+  fn take_notification_li(&mut self) -> Vec<NotificationItem> {
+    Vec::new()
+  }
+
+  fn has_listen(&self) -> bool {
+    false
+  }
+
+  fn set_backend_pid(&mut self, _pid: u32) {}
 }
 
 /// Statement name shared by the warm-up and the measured pipeline.

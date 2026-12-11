@@ -231,7 +231,7 @@ fn static_generic_instance_boots_with_an_injected_gc() -> TestResult {
         engine,
         &PluginSet::new(),
         Tso::ZERO,
-        Some(Rc::new(cluster.clone())),
+        Rc::new(cluster.clone()),
       )
       .await?;
     let mut session = instance.session()?;

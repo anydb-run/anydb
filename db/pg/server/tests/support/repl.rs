@@ -47,6 +47,8 @@ impl ReplStreamSpi for MockStream {
 impl ReplHandlerSpi for MockRepl {
   type Stream = MockStream;
 
+  async fn cleanup(&mut self) {}
+
   async fn handle_command<'s>(
     &'s mut self,
     _session: &SessionIdentity,
@@ -161,6 +163,8 @@ pub struct GatedRepl {
 impl ReplHandlerSpi for GatedRepl {
   type Stream = GatedStream;
 
+  async fn cleanup(&mut self) {}
+
   async fn handle_command<'s>(
     &'s mut self,
     _session: &SessionIdentity,
@@ -261,6 +265,8 @@ pub struct AbortGateRepl {
 
 impl ReplHandlerSpi for AbortGateRepl {
   type Stream = AbortGateStream;
+
+  async fn cleanup(&mut self) {}
 
   async fn handle_command<'s>(
     &'s mut self,

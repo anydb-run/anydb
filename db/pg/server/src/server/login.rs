@@ -239,16 +239,35 @@ where
     let guard_map = Rc::clone(&self.guard_map);
     let idle_cancel = Rc::clone(&self.idle_cancel);
     let registry = self.registry.clone();
-    let pid = self.pid.borrow_mut().next(
-      self.cancel.as_ref().map(|cancel| &cancel.hub),
-      |candidate| {
-        registry.contains(candidate)
-          || guard_map.borrow().contains_key(&candidate)
-          || idle_cancel.borrow().contains_key(&candidate)
-      },
-    );
-    let conn_epoch = cancel::random_u64();
-    let (secret, token) = register_active(&self.registry, pid, conn_epoch, facts.proto_ver);
+    let Some(pid) = self.pid.borrow_mut().next(|candidate| {
+      registry.contains(candidate)
+        || guard_map.borrow().contains_key(&candidate)
+        || idle_cancel.borrow().contains_key(&candidate)
+    }) else {
+      self.release_guard(guard).await;
+      reject(
+        &mut conn,
+        &PgDiag::new(SQLSTATE_TOO_MANY_CONNECTIONS, "too many connections"),
+      )
+      .await?;
+      return Ok(None);
+    };
+    // A failed CSPRNG draw must release the reservation before the login is
+    // refused; otherwise the quota slot leaks without an owner.
+    let conn_epoch = match cancel::random_u64() {
+      Ok(epoch) => epoch,
+      Err(err) => {
+        self.release_guard(guard).await;
+        return Err(err);
+      }
+    };
+    let (secret, token) = match register_active(&self.registry, pid, conn_epoch, facts.proto_ver) {
+      Ok(pair) => pair,
+      Err(err) => {
+        self.release_guard(guard).await;
+        return Err(err);
+      }
+    };
 
     let rem = deadline.saturating_duration_since(Instant::now());
     let mut session = match timeout(

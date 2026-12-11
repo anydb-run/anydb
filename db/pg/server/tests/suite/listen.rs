@@ -13,6 +13,7 @@ use support::{
   auth::MockAuth,
   client::Client,
   harness::{bind, cfg},
+  hook::NoHook,
   repl::MockRepl,
   session::MockSession,
   wire::{assert_sqlstate, expect_command, expect_ready, expect_tag, expect_value, frame_timeout},
@@ -54,7 +55,7 @@ async fn listen_wakeup_delivers_notification_and_keeps_the_connection() {
   let server_stop = stop.clone();
   let notify = Rc::new(Notify::new());
   let open_notify = Rc::clone(&notify);
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_task = async move {
     server
       .run(
@@ -109,7 +110,7 @@ async fn shutdown_during_listen_wait_reports_fatal_57p01() {
   let server_stop = stop.clone();
   let notify = Rc::new(Notify::new());
   let open_notify = Rc::clone(&notify);
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_task = async move {
     server
       .run(

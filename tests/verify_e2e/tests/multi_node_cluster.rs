@@ -30,7 +30,9 @@ fn listen_notify_reaches_a_remote_node() -> TestResult {
       let mut sender = set.session(0);
       exec(&mut listener_sess, "LISTEN verify_chan").await?;
       set.reload_all().await?;
-      let mut listener = EmbedNotifyListener::<_, MockCdcFeed>::with_feed(set.node(1));
+      let mut listener = EmbedNotifyListener::<_, MockCdcFeed>::with_feed(set.node(1))
+        .await
+        .map_err(|err| message(err.to_string()))?;
       listener
         .poll()
         .await
@@ -124,7 +126,9 @@ fn cancel_backend_aborts_a_remote_session_without_terminating_it() -> TestResult
         ),
         "t"
       );
-      let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(set.node(1));
+      let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(set.node(1))
+        .await
+        .map_err(|err| message(err.to_string()))?;
       listener
         .poll()
         .await
@@ -174,7 +178,9 @@ fn terminate_backend_marks_a_remote_session_permanently() -> TestResult {
         ),
         "t"
       );
-      let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(set.node(1));
+      let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(set.node(1))
+        .await
+        .map_err(|err| message(err.to_string()))?;
       listener
         .poll()
         .await

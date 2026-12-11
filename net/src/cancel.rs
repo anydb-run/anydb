@@ -1,13 +1,19 @@
 //! Cross-core cancellation routing keyed by session identifier.
 //!
 //! Every core owns one segmented MPSC inbox and one [`CancelRegistry`]. A
-//! cancel request may arrive on any core, so the listener routes the request to
-//! the inbox of the core derived from `pid % core_cnt`; that core verifies the
-//! secret in constant time and aborts the matching session through an
-//! [`AbortSource`]. Payload blocks allocate lazily and grow with actual
-//! cancellation traffic, so an idle core pins no per-connection slot memory.
-//! The producer handles are `Send + Sync`, so the router itself never touches a
-//! lock on the hot path.
+//! cancel request may arrive on any core, so the listener decodes the owner
+//! from the fixed-bit-field wire pid and routes the request to that core's
+//! inbox; the core verifies the secret in constant time and aborts the matching
+//! session through an [`AbortSource`]. Payload blocks allocate lazily and grow
+//! with actual cancellation traffic, so an idle core pins no per-connection
+//! slot memory. The producer handles are `Send + Sync`, so the router itself
+//! never touches a lock on the hot path.
+//!
+//! Every wire pid is a positive 31-bit value split into three fixed fields:
+//! the high 12 bits carry the compute node id, the middle 6 bits carry the
+//! worker core index and the low 13 bits carry the node-local allocation
+//! sequence. A receiver decodes `(node_id, core_id)` with plain shifts, so
+//! nodes with different core counts interoperate without any shared width.
 
 use core::{cell::RefCell, hint::black_box};
 use std::rc::Rc;
@@ -44,6 +50,68 @@ pub const CANCEL_KEY_LEN: usize = 16;
 const INLINE_CANCEL_SECRET_LEN: usize = 16;
 /// Attempts made to read the operating-system CSPRNG.
 const CORE_KEY_RNG_ATTEMPT: usize = 8;
+/// Bits of a wire pid carrying the compute node id.
+pub const PID_NODE_BITS: u32 = 12;
+/// Bits of a wire pid carrying the worker core index.
+pub const PID_CORE_BITS: u32 = 6;
+/// Bits of a wire pid carrying the node-local allocation sequence.
+pub const PID_SEQ_BITS: u32 = 13;
+/// Shift of the sequence field inside a wire pid.
+pub const PID_SEQ_SHIFT: u32 = 0;
+/// Shift of the core field inside a wire pid.
+pub const PID_CORE_SHIFT: u32 = PID_SEQ_SHIFT + PID_SEQ_BITS;
+/// Shift of the node field inside a wire pid.
+pub const PID_NODE_SHIFT: u32 = PID_CORE_SHIFT + PID_CORE_BITS;
+/// Mask of the node-id field.
+pub const PID_NODE_MASK: u32 = (1 << PID_NODE_BITS) - 1;
+/// Mask of the core-id field.
+pub const PID_CORE_MASK: u32 = (1 << PID_CORE_BITS) - 1;
+/// Mask of the sequence field.
+pub const PID_SEQ_MASK: u32 = (1 << PID_SEQ_BITS) - 1;
+/// Sequence reserved for a node-wide broadcast pid.
+pub const PID_SEQ_BROADCAST: u32 = 0;
+/// Largest core index one node can address.
+pub const PID_CORE_MAX: usize = PID_CORE_MASK as usize;
+/// Number of cores one node can address.
+pub const PID_CORE_CNT: usize = PID_CORE_MAX + 1;
+
+/// Encodes one wire pid from its node, core and sequence fields.
+#[inline]
+pub const fn encode_pid(node_id: u32, core: usize, seq: u32) -> u32 {
+  ((node_id & PID_NODE_MASK) << PID_NODE_SHIFT)
+    | ((core as u32 & PID_CORE_MASK) << PID_CORE_SHIFT)
+    | (seq & PID_SEQ_MASK)
+}
+
+/// Compute node id encoded in one wire pid.
+#[inline]
+pub const fn pid_node_id(pid: u32) -> u32 {
+  (pid >> PID_NODE_SHIFT) & PID_NODE_MASK
+}
+
+/// Worker core index encoded in one wire pid.
+#[inline]
+pub const fn pid_core(pid: u32) -> usize {
+  ((pid >> PID_CORE_SHIFT) & PID_CORE_MASK) as usize
+}
+
+/// Node-local allocation sequence encoded in one wire pid.
+#[inline]
+pub const fn pid_seq(pid: u32) -> u32 {
+  (pid >> PID_SEQ_SHIFT) & PID_SEQ_MASK
+}
+
+/// Whether `pid` is the reserved node-wide broadcast id of its node.
+#[inline]
+pub const fn pid_is_broadcast(pid: u32) -> bool {
+  (pid & ((1 << PID_NODE_SHIFT) - 1)) == 0
+}
+
+/// Whether `pid` was allocated by the compute node `node_id`.
+#[inline]
+pub const fn is_local_pid(node_id: u32, pid: u32) -> bool {
+  pid != 0 && pid <= i32::MAX as u32 && pid_node_id(pid) == node_id & PID_NODE_MASK
+}
 
 /// Compact keyed MAC of one session cancel secret.
 ///
@@ -254,15 +322,16 @@ impl Drop for CancelPort {
 impl CancelHub {
   /// Builds one inbox per core and returns their receivers.
   ///
-  /// `core_cnt` is clamped to `1..=i32::MAX` so every generated pid fits a
-  /// signed 32-bit wire identifier and maps to a valid core.
+  /// `core_cnt` is clamped to `1..=PID_CORE_CNT`, the widest set of core fields
+  /// a wire pid can carry, so every destination index survives the fixed-bit
+  /// encode.
   ///
   /// The inboxes are leaked on purpose: a routing handle borrows its inbox and
   /// may outlive the hub clone that produced it, while the owning port is moved
   /// to another core. A hub is built once at boot, so the leak is bounded by
   /// the configured core count.
   pub fn new(core_cnt: usize) -> (Self, Vec<CancelPort>) {
-    let core_cnt = core_cnt.clamp(1, i32::MAX as usize);
+    let core_cnt = core_cnt.clamp(1, PID_CORE_CNT);
     let mut tx_li = Vec::with_capacity(core_cnt);
     let mut port_li = Vec::with_capacity(core_cnt);
     for _ in 0..core_cnt {
@@ -283,17 +352,18 @@ impl CancelHub {
     self.core_cnt
   }
 
-  /// Core that owns `pid`.
+  /// Core that owns `pid`, decoded from its fixed core field.
   #[inline]
   pub const fn owner_of(&self, pid: u32) -> usize {
-    (pid as usize) % self.core_cnt
+    pid_core(pid)
   }
 
   /// Pid for session `seq` accepted on `core`.
   ///
-  /// The PostgreSQL `BackendKeyData` process id is a signed 32-bit value, so
-  /// the generated ids stay within `i32::MAX` while keeping `pid % core_cnt`
-  /// equal to the owning core.
+  /// The node field stays zero: a router allocates only the core and sequence
+  /// fields, while the server stamps the compute node id into the same layout.
+  /// Sequence zero is reserved for the node-wide broadcast pid, so a router
+  /// request for it issues the first session sequence instead.
   #[inline]
   pub fn pid_for(&self, core: usize, seq: u32) -> u32 {
     debug_assert!(
@@ -301,22 +371,20 @@ impl CancelHub {
       "core {core} is outside the {} hub cores",
       self.core_cnt
     );
-    let stride = u32::try_from(self.core_cnt).unwrap_or(i32::MAX as u32);
-    let core = u32::try_from(core % self.core_cnt).unwrap_or(0);
-    let round_cnt = (i32::MAX as u32) / stride;
-    if core == 0 {
-      stride * (seq % round_cnt + 1)
-    } else {
-      core + stride * (seq % round_cnt)
-    }
+    let seq = seq & PID_SEQ_MASK;
+    let seq = if seq == PID_SEQ_BROADCAST { 1 } else { seq };
+    encode_pid(0, core, seq)
   }
 
   /// Sends one cancel request to the owning core without blocking.
   ///
-  /// Returns `false` when the destination core has already dropped its port.
+  /// Returns `false` when the destination core has already dropped its port or
+  /// when the pid addresses a core outside this hub.
   #[inline]
   pub fn route(&self, req: &CancelReq) -> bool {
-    let tx = &self.tx_li[self.owner_of(req.pid)];
+    let Some(tx) = self.tx_li.get(pid_core(req.pid)) else {
+      return false;
+    };
     // The inbox lives for the whole process, so a dropped port would otherwise
     // let requests accumulate forever behind a wake ring nobody reads.
     if tx.wake.is_closed() {

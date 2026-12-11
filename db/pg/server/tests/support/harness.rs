@@ -10,6 +10,7 @@ use hio::{net::current_net_core, sync::AbortSource};
 use super::{
   TENANT,
   auth::MockAuth,
+  hook::NoHook,
   repl::{MockOpen, MockRepl},
   session::MockSession,
 };
@@ -46,7 +47,7 @@ pub fn bind(cfg: &ServerCfg, cancel: Option<&CancelCfg>) -> io::Result<Listener>
 /// already the assertion.
 pub async fn serve_one(
   listener: &Listener,
-  mut server: Server<MockSession, MockRepl, MockAuth>,
+  mut server: Server<MockSession, MockRepl, MockAuth, NoHook>,
   sni: Option<&str>,
 ) {
   let Incoming::Conn(conn) = listener.accept().await.expect("accept") else {

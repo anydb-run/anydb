@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb::cluster::EmbedClusterHook;
 use anydb_base::EngineKind;
 use anydb_catalog::CatalogInvalidation;
-use anydb_net::{CancelHub, CancelPort, CancelRegistry, Shutdown};
+use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_CORE_CNT, Shutdown};
 use anydb_pg_server::CancelCfg;
 use anydb_plugin_spi::PluginSet;
 use anydb_usage::{UsageReceiver, channel_pair};
@@ -52,6 +52,16 @@ pub(super) fn worker_server_cnt(pg_enabled: bool, tls_enabled: bool, uds_enabled
   } else {
     0
   }
+}
+
+/// Rejects a listener count the fixed core field of a wire pid cannot address.
+pub(super) fn check_cancel_core_cnt(server_cnt: usize) -> Result<()> {
+  if server_cnt > PID_CORE_CNT {
+    return Err(Error::Server(format!(
+      "{server_cnt} listeners exceed the {PID_CORE_CNT} pid core field"
+    )));
+  }
+  Ok(())
 }
 
 /// Cancel-inbox layout of the whole topology.
@@ -150,6 +160,7 @@ pub(crate) fn topology_until_with_plugin_set(
       .is_some();
   let uds_enabled = pg_enabled && cfg.uds_path().is_some();
   let server_cnt = (worker_cnt * worker_server_cnt(pg_enabled, tls_enabled, uds_enabled)).max(1);
+  check_cancel_core_cnt(server_cnt)?;
   let (hub, port_li) = CancelHub::new(server_cnt);
   let mut plan = CancelPlan {
     hub,
@@ -159,7 +170,6 @@ pub(crate) fn topology_until_with_plugin_set(
     tls_enabled,
     uds_enabled,
   };
-  let cancel_core_cnt = plan.hub.core_cnt();
   // Every worker claims its unique inboxes before the topology starts; the
   // one-slot channel moves that ownership into the worker closure, so a
   // receive handle is never cloned or shared across cores.
@@ -253,15 +263,12 @@ pub(crate) fn topology_until_with_plugin_set(
               // One engine context per worker core, so every listener of this
               // core shares its cancel registry and its notification pipeline.
               let registry = CancelRegistry::new().map_err(|err| Error::Server(err.to_string()))?;
-              // Let cluster listeners decode wire pids allocated by this
-              // node's cancel hub.
-              engine.set_pid_route_core_cnt(cancel_core_cnt);
               // Sibling cores share the node id but are distinct engines, so
               // the notice echo of one core is not suppressed on another.
               engine.set_core_id(local);
               let (net, tls) = if pg_enabled {
-                let net = net_cfg(&worker_cfg, engine.node_id)?;
-                let tls = tls_listener_cfg(&worker_cfg, &net, engine.node_id)?;
+                let net = net_cfg(&worker_cfg, engine.node_id_wire())?;
+                let tls = tls_listener_cfg(&worker_cfg, &net, engine.node_id_wire())?;
                 (Some(net), tls)
               } else {
                 (None, None)
@@ -279,7 +286,7 @@ pub(crate) fn topology_until_with_plugin_set(
                 boot.spawn_admin(
                   worker_cfg.admin_listen,
                   AdminState::new(
-                    boot.snapshot(engine.node_id, 1),
+                    boot.snapshot(engine.node_id_wire(), 1),
                     None,
                     None,
                     Some(stat_rx),

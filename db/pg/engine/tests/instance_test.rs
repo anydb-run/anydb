@@ -429,7 +429,7 @@ fn usage_slice_persists_and_mirrors_into_the_rollup() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let mut instance = support::new_instance(AnyDbConfig::default()).await?;
-    let node_id = u64::from(instance.engine().node_id);
+    let node_id = instance.engine().node_id.get();
     let mut slice = UsageSlice::new(
       EngineKind::Pg,
       node_id,
@@ -497,7 +497,7 @@ fn internal_usage_is_observed_but_not_billed() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let mut instance = support::new_instance(AnyDbConfig::default()).await?;
-    let node_id = u64::from(instance.engine().node_id);
+    let node_id = instance.engine().node_id.get();
     let mut slice = UsageSlice::new(
       EngineKind::Pg,
       node_id,

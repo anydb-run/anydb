@@ -40,6 +40,7 @@ pub type MockServer = Server<
   EmbedSqlSession<MockTiKvClient>,
   PgReplService<EmbedReplBackend<MockTiKvClient, MockCdcFeed, MockCluster>>,
   PgTenantAuth<MockTiKvClient>,
+  MockHook,
 >;
 
 /// Module listener that binds no additional engine.
@@ -93,7 +94,7 @@ pub fn mock_engine(cfg: &anydb::AnyDbConfig) -> anydb::Result<MockEngine> {
 pub async fn new_instance(cfg: anydb::AnyDbConfig) -> anydb::Result<(MockInstance, MockCluster)> {
   let (engine, cluster) = engine_parts(&cfg)?;
   let instance = AnyDbBuilder::new(cfg)
-    .build_with_engine(engine, Tso::ZERO, Some(Rc::new(cluster.clone())))
+    .build_with_engine(engine, Tso::ZERO, Rc::new(cluster.clone()))
     .await?;
   Ok((instance, cluster))
 }
@@ -118,7 +119,8 @@ pub fn clone_node(
 ) -> anydb::Result<MockEngine> {
   let wake = Rc::new(MeshLockWake::new()?);
   let mut node = EngineCtx::from_backend_with_wake(engine.backend.clone(), cfg, node_id, wake)?;
-  node.node_id = node_id;
+  node.node_id = anydb_base::NodeId::new(u64::from(node_id))
+    .ok_or_else(|| Error::Config(String::from("node id must be non-zero")))?;
   node.set_core_id(0);
   Ok(node)
 }

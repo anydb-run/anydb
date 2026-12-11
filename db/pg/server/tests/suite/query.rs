@@ -7,6 +7,7 @@ use support::{
   auth::MockAuth,
   client::Client,
   harness::{bind, cfg, serve_one},
+  hook::NoHook,
   wire::{
     bind_frame, close_frame, describe_frame, error_response, execute_frame, expect_command,
     expect_ready, expect_tag, expect_value, flush_frame, parse_frame, sync_frame, tx_status,
@@ -20,7 +21,7 @@ async fn multi_statement_stops_on_error_and_encodes_field_li() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -71,7 +72,7 @@ async fn extended_pipeline_completes_in_order() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -106,7 +107,7 @@ async fn extended_error_skips_until_sync() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -149,7 +150,7 @@ async fn portal_suspends_at_max_row() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -189,7 +190,7 @@ async fn close_and_guc_command() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -259,7 +260,7 @@ async fn set_transaction_snapshot_requires_a_transaction() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -301,7 +302,7 @@ async fn empty_query_response() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -322,7 +323,7 @@ async fn comment_only_query_emits_empty_response() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -356,7 +357,7 @@ async fn failed_transaction_rejects_server_guc_with_25p02() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -414,7 +415,7 @@ async fn extended_set_syncs_the_server_guc_state() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -515,7 +516,7 @@ async fn pipeline_sync_commits_clean_series_and_rolls_back_failed_series() {
   let open = ProbeOpen {
     probe: Rc::clone(&probe),
   };
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_stop = stop.clone();
   let server_task = async move {
     server
@@ -578,7 +579,7 @@ async fn pipeline_error_marks_an_explicit_block_failed() {
   let open = ProbeOpen {
     probe: Rc::clone(&probe),
   };
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_stop = stop.clone();
   let server_task = async move {
     server
@@ -629,7 +630,7 @@ async fn unexpected_frame_marks_an_explicit_block_failed() {
   let open = ProbeOpen {
     probe: Rc::clone(&probe),
   };
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_stop = stop.clone();
   let server_task = async move {
     server

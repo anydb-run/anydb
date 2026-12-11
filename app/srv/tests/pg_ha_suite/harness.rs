@@ -106,7 +106,8 @@ pub(crate) async fn start_cluster() -> Result<HaCluster, String> {
 pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluster, String> {
   let cfg = AnyDbConfig::default();
   let (mut node_a, cluster) = engine_parts(&cfg).map_err(err_str)?;
-  node_a.node_id = NODE_A;
+  node_a.node_id = anydb_base::NodeId::new(u64::from(NODE_A))
+    .ok_or_else(|| String::from("node id must be non-zero"))?;
   node_a.set_core_id(0);
   let engine_a = Rc::new(node_a);
   let (tenant, db, mut role) = engine_a
@@ -154,9 +155,8 @@ async fn start_peer(
   let addr = listener.tcp_addr().map_err(err_str)?;
   let stop = Shutdown::new();
   let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(TENANT)).map_err(err_str)?;
-  let server = MockServer::new(server_cfg, auth, None)
-    .map_err(err_str)?
-    .with_cluster_hook(hook(Rc::clone(&engine)));
+  let server =
+    MockServer::new(server_cfg, auth, None, hook(Rc::clone(&engine))).map_err(err_str)?;
   let opener = opener(Rc::clone(&engine), cluster);
   let server_stop = stop.clone();
   spawn_local(async move {

@@ -220,11 +220,6 @@ impl<B: KvClient> EngineCtx<B> {
     self.sequence_runtime().apply_setval(req, budget).await
   }
 
-  /// Records the cancel-hub width used by this node's server-allocated pids.
-  pub fn set_pid_route_core_cnt(&self, core_cnt: usize) {
-    self.pid_route_core_cnt.set(core_cnt);
-  }
-
   /// Records the worker core index of this engine inside its compute node.
   pub fn set_core_id(&self, core_id: usize) {
     self.core_id.set(core_id);
@@ -232,17 +227,11 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Whether the wire `pid` was allocated by the server core `core`.
   ///
-  /// Without cancel routing every embedded pid belongs to this core. With a
-  /// routed hub, the pid stores its owner in `pid % core_cnt`, so a listener
-  /// claims only the cancel rows of its own listener core.
+  /// The frozen pid layout stores the owning core in its own bit field, so a
+  /// listener claims only the cancel rows of its own listener core regardless
+  /// of the hub width of any node.
   pub(crate) fn owns_wire_pid(&self, core: usize, pid: u32) -> bool {
-    let core_cnt = self.pid_route_core_cnt.get();
-    if core_cnt <= 1 {
-      return true;
-    }
-    pid_core(core_cnt, pid)
-      .and_then(|owner| usize::try_from(owner).ok())
-      .is_some_and(|owner| owner == core)
+    pid_core(pid) == core
   }
 
   /// Cancel token of the local backend `pid`, when it is still registered.

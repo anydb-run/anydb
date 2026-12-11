@@ -15,6 +15,7 @@ use support::{
   auth::MockAuth,
   client::Client,
   harness::{cfg, serve_one},
+  hook::NoHook,
   repl::MockOpen,
 };
 
@@ -90,7 +91,7 @@ async fn allow_mode_upgrades_ssl_request_and_routes_by_sni() {
   };
   let listener = bind_tls(&config, &material);
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, Some(HOST)).await };
   let root = client_cfg(&material);
   let client = async move {
@@ -122,7 +123,7 @@ async fn direct_tls_client_hello_is_accepted() {
   };
   let listener = bind_tls(&config, &material);
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, Some(HOST)).await };
   let root = client_cfg(&material);
   let client = async move {
@@ -154,7 +155,7 @@ async fn disabled_mode_declines_ssl_and_stays_plaintext() {
   };
   let listener = support::harness::bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
-  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
@@ -181,7 +182,7 @@ async fn listener_loop_routes_tls_sni_over_options_tenant() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   // Full `Server::run` loop, not the single-connection helper: this exercises
   // the `handle_incoming` path that must forward the SNI captured by `pg/net`.
   let server_task = async move {
@@ -237,7 +238,7 @@ async fn userspace_tls_idle_wake_preserves_the_frame_stream() {
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server_task = async move {
     server
       .run(listener, server_stop, MockOpen)
