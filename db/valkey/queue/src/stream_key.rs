@@ -5,8 +5,8 @@
 //! every name length prefixed so that one name can never be a byte prefix of
 //! another and every range sweep stays inside the rows it addresses.
 
-use anydb_base::{DatabaseId, TenantId};
-use anydb_valkey_store::{ByteRange, SubTag, hash_data_end, sub_key};
+use anydb_base::TenantId;
+use anydb_valkey_store::{ByteRange, PhysDb, SubTag, hash_data_end, sub_key};
 
 use crate::{
   error::{Error, Result},
@@ -25,39 +25,34 @@ pub(crate) const GROUP_PEL_TAG: u8 = b'P';
 pub(crate) const GROUP_CONSUMER_PEL_TAG: u8 = b'U';
 
 /// Ordered data key of one stream entry.
-pub(crate) fn entry_key(
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  version: u64,
-  id: StreamId,
-) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Data, &encode_id(id))
+pub(crate) fn entry_key(tenant_id: TenantId, phys: PhysDb, version: u64, id: StreamId) -> Vec<u8> {
+  sub_key(tenant_id, phys, version, SubTag::Data, &encode_id(id))
 }
 
 /// Inclusive start of every entry row of one version.
-pub(crate) fn entry_low(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Data, b"")
+pub(crate) fn entry_low(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, phys, version, SubTag::Data, b"")
 }
 
 /// Exclusive end of every entry row of one version.
-pub(crate) fn entry_high(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  hash_data_end(tenant_id, db_id, version)
+pub(crate) fn entry_high(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  hash_data_end(tenant_id, phys, version)
 }
 
 /// Inclusive lower key of one range endpoint.
 pub(crate) fn bound_low(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   bound: IdBound,
 ) -> Vec<u8> {
   match bound {
-    IdBound::Minus => entry_low(tenant_id, db_id, version),
-    IdBound::Plus => entry_high(tenant_id, db_id, version),
-    IdBound::Included(id) => entry_key(tenant_id, db_id, version, id),
+    IdBound::Minus => entry_low(tenant_id, phys, version),
+    IdBound::Plus => entry_high(tenant_id, phys, version),
+    IdBound::Included(id) => entry_key(tenant_id, phys, version, id),
     IdBound::Excluded(id) => match id.succ() {
-      Some(next) => entry_key(tenant_id, db_id, version, next),
-      None => entry_high(tenant_id, db_id, version),
+      Some(next) => entry_key(tenant_id, phys, version, next),
+      None => entry_high(tenant_id, phys, version),
     },
   }
 }
@@ -65,43 +60,43 @@ pub(crate) fn bound_low(
 /// Exclusive upper key of one range endpoint.
 pub(crate) fn bound_high(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   bound: IdBound,
 ) -> Vec<u8> {
   match bound {
-    IdBound::Minus => entry_low(tenant_id, db_id, version),
-    IdBound::Plus => entry_high(tenant_id, db_id, version),
+    IdBound::Minus => entry_low(tenant_id, phys, version),
+    IdBound::Plus => entry_high(tenant_id, phys, version),
     IdBound::Included(id) => match id.succ() {
-      Some(next) => entry_key(tenant_id, db_id, version, next),
-      None => entry_high(tenant_id, db_id, version),
+      Some(next) => entry_key(tenant_id, phys, version, next),
+      None => entry_high(tenant_id, phys, version),
     },
-    IdBound::Excluded(id) => entry_key(tenant_id, db_id, version, id),
+    IdBound::Excluded(id) => entry_key(tenant_id, phys, version, id),
   }
 }
 
 /// Group metadata key of one group.
 pub(crate) fn group_meta_key(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   group: &[u8],
 ) -> Result<Vec<u8>> {
   let payload = group_payload(GROUP_META_TAG, group)?;
-  Ok(sub_key(tenant_id, db_id, version, SubTag::Group, &payload))
+  Ok(sub_key(tenant_id, phys, version, SubTag::Group, &payload))
 }
 
 /// Inclusive and exclusive bounds of every group metadata row.
 pub(crate) fn group_meta_range(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
 ) -> (Vec<u8>, Vec<u8>) {
   (
-    sub_key(tenant_id, db_id, version, SubTag::Group, &[GROUP_META_TAG]),
+    sub_key(tenant_id, phys, version, SubTag::Group, &[GROUP_META_TAG]),
     sub_key(
       tenant_id,
-      db_id,
+      phys,
       version,
       SubTag::Group,
       &[GROUP_META_END_TAG],
@@ -112,35 +107,35 @@ pub(crate) fn group_meta_range(
 /// Prefix shared by every consumer metadata row of one group.
 pub(crate) fn consumer_prefix(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   group: &[u8],
 ) -> Result<Vec<u8>> {
   let payload = group_payload(GROUP_CONSUMER_TAG, group)?;
-  Ok(sub_key(tenant_id, db_id, version, SubTag::Group, &payload))
+  Ok(sub_key(tenant_id, phys, version, SubTag::Group, &payload))
 }
 
 /// Metadata key of one consumer.
 pub(crate) fn consumer_key(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   group: &[u8],
   consumer: &[u8],
 ) -> Result<Vec<u8>> {
   let mut payload = group_payload(GROUP_CONSUMER_TAG, group)?;
   push_name(&mut payload, consumer)?;
-  Ok(sub_key(tenant_id, db_id, version, SubTag::Group, &payload))
+  Ok(sub_key(tenant_id, phys, version, SubTag::Group, &payload))
 }
 
 /// Inclusive and exclusive bounds of every consumer row of one group.
 pub(crate) fn consumer_range(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   group: &[u8],
 ) -> Result<ByteRange> {
-  let begin = consumer_prefix(tenant_id, db_id, version, group)?;
+  let begin = consumer_prefix(tenant_id, phys, version, group)?;
   let end = prefix_end(&begin);
   Ok((begin, end))
 }
@@ -148,26 +143,26 @@ pub(crate) fn consumer_range(
 /// Group-wide pending row key of one identifier.
 pub(crate) fn pel_key(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   group: &[u8],
   id: StreamId,
 ) -> Result<Vec<u8>> {
   let mut payload = group_payload(GROUP_PEL_TAG, group)?;
   payload.extend_from_slice(&encode_id(id));
-  Ok(sub_key(tenant_id, db_id, version, SubTag::Group, &payload))
+  Ok(sub_key(tenant_id, phys, version, SubTag::Group, &payload))
 }
 
 /// Inclusive and exclusive bounds of every group-wide pending row.
 pub(crate) fn pel_range(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   group: &[u8],
 ) -> Result<ByteRange> {
   let begin = sub_key(
     tenant_id,
-    db_id,
+    phys,
     version,
     SubTag::Group,
     &group_payload(GROUP_PEL_TAG, group)?,
@@ -179,7 +174,7 @@ pub(crate) fn pel_range(
 /// Consumer-scoped pending index key of one identifier.
 pub(crate) fn consumer_pel_key(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   group: &[u8],
   consumer: &[u8],
@@ -188,14 +183,14 @@ pub(crate) fn consumer_pel_key(
   let mut payload = group_payload(GROUP_CONSUMER_PEL_TAG, group)?;
   push_name(&mut payload, consumer)?;
   payload.extend_from_slice(&encode_id(id));
-  Ok(sub_key(tenant_id, db_id, version, SubTag::Group, &payload))
+  Ok(sub_key(tenant_id, phys, version, SubTag::Group, &payload))
 }
 
 /// Inclusive and exclusive bounds of one consumer pending index, optionally
 /// starting after one identifier.
 pub(crate) fn consumer_pel_range_for(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   group: &[u8],
   consumer: Option<(&[u8], StreamId)>,
@@ -204,7 +199,7 @@ pub(crate) fn consumer_pel_range_for(
   match consumer {
     Some((name, after)) => {
       push_name(&mut payload, name)?;
-      let begin = sub_key(tenant_id, db_id, version, SubTag::Group, &payload);
+      let begin = sub_key(tenant_id, phys, version, SubTag::Group, &payload);
       let end = prefix_end(&begin);
       let next = match after.succ() {
         Some(next) => next,
@@ -212,12 +207,12 @@ pub(crate) fn consumer_pel_range_for(
       };
       payload.extend_from_slice(&encode_id(next));
       Ok((
-        sub_key(tenant_id, db_id, version, SubTag::Group, &payload),
+        sub_key(tenant_id, phys, version, SubTag::Group, &payload),
         end,
       ))
     }
     None => {
-      let begin = sub_key(tenant_id, db_id, version, SubTag::Group, &payload);
+      let begin = sub_key(tenant_id, phys, version, SubTag::Group, &payload);
       let end = prefix_end(&begin);
       Ok((begin, end))
     }

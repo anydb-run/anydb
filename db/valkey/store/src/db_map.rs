@@ -24,6 +24,19 @@ use crate::{
 /// Attempts of one identity map row write before reporting a conflict.
 const DB_MAP_RECORD_RETRY: u32 = 8;
 
+/// Expected persistent map binding of one write transaction.
+///
+/// A user write stages a shared lock on the named `SYS_VALKEY_DB_MAP` row, so a
+/// concurrent rotation conflicts at prewrite instead of committing into a
+/// physical range that is already unreachable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbFence {
+  /// Logical database the row belongs to.
+  pub logical_db_id: u64,
+  /// Binding this engine expects the row to carry.
+  pub entry: DbMapEntry,
+}
+
 /// Tenant plus logical database identifier of one cached map entry.
 type DbMapId = (TenantId, u64);
 /// Resolved entries of one core.

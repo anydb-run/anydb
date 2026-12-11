@@ -545,17 +545,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     view: &View<'_, B>,
     version: u64,
   ) -> Result<Vec<ZBctAnchor>> {
-    let prefix = zset_bct_row_prefix(self.tenant_id, self.phys_db_id.get(), version);
+    let prefix = zset_bct_row_prefix(self.tenant_id, self.phys_db.get(), version);
     let start = zset_bct_prefix(
       self.tenant_id,
-      self.phys_db_id.get(),
+      self.phys_db.get(),
       version,
       ZSET_BCT_LEVEL_LEAF,
       0,
     );
     let end = zset_bct_level_end(
       self.tenant_id,
-      self.phys_db_id.get(),
+      self.phys_db.get(),
       version,
       ZSET_BCT_LEVEL_LEAF,
     );
@@ -596,7 +596,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let key = zset_bct_key(
       self.tenant_id,
-      self.phys_db_id.get(),
+      self.phys_db.get(),
       version,
       ZSET_BCT_LEVEL_LEAF,
       start,
@@ -609,7 +609,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   fn zset_bct_delete_anchor(&self, version: u64, start: u64, mutation_li: &mut Vec<MutationEntry>) {
     let key = zset_bct_key(
       self.tenant_id,
-      self.phys_db_id.get(),
+      self.phys_db.get(),
       version,
       ZSET_BCT_LEVEL_LEAF,
       start,

@@ -17,8 +17,8 @@ use anydb_cdc::{WatchEvent, WatchKind};
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 pub(crate) use anydb_valkey_store::View;
 use anydb_valkey_store::{
-  Error as StoreError, SubTag, TxnHook, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType,
-  counter_slot_key, hash_data_end, sub_key,
+  DbMapEntry, Error as StoreError, PhysDb, SubTag, TxnHook, ValkeyKeyspace, ValkeyMeta,
+  ValkeyStore, ValkeyType, counter_slot_key, hash_data_end, sub_key,
 };
 use hio::RemoteWake;
 use hio_sync::AbortToken;
@@ -154,11 +154,25 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     self.store.tenant_id()
   }
 
-  /// Database bound to this engine.
+  /// Logical database selected by the client.
   #[inline]
   #[must_use]
   pub fn db_id(&self) -> DatabaseId {
     self.store.db_id()
+  }
+
+  /// Physical database currently backing the logical one.
+  #[inline]
+  #[must_use]
+  pub fn phys_db(&self) -> PhysDb {
+    self.store.phys_db()
+  }
+
+  /// Binds the resolved `SYS_VALKEY_DB_MAP` entry of the logical database.
+  #[must_use]
+  pub fn with_db_map(mut self, entry: DbMapEntry) -> Self {
+    self.store = self.store.with_db_map(entry);
+    self
   }
 
   /// Keyspace bound to this engine.
@@ -199,19 +213,19 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// Logical start of the data rows of one version.
   #[inline]
   pub(crate) fn data_start(&self, version: u64) -> Vec<u8> {
-    sub_key(self.tenant_id(), self.db_id(), version, SubTag::Data, b"")
+    sub_key(self.tenant_id(), self.phys_db(), version, SubTag::Data, b"")
   }
 
   /// Logical end of every data row of one version.
   #[inline]
   pub(crate) fn data_end(&self, version: u64) -> Vec<u8> {
-    hash_data_end(self.tenant_id(), self.db_id(), version)
+    hash_data_end(self.tenant_id(), self.phys_db(), version)
   }
 
   /// Logical key of one counter shard.
   #[inline]
   pub(crate) fn counter_key(&self, version: u64, slot: u8) -> Vec<u8> {
-    counter_slot_key(self.tenant_id(), self.db_id(), version, slot)
+    counter_slot_key(self.tenant_id(), self.phys_db(), version, slot)
   }
 
   /// Queues the external rows of one replaced version for background cleanup.

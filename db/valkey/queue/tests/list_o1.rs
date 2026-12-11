@@ -4,8 +4,8 @@ use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{QueueCfg, ValkeyQueue, chunk_key};
 use anydb_valkey_store::{
-  LIST_ENC_CHUNKED, LIST_ENC_INLINE, STRING_CHUNK_BYTES, ValkeyKeyspace, ValkeyMeta, ValkeyStore,
-  decode_meta, meta_key,
+  LIST_ENC_CHUNKED, LIST_ENC_INLINE, PhysDb, STRING_CHUNK_BYTES, ValkeyKeyspace, ValkeyMeta,
+  ValkeyStore, decode_meta, meta_key,
 };
 use hio::{MockRuntime, yield_now};
 
@@ -32,6 +32,10 @@ fn tenant() -> TenantId {
 
 fn db() -> DatabaseId {
   DatabaseId::new(2)
+}
+
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
 }
 
 struct Fixture {
@@ -69,7 +73,7 @@ fn setup() -> Fixture {
 }
 
 fn meta_of(fixture: &Fixture, key: &[u8]) -> Option<ValkeyMeta> {
-  let physical = fixture.keyspace.pack(&meta_key(tenant(), db(), key));
+  let physical = fixture.keyspace.pack(&meta_key(tenant(), phys(), key));
   fixture
     .cluster
     .get_value(&physical, fixture.cluster.tso_one())
@@ -77,7 +81,7 @@ fn meta_of(fixture: &Fixture, key: &[u8]) -> Option<ValkeyMeta> {
 }
 
 fn chunk_value(fixture: &Fixture, version: u64, seq: i64) -> Option<Vec<u8>> {
-  let physical = chunk_key(&fixture.keyspace, tenant(), db(), version, seq);
+  let physical = chunk_key(&fixture.keyspace, tenant(), phys(), version, seq);
   fixture
     .cluster
     .get_value(&physical, fixture.cluster.tso_one())

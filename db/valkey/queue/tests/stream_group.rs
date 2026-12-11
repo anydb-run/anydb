@@ -12,7 +12,7 @@ use anydb_valkey_queue::{
   AddId, Error, GroupReadId, GroupStart, IdBound, PendingRangeCfg, QueueCfg, StreamId, ValkeyQueue,
   XAddCfg, XAutoClaimCfg, XClaimCfg, XReadGroupCfg,
 };
-use anydb_valkey_store::{ValkeyKeyspace, gc_queue_end, gc_queue_prefix, meta_key};
+use anydb_valkey_store::{PhysDb, ValkeyKeyspace, gc_queue_end, gc_queue_prefix, meta_key};
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -42,6 +42,10 @@ fn tenant() -> TenantId {
 
 fn db() -> DatabaseId {
   DatabaseId::new(2)
+}
+
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
 }
 
 struct Fixture {
@@ -664,7 +668,7 @@ fn del_conflicts_with_in_flight_group_writes() {
   block_on(queue.xgroup_create(b"s", b"g", GroupStart::Id(StreamId::ZERO), false, None)).unwrap();
   assert_eq!(read_new(queue, b"s", "g", "c1").len(), 1);
   add(queue, b"s", 2);
-  let meta = meta_key(tenant(), db(), b"s");
+  let meta = meta_key(tenant(), phys(), b"s");
 
   // An in-flight DEL already locked the metadata row but has not committed.
   let mut del_txn = optimistic_txn(&fixture);
@@ -715,8 +719,8 @@ fn group_destroy_is_o1_and_enqueues_gc_reclaim() {
   // Destroying a group only deletes its metadata row and enqueues one version;
   // it never sweeps the pending list, so no scan is issued.
   assert_eq!(fixture.cluster.scan_call_cnt(), before);
-  let begin = fixture.keyspace.pack(&gc_queue_prefix(tenant(), db()));
-  let end = fixture.keyspace.pack(&gc_queue_end(tenant(), db()));
+  let begin = fixture.keyspace.pack(&gc_queue_prefix(tenant(), phys()));
+  let end = fixture.keyspace.pack(&gc_queue_end(tenant(), phys()));
   let gc_li = fixture
     .cluster
     .scan_range(&begin, &end, fixture.cluster.tso_one(), 16);

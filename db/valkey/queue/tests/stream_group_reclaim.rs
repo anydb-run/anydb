@@ -12,7 +12,7 @@ use anydb_valkey_queue::{
   ValkeyQueue, XAddCfg, XAutoClaimCfg, XReadCfg, XReadGroupCfg,
 };
 use anydb_valkey_store::{
-  GcTask, SetCfg, ValkeyKeyspace, ValkeyStore, gc_queue_end, gc_queue_prefix, version_end,
+  GcTask, PhysDb, SetCfg, ValkeyKeyspace, ValkeyStore, gc_queue_end, gc_queue_prefix, version_end,
   version_start,
 };
 
@@ -44,6 +44,10 @@ fn tenant() -> TenantId {
 
 fn db() -> DatabaseId {
   DatabaseId::new(2)
+}
+
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
 }
 
 struct Fixture {
@@ -82,8 +86,8 @@ fn store_for(fixture: &Fixture) -> ValkeyStore<MockTiKvClient> {
 }
 
 fn gc_task_li(fixture: &Fixture) -> Vec<GcTask> {
-  let begin = fixture.keyspace.pack(&gc_queue_prefix(tenant(), db()));
-  let end = fixture.keyspace.pack(&gc_queue_end(tenant(), db()));
+  let begin = fixture.keyspace.pack(&gc_queue_prefix(tenant(), phys()));
+  let end = fixture.keyspace.pack(&gc_queue_end(tenant(), phys()));
   fixture
     .cluster
     .scan_range(&begin, &end, fixture.cluster.tso_one(), 64)
@@ -95,8 +99,10 @@ fn gc_task_li(fixture: &Fixture) -> Vec<GcTask> {
 fn version_row_cnt(fixture: &Fixture, version: u64) -> usize {
   let begin = fixture
     .keyspace
-    .pack(&version_start(tenant(), db(), version));
-  let end = fixture.keyspace.pack(&version_end(tenant(), db(), version));
+    .pack(&version_start(tenant(), phys(), version));
+  let end = fixture
+    .keyspace
+    .pack(&version_end(tenant(), phys(), version));
   fixture
     .cluster
     .scan_range(&begin, &end, fixture.cluster.tso_one(), 256)

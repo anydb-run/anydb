@@ -26,6 +26,9 @@ mod bitmap_op;
 mod container;
 mod container_copy;
 mod container_expire;
+mod container_move;
+mod container_rotate;
+mod container_stream;
 mod counter;
 mod db_map;
 mod error;
@@ -48,6 +51,7 @@ mod key;
 mod keyspace;
 mod meta;
 mod number;
+mod phys_db;
 mod rand;
 mod set;
 mod set_algebra;
@@ -56,6 +60,7 @@ mod set_scan;
 mod store;
 mod store_ctx;
 mod store_mutation;
+mod stream_version;
 mod string;
 mod string_chunk;
 mod string_read;
@@ -75,12 +80,13 @@ pub use bitmap::{
   BITMAP_MAX_BITS, BitFieldOffset, BitFieldOp, BitFieldType, BitOp, BitOverflow, BitUnit,
 };
 pub use container::{ExpireCond, ScanCfg, ScanCursor, ScanPage};
-pub use container_copy::MoveCfg;
+pub use container_move::MoveCfg;
+pub use container_rotate::{DbKeyStat, DbRotation};
 pub use counter::{
   ADAPTIVE_COUNTER_SHARD_CNT, ADAPTIVE_COUNTER_SPLIT_THRESHOLD, AdaptiveCounter, CounterDelta,
   CounterPlan, CounterShardKey, ONE_PC_MAX_MUTATION_CNT,
 };
-pub use db_map::DbMapCache;
+pub use db_map::{DbFence, DbMapCache};
 pub use error::{Error, Result};
 pub use gc::{GC_TASK_LEN, GcDrain, GcTask};
 pub use geo::{
@@ -105,9 +111,9 @@ pub use key::{
   SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC, SYS_VALKEY_GC_END,
   SYS_VALKEY_PREFIX_LI, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT,
   SYS_VALKEY_SCRIPT_END, SubTag, ValkeyType, chunk_key, counter_shard_key, counter_shard_of,
-  counter_slot_key, db_end, db_prefix, gc_key, gc_queue_end, gc_queue_prefix, hash_data_end,
-  hash_data_start, hash_field_key, hash_index_key, hash_index_start, key_hash8, meta_db_end,
-  meta_db_prefix, meta_key, parse_db_id_from_user_key, parse_meta_key, parse_user_key_scope,
+  counter_slot_key, db_end, db_prefix, gc_key, gc_queue_prefix, hash_data_end, hash_data_start,
+  hash_field_key, hash_index_key, hash_index_start, key_hash8, meta_db_end, meta_db_prefix,
+  meta_key, parse_gc_key, parse_meta_key, parse_phys_db_from_user_key, parse_user_key_scope,
   parse_version_key, set_data_end, set_data_key, set_data_start, set_index_end, set_index_key,
   set_index_seek_key, set_index_start, sub_key, tenant_end, tenant_prefix, version_end,
   version_start,
@@ -117,6 +123,7 @@ pub use meta::{
   BCT_ENABLED_FLAG, ENCODING_MASK, STRING_ENC_INT64, STRING_INT64_BYTES, ValkeyMeta, decode_meta,
   encode_meta,
 };
+pub use phys_db::{DbSpace, PhysDb};
 pub use set::{SET_ENC_EXTERNAL, SET_ENC_INLINE, set_inline_decode};
 pub use set_algebra::SET_BATCH_MAX;
 pub use set_scan::{
@@ -124,11 +131,13 @@ pub use set_scan::{
 };
 pub use store::{ValkeyStore, View, int64_value};
 pub use store_ctx::{DEFERRED_EXPIRE_MAX, ExpiredEntry, ExpiredList, MetaLoad};
+pub use stream_version::{StreamVersionPlan, consumer_meta_version, group_meta_version_li};
 pub use string::{Expire, GetExOpt, SetCfg, SetOutcome};
 pub use system_key::{
-  DbMapEntry, PUBSUB_RETENTION_MS, PubSubKeyParts, SHA1_LEN, db_map_decode, db_map_encode,
-  db_map_key, func_key, func_prefix, parse_db_map_key, parse_pubsub_key, pubsub_end,
-  pubsub_expired, pubsub_key, pubsub_key_ts, pubsub_prefix, script_key, system_key_tenant,
+  DB_MAP_VALUE_LEN, DbMapEntry, PUBSUB_RETENTION_MS, PubSubKeyParts, SHA1_LEN, TenantKeyHead,
+  db_map_decode, db_map_encode, db_map_key, db_map_tenant_range, func_key, func_prefix,
+  gc_queue_end, gc_tenant_range, parse_db_map_key, parse_pubsub_key, pubsub_end, pubsub_expired,
+  pubsub_key, pubsub_key_ts, pubsub_prefix, script_key, system_key_tenant,
 };
 pub use zset::{
   ZAddCfg, ZAddOutcome, ZAggregate, ZItem, ZLexBound, ZRandMember, ZRangeBy, ZRangeCfg,

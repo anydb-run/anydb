@@ -7,7 +7,7 @@
 //! to 64 independent shard rows; every later increment then touches exactly one
 //! shard and accumulates onto the value read in the same snapshot.
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::TenantId;
 use anydb_kv::{KvClient, MutationEntry};
 use ihash::{HashMap, hash64};
 use zerocopy::{
@@ -17,6 +17,7 @@ use zerocopy::{
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore,
   key::{COUNTER_SHARD_CNT, counter_slot_key},
+  phys_db::PhysDb,
   store::View,
 };
 
@@ -223,7 +224,7 @@ impl AdaptiveCounter {
   /// onto its latest value instead of overwriting each other.
   pub fn push_mutation_li(
     &self,
-    scope: (TenantId, DatabaseId, u64),
+    scope: (TenantId, PhysDb, u64),
     plan: CounterPlan,
     shard_li: &mut [i64],
     mutation_li: &mut Vec<MutationEntry>,
@@ -260,7 +261,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     version: u64,
   ) -> Result<Vec<i64>> {
     let key_li: Vec<Vec<u8>> = (0..SHARD_CNT)
-      .map(|slot| counter_slot_key(self.tenant_id, self.phys_db_id.get(), version, slot as u8))
+      .map(|slot| counter_slot_key(self.tenant_id, self.phys_db.get(), version, slot as u8))
       .collect();
     let value_li = self.view_get_li(view, key_li).await?;
     let mut out = Vec::with_capacity(SHARD_CNT);
@@ -326,7 +327,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     for (slot, delta) in delta_by_slot {
       let plan = counter.apply_slot(*slot, *delta)?;
       counter.push_mutation_li(
-        (self.tenant_id, self.phys_db_id.get(), meta.version),
+        (self.tenant_id, self.phys_db.get(), meta.version),
         plan,
         &mut shard_li,
         mutation_li,
@@ -348,7 +349,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 }
 
 fn push_shard(
-  scope: (TenantId, DatabaseId, u64),
+  scope: (TenantId, PhysDb, u64),
   slot: u8,
   delta: i64,
   shard_li: &mut [i64],
@@ -376,13 +377,13 @@ fn push_shard(
 /// mutation per row lets the last accumulated value win without sending a
 /// duplicate key to the transaction buffer.
 fn push_slot(
-  scope: (TenantId, DatabaseId, u64),
+  scope: (TenantId, PhysDb, u64),
   slot: u8,
   value: i64,
   mutation_li: &mut Vec<MutationEntry>,
 ) {
-  let (tenant_id, db_id, version) = scope;
-  let key = counter_slot_key(tenant_id, db_id, version, slot);
+  let (tenant_id, phys, version) = scope;
+  let key = counter_slot_key(tenant_id, phys, version, slot);
   let encoded = CounterDelta::encode(value);
   match mutation_li.iter_mut().find(|entry| entry.key == key) {
     Some(entry) => entry.value = encoded.to_vec(),

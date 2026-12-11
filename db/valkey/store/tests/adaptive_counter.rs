@@ -3,9 +3,9 @@ use core::{cell::Cell, future::Future, slice};
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  COUNTER_SHARD_CNT, CounterDelta, KeyValue, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType,
-  ZAddCfg, ZItem, counter_shard_of, counter_slot_key, decode_meta, encode_meta, hash_meta_empty,
-  meta_key, zset_meta_empty,
+  COUNTER_SHARD_CNT, CounterDelta, KeyValue, PhysDb, ValkeyKeyspace, ValkeyMeta, ValkeyStore,
+  ValkeyType, ZAddCfg, ZItem, counter_shard_of, counter_slot_key, decode_meta, encode_meta,
+  hash_meta_empty, meta_key, zset_meta_empty,
 };
 use hio::MockRuntime;
 
@@ -35,6 +35,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 struct Fixture {
   store: ValkeyStore<MockTiKvClient>,
   cluster: MockCluster,
@@ -58,7 +62,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -68,7 +72,7 @@ impl Fixture {
   fn shard(&self, version: u64, slot: u8) -> i64 {
     let physical = self
       .keyspace
-      .pack(&counter_slot_key(tenant(), db(), version, slot));
+      .pack(&counter_slot_key(tenant(), phys(), version, slot));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -94,14 +98,14 @@ impl Fixture {
       _ => Vec::new(),
     };
     let mut write_li = vec![(
-      self.keyspace.pack(&meta_key(tenant(), db(), key)),
+      self.keyspace.pack(&meta_key(tenant(), phys(), key)),
       Some(encode_meta(&meta).unwrap()),
     )];
     for (slot, value) in shard_li {
       write_li.push((
         self
           .keyspace
-          .pack(&counter_slot_key(tenant(), db(), version, *slot)),
+          .pack(&counter_slot_key(tenant(), phys(), version, *slot)),
         Some(value.to_be_bytes().to_vec()),
       ));
     }

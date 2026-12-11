@@ -1,6 +1,6 @@
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::TenantId;
 use anydb_valkey_store::{
-  SubTag, ZSET_BCT_LEVEL_LEAF, zset_bct_key, zset_data_end, zset_data_key, zset_data_start,
+  PhysDb, SubTag, ZSET_BCT_LEVEL_LEAF, zset_bct_key, zset_data_end, zset_data_key, zset_data_start,
   zset_index_end, zset_index_key, zset_index_start, zset_sortable_decode, zset_sortable_encode,
 };
 
@@ -8,8 +8,8 @@ fn tenant() -> TenantId {
   TenantId::new(5)
 }
 
-fn db() -> DatabaseId {
-  DatabaseId::new(7)
+fn db() -> PhysDb {
+  PhysDb::identity(7)
 }
 
 fn version() -> u64 {
@@ -66,16 +66,17 @@ fn score_and_member_rows_share_the_versioned_layout() {
   let data = zset_data_key(tenant(), db(), version(), b"member");
   assert_eq!(data[0], b'v');
   assert_eq!(&data[1..9], &5_u64.to_be_bytes());
-  assert_eq!(&data[9..17], &7_u64.to_be_bytes());
-  assert_eq!(data[17], b'V');
-  assert_eq!(&data[18..26], &version().to_be_bytes());
-  assert_eq!(data[26], SubTag::Data.tag());
-  assert_eq!(&data[27..], b"member");
+  assert_eq!(data[9], 0);
+  assert_eq!(&data[10..18], &7_u64.to_be_bytes());
+  assert_eq!(data[18], b'V');
+  assert_eq!(&data[19..27], &version().to_be_bytes());
+  assert_eq!(data[27], SubTag::Data.tag());
+  assert_eq!(&data[28..], b"member");
 
   let index = zset_index_key(tenant(), db(), version(), sortable, b"member");
-  assert_eq!(index[26], SubTag::Index.tag());
-  assert_eq!(&index[27..35], &sortable.to_be_bytes());
-  assert_eq!(&index[35..], b"member");
+  assert_eq!(index[27], SubTag::Index.tag());
+  assert_eq!(&index[28..36], &sortable.to_be_bytes());
+  assert_eq!(&index[36..], b"member");
 }
 
 #[test]
@@ -99,9 +100,9 @@ fn family_ranges_are_disjoint_and_ordered() {
   assert!(data_end <= index_start);
   assert!(index_start < index_end);
   assert!(index_end < tree);
-  assert_eq!(tree[26], SubTag::Bct.tag());
-  assert_eq!(&tree[27], &ZSET_BCT_LEVEL_LEAF);
-  assert_eq!(tree.len(), 27 + 9);
+  assert_eq!(tree[27], SubTag::Bct.tag());
+  assert_eq!(&tree[28], &ZSET_BCT_LEVEL_LEAF);
+  assert_eq!(tree.len(), 28 + 9);
 }
 
 #[test]

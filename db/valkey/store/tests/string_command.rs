@@ -3,8 +3,9 @@ use core::{cell::Cell, future::Future};
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  Error, Expire, STRING_CHUNK_BYTES, STRING_ENC_INT64, STRING_INT64_BYTES, SetCfg, ValkeyKeyspace,
-  ValkeyMeta, ValkeyStore, ValkeyType, chunk_key, decode_meta, encode_meta, meta_key,
+  Error, Expire, PhysDb, STRING_CHUNK_BYTES, STRING_ENC_INT64, STRING_INT64_BYTES, SetCfg,
+  ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType, chunk_key, decode_meta, encode_meta,
+  meta_key,
 };
 use hio::MockRuntime;
 
@@ -38,6 +39,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").unwrap();
@@ -55,12 +60,12 @@ fn chunk_value(
   version: u64,
   idx: u32,
 ) -> Option<Vec<u8>> {
-  let physical = keyspace.pack(&chunk_key(tenant(), db(), version, idx));
+  let physical = keyspace.pack(&chunk_key(tenant(), phys(), version, idx));
   cluster.get_value(&physical, cluster.tso_one())
 }
 
 fn version_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> u64 {
-  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
   let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
   decode_meta(&raw).unwrap().version
 }
@@ -75,14 +80,14 @@ fn seed_meta(
 ) {
   let meta = ValkeyMeta::new(kind, version).with_bct_enabled(bct);
   let raw = encode_meta(&meta).unwrap();
-  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
   let start_ts = cluster.tso_one();
   let commit_ts = cluster.tso_one();
   cluster.commit_write(vec![(physical, Some(raw))], start_ts, commit_ts, 0);
 }
 
 fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> ValkeyMeta {
-  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
   let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
   decode_meta(&raw).unwrap()
 }

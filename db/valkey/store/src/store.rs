@@ -9,23 +9,28 @@
 use core::cell::{Cell, RefCell};
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget, cas_backoff_wait, tso_physical_ms};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  Error, Result, ValkeyKeyspace, ValkeyMeta, db_map_decode, db_map_encode, decode_meta,
+  DbFence, Error, Result, ValkeyKeyspace, ValkeyMeta,
+  container_rotate::RotationCommit,
+  db_map_decode, db_map_encode, decode_meta,
   hash_meta::hash_all_expired,
   key::{
     KEY_HASH_LEN, KeyValue, META_TAG, STRING_CHUNK_BYTES, db_prefix, meta_key, meta_key_hashed,
   },
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE, STRING_ENC_INT64, STRING_INT64_BYTES},
+  phys_db::PhysDb,
   store_ctx::{DeferredExpire, ExpiredEntry, ExpiredList, MetaLoad, VersionSeq},
   system_key::{DbMapEntry, db_map_key},
 };
 
 /// Odd additive step of the local sampling seed (golden ratio).
 const SAMPLE_SEED_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+/// Attempts of one database-map CAS swap before reporting a conflict.
+const DB_MAP_CAS_RETRY: u32 = 8;
 
 /// Engine bound to one tenant and database of a Valkey keyspace.
 pub struct ValkeyStore<B> {
@@ -41,8 +46,8 @@ pub struct ValkeyStore<B> {
   /// database switches in one metadata write. The cell lets an engine that
   /// performed the rotation observe the new backend before the cache of its
   /// core is evicted.
-  pub(crate) phys_db_id: Cell<DatabaseId>,
-  /// Flush epoch observed together with [`Self::phys_db_id`].
+  pub(crate) phys_db: Cell<PhysDb>,
+  /// Flush epoch observed together with [`Self::phys_db`].
   pub(crate) db_epoch: Cell<u64>,
   /// Test-only wall-clock override; production derives time from the snapshot
   /// or transaction TSO so every core agrees on expiry without a local clock.
@@ -124,7 +129,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       keyspace,
       tenant_id,
       db_id,
-      phys_db_id: Cell::new(db_id),
+      phys_db: Cell::new(PhysDb::identity(db_id.get())),
       db_epoch: Cell::new(0),
       clock: None,
       last_ts: Cell::new(0),
@@ -164,7 +169,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// epoch here before the first row is built.
   #[must_use]
   pub fn with_db_map(self, entry: DbMapEntry) -> Self {
-    self.phys_db_id.set(DatabaseId::new(entry.phys_db_id));
+    self.phys_db.set(entry.phys);
     self.db_epoch.set(entry.db_epoch);
     self
   }
@@ -179,8 +184,28 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Physical database that currently backs the logical database.
   #[inline]
   #[must_use]
-  pub fn phys_db_id(&self) -> DatabaseId {
-    self.phys_db_id.get()
+  pub fn phys_db(&self) -> PhysDb {
+    self.phys_db.get()
+  }
+
+  /// Resolved map entry currently bound by this engine.
+  #[inline]
+  #[must_use]
+  pub(crate) fn db_map_entry(&self) -> DbMapEntry {
+    DbMapEntry {
+      phys: self.phys_db.get(),
+      db_epoch: self.db_epoch.get(),
+    }
+  }
+
+  /// Map fence expected by every write transaction of this engine.
+  #[inline]
+  #[must_use]
+  pub(crate) fn bound_fence(&self) -> DbFence {
+    DbFence {
+      logical_db_id: self.db_id.get(),
+      entry: self.db_map_entry(),
+    }
   }
 
   /// Flush epoch observed at the last resolution.
@@ -259,7 +284,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Logical metadata key of one user key.
   pub(crate) fn meta_key_of(&self, key: &[u8]) -> Vec<u8> {
-    meta_key(self.tenant_id, self.phys_db_id.get(), key)
+    meta_key(self.tenant_id, self.phys_db.get(), key)
   }
 
   /// Pins the metadata row of one container with a shared lock.
@@ -278,7 +303,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Builds a meta key from an opaque scan cursor.
   pub(crate) fn meta_key_of_cursor(&self, hash8: &[u8; KEY_HASH_LEN], key: &[u8]) -> Vec<u8> {
-    meta_key_hashed(self.tenant_id, self.phys_db_id.get(), hash8, key)
+    meta_key_hashed(self.tenant_id, self.phys_db.get(), hash8, key)
   }
 
   /// Starts one optimistic transaction for a read-modify-write command.
@@ -379,34 +404,45 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let key2 = db_map_key(self.tenant_id, db2.get());
     self.keyspace.guard_db_map_key(self.tenant_id, &key1)?;
     self.keyspace.guard_db_map_key(self.tenant_id, &key2)?;
-    let txn = self.begin_txn().await?;
-    let view = View::Txn(&txn);
-    let raw_li = self
-      .view_get_raw(&view, vec![key1.clone(), key2.clone()])
-      .await?;
-    let entry1 = db_map_decode(db1.get(), raw_li.first().and_then(Option::as_deref))?;
-    let entry2 = db_map_decode(db2.get(), raw_li.get(1).and_then(Option::as_deref))?;
-    let next1 = DbMapEntry {
-      phys_db_id: entry2.phys_db_id,
-      db_epoch: entry1.db_epoch.saturating_add(1),
-    };
-    let next2 = DbMapEntry {
-      phys_db_id: entry1.phys_db_id,
-      db_epoch: entry2.db_epoch.saturating_add(1),
-    };
-    let mutation_li = vec![
-      MutationEntry::put(&key1, &db_map_encode(next1)),
-      MutationEntry::put(&key2, &db_map_encode(next2)),
-    ];
-    self.finish_txn(txn, mutation_li).await?;
-    if self.db_id == db1 {
-      self.phys_db_id.set(DatabaseId::new(next1.phys_db_id));
-      self.db_epoch.set(next1.db_epoch);
-    } else if self.db_id == db2 {
-      self.phys_db_id.set(DatabaseId::new(next2.phys_db_id));
-      self.db_epoch.set(next2.db_epoch);
+    for attempt in 0..DB_MAP_CAS_RETRY {
+      let txn = self.begin_txn().await?;
+      let view = View::Txn(&txn);
+      let raw_li = self
+        .view_get_raw(&view, vec![key1.clone(), key2.clone()])
+        .await?;
+      let entry1 = db_map_decode(db1.get(), raw_li.first().and_then(Option::as_deref))?;
+      let entry2 = db_map_decode(db2.get(), raw_li.get(1).and_then(Option::as_deref))?;
+      let next1 = DbMapEntry {
+        phys: entry2.phys,
+        db_epoch: entry1.db_epoch.saturating_add(1),
+      };
+      let next2 = DbMapEntry {
+        phys: entry1.phys,
+        db_epoch: entry2.db_epoch.saturating_add(1),
+      };
+      let mutation_li = vec![
+        MutationEntry::put(&key1, &db_map_encode(next1)),
+        MutationEntry::put(&key2, &db_map_encode(next2)),
+      ];
+      match self.commit_rotation(txn, mutation_li).await {
+        RotationCommit::Done => {
+          if self.db_id == db1 {
+            self.phys_db.set(next1.phys);
+            self.db_epoch.set(next1.db_epoch);
+          } else if self.db_id == db2 {
+            self.phys_db.set(next2.phys);
+            self.db_epoch.set(next2.db_epoch);
+          }
+          return Ok(());
+        }
+        RotationCommit::Retry if attempt + 1 < DB_MAP_CAS_RETRY => {
+          cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
+        }
+        RotationCommit::Retry => return Err(Error::DbEpochMismatch),
+        RotationCommit::Fatal(err) => return Err(err),
+      }
     }
-    Ok(())
+    Err(Error::DbEpochMismatch)
   }
 
   /// Captures one standalone read snapshot.
@@ -425,7 +461,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     for key in &key_li {
       self
         .keyspace
-        .guard_user_key(self.tenant_id, self.phys_db_id.get(), key)?;
+        .guard_user_key(self.tenant_id, self.phys_db.get(), key)?;
     }
     self.view_get_raw(view, key_li).await
   }
@@ -463,8 +499,22 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     limit: u32,
   ) -> Result<Vec<KeyValue>> {
     self
+      .view_scan_phys(view, self.phys_db.get(), begin, end, limit)
+      .await
+  }
+
+  /// Scans one logical user range of an explicit physical database.
+  pub async fn view_scan_phys(
+    &self,
+    view: &View<'_, B>,
+    phys: PhysDb,
+    begin: &[u8],
+    end: &[u8],
+    limit: u32,
+  ) -> Result<Vec<KeyValue>> {
+    self
       .keyspace
-      .guard_user_range(self.tenant_id, self.phys_db_id.get(), begin, end)?;
+      .guard_user_range(self.tenant_id, phys, begin, end)?;
     match view {
       View::Snapshot(ts) => Ok(
         self
@@ -497,7 +547,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   ) -> Result<Vec<KeyValue>> {
     self
       .keyspace
-      .guard_user_range(self.tenant_id, self.phys_db_id.get(), begin, end)?;
+      .guard_user_range(self.tenant_id, self.phys_db.get(), begin, end)?;
     match view {
       View::Snapshot(ts) => Ok(
         self
@@ -643,7 +693,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Splits one logical meta key into its hash and user key bytes.
   pub(crate) fn split_meta_key<'a>(&self, key: &'a [u8]) -> Result<MetaSplit<'a>> {
-    let prefix = db_prefix(self.tenant_id, self.phys_db_id.get());
+    let prefix = db_prefix(self.tenant_id, self.phys_db.get());
     let raw = key
       .strip_prefix(prefix.as_slice())
       .ok_or(Error::Namespace)?;

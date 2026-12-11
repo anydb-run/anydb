@@ -119,7 +119,7 @@ pub(crate) async fn write_span<B: KvClient + 'static>(
     .collect::<Result<_>>()?;
   let key_li: Vec<Vec<u8>> = want_chunk_li
     .iter()
-    .map(|idx| chunk_key(store.tenant_id, store.db_id, span.version, *idx))
+    .map(|idx| chunk_key(store.tenant_id, store.phys_db.get(), span.version, *idx))
     .collect();
   let value_li = store.view_get_li(view, key_li).await?;
   for (idx, raw) in want_chunk_li.iter().zip(value_li) {
@@ -168,7 +168,7 @@ pub(crate) async fn write_span<B: KvClient + 'static>(
         .ok_or(Error::CorruptChunk)?
         .copy_from_slice(src);
     }
-    let row_key = chunk_key(store.tenant_id, store.db_id, span.version, idx_u32);
+    let row_key = chunk_key(store.tenant_id, store.phys_db.get(), span.version, idx_u32);
     if chunk.iter().all(|byte| *byte == 0) {
       mutation_li.push(MutationEntry::delete(&row_key));
     } else {
@@ -224,8 +224,13 @@ pub(crate) async fn scan_chunk<B: KvClient + 'static, F>(
 where
   F: FnMut(u32, &[u8]) -> Result<bool>,
 {
-  let begin = chunk_key(store.tenant_id, store.db_id, meta.version, scan.first);
-  let end = chunk_end(store.tenant_id, store.db_id, meta.version);
+  let begin = chunk_key(
+    store.tenant_id,
+    store.phys_db.get(),
+    meta.version,
+    scan.first,
+  );
+  let end = chunk_end(store.tenant_id, store.phys_db.get(), meta.version);
   let prefix_len = begin.len() - 4;
   let mut cursor = begin;
   'page: loop {

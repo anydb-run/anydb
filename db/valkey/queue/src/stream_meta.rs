@@ -97,7 +97,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     } else {
       self.store.view_scan(&ctx.view(), begin, end, limit).await?
     };
-    let prefix_len = entry_low(self.tenant_id(), self.db_id(), version).len();
+    let prefix_len = entry_low(self.tenant_id(), self.phys_db(), version).len();
     let mut out = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
       let payload = key.get(prefix_len..).ok_or(Error::CorruptStream)?;
@@ -128,12 +128,12 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     }
     let begin = match after {
       Some(id) => match id.succ() {
-        Some(next) => entry_key(self.tenant_id(), self.db_id(), version, next),
+        Some(next) => entry_key(self.tenant_id(), self.phys_db(), version, next),
         None => return Ok(Vec::new()),
       },
-      None => entry_low(self.tenant_id(), self.db_id(), version),
+      None => entry_low(self.tenant_id(), self.phys_db(), version),
     };
-    let end = entry_high(self.tenant_id(), self.db_id(), version);
+    let end = entry_high(self.tenant_id(), self.phys_db(), version);
     if begin >= end {
       return Ok(Vec::new());
     }
@@ -142,7 +142,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
       .store
       .view_scan(&ctx.view(), &begin, &end, limit)
       .await?;
-    let prefix_len = entry_low(self.tenant_id(), self.db_id(), version).len();
+    let prefix_len = entry_low(self.tenant_id(), self.phys_db(), version).len();
     let mut out = Vec::with_capacity(pair_li.len());
     for (key, _) in pair_li {
       let id = StreamId::decode(key.get(prefix_len..).ok_or(Error::CorruptStream)?)?;
@@ -162,8 +162,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     let Some(next) = after.succ() else {
       return Ok(Vec::new());
     };
-    let begin = entry_key(self.tenant_id(), self.db_id(), meta.version, next);
-    let end = entry_high(self.tenant_id(), self.db_id(), meta.version);
+    let begin = entry_key(self.tenant_id(), self.phys_db(), meta.version, next);
+    let end = entry_high(self.tenant_id(), self.phys_db(), meta.version);
     self
       .stream_entry_list(ctx, meta.version, &(begin, end), count, false)
       .await
@@ -175,8 +175,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     ctx: &mut TxnCtx<'_, B>,
     version: u64,
   ) -> Result<Option<StreamEntry>> {
-    let begin = entry_low(self.tenant_id(), self.db_id(), version);
-    let end = entry_high(self.tenant_id(), self.db_id(), version);
+    let begin = entry_low(self.tenant_id(), self.phys_db(), version);
+    let end = entry_high(self.tenant_id(), self.phys_db(), version);
     let mut entry_li = self
       .stream_entry_list(ctx, version, &(begin, end), 1, false)
       .await?;
@@ -189,8 +189,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     ctx: &mut TxnCtx<'_, B>,
     version: u64,
   ) -> Result<Option<StreamEntry>> {
-    let begin = entry_low(self.tenant_id(), self.db_id(), version);
-    let end = entry_high(self.tenant_id(), self.db_id(), version);
+    let begin = entry_low(self.tenant_id(), self.phys_db(), version);
+    let end = entry_high(self.tenant_id(), self.phys_db(), version);
     let mut entry_li = self
       .stream_entry_list(ctx, version, &(begin, end), 1, true)
       .await?;
@@ -212,7 +212,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     }
     let key_li: Vec<Vec<u8>> = id_li
       .iter()
-      .map(|id| entry_key(self.tenant_id(), self.db_id(), version, *id))
+      .map(|id| entry_key(self.tenant_id(), self.phys_db(), version, *id))
       .collect();
     let value_li = self.store.view_get_li(&ctx.view(), key_li).await?;
     value_li
@@ -237,7 +237,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     id: StreamId,
     field_li: &[Vec<u8>],
   ) -> Result<()> {
-    let key = entry_key(self.tenant_id(), self.db_id(), version, id);
+    let key = entry_key(self.tenant_id(), self.phys_db(), version, id);
     let raw = encode_chunk(field_li)?;
     ctx.mutation_li.push(MutationEntry::put(&key, &raw));
     Ok(())
@@ -245,7 +245,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
 
   /// Deletes one entry row.
   pub(crate) fn stream_delete_entry(&self, ctx: &mut TxnCtx<'_, B>, version: u64, id: StreamId) {
-    let key = entry_key(self.tenant_id(), self.db_id(), version, id);
+    let key = entry_key(self.tenant_id(), self.phys_db(), version, id);
     ctx.mutation_li.push(MutationEntry::delete(&key));
   }
 
@@ -350,7 +350,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     group: &[u8],
     reverse: bool,
   ) -> Result<Option<StreamId>> {
-    let (begin, end) = pel_range(self.tenant_id(), self.db_id(), version, group)?;
+    let (begin, end) = pel_range(self.tenant_id(), self.phys_db(), version, group)?;
     let mut forward = begin.clone();
     let mut backward = end.clone();
     let mut limit = PEL_EDGE_PROBE_PAGE;
@@ -424,7 +424,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     version: u64,
     group: &[u8],
   ) -> Result<Option<GroupMeta>> {
-    let key = group_meta_key(self.tenant_id(), self.db_id(), version, group)?;
+    let key = group_meta_key(self.tenant_id(), self.phys_db(), version, group)?;
     let mut value_li = self.store.view_get_li(&ctx.view(), vec![key]).await?;
     match value_li.pop().flatten() {
       Some(raw) => Ok(Some(GroupMeta::decode(&raw)?)),

@@ -4,11 +4,12 @@ use anydb_base::{DatabaseId, KeyspaceId, TenantId, TimeoutBudget};
 use anydb_kv::TxnCfg;
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
-  DbMapEntry, Error, PUBSUB_RETENTION_MS, SHA1_LEN, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END,
-  SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC, SYS_VALKEY_GC_END, SYS_VALKEY_PUBSUB,
-  SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, ValkeyKeyspace, ValkeyStore,
-  db_map_decode, db_map_encode, db_map_key, func_key, parse_db_map_key, parse_pubsub_key,
-  pubsub_expired, pubsub_key, pubsub_key_ts, script_key,
+  DbMapEntry, Error, PUBSUB_RETENTION_MS, PhysDb, SHA1_LEN, SYS_VALKEY_DB_MAP,
+  SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC, SYS_VALKEY_GC_END,
+  SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END,
+  ValkeyKeyspace, ValkeyStore, db_map_decode, db_map_encode, db_map_key, db_map_tenant_range,
+  func_key, gc_queue_end, gc_tenant_range, parse_db_map_key, parse_pubsub_key, pubsub_expired,
+  pubsub_key, pubsub_key_ts, script_key,
 };
 use hio::MockRuntime;
 
@@ -28,6 +29,10 @@ fn tenant() -> TenantId {
 
 fn db() -> DatabaseId {
   DatabaseId::new(2)
+}
+
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
 }
 
 fn fixture() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
@@ -72,15 +77,16 @@ fn system_keys_use_fixed_zerocopy_layouts() {
   let map = db_map_key(tenant(), 5);
   assert!(map.starts_with(SYS_VALKEY_DB_MAP));
   assert_eq!(map.len(), SYS_VALKEY_DB_MAP.len() + 16);
+  assert_eq!(db_map_encode(DbMapEntry::identity(5)).len(), 17);
   assert_eq!(parse_db_map_key(&map), Some((tenant(), 5)));
   let value = db_map_encode(DbMapEntry {
-    phys_db_id: 11,
+    phys: PhysDb::identity(11),
     db_epoch: 33,
   });
   assert_eq!(
     db_map_decode(5, Some(&value)).unwrap(),
     DbMapEntry {
-      phys_db_id: 11,
+      phys: PhysDb::identity(11),
       db_epoch: 33
     }
   );
@@ -90,8 +96,10 @@ fn system_keys_use_fixed_zerocopy_layouts() {
     db_map_decode(5, Some(&value[..15])),
     Err(Error::CorruptMeta)
   ));
+  let mut bad_space = [0_u8; 17];
+  bad_space[0] = 2;
   assert!(matches!(
-    db_map_decode(5, Some(&[0_u8; 17])),
+    db_map_decode(5, Some(&bad_space)),
     Err(Error::CorruptMeta)
   ));
   // The registry key carries a raw PD TSO; its physical milliseconds are the
@@ -116,7 +124,7 @@ fn system_prefixes_are_disjoint_from_user_keys() {
     assert!(pair[0].1 <= pair[1].0);
   }
   let map = db_map_key(tenant(), 1);
-  assert!(keyspace.guard_user_key(tenant(), db(), &map).is_err());
+  assert!(keyspace.guard_user_key(tenant(), phys(), &map).is_err());
   assert!(keyspace.guard_system_key(tenant(), &map).is_ok());
   // A tenant range must stay inside `prefix || tenant_id`; the whole reserved
   // end would also cover every other tenant's rows.
@@ -213,7 +221,7 @@ fn db_map_falls_back_to_identity_and_reads_the_persisted_row() {
   .unwrap();
   let key = db_map_key(tenant(), 4);
   let value = db_map_encode(DbMapEntry {
-    phys_db_id: 40,
+    phys: PhysDb::identity(40),
     db_epoch: 2,
   });
   txn.put(&key, &value).unwrap();
@@ -221,7 +229,7 @@ fn db_map_falls_back_to_identity_and_reads_the_persisted_row() {
   assert_eq!(
     block_on(store.resolve_db_map(4)).unwrap(),
     DbMapEntry {
-      phys_db_id: 40,
+      phys: PhysDb::identity(40),
       db_epoch: 2
     }
   );
@@ -321,4 +329,36 @@ fn corrupt_pubsub_row_is_reported_instead_of_skipped() {
     Err(Error::CorruptMeta)
   ));
   assert!(pubsub_key_ts(&corrupt).is_none());
+}
+
+#[test]
+fn tenant_ranges_use_the_fixed_heads() {
+  let tenant_id = tenant();
+  let (map_begin, map_end) = db_map_tenant_range(tenant_id);
+  assert!(map_begin.starts_with(SYS_VALKEY_DB_MAP));
+  assert_eq!(
+    &map_begin[SYS_VALKEY_DB_MAP.len()..],
+    &tenant_id.get().to_be_bytes()
+  );
+  assert_eq!(
+    &map_end[SYS_VALKEY_DB_MAP.len()..],
+    &(tenant_id.get() + 1).to_be_bytes()
+  );
+  let (gc_begin, gc_end) = gc_tenant_range(tenant_id);
+  assert!(gc_begin.starts_with(SYS_VALKEY_GC));
+  assert_eq!(
+    &gc_begin[SYS_VALKEY_GC.len()..],
+    &tenant_id.get().to_be_bytes()
+  );
+  assert_eq!(
+    &gc_end[SYS_VALKEY_GC.len()..],
+    &(tenant_id.get() + 1).to_be_bytes()
+  );
+  let max = TenantId::new(u64::MAX);
+  assert_eq!(db_map_tenant_range(max).1, SYS_VALKEY_DB_MAP_END.to_vec());
+  assert_eq!(gc_tenant_range(max).1, SYS_VALKEY_GC_END.to_vec());
+  // The queue end carries the one-byte physical space marker.
+  let end = gc_queue_end(tenant_id, PhysDb::rotation(9));
+  assert_eq!(end[..SYS_VALKEY_GC.len()], *SYS_VALKEY_GC);
+  assert_eq!(end[SYS_VALKEY_GC.len() + 8], 1);
 }

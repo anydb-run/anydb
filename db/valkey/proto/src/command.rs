@@ -186,8 +186,9 @@ pub struct SubArg<'a> {
 /// Parsed `SELECT` argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelectArg {
-  /// Target database index; AnyDB supports the full `u64` range.
-  pub db: u64,
+  /// Target database index; a negative index is rejected by the runtime with
+  /// `-ERR DB index is out of range` instead of a protocol syntax error.
+  pub db: i64,
 }
 
 /// Parsed `COMMAND` arguments.
@@ -303,24 +304,39 @@ fn parse_select(rest: &[CmdArg<'_>]) -> Result<SelectArg> {
     return Err(Error::Arity);
   };
   Ok(SelectArg {
-    db: parse_u64(db.as_bytes())?,
+    db: parse_i64(db.as_bytes())?,
   })
 }
 
-/// Parses a strict decimal `u64`; RESP does not allow a leading plus sign.
-fn parse_u64(raw: &[u8]) -> Result<u64> {
-  if raw.is_empty() {
+/// Parses a strict signed decimal `i64`.
+///
+/// Only a leading minus sign is accepted; RESP does not allow a leading plus.
+/// A negative value parses successfully so the runtime can answer
+/// `-ERR DB index is out of range` instead of the protocol layer reporting a
+/// syntax error.
+fn parse_i64(raw: &[u8]) -> Result<i64> {
+  let (negative, digits) = match raw.split_first() {
+    Some((b'-', rest)) => (true, rest),
+    Some((b'+', _)) => return Err(Error::Integer),
+    _ => (false, raw),
+  };
+  if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
     return Err(Error::Integer);
   }
-  let mut value = 0_u64;
-  for &byte in raw {
-    if !byte.is_ascii_digit() {
-      return Err(Error::Integer);
-    }
-    value = value
-      .checked_mul(10)
-      .and_then(|acc| acc.checked_add(u64::from(byte - b'0')))
-      .ok_or(Error::Integer)?;
+  let mut value = 0_i64;
+  for &byte in digits {
+    let digit = i64::from(byte - b'0');
+    value = if negative {
+      value
+        .checked_mul(10)
+        .and_then(|acc| acc.checked_sub(digit))
+        .ok_or(Error::Integer)?
+    } else {
+      value
+        .checked_mul(10)
+        .and_then(|acc| acc.checked_add(digit))
+        .ok_or(Error::Integer)?
+    };
   }
   Ok(value)
 }

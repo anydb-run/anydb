@@ -1,38 +1,57 @@
-use anydb_base::{DatabaseId, KeyspaceId, TenantId};
+use anydb_base::{KeyspaceId, TenantId};
 use anydb_valkey_store::{
-  SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyType, decode_meta, encode_meta, key_hash8, meta_key,
-  parse_meta_key, parse_user_key_scope, parse_version_key, sub_key,
+  PhysDb, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyType, decode_meta, encode_meta, key_hash8,
+  meta_key, parse_meta_key, parse_user_key_scope, parse_version_key, sub_key,
 };
+
+/// Physical identity database used by the layout assertions.
+fn db() -> PhysDb {
+  PhysDb::identity(9)
+}
 
 #[test]
 fn meta_key_embeds_hash_and_original_bytes() {
   let tenant_id = TenantId::new(7);
-  let db_id = DatabaseId::new(9);
-  let key = meta_key(tenant_id, db_id, b"user:1");
+  let key = meta_key(tenant_id, db(), b"user:1");
   assert_eq!(key[0], b'v');
   assert_eq!(&key[1..9], &7_u64.to_be_bytes());
-  assert_eq!(&key[9..17], &9_u64.to_be_bytes());
-  assert_eq!(key[17], b'M');
-  assert_eq!(&key[18..26], &key_hash8(b"user:1"));
-  assert_eq!(&key[26..], b"user:1");
+  // The one-byte space marker keeps identity and rotation namespaces disjoint.
+  assert_eq!(key[9], 0);
+  assert_eq!(&key[10..18], &9_u64.to_be_bytes());
+  assert_eq!(key[18], b'M');
+  assert_eq!(&key[19..27], &key_hash8(b"user:1"));
+  assert_eq!(&key[27..], b"user:1");
 }
 
 #[test]
 fn sub_key_places_version_before_tag() {
   let key = sub_key(
     TenantId::new(1),
-    DatabaseId::new(2),
+    PhysDb::identity(2),
     0x0102_0304_0506_0708,
     SubTag::Data,
     b"payload",
   );
   assert_eq!(key[0], b'v');
   assert_eq!(&key[1..9], &1_u64.to_be_bytes());
-  assert_eq!(&key[9..17], &2_u64.to_be_bytes());
-  assert_eq!(key[17], b'V');
-  assert_eq!(&key[18..26], &0x0102_0304_0506_0708_u64.to_be_bytes());
-  assert_eq!(key[26], b'D');
-  assert_eq!(&key[27..], b"payload");
+  assert_eq!(key[9], 0);
+  assert_eq!(&key[10..18], &2_u64.to_be_bytes());
+  assert_eq!(key[18], b'V');
+  assert_eq!(&key[19..27], &0x0102_0304_0506_0708_u64.to_be_bytes());
+  assert_eq!(key[27], b'D');
+  assert_eq!(&key[28..], b"payload");
+}
+
+#[test]
+fn rotation_space_stays_disjoint_from_identity_identifiers() {
+  let tenant_id = TenantId::new(7);
+  let identity = meta_key(tenant_id, PhysDb::identity(9), b"k");
+  // A rotation allocated the TSO 9 must still occupy another prefix.
+  let rotation = meta_key(tenant_id, PhysDb::rotation(9), b"k");
+  assert_ne!(identity, rotation);
+  assert_eq!(identity[9], 0);
+  assert_eq!(rotation[9], 1);
+  assert_eq!(&identity[10..18], &rotation[10..18]);
 }
 
 #[test]
@@ -59,7 +78,13 @@ fn corrupt_meta_is_rejected() {
 fn keyspace_packs_and_strips_prefix() {
   let id = KeyspaceId::new(11).unwrap();
   let keyspace = ValkeyKeyspace::new(id, "valkey");
-  let logical = sub_key(TenantId::new(3), DatabaseId::new(4), 5, SubTag::Index, b"m");
+  let logical = sub_key(
+    TenantId::new(3),
+    PhysDb::identity(4),
+    5,
+    SubTag::Index,
+    b"m",
+  );
   let physical = keyspace.pack(&logical);
   assert!(physical.starts_with(keyspace.codec().prefix()));
   assert_eq!(keyspace.strip(&physical).unwrap(), logical.as_slice());
@@ -69,23 +94,23 @@ fn keyspace_packs_and_strips_prefix() {
 #[test]
 fn physical_key_parsers_decode_head_and_payload() {
   let tenant_id = TenantId::new(7);
-  let db_id = DatabaseId::new(9);
-  let meta = meta_key(tenant_id, db_id, b"user:1");
+  let phys = db();
+  let meta = meta_key(tenant_id, phys, b"user:1");
   let view = parse_meta_key(&meta).expect("meta key");
   assert_eq!(view.tenant_id, tenant_id);
-  assert_eq!(view.db_id, db_id);
+  assert_eq!(view.phys_db, phys);
   assert_eq!(view.hash, key_hash8(b"user:1"));
   assert_eq!(view.key, b"user:1");
   assert!(parse_version_key(&meta).is_none());
-  assert_eq!(parse_user_key_scope(&meta), Some((tenant_id, db_id)));
+  assert_eq!(parse_user_key_scope(&meta), Some((tenant_id, phys)));
 
-  let sub = sub_key(tenant_id, db_id, 0x0102_0304_0506_0708, SubTag::Index, b"m");
+  let sub = sub_key(tenant_id, phys, 0x0102_0304_0506_0708, SubTag::Index, b"m");
   let view = parse_version_key(&sub).expect("version key");
   assert_eq!(view.tenant_id, tenant_id);
-  assert_eq!(view.db_id, db_id);
+  assert_eq!(view.phys_db, phys);
   assert_eq!(view.version, 0x0102_0304_0506_0708);
   assert_eq!(view.sub_tag, SubTag::Index);
   assert_eq!(view.payload, b"m");
   assert!(parse_meta_key(&sub).is_none());
-  assert_eq!(parse_user_key_scope(&sub), Some((tenant_id, db_id)));
+  assert_eq!(parse_user_key_scope(&sub), Some((tenant_id, phys)));
 }

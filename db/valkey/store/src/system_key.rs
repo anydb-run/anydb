@@ -14,8 +14,11 @@ use zerocopy::{
 use crate::{
   Error, Result,
   key::{
-    SYS_VALKEY_DB_MAP, SYS_VALKEY_FUNC, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT,
+    ByteRange, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC, SYS_VALKEY_GC,
+    SYS_VALKEY_GC_END, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT,
+    gc_queue_end as key_gc_queue_end,
   },
+  phys_db::{DbSpace, PhysDb},
 };
 
 /// Width of a SHA-1 script digest.
@@ -69,15 +72,24 @@ pub(crate) struct DbMapKey {
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub(crate) struct DbMapValue {
+  pub(crate) space: u8,
   pub(crate) phys_db_id: U64,
   pub(crate) db_epoch: U64,
+}
+
+/// Fixed tenant head shared by the zero-copy system ranges.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+pub struct TenantKeyHead {
+  /// Owning tenant.
+  pub tenant_id: U64,
 }
 
 /// Resolved physical database of one tenant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DbMapEntry {
-  /// Physical logical database reused by the engine.
-  pub phys_db_id: u64,
+  /// Physical database backing the logical one.
+  pub phys: PhysDb,
   /// Flush epoch observed at resolution time.
   pub db_epoch: u64,
 }
@@ -88,7 +100,7 @@ impl DbMapEntry {
   #[must_use]
   pub const fn identity(logical_db_id: u64) -> Self {
     Self {
-      phys_db_id: logical_db_id,
+      phys: PhysDb::identity(logical_db_id),
       db_epoch: 0,
     }
   }
@@ -107,14 +119,18 @@ pub fn db_map_key(tenant_id: TenantId, logical_db_id: u64) -> Vec<u8> {
   out
 }
 
+/// Encoded width of one `SYS_VALKEY_DB_MAP` value.
+pub const DB_MAP_VALUE_LEN: usize = size_of::<DbMapValue>();
+
 /// Encodes the value of one `SYS_VALKEY_DB_MAP` row.
 #[must_use]
-pub fn db_map_encode(entry: DbMapEntry) -> [u8; 16] {
+pub fn db_map_encode(entry: DbMapEntry) -> [u8; DB_MAP_VALUE_LEN] {
   let value = DbMapValue {
-    phys_db_id: U64::new(entry.phys_db_id),
+    space: entry.phys.space().tag(),
+    phys_db_id: U64::new(entry.phys.id()),
     db_epoch: U64::new(entry.db_epoch),
   };
-  let mut out = [0_u8; 16];
+  let mut out = [0_u8; DB_MAP_VALUE_LEN];
   out.copy_from_slice(value.as_bytes());
   out
 }
@@ -129,10 +145,53 @@ pub fn db_map_decode(logical_db_id: u64, raw: Option<&[u8]>) -> Result<DbMapEntr
     return Ok(DbMapEntry::identity(logical_db_id));
   };
   let value = DbMapValue::read_from_bytes(raw).map_err(|_| Error::CorruptMeta)?;
+  let space = DbSpace::from_tag(value.space).ok_or(Error::CorruptMeta)?;
+  let phys = match space {
+    DbSpace::Identity => PhysDb::identity(value.phys_db_id.get()),
+    DbSpace::Rotation => PhysDb::rotation(value.phys_db_id.get()),
+  };
   Ok(DbMapEntry {
-    phys_db_id: value.phys_db_id.get(),
+    phys,
     db_epoch: value.db_epoch.get(),
   })
+}
+
+/// Inclusive prefix and exclusive end of every `SYS_VALKEY_DB_MAP` row of one
+/// tenant.
+#[must_use]
+pub fn db_map_tenant_range(tenant_id: TenantId) -> ByteRange {
+  system_tenant_range(SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, tenant_id)
+}
+
+/// Inclusive prefix and exclusive end of every GC queue row of one tenant.
+#[must_use]
+pub fn gc_tenant_range(tenant_id: TenantId) -> ByteRange {
+  system_tenant_range(SYS_VALKEY_GC, SYS_VALKEY_GC_END, tenant_id)
+}
+
+/// Builds the exclusive end of one tenant/database GC queue.
+#[must_use]
+pub fn gc_queue_end(tenant_id: TenantId, phys: PhysDb) -> Vec<u8> {
+  key_gc_queue_end(tenant_id, phys)
+}
+
+/// Builds one tenant-scoped system range without manual byte concatenation.
+fn system_tenant_range(prefix: &[u8], end: &[u8], tenant_id: TenantId) -> ByteRange {
+  let head = TenantKeyHead {
+    tenant_id: U64::new(tenant_id.get()),
+  };
+  let mut begin = Vec::with_capacity(prefix.len() + size_of::<TenantKeyHead>());
+  begin.extend_from_slice(prefix);
+  begin.extend_from_slice(head.as_bytes());
+  let end = if tenant_id.get() == u64::MAX {
+    end.to_vec()
+  } else {
+    let mut out = Vec::with_capacity(prefix.len() + size_of::<TenantKeyHead>());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&(tenant_id.get() + 1).to_be_bytes());
+    out
+  };
+  (begin, end)
 }
 
 /// Builds the key of one tenant script cache entry.

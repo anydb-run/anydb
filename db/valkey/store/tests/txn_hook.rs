@@ -7,7 +7,7 @@ use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::TiKvTxn;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  Error, Expire, GcDrain, GcTask, KeyValue, NoHook, STRING_CHUNK_BYTES, SetCfg, TxnHook,
+  Error, Expire, GcDrain, GcTask, KeyValue, NoHook, PhysDb, STRING_CHUNK_BYTES, SetCfg, TxnHook,
   ValkeyKeyspace, ValkeyStore, decode_meta, meta_key,
 };
 use hio::MockRuntime;
@@ -167,7 +167,7 @@ fn copy_early_exit_reports_only_the_containers_it_dropped() {
 
   let hook = KeyRecordHook::default();
   let res: Result<bool, Error> = block_on(store.copy_with_hook(b"src", b"dst", false, &hook));
-  assert!(matches!(res, Err(Error::NoSuchKey)));
+  assert!(!res.unwrap());
   assert_eq!(
     hook.key_li.borrow().as_slice(),
     &[b"src".to_vec()],
@@ -179,7 +179,7 @@ fn copy_early_exit_reports_only_the_containers_it_dropped() {
   let absent_hook = KeyRecordHook::default();
   let res: Result<bool, Error> =
     block_on(store.copy_with_hook(b"absent", b"dst", false, &absent_hook));
-  assert!(matches!(res, Err(Error::NoSuchKey)));
+  assert!(!res.unwrap());
   assert!(absent_hook.key_li.borrow().is_empty());
 }
 
@@ -293,8 +293,15 @@ fn copy_inline_source_reclaims_an_expired_external_destination() {
     },
   ))
   .unwrap();
-  let old = decode_meta(&raw_value(&cluster, &keyspace, &meta_key(tenant, db_id, b"dst")).unwrap())
-    .unwrap();
+  let old = decode_meta(
+    &raw_value(
+      &cluster,
+      &keyspace,
+      &meta_key(tenant, PhysDb::identity(db_id.get()), b"dst"),
+    )
+    .unwrap(),
+  )
+  .unwrap();
   assert!(old.owns_external_rows());
 
   // Advancing past the deadline leaves only the external rows of the old

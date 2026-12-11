@@ -136,7 +136,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     while seq <= last_seq {
       key_li.push(list_chunk_key(
         self.tenant_id(),
-        self.db_id(),
+        self.phys_db(),
         meta.version,
         seq,
       ));
@@ -279,7 +279,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     version: u64,
     seq: i64,
   ) -> Result<Option<ListChunk>> {
-    let key = list_chunk_key(self.tenant_id(), self.db_id(), version, seq);
+    let key = list_chunk_key(self.tenant_id(), self.phys_db(), version, seq);
     let mut value_li = self.store.view_get_li(&ctx.view(), vec![key]).await?;
     match value_li.pop().flatten() {
       Some(raw) => Ok(Some(decode_list_chunk(&raw)?)),
@@ -294,14 +294,14 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     seq: i64,
     chunk: &ListChunk,
   ) -> Result<()> {
-    let key = list_chunk_key(self.tenant_id(), self.db_id(), version, seq);
+    let key = list_chunk_key(self.tenant_id(), self.phys_db(), version, seq);
     let raw = encode_list_chunk(chunk)?;
     ctx.mutation_li.push(MutationEntry::put(&key, &raw));
     Ok(())
   }
 
   pub(crate) fn list_delete_chunk(&self, ctx: &mut TxnCtx<'_, B>, version: u64, seq: i64) {
-    let key = list_chunk_key(self.tenant_id(), self.db_id(), version, seq);
+    let key = list_chunk_key(self.tenant_id(), self.phys_db(), version, seq);
     ctx.mutation_li.push(MutationEntry::delete(&key));
   }
 

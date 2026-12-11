@@ -71,8 +71,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     let group_cnt = item_li.len().div_ceil(width);
     let queue_seq = u64::from_be_bytes(key_hash8(key));
     let seq_key = match side {
-      ListSide::Right => queue_seq_key(self.tenant_id(), self.db_id(), queue_seq),
-      ListSide::Left => queue_head_seq_key(self.tenant_id(), self.db_id(), queue_seq),
+      ListSide::Right => queue_seq_key(self.tenant_id(), self.phys_db(), queue_seq),
+      ListSide::Left => queue_head_seq_key(self.tenant_id(), self.phys_db(), queue_seq),
     };
     let range = self
       .autoid
@@ -309,7 +309,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
       }
       let plan = counter.apply_slot(slot as u8, *delta)?;
       counter.push_mutation_li(
-        (self.tenant_id(), self.db_id(), meta.version),
+        (self.tenant_id(), self.phys_db(), meta.version),
         plan,
         shard_li,
         ctx.mutation_li,

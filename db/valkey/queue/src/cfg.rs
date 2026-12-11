@@ -1,11 +1,11 @@
 //! Per-core queue configuration and physical key projection.
 
 use anydb_autoid::{AutoIdCfg, AutoIdKey};
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::TenantId;
 pub(crate) use anydb_valkey_store::{
   LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE, LIST_LEN_MODE_SHARDED,
 };
-use anydb_valkey_store::{STRING_CHUNK_BYTES, SubTag, ValkeyKeyspace, sub_key};
+use anydb_valkey_store::{PhysDb, STRING_CHUNK_BYTES, SubTag, ValkeyKeyspace, sub_key};
 
 use crate::{Error, Result};
 
@@ -68,15 +68,15 @@ impl QueueCfg {
 /// Identity of the auto-increment sequence backing one queue.
 #[inline]
 #[must_use]
-pub fn queue_seq_key(tenant_id: TenantId, db_id: DatabaseId, queue_seq: u64) -> AutoIdKey {
-  AutoIdKey::from_raw(tenant_id.get(), db_id.get(), queue_seq)
+pub fn queue_seq_key(tenant_id: TenantId, phys: PhysDb, queue_seq: u64) -> AutoIdKey {
+  AutoIdKey::from_raw(tenant_id.get(), phys.id(), queue_seq)
 }
 
 /// Identity of the AutoID sequence feeding the left side of one queue.
 #[inline]
 #[must_use]
-pub fn queue_head_seq_key(tenant_id: TenantId, db_id: DatabaseId, queue_seq: u64) -> AutoIdKey {
-  AutoIdKey::from_raw(tenant_id.get(), db_id.get(), queue_seq ^ (1_u64 << 63))
+pub fn queue_head_seq_key(tenant_id: TenantId, phys: PhysDb, queue_seq: u64) -> AutoIdKey {
+  AutoIdKey::from_raw(tenant_id.get(), phys.id(), queue_seq ^ (1_u64 << 63))
 }
 
 /// Physical chunk key `v{tid}{did}V{ver}D{encode_i64(chunk_seq)}`.
@@ -84,11 +84,11 @@ pub fn queue_head_seq_key(tenant_id: TenantId, db_id: DatabaseId, queue_seq: u64
 pub fn chunk_key(
   keyspace: &ValkeyKeyspace,
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   chunk_seq: i64,
 ) -> Vec<u8> {
-  keyspace.pack(&list_chunk_key(tenant_id, db_id, version, chunk_seq))
+  keyspace.pack(&list_chunk_key(tenant_id, phys, version, chunk_seq))
 }
 
 /// Logical chunk key `v{tid}{did}V{ver}D{encode_i64(chunk_seq)}`.
@@ -96,13 +96,13 @@ pub fn chunk_key(
 #[must_use]
 pub(crate) fn list_chunk_key(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   chunk_seq: i64,
 ) -> Vec<u8> {
   sub_key(
     tenant_id,
-    db_id,
+    phys,
     version,
     SubTag::Data,
     &encode_i64(chunk_seq),

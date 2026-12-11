@@ -12,7 +12,7 @@ use anydb_valkey_queue::{
   AddId, Error, GroupReadId, GroupStart, IdBound, PendingRangeCfg, QueueCfg, StreamId, ValkeyQueue,
   XAddCfg, XAutoClaimCfg, XClaimCfg, XReadGroupCfg,
 };
-use anydb_valkey_store::{ValkeyKeyspace, meta_key};
+use anydb_valkey_store::{PhysDb, ValkeyKeyspace, meta_key};
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -38,6 +38,10 @@ fn tenant() -> TenantId {
 
 fn db() -> DatabaseId {
   DatabaseId::new(2)
+}
+
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
 }
 
 struct Fixture {
@@ -382,7 +386,7 @@ fn pending_tombstone_cleanup_conflicts_with_an_in_flight_del() {
   // be recognized as tombstones by the summary and by its cleanup mutation.
   assert!(block_on(queue.xgroup_createconsumer(b"s", b"g", b"c1")).unwrap());
 
-  let meta = meta_key(tenant(), db(), b"s");
+  let meta = meta_key(tenant(), phys(), b"s");
   let mut del_txn = optimistic_txn(&fixture);
   del_txn.ensure_primary(&meta);
   block_on(del_txn.lock(&[meta], true)).unwrap();

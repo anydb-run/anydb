@@ -12,7 +12,7 @@ use anydb_valkey_queue::{
   ValkeyQueue, XAddCfg, XReadCfg,
 };
 use anydb_valkey_store::{
-  GcTask, ValkeyKeyspace, ValkeyMeta, ValkeyType, decode_meta, encode_meta, meta_key,
+  GcTask, PhysDb, ValkeyKeyspace, ValkeyMeta, ValkeyType, decode_meta, encode_meta, meta_key,
 };
 
 thread_local! {
@@ -45,6 +45,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 fn setup() -> (ValkeyQueue<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").unwrap();
@@ -64,13 +68,13 @@ fn setup() -> (ValkeyQueue<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
 
 fn seed_meta(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8], meta: &ValkeyMeta) {
   let raw = encode_meta(meta).unwrap();
-  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
   let ts = cluster.tso_one();
   cluster.commit_write(vec![(physical, Some(raw))], ts, ts, 0);
 }
 
 fn physical(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Option<Vec<u8>> {
-  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
   cluster.get_value(&physical, cluster.tso_one())
 }
 
@@ -632,7 +636,7 @@ fn wrong_type_and_ttl_are_enforced() {
   // Seed a real stream row with a valid extension and expire it, so the lazy
   // expiry path exercises the same row layout a live stream owns.
   add(&queue, b"stale", AddId::Auto);
-  let stale_key = keyspace.pack(&meta_key(tenant(), db(), b"stale"));
+  let stale_key = keyspace.pack(&meta_key(tenant(), phys(), b"stale"));
   let raw = cluster.get_value(&stale_key, cluster.tso_one()).unwrap();
   let mut expired = decode_meta(&raw).unwrap();
   expired.expire_at_ms = now_ms().saturating_sub(1);
@@ -646,7 +650,7 @@ fn wrong_type_and_ttl_are_enforced() {
 fn del_enqueues_one_version_gc_task() {
   let (queue, cluster, keyspace) = setup();
   add(&queue, b"s", AddId::Auto);
-  let meta_key_physical = keyspace.pack(&meta_key(tenant(), db(), b"s"));
+  let meta_key_physical = keyspace.pack(&meta_key(tenant(), phys(), b"s"));
   let raw = cluster
     .get_value(&meta_key_physical, cluster.tso_one())
     .unwrap();
@@ -657,7 +661,7 @@ fn del_enqueues_one_version_gc_task() {
       .get_value(&meta_key_physical, cluster.tso_one())
       .is_none()
   );
-  let task_key = GcTask::new(tenant(), db(), meta.version, 0).key();
+  let task_key = GcTask::new(tenant(), phys(), meta.version, 0).key();
   let value = cluster
     .get_value(&keyspace.pack(&task_key), cluster.tso_one())
     .unwrap();

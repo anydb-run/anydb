@@ -9,7 +9,9 @@ use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_kv::{KvError, MutationEntry, TiKvTxn, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_queue::{Error, QueueCfg, ValkeyQueue};
-use anydb_valkey_store::{SubTag, ValkeyKeyspace, ValkeyType, decode_meta, meta_key, sub_key};
+use anydb_valkey_store::{
+  PhysDb, SubTag, ValkeyKeyspace, ValkeyType, decode_meta, meta_key, sub_key,
+};
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -35,6 +37,10 @@ fn tenant() -> TenantId {
 
 fn db() -> DatabaseId {
   DatabaseId::new(2)
+}
+
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
 }
 
 fn v(text: &str) -> Vec<u8> {
@@ -75,7 +81,7 @@ fn promote(fixture: &Fixture, key: &[u8]) -> u64 {
   let item_li: Vec<Vec<u8>> = (0..70).map(item).collect();
   block_on(fixture.queue.rpush(key, &item_li)).unwrap();
   block_on(fixture.queue.rpush(key, &item_li)).unwrap();
-  let physical = fixture.keyspace.pack(&meta_key(tenant(), db(), key));
+  let physical = fixture.keyspace.pack(&meta_key(tenant(), phys(), key));
   let raw = fixture
     .cluster
     .get_value(&physical, fixture.cluster.tso_one())
@@ -98,8 +104,8 @@ fn optimistic_txn(fixture: &Fixture) -> TiKvTxn<MockTiKvClient> {
 }
 
 fn push_mutation_li(version: u64) -> Vec<MutationEntry> {
-  let meta = meta_key(tenant(), db(), b"q");
-  let data = sub_key(tenant(), db(), version, SubTag::Data, b"si-push");
+  let meta = meta_key(tenant(), phys(), b"q");
+  let data = sub_key(tenant(), phys(), version, SubTag::Data, b"si-push");
   vec![
     MutationEntry::shared_lock(&meta),
     MutationEntry::put(&data, b"pushed"),
@@ -143,7 +149,7 @@ fn emptying_pop_conflicts_with_an_in_flight_push() {
 
 fn hold_meta_lock(fixture: &Fixture) -> TiKvTxn<MockTiKvClient> {
   let codec = fixture.cluster.codec("anydb").unwrap();
-  let guard_key = meta_key(tenant(), db(), b"q");
+  let guard_key = meta_key(tenant(), phys(), b"q");
   let mut guard = block_on(begin_mock(
     fixture.cluster.clone(),
     codec,
@@ -189,8 +195,8 @@ fn concurrent_push_locks_share_the_metadata_row() {
     .unwrap();
 
   let mut second = optimistic_txn(&fixture);
-  let meta = meta_key(tenant(), db(), b"q");
-  let data = sub_key(tenant(), db(), version, SubTag::Data, b"si-push-two");
+  let meta = meta_key(tenant(), phys(), b"q");
+  let data = sub_key(tenant(), phys(), version, SubTag::Data, b"si-push-two");
   let second_li = vec![
     MutationEntry::shared_lock(&meta),
     MutationEntry::put(&data, b"pushed"),

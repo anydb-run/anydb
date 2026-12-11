@@ -36,7 +36,7 @@ const VALKEY_VERSION_TAG: u8 = b'V';
 /// Exclusive end tag of a container version at `u64::MAX`.
 const VALKEY_VERSION_END_TAG: u8 = b'W';
 /// `v{tenant}{database}` prefix length in bytes.
-const VALKEY_DB_PREFIX_LEN: usize = 1 + 8 + 8;
+const VALKEY_DB_PREFIX_LEN: usize = 1 + 8 + 1 + 8;
 /// Length of `v{tenant}{database}V{version}` in bytes.
 const VALKEY_VERSION_START_LEN: usize = VALKEY_DB_PREFIX_LEN + 1 + 8;
 
@@ -319,15 +319,28 @@ fn validate_valkey_db_range(start: &[u8], end: &[u8]) -> KvResult<()> {
       "valkey range uses the reserved tenant",
     ));
   }
-  let db = read_be_u64(start.get(9..VALKEY_DB_PREFIX_LEN))?;
-  let end_tenant = read_be_u64(end.get(1..9))?;
-  let end_db = read_be_u64(end.get(9..VALKEY_DB_PREFIX_LEN))?;
-  let Some(want_db) = db.checked_add(1) else {
+  let space = *start
+    .get(9)
+    .ok_or(KvError::UnsafeDestroyRejected("malformed valkey range"))?;
+  // Only the identity and rotation spaces exist, so a range can never widen
+  // into an unassigned byte between them.
+  if space > 1 {
     return Err(KvError::UnsafeDestroyRejected(
-      "valkey database range overflows its identifier",
+      "valkey range uses an unknown database space",
     ));
+  }
+  let db = read_be_u64(start.get(10..VALKEY_DB_PREFIX_LEN))?;
+  let end_tenant = read_be_u64(end.get(1..9))?;
+  let end_space = *end
+    .get(9)
+    .ok_or(KvError::UnsafeDestroyRejected("malformed valkey range"))?;
+  let end_db = read_be_u64(end.get(10..VALKEY_DB_PREFIX_LEN))?;
+  // The last identifier of a space ends at the start of the next space.
+  let want = match db.checked_add(1) {
+    Some(db) => (space, db),
+    None => (space + 1, 0),
   };
-  if end_tenant != tenant || end_db != want_db {
+  if end_tenant != tenant || (end_space, end_db) != want {
     return Err(KvError::UnsafeDestroyRejected(
       "valkey database range is not the exact half-open interval",
     ));
@@ -351,6 +364,15 @@ fn validate_valkey_version_range(start: &[u8], end: &[u8]) -> KvResult<()> {
   if tenant == 0 {
     return Err(KvError::UnsafeDestroyRejected(
       "valkey range uses the reserved tenant",
+    ));
+  }
+  if *start
+    .get(9)
+    .ok_or(KvError::UnsafeDestroyRejected("malformed valkey range"))?
+    > 1
+  {
+    return Err(KvError::UnsafeDestroyRejected(
+      "valkey range uses an unknown database space",
     ));
   }
   let version = read_be_u64(start.get(VALKEY_DB_PREFIX_LEN + 1..))?;

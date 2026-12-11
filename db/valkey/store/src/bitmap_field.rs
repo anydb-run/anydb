@@ -80,7 +80,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     {
       let key_li: Vec<Vec<u8>> = want
         .iter()
-        .map(|idx| chunk_key(self.tenant_id, self.phys_db_id.get(), meta.version, *idx))
+        .map(|idx| chunk_key(self.tenant_id, self.phys_db.get(), meta.version, *idx))
         .collect();
       let value_li = self.view_get_li(&view, key_li).await?;
       for (idx, raw) in want.iter().zip(value_li) {
@@ -141,7 +141,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
             .unwrap_or_else(|| vec![0_u8; chunk_len]);
           bytes.resize(chunk_len, 0);
           bytes.truncate(chunk_len);
-          let row_key = chunk_key(self.tenant_id, self.phys_db_id.get(), version, idx);
+          let row_key = chunk_key(self.tenant_id, self.phys_db.get(), version, idx);
           if bytes.iter().all(|byte| *byte == 0) {
             mutation_li.push(MutationEntry::delete(&row_key));
           } else {

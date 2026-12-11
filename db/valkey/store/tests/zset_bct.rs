@@ -4,9 +4,9 @@ use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_kv::{KvError, TiKvTxn, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
-  Error, GcDrain, KeyValue, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem,
-  ZRangeBy, ZRangeCfg, ZSET_BCT_LEAF_MAX, ZScoreBound, decode_meta, encode_meta, meta_key, sub_key,
-  version_end, zset_index_start,
+  Error, GcDrain, KeyValue, PhysDb, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg,
+  ZItem, ZRangeBy, ZRangeCfg, ZSET_BCT_LEAF_MAX, ZScoreBound, decode_meta, encode_meta, meta_key,
+  sub_key, version_end, zset_index_start,
 };
 use hio::MockRuntime;
 
@@ -36,6 +36,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 struct Fixture {
   store: ValkeyStore<MockTiKvClient>,
   cluster: MockCluster,
@@ -59,7 +63,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -67,8 +71,8 @@ impl Fixture {
   }
 
   fn tag_pair_li(&self, version: u64, tag: SubTag) -> Vec<KeyValue> {
-    let begin = sub_key(tenant(), db(), version, tag, b"");
-    let end = version_end(tenant(), db(), version);
+    let begin = sub_key(tenant(), phys(), version, tag, b"");
+    let end = version_end(tenant(), phys(), version);
     let physical_begin = self.keyspace.pack(&begin);
     let physical_end = self.keyspace.pack(&end);
     self
@@ -81,7 +85,7 @@ impl Fixture {
       )
       .into_iter()
       .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
-      .filter(|(key, _)| key.get(26) == Some(&tag.tag()))
+      .filter(|(key, _)| key.get(27) == Some(&tag.tag()))
       .collect()
   }
 }
@@ -167,7 +171,7 @@ fn rank_queries_materialize_dynamic_leaf_anchors() {
   // 8_199 elements split into buckets of at most 4_096 rows: two full leaves
   // plus the seven remaining elements.
   assert_eq!(tree_li.len(), 3);
-  let level_li: Vec<u8> = tree_li.iter().map(|(key, _)| key[27]).collect();
+  let level_li: Vec<u8> = tree_li.iter().map(|(key, _)| key[28]).collect();
   assert!(level_li.iter().all(|level| *level == 0));
   let mut count_sum = 0_u64;
   for (_, raw) in &tree_li {
@@ -516,7 +520,7 @@ fn rebalance_merges_a_small_tail_into_its_left_neighbour() {
 
 fn hold_meta_lock(f: &Fixture) -> TiKvTxn<MockTiKvClient> {
   let codec = f.cluster.codec("anydb").unwrap();
-  let guard_key = meta_key(tenant(), db(), b"z");
+  let guard_key = meta_key(tenant(), phys(), b"z");
   let mut guard = block_on(begin_mock(
     f.cluster.clone(),
     codec,
@@ -576,8 +580,8 @@ fn maintain_propagates_non_retryable_anchor_corruption() {
   // Claim a materialized tree whose anchor level is empty, so the primary write
   // succeeds and only the post-commit maintenance pass rebuilds the tree.
   meta.set_bct_enabled(true);
-  let key = meta_key(tenant(), db(), b"z");
-  let broken = zset_index_start(tenant(), db(), meta.version);
+  let key = meta_key(tenant(), phys(), b"z");
+  let broken = zset_index_start(tenant(), phys(), meta.version);
   let mut txn = block_on(begin_mock(
     f.cluster.clone(),
     f.cluster.codec("anydb").unwrap(),

@@ -3,7 +3,7 @@ use core::{cell::Cell, future::Future};
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  Error, GeoAddCfg, GeoFrom, GeoItem, GeoSearchCfg, GeoShape, GeoSort, GeoUnit, SetCfg,
+  Error, GeoAddCfg, GeoFrom, GeoItem, GeoSearchCfg, GeoShape, GeoSort, GeoUnit, PhysDb, SetCfg,
   ValkeyKeyspace, ValkeyStore, geo_encode, meta_key,
 };
 use hio::MockRuntime;
@@ -32,6 +32,10 @@ fn tenant() -> TenantId {
 
 fn db() -> DatabaseId {
   DatabaseId::new(2)
+}
+
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
 }
 
 fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
@@ -329,6 +333,6 @@ fn geosearch_store_overwrites_and_deletes_the_destination() {
     block_on(store.geosearch_store(b"dst", b"Sicily", &empty, false)).unwrap(),
     0
   );
-  let physical = keyspace.pack(&meta_key(tenant(), db(), b"dst"));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), b"dst"));
   assert!(cluster.get_value(&physical, cluster.tso_one()).is_none());
 }

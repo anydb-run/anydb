@@ -9,13 +9,11 @@
 
 use core::result::Result as CoreResult;
 
-use anydb_base::DatabaseId;
 use anydb_kv::{KvClient, MutationEntry};
 use ihash::HashSet;
 
 use crate::{
-  DbMapEntry, Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType, db_map_decode,
-  db_map_encode, db_map_key, decode_meta, encode_meta,
+  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType, decode_meta, encode_meta,
   glob::glob_match,
   hash_meta::hash_all_expired,
   key::{KEY_HASH_LEN, meta_db_end, meta_db_prefix},
@@ -34,9 +32,6 @@ const SCAN_MAX_COUNT: usize = 4_096;
 /// the last examined row, letting callers paginate instead of scanning the
 /// whole database in a single call.
 const SCAN_WORK_FACTOR: usize = 10;
-/// Meta rows deleted per `FLUSHDB` transaction.
-pub(crate) const FLUSH_BATCH: u32 = 256;
-
 /// Opaque `SCAN` cursor built from the last examined physical row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanCursor {
@@ -266,92 +261,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(true)
   }
 
-  /// `FLUSHDB`: rotates the database onto a fresh physical identifier.
-  ///
-  /// One `SYS_VALKEY_DB_MAP` write plus one whole-database GC task replace the
-  /// former page-by-page scan, so a database with billions of keys flushes in
-  /// constant time. The old `[v{tid}{old_phys}, v{tid}{old_phys + 1})` interval
-  /// is reclaimed by the background `UnsafeDestroyRange` pass. The engine keeps
-  /// reading and writing the new physical database immediately, while every
-  /// other core and node observes the new map row through CDC.
-  pub async fn flush_db(&self) -> Result<()> {
-    let logical_db_id = self.db_id;
-    let map_key = db_map_key(self.tenant_id, logical_db_id.get());
-    self.keyspace.guard_db_map_key(self.tenant_id, &map_key)?;
-    let txn = self.begin_txn().await?;
-    let view = View::Txn(&txn);
-    let raw = self
-      .view_get_raw(&view, vec![map_key.clone()])
-      .await?
-      .pop()
-      .flatten();
-    let entry = db_map_decode(logical_db_id.get(), raw.as_deref())?;
-    let next_epoch = entry.db_epoch.saturating_add(1);
-    let mut new_phys = self.backend.tso().await?;
-    // A rotation must name a different physical database; the TSO is strictly
-    // monotonic, so a second read leaves an already rotated value behind.
-    if new_phys == entry.phys_db_id {
-      new_phys = self.backend.tso().await?;
-    }
-    let next = DbMapEntry {
-      phys_db_id: new_phys,
-      db_epoch: next_epoch,
-    };
-    let mut mutation_li = Vec::with_capacity(2);
-    mutation_li.push(MutationEntry::put(&map_key, &db_map_encode(next)));
-    self.push_gc_task_db(
-      DatabaseId::new(entry.phys_db_id),
-      0,
-      self.gc_enqueued_ms(),
-      &mut mutation_li,
-    )?;
-    self
-      .finish_txn_in_db(DatabaseId::new(entry.phys_db_id), txn, mutation_li)
-      .await?;
-    self.phys_db_id.set(DatabaseId::new(new_phys));
-    self.db_epoch.set(next_epoch);
-    Ok(())
-  }
-
-  /// Live container and TTL counts of the bound physical database.
-  ///
-  /// `INFO keyspace` reports real counts, so an empty or freshly rotated
-  /// database answers zero instead of a stale tracked value. Expired rows are
-  /// skipped exactly like `DBSIZE`.
-  pub async fn db_stat(&self) -> Result<(u64, u64)> {
-    let view = self.snapshot_view().await?;
-    let now = self.now_ms(&view);
-    let end = meta_db_end(self.tenant_id, self.phys_db_id.get());
-    let mut begin = meta_db_prefix(self.tenant_id, self.phys_db_id.get());
-    let mut key_cnt = 0_u64;
-    let mut expire_cnt = 0_u64;
-    loop {
-      let pair_li = self
-        .view_scan(&view, &begin, &end, SCAN_MAX_COUNT as u32)
-        .await?;
-      if pair_li.is_empty() {
-        break;
-      }
-      let page_len = pair_li.len();
-      for (meta_key, raw) in pair_li {
-        begin = meta_key;
-        begin.push(0);
-        let meta = decode_meta(&raw)?;
-        if is_expired(&meta, now) || hash_all_expired(&meta, now)? {
-          continue;
-        }
-        key_cnt = key_cnt.saturating_add(1);
-        if meta.expire_at_ms != 0 {
-          expire_cnt = expire_cnt.saturating_add(1);
-        }
-      }
-      if page_len < SCAN_MAX_COUNT {
-        break;
-      }
-    }
-    Ok((key_cnt, expire_cnt))
-  }
-
   /// `SCAN`: walks live metadata rows in opaque physical cursor order.
   ///
   /// The whole call reuses one snapshot, so a concurrent insert or region split
@@ -362,13 +271,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = self.snapshot_view().await?;
     let now = self.now_ms(&view);
     let mut begin = if cursor.is_start() {
-      meta_db_prefix(self.tenant_id, self.phys_db_id.get())
+      meta_db_prefix(self.tenant_id, self.phys_db.get())
     } else {
       let mut key = self.meta_key_of_cursor(&cursor.hash8, &cursor.key);
       key.push(0);
       key
     };
-    let end = meta_db_end(self.tenant_id, self.phys_db_id.get());
+    let end = meta_db_end(self.tenant_id, self.phys_db.get());
     let work_budget = count.saturating_mul(SCAN_WORK_FACTOR);
     let mut scanned = 0_usize;
     let mut key_li = Vec::with_capacity(count);

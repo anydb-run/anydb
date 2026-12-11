@@ -6,20 +6,22 @@
 //! the secondary-index rows through that same transaction, so a container write
 //! and its index commit at one timestamp.
 
-use core::result::Result as CoreResult;
+use core::{result::Result as CoreResult, slice};
 
-use anydb_base::DatabaseId;
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 
 use crate::{
-  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType, encode_meta,
+  DbFence, Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType, encode_meta,
   gc::GcTask,
   key::{
     STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_GC, SYS_VALKEY_PREFIX_LI, chunk_key, meta_key,
+    parse_gc_key, parse_user_key_scope,
   },
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE, STRING_ENC_INT64},
   number::parse_i64,
+  phys_db::PhysDb,
   store::WriteOpt,
+  system_key::{db_map_decode, db_map_encode, db_map_key},
 };
 
 impl<B: KvClient + 'static> ValkeyStore<B> {
@@ -30,7 +32,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     meta: &ValkeyMeta,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    self.push_drop_db(self.phys_db_id.get(), key, meta, mutation_li)
+    self.push_drop_db(self.phys_db.get(), key, meta, mutation_li)
   }
 
   /// Appends a meta delete plus its GC task in one explicit database.
@@ -39,14 +41,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `db_id` while still reading the source through the bound database.
   pub fn push_drop_db(
     &self,
-    db_id: DatabaseId,
+    phys: PhysDb,
     key: &[u8],
     meta: &ValkeyMeta,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    let meta_key = meta_key(self.tenant_id, db_id, key);
+    let meta_key = meta_key(self.tenant_id, phys, key);
     mutation_li.push(MutationEntry::delete(&meta_key));
-    self.push_gc_db(db_id, meta, mutation_li)
+    self.push_gc_db(phys, meta, mutation_li)
   }
 
   /// Appends the GC task of one discarded external version.
@@ -55,20 +57,20 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     meta: &ValkeyMeta,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    self.push_gc_db(self.phys_db_id.get(), meta, mutation_li)
+    self.push_gc_db(self.phys_db.get(), meta, mutation_li)
   }
 
   /// Appends the GC task of one discarded external version in `db_id`.
   pub(crate) fn push_gc_db(
     &self,
-    db_id: DatabaseId,
+    phys: PhysDb,
     meta: &ValkeyMeta,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
     if !meta.owns_external_rows() {
       return Ok(());
     }
-    self.push_gc_task_db(db_id, meta.version, self.gc_enqueued_ms(), mutation_li)
+    self.push_gc_task_db(phys, meta.version, self.gc_enqueued_ms(), mutation_li)
   }
 
   /// Queues one abandoned container version for background cleanup.
@@ -78,12 +80,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self.commit(mutation_li).await
   }
 
-  /// Queues one abandoned container version of `db_id` for background cleanup.
-  pub(crate) async fn enqueue_gc_version_db(&self, db_id: DatabaseId, version: u64) -> Result<()> {
+  /// Queues one abandoned container version of `phys` for background cleanup.
+  pub(crate) async fn enqueue_gc_version_db(&self, phys: PhysDb, version: u64) -> Result<()> {
     let mut mutation_li = Vec::new();
-    self.push_gc_task_db(db_id, version, self.gc_enqueued_ms(), &mut mutation_li)?;
-    let txn = self.begin_txn().await?;
-    self.finish_txn_in_db(db_id, txn, mutation_li).await
+    self.push_gc_task_db(phys, version, self.gc_enqueued_ms(), &mut mutation_li)?;
+    self.commit(mutation_li).await
   }
 
   /// Appends the GC task of one explicit container version.
@@ -93,20 +94,20 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     enqueued_ts: u64,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    self.push_gc_task_db(self.phys_db_id.get(), version, enqueued_ts, mutation_li)
+    self.push_gc_task_db(self.phys_db.get(), version, enqueued_ts, mutation_li)
   }
 
   /// Appends the GC task of one explicit container version in `db_id`.
   pub fn push_gc_task_db(
     &self,
-    db_id: DatabaseId,
+    phys: PhysDb,
     version: u64,
     enqueued_ts: u64,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    let task = GcTask::new(self.tenant_id, db_id, version, enqueued_ts);
+    let task = GcTask::new(self.tenant_id, phys, version, enqueued_ts);
     let key = task.key();
-    self.keyspace.guard_gc_key(self.tenant_id, db_id, &key)?;
+    self.keyspace.guard_gc_key(self.tenant_id, phys, &key)?;
     mutation_li.push(MutationEntry::put(&key, &task.encode()));
     Ok(())
   }
@@ -164,7 +165,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if meta.encoding_tag() == STRING_ENC_CHUNKED {
       for (idx, chunk) in value.chunks(STRING_CHUNK_BYTES).enumerate() {
         let idx = u32::try_from(idx).map_err(|_| Error::TooLarge)?;
-        let chunk_key = chunk_key(self.tenant_id, self.phys_db_id.get(), opt.version, idx);
+        let chunk_key = chunk_key(self.tenant_id, self.phys_db.get(), opt.version, idx);
         mutation_li.push(MutationEntry::put(&chunk_key, chunk));
       }
     }
@@ -175,9 +176,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Commits one mutation batch read through `txn` and closes it.
+  ///
+  /// The batch is fenced against the `SYS_VALKEY_DB_MAP` row of the bound
+  /// logical database, so a concurrent rotation aborts this write instead of
+  /// letting it reach a physical range that is already slated for GC.
   pub async fn finish_txn(&self, txn: TiKvTxn<B>, mutation_li: Vec<MutationEntry>) -> Result<()> {
     self
-      .finish_txn_in_db(self.phys_db_id.get(), txn, mutation_li)
+      .finish_txn_fenced(&[self.bound_fence()], txn, mutation_li)
+      .await
+  }
+
+  /// Commits one fenced mutation batch whose keys belong to `fence_li`.
+  pub(crate) async fn finish_txn_fenced(
+    &self,
+    fence_li: &[DbFence],
+    txn: TiKvTxn<B>,
+    mutation_li: Vec<MutationEntry>,
+  ) -> Result<()> {
+    self
+      .finish_txn_fenced_with_hook(fence_li, txn, mutation_li, &[], &NoHook)
       .await
   }
 
@@ -199,27 +216,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     H::Error: From<Error>,
   {
     self
-      .finish_txn_in_db_with_hook(self.phys_db_id.get(), txn, mutation_li, key_li, hook)
+      .finish_txn_fenced_with_hook(&[self.bound_fence()], txn, mutation_li, key_li, hook)
       .await
   }
 
-  /// Commits one mutation batch whose keys belong to `db_id`.
-  pub(crate) async fn finish_txn_in_db(
+  /// Commits one fenced mutation batch after running `hook` in `txn`.
+  pub(crate) async fn finish_txn_fenced_with_hook<H>(
     &self,
-    db_id: DatabaseId,
-    txn: TiKvTxn<B>,
-    mutation_li: Vec<MutationEntry>,
-  ) -> Result<()> {
-    self
-      .finish_txn_in_db_with_hook(db_id, txn, mutation_li, &[], &NoHook)
-      .await
-  }
-
-  /// Commits one mutation batch of `db_id` after running `hook` in the same
-  /// transaction and flushes the reported indexes.
-  pub(crate) async fn finish_txn_in_db_with_hook<H>(
-    &self,
-    db_id: DatabaseId,
+    fence_li: &[DbFence],
     txn: TiKvTxn<B>,
     mutation_li: Vec<MutationEntry>,
     key_li: &[&[u8]],
@@ -235,22 +239,22 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(());
     }
     let flush_li = self
-      .commit_txn_in_db_with_hook(db_id, txn, mutation_li, key_li, hook)
+      .commit_txn_fenced_with_hook(fence_li, txn, mutation_li, key_li, hook)
       .await?;
     hook.after_commit(&flush_li).await
   }
 
-  /// Commits one mutation batch of `db_id` after running `hook` in the same
+  /// Commits one fenced mutation batch after running `hook` in the same
   /// transaction, returning the indexes to flush once the commit succeeded.
   ///
   /// The post-commit flush is deliberately a separate step: a caller that must
   /// reclaim pre-committed rows on failure has to know whether the batch
   /// reached the store before it queues that reclaimed version for GC.
-  pub(crate) async fn commit_txn_in_db_with_hook<H>(
+  pub(crate) async fn commit_txn_fenced_with_hook<H>(
     &self,
-    db_id: DatabaseId,
+    fence_li: &[DbFence],
     mut txn: TiKvTxn<B>,
-    mutation_li: Vec<MutationEntry>,
+    mut mutation_li: Vec<MutationEntry>,
     key_li: &[&[u8]],
     hook: &H,
   ) -> CoreResult<Vec<Box<str>>, H::Error>
@@ -261,7 +265,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if mutation_li.is_empty() {
       return Ok(Vec::new());
     }
-    self.validate_mutation_li(db_id, &mutation_li)?;
+    self.validate_mutation_li(&mutation_li)?;
+    self.fence_db_map(&txn, fence_li, &mut mutation_li).await?;
     let Some(primary) = mutation_li.first().map(|entry| entry.key.clone()) else {
       return Ok(Vec::new());
     };
@@ -273,31 +278,94 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(flush_li)
   }
 
+  /// Commits one internal batch that writes the map or GC rows itself.
+  ///
+  /// Rotation and GC tasks are the only writers allowed to skip the user-data
+  /// fence: they read and rewrite the map row with their own CAS loop.
+  pub(crate) async fn commit_raw(
+    &self,
+    mut txn: TiKvTxn<B>,
+    mutation_li: Vec<MutationEntry>,
+  ) -> Result<()> {
+    if mutation_li.is_empty() {
+      return Ok(());
+    }
+    self.validate_mutation_li(&mutation_li)?;
+    let primary = mutation_li
+      .first()
+      .map(|entry| entry.key.clone())
+      .ok_or(Error::CorruptMeta)?;
+    txn
+      .record_mutation_li(mutation_li, &primary)
+      .map_err(Error::from)?;
+    txn.commit().await.map_err(Error::from)?;
+    Ok(())
+  }
+
   /// Commits one mutation batch without a preceding transaction read.
   pub(crate) async fn commit(&self, mutation_li: Vec<MutationEntry>) -> Result<()> {
     if mutation_li.is_empty() {
       return Ok(());
     }
     let txn = self.begin_txn().await?;
-    self.finish_txn(txn, mutation_li).await
+    self.commit_raw(txn, mutation_li).await
+  }
+
+  /// Verifies every expected map row inside `txn`.
+  ///
+  /// A matching row pins the transaction with a shared lock, so a concurrent
+  /// `FLUSHDB`/`SWAPDB` write of the same row conflicts at prewrite instead of
+  /// committing under a stale binding. A missing row is accepted only for the
+  /// identity mapping, and a first write to a non-zero database stages the
+  /// identity row in the same transaction so `FLUSHALL` can discover it.
+  async fn fence_db_map(
+    &self,
+    txn: &TiKvTxn<B>,
+    fence_li: &[DbFence],
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<()> {
+    for fence in fence_li {
+      let key = db_map_key(self.tenant_id, fence.logical_db_id);
+      self.keyspace.guard_db_map_key(self.tenant_id, &key)?;
+      let raw = txn.batch_get(slice::from_ref(&key)).await?.pop();
+      let raw = raw.flatten();
+      let current = db_map_decode(fence.logical_db_id, raw.as_deref())?;
+      if current != fence.entry {
+        return Err(Error::DbEpochMismatch);
+      }
+      if raw.is_none() && fence.logical_db_id != 0 {
+        mutation_li.push(MutationEntry::put(&key, &db_map_encode(fence.entry)));
+      } else if !mutation_li.iter().any(|entry| entry.key == key) {
+        mutation_li.push(MutationEntry::shared_lock(&key));
+      }
+    }
+    Ok(())
   }
 
   /// Rejects mutations outside the user and per-database GC namespaces.
-  fn validate_mutation_li(&self, db_id: DatabaseId, mutation_li: &[MutationEntry]) -> Result<()> {
+  pub(crate) fn validate_mutation_li(&self, mutation_li: &[MutationEntry]) -> Result<()> {
     for entry in mutation_li {
       if entry.key.starts_with(SYS_VALKEY_GC) {
+        let (tenant_id, phys, _) = parse_gc_key(&entry.key).ok_or(Error::Namespace)?;
+        if tenant_id != self.tenant_id {
+          return Err(Error::Namespace);
+        }
         self
           .keyspace
-          .guard_gc_key(self.tenant_id, db_id, &entry.key)?;
+          .guard_gc_key(self.tenant_id, phys, &entry.key)?;
       } else if SYS_VALKEY_PREFIX_LI
         .iter()
         .any(|prefix| entry.key.starts_with(prefix))
       {
         self.keyspace.guard_system_key(self.tenant_id, &entry.key)?;
       } else {
+        let (tenant_id, phys) = parse_user_key_scope(&entry.key).ok_or(Error::Namespace)?;
+        if tenant_id != self.tenant_id {
+          return Err(Error::Namespace);
+        }
         self
           .keyspace
-          .guard_user_key(self.tenant_id, db_id, &entry.key)?;
+          .guard_user_key(self.tenant_id, phys, &entry.key)?;
       }
     }
     Ok(())

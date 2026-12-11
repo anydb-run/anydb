@@ -3,8 +3,8 @@ use core::{cell::Cell, future::Future};
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  Error, GcDrain, KeyValue, SetCfg, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg,
-  ZAddOutcome, ZItem, ZRangeBy, ZRangeCfg, ZScoreBound, decode_meta, meta_key, sub_key,
+  Error, GcDrain, KeyValue, PhysDb, SetCfg, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore,
+  ZAddCfg, ZAddOutcome, ZItem, ZRangeBy, ZRangeCfg, ZScoreBound, decode_meta, meta_key, sub_key,
   version_end,
 };
 use hio::MockRuntime;
@@ -39,6 +39,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 struct Fixture {
   store: ValkeyStore<MockTiKvClient>,
   cluster: MockCluster,
@@ -62,7 +66,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -70,8 +74,8 @@ impl Fixture {
   }
 
   fn tag_pair_li(&self, version: u64, tag: SubTag) -> Vec<KeyValue> {
-    let begin = sub_key(tenant(), db(), version, tag, b"");
-    let end = version_end(tenant(), db(), version);
+    let begin = sub_key(tenant(), phys(), version, tag, b"");
+    let end = version_end(tenant(), phys(), version);
     let physical_begin = self.keyspace.pack(&begin);
     let physical_end = self.keyspace.pack(&end);
     self
@@ -84,7 +88,7 @@ impl Fixture {
       )
       .into_iter()
       .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
-      .filter(|(key, _)| key.get(26) == Some(&tag.tag()))
+      .filter(|(key, _)| key.get(27) == Some(&tag.tag()))
       .collect()
   }
 }

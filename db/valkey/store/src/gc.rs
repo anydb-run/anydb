@@ -12,7 +12,7 @@
 use core::mem::size_of;
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{TenantId, TimeoutBudget, tso_physical_ms};
 use anydb_kv::{
   KvClient, MIN_PHYSICAL_TABLE_ID, MutationEntry, ReadMode, ScanReq, unsafe_destroy_range,
 };
@@ -26,6 +26,7 @@ use crate::{
     ByteRange, GcKeyTail, KeyValue, SYS_VALKEY_GC, db_end, db_prefix, gc_key, gc_queue_end,
     gc_queue_prefix,
   },
+  phys_db::{DbSpace, PhysDb},
   store::View,
   system_key::{pubsub_end, pubsub_expired, pubsub_key_ts, pubsub_prefix},
 };
@@ -56,7 +57,9 @@ const GC_QUEUE_SCAN_MAX: usize = 4_096;
 pub struct GcTask {
   /// Owning tenant.
   pub tenant_id: U64,
-  /// Owning database.
+  /// Namespace of the owning physical database.
+  pub space: u8,
+  /// Owning physical database identifier.
   pub db_id: U64,
   /// Discarded version.
   pub version: U64,
@@ -71,21 +74,36 @@ impl GcTask {
   /// Builds one GC task.
   #[inline]
   #[must_use]
-  pub const fn new(tenant_id: TenantId, db_id: DatabaseId, version: u64, enqueued_ts: u64) -> Self {
+  pub fn new(tenant_id: TenantId, phys: impl Into<PhysDb>, version: u64, enqueued_ts: u64) -> Self {
+    let phys = phys.into();
     Self {
       tenant_id: U64::new(tenant_id.get()),
-      db_id: U64::new(db_id.get()),
+      space: phys.space().tag(),
+      db_id: U64::new(phys.id()),
       version: U64::new(version),
       enqueued_ts: U64::new(enqueued_ts),
     }
   }
 
+  /// Physical database owning this task.
+  pub fn phys_db(&self) -> Result<PhysDb> {
+    let space = DbSpace::from_tag(self.space).ok_or(Error::CorruptMeta)?;
+    Ok(match space {
+      DbSpace::Identity => PhysDb::identity(self.db_id.get()),
+      DbSpace::Rotation => PhysDb::rotation(self.db_id.get()),
+    })
+  }
+
   /// Logical queue key of this task.
   #[must_use]
   pub fn key(&self) -> Vec<u8> {
+    let phys = match DbSpace::from_tag(self.space) {
+      Some(DbSpace::Identity) => PhysDb::identity(self.db_id.get()),
+      _ => PhysDb::rotation(self.db_id.get()),
+    };
     gc_key(
       TenantId::new(self.tenant_id.get()),
-      DatabaseId::new(self.db_id.get()),
+      phys,
       self.version.get(),
     )
   }
@@ -100,7 +118,9 @@ impl GcTask {
 
   /// Decodes one queue value produced by [`Self::encode`].
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    Self::read_from_bytes(raw).map_err(|_| Error::CorruptMeta)
+    let task = Self::read_from_bytes(raw).map_err(|_| Error::CorruptMeta)?;
+    DbSpace::from_tag(task.space).ok_or(Error::CorruptMeta)?;
+    Ok(task)
   }
 }
 
@@ -161,6 +181,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .ok_or(Error::CorruptMeta)?;
         let tail = GcKeyTail::ref_from_bytes(key_tail).map_err(|_| Error::CorruptMeta)?;
         if tail.tenant_id.get() != task.tenant_id.get()
+          || tail.space != task.space
           || tail.db_id.get() != task.db_id.get()
           || tail.version.get() != task.version.get()
         {
@@ -258,14 +279,36 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(())
   }
 
-  /// Range of one whole physical database of the bound tenant.
-  fn db_range(&self) -> Result<ByteRange> {
-    let db_id = self.phys_db_id.get();
-    let begin = db_prefix(self.tenant_id, db_id);
-    let end = db_end(self.tenant_id, db_id);
+  /// Destroys one whole physical database range immediately.
+  ///
+  /// The caller must have committed a rotation that no longer references
+  /// `phys`, so no concurrent writer can recreate a row inside the range.
+  pub(crate) async fn destroy_phys_now(&self, phys: PhysDb) -> Result<()> {
+    let begin = db_prefix(self.tenant_id, phys);
+    let end = db_end(self.tenant_id, phys);
     self
       .keyspace
-      .guard_user_range(self.tenant_id, db_id, &begin, &end)?;
+      .guard_user_range(self.tenant_id, phys, &begin, &end)?;
+    unsafe_destroy_range(
+      &self.backend,
+      &begin,
+      &end,
+      MIN_PHYSICAL_TABLE_ID,
+      TimeoutBudget::empty(),
+      Instant::now(),
+    )
+    .await?;
+    Ok(())
+  }
+
+  /// Range of one whole physical database of the bound tenant.
+  fn db_range(&self) -> Result<ByteRange> {
+    let phys = self.phys_db.get();
+    let begin = db_prefix(self.tenant_id, phys);
+    let end = db_end(self.tenant_id, phys);
+    self
+      .keyspace
+      .guard_user_range(self.tenant_id, phys, &begin, &end)?;
     Ok((begin, end))
   }
 
@@ -273,19 +316,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   pub(crate) fn version_range(&self, version: u64) -> Result<ByteRange> {
     self
       .keyspace
-      .validate_version_range(self.tenant_id, self.phys_db_id.get(), version)
+      .validate_version_range(self.tenant_id, self.phys_db.get(), version)
   }
 
   /// Scans the bounded GC queue of the bound tenant and database.
   async fn scan_gc(&self, begin: Option<&[u8]>, limit: u32) -> Result<Vec<KeyValue>> {
-    let begin = begin.map_or_else(
-      || gc_queue_prefix(self.tenant_id, self.phys_db_id.get()),
-      <[u8]>::to_vec,
-    );
-    let end = gc_queue_end(self.tenant_id, self.phys_db_id.get());
+    let phys = self.phys_db.get();
+    let begin = begin.map_or_else(|| gc_queue_prefix(self.tenant_id, phys), <[u8]>::to_vec);
+    let end = gc_queue_end(self.tenant_id, phys);
     self
       .keyspace
-      .guard_gc_range(self.tenant_id, self.phys_db_id.get(), &begin, &end)?;
+      .guard_gc_range(self.tenant_id, phys, &begin, &end)?;
     // Every page of one drain shares the TSO observed at its start.
     let ts = self.last_ts();
     Ok(

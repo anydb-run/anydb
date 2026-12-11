@@ -268,12 +268,12 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
       .saturating_mul(10)
       .max(1)
       .min(self.cfg.max_item_cnt.max(1));
-    let (begin, end) = pel_range(self.tenant_id(), self.db_id(), group_meta.version, group)?;
+    let (begin, end) = pel_range(self.tenant_id(), self.phys_db(), group_meta.version, group)?;
     let mut cursor = match start {
       StreamId::ZERO => begin,
       id => pel_key(
         self.tenant_id(),
-        self.db_id(),
+        self.phys_db(),
         group_meta.version,
         group,
         id,

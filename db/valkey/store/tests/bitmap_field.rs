@@ -3,7 +3,7 @@ use core::{cell::Cell, future::Future};
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  BITMAP_MAX_BITS, BitFieldOffset, BitFieldOp, BitFieldType, BitOverflow, Error,
+  BITMAP_MAX_BITS, BitFieldOffset, BitFieldOp, BitFieldType, BitOverflow, Error, PhysDb,
   STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore, decode_meta, meta_key,
 };
 use hio::MockRuntime;
@@ -34,6 +34,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").unwrap();
@@ -46,7 +50,7 @@ fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
 }
 
 fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Option<ValkeyMeta> {
-  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
   cluster
     .get_value(&physical, cluster.tso_one())
     .map(|raw| decode_meta(&raw).unwrap())

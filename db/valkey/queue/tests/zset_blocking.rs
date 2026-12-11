@@ -10,7 +10,7 @@ use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{Error, QueueCfg, ValkeyQueue};
 use anydb_valkey_store::{
-  ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem, decode_meta, meta_key,
+  PhysDb, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem, decode_meta, meta_key,
 };
 
 thread_local! {
@@ -87,6 +87,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 fn setup() -> (ValkeyQueue<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").unwrap();
@@ -125,7 +129,7 @@ fn store_for(cluster: &MockCluster, keyspace: &ValkeyKeyspace) -> ValkeyStore<Mo
 }
 
 fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> ValkeyMeta {
-  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
   let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
   decode_meta(&raw).unwrap()
 }
@@ -175,7 +179,7 @@ fn large_sorted_set_promotes_to_external_rows() {
     .map(|idx| (f64::from(idx), v(&format!("m{idx}"))))
     .collect();
   assert_eq!(block_on(queue.zadd(b"z", &pair_li)).unwrap(), 100);
-  let physical = keyspace.pack(&meta_key(tenant(), db(), b"z"));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), b"z"));
   let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
   let meta = decode_meta(&raw).unwrap();
   assert_eq!(meta.encoding_tag(), 1);

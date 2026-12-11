@@ -480,28 +480,28 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   }
 
   fn pel_low(&self, version: u64, group: &[u8], bound: IdBound) -> Result<Vec<u8>> {
-    let (begin, end) = pel_range(self.tenant_id(), self.db_id(), version, group)?;
+    let (begin, end) = pel_range(self.tenant_id(), self.phys_db(), version, group)?;
     match bound {
       IdBound::Minus => Ok(begin),
       IdBound::Plus => Ok(end),
-      IdBound::Included(id) => pel_key(self.tenant_id(), self.db_id(), version, group, id),
+      IdBound::Included(id) => pel_key(self.tenant_id(), self.phys_db(), version, group, id),
       IdBound::Excluded(id) => match id.succ() {
-        Some(next) => pel_key(self.tenant_id(), self.db_id(), version, group, next),
+        Some(next) => pel_key(self.tenant_id(), self.phys_db(), version, group, next),
         None => Ok(end),
       },
     }
   }
 
   fn pel_high(&self, version: u64, group: &[u8], bound: IdBound) -> Result<Vec<u8>> {
-    let (begin, end) = pel_range(self.tenant_id(), self.db_id(), version, group)?;
+    let (begin, end) = pel_range(self.tenant_id(), self.phys_db(), version, group)?;
     match bound {
       IdBound::Minus => Ok(begin),
       IdBound::Plus => Ok(end),
       IdBound::Included(id) => match id.succ() {
-        Some(next) => pel_key(self.tenant_id(), self.db_id(), version, group, next),
+        Some(next) => pel_key(self.tenant_id(), self.phys_db(), version, group, next),
         None => Ok(end),
       },
-      IdBound::Excluded(id) => pel_key(self.tenant_id(), self.db_id(), version, group, id),
+      IdBound::Excluded(id) => pel_key(self.tenant_id(), self.phys_db(), version, group, id),
     }
   }
 }

@@ -4,9 +4,9 @@ use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_kv::{KvError, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
-  Error, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem, ZRangeBy, ZRangeCfg,
-  ZScoreBound, decode_meta, encode_meta, meta_key, version_end, zset_sortable_decode,
-  zset_sortable_encode,
+  Error, PhysDb, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem, ZRangeBy,
+  ZRangeCfg, ZScoreBound, counter_slot_key, decode_meta, encode_meta, meta_key, version_end,
+  zset_sortable_decode, zset_sortable_encode,
 };
 use hio::MockRuntime;
 use ihash::HashMap;
@@ -40,6 +40,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 struct Fixture {
   store: ValkeyStore<MockTiKvClient>,
   cluster: MockCluster,
@@ -63,7 +67,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -77,10 +81,10 @@ impl Fixture {
   fn anchor_map(&self, version: u64) -> HashMap<u64, u64> {
     let mut out = HashMap::default();
     for (key, raw) in self.tag_pair_li(version, SubTag::Bct) {
-      if key.get(27) != Some(&0) {
+      if key.get(28) != Some(&0) {
         continue;
       }
-      let start = u64::from_be_bytes(key[28..36].try_into().unwrap());
+      let start = u64::from_be_bytes(key[29..37].try_into().unwrap());
       let count = u64::from_be_bytes(raw[8..16].try_into().unwrap());
       out.insert(start, count);
     }
@@ -88,8 +92,8 @@ impl Fixture {
   }
 
   fn tag_pair_li(&self, version: u64, tag: SubTag) -> PairLi {
-    let begin = anydb_valkey_store::sub_key(tenant(), db(), version, tag, b"");
-    let end = version_end(tenant(), db(), version);
+    let begin = anydb_valkey_store::sub_key(tenant(), phys(), version, tag, b"");
+    let end = version_end(tenant(), phys(), version);
     let physical_begin = self.keyspace.pack(&begin);
     let physical_end = self.keyspace.pack(&end);
     self
@@ -102,19 +106,16 @@ impl Fixture {
       )
       .into_iter()
       .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
-      .filter(|(key, _)| key.get(26) == Some(&tag.tag()))
+      .filter(|(key, _)| key.get(27) == Some(&tag.tag()))
       .collect()
   }
 
   /// Writes one counter shard of one container version.
   fn seed_shard(&self, version: u64, slot: u8, value: i64) {
     let write_li = vec![(
-      self.keyspace.pack(&anydb_valkey_store::counter_slot_key(
-        tenant(),
-        db(),
-        version,
-        slot,
-      )),
+      self
+        .keyspace
+        .pack(&counter_slot_key(tenant(), phys(), version, slot)),
       Some(value.to_be_bytes().to_vec()),
     )];
     let start_ts = self.cluster.tso_one();
@@ -130,7 +131,7 @@ impl Fixture {
     meta.len_mode = 1;
     meta.exact_len = -1;
     let write_li = vec![(
-      self.keyspace.pack(&meta_key(tenant(), db(), key)),
+      self.keyspace.pack(&meta_key(tenant(), phys(), key)),
       Some(encode_meta(&meta).unwrap()),
     )];
     let start_ts = self.cluster.tso_one();
@@ -168,7 +169,7 @@ fn inline_and_external_score_codec_is_little_endian() {
     .map(|(_, raw)| raw.clone())
     .expect("q00001 primary row");
   for (key, raw) in &data_li {
-    let member = key.get(27..).unwrap();
+    let member = key.get(28..).unwrap();
     let idx: usize = str::from_utf8(&member[1..]).unwrap().parse().unwrap();
     // Every primary row uses the shared little-endian score encoding.
     assert_eq!(raw, &(idx as f64).to_le_bytes().to_vec());
@@ -664,7 +665,7 @@ fn del_conflicts_with_a_held_shared_writer_lock() {
   f.promote_meta(b"z");
   f.seed_shard(version, 0, 100);
   let codec = f.cluster.codec("anydb").unwrap();
-  let guard_key = meta_key(tenant(), db(), b"z");
+  let guard_key = meta_key(tenant(), phys(), b"z");
   let mut guard = block_on(begin_mock(
     f.cluster.clone(),
     codec,
