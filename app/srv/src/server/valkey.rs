@@ -33,7 +33,6 @@ use crate::{
     bootstrap::ListenerHandle,
     lease::spawn_lease_renew_task,
     scope::{ModuleScope, ValkeyData, ValkeyRuntime},
-    usage::spawn_usage_rollup_task,
   },
 };
 
@@ -43,8 +42,6 @@ const AUTH_TENANT_CAP: usize = 64;
 const DEFAULT_VK_TENANT: &str = "anydb";
 /// Interval between background Valkey store GC drains.
 const GC_INTERVAL: Duration = Duration::from_secs(1);
-/// Messages one Valkey billing ring holds before a producer drops a slice.
-const VALKEY_USAGE_RING_CAP: usize = 4_096;
 
 /// Resolved control plane, data plane and storage backend of one scope.
 struct ValkeyPlaneSet {
@@ -106,20 +103,14 @@ async fn shared_valkey_runtime(
     &plane_set.data.prefix,
     cfg.valkey.inline_value_max_byte,
   ));
-  // A topology that owns an Infra usage ring installs it on the scope before
-  // the runtime is built; a standalone Valkey topology opens its own ring so
-  // every session still reports a slice instead of dropping it silently.
-  let installed_usage = scope.valkey_usage.borrow().clone();
-  let usage = match installed_usage {
-    Some(sender) => sender,
-    None => {
-      let (sender, receiver) = plane_set.cluster.open_usage_channel(VALKEY_USAGE_RING_CAP);
-      let rollup = spawn_usage_rollup_task(cfg, receiver, stop);
-      *scope.valkey_usage.borrow_mut() = Some(sender.clone());
-      *scope.valkey_usage_rollup.borrow_mut() = Some(rollup);
-      sender
-    }
-  };
+  // The topology installs its core-level billing ring on the scope before the
+  // runtime is built, so every session reports into the rollup the admin
+  // endpoint serves instead of a private, unobservable ring.
+  let usage = scope
+    .valkey_usage
+    .borrow()
+    .clone()
+    .ok_or_else(|| Error::Server(String::from("the module scope has no billing ring")))?;
   *scope.valkey_plane.borrow_mut() = Some(plane_set.cluster);
   let runtime = ValkeyRuntime {
     auth: Rc::new(auth),

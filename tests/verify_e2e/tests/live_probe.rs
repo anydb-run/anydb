@@ -11,9 +11,13 @@ mod support;
 
 use std::{
   fs::File,
-  io::{self, Read, Write},
-  os::fd::{FromRawFd, RawFd},
+  io::{self, ErrorKind, Read, Write},
+  os::{
+    fd::{FromRawFd, RawFd},
+    unix::process::ExitStatusExt,
+  },
   path::Path,
+  process::ExitStatus,
   rc::Rc,
   time::Duration,
 };
@@ -161,12 +165,51 @@ async fn read_pipe(file: Option<File>) -> Result<String, VerifyError> {
   .map_err(|err| message(err.to_string()))
 }
 
+/// Reaps one spawned host client and returns its wait status.
+///
+/// The runtime binds process spawning, but the process-watch contract that
+/// exports `waitpid` is not compiled into this suite, so the one symbol the
+/// reaping path needs is declared here. Every child the suite spawns has
+/// stdout and stderr redirected to pipes, so the status word is all that stays
+/// to be collected after both streams reach EOF.
+async fn wait_exit(pid: u32) -> Result<ExitStatus, VerifyError> {
+  spawn_blocking(move || {
+    let pid =
+      i32::try_from(pid).map_err(|_| message("child pid does not fit the platform type"))?;
+    let mut status: i32 = 0;
+    loop {
+      // SAFETY: `pid` names a direct child this process spawned and has not
+      // reaped yet, and `status` points to one writable `c_int`.
+      let rc = unsafe { waitpid(pid, &raw mut status, 0) };
+      if rc >= 0 {
+        return Ok(ExitStatus::from_raw(status));
+      }
+      let err = io::Error::last_os_error();
+      if err.kind() != ErrorKind::Interrupted {
+        return Err(message(err.to_string()));
+      }
+    }
+  })
+  .await
+  .map_err(|err| message(err.to_string()))?
+}
+
+// Waits for one child process to change state.
+//
+// SAFETY: this is the platform C library symbol already linked into the
+// process; callers pass a live child identifier and a writable status word.
+unsafe extern "C" {
+  fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+}
+
 /// Runs one psql command and returns `(exit_ok, stdout, stderr)`.
 ///
 /// Both streams are drained on the blocking pool while the loopback server
-/// keeps serving, so a slow client can never stall the worker core. The
-/// ON_ERROR_STOP setting reports every failed statement on stderr, which is
-/// what marks a smoke run as failed.
+/// keeps serving, so a slow client can never stall the worker core. The child
+/// is always reaped after its streams close, and only a timed-out child is
+/// killed first, so a reused identifier is never signalled. The ON_ERROR_STOP
+/// setting reports every failed statement on stderr, which also marks a smoke
+/// run as failed.
 async fn run_psql(port: u16, sql_li: &[&str]) -> Result<(bool, String, String), VerifyError> {
   let HostProc {
     pid,
@@ -174,17 +217,18 @@ async fn run_psql(port: u16, sql_li: &[&str]) -> Result<(bool, String, String), 
     stderr,
   } = spawn_psql(port, sql_li)?;
   let read = join(read_pipe(stdout), read_pipe(stderr));
-  match timeout(HOST_PROC_TIMEOUT, read).await {
-    Ok((stdout, stderr)) => {
-      let stdout = stdout?;
-      let stderr = stderr?;
-      Ok((stderr.is_empty(), stdout, stderr))
-    }
+  let (stdout, stderr) = match timeout(HOST_PROC_TIMEOUT, read).await {
+    Ok(completed) => completed,
     Err(_) => {
       let _ = current_driver().proc_kill(pid, ProcSignal::Kill);
-      Err(message("psql did not finish within the probe window"))
+      let _ = wait_exit(pid).await;
+      return Err(message("psql did not finish within the probe window"));
     }
-  }
+  };
+  let status = wait_exit(pid).await?;
+  let stdout = stdout?;
+  let stderr = stderr?;
+  Ok((status.success() && stderr.is_empty(), stdout, stderr))
 }
 
 /// Runs `docker ps` through the active `hio` process driver.
@@ -209,15 +253,20 @@ async fn docker_name_li() -> Result<Option<String>, VerifyError> {
     stderr,
   } = capture_proc(spawned);
   let read = join(read_pipe(stdout), read_pipe(stderr));
-  let (stdout, stderr) = timeout(HOST_PROC_TIMEOUT, read)
-    .await
-    .map_err(|_| message("docker ps did not finish within the probe window"))?;
+  let (stdout, stderr) = match timeout(HOST_PROC_TIMEOUT, read).await {
+    Ok(completed) => completed,
+    Err(_) => {
+      let _ = driver.proc_kill(pid, ProcSignal::Kill);
+      let _ = wait_exit(pid).await;
+      return Err(message("docker ps did not finish within the probe window"));
+    }
+  };
+  let status = wait_exit(pid).await?;
   let stdout = stdout?;
   let stderr = stderr?;
-  let _ = driver.proc_kill(pid, ProcSignal::Kill);
-  // A daemon reachability failure is reported by the CLI on stderr; an empty
-  // error stream means the listing itself succeeded.
-  Ok(stderr.is_empty().then_some(stdout))
+  // A daemon reachability failure is reported by the CLI on stderr or through a
+  // non-zero exit status; only a clean run means the listing itself succeeded.
+  Ok((status.success() && stderr.is_empty()).then_some(stdout))
 }
 
 /// Describes whether the optional Docker Compose stack is running.

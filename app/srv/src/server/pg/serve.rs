@@ -27,6 +27,8 @@ use super::{
   topology::{CancelPlan, worker_server_cnt},
   worker::{WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
+#[cfg(feature = "valkey")]
+use crate::server::usage::open_module_usage_sink;
 use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
@@ -108,6 +110,10 @@ where
 {
   let engine = instance.engine_handle();
   let usage_rollup = instance.usage_rollup();
+  // Module-engine sessions of this event loop report into the same rollup the
+  // admin endpoint serves, so Valkey billing stays observable next to SQL.
+  #[cfg(feature = "valkey")]
+  let module_usage_sender = open_module_usage_sink(&cfg, Rc::clone(&usage_rollup), &stop);
   let worker_cnt = instance.worker_core_cnt().max(1);
   let pg_enabled = cfg
     .engine_cfg(EngineKind::Pg)
@@ -181,6 +187,8 @@ where
   // certificate and the module runtimes are resolved once and released when
   // the serve call returns.
   let scope = Rc::new(ModuleScope::new());
+  #[cfg(feature = "valkey")]
+  scope.set_valkey_usage(module_usage_sender);
   // Every worker of this instance shares one engine context, so their
   // listeners must share one cancel registry and one notification pipeline.
   let registry = CancelRegistry::new().map_err(|err| Error::Server(err.to_string()))?;
