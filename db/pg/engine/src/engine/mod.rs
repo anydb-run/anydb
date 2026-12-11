@@ -25,7 +25,7 @@ use std::{
 pub(crate) use acl::{
   DefaultAclKey, DefaultAclPayload, LoadedAclState, PRIV_ALL_TABLE, PRIV_DELETE, PRIV_INSERT,
   PRIV_REFERENCES, PRIV_SELECT, PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE, PUBLIC_ROLE_ID,
-  PgAclState, RoleDefaultPayload, TableAclPayload,
+  PgAclState, RoleDefaultPayload, TableAclGrant, TableAclPayload,
 };
 use anydb_autoid::{
   AutoIdErr, AutoIdKey, AutoIdKind, BoundedAutoIdCache, SysIdAllocator, TiKvAutoIdStore,
@@ -123,6 +123,11 @@ pub struct ViewEntry {
 pub struct SequenceEntry {
   /// Planner-facing sequence metadata.
   pub meta: SequenceMeta,
+  /// Owning `(table_id, col_id)` of a `SERIAL`/identity sequence.
+  ///
+  /// Persisted at creation so `nextval`/`setval` resolve the shared DML column
+  /// key without scanning tables or reconstructing the sequence name.
+  pub owned_by: Option<(TableId, ColId)>,
   /// Last allocated value (`nextval`).
   pub current_val: i64,
   /// Increment step.

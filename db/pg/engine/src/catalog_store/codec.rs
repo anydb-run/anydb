@@ -31,7 +31,7 @@ use super::{
 use crate::{
   engine::{
     DefaultAclPayload, PublicationEntry, RoleDefaultPayload, SequenceEntry, SubscriptionEntry,
-    TableAclPayload, ViewEntry,
+    TableAclGrant, TableAclPayload, ViewEntry,
   },
   plugin_host::{PersistedCFunc, PersistedExtension},
   tier2::{GinEntrySnapshot, HnswEntrySnapshot, PartEntrySnapshot},
@@ -342,13 +342,15 @@ pub(crate) fn decode_view_entry(obj: &MetaObject) -> Result<ViewEntry> {
 }
 
 pub(crate) fn encode_seq_payload(entry: &SequenceEntry) -> Vec<u8> {
-  let mut w = Vec::with_capacity(34);
+  let mut w = Vec::with_capacity(44);
   w.push(PAYLOAD_VER);
   put_i64(&mut w, entry.current_val);
   put_i64(&mut w, entry.increment_by);
   put_i64(&mut w, entry.min_value);
   put_i64(&mut w, entry.max_value);
   put_bool(&mut w, entry.called);
+  put_opt_u64(&mut w, entry.owned_by.map(|(table_id, _)| table_id.get()));
+  put_opt_u32(&mut w, entry.owned_by.map(|(_, col_id)| col_id.get()));
   w
 }
 
@@ -360,6 +362,11 @@ pub(crate) fn decode_seq_entry(obj: &MetaObject) -> Result<SequenceEntry> {
   let min_value = r.i64()?;
   let max_value = r.i64()?;
   let called = r.bool()?;
+  let owned_by = match (r.opt_u64()?, r.opt_u32()?) {
+    (Some(table_id), Some(col_id)) => Some((TableId::new(table_id), ColId::new(col_id))),
+    (None, None) => None,
+    _ => return Err(corrupt("sequence owner requires both a table and a column")),
+  };
   r.finish()?;
   let pg_oid =
     NonZeroU32::new(obj.pg_oid).ok_or_else(|| corrupt("sequence oid must be non-zero"))?;
@@ -374,6 +381,7 @@ pub(crate) fn decode_seq_entry(obj: &MetaObject) -> Result<SequenceEntry> {
       max_value,
       cycle: false,
     },
+    owned_by,
     current_val,
     increment_by,
     min_value,
@@ -586,12 +594,15 @@ pub(crate) fn encode_routine_payload(src: &str, owner_role_id: Option<RoleId>) -
 }
 
 pub(crate) fn encode_table_acl_payload(acl: &TableAclPayload) -> Vec<u8> {
-  let mut w = Vec::with_capacity(22);
+  let mut w = Vec::with_capacity(10 + acl.grant_li.len() * 12);
   w.push(PAYLOAD_VER);
   w.push(EXT_TAG_TABLE_ACL);
   put_u64(&mut w, acl.table_id.get());
-  put_u64(&mut w, acl.role_id.get());
-  put_u32(&mut w, u32::from(acl.bits));
+  put_len(&mut w, acl.grant_li.len());
+  for grant in &acl.grant_li {
+    put_u64(&mut w, grant.role_id.get());
+    put_u32(&mut w, u32::from(grant.bits));
+  }
   w
 }
 
@@ -667,13 +678,15 @@ pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> 
     }
     EXT_TAG_TABLE_ACL => {
       let table_id = TableId::new(r.u64()?);
-      let role_id = RoleId::new(r.u64()?);
-      let bits = u16::try_from(r.u32()?).map_err(|_| corrupt("invalid table acl bits"))?;
-      DecodedExtPayload::TableAcl(TableAclPayload {
-        table_id,
-        role_id,
-        bits,
-      })
+      let grant_cnt = r.bounded_len(12)?;
+      let mut grant_li = Vec::with_capacity(grant_cnt);
+      for _ in 0..grant_cnt {
+        grant_li.push(TableAclGrant {
+          role_id: RoleId::new(r.u64()?),
+          bits: u16::try_from(r.u32()?).map_err(|_| corrupt("invalid table acl bits"))?,
+        });
+      }
+      DecodedExtPayload::TableAcl(TableAclPayload { table_id, grant_li })
     }
     EXT_TAG_DEFAULT_ACL => {
       let owner_id = RoleId::new(r.u64()?);

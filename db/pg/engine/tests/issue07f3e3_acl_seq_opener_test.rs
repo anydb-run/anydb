@@ -115,7 +115,7 @@ fn role_default_guc_enforces_switch_rules_db_scope_and_revocation() -> TestResul
 
     // `db_a` switches to `grp` at startup and inherits `bypass_rls`, whereas `db_b` stays `self_u`.
     let id_a = login(&f.auth, "rev07f3e3_role", "self_u", "db_a").await?;
-    let mut sess_a = EmbedSqlSession::new(Rc::clone(&f.engine), id_a);
+    let mut sess_a = EmbedSqlSession::new(Rc::clone(&f.engine), id_a.clone());
     assert_eq!(
       cell_str(&mut sess_a, "SELECT current_user")
         .await?
@@ -131,15 +131,22 @@ fn role_default_guc_enforces_switch_rules_db_scope_and_revocation() -> TestResul
       Some("self_u")
     );
 
-    // Revoking `grp` membership blocks startup escalation even with the stale GUC present.
+    // Revoking `grp` membership invalidates the stored startup role: opening a
+    // session and resolving a fresh login are both refused instead of falling
+    // back to the login role.
     exec_all(&mut f.admin, "REVOKE grp FROM self_u").await?;
-    let id_a_after = login(&f.auth, "rev07f3e3_role", "self_u", "db_a").await?;
-    let mut sess_a_after = EmbedSqlSession::new(Rc::clone(&f.engine), id_a_after);
-    assert_eq!(
-      cell_str(&mut sess_a_after, "SELECT current_user")
-        .await?
-        .as_deref(),
-      Some("self_u")
+    let reject = f
+      .engine
+      .validate_session_access(&id_a, false, TimeoutBudget::empty())
+      .await
+      .err()
+      .ok_or("stale startup role must reject session open")?;
+    assert_eq!(reject.sqlstate, "42501");
+    assert!(
+      login(&f.auth, "rev07f3e3_role", "self_u", "db_a")
+        .await
+        .is_err(),
+      "a login with a revoked startup role must be refused"
     );
 
     // Re-grant tenant-wide default, drop minimum-db_id `main_db`, and verify reload on peer node.
@@ -337,6 +344,17 @@ fn sequence_setval_truncate_restart_and_template_clone() -> TestResult {
       tpl_second >= 45,
       "expected monotonic step >= 45, got {tpl_second}"
     );
+
+    // The persisted owner makes `DROP TABLE` drop the `SERIAL` sequence too.
+    exec_all(&mut f.admin, "DROP TABLE ser_t").await?;
+    assert!(
+      f.engine
+        .dir
+        .borrow()
+        .sequence_in(f.tenant_id, f.db_id, SchemaId::new(1), "ser_t_id_seq")
+        .is_none(),
+      "DROP TABLE must drop the sequence owned by its identity column"
+    );
     Ok::<(), String>(())
   })
 }
@@ -350,8 +368,9 @@ fn drop_table_cleans_acl_ext_and_grant_resolves_multi_target_and_search_path() -
       &mut f.admin,
       r#"
       CREATE ROLE reader LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
-      GRANT CONNECT ON DATABASE main_db TO reader;
-      GRANT USAGE ON SCHEMA public TO reader;
+      CREATE ROLE reader2 LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      GRANT CONNECT ON DATABASE main_db TO reader, reader2;
+      GRANT USAGE ON SCHEMA public TO reader, reader2;
       CREATE SCHEMA s;
       CREATE SCHEMA alt;
       GRANT USAGE ON SCHEMA alt TO reader;
@@ -362,6 +381,7 @@ fn drop_table_cleans_acl_ext_and_grant_resolves_multi_target_and_search_path() -
       INSERT INTO t VALUES (8);
       INSERT INTO alt.only_alt VALUES (9);
       GRANT SELECT ON s, t TO reader;
+      GRANT SELECT ON t TO reader2;
       SET search_path TO alt, public;
       GRANT SELECT ON only_alt TO reader;
       SET search_path TO public;
@@ -378,7 +398,7 @@ fn drop_table_cleans_acl_ext_and_grant_resolves_multi_target_and_search_path() -
       .meta
       .table_id
       .get();
-    let prefix = format!("acl:t:{table_t_id}:");
+    let acl_name = format!("acl:t:{table_t_id}");
     let before_li = f
       .engine
       .catalog
@@ -391,8 +411,8 @@ fn drop_table_cleans_acl_ext_and_grant_resolves_multi_target_and_search_path() -
       .await
       .map_err(|e| e.to_string())?;
     assert!(
-      before_li.iter().any(|obj| obj.name.starts_with(&prefix)),
-      "expected persisted table ACL entry before DROP TABLE"
+      before_li.iter().any(|obj| obj.name.as_str() == acl_name),
+      "expected the persisted table ACL record before DROP TABLE"
     );
 
     let reader_id = login(&f.auth, "rev07f3e3_acl", "reader", "main_db").await?;
@@ -416,6 +436,22 @@ fn drop_table_cleans_acl_ext_and_grant_resolves_multi_target_and_search_path() -
       Some("9")
     );
 
+    // Both grantees share the table's single ACL record, and a cold reload
+    // rebuilds every grant from that record.
+    let reader2_id = login(&f.auth, "rev07f3e3_acl", "reader2", "main_db").await?;
+    let mut reader2_sess = EmbedSqlSession::new(Rc::clone(&f.engine), reader2_id);
+    f.engine.mark_db_stale(f.tenant_id, f.db_id, 0, None);
+    f.engine
+      .ensure_db_loaded(f.tenant_id, f.db_id, TimeoutBudget::empty())
+      .await
+      .map_err(|e| e.to_string())?;
+    for sess in [&mut reader_sess, &mut reader2_sess] {
+      assert_eq!(
+        cell_str(sess, "SELECT id FROM t").await?.as_deref(),
+        Some("8")
+      );
+    }
+
     exec_all(&mut f.admin, "DROP TABLE t").await?;
     let after_li = f
       .engine
@@ -429,8 +465,8 @@ fn drop_table_cleans_acl_ext_and_grant_resolves_multi_target_and_search_path() -
       .await
       .map_err(|e| e.to_string())?;
     assert!(
-      !after_li.iter().any(|obj| obj.name.starts_with(&prefix)),
-      "stale table ACL entry must be deleted on DROP TABLE"
+      !after_li.iter().any(|obj| obj.name.as_str() == acl_name),
+      "the table ACL record must be deleted on DROP TABLE"
     );
     Ok::<(), String>(())
   })

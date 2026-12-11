@@ -238,6 +238,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
               max_value,
               cycle: lower_options.contains("cycle"),
             },
+            owned_by: None,
             current_val: start_val,
             increment_by,
             min_value,

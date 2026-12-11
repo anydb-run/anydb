@@ -3,6 +3,7 @@
 use anydb_kv::KvClient;
 
 use super::{prelude::*, *};
+use crate::auth::role_member_pair_li;
 
 impl<B: KvClient> EmbedSqlSession<B> {
   /// Current invalidation epoch of the session's database.
@@ -43,6 +44,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
       login_auth.role_name.to_string(),
     );
     let mut effective_auth = auth;
+    // `validate_session_access` rejects a configured startup role that lost its
+    // membership or database scope, so an opened session only re-applies a role
+    // that survived that recheck. A direct constructor still verifies the same
+    // invariants before it can widen the login identity.
     if let Some((target_id, _)) = engine.acl.borrow().role_default_role(
       effective_auth.tenant_id,
       effective_auth.role_id,
@@ -53,24 +58,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .iter()
         .find(|role| role.engine == EngineKind::Pg && role.role_id == target_id)
     {
-      let mut name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
-      for role in &snapshot.role_li {
-        name_by_id.insert(role.role_id, role.name.clone());
-      }
-      let member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)> = snapshot
-        .role_member_li
-        .iter()
-        .filter_map(|edge| {
-          Some((
-            name_by_id.get(&edge.role_id)?.clone(),
-            name_by_id.get(&edge.member_id)?.clone(),
-          ))
-        })
-        .collect();
       let member_ok = login_auth.is_superuser
         || (target.scope != RoleScope::ClusterSuperuser
           && resolve_role_member(
-            &member_li,
+            &role_member_pair_li(&snapshot),
             login_auth.role_name.as_str(),
             target.name.as_str(),
           ));
@@ -325,7 +316,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
         let target = catalog
           .role_li
           .iter()
-          .find(|role| role.name.as_str().eq_ignore_ascii_case(name))
+          .find(|role| {
+            role.engine == EngineKind::Pg && role.name.as_str().eq_ignore_ascii_case(name)
+          })
           .cloned()
           .ok_or_else(|| {
             pg_error(

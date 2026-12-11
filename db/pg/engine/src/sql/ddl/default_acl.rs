@@ -31,7 +31,10 @@ pub(super) async fn exec_alter_default_priv<B: KvClient>(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let Some(parsed) = parse_alter_default_priv(sql) else {
-    return Ok(());
+    return Err(pg_error(
+      SQLSTATE_SYNTAX_ERROR,
+      "unrecognized ALTER DEFAULT PRIVILEGES syntax",
+    ));
   };
   let owner_id = match parsed.owner_name {
     Some(name) => resolve_owner_target(engine, auth, &name, budget).await?,

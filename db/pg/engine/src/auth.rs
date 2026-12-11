@@ -10,14 +10,19 @@
 use std::{io, rc::Rc};
 
 use anydb_base::{
-  AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, RoleScope, TenantId,
-  TimeoutBudget,
+  AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, RoleScope,
+  TenantId, TimeoutBudget,
 };
 use anydb_catalog::{DatabaseMeta, Error as CatalogError};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv::{KvClient, TiKvClient};
-use anydb_pg_err::{PgDiag, SQLSTATE_INVALID_CATALOG_NAME};
+use anydb_pg_err::{
+  PgDiag, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+  SQLSTATE_INVALID_CATALOG_NAME, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE, SQLSTATE_UNDEFINED_OBJECT,
+};
 use anydb_pg_proto::{AuthLookup, pg_error};
+use anydb_plan::resolve_role_member;
 use anydb_runtime::Error as RuntimeError;
 use anydb_tenant::{
   AuthLookup as TenantAuthLookup, Error as TenantError, RoleMember, TenantMeta, TenantPlane,
@@ -25,9 +30,9 @@ use anydb_tenant::{
 };
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
-use ihash::{HashSet, HashSetExt};
+use ihash::{HashMap, HashSet, HashSetExt};
 
-use crate::engine::EngineCtx;
+use crate::{engine::EngineCtx, sql::exec_bridge::engine_diag};
 
 /// Tenant snapshots one worker core keeps resident.
 const DEFAULT_TENANT_CACHE_CAP: usize = 1_024;
@@ -213,22 +218,21 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Validates connection, database access, membership, and optional replication privilege.
+  ///
+  /// Every failure keeps its own SQLSTATE: a storage or control-plane fault is
+  /// reported as an internal error instead of an administrative shutdown, a
+  /// missing database is `3D000`, a disabled login is `28000` and a database
+  /// refusing connections is `55000`.
   pub async fn validate_session_access(
     &self,
     auth: &SessionIdentity,
     require_repl: bool,
     budget: TimeoutBudget,
   ) -> anydb_pg_proto::PgResult<()> {
-    if self
+    self
       .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
       .await
-      .is_err()
-    {
-      return Err(pg_error(
-        "57P01",
-        "terminating connection due to administrator command",
-      ));
-    }
+      .map_err(session_access_diag)?;
     if self
       .dir
       .borrow()
@@ -236,36 +240,49 @@ impl<B: KvClient> EngineCtx<B> {
       .is_none()
     {
       return Err(pg_error(
-        "57P01",
-        "terminating connection due to administrator command",
+        SQLSTATE_INVALID_CATALOG_NAME,
+        format!("database \"{}\" does not exist", auth.db_name),
       ));
     }
-    let Ok(snapshot) = self.tenant_snapshot(auth.tenant_id, budget).await else {
-      return Err(pg_error(
-        "57P01",
-        "terminating connection due to administrator command",
-      ));
-    };
+    let snapshot = self
+      .tenant_snapshot(auth.tenant_id, budget)
+      .await
+      .map_err(session_access_diag)?;
     let Some(role) = snapshot
       .role_li
       .iter()
-      .find(|r| r.engine == EngineKind::Pg && r.role_id == auth.role_id && r.can_login)
+      .find(|r| r.engine == EngineKind::Pg && r.role_id == auth.role_id)
     else {
       return Err(pg_error(
-        "57P01",
-        "terminating connection due to administrator command",
+        SQLSTATE_UNDEFINED_OBJECT,
+        format!("role \"{}\" does not exist", auth.role_name),
       ));
     };
+    if !role.can_login {
+      return Err(pg_error(
+        SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+        format!("role \"{}\" is not permitted to log in", auth.role_name),
+      ));
+    }
     let Some(database) = snapshot
       .database_li
       .iter()
-      .find(|db| db.db_id == auth.db_id && db.allow_connections)
+      .find(|db| db.db_id == auth.db_id)
     else {
       return Err(pg_error(
-        "57P01",
-        "terminating connection due to administrator command",
+        SQLSTATE_INVALID_CATALOG_NAME,
+        format!("database \"{}\" does not exist", auth.db_name),
       ));
     };
+    if !database.allow_connections {
+      return Err(pg_error(
+        SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        format!(
+          "database \"{}\" is not currently accepting connections",
+          database.name
+        ),
+      ));
+    }
     if !role_can_access_db(role, database, &snapshot) {
       return Err(pg_error("42501", "permission denied for database"));
     }
@@ -275,6 +292,18 @@ impl<B: KvClient> EngineCtx<B> {
         "must be superuser or replication role to start replication",
       ));
     }
+    let startup_role =
+      self
+        .acl
+        .borrow()
+        .role_default_role(auth.tenant_id, auth.role_id, auth.db_id);
+    validate_startup_role(
+      role,
+      auth.db_id,
+      &snapshot,
+      startup_role.as_ref().map(|(id, name)| (*id, name.as_str())),
+    )
+    .map_err(|reject| startup_role_diag(reject, auth.db_name.as_str()))?;
     Ok(())
   }
 
@@ -328,6 +357,111 @@ fn role_can_access_db(
   false
 }
 
+/// Rejection reason of a configured `ALTER ROLE ... SET role` target.
+enum StartupRoleReject<'a> {
+  /// The configured target role no longer exists in the tenant.
+  Missing(&'a str),
+  /// The login role is no longer a member of the configured target role.
+  NotGranted,
+  /// The configured target role belongs to another database.
+  DatabaseScope,
+}
+
+/// Builds the `(granted role, member role)` name pairs of one tenant snapshot.
+pub(crate) fn role_member_pair_li(
+  snapshot: &TenantSnapshot,
+) -> Vec<(LocalHipStr<'static>, LocalHipStr<'static>)> {
+  let mut name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
+  for role in snapshot
+    .role_li
+    .iter()
+    .filter(|role| role.engine == EngineKind::Pg)
+  {
+    name_by_id.insert(role.role_id, role.name.clone());
+  }
+  snapshot
+    .role_member_li
+    .iter()
+    .filter(|edge| edge.engine == EngineKind::Pg)
+    .filter_map(|edge| {
+      Some((
+        name_by_id.get(&edge.role_id)?.clone(),
+        name_by_id.get(&edge.member_id)?.clone(),
+      ))
+    })
+    .collect()
+}
+
+/// Rechecks a configured startup role before a session may assume it.
+///
+/// A role that vanished, lost its membership edge or belongs to another
+/// database is rejected instead of silently leaving the session on the login
+/// role, because the stored configuration would otherwise grant a stale
+/// escalation.
+fn validate_startup_role<'a>(
+  login: &TenantRole,
+  db_id: DatabaseId,
+  snapshot: &TenantSnapshot,
+  target: Option<(RoleId, &'a str)>,
+) -> Result<(), StartupRoleReject<'a>> {
+  let Some((target_id, target_name)) = target else {
+    return Ok(());
+  };
+  let Some(role) = snapshot
+    .role_li
+    .iter()
+    .find(|role| role.engine == EngineKind::Pg && role.role_id == target_id)
+  else {
+    return Err(StartupRoleReject::Missing(target_name));
+  };
+  if login.scope != RoleScope::ClusterSuperuser {
+    if role.scope == RoleScope::ClusterSuperuser {
+      return Err(StartupRoleReject::NotGranted);
+    }
+    let pair_li = role_member_pair_li(snapshot);
+    if !resolve_role_member(&pair_li, login.name.as_str(), role.name.as_str()) {
+      return Err(StartupRoleReject::NotGranted);
+    }
+  }
+  if let Some(allowed) = role.allowed_db_id
+    && allowed != db_id
+    && role.scope != RoleScope::ClusterSuperuser
+  {
+    return Err(StartupRoleReject::DatabaseScope);
+  }
+  Ok(())
+}
+
+/// Renders one startup-role rejection with its exact SQLSTATE.
+fn startup_role_diag(reject: StartupRoleReject<'_>, db_name: &str) -> Box<PgDiag> {
+  match reject {
+    StartupRoleReject::Missing(name) => pg_error(
+      SQLSTATE_UNDEFINED_OBJECT,
+      format!("role \"{name}\" configured by ALTER ROLE ... SET role does not exist"),
+    ),
+    StartupRoleReject::NotGranted => pg_error(
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      "permission denied: the configured startup role is no longer granted to this login",
+    ),
+    StartupRoleReject::DatabaseScope => pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      format!("cannot set the configured startup role in database \"{db_name}\""),
+    ),
+  }
+}
+
+/// Renders one session-open read failure with the SQLSTATE of its root cause.
+///
+/// Storage failures keep the KV layer's recovery class instead of collapsing
+/// into an internal error, so a client still distinguishes a retryable
+/// conflict from a permanent catalog fault.
+fn session_access_diag(err: RuntimeError) -> Box<PgDiag> {
+  match err {
+    RuntimeError::Kv(kv) => pg_error(kv.sqlstate(), kv.to_string()),
+    other => engine_diag(other),
+  }
+}
+
 /// Maps one control-plane read failure onto the authentication error contract.
 ///
 /// A failover window must never be reported as a bad password. Only a missing
@@ -375,7 +509,7 @@ impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
     let role = snapshot
       .role_li
       .iter()
-      .find(|role| role.role_id == tenant_lookup.identity.role_id)
+      .find(|role| role.engine == EngineKind::Pg && role.role_id == tenant_lookup.identity.role_id)
       .ok_or(BaseError::Auth)?;
     let database = Self::resolve_database(role, req.database_name, tenant_id, &snapshot)?;
     {
@@ -389,6 +523,24 @@ impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
       .ensure_db_loaded(tenant_id, database.db_id, timeout)
       .await
       .map_err(resolve_auth_error)?;
+    let startup_role =
+      self
+        .engine
+        .acl
+        .borrow()
+        .role_default_role(tenant_id, role.role_id, database.db_id);
+    validate_startup_role(
+      role,
+      database.db_id,
+      &snapshot,
+      startup_role.as_ref().map(|(id, name)| (*id, name.as_str())),
+    )
+    .map_err(|reject| match reject {
+      StartupRoleReject::Missing(_) | StartupRoleReject::NotGranted => BaseError::Permission,
+      StartupRoleReject::DatabaseScope => {
+        BaseError::InvalidParameter("configured startup role is bound to another database")
+      }
+    })?;
     let role_cap = tenant_lookup.role_cap();
     let identity = SessionIdentity {
       db_id: database.db_id,
