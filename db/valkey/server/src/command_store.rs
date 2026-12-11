@@ -22,8 +22,10 @@ use crate::{
   command_bitmap::exec_bitmap_cmd,
   command_geo_hll::exec_geo_hll_cmd,
   command_hash::exec_hash_cmd,
+  command_json::exec_json_cmd,
   command_key::exec_key_cmd,
   command_list::exec_list_cmd,
+  command_search::exec_search_cmd,
   command_set::exec_set_cmd,
   command_stream::exec_stream_cmd,
   command_string::exec_string_cmd,
@@ -240,7 +242,13 @@ pub(crate) async fn exec_data_cmd<B: KvClient + 'static>(
   if exec_list_cmd(ctx, name, arg_li, sink).await? {
     return Ok(true);
   }
-  exec_stream_cmd(ctx, name, arg_li, sink).await
+  if exec_stream_cmd(ctx, name, arg_li, sink).await? {
+    return Ok(true);
+  }
+  if exec_json_cmd(ctx, name, arg_li, sink).await? {
+    return Ok(true);
+  }
+  exec_search_cmd(ctx, name, arg_li, sink).await
 }
 
 /// Rejects one command whose statement budget already expired or was aborted.

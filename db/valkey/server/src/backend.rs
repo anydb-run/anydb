@@ -1,14 +1,23 @@
 //! Storage backend bridge, active session kill tracking and per-tenant Lua state.
 
-use core::cell::{Cell, RefCell};
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+  result::Result as CoreResult,
+};
 use std::rc::Rc;
 
-use anydb_base::{BoundedLru, DatabaseId, KeyspaceId, TenantId};
+use anydb_base::{BoundedLru, DatabaseId, JsonbDoc, KeyspaceId, TenantId};
 use anydb_kv::KvClient;
 pub use anydb_kv::TiKvClient;
+use anydb_valkey_json::JsonEngine;
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_queue::{QueueCfg, Result as QueueResult, ValkeyQueue};
-use anydb_valkey_store::{Result as StoreResult, STRING_CHUNK_BYTES, ValkeyKeyspace, ValkeyStore};
+use anydb_valkey_search::SearchEngine;
+use anydb_valkey_store::{
+  Error as StoreError, JsonBlobStore, JsonEdit, Result as StoreResult, STRING_CHUNK_BYTES,
+  ValkeyKeyspace, ValkeyStore,
+};
 use hio::{
   select,
   sync::{AbortSource, AbortToken},
@@ -173,6 +182,18 @@ impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
       .set(self.logical_byte.get().saturating_add(delta));
   }
 
+  /// Opens the long-lived JSON engine of this command.
+  #[inline]
+  pub(crate) fn open_json(&self) -> StoreResult<JsonHandle<B>> {
+    self.backend.open_json(self.tenant_id, self.db_id)
+  }
+
+  /// Opens the long-lived search engine of this command.
+  #[inline]
+  pub(crate) fn open_search(&self) -> SearchHandle<B> {
+    self.backend.open_search(self.tenant_id, self.db_id)
+  }
+
   /// Accumulates one payload write.
   #[inline]
   pub(crate) fn add_written(&self, byte: usize) {
@@ -228,8 +249,85 @@ const STORE_CACHE_CAP: usize = 256;
 /// Cached queue engines one worker core keeps before the least recently used is dropped.
 const QUEUE_CACHE_CAP: usize = 256;
 
+/// Cached JSON engines one worker core keeps before the least recently used is dropped.
+const JSON_CACHE_CAP: usize = 256;
+
+/// Cached search engines one worker core keeps before the least recently used is dropped.
+const SEARCH_CACHE_CAP: usize = 256;
+
+/// Container version of the persisted search rows of every database.
+///
+/// Search rows are indexed by a fixed version because the schema and document
+/// rows live outside the per-key container version space; dropping an index
+/// reclaims its own interval through `FT.DROPINDEX`.
+const SEARCH_VERSION: u64 = 1;
+
 /// Shared handle of one cached queue engine.
 type QueueHandle<B> = Rc<ValkeyQueue<B>>;
+
+/// [`JsonBlobStore`] over the shared cached store of one worker core.
+///
+/// The engine borrows the store through an `Rc`, so the document engine and
+/// the data command family share one deferred expiry queue and one sampling
+/// seed instead of opening a second store per database.
+pub(crate) struct JsonStore<B: KvClient + 'static>(Rc<ValkeyStore<B>>);
+
+impl<B: KvClient + 'static> JsonStore<B> {
+  /// Binds the document engine to one cached store.
+  #[inline]
+  pub(crate) fn new(store: Rc<ValkeyStore<B>>) -> Self {
+    Self(store)
+  }
+}
+
+impl<B: KvClient + 'static> Clone for JsonStore<B> {
+  fn clone(&self) -> Self {
+    Self(Rc::clone(&self.0))
+  }
+}
+
+impl<B: KvClient + 'static> JsonBlobStore for JsonStore<B> {
+  fn json_edit<T, E, F>(
+    &self,
+    key: &[u8],
+    edit: F,
+  ) -> impl Future<Output = CoreResult<JsonEdit<T>, E>>
+  where
+    F: FnOnce(Option<&JsonbDoc>) -> CoreResult<JsonEdit<T>, E>,
+    E: From<StoreError>,
+  {
+    self.0.json_edit(key, edit)
+  }
+
+  fn json_edit_many<T, E, F>(
+    &self,
+    key_li: &[Vec<u8>],
+    edit: F,
+  ) -> impl Future<Output = CoreResult<T, E>>
+  where
+    F: FnOnce(&[Option<JsonbDoc>]) -> CoreResult<(Vec<Option<JsonbDoc>>, T), E>,
+    E: From<StoreError>,
+  {
+    self.0.json_edit_many(key_li, edit)
+  }
+
+  fn json_load(&self, key: &[u8]) -> impl Future<Output = StoreResult<Option<JsonbDoc>>> {
+    self.0.json_load(key)
+  }
+
+  fn json_load_many(
+    &self,
+    key_li: &[Vec<u8>],
+  ) -> impl Future<Output = StoreResult<Vec<Option<JsonbDoc>>>> {
+    self.0.json_load_many(key_li)
+  }
+}
+
+/// Shared handle of one cached JSON engine.
+pub(crate) type JsonHandle<B> = Rc<JsonEngine<JsonStore<B>>>;
+
+/// Shared handle of one cached search engine.
+pub(crate) type SearchHandle<B> = Rc<SearchEngine<B>>;
 
 /// Per-core store configuration shared by wire commands and Lua `redis.call`.
 ///
@@ -243,6 +341,8 @@ pub struct ValkeyBackend<B: KvClient + 'static> {
   touched_db: RefCell<HashMap<TenantId, HashSet<u64>>>,
   store_map: BoundedLru<StoreKey, StoreHandle<B>>,
   queue_map: BoundedLru<StoreKey, QueueHandle<B>>,
+  json_map: BoundedLru<StoreKey, JsonHandle<B>>,
+  search_map: BoundedLru<StoreKey, SearchHandle<B>>,
   inline_max_byte: usize,
   blocked_client: Cell<usize>,
 }
@@ -257,6 +357,8 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       touched_db: RefCell::new(HashMap::new()),
       store_map: BoundedLru::with_const_cap::<STORE_CACHE_CAP>(),
       queue_map: BoundedLru::with_const_cap::<QUEUE_CACHE_CAP>(),
+      json_map: BoundedLru::with_const_cap::<JSON_CACHE_CAP>(),
+      search_map: BoundedLru::with_const_cap::<SEARCH_CACHE_CAP>(),
       inline_max_byte,
       blocked_client: Cell::new(0),
     }
@@ -359,6 +461,53 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     Ok(queue)
   }
 
+  /// Returns the long-lived [`JsonEngine`] of `(tenant_id, db_id)`.
+  ///
+  /// The engine wraps the same cached [`ValkeyStore`] as the data commands, so
+  /// a document written through `JSON.*` is immediately visible to every other
+  /// command of the database and the deferred expiry state stays shared.
+  pub(crate) fn open_json(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> StoreResult<JsonHandle<B>> {
+    self.record_db(tenant_id, db_id);
+    if let Some(engine) = self.json_map.get(&(tenant_id, db_id)) {
+      return Ok(engine);
+    }
+    let engine = Rc::new(JsonEngine::new(JsonStore::new(
+      self.open(tenant_id, db_id)?,
+    )));
+    drop(self.json_map.insert((tenant_id, db_id), Rc::clone(&engine)));
+    Ok(engine)
+  }
+
+  /// Returns the long-lived [`SearchEngine`] of `(tenant_id, db_id)`.
+  ///
+  /// Every search row is persisted under a fixed scope version, so any worker
+  /// core resolves the same index definitions and documents from the shared
+  /// cluster. The instance itself only caches the index list of one schema
+  /// generation.
+  pub(crate) fn open_search(&self, tenant_id: TenantId, db_id: DatabaseId) -> SearchHandle<B> {
+    self.record_db(tenant_id, db_id);
+    if let Some(engine) = self.search_map.get(&(tenant_id, db_id)) {
+      return engine;
+    }
+    let engine = Rc::new(SearchEngine::with_scope(
+      self.client.clone(),
+      self.keyspace.clone(),
+      tenant_id,
+      db_id,
+      SEARCH_VERSION,
+    ));
+    drop(
+      self
+        .search_map
+        .insert((tenant_id, db_id), Rc::clone(&engine)),
+    );
+    engine
+  }
+
   /// Marks one client as actively blocked until the guard drops.
   pub(crate) fn block_guard(&self) -> BlockedGuard<'_> {
     self
@@ -383,5 +532,13 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       .queue_map
       .remove_where(|(tenant, _), _| *tenant == tenant_id);
     drop(queue_li);
+    let json_li = self
+      .json_map
+      .remove_where(|(tenant, _), _| *tenant == tenant_id);
+    drop(json_li);
+    let search_li = self
+      .search_map
+      .remove_where(|(tenant, _), _| *tenant == tenant_id);
+    drop(search_li);
   }
 }

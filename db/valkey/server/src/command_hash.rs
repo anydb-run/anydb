@@ -10,6 +10,7 @@ use anydb_valkey_store::{
 
 use crate::{
   backend::StoreCtx,
+  command_search::{index_err, sync_hash_write},
   command_store::{
     arity_err, bool_reply, cursor_decode, cursor_text, format_f64, integer_reply, parse_f64,
     parse_i64, store_err, syntax_err,
@@ -39,6 +40,9 @@ pub(crate) async fn exec_hash_cmd<B: KvClient + 'static>(
       Ok(ok) => {
         if ok {
           ctx.add_written(field.len().saturating_add(value.len()));
+          if let Err(err) = sync_hash_write(ctx, key).await {
+            return index_err(sink, err);
+          }
         }
         bool_reply(sink, ok)
       }
@@ -171,7 +175,12 @@ pub(crate) async fn exec_hash_cmd<B: KvClient + 'static>(
       return Ok(true);
     };
     return match handle.hincrby(key, field, delta).await {
-      Ok(val) => sink.integer(val).map(|()| true),
+      Ok(val) => {
+        if let Err(err) = sync_hash_write(ctx, key).await {
+          return index_err(sink, err);
+        }
+        sink.integer(val).map(|()| true)
+      }
       Err(err) => store_err(sink, err),
     };
   }
@@ -188,6 +197,9 @@ pub(crate) async fn exec_hash_cmd<B: KvClient + 'static>(
     };
     return match handle.hincrbyfloat(key, field, delta).await {
       Ok(val) => {
+        if let Err(err) = sync_hash_write(ctx, key).await {
+          return index_err(sink, err);
+        }
         let text = format_f64(val);
         sink.bulk(Some(text.as_bytes()))?;
         Ok(true)
@@ -249,6 +261,9 @@ async fn cmd_hset<B: KvClient + 'static>(
       if cnt > 0 {
         ctx.add_written(written);
       }
+      if let Err(err) = sync_hash_write(ctx, key).await {
+        return index_err(sink, err);
+      }
       if hmset {
         sink.status(b"OK")?;
         Ok(true)
@@ -292,6 +307,9 @@ async fn cmd_hdel<B: KvClient + 'static>(
         })
         .sum();
       ctx.add_removed(removed);
+      if let Err(err) = sync_hash_write(ctx, key).await {
+        return index_err(sink, err);
+      }
       integer_reply(sink, cnt)
     }
     Err(err) => store_err(sink, err),
