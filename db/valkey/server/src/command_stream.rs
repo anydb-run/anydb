@@ -286,7 +286,7 @@ async fn cmd_xread<B: KvClient + 'static>(
     Ok(queue) => queue,
     Err(err) => return queue_err(sink, err),
   };
-  let _guard = cfg.block.map(|_| ctx.block_guard());
+  let _guard = cfg.block.map(|_| ctx.block_guard_queue(&queue));
   let res = queue.xread(&key_li, &id_li, &cfg).await;
   drop(_guard);
   match res {

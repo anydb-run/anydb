@@ -6,7 +6,7 @@
 
 use core::mem::size_of;
 
-use anydb_base::TenantId;
+use anydb_base::{TenantId, tso_physical_ms};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
 };
@@ -193,10 +193,15 @@ pub fn pubsub_key(tenant_id: TenantId, is_shard: bool, channel: &[u8], ts_seq: u
 }
 
 /// Whether one pub/sub registry row is older than the retention window.
+///
+/// The registry key carries the raw PD TSO (`physical << 18 | logical`), not a
+/// local wall clock, so the retention deadline is derived from its physical
+/// milliseconds. A high-frequency publisher therefore never shifts the
+/// physical clock and cannot starve the GC pass.
 #[inline]
 #[must_use]
-pub fn pubsub_expired(ts_seq_ms: u64, now_ms: u64) -> bool {
-  now_ms.saturating_sub(ts_seq_ms) >= PUBSUB_RETENTION_MS
+pub fn pubsub_expired(ts_seq: u64, now_ms: u64) -> bool {
+  now_ms.saturating_sub(tso_physical_ms(ts_seq)) >= PUBSUB_RETENTION_MS
 }
 
 /// Inclusive prefix of every pub/sub row of one tenant.
@@ -215,6 +220,60 @@ pub fn pubsub_end(tenant_id: TenantId) -> Vec<u8> {
     return SYS_VALKEY_PUBSUB_END.to_vec();
   }
   pubsub_prefix(TenantId::new(tenant_id.get() + 1))
+}
+
+/// Decoded `(tenant, is_shard, channel, timestamp)` of one pub/sub key.
+pub type PubSubKeyParts<'a> = (TenantId, bool, &'a [u8], u64);
+
+/// Decodes one pub/sub key.
+///
+/// The fixed big-endian head and tail are decoded with `zerocopy`, so no caller
+/// repeats the channel boundaries by hand.
+#[must_use]
+pub fn parse_pubsub_key(key: &[u8]) -> Option<PubSubKeyParts<'_>> {
+  let raw = key.strip_prefix(SYS_VALKEY_PUBSUB)?;
+  let head_len = size_of::<PubSubKeyHead>();
+  let tail_len = size_of::<PubSubKeyTail>();
+  if raw.len() < head_len.saturating_add(tail_len) {
+    return None;
+  }
+  let (head_raw, rest) = raw.split_at(head_len);
+  let head = PubSubKeyHead::ref_from_bytes(head_raw).ok()?;
+  if head.is_shard > 1 {
+    return None;
+  }
+  let channel_end = rest.len().checked_sub(tail_len)?;
+  let (channel, tail_raw) = rest.split_at(channel_end);
+  let tail = PubSubKeyTail::ref_from_bytes(tail_raw).ok()?;
+  Some((
+    TenantId::new(head.tenant_id.get()),
+    head.is_shard == 1,
+    channel,
+    tail.ts_seq.get(),
+  ))
+}
+
+/// Decoded `(tenant, logical database)` of one `SYS_VALKEY_DB_MAP` key.
+#[must_use]
+pub fn parse_db_map_key(key: &[u8]) -> Option<(TenantId, u64)> {
+  let raw = key.strip_prefix(SYS_VALKEY_DB_MAP)?;
+  let head = DbMapKey::ref_from_bytes(raw).ok()?;
+  Some((
+    TenantId::new(head.tenant_id.get()),
+    head.logical_db_id.get(),
+  ))
+}
+
+/// Tenant carried by one fixed-prefix system key.
+///
+/// Every `SYS_VALKEY_{FUNC,SCRIPT,...}` key starts with the prefix followed by
+/// an eight-byte big-endian tenant id, so a CDC consumer can scope an
+/// invalidation without repeating the offset.
+#[must_use]
+pub fn system_key_tenant(prefix: &[u8], key: &[u8]) -> Option<TenantId> {
+  let raw = key.strip_prefix(prefix)?;
+  let (head, _) = U64::ref_from_prefix(raw).ok()?;
+  Some(TenantId::new(head.get()))
 }
 
 /// Timestamp or sequence carried by one pub/sub registry key.

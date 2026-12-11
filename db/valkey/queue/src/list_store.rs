@@ -349,7 +349,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       },
     };
     self.store.finish_txn(txn, mutation_li).await?;
-    self.dispatch_key(key, item_li.len());
+    self.dispatch_key(key, item_li.len())?;
     Ok(u64::try_from(len).unwrap_or(u64::MAX))
   }
 

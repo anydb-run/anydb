@@ -16,7 +16,7 @@ use crate::{
   acl_category::CommandCategory,
   command::{SERVER_VERSION, SessionControl, clamp_i64, put_str},
   error::Result,
-  meta_codec::{CANCEL_CHANNEL, client_node_id, encode_cancel_signal},
+  meta_codec::{client_core_id, client_node_id},
   server::ValkeyServer,
   session::{CLIENT_NAME_MAX_BYTE, ValkeySession},
 };
@@ -38,7 +38,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     if arg.sub.eq_ignore_ascii_case(b"WHOAMI") {
       put_bulk(out, Some(identity.role_name.as_str().as_bytes()))?;
     } else if arg.sub.eq_ignore_ascii_case(b"LIST") {
-      if let Err(err) = self.sync_acl_if_stale(tenant_id, tenant_name, false).await {
+      if let Err(err) = self.sync_acl_if_dirty(tenant_id, tenant_name, false).await {
         put_err_msg(out, err.to_string().as_bytes())?;
         return Ok(SessionControl::Continue);
       }
@@ -55,7 +55,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
         put_bulk(out, Some(line.as_bytes()))?;
       }
     } else if arg.sub.eq_ignore_ascii_case(b"GETUSER") {
-      if let Err(err) = self.sync_acl_if_stale(tenant_id, tenant_name, false).await {
+      if let Err(err) = self.sync_acl_if_dirty(tenant_id, tenant_name, false).await {
         put_err_msg(out, err.to_string().as_bytes())?;
         return Ok(SessionControl::Continue);
       }
@@ -215,19 +215,17 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
             return Ok(SessionControl::Close);
           }
           let target_node = client_node_id(id);
-          let killed = if target_node == self.node_id() {
-            self.kill_session_by_id(id)
+          let target_core = client_core_id(id);
+          let killed = if target_node == self.node_id() && target_core == self.core_id() {
+            self.kill_session_by_id(session.tenant_id(), id)
           } else {
-            // The target lives on another stateless peer, so the trusted
-            // cancel signal travels through the shared registry row and the
-            // owning node's CDC consumer aborts exactly that connection.
-            let signal = encode_cancel_signal(target_node, id);
-            let min_ts = self.pubsub_seq.get().saturating_add(1);
-            let (_, ts) = self
+            // The target lives on another worker core or node, so the trusted
+            // catalog cancel signal is consumed by the owning core's CDC
+            // consumer, which validates the same tenant before aborting.
+            self
               .backend
-              .publish_row(session.tenant_id(), false, CANCEL_CHANNEL, &signal, min_ts)
+              .write_cancel_signal(target_node, session.tenant_id(), id)
               .await?;
-            self.pubsub_seq.set(ts);
             1
           };
           put_integer(out, clamp_i64(killed))?;

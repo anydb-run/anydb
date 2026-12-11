@@ -13,10 +13,18 @@ use anydb_valkey_proto::{RespVersion, put_bulk, put_push_len};
 use hio_buf::LocalBufMut;
 use hio_sync::Notify;
 
-use crate::{
-  error::Result,
-  pubsub_hub::{PubSubHub, PubSubSub},
-};
+use crate::{error::Result, pubsub_hub::PubSubHub};
+
+/// One subscribed client and the outbox of its session.
+#[derive(Clone)]
+pub(crate) struct PubSubSub {
+  /// Client identifier of the subscriber.
+  pub client_id: u64,
+  /// Outbox shared with the session.
+  pub outbox: Rc<RefCell<Vec<PubSubPush>>>,
+  /// Wake signal shared with the parked active loop of the session.
+  pub wake: Rc<Notify>,
+}
 
 /// Subscription class of one channel name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

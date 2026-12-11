@@ -97,7 +97,7 @@ fn remote_sleep_gate_wakes_a_parked_inbox() {
   REMOTE_WAKE_CNT.with(|cnt| cnt.set(0));
   let inbox = KeyWakeInbox::new().with_remote(remote_wake);
   assert!(inbox.prepare_sleep(|| false));
-  inbox.handle().wake(b"q", 1);
+  inbox.handle().wake(b"q", 1).expect("remote wake");
   assert_eq!(REMOTE_WAKE_CNT.with(Cell::get), 1);
   inbox.finish_sleep();
   assert!(inbox.has_pending());

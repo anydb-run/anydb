@@ -518,7 +518,7 @@ async fn cmd_bpop<B: KvClient + 'static>(
     Ok(queue) => queue,
     Err(err) => return queue_err(sink, err),
   };
-  let _guard = ctx.block_guard();
+  let _guard = ctx.block_guard_queue(&queue);
   let res = if name.eq_ignore_ascii_case(b"BLPOP") {
     queue.blpop(key_li, timeout).await
   } else {
@@ -561,7 +561,7 @@ async fn cmd_blmove<B: KvClient + 'static>(
     Ok(queue) => queue,
     Err(err) => return queue_err(sink, err),
   };
-  let _guard = ctx.block_guard();
+  let _guard = ctx.block_guard_queue(&queue);
   let res = queue.blmove(src, dst, from_left, to_left, timeout).await;
   drop(_guard);
   match res {
@@ -594,7 +594,7 @@ async fn cmd_blmpop<B: KvClient + 'static>(
     Ok(queue) => queue,
     Err(err) => return queue_err(sink, err),
   };
-  let _guard = ctx.block_guard();
+  let _guard = ctx.block_guard_queue(&queue);
   let res = queue.blmpop(&key_li, from_left, count, timeout).await;
   drop(_guard);
   match res {
@@ -631,7 +631,7 @@ async fn cmd_bzpop<B: KvClient + 'static>(
     Ok(queue) => queue,
     Err(err) => return queue_err(sink, err),
   };
-  let _guard = ctx.block_guard();
+  let _guard = ctx.block_guard_queue(&queue);
   let res = if name.eq_ignore_ascii_case(b"BZPOPMIN") {
     queue.bzpopmin(key_li, timeout).await
   } else {
@@ -690,7 +690,7 @@ async fn cmd_bzmpop<B: KvClient + 'static>(
     Ok(queue) => queue,
     Err(err) => return queue_err(sink, err),
   };
-  let _guard = ctx.block_guard();
+  let _guard = ctx.block_guard_queue(&queue);
   let res = queue.bzmpop(&key_li, min, count, timeout).await;
   drop(_guard);
   match res {

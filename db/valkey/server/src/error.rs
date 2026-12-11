@@ -50,6 +50,13 @@ pub enum Error {
 /// Result alias for Valkey server operations.
 pub type Result<T> = CoreResult<T, Error>;
 
+impl From<hio::IoError> for Error {
+  /// Carries a cross-core wake failure through the transport error slot.
+  fn from(err: hio::IoError) -> Self {
+    Self::Io(err.into())
+  }
+}
+
 impl From<Error> for BaseError {
   fn from(err: Error) -> Self {
     match err {

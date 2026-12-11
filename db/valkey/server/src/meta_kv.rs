@@ -1,34 +1,38 @@
 //! Low-level KV snapshot scans, epoch CAS loops, and sparse database directory operations.
 
-use core::cell::{Cell, RefCell};
 use std::{io::Error as IoError, time::Instant};
 
-use anydb_base::{DatabaseId, Error as BaseError, TenantId, TimeoutBudget, cas_backoff_wait};
+use anydb_base::{
+  DatabaseId, Error as BaseError, LeaseOwnerId, TenantId, TimeoutBudget, cas_backoff_wait,
+  tso_physical_ms,
+};
+use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
 use anydb_valkey_search::Error as SearchError;
 use anydb_valkey_store::{
-  Error as StoreError, Result as StoreResult, db_end, db_map_key, parse_db_id_from_user_key,
-  tenant_end, tenant_prefix,
+  DbMapEntry, Error as StoreError, Result as StoreResult, db_end, db_map_encode, db_map_key,
+  parse_db_id_from_user_key, tenant_end, tenant_prefix,
 };
-use hipstr::LocalHipStr;
-use ihash::{HashMap, HashSet, HashSetExt};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::ValkeyBackend,
   error::{Error, Result},
   meta_codec::{
-    META_PREFIX_LEN, db_map_logical_id, db_map_range, decode_epoch, encode_epoch, strip_entry_name,
+    cancel_signal_row_key, db_map_logical_id, db_map_range, decode_cancel_signal_tail,
+    decode_epoch, encode_epoch,
   },
+  server::ValkeyServer,
 };
 
 pub(crate) const META_SCAN_PAGE: u32 = 1_024;
 pub(crate) const META_CAS_MAX_RETRY: u32 = 8;
 pub(crate) const SESSION_ACL_COOLDOWN_MS: u64 = 1_000;
-const NEG_CACHE_TTL_MS: u64 = 500;
-const NEG_CACHE_CAP: usize = 256;
+/// Lifetime of one cross-node cancel signal row.
+const CANCEL_SIGNAL_TTL_MS: u64 = 60_000;
 
 pub(crate) enum CasOutcome {
-  Committed { prev_epoch: u64, next_epoch: u64 },
+  Committed { next_epoch: u64 },
   StaleEpoch,
 }
 
@@ -39,83 +43,7 @@ pub(crate) struct EpochScan {
   pub(crate) end: Vec<u8>,
 }
 
-#[derive(Default)]
-struct TenantAclState {
-  epoch: u64,
-  last_sync_ms: u64,
-  neg_user_map: HashMap<LocalHipStr<'static>, (u64, u64)>,
-}
-
-/// Core-local cached ACL sync epoch and negative login cache indexed by tenant id.
-#[derive(Default)]
-pub(crate) struct AclEpochMap {
-  tenant_map: RefCell<HashMap<TenantId, TenantAclState>>,
-  cooldown_ms: Cell<u64>,
-}
-
-impl AclEpochMap {
-  /// Updates the optional minimum interval between KV ACL epoch probes.
-  pub(crate) fn set_cooldown_ms(&self, ms: u64) {
-    self.cooldown_ms.set(ms);
-  }
-
-  pub(crate) fn cooldown_ms(&self) -> u64 {
-    self.cooldown_ms.get()
-  }
-
-  pub(crate) fn epoch_and_last(&self, tenant_id: TenantId) -> (u64, u64) {
-    self
-      .tenant_map
-      .borrow()
-      .get(&tenant_id)
-      .map_or((0, 0), |state| (state.epoch, state.last_sync_ms))
-  }
-
-  pub(crate) fn record_sync(
-    &self,
-    tenant_id: TenantId,
-    epoch: u64,
-    synced_at_ms: u64,
-    reset_neg: bool,
-  ) {
-    let mut map = self.tenant_map.borrow_mut();
-    let state = map.entry(tenant_id).or_default();
-    if state.epoch != epoch || reset_neg {
-      state.neg_user_map.clear();
-    }
-    state.epoch = epoch;
-    state.last_sync_ms = synced_at_ms;
-  }
-
-  pub(crate) fn is_neg_cached(&self, tenant_id: TenantId, user: &str, now: u64) -> bool {
-    let map = self.tenant_map.borrow();
-    let Some(state) = map.get(&tenant_id) else {
-      return false;
-    };
-    state
-      .neg_user_map
-      .get(user)
-      .is_some_and(|&(ep, until_ms)| ep == state.epoch && now < until_ms)
-  }
-
-  pub(crate) fn record_neg_user(&self, tenant_id: TenantId, user: &str, now: u64) {
-    let mut map = self.tenant_map.borrow_mut();
-    let state = map.entry(tenant_id).or_default();
-    if state.neg_user_map.len() >= NEG_CACHE_CAP {
-      state
-        .neg_user_map
-        .retain(|_, &mut (ep, until)| ep == state.epoch && now < until);
-      if state.neg_user_map.len() >= NEG_CACHE_CAP {
-        state.neg_user_map.clear();
-      }
-    }
-    state.neg_user_map.insert(
-      LocalHipStr::from(user.to_owned()),
-      (state.epoch, now.saturating_add(NEG_CACHE_TTL_MS)),
-    );
-  }
-}
-
+/// Whether one sync timestamp is still inside a cooldown window.
 pub(crate) fn within_cooldown(last_sync_ms: u64, cooldown_ms: u64, now: u64) -> bool {
   last_sync_ms != 0 && cooldown_ms > 0 && now.saturating_sub(last_sync_ms) < cooldown_ms
 }
@@ -243,8 +171,11 @@ async fn run_cas_epoch_txn<B: KvClient + 'static>(
       CasOp::MutationLi(entries) => entries.to_vec(),
       CasOp::DeletePrefix { begin, end } => {
         let pair_li = txn_scan_prefix(&txn, begin, end).await?;
+        // The epoch row is the first key of the scan range; clearing the
+        // entries must never delete the counter this same transaction writes.
         pair_li
           .into_iter()
+          .filter(|(k, _)| k.as_slice() != epoch_k)
           .map(|(k, _)| MutationEntry::delete(&k))
           .collect()
       }
@@ -255,10 +186,7 @@ async fn run_cas_epoch_txn<B: KvClient + 'static>(
       .map_err(|err| map_kv_err("valkey metadata record failed", err))?;
     match txn.commit().await {
       Ok(_) => {
-        return Ok(CasOutcome::Committed {
-          prev_epoch: cur_epoch,
-          next_epoch,
-        });
+        return Ok(CasOutcome::Committed { next_epoch });
       }
       Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
         cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
@@ -317,25 +245,6 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     .await
   }
 
-  /// Scans all `(name_suffix, value)` pairs for `tenant_id` if the epoch moved.
-  pub(crate) async fn sync_tenant_entry_li(
-    &self,
-    scan: EpochScan,
-    entry_prefix: &[u8; META_PREFIX_LEN],
-    tenant_id: TenantId,
-    local_epoch: u64,
-  ) -> Result<Option<(u64, Vec<(Vec<u8>, Vec<u8>)>)>> {
-    let Some((remote_epoch, raw_li)) = self.sync_tenant_raw_li(scan, local_epoch).await? else {
-      return Ok(None);
-    };
-    let mut out = Vec::with_capacity(raw_li.len());
-    for (k, v) in raw_li {
-      let name = strip_entry_name(entry_prefix, tenant_id, &k)?;
-      out.push((name.to_vec(), v));
-    }
-    Ok(Some((remote_epoch, out)))
-  }
-
   pub(crate) async fn cas_mutate_epoch(
     &self,
     epoch_key: &[u8],
@@ -381,17 +290,16 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     is_shard: bool,
     channel: &[u8],
     value: &[u8],
-    min_ts: u64,
   ) -> Result<(Vec<u8>, u64)> {
     let ts = self
       .client()
       .tso()
       .await
       .map_err(|err| map_kv_err("valkey pubsub tso failed", err))?;
-    // Physical milliseconds keep GC retention exact; the caller's monotonic
-    // floor keeps two publishes in one millisecond distinct.
-    let now = anydb_base::tso_physical_ms(ts).max(min_ts);
-    let key = anydb_valkey_store::pubsub_key(tenant_id, is_shard, channel, now);
+    // The raw PD TSO (physical milliseconds plus 18 logical bits) is globally
+    // unique and monotonic, so two publishes never overwrite each other and the
+    // retention clock never drifts with local wall time.
+    let key = anydb_valkey_store::pubsub_key(tenant_id, is_shard, channel, ts);
     for attempt in 0..META_CAS_MAX_RETRY {
       let mut txn = TiKvTxn::begin(
         self.client().clone(),
@@ -404,7 +312,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
         .record_mutation_li(vec![MutationEntry::put(&key, value)], &key)
         .map_err(|err| map_kv_err("valkey pubsub record failed", err))?;
       match txn.commit().await {
-        Ok(_) => return Ok((key, now)),
+        Ok(_) => return Ok((key, ts)),
         Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
           cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
         }
@@ -415,16 +323,19 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   }
 
   /// Records a sparse non-zero database locally and in `SYS_VALKEY_DB_MAP` when first visited.
+  ///
+  /// The local cache is updated only after the KV row commits, so a failed
+  /// write never suppresses the retry on the next command.
   pub(crate) async fn record_db_kv(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
   ) -> StoreResult<()> {
-    let is_new = self.record_db(tenant_id, db_id);
-    if !is_new || db_id.get() == 0 {
+    if db_id.get() == 0 || self.has_db(tenant_id, db_id) {
       return Ok(());
     }
     let key = db_map_key(tenant_id, db_id.get());
+    let value = db_map_encode(DbMapEntry::identity(db_id.get()));
     let res: Result<()> = async {
       for attempt in 0..META_CAS_MAX_RETRY {
         let mut txn = TiKvTxn::begin(
@@ -435,21 +346,71 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
         .await
         .map_err(|err| map_kv_err("valkey db map begin failed", err))?;
         txn
-          .record_mutation_li(vec![MutationEntry::put(&key, &[])], &key)
+          .record_mutation_li(vec![MutationEntry::put(&key, &value)], &key)
           .map_err(|err| map_kv_err("valkey db map record failed", err))?;
         match txn.commit().await {
-          Ok(_) => return Ok(()),
+          Ok(_) => {
+            self.record_db(tenant_id, db_id);
+            return Ok(());
+          }
           Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
             cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
           }
           Err(err) => return Err(map_kv_err("valkey db map commit failed", err)),
         }
       }
-      Ok(())
+      Err(Error::Protocol("valkey db map commit retry exhausted"))
     }
     .await;
     res.map_err(BaseError::from)?;
     Ok(())
+  }
+
+  /// Writes one trusted cross-node `CLIENT KILL` signal for `target_node_id`.
+  ///
+  /// The signal lives under the catalog cancel table, never the pub/sub
+  /// registry, so an ordinary client cannot forge it through `PUBLISH`. The
+  /// fixed key tail binds the target tenant and wire client identifier.
+  pub(crate) async fn write_cancel_signal(
+    &self,
+    target_node_id: u64,
+    tenant_id: TenantId,
+    client_id: u64,
+  ) -> Result<()> {
+    let ts = self
+      .client()
+      .tso()
+      .await
+      .map_err(|err| map_kv_err("valkey cancel tso failed", err))?;
+    let signal = CancelSignal {
+      origin_id: LeaseOwnerId::new([0_u8; 16]),
+      expire_ts_ms: tso_physical_ms(ts).saturating_add(CANCEL_SIGNAL_TTL_MS),
+      pid: (client_id & u64::from(u32::MAX)) as u32,
+      reason: CancelReason::Terminate,
+      auth: CancelAuth::Trusted,
+    };
+    let value = signal.encode();
+    let key = cancel_signal_row_key(target_node_id, tenant_id, client_id);
+    for attempt in 0..META_CAS_MAX_RETRY {
+      let mut txn = TiKvTxn::begin(
+        self.client().clone(),
+        TxnCfg::optimistic(),
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| map_kv_err("valkey cancel txn begin failed", err))?;
+      txn
+        .record_mutation_li(vec![MutationEntry::put(&key, &value)], &key)
+        .map_err(|err| map_kv_err("valkey cancel record failed", err))?;
+      match txn.commit().await {
+        Ok(_) => return Ok(()),
+        Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
+          cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
+        }
+        Err(err) => return Err(map_kv_err("valkey cancel commit failed", err)),
+      }
+    }
+    Err(Error::Protocol("valkey cancel commit retry exhausted"))
   }
 
   /// Flushes every logical database belonging to `tenant_id` across all nodes.
@@ -519,20 +480,111 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
         .map_err(search_to_store)?;
       self.open(tenant_id, db_id)?.flush_db().await?;
     }
-    if !delete_key_li.is_empty() {
-      let mut txn =
-        TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty()).await?;
+    if let Some(primary) = delete_key_li.first() {
       let mutation_li: Vec<MutationEntry> = delete_key_li
         .iter()
         .map(|k| MutationEntry::delete(k))
         .collect();
-      if let Some(primary) = delete_key_li.first() {
-        txn.record_mutation_li(mutation_li, primary)?;
-        txn.commit().await?;
+      // A concurrent `SELECT`/write of the same database map row makes the
+      // batch conflict; retry the whole delete instead of leaving stale rows.
+      let mut committed = false;
+      for attempt in 0..META_CAS_MAX_RETRY {
+        let mut txn =
+          TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty()).await?;
+        txn.record_mutation_li(mutation_li.clone(), primary)?;
+        match txn.commit().await {
+          Ok(_) => {
+            committed = true;
+            break;
+          }
+          Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
+            cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
+          }
+          Err(err) => return Err(StoreError::Base(BaseError::from(err))),
+        }
+      }
+      if !committed {
+        return Err(StoreError::Base(BaseError::Protocol(
+          "valkey db map flush retry exhausted",
+        )));
       }
     }
     self.clear_tenant_db(tenant_id);
     self.evict_tenant(tenant_id);
     Ok(())
+  }
+}
+
+impl<B: KvClient + 'static> ValkeyServer<B> {
+  /// Consumes every catalog cancel signal addressed to this node and reclaims
+  /// the rows.
+  ///
+  /// A cross-node `CLIENT KILL` writes one row under
+  /// `cancel_signal_prefix(local_node_id)`; this pass aborts the matching local
+  /// sessions and deletes the rows in one transaction, so a disconnected peer
+  /// never leaves a permanent signal behind.
+  ///
+  /// # Errors
+  ///
+  /// Returns the scan or commit failure that ended the pass.
+  pub async fn consume_cancel_signal(&self) -> Result<usize> {
+    let begin = cancel_signal_prefix(self.node_id());
+    let mut end = begin.clone();
+    end.extend_from_slice(&[0xFF_u8; 17]);
+    let client = self.backend.client();
+    let ts = client
+      .tso()
+      .await
+      .map_err(|err| Error::Base(BaseError::from(err)))?;
+    let pair_li = client
+      .scan(ScanReq {
+        begin,
+        end,
+        limit: 64,
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: "internal_valkey_cancel".into(),
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+      })
+      .await
+      .map_err(|err| Error::Base(BaseError::from(err)))?;
+    let mut killed = 0_usize;
+    let mut primary = None;
+    let mut delete_li = Vec::with_capacity(pair_li.len());
+    for (key, value) in pair_li {
+      let Ok((tenant_id, client_id)) = decode_cancel_signal_tail(self.node_id(), &key) else {
+        continue;
+      };
+      let Ok(signal) = CancelSignal::decode(&value) else {
+        continue;
+      };
+      if signal.auth != CancelAuth::Trusted
+        || signal.reason != CancelReason::Terminate
+        || u64::from(signal.pid) != (client_id & u64::from(u32::MAX))
+      {
+        continue;
+      }
+      killed = killed.saturating_add(usize::from(
+        self.active.kill_by_id(tenant_id, client_id) > 0,
+      ));
+      primary.get_or_insert(key.clone());
+      delete_li.push(MutationEntry::delete(&key));
+    }
+    if let Some(primary) = primary {
+      let mut txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
+        .await
+        .map_err(|err| Error::Base(BaseError::from(err)))?;
+      txn
+        .record_mutation_li(delete_li, &primary)
+        .map_err(|err| Error::Base(BaseError::from(err)))?;
+      txn
+        .commit()
+        .await
+        .map_err(|err| Error::Base(BaseError::from(err)))?;
+    }
+    Ok(killed)
   }
 }

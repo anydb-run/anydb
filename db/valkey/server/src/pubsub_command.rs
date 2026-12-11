@@ -210,18 +210,19 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       return Ok(SessionControl::Continue);
     }
     let tenant_id = session.tenant_id();
-    // The shared registry row carries the publisher node so every peer can
-    // deliver the message through its CDC consumer, while this node delivers
-    // to its own subscribers immediately and skips its own row on the feed.
-    let value = encode_pubsub_value(self.node_id(), payload.as_bytes());
-    let min_ts = self.pubsub_seq.get().saturating_add(1);
-    let (key, ts) = self
+    // The shared registry row carries the publisher node and core so every
+    // peer can deliver it through its CDC consumer, while this node fans out
+    // locally and lets its whole node skip the row on the feed.
+    let value = encode_pubsub_value(
+      self.node_id(),
+      u64::from(self.core_id()),
+      payload.as_bytes(),
+    );
+    self
       .backend
-      .publish_row(tenant_id, is_shard, channel.as_bytes(), &value, min_ts)
+      .publish_row(tenant_id, is_shard, channel.as_bytes(), &value)
       .await?;
-    self.pubsub_seq.set(ts);
-    self.record_self_pub(key);
-    let cnt = self.pubsub_publish(tenant_id, is_shard, channel.as_bytes(), payload.as_bytes());
+    let cnt = self.pubsub_publish(tenant_id, is_shard, channel.as_bytes(), payload.as_bytes())?;
     put_integer(out, clamp_i64(u64::try_from(cnt).unwrap_or(u64::MAX)))?;
     Ok(SessionControl::Continue)
   }

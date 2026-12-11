@@ -252,7 +252,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       .list_rewrite_txn(&mut ctx, key, &meta, &item_li)
       .await?;
     self.store.finish_txn(txn, mutation_li).await?;
-    self.dispatch_key(key, 1);
+    self.dispatch_key(key, 1)?;
     Ok(i64::try_from(len).unwrap_or(i64::MAX))
   }
 
@@ -365,7 +365,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       item
     };
     self.store.finish_txn(txn, mutation_li).await?;
-    self.dispatch_key(dst, 1);
+    self.dispatch_key(dst, 1)?;
     Ok(Some(item))
   }
 

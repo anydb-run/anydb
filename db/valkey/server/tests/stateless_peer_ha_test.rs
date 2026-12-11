@@ -11,6 +11,7 @@ use std::{
 };
 
 use anydb_base::{TenantId, Tso};
+use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
@@ -18,7 +19,7 @@ use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
 use anydb_valkey_server::{
   ActiveSessionTable, core_cfg,
-  meta_codec::{CANCEL_CHANNEL, decode_pubsub_value, pubsub_row_parts},
+  meta_codec::{client_node_id, decode_pubsub_value, pubsub_row_parts},
 };
 use anydb_valkey_store::{pubsub_end, pubsub_prefix};
 use hio::{
@@ -501,10 +502,13 @@ async fn acl_multi_deluser_single_txn() {
   .expect("multi deluser");
   assert_eq!(decode_one(&del_reply), RespFrame::Integer(2));
   let prewrite_after = shared.cluster().prewrite_call_cnt();
+  // Every user is an independent `<prefix>_sys` ACL document, so one DELUSER
+  // commits exactly one document deletion per distinct name and ignores the
+  // duplicate.
   assert_eq!(
     prewrite_after,
-    prewrite_before + 1,
-    "ACL DELUSER must batch deletions into one KV transaction"
+    prewrite_before + 2,
+    "ACL DELUSER must delete one document per distinct user"
   );
 
   for name in [b"del_a".as_slice(), b"del_b".as_slice()] {
@@ -606,6 +610,30 @@ async fn scan_pubsub(shared: &SharedMockValkey) -> Vec<(Vec<u8>, Vec<u8>)> {
     .expect("scan pubsub")
 }
 
+/// Scans every catalog cancel-signal row addressed to `node_id`.
+async fn scan_cancel(shared: &SharedMockValkey, node_id: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+  let client = shared.data_client("valkey");
+  let ts = client.tso().await.expect("cancel tso");
+  let begin = cancel_signal_prefix(node_id);
+  let mut end = begin.clone();
+  end.extend_from_slice(&[0xFF_u8; 17]);
+  client
+    .scan(ScanReq {
+      begin,
+      end,
+      limit: 64,
+      ts,
+      mode: ReadMode::Leader,
+      busy_threshold_ms: 0,
+      not_fill_cache: false,
+      request_source: "stateless_peer_ha".into(),
+      budget: TimeoutBudget::empty(),
+      now: Instant::now(),
+    })
+    .await
+    .expect("scan cancel")
+}
+
 /// Wraps one put change as a CDC event.
 fn put_change(key: Vec<u8>, value: Vec<u8>) -> CdcChange {
   CdcChange {
@@ -650,8 +678,9 @@ async fn cross_node_pubsub_delivers_through_the_shared_registry() {
     .expect("published row");
   let (_, _, channel) = pubsub_row_parts(&key).expect("row parts");
   assert_eq!(channel, b"news");
-  let (origin, payload) = decode_pubsub_value(&value).expect("value");
+  let (origin, origin_core, payload) = decode_pubsub_value(&value).expect("value");
   assert_eq!(origin, 1);
+  assert_eq!(origin_core, 0);
   assert_eq!(payload, b"hi");
 
   // The publisher node skips its own row; the peer delivers it locally.
@@ -689,7 +718,7 @@ async fn cross_node_client_kill_uses_the_trusted_cancel_signal() {
   };
   let client_id = u64::try_from(client_id).expect("non-negative client id");
   // The high bits carry the stateless owning node id.
-  assert_eq!(client_id >> 48, 2);
+  assert_eq!(client_node_id(client_id), 2);
 
   let mut killer = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -704,11 +733,12 @@ async fn cross_node_client_kill_uses_the_trusted_cancel_signal() {
   .expect("client kill");
   assert_eq!(decode_one(&kill_out), RespFrame::Integer(1));
 
-  let row_li = scan_pubsub(&shared).await;
-  let (key, value) = row_li
-    .into_iter()
-    .find(|(key, _)| pubsub_row_parts(key).is_ok_and(|(_, _, channel)| channel == CANCEL_CHANNEL))
-    .expect("cancel signal row");
+  let row_li = scan_cancel(&shared, 2).await;
+  let (key, value) = row_li.into_iter().next().expect("cancel signal row");
+  let signal = CancelSignal::decode(&value).expect("cancel signal value");
+  assert_eq!(signal.auth, CancelAuth::Trusted);
+  assert_eq!(signal.reason, CancelReason::Terminate);
+  // The same row is addressed to node B only; node A's handle ignores it.
   assert_eq!(cdc_b.apply_cdc_change(&put_change(key, value)), 1);
 
   assert!(

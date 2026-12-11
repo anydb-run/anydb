@@ -166,6 +166,14 @@ async fn hello3_config_databases_and_sparse_db_isolation() {
   let (out, _) = run_cmd(&server, &mut s, &[b"CONFIG", b"GET", b"databases"]).await;
   assert!(String::from_utf8_lossy(&out).contains("4294967295"));
 
+  // A stateless cluster has no mutable process configuration, so `CONFIG SET`
+  // reports its dedicated rejection before any arity check.
+  let (out, _) = run_cmd(&server, &mut s, &[b"CONFIG", b"SET", b"maxmemory", b"1024"]).await;
+  assert_eq!(
+    out,
+    b"-ERR CONFIG SET is disabled in stateless cluster mode\r\n"
+  );
+
   for (db, val) in [
     (b"0".as_slice(), b"v0".as_slice()),
     (b"1", b"v1"),

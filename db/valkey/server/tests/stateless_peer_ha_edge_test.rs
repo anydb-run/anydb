@@ -21,7 +21,7 @@ use anydb_tenant::{
 use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
 use anydb_valkey_server::{
   AclPolicy, AclUserRecord, ActiveSessionTable, core_cfg,
-  meta_codec::{ACU_PREFIX, decode_acl_user, decode_epoch, encode_acl_user, tenant_prefix_range},
+  meta_codec::{decode_acl_user, decode_epoch, encode_acl_user, script_range},
   sha256,
 };
 use hio::{
@@ -438,7 +438,7 @@ async fn cas_conflict_retry_and_hard_failure_no_divergence() {
 
 #[test]
 fn meta_codec_rejects_corrupt_trailing_and_max_tenant() {
-  let (start, end) = tenant_prefix_range(ACU_PREFIX, TenantId::new(u64::MAX));
+  let (start, end) = script_range(TenantId::new(u64::MAX));
   assert!(start < end, "u64::MAX tenant range must remain non-empty");
 
   assert_eq!(decode_epoch(None).expect("absent epoch"), 0);
@@ -456,6 +456,7 @@ fn meta_codec_rejects_corrupt_trailing_and_max_tenant() {
 
   let mut policy = AclPolicy::default();
   policy.apply_clause(b"~k:*").expect("clause");
+  policy.apply_clause(b"+@all").expect("all commands");
   let rec = AclUserRecord {
     tenant_name: LocalHipStr::from("default"),
     name: LocalHipStr::from("u"),
@@ -465,7 +466,9 @@ fn meta_codec_rejects_corrupt_trailing_and_max_tenant() {
     pass_reset: false,
   };
   let encoded = encode_acl_user(TenantId::new(1), &rec).expect("encode acl");
-  assert!(decode_acl_user(TenantId::new(1), "default", "u", &encoded).is_ok());
+  let decoded = decode_acl_user(TenantId::new(1), "default", "u", &encoded).expect("decode acl");
+  assert!(decoded.policy.allows_command(b"SET"));
+  assert!(decoded.policy.allows_key(b"k:1"));
 
   let mut trailing = encoded.clone();
   trailing.push(0);
