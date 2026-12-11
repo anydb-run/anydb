@@ -1,4 +1,8 @@
-//! Valkey string, key, hash and server command dispatch over [`ValkeyStore`].
+//! Shared data-command dispatch helpers and server-wide commands.
+//!
+//! Every data family lives in its own command module; this file only keeps the
+//! argument parsers, the reply error mapping and the dispatch order shared by
+//! those modules, plus the commands that do not touch a logical database.
 
 use core::str::from_utf8;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -6,7 +10,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_store::{Error as StoreError, Expire, KeyValue, SetCfg};
+use anydb_valkey_queue::Error as QueueError;
+use anydb_valkey_store::Error as StoreError;
 use hio_sync::AbortToken;
 use itoa::Buffer as ItoaBuffer;
 use zmij::Buffer as ZmijBuffer;
@@ -14,7 +19,14 @@ use zmij::Buffer as ZmijBuffer;
 use crate::{
   acl_category::{CommandCategory, command_category_li},
   backend::StoreCtx,
+  command_bitmap::exec_bitmap_cmd,
+  command_geo_hll::exec_geo_hll_cmd,
+  command_hash::exec_hash_cmd,
+  command_key::exec_key_cmd,
+  command_list::exec_list_cmd,
   command_set::exec_set_cmd,
+  command_stream::exec_stream_cmd,
+  command_string::exec_string_cmd,
   command_zset::exec_zset_cmd,
   error::{Error, Result},
   reply::{ReplySink, arity_err_body, store_err_body},
@@ -41,6 +53,38 @@ pub(crate) fn store_err(sink: &mut ReplySink<'_>, err: StoreError) -> Result<boo
   Ok(true)
 }
 
+/// Maps one queue engine error onto the matching RESP error string.
+pub(crate) fn queue_err(sink: &mut ReplySink<'_>, err: QueueError) -> Result<bool> {
+  let body = match err {
+    QueueError::WrongType => {
+      b"WRONGTYPE Operation against a key holding the wrong kind of value".to_vec()
+    }
+    QueueError::BadOption => b"ERR syntax error".to_vec(),
+    QueueError::BadIndex => b"ERR index out of range".to_vec(),
+    QueueError::BadCount => b"ERR value is not an integer or out of range".to_vec(),
+    QueueError::InvalidId => b"ERR Invalid stream ID specified as stream command argument".to_vec(),
+    QueueError::NoStream => b"ERR no such key".to_vec(),
+    QueueError::NoGroup => b"NOGROUP No such consumer group or consumer specified".to_vec(),
+    QueueError::BusyGroup => b"BUSYGROUP Consumer Group name already exists".to_vec(),
+    QueueError::Store(err) => return store_err(sink, err),
+    other => format!("ERR {other}").into_bytes(),
+  };
+  sink.error_body(&body)?;
+  Ok(true)
+}
+
+/// Writes one unsigned counter as an integer reply, saturating at `i64::MAX`.
+pub(crate) fn integer_reply(sink: &mut ReplySink<'_>, raw: u64) -> Result<bool> {
+  sink.integer(i64::try_from(raw).unwrap_or(i64::MAX))?;
+  Ok(true)
+}
+
+/// Writes one boolean as an integer reply.
+pub(crate) fn bool_reply(sink: &mut ReplySink<'_>, ok: bool) -> Result<bool> {
+  sink.integer(i64::from(ok))?;
+  Ok(true)
+}
+
 /// Parses a strict signed 64-bit integer.
 pub(crate) fn parse_i64(raw: &[u8]) -> Option<i64> {
   from_utf8(raw).ok()?.parse::<i64>().ok()
@@ -63,7 +107,7 @@ pub(crate) fn parse_f64(raw: &[u8]) -> Option<f64> {
   if val.is_nan() { None } else { Some(val) }
 }
 
-/// Formats a floating-point score like Valkey (`-0` becomes `"0"`).
+/// Formats a floating-point value like Valkey (`-0` becomes `"0"`).
 pub(crate) fn format_f64(val: f64) -> String {
   if val == 0.0 {
     String::from("0")
@@ -71,6 +115,9 @@ pub(crate) fn format_f64(val: f64) -> String {
     String::from("inf")
   } else if val == f64::NEG_INFINITY {
     String::from("-inf")
+  } else if val.fract() == 0.0 && val.abs() < 9_007_199_254_740_992.0 {
+    let mut buf = ItoaBuffer::new();
+    String::from(buf.format(val as i64))
   } else {
     let mut buf = ZmijBuffer::new();
     String::from(buf.format(val))
@@ -93,7 +140,66 @@ pub(crate) fn is_read_only_cmd(name: &[u8], arg_li: &[Vec<u8>]) -> bool {
     && !category_li.contains(CommandCategory::Dangerous)
 }
 
-/// Executes one string, key, hash, sorted-set or server command.
+/// Encodes one opaque scan cursor as the decimal-or-hex bulk string of the wire.
+pub(crate) fn cursor_text(part_li: &[&[u8]]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(part_li.iter().map(|part| part.len() * 2 + 1).sum());
+  for (idx, part) in part_li.iter().enumerate() {
+    if idx > 0 {
+      out.push(b'-');
+    }
+    for byte in *part {
+      out.push(hex_digit(byte >> 4));
+      out.push(hex_digit(byte & 0x0F));
+    }
+  }
+  out
+}
+
+/// Decodes one opaque scan cursor produced by [`cursor_text`].
+///
+/// `0` is the start sentinel; an empty part decodes to an empty byte string.
+pub(crate) fn cursor_decode(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
+  if raw == b"0" {
+    return Some(Vec::new());
+  }
+  let mut out = Vec::new();
+  for chunk in raw.split(|byte| *byte == b'-') {
+    if !chunk.len().is_multiple_of(2) {
+      return None;
+    }
+    let mut part = Vec::with_capacity(chunk.len() / 2);
+    let mut idx = 0_usize;
+    while idx < chunk.len() {
+      let high = hex_value(chunk[idx])?;
+      let low = hex_value(chunk[idx + 1])?;
+      part.push((high << 4) | low);
+      idx += 2;
+    }
+    out.push(part);
+  }
+  Some(out)
+}
+
+/// Lowercase hexadecimal digit of one nibble.
+fn hex_digit(nibble: u8) -> u8 {
+  match nibble {
+    0..=9 => b'0' + nibble,
+    _ => b'a' + (nibble - 10),
+  }
+}
+
+/// Nibble value of one hexadecimal digit.
+fn hex_value(raw: u8) -> Option<u8> {
+  match raw {
+    b'0'..=b'9' => Some(raw - b'0'),
+    b'a'..=b'f' => Some(raw - b'a' + 10),
+    b'A'..=b'F' => Some(raw - b'A' + 10),
+    _ => None,
+  }
+}
+
+/// Executes one string, key, hash, set, sorted-set, bitmap, HLL, geo, list or
+/// stream command.
 ///
 /// The caller races this future against the statement budget and abort token,
 /// so a storage round trip in flight is interrupted instead of waiting for the
@@ -110,7 +216,10 @@ pub(crate) async fn exec_data_cmd<B: KvClient + 'static>(
   if exec_server_cmd(ctx, name, arg_li, sink).await? {
     return Ok(true);
   }
-  if exec_string_key_cmd(ctx, name, arg_li, sink).await? {
+  if exec_string_cmd(ctx, name, arg_li, sink).await? {
+    return Ok(true);
+  }
+  if exec_key_cmd(ctx, name, arg_li, sink).await? {
     return Ok(true);
   }
   if exec_hash_cmd(ctx, name, arg_li, sink).await? {
@@ -119,7 +228,19 @@ pub(crate) async fn exec_data_cmd<B: KvClient + 'static>(
   if exec_set_cmd(ctx, name, arg_li, sink).await? {
     return Ok(true);
   }
-  exec_zset_cmd(ctx, name, arg_li, sink).await
+  if exec_zset_cmd(ctx, name, arg_li, sink).await? {
+    return Ok(true);
+  }
+  if exec_bitmap_cmd(ctx, name, arg_li, sink).await? {
+    return Ok(true);
+  }
+  if exec_geo_hll_cmd(ctx, name, arg_li, sink).await? {
+    return Ok(true);
+  }
+  if exec_list_cmd(ctx, name, arg_li, sink).await? {
+    return Ok(true);
+  }
+  exec_stream_cmd(ctx, name, arg_li, sink).await
 }
 
 /// Rejects one command whose statement budget already expired or was aborted.
@@ -217,546 +338,7 @@ async fn exec_server_cmd<B: KvClient + 'static>(
       Err(err) => return store_err(sink, err),
     };
     return match handle.db_size().await {
-      Ok(cnt) => {
-        sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  Ok(false)
-}
-
-fn parse_kv_pair_li(arg_li: &[Vec<u8>]) -> Vec<KeyValue> {
-  arg_li
-    .as_chunks::<2>()
-    .0
-    .iter()
-    .map(|[k, v]| (k.clone(), v.clone()))
-    .collect()
-}
-
-async fn exec_string_key_cmd<B: KvClient + 'static>(
-  ctx: &StoreCtx<'_, B>,
-  name: &[u8],
-  arg_li: &[Vec<u8>],
-  sink: &mut ReplySink<'_>,
-) -> Result<bool> {
-  if name.eq_ignore_ascii_case(b"GET") {
-    let [key] = arg_li else {
-      return arity_err(sink, b"GET");
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.get(key).await {
-      Ok(Some(val)) => {
-        sink.bulk(Some(&val))?;
-        Ok(true)
-      }
-      Ok(None) => {
-        sink.null()?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"SET") {
-    return cmd_set(ctx, arg_li, sink).await;
-  }
-  if name.eq_ignore_ascii_case(b"MGET") {
-    if arg_li.is_empty() {
-      return arity_err(sink, b"MGET");
-    }
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.mget(arg_li).await {
-      Ok(val_li) => {
-        sink.array_len(val_li.len())?;
-        for val in val_li {
-          sink.bulk(val.as_deref())?;
-        }
-        sink.end()?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"MSET") {
-    if arg_li.is_empty() || !arg_li.len().is_multiple_of(2) {
-      return arity_err(sink, b"MSET");
-    }
-    let pair_li = parse_kv_pair_li(arg_li);
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.mset(&pair_li).await {
-      Ok(()) => {
-        sink.status(b"OK")?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"INCR") || name.eq_ignore_ascii_case(b"DECR") {
-    let dec = name.eq_ignore_ascii_case(b"DECR");
-    let cmd_name = if dec { b"DECR".as_slice() } else { b"INCR" };
-    let [key] = arg_li else {
-      return arity_err(sink, cmd_name);
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    let res = if dec {
-      handle.decr(key).await
-    } else {
-      handle.incr(key).await
-    };
-    return match res {
-      Ok(val) => {
-        sink.integer(val)?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"INCRBY") || name.eq_ignore_ascii_case(b"DECRBY") {
-    let dec = name.eq_ignore_ascii_case(b"DECRBY");
-    let cmd_name = if dec { b"DECRBY".as_slice() } else { b"INCRBY" };
-    let [key, raw_delta] = arg_li else {
-      return arity_err(sink, cmd_name);
-    };
-    let Some(delta) = parse_i64(raw_delta) else {
-      sink.error_body(b"ERR value is not an integer or out of range")?;
-      return Ok(true);
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    let res = if dec {
-      handle.decr_by(key, delta).await
-    } else {
-      handle.incr_by(key, delta).await
-    };
-    return match res {
-      Ok(val) => {
-        sink.integer(val)?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  exec_key_meta_cmd(ctx, name, arg_li, sink).await
-}
-
-async fn exec_key_meta_cmd<B: KvClient + 'static>(
-  ctx: &StoreCtx<'_, B>,
-  name: &[u8],
-  arg_li: &[Vec<u8>],
-  sink: &mut ReplySink<'_>,
-) -> Result<bool> {
-  if name.eq_ignore_ascii_case(b"DEL") || name.eq_ignore_ascii_case(b"UNLINK") {
-    if arg_li.is_empty() {
-      return arity_err(sink, name);
-    }
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.del(arg_li).await {
-      Ok(cnt) => {
-        sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"EXISTS") {
-    if arg_li.is_empty() {
-      return arity_err(sink, b"EXISTS");
-    }
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.exists(arg_li).await {
-      Ok(cnt) => {
-        sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"TYPE") {
-    let [key] = arg_li else {
-      return arity_err(sink, b"TYPE");
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.type_of(key).await {
-      Ok(Some(tp)) => {
-        sink.status(tp.type_name().as_bytes())?;
-        Ok(true)
-      }
-      Ok(None) => {
-        sink.status(b"none")?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"TTL") || name.eq_ignore_ascii_case(b"PTTL") {
-    let p = name.eq_ignore_ascii_case(b"PTTL");
-    let [key] = arg_li else {
-      return arity_err(sink, name);
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    let res = if p {
-      handle.pttl(key).await
-    } else {
-      handle.ttl(key).await
-    };
-    return match res {
-      Ok(val) => {
-        sink.integer(val)?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"EXPIRE") || name.eq_ignore_ascii_case(b"PEXPIRE") {
-    let p = name.eq_ignore_ascii_case(b"PEXPIRE");
-    let [key, raw_ttl] = arg_li else {
-      return arity_err(sink, name);
-    };
-    let Some(ttl) = parse_i64(raw_ttl) else {
-      sink.error_body(b"ERR value is not an integer or out of range")?;
-      return Ok(true);
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    let res = if p {
-      handle.pexpire(key, ttl).await
-    } else {
-      handle.expire(key, ttl).await
-    };
-    return match res {
-      Ok(ok) => {
-        sink.integer(i64::from(ok))?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"PERSIST") {
-    let [key] = arg_li else {
-      return arity_err(sink, b"PERSIST");
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.persist(key).await {
-      Ok(ok) => {
-        sink.integer(i64::from(ok))?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  Ok(false)
-}
-
-async fn cmd_set<B: KvClient + 'static>(
-  ctx: &StoreCtx<'_, B>,
-  arg_li: &[Vec<u8>],
-  sink: &mut ReplySink<'_>,
-) -> Result<bool> {
-  let (Some(key), Some(val)) = (arg_li.first(), arg_li.get(1)) else {
-    return arity_err(sink, b"SET");
-  };
-  let mut cfg = SetCfg::default();
-  let mut idx = 2_usize;
-  while let Some(opt) = arg_li.get(idx) {
-    if opt.eq_ignore_ascii_case(b"NX") {
-      cfg.nx = true;
-      idx += 1;
-    } else if opt.eq_ignore_ascii_case(b"XX") {
-      cfg.xx = true;
-      idx += 1;
-    } else if opt.eq_ignore_ascii_case(b"KEEPTTL") {
-      cfg.keep_ttl = true;
-      idx += 1;
-    } else if opt.eq_ignore_ascii_case(b"GET") {
-      cfg.get = true;
-      idx += 1;
-    } else if opt.eq_ignore_ascii_case(b"EX")
-      || opt.eq_ignore_ascii_case(b"PX")
-      || opt.eq_ignore_ascii_case(b"EXAT")
-      || opt.eq_ignore_ascii_case(b"PXAT")
-    {
-      let Some(raw) = arg_li.get(idx + 1) else {
-        return syntax_err(sink);
-      };
-      let Some(num) = parse_u64(raw) else {
-        sink.error_body(b"ERR value is not an integer or out of range")?;
-        return Ok(true);
-      };
-      let expire = if opt.eq_ignore_ascii_case(b"EX") {
-        Expire::Ex(num)
-      } else if opt.eq_ignore_ascii_case(b"PX") {
-        Expire::Px(num)
-      } else if opt.eq_ignore_ascii_case(b"EXAT") {
-        Expire::ExAt(num)
-      } else {
-        Expire::PxAt(num)
-      };
-      cfg.expire = Some(expire);
-      idx += 2;
-    } else {
-      return syntax_err(sink);
-    }
-  }
-  let handle = match ctx.open() {
-    Ok(handle) => handle,
-    Err(err) => return store_err(sink, err),
-  };
-  match handle.set(key, val, cfg).await {
-    Ok(out) => {
-      if cfg.get {
-        sink.bulk(out.old.as_deref())?;
-      } else if out.applied {
-        sink.status(b"OK")?;
-      } else {
-        sink.null()?;
-      }
-      Ok(true)
-    }
-    Err(err) => store_err(sink, err),
-  }
-}
-
-async fn exec_hash_cmd<B: KvClient + 'static>(
-  ctx: &StoreCtx<'_, B>,
-  name: &[u8],
-  arg_li: &[Vec<u8>],
-  sink: &mut ReplySink<'_>,
-) -> Result<bool> {
-  if name.eq_ignore_ascii_case(b"HSET") || name.eq_ignore_ascii_case(b"HMSET") {
-    let hmset = name.eq_ignore_ascii_case(b"HMSET");
-    let Some(key) = arg_li.first() else {
-      return arity_err(sink, name);
-    };
-    let rest = arg_li.get(1..).unwrap_or(&[]);
-    if rest.is_empty() || !rest.len().is_multiple_of(2) {
-      return arity_err(sink, name);
-    }
-    let pair_li = parse_kv_pair_li(rest);
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.hset(key, &pair_li).await {
-      Ok(_) if hmset => {
-        sink.status(b"OK")?;
-        Ok(true)
-      }
-      Ok(cnt) => {
-        sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"HSETNX") {
-    let [key, field, value] = arg_li else {
-      return arity_err(sink, b"HSETNX");
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.hsetnx(key, field, value).await {
-      Ok(ok) => {
-        sink.integer(i64::from(ok))?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"HGET") {
-    let [key, field] = arg_li else {
-      return arity_err(sink, b"HGET");
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.hget(key, field).await {
-      Ok(Some(val)) => {
-        sink.bulk(Some(&val))?;
-        Ok(true)
-      }
-      Ok(None) => {
-        sink.null()?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"HMGET") {
-    let Some(key) = arg_li.first() else {
-      return arity_err(sink, b"HMGET");
-    };
-    let field_li = arg_li.get(1..).unwrap_or(&[]);
-    if field_li.is_empty() {
-      return arity_err(sink, b"HMGET");
-    }
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.hmget(key, field_li).await {
-      Ok(val_li) => {
-        sink.array_len(val_li.len())?;
-        for val in val_li {
-          sink.bulk(val.as_deref())?;
-        }
-        sink.end()?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"HDEL") {
-    let Some(key) = arg_li.first() else {
-      return arity_err(sink, b"HDEL");
-    };
-    let field_li = arg_li.get(1..).unwrap_or(&[]);
-    if field_li.is_empty() {
-      return arity_err(sink, b"HDEL");
-    }
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.hdel(key, field_li).await {
-      Ok(cnt) => {
-        sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"HEXISTS") {
-    let [key, field] = arg_li else {
-      return arity_err(sink, b"HEXISTS");
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.hexists(key, field).await {
-      Ok(ok) => {
-        sink.integer(i64::from(ok))?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"HLEN") {
-    let [key] = arg_li else {
-      return arity_err(sink, b"HLEN");
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.hlen(key).await {
-      Ok(cnt) => {
-        sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"HKEYS") || name.eq_ignore_ascii_case(b"HVALS") {
-    let is_keys = name.eq_ignore_ascii_case(b"HKEYS");
-    let [key] = arg_li else {
-      return arity_err(sink, name);
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    let res = if is_keys {
-      handle.hkeys(key).await
-    } else {
-      handle.hvals(key).await
-    };
-    return match res {
-      Ok(item_li) => {
-        sink.bulk_li(item_li)?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"HGETALL") {
-    let [key] = arg_li else {
-      return arity_err(sink, b"HGETALL");
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.hgetall(key).await {
-      Ok(pair_li) => {
-        if sink.version() == RespVersion::Resp3 {
-          sink.map_len(pair_li.len())?;
-        } else {
-          sink.array_len(pair_li.len().saturating_mul(2))?;
-        }
-        for (key, val) in pair_li {
-          sink.bulk(Some(&key))?;
-          sink.bulk(Some(&val))?;
-        }
-        sink.end()?;
-        Ok(true)
-      }
-      Err(err) => store_err(sink, err),
-    };
-  }
-  if name.eq_ignore_ascii_case(b"HINCRBY") {
-    let [key, field, raw_delta] = arg_li else {
-      return arity_err(sink, b"HINCRBY");
-    };
-    let Some(delta) = parse_i64(raw_delta) else {
-      sink.error_body(b"ERR value is not an integer or out of range")?;
-      return Ok(true);
-    };
-    let handle = match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    };
-    return match handle.hincrby(key, field, delta).await {
-      Ok(val) => {
-        sink.integer(val)?;
-        Ok(true)
-      }
+      Ok(cnt) => integer_reply(sink, cnt),
       Err(err) => store_err(sink, err),
     };
   }

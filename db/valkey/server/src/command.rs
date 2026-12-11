@@ -33,6 +33,7 @@ use crate::{
   backend::StoreCtx,
   command_acl::{Access, access, put_noperm_reply, put_parse_error, valid_login_text},
   command_admin::set_client_name,
+  command_list::is_blocking_cmd,
   command_store::exec_data_cmd,
   error::{Error, Result},
   key_meta::keys_allowed,
@@ -623,12 +624,19 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       return Ok(SessionControl::Continue);
     }
     let budget = session.statement_budget(Instant::now());
+    // A blocking command owns its explicit timeout, so the statement budget
+    // must not cancel it early; only the kill token can interrupt the wait.
+    let run_budget = if is_blocking_cmd(name, arg_li) {
+      TimeoutBudget::empty()
+    } else {
+      budget
+    };
     let ctx = StoreCtx::new(backend, session.tenant_id(), session.db_id);
     let mut sink = ReplySink::wire(out, session.version);
     let mark = sink.mark();
     let result = guarded(
-      exec_data_cmd(&ctx, name, arg_li, &mut sink, budget, abort),
-      budget,
+      exec_data_cmd(&ctx, name, arg_li, &mut sink, run_budget, abort),
+      run_budget,
       abort,
     )
     .await;
@@ -648,6 +656,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       }
     };
     drop(sink);
+    session.add_logical_byte(ctx.take_logical());
     if !handled {
       put_err_msg(out, b"unknown command")?;
     }

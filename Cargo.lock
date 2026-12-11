@@ -1394,6 +1394,7 @@ dependencies = [
  "anydb_usage",
  "anydb_valkey_lua",
  "anydb_valkey_proto",
+ "anydb_valkey_queue",
  "anydb_valkey_repl",
  "anydb_valkey_store",
  "getrandom 0.4.3",

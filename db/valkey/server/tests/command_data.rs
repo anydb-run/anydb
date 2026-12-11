@@ -1,0 +1,491 @@
+//! End-to-end RESP suites for the string, key, hash, set, zset, bitmap,
+//! HyperLogLog and geo command families.
+
+mod support;
+use anydb_base::{AuthCredential, KeyspaceId};
+use anydb_kv::KeyspaceCodec;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_valkey_proto::RespVersion;
+use anydb_valkey_server::{SessionControl, ValkeySession};
+use anydb_valkey_store::ValkeyKeyspace;
+use hio_buf::LocalBufMut;
+use hio_sync::AbortSource;
+use support::snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, snapshot};
+
+fn mock_server() -> MockServer {
+  let cluster = MockCluster::new();
+  let keyspace_id = KeyspaceId::new(1).expect("ks");
+  let client = MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, "valkey"));
+  let keyspace = ValkeyKeyspace::new(keyspace_id, "valkey");
+  support::snapshot::server_data(auth_default_nopass(), client, keyspace)
+}
+
+fn auth_default_nopass() -> MockAuthPlane {
+  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
+  let mut snap = snapshot(&[]);
+  if let Some(role) = snap
+    .role_li
+    .iter_mut()
+    .find(|role| role.name.as_str() == DEFAULT_USER)
+  {
+    role.credential = AuthCredential::None;
+  }
+  auth.install_snapshot(snap).expect("valid ACL snapshot");
+  auth
+}
+
+async fn default_session(server: &MockServer, client_id: u64) -> ValkeySession {
+  let mut session = ValkeySession::new(RespVersion::Resp2, client_id, [7; 16], 0);
+  let (out, _) = run_cmd(server, &mut session, &[b"AUTH", b"default@acme", b""]).await;
+  assert_eq!(out, b"+OK\r\n");
+  session
+}
+
+async fn run_cmd(
+  server: &MockServer,
+  session: &mut ValkeySession,
+  arg_li: &[&[u8]],
+) -> (Vec<u8>, SessionControl) {
+  let owned: Vec<Vec<u8>> = arg_li.iter().map(|arg| arg.to_vec()).collect();
+  let source = AbortSource::new();
+  let mut out = LocalBufMut::new();
+  let control = server
+    .execute(session, &owned, &mut out, &source.token())
+    .await
+    .expect("execute");
+  (out.as_slice().to_vec(), control)
+}
+
+fn text(raw: &[u8]) -> String {
+  String::from_utf8_lossy(raw).into_owned()
+}
+
+fn arg_li<'a>(raw: &'a [&'a str]) -> Vec<&'a [u8]> {
+  raw.iter().map(|arg| arg.as_bytes()).collect()
+}
+
+#[hio::test]
+async fn string_family_reports_payload_bytes() {
+  let server = mock_server();
+  let mut session = default_session(&server, 1).await;
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["SET", "s", "hello"])).await;
+  assert_eq!(out, b"+OK\r\n");
+  assert!(
+    session.usage.logical_byte_delta >= 5,
+    "SET must report written payload bytes, got {}",
+    session.usage.logical_byte_delta
+  );
+  let before = session.usage.logical_byte_delta;
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["APPEND", "s", "!"])).await;
+  assert_eq!(out, b":6\r\n");
+  assert!(session.usage.logical_byte_delta > before);
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["GETRANGE", "s", "0", "2"])).await;
+  assert_eq!(out, b"$3\r\nhel\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["STRLEN", "s"])).await;
+  assert_eq!(out, b":6\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["SETRANGE", "s", "3", "p!"]),
+  )
+  .await;
+  assert_eq!(out, b":6\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["GET", "s"])).await;
+  assert_eq!(out, b"$6\r\nhelp!!\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["SETNX", "s", "x"])).await;
+  assert_eq!(out, b":0\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["SETNX", "fresh", "x"])).await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["MSETNX", "a", "1", "b", "2"]),
+  )
+  .await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["INCRBYFLOAT", "f", "1.5"])).await;
+  assert_eq!(out, b"$3\r\n1.5\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["GETDEL", "fresh"])).await;
+  assert_eq!(out, b"$1\r\nx\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["EXISTS", "fresh"])).await;
+  assert_eq!(out, b":0\r\n");
+}
+
+#[hio::test]
+async fn setex_getex_and_key_space_commands() {
+  let server = mock_server();
+  let mut session = default_session(&server, 1).await;
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["SETEX", "ex", "100", "v"])).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["TTL", "ex"])).await;
+  assert!(
+    text(&out).starts_with(':'),
+    "TTL must be an integer, got {}",
+    text(&out)
+  );
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["PSETEX", "px", "100000", "v"]),
+  )
+  .await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["GETEX", "ex", "PERSIST"])).await;
+  assert_eq!(out, b"$1\r\nv\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["TTL", "ex"])).await;
+  assert_eq!(out, b":-1\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["GETEX", "ex", "EX", "50"])).await;
+  assert_eq!(out, b"$1\r\nv\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["KEYS", "*"])).await;
+  assert!(text(&out).contains("ex"));
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["SCAN", "0"])).await;
+  assert!(text(&out).starts_with('*'));
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["RANDOMKEY"])).await;
+  assert!(!text(&out).starts_with("-"));
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["COPY", "ex", "copy"])).await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["RENAME", "copy", "moved"])).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["RENAMENX", "moved", "ex"])).await;
+  assert_eq!(out, b":0\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["TYPE", "moved"])).await;
+  assert_eq!(out, b"+string\r\n");
+}
+
+#[hio::test]
+async fn bitmap_family_roundtrip() {
+  let server = mock_server();
+  let mut session = default_session(&server, 1).await;
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["SETBIT", "b", "7", "1"])).await;
+  assert_eq!(out, b":0\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["GETBIT", "b", "7"])).await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["BITCOUNT", "b"])).await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["BITPOS", "b", "1"])).await;
+  assert_eq!(out, b":7\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["BITOP", "NOT", "nb", "b"])).await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["BITFIELD", "bf", "SET", "u8", "0", "255", "GET", "u8", "0"]),
+  )
+  .await;
+  assert_eq!(out, b"*2\r\n:0\r\n:255\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["BITFIELD_RO", "bf", "GET", "u8", "0"]),
+  )
+  .await;
+  assert_eq!(out, b"*1\r\n:255\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["BITFIELD_RO", "bf", "SET", "u8", "0", "1"]),
+  )
+  .await;
+  assert!(text(&out).starts_with("-ERR"));
+}
+
+#[hio::test]
+async fn hll_and_geo_family_roundtrip() {
+  let server = mock_server();
+  let mut session = default_session(&server, 1).await;
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["PFADD", "hll", "a", "b", "c"]),
+  )
+  .await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["PFCOUNT", "hll"])).await;
+  assert_eq!(out, b":3\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["PFADD", "hll2", "c", "d"])).await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["PFMERGE", "dst", "hll", "hll2"]),
+  )
+  .await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["PFCOUNT", "dst"])).await;
+  assert_eq!(out, b":4\r\n");
+
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&[
+      "GEOADD",
+      "geo",
+      "13.361389",
+      "38.115556",
+      "Palermo",
+      "15.087269",
+      "37.502669",
+      "Catania",
+    ]),
+  )
+  .await;
+  assert_eq!(out, b":2\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["GEODIST", "geo", "Palermo", "Catania", "km"]),
+  )
+  .await;
+  assert!(
+    !text(&out).starts_with("-"),
+    "GEODIST failed: {}",
+    text(&out)
+  );
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["GEOHASH", "geo", "Palermo"]),
+  )
+  .await;
+  assert!(text(&out).contains("$11"), "GEOHASH: {}", text(&out));
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["GEOPOS", "geo", "Palermo"]),
+  )
+  .await;
+  assert!(text(&out).starts_with('*'));
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&[
+      "GEOSEARCH",
+      "geo",
+      "FROMMEMBER",
+      "Palermo",
+      "BYRADIUS",
+      "200",
+      "km",
+      "ASC",
+      "WITHDIST",
+    ]),
+  )
+  .await;
+  assert!(text(&out).contains("Catania"), "GEOSEARCH: {}", text(&out));
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&[
+      "GEOSEARCHSTORE",
+      "near",
+      "geo",
+      "FROMMEMBER",
+      "Palermo",
+      "BYRADIUS",
+      "200",
+      "km",
+    ]),
+  )
+  .await;
+  assert_eq!(out, b":2\r\n");
+}
+
+#[hio::test]
+async fn hash_family_including_field_ttl_and_scan() {
+  let server = mock_server();
+  let mut session = default_session(&server, 1).await;
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["HSET", "h", "f1", "v1", "f2", "v2"]),
+  )
+  .await;
+  assert_eq!(out, b":2\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["HINCRBYFLOAT", "h", "score", "2.5"]),
+  )
+  .await;
+  assert_eq!(out, b"$3\r\n2.5\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["HSCAN", "h", "0"])).await;
+  assert!(text(&out).contains("f1"), "HSCAN: {}", text(&out));
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["HRANDFIELD", "h", "2", "WITHVALUES"]),
+  )
+  .await;
+  assert!(text(&out).starts_with('*'));
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["HSETNX", "h", "f1", "x"])).await;
+  assert_eq!(out, b":0\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["HEXPIRE", "h", "100", "FIELDS", "1", "f1"]),
+  )
+  .await;
+  assert_eq!(out, b"*1\r\n:1\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["HTTL", "h", "FIELDS", "1", "f1"]),
+  )
+  .await;
+  assert!(text(&out).starts_with("*1\r\n:"), "HTTL: {}", text(&out));
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["HPERSIST", "h", "FIELDS", "1", "f1"]),
+  )
+  .await;
+  assert_eq!(out, b"*1\r\n:1\r\n");
+  let before = session.usage.logical_byte_delta;
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["HDEL", "h", "f1"])).await;
+  assert_eq!(out, b":1\r\n");
+  assert!(
+    session.usage.logical_byte_delta < before,
+    "HDEL must report removed payload bytes"
+  );
+}
+
+#[hio::test]
+async fn zset_family_ranges_stores_and_pops() {
+  let server = mock_server();
+  let mut session = default_session(&server, 1).await;
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZADD", "z", "1", "a", "2", "b", "3", "c"]),
+  )
+  .await;
+  assert_eq!(out, b":3\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["ZINCRBY", "z", "2", "a"])).await;
+  assert_eq!(out, b"$1\r\n3\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZRANGEBYSCORE", "z", "2", "3", "WITHSCORES"]),
+  )
+  .await;
+  assert!(text(&out).contains("a"));
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZREVRANGE", "z", "0", "-1"]),
+  )
+  .await;
+  assert!(text(&out).contains("c"));
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZREVRANGEBYSCORE", "z", "3", "1", "LIMIT", "0", "1"]),
+  )
+  .await;
+  assert!(text(&out).starts_with("*1"));
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZRANGEBYLEX", "z", "-", "+", "LIMIT", "0", "2"]),
+  )
+  .await;
+  assert!(text(&out).starts_with("*2"));
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZRANGESTORE", "range", "z", "0", "1"]),
+  )
+  .await;
+  assert_eq!(out, b":2\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["ZPOPMIN", "range"])).await;
+  assert!(text(&out).starts_with("*2"));
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZMPOP", "1", "range", "MAX", "COUNT", "5"]),
+  )
+  .await;
+  assert!(text(&out).contains("range"));
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["ZRANDMEMBER", "z", "2"])).await;
+  assert!(text(&out).starts_with("*2"));
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["ZSCAN", "z", "0"])).await;
+  assert!(text(&out).starts_with("*2"));
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZLEXCOUNT", "z", "-", "+"]),
+  )
+  .await;
+  assert!(text(&out).starts_with(':'));
+}
+
+#[hio::test]
+async fn zset_algebra_and_removal_accounting() {
+  let server = mock_server();
+  let mut session = default_session(&server, 1).await;
+  run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZADD", "z1", "1", "a", "2", "b"]),
+  )
+  .await;
+  run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZADD", "z2", "2", "b", "3", "c"]),
+  )
+  .await;
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZINTER", "2", "z1", "z2", "WITHSCORES"]),
+  )
+  .await;
+  assert!(text(&out).contains("b"));
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["ZUNION", "2", "z1", "z2"])).await;
+  let body = text(&out);
+  assert!(body.starts_with("*3"), "ZUNION: {body}");
+  for member in ["a", "b", "c"] {
+    assert!(
+      body.contains(member),
+      "ZUNION must contain {member}: {body}"
+    );
+  }
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["ZDIFF", "2", "z1", "z2"])).await;
+  assert_eq!(out, b"*1\r\n$1\r\na\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZINTERCARD", "2", "z1", "z2"]),
+  )
+  .await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZUNIONSTORE", "zu", "2", "z1", "z2", "WEIGHTS", "2", "1"]),
+  )
+  .await;
+  assert_eq!(out, b":3\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZINTERSTORE", "zi", "2", "z1", "z2", "AGGREGATE", "MAX"]),
+  )
+  .await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZDIFFSTORE", "zd", "2", "z1", "z2"]),
+  )
+  .await;
+  assert_eq!(out, b":1\r\n");
+  let before = session.usage.logical_byte_delta;
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["ZREM", "z1", "a", "b"])).await;
+  assert_eq!(out, b":2\r\n");
+  assert!(
+    session.usage.logical_byte_delta < before,
+    "ZREM must report removed payload bytes"
+  );
+}

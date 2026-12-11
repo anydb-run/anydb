@@ -33,7 +33,12 @@ pub(crate) async fn exec_set_cmd<B: KvClient + 'static>(
       return arity_err(sink, name);
     }
     return match handle.sadd(key, member_li).await {
-      Ok(cnt) => integer_reply(sink, cnt),
+      Ok(cnt) => {
+        if cnt > 0 {
+          ctx.add_written(member_li.iter().map(Vec::len).sum());
+        }
+        integer_reply(sink, cnt)
+      }
       Err(err) => store_err(sink, err),
     };
   }
@@ -45,8 +50,21 @@ pub(crate) async fn exec_set_cmd<B: KvClient + 'static>(
     if member_li.is_empty() {
       return arity_err(sink, name);
     }
+    let hit_li = match handle.smismember(key, member_li).await {
+      Ok(hit_li) => hit_li,
+      Err(err) => return store_err(sink, err),
+    };
     return match handle.srem(key, member_li).await {
-      Ok(cnt) => integer_reply(sink, cnt),
+      Ok(cnt) => {
+        let removed: usize = member_li
+          .iter()
+          .zip(hit_li)
+          .filter(|(_, hit)| *hit)
+          .map(|(member, _)| member.len())
+          .sum();
+        ctx.add_removed(removed);
+        integer_reply(sink, cnt)
+      }
       Err(err) => store_err(sink, err),
     };
   }
@@ -110,7 +128,7 @@ pub(crate) async fn exec_set_cmd<B: KvClient + 'static>(
     };
   }
   if name.eq_ignore_ascii_case(b"SPOP") || name.eq_ignore_ascii_case(b"SRANDMEMBER") {
-    return exec_random(&handle, name, arg_li, sink).await;
+    return exec_random(ctx, &handle, name, arg_li, sink).await;
   }
   if name.eq_ignore_ascii_case(b"SDIFF")
     || name.eq_ignore_ascii_case(b"SINTER")
@@ -212,6 +230,7 @@ fn is_set_cmd(name: &[u8]) -> bool {
 
 /// Serves `SPOP` and `SRANDMEMBER` in their single and counted forms.
 async fn exec_random<B: KvClient + 'static>(
+  ctx: &StoreCtx<'_, B>,
   handle: &ValkeyStore<B>,
   name: &[u8],
   arg_li: &[Vec<u8>],
@@ -240,10 +259,18 @@ async fn exec_random<B: KvClient + 'static>(
   };
   match res {
     Ok(SRandMember::Member(member)) => {
+      if name.eq_ignore_ascii_case(b"SPOP")
+        && let Some(member) = &member
+      {
+        ctx.add_removed(member.len());
+      }
       sink.bulk(member.as_deref())?;
       Ok(true)
     }
     Ok(SRandMember::MemberList(member_li)) => {
+      if name.eq_ignore_ascii_case(b"SPOP") {
+        ctx.add_removed(member_li.iter().map(Vec::len).sum());
+      }
       sink.bulk_li(member_li)?;
       Ok(true)
     }

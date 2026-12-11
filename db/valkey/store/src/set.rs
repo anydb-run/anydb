@@ -18,8 +18,8 @@ use ihash::{HashSet, hash64};
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
   key::{
-    INLINE_MAX_ITEMS, STRING_CHUNK_BYTES, key_hash8, set_data_end, set_data_key, set_data_start,
-    set_index_end, set_index_key, set_index_seek_key, set_index_start,
+    INLINE_MAX_ITEMS, key_hash8, set_data_end, set_data_key, set_data_start, set_index_end,
+    set_index_key, set_index_seek_key, set_index_start,
   },
   rand::mix64,
   store::View,
@@ -53,14 +53,14 @@ pub(crate) fn set_inline_encoded_len(member_li: &[Vec<u8>]) -> usize {
 /// Both the item cap and the serialized `ext_header` byte cap must hold. The
 /// member length is compared as a `usize` before any `u16` cast, so a member
 /// larger than 64 KiB promotes to an external row instead of failing.
-pub(crate) fn set_inline_fits(member_li: &[Vec<u8>]) -> bool {
-  member_li.len() <= INLINE_MAX_ITEMS && set_inline_encoded_len(member_li) <= STRING_CHUNK_BYTES
+pub(crate) fn set_inline_fits(member_li: &[Vec<u8>], inline_max: usize) -> bool {
+  member_li.len() <= INLINE_MAX_ITEMS && set_inline_encoded_len(member_li) <= inline_max
 }
 
 /// Encodes the inline member sequence carried inside `ext_header`.
 ///
 /// Only called once [`set_inline_fits`] returned `true`, so every length is at
-/// most [`STRING_CHUNK_BYTES`] and fits a `u16`.
+/// most [`crate::STRING_CHUNK_BYTES`] and fits a `u16`.
 pub(crate) fn set_inline_encode(member_li: &[Vec<u8>]) -> Result<Vec<u8>> {
   let cnt = u16::try_from(member_li.len()).map_err(|_| Error::TooLarge)?;
   let mut out = Vec::with_capacity(set_inline_encoded_len(member_li));
@@ -358,7 +358,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       return Ok(());
     }
-    let inline = set_inline_fits(&member_li);
+    let inline = set_inline_fits(&member_li, self.inline_max_byte());
     let keep_external = dst
       .old
       .is_some_and(|meta| meta.kind == ValkeyType::Set && !set_is_inline(meta));

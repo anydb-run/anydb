@@ -5,7 +5,7 @@
 //! `ZINCRBY`; the `I` row `V{ver}I{sortable}{member}` carries an order-preserving
 //! IEEE-754 encoding of the same score, so the natural lexicographic order of
 //! the index rows is exactly the `(score, member)` order Valkey exposes. Small
-//! sets stay inline in the metadata extension until [`STRING_CHUNK_BYTES`].
+//! sets stay inline in the metadata extension until [`crate::STRING_CHUNK_BYTES`].
 //!
 //! An adaptive bucket count tree (`T` rows) is materialized lazily on the first
 //! rank query of a large set. Its bucket deltas are spread over
@@ -20,9 +20,7 @@ use zerocopy::{
 
 use crate::{
   Error, Result, ValkeyMeta,
-  key::{
-    ByteRange, INLINE_MAX_ITEMS, STRING_CHUNK_BYTES, SubTag, chunk_end, set_index_end, sub_key,
-  },
+  key::{ByteRange, INLINE_MAX_ITEMS, SubTag, chunk_end, set_index_end, sub_key},
 };
 
 /// Encoding tag of an inline sorted set.
@@ -360,8 +358,8 @@ pub(crate) fn zset_inline_encoded_len(item_li: &[ZItem]) -> usize {
 /// The member length is only compared as a `usize`, so a member larger than
 /// 64 KiB promotes to an external row instead of failing a `u16` cast.
 #[inline]
-pub(crate) fn zset_inline_fits(item_li: &[ZItem]) -> bool {
-  item_li.len() <= INLINE_MAX_ITEMS && zset_inline_encoded_len(item_li) <= STRING_CHUNK_BYTES
+pub(crate) fn zset_inline_fits(item_li: &[ZItem], inline_max: usize) -> bool {
+  item_li.len() <= INLINE_MAX_ITEMS && zset_inline_encoded_len(item_li) <= inline_max
 }
 
 /// Encodes the inline element sequence carried in `ext_header`.
