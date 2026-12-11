@@ -88,7 +88,9 @@ impl<B: KvClient> SequenceRuntime<B> {
   ///
   /// A sequence owned by a `SERIAL`/identity column shares the DML column key,
   /// so explicit `nextval` and implicit allocation never collide. A standalone
-  /// sequence uses `(table_id = 0, col_id = pg_oid)`.
+  /// sequence uses `(table_id = 0, col_id = pg_oid)`. Ownership is read from
+  /// the resident entry, so no table scan or name reconstruction runs on the
+  /// allocation path.
   pub(crate) fn auto_key(
     &self,
     tenant_id: TenantId,
@@ -97,27 +99,25 @@ impl<B: KvClient> SequenceRuntime<B> {
     name: &str,
     pg_oid: NonZeroU32,
   ) -> Result<(AutoIdKey, AutoIdKind)> {
-    let owner = {
-      let dir = self.dir.borrow();
-      dir.table_li(tenant_id, db_id).find_map(|(_, embed)| {
-        if embed.meta.schema_id != schema_id {
-          return None;
-        }
-        let col_id = embed.identity_col?;
-        let col = embed.meta.column(col_id)?;
-        let expected = format!("{}_{}_seq", embed.meta.name.as_str(), col.name.as_str());
-        expected
-          .eq_ignore_ascii_case(name)
-          .then(|| (embed.meta.clone(), col_id))
-      })
-    };
-    match owner {
-      Some((table, col_id)) => auto_id_key_for_column(&table, col_id),
-      None => Ok((
+    let owned_by = self
+      .dir
+      .borrow()
+      .sequence_in(tenant_id, db_id, schema_id, name)
+      .and_then(|entry| entry.owned_by);
+    let Some((table_id, col_id)) = owned_by else {
+      return Ok((
         AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid.get())?,
         AutoIdKind::Int8,
-      )),
-    }
+      ));
+    };
+    let dir = self.dir.borrow();
+    let table = dir.table_by_id(tenant_id, db_id, table_id).ok_or_else(|| {
+      Error::Session(format!(
+        "owning table {} of sequence \"{name}\" does not exist",
+        table_id.get()
+      ))
+    })?;
+    auto_id_key_for_column(&table.meta, col_id)
   }
 
   /// Resolves one sequence entry and its distributed AutoId key.

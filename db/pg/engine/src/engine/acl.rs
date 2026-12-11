@@ -20,12 +20,31 @@ pub(crate) const PRIV_REFERENCES: u16 = 1 << 5;
 pub(crate) const PRIV_TRIGGER: u16 = 1 << 6;
 pub(crate) const PRIV_ALL_TABLE: u16 = 0x7F;
 
-/// Persisted table ACL grant record loaded from `SYS_META_EXT`.
+/// One grantee privilege bitmap of a persisted table ACL record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TableAclGrant {
+  pub role_id: RoleId,
+  pub bits: u16,
+}
+
+/// Persisted table ACL record loaded from `SYS_META_EXT`.
+///
+/// Every grantee of one table lives in a single record addressed by the table
+/// identifier, so dropping the table removes its whole ACL with one key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TableAclPayload {
   pub table_id: TableId,
-  pub role_id: RoleId,
-  pub bits: u16,
+  pub grant_li: Vec<TableAclGrant>,
+}
+
+impl TableAclPayload {
+  /// Builds one single-grantee update record.
+  pub(crate) fn single(table_id: TableId, role_id: RoleId, bits: u16) -> Self {
+    Self {
+      table_id,
+      grant_li: vec![TableAclGrant { role_id, bits }],
+    }
+  }
 }
 
 /// Persisted `ALTER DEFAULT PRIVILEGES` record loaded from `SYS_META_EXT`.
@@ -332,10 +351,14 @@ impl PgAclState {
       self.strict_db_set.insert((tenant_id, db_id));
     }
     for (tid, db, item) in &loaded.table_acl_li {
-      if *tid == tenant_id && *db == db_id && item.bits != 0 {
-        self
-          .table_acl
-          .insert((*tid, *db, item.table_id, item.role_id), item.bits);
+      if *tid == tenant_id && *db == db_id {
+        for grant in &item.grant_li {
+          if grant.bits != 0 {
+            self
+              .table_acl
+              .insert((*tid, *db, item.table_id, grant.role_id), grant.bits);
+          }
+        }
       }
     }
     for (tid, db, item) in &loaded.default_acl_li {

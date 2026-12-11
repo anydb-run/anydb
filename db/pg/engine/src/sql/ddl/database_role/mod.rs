@@ -169,7 +169,7 @@ pub(super) async fn exec_alter_database<B: KvClient>(
     .catalog
     .get_database(auth.tenant_id, db_id, budget)
     .await
-    .map_err(store_diag)?
+    .map_err(|err| engine_diag(err.into()))?
   else {
     return Err(pg_error(
       SQLSTATE_UNDEFINED_DATABASE,
@@ -181,11 +181,11 @@ pub(super) async fn exec_alter_database<B: KvClient>(
   if let Some(owner_name) = parse_owner_to_role(sql) {
     let new_owner = resolve_owner_target(engine, auth, &owner_name, budget).await?;
     db_meta.owner_role_id = new_owner;
-    let store = engine.tenant_store().map_err(store_diag)?;
+    let store = engine.tenant_store().map_err(engine_diag)?;
     let Some(mut role) = store
       .get_role(auth.tenant_id, EngineKind::Pg, new_owner, budget)
       .await
-      .map_err(store_diag)?
+      .map_err(|err| engine_diag(err.into()))?
     else {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_OBJECT,
@@ -206,16 +206,16 @@ pub(super) async fn exec_alter_database<B: KvClient>(
   apply_timeout_set(sql, &mut db_meta.timeout_ceiling);
   let tenant_policy = engine
     .tenant_store()
-    .map_err(store_diag)?
+    .map_err(engine_diag)?
     .get_tenant(auth.tenant_id, budget)
     .await
-    .map_err(store_diag)?
+    .map_err(|err| engine_diag(err.into()))?
     .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
   engine
     .catalog
     .update_database(auth.tenant_id, &db_meta, tenant_policy, budget)
     .await
-    .map_err(store_diag)?;
+    .map_err(|err| engine_diag(err.into()))?;
   if let Some(role) = owner_role
     && let Err(err) = engine.alter_role_budget(&role, budget).await
   {
@@ -275,10 +275,10 @@ pub(super) async fn exec_alter_role<B: KvClient>(
   }
   let Some(mut role) = engine
     .tenant_store()
-    .map_err(store_diag)?
+    .map_err(engine_diag)?
     .get_role_by_name(auth.tenant_id, EngineKind::Pg, name, budget)
     .await
-    .map_err(store_diag)?
+    .map_err(|err| engine_diag(err.into()))?
   else {
     return Err(pg_error(
       SQLSTATE_UNDEFINED_OBJECT,
@@ -443,7 +443,7 @@ pub(super) async fn exec_drop_database<B: KvClient>(
     engine
       .ensure_db_loaded(auth.tenant_id, db_id, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
 
     let (table_name_li, sub_name_li) = {
       let dir = engine.dir.borrow();
@@ -513,7 +513,7 @@ pub(super) async fn exec_drop_database<B: KvClient>(
       .catalog
       .delete_database_ts(auth.tenant_id, db_id, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(|err| engine_diag(err.into()))?;
     // A concurrent recreate may have advanced the existence fence across the
     // delete await; its local objects must not be evicted by this older drop.
     evict_dropped_db(engine, auth.tenant_id, db_id, drop_ts);
@@ -537,10 +537,10 @@ pub(super) async fn exec_drop_role<B: KvClient>(
     };
     let Some(role) = engine
       .tenant_store()
-      .map_err(store_diag)?
+      .map_err(engine_diag)?
       .get_role_by_name(auth.tenant_id, EngineKind::Pg, &name, budget)
       .await
-      .map_err(store_diag)?
+      .map_err(|err| engine_diag(err.into()))?
     else {
       if drop.if_exists {
         continue;
@@ -579,10 +579,10 @@ pub(super) async fn exec_create_role<B: KvClient>(
   if !auth.is_superuser {
     let creator = engine
       .tenant_store()
-      .map_err(store_diag)?
+      .map_err(engine_diag)?
       .get_role(auth.tenant_id, EngineKind::Pg, auth.role_id, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(|err| engine_diag(err.into()))?;
     if !creator.is_some_and(|role| role.can_create_role) {
       return Err(pg_error(
         SQLSTATE_INSUFFICIENT_PRIVILEGE,

@@ -46,6 +46,24 @@ pub(super) async fn drop_table_storage<B: KvClient>(
   // storage commit leaves the in-memory catalog untouched.
   let policy_id_li = engine.tier2.policy_id_li_for_table(tid);
   let trigger_id_li = engine.tier2.trigger_id_li_for_table(tid);
+  // A `SERIAL`/identity sequence records its owning column, so dropping the
+  // table also drops every sequence owned by it and never leaves an orphan
+  // that points at a missing table.
+  let owned_seq_li: Vec<(SchemaId, String, u32)> = engine
+    .dir
+    .borrow()
+    .sequence_li(auth.tenant_id, auth.db_id)
+    .filter_map(|entry| {
+      let (table_id, _) = entry.owned_by?;
+      (table_id == embed.meta.table_id).then(|| {
+        (
+          entry.meta.schema_id,
+          entry.meta.name.to_string(),
+          entry.meta.pg_oid.get(),
+        )
+      })
+    })
+    .collect();
 
   let executor = engine
     .ddl_executor()
@@ -118,6 +136,22 @@ pub(super) async fn drop_table_storage<B: KvClient>(
   )
   .await
   .map_err(engine_diag)?;
+  for (seq_schema, seq_name, seq_oid) in owned_seq_li {
+    catalog_store::delete_sequence_row(
+      &engine.catalog,
+      auth.tenant_id,
+      auth.db_id,
+      seq_schema,
+      seq_oid,
+      budget,
+    )
+    .await
+    .map_err(engine_diag)?;
+    engine
+      .dir
+      .borrow_mut()
+      .drop_sequence_in(auth.tenant_id, auth.db_id, seq_schema, &seq_name);
+  }
   Ok(())
 }
 

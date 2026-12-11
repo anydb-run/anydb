@@ -126,12 +126,12 @@ pub(super) async fn exec_create_table<B: KvClient>(
   }
 
   // A serial / identity column owns the sequence PostgreSQL names after it.
-  let identity_seq_name = parsed.identity_col.and_then(|col_id| {
+  let identity_seq = parsed.identity_col.and_then(|col_id| {
     parsed
       .column_li
       .iter()
       .find(|col| col.col_id == col_id)
-      .map(|col| format!("{}_{}_seq", parsed.name, col.name.as_str()))
+      .map(|col| (format!("{}_{}_seq", parsed.name, col.name.as_str()), col_id))
   });
   for idx in &mut parsed.index_li {
     let oid = engine
@@ -182,7 +182,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
       fk_li: parsed.fk_li,
     },
   );
-  if let Some(seq_name) = identity_seq_name {
+  if let Some((seq_name, col_id)) = identity_seq {
     let missing = engine
       .dir
       .borrow()
@@ -204,6 +204,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
           max_value: i64::MAX,
           cycle: false,
         },
+        owned_by: Some((meta.table_id, col_id)),
         current_val: 0,
         increment_by: 1,
         min_value: 1,
@@ -515,11 +516,7 @@ async fn apply_default_table_acl<B: KvClient>(
         .acl
         .borrow()
         .table_priv_bits(auth.tenant_id, auth.db_id, meta.table_id, grantee_id);
-    let payload = TableAclPayload {
-      table_id: meta.table_id,
-      role_id: grantee_id,
-      bits: prev | bits,
-    };
+    let payload = TableAclPayload::single(meta.table_id, grantee_id, prev | bits);
     catalog_store::persist_table_acl(
       &engine.catalog,
       auth.tenant_id,

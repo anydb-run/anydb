@@ -176,11 +176,7 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
         } else {
           prev_bits | priv_bits
         };
-        let payload = TableAclPayload {
-          table_id,
-          role_id: grantee_id,
-          bits: next_bits,
-        };
+        let payload = TableAclPayload::single(table_id, grantee_id, next_bits);
         catalog_store::persist_table_acl(
           &engine.catalog,
           auth.tenant_id,

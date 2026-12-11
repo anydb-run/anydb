@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use anydb_autoid::AutoIdKey;
+use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{DatabaseId, EngineKind, IndexId, TableId, TenantId};
 use anydb_catalog::autoid_key;
 use anydb_kv::{GetReq, KvClient, ReadMode};
@@ -15,7 +15,9 @@ use super::{
   routine::persist_routine_obj,
 };
 use crate::{
-  engine::{DefaultAclKey, DefaultAclPayload, TableAclPayload, auto_id_key_for_column},
+  engine::{
+    DefaultAclKey, DefaultAclPayload, SequenceEntry, TableAclPayload, auto_id_key_for_column,
+  },
   sql::exec_bridge::row_handle_for_insert,
 };
 
@@ -70,9 +72,9 @@ pub(super) async fn clone_database_from_template<B: KvClient>(
     budget,
   )
   .await?;
-  // Sequences are cloned after tables so `sequence_auto_key` can resolve any
-  // owned column.
-  clone_sequence_li(engine, tenant_id, src_db_id, dst_db_id, budget).await?;
+  // Sequences are cloned after tables so their persisted ownership can be
+  // remapped onto the cloned table identifiers.
+  clone_sequence_li(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
   clone_view_li(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
   clone_extension_li(engine, &dst_auth, tenant_id, src_db_id, budget).await?;
   clone_routine_li(engine, &dst_auth, tenant_id, src_db_id, dst_db_id, budget).await?;
@@ -107,11 +109,7 @@ async fn clone_acl_state<B: KvClient>(
         .acl
         .borrow()
         .table_priv_bits(tenant_id, dst_db_id, new_id, role_id);
-      let payload = TableAclPayload {
-        table_id: new_id,
-        role_id,
-        bits: prev | bits,
-      };
+      let payload = TableAclPayload::single(new_id, role_id, prev | bits);
       catalog_store::persist_table_acl(&engine.catalog, tenant_id, dst_db_id, &payload, budget)
         .await
         .map_err(engine_diag)?;
@@ -214,6 +212,7 @@ async fn clone_sequence_li<B: KvClient>(
   tenant_id: TenantId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
+  table_map: &HashMap<TableId, TableId>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let seq_li: Vec<SequenceEntry> = engine
@@ -259,6 +258,18 @@ async fn clone_sequence_li<B: KvClient>(
     } else {
       entry.current_val.saturating_sub(1)
     };
+    if let Some((src_table_id, col_id)) = entry.owned_by {
+      let dst_table_id = *table_map.get(&src_table_id).ok_or_else(|| {
+        pg_error(
+          SQLSTATE_INTERNAL_ERROR,
+          format!(
+            "cloned sequence \"{}\" lost its owning table",
+            entry.meta.name.as_str()
+          ),
+        )
+      })?;
+      entry.owned_by = Some((dst_table_id, col_id));
+    }
     entry.meta.pg_oid = engine
       .alloc_nonzero_oid(tenant_id, dst_db_id, budget)
       .await
@@ -266,15 +277,7 @@ async fn clone_sequence_li<B: KvClient>(
     catalog_store::persist_sequence_row(&engine.catalog, tenant_id, dst_db_id, &entry, budget)
       .await
       .map_err(store_diag)?;
-    let (key, kind) = engine
-      .sequence_auto_key(
-        tenant_id,
-        dst_db_id,
-        entry.meta.schema_id,
-        entry.meta.name.as_str(),
-        entry.meta.pg_oid,
-      )
-      .map_err(store_diag)?;
+    let (key, kind) = cloned_sequence_key(engine, tenant_id, dst_db_id, &entry)?;
     engine
       .auto_id
       .force_rebase_budget(key, kind, base_val, budget)
@@ -286,6 +289,34 @@ async fn clone_sequence_li<B: KvClient>(
       .insert_sequence(tenant_id, dst_db_id, entry);
   }
   Ok(())
+}
+
+/// Resolves the distributed key of one cloned sequence from its stored owner.
+///
+/// The destination sequence is not resident yet, so the caller relies on the
+/// persisted ownership and the already cloned table instead of a lookup.
+fn cloned_sequence_key<B: KvClient>(
+  engine: &EngineCtx<B>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  entry: &SequenceEntry,
+) -> PgResult<(AutoIdKey, AutoIdKind)> {
+  let Some((table_id, col_id)) = entry.owned_by else {
+    let key = AutoIdKey::column(tenant_id.get(), db_id.get(), 0, entry.meta.pg_oid.get())
+      .map_err(|err| engine_diag(err.into()))?;
+    return Ok((key, AutoIdKind::Int8));
+  };
+  let dir = engine.dir.borrow();
+  let table = dir.table_by_id(tenant_id, db_id, table_id).ok_or_else(|| {
+    pg_error(
+      SQLSTATE_INTERNAL_ERROR,
+      format!(
+        "cloned sequence \"{}\" lost its owning table",
+        entry.meta.name.as_str()
+      ),
+    )
+  })?;
+  auto_id_key_for_column(&table.meta, col_id).map_err(engine_diag)
 }
 
 /// Reads the durable KV `AutoId` watermark of one sequence or identity key.
