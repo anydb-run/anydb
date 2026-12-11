@@ -65,7 +65,7 @@ impl<B: KvClient> DdlExecutor<B> {
     B: Clone,
   {
     let IndexBuildReq { call, gin } = req;
-    let DdlCall { budget, abort } = call;
+    let DdlCall { budget, .. } = call;
     if job.kind != DdlKind::CreateIndex {
       return Err(Error::InvalidJob("job is not a CREATE INDEX"));
     }
@@ -109,9 +109,13 @@ impl<B: KvClient> DdlExecutor<B> {
           report.shard = shard;
           Ok(report)
         }
+        // A lost lease means another worker now owns the shard and may already
+        // be resuming this build; rolling the descriptor back would destroy
+        // that worker's index. Leave both the descriptor and the job row to it.
+        Err(Error::LeaseLost) => Err(Error::LeaseLost),
         Err(err) => {
           if let Err(rollback) = self
-            .rollback_index(&current, index.index_id, budget, abort, None)
+            .rollback_index(&current, index.index_id, &lease, call, None)
             .await
           {
             log::warn!("index rollback failed: {rollback}");
@@ -166,15 +170,17 @@ impl<B: KvClient> DdlExecutor<B> {
       })?;
       job.state = DdlJobState::Running;
       self.queue.submit(&job, &lease, budget).await?;
-      let (commit_ts, next, gc_task_id, state_li) =
-        match self.run_drop_index(meta, index_id, budget, abort).await {
-          Ok(result) => result,
-          Err(err) => {
-            job.state = DdlJobState::Failed;
-            let _ = self.queue.archive(&job, &lease, budget).await;
-            return Err(err);
-          }
-        };
+      let (commit_ts, next, gc_task_id, state_li) = match self
+        .run_drop_index(meta, index_id, &lease, budget, abort)
+        .await
+      {
+        Ok(result) => result,
+        Err(err) => {
+          job.state = DdlJobState::Failed;
+          let _ = self.queue.archive(&job, &lease, budget).await;
+          return Err(err);
+        }
+      };
       job.state = DdlJobState::Done;
       self.queue.archive(&job, &lease, budget).await?;
       Ok(DropIndexReport {
@@ -196,6 +202,7 @@ impl<B: KvClient> DdlExecutor<B> {
     &self,
     meta: &TableMeta,
     index_id: IndexId,
+    lease: &ShardLease<'_, B>,
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<(u64, TableMeta, Option<u64>, Vec<IndexState>)> {
@@ -212,7 +219,9 @@ impl<B: KvClient> DdlExecutor<B> {
           // The descriptor still carries an absent index, so persist its
           // removal instead of leaving disk and the report out of sync.
           current.index_li.retain(|item| item.index_id != index_id);
-          let commit_ts = self.write_table_cas(&mut current, budget, abort).await?;
+          let commit_ts = self
+            .write_table_cas_fenced(&mut current, lease, budget, abort)
+            .await?;
           return Ok((commit_ts, current, gc_task_id, state_li));
         }
         IndexState::Public | IndexState::WriteReorg => IndexState::WriteOnly,
@@ -221,12 +230,14 @@ impl<B: KvClient> DdlExecutor<B> {
       };
       if next_state != IndexState::Absent {
         set_index_state(&mut current, index_id, next_state)?;
-        self.write_table_cas(&mut current, budget, abort).await?;
+        self
+          .write_table_cas_fenced(&mut current, lease, budget, abort)
+          .await?;
         state_li.push(next_state);
         continue;
       }
       let (commit_ts, next, task_id) = self
-        .finish_index_drop(meta, index_id, budget, abort, None)
+        .finish_index_drop(meta, index_id, lease, DdlCall { budget, abort }, None)
         .await?;
       state_li.push(IndexState::Absent);
       return Ok((commit_ts, next, task_id, state_li));
@@ -258,7 +269,9 @@ impl<B: KvClient> DdlExecutor<B> {
     let mut state = match next.index(index_id) {
       Some(existing) if existing.state == IndexState::Absent => {
         set_index_state(&mut next, index_id, IndexState::DeleteOnly)?;
-        self.write_table_cas(&mut next, budget, abort).await?;
+        self
+          .write_table_cas_fenced(&mut next, lease, budget, abort)
+          .await?;
         IndexState::DeleteOnly
       }
       Some(existing) => existing.state,
@@ -266,7 +279,9 @@ impl<B: KvClient> DdlExecutor<B> {
         let mut fresh = index.clone();
         fresh.state = IndexState::DeleteOnly;
         next.index_li.push(fresh);
-        self.write_table_cas(&mut next, budget, abort).await?;
+        self
+          .write_table_cas_fenced(&mut next, lease, budget, abort)
+          .await?;
         IndexState::DeleteOnly
       }
     };
@@ -281,12 +296,16 @@ impl<B: KvClient> DdlExecutor<B> {
     }
     if state == IndexState::DeleteOnly {
       set_index_state(&mut next, index_id, IndexState::WriteOnly)?;
-      self.write_table_cas(&mut next, budget, abort).await?;
+      self
+        .write_table_cas_fenced(&mut next, lease, budget, abort)
+        .await?;
       state = IndexState::WriteOnly;
     }
     if state == IndexState::WriteOnly {
       set_index_state(&mut next, index_id, IndexState::WriteReorg)?;
-      self.write_table_cas(&mut next, budget, abort).await?;
+      self
+        .write_table_cas_fenced(&mut next, lease, budget, abort)
+        .await?;
       state = IndexState::WriteReorg;
     }
     if state != IndexState::WriteReorg {
@@ -349,7 +368,9 @@ impl<B: KvClient> DdlExecutor<B> {
     };
 
     set_index_state(&mut next, index_id, IndexState::Public)?;
-    let commit_ts = self.write_table_cas(&mut next, budget, abort).await?;
+    let commit_ts = self
+      .write_table_cas_fenced(&mut next, lease, budget, abort)
+      .await?;
     Ok(CreateIndexReport {
       meta: next,
       commit_ts,
@@ -421,7 +442,7 @@ impl<B: KvClient> DdlExecutor<B> {
         if pair_li.is_empty() {
           break;
         }
-        let mutation_li = self
+        let mut mutation_li = self
           .build_index_mutation_li(
             BackfillCtx {
               store,
@@ -435,6 +456,11 @@ impl<B: KvClient> DdlExecutor<B> {
             budget,
           )
           .await?;
+        // Fence every batch, including the last one and a table smaller than
+        // one page: the lease check and its renewal share this transaction, so
+        // a takeover committed after the snapshot rejects the batch instead of
+        // letting a fenced builder publish index rows.
+        mutation_li.extend(lease.fence_mutation_li(ts, true, budget).await?);
         match commit_mutation_li_at(self.backend(), mutation_li, ts, budget).await {
           Ok(_) => {
             scanned = scanned.saturating_add(pair_li.len());
@@ -442,11 +468,17 @@ impl<B: KvClient> DdlExecutor<B> {
             effective = used.saturating_mul(2).min(batch);
             unit_retry = 0;
           }
-          Err(err) if is_retryable_write(&err) && (effective > 1 || unit_retry < 4) => {
+          Err(err) if is_retryable_write(&err) => {
+            // A committed takeover conflicts on the lease row. Distinguish it
+            // from a concurrent row write by re-reading the durable lease
+            // before shrinking the batch and retrying.
+            lease.validate(budget).await?;
             if effective > 1 {
               effective = (effective / 2).max(1);
-            } else {
+            } else if unit_retry < 4 {
               unit_retry = unit_retry.saturating_add(1);
+            } else {
+              return Err(err);
             }
             maybe_yield().await;
             continue;
@@ -558,10 +590,11 @@ impl<B: KvClient> DdlExecutor<B> {
     &self,
     meta: &TableMeta,
     index_id: IndexId,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
+    lease: &ShardLease<'_, B>,
+    call: DdlCall<'_>,
     hnsw_target: Option<HnswBuildTarget>,
   ) -> Result<()> {
+    let DdlCall { budget, abort } = call;
     loop {
       let start_ts = self.backend().tso().await?;
       let Some((mut current, _ext_li)) = self
@@ -593,11 +626,13 @@ impl<B: KvClient> DdlExecutor<B> {
       };
       if next_state != IndexState::Absent {
         set_index_state(&mut current, index_id, next_state)?;
-        self.write_table_cas(&mut current, budget, abort).await?;
+        self
+          .write_table_cas_fenced(&mut current, lease, budget, abort)
+          .await?;
         continue;
       }
       self
-        .finish_index_drop(meta, index_id, budget, abort, hnsw_target)
+        .finish_index_drop(meta, index_id, lease, call, hnsw_target)
         .await?;
       return Ok(());
     }
@@ -611,10 +646,11 @@ impl<B: KvClient> DdlExecutor<B> {
     &self,
     meta: &TableMeta,
     index_id: IndexId,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
+    lease: &ShardLease<'_, B>,
+    call: DdlCall<'_>,
     hnsw_target: Option<HnswBuildTarget>,
   ) -> Result<(u64, TableMeta, Option<u64>)> {
+    let DdlCall { budget, abort } = call;
     let (commit_ts, current, task_id, ver) = self
       .retry_schema_cas(budget, |start_ts| async move {
         let (mut current, ext_li) = self.read_current(meta, start_ts, budget).await?;
@@ -659,10 +695,14 @@ impl<B: KvClient> DdlExecutor<B> {
         mutation_li.push(
           MutationEntry::put(
             &obj,
-            &current.encode_with_ext(self.catalog_epoch(), &ext_li)?,
+            &current.encode_with_ext(
+              self.catalog_epoch(current.tenant_id, current.db_id),
+              &ext_li,
+            )?,
           )
           .with_assertion(Assertion::Exist),
         );
+        mutation_li.extend(lease.fence_mutation_li(start_ts, true, budget).await?);
         let gc_key = gc_task_key(task.tenant_id, task.task_id);
         mutation_li
           .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));

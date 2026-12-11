@@ -125,7 +125,7 @@ impl<B: KvClient> DdlExecutor<B> {
       handle_col,
       batch,
     } = spec;
-    let DdlCall { budget, abort } = call;
+    let DdlCall { budget, .. } = call;
     super::validate_table(meta)?;
     super::validate_column_li(meta)?;
     validate_build(meta, &index, handle_col, batch)?;
@@ -183,9 +183,13 @@ impl<B: KvClient> DdlExecutor<B> {
           report.shard = shard;
           Ok(report)
         }
+        // The shard now belongs to another worker that may be resuming this
+        // build; rolling back would delete the index it is still building and
+        // archiving would hide its active job row.
+        Err(Error::LeaseLost) => Err(Error::LeaseLost),
         Err(err) => {
           if let Err(rollback) = self
-            .rollback_index(meta, index.index_id, budget, abort, hnsw_target)
+            .rollback_index(meta, index.index_id, &lease, call, hnsw_target)
             .await
           {
             log::warn!("index rollback failed: {rollback}");

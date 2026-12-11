@@ -445,6 +445,16 @@ impl TableMeta {
   pub fn decode_with_ext(raw: &[u8]) -> Result<(Self, TableExtList)> {
     codec::decode_table_meta_ext(raw)
   }
+
+  /// Decodes a full descriptor, its dialect extensions and the catalog epoch
+  /// its value was published under in a single pass.
+  ///
+  /// The header is validated once here instead of being decoded again by a
+  /// separate epoch or version probe, and a malformed header is an error
+  /// rather than a silently dropped epoch.
+  pub fn decode_with_ext_epoch(raw: &[u8]) -> Result<(Self, TableExtList, u64)> {
+    codec::decode_table_meta_ext_epoch(raw)
+  }
 }
 
 /// Fixed 16-byte prefix of a stored table value.

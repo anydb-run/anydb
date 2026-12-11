@@ -70,9 +70,13 @@ impl<B: KvClient> EngineCtx<B> {
       owner,
     };
     let ext_li = catalog_store::encode_table_ext(identity_col, fk_li, None);
+    // A live descriptor never carries epoch zero, which the invalidation
+    // stream reserves for a deleted table, so a cold or not-yet-loaded
+    // database starts at one.
+    let catalog_epoch = self.db_epoch(tenant_id, db_id).max(1);
     self
       .catalog
-      .register_table_with_ext(&meta, self.db_epoch(tenant_id, db_id), &ext_li, budget)
+      .register_table_with_ext(&meta, catalog_epoch, &ext_li, budget)
       .await?;
     Ok(meta)
   }

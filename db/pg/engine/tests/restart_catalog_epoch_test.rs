@@ -10,11 +10,13 @@ mod support;
 
 use std::{rc::Rc, str, time::Instant};
 
-use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, TimeoutBudget, TimeoutCeiling};
-use anydb_catalog::{ObjHeader, obj_key};
+use anydb_base::{
+  ColId, DatabaseId, SchemaId, SqlType, TableId, TenantId, TimeoutBudget, TimeoutCeiling,
+};
+use anydb_catalog::{ColumnMeta, ObjHeader, TableExtList, obj_key};
 use anydb_kv::{GetReq, KvClient, ReadMode};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::CreateTableSpec};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -63,13 +65,28 @@ fn table_id(
   engine: &EngineCtx<MockTiKvClient>,
   tenant_id: TenantId,
   db_id: DatabaseId,
+  name: &str,
 ) -> Result<TableId, String> {
   engine
     .dir
     .borrow()
-    .table(tenant_id, db_id, "events")
+    .table(tenant_id, db_id, name)
     .map(|table| table.meta.table_id)
-    .ok_or_else(|| String::from("events is not resident"))
+    .ok_or_else(|| format!("{name} is not resident"))
+}
+
+fn schema_of(
+  engine: &EngineCtx<MockTiKvClient>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  name: &str,
+) -> Result<SchemaId, String> {
+  engine
+    .dir
+    .borrow()
+    .schema(tenant_id, db_id, name)
+    .map(|schema| schema.schema_id)
+    .ok_or_else(|| format!("schema {name} is not resident"))
 }
 
 /// Epoch stored in the live `events` descriptor header.
@@ -118,12 +135,17 @@ fn restarted_core_continues_the_persisted_catalog_epoch() -> TestResult {
       .seed("epoch_t", "epoch_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|err| err.to_string())?;
+    let owner = role.role_id;
     let identity = auth_lookup(tenant.clone(), db.clone(), role).identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), identity.clone());
 
     exec_all(
       &mut session,
-      "CREATE TABLE events (id bigint, region int) PARTITION BY RANGE (region);
+      "CREATE SCHEMA archive_v1;
+       CREATE TABLE movable (id bigint);
+       CREATE TABLE keep (id bigint);
+       CREATE MATERIALIZED VIEW mv_keep AS SELECT id FROM keep;
+       CREATE TABLE events (id bigint, region int) PARTITION BY RANGE (region);
        CREATE TABLE events_p1 PARTITION OF events FOR VALUES FROM (0) TO (100);
        INSERT INTO events VALUES (1, 7);
        ALTER TABLE events ADD COLUMN note text;
@@ -138,7 +160,7 @@ fn restarted_core_continues_the_persisted_catalog_epoch() -> TestResult {
       .table(tenant.tenant_id, db.db_id, "events")
       .map(|table| table.meta.schema_id)
       .ok_or_else(|| String::from("events is not resident"))?;
-    let events_id = table_id(&engine, tenant.tenant_id, db.db_id)?;
+    let events_id = table_id(&engine, tenant.tenant_id, db.db_id, "events")?;
     let epoch_before =
       persisted_epoch(&engine, tenant.tenant_id, db.db_id, schema_id, events_id).await?;
     let local_before = engine.db_epoch(tenant.tenant_id, db.db_id);
@@ -185,6 +207,131 @@ fn restarted_core_continues_the_persisted_catalog_epoch() -> TestResult {
     assert!(
       restarted.db_epoch(tenant.tenant_id, db.db_id) >= epoch_before,
       "a cold core must seed its epoch from the persisted catalog"
+    );
+
+    // The peer advances the persisted epoch of two descriptors without bumping
+    // their versions. The old core still holds its pre-invalidation copies, so
+    // both migration paths must adopt the persisted floor instead of regressing.
+    let peer_epoch = restarted.db_epoch(tenant.tenant_id, db.db_id);
+    let public_schema = schema_of(&engine, tenant.tenant_id, db.db_id, "public")?;
+    let movable_id = table_id(&engine, tenant.tenant_id, db.db_id, "movable")?;
+    let movable_meta = restarted
+      .dir
+      .borrow()
+      .table_by_id(tenant.tenant_id, db.db_id, movable_id)
+      .map(|table| table.meta.clone())
+      .ok_or_else(|| String::from("movable is not resident on the peer"))?;
+    restarted
+      .catalog
+      .put_table_with_ext(
+        &movable_meta,
+        peer_epoch,
+        &TableExtList::default(),
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    let view = engine
+      .dir
+      .borrow()
+      .view_in(tenant.tenant_id, db.db_id, public_schema, "mv_keep")
+      .cloned()
+      .ok_or_else(|| String::from("mv_keep is not resident"))?;
+    let backing_id = view
+      .backing_table
+      .ok_or_else(|| String::from("mv_keep has no backing table"))?;
+    let backing_meta = restarted
+      .dir
+      .borrow()
+      .table_by_id(tenant.tenant_id, db.db_id, backing_id)
+      .map(|table| table.meta.clone())
+      .ok_or_else(|| String::from("mv_keep backing table is not resident on the peer"))?;
+    restarted
+      .catalog
+      .put_table_with_ext(
+        &backing_meta,
+        peer_epoch,
+        &TableExtList::default(),
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+
+    exec_all(&mut session, "REFRESH MATERIALIZED VIEW mv_keep").await?;
+    exec_all(&mut session, "ALTER TABLE movable SET SCHEMA archive_v1").await?;
+    exec_all(
+      &mut session,
+      "CREATE TABLE after_refresh (id bigint);
+       ALTER TABLE after_refresh ADD COLUMN note text;",
+    )
+    .await?;
+
+    let archive_schema = schema_of(&engine, tenant.tenant_id, db.db_id, "archive_v1")?;
+    let moved_epoch = persisted_epoch(
+      &engine,
+      tenant.tenant_id,
+      db.db_id,
+      archive_schema,
+      movable_id,
+    )
+    .await?;
+    assert!(
+      moved_epoch >= peer_epoch,
+      "SET SCHEMA regressed the persisted epoch: {moved_epoch} < {peer_epoch}"
+    );
+    let backing_epoch = persisted_epoch(
+      &engine,
+      tenant.tenant_id,
+      db.db_id,
+      public_schema,
+      backing_id,
+    )
+    .await?;
+    assert!(
+      backing_epoch >= peer_epoch,
+      "a materialized-view swap regressed the persisted epoch: {backing_epoch} < {peer_epoch}"
+    );
+    let after_id = table_id(&engine, tenant.tenant_id, db.db_id, "after_refresh")?;
+    let after_epoch =
+      persisted_epoch(&engine, tenant.tenant_id, db.db_id, public_schema, after_id).await?;
+    assert!(
+      after_epoch >= peer_epoch,
+      "a rewrite after a peer epoch advance regressed: {after_epoch} < {peer_epoch}"
+    );
+
+    // A core that never loaded the database still publishes epoch one on its
+    // first descriptor: zero is reserved for a deleted table.
+    let empty = Rc::new(engine.clone_node(&cfg).map_err(|err| err.to_string())?);
+    assert!(!empty.db_loaded(tenant.tenant_id, db.db_id));
+    assert_eq!(empty.db_epoch(tenant.tenant_id, db.db_id), 0);
+    let cold_empty = empty
+      .create_table(
+        tenant.tenant_id,
+        db.db_id,
+        CreateTableSpec {
+          schema_id: public_schema,
+          name: String::from("cold_empty"),
+          column_li: vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
+          constraint_li: Vec::new(),
+          index_li: Vec::new(),
+          owner,
+          temporary: false,
+          unlogged: false,
+        },
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    let cold_epoch = persisted_epoch(
+      &empty,
+      tenant.tenant_id,
+      db.db_id,
+      public_schema,
+      cold_empty.table_id,
+    )
+    .await?;
+    assert!(
+      cold_epoch >= 1,
+      "a cold core wrote the deleted-table epoch zero: {cold_epoch}"
     );
     Ok(())
   })

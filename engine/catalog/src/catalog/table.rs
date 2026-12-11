@@ -72,6 +72,7 @@ impl<B: KvClient> Catalog<B> {
         budget,
       )
       .await
+      .map(|_| ())
   }
 
   /// Upserts one table descriptor with its dialect extension records.
@@ -85,6 +86,7 @@ impl<B: KvClient> Catalog<B> {
     self
       .write_table_with_ext(meta, catalog_epoch, ext_li, None, budget)
       .await
+      .map(|_| ())
   }
 
   /// Moves one table descriptor to `meta.schema_id`, updating its reverse OID
@@ -96,7 +98,7 @@ impl<B: KvClient> Catalog<B> {
     catalog_epoch: u64,
     ext_li: &TableExtList,
     budget: TimeoutBudget,
-  ) -> Result<()> {
+  ) -> Result<u64> {
     self
       .move_table_bundle((src_schema, catalog_epoch), meta, ext_li, &[], budget)
       .await
@@ -109,6 +111,9 @@ impl<B: KvClient> Catalog<B> {
   /// `meta_move_li` carries policy, trigger and other object rows whose
   /// `schema_id` is the destination schema; each row is deleted from
   /// `src_schema` and written to its own `schema_id`.
+  ///
+  /// Returns the epoch written to the moved descriptor, which is the maximum
+  /// of the requested epoch, the source header's epoch and one.
   pub async fn move_table_bundle(
     &self,
     src: (SchemaId, u64),
@@ -116,11 +121,11 @@ impl<B: KvClient> Catalog<B> {
     ext_li: &TableExtList,
     meta_move_li: &[(MetaKind, MetaObject)],
     budget: TimeoutBudget,
-  ) -> Result<()> {
+  ) -> Result<u64> {
     let (src_schema, catalog_epoch) = src;
     if src_schema == meta.schema_id {
       return self
-        .put_table_with_ext(meta, catalog_epoch, ext_li, budget)
+        .write_table_with_ext(meta, catalog_epoch, ext_li, None, budget)
         .await;
     }
     validate_table(meta)?;
@@ -149,10 +154,26 @@ impl<B: KvClient> Catalog<B> {
       meta.schema_id.get(),
       meta.table_id.get(),
     );
+    // The source descriptor is the authority for the persisted epoch and
+    // version: a move must neither regress the sequence a peer already
+    // advanced nor overwrite a table another transaction removed.
+    let old_raw = self
+      .get_at(&old_obj, start_ts, budget)
+      .await?
+      .ok_or(Error::InvalidTable {
+        reason: "source table descriptor disappeared before the move",
+      })?;
+    let old_header = ObjHeader::decode(&old_raw)?;
+    if meta.table_version < old_header.table_version {
+      return Err(Error::InvalidTable {
+        reason: "moving a table must not regress its version",
+      });
+    }
+    let next_epoch = catalog_epoch.max(old_header.catalog_epoch).max(1);
     let mut mutation_li = vec![
       MutationEntry::lock(&dst_schema_key),
-      MutationEntry::delete(&old_obj),
-      MutationEntry::put(&new_obj, &meta.encode_with_ext(catalog_epoch, ext_li)?)
+      MutationEntry::delete(&old_obj).with_assertion(Assertion::Exist),
+      MutationEntry::put(&new_obj, &meta.encode_with_ext(next_epoch, ext_li)?)
         .with_assertion(Assertion::NotExist),
     ];
     if meta.pg_oid != 0 {
@@ -191,7 +212,7 @@ impl<B: KvClient> Catalog<B> {
     let _ = self
       .cache
       .put_with_ext_if_fresh(meta.clone(), ext_li.clone(), observed);
-    Ok(())
+    Ok(next_epoch)
   }
 
   /// Deletes one table descriptor plus its reverse OID row, then evicts cache.
@@ -245,7 +266,14 @@ impl<B: KvClient> Catalog<B> {
     Ok(())
   }
 
-  /// Writes one table descriptor and its reverse OID row under `start_ts`.
+  /// Writes one table descriptor and its reverse OID row under `start_ts` and
+  /// returns the epoch the value carries.
+  ///
+  /// A live descriptor is never published under epoch zero, which the
+  /// invalidation stream reserves for a deleted table. An upsert also reads the
+  /// stored header so it cannot regress a sequence a peer advanced, while a
+  /// create keeps a write-only transaction: its `NotExist` assertion already
+  /// fences a concurrent row and an extra read would wake every read probe.
   async fn write_table_with_ext(
     &self,
     meta: &TableMeta,
@@ -253,7 +281,7 @@ impl<B: KvClient> Catalog<B> {
     ext_li: &TableExtList,
     assertion: Option<Assertion>,
     budget: TimeoutBudget,
-  ) -> Result<()> {
+  ) -> Result<u64> {
     validate_table(meta)?;
     let start_ts = self.backend.tso().await?;
     self
@@ -267,11 +295,25 @@ impl<B: KvClient> Catalog<B> {
       meta.schema_id.get(),
       meta.table_id.get(),
     );
+    let next_epoch = match assertion {
+      Some(Assertion::NotExist) => catalog_epoch.max(1),
+      _ => {
+        let header = self
+          .get_at(&obj, start_ts, budget)
+          .await?
+          .as_deref()
+          .map(ObjHeader::decode)
+          .transpose()?;
+        catalog_epoch
+          .max(header.map_or(0, |header| header.catalog_epoch))
+          .max(1)
+      }
+    };
     // Locking the parent schema row prevents a write-skew orphan: a concurrent
     // `delete_database` that removes this schema now conflicts with the object
     // write instead of observing a snapshot without this table.
     let parent_schema = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
-    let put_obj = MutationEntry::put(&obj, &meta.encode_with_ext(catalog_epoch, ext_li)?);
+    let put_obj = MutationEntry::put(&obj, &meta.encode_with_ext(next_epoch, ext_li)?);
     let entry = match assertion {
       Some(assertion) => put_obj.with_assertion(assertion),
       None => put_obj,
@@ -292,7 +334,7 @@ impl<B: KvClient> Catalog<B> {
     let _ = self
       .cache
       .put_with_ext_if_fresh(meta.clone(), ext_li.clone(), observed);
-    Ok(())
+    Ok(next_epoch)
   }
 
   /// Loads one full table descriptor together with its dialect extensions.
@@ -392,14 +434,13 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<(TableMeta, TableExtList)>> {
     let ts = self.backend.tso().await?;
-    Ok(
-      self
-        .list_table_with_ext_li_at(tenant_id, db_id, Tso::new(ts), budget)
-        .await?
-        .into_iter()
-        .map(|(meta, ext_li, _)| (meta, ext_li))
-        .collect(),
-    )
+    let pair_li = self.scan_table_at(tenant_id, db_id, ts, budget).await?;
+    let mut table_li = Vec::with_capacity(pair_li.len());
+    for (_, raw) in pair_li {
+      let (meta, ext_li, _) = TableMeta::decode_with_ext_epoch(&raw)?;
+      table_li.push((meta, ext_li));
+    }
+    Ok(table_li)
   }
 
   /// Lists every table descriptor together with its dialect extensions and the
@@ -415,15 +456,27 @@ impl<B: KvClient> Catalog<B> {
     ts: Tso,
     budget: TimeoutBudget,
   ) -> Result<Vec<(TableMeta, TableExtList, u64)>> {
-    let begin = obj_db_prefix(tenant_id.get(), db_id.get());
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
-    let pair_li = self.scan_at(&begin, &end, ts.get(), budget).await?;
+    let pair_li = self
+      .scan_table_at(tenant_id, db_id, ts.get(), budget)
+      .await?;
     let mut table_li = Vec::with_capacity(pair_li.len());
     for (_, raw) in pair_li {
-      let header = ObjHeader::decode(&raw)?;
-      let (meta, ext_li) = TableMeta::decode_with_ext(&raw)?;
-      table_li.push((meta, ext_li, header.catalog_epoch));
+      let (meta, ext_li, catalog_epoch) = TableMeta::decode_with_ext_epoch(&raw)?;
+      table_li.push((meta, ext_li, catalog_epoch));
     }
     Ok(table_li)
+  }
+
+  /// Scans the descriptor range of one database at `ts`.
+  async fn scan_table_at(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<RawPair>> {
+    let begin = obj_db_prefix(tenant_id.get(), db_id.get());
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    self.scan_at(&begin, &end, ts, budget).await
   }
 }

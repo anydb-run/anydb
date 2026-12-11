@@ -8,11 +8,12 @@
 //! convergence barrier. A user statement fences its commit through the
 //! zero-RPC [`anydb_catalog::SchemaValidator`].
 
-use core::cell::Cell;
+use core::cell::RefCell;
 
 use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
-use anydb_base::{LeaseOwnerId, TimeoutBudget};
+use anydb_base::{DatabaseId, LeaseOwnerId, TenantId, TimeoutBudget};
 use anydb_kv::KvClient;
+use ihash::HashMap;
 
 use crate::{
   error::Result,
@@ -37,15 +38,24 @@ pub use family::{GinBackfillHost, GinPage, GinRow, NoGinHost};
 pub use gin_host::ShardedGinHost;
 pub use types::*;
 
+/// Catalog epoch of every database whose descriptors this executor publishes.
+type CatalogEpochLi = HashMap<(TenantId, DatabaseId), u64>;
+
 /// DDL executor bound to one TiKV backend and one shard configuration.
 pub struct DdlExecutor<B: KvClient> {
   backend: B,
   alloc: SysIdAllocator<TiKvAutoIdStore<B>>,
-  /// Catalog epoch stamped on every descriptor this executor publishes.
+  /// Catalog epoch stamped on every descriptor this executor publishes, keyed
+  /// by owning database.
   ///
-  /// The owner raises it whenever its database epoch advances, so a restarted
-  /// or newly attached core never regresses the persisted sequence.
-  catalog_epoch: Cell<u64>,
+  /// Tracking the epoch per `(tenant_id, db_id)` keeps one database's
+  /// invalidation sequence from raising another's. A database that has not
+  /// been observed yet falls back to the seed handed over at construction,
+  /// which the owner derives from its resident databases.
+  catalog_epoch_li: RefCell<CatalogEpochLi>,
+  /// Epoch floor applied until a database is observed through a load, an
+  /// invalidation or a descriptor read.
+  epoch_floor: u64,
   shard_cnt: u16,
   gc: GcQueue,
   queue: DdlQueue<B>,
@@ -53,6 +63,9 @@ pub struct DdlExecutor<B: KvClient> {
 
 impl<B: KvClient> DdlExecutor<B> {
   /// Creates an executor with its own process-unique DDL lease owner.
+  ///
+  /// `catalog_epoch` is the epoch floor used until a database is observed
+  /// through a load, an invalidation or a descriptor read.
   pub fn new(backend: B, shard_cnt: u16, catalog_epoch: u64) -> Result<Self> {
     let queue = DdlQueue::new(
       backend.clone(),
@@ -63,26 +76,55 @@ impl<B: KvClient> DdlExecutor<B> {
     Ok(Self {
       alloc: SysIdAllocator::new(TiKvAutoIdStore::new(backend.clone()), AutoIdCfg::default())?,
       backend,
-      catalog_epoch: Cell::new(catalog_epoch),
+      catalog_epoch_li: RefCell::new(HashMap::default()),
+      epoch_floor: catalog_epoch,
       shard_cnt,
       gc: GcQueue::new(),
       queue,
     })
   }
 
-  /// Raises the catalog epoch this executor publishes.
+  /// Raises the catalog epoch this executor publishes for one database.
   ///
   /// A restart load or a peer invalidation hands the surviving epoch over, so
   /// the next descriptor rewrite continues from it instead of regressing.
   #[inline]
-  pub fn observe_catalog_epoch(&self, epoch: u64) {
-    self.catalog_epoch.set(self.catalog_epoch.get().max(epoch));
+  pub fn observe_catalog_epoch(&self, tenant_id: TenantId, db_id: DatabaseId, epoch: u64) {
+    let mut epoch_li = self.catalog_epoch_li.borrow_mut();
+    // An observed database starts from its own epoch, never from another
+    // database's floor, so one tenant can never raise a peer's sequence.
+    let slot = epoch_li.entry((tenant_id, db_id)).or_insert(epoch);
+    *slot = (*slot).max(epoch);
   }
 
-  /// Catalog epoch the next descriptor write carries.
+  /// Highest catalog epoch this executor has observed for one database.
+  ///
+  /// Zero means the database has never been observed, so the owner keeps its
+  /// own resident epoch instead of adopting a guess.
   #[inline]
-  pub fn catalog_epoch(&self) -> u64 {
-    self.catalog_epoch.get()
+  pub fn observed_catalog_epoch(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+    self
+      .catalog_epoch_li
+      .borrow()
+      .get(&(tenant_id, db_id))
+      .copied()
+      .unwrap_or(0)
+  }
+
+  /// Catalog epoch the next descriptor write of one database carries.
+  ///
+  /// A descriptor is never published under epoch zero: the invalidation stream
+  /// reserves zero for a deleted table, so a cold or not-yet-loaded database
+  /// starts at one.
+  #[inline]
+  pub fn catalog_epoch(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+    self
+      .catalog_epoch_li
+      .borrow()
+      .get(&(tenant_id, db_id))
+      .copied()
+      .unwrap_or(self.epoch_floor)
+      .max(1)
   }
 
   /// Borrows the storage backend.

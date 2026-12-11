@@ -80,6 +80,10 @@ impl<B: KvClient> DdlExecutor<B> {
         if pair_li.is_empty() {
           break;
         }
+        // The host writes index rows outside this executor's transaction, so
+        // the lease must be proven live before every page, including a page
+        // that ends the build.
+        lease.renew(budget).await?;
         let applied = gin
           .apply_page(
             GinPage {

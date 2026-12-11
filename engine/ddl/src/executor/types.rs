@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use anydb_base::{ColId, DatabaseId, KeyRange, ScopeId, TableId, TenantId, TimeoutBudget};
 use anydb_catalog::{
-  ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, ObjHeader,
-  SchemaState, TableExtList, TableMeta, obj_key, oid_key, oid_value,
+  ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, SchemaState,
+  TableExtList, TableMeta, obj_key, oid_key, oid_value,
 };
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode};
 use anydb_store::{decode_row, index_scope_range};
@@ -294,8 +294,7 @@ pub(crate) async fn read_table_at<B: KvClient>(
     .await?;
   match value_li.into_iter().next().flatten() {
     Some(raw) => {
-      let epoch = ObjHeader::decode(&raw).map_or(0, |header| header.catalog_epoch);
-      let (meta, ext_li) = TableMeta::decode_with_ext(&raw)?;
+      let (meta, ext_li, epoch) = TableMeta::decode_with_ext_epoch(&raw)?;
       Ok(Some((meta, ext_li, epoch)))
     }
     None => Ok(None),
@@ -318,7 +317,8 @@ impl<B: KvClient> DdlExecutor<B> {
     let Some((meta, ext_li, epoch)) = read_table_at(&self.backend, id, ts, budget).await? else {
       return Ok(None);
     };
-    self.observe_catalog_epoch(epoch);
+    let (tenant_id, db_id) = (TenantId::new(id.0), DatabaseId::new(id.1));
+    self.observe_catalog_epoch(tenant_id, db_id, epoch);
     Ok(Some((meta, ext_li)))
   }
 

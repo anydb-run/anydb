@@ -20,6 +20,7 @@ use super::{
 use crate::{
   error::{Error, Result},
   gc::{GcTask, physical_range_li, scope_range_li},
+  job::ShardLease,
 };
 
 impl<B: KvClient> DdlExecutor<B> {
@@ -46,7 +47,8 @@ impl<B: KvClient> DdlExecutor<B> {
     let (commit_ts, ver) = self
       .retry_schema_cas(budget, |start_ts| async move {
         let mut parent_li = self.lock_parent_key_li(meta, start_ts, budget).await?;
-        let mut mutation_li = table_pair_li(meta, self.catalog_epoch(), ext_li)?;
+        let mut mutation_li =
+          table_pair_li(meta, self.catalog_epoch(meta.tenant_id, meta.db_id), ext_li)?;
         // A concurrent CREATE of the same object or OID must conflict instead
         // of being silently overwritten.
         for entry in &mut mutation_li {
@@ -196,8 +198,11 @@ impl<B: KvClient> DdlExecutor<B> {
           next.table_id.get(),
         );
         mutation_li.push(
-          MutationEntry::put(&obj, &next.encode_with_ext(self.catalog_epoch(), &ext_li)?)
-            .with_assertion(Assertion::Exist),
+          MutationEntry::put(
+            &obj,
+            &next.encode_with_ext(self.catalog_epoch(next.tenant_id, next.db_id), &ext_li)?,
+          )
+          .with_assertion(Assertion::Exist),
         );
         let gc_key = gc_task_key(task.tenant_id, task.task_id);
         mutation_li
@@ -349,8 +354,11 @@ impl<B: KvClient> DdlExecutor<B> {
           next.table_id.get(),
         );
         mutation_li.push(
-          MutationEntry::put(&obj, &next.encode_with_ext(self.catalog_epoch(), ext_li)?)
-            .with_assertion(Assertion::Exist),
+          MutationEntry::put(
+            &obj,
+            &next.encode_with_ext(self.catalog_epoch(next.tenant_id, next.db_id), ext_li)?,
+          )
+          .with_assertion(Assertion::Exist),
         );
         let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
         let outcome = super::DdlOutcome {
@@ -603,6 +611,35 @@ impl<B: KvClient> DdlExecutor<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<u64> {
+    self.write_table_cas_inner(meta, None, budget, abort).await
+  }
+
+  /// Publishes one descriptor phase update fenced by a held shard lease.
+  ///
+  /// The lease check and its optional renewal share the timestamp and the
+  /// transaction with the descriptor write, so a takeover committed between
+  /// the two rejects the whole update instead of letting a fenced builder
+  /// advance the state machine.
+  pub(super) async fn write_table_cas_fenced(
+    &self,
+    meta: &mut TableMeta,
+    lease: &ShardLease<'_, B>,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<u64> {
+    self
+      .write_table_cas_inner(meta, Some(lease), budget, abort)
+      .await
+  }
+
+  /// Shared implementation of the fenced and unfenced descriptor CAS write.
+  async fn write_table_cas_inner(
+    &self,
+    meta: &mut TableMeta,
+    lease: Option<&ShardLease<'_, B>>,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<u64> {
     let (next, ver, commit_ts) = self
       .retry_schema_cas(budget, |start_ts| {
         let snapshot = meta.clone();
@@ -653,9 +690,15 @@ impl<B: KvClient> DdlExecutor<B> {
             next.table_id.get(),
           );
           mutation_li.push(
-            MutationEntry::put(&obj, &next.encode_with_ext(self.catalog_epoch(), &ext_li)?)
-              .with_assertion(Assertion::Exist),
+            MutationEntry::put(
+              &obj,
+              &next.encode_with_ext(self.catalog_epoch(next.tenant_id, next.db_id), &ext_li)?,
+            )
+            .with_assertion(Assertion::Exist),
           );
+          if let Some(lease) = lease {
+            mutation_li.extend(lease.fence_mutation_li(start_ts, true, budget).await?);
+          }
           let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
           Ok((next, ver, commit_ts))
         }

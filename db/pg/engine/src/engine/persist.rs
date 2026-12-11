@@ -135,7 +135,7 @@ impl<B: KvClient> EngineCtx<B> {
       &self.catalog,
       catalog_store::PutTableGcReq {
         meta,
-        catalog_epoch: self.db_epoch(meta.tenant_id, meta.db_id),
+        catalog_epoch: self.db_epoch(meta.tenant_id, meta.db_id).max(1),
         ext_li,
         expected_table_version,
         bump_schema_ver: expected_table_version.is_some(),
@@ -235,7 +235,7 @@ impl<B: KvClient> EngineCtx<B> {
     // Commit the storage move, including dependent object rows, before
     // mutating in-memory `dir` so a failed RPC cannot leave local directory
     // state diverged from TiKV.
-    self
+    let next_epoch = self
       .catalog
       .move_table_bundle(
         (src_schema, self.db_epoch(tenant_id, db_id)),
@@ -245,6 +245,9 @@ impl<B: KvClient> EngineCtx<B> {
         budget,
       )
       .await?;
+    // The move may have adopted an epoch a peer advanced, so this core raises
+    // its local floor before its next descriptor rewrite.
+    self.advance_db_epoch(tenant_id, db_id, next_epoch);
 
     let _ = self
       .dir
