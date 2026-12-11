@@ -7,6 +7,7 @@ use anydb_base::{DatabaseId, EngineKind, TenantId};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind, WatchPayload};
 use anydb_kv::KvClient;
+use anydb_tenant::AclDocKind;
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_store::ValkeyType;
 use ihash::HashMap;
@@ -150,14 +151,20 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
       && engine == EngineKind::Valkey
     {
       self.acl_dirty.borrow_mut().insert(tenant_id);
-      match anydb_tenant::AclDocKind::from_u8(kind) {
-        Some(anydb_tenant::AclDocKind::User) => {
-          let _killed = self.active.kill_user_in_tenant(tenant_id, name);
+      match AclDocKind::from_u8(kind) {
+        Some(AclDocKind::User) => {
+          let _killed =
+            self
+              .active
+              .kill_stale_user_in_tenant(tenant_id, name, change.commit_ts, None);
         }
-        Some(anydb_tenant::AclDocKind::Role) => {
+        Some(AclDocKind::Role) => {
           if let Some(tenant_name) = self.auth.tenant_name_of(tenant_id) {
             for user in self.auth.user_name_li_with_role(&tenant_name, name) {
-              let _killed = self.active.kill_user_in_tenant(tenant_id, &user);
+              let _killed =
+                self
+                  .active
+                  .kill_stale_user_in_tenant(tenant_id, &user, change.commit_ts, None);
             }
           }
         }

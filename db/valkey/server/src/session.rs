@@ -4,7 +4,7 @@ use core::{net::SocketAddr, time::Duration};
 use std::time::Instant;
 
 use anydb_base::{
-  DatabaseId, EffectiveTimeout, EngineKind, RoleId, TenantId, TimeoutBudget, TimeoutCfg,
+  DatabaseId, EffectiveTimeout, EngineKind, RoleId, TenantId, TimeoutBudget, TimeoutCfg, Tso,
   UsageSlice, now_ms,
 };
 use anydb_engine_spi::{ConnLease, SessionIdentity, UsageSinkSpi};
@@ -38,6 +38,16 @@ const IDLE_FLAG_AUTH_REQUIRED: u8 = 1 << 0;
 const IDLE_FLAG_TLS: u8 = 1 << 1;
 /// Fixed width of one idle overlay, before the optional stamp, SNI and name.
 const IDLE_OVERLAY_FIXED_BYTE: usize = 84;
+
+/// Per-session bookkeeping of the ACL scans that fed the current policy.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AclSyncClock {
+  /// `(TenantId, timestamp_ms)` of the last handshake scan, used for dedup.
+  pub(crate) stamp: Option<(TenantId, u64)>,
+  /// `(TenantId, snapshot TSO)` of the scan behind the current policy, so an
+  /// older CDC ACL commit never disconnects this session.
+  pub(crate) watermark: Option<(TenantId, Tso)>,
+}
 
 /// Active Valkey session state independent of the transport.
 pub struct ValkeySession {
@@ -96,8 +106,8 @@ pub struct ValkeySession {
   pub node_id: u64,
   /// Connection slot reserved by the successful login.
   pub lease: Option<ConnLease>,
-  /// Per-session `(TenantId, timestamp_ms)` stamp for handshake ACL dedup.
-  pub(crate) acl_sync_stamp: Option<(TenantId, u64)>,
+  /// Handshake dedup stamp and policy scan watermark.
+  pub(crate) acl_sync: AclSyncClock,
 }
 
 impl ValkeySession {
@@ -139,7 +149,7 @@ impl ValkeySession {
       partial_frame: false,
       node_id,
       lease: None,
-      acl_sync_stamp: None,
+      acl_sync: AclSyncClock::default(),
     }
   }
 
@@ -279,9 +289,18 @@ impl ValkeySession {
       .sni
       .as_ref()
       .map_or(0, |sni| sni.as_str().len().min(SNI_MAX_BYTE));
-    let stamp_present = self.acl_sync_stamp.is_some();
+    let stamp_present = self.acl_sync.stamp.is_some();
+    let watermark_len = if self.acl_sync.watermark.is_some() {
+      17
+    } else {
+      1
+    };
     let mut out = Vec::with_capacity(
-      IDLE_OVERLAY_FIXED_BYTE + if stamp_present { 16 } else { 0 } + sni_len + name_len,
+      IDLE_OVERLAY_FIXED_BYTE
+        + if stamp_present { 16 } else { 0 }
+        + watermark_len
+        + sni_len
+        + name_len,
     );
     out.push(IDLE_OVERLAY_TAG);
     out.push(match self.version {
@@ -310,9 +329,14 @@ impl ValkeySession {
       out.extend_from_slice(&ms.to_le_bytes());
     }
     out.extend_from_slice(&self.token);
-    if let Some((tenant_id, stamp)) = self.acl_sync_stamp {
+    if let Some((tenant_id, stamp)) = self.acl_sync.stamp {
       out.extend_from_slice(&tenant_id.get().to_le_bytes());
       out.extend_from_slice(&stamp.to_le_bytes());
+    }
+    out.push(u8::from(self.acl_sync.watermark.is_some()));
+    if let Some((tenant_id, tso)) = self.acl_sync.watermark {
+      out.extend_from_slice(&tenant_id.get().to_le_bytes());
+      out.extend_from_slice(&tso.get().to_le_bytes());
     }
     out.push(sni_len as u8);
     if let Some(sni) = &self.sni {
@@ -355,7 +379,7 @@ impl ValkeySession {
     session.auth_required = state.auth_required;
     session.effective = state.effective;
     session.usage.db_id = state.db_id.get();
-    session.acl_sync_stamp = state.acl_sync_stamp;
+    session.acl_sync = state.acl_sync;
     session.sync_identity_db();
     session
   }
@@ -413,8 +437,8 @@ pub(crate) struct IdleOverlay {
   pub auth_required: bool,
   /// Whether the transport negotiated TLS.
   pub is_tls: bool,
-  /// Per-session `(TenantId, timestamp_ms)` stamp for handshake ACL dedup.
-  pub acl_sync_stamp: Option<(TenantId, u64)>,
+  /// Handshake dedup stamp and policy scan watermark.
+  pub acl_sync: AclSyncClock,
 }
 
 /// Decodes one idle overlay produced by [`ValkeySession::encode_idle_overlay`].
@@ -449,11 +473,23 @@ pub(crate) fn decode_idle_overlay(payload: &[u8]) -> Result<IdleOverlay> {
     .try_into()
     .map_err(|_| Error::Protocol("truncated session overlay token"))?;
   let mut pos = IDLE_OVERLAY_FIXED_BYTE;
-  let acl_sync_stamp = if stamp_present != 0 {
+  let stamp = if stamp_present != 0 {
     let tenant_id = read_u64(payload, pos)?;
     let stamp = read_u64(payload, pos + 8)?;
     pos += 16;
     Some((TenantId::new(tenant_id), stamp))
+  } else {
+    None
+  };
+  let watermark_present = *payload
+    .get(pos)
+    .ok_or(Error::Protocol("truncated session overlay watermark"))?;
+  pos += 1;
+  let watermark = if watermark_present != 0 {
+    let tenant_id = read_u64(payload, pos)?;
+    let tso = read_u64(payload, pos + 8)?;
+    pos += 16;
+    Some((TenantId::new(tenant_id), Tso::new(tso)))
   } else {
     None
   };
@@ -473,7 +509,7 @@ pub(crate) fn decode_idle_overlay(payload: &[u8]) -> Result<IdleOverlay> {
     sni,
     auth_required: flags & IDLE_FLAG_AUTH_REQUIRED != 0,
     is_tls: flags & IDLE_FLAG_TLS != 0,
-    acl_sync_stamp,
+    acl_sync: AclSyncClock { stamp, watermark },
   })
 }
 

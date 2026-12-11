@@ -563,7 +563,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       peer_host.as_deref(),
       budget,
       abort,
-      &mut session.acl_sync_stamp,
+      &mut session.acl_sync,
     ))
     .await
     {
@@ -586,7 +586,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
           tenant_id,
           tenant_name: tenant_name.as_str(),
         },
-        &mut session.acl_sync_stamp,
+        &mut session.acl_sync,
       ))
       .await?
       {

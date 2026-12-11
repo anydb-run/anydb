@@ -3,7 +3,8 @@
 use core::result::Result as CoreResult;
 
 use anydb_base::{
-  AuthCredential, EngineKind, Error as BaseError, TenantId, TimeoutBudget, TimeoutCeiling,
+  AuthCredential, EngineKind, Error as BaseError, RoleScope, TenantId, TimeoutBudget,
+  TimeoutCeiling,
 };
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
 use anydb_tenant::{ConnLeaseStore, TenantLoader, TenantRole, TenantSnapshot};
@@ -217,7 +218,7 @@ pub(super) fn runtime_tenant_role(
   ) = existing.map_or(
     (
       0_u32,
-      anydb_base::RoleScope::DatabaseScoped,
+      RoleScope::DatabaseScoped,
       None,
       false,
       false,

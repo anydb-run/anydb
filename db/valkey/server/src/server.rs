@@ -514,7 +514,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   }
   /// Authenticates the deployment default user when one is configured.
   async fn try_default_login(&self, conn: &mut ValkeyConn, abort: &AbortToken) {
-    let mut stamp = conn.session.acl_sync_stamp;
+    let mut sync = conn.session.acl_sync;
     let peer_host = conn
       .wire
       .peer()
@@ -523,10 +523,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let resolved = {
       let req = self.login_req(conn, "default", None);
       self
-        .resolve_login_synced(&req, peer_host.as_deref(), budget, abort, &mut stamp)
+        .resolve_login_synced(&req, peer_host.as_deref(), budget, abort, &mut sync)
         .await
     };
-    conn.session.acl_sync_stamp = stamp;
+    conn.session.acl_sync = sync;
     let Ok(lookup) = resolved else {
       // The deployment default user is not usable for this peer, so the
       // connection must authenticate explicitly.

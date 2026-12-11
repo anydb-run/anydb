@@ -2,7 +2,7 @@
 
 use core::cell::{Cell, RefCell};
 
-use anydb_base::TenantId;
+use anydb_base::{TenantId, Tso};
 use hio::{
   select,
   sync::{AbortSource, AbortToken},
@@ -17,6 +17,8 @@ pub(crate) struct ActiveSession {
   pub(crate) tenant_id: TenantId,
   pub(crate) tenant_name: LocalHipStr<'static>,
   pub(crate) user: LocalHipStr<'static>,
+  /// Snapshot TSO of the ACL scan that produced this session's policy.
+  pub(crate) acl_sync_tso: Tso,
   pub(crate) abort: AbortSource,
 }
 
@@ -57,6 +59,7 @@ impl ActiveSessionTable {
         tenant_id: session.tenant_id(),
         tenant_name,
         user,
+        acl_sync_tso: active_acl_sync_tso(session),
         abort,
       },
     );
@@ -69,6 +72,7 @@ impl ActiveSessionTable {
       entry.tenant_id = session.tenant_id();
       entry.tenant_name = tenant_name;
       entry.user = user;
+      entry.acl_sync_tso = active_acl_sync_tso(session);
     }
   }
 
@@ -122,12 +126,27 @@ impl ActiveSessionTable {
     killed
   }
 
-  /// Kills every active connection of one tenant authenticated as `user`.
-  pub(crate) fn kill_user_in_tenant(&self, tenant_id: TenantId, user: &str) -> u64 {
+  /// Kills the active connections of one tenant whose ACL snapshot predates
+  /// `commit_tso`.
+  ///
+  /// A session that synced its ACL after the commit already carries the new
+  /// document, so an in-flight CDC notification for that commit must not
+  /// disconnect it.
+  pub(crate) fn kill_stale_user_in_tenant(
+    &self,
+    tenant_id: TenantId,
+    user: &str,
+    commit_tso: Tso,
+    skip_client_id: Option<u64>,
+  ) -> u64 {
     let mut map = self.session.borrow_mut();
     let mut killed = 0_u64;
-    map.retain(|_, entry| {
-      if entry.tenant_id == tenant_id && entry.user.as_str() == user {
+    map.retain(|&id, entry| {
+      if Some(id) != skip_client_id
+        && entry.tenant_id == tenant_id
+        && entry.user.as_str() == user
+        && entry.acl_sync_tso < commit_tso
+      {
         entry.abort.abort();
         killed = killed.saturating_add(1);
         false
@@ -154,6 +173,16 @@ impl ActiveSessionTable {
 /// Resolves whenever either listener shutdown or session kill triggers.
 pub(crate) async fn await_either_abort(abort: &AbortToken, kill: &AbortToken) {
   let _ = select(abort.aborted(), kill.aborted()).await;
+}
+
+/// ACL watermark of one session, zero before its identity tenant synced.
+fn active_acl_sync_tso(session: &ValkeySession) -> Tso {
+  let tenant_id = session.tenant_id();
+  session
+    .acl_sync
+    .watermark
+    .filter(|(synced_tenant, _)| *synced_tenant == tenant_id)
+    .map_or(Tso::ZERO, |(_, tso)| tso)
 }
 
 fn active_identity(session: &ValkeySession) -> (LocalHipStr<'static>, LocalHipStr<'static>) {

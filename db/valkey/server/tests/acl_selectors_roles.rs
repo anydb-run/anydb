@@ -1,5 +1,6 @@
 //! Valkey 9.2.1 selectors, RBAC roles, read/write keys, channels and ACL log.
 
+use anydb_base::RoleId;
 mod support;
 
 use anydb_base::{AuthCredential, TenantId};
@@ -408,11 +409,7 @@ fn selector_and_role_round_trip_through_acl_record() {
   policy.apply_clause(b"resetkeys").expect("resetkeys");
   policy.apply_clause(b"nocommands").expect("nocommands");
   policy.apply_clause(b"( ~b:* +@read )").expect("selector");
-  let record_li = policy.record_li(
-    TenantId::new(2),
-    anydb_base::RoleId::new(7),
-    &AuthCredential::None,
-  );
+  let record_li = policy.record_li(TenantId::new(2), RoleId::new(7), &AuthCredential::None);
   let restored = AclPolicy::try_from_record_li(&record_li).expect("roundtrip");
   assert_eq!(restored, policy);
   assert!(restored.allows_key(b"b:1"));

@@ -312,13 +312,16 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       .skip(1)
       .map(|clause| clause.as_bytes().to_vec())
       .collect();
-    if let Err(err) = self
+    let commit_tso = match self
       .apply_acl_set_user(tenant_id, tenant_name, name, &clause_li)
       .await
     {
-      put_err_msg(out, err.to_string().as_bytes())?;
-      return Ok(());
-    }
+      Ok(commit_tso) => commit_tso,
+      Err(err) => {
+        put_err_msg(out, err.to_string().as_bytes())?;
+        return Ok(());
+      }
+    };
     let is_self = session
       .identity
       .as_ref()
@@ -326,11 +329,12 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     if is_self && let Some(record) = self.auth().user(tenant_name, name) {
       session.policy = self.auth().effective_policy(tenant_name, &record);
     }
-    // Every other session of the changed user may hold a revoked credential,
+    // Every stale session of the changed user may hold a revoked credential,
     // command rule or channel pattern, so it reconnects before its next command.
-    let _killed = self
-      .active
-      .kill_by_user(tenant_name, name, Some(session.client_id));
+    let _killed =
+      self
+        .active
+        .kill_stale_user_in_tenant(tenant_id, name, commit_tso, Some(session.client_id));
     put_ok(out)?;
     Ok(())
   }
@@ -351,12 +355,15 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       .apply_acl_del_user_li(tenant_id, tenant_name, arg.arg_li)
       .await
     {
-      Ok(removed) => {
+      Ok((removed, commit_tso)) => {
         for name in arg.arg_li {
           if let Ok(name) = from_utf8(name.as_bytes()) {
-            let _killed = self
-              .active
-              .kill_by_user(tenant_name, name, Some(session.client_id));
+            let _killed = self.active.kill_stale_user_in_tenant(
+              tenant_id,
+              name,
+              commit_tso,
+              Some(session.client_id),
+            );
           }
         }
         put_integer(out, clamp_i64(removed))?;
@@ -541,15 +548,20 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       .skip(1)
       .map(|clause| clause.as_bytes().to_vec())
       .collect();
-    if let Err(err) = self
+    let commit_tso = match self
       .apply_acl_set_role(tenant_id, tenant_name, name, &clause_li)
       .await
     {
-      put_err_msg(out, err.to_string().as_bytes())?;
-      return Ok(());
-    }
+      Ok(commit_tso) => commit_tso,
+      Err(err) => {
+        put_err_msg(out, err.to_string().as_bytes())?;
+        return Ok(());
+      }
+    };
     for user in self.auth().user_name_li_with_role(tenant_name, name) {
-      let _killed = self.active.kill_by_user(tenant_name, &user, None);
+      let _killed = self
+        .active
+        .kill_stale_user_in_tenant(tenant_id, &user, commit_tso, None);
     }
     put_ok(out)?;
     Ok(())

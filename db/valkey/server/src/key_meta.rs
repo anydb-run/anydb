@@ -5,7 +5,7 @@
 
 use core::str::from_utf8;
 
-use anydb_valkey_proto::{CmdArg, KeyBeginSearch, KeyFind, KeySpec, command_spec};
+use anydb_valkey_proto::{AclCatFlags, CmdArg, KeyBeginSearch, KeyFind, KeySpec, command_spec};
 
 use crate::acl::{AclPolicy, PERM_ALL, command_category_li, key_perm};
 
@@ -237,7 +237,7 @@ fn legacy_keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -
   {
     return json_keys_allowed(policy, name, arg_li);
   }
-  if command_category_li(name, None).contains(anydb_valkey_proto::AclCatFlags::KEYSPACE) {
+  if command_category_li(name, None).contains(AclCatFlags::KEYSPACE) {
     return span_allowed(policy, arg_li, 1, 2);
   }
   true

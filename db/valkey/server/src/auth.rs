@@ -10,8 +10,8 @@ use core::{cell::RefCell, fmt, result::Result as CoreResult};
 use std::rc::Rc;
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, TenantId,
-  TimeoutBudget, TimeoutCeiling,
+  AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, RoleScope,
+  TenantId, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_engine_spi::{EngineLoginReq, SessionIdentity};
 use anydb_kv::{KvClient, TiKvClient};
@@ -623,7 +623,7 @@ fn runtime_lookup(
       db_name: LocalHipStr::from(req.database_name.to_owned()),
       role_id,
       role_name: record.name.clone(),
-      scope: anydb_base::RoleScope::DatabaseScoped,
+      scope: RoleScope::DatabaseScoped,
       is_superuser: false,
       can_replicate: false,
       require_tls: meta.meta.require_tls,
