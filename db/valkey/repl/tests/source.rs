@@ -8,6 +8,7 @@ use anydb_valkey_repl::{REPL_SOURCE_TAG, ReplPos, ValkeyReplSource, source_tag};
 use anydb_valkey_store::{
   ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType, encode_meta, meta_key,
 };
+use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 fn tenant() -> TenantId {
@@ -40,7 +41,7 @@ fn store(cluster: &MockCluster) -> ValkeyStore<MockTiKvClient> {
 
 #[test]
 fn tagged_batch_lands_physically_and_is_loop_filtered() {
-  let runtime = hio::MockRuntime::new().expect("mock runtime");
+  let runtime = MockRuntime::new().expect("mock runtime");
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let mut source = ValkeyReplSource::new(store(&cluster), ReplPos::default());
@@ -113,7 +114,7 @@ fn tagged_batch_lands_physically_and_is_loop_filtered() {
 
 #[test]
 fn untagged_batch_is_rejected_without_writing() {
-  let runtime = hio::MockRuntime::new().expect("mock runtime");
+  let runtime = MockRuntime::new().expect("mock runtime");
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let mut source = ValkeyReplSource::new(store(&cluster), ReplPos::default());

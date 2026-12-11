@@ -10,6 +10,7 @@ use anydb_valkey_repl::{
   SnapshotValue, ValkeyStoreApply, source_tag,
 };
 use anydb_valkey_store::{ValkeyKeyspace, ValkeyStore};
+use hio::MockRuntime;
 
 fn tenant() -> TenantId {
   TenantId::new(1)
@@ -43,7 +44,7 @@ fn tagged(arg_li: &[&[u8]]) -> ReplicaAction {
 
 #[test]
 fn online_commands_land_in_the_tagged_store() {
-  let runtime = hio::MockRuntime::new().expect("mock runtime");
+  let runtime = MockRuntime::new().expect("mock runtime");
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let mut applier = applier(&cluster);
@@ -80,7 +81,7 @@ fn online_commands_land_in_the_tagged_store() {
 
 #[test]
 fn snapshot_entries_install_string_and_hash_values() {
-  let runtime = hio::MockRuntime::new().expect("mock runtime");
+  let runtime = MockRuntime::new().expect("mock runtime");
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let mut applier = applier(&cluster);
@@ -124,7 +125,7 @@ fn snapshot_entries_install_string_and_hash_values() {
 
 #[test]
 fn list_and_stream_commands_use_the_queue() {
-  let runtime = hio::MockRuntime::new().expect("mock runtime");
+  let runtime = MockRuntime::new().expect("mock runtime");
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let mut applier = applier(&cluster);
@@ -151,7 +152,7 @@ fn list_and_stream_commands_use_the_queue() {
 
 #[test]
 fn untagged_commands_and_foreign_databases_are_rejected() {
-  let runtime = hio::MockRuntime::new().expect("mock runtime");
+  let runtime = MockRuntime::new().expect("mock runtime");
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let mut applier = applier(&cluster);
@@ -179,7 +180,7 @@ fn untagged_commands_and_foreign_databases_are_rejected() {
 
 #[test]
 fn resync_actions_advance_the_checkpoint() {
-  let runtime = hio::MockRuntime::new().expect("mock runtime");
+  let runtime = MockRuntime::new().expect("mock runtime");
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let mut applier = applier(&cluster);

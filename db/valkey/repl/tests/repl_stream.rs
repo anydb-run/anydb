@@ -12,10 +12,11 @@ use anydb_valkey_repl::{
 use anydb_valkey_store::{
   SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType, encode_meta, meta_key, sub_key,
 };
+use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-  let runtime = hio::MockRuntime::new().expect("mock runtime");
+  let runtime = MockRuntime::new().expect("mock runtime");
   runtime.block_on(async {
     let out = fut.await;
     hio::yield_now().await;
