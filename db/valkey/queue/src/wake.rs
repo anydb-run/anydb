@@ -6,7 +6,7 @@
 //! never burns CPU on polling. An optional remote sleep gate additionally wakes
 //! the owner core when the inbox is drained by a parked loop.
 
-use anydb_cdc::{WatchEvent, WatchKind};
+use anydb_cdc::{CdcChange, WatchEvent, WatchKind};
 use anydb_valkey_store::key_hash8;
 use hio::{
   IoResult, RemoteWake,
@@ -16,6 +16,19 @@ use hio_mesh::{CoreWakeGate, MpscInbox, MpscPush};
 
 /// One cross-core notification: key hash and the number of elements pushed.
 pub type KeyWakeMsg = ([u8; 8], u32);
+
+/// Extracts the logical key hash embedded in one physical Valkey metadata key.
+///
+/// A CDC event names `v{tid}{did}M{hash(k)}{k}`, so hashing the whole physical
+/// key would never match the logical-key registration. The fixed `18..26` slice
+/// carries the same hash the writer used when it woke its local waiters.
+#[must_use]
+pub fn cdc_key_hash(key: &[u8]) -> Option<[u8; 8]> {
+  if key.len() < 26 || key.first() != Some(&b'v') || key.get(17) != Some(&b'M') {
+    return None;
+  }
+  key.get(18..26)?.try_into().ok()
+}
 
 /// Portable remote wake backed by a plain function pointer.
 #[derive(Clone, Copy)]
@@ -134,11 +147,26 @@ impl KeyWakeInbox {
     let Some(key) = event.key() else {
       return false;
     };
+    let hash = cdc_key_hash(key).unwrap_or_else(|| key_hash8(key));
     match event.kind {
-      WatchKind::BlockingList => self.handle().wake(key, 1),
-      WatchKind::StreamRead => self.handle().wake(key, usize::MAX),
+      WatchKind::BlockingList => self.handle().wake_hash(hash, 1),
+      WatchKind::StreamRead => self.handle().wake_hash(hash, usize::MAX),
       WatchKind::SysMeta | WatchKind::Generic => return false,
     }
+    true
+  }
+
+  /// Translates one committed CDC key change into local waiter wakes.
+  ///
+  /// A put means another compute node appended to the queue, so every waiter
+  /// of the physical key rechecks it; a delete changes nothing for a blocked
+  /// consumer and is ignored without a spurious wake.
+  pub fn apply_cdc_change(&self, change: &CdcChange) -> bool {
+    if change.value.is_none() {
+      return false;
+    }
+    let hash = cdc_key_hash(&change.key).unwrap_or_else(|| key_hash8(&change.key));
+    self.handle().wake_hash(hash, usize::MAX);
     true
   }
 
@@ -197,11 +225,17 @@ impl KeyWakeHandle<'_> {
   /// Publishes one key change and the number of appended elements.
   #[inline]
   pub fn wake(&self, key: &[u8], cnt: usize) {
+    self.wake_hash(key_hash8(key), cnt);
+  }
+
+  /// Publishes one already computed logical-key hash.
+  #[inline]
+  pub fn wake_hash(&self, hash: [u8; 8], cnt: usize) {
     if cnt == 0 {
       return;
     }
     let cnt = u32::try_from(cnt).unwrap_or(u32::MAX);
-    self.push.push((key_hash8(key), cnt));
+    self.push.push((hash, cnt));
     if let Some(remote) = self.remote {
       let _ = remote.notify();
     }

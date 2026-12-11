@@ -19,6 +19,7 @@ use crate::{
   command::{SessionControl, clamp_i64},
   command_acl::{put_parse_error, sanitize_reply_text},
   error::Result,
+  meta_codec::encode_pubsub_value,
   pubsub::SubKind,
   server::ValkeyServer,
   session::ValkeySession,
@@ -78,7 +79,7 @@ pub(crate) fn put_subscribed_error(out: &mut LocalBufMut, name: &[u8]) -> Result
 
 impl<B: KvClient + 'static> ValkeyServer<B> {
   /// Serves one pub/sub command.
-  pub(crate) fn cmd_pubsub(
+  pub(crate) async fn cmd_pubsub(
     &self,
     session: &mut ValkeySession,
     name: &[u8],
@@ -87,10 +88,10 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
   ) -> Result<SessionControl> {
     let rest = list.rest();
     if name.eq_ignore_ascii_case(b"PUBLISH") {
-      return self.cmd_publish(session, name, rest, out, false);
+      return self.cmd_publish(session, name, rest, out, false).await;
     }
     if name.eq_ignore_ascii_case(b"SPUBLISH") {
-      return self.cmd_publish(session, name, rest, out, true);
+      return self.cmd_publish(session, name, rest, out, true).await;
     }
     if name.eq_ignore_ascii_case(b"PUBSUB") {
       return self.cmd_pubsub_introspect(session, rest, out);
@@ -192,7 +193,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
   }
 
   /// Publishes one channel or shard message and reports the receiver count.
-  fn cmd_publish(
+  async fn cmd_publish(
     &self,
     session: &ValkeySession,
     name: &[u8],
@@ -208,12 +209,19 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       put_channel_noperm(out)?;
       return Ok(SessionControl::Continue);
     }
-    let cnt = self.pubsub_publish(
-      session.tenant_id(),
-      is_shard,
-      channel.as_bytes(),
-      payload.as_bytes(),
-    );
+    let tenant_id = session.tenant_id();
+    // The shared registry row carries the publisher node so every peer can
+    // deliver the message through its CDC consumer, while this node delivers
+    // to its own subscribers immediately and skips its own row on the feed.
+    let value = encode_pubsub_value(self.node_id(), payload.as_bytes());
+    let min_ts = self.pubsub_seq.get().saturating_add(1);
+    let (key, ts) = self
+      .backend
+      .publish_row(tenant_id, is_shard, channel.as_bytes(), &value, min_ts)
+      .await?;
+    self.pubsub_seq.set(ts);
+    self.record_self_pub(key);
+    let cnt = self.pubsub_publish(tenant_id, is_shard, channel.as_bytes(), payload.as_bytes());
     put_integer(out, clamp_i64(u64::try_from(cnt).unwrap_or(u64::MAX)))?;
     Ok(SessionControl::Continue)
   }

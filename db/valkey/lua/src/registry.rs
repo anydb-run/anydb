@@ -62,6 +62,12 @@ impl ScriptStore {
     sha1::hex(src)
   }
 
+  /// Decodes one hexadecimal SHA-1 digest.
+  #[must_use]
+  pub fn digest_from_hex(raw: &[u8]) -> Option<[u8; 20]> {
+    hex_digest(raw)
+  }
+
   /// Compiles and caches one script body.
   pub fn load(&mut self, src: &[u8]) -> Result<[u8; 20]> {
     let proto = compile_source(src)?;

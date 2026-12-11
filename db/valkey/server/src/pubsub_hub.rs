@@ -11,11 +11,12 @@
 //! transport and also bumps the snapshot stamp of every watched key.
 
 use core::cell::RefCell;
-use std::rc::Rc;
+use std::{collections::VecDeque, rc::Rc};
 
-use anydb_base::TenantId;
-use anydb_cdc::{WatchEvent, WatchKind};
+use anydb_base::{DatabaseId, TenantId};
+use anydb_cdc::{CdcChange, WatchEvent, WatchKind, WatchPayload};
 use anydb_kv::KvClient;
+use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use hio::{IoResult, RemoteWake, rt::tuning::CoreState, select};
 use hio_buf::LocalBufMut;
 use hio_mesh::{CoreWakeGate, MpscInbox, MpscPush};
@@ -24,7 +25,12 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   acl_host::key_glob_match,
+  backend::{ActiveSessionTable, TenantLuaState, ValkeyBackend},
   error::Result,
+  meta_codec::{
+    CANCEL_CHANNEL, cdc_logical_key, decode_cancel_signal, decode_pubsub_value, pubsub_row_parts,
+    user_key_scope,
+  },
   pubsub::{PubSubPush, SubKind},
   server::ValkeyServer,
   session::ValkeySession,
@@ -554,5 +560,141 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       return self.pubsub_publish(tenant_id, true, key, key);
     }
     0
+  }
+
+  /// Builds a control handle that applies CDC changes to this core's state.
+  ///
+  /// The handle clones only shared `Rc` state, so a daemon CDC consumer can
+  /// keep it while the listener owns the server itself.
+  pub fn cdc_handle(&self) -> ValkeyCdcHandle<B> {
+    ValkeyCdcHandle {
+      pubsub: Rc::clone(&self.pubsub),
+      self_pub_li: Rc::clone(&self.self_pub_li),
+      script_epoch: Rc::clone(&self.script_epoch),
+      active: Rc::clone(&self.active),
+      backend: Rc::clone(&self.backend),
+      lua: Rc::clone(&self.lua),
+      node_id: self.node_id(),
+    }
+  }
+
+  /// Applies one cross-node CDC event to the blocked-consumer registry.
+  pub fn apply_watch_event(&self, event: &WatchEvent) -> usize {
+    self.cdc_handle().apply_watch_event(event)
+  }
+
+  /// Applies one ordered CDC change to pub/sub, Lua and blocked consumers.
+  pub fn apply_cdc_change(&self, change: &CdcChange) -> usize {
+    self.cdc_handle().apply_cdc_change(change)
+  }
+}
+
+/// Shared control handle of one worker core's CDC-driven state.
+///
+/// It owns no engine of its own: every field is a clone of the listener's
+/// shared `Rc`, so applying a change reaches the exact sessions, subscribers
+/// and waiters the listener serves.
+pub struct ValkeyCdcHandle<B: KvClient + 'static> {
+  pubsub: Rc<RefCell<PubSubHub>>,
+  self_pub_li: Rc<RefCell<VecDeque<Vec<u8>>>>,
+  script_epoch: Rc<RefCell<HashMap<TenantId, u64>>>,
+  active: Rc<ActiveSessionTable>,
+  backend: Rc<ValkeyBackend<B>>,
+  lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
+  node_id: u64,
+}
+
+impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
+  /// Compute node identifier owning this handle.
+  #[inline]
+  #[must_use]
+  pub const fn node_id(&self) -> u64 {
+    self.node_id
+  }
+
+  /// Wakes the blocked consumers of one changed physical key.
+  pub fn apply_watch_event(&self, event: &WatchEvent) -> usize {
+    let Some(key) = event.key() else {
+      return 0;
+    };
+    let Some((tenant_id, db_id)) = user_key_scope(key) else {
+      return 0;
+    };
+    // A physical metadata row appends the logical key after its fixed head, so
+    // the waiter registry is keyed exactly as the blocking command registered.
+    let logical = cdc_logical_key(key);
+    let translated = WatchEvent {
+      payload: WatchPayload::Key(logical.unwrap_or(key).to_vec()),
+      resolved_ts: event.resolved_ts,
+      kind: event.kind,
+    };
+    match self.backend.open_queue(tenant_id, DatabaseId::new(db_id)) {
+      Ok(queue) if queue.blocked_cnt() > 0 => queue.on_watch_event(&translated),
+      Ok(_) => 0,
+      Err(_) => 0,
+    }
+  }
+
+  /// Applies one ordered CDC change to pub/sub, Lua and blocked consumers.
+  ///
+  /// A `SYS_VALKEY_PUBSUB` row carries a peer publication or a trusted
+  /// cross-node `CLIENT KILL`; a `SYS_VALKEY_FUNC` or `SYS_VALKEY_SCRIPT` row
+  /// invalidates the local registry; a user-row change wakes blocked queues.
+  /// The publisher node id inside a publication value keeps a node from
+  /// delivering its own already-fanned-out message twice.
+  pub fn apply_cdc_change(&self, change: &CdcChange) -> usize {
+    let key = change.key.as_slice();
+    if key.starts_with(anydb_valkey_store::SYS_VALKEY_PUBSUB) {
+      let Some(value) = change.value.as_deref() else {
+        return 0;
+      };
+      let Ok((tenant_id, is_shard, channel)) = pubsub_row_parts(key) else {
+        return 0;
+      };
+      if channel == CANCEL_CHANNEL {
+        let Ok((target_node, client_id)) = decode_cancel_signal(value) else {
+          return 0;
+        };
+        if target_node != self.node_id {
+          return 0;
+        }
+        return usize::from(self.active.kill_by_id(client_id) > 0);
+      }
+      let Ok((_, payload)) = decode_pubsub_value(value) else {
+        return 0;
+      };
+      // The publishing core already fanned this row out locally; every other
+      // core (including a sibling listener of the same node) must deliver it.
+      let mut own_li = self.self_pub_li.borrow_mut();
+      if let Some(pos) = own_li.iter().position(|own| own.as_slice() == key) {
+        own_li.remove(pos);
+        return 0;
+      }
+      drop(own_li);
+      return self
+        .pubsub
+        .borrow_mut()
+        .deliver_local(tenant_id, is_shard, &channel, payload);
+    }
+    if key.starts_with(anydb_valkey_store::SYS_VALKEY_FUNC) {
+      for state in self.lua.borrow_mut().values_mut() {
+        state.registry = Rc::new(FunctionRegistry::new());
+        state.func_epoch = 0;
+        state.last_sync_ms = 0;
+      }
+      return 1;
+    }
+    if key.starts_with(anydb_valkey_store::SYS_VALKEY_SCRIPT) {
+      for state in self.lua.borrow_mut().values_mut() {
+        state.script_store = Rc::new(ScriptStore::new());
+      }
+      self.script_epoch.borrow_mut().clear();
+      return 1;
+    }
+    self.apply_watch_event(&WatchEvent {
+      payload: anydb_cdc::WatchPayload::Key(change.key.clone()),
+      resolved_ts: change.commit_ts,
+      kind: WatchKind::StreamRead,
+    })
   }
 }

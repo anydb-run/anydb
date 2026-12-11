@@ -14,7 +14,7 @@
 use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc, time::Duration};
 
 use anydb::CoreClusterRuntime;
-use anydb_base::EngineKind;
+use anydb_base::{EngineKind, Tso};
 use anydb_kv::KvClient;
 use anydb_net::{CoreServer, CoreStat as ServerStat, NetListener, Shutdown, TlsMode};
 use anydb_usage::UsageSender;
@@ -42,6 +42,8 @@ const AUTH_TENANT_CAP: usize = 64;
 const DEFAULT_VK_TENANT: &str = "anydb";
 /// Interval between background Valkey store GC drains.
 const GC_INTERVAL: Duration = Duration::from_secs(1);
+/// Idle poll interval of the keyspace CDC consumer.
+const CDC_IDLE_POLL: Duration = Duration::from_millis(1);
 
 /// Resolved control plane, data plane and storage backend of one scope.
 struct ValkeyPlaneSet {
@@ -186,6 +188,7 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
   let runtime = shared_valkey_runtime(scope, cfg, cluster_node_id, lease_slot, stop).await?;
   spawn_store_gc(&runtime, cfg.valkey.gc_batch_size, node_id, stop);
   let mut plain_server = build_server(&runtime, node_id);
+  spawn_cdc_consumer(scope, &plain_server, stop);
   if cfg.engine.tls_mode == TlsMode::Require {
     plain_server = plain_server.with_tls(tls_acceptor(cfg, scope)?);
   }
@@ -198,9 +201,55 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
   if let Some(addr) = engine_cfg.tls_listen {
     let slot = tls_acceptor(cfg, scope)?;
     let tls_server = build_server(&runtime, node_id).with_tls(slot);
+    spawn_cdc_consumer(scope, &tls_server, stop);
     handle_li.push(spawn_listener(addr, tls_server, stop, stat_li)?);
   }
   Ok(handle_li)
+}
+
+/// Spawns the keyspace CDC consumer of one listener server.
+///
+/// Every committed Valkey change is applied to this core's pub/sub hub, Lua
+/// registry and blocked-consumer wake gate, so no peer-to-peer RPC is needed:
+/// a `PUBLISH` on another node reaches local subscribers, a `SCRIPT FLUSH`
+/// invalidates the local cache and an append wakes a parked blocking read.
+fn spawn_cdc_consumer(scope: &ModuleScope, server: &ValkeyServer, stop: &Shutdown) {
+  let Some(cluster) = scope.valkey_plane.borrow().clone() else {
+    return;
+  };
+  let cdc = server.cdc_handle();
+  let worker_stop = stop.clone();
+  spawn_local(async move {
+    let Some(client) = cluster.keyspace().engine(EngineKind::Valkey) else {
+      return;
+    };
+    let Ok(start_ts) = client.tso().await else {
+      return;
+    };
+    let Ok(mut feed) = cluster.open_key_range_cdc(
+      EngineKind::Valkey,
+      Tso::new(start_ts),
+      vec![0_u8],
+      vec![0xFF_u8],
+    ) else {
+      return;
+    };
+    loop {
+      match feed.next().await {
+        Ok(Some(batch)) => {
+          for change in &batch.change_li {
+            cdc.apply_cdc_change(change);
+          }
+        }
+        Ok(None) => {
+          if let Either::Left(()) = select(worker_stop.wait(), sleep(CDC_IDLE_POLL)).await {
+            return;
+          }
+        }
+        Err(_) => return,
+      }
+    }
+  });
 }
 
 /// Spawns the background store GC drain of every active tenant and database.

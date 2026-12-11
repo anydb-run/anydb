@@ -275,7 +275,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
   ) -> Result<SessionControl> {
     let Parsed { name, core, list } = parsed;
     if is_pubsub_command(name) {
-      return self.cmd_pubsub(session, name, list, out);
+      return self.cmd_pubsub(session, name, list, out).await;
     }
     if name.eq_ignore_ascii_case(b"UNWATCH") {
       session.txn.release_watch();
@@ -334,7 +334,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
         SessionControl::Continue
       }
       Ok(CoreCmd::Acl(arg)) => Box::pin(self.cmd_acl(session, arg, out)).await?,
-      Ok(CoreCmd::Client(arg)) => self.cmd_client(session, arg, out)?,
+      Ok(CoreCmd::Client(arg)) => Box::pin(self.cmd_client(session, arg, out)).await?,
       Ok(CoreCmd::Command(arg)) => self.cmd_command(session, arg, out)?,
       Ok(CoreCmd::Info(arg)) => self.cmd_info(session, arg, out)?,
       Ok(CoreCmd::Other) => {
@@ -517,7 +517,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     if budget.stmt_deadline.is_none() {
       budget = TimeoutBudget::new(Some(now + AUTH_TIMEOUT), None, None);
     }
-    let Ok(mut lookup) = Box::pin(self.resolve_login_synced(
+    let mut lookup = match Box::pin(self.resolve_login_synced(
       &req,
       peer_host.as_deref(),
       budget,
@@ -525,9 +525,13 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       &mut session.acl_sync_stamp,
     ))
     .await
-    else {
-      put_wrongpass(out)?;
-      return Ok(false);
+    {
+      Ok(lookup) => lookup,
+      Err(Error::Auth) | Err(Error::Base(BaseError::Auth)) => {
+        put_wrongpass(out)?;
+        return Ok(false);
+      }
+      Err(err) => return Err(err),
     };
     if !verify_credential(&lookup.credential, spec.password) {
       let tenant_id = lookup.tenant_id();
@@ -543,7 +547,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
         },
         &mut session.acl_sync_stamp,
       ))
-      .await
+      .await?
       {
         lookup = refreshed;
       }

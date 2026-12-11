@@ -16,6 +16,7 @@ use crate::{
   acl_category::CommandCategory,
   command::{SERVER_VERSION, SessionControl, clamp_i64, put_str},
   error::Result,
+  meta_codec::{CANCEL_CHANNEL, client_node_id, encode_cancel_signal},
   server::ValkeyServer,
   session::{CLIENT_NAME_MAX_BYTE, ValkeySession},
 };
@@ -177,7 +178,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
   }
 
   /// Serves `CLIENT SETNAME|GETNAME|ID|LIST|KILL`.
-  pub(crate) fn cmd_client(
+  pub(crate) async fn cmd_client(
     &self,
     session: &mut ValkeySession,
     arg: SubArg<'_>,
@@ -213,7 +214,22 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
             put_integer(out, 1)?;
             return Ok(SessionControl::Close);
           }
-          let killed = self.kill_session_by_id(id);
+          let target_node = client_node_id(id);
+          let killed = if target_node == self.node_id() {
+            self.kill_session_by_id(id)
+          } else {
+            // The target lives on another stateless peer, so the trusted
+            // cancel signal travels through the shared registry row and the
+            // owning node's CDC consumer aborts exactly that connection.
+            let signal = encode_cancel_signal(target_node, id);
+            let min_ts = self.pubsub_seq.get().saturating_add(1);
+            let (_, ts) = self
+              .backend
+              .publish_row(session.tenant_id(), false, CANCEL_CHANNEL, &signal, min_ts)
+              .await?;
+            self.pubsub_seq.set(ts);
+            1
+          };
           put_integer(out, clamp_i64(killed))?;
         }
         Some(KillTarget::User { user, skip_me }) => {
