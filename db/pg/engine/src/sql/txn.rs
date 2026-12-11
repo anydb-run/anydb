@@ -286,19 +286,14 @@ impl<B: KvClient> EmbedSqlSession<B> {
           object_id,
         );
       }
-      // The staged creator (recorded for `OR REPLACE`) survives; otherwise the
-      // committing caller becomes the owner.
-      let owner_role_id = self
-        .engine
-        .tier2
-        .routine_owner_of(self.auth.tenant_id, self.auth.db_id, &item.sig_text)
-        .unwrap_or(self.auth.role_id);
+      // The creator captured when the definition was staged is authoritative:
+      // a `SET ROLE` before the commit must not transfer ownership.
       if let Err(err) = ddl::persist_routine_obj(
         &self.engine,
         &self.auth,
         &item.sig_text,
         &item.text,
-        owner_role_id,
+        item.owner_role_id,
         budget,
       )
       .await

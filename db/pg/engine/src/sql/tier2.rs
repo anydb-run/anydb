@@ -86,10 +86,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
         budget,
       )
       .await?;
-      let pending_exists = self
+      // The latest staged definition of this signature carries the creator
+      // role captured when it was replaced or created in this transaction.
+      let pending_owner = self
         .pending_routine_li
         .iter()
-        .any(|item| item.sig_text.eq_ignore_ascii_case(&sig_text));
+        .rev()
+        .find(|item| item.sig_text.eq_ignore_ascii_case(&sig_text))
+        .map(|item| item.owner_role_id);
+      let pending_exists = pending_owner.is_some();
       let local_exists = pending_exists
         || self
           .engine
@@ -114,12 +119,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
       };
       let live_object_id = live_row.as_ref().map(|(_, object_id, _)| *object_id);
       // The recorded creator survives an `OR REPLACE`, so a maintenance
-      // replacement can never take ownership of another role's routine.
+      // replacement can never take ownership of another role's routine. A
+      // definition staged earlier in this transaction has no registry entry
+      // yet, so its creator is read from the staged entry instead.
       let existing_owner = if local_exists {
         self
           .engine
           .tier2
           .routine_owner_of(self.auth.tenant_id, self.auth.db_id, &sig_text)
+          .or(pending_owner)
       } else {
         live_row.as_ref().and_then(|(_, _, owner)| *owner)
       };
@@ -139,22 +147,17 @@ impl<B: KvClient> EmbedSqlSession<B> {
         )
         .await?;
       }
-      if let Some(owner) = existing_owner {
-        self.engine.tier2.record_routine_owner(
-          self.auth.tenant_id,
-          self.auth.db_id,
-          &sig_text,
-          owner,
-        );
-      }
       // Appending keeps savepoint truncation exact: rolling back to a mark
-      // before an `OR REPLACE` restores the definition staged before it.
+      // before an `OR REPLACE` restores the definition staged before it. The
+      // creator is captured here, and the registry is only updated once the
+      // definition is durable, so a savepoint rollback needs no owner undo.
       let entry = PendingRoutine {
         text: text.to_owned(),
         sig_text,
         schema_name: sig.schema,
         schema_id: routine_schema_id,
         live_object_id,
+        owner_role_id: existing_owner.unwrap_or(self.auth.role_id),
       };
       self.begin_routine_stage(budget).await?;
       self.pending_routine_li.push(entry);
