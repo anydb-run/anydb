@@ -13,6 +13,10 @@ const GC_TASK_FIXED_LEN: usize = 4 + 1 + 8 * 4 + 1 + 8 + 1 + 4;
 const PREFIX_SQL: u8 = 0;
 /// Prefix tag of a Valkey container version interval.
 const PREFIX_VALKEY: u8 = 1;
+/// `v{tenant}{space}{database}` prefix length in bytes.
+const VALKEY_DB_PREFIX_LEN: usize = 1 + 8 + 1 + 8;
+/// Identity space marker of a Valkey physical database.
+const VALKEY_SPACE_IDENTITY: u8 = 0;
 /// Version tag embedded in a Valkey container key.
 const VALKEY_VERSION_TAG: u8 = b'V';
 /// Exclusive end tag of a Valkey container version at `u64::MAX`.
@@ -22,14 +26,14 @@ const VALKEY_VERSION_END_TAG: u8 = b'W';
 ///
 /// A task may only destroy keys below exactly one namespace: the physical
 /// table prefix `t{phys}` of the SQL layout, or the container version interval
-/// `v{tenant}{database}V{version}` of the Valkey layout. Encoding the prefix
+/// `v{tenant}{space}{database}V{version}` of the Valkey layout. Encoding the prefix
 /// beside the ranges lets the worker reject a task that crosses engines before
 /// any range reaches `unsafe_destroy_range`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GcPrefix {
   /// SQL physical table `t{phys_table_id}`.
   Sql(i64),
-  /// Valkey container version `v{tenant}{db_id}V{version}`.
+  /// Valkey container version `v{tenant}{space}{db_id}V{version}`.
   Valkey {
     /// Database owning the container.
     db_id: u64,
@@ -284,15 +288,20 @@ impl GcTask {
   }
 }
 
-/// Builds `[v{tenant}{database}V{version}, v{tenant}{database}V{version + 1})`.
+/// Builds `[v{tenant}{space}{database}V{version}, ...V{version + 1})`.
+///
+/// The space marker follows the Valkey physical layout: `db_id` names the
+/// identity namespace, which is the only mapping a logical database has before
+/// a rotation allocates a separate rotation-space identifier.
 fn valkey_version_bounds(tenant_id: u64, db_id: u64, version: u64) -> GcRange {
-  let mut start = Vec::with_capacity(1 + 8 + 8 + 1 + 8);
+  let mut start = Vec::with_capacity(VALKEY_DB_PREFIX_LEN + 1 + 8);
   start.push(b'v');
   start.extend_from_slice(&tenant_id.to_be_bytes());
+  start.push(VALKEY_SPACE_IDENTITY);
   start.extend_from_slice(&db_id.to_be_bytes());
   start.push(VALKEY_VERSION_TAG);
   start.extend_from_slice(&version.to_be_bytes());
-  let mut end = start[..17].to_vec();
+  let mut end = start[..VALKEY_DB_PREFIX_LEN].to_vec();
   if version == u64::MAX {
     end.push(VALKEY_VERSION_END_TAG);
   } else {

@@ -267,9 +267,13 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
   Ok(())
 }
 
+/// Identity space marker of the Valkey physical database layout.
+const VALKEY_SPACE_IDENTITY: u8 = 0;
+
 fn valkey_version_key(tenant: u64, db: u64, version: u64) -> Vec<u8> {
   let mut out = vec![b'v'];
   out.extend_from_slice(&tenant.to_be_bytes());
+  out.push(VALKEY_SPACE_IDENTITY);
   out.extend_from_slice(&db.to_be_bytes());
   out.push(b'V');
   out.extend_from_slice(&version.to_be_bytes());
@@ -279,6 +283,7 @@ fn valkey_version_key(tenant: u64, db: u64, version: u64) -> Vec<u8> {
 fn valkey_db_key(tenant: u64, db: u64) -> Vec<u8> {
   let mut out = vec![b'v'];
   out.extend_from_slice(&tenant.to_be_bytes());
+  out.push(VALKEY_SPACE_IDENTITY);
   out.extend_from_slice(&db.to_be_bytes());
   out
 }
@@ -306,7 +311,7 @@ fn destroy_range_accepts_only_exact_valkey_database_intervals() -> TestResult {
       ),
       Err(KvError::UnsafeDestroyRejected(_))
     ));
-    // Crossing tenants is forbidden even when both bounds are 17 bytes.
+    // Crossing tenants is forbidden even when both bounds name one database.
     let foreign_end = valkey_db_key(2, 3);
     assert!(matches!(
       codec.validate_unsafe_destroy_range(
@@ -431,6 +436,7 @@ fn destroy_range_accepts_only_exact_valkey_version_intervals() -> TestResult {
 
     let mut meta = vec![b'v'];
     meta.extend_from_slice(&1_u64.to_be_bytes());
+    meta.push(VALKEY_SPACE_IDENTITY);
     meta.extend_from_slice(&2_u64.to_be_bytes());
     meta.push(b'M');
     meta.extend_from_slice(&[0_u8; 8]);

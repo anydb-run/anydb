@@ -53,7 +53,9 @@ impl Default for ServerCfg {
   #[inline]
   fn default() -> Self {
     Self {
-      node_id: 0,
+      // A wire pid always names a real compute node; multi-node deployments
+      // override this with their configured identifier.
+      node_id: 1,
       tls_mode: TlsMode::Allow,
       default_tenant: None,
       idle_sweep: Duration::from_secs(1),
