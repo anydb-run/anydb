@@ -6,10 +6,17 @@ use anydb_store::Error as StoreError;
 
 use super::*;
 
-/// Converts an embedded engine error into a `PgDiag`, preserving tenant SQLSTATEs (`42710`, etc.).
+/// Converts an embedded engine error into a `PgDiag`, preserving the SQLSTATE
+/// of the root cause (`42710`, `40001`, `08P01`, ...).
+///
+/// A direct storage failure and one wrapped in a catalog error both keep the
+/// KV layer's recovery class instead of collapsing into an internal error, so
+/// a client still distinguishes a retryable conflict from a permanent fault.
 pub(crate) fn engine_diag(err: EmbedError) -> Box<PgDiag> {
   match err {
     EmbedError::Tenant(tenant_err) => pg_error(tenant_err.sqlstate(), tenant_err.to_string()),
+    EmbedError::Kv(kv) => pg_error(kv.sqlstate(), kv.to_string()),
+    EmbedError::Catalog(CatalogError::Kv(kv)) => pg_error(kv.sqlstate(), kv.to_string()),
     other => store_diag(other),
   }
 }

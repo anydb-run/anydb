@@ -86,11 +86,12 @@ impl<B: KvClient> SequenceRuntime<B> {
 
   /// Resolves the distributed key of one sequence.
   ///
-  /// A sequence owned by a `SERIAL`/identity column shares the DML column key,
-  /// so explicit `nextval` and implicit allocation never collide. A standalone
-  /// sequence uses `(table_id = 0, col_id = pg_oid)`. Ownership is read from
-  /// the resident entry, so no table scan or name reconstruction runs on the
-  /// allocation path.
+  /// A sequence created for a `SERIAL`/identity column shares the DML column
+  /// key, so explicit `nextval` and implicit allocation never collide. Every
+  /// other sequence, including one attached later through `ALTER SEQUENCE ...
+  /// OWNED BY`, uses `(table_id = 0, col_id = pg_oid)` and never touches the
+  /// owning column's watermark. Ownership is read from the resident entry, so
+  /// no table scan or name reconstruction runs on the allocation path.
   pub(crate) fn auto_key(
     &self,
     tenant_id: TenantId,
@@ -103,6 +104,7 @@ impl<B: KvClient> SequenceRuntime<B> {
       .dir
       .borrow()
       .sequence_in(tenant_id, db_id, schema_id, name)
+      .filter(|entry| entry.binds_column_auto_id)
       .and_then(|entry| entry.owned_by);
     let Some((table_id, col_id)) = owned_by else {
       return Ok((

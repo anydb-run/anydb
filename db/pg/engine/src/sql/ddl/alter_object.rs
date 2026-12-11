@@ -438,10 +438,23 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
       entry.max_value = value;
     } else if action.kind == AlterActionKind::Owner {
       exec_owner_to_schema_owned(engine, auth, text, schema_id, &name, budget).await?;
-    } else if let Some(target) = parse_owned_by_target(text) {
-      entry.owned_by = resolve_sequence_owner(engine, auth, &target, search_li)?;
-    } else if lower.contains("restart") {
-      restart = Some(parse_alter_i64(text, "restart").unwrap_or(entry.min_value));
+    } else {
+      match parse_owned_by_action(text) {
+        OwnedByAction::Target(target) => {
+          entry.owned_by = resolve_sequence_owner(engine, auth, &target, schema_id, search_li)?;
+        }
+        OwnedByAction::Empty => {
+          return Err(pg_error(
+            SQLSTATE_SYNTAX_ERROR,
+            "OWNED BY requires a table.column target or NONE",
+          ));
+        }
+        OwnedByAction::Absent => {
+          if lower.contains("restart") {
+            restart = Some(parse_alter_i64(text, "restart").unwrap_or(entry.min_value));
+          }
+        }
+      }
     }
   }
   if let Some(value) = restart {
@@ -457,10 +470,14 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
     .borrow_mut()
     .insert_sequence(auth.tenant_id, auth.db_id, entry.clone());
   let owned_changed = entry.owned_by != previous_owned_by;
-  // A fresh, never-advanced sequence needs no rebase when only its owner
-  // changes: an absent watermark already starts at the declared minimum.
-  let need_rebase =
-    restart.is_some() || (owned_changed && (entry.called || entry.current_val != 0));
+  // Only a sequence created for a `SERIAL`/identity column shares the durable
+  // column watermark, so only its ownership change moves the allocation key.
+  // An independent sequence attached through `OWNED BY` keeps its own
+  // `(0, pg_oid)` key and must never rewind the owning column's counter. A
+  // fresh, never-advanced sequence needs no rebase at all: an absent watermark
+  // already starts at the declared minimum.
+  let need_rebase = restart.is_some()
+    || (owned_changed && entry.binds_column_auto_id && (entry.called || entry.current_val != 0));
   if need_rebase {
     let (key, kind) = engine
       .sequence_auto_key(
@@ -493,23 +510,44 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
   Ok(())
 }
 
-/// Extracts the target of one `OWNED BY <table>.<column> | NONE` action.
-fn parse_owned_by_target(text: &str) -> Option<String> {
+/// Parsed `OWNED BY` clause of one `ALTER SEQUENCE` action.
+enum OwnedByAction {
+  /// The action does not name `OWNED BY`.
+  Absent,
+  /// The action names a `table.column` target.
+  Target(String),
+  /// The action names `OWNED BY` without any target.
+  Empty,
+}
+
+/// Classifies the `OWNED BY <table>.<column> | NONE` clause of one action.
+fn parse_owned_by_action(text: &str) -> OwnedByAction {
   let masked = super::role_sql::mask_sql_literals(text);
   let upper = masked.to_ascii_uppercase();
-  let pos = find_kw_pos(&upper, "OWNED BY")?;
+  let Some(pos) = find_kw_pos(&upper, "OWNED BY") else {
+    return OwnedByAction::Absent;
+  };
   let target = text[pos + "OWNED BY".len()..]
     .trim()
     .trim_end_matches(';')
     .trim();
-  (!target.is_empty()).then(|| target.to_owned())
+  if target.is_empty() {
+    OwnedByAction::Empty
+  } else {
+    OwnedByAction::Target(target.to_owned())
+  }
 }
 
 /// Resolves one `OWNED BY` target after validating the column and its owner.
+///
+/// `seq_schema_id` is the schema of the altered sequence: PostgreSQL only lets
+/// a sequence own a column of a table in the same schema, so a cross-schema
+/// target is rejected with `0A000` instead of silently linking two namespaces.
 fn resolve_sequence_owner<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   target: &str,
+  seq_schema_id: SchemaId,
   search_li: &[String],
 ) -> PgResult<Option<(TableId, ColId)>> {
   if target.eq_ignore_ascii_case("none") {
@@ -558,6 +596,12 @@ fn resolve_sequence_owner<B: KvClient>(
       )
     })?;
   require_table_owner(auth, table.meta.owner, &table_name, "change sequence owner")?;
+  if table.meta.schema_id != seq_schema_id {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      format!("sequence and table \"{table_name}\" must belong to the same schema for OWNED BY"),
+    ));
+  }
   let col_id = table
     .meta
     .column_li

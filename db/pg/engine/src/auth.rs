@@ -232,7 +232,7 @@ impl<B: KvClient> EngineCtx<B> {
     self
       .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
       .await
-      .map_err(session_access_diag)?;
+      .map_err(engine_diag)?;
     if self
       .dir
       .borrow()
@@ -247,7 +247,7 @@ impl<B: KvClient> EngineCtx<B> {
     let snapshot = self
       .tenant_snapshot(auth.tenant_id, budget)
       .await
-      .map_err(session_access_diag)?;
+      .map_err(engine_diag)?;
     let Some(role) = snapshot
       .role_li
       .iter()
@@ -450,21 +450,6 @@ fn startup_role_diag(reject: StartupRoleReject<'_>, db_name: &str) -> Box<PgDiag
       SQLSTATE_INVALID_PARAMETER_VALUE,
       format!("cannot set the configured startup role in database \"{db_name}\""),
     ),
-  }
-}
-
-/// Renders one session-open read failure with the SQLSTATE of its root cause.
-///
-/// Storage failures keep the KV layer's recovery class instead of collapsing
-/// into an internal error, so a client still distinguishes a retryable
-/// conflict from a permanent catalog fault.
-fn session_access_diag(err: RuntimeError) -> Box<PgDiag> {
-  match err {
-    RuntimeError::Kv(kv) => pg_error(kv.sqlstate(), kv.to_string()),
-    // A catalog read wraps its storage failure, so unwrap it instead of
-    // reporting the recovery class as an internal error.
-    RuntimeError::Catalog(CatalogError::Kv(kv)) => pg_error(kv.sqlstate(), kv.to_string()),
-    other => engine_diag(other),
   }
 }
 

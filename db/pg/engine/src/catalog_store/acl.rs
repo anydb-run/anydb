@@ -18,7 +18,9 @@ use super::{
   },
   meta_obj,
 };
-use crate::engine::{DefaultAclPayload, RoleDefaultPayload, TableAclPayload, seed_id};
+use crate::engine::{
+  DefaultAclPayload, RoleDefaultPayload, TableAclGrant, TableAclPayload, TableAclUpdate, seed_id,
+};
 
 /// Reserved schema identifier of the database-scoped ACL namespace.
 const ACL_SCHEMA_ID: SchemaId = SchemaId::new(0);
@@ -87,43 +89,60 @@ pub(crate) async fn persist_db_acl_strict<B: KvClient>(
 
 /// Applies one table-level ACL update to the table's single grant record.
 ///
-/// `entry` carries the grantees to merge; a zero bitmap removes that grantee
-/// and an empty record removes the whole key, so `DROP TABLE` only needs the
-/// table identifier to delete the complete record. The read-modify-write runs
-/// through [`Catalog::update_raw_with_retry`], so concurrent `GRANT`/`REVOKE`
-/// statements from other sessions or nodes conflict at commit instead of
-/// losing one update.
+/// A [`TableAclUpdate::Full`] write replaces the whole grantee list and serves
+/// table creation and database cloning. A [`TableAclUpdate::DeltaList`] write
+/// merges per-role grant/revoke bits onto the latest committed bitmap, so
+/// concurrent `GRANT`/`REVOKE` statements from other sessions or nodes compose
+/// instead of overwriting each other. A zero bitmap removes that grantee and
+/// an empty record removes the whole key, so `DROP TABLE` only needs the table
+/// identifier to delete the complete record. The merged record is returned so
+/// the caller can mirror the committed state in its local ACL cache.
 pub(crate) async fn persist_table_acl<B: KvClient>(
   catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
-  entry: &TableAclPayload,
+  table_id: TableId,
+  update: TableAclUpdate,
   budget: TimeoutBudget,
-) -> Result<()> {
-  let key = table_acl_raw_key(tenant_id, db_id, entry.table_id);
-  let name = table_acl_name(entry.table_id);
+) -> Result<Vec<TableAclGrant>> {
+  let key = table_acl_raw_key(tenant_id, db_id, table_id);
+  let name = table_acl_name(table_id);
+  let mut merged_li: Vec<TableAclGrant> = Vec::new();
   catalog
     .update_raw_with_retry(&key, budget, |current| {
       let mut grant_li = match current {
         Some(raw) => match decode_ext_payload(&MetaObject::decode(raw)?)? {
-          DecodedExtPayload::TableAcl(stored) if stored.table_id == entry.table_id => {
-            stored.grant_li
-          }
+          DecodedExtPayload::TableAcl(stored) if stored.table_id == table_id => stored.grant_li,
           _ => return Err(Error::Catalog(CatalogError::CorruptValue)),
         },
         None => Vec::new(),
       };
-      for update in &entry.grant_li {
-        match grant_li
-          .iter_mut()
-          .find(|stored| stored.role_id == update.role_id)
-        {
-          Some(stored) => stored.bits = update.bits,
-          None if update.bits != 0 => grant_li.push(*update),
-          None => {}
+      match &update {
+        TableAclUpdate::Full(replace_li) => grant_li.clone_from(replace_li),
+        TableAclUpdate::DeltaList(delta_li) => {
+          for delta in delta_li {
+            match grant_li
+              .iter_mut()
+              .find(|stored| stored.role_id == delta.role_id)
+            {
+              Some(stored) => {
+                stored.bits = (stored.bits | delta.grant_bits) & !delta.revoke_bits;
+              }
+              None => {
+                let bits = delta.grant_bits & !delta.revoke_bits;
+                if bits != 0 {
+                  grant_li.push(TableAclGrant {
+                    role_id: delta.role_id,
+                    bits,
+                  });
+                }
+              }
+            }
+          }
         }
       }
       grant_li.retain(|grant| grant.bits != 0);
+      merged_li.clone_from(&grant_li);
       if grant_li.is_empty() {
         return Ok(None);
       }
@@ -132,18 +151,16 @@ pub(crate) async fn persist_table_acl<B: KvClient>(
           tenant_id,
           db_id,
           schema_id: ACL_SCHEMA_ID,
-          object_id: entry.table_id.get(),
+          object_id: table_id.get(),
         },
         &name,
         0,
-        encode_table_acl_payload(&TableAclPayload {
-          table_id: entry.table_id,
-          grant_li,
-        }),
+        encode_table_acl_payload(&TableAclPayload { table_id, grant_li }),
       );
       Ok(Some(obj.encode()?))
     })
-    .await
+    .await?;
+  Ok(merged_li)
 }
 
 /// Deletes the single ACL record owned by `table_id`.

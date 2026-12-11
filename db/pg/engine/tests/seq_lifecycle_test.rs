@@ -256,3 +256,105 @@ fn alter_sequence_owned_by_validates_and_drop_requires_cascade() -> TestResult {
     Ok(())
   })
 }
+
+#[test]
+fn identity_sequence_name_avoids_relations_of_the_same_name() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      "CREATE TABLE vt_id_seq (x int8);\
+       CREATE VIEW vt_id_seq1 AS SELECT 1 AS id;\
+       CREATE TABLE vt (id serial PRIMARY KEY);",
+    )
+    .await?;
+    let schema_id = SchemaId::new(1);
+    let dir = f.engine.dir.borrow();
+    assert!(
+      dir
+        .sequence_in(f.tenant_id, f.db_id, schema_id, "vt_id_seq")
+        .is_none(),
+      "a table holding the base name must force a numeric suffix"
+    );
+    assert!(
+      dir
+        .sequence_in(f.tenant_id, f.db_id, schema_id, "vt_id_seq1")
+        .is_none(),
+      "a view holding the first suffix must force the next one"
+    );
+    let entry = dir
+      .sequence_in(f.tenant_id, f.db_id, schema_id, "vt_id_seq2")
+      .ok_or("the identity sequence must land on the first free name")?;
+    assert!(
+      entry.binds_column_auto_id,
+      "the identity sequence must stay bound to its column allocator"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn owned_by_attachment_keeps_the_target_column_watermark() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    // The whole-row `DEFAULT VALUES` form produces no row in the current
+    // binder, so the equivalent column-level `DEFAULT` drives the serial
+    // allocator and exercises the same watermark.
+    exec_all(
+      &mut f.admin,
+      "CREATE TABLE ds_t (id serial PRIMARY KEY);\
+       INSERT INTO ds_t (id) VALUES (DEFAULT);\
+       CREATE SEQUENCE free_seq;\
+       ALTER SEQUENCE free_seq OWNED BY ds_t.id;\
+       INSERT INTO ds_t (id) VALUES (DEFAULT);",
+    )
+    .await?;
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT id FROM ds_t WHERE id = 2")
+        .await?
+        .as_deref(),
+      Some("2"),
+      "attaching an independent sequence must not rewind the serial column"
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT nextval('free_seq')")
+        .await?
+        .as_deref(),
+      Some("1"),
+      "an attached independent sequence keeps its own counter"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn alter_sequence_owned_by_rejects_a_missing_or_cross_schema_target() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      "CREATE SCHEMA alt_s;\
+       CREATE SEQUENCE keep_seq;\
+       CREATE TABLE alt_s.alt_t (id serial PRIMARY KEY);",
+    )
+    .await?;
+    assert_eq!(
+      exec_err(&mut f.admin, "ALTER SEQUENCE keep_seq OWNED BY ;").await?,
+      "42601",
+      "an OWNED BY clause without a target must be a syntax error"
+    );
+    assert_eq!(
+      exec_err(
+        &mut f.admin,
+        "ALTER SEQUENCE keep_seq OWNED BY alt_s.alt_t.id"
+      )
+      .await?,
+      "0A000",
+      "a cross-schema OWNED BY target must be rejected"
+    );
+    Ok(())
+  })
+}

@@ -128,6 +128,14 @@ pub struct SequenceEntry {
   /// Persisted at creation so `nextval`/`setval` resolve the shared DML column
   /// key without scanning tables or reconstructing the sequence name.
   pub owned_by: Option<(TableId, ColId)>,
+  /// Whether this sequence is the allocator of a `SERIAL`/identity column
+  /// created together with its table.
+  ///
+  /// Only such a sequence shares the durable column watermark. An independent
+  /// sequence attached later through `ALTER SEQUENCE ... OWNED BY` records
+  /// [`Self::owned_by`] for dependency cascades alone and keeps its own
+  /// `(0, pg_oid)` allocation key, so it never rewinds the owning column.
+  pub binds_column_auto_id: bool,
   /// Last allocated value (`nextval`).
   pub current_val: i64,
   /// Increment step.
@@ -138,6 +146,29 @@ pub struct SequenceEntry {
   pub max_value: i64,
   /// Whether `nextval` has already advanced once.
   pub called: bool,
+}
+
+/// One incremental privilege update of a single role on one table.
+///
+/// The catalog applies it to the latest committed bitmap, so concurrent
+/// `GRANT`/`REVOKE` statements compose instead of overwriting each other.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TableAclDelta {
+  /// Updated grantee.
+  pub role_id: RoleId,
+  /// Privilege bits to add.
+  pub grant_bits: u16,
+  /// Privilege bits to remove.
+  pub revoke_bits: u16,
+}
+
+/// One write of a table's single ACL record.
+#[derive(Debug)]
+pub(crate) enum TableAclUpdate {
+  /// Whole-record replacement used by table creation and database cloning.
+  Full(Vec<TableAclGrant>),
+  /// Per-role bit merges applied against the latest stored bitmap.
+  DeltaList(Vec<TableAclDelta>),
 }
 
 /// Logical replication publication registered in one database.

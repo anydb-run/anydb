@@ -239,6 +239,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
               cycle: lower_options.contains("cycle"),
             },
             owned_by: None,
+            binds_column_auto_id: false,
             current_val: start_val,
             increment_by,
             min_value,

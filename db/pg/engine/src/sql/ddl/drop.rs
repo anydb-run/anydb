@@ -14,6 +14,39 @@ use super::{
   storage::{drop_one_table_in, stage_partition_detach},
 };
 
+/// Resolves the table named by one `DROP POLICY` / `DROP TRIGGER` statement.
+///
+/// The schema qualifier and the session search path both take part, so a
+/// same-named relation in another schema never receives the drop.
+fn resolve_dropped_table<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  table_parts: &[String],
+  search_li: &[String],
+) -> Option<(u64, SchemaId, RoleId, String)> {
+  resolve_object_schema(engine, auth, table_parts, search_li, |schema_id, name| {
+    engine
+      .dir
+      .borrow()
+      .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+      .is_some()
+  })
+  .and_then(|(schema_id, table_name)| {
+    engine
+      .dir
+      .borrow()
+      .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+      .map(|embed| {
+        (
+          embed.meta.table_id.get(),
+          schema_id,
+          embed.meta.owner,
+          table_name,
+        )
+      })
+  })
+}
+
 pub(super) async fn exec_drop<B: KvClient>(
   ctx: &DdlCtx<'_, '_, B>,
   drop: &DropStmt,
@@ -462,76 +495,61 @@ pub(super) async fn exec_drop<B: KvClient>(
       }
     }
     DropKind::Policy => {
-      if name_li.len() < 2 {
+      if part_li.len() < 2 {
         return Err(pg_error(
           SQLSTATE_SYNTAX_ERROR,
           "DROP POLICY requires a policy name and table name",
         ));
       }
       let pol_name = &name_li[0];
-      let tbl_name = &name_li[1];
-      let target = engine
-        .dir
-        .borrow()
-        .table(auth.tenant_id, auth.db_id, tbl_name)
-        .map(|embed| {
-          (
-            embed.meta.table_id.get(),
-            embed.meta.schema_id,
-            embed.meta.owner,
-            embed.meta.name.to_string(),
-          )
-        });
-      if let Some((tid, schema_id, owner, table_name)) = target {
-        require_table_owner(auth, owner, &table_name, "drop policy")?;
-        let pid = engine.tier2.policy_id_of(tid, pol_name);
-        if let Some(pid) = pid {
-          catalog_store::delete_policy_row(
-            &engine.catalog,
-            auth.tenant_id,
-            auth.db_id,
-            schema_id,
-            pid,
-            budget,
-          )
-          .await
-          .map_err(store_diag)?;
+      let target = resolve_dropped_table(engine, auth, &part_li[1], search_li);
+      match target {
+        Some((tid, schema_id, owner, table_name)) => {
+          require_table_owner(auth, owner, &table_name, "drop policy")?;
+          if let Some(pid) = engine.tier2.policy_id_of(tid, pol_name) {
+            catalog_store::delete_policy_row(
+              &engine.catalog,
+              auth.tenant_id,
+              auth.db_id,
+              schema_id,
+              pid,
+              budget,
+            )
+            .await
+            .map_err(store_diag)?;
+          }
+          if let Some(embed) =
+            engine
+              .dir
+              .borrow_mut()
+              .table_mut_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+          {
+            embed
+              .policy_li
+              .retain(|p| !p.name.as_str().eq_ignore_ascii_case(pol_name));
+          }
+          if let Some(pid) = engine.tier2.take_policy_id(tid, pol_name) {
+            engine.tier2.drop_policy(tid, Some(pid));
+          }
         }
-        if let Some(embed) = engine
-          .dir
-          .borrow_mut()
-          .table_mut(auth.tenant_id, auth.db_id, tbl_name)
-        {
-          embed
-            .policy_li
-            .retain(|p| !p.name.as_str().eq_ignore_ascii_case(pol_name));
+        None if !drop.if_exists => {
+          return Err(pg_error(
+            SQLSTATE_UNDEFINED_TABLE,
+            format!("relation \"{}\" does not exist", name_li[1]),
+          ));
         }
-        if let Some(pid) = engine.tier2.take_policy_id(tid, pol_name) {
-          engine.tier2.drop_policy(tid, Some(pid));
-        }
+        None => {}
       }
     }
     DropKind::Trigger => {
-      if name_li.len() < 2 {
+      if part_li.len() < 2 {
         return Err(pg_error(
           SQLSTATE_SYNTAX_ERROR,
           "DROP TRIGGER requires a trigger name and table name",
         ));
       }
       let trig_name = &name_li[0];
-      let tbl_name = &name_li[1];
-      let target = engine
-        .dir
-        .borrow()
-        .table(auth.tenant_id, auth.db_id, tbl_name)
-        .map(|embed| {
-          (
-            embed.meta.table_id.get(),
-            embed.meta.schema_id,
-            embed.meta.owner,
-            embed.meta.name.to_string(),
-          )
-        });
+      let target = resolve_dropped_table(engine, auth, &part_li[1], search_li);
       match target {
         Some((tid, schema_id, owner, table_name)) => {
           require_table_owner(auth, owner, &table_name, "drop trigger")?;
@@ -544,7 +562,7 @@ pub(super) async fn exec_drop<B: KvClient>(
           if trig_id.is_none() && !drop.if_exists {
             return Err(pg_error(
               SQLSTATE_UNDEFINED_OBJECT,
-              format!("trigger \"{trig_name}\" for table \"{tbl_name}\" does not exist"),
+              format!("trigger \"{trig_name}\" for table \"{table_name}\" does not exist"),
             ));
           }
           if let Some(trig_id) = trig_id {
@@ -565,7 +583,7 @@ pub(super) async fn exec_drop<B: KvClient>(
         None if !drop.if_exists => {
           return Err(pg_error(
             SQLSTATE_UNDEFINED_TABLE,
-            format!("relation \"{tbl_name}\" does not exist"),
+            format!("relation \"{}\" does not exist", name_li[1]),
           ));
         }
         None => {}
