@@ -4,9 +4,9 @@ use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlArray, SqlType, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, EvalScratch, ExecContext, FilterExec, HashJoinExec, JoinKind,
-  LimitExec, MemSpillDevice, PhysExec, Predicate, ProjectExec, ScalarExpr, SlotValue, SortKeySpec,
-  SortedExec, SpillBackend, SpillManager, ValuesExec,
+  AggSpec, AggregateExec, DataRow, Error, EvalScratch, ExecContext, FilterExec, HashJoinExec,
+  JoinKind, LimitExec, MemSpillDevice, PhysExec, Predicate, ProjectExec, ScalarExpr, SlotValue,
+  SortKeySpec, SortedExec, SpillBackend, SpillManager, ValuesExec,
 };
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprNode};
 use anydb_plan::{AggFunc, ExprTy, PlanIr};
@@ -378,7 +378,7 @@ fn wide_sort_count_lane_byte_against_work_mem() -> TestResult {
     let err = collect(&mut no_spill)
       .await
       .expect_err("a wide sort must respect work_mem");
-    assert!(matches!(err, anydb_exec::Error::WorkMemExceeded));
+    assert!(matches!(err, Error::WorkMemExceeded));
 
     // A configured spill device makes the same input sort to completion.
     let mut spilled = PhysExec::Sort(Box::new(
