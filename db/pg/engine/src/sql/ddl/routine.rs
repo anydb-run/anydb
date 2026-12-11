@@ -1,6 +1,7 @@
 //! Function and routine DDL.
 
 use anydb_kv::KvClient;
+use anydb_pg_err::SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE;
 
 use super::{
   context::{
@@ -174,19 +175,20 @@ pub(crate) async fn require_routine_replace_owner<B: KvClient>(
   require_routine_owner(engine, auth, sig_text, owner_role_id, budget).await
 }
 
+/// Persists one routine row and records its in-memory identity.
+///
+/// `owner_role_id` is decided by the caller: `CREATE OR REPLACE` passes the
+/// existing owner, a fresh routine passes the current caller, and
+/// `ALTER ... OWNER TO` passes the new owner. The catalog row is written before
+/// any in-memory map changes, so a failed commit leaves both untouched.
 pub(crate) async fn persist_routine_obj<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sig_text: &str,
   src: &str,
+  owner_role_id: RoleId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  // Preserve the recorded creator across `OR REPLACE`; only a fresh routine
-  // adopts the current caller as owner.
-  let owner_role_id = engine
-    .tier2
-    .routine_owner_of(auth.tenant_id, auth.db_id, sig_text)
-    .or(Some(auth.role_id));
   let schema_name = sig_text.split('.').next().unwrap_or("public");
   let schema_id = schema_id_for_name(engine, auth, schema_name)?;
   let existing = engine
@@ -210,7 +212,7 @@ pub(crate) async fn persist_routine_obj<B: KvClient>(
     },
     sig_text,
     src,
-    owner_role_id,
+    Some(owner_role_id),
   );
   match existing {
     Some((old_schema, _)) if old_schema != schema_id => {
@@ -228,18 +230,38 @@ pub(crate) async fn persist_routine_obj<B: KvClient>(
         .map_err(store_diag)?;
     }
   }
+  // The catalog row is durable now; only then may the in-memory identity move.
   engine
     .tier2
     .record_routine_meta(auth.tenant_id, auth.db_id, sig_text, schema_id, object_id);
-  match owner_role_id {
-    Some(owner) => engine
-      .tier2
-      .record_routine_owner(auth.tenant_id, auth.db_id, sig_text, owner),
-    None => engine
-      .tier2
-      .remove_routine_owner(auth.tenant_id, auth.db_id, sig_text),
-  }
+  engine
+    .tier2
+    .record_routine_owner(auth.tenant_id, auth.db_id, sig_text, owner_role_id);
   Ok(())
+}
+
+/// Requires the caller to own the schema identified by `schema_id`.
+async fn require_schema_owner<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  schema_id: SchemaId,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let schema_name = engine
+    .dir
+    .borrow()
+    .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
+    .map(|schema| schema.name.to_string())
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        format!(
+          "schema {} of the C function does not exist",
+          schema_id.get()
+        ),
+      )
+    })?;
+  require_schema_create(engine, auth, schema_id, &schema_name, budget).await
 }
 
 pub(super) async fn exec_drop_function<B: KvClient>(
@@ -353,6 +375,12 @@ pub(super) async fn exec_drop_function<B: KvClient>(
         .tier2
         .routine_owner_of(auth.tenant_id, auth.db_id, sig_text);
       require_routine_owner(engine, auth, sig_text, owner, budget).await?;
+    }
+    // A C function has no per-object owner column, so its schema owner is the
+    // durable privilege boundary. Checking it here keeps the whole statement
+    // atomic: no parsed target is deleted before every target is authorized.
+    if let Some((schema_id, _)) = c_func {
+      require_schema_owner(engine, auth, schema_id, budget).await?;
     }
     // Delete persisted rows first, then evict in-memory entries.
     for sig_text in &sig_li {
@@ -514,13 +542,10 @@ pub(super) async fn exec_create_function<B: KvClient>(
       object_id,
     );
   }
-  if let Some(owner) = existing_owner {
-    engine
-      .tier2
-      .record_routine_owner(auth.tenant_id, auth.db_id, &sig_text, owner);
-  }
-  // Persist first, then apply to the in-memory registry.
-  persist_routine_obj(engine, auth, &sig_text, &src, budget).await?;
+  // `OR REPLACE` keeps the recorded creator; a fresh routine belongs to the
+  // caller. Persist first, then apply to the in-memory registry.
+  let owner_role_id = existing_owner.unwrap_or(auth.role_id);
+  persist_routine_obj(engine, auth, &sig_text, &src, owner_role_id, budget).await?;
   engine
     .tier2
     .register_sql_function_sig(auth.tenant_id, auth.db_id, routine, true)
@@ -576,10 +601,10 @@ pub(super) async fn exec_create_c_function<B: KvClient>(
   let link_symbol =
     expr_unquoted_text(arena, def.link_symbol, sql).unwrap_or_else(|| sql_name.clone());
   let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
-  let local_exists = engine
+  let existing_meta = engine
     .plugin_host
-    .c_func_meta_of(auth.tenant_id, auth.db_id, &sql_name)
-    .is_some();
+    .c_func_meta_of(auth.tenant_id, auth.db_id, &sql_name);
+  let local_exists = existing_meta.is_some();
   let live_object_id = if local_exists {
     None
   } else {
@@ -601,6 +626,14 @@ pub(super) async fn exec_create_c_function<B: KvClient>(
       "42723",
       format!("function \"{sql_name}\" already exists"),
     ));
+  }
+  if replace && (local_exists || live_object_id.is_some()) {
+    // A C function directory has no per-object owner column; the owner of the
+    // schema that holds the existing function is the privilege boundary. The
+    // target schema check above is not enough when the name already lives in a
+    // different schema.
+    let existing_schema_id = existing_meta.map_or(schema_id, |(existing, _)| existing);
+    require_schema_owner(engine, auth, existing_schema_id, budget).await?;
   }
 
   let (arg_ty_li, ret_ty) = {
@@ -651,12 +684,7 @@ pub(super) async fn exec_create_c_function<B: KvClient>(
       .cloned()
   });
   // Resolve the locator before loading so an existing live row is reused.
-  let object_id = match live_object_id.or_else(|| {
-    engine
-      .plugin_host
-      .c_func_meta_of(auth.tenant_id, auth.db_id, &persisted.name)
-      .map(|(_, oid)| oid)
-  }) {
+  let object_id = match live_object_id.or_else(|| existing_meta.map(|(_, oid)| oid)) {
     Some(oid) => oid,
     None => u64::from(
       engine

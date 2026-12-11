@@ -464,19 +464,6 @@ impl<B: KvClient> Tier2State<B> {
       .cloned()
   }
 
-  /// Removes the recorded creator `owner_role_id` of one routine signature.
-  pub(crate) fn remove_routine_owner(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    sig_text: &str,
-  ) {
-    self
-      .routine_owner_map
-      .borrow_mut()
-      .remove(&(tenant_id, db_id, sig_text.to_owned()));
-  }
-
   /// Returns creator `owner_role_id` of one persisted routine signature.
   pub(crate) fn routine_owner_of(
     &self,
