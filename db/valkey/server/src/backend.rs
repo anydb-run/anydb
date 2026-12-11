@@ -1,13 +1,14 @@
 //! Storage backend bridge, active session kill tracking and per-tenant Lua state.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use anydb_base::{BoundedLru, DatabaseId, KeyspaceId, TenantId};
 use anydb_kv::KvClient;
 pub use anydb_kv::TiKvClient;
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
-use anydb_valkey_store::{Result as StoreResult, ValkeyKeyspace, ValkeyStore};
+use anydb_valkey_queue::{QueueCfg, Result as QueueResult, ValkeyQueue};
+use anydb_valkey_store::{Result as StoreResult, STRING_CHUNK_BYTES, ValkeyKeyspace, ValkeyStore};
 use hio::{
   select,
   sync::{AbortSource, AbortToken},
@@ -132,6 +133,8 @@ pub(crate) struct StoreCtx<'a, B: KvClient + 'static> {
   pub(crate) tenant_id: TenantId,
   /// Selected logical database.
   pub(crate) db_id: DatabaseId,
+  /// Net logical payload bytes written by this command.
+  logical_byte: Cell<i64>,
 }
 
 impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
@@ -146,6 +149,7 @@ impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
       backend,
       tenant_id,
       db_id,
+      logical_byte: Cell::new(0),
     }
   }
 
@@ -153,6 +157,53 @@ impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
   #[inline]
   pub(crate) fn open(&self) -> StoreResult<Rc<ValkeyStore<B>>> {
     self.backend.open(self.tenant_id, self.db_id)
+  }
+
+  /// Opens the long-lived queue engine of this command.
+  #[inline]
+  pub(crate) fn open_queue(&self) -> QueueResult<Rc<ValkeyQueue<B>>> {
+    self.backend.open_queue(self.tenant_id, self.db_id)
+  }
+
+  /// Accumulates one signed logical payload byte change.
+  #[inline]
+  pub(crate) fn add_logical(&self, delta: i64) {
+    self
+      .logical_byte
+      .set(self.logical_byte.get().saturating_add(delta));
+  }
+
+  /// Accumulates one payload write.
+  #[inline]
+  pub(crate) fn add_written(&self, byte: usize) {
+    self.add_logical(i64::try_from(byte).unwrap_or(i64::MAX));
+  }
+
+  /// Accumulates one payload removal.
+  #[inline]
+  pub(crate) fn add_removed(&self, byte: usize) {
+    self.add_logical(i64::try_from(byte).unwrap_or(i64::MAX).saturating_neg());
+  }
+
+  /// Takes the accumulated logical byte change of this command.
+  #[inline]
+  pub(crate) fn take_logical(&self) -> i64 {
+    self.logical_byte.replace(0)
+  }
+
+  /// Registers one actively blocked client until the returned guard drops.
+  #[inline]
+  pub(crate) fn block_guard(&self) -> BlockedGuard<'_> {
+    self.backend.block_guard()
+  }
+}
+
+/// Keeps the active blocked-client counter of one backend balanced.
+pub(crate) struct BlockedGuard<'a>(&'a Cell<usize>);
+
+impl Drop for BlockedGuard<'_> {
+  fn drop(&mut self) {
+    self.0.set(self.0.get().saturating_sub(1));
   }
 }
 
@@ -174,6 +225,12 @@ type StoreHandle<B> = Rc<ValkeyStore<B>>;
 /// Cached stores one worker core keeps before the least recently used is dropped.
 const STORE_CACHE_CAP: usize = 256;
 
+/// Cached queue engines one worker core keeps before the least recently used is dropped.
+const QUEUE_CACHE_CAP: usize = 256;
+
+/// Shared handle of one cached queue engine.
+type QueueHandle<B> = Rc<ValkeyQueue<B>>;
+
 /// Per-core store configuration shared by wire commands and Lua `redis.call`.
 ///
 /// The client is a static generic, so the wire and Lua paths call the concrete
@@ -185,7 +242,9 @@ pub struct ValkeyBackend<B: KvClient + 'static> {
   keyspace: ValkeyKeyspace,
   touched_db: RefCell<HashMap<TenantId, HashSet<u64>>>,
   store_map: BoundedLru<StoreKey, StoreHandle<B>>,
+  queue_map: BoundedLru<StoreKey, QueueHandle<B>>,
   inline_max_byte: usize,
+  blocked_client: Cell<usize>,
 }
 
 impl<B: KvClient + 'static> ValkeyBackend<B> {
@@ -197,7 +256,9 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       keyspace,
       touched_db: RefCell::new(HashMap::new()),
       store_map: BoundedLru::with_const_cap::<STORE_CACHE_CAP>(),
+      queue_map: BoundedLru::with_const_cap::<QUEUE_CACHE_CAP>(),
       inline_max_byte,
+      blocked_client: Cell::new(0),
     }
   }
 
@@ -268,11 +329,59 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     Ok(store)
   }
 
-  /// Drops every cached store of `tenant_id` after a successful `FLUSHALL`.
+  /// Returns the long-lived [`ValkeyQueue`] of `(tenant_id, db_id)`.
+  ///
+  /// The queue engine shares the keyspace and client of the store cache, so a
+  /// list, stream or sorted-set written through either engine is immediately
+  /// visible to the other and blocked consumers keep one waiter registry per
+  /// logical database.
+  pub(crate) fn open_queue(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> QueueResult<Rc<ValkeyQueue<B>>> {
+    self.record_db(tenant_id, db_id);
+    if let Some(queue) = self.queue_map.get(&(tenant_id, db_id)) {
+      return Ok(queue);
+    }
+    let cfg = QueueCfg {
+      inline_max_bytes: self.inline_max_byte.clamp(1, STRING_CHUNK_BYTES),
+      ..QueueCfg::default()
+    };
+    let queue = Rc::new(ValkeyQueue::new(
+      self.client.clone(),
+      self.keyspace.clone(),
+      tenant_id,
+      db_id,
+      cfg,
+    )?);
+    drop(self.queue_map.insert((tenant_id, db_id), Rc::clone(&queue)));
+    Ok(queue)
+  }
+
+  /// Marks one client as actively blocked until the guard drops.
+  pub(crate) fn block_guard(&self) -> BlockedGuard<'_> {
+    self
+      .blocked_client
+      .set(self.blocked_client.get().saturating_add(1));
+    BlockedGuard(&self.blocked_client)
+  }
+
+  /// Number of clients currently blocked in this backend.
+  #[inline]
+  pub(crate) fn blocked_cnt(&self) -> usize {
+    self.blocked_client.get()
+  }
+
+  /// Drops every cached store and queue of `tenant_id` after `FLUSHALL`.
   pub(crate) fn evict_tenant(&self, tenant_id: TenantId) {
     let evicted = self
       .store_map
       .remove_where(|(tenant, _), _| *tenant == tenant_id);
     drop(evicted);
+    let queue_li = self
+      .queue_map
+      .remove_where(|(tenant, _), _| *tenant == tenant_id);
+    drop(queue_li);
   }
 }

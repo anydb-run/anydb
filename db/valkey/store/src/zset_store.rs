@@ -207,7 +207,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       return Ok(());
     }
-    let inline = zset_inline_fits(&item_li);
+    let inline = zset_inline_fits(&item_li, self.inline_max_byte());
     let keep_external = dst
       .old
       .is_some_and(|meta| meta.kind == ValkeyType::ZSet && zset_is_external(meta));

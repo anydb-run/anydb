@@ -353,8 +353,9 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     }
     if want(b"clients") {
       text.push_str(&format!(
-        "# Clients\r\nconnected_clients:{}\r\nblocked_clients:0\r\n",
-        self.live_conn()
+        "# Clients\r\nconnected_clients:{}\r\nblocked_clients:{}\r\n",
+        self.live_conn(),
+        self.backend.blocked_cnt()
       ));
     }
     if want(b"stats") {

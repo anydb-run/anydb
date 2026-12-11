@@ -23,6 +23,7 @@ anydb_tenant.workspace = true
 anydb_usage.workspace = true
 anydb_valkey_lua.workspace = true
 anydb_valkey_proto.workspace = true
+anydb_valkey_queue.workspace = true
 anydb_valkey_repl.workspace = true
 anydb_valkey_store.workspace = true
 getrandom = "0.4.3"

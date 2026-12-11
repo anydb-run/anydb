@@ -21,8 +21,8 @@ use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
   hash_meta::{HASH_META_LEN, HashMetaDelta, HashMetadata, hash_meta_encode},
   key::{
-    INLINE_MAX_ITEMS, KeyValue, STRING_CHUNK_BYTES, counter_shard_of, hash_data_end,
-    hash_data_start, hash_field_key, hash_index_key, hash_index_start,
+    INLINE_MAX_ITEMS, KeyValue, counter_shard_of, hash_data_end, hash_data_start, hash_field_key,
+    hash_index_key, hash_index_start,
   },
   store::View,
   store_ctx::{ExpiredList, MetaDst},
@@ -136,15 +136,15 @@ pub(crate) fn hash_inline_encoded_len(field_li: &[HashField]) -> usize {
 /// Whether one hash still fits inline.
 ///
 /// Both the item cap and the serialized `ext_header` byte cap must hold, so a
-/// metadata row never carries a payload larger than [`STRING_CHUNK_BYTES`].
-pub(crate) fn hash_inline_fits(field_li: &[HashField]) -> bool {
-  field_li.len() <= INLINE_MAX_ITEMS && hash_inline_encoded_len(field_li) <= STRING_CHUNK_BYTES
+/// metadata row never carries a payload larger than [`crate::STRING_CHUNK_BYTES`].
+pub(crate) fn hash_inline_fits(field_li: &[HashField], inline_max: usize) -> bool {
+  field_li.len() <= INLINE_MAX_ITEMS && hash_inline_encoded_len(field_li) <= inline_max
 }
 
 /// Encodes the inline field sequence carried inside `ext_header`.
 ///
 /// Only called once [`hash_inline_fits`] returned `true`, so every length is at
-/// most [`STRING_CHUNK_BYTES`] and fits a `u16`.
+/// most [`crate::STRING_CHUNK_BYTES`] and fits a `u16`.
 pub(crate) fn hash_inline_encode(field_li: &[HashField]) -> Result<Vec<u8>> {
   let cnt = u16::try_from(field_li.len()).map_err(|_| Error::TooLarge)?;
   let mut out = Vec::with_capacity(2 + field_li.len() * 8);
@@ -537,7 +537,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       return Ok(());
     }
-    let inline = hash_inline_fits(&field_li);
+    let inline = hash_inline_fits(&field_li, self.inline_max_byte());
     if inline && dst.old.is_none_or(hash_is_inline) {
       return match dst.old {
         Some(meta) => {

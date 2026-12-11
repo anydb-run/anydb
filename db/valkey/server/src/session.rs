@@ -226,6 +226,12 @@ impl ValkeySession {
     self.usage.sql_cpu_us = self.usage.sql_cpu_us.saturating_add(cpu_us);
   }
 
+  /// Accumulates one signed logical payload byte change of the usage window.
+  #[inline]
+  pub fn add_logical_byte(&mut self, delta: i64) {
+    self.usage.logical_byte_delta = self.usage.logical_byte_delta.saturating_add(delta);
+  }
+
   /// Pushes the accumulated slice to the usage ring and clears the counters.
   pub fn flush_usage(&mut self) {
     if self.usage.is_zero() {
