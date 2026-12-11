@@ -35,6 +35,15 @@ enum Task<'a> {
     /// Argument count.
     arg_len: u32,
   },
+  /// Compare one `(left, right)` pair of a lexicographic row comparison.
+  RowCmp {
+    /// Ordering operator.
+    op: BinaryOp,
+    /// Operand-pair range in the argument slice.
+    arg_li: Range<u32>,
+    /// Zero-based pair just evaluated.
+    pos: u32,
+  },
   /// Inspect the left `AND` operand and schedule the right one when needed.
   AndTest(ExprId),
   /// Combine a `NULL` left operand with the right one.
@@ -113,6 +122,32 @@ pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Resu
         let value = func_call::call(id, &val_li[start..], ctx)?;
         val_li.truncate(start);
         val_li.push(normalize(ctx, value));
+      }
+      Task::RowCmp { op, arg_li, pos } => {
+        let right = val_li
+          .pop()
+          .ok_or(Error::InvalidArgument("missing row operand"))?;
+        let left = val_li
+          .pop()
+          .ok_or(Error::InvalidArgument("missing row operand"))?;
+        match op::row_cmp_step(op, left, right)? {
+          Some(value) => val_li.push(value),
+          None => {
+            let next = pos + 1;
+            let next_start = arg_li.start + next * 2;
+            if next_start < arg_li.end {
+              task_li.push(Task::RowCmp {
+                op,
+                arg_li: arg_li.clone(),
+                pos: next,
+              });
+              task_li.push(Task::Eval(arg_at(ir, next_start + 1)?));
+              task_li.push(Task::Eval(arg_at(ir, next_start)?));
+            } else {
+              val_li.push(Datum::Bool(op::row_cmp_equal(op)));
+            }
+          }
+        }
       }
       Task::AndTest(right) => {
         let left = val_li
@@ -382,6 +417,24 @@ fn eval_node<'a>(
       task_li.push(Task::Eval(*arg));
     }
     ExprNode::FuncCall { id, arg_li } => {
+      if let Some(op) = id.row_cmp_op() {
+        if arg_li.start > arg_li.end {
+          return Err(Error::InvalidArgument("function range is inverted"));
+        }
+        if arg_li.is_empty() || (arg_li.end - arg_li.start) % 2 != 0 {
+          return Err(Error::InvalidArgument(
+            "row comparison requires operand pairs",
+          ));
+        }
+        task_li.push(Task::RowCmp {
+          op,
+          arg_li: arg_li.clone(),
+          pos: 0,
+        });
+        task_li.push(Task::Eval(arg_at(ir, arg_li.start + 1)?));
+        task_li.push(Task::Eval(arg_at(ir, arg_li.start)?));
+        return Ok(());
+      }
       if arg_li.start > arg_li.end {
         return Err(Error::InvalidArgument("function range is inverted"));
       }

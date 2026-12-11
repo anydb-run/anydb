@@ -13,7 +13,7 @@ use anydb_exec::{
   Error as ExecError, EvalEnv, SlotValue, datum_element_li, dialect_policy, eval_expr_env,
   generate_series, jsonb_array_element_li, jsonb_each_col_li, jsonb_object_key_li,
 };
-use anydb_expr::{ExprId, ExprNode, FuncId};
+use anydb_expr::{ExprId, ExprNode, FuncId, row_cmp_equal, row_cmp_step};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_binder::bind_sql;
 use anydb_plan::{
@@ -428,6 +428,28 @@ impl SqlUdfEval {
       return Ok(OwnedDatum::Null);
     };
     match node {
+      // A row comparison inside a SQL body may wrap session or extension
+      // calls. Evaluate one column pair at a time so every operand runs at
+      // most once and an earlier difference skips the remaining columns.
+      ExprNode::FuncCall { id, arg_li } if id.row_cmp_op().is_some() => {
+        let op = id
+          .row_cmp_op()
+          .ok_or_else(|| plugin_err("XX000", "row comparison operator"))?;
+        let pair_li = plan.expr.arg_slice(arg_li).unwrap_or(&[]).to_vec();
+        if pair_li.is_empty() || pair_li.len() % 2 != 0 {
+          return Err(plugin_err("XX000", "row comparison requires operand pairs"));
+        }
+        for pair in pair_li.as_chunks::<2>().0 {
+          let left = self.eval_expr(plan, pair[0], row, slot)?;
+          let right = self.eval_expr(plan, pair[1], row, slot)?;
+          if let Some(value) = row_cmp_step(op, left.as_datum(), right.as_datum())
+            .map_err(|err| plugin_err(err.sqlstate(), err.to_string()))?
+          {
+            return Ok(OwnedDatum::from(value));
+          }
+        }
+        Ok(OwnedDatum::Bool(row_cmp_equal(op)))
+      }
       ExprNode::And(left, right) => {
         let lv = self.eval_expr(plan, left, row, slot)?;
         if matches!(lv, OwnedDatum::Bool(false)) {

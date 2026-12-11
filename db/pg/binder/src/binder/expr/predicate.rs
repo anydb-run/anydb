@@ -215,7 +215,12 @@ impl<C: CatalogView> Binder<'_, C> {
     self.bind_row_item(arena, &lhs, right, negated)
   }
 
-  /// Binds lexicographic ordered row comparison (`<`, `<=`, `>`, `>=`) in O(n) AST nodes.
+  /// Binds lexicographic ordered row comparison (`<`, `<=`, `>`, `>=`).
+  ///
+  /// The shared kernel evaluates the `(left, right)` operand pairs lazily in
+  /// tuple order and stops at the first difference, so volatile operands are
+  /// legal, run at most once and never twice, unlike the former `OR`/`AND`
+  /// expansion.
   pub(super) fn bind_row_ord_cmp(
     &mut self,
     arena: &AstArena<'_>,
@@ -226,126 +231,28 @@ impl<C: CatalogView> Binder<'_, C> {
     let lhs = self.bind_row_lhs(arena, left)?;
     let mut pair_li = Vec::with_capacity(lhs.len());
     self.collect_row_pair_li(arena, &lhs, right, &mut pair_li)?;
-    for &(l_expr, r_expr) in &pair_li[..pair_li.len().saturating_sub(1)] {
-      if self.expr_has_volatile(l_expr) || self.expr_has_volatile(r_expr) {
-        return Err(Error::Unsupported(
-          "volatile expression in ordered row comparison",
-        ));
-      }
-    }
-    let strict_op = match op {
-      BinaryOp::Lt | BinaryOp::Le => BinaryOp::Lt,
-      _ => BinaryOp::Gt,
+    let id = match op {
+      BinaryOp::Lt => FuncId::RowLt,
+      BinaryOp::Le => FuncId::RowLe,
+      BinaryOp::Gt => FuncId::RowGt,
+      _ => FuncId::RowGe,
     };
-    let mut acc: Option<ExprId> = None;
-    for &(l_expr, r_expr) in pair_li.iter().rev() {
-      acc = Some(match acc {
-        None => self.bind_eq_pair(l_expr, r_expr, op)?,
-        Some(rest) => {
-          let strict = self.bind_eq_pair(l_expr, r_expr, strict_op)?;
-          let eq = self.bind_eq_pair(l_expr, r_expr, BinaryOp::Eq)?;
-          let eq_rest_null = self.ty_of(eq).nullable || self.ty_of(rest).nullable;
-          let and = self.make_expr(
-            ExprNode::And(eq, rest),
-            ExprTy {
-              sql_type: SqlType::Bool,
-              nullable: eq_rest_null,
-            },
-          )?;
-          let or_null = self.ty_of(strict).nullable || eq_rest_null;
-          self.make_expr(
-            ExprNode::Or(strict, and),
-            ExprTy {
-              sql_type: SqlType::Bool,
-              nullable: or_null,
-            },
-          )?
-        }
-      });
+    let start = self.plan.expr_arg_li.len();
+    let mut nullable = false;
+    for (l_expr, r_expr) in pair_li {
+      let (l_expr, r_expr, _) = self.unify_pair(l_expr, r_expr, CastContext::Implicit, None)?;
+      nullable |= self.ty_of(l_expr).nullable || self.ty_of(r_expr).nullable;
+      self.plan.expr_arg_li.push(l_expr);
+      self.plan.expr_arg_li.push(r_expr);
     }
-    acc.ok_or(Error::Unsupported("empty row constructor"))
-  }
-
-  fn expr_has_volatile(&self, root: ExprId) -> bool {
-    let ir = self.plan.expr_ir();
-    let mut stack = vec![root];
-    while let Some(cur) = stack.pop() {
-      let Some(node) = ir.node(cur) else {
-        continue;
-      };
-      match node {
-        ExprNode::FuncCall { id, arg_li } => {
-          let volatile_builtin = matches!(
-            id,
-            FuncId::Random
-              | FuncId::ClockTimestamp
-              | FuncId::UuidV4
-              | FuncId::UuidV7
-              | FuncId::GenRandomUuid
-              | FuncId::Sleep
-              | FuncId::Notify
-          );
-          if volatile_builtin {
-            return true;
-          }
-          if *id == FuncId::ExtFunc {
-            let known_non_volatile = self.plan.func_name(cur).is_some_and(|name| {
-              matches!(
-                name,
-                "hashtext"
-                  | "hashtextextended"
-                  | "format"
-                  | "format_type"
-                  | "quote_ident"
-                  | "quote_literal"
-                  | "pg_typeof"
-                  | "version"
-                  | "current_database"
-                  | "current_schema"
-                  | "current_schemas"
-                  | "current_user"
-                  | "session_user"
-                  | "current_role"
-                  | "current_tenant"
-                  | "current_setting"
-                  | "to_regclass"
-                  | "pg_encoding_to_char"
-              )
-            });
-            if !known_non_volatile {
-              return true;
-            }
-          }
-          if let Some(slice) = ir.arg_slice(arg_li.clone()) {
-            stack.extend_from_slice(slice);
-          }
-        }
-        ExprNode::Unary { arg, .. } | ExprNode::Not(arg) | ExprNode::Cast { arg, .. } => {
-          stack.push(*arg);
-        }
-        ExprNode::Binary { left, right, .. }
-        | ExprNode::And(left, right)
-        | ExprNode::Or(left, right)
-        | ExprNode::IsDistinct { left, right, .. }
-        | ExprNode::NullIf(left, right) => {
-          stack.push(*left);
-          stack.push(*right);
-        }
-        ExprNode::Case { when_li, default } => {
-          stack.push(*default);
-          if let Some(slice) = ir.arg_slice(when_li.clone()) {
-            stack.extend_from_slice(slice);
-          }
-        }
-        ExprNode::Coalesce(arg_li) => {
-          if let Some(slice) = ir.arg_slice(arg_li.clone()) {
-            stack.extend_from_slice(slice);
-          }
-        }
-        _ => {}
-      }
-    }
-    false
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    self.make_expr(
+      ExprNode::FuncCall { id, arg_li },
+      ExprTy {
+        sql_type: SqlType::Bool,
+        nullable,
+      },
+    )
   }
 
   fn collect_row_pair_li(

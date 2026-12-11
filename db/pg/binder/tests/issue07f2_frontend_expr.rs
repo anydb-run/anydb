@@ -346,17 +346,43 @@ fn quantified_arg_li_use_three_arguments() -> Result<(), Error> {
 }
 
 #[test]
-fn row_ord_cmp_guards_non_final_volatile_operands() -> Result<(), Error> {
-  assert!(bind("SELECT id FROM big WHERE (id, v) < (1, 2)").is_ok());
-  assert!(bind("SELECT id FROM big WHERE (id, random()) < (1, 0.5)").is_ok());
-  assert!(bind("SELECT id FROM big WHERE (hashtext('a'), id) < (1, 2)").is_ok());
-  assert!(matches!(
-    bind("SELECT id FROM big WHERE (random(), id) < (0.5, 2)"),
-    Err(Error::Unsupported(_))
-  ));
-  assert!(matches!(
-    bind("SELECT id FROM big WHERE (nextval('s'), id) < (1, 2)"),
-    Err(Error::Unsupported(_))
-  ));
+fn row_ord_cmp_binds_the_single_evaluation_operator() -> Result<(), Error> {
+  for (sql, want) in [
+    ("SELECT id FROM big WHERE (id, v) < (1, 2)", FuncId::RowLt),
+    ("SELECT id FROM big WHERE (id, v) <= (1, 2)", FuncId::RowLe),
+    ("SELECT id FROM big WHERE (id, v) > (1, 2)", FuncId::RowGt),
+    ("SELECT id FROM big WHERE (id, v) >= (1, 2)", FuncId::RowGe),
+    (
+      "SELECT id FROM big WHERE (id, random()) < (1, 0.5)",
+      FuncId::RowLt,
+    ),
+    (
+      "SELECT id FROM big WHERE (hashtext('a'), id) < (1, 2)",
+      FuncId::RowLt,
+    ),
+    (
+      "SELECT id FROM big WHERE (random(), id) < (0.5, 2)",
+      FuncId::RowLt,
+    ),
+    (
+      "SELECT id FROM big WHERE (nextval('s'), id) < (1, 2)",
+      FuncId::RowLt,
+    ),
+  ] {
+    let plan = bind(sql)?;
+    let (start, end) =
+      func_call(&plan, want).ok_or_else(|| Error::Internal("missing row operator"))?;
+    assert!(end > start, "row operator has no operands for {sql}");
+    assert_eq!(
+      (end - start) % 2,
+      0,
+      "row operator operands are not pairs for {sql}"
+    );
+  }
+  let plan = bind("SELECT id FROM big WHERE (id, v) < (1, 2)")?;
+  assert_eq!(
+    func_call(&plan, FuncId::RowLt).map(|(start, end)| end - start),
+    Some(4)
+  );
   Ok(())
 }

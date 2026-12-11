@@ -7,7 +7,7 @@
 use anydb_base::SqlType;
 use strum::EnumIter;
 
-use crate::ir::ExprNode;
+use crate::ir::{BinaryOp, ExprNode};
 
 /// Minimal signature of a built-in function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +265,13 @@ func_table! {
   Contains => "oracle_contains", [SqlType::Text, SqlType::Text], SqlType::Int4, true;
   Sleep => "sleep", [SqlType::Float8], SqlType::Void, false;
   Notify => "notify", [SqlType::Text, SqlType::Text], SqlType::Void, false;
+  // Lexicographic row comparison. Arguments are `(left_0, right_0, ...)`
+  // pairs; the kernel evaluates one pair at a time and stops at the first
+  // difference, so a volatile operand runs at most once.
+  RowLt => "__row_lt", [SqlType::AnyElement, SqlType::AnyElement], SqlType::Bool, true;
+  RowLe => "__row_le", [SqlType::AnyElement, SqlType::AnyElement], SqlType::Bool, true;
+  RowGt => "__row_gt", [SqlType::AnyElement, SqlType::AnyElement], SqlType::Bool, true;
+  RowGe => "__row_ge", [SqlType::AnyElement, SqlType::AnyElement], SqlType::Bool, true;
   ExtFunc => "__ext_func", [], SqlType::AnyElement, true;
 }
 
@@ -272,6 +279,17 @@ impl FuncId {
   /// Whether evaluation requires the engine session and virtual catalog context.
   pub const fn is_sys_func(self) -> bool {
     matches!(self, Self::ExtFunc)
+  }
+
+  /// Ordering operator of a lexicographic row comparison, if `self` is one.
+  pub const fn row_cmp_op(self) -> Option<BinaryOp> {
+    match self {
+      Self::RowLt => Some(BinaryOp::Lt),
+      Self::RowLe => Some(BinaryOp::Le),
+      Self::RowGt => Some(BinaryOp::Gt),
+      Self::RowGe => Some(BinaryOp::Ge),
+      _ => None,
+    }
   }
 
   /// Declared argument names used by named-notation calls.
