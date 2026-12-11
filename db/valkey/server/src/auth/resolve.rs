@@ -110,6 +110,14 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
         }
       },
       Err(err) => {
+        // Only a missing resident role may fall back to a runtime ACL
+        // document. A timeout, a storage fault, a cancellation, a disabled
+        // tenant or a disabled role must reach the caller unchanged.
+        if !matches!(err, Error::Base(BaseError::Auth))
+          || !self.runtime_role_missing(&effective, tenant_name, role_name)
+        {
+          return Err(err);
+        }
         let Some(record) = runtime else {
           return Err(err);
         };
@@ -133,6 +141,31 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
       nopass,
       verifier_li,
     })
+  }
+
+  /// Whether the login failure is an explicit missing resident role.
+  ///
+  /// The tenant must already be resident and loggable, and the requested role
+  /// must be absent from its snapshot; anything else is a real failure.
+  fn runtime_role_missing(
+    &self,
+    req: &EngineLoginReq<'_>,
+    tenant_name: &str,
+    role_name: &str,
+  ) -> bool {
+    let Some(meta) = self.tenant_meta_map.borrow().get(tenant_name).cloned() else {
+      return false;
+    };
+    if !meta.meta.enabled_engine_set.contains(EngineKind::Valkey)
+      || (meta.meta.require_tls && !req.is_tls)
+    {
+      return false;
+    }
+    let role_key = (
+      LocalHipStr::from(tenant_name.to_owned()),
+      LocalHipStr::from(role_name.to_owned()),
+    );
+    !self.role_id_map.borrow().contains_key(&role_key)
   }
 
   /// Loads and caches the authoritative metadata of one tenant.

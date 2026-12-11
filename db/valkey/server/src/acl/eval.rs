@@ -2,7 +2,7 @@
 
 use anydb_valkey_proto::{
   AclCatFlags, ChannelFlags, CmdArg, CmdFlags, CommandSpec, DbIdArgs, KeySpec, KeySpecFlags,
-  command_spec,
+  command_spec, command_spec_sub,
 };
 
 use super::{
@@ -86,9 +86,11 @@ impl AclPolicy {
     let invocation = Invocation {
       name,
       sub,
-      first_arg: arg_li.get(1).map(CmdArg::as_bytes),
+      first_arg: first_arg_of(arg_li, sub),
       categories: command_category_li(name, sub),
-      spec: command_spec(name),
+      spec: sub
+        .and_then(|sub| command_spec_sub(name, sub))
+        .or_else(|| command_spec(name)),
       arg_li,
       db_id,
     };
@@ -216,22 +218,40 @@ fn key_deny(
       continue;
     }
     let perm = key_perm(key_spec.flag);
-    if let Ok(Some(index_li)) = key_index_li(key_spec, arg_li) {
-      for idx in index_li {
-        let Some(arg) = arg_li.get(idx) else {
-          continue;
-        };
-        if !selector.allows_key_access(arg.as_bytes(), perm) {
-          return Some(Deny {
-            reason: DenyReason::Key,
-            arg_idx: idx,
-          });
+    match key_index_li(key_spec, arg_li) {
+      Ok(Some(index_li)) => {
+        for idx in index_li {
+          let Some(arg) = arg_li.get(idx) else {
+            continue;
+          };
+          if !selector.allows_key_access(arg.as_bytes(), perm) {
+            return Some(Deny {
+              reason: DenyReason::Key,
+              arg_idx: idx,
+            });
+          }
         }
       }
+      // A runtime-dependent key range is resolved by the same key walker the
+      // data path runs, so no second copy of the `JSON.*` rules lives here.
+      Ok(None) => {}
+      // A malformed count or out-of-range position fails closed.
+      Err(()) => {
+        return Some(Deny {
+          reason: DenyReason::Key,
+          arg_idx: 0,
+        });
+      }
     }
-    // A runtime-dependent key range is resolved by the legacy key walker.
   }
   None
+}
+
+/// First argument after the command name and its optional subcommand.
+fn first_arg_of<'a>(arg_li: &'a [CmdArg<'_>], sub: Option<&[u8]>) -> Option<&'a [u8]> {
+  arg_li
+    .get(1 + usize::from(sub.is_some()))
+    .map(CmdArg::as_bytes)
 }
 
 /// Channel-level denial of one selector.
@@ -284,7 +304,9 @@ pub(crate) fn key_perm(flag: KeySpecFlags) -> u8 {
   {
     perm |= PERM_WRITE;
   }
-  if perm == 0 { PERM_ALL } else { perm }
+  // A read-only spec such as `EXISTS` carries no read/write bit, so `0` keeps
+  // its literal meaning: any matching key pattern is enough.
+  perm
 }
 
 /// Parses a strict decimal database index.

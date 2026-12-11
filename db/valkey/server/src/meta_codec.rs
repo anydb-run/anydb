@@ -433,7 +433,9 @@ pub fn decode_acl_user(
   if !reader.is_empty() {
     return Err(Error::Protocol("trailing bytes in valkey ACL record"));
   }
-  let mut policy = AclPolicy::default();
+  // A user document always starts restrictive: a missing seed such as `-@all`
+  // must narrow the policy, never silently widen it to every command.
+  let mut policy = AclPolicy::restrictive();
   for clause in clause_li {
     policy.apply_clause_text(clause.as_bytes())?;
   }
@@ -500,10 +502,7 @@ pub(crate) fn decode_acl_role(tenant_name: &str, name: &str, raw: &[u8]) -> Resu
 
 /// Encoded ACL clauses that recreate one policy, root selector first.
 fn policy_clause_text_li(policy: &AclPolicy) -> Vec<String> {
-  let mut clause_li = Vec::new();
-  if let Some(root) = policy.root() {
-    clause_li.push(root.render());
-  }
+  let mut clause_li = vec![policy.root().render()];
   for extra in policy.extra_selector_text_li() {
     clause_li.push(format!("({extra})"));
   }

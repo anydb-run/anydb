@@ -52,8 +52,6 @@ pub(crate) fn apply_user_clause_li<L: TenantLoader, S: ConnLeaseStore>(
       record.role_name_li = resolve_role_li(auth, tenant_name, spec)?;
     } else if let Some(password) = clause.strip_prefix(b">") {
       add_verifier(record, AuthCredential::ValkeySha256(sha256(password)));
-    } else if let Some(password) = clause.strip_prefix(b"<<") {
-      remove_verifier(record, &AuthCredential::ValkeySha256(sha256(password)))?;
     } else if let Some(password) = clause.strip_prefix(b"<") {
       remove_verifier(record, &AuthCredential::ValkeySha256(sha256(password)))?;
     } else if let Some(digest) = clause.strip_prefix(b"#") {

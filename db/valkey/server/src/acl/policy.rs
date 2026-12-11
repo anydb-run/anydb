@@ -36,13 +36,23 @@ struct HostRule {
 
 /// Compiled ACL of one user or role.
 ///
-/// An empty policy allows every key, command, channel and peer, matching the
-/// resident role without persisted ACL rows. Once a selector exists, every
-/// dimension is evaluated against it, and the selectors are OR-ed together.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Every policy owns at least one root selector, so an empty selector list can
+/// never stand in for "allow everything" by accident. The initial full policy
+/// is `~* &* +@all alldbs`; a fresh runtime user starts from
+/// [`Self::restrictive`] instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AclPolicy {
   selector_li: Vec<AclSelector>,
   host_rule_li: Vec<HostRule>,
+}
+
+impl Default for AclPolicy {
+  fn default() -> Self {
+    Self {
+      selector_li: vec![AclSelector::default()],
+      host_rule_li: Vec::new(),
+    }
+  }
 }
 
 impl AclPolicy {
@@ -96,7 +106,7 @@ impl AclPolicy {
       return Err(Error::Protocol("ACL clause contains a control byte"));
     }
     if raw.eq_ignore_ascii_case(b"reset") {
-      *self = Self::default();
+      *self = Self::restrictive();
       return Ok(());
     }
     if let Some(rest) = strip_ascii_prefix_ignore_case(raw, b"!host:") {
@@ -110,12 +120,11 @@ impl AclPolicy {
       return self.push_selector_clause_text(inner);
     }
     if raw.eq_ignore_ascii_case(b"clearselectors") {
-      self
-        .selector_li
-        .truncate(1_usize.min(self.selector_li.len()));
+      // The root selector is invariant, so only the extra selectors vanish.
+      self.selector_li.truncate(1);
       return Ok(());
     }
-    self.ensure_root().apply_clause(raw)
+    self.root_mut().apply_clause(raw)
   }
 
   /// Applies one space-separated selector clause text.
@@ -152,6 +161,9 @@ impl AclPolicy {
 
   /// Appends one parenthesized selector built from whitespace-separated clauses.
   fn push_selector_clause_text(&mut self, inner: &[u8]) -> Result<()> {
+    // The root already exists by construction, so a leading `(...)` clause can
+    // never take over `selector_li[0]` and shadow `clearselectors`.
+    self.root_mut();
     let mut selector = AclSelector::restrictive();
     for clause in inner.split(|byte| byte.is_ascii_whitespace()) {
       if clause.is_empty() {
@@ -184,21 +196,19 @@ impl AclPolicy {
   /// Whether `key` is reachable with the requested permission bits.
   #[must_use]
   pub(crate) fn allows_key_access(&self, key: &[u8], required: u8) -> bool {
-    self.selector_li.is_empty()
-      || self
-        .selector_li
-        .iter()
-        .any(|selector| selector.allows_key_access(key, required))
+    self
+      .selector_li
+      .iter()
+      .any(|selector| selector.allows_key_access(key, required))
   }
 
   /// Whether every key is reachable with the requested permission bits.
   #[must_use]
   pub(crate) fn allows_all_keys(&self, required: u8) -> bool {
-    self.selector_li.is_empty()
-      || self
-        .selector_li
-        .iter()
-        .any(|selector| selector.allows_all_keys(required))
+    self
+      .selector_li
+      .iter()
+      .any(|selector| selector.allows_all_keys(required))
   }
 
   /// Whether `name` is runnable under this policy.
@@ -221,9 +231,6 @@ impl AclPolicy {
     sub: Option<&[u8]>,
     first_arg: Option<&[u8]>,
   ) -> bool {
-    if self.selector_li.is_empty() {
-      return true;
-    }
     let category_li = super::category::command_category_li(name, sub);
     self
       .selector_li
@@ -257,17 +264,16 @@ impl AclPolicy {
   /// Whether logical database `db_id` is reachable under this policy.
   #[must_use]
   pub fn allows_db(&self, db_id: u64) -> bool {
-    self.selector_li.is_empty()
-      || self
-        .selector_li
-        .iter()
-        .any(|selector| selector.allows_db(db_id))
+    self
+      .selector_li
+      .iter()
+      .any(|selector| selector.allows_db(db_id))
   }
 
   /// Whether every logical database is reachable under this policy.
   #[must_use]
   pub fn allows_all_dbs(&self) -> bool {
-    self.selector_li.is_empty() || self.selector_li.iter().any(AclSelector::allows_all_dbs)
+    self.selector_li.iter().any(AclSelector::allows_all_dbs)
   }
 
   /// Whether Pub/Sub `channel` is reachable under this policy.
@@ -279,54 +285,46 @@ impl AclPolicy {
   /// Whether `channel` is reachable, matching patterns literally.
   #[must_use]
   pub(crate) fn allows_channel_pattern(&self, channel: &[u8], is_pattern: bool) -> bool {
-    self.selector_li.is_empty()
-      || self
-        .selector_li
-        .iter()
-        .any(|selector| selector.allows_channel(channel, is_pattern))
+    self
+      .selector_li
+      .iter()
+      .any(|selector| selector.allows_channel(channel, is_pattern))
   }
 
   /// Whether the policy restricts any dimension.
   #[must_use]
   pub fn is_unrestricted(&self) -> bool {
-    self.host_rule_li.is_empty()
-      && (self.selector_li.is_empty() || self.selector_li.iter().any(AclSelector::is_unrestricted))
+    self.host_rule_li.is_empty() && self.selector_li.iter().any(AclSelector::is_unrestricted)
   }
 
-  /// Root selector, when one was ever created.
+  /// Root selector, always present by construction.
   #[must_use]
-  pub(crate) fn root(&self) -> Option<&AclSelector> {
-    self.selector_li.first()
+  pub(crate) fn root(&self) -> &AclSelector {
+    &self.selector_li[0]
   }
 
   /// Channel pattern strings formatted in ACL notation.
   #[must_use]
   pub(crate) fn channel_pattern_li(&self) -> Vec<String> {
-    self
-      .root()
-      .map_or_else(|| vec![String::from("&*")], AclSelector::channel_pattern_li)
+    self.root().channel_pattern_li()
   }
 
   /// Key pattern strings formatted in ACL notation.
   #[must_use]
   pub(crate) fn key_pattern_li(&self) -> Vec<String> {
-    self
-      .root()
-      .map_or_else(|| vec![String::from("~*")], AclSelector::key_pattern_li)
+    self.root().key_pattern_li()
   }
 
   /// Command and category rules formatted as one space-separated ACL clause string.
   #[must_use]
   pub(crate) fn command_rule_str(&self) -> String {
-    self
-      .root()
-      .map_or_else(|| String::from("+@all"), AclSelector::command_rule_str)
+    self.root().command_rule_str()
   }
 
   /// Database clause of the root selector.
   #[must_use]
   pub(crate) fn db_clause(&self) -> Option<String> {
-    self.root().and_then(AclSelector::db_clause)
+    self.root().db_clause()
   }
 
   /// Extra selectors in parenthesized ACL notation.
@@ -365,16 +363,12 @@ impl AclPolicy {
   pub(crate) fn render_role(&self, name: &str) -> String {
     let mut text = String::from("role ");
     text.push_str(name);
-    if let Some(root) = self.root() {
-      text.push(' ');
-      text.push_str(&root.render());
-      for selector in self.selector_li.iter().skip(1) {
-        text.push_str(" (");
-        text.push_str(&selector.render());
-        text.push(')');
-      }
-    } else {
-      text.push_str(" resetkeys resetchannels -@all");
+    text.push(' ');
+    text.push_str(&self.root().render());
+    for selector in self.selector_li.iter().skip(1) {
+      text.push_str(" (");
+      text.push_str(&selector.render());
+      text.push(')');
     }
     text
   }
@@ -407,16 +401,12 @@ impl AclPolicy {
         text.push_str(&hex_lower(digest));
       }
     }
-    if let Some(root) = self.root() {
-      text.push(' ');
-      text.push_str(&root.render());
-      for selector in self.selector_li.iter().skip(1) {
-        text.push_str(" (");
-        text.push_str(&selector.render());
-        text.push(')');
-      }
-    } else {
-      text.push_str(" ~* &* +@all");
+    text.push(' ');
+    text.push_str(&self.root().render());
+    for selector in self.selector_li.iter().skip(1) {
+      text.push_str(" (");
+      text.push_str(&selector.render());
+      text.push(')');
     }
     if !role_name_li.is_empty() {
       let mut sep = " role=";
@@ -473,7 +463,7 @@ impl AclPolicy {
     record_li
   }
 
-  fn ensure_root(&mut self) -> &mut AclSelector {
+  fn root_mut(&mut self) -> &mut AclSelector {
     if self.selector_li.is_empty() {
       self.selector_li.push(AclSelector::root());
     }

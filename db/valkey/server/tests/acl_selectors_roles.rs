@@ -5,9 +5,14 @@ mod support;
 
 use anydb_base::{AuthCredential, TenantId};
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{AclPolicy, SessionControl, ValkeySession, sha256};
+use anydb_valkey_server::{
+  AclPolicy, AclUserRecord, SessionControl, ValkeySession,
+  meta_codec::{decode_acl_user, encode_acl_user},
+  sha256,
+};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
+use hipstr::LocalHipStr;
 use support::{
   block_on,
   snapshot::{MockServer, auth, server_from},
@@ -322,7 +327,7 @@ fn multi_password_hash_add_and_remove() {
   let mut accepted = user(&server, "multi", "pw2", 5);
   assert_eq!(run(&server, &mut accepted, &["PING"]).0, b"+PONG\r\n");
 
-  set_user(&server, &mut admin, "multi", &["<<pw2"]);
+  set_user(&server, &mut admin, "multi", &["<pw2"]);
   let mut rejected = session(6);
   let (out, _) = run(&server, &mut rejected, &["AUTH", "multi@acme", "pw2"]);
   assert!(text(&out).starts_with("-WRONGPASS"), "{}", text(&out));
@@ -401,6 +406,193 @@ fn invalid_cidr_is_rejected_when_the_clause_is_set() {
   let mut policy = AclPolicy::default();
   assert!(policy.apply_clause(b"host:10.0.0.0/999").is_err());
   assert!(policy.apply_clause(b"!host:10.0.0.0/8").is_ok());
+}
+
+#[test]
+fn new_runtime_user_without_reset_starts_least_privilege() {
+  let auth = auth(&[]);
+  auth
+    .set_user("acme", "fresh", &[b"on".to_vec(), b">pw".to_vec()])
+    .expect("set fresh user");
+  let record = auth.user("acme", "fresh").expect("runtime user");
+  assert!(record.enabled);
+  assert!(!record.policy.allows_command(b"GET"));
+  assert!(!record.policy.allows_key(b"k:1"));
+  assert!(!record.policy.allows_channel(b"chan"));
+  assert!(record.policy.allows_db(0));
+  assert!(record.policy.allows_db(1_000_000));
+  assert!(!record.policy.is_unrestricted());
+}
+
+#[test]
+fn reset_clause_returns_to_the_restrictive_policy() {
+  let mut policy = AclPolicy::default();
+  assert!(policy.allows_command(b"GET"));
+  assert!(policy.allows_channel(b"chan"));
+  policy.apply_clause(b"reset").expect("reset");
+  assert!(!policy.allows_command(b"GET"));
+  assert!(!policy.allows_key(b"k:1"));
+  assert!(!policy.allows_channel(b"chan"));
+  assert!(policy.allows_db(0));
+  let line = policy.render("u", true);
+  assert!(line.contains("resetkeys"), "{line}");
+  assert!(line.contains("resetchannels"), "{line}");
+  assert!(line.contains("-@all"), "{line}");
+}
+
+#[test]
+fn restrictive_user_document_round_trip_never_widens_commands() {
+  let mut policy = AclPolicy::default();
+  policy.apply_clause(b"reset").expect("reset");
+  policy.apply_clause(b"-@all").expect("-@all");
+  policy.apply_clause(b"-get").expect("-get");
+  let record = AclUserRecord {
+    tenant_name: LocalHipStr::from("acme"),
+    name: LocalHipStr::from("u"),
+    enabled: true,
+    nopass: false,
+    pass_reset: false,
+    verifier_li: Vec::new(),
+    role_id: RoleId::new(42),
+    role_name_li: Vec::new(),
+    policy: policy.clone(),
+  };
+  let raw = encode_acl_user(TenantId::new(1), &record).expect("encode acl user");
+  let decoded = decode_acl_user(TenantId::new(1), "acme", "u", &raw).expect("decode acl user");
+  assert!(!decoded.policy.allows_command(b"GET"));
+  assert!(!decoded.policy.allows_command(b"SET"));
+  assert!(!decoded.policy.allows_key(b"k:1"));
+  assert!(!decoded.policy.allows_channel(b"chan"));
+
+  let record_li = policy.record_li(TenantId::new(1), RoleId::new(42), &AuthCredential::None);
+  let restored = AclPolicy::try_from_record_li(&record_li).expect("record roundtrip");
+  assert!(!restored.allows_command(b"SET"));
+  assert!(!restored.allows_key(b"k:1"));
+}
+
+#[test]
+fn clearselectors_keeps_the_root_selector() {
+  let mut policy = AclPolicy::default();
+  policy.apply_clause(b"reset").expect("reset");
+  policy.apply_clause(b"(+get ~a*)").expect("extra selector");
+  assert!(policy.allows_command(b"GET"));
+  assert!(policy.allows_key(b"a1"));
+
+  policy.apply_clause(b"clearselectors").expect("clear");
+  assert!(!policy.allows_command(b"GET"));
+  assert!(!policy.allows_key(b"a1"));
+
+  policy.apply_clause(b"+set").expect("root clause");
+  assert!(policy.allows_command(b"SET"));
+  assert!(!policy.allows_command(b"GET"));
+  assert!(!policy.allows_key(b"a1"));
+}
+
+#[test]
+fn read_only_commands_accept_a_read_permission_key_rule() {
+  let server = server_from(auth(&["%R~*", "+@all"]));
+  let mut read = user(&server, "alice", "secret", 2);
+  for arg_li in [&["EXISTS", "k"][..], &["TTL", "k"][..], &["TYPE", "k"][..]] {
+    let (out, _) = run(&server, &mut read, arg_li);
+    assert!(
+      !text(&out).starts_with("-NOPERM"),
+      "{arg_li:?} must pass a %R rule, got {}",
+      text(&out)
+    );
+  }
+  let (out, _) = run(&server, &mut read, &["SET", "k", "v"]);
+  assert!(text(&out).starts_with("-NOPERM"), "{}", text(&out));
+}
+
+#[test]
+fn duplicate_key_patterns_merge_read_and_write_bits() {
+  let server = server_from(auth(&["%R~k*", "%W~k*", "+@all"]));
+  let mut write = user(&server, "alice", "secret", 2);
+  let (out, _) = run(&server, &mut write, &["INCR", "k1"]);
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run(&server, &mut write, &["GET", "k1"]);
+  assert_eq!(out, b"$1\r\n1\r\n");
+  let (out, _) = run(&server, &mut write, &["INCR", "other:1"]);
+  assert!(text(&out).starts_with("-NOPERM"), "{}", text(&out));
+}
+
+#[test]
+fn later_command_deny_revokes_the_first_argument_rule() {
+  let server = server_from(auth(&[]));
+  let mut admin = admin(&server);
+  set_user(
+    &server,
+    &mut admin,
+    "fa_on",
+    &["reset", "on", ">pw", "allkeys", "nocommands", "+set|foo"],
+  );
+  let mut allowed = user(&server, "fa_on", "pw", 2);
+  assert_eq!(
+    run(&server, &mut allowed, &["SET", "foo", "v"]).0,
+    b"+OK\r\n"
+  );
+  assert!(text(&run(&server, &mut allowed, &["SET", "bar", "v"]).0).starts_with("-NOPERM"));
+
+  set_user(
+    &server,
+    &mut admin,
+    "fa_off",
+    &[
+      "reset",
+      "on",
+      ">pw",
+      "allkeys",
+      "nocommands",
+      "+set|foo",
+      "-set",
+    ],
+  );
+  let mut denied = user(&server, "fa_off", "pw", 3);
+  let (out, _) = run(&server, &mut denied, &["SET", "foo", "v"]);
+  assert!(text(&out).starts_with("-NOPERM"), "{}", text(&out));
+}
+
+#[test]
+fn password_starting_with_less_than_is_added_and_removed() {
+  let server = server_from(auth(&[]));
+  let mut admin = admin(&server);
+  set_user(
+    &server,
+    &mut admin,
+    "lt",
+    &["reset", "on", "><secret", "~k:*", "+@all"],
+  );
+  let mut lt = user(&server, "lt", "<secret", 2);
+  assert_eq!(run(&server, &mut lt, &["PING"]).0, b"+PONG\r\n");
+
+  set_user(&server, &mut admin, "lt", &["<<secret"]);
+  let mut rejected = session(3);
+  let (out, _) = run(&server, &mut rejected, &["AUTH", "lt@acme", "<secret"]);
+  assert!(text(&out).starts_with("-WRONGPASS"), "{}", text(&out));
+}
+
+#[test]
+fn malformed_parentheses_and_cidr_prefix_are_rejected() {
+  let server = server_from(auth(&[]));
+  let mut admin = admin(&server);
+  for clause in ["((+get))", ")", "(+get"] {
+    let (out, _) = run(
+      &server,
+      &mut admin,
+      &["ACL", "SETUSER", "paren", "on", ">pw", clause],
+    );
+    assert!(
+      text(&out).starts_with("-ERR"),
+      "{clause:?} must be rejected, got {}",
+      text(&out)
+    );
+  }
+
+  let mut policy = AclPolicy::default();
+  assert!(policy.apply_clause(b"host:10.0.0.0/+24").is_err());
+  assert!(policy.apply_clause(b"host:10.0.0.0/ 24").is_err());
+  assert!(policy.apply_clause(b"~!foo").is_ok());
+  assert!(policy.allows_key(b"!foo"));
 }
 
 #[test]

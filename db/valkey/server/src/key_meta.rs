@@ -5,7 +5,9 @@
 
 use core::str::from_utf8;
 
-use anydb_valkey_proto::{AclCatFlags, CmdArg, KeyBeginSearch, KeyFind, KeySpec, command_spec};
+use anydb_valkey_proto::{
+  AclCatFlags, CmdArg, KeyBeginSearch, KeyFind, KeySpec, KeySpecFlags, command_spec,
+};
 
 use crate::acl::{AclPolicy, PERM_ALL, command_category_li, key_perm};
 
@@ -34,6 +36,10 @@ fn spec_keys_allowed(
   arg_li: &[CmdArg<'_>],
 ) -> Option<bool> {
   for key_spec in key_spec_li {
+    // `NOT_KEY` marks an argument that resembles a key but is not one.
+    if key_spec.flag.contains(KeySpecFlags::NOT_KEY) {
+      continue;
+    }
     match key_index_li(key_spec, arg_li) {
       Ok(Some(index_li)) => {
         let perm = key_perm(key_spec.flag);
@@ -145,16 +151,21 @@ fn range_index_li(
     arg_cnt.checked_sub(usize::try_from(last_key.unsigned_abs()).ok()?)?
   };
   let last = last.min(arg_cnt.saturating_sub(1));
+  // `limit` stops after 1/limit of the remaining arguments.
+  let cap = if limit > 1 {
+    Some(arg_cnt.saturating_sub(start) / usize::try_from(limit).ok()?)
+  } else {
+    None
+  };
+  if cap == Some(0) {
+    return Some(Vec::new());
+  }
   let mut index_li = Vec::new();
   let mut idx = start;
   while idx <= last {
     index_li.push(idx);
-    if limit > 1 {
-      // `limit` stops after 1/limit of the remaining arguments.
-      let cap = arg_cnt.saturating_sub(start) / usize::try_from(limit).ok()?;
-      if index_li.len() >= cap {
-        break;
-      }
+    if cap.is_some_and(|cap| index_li.len() >= cap) {
+      break;
     }
     idx = idx.checked_add(step)?;
   }

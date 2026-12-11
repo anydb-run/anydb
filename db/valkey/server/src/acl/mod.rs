@@ -31,39 +31,69 @@ use crate::error::{Error, Result};
 /// Merges parenthesized selector arguments spread across several clauses.
 ///
 /// A selector definition may arrive either as one argument or as several
-/// arguments with an opening `(` and a closing `)`. An unmatched opening
-/// parenthesis is rejected before any clause is applied.
+/// arguments with an opening `(` and a closing `)`. Nested parentheses, an
+/// orphan closing parenthesis and an unbalanced single argument are rejected
+/// before any clause is applied.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Protocol`] when an opening parenthesis is never closed.
+/// Returns [`Error::Protocol`] for any unbalanced parenthesis.
 pub(crate) fn merge_selector_argument_li(clause_li: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
   let mut merged_li = Vec::with_capacity(clause_li.len());
   let mut open: Option<Vec<u8>> = None;
   for clause in clause_li {
-    match open.take() {
-      Some(mut selector) => {
-        selector.push(b' ');
-        selector.extend_from_slice(clause);
-        if clause.last() == Some(&b')') {
-          merged_li.push(selector);
-        } else {
-          open = Some(selector);
-        }
+    if let Some(mut selector) = open.take() {
+      if clause.contains(&b'(') {
+        return Err(Error::Protocol("nested parenthesis in ACL selector"));
       }
-      None => {
-        if clause.first() == Some(&b'(') && clause.last() != Some(&b')') {
-          open = Some(clause.clone());
-        } else {
-          merged_li.push(clause.clone());
-        }
+      selector.push(b' ');
+      selector.extend_from_slice(clause);
+      match clause.iter().position(|byte| *byte == b')') {
+        Some(idx) if idx + 1 == clause.len() => merged_li.push(selector),
+        Some(_) => return Err(Error::Protocol("unbalanced parenthesis in ACL selector")),
+        None => open = Some(selector),
       }
+      continue;
     }
+    if clause.first() == Some(&b'(') {
+      let inner = clause.get(1..).unwrap_or(&[]);
+      if inner.contains(&b'(') {
+        return Err(Error::Protocol("nested parenthesis in ACL selector"));
+      }
+      match inner.iter().position(|byte| *byte == b')') {
+        Some(idx) if idx + 1 == inner.len() => merged_li.push(clause.clone()),
+        Some(_) => return Err(Error::Protocol("unbalanced parenthesis in ACL selector")),
+        None => open = Some(clause.clone()),
+      }
+      continue;
+    }
+    if !parenthesis_balanced(clause) {
+      return Err(Error::Protocol("unbalanced parenthesis in ACL selector"));
+    }
+    merged_li.push(clause.clone());
   }
   if open.is_some() {
     return Err(Error::Protocol("unmatched parenthesis in ACL selector"));
   }
   Ok(merged_li)
+}
+
+/// Whether one standalone argument carries a balanced parenthesis pair.
+fn parenthesis_balanced(clause: &[u8]) -> bool {
+  let mut depth = 0_i32;
+  for byte in clause {
+    match byte {
+      b'(' => depth += 1,
+      b')' => {
+        depth -= 1;
+        if depth < 0 {
+          return false;
+        }
+      }
+      _ => {}
+    }
+  }
+  depth == 0
 }
 
 /// Validates one role name and returns its printable form.
