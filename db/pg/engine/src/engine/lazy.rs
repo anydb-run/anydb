@@ -172,7 +172,7 @@ impl<B: KvClient> EngineCtx<B> {
       self.finish_missing_db(tenant_id, db_id, start_inv_gen, read_ts);
       return Ok(false);
     };
-    self.apply_loaded_db(tenant_id, db_id, loaded, start_inv_gen);
+    self.apply_loaded_db(tenant_id, db_id, loaded, start_inv_gen)?;
     Ok(true)
   }
 
@@ -230,24 +230,24 @@ impl<B: KvClient> EngineCtx<B> {
     db_id: DatabaseId,
     loaded: LoadedDb,
     start_inv_gen: u64,
-  ) {
+  ) -> Result<()> {
     {
       let state = self.db_state.borrow();
       let Some(entry) = state.get(&(tenant_id, db_id)) else {
         // A drop evicted the scope while the snapshot was in flight.
-        return;
+        return Ok(());
       };
       if entry
         .applied_inv_gen
         .is_some_and(|applied| start_inv_gen < applied)
       {
         // A newer generation already published its own snapshot first.
-        return;
+        return Ok(());
       }
       if entry.applied_inv_gen == Some(start_inv_gen) && loaded.read_ts <= entry.exist_ts {
         // Another load of the same generation published a snapshot at least as
         // new as this one; this older concurrent result must not roll it back.
-        return;
+        return Ok(());
       }
       if entry
         .evicted_inv_gen
@@ -255,7 +255,7 @@ impl<B: KvClient> EngineCtx<B> {
         && (entry.dropped_ts == Tso::ZERO || loaded.read_ts <= entry.dropped_ts)
       {
         // A drop at or after this snapshot's read TSO evicted the scope; block resurrection.
-        return;
+        return Ok(());
       }
     }
     let old_table_id_li: Vec<u64> = self
@@ -313,13 +313,16 @@ impl<B: KvClient> EngineCtx<B> {
     }
     {
       let mut reg = self.plugin_reg.borrow_mut();
-      self.plugin_host.restore_db_ext_li(
-        tenant_id,
-        db_id,
-        &loaded.extension_li,
-        &loaded.c_func_li,
-        &mut reg,
-      );
+      self
+        .plugin_host
+        .restore_db_ext_li(
+          tenant_id,
+          db_id,
+          &loaded.extension_li,
+          &loaded.c_func_li,
+          &mut reg,
+        )
+        .map_err(|err| Error::Session(err.message.to_string()))?;
     }
     if !changed_seq_li.is_empty() {
       // A changed or removed sequence must not serve a stale cached window or
@@ -343,6 +346,7 @@ impl<B: KvClient> EngineCtx<B> {
       entry.dropped_ts = Tso::ZERO;
     }
     entry.loaded = entry.inv_gen == start_inv_gen;
+    Ok(())
   }
 
   /// Sequences of the resident scope that were removed or whose spec changed.
@@ -473,7 +477,7 @@ impl<B: KvClient> EngineCtx<B> {
       let mut reg = self.plugin_reg.borrow_mut();
       self
         .plugin_host
-        .restore_db_ext_li(tenant_id, db_id, &[], &[], &mut reg);
+        .clear_db_ext_scope(tenant_id, db_id, &mut reg);
     }
     self.auto_id.0.invalidate_db(tenant_id.get(), db_id.get());
     let _ = self.sys_id.invalidate_db(tenant_id.get(), db_id.get());

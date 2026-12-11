@@ -90,7 +90,8 @@ pub(super) async fn exec_alter_view<B: KvClient>(
       let action_sql = action.span.slice(sql);
       match backing {
         Some(table_id) => {
-          exec_owner_to_validated(engine, auth, action_sql, Some(table_id), budget).await?;
+          exec_owner_to_validated(engine, auth, action_sql, search_li, Some(table_id), budget)
+            .await?;
         }
         None => {
           exec_owner_to_schema_owned(engine, auth, action_sql, schema_id, &view_name, budget)
@@ -479,8 +480,7 @@ pub(super) fn remap_index_for_child(
     .map(|pid| map_parent_col_id(parent, child, pid))
     .collect();
   // Binary expression payloads address columns by parent slot, so a child
-  // descriptor needs the slots rewritten to its own column layout. Legacy SQL
-  // text predicates are layout independent and stay untouched.
+  // descriptor needs the slots rewritten to its own column layout.
   if let Some(raw) = &index.expr_raw
     && let Some(remapped) = remap_expr_raw(parent, child, raw)
   {

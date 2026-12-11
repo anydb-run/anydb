@@ -730,6 +730,6 @@ mod txn;
 
 pub(crate) use self::{
   plugin::reconcile_plugin_undo,
-  sql_type::{resolve_drop_arg_type, resolve_type_and_elem},
+  sql_type::{resolve_drop_arg_type, resolve_exact_type_and_elem, resolve_type_and_elem},
   text::clean_ident,
 };

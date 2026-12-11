@@ -8,7 +8,10 @@ use std::{error, rc::Rc};
 use anydb_base::{DatabaseId, RoleScope, TenantId, TimeoutBudget};
 use anydb_ddl::{GcQueue, physical_range_li};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
+use anydb_pg_engine::{
+  EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID,
+  own_output,
+};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -117,7 +120,7 @@ fn matview_full_concurrent_schema_and_with_no_data() -> TestResult {
     let backing_id_0 = engine
       .dir
       .borrow()
-      .view(tenant_id, db_id, "mv_empty")
+      .view_in(tenant_id, db_id, DEFAULT_SCHEMA_ID, "mv_empty")
       .and_then(|v| v.backing_table)
       .ok_or("missing backing table")?;
     let old_phys_0 = engine
@@ -169,7 +172,7 @@ fn matview_full_concurrent_schema_and_with_no_data() -> TestResult {
     let epoch_before = engine
       .dir
       .borrow()
-      .view(tenant_id, db_id, "mv_empty")
+      .view_in(tenant_id, db_id, DEFAULT_SCHEMA_ID, "mv_empty")
       .ok_or("missing view")?
       .refresh_epoch;
 
@@ -192,7 +195,7 @@ fn matview_full_concurrent_schema_and_with_no_data() -> TestResult {
     let view_after = engine
       .dir
       .borrow()
-      .view(tenant_id, db_id, "mv_empty")
+      .view_in(tenant_id, db_id, DEFAULT_SCHEMA_ID, "mv_empty")
       .cloned()
       .ok_or("missing view")?;
     assert!(view_after.refresh_epoch > epoch_before);
@@ -254,7 +257,7 @@ fn matview_refresh_is_atomic_and_preserves_gin() -> TestResult {
     let before = engine
       .dir
       .borrow()
-      .view(tenant_id, db_id, "mv_fts")
+      .view_in(tenant_id, db_id, DEFAULT_SCHEMA_ID, "mv_fts")
       .cloned()
       .ok_or("missing mv_fts")?;
     assert!(before.populated);
@@ -266,7 +269,7 @@ fn matview_refresh_is_atomic_and_preserves_gin() -> TestResult {
     let refreshed = engine
       .dir
       .borrow()
-      .view(tenant_id, db_id, "mv_fts")
+      .view_in(tenant_id, db_id, DEFAULT_SCHEMA_ID, "mv_fts")
       .cloned()
       .ok_or("missing mv_fts")?;
     assert!(refreshed.populated);
@@ -283,7 +286,7 @@ fn matview_refresh_is_atomic_and_preserves_gin() -> TestResult {
     let emptied = engine
       .dir
       .borrow()
-      .view(tenant_id, db_id, "mv_fts")
+      .view_in(tenant_id, db_id, DEFAULT_SCHEMA_ID, "mv_fts")
       .cloned()
       .ok_or("missing mv_fts")?;
     assert!(!emptied.populated);

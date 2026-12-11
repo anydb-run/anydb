@@ -146,7 +146,12 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
       auth.db_id,
     ))))
   });
-  let plugin_txn = plugin_txn.or(statement_txn.as_ref());
+  let Some(plugin_txn) = plugin_txn.or(statement_txn.as_ref()) else {
+    return Err(pg_error(
+      SQLSTATE_INTERNAL_ERROR,
+      "extension install transaction is missing",
+    ));
+  };
   let result: PgResult<()> = async {
     let prepared = engine
       .plugin_host
@@ -168,7 +173,7 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
         PluginDdl {
           engine,
           auth,
-          txn: plugin_txn,
+          txn: Some(plugin_txn),
           budget,
         },
         txn,
@@ -178,23 +183,14 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
       )
       .await?;
     }
-    // Register script types before persisting so every later failure can undo
-    // them through the transaction delta or the local fallback delta.
-    let (type_name_li, mut local_delta) = if needs_script {
-      register_script_type_li(engine, scope, plugin_txn, &prepared.stmt_li)
+    // Register script types before persisting so a later failure rolls them
+    // back through the statement transaction log.
+    let type_name_li = if needs_script {
+      register_script_type_li(engine, scope, Some(plugin_txn), &prepared.stmt_li).0
     } else {
-      (Vec::new(), PluginDelta::new(scope))
+      Vec::new()
     };
-    if let Err(err) = persist_extension_record(engine, auth, &pext, plugin_txn, budget).await {
-      if plugin_txn.is_none() {
-        let undo_li = local_delta.take_all();
-        engine
-          .plugin_reg
-          .borrow_mut()
-          .apply_undo_li_in(scope, undo_li);
-      }
-      return Err(err);
-    }
+    persist_extension_record(engine, auth, &pext, Some(plugin_txn), budget).await?;
     if needs_script {
       let ext = InstalledExtension {
         oid: 0,
@@ -212,37 +208,7 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
         index_am_li: Vec::new(),
         require_li: Vec::new(),
       };
-      if let Err(err) = record_installed_scope(engine, auth, ext, plugin_txn) {
-        if plugin_txn.is_none() {
-          let undo_li = local_delta.take_all();
-          engine
-            .plugin_reg
-            .borrow_mut()
-            .apply_undo_li_in(scope, undo_li);
-          if let Some((schema_id, object_id)) =
-            engine
-              .plugin_host
-              .ext_meta_of(auth.tenant_id, auth.db_id, name)
-          {
-            let _ = catalog_store::delete_ext_row(
-              &engine.catalog,
-              auth.tenant_id,
-              auth.db_id,
-              schema_id,
-              object_id,
-              budget,
-            )
-            .await;
-            let _ = engine
-              .plugin_host
-              .take_ext_meta(auth.tenant_id, auth.db_id, name);
-            let _ = engine
-              .plugin_host
-              .take_ext_record(auth.tenant_id, auth.db_id, name);
-          }
-        }
-        return Err(err);
-      }
+      record_installed_scope(engine, auth, ext, Some(plugin_txn))?;
     }
     Ok(())
   }
@@ -250,7 +216,7 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
   if result.is_err()
     && let Some(state_rc) = &statement_txn
   {
-    rollback_statement_plugin_txn(engine, state_rc, budget).await;
+    rollback_statement_plugin_txn(engine, state_rc, budget).await?;
   }
   result
 }

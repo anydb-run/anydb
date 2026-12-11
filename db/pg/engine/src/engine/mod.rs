@@ -83,7 +83,7 @@ use crate::{
   plugin_host::EmbedPluginHost,
   repl::EmbedReplBackend,
   sql::EmbedTable,
-  tier2::{GinEntrySnapshot, HnswEntrySnapshot, PartEntrySnapshot, SqlRoutine, Tier2State},
+  tier2::{PartEntrySnapshot, SqlRoutine, Tier2State},
 };
 
 /// Lease lifetime granted to one advisory-lock holder, in milliseconds.

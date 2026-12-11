@@ -51,12 +51,12 @@ pub(crate) async fn revert_plugin_undo<B: KvClient>(
   scope: PluginScope,
   op_li: Vec<DbUndoOp>,
   budget: TimeoutBudget,
-) {
+) -> anydb_pg_proto::PgResult<()> {
   let mut db_li = Vec::new();
   for op in &op_li {
     apply_undo_one(engine, scope, op, &mut db_li);
   }
-  reconcile_plugin_undo(engine, &db_li, budget).await;
+  reconcile_plugin_undo(engine, &db_li, budget).await
 }
 
 /// Reverts one unified plugin undo list without awaiting catalog cleanup.

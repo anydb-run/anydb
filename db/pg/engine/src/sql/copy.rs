@@ -186,7 +186,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     }
     self.gin_discard();
     self.notify_buf.rollback();
-    self.finish_plugin_txn(false, budget).await;
+    if let Err(rollback_err) = self.finish_plugin_txn(false, budget).await {
+      log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
+    }
     self.release_xact_advisory().await;
   }
 }

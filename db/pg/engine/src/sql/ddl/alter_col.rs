@@ -216,40 +216,19 @@ pub(super) async fn exec_add_column_online<B: KvClient>(
   Ok(())
 }
 
-/// Persists `embed.meta` plus its dialect extensions through `DdlExecutor` CAS,
-/// optionally filtering dropped GIN/HNSW index snapshots before in-memory eviction.
-pub(super) async fn flush_alter_table_ext_filtered<B: KvClient>(
+/// Persists `embed.meta` plus its dialect extensions through `DdlExecutor` CAS.
+pub(super) async fn flush_alter_table_ext<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   embed: &mut EmbedTable,
-  drop_ext_li: &[(String, bool)],
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let tid = embed.meta.table_id.get();
   let part_entry = engine
     .tier2
     .part_snapshot_for_table(auth.tenant_id, auth.db_id, tid);
-  let mut gin_li = engine.tier2.gin_snapshot_li_for_table(tid);
-  let mut hnsw_li = engine.tier2.hnsw_snapshot_li_for_table(tid);
-  if !drop_ext_li.is_empty() {
-    gin_li.retain(|item| {
-      !drop_ext_li
-        .iter()
-        .any(|(name, is_gin)| *is_gin && item.index_name.eq_ignore_ascii_case(name))
-    });
-    hnsw_li.retain(|item| {
-      !drop_ext_li
-        .iter()
-        .any(|(name, is_gin)| !*is_gin && item.index_name.eq_ignore_ascii_case(name))
-    });
-  }
-  let ext_li = catalog_store::encode_table_ext(
-    embed.identity_col,
-    &embed.fk_li,
-    part_entry.as_ref(),
-    &gin_li,
-    &hnsw_li,
-  );
+  let ext_li =
+    catalog_store::encode_table_ext(embed.identity_col, &embed.fk_li, part_entry.as_ref());
   let executor = engine
     .ddl_executor()
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
@@ -266,14 +245,4 @@ pub(super) async fn flush_alter_table_ext_filtered<B: KvClient>(
   ));
   engine.table_store.borrow_mut().remove(&embed.meta.table_id);
   Ok(())
-}
-
-/// Persists `embed.meta` and all currently registered extensions through `DdlExecutor`.
-pub(super) async fn flush_alter_table_ext<B: KvClient>(
-  engine: &EngineCtx<B>,
-  auth: &SessionIdentity,
-  embed: &mut EmbedTable,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
-  flush_alter_table_ext_filtered(engine, auth, embed, &[], budget).await
 }

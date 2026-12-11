@@ -9,7 +9,7 @@ use super::{
   context::{DdlCtx, SCAN_LIMIT, node_list_part_li, resolve_object_schema},
   index_build::{
     backfill_one_index_entry, compile_index_spec, extract_index_col_name, gin_text_col,
-    index_row_from_val_li, new_kv_hnsw, ordered_parent_val_li, register_gin_index,
+    index_row_from_val_li, ordered_parent_val_li, register_gin_index,
   },
   index_exec::{IndexExecReq, run_index_exec},
   index_expr::compile_index_expr_bytes,
@@ -272,41 +272,50 @@ pub(super) async fn exec_create_index<B: KvClient>(
   new_index.include_col_li = include_col_li;
   new_index.unique = def.unique;
   new_index.nulls_not_distinct = def.nulls_not_distinct;
-  // Only a pure single-expression key compiles into the binary `EXPR_MAGIC`
-  // layout. `IndexSpec` rejects mixing an expression with key columns, and a
-  // multi-expression key has no single root, so those keep the legacy
-  // canonical SQL text and stay out of the storage-layer maintenance path.
-  let (expr_raw, expr_binary) = if expr_li.is_empty() {
-    (None, true)
-  } else if expr_li.len() == 1
-    && col_name_li.is_empty()
-    && let Some(expr_sql) = expr_sql_li.first()
-  {
-    match compile_index_expr_bytes(engine, auth, catalog, &table_meta, expr_sql, false) {
-      Some(raw) => (Some(raw), true),
-      None => (Some(encode_index_expr_raw(&expr_li)), false),
-    }
+  // Every key expression and partial predicate must compile into the binary
+  // `EXPR_MAGIC` layout: DML maintenance has no SQL-text fallback, so an
+  // unsupported construct is rejected before any metadata or backfill work.
+  let expr_raw = if expr_li.is_empty() {
+    None
   } else {
-    (Some(encode_index_expr_raw(&expr_li)), false)
+    if expr_li.len() != 1 || !col_name_li.is_empty() {
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "index keys must be columns or one single expression",
+      ));
+    }
+    let expr_sql = expr_sql_li.first().ok_or_else(|| {
+      pg_error(
+        SQLSTATE_INTERNAL_ERROR,
+        "index expression source is missing",
+      )
+    })?;
+    Some(
+      compile_index_expr_bytes(engine, auth, catalog, &table_meta, expr_sql, false).ok_or_else(
+        || {
+          pg_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "index expression is not supported",
+          )
+        },
+      )?,
+    )
   };
-  // A non-compilable key never reaches storage maintenance, so a unique index
-  // over it would silently accept duplicates. Reject it instead of publishing
-  // a constraint the engine cannot enforce.
-  if def.unique && !expr_binary {
-    return Err(pg_error(
-      SQLSTATE_FEATURE_NOT_SUPPORTED,
-      "unique index over a non-compilable expression key is not supported",
-    ));
-  }
-  let (pred_raw, pred_binary) = match def.where_clause {
+  let pred_raw = match def.where_clause {
     Some(expr) => {
       let pred_sql = arena.expr(expr).span().slice(sql);
-      match compile_index_expr_bytes(engine, auth, catalog, &table_meta, pred_sql, true) {
-        Some(raw) => (Some(raw), true),
-        None => (Some(Vec::from(pred_sql.as_bytes())), false),
-      }
+      Some(
+        compile_index_expr_bytes(engine, auth, catalog, &table_meta, pred_sql, true).ok_or_else(
+          || {
+            pg_error(
+              SQLSTATE_FEATURE_NOT_SUPPORTED,
+              "index predicate is not supported",
+            )
+          },
+        )?,
+      )
     }
-    None => (None, true),
+    None => None,
   };
   new_index.expr_raw = expr_raw;
   new_index.pred_raw = pred_raw;
@@ -327,8 +336,24 @@ pub(super) async fn exec_create_index<B: KvClient>(
     };
   }
 
-  // Backfill existing rows (including leaf partitions) using active or ephemeral txn.
-  let target_meta_li: Vec<TableMeta> = if !is_only_part && is_partitioned {
+  // `ON ONLY` publishes an unbuilt descriptor on the parent alone; its
+  // partitions are attached later and never backfilled by this statement.
+  if is_only_part {
+    publish_index_descriptor(IndexPublishReq {
+      engine,
+      auth,
+      table_meta: &table_meta,
+      target_meta_li: &[],
+      new_index: &new_index,
+      is_partitioned: false,
+      budget,
+    })
+    .await?;
+    return Ok(());
+  }
+  // Backfill existing rows (including leaf partitions) using the active or an
+  // ephemeral transaction.
+  let target_meta_li: Vec<TableMeta> = if is_partitioned {
     let mut stack = engine
       .tier2
       .partition_child_li(auth.tenant_id, auth.db_id, &table_name);
@@ -351,36 +376,39 @@ pub(super) async fn exec_create_index<B: KvClient>(
       }
     }
     out_li
-  } else if is_only_part && !is_gin {
-    Vec::new()
   } else {
     vec![table_meta.clone()]
   };
-  // In autocommit mode the rows are committed, so the engine runs the
-  // canonical five-state online build for B-tree, GIN and HNSW. Inside an
+  // In autocommit mode the rows are committed, so every index family and every
+  // partition leaf runs the canonical five-state online build. Inside an
   // explicit transaction the uncommitted rows are visible only to the caller,
-  // so the executor keeps the in-transaction backfill. A partitioned HNSW index
-  // stays in memory because its graph key space is rooted at the parent
-  // physical table, which the per-child executor build cannot address. An
-  // expression or predicate still stored as SQL text keeps the in-memory
-  // backfill too.
-  let family_in_memory = is_hnsw && is_partitioned;
-  let use_ddl_executor =
-    !is_only_part && !explicit_txn && !family_in_memory && expr_binary && pred_binary;
-
-  // A fallback HNSW build writes its graph nodes before the descriptor is
-  // published, so the same object is registered after backfill.
-  let mut fallback_hnsw = if !use_ddl_executor && is_hnsw {
-    Some(new_kv_hnsw(engine, &table_meta, &new_index, hnsw_metric)?)
-  } else {
-    None
-  };
+  // so B-tree and GIN keep the in-transaction backfill; HNSW was rejected above.
+  if !explicit_txn {
+    run_index_exec(IndexExecReq {
+      engine,
+      auth,
+      budget,
+      table_meta: &table_meta,
+      target_meta_li: &target_meta_li,
+      new_index: &new_index,
+      index_name: &index_name,
+      gin_cfg,
+      gin_expression,
+      gin_registrable,
+      is_gin,
+      is_hnsw,
+      hnsw_metric,
+      is_partitioned,
+    })
+    .await?;
+    return Ok(());
+  }
 
   // The online executor streams its own bounded backfill and validates unique
-  // keys batch by batch, so the in-memory scan below is only for the GIN,
-  // HNSW and in-transaction paths. Scanning first would pull every row of a
-  // large table into `scanned_target_li`.
-  if !target_meta_li.is_empty() && !use_ddl_executor {
+  // keys batch by batch, so the in-memory scan below only serves the
+  // in-transaction path. Scanning first would pull every row of a large table
+  // into `scanned_target_li`.
+  if !target_meta_li.is_empty() {
     let mut ephemeral_txn = if txn.is_none() {
       let cfg = SqlTxnCfg::new().with_budget(budget);
       let opened = SqlTxn::begin(engine.backend.clone(), cfg)
@@ -421,11 +449,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
         } else {
           remap_index_for_child(&table_meta, target_meta, &new_index)
         };
-        let Some(spec) = compile_index_spec(target_meta, &target_idx)? else {
-          // An expression or predicate still stored as SQL text cannot be
-          // compiled here; the DML arbiter path enforces it instead.
-          continue;
-        };
+        let spec = compile_index_spec(target_meta, &target_idx)?;
         for (raw_key, val_li) in backfill_row_li {
           let h = target_store
             .decode_row_handle(raw_key)
@@ -523,42 +547,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
           }
         }
       }
-    } else if let Some(hnsw) = fallback_hnsw.as_mut() {
-      let col_id = new_index
-        .key_col_li
-        .first()
-        .copied()
-        .unwrap_or(ColId::new(1));
-      for (_, target_store, backfill_row_li) in &scanned_target_li {
-        for (idx, (raw_key, val_li)) in backfill_row_li.iter().enumerate() {
-          if let Some((_, OwnedDatum::Vector(vec))) = val_li.iter().find(|(cid, _)| *cid == col_id)
-          {
-            let node_id =
-              target_store
-                .decode_row_handle(raw_key)
-                .ok()
-                .map_or(idx as u64 + 1, |h| match h {
-                  Handle::Int(v) => v as u64,
-                  other => hash64(&other.encode_handle()),
-                });
-            hnsw
-              .put_node(node_id, vec, &[], budget)
-              .await
-              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-            hnsw
-              .enqueue(node_id, budget)
-              .await
-              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-          }
-        }
-      }
-      while hnsw
-        .flush_delta(usize::MAX, budget)
-        .await
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-        > 0
-      {}
-    } else if !is_gin && !is_hnsw && !new_index.key_col_li.is_empty() {
+    } else if !is_gin && !new_index.key_col_li.is_empty() {
       for (target_meta, target_store, backfill_row_li) in &scanned_target_li {
         if backfill_row_li.is_empty() {
           continue;
@@ -568,9 +557,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
         } else {
           remap_index_for_child(&table_meta, target_meta, &new_index)
         };
-        let Some(spec) = compile_index_spec(target_meta, &target_idx)? else {
-          continue;
-        };
+        let spec = compile_index_spec(target_meta, &target_idx)?;
         if let Some(txn_rc) = txn.as_ref() {
           let mut guard = txn_rc.lock().await;
           for (raw_key, val_li) in backfill_row_li {
@@ -595,88 +582,55 @@ pub(super) async fn exec_create_index<B: KvClient>(
     }
   }
 
-  if use_ddl_executor {
-    run_index_exec(IndexExecReq {
+  // The in-transaction path keeps the in-memory backfill but publishes the
+  // descriptor through the same single `TableMeta::index_li` track.
+  if is_gin && gin_registrable {
+    register_gin_index(
       engine,
-      auth,
-      budget,
-      table_meta: &table_meta,
-      target_meta_li: &target_meta_li,
-      new_index: &new_index,
-      index_name: &index_name,
+      &table_meta,
+      &new_index,
+      &index_name,
       gin_cfg,
       gin_expression,
-      gin_registrable,
-      is_gin,
-      is_hnsw,
-      hnsw_metric,
-      is_partitioned,
-    })
-    .await?;
-  } else {
-    // Fallback paths keep the in-memory backfill but still publish the index
-    // family in `TableMeta::index_li` so a reload restores it.
-    if is_gin && gin_registrable {
-      register_gin_index(
-        engine,
-        &table_meta,
-        &new_index,
-        &index_name,
-        gin_cfg,
-        gin_expression,
-      )?;
-    } else if let Some(hnsw) = fallback_hnsw {
-      let col_id = new_index
-        .key_col_li
-        .first()
-        .copied()
-        .unwrap_or(ColId::new(1));
-      engine.tier2.register_hnsw_built(HnswBuiltReq {
-        table_id: table_meta.table_id.get(),
-        index_id: new_index.index_id.get(),
-        col_id,
-        metric: hnsw_metric,
-        index_name: index_name.clone(),
-        index: hnsw,
-      });
-    }
-    persist_fallback_index(FallbackPersistReq {
-      engine,
-      auth,
-      table_meta: &table_meta,
-      target_meta_li: &target_meta_li,
-      new_index: &new_index,
-      is_only_part,
-      is_partitioned,
-      budget,
-    })
-    .await?;
+    )?;
   }
+  publish_index_descriptor(IndexPublishReq {
+    engine,
+    auth,
+    table_meta: &table_meta,
+    target_meta_li: &target_meta_li,
+    new_index: &new_index,
+    is_partitioned,
+    budget,
+  })
+  .await?;
 
   Ok(())
 }
 
-/// Inputs of one fallback descriptor publish.
-struct FallbackPersistReq<'a, B: KvClient> {
+/// Inputs of one index descriptor publish.
+struct IndexPublishReq<'a, B: KvClient> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   table_meta: &'a TableMeta,
   target_meta_li: &'a [TableMeta],
   new_index: &'a IndexMeta,
-  is_only_part: bool,
   is_partitioned: bool,
   budget: TimeoutBudget,
 }
 
-/// Persists the parent and child descriptors of one fallback index build.
-async fn persist_fallback_index<B: KvClient>(req: FallbackPersistReq<'_, B>) -> PgResult<()> {
-  let FallbackPersistReq {
+/// Publishes the parent and child descriptors of one index build.
+///
+/// `target_meta_li` holds the leaf descriptors that need a remapped child copy;
+/// the parent is always published. The descriptor carries the family in
+/// `TableMeta::index_li`, which is the only index definition track.
+async fn publish_index_descriptor<B: KvClient>(req: IndexPublishReq<'_, B>) -> PgResult<()> {
+  let IndexPublishReq {
     engine,
     auth,
     table_meta,
     target_meta_li,
     new_index,
-    is_only_part,
     is_partitioned,
     budget,
   } = req;
@@ -711,7 +665,7 @@ async fn persist_fallback_index<B: KvClient>(req: FallbackPersistReq<'_, B>) -> 
     embed.meta = parent_embed.meta.clone();
   }
   engine.evict_table_store(&parent_embed.meta);
-  if is_only_part || !is_partitioned {
+  if !is_partitioned {
     return Ok(());
   }
   for target_meta in target_meta_li {

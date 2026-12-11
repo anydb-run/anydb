@@ -416,12 +416,12 @@ pub(super) async fn rollback_statement_plugin_txn<B: KvClient>(
   engine: &EngineCtx<B>,
   state_rc: &Rc<RefCell<PluginTxnState>>,
   budget: TimeoutBudget,
-) {
+) -> PgResult<()> {
   let (scope, undo_li) = {
     let mut state = state_rc.borrow_mut();
     (state.scope(), state.take_all())
   };
-  revert_plugin_undo(engine, scope, undo_li, budget).await;
+  revert_plugin_undo(engine, scope, undo_li, budget).await
 }
 
 pub(super) async fn exec_create_c_function<B: KvClient>(
@@ -498,14 +498,14 @@ pub(super) async fn exec_create_c_function<B: KvClient>(
           continue;
         }
         let ty = match arena.node(farg.type_name) {
-          Node::Type(tn) => column_type(arena, tn, Some(&reg)).0,
+          Node::Type(tn) => column_type(arena, tn, Some(&reg))?.0,
           _ => SqlType::Unknown,
         };
         arg_ty_li.push(ty);
       }
     }
     let ret_ty = match def.return_type.map(|id| arena.node(id)) {
-      Some(Node::Type(tn)) => column_type(arena, tn, Some(&reg)).0,
+      Some(Node::Type(tn)) => column_type(arena, tn, Some(&reg))?.0,
       _ => SqlType::Unknown,
     };
     (arg_ty_li, ret_ty)

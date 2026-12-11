@@ -40,9 +40,7 @@ pub(super) use anydb_partition::{
 pub(super) use anydb_pg_abi::AbiScope;
 #[cfg(feature = "pg_abi")]
 pub(super) use anydb_pg_abi::parse_created_type_def;
-pub(super) use anydb_pg_binder::{
-  bind_sql, canonical_index_elem, encode_index_expr_raw, index_elem_attr,
-};
+pub(super) use anydb_pg_binder::{bind_sql, canonical_index_elem, index_elem_attr};
 pub(super) use anydb_pg_err::{
   PgDiag, SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_DUPLICATE_DATABASE, SQLSTATE_DUPLICATE_TABLE,
   SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
@@ -71,7 +69,7 @@ pub(super) use anydb_trigger::{
 pub(super) use hio::{sync::Mutex, time::sleep};
 pub(super) use hio_sync::AbortSource;
 pub(super) use hipstr::LocalHipStr;
-pub(super) use ihash::{HashSet, hash64};
+pub(super) use ihash::HashSet;
 
 pub(super) use crate::{
   catalog_store,
@@ -86,7 +84,7 @@ pub(super) use crate::{
   sql::{
     EmbedTable, clean_ident,
     exec_bridge::{BridgeCtx, engine_diag, execute_query_plan, handle_col, internal, store_diag},
-    pinned, resolve_drop_arg_type, resolve_type_and_elem,
+    pinned, resolve_drop_arg_type, resolve_exact_type_and_elem, resolve_type_and_elem,
     util::{
       effective_search_path, has_kw_prefix, parse_duration_ms, pg_config_name, split_top_level,
     },

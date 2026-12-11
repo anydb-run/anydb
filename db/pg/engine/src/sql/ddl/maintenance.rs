@@ -249,6 +249,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if object_part_li.is_empty() {
       return Err(pg_error(SQLSTATE_SYNTAX_ERROR, "COMMENT target is empty"));
     }
+    let search_li = effective_search_path(Some(&self.guc));
     let dir = self.engine.dir.borrow();
     match kind.as_str() {
       "table" | "foreign table" => {
@@ -260,7 +261,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
         }
       }
       "view" | "materialized view" => {
-        if !view_exists(&dir, self.auth.tenant_id, self.auth.db_id, &object_part_li) {
+        if !view_exists(
+          &dir,
+          self.auth.tenant_id,
+          self.auth.db_id,
+          &object_part_li,
+          &search_li,
+        ) {
           return Err(pg_error(
             SQLSTATE_UNDEFINED_TABLE,
             format!("relation \"{}\" does not exist", object_part_li.join(".")),
@@ -541,12 +548,21 @@ fn view_exists(
   tenant_id: TenantId,
   db_id: DatabaseId,
   part_li: &[String],
+  search_li: &[String],
 ) -> bool {
   let Some(name) = part_li.last() else {
     return false;
   };
   if part_li.len() < 2 {
-    return dir.view(tenant_id, db_id, name).is_some();
+    return search_li.iter().any(|schema_name| {
+      dir
+        .schema(tenant_id, db_id, schema_name)
+        .is_some_and(|schema| {
+          dir
+            .view_in(tenant_id, db_id, schema.schema_id, name)
+            .is_some()
+        })
+    });
   }
   let Some(schema_name) = part_li.get(part_li.len() - 2) else {
     return false;

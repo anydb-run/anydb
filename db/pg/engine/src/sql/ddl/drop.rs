@@ -11,7 +11,7 @@ use super::{
   prelude::*,
   routine::exec_drop_function,
   schema_type::{drop_enum_type, drop_schema},
-  storage::{drop_one_table_in, index_gc_range, stage_partition_detach},
+  storage::{drop_one_table_in, stage_partition_detach},
 };
 
 pub(super) async fn exec_drop<B: KvClient>(
@@ -110,18 +110,15 @@ pub(super) async fn exec_drop<B: KvClient>(
       }
     }
     DropKind::Index => {
-      // B-tree indexes are driven by `DdlExecutor` through the reverse online
-      // states, which removes the descriptor row and queues its GC range in
-      // the same catalog transaction. GIN and HNSW indexes live only in the
-      // Tier-2 extension, so they keep the extension snapshot path below.
+      // `TableMeta::index_li` is the single source of truth for every index
+      // family, so all drops run through the reverse online states of
+      // `DdlExecutor`, which removes the descriptor row and queues its GC
+      // range in the same catalog transaction.
       let mut plain_drop_li: Vec<(TableMeta, Vec<IndexId>)> = Vec::new();
       let mut found_name_li: Vec<String> = Vec::new();
-      // Descriptors that exist only in the legacy Tier-2 extension payload and
-      // have no `TableMeta::index_li` row yet.
-      let mut ext_only_drop_li: Vec<(String, u64, bool)> = Vec::new();
-      // GIN/HNSW descriptors already removed by `executor.drop_index`, whose
-      // in-memory state still needs eviction without a duplicate GC task.
-      let mut tier2_evict_li: Vec<(String, u64, bool)> = Vec::new();
+      // GIN/HNSW descriptors removed by `executor.drop_index` still need their
+      // Tier-2 runtime state evicted; the executor already queued their range.
+      let mut tier2_evict_li: Vec<(String, bool)> = Vec::new();
       {
         let dir = engine.dir.borrow();
         let table_name_li: Vec<String> = dir
@@ -140,12 +137,9 @@ pub(super) async fn exec_drop<B: KvClient>(
             {
               index_id_li.push(index.index_id);
               found_name_li.push(index.name.as_str().to_ascii_lowercase());
-              // GIN and HNSW definitions also live in the Tier-2 registry, so
-              // the descriptor drop must evict that runtime state too.
               if !index.is_btree() {
                 tier2_evict_li.push((
                   index.name.as_str().to_owned(),
-                  embed.meta.table_id.get(),
                   matches!(index.kind, IndexKind::Gin { .. }),
                 ));
               }
@@ -159,39 +153,6 @@ pub(super) async fn exec_drop<B: KvClient>(
               "drop index",
             )?;
             plain_drop_li.push((embed.meta.clone(), index_id_li));
-          }
-        }
-        let owned_table_id_li: Vec<u64> = dir
-          .table_li(auth.tenant_id, auth.db_id)
-          .map(|(_, table)| table.meta.table_id.get())
-          .collect();
-        for idx_name in &name_li {
-          if found_name_li
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(idx_name))
-          {
-            continue;
-          }
-          // Extension indexes live only in Tier-2 state. Locate the owner
-          // first; both storage and registry are updated after the scan.
-          if let Some(gin_tid) = engine
-            .tier2
-            .gin_table_of_name(idx_name, |tid| owned_table_id_li.contains(&tid))
-          {
-            if let Some(tbl) = dir.table_by_id(auth.tenant_id, auth.db_id, TableId::new(gin_tid)) {
-              require_table_owner(auth, tbl.meta.owner, tbl.meta.name.as_str(), "drop index")?;
-            }
-            ext_only_drop_li.push((idx_name.clone(), gin_tid, true));
-            found_name_li.push(idx_name.to_ascii_lowercase());
-          } else if let Some(hnsw_tid) = engine
-            .tier2
-            .hnsw_table_of_name(idx_name, |tid| owned_table_id_li.contains(&tid))
-          {
-            if let Some(tbl) = dir.table_by_id(auth.tenant_id, auth.db_id, TableId::new(hnsw_tid)) {
-              require_table_owner(auth, tbl.meta.owner, tbl.meta.name.as_str(), "drop index")?;
-            }
-            ext_only_drop_li.push((idx_name.clone(), hnsw_tid, false));
-            found_name_li.push(idx_name.to_ascii_lowercase());
           }
         }
       }
@@ -246,122 +207,7 @@ pub(super) async fn exec_drop<B: KvClient>(
         .table_li(auth.tenant_id, auth.db_id)
         .map(|(_, table)| table.meta.table_id.get())
         .collect();
-      for (idx_name, _, is_gin) in &tier2_evict_li {
-        let owned = |tid: u64| owned_table_id_li.contains(&tid);
-        if *is_gin {
-          let _ = engine.tier2.drop_gin_by_name(idx_name, owned);
-        } else {
-          let _ = engine.tier2.drop_hnsw_by_name(idx_name, owned);
-        }
-      }
-      // Remove the dropped definitions from the legacy extension payload too.
-      // The descriptor drop already queued their index range, so this writes
-      // the snapshot without a second GC task.
-      let mut plain_tid_li: Vec<u64> = Vec::new();
-      for (_, tid, _) in &tier2_evict_li {
-        if !plain_tid_li.contains(tid) {
-          plain_tid_li.push(*tid);
-        }
-      }
-      for tid in plain_tid_li {
-        let meta = engine
-          .dir
-          .borrow()
-          .table_by_id(auth.tenant_id, auth.db_id, TableId::new(tid))
-          .map(|embed| embed.meta.clone());
-        let Some(meta) = meta else {
-          continue;
-        };
-        let gin_li = engine.tier2.gin_snapshot_li_for_table(tid);
-        let hnsw_li = engine.tier2.hnsw_snapshot_li_for_table(tid);
-        engine
-          .persist_table_index_ext(&meta, &gin_li, &hnsw_li, budget)
-          .await
-          .map_err(store_diag)?;
-      }
-      // Commit each legacy extension snapshot with the index ranges it
-      // orphaned, then evict those Tier-2 registry entries.
-      let mut ext_tid_li: Vec<u64> = Vec::new();
-      for (_, tid, _) in &ext_only_drop_li {
-        if !ext_tid_li.contains(tid) {
-          ext_tid_li.push(*tid);
-        }
-      }
-      for tid in ext_tid_li {
-        let meta = engine
-          .dir
-          .borrow()
-          .table_by_id(auth.tenant_id, auth.db_id, TableId::new(tid))
-          .map(|embed| embed.meta.clone());
-        let Some(meta) = meta else {
-          continue;
-        };
-        let drop_name_li: Vec<&str> = ext_only_drop_li
-          .iter()
-          .filter(|(_, owner, _)| *owner == tid)
-          .map(|(name, ..)| name.as_str())
-          .collect();
-        let gin_all = engine.tier2.gin_snapshot_li_for_table(tid);
-        let hnsw_all = engine.tier2.hnsw_snapshot_li_for_table(tid);
-        let mut range_li = Vec::new();
-        for gin in &gin_all {
-          if drop_name_li
-            .iter()
-            .any(|name| gin.index_name.eq_ignore_ascii_case(name))
-            && let Ok(index_id) = i64::try_from(gin.index_id)
-            && let Some(pair) = index_gc_range(meta.phys_table_id, meta.scope_id, index_id)
-          {
-            range_li.push(pair);
-          }
-        }
-        for hnsw in &hnsw_all {
-          if drop_name_li
-            .iter()
-            .any(|name| hnsw.index_name.eq_ignore_ascii_case(name))
-            && let Ok(index_id) = i64::try_from(hnsw.index_id)
-            && let Some(pair) = index_gc_range(meta.phys_table_id, meta.scope_id, index_id)
-          {
-            range_li.push(pair);
-          }
-        }
-        let gin_li: Vec<_> = gin_all
-          .into_iter()
-          .filter(|item| {
-            !drop_name_li
-              .iter()
-              .any(|name| item.index_name.eq_ignore_ascii_case(name))
-          })
-          .collect();
-        let hnsw_li: Vec<_> = hnsw_all
-          .into_iter()
-          .filter(|item| {
-            !drop_name_li
-              .iter()
-              .any(|name| item.index_name.eq_ignore_ascii_case(name))
-          })
-          .collect();
-        if range_li.is_empty() {
-          engine
-            .persist_table_index_ext(&meta, &gin_li, &hnsw_li, budget)
-            .await
-            .map_err(store_diag)?;
-        } else {
-          let task_id = engine.tso.tso().await.map_err(store_diag)?;
-          let task = GcTask::new(
-            task_id,
-            auth.tenant_id.get(),
-            0,
-            meta.phys_table_id,
-            meta.scope_id.map(|scope| scope.get()),
-            range_li,
-          );
-          engine
-            .persist_table_index_ext_and_gc(&meta, &gin_li, &hnsw_li, vec![task], budget)
-            .await
-            .map_err(store_diag)?;
-        }
-      }
-      for (idx_name, _, is_gin) in &ext_only_drop_li {
+      for (idx_name, is_gin) in &tier2_evict_li {
         let owned = |tid: u64| owned_table_id_li.contains(&tid);
         if *is_gin {
           let _ = engine.tier2.drop_gin_by_name(idx_name, owned);

@@ -123,7 +123,10 @@ pub(crate) fn pl_sig_key_in(func: &CompiledFunction, default_schema: &str) -> Fu
     .param_li
     .iter()
     .filter(|p| p.mode.is_input())
-    .map(|p| resolve_type_and_elem(&p.type_name))
+    .map(|p| {
+      // Catalog types outside the static map are stored as text.
+      resolve_exact_type_and_elem(&p.type_name).unwrap_or((SqlType::Text, None))
+    })
     .collect();
   FuncSigKey {
     schema,
@@ -378,7 +381,8 @@ fn parse_returns_table_col(src: &str) -> Vec<(String, SqlType)> {
       if col.is_empty() || ty_text.is_empty() {
         return None;
       }
-      let (ty, _) = resolve_type_and_elem(&ty_text);
+      // Catalog types outside the static map are stored as text.
+      let (ty, _) = resolve_exact_type_and_elem(&ty_text).unwrap_or((SqlType::Text, None));
       Some((col, ty))
     })
     .collect()

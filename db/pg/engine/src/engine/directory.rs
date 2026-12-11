@@ -443,23 +443,6 @@ impl TenantCatalog {
       .get(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
   }
 
-  /// Looks up one view entry by unqualified name.
-  pub fn view(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> Option<&ViewEntry> {
-    let key = Self::unqualified_key(&self.view_map, tenant_id, db_id, name)?;
-    self.view_map.get(&key)
-  }
-
-  /// Removes one view entry by unqualified name.
-  pub fn drop_view(
-    &mut self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    name: &str,
-  ) -> Option<ViewEntry> {
-    let key = Self::unqualified_key(&self.view_map, tenant_id, db_id, name)?;
-    self.view_map.remove(&key)
-  }
-
   /// Removes one view entry by schema and name.
   pub fn drop_view_in(
     &mut self,
@@ -483,29 +466,6 @@ impl TenantCatalog {
       .view_map
       .iter()
       .filter_map(move |((t, d, ..), entry)| (*t == tenant_id && *d == db_id).then_some(entry))
-  }
-
-  fn unqualified_key<V>(
-    map: &HashMap<SchemaObjectKey, V>,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    name: &str,
-  ) -> Option<SchemaObjectKey> {
-    let mut fallback = None;
-    for key in map.keys() {
-      if key.0 == tenant_id && key.1 == db_id && key.3.as_str() == name {
-        if key.2 == DEFAULT_SCHEMA_ID {
-          return Some(key.clone());
-        }
-        if fallback
-          .as_ref()
-          .is_none_or(|current: &SchemaObjectKey| key.2 < current.2)
-        {
-          fallback = Some(key.clone());
-        }
-      }
-    }
-    fallback
   }
 
   /// Registers a sequence.
@@ -543,28 +503,6 @@ impl TenantCatalog {
     self
       .sequence_map
       .get_mut(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
-  }
-
-  /// Looks up a mutable sequence state by unqualified name.
-  pub fn sequence_mut(
-    &mut self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    name: &str,
-  ) -> Option<&mut SequenceEntry> {
-    let key = Self::unqualified_key(&self.sequence_map, tenant_id, db_id, name)?;
-    self.sequence_map.get_mut(&key)
-  }
-
-  /// Removes a sequence by unqualified name.
-  pub fn drop_sequence(
-    &mut self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    name: &str,
-  ) -> Option<SequenceEntry> {
-    let key = Self::unqualified_key(&self.sequence_map, tenant_id, db_id, name)?;
-    self.sequence_map.remove(&key)
   }
 
   /// Removes a sequence by schema and name.
@@ -609,17 +547,6 @@ impl TenantCatalog {
     self
       .enum_map
       .get(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
-  }
-
-  /// Looks up one enum type by unqualified name.
-  pub fn enum_by_name(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    name: &str,
-  ) -> Option<&EnumTypeMeta> {
-    let key = Self::unqualified_key(&self.enum_map, tenant_id, db_id, name)?;
-    self.enum_map.get(&key)
   }
 
   /// Looks up one enum type by `pg_type.oid`.

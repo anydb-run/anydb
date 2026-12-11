@@ -436,7 +436,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
       // Transaction-level locks are released only once the commit is durable.
       self.release_xact_advisory().await;
-      self.finish_plugin_txn(true, budget).await;
+      if let Err(rollback_err) = self.finish_plugin_txn(true, budget).await {
+        log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
+      }
       if !self.notify_buf.is_empty() {
         let committed = self.notify_buf.commit();
         self.engine.tier2.deliver_from(
@@ -635,7 +637,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
         return Err(err.message.to_string());
       }
       self.release_xact_advisory().await;
-      self.finish_plugin_txn(true, budget).await;
+      if let Err(rollback_err) = self.finish_plugin_txn(true, budget).await {
+        log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
+      }
       if !self.notify_buf.is_empty() {
         let committed = self.notify_buf.commit();
         self.engine.tier2.deliver_from(
