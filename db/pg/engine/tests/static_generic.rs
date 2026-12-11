@@ -137,13 +137,15 @@ fn static_generic_repl_backend_round_trips_catalog_rows() -> TestResult {
     let engine: EngineCtx<MockTiKvClient> =
       EngineCtx::from_backend(client.clone(), &AnyDbConfig::default())?;
     let (_, tenant_id, db_id) = seed(&engine).await?;
-    let mut backend: EmbedReplBackend<MockTiKvClient, MockCdcFeed> = EmbedReplBackend::new(
-      MockTiKvClient::new(cluster, codec),
-      engine.keyspace.clone(),
-      Rc::clone(&engine.catalog),
-      tenant_id,
-      db_id,
-    );
+    let mut backend: EmbedReplBackend<MockTiKvClient, MockCdcFeed, MockCluster> =
+      EmbedReplBackend::new(
+        MockTiKvClient::new(cluster.clone(), codec),
+        engine.keyspace.clone(),
+        Rc::clone(&engine.catalog),
+        tenant_id,
+        db_id,
+        Rc::new(cluster),
+      );
     assert_eq!(backend.keyspace_id(), engine.keyspace.id().get());
     let first = backend.current_tso().await?;
     let key = b"repl/slot/static-generic";
@@ -188,8 +190,8 @@ fn static_generic_repl_safe_points_use_the_injected_gc() -> TestResult {
       Rc::clone(&engine.catalog),
       tenant_id,
       db_id,
-    )
-    .with_gc(Some(Rc::new(cluster.clone())));
+      Rc::new(cluster.clone()),
+    );
     let keyspace_id = engine.keyspace.id().get();
     backend
       .update_service_safe_point("static-generic", 42, 60)
@@ -263,7 +265,7 @@ fn static_generic_opener_opens_session_and_repl_over_injected_cdc_and_gc() -> Te
     )?);
     let (identity, ..) = seed(&engine).await?;
     let mut opener: TikvOpener<MockTiKvClient, MockFeed, MockCluster> =
-      TikvOpener::with_gc(Rc::clone(&engine), Some(Rc::new(cluster.clone())));
+      TikvOpener::with_gc(Rc::clone(&engine), Rc::new(cluster.clone()));
     let mut session = opener
       .open_session(&identity, true)
       .await

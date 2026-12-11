@@ -209,7 +209,7 @@ fn facade_runs_pg_session_and_generic_opener() -> TestResult {
     assert_eq!(out.row_li[0][0].as_deref(), Some(b"1".as_slice()));
 
     let mut opener: TikvOpener<MockTiKvClient, MockCdcFeed, MockCluster> =
-      TikvOpener::with_gc(Rc::clone(&engine), Some(Rc::new(cluster.clone())));
+      TikvOpener::with_gc(Rc::clone(&engine), Rc::new(cluster.clone()));
     let opened = opener.open_session(&identity, true).await.map_err(pg_err)?;
     assert_eq!(opened.auth().role_name.as_str(), "root");
     let repl = opener.open_repl(&identity).await.map_err(pg_err)?;

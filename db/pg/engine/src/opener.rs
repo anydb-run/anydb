@@ -9,7 +9,10 @@ use anydb_kv::{GcPd, KvClient, PdClient, TiKvClient};
 use anydb_pg_proto::PgResult;
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::SessionOpenSpi;
-use anydb_runtime::runtime::{CdcFeedSpi, CdcOpen, GrpcFeed};
+use anydb_runtime::{
+  Error, Result,
+  runtime::{CdcFeedSpi, CdcOpen, GrpcFeed},
+};
 
 use crate::{EmbedReplBackend, EmbedSqlSession, EngineCtx};
 
@@ -21,24 +24,33 @@ use crate::{EmbedReplBackend, EmbedSqlSession, EngineCtx};
 /// [`TikvOpener::with_gc`].
 pub struct TikvOpener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: GcPd = PdClient> {
   engine: Rc<EngineCtx<B>>,
-  gc: Option<Rc<G>>,
+  gc: Rc<G>,
   /// Static CDC feed body opened for this replica stream.
   cdc: PhantomData<S>,
 }
 
 impl<B: KvClient> TikvOpener<B, GrpcFeed, PdClient> {
   /// Binds the opener to one core's engine and its production ports.
-  #[must_use]
-  pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
-    let gc = engine.gc.clone();
-    Self::with_gc(engine, gc)
+  ///
+  /// # Errors
+  ///
+  /// Returns a configuration failure when the engine exposes no GC
+  /// control-plane source, because every replication stream must protect its
+  /// slot with a safe point.
+  pub fn new(engine: Rc<EngineCtx<B>>) -> Result<Self> {
+    let gc = engine.gc.clone().ok_or_else(|| {
+      Error::Config(String::from(
+        "the engine exposes no GC source for replication barriers",
+      ))
+    })?;
+    Ok(Self::with_gc(engine, gc))
   }
 }
 
 impl<B: KvClient, S: CdcFeedSpi, G: GcPd> TikvOpener<B, S, G> {
   /// Binds the opener to an explicit GC source.
   #[must_use]
-  pub fn with_gc(engine: Rc<EngineCtx<B>>, gc: Option<Rc<G>>) -> Self {
+  pub fn with_gc(engine: Rc<EngineCtx<B>>, gc: Rc<G>) -> Self {
     Self {
       engine,
       gc,
@@ -80,7 +92,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B> + 'static, G: GcPd + 'static> TikvO
       .await?;
     let backend = self
       .engine
-      .repl_backend_with::<S, G>(auth.tenant_id.get(), auth.db_id.get(), self.gc.clone())
+      .repl_backend_with::<S, G>(auth.tenant_id.get(), auth.db_id.get(), Rc::clone(&self.gc))
       .with_idle_poll(Duration::from_millis(10));
     let cfg = ReplConfig::new(auth.tenant_id, auth.db_id, auth.db_name.as_str());
     Ok(PgReplService::new(backend, cfg))

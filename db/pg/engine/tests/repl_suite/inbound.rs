@@ -307,7 +307,11 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     assert_eq!(cell_txt(&left[0], 0), "1");
 
     // 5) Outbound CDC stream with Origin::None must emit ZERO data frames for REPL_INBOUND_SOURCE writes!
-    let repl_backend = engine.repl_backend_with::<MockCdcFeed, _>(tenant.tenant_id.get(), database.db_id.get(), engine.sim_cluster().map(Rc::new));
+    let repl_backend = engine.repl_backend_with::<MockCdcFeed, _>(
+      tenant.tenant_id.get(),
+      database.db_id.get(),
+      Rc::new(engine.sim_cluster().expect("mock engine")),
+    );
     let slot = SlotState::new("slot_loop_check", "pgoutput", 0);
     repl_backend
       .put(

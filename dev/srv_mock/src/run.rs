@@ -57,7 +57,7 @@ pub async fn run_until(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
     cfg,
     instance,
     stop,
-    move |engine: Rc<EngineCtx<MockTiKvClient>>| opener(&engine, opener_cluster.clone()),
+    move |engine: Rc<EngineCtx<MockTiKvClient>>| Ok(opener(&engine, opener_cluster.clone())),
     |engine: Rc<EngineCtx<MockTiKvClient>>| {
       EmbedClusterHook::<MockTiKvClient, MockCdcFeed>::with_feed(engine)
     },
@@ -90,5 +90,5 @@ fn opener(
   engine: &Rc<EngineCtx<MockTiKvClient>>,
   cluster: MockCluster,
 ) -> anydb::TikvOpener<MockTiKvClient, MockCdcFeed, MockCluster> {
-  TikvOpener::with_gc(Rc::clone(engine), Some(Rc::new(cluster)))
+  TikvOpener::with_gc(Rc::clone(engine), Rc::new(cluster))
 }

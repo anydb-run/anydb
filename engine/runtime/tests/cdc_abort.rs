@@ -35,14 +35,28 @@ fn abort_releases_a_poller_blocked_on_a_full_ready_ring() -> TestResult {
   runtime.block_on(Box::pin(async {
     let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
     let cfg = PipelineCfg::new(EngineKind::Pg, Tso::new(1));
-    let mut feed = GrpcFeed::from_pipeline(CdcPipeline::new(EndlessSource, keyspace, cfg));
+    let pipeline = CdcPipeline::new(EndlessSource, keyspace, cfg);
+    // Keep the pipeline's own abort token to prove the background poller is
+    // released, not merely that the feed's caller-visible latch flipped.
+    let pipe_token = pipeline.abort_token();
+    let mut feed = GrpcFeed::from_pipeline(pipeline);
     // Let the poller fill the four-slot ring and block in its send.
     sleep(Duration::from_millis(20)).await;
+    assert!(
+      !pipe_token.is_aborted(),
+      "the poller must park in the ready-ring send while the ring is full"
+    );
     feed.abort();
-    match timeout(Duration::from_secs(1), feed.next()).await {
-      Ok(Err(CdcError::Aborted)) => Ok(()),
+    assert!(
+      timeout(Duration::from_secs(1), pipe_token.aborted())
+        .await
+        .is_ok(),
+      "a poller blocked in send ignored the abort"
+    );
+    match feed.next().await {
+      Err(CdcError::Aborted) => Ok(()),
       Ok(other) => Err(format!("expected an abort, got {other:?}").into()),
-      Err(_) => Err(String::from("a poller blocked in send ignored the abort").into()),
+      Err(other) => Err(format!("expected an abort, got {other:?}").into()),
     }
   }))
 }

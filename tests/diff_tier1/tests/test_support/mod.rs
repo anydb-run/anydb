@@ -260,7 +260,7 @@ pub async fn new_instance(cfg: AnyDbConfig) -> Result<(MockInstance, MockCluster
 /// Builds the production-shaped opener over one simulator cluster.
 #[must_use]
 pub fn opener(engine: Rc<MockEngine>, cluster: MockCluster) -> MockOpener {
-  TikvOpener::with_gc(engine, Some(Rc::new(cluster)))
+  TikvOpener::with_gc(engine, Rc::new(cluster))
 }
 
 /// Builds the production-shaped cluster hook over one simulator engine.

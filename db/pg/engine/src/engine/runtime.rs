@@ -84,17 +84,18 @@ impl<B: KvClient> EngineCtx<B> {
     Rc::clone(&self.lock_wake)
   }
 
-  /// Opens one replication backend over an explicit GC source.
+  /// Opens one replication backend over a required GC source.
   ///
   /// Both ports stay statically dispatched: a caller may select any
   /// [`CdcOpen`] feed body and [`GcPd`] source, while the keyspace, catalog and
-  /// tenant directory always come from this core.
+  /// tenant directory always come from this core. The GC handle is mandatory,
+  /// so a slot can never reach a safe-point call without its control plane.
   #[must_use]
   pub fn repl_backend_with<S: CdcOpen<B>, G: GcPd>(
     &self,
     tenant_id: u64,
     db_id: u64,
-    gc: Option<Rc<G>>,
+    gc: Rc<G>,
   ) -> EmbedReplBackend<B, S, G> {
     EmbedReplBackend::new(
       self.backend.clone(),
@@ -102,9 +103,9 @@ impl<B: KvClient> EngineCtx<B> {
       Rc::clone(&self.catalog),
       tenant_id,
       db_id,
+      gc,
     )
     .with_dir(Rc::clone(&self.dir))
-    .with_gc(gc)
   }
 
   /// Opens one independent system transaction on this core's storage.
