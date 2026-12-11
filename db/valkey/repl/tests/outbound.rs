@@ -1,10 +1,12 @@
 use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
-use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplicaTag};
+use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation};
+use anydb_frame::Frame;
 use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
-use anydb_valkey_repl::{Error, OutboundCfg, ValkeyCdcEncoder};
+use anydb_valkey_queue::encode_chunk;
+use anydb_valkey_repl::{Error, OutboundCfg, ValkeyCdcEncoder, source_tag};
 use anydb_valkey_store::{
-  Error as StoreError, SubTag, ValkeyMeta, ValkeyType, encode_meta, hash_field_key, meta_key,
-  set_data_key, sub_key, zset_data_key,
+  Error as StoreError, STRING_ENC_INT64, SubTag, ValkeyMeta, ValkeyType, chunk_key, encode_meta,
+  hash_field_key, meta_key, set_data_key, sub_key, zset_data_key,
 };
 
 fn tenant() -> TenantId {
@@ -17,6 +19,18 @@ fn db() -> DatabaseId {
 
 fn encoder() -> ValkeyCdcEncoder {
   ValkeyCdcEncoder::new(OutboundCfg::new(tenant(), db(), RespVersion::Resp2))
+}
+
+/// Encodes one framed list chunk with a zero start offset.
+fn list_chunk(item_li: &[&[u8]]) -> Vec<u8> {
+  let mut body = Vec::new();
+  body.push(0);
+  body.extend_from_slice(&(item_li.len() as u32).to_be_bytes());
+  for item in item_li {
+    body.extend_from_slice(&(item.len() as u32).to_be_bytes());
+    body.extend_from_slice(item);
+  }
+  Frame::pack_adaptive(&body).unwrap()
 }
 
 type FieldPair<'a> = (&'a [u8], &'a [u8]);
@@ -346,8 +360,13 @@ fn projects_set_zset_list_and_stream_rows() {
   let set_member = set_data_key(tenant(), db(), 7, b"m1");
   let zset_member = zset_data_key(tenant(), db(), 8, b"m2");
   let list_row = sub_key(tenant(), db(), 9, SubTag::Data, &0_u32.to_be_bytes());
-  let stream_row = sub_key(tenant(), db(), 10, SubTag::Data, b"field");
+  let mut entry_id = Vec::with_capacity(16);
+  entry_id.extend_from_slice(&1_u64.to_be_bytes());
+  entry_id.extend_from_slice(&0_u64.to_be_bytes());
+  let stream_row = sub_key(tenant(), db(), 10, SubTag::Data, &entry_id);
   let score = 2.5_f64.to_le_bytes();
+  let list_body = list_chunk(&[b"element"]);
+  let stream_body = encode_chunk(&[b"field".to_vec(), b"entry".to_vec()]).unwrap();
   let mutation_li = [
     put(&set_meta, &set_value),
     put(&zset_meta, &zset_value),
@@ -355,8 +374,8 @@ fn projects_set_zset_list_and_stream_rows() {
     put(&stream_meta, &stream_value),
     put(&set_member, b""),
     put(&zset_member, &score),
-    put(&list_row, b"element"),
-    put(&stream_row, b"entry"),
+    put(&list_row, &list_body),
+    put(&stream_row, &stream_body),
   ];
   let frame = encoder
     .encode_batch(&batch(EngineKind::Valkey, &mutation_li))
@@ -373,7 +392,7 @@ fn projects_set_zset_list_and_stream_rows() {
       cmd(&[b"SADD", b"set", b"m1"]),
       cmd(&[b"ZADD", b"zset", b"2.5", b"m2"]),
       cmd(&[b"RPUSH", b"list", b"element"]),
-      cmd(&[b"XADD", b"stream", b"*", b"field", b"entry"]),
+      cmd(&[b"XADD", b"stream", b"1-0", b"field", b"entry"]),
     ]
   );
 }
@@ -652,12 +671,101 @@ fn replica_origin_rows_are_not_echoed() {
     old_value: None,
     start_ts: Tso::new(1),
     commit_ts: Tso::new(2),
-    origin: CdcOrigin::Replica(ReplicaTag::new(4).unwrap()),
+    origin: CdcOrigin::Replica(source_tag()),
   };
   let frame = encoder
     .encode_batch(&batch(EngineKind::Valkey, &[mutation]))
     .unwrap();
   assert!(frame.is_none());
+}
+
+fn body_meta(kind: ValkeyType, version: u64, encoding: u8, ext_header: Vec<u8>) -> Vec<u8> {
+  encode_meta(&ValkeyMeta {
+    kind,
+    version,
+    expire_at_ms: 0,
+    encoding,
+    len_mode: 0,
+    exact_len: 0,
+    ext_header,
+  })
+  .unwrap()
+}
+
+#[test]
+fn projects_int64_json_hll_and_bitmap_bodies() {
+  let mut encoder = encoder();
+  let int_key = meta_key(tenant(), db(), b"counter");
+  let int_value = body_meta(
+    ValkeyType::String,
+    3,
+    STRING_ENC_INT64,
+    (-42_i64).to_be_bytes().to_vec(),
+  );
+  let json_key = meta_key(tenant(), db(), b"doc");
+  let json_value = body_meta(ValkeyType::Json, 4, 0, b"{\"a\":1}".to_vec());
+  let hll_key = meta_key(tenant(), db(), b"hll");
+  let hll_value = body_meta(ValkeyType::Hll, 5, 0, b"REGISTERS".to_vec());
+  let bitmap_key = meta_key(tenant(), db(), b"bitmap");
+  let bitmap_value = string_meta(6, &[0x00, 0xFF, 0x80], 0);
+  let mutation_li = [
+    put(&int_key, &int_value),
+    put(&json_key, &json_value),
+    put(&hll_key, &hll_value),
+    put(&bitmap_key, &bitmap_value),
+  ];
+  let frame = encoder
+    .encode_batch(&batch(EngineKind::Valkey, &mutation_li))
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    decode_command_li(&frame.bytes),
+    vec![
+      cmd(&[b"SELECT", b"2"]),
+      cmd(&[b"DEL", b"counter"]),
+      cmd(&[b"SET", b"counter", b"-42"]),
+      cmd(&[b"DEL", b"doc"]),
+      cmd(&[b"JSON.SET", b"doc", b"$", b"{\"a\":1}"]),
+      cmd(&[b"DEL", b"hll"]),
+      cmd(&[b"SET", b"hll", b"REGISTERS"]),
+      cmd(&[b"DEL", b"bitmap"]),
+      cmd(&[b"SET", b"bitmap", &[0x00, 0xFF, 0x80]]),
+    ]
+  );
+}
+
+#[test]
+fn projects_chunked_json_from_ordered_chunk_rows() {
+  let mut encoder = encoder();
+  let key = meta_key(tenant(), db(), b"doc");
+  let value = body_meta(ValkeyType::Json, 77, 1, Vec::new());
+  let second = chunk_key(tenant(), db(), 77, 1);
+  let first = chunk_key(tenant(), db(), 77, 0);
+  let mutation_li = [put(&key, &value), put(&second, b"def"), put(&first, b"abc")];
+  let frame = encoder
+    .encode_batch(&batch(EngineKind::Valkey, &mutation_li))
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    decode_command_li(&frame.bytes),
+    vec![
+      cmd(&[b"SELECT", b"2"]),
+      cmd(&[b"DEL", b"doc"]),
+      cmd(&[b"JSON.SET", b"doc", b"$", b"abcdef"]),
+    ]
+  );
+}
+
+#[test]
+fn cold_start_sub_rows_without_metadata_are_rejected() {
+  let mut encoder = encoder();
+  let row = hash_field_key(tenant(), db(), 4242, b"field");
+  let mut value = 0_u64.to_be_bytes().to_vec();
+  value.extend_from_slice(b"v");
+  assert!(matches!(
+    encoder.encode_batch(&batch(EngineKind::Valkey, &[put(&row, &value)])),
+    Err(Error::Protocol(_))
+  ));
 }
 
 #[test]
@@ -666,7 +774,7 @@ fn replica_origin_metadata_never_teaches_the_projector() {
   let meta = meta_key(tenant(), db(), b"user:h");
   let meta_value = external_meta(ValkeyType::Hash, 42);
   let field = hash_field_key(tenant(), db(), 42, b"f1");
-  let replica = CdcOrigin::Replica(ReplicaTag::new(4).unwrap());
+  let replica = CdcOrigin::Replica(source_tag());
   let meta_row = LogicalMutation {
     origin: replica,
     ..put(&meta, &meta_value)
@@ -679,14 +787,13 @@ fn replica_origin_metadata_never_teaches_the_projector() {
   );
 
   // Without the replica metadata the version is unknown, so a later local
-  // sub-row must stay off the wire instead of resolving through it.
+  // sub-row cannot resolve through it. The projector rejects the row instead of
+  // silently dropping a valid write.
   let mut value = 0_u64.to_be_bytes().to_vec();
   value.extend_from_slice(b"v1");
   let field_row = put(&field, &value);
-  assert!(
-    encoder
-      .encode_batch(&batch(EngineKind::Valkey, &[field_row]))
-      .unwrap()
-      .is_none()
-  );
+  assert!(matches!(
+    encoder.encode_batch(&batch(EngineKind::Valkey, &[field_row])),
+    Err(Error::Protocol(_))
+  ));
 }

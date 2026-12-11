@@ -10,9 +10,11 @@ use anydb_engine_spi::{
 };
 use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
 use anydb_valkey_repl::{
-  ReplPos, ValkeyReplSink, ValkeyReplSource, pipeline_cfg, replay_key, source_tag,
+  OutboundCfg, ReplPos, ValkeyReplSink, ValkeyReplSource, pipeline_cfg, replay_key, source_tag,
 };
-use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key};
+use anydb_valkey_store::{
+  SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyType, encode_meta, meta_key, sub_key,
+};
 use hio_sync::AbortSource;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -44,42 +46,98 @@ fn source_advances_checkpoint_from_resolved_ts() {
   assert_eq!(applier.txn_source_tag(), source_tag());
 }
 
+fn sink() -> ValkeyReplSink {
+  ValkeyReplSink::new(OutboundCfg::new(
+    TenantId::new(1),
+    DatabaseId::new(2),
+    RespVersion::Resp2,
+  ))
+}
+
+fn string_meta(version: u64, value: &[u8]) -> Vec<u8> {
+  encode_meta(&ValkeyMeta {
+    kind: ValkeyType::String,
+    version,
+    expire_at_ms: 0,
+    encoding: 0,
+    len_mode: 0,
+    exact_len: value.len() as i64,
+    ext_header: value.to_vec(),
+  })
+  .unwrap()
+}
+
 #[test]
-fn sink_encodes_mutation_keys_as_resp_array() {
+fn sink_projects_metadata_rows_through_the_cdc_encoder() {
   let source = AbortSource::new();
   let abort = source.token();
+  let key = meta_key(TenantId::new(1), DatabaseId::new(2), b"user:1");
+  let value = string_meta(5, b"value");
   let mutation_li = [LogicalMutation {
     op: ChangeOp::Put,
-    key: b"user:1",
-    value: Some(b"value"),
+    key: &key,
+    value: Some(&value),
     old_value: None,
     start_ts: Tso::new(1),
     commit_ts: Tso::new(2),
     origin: CdcOrigin::Local,
   }];
-  let mut sink = ValkeyReplSink::new(RespVersion::Resp2);
+  let mut sink = sink();
   let frame = block_on(sink.encode_batch(&batch(&mutation_li), TimeoutBudget::empty(), &abort))
     .unwrap()
     .unwrap();
-  assert_eq!(frame.mutation_cnt, 1);
+  assert_eq!(frame.mutation_cnt, 2);
   let mut decoder = RespDecoder::new(&frame.bytes);
-  let decoded = decoder.next_frame().unwrap().unwrap();
+  let select = decoder.next_frame().unwrap().unwrap();
   assert_eq!(
-    decoded,
-    RespFrame::Array(Some(vec![RespFrame::Bulk(Some(b"user:1"))]))
+    select,
+    RespFrame::Array(Some(vec![
+      RespFrame::Bulk(Some(b"SELECT")),
+      RespFrame::Bulk(Some(b"2")),
+    ]))
   );
+  let del = decoder.next_frame().unwrap().unwrap();
+  assert_eq!(
+    del,
+    RespFrame::Array(Some(vec![
+      RespFrame::Bulk(Some(b"DEL")),
+      RespFrame::Bulk(Some(b"user:1")),
+    ]))
+  );
+  let set = decoder.next_frame().unwrap().unwrap();
+  assert_eq!(
+    set,
+    RespFrame::Array(Some(vec![
+      RespFrame::Bulk(Some(b"SET")),
+      RespFrame::Bulk(Some(b"user:1")),
+      RespFrame::Bulk(Some(b"value")),
+    ]))
+  );
+  assert!(sink.offset() > 0);
 }
 
 #[test]
 fn empty_batch_emits_no_frame() {
   let source = AbortSource::new();
   let abort = source.token();
-  let mut sink = ValkeyReplSink::default();
+  let mut sink = sink();
   assert!(
     block_on(sink.encode_batch(&batch(&[]), TimeoutBudget::empty(), &abort,))
       .unwrap()
       .is_none()
   );
+}
+
+fn put<'a>(key: &'a [u8], value: &'a [u8]) -> LogicalMutation<'a> {
+  LogicalMutation {
+    op: ChangeOp::Put,
+    key,
+    value: Some(value),
+    old_value: None,
+    start_ts: Tso::new(1),
+    commit_ts: Tso::new(2),
+    origin: CdcOrigin::Local,
+  }
 }
 
 fn tagged_mutation<'a>(key: &'a [u8], tag: ReplicaTag) -> LogicalMutation<'a> {
@@ -125,31 +183,35 @@ fn source_rejects_a_foreign_replica_tag_and_accepts_its_own() {
 fn sink_drops_replica_origin_mutations() {
   let source = AbortSource::new();
   let abort = source.token();
-  let mutation_li = [
-    LogicalMutation {
-      op: ChangeOp::Put,
-      key: b"local:1",
-      value: Some(b"v"),
-      old_value: None,
-      start_ts: Tso::new(1),
-      commit_ts: Tso::new(2),
-      origin: CdcOrigin::Local,
-    },
-    tagged_mutation(b"replica:1", source_tag()),
-  ];
-  let mut sink = ValkeyReplSink::new(RespVersion::Resp2);
+  let local_key = meta_key(TenantId::new(1), DatabaseId::new(2), b"local:1");
+  let local_value = string_meta(5, b"v");
+  let replica_key = meta_key(TenantId::new(1), DatabaseId::new(2), b"replica:1");
+  let replica_value = string_meta(6, b"v");
+  let replica_row = LogicalMutation {
+    origin: CdcOrigin::Replica(source_tag()),
+    ..put(&replica_key, &replica_value)
+  };
+  let mutation_li = [put(&local_key, &local_value), replica_row];
+  let mut sink = sink();
   let frame = block_on(sink.encode_batch(&batch(&mutation_li), TimeoutBudget::empty(), &abort))
     .unwrap()
     .unwrap();
-  assert_eq!(frame.mutation_cnt, 1);
+  assert_eq!(frame.mutation_cnt, 2);
   let mut decoder = RespDecoder::new(&frame.bytes);
+  decoder.next_frame().unwrap().unwrap();
   let decoded = decoder.next_frame().unwrap().unwrap();
   assert_eq!(
     decoded,
-    RespFrame::Array(Some(vec![RespFrame::Bulk(Some(b"local:1"))]))
+    RespFrame::Array(Some(vec![
+      RespFrame::Bulk(Some(b"DEL")),
+      RespFrame::Bulk(Some(b"local:1")),
+    ]))
   );
 
-  let mutation_li = [tagged_mutation(b"replica:1", source_tag())];
+  let mutation_li = [LogicalMutation {
+    origin: CdcOrigin::Replica(source_tag()),
+    ..put(&replica_key, &replica_value)
+  }];
   assert!(
     block_on(sink.encode_batch(&batch(&mutation_li), TimeoutBudget::empty(), &abort))
       .unwrap()

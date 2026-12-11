@@ -3,9 +3,11 @@
 use core::slice::from_ref;
 
 use anydb_valkey_repl::{
-  Error, HashField, RDB_TYPE_STRING, RdbDecoder, RdbLimit, RdbVersion, SnapshotEntry,
-  SnapshotValue, StreamConsumer, StreamGroup, StreamId, StreamListpack, StreamPending,
-  StreamRecord, ZSetItem, crc64, decode_snapshot, encode_snapshot,
+  Error, HashField, RDB_OPCODE_FREQ, RDB_OPCODE_FUNCTION2, RDB_OPCODE_IDLE, RDB_OPCODE_SLOT_INFO,
+  RDB_OPCODE_UPDATE, RDB_TYPE_HASH_LISTPACK, RDB_TYPE_LIST_QUICKLIST_2, RDB_TYPE_SET_INTSET,
+  RDB_TYPE_SET_LISTPACK, RDB_TYPE_STRING, RDB_TYPE_ZSET_LISTPACK, RdbDecoder, RdbLimit, RdbVersion,
+  SnapshotEntry, SnapshotValue, StreamConsumer, StreamGroup, StreamId, StreamListpack,
+  StreamPending, StreamRecord, ZSetItem, crc64, decode_snapshot, encode_snapshot,
 };
 
 fn stream_record() -> StreamRecord {
@@ -59,7 +61,7 @@ fn entry_li() -> Vec<SnapshotEntry> {
         HashField {
           field: b"f2".to_vec(),
           value: b"v2".to_vec(),
-          expire_at_ms: Some(1_700_000_000_123),
+          expire_at_ms: None,
         },
       ]),
     },
@@ -317,4 +319,185 @@ fn double_expiry_before_a_key_is_rejected() {
     decode_snapshot(&framed(&body)),
     Err(Error::Corrupt)
   ));
+}
+
+/// Encodes one plain RDB length prefix.
+fn rdb_len(len: usize) -> Vec<u8> {
+  if len < 64 {
+    vec![len as u8]
+  } else if len < 16_384 {
+    vec![0x40 | (len >> 8) as u8, len as u8]
+  } else {
+    let mut out = vec![0x80];
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+    out
+  }
+}
+
+/// Encodes one plain RDB string.
+fn rdb_string(raw: &[u8]) -> Vec<u8> {
+  let mut out = rdb_len(raw.len());
+  out.extend_from_slice(raw);
+  out
+}
+
+/// Encodes one listpack of string elements.
+fn listpack(item_li: &[&[u8]]) -> Vec<u8> {
+  let mut body = Vec::new();
+  for item in item_li {
+    body.push(0x80 | (item.len() as u8));
+    body.extend_from_slice(item);
+    body.push(1 + item.len() as u8);
+  }
+  let mut out = Vec::new();
+  out.extend_from_slice(&((6 + body.len() + 1) as u32).to_le_bytes());
+  out.extend_from_slice(&(item_li.len() as u16).to_le_bytes());
+  out.extend_from_slice(&body);
+  out.push(0xFF);
+  out
+}
+
+/// Wraps one body into a checksummed `VALKEY081` stream.
+fn framed_valkey(body: &[u8]) -> Vec<u8> {
+  let mut raw = b"VALKEY081".to_vec();
+  raw.extend_from_slice(body);
+  raw.push(0xFF);
+  let checksum = crc64(&raw);
+  raw.extend_from_slice(&checksum.to_le_bytes());
+  raw
+}
+
+#[test]
+fn valkey_80_and_81_round_trip_field_deadlines() {
+  for (version, magic) in [
+    (RdbVersion::V80, b"VALKEY080"),
+    (RdbVersion::V81, b"VALKEY081"),
+  ] {
+    let entry_li = vec![SnapshotEntry {
+      db_id: 0,
+      key: b"hash".to_vec(),
+      expire_at_ms: None,
+      value: SnapshotValue::Hash(vec![HashField {
+        field: b"f".to_vec(),
+        value: b"v".to_vec(),
+        expire_at_ms: Some(1_700_000_000_123),
+      }]),
+    }];
+    let raw = encode_snapshot(&entry_li, version, 1, 0).unwrap();
+    assert_eq!(&raw[..9], magic);
+    let mut decoder = RdbDecoder::new();
+    decoder.feed(&raw);
+    let entry = decoder.next_entry().unwrap().unwrap();
+    decoder.finish().unwrap();
+    assert_eq!(entry, entry_li[0]);
+    assert_eq!(decoder.version(), Some(version));
+  }
+}
+
+#[test]
+fn valkey_81_consumes_every_annotation_opcode() {
+  let mut body = vec![RDB_OPCODE_IDLE];
+  body.extend_from_slice(&rdb_len(5));
+  body.push(RDB_OPCODE_FREQ);
+  body.push(9);
+  body.push(RDB_OPCODE_SLOT_INFO);
+  body.extend_from_slice(&rdb_len(1));
+  body.extend_from_slice(&rdb_len(2));
+  body.extend_from_slice(&rdb_len(3));
+  body.push(RDB_OPCODE_FUNCTION2);
+  body.extend_from_slice(&rdb_string(b"function code"));
+  body.push(RDB_OPCODE_UPDATE);
+  body.extend_from_slice(b"*1\r\n$4\r\nPING\r\n");
+  body.push(RDB_TYPE_STRING);
+  body.extend_from_slice(&rdb_string(b"k"));
+  body.extend_from_slice(&rdb_string(b"v"));
+  let decoded = decode_snapshot(&framed_valkey(&body)).unwrap();
+  assert_eq!(decoded.len(), 1);
+  assert_eq!(decoded[0].key, b"k");
+  assert_eq!(decoded[0].value, SnapshotValue::String(b"v".to_vec()));
+}
+
+#[test]
+fn valkey_80_rejects_inline_update_opcode() {
+  let mut body = vec![RDB_OPCODE_UPDATE];
+  body.extend_from_slice(b"*1\r\n$4\r\nPING\r\n");
+  let mut raw = b"VALKEY080".to_vec();
+  raw.extend_from_slice(&body);
+  raw.push(0xFF);
+  let checksum = crc64(&raw);
+  raw.extend_from_slice(&checksum.to_le_bytes());
+  assert!(matches!(decode_snapshot(&raw), Err(Error::Corrupt)));
+}
+
+#[test]
+fn valkey_81_decodes_intset_listpack_and_quicklist2_bodies() {
+  let mut body = Vec::new();
+  // SET_INTSET: 16-bit little-endian encoding, three values.
+  let mut intset = Vec::new();
+  intset.extend_from_slice(&2_u32.to_le_bytes());
+  intset.extend_from_slice(&3_u32.to_le_bytes());
+  for value in [1_i16, -2, 300] {
+    intset.extend_from_slice(&value.to_le_bytes());
+  }
+  body.push(RDB_TYPE_SET_INTSET);
+  body.extend_from_slice(&rdb_string(b"iset"));
+  body.extend_from_slice(&rdb_string(&intset));
+
+  // HASH_LISTPACK: alternating field/value listpack.
+  body.push(RDB_TYPE_HASH_LISTPACK);
+  body.extend_from_slice(&rdb_string(b"hlp"));
+  body.extend_from_slice(&rdb_string(&listpack(&[b"f1", b"v1", b"f2", b"v2"])));
+
+  // ZSET_LISTPACK: alternating member/score listpack.
+  body.push(RDB_TYPE_ZSET_LISTPACK);
+  body.extend_from_slice(&rdb_string(b"zlp"));
+  body.extend_from_slice(&rdb_string(&listpack(&[b"m", b"1.5"])));
+
+  // SET_LISTPACK: plain member listpack.
+  body.push(RDB_TYPE_SET_LISTPACK);
+  body.extend_from_slice(&rdb_string(b"slp"));
+  body.extend_from_slice(&rdb_string(&listpack(&[b"a", b"b"])));
+
+  // LIST_QUICKLIST_2: one packed node holding a listpack.
+  body.push(RDB_TYPE_LIST_QUICKLIST_2);
+  body.extend_from_slice(&rdb_string(b"ql"));
+  body.extend_from_slice(&rdb_len(1));
+  body.extend_from_slice(&rdb_len(2));
+  body.extend_from_slice(&rdb_string(&listpack(&[b"x", b"y"])));
+
+  let decoded = decode_snapshot(&framed_valkey(&body)).unwrap();
+  assert_eq!(
+    decoded[0].value,
+    SnapshotValue::Set(vec![b"1".to_vec(), b"-2".to_vec(), b"300".to_vec()])
+  );
+  assert_eq!(
+    decoded[1].value,
+    SnapshotValue::Hash(vec![
+      HashField {
+        field: b"f1".to_vec(),
+        value: b"v1".to_vec(),
+        expire_at_ms: None,
+      },
+      HashField {
+        field: b"f2".to_vec(),
+        value: b"v2".to_vec(),
+        expire_at_ms: None,
+      },
+    ])
+  );
+  assert_eq!(
+    decoded[2].value,
+    SnapshotValue::ZSet(vec![ZSetItem {
+      member: b"m".to_vec(),
+      score: 1.5,
+    }])
+  );
+  assert_eq!(
+    decoded[3].value,
+    SnapshotValue::Set(vec![b"a".to_vec(), b"b".to_vec()])
+  );
+  assert_eq!(
+    decoded[4].value,
+    SnapshotValue::List(vec![b"x".to_vec(), b"y".to_vec()])
+  );
 }

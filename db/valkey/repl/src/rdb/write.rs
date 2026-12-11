@@ -1,6 +1,11 @@
-//! Valkey RDB v10/v11 binary encoder.
+//! Valkey RDB v10/v11 and Valkey 9 (80/81) binary encoder.
 
 use core::mem::take;
+
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::little_endian::U64 as LeU64Wire,
+};
 
 use crate::{
   error::{Error, Result},
@@ -14,17 +19,27 @@ use crate::{
 };
 
 /// AUX field opcode.
-pub const RDB_OPCODE_AUX: u8 = 0xFA;
+pub const RDB_OPCODE_AUX: u8 = 250;
 /// Hash table resize hint opcode.
-pub const RDB_OPCODE_RESIZEDB: u8 = 0xFB;
+pub const RDB_OPCODE_RESIZEDB: u8 = 251;
 /// Millisecond expiry opcode.
-pub const RDB_OPCODE_EXPIRETIME_MS: u8 = 0xFC;
+pub const RDB_OPCODE_EXPIRETIME_MS: u8 = 252;
 /// Legacy second expiry opcode.
-pub const RDB_OPCODE_EXPIRETIME: u8 = 0xFD;
+pub const RDB_OPCODE_EXPIRETIME: u8 = 253;
 /// Database selector opcode.
-pub const RDB_OPCODE_SELECTDB: u8 = 0xFE;
+pub const RDB_OPCODE_SELECTDB: u8 = 254;
 /// End-of-file opcode.
-pub const RDB_OPCODE_EOF: u8 = 0xFF;
+pub const RDB_OPCODE_EOF: u8 = 255;
+/// LRU idle-time opcode.
+pub const RDB_OPCODE_IDLE: u8 = 248;
+/// LFU frequency opcode.
+pub const RDB_OPCODE_FREQ: u8 = 249;
+/// Function library opcode.
+pub const RDB_OPCODE_FUNCTION2: u8 = 245;
+/// Foreign per-slot size annotation opcode.
+pub const RDB_OPCODE_SLOT_INFO: u8 = 244;
+/// Inline replication command opcode, RDB 81.
+pub const RDB_OPCODE_UPDATE: u8 = 242;
 
 /// String container type.
 pub const RDB_TYPE_STRING: u8 = 0;
@@ -36,28 +51,85 @@ pub const RDB_TYPE_SET: u8 = 2;
 pub const RDB_TYPE_HASH: u8 = 4;
 /// Sorted set with binary doubles.
 pub const RDB_TYPE_ZSET_2: u8 = 5;
+/// Set of integers.
+pub const RDB_TYPE_SET_INTSET: u8 = 11;
 /// Stream listpacks introduced with RDB 10.
 pub const RDB_TYPE_STREAM_LISTPACKS_2: u8 = 19;
+/// Hash listpack introduced with RDB 10.
+pub const RDB_TYPE_HASH_LISTPACK: u8 = 16;
+/// Sorted-set listpack introduced with RDB 10.
+pub const RDB_TYPE_ZSET_LISTPACK: u8 = 17;
+/// Quicklist of listpack nodes introduced with RDB 10.
+pub const RDB_TYPE_LIST_QUICKLIST_2: u8 = 18;
+/// Set listpack introduced with RDB 11.
+pub const RDB_TYPE_SET_LISTPACK: u8 = 20;
 /// Stream listpacks introduced with RDB 11.
 pub const RDB_TYPE_STREAM_LISTPACKS_3: u8 = 21;
-/// Hash with per-field deadlines.
+/// Hash with per-field deadlines, introduced with Valkey RDB 80.
 pub const RDB_TYPE_HASH_2: u8 = 22;
 
 /// Magic header width.
 pub const RDB_MAGIC_LEN: usize = 9;
 /// Trailer checksum width.
 pub const RDB_CHECKSUM_LEN: usize = 8;
+/// Width of the fixed listpack header: total bytes and element count.
+pub const LISTPACK_HEAD_LEN: usize = 6;
+/// Width of the fixed intset header: encoding and element count.
+pub const INTSET_HEAD_LEN: usize = 8;
 
 /// Sentinel deadline of a persistent hash field, stored as `-1` milliseconds.
 pub const EXPIRY_NONE: u64 = u64::MAX;
+
+/// Little-endian 64-bit word used by every fixed RDB trailer and timestamp.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+pub(super) struct LeU64 {
+  /// Raw little-endian word.
+  pub(super) value: LeU64Wire,
+}
+
+impl LeU64 {
+  /// Wraps one native value.
+  #[inline]
+  pub(super) const fn new(value: u64) -> Self {
+    Self {
+      value: LeU64Wire::new(value),
+    }
+  }
+
+  /// Decodes one native value.
+  #[inline]
+  pub(super) const fn get(self) -> u64 {
+    self.value.get()
+  }
+}
+
+/// Nine-byte magic header of one RDB stream.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+pub(super) struct RdbMagic {
+  /// ASCII magic bytes.
+  pub(super) bytes: [u8; RDB_MAGIC_LEN],
+}
+
+/// Reads one little-endian 64-bit word and returns it with its width.
+#[inline]
+pub(super) fn read_le_u64(raw: &[u8]) -> Option<(u64, usize)> {
+  let (word, rest) = LeU64::ref_from_prefix(raw).ok()?;
+  Some((word.get(), raw.len() - rest.len()))
+}
 
 /// RDB dialect written for a PSYNC2 snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RdbVersion {
   /// RDB 10, used by Valkey 7.0 peers.
   V10,
-  /// RDB 11, used by Valkey 7.2 and 9 peers.
+  /// RDB 11, the last Redis-compatible version.
   V11,
+  /// Valkey RDB 80, introduced with Valkey 9.0.
+  V80,
+  /// Valkey RDB 81, introduced with Valkey 9.2.
+  V81,
 }
 
 impl RdbVersion {
@@ -68,6 +140,20 @@ impl RdbVersion {
     match self {
       Self::V10 => b"REDIS0010",
       Self::V11 => b"REDIS0011",
+      Self::V80 => b"VALKEY080",
+      Self::V81 => b"VALKEY081",
+    }
+  }
+
+  /// Numeric RDB version of this dialect.
+  #[inline]
+  #[must_use]
+  pub const fn number(self) -> u32 {
+    match self {
+      Self::V10 => 10,
+      Self::V11 => 11,
+      Self::V80 => 80,
+      Self::V81 => 81,
     }
   }
 
@@ -77,27 +163,33 @@ impl RdbVersion {
   pub const fn stream_type(self) -> u8 {
     match self {
       Self::V10 => RDB_TYPE_STREAM_LISTPACKS_2,
-      Self::V11 => RDB_TYPE_STREAM_LISTPACKS_3,
+      Self::V11 | Self::V80 | Self::V81 => RDB_TYPE_STREAM_LISTPACKS_3,
     }
   }
 
   /// Whether per-field hash deadlines are representable.
+  ///
+  /// `RDB_TYPE_HASH_2` is a Valkey-defined type, so only the `VALKEY` magic
+  /// dialects may emit it.
   #[inline]
   #[must_use]
   pub const fn supports_field_ttl(self) -> bool {
-    matches!(self, Self::V11)
+    matches!(self, Self::V80 | Self::V81)
+  }
+
+  /// Whether the dialect uses the `VALKEY` magic prefix.
+  #[inline]
+  #[must_use]
+  pub const fn is_valkey_magic(self) -> bool {
+    self.number() > 79
   }
 
   /// Resolves the dialect declared by a nine-byte magic header.
   #[must_use]
   pub fn from_magic(magic: &[u8]) -> Option<Self> {
-    if magic == Self::V10.magic().as_slice() {
-      Some(Self::V10)
-    } else if magic == Self::V11.magic().as_slice() {
-      Some(Self::V11)
-    } else {
-      None
-    }
+    [Self::V10, Self::V11, Self::V80, Self::V81]
+      .into_iter()
+      .find(|version| magic == version.magic().as_slice())
   }
 }
 
@@ -120,7 +212,10 @@ impl RdbWriter {
       version,
       finished: false,
     };
-    this.emit(version.magic());
+    let magic = RdbMagic {
+      bytes: *version.magic(),
+    };
+    this.emit(magic.as_bytes());
     this
   }
 
@@ -174,7 +269,7 @@ impl RdbWriter {
   /// Writes one absolute millisecond deadline.
   pub fn expire_ms(&mut self, expire_at_ms: u64) {
     self.emit(&[RDB_OPCODE_EXPIRETIME_MS]);
-    self.emit(&expire_at_ms.to_le_bytes());
+    self.emit_le_u64(expire_at_ms);
   }
 
   /// Writes one complete key record.
@@ -187,51 +282,43 @@ impl RdbWriter {
     if self.finished {
       return Err(Error::Rdb("writer already finished"));
     }
-    // Reject an unrepresentable record before emitting its expiry opcode, so
-    // a failed entry never leaves a dangling prefix in the stream.
-    if let SnapshotValue::Hash(field_li) = &entry.value
-      && field_li.iter().any(|field| field.expire_at_ms.is_some())
-      && !self.version.supports_field_ttl()
-    {
-      return Err(Error::Rdb("RDB 10 cannot store hash field deadlines"));
-    }
+    // The object type is resolved before any byte is written, so a record the
+    // dialect cannot represent never leaves a dangling expiry opcode behind.
+    let value_type = match &entry.value {
+      SnapshotValue::String(_) => RDB_TYPE_STRING,
+      SnapshotValue::Hash(field_li) => self.hash_type(field_li)?,
+      SnapshotValue::Set(_) => RDB_TYPE_SET,
+      SnapshotValue::ZSet(_) => RDB_TYPE_ZSET_2,
+      SnapshotValue::List(_) => RDB_TYPE_LIST,
+      SnapshotValue::Stream(_) => self.version.stream_type(),
+    };
     if let Some(expire_at_ms) = entry.expire_at_ms {
       self.expire_ms(expire_at_ms);
     }
+    self.header(value_type, &entry.key);
     match &entry.value {
-      SnapshotValue::String(value) => {
-        self.header(RDB_TYPE_STRING, &entry.key);
-        self.raw_string(value);
-      }
-      SnapshotValue::Hash(field_li) => {
-        self.hash(&entry.key, field_li)?;
-      }
+      SnapshotValue::String(value) => self.raw_string(value),
+      SnapshotValue::Hash(field_li) => self.hash_body(field_li, value_type == RDB_TYPE_HASH_2),
       SnapshotValue::Set(member_li) => {
-        self.header(RDB_TYPE_SET, &entry.key);
         self.encoded_len(member_li.len() as u64);
         for member in member_li {
           self.raw_string(member);
         }
       }
       SnapshotValue::ZSet(item_li) => {
-        self.header(RDB_TYPE_ZSET_2, &entry.key);
         self.encoded_len(item_li.len() as u64);
         for item in item_li {
           self.raw_string(&item.member);
-          self.emit(&item.score.to_bits().to_le_bytes());
+          self.emit_le_u64(item.score.to_bits());
         }
       }
       SnapshotValue::List(element_li) => {
-        self.header(RDB_TYPE_LIST, &entry.key);
         self.encoded_len(element_li.len() as u64);
         for element in element_li {
           self.raw_string(element);
         }
       }
-      SnapshotValue::Stream(record) => {
-        self.header(self.version.stream_type(), &entry.key);
-        self.stream(record);
-      }
+      SnapshotValue::Stream(record) => self.stream(record),
     }
     Ok(())
   }
@@ -242,8 +329,8 @@ impl RdbWriter {
       return;
     }
     self.emit(&[RDB_OPCODE_EOF]);
-    let checksum = self.crc.digest().to_le_bytes();
-    self.buf.extend_from_slice(&checksum);
+    let checksum = LeU64::new(self.crc.digest());
+    self.buf.extend_from_slice(checksum.as_bytes());
     self.finished = true;
   }
 
@@ -253,18 +340,26 @@ impl RdbWriter {
     self.raw_string(key);
   }
 
-  /// Writes one hash record.
-  fn hash(&mut self, key: &[u8], field_li: &[HashField]) -> Result<()> {
+  /// Resolves the hash object type of one record.
+  ///
+  /// This is the single field-deadline scan of an entry: the writer decides the
+  /// type and the body from its result instead of rescanning the field list.
+  fn hash_type(&self, field_li: &[HashField]) -> Result<u8> {
     let field_ttl = field_li.iter().any(|field| field.expire_at_ms.is_some());
-    if field_ttl && !self.version.supports_field_ttl() {
-      return Err(Error::Rdb("RDB 10 cannot store hash field deadlines"));
+    if !field_ttl {
+      return Ok(RDB_TYPE_HASH);
     }
-    let value_type = if field_ttl {
-      RDB_TYPE_HASH_2
+    if self.version.supports_field_ttl() {
+      Ok(RDB_TYPE_HASH_2)
     } else {
-      RDB_TYPE_HASH
-    };
-    self.header(value_type, key);
+      Err(Error::Rdb(
+        "this RDB dialect cannot store hash field deadlines",
+      ))
+    }
+  }
+
+  /// Writes the body of one hash record selected by [`Self::hash_type`].
+  fn hash_body(&mut self, field_li: &[HashField], field_ttl: bool) {
     self.encoded_len(field_li.len() as u64);
     for field in field_li {
       self.raw_string(&field.field);
@@ -276,10 +371,9 @@ impl RdbWriter {
           Some(expire_at_ms) => expire_at_ms,
           None => EXPIRY_NONE,
         };
-        self.emit(&expire_at_ms.to_le_bytes());
+        self.emit_le_u64(expire_at_ms);
       }
     }
-    Ok(())
   }
 
   /// Writes one stream record and its consumer groups.
@@ -315,9 +409,9 @@ impl RdbWriter {
   /// Writes one consumer with its acknowledged identifier list.
   fn consumer(&mut self, consumer: &StreamConsumer) {
     self.raw_string(&consumer.name);
-    self.emit(&consumer.seen_time_ms.to_le_bytes());
-    if self.version == RdbVersion::V11 {
-      self.emit(&consumer.active_time_ms.to_le_bytes());
+    self.emit_le_u64(consumer.seen_time_ms);
+    if self.version.number() >= 11 {
+      self.emit_le_u64(consumer.active_time_ms);
     }
     self.encoded_len(consumer.pel_id_li.len() as u64);
     for id in &consumer.pel_id_li {
@@ -330,7 +424,7 @@ impl RdbWriter {
     self.encoded_len(pending_li.len() as u64);
     for pending in pending_li {
       self.emit(&pending.id.to_wire());
-      self.emit(&pending.delivery_time_ms.to_le_bytes());
+      self.emit_le_u64(pending.delivery_time_ms);
       self.encoded_len(pending.delivery_count);
     }
   }
@@ -361,6 +455,12 @@ impl RdbWriter {
       self.emit(&[0x81]);
       self.emit(&len.to_be_bytes());
     }
+  }
+
+  /// Appends one little-endian 64-bit word.
+  fn emit_le_u64(&mut self, value: u64) {
+    let word = LeU64::new(value);
+    self.emit(word.as_bytes());
   }
 
   /// Appends bytes and feeds them into the running checksum.

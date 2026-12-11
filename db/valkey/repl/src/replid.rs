@@ -1,20 +1,15 @@
 //! Non-predictable Valkey replication identities.
 
-use std::{fs::File, io::Read};
-
 use crate::{
   error::{Error, Result},
   source::REPL_ID_LEN,
 };
 
-/// Random bytes drawn from `/dev/urandom` for one replication identifier.
+/// Random bytes drawn from the operating system for one replication identifier.
 pub const REPL_ID_ENTROPY_LEN: usize = REPL_ID_LEN / 2;
 
 /// Lowercase hexadecimal alphabet used by Valkey replication identifiers.
 const HEX_DIGIT: &[u8; 16] = b"0123456789abcdef";
-
-/// Character device that seeds a fresh replication identifier.
-const URANDOM: &str = "/dev/urandom";
 
 /// Replication identity of one primary, including the `PSYNC2` history slot.
 ///
@@ -30,7 +25,7 @@ pub struct ReplIdentity {
 }
 
 impl ReplIdentity {
-  /// Draws a fresh identity from `/dev/urandom`.
+  /// Draws a fresh identity from the operating system entropy source.
   ///
   /// There is deliberately no PID, clock or counter fallback: a predictable
   /// replication identifier would let a stale replica resume a foreign stream.
@@ -153,10 +148,9 @@ fn hex_pair(byte: &u8) -> [u8; 2] {
   ]
 }
 
-/// Reads 20 random bytes from `/dev/urandom`.
+/// Fills the identifier seed from the operating system entropy source.
 fn read_entropy() -> Result<[u8; REPL_ID_ENTROPY_LEN]> {
   let mut buf = [0_u8; REPL_ID_ENTROPY_LEN];
-  let mut file = File::open(URANDOM).map_err(Error::Entropy)?;
-  file.read_exact(&mut buf).map_err(Error::Entropy)?;
+  getrandom::fill(&mut buf).map_err(Error::Entropy)?;
   Ok(buf)
 }
