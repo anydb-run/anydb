@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use anydb_kv::KvClient;
+use hio::RemoteWake;
 
 use crate::{
   block::deadline_of,
@@ -15,7 +16,7 @@ use crate::{
   list::{ListPop, ListSide},
 };
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// `BLPOP`: blocks until an element is available or the deadline elapses.
   pub async fn blpop(
     &self,

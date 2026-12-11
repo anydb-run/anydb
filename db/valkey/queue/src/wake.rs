@@ -3,8 +3,9 @@
 //! A blocked consumer parks on a one-shot channel; the writer pushes a wake
 //! entry into the per-core mesh inbox of the owner core. The consumer core
 //! drains the inbox and resolves exactly the matching waiter, so an idle queue
-//! never burns CPU on polling. An optional remote sleep gate additionally wakes
-//! the owner core when the inbox is drained by a parked loop.
+//! never burns CPU on polling. A static remote-wake type drives the optional
+//! sleep gate that wakes the owner core when the inbox is drained by a parked
+//! loop.
 
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind};
 use anydb_valkey_store::parse_meta_key;
@@ -18,6 +19,46 @@ use hio_mesh::{CoreWakeGate, MpscInbox, MpscPush};
 /// One cross-core notification: key hash and the number of elements pushed.
 pub type KeyWakeMsg = ([u8; 8], u32);
 
+/// Remote-wake body that does nothing.
+///
+/// An owned inbox without a sleep gate has no cross-core producer to wake, so
+/// the local core consumes its own notifications directly.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopWake;
+
+impl RemoteWake for NoopWake {
+  #[inline]
+  fn wake(&self) -> IoResult<()> {
+    Ok(())
+  }
+}
+
+/// Portable remote wake backed by one static callable.
+///
+/// The callable is a generic type parameter instead of a bare function pointer,
+/// so the compiler monomorphizes the wake and a closure can carry captured
+/// state without erasing it behind a vtable.
+#[derive(Debug, Clone, Copy)]
+pub struct FnWake<F>(F);
+
+impl<F> FnWake<F> {
+  /// Wraps one callable wake body.
+  #[inline]
+  pub const fn new(wake: F) -> Self {
+    Self(wake)
+  }
+}
+
+impl<F> RemoteWake for FnWake<F>
+where
+  F: Fn() -> IoResult<()> + Send + Sync + Clone + 'static,
+{
+  #[inline]
+  fn wake(&self) -> IoResult<()> {
+    (self.0)()
+  }
+}
+
 /// Extracts the logical key hash embedded in one physical Valkey metadata key.
 ///
 /// A CDC event names `v{tid}{did}M{hash(k)}{k}`, so hashing the whole physical
@@ -26,17 +67,6 @@ pub type KeyWakeMsg = ([u8; 8], u32);
 #[must_use]
 pub fn cdc_key_hash(key: &[u8]) -> Option<[u8; 8]> {
   parse_meta_key(key).map(|view| view.hash)
-}
-
-/// Portable remote wake backed by a plain function pointer.
-#[derive(Clone, Copy)]
-struct WakeFn(fn() -> IoResult<()>);
-
-impl RemoteWake for WakeFn {
-  #[inline]
-  fn wake(&self) -> IoResult<()> {
-    (self.0)()
-  }
 }
 
 /// One-shot wake handle held by a parked consumer.
@@ -88,13 +118,13 @@ impl Default for Waiter {
 /// and the number of appended elements. The owning core drains the inbox and
 /// resolves the oldest local waiters of that key, so a blocked consumer on
 /// another core is woken without polling.
-pub struct KeyWakeInbox {
+pub struct KeyWakeInbox<W: RemoteWake = NoopWake> {
   inbox: MpscInbox<KeyWakeMsg>,
-  remote: Option<CoreWakeGate<WakeFn>>,
+  remote: Option<CoreWakeGate<W>>,
 }
 
-impl KeyWakeInbox {
-  /// Builds an empty inbox.
+impl KeyWakeInbox<NoopWake> {
+  /// Builds an empty inbox that owns no cross-core sleep gate.
   #[inline]
   #[must_use]
   pub fn new() -> Self {
@@ -106,12 +136,14 @@ impl KeyWakeInbox {
 
   /// Attaches the remote sleep gate of the owner core.
   ///
-  /// The wake function is invoked only while the owner core is parked, so a
+  /// The wake callable is invoked only while the owner core is parked, so a
   /// running core never pays a system call for a cross-core notification.
   #[must_use]
-  pub fn with_remote(mut self, wake: fn() -> IoResult<()>) -> Self {
-    self.remote = Some(CoreWakeGate::new(WakeFn(wake)));
-    self
+  pub fn with_remote<F>(self, wake: F) -> KeyWakeInbox<FnWake<F>>
+  where
+    F: Fn() -> IoResult<()> + Send + Sync + Clone + 'static,
+  {
+    self.with_remote_state(wake, CoreState::new())
   }
 
   /// Attaches a sleep gate that drives an existing executor [`CoreState`].
@@ -120,15 +152,22 @@ impl KeyWakeInbox {
   /// never observes `CORE_SLEEPING`, so a parked core would miss every remote
   /// wake.
   #[must_use]
-  pub fn with_remote_state(mut self, wake: fn() -> IoResult<()>, core_state: CoreState) -> Self {
-    self.remote = Some(CoreWakeGate::new_with_state(WakeFn(wake), core_state));
-    self
+  pub fn with_remote_state<F>(self, wake: F, core_state: CoreState) -> KeyWakeInbox<FnWake<F>>
+  where
+    F: Fn() -> IoResult<()> + Send + Sync + Clone + 'static,
+  {
+    KeyWakeInbox {
+      inbox: self.inbox,
+      remote: Some(CoreWakeGate::new_with_state(FnWake::new(wake), core_state)),
+    }
   }
+}
 
+impl<W: RemoteWake> KeyWakeInbox<W> {
   /// Creates a thread-safe producer handle for one owner core.
   #[inline]
   #[must_use]
-  pub fn handle(&self) -> KeyWakeHandle<'_> {
+  pub fn handle(&self) -> KeyWakeHandle<'_, W> {
     KeyWakeHandle {
       push: self.inbox.producer(),
       remote: self.remote.as_ref(),
@@ -200,7 +239,7 @@ impl KeyWakeInbox {
   }
 }
 
-impl Default for KeyWakeInbox {
+impl Default for KeyWakeInbox<NoopWake> {
   #[inline]
   fn default() -> Self {
     Self::new()
@@ -208,17 +247,17 @@ impl Default for KeyWakeInbox {
 }
 
 /// Owned or arena-borrowed per-core key-wake inbox.
-pub(crate) enum WakeSlot {
+pub(crate) enum WakeSlot<W: RemoteWake = NoopWake> {
   /// Inbox owned by the engine itself.
-  Owned(Box<KeyWakeInbox>),
+  Owned(Box<KeyWakeInbox<W>>),
   /// Inbox owned by a server arena that outlives the engine.
-  Borrowed(&'static KeyWakeInbox),
+  Borrowed(&'static KeyWakeInbox<W>),
 }
 
-impl WakeSlot {
+impl<W: RemoteWake> WakeSlot<W> {
   /// Borrows the bound inbox.
   #[inline]
-  pub(crate) fn get(&self) -> &KeyWakeInbox {
+  pub(crate) fn get(&self) -> &KeyWakeInbox<W> {
     match self {
       Self::Owned(inbox) => inbox.as_ref(),
       Self::Borrowed(inbox) => inbox,
@@ -227,12 +266,12 @@ impl WakeSlot {
 }
 
 /// Thread-safe producer half of one [`KeyWakeInbox`].
-pub struct KeyWakeHandle<'a> {
+pub struct KeyWakeHandle<'a, W: RemoteWake = NoopWake> {
   push: MpscPush<'a, KeyWakeMsg>,
-  remote: Option<&'a CoreWakeGate<WakeFn>>,
+  remote: Option<&'a CoreWakeGate<W>>,
 }
 
-impl KeyWakeHandle<'_> {
+impl<W: RemoteWake> KeyWakeHandle<'_, W> {
   /// Publishes one key change and the number of appended elements.
   ///
   /// # Errors
@@ -263,11 +302,11 @@ impl KeyWakeHandle<'_> {
   }
 }
 
-impl Clone for KeyWakeHandle<'_> {
+impl<W: RemoteWake> Clone for KeyWakeHandle<'_, W> {
   #[inline]
   fn clone(&self) -> Self {
     *self
   }
 }
 
-impl Copy for KeyWakeHandle<'_> {}
+impl<W: RemoteWake> Copy for KeyWakeHandle<'_, W> {}

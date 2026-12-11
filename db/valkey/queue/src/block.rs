@@ -19,6 +19,7 @@ use std::{collections::VecDeque, rc::Rc, time::Instant};
 use anydb_kv::KvClient;
 use anydb_valkey_store::key_hash8;
 use hio::{
+  RemoteWake,
   chan::{RecvTimeoutErr, oneshot::OneshotRx},
   time::{Sleep, sleep_until},
 };
@@ -246,7 +247,7 @@ pub(crate) enum BlockOutcome {
   Closed,
 }
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// Repeats `attempt` until it returns a value, the deadline elapses or the
   /// wake channel closes.
   ///

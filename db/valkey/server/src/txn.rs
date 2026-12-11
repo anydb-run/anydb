@@ -19,6 +19,7 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
+use hio::RemoteWake;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{error::Result, server::ValkeyServer};
@@ -219,7 +220,7 @@ fn scope_key(tenant_id: TenantId, db_id: DatabaseId, key: &[u8]) -> Vec<u8> {
   scope
 }
 
-impl<B: KvClient + 'static> ValkeyServer<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Current stamp of one tenant, database and key.
   #[must_use]
   pub fn watch_version(&self, tenant_id: u64, db_id: u64, key: &[u8]) -> u64 {

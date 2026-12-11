@@ -2,6 +2,7 @@
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::ValkeyMeta;
+use hio::RemoteWake;
 
 use crate::{
   engine::{TxnCtx, ValkeyQueue},
@@ -13,7 +14,7 @@ use crate::{
   stream_key::{bound_high, bound_low, entry_key},
 };
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// `XADD`: appends one entry and returns its identifier.
   ///
   /// `NOMKSTREAM` leaves a missing key alone. Trimming runs inside the same
@@ -333,8 +334,8 @@ fn resolve_add_id(add: AddId, last: StreamId, now_ms: u64) -> Result<StreamId> {
 }
 
 /// Appends one entry and applies the optional trimming request.
-async fn append_entry<B: KvClient + 'static>(
-  queue: &ValkeyQueue<B>,
+async fn append_entry<B: KvClient + 'static, W: RemoteWake>(
+  queue: &ValkeyQueue<B, W>,
   ctx: &mut TxnCtx<'_, B>,
   meta: &mut ValkeyMeta,
   id: StreamId,
@@ -382,8 +383,8 @@ async fn append_entry<B: KvClient + 'static>(
 }
 
 /// Records one appended identifier while keeping trimming side effects.
-fn finish_add<B: KvClient + 'static>(
-  queue: &ValkeyQueue<B>,
+fn finish_add<B: KvClient + 'static, W: RemoteWake>(
+  queue: &ValkeyQueue<B, W>,
   meta: &mut ValkeyMeta,
   id: StreamId,
 ) -> Result<()> {

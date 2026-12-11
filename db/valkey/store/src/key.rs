@@ -338,8 +338,8 @@ pub fn parse_version_key(raw: &[u8]) -> Option<PhysicalVersionKey<'_>> {
   if *tag != VERSION_TAG {
     return None;
   }
-  let (version_raw, rest) = rest.split_at_checked(size_of::<u64>())?;
-  let version = u64::from_be_bytes(version_raw.try_into().ok()?);
+  let (version_raw, rest) = U64::ref_from_prefix(rest).ok()?;
+  let version = version_raw.get();
   let (sub_raw, payload) = rest.split_first()?;
   Some(PhysicalVersionKey {
     tenant_id: TenantId::new(head.tenant_id.get()),

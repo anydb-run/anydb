@@ -14,6 +14,7 @@ use anydb_valkey_proto::{
   CmdArgList, Error as ProtoError, RespVersion, put_array_len, put_err_code, put_err_msg, put_null,
   put_ok, put_queued, put_simple,
 };
+use hio::RemoteWake;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
 
@@ -28,7 +29,7 @@ use crate::{
   session::ValkeySession,
 };
 
-impl<B: KvClient + 'static> ValkeyServer<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Rejects or queues one command received inside `MULTI`.
   pub(crate) fn cmd_queue(
     &self,

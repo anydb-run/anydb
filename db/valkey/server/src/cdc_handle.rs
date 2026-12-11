@@ -1,0 +1,254 @@
+//! Shared CDC control handle and its ordered change application.
+
+use core::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
+use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
+use anydb_cdc::{CdcChange, WatchEvent, WatchKind, WatchPayload};
+use anydb_kv::KvClient;
+use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
+use anydb_valkey_store::ValkeyType;
+use ihash::HashMap;
+
+use crate::{
+  backend::{ActiveSessionTable, TenantLuaState, TiKvClient, ValkeyBackend},
+  meta_codec::{
+    cdc_logical_key, client_core_id, decode_cancel_signal_tail, decode_epoch, decode_pubsub_value,
+    pubsub_row_parts, script_epoch_key, user_key_scope,
+  },
+  pubsub_hub::PubSubHub,
+  txn::WatchStore,
+};
+
+/// Shared control handle of one worker core's CDC-driven state.
+///
+/// It owns no engine of its own: every field is a clone of the listener's
+/// shared `Rc`, so applying a change reaches the exact sessions, subscribers
+/// and waiters the listener serves.
+#[derive(Clone)]
+pub struct ValkeyCdcHandle<B: KvClient + 'static = TiKvClient> {
+  pub(crate) pubsub: Rc<RefCell<PubSubHub>>,
+  pub(crate) script_epoch: Rc<RefCell<HashMap<TenantId, u64>>>,
+  pub(crate) watch: Rc<RefCell<WatchStore>>,
+  pub(crate) active: Rc<ActiveSessionTable>,
+  pub(crate) backend: Rc<ValkeyBackend<B>>,
+  pub(crate) lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
+  pub(crate) acl_dirty: Rc<RefCell<ihash::HashSet<TenantId>>>,
+  /// Greatest CDC watermark observed by this core.
+  pub(crate) cdc_ts: Rc<Cell<u64>>,
+  pub(crate) node_id: u64,
+  pub(crate) core_id: u32,
+}
+
+impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
+  /// Compute node identifier owning this handle.
+  #[inline]
+  #[must_use]
+  pub const fn node_id(&self) -> u64 {
+    self.node_id
+  }
+
+  /// Records one ordered CDC watermark so a reconnect can resume from it.
+  #[inline]
+  pub fn observe_cdc_ts(&self, ts: Tso) {
+    if ts.get() > self.cdc_ts.get() {
+      self.cdc_ts.set(ts.get());
+    }
+  }
+
+  /// Greatest CDC watermark this core has consumed.
+  #[inline]
+  #[must_use]
+  pub fn resolved_ts(&self) -> Tso {
+    Tso::new(self.cdc_ts.get())
+  }
+
+  /// Scopes holding at least one blocked consumer on this core.
+  #[inline]
+  #[must_use]
+  pub fn blocked_scope_li(&self) -> Vec<(TenantId, DatabaseId)> {
+    self.backend.blocked_scope_li()
+  }
+
+  /// Marks every locally cached metadata plane stale after a feed reconnect.
+  ///
+  /// A reconnect may have skipped rows the feed could not deliver, so the next
+  /// access reloads the function registry, script cache and ACL documents from
+  /// the control plane instead of trusting the cached epoch.
+  pub fn mark_resync(&self) {
+    for state in self.lua.borrow_mut().values_mut() {
+      state.registry = Rc::new(FunctionRegistry::new());
+      state.script_store = Rc::new(ScriptStore::new());
+      state.func_epoch = 0;
+      state.last_sync_ms = 0;
+    }
+    self.script_epoch.borrow_mut().clear();
+    let mut dirty = self.acl_dirty.borrow_mut();
+    for tenant_id in self.lua.borrow().keys() {
+      dirty.insert(*tenant_id);
+    }
+  }
+
+  /// Wakes the blocked consumers of one changed physical key.
+  ///
+  /// Only a real `M` metadata row with a logical key after its fixed head can
+  /// match a registered waiter; a versioned data row never does.
+  pub fn apply_watch_event(&self, event: &WatchEvent) -> usize {
+    let Some(key) = event.key() else {
+      return 0;
+    };
+    let Some((tenant_id, db_id)) = user_key_scope(key) else {
+      return 0;
+    };
+    let Some(logical) = cdc_logical_key(key) else {
+      return 0;
+    };
+    // A cross-node CDC row invalidates the watched scope with the logical key
+    // the transaction registered, so `EXEC` observes the conflict.
+    self.watch.borrow_mut().touch_event(tenant_id, logical);
+    let Some(queue) = self
+      .backend
+      .get_cached_queue(tenant_id, DatabaseId::new(db_id))
+    else {
+      return 0;
+    };
+    if queue.blocked_cnt() == 0 {
+      return 0;
+    }
+    let translated = WatchEvent {
+      payload: WatchPayload::Key(logical.to_vec()),
+      resolved_ts: event.resolved_ts,
+      kind: event.kind,
+    };
+    queue.on_watch_event(&translated)
+  }
+
+  /// Applies one ordered CDC change to pub/sub, Lua and blocked consumers.
+  ///
+  /// A catalog `SYS_CANCEL_SIGNAL` row addressed to this node carries a
+  /// cross-node `CLIENT KILL`; a `SYS_VALKEY_PUBSUB` row carries a peer
+  /// publication; a `SYS_VALKEY_FUNC` or epoch-key `SYS_VALKEY_SCRIPT` row
+  /// invalidates exactly one tenant's registry; a metadata row change wakes the
+  /// blocked queues with the kind implied by its persisted container type.
+  pub fn apply_cdc_change(&self, change: &CdcChange) -> usize {
+    let key = change.key.as_slice();
+    if let Some((tenant_id, engine, ..)) = anydb_tenant::parse_acl_doc_key(key)
+      && engine == EngineKind::Valkey
+    {
+      self.acl_dirty.borrow_mut().insert(tenant_id);
+      return 1;
+    }
+    if key.starts_with(&cancel_signal_prefix(self.node_id)) {
+      let Some(value) = change.value.as_deref() else {
+        return 0;
+      };
+      let Ok((tenant_id, client_id)) = decode_cancel_signal_tail(self.node_id, key) else {
+        return 0;
+      };
+      if client_core_id(client_id) != self.core_id {
+        return 0;
+      }
+      // The fixed signal value binds the same client and must carry only the
+      // trusted authentication mode; a forged publication cannot reach here.
+      let Ok(signal) = CancelSignal::decode(value) else {
+        return 0;
+      };
+      if signal.auth != CancelAuth::Trusted
+        || signal.reason != CancelReason::Terminate
+        || u64::from(signal.pid) != (client_id & u64::from(u32::MAX))
+      {
+        return 0;
+      }
+      return usize::from(self.active.kill_by_id(tenant_id, client_id) > 0);
+    }
+    if key.starts_with(anydb_valkey_store::SYS_VALKEY_PUBSUB) {
+      let Some(value) = change.value.as_deref() else {
+        return 0;
+      };
+      let Ok((tenant_id, is_shard, channel)) = pubsub_row_parts(key) else {
+        return 0;
+      };
+      let Ok((origin_node, origin_core, payload)) = decode_pubsub_value(value) else {
+        return 0;
+      };
+      // Only the publishing core already fanned the row out locally. Sibling
+      // cores of the same node have no shared subscriber registry, so they
+      // still need this row; skipping the whole node would drop every
+      // cross-core publication that never travelled through a mesh wake.
+      if origin_node == self.node_id && origin_core == u64::from(self.core_id) {
+        return 0;
+      }
+      return self
+        .pubsub
+        .borrow_mut()
+        .deliver_local(tenant_id, is_shard, &channel, payload);
+    }
+    if let Some(tenant_id) =
+      anydb_valkey_store::system_key_tenant(anydb_valkey_store::SYS_VALKEY_FUNC, key)
+    {
+      if let Some(state) = self.lua.borrow_mut().get_mut(&tenant_id) {
+        state.registry = Rc::new(FunctionRegistry::new());
+        state.func_epoch = 0;
+        state.last_sync_ms = 0;
+      }
+      return 1;
+    }
+    if let Some(tenant_id) =
+      anydb_valkey_store::system_key_tenant(anydb_valkey_store::SYS_VALKEY_SCRIPT, key)
+    {
+      // Only the flush epoch row invalidates the cache; a `SCRIPT LOAD` row
+      // must not self-clear, and another tenant must never be touched.
+      if key != script_epoch_key(tenant_id).as_slice() {
+        return 0;
+      }
+      let mut map = self.script_epoch.borrow_mut();
+      let Some(value) = change.value.as_deref() else {
+        return 0;
+      };
+      let Ok(epoch) = decode_epoch(Some(value)) else {
+        return 0;
+      };
+      map.insert(tenant_id, epoch);
+      drop(map);
+      if let Some(state) = self.lua.borrow_mut().get_mut(&tenant_id) {
+        state.script_store = Rc::new(ScriptStore::new());
+      }
+      return 1;
+    }
+    let Some(value) = change.value.as_deref() else {
+      return 0;
+    };
+    // One physical-row parse yields the tenant, database and logical key all at
+    // once, so the watch bump and the blocked-queue lookup never re-decode.
+    let Some(meta) = anydb_valkey_store::parse_meta_key(key) else {
+      return 0;
+    };
+    self
+      .watch
+      .borrow_mut()
+      .touch_event(meta.tenant_id, meta.key);
+    let Ok(decoded) = anydb_valkey_store::decode_meta(value) else {
+      return 0;
+    };
+    let kind = match decoded.kind {
+      ValkeyType::List | ValkeyType::ZSet => WatchKind::BlockingList,
+      ValkeyType::Stream => WatchKind::StreamRead,
+      _ => return 0,
+    };
+    let Some(queue) = self
+      .backend
+      .get_cached_queue(meta.tenant_id, DatabaseId::new(meta.db_id.get()))
+    else {
+      return 0;
+    };
+    if queue.blocked_cnt() == 0 {
+      return 0;
+    }
+    queue.on_watch_event(&WatchEvent {
+      payload: WatchPayload::Key(meta.key.to_vec()),
+      resolved_ts: change.commit_ts,
+      kind,
+    })
+  }
+}

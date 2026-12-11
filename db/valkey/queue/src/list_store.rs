@@ -7,6 +7,7 @@
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::{ValkeyMeta, ValkeyType, key_hash8};
+use hio::RemoteWake;
 
 use crate::{
   cfg::{
@@ -22,7 +23,7 @@ use crate::{
 /// Largest number of keys whose append count stays resident.
 pub(crate) const MAX_APPEND_TRACK_KEY: usize = 1 << 14;
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// Loads one list metadata row and drops it when it already expired.
   pub(crate) async fn list_load_meta(
     &self,

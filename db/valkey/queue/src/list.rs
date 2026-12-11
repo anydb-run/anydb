@@ -9,6 +9,7 @@
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::{ValkeyMeta, ValkeyType};
+use hio::RemoteWake;
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::I64,
 };
@@ -113,7 +114,7 @@ pub(crate) fn inline_fits(item_li: &[Vec<u8>], inline_max: usize, chunk: i64) ->
   item_li.len() <= chunk as usize && inline_len(item_li) <= inline_max
 }
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// `LPUSH`: prepends elements and returns the new length.
   pub async fn lpush(&self, key: &[u8], item_li: &[Vec<u8>]) -> Result<u64> {
     self.list_push(key, ListSide::Left, item_li, false).await

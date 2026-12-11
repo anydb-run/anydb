@@ -1,5 +1,4 @@
 //! Per-core Valkey protocol server over the shared `anydb_net` driver.
-
 use core::{
   cell::{Cell, RefCell},
   mem::size_of,
@@ -21,10 +20,11 @@ use anydb_net::{IoStream, TlsAcceptorSlot};
 use anydb_usage::UsageSender;
 use anydb_valkey_lua::SharedLuaEnv;
 use anydb_valkey_proto::RespVersion;
+use anydb_valkey_queue::{FnWake, NoopWake};
 use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyKeyspace};
 use getrandom::fill as fill_random;
 use hio::{
-  IoResult,
+  IoResult, RemoteWake,
   sync::{AbortToken, Notify},
 };
 use hio_buf::LocalBufMut;
@@ -38,16 +38,14 @@ use crate::{
   bootstrap::seed_tenant_id,
   error::{Error, Result},
   meta_codec::make_client_id,
-  pubsub_hub::{PubSubHub, PubSubInbox},
+  pubsub_hub::{MeshFanout, PubSubHub, PubSubInbox},
   repl_command::ReplPlane,
   server_spi::ValkeyHook,
   session::{OVERLAY_MAX_BYTE, ValkeySession, decode_idle_overlay},
   txn::WatchStore,
   wire::ValkeyWire,
 };
-
 const _: () = assert!(size_of::<ValkeyIdle>() <= OVERLAY_MAX_BYTE);
-
 /// Bound on one complete login negotiation.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bytes of the per-connection cancel secret.
@@ -56,10 +54,8 @@ pub(crate) const CANCEL_SECRET_BYTE: usize = 16;
 const CLIENT_ID_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Inline value bound used when a listener builds its own backend.
 const DEFAULT_INLINE_VALUE_MAX_BYTE: usize = STRING_CHUNK_BYTES;
-
 /// Cancel secret of every live driver connection.
 pub(crate) type CancelMap = HashMap<u64, [u8; CANCEL_SECRET_BYTE]>;
-
 /// Active Valkey session transport and state.
 pub struct ValkeyConn {
   /// Buffered RESP transport.
@@ -73,7 +69,6 @@ pub struct ValkeyConn {
   /// Driver connection identifier; zero before `conn_started`.
   pub(crate) id: u64,
 }
-
 impl ValkeyConn {
   /// Whether the connection can be dehydrated at the current boundary.
   #[must_use]
@@ -81,7 +76,6 @@ impl ValkeyConn {
     self.wire.is_clean_idle() && self.session.is_clean_idle()
   }
 }
-
 /// Bit flag: the deployment default user still requires an explicit `AUTH`.
 const IDLE_AUTH_REQUIRED: u8 = 1 << 0;
 /// Bit flag: the transport negotiated TLS.
@@ -90,7 +84,6 @@ const IDLE_TLS: u8 = 1 << 1;
 const IDLE_WIRE_CLEAN: u8 = 1 << 2;
 /// Bit flag: the session sat at a clean dehydration boundary.
 const IDLE_DEHYDRATABLE: u8 = 1 << 3;
-
 /// Idle Valkey session state kept while a socket rests in the idle pool.
 ///
 /// The slot holds only shared handles and scalars; the active [`ValkeySession`]
@@ -114,7 +107,6 @@ pub struct ValkeyIdle {
   /// Session flags: authentication, TLS, wire cleanliness and dehydration.
   flags: u8,
 }
-
 impl ValkeyIdle {
   /// Wraps one session for idle parking and releases the active session state.
   ///
@@ -154,21 +146,18 @@ impl ValkeyIdle {
       flags,
     }
   }
-
   /// Whether the deployment default user still requires an explicit `AUTH`.
   #[inline]
   #[must_use]
   pub const fn auth_required(&self) -> bool {
     self.flags & IDLE_AUTH_REQUIRED != 0
   }
-
   /// Whether the transport negotiated TLS.
   #[inline]
   #[must_use]
   pub const fn is_tls(&self) -> bool {
     self.flags & IDLE_TLS != 0
   }
-
   /// Rebuilds the active session from the parked light handle and overlay.
   ///
   /// # Errors
@@ -191,18 +180,15 @@ impl ValkeyIdle {
     ))
   }
 }
-
 impl IdleSessionSpi for ValkeyIdle {
   #[inline]
   fn can_dehydrate(&self) -> bool {
     self.flags & IDLE_DEHYDRATABLE != 0
   }
-
   #[inline]
   fn idle_timeout_ms(&self) -> u64 {
     self.idle_timeout_ms
   }
-
   fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
     if self.flags & IDLE_DEHYDRATABLE == 0 {
       return None;
@@ -210,7 +196,6 @@ impl IdleSessionSpi for ValkeyIdle {
     let payload = self.payload.take()?;
     Some(DehydratedOverlay { epoch: 0, payload })
   }
-
   fn rehydrate_overlay(&mut self, _epoch: u64, payload: &[u8]) -> CoreResult<(), BaseError> {
     if payload.is_empty() {
       return Err(BaseError::Protocol("empty Valkey idle overlay"));
@@ -220,7 +205,6 @@ impl IdleSessionSpi for ValkeyIdle {
     Ok(())
   }
 }
-
 /// Returns the shared policy handle of one session for idle parking.
 ///
 /// A resident role without a runtime ACL override reuses one `Rc<AclPolicy>`
@@ -242,12 +226,11 @@ fn shared_idle_policy<B: KvClient + 'static>(
     None => Rc::new(session.policy.clone()),
   }
 }
-
 /// Per-core Valkey protocol server.
 ///
 /// The key-value backend is a static generic with a production default, so the
 /// server keeps monomorphised storage calls and no storage enum dispatch.
-pub struct ValkeyServer<B: KvClient + 'static = TiKvClient> {
+pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = NoopWake> {
   /// Dialect a fresh connection starts in.
   version: RespVersion,
   /// Login resolver and connection-slot accounting.
@@ -264,10 +247,17 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient> {
   pub(crate) usage: Option<UsageSender>,
   /// Per-core pub/sub subscriber registry.
   pub(crate) pubsub: Rc<RefCell<PubSubHub>>,
+  /// Typed cross-core fan-out targets of this worker core.
+  pub(crate) mesh_peer: RefCell<MeshFanout<W>>,
   /// Last observed `SCRIPT FLUSH` epoch per tenant.
   pub(crate) script_epoch: Rc<RefCell<HashMap<TenantId, u64>>>,
   /// Cross-core publish inbox of this worker core.
-  pub(crate) mesh_in: Rc<PubSubInbox>,
+  pub(crate) mesh_in: Rc<PubSubInbox<W>>,
+  /// Local wake signal of the mesh inbox.
+  ///
+  /// A same-core publish and a remote mesh arrival both notify it, so an
+  /// active loop parked in `await_push` resolves without polling.
+  pub(crate) mesh_notify: Rc<Notify>,
   /// Watched-key snapshot stamps.
   pub(crate) watch: Rc<RefCell<WatchStore>>,
   /// Per-tenant inbound replication links.
@@ -276,6 +266,13 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient> {
   pub(crate) active: Rc<ActiveSessionTable>,
   /// Key-value backend serving store commands and Lua `redis.call`.
   pub(crate) backend: Rc<ValkeyBackend<B>>,
+  /// Control-plane client of `<prefix>_sys`.
+  ///
+  /// Cancel signals and ACL metadata live in the system keyspace, so a
+  /// dedicated client keeps them out of the Valkey data keyspace. The daemon
+  /// overrides it with the resolved system client; a bare construction that
+  /// shares one keyspace reuses the backend client.
+  pub(crate) control: B,
   /// Per-tenant Lua function registries and script caches.
   pub(crate) lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
   /// Standard-library prototype reused by every script execution of this core.
@@ -285,6 +282,8 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient> {
   /// A dirty tenant reloads its ACL documents from `<prefix>_sys` before the
   /// next ACL-sensitive operation, so a steady-state command never polls.
   pub(crate) acl_dirty: Rc<RefCell<HashSet<TenantId>>>,
+  /// Greatest CDC watermark consumed by this core.
+  pub(crate) cdc_ts: Rc<Cell<u64>>,
   /// Cluster node identifier stamped into usage slices.
   node_id: u64,
   /// Worker core index encoded into every wire connection identifier.
@@ -298,8 +297,7 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient> {
   /// Accumulated command CPU time in microseconds.
   cpu_us: Cell<u64>,
 }
-
-impl<B: KvClient + 'static> ValkeyServer<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Drains one bounded batch of queued GC versions of `(tenant_id, db_id)`.
   pub async fn drain_store_gc(&self, tenant_id: TenantId, db_id: DatabaseId, batch: usize) -> bool {
     let Ok(store) = self.backend.open(tenant_id, db_id) else {
@@ -307,7 +305,6 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     };
     store.drain_gc(batch).await.is_ok()
   }
-
   /// Drains one bounded GC batch of every active tenant and database.
   ///
   /// Returns the number of `(tenant_id, db_id)` pairs whose drain failed, so
@@ -340,14 +337,12 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     failed
   }
 }
-
-impl<B: KvClient + 'static> ValkeyServer<B> {
+impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
   /// Builds a server over one shared auth plane, data client and keyspace.
   #[must_use]
   pub fn new(auth: Rc<ValkeyAuthPlane<B>>, client: B, keyspace: ValkeyKeyspace) -> Self {
     Self::new_version(auth, client, keyspace, RespVersion::Resp2)
   }
-
   /// Builds a server over one shared auth plane, data client, keyspace id and prefix.
   #[must_use]
   pub fn new_prefix(
@@ -358,7 +353,6 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
   ) -> Self {
     Self::new(auth, client, ValkeyKeyspace::new(keyspace_id, prefix))
   }
-
   /// Builds a server over one shared auth plane, data client, keyspace and dialect.
   #[must_use]
   pub fn new_version(
@@ -377,7 +371,32 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       version,
     )
   }
-
+  /// Builds a server whose mesh inbox wakes a parked loop through `wake`.
+  ///
+  /// The callable is a static generic, so the wake path stays monomorphized
+  /// and no bare function pointer is stored.
+  #[must_use]
+  pub fn new_with_wake<F>(
+    auth: Rc<ValkeyAuthPlane<B>>,
+    client: B,
+    keyspace: ValkeyKeyspace,
+    wake: F,
+  ) -> ValkeyServer<B, FnWake<F>>
+  where
+    F: Fn() -> IoResult<()> + Send + Sync + Clone + 'static,
+  {
+    let backend = Rc::new(ValkeyBackend::new(
+      client,
+      keyspace,
+      DEFAULT_INLINE_VALUE_MAX_BYTE,
+    ));
+    Self::assemble_with(
+      auth,
+      backend,
+      RespVersion::Resp2,
+      PubSubInbox::new().with_remote(wake),
+    )
+  }
   /// Builds a server over one auth plane and an already shared backend.
   ///
   /// Every listener and the background GC of one worker core share the same
@@ -387,17 +406,26 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
   pub fn with_backend(auth: Rc<ValkeyAuthPlane<B>>, backend: Rc<ValkeyBackend<B>>) -> Self {
     Self::assemble(auth, backend, RespVersion::Resp2)
   }
-
   /// Assembles one server over a resolved backend.
   fn assemble(
     auth: Rc<ValkeyAuthPlane<B>>,
     backend: Rc<ValkeyBackend<B>>,
     version: RespVersion,
   ) -> Self {
+    Self::assemble_with(auth, backend, version, PubSubInbox::new())
+  }
+  /// Assembles one server over a resolved backend and one mesh inbox.
+  fn assemble_with<W: RemoteWake>(
+    auth: Rc<ValkeyAuthPlane<B>>,
+    backend: Rc<ValkeyBackend<B>>,
+    version: RespVersion,
+    mesh_in: PubSubInbox<W>,
+  ) -> ValkeyServer<B, W> {
     let default_tenant = auth
       .default_tenant()
       .map(|name| LocalHipStr::from(name.to_owned()));
-    Self {
+    let control = backend.client().clone();
+    ValkeyServer {
       version,
       auth,
       guard: Rc::new(RefCell::new(HashMap::new())),
@@ -406,15 +434,19 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       default_tenant,
       usage: None,
       pubsub: Rc::new(RefCell::new(PubSubHub::new())),
+      mesh_peer: RefCell::new(MeshFanout::new()),
       script_epoch: Rc::new(RefCell::new(HashMap::new())),
-      mesh_in: Rc::new(PubSubInbox::new(Rc::new(Notify::new()))),
+      mesh_in: Rc::new(mesh_in),
+      mesh_notify: Rc::new(Notify::new()),
       watch: Rc::new(RefCell::new(WatchStore::new())),
       repl: RefCell::new(ReplPlane::new()),
       active: Rc::new(ActiveSessionTable::new()),
       backend,
+      control,
       lua: Rc::new(RefCell::new(HashMap::new())),
       lua_env: SharedLuaEnv::new(),
       acl_dirty: Rc::new(RefCell::new(HashSet::new())),
+      cdc_ts: Rc::new(Cell::new(0)),
       node_id: 0,
       core_id: 0,
       conn_id: Cell::new(0),
@@ -423,84 +455,81 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       cpu_us: Cell::new(0),
     }
   }
-
+}
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Records one accepted connection.
   pub(crate) fn record_connection(&self) {
     self.total_conn.set(self.total_conn.get().saturating_add(1));
   }
-
   /// Records one processed command and its CPU time.
   pub(crate) fn record_command(&self, cpu_us: u64) {
     self.total_cmd.set(self.total_cmd.get().saturating_add(1));
     self.cpu_us.set(self.cpu_us.get().saturating_add(cpu_us));
   }
-
   /// Connections accepted by this core since start.
   #[inline]
   pub(crate) fn total_conn(&self) -> u64 {
     self.total_conn.get()
   }
-
   /// Commands processed by this core since start.
   #[inline]
   pub(crate) fn total_cmd(&self) -> u64 {
     self.total_cmd.get()
   }
-
   /// Accumulated command CPU time in microseconds.
   #[inline]
   pub(crate) fn cpu_us(&self) -> u64 {
     self.cpu_us.get()
   }
-
   /// Live connection count of this core.
   #[inline]
   pub(crate) fn live_conn(&self) -> usize {
     self.active.len()
   }
-
   /// Shares the active-session table across listeners of the same reactor.
   #[must_use]
   pub fn with_shared_active_table(mut self, active: Rc<ActiveSessionTable>) -> Self {
     self.active = active;
     self
   }
-
   /// Dialect this listener advertises in `HELLO`.
   #[inline]
   #[must_use]
   pub const fn version(&self) -> RespVersion {
     self.version
   }
-
   /// Binds a deployment tenant used when no routing hint is present.
   #[must_use]
   pub fn with_default_tenant(mut self, tenant: impl Into<LocalHipStr<'static>>) -> Self {
     self.default_tenant = Some(tenant.into());
     self
   }
-
   /// Attaches the billing ring of the owning worker core.
   #[must_use]
   pub fn with_usage(mut self, sender: UsageSender) -> Self {
     self.usage = Some(sender);
     self
   }
-
-  /// Attaches the sleep gate used to wake this core on a cross-core publish.
+  /// Binds the control-plane client of `<prefix>_sys`.
+  ///
+  /// Cancel signals and runtime ACL documents never share the Valkey data
+  /// keyspace, so the daemon binds the resolved system client here.
   #[must_use]
-  pub fn with_mesh_remote(mut self, wake: fn() -> IoResult<()>) -> Self {
-    self.mesh_in = Rc::new(PubSubInbox::new(Rc::new(Notify::new())).with_remote(wake));
+  pub fn with_control_client(mut self, control: B) -> Self {
+    self.control = control;
     self
   }
-
+  /// Control-plane client of `<prefix>_sys`.
+  #[inline]
+  pub(crate) fn control_client(&self) -> &B {
+    &self.control
+  }
   /// Stamps the cluster node identifier into every usage slice.
   #[must_use]
   pub fn with_node_id(mut self, node_id: u64) -> Self {
     self.node_id = node_id;
     self
   }
-
   /// Stamps the worker core index into every wire connection identifier.
   ///
   /// Two listeners of the same node must pass distinct core indices; otherwise
@@ -510,14 +539,12 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     self.core_id = core_id;
     self
   }
-
   /// Enables immediate TLS negotiation on every accepted transport.
   #[must_use]
   pub fn with_tls(mut self, slot: TlsAcceptorSlot) -> Self {
     self.tls = Some(slot);
     self
   }
-
   /// Builds the driver hook that releases parked connection slots.
   #[must_use]
   pub fn hook(&self) -> ValkeyHook<B> {
@@ -527,26 +554,22 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       cancel: Rc::clone(&self.cancel),
     }
   }
-
   /// Login resolver shared by every session of this core.
   #[inline]
   #[must_use]
   pub fn auth(&self) -> &ValkeyAuthPlane<B> {
     self.auth.as_ref()
   }
-
   /// Deployment default tenant used when no routing hint is present.
   #[inline]
   #[must_use]
   pub(crate) fn default_tenant(&self) -> Option<&str> {
     self.default_tenant.as_ref().map(LocalHipStr::as_str)
   }
-
   /// Kills one active connection by wire `client_id` inside `tenant_id`.
   pub(crate) fn kill_session_by_id(&self, tenant_id: TenantId, client_id: u64) -> u64 {
     self.active.kill_by_id(tenant_id, client_id)
   }
-
   /// Kills every active connection in `tenant_name` authenticated as `user`.
   pub(crate) fn kill_session_by_user(
     &self,
@@ -556,27 +579,24 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
   ) -> u64 {
     self.active.kill_by_user(tenant_name, user, skip_client_id)
   }
-
   /// Compute node identifier of this listener.
   #[inline]
   #[must_use]
   pub(crate) const fn node_id(&self) -> u64 {
     self.node_id
   }
-
   /// Worker core index of this listener.
   #[inline]
   #[must_use]
   pub(crate) const fn core_id(&self) -> u32 {
     self.core_id
   }
-
   /// Allocates the next wire connection identifier.
   ///
-  /// Bit 63 stays clear so the signed wire form never clamps. The high 20 bits
-  /// carry the stateless `node_id`, the next 8 carry the worker core and the
-  /// low 35 are a per-core sequence mixed with a golden-ratio step. An odd
-  /// multiplier is a bijection modulo `2^35`, so distinct per-core sequence
+  /// Bit 63 stays clear so the signed wire form never clamps. The high 32 bits
+  /// carry the full stateless `node_id`, the next 8 carry the worker core and
+  /// the low 23 are a per-core sequence mixed with a golden-ratio step. An odd
+  /// multiplier is a bijection modulo `2^23`, so distinct per-core sequence
   /// values never collide and two cores of one node cannot alias each other.
   fn next_client_id(&self) -> u64 {
     let seq = self.conn_id.get().wrapping_add(1).max(1);
@@ -584,7 +604,6 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     let mixed = seq.wrapping_mul(CLIENT_ID_STEP);
     make_client_id(self.node_id, self.core_id, mixed)
   }
-
   /// Negotiates one accepted transport into an authenticated connection.
   pub(crate) async fn login(&self, raw: RawConn, abort: AbortToken) -> Result<ValkeyConn> {
     if abort.is_aborted() {
@@ -635,7 +654,6 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     self.try_default_login(&mut conn, &abort).await;
     Ok(conn)
   }
-
   /// Authenticates the deployment default user when one is configured.
   async fn try_default_login(&self, conn: &mut ValkeyConn, abort: &AbortToken) {
     let mut stamp = conn.session.acl_sync_stamp;
@@ -673,7 +691,6 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     conn.session.authenticate(lookup);
     conn.lease = Some(lease);
   }
-
   /// Builds one login request from the current session routing facts.
   fn login_req<'a>(
     &'a self,
@@ -691,7 +708,6 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       default_tenant: self.default_tenant.as_ref().map(LocalHipStr::as_str),
     }
   }
-
   /// Releases the reserved slot of one closed connection.
   pub(crate) async fn close_conn(&self, mut conn: ValkeyConn) {
     self.active.remove(conn.session.client_id);
@@ -704,7 +720,6 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     }
     self.release_guard(conn.id).await;
   }
-
   /// Releases the slot reserved for one driver connection identifier.
   pub(crate) async fn release_guard(&self, id: u64) {
     let lease = self.guard.borrow_mut().remove(&id);
@@ -712,7 +727,6 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       let _ = self.auth.release_conn_lease(lease).await;
     }
   }
-
   /// Parks one connection at a clean boundary.
   pub(crate) fn park_conn(
     &self,
@@ -747,7 +761,6 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       deep_delay_ms: 0,
     }))
   }
-
   /// Flushes every push frame queued for one subscribed connection.
   ///
   /// Returns `false` when the reply or the outbox encoding failed, so the

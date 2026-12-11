@@ -8,6 +8,7 @@
 //! group version and are skipped lazily once their consumer is gone.
 
 use anydb_kv::{KvClient, MutationEntry};
+use hio::RemoteWake;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
@@ -47,7 +48,7 @@ pub(crate) struct ConsumerSlot {
   pub created: bool,
 }
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// Writes one group metadata row.
   pub(crate) fn group_store(
     &self,

@@ -356,23 +356,28 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
   /// # Errors
   ///
   /// Returns [`Error::Protocol`] for a malformed clause.
-  pub(crate) fn preview_set_user(
+  /// Validates and previews `ACL SETUSER` over an explicit base record.
+  ///
+  /// A runtime ACL CAS reads the persisted document inside its transaction and
+  /// passes that record here, so two peers never merge clauses over stale local
+  /// state.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Protocol`] for a malformed clause.
+  pub(crate) fn preview_set_user_from(
     &self,
     tenant_name: &str,
     name: &str,
     clause_li: &[Vec<u8>],
+    existing: Option<AclUserRecord>,
   ) -> Result<AclUserRecord, Error> {
     validate_clause_li(clause_li)?;
-    let key = (
-      LocalHipStr::from(tenant_name.to_owned()),
-      LocalHipStr::from(name.to_owned()),
-    );
-    let existing = self.user_map.borrow().get(&key).cloned();
     let mut record = match existing {
       Some(record) => record,
       None => AclUserRecord {
-        tenant_name: key.0,
-        name: key.1,
+        tenant_name: LocalHipStr::from(tenant_name.to_owned()),
+        name: LocalHipStr::from(name.to_owned()),
         enabled: true,
         policy: self.resident_policy(tenant_name, name)?,
         credential: None,

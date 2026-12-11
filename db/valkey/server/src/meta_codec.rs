@@ -20,7 +20,10 @@ use crate::{
 };
 
 /// Number of high bits carrying the owning node in every wire `CLIENT ID`.
-pub const CLIENT_NODE_BIT: u32 = 20;
+///
+/// The full 32-bit random `cluster_node_id` is preserved, so a cross-node
+/// `CLIENT KILL` never aliases a peer that differs only in its high bits.
+pub const CLIENT_NODE_BIT: u32 = 32;
 /// Number of middle bits carrying the owning worker core.
 pub const CLIENT_CORE_BIT: u32 = 8;
 /// Shift of the node field inside one wire `CLIENT ID`.
@@ -286,9 +289,10 @@ pub const fn client_core_id(client_id: u64) -> u32 {
 
 /// Builds one 63-bit wire `CLIENT ID` from its node, core and sequence fields.
 ///
-/// Bit 63 stays clear, so the value always survives a signed wire conversion
-/// without clamping; the node and core fields never overlap the sequence, so
-/// two cores of one node cannot collide.
+/// The layout is 32 node bits, 8 core bits and 23 sequence bits. Bit 63 stays
+/// clear, so the value always survives a signed wire conversion without
+/// clamping; a single core can issue more than eight million identifiers
+/// before its sequence wraps, and the full random node id is never truncated.
 #[inline]
 #[must_use]
 pub const fn make_client_id(node_id: u64, core_id: u32, seq: u64) -> u64 {
@@ -388,7 +392,7 @@ pub fn encode_acl_user(tenant_id: TenantId, record: &AclUserRecord) -> Result<Ve
   Ok(writer.buf)
 }
 
-/// Decodes one [`AclUserRecord`] stored under `SYS_VALKEY_ACU`.
+/// Decodes one [`AclUserRecord`] stored under `SYS_TENANT_ACL_DOC`.
 ///
 /// # Errors
 ///

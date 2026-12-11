@@ -3,8 +3,8 @@
 use std::{io::Error as IoError, time::Instant};
 
 use anydb_base::{
-  DatabaseId, Error as BaseError, LeaseOwnerId, TenantId, TimeoutBudget, cas_backoff_wait,
-  tso_physical_ms,
+  DatabaseId, Error as BaseError, LeaseOwnerId, TenantId, TimeoutBudget, cas_backoff_wait, now_ms,
+  strinc, tso_physical_ms,
 };
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
@@ -13,14 +13,15 @@ use anydb_valkey_store::{
   DbMapEntry, Error as StoreError, Result as StoreResult, db_end, db_map_encode, db_map_key,
   parse_db_id_from_user_key, tenant_end, tenant_prefix,
 };
+use hio::RemoteWake;
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::ValkeyBackend,
   error::{Error, Result},
   meta_codec::{
-    cancel_signal_row_key, db_map_logical_id, db_map_range, decode_cancel_signal_tail,
-    decode_epoch, encode_epoch,
+    cancel_signal_row_key, client_core_id, db_map_logical_id, db_map_range,
+    decode_cancel_signal_tail, decode_epoch, encode_epoch,
   },
   server::ValkeyServer,
 };
@@ -373,12 +374,12 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   /// fixed key tail binds the target tenant and wire client identifier.
   pub(crate) async fn write_cancel_signal(
     &self,
+    control: &B,
     target_node_id: u64,
     tenant_id: TenantId,
     client_id: u64,
   ) -> Result<()> {
-    let ts = self
-      .client()
+    let ts = control
       .tso()
       .await
       .map_err(|err| map_kv_err("valkey cancel tso failed", err))?;
@@ -393,7 +394,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     let key = cancel_signal_row_key(target_node_id, tenant_id, client_id);
     for attempt in 0..META_CAS_MAX_RETRY {
       let mut txn = TiKvTxn::begin(
-        self.client().clone(),
+        control.clone(),
         TxnCfg::optimistic(),
         TimeoutBudget::empty(),
       )
@@ -515,7 +516,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   }
 }
 
-impl<B: KvClient + 'static> ValkeyServer<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Consumes every catalog cancel signal addressed to this node and reclaims
   /// the rows.
   ///
@@ -529,9 +530,8 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
   /// Returns the scan or commit failure that ended the pass.
   pub async fn consume_cancel_signal(&self) -> Result<usize> {
     let begin = cancel_signal_prefix(self.node_id());
-    let mut end = begin.clone();
-    end.extend_from_slice(&[0xFF_u8; 17]);
-    let client = self.backend.client();
+    let end = strinc(&begin).ok_or(Error::Protocol("valkey cancel signal prefix overflow"))?;
+    let client = self.control_client();
     let ts = client
       .tso()
       .await
@@ -551,20 +551,41 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       })
       .await
       .map_err(|err| Error::Base(BaseError::from(err)))?;
+    let now_ms = now_ms();
     let mut killed = 0_usize;
     let mut primary = None;
     let mut delete_li = Vec::with_capacity(pair_li.len());
     for (key, value) in pair_li {
       let Ok((tenant_id, client_id)) = decode_cancel_signal_tail(self.node_id(), &key) else {
+        // A malformed row inside this node's prefix can never name a session;
+        // reclaim it so it does not starve the bounded scan window.
+        primary.get_or_insert(key.clone());
+        delete_li.push(MutationEntry::delete(&key));
         continue;
       };
+      let owned_here = client_core_id(client_id) == self.core_id();
       let Ok(signal) = CancelSignal::decode(&value) else {
+        primary.get_or_insert(key.clone());
+        delete_li.push(MutationEntry::delete(&key));
         continue;
       };
       if signal.auth != CancelAuth::Trusted
         || signal.reason != CancelReason::Terminate
         || u64::from(signal.pid) != (client_id & u64::from(u32::MAX))
       {
+        // A row that cannot pass the trusted-signal validation is corrupt or
+        // forged, so it is reclaimed instead of blocking the next scan.
+        primary.get_or_insert(key.clone());
+        delete_li.push(MutationEntry::delete(&key));
+        continue;
+      }
+      if !owned_here {
+        // A live signal of a sibling core is consumed by that core; deleting it
+        // here would silently cancel the kill. Only an expired row is garbage.
+        if !signal.is_live(now_ms) {
+          primary.get_or_insert(key.clone());
+          delete_li.push(MutationEntry::delete(&key));
+        }
         continue;
       }
       killed = killed.saturating_add(usize::from(

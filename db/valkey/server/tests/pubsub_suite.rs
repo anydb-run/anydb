@@ -168,7 +168,9 @@ fn cdc_event_fans_out_on_the_shard_channel() {
   let mut sub = session(14);
   run(&server, &mut sub, &["SSUBSCRIBE", "invalidated"]);
   assert_eq!(
-    server.on_watch_event(TenantId::new(0), &key_event(b"invalidated")),
+    server
+      .on_watch_event(TenantId::new(0), &key_event(b"invalidated"))
+      .expect("watch event"),
     1
   );
   let (out, _) = run(&server, &mut sub, &["PING"]);
@@ -273,7 +275,9 @@ fn shard_channels_and_cdc_events_stay_inside_one_tenant() {
   assert_eq!(out, b"*2\r\n$4\r\nleft\r\n:0\r\n");
 
   assert_eq!(
-    server.on_watch_event(TenantId::new(8), &key_event(b"left")),
+    server
+      .on_watch_event(TenantId::new(8), &key_event(b"left"))
+      .expect("watch event"),
     0
   );
   let (out, _) = run(&server, &mut sub_a, &["PING"]);

@@ -12,6 +12,7 @@ use anydb_valkey_proto::{
   CmdArg, CmdArgList, Error as ProtoError, RespVersion, put_array_len, put_bulk, put_err_msg,
   put_integer, put_noperm, put_null, put_push_len,
 };
+use hio::RemoteWake;
 use hio_buf::LocalBufMut;
 
 use crate::{
@@ -77,7 +78,7 @@ pub(crate) fn put_subscribed_error(out: &mut LocalBufMut, name: &[u8]) -> Result
   Ok(())
 }
 
-impl<B: KvClient + 'static> ValkeyServer<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Serves one pub/sub command.
   pub(crate) async fn cmd_pubsub(
     &self,

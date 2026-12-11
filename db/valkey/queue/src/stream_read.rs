@@ -7,6 +7,7 @@
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::ValkeyMeta;
+use hio::RemoteWake;
 use ihash::{HashMap, HashMapExt, HashSet};
 
 use crate::{
@@ -56,7 +57,7 @@ struct GroupReadArg<'a> {
   slot: Option<ConsumerSlot>,
 }
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// `XREAD`: reads entries strictly after one identifier per key.
   ///
   /// A non-blocking read resolves every `$` sentinel and reads its entries in

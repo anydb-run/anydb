@@ -2,6 +2,7 @@
 
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 use anydb_valkey_store::ValkeyMeta;
+use hio::RemoteWake;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -29,7 +30,7 @@ struct GroupCreateArg<'a> {
   entries_read: Option<u64>,
 }
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// `XGROUP CREATE`: creates one consumer group, optionally creating the key.
   ///
   /// The stream and the group are written by one transaction, so a failed group

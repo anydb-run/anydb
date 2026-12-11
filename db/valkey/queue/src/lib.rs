@@ -46,5 +46,5 @@ pub use stream::{
   StreamEntry, StreamId, StreamInfo, StreamRead, StreamReadId, TrimBy, TrimCfg, XAddCfg,
   XAutoClaimCfg, XAutoClaimOutcome, XClaimCfg, XReadCfg, XReadGroupCfg,
 };
-pub use wake::{KeyWakeHandle, KeyWakeInbox, KeyWakeMsg, Waiter};
+pub use wake::{FnWake, KeyWakeHandle, KeyWakeInbox, KeyWakeMsg, NoopWake, Waiter};
 pub use zset_block::{ZPair, ZSetPop, decode_score, encode_score};
