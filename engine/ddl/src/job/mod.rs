@@ -328,9 +328,29 @@ impl<B: KvClient> ShardLease<'_, B> {
     self.lease_epoch
   }
 
-  /// Re-reads `SYS_DDL_LEASE` and rejects a stolen or expired shard.
+  /// Re-reads `SYS_DDL_LEASE` and checks that this worker still owns the shard.
+  ///
+  /// This is a read-only snapshot check: it detects a takeover committed
+  /// before the read but neither extends the TTL nor fences one that commits
+  /// afterwards, and it deliberately accepts an expired row whose owner and
+  /// epoch are still this worker's. Use [`Self::renew`] when the lease must
+  /// stay usable, and [`Self::fence_mutation_li`] when a later write must not
+  /// escape the check.
   pub async fn validate(&self, budget: TimeoutBudget) -> Result<()> {
     self.queue.assert_lease(self, budget).await
+  }
+
+  /// Builds the same-transaction fence of this lease at `ts`.
+  pub(crate) async fn fence_mutation_li(
+    &self,
+    ts: u64,
+    renew: bool,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<MutationEntry>> {
+    self
+      .queue
+      .lease_fence_mutation_li(self, ts, renew, budget)
+      .await
   }
 
   /// Extends the durable lease when less than half of its TTL remains.
@@ -390,22 +410,31 @@ impl<B: KvClient> DdlQueue<B> {
   }
 
   /// Persists one new job in its tenant shard under a held shard lease.
+  ///
+  /// The lease check, its optional renewal and the job row share one TSO and
+  /// one transaction, so a takeover committed between the check and the write
+  /// conflicts instead of letting a fenced worker inject a job.
   pub async fn submit(
     &self,
     job: &DdlJob,
     lease: &ShardLease<'_, B>,
     budget: TimeoutBudget,
   ) -> Result<u16> {
-    self.assert_lease_for(job, lease, budget).await?;
     let shard = self.shard_of(job.tenant_id);
+    if shard != lease.shard {
+      return Err(Error::LeaseLost);
+    }
+    let ts = self.backend.tso().await?;
+    let mut mutation_li = self
+      .lease_fence_mutation_li(lease, ts, true, budget)
+      .await?;
     let key = active_key(shard, job.job_id, job.tenant_id);
-    commit_mutation_li(
-      &self.backend,
-      vec![MutationEntry::put(&key, &job.encode()?).with_assertion(Assertion::NotExist)],
-      budget,
-    )
-    .await?;
-    Ok(shard)
+    mutation_li.push(MutationEntry::put(&key, &job.encode()?).with_assertion(Assertion::NotExist));
+    match commit_mutation_li_at(&self.backend, mutation_li, ts, budget).await {
+      Ok(_) => Ok(shard),
+      Err(Error::Kv(err)) if is_cas_conflict(&err) => Err(Error::LeaseLost),
+      Err(err) => Err(err),
+    }
   }
 
   /// Claims the first active job of one shard as `Running`.
@@ -461,37 +490,13 @@ impl<B: KvClient> DdlQueue<B> {
     lease: &ShardLease<'_, B>,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    if self.shard_of(job.tenant_id) != lease.shard || !eq(lease.queue, self) {
+    if self.shard_of(job.tenant_id) != lease.shard {
       return Err(Error::LeaseLost);
     }
     let ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(ts);
-    let Some(current) = self.read_lease(lease.shard, ts, budget).await? else {
-      return Err(Error::LeaseLost);
-    };
-    // Expiry alone is not a loss: only a committed takeover changes the owner
-    // or bumps the epoch, and that takeover conflicts with this rewrite. A
-    // batch slower than the TTL must renew its own expired row instead of
-    // failing a job no peer has claimed.
-    if current.owner_id != self.owner_id || current.lease_epoch != lease.lease_epoch {
-      return Err(Error::LeaseLost);
-    }
-    let lease_key = anydb_catalog::ddl_shard_lease_key(lease.shard);
-    let mut mutation_li = Vec::with_capacity(2);
-    if current.expire_ts_ms.saturating_sub(now_ms) <= self.lease_ttl_ms / 2 {
-      let next = DdlLease {
-        expire_ts_ms: now_ms.saturating_add(self.lease_ttl_ms),
-        ..current
-      };
-      mutation_li
-        .push(MutationEntry::put(&lease_key, &next.encode()).with_assertion(Assertion::Exist));
-    } else {
-      // The lease was live when this transaction read it, but another core
-      // could take it over before the cursor commits. Locking the row makes
-      // that takeover conflict instead of letting this node publish a stale
-      // checkpoint.
-      mutation_li.push(MutationEntry::lock(&lease_key));
-    }
+    let mut mutation_li = self
+      .lease_fence_mutation_li(lease, ts, true, budget)
+      .await?;
     let key = active_key(lease.shard, job.job_id, job.tenant_id);
     mutation_li.push(MutationEntry::put(&key, &job.encode()?).with_assertion(Assertion::Exist));
     match commit_mutation_li_at(&self.backend, mutation_li, ts, budget).await {
@@ -502,46 +507,46 @@ impl<B: KvClient> DdlQueue<B> {
   }
 
   /// Archives one job after its terminal state was published.
+  ///
+  /// The lease is fenced in the same transaction as the move, so a worker
+  /// whose shard was taken over cannot archive a job the new owner resumed.
   pub async fn archive(
     &self,
     job: &DdlJob,
     lease: &ShardLease<'_, B>,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    self.assert_lease_for(job, lease, budget).await?;
     let shard = self.shard_of(job.tenant_id);
+    if shard != lease.shard {
+      return Err(Error::LeaseLost);
+    }
+    let ts = self.backend.tso().await?;
+    let mut mutation_li = self
+      .lease_fence_mutation_li(lease, ts, false, budget)
+      .await?;
     let active = active_key(shard, job.job_id, job.tenant_id);
     let archive = archive_key(shard, job.job_id, job.tenant_id);
     let mut terminal = job.clone();
     if !terminal.state.is_terminal() {
       terminal.state = DdlJobState::Done;
     }
-    commit_mutation_li(
-      &self.backend,
-      vec![
-        MutationEntry::delete(&active).with_assertion(Assertion::Exist),
-        MutationEntry::put(&archive, &terminal.encode()?).with_assertion(Assertion::NotExist),
-      ],
-      budget,
-    )
-    .await?;
-    Ok(())
-  }
-
-  /// Validates that `lease` still owns the shard serving `job`.
-  async fn assert_lease_for(
-    &self,
-    job: &DdlJob,
-    lease: &ShardLease<'_, B>,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    if self.shard_of(job.tenant_id) != lease.shard {
-      return Err(Error::LeaseLost);
+    mutation_li.push(MutationEntry::delete(&active).with_assertion(Assertion::Exist));
+    mutation_li
+      .push(MutationEntry::put(&archive, &terminal.encode()?).with_assertion(Assertion::NotExist));
+    match commit_mutation_li_at(&self.backend, mutation_li, ts, budget).await {
+      Ok(_) => Ok(()),
+      Err(Error::Kv(err)) if is_cas_conflict(&err) => Err(Error::LeaseLost),
+      Err(err) => Err(err),
     }
-    self.assert_lease(lease, budget).await
   }
 
-  /// Re-reads the durable lease and rejects a stolen or expired shard.
+  /// Re-reads the durable lease at a fresh timestamp and checks its owner.
+  ///
+  /// Read-only: it does not extend the TTL, does not fence a takeover that
+  /// commits after the read, and accepts an expired row whose owner and epoch
+  /// are still this worker's. A caller that needs a usable lease must renew
+  /// it, and one that must fence a later write must include
+  /// [`ShardLease::fence_mutation_li`] in that write's transaction.
   async fn assert_lease(&self, lease: &ShardLease<'_, B>, budget: TimeoutBudget) -> Result<()> {
     if !eq(lease.queue, self) {
       return Err(Error::LeaseLost);
@@ -673,20 +678,6 @@ impl<B: KvClient> DdlQueue<B> {
     }
     Ok(out)
   }
-}
-
-/// Commits one batch of logical mutations and returns the commit timestamp.
-pub(crate) async fn commit_mutation_li<B: KvClient>(
-  backend: &B,
-  mutation_li: Vec<MutationEntry>,
-  budget: TimeoutBudget,
-) -> Result<u64> {
-  let Some(primary) = mutation_li.first().map(|entry| entry.key.clone()) else {
-    return Ok(backend.tso().await?);
-  };
-  anydb_catalog::commit_mutation_li(backend, mutation_li, &primary, budget, "internal_ddl")
-    .await
-    .map_err(into_error)
 }
 
 /// Commits mutations computed from the snapshot at `start_ts`.

@@ -147,7 +147,11 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
     };
     // The persisted epoch survives process restarts and peer writes, so it is
     // the authoritative floor of this rewrite; the caller's epoch only seeds it.
-    let next_epoch = catalog_epoch.max(obj_header.map_or(0, |header| header.catalog_epoch));
+    // A live descriptor never carries epoch zero: the invalidation stream
+    // reserves zero for a deleted table.
+    let next_epoch = catalog_epoch
+      .max(obj_header.map_or(0, |header| header.catalog_epoch))
+      .max(1);
     let encoded_ext = meta.encode_with_ext(next_epoch, ext_li)?;
     let mut mutation_li = vec![
       MutationEntry::lock(&db_row_key),

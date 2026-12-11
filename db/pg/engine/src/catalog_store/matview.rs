@@ -240,6 +240,19 @@ pub(crate) struct SwapMatViewReq<'a> {
   pub task_li: Vec<GcTask>,
 }
 
+/// Committed result of one materialized-view backing-table swap.
+pub(crate) struct MatviewSwapOutcome {
+  /// View entry after the swap advanced its refresh epoch.
+  pub view: ViewEntry,
+  /// Retired ranges queued for GC with the swap.
+  pub task_li: Vec<GcTask>,
+  /// Epoch the backing descriptor actually carries.
+  ///
+  /// A peer or a previous process incarnation may have advanced it beyond the
+  /// caller's floor, so the owning core raises its local epoch to this value.
+  pub catalog_epoch: u64,
+}
+
 /// Publishes a materialized-view backing-table swap in one transaction.
 ///
 /// The transaction verifies the backing descriptor still carries
@@ -251,7 +264,7 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   catalog: &Catalog<B>,
   req: SwapMatViewReq<'_>,
   budget: TimeoutBudget,
-) -> Result<Option<(ViewEntry, Vec<GcTask>)>> {
+) -> Result<Option<MatviewSwapOutcome>> {
   let SwapMatViewReq {
     fence,
     next_meta,
@@ -308,7 +321,7 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   // A restarted or newly attached core seeds its epoch from the load, but a
   // peer may have advanced the persisted value since; the surviving epoch is
   // the floor of this rewrite so the swap can never regress it.
-  let next_epoch = catalog_epoch.max(header.catalog_epoch);
+  let next_epoch = catalog_epoch.max(header.catalog_epoch).max(1);
   let Some(view_raw) = view_raw else {
     return Ok(None);
   };
@@ -399,7 +412,11 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
       for task in &mut task_li {
         task.drop_ts = commit_ts;
       }
-      Ok(Some((live, task_li)))
+      Ok(Some(MatviewSwapOutcome {
+        view: live,
+        task_li,
+        catalog_epoch: next_epoch,
+      }))
     }
     Err(err) if is_cas_conflict(&err) => Ok(None),
     Err(err) => Err(err.into()),

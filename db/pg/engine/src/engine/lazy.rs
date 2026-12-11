@@ -68,25 +68,36 @@ impl<B: KvClient> EngineCtx<B> {
   /// continues the surviving sequence after a restart or on a peer node that
   /// never observed the invalidations that advanced it.
   pub(crate) fn advance_db_epoch(&self, tenant_id: TenantId, db_id: DatabaseId, floor: u64) -> u64 {
+    // The executor may have observed a higher persisted epoch while reading a
+    // descriptor for a DDL, so its per-database value is part of the floor.
+    let floor = floor.max(self.executor_epoch(tenant_id, db_id));
     let epoch = {
       let mut state = self.db_state.borrow_mut();
       let entry = state.entry((tenant_id, db_id)).or_default();
       entry.epoch = entry.epoch.saturating_add(1).max(floor);
       entry.epoch
     };
-    self.sync_executor_epoch(epoch);
+    self.sync_executor_epoch(tenant_id, db_id, epoch);
     epoch
+  }
+
+  /// Catalog epoch the shared DDL executor has observed for one database.
+  #[inline]
+  fn executor_epoch(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+    self.ddl_exec.borrow().as_ref().map_or(0, |executor| {
+      executor.observed_catalog_epoch(tenant_id, db_id)
+    })
   }
 
   /// Raises the shared DDL executor to the current database epoch.
   ///
-  /// The executor keeps one epoch for every descriptor it publishes. Without
-  /// this hand-off a core that advanced its epoch through a restart load or a
-  /// peer invalidation would still stamp older epochs on later rewrites and
-  /// regress the persisted sequence.
-  fn sync_executor_epoch(&self, epoch: u64) {
+  /// The executor keeps one epoch per database for every descriptor it
+  /// publishes. Without this hand-off a core that advanced its epoch through
+  /// a restart load or a peer invalidation would still stamp older epochs on
+  /// later rewrites and regress the persisted sequence.
+  fn sync_executor_epoch(&self, tenant_id: TenantId, db_id: DatabaseId, epoch: u64) {
     if let Some(executor) = self.ddl_exec.borrow().as_ref() {
-      executor.observe_catalog_epoch(epoch);
+      executor.observe_catalog_epoch(tenant_id, db_id, epoch);
     }
   }
 
@@ -357,10 +368,9 @@ impl<B: KvClient> EngineCtx<B> {
         sequence.invalidate_seq(tenant_id, db_id, *schema_id, name.as_str());
       }
     }
-    let epoch = self.advance_db_epoch(tenant_id, db_id, loaded.catalog_epoch);
+    self.advance_db_epoch(tenant_id, db_id, loaded.catalog_epoch);
     let mut state = self.db_state.borrow_mut();
     let entry = state.entry((tenant_id, db_id)).or_default();
-    entry.epoch = entry.epoch.max(epoch);
     entry.applied_inv_gen = Some(start_inv_gen);
     entry.exist_ts = entry.exist_ts.max(loaded.read_ts);
     if loaded.read_ts > entry.dropped_ts {
@@ -436,7 +446,7 @@ impl<B: KvClient> EngineCtx<B> {
       entry.loaded = false;
       entry.epoch
     };
-    self.sync_executor_epoch(epoch);
+    self.sync_executor_epoch(tenant_id, db_id, epoch);
     if let Some(table_id) = drop_autoid {
       self
         .auto_id

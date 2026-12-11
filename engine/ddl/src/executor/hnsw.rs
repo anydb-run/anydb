@@ -97,6 +97,9 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
         if pair_li.is_empty() {
           break;
         }
+        // Graph nodes are written outside the executor transaction, so prove
+        // the lease before every page and again before merging the delta.
+        lease.renew(budget).await?;
         for (key, raw) in &pair_li {
           // A NULL vector has no graph node, but it still advances the scan
           // cursor exactly like any other row.
@@ -135,7 +138,12 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
         maybe_yield().await;
       }
     }
-    while vector_index.flush_delta(usize::MAX, budget).await? > 0 {}
+    loop {
+      lease.renew(budget).await?;
+      if vector_index.flush_delta(usize::MAX, budget).await? == 0 {
+        break;
+      }
+    }
     Ok(scanned)
   }
 }

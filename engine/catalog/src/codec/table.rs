@@ -271,16 +271,24 @@ pub(crate) fn decode_table_version(raw: &[u8]) -> Result<u64> {
 
 /// Decodes one table descriptor, ignoring any optional dialect extension.
 pub(crate) fn decode_table_meta(raw: &[u8]) -> Result<TableMeta> {
-  Ok(decode_table_meta_inner(raw)?.0)
+  Ok(decode_table_meta_inner(raw)?.1)
 }
 
 /// Decodes one table descriptor together with its optional dialect extensions.
 pub(crate) fn decode_table_meta_ext(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
-  decode_table_meta_inner(raw)
+  let (_, meta, ext_li) = decode_table_meta_inner(raw)?;
+  Ok((meta, ext_li))
+}
+
+/// Decodes one table descriptor, its dialect extensions and the catalog epoch
+/// it was published under in a single pass.
+pub(crate) fn decode_table_meta_ext_epoch(raw: &[u8]) -> Result<(TableMeta, TableExtList, u64)> {
+  let (header, meta, ext_li) = decode_table_meta_inner(raw)?;
+  Ok((meta, ext_li, header.catalog_epoch))
 }
 
 /// Decodes the fixed body plus the optional TLV trailer.
-fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
+fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExtList)> {
   let header = ObjHeader::decode(raw)?;
   let mut r = wire::Reader::new(raw.get(OBJ_HEADER_LEN..).ok_or(Error::CorruptValue)?);
   if r.u8()? != FORMAT {
@@ -366,7 +374,7 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
     force_rls,
     owner,
   };
-  Ok((meta, ext_li))
+  Ok((header, meta, ext_li))
 }
 
 fn encode_column(w: &mut wire::Writer, column: &ColumnMeta) -> Result<()> {

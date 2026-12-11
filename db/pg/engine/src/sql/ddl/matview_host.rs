@@ -238,7 +238,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       catalog_store::encode_table_ext(embed.identity_col, &embed.fk_li, part_entry.as_ref());
     let catalog_epoch = self.engine.db_epoch(self.tenant_id, self.db_id);
     let fence = self.refresh_fence(entry.refresh_epoch, self.fence_token);
-    let Some((next_entry, committed_tasks)) = catalog_store::swap_matview_atomic(
+    let Some(outcome) = catalog_store::swap_matview_atomic(
       &self.engine.catalog,
       catalog_store::SwapMatViewReq {
         fence,
@@ -258,10 +258,15 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
         expected: entry.refresh_epoch,
       });
     };
+    // The swap may have adopted an epoch a peer advanced, so this core raises
+    // its local floor before its next descriptor rewrite.
+    self
+      .engine
+      .advance_db_epoch(self.tenant_id, self.db_id, outcome.catalog_epoch);
     {
       let backend = self.engine.kv_backend();
       let queue = GcQueue::new();
-      for task in &committed_tasks {
+      for task in &outcome.task_li {
         if let Err(err) = queue.finalise(&backend, task, budget).await {
           log::warn!(
             "GC task {} stayed open after matview swap: {err}",
@@ -292,7 +297,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       ) {
         slot.meta = next_meta.clone();
       }
-      dir.insert_view(self.tenant_id, self.db_id, next_entry);
+      dir.insert_view(self.tenant_id, self.db_id, outcome.view);
     }
     self.backing_meta = next_meta;
     Ok(())

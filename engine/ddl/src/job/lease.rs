@@ -38,6 +38,46 @@ impl<B: KvClient> DdlQueue<B> {
     Ok(raw.as_deref().map(DdlLease::decode).transpose()?)
   }
 
+  /// Builds the same-transaction fence of one held shard lease at `ts`.
+  ///
+  /// The caller must read every other key of the transaction at the same
+  /// `ts`, then append these mutations to the same batch. A takeover that
+  /// committed before `ts` is rejected here by the owner/epoch check, and one
+  /// that commits between the read and the commit conflicts on the lease row,
+  /// so a stolen shard can never publish a stale write. `renew` also extends
+  /// an almost expired lease inside the commit instead of only locking it.
+  pub(super) async fn lease_fence_mutation_li(
+    &self,
+    lease: &ShardLease<'_, B>,
+    ts: u64,
+    renew: bool,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<MutationEntry>> {
+    if !eq(lease.queue, self) {
+      return Err(Error::LeaseLost);
+    }
+    let now_ms = tso_physical_ms(ts);
+    let Some(current) = self.read_lease(lease.shard, ts, budget).await? else {
+      return Err(Error::LeaseLost);
+    };
+    if current.owner_id != self.owner_id || current.lease_epoch != lease.lease_epoch {
+      return Err(Error::LeaseLost);
+    }
+    let key = anydb_catalog::ddl_shard_lease_key(lease.shard);
+    if renew && current.expire_ts_ms.saturating_sub(now_ms) <= self.lease_ttl_ms / 2 {
+      let next = DdlLease {
+        expire_ts_ms: now_ms.saturating_add(self.lease_ttl_ms),
+        ..current
+      };
+      return Ok(vec![
+        MutationEntry::put(&key, &next.encode()).with_assertion(Assertion::Exist),
+      ]);
+    }
+    Ok(vec![
+      MutationEntry::lock(&key).with_assertion(Assertion::Exist),
+    ])
+  }
+
   /// Leases one shard through its durable `SYS_DDL_LEASE` row.
   ///
   /// A live lease owned by another process-unique owner is never stolen; an
