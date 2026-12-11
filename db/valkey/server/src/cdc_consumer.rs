@@ -83,11 +83,24 @@ pub trait CdcRowFeed {
   fn abort(&mut self);
 }
 
+/// Why one feed drain returned to its reconnection loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CdcDrainOutcome {
+  /// The worker is shutting down, so the task stops instead of reconnecting.
+  Stop,
+  /// The feed broke; `progressed` reports whether this connection advanced.
+  Reconnect { progressed: bool },
+}
+
 /// Applies one ordered batch to every handle of one worker core.
+///
+/// # Errors
+///
+/// Returns the first cross-core wake failure instead of dropping it.
 pub fn apply_cdc_batch<B: KvClient + 'static>(
   handle_li: &[ValkeyCdcHandle<B>],
   batch: &CdcBatch,
-) -> usize {
+) -> BaseResult<usize> {
   let mut applied = 0_usize;
   for row in &batch.row_li {
     let change = CdcChange {
@@ -104,31 +117,46 @@ pub fn apply_cdc_batch<B: KvClient + 'static>(
       origin: CdcOrigin::Local,
     };
     for handle in handle_li {
-      applied = applied.saturating_add(handle.apply_cdc_change(&change));
+      applied = applied.saturating_add(handle.apply_cdc_change(&change)?);
     }
   }
-  applied
+  Ok(applied)
 }
 
 /// Drains one feed into `handle_li` until `stop` fires or the feed fails.
 ///
-/// Returns `true` when the caller should reopen the feed with exponential
-/// backoff, and `false` when the worker is shutting down.
+/// `resume_ts` belongs to this stream alone: only this feed advances it, so a
+/// reconnect of one range can never move another range's cursor. The returned
+/// outcome tells the caller whether to stop or reopen, and whether this
+/// connection delivered any batch so the reconnect backoff can reset.
+///
+/// # Errors
+///
+/// Returns the first cross-core wake failure raised while applying a batch.
 pub async fn consume_cdc_row_feed<F: CdcRowFeed, B: KvClient + 'static>(
   feed: &mut F,
   handle_li: &[ValkeyCdcHandle<B>],
   stop: &Shutdown,
-) -> bool {
+  resume_ts: &mut Tso,
+) -> BaseResult<CdcDrainOutcome> {
+  let mut progressed = false;
   loop {
     match select(stop.wait(), feed.next_row_batch()).await {
       Either::Left(()) => {
         feed.abort();
-        return false;
+        return Ok(CdcDrainOutcome::Stop);
       }
       Either::Right(Ok(Some(batch))) => {
-        apply_cdc_batch(handle_li, &batch);
-        for handle in handle_li {
-          handle.observe_cdc_ts(batch.resolved_ts);
+        if let Err(err) = apply_cdc_batch(handle_li, &batch) {
+          feed.abort();
+          return Err(err);
+        }
+        if batch.resolved_ts.get() > resume_ts.get() {
+          *resume_ts = batch.resolved_ts;
+          progressed = true;
+        }
+        if !batch.row_li.is_empty() {
+          progressed = true;
         }
         // A simulator feed can answer with an empty batch without waiting, so
         // an idle round always yields instead of starving the executor.
@@ -136,18 +164,18 @@ pub async fn consume_cdc_row_feed<F: CdcRowFeed, B: KvClient + 'static>(
           && let Either::Left(()) = select(stop.wait(), sleep(CDC_FEED_IDLE)).await
         {
           feed.abort();
-          return false;
+          return Ok(CdcDrainOutcome::Stop);
         }
       }
       Either::Right(Ok(None)) => {
         if let Either::Left(()) = select(stop.wait(), sleep(CDC_FEED_IDLE)).await {
           feed.abort();
-          return false;
+          return Ok(CdcDrainOutcome::Stop);
         }
       }
       Either::Right(Err(_)) => {
         feed.abort();
-        return true;
+        return Ok(CdcDrainOutcome::Reconnect { progressed });
       }
     }
   }

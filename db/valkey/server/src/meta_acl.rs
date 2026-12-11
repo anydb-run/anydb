@@ -36,7 +36,17 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
     tenant_name: &str,
     force: bool,
   ) -> Result<bool> {
-    if !force && !self.acl_dirty.borrow().contains(&tenant_id) {
+    // A feed reconnect bumps the global generation, so a tenant that loaded
+    // its table below the current generation must reload even when it never
+    // ran a script and was never explicitly marked dirty.
+    let resync_gen = self.acl_resync_gen.get();
+    let synced_gen = self
+      .acl_synced_gen
+      .borrow()
+      .get(&tenant_id)
+      .copied()
+      .unwrap_or(0);
+    if !force && !self.acl_dirty.borrow().contains(&tenant_id) && synced_gen >= resync_gen {
       return Ok(false);
     }
     // The control-plane client is the same one the CAS writes through, so a
@@ -84,6 +94,10 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
     drop(txn);
     self.auth().replace_tenant_user_li(tenant_name, record_li);
     self.acl_dirty.borrow_mut().remove(&tenant_id);
+    self
+      .acl_synced_gen
+      .borrow_mut()
+      .insert(tenant_id, resync_gen);
     Ok(true)
   }
 

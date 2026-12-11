@@ -589,19 +589,19 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       backend: Rc::clone(&self.backend),
       lua: Rc::clone(&self.lua),
       acl_dirty: Rc::clone(&self.acl_dirty),
-      cdc_ts: Rc::clone(&self.cdc_ts),
+      acl_resync_gen: Rc::clone(&self.acl_resync_gen),
       node_id: self.node_id(),
       core_id: self.core_id(),
     }
   }
 
   /// Applies one cross-node CDC event to the blocked-consumer registry.
-  pub fn apply_watch_event(&self, event: &WatchEvent) -> usize {
+  pub fn apply_watch_event(&self, event: &WatchEvent) -> Result<usize> {
     self.cdc_handle().apply_watch_event(event)
   }
 
   /// Applies one ordered CDC change to pub/sub, Lua and blocked consumers.
-  pub fn apply_cdc_change(&self, change: &CdcChange) -> usize {
+  pub fn apply_cdc_change(&self, change: &CdcChange) -> Result<usize> {
     self.cdc_handle().apply_cdc_change(change)
   }
 }

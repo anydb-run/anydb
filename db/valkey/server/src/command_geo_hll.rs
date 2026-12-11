@@ -210,7 +210,7 @@ async fn cmd_geoadd<B: KvClient + 'static>(
     Ok(cnt) => {
       if cnt > 0 {
         ctx.add_written(written);
-        wake_pop_waiter(ctx, key);
+        wake_pop_waiter(ctx, key)?;
       }
       integer_reply(sink, cnt)
     }
@@ -344,7 +344,7 @@ async fn cmd_geosearch_store<B: KvClient + 'static>(
             .unwrap_or(usize::MAX)
             .saturating_mul(GEO_MEMBER_BYTE_EST),
         );
-        wake_pop_waiter(ctx, dst);
+        wake_pop_waiter(ctx, dst)?;
       }
       integer_reply(sink, cnt)
     }

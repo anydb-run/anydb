@@ -577,10 +577,17 @@ async fn cross_node_pubsub_delivers_through_the_shared_registry() {
 
   // The publisher node skips its own row; the peer delivers it locally.
   assert_eq!(
-    cdc_a.apply_cdc_change(&put_change(key.clone(), value.clone())),
+    cdc_a
+      .apply_cdc_change(&put_change(key.clone(), value.clone()))
+      .expect("publisher row apply"),
     0
   );
-  assert_eq!(cdc_b.apply_cdc_change(&put_change(key, value)), 1);
+  assert_eq!(
+    cdc_b
+      .apply_cdc_change(&put_change(key, value))
+      .expect("peer row apply"),
+    1
+  );
 
   let out = call_tcp(&mut sub, &mut sub_buf, &[b"PING"])
     .await
@@ -631,7 +638,12 @@ async fn cross_node_client_kill_uses_the_trusted_cancel_signal() {
   assert_eq!(signal.auth, CancelAuth::Trusted);
   assert_eq!(signal.reason, CancelReason::Terminate);
   // The same row is addressed to node B only; node A's handle ignores it.
-  assert_eq!(cdc_b.apply_cdc_change(&put_change(key, value)), 1);
+  assert_eq!(
+    cdc_b
+      .apply_cdc_change(&put_change(key, value))
+      .expect("cancel row apply"),
+    1
+  );
 
   assert!(
     call_tcp(&mut victim, &mut victim_buf, &[b"PING"])

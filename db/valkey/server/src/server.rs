@@ -282,14 +282,17 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
   /// A dirty tenant reloads its ACL documents from `<prefix>_sys` before the
   /// next ACL-sensitive operation, so a steady-state command never polls.
   pub(crate) acl_dirty: Rc<RefCell<HashSet<TenantId>>>,
-  /// Greatest CDC watermark consumed by this core.
-  pub(crate) cdc_ts: Rc<Cell<u64>>,
+  /// Generation bumped by every feed reconnect, shared with the CDC handle.
+  ///
+  /// A tenant whose cached table was loaded below this generation reloads its
+  /// ACL documents even when it never executed a script.
+  pub(crate) acl_resync_gen: Rc<Cell<u64>>,
+  /// Last global ACL generation each tenant loaded from the control plane.
+  pub(crate) acl_synced_gen: Rc<RefCell<HashMap<TenantId, u64>>>,
   /// Cluster node identifier stamped into usage slices.
   node_id: u64,
   /// Worker core index encoded into every wire connection identifier.
   core_id: u32,
-  /// Next wire connection identifier.
-  conn_id: Cell<u64>,
   /// Connections accepted by this core since start.
   total_conn: Cell<u64>,
   /// Commands processed by this core since start.
@@ -446,10 +449,10 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
       lua: Rc::new(RefCell::new(HashMap::new())),
       lua_env: SharedLuaEnv::new(),
       acl_dirty: Rc::new(RefCell::new(HashSet::new())),
-      cdc_ts: Rc::new(Cell::new(0)),
+      acl_resync_gen: Rc::new(Cell::new(0)),
+      acl_synced_gen: Rc::new(RefCell::new(HashMap::new())),
       node_id: 0,
       core_id: 0,
-      conn_id: Cell::new(0),
       total_conn: Cell::new(0),
       total_cmd: Cell::new(0),
       cpu_us: Cell::new(0),
@@ -598,10 +601,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// the low 23 are a per-core sequence mixed with a golden-ratio step. An odd
   /// multiplier is a bijection modulo `2^23`, so distinct per-core sequence
   /// values never collide and two cores of one node cannot alias each other.
+  ///
+  /// The sequence lives on the shared active-session table, so a plaintext and
+  /// a TLS listener of one core draw from one counter instead of two.
   fn next_client_id(&self) -> u64 {
-    let seq = self.conn_id.get().wrapping_add(1).max(1);
-    self.conn_id.set(seq);
-    let mixed = seq.wrapping_mul(CLIENT_ID_STEP);
+    let mixed = self.active.next_seq().wrapping_mul(CLIENT_ID_STEP);
     make_client_id(self.node_id, self.core_id, mixed)
   }
   /// Negotiates one accepted transport into an authenticated connection.

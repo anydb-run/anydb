@@ -18,8 +18,8 @@ use anydb_srv::admin::{MetricsSnapshot, route_with_health};
 use anydb_valkey_server::meta_codec::client_node_id;
 use hio::time::sleep;
 use support::{
-  Frame, TestResult, build_peer, call_tcp, decode_one, dial, function_restore_payload, recv_frame,
-  send_tcp, spawn_node, spawn_peer,
+  Frame, TestResult, build_peer, call_tcp, decode_one, dial, function_restore_payload, join2,
+  recv_frame, send_tcp, spawn_node, spawn_peer, spawn_peer_isolated,
 };
 
 const LUA_BUMP_LIB: &[u8] = b"#!lua name=ha_lib\nredis.register_function('ha_incr', function(keys, args)\n  return redis.call('INCRBY', keys[1], tonumber(args[1]))\nend)\n";
@@ -223,10 +223,18 @@ async fn cross_node_kv_lua_acl_function_search_and_failover() -> TestResult {
     decode_one(&call_tcp(&mut b, &mut buf_b, &[b"GET", b"ha:k"]).await?),
     Frame::Bulk(Some(b"12".to_vec()))
   );
+  // Readiness follows the real node latch: a running node is 200 and a
+  // triggered node is 503.
   let snapshot = MetricsSnapshot::default();
-  assert_eq!(route_with_health("/healthz", &snapshot, true).status, 200);
-  assert_eq!(route_with_health("/healthz", &snapshot, false).status, 503);
+  assert_eq!(
+    route_with_health("/healthz", &snapshot, !node_b.stop.hit()).status,
+    200
+  );
   node_b.stop.trigger();
+  assert_eq!(
+    route_with_health("/healthz", &snapshot, !node_b.stop.hit()).status,
+    503
+  );
   drop(node_a);
   drop(node_b);
   Ok(())
@@ -469,5 +477,188 @@ async fn cross_node_client_kill_and_cross_tenant_rejection() -> TestResult {
   drop(node_b);
   drop(peer0);
   drop(peer1);
+  Ok(())
+}
+
+#[hio::test]
+async fn concurrent_acl_set_user_keeps_both_rewrite_rule() -> TestResult {
+  let cluster = MockCluster::new();
+  let node_a = spawn_node(&cluster, 51, 0).await?;
+  let node_b = spawn_node(&cluster, 52, 0).await?;
+  let mut a = dial(node_a.addr).await?;
+  let mut buf_a = Vec::new();
+  let mut b = dial(node_b.addr).await?;
+  let mut buf_b = Vec::new();
+  // Both peers merge a clause into the same user at the same time, so the
+  // loser must retry the transaction instead of overwriting the winner.
+  let (set_a, set_b) = join2(
+    call_tcp(
+      &mut a,
+      &mut buf_a,
+      &[
+        b"ACL",
+        b"SETUSER",
+        b"cas$user",
+        b"on",
+        b">pw",
+        b"~a:*",
+        b"db=5",
+        b"+@all",
+      ],
+    ),
+    call_tcp(
+      &mut b,
+      &mut buf_b,
+      &[b"ACL", b"SETUSER", b"cas$user", b"~b:*"],
+    ),
+  )
+  .await;
+  assert_eq!(set_a?, b"+OK\r\n");
+  assert_eq!(set_b?, b"+OK\r\n");
+  let mut user = dial(node_a.addr).await?;
+  let mut user_buf = Vec::new();
+  assert_eq!(
+    call_tcp(&mut user, &mut user_buf, &[b"AUTH", b"cas$user", b"pw"]).await?,
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(&mut user, &mut user_buf, &[b"SELECT", b"5"]).await?,
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(&mut user, &mut user_buf, &[b"SET", b"a:1", b"va"]).await?,
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(&mut user, &mut user_buf, &[b"SET", b"b:1", b"vb"]).await?,
+    b"+OK\r\n"
+  );
+  let denied = call_tcp(&mut user, &mut user_buf, &[b"SET", b"c:1", b"vc"]).await?;
+  assert!(String::from_utf8_lossy(&denied).starts_with("-NOPERM"));
+  node_a.stop.trigger();
+  node_b.stop.trigger();
+  Ok(())
+}
+
+#[hio::test]
+async fn concurrent_function_load_and_script_flush_never_resurrect() -> TestResult {
+  let cluster = MockCluster::new();
+  let node_a = spawn_node(&cluster, 61, 0).await?;
+  let node_b = spawn_node(&cluster, 62, 0).await?;
+  let mut a = dial(node_a.addr).await?;
+  let mut buf_a = Vec::new();
+  let mut b = dial(node_b.addr).await?;
+  let mut buf_b = Vec::new();
+  assert_eq!(
+    decode_one(
+      &call_tcp(
+        &mut a,
+        &mut buf_a,
+        &[b"FUNCTION", b"LOAD", b"REPLACE", LUA_BUMP_LIB]
+      )
+      .await?
+    ),
+    Frame::Bulk(Some(b"ha_lib".to_vec()))
+  );
+  // A replaces its library while B loads a script; neither registry may clear
+  // the other.
+  let (replaced, loaded) = join2(
+    call_tcp(
+      &mut a,
+      &mut buf_a,
+      &[b"FUNCTION", b"LOAD", b"REPLACE", LUA_ECHO_LIB],
+    ),
+    call_tcp(&mut b, &mut buf_b, &[b"SCRIPT", b"LOAD", b"return 7"]),
+  )
+  .await;
+  assert_eq!(
+    decode_one(&replaced?),
+    Frame::Bulk(Some(b"ha_echo".to_vec()))
+  );
+  let Frame::Bulk(Some(sha)) = decode_one(&loaded?) else {
+    panic!("SCRIPT LOAD must return a digest");
+  };
+  sleep(Duration::from_millis(50)).await;
+  assert_eq!(
+    decode_one(&call_tcp(&mut b, &mut buf_b, &[b"FCALL", b"ha_echo", b"0", b"hi"]).await?),
+    Frame::Bulk(Some(b"hi".to_vec()))
+  );
+  assert_eq!(
+    decode_one(&call_tcp(&mut a, &mut buf_a, &[b"EVALSHA", &sha, b"0"]).await?),
+    Frame::Integer(7)
+  );
+  // Flushing the script cache while the peer reloads a library must not revive
+  // the flushed script or drop the reloaded function.
+  let (reloaded, flushed) = join2(
+    call_tcp(
+      &mut a,
+      &mut buf_a,
+      &[b"FUNCTION", b"LOAD", b"REPLACE", LUA_BUMP_LIB],
+    ),
+    call_tcp(&mut b, &mut buf_b, &[b"SCRIPT", b"FLUSH"]),
+  )
+  .await;
+  assert_eq!(
+    decode_one(&reloaded?),
+    Frame::Bulk(Some(b"ha_lib".to_vec()))
+  );
+  assert_eq!(flushed?, b"+OK\r\n");
+  sleep(Duration::from_millis(50)).await;
+  assert_eq!(
+    decode_one(
+      &call_tcp(
+        &mut b,
+        &mut buf_b,
+        &[b"FCALL", b"ha_incr", b"1", b"cas:k", b"5"]
+      )
+      .await?
+    ),
+    Frame::Integer(5)
+  );
+  let gone = call_tcp(&mut a, &mut buf_a, &[b"EVALSHA", &sha, b"0"]).await?;
+  assert!(String::from_utf8_lossy(&gone).starts_with("-NOSCRIPT"));
+  node_a.stop.trigger();
+  node_b.stop.trigger();
+  Ok(())
+}
+
+#[hio::test]
+async fn feed_reconnect_resync_refreshes_a_pure_acl_tenant() -> TestResult {
+  let cluster = MockCluster::new();
+  let node_a = spawn_node(&cluster, 71, 0).await?;
+  // Node B keeps its listener but never starts a CDC consumer, so the ACL row
+  // committed on A is exactly the row a dropped feed would have missed.
+  let (server_b, _runtime_b, _ts_b) = build_peer(&cluster, 72, 0).await?;
+  let node_b = spawn_peer_isolated(server_b)?;
+  let mut b = dial(node_b.addr).await?;
+  let mut buf_b = Vec::new();
+  let stale = call_tcp(&mut b, &mut buf_b, &[b"ACL", b"GETUSER", b"re$user"]).await?;
+  assert!(!String::from_utf8_lossy(&stale).contains("b:*"));
+  let mut a = dial(node_a.addr).await?;
+  let mut buf_a = Vec::new();
+  assert_eq!(
+    call_tcp(
+      &mut a,
+      &mut buf_a,
+      &[
+        b"ACL", b"SETUSER", b"re$user", b"on", b">pw", b"~b:*", b"db=5", b"+@all",
+      ],
+    )
+    .await?,
+    b"+OK\r\n"
+  );
+  // The pure key-value/ACL tenant never ran Lua and was never explicitly
+  // marked dirty, so only the reconnect generation can force the reload.
+  let still_stale = call_tcp(&mut b, &mut buf_b, &[b"ACL", b"GETUSER", b"re$user"]).await?;
+  assert!(!String::from_utf8_lossy(&still_stale).contains("b:*"));
+  node_b.cdc.mark_resync();
+  let fresh = call_tcp(&mut b, &mut buf_b, &[b"ACL", b"GETUSER", b"re$user"]).await?;
+  let text = String::from_utf8_lossy(&fresh);
+  assert!(
+    text.contains("b:*"),
+    "resync must reload the ACL row: {text}"
+  );
+  node_a.stop.trigger();
+  node_b.stop.trigger();
   Ok(())
 }

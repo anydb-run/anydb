@@ -191,17 +191,22 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
   ///
   /// Only blocking list and stream readers are routed; a metadata
   /// invalidation or an unrelated consumer class is ignored.
-  pub fn apply_watch_event(&self, event: &WatchEvent) -> bool {
+  ///
+  /// # Errors
+  ///
+  /// Forwards the remote wake failure instead of reporting the event as
+  /// unhandled and losing the wake silently.
+  pub fn apply_watch_event(&self, event: &WatchEvent) -> IoResult<bool> {
     let Some(key) = event.key() else {
-      return false;
+      return Ok(false);
     };
     // A watch event may already name a logical key (a local foreground write),
     // while a CDC change always names the physical metadata row.
     let hash = cdc_key_hash(key).unwrap_or_else(|| anydb_valkey_store::key_hash8(key));
     match event.kind {
-      WatchKind::BlockingList => self.handle().wake_hash(hash, 1).is_ok(),
-      WatchKind::StreamRead => self.handle().wake_hash(hash, usize::MAX).is_ok(),
-      WatchKind::SysMeta | WatchKind::Generic => false,
+      WatchKind::BlockingList => self.handle().wake_hash(hash, 1).map(|()| true),
+      WatchKind::StreamRead => self.handle().wake_hash(hash, usize::MAX).map(|()| true),
+      WatchKind::SysMeta | WatchKind::Generic => Ok(false),
     }
   }
 
@@ -210,14 +215,18 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
   /// A put means another compute node appended to the queue, so every waiter
   /// of the physical key rechecks it; a delete changes nothing for a blocked
   /// consumer and is ignored without a spurious wake.
-  pub fn apply_cdc_change(&self, change: &CdcChange) -> bool {
+  ///
+  /// # Errors
+  ///
+  /// Forwards the remote wake failure.
+  pub fn apply_cdc_change(&self, change: &CdcChange) -> IoResult<bool> {
     if change.value.is_none() {
-      return false;
+      return Ok(false);
     }
     let Some(hash) = cdc_key_hash(&change.key) else {
-      return false;
+      return Ok(false);
     };
-    self.handle().wake_hash(hash, usize::MAX).is_ok()
+    self.handle().wake_hash(hash, usize::MAX).map(|()| true)
   }
 
   /// Arms the owner core for sleep and rechecks the inbox under a full barrier.

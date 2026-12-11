@@ -162,7 +162,7 @@ async fn cmd_zrangestore<B: KvClient + 'static>(
     Ok(cnt) => {
       add_store_delta(ctx, before, cnt);
       if cnt > 0 {
-        wake_pop_waiter(ctx, dst);
+        wake_pop_waiter(ctx, dst)?;
       }
       integer_reply(sink, cnt)
     }
@@ -432,7 +432,7 @@ async fn cmd_algebra_store<B: KvClient + 'static>(
     Ok(cnt) => {
       add_store_delta(ctx, before, cnt);
       if cnt > 0 {
-        wake_pop_waiter(ctx, dst);
+        wake_pop_waiter(ctx, dst)?;
       }
       integer_reply(sink, cnt)
     }

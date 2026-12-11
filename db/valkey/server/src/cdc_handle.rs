@@ -3,7 +3,7 @@
 use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
+use anydb_base::{DatabaseId, EngineKind, TenantId};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind, WatchPayload};
 use anydb_kv::KvClient;
@@ -13,6 +13,7 @@ use ihash::HashMap;
 
 use crate::{
   backend::{ActiveSessionTable, TenantLuaState, TiKvClient, ValkeyBackend},
+  error::Result,
   meta_codec::{
     cdc_logical_key, client_core_id, decode_cancel_signal_tail, decode_epoch, decode_pubsub_value,
     pubsub_row_parts, script_epoch_key, user_key_scope,
@@ -35,8 +36,8 @@ pub struct ValkeyCdcHandle<B: KvClient + 'static = TiKvClient> {
   pub(crate) backend: Rc<ValkeyBackend<B>>,
   pub(crate) lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
   pub(crate) acl_dirty: Rc<RefCell<ihash::HashSet<TenantId>>>,
-  /// Greatest CDC watermark observed by this core.
-  pub(crate) cdc_ts: Rc<Cell<u64>>,
+  /// Generation bumped by every feed reconnect.
+  pub(crate) acl_resync_gen: Rc<Cell<u64>>,
   pub(crate) node_id: u64,
   pub(crate) core_id: u32,
 }
@@ -49,21 +50,6 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
     self.node_id
   }
 
-  /// Records one ordered CDC watermark so a reconnect can resume from it.
-  #[inline]
-  pub fn observe_cdc_ts(&self, ts: Tso) {
-    if ts.get() > self.cdc_ts.get() {
-      self.cdc_ts.set(ts.get());
-    }
-  }
-
-  /// Greatest CDC watermark this core has consumed.
-  #[inline]
-  #[must_use]
-  pub fn resolved_ts(&self) -> Tso {
-    Tso::new(self.cdc_ts.get())
-  }
-
   /// Scopes holding at least one blocked consumer on this core.
   #[inline]
   #[must_use]
@@ -71,11 +57,25 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
     self.backend.blocked_scope_li()
   }
 
+  /// Wakes every blocked consumer of one scope so each rechecks its keys.
+  ///
+  /// A metadata feed opened after a waiter parked may start at a TSO newer
+  /// than the commit the waiter missed, so one explicit wake after the feed
+  /// opens closes that window.
+  pub fn wake_scope(&self, tenant_id: TenantId, db_id: DatabaseId) -> usize {
+    self
+      .backend
+      .get_cached_queue(tenant_id, db_id)
+      .map_or(0, |queue| queue.wake_all_blocked())
+  }
+
   /// Marks every locally cached metadata plane stale after a feed reconnect.
   ///
   /// A reconnect may have skipped rows the feed could not deliver, so the next
   /// access reloads the function registry, script cache and ACL documents from
-  /// the control plane instead of trusting the cached epoch.
+  /// the control plane instead of trusting the cached epoch. The ACL generation
+  /// bumps for every loaded tenant, including pure key-value/ACL tenants that
+  /// never executed a script.
   pub fn mark_resync(&self) {
     for state in self.lua.borrow_mut().values_mut() {
       state.registry = Rc::new(FunctionRegistry::new());
@@ -84,25 +84,23 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
       state.last_sync_ms = 0;
     }
     self.script_epoch.borrow_mut().clear();
-    let mut dirty = self.acl_dirty.borrow_mut();
-    for tenant_id in self.lua.borrow().keys() {
-      dirty.insert(*tenant_id);
-    }
+    let next_gen = self.acl_resync_gen.get().wrapping_add(1);
+    self.acl_resync_gen.set(next_gen);
   }
 
   /// Wakes the blocked consumers of one changed physical key.
   ///
   /// Only a real `M` metadata row with a logical key after its fixed head can
   /// match a registered waiter; a versioned data row never does.
-  pub fn apply_watch_event(&self, event: &WatchEvent) -> usize {
+  pub fn apply_watch_event(&self, event: &WatchEvent) -> Result<usize> {
     let Some(key) = event.key() else {
-      return 0;
+      return Ok(0);
     };
     let Some((tenant_id, db_id)) = user_key_scope(key) else {
-      return 0;
+      return Ok(0);
     };
     let Some(logical) = cdc_logical_key(key) else {
-      return 0;
+      return Ok(0);
     };
     // A cross-node CDC row invalidates the watched scope with the logical key
     // the transaction registered, so `EXEC` observes the conflict.
@@ -111,17 +109,17 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
       .backend
       .get_cached_queue(tenant_id, DatabaseId::new(db_id))
     else {
-      return 0;
+      return Ok(0);
     };
     if queue.blocked_cnt() == 0 {
-      return 0;
+      return Ok(0);
     }
     let translated = WatchEvent {
       payload: WatchPayload::Key(logical.to_vec()),
       resolved_ts: event.resolved_ts,
       kind: event.kind,
     };
-    queue.on_watch_event(&translated)
+    Ok(queue.on_watch_event(&translated)?)
   }
 
   /// Applies one ordered CDC change to pub/sub, Lua and blocked consumers.
@@ -131,58 +129,62 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
   /// publication; a `SYS_VALKEY_FUNC` or epoch-key `SYS_VALKEY_SCRIPT` row
   /// invalidates exactly one tenant's registry; a metadata row change wakes the
   /// blocked queues with the kind implied by its persisted container type.
-  pub fn apply_cdc_change(&self, change: &CdcChange) -> usize {
+  pub fn apply_cdc_change(&self, change: &CdcChange) -> Result<usize> {
     let key = change.key.as_slice();
     if let Some((tenant_id, engine, ..)) = anydb_tenant::parse_acl_doc_key(key)
       && engine == EngineKind::Valkey
     {
       self.acl_dirty.borrow_mut().insert(tenant_id);
-      return 1;
+      return Ok(1);
     }
     if key.starts_with(&cancel_signal_prefix(self.node_id)) {
       let Some(value) = change.value.as_deref() else {
-        return 0;
+        return Ok(0);
       };
       let Ok((tenant_id, client_id)) = decode_cancel_signal_tail(self.node_id, key) else {
-        return 0;
+        return Ok(0);
       };
       if client_core_id(client_id) != self.core_id {
-        return 0;
+        return Ok(0);
       }
       // The fixed signal value binds the same client and must carry only the
       // trusted authentication mode; a forged publication cannot reach here.
       let Ok(signal) = CancelSignal::decode(value) else {
-        return 0;
+        return Ok(0);
       };
       if signal.auth != CancelAuth::Trusted
         || signal.reason != CancelReason::Terminate
         || u64::from(signal.pid) != (client_id & u64::from(u32::MAX))
       {
-        return 0;
+        return Ok(0);
       }
-      return usize::from(self.active.kill_by_id(tenant_id, client_id) > 0);
+      return Ok(usize::from(
+        self.active.kill_by_id(tenant_id, client_id) > 0,
+      ));
     }
     if key.starts_with(anydb_valkey_store::SYS_VALKEY_PUBSUB) {
       let Some(value) = change.value.as_deref() else {
-        return 0;
+        return Ok(0);
       };
       let Ok((tenant_id, is_shard, channel)) = pubsub_row_parts(key) else {
-        return 0;
+        return Ok(0);
       };
       let Ok((origin_node, origin_core, payload)) = decode_pubsub_value(value) else {
-        return 0;
+        return Ok(0);
       };
       // Only the publishing core already fanned the row out locally. Sibling
       // cores of the same node have no shared subscriber registry, so they
       // still need this row; skipping the whole node would drop every
       // cross-core publication that never travelled through a mesh wake.
       if origin_node == self.node_id && origin_core == u64::from(self.core_id) {
-        return 0;
+        return Ok(0);
       }
-      return self
-        .pubsub
-        .borrow_mut()
-        .deliver_local(tenant_id, is_shard, &channel, payload);
+      return Ok(
+        self
+          .pubsub
+          .borrow_mut()
+          .deliver_local(tenant_id, is_shard, &channel, payload),
+      );
     }
     if let Some(tenant_id) =
       anydb_valkey_store::system_key_tenant(anydb_valkey_store::SYS_VALKEY_FUNC, key)
@@ -192,7 +194,7 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
         state.func_epoch = 0;
         state.last_sync_ms = 0;
       }
-      return 1;
+      return Ok(1);
     }
     if let Some(tenant_id) =
       anydb_valkey_store::system_key_tenant(anydb_valkey_store::SYS_VALKEY_SCRIPT, key)
@@ -200,55 +202,55 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
       // Only the flush epoch row invalidates the cache; a `SCRIPT LOAD` row
       // must not self-clear, and another tenant must never be touched.
       if key != script_epoch_key(tenant_id).as_slice() {
-        return 0;
+        return Ok(0);
       }
       let mut map = self.script_epoch.borrow_mut();
       let Some(value) = change.value.as_deref() else {
-        return 0;
+        return Ok(0);
       };
       let Ok(epoch) = decode_epoch(Some(value)) else {
-        return 0;
+        return Ok(0);
       };
       map.insert(tenant_id, epoch);
       drop(map);
       if let Some(state) = self.lua.borrow_mut().get_mut(&tenant_id) {
         state.script_store = Rc::new(ScriptStore::new());
       }
-      return 1;
+      return Ok(1);
     }
     let Some(value) = change.value.as_deref() else {
-      return 0;
+      return Ok(0);
     };
     // One physical-row parse yields the tenant, database and logical key all at
     // once, so the watch bump and the blocked-queue lookup never re-decode.
     let Some(meta) = anydb_valkey_store::parse_meta_key(key) else {
-      return 0;
+      return Ok(0);
     };
     self
       .watch
       .borrow_mut()
       .touch_event(meta.tenant_id, meta.key);
     let Ok(decoded) = anydb_valkey_store::decode_meta(value) else {
-      return 0;
+      return Ok(0);
     };
     let kind = match decoded.kind {
       ValkeyType::List | ValkeyType::ZSet => WatchKind::BlockingList,
       ValkeyType::Stream => WatchKind::StreamRead,
-      _ => return 0,
+      _ => return Ok(0),
     };
     let Some(queue) = self
       .backend
       .get_cached_queue(meta.tenant_id, DatabaseId::new(meta.db_id.get()))
     else {
-      return 0;
+      return Ok(0);
     };
     if queue.blocked_cnt() == 0 {
-      return 0;
+      return Ok(0);
     }
-    queue.on_watch_event(&WatchEvent {
+    Ok(queue.on_watch_event(&WatchEvent {
       payload: WatchPayload::Key(meta.key.to_vec()),
       resolved_ts: change.commit_ts,
       kind,
-    })
+    })?)
   }
 }
