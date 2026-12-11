@@ -1,5 +1,6 @@
 //! Engine construction and core runtime plumbing.
 
+use anydb_base::KeyspaceLayout;
 use anydb_kv::GcPd;
 use anydb_net::{PID_CORE_MAX, PID_NODE_MASK};
 use anydb_runtime::runtime::{CdcOpen, compression_cfg, unique_node_id};
@@ -270,40 +271,66 @@ impl EngineCtx {
 
   /// Builds a real PD/TiKV engine bound to one worker `core_id`.
   ///
+  /// Resolves `<prefix>_sys` and `<prefix>_pg` from the configured
+  /// `keyspace_prefix`, matching `CoreClusterRuntime` and `anydb doctor`, and
+  /// binds the engine's user and metadata planes to the PostgreSQL slot.
+  ///
   /// Sibling cores on the same compute node share the node-level schema
   /// proof owner while carrying distinct `core_id` bytes in their advisory
   /// lease owner, preventing mutual re-entry across worker cores.
   ///
   /// # Errors
   ///
-  /// Returns the PD connection, keyspace resolution, store discovery, catalog
-  /// or auto-increment configuration failure.
+  /// Returns an invalid keyspace prefix, the PD connection, keyspace
+  /// resolution, store discovery, catalog or auto-increment configuration
+  /// failure.
   pub async fn new_real_for_core(cfg: &AnyDbConfig, core_id: usize) -> Result<Self> {
     if cfg.pd_endpoint_li.is_empty() {
       return Err(Error::Config(String::from(
         "pd_endpoint_li must not be empty",
       )));
     }
+    // Resolve the control plane and the PostgreSQL data plane from the same
+    // `KeyspaceLayout` that `CoreClusterRuntime` and `anydb doctor` use, so a
+    // real deployment never creates a bare `<prefix>` keyspace.
+    let layout = KeyspaceLayout::new(cfg.keyspace_prefix())
+      .map_err(|err| Error::Config(format!("invalid keyspace prefix: {err}")))?;
     let pd = PdClient::connect_li(cfg.pd_endpoint_li.clone(), Default::default())
       .await
       .map_err(Error::Kv)?;
     let compression = compression_cfg(cfg);
-    let scope = match cfg.keyspace_id {
-      Some(id) => RootScope::Id(id),
-      None => RootScope::named(&cfg.keyspace)
-        .map_err(|err| Error::Config(format!("invalid keyspace: {err}")))?,
-    };
-    let keyspace = resolve_keyspace(&pd, &scope, cfg.auto_create_keyspace)
-      .await
-      .map_err(Error::Kv)?;
     let pd = Rc::new(pd);
     let transport = connect_transport(Rc::clone(&pd), compression)
       .await
       .map_err(Error::Kv)?;
-    // The embedded engine uses one resolved keyspace for both control-plane
-    // metadata and user data, so it occupies the system slot.
-    transport.register_keyspace(KeyspaceSlot::Sys, keyspace.clone());
-    let client = transport.client_for(keyspace.clone());
+    let (sys_codec, pg_codec) = match cfg.keyspace_id {
+      // An explicit identifier pins every slot to one physical keyspace.
+      Some(id) => {
+        let codec = resolve_keyspace(&*pd, &RootScope::Id(id), cfg.auto_create_keyspace)
+          .await
+          .map_err(Error::Kv)?;
+        (codec.clone(), codec)
+      }
+      None => (
+        resolve_keyspace(
+          &*pd,
+          &RootScope::Named(layout.sys_name()),
+          cfg.auto_create_keyspace,
+        )
+        .await
+        .map_err(Error::Kv)?,
+        resolve_keyspace(
+          &*pd,
+          &RootScope::Named(layout.engine_name(EngineKind::Pg)),
+          cfg.auto_create_keyspace,
+        )
+        .await
+        .map_err(Error::Kv)?,
+      ),
+    };
+    transport.register_keyspace(KeyspaceSlot::Sys, sys_codec);
+    transport.register_keyspace(KeyspaceSlot::Engine(EngineKind::Pg), pg_codec.clone());
+    let client = transport.client_for_slot_with(KeyspaceSlot::Engine(EngineKind::Pg), pg_codec);
     let node_id = match cfg.node_id {
       Some(node_id) => node_id,
       None => unique_node_id()?,
