@@ -104,7 +104,10 @@ fn wire_session_runs_sql_and_billing_guard() -> TestResult {
         })
         .await?;
 
-        assert_eq!(client.execute("SELECT 1 AS one").await?, "SELECT 1");
+        assert_eq!(
+          client.execute("SELECT 1 AS one").await?.as_deref(),
+          Some("SELECT 1")
+        );
         let result = client.query("SELECT 'x' AS v").await?;
         assert_eq!(result.row_cnt(), 1);
         assert_eq!(result.row_li[0][0].as_deref(), Some(b"x".as_slice()));

@@ -113,7 +113,10 @@ fn dedicated_tls_listener_accepts_a_verified_handshake() -> TestResult {
         })
         .await
         .map_err(|err| err.to_string())?;
-        assert_eq!(client.execute("SELECT 1 AS one").await?, "SELECT 1");
+        assert_eq!(
+          client.execute("SELECT 1 AS one").await?.as_deref(),
+          Some("SELECT 1")
+        );
         client.close().await;
         stop.trigger();
         sleep(Duration::from_millis(20)).await;
