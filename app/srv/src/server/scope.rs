@@ -3,9 +3,10 @@
 //! A scope owns the state that must outlive every listener of one event loop
 //! but must never outlive the loop itself: one TLS acceptor slot shared by all
 //! of the core's encrypted listeners and, for Valkey, one asynchronous
-//! single-flight initializer plus the runtime it resolves. Dropping the scope
-//! at the end of a run releases the acceptor reload watch and every gRPC
-//! connection, so a later run on the same thread starts from clean state.
+//! single-flight initializer, the runtime it resolves and the billing producer
+//! the topology installs before the listeners start. Dropping the scope at the
+//! end of a run releases the acceptor reload watch and every gRPC connection,
+//! so a later run on the same thread starts from clean state.
 
 #[cfg(any(feature = "valkey", feature = "oracle"))]
 use core::cell::RefCell;
@@ -19,7 +20,7 @@ use anydb_base::KeyspaceId;
 #[cfg(any(feature = "valkey", feature = "oracle"))]
 use anydb_net::TlsAcceptorSlot;
 #[cfg(feature = "valkey")]
-use anydb_usage::{UsageRollup, UsageSender};
+use anydb_usage::UsageSender;
 #[cfg(feature = "valkey")]
 use anydb_valkey_server::{ActiveSessionTable, TiKvClient, ValkeyAuth, ValkeyBackend};
 #[cfg(feature = "valkey")]
@@ -42,9 +43,6 @@ pub struct ModuleScope {
   /// Core-level billing ring every Valkey session of this scope reports to.
   #[cfg(feature = "valkey")]
   pub(crate) valkey_usage: RefCell<Option<UsageSender>>,
-  /// Rollup draining the billing ring when this scope owns it.
-  #[cfg(feature = "valkey")]
-  pub(crate) valkey_usage_rollup: RefCell<Option<Rc<RefCell<UsageRollup>>>>,
 }
 
 impl Default for ModuleScope {
@@ -67,13 +65,11 @@ impl ModuleScope {
       valkey_plane: RefCell::new(None),
       #[cfg(feature = "valkey")]
       valkey_usage: RefCell::new(None),
-      #[cfg(feature = "valkey")]
-      valkey_usage_rollup: RefCell::new(None),
     }
   }
 
   /// Installs the core-level billing ring used by every Valkey session.
-  #[cfg(all(feature = "valkey", feature = "pg"))]
+  #[cfg(feature = "valkey")]
   pub(crate) fn set_valkey_usage(&self, sender: UsageSender) {
     *self.valkey_usage.borrow_mut() = Some(sender);
   }

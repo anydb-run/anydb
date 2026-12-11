@@ -93,7 +93,12 @@ fn zero_inline_bound_is_rejected() -> TestResult {
 /// Billing-ring assembly of the daemon Valkey listener.
 #[cfg(all(feature = "valkey", feature = "pg"))]
 mod billing {
-  use std::{error, io::Error as IoError, rc::Rc, time::Duration};
+  use std::{
+    error,
+    io::Error as IoError,
+    rc::Rc,
+    time::{Duration, Instant},
+  };
 
   use anydb_base::{
     AuthCredential, EngineKind, KeyspaceId, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso,
@@ -101,8 +106,12 @@ mod billing {
   use anydb_engine_spi::{HandshakeOutcome, ProtocolServerSpi, RunOutcome};
   use anydb_kv::KeyspaceCodec;
   use anydb_kv_mock::{MockCluster, MockTiKvClient};
-  use anydb_net::{ListenerCfg, NetListener};
-  use anydb_srv::server::valkey_server;
+  use anydb_net::{ListenerCfg, NetListener, Shutdown};
+  use anydb_srv::{
+    admin::{MetricsSnapshot, route_with_usage},
+    config,
+    server::{ModuleScope, usage::open_module_usage_ring, valkey_server},
+  };
   use anydb_tenant::{
     EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot, TiKvTenantStore,
   };
@@ -115,6 +124,7 @@ mod billing {
     net::current_net_core,
     sync::AbortSource,
     tcp::TcpStream,
+    time::sleep,
   };
 
   type TestError = Box<dyn error::Error>;
@@ -215,6 +225,86 @@ mod billing {
         1,
         "the assembled server must hand one billing slice to its usage ring"
       );
+      Ok::<(), TestError>(())
+    })?;
+    Ok(())
+  }
+
+  /// The standalone topology installs its billing ring on the module scope, so
+  /// the admin endpoint mounted with that rollup observes real Valkey metering.
+  #[test]
+  fn standalone_admin_renders_valkey_usage() -> Result<(), TestError> {
+    let matches = super::matches(&[])?;
+    let cfg = config::build_cfg(&matches, config::FileCfg::default())?;
+    let cluster = MockCluster::new();
+    let raw_id = cluster.add_keyspace("valkey").id.unwrap_or(1).max(1);
+    let keyspace_id = KeyspaceId::new(raw_id.min(0x00FF_FFFF))?;
+    let auth = seeded_auth(&cluster, keyspace_id)?;
+    let backend = Rc::new(ValkeyBackend::from_parts(
+      MockTiKvClient::new(cluster.clone(), KeyspaceCodec::new(keyspace_id, "valkey")),
+      keyspace_id,
+      "valkey",
+      1_024,
+    ));
+    let runtime = Runtime::new()?;
+    runtime.block_on(async move {
+      let stop = Shutdown::new();
+      let scope = ModuleScope::new();
+      let (usage, rollup) = open_module_usage_ring(&cfg, &scope, &stop);
+      let server = valkey_server(auth, backend, Rc::new(ActiveSessionTable::new()), usage, 1);
+      let listener =
+        NetListener::bind_tcp(current_net_core(), "127.0.0.1:0", ListenerCfg::default())?;
+      let addr = listener.tcp_addr()?;
+      let (client, raw) = join(
+        TcpStream::connect(current_net_core(), addr),
+        listener.accept_raw(),
+      )
+      .await;
+      let mut client = client?;
+      let raw = raw?;
+      let abort = AbortSource::new();
+      let conn = match server.handshake(raw, abort.token()).await? {
+        HandshakeOutcome::Conn(conn) => conn,
+        HandshakeOutcome::Cancel => {
+          return Err(IoError::other("the listener accepted a cancel frame").into());
+        }
+      };
+      let (write, _) = client.write_all(b"PING\r\n".to_vec()).await;
+      write?;
+      client.flush().await?;
+      drop(client);
+      let outcome = server.run_active(conn, abort.token(), Duration::ZERO).await;
+      assert!(
+        matches!(outcome, RunOutcome::Idle(_)),
+        "a clean session must park after one command"
+      );
+      // The forwarding task drains the ring asynchronously, so poll the live
+      // rollup the admin endpoint would render.
+      let deadline = Instant::now() + Duration::from_secs(2);
+      while !rollup
+        .borrow()
+        .render_prometheus()
+        .contains("engine=\"valkey\"")
+      {
+        assert!(
+          Instant::now() < deadline,
+          "the standalone admin endpoint never observed Valkey usage"
+        );
+        sleep(Duration::from_millis(1)).await;
+      }
+      let metrics = route_with_usage(
+        "/metrics",
+        &MetricsSnapshot::default(),
+        true,
+        Some(&rollup.borrow()),
+      );
+      assert_eq!(metrics.status, 200);
+      assert!(
+        metrics.body.contains("engine=\"valkey\""),
+        "standalone /metrics must expose Valkey metering: {}",
+        metrics.body
+      );
+      stop.trigger();
       Ok::<(), TestError>(())
     })?;
     Ok(())

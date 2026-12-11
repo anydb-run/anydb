@@ -28,7 +28,7 @@ pub mod pg;
 pub mod scope;
 pub mod stat;
 #[cfg(any(feature = "pg", feature = "valkey"))]
-pub(crate) mod usage;
+pub mod usage;
 pub use bootstrap::ListenerHandle;
 #[cfg(any(feature = "valkey", feature = "oracle"))]
 pub use generic::tls_acceptor;

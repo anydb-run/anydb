@@ -18,6 +18,8 @@ use anydb_net::{CoreStat as ServerStat, Shutdown};
 use anydb_net::{ListenerCfg, NetListener};
 #[cfg(any(feature = "valkey", feature = "oracle"))]
 use anydb_net::{TlsAcceptorSlot, TlsSource};
+#[cfg(feature = "valkey")]
+use anydb_usage::UsageReceiver;
 #[cfg(feature = "oracle")]
 use hio::{Either, net::current_net_core, select};
 use hio::{
@@ -30,6 +32,8 @@ use hio::{
 use crate::config::EngineCfg;
 #[cfg(feature = "oracle")]
 use crate::net_tune::listener_cfg;
+#[cfg(feature = "valkey")]
+use crate::server::usage::{module_usage_ring, open_module_usage_ring, spawn_usage_rollup_task};
 use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
@@ -375,6 +379,16 @@ async fn serve_core(
 /// Valkey runtime are initialized once and released when the call returns.
 pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
   let boot = ServerBootstrap::new(&cfg, stop.clone(), Rc::new(RuntimeMetric::new()));
+  // The standalone topology owns its billing plane: the producer is installed
+  // on the shared scope before any worker starts, and the admin endpoint mounts
+  // the rollup draining it.
+  let scope = Rc::new(ModuleScope::new());
+  #[cfg(feature = "valkey")]
+  let (_, usage_rollup) = open_module_usage_ring(&cfg, &scope, &stop);
+  #[cfg(feature = "valkey")]
+  let usage_rollup = Some(usage_rollup);
+  #[cfg(not(feature = "valkey"))]
+  let usage_rollup = None;
   boot.spawn_admin(
     cfg.admin_listen,
     AdminState::new(
@@ -382,10 +396,9 @@ pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
       Some(Rc::clone(boot.metric())),
       Some(Rc::clone(boot.stat_li())),
       None,
-      None,
+      usage_rollup,
     ),
   );
-  let scope = Rc::new(ModuleScope::new());
   let failure = boot.failure_handle();
   let node_id = cluster_node_id(&cfg);
   let stat_li = Rc::clone(boot.stat_li());
@@ -428,6 +441,14 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
   // Every worker publishes its own runtime metrics to the core that owns the
   // admin endpoint, so `/metrics` aggregates the live topology.
   let (stat_tx, stat_rx) = stat_bus(worker_cnt);
+  // Every core of the topology reports into one billing ring whose single
+  // consumer travels to the admin core, mirroring the PostgreSQL topology.
+  #[cfg(feature = "valkey")]
+  let (usage_sender, usage_receiver) = module_usage_ring();
+  #[cfg(feature = "valkey")]
+  let (usage_recv_tx, usage_recv_rx) = mpmc::bounded_async::<UsageReceiver>(1);
+  #[cfg(feature = "valkey")]
+  let _ = usage_recv_tx.try_send(usage_receiver);
   let place = if cfg.engine.pin_cpu_li.is_empty() {
     Placement::Auto
   } else {
@@ -440,12 +461,27 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
     let signal_tx_li = stop_tx_share.clone();
     let stat_tx = stat_tx.clone();
     let stat_rx = stat_rx.clone();
+    #[cfg(feature = "valkey")]
+    let core_usage_sender = usage_sender.clone();
+    #[cfg(feature = "valkey")]
+    let usage_recv_rx = usage_recv_rx.clone();
     async move {
       let boot = ServerBootstrap::new(&worker_cfg, Shutdown::new(), Rc::new(RuntimeMetric::new()));
       let scope = Rc::new(ModuleScope::new());
+      #[cfg(feature = "valkey")]
+      scope.set_valkey_usage(core_usage_sender);
       let stop = boot.stop().clone();
       if ctx.core_idx == 0 {
         spawn_signal_fanout(stop.clone(), signal_tx_li.clone());
+        #[cfg(feature = "valkey")]
+        let usage_rollup = {
+          let receiver = usage_recv_rx
+            .try_recv()
+            .map_err(|_| String::from("usage receiver was not routed to the admin core"))?;
+          Some(spawn_usage_rollup_task(&worker_cfg, receiver, &stop))
+        };
+        #[cfg(not(feature = "valkey"))]
+        let usage_rollup = None;
         boot.spawn_admin(
           worker_cfg.admin_listen,
           AdminState::new(
@@ -455,11 +491,13 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
             None,
             None,
             Some(stat_rx),
-            None,
+            usage_rollup,
           ),
         );
       } else {
         drop(stat_rx);
+        #[cfg(feature = "valkey")]
+        drop(usage_recv_rx);
       }
       spawn_stop_bridge(stop.clone(), my_rx, external_rx);
       spawn_stat_reporter(
