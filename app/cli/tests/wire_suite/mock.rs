@@ -340,13 +340,34 @@ async fn select_reply(conn: &mut Conn, tag: &str, value: &[u8]) -> io::Result<()
 }
 
 async fn respond(conn: &mut Conn, sql: &str) -> io::Result<()> {
+  let sql = match sql.trim_start().strip_prefix(';') {
+    Some(rest) => {
+      // A leading empty statement still emits `EmptyQueryResponse` before the
+      // following statement completes.
+      send_be(conn, BeMessage::EmptyQueryResponse).await?;
+      rest.trim_start()
+    }
+    None => sql,
+  };
+  respond_statement(conn, sql).await?;
+  send_be(
+    conn,
+    BeMessage::ReadyForQuery {
+      status: TransactionStatus::Idle,
+    },
+  )
+  .await
+}
+
+async fn respond_statement(conn: &mut Conn, sql: &str) -> io::Result<()> {
   if is_empty_query(sql) {
-    send_be(conn, BeMessage::EmptyQueryResponse).await?;
+    send_be(conn, BeMessage::EmptyQueryResponse).await
   } else if sql.contains("NO_TAG") {
     // Deliberately omit `CommandComplete` to exercise the incomplete reply path.
+    Ok(())
   } else if sql.contains("SELECT 1; SELECT 2") {
     select_reply(conn, "SELECT 1", b"1").await?;
-    select_reply(conn, "SELECT 1", b"2").await?;
+    select_reply(conn, "SELECT 1", b"2").await
   } else if sql.starts_with("SELECT") {
     if sql.contains("FROM \"public\".\"t\"") {
       let field_li = Cow::Owned(vec![
@@ -362,7 +383,7 @@ async fn respond(conn: &mut Conn, sql: &str) -> io::Result<()> {
         ])),
       )
       .await?;
-      send_be(conn, BeMessage::CommandComplete { tag: "SELECT 1" }).await?;
+      send_be(conn, BeMessage::CommandComplete { tag: "SELECT 1" }).await
     } else if sql.contains("pg_billing_current") {
       let field_li = Cow::Owned(vec![
         FieldDescription::new("tenant_id", SqlType::Int8, FormatCode::Text),
@@ -379,7 +400,7 @@ async fn respond(conn: &mut Conn, sql: &str) -> io::Result<()> {
         ])),
       )
       .await?;
-      send_be(conn, BeMessage::CommandComplete { tag: "SELECT 1" }).await?;
+      send_be(conn, BeMessage::CommandComplete { tag: "SELECT 1" }).await
     } else {
       let field_li = Cow::Owned(vec![FieldDescription::new(
         "?column?",
@@ -392,7 +413,7 @@ async fn respond(conn: &mut Conn, sql: &str) -> io::Result<()> {
         BeMessage::DataRow(Cow::Owned(vec![Some(b"1".as_slice())])),
       )
       .await?;
-      send_be(conn, BeMessage::CommandComplete { tag: "SELECT 1" }).await?;
+      send_be(conn, BeMessage::CommandComplete { tag: "SELECT 1" }).await
     }
   } else if sql.starts_with("CREATE TENANT") {
     send_be(
@@ -401,17 +422,10 @@ async fn respond(conn: &mut Conn, sql: &str) -> io::Result<()> {
         tag: "CREATE TENANT",
       },
     )
-    .await?;
+    .await
   } else {
-    send_be(conn, BeMessage::CommandComplete { tag: "OK" }).await?;
+    send_be(conn, BeMessage::CommandComplete { tag: "OK" }).await
   }
-  send_be(
-    conn,
-    BeMessage::ReadyForQuery {
-      status: TransactionStatus::Idle,
-    },
-  )
-  .await
 }
 
 pub(crate) fn listener() -> io::Result<(Listener, u16)> {
