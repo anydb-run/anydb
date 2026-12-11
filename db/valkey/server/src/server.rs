@@ -53,6 +53,12 @@ const CLIENT_ID_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 const DEFAULT_INLINE_VALUE_MAX_BYTE: usize = STRING_CHUNK_BYTES;
 /// Cancel secret of every live driver connection.
 pub(crate) type CancelMap = HashMap<u64, [u8; CANCEL_SECRET_BYTE]>;
+/// Latest ACL commit TSO of one `(tenant, user)` pair.
+///
+/// Local ACL writes and CDC `User`/`Role` rows advance the entry of every
+/// affected user, so a parked session can tell whether its credentials may
+/// have been revoked even when the compiled command policy did not change.
+pub(crate) type AclUserChangeMap = HashMap<(TenantId, Box<str>), u64>;
 /// Per-core Valkey protocol server.
 ///
 /// The key-value backend is a static generic with a production default, so the
@@ -122,6 +128,13 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
   /// hold the current user policy, so it must resume through the revalidation
   /// path instead of the inline fast path.
   pub(crate) acl_change_tso: Rc<RefCell<HashMap<TenantId, u64>>>,
+  /// Latest ACL commit TSO of each authenticated user, shared with the CDC
+  /// handle.
+  ///
+  /// A credential-only change leaves the compiled policy untouched but still
+  /// revokes the parked session's credentials, so the per-user watermark is
+  /// the authority the idle paths compare against.
+  pub(crate) acl_user_change_tso: Rc<RefCell<AclUserChangeMap>>,
   /// Bounded ACL denial log shared with `ACL LOG`.
   pub(crate) acl_log: RefCell<AclLog>,
   /// Cluster node identifier stamped into usage slices.
@@ -294,6 +307,7 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
       acl_resync_gen: Rc::new(Cell::new(0)),
       acl_synced_gen: Rc::new(RefCell::new(HashMap::new())),
       acl_change_tso: Rc::new(RefCell::new(HashMap::new())),
+      acl_user_change_tso: Rc::new(RefCell::new(HashMap::new())),
       acl_log: RefCell::new(AclLog::default()),
       node_id: 0,
       core_id: 0,
@@ -419,6 +433,21 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let mut map = self.acl_change_tso.borrow_mut();
     let slot = map.entry(tenant_id).or_insert(0);
     *slot = (*slot).max(tso);
+  }
+
+  /// Latest ACL commit TSO observed for one user of one tenant.
+  #[must_use]
+  pub(crate) fn acl_user_change_tso(&self, tenant_id: TenantId, user_name: &str) -> Option<u64> {
+    self
+      .acl_user_change_tso
+      .borrow()
+      .get(&(tenant_id, Box::from(user_name)))
+      .copied()
+  }
+
+  /// Advances the ACL change watermark of one user, ignoring older commits.
+  pub(crate) fn advance_acl_user_change_tso(&self, tenant_id: TenantId, user_name: &str, tso: u64) {
+    advance_acl_user_change_tso(&self.acl_user_change_tso, tenant_id, user_name, tso);
   }
 
   /// Records one ACL denial in the bounded `ACL LOG` ring.
@@ -693,4 +722,19 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     conn.session.add_usage(reply_byte, 0, 0, 0);
     write.is_ok()
   }
+}
+
+/// Advances one shared per-user ACL watermark without moving it backwards.
+///
+/// Both the listener and the CDC handle own the same `Rc`, so this helper keeps
+/// their update rule identical.
+pub(crate) fn advance_acl_user_change_tso(
+  map: &RefCell<AclUserChangeMap>,
+  tenant_id: TenantId,
+  user_name: &str,
+  tso: u64,
+) {
+  let mut map = map.borrow_mut();
+  let slot = map.entry((tenant_id, Box::from(user_name))).or_insert(0);
+  *slot = (*slot).max(tso);
 }

@@ -79,7 +79,25 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       return Ok(None);
     };
     let tenant_id = identity.tenant_id;
-    let stale = self.acl_dirty.borrow().contains(&tenant_id)
+    // A credential-only ACL write leaves the compiled policy intact but still
+    // revokes the parked session's login, so a newer per-user commit rejects
+    // the resume instead of silently reusing the old credentials.
+    if self
+      .acl_user_change_tso(tenant_id, identity.role_name.as_str())
+      .is_some_and(|tso| !idle.acl_watermark_covers(tenant_id, tso))
+    {
+      return Err(BaseError::Auth);
+    }
+    let synced_gen = self
+      .acl_synced_gen
+      .borrow()
+      .get(&tenant_id)
+      .copied()
+      .unwrap_or(0);
+    // A feed reconnect may have skipped rows, so a table loaded below the
+    // current generation is stale even when no dirty flag arrived.
+    let stale = synced_gen < self.acl_resync_gen.get()
+      || self.acl_dirty.borrow().contains(&tenant_id)
       || self
         .acl_change_tso(tenant_id)
         .is_some_and(|tso| !idle.acl_watermark_covers(tenant_id, tso));
@@ -106,10 +124,13 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     if policy != *idle.policy {
       return Err(BaseError::Auth);
     }
+    // The rebuilt session must cover both the newest commit observed by this
+    // core and the snapshot the refresh actually scanned, so the later of the
+    // two always wins.
     let tso = self
       .acl_change_tso(tenant_id)
-      .or_else(|| snapshot_tso.map(Tso::get))
-      .unwrap_or(0);
+      .unwrap_or(0)
+      .max(snapshot_tso.map_or(0, Tso::get));
     Ok(Some((tenant_id, Tso::new(tso))))
   }
 }
@@ -341,9 +362,22 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
     // full resume path, where the policy is re-synced and revalidated before
     // the socket can serve even an inline `PING`.
     let tenant_id = identity.tenant_id;
-    if self.acl_dirty.borrow().contains(&tenant_id)
+    let synced_gen = self
+      .acl_synced_gen
+      .borrow()
+      .get(&tenant_id)
+      .copied()
+      .unwrap_or(0);
+    if synced_gen < self.acl_resync_gen.get()
+      || self.acl_dirty.borrow().contains(&tenant_id)
       || self
         .acl_change_tso(tenant_id)
+        .is_some_and(|tso| !slot.acl_watermark_covers(tenant_id, tso))
+      // Even a zero-argument `PING` must not answer from a slot whose user
+      // commit is newer than its scan watermark; the resume path rejects the
+      // stale credentials instead of keeping the socket parked.
+      || self
+        .acl_user_change_tso(tenant_id, identity.role_name.as_str())
         .is_some_and(|tso| !slot.acl_watermark_covers(tenant_id, tso))
     {
       return InlineOutcome::Unpark;

@@ -21,6 +21,7 @@ use crate::{
   },
   error::Result,
   login_reply::{clamp_i64, put_str},
+  meta_acl::AclDelUserOutcome,
   server::ValkeyServer,
   session::{CLIENT_NAME_MAX_BYTE, ValkeySession},
 };
@@ -366,33 +367,17 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_err_msg(out, b"The 'default' user cannot be removed")?;
       return Ok(());
     }
-    // The resident/runtime split is restored from the persisted documents, so
-    // a peer may have created this user after the local cache was loaded.
-    if let Err(err) = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await {
-      put_err_msg(out, err.to_string().as_bytes())?;
-      return Ok(());
-    }
-    // A resident tenant role keeps the authoritative `SYS_TENANT_ROLE` row, so
-    // deleting only its ACL override would report success while the account
-    // remains able to log in. Refuse the delete instead of a fake removal.
-    for raw in arg.arg_li {
-      let Ok(name) = from_utf8(raw.as_bytes()) else {
-        continue;
-      };
-      if self.auth().is_resident_role(tenant_name, name) {
-        let mut msg = Vec::with_capacity(name.len() + 48);
-        msg.extend_from_slice(b"The '");
-        msg.extend_from_slice(name.as_bytes());
-        msg.extend_from_slice(b"' user is a resident role and cannot be removed");
-        put_err_msg(out, &msg)?;
-        return Ok(());
-      }
-    }
+    // The delete transaction acquires the tenant guard and locks the target
+    // rows before it reads them, so the resident/runtime split and the deleted
+    // set come from one serialized snapshot of the persisted documents.
     match self
       .apply_acl_del_user_li(tenant_id, tenant_name, arg.arg_li)
       .await
     {
-      Ok((removed, commit_tso)) => {
+      Ok(AclDelUserOutcome::Removed {
+        removed,
+        commit_tso,
+      }) => {
         for name in arg.arg_li {
           if let Ok(name) = from_utf8(name.as_bytes()) {
             let _killed = self.active.kill_stale_user_in_tenant(
@@ -404,6 +389,13 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
           }
         }
         put_integer(out, clamp_i64(removed))?;
+      }
+      Ok(AclDelUserOutcome::ResidentRole(name)) => {
+        let mut msg = Vec::with_capacity(name.len() + 48);
+        msg.extend_from_slice(b"The '");
+        msg.extend_from_slice(name.as_bytes());
+        msg.extend_from_slice(b"' user is a resident role and cannot be removed");
+        put_err_msg(out, &msg)?;
       }
       Err(err) => put_err_msg(out, err.to_string().as_bytes())?,
     }

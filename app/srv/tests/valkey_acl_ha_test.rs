@@ -270,7 +270,11 @@ async fn parked_sessions_revalidate_acl_before_inline_ping() -> TestResult {
   let node_b = spawn_node(&cluster, 85, 0).await?;
   let mut admin = dial(node_a.addr).await?;
   let mut admin_buf = Vec::new();
-  for name in [b"idler_del".as_slice(), b"idler_down".as_slice()] {
+  for name in [
+    b"idler_del".as_slice(),
+    b"idler_down".as_slice(),
+    b"idler_repw".as_slice(),
+  ] {
     let mut arg_li = vec![b"ACL".as_slice(), b"SETUSER".as_slice(), name];
     arg_li.extend_from_slice(&[
       b"reset".as_slice(),
@@ -298,6 +302,12 @@ async fn parked_sessions_revalidate_acl_before_inline_ping() -> TestResult {
     call_tcp(&mut down, &mut down_buf, &[b"AUTH", b"idler_down", b"pw"]).await?,
     b"+OK\r\n"
   );
+  let mut repw = dial(node_b.addr).await?;
+  let mut repw_buf = Vec::new();
+  assert_eq!(
+    call_tcp(&mut repw, &mut repw_buf, &[b"AUTH", b"idler_repw", b"pw"]).await?,
+    b"+OK\r\n"
+  );
 
   // The peer parks an idle socket after its configured delay.
   sleep(Duration::from_millis(5_300)).await;
@@ -321,6 +331,17 @@ async fn parked_sessions_revalidate_acl_before_inline_ping() -> TestResult {
     .await?,
     b"+OK\r\n"
   );
+  // A credential-only rewrite keeps every command rule but revokes the parked
+  // login, so the socket must reconnect instead of resuming.
+  assert_eq!(
+    call_tcp(
+      &mut admin,
+      &mut admin_buf,
+      &[b"ACL", b"SETUSER", b"idler_repw", b"resetpass", b">new_pw"],
+    )
+    .await?,
+    b"+OK\r\n"
+  );
   sleep(Duration::from_millis(100)).await;
   assert!(
     wait_closed(&mut del, &mut del_buf).await,
@@ -329,6 +350,10 @@ async fn parked_sessions_revalidate_acl_before_inline_ping() -> TestResult {
   assert!(
     wait_closed(&mut down, &mut down_buf).await,
     "a downgraded user must not resume"
+  );
+  assert!(
+    wait_closed(&mut repw, &mut repw_buf).await,
+    "a re-passworded user must not resume with the old verifier"
   );
   Ok(())
 }
@@ -482,5 +507,85 @@ async fn concurrent_delrole_and_setuser_never_leave_a_dangling_reference() -> Te
       );
     }
   }
+  Ok(())
+}
+
+#[hio::test]
+async fn concurrent_deluser_and_setuser_leave_one_consistent_state() -> TestResult {
+  let cluster = MockCluster::new();
+  let node_a = spawn_node(&cluster, 90, 0).await?;
+  let node_b = spawn_node(&cluster, 91, 0).await?;
+  let mut a = dial(node_a.addr).await?;
+  let mut a_buf = Vec::new();
+  let mut b = dial(node_b.addr).await?;
+  let mut b_buf = Vec::new();
+  assert_eq!(
+    call_tcp(
+      &mut a,
+      &mut a_buf,
+      &[
+        b"ACL",
+        b"SETUSER",
+        b"race_user",
+        b"reset",
+        b"on",
+        b">pw",
+        b"~*",
+        b"+@all"
+      ],
+    )
+    .await?,
+    b"+OK\r\n"
+  );
+  sleep(Duration::from_millis(50)).await;
+
+  // Both writers serialize on the tenant ACL guard, so the batch delete and
+  // the clause merge cannot interleave inside one document set.
+  let (del_res, set_res) = join2(
+    call_tcp(&mut a, &mut a_buf, &[b"ACL", b"DELUSER", b"race_user"]),
+    call_tcp(
+      &mut b,
+      &mut b_buf,
+      &[
+        b"ACL",
+        b"SETUSER",
+        b"race_user",
+        b"reset",
+        b"on",
+        b">pw2",
+        b"~*",
+        b"+@all",
+      ],
+    ),
+  )
+  .await;
+  assert_eq!(set_res?, b"+OK\r\n");
+  assert_eq!(
+    decode_one(&del_res?),
+    Frame::Integer(1),
+    "the pre-created user must be removed by the batch delete"
+  );
+  sleep(Duration::from_millis(100)).await;
+
+  // A fresh peer reads the ACL document and the authoritative role row from
+  // storage, so a split between the two tables surfaces here.
+  let node_c = spawn_node(&cluster, 92, 0).await?;
+  let mut view = dial(node_c.addr).await?;
+  let mut view_buf = Vec::new();
+  let user = call_tcp(
+    &mut view,
+    &mut view_buf,
+    &[b"ACL", b"GETUSER", b"race_user"],
+  )
+  .await?;
+  let present = !matches!(decode_one(&user), Frame::Bulk(None));
+  let mut login = dial(node_c.addr).await?;
+  let mut login_buf = Vec::new();
+  let accepted =
+    call_tcp(&mut login, &mut login_buf, &[b"AUTH", b"race_user", b"pw2"]).await? == b"+OK\r\n";
+  assert_eq!(
+    present, accepted,
+    "the ACL document and the role row must describe the same final state"
+  );
   Ok(())
 }

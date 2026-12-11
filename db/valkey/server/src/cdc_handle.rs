@@ -22,6 +22,7 @@ use crate::{
     pubsub_row_parts, script_epoch_key, user_key_scope,
   },
   pubsub_hub::PubSubHub,
+  server::{AclUserChangeMap, advance_acl_user_change_tso},
   session_registry::ActiveSessionTable,
   txn::WatchStore,
 };
@@ -42,6 +43,13 @@ pub struct ValkeyCdcHandle<B: KvClient + 'static = TiKvClient> {
   pub(crate) acl_dirty: Rc<RefCell<ihash::HashSet<TenantId>>>,
   /// Latest ACL commit TSO of each tenant, shared with the listener.
   pub(crate) acl_change_tso: Rc<RefCell<HashMap<TenantId, u64>>>,
+  /// Latest ACL commit TSO of each authenticated user.
+  ///
+  /// A credential-only `User` row or a `Role` row that changes the selectors
+  /// of its members bumps the per-user entry even when the tenant-level
+  /// watermark already moved, so a parked session can detect the revocation
+  /// without recompiling its policy.
+  pub(crate) acl_user_change_tso: Rc<RefCell<AclUserChangeMap>>,
   /// Generation bumped by every feed reconnect.
   pub(crate) acl_resync_gen: Rc<Cell<u64>>,
   /// Authoritative ACL cache used to revalidate role members.
@@ -160,6 +168,12 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
       }
       match AclDocKind::from_u8(kind) {
         Some(AclDocKind::User) => {
+          advance_acl_user_change_tso(
+            &self.acl_user_change_tso,
+            tenant_id,
+            name,
+            change.commit_ts.get(),
+          );
           let _killed =
             self
               .active
@@ -168,6 +182,12 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
         Some(AclDocKind::Role) => {
           if let Some(tenant_name) = self.auth.tenant_name_of(tenant_id) {
             for user in self.auth.user_name_li_with_role(&tenant_name, name) {
+              advance_acl_user_change_tso(
+                &self.acl_user_change_tso,
+                tenant_id,
+                &user,
+                change.commit_ts.get(),
+              );
               let _killed =
                 self
                   .active

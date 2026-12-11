@@ -11,8 +11,8 @@ use core::mem::take;
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
-  CmdArg, CmdArgList, CoreCmd, Error as ProtoError, RespVersion, SelectDb, command_spec_sub,
-  put_array_len, put_err_code, put_err_msg, put_null, put_ok, put_queued, put_simple,
+  CmdArg, CmdArgList, CoreCmd, Error as ProtoError, RespVersion, SelectDb, put_array_len,
+  put_err_code, put_err_msg, put_null, put_ok, put_queued, put_simple,
 };
 use anydb_valkey_store::DbMapEntry;
 use hio::RemoteWake;
@@ -20,9 +20,9 @@ use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
 
 use crate::{
-  acl::{AclCatFlags, DenyReason, command_category_li, command_has_sub},
+  acl::{AclCatFlags, command_category_li, command_has_sub},
   command::{Parsed, SessionControl, put_select_parse_error},
-  command_acl::{put_deny_reply, put_parse_error, sanitize_reply_text},
+  command_acl::{put_parse_error, sanitize_reply_text},
   error::Result,
   server::ValkeyServer,
   session::ValkeySession,
@@ -67,26 +67,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_parse_error(out, name, &ProtoError::Arity)?;
       return Ok(SessionControl::Continue);
     }
-    let target_db = session.transaction_db_id.unwrap_or(session.db_id);
-    if let Some(deny) = session
-      .policy
-      .check(name, sub, list.arg_li(), target_db.get())
-    {
-      session.txn.dirty = true;
-      let object = if deny.reason == DenyReason::Command {
-        sub
-          .and_then(|sub| command_spec_sub(name, sub))
-          .map_or(name, |spec| spec.name)
-      } else {
-        list
-          .arg_li()
-          .get(deny.arg_idx)
-          .map_or(name, CmdArg::as_bytes)
-      };
-      self.acl_log_record(session, deny.reason, object);
-      put_deny_reply(out, name, deny.reason)?;
-      return Ok(SessionControl::Continue);
-    }
+    // The unified invocation gate already evaluated the full command ACL
+    // before this command reached the queue, using the same transaction
+    // database, so only `EXEC` re-evaluates it again at replay time.
     // A queued `SELECT` names its own destination; the unified check above
     // already validated that argument. The reached database only has to be
     // recorded so `EXEC` replays the queue in wire order.
