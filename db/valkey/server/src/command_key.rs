@@ -1,5 +1,6 @@
 //! Valkey key-space and container command dispatch over [`ValkeyStore`].
 
+use core::result::Result as CoreResult;
 use std::rc::Rc;
 
 use anydb_base::DatabaseId;
@@ -8,6 +9,7 @@ use anydb_valkey_store::{KEY_HASH_LEN, ScanCfg, ScanCursor, ValkeyStore, ValkeyT
 
 use crate::{
   backend::StoreCtx,
+  command_search::{IndexError, index_err, sync_delete, sync_key},
   command_store::{
     arity_err, cursor_decode, cursor_text, integer_reply, parse_i64, queue_err, store_err,
     syntax_err,
@@ -45,7 +47,14 @@ pub(crate) async fn exec_key_cmd<B: KvClient + 'static>(
       Err(err) => return queue_err(sink, err),
     };
     return match queue.del(arg_li).await {
-      Ok(cnt) => integer_reply(sink, cnt),
+      Ok(cnt) => {
+        for key in arg_li {
+          if let Err(err) = sync_delete(ctx, key).await {
+            return index_err(sink, err);
+          }
+        }
+        integer_reply(sink, cnt)
+      }
       Err(err) => queue_err(sink, err),
     };
   }
@@ -163,12 +172,20 @@ pub(crate) async fn exec_key_cmd<B: KvClient + 'static>(
     };
     if name.eq_ignore_ascii_case(b"RENAMENX") {
       return match handle.rename_nx(src, dst).await {
-        Ok(ok) => integer_reply(sink, u64::from(ok)),
+        Ok(ok) => {
+          if ok && let Err(err) = rename_hook(ctx, src, dst).await {
+            return index_err(sink, err);
+          }
+          integer_reply(sink, u64::from(ok))
+        }
         Err(err) => store_err(sink, err),
       };
     }
     return match handle.rename(src, dst).await {
       Ok(()) => {
+        if let Err(err) = rename_hook(ctx, src, dst).await {
+          return index_err(sink, err);
+        }
         sink.status(b"OK")?;
         Ok(true)
       }
@@ -340,9 +357,27 @@ async fn cmd_copy<B: KvClient + 'static>(
     }
   };
   match handle.copy(src, dst, replace).await {
-    Ok(ok) => integer_reply(sink, u64::from(ok)),
+    Ok(ok) => {
+      if ok {
+        let dst_ctx = StoreCtx::new(ctx.backend, ctx.tenant_id, db_id);
+        if let Err(err) = sync_key(&dst_ctx, dst).await {
+          return index_err(sink, err);
+        }
+      }
+      integer_reply(sink, u64::from(ok))
+    }
     Err(err) => store_err(sink, err),
   }
+}
+
+/// Refreshes the source and destination documents of one rename.
+async fn rename_hook<B: KvClient + 'static>(
+  ctx: &StoreCtx<'_, B>,
+  src: &[u8],
+  dst: &[u8],
+) -> CoreResult<(), IndexError> {
+  sync_delete(ctx, src).await?;
+  sync_key(ctx, dst).await
 }
 
 /// Parses one opaque `SCAN` cursor bulk string.
