@@ -2,6 +2,7 @@
 
 use anydb_base::EngineKind;
 use anydb_kv::KvClient;
+use anydb_pg_err::SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE;
 use anydb_plpgsql::CallCfg;
 
 use super::{prelude::*, tier2_lit::*, *};
@@ -658,6 +659,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
 
   /// Resolves the effective identity and bypass flag of a `SECURITY DEFINER`
   /// routine strictly from its persisted creator `owner_role_id`.
+  ///
+  /// A routine whose recorded owner is absent, or whose owner role no longer
+  /// exists, is rejected instead of silently running as the invoker: falling
+  /// back to the caller would downgrade a definer routine into an invoker one
+  /// and let the caller keep its own privileges under a definer guarantee.
   async fn definer_identity(
     &self,
     sig_text: &str,
@@ -669,7 +675,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .tier2
         .routine_owner_of(self.auth.tenant_id, self.auth.db_id, sig_text)
     else {
-      return Ok((self.auth.clone(), self.bypass_rls));
+      return Err(pg_error(
+        SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        format!("SECURITY DEFINER function \"{sig_text}\" has no recorded owner role"),
+      ));
     };
     let Some(role) = self
       .engine
@@ -679,7 +688,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .await
       .map_err(store_diag)?
     else {
-      return Ok((self.auth.clone(), self.bypass_rls));
+      return Err(pg_error(
+        SQLSTATE_UNDEFINED_OBJECT,
+        format!(
+          "owner role {} of SECURITY DEFINER function \"{sig_text}\" does not exist",
+          owner.get()
+        ),
+      ));
     };
     let mut auth = self.auth.clone();
     auth.role_id = role.role_id;
