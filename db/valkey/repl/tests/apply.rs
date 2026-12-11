@@ -640,6 +640,43 @@ fn repeated_stream_snapshot_replaces_stale_entries() {
   });
 }
 
+#[test]
+fn stream_snapshot_restores_a_negative_sequence_delta() {
+  let runtime = MockRuntime::new().expect("mock runtime");
+  runtime.block_on(async {
+    let cluster = MockCluster::new();
+    let mut applier = applier(&cluster);
+    let primary = StreamId::new(10, 5);
+    let entry_li = [
+      (StreamId::new(10, 5), b"a".to_vec()),
+      (StreamId::new(11, 0), b"b".to_vec()),
+    ];
+    let record = StreamRecord {
+      listpack_li: vec![stream_listpack(primary, &entry_li)],
+      length: 2,
+      last_id: StreamId::new(11, 0),
+      first_id: primary,
+      max_deleted_id: StreamId::default(),
+      entries_added: 2,
+      group_li: Vec::new(),
+    };
+    applier
+      .apply(snapshot(b"st", SnapshotValue::Stream(record), None))
+      .await
+      .expect("a negative seq delta must install");
+    let entry_li = applier
+      .queue()
+      .xrange(b"st", IdBound::Minus, IdBound::Plus, None)
+      .await
+      .expect("XRANGE");
+    assert_eq!(entry_li.len(), 2);
+    assert_eq!(entry_li[0].id, QueueStreamId::new(10, 5));
+    assert_eq!(entry_li[0].field_li, vec![b"f".to_vec(), b"a".to_vec()]);
+    assert_eq!(entry_li[1].id, QueueStreamId::new(11, 0));
+    assert_eq!(entry_li[1].field_li, vec![b"f".to_vec(), b"b".to_vec()]);
+  });
+}
+
 fn stream_record() -> StreamRecord {
   let primary = StreamId::new(1, 0);
   let entry_li = [
@@ -678,10 +715,17 @@ fn stream_listpack(primary: StreamId, entry_li: &[(StreamId, Vec<u8>)]) -> Strea
   lp_push(&mut body, &lp_str(field));
   lp_push(&mut body, &lp_int(0)); // primary terminator
   for (id, value) in entry_li {
-    // Every entry shares the primary field, so only values are stored.
+    // Every entry shares the primary field, so only values are stored. The
+    // identifier deltas are signed, so a lower sequence number is legal.
     lp_push(&mut body, &lp_int(2));
-    lp_push(&mut body, &lp_int((id.ms - primary.ms) as i64));
-    lp_push(&mut body, &lp_int((id.seq - primary.seq) as i64));
+    lp_push(
+      &mut body,
+      &lp_int(i64::try_from(id.ms).unwrap() - i64::try_from(primary.ms).unwrap()),
+    );
+    lp_push(
+      &mut body,
+      &lp_int(i64::try_from(id.seq).unwrap() - i64::try_from(primary.seq).unwrap()),
+    );
     lp_push(&mut body, &lp_str(value));
     lp_push(&mut body, &lp_int(4));
   }
