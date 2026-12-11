@@ -9,7 +9,7 @@
 //! Every map write is published through CDC, and each peer drops the cached
 //! entry and the engines bound to it on the matching change.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, slice};
 use std::time::Instant;
 
 use anydb_base::{Error as BaseError, TenantId, TimeoutBudget, cas_backoff_wait};
@@ -18,7 +18,7 @@ use ihash::{HashMap, HashSet};
 
 use crate::{
   DbMapEntry, Error, Result, ValkeyKeyspace,
-  system_key::{db_map_encode, db_map_key},
+  system_key::{db_dir_decode, db_dir_encode, db_dir_key, db_map_encode, db_map_key},
 };
 
 /// Attempts of one identity map row write before reporting a conflict.
@@ -111,7 +111,9 @@ impl DbMapCache {
         return Ok(cached);
       }
       let key = db_map_key(tenant_id, logical_db_id);
-      let fresh = self.record_identity(client, logical_db_id, &key).await?;
+      let fresh = self
+        .record_identity(client, tenant_id, logical_db_id, &key)
+        .await?;
       self.entry.borrow_mut().insert(cache_key, fresh);
       self.recorded.borrow_mut().insert(cache_key);
       return Ok(fresh);
@@ -134,7 +136,9 @@ impl DbMapCache {
       .flatten();
     let mut entry = crate::db_map_decode(logical_db_id, raw.as_deref())?;
     if raw.is_none() && record && logical_db_id != 0 {
-      entry = self.record_identity(client, logical_db_id, &key).await?;
+      entry = self
+        .record_identity(client, tenant_id, logical_db_id, &key)
+        .await?;
       self.recorded.borrow_mut().insert(cache_key);
     } else if raw.is_some() {
       self.recorded.borrow_mut().insert(cache_key);
@@ -148,11 +152,13 @@ impl DbMapCache {
   async fn record_identity<B: KvClient + 'static>(
     &self,
     client: &B,
+    tenant_id: TenantId,
     logical_db_id: u64,
     key: &[u8],
   ) -> Result<DbMapEntry> {
     let identity = DbMapEntry::identity(logical_db_id);
     let value = db_map_encode(identity);
+    let dir_key = db_dir_key(tenant_id);
     let key_li = [key.to_vec()];
     for attempt in 0..DB_MAP_RECORD_RETRY {
       let mut txn =
@@ -163,8 +169,23 @@ impl DbMapCache {
         // its row wins and must never be replaced by an identity mapping.
         return crate::db_map_decode(logical_db_id, Some(&raw));
       }
+      // The directory epoch is read and incremented in the same transaction as
+      // the first identity row, so a concurrent `FLUSHALL` conflicts with the
+      // registration instead of missing the new database.
+      let dir_raw = txn
+        .batch_get(slice::from_ref(&dir_key))
+        .await?
+        .pop()
+        .flatten();
+      let next_epoch = db_dir_decode(dir_raw.as_deref())?.saturating_add(1);
       txn
-        .record_mutation_li(vec![MutationEntry::put(key, &value)], key)
+        .record_mutation_li(
+          vec![
+            MutationEntry::put(key, &value),
+            MutationEntry::put(&dir_key, &db_dir_encode(next_epoch)),
+          ],
+          key,
+        )
         .map_err(Error::from)?;
       match txn.commit().await {
         Ok(_) => return Ok(identity),

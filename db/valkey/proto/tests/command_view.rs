@@ -2,7 +2,7 @@
 
 use anydb_valkey_proto::{
   AuthArg, AuthPair, CmdArg, CmdArgList, CommandArg, CoreCmd, Error, HelloArg, InfoArg, PingArg,
-  RespDecoder, RespFrame, RespVersion, SelectArg, SubArg,
+  RespDecoder, RespFrame, RespVersion, SelectArg, SelectDb, SubArg,
 };
 
 fn with_core(line: &[u8], check: impl FnOnce(CoreCmd<'_>)) {
@@ -195,23 +195,49 @@ fn acl_client_and_command_keep_their_tail() {
 }
 
 #[test]
-fn select_parses_signed_indices_for_the_runtime() {
+fn select_parses_the_full_sparse_index_range_for_the_runtime() {
   with_core(b"SELECT 0", |cmd| {
-    assert_eq!(cmd, CoreCmd::Select(SelectArg { db: 0 }));
+    assert_eq!(
+      cmd,
+      CoreCmd::Select(SelectArg {
+        db: SelectDb::Index(0)
+      })
+    );
   });
   with_core(b"SELECT 9223372036854775807", |cmd| {
-    assert_eq!(cmd, CoreCmd::Select(SelectArg { db: i64::MAX }));
+    assert_eq!(
+      cmd,
+      CoreCmd::Select(SelectArg {
+        db: SelectDb::Index(i64::MAX as u64)
+      })
+    );
   });
-  // A negative index is syntactically valid so the runtime answers
+  // The sparse database space covers the whole `u64` range, so the maximum
+  // identifier is a valid index rather than an overflow.
+  with_core(b"SELECT 18446744073709551615", |cmd| {
+    assert_eq!(
+      cmd,
+      CoreCmd::Select(SelectArg {
+        db: SelectDb::Index(u64::MAX)
+      })
+    );
+  });
+  // A negative integer is syntactically valid so the runtime answers
   // `-ERR DB index is out of range` instead of a protocol syntax error.
-  with_core(b"SELECT -1", |cmd| {
-    assert_eq!(cmd, CoreCmd::Select(SelectArg { db: -1 }));
-  });
-  with_core(b"SELECT -9223372036854775808", |cmd| {
-    assert_eq!(cmd, CoreCmd::Select(SelectArg { db: i64::MIN }));
-  });
   for raw in [
-    b"SELECT 18446744073709551615".as_slice(),
+    b"SELECT -1".as_slice(),
+    b"SELECT -9223372036854775808".as_slice(),
+  ] {
+    with_core(raw, |cmd| {
+      assert_eq!(
+        cmd,
+        CoreCmd::Select(SelectArg {
+          db: SelectDb::OutOfRange
+        })
+      );
+    });
+  }
+  for raw in [
     b"SELECT 18446744073709551616".as_slice(),
     b"SELECT +1".as_slice(),
     b"SELECT not-a-number".as_slice(),
@@ -251,7 +277,12 @@ fn command_name_is_ascii_case_insensitive() {
     assert_eq!(cmd, CoreCmd::Ping(PingArg { msg: None }));
   });
   with_core(b"select 7", |cmd| {
-    assert_eq!(cmd, CoreCmd::Select(SelectArg { db: 7 }));
+    assert_eq!(
+      cmd,
+      CoreCmd::Select(SelectArg {
+        db: SelectDb::Index(7)
+      })
+    );
   });
   with_core(b"info", |cmd| {
     assert_eq!(cmd, CoreCmd::Info(InfoArg { section_li: &[] }));

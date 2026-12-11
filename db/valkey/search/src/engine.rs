@@ -179,7 +179,12 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       version,
       tso_physical_ms(txn.start_ts()),
     );
-    txn.put(&task.key(), &task.encode())?;
+    txn.put(
+      &task
+        .key()
+        .map_err(|err| Error::Corrupt(err.to_string().into_boxed_str()))?,
+      &task.encode(),
+    )?;
     txn.commit().await?;
     Ok(())
   }
@@ -204,7 +209,12 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
         record.index_version,
         tso_physical_ms(txn.start_ts()),
       );
-      txn.put(&task.key(), &task.encode())?;
+      txn.put(
+        &task
+          .key()
+          .map_err(|err| Error::Corrupt(err.to_string().into_boxed_str()))?,
+        &task.encode(),
+      )?;
       txn.delete(&record_key)?;
     }
     let alias_li = scan_prefix(&mut txn, &key.alias_prefix()).await?;

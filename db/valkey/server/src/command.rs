@@ -18,9 +18,9 @@ use anydb_base::{
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
-  AuthArg, CmdArg, CmdArgList, CoreCmd, Error as ProtoError, HelloArg, RespVersion, put_array_len,
-  put_bulk, put_err_code, put_err_msg, put_integer, put_map_len, put_noauth, put_ok, put_pong,
-  put_push_len, put_reply_frame,
+  AuthArg, CmdArg, CmdArgList, CoreCmd, Error as ProtoError, HelloArg, RespVersion, SelectDb,
+  put_array_len, put_bulk, put_err_code, put_err_msg, put_integer, put_map_len, put_noauth, put_ok,
+  put_pong, put_push_len, put_reply_frame,
 };
 use hio::RemoteWake;
 use hio_buf::LocalBufMut;
@@ -322,9 +322,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       }
       Ok(CoreCmd::Auth(arg)) => Box::pin(self.cmd_auth(session, arg, out, abort)).await?,
       Ok(CoreCmd::Select(arg)) => {
-        // The wire parser keeps the full signed range so a negative index is
-        // reported as an out-of-range database instead of a syntax error.
-        let Ok(db) = u64::try_from(arg.db) else {
+        // The wire parser keeps the whole sparse `u64` range so the largest
+        // identifier is selectable, while a negative index is reported as an
+        // out-of-range database instead of a syntax error.
+        let SelectDb::Index(db) = arg.db else {
           put_err_msg(out, b"DB index is out of range")?;
           return Ok(SessionControl::Continue);
         };

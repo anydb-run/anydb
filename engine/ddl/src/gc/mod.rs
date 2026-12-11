@@ -31,7 +31,7 @@ use log::warn;
 use crate::error::{Error, Result};
 
 mod task;
-pub use task::{GcPrefix, GcTask};
+pub use task::{GcPrefix, GcTask, ValkeyGcTarget};
 
 /// One half-open logical range.
 pub type GcRange = (Vec<u8>, Vec<u8>);
@@ -632,9 +632,14 @@ impl GcQueue {
   }
 }
 
-/// Half-open range of one Valkey container version.
-pub fn valkey_version_range(tenant_id: u64, db_id: u64, version: u64) -> GcRange {
-  GcPrefix::Valkey { db_id, version }.bounds(tenant_id)
+/// Half-open range of one Valkey container version in one physical space.
+pub fn valkey_version_range(tenant_id: u64, space: u8, db_id: u64, version: u64) -> GcRange {
+  GcPrefix::Valkey {
+    space,
+    db_id,
+    version,
+  }
+  .bounds(tenant_id)
 }
 
 /// Default `gc_life_time` in milliseconds: history is kept for ten minutes.

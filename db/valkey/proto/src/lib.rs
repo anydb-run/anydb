@@ -19,7 +19,8 @@ mod inline;
 mod reply;
 
 pub use command::{
-  AuthArg, AuthPair, CmdArgList, CommandArg, CoreCmd, HelloArg, InfoArg, PingArg, SelectArg, SubArg,
+  AuthArg, AuthPair, CmdArgList, CommandArg, CoreCmd, HelloArg, InfoArg, PingArg, SelectArg,
+  SelectDb, SubArg,
 };
 pub use command_table::{
   AclCatFlags, COMMAND_SPEC_TABLE, ChannelFlags, ChannelSpec, CmdFlags, CommandSpec, DbIdArgs,

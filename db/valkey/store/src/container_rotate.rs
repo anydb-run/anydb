@@ -1,13 +1,16 @@
 //! Database rotation, tenant-wide flush and keyspace statistics.
 
-use anydb_base::{TimeoutBudget, cas_backoff_wait};
+use core::slice;
+
+use anydb_base::{TimeoutBudget, cas_backoff_wait, tso_physical_ms};
 use anydb_kv::{KvClient, KvError, MutationEntry, TiKvTxn};
 
 use crate::{
-  DbMapEntry, Error, Result, ValkeyStore, db_map_decode, db_map_encode, db_map_key,
-  db_map_tenant_range, decode_meta,
+  DbMapEntry, Error, Result, ValkeyStore, db_dir_decode, db_dir_encode, db_dir_key, db_map_decode,
+  db_map_encode, db_map_key, db_map_tenant_range, decode_meta,
+  gc::GC_GRACE_MS,
   hash_meta::hash_all_expired,
-  key::{SYS_VALKEY_DB_MAP, meta_db_end, meta_db_prefix},
+  key::{SYS_VALKEY_DB_MAP, gc_key, meta_db_end, meta_db_prefix},
   phys_db::PhysDb,
   store::{View, is_expired},
   system_key::{DB_MAP_VALUE_LEN, parse_db_map_key},
@@ -81,16 +84,24 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// `FLUSHDB SYNC`: rotates and waits for the old range to be destroyed.
+  ///
+  /// Unlike the background drain, the synchronous form owns the destruction:
+  /// it waits out the safety window, destroys the retired physical range and
+  /// then removes the queued GC task so the drain never repeats the destroy.
   pub async fn flush_db_sync(&self) -> Result<()> {
     let rotation = self.rotate_db().await?;
-    self.destroy_phys_now(rotation.old).await
+    self
+      .destroy_rotated(rotation.old, self.gc_enqueued_ms())
+      .await
   }
 
   /// `FLUSHALL`: rotates every registered database in one transaction.
   ///
   /// The tenant directory is read inside the rotation transaction, so a new
   /// database registered concurrently forces a CAS retry instead of being
-  /// skipped. Every old physical range is queued for one whole-database GC.
+  /// skipped. Both logical database zero and the bound database are always
+  /// rotated, because database zero never records an identity row. Every old
+  /// physical range is queued for one whole-database GC.
   pub async fn flush_all_db(&self) -> Result<Vec<DbRotation>> {
     let mut rotation_li = Vec::new();
     let begin = db_map_tenant_range(self.tenant_id).0;
@@ -98,15 +109,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       rotation_li.clear();
       let txn = self.begin_txn().await?;
       let mut row_li = self.scan_db_map(&txn, &begin).await?;
-      // The bound database may never have recorded an identity row (database
-      // zero never does), but `FLUSHALL` still has to rotate it.
-      if !row_li
-        .iter()
-        .any(|(logical, _)| *logical == self.db_id.get())
-      {
-        row_li.push((self.db_id.get(), DbMapEntry::identity(self.db_id.get())));
+      // Database zero never records an identity row, and the bound database
+      // may still be empty, but `FLUSHALL` has to rotate both.
+      for logical_db_id in [0, self.db_id.get()] {
+        if !row_li.iter().any(|(logical, _)| *logical == logical_db_id) {
+          row_li.push((logical_db_id, DbMapEntry::identity(logical_db_id)));
+        }
       }
-      let mut mutation_li = Vec::with_capacity(row_li.len().saturating_mul(2));
+      let mut mutation_li = Vec::with_capacity(row_li.len().saturating_mul(2).saturating_add(1));
       for (logical_db_id, entry) in &row_li {
         let new_phys = self.fresh_rotation_phys(entry.phys).await?;
         let next = DbMapEntry {
@@ -121,9 +131,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           new: new_phys,
         });
       }
-      if mutation_li.is_empty() {
-        return Ok(rotation_li);
-      }
+      // Reading and incrementing the tenant directory epoch makes a concurrent
+      // first registration of a non-zero database conflict with this rotation.
+      let dir_key = db_dir_key(self.tenant_id);
+      self.keyspace.guard_system_key(self.tenant_id, &dir_key)?;
+      let dir_raw = txn
+        .batch_get(slice::from_ref(&dir_key))
+        .await?
+        .pop()
+        .flatten();
+      let dir_epoch = db_dir_decode(dir_raw.as_deref())?.saturating_add(1);
+      mutation_li.push(MutationEntry::put(&dir_key, &db_dir_encode(dir_epoch)));
       match self.commit_rotation(txn, mutation_li).await {
         RotationCommit::Done => {
           self.apply_rotation(&row_li, &rotation_li);
@@ -143,10 +161,33 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// ranges before returning.
   pub async fn flush_all_db_sync(&self) -> Result<Vec<DbRotation>> {
     let rotation_li = self.flush_all_db().await?;
+    let enqueued_ts = self.gc_enqueued_ms();
     for rotation in &rotation_li {
-      self.destroy_phys_now(rotation.old).await?;
+      self.destroy_rotated(rotation.old, enqueued_ts).await?;
     }
     Ok(rotation_li)
+  }
+
+  /// Waits out the GC safety window, destroys one retired range and removes
+  /// its queued task.
+  ///
+  /// A deterministic test clock implies the window already elapsed, so the
+  /// wait is skipped there. Production polls the PD clock until the grace
+  /// period passed, so an in-flight read snapshot is never interrupted, and
+  /// then deletes the task so the background drain never repeats the destroy.
+  async fn destroy_rotated(&self, old: PhysDb, enqueued_ts: u64) -> Result<()> {
+    if !self.clock_overridden() {
+      let mut attempt = 0;
+      while tso_physical_ms(self.last_ts()).saturating_sub(enqueued_ts) < GC_GRACE_MS {
+        cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
+        attempt = attempt.saturating_add(1);
+        self.observe_tso().await?;
+      }
+    }
+    self.destroy_phys_now(old).await?;
+    let task_key = gc_key(self.tenant_id, old, 0);
+    self.commit(vec![MutationEntry::delete(&task_key)]).await?;
+    Ok(())
   }
 
   /// Live key, TTL key and average TTL counters of the bound physical database.

@@ -25,7 +25,7 @@ pub use executor::{
   ShardedGinHost, load_table,
 };
 pub use gc::{
-  GC_LIFE_TIME_MS, GcAdvance, GcDrain, GcPrefix, GcQueue, GcRange, GcRun, GcTask,
+  GC_LIFE_TIME_MS, GcAdvance, GcDrain, GcPrefix, GcQueue, GcRange, GcRun, GcTask, ValkeyGcTarget,
   physical_range_li, scope_range_li, table_range, validate_range, valkey_version_range,
 };
 pub use ivm::{

@@ -15,10 +15,11 @@ use zerocopy::{FromBytes, IntoBytes, byteorder::big_endian::U64};
 use crate::{
   Error, Result,
   key::{
-    ByteRange, KEYSPACE_HEAD_LEN, KeyspaceHead, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END,
-    SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC, SYS_VALKEY_GC_END, SYS_VALKEY_PREFIX_LI,
-    SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END,
-    TenantDbHead, db_end, gc_queue_end, gc_queue_prefix, version_end, version_start,
+    ByteRange, KEYSPACE_HEAD_LEN, KeyspaceHead, SYS_VALKEY_DB_DIR, SYS_VALKEY_DB_DIR_END,
+    SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC,
+    SYS_VALKEY_GC_END, SYS_VALKEY_PREFIX_LI, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END,
+    SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, TenantDbHead, db_end, gc_queue_end, gc_queue_prefix,
+    version_end, version_start,
   },
   phys_db::PhysDb,
   system_key::{DbMapKey, FuncKeyHead, PubSubKeyHead, ScriptKeyHead, TenantKeyHead},
@@ -35,6 +36,7 @@ fn system_prefix_of(logical: &[u8]) -> Option<SystemRange> {
     (SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END),
     (SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END),
     (SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END),
+    (SYS_VALKEY_DB_DIR, SYS_VALKEY_DB_DIR_END),
   ];
   pair_li
     .into_iter()
@@ -146,7 +148,10 @@ impl ValkeyKeyspace {
         .map(|(head, _)| head.tenant_id.get())
         .ok()
     } else {
-      DbMapKey::ref_from_prefix(raw)
+      // The directory epoch key is the tenant head alone, while every logical
+      // map key starts with the same head followed by the logical identifier,
+      // so the common tenant head decodes both layouts.
+      TenantKeyHead::ref_from_prefix(raw)
         .map(|(head, _)| head.tenant_id.get())
         .ok()
     })

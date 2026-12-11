@@ -73,7 +73,7 @@ fn drop_index_enqueues_one_version_task_and_drain_reclaims_it() {
 
     // One GC task covers the whole `[version_start, version_end)` interval.
     let task = GcTask::new(tenant(), db(), version, 0);
-    let task_key = fixture.physical(&task.key());
+    let task_key = fixture.physical(&task.key().unwrap());
     assert!(value(&fixture, &task_key).is_some());
 
     let store = ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), tenant(), db())
@@ -138,7 +138,7 @@ fn gc_grace_window_protects_then_reclaims_alias_and_cursor() {
     let store =
       ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), tenant(), db()).unwrap();
     let task = GcTask::new(tenant(), db(), version, 0);
-    let task_key = fixture.physical(&task.key());
+    let task_key = fixture.physical(&task.key().unwrap());
     // Inside the real TSO grace window the version stays intact.
     let drain = block_on(store.drain_gc(8)).unwrap();
     assert_eq!(drain.task_cnt, 0);
@@ -149,7 +149,7 @@ fn gc_grace_window_protects_then_reclaims_alias_and_cursor() {
     let mut txn = begin(&fixture);
     txn
       .put(
-        &task.key(),
+        &task.key().unwrap(),
         &GcTask::new(tenant(), db(), version, 1).encode(),
       )
       .unwrap();
@@ -231,7 +231,7 @@ fn user_container_gc_never_touches_the_search_registry() {
     // cluster hands to its first user container.
     let mut txn = begin(&fixture);
     let task = GcTask::new(tenant(), db(), 1, 0);
-    txn.put(&task.key(), &task.encode()).unwrap();
+    txn.put(&task.key().unwrap(), &task.encode()).unwrap();
     txn.commit().await.unwrap();
     let store = ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), tenant(), db())
       .unwrap()

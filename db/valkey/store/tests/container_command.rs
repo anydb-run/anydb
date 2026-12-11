@@ -206,7 +206,7 @@ fn copy_to_db_moves_inline_external_and_replaced_versions_atomically() {
   assert!(block_on(src.copy_to_db(b"big2", dst_db, b"big", true)).unwrap());
   assert_eq!(block_on(dst.get(b"big")).unwrap(), Some(b"second".to_vec()));
   let task = GcTask::new(tenant(), dst_db, old.version, 0);
-  assert!(raw_value(&cluster, &keyspace, &task.key()).is_some());
+  assert!(raw_value(&cluster, &keyspace, &task.key().unwrap()).is_some());
 
   // External hash fields are copied row by row into the destination version.
   let pair_li: Vec<KeyValue> = (0..200)

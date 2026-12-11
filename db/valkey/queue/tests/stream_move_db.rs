@@ -8,14 +8,16 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::TiKvTxn;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{
   AddId, Error, GroupReadId, GroupStart, IdBound, PendingRangeCfg, QueueCfg, StreamId, ValkeyQueue,
   XAddCfg, XReadGroupCfg,
 };
 use anydb_valkey_store::{
-  PhysDb, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, consumer_meta_version,
-  group_meta_version_li, parse_version_key, sub_key, version_end, version_start,
+  Error as StoreError, MoveCfg, NoHook, PhysDb, SubTag, TxnHook, ValkeyKeyspace, ValkeyMeta,
+  ValkeyStore, consumer_meta_version, db_end, db_prefix, group_meta_version_li, parse_version_key,
+  sub_key, version_end, version_start,
 };
 
 thread_local! {
@@ -180,6 +182,25 @@ fn range_empty(store: &ValkeyStore<MockTiKvClient>, db: DatabaseId, version: u64
     .is_empty()
 }
 
+/// Rejects the metadata commit of a move, after the row pages were copied.
+struct RejectHook;
+
+impl TxnHook<MockTiKvClient> for RejectHook {
+  type Error = StoreError;
+
+  async fn attach<'a>(
+    &'a self,
+    _txn: &'a mut TiKvTxn<MockTiKvClient>,
+    _key_li: &'a [&'a [u8]],
+  ) -> Result<Vec<Box<str>>, StoreError> {
+    Err(StoreError::BadOption)
+  }
+
+  async fn after_commit<'a>(&'a self, _name_li: &'a [Box<str>]) -> Result<(), StoreError> {
+    Ok(())
+  }
+}
+
 #[test]
 fn move_stream_relocates_group_and_consumer_versions() {
   let fx = Fixture::new();
@@ -298,6 +319,59 @@ fn replacing_a_target_stream_reclaims_its_old_group_versions() {
   }
   // The relocated rows are untouched by the reclaim of the replaced target.
   assert_eq!(block_on(dst.xpending(b"s2", b"g")).unwrap().cnt, 2);
+}
+
+#[test]
+fn failed_stream_move_reclaims_the_relocated_group_version() {
+  let fx = Fixture::new();
+  let src_db = DatabaseId::new(0);
+  let dst_db = DatabaseId::new(17);
+  let src = fx.queue(src_db);
+  add(&src, b"s", 1);
+  add(&src, b"s", 2);
+  assert!(
+    block_on(src.xgroup_create(b"s", b"g", GroupStart::Id(StreamId::ZERO), false, None)).unwrap()
+  );
+  let id_li = read_all(&src, b"s", "g", "c1");
+  assert_eq!(id_li.len(), 2);
+
+  let src_store = fx.store(src_db);
+  let src_meta = fx.meta(&src_store, b"s");
+  let relocated_cnt = group_version_li(&src_store, src_db, src_meta.version)
+    .into_iter()
+    .filter(|version| *version != 0)
+    .count();
+
+  let res: Result<bool, StoreError> = block_on(src_store.move_to_db_with_hook(
+    b"s",
+    dst_db,
+    b"s2",
+    MoveCfg {
+      replace: false,
+      src_hook: &NoHook,
+      dst_hook: &RejectHook,
+    },
+  ));
+  assert!(matches!(res, Err(StoreError::BadOption)));
+
+  // The copied page rows exist before the drain proves the reclaim covers the
+  // main version and every relocated group and consumer version.
+  let dst_store = fx.store(dst_db);
+  let view = block_on(dst_store.snapshot_view()).unwrap();
+  let begin = db_prefix(tenant(), phys(dst_db));
+  let end = db_end(tenant(), phys(dst_db));
+  let before =
+    block_on(dst_store.view_scan_phys(&view, phys(dst_db), &begin, &end, 4_096)).unwrap();
+  assert!(!before.is_empty());
+
+  let drain = block_on(dst_store.drain_gc(usize::MAX)).unwrap();
+  assert_eq!(drain.task_cnt, relocated_cnt + 1);
+  let view = block_on(dst_store.snapshot_view()).unwrap();
+  let after = block_on(dst_store.view_scan_phys(&view, phys(dst_db), &begin, &end, 4_096)).unwrap();
+  assert!(after.is_empty());
+  // The aborted move leaves the source stream fully readable.
+  assert_eq!(block_on(src.xlen(b"s")).unwrap(), 2);
+  assert_eq!(block_on(src.xpending(b"s", b"g")).unwrap().cnt, 2);
 }
 
 /// Keeps the unused import of the pending-range configuration meaningful.

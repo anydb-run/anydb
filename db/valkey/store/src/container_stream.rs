@@ -21,6 +21,8 @@ use crate::{
 
 /// Rows examined per page while relocating one version interval.
 const COPY_SCAN_BATCH: u32 = 256;
+/// Group payload tag of one group-wide pending entry row.
+const GROUP_PEL_TAG: u8 = b'P';
 
 /// Row rewriting applied while one version interval is relocated.
 #[derive(Clone, Copy)]
@@ -179,21 +181,39 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(())
   }
 
-  /// Reclaims every relocated interval of a failed stream copy.
-  pub(crate) async fn reclaim_stream_plan(
+  /// Reclaims the target version and every relocated stream interval of one
+  /// aborted copy or move in a single GC batch.
+  ///
+  /// One transaction carries every queued task, so a stream with many groups
+  /// and consumers costs one round trip instead of one per version.
+  pub(crate) async fn reclaim_relocated(
     &self,
     dst_phys: PhysDb,
-    plan: &StreamVersionPlan,
+    version: u64,
+    plan: Option<&StreamVersionPlan>,
   ) -> Result<()> {
-    for version in plan.relocated_li() {
-      self.enqueue_gc_version_db(dst_phys, version).await?;
+    let mut version_li = Vec::new();
+    version_li.push(version);
+    if let Some(plan) = plan {
+      version_li.extend(plan.relocated_li());
     }
-    Ok(())
+    version_li.sort_unstable();
+    version_li.dedup();
+    let txn = self.begin_txn().await?;
+    let enqueued_ts = self.gc_enqueued_ms();
+    let mut mutation_li = Vec::with_capacity(version_li.len());
+    for version in version_li {
+      self.push_gc_task_db(dst_phys, version, enqueued_ts, &mut mutation_li)?;
+    }
+    self.commit_raw(txn, mutation_li).await
   }
 
   /// Allocates one fresh container version from the PD TSO stream.
   async fn fresh_version(&self) -> Result<u64> {
     let version = self.backend.tso().await?;
+    if version == 0 {
+      return Err(Error::VersionReuse);
+    }
     Ok(version)
   }
 
@@ -238,6 +258,11 @@ fn relocate_value(tail: &[u8], value: &[u8], remap: RowRemap<'_>) -> Result<Vec<
       }
       if is_consumer_meta_row(payload) {
         let old = consumer_meta_version(value)?;
+        // A consumer that never owned a pending index keeps version zero,
+        // exactly like the group metadata version list.
+        if old == 0 {
+          return Ok(value.to_vec());
+        }
         let new = plan
           .consumer_map
           .get(&old)
@@ -252,6 +277,8 @@ fn relocate_value(tail: &[u8], value: &[u8], remap: RowRemap<'_>) -> Result<Vec<
       if *tag != SubTag::Group.tag() {
         return Ok(value.to_vec());
       }
+      // A group version interval owns its consumer metadata rows and its
+      // group-wide pending rows, so both reference a relocated version.
       if is_consumer_meta_row(payload) {
         let old = consumer_meta_version(value)?;
         if old == 0 {
@@ -263,6 +290,9 @@ fn relocate_value(tail: &[u8], value: &[u8], remap: RowRemap<'_>) -> Result<Vec<
           .copied()
           .ok_or(Error::CorruptMeta)?;
         return consumer_meta_relocate(value, new);
+      }
+      if payload.first() != Some(&GROUP_PEL_TAG) {
+        return Err(Error::CorruptMeta);
       }
       pending_relocate(value, plan)
     }

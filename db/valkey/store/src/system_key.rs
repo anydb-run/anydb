@@ -14,8 +14,8 @@ use zerocopy::{
 use crate::{
   Error, Result,
   key::{
-    ByteRange, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC, SYS_VALKEY_GC,
-    SYS_VALKEY_GC_END, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT,
+    ByteRange, SYS_VALKEY_DB_DIR, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC,
+    SYS_VALKEY_GC, SYS_VALKEY_GC_END, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT,
     gc_queue_end as key_gc_queue_end,
   },
   phys_db::{DbSpace, PhysDb},
@@ -119,6 +119,46 @@ pub fn db_map_key(tenant_id: TenantId, logical_db_id: u64) -> Vec<u8> {
   out
 }
 
+/// Builds the tenant directory epoch key of the logical database map.
+///
+/// The key lives beside the `SYS_VALKEY_DB_MAP` rows under its own reserved
+/// prefix, so every raw map scan keeps decoding only fixed logical map keys.
+/// First registration of a non-zero database and `FLUSHALL` both increment the
+/// same key, so an optimistic transaction that scans the directory conflicts
+/// with a concurrent first registration instead of letting the new database
+/// escape the flush.
+#[must_use]
+pub fn db_dir_key(tenant_id: TenantId) -> Vec<u8> {
+  let head = TenantKeyHead {
+    tenant_id: U64::new(tenant_id.get()),
+  };
+  let mut out = Vec::with_capacity(SYS_VALKEY_DB_DIR.len() + size_of::<TenantKeyHead>());
+  out.extend_from_slice(SYS_VALKEY_DB_DIR);
+  out.extend_from_slice(head.as_bytes());
+  out
+}
+
+/// Encoded width of one tenant directory epoch value.
+pub const DB_DIR_VALUE_LEN: usize = size_of::<U64>();
+
+/// Encodes one tenant directory epoch.
+#[must_use]
+pub fn db_dir_encode(epoch: u64) -> [u8; DB_DIR_VALUE_LEN] {
+  let value = U64::new(epoch);
+  let mut out = [0_u8; DB_DIR_VALUE_LEN];
+  out.copy_from_slice(value.as_bytes());
+  out
+}
+
+/// Decodes one tenant directory epoch; a missing row is epoch zero.
+pub fn db_dir_decode(raw: Option<&[u8]>) -> Result<u64> {
+  let Some(raw) = raw else {
+    return Ok(0);
+  };
+  let value = U64::read_from_bytes(raw).map_err(|_| Error::CorruptMeta)?;
+  Ok(value.get())
+}
+
 /// Encoded width of one `SYS_VALKEY_DB_MAP` value.
 pub const DB_MAP_VALUE_LEN: usize = size_of::<DbMapValue>();
 
@@ -186,9 +226,12 @@ fn system_tenant_range(prefix: &[u8], end: &[u8], tenant_id: TenantId) -> ByteRa
   let end = if tenant_id.get() == u64::MAX {
     end.to_vec()
   } else {
+    let head = TenantKeyHead {
+      tenant_id: U64::new(tenant_id.get() + 1),
+    };
     let mut out = Vec::with_capacity(prefix.len() + size_of::<TenantKeyHead>());
     out.extend_from_slice(prefix);
-    out.extend_from_slice(&(tenant_id.get() + 1).to_be_bytes());
+    out.extend_from_slice(head.as_bytes());
     out
   };
   (begin, end)
@@ -266,9 +309,12 @@ pub fn pubsub_expired(ts_seq: u64, now_ms: u64) -> bool {
 /// Inclusive prefix of every pub/sub row of one tenant.
 #[must_use]
 pub fn pubsub_prefix(tenant_id: TenantId) -> Vec<u8> {
-  let mut out = Vec::with_capacity(SYS_VALKEY_PUBSUB.len() + 8);
+  let head = TenantKeyHead {
+    tenant_id: U64::new(tenant_id.get()),
+  };
+  let mut out = Vec::with_capacity(SYS_VALKEY_PUBSUB.len() + size_of::<TenantKeyHead>());
   out.extend_from_slice(SYS_VALKEY_PUBSUB);
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.extend_from_slice(head.as_bytes());
   out
 }
 

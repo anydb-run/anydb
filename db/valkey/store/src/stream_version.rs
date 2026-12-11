@@ -110,7 +110,9 @@ pub fn group_meta_version_li(raw: &[u8]) -> Result<(u64, Vec<u64>)> {
 
 /// Reads the pending-index version of one consumer metadata value.
 pub fn consumer_meta_version(raw: &[u8]) -> Result<u64> {
-  let (head, _) = ConsumerMetaHead::ref_from_prefix(raw).map_err(|_| Error::CorruptMeta)?;
+  // Exact-length decoding rejects a row with appended bytes instead of
+  // silently reading only its fixed head.
+  let head = ConsumerMetaHead::read_from_bytes(raw).map_err(|_| Error::CorruptMeta)?;
   Ok(head.version.get())
 }
 
@@ -156,7 +158,7 @@ pub(crate) fn group_meta_relocate(
 
 /// Rewrites the pending-index version of one consumer metadata value.
 pub(crate) fn consumer_meta_relocate(raw: &[u8], new_version: u64) -> Result<Vec<u8>> {
-  let (head, _) = ConsumerMetaHead::ref_from_prefix(raw).map_err(|_| Error::CorruptMeta)?;
+  let head = ConsumerMetaHead::read_from_bytes(raw).map_err(|_| Error::CorruptMeta)?;
   let rebuilt = ConsumerMetaHead {
     version: U64::new(new_version),
     seen_ms: head.seen_ms,
@@ -176,11 +178,13 @@ pub(crate) fn pending_relocate(raw: &[u8], plan: &StreamVersionPlan) -> Result<V
   let want = len
     .checked_add(size_of::<PendingDelivery>())
     .ok_or(Error::CorruptMeta)?;
-  if body.len() < want {
+  // The value is exactly one length prefix, the consumer name and one fixed
+  // delivery tail; appended bytes are corruption, not a second payload.
+  if body.len() != want {
     return Err(Error::CorruptMeta);
   }
   let (consumer, tail) = body.split_at(len);
-  let (delivery, _) = PendingDelivery::ref_from_prefix(tail).map_err(|_| Error::CorruptMeta)?;
+  let delivery = PendingDelivery::read_from_bytes(tail).map_err(|_| Error::CorruptMeta)?;
   let old = delivery.consumer_version.get();
   let mapped = plan.consumer_version(old).unwrap_or(old);
   let rebuilt = PendingDelivery {

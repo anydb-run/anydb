@@ -183,12 +183,25 @@ pub struct SubArg<'a> {
   pub arg_li: &'a [CmdArg<'a>],
 }
 
+/// One parsed `SELECT` database argument.
+///
+/// The sparse database space covers the whole `0..=u64::MAX` range, so the
+/// index is never narrowed to `i64`. A negative integer is a well-formed
+/// request the runtime rejects with `-ERR DB index is out of range` instead of
+/// a protocol syntax error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectDb {
+  /// A non-negative database index in the full sparse `u64` range.
+  Index(u64),
+  /// A negative integer, which can never name a database.
+  OutOfRange,
+}
+
 /// Parsed `SELECT` argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelectArg {
-  /// Target database index; a negative index is rejected by the runtime with
-  /// `-ERR DB index is out of range` instead of a protocol syntax error.
-  pub db: i64,
+  /// Target database index or the out-of-range marker.
+  pub db: SelectDb,
 }
 
 /// Parsed `COMMAND` arguments.
@@ -304,17 +317,19 @@ fn parse_select(rest: &[CmdArg<'_>]) -> Result<SelectArg> {
     return Err(Error::Arity);
   };
   Ok(SelectArg {
-    db: parse_i64(db.as_bytes())?,
+    db: parse_select_db(db.as_bytes())?,
   })
 }
 
-/// Parses a strict signed decimal `i64`.
+/// Parses one strict signed decimal `SELECT` argument.
 ///
 /// Only a leading minus sign is accepted; RESP does not allow a leading plus.
-/// A negative value parses successfully so the runtime can answer
-/// `-ERR DB index is out of range` instead of the protocol layer reporting a
-/// syntax error.
-fn parse_i64(raw: &[u8]) -> Result<i64> {
+/// A negative integer never names a database, so it maps to
+/// [`SelectDb::OutOfRange`] and the runtime answers `-ERR DB index is out of
+/// range`. Any non-negative integer up to `u64::MAX` maps to
+/// [`SelectDb::Index`]; a larger value is not representable and is an
+/// [`Error::Integer`].
+fn parse_select_db(raw: &[u8]) -> Result<SelectDb> {
   let (negative, digits) = match raw.split_first() {
     Some((b'-', rest)) => (true, rest),
     Some((b'+', _)) => return Err(Error::Integer),
@@ -323,22 +338,17 @@ fn parse_i64(raw: &[u8]) -> Result<i64> {
   if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
     return Err(Error::Integer);
   }
-  let mut value = 0_i64;
-  for &byte in digits {
-    let digit = i64::from(byte - b'0');
-    value = if negative {
-      value
-        .checked_mul(10)
-        .and_then(|acc| acc.checked_sub(digit))
-        .ok_or(Error::Integer)?
-    } else {
-      value
-        .checked_mul(10)
-        .and_then(|acc| acc.checked_add(digit))
-        .ok_or(Error::Integer)?
-    };
+  if negative {
+    return Ok(SelectDb::OutOfRange);
   }
-  Ok(value)
+  let mut value = 0_u64;
+  for &byte in digits {
+    value = value
+      .checked_mul(10)
+      .and_then(|acc| acc.checked_add(u64::from(byte - b'0')))
+      .ok_or(Error::Integer)?;
+  }
+  Ok(SelectDb::Index(value))
 }
 
 /// Parses the `HELLO` protocol version.
