@@ -197,3 +197,29 @@ fn c_function_ddl_uses_schema_owner_boundary() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn qualified_c_function_creates_with_empty_search_path() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let tenant = "rev07f3e2c_cfunc";
+    let f = build(tenant).await?;
+    let mut admin = f.admin;
+    exec_all(&mut admin, "CREATE SCHEMA c_s;").await?;
+    let so_path = PgAbiHost::fixture_so_path()
+      .and_then(|path| path.to_str().map(str::to_owned))
+      .ok_or_else(|| String::from("missing C fixture"))?;
+    exec_all(&mut admin, "SET search_path = '';").await?;
+    exec_all(&mut admin, &c_func_sql("c_s", &so_path)).await?;
+    // The explicit schema owns the routine, so dropping it by that name works
+    // even though `search_path` selects nothing.
+    exec_all(&mut admin, "DROP FUNCTION c_s.c_probe(int4, int4);").await?;
+    // An unqualified target still needs a selected schema.
+    assert_eq!(
+      exec_err(&mut admin, &c_func_unqualified_sql(&so_path)).await?,
+      "3F000"
+    );
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}

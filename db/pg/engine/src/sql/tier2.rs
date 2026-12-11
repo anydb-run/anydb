@@ -65,7 +65,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
       && is_plpgsql_routine(text);
     if is_fn || is_proc {
       let search_li = util::effective_search_path(Some(&self.guc));
-      let default_schema = ddl::default_routine_schema(&self.engine, &self.auth, &search_li)?;
+      let parsed = anydb_plpgsql::parse_function(text).ok();
+      // A qualified target keeps its own schema; only an unqualified name
+      // consults `search_path` for the default creation schema.
+      let default_schema = match parsed.as_ref().and_then(|func| func.name.split_once('.')) {
+        Some((schema, _)) => schema.to_owned(),
+        None => ddl::default_routine_schema(&self.engine, &self.auth, &search_li)?,
+      };
       let (sig_text, sig) = self
         .engine
         .tier2
@@ -175,6 +181,14 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let name = qualified_routine_name(text)
         .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "missing routine name"))?;
       let search_path = self.expanded_search_path();
+      // An empty `search_path` selects no schema, so an unqualified procedure
+      // can never resolve through a global scan.
+      if search_path.is_empty() && !name.contains('.') {
+        return Err(pg_error(
+          SQLSTATE_UNDEFINED_FUNCTION,
+          format!("procedure \"{name}\" does not exist"),
+        ));
+      }
       if !self.engine.tier2.has_function_in(
         self.auth.tenant_id,
         self.auth.db_id,
@@ -223,6 +237,26 @@ impl<B: KvClient> EmbedSqlSession<B> {
         &search_path,
         arity,
       );
+      // A stored routine outside an empty `search_path` is not callable; the
+      // generic planner must not resolve it by bare name instead.
+      if pl_cand_li.is_empty()
+        && sql_cand_li.is_empty()
+        && search_path.is_empty()
+        && !name.contains('.')
+        && (self
+          .engine
+          .tier2
+          .has_sql_function(self.auth.tenant_id, self.auth.db_id, &name)
+          || self
+            .engine
+            .tier2
+            .pl_name_exists(self.auth.tenant_id, self.auth.db_id, &name))
+      {
+        return Err(pg_error(
+          SQLSTATE_UNDEFINED_FUNCTION,
+          format!("function \"{name}\" does not exist"),
+        ));
+      }
       let mut pl_arg_li = None;
       let use_pl = if pl_cand_li.is_empty() {
         false

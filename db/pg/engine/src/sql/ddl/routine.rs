@@ -486,10 +486,13 @@ pub(super) async fn exec_create_function<B: KvClient>(
     budget,
     ..
   } = *ctx;
-  let default_schema = default_routine_schema(engine, auth, search_li)?;
-  let Some(routine) = sql_routine_from_source_in(sql, &default_schema) else {
+  // An empty default marks an unqualified target; resolve it below.
+  let Some(mut routine) = sql_routine_from_source_in(sql, "") else {
     return exec_create_c_function(ctx, def, plugin_txn).await;
   };
+  if routine.schema.is_empty() {
+    routine.schema = default_routine_schema(engine, auth, search_li)?.to_ascii_lowercase();
+  }
   let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
   let src = routine.src.clone();
   let sig = routine.sig_key();
