@@ -11,16 +11,20 @@
 //! in-band TLS upgrade frame, so a listener is either plain or encrypted for
 //! its lifetime.
 
+use core::future::Future;
 use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc, time::Duration};
 
-use anydb::CoreClusterRuntime;
-use anydb_base::{EngineKind, Tso};
+use anydb::{CdcFeedSpi, CoreClusterRuntime, RuntimeCdcFeed};
+use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
 use anydb_kv::KvClient;
 use anydb_net::{CoreServer, CoreStat as ServerStat, NetListener, Shutdown, TlsMode};
+use anydb_tenant::parse_acl_doc_key;
 use anydb_usage::UsageSender;
 use anydb_valkey_server::{
-  ActiveSessionTable, ValkeyAuth, ValkeyAuthPlane, ValkeyBackend, ValkeyBootstrapReq, ValkeyServer,
-  ValkeyTenantStore, bootstrap_default_valkey, core_cfg,
+  ActiveSessionTable, CdcBatch, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, ValkeyAuth, ValkeyAuthPlane,
+  ValkeyBackend, ValkeyBootstrapReq, ValkeyCdcHandle, ValkeyServer, ValkeyTenantStore,
+  bootstrap_default_valkey, consume_cdc_row_feed, core_cfg, meta_cdc_range,
+  meta_codec::decode_cancel_signal_tail,
 };
 use hio::{Either, net::current_net_core, select, spawn_local, time::sleep};
 
@@ -42,8 +46,12 @@ const AUTH_TENANT_CAP: usize = 64;
 const DEFAULT_VK_TENANT: &str = "anydb";
 /// Interval between background Valkey store GC drains.
 const GC_INTERVAL: Duration = Duration::from_secs(1);
-/// Idle poll interval of the keyspace CDC consumer.
-const CDC_IDLE_POLL: Duration = Duration::from_millis(1);
+/// Interval between two recomputations of the blocked-consumer metadata scopes.
+const CDC_SCOPE_REFRESH: Duration = Duration::from_millis(250);
+/// First reconnect delay of one failed CDC feed.
+const CDC_BACKOFF_MIN_MS: u64 = 50;
+/// Ceiling of the exponential reconnect delay.
+const CDC_BACKOFF_MAX_MS: u64 = 5_000;
 
 /// Resolved control plane, data plane and storage backend of one scope.
 struct ValkeyPlaneSet {
@@ -113,11 +121,13 @@ async fn shared_valkey_runtime(
     .borrow()
     .clone()
     .ok_or_else(|| Error::Server(String::from("the module scope has no billing ring")))?;
+  let control = plane_set.cluster.keyspace().sys().clone();
   *scope.valkey_plane.borrow_mut() = Some(plane_set.cluster);
   let runtime = ValkeyRuntime {
     auth: Rc::new(auth),
     active: Rc::new(ActiveSessionTable::new()),
     backend,
+    control,
     usage,
   };
   spawn_lease_renew_task(Rc::clone(&runtime.auth), "valkey", stop);
@@ -186,67 +196,263 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
   let node_id = u64::from(cluster_node_id);
   let lease_slot = lease_core_id(core_id, EngineKind::Valkey)?;
   let runtime = shared_valkey_runtime(scope, cfg, cluster_node_id, lease_slot, stop).await?;
-  spawn_store_gc(&runtime, cfg.valkey.gc_batch_size, node_id, stop);
-  let mut plain_server = build_server(&runtime, node_id);
-  spawn_cdc_consumer(scope, &plain_server, stop);
+  spawn_store_gc(&runtime, cfg.valkey.gc_batch_size, node_id, core_id, stop);
+  let mut plain_server = build_server(&runtime, node_id, core_id);
   if cfg.engine.tls_mode == TlsMode::Require {
     plain_server = plain_server.with_tls(tls_acceptor(cfg, scope)?);
   }
-  handle_li.push(spawn_listener(
-    engine_cfg.plain_listen,
-    plain_server,
-    stop,
-    stat_li,
-  )?);
+  let mut listen_li = vec![(engine_cfg.plain_listen, plain_server)];
   if let Some(addr) = engine_cfg.tls_listen {
     let slot = tls_acceptor(cfg, scope)?;
-    let tls_server = build_server(&runtime, node_id).with_tls(slot);
-    spawn_cdc_consumer(scope, &tls_server, stop);
-    handle_li.push(spawn_listener(addr, tls_server, stop, stat_li)?);
+    listen_li.push((
+      addr,
+      build_server(&runtime, node_id, core_id).with_tls(slot),
+    ));
+  }
+  // Every listener of this core shares one CDC consumer, so the plaintext and
+  // TLS servers never open two full keyspace streams. Same-thread listeners are
+  // additionally linked through the mesh for zero-latency local fan-out.
+  if let Some((_, first)) = listen_li.first()
+    && let Some((_, second)) = listen_li.get(1)
+  {
+    first.link_mesh(second);
+  }
+  let cdc_li: Vec<ValkeyCdcHandle<_>> = listen_li
+    .iter()
+    .map(|(_, server)| server.cdc_handle())
+    .collect();
+  spawn_cdc_consumer(scope, cdc_li, node_id, stop).await;
+  for (addr, server) in listen_li {
+    handle_li.push(spawn_listener(addr, server, stop, stat_li)?);
   }
   Ok(handle_li)
 }
 
-/// Spawns the keyspace CDC consumer of one listener server.
+/// Precise key range one core consumes from the Valkey data keyspace.
+#[derive(Debug, Clone, Copy)]
+enum FeedScope {
+  /// Control-plane metadata: cancel signals and runtime ACL documents.
+  Sys,
+  /// `SYS_VALKEY_PUBSUB` registry rows.
+  Pubsub,
+  /// `SYS_VALKEY_SCRIPT` cache rows.
+  Script,
+  /// `SYS_VALKEY_FUNC` registry rows.
+  Func,
+  /// Metadata rows of one database that holds a blocked consumer.
+  Meta {
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  },
+}
+
+/// Control-plane rows the daemon consumes.
 ///
-/// Every committed Valkey change is applied to this core's pub/sub hub, Lua
-/// registry and blocked-consumer wake gate, so no peer-to-peer RPC is needed:
-/// a `PUBLISH` on another node reaches local subscribers, a `SCRIPT FLUSH`
-/// invalidates the local cache and an append wakes a parked blocking read.
-fn spawn_cdc_consumer(scope: &ModuleScope, server: &ValkeyServer, stop: &Shutdown) {
-  let Some(cluster) = scope.valkey_plane.borrow().clone() else {
-    return;
-  };
-  let cdc = server.cdc_handle();
-  let worker_stop = stop.clone();
-  spawn_local(async move {
-    let Some(client) = cluster.keyspace().engine(EngineKind::Valkey) else {
-      return;
-    };
-    let Ok(start_ts) = client.tso().await else {
-      return;
-    };
-    let Ok(mut feed) = cluster.open_key_range_cdc(
+/// A cancel signal is matched by the local node prefix, and a runtime ACL
+/// document by its tenant key layout, so unrelated catalog rows never reach a
+/// worker core.
+fn is_control_change(node_id: u64, key: &[u8]) -> bool {
+  decode_cancel_signal_tail(node_id, key).is_ok()
+    || parse_acl_doc_key(key).is_some_and(|(_, engine, ..)| engine == EngineKind::Valkey)
+}
+
+/// Feed adapter that projects one ordered CDC batch onto Valkey-consumable rows.
+struct ValkeyCdcFeed<S: CdcFeedSpi> {
+  inner: RuntimeCdcFeed<S>,
+  scope: FeedScope,
+  node_id: u64,
+}
+
+impl<S: CdcFeedSpi> CdcRowFeed for ValkeyCdcFeed<S> {
+  fn next_row_batch(&mut self) -> impl Future<Output = anydb_base::Result<Option<CdcBatch>>> {
+    let scope = self.scope;
+    let node_id = self.node_id;
+    async move {
+      let batch = self.inner.next().await.map_err(anydb_base::Error::from)?;
+      Ok(batch.map(|batch| {
+        let row_li = batch
+          .change_li
+          .into_iter()
+          .filter(|change| match scope {
+            FeedScope::Sys => is_control_change(node_id, &change.key),
+            FeedScope::Pubsub | FeedScope::Script | FeedScope::Func | FeedScope::Meta { .. } => {
+              true
+            }
+          })
+          .map(|change| CdcRow {
+            key: change.key,
+            value: change.value,
+            commit_ts: change.commit_ts,
+          })
+          .collect();
+        CdcBatch {
+          resolved_ts: batch.resolved_ts,
+          row_li,
+        }
+      }))
+    }
+  }
+
+  fn abort(&mut self) {
+    self.inner.abort();
+  }
+}
+
+/// Opens one precise feed at `start_ts`.
+fn open_feed(
+  cluster: &CoreClusterRuntime,
+  scope: FeedScope,
+  start_ts: u64,
+) -> anydb::Result<RuntimeCdcFeed<impl CdcFeedSpi>> {
+  match scope {
+    FeedScope::Sys => cluster.open_sys_meta_cdc(Tso::new(start_ts)),
+    FeedScope::Pubsub => cluster.open_key_range_cdc(
       EngineKind::Valkey,
       Tso::new(start_ts),
-      vec![0_u8],
-      vec![0xFF_u8],
-    ) else {
-      return;
-    };
+      DATA_CDC_RANGE_LI[0].0.to_vec(),
+      DATA_CDC_RANGE_LI[0].1.to_vec(),
+    ),
+    FeedScope::Script => cluster.open_key_range_cdc(
+      EngineKind::Valkey,
+      Tso::new(start_ts),
+      DATA_CDC_RANGE_LI[1].0.to_vec(),
+      DATA_CDC_RANGE_LI[1].1.to_vec(),
+    ),
+    FeedScope::Func => cluster.open_key_range_cdc(
+      EngineKind::Valkey,
+      Tso::new(start_ts),
+      DATA_CDC_RANGE_LI[2].0.to_vec(),
+      DATA_CDC_RANGE_LI[2].1.to_vec(),
+    ),
+    FeedScope::Meta { tenant_id, db_id } => {
+      let (begin, end) = meta_cdc_range(tenant_id, db_id);
+      cluster.open_key_range_cdc(EngineKind::Valkey, Tso::new(start_ts), begin, end)
+    }
+  }
+}
+
+/// Spawns one feed task with exponential-backoff reconnection.
+fn spawn_feed_task(
+  cluster: Rc<CoreClusterRuntime>,
+  scope: FeedScope,
+  handle_li: Rc<Vec<ValkeyCdcHandle>>,
+  node_id: u64,
+  stop: &Shutdown,
+  start_ts: u64,
+) {
+  let worker_stop = stop.clone();
+  spawn_local(async move {
+    let mut resume_ts = start_ts;
+    let mut backoff_ms = CDC_BACKOFF_MIN_MS;
     loop {
-      match feed.next().await {
-        Ok(Some(batch)) => {
-          for change in &batch.change_li {
-            cdc.apply_cdc_change(change);
+      let Ok(feed) = open_feed(&cluster, scope, resume_ts) else {
+        log::warn!("valkey CDC feed {scope:?} could not open at {resume_ts}");
+        if let Either::Left(()) =
+          select(worker_stop.wait(), sleep(Duration::from_millis(backoff_ms))).await
+        {
+          return;
+        }
+        backoff_ms = (backoff_ms.saturating_mul(2)).min(CDC_BACKOFF_MAX_MS);
+        continue;
+      };
+      let mut feed = ValkeyCdcFeed {
+        inner: feed,
+        scope,
+        node_id,
+      };
+      if !consume_cdc_row_feed(&mut feed, handle_li.as_slice(), &worker_stop).await {
+        return;
+      }
+      // A reconnect may have skipped rows, so every locally cached metadata
+      // plane reloads from the control plane before it is trusted again.
+      for handle in handle_li.iter() {
+        handle.mark_resync();
+      }
+      resume_ts = handle_li
+        .iter()
+        .map(|handle| handle.resolved_ts().get())
+        .max()
+        .unwrap_or(resume_ts);
+      log::warn!("valkey CDC feed {scope:?} reconnecting from {resume_ts}");
+      if let Either::Left(()) =
+        select(worker_stop.wait(), sleep(Duration::from_millis(backoff_ms))).await
+      {
+        return;
+      }
+      backoff_ms = (backoff_ms.saturating_mul(2)).min(CDC_BACKOFF_MAX_MS);
+    }
+  });
+}
+
+/// Spawns one CDC consumer set for every listener of this worker core.
+///
+/// The consumer observes the control-plane cancel/ACL prefixes and the three
+/// precise data-plane registries, and opens a metadata feed per database that
+/// actually holds a blocked consumer. Every committed change is applied to
+/// every listener handle of the core, so a plaintext and a TLS listener share
+/// one state instead of pulling two full keyspace streams.
+async fn spawn_cdc_consumer(
+  scope: &ModuleScope,
+  handle_li: Vec<ValkeyCdcHandle>,
+  node_id: u64,
+  stop: &Shutdown,
+) {
+  let Some(cluster) = scope.valkey_plane.borrow().clone() else {
+    log::warn!("valkey CDC consumer has no resolved cluster runtime");
+    return;
+  };
+  let worker_stop = stop.clone();
+  let Some(client) = cluster.keyspace().engine(EngineKind::Valkey) else {
+    log::warn!("valkey CDC consumer has no data keyspace");
+    return;
+  };
+  let start_ts = match client.tso().await {
+    Ok(ts) => ts,
+    Err(err) => {
+      log::warn!("valkey CDC consumer could not read its start timestamp: {err}");
+      return;
+    }
+  };
+  let handle_li = Rc::new(handle_li);
+  for scope in [
+    FeedScope::Sys,
+    FeedScope::Pubsub,
+    FeedScope::Script,
+    FeedScope::Func,
+  ] {
+    spawn_feed_task(
+      Rc::clone(&cluster),
+      scope,
+      Rc::clone(&handle_li),
+      node_id,
+      stop,
+      start_ts,
+    );
+  }
+  let coordinator_handle_li = Rc::clone(&handle_li);
+  spawn_local(async move {
+    let mut opened_li: Vec<(TenantId, DatabaseId)> = Vec::new();
+    loop {
+      for handle in coordinator_handle_li.iter() {
+        for (tenant_id, db_id) in handle.blocked_scope_li() {
+          if !opened_li
+            .iter()
+            .any(|(held_tid, held_db)| *held_tid == tenant_id && *held_db == db_id)
+          {
+            opened_li.push((tenant_id, db_id));
+            spawn_feed_task(
+              Rc::clone(&cluster),
+              FeedScope::Meta { tenant_id, db_id },
+              Rc::clone(&coordinator_handle_li),
+              node_id,
+              &worker_stop,
+              start_ts,
+            );
           }
         }
-        Ok(None) => {
-          if let Either::Left(()) = select(worker_stop.wait(), sleep(CDC_IDLE_POLL)).await {
-            return;
-          }
-        }
-        Err(_) => return,
+      }
+      if let Either::Left(()) = select(worker_stop.wait(), sleep(CDC_SCOPE_REFRESH)).await {
+        return;
       }
     }
   });
@@ -256,8 +462,14 @@ fn spawn_cdc_consumer(scope: &ModuleScope, server: &ValkeyServer, stop: &Shutdow
 ///
 /// The task shares the listener backend, so it drains the same deferred expiry
 /// queue the foreground commands fill instead of keeping a private store map.
-fn spawn_store_gc(runtime: &ValkeyRuntime, batch: usize, node_id: u64, stop: &Shutdown) {
-  let server = build_server(runtime, node_id);
+fn spawn_store_gc(
+  runtime: &ValkeyRuntime,
+  batch: usize,
+  node_id: u64,
+  core_id: u32,
+  stop: &Shutdown,
+) {
+  let server = build_server(runtime, node_id, core_id);
   let worker_stop = stop.clone();
   spawn_local(async move {
     loop {
@@ -273,14 +485,16 @@ fn spawn_store_gc(runtime: &ValkeyRuntime, batch: usize, node_id: u64, stop: &Sh
 }
 
 /// Builds one server sharing the scope-local auth, backend and active-session registry.
-fn build_server(runtime: &ValkeyRuntime, node_id: u64) -> ValkeyServer {
+fn build_server(runtime: &ValkeyRuntime, node_id: u64, core_id: u32) -> ValkeyServer {
   valkey_server(
     Rc::clone(&runtime.auth),
     Rc::clone(&runtime.backend),
+    runtime.control.clone(),
     Rc::clone(&runtime.active),
     runtime.usage.clone(),
     node_id,
   )
+  .with_core_id(core_id)
 }
 
 /// Assembles one Valkey server over explicit planes and binds `usage` to every session.
@@ -288,11 +502,13 @@ fn build_server(runtime: &ValkeyRuntime, node_id: u64) -> ValkeyServer {
 pub fn valkey_server<B: KvClient + 'static>(
   auth: Rc<ValkeyAuthPlane<B>>,
   backend: Rc<ValkeyBackend<B>>,
+  control: B,
   active: Rc<ActiveSessionTable>,
   usage: UsageSender,
   node_id: u64,
 ) -> ValkeyServer<B> {
   ValkeyServer::with_backend(auth, backend)
+    .with_control_client(control)
     .with_shared_active_table(active)
     .with_usage(usage)
     .with_node_id(node_id)

@@ -1,133 +1,25 @@
 //! Stateless multi-peer Valkey HA compatibility suite over shared cluster storage.
 
 use anydb_base::TimeoutBudget;
+#[path = "support/peer.rs"]
+mod peer;
 mod support;
-use core::time::Duration;
-use std::{
-  io,
-  net::{Ipv4Addr, SocketAddr},
-  rc::Rc,
-  time::Instant,
-};
+use std::time::Instant;
 
 use anydb_base::{TenantId, Tso};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
-use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
-use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
-use anydb_valkey_server::{
-  ActiveSessionTable, core_cfg,
-  meta_codec::{client_node_id, decode_pubsub_value, pubsub_row_parts},
-};
+use anydb_valkey_proto::RespFrame;
+use anydb_valkey_server::meta_codec::{client_node_id, decode_pubsub_value, pubsub_row_parts};
 use anydb_valkey_store::{pubsub_end, pubsub_prefix};
-use hio::{
-  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  net::current_net_core,
-  spawn_local,
-  tcp::TcpStream,
-};
+use hio::{net::current_net_core, tcp::TcpStream};
+use peer::{call_tcp, decode_one, spawn_peer_node};
 use support::shared::SharedMockValkey;
 
 const LUA_PING_LIB: &[u8] = b"#!lua name=peerha\nredis.register_function('kv_bump', function(keys, args)\n  return redis.call('INCRBY', keys[1], tonumber(args[1]))\nend)\n";
 const LUA_ECHO_LIB: &[u8] = b"#!lua name=peerecho\nredis.register_function('echo_val', function(keys, args)\n  return args[1]\nend)\n";
-
-fn encode_command(arg_li: &[&[u8]]) -> Vec<u8> {
-  let mut out = format!("*{}\r\n", arg_li.len()).into_bytes();
-  for arg in arg_li {
-    out.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
-    out.extend_from_slice(arg);
-    out.extend_from_slice(b"\r\n");
-  }
-  out
-}
-
-fn decode_one(raw: &[u8]) -> RespFrame<'_> {
-  let mut decoder = RespDecoder::new(raw);
-  decoder
-    .next_frame()
-    .expect("valid resp frame")
-    .expect("complete resp frame")
-}
-
-async fn recv_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<Vec<u8>> {
-  loop {
-    let (decoded, pos) = {
-      let mut decoder = RespDecoder::new(buf);
-      let decoded = decoder.next_frame();
-      (decoded, decoder.position())
-    };
-    match decoded {
-      Ok(Some(_)) => {
-        let out = buf[..pos].to_vec();
-        buf.drain(..pos);
-        return Ok(out);
-      }
-      Ok(None) | Err(RespError::Incomplete) => {}
-      Err(err) => return Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string())),
-    }
-    let (res, chunk) = stream.read(vec![0_u8; 4096]).await;
-    let cnt = res?;
-    if cnt == 0 {
-      return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-    }
-    buf.extend_from_slice(&chunk[..cnt]);
-  }
-}
-
-async fn call_tcp(
-  stream: &mut TcpStream,
-  read_buf: &mut Vec<u8>,
-  arg_li: &[&[u8]],
-) -> io::Result<Vec<u8>> {
-  let payload = encode_command(arg_li);
-  stream.write_all(payload).await.0?;
-  stream.flush().await?;
-  recv_frame(stream, read_buf).await
-}
-
-fn spawn_peer_node(
-  shared: &SharedMockValkey,
-  node_id: u64,
-) -> (
-  SocketAddr,
-  Shutdown,
-  anydb_valkey_server::ValkeyCdcHandle<anydb_kv_mock::MockTiKvClient>,
-) {
-  let core = current_net_core();
-  let listener = NetListener::bind_tcp(core, (Ipv4Addr::LOCALHOST, 0), ListenerCfg::default())
-    .expect("bind loopback");
-  let addr = listener.tcp_addr().expect("tcp addr");
-  let stop = Shutdown::new();
-
-  // Each peer owns an independent auth plane, session table, and Lua registry;
-  // only the backing storage cluster (`shared`) is shared across nodes.
-  let auth = support::snapshot::seeded_auth(
-    16,
-    shared.tenant_store("valkey"),
-    "default",
-    None,
-    u32::try_from(node_id).unwrap_or(1),
-    0,
-  );
-  let active = ActiveSessionTable::new();
-  let server = shared
-    .attach(Rc::new(auth), "valkey")
-    .with_shared_active_table(Rc::new(active))
-    .with_node_id(node_id);
-
-  let cdc = server.cdc_handle();
-  let hook = server.hook();
-  let mut cfg = core_cfg();
-  cfg.idle_park_delay = Duration::from_secs(5);
-  let mut core_srv =
-    CoreServer::build(listener, server, hook, cfg, stop.clone()).expect("core server");
-  spawn_local(async move {
-    let _ = core_srv.run().await;
-  });
-  (addr, stop, cdc)
-}
 
 #[hio::test]
 async fn stateless_peer_ha_kv_lua_acl_failover() {
@@ -502,13 +394,13 @@ async fn acl_multi_deluser_single_txn() {
   .expect("multi deluser");
   assert_eq!(decode_one(&del_reply), RespFrame::Integer(2));
   let prewrite_after = shared.cluster().prewrite_call_cnt();
-  // Every user is an independent `<prefix>_sys` ACL document, so one DELUSER
-  // commits exactly one document deletion per distinct name and ignores the
-  // duplicate.
+  // Every distinct user is one `<prefix>_sys` document, and the whole batch
+  // commits in a single transaction, so the duplicate name is ignored and the
+  // prewrite count grows by exactly one.
   assert_eq!(
     prewrite_after,
-    prewrite_before + 2,
-    "ACL DELUSER must delete one document per distinct user"
+    prewrite_before + 1,
+    "ACL DELUSER must delete the distinct users in one transaction"
   );
 
   for name in [b"del_a".as_slice(), b"del_b".as_slice()] {

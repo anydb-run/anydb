@@ -5,6 +5,7 @@
 
 use anydb_kv::{KvClient, MutationEntry};
 use anydb_valkey_store::ValkeyMeta;
+use hio::RemoteWake;
 
 use crate::{
   cfg::{chunk_seq_of, chunk_start_of, list_chunk_key},
@@ -23,7 +24,7 @@ pub(crate) struct ChunkBound {
   pub tail: i64,
 }
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// Removes one boundary element of a chunked list without rewriting meta.
   ///
   /// Returns the element and the new bounds. The caller writes the metadata row

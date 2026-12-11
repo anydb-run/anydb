@@ -319,6 +319,11 @@ impl FunctionRegistry {
     Ok(())
   }
 
+  /// Names of every registered library, including one with no function.
+  pub fn lib_name_li(&self) -> impl Iterator<Item = &[u8]> {
+    self.lib_li.iter().map(|lib| lib.name.as_slice())
+  }
+
   /// Deletes one library.
   pub fn delete(&mut self, name: &[u8]) -> Result<()> {
     let Some(at) = self.lib_li.iter().position(|lib| lib.name == name) else {

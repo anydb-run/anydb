@@ -300,6 +300,12 @@ const SEARCH_CACHE_CAP: usize = 256;
 /// Shared handle of one cached queue engine.
 type QueueHandle<B> = Rc<ValkeyQueue<B>>;
 
+/// One pinned queue and its explicit blocked-client pin count.
+type BlockedQueueSlot<B> = (QueueHandle<B>, usize);
+
+/// Per-core map of queues pinned by at least one blocked consumer.
+type BlockedQueueMap<B> = HashMap<StoreKey, BlockedQueueSlot<B>>;
+
 /// [`JsonBlobStore`] over the shared cached store of one worker core.
 ///
 /// The engine borrows the store through an `Rc`, so the document engine and
@@ -394,9 +400,11 @@ pub struct ValkeyBackend<B: KvClient + 'static> {
   /// Queues pinned while at least one consumer blocks on them.
   ///
   /// The bounded LRU may evict an idle engine at any insert, so a queue with a
-  /// parked waiter is held here until its waiter count returns to zero; evicting
-  /// it would orphan the waiter and hang the client forever.
-  blocked_queue_map: RefCell<HashMap<StoreKey, QueueHandle<B>>>,
+  /// parked waiter is held here until its pin count returns to zero; evicting
+  /// it would orphan the waiter and hang the client forever. The count is
+  /// explicit because several clients of one key may block and wake in any
+  /// order, so a single waiter leaving must not unpin the others.
+  blocked_queue_map: RefCell<BlockedQueueMap<B>>,
   json_map: BoundedLru<StoreKey, JsonHandle<B>>,
   search_map: BoundedLru<StoreKey, SearchHandle<B>>,
   inline_max_byte: usize,
@@ -511,7 +519,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   ) -> QueueResult<Rc<ValkeyQueue<B>>> {
     self.record_db(tenant_id, db_id);
     let key = (tenant_id, db_id);
-    if let Some(queue) = self.blocked_queue_map.borrow().get(&key) {
+    if let Some((queue, _)) = self.blocked_queue_map.borrow().get(&key) {
       return Ok(Rc::clone(queue));
     }
     if let Some(queue) = self.queue_map.get(&key) {
@@ -545,7 +553,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     db_id: DatabaseId,
   ) -> Option<Rc<ValkeyQueue<B>>> {
     let key = (tenant_id, db_id);
-    if let Some(queue) = self.blocked_queue_map.borrow().get(&key) {
+    if let Some((queue, _)) = self.blocked_queue_map.borrow().get(&key) {
       return Some(Rc::clone(queue));
     }
     self.queue_map.peek(&key)
@@ -556,21 +564,29 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   /// The engine stays reachable through [`Self::get_cached_queue`] even if the
   /// bounded LRU evicts its normal cache slot, so the waiter is never orphaned.
   pub(crate) fn pin_blocked_queue(&self, key: StoreKey, queue: &QueueHandle<B>) {
-    self
-      .blocked_queue_map
-      .borrow_mut()
-      .insert(key, Rc::clone(queue));
+    let mut map = self.blocked_queue_map.borrow_mut();
+    match map.get_mut(&key) {
+      Some((_, cnt)) => {
+        *cnt = cnt.saturating_add(1);
+      }
+      None => {
+        map.insert(key, (Rc::clone(queue), 1));
+      }
+    }
   }
 
-  /// Releases one pinned queue once no consumer blocks on it.
+  /// Releases one pin of a blocked queue, dropping it once the count is zero.
+  ///
+  /// Every blocked client holds its own pin, so one waiter leaving never
+  /// removes the engine another waiter still depends on.
   pub(crate) fn unpin_blocked_queue(&self, key: StoreKey) {
-    let idle = self
-      .blocked_queue_map
-      .borrow()
-      .get(&key)
-      .is_none_or(|queue| queue.blocked_cnt() == 0);
-    if idle {
-      drop(self.blocked_queue_map.borrow_mut().remove(&key));
+    let mut map = self.blocked_queue_map.borrow_mut();
+    let Some((_, cnt)) = map.get_mut(&key) else {
+      return;
+    };
+    *cnt = cnt.saturating_sub(1);
+    if *cnt == 0 {
+      map.remove(&key);
     }
   }
 
@@ -637,6 +653,15 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   #[inline]
   pub(crate) fn blocked_cnt(&self) -> usize {
     self.blocked_client.get()
+  }
+
+  /// Scopes holding at least one blocked consumer.
+  ///
+  /// A CDC consumer opens one precise metadata feed per returned scope instead
+  /// of subscribing to the whole user keyspace.
+  #[must_use]
+  pub fn blocked_scope_li(&self) -> Vec<(TenantId, DatabaseId)> {
+    self.blocked_queue_map.borrow().keys().copied().collect()
   }
 
   /// Drops every cached engine of one `(tenant_id, db_id)` after `FLUSHDB`.

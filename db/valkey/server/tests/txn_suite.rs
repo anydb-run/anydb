@@ -122,7 +122,9 @@ fn cdc_event_aborts_a_watched_transaction() {
   run(&server, &mut session, &["WATCH", "k"]);
   run(&server, &mut session, &["MULTI"]);
   run(&server, &mut session, &["PING"]);
-  server.on_watch_event(TenantId::new(0), &key_event(b"k"));
+  server
+    .on_watch_event(TenantId::new(0), &key_event(b"k"))
+    .expect("watch event");
   let (out, _) = run(&server, &mut session, &["EXEC"]);
   assert_eq!(out, b"*-1\r\n");
 }

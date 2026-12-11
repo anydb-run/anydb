@@ -22,6 +22,7 @@ use anydb_valkey_proto::{
   put_bulk, put_err_code, put_err_msg, put_integer, put_map_len, put_noauth, put_ok, put_pong,
   put_push_len, put_reply_frame,
 };
+use hio::RemoteWake;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -78,7 +79,7 @@ struct LoginSpec<'a> {
   password: &'a [u8],
 }
 
-impl<B: KvClient + 'static> ValkeyServer<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Serves one decoded command argument list.
   ///
   /// # Errors

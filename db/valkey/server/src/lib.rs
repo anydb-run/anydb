@@ -14,6 +14,8 @@ mod acl_host;
 mod auth;
 mod backend;
 mod bootstrap;
+mod cdc_consumer;
+mod cdc_handle;
 mod command;
 mod command_acl;
 mod command_admin;
@@ -36,6 +38,7 @@ mod command_zset_more;
 mod error;
 mod function_restore;
 mod key_meta;
+mod meta_acl;
 pub mod meta_codec;
 mod meta_kv;
 mod meta_store;
@@ -61,10 +64,15 @@ pub use auth::{
 };
 pub use backend::{ActiveSessionTable, TiKvClient, ValkeyBackend};
 pub use bootstrap::{ValkeyBootstrapReq, bootstrap_default_valkey, seed_tenant_id};
+pub use cdc_consumer::{
+  CDC_FEED_IDLE, CdcBatch, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, apply_cdc_batch,
+  consume_cdc_row_feed, meta_cdc_range,
+};
+pub use cdc_handle::ValkeyCdcHandle;
 pub use command::SessionControl;
 pub use error::{Error, Result};
 pub use module::{LISTEN_PORT, ValkeyModule};
-pub use pubsub_hub::{MeshPub, PubSubInbox, PubSubPushHandle, ValkeyCdcHandle};
+pub use pubsub_hub::{MeshPub, PubSubInbox, PubSubPushHandle};
 pub use server::{ValkeyConn, ValkeyIdle, ValkeyServer};
 pub use server_spi::{ValkeyHook, core_cfg};
 pub use session::ValkeySession;

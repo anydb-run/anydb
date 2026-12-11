@@ -7,10 +7,10 @@ use std::{rc::Rc, thread};
 
 use anydb_base::TenantId;
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{MeshPub, PubSubInbox, ValkeySession};
-use hio::{IoResult, rt::tuning::CoreState};
+use anydb_valkey_server::{MeshPub, PubSubInbox, ValkeyServer, ValkeySession};
+use hio::{IoResult, RemoteWake, rt::tuning::CoreState};
 use hio_buf::LocalBufMut;
-use hio_sync::{AbortSource, Notify};
+use hio_sync::AbortSource;
 use support::{block_on, snapshot};
 
 thread_local! {
@@ -33,8 +33,8 @@ fn message() -> MeshPub {
 }
 
 /// Runs one `PUBLISH` command on `server` through the regular command path.
-fn publish(
-  server: &snapshot::MockServer,
+fn publish<W: RemoteWake>(
+  server: &ValkeyServer<anydb_kv_mock::MockTiKvClient, W>,
   session: &mut ValkeySession,
   channel: &[u8],
   payload: &[u8],
@@ -51,9 +51,8 @@ fn wake_cnt() -> u32 {
 
 #[test]
 fn mesh_handle_delivers_from_another_thread() {
-  let inbox: &'static PubSubInbox = Box::leak(Box::new(
-    PubSubInbox::new(Rc::new(Notify::new())).with_remote(remote_wake),
-  ));
+  let inbox: &'static PubSubInbox<_> =
+    Box::leak(Box::new(PubSubInbox::new().with_remote(remote_wake)));
   let handle = inbox.handle();
   let sent = message();
   thread::scope(|scope| {
@@ -65,8 +64,8 @@ fn mesh_handle_delivers_from_another_thread() {
 
 #[test]
 fn remote_peer_wakes_sleeping_core() {
-  let target: &'static PubSubInbox = Box::leak(Box::new(
-    PubSubInbox::new(Rc::new(Notify::new())).with_remote_state(remote_wake, CoreState::new()),
+  let target: &'static PubSubInbox<_> = Box::leak(Box::new(
+    PubSubInbox::new().with_remote_state(remote_wake, CoreState::new()),
   ));
   assert!(target.prepare_sleep(|| false));
 
@@ -76,7 +75,13 @@ fn remote_peer_wakes_sleeping_core() {
   let (wake, tenant_id) = thread::scope(|scope| {
     scope
       .spawn(move || {
-        let server = snapshot::server();
+        let (client, keyspace) = snapshot::data_backend("valkey");
+        let server = ValkeyServer::new_with_wake(
+          Rc::new(snapshot::auth_plane(8)),
+          client,
+          keyspace,
+          remote_wake,
+        );
         server.add_remote_peer(handle);
         let mut publisher = ValkeySession::new(RespVersion::Resp2, 1, [3; 16], 0);
         publish(&server, &mut publisher, b"news", b"hi");
@@ -99,7 +104,13 @@ fn remote_peer_wakes_sleeping_core() {
   // A running core consumes no wake syscall while still receiving the message.
   target.finish_sleep();
   REMOTE_WAKE_CNT.with(|cnt| cnt.set(0));
-  let server = snapshot::server();
+  let (client, keyspace) = snapshot::data_backend("valkey");
+  let server = ValkeyServer::new_with_wake(
+    Rc::new(snapshot::auth_plane(8)),
+    client,
+    keyspace,
+    remote_wake,
+  );
   server.add_remote_peer(target.handle());
   let mut publisher = ValkeySession::new(RespVersion::Resp2, 1, [4; 16], 0);
   publish(&server, &mut publisher, b"news", b"hi");
@@ -110,6 +121,6 @@ fn remote_peer_wakes_sleeping_core() {
 
 #[test]
 fn idle_inbox_reports_an_empty_queue() {
-  let inbox = PubSubInbox::new(Rc::new(Notify::new()));
+  let inbox = PubSubInbox::new();
   assert_eq!(inbox.try_pop(), None);
 }

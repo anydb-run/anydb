@@ -1,6 +1,7 @@
 //! `XCLAIM` and `XAUTOCLAIM` pending-entry ownership transfer.
 
 use anydb_kv::KvClient;
+use hio::RemoteWake;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -119,7 +120,7 @@ struct ClaimFinish<'a> {
   active: bool,
 }
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// `XCLAIM`: transfers pending entries to one consumer.
   pub async fn xclaim(
     &self,

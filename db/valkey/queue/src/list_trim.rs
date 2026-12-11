@@ -8,6 +8,7 @@
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::{ValkeyMeta, ValkeyType};
+use hio::RemoteWake;
 
 use crate::{
   cfg::{LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE, chunk_seq_of, chunk_start_of},
@@ -20,7 +21,7 @@ use crate::{
 /// Chunks that may be deleted one by one before the survivors are rewritten.
 const TRIM_INPLACE_CHUNK_MAX: i64 = 64;
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// `LTRIM`: keeps the inclusive range and discards everything else.
   pub(crate) async fn list_trim_txn(
     &self,

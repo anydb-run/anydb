@@ -1,9 +1,9 @@
 //! Lua `FUNCTION`, `FCALL`, `EVAL`, `EVALSHA` and `SCRIPT` command dispatch.
-
 use core::{
   cell::Cell,
   fmt::Write,
   future::{Future, ready},
+  result::Result as CoreResult,
 };
 use std::{rc::Rc, time::Instant};
 
@@ -14,7 +14,7 @@ use anydb_valkey_lua::{
   ScriptReply, ScriptStore, bind_args, clean_line, error_table,
 };
 use anydb_valkey_proto::{CmdArg, RespVersion};
-use hio::sync::AbortToken;
+use hio::{RemoteWake, sync::AbortToken};
 use itoa::Buffer as ItoaBuffer;
 use zmij::Buffer as ZmijBuffer;
 
@@ -26,17 +26,16 @@ use crate::{
   error::Error as SrvError,
   function_restore::FunctionRestoreMode,
   key_meta::keys_allowed,
+  meta_kv::META_CAS_MAX_RETRY,
   reply::{ReplySink, arity_err_body},
   server::ValkeyServer,
   session::ValkeySession,
 };
-
 /// Host used while loading a function library.
 ///
 /// A library body only registers callbacks, so an engine call there is a script
 /// error rather than a storage request.
 pub(crate) struct FunctionLoadHost;
-
 impl LuaHost for FunctionLoadHost {
   fn call(
     &mut self,
@@ -47,7 +46,6 @@ impl LuaHost for FunctionLoadHost {
       "redis.call is not available during library load",
     )))
   }
-
   fn pcall(
     &mut self,
     _cmd: &[u8],
@@ -57,13 +55,11 @@ impl LuaHost for FunctionLoadHost {
       "redis.pcall is not available during library load",
     )))
   }
-
   fn log(&mut self, _level: i32, _msg: &[u8]) {}
 }
-
 /// Async host bridge exposing [`ValkeyServer`]'s store to Lua scripts.
-struct ServerLuaHost<'a, B: KvClient + 'static> {
-  server: &'a ValkeyServer<B>,
+struct ServerLuaHost<'a, B: KvClient + 'static, W: RemoteWake> {
+  server: &'a ValkeyServer<B, W>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   policy: &'a AclPolicy,
@@ -74,8 +70,7 @@ struct ServerLuaHost<'a, B: KvClient + 'static> {
   /// Logical payload bytes accumulated by the script's commands.
   logical_byte: &'a Cell<i64>,
 }
-
-impl<B: KvClient + 'static> ServerLuaHost<'_, B> {
+impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
   async fn run_cmd(
     &mut self,
     cmd_upper: Vec<u8>,
@@ -156,8 +151,7 @@ impl<B: KvClient + 'static> ServerLuaHost<'_, B> {
     }
   }
 }
-
-impl<B: KvClient + 'static> LuaHost for ServerLuaHost<'_, B> {
+impl<B: KvClient + 'static, W: RemoteWake> LuaHost for ServerLuaHost<'_, B, W> {
   fn call(
     &mut self,
     cmd: &[u8],
@@ -171,7 +165,6 @@ impl<B: KvClient + 'static> LuaHost for ServerLuaHost<'_, B> {
       self.run_cmd(cmd_upper, raw_arg_li, false).await
     }
   }
-
   fn pcall(
     &mut self,
     cmd: &[u8],
@@ -188,15 +181,12 @@ impl<B: KvClient + 'static> LuaHost for ServerLuaHost<'_, B> {
       self.run_cmd(cmd_upper, raw_arg_li, true).await
     }
   }
-
   fn log(&mut self, _level: i32, _msg: &[u8]) {}
-
   fn set_resp(&mut self, version: RespVersion) {
     self.version = version;
   }
 }
-
-impl<B: KvClient + 'static> ValkeyServer<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Dispatches one Lua library or script command when `name` matches.
   pub(crate) async fn exec_lua_cmd(
     &self,
@@ -232,17 +222,14 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     }
     None
   }
-
   pub(crate) fn registry_rc(&self, tenant_id: TenantId) -> Rc<FunctionRegistry> {
     let mut map = self.lua.borrow_mut();
     Rc::clone(&map.entry(tenant_id).or_default().registry)
   }
-
   fn script_store_rc(&self, tenant_id: TenantId) -> Rc<ScriptStore> {
     let mut map = self.lua.borrow_mut();
     Rc::clone(&map.entry(tenant_id).or_default().script_store)
   }
-
   pub(crate) fn with_tenant_lua_mut<R>(
     &self,
     tenant_id: TenantId,
@@ -254,7 +241,6 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     let script_store = Rc::make_mut(&mut state.script_store);
     f(registry, script_store)
   }
-
   async fn cmd_function(
     &self,
     session: &ValkeySession,
@@ -338,7 +324,50 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     }
     ScriptReply::error(b"ERR unknown FUNCTION subcommand")
   }
-
+  /// Persists one script row and reconciles the local cache with the live epoch.
+  ///
+  /// The persisted epoch is compared with the local one: a higher remote epoch
+  /// drops every prototype the flush invalidated before inserting the new one,
+  /// while a lower one means the local flush is ahead and the persist is
+  /// retried under the new epoch instead of caching a row that no longer
+  /// belongs to the live generation.
+  async fn cache_persisted_script(
+    &self,
+    tenant_id: TenantId,
+    sha1: &[u8; 20],
+    src: &[u8],
+    proto: Rc<anydb_valkey_lua::LuaProto>,
+  ) -> CoreResult<(), String> {
+    for _ in 0..META_CAS_MAX_RETRY {
+      let epoch = self
+        .persist_script_live(tenant_id, sha1, src)
+        .await
+        .map_err(|err| err.to_string())?;
+      // Read the local epoch after the store round trip: a `SCRIPT FLUSH` may
+      // have landed while the persist was in flight, and inserting the row
+      // against the pre-flight epoch would resurrect a flushed prototype.
+      let cur = self
+        .script_epoch
+        .borrow()
+        .get(&tenant_id)
+        .copied()
+        .unwrap_or(0);
+      if epoch < cur {
+        continue;
+      }
+      if epoch > cur {
+        self.with_tenant_lua_mut(tenant_id, |_, store| store.flush());
+      }
+      self.with_tenant_lua_mut(tenant_id, |_, store| {
+        store.insert_digest(sha1, Rc::clone(&proto));
+      });
+      self.record_script_epoch(tenant_id, epoch);
+      return Ok(());
+    }
+    Err(String::from(
+      "valkey script epoch reconciliation retry exhausted",
+    ))
+  }
   async fn cmd_fcall(
     &self,
     session: &mut ValkeySession,
@@ -396,7 +425,6 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     session.add_logical_byte(logical_byte.get());
     reply
   }
-
   async fn cmd_eval(
     &self,
     session: &mut ValkeySession,
@@ -450,15 +478,29 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
           let Some(sha1) = ScriptStore::digest_from_hex(src_or_sha) else {
             return lua_err_reply(&LuaError::NoScript);
           };
-          let src = match self.load_script_source(tenant_id, &sha1).await {
-            Ok(Some(src)) => src,
-            Ok(None) => return lua_err_reply(&LuaError::NoScript),
+          let (remote_epoch, src_opt) = match self.load_script_source(tenant_id, &sha1).await {
+            Ok(pair) => pair,
             Err(err) => return ScriptReply::Error(format!("ERR {err}").into_bytes()),
+          };
+          let Some(src) = src_opt else {
+            return lua_err_reply(&LuaError::NoScript);
           };
           let proto = match ScriptStore::compile(&src) {
             Ok((_, proto)) => proto,
             Err(err) => return lua_err_reply(&err),
           };
+          let local_epoch = self
+            .script_epoch
+            .borrow()
+            .get(&tenant_id)
+            .copied()
+            .unwrap_or(0);
+          if remote_epoch != local_epoch {
+            // A peer flushed the cache between the local miss and this read, so
+            // every older cached prototype is stale before the source lands.
+            self.with_tenant_lua_mut(tenant_id, |_, store| store.flush());
+            self.record_script_epoch(tenant_id, remote_epoch);
+          }
           self.with_tenant_lua_mut(tenant_id, |_, store| {
             store.insert_digest(&sha1, Rc::clone(&proto));
           });
@@ -472,27 +514,11 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
         Ok(compiled) => compiled,
         Err(err) => return lua_err_reply(&err),
       };
-      let before = self
-        .script_epoch
-        .borrow()
-        .get(&tenant_id)
-        .copied()
-        .unwrap_or(0);
-      let epoch = match self.persist_script_live(tenant_id, &sha1, src_or_sha).await {
-        Ok(epoch) => epoch,
-        Err(err) => return ScriptReply::Error(format!("ERR {err}").into_bytes()),
-      };
-      let after = self
-        .script_epoch
-        .borrow()
-        .get(&tenant_id)
-        .copied()
-        .unwrap_or(before);
-      if after == before {
-        self.with_tenant_lua_mut(tenant_id, |_, store| {
-          store.insert_digest(&sha1, Rc::clone(&proto));
-        });
-        self.record_script_epoch(tenant_id, epoch);
+      if let Err(msg) = self
+        .cache_persisted_script(tenant_id, &sha1, src_or_sha, Rc::clone(&proto))
+        .await
+      {
+        return ScriptReply::Error(format!("ERR {msg}").into_bytes());
       }
       bind_args(&mut vm, key_li, arg_li);
       Ok(proto)
@@ -508,7 +534,6 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     session.add_logical_byte(logical_byte.get());
     reply
   }
-
   async fn cmd_script(&self, session: &ValkeySession, arg_li: &[Vec<u8>]) -> ScriptReply {
     let Some(sub) = arg_li.first() else {
       return arity_err_reply(b"SCRIPT");
@@ -528,27 +553,11 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
         Ok(compiled) => compiled,
         Err(err) => return lua_err_reply(&err),
       };
-      let before = self
-        .script_epoch
-        .borrow()
-        .get(&tenant_id)
-        .copied()
-        .unwrap_or(0);
-      let epoch = match self.persist_script_live(tenant_id, &sha1, src).await {
-        Ok(epoch) => epoch,
-        Err(err) => return ScriptReply::Error(format!("ERR {err}").into_bytes()),
-      };
-      let after = self
-        .script_epoch
-        .borrow()
-        .get(&tenant_id)
-        .copied()
-        .unwrap_or(before);
-      if after == before {
-        self.with_tenant_lua_mut(tenant_id, |_, store| {
-          store.insert_digest(&sha1, proto);
-        });
-        self.record_script_epoch(tenant_id, epoch);
+      if let Err(msg) = self
+        .cache_persisted_script(tenant_id, &sha1, src, proto)
+        .await
+      {
+        return ScriptReply::Error(format!("ERR {msg}").into_bytes());
       }
       return ScriptReply::Bulk(hex_sha1(&sha1));
     }
@@ -602,20 +611,16 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     ScriptReply::error(b"ERR unknown SCRIPT subcommand")
   }
 }
-
 /// Builds the arity error reply of one Lua command.
 fn arity_err_reply(name: &[u8]) -> ScriptReply {
   ScriptReply::Error(arity_err_body(name))
 }
-
 /// Builds the syntax error reply of one Lua command.
 fn syntax_err_reply() -> ScriptReply {
   ScriptReply::error(b"ERR syntax error")
 }
-
 type SplitKeyArg<'a> = (&'a [Vec<u8>], &'a [Vec<u8>]);
 type LibGroup<'a> = (&'a [u8], Vec<&'a anydb_valkey_lua::FunctionInfo>);
-
 fn split_key_arg_li<'a>(raw_num_key: &[u8], rest: &'a [Vec<u8>]) -> Option<SplitKeyArg<'a>> {
   let numkey = parse_i64(raw_num_key)?;
   if numkey < 0 {
@@ -627,7 +632,6 @@ fn split_key_arg_li<'a>(raw_num_key: &[u8], rest: &'a [Vec<u8>]) -> Option<Split
   }
   Some((&rest[..numkey], &rest[numkey..]))
 }
-
 fn arg_bytes_li(arg_li: &[LuaValue]) -> LuaResult<Vec<Vec<u8>>> {
   let mut out = Vec::with_capacity(arg_li.len());
   let mut int_buf = ItoaBuffer::new();
@@ -664,7 +668,6 @@ fn arg_bytes_li(arg_li: &[LuaValue]) -> LuaResult<Vec<Vec<u8>>> {
   }
   Ok(out)
 }
-
 fn lua_cmd_err(is_pcall: bool, msg: &[u8]) -> LuaResult<LuaValue> {
   if is_pcall {
     Ok(error_table(msg))
@@ -672,7 +675,6 @@ fn lua_cmd_err(is_pcall: bool, msg: &[u8]) -> LuaResult<LuaValue> {
     Err(LuaError::Raised(String::from_utf8_lossy(msg).into()))
   }
 }
-
 fn lua_err_reply(err: &LuaError) -> ScriptReply {
   let body = match err {
     LuaError::Raised(msg) => {
@@ -688,7 +690,6 @@ fn lua_err_reply(err: &LuaError) -> ScriptReply {
   };
   ScriptReply::Error(clean_line(&body))
 }
-
 fn format_function_list(
   info_li: &[anydb_valkey_lua::FunctionInfo],
   version: RespVersion,
@@ -753,7 +754,6 @@ fn format_function_list(
   }
   ScriptReply::Array(out)
 }
-
 fn kv_container(pair_li: Vec<(ScriptReply, ScriptReply)>, version: RespVersion) -> ScriptReply {
   if version == RespVersion::Resp3 {
     ScriptReply::Map(pair_li)
@@ -766,7 +766,6 @@ fn kv_container(pair_li: Vec<(ScriptReply, ScriptReply)>, version: RespVersion) 
     ScriptReply::Array(flat)
   }
 }
-
 fn hex_sha1(digest: &[u8; 20]) -> Vec<u8> {
   let mut out = String::with_capacity(40);
   for byte in digest {

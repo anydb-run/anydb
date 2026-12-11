@@ -8,6 +8,7 @@
 
 use anydb_kv::{KvClient, MutationEntry};
 use anydb_valkey_store::{ByteRange, ValkeyMeta, ValkeyType};
+use hio::RemoteWake;
 
 use crate::{
   chunk::{decode_chunk, encode_chunk},
@@ -36,7 +37,7 @@ pub(crate) struct TrimOutcome {
   pub exhausted: bool,
 }
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// Loads one stream metadata row and drops it when it already expired.
   pub(crate) async fn stream_load_meta(
     &self,

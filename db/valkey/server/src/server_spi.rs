@@ -13,7 +13,7 @@ use anydb_net::{CoreCfg, CoreHook};
 use anydb_usage::UsageSender;
 use anydb_valkey_proto::{CmdArgList, Request, RequestDecoder, put_pong};
 use hio::{
-  Either, select,
+  Either, RemoteWake, select,
   sync::{AbortSource, AbortToken},
   time::timeout,
 };
@@ -38,7 +38,7 @@ pub struct ValkeyHook<B: KvClient + 'static = TiKvClient> {
   pub(crate) cancel: Rc<RefCell<CancelMap>>,
 }
 
-impl<B: KvClient + 'static> CoreHook<ValkeyServer<B>> for ValkeyHook<B> {
+impl<B: KvClient + 'static, W: RemoteWake> CoreHook<ValkeyServer<B, W>> for ValkeyHook<B> {
   fn conn_started(&self, id: u64, conn: &mut ValkeyConn) {
     conn.id = id;
     conn.session.driver_id = id;
@@ -65,7 +65,7 @@ impl<B: KvClient + 'static> CoreHook<ValkeyServer<B>> for ValkeyHook<B> {
   fn shutdown_abort(&self) {}
 }
 
-impl<B: KvClient + 'static> ProtocolServerSpi for ValkeyServer<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B, W> {
   type Conn = ValkeyConn;
   type Idle = ValkeyIdle;
 

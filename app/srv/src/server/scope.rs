@@ -97,6 +97,8 @@ pub(crate) struct ValkeyRuntime {
   pub(crate) active: Rc<ActiveSessionTable>,
   /// Shared store cache used by every listener and the background GC.
   pub(crate) backend: Rc<ValkeyBackend<TiKvClient>>,
+  /// Resolved `<prefix>_sys` client used for control-plane metadata.
+  pub(crate) control: TiKvClient,
   /// Billing ring every session of this runtime reports to.
   pub(crate) usage: UsageSender,
 }

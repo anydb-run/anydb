@@ -191,7 +191,15 @@ mod billing {
     ));
     let (usage, receiver) = channel_pair(8);
     let mut collector = receiver.into_collector(1, 0);
-    let server = valkey_server(auth, backend, Rc::new(ActiveSessionTable::new()), usage, 1);
+    let control = MockTiKvClient::new(cluster.clone(), KeyspaceCodec::new(keyspace_id, "valkey"));
+    let server = valkey_server(
+      auth,
+      backend,
+      control,
+      Rc::new(ActiveSessionTable::new()),
+      usage,
+      1,
+    );
     let runtime = Runtime::new()?;
     runtime.block_on(async move {
       let listener =
@@ -251,7 +259,15 @@ mod billing {
       let stop = Shutdown::new();
       let scope = ModuleScope::new();
       let (usage, rollup) = open_module_usage_ring(&cfg, &scope, &stop);
-      let server = valkey_server(auth, backend, Rc::new(ActiveSessionTable::new()), usage, 1);
+      let control = MockTiKvClient::new(cluster.clone(), KeyspaceCodec::new(keyspace_id, "valkey"));
+      let server = valkey_server(
+        auth,
+        backend,
+        control,
+        Rc::new(ActiveSessionTable::new()),
+        usage,
+        1,
+      );
       let listener =
         NetListener::bind_tcp(current_net_core(), "127.0.0.1:0", ListenerCfg::default())?;
       let addr = listener.tcp_addr()?;

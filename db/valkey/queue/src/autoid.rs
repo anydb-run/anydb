@@ -11,6 +11,7 @@ use anydb_kv::KvClient;
 use anydb_valkey_store::{
   ADAPTIVE_COUNTER_SHARD_CNT, AdaptiveCounter, CounterDelta, ValkeyMeta, ValkeyType, key_hash8,
 };
+use hio::RemoteWake;
 
 use crate::{
   cfg::{LIST_ENC_AUTOID, LIST_LEN_MODE_SHARDED, decode_i64, queue_head_seq_key, queue_seq_key},
@@ -25,7 +26,7 @@ const AUTOID_SWEEP_PAGE: u32 = 1_024;
 /// Number of length counter shards as a `usize`.
 const SHARD_CNT: usize = ADAPTIVE_COUNTER_SHARD_CNT as usize;
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// Sums the adaptive counter of one AutoID list.
   pub(crate) async fn auto_len(&self, ctx: &mut TxnCtx<'_, B>, meta: &ValkeyMeta) -> Result<usize> {
     let counter = AdaptiveCounter::from_meta(meta);

@@ -2,6 +2,7 @@
 
 use core::result::Result as CoreResult;
 
+use anydb_base::WireReader;
 use anydb_valkey_lua::Error as LuaError;
 
 /// Mode of one `FUNCTION RESTORE` invocation.
@@ -21,28 +22,18 @@ pub(crate) enum FunctionRestoreMode {
 /// matching the library bodies persisted in `SYS_VALKEY_FUNC`. An empty payload
 /// is valid and means "no library".
 pub(crate) fn decode_function_restore(raw: &[u8]) -> CoreResult<Vec<Vec<u8>>, LuaError> {
+  let mut reader = WireReader::new(raw);
   let mut src_li = Vec::new();
-  let mut pos = 0_usize;
-  while pos < raw.len() {
-    let head = raw
-      .get(pos..pos.saturating_add(4))
-      .ok_or(LuaError::Runtime("invalid FUNCTION RESTORE payload"))?;
-    let len = u32::from_be_bytes(
-      head
-        .try_into()
-        .map_err(|_| LuaError::Runtime("invalid FUNCTION RESTORE payload"))?,
-    );
-    pos = pos.saturating_add(4);
+  while !reader.is_empty() {
+    let width = reader
+      .u32()
+      .map_err(|_| LuaError::Runtime("invalid FUNCTION RESTORE payload"))?;
     let len =
-      usize::try_from(len).map_err(|_| LuaError::Runtime("invalid FUNCTION RESTORE payload"))?;
-    let end = pos
-      .checked_add(len)
-      .ok_or(LuaError::Runtime("invalid FUNCTION RESTORE payload"))?;
-    let src = raw
-      .get(pos..end)
-      .ok_or(LuaError::Runtime("invalid FUNCTION RESTORE payload"))?;
+      usize::try_from(width).map_err(|_| LuaError::Runtime("invalid FUNCTION RESTORE payload"))?;
+    let src = reader
+      .take(len)
+      .map_err(|_| LuaError::Runtime("invalid FUNCTION RESTORE payload"))?;
     src_li.push(src.to_vec());
-    pos = end;
   }
   Ok(src_li)
 }

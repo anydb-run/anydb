@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::{ZAddCfg, ZItem, zset_sortable_decode, zset_sortable_encode};
+use hio::RemoteWake;
 
 use crate::{
   block::deadline_of,
@@ -44,7 +45,7 @@ pub fn decode_score(raw: &[u8]) -> Option<f64> {
   Some(zset_sortable_decode(u64::from_be_bytes(arr)))
 }
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// `ZADD`: adds or updates members and returns the newly added count.
   pub async fn zadd(&self, key: &[u8], pair_li: &[ZPair]) -> Result<u64> {
     let item_li: Vec<ZItem> = pair_li

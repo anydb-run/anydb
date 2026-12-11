@@ -20,6 +20,7 @@ use anydb_valkey_store::{
   Error as StoreError, SubTag, TxnHook, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType,
   counter_slot_key, hash_data_end, sub_key,
 };
+use hio::RemoteWake;
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt, HashSet};
 
@@ -27,7 +28,7 @@ use crate::{
   block::{BlockGuard, BlockState},
   cfg::QueueCfg,
   error::{Error, Result},
-  wake::{KeyWakeHandle, KeyWakeInbox, WakeSlot},
+  wake::{KeyWakeHandle, KeyWakeInbox, NoopWake, WakeSlot},
 };
 
 /// One open transaction together with its pending mutation batch.
@@ -78,14 +79,14 @@ impl<B: KvClient + 'static> TxnHook<B> for NoHook {
 }
 
 /// One queue engine bound to a tenant and database of a Valkey keyspace.
-pub struct ValkeyQueue<B: KvClient + 'static> {
+pub struct ValkeyQueue<B: KvClient + 'static, W: RemoteWake = NoopWake> {
   pub(crate) cfg: QueueCfg,
   /// Blocked consumers registered by this core.
   pub(crate) block: Rc<RefCell<BlockState>>,
   /// Owned or arena-borrowed wake inbox of this core.
-  pub(crate) key_wake: WakeSlot,
+  pub(crate) key_wake: WakeSlot<W>,
   /// Producer handles of the other worker cores.
-  pub(crate) fanout: Vec<KeyWakeHandle<'static>>,
+  pub(crate) fanout: Vec<KeyWakeHandle<'static, W>>,
   /// Shared Valkey storage engine.
   pub(crate) store: ValkeyStore<B>,
   /// Lock-free AutoID windows used by hot queues.
@@ -94,7 +95,7 @@ pub struct ValkeyQueue<B: KvClient + 'static> {
   pub(crate) append_cnt: RefCell<HashMap<[u8; 8], u64>>,
 }
 
-impl<B: KvClient + 'static> ValkeyQueue<B> {
+impl<B: KvClient + 'static> ValkeyQueue<B, NoopWake> {
   /// Binds one engine to a keyspace, tenant, database and configuration.
   pub fn new(
     backend: B,
@@ -116,7 +117,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       append_cnt: RefCell::new(HashMap::with_capacity(16)),
     })
   }
+}
 
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// Overrides the wall clock, used by deterministic tests.
   #[must_use]
   pub fn with_clock(mut self, clock: fn() -> u64) -> Self {
@@ -292,7 +295,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// before this engine moves onto its own worker. When it is not supplied the
   /// engine keeps its own inbox and returns handles borrowed from itself.
   #[must_use]
-  pub fn with_wake_inbox(mut self, inbox: &'static KeyWakeInbox) -> Self {
+  pub fn with_wake_inbox(mut self, inbox: &'static KeyWakeInbox<W>) -> Self {
     self.key_wake = WakeSlot::Borrowed(inbox);
     self
   }
@@ -300,7 +303,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Thread-safe handle that any core can use to wake this core.
   #[inline]
   #[must_use]
-  pub fn wake_handle(&self) -> KeyWakeHandle<'_> {
+  pub fn wake_handle(&self) -> KeyWakeHandle<'_, W> {
     self.key_wake.get().handle()
   }
 
@@ -311,7 +314,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// The handles must not include this core's own inbox, which is always
   /// notified locally.
   #[must_use]
-  pub fn with_wake_fanout(mut self, fanout: Vec<KeyWakeHandle<'static>>) -> Self {
+  pub fn with_wake_fanout(mut self, fanout: Vec<KeyWakeHandle<'static, W>>) -> Self {
     self.fanout = fanout;
     self
   }

@@ -15,6 +15,7 @@ use anydb_valkey_proto::{
   CmdArg, CmdArgList, DEFAULT_PORT, put_array_len, put_bulk, put_err_msg, put_integer, put_ok,
 };
 use anydb_valkey_repl::{ReplicaCfg, ReplicaClient, ReplicaState, is_repl_id};
+use hio::RemoteWake;
 use hio_buf::LocalBufMut;
 
 use crate::{
@@ -113,7 +114,7 @@ impl ReplPlane {
   }
 }
 
-impl<B: KvClient + 'static> ValkeyServer<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Serves `REPLICAOF <host> <port>` and its `SLAVEOF` alias.
   pub(crate) fn cmd_replicaof(
     &self,

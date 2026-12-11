@@ -9,6 +9,7 @@ use anydb_valkey_proto::{
   RespFrame, SubArg, command_spec, encode, put_array_len, put_bulk, put_err_msg, put_integer,
   put_map_len, put_noauth, put_ok,
 };
+use hio::RemoteWake;
 use hio_buf::LocalBufMut;
 use hipstr::LocalHipStr;
 
@@ -21,7 +22,7 @@ use crate::{
   session::{CLIENT_NAME_MAX_BYTE, ValkeySession},
 };
 
-impl<B: KvClient + 'static> ValkeyServer<B> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Serves `ACL SETUSER|DELUSER|LIST|WHOAMI|CAT`.
   pub(crate) async fn cmd_acl(
     &self,
@@ -224,7 +225,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
             // consumer, which validates the same tenant before aborting.
             self
               .backend
-              .write_cancel_signal(target_node, session.tenant_id(), id)
+              .write_cancel_signal(self.control_client(), target_node, session.tenant_id(), id)
               .await?;
             1
           };
