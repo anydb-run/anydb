@@ -270,7 +270,7 @@ fn pushed_index_scan_feeds_the_handle_lookup() -> TestResult {
       ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut row_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
-      row_li.extend(chunk.into_row_li());
+      row_li.extend(chunk.row_iter());
     }
     assert_eq!(row_li.len(), 2);
     assert_eq!(row_li[0][0], OwnedDatum::Text("a".into()));
@@ -338,7 +338,7 @@ fn pushed_index_scan_serves_a_non_covering_projection() -> TestResult {
       ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let mut row_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
-      row_li.extend(chunk.into_row_li());
+      row_li.extend(chunk.row_iter());
     }
     assert_eq!(row_li.len(), 2);
     assert_eq!(row_li[0][0], OwnedDatum::Int8(10));

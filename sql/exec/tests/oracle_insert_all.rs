@@ -157,7 +157,7 @@ fn else_guard_keeps_rows_whose_when_condition_is_null() -> TestResult {
     let mut ctx = ExecContext::<OracleDialect, NoSysView>::new_in(TimeoutBudget::empty());
     let mut out = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
-      out.extend(chunk.into_row_li());
+      out.extend(chunk.row_iter());
     }
     assert_eq!(out, vec![vec![OwnedDatum::Int8(5)], vec![OwnedDatum::Null]]);
     Ok(())

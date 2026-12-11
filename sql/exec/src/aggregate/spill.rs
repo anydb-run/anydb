@@ -39,7 +39,7 @@ async fn partition_group_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     if row_li.is_empty() {
       continue;
     }
-    let part_chunk = DataChunk::from_row_li(chunk.col_ty.clone(), row_li)?;
+    let part_chunk = DataChunk::from_row_iter(chunk.col_ty.clone(), row_li)?;
     manager
       .write_run(part as u16, &part_chunk, RunFilterKind::None, ctx)
       .await?;

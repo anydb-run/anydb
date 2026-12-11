@@ -189,7 +189,7 @@ async fn collect<B: KvClient>(exec: &mut PhysExec<B>) -> Result<Vec<DataRow>, Te
     ExecContext::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut exec_ctx).await? {
-    out.extend(chunk.into_row_li());
+    out.extend(chunk.row_iter());
   }
   Ok(out)
 }

@@ -191,7 +191,7 @@ fn distinct_reset_discards_a_partially_read_spill() -> TestResult {
       .collect();
     let mut row_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
-      row_li.extend(chunk.into_row_li());
+      row_li.extend(chunk.row_iter());
     }
     row_li.sort_by(|left, right| cmp_datum(&left[0], &right[0]));
     assert_eq!(

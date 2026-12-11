@@ -366,7 +366,7 @@ fn insert_on_conflict_probes_a_reordered_child_partition() -> TestResult {
     };
     let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let chunk = exec.next_chunk_with_host(&mut ctx, &mut host).await?;
-    let row_li = chunk.map(|chunk| chunk.into_row_li()).unwrap_or_default();
+    let row_li = chunk.map(|chunk| chunk.row_iter().collect::<Vec<_>>()).unwrap_or_default();
     assert_eq!(row_li, vec![vec![text("y")]]);
     // Index maintenance must observe both rows in the child's full order.
     {

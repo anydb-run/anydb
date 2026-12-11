@@ -132,7 +132,7 @@ impl TableFuncExec {
     if row_li.is_empty() {
       return Ok(None);
     }
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
+    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
   }
 
   /// Emits either the pre-evaluated SQL SRF rows or one plugin SRF call.
@@ -145,7 +145,7 @@ impl TableFuncExec {
       if shaped.is_empty() {
         return Ok(None);
       }
-      return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), shaped)?));
+      return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), shaped)?));
     }
     let mut eval_arg_li = Vec::with_capacity(self.arg_li.len());
     for expr in &self.arg_li {
@@ -169,7 +169,7 @@ impl TableFuncExec {
     if shaped.is_empty() {
       return Ok(None);
     }
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), shaped)?))
+    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), shaped)?))
   }
 }
 

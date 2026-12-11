@@ -346,7 +346,7 @@ impl<B: KvClient> MergeJoinExec<B> {
     let Some(row_li) = take_row_slice(&mut self.output_li, &mut self.cursor) else {
       return Ok(None);
     };
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
+    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
   }
 }
 
@@ -367,7 +367,7 @@ pub async fn collect_all_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   let mut out = Vec::new();
   while let Some(chunk) = next_boxed(input, ctx).await? {
     ctx.checkpoint().await?;
-    out.extend(chunk.into_row_li());
+    out.extend(chunk.row_iter());
   }
   Ok(out)
 }
@@ -384,7 +384,7 @@ pub async fn collect_bounded_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient
       break;
     };
     ctx.checkpoint().await?;
-    for row in chunk.into_row_li() {
+    for row in chunk.row_iter() {
       out.push(row);
       if out.len() >= max {
         break;
@@ -580,7 +580,7 @@ impl<B: KvClient> SetOpExec<B> {
     let Some(row_li) = take_row_slice(&mut self.output_li, &mut self.cursor) else {
       return Ok(None);
     };
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
+    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
   }
 }
 

@@ -57,7 +57,7 @@ async fn collect(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataRow>, Er
   let mut ctx = ctx();
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
-    out.extend(chunk.into_row_li());
+    out.extend(chunk.row_iter());
   }
   Ok(out)
 }

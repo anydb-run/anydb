@@ -267,7 +267,7 @@ impl<B: KvClient> DeleteExec<B> {
     if out.is_empty() {
       return Ok(None);
     }
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out)?))
+    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), out)?))
   }
 }
 

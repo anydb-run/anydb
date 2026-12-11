@@ -51,7 +51,7 @@ fn on_conflict_do_update_returning_old_and_new() -> TestResult {
     let chunk = pull(&mut exec, &mut ctx)
       .await?
       .ok_or("missing returning")?;
-    let row_li = chunk.into_row_li();
+    let row_li = chunk.row_iter().collect::<Vec<_>>();
     assert_eq!(row_li.len(), 1);
     assert_eq!(row_li[0][0], text("a"));
     assert_eq!(row_li[0][1], text("a"));
@@ -199,7 +199,7 @@ async fn collect(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataRow>, Bo
   let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = pull(exec, &mut ctx).await? {
-    out.extend(chunk.into_row_li());
+    out.extend(chunk.row_iter());
   }
   Ok(out)
 }

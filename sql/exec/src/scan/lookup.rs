@@ -498,7 +498,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
         continue;
       }
       self.emitted = self.emitted.saturating_add(row_li.len());
-      return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?));
+      return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?));
     }
   }
 

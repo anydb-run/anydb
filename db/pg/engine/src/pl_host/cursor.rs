@@ -102,7 +102,7 @@ impl<B: KvClient> RoutineCursorSpi for EmbedCursor<B> {
         }
         match pull_portal_fut(&mut stream.exec, &mut stream.exec_ctx).await {
           Ok(Some(chunk)) => {
-            buf.extend(chunk.into_row_li());
+            buf.extend(chunk.row_iter());
           }
           Ok(None) => *done = true,
           Err(ExecError::SequenceRefill) => {

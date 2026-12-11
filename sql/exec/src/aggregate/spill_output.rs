@@ -240,7 +240,7 @@ async fn flush_sub_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     buffer.clear();
     return Ok(());
   };
-  let chunk = DataChunk::from_row_li(input_ty.to_vec(), take(buffer))?;
+  let chunk = DataChunk::from_row_iter(input_ty.to_vec(), take(buffer))?;
   manager
     .write_run(part, &chunk, RunFilterKind::None, ctx)
     .await?;

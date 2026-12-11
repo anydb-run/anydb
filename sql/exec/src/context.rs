@@ -6,7 +6,7 @@ use core::pin::Pin;
 use core::{cell::RefCell, future::Future, marker::PhantomData, mem::take};
 use std::{path::PathBuf, rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us};
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget, TimeoutKind, now_us};
 use anydb_expr::{EvalEffect, EvalPolicy};
 use anydb_kv::{KvClient, RpcUsage, TiKvClient};
 use anydb_plan::opt::DagRuntimeStat;
@@ -17,7 +17,7 @@ use hio::{Either, rt::tuning::SchedGroup, sync::AbortToken, time::timeout_at};
 use ihash::HashMap;
 
 use crate::{
-  chunk::{DataChunk, DataRow},
+  chunk::DataChunk,
   dml::AutoIdCache,
   error::{Error, Result},
   eval::{SysEvalHost, SysViewHostSpi},
@@ -426,11 +426,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
       // Keep rows produced while the portal is suspended instead of dropping
       // them; `pull_portal` resumes by draining this buffer first.
       match self.portal_buffer.as_mut() {
-        Some(buffer) => {
-          for row in chunk.into_row_li() {
-            buffer.push_row(row)?;
-          }
-        }
+        Some(buffer) => buffer.append(&chunk)?,
         None => self.portal_buffer = Some(chunk),
       }
       let col_ty = self
@@ -465,19 +461,6 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
   /// Takes rows buffered by a previous portal truncation.
   pub fn take_portal_buffer(&mut self) -> Option<DataChunk> {
     self.portal_buffer.take()
-  }
-
-  /// Converts a raw row batch into a batch under `col_ty`.
-  pub fn chunk_from_row_li(
-    col_ty: Vec<anydb_base::SqlType>,
-    row_li: Vec<DataRow>,
-  ) -> Result<DataChunk> {
-    DataChunk::from_row_li(col_ty, row_li)
-  }
-
-  /// Convenience accessor used by operators that only need an owned value.
-  pub fn null_row(col_len: usize) -> DataRow {
-    vec![OwnedDatum::Null; col_len]
   }
 
   async fn race_inner<F: Future>(

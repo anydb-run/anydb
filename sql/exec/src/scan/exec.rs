@@ -178,7 +178,7 @@ pub struct TiKvDagExec<B: KvClient = TiKvClient> {
   default_li: Vec<Option<OwnedDatum>>,
   epoch: Option<EpochSource<B>>,
   paging_size: u32,
-  pending: VecDeque<DataRow>,
+  pending: VecDeque<DataChunk>,
   stream: Option<CoprStream<B>>,
 }
 
@@ -393,17 +393,22 @@ impl<B: KvClient> TiKvDagExec<B> {
       if batch.row_cnt() == 0 {
         continue;
       }
-      let row_li = copr_row_li_of(&batch, &self.out_ty, &self.default_li)?;
-      self.pending = row_li.into();
+      let chunk = copr_chunk_of(&batch, &self.out_ty, &self.default_li)?;
+      self.pending = VecDeque::from([chunk]);
       // A stream only advances its own cursor; do not advance the logical range
       // here or the remaining pages of this range would be skipped.
     }
   }
 
   fn drain_pending(&mut self) -> Result<DataChunk> {
-    let take = self.pending.len().min(DEFAULT_CHUNK_ROW_CNT);
-    let row_li: Vec<DataRow> = self.pending.drain(..take).collect();
-    DataChunk::from_row_li(self.out_ty.clone(), row_li)
+    let front = self.pending.front_mut().ok_or(Error::RowWidth)?;
+    let head = front
+      .split_off_front(DEFAULT_CHUNK_ROW_CNT)?
+      .ok_or(Error::RowWidth)?;
+    if front.is_empty() {
+      self.pending.pop_front();
+    }
+    Ok(head)
   }
 }
 
@@ -435,6 +440,42 @@ fn int_range_error() -> Error {
   Error::Invalid("coprocessor integer exceeds the declared SQL type")
 }
 
+/// Projects one flat coprocessor batch straight into typed column lanes.
+///
+/// Rows stay row-major-flat in [`CoprBatch`], so this is the single projection
+/// from the wire layout into the executor's columnar batch; no intermediate
+/// owning row vector is built.
+fn copr_chunk_of(
+  batch: &CoprBatch,
+  out_ty: &[SqlType],
+  default_li: &[Option<OwnedDatum>],
+) -> Result<DataChunk> {
+  // A zero-width projection still counts the scanned rows, so it cannot go
+  // through the column-list constructor.
+  if out_ty.is_empty() {
+    return DataChunk::with_row_cnt(Vec::new(), batch.row_cnt());
+  }
+  let mut col_li: Vec<Vec<OwnedDatum>> = out_ty
+    .iter()
+    .map(|_| Vec::with_capacity(batch.row_cnt()))
+    .collect();
+  for row in batch.row_li_iter() {
+    for (index, ty) in out_ty.iter().enumerate() {
+      let value = match row.col_li.get(index) {
+        Some(value) => copr_value(value, *ty)?,
+        None => default_li
+          .get(index)
+          .and_then(Option::clone)
+          .unwrap_or(OwnedDatum::Null),
+      };
+      if let Some(lane) = col_li.get_mut(index) {
+        lane.push(value);
+      }
+    }
+  }
+  DataChunk::from_column(out_ty.to_vec(), col_li)
+}
+
 /// Converts decoded coprocessor rows into executor rows.
 ///
 /// A historical column that the DAG did not project keeps its catalog
@@ -444,22 +485,7 @@ fn copr_row_li_of(
   out_ty: &[SqlType],
   default_li: &[Option<OwnedDatum>],
 ) -> Result<Vec<DataRow>> {
-  let mut out = Vec::with_capacity(batch.row_cnt());
-  for row in batch.row_li_iter() {
-    let mut value_li = Vec::with_capacity(out_ty.len().max(row.col_li.len()));
-    for (index, ty) in out_ty.iter().enumerate() {
-      let value = match row.col_li.get(index) {
-        Some(value) => copr_value(value, *ty)?,
-        None => default_li
-          .get(index)
-          .and_then(Option::clone)
-          .unwrap_or(OwnedDatum::Null),
-      };
-      value_li.push(value);
-    }
-    out.push(value_li);
-  }
-  Ok(out)
+  Ok(copr_chunk_of(batch, out_ty, default_li)?.row_iter().collect())
 }
 
 /// Converts one TiKV coprocessor value into the declared SQL type.

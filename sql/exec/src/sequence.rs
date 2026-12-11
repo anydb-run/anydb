@@ -295,7 +295,7 @@ impl<B: KvClient> SequenceExec<B> {
     while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
       ctx.checkpoint().await?;
       let mut out = Vec::with_capacity(chunk.row_len());
-      for mut row in chunk.into_row_li() {
+      for mut row in chunk.row_iter() {
         for (call_index, call) in self.call_li.iter().enumerate() {
           let meta = self.meta_li.get(call_index).copied().unwrap_or(self.meta);
           let value = match call.kind {
@@ -328,7 +328,7 @@ impl<B: KvClient> SequenceExec<B> {
         out.push(row);
       }
       if !out.is_empty() {
-        return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out)?));
+        return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), out)?));
       }
     }
     self.done = true;

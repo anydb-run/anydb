@@ -190,7 +190,7 @@ impl<B: KvClient> HierarchyExec<B> {
       return Ok(None);
     }
     let row_li = take(&mut self.pending);
-    Ok(Some(DataChunk::from_row_li(
+    Ok(Some(DataChunk::from_row_iter(
       self.cfg.out_ty.clone(),
       row_li,
     )?))

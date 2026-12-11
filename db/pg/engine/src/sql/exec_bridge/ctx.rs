@@ -281,7 +281,7 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
         .await
         .map_err(exec_diag)?
       {
-        row_li.extend(chunk.into_row_li());
+        row_li.extend(chunk.row_iter());
       }
       drop(exec);
       drop(exec_ctx);

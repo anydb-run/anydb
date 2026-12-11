@@ -287,11 +287,9 @@ impl SingleRowExec {
       return Ok(None);
     }
     self.emitted = true;
-    let row = vec![OwnedDatum::Null; self.out_ty.len()];
-    Ok(Some(DataChunk::from_row_li(
-      self.out_ty.clone(),
-      vec![row],
-    )?))
+    let mut chunk = DataChunk::new(self.out_ty.clone());
+    chunk.push_null_row();
+    Ok(Some(chunk))
   }
 
   /// Restarts the operator.
@@ -343,7 +341,7 @@ impl<B: KvClient> CteExec<B> {
       };
       let mut row_li = Vec::new();
       while let Some(chunk) = next_boxed(inner, ctx).await? {
-        row_li.extend(chunk.into_row_li());
+        row_li.extend(chunk.row_iter());
       }
       *self.state.borrow_mut() = Some(row_li);
     }
@@ -356,7 +354,7 @@ impl<B: KvClient> CteExec<B> {
     }
     let out_li = row_li[self.cursor..].to_vec();
     self.cursor = row_li.len();
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out_li)?))
+    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), out_li)?))
   }
 
   /// Replays the materialized rows from the start.
@@ -425,12 +423,12 @@ impl ValuesExec {
         }
         row_li.push(out);
       }
-      return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?));
+      return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?));
     }
     if self.row_li.is_empty() {
       return Ok(None);
     }
-    Ok(Some(DataChunk::from_row_li(
+    Ok(Some(DataChunk::from_row_iter(
       self.out_ty.clone(),
       self.row_li.clone(),
     )?))
@@ -477,34 +475,28 @@ impl<B: KvClient> FilterExec<B> {
       let Some(chunk) = next_boxed(&mut self.input, ctx).await? else {
         return Ok(None);
       };
+      let row_cnt = chunk.row_len();
       let mut value_li = vec![OwnedDatum::Null; chunk.col_len()];
-      let mut keep = Vec::with_capacity(chunk.row_len());
-      for row in 0..chunk.row_len() {
-        for (col, slot) in value_li.iter_mut().enumerate() {
-          *slot = chunk.value(row, col).cloned().unwrap_or(OwnedDatum::Null);
-        }
+      let mut mask = vec![0u64; row_cnt.div_ceil(64)];
+      let mut kept = 0usize;
+      for row in 0..row_cnt {
+        chunk.fill_row(row, &mut value_li);
         if eval_row_async(ctx, |ctx| self.pred.matches_in(&value_li, ctx)).await? {
-          keep.push(row);
+          if let Some(word) = mask.get_mut(row / 64) {
+            *word |= 1_u64 << (row % 64);
+          }
+          kept = kept.saturating_add(1);
         }
       }
-      if !keep.is_empty() {
+      if kept != 0 {
         if self.out_ty.is_empty() {
-          return Ok(Some(DataChunk::from_row_li(
-            Vec::new(),
-            vec![Vec::new(); keep.len()],
-          )?));
+          return Ok(Some(DataChunk::with_row_cnt(Vec::new(), kept)?));
         }
-        let mut col_li: Vec<Vec<OwnedDatum>> = Vec::with_capacity(chunk.col_len());
-        for col in 0..chunk.col_len() {
-          let lane = chunk.col_slice(col).unwrap_or(&[]);
-          col_li.push(
-            keep
-              .iter()
-              .map(|&row| lane.get(row).cloned().unwrap_or(OwnedDatum::Null))
-              .collect(),
-          );
-        }
-        return Ok(Some(DataChunk::from_column(self.out_ty.clone(), col_li)?));
+        // The predicate only narrows the selection, so no column is copied.
+        let mut out = chunk;
+        out.select_mask(&mask)?;
+        out.col_ty = self.out_ty.clone();
+        return Ok(Some(out));
       }
     }
   }
@@ -576,22 +568,29 @@ impl<B: KvClient> ProjectExec<B> {
     let Some(chunk) = next_boxed(&mut self.input, ctx).await? else {
       return Ok(None);
     };
-    let mut out_col_li: Vec<Vec<OwnedDatum>> = (0..self.item_li.len())
-      .map(|_| Vec::with_capacity(chunk.row_len()))
-      .collect();
+    let mut out = DataChunk::new(self.out_ty.clone());
+    let mut out_row = vec![OwnedDatum::Null; self.out_ty.len()];
     let mut value_li = vec![OwnedDatum::Null; chunk.col_len()];
+    let mut emitted = 0usize;
     for row in 0..chunk.row_len() {
-      for (col, slot) in value_li.iter_mut().enumerate() {
-        *slot = chunk.value(row, col).cloned().unwrap_or(OwnedDatum::Null);
-      }
+      chunk.fill_row(row, &mut value_li);
+      out_row.fill(OwnedDatum::Null);
       if !self.has_unnest {
-        for (item, col) in self.item_li.iter().zip(out_col_li.iter_mut()) {
-          col.push(eval_row_async(ctx, |ctx| item.eval_in(&value_li, ctx)).await?);
+        for (col, item) in self.item_li.iter().enumerate() {
+          let value = eval_row_async(ctx, |ctx| item.eval_in(&value_li, ctx)).await?;
+          if let Some(slot) = out_row.get_mut(col) {
+            *slot = value;
+          }
+        }
+        if self.out_ty.is_empty() {
+          emitted = emitted.saturating_add(1);
+        } else {
+          out.push_owned_li(&out_row)?;
         }
         continue;
       }
       let mut column_li = Vec::with_capacity(self.item_li.len());
-      let mut row_cnt = 0usize;
+      let mut spread_cnt = 0usize;
       for item in &self.item_li {
         let value = match item.unnest_arg() {
           Some(inner) => eval_row_async(ctx, |ctx| inner.eval_in(&value_li, ctx)).await?,
@@ -599,31 +598,33 @@ impl<B: KvClient> ProjectExec<B> {
         };
         if item.unnest_arg().is_some() {
           let item_li = unnest_item_li(value);
-          row_cnt = row_cnt.max(item_li.len());
+          spread_cnt = spread_cnt.max(item_li.len());
           column_li.push(ProjectColumn::Spread(item_li));
         } else {
           column_li.push(ProjectColumn::Scalar(value));
         }
       }
-      for index in 0..row_cnt {
-        for (column, out) in column_li.iter().zip(out_col_li.iter_mut()) {
-          out.push(match column {
+      for index in 0..spread_cnt {
+        out_row.fill(OwnedDatum::Null);
+        for (slot, column) in out_row.iter_mut().zip(&column_li) {
+          *slot = match column {
             ProjectColumn::Scalar(value) => value.clone(),
             ProjectColumn::Spread(item_li) => {
               item_li.get(index).cloned().unwrap_or(OwnedDatum::Null)
             }
-          });
+          };
+        }
+        if self.out_ty.is_empty() {
+          emitted = emitted.saturating_add(1);
+        } else {
+          out.push_owned_li(&out_row)?;
         }
       }
     }
     if self.out_ty.is_empty() {
-      let row_cnt = out_col_li.first().map_or(chunk.row_len(), Vec::len);
-      return Ok(Some(DataChunk::from_row_li(
-        Vec::new(),
-        vec![Vec::new(); row_cnt],
-      )?));
+      return Ok(Some(DataChunk::with_row_cnt(Vec::new(), emitted)?));
     }
-    Ok(Some(DataChunk::from_column(self.out_ty.clone(), out_col_li)?))
+    Ok(Some(out))
   }
 
   /// Restarts the input scan.

@@ -307,7 +307,7 @@ impl<B: KvClient> SortedExec<B> {
       let mut top_byte = 0usize;
       while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
         ctx.checkpoint().await?;
-        for row in chunk.into_row_li() {
+        for row in chunk.row_iter() {
           let byte = estimate_row_byte(&row);
           if top.len() < limit {
             top.push(TopItem {
@@ -346,7 +346,7 @@ impl<B: KvClient> SortedExec<B> {
     let mut pending_byte = 0usize;
     while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
       ctx.checkpoint().await?;
-      for row in chunk.into_row_li() {
+      for row in chunk.row_iter() {
         pending_byte = pending_byte.saturating_add(estimate_row_byte(&row));
         pending.push(row);
         if pending_byte > run_budget {
@@ -385,7 +385,7 @@ impl<B: KvClient> SortedExec<B> {
     row_li: Vec<DataRow>,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
-    let chunk = DataChunk::from_row_li(self.out_ty.clone(), row_li)?;
+    let chunk = DataChunk::from_row_iter(self.out_ty.clone(), row_li)?;
     manager.write_run(0, &chunk, self.run_filter(), ctx).await?;
     Ok(())
   }
@@ -441,7 +441,7 @@ impl<B: KvClient> SortedExec<B> {
       let Some(row_li) = take_row_slice(&mut self.mem_row_li, &mut self.mem_cursor) else {
         return Ok(None);
       };
-      return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?));
+      return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?));
     }
     let mut row_li = Vec::with_capacity(DEFAULT_CHUNK_ROW_CNT);
     while row_li.len() < DEFAULT_CHUNK_ROW_CNT {
@@ -463,7 +463,7 @@ impl<B: KvClient> SortedExec<B> {
     if row_li.is_empty() {
       return Ok(None);
     }
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
+    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
   }
 }
 
