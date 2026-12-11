@@ -281,6 +281,32 @@ impl FuncId {
     matches!(self, Self::ExtFunc)
   }
 
+  /// Whether the id is an internal pseudo-function that user SQL may not name.
+  ///
+  /// Internal ids carry a `__` prefix and are selected by the binder from the
+  /// argument types. [`FuncId::from_name`] still decodes them from stored
+  /// expression bytes, so persisted plans keep resolving after a restart.
+  pub const fn is_internal(self) -> bool {
+    let name = self.sql_name().as_bytes();
+    name.len() >= 2 && name[0] == b'_' && name[1] == b'_'
+  }
+
+  /// Whether the function may return a different value on every call.
+  pub const fn is_volatile(self) -> bool {
+    matches!(
+      self,
+      Self::Random
+        | Self::ClockTimestamp
+        | Self::UuidV4
+        | Self::UuidV7
+        | Self::GenRandomUuid
+        | Self::Sleep
+        | Self::Notify
+        | Self::Sysdate
+        | Self::Systimestamp
+    )
+  }
+
   /// Ordering operator of a lexicographic row comparison, if `self` is one.
   pub const fn row_cmp_op(self) -> Option<BinaryOp> {
     match self {

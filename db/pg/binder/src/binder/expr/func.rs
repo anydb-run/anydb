@@ -107,7 +107,10 @@ impl<C: CatalogView> Binder<'_, C> {
       "pg_notify" => "notify",
       other => other,
     };
-    if allow_builtin && let Some(mut func) = FuncId::from_name(builtin_name) {
+    if allow_builtin
+      && let Some(mut func) = FuncId::from_name(builtin_name)
+      && !func.is_internal()
+    {
       let mut signature = func.signature();
       let order_li = order_named_arg(arena, arg_li, func.arg_name_li(), &func_name)?;
       let mut arg_id_li = Vec::with_capacity(order_li.len());

@@ -191,10 +191,20 @@ where
     }
     ExprNode::FuncCall { id, arg_li } => {
       let args = arg_slice(plan, arg_li.start, arg_li.end)?;
-      out.push_str(id.sql_name());
-      out.push('(');
-      write_arg_li(plan, args, col_name, out)?;
-      out.push(')');
+      if let Some(op) = id.row_cmp_op() {
+        // Stored predicates and expression keys keep the internal `__row_*`
+        // kernel id, but SQL text must use the row-comparison syntax so
+        // `pg_get_indexdef` and the `ON CONFLICT` arbiter can parse it back.
+        if args.len() < 2 || !args.len().is_multiple_of(2) {
+          return Err(Error::InvalidSpec("row comparison requires operand pairs"));
+        }
+        write_row_cmp(plan, args, op, col_name, out)?;
+      } else {
+        out.push_str(id.sql_name());
+        out.push('(');
+        write_arg_li(plan, args, col_name, out)?;
+        out.push(')');
+      }
     }
   }
   Ok(())
@@ -210,6 +220,38 @@ where
     }
     write_node(plan, *arg, col_name, out)?;
   }
+  Ok(())
+}
+
+/// Renders one lexicographic row comparison as `((l0, l1, ...) op (r0, ...))`.
+fn write_row_cmp<F>(
+  plan: &ExprPlan,
+  args: &[ExprId],
+  op: BinaryOp,
+  col_name: &F,
+  out: &mut String,
+) -> Result<()>
+where
+  F: Fn(ColId) -> Option<String>,
+{
+  let pair_li = args.as_chunks::<2>().0;
+  out.push_str("((");
+  for (i, pair) in pair_li.iter().enumerate() {
+    if i > 0 {
+      out.push_str(", ");
+    }
+    write_node(plan, pair[0], col_name, out)?;
+  }
+  out.push_str(") ");
+  out.push_str(binary_symbol(op));
+  out.push_str(" (");
+  for (i, pair) in pair_li.iter().enumerate() {
+    if i > 0 {
+      out.push_str(", ");
+    }
+    write_node(plan, pair[1], col_name, out)?;
+  }
+  out.push_str("))");
   Ok(())
 }
 
@@ -288,7 +330,18 @@ fn write_binary<F>(
 where
   F: Fn(ColId) -> Option<String>,
 {
-  let sym = match op {
+  out.push('(');
+  write_node(plan, left, col_name, out)?;
+  out.push(' ');
+  out.push_str(binary_symbol(op));
+  out.push(' ');
+  write_node(plan, right, col_name, out)?;
+  out.push(')');
+  Ok(())
+}
+
+fn binary_symbol(op: BinaryOp) -> &'static str {
+  match op {
     BinaryOp::Add => "+",
     BinaryOp::Sub => "-",
     BinaryOp::Mul => "*",
@@ -311,15 +364,7 @@ where
     BinaryOp::SimilarTo => "SIMILAR TO",
     BinaryOp::RegexMatch => "~",
     BinaryOp::RegexMatchInsensitive => "~*",
-  };
-  out.push('(');
-  write_node(plan, left, col_name, out)?;
-  out.push(' ');
-  out.push_str(sym);
-  out.push(' ');
-  write_node(plan, right, col_name, out)?;
-  out.push(')');
-  Ok(())
+  }
 }
 
 fn write_float(v: f64, out: &mut String) {
