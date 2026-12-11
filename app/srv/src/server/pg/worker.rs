@@ -105,7 +105,7 @@ where
   S: CdcFeedSpi + CdcOpen<B> + 'static,
   G: GcPd + 'static,
   M: ModuleListener,
-  O: Fn(Rc<EngineCtx<B>>) -> TikvOpener<B, S, G>,
+  O: Fn(Rc<EngineCtx<B>>) -> Result<TikvOpener<B, S, G>>,
   H: Fn(Rc<EngineCtx<B>>) -> EmbedClusterHook<B, S>,
 {
   let WorkerCtx {
@@ -260,7 +260,7 @@ where
     .with_cancel_registry(registry.clone())
     .with_idle_cancel(Rc::clone(&idle_cancel), idle_sweep.clone());
     stat_li.borrow_mut().push(server.stat());
-    let plain_opener = opener(Rc::clone(&engine));
+    let plain_opener = opener(Rc::clone(&engine))?;
     let plain_stop = stop.clone();
     let task_stop = stop.clone();
     handle_li.push(spawn_local(async move {
@@ -324,7 +324,7 @@ where
     .with_cancel_registry(registry.clone())
     .with_idle_cancel(Rc::clone(&idle_cancel), idle_sweep.clone());
     stat_li.borrow_mut().push(tls_server.stat());
-    let tls_opener = opener(Rc::clone(&engine));
+    let tls_opener = opener(Rc::clone(&engine))?;
     let tls_stop = stop.clone();
     let task_stop = stop.clone();
     handle_li.push(spawn_local(async move {
@@ -351,7 +351,7 @@ where
     let uds_registry = registry.clone();
     let uds_idle_cancel = Rc::clone(&idle_cancel);
     let uds_idle_sweep = idle_sweep.clone();
-    let uds_opener = opener(Rc::clone(&engine));
+    let uds_opener = opener(Rc::clone(&engine))?;
     let uds_hook = hook(Rc::clone(&engine));
     let task_stop = stop.clone();
     handle_li.push(spawn_local(async move {

@@ -76,7 +76,7 @@ async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown)
     cfg,
     instance,
     stop,
-    TikvOpener::new,
+    |engine| TikvOpener::new(engine).map_err(Error::Engine),
     EmbedClusterHook::new,
     RealModuleListener,
   )
@@ -104,7 +104,7 @@ where
   B: KvClient + 'static,
   S: CdcFeedSpi + CdcOpen<B> + 'static,
   G: GcPd + 'static,
-  O: Fn(Rc<EngineCtx<B>>) -> TikvOpener<B, S, G> + Clone + 'static,
+  O: Fn(Rc<EngineCtx<B>>) -> Result<TikvOpener<B, S, G>> + Clone + 'static,
   H: Fn(Rc<EngineCtx<B>>) -> EmbedClusterHook<B, S> + Clone + 'static,
   M: ModuleListener + Clone + 'static,
 {

@@ -61,7 +61,7 @@ fn daemon_binds_worker_li_and_drains_cleanly() -> TestResult {
         cfg,
         instance,
         trigger,
-        move |engine: Rc<support::MockEngine>| support::opener(engine, opener_cluster.clone()),
+        move |engine: Rc<support::MockEngine>| Ok(support::opener(engine, opener_cluster.clone())),
         support::hook,
         support::NoModuleListener,
       )
@@ -155,7 +155,7 @@ fn multicore_topology_aggregates_admin_metrics_and_drains() -> TestResult {
         cfg,
         instance,
         serve_stop,
-        move |engine: Rc<support::MockEngine>| support::opener(engine, opener_cluster.clone()),
+        move |engine: Rc<support::MockEngine>| Ok(support::opener(engine, opener_cluster.clone())),
         support::hook,
         support::NoModuleListener,
       )

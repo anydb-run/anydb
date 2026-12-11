@@ -59,7 +59,7 @@ fn catalog_rows_support_lease_style_compare_and_put() -> TestResult {
     let mut backend = engine.repl_backend_with::<MockCdcFeed, _>(
       tenant.tenant_id.get(),
       database.db_id.get(),
-      engine.sim_cluster().map(Rc::new),
+      Rc::new(engine.sim_cluster().expect("mock engine")),
     );
     assert_eq!(backend.keyspace_id(), engine.keyspace.id().get());
     assert_eq!(backend.cluster_id(), 7);

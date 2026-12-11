@@ -329,7 +329,7 @@ pub(crate) fn topology_until_with_plugin_set(
                 inv: Some(inv),
                 peer_db: peer_db_slot_li.get(local).and_then(|rx| rx.try_recv().ok()),
                 is_first: local == 0,
-                opener: |engine| TikvOpener::new(engine),
+                opener: |engine| TikvOpener::new(engine).map_err(Error::Engine),
                 hook: |engine| EmbedClusterHook::new(engine),
                 module: RealModuleListener,
               })

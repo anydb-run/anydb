@@ -34,7 +34,9 @@ pub use bootstrap::ListenerHandle;
 pub use generic::tls_acceptor;
 #[cfg(feature = "valkey")]
 pub use generic::valkey_server;
-pub use generic::{ModuleCoreCtx, ModuleListener, RealModuleListener, lease_core_id};
+pub use generic::{
+  ModuleCoreCtx, ModuleListener, RealModuleListener, cluster_node_id, lease_core_id,
+};
 #[cfg(feature = "oracle")]
 pub use generic::{spawn_placeholder_listener, spawn_placeholder_tls_listener};
 #[cfg(any(feature = "pg", feature = "valkey", feature = "mariadb"))]

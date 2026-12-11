@@ -539,8 +539,10 @@ where
   let usage_abort_tok = usage_abort.token();
   let stop_rx = input.stop.clone();
   spawn_local(async move {
+    // A closed sender is the normal graceful-stop signal of the stop bus, so
+    // the abort must fire without reporting a spurious warning.
     if let Err(err) = stop_rx.recv().await {
-      log::warn!("anydb: infra usage abort wait closed before shutdown: {err}");
+      log::debug!("anydb: infra usage abort wait closed before shutdown: {err}");
     }
     usage_abort.abort();
   });

@@ -161,7 +161,7 @@ fn generic_module_listener_and_pg_share_one_lifecycle() -> TestResult {
         cfg,
         instance,
         serve_stop,
-        move |engine: Rc<support::MockEngine>| support::opener(engine, opener_cluster.clone()),
+        move |engine: Rc<support::MockEngine>| Ok(support::opener(engine, opener_cluster.clone())),
         support::hook,
         server::RealModuleListener,
       )

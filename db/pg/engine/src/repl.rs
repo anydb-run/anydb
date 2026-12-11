@@ -68,8 +68,8 @@ fn into_change_batch(batch: CdcChangeBatch) -> ChangeBatch {
 
 /// Replication backend bound to one tenant and database.
 ///
-/// The GC source is a static generic with the production default, so a caller
-/// may inject any `GcPd` source without naming a concrete PD client.
+/// The GC source is a required static generic with the production default, so
+/// every slot always owns the control-plane source its safe points need.
 pub struct EmbedReplBackend<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: GcPd = PdClient>
 {
   backend: B,
@@ -78,7 +78,7 @@ pub struct EmbedReplBackend<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, 
   tenant_id: u64,
   db_id: u64,
   dir: Option<Rc<RefCell<TenantCatalog>>>,
-  gc: Option<Rc<G>>,
+  gc: Rc<G>,
   cdc: Rc<RefCell<Option<RuntimeCdcFeed<S>>>>,
   cdc_checkpoint: Rc<Cell<u64>>,
   last_tso: Rc<Cell<u64>>,
@@ -140,6 +140,77 @@ fn idle_batch(resolved_ts: u64) -> ChangeBatch {
   }
 }
 
+/// Lists every durable logical replication slot of one tenant and database.
+///
+/// Slot rows live in the catalog keyspace, so a session renders
+/// `pg_replication_slots` from the storage client alone and never needs a GC
+/// source for a read-only catalog view.
+///
+/// # Errors
+///
+/// Returns the timestamp, scan or slot decode failure.
+pub(crate) async fn scan_repl_slot_li<B: KvClient>(
+  client: &B,
+  tenant_id: u64,
+  db_id: u64,
+) -> Result<Vec<SlotState>> {
+  let begin = repl_slot_prefix(tenant_id, db_id);
+  let end = strinc(&begin).ok_or(Error::Corrupt("slot prefix"))?;
+  let ts = client.tso().await.map_err(backend)?;
+  let pair_li = client
+    .scan(ScanReq {
+      begin,
+      end,
+      limit: u32::MAX,
+      ts,
+      mode: ReadMode::Leader,
+      busy_threshold_ms: 0,
+      not_fill_cache: true,
+      request_source: "internal_catalog".into(),
+      budget: TimeoutBudget::empty(),
+      now: Instant::now(),
+    })
+    .await
+    .map_err(|err| Error::Backend(err.to_string()))?;
+  let mut slot_li = Vec::with_capacity(pair_li.len());
+  for (_, raw) in pair_li {
+    slot_li.push(SlotState::decode(&raw)?);
+  }
+  Ok(slot_li)
+}
+
+/// Read-only view of the logical replication slots of one tenant and database.
+///
+/// Slot inspection only scans catalog rows, so it must not pretend to own a GC
+/// control-plane source. A polling stream goes through [`EmbedReplBackend`],
+/// whose GC handle is mandatory.
+pub struct EmbedReplSlotView<B: KvClient = TiKvClient> {
+  backend: B,
+  tenant_id: u64,
+  db_id: u64,
+}
+
+impl<B: KvClient> EmbedReplSlotView<B> {
+  /// Builds one slot view over `backend`.
+  #[must_use]
+  pub const fn new(backend: B, tenant_id: u64, db_id: u64) -> Self {
+    Self {
+      backend,
+      tenant_id,
+      db_id,
+    }
+  }
+
+  /// Lists every durable logical replication slot of this tenant and database.
+  ///
+  /// # Errors
+  ///
+  /// Returns the timestamp, scan or slot decode failure.
+  pub async fn list_repl_slot_li(&self) -> Result<Vec<SlotState>> {
+    scan_repl_slot_li(&self.backend, self.tenant_id, self.db_id).await
+  }
+}
+
 /// A replication backend clones the per-core handles without duplicating the
 /// feed or its checkpoint, so two stream handles observe one pipeline.
 impl<B: KvClient, S: CdcFeedSpi, G: GcPd> Clone for EmbedReplBackend<B, S, G> {
@@ -151,7 +222,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> Clone for EmbedReplBackend<B, S, G> {
       tenant_id: self.tenant_id,
       db_id: self.db_id,
       dir: self.dir.clone(),
-      gc: self.gc.clone(),
+      gc: Rc::clone(&self.gc),
       cdc: Rc::clone(&self.cdc),
       cdc_checkpoint: Rc::clone(&self.cdc_checkpoint),
       last_tso: Rc::clone(&self.last_tso),
@@ -169,6 +240,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
     catalog: Rc<Catalog<B>>,
     tenant_id: u64,
     db_id: u64,
+    gc: Rc<G>,
   ) -> Self {
     Self {
       backend,
@@ -177,7 +249,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
       tenant_id,
       db_id,
       dir: None,
-      gc: None,
+      gc,
       cdc: Rc::new(RefCell::new(None)),
       cdc_checkpoint: Rc::new(Cell::new(0)),
       last_tso: Rc::new(Cell::new(0)),
@@ -191,31 +263,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
   ///
   /// Returns the timestamp, scan or slot decode failure.
   pub async fn list_repl_slot_li(&self) -> Result<Vec<SlotState>> {
-    let begin = repl_slot_prefix(self.tenant_id, self.db_id);
-    let end = strinc(&begin).ok_or(Error::Corrupt("slot prefix"))?;
-    let ts = self.current_tso().await?;
-    let pair_li = self
-      .catalog
-      .backend()
-      .scan(ScanReq {
-        begin,
-        end,
-        limit: u32::MAX,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: "internal_catalog".into(),
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-      })
-      .await
-      .map_err(|err| Error::Backend(err.to_string()))?;
-    let mut slot_li = Vec::with_capacity(pair_li.len());
-    for (_, raw) in pair_li {
-      slot_li.push(SlotState::decode(&raw)?);
-    }
-    Ok(slot_li)
+    scan_repl_slot_li(&self.backend, self.tenant_id, self.db_id).await
   }
 
   /// Keeps idle live replication streams alive by sleeping between empty CDC polls.
@@ -229,13 +277,6 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
   #[must_use]
   pub fn with_dir(mut self, dir: Rc<RefCell<TenantCatalog>>) -> Self {
     self.dir = Some(dir);
-    self
-  }
-
-  /// Attaches the GC control-plane source used for safe points.
-  #[must_use]
-  pub fn with_gc(mut self, gc: Option<Rc<G>>) -> Self {
-    self.gc = gc;
     self
   }
 
@@ -503,22 +544,14 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
     ttl: i64,
   ) -> Result<()> {
     let keyspace_id = self.keyspace.id().get();
-    let gc = self
-      .gc
-      .as_deref()
-      .ok_or_else(|| Error::Backend(String::from("no GC source for barrier")))?;
-    set_gc_barrier(gc, keyspace_id, service_id, safe_point, ttl)
+    set_gc_barrier(self.gc.as_ref(), keyspace_id, service_id, safe_point, ttl)
       .await
       .map_err(|err| Error::Backend(err.to_string()))
   }
 
   async fn delete_service_safe_point(&self, service_id: &str) -> Result<()> {
     let keyspace_id = self.keyspace.id().get();
-    let gc = self
-      .gc
-      .as_deref()
-      .ok_or_else(|| Error::Backend(String::from("no GC source for barrier")))?;
-    delete_gc_barrier(gc, keyspace_id, service_id)
+    delete_gc_barrier(self.gc.as_ref(), keyspace_id, service_id)
       .await
       .map_err(|err| Error::Backend(err.to_string()))
   }

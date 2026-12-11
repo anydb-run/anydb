@@ -9,11 +9,11 @@
 #[cfg(feature = "oracle")]
 use core::net::SocketAddr;
 use core::{cell::RefCell, future::Future};
-use std::{process, rc::Rc};
+use std::rc::Rc;
 
-use anydb::{RuntimeMetric, module_li};
+use anydb::{RuntimeMetric, module_li, runtime::unique_node_id};
 use anydb_base::EngineKind;
-use anydb_net::{CoreStat as ServerStat, Shutdown};
+use anydb_net::{CoreStat as ServerStat, PID_NODE_MASK, Shutdown};
 #[cfg(feature = "oracle")]
 use anydb_net::{ListenerCfg, NetListener};
 #[cfg(any(feature = "valkey", feature = "oracle"))]
@@ -132,10 +132,23 @@ const LEASE_SLOT_CNT: u32 = 4;
 
 /// Cluster node identifier stamped into durable quota slices.
 ///
-/// An explicit `node_id` wins. Otherwise a process-wide non-zero value keeps
-/// independent compute nodes from silently sharing the default identity.
-pub(super) fn cluster_node_id(cfg: &DaemonCfg) -> u32 {
-  cfg.engine.node_id.unwrap_or_else(|| process::id().max(1))
+/// An explicit `node_id` wins but must stay inside the twelve-bit pid node
+/// field, so a misconfigured daemon fails at boot instead of colliding on a
+/// truncated identity. Without an explicit value one CSPRNG id is sampled,
+/// which keeps independent containers from all resolving to the same pid.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when the configured id falls outside
+/// `1..=PID_NODE_MASK`, or the runtime failure of the random sampler.
+pub fn cluster_node_id(cfg: &DaemonCfg) -> Result<u32> {
+  match cfg.engine.node_id {
+    Some(node_id) if (1..=PID_NODE_MASK).contains(&node_id) => Ok(node_id),
+    Some(node_id) => Err(Error::Invalid(format!(
+      "node-id {node_id} must be inside 1..={PID_NODE_MASK}"
+    ))),
+    None => Ok(unique_node_id()?),
+  }
 }
 
 /// Encodes one worker core and engine into a process-unique lease slot.
@@ -379,6 +392,9 @@ async fn serve_core(
 /// Valkey runtime are initialized once and released when the call returns.
 pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
   let boot = ServerBootstrap::new(&cfg, stop.clone(), Rc::new(RuntimeMetric::new()));
+  // Resolve the node identity once so the admin snapshot and every worker core
+  // publish and stamp the same id instead of sampling one per core.
+  let node_id = cluster_node_id(&cfg)?;
   // The standalone topology owns its billing plane: the producer is installed
   // on the shared scope before any worker starts, and the admin endpoint mounts
   // the rollup draining it.
@@ -392,7 +408,7 @@ pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
   boot.spawn_admin(
     cfg.admin_listen,
     AdminState::new(
-      boot.snapshot(cfg.engine.node_id.unwrap_or(0), 0),
+      boot.snapshot(node_id, 0),
       Some(Rc::clone(boot.metric())),
       Some(Rc::clone(boot.stat_li())),
       None,
@@ -400,7 +416,6 @@ pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
     ),
   );
   let failure = boot.failure_handle();
-  let node_id = cluster_node_id(&cfg);
   let stat_li = Rc::clone(boot.stat_li());
   let mut handle_li = Vec::with_capacity(boot.worker_cnt());
   for core_idx in 0..boot.worker_cnt() {
@@ -436,6 +451,9 @@ pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
 /// engine listeners until `stop_rx` closes or a signal hits.
 pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> Result<()> {
   let worker_cnt = cfg.engine.worker_core_cnt.max(1);
+  // Resolve the node identity once so the admin snapshot and every worker core
+  // stamp the same id instead of sampling one per core.
+  let node_id = cluster_node_id(&cfg)?;
   let (stop_tx_li, stop_rx_li) = stop_bus(worker_cnt);
   let stop_tx_share = stop_tx_li.clone();
   // Every worker publishes its own runtime metrics to the core that owns the
@@ -448,7 +466,11 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
   #[cfg(feature = "valkey")]
   let (usage_recv_tx, usage_recv_rx) = mpmc::bounded_async::<UsageReceiver>(1);
   #[cfg(feature = "valkey")]
-  let _ = usage_recv_tx.try_send(usage_receiver);
+  usage_recv_tx.try_send(usage_receiver).map_err(|_| {
+    Error::Server(String::from(
+      "usage receiver was not routed to the admin core",
+    ))
+  })?;
   let place = if cfg.engine.pin_cpu_li.is_empty() {
     Placement::Auto
   } else {
@@ -487,7 +509,7 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
           AdminState::new(
             // The admin core renders the reports published by every worker,
             // so it needs neither a private metric nor a private stat list.
-            boot.snapshot(worker_cfg.engine.node_id.unwrap_or(0), 0),
+            boot.snapshot(node_id, 0),
             None,
             None,
             Some(stat_rx),
@@ -510,7 +532,7 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
       let result = serve_core(
         &worker_cfg,
         &scope,
-        cluster_node_id(&worker_cfg),
+        node_id,
         u32::try_from(ctx.core_idx).unwrap_or(0),
         &stop,
         boot.stat_li(),

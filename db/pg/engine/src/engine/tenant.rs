@@ -1,6 +1,7 @@
 //! Tenant, role, database and usage administration.
 
 use super::*;
+use crate::repl::EmbedReplSlotView;
 
 impl<B: KvClient> EngineCtx<B> {
   /// Records a compacted billing usage slice into the per-core committed map.
@@ -25,21 +26,14 @@ impl<B: KvClient> EngineCtx<B> {
       .unwrap_or_default()
   }
 
-  /// Opens a logical replication backend bound to `tenant_id` and `db_id`.
+  /// Opens a read-only view of the logical replication slots of one database.
   ///
-  /// The handle serves slot inspection only; a caller that polls the feed uses
-  /// [`Self::repl_backend_with`] and selects its feed body explicitly.
+  /// Slot inspection only reads catalog rows, so it never depends on this
+  /// core's GC source; a polling stream uses [`Self::repl_backend_with`] and
+  /// selects its feed body and GC source explicitly.
   #[must_use]
-  pub fn repl_backend(&self, tenant_id: u64, db_id: u64) -> EmbedReplBackend<B> {
-    EmbedReplBackend::new(
-      self.backend.clone(),
-      self.keyspace.clone(),
-      Rc::clone(&self.catalog),
-      tenant_id,
-      db_id,
-    )
-    .with_dir(Rc::clone(&self.dir))
-    .with_gc(self.gc.clone())
+  pub fn repl_backend(&self, tenant_id: u64, db_id: u64) -> EmbedReplSlotView<B> {
+    EmbedReplSlotView::new(self.backend.clone(), tenant_id, db_id)
   }
 
   /// Materializes a binder catalog snapshot for `(tenant_id, db_id)`.

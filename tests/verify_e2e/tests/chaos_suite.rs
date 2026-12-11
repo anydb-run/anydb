@@ -538,9 +538,9 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
         engine.catalog.clone(),
         tenant.tenant_id.get(),
         database.db_id.get(),
+        Rc::new(cluster.clone()),
       )
-      .with_dir(Rc::clone(&engine.dir))
-      .with_gc(Some(Rc::new(cluster.clone())));
+      .with_dir(Rc::clone(&engine.dir));
     let repl_cfg = ReplConfig::new(tenant.tenant_id, database.db_id, "acme_db");
     let mut service = PgReplService::new(backend, repl_cfg);
     service
