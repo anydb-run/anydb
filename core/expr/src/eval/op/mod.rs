@@ -14,6 +14,7 @@ mod temporal;
 pub(crate) use arith::*;
 pub(crate) use cast::*;
 pub(crate) use cmp::*;
+pub use cmp::{row_cmp_equal, row_cmp_step};
 pub(crate) use common::*;
 pub(crate) use interval::*;
 pub(crate) use temporal::*;

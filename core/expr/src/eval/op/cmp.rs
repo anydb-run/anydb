@@ -29,6 +29,34 @@ pub(crate) fn value_equal<'a>(
   }
 }
 
+/// Compares one column pair of a lexicographic row comparison.
+///
+/// Returns `None` while both values are equal and the caller must continue
+/// with the next column, `Some(NULL)` when this column decides the comparison
+/// as unknown, or `Some(Bool)` when the column decides the whole comparison.
+/// Callers evaluate one pair at a time so a volatile operand runs at most
+/// once and later columns are skipped once an earlier column differs.
+pub fn row_cmp_step<'a>(
+  op: BinaryOp,
+  left: Datum<'a>,
+  right: Datum<'a>,
+) -> Result<Option<Datum<'a>>> {
+  if left.is_null() || right.is_null() {
+    return Ok(Some(Datum::Null));
+  }
+  match compare_datum(left, right)? {
+    Ordering::Equal => Ok(None),
+    Ordering::Less => Ok(Some(Datum::Bool(matches!(op, BinaryOp::Lt | BinaryOp::Le)))),
+    Ordering::Greater => Ok(Some(Datum::Bool(matches!(op, BinaryOp::Gt | BinaryOp::Ge)))),
+  }
+}
+
+/// Result of a row comparison whose columns all compared equal.
+#[inline]
+pub const fn row_cmp_equal(op: BinaryOp) -> bool {
+  matches!(op, BinaryOp::Le | BinaryOp::Ge)
+}
+
 /// Compares two non-null values.
 pub(crate) fn compare_datum(left: Datum<'_>, right: Datum<'_>) -> Result<Ordering> {
   if is_numeric(left) && is_numeric(right) {

@@ -39,6 +39,7 @@ mod vector;
 pub(crate) mod zone;
 
 pub(crate) use op::type_name;
+pub use op::{row_cmp_equal, row_cmp_step};
 pub(crate) use regex_cache::CompiledRegex;
 pub use regex_cache::RegexStore;
 pub use row::eval_row;

@@ -1,0 +1,283 @@
+//! Ordered row comparison evaluates each operand at most once.
+
+#[path = "support/pl_sql.rs"]
+mod pl_sql;
+mod support;
+
+use std::rc::Rc;
+
+use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, PgTenantAuth};
+use anydb_runtime::AnyDbConfig;
+use hio::MockRuntime;
+use hio_sync::AbortSource;
+use pl_sql::{cell_str, exec_all, exec_err};
+
+type TestResult = Result<(), String>;
+
+async fn login(
+  auth: &PgTenantAuth<MockTiKvClient>,
+  tenant: &str,
+  role: &str,
+  db: &str,
+) -> Result<anydb_engine_spi::SessionIdentity, String> {
+  let abort = AbortSource::new();
+  let req = EngineLoginReq {
+    engine: EngineKind::Pg,
+    role_name: role,
+    database_name: db,
+    tenant_hint: Some(tenant),
+    sni_host: None,
+    is_tls: false,
+    default_tenant: Some(tenant),
+  };
+  auth
+    .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
+    .await
+    .map(|lookup| lookup.identity)
+    .map_err(|err| format!("{err:?}"))
+}
+
+async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
+  engine
+    .seed("row_cmp", "main_db", "admin", TimeoutCeiling::default())
+    .await
+    .map_err(|e| e.to_string())?;
+  let auth =
+    PgTenantAuth::new(Rc::clone(&engine), 0, Some("row_cmp")).map_err(|e| e.to_string())?;
+  let admin = login(&auth, "row_cmp", "admin", "main_db").await?;
+  Ok(EmbedSqlSession::new(engine, admin))
+}
+
+#[test]
+fn volatile_row_operand_runs_once_in_the_deciding_column() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut session = build().await?;
+    exec_all(&mut session, "CREATE SEQUENCE rc_decide;").await?;
+    // `nextval` is the leading column and decides the order, so the whole
+    // comparison must consume exactly one sequence value.
+    assert_eq!(
+      cell_str(&mut session, "SELECT (nextval('rc_decide'), 10) < (2, 0)")
+        .await?
+        .as_deref(),
+      Some("t")
+    );
+    assert_eq!(
+      cell_str(&mut session, "SELECT nextval('rc_decide')")
+        .await?
+        .as_deref(),
+      Some("2")
+    );
+    // A volatile right operand is also evaluated once.
+    assert_eq!(
+      cell_str(&mut session, "SELECT (2, 9) < (nextval('rc_decide'), 10)")
+        .await?
+        .as_deref(),
+      Some("t")
+    );
+    assert_eq!(
+      cell_str(&mut session, "SELECT nextval('rc_decide')")
+        .await?
+        .as_deref(),
+      Some("4")
+    );
+    // Both rows carry one volatile operand; each side runs once.
+    assert_eq!(
+      cell_str(
+        &mut session,
+        "SELECT (nextval('rc_decide'), 1) < (nextval('rc_decide'), 2)"
+      )
+      .await?
+      .as_deref(),
+      Some("t")
+    );
+    assert_eq!(
+      cell_str(&mut session, "SELECT nextval('rc_decide')")
+        .await?
+        .as_deref(),
+      Some("7")
+    );
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn volatile_row_operand_runs_once_in_a_non_deciding_column() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut session = build().await?;
+    exec_all(&mut session, "CREATE SEQUENCE rc_second;").await?;
+    // The second column decides, and its volatile operand still runs once.
+    assert_eq!(
+      cell_str(&mut session, "SELECT (1, nextval('rc_second')) <= (1, 20)")
+        .await?
+        .as_deref(),
+      Some("t")
+    );
+    assert_eq!(
+      cell_str(&mut session, "SELECT nextval('rc_second')")
+        .await?
+        .as_deref(),
+      Some("2")
+    );
+    assert_eq!(
+      cell_str(&mut session, "SELECT (1, nextval('rc_second')) < (1, 0)")
+        .await?
+        .as_deref(),
+      Some("f")
+    );
+    assert_eq!(
+      cell_str(&mut session, "SELECT nextval('rc_second')")
+        .await?
+        .as_deref(),
+      Some("4")
+    );
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn row_comparison_keeps_ordering_and_null_behavior() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut session = build().await?;
+    for (query, want) in [
+      ("SELECT (1, 2) < (1, 3)", Some("t")),
+      ("SELECT (1, 3) < (1, 2)", Some("f")),
+      ("SELECT (1, 2) <= (1, 2)", Some("t")),
+      ("SELECT (1, 2) < (1, 2)", Some("f")),
+      ("SELECT (1, 2) >= (1, 2)", Some("t")),
+      ("SELECT (1, 2) > (1, 2)", Some("f")),
+      ("SELECT (2, 0) < (1, 9)", Some("f")),
+      ("SELECT (1, NULL) < (2, 0)", Some("t")),
+      ("SELECT (1, NULL) < (1, 0)", None),
+      ("SELECT (NULL, 1) < (2, 0)", None),
+      ("SELECT ((1, 2), 3) < ((1, 2), 4)", Some("t")),
+      ("SELECT ((1, 2), 3) < ((1, 3), 0)", Some("t")),
+    ] {
+      assert_eq!(
+        cell_str(&mut session, query).await?.as_deref(),
+        want,
+        "row comparison result for {query}"
+      );
+    }
+    assert_eq!(
+      exec_err(&mut session, "SELECT (1, 2) < (1, 2, 3)").await?,
+      "42804"
+    );
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn row_comparison_filters_table_row() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut session = build().await?;
+    exec_all(
+      &mut session,
+      "CREATE TABLE rc_t (a int4, b int4);\
+       INSERT INTO rc_t VALUES (1, 2), (1, 3), (2, 0);\
+       INSERT INTO rc_t VALUES (1, NULL);",
+    )
+    .await?;
+    for (query, want) in [
+      ("SELECT count(*) FROM rc_t WHERE (a, b) < (2, 0)", "3"),
+      ("SELECT count(*) FROM rc_t WHERE (a, b) >= (1, 3)", "2"),
+      ("SELECT count(*) FROM rc_t WHERE (a, b) < (1, 0)", "0"),
+    ] {
+      assert_eq!(
+        cell_str(&mut session, query).await?.as_deref(),
+        Some(want),
+        "row comparison count for {query}"
+      );
+    }
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn later_row_column_is_skipped_after_a_decision() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut session = build().await?;
+    exec_all(&mut session, "CREATE SEQUENCE rc_lazy;").await?;
+    // The first column decides, so the later volatile operand never runs.
+    assert_eq!(
+      cell_str(&mut session, "SELECT (1, nextval('rc_lazy')) < (2, 0)")
+        .await?
+        .as_deref(),
+      Some("t")
+    );
+    assert_eq!(
+      cell_str(&mut session, "SELECT nextval('rc_lazy')")
+        .await?
+        .as_deref(),
+      Some("1")
+    );
+    // The first column ties, so the later operand runs exactly once.
+    assert_eq!(
+      cell_str(&mut session, "SELECT (2, nextval('rc_lazy')) < (2, 0)")
+        .await?
+        .as_deref(),
+      Some("f")
+    );
+    assert_eq!(
+      cell_str(&mut session, "SELECT nextval('rc_lazy')")
+        .await?
+        .as_deref(),
+      Some("3")
+    );
+    // A skipped later column also hides its error.
+    assert_eq!(
+      cell_str(&mut session, "SELECT (1, 1 / 0) < (2, 0)")
+        .await?
+        .as_deref(),
+      Some("t")
+    );
+    assert_eq!(
+      exec_err(&mut session, "SELECT (2, 1 / 0) < (2, 0)").await?,
+      "22012"
+    );
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn random_row_operand_is_accepted_and_comparable() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut session = build().await?;
+    // `random()` lies in `[0, 1)`, so these results are deterministic even
+    // though the operand is volatile.
+    assert_eq!(
+      cell_str(&mut session, "SELECT (random(), 1) < (2, 0)")
+        .await?
+        .as_deref(),
+      Some("t")
+    );
+    assert_eq!(
+      cell_str(&mut session, "SELECT (random(), 1) < (0, 0)")
+        .await?
+        .as_deref(),
+      Some("f")
+    );
+    assert_eq!(
+      cell_str(&mut session, "SELECT (1, random()) <= (1, 1.0)")
+        .await?
+        .as_deref(),
+      Some("t")
+    );
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}

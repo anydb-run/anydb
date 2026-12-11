@@ -1,3 +1,5 @@
+use anydb_expr::{row_cmp_equal, row_cmp_step};
+
 fn eval_node_sys<'a, P: SysViewHostSpi>(
   plan: &'a PlanRef<'a>,
   expr: ExprId,
@@ -196,6 +198,29 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
       let left_val = eval_node_sys(plan, *left, col_li, lane, env, sys_flag_li)?;
       let right_val = eval_node_sys(plan, *right, col_li, lane, env, sys_flag_li)?;
       eval_synth_node(node.clone(), &[left_val, right_val], env)
+    }
+    ExprNode::FuncCall { id, arg_li } if id.row_cmp_op().is_some() => {
+      let op = id
+        .row_cmp_op()
+        .ok_or(Error::Invalid("row comparison operator"))?;
+      let pair_li = ir
+        .arg_slice(arg_li.clone())
+        .ok_or(Error::Invalid("row comparison range out of bounds"))?;
+      if pair_li.is_empty() || pair_li.len() % 2 != 0 {
+        return Err(Error::Invalid("row comparison requires operand pairs"));
+      }
+      // Evaluate one column pair at a time so a volatile operand runs at most
+      // once and an earlier difference skips the remaining columns.
+      for pair in pair_li.as_chunks::<2>().0 {
+        let left = eval_node_sys(plan, pair[0], col_li, lane, env, sys_flag_li)?;
+        let right = eval_node_sys(plan, pair[1], col_li, lane, env, sys_flag_li)?;
+        if let Some(value) =
+          row_cmp_step(op, left.as_datum(), right.as_datum()).map_err(Error::Expr)?
+        {
+          return Ok(OwnedDatum::from(value));
+        }
+      }
+      Ok(OwnedDatum::Bool(row_cmp_equal(op)))
     }
     ExprNode::FuncCall { arg_li, .. } => {
       let arg_id_li = ir
