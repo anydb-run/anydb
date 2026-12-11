@@ -16,7 +16,7 @@ use std::rc::Rc;
 use anydb_base::TenantId;
 use anydb_cdc::{WatchEvent, WatchKind};
 use anydb_kv::KvClient;
-use hio::{IoResult, RemoteWake, select};
+use hio::{IoResult, RemoteWake, rt::tuning::CoreState, select};
 use hio_buf::LocalBufMut;
 use hio_mesh::{CoreWakeGate, MpscInbox, MpscPush};
 use hio_sync::Notify;
@@ -88,13 +88,23 @@ impl PubSubInbox {
     }
   }
 
-  /// Attaches the sleep gate of the owning core.
+  /// Attaches a standalone sleep gate of the owning core.
   ///
   /// The wake function is invoked only while the owner core is parked, so a
   /// running core never pays a system call for a cross-core push.
   #[must_use]
-  pub fn with_remote(mut self, wake: fn() -> IoResult<()>) -> Self {
-    self.remote = Some(CoreWakeGate::new(RemoteWakeFn(wake)));
+  pub fn with_remote(self, wake: fn() -> IoResult<()>) -> Self {
+    self.with_remote_state(wake, CoreState::new())
+  }
+
+  /// Attaches a sleep gate that drives an existing executor [`CoreState`].
+  ///
+  /// The gate and the executor must share one state; a private second state
+  /// never observes `CORE_SLEEPING`, so a parked core would miss every remote
+  /// wake.
+  #[must_use]
+  pub fn with_remote_state(mut self, wake: fn() -> IoResult<()>, core_state: CoreState) -> Self {
+    self.remote = Some(CoreWakeGate::new_with_state(RemoteWakeFn(wake), core_state));
     self
   }
 
@@ -114,6 +124,32 @@ impl PubSubInbox {
     PubSubPushHandle {
       push: self.inbox.producer(),
       remote: self.remote.as_ref(),
+    }
+  }
+
+  /// Whether the inbox holds a queued or in-flight message.
+  #[inline]
+  #[must_use]
+  pub fn has_pending(&self) -> bool {
+    self.inbox.has_pending()
+  }
+
+  /// Arms the owning core for sleep and rechecks the inbox under a full barrier.
+  ///
+  /// Returns `true` when the core may park; the caller must then call
+  /// [`Self::finish_sleep`] after the park returns.
+  pub fn prepare_sleep(&self, has_pending: impl FnOnce() -> bool) -> bool {
+    match &self.remote {
+      Some(remote) => remote.prepare_sleep(has_pending),
+      None => !has_pending(),
+    }
+  }
+
+  /// Restores the running state after a parked core wakes up.
+  #[inline]
+  pub fn finish_sleep(&self) {
+    if let Some(remote) = &self.remote {
+      remote.finish_sleep();
     }
   }
 
@@ -189,6 +225,7 @@ impl SubIndex {
 pub(crate) struct PubSubHub {
   tenant: HashMap<TenantId, SubIndex>,
   peer_li: Vec<Rc<PubSubInbox>>,
+  remote_peer_li: Vec<PubSubPushHandle<'static>>,
 }
 
 impl PubSubHub {
@@ -198,6 +235,7 @@ impl PubSubHub {
     Self {
       tenant: HashMap::new(),
       peer_li: Vec::new(),
+      remote_peer_li: Vec::new(),
     }
   }
 
@@ -255,6 +293,11 @@ impl PubSubHub {
     }
   }
 
+  /// Registers one thread-safe producer handle of a remote worker core.
+  pub(crate) fn add_remote_peer(&mut self, peer: PubSubPushHandle<'static>) {
+    self.remote_peer_li.push(peer);
+  }
+
   /// Publishes one message to the local tenant and every peer core.
   pub(crate) fn publish(
     &mut self,
@@ -271,6 +314,9 @@ impl PubSubHub {
       payload: payload.to_vec(),
     };
     for peer in &self.peer_li {
+      peer.push(message.clone());
+    }
+    for peer in &self.remote_peer_li {
       peer.push(message.clone());
     }
     local
@@ -422,6 +468,15 @@ fn matching_name_li(
 }
 
 impl<B: KvClient + 'static> ValkeyServer<B> {
+  /// Registers one remote worker core as a target of published messages.
+  ///
+  /// The handle is produced by the remote core's inbox and stays valid for the
+  /// process lifetime, so a publisher on this core copies each message into the
+  /// remote inbox and wakes the parked target through its sleep gate.
+  pub fn add_remote_peer(&self, peer: PubSubPushHandle<'static>) {
+    self.pubsub.borrow_mut().add_remote_peer(peer);
+  }
+
   /// Links two worker cores so they exchange published messages.
   pub fn link_mesh(&self, other: &Self) {
     if Rc::ptr_eq(&self.mesh_in, &other.mesh_in) {
