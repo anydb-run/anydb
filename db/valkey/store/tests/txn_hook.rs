@@ -6,7 +6,10 @@ use std::cell::RefCell;
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::TiKvTxn;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_valkey_store::{Error, Expire, KeyValue, SetCfg, TxnHook, ValkeyKeyspace, ValkeyStore};
+use anydb_valkey_store::{
+  Error, Expire, GcDrain, GcTask, KeyValue, NoHook, STRING_CHUNK_BYTES, SetCfg, TxnHook,
+  ValkeyKeyspace, ValkeyStore, decode_meta, meta_key,
+};
 use hio::MockRuntime;
 
 thread_local! {
@@ -36,6 +39,25 @@ fn store() -> ValkeyStore<MockTiKvClient> {
 
 /// Hook that rejects every transaction before its commit.
 struct FailHook;
+
+/// Hook whose transaction commits and whose post-commit flush then fails.
+struct FlushFailHook;
+
+impl TxnHook<MockTiKvClient> for FlushFailHook {
+  type Error = Error;
+
+  async fn attach<'a>(
+    &'a self,
+    _txn: &'a mut TiKvTxn<MockTiKvClient>,
+    _key_li: &'a [&'a [u8]],
+  ) -> Result<Vec<Box<str>>, Error> {
+    Ok(vec![Box::from("vec")])
+  }
+
+  async fn after_commit<'a>(&'a self, _name_li: &'a [Box<str>]) -> Result<(), Error> {
+    Err(Error::BadOption)
+  }
+}
 
 impl TxnHook<MockTiKvClient> for FailHook {
   type Error = Error;
@@ -104,14 +126,26 @@ impl TxnHook<MockTiKvClient> for KeyRecordHook {
   }
 }
 
+fn store_in(
+  cluster: &MockCluster,
+  keyspace: &ValkeyKeyspace,
+  db_id: DatabaseId,
+) -> ValkeyStore<MockTiKvClient> {
+  let client = MockTiKvClient::new(cluster.clone(), keyspace.codec().clone());
+  ValkeyStore::new(client, keyspace.clone(), TenantId::new(1), db_id)
+    .unwrap()
+    .with_clock(copy_now)
+}
+
+fn raw_value(cluster: &MockCluster, keyspace: &ValkeyKeyspace, logical: &[u8]) -> Option<Vec<u8>> {
+  cluster.get_value(&keyspace.pack(logical), cluster.tso_one())
+}
+
 fn copy_store() -> ValkeyStore<MockTiKvClient> {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
-  let client = MockTiKvClient::new(cluster, codec);
-  ValkeyStore::new(client, keyspace, TenantId::new(1), DatabaseId::new(2))
-    .unwrap()
-    .with_clock(copy_now)
+  store_in(&cluster, &keyspace, DatabaseId::new(2))
 }
 
 #[test]
@@ -187,5 +221,103 @@ fn hook_failure_aborts_a_delete_before_it_commits() {
     block_on(store.get(b"doc:1")).unwrap(),
     Some(b"value".to_vec()),
     "a rejected hook must keep the container alive"
+  );
+}
+
+#[test]
+fn copy_after_commit_failure_keeps_the_committed_version() {
+  let store = copy_store();
+  let big = vec![b'z'; STRING_CHUNK_BYTES + 8];
+  block_on(store.set(b"src", &big, SetCfg::default())).unwrap();
+
+  let res: Result<bool, Error> =
+    block_on(store.copy_with_hook(b"src", b"dst", false, &FlushFailHook));
+  assert!(matches!(res, Err(Error::BadOption)));
+  assert_eq!(
+    block_on(store.get(b"dst")).unwrap(),
+    Some(big.clone()),
+    "a post-commit hook failure must not hide the committed copy"
+  );
+  assert_eq!(
+    block_on(store.drain_gc(8)).unwrap(),
+    GcDrain::default(),
+    "a committed destination version must never reach the GC queue"
+  );
+  assert_eq!(block_on(store.get(b"dst")).unwrap(), Some(big));
+}
+
+#[test]
+fn copy_to_db_after_commit_failure_keeps_the_committed_version() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let src = store_in(&cluster, &keyspace, DatabaseId::new(2));
+  let dst_db = DatabaseId::new(3);
+  let dst = store_in(&cluster, &keyspace, dst_db);
+  let big = vec![b'z'; STRING_CHUNK_BYTES + 8];
+  block_on(src.set(b"src", &big, SetCfg::default())).unwrap();
+
+  let res: Result<bool, Error> =
+    block_on(src.copy_to_db_with_hook(b"src", dst_db, b"dst", false, &FlushFailHook));
+  assert!(matches!(res, Err(Error::BadOption)));
+  assert_eq!(
+    block_on(dst.get(b"dst")).unwrap(),
+    Some(big.clone()),
+    "a post-commit hook failure must not hide the committed copy"
+  );
+  assert_eq!(
+    block_on(dst.drain_gc(8)).unwrap(),
+    GcDrain::default(),
+    "a committed destination version must never reach the GC queue"
+  );
+  assert_eq!(block_on(dst.get(b"dst")).unwrap(), Some(big));
+}
+
+#[test]
+fn copy_inline_source_reclaims_an_expired_external_destination() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let store = store_in(&cluster, &keyspace, DatabaseId::new(2));
+  let tenant = TenantId::new(1);
+  let db_id = DatabaseId::new(2);
+
+  COPY_NOW.with(|now| now.set(1_000));
+  let big = vec![b'z'; STRING_CHUNK_BYTES + 8];
+  block_on(store.set(
+    b"dst",
+    &big,
+    SetCfg {
+      expire: Some(Expire::Px(10)),
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  let old = decode_meta(&raw_value(&cluster, &keyspace, &meta_key(tenant, db_id, b"dst")).unwrap())
+    .unwrap();
+  assert!(old.owns_external_rows());
+
+  // Advancing past the deadline leaves only the external rows of the old
+  // destination reachable, and those rows need a GC task of their own.
+  COPY_NOW.with(|now| now.set(2_000));
+  block_on(store.set(b"src", b"inline", SetCfg::default())).unwrap();
+
+  let res: Result<bool, Error> = block_on(store.copy_with_hook(b"src", b"dst", false, &NoHook));
+  assert!(res.unwrap());
+  assert_eq!(
+    block_on(store.get(b"dst")).unwrap(),
+    Some(b"inline".to_vec())
+  );
+
+  let task = GcTask::new(tenant, db_id, old.version, 0);
+  assert!(
+    raw_value(&cluster, &keyspace, &task.key()).is_some(),
+    "the expired external destination version must be queued for GC"
+  );
+  assert_eq!(block_on(store.drain_gc(8)).unwrap().task_cnt, 1);
+  assert!(raw_value(&cluster, &keyspace, &task.key()).is_none());
+  assert_eq!(
+    block_on(store.get(b"dst")).unwrap(),
+    Some(b"inline".to_vec())
   );
 }
