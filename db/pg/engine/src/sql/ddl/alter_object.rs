@@ -413,6 +413,7 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
   };
   require_schema_id_owner(engine, auth, schema_id, &name)?;
   let previous_owned_by = entry.owned_by;
+  let previous_binds_column_auto_id = entry.binds_column_auto_id;
   let mut restart = None;
   for &action_id in arena.list_slice(def.action_li) {
     let Node::AlterAction(action) = arena.node(action_id) else {
@@ -461,6 +462,14 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
     entry.current_val = value;
     entry.called = false;
   }
+  let owned_changed = entry.owned_by != previous_owned_by;
+  // Rebinding a native `SERIAL`/identity sequence to another table or column,
+  // or detaching it with `OWNED BY NONE`, severs the shared column watermark:
+  // the sequence must allocate on its own `(0, pg_oid)` key and never rebase
+  // the new owner's counter.
+  if owned_changed {
+    entry.binds_column_auto_id = false;
+  }
   // Persist the updated options before mutating in-memory sequence state.
   catalog_store::persist_sequence_row(&engine.catalog, auth.tenant_id, auth.db_id, &entry, budget)
     .await
@@ -469,15 +478,15 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
     .dir
     .borrow_mut()
     .insert_sequence(auth.tenant_id, auth.db_id, entry.clone());
-  let owned_changed = entry.owned_by != previous_owned_by;
-  // Only a sequence created for a `SERIAL`/identity column shares the durable
-  // column watermark, so only its ownership change moves the allocation key.
-  // An independent sequence attached through `OWNED BY` keeps its own
-  // `(0, pg_oid)` key and must never rewind the owning column's counter. A
-  // fresh, never-advanced sequence needs no rebase at all: an absent watermark
-  // already starts at the declared minimum.
+  // Only a sequence that still binds the column allocator shares the durable
+  // column watermark, so only a rebind from such a sequence moves the cursor.
+  // Once detached it resumes on its own `(0, pg_oid)` key, extending the
+  // original cursor there instead of the new owner's counter. An independent
+  // sequence attached through `OWNED BY` keeps its own key and must never
+  // rewind the owning column. A fresh, never-advanced sequence needs no rebase
+  // at all: an absent watermark already starts at the declared minimum.
   let need_rebase = restart.is_some()
-    || (owned_changed && entry.binds_column_auto_id && (entry.called || entry.current_val != 0));
+    || (owned_changed && previous_binds_column_auto_id && (entry.called || entry.current_val != 0));
   if need_rebase {
     let (key, kind) = engine
       .sequence_auto_key(
