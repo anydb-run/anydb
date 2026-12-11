@@ -278,13 +278,23 @@ where
         let (mut ty, elem_type, serial, enum_type_oid, typmod) = match arena.node(column.type_name)
         {
           Node::Type(type_name) => {
-            let (ty, elem, serial) = column_type(arena, type_name, Some(plugin_reg));
             let enum_type_oid = if type_name.builtin.is_none() {
               let part_li = node_list_part_li(arena, type_name.name);
               let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
               enum_oid(&ref_li)
             } else {
               None
+            };
+            // A catalog enum stores its labels as text; resolving it through
+            // the static map would reject a perfectly valid user type.
+            let (ty, elem, serial) = if enum_type_oid.is_some() {
+              if type_name.array_dim > 0 {
+                (SqlType::AnyArray, Some(SqlType::Text), false)
+              } else {
+                (SqlType::Text, None, false)
+              }
+            } else {
+              column_type(arena, type_name, Some(plugin_reg))?
             };
             (
               ty,
@@ -557,10 +567,18 @@ where
 pub(super) fn bit_typmod(arena: &AstArena<'_>, type_name: &TypeName) -> PgResult<i32> {
   // A schema-qualified name such as `pg_catalog.bit` leaves `builtin` unset,
   // so fall back to the rendered name before deciding the type's family.
-  let ty = type_name.builtin.unwrap_or_else(|| {
-    let raw = node_list_name(arena, type_name.name).unwrap_or_default();
-    resolve_type_and_elem(&raw).0
-  });
+  let ty = match type_name.builtin {
+    Some(ty) => ty,
+    None => {
+      let raw = node_list_name(arena, type_name.name).unwrap_or_default();
+      // A user-defined or serial type is never `bit`/`varbit`, so an unknown
+      // name simply carries no type modifier.
+      let Some((ty, _)) = resolve_exact_type_and_elem(&raw) else {
+        return Ok(-1);
+      };
+      ty
+    }
+  };
   if !matches!(ty, SqlType::Bit | SqlType::VarBit) {
     return Ok(-1);
   }

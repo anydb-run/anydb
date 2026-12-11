@@ -326,8 +326,12 @@ fn grant_target_exists<B: KvClient>(
     DdlObject::Sequence => dir
       .sequence_li(auth.tenant_id, auth.db_id)
       .any(|entry| entry.meta.name.as_str().eq_ignore_ascii_case(name)),
-    DdlObject::View => dir.view(auth.tenant_id, auth.db_id, name).is_some(),
-    DdlObject::Type => dir.enum_by_name(auth.tenant_id, auth.db_id, name).is_some(),
+    DdlObject::View => dir
+      .view_li(auth.tenant_id, auth.db_id)
+      .any(|entry| entry.meta.name.as_str().eq_ignore_ascii_case(name)),
+    DdlObject::Type => dir
+      .enum_li(auth.tenant_id, auth.db_id)
+      .any(|entry| entry.name.as_str().eq_ignore_ascii_case(name)),
     DdlObject::Schema => false,
   }
 }

@@ -30,15 +30,19 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 
   /// Applies every plugin undo operation after `mark`.
-  pub(super) async fn rollback_plugin_to(&mut self, mark: usize, budget: TimeoutBudget) {
+  pub(super) async fn rollback_plugin_to(
+    &mut self,
+    mark: usize,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
     let Some(state_rc) = self.plugin_txn.as_ref().map(Rc::clone) else {
-      return;
+      return Ok(());
     };
     let (scope, undo_li) = {
       let mut state = state_rc.borrow_mut();
       (state.scope(), state.rollback_to(mark))
     };
-    revert_plugin_undo(&self.engine, scope, undo_li, budget).await;
+    revert_plugin_undo(&self.engine, scope, undo_li, budget).await
   }
 
   /// Reverts the whole plugin transaction without awaiting catalog cleanup.
@@ -53,12 +57,17 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 
   /// Ends the plugin transaction, rolling it back when requested.
-  pub(super) async fn finish_plugin_txn(&mut self, commit: bool, budget: TimeoutBudget) {
+  pub(super) async fn finish_plugin_txn(
+    &mut self,
+    commit: bool,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
     if !commit {
-      self.rollback_plugin_to(0, budget).await;
+      self.rollback_plugin_to(0, budget).await?;
     }
     self.plugin_txn = None;
     self.plugin_savepoint_li.clear();
+    Ok(())
   }
 }
 /// Restores `SYS_META_EXT` rows touched by `undone_li` to their previous state.
@@ -66,7 +75,7 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
   engine: &EngineCtx<B>,
   undone_li: &[DbUndoOp],
   budget: TimeoutBudget,
-) {
+) -> PgResult<()> {
   for op in undone_li {
     match op {
       DbUndoOp::Registry(_) => {}
@@ -78,11 +87,15 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
       } => match prev {
         Some((schema_id, object_id, record)) => {
           let obj = extension_object(scope.tenant_id, scope.db_id, *schema_id, *object_id, record);
-          let _ = engine.catalog.put_extension(&obj, budget).await;
+          engine
+            .catalog
+            .put_extension(&obj, budget)
+            .await
+            .map_err(store_diag)?;
           if let Some((next_schema, next_object)) = next
             && (*next_schema, *next_object) != (*schema_id, *object_id)
           {
-            let _ = delete_ext_row(
+            delete_ext_row(
               &engine.catalog,
               scope.tenant_id,
               scope.db_id,
@@ -90,12 +103,13 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
               *next_object,
               budget,
             )
-            .await;
+            .await
+            .map_err(store_diag)?;
           }
         }
         None => {
           if let Some((schema_id, object_id)) = next {
-            let _ = delete_ext_row(
+            delete_ext_row(
               &engine.catalog,
               scope.tenant_id,
               scope.db_id,
@@ -103,7 +117,8 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
               *object_id,
               budget,
             )
-            .await;
+            .await
+            .map_err(store_diag)?;
           }
         }
       },
@@ -128,12 +143,14 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
               schema_id: *schema_id,
               object_id: *object_id,
             };
-            let _ = persist_c_func_row(&engine.catalog, key, &record, budget).await;
+            persist_c_func_row(&engine.catalog, key, &record, budget)
+              .await
+              .map_err(store_diag)?;
           }
           if let Some((next_schema, next_object)) = next
             && (*next_schema, *next_object) != (*schema_id, *object_id)
           {
-            let _ = delete_ext_row(
+            delete_ext_row(
               &engine.catalog,
               scope.tenant_id,
               scope.db_id,
@@ -141,12 +158,13 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
               *next_object,
               budget,
             )
-            .await;
+            .await
+            .map_err(store_diag)?;
           }
         }
         None => {
           if let Some((schema_id, object_id)) = next {
-            let _ = delete_ext_row(
+            delete_ext_row(
               &engine.catalog,
               scope.tenant_id,
               scope.db_id,
@@ -154,11 +172,13 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
               *object_id,
               budget,
             )
-            .await;
+            .await
+            .map_err(store_diag)?;
           }
         }
       },
       DbUndoOp::CFuncLoaded { .. } => {}
     }
   }
+  Ok(())
 }

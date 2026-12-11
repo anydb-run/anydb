@@ -392,7 +392,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
           Some(String::from("ALTER TENANT"))
         }
         AlterObject::Function(_) => {
-          pinned(|| exec_owner_to_validated(engine, auth, sql, None, budget)).await?;
+          pinned(|| exec_owner_to_validated(engine, auth, sql, &search_li, None, budget)).await?;
           let tag = if has_kw_prefix(sql, &["ALTER", "PROCEDURE"]) {
             "ALTER PROCEDURE"
           } else {
@@ -412,7 +412,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
             .first()
             .is_some_and(|w| w.eq_ignore_ascii_case("aggregate"))
           {
-            pinned(|| exec_owner_to_validated(engine, auth, sql, None, budget)).await?;
+            pinned(|| exec_owner_to_validated(engine, auth, sql, &search_li, None, budget)).await?;
             Some(String::from("ALTER AGGREGATE"))
           } else {
             None

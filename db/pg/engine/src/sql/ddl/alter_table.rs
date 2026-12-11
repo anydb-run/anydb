@@ -4,7 +4,7 @@ use anydb_kv::KvClient;
 
 use super::{
   acl_owner_to::exec_alter_table_owner,
-  alter_col::{exec_add_column_online, flush_alter_table_ext, flush_alter_table_ext_filtered},
+  alter_col::{exec_add_column_online, flush_alter_table_ext},
   alter_object::{
     alter_table_rename, alter_table_set_schema, parse_attach_partition, remap_constraint_for_child,
     remap_index_for_child, rename_column_target, rename_to_target,
@@ -200,7 +200,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
             .and_then(|pos| rest.get(..pos))
             .unwrap_or(rest)
             .trim();
-          let (ty, elem) = resolve_type_and_elem(type_src);
+          let (ty, elem) = resolve_type_and_elem(type_src)?;
           col.pg_type = ty;
           col.elem_type = elem;
           // A `bit(n)` width lives in the type modifier, so it must move with
@@ -242,10 +242,6 @@ pub(super) async fn exec_alter_table<B: KvClient>(
             if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {
               match arena.node(col_def.type_name) {
                 Node::Type(tn) => {
-                  let (base, elem, _) = {
-                    let plugin_reg = engine.plugin_reg.borrow();
-                    column_type(arena, tn, Some(&plugin_reg))
-                  };
                   let enum_type_oid = if tn.builtin.is_none() {
                     let part_li = node_list_part_li(arena, tn.name);
                     let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
@@ -253,13 +249,24 @@ pub(super) async fn exec_alter_table<B: KvClient>(
                   } else {
                     None
                   };
+                  // Catalog enums store their labels as text.
+                  let (base, elem, _) = if enum_type_oid.is_some() {
+                    if tn.array_dim > 0 {
+                      (SqlType::AnyArray, Some(SqlType::Text), false)
+                    } else {
+                      (SqlType::Text, None, false)
+                    }
+                  } else {
+                    let plugin_reg = engine.plugin_reg.borrow();
+                    column_type(arena, tn, Some(&plugin_reg))?
+                  };
                   (base, elem, enum_type_oid, bit_typmod(arena, tn)?)
                 }
                 _ => (SqlType::Text, None, None, -1),
               }
             } else {
               let type_src = extract_add_col_type(&lower, &col_name);
-              let (base, elem) = resolve_type_and_elem(type_src);
+              let (base, elem) = resolve_type_and_elem(type_src)?;
               let typmod = bit_typmod_from_str(base, type_src)?;
               (base, elem, None, typmod)
             };
@@ -657,7 +664,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
     }
   }
   if dirty || !ext_index_drop_li.is_empty() {
-    flush_alter_table_ext_filtered(engine, auth, &mut embed, &ext_index_drop_li, budget).await?;
+    flush_alter_table_ext(engine, auth, &mut embed, budget).await?;
   }
   let table_id = embed.meta.table_id.get();
   for (name, is_gin) in &ext_index_drop_li {

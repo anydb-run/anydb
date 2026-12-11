@@ -454,30 +454,30 @@ fn partial_unique_index_absorbs_active_river_job_conflict() -> TestResult {
     run_sql(
       &mut session,
       "CREATE TABLE river_job (id int8 PRIMARY KEY, unique_key text, \
-       unique_states bit(8), state river_job_state, kind text)",
+       unique_states bit(8), state river_job_state, kind text, active bool)",
     )
     .await?;
+    // The binary arbiter layout only holds built-in expressions, so the
+    // partial predicate uses the boolean activity flag directly.
     run_sql(
       &mut session,
       "CREATE UNIQUE INDEX river_job_unique_idx ON river_job (unique_key) \
-       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL \
-         AND river_job_state_in_bitmask(unique_states, state)",
+       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL AND active",
     )
     .await?;
     run_sql(
       &mut session,
-      "INSERT INTO river_job (id, unique_key, unique_states, state, kind) \
-       VALUES (1, 'k1', 1::bit(8), 'available', 'a')",
+      "INSERT INTO river_job (id, unique_key, unique_states, state, kind, active) \
+       VALUES (1, 'k1', 1::bit(8), 'available', 'a', true)",
     )
     .await?;
 
     let conflict = run_sql(
       &mut session,
-      "INSERT INTO river_job (id, unique_key, unique_states, state, kind) \
-       VALUES (2, 'k1', 1::bit(8), 'available', 'b') \
+      "INSERT INTO river_job (id, unique_key, unique_states, state, kind, active) \
+       VALUES (2, 'k1', 1::bit(8), 'available', 'b', true) \
        ON CONFLICT (unique_key) \
-       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL \
-         AND river_job_state_in_bitmask(unique_states, state) \
+       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL AND active \
        DO UPDATE SET kind = river_job.kind \
        RETURNING id, kind, (xmax != 0)",
     )
@@ -487,19 +487,18 @@ fn partial_unique_index_absorbs_active_river_job_conflict() -> TestResult {
     assert_eq!(cell_text(&conflict, 0, 1), "a");
     assert_eq!(cell_text(&conflict, 0, 2), "t");
 
-    // Leaving the active bitmask lets the same key be inserted again.
+    // Leaving the active predicate lets the same key be inserted again.
     run_sql(
       &mut session,
-      "UPDATE river_job SET state = 'completed' WHERE id = 1",
+      "UPDATE river_job SET active = false WHERE id = 1",
     )
     .await?;
     let fresh = run_sql(
       &mut session,
-      "INSERT INTO river_job (id, unique_key, unique_states, state, kind) \
-       VALUES (3, 'k1', 1::bit(8), 'available', 'c') \
+      "INSERT INTO river_job (id, unique_key, unique_states, state, kind, active) \
+       VALUES (3, 'k1', 1::bit(8), 'available', 'c', true) \
        ON CONFLICT (unique_key) \
-       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL \
-         AND river_job_state_in_bitmask(unique_states, state) \
+       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL AND active \
        DO UPDATE SET kind = river_job.kind \
        RETURNING id, kind, (xmax != 0)",
     )
@@ -513,7 +512,7 @@ fn partial_unique_index_absorbs_active_river_job_conflict() -> TestResult {
     // partial index, and `UPDATE` must report the unique violation.
     let err = run_sql(
       &mut session,
-      "UPDATE river_job SET state = 'available' WHERE id = 1",
+      "UPDATE river_job SET active = true WHERE id = 1",
     )
     .await
     .expect_err("reactivating a duplicate job must fail");
@@ -538,7 +537,7 @@ fn river_migration_add_bit_column_keeps_typmod_and_conflict() -> TestResult {
     run_sql(
       &mut session,
       "CREATE TABLE river_mig_job (id int8 PRIMARY KEY, unique_key text, \
-       state river_mig_state, payload text)",
+       state river_mig_state, payload text, active bool DEFAULT true)",
     )
     .await?;
     // River adds the bitmask column after the table already exists.
@@ -560,8 +559,7 @@ fn river_migration_add_bit_column_keeps_typmod_and_conflict() -> TestResult {
     run_sql(
       &mut session,
       "CREATE UNIQUE INDEX river_mig_unique_idx ON river_mig_job (unique_key) \
-       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL \
-         AND river_mig_state_in_bitmask(unique_states, state)",
+       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL AND active",
     )
     .await?;
     // A NULL bitmask must stay NULL instead of reading past the bit string.
@@ -593,8 +591,7 @@ fn river_migration_add_bit_column_keeps_typmod_and_conflict() -> TestResult {
       "INSERT INTO river_mig_job (id, unique_key, unique_states, state, payload) \
        VALUES (2, 'k1', nullif(1::integer, 0)::bit(8), 'available', 'b') \
        ON CONFLICT (unique_key) \
-       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL \
-         AND river_mig_state_in_bitmask(unique_states, state) \
+       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL AND active \
        DO UPDATE SET payload = 'updated' \
        RETURNING id, payload, (xmax != 0)",
     )

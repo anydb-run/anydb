@@ -516,8 +516,7 @@ pub(super) async fn rebind_ext_after_truncate<B: KvClient>(
   let part_entry = engine
     .tier2
     .part_snapshot_for_table(auth.tenant_id, auth.db_id, tid);
-  let ext_li =
-    catalog_store::encode_table_ext(identity_col, &fk_li, part_entry.as_ref(), &gin_li, &hnsw_li);
+  let ext_li = catalog_store::encode_table_ext(identity_col, &fk_li, part_entry.as_ref());
   let outcome = executor
     .alter_table_with_ext(meta, &ext_li, budget)
     .await

@@ -4,7 +4,6 @@ use anydb_base::{
   ColId, RoleId, ScopeId, StorageEpoch, StorageTier, TableId, TierPolicy, TierWritePolicy, Tso,
 };
 use anydb_fts_core::TsConfig;
-use anydb_index::VectorMetric;
 use anydb_partition::{
   BoundValue, DecimalKey, FloatKey, PartBound, PartValue, PartitionMeta, PartitionState,
   PartitionStrategy, ValueKind,
@@ -21,7 +20,7 @@ use hipstr::LocalHipStr;
 use super::wire::{
   Reader, corrupt, put_bool, put_i64, put_len, put_opt_str, put_raw_buf, put_str, put_u32, put_u64,
 };
-use crate::tier2::{HnswEntrySnapshot, PartEntrySnapshot};
+use crate::tier2::PartEntrySnapshot;
 
 pub(crate) fn encode_policy_meta(w: &mut Vec<u8>, policy: &PolicyMeta) {
   put_u64(w, policy.table_id.get());
@@ -338,52 +337,6 @@ fn decode_rls_expr(r: &mut Reader<'_>) -> Result<RlsExpr> {
     6 => Ok(RlsExpr::Not(Box::new(decode_rls_expr(r)?))),
     _ => Err(corrupt("invalid rls expr")),
   }
-}
-
-pub(crate) fn encode_hnsw_snapshot(w: &mut Vec<u8>, item: &HnswEntrySnapshot) {
-  put_u64(w, item.index_id);
-  put_u32(w, item.col_id.get());
-  put_i64(w, item.phys_table_id);
-  match item.scope_id {
-    None => w.push(0),
-    Some(scope_id) => {
-      w.push(1);
-      put_u64(w, scope_id.get());
-    }
-  }
-  w.push(match item.metric {
-    VectorMetric::L2 => 0,
-    VectorMetric::Cosine => 1,
-    VectorMetric::InnerProduct => 2,
-  });
-  put_str(w, &item.index_name);
-}
-
-pub(crate) fn decode_hnsw_snapshot(r: &mut Reader<'_>, table_id: u64) -> Result<HnswEntrySnapshot> {
-  let index_id = r.u64()?;
-  let col_id = ColId::new(r.u32()?);
-  let phys_table_id = r.i64()?;
-  let scope_id = match r.u8()? {
-    0 => None,
-    1 => Some(ScopeId::new(r.u64()?)),
-    _ => return Err(corrupt("invalid optional scope id")),
-  };
-  let metric = match r.u8()? {
-    0 => VectorMetric::L2,
-    1 => VectorMetric::Cosine,
-    2 => VectorMetric::InnerProduct,
-    _ => return Err(corrupt("invalid vector metric")),
-  };
-  let index_name = r.string()?;
-  Ok(HnswEntrySnapshot {
-    table_id,
-    index_id,
-    phys_table_id,
-    scope_id,
-    col_id,
-    metric,
-    index_name,
-  })
 }
 
 pub(crate) fn encode_part_snapshot(w: &mut Vec<u8>, part: &PartEntrySnapshot) {

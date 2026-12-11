@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn resolve_exact_type_and_elem(raw: &str) -> Option<(SqlType, Option<SqlType>)> {
+pub(crate) fn resolve_exact_type_and_elem(raw: &str) -> Option<(SqlType, Option<SqlType>)> {
   let trimmed = raw.trim().trim_matches('"').to_ascii_lowercase();
   let no_mod = trimmed
     .find('(')
@@ -43,59 +43,20 @@ pub(crate) fn resolve_drop_arg_type(raw: &str) -> Option<(SqlType, Option<SqlTyp
     return Some(exact);
   }
   let after_name = rest.split_once(' ').map_or(rest, |(_, tail)| tail.trim());
-  Some(resolve_type_and_elem(after_name))
+  resolve_type_and_elem(after_name).ok()
 }
 
-pub(crate) fn resolve_type_and_elem(raw: &str) -> (SqlType, Option<SqlType>) {
-  if let Some(exact) = resolve_exact_type_and_elem(raw) {
-    return exact;
-  }
-  let trimmed = raw.trim().trim_matches('"').to_ascii_lowercase();
-  let stripped = trimmed
-    .strip_prefix("public.")
-    .or_else(|| trimmed.strip_prefix("pg_catalog."))
-    .unwrap_or(&trimmed)
-    .trim_matches('"');
-  let fallback = if stripped.contains("uint128") || stripped.contains("u128") {
-    SqlType::Uint128
-  } else if stripped.contains("int128") || stripped.contains("i128") {
-    SqlType::Int128
-  } else if stripped.contains("uint8") || stripped.contains("u64") {
-    SqlType::Uint8
-  } else if stripped.contains("uint4") || stripped.contains("u32") {
-    SqlType::Uint4
-  } else if stripped.contains("uint2") || stripped.contains("u16") {
-    SqlType::Uint2
-  } else if stripped.contains("uint1") || stripped.contains("u8") {
-    SqlType::Uint1
-  } else if stripped.contains("int8") || stripped.contains("bigint") {
-    SqlType::Int8
-  } else if stripped.contains("int4") || stripped.contains("integer") {
-    SqlType::Int4
-  } else if stripped.contains("int2") || stripped.contains("smallint") {
-    SqlType::Int2
-  } else if stripped.contains("int1") || stripped.contains("i8") {
-    SqlType::Int1
-  } else if stripped.contains("bool") {
-    SqlType::Bool
-  } else if stripped.contains("float8") || stripped.contains("double") {
-    SqlType::Float8
-  } else if stripped.contains("float4") || stripped.contains("real") {
-    SqlType::Float4
-  } else if stripped.contains("numeric") || stripped.contains("decimal") {
-    SqlType::Numeric
-  } else if stripped.contains("vector") {
-    SqlType::Vector
-  } else if stripped.contains("jsonb") {
-    SqlType::Jsonb
-  } else if stripped.contains("json") {
-    SqlType::Json
-  } else if stripped.contains("uuid") {
-    SqlType::Uuid
-  } else {
-    SqlType::Text
-  };
-  (fallback, None)
+/// Resolves one PostgreSQL type name through the canonical static map.
+///
+/// Unknown names are rejected with `42704`; no substring guessing or silent
+/// `text` fallback is allowed because both would change a declared type.
+pub(crate) fn resolve_type_and_elem(raw: &str) -> PgResult<(SqlType, Option<SqlType>)> {
+  resolve_exact_type_and_elem(raw).ok_or_else(|| {
+    pg_error(
+      "42704",
+      format!("type \"{}\" does not exist", raw.trim().trim_matches('"')),
+    )
+  })
 }
 
 pub(super) fn match_scalar_type_name(raw: &str) -> Option<SqlType> {
@@ -139,7 +100,18 @@ pub(super) fn match_scalar_type_name(raw: &str) -> Option<SqlType> {
     "interval" => SqlType::Interval,
     "inet" => SqlType::Inet,
     "cidr" => SqlType::Cidr,
-    name if name.ends_with("range") || name.ends_with("multirange") => SqlType::Text,
+    "int4range" => SqlType::Int4Range,
+    "numrange" => SqlType::NumRange,
+    "tsrange" => SqlType::TsRange,
+    "tstzrange" => SqlType::TsTzRange,
+    "daterange" => SqlType::DateRange,
+    "int8range" => SqlType::Int8Range,
+    "int4multirange" => SqlType::Int4MultiRange,
+    "nummultirange" => SqlType::NumMultiRange,
+    "tsmultirange" => SqlType::TsMultiRange,
+    "tstzmultirange" => SqlType::TsTzMultiRange,
+    "datemultirange" => SqlType::DateMultiRange,
+    "int8multirange" => SqlType::Int8MultiRange,
     "oid" => SqlType::Oid,
     "void" => SqlType::Void,
     _ => return None,

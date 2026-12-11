@@ -69,7 +69,7 @@ impl<B: KvClient> EngineCtx<B> {
       force_rls: false,
       owner,
     };
-    let ext_li = catalog_store::encode_table_ext(identity_col, fk_li, None, &[], &[]);
+    let ext_li = catalog_store::encode_table_ext(identity_col, fk_li, None);
     self
       .catalog
       .register_table_with_ext(&meta, self.db_epoch(tenant_id, db_id), &ext_li, budget)

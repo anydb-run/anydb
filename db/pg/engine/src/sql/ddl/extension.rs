@@ -604,7 +604,7 @@ pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>
     if result.is_err()
       && let Some(state_rc) = &statement_txn
     {
-      rollback_statement_plugin_txn(engine, state_rc, budget).await;
+      rollback_statement_plugin_txn(engine, state_rc, budget).await?;
     }
     result
   }

@@ -229,35 +229,13 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       .ok_or(DdlError::HostMsg(String::from(
         "materialized-view backing table disappeared before swap",
       )))?;
-    let mut gin_li = self
-      .engine
-      .tier2
-      .gin_snapshot_li_for_table(next_meta.table_id.get());
-    let mut hnsw_li = self
-      .engine
-      .tier2
-      .hnsw_snapshot_li_for_table(next_meta.table_id.get());
-    // Persist the extension payload against the physical table that becomes
-    // visible, so a reload never points these indexes at the retired table.
-    for gin in &mut gin_li {
-      gin.phys_table_id = next_meta.phys_table_id;
-    }
-    for hnsw in &mut hnsw_li {
-      hnsw.phys_table_id = next_meta.phys_table_id;
-      hnsw.scope_id = next_meta.scope_id;
-    }
     let part_entry = self.engine.tier2.part_snapshot_for_table(
       self.tenant_id,
       self.db_id,
       next_meta.table_id.get(),
     );
-    let ext_li = catalog_store::encode_table_ext(
-      embed.identity_col,
-      &embed.fk_li,
-      part_entry.as_ref(),
-      &gin_li,
-      &hnsw_li,
-    );
+    let ext_li =
+      catalog_store::encode_table_ext(embed.identity_col, &embed.fk_li, part_entry.as_ref());
     let catalog_epoch = self.engine.db_epoch(self.tenant_id, self.db_id);
     let fence = self.refresh_fence(entry.refresh_epoch, self.fence_token);
     let Some((next_entry, committed_tasks)) = catalog_store::swap_matview_atomic(

@@ -40,15 +40,8 @@ impl<B: KvClient> EngineCtx<B> {
     let part_entry = self
       .tier2
       .part_snapshot_for_table(tenant_id, db_id, table_id);
-    let gin_li = self.tier2.gin_snapshot_li_for_table(table_id);
-    let hnsw_li = self.tier2.hnsw_snapshot_li_for_table(table_id);
-    let ext_li = catalog_store::encode_table_ext(
-      embed.identity_col,
-      &embed.fk_li,
-      part_entry.as_ref(),
-      &gin_li,
-      &hnsw_li,
-    );
+    let ext_li =
+      catalog_store::encode_table_ext(embed.identity_col, &embed.fk_li, part_entry.as_ref());
     self
       .persist_table_ext_with_gc(&embed.meta, &ext_li, None, Vec::new(), budget)
       .await?;
@@ -73,55 +66,9 @@ impl<B: KvClient> EngineCtx<B> {
     else {
       return Ok(());
     };
-    let table_id = embed.meta.table_id.get();
-    let gin_li = self.tier2.gin_snapshot_li_for_table(table_id);
-    let hnsw_li = self.tier2.hnsw_snapshot_li_for_table(table_id);
-    let ext_li = catalog_store::encode_table_ext(
-      embed.identity_col,
-      &embed.fk_li,
-      part_entry,
-      &gin_li,
-      &hnsw_li,
-    );
+    let ext_li = catalog_store::encode_table_ext(embed.identity_col, &embed.fk_li, part_entry);
     self
       .persist_table_ext_with_gc(&embed.meta, &ext_li, None, Vec::new(), budget)
-      .await?;
-    Ok(())
-  }
-
-  /// Commits one table descriptor with an explicit Tier-2 index snapshot.
-  ///
-  /// GIN and HNSW `CREATE INDEX` / `DROP INDEX` stage the post-change snapshot
-  /// here first, so the in-memory registry only changes after storage accepts
-  /// the new definition.
-  pub(crate) async fn persist_table_index_ext(
-    &self,
-    meta: &TableMeta,
-    gin_li: &[GinEntrySnapshot],
-    hnsw_li: &[HnswEntrySnapshot],
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    let Some(embed) = self
-      .dir
-      .borrow()
-      .table_by_id(meta.tenant_id, meta.db_id, meta.table_id)
-      .cloned()
-    else {
-      return Ok(());
-    };
-    let part_entry =
-      self
-        .tier2
-        .part_snapshot_for_table(meta.tenant_id, meta.db_id, meta.table_id.get());
-    let ext_li = catalog_store::encode_table_ext(
-      embed.identity_col,
-      &embed.fk_li,
-      part_entry.as_ref(),
-      gin_li,
-      hnsw_li,
-    );
-    self
-      .persist_table_ext_with_gc(meta, &ext_li, None, Vec::new(), budget)
       .await?;
     Ok(())
   }
@@ -144,15 +91,7 @@ impl<B: KvClient> EngineCtx<B> {
     else {
       return Ok(());
     };
-    let gin_li = self.tier2.gin_snapshot_li_for_table(meta.table_id.get());
-    let hnsw_li = self.tier2.hnsw_snapshot_li_for_table(meta.table_id.get());
-    let ext_li = catalog_store::encode_table_ext(
-      embed.identity_col,
-      &embed.fk_li,
-      part_entry,
-      &gin_li,
-      &hnsw_li,
-    );
+    let ext_li = catalog_store::encode_table_ext(embed.identity_col, &embed.fk_li, part_entry);
     self
       .persist_table_ext_with_gc(meta, &ext_li, None, Vec::new(), budget)
       .await?;
@@ -177,50 +116,9 @@ impl<B: KvClient> EngineCtx<B> {
     else {
       return Ok(0);
     };
-    let gin_li = self.tier2.gin_snapshot_li_for_table(meta.table_id.get());
-    let hnsw_li = self.tier2.hnsw_snapshot_li_for_table(meta.table_id.get());
-    let ext_li = catalog_store::encode_table_ext(
-      embed.identity_col,
-      &embed.fk_li,
-      part_entry,
-      &gin_li,
-      &hnsw_li,
-    );
+    let ext_li = catalog_store::encode_table_ext(embed.identity_col, &embed.fk_li, part_entry);
     self
       .persist_table_ext_with_gc(meta, &ext_li, Some(expected_table_version), task_li, budget)
-      .await
-  }
-
-  /// Persists one table descriptor with an explicit index extension and GC task.
-  pub(crate) async fn persist_table_index_ext_and_gc(
-    &self,
-    meta: &TableMeta,
-    gin_li: &[GinEntrySnapshot],
-    hnsw_li: &[HnswEntrySnapshot],
-    task_li: Vec<GcTask>,
-    budget: TimeoutBudget,
-  ) -> Result<u64> {
-    let Some(embed) = self
-      .dir
-      .borrow()
-      .table_by_id(meta.tenant_id, meta.db_id, meta.table_id)
-      .cloned()
-    else {
-      return Ok(0);
-    };
-    let part_entry =
-      self
-        .tier2
-        .part_snapshot_for_table(meta.tenant_id, meta.db_id, meta.table_id.get());
-    let ext_li = catalog_store::encode_table_ext(
-      embed.identity_col,
-      &embed.fk_li,
-      part_entry.as_ref(),
-      gin_li,
-      hnsw_li,
-    );
-    self
-      .persist_table_ext_with_gc(meta, &ext_li, None, task_li, budget)
       .await
   }
 
@@ -290,15 +188,8 @@ impl<B: KvClient> EngineCtx<B> {
     let part_entry = self
       .tier2
       .part_snapshot_for_table(tenant_id, db_id, table_id);
-    let gin_li = self.tier2.gin_snapshot_li_for_table(table_id);
-    let hnsw_li = self.tier2.hnsw_snapshot_li_for_table(table_id);
-    let ext_li = catalog_store::encode_table_ext(
-      embed.identity_col,
-      &embed.fk_li,
-      part_entry.as_ref(),
-      &gin_li,
-      &hnsw_li,
-    );
+    let ext_li =
+      catalog_store::encode_table_ext(embed.identity_col, &embed.fk_li, part_entry.as_ref());
     let rls_li = self.tier2.policy_li_for_table(table_id);
     let mut meta_move_li = Vec::new();
     for policy_meta in &embed.policy_li {

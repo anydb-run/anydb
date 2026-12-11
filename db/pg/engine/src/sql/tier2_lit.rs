@@ -438,7 +438,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
           return Err(err);
         }
         self.release_xact_advisory().await;
-        self.finish_plugin_txn(true, budget).await;
+        if let Err(rollback_err) = self.finish_plugin_txn(true, budget).await {
+          log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
+        }
         if !self.notify_buf.is_empty() {
           let committed = self.notify_buf.commit();
           self.engine.tier2.deliver_from(
@@ -506,7 +508,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
             self.clear_pending_routine();
             self.notify_buf.rollback();
             self.restore_local_guc();
-            self.finish_plugin_txn(false, budget).await;
+            if let Err(rollback_err) = self.finish_plugin_txn(false, budget).await {
+              log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
+            }
             self.txn_read_only = false;
             self.cursor.clear();
             self.txn_start = None;
@@ -514,7 +518,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
             return Err(err);
           }
           self.release_xact_advisory().await;
-          self.finish_plugin_txn(true, budget).await;
+          if let Err(rollback_err) = self.finish_plugin_txn(true, budget).await {
+            log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
+          }
           self.restore_local_guc();
           self.txn_read_only = false;
           self.cursor.clear();
@@ -656,7 +662,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     self.clear_pending_routine();
     self.notify_buf.rollback();
     self.restore_local_guc();
-    self.finish_plugin_txn(false, budget).await;
+    if let Err(rollback_err) = self.finish_plugin_txn(false, budget).await {
+      log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
+    }
     self.txn_read_only = false;
     self.explicit_txn = false;
     self.cursor.clear();

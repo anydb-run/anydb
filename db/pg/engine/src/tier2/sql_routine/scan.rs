@@ -208,9 +208,11 @@ pub(super) fn type_and_elem_of_node(
   let Node::Type(type_name) = arena.node(id) else {
     return (SqlType::Text, None);
   };
-  let base = type_name
-    .builtin
-    .unwrap_or_else(|| resolve_type_and_elem(type_name.span.slice(src)).0);
+  // Routine signatures may name catalog types (enums, domains) that the static
+  // map does not carry; those are stored as text, like their table columns.
+  let base = type_name.builtin.unwrap_or_else(|| {
+    resolve_exact_type_and_elem(type_name.span.slice(src)).map_or(SqlType::Text, |(ty, _)| ty)
+  });
   if type_name.array_dim > 0 {
     return (SqlType::AnyArray, Some(base));
   }

@@ -70,14 +70,14 @@ pub(crate) async fn load_database<B: KvClient>(
       identity_col,
       fk_li,
       part_entry,
-      gin_li,
-      hnsw_li,
+      gin_snapshot_li,
+      hnsw_snapshot_li,
     } = decode_table_ext(&meta, &ext_li)?;
     if let Some(part) = part_entry {
       loaded.part_li.push(part);
     }
-    loaded.gin_li.extend(gin_li);
-    loaded.hnsw_li.extend(hnsw_li);
+    loaded.gin_li.extend(gin_snapshot_li);
+    loaded.hnsw_li.extend(hnsw_snapshot_li);
     let name = meta.name.to_string();
     loaded.table_li.push((
       name,

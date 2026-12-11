@@ -19,9 +19,9 @@ use anydb_trigger::TriggerMeta;
 
 use super::{
   tier2_codec::{
-    decode_fk, decode_hnsw_snapshot, decode_part_snapshot, decode_policy_meta, decode_rls_policy,
-    decode_trigger_meta, encode_fk, encode_hnsw_snapshot, encode_part_snapshot, encode_policy_meta,
-    encode_rls_policy, encode_trigger_meta, ts_config_from_tag, ts_config_tag,
+    decode_fk, decode_part_snapshot, decode_policy_meta, decode_rls_policy, decode_trigger_meta,
+    encode_fk, encode_part_snapshot, encode_policy_meta, encode_rls_policy, encode_trigger_meta,
+    ts_config_from_tag, ts_config_tag,
   },
   wire::{
     PAYLOAD_VER, Reader, corrupt, expect_ver, put_bool, put_i64, put_len, put_opt_u32, put_opt_u64,
@@ -119,8 +119,8 @@ pub(crate) struct DecodedTableExt {
   pub identity_col: Option<ColId>,
   pub fk_li: Vec<ForeignKey>,
   pub part_entry: Option<PartEntrySnapshot>,
-  pub gin_li: Vec<GinEntrySnapshot>,
-  pub hnsw_li: Vec<HnswEntrySnapshot>,
+  pub gin_snapshot_li: Vec<GinEntrySnapshot>,
+  pub hnsw_snapshot_li: Vec<HnswEntrySnapshot>,
 }
 
 /// Decoded policy payload carrying both planner metadata and runtime enforcement.
@@ -179,19 +179,12 @@ pub(crate) fn encode_table_ext(
   identity_col: Option<ColId>,
   fk_li: &[ForeignKey],
   part_entry: Option<&PartEntrySnapshot>,
-  gin_li: &[GinEntrySnapshot],
-  hnsw_li: &[HnswEntrySnapshot],
 ) -> TableExtList {
-  if identity_col.is_none()
-    && fk_li.is_empty()
-    && part_entry.is_none()
-    && gin_li.is_empty()
-    && hnsw_li.is_empty()
-  {
+  if identity_col.is_none() && fk_li.is_empty() && part_entry.is_none() {
     return TableExtList::default();
   }
   let mut ext_li = Vec::with_capacity(2);
-  if identity_col.is_some() || !fk_li.is_empty() || !gin_li.is_empty() || !hnsw_li.is_empty() {
+  if identity_col.is_some() || !fk_li.is_empty() {
     let mut w = Vec::with_capacity(64);
     w.extend_from_slice(&TABLE_EXT_MAGIC);
     w.push(PAYLOAD_VER);
@@ -199,17 +192,6 @@ pub(crate) fn encode_table_ext(
     put_len(&mut w, fk_li.len());
     for fk in fk_li {
       encode_fk(&mut w, fk);
-    }
-    put_len(&mut w, gin_li.len());
-    for gin in gin_li {
-      put_u64(&mut w, gin.index_id);
-      put_u32(&mut w, gin.col_id.get());
-      w.push(ts_config_tag(gin.tokenizer));
-      put_str(&mut w, &gin.index_name);
-    }
-    put_len(&mut w, hnsw_li.len());
-    for hnsw in hnsw_li {
-      encode_hnsw_snapshot(&mut w, hnsw);
     }
     ext_li.push(TableExt::Pg(PgTableExt {
       reloption_raw: w,
@@ -251,34 +233,10 @@ pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Resul
     for _ in 0..fk_cnt {
       decoded.fk_li.push(decode_fk(&mut r)?);
     }
-    let gin_cnt = r.bounded_len(17)?;
-    decoded.gin_li.reserve(gin_cnt);
-    for _ in 0..gin_cnt {
-      let index_id = r.u64()?;
-      let col_id = ColId::new(r.u32()?);
-      let tokenizer = ts_config_from_tag(r.u8()?)?;
-      let index_name = r.string()?;
-      decoded.gin_li.push(GinEntrySnapshot {
-        table_id: meta.table_id.get(),
-        index_id,
-        phys_table_id: meta.phys_table_id,
-        col_id,
-        tokenizer,
-        index_name,
-      });
-    }
-    let hnsw_cnt = r.bounded_len(17)?;
-    decoded.hnsw_li.reserve(hnsw_cnt);
-    for _ in 0..hnsw_cnt {
-      decoded
-        .hnsw_li
-        .push(decode_hnsw_snapshot(&mut r, meta.table_id.get())?);
-    }
     r.finish()?;
   }
-  // A descriptor written by the unified DDL path carries the family kind in
-  // `IndexMeta::kind` instead of the legacy extension payload, so rebuild the
-  // runtime snapshot from it while keeping the legacy entries above.
+  // `TableMeta::index_li` is the single source of truth for the runtime index
+  // snapshot; the extension payload carries only identity and foreign keys.
   for index in &meta.index_li {
     if !index.state.is_public() {
       continue;
@@ -288,14 +246,7 @@ pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Resul
         let Some((true, tokenizer)) = decode_gin_kind_raw(raw) else {
           continue;
         };
-        if decoded
-          .gin_li
-          .iter()
-          .any(|item| item.index_id == index.index_id.get())
-        {
-          continue;
-        }
-        decoded.gin_li.push(GinEntrySnapshot {
+        decoded.gin_snapshot_li.push(GinEntrySnapshot {
           table_id: meta.table_id.get(),
           index_id: index.index_id.get(),
           phys_table_id: meta.phys_table_id,
@@ -308,14 +259,7 @@ pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Resul
         let Some((true, metric)) = decode_hnsw_kind_raw(raw) else {
           continue;
         };
-        if decoded
-          .hnsw_li
-          .iter()
-          .any(|item| item.index_id == index.index_id.get())
-        {
-          continue;
-        }
-        decoded.hnsw_li.push(HnswEntrySnapshot {
+        decoded.hnsw_snapshot_li.push(HnswEntrySnapshot {
           table_id: meta.table_id.get(),
           index_id: index.index_id.get(),
           phys_table_id: meta.phys_table_id,

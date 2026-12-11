@@ -81,30 +81,12 @@ pub(super) fn index_row_from_val_li(val_li: &[(ColId, OwnedDatum)]) -> IndexRow 
   idx_row
 }
 
-/// Builds one fallback HNSW index bound to a table's physical placement.
-pub(super) fn new_kv_hnsw<B: KvClient>(
-  engine: &EngineCtx<B>,
-  meta: &TableMeta,
-  index: &IndexMeta,
-  metric: VectorMetric,
-) -> PgResult<KvHnswIndex<B>> {
-  let spec = KvHnsw {
-    phys_table_id: meta.phys_table_id,
-    index_id: index.index_id,
-    scope_id: meta.scope_id,
-  };
-  KvHnswIndex::new(engine.kv_backend(), spec, metric, 4096)
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
-}
-
 /// Compiles the expression and predicate of one index for a concrete table.
 ///
-/// Returns `None` when the index still carries legacy SQL text, which the DML
-/// arbiter path evaluates instead of the storage layer.
-pub(super) fn compile_index_spec(
-  meta: &TableMeta,
-  index: &IndexMeta,
-) -> PgResult<Option<IndexSpec>> {
+/// Every stored key and predicate is a binary expression payload; descriptors
+/// still carrying SQL text are rejected instead of silently skipping the
+/// storage-layer maintenance path.
+pub(super) fn compile_index_spec(meta: &TableMeta, index: &IndexMeta) -> PgResult<IndexSpec> {
   let slot_col_li: Vec<ColId> = meta
     .column_li
     .iter()
@@ -117,7 +99,12 @@ pub(super) fn compile_index_spec(
       compile_expr(raw, slot_col_li.clone())
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
     ),
-    Some(_) => return Ok(None),
+    Some(_) => {
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "index predicate is not stored as a binary expression",
+      ));
+    }
   };
   let expr = match index.expr_raw.as_deref() {
     None => None,
@@ -125,7 +112,12 @@ pub(super) fn compile_index_spec(
       compile_expr(raw, slot_col_li)
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
     ),
-    Some(_) => return Ok(None),
+    Some(_) => {
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "index expression is not stored as a binary expression",
+      ));
+    }
   };
   IndexSpec::from_meta(
     meta.tenant_id,
@@ -135,7 +127,6 @@ pub(super) fn compile_index_spec(
     pred,
     expr,
   )
-  .map(Some)
   .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
 }
 

@@ -15,7 +15,8 @@ use super::prelude::*;
 /// Compiles one index expression or predicate into its binary payload.
 ///
 /// Returns `None` for any construct the expression kernel cannot evaluate
-/// deterministically, so the caller falls back to storing SQL text.
+/// deterministically; `CREATE INDEX` rejects such a key with `0A000` because
+/// the storage layer has no SQL-text fallback.
 pub(super) fn compile_index_expr_bytes<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,

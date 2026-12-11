@@ -181,16 +181,19 @@ pub(super) fn extract_add_col_type<'a>(lower: &'a str, col_name: &str) -> &'a st
   rest[..end].trim()
 }
 
+/// Resolved column type: base type, array element type and serial flag.
+pub(super) type ColumnType = (SqlType, Option<SqlType>, bool);
+
 pub(super) fn column_type(
   arena: &AstArena<'_>,
   type_name: &TypeName,
   plugin_reg: Option<&PluginRegistry>,
-) -> (SqlType, Option<SqlType>, bool) {
+) -> PgResult<ColumnType> {
   if let Some(ty) = type_name.builtin {
     if type_name.array_dim > 0 {
-      return (SqlType::AnyArray, Some(ty), false);
+      return Ok((SqlType::AnyArray, Some(ty), false));
     }
-    return (ty, None, false);
+    return Ok((ty, None, false));
   }
   let raw_name = node_list_name(arena, type_name.name)
     .unwrap_or_default()
@@ -204,7 +207,7 @@ pub(super) fn column_type(
     } else {
       SqlType::Int4
     };
-    return (ty, None, true);
+    return Ok((ty, None, true));
   }
   let stripped = raw_name
     .strip_prefix("public.")
@@ -215,13 +218,13 @@ pub(super) fn column_type(
     && let Some(pt) = reg.resolve_type(stripped)
   {
     if type_name.array_dim > 0 {
-      return (SqlType::AnyArray, Some(pt.base_ty), false);
+      return Ok((SqlType::AnyArray, Some(pt.base_ty), false));
     }
-    return (pt.base_ty, None, false);
+    return Ok((pt.base_ty, None, false));
   }
-  let (ty, elem) = resolve_type_and_elem(&raw_name);
+  let (ty, elem) = resolve_type_and_elem(&raw_name)?;
   if type_name.array_dim > 0 && elem.is_none() {
-    return (SqlType::AnyArray, Some(ty), false);
+    return Ok((SqlType::AnyArray, Some(ty), false));
   }
-  (ty, elem, false)
+  Ok((ty, elem, false))
 }

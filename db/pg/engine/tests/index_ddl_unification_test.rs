@@ -385,8 +385,8 @@ fn conflict_arbiter_matches_only_the_targeted_index() -> TestResult {
       .is_ok()
     );
 
-    // A partial unique index whose predicate stays SQL text must still be
-    // enforced when an expression arbiter names a different index.
+    // A predicate the expression kernel cannot compile is rejected at CREATE
+    // INDEX instead of publishing a constraint the arbiter cannot enforce.
     run(
       &mut session,
       "CREATE TABLE pcontacts (id int8 PRIMARY KEY, email text, code text)",
@@ -402,24 +402,21 @@ fn conflict_arbiter_matches_only_the_targeted_index() -> TestResult {
       "CREATE UNIQUE INDEX pcontacts_lower_email ON pcontacts ((lower(email)))",
     )
     .await?;
-    run(
-      &mut session,
-      "CREATE UNIQUE INDEX pcontacts_code ON pcontacts (code) WHERE now() > '2020-01-01'",
-    )
-    .await?;
-    let other = run_err(
-      &mut session,
-      "INSERT INTO pcontacts VALUES (2, 'b@x.com', 'Alpha') \
-       ON CONFLICT ((lower(email))) DO NOTHING",
-    )
-    .await?;
-    assert_eq!(other.sqlstate, "23505");
+    assert_eq!(
+      run_err(
+        &mut session,
+        "CREATE UNIQUE INDEX pcontacts_code ON pcontacts (code) WHERE now() > '2020-01-01'",
+      )
+      .await?
+      .sqlstate,
+      "0A000"
+    );
     Ok(())
   })
 }
 
 #[test]
-fn mixed_expression_and_column_index_keeps_sql_text() -> TestResult {
+fn unsupported_index_keys_are_rejected() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let (engine, mut session, tenant_id, db_id) = new_session().await?;
@@ -428,45 +425,19 @@ fn mixed_expression_and_column_index_keeps_sql_text() -> TestResult {
       "CREATE TABLE mixed_t (id int8 PRIMARY KEY, a int8, b int8)",
     )
     .await?;
-    run(
-      &mut session,
+    // Mixing an expression with a key column and a multi-expression key both
+    // lack a single binary root, so neither can reach storage maintenance.
+    for sql in [
       "CREATE INDEX mixed_expr ON mixed_t ((a + 1), b)",
-    )
-    .await?;
-    let index = index_of(&engine, tenant_id, db_id, "mixed_t", "mixed_expr")?;
-    assert!(
-      index.expr_raw.as_deref().is_some_and(|raw| !is_binary(raw)),
-      "mixed (expr, col) key must keep SQL text"
-    );
-    run(
-      &mut session,
       "CREATE INDEX mixed_expr2 ON mixed_t ((a + 1), (b + 1))",
-    )
-    .await?;
-    let multi = index_of(&engine, tenant_id, db_id, "mixed_t", "mixed_expr2")?;
+      "CREATE UNIQUE INDEX mixed_uniq ON mixed_t ((a + 1), b)",
+      "CREATE UNIQUE INDEX mixed_uniq2 ON mixed_t ((a + 1), (b + 1))",
+    ] {
+      assert_eq!(run_err(&mut session, sql).await?.sqlstate, "0A000", "{sql}");
+    }
     assert!(
-      multi.expr_raw.as_deref().is_some_and(|raw| !is_binary(raw)),
-      "multi-expression key must keep SQL text"
-    );
-    // A unique key the storage layer cannot maintain must be rejected rather
-    // than published as an unenforced constraint.
-    assert_eq!(
-      run_err(
-        &mut session,
-        "CREATE UNIQUE INDEX mixed_uniq ON mixed_t ((a + 1), b)"
-      )
-      .await?
-      .sqlstate,
-      "0A000"
-    );
-    assert_eq!(
-      run_err(
-        &mut session,
-        "CREATE UNIQUE INDEX mixed_uniq2 ON mixed_t ((a + 1), (b + 1))"
-      )
-      .await?
-      .sqlstate,
-      "0A000"
+      index_of(&engine, tenant_id, db_id, "mixed_t", "mixed_expr").is_err(),
+      "a rejected expression index must not publish a descriptor"
     );
     run(
       &mut session,

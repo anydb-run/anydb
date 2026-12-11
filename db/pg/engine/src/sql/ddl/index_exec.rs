@@ -174,6 +174,27 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
         gin_cfg,
         gin_expression,
       )?;
+    } else if is_hnsw {
+      let col_id = new_index
+        .key_col_li
+        .first()
+        .copied()
+        .unwrap_or(ColId::new(1));
+      let kv_spec = KvHnsw {
+        phys_table_id: parent_embed.meta.phys_table_id,
+        index_id: new_index.index_id,
+        scope_id: parent_embed.meta.scope_id,
+      };
+      let hnsw = KvHnswIndex::new(engine.kv_backend(), kv_spec, hnsw_metric, 4096)
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      engine.tier2.register_hnsw_built(HnswBuiltReq {
+        table_id: parent_embed.meta.table_id.get(),
+        index_id: new_index.index_id.get(),
+        col_id,
+        metric: hnsw_metric,
+        index_name: index_name.to_owned(),
+        index: hnsw,
+      });
     }
     return Ok(());
   }

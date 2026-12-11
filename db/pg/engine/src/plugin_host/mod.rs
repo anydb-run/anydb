@@ -6,15 +6,13 @@ use std::path::PathBuf;
 use anydb_base::{DatabaseId, SchemaId, SqlType, TenantId};
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{AbiScope, CFuncSpec, ControlInstallReq, PgAbiHost, PreparedControlInstall};
-use anydb_pg_err::SQLSTATE_FEATURE_NOT_SUPPORTED;
-#[cfg(feature = "pg_abi")]
-use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
+use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
 use anydb_pg_proto::{PgResult, pg_error};
 #[cfg(feature = "pg_abi")]
 use anydb_plugin_spi::PluginVolatility;
 use anydb_plugin_spi::{
   AvailableExtension, InstallExtOpt, InstalledExtension, PluginRegistry, PluginScope, PluginSet,
-  normalize_ext_name,
+  PluginUndoOp, normalize_ext_name,
 };
 use ihash::HashMap;
 
@@ -169,6 +167,8 @@ impl EmbedPluginHost {
   pub fn sync_guc_to_abi(&self, name: &str, value: &str) {
     #[cfg(feature = "pg_abi")]
     if self.native_abi_enabled() {
+      // `update_guc` reports whether a native variable matched; a missing one
+      // is not an error because the GUC may belong to a Rust-only plugin.
       let _ = self.abi.borrow().update_guc(name, value);
     }
     #[cfg(not(feature = "pg_abi"))]
@@ -335,9 +335,12 @@ impl EmbedPluginHost {
       .borrow_mut()
       .remove(&scope)
       .unwrap_or_default();
-    for name in removed.ext_meta_map.into_keys() {
-      let _ = registry.drop_extension_in(scope, &name, true);
-    }
+    let undo_li: Vec<_> = removed
+      .ext_meta_map
+      .into_keys()
+      .map(PluginUndoOp::RemoveInstalled)
+      .collect();
+    registry.apply_undo_li_in(scope, undo_li);
   }
 
   /// Whether one database installed `name`.
@@ -589,7 +592,7 @@ impl EmbedPluginHost {
     ext_li: &[(SchemaId, u64, PersistedExtension)],
     c_li: &[(SchemaId, u64, PersistedCFunc)],
     registry: &mut PluginRegistry,
-  ) {
+  ) -> PgResult<()> {
     let scope = PluginScope::new(tenant_id, db_id);
     let mut fresh = EmbedDbState::default();
     for (schema_id, object_id, ext) in ext_li {
@@ -610,11 +613,13 @@ impl EmbedPluginHost {
           registry.remove_func_in(scope, &cf.name, &cf.arg_ty_li, false);
         }
       }
-      for name in previous.ext_meta_map.into_keys() {
-        if !fresh.ext_meta_map.contains_key(&name) {
-          let _ = registry.drop_extension_in(scope, &name, true);
-        }
-      }
+      let undo_li: Vec<_> = previous
+        .ext_meta_map
+        .into_keys()
+        .filter(|name| !fresh.ext_meta_map.contains_key(name))
+        .map(PluginUndoOp::RemoveInstalled)
+        .collect();
+      registry.apply_undo_li_in(scope, undo_li);
     }
     for (_, _, ext) in ext_li {
       let key = normalize_ext_name(&ext.name);
@@ -622,47 +627,51 @@ impl EmbedPluginHost {
         if let Some(existing) = registry.installed_in(scope, &key)
           && (existing.schema != ext.schema || existing.version != ext.version)
         {
-          let _ = registry.drop_extension_in(scope, &key, true);
+          registry.apply_undo_li_in(scope, vec![PluginUndoOp::RemoveInstalled(key.clone())]);
         }
         if !registry.is_installed_in(scope, &key) {
-          let _ = registry.record_installed_in(
-            scope,
-            InstalledExtension {
-              oid: 0,
-              name: key,
-              schema: ext.schema.clone(),
-              version: ext.version.clone(),
-              relocatable: ext.relocatable,
-              comment: ext.comment.clone(),
-              from_native_abi: true,
-              func_name_li: Vec::new(),
-              func_sig_li: Vec::new(),
-              type_name_li: Vec::new(),
-              op_def_li: Vec::new(),
-              guc_name_li: Vec::new(),
-              index_am_li: Vec::new(),
-              require_li: Vec::new(),
-            },
-          );
+          registry
+            .record_installed_in(
+              scope,
+              InstalledExtension {
+                oid: 0,
+                name: key,
+                schema: ext.schema.clone(),
+                version: ext.version.clone(),
+                relocatable: ext.relocatable,
+                comment: ext.comment.clone(),
+                from_native_abi: true,
+                func_name_li: Vec::new(),
+                func_sig_li: Vec::new(),
+                type_name_li: Vec::new(),
+                op_def_li: Vec::new(),
+                guc_name_li: Vec::new(),
+                index_am_li: Vec::new(),
+                require_li: Vec::new(),
+              },
+            )
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.message.to_string()))?;
         }
       } else if registry.has_builtin(&ext.name) {
         if let Some(existing) = registry.installed_in(scope, &key)
           && (existing.schema != ext.schema || existing.version != ext.version)
         {
-          let _ = registry.drop_extension_in(scope, &key, true);
+          registry.apply_undo_li_in(scope, vec![PluginUndoOp::RemoveInstalled(key.clone())]);
         }
         if !registry.is_installed_in(scope, &key) {
-          let _ = registry.install_builtin_in(
-            scope,
-            &ext.name,
-            InstallExtOpt {
-              schema: Some(&ext.schema),
-              version: Some(&ext.version),
-              if_not_exists: true,
-              cascade: true,
-            },
-            None,
-          );
+          registry
+            .install_builtin_in(
+              scope,
+              &ext.name,
+              InstallExtOpt {
+                schema: Some(&ext.schema),
+                version: Some(&ext.version),
+                if_not_exists: true,
+                cascade: true,
+              },
+              None,
+            )
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.message.to_string()))?;
         }
       }
     }
@@ -673,7 +682,7 @@ impl EmbedPluginHost {
     }
     self.state_map.borrow_mut().insert(scope, fresh);
     for (_, _, cf) in c_li {
-      let _ = self.load_c_func(
+      self.load_c_func(
         CFuncLoadReq {
           sql_name: cf.name.clone(),
           module_path: cf.module_path.clone(),
@@ -689,7 +698,33 @@ impl EmbedPluginHost {
         },
         registry,
         true,
-      );
+      )?;
     }
+    Ok(())
+  }
+
+  /// Clears every extension and C-function record cached for one database.
+  ///
+  /// Eviction cannot await catalog cleanup, so the registry work here is
+  /// expressed as infallible undo operations.
+  pub(crate) fn clear_db_ext_scope(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    registry: &mut PluginRegistry,
+  ) {
+    let scope = PluginScope::new(tenant_id, db_id);
+    let Some(previous) = self.state_map.borrow_mut().remove(&scope) else {
+      return;
+    };
+    for cf in &previous.c_func_li {
+      registry.remove_func_in(scope, &cf.name, &cf.arg_ty_li, false);
+    }
+    let undo_li: Vec<_> = previous
+      .ext_meta_map
+      .into_keys()
+      .map(PluginUndoOp::RemoveInstalled)
+      .collect();
+    registry.apply_undo_li_in(scope, undo_li);
   }
 }
