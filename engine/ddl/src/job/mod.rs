@@ -469,10 +469,11 @@ impl<B: KvClient> DdlQueue<B> {
     let Some(current) = self.read_lease(lease.shard, ts, budget).await? else {
       return Err(Error::LeaseLost);
     };
-    if current.owner_id != self.owner_id
-      || current.lease_epoch != lease.lease_epoch
-      || !current.is_live(now_ms)
-    {
+    // Expiry alone is not a loss: only a committed takeover changes the owner
+    // or bumps the epoch, and that takeover conflicts with this rewrite. A
+    // batch slower than the TTL must renew its own expired row instead of
+    // failing a job no peer has claimed.
+    if current.owner_id != self.owner_id || current.lease_epoch != lease.lease_epoch {
       return Err(Error::LeaseLost);
     }
     let lease_key = anydb_catalog::ddl_shard_lease_key(lease.shard);
@@ -546,14 +547,14 @@ impl<B: KvClient> DdlQueue<B> {
       return Err(Error::LeaseLost);
     }
     let ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(ts);
     let Some(current) = self.read_lease(lease.shard, ts, budget).await? else {
       return Err(Error::LeaseLost);
     };
-    if current.owner_id != self.owner_id
-      || current.lease_epoch != lease.lease_epoch
-      || !current.is_live(now_ms)
-    {
+    // The row is still ours while no takeover committed: an expired owner can
+    // finish or renew, and a real takeover is detected by the changed owner or
+    // bumped epoch. This is what keeps a final slow batch from failing the
+    // archive/validation of work that nobody else claimed.
+    if current.owner_id != self.owner_id || current.lease_epoch != lease.lease_epoch {
       return Err(Error::LeaseLost);
     }
     Ok(())
@@ -574,10 +575,10 @@ impl<B: KvClient> DdlQueue<B> {
     let Some(current) = self.read_lease(lease.shard, ts, budget).await? else {
       return Err(Error::LeaseLost);
     };
-    if current.owner_id != self.owner_id
-      || current.lease_epoch != lease.lease_epoch
-      || !current.is_live(now_ms)
-    {
+    // An expired row still owned by this epoch is renewable; a committed
+    // takeover always changes the owner or bumps the epoch and is rejected
+    // here, so the extension cannot steal a shard another worker now owns.
+    if current.owner_id != self.owner_id || current.lease_epoch != lease.lease_epoch {
       return Err(Error::LeaseLost);
     }
     if current.expire_ts_ms.saturating_sub(now_ms) > self.lease_ttl_ms / 2 {

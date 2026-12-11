@@ -27,10 +27,24 @@ const SCHEMA_CAS_RETRY_CNT: u32 = 4;
 /// Inputs for an atomic descriptor + GC task persistence transaction.
 pub(crate) struct PutTableGcReq<'a> {
   pub meta: &'a TableMeta,
+  /// Epoch floor this rewrite must not fall below.
   pub catalog_epoch: u64,
   pub ext_li: &'a TableExtList,
   pub expected_table_version: Option<u64>,
   pub bump_schema_ver: bool,
+  pub task_li: Vec<GcTask>,
+}
+
+/// Committed result of one descriptor + GC task transaction.
+pub(crate) struct PutTableGcOutcome {
+  /// Commit timestamp of the transaction.
+  pub commit_ts: u64,
+  /// Epoch the descriptor actually carries.
+  ///
+  /// A peer or a previous process incarnation may have advanced it beyond the
+  /// caller's floor, so the owner raises its in-memory epoch to this value.
+  pub catalog_epoch: u64,
+  /// Tasks finalised with `commit_ts`.
   pub task_li: Vec<GcTask>,
 }
 
@@ -39,7 +53,7 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
   catalog: &Catalog<B>,
   req: PutTableGcReq<'_>,
   budget: TimeoutBudget,
-) -> Result<(u64, Vec<GcTask>)> {
+) -> Result<PutTableGcOutcome> {
   let PutTableGcReq {
     meta,
     catalog_epoch,
@@ -63,7 +77,6 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
   } else {
     1
   };
-  let encoded_ext = meta.encode_with_ext(catalog_epoch, ext_li)?;
 
   for attempt in 0..max_attempts {
     let start_ts = backend.tso().await?;
@@ -98,19 +111,12 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
       }));
     }
     let observed = catalog.cache().observed_epoch(key);
-    let assertion = match (
-      expected_table_version,
-      obj_raw.as_deref().map(ObjHeader::decode).transpose()?,
-    ) {
+    let obj_header = obj_raw.as_deref().map(ObjHeader::decode).transpose()?;
+    let assertion = match (expected_table_version, obj_header) {
       (Some(expected), Some(header)) => {
         if header.table_version != expected || meta.table_version <= expected {
           return Err(Error::Catalog(AnydbCatalogError::InvalidTable {
             reason: "concurrent ddl changed the table descriptor",
-          }));
-        }
-        if header.catalog_epoch > catalog_epoch {
-          return Err(Error::Catalog(AnydbCatalogError::InvalidTable {
-            reason: "catalog epoch regressed",
           }));
         }
         Assertion::Exist
@@ -128,11 +134,6 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
             reason: "concurrent ddl changed the table descriptor",
           }));
         }
-        if header.catalog_epoch > catalog_epoch {
-          return Err(Error::Catalog(AnydbCatalogError::InvalidTable {
-            reason: "catalog epoch regressed",
-          }));
-        }
         Assertion::Exist
       }
       (None, None) => {
@@ -144,6 +145,10 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
         Assertion::NotExist
       }
     };
+    // The persisted epoch survives process restarts and peer writes, so it is
+    // the authoritative floor of this rewrite; the caller's epoch only seeds it.
+    let next_epoch = catalog_epoch.max(obj_header.map_or(0, |header| header.catalog_epoch));
+    let encoded_ext = meta.encode_with_ext(next_epoch, ext_li)?;
     let mut mutation_li = vec![
       MutationEntry::lock(&db_row_key),
       MutationEntry::put(&obj, &encoded_ext).with_assertion(assertion),
@@ -204,7 +209,11 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
         let _ = catalog
           .cache()
           .put_with_ext_if_fresh(meta.clone(), ext_li.clone(), observed);
-        return Ok((commit_ts, task_li));
+        return Ok(PutTableGcOutcome {
+          commit_ts,
+          catalog_epoch: next_epoch,
+          task_li,
+        });
       }
       Err(err) if bump_schema_ver && attempt + 1 < max_attempts && is_cas_conflict(&err) => {
         hio::maybe_yield().await;

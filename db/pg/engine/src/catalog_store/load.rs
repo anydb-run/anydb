@@ -37,6 +37,7 @@ pub(crate) async fn load_database<B: KvClient>(
   let mut loaded = LoadedDb {
     db,
     read_ts,
+    catalog_epoch: 0,
     schema_li: Vec::new(),
     table_li: Vec::new(),
     view_li: Vec::new(),
@@ -62,10 +63,11 @@ pub(crate) async fn load_database<B: KvClient>(
     loaded.schema_li.push(decode_schema_meta(&obj)?);
   }
   let table_start = loaded.table_li.len();
-  for (meta, ext_li) in catalog
+  for (meta, ext_li, catalog_epoch) in catalog
     .list_table_with_ext_li_at(tenant_id, db_id, read_ts, budget)
     .await?
   {
+    loaded.catalog_epoch = loaded.catalog_epoch.max(catalog_epoch);
     let DecodedTableExt {
       identity_col,
       fk_li,

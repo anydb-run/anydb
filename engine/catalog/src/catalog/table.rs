@@ -392,26 +392,37 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<(TableMeta, TableExtList)>> {
     let ts = self.backend.tso().await?;
-    self
-      .list_table_with_ext_li_at(tenant_id, db_id, Tso::new(ts), budget)
-      .await
+    Ok(
+      self
+        .list_table_with_ext_li_at(tenant_id, db_id, Tso::new(ts), budget)
+        .await?
+        .into_iter()
+        .map(|(meta, ext_li, _)| (meta, ext_li))
+        .collect(),
+    )
   }
 
-  /// Lists every table descriptor together with its dialect extensions at an
-  /// existing snapshot.
+  /// Lists every table descriptor together with its dialect extensions and the
+  /// catalog epoch its value was published under, at an existing snapshot.
+  ///
+  /// A core that starts cold reads the persisted epoch with the descriptors, so
+  /// its next rewrite continues the monotonic sequence instead of restarting it
+  /// from zero.
   pub async fn list_table_with_ext_li_at(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     ts: Tso,
     budget: TimeoutBudget,
-  ) -> Result<Vec<(TableMeta, TableExtList)>> {
+  ) -> Result<Vec<(TableMeta, TableExtList, u64)>> {
     let begin = obj_db_prefix(tenant_id.get(), db_id.get());
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_at(&begin, &end, ts.get(), budget).await?;
     let mut table_li = Vec::with_capacity(pair_li.len());
     for (_, raw) in pair_li {
-      table_li.push(TableMeta::decode_with_ext(&raw)?);
+      let header = ObjHeader::decode(&raw)?;
+      let (meta, ext_li) = TableMeta::decode_with_ext(&raw)?;
+      table_li.push((meta, ext_li, header.catalog_epoch));
     }
     Ok(table_li)
   }

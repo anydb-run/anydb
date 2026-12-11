@@ -302,10 +302,13 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   };
   if header.table_version != expected_table_version
     || next_meta.table_version <= expected_table_version
-    || header.catalog_epoch > catalog_epoch
   {
     return Ok(None);
   }
+  // A restarted or newly attached core seeds its epoch from the load, but a
+  // peer may have advanced the persisted value since; the surviving epoch is
+  // the floor of this rewrite so the swap can never regress it.
+  let next_epoch = catalog_epoch.max(header.catalog_epoch);
   let Some(view_raw) = view_raw else {
     return Ok(None);
   };
@@ -319,7 +322,7 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   live.populated = true;
   let next_view_obj = fence.meta_obj(&live);
 
-  let encoded_ext = next_meta.encode_with_ext(catalog_epoch, ext_li)?;
+  let encoded_ext = next_meta.encode_with_ext(next_epoch, ext_li)?;
   let mut mutation_li = vec![
     MutationEntry::lock(&db_row_key),
     MutationEntry::put(&table_key, &encoded_ext).with_assertion(Assertion::Exist),

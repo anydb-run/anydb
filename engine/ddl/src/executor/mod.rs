@@ -8,6 +8,8 @@
 //! convergence barrier. A user statement fences its commit through the
 //! zero-RPC [`anydb_catalog::SchemaValidator`].
 
+use core::cell::Cell;
+
 use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_kv::KvClient;
@@ -39,7 +41,11 @@ pub use types::*;
 pub struct DdlExecutor<B: KvClient> {
   backend: B,
   alloc: SysIdAllocator<TiKvAutoIdStore<B>>,
-  catalog_epoch: u64,
+  /// Catalog epoch stamped on every descriptor this executor publishes.
+  ///
+  /// The owner raises it whenever its database epoch advances, so a restarted
+  /// or newly attached core never regresses the persisted sequence.
+  catalog_epoch: Cell<u64>,
   shard_cnt: u16,
   gc: GcQueue,
   queue: DdlQueue<B>,
@@ -57,11 +63,26 @@ impl<B: KvClient> DdlExecutor<B> {
     Ok(Self {
       alloc: SysIdAllocator::new(TiKvAutoIdStore::new(backend.clone()), AutoIdCfg::default())?,
       backend,
-      catalog_epoch,
+      catalog_epoch: Cell::new(catalog_epoch),
       shard_cnt,
       gc: GcQueue::new(),
       queue,
     })
+  }
+
+  /// Raises the catalog epoch this executor publishes.
+  ///
+  /// A restart load or a peer invalidation hands the surviving epoch over, so
+  /// the next descriptor rewrite continues from it instead of regressing.
+  #[inline]
+  pub fn observe_catalog_epoch(&self, epoch: u64) {
+    self.catalog_epoch.set(self.catalog_epoch.get().max(epoch));
+  }
+
+  /// Catalog epoch the next descriptor write carries.
+  #[inline]
+  pub fn catalog_epoch(&self) -> u64 {
+    self.catalog_epoch.get()
   }
 
   /// Borrows the storage backend.
