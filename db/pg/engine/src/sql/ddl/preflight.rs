@@ -89,7 +89,7 @@ pub(crate) fn preflight_ddl_li<B: KvClient>(
             let Some(name) = parts.last() else {
               continue;
             };
-            if !grant_target_exists(&state_li, engine, auth, search_li, object, name) {
+            if !grant_target_exists(&state_li, engine, auth, search_li, object, &parts) {
               return Err(grant_undefined_error(object, name));
             }
           }
@@ -278,10 +278,9 @@ fn directory_exists<B: KvClient>(
     DdlObject::Table => dir
       .table_in(tenant_id, db_id, schema.schema_id, name)
       .is_some(),
-    DdlObject::Sequence => dir.sequence_li(tenant_id, db_id).any(|entry| {
-      entry.meta.schema_id == schema.schema_id
-        && entry.meta.name.as_str().eq_ignore_ascii_case(name)
-    }),
+    DdlObject::Sequence => dir
+      .sequence_in(tenant_id, db_id, schema.schema_id, name)
+      .is_some(),
     DdlObject::View => dir
       .view_in(tenant_id, db_id, schema.schema_id, name)
       .is_some(),
@@ -294,17 +293,20 @@ fn directory_exists<B: KvClient>(
 
 /// Whether a `GRANT`/`REVOKE` target exists.
 ///
-/// A privilege statement resolves its target without a schema qualifier, so
-/// the simulated state is searched across schemas before the same unqualified
-/// directory lookup the executor performs.
+/// An explicit schema qualifier resolves the target directly; an unqualified
+/// target is searched across `search_path` before the same directory lookup
+/// the executor performs.
 fn grant_target_exists<B: KvClient>(
   state_li: &[ObjectState],
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   search_li: &[String],
   object: anydb_parser::GrantObject,
-  name: &str,
+  parts: &[String],
 ) -> bool {
+  let Some(name) = parts.last() else {
+    return false;
+  };
   let kind = match object {
     GrantObject::Table => DdlObject::Table,
     GrantObject::Sequence => DdlObject::Sequence,
@@ -315,6 +317,10 @@ fn grant_target_exists<B: KvClient>(
   };
   if kind == DdlObject::Schema {
     return state_exists(state_li, engine, auth, kind, "", name);
+  }
+  if parts.len() >= 2 {
+    let schema = parts[parts.len() - 2].as_str();
+    return state_exists(state_li, engine, auth, kind, schema, name);
   }
   let schema_name_li: Vec<&str> = search_li
     .iter()

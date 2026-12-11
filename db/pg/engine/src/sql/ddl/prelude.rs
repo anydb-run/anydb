@@ -15,9 +15,7 @@ pub(super) use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,
   IndexKeyAttr, IndexKind, IndexMeta, IndexState, MetaKind, SchemaFence, TableKey, TableMeta,
 };
-pub(super) use anydb_ddl::{
-  DdlCall, GcQueue, GcTask, HnswBuildCall, HnswBuildTarget, IndexBuildReq,
-};
+pub(super) use anydb_ddl::{DdlCall, HnswBuildCall, HnswBuildTarget, IndexBuildReq};
 pub(super) use anydb_engine_spi::SessionIdentity;
 pub(super) use anydb_exec::DataRow;
 pub(super) use anydb_fts::TiKvGinStore;
@@ -63,7 +61,7 @@ pub(super) use anydb_plugin_spi::{
   InstallExtOpt, PluginDelta, PluginRegistry, PluginScope, PluginUndoOp, normalize_ext_name,
 };
 pub(super) use anydb_sql_ir::PolicyCommand;
-pub(super) use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, index_scope_range};
+pub(super) use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 pub(super) use anydb_sysview::relation as sysview_relation;
 pub(super) use anydb_trigger::{
   Event as TriggerEvent, Level as TriggerLevel, Timing as TriggerTiming,

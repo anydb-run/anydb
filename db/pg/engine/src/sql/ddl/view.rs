@@ -352,7 +352,7 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
     );
     // Tier-2 GIN/HNSW indexes are keyed by the physical table, so the swap
     // must rebind them to the fresh physical id even though no rows remain.
-    rebind_ext_after_truncate(engine, auth, &mut backing_meta).await?;
+    rebind_ext_after_truncate(engine, auth, &backing_meta)?;
 
     let mut next_entry = entry;
     next_entry.populated = false;
@@ -495,8 +495,8 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
     }
     // A staged Tier-2 index was written under the staging physical id; rebind
     // it to the now-visible id.
-    let mut updated_meta = host.backing_meta().clone();
-    rebind_ext_after_truncate(engine, auth, &mut updated_meta).await?;
+    let updated_meta = host.backing_meta().clone();
+    rebind_ext_after_truncate(engine, auth, &updated_meta)?;
     if let Some(slot) = engine.dir.borrow_mut().table_mut_in(
       auth.tenant_id,
       auth.db_id,

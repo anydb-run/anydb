@@ -727,6 +727,21 @@ fn drop_index_resolves_the_qualified_schema_without_shadowing() -> TestResult {
     run(&mut session, "CREATE INDEX idx ON public.t (id)").await?;
     run(&mut session, "CREATE INDEX idx ON s2.t (id)").await?;
 
+    // An unqualified name follows the declared search_path order instead of
+    // the directory's hash iteration order.
+    run(&mut session, "SET search_path = s2, public").await?;
+    run(&mut session, "DROP INDEX idx").await?;
+    assert!(
+      index_in(&engine, tenant_id, db_id, "s2", "t", "idx").is_err(),
+      "the search_path drop must remove the s2 index first"
+    );
+    assert!(
+      index_in(&engine, tenant_id, db_id, "public", "t", "idx").is_ok(),
+      "the public index must survive an unqualified drop"
+    );
+
+    run(&mut session, "SET search_path = public").await?;
+    run(&mut session, "CREATE INDEX idx ON s2.t (id)").await?;
     run(&mut session, "DROP INDEX s2.idx").await?;
     assert!(
       index_in(&engine, tenant_id, db_id, "s2", "t", "idx").is_err(),
@@ -735,6 +750,15 @@ fn drop_index_resolves_the_qualified_schema_without_shadowing() -> TestResult {
     assert!(
       index_in(&engine, tenant_id, db_id, "public", "t", "idx").is_ok(),
       "the public index must survive"
+    );
+
+    // A missing target in a multi-target list rejects the whole statement
+    // instead of silently dropping the targets that do exist.
+    let missing = run_err(&mut session, "DROP INDEX public.idx, s2.missing_idx").await?;
+    assert_eq!(missing.sqlstate, "42P01");
+    assert!(
+      index_in(&engine, tenant_id, db_id, "public", "t", "idx").is_ok(),
+      "a rejected multi-target drop must not remove existing indexes"
     );
 
     run(&mut session, "DROP INDEX public.idx").await?;

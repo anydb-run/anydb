@@ -13,8 +13,8 @@ use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
 
 use super::{
-  CreateIndexReport, DdlCall, DdlExecutor, DropIndexReport, GinBackfillHost, IndexBuildReq,
-  NoGinHost, decode_projected,
+  CreateIndexReport, DdlCall, DdlExecutor, DropIndexReport, GinBackfillHost, HnswBuildTarget,
+  IndexBuildReq, NoGinHost, decode_projected,
   family::FamilyBuild,
   index_build::{BackfillCtx, BackfillRun, IndexBuild, RowPair, backfill_projection},
   is_retryable_write, read_required, read_table_at, set_index_state, successor,
@@ -111,7 +111,7 @@ impl<B: KvClient> DdlExecutor<B> {
         }
         Err(err) => {
           if let Err(rollback) = self
-            .rollback_index(&current, index.index_id, budget, abort)
+            .rollback_index(&current, index.index_id, budget, abort, None)
             .await
           {
             log::warn!("index rollback failed: {rollback}");
@@ -226,7 +226,7 @@ impl<B: KvClient> DdlExecutor<B> {
         continue;
       }
       let (commit_ts, next, task_id) = self
-        .finish_index_drop(meta, index_id, budget, abort)
+        .finish_index_drop(meta, index_id, budget, abort, None)
         .await?;
       state_li.push(IndexState::Absent);
       return Ok((commit_ts, next, task_id, state_li));
@@ -560,6 +560,7 @@ impl<B: KvClient> DdlExecutor<B> {
     index_id: IndexId,
     budget: TimeoutBudget,
     abort: &AbortToken,
+    hnsw_target: Option<HnswBuildTarget>,
   ) -> Result<()> {
     loop {
       let start_ts = self.backend().tso().await?;
@@ -596,7 +597,7 @@ impl<B: KvClient> DdlExecutor<B> {
         continue;
       }
       self
-        .finish_index_drop(meta, index_id, budget, abort)
+        .finish_index_drop(meta, index_id, budget, abort, hnsw_target)
         .await?;
       return Ok(());
     }
@@ -612,6 +613,7 @@ impl<B: KvClient> DdlExecutor<B> {
     index_id: IndexId,
     budget: TimeoutBudget,
     abort: &AbortToken,
+    hnsw_target: Option<HnswBuildTarget>,
   ) -> Result<(u64, TableMeta, Option<u64>)> {
     let (commit_ts, current, task_id, ver) = self
       .retry_schema_cas(budget, |start_ts| async move {
@@ -626,11 +628,14 @@ impl<B: KvClient> DdlExecutor<B> {
         }
         let index_key_id =
           i64::try_from(index_id.get()).map_err(|_| Error::InvalidTable("index id overflows"))?;
-        let range = range_pair(&index_scope_range(
-          current.phys_table_id,
-          index_key_id,
-          current.scope_id,
-        ));
+        // A partitioned HNSW build writes every leaf node into the parent
+        // physical graph, so the orphaned range must be taken from that
+        // explicit target instead of the leaf descriptor.
+        let (phys_table_id, scope_id) = hnsw_target
+          .map_or((current.phys_table_id, current.scope_id), |target| {
+            (target.phys_table_id, target.scope_id)
+          });
+        let range = range_pair(&index_scope_range(phys_table_id, index_key_id, scope_id));
         current.index_li.retain(|item| item.index_id != index_id);
         current.table_version = current.table_version.saturating_add(1);
         let task_id = self.next_task_id(start_ts, budget).await?;
@@ -638,8 +643,8 @@ impl<B: KvClient> DdlExecutor<B> {
           task_id,
           current.tenant_id.get(),
           start_ts,
-          current.phys_table_id,
-          current.scope_id.map(ScopeId::get),
+          phys_table_id,
+          scope_id.map(ScopeId::get),
           vec![range],
         );
         let (ver, mut mutation_li) = self

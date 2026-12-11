@@ -186,11 +186,10 @@ pub(super) fn pl_return_oid(src: &str, ret: RetKind) -> u32 {
         && let Some(ret_id) = def.return_type
         && let Node::Type(tn) = parsed.arena.node(ret_id)
       {
-        // The routine source was type-checked when it was compiled, so an
-        // unknown name here is a catalog/invariant mismatch; surface it as
-        // `Unknown` rather than silently rewriting the declared type.
+        // Catalog types (enums, domains) are absent from the static map but
+        // backed by text, matching the `tier2/sql_routine` signature rule.
         let base = tn.builtin.unwrap_or_else(|| {
-          resolve_exact_type_and_elem(tn.span.slice(src)).map_or(SqlType::Unknown, |(ty, _)| ty)
+          resolve_exact_type_and_elem(tn.span.slice(src)).map_or(SqlType::Text, |(ty, _)| ty)
         });
         let elem = (tn.array_dim > 0).then_some(base);
         let ty = if tn.array_dim > 0 {
@@ -336,7 +335,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     let mut arg_mode_li = Vec::with_capacity(func.param_li.len());
     for param in &func.param_li {
       let (ty, elem) =
-        resolve_exact_type_and_elem(&param.type_name).unwrap_or((SqlType::Unknown, None));
+        resolve_exact_type_and_elem(&param.type_name).unwrap_or((SqlType::Text, None));
       all_arg_ty_li.push(type_pg_oid(ty, elem));
       arg_mode_li.push(param_mode_char(param.mode, func.ret == RetKind::Table));
     }

@@ -12,7 +12,7 @@ pub(crate) type ResolvedType = (SqlType, Option<SqlType>);
 ///
 /// Whitespace and fixed lengths (`varchar(10)[]`, `int4[][]`) are accepted so
 /// a modifier never hides an array marker.
-fn strip_array_suffix(raw: &str) -> (&str, bool) {
+pub(crate) fn strip_array_suffix(raw: &str) -> (&str, bool) {
   let mut end = raw.len();
   let mut is_array = false;
   loop {
@@ -59,7 +59,7 @@ fn strip_type_modifier(raw: &str) -> Cow<'_, str> {
   Cow::Owned(out)
 }
 
-/// Resolves one exact PostgreSQL type name without allocating.
+/// Resolves one exact PostgreSQL type name without building a diagnostic.
 ///
 /// Array suffixes are stripped before the modifier and schema prefix, so
 /// `numeric(10, 2)[]` and `int4[][]` keep both their base type and array flag.

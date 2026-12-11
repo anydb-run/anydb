@@ -115,7 +115,6 @@ pub(super) async fn exec_drop<B: KvClient>(
       // `DdlExecutor`, which removes the descriptor row and queues its GC
       // range in the same catalog transaction.
       let mut plain_drop_li: Vec<(TableMeta, Vec<IndexId>)> = Vec::new();
-      let mut found_name_li: Vec<String> = Vec::new();
       // GIN/HNSW descriptors removed by `executor.drop_index` still need their
       // Tier-2 runtime state evicted; the executor already queued their range.
       let mut tier2_evict_li: Vec<(String, bool)> = Vec::new();
@@ -151,27 +150,37 @@ pub(super) async fn exec_drop<B: KvClient>(
               })
               .collect()
           };
-          let Some((_, anchor)) = dir.table_li(auth.tenant_id, auth.db_id).find(|(_, embed)| {
-            schema_id_li.contains(&embed.meta.schema_id)
-              && embed
-                .meta
-                .index_li
-                .iter()
-                .any(|index| index.name.as_str().eq_ignore_ascii_case(idx_name))
-          }) else {
-            continue;
-          };
-          let mut hit = false;
-          for index in &anchor.meta.index_li {
-            if index.name.as_str().eq_ignore_ascii_case(idx_name) {
-              if !target_id_li.contains(&index.index_id) {
+          // Follow the `search_path` order and stop at the first schema that
+          // holds a matching index, so a same-named index in a later schema
+          // cannot shadow the intended target.
+          let mut found = false;
+          for schema_id in &schema_id_li {
+            let anchor = dir.table_li(auth.tenant_id, auth.db_id).find(|(_, embed)| {
+              embed.meta.schema_id == *schema_id
+                && embed
+                  .meta
+                  .index_li
+                  .iter()
+                  .any(|index| index.name.as_str().eq_ignore_ascii_case(idx_name))
+            });
+            let Some((_, anchor)) = anchor else {
+              continue;
+            };
+            for index in &anchor.meta.index_li {
+              if index.name.as_str().eq_ignore_ascii_case(idx_name)
+                && !target_id_li.contains(&index.index_id)
+              {
                 target_id_li.push(index.index_id);
               }
-              hit = true;
             }
+            found = true;
+            break;
           }
-          if hit {
-            found_name_li.push(idx_name.to_ascii_lowercase());
+          if !found && !drop.if_exists {
+            return Err(pg_error(
+              SQLSTATE_UNDEFINED_TABLE,
+              format!("index \"{}\" does not exist", parts.join(".")),
+            ));
           }
         }
         // Every partition child stores a remapped copy of the parent index and
@@ -200,19 +209,6 @@ pub(super) async fn exec_drop<B: KvClient>(
             "drop index",
           )?;
           plain_drop_li.push((embed.meta.clone(), index_id_li));
-        }
-      }
-      if !drop.if_exists {
-        for idx_name in &name_li {
-          if !found_name_li
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(idx_name))
-          {
-            return Err(pg_error(
-              SQLSTATE_UNDEFINED_TABLE,
-              format!("index \"{idx_name}\" does not exist"),
-            ));
-          }
         }
       }
       let target_table_id_li: Vec<u64> = plain_drop_li
