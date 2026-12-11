@@ -428,7 +428,7 @@ pub(super) async fn exec_truncate<B: KvClient>(
       .0
       .invalidate_table(auth.tenant_id.get(), auth.db_id.get(), tid);
 
-    rebind_ext_after_truncate(engine, auth, executor.as_ref(), &mut next_meta, budget).await?;
+    rebind_ext_after_truncate(engine, auth, &mut next_meta).await?;
 
     if let Some(slot) = engine.dir.borrow_mut().table_mut_in(
       auth.tenant_id,
@@ -491,9 +491,7 @@ pub(super) async fn exec_truncate<B: KvClient>(
 pub(super) async fn rebind_ext_after_truncate<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
-  executor: &anydb_ddl::DdlExecutor<B>,
   meta: &mut TableMeta,
-  budget: TimeoutBudget,
 ) -> PgResult<()> {
   let tid = meta.table_id.get();
   let mut gin_li = engine.tier2.gin_snapshot_li_for_table(tid);
@@ -508,20 +506,9 @@ pub(super) async fn rebind_ext_after_truncate<B: KvClient>(
     hnsw.phys_table_id = meta.phys_table_id;
     hnsw.scope_id = meta.scope_id;
   }
-  let (identity_col, fk_li) = engine
-    .dir
-    .borrow()
-    .table_by_id(auth.tenant_id, auth.db_id, meta.table_id)
-    .map_or((None, Vec::new()), |e| (e.identity_col, e.fk_li.clone()));
-  let part_entry = engine
-    .tier2
-    .part_snapshot_for_table(auth.tenant_id, auth.db_id, tid);
-  let ext_li = catalog_store::encode_table_ext(identity_col, &fk_li, part_entry.as_ref());
-  let outcome = executor
-    .alter_table_with_ext(meta, &ext_li, budget)
-    .await
-    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-  meta.table_version = outcome.table_version;
+  // The truncate swap already persisted the descriptor and its extension
+  // payload. Re-encoding the same payload through a second CAS would only bump
+  // the version again, so the cache invalidation below is all that remains.
   engine.catalog.cache().remove(TableKey::new(
     auth.tenant_id,
     auth.db_id,

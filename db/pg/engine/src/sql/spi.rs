@@ -102,10 +102,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
           self.clear_pending_routine();
           self.notify_buf.rollback();
           self.restore_local_guc();
-          if let Err(rollback_err) = self
-            .finish_plugin_txn(false, self.simple_batch_budget)
-            .await
-          {
+          if let Err(rollback_err) = self.rollback_plugin_txn(self.simple_batch_budget).await {
             log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
           }
           self.txn_read_only = false;
@@ -115,11 +112,12 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
           self.txn_state = TransactionStatus::Idle;
           return Err(err);
         }
-        if let Err(rollback_err) = self
-          .finish_plugin_txn(!pristine, self.simple_batch_budget)
-          .await
-        {
-          log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
+        if pristine {
+          if let Err(rollback_err) = self.rollback_plugin_txn(self.simple_batch_budget).await {
+            log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
+          }
+        } else {
+          self.commit_plugin_txn();
         }
         if !self.notify_buf.is_empty() {
           let committed = self.notify_buf.commit();
@@ -138,10 +136,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       self.gin_discard();
       self.clear_pending_routine();
       self.notify_buf.rollback();
-      if let Err(rollback_err) = self
-        .finish_plugin_txn(false, self.simple_batch_budget)
-        .await
-      {
+      if let Err(rollback_err) = self.rollback_plugin_txn(self.simple_batch_budget).await {
         log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
       }
     }
@@ -716,7 +711,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
     self.clear_pending_routine();
     self.notify_buf.rollback();
     self.restore_local_guc();
-    if let Err(rollback_err) = self.finish_plugin_txn(false, TimeoutBudget::empty()).await {
+    if let Err(rollback_err) = self.rollback_plugin_txn(TimeoutBudget::empty()).await {
       log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
     }
     self.txn_read_only = false;

@@ -88,6 +88,10 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
         index: target_idx,
         // Postings and graph rows of a partitioned family are rooted at the
         // parent physical table, so every leaf build shares that key space.
+        hnsw_target: is_hnsw.then_some(HnswBuildTarget {
+          phys_table_id: table_meta.phys_table_id,
+          scope_id: table_meta.scope_id,
+        }),
         gin_cfg: EmbedGinCfg {
           phys_table_id: table_meta.phys_table_id,
           index_id: new_index.index_id.get(),
@@ -207,6 +211,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     call,
     meta: table_meta,
     index: new_index.clone(),
+    hnsw_target: None,
     gin_cfg: EmbedGinCfg {
       phys_table_id: table_meta.phys_table_id,
       index_id: new_index.index_id.get(),
@@ -279,6 +284,7 @@ struct BuildReq<'a, B: KvClient> {
   meta: &'a TableMeta,
   index: IndexMeta,
   gin_cfg: EmbedGinCfg,
+  hnsw_target: Option<HnswBuildTarget>,
   is_gin: bool,
 }
 
@@ -293,6 +299,7 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
     meta,
     index,
     gin_cfg,
+    hnsw_target,
     is_gin,
   } = req;
   let build = if is_gin {
@@ -314,6 +321,16 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
           call,
           gin: &mut host,
         },
+      )
+      .await
+  } else if let Some(target) = hnsw_target {
+    executor
+      .create_index_hnsw(
+        meta,
+        index,
+        handle_col(meta),
+        1_024,
+        HnswBuildCall { call, target },
       )
       .await
   } else {

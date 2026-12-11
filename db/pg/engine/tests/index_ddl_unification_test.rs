@@ -99,6 +99,31 @@ fn index_of(
     .ok_or_else(|| format!("index {index} is missing").into())
 }
 
+fn index_in(
+  engine: &EngineCtx<MockTiKvClient>,
+  tenant: TenantId,
+  db: DatabaseId,
+  schema: &str,
+  table: &str,
+  index: &str,
+) -> Result<IndexMeta, Box<dyn error::Error>> {
+  let dir = engine.dir.borrow();
+  let schema_meta = dir
+    .schema(tenant, db, schema)
+    .ok_or_else(|| format!("schema {schema} is missing"))?;
+  dir
+    .table_in(tenant, db, schema_meta.schema_id, table)
+    .and_then(|embed| {
+      embed
+        .meta
+        .index_li
+        .iter()
+        .find(|item| item.name.as_str() == index)
+        .cloned()
+    })
+    .ok_or_else(|| format!("index {schema}.{table}.{index} is missing").into())
+}
+
 fn table_id(
   engine: &EngineCtx<MockTiKvClient>,
   tenant: TenantId,
@@ -115,6 +140,15 @@ fn table_id(
 
 fn is_binary(raw: &[u8]) -> bool {
   raw.starts_with(&EXPR_MAGIC.to_le_bytes())
+}
+
+async fn nearest_phnsw(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  probe: &str,
+) -> Result<String, Box<dyn error::Error>> {
+  let sql =
+    format!("SELECT id FROM phnsw ORDER BY vec_l2_distance(emb, '{probe}'::vector) LIMIT 1");
+  run(session, &sql).await.map(|out| cell(&out, 0, 0))
 }
 
 #[test]
@@ -523,6 +557,188 @@ fn hnsw_online_build_reload_drop_and_explicit_txn_rejection() -> TestResult {
       .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
       .await?;
     assert!(!engine.tier2.has_hnsw(tid), "dropped HNSW stays dropped");
+    Ok(())
+  })
+}
+
+#[test]
+fn partitioned_hnsw_shares_the_parent_graph_across_dml_and_reload() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    run(&mut session, "CREATE EXTENSION vector").await?;
+    run(
+      &mut session,
+      "CREATE TABLE phnsw (id int4 PRIMARY KEY, emb vector(3)) PARTITION BY RANGE (id)",
+    )
+    .await?;
+    for (name, from, to) in [
+      ("phnsw_neg", -100, 0),
+      ("phnsw_p1", 0, 100),
+      ("phnsw_p2", 100, 200),
+    ] {
+      run(
+        &mut session,
+        &format!("CREATE TABLE {name} PARTITION OF phnsw FOR VALUES FROM ({from}) TO ({to})"),
+      )
+      .await?;
+    }
+    run(
+      &mut session,
+      "INSERT INTO phnsw VALUES (1, '[1,0,0]'), (101, '[0,1,0]'), (-5, '[0,0,1]')",
+    )
+    .await?;
+    run(
+      &mut session,
+      "CREATE INDEX phnsw_hnsw ON phnsw USING hnsw (emb vector_l2_ops)",
+    )
+    .await?;
+    let tid = table_id(&engine, tenant_id, db_id, "phnsw")?;
+    assert!(engine.tier2.has_hnsw(tid));
+    // The backfilled historical rows live in the parent physical graph.
+    assert_eq!(nearest_phnsw(&mut session, "[0.9,0.1,0]").await?, "1");
+
+    run(
+      &mut session,
+      "INSERT INTO phnsw VALUES (102, '[0.95,0.05,0]')",
+    )
+    .await?;
+    assert_eq!(nearest_phnsw(&mut session, "[0.95,0.05,0]").await?, "102");
+
+    run(&mut session, "DELETE FROM phnsw WHERE id = 1").await?;
+    // A negative primary key is encoded exactly like the backfill node id.
+    run(
+      &mut session,
+      "UPDATE phnsw SET emb = '[1,0,0]' WHERE id = -5",
+    )
+    .await?;
+    assert_eq!(nearest_phnsw(&mut session, "[1,0,0]").await?, "-5");
+    run(&mut session, "DELETE FROM phnsw WHERE id = -5").await?;
+    assert_eq!(nearest_phnsw(&mut session, "[1,0,0]").await?, "102");
+
+    engine.mark_db_stale(tenant_id, db_id, 0, None);
+    engine
+      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
+      .await?;
+    assert!(engine.tier2.has_hnsw(tid), "partitioned HNSW restored");
+    assert_eq!(nearest_phnsw(&mut session, "[1,0,0]").await?, "102");
+
+    run(&mut session, "DROP INDEX phnsw_hnsw").await?;
+    assert!(
+      !engine.tier2.has_hnsw(tid),
+      "DROP INDEX evicts the parent graph"
+    );
+    assert!(index_of(&engine, tenant_id, db_id, "phnsw", "phnsw_hnsw").is_err());
+    Ok(())
+  })
+}
+
+#[test]
+fn hnsw_rejects_non_vector_expression_unique_and_multi_column() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session, _tenant_id, _db_id) = new_session().await?;
+    run(&mut session, "CREATE EXTENSION vector").await?;
+    run(
+      &mut session,
+      "CREATE TABLE hbad (id int4 PRIMARY KEY, emb vector(3), other vector(3), body text)",
+    )
+    .await?;
+    for sql in [
+      "CREATE UNIQUE INDEX hbad_u ON hbad USING hnsw (emb vector_l2_ops)",
+      "CREATE INDEX hbad_e ON hbad USING hnsw ((id + 1))",
+      "CREATE INDEX hbad_p ON hbad USING hnsw (emb vector_l2_ops) WHERE id > 0",
+      "CREATE INDEX hbad_m ON hbad USING hnsw (emb vector_l2_ops, other vector_l2_ops)",
+      "CREATE INDEX hbad_t ON hbad USING hnsw (body text_ops)",
+    ] {
+      assert_eq!(run_err(&mut session, sql).await?.sqlstate, "0A000", "{sql}");
+    }
+    Ok(())
+  })
+}
+
+#[test]
+fn explicit_txn_expression_indexes_and_gin_mixed_expression() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    run(
+      &mut session,
+      "CREATE TABLE txn_expr (id int8 PRIMARY KEY, email text, body text)",
+    )
+    .await?;
+    run(
+      &mut session,
+      "INSERT INTO txn_expr VALUES (1, 'A@x.com', 'alpha'), (2, 'a@x.com', 'beta')",
+    )
+    .await?;
+    // A duplicate expression key must be detected before the descriptor is
+    // published, even inside an explicit transaction block.
+    run(&mut session, "BEGIN").await?;
+    let dupe = run_err(
+      &mut session,
+      "CREATE UNIQUE INDEX txn_expr_lower ON txn_expr ((lower(email)))",
+    )
+    .await?;
+    assert_eq!(dupe.sqlstate, "23505");
+    run(&mut session, "ROLLBACK").await?;
+    assert!(
+      index_of(&engine, tenant_id, db_id, "txn_expr", "txn_expr_lower").is_err(),
+      "a rejected unique expression index must not publish metadata"
+    );
+
+    run(&mut session, "BEGIN").await?;
+    run(
+      &mut session,
+      "CREATE INDEX txn_expr_lower ON txn_expr ((lower(email)))",
+    )
+    .await?;
+    run(&mut session, "COMMIT").await?;
+    let rows = run(
+      &mut session,
+      "SELECT id FROM txn_expr WHERE lower(email) = 'a@x.com' ORDER BY id",
+    )
+    .await?;
+    assert_eq!(rows.row_li.len(), 2);
+
+    // A GIN key list may not silently drop a non-text expression column.
+    let mixed = run_err(
+      &mut session,
+      "CREATE INDEX txn_expr_gin ON txn_expr USING gin (to_tsvector('simple', body), lower(body))",
+    )
+    .await?;
+    assert_eq!(mixed.sqlstate, "0A000");
+    assert!(
+      index_of(&engine, tenant_id, db_id, "txn_expr", "txn_expr_gin").is_err(),
+      "a rejected GIN index must not publish metadata"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn drop_index_resolves_the_qualified_schema_without_shadowing() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    run(&mut session, "CREATE SCHEMA s2").await?;
+    run(&mut session, "CREATE TABLE public.t (id int8 PRIMARY KEY)").await?;
+    run(&mut session, "CREATE TABLE s2.t (id int8 PRIMARY KEY)").await?;
+    run(&mut session, "CREATE INDEX idx ON public.t (id)").await?;
+    run(&mut session, "CREATE INDEX idx ON s2.t (id)").await?;
+
+    run(&mut session, "DROP INDEX s2.idx").await?;
+    assert!(
+      index_in(&engine, tenant_id, db_id, "s2", "t", "idx").is_err(),
+      "the qualified drop removed the s2 index"
+    );
+    assert!(
+      index_in(&engine, tenant_id, db_id, "public", "t", "idx").is_ok(),
+      "the public index must survive"
+    );
+
+    run(&mut session, "DROP INDEX public.idx").await?;
+    assert!(index_in(&engine, tenant_id, db_id, "public", "t", "idx").is_err());
     Ok(())
   })
 }

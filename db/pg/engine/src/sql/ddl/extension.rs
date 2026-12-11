@@ -395,13 +395,17 @@ pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>
   {
     // Autocommit has no session plugin log, so the whole native install runs
     // against a statement-scoped log that is rolled back as one unit.
-    let statement_txn = plugin_txn.is_none().then(|| {
-      Rc::new(RefCell::new(PluginTxnState::new(PluginScope::new(
+    let own_txn = plugin_txn.is_none();
+    let owned_txn;
+    let plugin_txn = if let Some(txn) = plugin_txn {
+      txn
+    } else {
+      owned_txn = Rc::new(RefCell::new(PluginTxnState::new(PluginScope::new(
         auth.tenant_id,
         auth.db_id,
-      ))))
-    });
-    let plugin_txn = plugin_txn.or(statement_txn.as_ref());
+      ))));
+      &owned_txn
+    };
     let result: PgResult<()> = async {
       let local_exists = engine
         .plugin_host
@@ -451,7 +455,7 @@ pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>
             name: dep,
             schema: Some(prepared.schema.as_str()),
             cascade: true,
-            plugin_txn,
+            plugin_txn: Some(plugin_txn),
             budget,
           }))
           .await?;
@@ -487,7 +491,7 @@ pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>
           PluginDdl {
             engine,
             auth,
-            txn: plugin_txn,
+            txn: Some(plugin_txn),
             budget,
           },
           txn,
@@ -497,42 +501,16 @@ pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>
         ))
         .await
       {
-        if plugin_txn.is_none() {
-          // Autocommit scripts have no delta, so drop every function the
-          // partial script registered before the failing statement.
-          let before_li = before_func_li.as_deref().unwrap_or_default();
-          let new_func_li = engine.plugin_reg.borrow().all_func_li_in(scope);
-          let mut reg = engine.plugin_reg.borrow_mut();
-          for func in new_func_li {
-            let sig = FuncSig {
-              name: func.name.to_string(),
-              arg_ty_li: func.arg_ty_li.to_vec(),
-              variadic: func.variadic,
-            };
-            if !before_li.contains(&sig) {
-              reg.remove_func_in(scope, &sig.name, &sig.arg_ty_li, sig.variadic);
-            }
-          }
-        }
         return Err(err);
       }
       // Script-declared types are registered before the catalog row so a later
       // failure can undo them through the same delta as every other object.
-      let (type_name_li, mut local_delta) = if needs_script {
+      let type_name_li = if needs_script {
         register_script_type_li(engine, scope, plugin_txn, &prepared.stmt_li)
       } else {
-        (Vec::new(), PluginDelta::new(scope))
+        Vec::new()
       };
-      if let Err(err) = persist_extension_record(engine, auth, &pext, plugin_txn, budget).await {
-        if plugin_txn.is_none() {
-          let undo_li = local_delta.take_all();
-          engine
-            .plugin_reg
-            .borrow_mut()
-            .apply_undo_li_in(scope, undo_li);
-        }
-        return Err(err);
-      }
+      persist_extension_record(engine, auth, &pext, Some(plugin_txn), budget).await?;
       if let Some(before_func_li) = before_func_li {
         let mut new_func_li = Vec::new();
         let mut new_func_sig_li = Vec::new();
@@ -566,45 +544,13 @@ pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>
           index_am_li: Vec::new(),
           require_li: Vec::new(),
         };
-        if let Err(err) = record_installed_scope(engine, auth, ext, plugin_txn) {
-          if plugin_txn.is_none() {
-            let undo_li = local_delta.take_all();
-            engine
-              .plugin_reg
-              .borrow_mut()
-              .apply_undo_li_in(scope, undo_li);
-            if let Some((schema_id, object_id)) =
-              engine
-                .plugin_host
-                .ext_meta_of(auth.tenant_id, auth.db_id, &name)
-            {
-              let _ = catalog_store::delete_ext_row(
-                &engine.catalog,
-                auth.tenant_id,
-                auth.db_id,
-                schema_id,
-                object_id,
-                budget,
-              )
-              .await;
-              let _ = engine
-                .plugin_host
-                .take_ext_meta(auth.tenant_id, auth.db_id, &name);
-              let _ = engine
-                .plugin_host
-                .take_ext_record(auth.tenant_id, auth.db_id, &name);
-            }
-          }
-          return Err(err);
-        }
+        record_installed_scope(engine, auth, ext, Some(plugin_txn))?;
       }
       Ok(())
     }
     .await;
-    if result.is_err()
-      && let Some(state_rc) = &statement_txn
-    {
-      rollback_statement_plugin_txn(engine, state_rc, budget).await?;
+    if result.is_err() && own_txn {
+      rollback_statement_plugin_txn(engine, plugin_txn, budget).await?;
     }
     result
   }

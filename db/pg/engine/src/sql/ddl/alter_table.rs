@@ -14,7 +14,7 @@ use super::{
   },
   database_role::require_table_owner,
   parse_table::{bit_typmod, bit_typmod_from_str, ident_in_text},
-  parse_util::{column_type, extract_add_col_type, node_list_name},
+  parse_util::{column_type, extract_add_col_type, node_list_name, resolve_declared_type},
   partition_spec::{parse_added_col_name, parse_part_bound_for, strip_partition_by},
   prelude::*,
 };
@@ -200,12 +200,41 @@ pub(super) async fn exec_alter_table<B: KvClient>(
             .and_then(|pos| rest.get(..pos))
             .unwrap_or(rest)
             .trim();
-          let (ty, elem) = resolve_type_and_elem(type_src)?;
+          let (ty, elem, enum_type_oid, typmod) = match action.definition.map(|id| arena.node(id)) {
+            Some(Node::Type(tn)) => {
+              let enum_type_oid = if tn.builtin.is_none() {
+                let part_li = node_list_part_li(arena, tn.name);
+                let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
+                resolve_enum(&ref_li)
+              } else {
+                None
+              };
+              let (base, elem) = if enum_type_oid.is_some() {
+                if tn.array_dim > 0 {
+                  (SqlType::AnyArray, Some(SqlType::Text))
+                } else {
+                  (SqlType::Text, None)
+                }
+              } else {
+                let plugin_reg = engine.plugin_reg.borrow();
+                let (base, elem, _) = column_type(arena, tn, Some(&plugin_reg))?;
+                (base, elem)
+              };
+              (base, elem, enum_type_oid, bit_typmod(arena, tn)?)
+            }
+            _ => {
+              let (base, elem, enum_type_oid) =
+                resolve_declared_type(engine, &resolve_enum, type_src)?;
+              let typmod = bit_typmod_from_str(base, type_src)?;
+              (base, elem, enum_type_oid, typmod)
+            }
+          };
           col.pg_type = ty;
           col.elem_type = elem;
+          col.enum_type_oid = enum_type_oid;
           // A `bit(n)` width lives in the type modifier, so it must move with
           // the type or later coercions fall back to a single bit.
-          col.typmod = bit_typmod_from_str(ty, type_src)?;
+          col.typmod = typmod;
         }
         dirty = true;
       }
@@ -266,9 +295,10 @@ pub(super) async fn exec_alter_table<B: KvClient>(
               }
             } else {
               let type_src = extract_add_col_type(&lower, &col_name);
-              let (base, elem) = resolve_type_and_elem(type_src)?;
+              let (base, elem, enum_type_oid) =
+                resolve_declared_type(engine, &resolve_enum, type_src)?;
               let typmod = bit_typmod_from_str(base, type_src)?;
-              (base, elem, None, typmod)
+              (base, elem, enum_type_oid, typmod)
             };
           let mut meta = ColumnMeta::new(next_col_id, &col_name, ty);
           // Preserve the declared `bit(n)` / `varbit(n)` width so inserts and
@@ -350,25 +380,6 @@ pub(super) async fn exec_alter_table<B: KvClient>(
                   matches!(index.kind, IndexKind::Gin { .. }),
                 ));
               }
-            }
-          }
-          let tid = embed.meta.table_id.get();
-          for gin in engine.tier2.gin_snapshot_li_for_table(tid) {
-            if gin.col_id == col_id
-              && !ext_index_drop_li
-                .iter()
-                .any(|(name, is_gin)| *is_gin && name.eq_ignore_ascii_case(&gin.index_name))
-            {
-              ext_index_drop_li.push((gin.index_name, true));
-            }
-          }
-          for hnsw in engine.tier2.hnsw_snapshot_li_for_table(tid) {
-            if hnsw.col_id == col_id
-              && !ext_index_drop_li
-                .iter()
-                .any(|(name, is_gin)| !*is_gin && name.eq_ignore_ascii_case(&hnsw.index_name))
-            {
-              ext_index_drop_li.push((hnsw.index_name, false));
             }
           }
 
@@ -663,7 +674,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
       _ => {}
     }
   }
-  if dirty || !ext_index_drop_li.is_empty() {
+  if dirty {
     flush_alter_table_ext(engine, auth, &mut embed, budget).await?;
   }
   let table_id = embed.meta.table_id.get();

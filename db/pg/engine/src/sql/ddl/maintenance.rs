@@ -5,13 +5,12 @@
 //! commands still parse and validate their targets against the live catalog,
 //! and `VACUUM ANALYZE` collects statistics through the regular analyze path.
 
-use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
 use anydb_parser::VacuumStmt;
 use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
 use hio_sync::AbortToken;
 
-use super::prelude::*;
+use super::{context::resolve_object_schema, prelude::*};
 use crate::{
   engine::TenantCatalog,
   sql::{
@@ -194,25 +193,12 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let index_part_li = analyze_ident_part_li(raw)
         .ok_or_else(|| pg_error(SQLSTATE_SYNTAX_ERROR, "CLUSTER index name is empty"))?;
       let index_name = index_part_li.last().map(String::as_str).unwrap_or_default();
-      let tid = embed.meta.table_id.get();
       let in_meta = embed
         .meta
         .index_li
         .iter()
         .any(|index| index.name.as_str().eq_ignore_ascii_case(index_name));
-      let in_gin = self
-        .engine
-        .tier2
-        .gin_snapshot_li_for_table(tid)
-        .iter()
-        .any(|index| index.index_name.eq_ignore_ascii_case(index_name));
-      let in_hnsw = self
-        .engine
-        .tier2
-        .hnsw_snapshot_li_for_table(tid)
-        .iter()
-        .any(|index| index.index_name.eq_ignore_ascii_case(index_name));
-      if !in_meta && !in_gin && !in_hnsw {
+      if !in_meta {
         return Err(pg_error(
           SQLSTATE_UNDEFINED_OBJECT,
           format!("index \"{index_name}\" does not exist"),
@@ -261,13 +247,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         }
       }
       "view" | "materialized view" => {
-        if !view_exists(
-          &dir,
-          self.auth.tenant_id,
-          self.auth.db_id,
-          &object_part_li,
-          &search_li,
-        ) {
+        if !view_exists(&self.engine, &self.auth, &object_part_li, &search_li) {
           return Err(pg_error(
             SQLSTATE_UNDEFINED_TABLE,
             format!("relation \"{}\" does not exist", object_part_li.join(".")),
@@ -430,7 +410,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     Ok(())
   }
 
-  /// Finds the owning table metadata for an index path across B-tree, GIN, and HNSW registries.
+  /// Finds the owning table metadata for an index path in the table descriptor.
   fn find_index_owner_table(&self, dir: &TenantCatalog, part_li: &[String]) -> Option<TableMeta> {
     let index_name = part_li.last().map(String::as_str)?;
     if index_name.is_empty() {
@@ -446,38 +426,17 @@ impl<B: KvClient> EmbedSqlSession<B> {
     } else {
       None
     };
-    if let Some((_, embed)) =
-      dir
-        .table_li(self.auth.tenant_id, self.auth.db_id)
-        .find(|(_, embed)| {
-          schema_filter.is_none_or(|sid| embed.meta.schema_id == sid)
-            && embed
-              .meta
-              .index_li
-              .iter()
-              .any(|index| index.name.as_str().eq_ignore_ascii_case(index_name))
-        })
-    {
-      return Some(embed.meta.clone());
-    }
-    let matches_scope = |tid: u64| {
-      dir
-        .table_by_id(self.auth.tenant_id, self.auth.db_id, TableId::new(tid))
-        .is_some_and(|embed| schema_filter.is_none_or(|sid| embed.meta.schema_id == sid))
-    };
-    let ext_tid = self
-      .engine
-      .tier2
-      .gin_table_of_name(index_name, matches_scope)
-      .or_else(|| {
-        self
-          .engine
-          .tier2
-          .hnsw_table_of_name(index_name, matches_scope)
-      })?;
     dir
-      .table_by_id(self.auth.tenant_id, self.auth.db_id, TableId::new(ext_tid))
-      .map(|embed| embed.meta.clone())
+      .table_li(self.auth.tenant_id, self.auth.db_id)
+      .find(|(_, embed)| {
+        schema_filter.is_none_or(|sid| embed.meta.schema_id == sid)
+          && embed
+            .meta
+            .index_li
+            .iter()
+            .any(|index| index.name.as_str().eq_ignore_ascii_case(index_name))
+      })
+      .map(|(_, embed)| embed.meta.clone())
   }
 }
 
@@ -543,34 +502,18 @@ fn split_word(text: &str) -> (&str, &str) {
 }
 
 /// Whether one relation path names a registered view.
-fn view_exists(
-  dir: &TenantCatalog,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
+fn view_exists<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
   part_li: &[String],
   search_li: &[String],
 ) -> bool {
-  let Some(name) = part_li.last() else {
-    return false;
-  };
-  if part_li.len() < 2 {
-    return search_li.iter().any(|schema_name| {
-      dir
-        .schema(tenant_id, db_id, schema_name)
-        .is_some_and(|schema| {
-          dir
-            .view_in(tenant_id, db_id, schema.schema_id, name)
-            .is_some()
-        })
-    });
-  }
-  let Some(schema_name) = part_li.get(part_li.len() - 2) else {
-    return false;
-  };
-  let Some(schema) = dir.schema(tenant_id, db_id, schema_name) else {
-    return false;
-  };
-  dir
-    .view_in(tenant_id, db_id, schema.schema_id, name)
-    .is_some()
+  resolve_object_schema(engine, auth, part_li, search_li, |schema_id, name| {
+    engine
+      .dir
+      .borrow()
+      .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+      .is_some()
+  })
+  .is_some()
 }

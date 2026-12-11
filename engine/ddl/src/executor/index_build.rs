@@ -6,7 +6,7 @@ use anydb_index::IndexSpec;
 use anydb_store::TableStore;
 use hio_sync::AbortToken;
 
-use super::same_index_definition;
+use super::{HnswBuildTarget, same_index_definition};
 use crate::error::{Error, Result};
 
 /// One scanned row key/value pair.
@@ -18,6 +18,8 @@ pub(super) struct IndexBuild<'a> {
   pub(super) index: &'a IndexMeta,
   pub(super) handle_col: ColId,
   pub(super) batch: u32,
+  /// Explicit HNSW physical target, overriding the descriptor's own identity.
+  pub(super) hnsw_target: Option<HnswBuildTarget>,
 }
 
 /// Borrowed inputs of one backfill batch.

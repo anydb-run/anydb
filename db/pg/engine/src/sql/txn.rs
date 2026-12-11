@@ -560,7 +560,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.clear_pending_routine();
       self.notify_buf.rollback();
       self.restore_local_guc();
-      if let Err(rollback_err) = self.finish_plugin_txn(false, budget).await {
+      if let Err(rollback_err) = self.rollback_plugin_txn(budget).await {
         log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
       }
       self.txn_read_only = false;
@@ -577,7 +577,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         self.clear_pending_routine();
         self.notify_buf.rollback();
         self.restore_local_guc();
-        if let Err(rollback_err) = self.finish_plugin_txn(false, budget).await {
+        if let Err(rollback_err) = self.rollback_plugin_txn(budget).await {
           log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
         }
         self.txn_read_only = false;
@@ -592,9 +592,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     // The commit is durable before the transaction-level locks disappear, so
     // a waiter that acquires them observes this transaction's writes.
     self.release_xact_advisory().await;
-    if let Err(rollback_err) = self.finish_plugin_txn(true, budget).await {
-      log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
-    }
+    self.commit_plugin_txn();
     self.restore_local_guc();
     self.txn_read_only = false;
     self.explicit_txn = false;
@@ -632,17 +630,18 @@ impl<B: KvClient> EmbedSqlSession<B> {
     self.clear_pending_routine();
     self.notify_buf.rollback();
     self.restore_local_guc();
-    if let Err(rollback_err) = self.finish_plugin_txn(false, TimeoutBudget::empty()).await {
-      log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
-    }
+    let plugin_err = self.rollback_plugin_txn(TimeoutBudget::empty()).await.err();
     self.txn_read_only = false;
     self.explicit_txn = false;
     self.txn_state = TransactionStatus::Idle;
     self.out_tag = String::from("ROLLBACK");
-    if let Some(err) = rollback_err {
-      return Err(store_diag(err));
+    if let Some(err) = &rollback_err {
+      log::warn!("transaction rollback failed: {err}");
     }
-    Ok(())
+    if let Some(err) = plugin_err {
+      return Err(err);
+    }
+    rollback_err.map_or(Ok(()), |err| Err(store_diag(err)))
   }
 
   /// Drops every portal of the ending transaction.
@@ -683,7 +682,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.clear_pending_routine();
       self.notify_buf.rollback();
       self.restore_local_guc();
-      if let Err(rollback_err) = self.finish_plugin_txn(false, TimeoutBudget::empty()).await {
+      if let Err(rollback_err) = self.rollback_plugin_txn(TimeoutBudget::empty()).await {
         log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
       }
       self.txn_read_only = false;

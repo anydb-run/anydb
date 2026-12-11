@@ -169,7 +169,7 @@ impl EmbedPluginHost {
     if self.native_abi_enabled() {
       // `update_guc` reports whether a native variable matched; a missing one
       // is not an error because the GUC may belong to a Rust-only plugin.
-      let _ = self.abi.borrow().update_guc(name, value);
+      let _matched: bool = self.abi.borrow().update_guc(name, value);
     }
     #[cfg(not(feature = "pg_abi"))]
     let _ = (name, value);
@@ -584,8 +584,47 @@ impl EmbedPluginHost {
   /// Reconciles persisted extensions and C functions of one database.
   ///
   /// Only the named scope is replaced, so a reload of one database never drops
-  /// an extension installed under a sibling database or tenant.
-  pub(crate) fn restore_db_ext_li(
+  /// an extension installed under a sibling database or tenant. A failure
+  /// clears every runtime record and registration of the scope so the caller
+  /// can reload instead of observing a half-registered database.
+  pub fn restore_db_ext_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    ext_li: &[(SchemaId, u64, PersistedExtension)],
+    c_li: &[(SchemaId, u64, PersistedCFunc)],
+    registry: &mut PluginRegistry,
+  ) -> PgResult<()> {
+    let result = self.restore_db_ext_li_inner(tenant_id, db_id, ext_li, c_li, registry);
+    if result.is_err() {
+      self.reset_db_ext_scope(tenant_id, db_id, ext_li, c_li, registry);
+    }
+    result
+  }
+
+  /// Clears every runtime record this restore could have created for a scope.
+  fn reset_db_ext_scope(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    ext_li: &[(SchemaId, u64, PersistedExtension)],
+    c_li: &[(SchemaId, u64, PersistedCFunc)],
+    registry: &mut PluginRegistry,
+  ) {
+    let scope = PluginScope::new(tenant_id, db_id);
+    self.state_map.borrow_mut().remove(&scope);
+    for (_, _, cf) in c_li {
+      registry.remove_func_in(scope, &cf.name, &cf.arg_ty_li, false);
+    }
+    let undo_li: Vec<_> = ext_li
+      .iter()
+      .map(|(_, _, ext)| PluginUndoOp::RemoveInstalled(normalize_ext_name(&ext.name)))
+      .collect();
+    registry.apply_undo_li_in(scope, undo_li);
+  }
+
+  /// Applies the persisted extension and C-function snapshot of one scope.
+  fn restore_db_ext_li_inner(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,

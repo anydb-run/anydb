@@ -4,12 +4,13 @@ use std::time::Instant;
 
 use anydb_base::{ColId, OwnedDatum, SqlType, TimeoutKind};
 use anydb_catalog::{IndexMeta, TableMeta};
-use anydb_index::{Handle, KvHnsw, KvHnswIndex, VectorMetric};
+use anydb_index::{KvHnsw, KvHnswIndex, VectorMetric, hnsw_node_id};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
 use hio::maybe_yield;
-use ihash::hash64;
 
-use super::{DdlExecutor, family::FamilyBuild, index_build::BackfillRun, successor};
+use super::{
+  DdlExecutor, HnswBuildTarget, family::FamilyBuild, index_build::BackfillRun, successor,
+};
 use crate::{
   error::{Error, Result},
   gc::range_pair,
@@ -28,6 +29,7 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
   pub(super) async fn backfill_hnsw(
     &self,
     build: FamilyBuild<'_>,
+    target: Option<HnswBuildTarget>,
     job: &mut DdlJob,
     lease: &ShardLease<'_, B>,
     run: BackfillRun<'_>,
@@ -39,10 +41,13 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
       abort,
     } = run;
     let col_id = hnsw_key_column(meta, index)?;
+    let (phys_table_id, scope_id) = target.map_or((meta.phys_table_id, meta.scope_id), |target| {
+      (target.phys_table_id, target.scope_id)
+    });
     let spec = KvHnsw {
-      phys_table_id: meta.phys_table_id,
+      phys_table_id,
       index_id: index.index_id,
-      scope_id: meta.scope_id,
+      scope_id,
     };
     let mut vector_index = KvHnswIndex::new(
       self.backend().clone(),
@@ -102,6 +107,8 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
           };
           let handle = store.decode_row_handle(key)?;
           let node = hnsw_node_id(&handle);
+          // The node id is identical to the one DML maintenance derives from
+          // the same stored handle, so updates and deletes hit this graph row.
           vector_index.put_node(node, &vector, &[], budget).await?;
           vector_index.enqueue(node, budget).await?;
         }
@@ -172,13 +179,5 @@ fn hnsw_metric(index: &IndexMeta) -> VectorMetric {
     VectorMetric::InnerProduct
   } else {
     VectorMetric::L2
-  }
-}
-
-/// Stable graph node of one row handle.
-fn hnsw_node_id(handle: &Handle) -> u64 {
-  match handle {
-    Handle::Int(value) => u64::try_from(*value).unwrap_or_else(|_| hash64(&handle.encode_handle())),
-    Handle::Common(_) => hash64(&handle.encode_handle()),
   }
 }

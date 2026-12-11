@@ -465,6 +465,19 @@ fn partial_unique_index_absorbs_active_river_job_conflict() -> TestResult {
        WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL AND active",
     )
     .await?;
+    // A partial predicate that calls a user-defined function cannot be stored
+    // as the binary arbiter layout, so it must be rejected explicitly.
+    let udf_predicate = run_sql(
+      &mut session,
+      "CREATE UNIQUE INDEX river_job_udf_idx ON river_job (unique_key) \
+       WHERE river_job_state_in_bitmask(unique_states, state)",
+    )
+    .await
+    .expect_err("a UDF partial predicate must be rejected");
+    assert!(
+      udf_predicate.to_string().contains("0A000"),
+      "unexpected UDF predicate error: {udf_predicate}"
+    );
     run_sql(
       &mut session,
       "INSERT INTO river_job (id, unique_key, unique_states, state, kind, active) \

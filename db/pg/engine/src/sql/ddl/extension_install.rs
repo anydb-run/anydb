@@ -18,16 +18,16 @@ use super::{
 
 /// Registers every `CREATE TYPE` declared by a native extension script and returns its names.
 ///
-/// The registrations are queued on the transaction delta when one is active.
-/// Without a transaction the returned local delta lets the caller undo a
-/// failed native install before it leaks a script-declared type.
+/// Every registration is queued on the statement transaction delta, so a later
+/// failure of the same native install undoes it before it can leak a
+/// script-declared type.
 #[cfg(feature = "pg_abi")]
 pub(super) fn register_script_type_li<B: KvClient>(
   engine: &EngineCtx<B>,
   scope: PluginScope,
-  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
+  plugin_txn: &Rc<RefCell<PluginTxnState>>,
   stmt_li: &[String],
-) -> (Vec<String>, PluginDelta) {
+) -> Vec<String> {
   let mut type_li: Vec<PluginTypeDef> = Vec::new();
   for stmt in stmt_li {
     let Some(def) = parse_created_type_def(stmt) else {
@@ -40,22 +40,18 @@ pub(super) fn register_script_type_li<B: KvClient>(
       None => type_li.push(def),
     }
   }
-  let mut local_delta = PluginDelta::new(scope);
   {
     let mut registry = engine.plugin_reg.borrow_mut();
     for ty in &type_li {
       registry.register_type_in(scope, ty.clone());
-      let undo = PluginUndoOp::RemoveType(ty.name.to_string());
-      match plugin_txn {
-        Some(state_rc) => state_rc.borrow_mut().push(DbUndoOp::Registry(undo)),
-        None => local_delta.push(undo),
-      }
+      plugin_txn
+        .borrow_mut()
+        .push(DbUndoOp::Registry(PluginUndoOp::RemoveType(
+          ty.name.to_string(),
+        )));
     }
   }
-  (
-    type_li.into_iter().map(|ty| ty.name.to_string()).collect(),
-    local_delta,
-  )
+  type_li.into_iter().map(|ty| ty.name.to_string()).collect()
 }
 
 #[cfg(feature = "pg_abi")]
@@ -140,17 +136,16 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
   }
   // Autocommit has no session plugin log, so the whole native install runs
   // against a statement-scoped log that is rolled back as one unit.
-  let statement_txn = plugin_txn.is_none().then(|| {
-    Rc::new(RefCell::new(PluginTxnState::new(PluginScope::new(
+  let own_txn = plugin_txn.is_none();
+  let owned_txn;
+  let plugin_txn = if let Some(txn) = plugin_txn {
+    txn
+  } else {
+    owned_txn = Rc::new(RefCell::new(PluginTxnState::new(PluginScope::new(
       auth.tenant_id,
       auth.db_id,
-    ))))
-  });
-  let Some(plugin_txn) = plugin_txn.or(statement_txn.as_ref()) else {
-    return Err(pg_error(
-      SQLSTATE_INTERNAL_ERROR,
-      "extension install transaction is missing",
-    ));
+    ))));
+    &owned_txn
   };
   let result: PgResult<()> = async {
     let prepared = engine
@@ -186,7 +181,7 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
     // Register script types before persisting so a later failure rolls them
     // back through the statement transaction log.
     let type_name_li = if needs_script {
-      register_script_type_li(engine, scope, Some(plugin_txn), &prepared.stmt_li).0
+      register_script_type_li(engine, scope, plugin_txn, &prepared.stmt_li)
     } else {
       Vec::new()
     };
@@ -213,10 +208,8 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
     Ok(())
   }
   .await;
-  if result.is_err()
-    && let Some(state_rc) = &statement_txn
-  {
-    rollback_statement_plugin_txn(engine, state_rc, budget).await?;
+  if result.is_err() && own_txn {
+    rollback_statement_plugin_txn(engine, plugin_txn, budget).await?;
   }
   result
 }

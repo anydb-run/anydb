@@ -121,22 +121,67 @@ pub(super) async fn exec_drop<B: KvClient>(
       let mut tier2_evict_li: Vec<(String, bool)> = Vec::new();
       {
         let dir = engine.dir.borrow();
-        let table_name_li: Vec<String> = dir
-          .table_li(auth.tenant_id, auth.db_id)
-          .map(|(name, _)| name.to_owned())
-          .collect();
-        for tname in &table_name_li {
-          let Some(embed) = dir.table(auth.tenant_id, auth.db_id, tname) else {
+        let mut target_id_li: Vec<IndexId> = Vec::new();
+        for (parts, idx_name) in part_li.iter().zip(&name_li) {
+          // A qualified name restricts the lookup to that schema. An
+          // unqualified name follows `search_path`, so two schemas holding a
+          // same-named table can no longer shadow each other.
+          let schema_id_li: Vec<SchemaId> = if parts.len() >= 2 {
+            let schema_name = parts
+              .get(parts.len() - 2)
+              .map(String::as_str)
+              .unwrap_or_default();
+            dir
+              .schema(auth.tenant_id, auth.db_id, schema_name)
+              .map(|schema| schema.schema_id)
+              .into_iter()
+              .collect()
+          } else {
+            search_li
+              .iter()
+              .filter_map(|entry| {
+                let candidate = if entry == "$user" {
+                  auth.role_name.as_str()
+                } else {
+                  entry.as_str()
+                };
+                dir
+                  .schema(auth.tenant_id, auth.db_id, candidate)
+                  .map(|schema| schema.schema_id)
+              })
+              .collect()
+          };
+          let Some((_, anchor)) = dir.table_li(auth.tenant_id, auth.db_id).find(|(_, embed)| {
+            schema_id_li.contains(&embed.meta.schema_id)
+              && embed
+                .meta
+                .index_li
+                .iter()
+                .any(|index| index.name.as_str().eq_ignore_ascii_case(idx_name))
+          }) else {
             continue;
           };
+          let mut hit = false;
+          for index in &anchor.meta.index_li {
+            if index.name.as_str().eq_ignore_ascii_case(idx_name) {
+              if !target_id_li.contains(&index.index_id) {
+                target_id_li.push(index.index_id);
+              }
+              hit = true;
+            }
+          }
+          if hit {
+            found_name_li.push(idx_name.to_ascii_lowercase());
+          }
+        }
+        // Every partition child stores a remapped copy of the parent index and
+        // shares its index id, so one logical drop removes all copies even when
+        // the children live in another schema.
+        for (_, embed) in dir.table_li(auth.tenant_id, auth.db_id) {
           let mut index_id_li = Vec::new();
           for index in &embed.meta.index_li {
-            if name_li
-              .iter()
-              .any(|name| name.eq_ignore_ascii_case(index.name.as_str()))
-            {
+            if target_id_li.contains(&index.index_id) {
               index_id_li.push(index.index_id);
-              found_name_li.push(index.name.as_str().to_ascii_lowercase());
               if !index.is_btree() {
                 tier2_evict_li.push((
                   index.name.as_str().to_owned(),
@@ -145,15 +190,16 @@ pub(super) async fn exec_drop<B: KvClient>(
               }
             }
           }
-          if !index_id_li.is_empty() {
-            require_table_owner(
-              auth,
-              embed.meta.owner,
-              embed.meta.name.as_str(),
-              "drop index",
-            )?;
-            plain_drop_li.push((embed.meta.clone(), index_id_li));
+          if index_id_li.is_empty() {
+            continue;
           }
+          require_table_owner(
+            auth,
+            embed.meta.owner,
+            embed.meta.name.as_str(),
+            "drop index",
+          )?;
+          plain_drop_li.push((embed.meta.clone(), index_id_li));
         }
       }
       if !drop.if_exists {
@@ -169,6 +215,10 @@ pub(super) async fn exec_drop<B: KvClient>(
           }
         }
       }
+      let target_table_id_li: Vec<u64> = plain_drop_li
+        .iter()
+        .map(|(meta, _)| meta.table_id.get())
+        .collect();
       if !plain_drop_li.is_empty() {
         let executor = engine
           .ddl_executor()
@@ -181,10 +231,21 @@ pub(super) async fn exec_drop<B: KvClient>(
         };
         for (mut meta, index_id_li) in plain_drop_li {
           for index_id in index_id_li {
-            let report = executor
-              .drop_index(&meta, index_id, call)
-              .await
-              .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+            let report = match executor.drop_index(&meta, index_id, call).await {
+              Ok(report) => report,
+              Err(err) => {
+                // The executor may have persisted an intermediate reverse state
+                // before failing, so the resident descriptor version is stale.
+                engine.mark_db_stale(auth.tenant_id, auth.db_id, 0, None);
+                if let Err(reload) = engine
+                  .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
+                  .await
+                {
+                  log::warn!("failed to reload database after DROP INDEX failure: {reload}");
+                }
+                return Err(pg_error(err.sqlstate(), err.to_string()));
+              }
+            };
             meta = report.meta;
           }
           engine.evict_table_store(&meta);
@@ -201,18 +262,12 @@ pub(super) async fn exec_drop<B: KvClient>(
       // Evict the in-memory state of GIN/HNSW descriptors that the executor
       // already removed. Their index range is already queued by `drop_index`,
       // so this must not persist a second GC task.
-      let owned_table_id_li: Vec<u64> = engine
-        .dir
-        .borrow()
-        .table_li(auth.tenant_id, auth.db_id)
-        .map(|(_, table)| table.meta.table_id.get())
-        .collect();
       for (idx_name, is_gin) in &tier2_evict_li {
-        let owned = |tid: u64| owned_table_id_li.contains(&tid);
+        let owned = |tid: u64| target_table_id_li.contains(&tid);
         if *is_gin {
-          let _ = engine.tier2.drop_gin_by_name(idx_name, owned);
+          let _removed: Option<u64> = engine.tier2.drop_gin_by_name(idx_name, owned);
         } else {
-          let _ = engine.tier2.drop_hnsw_by_name(idx_name, owned);
+          let _removed: bool = engine.tier2.drop_hnsw_by_name(idx_name, owned);
         }
       }
     }
@@ -498,6 +553,7 @@ pub(super) async fn exec_drop<B: KvClient>(
         arena,
         drop,
         sql,
+        search_li,
       )
       .await?;
     }
