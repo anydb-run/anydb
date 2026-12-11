@@ -1,23 +1,25 @@
-//! Streaming RDB v10/v11 decoder mirroring the snapshot encoder.
+//! Streaming RDB v10/v11 and Valkey 9 (80/81) decoder mirroring the encoder.
 //!
 //! [`RdbParser`] consumes arbitrary byte chunks and yields one complete
 //! top-level item at a time, while [`RdbDecoder`] folds the database selector,
-//! the expiry opcodes and the entry records into [`SnapshotEntry`] values. The
-//! parser validates the magic header, the version, the trailing CRC-64 and
-//! every declared length before allocating, so a malformed, truncated or
-//! oversized frame fails with [`Error::Corrupt`] instead of growing memory.
+//! the expiry opcodes, the entry records and the RDB 81 inline commands into
+//! [`RdbEntry`] values. The parser validates the magic header, the version, the
+//! trailing CRC-64 and every declared length before allocating, so a malformed,
+//! truncated or oversized frame fails with [`Error::Corrupt`] instead of growing
+//! memory.
 
 use core::result::Result as CoreResult;
 
-use anydb_valkey_proto::{Error as ProtoError, RespDecoder};
+use anydb_valkey_proto::{Error as ProtoError, RespDecoder, RespFrame};
 use itoa::Buffer;
-use zerocopy::FromBytes;
+use zerocopy::{FromBytes, byteorder::little_endian::U32 as LeU32Wire};
 
 use crate::{
   error::{Error, Result},
   rdb::{
     body::read_body,
     crc64::Crc64,
+    lzf,
     model::{SnapshotEntry, SnapshotValue},
     write::{
       RDB_CHECKSUM_LEN, RDB_MAGIC_LEN, RDB_OPCODE_AUX, RDB_OPCODE_EOF, RDB_OPCODE_EXPIRETIME,
@@ -98,11 +100,22 @@ pub enum RdbItem {
     /// Decoded container body.
     value: SnapshotValue,
   },
+  /// One inline replication command carried by RDB 81.
+  Update(Vec<Vec<u8>>),
   /// End of the stream, with the validated CRC-64 when it was written.
   Eof {
     /// Computed checksum, or `None` when the writer disabled it.
     checksum: Option<u64>,
   },
+}
+
+/// One decoded RDB stream record.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RdbEntry {
+  /// One snapshot key.
+  Entry(SnapshotEntry),
+  /// One inline replication command of RDB 81.
+  Update(Vec<Vec<u8>>),
 }
 
 /// Outcome of one parsing attempt.
@@ -283,14 +296,15 @@ impl RdbParser {
           if self.version.is_none_or(|version| version.number() < 81) {
             return Err(Error::Corrupt);
           }
-          let Decoded::Done(next, _) = skip_resp_command(raw)? else {
+          let Decoded::Done(arg_li, next) = parse_resp_command(raw, &self.limit)? else {
             return self.stall();
           };
           self.commit(1 + next);
-          continue;
+          return Ok(Some(RdbItem::Update(arg_li)));
         }
         _ => {}
       }
+      let version = self.version.ok_or(Error::Corrupt)?;
       let item = match opcode {
         RDB_OPCODE_AUX => aux_item(raw, &self.limit),
         RDB_OPCODE_SELECTDB => match plain_len(raw, 0)? {
@@ -300,7 +314,7 @@ impl RdbParser {
         RDB_OPCODE_RESIZEDB => resize_item(raw),
         RDB_OPCODE_EXPIRETIME_MS => expire_item(raw, true),
         RDB_OPCODE_EXPIRETIME => expire_item(raw, false),
-        value_type => entry_item(raw, value_type, &self.limit),
+        value_type => entry_item(raw, value_type, version, &self.limit),
       }?;
       let Decoded::Done(item, next) = item else {
         return self.stall();
@@ -418,13 +432,13 @@ impl RdbDecoder {
     &self.resize_li
   }
 
-  /// Returns the next decoded snapshot entry.
+  /// Returns the next decoded snapshot entry or inline update command.
   ///
   /// # Errors
   ///
   /// Forwards every parser rejection, plus a second expiry opcode without an
   /// intervening key.
-  pub fn next_entry(&mut self) -> Result<Option<SnapshotEntry>> {
+  pub fn next_entry(&mut self) -> Result<Option<RdbEntry>> {
     loop {
       let Some(item) = self.parser.next_item()? else {
         return Ok(None);
@@ -442,13 +456,16 @@ impl RdbDecoder {
           }
         }
         RdbItem::Entry { key, value } => {
-          return Ok(Some(SnapshotEntry {
+          return Ok(Some(RdbEntry::Entry(SnapshotEntry {
             db_id: self.db_id,
             key,
             expire_at_ms: self.expire_at_ms.take(),
             value,
-          }));
+          })));
         }
+        // An inline command never interrupts the key that follows it, so the
+        // pending expiry stays armed across the update.
+        RdbItem::Update(arg_li) => return Ok(Some(RdbEntry::Update(arg_li))),
         RdbItem::Eof { checksum } => {
           // An expiry opcode must be followed by the key it belongs to, so a
           // dangling one right before `EOF` marks a truncated snapshot.
@@ -489,7 +506,11 @@ pub fn decode_snapshot(raw: &[u8]) -> Result<Vec<SnapshotEntry>> {
   decoder.feed(raw);
   let mut entry_li = Vec::new();
   while let Some(entry) = decoder.next_entry()? {
-    entry_li.push(entry);
+    // Inline update commands are stream writes, not snapshot content; callers
+    // that replicate them drive `RdbDecoder::next_entry` directly.
+    if let RdbEntry::Entry(entry) = entry {
+      entry_li.push(entry);
+    }
   }
   decoder.finish()?;
   if decoder.buffered_byte() != 0 {
@@ -622,7 +643,7 @@ fn special_string(raw: &[u8], at: usize, kind: u8, limit: &RdbLimit) -> Attempt<
       let Some(compressed) = slice_at(raw, body_at, compressed_len) else {
         return Ok(Decoded::Incomplete);
       };
-      let body = lzf_decompress(compressed, plain_len as usize)?;
+      let body = lzf::decompress(compressed, plain_len as usize)?;
       Ok(Decoded::Done(body, body_at + compressed_len))
     }
     _ => Err(Error::Corrupt),
@@ -633,54 +654,6 @@ fn special_string(raw: &[u8], at: usize, kind: u8, limit: &RdbLimit) -> Attempt<
 fn int_bytes(value: i64) -> Vec<u8> {
   let mut text = Buffer::new();
   text.format(value).as_bytes().to_vec()
-}
-
-/// Expands one LZF block into exactly `expected` bytes.
-fn lzf_decompress(input: &[u8], expected: usize) -> Result<Vec<u8>> {
-  let mut out = Vec::with_capacity(expected.min(PREALLOC_CAP * 1024));
-  let mut idx = 0_usize;
-  while idx < input.len() {
-    let ctrl = input[idx];
-    idx += 1;
-    if ctrl < 0x20 {
-      let len = usize::from(ctrl) + 1;
-      let Some(literal) = slice_at(input, idx, len) else {
-        return Err(Error::Corrupt);
-      };
-      out.extend_from_slice(literal);
-      idx += len;
-    } else {
-      let mut len = usize::from(ctrl >> 5);
-      if len == 7 {
-        let Some(&extra) = input.get(idx) else {
-          return Err(Error::Corrupt);
-        };
-        len += usize::from(extra);
-        idx += 1;
-      }
-      let Some(&low) = input.get(idx) else {
-        return Err(Error::Corrupt);
-      };
-      idx += 1;
-      let back = ((usize::from(ctrl & 0x1F) << 8) | usize::from(low)) + 1;
-      if back > out.len() {
-        return Err(Error::Corrupt);
-      }
-      let start = out.len() - back;
-      for offset in 0..len + 2 {
-        let byte = out[start + offset];
-        out.push(byte);
-      }
-    }
-    if out.len() > expected {
-      return Err(Error::Corrupt);
-    }
-  }
-  if out.len() == expected {
-    Ok(out)
-  } else {
-    Err(Error::Corrupt)
-  }
 }
 
 /// Decodes one AUX pair.
@@ -728,17 +701,32 @@ fn slot_info_len(raw: &[u8]) -> Attempt<(u64, usize)> {
   Ok(Decoded::Done((slot_id, third), third))
 }
 
-/// Skips one complete RESP command embedded by the `UPDATE` opcode.
-fn skip_resp_command(raw: &[u8]) -> Attempt<usize> {
+/// Parses one complete RESP command embedded by the `UPDATE` opcode.
+fn parse_resp_command(raw: &[u8], limit: &RdbLimit) -> Attempt<Vec<Vec<u8>>> {
   let mut decoder = RespDecoder::new(raw);
-  match decoder.next_frame() {
-    Ok(Some(_)) => {
-      let used = decoder.position();
-      Ok(Decoded::Done(used, used))
-    }
-    Ok(None) | Err(ProtoError::Incomplete) => Ok(Decoded::Incomplete),
-    Err(_) => Err(Error::Corrupt),
+  let frame = match decoder.next_frame() {
+    Ok(Some(frame)) => frame,
+    Ok(None) | Err(ProtoError::Incomplete) => return Ok(Decoded::Incomplete),
+    Err(_) => return Err(Error::Corrupt),
+  };
+  let used = decoder.position();
+  if used == 0 || used > limit.buffer_bytes {
+    return Err(Error::Corrupt);
   }
+  let RespFrame::Array(Some(item_li)) = frame else {
+    return Err(Error::Corrupt);
+  };
+  if item_li.is_empty() {
+    return Err(Error::Corrupt);
+  }
+  let mut arg_li = Vec::with_capacity(item_li.len());
+  for item in item_li {
+    match item {
+      RespFrame::Bulk(Some(raw)) | RespFrame::Simple(raw) => arg_li.push(raw.to_vec()),
+      _ => return Err(Error::Corrupt),
+    }
+  }
+  Ok(Decoded::Done(arg_li, used))
 }
 
 /// Decodes one millisecond or legacy second expiry.
@@ -752,18 +740,26 @@ fn expire_item(raw: &[u8], millisecond: bool) -> Attempt<RdbItem> {
     let Some(bytes) = slice_at(raw, 0, 4) else {
       return Ok(Decoded::Incomplete);
     };
-    let sec = u32::from_le_bytes(bytes.try_into().map_err(|_| Error::Corrupt)?);
-    let value = u64::from(sec).checked_mul(1000).ok_or(Error::Corrupt)?;
+    let (sec, _) = LeU32Wire::ref_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+    let value = u64::from(sec.get())
+      .checked_mul(1000)
+      .ok_or(Error::Corrupt)?;
     Ok(Decoded::Done(RdbItem::ExpireAtSec(value), 4))
   }
 }
 
 /// Decodes one key record of the given RDB type.
-fn entry_item(raw: &[u8], value_type: u8, limit: &RdbLimit) -> Attempt<RdbItem> {
+fn entry_item(
+  raw: &[u8],
+  value_type: u8,
+  version: RdbVersion,
+  limit: &RdbLimit,
+) -> Attempt<RdbItem> {
   let Decoded::Done(key, key_next) = read_string(raw, 0, limit)? else {
     return Ok(Decoded::Incomplete);
   };
-  let Decoded::Done(value, body_next) = read_body(raw, key_next, value_type, limit)? else {
+  let Decoded::Done(value, body_next) = read_body(raw, key_next, value_type, version, limit)?
+  else {
     return Ok(Decoded::Incomplete);
   };
   Ok(Decoded::Done(RdbItem::Entry { key, value }, body_next))

@@ -1,4 +1,7 @@
 //! Valkey RDB v10/v11 and Valkey 9 (80/81) binary encoder.
+//!
+//! The encoder writes the `valkey-ver` AUX field of a Valkey 9 stream and keeps
+//! the Redis-compatible v10/v11 dialects byte-compatible with their peers.
 
 use core::mem::take;
 
@@ -282,6 +285,22 @@ impl RdbWriter {
     if self.finished {
       return Err(Error::Rdb("writer already finished"));
     }
+    // Validate the body before any byte is written, so a rejected record never
+    // leaves a dangling expiry opcode behind.
+    if let SnapshotValue::Hash(field_li) = &entry.value {
+      for field in field_li {
+        if let Some(expire_at_ms) = field.expire_at_ms
+          && expire_at_ms > i64::MAX as u64
+        {
+          return Err(Error::Rdb("hash field deadline is out of range"));
+        }
+      }
+    }
+    if let SnapshotValue::ZSet(item_li) = &entry.value
+      && item_li.iter().any(|item| item.score.is_nan())
+    {
+      return Err(Error::Rdb("sorted-set score is NaN"));
+    }
     // The object type is resolved before any byte is written, so a record the
     // dialect cannot represent never leaves a dangling expiry opcode behind.
     let value_type = match &entry.value {
@@ -482,7 +501,7 @@ pub fn encode_snapshot(
   expires_size: u64,
 ) -> Result<Vec<u8>> {
   let mut writer = RdbWriter::new(version);
-  writer.aux(b"redis-ver", b"9.0.0");
+  writer.aux(b"valkey-ver", b"9.0.0");
   writer.aux(b"redis-bits", b"64");
   let mut current_db = None;
   for entry in entry_li {

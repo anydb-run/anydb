@@ -14,7 +14,7 @@ use itoa::Buffer;
 
 use crate::{
   error::{Error, Result},
-  rdb::{RdbDecoder, SnapshotEntry},
+  rdb::{RdbDecoder, RdbEntry, SnapshotEntry},
   replid::is_repl_id,
   source::{REPL_ID_LEN, ReplPos, source_tag},
 };
@@ -270,18 +270,31 @@ impl ReplicaClient {
     let mut action_li = Vec::new();
     loop {
       match self.state {
+        ReplicaState::Psync => {
+          // A primary may keep the link warm with bare newlines while the
+          // replica waits for the resync reply; they are not a status line.
+          skip_heartbeat(&mut self.input);
+          let Some(line) = take_line(&mut self.input)? else {
+            break;
+          };
+          self.handle_status(&line, &mut action_li)?;
+        }
         ReplicaState::Ping
         | ReplicaState::Auth
         | ReplicaState::ListeningPort
         | ReplicaState::CapaEof
-        | ReplicaState::CapaPsync2
-        | ReplicaState::Psync => {
+        | ReplicaState::CapaPsync2 => {
           let Some(line) = take_line(&mut self.input)? else {
             break;
           };
           self.handle_status(&line, &mut action_li)?;
         }
         ReplicaState::Snapshot => {
+          // Only the payload header may be preceded by keepalive newlines; a
+          // newline inside a fixed or diskless payload is body data.
+          if matches!(self.payload, Payload::None) {
+            skip_heartbeat(&mut self.input);
+          }
           if !self.pump_snapshot(&mut action_li)? {
             break;
           }
@@ -312,10 +325,7 @@ impl ReplicaClient {
           action_li.push(ReplicaAction::Send(self.auth_command()?));
         } else {
           self.state = ReplicaState::ListeningPort;
-          action_li.push(ReplicaAction::Send(self.replconf_command(
-            TOKEN_LISTENING_PORT,
-            self.cfg.listening_port.to_string().as_bytes(),
-          )?));
+          action_li.push(ReplicaAction::Send(self.listening_port_command()?));
         }
       }
       ReplicaState::Auth => {
@@ -323,10 +333,7 @@ impl ReplicaClient {
           return Err(Error::Link("upstream primary rejected AUTH"));
         }
         self.state = ReplicaState::ListeningPort;
-        action_li.push(ReplicaAction::Send(self.replconf_command(
-          TOKEN_LISTENING_PORT,
-          self.cfg.listening_port.to_string().as_bytes(),
-        )?));
+        action_li.push(ReplicaAction::Send(self.listening_port_command()?));
       }
       ReplicaState::ListeningPort => {
         if status != b"OK" {
@@ -472,11 +479,19 @@ impl ReplicaClient {
     Ok(())
   }
 
-  /// Feeds one snapshot chunk into the RDB decoder and collects its entries.
+  /// Feeds one snapshot chunk into the RDB decoder and collects its records.
   fn feed_rdb(&mut self, chunk: &[u8], action_li: &mut Vec<ReplicaAction>) -> Result<()> {
     self.decoder.feed(chunk);
     while let Some(entry) = self.decoder.next_entry()? {
-      action_li.push(ReplicaAction::Snapshot(entry));
+      match entry {
+        RdbEntry::Entry(entry) => action_li.push(ReplicaAction::Snapshot(entry)),
+        // RDB 81 may interleave replicated writes with the snapshot; they are
+        // applied with the inbound anti-loop origin like any streamed write.
+        RdbEntry::Update(arg_li) => action_li.push(ReplicaAction::Write(ReplicaWrite {
+          arg_li,
+          origin: self.origin(),
+        })),
+      }
     }
     Ok(())
   }
@@ -494,20 +509,23 @@ impl ReplicaClient {
   }
 
   /// Advances the incremental stream by every complete command frame.
+  ///
+  /// A local cursor consumes the parsed prefix and the buffer is drained once,
+  /// so a long burst never shifts the remaining bytes per command.
   fn pump_stream(&mut self, action_li: &mut Vec<ReplicaAction>) -> Result<bool> {
     let mut progressed = false;
-    while !self.input.is_empty() {
-      // A primary keeps the link warm with bare newline heartbeats. They carry
-      // one replication byte each, so they advance the offset without forming
-      // a command frame.
-      if self.input[0] == b'\n' {
-        self.input.drain(..1);
-        self.offset = self.offset.checked_add(1).ok_or(Error::OffsetOverflow)?;
+    let mut pos = 0_usize;
+    while pos < self.input.len() {
+      // A primary keeps the link warm with bare newline heartbeats. They are
+      // out-of-band bytes and never advance the replication offset; an in-line
+      // RESP `PING` below does, because it is a real command frame.
+      if self.input[pos] == b'\n' {
+        pos += 1;
         progressed = true;
         continue;
       }
       let (arg_li, used) = {
-        let mut decoder = RespDecoder::new(&self.input);
+        let mut decoder = RespDecoder::new(&self.input[pos..]);
         let frame = match decoder.next_frame() {
           Ok(Some(frame)) => frame,
           Ok(None) | Err(ProtoError::Incomplete) => break,
@@ -519,7 +537,7 @@ impl ReplicaClient {
       if used == 0 || used > MAX_REPLICA_FRAME_BYTES {
         return Err(Error::Corrupt);
       }
-      self.input.drain(..used);
+      pos = pos.checked_add(used).ok_or(Error::Corrupt)?;
       self.offset = self
         .offset
         .checked_add(used as u64)
@@ -538,6 +556,7 @@ impl ReplicaClient {
         origin: self.origin(),
       }));
     }
+    self.input.drain(..pos);
     if self.offset.saturating_sub(self.last_ack_offset) >= self.cfg.ack_interval_bytes {
       action_li.push(ReplicaAction::Send(ack_command(self.offset)?));
       self.last_ack_offset = self.offset;
@@ -559,6 +578,15 @@ impl ReplicaClient {
   /// Builds one `REPLCONF <option> <value>` command.
   fn replconf_command(&self, option: &[u8], value: &[u8]) -> Result<Vec<u8>> {
     command(&[CMD_REPLCONF, option, value])
+  }
+
+  /// Builds the `REPLCONF listening-port <port>` command.
+  fn listening_port_command(&self) -> Result<Vec<u8>> {
+    let mut text = Buffer::new();
+    self.replconf_command(
+      TOKEN_LISTENING_PORT,
+      text.format(self.cfg.listening_port).as_bytes(),
+    )
   }
 
   /// Builds `PSYNC <replid|?> <offset|-1>`.
@@ -612,7 +640,8 @@ fn command(arg_li: &[&[u8]]) -> Result<Vec<u8>> {
 
 /// Encodes `REPLCONF ACK <offset>`.
 fn ack_command(offset: u64) -> Result<Vec<u8>> {
-  command(&[CMD_REPLCONF, TOKEN_ACK, offset.to_string().as_bytes()])
+  let mut text = Buffer::new();
+  command(&[CMD_REPLCONF, TOKEN_ACK, text.format(offset).as_bytes()])
 }
 
 /// Whether one propagated command asks the replica to acknowledge its offset.
@@ -648,6 +677,14 @@ fn command_arg_li(frame: &RespFrame<'_>) -> Result<Vec<Vec<u8>>> {
     }
   }
   Ok(arg_li)
+}
+
+/// Drops the bare newline keepalives at the front of the buffer.
+fn skip_heartbeat(input: &mut Vec<u8>) {
+  let cnt = input.iter().take_while(|byte| **byte == b'\n').count();
+  if cnt > 0 {
+    input.drain(..cnt);
+  }
 }
 
 /// Removes and returns one CRLF-terminated line.

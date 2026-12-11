@@ -1,4 +1,4 @@
-//! Container body decoding of the RDB v10/v11 reader.
+//! Container body decoding of the RDB v10/v11 and Valkey 9 (80/81) reader.
 //!
 //! The parser in [`super::decode`] commits one top-level item at a time; this
 //! module decodes the container body of one key record, rejecting every length,
@@ -21,7 +21,7 @@ use crate::{
       EXPIRY_NONE, RDB_TYPE_HASH, RDB_TYPE_HASH_2, RDB_TYPE_HASH_LISTPACK, RDB_TYPE_LIST,
       RDB_TYPE_LIST_QUICKLIST_2, RDB_TYPE_SET, RDB_TYPE_SET_INTSET, RDB_TYPE_SET_LISTPACK,
       RDB_TYPE_STREAM_LISTPACKS_2, RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING, RDB_TYPE_ZSET_2,
-      RDB_TYPE_ZSET_LISTPACK, read_le_u64,
+      RDB_TYPE_ZSET_LISTPACK, RdbVersion, read_le_u64,
     },
   },
 };
@@ -31,8 +31,14 @@ pub(super) fn read_body(
   raw: &[u8],
   at: usize,
   value_type: u8,
+  version: RdbVersion,
   limit: &RdbLimit,
 ) -> Attempt<SnapshotValue> {
+  // `RDB_TYPE_HASH_2` is a Valkey-defined type, so a Redis-magic file that
+  // declares it is corrupt rather than silently misread.
+  if value_type == RDB_TYPE_HASH_2 && !version.is_valkey_magic() {
+    return Err(Error::Corrupt);
+  }
   match value_type {
     RDB_TYPE_STRING => match read_string(raw, at, limit)? {
       Decoded::Done(value, next) => Ok(Decoded::Done(SnapshotValue::String(value), next)),
@@ -123,6 +129,7 @@ fn read_quicklist2(raw: &[u8], at: usize, limit: &RdbLimit) -> Attempt<SnapshotV
     return Ok(Decoded::Incomplete);
   };
   let mut element_li = Vec::with_capacity(node_cnt.min(PREALLOC_CAP));
+  let mut total_cnt = 0_u64;
   for _ in 0..node_cnt {
     let Decoded::Done((container, body_at), _) = plain_len(raw, cursor)? else {
       return Ok(Decoded::Incomplete);
@@ -131,12 +138,25 @@ fn read_quicklist2(raw: &[u8], at: usize, limit: &RdbLimit) -> Attempt<SnapshotV
       return Ok(Decoded::Incomplete);
     };
     cursor = next;
-    match container {
+    let added = match container {
       // A plain node carries one raw element.
-      1 => element_li.push(node),
+      1 => {
+        element_li.push(node);
+        1
+      }
       // A packed node carries a listpack of elements.
-      2 => element_li.extend(decode_listpack(&node, limit.element_cnt)?),
+      2 => {
+        let item_li = decode_listpack(&node, limit.element_cnt)?;
+        let added = u64::try_from(item_li.len()).map_err(|_| Error::Corrupt)?;
+        element_li.extend(item_li);
+        added
+      }
       _ => return Err(Error::Corrupt),
+    };
+    // The cross-node total must stay bounded even when every node is legal.
+    total_cnt = total_cnt.checked_add(added).ok_or(Error::Corrupt)?;
+    if total_cnt > limit.element_cnt {
+      return Err(Error::Corrupt);
     }
   }
   Ok(Decoded::Done(SnapshotValue::List(element_li), cursor))
@@ -200,8 +220,15 @@ fn read_hash(raw: &[u8], at: usize, limit: &RdbLimit, field_ttl: bool) -> Attemp
         return Ok(Decoded::Incomplete);
       };
       cursor += width;
-      // Valkey writes -1 for a persistent field.
-      (expire_at_ms != EXPIRY_NONE).then_some(expire_at_ms)
+      // Valkey writes -1 for a persistent field; every smaller negative value
+      // is out of range and would be read as an enormous absolute deadline.
+      if expire_at_ms == EXPIRY_NONE {
+        None
+      } else if expire_at_ms > i64::MAX as u64 {
+        return Err(Error::Corrupt);
+      } else {
+        Some(expire_at_ms)
+      }
     } else {
       None
     };
@@ -231,6 +258,9 @@ fn read_zset(raw: &[u8], at: usize, limit: &RdbLimit) -> Attempt<SnapshotValue> 
       return Ok(Decoded::Incomplete);
     };
     let score = f64::from_bits(score);
+    if score.is_nan() {
+      return Err(Error::Corrupt);
+    }
     cursor = member_next + width;
     item_li.push(ZSetItem { member, score });
   }
