@@ -214,7 +214,7 @@ pub(super) fn extract_sys_attrelid<B: KvClient>(
   scan_id: PlanId,
   scan_filter: Option<ExprId>,
   slot: &SlotValue,
-  env: EvalEnv<'_, PgExecProvider<B>>,
+  env: EvalEnv<'_, PgQueryProvider<B>>,
 ) -> Option<u32> {
   let pred_li = collect_scan_pred_li(plan, scan_id, scan_filter);
   for expr_id in collect_conjunct_li(&plan.expr, &pred_li) {

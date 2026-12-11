@@ -434,22 +434,17 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let tenant = self.tenant();
     if let OwnedDatum::Text(name) = arg {
       let raw = name.as_str();
-      if self.source.role_at(tenant, 0).is_none() {
-        let is_super =
-          raw.eq_ignore_ascii_case(&self.ctx.session.user_name) && self.ctx.session.is_superuser;
-        return Some((raw.to_owned(), is_super));
-      }
-      let mut idx = 0usize;
-      while let Some(role) = self.source.role_at(tenant, idx) {
-        if role.name.as_str().eq_ignore_ascii_case(raw) {
-          return Some((
+      return self
+        .source
+        .role_li(tenant)
+        .iter()
+        .find(|role| role.name.as_str().eq_ignore_ascii_case(raw))
+        .map(|role| {
+          (
             role.name.as_str().to_owned(),
             role.scope == RoleScope::ClusterSuperuser,
-          ));
-        }
-        idx += 1;
-      }
-      return None;
+          )
+        });
     }
     let oid = datum::as_i64(arg).and_then(|raw| u32::try_from(raw).ok())?;
     let role = self.source.role_by_oid(tenant, oid)?;

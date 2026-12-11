@@ -2,9 +2,9 @@
 
 use core::{cell::RefCell, time::Duration};
 
-use anydb_kv::KvClient;
+use anydb_kv::{KvClient, TiKvClient};
 use anydb_plpgsql::ParamMode;
-use anydb_sysview::{PgSysViewProvider, SequenceState};
+use anydb_sysview::{AdvisoryRemote, PgSysViewProvider, SequenceState};
 use hio_sync::AbortToken;
 
 use super::{prelude::*, *};
@@ -42,12 +42,6 @@ impl<B: KvClient> BridgeCtx<'_, B> {
         .map(|(grant, member)| (grant.to_string(), member.to_string()))
         .collect()
     });
-    let advisory_budget = if self.lock_timeout_ms == 0 {
-      self.budget
-    } else {
-      let deadline = Instant::now().checked_add(Duration::from_millis(self.lock_timeout_ms));
-      self.budget.with_lock_deadline(deadline)
-    };
     let usage = self
       .usage_snapshot
       .get_or_init(|| {
@@ -64,18 +58,33 @@ impl<B: KvClient> BridgeCtx<'_, B> {
       .with_guc_sink(Rc::clone(&self.guc_update_li))
       .with_role_member_li(role_member_li)
       .with_usage(usage)
-      .with_advisory_remote(self.engine.advisory_remote(
-        self.auth.tenant_id,
-        self.auth.db_id,
-        advisory_session_of(self.backend_pid),
-        advisory_budget,
-      ))
+      .with_advisory_remote(Rc::new(AdvisoryRemote::new()))
       .with_sequence(Rc::clone(&self.sequence))
-      .with_sequence_refill(
-        self
-          .engine
-          .sequence_refill_hook_for(&self.sequence, self.budget),
-      )
+  }
+
+  /// Budget applied to one blocking advisory wait.
+  pub(crate) fn advisory_budget(&self) -> TimeoutBudget {
+    if self.lock_timeout_ms == 0 {
+      self.budget
+    } else {
+      let deadline = Instant::now().checked_add(Duration::from_millis(self.lock_timeout_ms));
+      self.budget.with_lock_deadline(deadline)
+    }
+  }
+
+  /// Builds the lease-store callback of the current statement.
+  pub(crate) fn advisory_call(&self) -> <EngineCtx<B> as EngineHooks>::Advisory {
+    self.engine.advisory_call(
+      self.auth.tenant_id,
+      self.auth.db_id,
+      advisory_session_of(self.backend_pid),
+      self.advisory_budget(),
+    )
+  }
+
+  /// Builds the sequence reservation callback of the current statement.
+  pub(crate) fn sequence_refill(&self) -> <EngineCtx<B> as EngineHooks>::Refill {
+    self.engine.sequence_refill(&self.sequence, self.budget)
   }
 }
 
@@ -523,7 +532,6 @@ pub(crate) struct PartSysHostReq<'a, B: KvClient> {
   pub(crate) sequence: &'a Rc<RefCell<SequenceState>>,
   pub(crate) guc: &'a HashMap<String, String>,
   pub(crate) backend_pid: i32,
-  pub(crate) budget: TimeoutBudget,
   pub(crate) listening_channel_li: &'a [String],
   pub(crate) udf_eval: Option<&'a Rc<SqlUdfEval>>,
   /// Cancellation token of the statement owning this host, if any.
@@ -543,7 +551,6 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
     sequence,
     guc,
     backend_pid,
-    budget,
     listening_channel_li,
     udf_eval,
     abort,
@@ -574,18 +581,14 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
   let sys_ctx = sys_ctx
     .with_listening_channel_li(listening_channel_li.to_vec())
     .with_usage(UsageSnapshot::default())
-    .with_advisory_remote(engine.advisory_remote(
-      auth.tenant_id,
-      auth.db_id,
-      advisory_session_of(backend_pid),
-      budget,
-    ))
-    .with_sequence(Rc::clone(sequence))
-    .with_sequence_refill(engine.sequence_refill_hook_for(sequence, budget));
+    .with_advisory_remote(Rc::new(AdvisoryRemote::new()))
+    .with_sequence(Rc::clone(sequence));
   let plugin_reg = build_plugin_reg_for_query(engine, auth.tenant_id, auth.db_id, udf_eval, guc);
-  let provider = PgExecProvider::base(
+  let provider = PgExecProvider::<TiKvClient, UnavailableAdvisory, UnavailableRefill>::base(
     PgSysViewProvider::new(sys_ctx, source),
     Rc::clone(&engine.plugin_host),
+    UnavailableAdvisory,
+    UnavailableRefill,
   );
   let mut host = SysEvalHost::new(provider).with_plugin_reg(plugin_reg);
   if let Some(abort) = abort {
@@ -608,7 +611,6 @@ pub(super) fn build_sys_host_with_pl<B: KvClient>(
     guc: ctx.guc,
     listening_channel_li: &ctx.listening_channel_li,
     backend_pid: ctx.backend_pid,
-    budget: ctx.budget,
     now_micro: ctx.stmt_now_micro,
     abort: Some(ctx.abort.clone()),
   });
@@ -620,11 +622,15 @@ pub(super) fn build_sys_host_with_pl<B: KvClient>(
     ctx.guc,
   );
   let sys_ctx = ctx.sys_context(now_sec());
-  let provider = PgExecProvider::new(
+  let advisory_call = ctx.advisory_call();
+  let sequence_refill = ctx.sequence_refill();
+  let provider = PgQueryProvider::<B>::new(
     PgSysViewProvider::new(sys_ctx, source),
     Rc::clone(&ctx.engine.plugin_host),
     Some(Rc::clone(&ctx.guc_update_li)),
     spi_cache,
+    advisory_call,
+    sequence_refill,
   );
   let host = SysEvalHost::new(provider)
     .with_plugin_reg(plugin_reg)

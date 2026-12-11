@@ -5,6 +5,10 @@ impl MetaSource for SnapshotSource {
     (index == 0).then_some(self.tenant_id)
   }
 
+  fn tenant_name(&self, _tenant: TenantId) -> Option<String> {
+    None
+  }
+
   fn database_at(&self, tenant: TenantId, index: usize) -> Option<DatabaseMeta> {
     if tenant != self.tenant_id {
       return None;
@@ -94,13 +98,6 @@ impl MetaSource for SnapshotSource {
     self.table_li.get(slot).cloned()
   }
 
-  fn view_definition(&self, tenant: TenantId, db: DatabaseId, view_id: u32) -> Option<String> {
-    if tenant != self.tenant_id {
-      return None;
-    }
-    self.view_def.get(&(db.get(), view_id)).cloned()
-  }
-
   fn view_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<ViewMeta> {
     if tenant != self.tenant_id {
       return None;
@@ -177,9 +174,11 @@ impl MetaSource for SnapshotSource {
     &self.role_member_li
   }
 
-  fn role_at(&self, tenant: TenantId, index: usize) -> Option<TenantRole> {
-    let slot = *self.role_index.get(&tenant.get())?.get(index)?;
-    self.role_li.get(slot).cloned()
+  fn role_li(&self, tenant: TenantId) -> &[TenantRole] {
+    if tenant != self.tenant_id {
+      return &[];
+    }
+    &self.role_li
   }
 
   fn role_by_oid(&self, tenant: TenantId, oid: u32) -> Option<TenantRole> {
@@ -190,6 +189,40 @@ impl MetaSource for SnapshotSource {
   fn role_by_id(&self, tenant: TenantId, role_id: RoleId) -> Option<TenantRole> {
     let slot = self.role_id_index.get(&(tenant.get(), role_id.get()))?;
     self.role_li.get(*slot).cloned()
+  }
+
+  fn view_definition(&self, tenant: TenantId, db: DatabaseId, view_id: u32) -> Option<String> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    self.view_def.get(&(db.get(), view_id)).cloned()
+  }
+
+  fn rule_by_oid(
+    &self,
+    _tenant: TenantId,
+    _db: DatabaseId,
+    _oid: u32,
+  ) -> Option<anydb_pg_gen::RuleMeta> {
+    None
+  }
+
+  fn partition_key(
+    &self,
+    _tenant: TenantId,
+    _db: DatabaseId,
+    _table_oid: u32,
+  ) -> Option<(anydb_pg_gen::PartitionStrategy, Vec<String>)> {
+    None
+  }
+
+  fn partition_bound(
+    &self,
+    _tenant: TenantId,
+    _db: DatabaseId,
+    _table_oid: u32,
+  ) -> Option<anydb_pg_gen::PartitionBound> {
+    None
   }
 
   fn inherits_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<(u32, u32, i32, bool)> {

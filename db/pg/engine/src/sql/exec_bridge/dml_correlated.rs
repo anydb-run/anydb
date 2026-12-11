@@ -39,7 +39,7 @@ pub(crate) async fn build_dml_correlated<B: KvClient>(
     HashMap::default(),
   );
   let mut compiler =
-    Compiler::<PgDialect, PgExecProvider<B>, _, B>::new_rc(Rc::clone(&plan_rc), leaf)
+    Compiler::<PgDialect, PgQueryProvider<B>, _, B>::new_rc(Rc::clone(&plan_rc), leaf)
       .with_param_li(param_li.to_vec())
       .with_cte_state(cte_state.clone())
       .with_effect(Rc::clone(&ctx.effect));

@@ -291,16 +291,20 @@ impl PgClient {
   /// Runs one statement and returns its completion tag.
   pub async fn execute(&mut self, sql: &str) -> Result<String> {
     let set = self.query(sql).await?;
-    Ok(set.tag.unwrap_or_else(|| String::from("OK")))
+    set.tag.ok_or_else(|| {
+      Error::Wire(String::from(
+        "command completed without a CommandComplete tag",
+      ))
+    })
   }
 
   /// Runs several statements in order and returns the last completion tag.
   pub async fn execute_many(&mut self, sql_li: &[String]) -> Result<String> {
-    let mut last = String::from("OK");
+    let mut last = None;
     for sql in sql_li {
-      last = self.execute(sql).await?;
+      last = Some(self.execute(sql).await?);
     }
-    Ok(last)
+    last.ok_or_else(|| Error::Invalid(String::from("no statement to execute")))
   }
 
   /// Sends `Terminate` and best-effort closes the transport.

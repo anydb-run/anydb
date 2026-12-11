@@ -90,6 +90,18 @@ fn csv_quotes_commas_and_quotes() {
 }
 
 #[test]
+fn empty_result_without_a_tag_is_rejected() {
+  let set = ResultSet {
+    column_li: Vec::new(),
+    row_li: Vec::new(),
+    tag: None,
+    notice_li: Vec::new(),
+  };
+  let mut out = Vec::new();
+  assert!(write_result(&mut out, &set, OutputFormat::Json).is_err());
+}
+
+#[test]
 fn empty_result_is_a_tag_object_in_json() {
   let set = ResultSet {
     column_li: Vec::new(),

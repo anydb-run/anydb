@@ -3,7 +3,7 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{OwnedDatum, SqlArray, SqlType, TimeoutBudget};
+use anydb_base::{OwnedDatum, SqlArray, SqlType};
 use anydb_catalog::{ColumnMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{Error as ExecError, EvalEnv, SlotValue, dialect_policy, eval_expr_env};
@@ -39,7 +39,6 @@ pub(crate) struct RowEvalHost<B: KvClient = TiKvClient> {
   pub(crate) guc: HashMap<String, String>,
   pub(crate) listening_channel_li: Vec<String>,
   pub(crate) backend_pid: i32,
-  pub(crate) budget: TimeoutBudget,
   pub(crate) now_micro: i64,
 }
 
@@ -80,7 +79,6 @@ impl EmbedRowEval {
       guc: &req.guc,
       listening_channel_li: &req.listening_channel_li,
       backend_pid: req.backend_pid,
-      budget: req.budget,
       now_micro: req.now_micro,
       abort: None,
     });
@@ -91,7 +89,6 @@ impl EmbedRowEval {
       sequence: &req.sequence,
       guc: &req.guc,
       backend_pid: req.backend_pid,
-      budget: req.budget,
       listening_channel_li: &req.listening_channel_li,
       udf_eval: Some(&udf_eval),
       abort: None,

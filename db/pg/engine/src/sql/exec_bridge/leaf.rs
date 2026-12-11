@@ -687,7 +687,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             param_owned: &param_owned,
           });
           let mut compiler =
-            Compiler::<PgDialect, PgExecProvider<B>, _, B>::new_rc(sub_rc, sub_leaf)
+            Compiler::<PgDialect, PgQueryProvider<B>, _, B>::new_rc(sub_rc, sub_leaf)
               .with_param_li(param_owned.clone())
               .with_effect(Rc::clone(&effect));
           if let Some(host) = sys_host.as_ref() {

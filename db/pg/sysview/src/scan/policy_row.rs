@@ -43,14 +43,11 @@ pub(super) fn policy_role_text<S: MetaSource>(
 
 /// OID of one tenant role by name, or `0` for `PUBLIC`.
 pub(super) fn role_pg_oid_by_name<S: MetaSource>(source: &S, scope: Scope, name: &str) -> u32 {
-  let mut index = 0;
-  while let Some(role) = source.role_at(scope.tenant, index) {
-    if role.name.as_str().eq_ignore_ascii_case(name) {
-      return role.pg_oid;
-    }
-    index += 1;
-  }
-  0
+  source
+    .role_li(scope.tenant)
+    .iter()
+    .find(|role| role.name.as_str().eq_ignore_ascii_case(name))
+    .map_or(0, |role| role.pg_oid)
 }
 
 /// PostgreSQL array notation used by `pg_policies.roles`.

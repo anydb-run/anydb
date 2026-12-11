@@ -12,9 +12,7 @@
 
 use core::{
   cell::{Cell, RefCell},
-  fmt::{self, Formatter, Result as FmtResult},
   future::Future,
-  pin::Pin,
 };
 use std::rc::Rc;
 
@@ -96,29 +94,13 @@ pub enum AdvisoryReply {
   Unlocked(bool),
 }
 
-/// Future returned by one host advisory-lock callback.
-pub type AdvisoryFuture = Pin<Box<dyn Future<Output = Result<AdvisoryReply>>>>;
-
 /// Host callback executing one advisory-lock request against the lease store.
-#[derive(Clone)]
-pub struct AdvisoryCall(Rc<dyn Fn(AdvisoryOp) -> AdvisoryFuture>);
-
-impl AdvisoryCall {
-  /// Wraps one request callback.
-  pub fn new(callback: Rc<dyn Fn(AdvisoryOp) -> AdvisoryFuture>) -> Self {
-    Self(callback)
-  }
-
-  /// Runs the wrapped callback.
-  pub fn call(&self, op: AdvisoryOp) -> AdvisoryFuture {
-    (self.0)(op)
-  }
-}
-
-impl fmt::Debug for AdvisoryCall {
-  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-    f.write_str("AdvisoryCall")
-  }
+///
+/// The callback is a static generic trait, so the engine's lease-store host is
+/// monomorphized into the provider without a `dyn` table or a boxed future.
+pub trait AdvisoryCall {
+  /// Executes one request and returns the reply to replay.
+  fn call(&self, op: AdvisoryOp) -> impl Future<Output = Result<AdvisoryReply>>;
 }
 
 /// One parked operation waiting for the executor retry hook.
@@ -128,25 +110,29 @@ type ReplyLog = RefCell<Vec<(AdvisoryOp, AdvisoryReply)>>;
 
 /// Cluster-backed advisory operations of one session.
 ///
-/// A parked operation is consumed by [`Self::run_pending`] from the executor's
-/// [`AdvisoryLockWait`](crate::Error::LockNotAvailable) retry hook. Every
-/// resolved operation is appended to an ordered replay log, and the next
+/// A parked operation is consumed by [`Self::resolve_pending`] from the
+/// executor's [`AdvisoryLockWait`](crate::Error::LockNotAvailable) retry hook.
+/// Every resolved operation is appended to an ordered replay log, and the next
 /// synchronous evaluation of the same expression replays the log from the
 /// cursor. A single slot would drop the earlier replies of a multi-call
 /// expression such as `SELECT pg_advisory_lock(1), pg_advisory_lock(2)`.
 #[derive(Debug, Clone)]
 pub struct AdvisoryRemote {
-  call: AdvisoryCall,
   pending: Rc<PendingSlot>,
   reply_li: Rc<ReplyLog>,
   cursor: Rc<Cell<usize>>,
 }
 
+impl Default for AdvisoryRemote {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
 impl AdvisoryRemote {
-  /// Builds one remote advisory facade over `call`.
-  pub fn new(call: AdvisoryCall) -> Self {
+  /// Builds one empty replay facade.
+  pub fn new() -> Self {
     Self {
-      call,
       pending: Rc::new(RefCell::new(None)),
       reply_li: Rc::new(RefCell::new(Vec::new())),
       cursor: Rc::new(Cell::new(0)),
@@ -192,16 +178,21 @@ impl AdvisoryRemote {
     )))
   }
 
-  /// Resolves the parked operation and appends its reply to the replay log.
+  /// Takes the parked operation for the executor retry hook.
+  pub fn take_pending(&self) -> Option<AdvisoryOp> {
+    self.pending.borrow_mut().take()
+  }
+
+  /// Resolves the parked operation through `call` and records its reply.
   ///
   /// # Errors
   ///
   /// Forwards the host lease-store failure.
-  pub async fn run_pending(&self) -> Result<()> {
+  pub async fn resolve_pending<C: AdvisoryCall>(&self, call: &C) -> Result<()> {
     let Some(op) = self.pending.borrow_mut().take() else {
       return Ok(());
     };
-    let reply = self.call.call(op).await?;
+    let reply = call.call(op).await?;
     self.reply_li.borrow_mut().push((op, reply));
     Ok(())
   }

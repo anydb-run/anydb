@@ -1,6 +1,6 @@
 //! Virtual catalog scans: exact PG 19 columns, point lookup and tenant clamp.
 
-use core::{cell::Cell, num::NonZeroU32};
+use core::num::NonZeroU32;
 
 use anydb_base::{
   ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId, TenantId,
@@ -16,8 +16,11 @@ use anydb_sysview::{
 use hipstr::LocalHipStr;
 
 mod common;
+#[path = "common/counting.rs"]
+mod counting;
 
 use common::*;
+use counting::CountingSource;
 
 fn __numeric(value: &str) -> OwnedDatum {
   use anydb_base::SqlDecimal;
@@ -329,6 +332,7 @@ fn billing_view_applies_lazy_carry_forward() {
     }],
     ..UsageSnapshot::default()
   };
+  // No historical bucket exists, so the hourly view reports no fabricated row.
   let row_li = row_li_for(
     "pg_catalog",
     "pg_billing_usage_hourly",
@@ -336,11 +340,7 @@ fn billing_view_applies_lazy_carry_forward() {
     &ctx,
     Lookup::none(),
   );
-  assert_eq!(row_li.len(), 1);
-  let byte_sec = relation("pg_billing_usage_hourly")
-    .and_then(|spec| spec.column_index("storage_byte_sec"))
-    .expect("storage_byte_sec");
-  assert_eq!(row_li[0][byte_sec], __numeric("100000000"));
+  assert!(row_li.is_empty());
 
   let current = row_li_for(
     "pg_catalog",
@@ -353,6 +353,15 @@ fn billing_view_applies_lazy_carry_forward() {
     .and_then(|spec| spec.column_index("cpu_hours"))
     .expect("cpu_hours");
   assert_eq!(current[0][cpu_hour], OwnedDatum::Float8(1.0));
+  // The lazy carry-forward still bills the observed idle interval.
+  let byte_sec = relation("pg_billing_current")
+    .and_then(|spec| spec.column_index("storage_gb_month"))
+    .expect("storage_gb_month");
+  let expected = 1_000_000_u128 * 100;
+  let OwnedDatum::Float8(actual) = current[0][byte_sec] else {
+    panic!("expected float");
+  };
+  assert!((actual - expected as f64 / 2_592_000_000_000_000.0).abs() < 1e-18);
 }
 
 #[test]
@@ -376,110 +385,6 @@ fn schema_oid_is_pg19_compatible() {
     anydb_sysview::schema_pg_oid(SchemaId::new(u64::MAX)),
     13_207
   );
-}
-
-struct CountingSource {
-  inner: SnapshotSource,
-  oid_read: Cell<usize>,
-  enum_read: Cell<usize>,
-  name_read: Cell<usize>,
-}
-
-impl CountingSource {
-  fn new(inner: SnapshotSource) -> Self {
-    Self {
-      inner,
-      oid_read: Cell::new(0),
-      enum_read: Cell::new(0),
-      name_read: Cell::new(0),
-    }
-  }
-}
-
-impl MetaSource for CountingSource {
-  fn tenant_at(&self, index: usize) -> Option<TenantId> {
-    self.inner.tenant_at(index)
-  }
-
-  fn database_at(&self, tenant: TenantId, index: usize) -> Option<anydb_catalog::DatabaseMeta> {
-    self.inner.database_at(tenant, index)
-  }
-
-  fn schema_at(
-    &self,
-    tenant: TenantId,
-    db: DatabaseId,
-    index: usize,
-  ) -> Option<anydb_plan::SchemaMeta> {
-    self.inner.schema_at(tenant, db, index)
-  }
-
-  fn schema_by_id(
-    &self,
-    tenant: TenantId,
-    db: DatabaseId,
-    schema_id: SchemaId,
-  ) -> Option<anydb_plan::SchemaMeta> {
-    self.inner.schema_by_id(tenant, db, schema_id)
-  }
-
-  fn table_at(
-    &self,
-    tenant: TenantId,
-    db: DatabaseId,
-    index: usize,
-  ) -> Option<anydb_plan::TableSnapshot> {
-    self.enum_read.set(self.enum_read.get() + 1);
-    self.inner.table_at(tenant, db, index)
-  }
-
-  fn table_by_oid(
-    &self,
-    tenant: TenantId,
-    db: DatabaseId,
-    oid: u32,
-  ) -> Option<anydb_plan::TableSnapshot> {
-    self.oid_read.set(self.oid_read.get() + 1);
-    self.inner.table_by_oid(tenant, db, oid)
-  }
-
-  fn table_by_name(
-    &self,
-    tenant: TenantId,
-    db: DatabaseId,
-    schema_id: SchemaId,
-    name: &str,
-  ) -> Option<anydb_plan::TableSnapshot> {
-    self.name_read.set(self.name_read.get() + 1);
-    self.inner.table_by_name(tenant, db, schema_id, name)
-  }
-
-  fn view_at(
-    &self,
-    tenant: TenantId,
-    db: DatabaseId,
-    index: usize,
-  ) -> Option<anydb_plan::ViewMeta> {
-    self.inner.view_at(tenant, db, index)
-  }
-
-  fn view_by_oid(
-    &self,
-    tenant: TenantId,
-    db: DatabaseId,
-    oid: u32,
-  ) -> Option<anydb_plan::ViewMeta> {
-    self.inner.view_by_oid(tenant, db, oid)
-  }
-
-  fn sequence_at(
-    &self,
-    tenant: TenantId,
-    db: DatabaseId,
-    index: usize,
-  ) -> Option<anydb_plan::SequenceMeta> {
-    self.inner.sequence_at(tenant, db, index)
-  }
 }
 
 fn snapshot_source_with(ddl: &str) -> (SnapshotSource, SysContext) {

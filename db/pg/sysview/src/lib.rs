@@ -23,8 +23,8 @@ mod source;
 mod usage;
 
 pub use advisory::{
-  AdvisoryCall, AdvisoryFuture, AdvisoryKey, AdvisoryLockState, AdvisoryOp, AdvisoryRemote,
-  AdvisoryReply, AdvisoryScope,
+  AdvisoryCall, AdvisoryKey, AdvisoryLockState, AdvisoryOp, AdvisoryRemote, AdvisoryReply,
+  AdvisoryScope,
 };
 pub use dict::{
   DictRowList, INT4_ARRAY, NAME_ARRAY, PROC_LI, PgProcRow, PgTypeRow, TYPE_LI, dict_row_li,
@@ -44,8 +44,8 @@ pub use relation::{
   relation_in, relation_li_in, system_schema_of,
 };
 pub use scan::{
-  GucWrite, Lookup, SequenceRefillFuture, SequenceRefillHook, SysContext, SysPredicate,
-  VirtualSysTableScan, billing_scan, count_row,
+  GucWrite, Lookup, SequenceRefill, SysContext, SysPredicate, VirtualSysTableScan, billing_scan,
+  count_row,
 };
 pub use sequence::{SequenceRequest, SequenceState, SetvalRequest};
 pub use source::{

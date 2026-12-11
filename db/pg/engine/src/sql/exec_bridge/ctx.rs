@@ -16,12 +16,10 @@ use crate::{
   sql::dml_host::{HnswBuffer, run_dml_cte},
 };
 
-/// System-view host provider used by standalone routine evaluation.
-pub(crate) type PgHostProvider = PgExecProvider<TiKvClient>;
 /// System-view host used by standalone routine evaluation.
 pub(crate) type PgHost = SysEvalHost<PgHostProvider>;
 /// System-view host provider used by one compiled statement.
-pub(crate) type PgQueryHost<B> = SysEvalHost<PgExecProvider<B>>;
+pub(crate) type PgQueryHost<B> = SysEvalHost<PgQueryProvider<B>>;
 /// Mounted trigger transition tables keyed by their synthetic [`TableId`].
 pub(crate) type TransitionTableMap = HashMap<TableId, (TableMeta, Vec<DataRow>)>;
 
@@ -205,7 +203,7 @@ pub(super) type ChunkOutcome = Result<Option<DataChunk>, ExecError>;
 #[inline(never)]
 pub(super) fn next_chunk_fut<'a, B: KvClient>(
   exec: &'a mut PhysExec<B>,
-  ctx: &'a mut ExecContext<PgDialect, PgExecProvider<B>, B>,
+  ctx: &'a mut ExecContext<PgDialect, PgQueryProvider<B>, B>,
 ) -> Pin<Box<impl Future<Output = ChunkOutcome> + 'a>> {
   Box::pin(exec.next_chunk(ctx))
 }
@@ -265,7 +263,7 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
         sql_srf: sql_srf.clone(),
       };
       let mut exec = compile_plan_rc_with_spi(ctx, Rc::clone(&plan_rc), &param_li, compile_cfg)?;
-      let mut exec_ctx = ExecContext::<PgDialect, PgExecProvider<B>, B>::new_in(ctx.budget)
+      let mut exec_ctx = ExecContext::<PgDialect, PgQueryProvider<B>, B>::new_in(ctx.budget)
         .with_abort(ctx.abort.clone())
         .with_effect(Rc::clone(&ctx.effect));
       // Every operator of the statement observes the same `now()`.
@@ -453,7 +451,7 @@ pub(super) fn compile_plan_rc_with_spi<B: KvClient>(
     gin.cand_map,
   );
   let mut compiler =
-    Compiler::<PgDialect, PgExecProvider<B>, _, B>::new_rc(Rc::clone(&plan_rc), leaf)
+    Compiler::<PgDialect, PgQueryProvider<B>, _, B>::new_rc(Rc::clone(&plan_rc), leaf)
       .with_param_li(param_li.to_vec())
       .with_cte_state(cte_state)
       .with_effect(Rc::clone(&ctx.effect));

@@ -18,6 +18,11 @@ use anydb_sysview::{
 use anydb_tenant::TenantRole;
 use hipstr::LocalHipStr;
 
+#[path = "common/role_fixture.rs"]
+mod role_fixture;
+
+use role_fixture::role;
+
 trait DatumExt {
   fn as_text(&self) -> Option<&str>;
 }
@@ -531,7 +536,7 @@ fn information_schema_columns_dtd_identifier_is_one_based() {
 
 #[test]
 fn database_row_uses_catalog_owner() {
-  let source = multi_db_source();
+  let source = multi_db_source().with_role_li(vec![role(7, 7, "owner7"), role(8, 8, "owner8")]);
   let ctx = tenant_admin_ctx(&source);
   let row_li = row_li_for("pg_catalog", "pg_database", &source, &ctx);
   let datdba = column("pg_catalog", "pg_database", "datdba");
@@ -562,7 +567,7 @@ fn dictionary_lookup_cover_set_returning_function() {
 
 #[test]
 fn role_relations_expose_the_session_role() {
-  let source = multi_db_source();
+  let source = multi_db_source().with_role_li(vec![role(10, 1_010, "alice")]);
   let ctx = superuser_ctx(&source);
   let role_li = row_li_for("pg_catalog", "pg_roles", &source, &ctx);
   assert_eq!(role_li.len(), 1);

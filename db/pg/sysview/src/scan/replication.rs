@@ -308,7 +308,7 @@ pub(super) fn stat_database_row<S: MetaSource>(
 ) -> Row {
   vec![
     datum::oid(database_oid(scan.source, scope)),
-    datum::text(database_name(scan.source, &scan.ctx.session, scope)),
+    datum::text(database_name(scan.source, scope)),
     datum::int(1),
     datum::int(counter.txn_commit_cnt as i64),
     datum::int(counter.txn_rollback_cnt as i64),

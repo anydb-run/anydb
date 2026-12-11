@@ -547,11 +547,6 @@ impl SnapshotSource {
   pub const fn tenant_id(&self) -> TenantId {
     self.tenant_id
   }
-
-  /// Number of tables registered in the source.
-  pub fn table_count(&self) -> usize {
-    self.table_li.len()
-  }
 }
 
 #[derive(Clone, Copy)]

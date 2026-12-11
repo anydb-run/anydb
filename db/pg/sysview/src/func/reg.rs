@@ -178,18 +178,12 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   fn resolve_regrole(&self, raw: &str) -> Option<u32> {
     let part_li = ident_part_li(raw, 1)?;
     let name = part_li.first()?;
-    let mut index = 0;
-    while let Some(role) = self.source.role_at(self.tenant(), index) {
-      if name.matches(role.name.as_str()) {
-        return Some(role.pg_oid);
-      }
-      index += 1;
-    }
-    if self.source.role_at(self.tenant(), 0).is_none() && name.matches(&self.ctx.session.user_name)
-    {
-      return u32::try_from(self.ctx.session.role_id.get()).ok();
-    }
-    None
+    self
+      .source
+      .role_li(self.tenant())
+      .iter()
+      .find(|role| name.matches(role.name.as_str()))
+      .map(|role| role.pg_oid)
   }
 
   /// Resolves a schema name to its `regnamespace` OID.

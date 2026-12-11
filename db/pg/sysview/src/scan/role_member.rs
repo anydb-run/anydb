@@ -15,12 +15,7 @@ pub(super) fn auth_member_row_li<S: MetaSource>(
     if pair_li.is_empty() {
       continue;
     }
-    let mut role_li = Vec::new();
-    let mut index = 0;
-    while let Some(role) = source.role_at(tenant, index) {
-      role_li.push(role);
-      index += 1;
-    }
+    let role_li = source.role_li(tenant);
     for (grant, member) in pair_li {
       let Some(grant_role) = role_li
         .iter()

@@ -445,7 +445,7 @@ impl<'a> Parser<'a> {
         } else if key.eq_ignore_ascii_case("FAILOVER") {
           option.failover = parse_flag(value.as_deref())?;
         } else if key.eq_ignore_ascii_case("RESERVE_WAL") {
-          // Accepted for compatibility; WAL is not materialized.
+          return Err(Error::Unsupported("RESERVE_WAL slot option"));
         } else {
           return Err(Error::Syntax(format!("unknown slot option {key}")));
         }

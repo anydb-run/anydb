@@ -177,7 +177,6 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       guc: req.guc.clone(),
       listening_channel_li: req.listening_channel_li.clone(),
       backend_pid: req.backend_pid,
-      budget: req.budget,
       now_micro: req.stmt_now_micro,
     });
     Self {

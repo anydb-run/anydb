@@ -24,12 +24,7 @@ pub(super) fn role_row_li<S: MetaSource>(
   // role of the tenant.
   let login_only = kind == CatalogKind::Role && rel_name == "pg_user";
   let mut row_li = Vec::new();
-  let mut has_meta = false;
   for tenant in role_tenant_li(ctx, source, scope_li) {
-    if source.role_at(tenant, 0).is_none() {
-      continue;
-    }
-    has_meta = true;
     if let Some(oid) = lookup.oid {
       if let Some(role) = source.role_by_oid(tenant, oid)
         && (!login_only || role.can_login)
@@ -38,21 +33,13 @@ pub(super) fn role_row_li<S: MetaSource>(
       }
       continue;
     }
-    let mut index = 0;
-    while let Some(role) = source.role_at(tenant, index) {
+    for role in source.role_li(tenant) {
       if !login_only || role.can_login {
-        row_li.push(role_row_for(kind, rel_name, &role));
+        row_li.push(role_row_for(kind, rel_name, role));
       }
-      index += 1;
     }
   }
-  // Fall back to the session role only when the source carries no role
-  // metadata at all; a missing OID must stay empty rather than fabricate one.
-  if has_meta {
-    row_li
-  } else {
-    session_role_row_li(kind, rel_name, ctx, lookup)
-  }
+  row_li
 }
 
 /// Tenants whose roles this session may list.
@@ -133,67 +120,6 @@ pub(super) fn role_row_for(kind: CatalogKind, rel_name: &str, role: &TenantRole)
   }
 }
 
-/// Synthesizes the one role row the session is allowed to see when the source
-/// carries no role metadata.
-pub(super) fn session_role_row_li(
-  kind: CatalogKind,
-  rel_name: &str,
-  ctx: &SysContext,
-  lookup: &Lookup,
-) -> Vec<Row> {
-  let role_id = ctx.session.role_id.get() as u32;
-  if let Some(oid) = lookup.oid
-    && oid != role_id
-  {
-    return Vec::new();
-  }
-  let user = ctx.session.user_name.clone();
-  let is_super = ctx.session.is_superuser;
-  match (kind, rel_name) {
-    (CatalogKind::Role, "pg_user") => vec![vec![
-      datum::text(user),
-      datum::oid(role_id),
-      datum::boolean(false),
-      datum::boolean(is_super),
-      datum::boolean(false),
-      datum::boolean(is_super || ctx.session.bypass_rls),
-      OwnedDatum::Null,
-      OwnedDatum::Null,
-      OwnedDatum::Null,
-    ]],
-    (CatalogKind::Role, _) => vec![vec![
-      datum::oid(role_id),
-      datum::text(user),
-      datum::boolean(is_super),
-      datum::boolean(true),
-      datum::boolean(false),
-      datum::boolean(false),
-      datum::boolean(true),
-      datum::boolean(false),
-      datum::int(-1),
-      OwnedDatum::Null,
-      OwnedDatum::Null,
-      datum::boolean(is_super || ctx.session.bypass_rls),
-      OwnedDatum::Null,
-    ]],
-    (CatalogKind::AuthId, _) => vec![vec![
-      datum::oid(role_id),
-      datum::text(user),
-      datum::boolean(is_super),
-      datum::boolean(true),
-      datum::boolean(false),
-      datum::boolean(false),
-      datum::boolean(true),
-      datum::boolean(false),
-      datum::boolean(is_super || ctx.session.bypass_rls),
-      datum::int(-1),
-      OwnedDatum::Null,
-      OwnedDatum::Null,
-    ]],
-    _ => Vec::new(),
-  }
-}
-
 /// Projects the timeout ceilings of each visible database and role into
 /// `pg_db_role_setting` rows.
 ///
@@ -227,8 +153,7 @@ pub(super) fn db_role_setting_row_li<S: MetaSource>(
     }
   }
   for tenant in role_tenant_li(ctx, source, scope_li) {
-    let mut role_index = 0;
-    while let Some(role) = source.role_at(tenant, role_index) {
+    for role in source.role_li(tenant) {
       if let Some(setting_li) = ceiling_setting_li(&role.timeout_ceiling) {
         row_li.push(vec![
           datum::oid(0),
@@ -236,7 +161,6 @@ pub(super) fn db_role_setting_row_li<S: MetaSource>(
           text_array(&setting_li),
         ]);
       }
-      role_index += 1;
     }
   }
   row_li
@@ -269,18 +193,13 @@ fn text_array(item_li: &[String]) -> OwnedDatum {
   SqlArray::from_text_slice(&ref_li).map_or(OwnedDatum::Null, OwnedDatum::Array)
 }
 
-/// PostgreSQL OID of one catalog role, falling back to the role identifier.
+/// PostgreSQL OID of one catalog role, or the invalid OID when absent.
 pub(super) fn role_pg_oid<S: MetaSource>(
   source: &S,
   tenant: TenantId,
   role_id: anydb_base::RoleId,
 ) -> u32 {
-  let mut index = 0;
-  while let Some(role) = source.role_at(tenant, index) {
-    if role.role_id == role_id {
-      return role.pg_oid;
-    }
-    index += 1;
-  }
-  role_id.get() as u32
+  source
+    .role_by_id(tenant, role_id)
+    .map_or(0, |role| role.pg_oid)
 }

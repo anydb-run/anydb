@@ -1,16 +1,69 @@
 //! Static system-view provider carrying the plugin SPI sink of one statement.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, future::Future};
 use std::rc::Rc;
 
-use anydb_base::{OwnedDatum, SqlType};
-use anydb_exec::{DataRow, SysViewHostSpi};
+use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId, TimeoutBudget};
+use anydb_exec::{DataRow, Error as ExecError, SysViewHostSpi};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_sql_dialect::SysViewProviderSpi;
-use anydb_sysview::{GucWrite, PgSysViewProvider};
+use anydb_sysview::{
+  AdvisoryCall, AdvisoryOp, AdvisoryReply, Error as SysviewError, GucWrite, PgSysViewProvider,
+  SequenceRefill, SequenceState,
+};
 
 use super::GucUpdateLi;
-use crate::{pl_host::SpiCache, plugin_host::EmbedPluginHost};
+use crate::{engine::EngineCtx, pl_host::SpiCache, plugin_host::EmbedPluginHost};
+
+/// Engine handles a query-scoped provider needs for distributed waits.
+///
+/// The associated types keep the lease-store and sequence runtimes static:
+/// they are named through the projection, so no callback is boxed or erased.
+pub(crate) trait EngineHooks {
+  /// Lease-store callback of one session.
+  type Advisory: AdvisoryCall + 'static;
+  /// Sequence reservation callback of one session.
+  type Refill: SequenceRefill + 'static;
+
+  /// Builds the lease-store callback of one session.
+  fn advisory_call(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    session: u64,
+    budget: TimeoutBudget,
+  ) -> Self::Advisory;
+
+  /// Builds the sequence reservation callback of one session.
+  fn sequence_refill(
+    &self,
+    sequence: &Rc<RefCell<SequenceState>>,
+    budget: TimeoutBudget,
+  ) -> Self::Refill;
+}
+
+/// Unavailable lease-store hook used by standalone routine hosts.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UnavailableAdvisory;
+
+impl AdvisoryCall for UnavailableAdvisory {
+  async fn call(&self, _op: AdvisoryOp) -> anydb_sysview::Result<AdvisoryReply> {
+    Err(SysviewError::InvalidArgument {
+      function: String::from("pg_advisory_lock"),
+      reason: "distributed advisory host is not attached",
+    })
+  }
+}
+
+/// Unavailable sequence reservation hook used by standalone routine hosts.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UnavailableRefill;
+
+impl SequenceRefill for UnavailableRefill {
+  async fn refill(&self) -> anydb_sysview::Result<()> {
+    Err(SysviewError::NotFound(String::from("sequence refill host")))
+  }
+}
 
 /// Static system-view provider that also carries the plugin SPI sink of one
 /// statement.
@@ -19,43 +72,61 @@ use crate::{pl_host::SpiCache, plugin_host::EmbedPluginHost};
 /// while giving the executor a concrete, non-dynamic implementation of both
 /// the compile-time and the session-bound system-view contracts.
 #[derive(Clone)]
-pub(crate) struct PgExecProvider<B: KvClient = TiKvClient> {
+pub(crate) struct PgExecProvider<B: KvClient, A, Q> {
   inner: PgSysViewProvider,
   plugin_host: Rc<EmbedPluginHost>,
   guc_update_li: Option<GucUpdateLi>,
   spi_cache: Option<Rc<RefCell<SpiCache<B>>>>,
+  advisory_call: A,
+  sequence_refill: Q,
 }
 
-impl<B: KvClient> PgExecProvider<B> {
+/// Query-scoped provider with the engine's real distributed hooks.
+pub(crate) type PgQueryProvider<B> =
+  PgExecProvider<B, <EngineCtx<B> as EngineHooks>::Advisory, <EngineCtx<B> as EngineHooks>::Refill>;
+
+/// Standalone routine provider; distributed waits are not driven there.
+pub(crate) type PgHostProvider = PgExecProvider<TiKvClient, UnavailableAdvisory, UnavailableRefill>;
+
+impl<B: KvClient, A, Q> PgExecProvider<B, A, Q> {
   /// Builds a query-scoped provider.
   pub(crate) fn new(
     inner: PgSysViewProvider,
     plugin_host: Rc<EmbedPluginHost>,
     guc_update_li: Option<GucUpdateLi>,
     spi_cache: Option<Rc<RefCell<SpiCache<B>>>>,
+    advisory_call: A,
+    sequence_refill: Q,
   ) -> Self {
     Self {
       inner,
       plugin_host,
       guc_update_li,
       spi_cache,
+      advisory_call,
+      sequence_refill,
     }
   }
-}
 
-impl PgExecProvider<TiKvClient> {
   /// Builds a provider for standalone routine hosts without an SPI cache.
-  pub(crate) fn base(inner: PgSysViewProvider, plugin_host: Rc<EmbedPluginHost>) -> Self {
+  pub(crate) fn base(
+    inner: PgSysViewProvider,
+    plugin_host: Rc<EmbedPluginHost>,
+    advisory_call: A,
+    sequence_refill: Q,
+  ) -> Self {
     Self {
       inner,
       plugin_host,
       guc_update_li: None,
       spi_cache: None,
+      advisory_call,
+      sequence_refill,
     }
   }
 }
 
-impl<B: KvClient> SysViewProviderSpi for PgExecProvider<B> {
+impl<B: KvClient, A: 'static, Q: 'static> SysViewProviderSpi for PgExecProvider<B, A, Q> {
   fn is_system_schema(schema: &str) -> bool {
     <PgSysViewProvider as SysViewProviderSpi>::is_system_schema(schema)
   }
@@ -105,7 +176,9 @@ impl<B: KvClient> SysViewProviderSpi for PgExecProvider<B> {
   }
 }
 
-impl<B: KvClient> SysViewHostSpi for PgExecProvider<B> {
+impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysViewHostSpi
+  for PgExecProvider<B, A, Q>
+{
   fn eval_builtin(&self, name: &str, arg_li: &[OwnedDatum]) -> anydb_exec::Result<OwnedDatum> {
     self.inner.eval_builtin(name, arg_li)
   }
@@ -174,11 +247,23 @@ impl<B: KvClient> SysViewHostSpi for PgExecProvider<B> {
   }
 
   fn wait_advisory(&self) -> impl Future<Output = anydb_exec::Result<()>> {
-    self.inner.wait_advisory()
+    let remote = self.inner.advisory_remote().cloned();
+    let notify = self.inner.take_advisory_notify();
+    let call = &self.advisory_call;
+    async move {
+      if let Some(remote) = remote {
+        return remote.resolve_pending(call).await.map_err(to_exec_error);
+      }
+      if let Some(notify) = notify {
+        notify.notified().await;
+      }
+      Ok(())
+    }
   }
 
   fn refill_sequence(&self) -> impl Future<Output = anydb_exec::Result<()>> {
-    self.inner.refill_sequence()
+    let refill = &self.sequence_refill;
+    async move { refill.refill().await.map_err(to_exec_error) }
   }
 
   fn begin_eval(&self) {
@@ -191,5 +276,17 @@ impl<B: KvClient> SysViewHostSpi for PgExecProvider<B> {
 
   fn finish_eval(&self) {
     self.inner.finish_eval();
+  }
+}
+
+/// Maps one system-view failure into the executor diagnostic carrier.
+fn to_exec_error(err: SysviewError) -> ExecError {
+  match err {
+    SysviewError::LockNotAvailable(_) => ExecError::AdvisoryLockWait,
+    SysviewError::SequenceRefill => ExecError::SequenceRefill,
+    _ => ExecError::SysView {
+      sqlstate: err.sqlstate(),
+      message: err.to_string(),
+    },
   }
 }

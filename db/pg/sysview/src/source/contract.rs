@@ -6,28 +6,19 @@ use super::*;
 /// `(tenant_id, db_id, oid)` to one object without enumerating the namespace.
 /// Every collection accessor takes `(tenant, database)` so a database-scoped
 /// session never sees a sibling database.
+///
+/// Every accessor is mandatory: a source states exactly which metadata it
+/// owns, and a missing object yields `None` or an empty collection instead of
+/// inheriting a silent default.
 pub trait MetaSource {
   /// Tenant at `index` in the cluster-wide list; only cluster superusers use it.
-  fn tenant_at(&self, _index: usize) -> Option<TenantId> {
-    None
-  }
+  fn tenant_at(&self, index: usize) -> Option<TenantId>;
   /// Human-readable tenant name, when the source stores one.
-  fn tenant_name(&self, _tenant: TenantId) -> Option<String> {
-    None
-  }
+  fn tenant_name(&self, tenant: TenantId) -> Option<String>;
   /// Database at `index` in the caller's visible list.
   fn database_at(&self, tenant: TenantId, index: usize) -> Option<DatabaseMeta>;
-  /// Database by identifier.
-  fn database_by_id(&self, tenant: TenantId, db: DatabaseId) -> Option<DatabaseMeta> {
-    let mut index = 0;
-    while let Some(meta) = self.database_at(tenant, index) {
-      if meta.db_id == db {
-        return Some(meta);
-      }
-      index += 1;
-    }
-    None
-  }
+  /// Database by identifier, resolved without enumerating the namespace.
+  fn database_by_id(&self, tenant: TenantId, db: DatabaseId) -> Option<DatabaseMeta>;
   /// Schema at `index` inside `db`.
   fn schema_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<SchemaMeta>;
   /// Schema by identifier.
@@ -40,13 +31,7 @@ pub trait MetaSource {
   /// Table at `index` inside `db`.
   fn table_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<TableSnapshot>;
   /// Number of tables in one database, without enumerating them.
-  fn table_count(&self, tenant: TenantId, db: DatabaseId) -> u64 {
-    let mut count = 0_u64;
-    while self.table_at(tenant, db, count as usize).is_some() {
-      count = count.saturating_add(1);
-    }
-    count
-  }
+  fn table_count(&self, tenant: TenantId, db: DatabaseId) -> u64;
   /// Table by PostgreSQL OID; this is the `SYS_META_OID` point lookup.
   fn table_by_oid(&self, tenant: TenantId, db: DatabaseId, oid: u32) -> Option<TableSnapshot>;
   /// Table by schema and unqualified name.
@@ -64,149 +49,84 @@ pub trait MetaSource {
   /// Sequence at `index` inside `db`.
   fn sequence_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<SequenceMeta>;
   /// User-defined enum type at `index` inside `db`.
-  fn enum_at(&self, _tenant: TenantId, _db: DatabaseId, _index: usize) -> Option<EnumTypeMeta> {
-    None
-  }
+  fn enum_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<EnumTypeMeta>;
   /// User-defined enum type by `pg_type.oid`.
-  fn enum_by_oid(&self, _tenant: TenantId, _db: DatabaseId, _oid: u32) -> Option<EnumTypeMeta> {
-    None
-  }
+  fn enum_by_oid(&self, tenant: TenantId, db: DatabaseId, oid: u32) -> Option<EnumTypeMeta>;
   /// User-defined enum type by schema and name.
   fn enum_by_name(
     &self,
-    _tenant: TenantId,
-    _db: DatabaseId,
-    _schema_id: SchemaId,
-    _name: &str,
-  ) -> Option<EnumTypeMeta> {
-    None
-  }
+    tenant: TenantId,
+    db: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<EnumTypeMeta>;
   /// Role membership pairs `(granted role, member role)` of one tenant.
-  fn role_member_li(&self, _tenant: TenantId) -> &[(String, String)] {
-    &[]
-  }
-  /// Role at `index` in the tenant role namespace.
-  ///
-  /// Sources without role metadata return `None`; the scanner then falls back
-  /// to synthesizing the session's own role row.
-  fn role_at(&self, _tenant: TenantId, _index: usize) -> Option<TenantRole> {
-    None
-  }
+  fn role_member_li(&self, tenant: TenantId) -> &[(String, String)];
+  /// Every role of `tenant`, in catalog order.
+  fn role_li(&self, tenant: TenantId) -> &[TenantRole];
   /// Role by PostgreSQL OID inside one tenant.
-  fn role_by_oid(&self, _tenant: TenantId, _oid: u32) -> Option<TenantRole> {
-    None
-  }
-  /// Role by catalog role identifier.
-  fn role_by_id(&self, tenant: TenantId, role_id: RoleId) -> Option<TenantRole> {
-    let mut index = 0;
-    while let Some(role) = self.role_at(tenant, index) {
-      if role.role_id == role_id {
-        return Some(role);
-      }
-      index += 1;
-    }
-    None
-  }
+  fn role_by_oid(&self, tenant: TenantId, oid: u32) -> Option<TenantRole>;
+  /// Role by catalog role identifier, resolved through the role index.
+  fn role_by_id(&self, tenant: TenantId, role_id: RoleId) -> Option<TenantRole>;
   /// Defining SQL recorded for a view, if the catalog stores it.
-  fn view_definition(&self, _tenant: TenantId, _db: DatabaseId, _view_id: u32) -> Option<String> {
-    None
-  }
+  fn view_definition(&self, tenant: TenantId, db: DatabaseId, view_id: u32) -> Option<String>;
   /// Trigger descriptor addressed by its PostgreSQL OID.
   fn trigger_by_oid(
     &self,
-    _tenant: TenantId,
-    _db: DatabaseId,
-    _oid: u32,
-  ) -> Option<anydb_pg_gen::TriggerMeta> {
-    None
-  }
+    tenant: TenantId,
+    db: DatabaseId,
+    oid: u32,
+  ) -> Option<anydb_pg_gen::TriggerMeta>;
   /// Rewrite-rule descriptor addressed by its PostgreSQL OID.
   fn rule_by_oid(
     &self,
-    _tenant: TenantId,
-    _db: DatabaseId,
-    _oid: u32,
-  ) -> Option<anydb_pg_gen::RuleMeta> {
-    None
-  }
+    tenant: TenantId,
+    db: DatabaseId,
+    oid: u32,
+  ) -> Option<anydb_pg_gen::RuleMeta>;
   /// Partition key of one partitioned table.
   fn partition_key(
     &self,
-    _tenant: TenantId,
-    _db: DatabaseId,
-    _table_oid: u32,
-  ) -> Option<(anydb_pg_gen::PartitionStrategy, Vec<String>)> {
-    None
-  }
+    tenant: TenantId,
+    db: DatabaseId,
+    table_oid: u32,
+  ) -> Option<(anydb_pg_gen::PartitionStrategy, Vec<String>)>;
   /// Bound of one partition.
   fn partition_bound(
     &self,
-    _tenant: TenantId,
-    _db: DatabaseId,
-    _table_oid: u32,
-  ) -> Option<anydb_pg_gen::PartitionBound> {
-    None
-  }
+    tenant: TenantId,
+    db: DatabaseId,
+    table_oid: u32,
+  ) -> Option<anydb_pg_gen::PartitionBound>;
   /// Inheritance edges visible in `pg_inherits`, as
   /// `(child oid, parent oid, sequence number, detach pending)`.
-  fn inherits_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<(u32, u32, i32, bool)> {
-    Vec::new()
-  }
+  fn inherits_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<(u32, u32, i32, bool)>;
   /// User-defined triggers visible in `pg_trigger`.
-  fn trigger_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<TriggerMeta> {
-    Vec::new()
-  }
-  /// User-defined triggers of one table, resolved without cloning the whole list.
+  fn trigger_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<TriggerMeta>;
+  /// User-defined triggers of one table, resolved without scanning every trigger.
   fn trigger_li_for_table(
     &self,
     tenant: TenantId,
     db: DatabaseId,
     table_oid: u32,
-  ) -> Vec<TriggerMeta> {
-    self
-      .trigger_li(tenant, db)
-      .into_iter()
-      .filter(|trigger| trigger.table_oid == table_oid)
-      .collect()
-  }
+  ) -> Vec<TriggerMeta>;
   /// Publications visible in `pg_publication` for one database.
-  fn publication_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<PublicationMeta> {
-    Vec::new()
-  }
+  fn publication_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<PublicationMeta>;
   /// Subscriptions visible in `pg_subscription` for one database.
-  fn subscription_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<SubscriptionMeta> {
-    Vec::new()
-  }
+  fn subscription_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<SubscriptionMeta>;
   /// Logical replication slots visible in `pg_replication_slots` for one database.
-  fn replication_slot_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<ReplicationSlotMeta> {
-    Vec::new()
-  }
+  fn replication_slot_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<ReplicationSlotMeta>;
   /// User-defined routines visible in `pg_proc` for one database.
-  fn routine_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<RoutineMeta> {
-    Vec::new()
-  }
+  fn routine_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<RoutineMeta>;
   /// Installed extensions visible in `pg_extension` for one database.
-  fn extension_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<ExtensionMeta> {
-    Vec::new()
-  }
+  fn extension_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<ExtensionMeta>;
   /// Available extensions visible in `pg_available_extensions` for one database.
-  fn available_extension_li(
-    &self,
-    _tenant: TenantId,
-    _db: DatabaseId,
-  ) -> Vec<AvailableExtensionMeta> {
-    Vec::new()
-  }
+  fn available_extension_li(&self, tenant: TenantId, db: DatabaseId)
+  -> Vec<AvailableExtensionMeta>;
   /// Live backends of every node, visible in `pg_stat_activity`.
-  fn activity_li(&self) -> Vec<ActivityMeta> {
-    Vec::new()
-  }
+  fn activity_li(&self) -> Vec<ActivityMeta>;
   /// WAL senders of every node, visible in `pg_stat_replication`.
-  fn replication_li(&self) -> Vec<ReplicationMeta> {
-    Vec::new()
-  }
+  fn replication_li(&self) -> Vec<ReplicationMeta>;
   /// Delivers one backend signal to the node owning the target pid.
-  fn signal_backend(&self, _request: BackendSignal) -> bool {
-    false
-  }
+  fn signal_backend(&self, request: BackendSignal) -> bool;
 }
