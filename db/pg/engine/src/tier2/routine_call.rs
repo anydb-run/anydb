@@ -3,6 +3,16 @@
 use super::*;
 
 impl<B: KvClient> Tier2State<B> {
+  /// Whether any PL/pgSQL overload of `name` is registered in the database.
+  pub(crate) fn pl_name_exists(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    self
+      .func_map
+      .borrow()
+      .keys()
+      .any(|(tid, db, key)| *tid == tenant_id && *db == db_id && key.name == lower)
+  }
+
   /// Lists every PL/pgSQL overload of `name` whose arity admits `arity` calls.
   ///
   /// Only the first schema along `search_path` that defines a candidate is
@@ -39,29 +49,13 @@ impl<B: KvClient> Tier2State<B> {
     if let Some(schema) = qual {
       return collect(schema);
     }
-    let path_li: Vec<String> = if search_path.is_empty() {
-      vec![String::from("public")]
-    } else {
-      search_path.iter().map(|s| s.to_ascii_lowercase()).collect()
-    };
-    for schema in &path_li {
-      let cand_li = collect(schema);
+    // An empty `search_path` resolves no schema at all, so an unqualified
+    // call cannot fall back to `public` or scan unrelated schemas.
+    for schema in search_path {
+      let cand_li = collect(&schema.to_ascii_lowercase());
       if !cand_li.is_empty() {
         return cand_li;
       }
-    }
-    if search_path.is_empty() {
-      return map
-        .iter()
-        .filter(|((tid, db, key), func)| {
-          *tid == tenant_id
-            && *db == db_id
-            && key.name == routine
-            && func.required_cnt() <= arity
-            && arity <= func.input_cnt()
-        })
-        .map(|((_, _, key), func)| (key.clone(), func.clone()))
-        .collect();
     }
     Vec::new()
   }
@@ -98,13 +92,10 @@ impl<B: KvClient> Tier2State<B> {
     if let Some(schema) = qual {
       return collect(schema);
     }
-    let path_li: Vec<String> = if search_path.is_empty() {
-      vec![String::from("public")]
-    } else {
-      search_path.iter().map(|s| s.to_ascii_lowercase()).collect()
-    };
-    for schema in &path_li {
-      let cand_li = collect(schema);
+    // A qualified target already resolved by name; an unqualified call with
+    // an empty `search_path` has no candidate schema.
+    for schema in search_path {
+      let cand_li = collect(&schema.to_ascii_lowercase());
       if !cand_li.is_empty() {
         return cand_li;
       }
