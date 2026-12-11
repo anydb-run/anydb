@@ -184,6 +184,39 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     Ok(())
   }
 
+  /// Removes every search definition and index of the bound database.
+  ///
+  /// Records, aliases and the generation row live under the reserved
+  /// [`crate::SEARCH_META_VERSION`] registry interval and are deleted in one
+  /// transaction. Every index data version is queued to the same
+  /// `SYS_VALKEY_GC` drain that reclaims a dropped index, so no posting,
+  /// document or HNSW row survives a `FLUSHDB`. The local cache is invalidated
+  /// so the next write hook rescans the now empty registry.
+  pub async fn flush_db(&self) -> Result<()> {
+    let key = self.key();
+    let mut txn = self.begin().await?;
+    let record_li = scan_prefix(&mut txn, &key.record_prefix()).await?;
+    for (record_key, raw) in record_li {
+      let record = IndexRecord::decode(&raw)?;
+      let task = GcTask::new(
+        self.scope.tenant_id,
+        self.scope.db_id,
+        record.index_version,
+        tso_physical_ms(txn.start_ts()),
+      );
+      txn.put(&task.key(), &task.encode())?;
+      txn.delete(&record_key)?;
+    }
+    let alias_li = scan_prefix(&mut txn, &key.alias_prefix()).await?;
+    for (alias_key, _) in alias_li {
+      txn.delete(&alias_key)?;
+    }
+    txn.delete(&key.schema_gen_key())?;
+    txn.commit().await?;
+    self.clear_index_cache();
+    Ok(())
+  }
+
   /// `FT.DROPINDEX` argument parser.
   pub async fn ft_dropindex(&self, arg_li: &[&str]) -> Result<()> {
     let (name, flag_li) = arg_li

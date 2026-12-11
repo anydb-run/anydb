@@ -183,3 +183,38 @@ fn wrong_type_is_raised_on_sources_only() {
     Some(ValkeyType::String)
   );
 }
+
+#[test]
+fn intercard_counts_inline_members_against_an_external_base() {
+  let s = store();
+  let huge = |tag: u8| vec![tag; 22_000];
+  let (a, b, c) = (huge(b'a'), huge(b'b'), huge(b'c'));
+  // Three large members exceed the inline budget, so this set is external
+  // with cardinality three.
+  seed(
+    &s,
+    b"external",
+    &[item(1.0, &a), item(2.0, &b), item(3.0, &c)],
+  );
+  // Two shared large members plus small ones stay inline with a larger
+  // cardinality, so the external set becomes the streamed base.
+  let mut inline_li = vec![item(1.0, &a), item(2.0, &b)];
+  for idx in 0..40_u32 {
+    inline_li.push(item(f64::from(idx), format!("s{idx}").as_bytes()));
+  }
+  seed(&s, b"inline", &inline_li);
+
+  let key_li = vec![b"external".to_vec(), b"inline".to_vec()];
+  assert_eq!(block_on(s.zcard(b"external")).unwrap(), 3);
+  assert_eq!(block_on(s.zintercard(&key_li, 0)).unwrap(), 2);
+  // `LIMIT` stops as soon as the requested cardinality is reached.
+  assert_eq!(block_on(s.zintercard(&key_li, 1)).unwrap(), 1);
+
+  let reverse = vec![b"inline".to_vec(), b"external".to_vec()];
+  assert_eq!(block_on(s.zintercard(&reverse, 0)).unwrap(), 2);
+
+  // Two inline sources intersect without touching a version row.
+  seed(&s, b"inline2", &[item(1.0, &a), item(2.0, b"missing")]);
+  let inline_key_li = vec![b"inline".to_vec(), b"inline2".to_vec()];
+  assert_eq!(block_on(s.zintercard(&inline_key_li, 0)).unwrap(), 1);
+}

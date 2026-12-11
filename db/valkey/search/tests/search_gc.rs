@@ -160,3 +160,93 @@ fn gc_grace_window_protects_then_reclaims_alias_and_cursor() {
     assert!(value(&fixture, &cursor_key).is_none());
   });
 }
+
+#[test]
+fn flush_db_removes_every_search_row_and_invalidates_the_cache() {
+  let fixture = Fixture::new();
+  let engine = fixture.engine();
+  block_on(async {
+    engine.create_index(schema()).await.unwrap();
+    engine.ft_aliasadd("alias", "idx").await.unwrap();
+    for doc_id in 1..=5_u64 {
+      let doc = Document::new(doc_id, &format!("doc:{doc_id}"))
+        .text("title", "flush row")
+        .vector("vec", vec![doc_id as f32, 1.0]);
+      engine.add_document("idx", doc).await.unwrap();
+    }
+    let index = engine.index("idx").await.unwrap();
+    let version = index.index_version();
+    let data_begin = fixture.physical(&version_start(tenant(), db(), version));
+    let data_end = fixture.physical(&version_end(tenant(), db(), version));
+    assert!(range_cnt(&fixture, &data_begin, &data_end) > 0);
+    let record_key = fixture.physical(&engine.key().record_key("idx").unwrap());
+    let alias_key = fixture.physical(&engine.key().alias_key("alias").unwrap());
+    let schema_gen = fixture.physical(&engine.key().schema_gen_key());
+
+    engine.flush_db().await.unwrap();
+    assert!(engine.ft_list().await.unwrap().is_empty());
+    assert!(engine.ft_info("idx").await.is_err());
+    assert!(engine.ft_info("alias").await.is_err());
+    assert!(value(&fixture, &record_key).is_none());
+    assert!(value(&fixture, &alias_key).is_none());
+    assert!(value(&fixture, &schema_gen).is_none());
+
+    // The write hook sees the invalidated cache and short-circuits.
+    let mut txn = begin(&fixture);
+    assert!(
+      engine
+        .on_hash_raw_write(&mut txn, b"doc:1", &[])
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    drop(txn);
+
+    // The queued index version is reclaimed by the shared GC drain.
+    let store = ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), tenant(), db())
+      .unwrap()
+      .with_clock(|| 0);
+    let drain = block_on(store.drain_gc(16)).unwrap();
+    assert!(drain.task_cnt >= 1);
+    assert_eq!(range_cnt(&fixture, &data_begin, &data_end), 0);
+  });
+}
+
+#[test]
+fn user_container_gc_never_touches_the_search_registry() {
+  use anydb_valkey_search::SEARCH_META_VERSION;
+  use anydb_valkey_store::{SubTag, sub_key};
+
+  let fixture = Fixture::new();
+  let engine = fixture.engine();
+  block_on(async {
+    engine.create_index(keep_schema()).await.unwrap();
+    let record_key = engine.key().record_key("keep").unwrap();
+    let meta_prefix = sub_key(tenant(), db(), SEARCH_META_VERSION, SubTag::Index, b"");
+    assert!(record_key.starts_with(&meta_prefix));
+    let physical_record = fixture.physical(&record_key);
+    assert!(value(&fixture, &physical_record).is_some());
+
+    // Destroy the whole version-1 interval, the timestamp a low-TSO test
+    // cluster hands to its first user container.
+    let mut txn = begin(&fixture);
+    let task = GcTask::new(tenant(), db(), 1, 0);
+    txn.put(&task.key(), &task.encode()).unwrap();
+    txn.commit().await.unwrap();
+    let store = ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), tenant(), db())
+      .unwrap()
+      .with_clock(|| 0);
+    let drain = block_on(store.drain_gc(8)).unwrap();
+    assert!(drain.task_cnt >= 1);
+    assert!(value(&fixture, &physical_record).is_some());
+    assert!(engine.ft_info("keep").await.is_ok());
+    assert_eq!(
+      engine
+        .ft_search("keep", "*", &[], &ParamBag::new())
+        .await
+        .unwrap()
+        .total,
+      0
+    );
+  });
+}

@@ -14,15 +14,12 @@ use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnC
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  Error, Result, ValkeyKeyspace, ValkeyMeta, ValkeyType, db_map_decode, decode_meta, encode_meta,
-  gc::GcTask,
+  Error, Result, ValkeyKeyspace, ValkeyMeta, db_map_decode, decode_meta,
   hash_meta::hash_all_expired,
   key::{
-    KEY_HASH_LEN, KeyValue, META_TAG, STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_GC,
-    SYS_VALKEY_PREFIX_LI, chunk_key, db_prefix, meta_key, meta_key_hashed,
+    KEY_HASH_LEN, KeyValue, META_TAG, STRING_CHUNK_BYTES, db_prefix, meta_key, meta_key_hashed,
   },
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE, STRING_ENC_INT64, STRING_INT64_BYTES},
-  number::parse_i64,
   store_ctx::{DeferredExpire, ExpiredEntry, ExpiredList, MetaLoad, VersionSeq},
   system_key::{DbMapEntry, db_map_key},
 };
@@ -542,164 +539,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       STRING_ENC_CHUNKED => self.read_chunk_slice_view(view, meta, begin, last).await,
       _ => Err(Error::CorruptMeta),
     }
-  }
-
-  /// Appends a meta delete plus its GC task to one mutation batch.
-  pub fn push_drop(
-    &self,
-    key: &[u8],
-    meta: &ValkeyMeta,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<()> {
-    let meta_key = self.meta_key_of(key);
-    mutation_li.push(MutationEntry::delete(&meta_key));
-    self.push_gc(meta, mutation_li)
-  }
-
-  /// Appends the GC task of one discarded external version.
-  pub(crate) fn push_gc(
-    &self,
-    meta: &ValkeyMeta,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<()> {
-    if !meta.owns_external_rows() {
-      return Ok(());
-    }
-    self.push_gc_task(meta.version, self.gc_enqueued_ms(), mutation_li)
-  }
-
-  /// Queues one abandoned container version for background cleanup.
-  pub(crate) async fn enqueue_gc_version(&self, version: u64) -> Result<()> {
-    let mut mutation_li = Vec::new();
-    self.push_gc_task(version, self.gc_enqueued_ms(), &mut mutation_li)?;
-    self.commit(mutation_li).await
-  }
-
-  /// Appends the GC task of one explicit container version.
-  pub fn push_gc_task(
-    &self,
-    version: u64,
-    enqueued_ts: u64,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<()> {
-    let task = GcTask::new(self.tenant_id, self.db_id, version, enqueued_ts);
-    let key = task.key();
-    self
-      .keyspace
-      .guard_gc_key(self.tenant_id, self.db_id, &key)?;
-    mutation_li.push(MutationEntry::put(&key, &task.encode()));
-    Ok(())
-  }
-
-  /// Builds the metadata and chunk mutations of one string write.
-  ///
-  /// The version is the start timestamp of the transaction that read the old
-  /// metadata; it is unique across the keyspace, which keeps one
-  /// `[V{ver}, V{ver + 1})` interval from touching another container's rows.
-  /// A canonical `i64` result takes the `STRING_ENC_INT64` fast path so an
-  /// increment costs one 8-byte metadata mutation.
-  pub(crate) fn push_write(
-    &self,
-    key: &[u8],
-    old: Option<&ValkeyMeta>,
-    value: &[u8],
-    opt: WriteOpt,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<()> {
-    if value.len() > STRING_MAX_BYTES {
-      return Err(Error::TooLarge);
-    }
-    if opt.version == 0 || old.is_some_and(|meta| opt.version <= meta.version) {
-      return Err(Error::VersionReuse);
-    }
-    let exact_len = i64::try_from(value.len()).map_err(|_| Error::TooLarge)?;
-    let meta = if let Ok(number) = parse_i64(value) {
-      ValkeyMeta {
-        kind: ValkeyType::String,
-        version: opt.version,
-        expire_at_ms: opt.expire_at_ms,
-        encoding: STRING_ENC_INT64,
-        len_mode: 0,
-        exact_len,
-        ext_header: number.to_be_bytes().to_vec(),
-      }
-    } else {
-      let inline = value.len() <= self.inline_max_byte;
-      ValkeyMeta {
-        kind: ValkeyType::String,
-        version: opt.version,
-        expire_at_ms: opt.expire_at_ms,
-        encoding: if inline {
-          STRING_ENC_INLINE
-        } else {
-          STRING_ENC_CHUNKED
-        },
-        len_mode: 0,
-        exact_len,
-        ext_header: if inline { value.to_vec() } else { Vec::new() },
-      }
-    };
-    let meta_key = self.meta_key_of(key);
-    mutation_li.push(MutationEntry::put(&meta_key, &encode_meta(&meta)?));
-    if meta.encoding_tag() == STRING_ENC_CHUNKED {
-      for (idx, chunk) in value.chunks(STRING_CHUNK_BYTES).enumerate() {
-        let idx = u32::try_from(idx).map_err(|_| Error::TooLarge)?;
-        let chunk_key = chunk_key(self.tenant_id, self.db_id, opt.version, idx);
-        mutation_li.push(MutationEntry::put(&chunk_key, chunk));
-      }
-    }
-    if let Some(meta) = old {
-      self.push_gc(meta, mutation_li)?;
-    }
-    Ok(())
-  }
-
-  /// Commits one mutation batch read through `txn` and closes it.
-  pub async fn finish_txn(
-    &self,
-    mut txn: TiKvTxn<B>,
-    mutation_li: Vec<MutationEntry>,
-  ) -> Result<()> {
-    if mutation_li.is_empty() {
-      return Ok(());
-    }
-    self.validate_mutation_li(&mutation_li)?;
-    let Some(primary) = mutation_li.first().map(|entry| entry.key.clone()) else {
-      return Ok(());
-    };
-    txn.record_mutation_li(mutation_li, &primary)?;
-    txn.commit().await?;
-    Ok(())
-  }
-
-  /// Commits one mutation batch without a preceding transaction read.
-  pub(crate) async fn commit(&self, mutation_li: Vec<MutationEntry>) -> Result<()> {
-    if mutation_li.is_empty() {
-      return Ok(());
-    }
-    let txn = self.begin_txn().await?;
-    self.finish_txn(txn, mutation_li).await
-  }
-
-  /// Rejects mutations outside the user and per-database GC namespaces.
-  fn validate_mutation_li(&self, mutation_li: &[MutationEntry]) -> Result<()> {
-    for entry in mutation_li {
-      if entry.key.starts_with(SYS_VALKEY_GC) {
-        self
-          .keyspace
-          .guard_gc_key(self.tenant_id, self.db_id, &entry.key)?;
-      } else if SYS_VALKEY_PREFIX_LI
-        .iter()
-        .any(|prefix| entry.key.starts_with(prefix))
-      {
-        self.keyspace.guard_system_key(self.tenant_id, &entry.key)?;
-      } else {
-        self
-          .keyspace
-          .guard_user_key(self.tenant_id, self.db_id, &entry.key)?;
-      }
-    }
-    Ok(())
   }
 
   /// Splits one logical meta key into its hash and user key bytes.

@@ -283,3 +283,180 @@ fn document_hook_accepts_a_repeated_hash_write() {
     );
   });
 }
+
+fn blob(value_li: &[f32]) -> Vec<u8> {
+  value_li
+    .iter()
+    .flat_map(|value| value.to_le_bytes())
+    .collect()
+}
+
+#[test]
+fn raw_hash_hook_decodes_binary_vectors_per_index() {
+  let fixture = Fixture::new();
+  let engine = fixture.engine();
+  block_on(async {
+    // The first index declares the same field as TEXT; the second declares it
+    // as a FLOAT32 vector. The binary value is not UTF-8, so only the vector
+    // index can decode it.
+    engine
+      .ft_create(&["text_idx", "PREFIX", "1", "doc:", "SCHEMA", "vec", "TEXT"])
+      .await
+      .unwrap();
+    engine
+      .ft_create(&[
+        "vec_idx",
+        "PREFIX",
+        "1",
+        "doc:",
+        "SCHEMA",
+        "vec",
+        "VECTOR",
+        "HNSW",
+        "6",
+        "TYPE",
+        "FLOAT32",
+        "DIM",
+        "2",
+        "DISTANCE_METRIC",
+        "L2",
+      ])
+      .await
+      .unwrap();
+    let raw = blob(&[1.0, 2.0]);
+    let mut txn = begin(&fixture);
+    let flush_li = engine
+      .on_hash_raw_write(&mut txn, b"doc:1", &[(b"vec".to_vec(), raw.clone())])
+      .await
+      .unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(flush_li.len(), 1);
+    assert_eq!(flush_li[0].as_ref(), "vec_idx");
+
+    let index = engine.index("vec_idx").await.unwrap();
+    engine.flush_index(&index).await.unwrap();
+    let mut param_bag = ParamBag::new();
+    param_bag.insert_blob("blob", raw);
+    let reply = engine
+      .ft_search("vec_idx", "*=>[KNN 1 @vec $blob AS score]", &[], &param_bag)
+      .await
+      .unwrap();
+    assert_eq!(reply.total, 1);
+    assert_eq!(reply.hit_li[0].key.as_ref(), b"doc:1");
+    // The text index still stored the document but skipped the binary value.
+    assert_eq!(engine.ft_info("text_idx").await.unwrap().doc_cnt, 1);
+  });
+}
+
+#[test]
+fn raw_hash_hook_flushes_every_vector_index_of_one_write() {
+  let fixture = Fixture::new();
+  let engine = fixture.engine();
+  block_on(async {
+    for (name, field) in [("vec_a", "va"), ("vec_b", "vb")] {
+      engine
+        .ft_create(&[
+          name,
+          "PREFIX",
+          "1",
+          "doc:",
+          "SCHEMA",
+          field,
+          "VECTOR",
+          "HNSW",
+          "6",
+          "TYPE",
+          "FLOAT32",
+          "DIM",
+          "2",
+          "DISTANCE_METRIC",
+          "L2",
+        ])
+        .await
+        .unwrap();
+    }
+    let field_li = vec![
+      (b"va".to_vec(), blob(&[1.0, 0.0])),
+      (b"vb".to_vec(), blob(&[0.0, 1.0])),
+    ];
+    let mut txn = begin(&fixture);
+    let mut flush_li = engine
+      .on_hash_raw_write(&mut txn, b"doc:1", &field_li)
+      .await
+      .unwrap();
+    txn.commit().await.unwrap();
+    flush_li.sort();
+    assert_eq!(flush_li.len(), 2);
+    for index in engine.ft_list().await.unwrap() {
+      let index = engine.index(&index).await.unwrap();
+      engine.flush_index(&index).await.unwrap();
+      assert_eq!(index.schema().field_li.len(), 1);
+    }
+    for (name, field) in [("vec_a", "va"), ("vec_b", "vb")] {
+      let raw = if field == "va" {
+        blob(&[1.0, 0.0])
+      } else {
+        blob(&[0.0, 1.0])
+      };
+      let mut param_bag = ParamBag::new();
+      param_bag.insert_blob("blob", raw);
+      let query = format!("*=>[KNN 1 @{field} $blob AS score]");
+      let reply = engine
+        .ft_search(name, &query, &[], &param_bag)
+        .await
+        .unwrap();
+      assert_eq!(reply.total, 1);
+    }
+  });
+}
+
+#[test]
+fn key_delete_reports_vector_indexes_that_owned_the_key() {
+  let fixture = Fixture::new();
+  let engine = fixture.engine();
+  block_on(async {
+    for name in ["vec_a", "vec_b"] {
+      engine
+        .ft_create(&[
+          name,
+          "PREFIX",
+          "1",
+          "doc:",
+          "SCHEMA",
+          "vec",
+          "VECTOR",
+          "HNSW",
+          "6",
+          "TYPE",
+          "FLOAT32",
+          "DIM",
+          "2",
+          "DISTANCE_METRIC",
+          "L2",
+        ])
+        .await
+        .unwrap();
+    }
+    let mut txn = begin(&fixture);
+    let flush_li = engine
+      .on_hash_raw_write(&mut txn, b"doc:1", &[(b"vec".to_vec(), blob(&[1.0, 2.0]))])
+      .await
+      .unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(flush_li.len(), 2);
+
+    let mut txn = begin(&fixture);
+    let removed_li = engine.on_key_delete(&mut txn, b"doc:1").await.unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(removed_li.len(), 2);
+    // A key that was never indexed is not reported.
+    let mut txn = begin(&fixture);
+    assert!(
+      engine
+        .on_key_delete(&mut txn, b"doc:absent")
+        .await
+        .unwrap()
+        .is_empty()
+    );
+  });
+}

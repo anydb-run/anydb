@@ -52,6 +52,53 @@ impl Expire {
   }
 }
 
+/// Expiry form accepted by `GETEX`.
+///
+/// Every expiry form carries a signed value so a non-positive argument is
+/// rejected as a protocol error instead of silently deleting the key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GetExOpt {
+  /// Leave the current TTL untouched.
+  #[default]
+  Keep,
+  /// Remove the TTL.
+  Persist,
+  /// Relative seconds.
+  Ex(i64),
+  /// Relative milliseconds.
+  Px(i64),
+  /// Absolute Unix seconds.
+  ExAt(i64),
+  /// Absolute Unix milliseconds.
+  PxAt(i64),
+}
+
+impl GetExOpt {
+  /// Absolute deadline of this option, or `None` when the TTL stays untouched.
+  fn deadline(self, now_ms: u64) -> Result<Option<u64>> {
+    let deadline = match self {
+      Self::Keep => return Ok(None),
+      Self::Persist => return Ok(Some(0)),
+      Self::Ex(raw) => now_ms.checked_add(positive_delta(raw, 1_000)?),
+      Self::Px(raw) => now_ms.checked_add(positive_delta(raw, 1)?),
+      Self::ExAt(raw) => Some(positive_delta(raw, 1_000)?),
+      Self::PxAt(raw) => Some(positive_delta(raw, 1)?),
+    };
+    deadline.ok_or(Error::Overflow).map(Some)
+  }
+}
+
+/// Converts one strictly positive TTL argument into milliseconds.
+fn positive_delta(raw: i64, unit_ms: u64) -> Result<u64> {
+  if raw <= 0 {
+    return Err(Error::BadOption);
+  }
+  u64::try_from(raw)
+    .map_err(|_| Error::Overflow)?
+    .checked_mul(unit_ms)
+    .ok_or(Error::Overflow)
+}
+
 /// Options of one `SET`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SetCfg {
@@ -92,6 +139,67 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let value = self.read_value_view(&view, &meta).await;
     self.defer_expired(expired_li);
     Ok(Some(value?))
+  }
+
+  /// `GETDEL`: reads and deletes one string in a single transaction.
+  ///
+  /// A missing key returns `None` without a write. A non-string container is a
+  /// `WRONGTYPE` failure and stays untouched.
+  pub async fn get_del(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
+    let mut mutation_li = Vec::new();
+    for (expired_key, meta) in &expired_li {
+      self.push_drop(expired_key, meta, &mut mutation_li)?;
+    }
+    let Some(meta) = meta_li.pop().flatten() else {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(None);
+    };
+    if meta.kind != ValkeyType::String {
+      return Err(Error::WrongType);
+    }
+    let value = self.read_value_view(&view, &meta).await?;
+    self.push_drop(key, &meta, &mut mutation_li)?;
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(Some(value))
+  }
+
+  /// `GETEX`: reads one string and applies an optional TTL change atomically.
+  ///
+  /// Every `EX`/`PX`/`EXAT`/`PXAT` argument must be strictly positive; a
+  /// non-positive value is a protocol error and never deletes the key. An
+  /// absolute deadline already in the past expires the key after returning
+  /// its value, matching the Valkey semantics.
+  pub async fn get_ex(&self, key: &[u8], expire: GetExOpt) -> Result<Option<Vec<u8>>> {
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let now = self.now_ms(&view);
+    let deadline = expire.deadline(now)?;
+    let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
+    let mut mutation_li = Vec::new();
+    for (expired_key, meta) in &expired_li {
+      self.push_drop(expired_key, meta, &mut mutation_li)?;
+    }
+    let Some(mut meta) = meta_li.pop().flatten() else {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(None);
+    };
+    if meta.kind != ValkeyType::String {
+      return Err(Error::WrongType);
+    }
+    let value = self.read_value_view(&view, &meta).await?;
+    if let Some(deadline) = deadline {
+      if deadline != 0 && deadline <= now {
+        self.push_drop(key, &meta, &mut mutation_li)?;
+      } else {
+        meta.expire_at_ms = deadline;
+        self.push_meta(key, &meta, &mut mutation_li)?;
+      }
+    }
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(Some(value))
   }
 
   /// `SET`: writes one string value with optional expiry and existence guards.

@@ -24,6 +24,7 @@ mod bitmap_command;
 mod bitmap_field;
 mod bitmap_op;
 mod container;
+mod container_copy;
 mod counter;
 mod error;
 mod gc;
@@ -51,6 +52,7 @@ mod set_command;
 mod set_scan;
 mod store;
 mod store_ctx;
+mod store_mutation;
 mod string;
 mod string_chunk;
 mod string_read;
@@ -113,7 +115,7 @@ pub use set_scan::{
 };
 pub use store::{ValkeyStore, View, int64_value};
 pub use store_ctx::{DEFERRED_EXPIRE_MAX, ExpiredEntry, ExpiredList, MetaLoad};
-pub use string::{Expire, SetCfg, SetOutcome};
+pub use string::{Expire, GetExOpt, SetCfg, SetOutcome};
 pub use system_key::{
   DbMapEntry, PUBSUB_RETENTION_MS, SHA1_LEN, db_map_decode, db_map_encode, db_map_key, func_key,
   func_prefix, pubsub_end, pubsub_expired, pubsub_key, pubsub_key_ts, pubsub_prefix, script_key,
