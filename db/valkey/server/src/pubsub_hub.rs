@@ -17,7 +17,8 @@ use anydb_base::{DatabaseId, EngineKind, TenantId};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind, WatchPayload};
 use anydb_kv::KvClient;
-use anydb_valkey_lua::ScriptStore;
+use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
+use anydb_valkey_store::ValkeyType;
 use hio::{IoResult, RemoteWake, rt::tuning::CoreState, select};
 use hio_buf::LocalBufMut;
 use hio_mesh::{CoreWakeGate, MpscInbox, MpscPush};
@@ -726,7 +727,7 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
       anydb_valkey_store::system_key_tenant(anydb_valkey_store::SYS_VALKEY_FUNC, key)
     {
       if let Some(state) = self.lua.borrow_mut().get_mut(&tenant_id) {
-        state.registry = Rc::new(anydb_valkey_lua::FunctionRegistry::new());
+        state.registry = Rc::new(FunctionRegistry::new());
         state.func_epoch = 0;
         state.last_sync_ms = 0;
       }
@@ -768,10 +769,8 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
       return 0;
     };
     let kind = match decoded.kind {
-      anydb_valkey_store::ValkeyType::List | anydb_valkey_store::ValkeyType::ZSet => {
-        WatchKind::BlockingList
-      }
-      anydb_valkey_store::ValkeyType::Stream => WatchKind::StreamRead,
+      ValkeyType::List | ValkeyType::ZSet => WatchKind::BlockingList,
+      ValkeyType::Stream => WatchKind::StreamRead,
       _ => return 0,
     };
     let Some(scoped) = user_key_scope(key) else {

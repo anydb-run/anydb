@@ -26,6 +26,7 @@ use anydb_tenant::{
 };
 use anydb_valkey_server::{
   ActiveSessionTable, ValkeyAuth, ValkeyAuthPlane, ValkeyBackend, ValkeyServer, core_cfg,
+  meta_codec::client_node_id,
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
@@ -378,7 +379,7 @@ async fn two_peers_share_keys_lua_and_acl() -> TestResult {
   let Frame::Integer(client_id) = decode_one(&id_out) else {
     panic!("CLIENT ID must return an integer");
   };
-  assert_eq!(u64::try_from(client_id)? >> 48, 11);
+  assert_eq!(client_node_id(u64::try_from(client_id)?), 11);
 
   // Killing peer A leaves peer B serving the same state with no loss.
   stop_a.trigger();

@@ -6,8 +6,8 @@ use anydb_frame::Frame;
 use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
 use anydb_valkey_repl::{OutboundCfg, ValkeyCdcEncoder};
 use anydb_valkey_store::{
-  HLL_DENSE_BYTES, ValkeyMeta, ValkeyType, chunk_key, encode_meta, hash_field_key, meta_key,
-  set_data_key, sub_key, zset_data_key,
+  HLL_DENSE_BYTES, SubTag, ValkeyMeta, ValkeyType, chunk_key, encode_meta, hash_field_key,
+  meta_key, set_data_key, sub_key, zset_data_key,
 };
 
 pub(crate) const VERSION: RespVersion = RespVersion::Resp2;
@@ -264,13 +264,7 @@ pub(crate) fn zset_key(version: u64, member: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn data_key(version: u64, payload: &[u8]) -> Vec<u8> {
-  sub_key(
-    tenant(),
-    db(),
-    version,
-    anydb_valkey_store::SubTag::Data,
-    payload,
-  )
+  sub_key(tenant(), db(), version, SubTag::Data, payload)
 }
 
 pub(crate) fn json_chunk_key(version: u64, index: u32) -> Vec<u8> {

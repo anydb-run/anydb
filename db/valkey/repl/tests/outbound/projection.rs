@@ -3,7 +3,8 @@
 use anydb_base::EngineKind;
 use anydb_valkey_repl::Error;
 use anydb_valkey_store::{
-  HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, JSON_ENC_INLINE, STRING_ENC_INT64, ValkeyType,
+  Error as AnydbValkeyStoreError, HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, JSON_ENC_INLINE,
+  STRING_ENC_INT64, ValkeyType,
 };
 
 use crate::support::{
@@ -70,7 +71,7 @@ fn rejects_nan_scores() {
   let result = encoder.encode_batch(&batch(EngineKind::Valkey, &[put(&key, &value)]));
   assert!(matches!(
     result,
-    Err(Error::Store(anydb_valkey_store::Error::CorruptZSet))
+    Err(Error::Store(AnydbValkeyStoreError::CorruptZSet))
   ));
 }
 

@@ -8,7 +8,7 @@ use anydb_base::{
 };
 use anydb_engine_spi::EngineLoginReq;
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, TiKvTxn, TxnCfg};
-use anydb_tenant::{AclDoc, AclDocKind};
+use anydb_tenant::{AclDoc, AclDocKind, Error as AnydbTenantError};
 use anydb_valkey_lua::{Error as LuaError, FunctionRegistry, LuaVm, ScriptStore};
 use anydb_valkey_proto::CmdArg;
 use anydb_valkey_store::SHA1_LEN;
@@ -757,7 +757,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
 /// Maps one tenant control-plane failure onto the server error.
 fn tenant_error(err: anydb_tenant::Error) -> Error {
   match err {
-    anydb_tenant::Error::Base(base) => Error::Base(base),
+    AnydbTenantError::Base(base) => Error::Base(base),
     _ => Error::Protocol("valkey ACL metadata operation failed"),
   }
 }
