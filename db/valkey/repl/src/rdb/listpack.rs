@@ -5,7 +5,7 @@
 //! yield, so the rest of the replication pipeline never sees two container
 //! representations.
 
-use core::mem::size_of;
+use core::{mem::size_of, str::from_utf8};
 
 use itoa::Buffer;
 use zerocopy::{
@@ -13,6 +13,7 @@ use zerocopy::{
   byteorder::little_endian::{U16 as LeU16, U32 as LeU32},
 };
 
+use super::model::StreamId;
 use crate::{
   error::{Error, Result},
   rdb::decode::PREALLOC_CAP,
@@ -36,6 +37,10 @@ const LP_24BIT_INT: u8 = 0xF2;
 const LP_32BIT_INT: u8 = 0xF3;
 /// Listpack 64-bit integer marker.
 const LP_64BIT_INT: u8 = 0xF4;
+/// Stream entry tombstone flag.
+const STREAM_ITEM_FLAG_DELETED: i64 = 1;
+/// Stream entry whose field names match the listpack primary entry.
+const STREAM_ITEM_FLAG_SAMEFIELDS: i64 = 2;
 
 /// One decoded entry: value bytes, encoding header width and data width.
 type EntryPart = (Vec<u8>, usize, usize);
@@ -139,6 +144,109 @@ pub(super) fn decode_listpack(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
     return Err(Error::Corrupt);
   }
   Ok(item_li)
+}
+
+/// One live stream entry decoded from a raw RDB stream listpack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StreamEntryPart {
+  /// Entry identifier.
+  pub(crate) id: StreamId,
+  /// Flat field/value sequence preserving the wire order.
+  pub(crate) field_li: Vec<Vec<u8>>,
+}
+
+/// Decodes every live entry of one stream listpack.
+///
+/// A stream listpack starts with a primary entry holding the live count, the
+/// tombstone count, the field count, the shared field names and a zero
+/// terminator. Each following entry stores its identifier as a delta against
+/// the primary identifier kept in the radix-tree key, so `id` must be the
+/// 16-byte key of the listpack rather than a listpack element.
+pub(crate) fn decode_stream_listpack(id: &[u8; 16], body: &[u8]) -> Result<Vec<StreamEntryPart>> {
+  let primary = StreamId::from_wire(id)?;
+  let element_li = decode_listpack(body, u64::MAX)?;
+  let mut at = 1_usize; // Skip the live-entry count.
+  let _deleted_cnt = next_i64(&element_li, &mut at)?;
+  let field_cnt = next_len(&element_li, &mut at)?;
+  let field_li = take_element_li(&element_li, &mut at, field_cnt)?;
+  if next_i64(&element_li, &mut at)? != 0 {
+    return Err(Error::Corrupt);
+  }
+  let mut entry_li = Vec::new();
+  while at < element_li.len() {
+    let flags = next_i64(&element_li, &mut at)?;
+    let ms_delta = next_u64(&element_li, &mut at)?;
+    let seq_delta = next_u64(&element_li, &mut at)?;
+    let id = StreamId::new(
+      primary.ms.wrapping_add(ms_delta),
+      primary.seq.wrapping_add(seq_delta),
+    );
+    let samefield = flags & STREAM_ITEM_FLAG_SAMEFIELDS != 0;
+    let mut flat_li = Vec::new();
+    if samefield {
+      flat_li.reserve(field_li.len().saturating_mul(2));
+      for field in &field_li {
+        flat_li.push(field.clone());
+        flat_li.push(next_element(&element_li, &mut at)?);
+      }
+    } else {
+      let cnt = next_len(&element_li, &mut at)?;
+      let remain = element_li.len().saturating_sub(at);
+      if cnt > remain / 2 {
+        return Err(Error::Corrupt);
+      }
+      flat_li.reserve(cnt * 2);
+      for _ in 0..cnt {
+        flat_li.push(next_element(&element_li, &mut at)?);
+        flat_li.push(next_element(&element_li, &mut at)?);
+      }
+    }
+    // The trailing lp-count is only used for reverse traversal.
+    let _lp_cnt = next_i64(&element_li, &mut at)?;
+    if flags & STREAM_ITEM_FLAG_DELETED == 0 {
+      if flat_li.is_empty() {
+        return Err(Error::Corrupt);
+      }
+      entry_li.push(StreamEntryPart {
+        id,
+        field_li: flat_li,
+      });
+    }
+  }
+  Ok(entry_li)
+}
+
+/// Reads one integer element and advances the cursor.
+fn next_i64(element_li: &[Vec<u8>], at: &mut usize) -> Result<i64> {
+  let raw = element_li.get(*at).ok_or(Error::Corrupt)?;
+  *at += 1;
+  let text = from_utf8(raw).map_err(|_| Error::Corrupt)?;
+  text.parse::<i64>().map_err(|_| Error::Corrupt)
+}
+
+/// Reads one non-negative length element and advances the cursor.
+fn next_len(element_li: &[Vec<u8>], at: &mut usize) -> Result<usize> {
+  usize::try_from(next_i64(element_li, at)?).map_err(|_| Error::Corrupt)
+}
+
+/// Reads one non-negative identifier delta and advances the cursor.
+fn next_u64(element_li: &[Vec<u8>], at: &mut usize) -> Result<u64> {
+  u64::try_from(next_i64(element_li, at)?).map_err(|_| Error::Corrupt)
+}
+
+/// Clones one element and advances the cursor.
+fn next_element(element_li: &[Vec<u8>], at: &mut usize) -> Result<Vec<u8>> {
+  let element = element_li.get(*at).ok_or(Error::Corrupt)?.clone();
+  *at += 1;
+  Ok(element)
+}
+
+/// Clones one contiguous element window and advances the cursor.
+fn take_element_li(element_li: &[Vec<u8>], at: &mut usize, cnt: usize) -> Result<Vec<Vec<u8>>> {
+  let end = (*at).checked_add(cnt).ok_or(Error::Corrupt)?;
+  let slice = element_li.get(*at..end).ok_or(Error::Corrupt)?;
+  *at = end;
+  Ok(slice.to_vec())
 }
 
 /// Decodes one listpack entry and returns it with the next entry position.

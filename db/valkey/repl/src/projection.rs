@@ -27,7 +27,7 @@ const HLL_CACHE_INVALID: u64 = 1_u64 << 63;
 /// Width of one decimal stream identifier text (`ms-seq`).
 pub(crate) const STREAM_ID_TEXT_MAX: usize = 41;
 /// Width of one signed or unsigned 64-bit decimal text.
-pub(crate) const DECIMAL_TEXT_MAX: usize = 41;
+pub(crate) const DECIMAL_TEXT_MAX: usize = 20;
 
 /// Encodes one command and appends it to the outbound frame list.
 pub(crate) fn push_command(
@@ -154,11 +154,11 @@ pub(crate) fn stream_id_text<'a>(
     return Err(Error::Corrupt);
   }
   let (ms_raw, seq_raw) = payload.split_at(size_of::<u64>());
-  stream_id_parts_text(read_be_u64(ms_raw)?, read_be_u64(seq_raw)?, buf)
+  stream_id_part_text(read_be_u64(ms_raw)?, read_be_u64(seq_raw)?, buf)
 }
 
 /// Renders one `(ms, seq)` pair as `ms-seq` text into the caller's buffer.
-pub(crate) fn stream_id_parts_text(
+pub(crate) fn stream_id_part_text(
   ms: u64,
   seq: u64,
   buf: &mut [u8; STREAM_ID_TEXT_MAX],

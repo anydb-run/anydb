@@ -140,7 +140,7 @@ impl<B: KvClient> ReplSourceSpi for ValkeyReplSource<B> {
     }
     // Only a durable commit advances the checkpoint, so a failed write never
     // reports a position the local store has not reached.
-    self.checkpoint.offset = batch.resolved_ts.get();
+    self.checkpoint.offset = self.checkpoint.offset.max(batch.resolved_ts.get());
     Ok(self.checkpoint)
   }
 

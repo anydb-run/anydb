@@ -14,6 +14,7 @@ pub use decode::{
   DEFAULT_RDB_BUFFER_BYTES, DEFAULT_RDB_ELEMENT_CNT, DEFAULT_RDB_STRING_BYTES, RdbAux, RdbDecoder,
   RdbEntry, RdbItem, RdbLimit, RdbParser, RdbResize, decode_snapshot,
 };
+pub(crate) use listpack::decode_stream_listpack;
 pub use model::{
   HashField, SnapshotCursor, SnapshotEntry, SnapshotList, SnapshotValue, StreamConsumer,
   StreamGroup, StreamId, StreamListpack, StreamPending, StreamRecord, ZSetItem,

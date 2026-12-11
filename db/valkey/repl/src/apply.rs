@@ -12,7 +12,7 @@ use core::{future::Future, slice::from_ref, str::from_utf8};
 use anydb_base::JsonbDoc;
 use anydb_engine_spi::CdcOrigin;
 use anydb_kv::{KvClient, TiKvClient};
-use anydb_valkey_queue::{AddId, StreamId as QueueStreamId, ValkeyQueue, XAddCfg};
+use anydb_valkey_queue::{AddId, GroupStart, StreamId as QueueStreamId, ValkeyQueue, XAddCfg};
 use anydb_valkey_store::{
   Expire, FieldExpireCond, JsonBlobStore, JsonEdit, KeyValue, SetCfg, ValkeyStore, ZAddCfg, ZItem,
 };
@@ -20,7 +20,10 @@ use anydb_valkey_store::{
 use crate::{
   error::{Error, Result},
   inbound::{ReplicaAction, ReplicaWrite},
-  rdb::{HashField, SnapshotEntry, SnapshotValue, ZSetItem},
+  rdb::{
+    HashField, SnapshotEntry, SnapshotValue, StreamId, StreamRecord, ZSetItem,
+    decode_stream_listpack,
+  },
   replica::ReplicaApply,
   source::{REPL_ID_LEN, REPL_SOURCE_TAG, ReplPos, source_tag},
 };
@@ -46,7 +49,15 @@ const CMD_XADD: &[u8] = b"XADD";
 const CMD_XDEL: &[u8] = b"XDEL";
 const CMD_JSON_SET: &[u8] = b"JSON.SET";
 const JSON_ROOT: &[u8] = b"$";
-const FIELDS_TOKEN: &[u8] = b"FIELDS";
+const FIELD_TOKEN: &[u8] = b"FIELDS";
+const OPT_NX: &[u8] = b"NX";
+const OPT_XX: &[u8] = b"XX";
+const OPT_GET: &[u8] = b"GET";
+const OPT_KEEPTTL: &[u8] = b"KEEPTTL";
+const OPT_EX: &[u8] = b"EX";
+const OPT_PX: &[u8] = b"PX";
+const OPT_EXAT: &[u8] = b"EXAT";
+const OPT_PXAT: &[u8] = b"PXAT";
 
 /// Inbound sink that a replica link hands every decoded action to.
 pub trait InboundSink {
@@ -107,7 +118,7 @@ impl<B: KvClient> ValkeyStoreApply<B> {
     }
     Ok(Self {
       store: store.with_txn_source(u64::from(REPL_SOURCE_TAG)),
-      queue,
+      queue: queue.with_txn_source(u64::from(REPL_SOURCE_TAG)),
       checkpoint,
     })
   }
@@ -149,12 +160,19 @@ impl<B: KvClient> ValkeyStoreApply<B> {
   }
 
   /// Installs one hash snapshot key with its field and key deadlines.
+  ///
+  /// The key is dropped first so a repeated full resync never merges stale
+  /// fields, inherits an old deadline or trips over a different value type.
   async fn snapshot_hash(
     &self,
     key: &[u8],
     field_li: Vec<HashField>,
     expire_at_ms: Option<u64>,
   ) -> Result<()> {
+    self.store.del(&[key.to_vec()]).await?;
+    if field_li.is_empty() {
+      return Ok(());
+    }
     let pair_li: Vec<KeyValue> = field_li
       .iter()
       .map(|field| (field.field.clone(), field.value.clone()))
@@ -179,6 +197,10 @@ impl<B: KvClient> ValkeyStoreApply<B> {
     member_li: Vec<Vec<u8>>,
     expire_at_ms: Option<u64>,
   ) -> Result<()> {
+    self.store.del(&[key.to_vec()]).await?;
+    if member_li.is_empty() {
+      return Ok(());
+    }
     self.store.sadd(key, &member_li).await?;
     self.apply_key_deadline(key, expire_at_ms).await
   }
@@ -190,6 +212,10 @@ impl<B: KvClient> ValkeyStoreApply<B> {
     item_li: Vec<ZSetItem>,
     expire_at_ms: Option<u64>,
   ) -> Result<()> {
+    self.store.del(&[key.to_vec()]).await?;
+    if item_li.is_empty() {
+      return Ok(());
+    }
     let item_li: Vec<ZItem> = item_li
       .into_iter()
       .map(|item| ZItem::new(item.score, item.member))
@@ -205,7 +231,94 @@ impl<B: KvClient> ValkeyStoreApply<B> {
     item_li: Vec<Vec<u8>>,
     expire_at_ms: Option<u64>,
   ) -> Result<()> {
+    self.store.del(&[key.to_vec()]).await?;
+    if item_li.is_empty() {
+      return Ok(());
+    }
     self.queue.rpush(key, &item_li).await?;
+    self.apply_key_deadline(key, expire_at_ms).await
+  }
+
+  /// Installs one stream snapshot key with its entries and group metadata.
+  ///
+  /// Every live entry is appended with its original identifier so the local
+  /// stream keeps the exact `XRANGE` shape of the primary. Consumer groups and
+  /// their consumers are recreated afterwards; pending-entry delivery state has
+  /// no public queue write path and is not part of the RDB key body.
+  async fn snapshot_stream(
+    &self,
+    key: &[u8],
+    record: StreamRecord,
+    expire_at_ms: Option<u64>,
+  ) -> Result<()> {
+    self.store.del(&[key.to_vec()]).await?;
+    let mut live_cnt = 0_u64;
+    for listpack in &record.listpack_li {
+      for entry in decode_stream_listpack(&listpack.id, &listpack.body)? {
+        let added = self
+          .queue
+          .xadd(
+            key,
+            AddId::Explicit(queue_id(entry.id)),
+            &entry.field_li,
+            &XAddCfg::default(),
+          )
+          .await?;
+        if added.is_none() {
+          return Err(Error::Corrupt);
+        }
+        live_cnt = live_cnt.saturating_add(1);
+      }
+    }
+    if live_cnt != record.length {
+      return Err(Error::Corrupt);
+    }
+    let first_group_mkstream = live_cnt == 0 && !record.group_li.is_empty();
+    if live_cnt == 0 && !first_group_mkstream {
+      return Ok(());
+    }
+    if first_group_mkstream {
+      let group = record.group_li.first().ok_or(Error::Corrupt)?;
+      self
+        .queue
+        .xgroup_create(
+          key,
+          &group.name,
+          GroupStart::Id(queue_id(group.last_id)),
+          true,
+          Some(group.entries_read),
+        )
+        .await?;
+    }
+    self
+      .queue
+      .xsetid(
+        key,
+        queue_id(record.last_id),
+        Some(record.entries_added),
+        Some(queue_id(record.max_deleted_id)),
+      )
+      .await?;
+    for (index, group) in record.group_li.iter().enumerate() {
+      if !(first_group_mkstream && index == 0) {
+        self
+          .queue
+          .xgroup_create(
+            key,
+            &group.name,
+            GroupStart::Id(queue_id(group.last_id)),
+            false,
+            Some(group.entries_read),
+          )
+          .await?;
+      }
+      for consumer in &group.consumer_li {
+        self
+          .queue
+          .xgroup_createconsumer(key, &group.name, &consumer.name)
+          .await?;
+      }
+    }
     self.apply_key_deadline(key, expire_at_ms).await
   }
 
@@ -238,9 +351,7 @@ impl<B: KvClient> ValkeyStoreApply<B> {
       return Ok(());
     }
     if name.eq_ignore_ascii_case(CMD_SET) {
-      let (key, value) = pair_arg(arg_li, 1)?;
-      self.store.set(key, value, SetCfg::default()).await?;
-      return Ok(());
+      return self.set(arg_li).await;
     }
     if name.eq_ignore_ascii_case(CMD_SETRANGE) {
       let (key, offset, value) = triple_arg(arg_li)?;
@@ -256,8 +367,10 @@ impl<B: KvClient> ValkeyStoreApply<B> {
       return Ok(());
     }
     if name.eq_ignore_ascii_case(CMD_PERSIST) {
-      let key = arg_li.get(1).ok_or(Error::Corrupt)?;
-      self.store.persist(key).await?;
+      if arg_li.len() != 2 {
+        return Err(Error::Corrupt);
+      }
+      self.store.persist(&arg_li[1]).await?;
       return Ok(());
     }
     if name.eq_ignore_ascii_case(CMD_HSET) {
@@ -335,10 +448,65 @@ impl<B: KvClient> ValkeyStoreApply<B> {
     Err(Error::Protocol("inbound command is not a valkey write"))
   }
 
+  /// Applies one `SET key value [NX|XX|GET|KEEPTTL] [EX|PX|EXAT|PXAT ttl]`.
+  ///
+  /// A primary propagates relative deadlines as `PXAT`, so every standard
+  /// option form must reach the same absolute deadline on the replica.
+  async fn set(&self, arg_li: &[Vec<u8>]) -> Result<()> {
+    let key = arg_li.get(1).ok_or(Error::Corrupt)?;
+    let value = arg_li.get(2).ok_or(Error::Corrupt)?;
+    let mut cfg = SetCfg::default();
+    let mut at = 3_usize;
+    while let Some(option) = arg_li.get(at) {
+      if option.eq_ignore_ascii_case(OPT_NX) {
+        cfg.nx = true;
+        at += 1;
+        continue;
+      }
+      if option.eq_ignore_ascii_case(OPT_XX) {
+        cfg.xx = true;
+        at += 1;
+        continue;
+      }
+      if option.eq_ignore_ascii_case(OPT_GET) {
+        cfg.get = true;
+        at += 1;
+        continue;
+      }
+      if option.eq_ignore_ascii_case(OPT_KEEPTTL) {
+        if cfg.keep_ttl {
+          return Err(Error::Protocol("duplicate KEEPTTL"));
+        }
+        cfg.keep_ttl = true;
+        at += 1;
+        continue;
+      }
+      let expire = if option.eq_ignore_ascii_case(OPT_EX) {
+        Expire::Ex(parse_u64(arg_li.get(at + 1).ok_or(Error::Corrupt)?)?)
+      } else if option.eq_ignore_ascii_case(OPT_PX) {
+        Expire::Px(parse_u64(arg_li.get(at + 1).ok_or(Error::Corrupt)?)?)
+      } else if option.eq_ignore_ascii_case(OPT_EXAT) {
+        Expire::ExAt(parse_u64(arg_li.get(at + 1).ok_or(Error::Corrupt)?)?)
+      } else if option.eq_ignore_ascii_case(OPT_PXAT) {
+        Expire::PxAt(parse_u64(arg_li.get(at + 1).ok_or(Error::Corrupt)?)?)
+      } else {
+        return Err(Error::Protocol("unsupported SET option"));
+      };
+      if cfg.expire.replace(expire).is_some() {
+        return Err(Error::Protocol("duplicate SET expiry"));
+      }
+      at += 2;
+    }
+    self.store.set(key, value, cfg).await?;
+    Ok(())
+  }
+
   /// Validates the database selector against the bound store.
   fn select(&self, arg_li: &[Vec<u8>]) -> Result<()> {
-    let db_raw = arg_li.get(1).ok_or(Error::Corrupt)?;
-    if parse_u64(db_raw)? != self.store.db_id().get() {
+    if arg_li.len() != 2 {
+      return Err(Error::Corrupt);
+    }
+    if parse_u64(&arg_li[1])? != self.store.db_id().get() {
       return Err(Error::Scope);
     }
     Ok(())
@@ -366,7 +534,7 @@ impl<B: KvClient> ValkeyStoreApply<B> {
       .map_err(|_| Error::Corrupt)?;
     if !arg_li
       .get(3)
-      .is_some_and(|token| token.eq_ignore_ascii_case(FIELDS_TOKEN))
+      .is_some_and(|token| token.eq_ignore_ascii_case(FIELD_TOKEN))
     {
       return Err(Error::Protocol("HPEXPIREAT requires FIELDS"));
     }
@@ -433,15 +601,18 @@ impl<B: KvClient> ValkeyStoreApply<B> {
   }
 
   /// Applies one `JSON.SET key $ text`.
+  ///
+  /// Trailing `NX`/`XX` or any extra argument is rejected instead of silently
+  /// applying a different semantic than the primary.
   async fn json_set(&self, arg_li: &[Vec<u8>]) -> Result<()> {
-    let key = arg_li.get(1).ok_or(Error::Corrupt)?;
-    if arg_li
-      .get(2)
-      .is_none_or(|path| path.as_slice() != JSON_ROOT)
-    {
+    if arg_li.len() != 4 {
+      return Err(Error::Protocol("JSON.SET requires exactly four arguments"));
+    }
+    let key = &arg_li[1];
+    if arg_li[2].as_slice() != JSON_ROOT {
       return Err(Error::Protocol("JSON.SET requires the root path"));
     }
-    let raw = arg_li.get(3).ok_or(Error::Corrupt)?;
+    let raw = &arg_li[3];
     let text = from_utf8(raw).map_err(|_| Error::Corrupt)?;
     let doc = JsonbDoc::from_json_str(text).map_err(|_| Error::Corrupt)?;
     let edit = self
@@ -477,9 +648,7 @@ impl<B: KvClient> InboundSink for ValkeyStoreApply<B> {
       SnapshotValue::Set(value) => self.snapshot_set(&key, value, expire_at_ms).await,
       SnapshotValue::ZSet(value) => self.snapshot_zset(&key, value, expire_at_ms).await,
       SnapshotValue::List(value) => self.snapshot_list(&key, value, expire_at_ms).await,
-      SnapshotValue::Stream(_) => Err(Error::Protocol(
-        "stream snapshot installation is not supported",
-      )),
+      SnapshotValue::Stream(value) => self.snapshot_stream(&key, value, expire_at_ms).await,
     }
   }
 
@@ -496,6 +665,11 @@ impl<B: KvClient> InboundSink for ValkeyStoreApply<B> {
       self.checkpoint.repl_id = repl_id;
     }
   }
+}
+
+/// Converts one RDB stream identifier into the queue identifier form.
+const fn queue_id(id: StreamId) -> QueueStreamId {
+  QueueStreamId::new(id.ms, id.seq)
 }
 
 /// Parses one strict unsigned decimal argument.
