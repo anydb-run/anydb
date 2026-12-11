@@ -279,6 +279,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         // that collide with a PostgreSQL built-in keep a dedicated id.
         let Some(func) = oracle_func_id::<D>(&name_text)
           .or_else(|| FuncId::from_name(&name_text.to_ascii_lowercase()))
+          .filter(|func| !func.is_internal())
         else {
           return Err(Error::Unsupported("unknown function"));
         };

@@ -428,28 +428,6 @@ impl SqlUdfEval {
       return Ok(OwnedDatum::Null);
     };
     match node {
-      // A row comparison inside a SQL body may wrap session or extension
-      // calls. Evaluate one column pair at a time so every operand runs at
-      // most once and an earlier difference skips the remaining columns.
-      ExprNode::FuncCall { id, arg_li } if id.row_cmp_op().is_some() => {
-        let op = id
-          .row_cmp_op()
-          .ok_or_else(|| plugin_err("XX000", "row comparison operator"))?;
-        let pair_li = plan.expr.arg_slice(arg_li).unwrap_or(&[]).to_vec();
-        if pair_li.is_empty() || pair_li.len() % 2 != 0 {
-          return Err(plugin_err("XX000", "row comparison requires operand pairs"));
-        }
-        for pair in pair_li.as_chunks::<2>().0 {
-          let left = self.eval_expr(plan, pair[0], row, slot)?;
-          let right = self.eval_expr(plan, pair[1], row, slot)?;
-          if let Some(value) = row_cmp_step(op, left.as_datum(), right.as_datum())
-            .map_err(|err| plugin_err(err.sqlstate(), err.to_string()))?
-          {
-            return Ok(OwnedDatum::from(value));
-          }
-        }
-        Ok(OwnedDatum::Bool(row_cmp_equal(op)))
-      }
       ExprNode::And(left, right) => {
         let lv = self.eval_expr(plan, left, row, slot)?;
         if matches!(lv, OwnedDatum::Bool(false)) {
@@ -513,6 +491,28 @@ impl SqlUdfEval {
         self.eval_plugin_scalar(name, &arg_val_li)
       }
       ExprNode::FuncCall { id, arg_li } => {
+        if let Some(op) = id.row_cmp_op() {
+          // A row comparison inside a SQL body may wrap session or extension
+          // calls. Evaluate one column pair at a time so every operand runs at
+          // most once and an earlier difference skips the remaining columns.
+          let pair_li = plan
+            .expr
+            .arg_slice(arg_li.clone())
+            .ok_or_else(|| plugin_err("XX000", "row comparison range out of bounds"))?;
+          if pair_li.is_empty() || !pair_li.len().is_multiple_of(2) {
+            return Err(plugin_err("XX000", "row comparison requires operand pairs"));
+          }
+          for pair in pair_li.as_chunks::<2>().0 {
+            let left = self.eval_expr(plan, pair[0], row, slot)?;
+            let right = self.eval_expr(plan, pair[1], row, slot)?;
+            if let Some(value) = row_cmp_step(op, left.as_datum(), right.as_datum())
+              .map_err(|err| plugin_err(err.sqlstate(), err.to_string()))?
+            {
+              return Ok(OwnedDatum::from(value));
+            }
+          }
+          return Ok(OwnedDatum::Bool(row_cmp_equal(op)));
+        }
         let arg_id_li = plan.expr.arg_slice(arg_li).unwrap_or(&[]).to_vec();
         let mut arg_val_li = Vec::with_capacity(arg_id_li.len());
         for arg_id in arg_id_li {

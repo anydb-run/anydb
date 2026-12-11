@@ -123,10 +123,20 @@ pub(super) fn expr_is_const(plan: &PlanRef<'_>, id: ExprId) -> bool {
         .is_some_and(|arg_li| arg_li.iter().all(|child| expr_is_const(plan, *child)))
         && expr_is_const(plan, *default)
     }
-    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => plan
+    ExprNode::Coalesce(range) => plan
       .expr
       .arg_slice(range.clone())
       .is_some_and(|arg_li| arg_li.iter().all(|child| expr_is_const(plan, *child))),
+    // A system or volatile function reads session state or the clock, so its
+    // value is not a statement constant even when every argument is.
+    ExprNode::FuncCall { id, arg_li } => {
+      !id.is_sys_func()
+        && !id.is_volatile()
+        && plan
+          .expr
+          .arg_slice(arg_li.clone())
+          .is_some_and(|arg_li| arg_li.iter().all(|child| expr_is_const(plan, *child)))
+    }
     _ => true,
   }
 }

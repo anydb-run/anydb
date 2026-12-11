@@ -237,14 +237,19 @@ impl<C: CatalogView> Binder<'_, C> {
       BinaryOp::Gt => FuncId::RowGt,
       _ => FuncId::RowGe,
     };
-    let start = self.plan.expr_arg_li.len();
+    // Coercion may append helper arguments (for example `__bit_to_int8`) to
+    // `expr_arg_li`, so collect the final pairs first and extend the shared
+    // argument slice once, keeping the row-comparison range contiguous.
+    let mut arg_id_li = Vec::with_capacity(pair_li.len() * 2);
     let mut nullable = false;
     for (l_expr, r_expr) in pair_li {
       let (l_expr, r_expr, _) = self.unify_pair(l_expr, r_expr, CastContext::Implicit, None)?;
       nullable |= self.ty_of(l_expr).nullable || self.ty_of(r_expr).nullable;
-      self.plan.expr_arg_li.push(l_expr);
-      self.plan.expr_arg_li.push(r_expr);
+      arg_id_li.push(l_expr);
+      arg_id_li.push(r_expr);
     }
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.extend(arg_id_li);
     let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
     self.make_expr(
       ExprNode::FuncCall { id, arg_li },

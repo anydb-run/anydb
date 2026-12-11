@@ -417,10 +417,10 @@ fn eval_node<'a>(
       task_li.push(Task::Eval(*arg));
     }
     ExprNode::FuncCall { id, arg_li } => {
+      if arg_li.start > arg_li.end {
+        return Err(Error::InvalidArgument("function range is inverted"));
+      }
       if let Some(op) = id.row_cmp_op() {
-        if arg_li.start > arg_li.end {
-          return Err(Error::InvalidArgument("function range is inverted"));
-        }
         if arg_li.is_empty() || (arg_li.end - arg_li.start) % 2 != 0 {
           return Err(Error::InvalidArgument(
             "row comparison requires operand pairs",
@@ -434,9 +434,6 @@ fn eval_node<'a>(
         task_li.push(Task::Eval(arg_at(ir, arg_li.start + 1)?));
         task_li.push(Task::Eval(arg_at(ir, arg_li.start)?));
         return Ok(());
-      }
-      if arg_li.start > arg_li.end {
-        return Err(Error::InvalidArgument("function range is inverted"));
       }
       let arg_len = arg_li.end - arg_li.start;
       if arg_len == 0 {

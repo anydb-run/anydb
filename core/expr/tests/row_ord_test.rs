@@ -107,6 +107,43 @@ fn ordered_row_comparison_keeps_sql_null_semantics() -> Result<(), Error> {
 }
 
 #[test]
+fn ordered_row_comparison_handles_right_side_null() -> Result<(), Error> {
+  // The deciding column yields `NULL` from either side.
+  for op in [FuncId::RowLt, FuncId::RowLe, FuncId::RowGt, FuncId::RowGe] {
+    assert!(matches!(
+      row_eval(
+        op,
+        &[
+          (ExprNode::Int4(1), ExprNode::Int4(1)),
+          (ExprNode::Int4(2), ExprNode::Null)
+        ],
+      )?,
+      OwnedDatum::Null
+    ));
+  }
+  // An earlier difference decides before the right-side `NULL` is reached.
+  assert!(bool_row_eval(
+    FuncId::RowLt,
+    &[
+      (ExprNode::Int4(1), ExprNode::Int4(2)),
+      (ExprNode::Int4(2), ExprNode::Null),
+    ],
+  )?);
+  // A `NULL` in the leading column follows the same rule.
+  assert!(matches!(
+    row_eval(
+      FuncId::RowLt,
+      &[
+        (ExprNode::Int4(1), ExprNode::Null),
+        (ExprNode::Int4(2), ExprNode::Int4(0))
+      ],
+    )?,
+    OwnedDatum::Null
+  ));
+  Ok(())
+}
+
+#[test]
 fn ordered_row_comparison_spans_shared_comparison_family() -> Result<(), Error> {
   assert!(bool_row_eval(
     FuncId::RowLt,

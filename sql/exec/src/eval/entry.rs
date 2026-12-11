@@ -199,30 +199,27 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
       let right_val = eval_node_sys(plan, *right, col_li, lane, env, sys_flag_li)?;
       eval_synth_node(node.clone(), &[left_val, right_val], env)
     }
-    ExprNode::FuncCall { id, arg_li } if id.row_cmp_op().is_some() => {
-      let op = id
-        .row_cmp_op()
-        .ok_or(Error::Invalid("row comparison operator"))?;
-      let pair_li = ir
-        .arg_slice(arg_li.clone())
-        .ok_or(Error::Invalid("row comparison range out of bounds"))?;
-      if pair_li.is_empty() || pair_li.len() % 2 != 0 {
-        return Err(Error::Invalid("row comparison requires operand pairs"));
-      }
-      // Evaluate one column pair at a time so a volatile operand runs at most
-      // once and an earlier difference skips the remaining columns.
-      for pair in pair_li.as_chunks::<2>().0 {
-        let left = eval_node_sys(plan, pair[0], col_li, lane, env, sys_flag_li)?;
-        let right = eval_node_sys(plan, pair[1], col_li, lane, env, sys_flag_li)?;
-        if let Some(value) =
-          row_cmp_step(op, left.as_datum(), right.as_datum()).map_err(Error::Expr)?
-        {
-          return Ok(OwnedDatum::from(value));
+    ExprNode::FuncCall { id, arg_li } => {
+      if let Some(op) = id.row_cmp_op() {
+        let pair_li = ir
+          .arg_slice(arg_li.clone())
+          .ok_or(Error::Invalid("row comparison range out of bounds"))?;
+        if pair_li.is_empty() || !pair_li.len().is_multiple_of(2) {
+          return Err(Error::Invalid("row comparison requires operand pairs"));
         }
+        // Evaluate one column pair at a time so a volatile operand runs at most
+        // once and an earlier difference skips the remaining columns.
+        for pair in pair_li.as_chunks::<2>().0 {
+          let left = eval_node_sys(plan, pair[0], col_li, lane, env, sys_flag_li)?;
+          let right = eval_node_sys(plan, pair[1], col_li, lane, env, sys_flag_li)?;
+          let left = row_cmp_operand(left.as_datum(), env.policy.empty_str_is_null);
+          let right = row_cmp_operand(right.as_datum(), env.policy.empty_str_is_null);
+          if let Some(value) = row_cmp_step(op, left, right).map_err(Error::Expr)? {
+            return Ok(OwnedDatum::from(value));
+          }
+        }
+        return Ok(OwnedDatum::Bool(row_cmp_equal(op)));
       }
-      Ok(OwnedDatum::Bool(row_cmp_equal(op)))
-    }
-    ExprNode::FuncCall { arg_li, .. } => {
       let arg_id_li = ir
         .arg_slice(arg_li.clone())
         .ok_or(Error::Invalid("function argument range out of bounds"))?;
@@ -243,6 +240,15 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
         .map(OwnedDatum::from)
         .map_err(Error::Expr)
     }
+  }
+}
+
+/// Folds an empty text operand into `NULL` when the dialect treats `''` as `NULL`.
+fn row_cmp_operand<'a>(value: Datum<'a>, empty_str_is_null: bool) -> Datum<'a> {
+  if empty_str_is_null && matches!(value, Datum::Text("")) {
+    Datum::Null
+  } else {
+    value
   }
 }
 
