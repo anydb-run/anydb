@@ -153,9 +153,10 @@ impl<B: KvClient> LateralJoinExec<B> {
     }
   }
 
-  /// Restarts the left input and clears the materialized join output.
+  /// Restarts both inputs and clears the materialized join output.
   pub fn reset(&mut self) -> Result<()> {
     self.left.reset()?;
+    self.right.reset()?;
     self.output_li.clear();
     self.cursor = 0;
     self.initialized = false;

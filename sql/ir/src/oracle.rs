@@ -1,11 +1,11 @@
 //! Typed Oracle-only clauses.
 //!
-//! Oracle syntax has no dedicated carrier in [`IrExpr`] or [`crate::QueryStmt`],
-//! because the PostgreSQL and MariaDB binders must stay exhaustive over the
-//! shared nodes. These wrapper types give a front end a typed home for
-//! `START WITH`, `CONNECT BY`, `PRIOR` and the legacy `(+)` outer-join mark,
-//! so the binder consumes the typed operands instead of re-parsing rendered
-//! SQL text.
+//! `QueryStmt::hierarchy` carries `START WITH ... CONNECT BY`, and
+//! `QueryStmt::sibling_order` flags `ORDER SIBLINGS BY` so its sort keeps the
+//! hierarchy scope. [`IrExpr`] exposes `Prior` and `OuterMark` as strong typed
+//! nodes for the parent-row reference and the legacy `(+)` outer-join mark.
+//! These wrapper types give a front end a typed home for the clause operands,
+//! so the binder consumes them instead of re-parsing rendered SQL text.
 
 use crate::IrExpr;
 
