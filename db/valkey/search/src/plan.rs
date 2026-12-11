@@ -314,19 +314,41 @@ fn is_empty_query(query: &TsQuery) -> bool {
 /// Resolves one vector parameter.
 pub(crate) fn resolve_param(param_bag: &ParamBag, name: &str, dim: usize) -> Result<Vec<f32>> {
   match param_bag.get(name) {
-    // A binary `dim * 4` byte vector is the standard form. When the blob is
-    // not that exact width, a UTF-8 textual vector such as `[1,2]` is parsed so
-    // both `PARAMS` encodings reach the same validated vector.
-    Some(ParamValue::Blob(raw)) => match decode_vector(raw, dim) {
-      Ok(value) => Ok(value),
-      Err(bin_err) => match from_utf8(raw) {
-        Ok(text) => parse_vector_text(text, dim).map_err(|_| bin_err),
-        Err(_) => Err(bin_err),
-      },
-    },
+    // A text vector that happens to be exactly `dim * 4` bytes would decode as
+    // a binary little-endian payload and silently produce wrong values, so an
+    // unambiguous textual form is parsed first. Every other blob keeps the
+    // standard `dim * 4` byte little-endian `f32` decoding.
+    Some(ParamValue::Blob(raw)) => {
+      if let Some(value) = text_param_vector(raw, dim) {
+        return Ok(value);
+      }
+      decode_vector(raw, dim)
+    }
     Some(ParamValue::Text(text)) => parse_vector_text(text, dim),
     None => Err(Error::MissingParam(Box::from(name))),
   }
+}
+
+/// Parses a blob that spells an explicit textual vector.
+///
+/// Only a bracketed list or a string made solely of decimal-vector characters
+/// qualifies, and the parsed element count must match `dim`. Any other blob is
+/// left to the binary decoder.
+fn text_param_vector(raw: &[u8], dim: usize) -> Option<Vec<f32>> {
+  let text = from_utf8(raw).ok()?;
+  let trimmed = text.trim();
+  let bracketed = trimmed.len() >= 2 && trimmed.starts_with('[') && trimmed.ends_with(']');
+  let numeric = text.bytes().all(|byte| {
+    byte.is_ascii_digit()
+      || matches!(
+        byte,
+        b'+' | b'-' | b'.' | b'e' | b'E' | b',' | b' ' | b'\t' | b'\n' | b'\r'
+      )
+  });
+  if !bracketed && !numeric {
+    return None;
+  }
+  parse_vector_text(text, dim).ok()
 }
 
 /// Every live document of one index.

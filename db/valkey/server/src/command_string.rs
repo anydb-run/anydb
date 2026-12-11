@@ -54,14 +54,18 @@ pub(crate) async fn exec_string_cmd<B: KvClient + 'static>(
     let Some(handle) = open(ctx, sink)? else {
       return Ok(true);
     };
+    let Some(hook) = open_hook(ctx, sink)? else {
+      return Ok(true);
+    };
     return match handle
-      .set(
+      .set_with_hook(
         key,
         val,
         SetCfg {
           nx: true,
           ..SetCfg::default()
         },
+        &hook,
       )
       .await
     {

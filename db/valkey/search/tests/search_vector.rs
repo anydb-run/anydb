@@ -439,6 +439,86 @@ fn create_passes_hnsw_build_params_to_the_graph() {
   });
 }
 
+/// Binds a raw blob parameter and runs one KNN query.
+fn knn_blob(
+  engine: &SearchEngine<anydb_kv_mock::MockTiKvClient>,
+  query: &str,
+  raw: &[u8],
+) -> SearchReply {
+  let mut param_bag = ParamBag::new();
+  param_bag.insert_blob("blob", raw.to_vec());
+  block_on(engine.ft_search("idx", query, &["WITHSCORES"], &param_bag)).unwrap()
+}
+
+/// Asserts every hit score against the expected distances in order.
+fn assert_score_li(reply: &SearchReply, expected_li: &[f64]) {
+  let score_li: Vec<f64> = reply.hit_li.iter().map(|hit| hit.score).collect();
+  assert_eq!(score_li.len(), expected_li.len());
+  for (score, expected) in score_li.iter().zip(expected_li) {
+    assert!(
+      (score - expected).abs() < 1e-4,
+      "expected {expected}, got {score}"
+    );
+  }
+}
+
+#[test]
+fn eight_byte_text_blobs_keep_their_decimal_values() {
+  let engine = create("L2");
+  let query = "*=>[KNN 3 @vec $blob AS score]";
+  // `[10, 20]` is exactly `2 * 4` bytes, so it used to decode as two binary
+  // floats instead of the intended [10, 20] vector.
+  let bracketed = knn_blob(&engine, query, b"[10, 20]");
+  assert_eq!(key_li(&bracketed), vec!["doc:2", "doc:3", "doc:1"]);
+  assert_score_li(&bracketed, &[325.0, 464.0, 481.0]);
+
+  let decimal = knn_blob(&engine, query, b"[1.0, 2]");
+  assert_eq!(key_li(&decimal), vec!["doc:1", "doc:3", "doc:2"]);
+  assert_score_li(&decimal, &[4.0, 5.0, 10.0]);
+}
+
+#[test]
+fn twelve_byte_text_blob_matches_the_declared_dimension() {
+  let fixture = Fixture::new();
+  let engine = fixture.engine();
+  block_on(async {
+    let mut schema = IndexSchema::new("idx", TsConfig::Simple).unwrap();
+    schema
+      .add_vector("vec", VectorAlgo::Hnsw, 3, VectorMetric::L2)
+      .unwrap();
+    engine.create_index(schema).await.unwrap();
+    for (doc_id, value) in [
+      (1_u64, vec![1.0_f32, 0.0, 0.0]),
+      (2, vec![0.0, 2.0, 0.0]),
+      (3, vec![3.0, 0.0, 3.0]),
+    ] {
+      engine
+        .add_document(
+          "idx",
+          Document::new(doc_id, &format!("doc:{doc_id}")).vector("vec", value),
+        )
+        .await
+        .unwrap();
+    }
+    // `[1.0, 2, 3]` is exactly `3 * 4` bytes.
+    let reply = knn_blob(&engine, "*=>[KNN 3 @vec $blob AS score]", b"[1.0, 2, 3]");
+    assert_eq!(key_li(&reply), vec!["doc:3", "doc:2", "doc:1"]);
+    assert_score_li(&reply, &[8.0, 10.0, 13.0]);
+  });
+}
+
+#[test]
+fn binary_f32_blobs_still_decode_as_little_endian() {
+  let engine = create("L2");
+  let reply = knn_blob(
+    &engine,
+    "*=>[KNN 3 @vec $blob AS score]",
+    &blob(&[2.0, 0.0]),
+  );
+  assert_eq!(key_li(&reply), vec!["doc:3", "doc:1", "doc:2"]);
+  assert_score_li(&reply, &[0.0, 1.0, 29.0]);
+}
+
 #[test]
 fn keeps_metric_names_stable() {
   assert_eq!(parse_vector_metric("cosine"), Some(VectorMetric::Cosine));

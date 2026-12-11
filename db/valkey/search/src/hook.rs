@@ -149,10 +149,35 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
   /// A key that no index ever stored changes no row and is not reported, so the
   /// caller can drop a read-only transaction without a primary key.
   pub async fn on_key_delete(&self, txn: &mut TiKvTxn<B>, key: &[u8]) -> Result<Vec<Box<str>>> {
+    self.on_key_delete_filter(txn, key, None).await
+  }
+
+  /// Transactional key-delete hook restricted to one document kind.
+  ///
+  /// A Hash write only has to remove the JSON document previously stored under
+  /// the same key, and a JSON write only the Hash document. Keeping the index
+  /// of the kind being written out of this removal avoids deleting and
+  /// rewriting the same rows inside one transaction.
+  pub async fn on_key_delete_kind(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    key: &[u8],
+    on: OnKind,
+  ) -> Result<Vec<Box<str>>> {
+    self.on_key_delete_filter(txn, key, Some(on)).await
+  }
+
+  /// Removes `key` from every matching index of `filter`, or of both kinds.
+  async fn on_key_delete_filter(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    key: &[u8],
+    filter: Option<OnKind>,
+  ) -> Result<Vec<Box<str>>> {
     let index_li = self.hook_index_li(txn).await?;
     let mut flush_li = Vec::new();
     for index in index_li.iter() {
-      if !index.schema().matches_prefix(key) {
+      if filter.is_some_and(|on| index.on() != on) || !index.schema().matches_prefix(key) {
         continue;
       }
       if index.remove_key(txn, key, TimeoutBudget::empty()).await? {
