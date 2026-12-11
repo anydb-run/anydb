@@ -10,7 +10,7 @@ use super::{
   },
   prelude::*,
 };
-use crate::engine::TableAclPayload;
+use crate::engine::{TableAclGrant, TableAclPayload};
 
 pub(super) async fn exec_create_table<B: KvClient>(
   ctx: &DdlCtx<'_, '_, B>,
@@ -182,49 +182,45 @@ pub(super) async fn exec_create_table<B: KvClient>(
       fk_li: parsed.fk_li,
     },
   );
-  if let Some((seq_name, col_id)) = identity_seq {
-    let missing = engine
-      .dir
-      .borrow()
-      .sequence_in(auth.tenant_id, auth.db_id, schema_id, &seq_name)
-      .is_none();
-    if missing {
-      let pg_oid = engine
-        .alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget)
-        .await
-        .map_err(store_diag)?;
-      let entry = SequenceEntry {
-        meta: SequenceMeta {
-          pg_oid,
-          schema_id,
-          name: LocalHipStr::from(seq_name.as_str()),
-          start: 1,
-          increment: 1,
-          min_value: 1,
-          max_value: i64::MAX,
-          cycle: false,
-        },
-        owned_by: Some((meta.table_id, col_id)),
-        current_val: 0,
-        increment_by: 1,
-        min_value: 1,
-        max_value: i64::MAX,
-        called: false,
-      };
-      catalog_store::persist_sequence_row(
-        &engine.catalog,
-        auth.tenant_id,
-        auth.db_id,
-        &entry,
-        budget,
-      )
+  if let Some((base_name, col_id)) = identity_seq {
+    // PostgreSQL never reuses an existing relation name for the backing
+    // sequence: a same-named independent sequence forces a numeric suffix.
+    let seq_name = unique_sequence_name(engine, auth, schema_id, &base_name);
+    let pg_oid = engine
+      .alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget)
       .await
       .map_err(store_diag)?;
-      engine
-        .dir
-        .borrow_mut()
-        .insert_sequence(auth.tenant_id, auth.db_id, entry);
-    }
+    let entry = SequenceEntry {
+      meta: SequenceMeta {
+        pg_oid,
+        schema_id,
+        name: LocalHipStr::from(seq_name.as_str()),
+        start: 1,
+        increment: 1,
+        min_value: 1,
+        max_value: i64::MAX,
+        cycle: false,
+      },
+      owned_by: Some((meta.table_id, col_id)),
+      current_val: 0,
+      increment_by: 1,
+      min_value: 1,
+      max_value: i64::MAX,
+      called: false,
+    };
+    catalog_store::persist_sequence_row(
+      &engine.catalog,
+      auth.tenant_id,
+      auth.db_id,
+      &entry,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?;
+    engine
+      .dir
+      .borrow_mut()
+      .insert_sequence(auth.tenant_id, auth.db_id, entry);
   }
 
   if let Some((strategy_name, key_col_name, modulus)) = part_clause {
@@ -498,41 +494,82 @@ pub(super) async fn create_partition_child<B: KvClient>(
   Ok(())
 }
 
+/// Finds a free sequence name in one schema, appending an increasing suffix.
+///
+/// The identity sequence must own its name exclusively, so an existing
+/// same-named sequence is never reused as an unowned default sequence.
+fn unique_sequence_name<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  schema_id: SchemaId,
+  base: &str,
+) -> String {
+  let dir = engine.dir.borrow();
+  if dir
+    .sequence_in(auth.tenant_id, auth.db_id, schema_id, base)
+    .is_none()
+  {
+    return base.to_owned();
+  }
+  let mut suffix = 1_u32;
+  loop {
+    let candidate = format!("{base}{suffix}");
+    if dir
+      .sequence_in(auth.tenant_id, auth.db_id, schema_id, &candidate)
+      .is_none()
+    {
+      return candidate;
+    }
+    suffix = suffix.saturating_add(1);
+  }
+}
+
 async fn apply_default_table_acl<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   meta: &TableMeta,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let grant_li = engine.acl.borrow().matching_default_table_grantee_li(
+  let default_li = engine.acl.borrow().matching_default_table_grantee_li(
     auth.tenant_id,
     auth.db_id,
     meta.owner,
     meta.schema_id,
   );
-  for (grantee_id, bits) in grant_li {
-    let prev =
-      engine
-        .acl
-        .borrow()
-        .table_priv_bits(auth.tenant_id, auth.db_id, meta.table_id, grantee_id);
-    let payload = TableAclPayload::single(meta.table_id, grantee_id, prev | bits);
-    catalog_store::persist_table_acl(
-      &engine.catalog,
-      auth.tenant_id,
-      auth.db_id,
-      &payload,
-      budget,
-    )
-    .await
-    .map_err(engine_diag)?;
-    engine.acl.borrow_mut().grant_table_priv(
-      auth.tenant_id,
-      auth.db_id,
-      meta.table_id,
-      grantee_id,
-      bits,
-    );
+  if default_li.is_empty() {
+    return Ok(());
+  }
+  // One table ACL record carries every default grantee, so a CREATE TABLE with
+  // many matching defaults still commits one table ACL row.
+  let payload = {
+    let acl = engine.acl.borrow();
+    let grant_li = default_li
+      .iter()
+      .map(|&(grantee_id, bits)| {
+        let prev = acl.table_priv_bits(auth.tenant_id, auth.db_id, meta.table_id, grantee_id);
+        TableAclGrant {
+          role_id: grantee_id,
+          bits: prev | bits,
+        }
+      })
+      .collect();
+    TableAclPayload {
+      table_id: meta.table_id,
+      grant_li,
+    }
+  };
+  catalog_store::persist_table_acl(
+    &engine.catalog,
+    auth.tenant_id,
+    auth.db_id,
+    &payload,
+    budget,
+  )
+  .await
+  .map_err(engine_diag)?;
+  let mut acl = engine.acl.borrow_mut();
+  for (grantee_id, bits) in default_li {
+    acl.grant_table_priv(auth.tenant_id, auth.db_id, meta.table_id, grantee_id, bits);
   }
   Ok(())
 }

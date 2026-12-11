@@ -342,15 +342,24 @@ pub(crate) fn decode_view_entry(obj: &MetaObject) -> Result<ViewEntry> {
 }
 
 pub(crate) fn encode_seq_payload(entry: &SequenceEntry) -> Vec<u8> {
-  let mut w = Vec::with_capacity(44);
+  // The version byte, four counters, the called flag and the one-byte owner
+  // flag fit exactly; an owner adds its `u64 + u32` pair, so the buffer is
+  // sized once and never reallocates.
+  let mut w = Vec::with_capacity(if entry.owned_by.is_some() { 47 } else { 35 });
   w.push(PAYLOAD_VER);
   put_i64(&mut w, entry.current_val);
   put_i64(&mut w, entry.increment_by);
   put_i64(&mut w, entry.min_value);
   put_i64(&mut w, entry.max_value);
   put_bool(&mut w, entry.called);
-  put_opt_u64(&mut w, entry.owned_by.map(|(table_id, _)| table_id.get()));
-  put_opt_u32(&mut w, entry.owned_by.map(|(_, col_id)| col_id.get()));
+  match entry.owned_by {
+    Some((table_id, col_id)) => {
+      w.push(1);
+      put_u64(&mut w, table_id.get());
+      put_u32(&mut w, col_id.get());
+    }
+    None => w.push(0),
+  }
   w
 }
 
@@ -362,10 +371,10 @@ pub(crate) fn decode_seq_entry(obj: &MetaObject) -> Result<SequenceEntry> {
   let min_value = r.i64()?;
   let max_value = r.i64()?;
   let called = r.bool()?;
-  let owned_by = match (r.opt_u64()?, r.opt_u32()?) {
-    (Some(table_id), Some(col_id)) => Some((TableId::new(table_id), ColId::new(col_id))),
-    (None, None) => None,
-    _ => return Err(corrupt("sequence owner requires both a table and a column")),
+  let owned_by = match r.u8()? {
+    0 => None,
+    1 => Some((TableId::new(r.u64()?), ColId::new(r.u32()?))),
+    _ => return Err(corrupt("invalid sequence owner flag")),
   };
   r.finish()?;
   let pg_oid =

@@ -5,9 +5,10 @@ use core::num::NonZeroU32;
 use anydb_kv::KvClient;
 
 use super::{
-  acl_owner::require_schema_id_owner,
-  acl_owner_to::{exec_owner_to_schema_owned, exec_owner_to_validated},
+  acl_owner::{find_kw_pos, require_schema_id_owner},
+  acl_owner_to::{exec_owner_to_schema_owned, exec_owner_to_validated, require_object_owner},
   context::{DdlCtx, node_list_part_li, resolve_object_schema},
+  database_role::require_table_owner,
   index_expr::remap_expr_raw,
   prelude::*,
 };
@@ -140,6 +141,19 @@ pub(super) async fn exec_alter_view<B: KvClient>(
           )
         })?
     };
+    // Renaming a view requires its schema owner; a materialized view also
+    // requires the owner of the backing table, matching `DROP VIEW`.
+    require_schema_id_owner(engine, auth, schema_id, &view_name)?;
+    if let Some(backing_id) = entry.backing_table {
+      let backing = engine
+        .dir
+        .borrow()
+        .table_by_id(auth.tenant_id, auth.db_id, backing_id)
+        .map(|table| (table.meta.owner, table.meta.name.to_string()));
+      if let Some((owner, backing_name)) = backing {
+        require_table_owner(auth, owner, &backing_name, "alter materialized view")?;
+      }
+    }
     entry.meta.name = LocalHipStr::from(new_name.as_str());
     catalog_store::delete_view_row(
       &engine.catalog,
@@ -201,6 +215,7 @@ pub(super) async fn alter_table_rename<B: KvClient>(
         )
       })?
   };
+  require_table_owner(auth, embed.meta.owner, table_name, "alter table")?;
   let mut meta = embed.meta.clone();
   meta.name = LocalHipStr::from(new_name);
   meta.table_version = meta.table_version.saturating_add(1);
@@ -295,11 +310,11 @@ pub(super) async fn alter_table_set_schema<B: KvClient>(
   dst_schema_name: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let dst_schema = {
+  let (dst_schema, dst_owner, src_owner) = {
     let dir = engine.dir.borrow();
-    let dst_schema = dir
+    let (dst_schema, dst_owner) = dir
       .schema(auth.tenant_id, auth.db_id, dst_schema_name)
-      .map(|schema| schema.schema_id)
+      .map(|schema| (schema.schema_id, schema.owner_role_id))
       .ok_or_else(|| {
         PgDiag::new(
           "3F000",
@@ -318,8 +333,23 @@ pub(super) async fn alter_table_set_schema<B: KvClient>(
         format!("relation \"{table_name}\" already exists in schema \"{dst_schema_name}\""),
       ));
     }
-    dst_schema
+    let src_owner = dir
+      .table_in(auth.tenant_id, auth.db_id, src_schema, table_name)
+      .map(|table| table.meta.owner)
+      .ok_or_else(|| {
+        PgDiag::new(
+          SQLSTATE_UNDEFINED_TABLE,
+          format!("relation \"{table_name}\" does not exist"),
+        )
+      })?;
+    (dst_schema, dst_owner, src_owner)
   };
+  require_table_owner(auth, src_owner, table_name, "alter table")?;
+  require_object_owner(
+    auth,
+    dst_owner,
+    format!("schema {dst_schema_name}").as_str(),
+  )?;
   engine
     .move_table_persisted(
       TableRef {
@@ -382,6 +412,7 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
     return Ok(());
   };
   require_schema_id_owner(engine, auth, schema_id, &name)?;
+  let previous_owned_by = entry.owned_by;
   let mut restart = None;
   for &action_id in arena.list_slice(def.action_li) {
     let Node::AlterAction(action) = arena.node(action_id) else {
@@ -407,6 +438,8 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
       entry.max_value = value;
     } else if action.kind == AlterActionKind::Owner {
       exec_owner_to_schema_owned(engine, auth, text, schema_id, &name, budget).await?;
+    } else if let Some(target) = parse_owned_by_target(text) {
+      entry.owned_by = resolve_sequence_owner(engine, auth, &target, search_li)?;
     } else if lower.contains("restart") {
       restart = Some(parse_alter_i64(text, "restart").unwrap_or(entry.min_value));
     }
@@ -418,12 +451,17 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
   // Persist the updated options before mutating in-memory sequence state.
   catalog_store::persist_sequence_row(&engine.catalog, auth.tenant_id, auth.db_id, &entry, budget)
     .await
-    .map_err(store_diag)?;
+    .map_err(engine_diag)?;
   engine
     .dir
     .borrow_mut()
     .insert_sequence(auth.tenant_id, auth.db_id, entry.clone());
-  if let Some(value) = restart {
+  let owned_changed = entry.owned_by != previous_owned_by;
+  // A fresh, never-advanced sequence needs no rebase when only its owner
+  // changes: an absent watermark already starts at the declared minimum.
+  let need_rebase =
+    restart.is_some() || (owned_changed && (entry.called || entry.current_val != 0));
+  if need_rebase {
     let (key, kind) = engine
       .sequence_auto_key(
         auth.tenant_id,
@@ -432,18 +470,107 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
         &name,
         entry.meta.pg_oid,
       )
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
+    // Rebase the distributed watermark so a changed owner (a different column
+    // key) or an explicit RESTART resumes from the persisted cursor.
+    let base_val = if entry.called {
+      entry
+        .current_val
+        .saturating_add(entry.increment_by.saturating_sub(1))
+    } else {
+      entry.current_val.saturating_sub(1)
+    };
     engine
       .auto_id
-      .force_rebase_budget(key, kind, value.saturating_sub(1), budget)
+      .force_rebase_budget(key, kind, base_val, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
     engine
       .sequence
       .borrow_mut()
       .invalidate_seq(auth.tenant_id, auth.db_id, schema_id, &name);
   }
   Ok(())
+}
+
+/// Extracts the target of one `OWNED BY <table>.<column> | NONE` action.
+fn parse_owned_by_target(text: &str) -> Option<String> {
+  let masked = super::role_sql::mask_sql_literals(text);
+  let upper = masked.to_ascii_uppercase();
+  let pos = find_kw_pos(&upper, "OWNED BY")?;
+  let target = text[pos + "OWNED BY".len()..]
+    .trim()
+    .trim_end_matches(';')
+    .trim();
+  (!target.is_empty()).then(|| target.to_owned())
+}
+
+/// Resolves one `OWNED BY` target after validating the column and its owner.
+fn resolve_sequence_owner<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  target: &str,
+  search_li: &[String],
+) -> PgResult<Option<(TableId, ColId)>> {
+  if target.eq_ignore_ascii_case("none") {
+    return Ok(None);
+  }
+  let mut part_li: Vec<String> = target.split('.').map(clean_ident).collect();
+  if part_li.len() < 2 {
+    return Err(pg_error(
+      SQLSTATE_SYNTAX_ERROR,
+      "OWNED BY requires a table.column target or NONE",
+    ));
+  }
+  let Some(col_name) = part_li.pop() else {
+    return Err(pg_error(
+      SQLSTATE_SYNTAX_ERROR,
+      "OWNED BY requires a table.column target or NONE",
+    ));
+  };
+  let table_parts = part_li;
+  let resolved = resolve_object_schema(engine, auth, &table_parts, search_li, |schema_id, name| {
+    engine
+      .dir
+      .borrow()
+      .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+      .is_some()
+  })
+  .ok_or_else(|| {
+    PgDiag::new(
+      SQLSTATE_UNDEFINED_TABLE,
+      format!(
+        "relation \"{}\" does not exist",
+        table_parts.last().cloned().unwrap_or_default()
+      ),
+    )
+  })?;
+  let (schema_id, table_name) = resolved;
+  let table = engine
+    .dir
+    .borrow()
+    .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+    .cloned()
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!("relation \"{table_name}\" does not exist"),
+      )
+    })?;
+  require_table_owner(auth, table.meta.owner, &table_name, "change sequence owner")?;
+  let col_id = table
+    .meta
+    .column_li
+    .iter()
+    .find(|col| !col.dropped && col.name.as_str().eq_ignore_ascii_case(&col_name))
+    .map(|col| col.col_id)
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_COLUMN,
+        format!("column \"{col_name}\" does not exist"),
+      )
+    })?;
+  Ok(Some((table.meta.table_id, col_id)))
 }
 
 /// Parses the first integer following `keyword` in one alter action.

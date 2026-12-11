@@ -17,6 +17,7 @@ use super::{
   parse_util::{column_type, extract_add_col_type, node_list_name, resolve_declared_type},
   partition_spec::{parse_added_col_name, parse_part_bound_for, strip_partition_by},
   prelude::*,
+  storage::drop_owned_sequence_li,
 };
 
 pub(super) async fn exec_alter_table<B: KvClient>(
@@ -415,6 +416,14 @@ pub(super) async fn exec_alter_table<B: KvClient>(
             embed.meta.constraint_li = retained_constraint_li;
             dirty = true;
           }
+          if embed.identity_col == Some(col_id) {
+            embed.identity_col = None;
+            embed.meta.identity_col = None;
+            dirty = true;
+          }
+          // A `SERIAL`/identity sequence owned by the dropped column is a
+          // dependent object, so it must disappear with the column.
+          drop_owned_sequence_li(engine, auth, embed.meta.table_id, col_id, budget).await?;
         }
       }
       AlterActionKind::DropConstraint => {
@@ -686,6 +695,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
     }
   }
   let meta = embed.meta;
+  let identity_col = embed.identity_col;
   let target_schema = meta.schema_id;
   let target_name = meta.name.to_string();
   if let Some(slot) =
@@ -695,6 +705,9 @@ pub(super) async fn exec_alter_table<B: KvClient>(
       .table_mut_in(auth.tenant_id, auth.db_id, target_schema, &target_name)
   {
     slot.meta = meta;
+    // `DROP COLUMN` may have cleared the identity column; the resident
+    // descriptor must drop it together with the persisted extension.
+    slot.identity_col = identity_col;
   }
   Ok(())
 }

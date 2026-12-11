@@ -16,7 +16,7 @@ use super::{
   parse_util::node_name,
   prelude::*,
 };
-use crate::engine::{PUBLIC_ROLE_ID, TableAclPayload};
+use crate::engine::{PUBLIC_ROLE_ID, TableAclGrant, TableAclPayload};
 
 /// Executes `GRANT` or `REVOKE` statements for role memberships, database
 /// `CONNECT` scope, schemas, tables, sequences, and routines.
@@ -67,7 +67,7 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
           engine
             .revoke_role_member(auth.tenant_id, target.role_id, member.role_id, budget)
             .await
-            .map_err(store_diag)?;
+            .map_err(engine_diag)?;
         } else {
           let edge = RoleMember {
             tenant_id: auth.tenant_id,
@@ -81,7 +81,7 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
           engine
             .grant_role_member(&edge, budget)
             .await
-            .map_err(store_diag)?;
+            .map_err(engine_diag)?;
           // Propagate the granted role's database isolation boundary to new
           // non-superuser members so sub-roles created on control DBs connect
           // to their site database directly.
@@ -93,7 +93,7 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
             engine
               .alter_role_budget(&member, budget)
               .await
-              .map_err(store_diag)?;
+              .map_err(engine_diag)?;
           }
         }
       }
@@ -140,7 +140,7 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
           engine
             .alter_role_budget(&role, budget)
             .await
-            .map_err(store_diag)?;
+            .map_err(engine_diag)?;
         }
       }
     }
@@ -161,22 +161,32 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
 
   let raw_stmt = grant.span.slice(sql).to_ascii_lowercase();
   let priv_li = collect_name_li(arena, grant.privilege_li);
-  let priv_bits = parse_table_priv_bits(&priv_li);
   let target_table_li = resolve_grant_target_table_li(ctx, grant, &raw_stmt);
-  if !target_table_li.is_empty() && priv_bits != 0 {
-    for table_id in target_table_li {
-      for &grantee_id in &grantee_id_li {
-        let prev_bits =
-          engine
-            .acl
-            .borrow()
-            .table_priv_bits(auth.tenant_id, auth.db_id, table_id, grantee_id);
-        let next_bits = if grant.revoke {
-          prev_bits & !priv_bits
-        } else {
-          prev_bits | priv_bits
+  if !target_table_li.is_empty() {
+    let priv_bits = parse_table_priv_bits(&priv_li)?;
+    if priv_bits != 0 {
+      for table_id in target_table_li {
+        // One table ACL record holds every grantee, so the whole statement
+        // commits as a single CAS instead of one read-modify-write per grantee.
+        let payload = {
+          let acl = engine.acl.borrow();
+          let grant_li = grantee_id_li
+            .iter()
+            .map(|&grantee_id| {
+              let prev_bits = acl.table_priv_bits(auth.tenant_id, auth.db_id, table_id, grantee_id);
+              let bits = if grant.revoke {
+                prev_bits & !priv_bits
+              } else {
+                prev_bits | priv_bits
+              };
+              TableAclGrant {
+                role_id: grantee_id,
+                bits,
+              }
+            })
+            .collect();
+          TableAclPayload { table_id, grant_li }
         };
-        let payload = TableAclPayload::single(table_id, grantee_id, next_bits);
         catalog_store::persist_table_acl(
           &engine.catalog,
           auth.tenant_id,
@@ -186,22 +196,13 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
         )
         .await
         .map_err(engine_diag)?;
-        if grant.revoke {
-          engine.acl.borrow_mut().revoke_table_priv(
-            auth.tenant_id,
-            auth.db_id,
-            table_id,
-            grantee_id,
-            priv_bits,
-          );
-        } else {
-          engine.acl.borrow_mut().grant_table_priv(
-            auth.tenant_id,
-            auth.db_id,
-            table_id,
-            grantee_id,
-            priv_bits,
-          );
+        let mut acl = engine.acl.borrow_mut();
+        for &grantee_id in &grantee_id_li {
+          if grant.revoke {
+            acl.revoke_table_priv(auth.tenant_id, auth.db_id, table_id, grantee_id, priv_bits);
+          } else {
+            acl.grant_table_priv(auth.tenant_id, auth.db_id, table_id, grantee_id, priv_bits);
+          }
         }
       }
     }

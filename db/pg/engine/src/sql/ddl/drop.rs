@@ -6,7 +6,7 @@ pub(super) use super::storage::exec_truncate;
 use super::{
   acl_owner::require_schema_id_owner,
   context::{DdlCtx, PluginDdl, node_id_part_li, resolve_object_schema},
-  database_role::require_table_owner,
+  database_role::{require_table_owner, require_tenant_admin},
   extension_drop::drop_extension_scope,
   prelude::*,
   routine::exec_drop_function,
@@ -364,6 +364,15 @@ pub(super) async fn exec_drop<B: KvClient>(
           .cloned();
         if let Some(entry) = entry {
           require_schema_id_owner(engine, auth, schema_id, &seq_name)?;
+          // An owned sequence backs a column default or identity. Dropping it
+          // without `CASCADE` would leave a dangling dependency, so PostgreSQL
+          // rejects the statement with `2BP01`.
+          if entry.owned_by.is_some() && !matches!(drop.behavior, Some(DropBehavior::Cascade)) {
+            return Err(pg_error(
+              "2BP01",
+              format!("cannot drop sequence {seq_name} because other objects depend on it"),
+            ));
+          }
           catalog_store::delete_sequence_row(
             &engine.catalog,
             auth.tenant_id,
@@ -373,8 +382,14 @@ pub(super) async fn exec_drop<B: KvClient>(
             budget,
           )
           .await
-          .map_err(store_diag)?;
+          .map_err(engine_diag)?;
           engine.dir.borrow_mut().drop_sequence_in(
+            auth.tenant_id,
+            auth.db_id,
+            schema_id,
+            &seq_name,
+          );
+          engine.sequence.borrow_mut().invalidate_seq(
             auth.tenant_id,
             auth.db_id,
             schema_id,
@@ -394,6 +409,7 @@ pub(super) async fn exec_drop<B: KvClient>(
       }
     }
     DropKind::Publication => {
+      require_tenant_admin(auth, "drop publication")?;
       for name in name_li {
         let entry = engine
           .dir
@@ -419,6 +435,7 @@ pub(super) async fn exec_drop<B: KvClient>(
       }
     }
     DropKind::Subscription => {
+      require_tenant_admin(auth, "drop subscription")?;
       for name in name_li {
         let entry = engine
           .dir
@@ -457,8 +474,16 @@ pub(super) async fn exec_drop<B: KvClient>(
         .dir
         .borrow()
         .table(auth.tenant_id, auth.db_id, tbl_name)
-        .map(|embed| (embed.meta.table_id.get(), embed.meta.schema_id));
-      if let Some((tid, schema_id)) = target {
+        .map(|embed| {
+          (
+            embed.meta.table_id.get(),
+            embed.meta.schema_id,
+            embed.meta.owner,
+            embed.meta.name.to_string(),
+          )
+        });
+      if let Some((tid, schema_id, owner, table_name)) = target {
+        require_table_owner(auth, owner, &table_name, "drop policy")?;
         let pid = engine.tier2.policy_id_of(tid, pol_name);
         if let Some(pid) = pid {
           catalog_store::delete_policy_row(
@@ -499,9 +524,17 @@ pub(super) async fn exec_drop<B: KvClient>(
         .dir
         .borrow()
         .table(auth.tenant_id, auth.db_id, tbl_name)
-        .map(|embed| (embed.meta.table_id.get(), embed.meta.schema_id));
+        .map(|embed| {
+          (
+            embed.meta.table_id.get(),
+            embed.meta.schema_id,
+            embed.meta.owner,
+            embed.meta.name.to_string(),
+          )
+        });
       match target {
-        Some((tid, schema_id)) => {
+        Some((tid, schema_id, owner, table_name)) => {
+          require_table_owner(auth, owner, &table_name, "drop trigger")?;
           let trig_id = engine
             .tier2
             .trigger_li_for_table(tid)

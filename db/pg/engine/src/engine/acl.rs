@@ -37,16 +37,6 @@ pub(crate) struct TableAclPayload {
   pub grant_li: Vec<TableAclGrant>,
 }
 
-impl TableAclPayload {
-  /// Builds one single-grantee update record.
-  pub(crate) fn single(table_id: TableId, role_id: RoleId, bits: u16) -> Self {
-    Self {
-      table_id,
-      grant_li: vec![TableAclGrant { role_id, bits }],
-    }
-  }
-}
-
 /// Persisted `ALTER DEFAULT PRIVILEGES` record loaded from `SYS_META_EXT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DefaultAclPayload {
@@ -332,8 +322,11 @@ impl PgAclState {
 
   /// Replaces one database's ACL state from a scoped lazy load.
   ///
-  /// Tenant-wide startup role defaults are only merged, never cleared, so a
-  /// reload of another database cannot erase `ALTER ROLE ... SET role`.
+  /// Every startup role default of the tenant is stored under
+  /// `(tenant_id, 0, 0)` and `load_database` reads that namespace as the
+  /// complete authoritative set. A reload therefore drops every previous
+  /// entry of the tenant before inserting the loaded set, so a removed
+  /// `ALTER ROLE ... RESET role` cannot survive a cold or peer-node reload.
   pub(crate) fn apply_db_loaded(
     &mut self,
     tenant_id: TenantId,
@@ -376,13 +369,12 @@ impl PgAclState {
         );
       }
     }
-    // A database-scoped startup role is authoritative for this reload: drop
-    // every previous `Some(db_id)` entry so a removed `SET role` no longer
-    // survives. Tenant-wide entries stay merged because another database's
-    // reload must not erase `ALTER ROLE ... SET role`.
+    // `loaded.role_default_li` already carries the complete tenant-wide set
+    // read from `(tenant_id, 0, 0)`, so replacing every entry of this tenant
+    // keeps a reset role from lingering on a cold or peer-node reload.
     self
       .role_default_role
-      .retain(|(tid, _, scope_db), _| !(*tid == tenant_id && *scope_db == Some(db_id)));
+      .retain(|(tid, ..), _| *tid != tenant_id);
     for (tid, item) in &loaded.role_default_li {
       self.role_default_role.insert(
         (*tid, item.role_id, item.db_id),

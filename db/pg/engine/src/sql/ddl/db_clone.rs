@@ -16,7 +16,8 @@ use super::{
 };
 use crate::{
   engine::{
-    DefaultAclKey, DefaultAclPayload, SequenceEntry, TableAclPayload, auto_id_key_for_column,
+    DefaultAclKey, DefaultAclPayload, SequenceEntry, TableAclGrant, TableAclPayload,
+    auto_id_key_for_column,
   },
   sql::exec_bridge::row_handle_for_insert,
 };
@@ -44,11 +45,11 @@ pub(super) async fn clone_database_from_template<B: KvClient>(
   engine
     .ensure_db_loaded(tenant_id, dst_db_id, budget)
     .await
-    .map_err(store_diag)?;
+    .map_err(engine_diag)?;
   engine
     .ensure_db_loaded(tenant_id, src_db_id, budget)
     .await
-    .map_err(store_diag)?;
+    .map_err(engine_diag)?;
 
   clone_schema_li(
     engine,
@@ -104,19 +105,34 @@ async fn clone_acl_state<B: KvClient>(
       .acl
       .borrow()
       .table_acl_entry_li(tenant_id, src_db_id, old_id);
+    if entry_li.is_empty() {
+      continue;
+    }
+    // The cloned table owns one ACL record, so every copied grantee commits
+    // through a single write instead of one CAS per role.
+    let payload = {
+      let acl = engine.acl.borrow();
+      let grant_li = entry_li
+        .iter()
+        .map(|&(role_id, bits)| {
+          let prev = acl.table_priv_bits(tenant_id, dst_db_id, new_id, role_id);
+          TableAclGrant {
+            role_id,
+            bits: prev | bits,
+          }
+        })
+        .collect();
+      TableAclPayload {
+        table_id: new_id,
+        grant_li,
+      }
+    };
+    catalog_store::persist_table_acl(&engine.catalog, tenant_id, dst_db_id, &payload, budget)
+      .await
+      .map_err(engine_diag)?;
+    let mut acl = engine.acl.borrow_mut();
     for (role_id, bits) in entry_li {
-      let prev = engine
-        .acl
-        .borrow()
-        .table_priv_bits(tenant_id, dst_db_id, new_id, role_id);
-      let payload = TableAclPayload::single(new_id, role_id, prev | bits);
-      catalog_store::persist_table_acl(&engine.catalog, tenant_id, dst_db_id, &payload, budget)
-        .await
-        .map_err(engine_diag)?;
-      engine
-        .acl
-        .borrow_mut()
-        .grant_table_priv(tenant_id, dst_db_id, new_id, role_id, bits);
+      acl.grant_table_priv(tenant_id, dst_db_id, new_id, role_id, bits);
     }
   }
   let def_entry_li = engine
@@ -164,7 +180,7 @@ async fn clone_schema_li<B: KvClient>(
     schema.owner_role_id = dst_owner_role_id;
     catalog_store::persist_schema_row(&engine.catalog, tenant_id, &schema, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
     engine.dir.borrow_mut().insert_schema(tenant_id, schema);
   }
   Ok(())
@@ -190,15 +206,15 @@ async fn clone_enum_li<B: KvClient>(
     item.pg_oid = engine
       .alloc_oid(tenant_id, dst_db_id, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
     item.array_oid = engine
       .alloc_oid(tenant_id, dst_db_id, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
     oid_map.insert(src_oid, item.pg_oid);
     catalog_store::persist_enum_row(&engine.catalog, tenant_id, dst_db_id, &item, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
     engine
       .dir
       .borrow_mut()
@@ -242,7 +258,7 @@ async fn clone_sequence_li<B: KvClient>(
           entry.meta.name.as_str(),
           entry.meta.pg_oid,
         )
-        .map_err(store_diag)?;
+        .map_err(engine_diag)?;
       if let Some(wm) = read_autoid_watermark(engine, src_key, budget).await?
         && ((entry.increment_by >= 0 && wm >= entry.current_val)
           || (entry.increment_by < 0 && wm <= entry.current_val))
@@ -273,16 +289,16 @@ async fn clone_sequence_li<B: KvClient>(
     entry.meta.pg_oid = engine
       .alloc_nonzero_oid(tenant_id, dst_db_id, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
     catalog_store::persist_sequence_row(&engine.catalog, tenant_id, dst_db_id, &entry, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
     let (key, kind) = cloned_sequence_key(engine, tenant_id, dst_db_id, &entry)?;
     engine
       .auto_id
       .force_rebase_budget(key, kind, base_val, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
     engine
       .dir
       .borrow_mut()
@@ -362,10 +378,10 @@ async fn persisted_sequence_entry<B: KvClient>(
     .catalog
     .list_seq_li(tenant_id, src_db_id, entry.meta.schema_id, budget)
     .await
-    .map_err(store_diag)?;
+    .map_err(|err| engine_diag(err.into()))?;
   for obj in obj_li {
     if obj.pg_oid == entry.meta.pg_oid.get() {
-      let decoded = catalog_store::decode_sequence_entry(&obj).map_err(store_diag)?;
+      let decoded = catalog_store::decode_sequence_entry(&obj).map_err(engine_diag)?;
       return Ok(Some(decoded));
     }
   }
