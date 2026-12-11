@@ -437,7 +437,15 @@ fn billing_cmd() -> Command {
 }
 
 fn doctor_cmd() -> Command {
-  Command::new("doctor").about("Probe PD, keyspace, store, region and PostgreSQL reachability")
+  Command::new("doctor")
+    .about("Probe PD, keyspace, store, region and engine reachability")
+    .arg(
+      Arg::new("engine")
+        .long("engine")
+        .value_name("ENGINE")
+        .action(ArgAction::Append)
+        .help("Engine to verify: pg, valkey, mariadb or oracle; repeatable or comma separated"),
+    )
 }
 
 fn timeout_arg_li() -> Vec<Arg> {

@@ -34,7 +34,7 @@ pub async fn dispatch<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut
     "repl" => repl::run(sub, cfg, &target, out).await,
     "usage" => usage::run(sub, cfg, &target, out).await,
     "billing" => billing::run(sub, cfg, &target, out).await,
-    "doctor" => doctor::run(cfg, &target, out).await,
+    "doctor" => doctor::run(sub, cfg, &target, out).await,
     other => Err(Error::Invalid(format!("unknown subcommand `{other}`"))),
   }
 }
