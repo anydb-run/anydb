@@ -4,7 +4,7 @@ use anydb_base::{DatabaseId, TenantId};
 use anydb_engine_spi::CdcOrigin;
 use anydb_kv::{CdcPollReq, CdcSource};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_valkey_queue::{IdBound, QueueCfg, StreamId as QueueStreamId, ValkeyQueue};
+use anydb_valkey_queue::{AddId, IdBound, QueueCfg, StreamId as QueueStreamId, ValkeyQueue};
 use anydb_valkey_repl::{
   HashField, REPL_SOURCE_TAG, ReplPos, ReplicaAction, ReplicaApply, ReplicaWrite, SnapshotEntry,
   SnapshotValue, StreamConsumer, StreamGroup, StreamId, StreamListpack, StreamRecord,
@@ -342,7 +342,7 @@ fn empty_snapshots_remove_the_stale_container() {
       .queue()
       .xadd(
         b"x",
-        anydb_valkey_queue::AddId::Explicit(QueueStreamId::new(1, 0)),
+        AddId::Explicit(QueueStreamId::new(1, 0)),
         &[b"f".to_vec(), b"v".to_vec()],
         &Default::default(),
       )
@@ -611,7 +611,7 @@ fn repeated_stream_snapshot_replaces_stale_entries() {
       .queue()
       .xadd(
         b"st",
-        anydb_valkey_queue::AddId::Explicit(QueueStreamId::new(1, 0)),
+        AddId::Explicit(QueueStreamId::new(1, 0)),
         &[b"old".to_vec(), b"v".to_vec()],
         &Default::default(),
       )
