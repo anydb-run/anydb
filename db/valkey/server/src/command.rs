@@ -29,15 +29,16 @@ use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 
 use crate::{
-  acl::AclPolicy,
-  acl_category::{CommandCategory, command_category_li},
-  command_acl::{Access, access, put_noperm_reply, put_parse_error, valid_login_text},
+  acl::{AclCatFlags, AclPolicy, DenyReason, command_category_li},
+  command_acl::{
+    Access, access, put_deny_reply, put_noperm_reply, put_parse_error, valid_login_text,
+  },
   command_admin::set_client_name,
   command_list::is_blocking_cmd,
   command_store::{exec_data_cmd, is_read_only_cmd},
   error::{Error, Result},
   key_meta::keys_allowed,
-  login_reply::{clamp_i64, put_str, put_wrongpass, verify_credential},
+  login_reply::{clamp_i64, put_str, put_wrongpass},
   meta_store::AuthRefreshCtx,
   pubsub_command::{is_allowed_in_subscribed_mode, is_pubsub_command, put_subscribed_error},
   reply::ReplySink,
@@ -119,7 +120,13 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     }
     let core = list.parse_core();
     let sub = sub_of(name, core.as_ref().ok(), &list);
-    match access(session, name, sub, core.as_ref().ok()) {
+    match access(
+      session,
+      name,
+      sub,
+      list.rest().first().map(CmdArg::as_bytes),
+      core.as_ref().ok(),
+    ) {
       Access::Allow => {}
       Access::NoAuth => {
         put_noauth(out)?;
@@ -129,6 +136,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         if session.in_multi {
           session.txn.dirty = true;
         }
+        self.acl_log_record(session, DenyReason::Command, name);
         put_noperm_reply(out, name)?;
         return Ok(SessionControl::Continue);
       }
@@ -207,11 +215,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let control = self
       .dispatch_command(session, parsed, arg_li, out, abort)
       .await?;
-    let category_li = command_category_li(name);
-    let read_op = u64::from(category_li.contains(CommandCategory::Read));
+    let category_li = command_category_li(name, None);
+    let read_op = u64::from(category_li.contains(AclCatFlags::READ));
     let write_op = u64::from(
-      category_li.contains(CommandCategory::Write)
-        || category_li.contains(CommandCategory::Dangerous),
+      category_li.contains(AclCatFlags::WRITE) || category_li.contains(AclCatFlags::DANGEROUS),
     );
     // CPU time is measured once by the driver around the whole command.
     session.add_usage(0, read_op, write_op, 0);
@@ -406,13 +413,20 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     }
     let core = list.parse_core();
     let sub = sub_of(name, core.as_ref().ok(), &list);
-    match access(session, name, sub, core.as_ref().ok()) {
+    match access(
+      session,
+      name,
+      sub,
+      list.rest().first().map(CmdArg::as_bytes),
+      core.as_ref().ok(),
+    ) {
       Access::Allow => {}
       Access::NoAuth => {
         put_noauth(out)?;
         return Ok(SessionControl::Continue);
       }
       Access::NoPerm => {
+        self.acl_log_record(session, DenyReason::Command, name);
         put_noperm_reply(out, name)?;
         return Ok(SessionControl::Continue);
       }
@@ -560,7 +574,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       }
       Err(err) => return Err(err),
     };
-    if !verify_credential(&lookup.credential, spec.password) {
+    if !lookup.verify_password(spec.password) {
       let tenant_id = lookup.tenant_id();
       let tenant_name = lookup.auth.identity.tenant_name.clone();
       if let Some(refreshed) = Box::pin(self.refresh_acl_after_auth_miss(
@@ -578,7 +592,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       {
         lookup = refreshed;
       }
-      if !verify_credential(&lookup.credential, spec.password) {
+      if !lookup.verify_password(spec.password) {
         put_wrongpass(out)?;
         return Ok(false);
       }
@@ -630,21 +644,27 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     out: &mut LocalBufMut,
     abort: &AbortToken,
   ) -> Result<SessionControl> {
-    let Parsed { name, list, .. } = parsed;
+    let Parsed { name, core, list } = parsed;
+    let sub = sub_of(name, core.as_ref().ok(), list);
+    if let Some(deny) = session
+      .policy
+      .check(name, sub, list.arg_li(), session.db_id.get())
+    {
+      let object = list
+        .arg_li()
+        .get(deny.arg_idx)
+        .map_or(name, CmdArg::as_bytes);
+      self.acl_log_record(session, deny.reason, object);
+      put_deny_reply(out, name, deny.reason)?;
+      return Ok(SessionControl::Continue);
+    }
     if !keys_allowed(&session.policy, name, list.arg_li()) {
-      put_noperm_reply(out, name)?;
+      self.acl_log_record(session, DenyReason::Key, name);
+      put_deny_reply(out, name, DenyReason::Key)?;
       return Ok(SessionControl::Continue);
     }
     let backend = &self.backend;
-    if !is_db_independent_cmd(name)
-      && (!session.policy.allows_db(session.db_id.get())
-        || (name.eq_ignore_ascii_case(b"FLUSHALL") && !session.policy.allows_all_dbs()))
-    {
-      put_noperm_reply(out, name)?;
-      return Ok(SessionControl::Continue);
-    }
-    // `raw_li` still owns the decoded request, so the argument slice borrows it
-    // instead of copying every argument into a second vector.
+    // Borrow the decoded request arguments instead of copying them.
     let arg_li = raw_li.get(1..).unwrap_or(&[]);
     // One write predicate covers every family, including `JSON.*` and `FT.*`
     // commands whose category table does not mark them as writes. A write

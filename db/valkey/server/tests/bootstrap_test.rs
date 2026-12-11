@@ -65,7 +65,7 @@ fn bootstrap_default_valkey_seeds_once_and_never_overwrites_existing_role() {
   assert_eq!(user.auth.identity.tenant_name.as_str(), "anydb");
   assert_eq!(user.auth.identity.role_name.as_str(), "default");
   assert_eq!(
-    user.credential,
+    user.auth.credential,
     AuthCredential::ValkeySha256(sha256(b"secret"))
   );
 }

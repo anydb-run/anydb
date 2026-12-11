@@ -20,7 +20,7 @@ use itoa::Buffer as ItoaBuffer;
 use zmij::Buffer as ZmijBuffer;
 
 use crate::{
-  acl_category::{CommandCategory, command_category_li},
+  acl::{AclCatFlags, command_category_li},
   command_bitmap::exec_bitmap_cmd,
   command_geo_hll::exec_geo_hll_cmd,
   command_hash::exec_hash_cmd,
@@ -174,9 +174,6 @@ pub(crate) fn is_read_only_cmd(name: &[u8], arg_li: &[Vec<u8>]) -> bool {
       .first()
       .is_some_and(|sub| sub.eq_ignore_ascii_case(b"GET"));
   }
-  if name.eq_ignore_ascii_case(b"ZLEXCOUNT") || name.eq_ignore_ascii_case(b"TIME") {
-    return true;
-  }
   if JSON_READ_CMD_LI
     .iter()
     .any(|cmd| name.eq_ignore_ascii_case(cmd))
@@ -186,10 +183,10 @@ pub(crate) fn is_read_only_cmd(name: &[u8], arg_li: &[Vec<u8>]) -> bool {
   {
     return true;
   }
-  let category_li = command_category_li(name);
+  let category_li = command_category_li(name, None);
   !category_li.is_empty()
-    && !category_li.contains(CommandCategory::Write)
-    && !category_li.contains(CommandCategory::Dangerous)
+    && !category_li.contains(AclCatFlags::WRITE)
+    && !category_li.contains(AclCatFlags::DANGEROUS)
 }
 
 /// Opens the cached store of one command, writing any open error.

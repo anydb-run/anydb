@@ -23,7 +23,7 @@ use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  acl_host::key_glob_match,
+  acl::key_glob_match,
   cdc_handle::ValkeyCdcHandle,
   error::Result,
   pubsub::{PubSubPush, PubSubSub, SubKind},
@@ -590,6 +590,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       lua: Rc::clone(&self.lua),
       acl_dirty: Rc::clone(&self.acl_dirty),
       acl_resync_gen: Rc::clone(&self.acl_resync_gen),
+      auth: Rc::clone(&self.auth),
       node_id: self.node_id(),
       core_id: self.core_id(),
     }

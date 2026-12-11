@@ -10,7 +10,7 @@ use anydb_valkey_proto::{
 };
 use hio_buf::LocalBufMut;
 
-use crate::{error::Result, session::ValkeySession};
+use crate::{acl::DenyReason, error::Result, session::ValkeySession};
 
 /// Verdict of the pre-dispatch authentication and ACL gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +28,7 @@ pub(crate) fn access(
   session: &ValkeySession,
   name: &[u8],
   sub: Option<&[u8]>,
+  first_arg: Option<&[u8]>,
   core: Option<&CoreCmd<'_>>,
 ) -> Access {
   let auth_cmd = name.eq_ignore_ascii_case(b"AUTH");
@@ -43,7 +44,10 @@ pub(crate) fn access(
   if auth_cmd || name.eq_ignore_ascii_case(b"HELLO") {
     return Access::Allow;
   }
-  if session.policy.allows_command_sub(name, sub) {
+  if session
+    .policy
+    .allows_command_invocation(name, sub, first_arg)
+  {
     Access::Allow
   } else {
     Access::NoPerm
@@ -73,6 +77,34 @@ pub(crate) fn put_noperm_reply(out: &mut LocalBufMut, name: &[u8]) -> Result<()>
   msg.extend_from_slice(b"' command");
   put_noperm(out, &msg)?;
   Ok(())
+}
+
+/// Writes the RESP denial of one ACL-evaluated command invocation.
+pub(crate) fn put_deny_reply(out: &mut LocalBufMut, name: &[u8], reason: DenyReason) -> Result<()> {
+  match reason {
+    DenyReason::Command => put_noperm_reply(out, name),
+    DenyReason::Key => {
+      put_noperm(
+        out,
+        b"this user has no permissions to access one of the keys used as arguments",
+      )?;
+      Ok(())
+    }
+    DenyReason::Channel => {
+      put_noperm(
+        out,
+        b"this user has no permissions to access one of the channels used as arguments",
+      )?;
+      Ok(())
+    }
+    DenyReason::Db => {
+      put_noperm(
+        out,
+        b"this user has no permissions to access one of the databases used as arguments",
+      )?;
+      Ok(())
+    }
+  }
 }
 
 /// Writes the RESP error of one malformed core command.

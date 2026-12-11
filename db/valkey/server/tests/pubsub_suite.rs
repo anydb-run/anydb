@@ -121,7 +121,7 @@ fn pubsub_introspection_reports_local_state() {
 
 #[test]
 fn channel_acl_blocks_subscribe_and_publish() {
-  let server = support::snapshot::server_from(support::snapshot::auth(&["~allowed:*"]));
+  let server = support::snapshot::server_from(support::snapshot::auth(&["&allowed:*"]));
   let mut sub = session(9);
   let (out, _) = run(&server, &mut sub, &["AUTH", "alice@acme", "secret"]);
   assert_eq!(out, b"+OK\r\n");

@@ -1,20 +1,20 @@
 //! Administration and introspection commands: `ACL`, `CLIENT`, `COMMAND`, `INFO`.
 
-use core::{fmt::Write, str::from_utf8};
+use core::str::from_utf8;
 
-use anydb_base::{AuthCredential, DatabaseId};
+use anydb_base::DatabaseId;
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   COMMAND_SPEC_TABLE, CmdArg, CmdFlags, CommandArg, CommandSpec, InfoArg, KeyBeginSearch, KeyFind,
   RespFrame, SubArg, command_spec, encode, put_array_len, put_bulk, put_err_msg, put_integer,
-  put_map_len, put_noauth, put_ok,
+  put_map_len, put_ok,
 };
 use hio::RemoteWake;
 use hio_buf::LocalBufMut;
 use hipstr::LocalHipStr;
 
 use crate::{
-  acl_category::CommandCategory,
+  acl::AclCatFlags,
   command::{SERVER_VERSION, SessionControl},
   error::Result,
   login_reply::{clamp_i64, put_str},
@@ -24,161 +24,6 @@ use crate::{
 };
 
 impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
-  /// Serves `ACL SETUSER|DELUSER|LIST|WHOAMI|CAT`.
-  pub(crate) async fn cmd_acl(
-    &self,
-    session: &mut ValkeySession,
-    arg: SubArg<'_>,
-    out: &mut LocalBufMut,
-  ) -> Result<SessionControl> {
-    let Some(identity) = session.identity.as_ref() else {
-      put_noauth(out)?;
-      return Ok(SessionControl::Continue);
-    };
-    let tenant_id = identity.tenant_id;
-    let tenant_name = identity.tenant_name.as_str();
-    if arg.sub.eq_ignore_ascii_case(b"WHOAMI") {
-      put_bulk(out, Some(identity.role_name.as_str().as_bytes()))?;
-    } else if arg.sub.eq_ignore_ascii_case(b"LIST") {
-      if let Err(err) = self.sync_acl_if_dirty(tenant_id, tenant_name, false).await {
-        put_err_msg(out, err.to_string().as_bytes())?;
-        return Ok(SessionControl::Continue);
-      }
-      let record_li = match self.auth().user_li(tenant_name) {
-        Ok(record_li) => record_li,
-        Err(err) => {
-          put_err_msg(out, err.to_string().as_bytes())?;
-          return Ok(SessionControl::Continue);
-        }
-      };
-      put_array_len(out, Some(record_li.len()))?;
-      for record in record_li {
-        let line = record.policy.render(record.name.as_str(), record.enabled);
-        put_bulk(out, Some(line.as_bytes()))?;
-      }
-    } else if arg.sub.eq_ignore_ascii_case(b"GETUSER") {
-      if let Err(err) = self.sync_acl_if_dirty(tenant_id, tenant_name, false).await {
-        put_err_msg(out, err.to_string().as_bytes())?;
-        return Ok(SessionControl::Continue);
-      }
-      let Some(name) = arg.arg_li.first() else {
-        put_err_msg(out, b"wrong number of arguments")?;
-        return Ok(SessionControl::Continue);
-      };
-      let Ok(name) = from_utf8(name.as_bytes()) else {
-        put_err_msg(out, b"invalid user name")?;
-        return Ok(SessionControl::Continue);
-      };
-      let record = match self.auth().get_user(tenant_name, name) {
-        Ok(record) => record,
-        Err(err) => {
-          put_err_msg(out, err.to_string().as_bytes())?;
-          return Ok(SessionControl::Continue);
-        }
-      };
-      let Some(record) = record else {
-        encode(&RespFrame::Null, session.version, out)?;
-        return Ok(SessionControl::Continue);
-      };
-      let mut flag_li = vec![if record.enabled { "on" } else { "off" }];
-      let mut pass_li = Vec::new();
-      match &record.credential {
-        Some(AuthCredential::None) => flag_li.push("nopass"),
-        Some(AuthCredential::ValkeySha256(digest)) => pass_li.push(hex_sha256(digest)),
-        _ => {}
-      }
-      let key_li = record.policy.key_pattern_li();
-      let cmd_rules = record.policy.command_rules_str();
-      put_map_len(out, session.version, Some(6))?;
-      put_str(out, "flags")?;
-      put_array_len(out, Some(flag_li.len()))?;
-      for flag in flag_li {
-        put_bulk(out, Some(flag.as_bytes()))?;
-      }
-      put_str(out, "passwords")?;
-      put_array_len(out, Some(pass_li.len()))?;
-      for pass in pass_li {
-        put_bulk(out, Some(pass.as_bytes()))?;
-      }
-      put_str(out, "commands")?;
-      put_bulk(out, Some(cmd_rules.as_bytes()))?;
-      put_str(out, "keys")?;
-      put_array_len(out, Some(key_li.len()))?;
-      for pattern in key_li {
-        put_bulk(out, Some(pattern.as_bytes()))?;
-      }
-      let channel_li = record.policy.channel_pattern_li();
-      put_str(out, "channels")?;
-      put_array_len(out, Some(channel_li.len()))?;
-      for pattern in channel_li {
-        put_bulk(out, Some(pattern.as_bytes()))?;
-      }
-      put_str(out, "selectors")?;
-      put_array_len(out, Some(0))?;
-    } else if arg.sub.eq_ignore_ascii_case(b"CAT") {
-      match arg.arg_li.first() {
-        Some(category_arg) => {
-          let Some(category) = CommandCategory::from_name(category_arg.as_bytes()) else {
-            put_err_msg(out, b"unknown command category")?;
-            return Ok(SessionControl::Continue);
-          };
-          let command_li = category.command_li();
-          put_array_len(out, Some(command_li.len()))?;
-          for command in command_li {
-            put_bulk(out, Some(command.as_bytes()))?;
-          }
-        }
-        None => {
-          put_array_len(out, Some(CommandCategory::ALL.len()))?;
-          for category in CommandCategory::ALL {
-            put_bulk(out, Some(category.name().as_bytes()))?;
-          }
-        }
-      }
-    } else if arg.sub.eq_ignore_ascii_case(b"SETUSER") {
-      let Some(name) = arg.arg_li.first() else {
-        put_err_msg(out, b"wrong number of arguments")?;
-        return Ok(SessionControl::Continue);
-      };
-      let Some(name) = protocol_text(name.as_bytes(), CLIENT_NAME_MAX_BYTE) else {
-        put_err_msg(out, b"invalid user name")?;
-        return Ok(SessionControl::Continue);
-      };
-      let clause_li: Vec<Vec<u8>> = arg
-        .arg_li
-        .iter()
-        .skip(1)
-        .map(|clause| clause.as_bytes().to_vec())
-        .collect();
-      if let Err(err) = self
-        .apply_acl_set_user(tenant_id, tenant_name, name, &clause_li)
-        .await
-      {
-        put_err_msg(out, err.to_string().as_bytes())?;
-      } else {
-        let is_self = session
-          .identity
-          .as_ref()
-          .is_some_and(|identity| identity.role_name.as_str() == name);
-        if is_self && let Some(record) = self.auth().user(tenant_name, name) {
-          session.policy = record.policy;
-        }
-        put_ok(out)?;
-      }
-    } else if arg.sub.eq_ignore_ascii_case(b"DELUSER") {
-      match self
-        .apply_acl_del_user_li(tenant_id, tenant_name, arg.arg_li)
-        .await
-      {
-        Ok(removed) => put_integer(out, clamp_i64(removed))?,
-        Err(err) => put_err_msg(out, err.to_string().as_bytes())?,
-      }
-    } else {
-      put_err_msg(out, b"unknown ACL subcommand")?;
-    }
-    Ok(SessionControl::Continue)
-  }
-
   /// Serves `CLIENT SETNAME|GETNAME|ID|LIST|KILL`.
   pub(crate) async fn cmd_client(
     &self,
@@ -424,10 +269,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
 
 /// ACL group of one catalogue command, used by `COMMAND DOCS`.
 fn command_group(spec: &CommandSpec) -> &'static str {
-  CommandCategory::ALL
-    .into_iter()
-    .find(|category| spec.acl_cat.contains(category.acl_flag()))
-    .map_or("generic", CommandCategory::name)
+  AclCatFlags::CATEGORY_LI
+    .iter()
+    .find(|(_, flag)| spec.acl_cat.contains(*flag))
+    .map_or("generic", |(name, _)| *name)
 }
 
 /// Every top-level command of the static catalogue.
@@ -573,15 +418,6 @@ fn client_kill_target<'a>(arg_li: &'a [CmdArg<'a>]) -> Option<KillTarget<'a>> {
   } else {
     user_target.map(|user| KillTarget::User { user, skip_me })
   }
-}
-
-/// Formats one 32-byte SHA-256 digest as lowercase hex.
-fn hex_sha256(digest: &[u8; 32]) -> String {
-  let mut hex = String::with_capacity(64);
-  for byte in digest {
-    let _ = write!(hex, "{byte:02x}");
-  }
-  hex
 }
 
 /// Parses a strict decimal `u64`.

@@ -448,9 +448,12 @@ fn meta_codec_rejects_corrupt_trailing_and_max_tenant() {
     tenant_name: LocalHipStr::from("default"),
     name: LocalHipStr::from("scram"),
     enabled: true,
-    policy: AclPolicy::default(),
-    credential: Some(AuthCredential::ScramSha256(vec![1, 2, 3])),
+    nopass: false,
     pass_reset: false,
+    verifier_li: vec![AuthCredential::ScramSha256(vec![1, 2, 3])],
+    role_id: RoleId::new(1),
+    role_name_li: Vec::new(),
+    policy: AclPolicy::default(),
   };
   assert!(encode_acl_user(TenantId::new(1), &bad_rec).is_err());
 
@@ -461,9 +464,12 @@ fn meta_codec_rejects_corrupt_trailing_and_max_tenant() {
     tenant_name: LocalHipStr::from("default"),
     name: LocalHipStr::from("u"),
     enabled: true,
-    policy,
-    credential: Some(AuthCredential::ValkeySha256(sha256(b"pw"))),
+    nopass: false,
     pass_reset: false,
+    verifier_li: vec![AuthCredential::ValkeySha256(sha256(b"pw"))],
+    role_id: RoleId::new(1),
+    role_name_li: Vec::new(),
+    policy,
   };
   let encoded = encode_acl_user(TenantId::new(1), &rec).expect("encode acl");
   let decoded = decode_acl_user(TenantId::new(1), "default", "u", &encoded).expect("decode acl");

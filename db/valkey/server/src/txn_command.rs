@@ -11,8 +11,8 @@ use core::mem::take;
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
-  CmdArgList, CoreCmd, Error as ProtoError, RespVersion, SelectDb, put_array_len, put_err_code,
-  put_err_msg, put_null, put_ok, put_queued, put_simple,
+  CmdArg, CmdArgList, CoreCmd, Error as ProtoError, RespVersion, SelectDb, put_array_len,
+  put_err_code, put_err_msg, put_null, put_ok, put_queued, put_simple,
 };
 use anydb_valkey_store::DbMapEntry;
 use hio::RemoteWake;
@@ -20,9 +20,9 @@ use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
 
 use crate::{
-  acl_category::{CommandCategory, command_category_li},
+  acl::{AclCatFlags, DenyReason, command_category_li},
   command::{Parsed, SessionControl, is_db_independent_cmd, put_select_parse_error},
-  command_acl::{put_noperm_reply, put_parse_error, sanitize_reply_text},
+  command_acl::{put_deny_reply, put_noperm_reply, put_parse_error, sanitize_reply_text},
   error::Result,
   key_meta::keys_allowed,
   pubsub_command::{channel_allowed, put_channel_noperm},
@@ -49,7 +49,12 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       }
       return Ok(SessionControl::Continue);
     }
-    if command_category_li(name).is_empty() {
+    let sub = match &core {
+      Ok(CoreCmd::Acl(arg)) | Ok(CoreCmd::Client(arg)) => Some(arg.sub),
+      Ok(CoreCmd::Command(arg)) => arg.sub,
+      _ => None,
+    };
+    if command_category_li(name, sub).is_empty() {
       session.txn.dirty = true;
       put_err_msg(out, b"unknown command")?;
       return Ok(SessionControl::Continue);
@@ -64,9 +69,24 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_parse_error(out, name, &ProtoError::Arity)?;
       return Ok(SessionControl::Continue);
     }
+    let target_db = session.transaction_db_id.unwrap_or(session.db_id);
+    if let Some(deny) = session
+      .policy
+      .check(name, sub, list.arg_li(), target_db.get())
+    {
+      session.txn.dirty = true;
+      let object = list
+        .arg_li()
+        .get(deny.arg_idx)
+        .map_or(name, CmdArg::as_bytes);
+      self.acl_log_record(session, deny.reason, object);
+      put_deny_reply(out, name, deny.reason)?;
+      return Ok(SessionControl::Continue);
+    }
     if !keys_allowed(&session.policy, name, list.arg_li()) {
       session.txn.dirty = true;
-      put_noperm_reply(out, name)?;
+      self.acl_log_record(session, DenyReason::Key, name);
+      put_deny_reply(out, name, DenyReason::Key)?;
       return Ok(SessionControl::Continue);
     }
     if !pubsub_channel_allowed(session, name, list) {
@@ -249,13 +269,14 @@ fn pubsub_channel_allowed(session: &ValkeySession, name: &[u8], list: &CmdArgLis
     return list
       .rest()
       .first()
-      .is_none_or(|channel| session.policy.allows_key(channel.as_bytes()));
+      .is_none_or(|channel| session.policy.allows_channel(channel.as_bytes()));
   }
   if name.eq_ignore_ascii_case(b"SUBSCRIBE")
     || name.eq_ignore_ascii_case(b"PSUBSCRIBE")
     || name.eq_ignore_ascii_case(b"SSUBSCRIBE")
   {
-    return !list.rest().is_empty() && channel_allowed(&session.policy, list.rest());
+    let is_pattern = name.eq_ignore_ascii_case(b"PSUBSCRIBE");
+    return !list.rest().is_empty() && channel_allowed(&session.policy, list.rest(), is_pattern);
   }
   true
 }
@@ -283,7 +304,7 @@ fn put_no_multi_error(out: &mut LocalBufMut, name: &[u8]) -> Result<()> {
 
 /// Whether one known command carries a plausible argument count.
 fn arity_ok(name: &[u8], len: usize) -> bool {
-  let category_li = command_category_li(name);
+  let category_li = command_category_li(name, None);
   if name.eq_ignore_ascii_case(b"ECHO") {
     return len == 2;
   }
@@ -313,9 +334,9 @@ fn arity_ok(name: &[u8], len: usize) -> bool {
   {
     return len == 1;
   }
-  if category_li.contains(CommandCategory::Read)
-    || category_li.contains(CommandCategory::Write)
-    || category_li.contains(CommandCategory::KeySpace)
+  if category_li.contains(AclCatFlags::READ)
+    || category_li.contains(AclCatFlags::WRITE)
+    || category_li.contains(AclCatFlags::KEYSPACE)
   {
     return len >= 2;
   }

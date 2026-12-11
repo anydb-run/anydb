@@ -17,7 +17,7 @@ use anydb_valkey_store::Error as StoreError;
 use hio::{RemoteWake, sync::AbortToken};
 
 use crate::{
-  acl::AclPolicy,
+  acl::{AclPolicy, command_has_sub},
   command::{DB_EPOCH_RETRY, is_db_independent_cmd},
   command_store::{exec_data_cmd, is_read_only_cmd},
   error::Error as SrvError,
@@ -117,19 +117,20 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
     for arg in &raw_arg_li {
       full_li.push(CmdArg::Borrowed(arg.as_slice()));
     }
-    if !self.policy.allows_command(&cmd_upper) || !keys_allowed(self.policy, &cmd_upper, &full_li) {
-      return lua_cmd_err(
-        is_pcall,
-        b"NOPERM this user has no permissions to run this command or access this key",
-      );
-    }
-    if !is_db_independent_cmd(&cmd_upper)
-      && (!self.policy.allows_db(self.db_id.get())
-        || (cmd_upper.eq_ignore_ascii_case(b"FLUSHALL") && !self.policy.allows_all_dbs()))
+    let sub = if command_has_sub(&cmd_upper) {
+      full_li.get(1).map(CmdArg::as_bytes)
+    } else {
+      None
+    };
+    if self
+      .policy
+      .check(&cmd_upper, sub, &full_li, self.db_id.get())
+      .is_some()
+      || !keys_allowed(self.policy, &cmd_upper, &full_li)
     {
       return lua_cmd_err(
         is_pcall,
-        b"NOPERM this user has no permissions to access this database",
+        b"NOPERM this user has no permissions to run this command or access this key",
       );
     }
     // A Lua write on a non-zero database has to register the identity map row

@@ -1,21 +1,19 @@
 //! Zero-copy headers and bounds-checked codecs for Valkey HA metadata keys and payloads.
 
-use core::{mem::size_of, str::from_utf8};
+use core::mem::size_of;
 
-use anydb_base::{AuthCredential, EngineKind, RoleId, TenantId, WireReader, WireWriter};
-use anydb_tenant::AclRecord;
+use anydb_base::{AuthCredential, RoleId, TenantId, WireReader, WireWriter};
 use anydb_valkey_store::{
   SHA1_LEN, SYS_VALKEY_FUNC_END, SYS_VALKEY_SCRIPT_END, func_key, func_prefix, script_key,
 };
 use hipstr::LocalHipStr;
 use zerocopy::{
-  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
-  byteorder::big_endian::{U32, U64},
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
 };
 
 use crate::{
   acl::AclPolicy,
-  auth::AclUserRecord,
+  auth::{AclRoleRecord, AclUserRecord},
   error::{Error, Result},
 };
 
@@ -42,12 +40,15 @@ pub const CANCEL_TAIL_LEN: usize = 16;
 const ACL_ENC_VERSION: u8 = 1;
 const FLAG_ENABLED: u8 = 1 << 0;
 const FLAG_PASS_RESET: u8 = 1 << 1;
-const FLAG_KNOWN_MASK: u8 = FLAG_ENABLED | FLAG_PASS_RESET;
+const FLAG_NOPASS: u8 = 1 << 2;
+const FLAG_KNOWN_MASK: u8 = FLAG_ENABLED | FLAG_PASS_RESET | FLAG_NOPASS;
 
 const CRED_NONE: u8 = 0;
 const CRED_AUTH_NONE: u8 = 1;
 const CRED_SHA256: u8 = 2;
+const CRED_LIST: u8 = 3;
 const SHA256_LEN: usize = 32;
+const ACL_ROLE_HEAD_LEN: usize = 2;
 
 /// Fixed big-endian metadata epoch value.
 #[repr(C)]
@@ -65,21 +66,11 @@ struct AclUserHead {
   cred_tag: u8,
 }
 
-/// Fixed binary header preceding one ACL rule pattern inside a payload.
-#[repr(C)]
-#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-struct AclRuleHead {
-  flag: U64,
-  pat_len: U32,
-}
-
 const EPOCH_VAL_LEN: usize = size_of::<EpochVal>();
 const ACL_USER_HEAD_LEN: usize = size_of::<AclUserHead>();
-const ACL_RULE_HEAD_LEN: usize = size_of::<AclRuleHead>();
 
 const _: () = assert!(EPOCH_VAL_LEN == 8);
 const _: () = assert!(ACL_USER_HEAD_LEN == 3);
-const _: () = assert!(ACL_RULE_HEAD_LEN == 12);
 
 /// Half-open CDC range covering every tenant database map row.
 #[must_use]
@@ -345,20 +336,14 @@ pub fn decode_epoch(raw: Option<&[u8]>) -> Result<u64> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Protocol`] when the credential variant is unsupported or rule lengths overflow `u32`.
-pub fn encode_acl_user(tenant_id: TenantId, record: &AclUserRecord) -> Result<Vec<u8>> {
-  let rule_cred = record.credential.as_ref().unwrap_or(&AuthCredential::None);
-  let rule_li = record
-    .policy
-    .record_li(tenant_id, RoleId::new(1), rule_cred);
-  let cred_tag = match &record.credential {
-    None => CRED_NONE,
-    Some(AuthCredential::None) => CRED_AUTH_NONE,
-    Some(AuthCredential::ValkeySha256(_)) => CRED_SHA256,
-    Some(_) => return Err(Error::Protocol("unsupported valkey ACL credential")),
-  };
-  let rule_cnt =
-    u32::try_from(rule_li.len()).map_err(|_| Error::Protocol("valkey ACL rule count overflow"))?;
+/// Returns [`Error::Protocol`] when the credential variant is unsupported or a
+/// length overflows `u32`.
+pub fn encode_acl_user(_tenant_id: TenantId, record: &AclUserRecord) -> Result<Vec<u8>> {
+  for verifier in &record.verifier_li {
+    if matches!(verifier, AuthCredential::ScramSha256(_)) {
+      return Err(Error::Protocol("unsupported valkey ACL credential"));
+    }
+  }
   let mut flag_bits = 0_u8;
   if record.enabled {
     flag_bits |= FLAG_ENABLED;
@@ -366,27 +351,52 @@ pub fn encode_acl_user(tenant_id: TenantId, record: &AclUserRecord) -> Result<Ve
   if record.pass_reset {
     flag_bits |= FLAG_PASS_RESET;
   }
+  if record.nopass {
+    flag_bits |= FLAG_NOPASS;
+  }
+  let cred_tag = if record.verifier_li.is_empty() {
+    CRED_NONE
+  } else {
+    CRED_LIST
+  };
   let head = AclUserHead {
     version: ACL_ENC_VERSION,
     flag_bits,
     cred_tag,
   };
-  let mut writer = WireWriter::with_capacity(64 + rule_li.len() * 16);
+  let mut writer = WireWriter::with_capacity(128);
   writer.buf.extend_from_slice(head.as_bytes());
-  if let Some(AuthCredential::ValkeySha256(digest)) = &record.credential {
-    writer.buf.extend_from_slice(digest);
+  if cred_tag == CRED_LIST {
+    writer.u32(
+      u32::try_from(record.verifier_li.len())
+        .map_err(|_| Error::Protocol("valkey ACL verifier count overflow"))?,
+    );
+    for verifier in &record.verifier_li {
+      match verifier {
+        AuthCredential::None => writer.u8(CRED_AUTH_NONE),
+        AuthCredential::ValkeySha256(digest) => {
+          writer.u8(CRED_SHA256);
+          writer.buf.extend_from_slice(digest);
+        }
+        _ => return Err(Error::Protocol("unsupported valkey ACL credential")),
+      }
+    }
   }
-  writer.u32(rule_cnt);
-  for rule in rule_li {
-    let pat = rule.pattern.as_bytes();
-    let pat_len =
-      u32::try_from(pat.len()).map_err(|_| Error::Protocol("valkey ACL pattern too long"))?;
-    let rule_head = AclRuleHead {
-      flag: U64::new(rule.flag),
-      pat_len: U32::new(pat_len),
-    };
-    writer.buf.extend_from_slice(rule_head.as_bytes());
-    writer.buf.extend_from_slice(pat);
+  writer.u64(record.role_id.get());
+  writer.u32(
+    u32::try_from(record.role_name_li.len())
+      .map_err(|_| Error::Protocol("valkey ACL role count overflow"))?,
+  );
+  for role in &record.role_name_li {
+    writer.text(role.as_str())?;
+  }
+  let clause_li = policy_clause_text_li(&record.policy);
+  writer.u32(
+    u32::try_from(clause_li.len())
+      .map_err(|_| Error::Protocol("valkey ACL clause count overflow"))?,
+  );
+  for clause in &clause_li {
+    writer.text(clause)?;
   }
   Ok(writer.buf)
 }
@@ -395,10 +405,10 @@ pub fn encode_acl_user(tenant_id: TenantId, record: &AclUserRecord) -> Result<Ve
 ///
 /// # Errors
 ///
-/// Returns [`Error::Protocol`] on truncated buffers, unknown versions/tags,
-/// invalid UTF-8/clauses, or trailing unparsed bytes.
+/// Returns [`Error::Protocol`] on truncated buffers, unknown versions or tags,
+/// invalid clauses, or trailing unparsed bytes.
 pub fn decode_acl_user(
-  tenant_id: TenantId,
+  _tenant_id: TenantId,
   tenant_name: &str,
   name: &str,
   raw: &[u8],
@@ -409,61 +419,152 @@ pub fn decode_acl_user(
     return Err(Error::Protocol("unsupported valkey ACL user header"));
   }
   let mut reader = WireReader::new(rest);
-  let credential = match head.cred_tag {
-    CRED_NONE => None,
-    CRED_AUTH_NONE => Some(AuthCredential::None),
-    CRED_SHA256 => {
-      let digest_slice = reader
-        .take(SHA256_LEN)
-        .map_err(|_| Error::Protocol("truncated valkey ACL sha256 digest"))?;
-      let mut digest = [0_u8; SHA256_LEN];
-      digest.copy_from_slice(digest_slice);
-      Some(AuthCredential::ValkeySha256(digest))
-    }
-    _ => return Err(Error::Protocol("unknown valkey ACL credential tag")),
-  };
-  let cnt_u32 = reader
-    .u32()
-    .map_err(|_| Error::Protocol("truncated valkey ACL rule count"))?;
-  let cnt = usize::try_from(cnt_u32).map_err(|_| Error::Protocol("valkey ACL count overflow"))?;
-  if cnt > reader.remaining() / ACL_RULE_HEAD_LEN {
-    return Err(Error::Protocol("corrupt valkey ACL rule count"));
-  }
-  let mut rule_li = Vec::with_capacity(cnt.min(256));
-  let rule_cred = credential.as_ref().unwrap_or(&AuthCredential::None);
-  for _ in 0..cnt {
-    let head_slice = reader
-      .take(ACL_RULE_HEAD_LEN)
-      .map_err(|_| Error::Protocol("truncated valkey ACL rule header"))?;
-    let rule_head = AclRuleHead::ref_from_bytes(head_slice)
-      .map_err(|_| Error::Protocol("corrupt valkey ACL rule header"))?;
-    let pat_len = usize::try_from(rule_head.pat_len.get())
-      .map_err(|_| Error::Protocol("valkey ACL pattern length overflow"))?;
-    let pat_slice = reader
-      .take(pat_len)
-      .map_err(|_| Error::Protocol("truncated valkey ACL rule pattern"))?;
-    let pattern = from_utf8(pat_slice)
-      .map_err(|_| Error::Protocol("invalid utf8 in valkey ACL pattern"))?
-      .to_owned();
-    rule_li.push(AclRecord {
-      tenant_id,
-      engine: EngineKind::Valkey,
-      role_id: RoleId::new(1),
-      pattern: LocalHipStr::from(pattern),
-      flag: rule_head.flag.get(),
-      credential: rule_cred.clone(),
-    });
-  }
+  let verifier_li = decode_verifier_li(&mut reader, head.cred_tag)?;
+  let role_id = RoleId::new(
+    reader
+      .u64()
+      .map_err(|_| Error::Protocol("corrupt valkey ACL role id"))?,
+  );
+  let role_name_li = read_text_li(&mut reader, "valkey ACL role count")?
+    .into_iter()
+    .map(LocalHipStr::from)
+    .collect();
+  let clause_li = read_text_li(&mut reader, "valkey ACL clause count")?;
   if !reader.is_empty() {
     return Err(Error::Protocol("trailing bytes in valkey ACL record"));
   }
-  let policy = AclPolicy::try_from_record_li(&rule_li)?;
+  let mut policy = AclPolicy::default();
+  for clause in clause_li {
+    policy.apply_clause_text(clause.as_bytes())?;
+  }
   Ok(AclUserRecord {
     tenant_name: LocalHipStr::from(tenant_name.to_owned()),
     name: LocalHipStr::from(name.to_owned()),
     enabled: (head.flag_bits & FLAG_ENABLED) != 0,
-    policy,
-    credential,
+    nopass: (head.flag_bits & FLAG_NOPASS) != 0,
     pass_reset: (head.flag_bits & FLAG_PASS_RESET) != 0,
+    verifier_li,
+    role_id,
+    role_name_li,
+    policy,
   })
+}
+
+/// Encodes one RBAC role document payload.
+///
+/// # Errors
+///
+/// Returns [`Error::Protocol`] when a clause length overflows `u32`.
+pub(crate) fn encode_acl_role(record: &AclRoleRecord) -> Result<Vec<u8>> {
+  let mut writer = WireWriter::with_capacity(128);
+  writer.u8(ACL_ENC_VERSION);
+  writer.u8(0);
+  let clause_li = policy_clause_text_li(&record.policy);
+  writer.u32(
+    u32::try_from(clause_li.len())
+      .map_err(|_| Error::Protocol("valkey ACL clause count overflow"))?,
+  );
+  for clause in &clause_li {
+    writer.text(clause)?;
+  }
+  Ok(writer.buf)
+}
+
+/// Decodes one RBAC role document payload.
+///
+/// # Errors
+///
+/// Returns [`Error::Protocol`] on a truncated or unrecognized payload.
+pub(crate) fn decode_acl_role(tenant_name: &str, name: &str, raw: &[u8]) -> Result<AclRoleRecord> {
+  let (head, rest) = raw
+    .split_at_checked(ACL_ROLE_HEAD_LEN)
+    .ok_or(Error::Protocol("corrupt valkey ACL role header"))?;
+  if head.first() != Some(&ACL_ENC_VERSION) {
+    return Err(Error::Protocol("unsupported valkey ACL role header"));
+  }
+  let mut reader = WireReader::new(rest);
+  let clause_li = read_text_li(&mut reader, "valkey ACL role clause count")?;
+  if !reader.is_empty() {
+    return Err(Error::Protocol("trailing bytes in valkey ACL role"));
+  }
+  let mut policy = AclPolicy::restrictive();
+  for clause in clause_li {
+    policy.apply_clause_text(clause.as_bytes())?;
+  }
+  Ok(AclRoleRecord {
+    tenant_name: LocalHipStr::from(tenant_name.to_owned()),
+    name: LocalHipStr::from(name.to_owned()),
+    policy,
+  })
+}
+
+/// Encoded ACL clauses that recreate one policy, root selector first.
+fn policy_clause_text_li(policy: &AclPolicy) -> Vec<String> {
+  let mut clause_li = Vec::new();
+  if let Some(root) = policy.root() {
+    clause_li.push(root.render());
+  }
+  for extra in policy.extra_selector_text_li() {
+    clause_li.push(format!("({extra})"));
+  }
+  clause_li.extend(policy.host_clause_li());
+  clause_li
+}
+
+/// Decodes one verifier list from its header tag.
+fn decode_verifier_li(reader: &mut WireReader<'_>, cred_tag: u8) -> Result<Vec<AuthCredential>> {
+  match cred_tag {
+    CRED_NONE => Ok(Vec::new()),
+    CRED_AUTH_NONE => Ok(vec![AuthCredential::None]),
+    CRED_SHA256 => Ok(vec![AuthCredential::ValkeySha256(read_digest(reader)?)]),
+    CRED_LIST => {
+      let cnt = usize::try_from(
+        reader
+          .u32()
+          .map_err(|_| Error::Protocol("corrupt valkey ACL verifier count"))?,
+      )
+      .map_err(|_| Error::Protocol("valkey ACL verifier count overflow"))?;
+      if cnt > reader.remaining() {
+        return Err(Error::Protocol("corrupt valkey ACL verifier count"));
+      }
+      let mut verifier_li = Vec::with_capacity(cnt);
+      for _ in 0..cnt {
+        let tag = reader
+          .u8()
+          .map_err(|_| Error::Protocol("truncated valkey ACL verifier tag"))?;
+        verifier_li.push(match tag {
+          CRED_AUTH_NONE => AuthCredential::None,
+          CRED_SHA256 => AuthCredential::ValkeySha256(read_digest(reader)?),
+          _ => return Err(Error::Protocol("unknown valkey ACL credential tag")),
+        });
+      }
+      Ok(verifier_li)
+    }
+    _ => Err(Error::Protocol("unknown valkey ACL credential tag")),
+  }
+}
+
+/// Reads one 32-byte SHA-256 digest.
+fn read_digest(reader: &mut WireReader<'_>) -> Result<[u8; SHA256_LEN]> {
+  let raw = reader
+    .take(SHA256_LEN)
+    .map_err(|_| Error::Protocol("truncated valkey ACL sha256 digest"))?;
+  let mut digest = [0_u8; SHA256_LEN];
+  digest.copy_from_slice(raw);
+  Ok(digest)
+}
+
+/// Reads one length-prefixed UTF-8 string list.
+fn read_text_li(reader: &mut WireReader<'_>, label: &'static str) -> Result<Vec<String>> {
+  let cnt = usize::try_from(reader.u32().map_err(|_| Error::Protocol(label))?)
+    .map_err(|_| Error::Protocol(label))?;
+  if cnt > reader.remaining() {
+    return Err(Error::Protocol(label));
+  }
+  let mut text_li = Vec::with_capacity(cnt);
+  for _ in 0..cnt {
+    let text = reader.str_ref().map_err(|_| Error::Protocol(label))?;
+    text_li.push(text.to_owned());
+  }
+  Ok(text_li)
 }

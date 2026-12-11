@@ -268,7 +268,7 @@ fn reset_with_extra_arguments_marks_the_transaction_dirty() {
 
 #[test]
 fn acl_denied_queued_channel_uses_the_channel_error() {
-  let server = support::snapshot::server_from(auth(&["~allowed:*"]));
+  let server = support::snapshot::server_from(auth(&["&allowed:*"]));
   let mut session = session(40);
   run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
   run(&server, &mut session, &["MULTI"]);

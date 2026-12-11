@@ -6,9 +6,7 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, Error as BaseError, KeyspaceId, TenantId, TimeoutBudget,
-};
+use anydb_base::{DatabaseId, EngineKind, Error as BaseError, KeyspaceId, TenantId, TimeoutBudget};
 use anydb_engine_spi::{
   ConnLease, EngineAuthSpi, EngineLoginReq, IdleParkReq, RawConn, RunOutcome,
 };
@@ -29,6 +27,7 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
+  acl::{AclLog, DenyReason},
   auth::ValkeyAuthPlane,
   backend::{TenantLuaState, ValkeyBackend},
   bootstrap::seed_tenant_id,
@@ -62,7 +61,7 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
   /// Dialect a fresh connection starts in.
   version: RespVersion,
   /// Login resolver and connection-slot accounting.
-  auth: Rc<ValkeyAuthPlane<B>>,
+  pub(crate) auth: Rc<ValkeyAuthPlane<B>>,
   /// Reserved connection slot of every live driver identifier.
   pub(crate) guard: Rc<RefCell<HashMap<u64, ConnLease>>>,
   /// Per-connection cancel secret of every live driver identifier.
@@ -117,6 +116,8 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
   pub(crate) acl_resync_gen: Rc<Cell<u64>>,
   /// Last global ACL generation each tenant loaded from the control plane.
   pub(crate) acl_synced_gen: Rc<RefCell<HashMap<TenantId, u64>>>,
+  /// Bounded ACL denial log shared with `ACL LOG`.
+  pub(crate) acl_log: RefCell<AclLog>,
   /// Cluster node identifier stamped into usage slices.
   node_id: u64,
   /// Worker core index encoded into every wire connection identifier.
@@ -286,6 +287,7 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
       acl_dirty: Rc::new(RefCell::new(HashSet::new())),
       acl_resync_gen: Rc::new(Cell::new(0)),
       acl_synced_gen: Rc::new(RefCell::new(HashMap::new())),
+      acl_log: RefCell::new(AclLog::default()),
       node_id: 0,
       core_id: 0,
       total_conn: Cell::new(0),
@@ -397,6 +399,23 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   #[must_use]
   pub fn auth(&self) -> &ValkeyAuthPlane<B> {
     self.auth.as_ref()
+  }
+
+  /// Records one ACL denial in the bounded `ACL LOG` ring.
+  pub(crate) fn acl_log_record(&self, session: &ValkeySession, reason: DenyReason, object: &[u8]) {
+    let context = if session.in_multi {
+      "multi"
+    } else {
+      "toplevel"
+    };
+    let username = session
+      .identity
+      .as_ref()
+      .map_or("default", |identity| identity.role_name.as_str());
+    self
+      .acl_log
+      .borrow_mut()
+      .record(reason, context, object, username);
   }
   /// Deployment default tenant used when no routing hint is present.
   #[inline]
@@ -514,7 +533,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       conn.session.auth_required = true;
       return;
     };
-    if !matches!(&lookup.credential, AuthCredential::None) {
+    if !lookup.allows_implicit_login() {
       // A verifier-protected default user is never installed implicitly.
       conn.session.auth_required = true;
       return;

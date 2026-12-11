@@ -568,6 +568,7 @@ async fn client_kill_user_disconnects_live_peer() {
         b"db=9",
         b"+@all",
         b"-@dangerous",
+        b"+client|kill",
       ],
     )
     .await
@@ -641,6 +642,7 @@ async fn client_kill_user_self_skipme_no_reports_one() {
         b"db=10",
         b"+@all",
         b"-@dangerous",
+        b"+client|kill",
       ],
     )
     .await
@@ -715,6 +717,7 @@ async fn client_kill_user_wakes_a_parked_peer_without_a_new_command() {
         b"db=11",
         b"+@all",
         b"-@dangerous",
+        b"+client|kill",
       ],
     )
     .await
