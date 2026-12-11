@@ -3,7 +3,7 @@ use core::{cell::Cell, future::Future};
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  Error, ExpireCond, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyStore,
+  Error, ExpireCond, KeyValue, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyStore,
 };
 use hio::MockRuntime;
 
@@ -140,4 +140,86 @@ fn binary_keys_and_values_keep_every_byte() {
   block_on(store.rename(&key, b"moved")).unwrap();
   assert_eq!(block_on(store.get(b"moved")).unwrap(), Some(value));
   assert_eq!(block_on(store.get(&key)).unwrap(), None);
+}
+
+fn store_in(
+  cluster: &MockCluster,
+  keyspace: &ValkeyKeyspace,
+  db_id: DatabaseId,
+) -> ValkeyStore<MockTiKvClient> {
+  let client = MockTiKvClient::new(cluster.clone(), keyspace.codec().clone());
+  ValkeyStore::new(client, keyspace.clone(), tenant(), db_id)
+    .unwrap()
+    .with_clock(now_ms)
+}
+
+fn raw_value(cluster: &MockCluster, keyspace: &ValkeyKeyspace, logical: &[u8]) -> Option<Vec<u8>> {
+  cluster.get_value(&keyspace.pack(logical), cluster.tso_one())
+}
+
+#[test]
+fn copy_to_db_moves_inline_external_and_replaced_versions_atomically() {
+  use anydb_valkey_store::{GcTask, decode_meta, meta_key};
+
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let src_db = db();
+  let dst_db = DatabaseId::new(3);
+  let src = store_in(&cluster, &keyspace, src_db);
+  let dst = store_in(&cluster, &keyspace, dst_db);
+
+  block_on(src.set(b"inline", b"hello", SetCfg::default())).unwrap();
+  assert!(block_on(src.copy_to_db(b"inline", dst_db, b"inline", false)).unwrap());
+  assert_eq!(
+    block_on(dst.get(b"inline")).unwrap(),
+    Some(b"hello".to_vec())
+  );
+  assert_eq!(
+    block_on(src.get(b"inline")).unwrap(),
+    Some(b"hello".to_vec())
+  );
+
+  // A live destination is kept unless `replace` is requested.
+  block_on(src.set(b"other", b"other", SetCfg::default())).unwrap();
+  assert!(!block_on(src.copy_to_db(b"other", dst_db, b"inline", false)).unwrap());
+  assert_eq!(
+    block_on(dst.get(b"inline")).unwrap(),
+    Some(b"hello".to_vec())
+  );
+
+  // Replacing an external destination queues its old version for GC.
+  let big = vec![b'z'; STRING_CHUNK_BYTES + 16];
+  block_on(src.set(b"big", &big, SetCfg::default())).unwrap();
+  assert!(block_on(src.copy_to_db(b"big", dst_db, b"big", false)).unwrap());
+  let old =
+    decode_meta(&raw_value(&cluster, &keyspace, &meta_key(tenant(), dst_db, b"big")).unwrap())
+      .unwrap();
+  assert!(old.owns_external_rows());
+  block_on(src.set(b"big2", b"second", SetCfg::default())).unwrap();
+  assert!(block_on(src.copy_to_db(b"big2", dst_db, b"big", true)).unwrap());
+  assert_eq!(block_on(dst.get(b"big")).unwrap(), Some(b"second".to_vec()));
+  let task = GcTask::new(tenant(), dst_db, old.version, 0);
+  assert!(raw_value(&cluster, &keyspace, &task.key()).is_some());
+
+  // External hash fields are copied row by row into the destination version.
+  let pair_li: Vec<KeyValue> = (0..200)
+    .map(|idx| (format!("f{idx:03}").into_bytes(), b"value".to_vec()))
+    .collect();
+  block_on(src.hset(b"hash", &pair_li)).unwrap();
+  assert!(block_on(src.copy_to_db(b"hash", dst_db, b"hash", false)).unwrap());
+  assert_eq!(block_on(dst.hlen(b"hash")).unwrap(), 200);
+  assert_eq!(
+    block_on(dst.hget(b"hash", b"f199")).unwrap(),
+    Some(b"value".to_vec())
+  );
+
+  assert!(matches!(
+    block_on(src.copy_to_db(b"absent", dst_db, b"nowhere", false)),
+    Err(Error::NoSuchKey)
+  ));
+  assert!(matches!(
+    block_on(src.copy_to_db(b"inline", src_db, b"inline", false)),
+    Err(Error::BadOption)
+  ));
 }

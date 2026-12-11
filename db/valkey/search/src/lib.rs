@@ -55,8 +55,9 @@ pub use document::{Document, FieldValue};
 pub use engine::{CursorReply, IndexInfo, SearchEngine};
 pub use error::{Error, Result};
 pub use expr::{BinOp, Expr, FuncKind, UnOp};
+pub use hook::RawHashField;
 pub use index::SearchIndex;
-pub use key::{RowScope, ValkeySearchKey};
+pub use key::{RowScope, SEARCH_META_VERSION, ValkeySearchKey};
 pub use option::{Limit, NumericFilter, ReturnSpec, SearchOption, SortOrder, SortSpec};
 pub use param::{ParamBag, ParamValue};
 pub use query::{

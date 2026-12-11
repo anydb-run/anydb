@@ -7,7 +7,7 @@
 //! that replaces the destination, so a reader never observes a partial result.
 
 use anydb_kv::{KvClient, MutationEntry};
-use ihash::HashMap;
+use ihash::{HashMap, HashSet};
 
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore,
@@ -190,6 +190,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     for meta in other_li {
       if member_li.is_empty() {
         break;
+      }
+      if zset_is_inline(meta) {
+        // An inline sorted set owns no data rows, so probing its version would
+        // report every member missing. Decode the inline body once and keep the
+        // members it actually carries.
+        let live = zset_inline_decode(&meta.ext_header)?;
+        let live_set: HashSet<&[u8]> = live.iter().map(|item| item.member.as_slice()).collect();
+        member_li.retain(|member| live_set.contains(member.as_slice()));
+        continue;
       }
       let exists_li = self
         .zset_member_exists_li(view, meta.version, &member_li)

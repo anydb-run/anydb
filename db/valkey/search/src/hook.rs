@@ -4,7 +4,13 @@
 //! A missing row means no search index exists, so the hook returns without
 //! scanning records, parsing the payload or touching a single index. An
 //! unchanged generation reuses the cached index list of this engine.
+//!
+//! Each hook returns the names of every matched index that declares a vector
+//! field. The caller commits the transaction and then flushes exactly those
+//! indexes, so the pending HNSW merges of a second or third index are never
+//! missed.
 
+use core::{mem::size_of, str};
 use std::{collections::BTreeMap, rc::Rc};
 
 use anydb_base::TimeoutBudget;
@@ -16,74 +22,126 @@ use crate::{
   error::Result,
   index::SearchIndex,
   jsondoc::{json_doc_from_raw, json_document},
-  schema::OnKind,
+  schema::{FieldKind, OnKind},
   schema_gen,
 };
 
+/// Encoded width of one `FLOAT32` vector element.
+const F32_BYTES: usize = size_of::<f32>();
+
+/// One raw binary hash field and its value.
+pub type RawHashField = (Vec<u8>, Vec<u8>);
+
 impl<B: KvClient + Clone + 'static> SearchEngine<B> {
-  /// Transactional hash-write hook.
+  /// Transactional hash-write hook over already typed field values.
   ///
-  /// The caller owns the commit. After committing, call [`Self::flush_index`]
+  /// The caller owns the commit. After committing, flush every returned index
   /// so any pending HNSW merge becomes visible to KNN search.
   pub async fn on_hash_write(
     &self,
     txn: &mut TiKvTxn<B>,
     key: &[u8],
     field_map: &BTreeMap<Box<str>, FieldValue>,
-  ) -> Result<()> {
+  ) -> Result<Vec<Box<str>>> {
     let index_li = self.hook_index_li(txn).await?;
+    let mut flush_li = Vec::new();
     for index in index_li.iter() {
       if index.on() != OnKind::Hash || !index.schema().matches_prefix(key) {
         continue;
       }
-      let doc_id = index.resolve_doc_id(txn, key).await?;
       let doc = Document {
-        doc_id,
+        doc_id: index.resolve_doc_id(txn, key).await?,
         key: Box::from(key),
         field_map: field_map.clone(),
       };
       index
         .add_document(txn, &doc, TimeoutBudget::empty())
         .await?;
+      push_flush_name(index, &mut flush_li);
     }
-    Ok(())
+    Ok(flush_li)
+  }
+
+  /// Transactional hash-write hook over raw binary field bytes.
+  ///
+  /// Every matched index decodes the fields through its own schema, so a field
+  /// that one index stores as text can still be a `dim * 4` byte little-endian
+  /// `FLOAT32` vector for another index. A value that does not decode for one
+  /// schema is skipped for that index only.
+  pub async fn on_hash_raw_write(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    key: &[u8],
+    field_li: &[RawHashField],
+  ) -> Result<Vec<Box<str>>> {
+    let index_li = self.hook_index_li(txn).await?;
+    let mut flush_li = Vec::new();
+    for index in index_li.iter() {
+      if index.on() != OnKind::Hash || !index.schema().matches_prefix(key) {
+        continue;
+      }
+      let doc = Document {
+        doc_id: index.resolve_doc_id(txn, key).await?,
+        key: Box::from(key),
+        field_map: raw_hash_field_map(index, field_li),
+      };
+      index
+        .add_document(txn, &doc, TimeoutBudget::empty())
+        .await?;
+      push_flush_name(index, &mut flush_li);
+    }
+    Ok(flush_li)
   }
 
   /// Transactional JSON-write hook.
   ///
   /// The payload is parsed only after at least one JSON index claims the key,
   /// so a database without a matching index pays no decoding cost and accepts
-  /// even a malformed payload. The caller owns the commit and then calls
-  /// [`Self::flush_index`] exactly as for [`Self::on_hash_write`].
-  pub async fn on_json_write(&self, txn: &mut TiKvTxn<B>, key: &[u8], raw: &[u8]) -> Result<()> {
+  /// even a malformed payload. The caller owns the commit and then flushes
+  /// every returned index.
+  pub async fn on_json_write(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    key: &[u8],
+    raw: &[u8],
+  ) -> Result<Vec<Box<str>>> {
     let index_li = self.hook_index_li(txn).await?;
     let match_li: Vec<&SearchIndex> = index_li
       .iter()
       .filter(|index| index.on() == OnKind::Json && index.schema().matches_prefix(key))
       .collect();
     if match_li.is_empty() {
-      return Ok(());
+      return Ok(Vec::new());
     }
     let doc = json_doc_from_raw(raw)?;
+    let mut flush_li = Vec::new();
     for index in match_li {
       let doc_id = index.resolve_doc_id(txn, key).await?;
       let document = json_document(index, key, doc_id, doc.as_ref())?;
       index
         .add_document(txn, &document, TimeoutBudget::empty())
         .await?;
+      push_flush_name(index, &mut flush_li);
     }
-    Ok(())
+    Ok(flush_li)
   }
 
   /// Transactional key-delete hook.
-  pub async fn on_key_delete(&self, txn: &mut TiKvTxn<B>, key: &[u8]) -> Result<()> {
+  ///
+  /// A key that no index ever stored changes no row and is not reported, so the
+  /// caller can drop a read-only transaction without a primary key.
+  pub async fn on_key_delete(&self, txn: &mut TiKvTxn<B>, key: &[u8]) -> Result<Vec<Box<str>>> {
     let index_li = self.hook_index_li(txn).await?;
+    let mut flush_li = Vec::new();
     for index in index_li.iter() {
-      if index.schema().matches_prefix(key) {
-        index.remove_key(txn, key, TimeoutBudget::empty()).await?;
+      if !index.schema().matches_prefix(key) {
+        continue;
+      }
+      if index.remove_key(txn, key, TimeoutBudget::empty()).await? {
+        push_flush_name(index, &mut flush_li);
       }
     }
-    Ok(())
+    Ok(flush_li)
   }
 
   /// Index list of the current generation, rebuilt only when it changed.
@@ -99,4 +157,83 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     self.cache_index_li(generation, Rc::clone(&index_li));
     Ok(index_li)
   }
+}
+
+/// Records one index name when its schema declares a vector field.
+fn push_flush_name(index: &SearchIndex, flush_li: &mut Vec<Box<str>>) {
+  if index
+    .schema()
+    .field_li
+    .iter()
+    .any(|spec| matches!(spec.kind, FieldKind::Vector { .. }))
+  {
+    flush_li.push(index.schema().name.clone());
+  }
+}
+
+/// Projects raw hash field bytes onto the schema of one index.
+///
+/// Unknown fields stay as UTF-8 text for `RETURN`, mirroring a typed document
+/// that carries every stored field. A value that does not decode for its
+/// declared type is skipped for this index only.
+fn raw_hash_field_map(
+  index: &SearchIndex,
+  field_li: &[RawHashField],
+) -> BTreeMap<Box<str>, FieldValue> {
+  let schema = index.schema();
+  let mut map = BTreeMap::new();
+  for (field, raw) in field_li {
+    let Ok(name) = str::from_utf8(field) else {
+      continue;
+    };
+    let Some((_, spec)) = schema.field(name) else {
+      if let Ok(text) = str::from_utf8(raw) {
+        map.insert(Box::from(name), FieldValue::Text(Box::from(text)));
+      }
+      continue;
+    };
+    if let Some(value) = raw_field_value(&spec.kind, raw) {
+      map.insert(spec.name.clone(), value);
+    }
+  }
+  map
+}
+
+/// Decodes one raw hash value according to its declared field kind.
+fn raw_field_value(kind: &FieldKind, raw: &[u8]) -> Option<FieldValue> {
+  match kind {
+    FieldKind::Text { .. } => str::from_utf8(raw)
+      .ok()
+      .map(|text| FieldValue::Text(Box::from(text))),
+    FieldKind::Tag { .. } => str::from_utf8(raw)
+      .ok()
+      .map(|text| FieldValue::Tag(Box::from(text))),
+    FieldKind::Numeric => str::from_utf8(raw)
+      .ok()?
+      .parse::<f64>()
+      .ok()
+      .filter(|value| value.is_finite())
+      .map(FieldValue::Number),
+    FieldKind::Vector { dim, .. } => raw_vector(raw, *dim).map(FieldValue::Vector),
+  }
+}
+
+/// Decodes one `dim * 4` byte little-endian `FLOAT32` vector.
+fn raw_vector(raw: &[u8], dim: usize) -> Option<Box<[f32]>> {
+  if raw.len() != dim.checked_mul(F32_BYTES)? {
+    return None;
+  }
+  let mut out = Vec::with_capacity(dim);
+  let (chunk_li, rest) = raw.as_chunks::<F32_BYTES>();
+  if !rest.is_empty() {
+    return None;
+  }
+  for chunk in chunk_li {
+    let value = f32::from_le_bytes(*chunk);
+    if !value.is_finite() {
+      return None;
+    }
+    out.push(value);
+  }
+  Some(out.into_boxed_slice())
 }

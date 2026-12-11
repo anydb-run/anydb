@@ -13,6 +13,14 @@ use crate::{
   error::{Error, Result},
 };
 
+/// Reserved container version owning every search definition row.
+///
+/// User containers only receive PD TSO versions, which stay far below this
+/// bound, so a `SYS_VALKEY_GC` range destroy of a user version (including the
+/// `version == 1` timestamp of a low-TSO test cluster) can never reclaim the
+/// index registry, aliases or schema generation row.
+pub const SEARCH_META_VERSION: u64 = u64::MAX - 1;
+
 /// Root tag of the Valkey Search row family.
 const ROOT_TAG: u8 = b'S';
 /// Index definition row.
@@ -113,7 +121,7 @@ impl ValkeySearchKey {
   /// Per-database schema generation row.
   #[must_use]
   pub fn schema_gen_key(&self) -> Vec<u8> {
-    self.logical(&[ROOT_TAG, SCHEMA_GEN_TAG])
+    self.logical_meta(&[ROOT_TAG, SCHEMA_GEN_TAG])
   }
 
   /// Versioned logical prefix `v{tid}{did}V{ver}` of one index.
@@ -143,21 +151,27 @@ impl ValkeySearchKey {
   /// Prefix of every index definition row.
   #[must_use]
   pub fn record_prefix(&self) -> Vec<u8> {
-    self.logical(&[ROOT_TAG, RECORD_TAG])
+    self.logical_meta(&[ROOT_TAG, RECORD_TAG])
   }
 
   /// Definition row of one index name.
   pub fn record_key(&self, name: &str) -> Result<Vec<u8>> {
     let mut payload = WireWriter::new(&[ROOT_TAG, RECORD_TAG]);
     payload.text(name)?;
-    Ok(self.logical(&payload.buf))
+    Ok(self.logical_meta(&payload.buf))
+  }
+
+  /// Prefix of every alias row.
+  #[must_use]
+  pub fn alias_prefix(&self) -> Vec<u8> {
+    self.logical_meta(&[ROOT_TAG, ALIAS_TAG])
   }
 
   /// Alias row binding `alias` to one index name.
   pub fn alias_key(&self, alias: &str) -> Result<Vec<u8>> {
     let mut payload = WireWriter::new(&[ROOT_TAG, ALIAS_TAG]);
     payload.text(alias)?;
-    Ok(self.logical(&payload.buf))
+    Ok(self.logical_meta(&payload.buf))
   }
 
   /// Document payload row of one internal node.
@@ -294,10 +308,20 @@ impl ValkeySearchKey {
 
   /// Wraps a payload in the tenant/database/version keyspace interval.
   fn logical(&self, payload: &[u8]) -> Vec<u8> {
+    self.logical_at(self.scope.version, payload)
+  }
+
+  /// Wraps a definition-row payload in the reserved registry version.
+  fn logical_meta(&self, payload: &[u8]) -> Vec<u8> {
+    self.logical_at(SEARCH_META_VERSION, payload)
+  }
+
+  /// Wraps a payload in one explicit container version.
+  fn logical_at(&self, version: u64, payload: &[u8]) -> Vec<u8> {
     sub_key(
       self.scope.tenant_id,
       self.scope.db_id,
-      self.scope.version,
+      version,
       SubTag::Index,
       payload,
     )
