@@ -6,11 +6,20 @@ use std::{
   io,
   net::{Ipv4Addr, SocketAddr},
   rc::Rc,
+  time::Instant,
 };
 
+use anydb_base::{TenantId, Tso};
+use anydb_cdc::CdcChange;
+use anydb_engine_spi::{CdcOrigin, ChangeOp};
+use anydb_kv::{KvClient, ReadMode, ScanReq};
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
-use anydb_valkey_server::{ActiveSessionTable, core_cfg};
+use anydb_valkey_server::{
+  ActiveSessionTable, core_cfg,
+  meta_codec::{CANCEL_CHANNEL, decode_pubsub_value, pubsub_row_parts},
+};
+use anydb_valkey_store::{pubsub_end, pubsub_prefix};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   net::current_net_core,
@@ -76,7 +85,14 @@ async fn call_tcp(
   recv_frame(stream, read_buf).await
 }
 
-fn spawn_peer_node(shared: &SharedMockValkey, node_id: u64) -> (SocketAddr, Shutdown) {
+fn spawn_peer_node(
+  shared: &SharedMockValkey,
+  node_id: u64,
+) -> (
+  SocketAddr,
+  Shutdown,
+  anydb_valkey_server::ValkeyCdcHandle<anydb_kv_mock::MockTiKvClient>,
+) {
   let core = current_net_core();
   let listener = NetListener::bind_tcp(core, (Ipv4Addr::LOCALHOST, 0), ListenerCfg::default())
     .expect("bind loopback");
@@ -99,6 +115,7 @@ fn spawn_peer_node(shared: &SharedMockValkey, node_id: u64) -> (SocketAddr, Shut
     .with_shared_active_table(Rc::new(active))
     .with_node_id(node_id);
 
+  let cdc = server.cdc_handle();
   let hook = server.hook();
   let mut cfg = core_cfg();
   cfg.idle_park_delay = Duration::from_secs(5);
@@ -107,14 +124,14 @@ fn spawn_peer_node(shared: &SharedMockValkey, node_id: u64) -> (SocketAddr, Shut
   spawn_local(async move {
     let _ = core_srv.run().await;
   });
-  (addr, stop)
+  (addr, stop, cdc)
 }
 
 #[hio::test]
 async fn stateless_peer_ha_kv_lua_acl_failover() {
   let shared = SharedMockValkey::new();
-  let (addr_a, stop_a) = spawn_peer_node(&shared, 1);
-  let (addr_b, stop_b) = spawn_peer_node(&shared, 2);
+  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&shared, 1);
+  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&shared, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -340,8 +357,8 @@ async fn stateless_peer_ha_kv_lua_acl_failover() {
 #[hio::test]
 async fn acl_setuser_partial_update_preserves_peer_rules_and_password() {
   let shared = SharedMockValkey::new();
-  let (addr_a, stop_a) = spawn_peer_node(&shared, 1);
-  let (addr_b, stop_b) = spawn_peer_node(&shared, 2);
+  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&shared, 1);
+  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&shared, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -450,8 +467,8 @@ async fn acl_setuser_partial_update_preserves_peer_rules_and_password() {
 #[hio::test]
 async fn acl_multi_deluser_single_txn() {
   let shared = SharedMockValkey::new();
-  let (addr_a, stop_a) = spawn_peer_node(&shared, 1);
-  let (addr_b, stop_b) = spawn_peer_node(&shared, 2);
+  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&shared, 1);
+  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&shared, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -507,8 +524,8 @@ async fn acl_multi_deluser_single_txn() {
 #[hio::test]
 async fn cross_node_sparse_flushall() {
   let shared = SharedMockValkey::new();
-  let (addr_a, stop_a) = spawn_peer_node(&shared, 1);
-  let (addr_b, stop_b) = spawn_peer_node(&shared, 2);
+  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&shared, 1);
+  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&shared, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -562,6 +579,203 @@ async fn cross_node_sparse_flushall() {
       .expect("get after flushall");
     assert_eq!(decode_one(&got), RespFrame::Bulk(None));
   }
+
+  stop_a.trigger();
+  stop_b.trigger();
+}
+
+/// Scans every `SYS_VALKEY_PUBSUB` row of the shared tenant.
+async fn scan_pubsub(shared: &SharedMockValkey) -> Vec<(Vec<u8>, Vec<u8>)> {
+  let client = shared.data_client("valkey");
+  let ts = client.tso().await.expect("pubsub tso");
+  client
+    .scan(ScanReq {
+      begin: pubsub_prefix(TenantId::new(1)),
+      end: pubsub_end(TenantId::new(1)),
+      limit: 64,
+      ts,
+      mode: ReadMode::Leader,
+      busy_threshold_ms: 0,
+      not_fill_cache: false,
+      request_source: "stateless_peer_ha".into(),
+      budget: anydb_base::TimeoutBudget::empty(),
+      now: Instant::now(),
+    })
+    .await
+    .expect("scan pubsub")
+}
+
+/// Wraps one put change as a CDC event.
+fn put_change(key: Vec<u8>, value: Vec<u8>) -> CdcChange {
+  CdcChange {
+    op: ChangeOp::Put,
+    key,
+    value: Some(value),
+    old_value: None,
+    start_ts: Tso::ZERO,
+    commit_ts: Tso::ZERO,
+    origin: CdcOrigin::Local,
+  }
+}
+
+#[hio::test]
+async fn cross_node_pubsub_delivers_through_the_shared_registry() {
+  let shared = SharedMockValkey::new();
+  let (addr_a, stop_a, cdc_a) = spawn_peer_node(&shared, 1);
+  let (addr_b, stop_b, cdc_b) = spawn_peer_node(&shared, 2);
+
+  let mut sub = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial subscriber");
+  let mut sub_buf = Vec::new();
+  call_tcp(&mut sub, &mut sub_buf, &[b"SUBSCRIBE", b"news"])
+    .await
+    .expect("subscribe b");
+
+  let mut publisher = TcpStream::connect(current_net_core(), addr_a)
+    .await
+    .expect("dial publisher");
+  let mut pub_buf = Vec::new();
+  let published = call_tcp(&mut publisher, &mut pub_buf, &[b"PUBLISH", b"news", b"hi"])
+    .await
+    .expect("publish a");
+  // Node A holds no local subscriber, so the reply counts only its own fan-out.
+  assert_eq!(decode_one(&published), RespFrame::Integer(0));
+
+  let row_li = scan_pubsub(&shared).await;
+  let (key, value) = row_li
+    .into_iter()
+    .find(|(key, _)| pubsub_row_parts(key).is_ok_and(|(_, _, channel)| channel == b"news"))
+    .expect("published row");
+  let (_, _, channel) = pubsub_row_parts(&key).expect("row parts");
+  assert_eq!(channel, b"news");
+  let (origin, payload) = decode_pubsub_value(&value).expect("value");
+  assert_eq!(origin, 1);
+  assert_eq!(payload, b"hi");
+
+  // The publisher node skips its own row; the peer delivers it locally.
+  assert_eq!(
+    cdc_a.apply_cdc_change(&put_change(key.clone(), value.clone())),
+    0
+  );
+  assert_eq!(cdc_b.apply_cdc_change(&put_change(key, value)), 1);
+
+  let out = call_tcp(&mut sub, &mut sub_buf, &[b"PING"])
+    .await
+    .expect("subscriber ping");
+  let text = String::from_utf8_lossy(&out);
+  assert!(text.contains("message") && text.contains("news") && text.contains("hi"));
+
+  stop_a.trigger();
+  stop_b.trigger();
+}
+
+#[hio::test]
+async fn cross_node_client_kill_uses_the_trusted_cancel_signal() {
+  let shared = SharedMockValkey::new();
+  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&shared, 1);
+  let (addr_b, stop_b, cdc_b) = spawn_peer_node(&shared, 2);
+
+  let mut victim = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial victim");
+  let mut victim_buf = Vec::new();
+  let id_out = call_tcp(&mut victim, &mut victim_buf, &[b"CLIENT", b"ID"])
+    .await
+    .expect("client id");
+  let RespFrame::Integer(client_id) = decode_one(&id_out) else {
+    panic!("CLIENT ID must return an integer");
+  };
+  let client_id = u64::try_from(client_id).expect("non-negative client id");
+  // The high bits carry the stateless owning node id.
+  assert_eq!(client_id >> 48, 2);
+
+  let mut killer = TcpStream::connect(current_net_core(), addr_a)
+    .await
+    .expect("dial killer");
+  let mut killer_buf = Vec::new();
+  let kill_out = call_tcp(
+    &mut killer,
+    &mut killer_buf,
+    &[b"CLIENT", b"KILL", b"ID", client_id.to_string().as_bytes()],
+  )
+  .await
+  .expect("client kill");
+  assert_eq!(decode_one(&kill_out), RespFrame::Integer(1));
+
+  let row_li = scan_pubsub(&shared).await;
+  let (key, value) = row_li
+    .into_iter()
+    .find(|(key, _)| pubsub_row_parts(key).is_ok_and(|(_, _, channel)| channel == CANCEL_CHANNEL))
+    .expect("cancel signal row");
+  assert_eq!(cdc_b.apply_cdc_change(&put_change(key, value)), 1);
+
+  assert!(
+    call_tcp(&mut victim, &mut victim_buf, &[b"PING"])
+      .await
+      .is_err(),
+    "the killed connection must be closed by its owning node"
+  );
+
+  stop_a.trigger();
+  stop_b.trigger();
+}
+
+#[hio::test]
+async fn script_cache_is_shared_and_flush_epoch_invalidates_peers() {
+  let shared = SharedMockValkey::new();
+  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&shared, 1);
+  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&shared, 2);
+
+  let mut node_a = TcpStream::connect(current_net_core(), addr_a)
+    .await
+    .expect("dial node_a");
+  let mut buf_a = Vec::new();
+  let mut node_b = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial node_b");
+  let mut buf_b = Vec::new();
+
+  let loaded = call_tcp(&mut node_a, &mut buf_a, &[b"SCRIPT", b"LOAD", b"return 42"])
+    .await
+    .expect("script load a");
+  let RespFrame::Bulk(Some(sha)) = decode_one(&loaded) else {
+    panic!("SCRIPT LOAD must return a bulk digest");
+  };
+  let sha = sha.to_vec();
+  assert_eq!(sha.len(), 40);
+
+  let evaluated = call_tcp(&mut node_b, &mut buf_b, &[b"EVALSHA", &sha, b"0"])
+    .await
+    .expect("evalsha b");
+  assert_eq!(decode_one(&evaluated), RespFrame::Integer(42));
+
+  let exists = call_tcp(&mut node_b, &mut buf_b, &[b"SCRIPT", b"EXISTS", &sha])
+    .await
+    .expect("exists b");
+  assert_eq!(
+    decode_one(&exists),
+    RespFrame::Array(Some(vec![RespFrame::Integer(1)]))
+  );
+
+  assert_eq!(
+    call_tcp(&mut node_a, &mut buf_a, &[b"SCRIPT", b"FLUSH"])
+      .await
+      .expect("flush a"),
+    b"+OK\r\n"
+  );
+
+  let gone = call_tcp(&mut node_b, &mut buf_b, &[b"SCRIPT", b"EXISTS", &sha])
+    .await
+    .expect("exists after flush b");
+  assert_eq!(
+    decode_one(&gone),
+    RespFrame::Array(Some(vec![RespFrame::Integer(0)]))
+  );
+  let missing = call_tcp(&mut node_b, &mut buf_b, &[b"EVALSHA", &sha, b"0"])
+    .await
+    .expect("evalsha after flush b");
+  assert!(String::from_utf8_lossy(&missing).starts_with("-NOSCRIPT"));
 
   stop_a.trigger();
   stop_b.trigger();

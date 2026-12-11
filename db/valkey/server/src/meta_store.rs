@@ -1,13 +1,14 @@
 //! Stateless KV-backed metadata synchronization and CAS write operations for [`ValkeyServer`].
 
 use core::{result::Result as CoreResult, str::from_utf8};
-use std::rc::Rc;
+use std::{rc::Rc, time::Instant};
 
-use anydb_base::{Error as BaseError, TenantId, TimeoutBudget, now_ms};
+use anydb_base::{Error as BaseError, TenantId, TimeoutBudget, cas_backoff_wait, now_ms};
 use anydb_engine_spi::EngineLoginReq;
-use anydb_kv::{KvClient, MutationEntry};
-use anydb_valkey_lua::{Error as LuaError, FunctionRegistry, LuaVm};
+use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, TiKvTxn, TxnCfg};
+use anydb_valkey_lua::{Error as LuaError, FunctionRegistry, LuaVm, ScriptStore};
 use anydb_valkey_proto::CmdArg;
+use anydb_valkey_store::SHA1_LEN;
 use hio::sync::AbortToken;
 use ihash::{HashSet, HashSetExt};
 
@@ -16,9 +17,11 @@ use crate::{
   command_lua::FunctionLoadHost,
   error::{Error, Result},
   meta_codec::{
-    ACE_PREFIX, ACU_PREFIX, FNE_PREFIX, FNL_PREFIX, decode_acl_user, encode_acl_user, entry_key,
+    ACE_PREFIX, ACU_PREFIX, decode_acl_user, decode_epoch, encode_acl_user, entry_key,
+    func_entry_key, func_entry_name, func_epoch_key, func_range, script_entry_key,
+    script_epoch_key, script_range, tenant_prefix_range,
   },
-  meta_kv::{CasOutcome, META_CAS_MAX_RETRY, SESSION_ACL_COOLDOWN_MS, within_cooldown},
+  meta_kv::{CasOutcome, EpochScan, META_CAS_MAX_RETRY, SESSION_ACL_COOLDOWN_MS, within_cooldown},
   server::ValkeyServer,
 };
 
@@ -57,8 +60,17 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     if !force && within_cooldown(last_sync_ms, self.acl_epoch.cooldown_ms(), now) {
       return Ok(false);
     }
-    let Some((remote_epoch, entry_li)) = backend
-      .sync_tenant_entry_li(FNE_PREFIX, FNL_PREFIX, tenant_id, local_epoch)
+    let (begin, end) = func_range(tenant_id);
+    let epoch_key = func_epoch_key(tenant_id);
+    let Some((remote_epoch, raw_li)) = backend
+      .sync_tenant_raw_li(
+        EpochScan {
+          epoch_key: epoch_key.clone(),
+          begin,
+          end,
+        },
+        local_epoch,
+      )
       .await?
     else {
       self
@@ -71,11 +83,15 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     };
     let mut fresh = FunctionRegistry::new();
     let mut vm = LuaVm::with_shared_env(&self.lua_env, FunctionLoadHost);
-    let mut seen_lib = HashSet::with_capacity(entry_li.len());
-    for (lib_name, code) in entry_li {
+    let mut seen_lib = HashSet::with_capacity(raw_li.len());
+    for (raw_key, code) in raw_li {
       if abort.is_aborted() {
         return Err(Error::Base(BaseError::Canceled));
       }
+      if raw_key == epoch_key {
+        continue;
+      }
+      let lib_name = func_entry_name(tenant_id, &raw_key)?.to_vec();
       if !seen_lib.insert(lib_name.clone()) {
         return Err(Error::Protocol("duplicate lua library entry in KV"));
       }
@@ -120,10 +136,10 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       let lib_name = vm
         .function_load_opt(&mut candidate, code, replace, abort)
         .await?;
-      let item_key = entry_key(FNL_PREFIX, tenant_id, &lib_name);
+      let item_key = func_entry_key(tenant_id, &lib_name);
       let mutation_li = [MutationEntry::put(&item_key, code)];
       match backend
-        .cas_mutate_epoch(FNE_PREFIX, tenant_id, Some(local_epoch), &mutation_li)
+        .cas_mutate_epoch(&func_epoch_key(tenant_id), Some(local_epoch), &mutation_li)
         .await
       {
         Ok(outcome @ CasOutcome::Committed { .. }) => {
@@ -158,10 +174,10 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
         .map_or(0, |state| state.func_epoch);
       let mut candidate = (*self.registry_rc(tenant_id)).clone();
       candidate.delete(lib_name)?;
-      let item_key = entry_key(FNL_PREFIX, tenant_id, lib_name);
+      let item_key = func_entry_key(tenant_id, lib_name);
       let mutation_li = [MutationEntry::delete(&item_key)];
       match backend
-        .cas_mutate_epoch(FNE_PREFIX, tenant_id, Some(local_epoch), &mutation_li)
+        .cas_mutate_epoch(&func_epoch_key(tenant_id), Some(local_epoch), &mutation_li)
         .await
       {
         Ok(outcome @ CasOutcome::Committed { .. }) => {
@@ -206,8 +222,9 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
   /// Atomically flushes all Lua libraries for `tenant_id` in KV before clearing memory.
   pub(crate) async fn apply_function_flush(&self, tenant_id: TenantId) -> Result<()> {
     let backend = &self.backend;
+    let (begin, end) = func_range(tenant_id);
     let next_epoch = backend
-      .cas_clear_entry_li(FNE_PREFIX, FNL_PREFIX, tenant_id)
+      .cas_clear_entry_li(&func_epoch_key(tenant_id), &begin, &end)
       .await?;
     let now = now_ms();
     let mut map = self.lua.borrow_mut();
@@ -216,6 +233,147 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     state.func_epoch = next_epoch;
     state.last_sync_ms = now;
     Ok(())
+  }
+
+  /// Clears the local script cache when the peer flush epoch moved.
+  ///
+  /// A local `BoundedLru` hit is only trusted while the persisted epoch equals
+  /// the one observed at cache population, so a `SCRIPT FLUSH` executed on any
+  /// peer invalidates every other compute node even before its CDC event lands.
+  ///
+  /// # Errors
+  ///
+  /// Returns storage or decoding failures instead of trusting a stale epoch.
+  pub(crate) async fn sync_script_epoch(&self, tenant_id: TenantId) -> Result<()> {
+    let remote_epoch = self.script_epoch(tenant_id).await?;
+    let local_epoch = self
+      .script_epoch
+      .borrow()
+      .get(&tenant_id)
+      .copied()
+      .unwrap_or(0);
+    if remote_epoch == local_epoch {
+      return Ok(());
+    }
+    let mut map = self.lua.borrow_mut();
+    let state = map.entry(tenant_id).or_default();
+    state.script_store = Rc::new(ScriptStore::new());
+    drop(map);
+    self
+      .script_epoch
+      .borrow_mut()
+      .insert(tenant_id, remote_epoch);
+    Ok(())
+  }
+
+  /// Records the epoch returned by one successful local `SCRIPT FLUSH`.
+  pub(crate) fn record_script_epoch(&self, tenant_id: TenantId, epoch: u64) {
+    self.script_epoch.borrow_mut().insert(tenant_id, epoch);
+  }
+
+  /// Reads the persisted `SCRIPT FLUSH` epoch of one tenant.
+  ///
+  /// # Errors
+  ///
+  /// Returns storage or decoding failures instead of assuming a zero epoch.
+  pub(crate) async fn script_epoch(&self, tenant_id: TenantId) -> Result<u64> {
+    let key = script_epoch_key(tenant_id);
+    let client = self.backend.client();
+    let ts = client
+      .tso()
+      .await
+      .map_err(|err| kv_error("valkey script tso failed", err))?;
+    let mut raw_li = client
+      .get(GetReq {
+        key_li: vec![key],
+        ts,
+        mode: ReadMode::Leader,
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+        request_source: None,
+      })
+      .await
+      .map_err(|err| kv_error("valkey script epoch read failed", err))?;
+    decode_epoch(raw_li.pop().flatten().as_deref())
+  }
+
+  /// Loads one script body from `SYS_VALKEY_SCRIPT` under the live flush epoch.
+  ///
+  /// # Errors
+  ///
+  /// Returns storage or decoding failures instead of reporting `NOSCRIPT`.
+  pub(crate) async fn load_script_source(
+    &self,
+    tenant_id: TenantId,
+    sha1: &[u8; SHA1_LEN],
+  ) -> Result<Option<Vec<u8>>> {
+    let epoch = self.script_epoch(tenant_id).await?;
+    let key = script_entry_key(tenant_id, sha1, epoch);
+    let client = self.backend.client();
+    let ts = client
+      .tso()
+      .await
+      .map_err(|err| kv_error("valkey script tso failed", err))?;
+    let mut raw_li = client
+      .get(GetReq {
+        key_li: vec![key],
+        ts,
+        mode: ReadMode::Leader,
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+        request_source: None,
+      })
+      .await
+      .map_err(|err| kv_error("valkey script read failed", err))?;
+    Ok(raw_li.pop().flatten())
+  }
+
+  /// Persists one script body under the live `SYS_VALKEY_SCRIPT` flush epoch.
+  ///
+  /// Concurrent loads write distinct `(sha1, epoch)` rows, so no epoch CAS is
+  /// required; a racing flush only makes the freshly written row obsolete.
+  ///
+  /// # Errors
+  ///
+  /// Returns storage failures without leaving a half-installed local cache.
+  pub(crate) async fn persist_script(
+    &self,
+    tenant_id: TenantId,
+    sha1: &[u8; SHA1_LEN],
+    src: &[u8],
+  ) -> Result<()> {
+    let epoch = self.script_epoch(tenant_id).await?;
+    let key = script_entry_key(tenant_id, sha1, epoch);
+    let client = self.backend.client();
+    for attempt in 0..META_CAS_MAX_RETRY {
+      let mut txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
+        .await
+        .map_err(|err| kv_error("valkey script txn begin failed", err))?;
+      txn
+        .record_mutation_li(vec![MutationEntry::put(&key, src)], &key)
+        .map_err(|err| kv_error("valkey script record failed", err))?;
+      match txn.commit().await {
+        Ok(_) => return Ok(()),
+        Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
+          cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
+        }
+        Err(err) => return Err(kv_error("valkey script commit failed", err)),
+      }
+    }
+    Err(Error::Protocol("valkey script commit retry exhausted"))
+  }
+
+  /// Advances the tenant script flush epoch and drops every cached row.
+  ///
+  /// # Errors
+  ///
+  /// Returns storage failures and leaves the local cache untouched on failure.
+  pub(crate) async fn flush_scripts(&self, tenant_id: TenantId) -> Result<u64> {
+    let (begin, end) = script_range(tenant_id);
+    self
+      .backend
+      .cas_clear_entry_li(&script_epoch_key(tenant_id), &begin, &end)
+      .await
   }
 
   /// Synchronizes `tenant_name`'s runtime ACL overrides from KV if `SYS_VALKEY_ACE` changed.
@@ -235,8 +393,18 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     if !force && within_cooldown(last_sync_ms, self.acl_epoch.cooldown_ms(), now) {
       return Ok(false);
     }
+    let (begin, end) = tenant_prefix_range(ACU_PREFIX, tenant_id);
     let Some((remote_epoch, raw_li)) = backend
-      .sync_tenant_entry_li(ACE_PREFIX, ACU_PREFIX, tenant_id, local_epoch)
+      .sync_tenant_entry_li(
+        EpochScan {
+          epoch_key: entry_key(ACE_PREFIX, tenant_id, b""),
+          begin,
+          end,
+        },
+        ACU_PREFIX,
+        tenant_id,
+        local_epoch,
+      )
       .await?
     else {
       self
@@ -279,7 +447,11 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       let item_key = entry_key(ACU_PREFIX, tenant_id, user_name.as_bytes());
       let mutation_li = [MutationEntry::put(&item_key, &payload)];
       match backend
-        .cas_mutate_epoch(ACE_PREFIX, tenant_id, Some(local_epoch), &mutation_li)
+        .cas_mutate_epoch(
+          &entry_key(ACE_PREFIX, tenant_id, b""),
+          Some(local_epoch),
+          &mutation_li,
+        )
         .await?
       {
         CasOutcome::Committed {
@@ -342,17 +514,22 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
         .map(|name| MutationEntry::delete(&entry_key(ACU_PREFIX, tenant_id, name.as_bytes())))
         .collect();
       match backend
-        .cas_mutate_epoch(ACE_PREFIX, tenant_id, Some(local_epoch), &mutation_li)
+        .cas_mutate_epoch(
+          &entry_key(ACE_PREFIX, tenant_id, b""),
+          Some(local_epoch),
+          &mutation_li,
+        )
         .await?
       {
         CasOutcome::Committed {
           prev_epoch,
           next_epoch,
         } => {
-          let removed = u64::try_from(existing_li.len()).unwrap_or(u64::MAX);
+          let removed = u64::try_from(existing_li.len())
+            .map_err(|_| Error::Protocol("valkey ACL delete count overflow"))?;
           if prev_epoch == local_epoch {
             for name in existing_li {
-              let _ = self.auth().del_user(tenant_name, name);
+              let _removed = self.auth().del_user(tenant_name, name);
             }
             self
               .acl_epoch
@@ -384,9 +561,9 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       tid == tenant_id && now.saturating_sub(at_ms) < SESSION_ACL_COOLDOWN_MS
     });
     if !session_fresh {
-      let _ = self
+      self
         .sync_acl_if_stale(tenant_id, tenant_name.as_str(), false)
-        .await;
+        .await?;
       *session_stamp = Some((tenant_id, now_ms()));
     }
     let res = self
@@ -396,13 +573,15 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     if res.is_ok() {
       return res;
     }
-    if session_fresh
-      && !self.acl_epoch.is_neg_cached(tenant_id, role_name, now_ms())
-      && self
-        .sync_acl_if_stale(tenant_id, tenant_name.as_str(), true)
-        .await
-        .unwrap_or(false)
-    {
+    let refreshed =
+      if session_fresh && !self.acl_epoch.is_neg_cached(tenant_id, role_name, now_ms()) {
+        self
+          .sync_acl_if_stale(tenant_id, tenant_name.as_str(), true)
+          .await?
+      } else {
+        false
+      };
+    if refreshed {
       *session_stamp = Some((tenant_id, now_ms()));
       let retried = self
         .auth()
@@ -423,7 +602,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     &self,
     ctx: AuthRefreshCtx<'_>,
     session_stamp: &mut Option<(TenantId, u64)>,
-  ) -> Option<ValkeyAclUser> {
+  ) -> Result<Option<ValkeyAclUser>> {
     let AuthRefreshCtx {
       req,
       peer_host,
@@ -434,24 +613,25 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     } = ctx;
     let role_name = req.resolve().role_name;
     if self.acl_epoch.is_neg_cached(tenant_id, role_name, now_ms()) {
-      return None;
+      return Ok(None);
     }
-    let changed = self
-      .sync_acl_if_stale(tenant_id, tenant_name, true)
-      .await
-      .unwrap_or(false);
+    let changed = self.sync_acl_if_stale(tenant_id, tenant_name, true).await?;
     *session_stamp = Some((tenant_id, now_ms()));
     if !changed {
       self
         .acl_epoch
         .record_neg_user(tenant_id, role_name, now_ms());
-      return None;
+      return Ok(None);
     }
-    self
+    match self
       .auth()
       .resolve_with_host(req, peer_host, budget, abort)
       .await
-      .ok()
+    {
+      Ok(user) => Ok(Some(user)),
+      Err(Error::Auth) => Ok(None),
+      Err(err) => Err(err),
+    }
   }
 
   /// Caches an authentication credential mismatch for one user until cooldown/epoch change.
@@ -459,6 +639,14 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     self
       .acl_epoch
       .record_neg_user(tenant_id, role_name, now_ms());
+  }
+}
+
+fn kv_error(msg: &'static str, err: KvError) -> Error {
+  match BaseError::from(err) {
+    BaseError::Canceled => Error::Base(BaseError::Canceled),
+    BaseError::Timeout(kind) => Error::Base(BaseError::Timeout(kind)),
+    _ => Error::Protocol(msg),
   }
 }
 

@@ -227,7 +227,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       );
     }
     if name.eq_ignore_ascii_case(b"SCRIPT") {
-      return Some(self.cmd_script(session, arg_li));
+      return Some(self.cmd_script(session, arg_li).await);
     }
     None
   }
@@ -395,6 +395,9 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       return ScriptReply::error(b"ERR invalid number of keys");
     };
     let tenant_id = session.tenant_id();
+    if let Err(err) = self.sync_script_epoch(tenant_id).await {
+      return ScriptReply::Error(format!("ERR {err}").into_bytes());
+    }
     let budget = session.statement_budget(Instant::now());
     let logical_byte = Cell::new(0_i64);
     let host = ServerLuaHost {
@@ -415,11 +418,43 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     // concurrent `SCRIPT LOAD`/`SCRIPT FLUSH`/`EVAL` can never be overwritten.
     let prepared = if is_sha {
       let store = self.script_store_rc(tenant_id);
-      store.prepare_evalsha(&mut vm, src_or_sha, key_li, arg_li)
+      match store.prepare_evalsha(&mut vm, src_or_sha, key_li, arg_li) {
+        Err(LuaError::NoScript) => {
+          let Some(sha1) = ScriptStore::digest_from_hex(src_or_sha) else {
+            return lua_err_reply(&LuaError::NoScript);
+          };
+          let src = match self.load_script_source(tenant_id, &sha1).await {
+            Ok(Some(src)) => src,
+            Ok(None) => return lua_err_reply(&LuaError::NoScript),
+            Err(err) => return ScriptReply::Error(format!("ERR {err}").into_bytes()),
+          };
+          let cached = self.with_tenant_lua_mut(tenant_id, |_, store| store.load(&src));
+          if let Err(err) = cached {
+            return lua_err_reply(&err);
+          }
+          self
+            .script_store_rc(tenant_id)
+            .prepare_evalsha(&mut vm, src_or_sha, key_li, arg_li)
+        }
+        other => other,
+      }
     } else {
-      self.with_tenant_lua_mut(tenant_id, |_, store| {
+      let hex = ScriptStore::sha1hex(src_or_sha);
+      let Some(sha1) = ScriptStore::digest_from_hex(&hex) else {
+        return ScriptReply::error(b"ERR invalid script digest");
+      };
+      let existed = self.script_store_rc(tenant_id).exists(&[hex.as_ref()])[0];
+      match self.with_tenant_lua_mut(tenant_id, |_, store| {
         store.prepare_eval(&mut vm, src_or_sha, key_li, arg_li)
-      })
+      }) {
+        Ok(proto) => {
+          if !existed && let Err(err) = self.persist_script(tenant_id, &sha1, src_or_sha).await {
+            return ScriptReply::Error(format!("ERR {err}").into_bytes());
+          }
+          Ok(proto)
+        }
+        Err(err) => Err(err),
+      }
     };
     let proto = match prepared {
       Ok(proto) => proto,
@@ -433,25 +468,54 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     reply
   }
 
-  fn cmd_script(&self, session: &ValkeySession, arg_li: &[Vec<u8>]) -> ScriptReply {
+  async fn cmd_script(&self, session: &ValkeySession, arg_li: &[Vec<u8>]) -> ScriptReply {
     let Some(sub) = arg_li.first() else {
       return arity_err_reply(b"SCRIPT");
     };
     let rest = arg_li.get(1..).unwrap_or(&[]);
     let tenant_id = session.tenant_id();
+    if (sub.eq_ignore_ascii_case(b"LOAD") || sub.eq_ignore_ascii_case(b"EXISTS"))
+      && let Err(err) = self.sync_script_epoch(tenant_id).await
+    {
+      return ScriptReply::Error(format!("ERR {err}").into_bytes());
+    }
     if sub.eq_ignore_ascii_case(b"LOAD") {
       let [src] = rest else {
         return arity_err_reply(b"SCRIPT");
       };
-      return self.with_tenant_lua_mut(tenant_id, |_, script_store| match script_store.load(src) {
-        Ok(digest) => ScriptReply::Bulk(hex_sha1(&digest)),
+      let hex = ScriptStore::sha1hex(src);
+      let Some(sha1) = ScriptStore::digest_from_hex(&hex) else {
+        return ScriptReply::error(b"ERR invalid script digest");
+      };
+      let existed = self.script_store_rc(tenant_id).exists(&[hex.as_ref()])[0];
+      let loaded = self.with_tenant_lua_mut(tenant_id, |_, script_store| script_store.load(src));
+      return match loaded {
+        Ok(digest) => {
+          if !existed && let Err(err) = self.persist_script(tenant_id, &sha1, src).await {
+            return ScriptReply::Error(format!("ERR {err}").into_bytes());
+          }
+          ScriptReply::Bulk(hex_sha1(&digest))
+        }
         Err(err) => lua_err_reply(&err),
-      });
+      };
     }
     if sub.eq_ignore_ascii_case(b"EXISTS") {
       let script_store = self.script_store_rc(tenant_id);
       let ref_li: Vec<&[u8]> = rest.iter().map(Vec::as_slice).collect();
-      let exists_li = script_store.exists(&ref_li);
+      let mut exists_li = script_store.exists(&ref_li);
+      for (slot, digest) in exists_li.iter_mut().zip(&ref_li) {
+        if *slot {
+          continue;
+        }
+        let Some(sha1) = ScriptStore::digest_from_hex(digest) else {
+          continue;
+        };
+        match self.load_script_source(tenant_id, &sha1).await {
+          Ok(Some(_)) => *slot = true,
+          Ok(None) => {}
+          Err(err) => return ScriptReply::Error(format!("ERR {err}").into_bytes()),
+        }
+      }
       return ScriptReply::Array(
         exists_li
           .into_iter()
@@ -460,8 +524,14 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       );
     }
     if sub.eq_ignore_ascii_case(b"FLUSH") {
-      self.with_tenant_lua_mut(tenant_id, |_, script_store| script_store.flush());
-      return ScriptReply::status(b"OK");
+      return match self.flush_scripts(tenant_id).await {
+        Ok(epoch) => {
+          self.with_tenant_lua_mut(tenant_id, |_, script_store| script_store.flush());
+          self.record_script_epoch(tenant_id, epoch);
+          ScriptReply::status(b"OK")
+        }
+        Err(err) => ScriptReply::Error(format!("ERR {err}").into_bytes()),
+      };
     }
     ScriptReply::error(b"ERR unknown SCRIPT subcommand")
   }

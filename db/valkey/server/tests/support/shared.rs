@@ -42,6 +42,15 @@ impl SharedMockValkey {
     &self.cluster
   }
 
+  /// Builds one data client over this shared cluster.
+  #[must_use]
+  pub fn data_client(&self, prefix: &str) -> MockTiKvClient {
+    MockTiKvClient::new(
+      self.cluster.clone(),
+      KeyspaceCodec::new(self.keyspace_id, prefix),
+    )
+  }
+
   /// Builds the tenant control-plane store over this shared cluster.
   #[must_use]
   pub fn tenant_store(&self, prefix: &str) -> ValkeyTenantStore<MockTiKvClient> {

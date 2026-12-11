@@ -7,8 +7,8 @@ use anydb_base::{DatabaseId, Error as BaseError, TenantId, TimeoutBudget, cas_ba
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
 use anydb_valkey_search::Error as SearchError;
 use anydb_valkey_store::{
-  Error as StoreError, Result as StoreResult, db_end, parse_db_id_from_user_key, tenant_end,
-  tenant_prefix,
+  Error as StoreError, Result as StoreResult, db_end, db_map_key, parse_db_id_from_user_key,
+  tenant_end, tenant_prefix,
 };
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
@@ -17,8 +17,7 @@ use crate::{
   backend::ValkeyBackend,
   error::{Error, Result},
   meta_codec::{
-    DBM_PREFIX, META_PREFIX_LEN, db_map_key, decode_db_map_key, decode_epoch, encode_epoch,
-    epoch_key, strip_entry_name, tenant_prefix_range,
+    META_PREFIX_LEN, db_map_logical_id, db_map_range, decode_epoch, encode_epoch, strip_entry_name,
   },
 };
 
@@ -31,6 +30,13 @@ const NEG_CACHE_CAP: usize = 256;
 pub(crate) enum CasOutcome {
   Committed { prev_epoch: u64, next_epoch: u64 },
   StaleEpoch,
+}
+
+/// One epoch row plus the half-open entry range guarded by it.
+pub(crate) struct EpochScan {
+  pub(crate) epoch_key: Vec<u8>,
+  pub(crate) begin: Vec<u8>,
+  pub(crate) end: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -291,19 +297,35 @@ async fn txn_scan_prefix<B: KvClient + 'static>(
 }
 
 impl<B: KvClient + 'static> ValkeyBackend<B> {
-  /// Scans all `(name_suffix, value)` pairs for `tenant_id` if `remote_epoch != local_epoch`.
+  /// Scans every raw row of one tenant table if `remote_epoch != local_epoch`.
+  ///
+  /// The caller owns the entry-prefix layout and strips the name from each raw
+  /// key, so a function registry and an ACL table share one consistent
+  /// snapshot-plus-epoch read.
+  pub(crate) async fn sync_tenant_raw_li(
+    &self,
+    scan: EpochScan,
+    local_epoch: u64,
+  ) -> Result<Option<(u64, Vec<(Vec<u8>, Vec<u8>)>)>> {
+    kv_sync_snapshot(
+      self.client(),
+      scan.epoch_key,
+      scan.begin,
+      &scan.end,
+      local_epoch,
+    )
+    .await
+  }
+
+  /// Scans all `(name_suffix, value)` pairs for `tenant_id` if the epoch moved.
   pub(crate) async fn sync_tenant_entry_li(
     &self,
-    epoch_prefix: &[u8; META_PREFIX_LEN],
+    scan: EpochScan,
     entry_prefix: &[u8; META_PREFIX_LEN],
     tenant_id: TenantId,
     local_epoch: u64,
   ) -> Result<Option<(u64, Vec<(Vec<u8>, Vec<u8>)>)>> {
-    let ep_key = epoch_key(epoch_prefix, tenant_id);
-    let (begin, end) = tenant_prefix_range(entry_prefix, tenant_id);
-    let Some((remote_epoch, raw_li)) =
-      kv_sync_snapshot(self.client(), ep_key, begin, &end, local_epoch).await?
-    else {
+    let Some((remote_epoch, raw_li)) = self.sync_tenant_raw_li(scan, local_epoch).await? else {
       return Ok(None);
     };
     let mut out = Vec::with_capacity(raw_li.len());
@@ -316,15 +338,13 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
 
   pub(crate) async fn cas_mutate_epoch(
     &self,
-    epoch_prefix: &[u8; META_PREFIX_LEN],
-    tenant_id: TenantId,
+    epoch_key: &[u8],
     expected_epoch: Option<u64>,
     mutation_li: &[MutationEntry],
   ) -> Result<CasOutcome> {
-    let ep_key = epoch_key(epoch_prefix, tenant_id);
     run_cas_epoch_txn(
       self.client(),
-      &ep_key,
+      epoch_key,
       expected_epoch,
       CasOp::MutationLi(mutation_li),
     )
@@ -333,20 +353,15 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
 
   pub(crate) async fn cas_clear_entry_li(
     &self,
-    epoch_prefix: &[u8; META_PREFIX_LEN],
-    entry_prefix: &[u8; META_PREFIX_LEN],
-    tenant_id: TenantId,
+    epoch_key: &[u8],
+    begin: &[u8],
+    end: &[u8],
   ) -> Result<u64> {
-    let ep_key = epoch_key(epoch_prefix, tenant_id);
-    let (begin, end) = tenant_prefix_range(entry_prefix, tenant_id);
     let outcome = run_cas_epoch_txn(
       self.client(),
-      &ep_key,
+      epoch_key,
       None,
-      CasOp::DeletePrefix {
-        begin: &begin,
-        end: &end,
-      },
+      CasOp::DeletePrefix { begin, end },
     )
     .await?;
     match outcome {
@@ -355,7 +370,51 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     }
   }
 
-  /// Records a sparse non-zero database locally and in `SYS_VALKEY_DBM` when first visited.
+  /// Appends one published message to the shared `SYS_VALKEY_PUBSUB` registry.
+  ///
+  /// The row carries the publisher node in its value and expires through the
+  /// bounded `drain_gc` pass, so no peer-to-peer RPC is needed to reach another
+  /// compute node.
+  pub(crate) async fn publish_row(
+    &self,
+    tenant_id: TenantId,
+    is_shard: bool,
+    channel: &[u8],
+    value: &[u8],
+    min_ts: u64,
+  ) -> Result<(Vec<u8>, u64)> {
+    let ts = self
+      .client()
+      .tso()
+      .await
+      .map_err(|err| map_kv_err("valkey pubsub tso failed", err))?;
+    // Physical milliseconds keep GC retention exact; the caller's monotonic
+    // floor keeps two publishes in one millisecond distinct.
+    let now = anydb_base::tso_physical_ms(ts).max(min_ts);
+    let key = anydb_valkey_store::pubsub_key(tenant_id, is_shard, channel, now);
+    for attempt in 0..META_CAS_MAX_RETRY {
+      let mut txn = TiKvTxn::begin(
+        self.client().clone(),
+        TxnCfg::optimistic(),
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| map_kv_err("valkey pubsub txn begin failed", err))?;
+      txn
+        .record_mutation_li(vec![MutationEntry::put(&key, value)], &key)
+        .map_err(|err| map_kv_err("valkey pubsub record failed", err))?;
+      match txn.commit().await {
+        Ok(_) => return Ok((key, now)),
+        Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
+          cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
+        }
+        Err(err) => return Err(map_kv_err("valkey pubsub commit failed", err)),
+      }
+    }
+    Err(Error::Protocol("valkey pubsub commit retry exhausted"))
+  }
+
+  /// Records a sparse non-zero database locally and in `SYS_VALKEY_DB_MAP` when first visited.
   pub(crate) async fn record_db_kv(
     &self,
     tenant_id: TenantId,
@@ -399,7 +458,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     for id in self.db_id_li(tenant_id) {
       db_set.insert(id);
     }
-    let (dbm_begin, dbm_end) = tenant_prefix_range(DBM_PREFIX, tenant_id);
+    let (dbm_begin, dbm_end) = db_map_range(tenant_id);
     let client = self.client();
     let (dbm_key_li, discovered_li) = {
       let ts = client.tso().await?;
@@ -441,9 +500,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     };
     let mut delete_key_li = Vec::with_capacity(dbm_key_li.len());
     for (raw_key, _) in dbm_key_li {
-      if let Ok(db_id) = decode_db_map_key(tenant_id, &raw_key) {
-        db_set.insert(db_id);
-      }
+      db_set.insert(db_map_logical_id(&raw_key).map_err(|_| StoreError::CorruptMeta)?);
       delete_key_li.push(raw_key);
     }
     for db_id in discovered_li {
