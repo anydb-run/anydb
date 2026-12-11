@@ -229,16 +229,35 @@ fn billing_view_is_read_only_and_tenant_scoped() -> TestResult {
     let mut acme_session = session_for(&engine, acme.clone(), acme_db.clone(), alice);
     let mut beta_session = session_for(&engine, beta.clone(), beta_db, bob);
 
-    for view in [
-      "pg_catalog.pg_stat_tenant_usage",
-      "pg_catalog.pg_stat_database_usage",
-      "pg_catalog.pg_billing_usage_hourly",
-      "pg_catalog.pg_billing_usage_daily",
-      "pg_catalog.pg_billing_current",
+    // The scope-derived views describe every visible database, while the
+    // hourly and daily views only report committed rollup buckets. A freshly
+    // seeded tenant has no historical bucket, so those two views must stay
+    // empty instead of fabricating a row from the current counters.
+    for (view, has_row) in [
+      ("pg_catalog.pg_stat_tenant_usage", true),
+      ("pg_catalog.pg_stat_database_usage", true),
+      ("pg_catalog.pg_billing_current", true),
+      ("pg_catalog.pg_billing_usage_hourly", false),
+      ("pg_catalog.pg_billing_usage_daily", false),
     ] {
       let out = value(execute(&mut acme_session, &format!("SELECT * FROM {view}")).await)?;
       assert!(!out.col_li.is_empty(), "{view} has no columns");
-      assert!(!out.row_li.is_empty(), "{view} has no billing row");
+      assert_eq!(
+        !out.row_li.is_empty(),
+        has_row,
+        "{view} reported {} billing row(s)",
+        out.row_li.len()
+      );
+    }
+
+    // Historical billing views must not leak another tenant's buckets either.
+    for view in [
+      "pg_catalog.pg_billing_usage_hourly",
+      "pg_catalog.pg_billing_usage_daily",
+    ] {
+      let out = value(execute(&mut beta_session, &format!("SELECT * FROM {view}")).await)?;
+      assert!(!out.col_li.is_empty(), "{view} has no columns");
+      assert!(out.row_li.is_empty(), "{view} leaked a row across tenants");
     }
 
     let out = value(
