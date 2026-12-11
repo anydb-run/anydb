@@ -4,7 +4,9 @@ use anydb_valkey_proto::AclCatFlags;
 use itoa::Buffer as ItoaBuffer;
 
 use super::{
-  category::{category_flag, command_has_sub, command_known, subcommand_known},
+  category::{
+    category_flag, command_category_li, command_has_sub, command_known, subcommand_known,
+  },
   host::key_glob_match,
 };
 use crate::error::{Error, Result};
@@ -25,6 +27,13 @@ struct KeyRule {
   perm: u8,
   /// Whether a matching key is allowed.
   allow: bool,
+}
+
+impl KeyRule {
+  /// Merges one same-pattern rule into this rule, matching `acl.c`.
+  fn merge(&mut self, perm: u8) {
+    self.perm |= perm;
+  }
 }
 
 /// Command surface one rule covers.
@@ -104,16 +113,23 @@ impl AclSelector {
       db_li: Vec::new(),
       default_allow: true,
       key_default_allow: true,
-      // Valkey 9.2.1 defaults `acl-pubsub-default` to `resetchannels`, so a
-      // selector that never mentions a channel denies every channel.
-      channel_default_allow: false,
+      // The initial user policy is `~* &* +@all alldbs`, so every untouched
+      // dimension is permissive, channels included.
+      channel_default_allow: true,
     }
   }
 
-  /// Fresh parenthesized selector or role root, denying untouched dimensions.
+  /// Fresh parenthesized selector or role root, denying every dimension.
+  ///
+  /// The dimensions are explicitly touched, so the selector is structurally
+  /// identical to a `resetkeys resetchannels -@all` replay.
   #[must_use]
   pub(crate) fn restrictive() -> Self {
     Self {
+      key_touched: true,
+      command_touched: true,
+      command_seed: Some(false),
+      channel_touched: true,
       default_allow: false,
       key_default_allow: false,
       channel_default_allow: false,
@@ -206,15 +222,18 @@ impl AclSelector {
   }
 
   /// Whether `key` is reachable with `required` permission bits.
+  ///
+  /// A required mask of `0` matches any key pattern regardless of its
+  /// read/write bits, which is how read-only commands such as `EXISTS`, `TTL`
+  /// and `TYPE` are checked.
   #[must_use]
   pub(crate) fn allows_key_access(&self, key: &[u8], required: u8) -> bool {
     if !self.key_touched {
-      return self.default_allow;
+      return self.key_default_allow;
     }
     if self.all_keys {
       return true;
     }
-    let required = if required == 0 { PERM_ALL } else { required };
     let mut decision = None;
     let mut has_allow = false;
     for rule in &self.key_rule_li {
@@ -239,7 +258,6 @@ impl AclSelector {
     if self.all_keys {
       return true;
     }
-    let required = if required == 0 { PERM_ALL } else { required };
     self
       .key_rule_li
       .iter()
@@ -258,29 +276,23 @@ impl AclSelector {
     if !self.command_touched {
       return self.default_allow;
     }
-    let has_allow = self.command_rule_li.iter().any(|rule| rule.allow);
-    let mut decision = self
-      .command_seed
-      .unwrap_or(!has_allow && self.default_allow);
+    let mut decision = self.command_seed_allow();
     for rule in &self.command_rule_li {
-      if rule.matches(name, sub, categories) {
+      if rule.matches(name, sub, categories, first_arg) {
         decision = rule.allow;
       }
     }
-    if decision {
-      return true;
-    }
-    let Some(first_arg) = first_arg else {
-      return false;
-    };
-    self.command_rule_li.iter().any(|rule| {
-      rule.allow
-        && matches!(
-          &rule.target,
-          CommandTarget::FirstArg { name: rule_name, arg }
-            if rule_name.eq_ignore_ascii_case(name) && arg.eq_ignore_ascii_case(first_arg)
-        )
-    })
+    decision
+  }
+
+  /// Whether the command seed starts from allow.
+  ///
+  /// A rule set that only grants commands narrows a permissive root to those
+  /// grants, so the rendered seed must be `-@all` for the replay to match.
+  fn command_seed_allow(&self) -> bool {
+    self
+      .command_seed
+      .unwrap_or_else(|| !self.command_rule_li.iter().any(|rule| rule.allow) && self.default_allow)
   }
 
   /// Whether `channel` is reachable.
@@ -346,9 +358,7 @@ impl AclSelector {
       .iter()
       .map(|rule| {
         let mut pattern = String::new();
-        if !rule.allow {
-          pattern.push_str("~!");
-        } else if rule.perm == PERM_READ {
+        if rule.perm == PERM_READ {
           pattern.push_str("%R~");
         } else if rule.perm == PERM_WRITE {
           pattern.push_str("%W~");
@@ -408,29 +418,18 @@ impl AclSelector {
   }
 
   /// Command and category rules formatted as one space-separated clause string.
+  ///
+  /// The command seed is always rendered, so replaying the string can never
+  /// lose a `-@all` and silently grant every command.
   #[must_use]
   pub(crate) fn command_rule_str(&self) -> String {
-    if !self.command_touched {
-      return if self.default_allow {
-        String::from("+@all")
-      } else {
-        String::from("-@all")
-      };
-    }
-    if self.command_seed == Some(true) && self.command_rule_li.is_empty() {
-      return String::from("+@all");
-    }
-    if self.command_seed == Some(false) && self.command_rule_li.is_empty() {
-      return String::from("-@all");
-    }
-    let mut text = String::new();
-    if self.command_seed == Some(true) {
-      text.push_str("+@all");
-    }
-    for (idx, rule) in self.command_rule_li.iter().enumerate() {
-      if idx > 0 || self.command_seed == Some(true) {
-        text.push(' ');
-      }
+    let mut text = if self.command_seed_allow() {
+      String::from("+@all")
+    } else {
+      String::from("-@all")
+    };
+    for rule in &self.command_rule_li {
+      text.push(' ');
       text.push(if rule.allow { '+' } else { '-' });
       match &rule.target {
         CommandTarget::Category(category) => {
@@ -456,8 +455,10 @@ impl AclSelector {
 
   /// Individual ACL clauses that recreate this exact selector when replayed.
   ///
-  /// Untouched dimensions stay unmentioned, so a replay does not materialize a
-  /// `~*` or `resetchannels` clause that a later diff would observe.
+  /// A dimension that still holds its permissive constructor default stays
+  /// unmentioned, so replaying the clauses onto the permissive root preserves
+  /// it. A restrictive untouched dimension is materialized explicitly, so a
+  /// replay can never widen it.
   #[must_use]
   pub(crate) fn record_clause_li(&self) -> Vec<String> {
     let mut out = Vec::new();
@@ -472,6 +473,8 @@ impl AclSelector {
           out.extend(key_li);
         }
       }
+    } else if !self.key_default_allow {
+      out.push(String::from("resetkeys"));
     }
     if self.channel_touched {
       if self.all_channels {
@@ -484,6 +487,8 @@ impl AclSelector {
           out.extend(channel_li);
         }
       }
+    } else if !self.channel_default_allow {
+      out.push(String::from("resetchannels"));
     }
     if let Some(db) = self.db_clause() {
       out.push(db);
@@ -495,6 +500,8 @@ impl AclSelector {
           .split_ascii_whitespace()
           .map(str::to_owned),
       );
+    } else if !self.default_allow {
+      out.push(String::from("-@all"));
     }
     out
   }
@@ -551,9 +558,7 @@ impl AclSelector {
     if self.all_keys {
       return Err(Error::Protocol("ACL key pattern after allkeys"));
     }
-    let (perm, rest, allow) = if let Some(rest) = raw.strip_prefix(b"~!") {
-      (PERM_ALL, rest, false)
-    } else if let Some(rest) = raw.strip_prefix(b"~") {
+    let (perm, rest, allow) = if let Some(rest) = raw.strip_prefix(b"~") {
       (PERM_ALL, rest, true)
     } else {
       parse_permission_prefix(raw)?
@@ -570,6 +575,14 @@ impl AclSelector {
     }
     self.key_touched = true;
     self.all_keys = false;
+    if let Some(existing) = self
+      .key_rule_li
+      .iter_mut()
+      .find(|rule| rule.glob == rest && rule.allow == allow)
+    {
+      existing.merge(perm);
+      return Ok(());
+    }
     self.key_rule_li.push(KeyRule {
       glob: rest.to_vec(),
       perm,
@@ -602,6 +615,12 @@ impl AclSelector {
   fn push_category(&mut self, raw: &[u8], allow: bool) -> Result<()> {
     let category = category_flag(raw).ok_or(Error::Protocol("unknown ACL command category"))?;
     self.command_touched = true;
+    if !allow {
+      self.command_rule_li.retain(|rule| match &rule.target {
+        CommandTarget::FirstArg { name, .. } => !command_category_li(name, None).contains(category),
+        _ => true,
+      });
+    }
     self.command_rule_li.push(CommandRule {
       target: CommandTarget::Category(category),
       allow,
@@ -654,6 +673,18 @@ impl AclSelector {
       },
     };
     self.command_touched = true;
+    if !allow {
+      self.command_rule_li.retain(|rule| match &rule.target {
+        CommandTarget::FirstArg {
+          name: rule_name,
+          arg,
+        } => {
+          !rule_name.eq_ignore_ascii_case(name)
+            || !sub.is_none_or(|sub| arg.eq_ignore_ascii_case(sub))
+        }
+        _ => true,
+      });
+    }
     self.command_rule_li.push(CommandRule { target, allow });
     Ok(())
   }
@@ -661,7 +692,13 @@ impl AclSelector {
 
 impl CommandRule {
   /// Whether this rule matches one invocation.
-  fn matches(&self, name: &[u8], sub: Option<&[u8]>, categories: AclCatFlags) -> bool {
+  fn matches(
+    &self,
+    name: &[u8],
+    sub: Option<&[u8]>,
+    categories: AclCatFlags,
+    first_arg: Option<&[u8]>,
+  ) -> bool {
     match &self.target {
       CommandTarget::Category(category) => categories.contains(*category),
       CommandTarget::Command {
@@ -676,7 +713,13 @@ impl CommandRule {
           Some(rule_sub) => sub.is_some_and(|sub| sub.eq_ignore_ascii_case(rule_sub)),
         }
       }
-      CommandTarget::FirstArg { .. } => false,
+      CommandTarget::FirstArg {
+        name: rule_name,
+        arg,
+      } => {
+        name.eq_ignore_ascii_case(rule_name)
+          && first_arg.is_some_and(|first_arg| arg.eq_ignore_ascii_case(first_arg))
+      }
     }
   }
 }

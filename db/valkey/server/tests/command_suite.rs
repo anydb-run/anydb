@@ -268,10 +268,13 @@ fn acl_policy_round_trips_through_acl_record() {
   assert!(deny_only.allows_command(b"GET"));
   assert!(!deny_only.allows_command(b"FLUSHALL"));
 
-  let mut key_deny = AclPolicy::default();
-  key_deny.apply_clause(b"~!secret:*").expect("deny key");
-  assert!(key_deny.allows_key(b"app:1"));
-  assert!(!key_deny.allows_key(b"secret:1"));
+  let mut key_literal = AclPolicy::default();
+  key_literal
+    .apply_clause(b"~!secret:*")
+    .expect("literal key glob");
+  // `~!pattern` is a literal key glob in Valkey 9.2.1, not a negation.
+  assert!(key_literal.allows_key(b"!secret:1"));
+  assert!(!key_literal.allows_key(b"secret:1"));
 }
 
 #[test]

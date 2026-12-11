@@ -250,7 +250,6 @@ fn malformed_acl_clauses_are_rejected() {
   let mut policy = AclPolicy::default();
   for clause in [
     &b"~"[..],
-    &b"~!"[..],
     &b"host:"[..],
     &b"!host:"[..],
     &b"+"[..],

@@ -282,11 +282,6 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
       .get_role(tenant_id, EngineKind::Valkey, record.role_id, budget)
       .await
       .map_err(|err| Error::Base(err.to_base()))?;
-    if existing.is_some() {
-      // A resident role keeps its authoritative row; the ACL document is the
-      // single source of the user's credentials and policy.
-      return Ok(());
-    }
     let mut snapshot = {
       let map = self.tenant_snapshot_map.borrow();
       map.get(&tenant_id).cloned()
@@ -294,15 +289,41 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
     let Some(mut snapshot) = snapshot.take() else {
       return Err(Error::Protocol("valkey tenant snapshot is not resident"));
     };
-    let role = runtime_tenant_role(record, tenant_id, None);
+    let Some(existing) = existing else {
+      let role = runtime_tenant_role(record, tenant_id, None);
+      upsert_snapshot_role(&mut snapshot, role.clone());
+      self
+        .runtime_role_set
+        .borrow_mut()
+        .insert((tenant_id, role.role_id));
+      self.install_snapshot(snapshot)?;
+      // A tenant persisted in `<prefix>_sys` also receives the role row, so a
+      // peer or a restart resolves it from the authoritative snapshot.
+      if self
+        .loader
+        .load_by_id(tenant_id, budget)
+        .await
+        .map_err(|err| Error::Base(err.to_base()))?
+        .is_some()
+      {
+        self
+          .loader
+          .create_role(&role, budget)
+          .await
+          .map_err(|err| Error::Base(err.to_base()))?;
+      }
+      return Ok(());
+    };
+    if !self.is_runtime_role(tenant_id, record.role_id) {
+      // A resident role keeps its authoritative row; the ACL document is the
+      // single source of the user's credentials and policy.
+      return Ok(());
+    }
+    // A runtime role created with `off` must follow a later `on` or credential
+    // change, so refresh both the local snapshot and the persisted row.
+    let role = runtime_tenant_role(record, tenant_id, Some(&existing));
     upsert_snapshot_role(&mut snapshot, role.clone());
-    self
-      .runtime_role_set
-      .borrow_mut()
-      .insert((tenant_id, role.role_id));
     self.install_snapshot(snapshot)?;
-    // A tenant persisted in `<prefix>_sys` also receives the role row, so a
-    // peer or a restart resolves it from the authoritative snapshot.
     if self
       .loader
       .load_by_id(tenant_id, budget)
@@ -312,7 +333,7 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
     {
       self
         .loader
-        .create_role(&role, budget)
+        .alter_role(&role, budget)
         .await
         .map_err(|err| Error::Base(err.to_base()))?;
     }
@@ -432,7 +453,16 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
   }
 
   /// Replaces the runtime ACL user overrides for `tenant_name` with `record_li`.
-  pub(crate) fn replace_tenant_user_li(&self, tenant_name: &str, record_li: Vec<AclUserRecord>) {
+  ///
+  /// # Errors
+  ///
+  /// Returns the snapshot validation failure without touching the user table,
+  /// so a malformed ACL document can never half-apply.
+  pub(crate) fn replace_tenant_user_li(
+    &self,
+    tenant_name: &str,
+    record_li: Vec<AclUserRecord>,
+  ) -> CoreResult<(), Error> {
     let tenant_id = self.tenant_map.borrow().get(tenant_name).copied();
     if let Some(tenant_id) = tenant_id {
       let snapshot = {
@@ -440,6 +470,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
         map.get(&tenant_id).cloned()
       };
       if let Some(mut snapshot) = snapshot {
+        let mut added_li = Vec::new();
         for record in &record_li {
           if snapshot
             .role_li
@@ -450,10 +481,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
           }
           let role = runtime_tenant_role(record, tenant_id, None);
           upsert_snapshot_role(&mut snapshot, role.clone());
-          self
-            .runtime_role_set
-            .borrow_mut()
-            .insert((tenant_id, role.role_id));
+          added_li.push(role.role_id);
         }
         // A deleted runtime user must lose the role row that backed its
         // connection lease, otherwise a peer could still authenticate it.
@@ -471,12 +499,15 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
           snapshot
             .role_li
             .retain(|role| !stale_li.contains(&role.role_id));
-          let mut set = self.runtime_role_set.borrow_mut();
-          for role_id in stale_li {
-            set.remove(&(tenant_id, role_id));
-          }
         }
-        let _ = self.install_snapshot(snapshot);
+        self.install_snapshot(snapshot)?;
+        let mut set = self.runtime_role_set.borrow_mut();
+        for role_id in added_li {
+          set.insert((tenant_id, role_id));
+        }
+        for role_id in stale_li {
+          set.remove(&(tenant_id, role_id));
+        }
       }
     }
     let mut map = self.user_map.borrow_mut();
@@ -485,6 +516,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
       let key = (record.tenant_name.clone(), record.name.clone());
       map.insert(key, record);
     }
+    Ok(())
   }
 
   /// Replaces the runtime RBAC roles of `tenant_name` with `role_li`.

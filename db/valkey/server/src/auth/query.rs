@@ -211,7 +211,13 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
         verifier_li: Vec::new(),
         role_id: self.user_role_id(tenant_name, name),
         role_name_li: Vec::new(),
-        policy: self.resident_policy(tenant_name, name)?,
+        // An existing resident role keeps its compiled policy, while a brand
+        // new runtime user starts from the least-privilege policy.
+        policy: if self.is_resident_role(tenant_name, name) {
+          self.resident_policy(tenant_name, name)?
+        } else {
+          AclPolicy::restrictive()
+        },
       },
     };
     apply_user_clause_li(self, tenant_name, &mut record, clause_li)?;
@@ -257,7 +263,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
     Ok(role)
   }
 
-  /// Resident policy of one role, or the permissive default when it is unknown.
+  /// Resident policy of one role, or the least-privilege policy when it is unknown.
   fn resident_policy(&self, tenant_name: &str, name: &str) -> Result<AclPolicy, Error> {
     let role_key = (
       LocalHipStr::from(tenant_name.to_owned()),
@@ -266,7 +272,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
     let role_id = self.role_id_map.borrow().get(&role_key).copied();
     let tenant_id = self.tenant_map.borrow().get(tenant_name).copied();
     let (Some(role_id), Some(tenant_id)) = (role_id, tenant_id) else {
-      return Ok(AclPolicy::default());
+      return Ok(AclPolicy::restrictive());
     };
     self.role_policy(tenant_id, role_id)
   }

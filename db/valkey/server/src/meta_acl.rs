@@ -105,7 +105,7 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
     }
     drop(txn);
     self.auth().replace_tenant_role_li(tenant_name, role_li);
-    self.auth().replace_tenant_user_li(tenant_name, record_li);
+    self.auth().replace_tenant_user_li(tenant_name, record_li)?;
     self
       .auth()
       .refresh_tenant_if_present(tenant_id, TimeoutBudget::empty())

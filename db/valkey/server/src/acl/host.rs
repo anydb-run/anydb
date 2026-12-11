@@ -32,6 +32,12 @@ pub(crate) fn validate_host_pattern(pattern: &[u8]) -> Result<()> {
   let Ok(text) = from_utf8(pattern) else {
     return Err(Error::Protocol("invalid ACL host pattern"));
   };
+  if text
+    .bytes()
+    .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+  {
+    return Err(Error::Protocol("invalid ACL host pattern"));
+  }
   if text.contains('/') {
     parse_cidr(text).ok_or(Error::Protocol("invalid ACL host CIDR"))?;
   }
@@ -95,6 +101,10 @@ impl Cidr {
 fn parse_cidr(pattern: &str) -> Option<Cidr> {
   let (network, prefix) = pattern.split_once('/')?;
   let network: IpAddr = network.parse().ok()?;
+  // Only an unsigned decimal prefix is valid; `parse` alone would accept `+24`.
+  if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
+    return None;
+  }
   let raw_prefix: u16 = prefix.parse().ok()?;
   let mapped = matches!(&network, IpAddr::V6(addr) if addr.to_ipv4_mapped().is_some());
   let network = network.to_canonical();
