@@ -330,6 +330,44 @@ fn owned_by_attachment_keeps_the_target_column_watermark() -> TestResult {
 }
 
 #[test]
+fn rebinding_a_native_serial_sequence_keeps_the_target_column_counter() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    // Drive the original sequence cursor explicitly: an implicit identity
+    // `DEFAULT` only advances the column watermark, so `nextval` records the
+    // last allocated value the rebind must carry onto the detached key.
+    exec_all(
+      &mut f.admin,
+      "CREATE TABLE rb_t1 (id serial PRIMARY KEY);\
+       INSERT INTO rb_t1 (id) VALUES (nextval('rb_t1_id_seq'));\
+       CREATE TABLE rb_t2 (id serial PRIMARY KEY);\
+       INSERT INTO rb_t2 (id) VALUES (DEFAULT);\
+       INSERT INTO rb_t2 (id) VALUES (DEFAULT);\
+       INSERT INTO rb_t2 (id) VALUES (DEFAULT);\
+       ALTER SEQUENCE rb_t1_id_seq OWNED BY rb_t2.id;\
+       INSERT INTO rb_t2 (id) VALUES (DEFAULT);",
+    )
+    .await?;
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT id FROM rb_t2 WHERE id = 4")
+        .await?
+        .as_deref(),
+      Some("4"),
+      "rebinding a native serial sequence must not rewind the target column"
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT nextval('rb_t1_id_seq')")
+        .await?
+        .as_deref(),
+      Some("2"),
+      "the detached serial sequence continues on its own allocation key"
+    );
+    Ok(())
+  })
+}
+
+#[test]
 fn alter_sequence_owned_by_rejects_a_missing_or_cross_schema_target() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
