@@ -20,6 +20,14 @@ use crate::{
   session::AclSyncClock,
 };
 
+/// Result of one `ACL DELUSER` batch.
+pub(crate) enum AclDelUserOutcome {
+  /// Deleted `removed` documents at `commit_tso`; both are zero when none existed.
+  Removed { removed: u64, commit_tso: Tso },
+  /// One requested name is a resident role whose authoritative row must stay.
+  ResidentRole(Box<str>),
+}
+
 impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
   /// Reloads `tenant_name`'s runtime ACL documents when CDC marked them dirty.
   ///
@@ -235,13 +243,14 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
       .await?;
     self.auth().upsert_user(updated);
     self.advance_acl_change_tso(tenant_id, commit_tso.get());
+    self.advance_acl_user_change_tso(tenant_id, user_name, commit_tso.get());
     Ok(commit_tso)
   }
 
   /// Deletes a batch of runtime ACL users from `<prefix>_sys`.
   ///
-  /// Every document delete commits in one transaction, so a failure never
-  /// leaves the in-memory table and KV state split across a partial batch.
+  /// The tenant guard and the target rows are locked before they are read, so
+  /// the batch commits once and serializes with every other ACL writer.
   ///
   /// # Errors
   ///
@@ -251,7 +260,7 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
     tenant_id: TenantId,
     tenant_name: &str,
     raw_name_li: &[CmdArg<'_>],
-  ) -> Result<(u64, Tso)> {
+  ) -> Result<AclDelUserOutcome> {
     let mut name_li = Vec::with_capacity(raw_name_li.len());
     let mut seen = HashSet::with_capacity(raw_name_li.len());
     for raw in raw_name_li {
@@ -262,21 +271,12 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
       }
     }
     if name_li.is_empty() {
-      return Ok((0, Tso::ZERO));
+      return Ok(AclDelUserOutcome::Removed {
+        removed: 0,
+        commit_tso: Tso::ZERO,
+      });
     }
-    let _snapshot_tso = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await?;
-    let runtime_li: Vec<AclUserRecord> = name_li
-      .iter()
-      .filter_map(|name| self.auth().user(tenant_name, name))
-      .collect();
-    if runtime_li.is_empty() {
-      return Ok((0, Tso::ZERO));
-    }
-    let existing_li: Vec<&str> = runtime_li
-      .iter()
-      .map(|record| record.name.as_str())
-      .collect();
-    let key_li: Vec<Vec<u8>> = existing_li
+    let key_li: Vec<Vec<u8>> = name_li
       .iter()
       .map(|name| {
         acl_doc_key(
@@ -287,53 +287,104 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
         )
       })
       .collect();
-    let mutation_li: Vec<MutationEntry> = key_li
-      .iter()
-      .map(|key| MutationEntry::delete(key))
-      .collect();
-    let primary = key_li
-      .first()
-      .ok_or(Error::Protocol("valkey ACL delete batch is empty"))?;
+    let guard = acl_guard_key(tenant_id);
     let client = self.control_client();
-    let mut commit_tso = Tso::ZERO;
     for attempt in 0..META_CAS_MAX_RETRY {
-      let mut txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
+      let mut txn = TiKvTxn::begin(client.clone(), acl_txn_cfg(), TimeoutBudget::empty())
         .await
         .map_err(|err| kv_error("valkey ACL delete txn begin failed", err))?;
-      txn
-        .record_mutation_li(mutation_li.clone(), primary)
-        .map_err(|err| kv_error("valkey ACL delete record failed", err))?;
+      txn.ensure_primary(&guard);
+      let guard_li = [guard.clone()];
+      let locked = txn
+        .lock_and_fetch_li(&guard_li, false, false)
+        .await
+        .map_err(|err| kv_error("valkey ACL delete lock failed", err));
+      finish_acl_txn(&mut txn, locked).await?;
+      // The guard waits for in-flight ACL writers, so this scan sees every commit.
+      let synced = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await;
+      let snapshot_tso = finish_acl_txn(&mut txn, synced).await?;
+      // A resident role needs its authoritative row; deleting only its override fakes success.
+      for name in &name_li {
+        if self.auth().is_resident_role(tenant_name, name) {
+          let _ = txn.rollback().await;
+          return Ok(AclDelUserOutcome::ResidentRole(Box::from(*name)));
+        }
+      }
+      let locked = txn
+        .lock_and_fetch_li(&key_li, false, false)
+        .await
+        .map_err(|err| kv_error("valkey ACL delete lock failed", err));
+      let value_li = finish_acl_txn(&mut txn, locked).await?;
+      let existing_li: Vec<&str> = name_li
+        .iter()
+        .zip(value_li.iter())
+        .filter(|(_, value)| value.is_some())
+        .map(|(name, _)| *name)
+        .collect();
+      if existing_li.is_empty() {
+        // The scan observed the absence, so parked sessions of the requested
+        // names must not resume even though this node deleted no row.
+        let tso = snapshot_tso.map_or(0, Tso::get);
+        for name in &name_li {
+          self.advance_acl_user_change_tso(tenant_id, name, tso);
+        }
+        let _ = txn.rollback().await;
+        return Ok(AclDelUserOutcome::Removed {
+          removed: 0,
+          commit_tso: Tso::ZERO,
+        });
+      }
+      let mutation_li: Vec<MutationEntry> = key_li
+        .iter()
+        .zip(value_li.iter())
+        .filter(|(_, value)| value.is_some())
+        .map(|(key, _)| MutationEntry::delete(key))
+        .collect();
+      let recorded = txn
+        .record_mutation_li(mutation_li, &key_li[0])
+        .map_err(|err| kv_error("valkey ACL delete record failed", err));
+      finish_acl_txn(&mut txn, recorded).await?;
       match txn.commit().await {
         Ok(outcome) => {
-          commit_tso = Tso::new(outcome.commit_ts);
-          break;
+          let commit_tso = Tso::new(outcome.commit_ts);
+          let removed = u64::try_from(existing_li.len())
+            .map_err(|_| Error::Protocol("valkey ACL delete count overflow"))?;
+          for name in &existing_li {
+            if let Some(record) = self.auth().user(tenant_name, name)
+              && record.is_runtime_role
+            {
+              self
+                .auth()
+                .drop_runtime_role(tenant_id, record.role_id)
+                .await?;
+            }
+          }
+          for name in &existing_li {
+            let _removed = self.auth().del_user(tenant_name, name);
+          }
+          // Revoke every requested name, including one a peer already removed.
+          for name in &name_li {
+            self.advance_acl_user_change_tso(tenant_id, name, commit_tso.get());
+          }
+          self.advance_acl_change_tso(tenant_id, commit_tso.get());
+          return Ok(AclDelUserOutcome::Removed {
+            removed,
+            commit_tso,
+          });
         }
         Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
+          let _ = txn.rollback().await;
           cas_backoff_wait(attempt, TimeoutBudget::empty())
             .await
             .map_err(Error::Base)?;
         }
-        Err(err) => return Err(kv_error("valkey ACL delete commit failed", err)),
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(kv_error("valkey ACL delete commit failed", err));
+        }
       }
     }
-    if commit_tso == Tso::ZERO {
-      return Err(Error::Protocol("valkey ACL delete retry exhausted"));
-    }
-    let removed = u64::try_from(existing_li.len())
-      .map_err(|_| Error::Protocol("valkey ACL delete count overflow"))?;
-    for name in existing_li {
-      let _removed = self.auth().del_user(tenant_name, name);
-    }
-    for record in runtime_li {
-      if record.is_runtime_role {
-        self
-          .auth()
-          .drop_runtime_role(tenant_id, record.role_id)
-          .await?;
-      }
-    }
-    self.advance_acl_change_tso(tenant_id, commit_tso.get());
-    Ok((removed, commit_tso))
+    Err(Error::Protocol("valkey ACL delete retry exhausted"))
   }
 
   /// Applies one runtime RBAC role with a transaction-scoped CAS.
@@ -416,6 +467,11 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
       .await?;
     self.auth().upsert_role(updated);
     self.advance_acl_change_tso(tenant_id, commit_tso.get());
+    // Every member inherits the edited selectors, so its parked sessions reject
+    // the stale policy on resume.
+    for user in self.auth().user_name_li_with_role(tenant_name, role_name) {
+      self.advance_acl_user_change_tso(tenant_id, &user, commit_tso.get());
+    }
     Ok(commit_tso)
   }
 
@@ -520,6 +576,10 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
           let removed = u64::try_from(existing_li.len())
             .map_err(|_| Error::Protocol("valkey ACL role delete count overflow"))?;
           for name in existing_li {
+            // Read members before the row disappears; a racing grant may still use it.
+            for user in self.auth().user_name_li_with_role(tenant_name, name) {
+              self.advance_acl_user_change_tso(tenant_id, &user, commit_tso.get());
+            }
             let _removed = self.auth().del_role(tenant_name, name);
           }
           self.advance_acl_change_tso(tenant_id, commit_tso.get());
