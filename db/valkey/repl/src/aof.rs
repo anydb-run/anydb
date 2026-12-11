@@ -11,6 +11,7 @@ use anydb_base::TimeoutBudget;
 use anydb_valkey_proto::{RespDecoder, RespFrame};
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
+use itoa::Buffer;
 
 use crate::{
   error::{Error, Result},
@@ -184,7 +185,7 @@ impl AofWriter {
         let written = self.write_body(key, value, budget, abort)?;
         match expire_at_ms {
           Some(expire_at_ms) if written => {
-            let mut expire_text = itoa::Buffer::new();
+            let mut expire_text = Buffer::new();
             let text = expire_text.format(*expire_at_ms);
             self.command(&[CMD_PEXPIREAT, key, text.as_bytes()], budget, abort)
           }
@@ -198,7 +199,7 @@ impl AofWriter {
     if self.db_id == Some(db_id) {
       return Ok(());
     }
-    let mut db_text = itoa::Buffer::new();
+    let mut db_text = Buffer::new();
     self.command(
       &[CMD_SELECT, db_text.format(db_id).as_bytes()],
       budget,
@@ -272,10 +273,10 @@ impl AofWriter {
         let mut written = false;
         for entry in entry_li {
           let mut id_text = Vec::with_capacity(21);
-          let mut ms_text = itoa::Buffer::new();
+          let mut ms_text = Buffer::new();
           id_text.extend_from_slice(ms_text.format(entry.id.ms).as_bytes());
           id_text.push(b'-');
-          let mut seq_text = itoa::Buffer::new();
+          let mut seq_text = Buffer::new();
           id_text.extend_from_slice(seq_text.format(entry.id.seq).as_bytes());
           let mut arg_li = Vec::with_capacity(3 + entry.field_li.len() * 2);
           arg_li.push(CMD_XADD);
@@ -314,7 +315,7 @@ impl AofWriter {
     self.command(&arg_li, budget, abort)?;
     for field in field_li {
       if let Some(expire_at_ms) = field.expire_at_ms {
-        let mut expire_text = itoa::Buffer::new();
+        let mut expire_text = Buffer::new();
         let text = expire_text.format(expire_at_ms);
         self.command(
           &[
@@ -350,7 +351,7 @@ impl AofWriter {
     if self.buf.len().saturating_add(frame_len) > MAX_AOF_BUFFER_BYTES {
       return Err(Error::Aof("AOF output buffer exceeded its bound"));
     }
-    let mut num = itoa::Buffer::new();
+    let mut num = Buffer::new();
     self.buf.push(b'*');
     self
       .buf
@@ -767,7 +768,7 @@ fn checkpoint(budget: TimeoutBudget, abort: &AbortToken) -> Result<()> {
 
 /// Number of decimal digits of one unsigned value.
 fn decimal_digit_cnt(value: u64) -> usize {
-  let mut text = itoa::Buffer::new();
+  let mut text = Buffer::new();
   text.format(value).len()
 }
 

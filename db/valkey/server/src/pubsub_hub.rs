@@ -692,7 +692,7 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
       return 1;
     }
     self.apply_watch_event(&WatchEvent {
-      payload: anydb_cdc::WatchPayload::Key(change.key.clone()),
+      payload: WatchPayload::Key(change.key.clone()),
       resolved_ts: change.commit_ts,
       kind: WatchKind::StreamRead,
     })

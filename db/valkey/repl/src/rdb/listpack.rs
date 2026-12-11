@@ -7,6 +7,7 @@
 
 use core::mem::size_of;
 
+use itoa::Buffer;
 use zerocopy::{
   FromBytes, Immutable, KnownLayout, Unaligned,
   byteorder::little_endian::{U16 as LeU16, U32 as LeU32},
@@ -79,7 +80,7 @@ pub(super) fn decode_intset(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
       )),
       _ => i64::from_le_bytes(chunk.try_into().map_err(|_| Error::Corrupt)?),
     };
-    let mut text = itoa::Buffer::new();
+    let mut text = Buffer::new();
     item_li.push(text.format(value).as_bytes().to_vec());
   }
   Ok(item_li)
@@ -200,6 +201,6 @@ fn backlen_width(entry_len: usize) -> usize {
 
 /// Renders one listpack integer as decimal bytes.
 fn decimal(value: i64) -> Vec<u8> {
-  let mut text = itoa::Buffer::new();
+  let mut text = Buffer::new();
   text.format(value).as_bytes().to_vec()
 }

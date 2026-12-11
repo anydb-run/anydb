@@ -10,6 +10,7 @@ use core::str::from_utf8;
 
 use anydb_engine_spi::CdcOrigin;
 use anydb_valkey_proto::{Error as ProtoError, RespDecoder, RespFrame, RespVersion, encode_vec};
+use itoa::Buffer;
 
 use crate::{
   error::{Error, Result},
@@ -568,7 +569,7 @@ impl ReplicaClient {
     match self.cfg.checkpoint {
       Some(pos) => {
         let next = pos.offset.checked_add(1).ok_or(Error::OffsetOverflow)?;
-        let mut offset_text = itoa::Buffer::new();
+        let mut offset_text = Buffer::new();
         command(&[CMD_PSYNC, &pos.repl_id, offset_text.format(next).as_bytes()])
       }
       None => command(&[CMD_PSYNC, b"?", b"-1"]),

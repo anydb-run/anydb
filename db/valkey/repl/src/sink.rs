@@ -1,6 +1,6 @@
 //! Outbound CDC batch encoder for PSYNC2 subscribers.
 
-use anydb_base::{EngineKind, Error, TimeoutBudget, Tso};
+use anydb_base::{EngineKind, Error, TimeoutBudget, TimeoutKind, Tso};
 use anydb_engine_spi::{LogicalBatch, ReplSinkSpi};
 use anydb_valkey_proto::RespVersion;
 use hio_sync::AbortToken;
@@ -97,7 +97,7 @@ fn sink_error(err: ReplError) -> Error {
   match err {
     ReplError::Base(err) => err,
     ReplError::Canceled => Error::Canceled,
-    ReplError::Timeout => Error::Timeout(anydb_base::TimeoutKind::Statement),
+    ReplError::Timeout => Error::Timeout(TimeoutKind::Statement),
     ReplError::Corrupt
     | ReplError::Protocol(_)
     | ReplError::Rdb(_)

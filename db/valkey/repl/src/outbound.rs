@@ -12,6 +12,7 @@ use anydb_valkey_store::{
   ValkeyType, db_prefix, decode_meta, hash_inline_decode, hash_row_decode, int64_value,
   set_inline_decode, zset_inline_decode, zset_score_decode,
 };
+use itoa::Buffer;
 
 use crate::{
   error::{Error, Result},
@@ -757,13 +758,13 @@ fn push_command(frame_li: &mut Vec<Vec<u8>>, arg_li: &[&[u8]], version: RespVers
 
 /// Renders one unsigned integer as decimal bytes.
 fn decimal(value: u64) -> Vec<u8> {
-  let mut text = itoa::Buffer::new();
+  let mut text = Buffer::new();
   text.format(value).as_bytes().to_vec()
 }
 
 /// Renders one signed integer as decimal bytes.
 fn decimal_i64(value: i64) -> Vec<u8> {
-  let mut text = itoa::Buffer::new();
+  let mut text = Buffer::new();
   text.format(value).as_bytes().to_vec()
 }
 

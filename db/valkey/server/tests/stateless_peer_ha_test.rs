@@ -1,5 +1,6 @@
 //! Stateless multi-peer Valkey HA compatibility suite over shared cluster storage.
 
+use anydb_base::TimeoutBudget;
 mod support;
 use core::time::Duration;
 use std::{
@@ -598,7 +599,7 @@ async fn scan_pubsub(shared: &SharedMockValkey) -> Vec<(Vec<u8>, Vec<u8>)> {
       busy_threshold_ms: 0,
       not_fill_cache: false,
       request_source: "stateless_peer_ha".into(),
-      budget: anydb_base::TimeoutBudget::empty(),
+      budget: TimeoutBudget::empty(),
       now: Instant::now(),
     })
     .await

@@ -10,6 +10,7 @@
 use core::result::Result as CoreResult;
 
 use anydb_valkey_proto::{Error as ProtoError, RespDecoder};
+use itoa::Buffer;
 use zerocopy::FromBytes;
 
 use crate::{
@@ -630,7 +631,7 @@ fn special_string(raw: &[u8], at: usize, kind: u8, limit: &RdbLimit) -> Attempt<
 
 /// Renders one RDB integer string as decimal bytes.
 fn int_bytes(value: i64) -> Vec<u8> {
-  let mut text = itoa::Buffer::new();
+  let mut text = Buffer::new();
   text.format(value).as_bytes().to_vec()
 }
 
