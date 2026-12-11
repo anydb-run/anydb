@@ -16,8 +16,8 @@ use std::{
 
 use anydb::{AnyDbConfig, CoreClusterRuntime, RuntimeCdcFeed};
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, Error as BaseError, Result as BaseResult, RoleId,
-  RoleScope, TenantId, TimeoutCeiling, Tso,
+  AuthCredential, EngineKind, Error as BaseError, Result as BaseResult, RoleId, RoleScope,
+  TenantId, TimeoutCeiling, Tso,
 };
 use anydb_kv::KvClient;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -25,8 +25,8 @@ use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_runtime_mock::{MockCdcFeed, mock_cluster_runtime_with};
 use anydb_tenant::{EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot};
 use anydb_valkey_server::{
-  ActiveSessionTable, CdcBatch, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, ValkeyAuth, ValkeyBackend,
-  ValkeyCdcHandle, ValkeyServer, consume_cdc_row_feed, core_cfg, meta_cdc_range,
+  ActiveSessionTable, CdcBatch, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, PhysScope, ValkeyAuth,
+  ValkeyBackend, ValkeyCdcHandle, ValkeyServer, consume_cdc_row_feed, core_cfg, meta_cdc_range,
   meta_codec::decode_cancel_signal_tail,
 };
 use hio::{
@@ -282,7 +282,7 @@ enum Scope {
   Func,
   Meta {
     tenant_id: TenantId,
-    db_id: DatabaseId,
+    scope: PhysScope,
   },
 }
 fn open_feed(
@@ -310,8 +310,8 @@ fn open_feed(
       DATA_CDC_RANGE_LI[2].0.to_vec(),
       DATA_CDC_RANGE_LI[2].1.to_vec(),
     ),
-    Scope::Meta { tenant_id, db_id } => {
-      let (begin, end) = meta_cdc_range(tenant_id, db_id);
+    Scope::Meta { tenant_id, scope } => {
+      let (begin, end) = meta_cdc_range(tenant_id, scope);
       runtime.open_key_range_cdc(EngineKind::Valkey, Tso::new(start_ts), begin, end)
     }
   }
@@ -373,17 +373,17 @@ fn spawn_consumer(
     start_ts,
   );
   spawn_local(async move {
-    let mut opened_li: Vec<(TenantId, DatabaseId)> = Vec::new();
+    let mut opened_li: Vec<(TenantId, PhysScope)> = Vec::new();
     loop {
-      for (tenant_id, db_id) in cdc.blocked_scope_li() {
+      for (tenant_id, scope) in cdc.blocked_scope_li() {
         if !opened_li
           .iter()
-          .any(|(held_tid, held_db)| *held_tid == tenant_id && *held_db == db_id)
+          .any(|(held_tid, held_scope)| *held_tid == tenant_id && *held_scope == scope)
         {
-          opened_li.push((tenant_id, db_id));
+          opened_li.push((tenant_id, scope));
           spawn_feed(
             Rc::clone(&runtime),
-            Scope::Meta { tenant_id, db_id },
+            Scope::Meta { tenant_id, scope },
             cdc.clone(),
             stop.clone(),
             start_ts,

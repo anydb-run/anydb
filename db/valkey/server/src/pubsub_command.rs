@@ -17,9 +17,10 @@ use hio_buf::LocalBufMut;
 
 use crate::{
   acl::AclPolicy,
-  command::{SessionControl, clamp_i64},
+  command::SessionControl,
   command_acl::{put_parse_error, sanitize_reply_text},
   error::Result,
+  login_reply::clamp_i64,
   meta_codec::encode_pubsub_value,
   pubsub::SubKind,
   server::ValkeyServer,

@@ -15,8 +15,9 @@ use hipstr::LocalHipStr;
 
 use crate::{
   acl_category::CommandCategory,
-  command::{SERVER_VERSION, SessionControl, clamp_i64, put_str},
+  command::{SERVER_VERSION, SessionControl},
   error::Result,
+  login_reply::{clamp_i64, put_str},
   meta_codec::{client_core_id, client_node_id},
   server::ValkeyServer,
   session::{CLIENT_NAME_MAX_BYTE, ValkeySession},

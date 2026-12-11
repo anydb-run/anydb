@@ -23,14 +23,14 @@ use core::future::Future;
 use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc, time::Duration};
 
 use anydb::{CdcFeedSpi, CoreClusterRuntime, RuntimeCdcFeed};
-use anydb_base::{DatabaseId, EngineKind, Error as AnydbBaseError, TenantId, Tso};
+use anydb_base::{EngineKind, Error as AnydbBaseError, TenantId, Tso};
 use anydb_kv::KvClient;
 use anydb_net::{CoreServer, CoreStat as ServerStat, NetListener, Shutdown, TlsMode};
 use anydb_tenant::parse_acl_doc_key;
 use anydb_usage::UsageSender;
 use anydb_valkey_server::{
-  ActiveSessionTable, CdcBatch, CdcDrainOutcome, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, ValkeyAuth,
-  ValkeyAuthPlane, ValkeyBackend, ValkeyBootstrapReq, ValkeyCdcHandle, ValkeyServer,
+  ActiveSessionTable, CdcBatch, CdcDrainOutcome, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, PhysScope,
+  ValkeyAuth, ValkeyAuthPlane, ValkeyBackend, ValkeyBootstrapReq, ValkeyCdcHandle, ValkeyServer,
   ValkeyTenantStore, bootstrap_default_valkey, consume_cdc_row_feed, core_cfg, meta_cdc_range,
   meta_codec::{db_map_cdc_range, decode_cancel_signal_tail},
 };
@@ -254,15 +254,15 @@ enum FeedScope {
   Func,
   /// `SYS_VALKEY_DB_MAP` rotation rows.
   DbMap,
-  /// Metadata rows of one database that holds a blocked consumer.
+  /// Metadata rows of one physical database that holds a blocked consumer.
   Meta {
     tenant_id: TenantId,
-    db_id: DatabaseId,
+    scope: PhysScope,
   },
 }
 
-/// Tenant and database of one metadata feed.
-type MetaScope = (TenantId, DatabaseId);
+/// Tenant and physical scope of one metadata feed.
+type MetaScope = (TenantId, PhysScope);
 
 /// One open metadata feed and its idle debounce counter.
 struct MetaFeedSlot {
@@ -356,8 +356,8 @@ fn open_feed(
       let (begin, end) = db_map_cdc_range();
       cluster.open_key_range_cdc(EngineKind::Valkey, Tso::new(start_ts), begin, end)
     }
-    FeedScope::Meta { tenant_id, db_id } => {
-      let (begin, end) = meta_cdc_range(tenant_id, db_id);
+    FeedScope::Meta { tenant_id, scope } => {
+      let (begin, end) = meta_cdc_range(tenant_id, scope);
       cluster.open_key_range_cdc(EngineKind::Valkey, Tso::new(start_ts), begin, end)
     }
   }
@@ -425,9 +425,9 @@ fn spawn_feed_task(
       // A metadata feed opened after a waiter parked may start above the commit
       // that waiter missed, so one explicit wake makes every parked consumer
       // of the scope recheck before the feed starts delivering.
-      if let FeedScope::Meta { tenant_id, db_id } = scope {
+      if let FeedScope::Meta { tenant_id, scope } = scope {
         for handle in handle_li.iter() {
-          handle.wake_scope(tenant_id, db_id);
+          handle.wake_scope(tenant_id, scope);
         }
       }
       let progressed = match consume_cdc_row_feed(
@@ -530,7 +530,7 @@ fn spawn_meta_coordinator(
         if opened_li.iter().any(|(held, _)| held == key) {
           continue;
         }
-        let (tenant_id, db_id) = *key;
+        let (tenant_id, scope) = *key;
         let Some(start_ts) = current_tso(&cluster, &stop).await else {
           return;
         };
@@ -544,7 +544,7 @@ fn spawn_meta_coordinator(
         ));
         spawn_feed_task(
           Rc::clone(&cluster),
-          FeedScope::Meta { tenant_id, db_id },
+          FeedScope::Meta { tenant_id, scope },
           Rc::clone(&handle_li),
           node_id,
           &child,

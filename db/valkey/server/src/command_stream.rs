@@ -11,13 +11,13 @@ use anydb_valkey_queue::{
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
-  backend::StoreCtx,
   command_store::{
     arity_err, integer_reply, parse_positive_count, parse_u64, queue_err, syntax_err,
   },
   command_stream_group::exec_stream_group_cmd,
   error::Result,
   reply::ReplySink,
+  store_ctx::StoreCtx,
 };
 
 /// Executes one stream command or returns `false` when `name` is not one.

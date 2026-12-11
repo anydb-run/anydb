@@ -223,6 +223,135 @@ async fn lua_select_switches_the_script_database() {
 }
 
 #[hio::test]
+async fn select_errors_split_syntax_and_range() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  for (raw, expected) in [
+    (
+      b"abc".as_slice(),
+      b"-ERR value is not an integer or out of range\r\n".as_slice(),
+    ),
+    (
+      b"-0".as_slice(),
+      b"-ERR value is not an integer or out of range\r\n".as_slice(),
+    ),
+    (
+      b"-1".as_slice(),
+      b"-ERR DB index is out of range\r\n".as_slice(),
+    ),
+  ] {
+    let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", raw]).await;
+    assert_eq!(out, expected, "SELECT {}", String::from_utf8_lossy(raw));
+  }
+}
+
+#[hio::test]
+async fn swapdb_errors_name_the_offending_argument() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  let (out, _) = run_cmd(&server, &mut session, &[b"SWAPDB", b"x", b"1"]).await;
+  assert_eq!(out, b"-ERR invalid first DB index\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"SWAPDB", b"0", b"x"]).await;
+  assert_eq!(out, b"-ERR invalid second DB index\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"SWAPDB", b"-1", b"0"]).await;
+  assert_eq!(out, b"-ERR DB index is out of range\r\n");
+}
+
+#[hio::test]
+async fn swapdb_with_one_database_is_a_noop() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  let (..) = run_cmd(&server, &mut session, &[b"SET", b"k", b"v"]).await;
+  let (out, _) = run_cmd(&server, &mut session, &[b"SWAPDB", b"7", b"7"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"GET", b"k"]).await;
+  assert_eq!(bulk(&out), RespFrame::Bulk(Some(b"v")));
+}
+
+#[hio::test]
+async fn missing_move_and_copy_sources_report_zero() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  let (out, _) = run_cmd(&server, &mut session, &[b"MOVE", b"absent", b"3"]).await;
+  assert_eq!(out, b":0\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"COPY", b"absent", b"x"]).await;
+  assert_eq!(out, b":0\r\n");
+}
+
+#[hio::test]
+async fn watch_of_an_absent_key_aborts_on_a_swap() {
+  let server = mock_server();
+  let mut watcher = login(&server, 1).await;
+  let (out, _) = run_cmd(&server, &mut watcher, &[b"WATCH", b"absent"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let mut admin = login(&server, 2).await;
+  let (out, _) = run_cmd(&server, &mut admin, &[b"SWAPDB", b"0", b"1"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut watcher, &[b"MULTI"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut watcher, &[b"GET", b"absent"]).await;
+  assert_eq!(out, b"+QUEUED\r\n");
+  let (out, _) = run_cmd(&server, &mut watcher, &[b"EXEC"]).await;
+  assert_eq!(out, b"*-1\r\n");
+}
+
+#[hio::test]
+async fn flush_sync_modes_rotate_and_clear() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  let (..) = run_cmd(&server, &mut session, &[b"SET", b"a", b"1"]).await;
+  let (out, _) = run_cmd(&server, &mut session, &[b"FLUSHDB", b"SYNC"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"GET", b"a"]).await;
+  assert_eq!(bulk(&out), RespFrame::Bulk(None));
+  let (..) = run_cmd(&server, &mut session, &[b"SET", b"b", b"2"]).await;
+  let (out, _) = run_cmd(&server, &mut session, &[b"FLUSHALL", b"SYNC"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"DBSIZE"]).await;
+  assert_eq!(out, b":0\r\n");
+}
+
+#[hio::test]
+async fn lua_select_errors_split_syntax_and_range() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  for (db, expected) in [
+    (
+      b"'abc'".as_slice(),
+      b"ERR value is not an integer or out of range".as_slice(),
+    ),
+    (b"-1".as_slice(), b"ERR DB index is out of range".as_slice()),
+  ] {
+    let mut script = b"return redis.call('SELECT', ".to_vec();
+    script.extend_from_slice(db);
+    script.extend_from_slice(b")");
+    let arg_li: Vec<&[u8]> = vec![b"EVAL", script.as_slice(), b"0"];
+    let (out, _) = run_cmd(&server, &mut session, &arg_li).await;
+    assert!(
+      out.windows(expected.len()).any(|win| win == expected),
+      "Lua SELECT {} reply {:?}",
+      String::from_utf8_lossy(db),
+      String::from_utf8_lossy(&out)
+    );
+  }
+}
+
+#[hio::test]
+async fn lua_write_registers_a_nonzero_database() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  let script = b"redis.call('SELECT', 9)\nreturn redis.call('SET', KEYS[1], 'lua')";
+  let (out, _) = run_cmd(&server, &mut session, &[b"EVAL", script, b"1", b"k"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let mut other = login(&server, 2).await;
+  let (out, _) = run_cmd(&server, &mut other, &[b"INFO", b"keyspace"]).await;
+  let text = String::from_utf8_lossy(&out);
+  assert!(text.contains("db9:keys=1"), "INFO keyspace {text}");
+  let (out, _) = run_cmd(&server, &mut other, &[b"FLUSHALL"]).await;
+  assert_eq!(out, b"+OK\r\n");
+}
+
+#[hio::test]
 async fn flushdb_rotates_and_keeps_the_database_usable() {
   let server = mock_server();
   let mut session = login(&server, 1).await;

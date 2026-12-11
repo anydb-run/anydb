@@ -3,303 +3,26 @@
 use core::{
   cell::{Cell, RefCell},
   future::Future,
+  hash::Hash,
   result::Result as CoreResult,
 };
-use std::rc::Rc;
+use std::{rc::Rc, time::Instant};
 
-use anydb_base::{BoundedLru, DatabaseId, JsonbDoc, KeyspaceId, TenantId};
-use anydb_kv::KvClient;
+use anydb_base::{BoundedLru, DatabaseId, JsonbDoc, KeyspaceId, TenantId, TimeoutBudget};
 pub use anydb_kv::TiKvClient;
+use anydb_kv::{GetReq, KvClient, ReadMode};
 use anydb_valkey_json::JsonEngine;
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_queue::{QueueCfg, Result as QueueResult, ValkeyQueue};
 use anydb_valkey_search::{SEARCH_META_VERSION, SearchEngine};
 use anydb_valkey_store::{
   DbMapCache, DbMapEntry, Error as StoreError, JsonBlobStore, JsonEdit, PhysDb,
-  Result as StoreResult, STRING_CHUNK_BYTES, ValkeyKeyspace, ValkeyStore,
+  Result as StoreResult, STRING_CHUNK_BYTES, ValkeyKeyspace, ValkeyStore, db_map_decode,
+  db_map_key,
 };
-use hio::{
-  select,
-  sync::{AbortSource, AbortToken},
-};
-use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
-use crate::{acl::AclPolicy, search_hook::SearchHook, session::ValkeySession, txn::WatchStore};
-
-/// Live connection identity and kill handle tracked per worker core.
-pub(crate) struct ActiveSession {
-  pub(crate) tenant_id: TenantId,
-  pub(crate) tenant_name: LocalHipStr<'static>,
-  pub(crate) user: LocalHipStr<'static>,
-  pub(crate) abort: AbortSource,
-}
-
-/// Per-core active session registry used by `CLIENT KILL`.
-///
-/// The table also owns the connection sequence of its reactor. Every listener
-/// sharing one table (plaintext and TLS of the same core) allocates from the
-/// same sequence, so their wire `client_id` values never collide.
-#[derive(Default)]
-pub struct ActiveSessionTable {
-  session: RefCell<HashMap<u64, ActiveSession>>,
-  seq: Cell<u64>,
-}
-
-impl ActiveSessionTable {
-  /// Creates an empty session registry.
-  #[must_use]
-  pub fn new() -> Self {
-    Self::default()
-  }
-
-  /// Allocates the next strictly increasing connection sequence of this core.
-  ///
-  /// The counter starts at one, so zero stays reserved as the invalid wire id.
-  #[inline]
-  pub fn next_seq(&self) -> u64 {
-    let seq = self.seq.get().wrapping_add(1).max(1);
-    self.seq.set(seq);
-    seq
-  }
-
-  /// Registers one active connection's kill handle.
-  pub(crate) fn register(&self, session: &ValkeySession, abort: AbortSource) {
-    let (tenant_name, user) = active_identity(session);
-    self.session.borrow_mut().insert(
-      session.client_id,
-      ActiveSession {
-        tenant_id: session.tenant_id(),
-        tenant_name,
-        user,
-        abort,
-      },
-    );
-  }
-
-  /// Refreshes tracked tenant/user metadata after `AUTH` or `HELLO AUTH`.
-  pub(crate) fn sync(&self, session: &ValkeySession) {
-    if let Some(entry) = self.session.borrow_mut().get_mut(&session.client_id) {
-      let (tenant_name, user) = active_identity(session);
-      entry.tenant_id = session.tenant_id();
-      entry.tenant_name = tenant_name;
-      entry.user = user;
-    }
-  }
-
-  /// Removes one closed or parked connection from active tracking.
-  pub(crate) fn remove(&self, client_id: u64) {
-    self.session.borrow_mut().remove(&client_id);
-  }
-
-  /// Kills one active connection by wire `client_id` inside `tenant_id`.
-  ///
-  /// The tenant must match the registered session, so a forged or colliding
-  /// identifier from another tenant can never abort this connection even if it
-  /// reaches the owning core.
-  pub(crate) fn kill_by_id(&self, tenant_id: TenantId, client_id: u64) -> u64 {
-    let mut map = self.session.borrow_mut();
-    let matches = map
-      .get(&client_id)
-      .is_some_and(|entry| entry.tenant_id == tenant_id);
-    if !matches {
-      return 0;
-    }
-    if let Some(entry) = map.remove(&client_id) {
-      entry.abort.abort();
-      1
-    } else {
-      0
-    }
-  }
-
-  /// Kills every active connection in `tenant_name` authenticated as `user`.
-  pub(crate) fn kill_by_user(
-    &self,
-    tenant_name: &str,
-    user: &str,
-    skip_client_id: Option<u64>,
-  ) -> u64 {
-    let mut map = self.session.borrow_mut();
-    let mut killed = 0_u64;
-    map.retain(|&id, entry| {
-      if Some(id) != skip_client_id
-        && entry.tenant_name.as_str() == tenant_name
-        && entry.user.as_str() == user
-      {
-        entry.abort.abort();
-        killed = killed.saturating_add(1);
-        false
-      } else {
-        true
-      }
-    });
-    killed
-  }
-
-  /// Number of live connections tracked on this core.
-  #[must_use]
-  pub fn len(&self) -> usize {
-    self.session.borrow().len()
-  }
-
-  /// Whether no connection is tracked on this core.
-  #[must_use]
-  pub fn is_empty(&self) -> bool {
-    self.session.borrow().is_empty()
-  }
-}
-
-/// Resolves whenever either listener shutdown or session kill triggers.
-pub(crate) async fn await_either_abort(abort: &AbortToken, kill: &AbortToken) {
-  let _ = select(abort.aborted(), kill.aborted()).await;
-}
-
-fn active_identity(session: &ValkeySession) -> (LocalHipStr<'static>, LocalHipStr<'static>) {
-  match &session.identity {
-    Some(id) => (id.tenant_name.clone(), id.role_name.clone()),
-    None => (LocalHipStr::from(""), LocalHipStr::from("")),
-  }
-}
-
-/// Store backend, tenant and logical database of one command.
-///
-/// Grouping the three routing facts keeps every data command signature within
-/// the argument bound and makes the backend handoff uniform.
-pub(crate) struct StoreCtx<'a, B: KvClient + 'static> {
-  /// Storage backend of the owning worker core.
-  pub(crate) backend: &'a ValkeyBackend<B>,
-  /// Tenant owning the accessed keys.
-  pub(crate) tenant_id: TenantId,
-  /// Selected logical database.
-  pub(crate) db_id: DatabaseId,
-  /// ACL policy of the issuing session.
-  pub(crate) policy: &'a AclPolicy,
-  /// Per-core watched-key stamp registry of the issuing server.
-  pub(crate) watch: &'a Rc<RefCell<WatchStore>>,
-  /// Net logical payload bytes written by this command.
-  logical_byte: Cell<i64>,
-}
-
-impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
-  /// Binds one command to its backend, tenant, logical database and ACL policy.
-  #[inline]
-  pub(crate) const fn new(
-    backend: &'a ValkeyBackend<B>,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    policy: &'a AclPolicy,
-    watch: &'a Rc<RefCell<WatchStore>>,
-  ) -> Self {
-    Self {
-      backend,
-      tenant_id,
-      db_id,
-      policy,
-      watch,
-      logical_byte: Cell::new(0),
-    }
-  }
-
-  /// Aborts every watch of one logical database after a rotation.
-  pub(crate) fn touch_watch_db(&self, db_id: DatabaseId) {
-    self.watch.borrow_mut().touch_db(self.tenant_id, db_id);
-  }
-
-  /// Aborts every watch of the tenant after `FLUSHALL`.
-  pub(crate) fn touch_watch_tenant(&self) {
-    self.watch.borrow_mut().touch_tenant(self.tenant_id);
-  }
-
-  /// Opens the long-lived store of this command.
-  #[inline]
-  pub(crate) fn open(&self) -> StoreResult<Rc<ValkeyStore<B>>> {
-    self.backend.open(self.tenant_id, self.db_id)
-  }
-
-  /// Opens the long-lived queue engine of this command.
-  #[inline]
-  pub(crate) fn open_queue(&self) -> QueueResult<Rc<ValkeyQueue<B>>> {
-    self.backend.open_queue(self.tenant_id, self.db_id)
-  }
-
-  /// Accumulates one signed logical payload byte change.
-  #[inline]
-  pub(crate) fn add_logical(&self, delta: i64) {
-    self
-      .logical_byte
-      .set(self.logical_byte.get().saturating_add(delta));
-  }
-
-  /// Opens the long-lived JSON engine of this command.
-  #[inline]
-  pub(crate) fn open_json(&self) -> StoreResult<JsonHandle<B>> {
-    self.backend.open_json(self.tenant_id, self.db_id)
-  }
-
-  /// Opens the long-lived search engine of this command.
-  #[inline]
-  pub(crate) fn open_search(&self) -> SearchHandle<B> {
-    self.backend.open_search(self.tenant_id, self.db_id)
-  }
-
-  /// Opens the secondary-index hook of the selected database.
-  #[inline]
-  pub(crate) fn search_hook(&self) -> StoreResult<SearchHook<B>> {
-    self.search_hook_db(self.db_id)
-  }
-
-  /// Opens the secondary-index hook of one explicit database.
-  pub(crate) fn search_hook_db(&self, db_id: DatabaseId) -> StoreResult<SearchHook<B>> {
-    Ok(SearchHook::new(
-      self.backend.open(self.tenant_id, db_id)?,
-      self.backend.open_search(self.tenant_id, db_id),
-    ))
-  }
-
-  /// Accumulates one payload write.
-  #[inline]
-  pub(crate) fn add_written(&self, byte: usize) {
-    self.add_logical(i64::try_from(byte).unwrap_or(i64::MAX));
-  }
-
-  /// Accumulates one payload removal.
-  #[inline]
-  pub(crate) fn add_removed(&self, byte: usize) {
-    self.add_logical(i64::try_from(byte).unwrap_or(i64::MAX).saturating_neg());
-  }
-
-  /// Takes the accumulated logical byte change of this command.
-  #[inline]
-  pub(crate) fn take_logical(&self) -> i64 {
-    self.logical_byte.replace(0)
-  }
-
-  /// Registers one blocked client and pins its queue until the guard drops.
-  ///
-  /// Pinning keeps the queue in the backend even if the bounded LRU needs its
-  /// slot, so a parked waiter is never orphaned by an unrelated insert.
-  #[inline]
-  pub(crate) fn block_guard_queue(&self, queue: &QueueHandle<B>) -> BlockedGuard<'_, B> {
-    self.backend.block_guard_queue(queue)
-  }
-}
-
-/// Keeps the blocked-client counter and queue pin of one backend balanced.
-pub(crate) struct BlockedGuard<'a, B: KvClient + 'static> {
-  backend: &'a ValkeyBackend<B>,
-  key: StoreKey,
-}
-
-impl<B: KvClient + 'static> Drop for BlockedGuard<'_, B> {
-  fn drop(&mut self) {
-    self
-      .backend
-      .blocked_client
-      .set(self.backend.blocked_client.get().saturating_sub(1));
-    self.backend.unpin_blocked_queue(self.key);
-  }
-}
+use crate::{search_hook::SearchHook, store_ctx::BlockedGuard};
 
 /// Per-tenant Lua function registry and `EVAL` script cache.
 #[derive(Default)]
@@ -311,7 +34,10 @@ pub(crate) struct TenantLuaState {
 }
 
 /// Key of one cached store: tenant and logical database.
-type StoreKey = (TenantId, DatabaseId);
+pub(crate) type StoreKey = (TenantId, DatabaseId);
+
+/// Physical scope of one blocked queue: tenant and resolved physical database.
+pub(crate) type PhysKey = (TenantId, PhysDb);
 
 /// Shared handle of one cached store.
 type StoreHandle<B> = Rc<ValkeyStore<B>>;
@@ -329,13 +55,52 @@ const JSON_CACHE_CAP: usize = 256;
 const SEARCH_CACHE_CAP: usize = 256;
 
 /// Shared handle of one cached queue engine.
-type QueueHandle<B> = Rc<ValkeyQueue<B>>;
+pub(crate) type QueueHandle<B> = Rc<ValkeyQueue<B>>;
 
 /// One pinned queue and its explicit blocked-client pin count.
-type BlockedQueueSlot<B> = (QueueHandle<B>, usize);
+pub(crate) type BlockedQueueSlot<B> = (QueueHandle<B>, usize);
 
-/// Per-core map of queues pinned by at least one blocked consumer.
+/// Per-core map of queues pinned by at least one blocked consumer, keyed by
+/// the logical database a front-end command selected.
 type BlockedQueueMap<B> = HashMap<StoreKey, BlockedQueueSlot<B>>;
+
+/// Reverse index of the pinned queues keyed by their physical scope.
+///
+/// A CDC metadata row only names the tenant and physical database, never the
+/// logical one, so the reverse index is what lets a cross-node wake reach the
+/// queue serving a rotated database.
+type PhysQueueMap<B> = HashMap<PhysKey, BlockedQueueSlot<B>>;
+
+/// Adds one pin of `queue` under `key`, preserving an existing count.
+fn increment_slot<K, B>(map: &mut HashMap<K, BlockedQueueSlot<B>>, key: K, queue: &QueueHandle<B>)
+where
+  K: Hash + Eq,
+  B: KvClient + 'static,
+{
+  match map.get_mut(&key) {
+    Some((_, cnt)) => {
+      *cnt = cnt.saturating_add(1);
+    }
+    None => {
+      map.insert(key, (Rc::clone(queue), 1));
+    }
+  }
+}
+
+/// Releases one pin under `key`, removing the slot once no holder remains.
+fn decrement_slot<K, B>(map: &mut HashMap<K, BlockedQueueSlot<B>>, key: K)
+where
+  K: Hash + Eq,
+  B: KvClient + 'static,
+{
+  let Some((_, cnt)) = map.get_mut(&key) else {
+    return;
+  };
+  *cnt = cnt.saturating_sub(1);
+  if *cnt == 0 {
+    map.remove(&key);
+  }
+}
 
 /// [`JsonBlobStore`] over the shared cached store of one worker core.
 ///
@@ -426,7 +191,10 @@ pub struct ValkeyBackend<B: KvClient + 'static> {
   client: B,
   keyspace: ValkeyKeyspace,
   /// Per-core cache of the single-track `SYS_VALKEY_DB_MAP` relation.
-  db_map: DbMapCache,
+  ///
+  /// A feed reconnect replaces the whole cache, so an entry that skipped a
+  /// rotation row is never trusted again.
+  db_map: RefCell<DbMapCache>,
   /// Upper bound of logical databases; zero keeps the whole sparse `u64` space.
   max_databases: u64,
   store_map: BoundedLru<StoreKey, StoreHandle<B>>,
@@ -439,10 +207,12 @@ pub struct ValkeyBackend<B: KvClient + 'static> {
   /// explicit because several clients of one key may block and wake in any
   /// order, so a single waiter leaving must not unpin the others.
   blocked_queue_map: RefCell<BlockedQueueMap<B>>,
+  /// Physical reverse index of the same pinned queues, used by CDC wakes.
+  blocked_phys_map: RefCell<PhysQueueMap<B>>,
   json_map: BoundedLru<StoreKey, JsonHandle<B>>,
   search_map: BoundedLru<StoreKey, SearchHandle<B>>,
   inline_max_byte: usize,
-  blocked_client: Cell<usize>,
+  pub(crate) blocked_client: Cell<usize>,
 }
 
 impl<B: KvClient + 'static> ValkeyBackend<B> {
@@ -452,11 +222,12 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     Self {
       client,
       keyspace,
-      db_map: DbMapCache::new(),
+      db_map: RefCell::new(DbMapCache::new()),
       max_databases: 0,
       store_map: BoundedLru::with_const_cap::<STORE_CACHE_CAP>(),
       queue_map: BoundedLru::with_const_cap::<QUEUE_CACHE_CAP>(),
       blocked_queue_map: RefCell::new(HashMap::new()),
+      blocked_phys_map: RefCell::new(HashMap::new()),
       json_map: BoundedLru::with_const_cap::<JSON_CACHE_CAP>(),
       search_map: BoundedLru::with_const_cap::<SEARCH_CACHE_CAP>(),
       inline_max_byte,
@@ -552,10 +323,14 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     db_id: DatabaseId,
     record: bool,
   ) -> StoreResult<DbMapEntry> {
-    let entry = self
-      .db_map
+    // The cache is swapped out while it resolves so no `RefCell` borrow is
+    // held across the storage await point.
+    let cache = self.db_map.replace(DbMapCache::new());
+    let resolved = cache
       .resolve(&self.client, &self.keyspace, tenant_id, db_id.get(), record)
-      .await?;
+      .await;
+    *self.db_map.borrow_mut() = cache;
+    let entry = resolved?;
     let phys = entry.phys;
     let key = (tenant_id, db_id);
     let stale = self
@@ -566,32 +341,109 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
         .queue_map
         .peek(&key)
         .is_some_and(|queue| queue.phys_db() != phys)
-      || self.search_map.peek(&key).is_some();
+      || self
+        .search_map
+        .peek(&key)
+        .is_some_and(|engine| engine.phys_db() != phys || engine.db_epoch() != entry.db_epoch);
     if stale {
+      self.release_blocked_key(key);
       self.evict_db(tenant_id, db_id);
     }
     Ok(entry)
   }
 
-  /// Physical database currently backing one logical database.
-  #[inline]
-  fn phys_db(&self, tenant_id: TenantId, db_id: DatabaseId) -> PhysDb {
-    self
-      .db_map
-      .get(tenant_id, db_id.get())
-      .map_or_else(|| PhysDb::identity(db_id.get()), |entry| entry.phys)
+  /// Reads the latest `SYS_VALKEY_DB_MAP` row of one logical database directly
+  /// from TiKV, bypassing the per-core cache.
+  ///
+  /// `WATCH` uses this to observe a rotation committed by another core or node
+  /// even when the watched key does not exist and the local cache is stale.
+  pub(crate) async fn load_db_entry(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> StoreResult<DbMapEntry> {
+    let key = db_map_key(tenant_id, db_id.get());
+    self.keyspace.guard_db_map_key(tenant_id, &key)?;
+    let ts = self.client.tso().await?;
+    let raw = self
+      .client
+      .get(GetReq {
+        key_li: vec![key],
+        ts,
+        mode: ReadMode::Leader,
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+        request_source: None,
+      })
+      .await?
+      .pop()
+      .flatten();
+    db_map_decode(db_id.get(), raw.as_deref())
   }
 
   /// Drops every cached engine and the map entry of one logical database.
+  ///
+  /// A blocked consumer parked on the old physical range is woken and its pin
+  /// released, so the next check opens a queue bound to the new range instead
+  /// of waiting forever on a retired one.
   pub(crate) fn invalidate_db(&self, tenant_id: TenantId, db_id: DatabaseId) {
-    self.db_map.remove(tenant_id, db_id.get());
+    self.db_map.borrow().remove(tenant_id, db_id.get());
+    self.release_blocked_key((tenant_id, db_id));
     self.evict_db(tenant_id, db_id);
   }
 
   /// Drops every cached engine and map entry of one tenant after `FLUSHALL`.
   pub(crate) fn invalidate_tenant(&self, tenant_id: TenantId) {
-    self.db_map.remove_tenant(tenant_id);
+    self.db_map.borrow().remove_tenant(tenant_id);
+    let key_li: Vec<StoreKey> = self
+      .blocked_queue_map
+      .borrow()
+      .keys()
+      .filter(|(tenant, _)| *tenant == tenant_id)
+      .copied()
+      .collect();
+    for key in key_li {
+      self.release_blocked_key(key);
+    }
     self.evict_tenant(tenant_id);
+  }
+
+  /// Drops every cached map entry and engine after a CDC feed reconnect.
+  ///
+  /// A reconnect may have skipped rotation rows, so no cached binding or engine
+  /// built from one is trusted again; the next command reloads it from TiKV.
+  pub(crate) fn clear_all_cached(&self) {
+    let wake_li: Vec<QueueHandle<B>> = self
+      .blocked_queue_map
+      .borrow()
+      .values()
+      .map(|(queue, _)| Rc::clone(queue))
+      .collect();
+    for queue in wake_li {
+      let _ = queue.wake_all_blocked();
+    }
+    *self.db_map.borrow_mut() = DbMapCache::new();
+    self.store_map.clear();
+    self.queue_map.clear();
+    self.json_map.clear();
+    self.search_map.clear();
+    self.blocked_queue_map.borrow_mut().clear();
+    self.blocked_phys_map.borrow_mut().clear();
+  }
+
+  /// Wakes and unpins one logical blocked queue, if any.
+  fn release_blocked_key(&self, key: StoreKey) {
+    let slot = self.blocked_queue_map.borrow_mut().remove(&key);
+    let Some((queue, _)) = slot else {
+      return;
+    };
+    self
+      .blocked_phys_map
+      .borrow_mut()
+      .remove(&(queue.tenant_id(), queue.phys_db()));
+    // The waiter rechecks after the wake; a fresh queue bound to the latest
+    // physical range is created on its next lookup.
+    let _ = queue.wake_all_blocked();
   }
 
   /// Returns the long-lived [`ValkeyStore`] of `(tenant_id, db_id)`.
@@ -604,6 +456,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     }
     let entry = self
       .db_map
+      .borrow()
       .get(tenant_id, db_id.get())
       .unwrap_or_else(|| DbMapEntry::identity(db_id.get()));
     let store = Rc::new(
@@ -641,6 +494,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     // physical database, so a rotation moves its rows with the data plane.
     let entry = self
       .db_map
+      .borrow()
       .get(tenant_id, db_id.get())
       .unwrap_or_else(|| DbMapEntry::identity(db_id.get()));
     let queue = Rc::new(
@@ -660,9 +514,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   /// Returns the cached queue of `(tenant_id, db_id)` without creating or
   /// evicting anything.
   ///
-  /// A CDC consumer uses this to reach a waiter registry it must wake; opening
-  /// a fresh engine would allocate state and could evict an unrelated cached
-  /// queue on the hot path.
+  /// A front-end command looks a queue up by the logical database it selected.
   #[must_use]
   pub fn get_cached_queue(
     &self,
@@ -676,35 +528,43 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     self.queue_map.peek(&key)
   }
 
+  /// Returns the cached queue pinned for one physical scope.
+  ///
+  /// A CDC metadata row names only the tenant and physical database, so this
+  /// physical reverse lookup is what reaches a waiter of a rotated database
+  /// instead of guessing that the physical id is a logical one.
+  #[must_use]
+  pub fn get_cached_queue_phys(
+    &self,
+    tenant_id: TenantId,
+    phys_db: PhysDb,
+  ) -> Option<Rc<ValkeyQueue<B>>> {
+    self
+      .blocked_phys_map
+      .borrow()
+      .get(&(tenant_id, phys_db))
+      .map(|(queue, _)| Rc::clone(queue))
+  }
+
   /// Pins one queue while a consumer blocks on it.
   ///
   /// The engine stays reachable through [`Self::get_cached_queue`] even if the
   /// bounded LRU evicts its normal cache slot, so the waiter is never orphaned.
+  /// The physical reverse entry lets a CDC wake reach the same engine without
+  /// knowing the logical database.
   pub(crate) fn pin_blocked_queue(&self, key: StoreKey, queue: &QueueHandle<B>) {
-    let mut map = self.blocked_queue_map.borrow_mut();
-    match map.get_mut(&key) {
-      Some((_, cnt)) => {
-        *cnt = cnt.saturating_add(1);
-      }
-      None => {
-        map.insert(key, (Rc::clone(queue), 1));
-      }
-    }
+    let phys_key = (queue.tenant_id(), queue.phys_db());
+    increment_slot(&mut self.blocked_queue_map.borrow_mut(), key, queue);
+    increment_slot(&mut self.blocked_phys_map.borrow_mut(), phys_key, queue);
   }
 
   /// Releases one pin of a blocked queue, dropping it once the count is zero.
   ///
   /// Every blocked client holds its own pin, so one waiter leaving never
   /// removes the engine another waiter still depends on.
-  pub(crate) fn unpin_blocked_queue(&self, key: StoreKey) {
-    let mut map = self.blocked_queue_map.borrow_mut();
-    let Some((_, cnt)) = map.get_mut(&key) else {
-      return;
-    };
-    *cnt = cnt.saturating_sub(1);
-    if *cnt == 0 {
-      map.remove(&key);
-    }
+  pub(crate) fn unpin_blocked_queue(&self, key: StoreKey, phys_key: PhysKey) {
+    decrement_slot(&mut self.blocked_queue_map.borrow_mut(), key);
+    decrement_slot(&mut self.blocked_phys_map.borrow_mut(), phys_key);
   }
 
   /// Returns the long-lived [`JsonEngine`] of `(tenant_id, db_id)`.
@@ -740,12 +600,19 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       return engine;
     }
     // Index rows share the physical database namespace, so a flush rotation
-    // reclaims the search rows together with the data rows.
+    // reclaims the search rows together with the data rows. The engine carries
+    // the resolved map binding so every write transaction can fence it.
+    let entry = self
+      .db_map
+      .borrow()
+      .get(tenant_id, db_id.get())
+      .unwrap_or_else(|| DbMapEntry::identity(db_id.get()));
     let engine = Rc::new(SearchEngine::with_scope(
       self.client.clone(),
       self.keyspace.clone(),
       tenant_id,
-      self.phys_db(tenant_id, db_id),
+      db_id.get(),
+      entry,
       SEARCH_META_VERSION,
     ));
     drop(
@@ -758,12 +625,17 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
 
   /// Marks one client as blocked and pins its queue until the guard drops.
   pub(crate) fn block_guard_queue(&self, queue: &QueueHandle<B>) -> BlockedGuard<'_, B> {
-    let key = (queue.tenant_id(), queue.db_id());
-    self.pin_blocked_queue(key, queue);
+    let logical_key = (queue.tenant_id(), queue.db_id());
+    let phys_key = (queue.tenant_id(), queue.phys_db());
+    self.pin_blocked_queue(logical_key, queue);
     self
       .blocked_client
       .set(self.blocked_client.get().saturating_add(1));
-    BlockedGuard { backend: self, key }
+    BlockedGuard {
+      backend: self,
+      logical_key,
+      phys_key,
+    }
   }
 
   /// Number of clients currently blocked in this backend.
@@ -772,13 +644,20 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     self.blocked_client.get()
   }
 
-  /// Scopes holding at least one blocked consumer.
+  /// Physical scopes holding at least one blocked consumer.
   ///
-  /// A CDC consumer opens one precise metadata feed per returned scope instead
-  /// of subscribing to the whole user keyspace.
+  /// A CDC consumer opens one precise metadata feed per returned physical
+  /// scope instead of subscribing to the whole user keyspace. The scope keeps
+  /// the [`PhysDb`] namespace (identity or rotation), so a rotated database is
+  /// subscribed at the range its rows actually live in.
   #[must_use]
-  pub fn blocked_scope_li(&self) -> Vec<(TenantId, DatabaseId)> {
-    self.blocked_queue_map.borrow().keys().copied().collect()
+  pub fn blocked_scope_li(&self) -> Vec<(TenantId, PhysDb)> {
+    self
+      .blocked_phys_map
+      .borrow()
+      .keys()
+      .map(|(tenant, phys)| (*tenant, *phys))
+      .collect()
   }
 
   /// Drops every cached engine of one `(tenant_id, db_id)` after `FLUSHDB`.

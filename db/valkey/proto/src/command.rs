@@ -324,10 +324,11 @@ fn parse_select(rest: &[CmdArg<'_>]) -> Result<SelectArg> {
 /// Parses one strict signed decimal `SELECT` argument.
 ///
 /// Only a leading minus sign is accepted; RESP does not allow a leading plus.
-/// A negative integer never names a database, so it maps to
-/// [`SelectDb::OutOfRange`] and the runtime answers `-ERR DB index is out of
-/// range`. Any non-negative integer up to `u64::MAX` maps to
-/// [`SelectDb::Index`]; a larger value is not representable and is an
+/// A negative integer that fits the signed wire range never names a database,
+/// so it maps to [`SelectDb::OutOfRange`] and the runtime answers `-ERR DB
+/// index is out of range`. Any non-negative integer up to `u64::MAX` maps to
+/// [`SelectDb::Index`]. `-0`, a negative magnitude below `i64::MIN` and a
+/// non-negative value above `u64::MAX` are not representable and are an
 /// [`Error::Integer`].
 fn parse_select_db(raw: &[u8]) -> Result<SelectDb> {
   let (negative, digits) = match raw.split_first() {
@@ -338,15 +339,20 @@ fn parse_select_db(raw: &[u8]) -> Result<SelectDb> {
   if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
     return Err(Error::Integer);
   }
-  if negative {
-    return Ok(SelectDb::OutOfRange);
-  }
   let mut value = 0_u64;
   for &byte in digits {
     value = value
       .checked_mul(10)
       .and_then(|acc| acc.checked_add(u64::from(byte - b'0')))
       .ok_or(Error::Integer)?;
+  }
+  if negative {
+    // `-0` is not a signed integer, and a magnitude past `i64::MIN` does not
+    // fit the signed wire range, so both are reported as an integer error.
+    if value == 0 || value > i64::MIN.unsigned_abs() {
+      return Err(Error::Integer);
+    }
+    return Ok(SelectDb::OutOfRange);
   }
   Ok(SelectDb::Index(value))
 }

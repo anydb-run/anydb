@@ -35,9 +35,13 @@ mod command_stream_group;
 mod command_string;
 mod command_zset;
 mod command_zset_more;
+mod db_command;
 mod error;
 mod function_restore;
+mod idle;
 mod key_meta;
+mod login_reply;
+mod lua_reply;
 mod meta_acl;
 pub mod meta_codec;
 mod meta_kv;
@@ -52,6 +56,8 @@ mod search_hook;
 mod server;
 mod server_spi;
 mod session;
+mod session_registry;
+mod store_ctx;
 mod txn;
 mod txn_command;
 mod wire;
@@ -62,18 +68,20 @@ pub use auth::{
   AclUserRecord, ValkeyAclUser, ValkeyAuth, ValkeyAuthPlane, ValkeyTenantStore, constant_time_eq,
   sha256,
 };
-pub use backend::{ActiveSessionTable, TiKvClient, ValkeyBackend};
+pub use backend::{TiKvClient, ValkeyBackend};
 pub use bootstrap::{ValkeyBootstrapReq, bootstrap_default_valkey, seed_tenant_id};
 pub use cdc_consumer::{
-  CDC_FEED_IDLE, CdcBatch, CdcDrainOutcome, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, apply_cdc_batch,
-  consume_cdc_row_feed, meta_cdc_range,
+  CDC_FEED_IDLE, CdcBatch, CdcDrainOutcome, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, PhysScope,
+  apply_cdc_batch, consume_cdc_row_feed, meta_cdc_range,
 };
 pub use cdc_handle::ValkeyCdcHandle;
 pub use command::SessionControl;
 pub use error::{Error, Result};
+pub use idle::{ValkeyConn, ValkeyIdle};
 pub use module::{LISTEN_PORT, ValkeyModule};
 pub use pubsub_hub::{MeshPub, PubSubInbox, PubSubPushHandle};
-pub use server::{ValkeyConn, ValkeyIdle, ValkeyServer};
+pub use server::ValkeyServer;
 pub use server_spi::{ValkeyHook, core_cfg};
 pub use session::ValkeySession;
+pub use session_registry::ActiveSessionTable;
 pub use wire::{MAX_INLINE_LINE, MAX_PACKET_LEN};

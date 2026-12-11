@@ -14,18 +14,31 @@
 //!
 //! [`ValkeyMeta::version`]: anydb_valkey_store::ValkeyMeta
 
-use core::cell::RefCell;
+use core::{cell::RefCell, mem::size_of};
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
+use anydb_valkey_store::{DbMapEntry, PhysDb};
 use hio::RemoteWake;
 use ihash::{HashMap, HashMapExt};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
+};
 
 use crate::{error::Result, server::ValkeyServer};
 
+/// Fixed tenant and database header of one watched scope key.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct ScopeHead {
+  tenant_id: U64,
+  db_id: U64,
+}
+
 /// Byte length of the tenant and database header of one scope key.
-const SCOPE_HEADER: usize = 16;
+const SCOPE_HEADER: usize = size_of::<ScopeHead>();
+const _: () = assert!(SCOPE_HEADER == 16);
 
 /// One key observed by `WATCH`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,17 +53,23 @@ pub(crate) struct WatchedKey {
   pub key: Vec<u8>,
   /// Metadata container version at `WATCH` time, or `None` when absent.
   pub version: Option<u64>,
+  /// Physical database the key lived in at `WATCH` time.
+  pub phys_db: PhysDb,
+  /// Database-map epoch observed at `WATCH` time.
+  pub db_epoch: u64,
   /// Same-core change stamp at `WATCH` time.
   pub stamp: u64,
 }
 
 /// Stamp and holder count of one watched scope.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct WatchEntry {
   /// Monotonic change counter.
   version: u64,
   /// Number of sessions currently watching the scope.
   held: u32,
+  /// Physical database the watched scope resolves to.
+  phys: PhysDb,
 }
 
 /// Multi/exec queue and watch set of one session.
@@ -91,21 +110,23 @@ impl TxnState {
     db_id: DatabaseId,
     key: &[u8],
     version: Option<u64>,
+    entry: DbMapEntry,
   ) {
     let scope = scope_key(tenant_id, db_id, key);
     if self.watch_li.iter().any(|watched| watched.scope == scope) {
       return;
     }
-    let stamp = self
-      .store
-      .as_ref()
-      .map_or(0, |store| store.borrow_mut().watch(scope.clone()));
+    let stamp = self.store.as_ref().map_or(0, |store| {
+      store.borrow_mut().watch(scope.clone(), entry.phys)
+    });
     self.watch_li.push(WatchedKey {
       tenant_id,
       db_id,
       scope,
       key: key.to_vec(),
       version,
+      phys_db: entry.phys,
+      db_epoch: entry.db_epoch,
       stamp,
     });
   }
@@ -138,6 +159,16 @@ pub(crate) struct WatchStore {
   entry: HashMap<Vec<u8>, WatchEntry>,
 }
 
+impl Default for WatchEntry {
+  fn default() -> Self {
+    Self {
+      version: 0,
+      held: 0,
+      phys: PhysDb::identity(0),
+    }
+  }
+}
+
 impl WatchStore {
   /// Builds an empty stamp registry.
   #[must_use]
@@ -146,9 +177,10 @@ impl WatchStore {
   }
 
   /// Records one holder of a scope and returns its current stamp.
-  fn watch(&mut self, scope: Vec<u8>) -> u64 {
+  fn watch(&mut self, scope: Vec<u8>, phys: PhysDb) -> u64 {
     let entry = self.entry.entry(scope).or_default();
     entry.held = entry.held.saturating_add(1);
+    entry.phys = phys;
     entry.version
   }
 
@@ -189,17 +221,42 @@ impl WatchStore {
     entry.version
   }
 
-  /// Bumps every watched scope of one tenant whose key bytes equal `key`.
+  /// Bumps every watched scope of one physical database whose key equals `key`.
   ///
-  /// The tenant header of the scope key keeps an event of one tenant from
-  /// aborting a transaction watching the same key bytes in another tenant.
-  pub(crate) fn touch_event(&mut self, tenant_id: TenantId, key: &[u8]) -> usize {
-    let tenant_byte = tenant_id.get().to_le_bytes();
-    let mut cnt = 0;
+  /// A CDC row carries the physical scope of the row, so the bump is narrowed
+  /// to `(tenant, physical database, key)` instead of every logical database
+  /// that happens to hold a same-named key.
+  pub(crate) fn touch_event(&mut self, tenant_id: TenantId, phys_db: PhysDb, key: &[u8]) -> usize {
+    let mut cnt = 0_usize;
     for (scope, entry) in &mut self.entry {
-      if scope.starts_with(&tenant_byte) && scope.get(SCOPE_HEADER..) == Some(key) {
+      if entry.phys != phys_db {
+        continue;
+      }
+      let Some((head, tail)) = ScopeHead::ref_from_prefix(scope.as_slice()).ok() else {
+        continue;
+      };
+      if head.tenant_id.get() == tenant_id.get() && tail == key {
         entry.version = entry.version.saturating_add(1);
-        cnt += 1;
+        cnt = cnt.saturating_add(1);
+      }
+    }
+    cnt
+  }
+
+  /// Bumps every watched scope of one tenant whose key equals `key`.
+  ///
+  /// A generic local invalidation names no physical database, so it stays
+  /// tenant-wide; cross-node CDC rows use the physical-precise
+  /// [`Self::touch_event`] instead.
+  pub(crate) fn touch_key(&mut self, tenant_id: TenantId, key: &[u8]) -> usize {
+    let mut cnt = 0_usize;
+    for (scope, entry) in &mut self.entry {
+      let Some((head, tail)) = ScopeHead::ref_from_prefix(scope.as_slice()).ok() else {
+        continue;
+      };
+      if head.tenant_id.get() == tenant_id.get() && tail == key {
+        entry.version = entry.version.saturating_add(1);
+        cnt = cnt.saturating_add(1);
       }
     }
     cnt
@@ -212,12 +269,14 @@ impl WatchStore {
   /// wake the watchers. Bumping the whole scope prefix aborts each concurrent
   /// `EXEC` exactly like a rewritten key would.
   pub(crate) fn touch_db(&mut self, tenant_id: TenantId, db_id: DatabaseId) -> usize {
-    let mut prefix = Vec::with_capacity(SCOPE_HEADER);
-    prefix.extend_from_slice(&tenant_id.get().to_le_bytes());
-    prefix.extend_from_slice(&db_id.get().to_le_bytes());
+    let head = ScopeHead {
+      tenant_id: U64::new(tenant_id.get()),
+      db_id: U64::new(db_id.get()),
+    };
+    let prefix = head.as_bytes();
     let mut cnt = 0_usize;
     for (scope, entry) in &mut self.entry {
-      if scope.starts_with(&prefix) {
+      if scope.starts_with(prefix) {
         entry.version = entry.version.saturating_add(1);
         cnt = cnt.saturating_add(1);
       }
@@ -227,10 +286,12 @@ impl WatchStore {
 
   /// Bumps every watched scope of one tenant after `FLUSHALL`.
   pub(crate) fn touch_tenant(&mut self, tenant_id: TenantId) -> usize {
-    let prefix = tenant_id.get().to_le_bytes();
     let mut cnt = 0_usize;
     for (scope, entry) in &mut self.entry {
-      if scope.starts_with(&prefix) {
+      let Some((head, _)) = ScopeHead::ref_from_prefix(scope.as_slice()).ok() else {
+        continue;
+      };
+      if head.tenant_id.get() == tenant_id.get() {
         entry.version = entry.version.saturating_add(1);
         cnt = cnt.saturating_add(1);
       }
@@ -246,9 +307,12 @@ impl WatchStore {
 
 /// Builds the tenant and database scoped key of one watched entry.
 fn scope_key(tenant_id: TenantId, db_id: DatabaseId, key: &[u8]) -> Vec<u8> {
+  let head = ScopeHead {
+    tenant_id: U64::new(tenant_id.get()),
+    db_id: U64::new(db_id.get()),
+  };
   let mut scope = Vec::with_capacity(SCOPE_HEADER + key.len());
-  scope.extend_from_slice(&tenant_id.get().to_le_bytes());
-  scope.extend_from_slice(&db_id.get().to_le_bytes());
+  scope.extend_from_slice(head.as_bytes());
   scope.extend_from_slice(key);
   scope
 }
@@ -313,13 +377,29 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         .push(watched);
     }
     for ((tenant_raw, db_raw), watched_li) in group {
+      // The reserved system tenant owns no data keyspace, so it has no map row
+      // to read and relies on the per-core stamp only.
+      if tenant_raw == 0 {
+        continue;
+      }
+      let tenant_id = TenantId::new(tenant_raw);
+      let db_id = DatabaseId::new(db_raw);
+      // A rotation rewrites the logical-to-physical binding without touching
+      // any watched key, so the map row is point-read from TiKV on every
+      // `EXEC`. A changed epoch aborts even a watch on an absent key.
+      let current = self.backend.load_db_entry(tenant_id, db_id).await?;
+      if watched_li
+        .iter()
+        .any(|watched| watched.db_epoch != current.db_epoch || watched.phys_db != current.phys)
+      {
+        self.backend.invalidate_db(tenant_id, db_id);
+        return Ok(true);
+      }
       let key_li: Vec<Vec<u8>> = watched_li
         .iter()
         .map(|watched| watched.key.clone())
         .collect();
-      let version_li = self
-        .load_key_version_li(TenantId::new(tenant_raw), DatabaseId::new(db_raw), &key_li)
-        .await?;
+      let version_li = self.load_key_version_li(tenant_id, db_id, &key_li).await?;
       for (watched, version) in watched_li.into_iter().zip(version_li) {
         if watched.version != version {
           return Ok(true);

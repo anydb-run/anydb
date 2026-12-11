@@ -7,7 +7,6 @@ use anydb_valkey_store::{
 };
 
 use crate::{
-  backend::StoreCtx,
   command_store::{
     arity_err, bool_reply, format_f64, integer_reply, open_hook, parse_f64, parse_i64, store_err,
     syntax_err,
@@ -15,6 +14,7 @@ use crate::{
   command_zset::wake_pop_waiter,
   error::Result,
   reply::ReplySink,
+  store_ctx::StoreCtx,
 };
 
 /// Approximate logical payload bytes of one stored geo member.

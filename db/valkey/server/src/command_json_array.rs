@@ -7,13 +7,13 @@
 use anydb_kv::KvClient;
 
 use crate::{
-  backend::StoreCtx,
   command_json::{
     ROOT_PATH, add_written_li, doc_size, int_li, json_err, open, parse_opt_i64, str_li, text,
   },
   command_store::{arity_err, parse_i64, syntax_err},
   error::Result,
   reply::ReplySink,
+  store_ctx::StoreCtx,
 };
 
 /// Executes one `JSON.ARR*` command or returns `false` when `name` is not one.

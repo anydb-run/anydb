@@ -1,10 +1,8 @@
 //! Lua `FUNCTION`, `FCALL`, `EVAL`, `EVALSHA` and `SCRIPT` command dispatch.
 use core::{
   cell::Cell,
-  fmt::Write,
   future::{Future, ready},
   result::Result as CoreResult,
-  str::from_utf8,
 };
 use std::{rc::Rc, time::Instant};
 
@@ -12,25 +10,27 @@ use anydb_base::{DatabaseId, Error as BaseError, GuardedError, TenantId, Timeout
 use anydb_kv::KvClient;
 use anydb_valkey_lua::{
   Error as LuaError, FcallArgs, FunctionRegistry, LuaHost, LuaValue, LuaVm, Result as LuaResult,
-  ScriptReply, ScriptStore, bind_args, clean_line, error_table,
+  ScriptReply, ScriptStore, bind_args, error_table,
 };
 use anydb_valkey_proto::{CmdArg, RespVersion};
 use hio::{RemoteWake, sync::AbortToken};
-use itoa::Buffer as ItoaBuffer;
-use zmij::Buffer as ZmijBuffer;
 
 use crate::{
   acl::AclPolicy,
-  backend::StoreCtx,
   command::is_db_independent_cmd,
-  command_store::{exec_data_cmd, is_read_only_cmd, parse_i64},
+  command_store::{exec_data_cmd, is_read_only_cmd},
   error::Error as SrvError,
   function_restore::FunctionRestoreMode,
   key_meta::keys_allowed,
+  lua_reply::{
+    arg_bytes_li, arity_err_reply, format_function_list, hex_sha1, lua_cmd_err, lua_err_reply,
+    parse_lua_select, split_key_arg_li, syntax_err_reply,
+  },
   meta_kv::META_CAS_MAX_RETRY,
-  reply::{ReplySink, arity_err_body},
+  reply::ReplySink,
   server::ValkeyServer,
   session::ValkeySession,
+  store_ctx::StoreCtx,
 };
 /// Host used while loading a function library.
 ///
@@ -85,13 +85,14 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
       let [raw_db] = raw_arg_li.as_slice() else {
         return lua_cmd_err(is_pcall, b"ERR wrong number of arguments");
       };
-      let Some(db_raw) = from_utf8(raw_db).ok().and_then(|raw| raw.parse().ok()) else {
-        return lua_cmd_err(is_pcall, b"ERR DB index is out of range");
+      let db_raw = match parse_lua_select(raw_db) {
+        Ok(db_raw) => db_raw,
+        Err(msg) => return lua_cmd_err(is_pcall, msg),
       };
-      if !self.server.backend.db_in_range(db_raw)
-        || !self.policy.allows_command(b"SELECT")
-        || !self.policy.allows_db(db_raw)
-      {
+      if !self.server.backend.db_in_range(db_raw) {
+        return lua_cmd_err(is_pcall, b"ERR DB index is out of range");
+      }
+      if !self.policy.allows_command(b"SELECT") || !self.policy.allows_db(db_raw) {
         return lua_cmd_err(is_pcall, b"NOPERM database is not allowed");
       }
       self
@@ -129,6 +130,17 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
         is_pcall,
         b"NOPERM this user has no permissions to access this database",
       );
+    }
+    // A Lua write on a non-zero database has to register the identity map row
+    // just like a wire command, so `FLUSHALL` and `INFO keyspace` never miss it.
+    if !is_db_independent_cmd(&cmd_upper) && self.tenant_id.get() != 0 {
+      let record = !is_read_only_cmd(&cmd_upper, &raw_arg_li);
+      self
+        .server
+        .backend
+        .ensure_db(self.tenant_id, self.db_id, record)
+        .await
+        .map_err(|err| LuaError::Base(BaseError::from(SrvError::from(err))))?;
     }
     let ctx = StoreCtx::new(
       &self.server.backend,
@@ -635,166 +647,4 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     }
     ScriptReply::error(b"ERR unknown SCRIPT subcommand")
   }
-}
-/// Builds the arity error reply of one Lua command.
-fn arity_err_reply(name: &[u8]) -> ScriptReply {
-  ScriptReply::Error(arity_err_body(name))
-}
-/// Builds the syntax error reply of one Lua command.
-fn syntax_err_reply() -> ScriptReply {
-  ScriptReply::error(b"ERR syntax error")
-}
-type SplitKeyArg<'a> = (&'a [Vec<u8>], &'a [Vec<u8>]);
-type LibGroup<'a> = (&'a [u8], Vec<&'a anydb_valkey_lua::FunctionInfo>);
-fn split_key_arg_li<'a>(raw_num_key: &[u8], rest: &'a [Vec<u8>]) -> Option<SplitKeyArg<'a>> {
-  let numkey = parse_i64(raw_num_key)?;
-  if numkey < 0 {
-    return None;
-  }
-  let numkey = usize::try_from(numkey).ok()?;
-  if numkey > rest.len() {
-    return None;
-  }
-  Some((&rest[..numkey], &rest[numkey..]))
-}
-fn arg_bytes_li(arg_li: &[LuaValue]) -> LuaResult<Vec<Vec<u8>>> {
-  let mut out = Vec::with_capacity(arg_li.len());
-  let mut int_buf = ItoaBuffer::new();
-  let mut float_buf = ZmijBuffer::new();
-  for val in arg_li {
-    let bytes = match val {
-      LuaValue::Str(raw) => raw.to_vec(),
-      LuaValue::Number(num) => {
-        if *num == 0.0 {
-          b"0".to_vec()
-        } else if num.fract() == 0.0 && *num >= (i64::MIN as f64) && *num < -(i64::MIN as f64) {
-          // `2^63` is exactly representable as `f64` but overflows `i64`;
-          // requiring the strict upper bound avoids a silent saturation to
-          // `i64::MAX` and keeps such values in their decimal form.
-          int_buf.format(*num as i64).as_bytes().to_vec()
-        } else {
-          float_buf.format(*num).as_bytes().to_vec()
-        }
-      }
-      LuaValue::Bool(flag) => {
-        if *flag {
-          b"1".to_vec()
-        } else {
-          b"0".to_vec()
-        }
-      }
-      LuaValue::Nil | LuaValue::Null | LuaValue::Table(_) => {
-        return Err(LuaError::Runtime(
-          "Lua redis() command arguments must be strings or integers",
-        ));
-      }
-    };
-    out.push(bytes);
-  }
-  Ok(out)
-}
-fn lua_cmd_err(is_pcall: bool, msg: &[u8]) -> LuaResult<LuaValue> {
-  if is_pcall {
-    Ok(error_table(msg))
-  } else {
-    Err(LuaError::Raised(String::from_utf8_lossy(msg).into()))
-  }
-}
-fn lua_err_reply(err: &LuaError) -> ScriptReply {
-  let body = match err {
-    LuaError::Raised(msg) => {
-      if msg.starts_with("NOPERM ") || msg.starts_with("ERR ") || msg.starts_with("WRONGTYPE ") {
-        msg.as_bytes().to_vec()
-      } else {
-        format!("ERR {msg}").into_bytes()
-      }
-    }
-    LuaError::NoScript => b"NOSCRIPT No matching script. Please use EVAL.".to_vec(),
-    LuaError::Runtime("function not found") => b"ERR Function not found".to_vec(),
-    other => format!("ERR {other}").into_bytes(),
-  };
-  ScriptReply::Error(clean_line(&body))
-}
-fn format_function_list(
-  info_li: &[anydb_valkey_lua::FunctionInfo],
-  version: RespVersion,
-) -> ScriptReply {
-  let mut lib_li: Vec<LibGroup<'_>> = Vec::new();
-  for info in info_li {
-    if let Some((_, fn_li)) = lib_li
-      .iter_mut()
-      .find(|(lib_name, _)| *lib_name == info.library.as_slice())
-    {
-      fn_li.push(info);
-    } else {
-      lib_li.push((info.library.as_slice(), vec![info]));
-    }
-  }
-  let mut out = Vec::with_capacity(lib_li.len());
-  for (lib_name, fn_li) in lib_li {
-    let fn_frame_li: Vec<ScriptReply> = fn_li
-      .into_iter()
-      .map(|info| {
-        let flag_li: Vec<ScriptReply> = info
-          .flag_li
-          .iter()
-          .map(|flag| ScriptReply::Bulk(flag.clone()))
-          .collect();
-        let pair_li = vec![
-          (
-            ScriptReply::Bulk(b"name".to_vec()),
-            ScriptReply::Bulk(info.name.clone()),
-          ),
-          (
-            ScriptReply::Bulk(b"description".to_vec()),
-            if version == RespVersion::Resp3 {
-              ScriptReply::Null
-            } else {
-              ScriptReply::NullBulk
-            },
-          ),
-          (
-            ScriptReply::Bulk(b"flags".to_vec()),
-            ScriptReply::Array(flag_li),
-          ),
-        ];
-        kv_container(pair_li, version)
-      })
-      .collect();
-    let pair_li = vec![
-      (
-        ScriptReply::Bulk(b"library_name".to_vec()),
-        ScriptReply::Bulk(lib_name.to_vec()),
-      ),
-      (
-        ScriptReply::Bulk(b"engine".to_vec()),
-        ScriptReply::Bulk(b"LUA".to_vec()),
-      ),
-      (
-        ScriptReply::Bulk(b"functions".to_vec()),
-        ScriptReply::Array(fn_frame_li),
-      ),
-    ];
-    out.push(kv_container(pair_li, version));
-  }
-  ScriptReply::Array(out)
-}
-fn kv_container(pair_li: Vec<(ScriptReply, ScriptReply)>, version: RespVersion) -> ScriptReply {
-  if version == RespVersion::Resp3 {
-    ScriptReply::Map(pair_li)
-  } else {
-    let mut flat = Vec::with_capacity(pair_li.len() * 2);
-    for (k, v) in pair_li {
-      flat.push(k);
-      flat.push(v);
-    }
-    ScriptReply::Array(flat)
-  }
-}
-fn hex_sha1(digest: &[u8; 20]) -> Vec<u8> {
-  let mut out = String::with_capacity(40);
-  for byte in digest {
-    let _ = write!(out, "{byte:02x}");
-  }
-  out.into_bytes()
 }

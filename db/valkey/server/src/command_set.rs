@@ -7,12 +7,12 @@ use anydb_valkey_store::{Error as StoreError, SRandMember, ValkeyStore, ValkeyTy
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
-  backend::StoreCtx,
   command_store::{
     arity_err, bool_reply, integer_reply, open_hook, parse_i64, store_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
+  store_ctx::StoreCtx,
 };
 
 /// Approximate logical payload bytes of one stored set member.

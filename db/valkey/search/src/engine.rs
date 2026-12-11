@@ -6,13 +6,13 @@
 //! generation-fenced list of index definitions; the fencing row lives in TiKV
 //! and every definition transaction bumps it.
 
-use core::str;
+use core::{slice, str};
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 use anydb_base::{TenantId, TimeoutBudget, WireWriter, tso_physical_ms};
 use anydb_kv::{KvClient, TiKvTxn, TxnCfg};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_valkey_store::{GcTask, PhysDb, ValkeyKeyspace};
+use anydb_valkey_store::{DbMapEntry, GcTask, PhysDb, ValkeyKeyspace, db_map_decode, db_map_key};
 
 use crate::{
   aggregate::{AggPipeline, AggregateReply, aggregate},
@@ -66,25 +66,68 @@ pub struct SearchEngine<B: KvClient + Clone + 'static> {
   pub(crate) backend: B,
   keyspace: ValkeyKeyspace,
   scope: RowScope,
+  /// Logical database owning the rows, used to fence every write transaction.
+  logical_db_id: u64,
+  /// Map binding observed when the engine was created.
+  map_entry: DbMapEntry,
   cache: RefCell<Option<IndexCache>>,
 }
 
 impl<B: KvClient + Clone + 'static> SearchEngine<B> {
-  /// Binds the engine to an explicit tenant, physical database and version.
+  /// Binds the engine to an explicit tenant, logical database, map entry and
+  /// search version.
+  ///
+  /// The map entry carries the physical database the rows live in and the
+  /// rotation epoch that produced it. Every write transaction revalidates that
+  /// binding, so a rotation performed by another core or node aborts the write
+  /// with [`Error::DbEpochMismatch`] instead of reaching the retired range.
   #[must_use]
   pub fn with_scope(
     backend: B,
     keyspace: ValkeyKeyspace,
     tenant_id: TenantId,
-    phys_db: PhysDb,
+    logical_db_id: u64,
+    map_entry: DbMapEntry,
     version: u64,
   ) -> Self {
     Self {
       backend,
       keyspace,
-      scope: RowScope::new(tenant_id, phys_db, version),
+      scope: RowScope::new(tenant_id, map_entry.phys, version),
+      logical_db_id,
+      map_entry,
       cache: RefCell::new(None),
     }
+  }
+
+  /// Physical database this engine reads and writes.
+  #[inline]
+  #[must_use]
+  pub fn phys_db(&self) -> PhysDb {
+    self.scope.phys_db
+  }
+
+  /// Rotation epoch this engine was created with.
+  #[inline]
+  #[must_use]
+  pub fn db_epoch(&self) -> u64 {
+    self.map_entry.db_epoch
+  }
+
+  /// Revalidates the `SYS_VALKEY_DB_MAP` binding and pins it inside `txn`.
+  ///
+  /// A matching row is shared-locked at prewrite, so a concurrent rotation of
+  /// the same logical database conflicts instead of committing rows into a
+  /// physical range the rotation is about to reclaim.
+  pub(crate) async fn fence(&self, txn: &mut TiKvTxn<B>) -> Result<()> {
+    let key = db_map_key(self.scope.tenant_id, self.logical_db_id);
+    self.keyspace.guard_db_map_key(self.scope.tenant_id, &key)?;
+    let raw = txn.batch_get(slice::from_ref(&key)).await?.pop().flatten();
+    if db_map_decode(self.logical_db_id, raw.as_deref())? != self.map_entry {
+      return Err(Error::DbEpochMismatch);
+    }
+    txn.shared_lock_key(&key)?;
+    Ok(())
   }
 
   /// Stateless key layout of this engine.
@@ -149,6 +192,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       Some(Assertion::NotExist),
     )?;
     schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
+    self.fence(&mut txn).await?;
     txn.commit().await?;
     Ok(())
   }
@@ -185,6 +229,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
         .map_err(|err| Error::Corrupt(err.to_string().into_boxed_str()))?,
       &task.encode(),
     )?;
+    self.fence(&mut txn).await?;
     txn.commit().await?;
     Ok(())
   }
@@ -222,6 +267,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       txn.delete(&alias_key)?;
     }
     txn.delete(&key.schema_gen_key())?;
+    self.fence(&mut txn).await?;
     txn.commit().await?;
     self.clear_index_cache();
     Ok(())
@@ -254,6 +300,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     index
       .add_document(&mut txn, &doc, TimeoutBudget::empty())
       .await?;
+    self.fence(&mut txn).await?;
     txn.commit().await?;
     self.flush_index(&index).await
   }
@@ -268,6 +315,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     if !removed {
       return Ok(false);
     }
+    self.fence(&mut txn).await?;
     txn.commit().await?;
     self.flush_index(&index).await?;
     Ok(true)
@@ -368,6 +416,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       &record.encode()?,
     )?;
     schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
+    self.fence(&mut txn).await?;
     txn.commit().await?;
     Ok(())
   }
@@ -396,6 +445,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       .remove_alias_from_record(&mut txn, &target, alias)
       .await?;
     schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
+    self.fence(&mut txn).await?;
     txn.commit().await?;
     Ok(())
   }
@@ -534,6 +584,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     alias_raw.text(&real_target)?;
     txn.put(&alias_key, &alias_raw.buf)?;
     schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
+    self.fence(&mut txn).await?;
     txn.commit().await?;
     Ok(())
   }

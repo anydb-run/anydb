@@ -7,7 +7,6 @@ use anydb_valkey_store::{ZAddCfg, ZItem, ZRangeBy, ZRangeCfg};
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
-  backend::StoreCtx,
   command_store::{
     arity_err, format_f64, parse_f64, parse_i64, parse_lex_bound, parse_score_bound, store_err,
     syntax_err,
@@ -15,6 +14,7 @@ use crate::{
   command_zset_more::exec_zset_more,
   error::Result,
   reply::ReplySink,
+  store_ctx::StoreCtx,
 };
 
 /// Executes one sorted-set command or returns `false` when `name` is not a zset command.

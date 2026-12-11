@@ -12,7 +12,7 @@ use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::KvClient;
 use anydb_net::Shutdown;
-use anydb_valkey_store::PhysDb;
+use anydb_valkey_store::{DbSpace, PhysDb};
 use hio::{Either, select, time::sleep};
 
 use crate::cdc_handle::ValkeyCdcHandle;
@@ -46,10 +46,43 @@ pub const DATA_CDC_RANGE_LI: [CdcRange; 3] = [
   ),
 ];
 
-/// Metadata interval of one database that holds a blocked consumer.
+/// Physical database scope of one blocked consumer.
+///
+/// The scope keeps the identity or rotation namespace of the database, so a
+/// consumer of a rotated database subscribes to the range its rows live in
+/// without the caller having to name the storage type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PhysScope {
+  space: DbSpace,
+  db_id: u64,
+}
+
+impl PhysScope {
+  /// Wraps one resolved physical database.
+  #[inline]
+  #[must_use]
+  pub const fn new(phys_db: PhysDb) -> Self {
+    Self {
+      space: phys_db.space(),
+      db_id: phys_db.id(),
+    }
+  }
+
+  /// Resolves the wrapped physical database.
+  #[inline]
+  #[must_use]
+  pub const fn phys_db(self) -> PhysDb {
+    match self.space {
+      DbSpace::Identity => PhysDb::identity(self.db_id),
+      DbSpace::Rotation => PhysDb::rotation(self.db_id),
+    }
+  }
+}
+
+/// Metadata interval of one physical scope that holds a blocked consumer.
 #[must_use]
-pub fn meta_cdc_range(tenant_id: TenantId, phys_db: impl Into<PhysDb>) -> (Vec<u8>, Vec<u8>) {
-  let phys_db = phys_db.into();
+pub fn meta_cdc_range(tenant_id: TenantId, scope: PhysScope) -> (Vec<u8>, Vec<u8>) {
+  let phys_db = scope.phys_db();
   (
     anydb_valkey_store::meta_db_prefix(tenant_id, phys_db),
     anydb_valkey_store::meta_db_end(tenant_id, phys_db),

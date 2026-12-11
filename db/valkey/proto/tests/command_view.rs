@@ -241,6 +241,10 @@ fn select_parses_the_full_sparse_index_range_for_the_runtime() {
     b"SELECT 18446744073709551616".as_slice(),
     b"SELECT +1".as_slice(),
     b"SELECT not-a-number".as_slice(),
+    // `-0` is not a signed integer and a magnitude below `i64::MIN` does not
+    // fit the signed wire range, so neither reaches the runtime as an index.
+    b"SELECT -0".as_slice(),
+    b"SELECT -9223372036854775809".as_slice(),
   ] {
     let cmd = CmdArgList::from_inline(raw).unwrap();
     assert!(matches!(cmd.parse_core(), Err(Error::Integer)));

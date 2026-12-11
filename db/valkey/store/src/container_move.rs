@@ -1,6 +1,10 @@
 //! Cross-database container moves.
 
-use core::{cell::Cell, marker::PhantomData, result::Result as CoreResult};
+use core::{
+  cell::{Cell, RefCell},
+  marker::PhantomData,
+  result::Result as CoreResult,
+};
 
 use anydb_base::DatabaseId;
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
@@ -36,19 +40,43 @@ enum MoveOutcome {
 }
 
 /// Source and destination hooks of one cross-database move.
+///
+/// Ownership of every affected key is recorded explicitly by the move as it
+/// stages the mutation, so a source key whose bytes happen to equal the
+/// destination name is never misrouted to the destination hook, and a source
+/// and destination that share one name still reach both sides.
 struct MoveHook<'a, Hs, Hd, E> {
   /// Hook bound to the source database.
   src_hook: &'a Hs,
   /// Hook bound to the destination database.
   dst_hook: &'a Hd,
-  /// Source key reported to the source hook.
-  src_key: &'a [u8],
-  /// Destination key reported to the destination hook.
-  dst_key: &'a [u8],
+  /// Keys owned by the source side of the move.
+  src_key_li: RefCell<Vec<Vec<u8>>>,
+  /// Keys owned by the destination side of the move.
+  dst_key_li: RefCell<Vec<Vec<u8>>>,
   /// Number of leading flush names produced by the source hook.
   src_name_cnt: Cell<usize>,
   /// Combined error type of both hooks.
   error: PhantomData<E>,
+}
+
+impl<Hs, Hd, E> MoveHook<'_, Hs, Hd, E> {
+  /// Records one key owned by the source database.
+  fn touch_src(&self, key: &[u8]) {
+    push_unique(&mut self.src_key_li.borrow_mut(), key);
+  }
+
+  /// Records one key owned by the destination database.
+  fn touch_dst(&self, key: &[u8]) {
+    push_unique(&mut self.dst_key_li.borrow_mut(), key);
+  }
+}
+
+/// Appends `key` unless the list already holds it.
+fn push_unique(key_li: &mut Vec<Vec<u8>>, key: &[u8]) {
+  if !key_li.iter().any(|held| held == key) {
+    key_li.push(key.to_vec());
+  }
 }
 
 impl<B, Hs, Hd, E> TxnHook<B> for MoveHook<'_, Hs, Hd, E>
@@ -63,37 +91,29 @@ where
   async fn attach<'a>(
     &'a self,
     txn: &'a mut TiKvTxn<B>,
-    key_li: &'a [&'a [u8]],
+    _key_li: &'a [&'a [u8]],
   ) -> CoreResult<Vec<Box<str>>, E> {
-    // A key that belongs to the destination only reaches the destination
-    // hook; every other key, including an expired source key, belongs to the
-    // source database. When the source and destination names are equal the
-    // key reaches both sides.
-    let mut src_key_li: Vec<&[u8]> = Vec::new();
-    let mut dst_key_li: Vec<&[u8]> = Vec::new();
-    for &key in key_li {
-      if key == self.src_key || key != self.dst_key {
-        src_key_li.push(key);
-      }
-      if key == self.dst_key {
-        dst_key_li.push(key);
-      }
-    }
-    let mut out = if src_key_li.is_empty() {
+    // The move already routed every key to its owning side, so the hook never
+    // has to infer the database from the key bytes.
+    let src_owned = self.src_key_li.borrow().clone();
+    let dst_owned = self.dst_key_li.borrow().clone();
+    let src_ref_li: Vec<&[u8]> = src_owned.iter().map(Vec::as_slice).collect();
+    let dst_ref_li: Vec<&[u8]> = dst_owned.iter().map(Vec::as_slice).collect();
+    let mut out = if src_ref_li.is_empty() {
       Vec::new()
     } else {
       self
         .src_hook
-        .attach(txn, &src_key_li)
+        .attach(txn, &src_ref_li)
         .await
         .map_err(E::from)?
     };
     self.src_name_cnt.set(out.len());
-    if !dst_key_li.is_empty() {
+    if !dst_ref_li.is_empty() {
       out.extend(
         self
           .dst_hook
-          .attach(txn, &dst_key_li)
+          .attach(txn, &dst_ref_li)
           .await
           .map_err(E::from)?,
       );
@@ -266,8 +286,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let move_hook = MoveHook {
       src_hook,
       dst_hook,
-      src_key: src,
-      dst_key: dst,
+      src_key_li: RefCell::new(Vec::new()),
+      dst_key_li: RefCell::new(Vec::new()),
       src_name_cnt: Cell::new(0),
       error: PhantomData::<E>,
     };
@@ -314,6 +334,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .await?;
         self.push_drop(key, meta, &mut mutation_li)?;
         hook_key_li.push(key.as_slice());
+        // An expired source key belongs to the source index engine even when
+        // its bytes coincide with the destination name.
+        move_hook.touch_src(key);
       }
       let check_src = check_src_li.pop().flatten();
       let raw = self
@@ -328,6 +351,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .push_stream_gc_of(&commit_view, dst_phys, meta, &mut mutation_li)
           .await?;
         self.push_drop_db(dst_phys, dst, meta, &mut mutation_li)?;
+        // The expired destination row is dropped before the publication, so
+        // the destination index engine has to remove it in the same commit.
+        move_hook.touch_dst(dst);
       }
       // The copied rows belong to the exact source metadata read above; any
       // change to its version, length, TTL or inline header turns the move
@@ -393,6 +419,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       if !hook_key_li.contains(&dst) {
         hook_key_li.push(dst);
       }
+      // The publication removes the source row and writes the destination row,
+      // so both sides run their own hook even when the two names are equal.
+      move_hook.touch_src(src);
+      move_hook.touch_dst(dst);
       mutation_li.push(MutationEntry::put(&dst_meta_key, &encode_meta(&moved)?));
       // Dropping the source row also queues its old version interval for GC in
       // the source database, so no external row survives the move.
@@ -440,6 +470,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     mutation_li.push(MutationEntry::put(&dst_meta_key, &encode_meta(&moved)?));
     mutation_li.push(MutationEntry::delete(&source_meta_key));
+    move_hook.touch_src(src);
+    move_hook.touch_dst(dst);
     let flush_li = self
       .commit_txn_fenced_with_hook(
         &[src_fence, dst_fence],

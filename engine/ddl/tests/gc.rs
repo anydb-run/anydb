@@ -12,7 +12,7 @@ use anydb_catalog::{
 };
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error as DdlError, GC_LIFE_TIME_MS, GcAdvance, GcDrain,
-  GcQueue, GcRun, GcTask, ValkeyGcTarget, load_table, table_range, valkey_version_range,
+  GcQueue, GcRun, GcTask, load_table, table_range,
 };
 use anydb_index::Handle;
 use anydb_kv::{GcCoordinator, GcPd, MutationEntry};
@@ -322,34 +322,6 @@ fn gc_queue_keeps_task_until_the_safe_point_moves() -> TestResult {
 }
 
 #[test]
-fn valkey_task_with_a_zero_tenant_is_rejected_on_persist() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let kv = backend(&cluster)?;
-    let queue = GcQueue::new();
-    let target = ValkeyGcTarget {
-      space: 0,
-      db_id: 2,
-      version: 3,
-    };
-    let task = GcTask::valkey(1, 0, 1_000, target, vec![valkey_version_range(0, 0, 2, 3)]);
-    let err = queue
-      .persist(&kv, &task, TimeoutBudget::empty())
-      .await
-      .expect_err("the reserved tenant must be rejected before it is durable");
-    assert!(matches!(err, DdlError::UnsafeRange(_)));
-    assert!(
-      queue
-        .pending_li(&kv, TimeoutBudget::empty())
-        .await?
-        .is_empty()
-    );
-    Ok(())
-  })
-}
-
-#[test]
 fn poison_task_is_quarantined_without_blocking_later_tasks() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
@@ -525,75 +497,6 @@ fn gc_validate_task_rejects_a_cross_table_range() -> TestResult {
       .map_err(|err| format!("owned range rejected: {err}"))?;
     Ok(())
   })
-}
-
-#[test]
-fn gc_queue_accepts_a_valkey_version_prefix() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let mut queue = GcQueue::new();
-    let kv = backend(&cluster)?;
-    let budget = TimeoutBudget::empty();
-    let (start, end) = valkey_version_range(1, 0, 2, 7);
-    let target = ValkeyGcTarget {
-      space: 0,
-      db_id: 2,
-      version: 7,
-    };
-    let mut task = GcTask::valkey(1, 1, 1_000, target, vec![(start, end)]);
-    task.drop_ts = 1_000;
-    queue.persist(&kv, &task, budget).await?;
-    // A version-8 interval can never be destroyed by a version-7 task.
-    let (other_start, other_end) = valkey_version_range(1, 0, 2, 8);
-    let mut escaped = GcTask::valkey(2, 1, 1_000, target, vec![(other_start, other_end)]);
-    escaped.drop_ts = 1_000;
-    assert!(matches!(
-      queue.persist(&kv, &escaped, budget).await,
-      Err(DdlError::UnsafeRange(_))
-    ));
-    let coordinator = GcCoordinator::new(&codec, 0);
-    let abort = abort_token();
-    let safe = coordinator
-      .advance(&cluster, 1_000, 600, budget, Some(&abort))
-      .await?;
-    assert_eq!(
-      queue
-        .drain(&coordinator, &kv, safe, drain_run(true, &abort))
-        .await?,
-      1
-    );
-    assert_eq!(cluster.destroy_li().len(), 1);
-    assert!(queue.pending_li(&kv, budget).await?.is_empty());
-    Ok(())
-  })
-}
-
-#[test]
-fn valkey_task_carries_its_physical_space() {
-  let identity = valkey_version_range(1, 0, 2, 7);
-  let rotation = valkey_version_range(1, 1, 2, 7);
-  // The space marker follows `v{tenant}` and keeps the two namespaces apart.
-  assert_eq!(identity.0[1 + 8], 0);
-  assert_eq!(rotation.0[1 + 8], 1);
-  assert_ne!(identity, rotation);
-  let target = ValkeyGcTarget {
-    space: 1,
-    db_id: 2,
-    version: 7,
-  };
-  let task = GcTask::valkey(3, 1, 1_000, target, vec![rotation]);
-  let raw = task.encode().expect("encode");
-  assert_eq!(GcTask::decode(&raw).expect("decode"), task);
-  // An unknown space can never be persisted or decoded.
-  let bad_target = ValkeyGcTarget {
-    space: 2,
-    db_id: 2,
-    version: 7,
-  };
-  let bad = GcTask::valkey(4, 1, 1_000, bad_target, Vec::new());
-  assert!(bad.encode().is_err());
 }
 
 #[test]

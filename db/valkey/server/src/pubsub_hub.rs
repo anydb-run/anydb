@@ -567,7 +567,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let Some(key) = event.key() else {
       return Ok(0);
     };
-    self.watch.borrow_mut().touch_event(tenant_id, key);
+    self.watch.borrow_mut().touch_key(tenant_id, key);
     if event.kind == WatchKind::Generic {
       // A failed cross-core wake must reach the caller: the local watch stamp
       // is already bumped, but a peer core may now miss the invalidation.

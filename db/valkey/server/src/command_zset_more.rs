@@ -9,7 +9,6 @@ use anydb_valkey_store::{
 };
 
 use crate::{
-  backend::StoreCtx,
   command_store::{
     arity_err, cursor_decode, cursor_text, format_f64, integer_reply, open_hook, parse_f64,
     parse_i64, parse_lex_bound, parse_mpop, parse_positive_count, parse_score_bound,
@@ -18,6 +17,7 @@ use crate::{
   command_zset::wake_pop_waiter,
   error::Result,
   reply::ReplySink,
+  store_ctx::StoreCtx,
 };
 
 /// Approximate logical payload bytes of one stored sorted-set member.
