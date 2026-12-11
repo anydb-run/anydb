@@ -21,7 +21,9 @@ use crate::{
   number::parse_i64,
   phys_db::PhysDb,
   store::WriteOpt,
-  system_key::{db_map_decode, db_map_encode, db_map_key},
+  system_key::{
+    db_dir_decode, db_dir_encode, db_dir_key, db_map_decode, db_map_encode, db_map_key,
+  },
 };
 
 impl<B: KvClient + 'static> ValkeyStore<B> {
@@ -73,20 +75,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self.push_gc_task_db(phys, meta.version, self.gc_enqueued_ms(), mutation_li)
   }
 
-  /// Queues one abandoned container version for background cleanup.
-  pub(crate) async fn enqueue_gc_version(&self, version: u64) -> Result<()> {
-    let mut mutation_li = Vec::new();
-    self.push_gc_task(version, self.gc_enqueued_ms(), &mut mutation_li)?;
-    self.commit(mutation_li).await
-  }
-
-  /// Queues one abandoned container version of `phys` for background cleanup.
-  pub(crate) async fn enqueue_gc_version_db(&self, phys: PhysDb, version: u64) -> Result<()> {
-    let mut mutation_li = Vec::new();
-    self.push_gc_task_db(phys, version, self.gc_enqueued_ms(), &mut mutation_li)?;
-    self.commit(mutation_li).await
-  }
-
   /// Appends the GC task of one explicit container version.
   pub fn push_gc_task(
     &self,
@@ -106,7 +94,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
     let task = GcTask::new(self.tenant_id, phys, version, enqueued_ts);
-    let key = task.key();
+    let key = task.key()?;
     self.keyspace.guard_gc_key(self.tenant_id, phys, &key)?;
     mutation_li.push(MutationEntry::put(&key, &task.encode()));
     Ok(())
@@ -335,10 +323,35 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       if raw.is_none() && fence.logical_db_id != 0 {
         mutation_li.push(MutationEntry::put(&key, &db_map_encode(fence.entry)));
+        // Registering a new non-zero database advances the tenant directory
+        // epoch, so a concurrent `FLUSHALL` that scans the directory conflicts
+        // instead of skipping the database that just became visible.
+        self.bump_dir_epoch(txn, mutation_li).await?;
       } else if !mutation_li.iter().any(|entry| entry.key == key) {
         mutation_li.push(MutationEntry::shared_lock(&key));
       }
     }
+    Ok(())
+  }
+
+  /// Increments the tenant directory epoch inside one write transaction.
+  async fn bump_dir_epoch(
+    &self,
+    txn: &TiKvTxn<B>,
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<()> {
+    let dir_key = db_dir_key(self.tenant_id);
+    self.keyspace.guard_system_key(self.tenant_id, &dir_key)?;
+    if mutation_li.iter().any(|entry| entry.key == dir_key) {
+      return Ok(());
+    }
+    let raw = txn
+      .batch_get(slice::from_ref(&dir_key))
+      .await?
+      .pop()
+      .flatten();
+    let next = db_dir_decode(raw.as_deref())?.saturating_add(1);
+    mutation_li.push(MutationEntry::put(&dir_key, &db_dir_encode(next)));
     Ok(())
   }
 

@@ -86,18 +86,23 @@ pub const SYS_VALKEY_PUBSUB_END: &[u8] = b"SYS_VALKEY_PUBSUC";
 pub const SYS_VALKEY_DB_MAP: &[u8] = b"SYS_VALKEY_DB_MAP";
 /// Exclusive upper bound of the database map.
 pub const SYS_VALKEY_DB_MAP_END: &[u8] = b"SYS_VALKEY_DB_MAQ";
+/// Tenant directory epoch of the logical database map `(tenant)`.
+pub const SYS_VALKEY_DB_DIR: &[u8] = b"SYS_VALKEY_DB_DIR";
+/// Exclusive upper bound of the database directory epoch.
+pub const SYS_VALKEY_DB_DIR_END: &[u8] = b"SYS_VALKEY_DB_DIS";
 
 /// Every reserved tenant-level system prefix.
 ///
 /// User keys start with `v`, so no logical user key can ever begin with one of
 /// these prefixes. The namespace guard checks this list before any request is
 /// built.
-pub static SYS_VALKEY_PREFIX_LI: [&[u8]; 5] = [
+pub static SYS_VALKEY_PREFIX_LI: [&[u8]; 6] = [
   SYS_VALKEY_GC,
   SYS_VALKEY_SCRIPT,
   SYS_VALKEY_FUNC,
   SYS_VALKEY_PUBSUB,
   SYS_VALKEY_DB_MAP,
+  SYS_VALKEY_DB_DIR,
 ];
 
 /// Container kind stored in a [`crate::ValkeyMeta`].

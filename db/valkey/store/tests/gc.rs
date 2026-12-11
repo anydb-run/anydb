@@ -1,11 +1,12 @@
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget, tso_physical_ms};
 use anydb_kv::{KvError, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
-  DEFERRED_EXPIRE_MAX, Error, Expire, GC_TASK_LEN, GcDrain, GcTask, PhysDb, STRING_CHUNK_BYTES,
-  SetCfg, ValkeyKeyspace, ValkeyStore, chunk_key, decode_meta, gc_key, meta_key,
+  DEFERRED_EXPIRE_MAX, DbMapEntry, DbSpace, Error, Expire, GC_TASK_LEN, GcDrain, GcTask,
+  PUBSUB_RETENTION_MS, PhysDb, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyStore, chunk_key,
+  decode_meta, gc_key, meta_key, pubsub_key,
 };
 use hio::MockRuntime;
 
@@ -265,8 +266,12 @@ fn grace_task_at_the_queue_head_does_not_stall_a_ready_task() {
   .unwrap();
   let head_task = GcTask::new(tenant(), phys(), head_ver, 1_000_000);
   let tail_task = GcTask::new(tenant(), phys(), tail_ver, 0);
-  txn.put(&head_task.key(), &head_task.encode()).unwrap();
-  txn.put(&tail_task.key(), &tail_task.encode()).unwrap();
+  txn
+    .put(&head_task.key().unwrap(), &head_task.encode())
+    .unwrap();
+  txn
+    .put(&tail_task.key().unwrap(), &tail_task.encode())
+    .unwrap();
   block_on(txn.commit()).unwrap();
 
   let drain = block_on(store.drain_gc(1)).unwrap();
@@ -301,6 +306,45 @@ fn drain_ignores_foreign_queue() {
 }
 
 #[test]
+fn drain_of_a_rotated_physical_store_sweeps_expired_pubsub() {
+  let (store, cluster, keyspace) = store();
+  block_on(store.set(b"k", b"v", SetCfg::default())).unwrap();
+  block_on(store.flush_db()).unwrap();
+  let phys = store.phys_db();
+  assert_eq!(phys.space(), DbSpace::Rotation);
+  // The background pass binds an engine directly to the physical database
+  // with no matching logical map row, exactly like the server GC scope scan.
+  let client = MockTiKvClient::new(cluster.clone(), keyspace.codec().clone());
+  let physical = ValkeyStore::new(client, keyspace.clone(), tenant(), phys.database())
+    .unwrap()
+    .with_db_map(DbMapEntry { phys, db_epoch: 0 })
+    .with_clock(now_ms);
+
+  let ts = cluster.tso_one();
+  let key = pubsub_key(tenant(), false, b"channel", ts);
+  let mut txn = block_on(begin_mock(
+    cluster.clone(),
+    keyspace.codec().clone(),
+    TxnCfg::new(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  txn.put(&key, b"payload").unwrap();
+  block_on(txn.commit()).unwrap();
+  set_now(tso_physical_ms(ts) + PUBSUB_RETENTION_MS + 1);
+
+  // Sweeping the tenant-level registry must not fence a database map row of
+  // the rotated physical scope.
+  let swept = block_on(physical.drain_gc(8)).unwrap();
+  assert_eq!(swept.task_cnt, 0);
+  assert!(
+    cluster
+      .get_value(&keyspace.pack(&key), cluster.tso_one())
+      .is_none()
+  );
+}
+
+#[test]
 fn flush_db_empties_a_large_database_in_one_rotation() {
   let (store, ..) = store();
   let key_li: Vec<Vec<u8>> = (0..260).map(|idx| format!("k{idx}").into_bytes()).collect();
@@ -322,7 +366,7 @@ fn gc_task_codec_carries_every_field() {
   let raw = task.encode();
   assert_eq!(raw.len(), GC_TASK_LEN);
   assert_eq!(GcTask::decode(&raw).unwrap(), task);
-  assert_eq!(task.key(), gc_key(tenant(), phys(), 7));
+  assert_eq!(task.key().unwrap(), gc_key(tenant(), phys(), 7));
   // The key is the ordered index, never a second partial source of truth.
   assert!(GcTask::decode(&raw[..GC_TASK_LEN - 1]).is_err());
   assert!(GcTask::decode(&[raw.as_slice(), &[0_u8]].concat()).is_err());
@@ -341,7 +385,7 @@ fn corrupt_queue_value_reports_instead_of_destroying() {
     TimeoutBudget::empty(),
   ))
   .unwrap();
-  txn.put(&task.key(), &[0_u8; 8]).unwrap();
+  txn.put(&task.key().unwrap(), &[0_u8; 8]).unwrap();
   block_on(txn.commit()).unwrap();
 
   assert!(matches!(

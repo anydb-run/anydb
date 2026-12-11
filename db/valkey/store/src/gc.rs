@@ -95,17 +95,16 @@ impl GcTask {
   }
 
   /// Logical queue key of this task.
-  #[must_use]
-  pub fn key(&self) -> Vec<u8> {
-    let phys = match DbSpace::from_tag(self.space) {
-      Some(DbSpace::Identity) => PhysDb::identity(self.db_id.get()),
-      _ => PhysDb::rotation(self.db_id.get()),
-    };
-    gc_key(
+  ///
+  /// An undecodable space marker is reported instead of silently mapping the
+  /// task onto the rotation namespace, which would name a different interval.
+  pub fn key(&self) -> Result<Vec<u8>> {
+    let phys = self.phys_db()?;
+    Ok(gc_key(
       TenantId::new(self.tenant_id.get()),
       phys,
       self.version.get(),
-    )
+    ))
   }
 
   /// Encodes the complete task as its fixed queue value.
@@ -238,7 +237,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           break;
         }
       }
-      self.finish_txn(txn, mutation_li).await?;
+      // The pub/sub registry is a tenant-level system prefix unrelated to any
+      // logical or physical database, so sweeping it must not fence a database
+      // map row: a rotated physical store has no matching map row of its own.
+      self.commit_raw(txn, mutation_li).await?;
       if done >= max_task || page_len < PUBSUB_SWEEP_PAGE as usize {
         break;
       }

@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 /// Magic header for persisted `SYS_GC_TASK` rows.
 const GC_TASK_MAGIC: [u8; 4] = *b"GCTK";
 /// Current persisted `SYS_GC_TASK` format version.
-const GC_TASK_VERSION: u8 = 3;
+const GC_TASK_VERSION: u8 = 4;
 /// Fixed task body before the variable scope and range tail.
 const GC_TASK_FIXED_LEN: usize = 4 + 1 + 8 * 4 + 1 + 8 + 1 + 4;
 /// Prefix tag of a verified SQL physical table.
@@ -15,8 +15,8 @@ const PREFIX_SQL: u8 = 0;
 const PREFIX_VALKEY: u8 = 1;
 /// `v{tenant}{space}{database}` prefix length in bytes.
 const VALKEY_DB_PREFIX_LEN: usize = 1 + 8 + 1 + 8;
-/// Identity space marker of a Valkey physical database.
-const VALKEY_SPACE_IDENTITY: u8 = 0;
+/// Rotation space marker of a Valkey physical database; `0` is identity.
+const VALKEY_SPACE_ROTATION: u8 = 1;
 /// Version tag embedded in a Valkey container key.
 const VALKEY_VERSION_TAG: u8 = b'V';
 /// Exclusive end tag of a Valkey container version at `u64::MAX`.
@@ -35,6 +35,8 @@ pub enum GcPrefix {
   Sql(i64),
   /// Valkey container version `v{tenant}{space}{db_id}V{version}`.
   Valkey {
+    /// Physical namespace of the database: identity or rotation.
+    space: u8,
     /// Database owning the container.
     db_id: u64,
     /// Container version that became unreachable.
@@ -42,12 +44,27 @@ pub enum GcPrefix {
   },
 }
 
+/// Target of one Valkey container-version GC task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValkeyGcTarget {
+  /// Physical namespace: identity or rotation.
+  pub space: u8,
+  /// Database owning the container.
+  pub db_id: u64,
+  /// Container version that became unreachable.
+  pub version: u64,
+}
+
 impl GcPrefix {
   /// Half-open range covered by this prefix.
   pub fn bounds(self, tenant_id: u64) -> (Vec<u8>, Vec<u8>) {
     match self {
       Self::Sql(phys_table_id) => super::table_range(phys_table_id),
-      Self::Valkey { db_id, version } => valkey_version_bounds(tenant_id, db_id, version),
+      Self::Valkey {
+        space,
+        db_id,
+        version,
+      } => valkey_version_bounds(tenant_id, space, db_id, version),
     }
   }
 
@@ -67,8 +84,13 @@ impl GcPrefix {
         out.push(PREFIX_SQL);
         out.extend_from_slice(&phys_table_id.to_le_bytes());
       }
-      Self::Valkey { db_id, version } => {
+      Self::Valkey {
+        space,
+        db_id,
+        version,
+      } => {
         out.push(PREFIX_VALKEY);
+        out.push(space);
         out.extend_from_slice(&db_id.to_le_bytes());
         out.extend_from_slice(&version.to_le_bytes());
       }
@@ -140,15 +162,18 @@ impl GcTask {
     task_id: u64,
     tenant_id: u64,
     drop_start_ts: u64,
-    db_id: u64,
-    version: u64,
+    target: ValkeyGcTarget,
     range_li: Vec<GcRange>,
   ) -> Self {
     Self::with_prefix(
       task_id,
       tenant_id,
       drop_start_ts,
-      GcPrefix::Valkey { db_id, version },
+      GcPrefix::Valkey {
+        space: target.space,
+        db_id: target.db_id,
+        version: target.version,
+      },
       None,
       range_li,
     )
@@ -162,9 +187,14 @@ impl GcTask {
 
   /// Serializes one GC task for durable storage in `SYS_GC_TASK`.
   pub fn encode(&self) -> Result<Vec<u8>> {
+    if let GcPrefix::Valkey { space, .. } = self.prefix
+      && space > VALKEY_SPACE_ROTATION
+    {
+      return Err(Error::InvalidJob("invalid Valkey physical space"));
+    }
     let prefix_len = match self.prefix {
       GcPrefix::Sql(_) => 1 + 8,
-      GcPrefix::Valkey { .. } => 1 + 8 + 8,
+      GcPrefix::Valkey { .. } => 1 + 1 + 8 + 8,
     };
     let range_tail: usize = self
       .range_li
@@ -241,10 +271,20 @@ impl GcTask {
         let word = take_u64(&mut rest)?;
         GcPrefix::Sql(i64::from_le_bytes(word.to_le_bytes()))
       }
-      PREFIX_VALKEY => GcPrefix::Valkey {
-        db_id: take_u64(&mut rest)?,
-        version: take_u64(&mut rest)?,
-      },
+      PREFIX_VALKEY => {
+        let space = *rest
+          .first()
+          .ok_or(Error::InvalidJob("truncated GC task prefix"))?;
+        rest = &rest[1..];
+        if space > VALKEY_SPACE_ROTATION {
+          return Err(Error::InvalidJob("invalid Valkey physical space"));
+        }
+        GcPrefix::Valkey {
+          space,
+          db_id: take_u64(&mut rest)?,
+          version: take_u64(&mut rest)?,
+        }
+      }
       _ => return Err(Error::InvalidJob("invalid GC task prefix tag")),
     };
     let has_scope = *rest
@@ -290,14 +330,14 @@ impl GcTask {
 
 /// Builds `[v{tenant}{space}{database}V{version}, ...V{version + 1})`.
 ///
-/// The space marker follows the Valkey physical layout: `db_id` names the
-/// identity namespace, which is the only mapping a logical database has before
-/// a rotation allocates a separate rotation-space identifier.
-fn valkey_version_bounds(tenant_id: u64, db_id: u64, version: u64) -> GcRange {
+/// The space marker follows the Valkey physical layout, so a task over a
+/// rotated database destroys the rotation namespace instead of aliasing the
+/// identity database that shares the same numeric identifier.
+fn valkey_version_bounds(tenant_id: u64, space: u8, db_id: u64, version: u64) -> GcRange {
   let mut start = Vec::with_capacity(VALKEY_DB_PREFIX_LEN + 1 + 8);
   start.push(b'v');
   start.extend_from_slice(&tenant_id.to_be_bytes());
-  start.push(VALKEY_SPACE_IDENTITY);
+  start.push(space);
   start.extend_from_slice(&db_id.to_be_bytes());
   start.push(VALKEY_VERSION_TAG);
   start.extend_from_slice(&version.to_be_bytes());

@@ -134,10 +134,11 @@ pub use store_ctx::{DEFERRED_EXPIRE_MAX, ExpiredEntry, ExpiredList, MetaLoad};
 pub use stream_version::{StreamVersionPlan, consumer_meta_version, group_meta_version_li};
 pub use string::{Expire, GetExOpt, SetCfg, SetOutcome};
 pub use system_key::{
-  DB_MAP_VALUE_LEN, DbMapEntry, PUBSUB_RETENTION_MS, PubSubKeyParts, SHA1_LEN, TenantKeyHead,
-  db_map_decode, db_map_encode, db_map_key, db_map_tenant_range, func_key, func_prefix,
-  gc_queue_end, gc_tenant_range, parse_db_map_key, parse_pubsub_key, pubsub_end, pubsub_expired,
-  pubsub_key, pubsub_key_ts, pubsub_prefix, script_key, system_key_tenant,
+  DB_DIR_VALUE_LEN, DB_MAP_VALUE_LEN, DbMapEntry, PUBSUB_RETENTION_MS, PubSubKeyParts, SHA1_LEN,
+  TenantKeyHead, db_dir_decode, db_dir_encode, db_dir_key, db_map_decode, db_map_encode,
+  db_map_key, db_map_tenant_range, func_key, func_prefix, gc_queue_end, gc_tenant_range,
+  parse_db_map_key, parse_pubsub_key, pubsub_end, pubsub_expired, pubsub_key, pubsub_key_ts,
+  pubsub_prefix, script_key, system_key_tenant,
 };
 pub use zset::{
   ZAddCfg, ZAddOutcome, ZAggregate, ZItem, ZLexBound, ZRandMember, ZRangeBy, ZRangeCfg,

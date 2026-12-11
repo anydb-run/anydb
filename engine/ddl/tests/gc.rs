@@ -12,7 +12,7 @@ use anydb_catalog::{
 };
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error as DdlError, GC_LIFE_TIME_MS, GcAdvance, GcDrain,
-  GcQueue, GcRun, GcTask, load_table, table_range, valkey_version_range,
+  GcQueue, GcRun, GcTask, ValkeyGcTarget, load_table, table_range, valkey_version_range,
 };
 use anydb_index::Handle;
 use anydb_kv::{GcCoordinator, GcPd, MutationEntry};
@@ -328,7 +328,12 @@ fn valkey_task_with_a_zero_tenant_is_rejected_on_persist() -> TestResult {
     let cluster = MockCluster::new();
     let kv = backend(&cluster)?;
     let queue = GcQueue::new();
-    let task = GcTask::valkey(1, 0, 1_000, 2, 3, vec![valkey_version_range(0, 2, 3)]);
+    let target = ValkeyGcTarget {
+      space: 0,
+      db_id: 2,
+      version: 3,
+    };
+    let task = GcTask::valkey(1, 0, 1_000, target, vec![valkey_version_range(0, 0, 2, 3)]);
     let err = queue
       .persist(&kv, &task, TimeoutBudget::empty())
       .await
@@ -531,13 +536,18 @@ fn gc_queue_accepts_a_valkey_version_prefix() -> TestResult {
     let mut queue = GcQueue::new();
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
-    let (start, end) = valkey_version_range(1, 2, 7);
-    let mut task = GcTask::valkey(1, 1, 1_000, 2, 7, vec![(start, end)]);
+    let (start, end) = valkey_version_range(1, 0, 2, 7);
+    let target = ValkeyGcTarget {
+      space: 0,
+      db_id: 2,
+      version: 7,
+    };
+    let mut task = GcTask::valkey(1, 1, 1_000, target, vec![(start, end)]);
     task.drop_ts = 1_000;
     queue.persist(&kv, &task, budget).await?;
     // A version-8 interval can never be destroyed by a version-7 task.
-    let (other_start, other_end) = valkey_version_range(1, 2, 8);
-    let mut escaped = GcTask::valkey(2, 1, 1_000, 2, 7, vec![(other_start, other_end)]);
+    let (other_start, other_end) = valkey_version_range(1, 0, 2, 8);
+    let mut escaped = GcTask::valkey(2, 1, 1_000, target, vec![(other_start, other_end)]);
     escaped.drop_ts = 1_000;
     assert!(matches!(
       queue.persist(&kv, &escaped, budget).await,
@@ -558,6 +568,32 @@ fn gc_queue_accepts_a_valkey_version_prefix() -> TestResult {
     assert!(queue.pending_li(&kv, budget).await?.is_empty());
     Ok(())
   })
+}
+
+#[test]
+fn valkey_task_carries_its_physical_space() {
+  let identity = valkey_version_range(1, 0, 2, 7);
+  let rotation = valkey_version_range(1, 1, 2, 7);
+  // The space marker follows `v{tenant}` and keeps the two namespaces apart.
+  assert_eq!(identity.0[1 + 8], 0);
+  assert_eq!(rotation.0[1 + 8], 1);
+  assert_ne!(identity, rotation);
+  let target = ValkeyGcTarget {
+    space: 1,
+    db_id: 2,
+    version: 7,
+  };
+  let task = GcTask::valkey(3, 1, 1_000, target, vec![rotation]);
+  let raw = task.encode().expect("encode");
+  assert_eq!(GcTask::decode(&raw).expect("decode"), task);
+  // An unknown space can never be persisted or decoded.
+  let bad_target = ValkeyGcTarget {
+    space: 2,
+    db_id: 2,
+    version: 7,
+  };
+  let bad = GcTask::valkey(4, 1, 1_000, bad_target, Vec::new());
+  assert!(bad.encode().is_err());
 }
 
 #[test]

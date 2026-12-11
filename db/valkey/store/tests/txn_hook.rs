@@ -7,8 +7,8 @@ use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::TiKvTxn;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  Error, Expire, GcDrain, GcTask, KeyValue, NoHook, PhysDb, STRING_CHUNK_BYTES, SetCfg, TxnHook,
-  ValkeyKeyspace, ValkeyStore, decode_meta, meta_key,
+  Error, Expire, GcDrain, GcTask, KeyValue, MoveCfg, NoHook, PhysDb, STRING_CHUNK_BYTES, SetCfg,
+  TxnHook, ValkeyKeyspace, ValkeyStore, decode_meta, meta_key,
 };
 use hio::MockRuntime;
 
@@ -122,6 +122,47 @@ impl TxnHook<MockTiKvClient> for KeyRecordHook {
   }
 
   async fn after_commit<'a>(&'a self, _name_li: &'a [Box<str>]) -> Result<(), Error> {
+    Ok(())
+  }
+}
+
+/// Hook that owns one index name and rejects a name from another database.
+struct NameHook {
+  name: &'static str,
+  key_li: RefCell<Vec<Vec<u8>>>,
+  name_li: RefCell<Vec<Box<str>>>,
+}
+
+impl NameHook {
+  fn new(name: &'static str) -> Self {
+    Self {
+      name,
+      key_li: RefCell::new(Vec::new()),
+      name_li: RefCell::new(Vec::new()),
+    }
+  }
+}
+
+impl TxnHook<MockTiKvClient> for NameHook {
+  type Error = Error;
+
+  async fn attach<'a>(
+    &'a self,
+    _txn: &'a mut TiKvTxn<MockTiKvClient>,
+    key_li: &'a [&'a [u8]],
+  ) -> Result<Vec<Box<str>>, Error> {
+    self
+      .key_li
+      .borrow_mut()
+      .extend(key_li.iter().map(|key| key.to_vec()));
+    Ok(vec![Box::from(self.name)])
+  }
+
+  async fn after_commit<'a>(&'a self, name_li: &'a [Box<str>]) -> Result<(), Error> {
+    if name_li.iter().any(|name| name.as_ref() != self.name) {
+      return Err(Error::BadOption);
+    }
+    self.name_li.borrow_mut().extend(name_li.iter().cloned());
     Ok(())
   }
 }
@@ -274,6 +315,42 @@ fn copy_to_db_after_commit_failure_keeps_the_committed_version() {
 }
 
 #[test]
+fn move_hook_routes_each_flush_list_to_its_own_database() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let src = store_in(&cluster, &keyspace, DatabaseId::new(0));
+  let src_hook = NameHook::new("src_idx");
+  let dst_hook = NameHook::new("dst_idx");
+  block_on(src.set(b"alpha", b"value", SetCfg::default())).unwrap();
+
+  let res: Result<bool, Error> = block_on(src.move_to_db_with_hook(
+    b"alpha",
+    DatabaseId::new(3),
+    b"beta",
+    MoveCfg {
+      replace: false,
+      src_hook: &src_hook,
+      dst_hook: &dst_hook,
+    },
+  ));
+  assert!(res.unwrap());
+  // Each side only sees the key it owns.
+  assert_eq!(src_hook.key_li.borrow().as_slice(), &[b"alpha".to_vec()]);
+  assert_eq!(dst_hook.key_li.borrow().as_slice(), &[b"beta".to_vec()]);
+  // Each side only receives the flush names of its own indexes; the old
+  // combined list made one side look up an index it never created.
+  assert_eq!(
+    src_hook.name_li.borrow().as_slice(),
+    &[Box::from("src_idx")]
+  );
+  assert_eq!(
+    dst_hook.name_li.borrow().as_slice(),
+    &[Box::from("dst_idx")]
+  );
+}
+
+#[test]
 fn copy_inline_source_reclaims_an_expired_external_destination() {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").unwrap();
@@ -318,11 +395,11 @@ fn copy_inline_source_reclaims_an_expired_external_destination() {
 
   let task = GcTask::new(tenant, db_id, old.version, 0);
   assert!(
-    raw_value(&cluster, &keyspace, &task.key()).is_some(),
+    raw_value(&cluster, &keyspace, &task.key().unwrap()).is_some(),
     "the expired external destination version must be queued for GC"
   );
   assert_eq!(block_on(store.drain_gc(8)).unwrap().task_cnt, 1);
-  assert!(raw_value(&cluster, &keyspace, &task.key()).is_none());
+  assert!(raw_value(&cluster, &keyspace, &task.key().unwrap()).is_none());
   assert_eq!(
     block_on(store.get(b"dst")).unwrap(),
     Some(b"inline".to_vec())

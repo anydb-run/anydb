@@ -1,6 +1,6 @@
 //! Cross-database container moves.
 
-use core::{marker::PhantomData, result::Result as CoreResult};
+use core::{cell::Cell, marker::PhantomData, result::Result as CoreResult};
 
 use anydb_base::DatabaseId;
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
@@ -10,6 +10,13 @@ use crate::{
   container_stream::RowRemap, encode_meta, key::meta_key, store::View,
 };
 
+/// Attempts of one external move before a concurrent source change is reported.
+///
+/// A move copies the source rows in separate page transactions before it
+/// publishes the metadata, so a writer that changed the source in between
+/// restarts the whole move instead of silently losing that update.
+const MOVE_RETRY: u32 = 4;
+
 /// Hooks and replacement policy of one cross-database move.
 pub struct MoveCfg<'a, Hs, Hd> {
   /// Whether a live destination container may be replaced.
@@ -18,6 +25,14 @@ pub struct MoveCfg<'a, Hs, Hd> {
   pub src_hook: &'a Hs,
   /// Hook bound to the destination database.
   pub dst_hook: &'a Hd,
+}
+
+/// Result of one move attempt.
+enum MoveOutcome {
+  /// The move finished with the reported boolean.
+  Done(bool),
+  /// The source changed between the copy and the metadata commit.
+  SourceChanged,
 }
 
 /// Source and destination hooks of one cross-database move.
@@ -30,6 +45,8 @@ struct MoveHook<'a, Hs, Hd, E> {
   src_key: &'a [u8],
   /// Destination key reported to the destination hook.
   dst_key: &'a [u8],
+  /// Number of leading flush names produced by the source hook.
+  src_name_cnt: Cell<usize>,
   /// Combined error type of both hooks.
   error: PhantomData<E>,
 }
@@ -46,26 +63,57 @@ where
   async fn attach<'a>(
     &'a self,
     txn: &'a mut TiKvTxn<B>,
-    _key_li: &'a [&'a [u8]],
+    key_li: &'a [&'a [u8]],
   ) -> CoreResult<Vec<Box<str>>, E> {
-    let mut out = self
-      .src_hook
-      .attach(txn, &[self.src_key])
-      .await
-      .map_err(E::from)?;
-    out.extend(
+    // A key that belongs to the destination only reaches the destination
+    // hook; every other key, including an expired source key, belongs to the
+    // source database. When the source and destination names are equal the
+    // key reaches both sides.
+    let mut src_key_li: Vec<&[u8]> = Vec::new();
+    let mut dst_key_li: Vec<&[u8]> = Vec::new();
+    for &key in key_li {
+      if key == self.src_key || key != self.dst_key {
+        src_key_li.push(key);
+      }
+      if key == self.dst_key {
+        dst_key_li.push(key);
+      }
+    }
+    let mut out = if src_key_li.is_empty() {
+      Vec::new()
+    } else {
       self
-        .dst_hook
-        .attach(txn, &[self.dst_key])
+        .src_hook
+        .attach(txn, &src_key_li)
         .await
-        .map_err(E::from)?,
-    );
+        .map_err(E::from)?
+    };
+    self.src_name_cnt.set(out.len());
+    if !dst_key_li.is_empty() {
+      out.extend(
+        self
+          .dst_hook
+          .attach(txn, &dst_key_li)
+          .await
+          .map_err(E::from)?,
+      );
+    }
     Ok(out)
   }
 
   async fn after_commit<'a>(&'a self, name_li: &'a [Box<str>]) -> CoreResult<(), E> {
-    self.src_hook.after_commit(name_li).await.map_err(E::from)?;
-    self.dst_hook.after_commit(name_li).await.map_err(E::from)
+    // Each database index engine only knows the index names it created, so a
+    // combined list would make the source or destination lookup fail with
+    // `NoSuchIndex` as soon as the two sides name their indexes differently.
+    let split = self.src_name_cnt.get().min(name_li.len());
+    let (src_li, dst_li) = name_li.split_at(split);
+    if !src_li.is_empty() {
+      self.src_hook.after_commit(src_li).await.map_err(E::from)?;
+    }
+    if !dst_li.is_empty() {
+      self.dst_hook.after_commit(dst_li).await.map_err(E::from)?;
+    }
+    Ok(())
   }
 }
 
@@ -94,13 +142,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `MOVE key db [REPLACE]` with the source and destination index hooks.
   ///
-  /// The whole move runs inside one optimistic transaction: the source
-  /// version rows are rewritten under the destination physical database with
-  /// the same version, the destination metadata is written and the source
-  /// metadata deleted. Reusing the version is safe because a version is a
-  /// globally unique transaction timestamp, so no other container can own the
-  /// same interval. A replaced destination is queued for GC; the source rows
-  /// are owned by the destination afterwards and are never reclaimed.
+  /// An inline container moves in one optimistic transaction. A container
+  /// with external rows relocates those rows page by page first, then
+  /// revalidates the exact source metadata and publishes the destination and
+  /// source metadata atomically. A concurrent source change aborts the
+  /// publication and restarts the move, so the writer's update is never lost.
+  /// A replaced destination is queued for GC; the source rows are owned by the
+  /// destination afterwards and are never reclaimed.
   pub async fn move_to_db_with_hook<Hs, Hd, E>(
     &self,
     src: &[u8],
@@ -115,14 +163,42 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Hd::Error: From<Error>,
     E: From<Error> + From<Hs::Error> + From<Hd::Error>,
   {
-    let MoveCfg {
-      replace,
-      src_hook,
-      dst_hook,
-    } = cfg;
     if dst_db == self.db_id {
       return Err(Error::SameObject.into());
     }
+    let mut attempt = 0;
+    loop {
+      match self
+        .move_attempt::<Hs, Hd, E>(src, dst_db, dst, &cfg)
+        .await?
+      {
+        MoveOutcome::Done(done) => return Ok(done),
+        MoveOutcome::SourceChanged if attempt + 1 < MOVE_RETRY => {
+          attempt += 1;
+        }
+        MoveOutcome::SourceChanged => return Err(Error::VersionReuse.into()),
+      }
+    }
+  }
+
+  /// Runs one bounded move attempt over the source and destination state.
+  async fn move_attempt<Hs, Hd, E>(
+    &self,
+    src: &[u8],
+    dst_db: DatabaseId,
+    dst: &[u8],
+    cfg: &MoveCfg<'_, Hs, Hd>,
+  ) -> CoreResult<MoveOutcome, E>
+  where
+    Hs: TxnHook<B>,
+    Hd: TxnHook<B>,
+    Hs::Error: From<Error>,
+    Hd::Error: From<Error>,
+    E: From<Error> + From<Hs::Error> + From<Hd::Error>,
+  {
+    let replace = cfg.replace;
+    let src_hook = cfg.src_hook;
+    let dst_hook = cfg.dst_hook;
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     // Reading the map row through the same transaction makes the move conflict
@@ -138,6 +214,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let mut mutation_li = Vec::new();
     let mut expired_key_li = Vec::with_capacity(expired_src.len());
     for (key, meta) in &expired_src {
+      self
+        .push_stream_gc_of(&view, self.phys_db.get(), meta, &mut mutation_li)
+        .await?;
       self.push_drop(key, meta, &mut mutation_li)?;
       expired_key_li.push(key.as_slice());
     }
@@ -145,7 +224,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self
         .finish_txn_fenced_with_hook(&[src_fence], txn, mutation_li, &expired_key_li, src_hook)
         .await?;
-      return Ok(false);
+      return Ok(MoveOutcome::Done(false));
     };
     let dst_meta_key = meta_key(self.tenant_id, dst_phys, dst);
     self
@@ -162,7 +241,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self
         .finish_txn_fenced_with_hook(&[src_fence], txn, mutation_li, &expired_key_li, src_hook)
         .await?;
-      return Ok(false);
+      return Ok(MoveOutcome::Done(false));
     }
     // A moved container takes a fresh version: reusing the source version could
     // overwrite a newer target container and makes the version number regress.
@@ -189,6 +268,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       dst_hook,
       src_key: src,
       dst_key: dst,
+      src_name_cnt: Cell::new(0),
       error: PhantomData::<E>,
     };
     if src_meta.owns_external_rows() {
@@ -217,10 +297,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         Err(err) => Err(err),
       };
       if let Err(err) = copy_result {
-        self.enqueue_gc_version_db(dst_phys, version).await?;
-        if let Some(plan) = &stream_plan {
-          self.reclaim_stream_plan(dst_phys, plan).await?;
-        }
+        self
+          .reclaim_relocated(dst_phys, version, stream_plan.as_ref())
+          .await?;
         return Err(err.into());
       }
       let commit_txn = self.begin_txn().await?;
@@ -250,11 +329,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .await?;
         self.push_drop_db(dst_phys, dst, meta, &mut mutation_li)?;
       }
-      let source_changed = check_src
-        .as_ref()
-        .is_none_or(|meta| meta.version != src_meta.version);
+      // The copied rows belong to the exact source metadata read above; any
+      // change to its version, length, TTL or inline header turns the move
+      // into a stale snapshot instead of silently dropping the update.
+      let source_changed = check_src.as_ref() != Some(&src_meta);
       if check_dst.is_some() && !replace {
-        self.enqueue_gc_version_db(dst_phys, version).await?;
+        self
+          .reclaim_relocated(dst_phys, version, stream_plan.as_ref())
+          .await?;
         self
           .finish_txn_fenced_with_hook(
             &[src_fence, dst_fence],
@@ -264,14 +346,30 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
             &move_hook,
           )
           .await?;
-        return Ok(false);
+        return Ok(MoveOutcome::Done(false));
       }
-      if source_changed
-        || check_dst
-          .as_ref()
-          .is_some_and(|meta| version <= meta.version)
+      if source_changed {
+        self
+          .reclaim_relocated(dst_phys, version, stream_plan.as_ref())
+          .await?;
+        self
+          .finish_txn_fenced_with_hook(
+            &[src_fence, dst_fence],
+            commit_txn,
+            mutation_li,
+            &hook_key_li,
+            &move_hook,
+          )
+          .await?;
+        return Ok(MoveOutcome::SourceChanged);
+      }
+      if check_dst
+        .as_ref()
+        .is_some_and(|meta| version <= meta.version)
       {
-        self.enqueue_gc_version_db(dst_phys, version).await?;
+        self
+          .reclaim_relocated(dst_phys, version, stream_plan.as_ref())
+          .await?;
         self
           .finish_txn_fenced_with_hook(
             &[src_fence, dst_fence],
@@ -299,7 +397,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       // Dropping the source row also queues its old version interval for GC in
       // the source database, so no external row survives the move.
       self
-        .push_stream_gc_of(&view, self.phys_db.get(), &src_meta, &mut mutation_li)
+        .push_stream_gc_of(
+          &commit_view,
+          self.phys_db.get(),
+          &src_meta,
+          &mut mutation_li,
+        )
         .await?;
       self.push_drop(src, &src_meta, &mut mutation_li)?;
       let flush_li = match self
@@ -314,12 +417,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       {
         Ok(flush_li) => flush_li,
         Err(err) => {
-          self.enqueue_gc_version_db(dst_phys, version).await?;
+          self
+            .reclaim_relocated(dst_phys, version, stream_plan.as_ref())
+            .await?;
           return Err(err);
         }
       };
       move_hook.after_commit(&flush_li).await?;
-      return Ok(true);
+      return Ok(MoveOutcome::Done(true));
     }
     if let Some(meta) = &dst_expired {
       self
@@ -345,6 +450,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       )
       .await?;
     move_hook.after_commit(&flush_li).await?;
-    Ok(true)
+    Ok(MoveOutcome::Done(true))
   }
 }

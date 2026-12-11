@@ -70,12 +70,32 @@ fn ping_and_select_signed_index() {
   let (out, _) = run(&server, &mut session, &["SELECT", "9223372036854775807"]);
   assert_eq!(out, b"+OK\r\n");
   assert_eq!(session.db_id, DatabaseId::new(i64::MAX as u64));
-  // The wire parser accepts only the signed range; a larger or negative
-  // index never reaches the session.
+  // The sparse database space covers the whole `u64` range, so the maximum
+  // identifier is a valid index.
   let (out, _) = run(&server, &mut session, &["SELECT", "18446744073709551615"]);
-  assert!(text(&out).starts_with("-ERR"));
+  assert_eq!(out, b"+OK\r\n");
+  assert_eq!(session.db_id, DatabaseId::new(u64::MAX));
+  // A negative index is a well-formed request the runtime rejects.
   let (out, _) = run(&server, &mut session, &["SELECT", "-1"]);
-  assert!(text(&out).starts_with("-ERR"));
+  assert_eq!(text(&out), "-ERR DB index is out of range\r\n");
+  assert_eq!(session.db_id, DatabaseId::new(u64::MAX));
+}
+
+#[test]
+fn multi_keeps_a_negative_select_queued_without_marking_the_transaction_dirty() {
+  let server = server();
+  let mut session = open_session();
+  let (out, _) = run(&server, &mut session, &["MULTI"]);
+  assert_eq!(out, b"+OK\r\n");
+  // A negative `SELECT` is syntactically valid, so queueing it must not mark
+  // the transaction dirty; the replay reports the out-of-range error instead.
+  let (out, _) = run(&server, &mut session, &["SELECT", "-1"]);
+  assert_eq!(out, b"+QUEUED\r\n");
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  let body = text(&out);
+  assert!(!body.starts_with("-EXECABORT"), "unexpected abort: {body}");
+  assert!(body.contains("-ERR DB index is out of range"));
+  assert_eq!(session.db_id, DatabaseId::new(0));
 }
 
 #[test]

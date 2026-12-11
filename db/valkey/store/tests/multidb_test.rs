@@ -1,6 +1,6 @@
 //! Sparse multi-database map, rotation, swap, move and copy behaviour.
 
-use core::future::Future;
+use core::{cell::Cell, future::Future};
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_kv::{MutationEntry, TiKvTxn, TxnCfg};
@@ -10,6 +10,14 @@ use anydb_valkey_store::{
   db_map_decode, db_map_encode, db_map_key,
 };
 use hio::MockRuntime;
+
+thread_local! {
+  static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
+}
+
+fn now_ms() -> u64 {
+  NOW_MS.with(Cell::get)
+}
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let rt = MockRuntime::new().expect("mock runtime");
@@ -38,13 +46,16 @@ impl Fixture {
   }
 
   fn store(&self, db_id: DatabaseId) -> ValkeyStore<MockTiKvClient> {
-    ValkeyStore::new(self.client(), self.keyspace.clone(), tenant(), db_id).expect("store")
+    ValkeyStore::new(self.client(), self.keyspace.clone(), tenant(), db_id)
+      .expect("store")
+      .with_clock(now_ms)
   }
 
   fn store_at(&self, db_id: DatabaseId, entry: DbMapEntry) -> ValkeyStore<MockTiKvClient> {
     ValkeyStore::new(self.client(), self.keyspace.clone(), tenant(), db_id)
       .expect("store")
       .with_db_map(entry)
+      .with_clock(now_ms)
   }
 
   async fn resolve(&self, db_id: DatabaseId) -> DbMapEntry {
@@ -322,6 +333,25 @@ fn flush_all_rotates_registered_and_bound_databases() {
   block_on(third.set(b"k", b"bigb", SetCfg::default())).unwrap();
   assert_eq!(block_on(first.get(b"k")).unwrap(), Some(b"0b".to_vec()));
   assert_eq!(block_on(second.get(b"k")).unwrap(), Some(b"7b".to_vec()));
+}
+
+#[test]
+fn flush_all_from_a_non_zero_database_clears_database_zero() {
+  let fx = Fixture::new();
+  let db0 = DatabaseId::new(0);
+  let db7 = DatabaseId::new(7);
+  let first = fx.store(db0);
+  let second = fx.store(db7);
+  block_on(first.set(b"k", b"zero", SetCfg::default())).unwrap();
+  block_on(second.set(b"k", b"seven", SetCfg::default())).unwrap();
+  // Database zero never records an identity row, so a flush issued from
+  // database seven must still rotate it explicitly.
+  let rotation_li = block_on(second.flush_all_db()).unwrap();
+  assert_eq!(rotation_li.len(), 2);
+  let fresh0 = fx.store_at(db0, block_on(fx.resolve(db0)));
+  let fresh7 = fx.store_at(db7, block_on(fx.resolve(db7)));
+  assert_eq!(block_on(fresh0.get(b"k")).unwrap(), None);
+  assert_eq!(block_on(fresh7.get(b"k")).unwrap(), None);
 }
 
 #[test]
