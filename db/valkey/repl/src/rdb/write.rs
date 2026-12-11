@@ -187,6 +187,20 @@ impl RdbVersion {
     self.number() > 79
   }
 
+  /// `valkey-ver` AUX value announced by this dialect.
+  ///
+  /// Valkey 9.2 raises the RDB 81 version field to `9.2.0`; RDB 80 stays at the
+  /// Valkey 9.0 `9.0.0` value, and the Redis-compatible dialects keep it too so
+  /// a subscriber always sees one consistent AUX field.
+  #[inline]
+  #[must_use]
+  pub const fn valkey_ver(self) -> &'static [u8] {
+    match self {
+      Self::V81 => b"9.2.0",
+      Self::V10 | Self::V11 | Self::V80 => b"9.0.0",
+    }
+  }
+
   /// Resolves the dialect declared by a nine-byte magic header.
   #[must_use]
   pub fn from_magic(magic: &[u8]) -> Option<Self> {
@@ -501,7 +515,7 @@ pub fn encode_snapshot(
   expires_size: u64,
 ) -> Result<Vec<u8>> {
   let mut writer = RdbWriter::new(version);
-  writer.aux(b"valkey-ver", b"9.0.0");
+  writer.aux(b"valkey-ver", version.valkey_ver());
   writer.aux(b"redis-bits", b"64");
   let mut current_db = None;
   for entry in entry_li {

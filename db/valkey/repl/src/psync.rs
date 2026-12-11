@@ -9,6 +9,7 @@ use itoa::Buffer;
 use crate::{
   backlog::ReplBacklog,
   error::{Error, Result},
+  projection::{DECIMAL_TEXT_MAX, decimal},
   replid::{ReplIdentity, is_repl_id},
 };
 
@@ -393,33 +394,28 @@ impl OutboundRepl {
     if !rest.is_empty() {
       return Err(Error::Protocol("ROLE takes no argument"));
     }
-    let port_text_li: Vec<Vec<u8>> = self
-      .replica_li
-      .iter()
-      .map(|replica| {
-        let mut text = Buffer::new();
-        text.format(replica.port).as_bytes().to_vec()
-      })
-      .collect();
-    let ack_text_li: Vec<Vec<u8>> = self
-      .replica_li
-      .iter()
-      .map(|replica| {
-        let mut text = Buffer::new();
-        text.format(replica.ack_offset).as_bytes().to_vec()
-      })
-      .collect();
+    // Every numeric field is formatted into one stack buffer and appended to a
+    // single text arena, so a ROLE reply never allocates one `Vec` per replica
+    // number. The spans index the stable arena while the frames borrow it.
+    let mut text_arena = Vec::with_capacity(self.replica_li.len() * 2 * DECIMAL_TEXT_MAX);
+    let mut span_li = Vec::with_capacity(self.replica_li.len() * 2);
+    let mut decimal_buf = [0_u8; DECIMAL_TEXT_MAX];
+    for replica in &self.replica_li {
+      for value in [u64::from(replica.port), replica.ack_offset] {
+        let start = text_arena.len();
+        let text = decimal(value, &mut decimal_buf);
+        text_arena.extend_from_slice(text);
+        span_li.push((start, text_arena.len()));
+      }
+    }
     let mut replica_frame_li = Vec::with_capacity(self.replica_li.len());
-    for ((replica, port_text), ack_text) in self
-      .replica_li
-      .iter()
-      .zip(port_text_li.iter())
-      .zip(ack_text_li.iter())
-    {
+    for (index, replica) in self.replica_li.iter().enumerate() {
+      let (port_start, port_end) = span_li[index * 2];
+      let (ack_start, ack_end) = span_li[index * 2 + 1];
       replica_frame_li.push(RespFrame::Array(Some(vec![
         RespFrame::Bulk(Some(replica.ip.as_bytes())),
-        RespFrame::Bulk(Some(port_text.as_slice())),
-        RespFrame::Bulk(Some(ack_text.as_slice())),
+        RespFrame::Bulk(Some(&text_arena[port_start..port_end])),
+        RespFrame::Bulk(Some(&text_arena[ack_start..ack_end])),
       ])));
     }
     let offset = i64::try_from(self.identity.offset()).unwrap_or(i64::MAX);

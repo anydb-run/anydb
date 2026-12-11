@@ -1,30 +1,36 @@
-use core::{
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
+use core::future::Future;
 
 use anydb_base::{DatabaseId, EngineKind, KeyspaceId, TenantId, TimeoutBudget, Tso};
 use anydb_engine_spi::{
   CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
 };
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
 use anydb_valkey_repl::{
   OutboundCfg, ReplPos, ValkeyReplSink, ValkeyReplSource, pipeline_cfg, replay_key, source_tag,
 };
 use anydb_valkey_store::{
-  SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyType, encode_meta, meta_key, sub_key,
+  SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType, encode_meta, meta_key, sub_key,
 };
 use hio_sync::AbortSource;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
-      return value;
-    }
-  }
+  let runtime = hio::MockRuntime::new().expect("mock runtime");
+  runtime.block_on(async {
+    let out = fut.await;
+    hio::yield_now().await;
+    out
+  })
+}
+
+fn applier() -> ValkeyReplSource<MockTiKvClient> {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").expect("mock keyspace");
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster, codec);
+  let store =
+    ValkeyStore::new(client, keyspace, TenantId::new(1), DatabaseId::new(2)).expect("mock store");
+  ValkeyReplSource::new(store, ReplPos::default())
 }
 
 fn batch<'a>(mutation_li: &'a [LogicalMutation<'a>]) -> LogicalBatch<'a> {
@@ -39,7 +45,7 @@ fn batch<'a>(mutation_li: &'a [LogicalMutation<'a>]) -> LogicalBatch<'a> {
 fn source_advances_checkpoint_from_resolved_ts() {
   let source = AbortSource::new();
   let abort = source.token();
-  let mut applier = ValkeyReplSource::default();
+  let mut applier = applier();
   let result = block_on(applier.apply_batch(&batch(&[]), &abort)).unwrap();
   assert_eq!(result.offset, 9);
   assert_eq!(applier.checkpoint().offset, 9);
@@ -140,11 +146,11 @@ fn put<'a>(key: &'a [u8], value: &'a [u8]) -> LogicalMutation<'a> {
   }
 }
 
-fn tagged_mutation<'a>(key: &'a [u8], tag: ReplicaTag) -> LogicalMutation<'a> {
+fn tagged_meta<'a>(key: &'a [u8], value: &'a [u8], tag: ReplicaTag) -> LogicalMutation<'a> {
   LogicalMutation {
     op: ChangeOp::Put,
     key,
-    value: Some(b"value"),
+    value: Some(value),
     old_value: None,
     start_ts: Tso::new(1),
     commit_ts: Tso::new(2),
@@ -155,11 +161,13 @@ fn tagged_mutation<'a>(key: &'a [u8], tag: ReplicaTag) -> LogicalMutation<'a> {
 #[test]
 fn source_rejects_an_untagged_local_batch() {
   let source = AbortSource::new();
+  let key = meta_key(TenantId::new(1), DatabaseId::new(2), b"user:1");
+  let value = string_meta(5, b"value");
   let mutation_li = [LogicalMutation {
     origin: CdcOrigin::Local,
-    ..tagged_mutation(b"user:1", source_tag())
+    ..tagged_meta(&key, &value, source_tag())
   }];
-  let mut applier = ValkeyReplSource::default();
+  let mut applier = applier();
   assert!(
     block_on(applier.apply_batch(&batch(&mutation_li), &source.token())).is_err(),
     "an inbound batch without the replica tag must not be applied"
@@ -169,12 +177,14 @@ fn source_rejects_an_untagged_local_batch() {
 #[test]
 fn source_rejects_a_foreign_replica_tag_and_accepts_its_own() {
   let source = AbortSource::new();
+  let key = meta_key(TenantId::new(1), DatabaseId::new(2), b"user:1");
+  let value = string_meta(5, b"value");
   let foreign = ReplicaTag::new(source_tag().get() % 15 + 1).unwrap();
-  let mutation_li = [tagged_mutation(b"user:1", foreign)];
-  let mut applier = ValkeyReplSource::default();
+  let mutation_li = [tagged_meta(&key, &value, foreign)];
+  let mut applier = applier();
   assert!(block_on(applier.apply_batch(&batch(&mutation_li), &source.token())).is_err());
 
-  let mutation_li = [tagged_mutation(b"user:1", source_tag())];
+  let mutation_li = [tagged_meta(&key, &value, source_tag())];
   let checkpoint = block_on(applier.apply_batch(&batch(&mutation_li), &source.token())).unwrap();
   assert_eq!(checkpoint.offset, 9);
 }

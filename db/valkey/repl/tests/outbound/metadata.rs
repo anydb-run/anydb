@@ -375,6 +375,30 @@ fn replica_origin_rows_are_not_echoed() {
 }
 
 #[test]
+fn same_batch_delete_then_put_keeps_the_new_container_sub_rows() {
+  let mut encoder = encoder();
+  let meta = meta_key_of(b"user:h");
+  let meta_value = external_meta(ValkeyType::Hash, 42);
+  let field = hash_key(42, b"f1");
+  let mut value = 0_u64.to_be_bytes().to_vec();
+  value.extend_from_slice(b"v1");
+  let mutation_li = [delete(&meta), put(&meta, &meta_value), put(&field, &value)];
+  let frame = encoder
+    .encode_batch(&batch(EngineKind::Valkey, &mutation_li))
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    decode_command_li(&frame.bytes),
+    vec![
+      cmd(&[b"SELECT", b"2"]),
+      cmd(&[b"DEL", b"user:h"]),
+      cmd(&[b"HSET", b"user:h", b"f1", b"v1"]),
+    ],
+    "a recreated external container must keep its sub-rows in the same batch"
+  );
+}
+
+#[test]
 fn cold_start_sub_rows_without_metadata_are_rejected() {
   let mut encoder = encoder();
   let row = hash_key(4242, b"field");

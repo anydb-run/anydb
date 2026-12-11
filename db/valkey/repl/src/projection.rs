@@ -26,6 +26,8 @@ const HLL_WIRE_HEADER_LEN: usize = 16;
 const HLL_CACHE_INVALID: u64 = 1_u64 << 63;
 /// Width of one decimal stream identifier text (`ms-seq`).
 pub(crate) const STREAM_ID_TEXT_MAX: usize = 41;
+/// Width of one signed or unsigned 64-bit decimal text.
+pub(crate) const DECIMAL_TEXT_MAX: usize = 41;
 
 /// Encodes one command and appends it to the outbound frame list.
 pub(crate) fn push_command(
@@ -42,16 +44,20 @@ pub(crate) fn push_command(
   Ok(())
 }
 
-/// Renders one unsigned integer as decimal bytes.
-pub(crate) fn decimal(value: u64) -> Vec<u8> {
+/// Renders one unsigned integer into the caller's stack buffer.
+pub(crate) fn decimal(value: u64, buf: &mut [u8; DECIMAL_TEXT_MAX]) -> &[u8] {
   let mut text = Buffer::new();
-  text.format(value).as_bytes().to_vec()
+  let raw = text.format(value).as_bytes();
+  buf[..raw.len()].copy_from_slice(raw);
+  &buf[..raw.len()]
 }
 
-/// Renders one signed integer as decimal bytes.
-pub(crate) fn decimal_i64(value: i64) -> Vec<u8> {
+/// Renders one signed integer into the caller's stack buffer.
+pub(crate) fn decimal_i64(value: i64, buf: &mut [u8; DECIMAL_TEXT_MAX]) -> &[u8] {
   let mut text = Buffer::new();
-  text.format(value).as_bytes().to_vec()
+  let raw = text.format(value).as_bytes();
+  buf[..raw.len()].copy_from_slice(raw);
+  &buf[..raw.len()]
 }
 
 /// Renders one binary JSONB document as canonical UTF-8 JSON text.
@@ -69,27 +75,27 @@ pub(crate) fn json_text(raw: &[u8]) -> Result<Vec<u8>> {
 /// the same dense register array first, so a subscriber always receives the
 /// standard representation.
 pub(crate) fn hll_wire(meta: &ValkeyMeta) -> Result<Vec<u8>> {
-  let dense = match meta.encoding_tag() {
+  let mut wire = vec![0_u8; HLL_WIRE_HEADER_LEN + HLL_DENSE_BYTES];
+  wire[..HLL_MAGIC.len()].copy_from_slice(HLL_MAGIC);
+  wire[HLL_MAGIC.len()] = HLL_DENSE_TAG;
+  wire[HLL_WIRE_HEADER_LEN - 8..HLL_WIRE_HEADER_LEN]
+    .copy_from_slice(&HLL_CACHE_INVALID.to_le_bytes());
+  let dense = &mut wire[HLL_WIRE_HEADER_LEN..];
+  match meta.encoding_tag() {
     HLL_ENC_DENSE => {
       if meta.ext_header.len() != HLL_DENSE_BYTES {
         return Err(Error::Corrupt);
       }
-      meta.ext_header.clone()
+      dense.copy_from_slice(&meta.ext_header);
     }
-    HLL_ENC_SPARSE => hll_sparse_dense(&meta.ext_header)?,
+    HLL_ENC_SPARSE => hll_sparse_dense(&meta.ext_header, dense)?,
     _ => return Err(Error::Corrupt),
-  };
-  let mut wire = Vec::with_capacity(HLL_WIRE_HEADER_LEN + HLL_DENSE_BYTES);
-  wire.extend_from_slice(HLL_MAGIC);
-  wire.push(HLL_DENSE_TAG);
-  wire.extend_from_slice(&[0_u8; 3]);
-  wire.extend_from_slice(&HLL_CACHE_INVALID.to_le_bytes());
-  wire.extend_from_slice(&dense);
+  }
   Ok(wire)
 }
 
-/// Expands one sparse HyperLogLog sketch into packed dense registers.
-fn hll_sparse_dense(raw: &[u8]) -> Result<Vec<u8>> {
+/// Expands one sparse HyperLogLog sketch directly into packed dense registers.
+fn hll_sparse_dense(raw: &[u8], dense: &mut [u8]) -> Result<()> {
   let cnt_raw: [u8; 4] = raw
     .get(..4)
     .ok_or(Error::Corrupt)?
@@ -100,10 +106,9 @@ fn hll_sparse_dense(raw: &[u8]) -> Result<Vec<u8>> {
     .checked_mul(3)
     .and_then(|value| value.checked_add(4))
     .ok_or(Error::Corrupt)?;
-  if raw.len() != expected {
+  if raw.len() != expected || dense.len() != HLL_DENSE_BYTES {
     return Err(Error::Corrupt);
   }
-  let mut register = vec![0_u8; HLL_REG_CNT];
   let mut prior = None;
   for chunk in raw.get(4..).ok_or(Error::Corrupt)?.as_chunks::<3>().0 {
     let index = u16::from_be_bytes([chunk[0], chunk[1]]);
@@ -115,20 +120,9 @@ fn hll_sparse_dense(raw: &[u8]) -> Result<Vec<u8>> {
       return Err(Error::Corrupt);
     }
     prior = Some(index);
-    register[usize::from(index)] = value;
+    hll_dense_set(dense, usize::from(index), value);
   }
-  Ok(hll_pack_dense(&register))
-}
-
-/// Packs one register array into six-bit dense HyperLogLog bytes.
-fn hll_pack_dense(register: &[u8]) -> Vec<u8> {
-  let mut out = vec![0_u8; HLL_DENSE_BYTES];
-  for (index, &value) in register.iter().enumerate() {
-    if value != 0 {
-      hll_dense_set(&mut out, index, value);
-    }
-  }
-  out
+  Ok(())
 }
 
 /// Writes one six-bit dense HyperLogLog register.
@@ -160,21 +154,30 @@ pub(crate) fn stream_id_text<'a>(
     return Err(Error::Corrupt);
   }
   let (ms_raw, seq_raw) = payload.split_at(size_of::<u64>());
+  stream_id_parts_text(read_be_u64(ms_raw)?, read_be_u64(seq_raw)?, buf)
+}
+
+/// Renders one `(ms, seq)` pair as `ms-seq` text into the caller's buffer.
+pub(crate) fn stream_id_parts_text(
+  ms: u64,
+  seq: u64,
+  buf: &mut [u8; STREAM_ID_TEXT_MAX],
+) -> Result<&[u8]> {
   let mut text = Buffer::new();
-  let ms = text.format(read_be_u64(ms_raw)?);
-  let mut len = ms.len();
+  let ms_text = text.format(ms);
+  let mut len = ms_text.len();
   buf
     .get_mut(..len)
     .ok_or(Error::Corrupt)?
-    .copy_from_slice(ms.as_bytes());
+    .copy_from_slice(ms_text.as_bytes());
   *buf.get_mut(len).ok_or(Error::Corrupt)? = b'-';
   len += 1;
-  let seq = text.format(read_be_u64(seq_raw)?);
-  let end = len.checked_add(seq.len()).ok_or(Error::Corrupt)?;
+  let seq_text = text.format(seq);
+  let end = len.checked_add(seq_text.len()).ok_or(Error::Corrupt)?;
   buf
     .get_mut(len..end)
     .ok_or(Error::Corrupt)?
-    .copy_from_slice(seq.as_bytes());
+    .copy_from_slice(seq_text.as_bytes());
   Ok(&buf[..end])
 }
 

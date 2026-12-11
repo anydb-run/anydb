@@ -14,14 +14,13 @@ use anydb_valkey_store::{
 use super::{
   CMD_HDEL, CMD_HPEXPIREAT, CMD_HSET, CMD_JSON_SET, CMD_LPUSH, CMD_RPUSH, CMD_SADD, CMD_SET,
   CMD_SETRANGE, CMD_SREM, CMD_XADD, CMD_XDEL, CMD_ZADD, CMD_ZREM, FIELD_TOKEN, JSON_ROOT,
-  ONE_TOKEN, STRING_CHUNKED_ENCODING, STRING_INLINE_ENCODING, VERSION_LEN, ValkeyCdcEncoder,
-  push_list_side, row_version,
+  ONE_TOKEN, STRING_CHUNKED_ENCODING, STRING_INLINE_ENCODING, ValkeyCdcEncoder, push_list_side,
 };
 use crate::{
   error::{Error, Result},
   projection::{
-    STREAM_ID_TEXT_MAX, decimal, decimal_i64, hll_wire, json_text, push_command, read_be_u32,
-    stream_id_text,
+    DECIMAL_TEXT_MAX, STREAM_ID_TEXT_MAX, decimal, decimal_i64, hll_wire, json_text, push_command,
+    read_be_u32, stream_id_text,
   },
   score::score_text,
 };
@@ -56,8 +55,9 @@ impl ValkeyCdcEncoder {
           Ok(1)
         }
         STRING_ENC_INT64 => {
-          let text = decimal_i64(int64_value(meta)?);
-          push_command(frame_li, &[CMD_SET, key, text.as_slice()], self.cfg.version)?;
+          let mut decimal_buf = [0_u8; DECIMAL_TEXT_MAX];
+          let text = decimal_i64(int64_value(meta)?, &mut decimal_buf);
+          push_command(frame_li, &[CMD_SET, key, text], self.cfg.version)?;
           Ok(1)
         }
         // A chunked string is rebuilt from its sub-rows.
@@ -166,15 +166,16 @@ impl ValkeyCdcEncoder {
     }
     push_command(frame_li, &arg_li, self.cfg.version)?;
     let mut cnt = 1_usize;
+    let mut decimal_buf = [0_u8; DECIMAL_TEXT_MAX];
     for field in &field_li {
       if field.expire_at_ms > 0 {
-        let expire_text = decimal(field.expire_at_ms);
+        let expire_text = decimal(field.expire_at_ms, &mut decimal_buf);
         push_command(
           frame_li,
           &[
             CMD_HPEXPIREAT,
             key,
-            expire_text.as_slice(),
+            expire_text,
             FIELD_TOKEN,
             ONE_TOKEN,
             field.field.as_slice(),
@@ -194,31 +195,25 @@ impl ValkeyCdcEncoder {
     json_body: &BTreeMap<u64, Vec<u8>>,
     frame_li: &mut Vec<Vec<u8>>,
   ) -> Result<usize> {
-    let version = row_version(mutation.key, self.scope.len())
+    let row = self
+      .user_version_key(mutation.key)
       .ok_or(Error::Protocol("truncated valkey version key"))?;
     // Chunk rows of a chunked JSON document are folded into its metadata row.
-    if json_body.contains_key(&version) {
+    if json_body.contains_key(&row.version) {
       return Ok(0);
     }
-    let Some(container) = self.container_map.get(&version) else {
-      if self.retired_version.contains(&version) {
+    let Some(container) = self.container_map.get(&row.version) else {
+      if self.retired_version.contains(&row.version) {
         return Ok(0);
       }
       return Err(Error::Protocol(
         "sub-row arrived without its container metadata",
       ));
     };
-    if mutation
-      .key
-      .get(self.scope.len() + 1 + VERSION_LEN)
-      .copied()
-      != Some(SubTag::Data.tag())
-    {
+    if row.sub_tag != SubTag::Data {
       return Ok(0);
     }
-    let payload = self
-      .sub_payload(mutation.key)
-      .ok_or(Error::Protocol("truncated valkey sub-row key"))?;
+    let payload = row.payload;
     match mutation.op {
       ChangeOp::Delete => self.project_delete(&container.key, container.kind, payload, frame_li),
       ChangeOp::Put => {
@@ -254,10 +249,11 @@ impl ValkeyCdcEncoder {
         if offset == 0 && value.is_empty() {
           push_command(frame_li, &[CMD_SET, key, value], self.cfg.version)?;
         } else {
-          let offset_text = decimal(offset);
+          let mut decimal_buf = [0_u8; DECIMAL_TEXT_MAX];
+          let offset_text = decimal(offset, &mut decimal_buf);
           push_command(
             frame_li,
-            &[CMD_SETRANGE, key, offset_text.as_slice(), value],
+            &[CMD_SETRANGE, key, offset_text, value],
             self.cfg.version,
           )?;
         }
@@ -339,13 +335,14 @@ impl ValkeyCdcEncoder {
     if expire == 0 {
       return Ok(1);
     }
-    let expire_text = decimal(expire);
+    let mut decimal_buf = [0_u8; DECIMAL_TEXT_MAX];
+    let expire_text = decimal(expire, &mut decimal_buf);
     push_command(
       frame_li,
       &[
         CMD_HPEXPIREAT,
         key,
-        expire_text.as_slice(),
+        expire_text,
         FIELD_TOKEN,
         ONE_TOKEN,
         field,

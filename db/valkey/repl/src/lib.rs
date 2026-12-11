@@ -4,15 +4,18 @@
 //! [`anydb_engine_spi::ReplSourceSpi`] contract, while outbound streams serve
 //! `PSYNC2` replicas: the coordinator answers `REPLCONF`, `PSYNC`, `SYNC`,
 //! `WAIT`, `WAITAOF` and `ROLE`, the RDB encoder streams a consistent MVCC
-//! snapshot in bounded v10/v11 chunks, and the CDC projector turns ordered
-//! `anydb_cdc` batches into canonical RESP write frames. The RDB decoder reads
-//! such a snapshot back, [`ReplicaClient`] drives `REPLICAOF` inbound, and the
-//! AOF reader and writer round-trip incremental persistence. Replay rows stay
-//! in the Valkey keyspace.
+//! snapshot in bounded v10/v11/v80/v81 chunks, and the CDC projector turns
+//! ordered `anydb_cdc` batches into canonical RESP write frames. The RDB
+//! decoder reads such a snapshot back, [`ReplicaClient`] drives `REPLICAOF`
+//! inbound, and the AOF reader and writer round-trip incremental persistence.
+//! Inbound writes
+//! land in the real store through [`ValkeyStoreApply`] with the anti-loop
+//! `txn_source` tag, while replay rows stay in the Valkey keyspace.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod aof;
+mod apply;
 mod backlog;
 mod barrier;
 mod error;
@@ -31,6 +34,7 @@ pub use aof::{
   AofEntry, AofReader, AofStreamEntry, AofStreamField, AofValue, AofWriter, MAX_AOF_BUFFER_BYTES,
   MAX_AOF_FRAME_BYTES,
 };
+pub use apply::{InboundSink, ValkeyStoreApply};
 pub use backlog::{DEFAULT_BACKLOG_BYTES, ReplBacklog};
 pub use barrier::{BarrierState, SnapshotBarrier};
 pub use error::{Error, Result};

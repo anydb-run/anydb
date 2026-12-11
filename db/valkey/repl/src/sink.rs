@@ -103,6 +103,8 @@ fn sink_error(err: ReplError) -> Error {
     | ReplError::Rdb(_)
     | ReplError::Aof(_)
     | ReplError::Store(_)
+    | ReplError::Queue(_)
+    | ReplError::Cdc(_)
     | ReplError::Resp(_) => Error::Codec("valkey CDC projection failed"),
     ReplError::ReplId
     | ReplError::Entropy(_)

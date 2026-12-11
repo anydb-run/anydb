@@ -2,6 +2,7 @@
 
 use anydb_base::{EngineKind, KeyspaceSlot, Tso};
 use anydb_cdc::SafePointRegistration;
+use anydb_kv::GcPd;
 use anydb_valkey_store::ValkeyKeyspace;
 
 use crate::error::{Error, Result};
@@ -20,12 +21,11 @@ pub enum BarrierState {
 /// PD 9 GC barrier held for the lifetime of one RDB snapshot transfer.
 ///
 /// The registration is namespaced by keyspace, slot and compute-node nonce, so
-/// two subscribers of the same keyspace never overwrite each other. This type
-/// wraps that real [`SafePointRegistration`] and owns the validated watermark
-/// and lifecycle, rejecting every illegal transition. Arming and deleting the
-/// PD entry itself stays with the caller that owns a `GcPd` handle: the
-/// registration and the current safe point are exposed here, so the next layer
-/// can drive PD without a second copy of the registration.
+/// two subscribers of the same keyspace never overwrite each other. Every
+/// lifecycle step drives the real [`GcPd`] through that registration instead of
+/// only tracking a local state: [`Self::pin_pd`] installs the barrier,
+/// [`Self::advance_pd`] raises its watermark and [`Self::release_pd`] deletes
+/// it after the snapshot finished or the replica disconnected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotBarrier {
   registration: SafePointRegistration,
@@ -73,28 +73,32 @@ impl SnapshotBarrier {
     })
   }
 
-  /// Installs the barrier at the snapshot watermark.
+  /// Installs the barrier at the snapshot watermark on PD.
+  ///
+  /// Returns the timestamp PD recorded for the barrier.
   ///
   /// # Errors
   ///
-  /// Rejects a second install of the same barrier.
-  pub fn pin(&mut self) -> Result<()> {
+  /// Rejects a second install of the same barrier and forwards a PD failure.
+  pub async fn pin_pd<P: GcPd>(&mut self, pd: &P) -> Result<Tso> {
     if self.state != BarrierState::Idle {
       return Err(Error::Barrier("snapshot barrier is already armed"));
     }
+    let armed = self.registration.arm_default(pd, self.pinned_ts).await?;
     self.state = BarrierState::Pinned;
-    Ok(())
+    Ok(armed)
   }
 
-  /// Raises the protected watermark while the snapshot still trails.
+  /// Raises the protected watermark on PD while the snapshot still trails.
   ///
-  /// Returns the safe point the caller must arm on PD.
+  /// Returns the timestamp PD recorded for the renewed barrier.
   ///
   /// # Errors
   ///
   /// Rejects a watermark below the current one, which would regress the PD 9
-  /// barrier, and a zero watermark.
-  pub fn advance(&mut self, ts: Tso) -> Result<Tso> {
+  /// barrier, a zero watermark and an unarmed barrier, and forwards a PD
+  /// failure.
+  pub async fn advance_pd<P: GcPd>(&mut self, pd: &P, ts: Tso) -> Result<Tso> {
     if self.state != BarrierState::Pinned {
       return Err(Error::Barrier("snapshot barrier is not armed"));
     }
@@ -104,22 +108,25 @@ impl SnapshotBarrier {
     if ts < self.pinned_ts {
       return Err(Error::Barrier("snapshot safe point would regress"));
     }
+    let armed = self.registration.arm_default(pd, ts).await?;
     self.pinned_ts = ts;
-    Ok(ts)
+    Ok(armed)
   }
 
-  /// Removes the barrier after a completed transfer.
+  /// Deletes the PD barrier after a completed transfer.
   ///
-  /// Returns the real registration whose PD entry the caller must delete.
+  /// Returns the lowest barrier timestamp still installed on the keyspace.
   ///
   /// # Errors
   ///
-  /// Rejects a release of a barrier that was never pinned.
-  pub fn release(&mut self) -> Result<SafePointRegistration> {
+  /// Rejects a release of a barrier that was never pinned and forwards a PD
+  /// failure.
+  pub async fn release_pd<P: GcPd>(&mut self, pd: &P) -> Result<Tso> {
     match self.state {
       BarrierState::Pinned | BarrierState::Released => {
+        let floor = self.registration.release(pd).await?;
         self.state = BarrierState::Released;
-        Ok(self.registration.clone())
+        Ok(floor)
       }
       BarrierState::Idle => Err(Error::Barrier("snapshot barrier is not armed")),
     }
@@ -129,9 +136,9 @@ impl SnapshotBarrier {
   ///
   /// # Errors
   ///
-  /// Forwards [`Self::release`].
-  pub fn cancel(&mut self) -> Result<SafePointRegistration> {
-    self.release()
+  /// Forwards [`Self::release_pd`].
+  pub async fn cancel_pd<P: GcPd>(&mut self, pd: &P) -> Result<Tso> {
+    self.release_pd(pd).await
   }
 
   /// Validated PD registration.
@@ -141,7 +148,7 @@ impl SnapshotBarrier {
     &self.registration
   }
 
-  /// Safe point the caller must arm on PD.
+  /// Safe point the barrier protects.
   #[inline]
   #[must_use]
   pub const fn safe_point(&self) -> Tso {
