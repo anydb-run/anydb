@@ -5,6 +5,7 @@ use std::{error, mem::size_of};
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_exec::{DataChunk, copr_chunk_of};
 use anydb_kv::{CoprBatch, CoprValue};
+use uuid::Uuid;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -386,8 +387,8 @@ fn compact_lane_round_trip_and_size() -> TestResult {
     (
       SqlType::Uuid,
       vec![
-        OwnedDatum::Uuid(uuid::Uuid::from_u128(1)),
-        OwnedDatum::Uuid(uuid::Uuid::from_u128(2)),
+        OwnedDatum::Uuid(Uuid::from_u128(1)),
+        OwnedDatum::Uuid(Uuid::from_u128(2)),
       ],
       size_of::<uuid::Uuid>(),
     ),

@@ -15,7 +15,7 @@ use core::future::Future;
 use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc, time::Duration};
 
 use anydb::{CdcFeedSpi, CoreClusterRuntime, RuntimeCdcFeed};
-use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
+use anydb_base::{DatabaseId, EngineKind, Error as AnydbBaseError, TenantId, Tso};
 use anydb_kv::KvClient;
 use anydb_net::{CoreServer, CoreStat as ServerStat, NetListener, Shutdown, TlsMode};
 use anydb_tenant::parse_acl_doc_key;
@@ -268,7 +268,7 @@ impl<S: CdcFeedSpi> CdcRowFeed for ValkeyCdcFeed<S> {
     let scope = self.scope;
     let node_id = self.node_id;
     async move {
-      let batch = self.inner.next().await.map_err(anydb_base::Error::from)?;
+      let batch = self.inner.next().await.map_err(AnydbBaseError::from)?;
       Ok(batch.map(|batch| {
         let row_li = batch
           .change_li
