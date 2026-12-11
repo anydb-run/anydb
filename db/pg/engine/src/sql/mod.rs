@@ -657,6 +657,10 @@ struct PendingRoutine {
   schema_id: SchemaId,
   /// Catalog identity persisted by another node, reused when replacing.
   live_object_id: Option<u64>,
+  /// Creator role captured when the definition was staged.
+  ///
+  /// A later `SET ROLE` in the same transaction must not transfer ownership.
+  owner_role_id: RoleId,
 }
 
 impl<B: KvClient> Drop for EmbedSqlSession<B> {
