@@ -256,6 +256,36 @@ fn alter_column_type_enum_and_drop_function_enum_argument() -> TestResult {
   })
 }
 
+#[test]
+fn drop_function_named_param_shadowing_enum_type() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session, _tenant_id, _db_id) = new_session().await?;
+    run(&mut session, "CREATE TYPE mood AS ENUM ('sad', 'ok')").await?;
+    run(
+      &mut session,
+      "CREATE FUNCTION mood_param(mood int4) RETURNS int4 AS $$ SELECT 1 $$ LANGUAGE sql IMMUTABLE",
+    )
+    .await?;
+    // The parameter name matches the enum name; truncating at the space would
+    // misread the whole argument as the enum and drop the trailing `int4`.
+    assert_eq!(
+      run_err(&mut session, "DROP FUNCTION mood_param(mood notarealtype)")
+        .await?
+        .sqlstate,
+      "42704"
+    );
+    run(&mut session, "DROP FUNCTION mood_param(mood int4)").await?;
+    assert_eq!(
+      run_err(&mut session, "DROP FUNCTION mood_param(mood int4)")
+        .await?
+        .sqlstate,
+      "42883"
+    );
+    Ok(())
+  })
+}
+
 #[cfg(feature = "pgvector")]
 #[test]
 fn plugin_type_rejects_an_uninstalled_schema_qualifier() -> TestResult {

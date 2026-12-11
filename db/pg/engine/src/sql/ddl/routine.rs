@@ -4,12 +4,11 @@ use anydb_kv::KvClient;
 use ihash::HashMap;
 
 use super::{
-  super::sql_type::strip_array_suffix,
   context::{
     DdlCtx, PluginDdl, enum_oid_of, node_id_part_li, node_list_part_li, resolve_create_schema,
   },
   extension::record_c_func_meta_scope,
-  parse_util::{column_type, node_list_name, plugin_base_type},
+  parse_util::{column_type, node_list_name, parse_catalog_type_part, plugin_base_type},
   prelude::*,
 };
 #[cfg(feature = "pg_abi")]
@@ -118,14 +117,7 @@ fn resolve_catalog_type_text<B: KvClient>(
   search_li: &[String],
   raw: &str,
 ) -> Option<SigArgTy> {
-  let (base, is_array) = strip_array_suffix(raw);
-  let name_end = base
-    .find(|ch: char| ch == '(' || ch.is_whitespace())
-    .unwrap_or(base.len());
-  let part_li: Vec<&str> = base[..name_end]
-    .split('.')
-    .map(|part| part.trim().trim_matches('"'))
-    .collect();
+  let (part_li, is_array) = parse_catalog_type_part(raw)?;
   let elem = if enum_oid_of(engine, auth, &part_li, search_li).is_some() {
     SqlType::Text
   } else {

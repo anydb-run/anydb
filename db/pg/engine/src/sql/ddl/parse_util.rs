@@ -267,38 +267,62 @@ pub(super) fn column_type(
   Ok((ty, elem, false))
 }
 
+/// Parses one catalog type reference into its dotted name parts and array flag.
+///
+/// A trailing `(...)` modifier is removed only when it closes the text; the
+/// remaining body must be one whitespace-free token. Whitespace is never a
+/// separator, so `mood int4` is rejected instead of being truncated to `mood`
+/// with its trailing `int4` silently dropped.
+pub(super) fn parse_catalog_type_part(raw: &str) -> Option<(Vec<&str>, bool)> {
+  let (base, is_array) = strip_array_suffix(raw);
+  let body = match base.split_once('(') {
+    Some((head, tail)) => {
+      let modifier = tail.strip_suffix(')')?;
+      if modifier.bytes().any(|byte| byte == b'(' || byte == b')') {
+        return None;
+      }
+      head
+    }
+    None => base,
+  };
+  let body = body.trim();
+  if body.is_empty() || body.chars().any(char::is_whitespace) {
+    return None;
+  }
+  let part_li = body
+    .split('.')
+    .map(|part| part.trim().trim_matches('"'))
+    .collect();
+  Some((part_li, is_array))
+}
+
 /// Resolves one raw declared type through catalog enums and plugin types.
 ///
-/// The unparsed fallback path recovers the leading identifier from the source
-/// text; an array marker keeps a catalog enum as `anyarray` of text and a
-/// plugin type as `anyarray` of its base type.
+/// Only a whitespace-free type body may match a catalog enum or a plugin type;
+/// everything else falls through to the static built-in map. An array marker
+/// keeps a catalog enum as `anyarray` of text and a plugin type as `anyarray`
+/// of its base type.
 pub(super) fn resolve_declared_type<B: KvClient>(
   engine: &EngineCtx<B>,
   resolve_enum: &impl Fn(&[&str]) -> Option<u32>,
   type_src: &str,
 ) -> PgResult<DeclaredType> {
   let raw = type_src.trim();
-  let (base, is_array) = strip_array_suffix(raw);
-  let name_end = base
-    .find(|ch: char| ch == '(' || ch.is_whitespace())
-    .unwrap_or(base.len());
-  let part_li: Vec<&str> = base[..name_end]
-    .split('.')
-    .map(|part| part.trim().trim_matches('"'))
-    .collect();
-  if let Some(oid) = resolve_enum(&part_li) {
-    return Ok(if is_array {
-      (SqlType::AnyArray, Some(SqlType::Text), Some(oid))
-    } else {
-      (SqlType::Text, None, Some(oid))
-    });
-  }
-  if let Some(base_ty) = plugin_base_type(&engine.plugin_reg.borrow(), &part_li) {
-    return Ok(if is_array {
-      (SqlType::AnyArray, Some(base_ty), None)
-    } else {
-      (base_ty, None, None)
-    });
+  if let Some((part_li, is_array)) = parse_catalog_type_part(raw) {
+    if let Some(oid) = resolve_enum(&part_li) {
+      return Ok(if is_array {
+        (SqlType::AnyArray, Some(SqlType::Text), Some(oid))
+      } else {
+        (SqlType::Text, None, Some(oid))
+      });
+    }
+    if let Some(base_ty) = plugin_base_type(&engine.plugin_reg.borrow(), &part_li) {
+      return Ok(if is_array {
+        (SqlType::AnyArray, Some(base_ty), None)
+      } else {
+        (base_ty, None, None)
+      });
+    }
   }
   let (ty, elem) = resolve_type_and_elem(raw)?;
   Ok((ty, elem, None))
