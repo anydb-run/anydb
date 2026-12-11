@@ -15,8 +15,16 @@ type ScopeIndex = HashMap<(u64, u64), Vec<usize>>;
 type RoleOidIndex = HashMap<(u64, u32), usize>;
 /// `(tenant, role id) -> role index`.
 type RoleIdIndex = HashMap<(u64, u64), usize>;
-/// `tenant -> role indices` in declaration order.
-type RoleIndex = HashMap<u64, Vec<usize>>;
+/// `(tenant, database, schema id) -> schema index`.
+type SchemaIdIndex = HashMap<(u64, u64, u64), usize>;
+/// `(tenant, database, view id) -> view index`.
+type ViewOidIndex = HashMap<(u64, u64, u32), usize>;
+/// `(tenant, database, enum oid) -> enum index`.
+type EnumOidIndex = HashMap<(u64, u64, u32), usize>;
+/// `(tenant, database, schema id, name hash) -> enum indices`.
+type EnumNameIndex = HashMap<(u64, u64, u64, u64), Vec<usize>>;
+/// `(tenant, database, trigger oid) -> trigger index`.
+type TriggerOidIndex = HashMap<(u64, u64, u32), usize>;
 /// One `(tenant, database)` pair.
 type ScopeKey = (u64, u64);
 /// `(tenant, database, table OID)`.
@@ -48,6 +56,11 @@ pub struct SnapshotSource {
   pub(super) view_index: ScopeIndex,
   pub(super) sequence_index: ScopeIndex,
   pub(super) enum_index: ScopeIndex,
+  pub(super) schema_id_index: SchemaIdIndex,
+  pub(super) view_oid_index: ViewOidIndex,
+  pub(super) enum_oid_index: EnumOidIndex,
+  pub(super) enum_name_index: EnumNameIndex,
+  pub(super) trigger_oid_index: TriggerOidIndex,
   pub(super) db_index: HashMap<u64, usize>,
   pub(super) schema_key_set: HashSet<(u64, u64, u64)>,
   pub(super) schema_db_map: HashMap<u64, DatabaseId>,
@@ -55,7 +68,8 @@ pub struct SnapshotSource {
   pub(super) role_member_li: Vec<(String, String)>,
   pub(super) role_oid_index: RoleOidIndex,
   pub(super) role_id_index: RoleIdIndex,
-  pub(super) role_index: RoleIndex,
+  /// Optional `tenant id -> display name` map for cross-tenant billing rows.
+  pub(super) tenant_name_map: HashMap<u64, String>,
   pub(super) view_def: HashMap<(u64, u32), String>,
   pub(super) routine_map: HashMap<ScopeKey, Vec<RoutineMeta>>,
   pub(super) extension_map: HashMap<ScopeKey, Vec<ExtensionMeta>>,
@@ -111,6 +125,11 @@ impl SnapshotSource {
       view_index: HashMap::new(),
       sequence_index: HashMap::new(),
       enum_index: HashMap::new(),
+      schema_id_index: HashMap::new(),
+      view_oid_index: HashMap::new(),
+      enum_oid_index: HashMap::new(),
+      enum_name_index: HashMap::new(),
+      trigger_oid_index: HashMap::new(),
       db_index: HashMap::new(),
       schema_key_set: HashSet::new(),
       schema_db_map: HashMap::new(),
@@ -118,7 +137,7 @@ impl SnapshotSource {
       role_member_li: Vec::new(),
       role_oid_index: HashMap::new(),
       role_id_index: HashMap::new(),
-      role_index: HashMap::new(),
+      tenant_name_map: HashMap::new(),
       view_def: HashMap::new(),
       routine_map: HashMap::new(),
       extension_map: HashMap::new(),
@@ -141,6 +160,13 @@ impl SnapshotSource {
   #[must_use]
   pub fn with_role_member_li(mut self, role_member_li: Vec<(String, String)>) -> Self {
     self.role_member_li = role_member_li;
+    self
+  }
+
+  /// Attaches display names for tenants outside the modeled one.
+  #[must_use]
+  pub fn with_tenant_name_map(mut self, tenant_name_map: HashMap<u64, String>) -> Self {
+    self.tenant_name_map = tenant_name_map;
     self
   }
 
@@ -226,12 +252,18 @@ impl SnapshotSource {
   #[must_use]
   pub fn with_trigger_li_for(mut self, db_id: DatabaseId, trigger_li: Vec<TriggerMeta>) -> Self {
     let scope = (self.tenant_id.get(), db_id.get());
-    for trigger in &trigger_li {
+    self
+      .trigger_oid_index
+      .retain(|(tenant, db, _), _| (*tenant, *db) != scope);
+    for (index, trigger) in trigger_li.iter().enumerate() {
       self
         .trigger_table_map
         .entry((scope.0, scope.1, trigger.table_oid))
         .or_default()
         .push(trigger.clone());
+      self
+        .trigger_oid_index
+        .insert((scope.0, scope.1, trigger.oid), index);
     }
     self.trigger_map.insert(scope, trigger_li);
     self
@@ -339,7 +371,11 @@ impl SnapshotSource {
   }
 
   /// Registers the tenant role namespace and refreshes the role indexes.
-  pub fn with_role_li(mut self, role_li: Vec<TenantRole>) -> Self {
+  ///
+  /// A source models exactly one tenant, so roles of other tenants are dropped
+  /// rather than widening the isolation boundary the point indexes enforce.
+  pub fn with_role_li(mut self, mut role_li: Vec<TenantRole>) -> Self {
+    role_li.retain(|role| role.tenant_id == self.tenant_id);
     self.role_li = role_li;
     self.rebuild_role_index();
     self
@@ -347,6 +383,9 @@ impl SnapshotSource {
 
   /// Registers one more role and refreshes the role indexes incrementally.
   pub fn push_role(&mut self, role: TenantRole) {
+    if role.tenant_id != self.tenant_id {
+      return;
+    }
     let slot = self.role_li.len();
     self.role_li.push(role);
     self.index_role(slot);
@@ -450,6 +489,10 @@ impl SnapshotSource {
     self.view_index.clear();
     self.sequence_index.clear();
     self.enum_index.clear();
+    self.schema_id_index.clear();
+    self.view_oid_index.clear();
+    self.enum_oid_index.clear();
+    self.enum_name_index.clear();
     self.schema_key_set.clear();
     self.schema_db_map.clear();
     for index in 0..self.schema_li.len() {
@@ -474,6 +517,14 @@ impl SnapshotSource {
         };
         let key = (self.tenant_id.get(), schema.db_id.get());
         self.schema_index.entry(key).or_default().push(index);
+        self.schema_id_index.insert(
+          (
+            self.tenant_id.get(),
+            schema.db_id.get(),
+            schema.schema_id.get(),
+          ),
+          index,
+        );
         self.schema_key_set.insert((
           self.tenant_id.get(),
           schema.db_id.get(),
@@ -492,6 +543,9 @@ impl SnapshotSource {
             .entry((self.tenant_id.get(), db_id.get()))
             .or_default()
             .push(index);
+          self
+            .view_oid_index
+            .insert((self.tenant_id.get(), db_id.get(), view.view_id), index);
         }
       }
       ScopeCollection::Sequence => {
@@ -509,9 +563,22 @@ impl SnapshotSource {
         if let Some(item) = self.enum_li.get(index)
           && let Some(db_id) = self.db_for_schema(item.schema_id)
         {
+          let scope = (self.tenant_id.get(), db_id.get());
+          self.enum_index.entry(scope).or_default().push(index);
           self
-            .enum_index
-            .entry((self.tenant_id.get(), db_id.get()))
+            .enum_oid_index
+            .insert((scope.0, scope.1, item.pg_oid), index);
+          self
+            .enum_oid_index
+            .insert((scope.0, scope.1, item.array_oid), index);
+          self
+            .enum_name_index
+            .entry((
+              scope.0,
+              scope.1,
+              item.schema_id.get(),
+              name_hash(item.name.as_str()),
+            ))
             .or_default()
             .push(index);
         }
@@ -523,11 +590,10 @@ impl SnapshotSource {
     self.schema_db_map.get(&schema_id.get()).copied()
   }
 
-  /// Rebuilds the role OID, name and per-tenant indexes.
+  /// Rebuilds the role OID and role id point indexes.
   pub fn rebuild_role_index(&mut self) {
     self.role_oid_index.clear();
     self.role_id_index.clear();
-    self.role_index.clear();
     for index in 0..self.role_li.len() {
       self.index_role(index);
     }
@@ -540,7 +606,6 @@ impl SnapshotSource {
     self
       .role_id_index
       .insert((tenant, role.role_id.get()), index);
-    self.role_index.entry(tenant).or_default().push(index);
   }
 
   /// Tenant this source models.

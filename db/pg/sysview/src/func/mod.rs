@@ -408,29 +408,26 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         })
       }
       "information_schema._pg_truetypid" => {
-        let (atttypid, _, typoid, typbase, _) = truetype_parts(arg_li);
-        let (Some(atttypid), Some(typoid)) = (atttypid, typoid) else {
+        let (atttypid, _, typtype, typbasetype, _) = truetype_parts(arg_li);
+        let (Some(atttypid), Some(typtype)) = (atttypid, typtype) else {
           // Both arguments must be `pg_attribute` and `pg_type` composite rows;
           // a missing row is absent metadata, never the first argument.
           return Ok(OwnedDatum::Null);
         };
-        Ok(OwnedDatum::Oid(if atttypid != typoid {
-          atttypid
-        } else {
-          typbase.unwrap_or(0)
-        }))
+        if typtype == 'd' {
+          return Ok(typbasetype.map_or(OwnedDatum::Null, OwnedDatum::Oid));
+        }
+        Ok(OwnedDatum::Oid(atttypid))
       }
       "information_schema._pg_truetypmod" => {
-        let (atttypid, atttypmod, typoid, _, typtypmod) = truetype_parts(arg_li);
-        let (Some(atttypid), Some(typoid)) = (atttypid, typoid) else {
+        let (_, atttypmod, typtype, _, typtypmod) = truetype_parts(arg_li);
+        let (Some(atttypmod), Some(typtype)) = (atttypmod, typtype) else {
           return Ok(OwnedDatum::Null);
         };
-        let value = if atttypid != typoid {
-          atttypmod.unwrap_or(-1)
-        } else {
-          typtypmod.unwrap_or(-1)
-        };
-        Ok(OwnedDatum::Int4(value))
+        if typtype == 'd' {
+          return Ok(typtypmod.map_or(OwnedDatum::Null, OwnedDatum::Int4));
+        }
+        Ok(OwnedDatum::Int4(atttypmod))
       }
       "obj_description" | "shobj_description" | "col_description" => {
         self.eval_description(&lower, arg_li)
@@ -490,7 +487,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         let name = self
           .find_in_scope(|tenant, _| self.source.role_by_oid(tenant, oid))
           .map_or_else(
-            || self.ctx.session.user_name.clone(),
+            || format!("unknown (OID={oid})"),
             |role| role.name.to_string(),
           );
         Ok(datum::text(name))
@@ -591,14 +588,14 @@ mod support;
 
 use self::{ident::*, support::*};
 
-/// Extracts `(atttypid, atttypmod, typ.oid, typ.typbasetype, typ.typtypmod)`.
+/// Extracts `(atttypid, atttypmod, typ.typtype, typ.typbasetype, typ.typtypmod)`.
 ///
 /// Both arguments must be composite `pg_attribute`/`pg_type` rows packed as
 /// arrays; a scalar argument carries no composite field and yields `None`.
 type TrueTypeParts = (
   Option<u32>,
   Option<i32>,
-  Option<u32>,
+  Option<char>,
   Option<u32>,
   Option<i32>,
 );
@@ -614,10 +611,9 @@ fn truetype_parts(arg_li: &[OwnedDatum]) -> TrueTypeParts {
     .and_then(|row| row_field(row, 8))
     .and_then(|value| datum::as_i64(&value))
     .and_then(|raw| i32::try_from(raw).ok());
-  let typoid = typ
-    .and_then(|row| row_field(row, 0))
-    .and_then(|value| datum::as_i64(&value))
-    .and_then(|raw| u32::try_from(raw).ok());
+  let typtype = typ
+    .and_then(|row| row_field(row, 6))
+    .and_then(|value| datum::as_text(&value).and_then(|text| text.chars().next()));
   let typbase = typ
     .and_then(|row| row_field(row, 24))
     .and_then(|value| datum::as_i64(&value))
@@ -626,7 +622,7 @@ fn truetype_parts(arg_li: &[OwnedDatum]) -> TrueTypeParts {
     .and_then(|row| row_field(row, 25))
     .and_then(|value| datum::as_i64(&value))
     .and_then(|raw| i32::try_from(raw).ok());
-  (atttypid, atttypmod, typoid, typbase, typtypmod)
+  (atttypid, atttypmod, typtype, typbase, typtypmod)
 }
 
 /// Reads one positional field of a composite datum stored as a packed array.

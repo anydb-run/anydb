@@ -437,12 +437,38 @@ impl<'a> Parser<'a> {
     let plugin = self.expect_value("output plugin")?;
     let mut option = SlotOption::default();
     if self.eat_symbol(b'(') {
+      let mut seen_snapshot = false;
+      let mut seen_two_phase = false;
+      let mut seen_failover = false;
       for (key, value) in self.option_li()? {
         if key.eq_ignore_ascii_case("SNAPSHOT") {
-          option.snapshot = SnapshotAction::parse(value.as_deref().unwrap_or("export"))?;
+          if seen_snapshot {
+            return Err(Error::Syntax(String::from(
+              "duplicate slot option SNAPSHOT",
+            )));
+          }
+          seen_snapshot = true;
+          let Some(value) = value.as_deref() else {
+            return Err(Error::Syntax(String::from(
+              "missing value for option SNAPSHOT",
+            )));
+          };
+          option.snapshot = SnapshotAction::parse(value)?;
         } else if key.eq_ignore_ascii_case("TWO_PHASE") {
+          if seen_two_phase {
+            return Err(Error::Syntax(String::from(
+              "duplicate slot option TWO_PHASE",
+            )));
+          }
+          seen_two_phase = true;
           option.two_phase = parse_flag(value.as_deref())?;
         } else if key.eq_ignore_ascii_case("FAILOVER") {
+          if seen_failover {
+            return Err(Error::Syntax(String::from(
+              "duplicate slot option FAILOVER",
+            )));
+          }
+          seen_failover = true;
           option.failover = parse_flag(value.as_deref())?;
         } else if key.eq_ignore_ascii_case("RESERVE_WAL") {
           return Err(Error::Unsupported("RESERVE_WAL slot option"));

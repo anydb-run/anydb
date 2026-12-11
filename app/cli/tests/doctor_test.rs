@@ -17,9 +17,8 @@ use hio::{
 const HEAD_END: &[u8] = b"\r\n\r\n";
 /// A healthy PD version reply.
 const VERSION_BODY: &str = r#"{"version":"8.5.0"}"#;
-/// A healthy keyspace reply.
-const KEYSPACE_BODY: &str =
-  r#"{"keyspace":{"id":1,"name":"anydb","state":"ENABLED","created_at":0,"state_changed_at":0}}"#;
+/// A healthy keyspace reply; PD omits zero-valued `omitempty` timestamps.
+const KEYSPACE_BODY: &str = r#"{"id":1,"name":"anydb","state":"ENABLED"}"#;
 /// Marker that makes the fake PD answer every keyspace lookup with 404.
 const KEYSPACE_MISSING: &str = "__missing__";
 /// A healthy region count reply.

@@ -31,10 +31,10 @@ pub struct KeyspaceInfo {
   pub name: String,
   /// Lifecycle state in upper case.
   pub state: String,
-  /// Creation timestamp.
-  pub created_at: i64,
-  /// Last state change timestamp.
-  pub state_changed_at: i64,
+  /// Creation timestamp, omitted by PD for a zero value.
+  pub created_at: Option<i64>,
+  /// Last state change timestamp, omitted by PD for a zero value.
+  pub state_changed_at: Option<i64>,
 }
 
 impl KeyspaceInfo {
@@ -91,10 +91,13 @@ pub async fn load(base: &str, name: &str) -> Result<Option<KeyspaceInfo>> {
   }
   let response = response.ensure_success(&url)?;
   let value: Value = sonic_rs::from_str(&response.body)?;
-  let meta = value
-    .get("keyspace")
-    .ok_or_else(|| missing_field("keyspace"))?;
-  Ok(Some(parse_meta(meta)?))
+  if !value.is_object() {
+    return Err(Error::KeyspaceState(String::from(
+      "PD keyspace response is not a JSON object",
+    )));
+  }
+  // PD API v2 returns the keyspace metadata as a flat top-level object.
+  Ok(Some(parse_meta(&value)?))
 }
 
 /// Creates one keyspace through the PD HTTP API v2.
@@ -136,8 +139,8 @@ pub fn list_result(info_li: &[KeyspaceInfo]) -> ResultSet {
         Some(info.id.to_string()),
         Some(info.name.clone()),
         Some(info.state.clone()),
-        Some(info.created_at.to_string()),
-        Some(info.state_changed_at.to_string()),
+        info.created_at.map(|value| value.to_string()),
+        info.state_changed_at.map(|value| value.to_string()),
       ]
     })
     .collect();
@@ -163,9 +166,12 @@ fn parse_meta(value: &Value) -> Result<KeyspaceInfo> {
     id: u64_of(value.get("id")).ok_or_else(|| missing_field("id"))?,
     name: text_of(value.get("name")).ok_or_else(|| missing_field("name"))?,
     state: state_of(value.get("state")).ok_or_else(|| missing_field("state"))?,
-    created_at: i64_of(value.get("created_at")).ok_or_else(|| missing_field("created_at"))?,
-    state_changed_at: i64_of(value.get("state_changed_at"))
-      .ok_or_else(|| missing_field("state_changed_at"))?,
+    // Both timestamps carry Go `omitempty`, so an absent value is NULL rather
+    // than a fabricated zero or a malformed response.
+    created_at: value.get("created_at").and_then(|item| i64_of(Some(item))),
+    state_changed_at: value
+      .get("state_changed_at")
+      .and_then(|item| i64_of(Some(item))),
   })
 }
 

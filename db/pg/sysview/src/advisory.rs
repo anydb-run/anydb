@@ -58,7 +58,7 @@ struct LockKey {
 ///
 /// The synchronous builtin evaluator cannot await the cluster lease store, so
 /// an operation is parked in [`AdvisoryRemote::request`] and the executor
-/// retries the expression after [`AdvisoryRemote::run_pending`] resolves it.
+/// retries the expression after [`AdvisoryRemote::resolve_pending`] resolves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvisoryOp {
   /// Acquires one key for the calling session.
@@ -176,11 +176,6 @@ impl AdvisoryRemote {
     Err(Error::LockNotAvailable(String::from(
       "advisory lock request pending",
     )))
-  }
-
-  /// Takes the parked operation for the executor retry hook.
-  pub fn take_pending(&self) -> Option<AdvisoryOp> {
-    self.pending.borrow_mut().take()
   }
 
   /// Resolves the parked operation through `call` and records its reply.

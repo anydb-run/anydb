@@ -119,6 +119,45 @@ fn rejects_the_unimplemented_reserve_wal_option() {
 }
 
 #[test]
+fn rejects_reserve_wal_with_and_without_a_value() {
+  for sql in [
+    "CREATE_REPLICATION_SLOT s LOGICAL pgoutput (RESERVE_WAL)",
+    "CREATE_REPLICATION_SLOT s LOGICAL pgoutput (RESERVE_WAL false)",
+  ] {
+    let error = parse(sql).expect_err("RESERVE_WAL has no persisted implementation");
+    assert!(matches!(
+      error,
+      Error::Unsupported("RESERVE_WAL slot option")
+    ));
+  }
+}
+
+#[test]
+fn rejects_snapshot_without_a_value() {
+  let error = parse("CREATE_REPLICATION_SLOT s LOGICAL pgoutput (SNAPSHOT)")
+    .expect_err("bare SNAPSHOT has no default");
+  let Error::Syntax(message) = &error else {
+    panic!("unexpected error: {error}");
+  };
+  assert!(message.contains("SNAPSHOT"), "unexpected error: {error}");
+}
+
+#[test]
+fn rejects_duplicate_slot_option() {
+  for sql in [
+    "CREATE_REPLICATION_SLOT s LOGICAL pgoutput (SNAPSHOT 'use', SNAPSHOT 'export')",
+    "CREATE_REPLICATION_SLOT s LOGICAL pgoutput (TWO_PHASE true, TWO_PHASE false)",
+    "CREATE_REPLICATION_SLOT s LOGICAL pgoutput (FAILOVER, FAILOVER false)",
+  ] {
+    let error = parse(sql).expect_err("duplicate options must be rejected");
+    let Error::Syntax(message) = &error else {
+      panic!("unexpected error: {error}");
+    };
+    assert!(message.contains("duplicate"), "unexpected error: {error}");
+  }
+}
+
+#[test]
 fn rejects_physical_replication() {
   assert!(parse("CREATE_REPLICATION_SLOT s PHYSICAL").is_err());
   assert!(parse("START_REPLICATION 0/10").is_err());

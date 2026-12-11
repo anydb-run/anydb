@@ -37,6 +37,7 @@ fn json_preserves_native_numbers_and_null() {
       Some(b"t".to_vec()),
     ]],
     tag: Some(String::from("SELECT 1")),
+    empty_query: false,
     notice_li: Vec::new(),
   };
   let text = render(&set, OutputFormat::Json);
@@ -55,6 +56,7 @@ fn json_quotes_invalid_numeric_text() {
     column_li: vec![column("id", SqlType::Int4)],
     row_li: vec![vec![Some(b"1e".to_vec())]],
     tag: None,
+    empty_query: false,
     notice_li: Vec::new(),
   };
   let text = render(&set, OutputFormat::Json);
@@ -71,6 +73,7 @@ fn json_binary_cells_are_hex_strings() {
     }],
     row_li: vec![vec![Some(vec![0xab, 0x01])]],
     tag: None,
+    empty_query: false,
     notice_li: Vec::new(),
   };
   let text = render(&set, OutputFormat::Json);
@@ -83,6 +86,7 @@ fn csv_quotes_commas_and_quotes() {
     column_li: vec![column("a", SqlType::Text), column("b", SqlType::Text)],
     row_li: vec![vec![Some(b"x,y".to_vec()), Some(b"say \"hi\"".to_vec())]],
     tag: None,
+    empty_query: false,
     notice_li: Vec::new(),
   };
   let text = render(&set, OutputFormat::Csv);
@@ -95,6 +99,7 @@ fn empty_result_without_a_tag_is_rejected() {
     column_li: Vec::new(),
     row_li: Vec::new(),
     tag: None,
+    empty_query: false,
     notice_li: Vec::new(),
   };
   let mut out = Vec::new();
@@ -107,8 +112,44 @@ fn empty_result_is_a_tag_object_in_json() {
     column_li: Vec::new(),
     row_li: Vec::new(),
     tag: Some(String::from("CREATE TENANT")),
+    empty_query: false,
     notice_li: Vec::new(),
   };
   let text = render(&set, OutputFormat::Json);
   assert_eq!(text, "{\"tag\":\"CREATE TENANT\"}\n");
+}
+
+#[test]
+fn completion_tag_is_rendered_in_every_format() {
+  let set = ResultSet {
+    tag: Some(String::from("CREATE TENANT")),
+    ..ResultSet::default()
+  };
+  for (format, expected) in [
+    (OutputFormat::Table, "CREATE TENANT\n"),
+    (OutputFormat::Csv, "tag\nCREATE TENANT\n"),
+    (OutputFormat::Json, "{\"tag\":\"CREATE TENANT\"}\n"),
+  ] {
+    assert_eq!(render(&set, format), expected);
+  }
+}
+
+#[test]
+fn empty_query_renders_nothing_in_every_format() {
+  let set = ResultSet {
+    empty_query: true,
+    ..ResultSet::default()
+  };
+  for format in [OutputFormat::Table, OutputFormat::Csv, OutputFormat::Json] {
+    assert_eq!(render(&set, format), "");
+  }
+}
+
+#[test]
+fn incomplete_result_is_rejected_in_every_format() {
+  let set = ResultSet::default();
+  for format in [OutputFormat::Table, OutputFormat::Csv, OutputFormat::Json] {
+    let mut out = Vec::new();
+    assert!(write_result(&mut out, &set, format).is_err());
+  }
 }

@@ -51,11 +51,6 @@ impl PgSysViewProvider {
     self.ctx.guc.borrow_mut().rollback_local();
   }
 
-  /// Clones the attached cluster advisory handle, if any.
-  pub fn advisory_remote_cloned(&self) -> Option<Rc<crate::AdvisoryRemote>> {
-    self.ctx.advisory_remote.clone()
-  }
-
   /// Borrows the attached cluster advisory replay state, if any.
   pub fn advisory_remote(&self) -> Option<&Rc<crate::AdvisoryRemote>> {
     self.ctx.advisory_remote.as_ref()

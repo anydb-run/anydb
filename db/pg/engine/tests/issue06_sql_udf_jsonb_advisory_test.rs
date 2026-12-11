@@ -356,6 +356,30 @@ fn advisory_concurrent_wakeup_autocommit_xact_unlock_all_and_null() -> TestResul
 }
 
 #[test]
+fn synchronous_advisory_check_reports_feature_not_supported() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+    run(
+      &mut session,
+      "CREATE TABLE adv_t (v int CHECK (pg_try_advisory_lock(v)))",
+    )
+    .await?;
+    // `CHECK` expressions run on the synchronous row host, which has no
+    // distributed coordinator, so the builtin must fail with `0A000` instead
+    // of parking on a missing host and surfacing `XX000`.
+    let diag = session
+      .execute("INSERT INTO adv_t VALUES (5)")
+      .await
+      .expect_err("no advisory coordinator is attached");
+    assert_eq!(diag.sqlstate, "0A000");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn timezone_dst_at_local_date_bin_json_subscript_and_window_two_arg() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

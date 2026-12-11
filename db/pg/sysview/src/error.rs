@@ -49,6 +49,17 @@ pub enum Error {
   /// The owning session was cancelled while waiting for a catalog resource.
   #[error("canceling statement")]
   Cancelled,
+  /// A required capability is not wired into the current host.
+  #[error("feature not supported: {0}")]
+  FeatureNotSupported(&'static str),
+  /// A distributed storage or coordination failure with its exact SQLSTATE.
+  #[error("{message}")]
+  Backend {
+    /// SQLSTATE reported by the backing service.
+    sqlstate: &'static str,
+    /// Human-readable failure message.
+    message: String,
+  },
   /// A shared `EXPLAIN` or writer failure.
   #[error(transparent)]
   Gen(#[from] anydb_gen::Error),
@@ -73,6 +84,8 @@ impl Error {
       Self::LockNotAvailable(_) | Self::LockTimeout => SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::SequenceRefill => anydb_base::SQLSTATE_INTERNAL_ERROR,
       Self::Cancelled => SQLSTATE_QUERY_CANCELED,
+      Self::FeatureNotSupported(_) => anydb_base::SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Self::Backend { sqlstate, .. } => sqlstate,
       Self::Gen(err) => err.sqlstate(),
       Self::PgGen(err) => err.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),

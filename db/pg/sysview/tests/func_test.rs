@@ -615,7 +615,7 @@ fn pg_get_userbyid_resolves_catalog_roles() {
     eval
       .eval("pg_get_userbyid", &[int(9_999)])
       .expect("unknown userbyid"),
-    text("alice")
+    text("unknown (OID=9999)")
   );
 }
 
