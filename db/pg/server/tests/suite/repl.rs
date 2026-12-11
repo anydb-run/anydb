@@ -274,7 +274,7 @@ async fn client_copy_done_finishes_the_stream() {
 
 #[hio::test]
 async fn cancel_before_stream_loop_finishes_the_stream_once() {
-  let (hub, port_li) = CancelHub::new(1);
+  let (hub, port_li) = CancelHub::new(1).expect("valid core count");
   let cancel = CancelCfg {
     hub,
     port: port_li.into_iter().next(),

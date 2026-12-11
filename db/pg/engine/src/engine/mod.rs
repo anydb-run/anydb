@@ -48,7 +48,7 @@ use anydb_kv::{
   CoprClient, KeyspaceCodec, KvClient, KvResult, LocalRegionCache, PdClient, TiKvClient,
   TiKvTransport, connect_transport, resolve_keyspace,
 };
-use anydb_net::pid_core;
+use anydb_net::{PID_CORE_MAX, pid_core};
 use anydb_plan::{
   CatalogView, ForeignKey, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta, resolve_role_member,
 };
@@ -381,7 +381,8 @@ pub(crate) struct CancelReg {
   pub source: Rc<AbortSource>,
 }
 pub struct EngineCtx<B: KvClient = TiKvClient> {
-  /// Non-zero node identifier stamped into usage messages and wire pids.
+  /// Compute-node identifier inside `1..=PID_NODE_MASK`, stamped into usage
+  /// messages and wire pids.
   pub node_id: NodeId,
   /// Worker core index of this engine inside its compute node.
   ///
@@ -464,8 +465,10 @@ pub struct EngineCtx<B: KvClient = TiKvClient> {
   pub signal_li: Rc<RefCell<Vec<BackendSignal>>>,
   /// Local backend activity exposed by `pg_stat_activity`.
   pub activity_map: RefCell<HashMap<u32, SessionActivity>>,
-  /// Local backends that a cross-node cancel signal can abort, together with
-  /// the wire cancel secret a remote node must present.
+  /// Local backends a cross-node cancel signal can abort.
+  ///
+  /// Secret verification lives in the protocol server's cancel registry, so an
+  /// engine entry only carries the abort source of its session.
   pub(crate) cancel_map: RefCell<HashMap<u32, CancelReg>>,
   /// Reason of the latest cancel signal delivered to each local backend.
   pub(crate) cancel_reason_map: RefCell<HashMap<u32, CancelReason>>,
@@ -497,10 +500,10 @@ pub struct EngineCtx<B: KvClient = TiKvClient> {
   tenant_plane_li: RefCell<Vec<Weak<EmbedTenantPlane<B>>>>,
 }
 
-/// Wire (32-bit) view of a non-zero compute node identity.
+/// Wire (32-bit) view of a validated compute node identity.
 ///
-/// Node identities originate from the 32-bit cluster allocator and are widened
-/// to [`NodeId`]; the wire pid, usage and lease layouts keep the 32-bit view.
+/// Construction restricts every node id to `1..=PID_NODE_MASK`, so the wire
+/// pid, usage and lease layouts never observe a truncated high field.
 #[inline]
 pub(crate) const fn node_id_wire(node_id: NodeId) -> u32 {
   node_id.get() as u32
@@ -547,13 +550,24 @@ impl<B: KvClient> EngineCtx<B> {
   }
 }
 
-fn init_plugin_set() -> (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>) {
+/// Registry and lifecycle host of the builtin plugin set.
+type PluginPair = (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>);
+
+/// Builds the builtin plugin registry and host of one core.
+///
+/// # Errors
+///
+/// Returns a configuration failure when an auto-installed plugin cannot be
+/// registered; a silently empty registry would hide the broken builtin set.
+fn init_plugin_set() -> Result<PluginPair> {
   let set = builtin_plugin_set();
   let mut reg = PluginRegistry::new();
   let host = EmbedPluginHost::new();
   host.configure_from_set(&set);
-  let _ = set.populate(&mut reg);
-  (Rc::new(RefCell::new(reg)), Rc::new(host))
+  set
+    .populate(&mut reg)
+    .map_err(|err| Error::Config(err.message.to_string()))?;
+  Ok((Rc::new(RefCell::new(reg)), Rc::new(host)))
 }
 
 /// Timestamp source of one embedded engine.

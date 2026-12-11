@@ -50,17 +50,17 @@ fn derived_secret_verifies_without_stored_secret() -> io::Result<()> {
 
 #[hio::test]
 async fn cancel_router_delivers_and_shutdown_stops_service() -> io::Result<()> {
-  let (router, port_li) = CancelHub::new(4);
+  let (router, port_li) = CancelHub::new(4).expect("valid core count");
   assert_eq!(router.core_cnt(), 4);
   // Backend process ids travel as signed 32-bit values and must keep routing.
   for core in 0..router.core_cnt() {
     for seq in [0_u32, 1, u32::MAX / 4, u32::MAX] {
-      let pid = router.pid_for(core, seq);
+      let pid = router.pid_for(core, seq).expect("core inside the hub");
       assert!(pid > 0 && pid <= i32::MAX as u32, "{pid}");
       assert_eq!(router.owner_of(pid), core);
     }
   }
-  let pid = router.pid_for(2, 0);
+  let pid = router.pid_for(2, 0).expect("core inside the hub");
   assert_eq!(router.owner_of(pid), 2);
 
   let mut port_iter = port_li.into_iter();
@@ -80,7 +80,10 @@ async fn cancel_router_delivers_and_shutdown_stops_service() -> io::Result<()> {
 
   // A closed inbox rejects routing.
   drop(p0);
-  assert!(!router.route(&req(router.pid_for(0, 0), &secret)?));
+  assert!(!router.route(&req(
+    router.pid_for(0, 0).expect("core inside the hub"),
+    &secret
+  )?));
 
   // Wrong secret is routed to port 2, rejected by registry, and leaves token un-aborted.
   assert!(router.route(&req(pid, &[0x11_u8; 16])?));

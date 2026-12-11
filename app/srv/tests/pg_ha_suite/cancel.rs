@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use anydb_net::TlsMode;
+use anydb_net::{PID_NODE_SHIFT, TlsMode, pid_node_id};
 use anydb_pg_server::ServerCfg;
 use hio::{
   Runtime,
@@ -74,6 +74,45 @@ fn cross_node_wire_cancel_verifies_secret_and_sheds_flood() -> TestResult {
         "the rate-limited cancel must not reach the owner: {query:?}"
       );
       client_a.close().await;
+      cluster.a.stop.trigger();
+      cluster.b.stop.trigger();
+      cluster.a.admin_stop.trigger();
+      cluster.b.admin_stop.trigger();
+      Ok::<(), String>(())
+    }))
+  })
+}
+
+#[test]
+fn invalid_wire_cancel_pid_is_ignored() -> TestResult {
+  on_test_stack(|| {
+    let runtime = Runtime::new().map_err(|err| err.to_string())?;
+    runtime.block_on(Box::pin(async {
+      let cluster = start_cluster().await?;
+      let mut slow = Wire::connect(&cluster.a).await?;
+      let pid = slow.pid;
+      let secret = slow.secret.clone();
+      // A broadcast id (zero sequence) and a negative id can never name a
+      // session, so neither may be forwarded as a durable cancel signal.
+      let node = pid_node_id(u32::try_from(pid).map_err(|_| String::from("pid must be positive"))?);
+      let broadcast = i32::try_from(node << PID_NODE_SHIFT)
+        .map_err(|_| String::from("broadcast pid must fit a signed int4"))?;
+      let (query, cancel) = hio::join(slow.query(SHORT_SLEEP), async {
+        sleep(Duration::from_millis(20)).await;
+        let (negative_res, broadcast_res) = hio::join(
+          send_cancel(&cluster.b, -1, &secret),
+          send_cancel(&cluster.b, broadcast, &secret),
+        )
+        .await;
+        negative_res?;
+        broadcast_res
+      })
+      .await;
+      cancel?;
+      assert!(
+        query.is_ok(),
+        "invalid wire pids must never abort a session: {query:?}"
+      );
       cluster.a.stop.trigger();
       cluster.b.stop.trigger();
       cluster.a.admin_stop.trigger();

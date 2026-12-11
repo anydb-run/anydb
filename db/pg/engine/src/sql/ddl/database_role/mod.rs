@@ -663,19 +663,18 @@ async fn terminate_db_session_li<B: KvClient>(
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) {
-  let _ = engine.terminate_local_db_sessions(tenant_id, db_id);
+  engine.terminate_local_db_sessions(tenant_id, db_id);
   engine
     .terminate_peer_db_sessions(tenant_id, db_id, budget)
     .await;
+  // The scoped view only returns real business sessions of `(tenant, db)`, so
+  // a compute-node broadcast row can never be turned into a termination signal.
   let remote_li = engine.cluster_activity_li(tenant_id, db_id);
   let mut staged = false;
   for item in remote_li {
     let Ok(pid) = u32::try_from(item.pid) else {
       continue;
     };
-    // Compute-node rows share the caller's scope in the activity view, but
-    // their reserved broadcast pid must never be turned into a session
-    // termination signal that would abort every backend of the node.
     if item.tenant_id == tenant_id && item.db_id == db_id && pid != 0 && !pid_is_broadcast(pid) {
       engine.signal_li.borrow_mut().push(BackendSignal {
         tenant_id,
@@ -686,8 +685,11 @@ async fn terminate_db_session_li<B: KvClient>(
       staged = true;
     }
   }
-  if staged {
-    let _ = engine.flush_cancel_signal_li(budget).await;
+  if staged && let Err(err) = engine.flush_cancel_signal_li(budget).await {
+    // The drop already stopped every local session; a failed durable signal
+    // only leaves remote peers to expire their rows with the shared TTL, so it
+    // is reported instead of being silently discarded.
+    log::warn!("anydb: failed to persist database termination signals: {err}");
   }
 }
 

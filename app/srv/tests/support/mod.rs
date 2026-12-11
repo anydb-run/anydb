@@ -121,7 +121,7 @@ pub fn clone_node(
   let mut node = EngineCtx::from_backend_with_wake(engine.backend.clone(), cfg, node_id, wake)?;
   node.node_id = NodeId::new(u64::from(node_id))
     .ok_or_else(|| Error::Config(String::from("node id must be non-zero")))?;
-  node.set_core_id(0);
+  node.set_core_id(0)?;
   Ok(node)
 }
 

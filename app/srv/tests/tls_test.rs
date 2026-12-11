@@ -78,6 +78,7 @@ fn dedicated_tls_listener_accepts_a_verified_handshake() -> TestResult {
 
         let server_cfg = ServerCfg {
           tls_mode: TlsMode::Require,
+          node_id: 1,
           ..ServerCfg::default()
         };
         let mut net_cfg = server_cfg.listener_cfg(NetCfg::default());

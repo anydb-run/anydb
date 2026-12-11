@@ -6,7 +6,7 @@ use super::*;
 
 /// Node prefix owner of one listener, derived from the wire node pid.
 fn local_node_id<B: KvClient>(engine: &EngineCtx<B>) -> u64 {
-  node_id_of_pid(u32::try_from(engine.node_pid()).unwrap_or(0))
+  node_id_of_pid(engine.node_pid_u32())
 }
 
 /// Builds the cancel-signal subscription of one compute node.
@@ -87,7 +87,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
       .await
       .map_err(|_| AnydbPgServerError::State("cancel signal timestamp failed"))?;
     let now_ms = tso_physical_ms(ts);
-    let node_pid = u32::try_from(self.engine.node_pid()).unwrap_or(0);
+    let node_pid = self.engine.node_pid_u32();
     let begin = cancel_signal_prefix(node_id_of_pid(node_pid));
     let end = strinc(&begin).ok_or(AnydbPgServerError::State(
       "cancel signal prefix is not incrementable",
@@ -137,7 +137,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
       delete_li.push(key);
       return;
     }
-    let node_pid = u32::try_from(self.engine.node_pid()).unwrap_or(0);
+    let node_pid = self.engine.node_pid_u32();
     // A node-wide broadcast belongs to every listener; a session signal is
     // claimed only by the listener core that allocated its wire pid.
     if signal.pid != node_pid
@@ -306,7 +306,7 @@ impl SessionCancel {
   /// Consumes one cancel signal and rearms the registration for later ones.
   ///
   /// The abort source is replaced in place on the existing `CancelReg`, so the
-  /// activity row, the server-side wire-secret registration and the recorded
+  /// activity row, the server-side abort hook registration and the recorded
   /// cancel reason of `pid` all survive the rearm; rebuilding the whole
   /// registration would drop them.
   pub(crate) fn take_cancelled<B: KvClient>(&mut self, engine: &EngineCtx<B>, pid: u32) -> bool {

@@ -73,6 +73,7 @@ fn wire_session_runs_sql_and_billing_guard() -> TestResult {
 
         let server_cfg = ServerCfg {
           tls_mode: TlsMode::Disabled,
+          node_id: 1,
           ..ServerCfg::default()
         };
         let net_cfg = server_cfg.listener_cfg(NetCfg::default());

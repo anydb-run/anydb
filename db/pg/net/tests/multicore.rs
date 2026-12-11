@@ -333,7 +333,7 @@ async fn cancel_ready() {
 async fn cancel_request_routes_across_cores(ctx: hio::CoreCtx) -> io::Result<Pass> {
   let core = ctx.core_idx;
   if core == 0 {
-    let (hub, port_li) = CancelHub::new(CORE_CNT);
+    let (hub, port_li) = CancelHub::new(CORE_CNT).expect("valid core count");
     let _ = HUB.set(hub);
     let _ = PORT_LI.set(
       port_li
@@ -354,7 +354,7 @@ async fn cancel_request_routes_across_cores(ctx: hio::CoreCtx) -> io::Result<Pas
     .try_recv()
     .expect("core cancel port");
   let reg = CancelRegistry::new().expect("OS CSPRNG");
-  let pid = hub.pid_for(core, 0);
+  let pid = hub.pid_for(core, 0).expect("core inside the hub");
   let secret = [0x5A_u8; 16];
   let token = reg.register(pid, &secret);
   assert_eq!(hub.owner_of(pid), core);
@@ -370,7 +370,8 @@ async fn cancel_request_routes_across_cores(ctx: hio::CoreCtx) -> io::Result<Pas
   CANCEL_SYNC.get().expect("gate").wait(core).await;
 
   let other = (core + 1) % CORE_CNT;
-  let req = CancelReq::new(hub.pid_for(other, 0), &secret).expect("cancel request");
+  let req = CancelReq::new(hub.pid_for(other, 0).expect("core inside the hub"), &secret)
+    .expect("cancel request");
   assert!(hub.route(&req));
 
   let aborted = timeout(EXCHANGE_TIMEOUT, async {
@@ -392,10 +393,10 @@ async fn cancel_request_routes_across_cores(ctx: hio::CoreCtx) -> io::Result<Pas
 #[hio::test]
 async fn pid_routing_survives_sequence_wrap() -> io::Result<()> {
   // A non-power-of-two count exposes the residue break of a wrapping product.
-  let (hub, _port_li) = CancelHub::new(3);
+  let (hub, _port_li) = CancelHub::new(3).expect("valid core count");
   for seq in [0, 1, 42, u32::MAX / 2, u32::MAX - 1, u32::MAX] {
     for core in 0..3 {
-      let pid = hub.pid_for(core, seq);
+      let pid = hub.pid_for(core, seq).expect("core inside the hub");
       assert_ne!(pid, 0, "pid must be nonzero");
       assert_eq!(hub.owner_of(pid), core, "pid {pid} left core {core}");
     }

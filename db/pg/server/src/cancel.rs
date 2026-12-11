@@ -24,7 +24,7 @@ use std::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_net::{
   CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq, IdleSweepWaker,
-  MAX_CANCEL_SECRET_LEN, PID_CORE_MAX, PID_SEQ_MASK, encode_pid,
+  MAX_CANCEL_SECRET_LEN, PID_CORE_MAX, PID_NODE_MASK, PID_SEQ_MASK, constant_time_eq, encode_pid,
 };
 use anydb_pg_proto::PROTOCOL_VERSION_3_2;
 use hio::sync::{AbortSource, AbortToken};
@@ -72,18 +72,6 @@ impl CancelSecret {
       Self::Derived(key) => key.matches_secret(secret),
     }
   }
-}
-
-/// Constant-time byte comparison.
-fn constant_time_eq(expected: &[u8], actual: &[u8]) -> bool {
-  if expected.len() != actual.len() {
-    return false;
-  }
-  let mut diff = 0_u8;
-  for (left, right) in expected.iter().zip(actual.iter()) {
-    diff |= left ^ right;
-  }
-  diff == 0
 }
 
 /// One dehydrated connection's cancel state.
@@ -146,17 +134,27 @@ impl PidAlloc {
   /// A random starting sequence keeps two server generations from issuing the
   /// same pid to a client that reuses a cached `BackendKeyData`. Sequence zero
   /// is never issued because it is reserved for the node-wide broadcast pid.
+  ///
+  /// # Errors
+  ///
+  /// Returns a state failure when `core` exceeds the pid core field, when
+  /// `node_id` falls outside `1..=PID_NODE_MASK`, or when the operating-system
+  /// CSPRNG cannot produce the starting sequence.
   #[inline]
-  pub fn new(core: usize, node_id: u32) -> Self {
-    debug_assert!(
-      core <= PID_CORE_MAX,
-      "core {core} exceeds the {PID_CORE_MAX} pid core field"
-    );
-    Self {
-      core: core & PID_CORE_MAX,
-      node_id,
-      seq: fastrand::u32(..) % PID_SEQ_MASK + 1,
+  pub fn new(core: usize, node_id: u32) -> Result<Self> {
+    if core > PID_CORE_MAX {
+      return Err(Error::State(
+        "pid allocator core exceeds the wire core field",
+      ));
     }
+    if !(1..=PID_NODE_MASK).contains(&node_id) {
+      return Err(Error::State(
+        "pid allocator node id is outside the wire node field",
+      ));
+    }
+    let nonce = anydb_pg_proto::random_nonce().map_err(|_| csprng_unavailable())?;
+    let seq = u32::from_be_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]) % PID_SEQ_MASK + 1;
+    Ok(Self { core, node_id, seq })
   }
 
   /// Selects the next backend process id that is not still in use.

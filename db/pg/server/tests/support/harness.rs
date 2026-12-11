@@ -18,6 +18,8 @@ use super::{
 /// Builds the default unauthenticated-free server configuration.
 pub fn cfg(idle_park: bool) -> ServerCfg {
   ServerCfg {
+    // A wire pid always names a real compute node, so tests pin one.
+    node_id: 1,
     tls_mode: TlsMode::Allow,
     default_tenant: Some(TENANT.into()),
     idle_park,

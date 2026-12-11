@@ -13,7 +13,7 @@ use anydb_catalog::{
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
 };
-use anydb_kv::{GcPd, GrpcCdcSource, KeyspaceCodec, KvClient, TiKvClient};
+use anydb_kv::{CdcSource, GcPd, KeyspaceCodec, KvClient, TiKvClient};
 use anydb_tenant::{TenantInvalidation, TenantInvalidationTarget, TenantStream};
 use hio::{
   Either, JoinHandle,
@@ -122,7 +122,17 @@ impl GrpcFeed {
   /// Spawns one real TiKV client subscription behind a background poller.
   #[must_use]
   pub fn from_client(client: &TiKvClient, cfg: PipelineCfg) -> Self {
-    spawn_grpc_feed(CdcPipeline::from_client(client, cfg))
+    spawn_feed(CdcPipeline::from_client(client, cfg))
+  }
+
+  /// Wraps one already built pipeline behind the same background poller.
+  ///
+  /// A static feed body other than the TiKV gRPC source reuses the readiness
+  /// ring, cancellation contract and backpressure of the real poller.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn from_pipeline<S: CdcSource + 'static>(pipeline: CdcPipeline<S>) -> Self {
+    spawn_feed(pipeline)
   }
 }
 
@@ -160,11 +170,13 @@ impl CdcFeedSpi for GrpcFeed {
   }
 }
 
-/// Spawns the persistent poller of one real TiCDC feed.
+/// Spawns the persistent poller of one ordered CDC feed.
 ///
-/// Only the poller awaits `EventFeedV2`; the Infra loop drains its ready ring,
-/// so a long PD region registration never cancels the gRPC stream.
-fn spawn_grpc_feed(pipeline: CdcPipeline<GrpcCdcSource>) -> GrpcFeed {
+/// Only the poller awaits the source; the Infra loop drains its ready ring, so
+/// a long PD region registration never cancels the stream. A full ring parks
+/// the poller in `send`, which is raced against the abort token so cancellation
+/// is observed even under backpressure.
+fn spawn_feed<S: CdcSource + 'static>(pipeline: CdcPipeline<S>) -> GrpcFeed {
   let abort = AbortSource::new();
   let token = abort.token();
   let (tx, rx) = mpmc::bounded_async(CDC_READY_CAP);
@@ -179,7 +191,18 @@ fn spawn_grpc_feed(pipeline: CdcPipeline<GrpcCdcSource>) -> GrpcFeed {
         }
       };
       let terminal = result.is_err();
-      if tx.send(result).await.is_err() || terminal {
+      match select(tx.send(result), token.aborted()).await {
+        Either::Left(Ok(())) => {}
+        // The receiver is gone or the feed was cancelled while the ring was
+        // full, so the pipeline is explicitly released instead of leaking its
+        // background source.
+        Either::Left(Err(_)) | Either::Right(()) => {
+          pipeline.abort();
+          break;
+        }
+      }
+      if terminal {
+        pipeline.abort();
         break;
       }
     }

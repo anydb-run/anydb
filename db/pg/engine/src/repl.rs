@@ -104,10 +104,17 @@ impl<'a, S: CdcFeedSpi> FeedGuard<'a, S> {
   }
 
   async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
-    match self.feed.as_mut() {
-      Some(feed) => feed.next().await,
-      None => Ok(None),
+    let Some(feed) = self.feed.as_mut() else {
+      return Ok(None);
+    };
+    let result = feed.next().await;
+    if result.is_err() {
+      // The feed is unusable after a failure. Dropping it here leaves the slot
+      // empty, so the next `poll` rebuilds the stream from its checkpoint
+      // instead of reusing the broken one forever.
+      self.feed = None;
     }
+    result
   }
 }
 
@@ -361,10 +368,10 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
       None => Some(feed.next().await.map_err(backend)?),
     };
     drop(feed);
-    let Some(polled) = polled else {
+    let Some(ready) = polled else {
       return Ok(Some(idle_batch(checkpoint_ts)));
     };
-    let Some(polled) = polled else {
+    let Some(change_batch) = ready else {
       // A feed body that reports "nothing ready" still yields the idle window
       // when one is configured.
       if let Some(delay) = self.idle_poll {
@@ -373,7 +380,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
       }
       return Ok(None);
     };
-    let batch = into_change_batch(polled);
+    let batch = into_change_batch(change_batch);
     if batch.resolved_ts > self.last_tso.get() {
       self.last_tso.set(batch.resolved_ts);
     }

@@ -227,7 +227,7 @@ async fn server_run_polls_cluster_listeners() {
 
 /// Builds one listener with a single cancel inbox.
 fn cancel_listener(config: &ServerCfg) -> (CancelCfg, Listener) {
-  let (hub, port_li) = CancelHub::new(1);
+  let (hub, port_li) = CancelHub::new(1).expect("valid core count");
   let cancel = CancelCfg {
     hub,
     port: port_li.into_iter().next(),

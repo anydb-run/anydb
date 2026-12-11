@@ -663,7 +663,7 @@ async fn cancel_pump_forwards_request() -> io::Result<()> {
   let MockServer {
     server, cancel_cnt, ..
   } = mock_server(&stop, Duration::ZERO)?;
-  let (hub, mut port_li) = CancelHub::new(1);
+  let (hub, mut port_li) = CancelHub::new(1).expect("valid core count");
   let Some(port) = port_li.pop() else {
     return Err(io::Error::other("the cancel hub must expose one port"));
   };
