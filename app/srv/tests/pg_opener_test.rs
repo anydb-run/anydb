@@ -165,24 +165,25 @@ fn opener_fails_closed_for_db_access_allow_connections_repl_and_deleted_entities
       .await
       .err()
       .ok_or("expected allow_connections=false rejection")?;
-    assert_eq!(closed_err.sqlstate, "57P01");
+    assert_eq!(closed_err.sqlstate, "55000");
 
-    // Deleted DB and deleted role both fail closed.
-    exec_all(&mut admin, "DROP DATABASE db_open").await?;
-    let deleted_db_err = opener
-      .open_session(&forged_no_db, false)
-      .await
-      .err()
-      .ok_or("expected dropped db rejection")?;
-    assert_eq!(deleted_db_err.sqlstate, "57P01");
-
+    // A deleted role must fail closed while its database still exists, so the
+    // role lookup, not the database lookup, produces the diagnostic.
     exec_all(&mut admin, "DROP ROLE user_repl").await?;
     let deleted_role_err = opener
       .open_repl(&repl_id)
       .await
       .err()
       .ok_or("expected dropped role rejection")?;
-    assert_eq!(deleted_role_err.sqlstate, "57P01");
+    assert_eq!(deleted_role_err.sqlstate, "42704");
+
+    exec_all(&mut admin, "DROP DATABASE db_open").await?;
+    let deleted_db_err = opener
+      .open_session(&forged_no_db, false)
+      .await
+      .err()
+      .ok_or("expected dropped db rejection")?;
+    assert_eq!(deleted_db_err.sqlstate, "3D000");
 
     Ok::<(), String>(())
   })
