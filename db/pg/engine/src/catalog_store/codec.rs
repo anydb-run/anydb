@@ -342,10 +342,10 @@ pub(crate) fn decode_view_entry(obj: &MetaObject) -> Result<ViewEntry> {
 }
 
 pub(crate) fn encode_seq_payload(entry: &SequenceEntry) -> Vec<u8> {
-  // The version byte, four counters, the called flag and the one-byte owner
-  // flag fit exactly; an owner adds its `u64 + u32` pair, so the buffer is
-  // sized once and never reallocates.
-  let mut w = Vec::with_capacity(if entry.owned_by.is_some() { 47 } else { 35 });
+  // The version byte, four counters, the called flag, the one-byte owner flag
+  // and the column-binding flag fit exactly; an owner adds its `u64 + u32`
+  // pair, so the buffer is sized once and never reallocates.
+  let mut w = Vec::with_capacity(if entry.owned_by.is_some() { 48 } else { 36 });
   w.push(PAYLOAD_VER);
   put_i64(&mut w, entry.current_val);
   put_i64(&mut w, entry.increment_by);
@@ -360,6 +360,7 @@ pub(crate) fn encode_seq_payload(entry: &SequenceEntry) -> Vec<u8> {
     }
     None => w.push(0),
   }
+  put_bool(&mut w, entry.binds_column_auto_id);
   w
 }
 
@@ -376,6 +377,7 @@ pub(crate) fn decode_seq_entry(obj: &MetaObject) -> Result<SequenceEntry> {
     1 => Some((TableId::new(r.u64()?), ColId::new(r.u32()?))),
     _ => return Err(corrupt("invalid sequence owner flag")),
   };
+  let binds_column_auto_id = r.bool()?;
   r.finish()?;
   let pg_oid =
     NonZeroU32::new(obj.pg_oid).ok_or_else(|| corrupt("sequence oid must be non-zero"))?;
@@ -391,6 +393,7 @@ pub(crate) fn decode_seq_entry(obj: &MetaObject) -> Result<SequenceEntry> {
       cycle: false,
     },
     owned_by,
+    binds_column_auto_id,
     current_val,
     increment_by,
     min_value,

@@ -10,11 +10,11 @@ mod support;
 
 use std::rc::Rc;
 
-use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::Catalog;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
 use anydb_runtime::{AnyDbConfig, Error};
 use hio::{MockRuntime, join};
 use hio_sync::AbortSource;
@@ -174,6 +174,127 @@ fn concurrent_grants_keep_every_grantee_in_one_table_record() -> TestResult {
     assert_eq!(
       exec_err(&mut grant_b, "SELECT * FROM cas_t").await?,
       "42501"
+    );
+    Ok(())
+  })
+}
+
+/// Builds a sibling core that shares the cluster but keeps its own ACL cache.
+fn sibling_core(
+  base: &EngineCtx<MockTiKvClient>,
+  cfg: &AnyDbConfig,
+) -> Result<Rc<EngineCtx<MockTiKvClient>>, String> {
+  base
+    .clone_core(cfg)
+    .map(Rc::new)
+    .map_err(|err| err.to_string())
+}
+
+/// Reloads one database so the next statement reads the committed ACL record.
+async fn reload(
+  engine: &EngineCtx<MockTiKvClient>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+) -> TestResult {
+  engine.mark_db_stale(tenant_id, db_id, 0, None);
+  engine
+    .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
+    .await
+    .map_err(|err| err.to_string())?;
+  Ok(())
+}
+
+#[test]
+fn concurrent_same_role_grants_compose_both_privileges() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let engine_a = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
+    let (tenant, db, ..) = engine_a
+      .seed(TENANT, "main_db", "admin", TimeoutCeiling::default())
+      .await
+      .map_err(|e| e.to_string())?;
+    let auth_a =
+      PgTenantAuth::new(Rc::clone(&engine_a), 0, Some(TENANT)).map_err(|e| e.to_string())?;
+    let mut admin_a = EmbedSqlSession::new(Rc::clone(&engine_a), login(&auth_a, "admin").await?);
+    exec_all(
+      &mut admin_a,
+      r#"
+      CREATE ROLE shared_r LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      GRANT CONNECT ON DATABASE main_db TO shared_r;
+      GRANT USAGE ON SCHEMA public TO shared_r;
+      CREATE TABLE share_t (id int8 PRIMARY KEY);
+      "#,
+    )
+    .await?;
+    let engine_b = sibling_core(&engine_a, &cfg)?;
+    let auth_b =
+      PgTenantAuth::new(Rc::clone(&engine_b), 0, Some(TENANT)).map_err(|e| e.to_string())?;
+    let mut admin_b = EmbedSqlSession::new(Rc::clone(&engine_b), login(&auth_b, "admin").await?);
+    // Every core keeps its own ACL cache, so the second statement plans from a
+    // bitmap that misses the first one. The persisted delta must compose with
+    // the committed record instead of replacing it.
+    let (left, right) = join(
+      exec_all(&mut admin_a, "GRANT SELECT ON share_t TO shared_r"),
+      exec_all(&mut admin_b, "GRANT INSERT ON share_t TO shared_r"),
+    )
+    .await;
+    left?;
+    right?;
+
+    reload(engine_a.as_ref(), tenant.tenant_id, db.db_id).await?;
+    let shared_id = login(&auth_a, "shared_r").await?;
+    let mut shared = EmbedSqlSession::new(Rc::clone(&engine_a), shared_id);
+    exec_all(&mut shared, "SELECT * FROM share_t").await?;
+    exec_all(&mut shared, "INSERT INTO share_t VALUES (1)").await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn concurrent_grant_and_revoke_keep_the_surviving_bits() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let engine_a = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
+    let (tenant, db, ..) = engine_a
+      .seed(TENANT, "main_db", "admin", TimeoutCeiling::default())
+      .await
+      .map_err(|e| e.to_string())?;
+    let auth_a =
+      PgTenantAuth::new(Rc::clone(&engine_a), 0, Some(TENANT)).map_err(|e| e.to_string())?;
+    let mut admin_a = EmbedSqlSession::new(Rc::clone(&engine_a), login(&auth_a, "admin").await?);
+    exec_all(
+      &mut admin_a,
+      r#"
+      CREATE ROLE rw_r LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      GRANT CONNECT ON DATABASE main_db TO rw_r;
+      GRANT USAGE ON SCHEMA public TO rw_r;
+      CREATE TABLE rw_t (id int8);
+      GRANT SELECT ON rw_t TO rw_r;
+      "#,
+    )
+    .await?;
+    let engine_b = sibling_core(&engine_a, &cfg)?;
+    let auth_b =
+      PgTenantAuth::new(Rc::clone(&engine_b), 0, Some(TENANT)).map_err(|e| e.to_string())?;
+    let mut admin_b = EmbedSqlSession::new(Rc::clone(&engine_b), login(&auth_b, "admin").await?);
+    let (left, right) = join(
+      exec_all(&mut admin_a, "GRANT INSERT ON rw_t TO rw_r"),
+      exec_all(&mut admin_b, "REVOKE SELECT ON rw_t FROM rw_r"),
+    )
+    .await;
+    left?;
+    right?;
+
+    reload(engine_a.as_ref(), tenant.tenant_id, db.db_id).await?;
+    let rw_id = login(&auth_a, "rw_r").await?;
+    let mut rw = EmbedSqlSession::new(Rc::clone(&engine_a), rw_id);
+    exec_all(&mut rw, "INSERT INTO rw_t VALUES (1)").await?;
+    assert_eq!(
+      exec_err(&mut rw, "SELECT * FROM rw_t").await?,
+      "42501",
+      "the revoked bit must stay revoked while the concurrent grant survives"
     );
     Ok(())
   })

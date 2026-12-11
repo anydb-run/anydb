@@ -1,6 +1,7 @@
 //! Table creation and partition-scheme registration.
 
 use anydb_kv::KvClient;
+use anydb_pg_err::SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
 
 use super::{
   context::{DdlCtx, enum_oid_of, node_list_part_li, resolve_create_schema},
@@ -10,7 +11,7 @@ use super::{
   },
   prelude::*,
 };
-use crate::engine::{TableAclGrant, TableAclPayload};
+use crate::engine::{TableAclGrant, TableAclUpdate};
 
 pub(super) async fn exec_create_table<B: KvClient>(
   ctx: &DdlCtx<'_, '_, B>,
@@ -185,11 +186,11 @@ pub(super) async fn exec_create_table<B: KvClient>(
   if let Some((base_name, col_id)) = identity_seq {
     // PostgreSQL never reuses an existing relation name for the backing
     // sequence: a same-named independent sequence forces a numeric suffix.
-    let seq_name = unique_sequence_name(engine, auth, schema_id, &base_name);
+    let seq_name = unique_sequence_name(engine, auth, schema_id, &base_name)?;
     let pg_oid = engine
       .alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
     let entry = SequenceEntry {
       meta: SequenceMeta {
         pg_oid,
@@ -202,6 +203,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
         cycle: false,
       },
       owned_by: Some((meta.table_id, col_id)),
+      binds_column_auto_id: true,
       current_val: 0,
       increment_by: 1,
       min_value: 1,
@@ -216,7 +218,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
       budget,
     )
     .await
-    .map_err(store_diag)?;
+    .map_err(engine_diag)?;
     engine
       .dir
       .borrow_mut()
@@ -494,34 +496,42 @@ pub(super) async fn create_partition_child<B: KvClient>(
   Ok(())
 }
 
-/// Finds a free sequence name in one schema, appending an increasing suffix.
+/// Finds a free relation name in one schema, appending an increasing suffix.
 ///
 /// The identity sequence must own its name exclusively, so an existing
-/// same-named sequence is never reused as an unowned default sequence.
+/// same-named sequence, table or view forces a numeric suffix instead of
+/// sharing a name that PostgreSQL would reject.
 fn unique_sequence_name<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
   base: &str,
-) -> String {
+) -> PgResult<String> {
   let dir = engine.dir.borrow();
-  if dir
-    .sequence_in(auth.tenant_id, auth.db_id, schema_id, base)
-    .is_none()
-  {
-    return base.to_owned();
-  }
-  let mut suffix = 1_u32;
-  loop {
-    let candidate = format!("{base}{suffix}");
-    if dir
-      .sequence_in(auth.tenant_id, auth.db_id, schema_id, &candidate)
+  let is_free = |name: &str| {
+    dir
+      .sequence_in(auth.tenant_id, auth.db_id, schema_id, name)
       .is_none()
-    {
-      return candidate;
-    }
-    suffix = suffix.saturating_add(1);
+      && dir
+        .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .is_none()
+      && dir
+        .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .is_none()
+  };
+  if is_free(base) {
+    return Ok(base.to_owned());
   }
+  for suffix in 1_u32..=u32::MAX {
+    let candidate = format!("{base}{suffix}");
+    if is_free(&candidate) {
+      return Ok(candidate);
+    }
+  }
+  Err(pg_error(
+    SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+    format!("no free sequence name for \"{base}\""),
+  ))
 }
 
 async fn apply_default_table_acl<B: KvClient>(
@@ -540,29 +550,21 @@ async fn apply_default_table_acl<B: KvClient>(
     return Ok(());
   }
   // One table ACL record carries every default grantee, so a CREATE TABLE with
-  // many matching defaults still commits one table ACL row.
-  let payload = {
-    let acl = engine.acl.borrow();
-    let grant_li = default_li
-      .iter()
-      .map(|&(grantee_id, bits)| {
-        let prev = acl.table_priv_bits(auth.tenant_id, auth.db_id, meta.table_id, grantee_id);
-        TableAclGrant {
-          role_id: grantee_id,
-          bits: prev | bits,
-        }
-      })
-      .collect();
-    TableAclPayload {
-      table_id: meta.table_id,
-      grant_li,
-    }
-  };
+  // many matching defaults still commits one table ACL row. A fresh table has
+  // no previous record, so the defaults replace the whole one.
+  let grant_li = default_li
+    .iter()
+    .map(|&(grantee_id, bits)| TableAclGrant {
+      role_id: grantee_id,
+      bits,
+    })
+    .collect();
   catalog_store::persist_table_acl(
     &engine.catalog,
     auth.tenant_id,
     auth.db_id,
-    &payload,
+    meta.table_id,
+    TableAclUpdate::Full(grant_li),
     budget,
   )
   .await

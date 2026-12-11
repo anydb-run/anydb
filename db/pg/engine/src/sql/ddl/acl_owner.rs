@@ -1,7 +1,7 @@
 //! `GRANT` / `REVOKE` DDL dispatch and shared identity helpers, plus the
 //! re-exports of role-wide `REASSIGN OWNED` / `DROP OWNED` helpers.
 
-use anydb_base::{EngineKind, TableId};
+use anydb_base::{DatabaseId, EngineKind, TableId, TenantId};
 use anydb_kv::KvClient;
 use anydb_parser::{GrantObject, GrantStmt};
 use anydb_tenant::RoleMember;
@@ -16,7 +16,7 @@ use super::{
   parse_util::node_name,
   prelude::*,
 };
-use crate::engine::{PUBLIC_ROLE_ID, TableAclGrant, TableAclPayload};
+use crate::engine::{PUBLIC_ROLE_ID, PgAclState, TableAclDelta, TableAclGrant, TableAclUpdate};
 
 /// Executes `GRANT` or `REVOKE` statements for role memberships, database
 /// `CONNECT` scope, schemas, tables, sequences, and routines.
@@ -168,47 +168,63 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
       for table_id in target_table_li {
         // One table ACL record holds every grantee, so the whole statement
         // commits as a single CAS instead of one read-modify-write per grantee.
-        let payload = {
-          let acl = engine.acl.borrow();
-          let grant_li = grantee_id_li
-            .iter()
-            .map(|&grantee_id| {
-              let prev_bits = acl.table_priv_bits(auth.tenant_id, auth.db_id, table_id, grantee_id);
-              let bits = if grant.revoke {
-                prev_bits & !priv_bits
-              } else {
-                prev_bits | priv_bits
-              };
-              TableAclGrant {
-                role_id: grantee_id,
-                bits,
-              }
-            })
-            .collect();
-          TableAclPayload { table_id, grant_li }
-        };
-        catalog_store::persist_table_acl(
+        // The delta composes with the latest committed bitmap, so a concurrent
+        // statement of another session or node never overwrites this one.
+        let delta_li = grantee_id_li
+          .iter()
+          .map(|&role_id| TableAclDelta {
+            role_id,
+            grant_bits: if grant.revoke { 0 } else { priv_bits },
+            revoke_bits: if grant.revoke { priv_bits } else { 0 },
+          })
+          .collect();
+        let merged_li = catalog_store::persist_table_acl(
           &engine.catalog,
           auth.tenant_id,
           auth.db_id,
-          &payload,
+          table_id,
+          TableAclUpdate::DeltaList(delta_li),
           budget,
         )
         .await
         .map_err(engine_diag)?;
         let mut acl = engine.acl.borrow_mut();
-        for &grantee_id in &grantee_id_li {
-          if grant.revoke {
-            acl.revoke_table_priv(auth.tenant_id, auth.db_id, table_id, grantee_id, priv_bits);
-          } else {
-            acl.grant_table_priv(auth.tenant_id, auth.db_id, table_id, grantee_id, priv_bits);
-          }
-        }
+        sync_table_acl(&mut acl, auth.tenant_id, auth.db_id, table_id, &merged_li);
       }
     }
   }
   engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
   Ok(tag)
+}
+
+/// Rewrites the local ACL cache of one table to the committed record.
+///
+/// The committed bitmap is authoritative: a grantee removed by a concurrent
+/// statement on another core disappears locally, and every surviving grantee
+/// keeps exactly the bits the record stores.
+fn sync_table_acl(
+  acl: &mut PgAclState,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  table_id: TableId,
+  merged_li: &[TableAclGrant],
+) {
+  for (role_id, _) in acl.table_acl_entry_li(tenant_id, db_id, table_id) {
+    if merged_li.iter().all(|grant| grant.role_id != role_id) {
+      acl.revoke_table_priv(tenant_id, db_id, table_id, role_id, u16::MAX);
+    }
+  }
+  for grant in merged_li {
+    let local_bits = acl.table_priv_bits(tenant_id, db_id, table_id, grant.role_id);
+    let missing = grant.bits & !local_bits;
+    let stale = local_bits & !grant.bits;
+    if missing != 0 {
+      acl.grant_table_priv(tenant_id, db_id, table_id, grant.role_id, missing);
+    }
+    if stale != 0 {
+      acl.revoke_table_priv(tenant_id, db_id, table_id, grant.role_id, stale);
+    }
+  }
 }
 
 fn resolve_grant_target_table_li<B: KvClient>(

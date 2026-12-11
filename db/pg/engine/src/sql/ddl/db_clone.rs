@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
   engine::{
-    DefaultAclKey, DefaultAclPayload, SequenceEntry, TableAclGrant, TableAclPayload,
+    DefaultAclKey, DefaultAclPayload, SequenceEntry, TableAclGrant, TableAclUpdate,
     auto_id_key_for_column,
   },
   sql::exec_bridge::row_handle_for_insert,
@@ -108,28 +108,22 @@ async fn clone_acl_state<B: KvClient>(
     if entry_li.is_empty() {
       continue;
     }
-    // The cloned table owns one ACL record, so every copied grantee commits
-    // through a single write instead of one CAS per role.
-    let payload = {
-      let acl = engine.acl.borrow();
-      let grant_li = entry_li
-        .iter()
-        .map(|&(role_id, bits)| {
-          let prev = acl.table_priv_bits(tenant_id, dst_db_id, new_id, role_id);
-          TableAclGrant {
-            role_id,
-            bits: prev | bits,
-          }
-        })
-        .collect();
-      TableAclPayload {
-        table_id: new_id,
-        grant_li,
-      }
-    };
-    catalog_store::persist_table_acl(&engine.catalog, tenant_id, dst_db_id, &payload, budget)
-      .await
-      .map_err(engine_diag)?;
+    // The cloned table owns one fresh ACL record, so every copied grantee
+    // commits through a single replacing write instead of one CAS per role.
+    let grant_li = entry_li
+      .iter()
+      .map(|&(role_id, bits)| TableAclGrant { role_id, bits })
+      .collect();
+    catalog_store::persist_table_acl(
+      &engine.catalog,
+      tenant_id,
+      dst_db_id,
+      new_id,
+      TableAclUpdate::Full(grant_li),
+      budget,
+    )
+    .await
+    .map_err(engine_diag)?;
     let mut acl = engine.acl.borrow_mut();
     for (role_id, bits) in entry_li {
       acl.grant_table_priv(tenant_id, dst_db_id, new_id, role_id, bits);
@@ -310,14 +304,16 @@ async fn clone_sequence_li<B: KvClient>(
 /// Resolves the distributed key of one cloned sequence from its stored owner.
 ///
 /// The destination sequence is not resident yet, so the caller relies on the
-/// persisted ownership and the already cloned table instead of a lookup.
+/// persisted binding and the already cloned table instead of a lookup. Only a
+/// sequence created for a `SERIAL`/identity column shares the column key; an
+/// `OWNED BY` association alone keeps the independent `(0, pg_oid)` key.
 fn cloned_sequence_key<B: KvClient>(
   engine: &EngineCtx<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   entry: &SequenceEntry,
 ) -> PgResult<(AutoIdKey, AutoIdKind)> {
-  let Some((table_id, col_id)) = entry.owned_by else {
+  let Some((table_id, col_id)) = entry.owned_by.filter(|_| entry.binds_column_auto_id) else {
     let key = AutoIdKey::column(tenant_id.get(), db_id.get(), 0, entry.meta.pg_oid.get())
       .map_err(|err| engine_diag(err.into()))?;
     return Ok((key, AutoIdKind::Int8));
@@ -432,7 +428,7 @@ async fn clone_table_li<B: KvClient>(
       let index_oid = engine
         .alloc_oid(tenant_id, dst_db_id, budget)
         .await
-        .map_err(store_diag)?;
+        .map_err(engine_diag)?;
       index.pg_oid = index_oid;
       index.index_id = IndexId::new(u64::from(index_oid));
       index_li.push(index);
@@ -458,14 +454,14 @@ async fn clone_table_li<B: KvClient>(
         budget,
       )
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
     id_map.insert(embed.meta.table_id, dst_meta.table_id);
 
     copy_table_rows(engine, &mut txn, &embed.meta, &dst_meta, budget).await?;
 
     if let Some(col_id) = embed.identity_col {
-      let (src_key, _) = auto_id_key_for_column(&embed.meta, col_id).map_err(store_diag)?;
-      let (dst_key, kind) = auto_id_key_for_column(&dst_meta, col_id).map_err(store_diag)?;
+      let (src_key, _) = auto_id_key_for_column(&embed.meta, col_id).map_err(engine_diag)?;
+      let (dst_key, kind) = auto_id_key_for_column(&dst_meta, col_id).map_err(engine_diag)?;
       if let Some(wm) = read_autoid_watermark(engine, src_key, budget).await?
         && wm > 0
       {
@@ -473,7 +469,7 @@ async fn clone_table_li<B: KvClient>(
           .auto_id
           .force_rebase_budget(dst_key, kind, wm, budget)
           .await
-          .map_err(store_diag)?;
+          .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
       }
     }
 
@@ -491,7 +487,10 @@ async fn clone_table_li<B: KvClient>(
       },
     );
   }
-  txn.commit().await.map_err(store_diag)?;
+  txn
+    .commit()
+    .await
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   Ok(id_map)
 }
 
@@ -510,7 +509,7 @@ async fn clone_table_policy_li<B: KvClient>(
       engine
         .alloc_oid(tenant_id, dst_db_id, budget)
         .await
-        .map_err(store_diag)?,
+        .map_err(engine_diag)?,
     );
     let mut cloned = meta.clone();
     cloned.table_id = dst_meta.table_id;
@@ -539,7 +538,7 @@ async fn clone_table_policy_li<B: KvClient>(
       budget,
     )
     .await
-    .map_err(store_diag)?;
+    .map_err(engine_diag)?;
     engine
       .tier2
       .record_policy_id(dst_meta.table_id.get(), cloned.name.as_str(), policy_id);
@@ -556,18 +555,20 @@ async fn copy_table_rows<B: KvClient>(
   dst_meta: &TableMeta,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let src_store = TableStore::new(src_meta.clone(), handle_col(src_meta)).map_err(store_diag)?;
-  let dst_store = TableStore::new(dst_meta.clone(), handle_col(dst_meta)).map_err(store_diag)?;
+  let src_store = TableStore::new(src_meta.clone(), handle_col(src_meta))
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+  let dst_store = TableStore::new(dst_meta.clone(), handle_col(dst_meta))
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   let projection = src_store.full_projection();
   let pair_li = src_store
     .scan(txn, None, None, SCAN_LIMIT, &projection)
     .await
-    .map_err(store_diag)?;
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   for (_, value_li) in pair_li {
     let handle = row_handle_for_insert(engine, dst_meta, &value_li, budget).await?;
     dst_store
       .insert(txn, &handle, &value_li)
-      .map_err(store_diag)?;
+      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   }
   Ok(())
 }
@@ -578,7 +579,7 @@ async fn open_ephemeral_txn<B: KvClient>(
 ) -> PgResult<SqlTxn<B>> {
   let mut txn = SqlTxn::begin(engine.backend.clone(), cfg)
     .await
-    .map_err(store_diag)?;
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   engine.attach_schema_validator(&mut txn);
   Ok(txn)
 }
@@ -601,14 +602,14 @@ async fn clone_view_li<B: KvClient>(
     entry.meta.view_id = engine
       .alloc_view_id(tenant_id, dst_db_id, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
     entry.backing_table = entry
       .backing_table
       .and_then(|old_id| table_map.get(&old_id).copied());
     entry.refresh_fence = None;
     catalog_store::persist_view_row(&engine.catalog, tenant_id, dst_db_id, &entry, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
     engine
       .dir
       .borrow_mut()
@@ -710,7 +711,7 @@ pub(super) async fn resolve_database_id<B: KvClient>(
   engine
     .ensure_tenant_dbs_loaded(tenant_id, budget)
     .await
-    .map_err(store_diag)?;
+    .map_err(engine_diag)?;
   Ok(engine.dir.borrow().database(tenant_id, name))
 }
 
@@ -723,10 +724,10 @@ pub(super) async fn resolve_role_by_name<B: KvClient>(
 ) -> PgResult<anydb_tenant::TenantRole> {
   engine
     .tenant_store()
-    .map_err(store_diag)?
+    .map_err(engine_diag)?
     .get_role_by_name(tenant_id, EngineKind::Pg, name, budget)
     .await
-    .map_err(store_diag)?
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
     .ok_or_else(|| {
       PgDiag::new(
         SQLSTATE_UNDEFINED_OBJECT,
