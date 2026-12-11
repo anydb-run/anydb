@@ -87,7 +87,7 @@ pub use runtime_filter::{
 pub use scan::{
   IndexLookUpExec, PointGetExec, SampleMethod, ScanExec, SysScanExec, SysScanHandle,
   SysScanRegistry, TableRangeLi, TableSampleExec, TableSampleExecutor, TableScanExec, TiKvDagExec,
-  datum_to_i64, decode_response, decode_response_with_default, encode_pk_col_bytes,
+  copr_chunk_of, datum_to_i64, decode_response, decode_response_with_default, encode_pk_col_bytes,
   encode_pk_handle_for_col_li, encode_pk_handle_ordered, pk_col_li, pk_handle_of_value,
   project_row,
 };

@@ -432,19 +432,19 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
       let col_ty = self
         .portal_buffer
         .as_ref()
-        .map_or_else(Vec::new, |buffer| buffer.col_ty.clone());
+        .map_or_else(Vec::new, |buffer| buffer.col_ty().to_vec());
       return Ok((DataChunk::new(col_ty), true));
     }
     let remaining = max_row.saturating_sub(self.emitted_row);
     if chunk.row_len() > remaining {
-      let head = chunk.split_off_front(remaining).ok().flatten();
+      let head = chunk.split_off_front(remaining)?;
       self.portal_buffer = Some(chunk);
       self.emitted_row = self.emitted_row.saturating_add(remaining);
       self.suspended = true;
       let col_ty = self
         .portal_buffer
         .as_ref()
-        .map_or_else(Vec::new, |buffer| buffer.col_ty.clone());
+        .map_or_else(Vec::new, |buffer| buffer.col_ty().to_vec());
       return Ok((head.unwrap_or_else(|| DataChunk::new(col_ty)), true));
     }
     self.emitted_row = self.emitted_row.saturating_add(chunk.row_len());

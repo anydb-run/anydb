@@ -4,16 +4,16 @@
 //! contiguous native array and variable-width values in one byte buffer with a
 //! `u32` offset array, so a whole lane is cache-resident and the per-scalar
 //! tagged-enum overhead disappears. Nulls live in a compact bitmap per column.
-//! A batch carries an active [`SelVec`] over its physical rows, letting a
-//! filter mask a batch without copying column data.
+//! A batch carries an optional sparse selection over its physical rows, letting
+//! a filter mask a batch without copying column data.
 //!
 //! The layout mirrors `anydb_base::ColumnChunk`; its constructor is crate
 //! private, so the executor owns the equivalent buffer here while reusing the
-//! shared [`SelVec`] selection and [`Datum`] scalar representation.
+//! shared [`Datum`] scalar representation.
 
-use core::mem::take;
+use core::mem::{size_of, take};
 
-use anydb_base::{Datum, OwnedDatum, SelVec, SqlType};
+use anydb_base::{Datum, OwnedDatum, SqlType};
 
 use crate::error::{Error, Result};
 
@@ -65,21 +65,19 @@ pub(crate) fn take_row_slice(
 
 /// One columnar batch bound by [`DEFAULT_CHUNK_ROW_CNT`].
 ///
-/// Physical column buffers are indexed through the active [`SelVec`], so a
+/// Physical column buffers are indexed through the active selection, so a
 /// filter only rewrites the selection and leaves every value lane untouched.
 /// `row_len` reports the number of selected rows.
 #[derive(Debug, Clone, Default)]
 pub struct DataChunk {
   /// Declared output types, one per column.
-  pub col_ty: Vec<SqlType>,
+  col_ty: Vec<SqlType>,
   /// One typed lane per column.
   col_li: Vec<ColumnVec>,
   /// Physical rows stored in every lane.
   row_cnt: usize,
-  /// Active selection over the physical rows.
-  sel: SelVec,
-  /// Materialized physical indices of the active selection.
-  sel_row_li: Vec<u32>,
+  /// Physical indices of the active sparse selection; `None` selects every row.
+  sel_row_li: Option<Vec<u32>>,
 }
 
 impl DataChunk {
@@ -90,8 +88,22 @@ impl DataChunk {
       col_ty,
       col_li,
       row_cnt: 0,
-      sel: SelVec::All,
-      sel_row_li: Vec::new(),
+      sel_row_li: None,
+    }
+  }
+
+  /// Creates an empty batch whose lanes reserve `row_cnt` slots each.
+  pub(crate) fn with_lane_capacity(col_ty: Vec<SqlType>, row_cnt: usize) -> Self {
+    let col_li = col_ty
+      .iter()
+      .copied()
+      .map(|ty| ColumnVec::with_capacity(ty, row_cnt))
+      .collect();
+    Self {
+      col_ty,
+      col_li,
+      row_cnt: 0,
+      sel_row_li: None,
     }
   }
 
@@ -106,8 +118,7 @@ impl DataChunk {
       col_ty,
       col_li: Vec::new(),
       row_cnt,
-      sel: SelVec::All,
-      sel_row_li: Vec::new(),
+      sel_row_li: None,
     })
   }
 
@@ -142,12 +153,35 @@ impl DataChunk {
     Ok(chunk)
   }
 
+  /// Declared output types, one per column.
+  #[inline]
+  pub fn col_ty(&self) -> &[SqlType] {
+    &self.col_ty
+  }
+
+  /// Replaces the declared schema after checking every lane keeps its type.
+  pub fn set_col_ty(&mut self, col_ty: Vec<SqlType>) -> Result<()> {
+    if col_ty.len() != self.col_li.len() {
+      return Err(Error::RowWidth);
+    }
+    if self
+      .col_li
+      .iter()
+      .zip(&col_ty)
+      .any(|(lane, ty)| lane.ty() != *ty)
+    {
+      return Err(Error::Invalid("chunk column type does not match its lane"));
+    }
+    self.col_ty = col_ty;
+    Ok(())
+  }
+
   /// Number of selected rows.
   #[inline]
   pub fn row_len(&self) -> usize {
-    match self.sel {
-      SelVec::All => self.row_cnt,
-      SelVec::Mask(_) => self.sel_row_li.len(),
+    match &self.sel_row_li {
+      None => self.row_cnt,
+      Some(row_li) => row_li.len(),
     }
   }
 
@@ -166,9 +200,9 @@ impl DataChunk {
   /// Physical row behind one selected row.
   #[inline]
   fn physical_row(&self, row: usize) -> Option<usize> {
-    match self.sel {
-      SelVec::All => (row < self.row_cnt).then_some(row),
-      SelVec::Mask(_) => self.sel_row_li.get(row).map(|value| *value as usize),
+    match &self.sel_row_li {
+      None => (row < self.row_cnt).then_some(row),
+      Some(row_li) => row_li.get(row).map(|index| *index as usize),
     }
   }
 
@@ -208,14 +242,22 @@ impl DataChunk {
   }
 
   /// Gathers the selected rows at `row_li` into a new batch.
+  ///
+  /// Every index is validated before any lane is written, so a zero-width
+  /// projection cannot fabricate rows from out-of-range indices.
   pub fn select(&self, row_li: &[usize]) -> Result<Self> {
+    let mut physical_li = Vec::with_capacity(row_li.len());
+    for &row in row_li {
+      physical_li.push(
+        self
+          .physical_row(row)
+          .ok_or(Error::Invalid("chunk select index is out of range"))?,
+      );
+    }
     let mut out = Self::new(self.col_ty.clone());
     for (col, lane) in self.col_li.iter().enumerate() {
       let target = out.col_li.get_mut(col).ok_or(Error::RowWidth)?;
-      for &row in row_li {
-        let physical = self
-          .physical_row(row)
-          .ok_or(Error::Invalid("chunk select index is out of range"))?;
+      for &physical in &physical_li {
         let value = lane
           .datum(physical)
           .ok_or(Error::Invalid("chunk select index is out of range"))?;
@@ -235,50 +277,53 @@ impl DataChunk {
     if mask.len().saturating_mul(WORD_BIT) < row_cnt {
       return Err(Error::Invalid("selection mask is shorter than the batch"));
     }
-    let mut selected = Vec::new();
+    let mut selected_li = Vec::new();
     for row in 0..row_cnt {
       let word = mask.get(row / WORD_BIT).copied().unwrap_or(0);
-      if word & (1_u64 << (row % WORD_BIT)) != 0
-        && let Some(physical) = self.physical_row(row)
-      {
-        selected.push(physical as u32);
+      if word & (1_u64 << (row % WORD_BIT)) != 0 {
+        let physical = self
+          .physical_row(row)
+          .ok_or(Error::Invalid("selection row is out of range"))?;
+        selected_li.push(u32::try_from(physical).map_err(|_| Error::ChunkOverflow)?);
       }
     }
-    self.apply_selected(selected);
+    self.apply_selected(selected_li);
     Ok(())
   }
 
   /// Installs an already resolved physical selection.
-  fn apply_selected(&mut self, selected: Vec<u32>) {
-    if selected.len() == self.row_cnt {
-      self.sel = SelVec::All;
-      self.sel_row_li = Vec::new();
-      return;
+  fn apply_selected(&mut self, selected_li: Vec<u32>) {
+    if selected_li.len() == self.row_cnt {
+      self.sel_row_li = None;
+    } else {
+      self.sel_row_li = Some(selected_li);
     }
-    let mut mask = vec![0u64; self.row_cnt.div_ceil(WORD_BIT)];
-    for &row in &selected {
-      let index = row as usize;
-      if let Some(word) = mask.get_mut(index / WORD_BIT) {
-        *word |= 1_u64 << (index % WORD_BIT);
-      }
-    }
-    self.sel = SelVec::Mask(mask);
-    self.sel_row_li = selected;
   }
 
   /// Appends every selected row of `other` after the current rows.
   ///
-  /// The current selection is materialized first so an appended row can never
-  /// fall outside the active selection.
+  /// A sparse current batch keeps its selection and admits every appended
+  /// physical row, so an appended row can never fall outside the selection.
   pub fn append(&mut self, other: &Self) -> Result<()> {
-    if self.col_ty.len() != other.col_ty.len() {
+    if self.col_li.len() != other.col_li.len() {
       return Err(Error::RowWidth);
     }
-    if !self.sel.is_all() {
-      let row_li: Vec<usize> = (0..self.row_len()).collect();
-      *self = self.select(&row_li)?;
-    }
     let row_cnt = other.row_len();
+    let base = self.row_cnt;
+    let mut appended_index_li = Vec::new();
+    if self.sel_row_li.is_some() {
+      appended_index_li.reserve(row_cnt);
+      for row in base..base.saturating_add(row_cnt) {
+        appended_index_li.push(u32::try_from(row).map_err(|_| Error::ChunkOverflow)?);
+      }
+    }
+    for (target, lane) in self.col_li.iter().zip(&other.col_li) {
+      for row in 0..row_cnt {
+        let physical = other.physical_row(row).ok_or(Error::RowWidth)?;
+        let value = lane.datum(physical).ok_or(Error::RowWidth)?;
+        target.check_push(value)?;
+      }
+    }
     for (target, lane) in self.col_li.iter_mut().zip(&other.col_li) {
       for row in 0..row_cnt {
         let physical = other.physical_row(row).ok_or(Error::RowWidth)?;
@@ -286,16 +331,24 @@ impl DataChunk {
         target.push_datum(value)?;
       }
     }
-    self.row_cnt = self.row_cnt.saturating_add(row_cnt);
+    if let Some(row_li) = self.sel_row_li.as_mut() {
+      row_li.extend_from_slice(&appended_index_li);
+    }
+    self.row_cnt = base.saturating_add(row_cnt);
     Ok(())
   }
 
   /// Appends one all-null row.
-  pub fn push_null_row(&mut self) {
-    for lane in &mut self.col_li {
-      lane.push_null();
+  pub fn push_null_row(&mut self) -> Result<()> {
+    let new_index = self.next_selected_index()?;
+    for lane in &self.col_li {
+      lane.check_push(Datum::Null)?;
     }
-    self.row_cnt = self.row_cnt.saturating_add(1);
+    for lane in &mut self.col_li {
+      lane.push_null()?;
+    }
+    self.commit_appended_row(new_index);
+    Ok(())
   }
 
   /// Appends one owning row without an intermediate width check per column.
@@ -303,10 +356,14 @@ impl DataChunk {
     if value_li.len() != self.col_li.len() {
       return Err(Error::RowWidth);
     }
+    let new_index = self.next_selected_index()?;
+    for (lane, value) in self.col_li.iter().zip(value_li) {
+      lane.check_push(value.as_datum())?;
+    }
     for (lane, value) in self.col_li.iter_mut().zip(value_li) {
       lane.push_datum(value.as_datum())?;
     }
-    self.row_cnt = self.row_cnt.saturating_add(1);
+    self.commit_appended_row(new_index);
     Ok(())
   }
 
@@ -315,11 +372,51 @@ impl DataChunk {
     if row.len() != self.col_li.len() {
       return Err(Error::RowWidth);
     }
-    for (lane, value) in self.col_li.iter_mut().zip(row) {
+    let new_index = self.next_selected_index()?;
+    for (lane, value) in self.col_li.iter().zip(&row) {
+      lane.check_push(value.as_datum())?;
+    }
+    for (lane, value) in self.col_li.iter_mut().zip(&row) {
       lane.push_datum(value.as_datum())?;
     }
-    self.row_cnt = self.row_cnt.saturating_add(1);
+    self.commit_appended_row(new_index);
     Ok(())
+  }
+
+  /// Appends one projected cell while filling a newly allocated batch.
+  pub(crate) fn push_cell(&mut self, col: usize, value: Datum<'_>) -> Result<()> {
+    self
+      .col_li
+      .get_mut(col)
+      .ok_or(Error::RowWidth)?
+      .push_datum(value)
+  }
+
+  /// Publishes the physical row count of a batch filled through [`Self::push_cell`].
+  pub(crate) fn finish_row_cnt(&mut self, row_cnt: usize) {
+    self.row_cnt = row_cnt;
+    self.sel_row_li = None;
+  }
+
+  /// Physical index a sparse selection must admit for the next appended row.
+  fn next_selected_index(&self) -> Result<Option<u32>> {
+    if self.sel_row_li.is_some() {
+      Ok(Some(
+        u32::try_from(self.row_cnt).map_err(|_| Error::ChunkOverflow)?,
+      ))
+    } else {
+      Ok(None)
+    }
+  }
+
+  /// Commits one appended physical row and its sparse-selection index.
+  fn commit_appended_row(&mut self, new_index: Option<u32>) {
+    if let Some(index) = new_index
+      && let Some(row_li) = self.sel_row_li.as_mut()
+    {
+      row_li.push(index);
+    }
+    self.row_cnt = self.row_cnt.saturating_add(1);
   }
 
   /// Replaces the schema of an empty batch.
@@ -331,8 +428,7 @@ impl DataChunk {
     }
     self.col_li = col_ty.iter().copied().map(ColumnVec::new).collect();
     self.row_cnt = 0;
-    self.sel = SelVec::All;
-    self.sel_row_li.clear();
+    self.sel_row_li = None;
     self.col_ty = col_ty;
     Ok(())
   }
@@ -340,23 +436,24 @@ impl DataChunk {
   /// Keeps only rows for which `keep` returns true, preserving order.
   pub fn retain<F: FnMut(usize, &[OwnedDatum]) -> bool>(&mut self, mut keep: F) -> Result<()> {
     let row_cnt = self.row_len();
-    let col_len = self.col_li.len();
-    let mut mask = vec![0u64; row_cnt.div_ceil(WORD_BIT)];
-    let mut value_li = vec![OwnedDatum::Null; col_len];
+    let mut value_li = vec![OwnedDatum::Null; self.col_li.len()];
+    let mut selected_li = Vec::new();
     for row in 0..row_cnt {
       self.fill_row(row, &mut value_li);
-      if keep(row, &value_li)
-        && let Some(word) = mask.get_mut(row / WORD_BIT)
-      {
-        *word |= 1_u64 << (row % WORD_BIT);
+      if keep(row, &value_li) {
+        let physical = self
+          .physical_row(row)
+          .ok_or(Error::Invalid("chunk retain index is out of range"))?;
+        selected_li.push(u32::try_from(physical).map_err(|_| Error::ChunkOverflow)?);
       }
     }
-    self.select_mask(&mask)
+    self.apply_selected(selected_li);
+    Ok(())
   }
 
   /// Truncates the batch to `row_len` selected rows.
   pub fn truncate(&mut self, row_len: usize) {
-    if let SelVec::All = self.sel {
+    if self.sel_row_li.is_none() {
       let target = row_len.min(self.row_cnt);
       for lane in &mut self.col_li {
         lane.truncate(target);
@@ -364,9 +461,16 @@ impl DataChunk {
       self.row_cnt = target;
       return;
     }
-    self.sel_row_li.truncate(row_len);
-    let selected = self.sel_row_li.clone();
-    self.apply_selected(selected);
+    if let Some(row_li) = self.sel_row_li.as_mut() {
+      row_li.truncate(row_len);
+    }
+    if self
+      .sel_row_li
+      .as_ref()
+      .is_some_and(|row_li| row_li.len() == self.row_cnt)
+    {
+      self.sel_row_li = None;
+    }
   }
 
   /// Splits off at most `row_cnt` leading selected rows into a new batch.
@@ -377,9 +481,9 @@ impl DataChunk {
     }
     let take_cnt = row_cnt.min(live);
     let mut head = Self::new(self.col_ty.clone());
-    if let SelVec::All = self.sel {
+    if self.sel_row_li.is_none() {
       for (target, lane) in head.col_li.iter_mut().zip(&mut self.col_li) {
-        *target = lane.split_off_front(take_cnt);
+        *target = lane.split_off_front(take_cnt)?;
       }
       head.row_cnt = take_cnt;
       self.row_cnt -= take_cnt;
@@ -394,10 +498,56 @@ impl DataChunk {
       }
     }
     head.row_cnt = take_cnt;
-    self.sel_row_li.drain(..take_cnt);
-    let selected = self.sel_row_li.clone();
-    self.apply_selected(selected);
+    if let Some(row_li) = self.sel_row_li.as_mut() {
+      row_li.drain(..take_cnt);
+    }
+    if self
+      .sel_row_li
+      .as_ref()
+      .is_some_and(|row_li| row_li.len() == self.row_cnt)
+    {
+      self.sel_row_li = None;
+    }
     Ok(Some(head))
+  }
+
+  /// Bytes retained by the column lanes and the sparse selection.
+  pub fn byte_len(&self) -> usize {
+    self
+      .col_li
+      .iter()
+      .map(ColumnVec::byte_len)
+      .fold(0usize, usize::saturating_add)
+      .saturating_add(
+        self
+          .sel_row_li
+          .as_ref()
+          .map_or(0, |row_li| row_li.len().saturating_mul(size_of::<u32>())),
+      )
+  }
+
+  /// Borrows the contiguous `int8` values of one physical column.
+  #[inline]
+  pub fn i64_lane(&self, col: usize) -> Option<&[i64]> {
+    self.col_li.get(col)?.i64_lane()
+  }
+
+  /// Borrows the byte payload of one physical variable-width column.
+  #[inline]
+  pub fn byte_buf(&self, col: usize) -> Option<&[u8]> {
+    self.col_li.get(col)?.byte_buf()
+  }
+
+  /// Borrows the offset table of one physical variable-width column.
+  #[inline]
+  pub fn byte_off_li(&self, col: usize) -> Option<&[u32]> {
+    self.col_li.get(col)?.byte_off_li()
+  }
+
+  /// Borrows the null bitmap words of one physical column.
+  #[inline]
+  pub fn null_word_li(&self, col: usize) -> Option<&[u64]> {
+    self.col_li.get(col)?.null_word_li()
   }
 }
 

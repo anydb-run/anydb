@@ -288,7 +288,7 @@ impl SingleRowExec {
     }
     self.emitted = true;
     let mut chunk = DataChunk::new(self.out_ty.clone());
-    chunk.push_null_row();
+    chunk.push_null_row()?;
     Ok(Some(chunk))
   }
 
@@ -495,7 +495,7 @@ impl<B: KvClient> FilterExec<B> {
         // The predicate only narrows the selection, so no column is copied.
         let mut out = chunk;
         out.select_mask(&mask)?;
-        out.col_ty = self.out_ty.clone();
+        out.set_col_ty(self.out_ty.clone())?;
         return Ok(Some(out));
       }
     }

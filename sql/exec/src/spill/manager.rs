@@ -200,7 +200,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
     ctx: &mut ExecContext<E, P, B>,
   ) -> Result<u64> {
     ctx.checkpoint().await?;
-    let col_ty = &chunk.col_ty;
+    let col_ty = chunk.col_ty();
     let (filter_raw, filter_tag) = match &filter_kind {
       RunFilterKind::None => (None, 0),
       RunFilterKind::Hash { key_col, ty } => {
@@ -208,12 +208,13 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
           (None, 0)
         } else {
           // Read the key column straight from the columnar batch.
-          let key_li: Vec<OwnedDatum> = (0..chunk.row_len())
-            .map(|row| chunk.owned(row, *key_col).unwrap_or(OwnedDatum::Null))
-            .collect();
-          RuntimeFilter::build(&key_li, *ty, true)?
-            .to_blob()
-            .map_or((None, 0), |blob| (Some(blob), 1))
+          RuntimeFilter::build_datum(
+            (0..chunk.row_len()).map(|row| chunk.datum(row, *key_col).unwrap_or(Datum::Null)),
+            *ty,
+            true,
+          )?
+          .to_blob()
+          .map_or((None, 0), |blob| (Some(blob), 1))
         }
       }
       RunFilterKind::Sorted { key_col_li } => {
@@ -396,8 +397,8 @@ impl<D: SpillDevice + 'static> Drop for SpillManager<D> {
 fn sorted_key_at(chunk: &DataChunk, row: usize, key_col_li: &[usize]) -> Result<Vec<u8>> {
   let mut out = Vec::new();
   for col in key_col_li {
-    let value = chunk.owned(row, *col).unwrap_or(OwnedDatum::Null);
-    let key = key_datum(&value);
+    let value = chunk.datum(row, *col).unwrap_or(Datum::Null);
+    let key = key_datum(value);
     encode_key_li(&[key], &mut out).map_err(|_| Error::CorruptSpill("key encoding failed"))?;
   }
   Ok(out)
@@ -408,30 +409,30 @@ pub fn sorted_key(row: &[OwnedDatum], key_col_li: &[usize]) -> Result<Vec<u8>> {
   let mut out = Vec::new();
   for col in key_col_li {
     let value = row.get(*col).unwrap_or(&OwnedDatum::Null);
-    let key = key_datum(value);
+    let key = key_datum(value.as_datum());
     encode_key_li(&[key], &mut out).map_err(|_| Error::CorruptSpill("key encoding failed"))?;
   }
   Ok(out)
 }
 
-fn key_datum(value: &OwnedDatum) -> KeyDatum<'_> {
+fn key_datum(value: Datum<'_>) -> KeyDatum<'_> {
   match value {
-    OwnedDatum::Null => KeyDatum::Null,
-    OwnedDatum::Int1(v) => KeyDatum::Int(i64::from(*v)),
-    OwnedDatum::Int2(v) => KeyDatum::Int(i64::from(*v)),
-    OwnedDatum::Int4(v) => KeyDatum::Int(i64::from(*v)),
-    OwnedDatum::Int8(v) => KeyDatum::Int(*v),
-    OwnedDatum::Uint1(v) => KeyDatum::Uint(u64::from(*v)),
-    OwnedDatum::Uint2(v) => KeyDatum::Uint(u64::from(*v)),
-    OwnedDatum::Uint4(v) => KeyDatum::Uint(u64::from(*v)),
-    OwnedDatum::Uint8(v) => KeyDatum::Uint(*v),
-    OwnedDatum::Float4(v) => KeyDatum::Float(f64::from(*v)),
-    OwnedDatum::Float8(v) => KeyDatum::Float(*v),
-    OwnedDatum::Bool(v) => KeyDatum::Int(i64::from(*v)),
-    OwnedDatum::Text(v) => KeyDatum::Bytea(Cow::Borrowed(v.as_bytes())),
-    OwnedDatum::Bytea(v) => KeyDatum::Bytea(Cow::Borrowed(v)),
+    Datum::Null => KeyDatum::Null,
+    Datum::Int1(v) => KeyDatum::Int(i64::from(v)),
+    Datum::Int2(v) => KeyDatum::Int(i64::from(v)),
+    Datum::Int4(v) => KeyDatum::Int(i64::from(v)),
+    Datum::Int8(v) => KeyDatum::Int(v),
+    Datum::Uint1(v) => KeyDatum::Uint(u64::from(v)),
+    Datum::Uint2(v) => KeyDatum::Uint(u64::from(v)),
+    Datum::Uint4(v) => KeyDatum::Uint(u64::from(v)),
+    Datum::Uint8(v) => KeyDatum::Uint(v),
+    Datum::Float4(v) => KeyDatum::Float(f64::from(v)),
+    Datum::Float8(v) => KeyDatum::Float(v),
+    Datum::Bool(v) => KeyDatum::Int(i64::from(v)),
+    Datum::Text(v) => KeyDatum::Bytea(Cow::Borrowed(v.as_bytes())),
+    Datum::Bytea(v) => KeyDatum::Bytea(Cow::Borrowed(v)),
     other => {
-      let raw = canonical_encode(other, SqlType::Unknown).unwrap_or_default();
+      let raw = canonical_encode_datum(other, SqlType::Unknown).unwrap_or_default();
       KeyDatum::Bytea(Cow::Owned(raw))
     }
   }

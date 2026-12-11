@@ -445,7 +445,7 @@ fn int_range_error() -> Error {
 /// Rows stay row-major-flat in [`CoprBatch`], so this is the single projection
 /// from the wire layout into the executor's columnar batch; no intermediate
 /// owning row vector is built.
-fn copr_chunk_of(
+pub fn copr_chunk_of(
   batch: &CoprBatch,
   out_ty: &[SqlType],
   default_li: &[Option<OwnedDatum>],
@@ -455,25 +455,24 @@ fn copr_chunk_of(
   if out_ty.is_empty() {
     return DataChunk::with_row_cnt(Vec::new(), batch.row_cnt());
   }
-  let mut col_li: Vec<Vec<OwnedDatum>> = out_ty
-    .iter()
-    .map(|_| Vec::with_capacity(batch.row_cnt()))
-    .collect();
+  let mut chunk = DataChunk::with_lane_capacity(out_ty.to_vec(), batch.row_cnt());
+  let mut row_cnt = 0usize;
   for row in batch.row_li_iter() {
     for (index, ty) in out_ty.iter().enumerate() {
       let value = match row.col_li.get(index) {
         Some(value) => copr_value(value, *ty)?,
         None => default_li
           .get(index)
-          .and_then(Option::clone)
+          .and_then(Option::as_ref)
+          .cloned()
           .unwrap_or(OwnedDatum::Null),
       };
-      if let Some(lane) = col_li.get_mut(index) {
-        lane.push(value);
-      }
+      chunk.push_cell(index, value.as_datum())?;
     }
+    row_cnt = row_cnt.saturating_add(1);
   }
-  DataChunk::from_column(out_ty.to_vec(), col_li)
+  chunk.finish_row_cnt(row_cnt);
+  Ok(chunk)
 }
 
 /// Converts decoded coprocessor rows into executor rows.
@@ -485,7 +484,23 @@ fn copr_row_li_of(
   out_ty: &[SqlType],
   default_li: &[Option<OwnedDatum>],
 ) -> Result<Vec<DataRow>> {
-  Ok(copr_chunk_of(batch, out_ty, default_li)?.row_iter().collect())
+  let mut row_li = Vec::with_capacity(batch.row_cnt());
+  for row in batch.row_li_iter() {
+    let mut value_li = Vec::with_capacity(out_ty.len());
+    for (index, ty) in out_ty.iter().enumerate() {
+      let value = match row.col_li.get(index) {
+        Some(value) => copr_value(value, *ty)?,
+        None => default_li
+          .get(index)
+          .and_then(Option::as_ref)
+          .cloned()
+          .unwrap_or(OwnedDatum::Null),
+      };
+      value_li.push(value);
+    }
+    row_li.push(value_li);
+  }
+  Ok(row_li)
 }
 
 /// Converts one TiKV coprocessor value into the declared SQL type.
