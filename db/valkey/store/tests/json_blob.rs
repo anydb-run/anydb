@@ -4,8 +4,8 @@ use anydb_base::{DatabaseId, JsonbDoc, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   Error, JSON_ENC_CHUNKED, JSON_ENC_INLINE, JSON_INLINE_MAX_BYTES, JSON_TYPE_NAME, JsonBlobStore,
-  JsonEdit, STRING_CHUNK_BYTES, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType, chunk_key,
-  decode_meta, encode_meta, gc_key, meta_key,
+  JsonEdit, PhysDb, STRING_CHUNK_BYTES, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType,
+  chunk_key, decode_meta, encode_meta, gc_key, meta_key,
 };
 use hio::MockRuntime;
 
@@ -37,6 +37,10 @@ fn tenant() -> TenantId {
 
 fn db() -> DatabaseId {
   DatabaseId::new(2)
+}
+
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
 }
 
 fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
@@ -75,7 +79,7 @@ fn remove(store: &ValkeyStore<MockTiKvClient>, key: &[u8]) {
 }
 
 fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Option<ValkeyMeta> {
-  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
   cluster
     .get_value(&physical, cluster.tso_one())
     .map(|raw| decode_meta(&raw).unwrap())
@@ -87,12 +91,12 @@ fn chunk_value(
   version: u64,
   idx: u32,
 ) -> Option<Vec<u8>> {
-  let physical = keyspace.pack(&chunk_key(tenant(), db(), version, idx));
+  let physical = keyspace.pack(&chunk_key(tenant(), phys(), version, idx));
   cluster.get_value(&physical, cluster.tso_one())
 }
 
 fn gc_queued(cluster: &MockCluster, keyspace: &ValkeyKeyspace, version: u64) -> bool {
-  let physical = keyspace.pack(&gc_key(tenant(), db(), version));
+  let physical = keyspace.pack(&gc_key(tenant(), phys(), version));
   cluster.get_value(&physical, cluster.tso_one()).is_some()
 }
 
@@ -184,7 +188,7 @@ fn ttl_is_preserved_and_expired_documents_disappear() {
     exact_len: i64::try_from(value.as_bytes().len()).unwrap(),
     ext_header: value.as_bytes().to_vec(),
   };
-  let physical = keyspace.pack(&meta_key(tenant(), db(), b"ttl"));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), b"ttl"));
   let start_ts = cluster.tso_one();
   let commit_ts = cluster.tso_one();
   cluster.commit_write(
@@ -241,7 +245,7 @@ fn edit_many_writes_every_key() {
 fn wrong_type_keys_are_rejected() {
   let (store, cluster, keyspace) = store();
   let meta = ValkeyMeta::new(ValkeyType::String, 3);
-  let physical = keyspace.pack(&meta_key(tenant(), db(), b"s"));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), b"s"));
   let start_ts = cluster.tso_one();
   let commit_ts = cluster.tso_one();
   cluster.commit_write(

@@ -8,14 +8,17 @@
 
 use core::mem::size_of;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::TenantId;
 use ihash::hash64;
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   byteorder::big_endian::{U32, U64},
 };
 
-use crate::counter::AdaptiveCounter;
+use crate::{
+  counter::AdaptiveCounter,
+  phys_db::{DbSpace, PhysDb},
+};
 
 /// Meta key tag.
 pub(crate) const META_TAG: u8 = b'M';
@@ -225,52 +228,70 @@ pub fn tenant_end(tenant_id: TenantId) -> Vec<u8> {
   tenant_prefix(TenantId::new(tenant_id.get() + 1))
 }
 
-/// Fixed 17-byte `v{tenant}{db}` prefix of every user key.
+/// Encoded width of one `v{tenant}{space}{db}` physical head.
+pub const KEYSPACE_HEAD_LEN: usize = 1 + 8 + 1 + 8;
+
+/// Fixed `v{tenant}{space}{db}` prefix of every user key.
+///
+/// The explicit space byte keeps the identity and rotation namespaces disjoint
+/// over the whole `u64` identifier range, so a rotated physical database can
+/// never alias a logical database whose identifier equals the allocated TSO.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub(crate) struct KeyspaceHead {
   pub(crate) tag: u8,
   pub(crate) tenant_id: U64,
+  pub(crate) space: u8,
   pub(crate) db_id: U64,
 }
 
 impl KeyspaceHead {
-  /// Builds the stack prefix of one database namespace.
+  /// Builds the stack prefix of one physical database namespace.
   #[inline]
   #[must_use]
-  pub(crate) fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
+  pub(crate) fn new(tenant_id: TenantId, phys: PhysDb) -> Self {
     Self {
       tag: PREFIX,
       tenant_id: U64::new(tenant_id.get()),
-      db_id: U64::new(db_id.get()),
+      space: phys.space().tag(),
+      db_id: U64::new(phys.id()),
     }
+  }
+
+  /// Physical database encoded in this head.
+  #[inline]
+  #[must_use]
+  pub(crate) fn phys_db(&self) -> Option<PhysDb> {
+    let space = DbSpace::from_tag(self.space)?;
+    Some(match space {
+      DbSpace::Identity => PhysDb::identity(self.db_id.get()),
+      DbSpace::Rotation => PhysDb::rotation(self.db_id.get()),
+    })
   }
 }
 
-/// Extracts the logical database identifier from one physical user key of `tenant_id`.
+/// Extracts the physical database from one physical user key of `tenant_id`.
 #[must_use]
-pub fn parse_db_id_from_user_key(tenant_id: TenantId, key: &[u8]) -> Option<u64> {
+pub fn parse_phys_db_from_user_key(tenant_id: TenantId, key: &[u8]) -> Option<PhysDb> {
   let (head, _) = KeyspaceHead::ref_from_prefix(key).ok()?;
   if head.tag != PREFIX || head.tenant_id.get() != tenant_id.get() {
     return None;
   }
-  Some(head.db_id.get())
+  head.phys_db()
 }
 
-/// Extracts the `(tenant, database)` scope of any physical user key.
+/// Extracts the `(tenant, physical database)` scope of any physical user key.
 ///
-/// Both metadata and versioned sub-keys share the fixed `v{tid}{did}` head, so
-/// this decodes it once for a CDC consumer instead of repeating the offsets.
+/// Both metadata and versioned sub-keys share the fixed `v{tid}{space}{did}`
+/// head, so this decodes it once for a CDC consumer instead of repeating the
+/// offsets.
 #[must_use]
-pub fn parse_user_key_scope(raw: &[u8]) -> Option<(TenantId, DatabaseId)> {
+pub fn parse_user_key_scope(raw: &[u8]) -> Option<(TenantId, PhysDb)> {
   let (head, _) = KeyspaceHead::ref_from_prefix(raw).ok()?;
   if head.tag != PREFIX {
     return None;
   }
-  Some((
-    TenantId::new(head.tenant_id.get()),
-    DatabaseId::new(head.db_id.get()),
-  ))
+  Some((TenantId::new(head.tenant_id.get()), head.phys_db()?))
 }
 
 /// Decoded scope and logical key of one physical metadata row.
@@ -278,11 +299,11 @@ pub fn parse_user_key_scope(raw: &[u8]) -> Option<(TenantId, DatabaseId)> {
 pub struct PhysicalMetaKey<'a> {
   /// Tenant owning the row.
   pub tenant_id: TenantId,
-  /// Database owning the row.
-  pub db_id: DatabaseId,
+  /// Physical database owning the row.
+  pub phys_db: PhysDb,
   /// Deterministic hash embedded in the fixed head.
   pub hash: [u8; KEY_HASH_LEN],
-  /// Logical user key appended after the fixed `v{tid}{did}M{hash8}` head.
+  /// Logical user key appended after the fixed `v{tid}{space}{did}M{hash8}` head.
   pub key: &'a [u8],
 }
 
@@ -303,7 +324,7 @@ pub fn parse_meta_key(raw: &[u8]) -> Option<PhysicalMetaKey<'_>> {
   let (hash_raw, key) = rest.split_at_checked(KEY_HASH_LEN)?;
   Some(PhysicalMetaKey {
     tenant_id: TenantId::new(head.tenant_id.get()),
-    db_id: DatabaseId::new(head.db_id.get()),
+    phys_db: head.phys_db()?,
     hash: hash_raw.try_into().ok()?,
     key,
   })
@@ -314,8 +335,8 @@ pub fn parse_meta_key(raw: &[u8]) -> Option<PhysicalMetaKey<'_>> {
 pub struct PhysicalVersionKey<'a> {
   /// Tenant owning the row.
   pub tenant_id: TenantId,
-  /// Database owning the row.
-  pub db_id: DatabaseId,
+  /// Physical database owning the row.
+  pub phys_db: PhysDb,
   /// Container version encoded in the key.
   pub version: u64,
   /// Sub-key family tag.
@@ -343,26 +364,28 @@ pub fn parse_version_key(raw: &[u8]) -> Option<PhysicalVersionKey<'_>> {
   let (sub_raw, payload) = rest.split_first()?;
   Some(PhysicalVersionKey {
     tenant_id: TenantId::new(head.tenant_id.get()),
-    db_id: DatabaseId::new(head.db_id.get()),
+    phys_db: head.phys_db()?,
     version,
     sub_tag: SubTag::from_tag(*sub_raw)?,
     payload,
   })
 }
 
-/// Fixed `(tenant, database)` head shared by every system prefix.
+/// Fixed `(tenant, space, database)` head shared by every system prefix.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub(crate) struct TenantDbHead {
   pub(crate) tenant_id: U64,
+  pub(crate) space: u8,
   pub(crate) db_id: U64,
 }
 
-/// Fixed `(tenant, database, version)` tail of one GC queue key.
+/// Fixed `(tenant, space, database, version)` tail of one GC queue key.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub(crate) struct GcKeyTail {
   pub(crate) tenant_id: U64,
+  pub(crate) space: u8,
   pub(crate) db_id: U64,
   pub(crate) version: U64,
 }
@@ -376,50 +399,48 @@ pub(crate) struct ChunkKeyTail {
   pub(crate) idx: U32,
 }
 
-/// Builds the `v{tid}{did}` prefix of one database namespace.
+/// Builds the `v{tid}{space}{did}` prefix of one database namespace.
 #[must_use]
-pub fn db_prefix(tenant_id: TenantId, db_id: DatabaseId) -> Vec<u8> {
-  KeyspaceHead::new(tenant_id, db_id).as_bytes().to_vec()
+pub fn db_prefix(tenant_id: TenantId, phys: PhysDb) -> Vec<u8> {
+  KeyspaceHead::new(tenant_id, phys).as_bytes().to_vec()
 }
 
 /// Builds the exclusive end of one database namespace.
 ///
-/// The next database of the same tenant bounds the range; the last database
-/// falls back to the next tenant, and the final tenant ends after `v`.
+/// The next identifier inside the same space bounds the range. The last
+/// identifier of a space ends at the start of the next space, so the two
+/// physical namespaces form one contiguous tenant range without ever mixing.
 #[must_use]
-pub fn db_end(tenant_id: TenantId, db_id: DatabaseId) -> Vec<u8> {
-  if db_id.get() != u64::MAX {
-    return db_prefix(tenant_id, DatabaseId::new(db_id.get() + 1));
+pub fn db_end(tenant_id: TenantId, phys: PhysDb) -> Vec<u8> {
+  if phys.id() != u64::MAX {
+    return db_prefix(tenant_id, phys.with_id(phys.id() + 1));
   }
-  if tenant_id.get() == u64::MAX {
-    return vec![PREFIX + 1];
-  }
-  let mut out = Vec::with_capacity(9);
-  out.push(PREFIX);
-  out.extend_from_slice(&(tenant_id.get() + 1).to_be_bytes());
+  let mut out = tenant_prefix(tenant_id);
+  out.push(phys.space().next_tag());
+  out.extend_from_slice(&0_u64.to_be_bytes());
   out
 }
 
 /// Builds the inclusive start of the metadata interval of one database.
 #[must_use]
-pub fn meta_db_prefix(tenant_id: TenantId, db_id: DatabaseId) -> Vec<u8> {
-  let mut out = db_prefix(tenant_id, db_id);
+pub fn meta_db_prefix(tenant_id: TenantId, phys: PhysDb) -> Vec<u8> {
+  let mut out = db_prefix(tenant_id, phys);
   out.push(META_TAG);
   out
 }
 
 /// Builds the exclusive end of the metadata interval of one database.
 #[must_use]
-pub fn meta_db_end(tenant_id: TenantId, db_id: DatabaseId) -> Vec<u8> {
-  let mut out = db_prefix(tenant_id, db_id);
+pub fn meta_db_end(tenant_id: TenantId, phys: PhysDb) -> Vec<u8> {
+  let mut out = db_prefix(tenant_id, phys);
   out.push(META_END_TAG);
   out
 }
 
 /// Builds the inclusive start of one container version interval.
 #[must_use]
-pub fn version_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  let mut out = db_prefix(tenant_id, db_id);
+pub fn version_start(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  let mut out = db_prefix(tenant_id, phys);
   out.push(VERSION_TAG);
   out.extend_from_slice(&version.to_be_bytes());
   out
@@ -427,8 +448,8 @@ pub fn version_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Ve
 
 /// Builds the exclusive end of one container version interval.
 #[must_use]
-pub fn version_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  let mut out = db_prefix(tenant_id, db_id);
+pub fn version_end(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  let mut out = db_prefix(tenant_id, phys);
   if version == u64::MAX {
     out.push(VERSION_END_TAG);
     return out;
@@ -438,39 +459,39 @@ pub fn version_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<
   out
 }
 
-/// Builds `v{tid}{did}M{hash8}{key}`.
+/// Builds `v{tid}{space}{did}M{hash8}{key}`.
 #[must_use]
-pub fn meta_key(tenant_id: TenantId, db_id: DatabaseId, key: &[u8]) -> Vec<u8> {
-  meta_key_hashed(tenant_id, db_id, &key_hash8(key), key)
+pub fn meta_key(tenant_id: TenantId, phys: PhysDb, key: &[u8]) -> Vec<u8> {
+  meta_key_hashed(tenant_id, phys, &key_hash8(key), key)
 }
 
 /// Builds a meta key from an already computed hash.
 #[must_use]
 pub(crate) fn meta_key_hashed(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   hash8: &[u8; KEY_HASH_LEN],
   key: &[u8],
 ) -> Vec<u8> {
   let mut out = Vec::with_capacity(size_of::<KeyspaceHead>() + 1 + KEY_HASH_LEN + key.len());
-  out.extend_from_slice(KeyspaceHead::new(tenant_id, db_id).as_bytes());
+  out.extend_from_slice(KeyspaceHead::new(tenant_id, phys).as_bytes());
   out.push(META_TAG);
   out.extend_from_slice(hash8);
   out.extend_from_slice(key);
   out
 }
 
-/// Builds `v{tid}{did}V{ver}{tag}{payload}`.
+/// Builds `v{tid}{space}{did}V{ver}{tag}{payload}`.
 #[must_use]
 pub fn sub_key(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   tag: SubTag,
   payload: &[u8],
 ) -> Vec<u8> {
   let mut out = Vec::with_capacity(size_of::<KeyspaceHead>() + 1 + 8 + 1 + payload.len());
-  out.extend_from_slice(KeyspaceHead::new(tenant_id, db_id).as_bytes());
+  out.extend_from_slice(KeyspaceHead::new(tenant_id, phys).as_bytes());
   out.push(VERSION_TAG);
   out.extend_from_slice(&version.to_be_bytes());
   out.push(tag.tag());
@@ -480,14 +501,14 @@ pub fn sub_key(
 
 /// Builds the data row of one string chunk.
 #[must_use]
-pub fn chunk_key(tenant_id: TenantId, db_id: DatabaseId, version: u64, idx: u32) -> Vec<u8> {
+pub fn chunk_key(tenant_id: TenantId, phys: PhysDb, version: u64, idx: u32) -> Vec<u8> {
   let tail = ChunkKeyTail {
     version: U64::new(version),
     tag: SubTag::Data.tag(),
     idx: U32::new(idx),
   };
   let mut out = Vec::with_capacity(size_of::<KeyspaceHead>() + 1 + size_of::<ChunkKeyTail>());
-  out.extend_from_slice(KeyspaceHead::new(tenant_id, db_id).as_bytes());
+  out.extend_from_slice(KeyspaceHead::new(tenant_id, phys).as_bytes());
   out.push(VERSION_TAG);
   out.extend_from_slice(tail.as_bytes());
   out
@@ -495,18 +516,28 @@ pub fn chunk_key(tenant_id: TenantId, db_id: DatabaseId, version: u64, idx: u32)
 
 /// Builds the inclusive start of the data rows of one version.
 #[must_use]
-pub(crate) fn chunk_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  chunk_key(tenant_id, db_id, version, 0)
+pub(crate) fn chunk_start(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  chunk_key(tenant_id, phys, version, 0)
 }
 
 /// Builds the exclusive end of the data rows of one version.
 #[must_use]
-pub(crate) fn chunk_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  let mut out = db_prefix(tenant_id, db_id);
+pub(crate) fn chunk_end(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  let mut out = db_prefix(tenant_id, phys);
   out.push(VERSION_TAG);
   out.extend_from_slice(&version.to_be_bytes());
   out.push(DATA_END_TAG);
   out
+}
+
+/// Inclusive start and exclusive end of the `G` family of one version.
+#[must_use]
+pub fn group_range(tenant_id: TenantId, phys: PhysDb, version: u64) -> ByteRange {
+  let begin = sub_key(tenant_id, phys, version, SubTag::Group, b"");
+  let mut end = begin.clone();
+  end.pop();
+  end.push(SubTag::Group.tag() + 1);
+  (begin, end)
 }
 
 /// Maps a logical counter key onto one of the 64 shards.
@@ -518,15 +549,10 @@ pub fn counter_shard_of(key: &[u8]) -> u8 {
 
 /// Builds the sharded counter row of one container member key.
 #[must_use]
-pub fn counter_shard_key(
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  version: u64,
-  key: &[u8],
-) -> Vec<u8> {
+pub fn counter_shard_key(tenant_id: TenantId, phys: PhysDb, version: u64, key: &[u8]) -> Vec<u8> {
   sub_key(
     tenant_id,
-    db_id,
+    phys,
     version,
     SubTag::Counter,
     &[counter_shard_of(key)],
@@ -535,25 +561,20 @@ pub fn counter_shard_key(
 
 /// Builds the data row of one hash field.
 #[must_use]
-pub fn hash_field_key(
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  version: u64,
-  field: &[u8],
-) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Data, field)
+pub fn hash_field_key(tenant_id: TenantId, phys: PhysDb, version: u64, field: &[u8]) -> Vec<u8> {
+  sub_key(tenant_id, phys, version, SubTag::Data, field)
 }
 
 /// Builds the inclusive start of the hash field rows of one version.
 #[must_use]
-pub fn hash_data_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Data, b"")
+pub fn hash_data_start(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, phys, version, SubTag::Data, b"")
 }
 
 /// Builds the exclusive end of every data row of one version.
 #[must_use]
-pub fn hash_data_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  chunk_end(tenant_id, db_id, version)
+pub fn hash_data_end(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  chunk_end(tenant_id, phys, version)
 }
 
 /// Builds one secondary field-expiry index row of a hash version.
@@ -563,7 +584,7 @@ pub fn hash_data_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Ve
 #[must_use]
 pub fn hash_index_key(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   expire_at_ms: u64,
   field: &[u8],
@@ -571,42 +592,37 @@ pub fn hash_index_key(
   let mut payload = Vec::with_capacity(8 + field.len());
   payload.extend_from_slice(&expire_at_ms.to_be_bytes());
   payload.extend_from_slice(field);
-  sub_key(tenant_id, db_id, version, SubTag::Index, &payload)
+  sub_key(tenant_id, phys, version, SubTag::Index, &payload)
 }
 
 /// Builds the inclusive start of every field-expiry index row of one version.
 #[must_use]
-pub fn hash_index_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Index, b"")
+pub fn hash_index_start(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, phys, version, SubTag::Index, b"")
 }
 
 /// Builds the counter row of one explicit shard slot.
 #[must_use]
-pub fn counter_slot_key(tenant_id: TenantId, db_id: DatabaseId, version: u64, slot: u8) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Counter, &[slot])
+pub fn counter_slot_key(tenant_id: TenantId, phys: PhysDb, version: u64, slot: u8) -> Vec<u8> {
+  sub_key(tenant_id, phys, version, SubTag::Counter, &[slot])
 }
 
 /// Builds the primary `D` membership row of one set member.
 #[must_use]
-pub fn set_data_key(
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  version: u64,
-  member: &[u8],
-) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Data, member)
+pub fn set_data_key(tenant_id: TenantId, phys: PhysDb, version: u64, member: &[u8]) -> Vec<u8> {
+  sub_key(tenant_id, phys, version, SubTag::Data, member)
 }
 
 /// Builds the inclusive start of the set membership rows of one version.
 #[must_use]
-pub fn set_data_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Data, b"")
+pub fn set_data_start(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, phys, version, SubTag::Data, b"")
 }
 
 /// Builds the exclusive end of the set membership rows of one version.
 #[must_use]
-pub fn set_data_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  chunk_end(tenant_id, db_id, version)
+pub fn set_data_end(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  chunk_end(tenant_id, phys, version)
 }
 
 /// Builds one `I` sampling-index row from its random rank, member hash and
@@ -620,7 +636,7 @@ pub fn set_data_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec
 #[must_use]
 pub fn set_index_key(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   rank_be: &[u8; 8],
   hash8: &[u8; KEY_HASH_LEN],
@@ -630,42 +646,43 @@ pub fn set_index_key(
   payload.extend_from_slice(rank_be);
   payload.extend_from_slice(hash8);
   payload.extend_from_slice(member);
-  sub_key(tenant_id, db_id, version, SubTag::Index, &payload)
+  sub_key(tenant_id, phys, version, SubTag::Index, &payload)
 }
 
 /// Builds the seek point of one random rank inside a set sampling index.
 #[must_use]
 pub fn set_index_seek_key(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   rank_be: &[u8; 8],
 ) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Index, rank_be)
+  sub_key(tenant_id, phys, version, SubTag::Index, rank_be)
 }
 
 /// Builds the inclusive start of the set sampling index of one version.
 #[must_use]
-pub fn set_index_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Index, b"")
+pub fn set_index_start(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, phys, version, SubTag::Index, b"")
 }
 
 /// Builds the exclusive end of the set sampling index of one version.
 #[must_use]
-pub fn set_index_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  let mut out = db_prefix(tenant_id, db_id);
+pub fn set_index_end(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  let mut out = db_prefix(tenant_id, phys);
   out.push(VERSION_TAG);
   out.extend_from_slice(&version.to_be_bytes());
   out.push(INDEX_END_TAG);
   out
 }
 
-/// Builds the GC queue prefix of one tenant and database.
+/// Builds the GC queue prefix of one tenant and physical database.
 #[must_use]
-pub fn gc_queue_prefix(tenant_id: TenantId, db_id: DatabaseId) -> Vec<u8> {
+pub fn gc_queue_prefix(tenant_id: TenantId, phys: PhysDb) -> Vec<u8> {
   let head = TenantDbHead {
     tenant_id: U64::new(tenant_id.get()),
-    db_id: U64::new(db_id.get()),
+    space: phys.space().tag(),
+    db_id: U64::new(phys.id()),
   };
   let mut out = Vec::with_capacity(SYS_VALKEY_GC.len() + size_of::<TenantDbHead>());
   out.extend_from_slice(SYS_VALKEY_GC);
@@ -673,20 +690,38 @@ pub fn gc_queue_prefix(tenant_id: TenantId, db_id: DatabaseId) -> Vec<u8> {
   out
 }
 
-/// Builds the exclusive end of one tenant/database GC queue.
+/// Builds the exclusive end of one tenant/physical-database GC queue.
 #[must_use]
-pub fn gc_queue_end(tenant_id: TenantId, db_id: DatabaseId) -> Vec<u8> {
-  let mut out = gc_queue_prefix(tenant_id, db_id);
-  out.extend_from_slice(&[0xFF; 9]);
+pub fn gc_queue_end(tenant_id: TenantId, phys: PhysDb) -> Vec<u8> {
+  let mut out = gc_queue_prefix(tenant_id, phys);
+  out.extend_from_slice(&[0xFF; 10]);
   out
+}
+
+/// Decoded `(tenant, physical database, version)` of one GC queue key.
+#[must_use]
+pub fn parse_gc_key(raw: &[u8]) -> Option<(TenantId, PhysDb, u64)> {
+  let tail_raw = raw.strip_prefix(SYS_VALKEY_GC)?;
+  let tail = GcKeyTail::ref_from_bytes(tail_raw).ok()?;
+  let space = DbSpace::from_tag(tail.space)?;
+  let phys = match space {
+    DbSpace::Identity => PhysDb::identity(tail.db_id.get()),
+    DbSpace::Rotation => PhysDb::rotation(tail.db_id.get()),
+  };
+  Some((
+    TenantId::new(tail.tenant_id.get()),
+    phys,
+    tail.version.get(),
+  ))
 }
 
 /// Builds one lazy GC queue key.
 #[must_use]
-pub fn gc_key(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
+pub fn gc_key(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
   let tail = GcKeyTail {
     tenant_id: U64::new(tenant_id.get()),
-    db_id: U64::new(db_id.get()),
+    space: phys.space().tag(),
+    db_id: U64::new(phys.id()),
     version: U64::new(version),
   };
   let mut out = Vec::with_capacity(SYS_VALKEY_GC.len() + size_of::<GcKeyTail>());

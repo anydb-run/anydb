@@ -68,6 +68,9 @@ pub enum Error {
   /// The cluster timestamp reused an existing container version.
   #[error("valkey container version was reused")]
   VersionReuse,
+  /// The persisted database map no longer matches the engine binding.
+  #[error("valkey database epoch changed")]
+  DbEpochMismatch,
   /// The command options are mutually exclusive or malformed.
   #[error("invalid valkey command option")]
   BadOption,

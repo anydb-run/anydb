@@ -8,19 +8,20 @@
 
 use core::mem::size_of;
 
-use anydb_base::{DatabaseId, KeyspaceId, TenantId};
+use anydb_base::{KeyspaceId, TenantId};
 use anydb_kv::KeyspaceCodec;
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::{FromBytes, IntoBytes, byteorder::big_endian::U64};
 
 use crate::{
   Error, Result,
   key::{
-    ByteRange, KeyspaceHead, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC,
-    SYS_VALKEY_FUNC_END, SYS_VALKEY_GC, SYS_VALKEY_GC_END, SYS_VALKEY_PREFIX_LI, SYS_VALKEY_PUBSUB,
-    SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, TenantDbHead, db_end,
-    gc_queue_end, gc_queue_prefix, version_end, version_start,
+    ByteRange, KEYSPACE_HEAD_LEN, KeyspaceHead, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END,
+    SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC, SYS_VALKEY_GC_END, SYS_VALKEY_PREFIX_LI,
+    SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END,
+    TenantDbHead, db_end, gc_queue_end, gc_queue_prefix, version_end, version_start,
   },
-  system_key::{DbMapKey, FuncKeyHead, PubSubKeyHead, ScriptKeyHead},
+  phys_db::PhysDb,
+  system_key::{DbMapKey, FuncKeyHead, PubSubKeyHead, ScriptKeyHead, TenantKeyHead},
 };
 
 /// Inclusive reserved prefix and its exclusive end.
@@ -91,25 +92,20 @@ impl ValkeyKeyspace {
     Ok(())
   }
 
-  /// Stack-resident `v{tid}{did}` prefix of one database namespace.
+  /// Stack-resident `v{tid}{space}{did}` prefix of one database namespace.
   #[inline]
   #[must_use]
-  pub fn keyspace_head(tenant_id: TenantId, db_id: DatabaseId) -> [u8; 17] {
-    let mut out = [0_u8; 17];
-    out.copy_from_slice(KeyspaceHead::new(tenant_id, db_id).as_bytes());
+  pub fn keyspace_head(tenant_id: TenantId, phys: PhysDb) -> [u8; KEYSPACE_HEAD_LEN] {
+    let mut out = [0_u8; KEYSPACE_HEAD_LEN];
+    out.copy_from_slice(KeyspaceHead::new(tenant_id, phys).as_bytes());
     out
   }
 
-  /// Accepts only a key of one `v{tid}{did}` database namespace.
+  /// Accepts only a key of one `v{tid}{space}{did}` database namespace.
   ///
   /// A logical user key can never start with a reserved `SYS_VALKEY_*` prefix;
   /// checking it here stops a client key from ever aliasing cluster metadata.
-  pub fn guard_user_key(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    logical: &[u8],
-  ) -> Result<()> {
+  pub fn guard_user_key(&self, tenant_id: TenantId, phys: PhysDb, logical: &[u8]) -> Result<()> {
     self.validate_tenant(tenant_id)?;
     if SYS_VALKEY_PREFIX_LI
       .iter()
@@ -117,7 +113,7 @@ impl ValkeyKeyspace {
     {
       return Err(Error::Namespace);
     }
-    let head = Self::keyspace_head(tenant_id, db_id);
+    let head = Self::keyspace_head(tenant_id, phys);
     if logical.starts_with(&head) {
       Ok(())
     } else {
@@ -181,14 +177,20 @@ impl ValkeyKeyspace {
     if reserved != prefix {
       return Err(Error::Namespace);
     }
+    let head = TenantKeyHead {
+      tenant_id: U64::new(tenant_id.get()),
+    };
     let mut tenant_begin = prefix.to_vec();
-    tenant_begin.extend_from_slice(&tenant_id.get().to_be_bytes());
+    tenant_begin.extend_from_slice(head.as_bytes());
     let tenant_end = if tenant_id.get() == u64::MAX {
       reserved_end.to_vec()
     } else {
-      let mut bound = prefix.to_vec();
-      bound.extend_from_slice(&(tenant_id.get() + 1).to_be_bytes());
-      bound
+      let bound = TenantKeyHead {
+        tenant_id: U64::new(tenant_id.get() + 1),
+      };
+      let mut out = prefix.to_vec();
+      out.extend_from_slice(bound.as_bytes());
+      out
     };
     if begin < tenant_begin.as_slice() || begin >= end || end > tenant_end.as_slice() {
       return Err(Error::Namespace);
@@ -252,13 +254,13 @@ impl ValkeyKeyspace {
   pub fn guard_user_range(
     &self,
     tenant_id: TenantId,
-    db_id: DatabaseId,
+    phys: PhysDb,
     begin: &[u8],
     end: &[u8],
   ) -> Result<()> {
     self.validate_tenant(tenant_id)?;
-    let head = Self::keyspace_head(tenant_id, db_id);
-    let bound = db_end(tenant_id, db_id);
+    let head = Self::keyspace_head(tenant_id, phys);
+    let bound = db_end(tenant_id, phys);
     if begin.starts_with(&head)
       && begin < bound.as_slice()
       && begin < end
@@ -271,9 +273,9 @@ impl ValkeyKeyspace {
   }
 
   /// Accepts only a task key of one tenant/database GC queue.
-  pub fn guard_gc_key(&self, tenant_id: TenantId, db_id: DatabaseId, logical: &[u8]) -> Result<()> {
+  pub fn guard_gc_key(&self, tenant_id: TenantId, phys: PhysDb, logical: &[u8]) -> Result<()> {
     self.validate_tenant(tenant_id)?;
-    let prefix = gc_queue_prefix(tenant_id, db_id);
+    let prefix = gc_queue_prefix(tenant_id, phys);
     if logical.len() == prefix.len() + 8 && logical.starts_with(prefix.as_slice()) {
       Ok(())
     } else {
@@ -285,13 +287,13 @@ impl ValkeyKeyspace {
   pub fn guard_gc_range(
     &self,
     tenant_id: TenantId,
-    db_id: DatabaseId,
+    phys: PhysDb,
     begin: &[u8],
     end: &[u8],
   ) -> Result<()> {
     self.validate_tenant(tenant_id)?;
-    let prefix = gc_queue_prefix(tenant_id, db_id);
-    let bound = gc_queue_end(tenant_id, db_id);
+    let prefix = gc_queue_prefix(tenant_id, phys);
+    let bound = gc_queue_end(tenant_id, phys);
     if begin >= prefix.as_slice() && begin < end && end <= bound.as_slice() {
       Ok(())
     } else {
@@ -307,12 +309,12 @@ impl ValkeyKeyspace {
   pub fn validate_version_range(
     &self,
     tenant_id: TenantId,
-    db_id: DatabaseId,
+    phys: PhysDb,
     version: u64,
   ) -> Result<ByteRange> {
-    let begin = version_start(tenant_id, db_id, version);
-    let end = version_end(tenant_id, db_id, version);
-    self.guard_user_range(tenant_id, db_id, &begin, &end)?;
+    let begin = version_start(tenant_id, phys, version);
+    let end = version_end(tenant_id, phys, version);
+    self.guard_user_range(tenant_id, phys, &begin, &end)?;
     Ok((begin, end))
   }
 }

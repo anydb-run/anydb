@@ -4,7 +4,7 @@ use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_kv::TxnCfg;
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
-  Error, FieldExpireCond, HRandField, HRandFieldCfg, KeyValue, ValkeyKeyspace, ValkeyMeta,
+  Error, FieldExpireCond, HRandField, HRandFieldCfg, KeyValue, PhysDb, ValkeyKeyspace, ValkeyMeta,
   ValkeyStore, ValkeyType, decode_meta, encode_meta, hash_meta_empty, meta_key,
 };
 use hio::MockRuntime;
@@ -39,6 +39,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 struct Fixture {
   store: ValkeyStore<MockTiKvClient>,
   cluster: MockCluster,
@@ -62,7 +66,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -243,7 +247,7 @@ fn corrupt_external_hash_metadata_is_reported() {
   assert!(meta.owns_external_rows());
   // A present but truncated fixed record is corruption, not an absent hash.
   meta.ext_header.truncate(4);
-  let key = meta_key(tenant(), db(), b"h");
+  let key = meta_key(tenant(), phys(), b"h");
   let mut txn = block_on(begin_mock(
     f.cluster.clone(),
     f.cluster.codec("anydb").unwrap(),
@@ -269,7 +273,7 @@ fn persistent_count_underflow_is_reported() {
   // A stored count below the fields actually present would underflow when the
   // next persistent field is removed.
   meta.ext_header = hash_meta_empty();
-  let key = meta_key(tenant(), db(), b"h");
+  let key = meta_key(tenant(), phys(), b"h");
   let mut txn = block_on(begin_mock(
     f.cluster.clone(),
     f.cluster.codec("anydb").unwrap(),
@@ -293,7 +297,7 @@ fn corrupt_inline_hash_body_is_reported() {
   let mut meta = f.meta(b"i").unwrap();
   assert_eq!(meta.encoding_tag(), 0);
   meta.ext_header.truncate(1);
-  let key = meta_key(tenant(), db(), b"i");
+  let key = meta_key(tenant(), phys(), b"i");
   let mut txn = block_on(begin_mock(
     f.cluster.clone(),
     f.cluster.codec("anydb").unwrap(),

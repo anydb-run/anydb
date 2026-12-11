@@ -4,8 +4,8 @@ use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_kv::{KvError, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
-  DEFERRED_EXPIRE_MAX, Error, Expire, GC_TASK_LEN, GcDrain, GcTask, STRING_CHUNK_BYTES, SetCfg,
-  ValkeyKeyspace, ValkeyStore, chunk_key, decode_meta, gc_key, meta_key,
+  DEFERRED_EXPIRE_MAX, Error, Expire, GC_TASK_LEN, GcDrain, GcTask, PhysDb, STRING_CHUNK_BYTES,
+  SetCfg, ValkeyKeyspace, ValkeyStore, chunk_key, decode_meta, gc_key, meta_key,
 };
 use hio::MockRuntime;
 
@@ -39,6 +39,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").unwrap();
@@ -66,12 +70,12 @@ fn chunk_value(
   version: u64,
   idx: u32,
 ) -> Option<Vec<u8>> {
-  let physical = keyspace.pack(&chunk_key(tenant(), db(), version, idx));
+  let physical = keyspace.pack(&chunk_key(tenant(), phys(), version, idx));
   cluster.get_value(&physical, cluster.tso_one())
 }
 
 fn version_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> u64 {
-  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
   let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
   decode_meta(&raw).unwrap().version
 }
@@ -259,8 +263,8 @@ fn grace_task_at_the_queue_head_does_not_stall_a_ready_task() {
     TimeoutBudget::empty(),
   ))
   .unwrap();
-  let head_task = GcTask::new(tenant(), db(), head_ver, 1_000_000);
-  let tail_task = GcTask::new(tenant(), db(), tail_ver, 0);
+  let head_task = GcTask::new(tenant(), phys(), head_ver, 1_000_000);
+  let tail_task = GcTask::new(tenant(), phys(), tail_ver, 0);
   txn.put(&head_task.key(), &head_task.encode()).unwrap();
   txn.put(&tail_task.key(), &tail_task.encode()).unwrap();
   block_on(txn.commit()).unwrap();
@@ -283,7 +287,7 @@ fn drain_ignores_foreign_queue() {
     TimeoutBudget::empty(),
   ))
   .unwrap();
-  let foreign = gc_key(TenantId::new(9), db(), 123);
+  let foreign = gc_key(TenantId::new(9), phys(), 123);
   txn.put(&foreign, &[0_u8; 24]).unwrap();
   block_on(txn.commit()).unwrap();
 
@@ -314,11 +318,11 @@ fn flush_db_empties_a_large_database_in_one_rotation() {
 
 #[test]
 fn gc_task_codec_carries_every_field() {
-  let task = GcTask::new(tenant(), db(), 7, 1_234);
+  let task = GcTask::new(tenant(), phys(), 7, 1_234);
   let raw = task.encode();
   assert_eq!(raw.len(), GC_TASK_LEN);
   assert_eq!(GcTask::decode(&raw).unwrap(), task);
-  assert_eq!(task.key(), gc_key(tenant(), db(), 7));
+  assert_eq!(task.key(), gc_key(tenant(), phys(), 7));
   // The key is the ordered index, never a second partial source of truth.
   assert!(GcTask::decode(&raw[..GC_TASK_LEN - 1]).is_err());
   assert!(GcTask::decode(&[raw.as_slice(), &[0_u8]].concat()).is_err());
@@ -329,7 +333,7 @@ fn corrupt_queue_value_reports_instead_of_destroying() {
   let (store, cluster, keyspace) = store();
   block_on(store.set(b"k", &large(b'a'), SetCfg::default())).unwrap();
   let version = version_of(&cluster, &keyspace, b"k");
-  let task = GcTask::new(tenant(), db(), version, 0);
+  let task = GcTask::new(tenant(), phys(), version, 0);
   let mut txn = block_on(begin_mock(
     cluster.clone(),
     cluster.codec("anydb").unwrap(),
@@ -379,9 +383,9 @@ fn mismatched_queue_key_and_task_are_rejected() {
   let (store, cluster, keyspace) = store();
   block_on(store.set(b"k", &large(b'a'), SetCfg::default())).unwrap();
   let version = version_of(&cluster, &keyspace, b"k");
-  let task = GcTask::new(tenant(), db(), version, 0);
+  let task = GcTask::new(tenant(), phys(), version, 0);
   // The ordered key names a different version than the value it carries.
-  let queue_key = gc_key(tenant(), db(), version + 1);
+  let queue_key = gc_key(tenant(), phys(), version + 1);
   let mut txn = block_on(begin_mock(
     cluster.clone(),
     cluster.codec("anydb").unwrap(),

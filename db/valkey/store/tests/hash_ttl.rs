@@ -5,7 +5,7 @@ use anydb_kv::{KvError, TiKvTxn, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
   COUNTER_SHARD_CNT, CounterDelta, Error, FieldExpireCond, GcDrain, HRandField, HRandFieldCfg,
-  KeyValue, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore, counter_slot_key, decode_meta,
+  KeyValue, PhysDb, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore, counter_slot_key, decode_meta,
   encode_meta, hash_field_key, meta_key,
 };
 use hio::MockRuntime;
@@ -40,6 +40,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 struct Fixture {
   store: ValkeyStore<MockTiKvClient>,
   cluster: MockCluster,
@@ -63,7 +67,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -73,7 +77,7 @@ impl Fixture {
   fn row(&self, version: u64, field: &[u8]) -> Option<Vec<u8>> {
     let physical = self
       .keyspace
-      .pack(&hash_field_key(tenant(), db(), version, field));
+      .pack(&hash_field_key(tenant(), phys(), version, field));
     self.cluster.get_value(&physical, self.cluster.tso_one())
   }
 
@@ -82,7 +86,7 @@ impl Fixture {
     let mut meta = self.meta(key).unwrap();
     meta.len_mode = 1;
     meta.exact_len = -1;
-    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
     let start_ts = self.cluster.tso_one();
     let commit_ts = self.cluster.tso_one();
     self.cluster.commit_write(
@@ -98,7 +102,7 @@ impl Fixture {
       .map(|slot| {
         let physical = self
           .keyspace
-          .pack(&counter_slot_key(tenant(), db(), version, slot));
+          .pack(&counter_slot_key(tenant(), phys(), version, slot));
         self
           .cluster
           .get_value(&physical, self.cluster.tso_one())
@@ -112,7 +116,7 @@ impl Fixture {
 /// Holds the exclusive metadata lock of one key until rolled back.
 fn hold_meta_lock(f: &Fixture, key: &[u8]) -> TiKvTxn<MockTiKvClient> {
   let codec = f.cluster.codec("anydb").unwrap();
-  let guard_key = meta_key(tenant(), db(), key);
+  let guard_key = meta_key(tenant(), phys(), key);
   let mut guard = block_on(begin_mock(
     f.cluster.clone(),
     codec,

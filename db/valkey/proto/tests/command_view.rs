@@ -195,17 +195,30 @@ fn acl_client_and_command_keep_their_tail() {
 }
 
 #[test]
-fn select_accepts_the_full_u64_range() {
+fn select_parses_signed_indices_for_the_runtime() {
   with_core(b"SELECT 0", |cmd| {
     assert_eq!(cmd, CoreCmd::Select(SelectArg { db: 0 }));
   });
-  with_core(b"SELECT 18446744073709551615", |cmd| {
-    assert_eq!(cmd, CoreCmd::Select(SelectArg { db: u64::MAX }));
+  with_core(b"SELECT 9223372036854775807", |cmd| {
+    assert_eq!(cmd, CoreCmd::Select(SelectArg { db: i64::MAX }));
   });
-  let cmd = CmdArgList::from_inline(b"SELECT -1").unwrap();
-  assert!(matches!(cmd.parse_core(), Err(Error::Integer)));
-  let cmd = CmdArgList::from_inline(b"SELECT 18446744073709551616").unwrap();
-  assert!(matches!(cmd.parse_core(), Err(Error::Integer)));
+  // A negative index is syntactically valid so the runtime answers
+  // `-ERR DB index is out of range` instead of a protocol syntax error.
+  with_core(b"SELECT -1", |cmd| {
+    assert_eq!(cmd, CoreCmd::Select(SelectArg { db: -1 }));
+  });
+  with_core(b"SELECT -9223372036854775808", |cmd| {
+    assert_eq!(cmd, CoreCmd::Select(SelectArg { db: i64::MIN }));
+  });
+  for raw in [
+    b"SELECT 18446744073709551615".as_slice(),
+    b"SELECT 18446744073709551616".as_slice(),
+    b"SELECT +1".as_slice(),
+    b"SELECT not-a-number".as_slice(),
+  ] {
+    let cmd = CmdArgList::from_inline(raw).unwrap();
+    assert!(matches!(cmd.parse_core(), Err(Error::Integer)));
+  }
   let cmd = CmdArgList::from_inline(b"SELECT 1 2").unwrap();
   assert!(matches!(cmd.parse_core(), Err(Error::Arity)));
 }

@@ -1,14 +1,14 @@
 use anydb_base::{DatabaseId, KeyspaceId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  COUNTER_SHARD_CNT, Error, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType,
+  COUNTER_SHARD_CNT, Error, PhysDb, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType,
   counter_shard_key, counter_shard_of, db_end, db_prefix, decode_meta, encode_meta, gc_key,
   gc_queue_end, gc_queue_prefix, key_hash8, meta_db_end, meta_db_prefix, meta_key, sub_key,
   version_end, version_start,
 };
 
-fn scope() -> (TenantId, DatabaseId) {
-  (TenantId::new(1), DatabaseId::new(2))
+fn scope() -> (TenantId, PhysDb) {
+  (TenantId::new(1), PhysDb::identity(2))
 }
 
 fn keyspace() -> ValkeyKeyspace {
@@ -45,7 +45,7 @@ fn rejects_foreign_key_and_range() {
   let begin = meta_db_prefix(tenant, db);
   let end = meta_db_end(tenant, db);
   assert!(keyspace.guard_user_range(tenant, db, &begin, &end).is_ok());
-  let foreign_end = db_end(tenant, DatabaseId::new(3));
+  let foreign_end = db_end(tenant, PhysDb::identity(3));
   assert!(
     keyspace
       .guard_user_range(tenant, db, &begin, &foreign_end)
@@ -99,7 +99,7 @@ fn rejects_foreign_sys_prefix_in_gc_queue() {
 fn gc_guards_reject_zero_tenant() {
   let keyspace = keyspace();
   let zero = TenantId::new(0);
-  let db = DatabaseId::new(2);
+  let db = PhysDb::identity(2);
   let task_key = gc_key(zero, db, 1);
   assert!(matches!(
     keyspace.guard_gc_key(zero, db, &task_key),

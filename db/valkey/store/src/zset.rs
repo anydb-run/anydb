@@ -12,7 +12,7 @@
 //! [`ZSET_BCT_SHARD_CNT`] shards, which keeps hot score buckets from
 //! serializing on a single row.
 
-use anydb_base::{DatabaseId, TenantId, WireReader};
+use anydb_base::{TenantId, WireReader};
 use anydb_tuple::{decode_comparable_f64, encode_value_f64};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
@@ -21,6 +21,7 @@ use zerocopy::{
 use crate::{
   Error, Result, ValkeyMeta,
   key::{ByteRange, INLINE_MAX_ITEMS, SubTag, chunk_end, set_index_end, sub_key},
+  phys_db::PhysDb,
 };
 
 /// Encoding tag of an inline sorted set.
@@ -410,20 +411,15 @@ pub(crate) fn zset_item_sort(item_li: &mut [ZItem]) {
 
 /// Builds the primary `D` score row of one member.
 #[must_use]
-pub fn zset_data_key(
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  version: u64,
-  member: &[u8],
-) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Data, member)
+pub fn zset_data_key(tenant_id: TenantId, phys: PhysDb, version: u64, member: &[u8]) -> Vec<u8> {
+  sub_key(tenant_id, phys, version, SubTag::Data, member)
 }
 
 /// Builds one `I` score-order index row.
 #[must_use]
 pub fn zset_index_key(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   sortable: u64,
   member: &[u8],
@@ -431,38 +427,38 @@ pub fn zset_index_key(
   let mut payload = Vec::with_capacity(8 + member.len());
   payload.extend_from_slice(&sortable.to_be_bytes());
   payload.extend_from_slice(member);
-  sub_key(tenant_id, db_id, version, SubTag::Index, &payload)
+  sub_key(tenant_id, phys, version, SubTag::Index, &payload)
 }
 
 /// Builds the inclusive start of the score-order index of one version.
 #[must_use]
-pub fn zset_index_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Index, b"")
+pub fn zset_index_start(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, phys, version, SubTag::Index, b"")
 }
 
 /// Builds the exclusive end of the score-order index of one version.
 #[must_use]
-pub fn zset_index_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  set_index_end(tenant_id, db_id, version)
+pub fn zset_index_end(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  set_index_end(tenant_id, phys, version)
 }
 
 /// Builds the inclusive start of the primary rows of one version.
 #[must_use]
-pub fn zset_data_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Data, b"")
+pub fn zset_data_start(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, phys, version, SubTag::Data, b"")
 }
 
 /// Builds the exclusive end of the primary rows of one version.
 #[must_use]
-pub fn zset_data_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  chunk_end(tenant_id, db_id, version)
+pub fn zset_data_end(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  chunk_end(tenant_id, phys, version)
 }
 
 /// Builds one dynamic anchor row keyed by level and first score.
 #[must_use]
 pub fn zset_bct_key(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   level: u8,
   start: u64,
@@ -470,33 +466,33 @@ pub fn zset_bct_key(
   let mut payload = [0_u8; 9];
   payload[0] = level;
   payload[1..9].copy_from_slice(&start.to_be_bytes());
-  sub_key(tenant_id, db_id, version, SubTag::Bct, &payload)
+  sub_key(tenant_id, phys, version, SubTag::Bct, &payload)
 }
 
 /// Builds the common prefix of every anchor row of one version.
 #[must_use]
-pub(crate) fn zset_bct_row_prefix(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
-  sub_key(tenant_id, db_id, version, SubTag::Bct, b"")
+pub(crate) fn zset_bct_row_prefix(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, phys, version, SubTag::Bct, b"")
 }
 
 /// Builds the exclusive end of one anchor level.
 #[must_use]
 pub(crate) fn zset_bct_level_end(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   level: u8,
 ) -> Vec<u8> {
   let mut payload = [0_u8; 9];
   payload[0] = level.saturating_add(1);
-  sub_key(tenant_id, db_id, version, SubTag::Bct, &payload)
+  sub_key(tenant_id, phys, version, SubTag::Bct, &payload)
 }
 
 /// Builds the prefix that bounds one anchor level.
 #[must_use]
 pub(crate) fn zset_bct_prefix(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   level: u8,
   start: u64,
@@ -504,7 +500,7 @@ pub(crate) fn zset_bct_prefix(
   let mut payload = [0_u8; 9];
   payload[0] = level;
   payload[1..9].copy_from_slice(&start.to_be_bytes());
-  sub_key(tenant_id, db_id, version, SubTag::Bct, &payload)
+  sub_key(tenant_id, phys, version, SubTag::Bct, &payload)
 }
 
 /// Strips one index row into its sortable score and member bytes.
@@ -564,57 +560,57 @@ pub(crate) fn zset_count_shift(cur: u64, delta: i64) -> u64 {
 /// Builds the score-order range of a `BYSCORE` selector.
 pub(crate) fn zset_score_range(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   min: ZScoreBound,
   max: ZScoreBound,
 ) -> Option<ByteRange> {
-  let start = zset_score_lower(tenant_id, db_id, version, min)?;
-  let end = zset_score_upper(tenant_id, db_id, version, max)?;
+  let start = zset_score_lower(tenant_id, phys, version, min)?;
+  let end = zset_score_upper(tenant_id, phys, version, max)?;
   (start < end).then_some((start, end))
 }
 
 fn zset_score_lower(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   min: ZScoreBound,
 ) -> Option<Vec<u8>> {
   match min {
-    ZScoreBound::NegInf => Some(zset_index_start(tenant_id, db_id, version)),
+    ZScoreBound::NegInf => Some(zset_index_start(tenant_id, phys, version)),
     // An unbounded positive side as a lower bound still admits elements whose
     // stored score is exactly `+inf`, so the range starts at that encoding.
     ZScoreBound::PosInf => Some(zset_index_key(
       tenant_id,
-      db_id,
+      phys,
       version,
       zset_sortable_encode(f64::INFINITY),
       b"",
     )),
     ZScoreBound::Incl(score) => {
       let sortable = zset_sortable_encode(zset_score_norm(score).ok()?);
-      Some(zset_index_key(tenant_id, db_id, version, sortable, b""))
+      Some(zset_index_key(tenant_id, phys, version, sortable, b""))
     }
     ZScoreBound::Excl(score) => {
       let sortable = zset_sortable_encode(zset_score_norm(score).ok()?);
       let next = sortable.checked_add(1)?;
-      Some(zset_index_key(tenant_id, db_id, version, next, b""))
+      Some(zset_index_key(tenant_id, phys, version, next, b""))
     }
   }
 }
 
 fn zset_score_upper(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   max: ZScoreBound,
 ) -> Option<Vec<u8>> {
   match max {
-    ZScoreBound::PosInf => Some(zset_index_end(tenant_id, db_id, version)),
+    ZScoreBound::PosInf => Some(zset_index_end(tenant_id, phys, version)),
     // Symmetrically, `-inf` as the upper bound keeps elements scored `-inf`.
     ZScoreBound::NegInf => Some(zset_index_key(
       tenant_id,
-      db_id,
+      phys,
       version,
       zset_sortable_encode(f64::NEG_INFINITY).saturating_add(1),
       b"",
@@ -622,13 +618,13 @@ fn zset_score_upper(
     ZScoreBound::Incl(score) => {
       let sortable = zset_sortable_encode(zset_score_norm(score).ok()?);
       match sortable.checked_add(1) {
-        Some(next) => Some(zset_index_key(tenant_id, db_id, version, next, b"")),
-        None => Some(zset_index_end(tenant_id, db_id, version)),
+        Some(next) => Some(zset_index_key(tenant_id, phys, version, next, b"")),
+        None => Some(zset_index_end(tenant_id, phys, version)),
       }
     }
     ZScoreBound::Excl(score) => {
       let sortable = zset_sortable_encode(zset_score_norm(score).ok()?);
-      Some(zset_index_key(tenant_id, db_id, version, sortable, b""))
+      Some(zset_index_key(tenant_id, phys, version, sortable, b""))
     }
   }
 }
@@ -636,30 +632,30 @@ fn zset_score_upper(
 /// Builds the primary-row range of a `BYLEX` selector.
 pub(crate) fn zset_lex_range(
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys: PhysDb,
   version: u64,
   min: &ZLexBound,
   max: &ZLexBound,
 ) -> Option<ByteRange> {
   let start = match min {
-    ZLexBound::NegInf => zset_data_start(tenant_id, db_id, version),
+    ZLexBound::NegInf => zset_data_start(tenant_id, phys, version),
     ZLexBound::PosInf => return None,
-    ZLexBound::Incl(member) => zset_data_key(tenant_id, db_id, version, member),
+    ZLexBound::Incl(member) => zset_data_key(tenant_id, phys, version, member),
     ZLexBound::Excl(member) => {
-      let mut key = zset_data_key(tenant_id, db_id, version, member);
+      let mut key = zset_data_key(tenant_id, phys, version, member);
       key.push(0);
       key
     }
   };
   let end = match max {
-    ZLexBound::PosInf => zset_data_end(tenant_id, db_id, version),
+    ZLexBound::PosInf => zset_data_end(tenant_id, phys, version),
     ZLexBound::NegInf => return None,
     ZLexBound::Incl(member) => {
-      let mut key = zset_data_key(tenant_id, db_id, version, member);
+      let mut key = zset_data_key(tenant_id, phys, version, member);
       key.push(0);
       key
     }
-    ZLexBound::Excl(member) => zset_data_key(tenant_id, db_id, version, member),
+    ZLexBound::Excl(member) => zset_data_key(tenant_id, phys, version, member),
   };
   (start < end).then_some((start, end))
 }

@@ -7,8 +7,8 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  Error, HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, SetCfg, ValkeyKeyspace, ValkeyMeta,
-  ValkeyStore, chunk_key, decode_meta, meta_key,
+  Error, HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, PhysDb, SetCfg, ValkeyKeyspace,
+  ValkeyMeta, ValkeyStore, chunk_key, decode_meta, meta_key,
 };
 use hio::MockRuntime;
 
@@ -79,6 +79,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").unwrap();
@@ -91,7 +95,7 @@ fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
 }
 
 fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Option<ValkeyMeta> {
-  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
   cluster
     .get_value(&physical, cluster.tso_one())
     .map(|raw| decode_meta(&raw).unwrap())
@@ -103,7 +107,7 @@ fn chunk_value(
   version: u64,
   idx: u32,
 ) -> Option<Vec<u8>> {
-  let physical = keyspace.pack(&chunk_key(tenant(), db(), version, idx));
+  let physical = keyspace.pack(&chunk_key(tenant(), phys(), version, idx));
   cluster.get_value(&physical, cluster.tso_one())
 }
 

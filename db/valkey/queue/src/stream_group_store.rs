@@ -57,7 +57,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     group: &[u8],
     meta: &GroupMeta,
   ) -> Result<()> {
-    let key = group_meta_key(self.tenant_id(), self.db_id(), version, group)?;
+    let key = group_meta_key(self.tenant_id(), self.phys_db(), version, group)?;
     ctx
       .mutation_li
       .push(MutationEntry::put(&key, &meta.encode()?));
@@ -71,7 +71,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     version: u64,
     group: &[u8],
   ) -> Result<()> {
-    let key = group_meta_key(self.tenant_id(), self.db_id(), version, group)?;
+    let key = group_meta_key(self.tenant_id(), self.phys_db(), version, group)?;
     ctx.mutation_li.push(MutationEntry::delete(&key));
     Ok(())
   }
@@ -82,7 +82,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     ctx: &mut TxnCtx<'_, B>,
     version: u64,
   ) -> Result<Vec<(Vec<u8>, GroupMeta)>> {
-    let (begin, end) = group_meta_range(self.tenant_id(), self.db_id(), version);
+    let (begin, end) = group_meta_range(self.tenant_id(), self.phys_db(), version);
     let prefix_len = begin.len().saturating_sub(1);
     let mut cursor = begin;
     let mut out = Vec::new();
@@ -118,7 +118,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     group: &[u8],
     consumer: &[u8],
   ) -> Result<Option<ConsumerMeta>> {
-    let key = consumer_key(self.tenant_id(), self.db_id(), version, group, consumer)?;
+    let key = consumer_key(self.tenant_id(), self.phys_db(), version, group, consumer)?;
     let mut value_li = self.store.view_get_li(&ctx.view(), vec![key]).await?;
     match value_li.pop().flatten() {
       Some(raw) => Ok(Some(ConsumerMeta::decode(&raw)?)),
@@ -195,7 +195,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     for name in name_li {
       key_li.push(consumer_key(
         self.tenant_id(),
-        self.db_id(),
+        self.phys_db(),
         version,
         group,
         name,
@@ -251,7 +251,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     consumer: &[u8],
     meta: &ConsumerMeta,
   ) -> Result<()> {
-    let key = consumer_key(self.tenant_id(), self.db_id(), version, group, consumer)?;
+    let key = consumer_key(self.tenant_id(), self.phys_db(), version, group, consumer)?;
     ctx
       .mutation_li
       .push(MutationEntry::put(&key, &meta.encode()));
@@ -266,7 +266,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     group: &[u8],
     consumer: &[u8],
   ) -> Result<()> {
-    let key = consumer_key(self.tenant_id(), self.db_id(), version, group, consumer)?;
+    let key = consumer_key(self.tenant_id(), self.phys_db(), version, group, consumer)?;
     ctx.mutation_li.push(MutationEntry::delete(&key));
     Ok(())
   }
@@ -301,7 +301,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     version: u64,
     group: &[u8],
   ) -> Result<Vec<(Vec<u8>, ConsumerMeta)>> {
-    let (begin, end) = consumer_range(self.tenant_id(), self.db_id(), version, group)?;
+    let (begin, end) = consumer_range(self.tenant_id(), self.phys_db(), version, group)?;
     let prefix_len = begin.len();
     let mut cursor = begin;
     let mut out = Vec::new();
@@ -344,7 +344,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     for id in id_li {
       key_li.push(pel_key(
         self.tenant_id(),
-        self.db_id(),
+        self.phys_db(),
         version,
         group,
         *id,
@@ -371,7 +371,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   ) -> Result<()> {
     let key = pel_key(
       self.tenant_id(),
-      self.db_id(),
+      self.phys_db(),
       group_ref.version,
       group_ref.group,
       id,
@@ -381,7 +381,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
       .push(MutationEntry::put(&key, &meta.encode()?));
     let index = consumer_pel_key(
       self.tenant_id(),
-      self.db_id(),
+      self.phys_db(),
       consumer_ref.version,
       group_ref.group,
       consumer_ref.consumer,
@@ -401,7 +401,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   ) -> Result<()> {
     let key = pel_key(
       self.tenant_id(),
-      self.db_id(),
+      self.phys_db(),
       group_ref.version,
       group_ref.group,
       id,
@@ -409,7 +409,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     ctx.mutation_li.push(MutationEntry::delete(&key));
     let index = consumer_pel_key(
       self.tenant_id(),
-      self.db_id(),
+      self.phys_db(),
       consumer_ref.version,
       group_ref.group,
       consumer_ref.consumer,
@@ -427,7 +427,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     group: &[u8],
     id: StreamId,
   ) -> Result<()> {
-    let key = pel_key(self.tenant_id(), self.db_id(), group_version, group, id)?;
+    let key = pel_key(self.tenant_id(), self.phys_db(), group_version, group, id)?;
     ctx.mutation_li.push(MutationEntry::delete(&key));
     Ok(())
   }
@@ -443,7 +443,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   ) -> Result<Vec<StreamId>> {
     let (begin, end) = consumer_pel_range_for(
       self.tenant_id(),
-      self.db_id(),
+      self.phys_db(),
       consumer_ref.version,
       group,
       Some((consumer_ref.consumer, after)),

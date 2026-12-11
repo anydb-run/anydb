@@ -14,7 +14,7 @@ use anydb_valkey_queue::{
   AddId, GroupReadId, GroupStart, KeyWakeInbox, QueueCfg, StreamId, ValkeyQueue, Waiter, XAddCfg,
   XReadGroupCfg, chunk_key, decode_chunk, decode_i64, encode_chunk, encode_i64, queue_seq_key,
 };
-use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key};
+use anydb_valkey_store::{PhysDb, SubTag, ValkeyKeyspace, sub_key};
 use hio::IoResult;
 
 thread_local! {
@@ -79,16 +79,16 @@ fn waiter_notifies_exactly_once() {
 #[test]
 fn chunk_key_targets_valkey_keyspace() {
   let keyspace = ValkeyKeyspace::new(KeyspaceId::new(5).unwrap(), "valkey");
-  let key = chunk_key(&keyspace, TenantId::new(1), DatabaseId::new(2), 3, -1);
+  let key = chunk_key(&keyspace, TenantId::new(1), PhysDb::identity(2), 3, -1);
   let logical = sub_key(
     TenantId::new(1),
-    DatabaseId::new(2),
+    PhysDb::identity(2),
     3,
     SubTag::Data,
     &encode_i64(-1),
   );
   assert_eq!(key, keyspace.pack(&logical));
-  let seq = queue_seq_key(TenantId::new(1), DatabaseId::new(2), 9);
+  let seq = queue_seq_key(TenantId::new(1), PhysDb::identity(2), 9);
   assert_eq!(seq.seq_id(), 9);
 }
 

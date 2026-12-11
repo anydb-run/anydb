@@ -125,7 +125,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if !inline {
       for (idx, chunk) in bytes.chunks(STRING_CHUNK_BYTES).enumerate() {
         let idx = u32::try_from(idx).map_err(|_| Error::TooLarge)?;
-        let chunk_key = chunk_key(self.tenant_id, self.phys_db_id.get(), version, idx);
+        let chunk_key = chunk_key(self.tenant_id, self.phys_db.get(), version, idx);
         mutation_li.push(MutationEntry::put(&chunk_key, chunk));
       }
     }

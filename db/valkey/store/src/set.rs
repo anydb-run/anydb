@@ -193,7 +193,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Builds one set membership row key.
   pub(crate) fn set_data_key_of(&self, version: u64, member: &[u8]) -> Vec<u8> {
-    set_data_key(self.tenant_id, self.phys_db_id.get(), version, member)
+    set_data_key(self.tenant_id, self.phys_db.get(), version, member)
   }
 
   /// Builds one set sampling-index row key from a member.
@@ -202,7 +202,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let hash8 = key_hash8(member);
     set_index_key(
       self.tenant_id,
-      self.phys_db_id.get(),
+      self.phys_db.get(),
       version,
       &rank,
       &hash8,
@@ -230,24 +230,24 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Builds a random `Seek` point of one set sampling index.
   pub(crate) fn set_index_seek_of(&self, version: u64, rank_be: &[u8; 8]) -> Vec<u8> {
-    set_index_seek_key(self.tenant_id, self.phys_db_id.get(), version, rank_be)
+    set_index_seek_key(self.tenant_id, self.phys_db.get(), version, rank_be)
   }
 
   /// Builds the inclusive start of one set sampling index.
   pub(crate) fn set_index_start_of(&self, version: u64) -> Vec<u8> {
-    set_index_start(self.tenant_id, self.phys_db_id.get(), version)
+    set_index_start(self.tenant_id, self.phys_db.get(), version)
   }
 
   /// Builds the exclusive end of one set sampling index.
   pub(crate) fn set_index_end_of(&self, version: u64) -> Vec<u8> {
-    set_index_end(self.tenant_id, self.phys_db_id.get(), version)
+    set_index_end(self.tenant_id, self.phys_db.get(), version)
   }
 
   /// Builds the half-open membership range of one set version.
   pub(crate) fn set_data_range(&self, version: u64) -> (Vec<u8>, Vec<u8>) {
     (
-      set_data_start(self.tenant_id, self.phys_db_id.get(), version),
-      set_data_end(self.tenant_id, self.phys_db_id.get(), version),
+      set_data_start(self.tenant_id, self.phys_db.get(), version),
+      set_data_end(self.tenant_id, self.phys_db.get(), version),
     )
   }
 

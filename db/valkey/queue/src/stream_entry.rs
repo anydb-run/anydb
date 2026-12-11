@@ -113,7 +113,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     let unique_id_li = unique_id_li(id_li);
     let key_li: Vec<Vec<u8>> = unique_id_li
       .iter()
-      .map(|id| entry_key(self.tenant_id(), self.db_id(), meta.version, *id))
+      .map(|id| entry_key(self.tenant_id(), self.phys_db(), meta.version, *id))
       .collect();
     let value_li = self.store.view_get_li(&ctx.view(), key_li).await?;
     let mut state = self.stream_state(&meta)?;
@@ -287,8 +287,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
       return Ok(Vec::new());
     };
     let count = check_count(count, self.cfg.max_item_cnt)?;
-    let begin = bound_low(self.tenant_id(), self.db_id(), meta.version, low);
-    let end = bound_high(self.tenant_id(), self.db_id(), meta.version, high);
+    let begin = bound_low(self.tenant_id(), self.phys_db(), meta.version, low);
+    let end = bound_high(self.tenant_id(), self.phys_db(), meta.version, high);
     let entry_li = if begin >= end {
       Vec::new()
     } else {

@@ -327,7 +327,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
             let idx = u32::try_from(chunk_idx).map_err(|_| Error::TooLarge)?;
             chunk_key_li.push(chunk_key(
               self.tenant_id,
-              self.phys_db_id.get(),
+              self.phys_db.get(),
               meta.version,
               idx,
             ));

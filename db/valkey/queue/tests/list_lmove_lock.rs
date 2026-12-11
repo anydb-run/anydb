@@ -9,7 +9,7 @@ use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_kv::{KvError, TiKvTxn, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{Error, QueueCfg, ValkeyQueue};
-use anydb_valkey_store::{ValkeyKeyspace, meta_key};
+use anydb_valkey_store::{PhysDb, ValkeyKeyspace, meta_key};
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -35,6 +35,10 @@ fn tenant() -> TenantId {
 
 fn db() -> DatabaseId {
   DatabaseId::new(2)
+}
+
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
 }
 
 struct Fixture {
@@ -77,7 +81,7 @@ fn same_chunk_rotation_conflicts_with_an_in_flight_del() {
     item_li.to_vec()
   );
 
-  let meta = meta_key(tenant(), db(), b"l");
+  let meta = meta_key(tenant(), phys(), b"l");
   let mut del_txn = optimistic_txn(&fixture);
   del_txn.ensure_primary(&meta);
   block_on(del_txn.lock(&[meta], true)).unwrap();

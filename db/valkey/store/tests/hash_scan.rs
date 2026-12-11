@@ -3,8 +3,8 @@ use core::{cell::Cell, future::Future};
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  Error, FieldExpireCond, HRandField, HRandFieldCfg, HScanCfg, HScanCursor, KeyValue, SetCfg,
-  ValkeyKeyspace, ValkeyStore, decode_meta, hash_field_key, meta_key,
+  Error, FieldExpireCond, HRandField, HRandFieldCfg, HScanCfg, HScanCursor, KeyValue, PhysDb,
+  SetCfg, ValkeyKeyspace, ValkeyStore, decode_meta, hash_field_key, meta_key,
 };
 use hio::MockRuntime;
 
@@ -38,6 +38,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 struct Fixture {
   store: ValkeyStore<MockTiKvClient>,
   cluster: MockCluster,
@@ -61,7 +65,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn version(&self, key: &[u8]) -> u64 {
-    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
     let raw = self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -72,7 +76,7 @@ impl Fixture {
   fn row(&self, version: u64, field: &[u8]) -> Option<Vec<u8>> {
     let physical = self
       .keyspace
-      .pack(&hash_field_key(tenant(), db(), version, field));
+      .pack(&hash_field_key(tenant(), phys(), version, field));
     self.cluster.get_value(&physical, self.cluster.tso_one())
   }
 }

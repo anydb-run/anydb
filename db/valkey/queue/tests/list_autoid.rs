@@ -9,7 +9,7 @@ use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{QueueCfg, ValkeyQueue, chunk_key};
 use anydb_valkey_store::{
-  COUNTER_SHARD_CNT, ValkeyKeyspace, ValkeyMeta, counter_slot_key, decode_meta, meta_key,
+  COUNTER_SHARD_CNT, PhysDb, ValkeyKeyspace, ValkeyMeta, counter_slot_key, decode_meta, meta_key,
 };
 
 thread_local! {
@@ -65,6 +65,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 fn setup() -> (ValkeyQueue<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let cfg = QueueCfg {
     autoid_promote_append_cnt: 2,
@@ -81,7 +85,7 @@ fn setup() -> (ValkeyQueue<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
 }
 
 fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Option<ValkeyMeta> {
-  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
   cluster
     .get_value(&physical, cluster.tso_one())
     .map(|raw| decode_meta(&raw).unwrap())
@@ -90,7 +94,7 @@ fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Opti
 fn shard_sum(cluster: &MockCluster, keyspace: &ValkeyKeyspace, version: u64) -> u64 {
   (0..COUNTER_SHARD_CNT)
     .map(|slot| {
-      let logical = counter_slot_key(tenant(), db(), version, slot);
+      let logical = counter_slot_key(tenant(), phys(), version, slot);
       let physical = keyspace.pack(&logical);
       cluster
         .get_value(&physical, cluster.tso_one())
@@ -124,7 +128,7 @@ fn hot_queue_promotes_to_autoid_and_uses_shards() {
   assert_eq!(meta.exact_len, -1);
   assert_eq!(shard_sum(&cluster, &keyspace, meta.version), 140);
   assert_eq!(block_on(queue.llen(b"q")).unwrap(), 140);
-  let first_chunk = chunk_key(&keyspace, tenant(), db(), meta.version, 1);
+  let first_chunk = chunk_key(&keyspace, tenant(), phys(), meta.version, 1);
   assert!(cluster.get_value(&first_chunk, cluster.tso_one()).is_some());
 }
 

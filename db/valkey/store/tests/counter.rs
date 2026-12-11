@@ -4,7 +4,7 @@ use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   ADAPTIVE_COUNTER_SHARD_CNT, ADAPTIVE_COUNTER_SPLIT_THRESHOLD, AdaptiveCounter, COUNTER_SHARD_CNT,
-  CounterDelta, CounterPlan, KeyValue, ONE_PC_MAX_MUTATION_CNT, ValkeyKeyspace, ValkeyMeta,
+  CounterDelta, CounterPlan, KeyValue, ONE_PC_MAX_MUTATION_CNT, PhysDb, ValkeyKeyspace, ValkeyMeta,
   ValkeyStore, ValkeyType, ZAddCfg, ZItem, counter_shard_of, counter_slot_key, decode_meta,
   encode_meta, hash_meta_empty, meta_key, zset_meta_empty,
 };
@@ -36,6 +36,10 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 struct Fixture {
   store: ValkeyStore<MockTiKvClient>,
   cluster: MockCluster,
@@ -59,7 +63,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -69,7 +73,7 @@ impl Fixture {
   fn shard(&self, version: u64, slot: u8) -> i64 {
     let physical = self
       .keyspace
-      .pack(&counter_slot_key(tenant(), db(), version, slot));
+      .pack(&counter_slot_key(tenant(), phys(), version, slot));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -99,14 +103,14 @@ impl Fixture {
       _ => Vec::new(),
     };
     let mut write_li = vec![(
-      self.keyspace.pack(&meta_key(tenant(), db(), key)),
+      self.keyspace.pack(&meta_key(tenant(), phys(), key)),
       Some(encode_meta(&meta).unwrap()),
     )];
     for (slot, value) in shard_li {
       write_li.push((
         self
           .keyspace
-          .pack(&counter_slot_key(tenant(), db(), version, *slot)),
+          .pack(&counter_slot_key(tenant(), phys(), version, *slot)),
         Some(CounterDelta::encode(*value).to_vec()),
       ));
     }
@@ -127,7 +131,7 @@ impl Fixture {
       _ => Vec::new(),
     };
     let write_li = vec![(
-      self.keyspace.pack(&meta_key(tenant(), db(), key)),
+      self.keyspace.pack(&meta_key(tenant(), phys(), key)),
       Some(encode_meta(&meta).unwrap()),
     )];
     let start_ts = self.cluster.tso_one();
@@ -235,7 +239,7 @@ fn plan_writes_only_the_target_shard_row() {
   shard_li[usize::from(slot)] = 10;
   let mut mutation_li = Vec::new();
   AdaptiveCounter::cold(0).push_mutation_li(
-    (tenant(), db(), 11),
+    (tenant(), phys(), 11),
     plan,
     &mut shard_li,
     &mut mutation_li,
@@ -243,7 +247,7 @@ fn plan_writes_only_the_target_shard_row() {
   assert_eq!(mutation_li.len(), 1);
   assert_eq!(
     mutation_li[0].key,
-    counter_slot_key(tenant(), db(), 11, slot)
+    counter_slot_key(tenant(), phys(), 11, slot)
   );
   // The stored shard value is accumulated, not overwritten by the delta.
   assert_eq!(mutation_li[0].value, CounterDelta::encode(3));
@@ -257,7 +261,7 @@ fn plan_writes_only_the_target_shard_row() {
   let mut shard_li = [0_i64; 64];
   let mut mutation_li = Vec::new();
   AdaptiveCounter::cold(0).push_mutation_li(
-    (tenant(), db(), 11),
+    (tenant(), phys(), 11),
     promote,
     &mut shard_li,
     &mut mutation_li,
@@ -265,9 +269,15 @@ fn plan_writes_only_the_target_shard_row() {
   assert_eq!(mutation_li.len(), 2);
   // The inline total seeds shard zero, and the promoting delta lands on its
   // own shard.
-  assert_eq!(mutation_li[0].key, counter_slot_key(tenant(), db(), 11, 0));
+  assert_eq!(
+    mutation_li[0].key,
+    counter_slot_key(tenant(), phys(), 11, 0)
+  );
   assert_eq!(mutation_li[0].value, CounterDelta::encode(5));
-  assert_eq!(mutation_li[1].key, counter_slot_key(tenant(), db(), 11, 3));
+  assert_eq!(
+    mutation_li[1].key,
+    counter_slot_key(tenant(), phys(), 11, 3)
+  );
   assert_eq!(mutation_li[1].value, CounterDelta::encode(2));
 }
 
@@ -277,7 +287,7 @@ fn promotion_into_shard_zero_merges_the_seed_and_delta() {
   shard_li[0] = 10;
   let mut mutation_li = Vec::new();
   AdaptiveCounter::cold(0).push_mutation_li(
-    (tenant(), db(), 11),
+    (tenant(), phys(), 11),
     CounterPlan::Promote {
       base: 5,
       slot: 0,
@@ -287,14 +297,17 @@ fn promotion_into_shard_zero_merges_the_seed_and_delta() {
     &mut mutation_li,
   );
   assert_eq!(mutation_li.len(), 1);
-  assert_eq!(mutation_li[0].key, counter_slot_key(tenant(), db(), 11, 0));
+  assert_eq!(
+    mutation_li[0].key,
+    counter_slot_key(tenant(), phys(), 11, 0)
+  );
   assert_eq!(mutation_li[0].value, CounterDelta::encode(7));
   assert_eq!(shard_li[0], 7);
 }
 
 #[test]
 fn promotion_survives_a_later_shard_zero_increment() {
-  let scope = (tenant(), db(), 11);
+  let scope = (tenant(), phys(), 11);
   let counter = AdaptiveCounter::cold(0);
   let mut shard_li = [0_i64; 64];
   let mut mutation_li = Vec::new();
@@ -320,7 +333,7 @@ fn promotion_survives_a_later_shard_zero_increment() {
   );
   assert_eq!(shard_li[0], 104);
   assert_eq!(shard_li[3], 1);
-  let zero_key = counter_slot_key(tenant(), db(), 11, 0);
+  let zero_key = counter_slot_key(tenant(), phys(), 11, 0);
   let zero_li: Vec<_> = mutation_li
     .iter()
     .filter(|entry| entry.key == zero_key)

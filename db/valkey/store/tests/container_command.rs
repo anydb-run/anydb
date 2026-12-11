@@ -3,7 +3,7 @@ use core::{cell::Cell, future::Future};
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  Error, ExpireCond, KeyValue, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyStore,
+  Error, ExpireCond, KeyValue, PhysDb, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyStore,
 };
 use hio::MockRuntime;
 
@@ -192,9 +192,15 @@ fn copy_to_db_moves_inline_external_and_replaced_versions_atomically() {
   let big = vec![b'z'; STRING_CHUNK_BYTES + 16];
   block_on(src.set(b"big", &big, SetCfg::default())).unwrap();
   assert!(block_on(src.copy_to_db(b"big", dst_db, b"big", false)).unwrap());
-  let old =
-    decode_meta(&raw_value(&cluster, &keyspace, &meta_key(tenant(), dst_db, b"big")).unwrap())
-      .unwrap();
+  let old = decode_meta(
+    &raw_value(
+      &cluster,
+      &keyspace,
+      &meta_key(tenant(), PhysDb::identity(dst_db.get()), b"big"),
+    )
+    .unwrap(),
+  )
+  .unwrap();
   assert!(old.owns_external_rows());
   block_on(src.set(b"big2", b"second", SetCfg::default())).unwrap();
   assert!(block_on(src.copy_to_db(b"big2", dst_db, b"big", true)).unwrap());
@@ -214,13 +220,10 @@ fn copy_to_db_moves_inline_external_and_replaced_versions_atomically() {
     Some(b"value".to_vec())
   );
 
-  assert!(matches!(
-    block_on(src.copy_to_db(b"absent", dst_db, b"nowhere", false)),
-    Err(Error::NoSuchKey)
-  ));
+  assert!(!block_on(src.copy_to_db(b"absent", dst_db, b"nowhere", false)).unwrap());
   assert!(matches!(
     block_on(src.copy_to_db(b"inline", src_db, b"inline", false)),
-    Err(Error::BadOption)
+    Err(Error::SameObject)
   ));
 }
 

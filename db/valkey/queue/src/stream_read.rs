@@ -259,7 +259,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
         unique_key_li.push(key.as_slice());
         group_key_li.push(group_meta_key(
           self.tenant_id(),
-          self.db_id(),
+          self.phys_db(),
           meta.version,
           group,
         )?);
