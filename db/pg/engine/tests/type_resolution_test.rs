@@ -204,9 +204,17 @@ fn alter_column_type_enum_and_drop_function_enum_argument() -> TestResult {
       "CREATE FUNCTION mood_name(mood) RETURNS text AS $$ SELECT $1::text $$ LANGUAGE sql IMMUTABLE",
     )
     .await?;
-    run(&mut session, "DROP FUNCTION mood_name(mood)").await?;
+    // A named argument keeps its type after the first space.
+    run(&mut session, "DROP FUNCTION mood_name(m mood)").await?;
     assert_eq!(
       run_err(&mut session, "DROP FUNCTION mood_name(mood)")
+        .await?
+        .sqlstate,
+      "42883"
+    );
+    // A quoted identifier resolves to the same catalog enum identity.
+    assert_eq!(
+      run_err(&mut session, "DROP FUNCTION mood_name(\"mood\")")
         .await?
         .sqlstate,
       "42883"
@@ -217,6 +225,19 @@ fn alter_column_type_enum_and_drop_function_enum_argument() -> TestResult {
         .sqlstate,
       "42704"
     );
+    // A non-numeric array dimension is not an array and stays unknown.
+    assert_eq!(
+      run_err(&mut session, "DROP FUNCTION mood_name(mood[abc])")
+        .await?
+        .sqlstate,
+      "42704"
+    );
+    run(
+      &mut session,
+      "CREATE FUNCTION mood_in(m mood) RETURNS text AS $$ SELECT $1::text $$ LANGUAGE sql IMMUTABLE",
+    )
+    .await?;
+    run(&mut session, "DROP FUNCTION mood_in(IN m mood)").await?;
 
     // A modifier-bearing array type keeps its element type in the identity.
     run(
@@ -231,6 +252,48 @@ fn alter_column_type_enum_and_drop_function_enum_argument() -> TestResult {
         .sqlstate,
       "42883"
     );
+    Ok(())
+  })
+}
+
+#[cfg(feature = "pgvector")]
+#[test]
+fn plugin_type_rejects_an_uninstalled_schema_qualifier() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session, _tenant_id, _db_id) = new_session().await?;
+    run(&mut session, "CREATE EXTENSION vector").await?;
+    // `public` and the extension's own schema qualify the plugin type.
+    run(&mut session, "CREATE TABLE ok_vec (emb public.vector(3))").await?;
+    assert_eq!(
+      run_err(
+        &mut session,
+        "CREATE TABLE bad_vec (emb fakeschema.vector(3))"
+      )
+      .await?
+      .sqlstate,
+      "42704"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn grant_preflight_resolves_an_explicit_schema_outside_search_path() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session, _tenant_id, _db_id) = new_session().await?;
+    run(&mut session, "CREATE SCHEMA s2").await?;
+    run(&mut session, "CREATE TABLE s2.t (id int8)").await?;
+    run(&mut session, "CREATE ROLE grantee").await?;
+    run(&mut session, "SET search_path = public").await?;
+    // Pre-flight must honor the explicit qualifier instead of scanning only
+    // the schemas of `search_path`.
+    run(
+      &mut session,
+      "DO $$ BEGIN GRANT SELECT ON s2.t TO grantee; END $$",
+    )
+    .await?;
     Ok(())
   })
 }

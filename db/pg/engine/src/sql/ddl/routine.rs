@@ -4,11 +4,12 @@ use anydb_kv::KvClient;
 use ihash::HashMap;
 
 use super::{
+  super::sql_type::strip_array_suffix,
   context::{
     DdlCtx, PluginDdl, enum_oid_of, node_id_part_li, node_list_part_li, resolve_create_schema,
   },
   extension::record_c_func_meta_scope,
-  parse_util::{column_type, node_list_name},
+  parse_util::{column_type, node_list_name, plugin_base_type},
   prelude::*,
 };
 #[cfg(feature = "pg_abi")]
@@ -101,19 +102,34 @@ fn resolve_catalog_arg_type<B: KvClient>(
   } else {
     lower.as_str()
   };
-  let name_end = rest
-    .find(|ch: char| ch == '(' || ch == '[' || ch.is_whitespace())
-    .unwrap_or(rest.len());
-  let part_li: Vec<&str> = rest[..name_end].split('.').collect();
-  let is_array = rest.contains('[');
+  // A named argument (`m mood`) keeps its type after the first space, so the
+  // full text is tried before the trailing type fragment.
+  resolve_catalog_type_text(engine, auth, search_li, rest).or_else(|| {
+    rest
+      .split_once(' ')
+      .and_then(|(_, tail)| resolve_catalog_type_text(engine, auth, search_li, tail.trim()))
+  })
+}
+
+/// Resolves one `DROP FUNCTION` argument fragment as a catalog or plugin type.
+fn resolve_catalog_type_text<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  search_li: &[String],
+  raw: &str,
+) -> Option<SigArgTy> {
+  let (base, is_array) = strip_array_suffix(raw);
+  let name_end = base
+    .find(|ch: char| ch == '(' || ch.is_whitespace())
+    .unwrap_or(base.len());
+  let part_li: Vec<&str> = base[..name_end]
+    .split('.')
+    .map(|part| part.trim().trim_matches('"'))
+    .collect();
   let elem = if enum_oid_of(engine, auth, &part_li, search_li).is_some() {
     SqlType::Text
   } else {
-    engine
-      .plugin_reg
-      .borrow()
-      .resolve_type(part_li.last().copied()?)
-      .map(|pt| pt.base_ty)?
+    plugin_base_type(&engine.plugin_reg.borrow(), &part_li)?
   };
   Some(if is_array {
     (SqlType::AnyArray, Some(elem))

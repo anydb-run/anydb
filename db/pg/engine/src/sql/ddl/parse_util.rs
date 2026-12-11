@@ -2,7 +2,33 @@
 
 use anydb_kv::KvClient;
 
-use super::{context::node_list_part_li, prelude::*};
+use super::{super::sql_type::strip_array_suffix, context::node_list_part_li, prelude::*};
+
+/// Resolves one plugin type and enforces its schema qualifier rules.
+///
+/// Plugin types are registered by bare name. A qualifier is accepted only for
+/// `public`, `pg_catalog`, or the schema that installed the owning extension.
+pub(super) fn plugin_base_type(reg: &PluginRegistry, part_li: &[&str]) -> Option<SqlType> {
+  let name = *part_li.last()?;
+  let base_ty = reg.resolve_type(name)?.base_ty;
+  if part_li.len() < 2 {
+    return Some(base_ty);
+  }
+  let schema = part_li[part_li.len() - 2];
+  if schema.eq_ignore_ascii_case("public") || schema.eq_ignore_ascii_case("pg_catalog") {
+    return Some(base_ty);
+  }
+  reg
+    .installed_iter()
+    .any(|ext| {
+      ext.schema.eq_ignore_ascii_case(schema)
+        && ext
+          .type_name_li
+          .iter()
+          .any(|item| item.eq_ignore_ascii_case(name))
+    })
+    .then_some(base_ty)
+}
 
 pub(super) fn node_list_name(arena: &AstArena<'_>, node_li: NodeList) -> PgResult<String> {
   let mut name = None;
@@ -225,16 +251,14 @@ pub(super) fn column_type(
     .or_else(|| raw_name.strip_prefix("pg_catalog."))
     .unwrap_or(&raw_name)
     .trim_matches('"');
-  // Plugin types are registered by bare name; a schema qualifier on one is
-  // accepted exactly like the extension runtime itself does.
-  let plugin_name = stripped.rsplit('.').next().unwrap_or(stripped);
-  if let Some(reg) = plugin_reg
-    && let Some(pt) = reg.resolve_type(plugin_name)
-  {
-    if type_name.array_dim > 0 {
-      return Ok((SqlType::AnyArray, Some(pt.base_ty), false));
+  if let Some(reg) = plugin_reg {
+    let plugin_part_li: Vec<&str> = stripped.split('.').collect();
+    if let Some(base_ty) = plugin_base_type(reg, &plugin_part_li) {
+      if type_name.array_dim > 0 {
+        return Ok((SqlType::AnyArray, Some(base_ty), false));
+      }
+      return Ok((base_ty, None, false));
     }
-    return Ok((pt.base_ty, None, false));
   }
   let (ty, elem) = resolve_type_and_elem(stripped)?;
   if type_name.array_dim > 0 && elem.is_none() {
@@ -254,12 +278,14 @@ pub(super) fn resolve_declared_type<B: KvClient>(
   type_src: &str,
 ) -> PgResult<DeclaredType> {
   let raw = type_src.trim();
-  let name_end = raw
-    .find(|ch: char| ch == '(' || ch == '[' || ch.is_whitespace())
-    .unwrap_or(raw.len());
-  let name = &raw[..name_end];
-  let is_array = raw.contains('[');
-  let part_li: Vec<&str> = name.split('.').collect();
+  let (base, is_array) = strip_array_suffix(raw);
+  let name_end = base
+    .find(|ch: char| ch == '(' || ch.is_whitespace())
+    .unwrap_or(base.len());
+  let part_li: Vec<&str> = base[..name_end]
+    .split('.')
+    .map(|part| part.trim().trim_matches('"'))
+    .collect();
   if let Some(oid) = resolve_enum(&part_li) {
     return Ok(if is_array {
       (SqlType::AnyArray, Some(SqlType::Text), Some(oid))
@@ -267,13 +293,11 @@ pub(super) fn resolve_declared_type<B: KvClient>(
       (SqlType::Text, None, Some(oid))
     });
   }
-  if let Some(bare) = part_li.last().copied()
-    && let Some(pt) = engine.plugin_reg.borrow().resolve_type(bare)
-  {
+  if let Some(base_ty) = plugin_base_type(&engine.plugin_reg.borrow(), &part_li) {
     return Ok(if is_array {
-      (SqlType::AnyArray, Some(pt.base_ty), None)
+      (SqlType::AnyArray, Some(base_ty), None)
     } else {
-      (pt.base_ty, None, None)
+      (base_ty, None, None)
     });
   }
   let (ty, elem) = resolve_type_and_elem(raw)?;

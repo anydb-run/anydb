@@ -185,7 +185,7 @@ impl<B: KvClient> DdlExecutor<B> {
         }
         Err(err) => {
           if let Err(rollback) = self
-            .rollback_index(meta, index.index_id, budget, abort)
+            .rollback_index(meta, index.index_id, budget, abort, hnsw_target)
             .await
           {
             log::warn!("index rollback failed: {rollback}");

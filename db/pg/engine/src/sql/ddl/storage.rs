@@ -1,13 +1,11 @@
 //! Table storage teardown, partition detach staging, and TRUNCATE execution.
 
-use anydb_catalog::{commit_mutation_li_at, gc_task_key};
-use anydb_kv::{KvClient, MutationEntry};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv::KvClient;
 use anydb_sysview::SetvalRequest;
 use ihash::HashMap;
 
 use super::{
-  context::{DdlCtx, KeyPair, node_id_part_li, resolve_object_schema},
+  context::{DdlCtx, node_id_part_li, resolve_object_schema},
   prelude::*,
 };
 use crate::{
@@ -35,56 +33,6 @@ pub(super) async fn drop_one_table_in<B: KvClient>(
   Ok(true)
 }
 
-/// Every secondary index stored under one physical table.
-///
-/// Plain B-tree indexes live in [`TableMeta::index_li`]; GIN and HNSW indexes
-/// are registered only in Tier-2 state, so both sources must be merged before
-/// a Mode A scope can be destroyed range by range.
-pub(super) fn physical_index_id_li<B: KvClient>(
-  engine: &EngineCtx<B>,
-  meta: &TableMeta,
-) -> Vec<i64> {
-  let table_id = meta.table_id.get();
-  let mut out: Vec<i64> = meta
-    .index_li
-    .iter()
-    .filter_map(|index| i64::try_from(index.index_id.get()).ok())
-    .collect();
-  for gin in engine.tier2.gin_snapshot_li_for_table(table_id) {
-    if let Ok(id) = i64::try_from(gin.index_id)
-      && !out.contains(&id)
-    {
-      out.push(id);
-    }
-  }
-  for hnsw in engine.tier2.hnsw_snapshot_li_for_table(table_id) {
-    if let Ok(id) = i64::try_from(hnsw.index_id)
-      && !out.contains(&id)
-    {
-      out.push(id);
-    }
-  }
-  out
-}
-
-/// Encoded key range of one dropped secondary index.
-pub(super) fn index_gc_range(
-  phys_table_id: i64,
-  scope_id: Option<ScopeId>,
-  index_id: i64,
-) -> Option<KeyPair> {
-  let range = index_scope_range(phys_table_id, index_id, scope_id);
-  let start = match range.begin {
-    KeyBound::Included(key) | KeyBound::Excluded(key) => key.to_vec(),
-    KeyBound::Unbounded => return None,
-  };
-  let end = match range.end {
-    KeyBound::Included(key) | KeyBound::Excluded(key) => key.to_vec(),
-    KeyBound::Unbounded => return None,
-  };
-  (!start.is_empty() && !end.is_empty()).then_some((start, end))
-}
-
 #[inline(never)]
 pub(super) async fn drop_table_storage<B: KvClient>(
   engine: &EngineCtx<B>,
@@ -98,26 +46,6 @@ pub(super) async fn drop_table_storage<B: KvClient>(
   // storage commit leaves the in-memory catalog untouched.
   let policy_id_li = engine.tier2.policy_id_li_for_table(tid);
   let trigger_id_li = engine.tier2.trigger_id_li_for_table(tid);
-
-  // `DdlExecutor::drop_table` queues every `physical_range_li` for Mode B tables
-  // and `scope_range_li` for `embed.meta.index_li` on Mode A tables. Collect
-  // any extra Mode A Tier-2 index ranges (GIN/HNSW not yet in `index_li`)
-  // before the descriptor is removed so they are never orphaned.
-  let mut extra_scope_range_li = Vec::new();
-  if embed.meta.scope_id.is_some() {
-    for index_id in physical_index_id_li(engine, &embed.meta) {
-      let already_in_meta = embed
-        .meta
-        .index_li
-        .iter()
-        .any(|idx| i64::try_from(idx.index_id.get()).ok() == Some(index_id));
-      if !already_in_meta
-        && let Some(pair) = index_gc_range(embed.meta.phys_table_id, embed.meta.scope_id, index_id)
-      {
-        extra_scope_range_li.push(pair);
-      }
-    }
-  }
 
   let executor = engine
     .ddl_executor()
@@ -190,52 +118,6 @@ pub(super) async fn drop_table_storage<B: KvClient>(
   )
   .await
   .map_err(engine_diag)?;
-  if !extra_scope_range_li.is_empty() {
-    enqueue_extra_gc(engine, auth, &embed.meta, extra_scope_range_li, budget).await?;
-  }
-  Ok(())
-}
-
-async fn enqueue_extra_gc<B: KvClient>(
-  engine: &EngineCtx<B>,
-  auth: &SessionIdentity,
-  meta: &TableMeta,
-  range_li: Vec<KeyPair>,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
-  let backend = engine.kv_backend();
-  let task_id = engine.tso.tso().await.map_err(store_diag)?;
-  let start_ts = engine.tso.tso().await.map_err(store_diag)?;
-  let mut task = GcTask::new(
-    task_id,
-    auth.tenant_id.get(),
-    start_ts,
-    meta.phys_table_id,
-    meta.scope_id.map(ScopeId::get),
-    range_li,
-  );
-  let gc_key = gc_task_key(task.tenant_id, task.task_id);
-  let mutation_li = vec![
-    MutationEntry::put(&gc_key, &task.encode().map_err(store_diag)?)
-      .with_assertion(Assertion::NotExist),
-  ];
-  let commit_ts = commit_mutation_li_at(
-    &backend,
-    start_ts,
-    mutation_li,
-    &gc_key,
-    budget,
-    "internal_ddl",
-  )
-  .await
-  .map_err(store_diag)?;
-  task.drop_ts = commit_ts;
-  if let Err(err) = GcQueue::new().finalise(&backend, &task, budget).await {
-    log::warn!(
-      "GC task {} stayed open after extra index cleanup committed: {err}",
-      task.task_id
-    );
-  }
   Ok(())
 }
 
@@ -428,7 +310,7 @@ pub(super) async fn exec_truncate<B: KvClient>(
       .0
       .invalidate_table(auth.tenant_id.get(), auth.db_id.get(), tid);
 
-    rebind_ext_after_truncate(engine, auth, &mut next_meta).await?;
+    rebind_ext_after_truncate(engine, auth, &next_meta)?;
 
     if let Some(slot) = engine.dir.borrow_mut().table_mut_in(
       auth.tenant_id,
@@ -488,23 +370,16 @@ pub(super) async fn exec_truncate<B: KvClient>(
   Ok(())
 }
 
-pub(super) async fn rebind_ext_after_truncate<B: KvClient>(
+pub(super) fn rebind_ext_after_truncate<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
-  meta: &mut TableMeta,
+  meta: &TableMeta,
 ) -> PgResult<()> {
   let tid = meta.table_id.get();
-  let mut gin_li = engine.tier2.gin_snapshot_li_for_table(tid);
-  let mut hnsw_li = engine.tier2.hnsw_snapshot_li_for_table(tid);
+  let gin_li = engine.tier2.gin_snapshot_li_for_table(tid);
+  let hnsw_li = engine.tier2.hnsw_snapshot_li_for_table(tid);
   if gin_li.is_empty() && hnsw_li.is_empty() {
     return Ok(());
-  }
-  for gin in &mut gin_li {
-    gin.phys_table_id = meta.phys_table_id;
-  }
-  for hnsw in &mut hnsw_li {
-    hnsw.phys_table_id = meta.phys_table_id;
-    hnsw.scope_id = meta.scope_id;
   }
   // The truncate swap already persisted the descriptor and its extension
   // payload. Re-encoding the same payload through a second CAS would only bump
