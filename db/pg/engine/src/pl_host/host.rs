@@ -37,7 +37,8 @@ use crate::{
     ddl::{PluginDdl, try_exec_ddl},
     dml_host::{HnswBuffer, run_dml},
     exec_bridge::{
-      BridgeCtx, StreamInit, TransitionTableMap, execute_query_plan_rc, prepare_query_stream_rc,
+      BridgeCtx, StreamInit, TransitionTableMap, check_plan_table_priv, execute_query_plan_rc,
+      prepare_query_stream_rc,
     },
   },
   tier2::GinPending,
@@ -301,7 +302,14 @@ impl<B: KvClient> EmbedRoutineHost<B> {
     plan: PlanIr,
     param_li: &'a [OwnedDatum],
   ) -> ExecBoundFut<'a> {
+    // Table privileges are enforced before the plan reaches storage. A plan
+    // may pre-run data-modifying CTEs, so checking inside the executor would
+    // let an unauthorized target be written before the violation surfaced.
+    let priv_res =
+      check_plan_table_priv(&self.engine, &self.auth, Some(self.catalog.as_ref()), &plan)
+        .map_err(pl_diag);
     Box::pin(async move {
+      priv_res?;
       let ctx = self.bridge();
       match plan.stmt_kind() {
         StmtKind::Select => {
@@ -475,6 +483,10 @@ impl<B: KvClient> EmbedRoutineHost<B> {
         let outcome = self.execute_bound(plan, param_li).await?;
         return Ok(EmbedCursor::rows(outcome));
       }
+      // The stream pre-runs data-modifying CTEs before compiling the query, so
+      // the privilege guard must run before the stream is built.
+      check_plan_table_priv(&self.engine, &self.auth, Some(self.catalog.as_ref()), &plan)
+        .map_err(pl_diag)?;
       let col_name_li = Rc::new(
         plan
           .output_li()
