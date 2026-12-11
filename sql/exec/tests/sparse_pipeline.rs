@@ -1,14 +1,15 @@
 //! End-to-end sparse-selection pipeline over the columnar operators.
 
-use std::error;
+use std::{cell::RefCell, error, rc::Rc};
 
-use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
+use anydb_base::{OwnedDatum, SqlArray, SqlType, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, ExecContext, FilterExec, HashJoinExec, JoinKind, LimitExec,
-  MemSpillDevice, PhysExec, Predicate, ProjectExec, ScalarExpr, SortKeySpec, SortedExec,
-  SpillBackend, SpillManager, ValuesExec,
+  AggSpec, AggregateExec, DataRow, EvalScratch, ExecContext, FilterExec, HashJoinExec, JoinKind,
+  LimitExec, MemSpillDevice, PhysExec, Predicate, ProjectExec, ScalarExpr, SlotValue, SortKeySpec,
+  SortedExec, SpillBackend, SpillManager, ValuesExec,
 };
-use anydb_plan::AggFunc;
+use anydb_expr::{BinaryOp as PlanBinaryOp, ExprNode};
+use anydb_plan::{AggFunc, ExprTy, PlanIr};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
 
@@ -265,6 +266,206 @@ fn sparse_selection_survives_join_sort_and_spill() -> TestResult {
     ));
     let row_li = collect(&mut exec).await?;
     assert_eq!(row_li, vec![row(&[10, 200])]);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn project_unnest_null_and_empty_array_emit_empty() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let input = values(vec![SqlType::Int8], vec![row(&[1]), row(&[2]), row(&[3])]);
+    // A sparse selection keeps rows 2 and 3; neither spread source produces a
+    // single output row, so the projection must not fabricate row indices.
+    let filter = Box::new(PhysExec::Filter(FilterExec::new(
+      input,
+      Predicate::Gt(ScalarExpr::Col(0), ScalarExpr::Const(int(1))),
+      vec![SqlType::Int8],
+    )));
+    let empty = OwnedDatum::Array(SqlArray::empty(SqlType::Int4));
+    let mut exec = PhysExec::Project(ProjectExec::new(
+      filter,
+      vec![
+        ScalarExpr::Col(0),
+        ScalarExpr::Unnest(Box::new(ScalarExpr::Const(OwnedDatum::Null))),
+        ScalarExpr::Unnest(Box::new(ScalarExpr::Const(empty))),
+      ],
+      vec![SqlType::Int8, SqlType::Int4, SqlType::Int4],
+    ));
+    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let chunk = exec
+      .next_chunk(&mut ctx)
+      .await?
+      .ok_or("unnest projection must emit an empty batch")?;
+    assert_eq!(chunk.row_len(), 0);
+    assert_eq!(chunk.physical_row_len(), 0);
+    assert_eq!(chunk.col_len(), 3);
+    assert!(chunk.datum(0, 0).is_none());
+    assert_eq!(collect(&mut exec).await?, Vec::<DataRow>::new());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn top_n_compact_wide_batch_within_work_mem() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    // The inner sort emits multi-row batches; each one carries payloads far
+    // above the top-N budget, so the retained batch must be compacted down to
+    // the rows the heap still references.
+    let wide = "x".repeat(2048);
+    let input_li: Vec<DataRow> = (0..1_400_i64)
+      .rev()
+      .map(|value| vec![int(value), OwnedDatum::Text(wide.clone().into())])
+      .collect();
+    let scan = values(vec![SqlType::Int8, SqlType::Text], input_li);
+    let batched = Box::new(PhysExec::Sort(Box::new(
+      SortedExec::new(
+        scan,
+        vec![SqlType::Int8, SqlType::Text],
+        vec![SortKeySpec::asc(0)],
+      )
+      .with_work_mem(1 << 20)
+      .with_spill(SpillManager::new(
+        SpillBackend::Mem(MemSpillDevice::new()),
+        1 << 20,
+      )),
+    )));
+    let mut exec = PhysExec::Sort(Box::new(
+      SortedExec::new(
+        batched,
+        vec![SqlType::Int8, SqlType::Text],
+        vec![SortKeySpec::asc(0)],
+      )
+      .with_limit(3)
+      .with_work_mem(64 * 1024),
+    ));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(
+      row_li,
+      vec![
+        vec![int(0), OwnedDatum::Text(wide.clone().into())],
+        vec![int(1), OwnedDatum::Text(wide.clone().into())],
+        vec![int(2), OwnedDatum::Text(wide.into())],
+      ]
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn wide_sort_count_lane_byte_against_work_mem() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let wide = "y".repeat(2048);
+    let input_li: Vec<DataRow> = (0..1_400_i64)
+      .rev()
+      .map(|value| vec![int(value), OwnedDatum::Text(wide.clone().into())])
+      .collect();
+    // Without a spill device the wide batch must fail the `work_mem` gate
+    // instead of silently retaining every lane.
+    let mut no_spill = PhysExec::Sort(Box::new(
+      SortedExec::new(
+        values(vec![SqlType::Int8, SqlType::Text], input_li.clone()),
+        vec![SqlType::Int8, SqlType::Text],
+        vec![SortKeySpec::asc(0)],
+      )
+      .with_work_mem(256 * 1024),
+    ));
+    let err = collect(&mut no_spill)
+      .await
+      .expect_err("a wide sort must respect work_mem");
+    assert!(matches!(err, anydb_exec::Error::WorkMemExceeded));
+
+    // A configured spill device makes the same input sort to completion.
+    let mut spilled = PhysExec::Sort(Box::new(
+      SortedExec::new(
+        values(vec![SqlType::Int8, SqlType::Text], input_li),
+        vec![SqlType::Int8, SqlType::Text],
+        vec![SortKeySpec::asc(0)],
+      )
+      .with_work_mem(256 * 1024)
+      .with_spill(SpillManager::new(
+        SpillBackend::Mem(MemSpillDevice::new()),
+        1 << 20,
+      )),
+    ));
+    let row_li = collect(&mut spilled).await?;
+    assert_eq!(row_li.len(), 1_400);
+    assert!(
+      row_li
+        .iter()
+        .enumerate()
+        .all(|(index, row)| row[0] == int(index as i64))
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn bound_expression_read_borrowed_lane() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let int_ty = || ExprTy {
+      sql_type: SqlType::Int8,
+      nullable: true,
+    };
+    let bool_ty = || ExprTy {
+      sql_type: SqlType::Bool,
+      nullable: true,
+    };
+    let mut plan = PlanIr::default();
+    let col = plan.push_expr(ExprNode::Column(0), int_ty())?;
+    let four = plan.push_expr(ExprNode::Int8(4), int_ty())?;
+    let gt = plan.push_expr(
+      ExprNode::Binary {
+        op: PlanBinaryOp::Gt,
+        left: col,
+        right: four,
+      },
+      bool_ty(),
+    )?;
+    let two = plan.push_expr(ExprNode::Int8(2), int_ty())?;
+    let doubled = plan.push_expr(
+      ExprNode::Binary {
+        op: PlanBinaryOp::Mul,
+        left: col,
+        right: two,
+      },
+      int_ty(),
+    )?;
+    let plan = Rc::new(plan);
+    let plan_ref = PlanIr::as_ref(&plan);
+    let scratch = Rc::new(RefCell::new(EvalScratch::new(&plan_ref)));
+    let bound = |expr| ScalarExpr::Bound {
+      plan: Rc::clone(&plan),
+      expr,
+      slot: SlotValue {
+        scratch: Some(Rc::clone(&scratch)),
+        ..SlotValue::default()
+      },
+    };
+    // A scratch-owning bound expression must evaluate from the borrowed lane
+    // view instead of forcing a full owning-row clone per input row.
+    assert!(!bound(gt).needs_row());
+
+    let input = values(vec![SqlType::Int8], vec![row(&[1]), row(&[5]), row(&[9])]);
+    let filter = Box::new(PhysExec::Filter(FilterExec::new(
+      input,
+      Predicate::Bound(bound(gt)),
+      vec![SqlType::Int8],
+    )));
+    let mut exec = PhysExec::Project(ProjectExec::new(
+      filter,
+      vec![bound(doubled)],
+      vec![SqlType::Int8],
+    ));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(row_li, vec![row(&[10]), row(&[18])]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

@@ -67,8 +67,8 @@ impl<B: KvClient> AggregateExec<B> {
       agg_li: &self.agg_li,
       set: &out.set,
       key_buf: SmallVec::new(),
+      distinct_buf: SmallVec::new(),
     };
-    let mut distinct_buf = SmallVec::<[u8; 32]>::new();
     let mut overflow = false;
     for reader in &mut reader_li {
       while let Some(row) = reader.next_row(ctx).await? {
@@ -78,7 +78,6 @@ impl<B: KvClient> AggregateExec<B> {
           &mut group_map,
           &mut group_li,
           &row,
-          &mut distinct_buf,
           ctx,
         )?;
         if group_table_byte(&group_li) > work_mem && out.depth < MAX_SUB_DEPTH {

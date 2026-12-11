@@ -207,14 +207,13 @@ impl<B: KvClient> ProjectExec<B> {
         out.push_owned_li(&out_row)?;
         emitted = emitted.saturating_add(1);
       }
-      if spread_cnt == 0 {
-        emitted = emitted.saturating_add(1);
-      }
     }
+    // A zero-width batch has no lane to publish through `push_owned_li`, so it
+    // reports the rows actually spread above; a NULL or empty array spreads
+    // zero rows. Every wider batch already tracks its exact row count.
     if self.out_ty.is_empty() {
       return DataChunk::with_row_cnt(Vec::new(), emitted);
     }
-    out.finish_row_cnt(emitted);
     Ok(out)
   }
 

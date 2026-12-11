@@ -182,11 +182,19 @@ impl ScalarExpr {
   pub fn needs_row(&self) -> bool {
     match self {
       Self::LaneBound { .. } => true,
-      Self::ColOffset { inner, .. } | Self::Unnest(inner) => inner.needs_row(),
+      // A plan bound expression indexes columns against the whole joined
+      // schema, so a right-side offset cannot be rebuilt from a sliced lane
+      // view; that shape keeps the owning row.
+      Self::ColOffset { inner, .. } => match inner.as_ref() {
+        Self::Bound { .. } => true,
+        _ => inner.needs_row(),
+      },
+      Self::Unnest(inner) => inner.needs_row(),
       Self::Const(_) | Self::Col(_) => false,
-      // A bound plan expression may read pseudo-columns or lane overrides that
-      // the borrowed lane view cannot reconstruct, so keep the owning row.
-      Self::Bound { .. } => true,
+      // A bound plan expression with a scratch owner reads its columns from
+      // the borrowed lane view. Only an unowned plan still needs an owning row
+      // because it has no reusable buffers to decode pseudo-columns into.
+      Self::Bound { slot, .. } => slot.scratch.is_none(),
     }
   }
 

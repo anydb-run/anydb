@@ -499,7 +499,6 @@ impl<B: KvClient> IndexLookUpExec<B> {
       if row_cnt == 0 {
         continue;
       }
-      chunk.finish_row_cnt(row_cnt);
       self.emitted = self.emitted.saturating_add(row_cnt);
       return Ok(Some(chunk));
     }
