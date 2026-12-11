@@ -4,8 +4,9 @@
 //! transaction. The copied rows are pre-committed page by page into the target
 //! version interval, so a large container never builds one unbounded write
 //! set; only the target metadata and the deletion of a replaced target are
-//! committed atomically at the end. A failure or a conflicting metadata commit
-//! queues the copied interval for the target database's GC drain.
+//! committed atomically at the end. A commit failure or a conflicting metadata
+//! commit queues the copied interval for the target database's GC drain, while
+//! a post-commit hook failure leaves the committed interval live.
 
 use core::result::Result as CoreResult;
 
@@ -137,29 +138,39 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       if !hook_key_li.contains(&dst) {
         hook_key_li.push(dst);
       }
-      if let Err(err) = self
-        .finish_txn_with_hook(commit_txn, mutation_li, &hook_key_li, hook)
+      // Only a commit failure leaves the pre-committed rows unreachable. A
+      // successful commit makes the new version live, so a later post-commit
+      // hook failure must never send it to GC.
+      let flush_li = match self
+        .commit_txn_in_db_with_hook(self.db_id, commit_txn, mutation_li, &hook_key_li, hook)
         .await
       {
-        // A conflicting metadata commit leaves the copied rows unreachable.
-        self.enqueue_gc_version(version).await?;
-        return Err(err.into());
-      }
+        Ok(flush_li) => flush_li,
+        Err(err) => {
+          self.enqueue_gc_version(version).await?;
+          return Err(err.into());
+        }
+      };
+      hook.after_commit(&flush_li).await?;
       return Ok(true);
     }
     let mut mutation_li = Vec::new();
+    // The destination is expired rather than live, so no metadata delete is
+    // staged for it; its external version still owns rows that only a GC task
+    // can reclaim.
+    for (_, meta) in &expired_li {
+      self.push_gc(meta, &mut mutation_li)?;
+    }
     if let Some(meta) = &dst_meta {
       self.push_drop(dst, meta, &mut mutation_li)?;
     }
     self.push_meta(dst, &copied, &mut mutation_li)?;
-    if let Err(err) = self
-      .finish_txn_with_hook(txn, mutation_li, &[dst], hook)
-      .await
-    {
-      // A conflicting metadata commit leaves the copied rows unreachable.
-      self.enqueue_gc_version(version).await?;
-      return Err(err.into());
-    }
+    // An inline copy owns no external rows, so a failed commit leaves nothing
+    // to reclaim.
+    let flush_li = self
+      .commit_txn_in_db_with_hook(self.db_id, txn, mutation_li, &[dst], hook)
+      .await?;
+    hook.after_commit(&flush_li).await?;
     Ok(true)
   }
 
@@ -283,13 +294,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       let dst_meta_key = meta_key(self.tenant_id, dst_db, dst);
       mutation_li.push(MutationEntry::put(&dst_meta_key, &encode_meta(&copied)?));
-      if let Err(err) = self
-        .finish_txn_in_db_with_hook(dst_db, commit_txn, mutation_li, &[dst], hook)
+      // Only a commit failure leaves the pre-committed rows unreachable.
+      let flush_li = match self
+        .commit_txn_in_db_with_hook(dst_db, commit_txn, mutation_li, &[dst], hook)
         .await
       {
-        self.enqueue_gc_version_db(dst_db, version).await?;
-        return Err(err.into());
-      }
+        Ok(flush_li) => flush_li,
+        Err(err) => {
+          self.enqueue_gc_version_db(dst_db, version).await?;
+          return Err(err.into());
+        }
+      };
+      hook.after_commit(&flush_li).await?;
       return Ok(true);
     }
     let mut mutation_li = Vec::new();
@@ -301,13 +317,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let dst_meta_key = meta_key(self.tenant_id, dst_db, dst);
     mutation_li.push(MutationEntry::put(&dst_meta_key, &encode_meta(&copied)?));
-    if let Err(err) = self
-      .finish_txn_in_db_with_hook(dst_db, txn, mutation_li, &[dst], hook)
-      .await
-    {
-      self.enqueue_gc_version_db(dst_db, version).await?;
-      return Err(err.into());
-    }
+    // An inline source owns no external rows, so a failed commit leaves
+    // nothing to reclaim.
+    let flush_li = self
+      .commit_txn_in_db_with_hook(dst_db, txn, mutation_li, &[dst], hook)
+      .await?;
+    hook.after_commit(&flush_li).await?;
     Ok(true)
   }
 

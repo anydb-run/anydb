@@ -214,11 +214,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Commits one mutation batch of `db_id` after running `hook` in the same
-  /// transaction.
+  /// transaction and flushes the reported indexes.
   pub(crate) async fn finish_txn_in_db_with_hook<H>(
     &self,
     db_id: DatabaseId,
-    mut txn: TiKvTxn<B>,
+    txn: TiKvTxn<B>,
     mutation_li: Vec<MutationEntry>,
     key_li: &[&[u8]],
     hook: &H,
@@ -227,20 +227,48 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     H: TxnHook<B>,
     H::Error: From<Error>,
   {
+    // An empty batch stages no data and never reaches the hook, so a hook
+    // failure must not be reported for a command that changed nothing.
     if mutation_li.is_empty() {
       return Ok(());
     }
+    let flush_li = self
+      .commit_txn_in_db_with_hook(db_id, txn, mutation_li, key_li, hook)
+      .await?;
+    hook.after_commit(&flush_li).await
+  }
+
+  /// Commits one mutation batch of `db_id` after running `hook` in the same
+  /// transaction, returning the indexes to flush once the commit succeeded.
+  ///
+  /// The post-commit flush is deliberately a separate step: a caller that must
+  /// reclaim pre-committed rows on failure has to know whether the batch
+  /// reached the store before it queues that reclaimed version for GC.
+  pub(crate) async fn commit_txn_in_db_with_hook<H>(
+    &self,
+    db_id: DatabaseId,
+    mut txn: TiKvTxn<B>,
+    mutation_li: Vec<MutationEntry>,
+    key_li: &[&[u8]],
+    hook: &H,
+  ) -> CoreResult<Vec<Box<str>>, H::Error>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+  {
+    if mutation_li.is_empty() {
+      return Ok(Vec::new());
+    }
     self.validate_mutation_li(db_id, &mutation_li)?;
     let Some(primary) = mutation_li.first().map(|entry| entry.key.clone()) else {
-      return Ok(());
+      return Ok(Vec::new());
     };
     txn
       .record_mutation_li(mutation_li, &primary)
       .map_err(Error::from)?;
     let flush_li = hook.attach(&mut txn, key_li).await?;
     txn.commit().await.map_err(Error::from)?;
-    hook.after_commit(&flush_li).await?;
-    Ok(())
+    Ok(flush_li)
   }
 
   /// Commits one mutation batch without a preceding transaction read.
