@@ -552,7 +552,6 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
         lookup = refreshed;
       }
       if !verify_credential(&lookup.credential, spec.password) {
-        self.record_auth_neg(tenant_id, req.resolve().role_name);
         put_wrongpass(out)?;
         return Ok(false);
       }

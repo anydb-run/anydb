@@ -1390,6 +1390,7 @@ name = "anydb_valkey_server"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
+ "anydb_catalog",
  "anydb_cdc",
  "anydb_engine_spi",
  "anydb_kv",

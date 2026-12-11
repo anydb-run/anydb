@@ -1,7 +1,7 @@
 use anydb_base::{DatabaseId, KeyspaceId, TenantId};
 use anydb_valkey_store::{
   SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyType, decode_meta, encode_meta, key_hash8, meta_key,
-  sub_key,
+  parse_meta_key, parse_user_key_scope, parse_version_key, sub_key,
 };
 
 #[test]
@@ -64,4 +64,28 @@ fn keyspace_packs_and_strips_prefix() {
   assert!(physical.starts_with(keyspace.codec().prefix()));
   assert_eq!(keyspace.strip(&physical).unwrap(), logical.as_slice());
   assert!(!keyspace.end_key().is_empty());
+}
+
+#[test]
+fn physical_key_parsers_decode_head_and_payload() {
+  let tenant_id = TenantId::new(7);
+  let db_id = DatabaseId::new(9);
+  let meta = meta_key(tenant_id, db_id, b"user:1");
+  let view = parse_meta_key(&meta).expect("meta key");
+  assert_eq!(view.tenant_id, tenant_id);
+  assert_eq!(view.db_id, db_id);
+  assert_eq!(view.hash, key_hash8(b"user:1"));
+  assert_eq!(view.key, b"user:1");
+  assert!(parse_version_key(&meta).is_none());
+  assert_eq!(parse_user_key_scope(&meta), Some((tenant_id, db_id)));
+
+  let sub = sub_key(tenant_id, db_id, 0x0102_0304_0506_0708, SubTag::Index, b"m");
+  let view = parse_version_key(&sub).expect("version key");
+  assert_eq!(view.tenant_id, tenant_id);
+  assert_eq!(view.db_id, db_id);
+  assert_eq!(view.version, 0x0102_0304_0506_0708);
+  assert_eq!(view.sub_tag, SubTag::Index);
+  assert_eq!(view.payload, b"m");
+  assert!(parse_meta_key(&sub).is_none());
+  assert_eq!(parse_user_key_scope(&sub), Some((tenant_id, db_id)));
 }

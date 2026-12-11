@@ -29,6 +29,7 @@ use crate::{acl::AclPolicy, search_hook::SearchHook, session::ValkeySession};
 
 /// Live connection identity and kill handle tracked per worker core.
 pub(crate) struct ActiveSession {
+  pub(crate) tenant_id: TenantId,
   pub(crate) tenant_name: LocalHipStr<'static>,
   pub(crate) user: LocalHipStr<'static>,
   pub(crate) abort: AbortSource,
@@ -51,6 +52,7 @@ impl ActiveSessionTable {
     self.0.borrow_mut().insert(
       session.client_id,
       ActiveSession {
+        tenant_id: session.tenant_id(),
         tenant_name,
         user,
         abort,
@@ -62,6 +64,7 @@ impl ActiveSessionTable {
   pub(crate) fn sync(&self, session: &ValkeySession) {
     if let Some(entry) = self.0.borrow_mut().get_mut(&session.client_id) {
       let (tenant_name, user) = active_identity(session);
+      entry.tenant_id = session.tenant_id();
       entry.tenant_name = tenant_name;
       entry.user = user;
     }
@@ -72,9 +75,20 @@ impl ActiveSessionTable {
     self.0.borrow_mut().remove(&client_id);
   }
 
-  /// Kills one active connection by wire `client_id`.
-  pub(crate) fn kill_by_id(&self, client_id: u64) -> u64 {
-    if let Some(entry) = self.0.borrow_mut().remove(&client_id) {
+  /// Kills one active connection by wire `client_id` inside `tenant_id`.
+  ///
+  /// The tenant must match the registered session, so a forged or colliding
+  /// identifier from another tenant can never abort this connection even if it
+  /// reaches the owning core.
+  pub(crate) fn kill_by_id(&self, tenant_id: TenantId, client_id: u64) -> u64 {
+    let mut map = self.0.borrow_mut();
+    let matches = map
+      .get(&client_id)
+      .is_some_and(|entry| entry.tenant_id == tenant_id);
+    if !matches {
+      return 0;
+    }
+    if let Some(entry) = map.remove(&client_id) {
       entry.abort.abort();
       1
     } else {
@@ -230,19 +244,29 @@ impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
     self.logical_byte.replace(0)
   }
 
-  /// Registers one actively blocked client until the returned guard drops.
+  /// Registers one blocked client and pins its queue until the guard drops.
+  ///
+  /// Pinning keeps the queue in the backend even if the bounded LRU needs its
+  /// slot, so a parked waiter is never orphaned by an unrelated insert.
   #[inline]
-  pub(crate) fn block_guard(&self) -> BlockedGuard<'_> {
-    self.backend.block_guard()
+  pub(crate) fn block_guard_queue(&self, queue: &QueueHandle<B>) -> BlockedGuard<'_, B> {
+    self.backend.block_guard_queue(queue)
   }
 }
 
-/// Keeps the active blocked-client counter of one backend balanced.
-pub(crate) struct BlockedGuard<'a>(&'a Cell<usize>);
+/// Keeps the blocked-client counter and queue pin of one backend balanced.
+pub(crate) struct BlockedGuard<'a, B: KvClient + 'static> {
+  backend: &'a ValkeyBackend<B>,
+  key: StoreKey,
+}
 
-impl Drop for BlockedGuard<'_> {
+impl<B: KvClient + 'static> Drop for BlockedGuard<'_, B> {
   fn drop(&mut self) {
-    self.0.set(self.0.get().saturating_sub(1));
+    self
+      .backend
+      .blocked_client
+      .set(self.backend.blocked_client.get().saturating_sub(1));
+    self.backend.unpin_blocked_queue(self.key);
   }
 }
 
@@ -367,6 +391,12 @@ pub struct ValkeyBackend<B: KvClient + 'static> {
   touched_db: RefCell<HashMap<TenantId, HashSet<u64>>>,
   store_map: BoundedLru<StoreKey, StoreHandle<B>>,
   queue_map: BoundedLru<StoreKey, QueueHandle<B>>,
+  /// Queues pinned while at least one consumer blocks on them.
+  ///
+  /// The bounded LRU may evict an idle engine at any insert, so a queue with a
+  /// parked waiter is held here until its waiter count returns to zero; evicting
+  /// it would orphan the waiter and hang the client forever.
+  blocked_queue_map: RefCell<HashMap<StoreKey, QueueHandle<B>>>,
   json_map: BoundedLru<StoreKey, JsonHandle<B>>,
   search_map: BoundedLru<StoreKey, SearchHandle<B>>,
   inline_max_byte: usize,
@@ -383,6 +413,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       touched_db: RefCell::new(HashMap::new()),
       store_map: BoundedLru::with_const_cap::<STORE_CACHE_CAP>(),
       queue_map: BoundedLru::with_const_cap::<QUEUE_CACHE_CAP>(),
+      blocked_queue_map: RefCell::new(HashMap::new()),
       json_map: BoundedLru::with_const_cap::<JSON_CACHE_CAP>(),
       search_map: BoundedLru::with_const_cap::<SEARCH_CACHE_CAP>(),
       inline_max_byte,
@@ -418,6 +449,16 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   pub(crate) fn record_db(&self, tenant_id: TenantId, db_id: DatabaseId) -> bool {
     let mut map = self.touched_db.borrow_mut();
     map.entry(tenant_id).or_default().insert(db_id.get())
+  }
+
+  /// Whether `tenant_id` already recorded `db_id` on this core.
+  #[inline]
+  pub(crate) fn has_db(&self, tenant_id: TenantId, db_id: DatabaseId) -> bool {
+    self
+      .touched_db
+      .borrow()
+      .get(&tenant_id)
+      .is_some_and(|set| set.contains(&db_id.get()))
   }
 
   /// Drops cached local database tracking for `tenant_id` after `FLUSHALL`.
@@ -469,7 +510,11 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     db_id: DatabaseId,
   ) -> QueueResult<Rc<ValkeyQueue<B>>> {
     self.record_db(tenant_id, db_id);
-    if let Some(queue) = self.queue_map.get(&(tenant_id, db_id)) {
+    let key = (tenant_id, db_id);
+    if let Some(queue) = self.blocked_queue_map.borrow().get(&key) {
+      return Ok(Rc::clone(queue));
+    }
+    if let Some(queue) = self.queue_map.get(&key) {
       return Ok(queue);
     }
     let cfg = QueueCfg {
@@ -483,8 +528,50 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       db_id,
       cfg,
     )?);
-    drop(self.queue_map.insert((tenant_id, db_id), Rc::clone(&queue)));
+    drop(self.queue_map.insert(key, Rc::clone(&queue)));
     Ok(queue)
+  }
+
+  /// Returns the cached queue of `(tenant_id, db_id)` without creating or
+  /// evicting anything.
+  ///
+  /// A CDC consumer uses this to reach a waiter registry it must wake; opening
+  /// a fresh engine would allocate state and could evict an unrelated cached
+  /// queue on the hot path.
+  #[must_use]
+  pub fn get_cached_queue(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> Option<Rc<ValkeyQueue<B>>> {
+    let key = (tenant_id, db_id);
+    if let Some(queue) = self.blocked_queue_map.borrow().get(&key) {
+      return Some(Rc::clone(queue));
+    }
+    self.queue_map.peek(&key)
+  }
+
+  /// Pins one queue while a consumer blocks on it.
+  ///
+  /// The engine stays reachable through [`Self::get_cached_queue`] even if the
+  /// bounded LRU evicts its normal cache slot, so the waiter is never orphaned.
+  pub(crate) fn pin_blocked_queue(&self, key: StoreKey, queue: &QueueHandle<B>) {
+    self
+      .blocked_queue_map
+      .borrow_mut()
+      .insert(key, Rc::clone(queue));
+  }
+
+  /// Releases one pinned queue once no consumer blocks on it.
+  pub(crate) fn unpin_blocked_queue(&self, key: StoreKey) {
+    let idle = self
+      .blocked_queue_map
+      .borrow()
+      .get(&key)
+      .is_none_or(|queue| queue.blocked_cnt() == 0);
+    if idle {
+      drop(self.blocked_queue_map.borrow_mut().remove(&key));
+    }
   }
 
   /// Returns the long-lived [`JsonEngine`] of `(tenant_id, db_id)`.
@@ -536,12 +623,14 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     engine
   }
 
-  /// Marks one client as actively blocked until the guard drops.
-  pub(crate) fn block_guard(&self) -> BlockedGuard<'_> {
+  /// Marks one client as blocked and pins its queue until the guard drops.
+  pub(crate) fn block_guard_queue(&self, queue: &QueueHandle<B>) -> BlockedGuard<'_, B> {
+    let key = (queue.tenant_id(), queue.db_id());
+    self.pin_blocked_queue(key, queue);
     self
       .blocked_client
       .set(self.blocked_client.get().saturating_add(1));
-    BlockedGuard(&self.blocked_client)
+    BlockedGuard { backend: self, key }
   }
 
   /// Number of clients currently blocked in this backend.

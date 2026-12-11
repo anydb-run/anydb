@@ -7,8 +7,8 @@ use anydb_valkey_store::{
   DbMapEntry, Error, PUBSUB_RETENTION_MS, SHA1_LEN, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END,
   SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC, SYS_VALKEY_GC_END, SYS_VALKEY_PUBSUB,
   SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, ValkeyKeyspace, ValkeyStore,
-  db_map_decode, db_map_encode, db_map_key, func_key, pubsub_expired, pubsub_key, pubsub_key_ts,
-  script_key,
+  db_map_decode, db_map_encode, db_map_key, func_key, parse_db_map_key, parse_pubsub_key,
+  pubsub_expired, pubsub_key, pubsub_key_ts, script_key,
 };
 use hio::MockRuntime;
 
@@ -60,6 +60,10 @@ fn system_keys_use_fixed_zerocopy_layouts() {
   assert!(pubsub.starts_with(SYS_VALKEY_PUBSUB));
   assert!(pubsub.ends_with(&42_u64.to_be_bytes()));
   assert_eq!(pubsub[SYS_VALKEY_PUBSUB.len() + 8], 1);
+  assert_eq!(
+    parse_pubsub_key(&pubsub),
+    Some((tenant(), true, b"news".as_slice(), 42))
+  );
   // A key shorter than the fixed head and tail must not read the tenant bytes
   // as a timestamp.
   let short = [SYS_VALKEY_PUBSUB, &tenant().get().to_be_bytes()[..]].concat();
@@ -68,6 +72,7 @@ fn system_keys_use_fixed_zerocopy_layouts() {
   let map = db_map_key(tenant(), 5);
   assert!(map.starts_with(SYS_VALKEY_DB_MAP));
   assert_eq!(map.len(), SYS_VALKEY_DB_MAP.len() + 16);
+  assert_eq!(parse_db_map_key(&map), Some((tenant(), 5)));
   let value = db_map_encode(DbMapEntry {
     phys_db_id: 11,
     db_epoch: 33,
@@ -89,10 +94,10 @@ fn system_keys_use_fixed_zerocopy_layouts() {
     db_map_decode(5, Some(&[0_u8; 17])),
     Err(Error::CorruptMeta)
   ));
-  assert!(!pubsub_expired(
-    PUBSUB_RETENTION_MS - 1,
-    PUBSUB_RETENTION_MS
-  ));
+  // The registry key carries a raw PD TSO; its physical milliseconds are the
+  // high bits, so the retention deadline is measured on the decoded value.
+  let fresh_ts = (PUBSUB_RETENTION_MS - 1) << 18;
+  assert!(!pubsub_expired(fresh_ts, PUBSUB_RETENTION_MS));
   assert!(pubsub_expired(0, PUBSUB_RETENTION_MS));
 }
 
@@ -259,8 +264,11 @@ fn pubsub_registry_rows_expire_by_retention() {
     .unwrap()
     .with_clock(fixed_now);
   let old = pubsub_key(tenant(), false, b"old", 0);
-  let fresh = pubsub_key(tenant(), false, b"new", fixed_now());
-  assert_eq!(pubsub_key_ts(&fresh), Some(fixed_now()));
+  // A real registry key carries the raw PD TSO, whose physical half is the
+  // retention clock; the deterministic test clock yields the same milliseconds.
+  let fresh_ts = fixed_now() << 18;
+  let fresh = pubsub_key(tenant(), false, b"new", fresh_ts);
+  assert_eq!(pubsub_key_ts(&fresh), Some(fresh_ts));
   let mut txn = block_on(begin_mock(
     cluster.clone(),
     cluster.codec("anydb").unwrap(),

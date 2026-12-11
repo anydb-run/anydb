@@ -7,10 +7,11 @@
 //! the owner core when the inbox is drained by a parked loop.
 
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind};
-use anydb_valkey_store::key_hash8;
+use anydb_valkey_store::parse_meta_key;
 use hio::{
   IoResult, RemoteWake,
   chan::oneshot::{OneshotRx, OneshotTx, channel},
+  rt::tuning::CoreState,
 };
 use hio_mesh::{CoreWakeGate, MpscInbox, MpscPush};
 
@@ -20,21 +21,18 @@ pub type KeyWakeMsg = ([u8; 8], u32);
 /// Extracts the logical key hash embedded in one physical Valkey metadata key.
 ///
 /// A CDC event names `v{tid}{did}M{hash(k)}{k}`, so hashing the whole physical
-/// key would never match the logical-key registration. The fixed `18..26` slice
-/// carries the same hash the writer used when it woke its local waiters.
+/// key would never match the logical-key registration. The exported physical
+/// key parser decodes the fixed head instead of repeating its byte offsets.
 #[must_use]
 pub fn cdc_key_hash(key: &[u8]) -> Option<[u8; 8]> {
-  if key.len() < 26 || key.first() != Some(&b'v') || key.get(17) != Some(&b'M') {
-    return None;
-  }
-  key.get(18..26)?.try_into().ok()
+  parse_meta_key(key).map(|view| view.hash)
 }
 
 /// Portable remote wake backed by a plain function pointer.
 #[derive(Clone, Copy)]
-struct RemoteWakeFn(fn() -> IoResult<()>);
+struct WakeFn(fn() -> IoResult<()>);
 
-impl RemoteWake for RemoteWakeFn {
+impl RemoteWake for WakeFn {
   #[inline]
   fn wake(&self) -> IoResult<()> {
     (self.0)()
@@ -92,7 +90,7 @@ impl Default for Waiter {
 /// another core is woken without polling.
 pub struct KeyWakeInbox {
   inbox: MpscInbox<KeyWakeMsg>,
-  remote: Option<CoreWakeGate<RemoteWakeFn>>,
+  remote: Option<CoreWakeGate<WakeFn>>,
 }
 
 impl KeyWakeInbox {
@@ -112,7 +110,18 @@ impl KeyWakeInbox {
   /// running core never pays a system call for a cross-core notification.
   #[must_use]
   pub fn with_remote(mut self, wake: fn() -> IoResult<()>) -> Self {
-    self.remote = Some(CoreWakeGate::new(RemoteWakeFn(wake)));
+    self.remote = Some(CoreWakeGate::new(WakeFn(wake)));
+    self
+  }
+
+  /// Attaches a sleep gate that drives an existing executor [`CoreState`].
+  ///
+  /// The gate and the executor must share one state; a private second state
+  /// never observes `CORE_SLEEPING`, so a parked core would miss every remote
+  /// wake.
+  #[must_use]
+  pub fn with_remote_state(mut self, wake: fn() -> IoResult<()>, core_state: CoreState) -> Self {
+    self.remote = Some(CoreWakeGate::new_with_state(WakeFn(wake), core_state));
     self
   }
 
@@ -147,13 +156,14 @@ impl KeyWakeInbox {
     let Some(key) = event.key() else {
       return false;
     };
-    let hash = cdc_key_hash(key).unwrap_or_else(|| key_hash8(key));
+    // A watch event may already name a logical key (a local foreground write),
+    // while a CDC change always names the physical metadata row.
+    let hash = cdc_key_hash(key).unwrap_or_else(|| anydb_valkey_store::key_hash8(key));
     match event.kind {
-      WatchKind::BlockingList => self.handle().wake_hash(hash, 1),
-      WatchKind::StreamRead => self.handle().wake_hash(hash, usize::MAX),
-      WatchKind::SysMeta | WatchKind::Generic => return false,
+      WatchKind::BlockingList => self.handle().wake_hash(hash, 1).is_ok(),
+      WatchKind::StreamRead => self.handle().wake_hash(hash, usize::MAX).is_ok(),
+      WatchKind::SysMeta | WatchKind::Generic => false,
     }
-    true
   }
 
   /// Translates one committed CDC key change into local waiter wakes.
@@ -165,9 +175,10 @@ impl KeyWakeInbox {
     if change.value.is_none() {
       return false;
     }
-    let hash = cdc_key_hash(&change.key).unwrap_or_else(|| key_hash8(&change.key));
-    self.handle().wake_hash(hash, usize::MAX);
-    true
+    let Some(hash) = cdc_key_hash(&change.key) else {
+      return false;
+    };
+    self.handle().wake_hash(hash, usize::MAX).is_ok()
   }
 
   /// Arms the owner core for sleep and rechecks the inbox under a full barrier.
@@ -218,26 +229,36 @@ impl WakeSlot {
 /// Thread-safe producer half of one [`KeyWakeInbox`].
 pub struct KeyWakeHandle<'a> {
   push: MpscPush<'a, KeyWakeMsg>,
-  remote: Option<&'a CoreWakeGate<RemoteWakeFn>>,
+  remote: Option<&'a CoreWakeGate<WakeFn>>,
 }
 
 impl KeyWakeHandle<'_> {
   /// Publishes one key change and the number of appended elements.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the remote wake failure instead of silently dropping it.
   #[inline]
-  pub fn wake(&self, key: &[u8], cnt: usize) {
-    self.wake_hash(key_hash8(key), cnt);
+  pub fn wake(&self, key: &[u8], cnt: usize) -> IoResult<()> {
+    self.wake_hash(anydb_valkey_store::key_hash8(key), cnt)
   }
 
   /// Publishes one already computed logical-key hash.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the remote wake failure; a core that cannot be woken would leave
+  /// its blocked consumer parked forever.
   #[inline]
-  pub fn wake_hash(&self, hash: [u8; 8], cnt: usize) {
+  pub fn wake_hash(&self, hash: [u8; 8], cnt: usize) -> IoResult<()> {
     if cnt == 0 {
-      return;
+      return Ok(());
     }
     let cnt = u32::try_from(cnt).unwrap_or(u32::MAX);
     self.push.push((hash, cnt));
-    if let Some(remote) = self.remote {
-      let _ = remote.notify();
+    match self.remote {
+      Some(remote) => remote.notify(),
+      None => Ok(()),
     }
   }
 }

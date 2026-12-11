@@ -253,7 +253,7 @@ async fn cmd_xreadgroup<B: KvClient + 'static>(
     Ok(queue) => queue,
     Err(err) => return queue_err(sink, err),
   };
-  let _guard = cfg.block.map(|_| ctx.block_guard());
+  let _guard = cfg.block.map(|_| ctx.block_guard_queue(&queue));
   let res = queue
     .xreadgroup(group, consumer, &key_li, &id_li, &cfg)
     .await;

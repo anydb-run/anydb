@@ -11,7 +11,7 @@ use anydb_base::{DatabaseId, Error as BaseError, GuardedError, TenantId, Timeout
 use anydb_kv::KvClient;
 use anydb_valkey_lua::{
   Error as LuaError, FcallArgs, FunctionRegistry, LuaHost, LuaValue, LuaVm, Result as LuaResult,
-  ScriptReply, ScriptStore, clean_line, error_table,
+  ScriptReply, ScriptStore, bind_args, clean_line, error_table,
 };
 use anydb_valkey_proto::{CmdArg, RespVersion};
 use hio::sync::AbortToken;
@@ -24,6 +24,7 @@ use crate::{
   command::is_db_independent_cmd,
   command_store::{exec_data_cmd, is_read_only_cmd, parse_i64},
   error::Error as SrvError,
+  function_restore::FunctionRestoreMode,
   key_meta::keys_allowed,
   reply::{ReplySink, arity_err_body},
   server::ValkeyServer,
@@ -304,6 +305,29 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
         Err(err) => ScriptReply::Error(format!("ERR {err}").into_bytes()),
       };
     }
+    if sub.eq_ignore_ascii_case(b"RESTORE") {
+      let Some(serialized) = rest.first() else {
+        return arity_err_reply(b"FUNCTION");
+      };
+      let mode = match rest.get(1) {
+        None => FunctionRestoreMode::Append,
+        Some(mode) if mode.eq_ignore_ascii_case(b"FLUSH") => FunctionRestoreMode::Flush,
+        Some(mode) if mode.eq_ignore_ascii_case(b"APPEND") => FunctionRestoreMode::Append,
+        Some(mode) if mode.eq_ignore_ascii_case(b"REPLACE") => FunctionRestoreMode::Replace,
+        Some(_) => return syntax_err_reply(),
+      };
+      if rest.len() > 2 {
+        return syntax_err_reply();
+      }
+      let budget = session.statement_budget(Instant::now());
+      return match self
+        .apply_function_restore(tenant_id, serialized, mode, budget, abort)
+        .await
+      {
+        Ok(()) => ScriptReply::status(b"OK"),
+        Err(err) => lua_err_reply(&err),
+      };
+    }
     if sub.eq_ignore_ascii_case(b"LIST") {
       if let Err(err) = self.sync_func_if_stale(tenant_id, abort, false).await {
         return ScriptReply::Error(format!("ERR {err}").into_bytes());
@@ -395,7 +419,9 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       return ScriptReply::error(b"ERR invalid number of keys");
     };
     let tenant_id = session.tenant_id();
-    if let Err(err) = self.sync_script_epoch(tenant_id).await {
+    if !self.script_epoch.borrow().contains_key(&tenant_id)
+      && let Err(err) = self.sync_script_epoch(tenant_id).await
+    {
       return ScriptReply::Error(format!("ERR {err}").into_bytes());
     }
     let budget = session.statement_budget(Instant::now());
@@ -413,9 +439,10 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     };
     let mut vm = LuaVm::with_shared_env(&self.lua_env, host);
     vm.set_timeout(budget);
-    // Compile and cache synchronously, then release every cache borrow before
-    // awaiting. Only the prepared prototype is held across the await, so a
-    // concurrent `SCRIPT LOAD`/`SCRIPT FLUSH`/`EVAL` can never be overwritten.
+    // Compile first and install the local cache only after the KV write
+    // commits. A concurrent `SCRIPT FLUSH` either wins the optimistic conflict
+    // or clears the cache after this call, and the epoch comparison below keeps
+    // a flushed prototype from being reinserted.
     let prepared = if is_sha {
       let store = self.script_store_rc(tenant_id);
       match store.prepare_evalsha(&mut vm, src_or_sha, key_li, arg_li) {
@@ -428,33 +455,47 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
             Ok(None) => return lua_err_reply(&LuaError::NoScript),
             Err(err) => return ScriptReply::Error(format!("ERR {err}").into_bytes()),
           };
-          let cached = self.with_tenant_lua_mut(tenant_id, |_, store| store.load(&src));
-          if let Err(err) = cached {
-            return lua_err_reply(&err);
-          }
-          self
-            .script_store_rc(tenant_id)
-            .prepare_evalsha(&mut vm, src_or_sha, key_li, arg_li)
+          let proto = match ScriptStore::compile(&src) {
+            Ok((_, proto)) => proto,
+            Err(err) => return lua_err_reply(&err),
+          };
+          self.with_tenant_lua_mut(tenant_id, |_, store| {
+            store.insert_digest(&sha1, Rc::clone(&proto));
+          });
+          bind_args(&mut vm, key_li, arg_li);
+          Ok(proto)
         }
         other => other,
       }
     } else {
-      let hex = ScriptStore::sha1hex(src_or_sha);
-      let Some(sha1) = ScriptStore::digest_from_hex(&hex) else {
-        return ScriptReply::error(b"ERR invalid script digest");
+      let (sha1, proto) = match ScriptStore::compile(src_or_sha) {
+        Ok(compiled) => compiled,
+        Err(err) => return lua_err_reply(&err),
       };
-      let existed = self.script_store_rc(tenant_id).exists(&[hex.as_ref()])[0];
-      match self.with_tenant_lua_mut(tenant_id, |_, store| {
-        store.prepare_eval(&mut vm, src_or_sha, key_li, arg_li)
-      }) {
-        Ok(proto) => {
-          if !existed && let Err(err) = self.persist_script(tenant_id, &sha1, src_or_sha).await {
-            return ScriptReply::Error(format!("ERR {err}").into_bytes());
-          }
-          Ok(proto)
-        }
-        Err(err) => Err(err),
+      let before = self
+        .script_epoch
+        .borrow()
+        .get(&tenant_id)
+        .copied()
+        .unwrap_or(0);
+      let epoch = match self.persist_script_live(tenant_id, &sha1, src_or_sha).await {
+        Ok(epoch) => epoch,
+        Err(err) => return ScriptReply::Error(format!("ERR {err}").into_bytes()),
+      };
+      let after = self
+        .script_epoch
+        .borrow()
+        .get(&tenant_id)
+        .copied()
+        .unwrap_or(before);
+      if after == before {
+        self.with_tenant_lua_mut(tenant_id, |_, store| {
+          store.insert_digest(&sha1, Rc::clone(&proto));
+        });
+        self.record_script_epoch(tenant_id, epoch);
       }
+      bind_args(&mut vm, key_li, arg_li);
+      Ok(proto)
     };
     let proto = match prepared {
       Ok(proto) => proto,
@@ -474,7 +515,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     };
     let rest = arg_li.get(1..).unwrap_or(&[]);
     let tenant_id = session.tenant_id();
-    if (sub.eq_ignore_ascii_case(b"LOAD") || sub.eq_ignore_ascii_case(b"EXISTS"))
+    if !self.script_epoch.borrow().contains_key(&tenant_id)
       && let Err(err) = self.sync_script_epoch(tenant_id).await
     {
       return ScriptReply::Error(format!("ERR {err}").into_bytes());
@@ -483,48 +524,73 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       let [src] = rest else {
         return arity_err_reply(b"SCRIPT");
       };
-      let hex = ScriptStore::sha1hex(src);
-      let Some(sha1) = ScriptStore::digest_from_hex(&hex) else {
-        return ScriptReply::error(b"ERR invalid script digest");
+      let (sha1, proto) = match ScriptStore::compile(src) {
+        Ok(compiled) => compiled,
+        Err(err) => return lua_err_reply(&err),
       };
-      let existed = self.script_store_rc(tenant_id).exists(&[hex.as_ref()])[0];
-      let loaded = self.with_tenant_lua_mut(tenant_id, |_, script_store| script_store.load(src));
-      return match loaded {
-        Ok(digest) => {
-          if !existed && let Err(err) = self.persist_script(tenant_id, &sha1, src).await {
-            return ScriptReply::Error(format!("ERR {err}").into_bytes());
-          }
-          ScriptReply::Bulk(hex_sha1(&digest))
-        }
-        Err(err) => lua_err_reply(&err),
+      let before = self
+        .script_epoch
+        .borrow()
+        .get(&tenant_id)
+        .copied()
+        .unwrap_or(0);
+      let epoch = match self.persist_script_live(tenant_id, &sha1, src).await {
+        Ok(epoch) => epoch,
+        Err(err) => return ScriptReply::Error(format!("ERR {err}").into_bytes()),
       };
+      let after = self
+        .script_epoch
+        .borrow()
+        .get(&tenant_id)
+        .copied()
+        .unwrap_or(before);
+      if after == before {
+        self.with_tenant_lua_mut(tenant_id, |_, store| {
+          store.insert_digest(&sha1, proto);
+        });
+        self.record_script_epoch(tenant_id, epoch);
+      }
+      return ScriptReply::Bulk(hex_sha1(&sha1));
     }
     if sub.eq_ignore_ascii_case(b"EXISTS") {
-      let script_store = self.script_store_rc(tenant_id);
-      let ref_li: Vec<&[u8]> = rest.iter().map(Vec::as_slice).collect();
-      let mut exists_li = script_store.exists(&ref_li);
-      for (slot, digest) in exists_li.iter_mut().zip(&ref_li) {
-        if *slot {
-          continue;
-        }
-        let Some(sha1) = ScriptStore::digest_from_hex(digest) else {
-          continue;
-        };
-        match self.load_script_source(tenant_id, &sha1).await {
-          Ok(Some(_)) => *slot = true,
-          Ok(None) => {}
-          Err(err) => return ScriptReply::Error(format!("ERR {err}").into_bytes()),
+      // An invalid digest is simply absent; the valid ones still share one
+      // snapshot batch, so a mixed request never costs a per-digest round trip.
+      let mut sha_li = Vec::with_capacity(rest.len());
+      let mut pos_li = Vec::with_capacity(rest.len());
+      let mut exists_li = vec![0_i64; rest.len()];
+      for (idx, raw) in rest.iter().enumerate() {
+        if let Some(sha1) = ScriptStore::digest_from_hex(raw) {
+          sha_li.push(sha1);
+          pos_li.push(idx);
         }
       }
-      return ScriptReply::Array(
-        exists_li
-          .into_iter()
-          .map(|ok| ScriptReply::Integer(i64::from(ok)))
-          .collect(),
-      );
+      if !sha_li.is_empty() {
+        let (remote_epoch, source_li) = match self.load_script_source_many(tenant_id, &sha_li).await
+        {
+          Ok(pair) => pair,
+          Err(err) => return ScriptReply::Error(format!("ERR {err}").into_bytes()),
+        };
+        let local_epoch = self
+          .script_epoch
+          .borrow()
+          .get(&tenant_id)
+          .copied()
+          .unwrap_or(0);
+        if local_epoch != remote_epoch {
+          self.with_tenant_lua_mut(tenant_id, |_, store| store.flush());
+          self.record_script_epoch(tenant_id, remote_epoch);
+        }
+        let store = self.script_store_rc(tenant_id);
+        for ((sha1, source), idx) in sha_li.iter().zip(source_li).zip(pos_li) {
+          if let Some(slot) = exists_li.get_mut(idx) {
+            *slot = i64::from(store.contains_digest(sha1) || source.is_some());
+          }
+        }
+      }
+      return ScriptReply::Array(exists_li.into_iter().map(ScriptReply::Integer).collect());
     }
     if sub.eq_ignore_ascii_case(b"FLUSH") {
-      return match self.flush_scripts(tenant_id).await {
+      return match self.flush_script(tenant_id).await {
         Ok(epoch) => {
           self.with_tenant_lua_mut(tenant_id, |_, script_store| script_store.flush());
           self.record_script_epoch(tenant_id, epoch);

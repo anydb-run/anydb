@@ -19,18 +19,22 @@ use crate::{
   error::{Error, Result},
 };
 
-/// Fixed byte width of every Valkey system metadata table prefix.
-pub const META_PREFIX_LEN: usize = 14;
-/// Tenant ACL override epoch table prefix.
-pub const ACE_PREFIX: &[u8; META_PREFIX_LEN] = b"SYS_VALKEY_ACE";
-/// Tenant ACL override user payload table prefix.
-pub const ACU_PREFIX: &[u8; META_PREFIX_LEN] = b"SYS_VALKEY_ACU";
-/// Reserved channel carrying one cross-node client cancel request.
-pub const CANCEL_CHANNEL: &[u8] = b"\x00valkey:cancel";
-/// Node identifier width encoded in the high bits of every wire `CLIENT ID`.
-pub const CLIENT_NODE_SHIFT: u32 = 48;
-/// Mask of the node identifier inside one wire `CLIENT ID`.
-pub const CLIENT_NODE_MASK: u64 = u64::MAX << CLIENT_NODE_SHIFT;
+/// Number of high bits carrying the owning node in every wire `CLIENT ID`.
+pub const CLIENT_NODE_BIT: u32 = 20;
+/// Number of middle bits carrying the owning worker core.
+pub const CLIENT_CORE_BIT: u32 = 8;
+/// Shift of the node field inside one wire `CLIENT ID`.
+pub const CLIENT_NODE_SHIFT: u32 = 63 - CLIENT_NODE_BIT;
+/// Shift of the core field inside one wire `CLIENT ID`.
+pub const CLIENT_CORE_SHIFT: u32 = CLIENT_NODE_SHIFT - CLIENT_CORE_BIT;
+/// Mask of the per-core sequence inside one wire `CLIENT ID`.
+pub const CLIENT_SEQ_MASK: u64 = (1_u64 << CLIENT_CORE_SHIFT) - 1;
+/// Mask of the node field inside one wire `CLIENT ID`.
+pub const CLIENT_NODE_MASK: u64 = ((1_u64 << CLIENT_NODE_BIT) - 1) << CLIENT_NODE_SHIFT;
+/// Mask of the core field inside one wire `CLIENT ID`.
+pub const CLIENT_CORE_MASK: u64 = ((1_u64 << CLIENT_CORE_BIT) - 1) << CLIENT_CORE_SHIFT;
+/// Tenant plus client tail appended to a catalog cancel-signal prefix.
+pub const CANCEL_TAIL_LEN: usize = 16;
 
 const ACL_ENC_VERSION: u8 = 1;
 const FLAG_ENABLED: u8 = 1 << 0;
@@ -41,14 +45,6 @@ const CRED_NONE: u8 = 0;
 const CRED_AUTH_NONE: u8 = 1;
 const CRED_SHA256: u8 = 2;
 const SHA256_LEN: usize = 32;
-
-/// Fixed prefix shared by tenant epoch keys and entry keys.
-#[repr(C)]
-#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-struct TenantKeyHead {
-  prefix: [u8; META_PREFIX_LEN],
-  tenant_id: U64,
-}
 
 /// Fixed big-endian metadata epoch value.
 #[repr(C)]
@@ -74,86 +70,13 @@ struct AclRuleHead {
   pat_len: U32,
 }
 
-const TENANT_KEY_HEAD_LEN: usize = size_of::<TenantKeyHead>();
 const EPOCH_VAL_LEN: usize = size_of::<EpochVal>();
 const ACL_USER_HEAD_LEN: usize = size_of::<AclUserHead>();
 const ACL_RULE_HEAD_LEN: usize = size_of::<AclRuleHead>();
 
-const _: () = assert!(TENANT_KEY_HEAD_LEN == 22);
 const _: () = assert!(EPOCH_VAL_LEN == 8);
 const _: () = assert!(ACL_USER_HEAD_LEN == 3);
 const _: () = assert!(ACL_RULE_HEAD_LEN == 12);
-
-/// Builds a tenant-scoped epoch key under `prefix`.
-#[must_use]
-pub fn epoch_key(prefix: &[u8; META_PREFIX_LEN], tenant_id: TenantId) -> Vec<u8> {
-  let head = TenantKeyHead {
-    prefix: *prefix,
-    tenant_id: U64::new(tenant_id.get()),
-  };
-  head.as_bytes().to_vec()
-}
-
-/// Builds a tenant-scoped named entry key under `prefix`.
-#[must_use]
-pub fn entry_key(prefix: &[u8; META_PREFIX_LEN], tenant_id: TenantId, name: &[u8]) -> Vec<u8> {
-  let head = TenantKeyHead {
-    prefix: *prefix,
-    tenant_id: U64::new(tenant_id.get()),
-  };
-  let mut key = Vec::with_capacity(TENANT_KEY_HEAD_LEN.saturating_add(name.len()));
-  key.extend_from_slice(head.as_bytes());
-  key.extend_from_slice(name);
-  key
-}
-
-/// Validates and strips the `(prefix, tenant_id)` header from an entry key.
-///
-/// # Errors
-///
-/// Returns [`Error::Protocol`] when the key is truncated or belongs to another prefix or tenant.
-pub fn strip_entry_name<'a>(
-  prefix: &[u8; META_PREFIX_LEN],
-  tenant_id: TenantId,
-  key: &'a [u8],
-) -> Result<&'a [u8]> {
-  let (head, rest) = TenantKeyHead::ref_from_prefix(key)
-    .map_err(|_| Error::Protocol("corrupt valkey metadata entry key"))?;
-  if head.prefix != *prefix || head.tenant_id.get() != tenant_id.get() {
-    return Err(Error::Protocol("foreign valkey metadata entry key"));
-  }
-  Ok(rest)
-}
-
-/// Builds the half-open `[start, end)` prefix scan bounds for a tenant table.
-#[must_use]
-pub fn tenant_prefix_range(
-  prefix: &[u8; META_PREFIX_LEN],
-  tenant_id: TenantId,
-) -> (Vec<u8>, Vec<u8>) {
-  let start = epoch_key(prefix, tenant_id);
-  let end = match tenant_id.get().checked_add(1) {
-    Some(next_tid) => epoch_key(prefix, TenantId::new(next_tid)),
-    // The fixed table prefix is ASCII, so incrementing its last non-`0xFF`
-    // byte yields a legal exclusive bound above every `tenant = u64::MAX` row.
-    None => prefix_end(prefix),
-  };
-  (start, end)
-}
-
-/// Increments the last non-`0xFF` byte of one fixed prefix.
-fn prefix_end(prefix: &[u8; META_PREFIX_LEN]) -> Vec<u8> {
-  let mut out = prefix.to_vec();
-  while let Some(last) = out.last_mut() {
-    if *last == 0xFF {
-      out.pop();
-    } else {
-      *last = last.saturating_add(1);
-      return out;
-    }
-  }
-  vec![0xFF]
-}
 
 /// Builds the half-open scan bounds of one tenant sparse database map.
 #[must_use]
@@ -177,18 +100,9 @@ pub fn db_map_range(tenant_id: TenantId) -> (Vec<u8>, Vec<u8>) {
 ///
 /// Returns [`Error::Protocol`] when the key is not exactly one fixed row.
 pub fn db_map_logical_id(key: &[u8]) -> Result<u64> {
-  let tail = key
-    .strip_prefix(anydb_valkey_store::SYS_VALKEY_DB_MAP)
-    .ok_or(Error::Protocol("foreign valkey db map key"))?;
-  if tail.len() != 16 {
-    return Err(Error::Protocol("corrupt valkey db map key"));
-  }
-  let raw: [u8; 8] = tail
-    .get(8..16)
-    .ok_or(Error::Protocol("corrupt valkey db map key"))?
-    .try_into()
-    .map_err(|_| Error::Protocol("corrupt valkey db map key"))?;
-  Ok(u64::from_be_bytes(raw))
+  anydb_valkey_store::parse_db_map_key(key)
+    .map(|(_, db_id)| db_id)
+    .ok_or(Error::Protocol("corrupt valkey db map key"))
 }
 
 /// Builds the epoch row of one tenant Lua function registry.
@@ -234,9 +148,17 @@ pub fn func_entry_name(tenant_id: TenantId, key: &[u8]) -> Result<&[u8]> {
 }
 
 /// Builds the epoch row of one tenant script cache.
+///
+/// The key is exactly `SYS_VALKEY_SCRIPT || tenant_id` (eight bytes after the
+/// prefix), so it is structurally distinct from the 36-byte
+/// `(tenant, sha1, epoch)` entry rows. The flush range still covers both, but
+/// [`crate::meta_kv`] skips this row when deleting the prefix.
 #[must_use]
 pub fn script_epoch_key(tenant_id: TenantId) -> Vec<u8> {
-  script_key(tenant_id, &[0_u8; SHA1_LEN], 0)
+  let mut out = Vec::with_capacity(anydb_valkey_store::SYS_VALKEY_SCRIPT.len() + 8);
+  out.extend_from_slice(anydb_valkey_store::SYS_VALKEY_SCRIPT);
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out
 }
 
 /// Builds one script cache row under the current flush epoch.
@@ -262,88 +184,90 @@ pub fn script_range(tenant_id: TenantId) -> (Vec<u8>, Vec<u8>) {
 ///
 /// Returns [`Error::Protocol`] for a truncated or foreign registry row.
 pub fn pubsub_row_parts(key: &[u8]) -> Result<PubSubKeyView> {
-  let raw = key
-    .strip_prefix(anydb_valkey_store::SYS_VALKEY_PUBSUB)
-    .ok_or(Error::Protocol("foreign valkey pubsub key"))?;
-  let head_len = 8 + 1 + 8;
-  if raw.len() < head_len {
-    return Err(Error::Protocol("truncated valkey pubsub key"));
-  }
-  let tenant_raw = raw
-    .get(..8)
-    .ok_or(Error::Protocol("truncated valkey pubsub key"))?;
-  let tenant = u64::from_be_bytes(
-    tenant_raw
-      .try_into()
-      .map_err(|_| Error::Protocol("corrupt valkey pubsub tenant"))?,
-  );
-  let is_shard = *raw
-    .get(8)
-    .ok_or(Error::Protocol("truncated valkey pubsub key"))?;
-  if is_shard > 1 {
-    return Err(Error::Protocol("corrupt valkey pubsub channel class"));
-  }
-  let channel = raw
-    .get(9..raw.len() - 8)
-    .ok_or(Error::Protocol("truncated valkey pubsub key"))?;
-  Ok((TenantId::new(tenant), is_shard == 1, channel.to_vec()))
+  anydb_valkey_store::parse_pubsub_key(key)
+    .map(|(tenant_id, is_shard, channel, _)| (tenant_id, is_shard, channel.to_vec()))
+    .ok_or(Error::Protocol("corrupt valkey pubsub key"))
 }
 
-/// Encodes the origin node and payload of one published message value.
+/// Fixed origin head of one published message value.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct PubSubValueHead {
+  origin_node: U64,
+  origin_core: U64,
+}
+
+const PUBSUB_VALUE_HEAD_LEN: usize = size_of::<PubSubValueHead>();
+const _: () = assert!(PUBSUB_VALUE_HEAD_LEN == 16);
+
+/// Fixed `(tenant, client)` tail of one catalog cancel-signal row key.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct CancelSignalTail {
+  tenant_id: U64,
+  client_id: U64,
+}
+
+const CANCEL_SIGNAL_TAIL_LEN: usize = size_of::<CancelSignalTail>();
+const _: () = assert!(CANCEL_SIGNAL_TAIL_LEN == CANCEL_TAIL_LEN);
+
+/// Encodes the origin node, origin core and payload of one published message.
 #[must_use]
-pub fn encode_pubsub_value(origin_node_id: u64, payload: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(8 + payload.len());
-  out.extend_from_slice(&origin_node_id.to_be_bytes());
+pub fn encode_pubsub_value(origin_node_id: u64, origin_core_id: u64, payload: &[u8]) -> Vec<u8> {
+  let head = PubSubValueHead {
+    origin_node: U64::new(origin_node_id),
+    origin_core: U64::new(origin_core_id),
+  };
+  let mut out = Vec::with_capacity(PUBSUB_VALUE_HEAD_LEN + payload.len());
+  out.extend_from_slice(head.as_bytes());
   out.extend_from_slice(payload);
   out
 }
+
+/// Decoded `(origin node, origin core, payload)` of one published message.
+pub type PubSubValueView<'a> = (u64, u64, &'a [u8]);
 
 /// Decodes one published message value.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Protocol`] when the origin head is truncated.
-pub fn decode_pubsub_value(raw: &[u8]) -> Result<(u64, &[u8])> {
-  let (head, payload) = raw
-    .split_at_checked(8)
-    .ok_or(Error::Protocol("truncated valkey pubsub value"))?;
-  let origin = u64::from_be_bytes(
-    head
-      .try_into()
-      .map_err(|_| Error::Protocol("corrupt valkey pubsub origin"))?,
-  );
-  Ok((origin, payload))
+/// Returns [`Error::Protocol`] when the fixed origin head is truncated.
+pub fn decode_pubsub_value(raw: &[u8]) -> Result<PubSubValueView<'_>> {
+  let (head, payload) = PubSubValueHead::ref_from_prefix(raw)
+    .map_err(|_| Error::Protocol("truncated valkey pubsub value"))?;
+  Ok((head.origin_node.get(), head.origin_core.get(), payload))
 }
 
-/// Encodes one cross-node client cancel request.
+/// Builds the key of one cross-node client cancel signal addressed to a node.
+///
+/// The catalog table prefix already binds the target node, and the fixed tail
+/// binds the target tenant and wire client identifier, so a consumer never acts
+/// on a foreign tenant's session.
 #[must_use]
-pub fn encode_cancel_signal(target_node_id: u64, client_id: u64) -> [u8; 16] {
-  let mut out = [0_u8; 16];
-  out[..8].copy_from_slice(&target_node_id.to_be_bytes());
-  out[8..].copy_from_slice(&client_id.to_be_bytes());
+pub fn cancel_signal_row_key(target_node_id: u64, tenant_id: TenantId, client_id: u64) -> Vec<u8> {
+  let tail = CancelSignalTail {
+    tenant_id: U64::new(tenant_id.get()),
+    client_id: U64::new(client_id),
+  };
+  let mut out = anydb_catalog::cancel_signal_prefix(target_node_id);
+  out.extend_from_slice(tail.as_bytes());
   out
 }
 
-/// Decodes one cross-node client cancel request.
+/// Decodes the `(tenant, client)` tail of one cancel-signal row key.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Protocol`] unless the payload is exactly one fixed signal.
-pub fn decode_cancel_signal(raw: &[u8]) -> Result<(u64, u64)> {
-  if raw.len() != 16 {
-    return Err(Error::Protocol("corrupt valkey cancel signal"));
-  }
-  let node = u64::from_be_bytes(
-    raw[..8]
-      .try_into()
-      .map_err(|_| Error::Protocol("corrupt valkey cancel node"))?,
-  );
-  let client = u64::from_be_bytes(
-    raw[8..]
-      .try_into()
-      .map_err(|_| Error::Protocol("corrupt valkey cancel client"))?,
-  );
-  Ok((node, client))
+/// Returns [`Error::Protocol`] when the key does not belong to the local node
+/// prefix or its fixed tail is truncated.
+pub fn decode_cancel_signal_tail(local_node_id: u64, key: &[u8]) -> Result<(TenantId, u64)> {
+  let prefix = anydb_catalog::cancel_signal_prefix(local_node_id);
+  let tail = key
+    .strip_prefix(prefix.as_slice())
+    .ok_or(Error::Protocol("foreign valkey cancel signal"))?;
+  let tail = CancelSignalTail::ref_from_bytes(tail)
+    .map_err(|_| Error::Protocol("corrupt valkey cancel signal"))?;
+  Ok((TenantId::new(tail.tenant_id.get()), tail.client_id.get()))
 }
 
 /// Node identifier encoded in the high bits of one wire `CLIENT ID`.
@@ -353,30 +277,40 @@ pub const fn client_node_id(client_id: u64) -> u64 {
   (client_id & CLIENT_NODE_MASK) >> CLIENT_NODE_SHIFT
 }
 
+/// Worker core encoded in the middle bits of one wire `CLIENT ID`.
+#[inline]
+#[must_use]
+pub const fn client_core_id(client_id: u64) -> u32 {
+  ((client_id & CLIENT_CORE_MASK) >> CLIENT_CORE_SHIFT) as u32
+}
+
+/// Builds one 63-bit wire `CLIENT ID` from its node, core and sequence fields.
+///
+/// Bit 63 stays clear, so the value always survives a signed wire conversion
+/// without clamping; the node and core fields never overlap the sequence, so
+/// two cores of one node cannot collide.
+#[inline]
+#[must_use]
+pub const fn make_client_id(node_id: u64, core_id: u32, seq: u64) -> u64 {
+  let node_part = (node_id << CLIENT_NODE_SHIFT) & CLIENT_NODE_MASK;
+  let core_part = ((core_id as u64) << CLIENT_CORE_SHIFT) & CLIENT_CORE_MASK;
+  let client_id = node_part | core_part | (seq & CLIENT_SEQ_MASK);
+  if client_id == 0 { 1 } else { client_id }
+}
+
 /// Extracts the logical user key appended to one physical metadata key.
 ///
-/// The physical layout is `v{tid}{did}M{hash(k)}{k}`, so the bytes after the
-/// fixed 26-byte head are exactly the key a blocked consumer registered.
+/// The exported physical key parser decodes the fixed `v{tid}{did}M{hash8}`
+/// head, so this never repeats its byte offsets.
 #[must_use]
 pub fn cdc_logical_key(key: &[u8]) -> Option<&[u8]> {
-  if key.len() <= 26 || key.first() != Some(&b'v') || key.get(17) != Some(&b'M') {
-    return None;
-  }
-  key.get(26..)
+  anydb_valkey_store::parse_meta_key(key).map(|view| view.key)
 }
 
 /// Extracts the `(tenant, database)` scope of one physical user key.
 #[must_use]
 pub fn user_key_scope(key: &[u8]) -> Option<(TenantId, u64)> {
-  if key.len() < 17 || key.first() != Some(&b'v') {
-    return None;
-  }
-  let tenant_raw: [u8; 8] = key.get(1..9)?.try_into().ok()?;
-  let db_raw: [u8; 8] = key.get(9..17)?.try_into().ok()?;
-  Some((
-    TenantId::new(u64::from_be_bytes(tenant_raw)),
-    u64::from_be_bytes(db_raw),
-  ))
+  anydb_valkey_store::parse_user_key_scope(key).map(|(tenant, db)| (tenant, db.get()))
 }
 
 /// Encodes a metadata epoch counter in canonical big-endian layout.

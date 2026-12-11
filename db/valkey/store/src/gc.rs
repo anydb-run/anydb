@@ -203,8 +203,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let mut mutation_li = Vec::new();
       for (key, _) in &pair_li {
         self.keyspace.guard_pubsub_key(self.tenant_id, key)?;
-        let ts_seq_ms = pubsub_key_ts(key).ok_or(Error::CorruptMeta)?;
-        if pubsub_expired(ts_seq_ms, now) {
+        let ts_seq = pubsub_key_ts(key).ok_or(Error::CorruptMeta)?;
+        if pubsub_expired(ts_seq, now) {
           mutation_li.push(MutationEntry::delete(key));
           done += 1;
         }

@@ -22,6 +22,9 @@ type ScriptLru = BoundedLru<[u8; 20], Rc<LuaProto>>;
 /// Return shape of one library load.
 type LibraryLoad = (Vec<u8>, Vec<Registration>);
 
+/// Digest and prototype returned by one compiled script.
+type CompiledScript = ([u8; 20], Rc<LuaProto>);
+
 /// Shebang name and remaining library body.
 type Shebang<'a> = (Vec<u8>, &'a [u8]);
 
@@ -68,10 +71,17 @@ impl ScriptStore {
     hex_digest(raw)
   }
 
+  /// Compiles one script body without touching the cache.
+  ///
+  /// Persisting the digest first and installing the prototype only after the
+  /// write commits keeps a failed load from leaving a dirty cache entry.
+  pub fn compile(src: &[u8]) -> Result<CompiledScript> {
+    Ok((sha1::digest(src), compile_source(src)?))
+  }
+
   /// Compiles and caches one script body.
   pub fn load(&mut self, src: &[u8]) -> Result<[u8; 20]> {
-    let proto = compile_source(src)?;
-    let digest = sha1::digest(src);
+    let (digest, proto) = Self::compile(src)?;
     self.entry.insert(digest, proto);
     Ok(digest)
   }
@@ -81,6 +91,20 @@ impl ScriptStore {
     let digest = sha1::digest(src);
     self.entry.insert(digest, proto);
     digest
+  }
+
+  /// Caches one prototype under an already computed digest.
+  pub fn insert_digest(&mut self, digest: &[u8; 20], proto: Rc<LuaProto>) {
+    self.entry.insert(*digest, proto);
+  }
+
+  /// Whether one raw digest is cached.
+  ///
+  /// Callers hold the digest already, so this avoids a hex round trip and the
+  /// unchecked first-slot read of the batch `exists` form.
+  #[must_use]
+  pub fn contains_digest(&self, digest: &[u8; 20]) -> bool {
+    self.entry.contains(digest)
   }
 
   /// Reports which hex digests are cached.
@@ -163,6 +187,11 @@ impl ScriptStore {
     let proto = self.prepare_evalsha(vm, digest, key_li, arg_li)?;
     vm.execute(&proto, abort).await
   }
+}
+
+/// Seeds the global `KEYS`/`ARGV` tables of one prepared invocation.
+pub fn bind_args<H: LuaHost>(vm: &mut LuaVm<H>, key_li: &[Vec<u8>], arg_li: &[Vec<u8>]) {
+  seed_arg(vm, key_li, arg_li);
 }
 
 fn seed_arg<H: LuaHost>(vm: &mut LuaVm<H>, key_li: &[Vec<u8>], arg_li: &[Vec<u8>]) {

@@ -48,7 +48,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       self.store.push_meta(key, &fresh, ctx.mutation_li)?;
       self.store.finish_txn(txn, mutation_li).await?;
       if added > 0 {
-        self.dispatch_key_all(key);
+        self.dispatch_key_all(key)?;
       }
       return Ok(Some(id));
     };
@@ -59,7 +59,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     self.store.push_meta(key, &meta, ctx.mutation_li)?;
     self.store.finish_txn(txn, mutation_li).await?;
     if added > 0 {
-      self.dispatch_key_all(key);
+      self.dispatch_key_all(key)?;
     }
     Ok(Some(id))
   }

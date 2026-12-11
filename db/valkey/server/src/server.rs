@@ -7,7 +7,7 @@ use core::{
   result::Result as CoreResult,
   time::Duration,
 };
-use std::{collections::VecDeque, rc::Rc, time::Instant};
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, KeyspaceId, TenantId, TimeoutBudget,
@@ -29,7 +29,7 @@ use hio::{
 };
 use hio_buf::LocalBufMut;
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   acl::AclPolicy,
@@ -37,8 +37,7 @@ use crate::{
   backend::{ActiveSessionTable, TenantLuaState, ValkeyBackend},
   bootstrap::seed_tenant_id,
   error::{Error, Result},
-  meta_codec::CLIENT_NODE_SHIFT,
-  meta_kv::AclEpochMap,
+  meta_codec::make_client_id,
   pubsub_hub::{PubSubHub, PubSubInbox},
   repl_command::ReplPlane,
   server_spi::ValkeyHook,
@@ -57,8 +56,6 @@ pub(crate) const CANCEL_SECRET_BYTE: usize = 16;
 const CLIENT_ID_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Inline value bound used when a listener builds its own backend.
 const DEFAULT_INLINE_VALUE_MAX_BYTE: usize = STRING_CHUNK_BYTES;
-/// Recently self-published registry keys kept to suppress the own CDC echo.
-const SELF_PUB_CAP: usize = 256;
 
 /// Cancel secret of every live driver connection.
 pub(crate) type CancelMap = HashMap<u64, [u8; CANCEL_SECRET_BYTE]>;
@@ -267,12 +264,8 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient> {
   pub(crate) usage: Option<UsageSender>,
   /// Per-core pub/sub subscriber registry.
   pub(crate) pubsub: Rc<RefCell<PubSubHub>>,
-  /// Recently published registry keys already fanned out by this core.
-  pub(crate) self_pub_li: Rc<RefCell<VecDeque<Vec<u8>>>>,
   /// Last observed `SCRIPT FLUSH` epoch per tenant.
   pub(crate) script_epoch: Rc<RefCell<HashMap<TenantId, u64>>>,
-  /// Last pub/sub registry timestamp written by this core.
-  pub(crate) pubsub_seq: Cell<u64>,
   /// Cross-core publish inbox of this worker core.
   pub(crate) mesh_in: Rc<PubSubInbox>,
   /// Watched-key snapshot stamps.
@@ -287,10 +280,15 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient> {
   pub(crate) lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
   /// Standard-library prototype reused by every script execution of this core.
   pub(crate) lua_env: SharedLuaEnv,
-  /// Per-tenant cached ACL metadata epoch for cross-node sync.
-  pub(crate) acl_epoch: AclEpochMap,
+  /// Tenants whose runtime ACL documents a CDC peer changed.
+  ///
+  /// A dirty tenant reloads its ACL documents from `<prefix>_sys` before the
+  /// next ACL-sensitive operation, so a steady-state command never polls.
+  pub(crate) acl_dirty: Rc<RefCell<HashSet<TenantId>>>,
   /// Cluster node identifier stamped into usage slices.
   node_id: u64,
+  /// Worker core index encoded into every wire connection identifier.
+  core_id: u32,
   /// Next wire connection identifier.
   conn_id: Cell<u64>,
   /// Connections accepted by this core since start.
@@ -335,6 +333,9 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
           failed = failed.saturating_add(1);
         }
       }
+    }
+    if self.consume_cancel_signal().await.is_err() {
+      failed = failed.saturating_add(1);
     }
     failed
   }
@@ -405,9 +406,7 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       default_tenant,
       usage: None,
       pubsub: Rc::new(RefCell::new(PubSubHub::new())),
-      self_pub_li: Rc::new(RefCell::new(VecDeque::new())),
       script_epoch: Rc::new(RefCell::new(HashMap::new())),
-      pubsub_seq: Cell::new(0),
       mesh_in: Rc::new(PubSubInbox::new(Rc::new(Notify::new()))),
       watch: Rc::new(RefCell::new(WatchStore::new())),
       repl: RefCell::new(ReplPlane::new()),
@@ -415,8 +414,9 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
       backend,
       lua: Rc::new(RefCell::new(HashMap::new())),
       lua_env: SharedLuaEnv::new(),
-      acl_epoch: AclEpochMap::default(),
+      acl_dirty: Rc::new(RefCell::new(HashSet::new())),
       node_id: 0,
+      core_id: 0,
       conn_id: Cell::new(0),
       total_conn: Cell::new(0),
       total_cmd: Cell::new(0),
@@ -501,17 +501,20 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     self
   }
 
+  /// Stamps the worker core index into every wire connection identifier.
+  ///
+  /// Two listeners of the same node must pass distinct core indices; otherwise
+  /// their per-core sequences could collide inside one node.
+  #[must_use]
+  pub fn with_core_id(mut self, core_id: u32) -> Self {
+    self.core_id = core_id;
+    self
+  }
+
   /// Enables immediate TLS negotiation on every accepted transport.
   #[must_use]
   pub fn with_tls(mut self, slot: TlsAcceptorSlot) -> Self {
     self.tls = Some(slot);
-    self
-  }
-
-  /// Sets the minimum interval between metadata epoch probes when stale checks run.
-  #[must_use]
-  pub fn with_meta_sync_cooldown_ms(self, cooldown_ms: u64) -> Self {
-    self.acl_epoch.set_cooldown_ms(cooldown_ms);
     self
   }
 
@@ -539,9 +542,9 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     self.default_tenant.as_ref().map(LocalHipStr::as_str)
   }
 
-  /// Kills one active connection by wire `client_id`.
-  pub(crate) fn kill_session_by_id(&self, client_id: u64) -> u64 {
-    self.active.kill_by_id(client_id)
+  /// Kills one active connection by wire `client_id` inside `tenant_id`.
+  pub(crate) fn kill_session_by_id(&self, tenant_id: TenantId, client_id: u64) -> u64 {
+    self.active.kill_by_id(tenant_id, client_id)
   }
 
   /// Kills every active connection in `tenant_name` authenticated as `user`.
@@ -561,33 +564,25 @@ impl<B: KvClient + 'static> ValkeyServer<B> {
     self.node_id
   }
 
-  /// Records one key this core already fanned out to its own subscribers.
-  ///
-  /// The CDC feed observes the same row on every core, so the publishing core
-  /// must skip exactly one delivery while its sibling cores deliver normally.
-  pub(crate) fn record_self_pub(&self, key: Vec<u8>) {
-    let mut li = self.self_pub_li.borrow_mut();
-    if li.len() >= SELF_PUB_CAP {
-      li.pop_front();
-    }
-    li.push_back(key);
+  /// Worker core index of this listener.
+  #[inline]
+  #[must_use]
+  pub(crate) const fn core_id(&self) -> u32 {
+    self.core_id
   }
 
   /// Allocates the next wire connection identifier.
   ///
-  /// The high bits carry the stateless `node_id`, so any peer can route
-  /// `CLIENT KILL ID` back to the owning node. The low bits are a per-core
-  /// sequence mixed with a golden-ratio step, so the identifier never depends
-  /// on an entropy source that could fail.
+  /// Bit 63 stays clear so the signed wire form never clamps. The high 20 bits
+  /// carry the stateless `node_id`, the next 8 carry the worker core and the
+  /// low 35 are a per-core sequence mixed with a golden-ratio step. An odd
+  /// multiplier is a bijection modulo `2^35`, so distinct per-core sequence
+  /// values never collide and two cores of one node cannot alias each other.
   fn next_client_id(&self) -> u64 {
     let seq = self.conn_id.get().wrapping_add(1).max(1);
     self.conn_id.set(seq);
-    let low_mask = (1_u64 << CLIENT_NODE_SHIFT) - 1;
-    // An odd multiplier is a bijection modulo `2^48`, so distinct per-core
-    // sequence values never collide inside one node.
-    let mixed = seq.wrapping_mul(CLIENT_ID_STEP) & low_mask;
-    let node_part = (self.node_id & 0xFFFF) << CLIENT_NODE_SHIFT;
-    (node_part | mixed).max(1)
+    let mixed = seq.wrapping_mul(CLIENT_ID_STEP);
+    make_client_id(self.node_id, self.core_id, mixed)
   }
 
   /// Negotiates one accepted transport into an authenticated connection.

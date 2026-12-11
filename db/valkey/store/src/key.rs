@@ -257,6 +257,99 @@ pub fn parse_db_id_from_user_key(tenant_id: TenantId, key: &[u8]) -> Option<u64>
   Some(head.db_id.get())
 }
 
+/// Extracts the `(tenant, database)` scope of any physical user key.
+///
+/// Both metadata and versioned sub-keys share the fixed `v{tid}{did}` head, so
+/// this decodes it once for a CDC consumer instead of repeating the offsets.
+#[must_use]
+pub fn parse_user_key_scope(raw: &[u8]) -> Option<(TenantId, DatabaseId)> {
+  let (head, _) = KeyspaceHead::ref_from_prefix(raw).ok()?;
+  if head.tag != PREFIX {
+    return None;
+  }
+  Some((
+    TenantId::new(head.tenant_id.get()),
+    DatabaseId::new(head.db_id.get()),
+  ))
+}
+
+/// Decoded scope and logical key of one physical metadata row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalMetaKey<'a> {
+  /// Tenant owning the row.
+  pub tenant_id: TenantId,
+  /// Database owning the row.
+  pub db_id: DatabaseId,
+  /// Deterministic hash embedded in the fixed head.
+  pub hash: [u8; KEY_HASH_LEN],
+  /// Logical user key appended after the fixed `v{tid}{did}M{hash8}` head.
+  pub key: &'a [u8],
+}
+
+/// Decodes one `v{tid}{did}M{hash8}{key}` physical metadata key.
+///
+/// Returns `None` for a system key, a version row or a truncated head, so a
+/// caller never has to repeat the fixed tag and slice offsets by hand.
+#[must_use]
+pub fn parse_meta_key(raw: &[u8]) -> Option<PhysicalMetaKey<'_>> {
+  let (head, rest) = KeyspaceHead::ref_from_prefix(raw).ok()?;
+  if head.tag != PREFIX {
+    return None;
+  }
+  let (tag, rest) = rest.split_first()?;
+  if *tag != META_TAG {
+    return None;
+  }
+  let (hash_raw, key) = rest.split_at_checked(KEY_HASH_LEN)?;
+  Some(PhysicalMetaKey {
+    tenant_id: TenantId::new(head.tenant_id.get()),
+    db_id: DatabaseId::new(head.db_id.get()),
+    hash: hash_raw.try_into().ok()?,
+    key,
+  })
+}
+
+/// Decoded scope, version and payload of one physical versioned sub-key row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalVersionKey<'a> {
+  /// Tenant owning the row.
+  pub tenant_id: TenantId,
+  /// Database owning the row.
+  pub db_id: DatabaseId,
+  /// Container version encoded in the key.
+  pub version: u64,
+  /// Sub-key family tag.
+  pub sub_tag: SubTag,
+  /// Family-specific payload trailing the fixed head.
+  pub payload: &'a [u8],
+}
+
+/// Decodes one `v{tid}{did}V{ver}{tag}{payload}` physical versioned sub-key.
+///
+/// Returns `None` for a metadata row, a system key, an unknown family tag or a
+/// truncated head.
+#[must_use]
+pub fn parse_version_key(raw: &[u8]) -> Option<PhysicalVersionKey<'_>> {
+  let (head, rest) = KeyspaceHead::ref_from_prefix(raw).ok()?;
+  if head.tag != PREFIX {
+    return None;
+  }
+  let (tag, rest) = rest.split_first()?;
+  if *tag != VERSION_TAG {
+    return None;
+  }
+  let (version_raw, rest) = rest.split_at_checked(size_of::<u64>())?;
+  let version = u64::from_be_bytes(version_raw.try_into().ok()?);
+  let (sub_raw, payload) = rest.split_first()?;
+  Some(PhysicalVersionKey {
+    tenant_id: TenantId::new(head.tenant_id.get()),
+    db_id: DatabaseId::new(head.db_id.get()),
+    version,
+    sub_tag: SubTag::from_tag(*sub_raw)?,
+    payload,
+  })
+}
+
 /// Fixed `(tenant, database)` head shared by every system prefix.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]

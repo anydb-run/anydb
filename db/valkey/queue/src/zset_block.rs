@@ -53,7 +53,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       .collect();
     let outcome = self.store.zadd(key, &item_li, ZAddCfg::default()).await?;
     if outcome.added > 0 {
-      self.dispatch_key(key, usize::try_from(outcome.added).unwrap_or(usize::MAX));
+      self.dispatch_key(key, usize::try_from(outcome.added).unwrap_or(usize::MAX))?;
     }
     Ok(outcome.added)
   }

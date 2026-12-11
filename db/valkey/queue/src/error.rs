@@ -25,6 +25,9 @@ pub enum Error {
   /// The auto-increment allocator rejected a reservation.
   #[error(transparent)]
   AutoId(#[from] AutoIdErr),
+  /// A cross-core wake could not reach its owner.
+  #[error(transparent)]
+  Wake(#[from] hio::IoError),
   /// The chunk payload is shorter than its declared header.
   #[error("corrupt valkey queue chunk")]
   CorruptChunk,

@@ -458,7 +458,16 @@ async fn exec_server_cmd<B: KvClient + 'static>(
     return Ok(true);
   }
   if name.eq_ignore_ascii_case(b"CONFIG") {
-    let [sub, pat] = arg_li else {
+    let Some(sub) = arg_li.first() else {
+      return arity_err(sink, b"CONFIG");
+    };
+    // Parse the subcommand before the argument count so `CONFIG SET` reports
+    // the stateless-cluster rejection instead of a misleading arity error.
+    if sub.eq_ignore_ascii_case(b"SET") {
+      sink.error_body(b"ERR CONFIG SET is disabled in stateless cluster mode")?;
+      return Ok(true);
+    }
+    let [_, pat] = arg_li else {
       return arity_err(sink, b"CONFIG");
     };
     if !sub.eq_ignore_ascii_case(b"GET") {

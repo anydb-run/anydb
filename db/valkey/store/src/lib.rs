@@ -97,15 +97,17 @@ pub use hook::{NoHook, TxnHook};
 pub use json::{JSON_ENC_CHUNKED, JSON_ENC_INLINE, JSON_INLINE_MAX_BYTES, JsonBlobStore, JsonEdit};
 pub use key::{
   ByteRange, COUNTER_SHARD_CNT, INLINE_MAX_ITEMS, JSON_TYPE_NAME, KEY_HASH_LEN, KeyValue,
-  LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE, LIST_LEN_MODE_SHARDED, STRING_CHUNK_BYTES,
-  STRING_MAX_BYTES, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END,
-  SYS_VALKEY_GC, SYS_VALKEY_GC_END, SYS_VALKEY_PREFIX_LI, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END,
-  SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, SubTag, ValkeyType, chunk_key, counter_shard_key,
-  counter_shard_of, counter_slot_key, db_end, db_prefix, gc_key, gc_queue_end, gc_queue_prefix,
-  hash_data_end, hash_data_start, hash_field_key, hash_index_key, hash_index_start, key_hash8,
-  meta_db_end, meta_db_prefix, meta_key, parse_db_id_from_user_key, set_data_end, set_data_key,
-  set_data_start, set_index_end, set_index_key, set_index_seek_key, set_index_start, sub_key,
-  tenant_end, tenant_prefix, version_end, version_start,
+  LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE, LIST_LEN_MODE_SHARDED, PhysicalMetaKey,
+  PhysicalVersionKey, STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_DB_MAP,
+  SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC, SYS_VALKEY_GC_END,
+  SYS_VALKEY_PREFIX_LI, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT,
+  SYS_VALKEY_SCRIPT_END, SubTag, ValkeyType, chunk_key, counter_shard_key, counter_shard_of,
+  counter_slot_key, db_end, db_prefix, gc_key, gc_queue_end, gc_queue_prefix, hash_data_end,
+  hash_data_start, hash_field_key, hash_index_key, hash_index_start, key_hash8, meta_db_end,
+  meta_db_prefix, meta_key, parse_db_id_from_user_key, parse_meta_key, parse_user_key_scope,
+  parse_version_key, set_data_end, set_data_key, set_data_start, set_index_end, set_index_key,
+  set_index_seek_key, set_index_start, sub_key, tenant_end, tenant_prefix, version_end,
+  version_start,
 };
 pub use keyspace::ValkeyKeyspace;
 pub use meta::{
@@ -121,8 +123,9 @@ pub use store::{ValkeyStore, View, int64_value};
 pub use store_ctx::{DEFERRED_EXPIRE_MAX, ExpiredEntry, ExpiredList, MetaLoad};
 pub use string::{Expire, GetExOpt, SetCfg, SetOutcome};
 pub use system_key::{
-  DbMapEntry, PUBSUB_RETENTION_MS, SHA1_LEN, db_map_decode, db_map_encode, db_map_key, func_key,
-  func_prefix, pubsub_end, pubsub_expired, pubsub_key, pubsub_key_ts, pubsub_prefix, script_key,
+  DbMapEntry, PUBSUB_RETENTION_MS, PubSubKeyParts, SHA1_LEN, db_map_decode, db_map_encode,
+  db_map_key, func_key, func_prefix, parse_db_map_key, parse_pubsub_key, pubsub_end,
+  pubsub_expired, pubsub_key, pubsub_key_ts, pubsub_prefix, script_key, system_key_tenant,
 };
 pub use zset::{
   ZAddCfg, ZAddOutcome, ZAggregate, ZItem, ZLexBound, ZRandMember, ZRangeBy, ZRangeCfg,

@@ -45,6 +45,11 @@ pub struct ValkeyStore<B> {
   sample_seed: Cell<u64>,
   /// Largest string or JSON document stored inline in its metadata row.
   inline_max_byte: usize,
+  /// Transaction-source marker carried by every write of this engine.
+  ///
+  /// Zero keeps the ordinary SQL source; a replica applier sets it to the
+  /// inbound `ReplicaTag` so downstream change streams can drop the loop.
+  txn_source: u64,
   /// Expired containers discovered by a foreground read.
   ///
   /// Read commands return immediately and leave their cleanup here; the next
@@ -112,6 +117,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       last_ts: Cell::new(0),
       sample_seed: Cell::new(SAMPLE_SEED_STEP),
       inline_max_byte: STRING_CHUNK_BYTES,
+      txn_source: 0,
       deferred_expire: RefCell::new(DeferredExpire::default()),
     })
   }
@@ -123,6 +129,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   #[must_use]
   pub fn with_inline_max_byte(mut self, inline_max_byte: usize) -> Self {
     self.inline_max_byte = inline_max_byte.clamp(1, STRING_CHUNK_BYTES);
+    self
+  }
+
+  /// Stamps one transaction-source marker onto every write of this engine.
+  ///
+  /// A replica applier passes its inbound `ReplicaTag`, so a downstream change
+  /// stream can recognise and drop the write it originated. Zero keeps the
+  /// ordinary SQL source and writes no marker.
+  #[must_use]
+  pub fn with_txn_source(mut self, tag: u64) -> Self {
+    self.txn_source = tag;
     self
   }
 
@@ -226,12 +243,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Starts one optimistic transaction for a read-modify-write command.
   pub async fn begin_txn(&self) -> Result<TiKvTxn<B>> {
-    let txn = TiKvTxn::begin(
-      self.backend.clone(),
-      TxnCfg::optimistic(),
-      TimeoutBudget::empty(),
-    )
-    .await?;
+    let mut cfg = TxnCfg::optimistic();
+    if self.txn_source != 0 {
+      cfg.txn_source = self.txn_source;
+    }
+    let txn = TiKvTxn::begin(self.backend.clone(), cfg, TimeoutBudget::empty()).await?;
     self.last_ts.set(txn.start_ts());
     Ok(txn)
   }

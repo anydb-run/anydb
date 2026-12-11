@@ -34,6 +34,7 @@ mod command_string;
 mod command_zset;
 mod command_zset_more;
 mod error;
+mod function_restore;
 mod key_meta;
 pub mod meta_codec;
 mod meta_kv;

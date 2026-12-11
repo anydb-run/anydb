@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
+anydb_catalog.workspace = true
 anydb_cdc.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_kv.workspace = true

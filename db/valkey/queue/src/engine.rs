@@ -350,23 +350,33 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   }
 
   /// Wakes up to `cnt` waiters registered on one key.
-  pub(crate) fn dispatch_key(&self, key: &[u8], cnt: usize) {
+  ///
+  /// # Errors
+  ///
+  /// Forwards the remote wake failure so a caller never believes a blocked
+  /// consumer on another core was reached when the wake syscall failed.
+  pub(crate) fn dispatch_key(&self, key: &[u8], cnt: usize) -> Result<()> {
     if cnt == 0 {
-      return;
+      return Ok(());
     }
-    self.wake_handle().wake(key, cnt);
+    self.wake_handle().wake(key, cnt)?;
     for handle in &self.fanout {
-      handle.wake(key, cnt);
+      handle.wake(key, cnt)?;
     }
     self.pump_wake();
+    Ok(())
   }
 
   /// Wakes every waiter registered on one key.
   ///
   /// Stream entries are retained after a read, so one append must let every
   /// blocked reader recheck the key instead of serving only the oldest one.
-  pub(crate) fn dispatch_key_all(&self, key: &[u8]) {
-    self.dispatch_key(key, usize::MAX);
+  ///
+  /// # Errors
+  ///
+  /// Forwards the remote wake failure.
+  pub(crate) fn dispatch_key_all(&self, key: &[u8]) -> Result<()> {
+    self.dispatch_key(key, usize::MAX)
   }
 
   /// Translates one CDC key event into local waiter wakeups.
@@ -379,11 +389,10 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       return 0;
     };
     match event.kind {
-      WatchKind::BlockingList => self.dispatch_key(key, 1),
-      WatchKind::StreamRead => self.dispatch_key_all(key),
-      WatchKind::SysMeta | WatchKind::Generic => return 0,
+      WatchKind::BlockingList => usize::from(self.dispatch_key(key, 1).is_ok()),
+      WatchKind::StreamRead => usize::from(self.dispatch_key_all(key).is_ok()),
+      WatchKind::SysMeta | WatchKind::Generic => 0,
     }
-    1
   }
 
   /// Registers one waiter and returns its RAII guard.
