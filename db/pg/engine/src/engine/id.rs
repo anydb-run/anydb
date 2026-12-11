@@ -221,8 +221,19 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Records the worker core index of this engine inside its compute node.
-  pub fn set_core_id(&self, core_id: usize) {
+  ///
+  /// # Errors
+  ///
+  /// Returns a configuration failure when `core_id` exceeds the wire core
+  /// field; silently truncating it would alias two sibling cores.
+  pub fn set_core_id(&self, core_id: usize) -> Result<()> {
+    if core_id > PID_CORE_MAX {
+      return Err(Error::Config(String::from(
+        "core id must stay inside the wire core field",
+      )));
+    }
     self.core_id.set(core_id);
+    Ok(())
   }
 
   /// Whether the wire `pid` was allocated by the server core `core`.

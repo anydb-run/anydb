@@ -161,7 +161,7 @@ pub(crate) fn topology_until_with_plugin_set(
   let uds_enabled = pg_enabled && cfg.uds_path().is_some();
   let server_cnt = (worker_cnt * worker_server_cnt(pg_enabled, tls_enabled, uds_enabled)).max(1);
   check_cancel_core_cnt(server_cnt)?;
-  let (hub, port_li) = CancelHub::new(server_cnt);
+  let (hub, port_li) = CancelHub::new(server_cnt).map_err(|err| Error::Server(err.to_string()))?;
   let mut plan = CancelPlan {
     hub,
     port_li: port_li.into_iter().map(Some).collect(),
@@ -177,7 +177,8 @@ pub(crate) fn topology_until_with_plugin_set(
   let mut cancel_recv_li = Vec::with_capacity(worker_cnt);
   for local in 0..worker_cnt {
     let (tx, rx) = mpmc::bounded_async::<WorkerCancel>(1);
-    let _ = tx.try_send(plan.for_worker(local));
+    tx.try_send(plan.for_worker(local))
+      .map_err(|_| Error::Server(String::from("cancel inbox routing failed")))?;
     cancel_send_li.push(tx);
     cancel_recv_li.push(rx);
   }
@@ -195,7 +196,9 @@ pub(crate) fn topology_until_with_plugin_set(
       .collect();
     let my_rx = peer_db_mailboxes[local].1.clone();
     let (slot_tx, slot_rx) = mpmc::bounded_async::<PeerDbBus>(1);
-    let _ = slot_tx.try_send(PeerDbBus { peer_tx_li, my_rx });
+    slot_tx
+      .try_send(PeerDbBus { peer_tx_li, my_rx })
+      .map_err(|_| Error::Server(String::from("peer database bus routing failed")))?;
     peer_db_slot_li.push(slot_rx);
   }
   // One stop bus per worker: a failure on any core wakes every sibling without
@@ -211,7 +214,9 @@ pub(crate) fn topology_until_with_plugin_set(
   #[cfg(feature = "valkey")]
   let valkey_usage = usage_sender.clone();
   let (usage_recv_tx, usage_recv_rx) = mpmc::bounded_async::<UsageReceiver>(1);
-  let _ = usage_recv_tx.try_send(usage_receiver);
+  usage_recv_tx
+    .try_send(usage_receiver)
+    .map_err(|_| Error::Server(String::from("usage receiver routing failed")))?;
   let engine_cfg = cfg.engine.clone();
   let infra_stop_rx = stop_rx.clone();
   let boot_li = anydb::run_topology_with_plugin_set_and_usage(
@@ -265,7 +270,9 @@ pub(crate) fn topology_until_with_plugin_set(
               let registry = CancelRegistry::new().map_err(|err| Error::Server(err.to_string()))?;
               // Sibling cores share the node id but are distinct engines, so
               // the notice echo of one core is not suppressed on another.
-              engine.set_core_id(local);
+              engine
+                .set_core_id(local)
+                .map_err(|err| Error::Server(err.to_string()))?;
               let (net, tls) = if pg_enabled {
                 let net = net_cfg(&worker_cfg, engine.node_id_wire())?;
                 let tls = tls_listener_cfg(&worker_cfg, &net, engine.node_id_wire())?;
@@ -338,7 +345,11 @@ pub(crate) fn topology_until_with_plugin_set(
         };
         if result.is_err() {
           for tx in &stop_tx_li {
-            let _ = tx.try_send(());
+            if tx.try_send(()).is_err() {
+              // Every full or closed sibling stop bus already carries a
+              // pending shutdown, so the failure is diagnostic only.
+              log::warn!("anydbd: a worker stop bus rejected the shutdown notice");
+            }
           }
         }
         result.map_err(|err| err.to_string())

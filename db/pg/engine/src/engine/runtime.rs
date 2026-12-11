@@ -1,7 +1,7 @@
 //! Engine construction and core runtime plumbing.
 
 use anydb_kv::GcPd;
-use anydb_net::PID_NODE_MASK;
+use anydb_net::{PID_CORE_MAX, PID_NODE_MASK};
 use anydb_runtime::runtime::{CdcOpen, compression_cfg, unique_node_id};
 
 use super::*;
@@ -154,13 +154,18 @@ impl<B: KvClient> EngineCtx<B> {
     real: Option<(TiKvTransport, Rc<PdClient>)>,
     lock_wake: Rc<MeshLockWake>,
   ) -> Result<Self> {
-    let node_id = NodeId::new(u64::from(node_id))
-      .ok_or_else(|| Error::Config(String::from("node id must be non-zero")))?;
-    if node_id.get() & u64::from(PID_NODE_MASK) == 0 {
+    if !(1..=PID_NODE_MASK).contains(&node_id) {
       return Err(Error::Config(String::from(
-        "node id must map to a non-zero 12-bit wire field",
+        "node id must stay inside the 12-bit wire node field",
       )));
     }
+    if core_id > PID_CORE_MAX {
+      return Err(Error::Config(String::from(
+        "core id must stay inside the wire core field",
+      )));
+    }
+    let node_id = NodeId::new(u64::from(node_id))
+      .ok_or_else(|| Error::Config(String::from("node id must be non-zero")))?;
     let keyspace = backend.keyspace().clone();
     let catalog = Rc::new(Catalog::new(backend.clone())?);
     let auto_id = Rc::new(AutoIdCache::new(bounded_auto_id(backend.clone(), cfg)?));
@@ -176,12 +181,11 @@ impl<B: KvClient> EngineCtx<B> {
       .is_some()
       .then(|| Rc::new(CoprClient::new(backend.clone())));
     let tso = EmbedTso::new(backend.clone());
-    let (plugin_reg, plugin_host) = init_plugin_set();
+    let (plugin_reg, plugin_host) = init_plugin_set()?;
     let schema_validator = node_proof(node_id);
-    let advisory_owner = LeaseOwnerId::new(core_owner_raw_of(
-      node_id,
-      u32::try_from(core_id).unwrap_or(u32::MAX),
-    ));
+    // The core id was validated against the wire core field above, so the
+    // narrowing cast is exact.
+    let advisory_owner = LeaseOwnerId::new(core_owner_raw_of(node_id, core_id as u32));
     let advisory = Rc::new(AdvisoryLockManager::from_shared_opt(
       Rc::clone(&catalog),
       Some(schema_validator.node_id()),
@@ -301,9 +305,7 @@ impl EngineCtx {
     let client = transport.client_for(keyspace.clone());
     let node_id = match cfg.node_id {
       Some(node_id) => node_id,
-      // A generated id whose low wire bits are all zero would decode as the
-      // reserved node zero, so keep the random id but pin its low bit.
-      None => unique_node_id()? | 1,
+      None => unique_node_id()?,
     };
     let mut engine = Self::from_parts(
       client,

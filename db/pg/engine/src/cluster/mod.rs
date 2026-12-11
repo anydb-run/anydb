@@ -123,6 +123,15 @@ impl<B: KvClient> EngineCtx<B> {
     node_pid_of(self.node_id)
   }
 
+  /// Wire (32-bit) broadcast pid of this compute node.
+  ///
+  /// The node field was validated at construction, so the positive 31-bit pid
+  /// needs no fallible narrowing before it enters a wire comparison.
+  #[inline]
+  pub fn node_pid_u32(&self) -> u32 {
+    self.node_pid() as u32
+  }
+
   /// Wire (32-bit) view of this core's node identity.
   #[inline]
   pub const fn node_id_wire(&self) -> u32 {
@@ -235,35 +244,41 @@ impl<B: KvClient> EngineCtx<B> {
     Ok(())
   }
 
-  /// Activity rows visible to `(tenant, db)`, including local backends.
+  /// Business activity rows visible to `(tenant, db)`.
   ///
-  /// The scope filters both row families at the entry point, so a direct
-  /// caller can never observe another tenant's or database's backends through
-  /// a stale cluster-view entry. The ACL-aware system view uses
-  /// [`Self::cluster_activity_all_li`] instead and applies the session clamp.
+  /// Only real backend sessions belong to a tenant scope; cluster compute-node
+  /// rows are not tenant data and are deliberately excluded, so a caller can
+  /// never treat a node broadcast pid as one of its own backends. The ACL-aware
+  /// system view uses [`Self::cluster_activity_all_li`] instead.
   pub fn cluster_activity_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<ActivityMeta> {
     self.activity_scope_li(Some((tenant, db)))
   }
 
   /// Activity rows of every scope, filtered later by the session clamp.
   ///
-  /// Node rows keep the reserved system scope so the view's `admits` rule
-  /// decides their visibility exactly as it does for local backends.
+  /// Node rows carry the reserved system scope `(TenantId(0), DatabaseId(0))`
+  /// so the view's `admits` rule decides their visibility exactly as it does
+  /// for local backends.
   pub fn cluster_activity_all_li(&self) -> Vec<ActivityMeta> {
     self.activity_scope_li(None)
   }
 
   /// Collects activity rows under an optional exact `(tenant, db)` scope.
+  ///
+  /// Node rows only appear in the unscoped cluster-wide view; a scoped caller
+  /// receives its own business sessions and nothing that is not tenant data.
   fn activity_scope_li(&self, scope: Option<(TenantId, DatabaseId)>) -> Vec<ActivityMeta> {
-    let view = self.cluster_view.borrow();
-    let mut row_li: Vec<ActivityMeta> = view
-      .node_lease_li
-      .iter()
-      .map(|lease| match scope {
-        Some((tenant, db)) => node_activity(lease, tenant, db),
-        None => node_activity(lease, TenantId::new(0), DatabaseId::new(0)),
-      })
-      .collect();
+    let mut row_li: Vec<ActivityMeta> = Vec::new();
+    if scope.is_none() {
+      row_li.extend(
+        self
+          .cluster_view
+          .borrow()
+          .node_lease_li
+          .iter()
+          .map(|lease| node_activity(lease, TenantId::new(0), DatabaseId::new(0))),
+      );
+    }
     let reg = self.activity_map.borrow();
     for (pid, activity) in reg.iter() {
       let visible =
@@ -298,14 +313,19 @@ impl<B: KvClient> EngineCtx<B> {
     }
     let ts = self.tso.tso().await.map_err(Error::Kv)?;
     let expire_ts_ms = tso_physical_ms(ts).saturating_add(CANCEL_SIGNAL_TTL_MS);
-    let node_pid = u32::try_from(self.node_pid()).unwrap_or(0);
+    let node_pid = self.node_pid_u32();
     for request in staged_li {
       let reason = match request.kind {
         BackendSignalKind::Cancel => CancelReason::Cancel,
         BackendSignalKind::Terminate => CancelReason::Terminate,
       };
-      let pid = u32::try_from(request.pid).unwrap_or(0);
-      if pid != 0 && pid != node_pid && self.cancel_map.borrow().contains_key(&pid) {
+      let Ok(pid) = u32::try_from(request.pid) else {
+        continue;
+      };
+      if pid == 0 {
+        continue;
+      }
+      if pid != node_pid && self.cancel_map.borrow().contains_key(&pid) {
         self.cancel_backend_with(pid, reason);
         continue;
       }
@@ -419,7 +439,7 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Aborts one local backend and records why the signal was delivered.
   pub(crate) fn cancel_backend_with(&self, pid: u32, reason: CancelReason) -> bool {
-    if pid == u32::try_from(self.node_pid()).unwrap_or(0) {
+    if pid == self.node_pid_u32() {
       self.cancel_node_backend_li(reason);
       return true;
     }
@@ -502,7 +522,9 @@ fn local_activity(pid: u32, activity: &SessionActivity) -> ActivityMeta {
     db_id: activity.db_id,
     datid: activity.datid,
     datname: activity.datname.clone(),
-    pid: i32::try_from(pid).unwrap_or(i32::MAX).max(1),
+    // Registered backend pids are positive 31-bit wire values, so the signed
+    // view PostgreSQL reports is exact.
+    pid: pid as i32,
     leader_pid: None,
     usesysid: activity.usesysid,
     usename: activity.usename.clone(),

@@ -7,7 +7,11 @@ mod session;
 mod topology;
 
 use core::cell::{Cell, RefCell};
-use std::{path::PathBuf, rc::Rc, time::Duration};
+use std::{
+  path::PathBuf,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, Tso, UsageSlice};
 use anydb_catalog::{CatalogInvalidation, DatabaseMeta};
@@ -39,9 +43,60 @@ use topology::{
   CONTROL_RING_CAP, MESH_RING_CAP, USAGE_FLUSH_TIMEOUT_MS, USAGE_RING_CAP, usage_flush_budget,
 };
 pub use topology::{
-  CoreBoot, CoreRole, CoreSpec, InvalidationRx, run_topology, run_topology_with_boot,
-  run_topology_with_plugin_set, run_topology_with_plugin_set_and_usage,
+  InvalidationRx, run_topology, run_topology_with_boot, run_topology_with_plugin_set,
+  run_topology_with_plugin_set_and_usage,
 };
+
+/// One pinned core of the instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreSpec {
+  /// Dense core index; zero is the Infra core.
+  pub idx: usize,
+  /// Logical CPU the core pins to.
+  pub cpu_id: u16,
+}
+
+impl CoreSpec {
+  /// Whether this is the dedicated Infra/CDC/GC core.
+  #[inline]
+  pub const fn is_infra(self) -> bool {
+    self.idx == 0
+  }
+}
+
+/// Role of one pinned core in the `N + 1` topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreRole {
+  /// Dedicated Infra / CDC / GC core.
+  Infra,
+  /// SQL worker core.
+  Sql,
+}
+
+/// Boot record of one pinned core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreBoot {
+  /// Dense core index; zero is the Infra core.
+  pub core_idx: usize,
+  /// Logical CPU the core pinned to.
+  pub cpu_id: u16,
+  /// Whether `pin_verify` accepted the affinity of this thread.
+  pub pinned: bool,
+  /// Core role.
+  pub role: CoreRole,
+}
+
+/// Bounded deadline granted to one Infra-core control RPC.
+const INFRA_RPC_TIMEOUT_MS: u64 = 5_000;
+
+/// Builds the bounded budget of one Infra-core control RPC.
+fn infra_rpc_budget() -> TimeoutBudget {
+  TimeoutBudget::new(
+    Some(Instant::now() + Duration::from_millis(INFRA_RPC_TIMEOUT_MS)),
+    None,
+    None,
+  )
+}
 
 /// Engine boot and plugin wiring of one topology run.
 pub struct TopologyRuntime<'a, Boot> {
@@ -78,12 +133,7 @@ pub const DEFAULT_TEST_DATABASE: &str = "test";
 pub const DEFAULT_ROLE: &str = "anydb";
 /// Interval between retention prunes of the in-memory usage rollup.
 pub(crate) const USAGE_PRUNE_INTERVAL_MS: u64 = 60_000;
-/// Longest time one Infra tick waits for a catalog change before it runs the
-/// remaining control-plane work.
-///
-/// The real catalog feed parks until a change arrives, so the tick races it
-/// against this window; otherwise a quiet cluster would stall the node lease
-/// heartbeat, usage flush and GC advance behind the feed forever.
+/// Longest an idle feed body parks before the Infra loop ticks again.
 pub(crate) const CDC_POLL_WINDOW_MS: u64 = 10;
 
 /// Worker request forwarded to the Infra core.

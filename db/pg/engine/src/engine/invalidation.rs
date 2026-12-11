@@ -270,10 +270,11 @@ impl<B: KvClient> EngineCtx<B> {
         db_id,
         table_id,
       } => {
-        let _ = self
+        let evicted = self
           .catalog
           .cache()
           .remove_table_id(tenant_id, db_id, table_id);
+        log::trace!("anydb: partition invalidation evicted {evicted} cached table entries");
         self.mark_db_stale(tenant_id, db_id, 0, Some(table_id))
       }
       InvalidationKey::Advisory => {
@@ -326,7 +327,8 @@ impl<B: KvClient> EngineCtx<B> {
     let key = AutoIdKey::from_raw(tenant_id, db_id, seq_id);
     let cache = &self.auto_id.0;
     cache.invalidate(key);
-    let _ = self.sys_id.invalidate(key);
+    let dropped = self.sys_id.invalidate(key);
+    log::trace!("anydb: sys id window dropped={dropped}");
   }
 
   /// Drops one `SYS_AUTOID` window only if the committed watermark fell below it
@@ -342,9 +344,10 @@ impl<B: KvClient> EngineCtx<B> {
     let key = AutoIdKey::from_raw(tenant_id, db_id, seq_id);
     let cache = &self.auto_id.0;
     cache.invalidate_if_watermark_below_at(key, watermark, commit_ts.get());
-    let _ = self
+    let dropped = self
       .sys_id
       .invalidate_if_watermark_below_at(key, watermark, commit_ts.get());
+    log::trace!("anydb: sys id watermark drop below={dropped}");
   }
 
   /// Drops every cached auto-increment window after a full invalidation.

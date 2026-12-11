@@ -126,7 +126,7 @@ where
   let uds_enabled = pg_enabled && cfg.uds_path().is_some();
   let server_cnt = (worker_cnt * worker_server_cnt(pg_enabled, tls_enabled, uds_enabled)).max(1);
   check_cancel_core_cnt(server_cnt)?;
-  let (hub, port_li) = CancelHub::new(server_cnt);
+  let (hub, port_li) = CancelHub::new(server_cnt).map_err(|err| Error::Server(err.to_string()))?;
   let mut plan = CancelPlan {
     hub,
     port_li: port_li.into_iter().map(Some).collect(),

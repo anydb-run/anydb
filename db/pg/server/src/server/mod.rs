@@ -18,7 +18,7 @@ use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind, now_us};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, ResumedConn as NetResumedConn, SessionIdentity};
 use anydb_net::{
   CancelRegistry, CancelReq, CoreCfg, CoreServer, CoreStat, IoStream, PID_NODE_MASK, Shutdown,
-  is_local_pid, pid_node_id,
+  is_local_pid, is_valid_session_pid, pid_node_id,
 };
 use anydb_pg_err::{
   PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
@@ -196,13 +196,20 @@ where
   ///
   /// # Errors
   ///
-  /// Returns a state failure when the operating-system CSPRNG cannot produce
-  /// the per-process cancel key.
+  /// Returns a state failure when the node id is outside `1..=PID_NODE_MASK`,
+  /// when the listener core exceeds the pid core field, or when the
+  /// operating-system CSPRNG cannot produce the per-process cancel key.
   pub fn new(cfg: ServerCfg, auth: A, cancel: Option<CancelCfg>, cluster: H) -> Result<Self> {
+    if !(1..=PID_NODE_MASK).contains(&cfg.node_id) {
+      return Err(Error::State(
+        "server node id is outside the wire node field",
+      ));
+    }
     let core = cancel.as_ref().map_or(0, |cancel| cancel.core);
     let node_id = cfg.node_id;
     let registry =
       CancelRegistry::new().map_err(|_| Error::State("operating-system CSPRNG unavailable"))?;
+    let pid = PidAlloc::new(core, node_id)?;
     Ok(Self {
       cfg,
       node_id,
@@ -213,7 +220,7 @@ where
       cancel_rate: Rc::new(RefCell::new(CancelRateLimiter::default())),
       idle_sweep: IdleSweepSlot::default(),
       stream: Cell::new(StreamCfg::default()),
-      pid: RefCell::new(PidAlloc::new(core, node_id)),
+      pid: RefCell::new(pid),
       guard_map: Rc::new(RefCell::new(HashMap::default())),
       id_pid: Rc::new(RefCell::new(HashMap::default())),
       stat: CoreStat::new(),
@@ -451,8 +458,14 @@ where
   /// The wire pid allocator stamps the node into the high bit field, so the
   /// decoder recovers it with a single shift and mask.
   pub(super) fn remote_cancel_node(&self, req: &CancelReq) -> Option<u32> {
+    // A negative value (bit 31 set), a zero node field or the reserved
+    // broadcast sequence can never name a remote session, so it is rejected
+    // before it reaches the durable signal table.
+    if !is_valid_session_pid(req.pid) {
+      return None;
+    }
     let target = pid_node_id(req.pid);
-    (target != 0 && target != self.node_id & PID_NODE_MASK).then_some(target)
+    (target != self.node_id).then_some(target)
   }
 
   /// Whether one source address may forward another cross-node cancel.

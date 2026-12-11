@@ -49,7 +49,7 @@ impl SessionOpenSpi for CopyOpen {
 
 /// Loopback listener with a same-core cancel inbox.
 fn cancel_listener() -> (CancelCfg, Shutdown, Listener) {
-  let (hub, port_li) = CancelHub::new(1);
+  let (hub, port_li) = CancelHub::new(1).expect("valid core count");
   let cancel = CancelCfg {
     hub,
     port: port_li.into_iter().next(),

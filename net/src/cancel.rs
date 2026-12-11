@@ -102,9 +102,26 @@ pub const fn pid_seq(pid: u32) -> u32 {
 }
 
 /// Whether `pid` is the reserved node-wide broadcast id of its node.
+///
+/// A broadcast id always names a real compute node, addresses core zero and
+/// carries the reserved zero sequence. A negative wire value (bit 31 set) or a
+/// zero node field never denotes a broadcast.
 #[inline]
 pub const fn pid_is_broadcast(pid: u32) -> bool {
-  (pid & ((1 << PID_NODE_SHIFT) - 1)) == 0
+  pid > 0
+    && pid <= i32::MAX as u32
+    && pid_node_id(pid) != 0
+    && pid_core(pid) == 0
+    && pid_seq(pid) == PID_SEQ_BROADCAST
+}
+
+/// Whether `pid` is a valid wire id of one concrete session.
+///
+/// The value must stay inside the positive 31-bit domain, name a real compute
+/// node and avoid the reserved broadcast sequence.
+#[inline]
+pub const fn is_valid_session_pid(pid: u32) -> bool {
+  pid > 0 && pid <= i32::MAX as u32 && pid_node_id(pid) != 0 && pid_seq(pid) != PID_SEQ_BROADCAST
 }
 
 /// Whether `pid` was allocated by the compute node `node_id`.
@@ -177,9 +194,10 @@ fn truncate_mac(tag: hmac::Tag) -> CancelKey {
 ///
 /// The pinned `ring` release deprecates its public slice comparison, so the
 /// branch-free accumulator below keeps the comparison constant-time without a
-/// lint exception.
+/// lint exception. Protocol front ends reuse this helper so a wire secret is
+/// never compared with a data-dependent loop.
 #[inline]
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
   if left.len() != right.len() {
     return false;
   }
@@ -322,16 +340,24 @@ impl Drop for CancelPort {
 impl CancelHub {
   /// Builds one inbox per core and returns their receivers.
   ///
-  /// `core_cnt` is clamped to `1..=PID_CORE_CNT`, the widest set of core fields
-  /// a wire pid can carry, so every destination index survives the fixed-bit
-  /// encode.
+  /// `core_cnt` must stay inside `1..=PID_CORE_CNT`, the widest set of core
+  /// fields a wire pid can carry, so every destination index survives the
+  /// fixed-bit encode without truncation.
   ///
   /// The inboxes are leaked on purpose: a routing handle borrows its inbox and
   /// may outlive the hub clone that produced it, while the owning port is moved
   /// to another core. A hub is built once at boot, so the leak is bounded by
   /// the configured core count.
-  pub fn new(core_cnt: usize) -> (Self, Vec<CancelPort>) {
-    let core_cnt = core_cnt.clamp(1, PID_CORE_CNT);
+  ///
+  /// # Errors
+  ///
+  /// Returns a state failure when `core_cnt` is zero or exceeds the core field.
+  pub fn new(core_cnt: usize) -> Result<(Self, Vec<CancelPort>)> {
+    if !(1..=PID_CORE_CNT).contains(&core_cnt) {
+      return Err(Error::State(
+        "cancel hub core count is outside the pid core field",
+      ));
+    }
     let mut tx_li = Vec::with_capacity(core_cnt);
     let mut port_li = Vec::with_capacity(core_cnt);
     for _ in 0..core_cnt {
@@ -343,7 +369,7 @@ impl CancelHub {
       });
       port_li.push(CancelPort { inbox, wake: rx });
     }
-    (Self { core_cnt, tx_li }, port_li)
+    Ok((Self { core_cnt, tx_li }, port_li))
   }
 
   /// Number of cores the router addresses.
@@ -363,17 +389,16 @@ impl CancelHub {
   /// The node field stays zero: a router allocates only the core and sequence
   /// fields, while the server stamps the compute node id into the same layout.
   /// Sequence zero is reserved for the node-wide broadcast pid, so a router
-  /// request for it issues the first session sequence instead.
+  /// request for it issues the first session sequence instead. A core outside
+  /// the hub width has no wire id and yields `None`.
   #[inline]
-  pub fn pid_for(&self, core: usize, seq: u32) -> u32 {
-    debug_assert!(
-      core < self.core_cnt,
-      "core {core} is outside the {} hub cores",
-      self.core_cnt
-    );
+  pub fn pid_for(&self, core: usize, seq: u32) -> Option<u32> {
+    if core >= self.core_cnt {
+      return None;
+    }
     let seq = seq & PID_SEQ_MASK;
     let seq = if seq == PID_SEQ_BROADCAST { 1 } else { seq };
-    encode_pid(0, core, seq)
+    Some(encode_pid(0, core, seq))
   }
 
   /// Sends one cancel request to the owning core without blocking.

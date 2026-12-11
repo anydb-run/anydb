@@ -11,9 +11,9 @@ use anydb_catalog::{
 use anydb_cdc::{CdcPipeline, PipelineCfg};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_net::{CancelRegistry, PID_NODE_MASK, pid_node_id};
+use anydb_net::{CancelHub, CancelRegistry, CancelReq, PID_NODE_MASK, encode_pid, pid_node_id};
 use anydb_pg_engine::{
-  EmbedSqlSession, QueryOutcome,
+  EmbedSqlSession, EngineCtx, QueryOutcome,
   auth::auth_lookup,
   cluster::{EmbedCancelListener, EmbedClusterHook, EmbedNotifyListener},
   own_output,
@@ -101,7 +101,10 @@ fn cluster_views_aggregate_node_leases_and_slots() -> TestResult {
 
       let tid = tenant.tenant_id;
       let did = db.db_id;
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let mut auth = auth_lookup(tenant, db, role).identity.clone();
+      // Compute-node rows carry the reserved system scope, so only a cluster
+      // superuser sees them in `pg_stat_activity`.
+      auth.is_superuser = true;
 
       node_a.publish_node_lease(TimeoutBudget::empty()).await?;
       node_b.publish_node_lease(TimeoutBudget::empty()).await?;
@@ -372,12 +375,12 @@ fn notify_delivers_across_cores_of_one_node() -> TestResult {
       let cfg = AnyDbConfig::default();
       let mut core_a = support::mock_engine(&cfg)?;
       core_a.node_id = node_id(0x0000_002a);
-      core_a.set_core_id(0);
+      core_a.set_core_id(0)?;
       let core_a = Rc::new(core_a);
       let mut core_b = core_a.clone_core(&cfg)?;
       // Sibling cores of one compute node share the node id but not the core.
       core_b.node_id = node_id(0x0000_002a);
-      core_b.set_core_id(1);
+      core_b.set_core_id(1)?;
       let core_b = Rc::new(core_b);
       let (tenant, db, role) = core_a
         .seed("core_t", "core_db", "core_u", TimeoutCeiling::default())
@@ -517,6 +520,150 @@ fn sibling_hook_shares_one_notify_pipeline_and_wakes_shared_registry() -> TestRe
       assert!(second_token.is_aborted());
       assert!(registry.contains(4101));
       assert!(registry.contains(4102));
+      Ok::<(), Box<dyn error::Error>>(())
+    }))
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+/// Stages one trusted cancel signal for a local session pid.
+async fn stage_cancel(
+  engine: &EngineCtx<MockTiKvClient>,
+  pid: u32,
+) -> Result<(), Box<dyn error::Error>> {
+  let ts = engine.tso.tso().await?;
+  let signal = CancelSignal {
+    origin_id: LeaseOwnerId::default(),
+    expire_ts_ms: tso_physical_ms(ts).saturating_add(30_000),
+    pid,
+    reason: CancelReason::Cancel,
+    auth: CancelAuth::Trusted,
+  };
+  engine
+    .catalog
+    .put_cancel_signal(
+      u64::from(pid_node_id(pid)),
+      pid,
+      &signal,
+      TimeoutBudget::empty(),
+    )
+    .await?;
+  Ok(())
+}
+
+#[test]
+fn heterogeneous_core_width_claims_only_the_target_core() -> TestResult {
+  on_test_stack(|| {
+    let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+    rt.block_on(Box::pin(async {
+      let cfg = AnyDbConfig::default();
+      // Node A runs four listeners; node B runs eight, so the sender width
+      // cannot address B's core six through its own hub.
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
+      let engine_b = node_a.clone_node(&cfg)?;
+      engine_b.set_core_id(6)?;
+      let node_b = Rc::new(engine_b);
+      let node_b_id = node_b.node_id_wire();
+      let (tenant, db, role) = node_a
+        .seed(
+          "hetero_t",
+          "hetero_db",
+          "hetero_u",
+          TimeoutCeiling::default(),
+        )
+        .await?;
+
+      let pid = encode_pid(node_b_id, 6, 1);
+      let mut auth = auth_lookup(tenant, db, role).identity.clone();
+      auth.is_superuser = true;
+      let mut sess = EmbedSqlSession::new(Rc::clone(&node_b), auth);
+      sess.set_backend_pid(pid);
+
+      let secret = b"hetero-secret";
+      let req = CancelReq::new(pid, secret).ok_or("cancel request")?;
+      let (hub_a, _port_a) = CancelHub::new(4).map_err(|err| err.to_string())?;
+      let (hub_b, _port_b) = CancelHub::new(8).map_err(|err| err.to_string())?;
+      assert!(
+        !hub_a.route(&req),
+        "a four-core node cannot address core six"
+      );
+      assert!(hub_b.route(&req), "an eight-core node addresses core six");
+
+      let hook = EmbedClusterHook::<_, MockCdcFeed>::with_feed(Rc::clone(&node_a));
+      hook.forward_cancel(node_b_id, pid, secret).await?;
+
+      let mut sibling = EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b))
+        .await?
+        .with_core(5);
+      sibling.poll().await?;
+      assert!(
+        sibling.take_wire_cancel_li().is_empty(),
+        "core five must not claim core six's signal"
+      );
+
+      let mut target = EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b))
+        .await?
+        .with_core(6);
+      target.poll().await?;
+      let wire_li = target.take_wire_cancel_li();
+      assert_eq!(wire_li.len(), 1, "core six must claim the signal once");
+      let wire = &wire_li[0];
+      assert_eq!(wire.pid, pid);
+      let secret_li = &wire.secret.bytes[..usize::from(wire.secret.len)];
+      assert_eq!(secret_li, secret);
+
+      // The forwarded wire request verifies against the presented secret and
+      // aborts exactly the registered session.
+      let registry = CancelRegistry::new().map_err(|err| err.to_string())?;
+      let token = registry.register(pid, secret);
+      let forwarded = CancelReq::new(wire.pid, secret_li).ok_or("forwarded cancel")?;
+      assert!(registry.cancel(&forwarded));
+      assert!(token.is_aborted());
+      Ok::<(), Box<dyn error::Error>>(())
+    }))
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn repeated_cancel_rearms_the_abort_source() -> TestResult {
+  on_test_stack(|| {
+    let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+    rt.block_on(Box::pin(async {
+      let cfg = AnyDbConfig::default();
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
+      let node_b = Rc::new(node_a.clone_node(&cfg)?);
+      let (tenant, db, role) = node_a
+        .seed("rearm_t", "rearm_db", "rearm_u", TimeoutCeiling::default())
+        .await?;
+
+      let tenant_id = tenant.tenant_id;
+      let db_id = db.db_id;
+      let auth = auth_lookup(tenant, db, role).identity.clone();
+      // The signal prefix is derived from the pid's node field, so the test
+      // session must carry node B's id.
+      let pid = encode_pid(node_b.node_id_wire(), 0, 4243);
+      let mut sess = EmbedSqlSession::new(Rc::clone(&node_b), auth);
+      sess.set_backend_pid(pid);
+      let mut listener =
+        EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b)).await?;
+
+      for round in 0..2 {
+        stage_cancel(&node_b, pid).await?;
+        listener.poll().await?;
+        let err = try_exec(&mut sess, "SELECT 1")
+          .await
+          .expect_err("every cancel must abort the next statement");
+        assert_eq!(err.sqlstate, "57014", "cancel round {round}");
+        // The rearm keeps the activity row, so the session is still visible.
+        let rows = node_b.cluster_activity_li(tenant_id, db_id);
+        assert!(
+          rows.iter().any(|row| row.pid == pid as i32),
+          "the activity row must survive the rearm in round {round}"
+        );
+      }
       Ok::<(), Box<dyn error::Error>>(())
     }))
     .map_err(|err| err.to_string())?;

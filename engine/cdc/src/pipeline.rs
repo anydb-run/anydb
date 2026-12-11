@@ -593,6 +593,14 @@ impl<S: CdcSource> CdcPipeline<S> {
   }
 }
 
+impl<S> Drop for CdcPipeline<S> {
+  fn drop(&mut self) {
+    // A worker that is cancelled or dropped while a sink call is parked must
+    // still release the pipeline, so the abort signal is raised on every drop.
+    self.abort.abort();
+  }
+}
+
 impl CdcPipeline<GrpcCdcSource> {
   /// Subscribes a [`TiKvClient`] and multiplexes over its shared transport.
   ///

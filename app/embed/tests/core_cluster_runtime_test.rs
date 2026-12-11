@@ -443,7 +443,7 @@ fn cancel_hub_and_gc_tick_are_protocol_neutral() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let runtime = grpc_runtime(&cluster, &EngineKind::ALL).await?;
-    let (hub, port_li) = runtime.cancel_hub(2);
+    let (hub, port_li) = runtime.cancel_hub(2)?;
     assert_eq!(hub.core_cnt(), 2);
     assert_eq!(port_li.len(), 2);
     let registry = runtime.cancel_registry()?;

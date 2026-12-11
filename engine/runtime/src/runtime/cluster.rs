@@ -16,7 +16,7 @@ use anydb_ddl::GcQueue;
 use anydb_kv::{
   ClusterBackend, GcCoordinator, GcPd, KvClient, PdClient, TiKvClient, TiKvTransport,
 };
-use anydb_net::{CancelHub, CancelPort, CancelRegistry};
+use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_NODE_MASK};
 use anydb_tenant::{TenantPlane, TiKvTenantStore};
 use anydb_usage::{TiKvUsageStore, UsageReceiver, UsageRollup, UsageSender, channel_pair};
 use ihash::{HashSet, HashSetExt};
@@ -243,9 +243,14 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   }
 
   /// Builds one cross-core cancellation hub and its per-core ports.
+  ///
+  /// # Errors
+  ///
+  /// Returns a runtime failure when `worker_cnt` is zero or exceeds the pid
+  /// core field.
   #[inline]
-  pub fn cancel_hub(&self, worker_cnt: usize) -> (CancelHub, Vec<CancelPort>) {
-    CancelHub::new(worker_cnt)
+  pub fn cancel_hub(&self, worker_cnt: usize) -> Result<(CancelHub, Vec<CancelPort>)> {
+    CancelHub::new(worker_cnt).map_err(|err| Error::Runtime(err.to_string()))
   }
 
   /// Builds one per-core cancellation registry.
@@ -319,16 +324,30 @@ impl<B: KvClient, G: GcPd, S: CdcOpen<B>> CoreClusterRuntime<B, G, S> {
   }
 }
 
-/// Builds one deterministic non-zero compute-node identifier.
+/// Builds one compute-node identifier inside `1..=PID_NODE_MASK`.
+///
+/// Every generated id names a real node in the frozen twelve-bit pid field, so
+/// `SYS_NODE_LEASE` prefixes and wire pids cannot collide after a truncation.
+/// The sample rejects the reserved zero slot, keeping the whole `1..=4095`
+/// range available instead of pinning one bit.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Runtime`] when the operating-system CSPRNG is unavailable.
+/// Returns [`Error::Runtime`] when the operating-system CSPRNG is unavailable
+/// or repeatedly yields the reserved zero node slot.
 pub fn unique_node_id() -> Result<u32> {
-  let raw = LeaseOwnerId::generate()
-    .map_err(|err| Error::Runtime(err.to_string()))?
-    .get();
-  let mut bytes = [0_u8; 4];
-  bytes.copy_from_slice(&raw[..4]);
-  Ok(u32::from_le_bytes(bytes).max(1))
+  for _ in 0..8 {
+    let raw = LeaseOwnerId::generate()
+      .map_err(|err| Error::Runtime(err.to_string()))?
+      .get();
+    let mut bytes = [0_u8; 4];
+    bytes.copy_from_slice(&raw[..4]);
+    let node_id = u32::from_le_bytes(bytes) & PID_NODE_MASK;
+    if node_id != 0 {
+      return Ok(node_id);
+    }
+  }
+  Err(Error::Runtime(String::from(
+    "operating-system CSPRNG repeated the reserved zero node id",
+  )))
 }

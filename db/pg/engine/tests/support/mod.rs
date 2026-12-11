@@ -138,7 +138,7 @@ impl SimEngine for EngineCtx<MockTiKvClient> {
     EngineCtx::from_backend_with_wake(
       self.backend.clone(),
       cfg,
-      unique_node_id()? | 1,
+      unique_node_id()?,
       self.lock_wake(),
     )
   }
@@ -147,7 +147,7 @@ impl SimEngine for EngineCtx<MockTiKvClient> {
     EngineCtx::from_backend_with_wake(
       self.backend.clone(),
       cfg,
-      unique_node_id()? | 1,
+      unique_node_id()?,
       Rc::new(MeshLockWake::new()?),
     )
   }

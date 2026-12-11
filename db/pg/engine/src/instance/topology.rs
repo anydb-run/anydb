@@ -1,6 +1,10 @@
 //! Pinned `N + 1` topology: one Infra core plus the SQL worker cores.
 
-use core::{future::Future, result::Result as CoreResult, time::Duration};
+use core::{
+  future::{Future, pending},
+  result::Result as CoreResult,
+  time::Duration,
+};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, Tso};
@@ -28,53 +32,14 @@ use hio::{
 use hio_sync::AbortSource;
 
 use super::{
-  CDC_POLL_WINDOW_MS, GC_ADVANCE_TTL_MS, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS,
-  TopologyRuntime, USAGE_PRUNE_INTERVAL_MS, builder, cdc,
+  CDC_POLL_WINDOW_MS, CoreBoot, CoreRole, GC_ADVANCE_TTL_MS, GC_LEASE_RENEW_INTERVAL_MS,
+  GC_LEASE_TTL_MS, TopologyRuntime, USAGE_PRUNE_INTERVAL_MS, builder, cdc, infra_rpc_budget,
 };
 use crate::{
   cluster::NODE_LEASE_TTL_MS,
   engine::{ADVISORY_LOCK_TTL_MS, EngineCtx, RuntimeInvalidation},
   sql::util::unix_now_ms,
 };
-
-/// One pinned core of the instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CoreSpec {
-  /// Dense core index; zero is the Infra core.
-  pub idx: usize,
-  /// Logical CPU the core pins to.
-  pub cpu_id: u16,
-}
-
-impl CoreSpec {
-  /// Whether this is the dedicated Infra/CDC/GC core.
-  #[inline]
-  pub const fn is_infra(self) -> bool {
-    self.idx == 0
-  }
-}
-
-/// Role of one pinned core in the `N + 1` topology.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoreRole {
-  /// Dedicated Infra / CDC / GC core.
-  Infra,
-  /// SQL worker core.
-  Sql,
-}
-
-/// Boot record of one pinned core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CoreBoot {
-  /// Dense core index; zero is the Infra core.
-  pub core_idx: usize,
-  /// Logical CPU the core pinned to.
-  pub cpu_id: u16,
-  /// Whether `pin_verify` accepted the affinity of this thread.
-  pub pinned: bool,
-  /// Core role.
-  pub role: CoreRole,
-}
 
 /// Ring depth of the cross-core invalidation rings.
 pub(crate) const MESH_RING_CAP: usize = 2048;
@@ -84,26 +49,12 @@ pub(crate) const CONTROL_RING_CAP: usize = 256;
 pub(crate) const USAGE_RING_CAP: usize = 8192;
 /// Bounded deadline granted to one usage flush pass.
 pub(crate) const USAGE_FLUSH_TIMEOUT_MS: u64 = 5_000;
-/// Bounded deadline granted to one Infra-core control RPC.
-///
-/// The heartbeat and GC lease must never block the loop on a slow peer during
-/// a failover, because that would also stall CDC and `input.source` delivery.
-const INFRA_RPC_TIMEOUT_MS: u64 = 5_000;
 
 /// Builds a bounded statement budget for one usage flush round.
 pub(crate) fn usage_flush_budget(interval_ms: u64) -> TimeoutBudget {
   let wait_ms = interval_ms.max(USAGE_FLUSH_TIMEOUT_MS);
   TimeoutBudget::new(
     Some(Instant::now() + Duration::from_millis(wait_ms)),
-    None,
-    None,
-  )
-}
-
-/// Builds the bounded budget of one Infra-core control RPC.
-fn infra_rpc_budget() -> TimeoutBudget {
-  TimeoutBudget::new(
-    Some(Instant::now() + Duration::from_millis(INFRA_RPC_TIMEOUT_MS)),
     None,
     None,
   )
@@ -380,25 +331,33 @@ where
     .await
     .is_err()
   {
-    let _ = channel.done.send(()).await;
+    if channel.done.send(()).await.is_err() {
+      log::warn!("anydb: Infra core closed the done channel before worker completion");
+    }
     return Err(String::from("Infra core closed the wake channel"));
   }
   let engine = match boot(cfg.clone(), ctx.core_idx).await {
     Ok(engine) => {
       if let Err(err) = engine.apply_plugin_set(plugin_set) {
-        let _ = channel.done.send(()).await;
+        if channel.done.send(()).await.is_err() {
+          log::warn!("anydb: Infra core closed the done channel before worker completion");
+        }
         return Err(err.to_string());
       }
       Rc::new(engine)
     }
     Err(err) => {
-      let _ = channel.done.send(()).await;
+      if channel.done.send(()).await.is_err() {
+        log::warn!("anydb: Infra core closed the done channel before worker completion");
+      }
       return Err(err.to_string());
     }
   };
   engine.set_usage_sink(channel.usage.sink());
   if let Err(err) = builder::bootstrap_default_catalog(&engine).await {
-    let _ = channel.done.send(()).await;
+    if channel.done.send(()).await.is_err() {
+      log::warn!("anydb: Infra core closed the done channel before worker completion");
+    }
     return Err(err.to_string());
   }
   {
@@ -430,13 +389,17 @@ where
   let invalidation = match timeout(Duration::from_secs(5), endpoint_rx.recv()).await {
     Ok(Ok(endpoint)) => endpoint,
     Ok(Err(err)) => {
-      let _ = channel.done.send(()).await;
+      if channel.done.send(()).await.is_err() {
+        log::warn!("anydb: Infra core closed the done channel before worker completion");
+      }
       return Err(format!(
         "Infra core closed the invalidation endpoint: {err}"
       ));
     }
     Err(_) => {
-      let _ = channel.done.send(()).await;
+      if channel.done.send(()).await.is_err() {
+        log::warn!("anydb: Infra core closed the done channel before worker completion");
+      }
       return Err(String::from(
         "Infra core did not publish the invalidation endpoint",
       ));
@@ -445,7 +408,9 @@ where
   // Databases are loaded lazily by the first session that names them, at a TSO
   // at or after the feed's start timestamp, so no eager cluster scan is needed.
   let outcome = worker(ctx.core_idx, engine, invalidation).await;
-  let _ = channel.done.send(()).await;
+  if channel.done.send(()).await.is_err() {
+    log::warn!("anydb: Infra core closed the done channel before worker completion");
+  }
   outcome
 }
 
@@ -574,7 +539,9 @@ where
   let usage_abort_tok = usage_abort.token();
   let stop_rx = input.stop.clone();
   spawn_local(async move {
-    let _ = stop_rx.recv().await;
+    if let Err(err) = stop_rx.recv().await {
+      log::warn!("anydb: infra usage abort wait closed before shutdown: {err}");
+    }
     usage_abort.abort();
   });
   let mut mirror = |slice| {
@@ -591,9 +558,19 @@ where
   let mut last_gc_ms = 0_u64;
   let mut last_node_lease_ms = 0_u64;
   let mut coalesced_li: Vec<(InvalidationKey, Tso)> = Vec::new();
-  // A dropped source only wakes the loop once; after that the plain sleep keeps
+  // An injected static backend owns its GC control plane; a real cluster always
+  // installs a PD source. Report the absent source once instead of silently
+  // disabling every GC tick.
+  let gc_pd = engine.gc.as_deref();
+  if gc_pd.is_none() {
+    log::warn!("anydb: infra GC control plane is unavailable; GC advance stays disabled");
+  }
+  // A dropped source only wakes the loop once; the pending branch below keeps
   // the core from busy-spinning on a permanently closed receiver.
   let mut source_open = true;
+  // A feed body that reports nothing ready returns immediately, so only that
+  // case caps the wait window; a parking feed wakes on its own branch.
+  let mut cdc_idle = false;
   loop {
     if matches!(input.stop.try_recv(), Err(TryRecvErr::Closed)) {
       break;
@@ -604,30 +581,90 @@ where
     if done_cnt >= input.worker_cnt {
       break;
     }
-    // The real feed parks until a change arrives; the bounded window keeps the
-    // periodic lease, GC and usage work moving on a quiet cluster.
-    let polled = select(sleep(Duration::from_millis(CDC_POLL_WINDOW_MS)), cdc.next()).await;
-    match polled {
-      Either::Left(()) => {}
-      Either::Right(Ok(Some(batch))) => {
-        coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
-        for &(key, commit_ts) in &coalesced_li {
-          engine.apply_cdc_invalidation(key, None, commit_ts);
-          publish_invalidation(&mut watch, key, commit_ts)?;
+    // One select drives CDC, local DDL wakeups, shutdown, worker completion and
+    // the nearest lease/usage/GC deadline, so the core never runs two
+    // independent timers with their own jitter.
+    let now_ms = unix_now_ms();
+    let usage_due = last_usage_flush_ms.saturating_add(usage_flush_ms);
+    let lease_due = if last_node_lease_ms == 0 {
+      now_ms
+    } else {
+      last_node_lease_ms.saturating_add(NODE_LEASE_TTL_MS / 3)
+    };
+    let gc_due = if last_gc_ms == 0 {
+      now_ms
+    } else {
+      last_gc_ms.saturating_add(GC_LEASE_RENEW_INTERVAL_MS)
+    };
+    let mut wait_ms = usage_due.min(lease_due).min(gc_due).saturating_sub(now_ms);
+    if cdc_idle {
+      wait_ms = wait_ms.min(CDC_POLL_WINDOW_MS);
+    }
+    let source_next = async {
+      if source_open {
+        input.source.recv().await
+      } else {
+        pending().await
+      }
+    };
+    // A feed body that already reported "nothing ready" is parked for the
+    // bounded window instead of being polled again immediately.
+    let cdc_next = async {
+      if cdc_idle {
+        pending().await
+      } else {
+        cdc.next().await
+      }
+    };
+    let event = select(
+      select(
+        select(cdc_next, source_next),
+        select(input.stop.recv(), input.done_rx.recv()),
+      ),
+      sleep(Duration::from_millis(wait_ms)),
+    )
+    .await;
+    match event {
+      // The deadline branch wakes the periodic block and re-arms the idle feed.
+      Either::Right(()) => cdc_idle = false,
+      Either::Left(Either::Left(Either::Left(batch))) => match batch {
+        Ok(Some(batch)) => {
+          coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
+          for &(key, commit_ts) in &coalesced_li {
+            engine.apply_cdc_invalidation(key, None, commit_ts);
+            publish_invalidation(&mut watch, key, commit_ts)?;
+          }
+          cdc_checkpoint = cdc_checkpoint.max(batch.resolved_ts.get());
+          cdc_idle = batch.change_li.is_empty();
         }
-        cdc_checkpoint = cdc_checkpoint.max(batch.resolved_ts.get());
-      }
-      Either::Right(Ok(None)) => {}
-      Either::Right(Err(err)) => {
-        let ts = Tso::new(cdc_checkpoint);
-        log::warn!(
-          "anydb: infra catalog CDC feed failed, rebuilding from checkpoint {}: {err}",
-          ts.get()
-        );
-        engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
-        publish_invalidation(&mut watch, InvalidationKey::All, ts)?;
-        cdc = cdc::build_feed::<B, S>(&engine, ts).map_err(|err| err.to_string())?;
-      }
+        Ok(None) => cdc_idle = true,
+        Err(err) => {
+          let ts = Tso::new(cdc_checkpoint);
+          log::warn!(
+            "anydb: infra catalog CDC feed failed, rebuilding from checkpoint {}: {err}",
+            ts.get()
+          );
+          engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
+          publish_invalidation(&mut watch, InvalidationKey::All, ts)?;
+          cdc = cdc::build_feed::<B, S>(&engine, ts).map_err(|err| err.to_string())?;
+          cdc_idle = false;
+        }
+      },
+      Either::Left(Either::Left(Either::Right(src))) => match src {
+        Ok(msg) => {
+          let invalidation = RuntimeInvalidation::from(msg);
+          engine.apply_invalidation(invalidation);
+          publish_invalidation(&mut watch, invalidation.key, invalidation.commit_ts)?;
+        }
+        Err(_) => source_open = false,
+      },
+      // A shutdown notice or a closed stop channel ends the loop.
+      Either::Left(Either::Right(Either::Left(_))) => break,
+      Either::Left(Either::Right(Either::Right(done))) => match done {
+        Ok(()) => done_cnt = done_cnt.saturating_add(1),
+        // No sender remains, so no further completion can arrive.
+        Err(_) => break,
+      },
     }
     drain_source_invalidation(input.source, &engine, &mut watch)?;
     collector.drain_limit_with(DEFAULT_FLUSH_DRAIN_LIMIT, &mut mirror);
@@ -694,51 +731,35 @@ where
             None
           }
         };
-        if let Some(ts) = ts {
+        if let Some(ts) = ts
+          && let Some(pd) = gc_pd
+        {
           let policy = GcAdvance {
             lease_held: true,
             candidate: ts,
             ttl: GC_ADVANCE_TTL_MS,
           };
-          if let Some(pd) = engine.gc.as_deref() {
-            let coord = GcCoordinator::new(
-              &engine.keyspace,
-              u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
-            );
-            if let Err(err) = advance_gc_with_pd(
-              engine.gc_queue(),
-              &coord,
-              pd,
-              &backend,
-              policy,
-              &usage_abort_tok,
-            )
-            .await
-            {
-              log::warn!("anydb: infra GC advance failed: {err}");
-            }
+          let coord = GcCoordinator::new(
+            &engine.keyspace,
+            u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
+          );
+          if let Err(err) = advance_gc_with_pd(
+            engine.gc_queue(),
+            &coord,
+            pd,
+            &backend,
+            policy,
+            &usage_abort_tok,
+          )
+          .await
+          {
+            log::warn!("anydb: infra GC advance failed: {err}");
           }
         }
       }
     }
     if ran_rpc {
       drain_source_invalidation(input.source, &engine, &mut watch)?;
-    }
-    if source_open {
-      // Wait for either the periodic tick or a local invalidation, so a DDL on
-      // any worker reaches the SQL cores without a full sleep interval.
-      match select(sleep(Duration::from_millis(10)), input.source.recv()).await {
-        Either::Left(()) => {}
-        Either::Right(Ok(msg)) => {
-          let invalidation = RuntimeInvalidation::from(msg);
-          engine.apply_invalidation(invalidation);
-          publish_invalidation(&mut watch, invalidation.key, invalidation.commit_ts)?;
-          drain_source_invalidation(input.source, &engine, &mut watch)?;
-        }
-        Either::Right(Err(_)) => source_open = false,
-      }
-    } else {
-      sleep(Duration::from_millis(10)).await;
     }
   }
   // A clean shutdown drops the node heartbeat immediately instead of leaving

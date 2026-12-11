@@ -18,7 +18,7 @@ use support::{
 use crate::support;
 
 fn cancel_cfg() -> (CancelCfg, Shutdown, Listener) {
-  let (hub, port_li) = CancelHub::new(1);
+  let (hub, port_li) = CancelHub::new(1).expect("valid core count");
   let cancel = CancelCfg {
     hub,
     port: port_li.into_iter().next(),

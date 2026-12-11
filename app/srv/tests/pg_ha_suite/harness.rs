@@ -108,7 +108,7 @@ pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluste
   let (mut node_a, cluster) = engine_parts(&cfg).map_err(err_str)?;
   node_a.node_id =
     NodeId::new(u64::from(NODE_A)).ok_or_else(|| String::from("node id must be non-zero"))?;
-  node_a.set_core_id(0);
+  node_a.set_core_id(0).map_err(err_str)?;
   let engine_a = Rc::new(node_a);
   let (tenant, db, mut role) = engine_a
     .seed(TENANT, DATABASE, ROLE, TimeoutCeiling::default())
