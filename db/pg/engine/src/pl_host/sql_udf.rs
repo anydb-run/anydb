@@ -10,8 +10,8 @@ use std::{borrow::Cow, rc::Rc};
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
-  EvalEnv, SlotValue, datum_element_li, dialect_policy, eval_expr_env, generate_series,
-  jsonb_array_element_li, jsonb_each_col_li, jsonb_object_key_li,
+  Error as ExecError, EvalEnv, SlotValue, datum_element_li, dialect_policy, eval_expr_env,
+  generate_series, jsonb_array_element_li, jsonb_each_col_li, jsonb_object_key_li,
 };
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_kv::{KvClient, TiKvClient};
@@ -20,7 +20,7 @@ use anydb_plan::{
   AggFunc, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, Slot, TableFunc,
 };
 use anydb_plugin_spi::{
-  PluginCatalogView, PluginFuncDef, PluginHost, PluginSqlResult, PluginVolatility,
+  PluginCatalogView, PluginErr, PluginFuncDef, PluginHost, PluginSqlResult, PluginVolatility,
   Result as PluginResult, plugin_err,
 };
 use anydb_sql_dialect::PgDialect;
@@ -422,8 +422,7 @@ impl SqlUdfEval {
       effect: self.sys_host.effect(),
     };
     if !expr_has_ext(plan, expr) {
-      return eval_expr_env(plan, expr, row, slot, env)
-        .map_err(|err| plugin_err("XX000", err.to_string()));
+      return eval_expr_env(plan, expr, row, slot, env).map_err(exec_plugin_err);
     }
     let Some(node) = plan.expr.node(expr).cloned() else {
       return Ok(OwnedDatum::Null);
@@ -502,10 +501,9 @@ impl SqlUdfEval {
           return self
             .sys_host
             .eval_builtin(name, &arg_val_li)
-            .map_err(|err| plugin_err("XX000", err.to_string()));
+            .map_err(exec_plugin_err);
         }
-        eval_expr_env(plan, expr, row, slot, env)
-          .map_err(|err| plugin_err("XX000", err.to_string()))
+        eval_expr_env(plan, expr, row, slot, env).map_err(exec_plugin_err)
       }
       ExprNode::Unary { arg, .. } | ExprNode::Not(arg) | ExprNode::Cast { arg, .. } => {
         let value = self.eval_expr(plan, arg, row, slot)?;
@@ -522,8 +520,7 @@ impl SqlUdfEval {
         let (synth, root) = synth_expr(plan, expr, node, &arg_li)?;
         self.eval_synth(&synth, root, &arg_li)
       }
-      _ => eval_expr_env(plan, expr, row, slot, env)
-        .map_err(|err| plugin_err("XX000", err.to_string())),
+      _ => eval_expr_env(plan, expr, row, slot, env).map_err(exec_plugin_err),
     }
   }
 
@@ -544,8 +541,7 @@ impl SqlUdfEval {
       now_micro: Some(self.now_micro),
       effect: self.sys_host.effect(),
     };
-    eval_expr_env(&synth_ref, root, &[], &slot, env)
-      .map_err(|err| plugin_err("XX000", err.to_string()))
+    eval_expr_env(&synth_ref, root, &[], &slot, env).map_err(exec_plugin_err)
   }
 
   fn eval_plugin_scalar(&self, name: &str, arg_li: &[OwnedDatum]) -> PluginResult<OwnedDatum> {
@@ -603,6 +599,11 @@ impl PluginHost for UdfPluginCtx<'_> {
   fn is_aborted(&self) -> bool {
     self.abort.is_some_and(AbortToken::is_aborted)
   }
+}
+
+/// Maps one executor failure while preserving its SQLSTATE diagnostic.
+fn exec_plugin_err(err: ExecError) -> PluginErr {
+  plugin_err(err.sqlstate(), err.to_string())
 }
 
 /// Builds one synthetic plan whose projection is `node` over its evaluated args.

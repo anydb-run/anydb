@@ -320,8 +320,34 @@ pub(crate) async fn serve(
   Ok(())
 }
 
+/// Whether `sql` is empty or contains only line comments.
+fn is_empty_query(sql: &str) -> bool {
+  sql
+    .lines()
+    .all(|line| line.trim().is_empty() || line.trim().starts_with("--"))
+}
+
+/// Sends one single-column text result set.
+async fn select_reply(conn: &mut Conn, tag: &str, value: &[u8]) -> io::Result<()> {
+  let field_li = Cow::Owned(vec![FieldDescription::new(
+    "?column?",
+    SqlType::Text,
+    FormatCode::Text,
+  )]);
+  send_be(conn, BeMessage::RowDescription(field_li)).await?;
+  send_be(conn, BeMessage::DataRow(Cow::Owned(vec![Some(value)]))).await?;
+  send_be(conn, BeMessage::CommandComplete { tag }).await
+}
+
 async fn respond(conn: &mut Conn, sql: &str) -> io::Result<()> {
-  if sql.starts_with("SELECT") {
+  if is_empty_query(sql) {
+    send_be(conn, BeMessage::EmptyQueryResponse).await?;
+  } else if sql.contains("NO_TAG") {
+    // Deliberately omit `CommandComplete` to exercise the incomplete reply path.
+  } else if sql.contains("SELECT 1; SELECT 2") {
+    select_reply(conn, "SELECT 1", b"1").await?;
+    select_reply(conn, "SELECT 1", b"2").await?;
+  } else if sql.starts_with("SELECT") {
     if sql.contains("FROM \"public\".\"t\"") {
       let field_li = Cow::Owned(vec![
         FieldDescription::new("id", SqlType::Int4, FormatCode::Text),

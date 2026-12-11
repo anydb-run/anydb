@@ -4,7 +4,7 @@
 //! are coarse refill hints only. Durable ordering, CAS arbitration and lease
 //! expiry come from PD TSO timestamps, never from the caller's wall clock.
 
-use core::num::NonZeroU32;
+use core::{future::ready, num::NonZeroU32};
 
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, LockMode, LockReq};
 use anydb_sysview::{
@@ -284,7 +284,9 @@ impl<B: KvClient> EngineHooks for EngineCtx<B> {
     EngineAdvisoryCall {
       manager: Rc::clone(&self.advisory),
       wake: Rc::clone(&self.lock_wake),
-      cancel: self.session_cancel_token(u32::try_from(session).unwrap_or(0)),
+      cancel: u32::try_from(session)
+        .ok()
+        .and_then(|pid| self.session_cancel_token(pid)),
       scope: AdvisoryScope {
         tenant,
         db,
@@ -339,9 +341,32 @@ impl<B: KvClient> SequenceRefill for EngineSequenceRefill<B> {
   async fn refill(&self) -> SysResult<()> {
     self
       .runtime
-      .refill_pending(|_, _| Box::pin(async { Ok(()) }), self.budget)
+      .refill_pending(|_, _| ready(Ok(())), self.budget)
       .await
-      .map_err(|err| SysviewError::NotFound(err.to_string()))
+      .map_err(sequence_error)
+  }
+}
+
+/// Maps one runtime failure of a sequence refill onto its exact SQLSTATE.
+fn sequence_error(err: Error) -> SysviewError {
+  match err {
+    Error::Catalog(inner) => SysviewError::Catalog(inner),
+    Error::Kv(inner) => SysviewError::Backend {
+      sqlstate: inner.sqlstate(),
+      message: inner.to_string(),
+    },
+    Error::Store(inner) => SysviewError::Backend {
+      sqlstate: inner.sqlstate(),
+      message: inner.to_string(),
+    },
+    Error::AutoId(inner) => SysviewError::Backend {
+      sqlstate: inner.sqlstate(),
+      message: inner.to_string(),
+    },
+    other => SysviewError::Backend {
+      sqlstate: "XX000",
+      message: other.to_string(),
+    },
   }
 }
 

@@ -5,8 +5,8 @@ impl MetaSource for SnapshotSource {
     (index == 0).then_some(self.tenant_id)
   }
 
-  fn tenant_name(&self, _tenant: TenantId) -> Option<String> {
-    None
+  fn tenant_name(&self, tenant: TenantId) -> Option<String> {
+    self.tenant_name_map.get(&tenant.get()).cloned()
   }
 
   fn database_at(&self, tenant: TenantId, index: usize) -> Option<DatabaseMeta> {
@@ -44,12 +44,10 @@ impl MetaSource for SnapshotSource {
     if tenant != self.tenant_id {
       return None;
     }
-    let slot_li = self.schema_index.get(&(tenant.get(), db.get()))?;
-    slot_li
-      .iter()
-      .map(|slot| &self.schema_li[*slot])
-      .find(|schema| schema.schema_id == schema_id)
-      .cloned()
+    let slot = *self
+      .schema_id_index
+      .get(&(tenant.get(), db.get(), schema_id.get()))?;
+    self.schema_li.get(slot).cloned()
   }
 
   fn table_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<TableSnapshot> {
@@ -110,12 +108,8 @@ impl MetaSource for SnapshotSource {
     if tenant != self.tenant_id {
       return None;
     }
-    let slot_li = self.view_index.get(&(tenant.get(), db.get()))?;
-    slot_li
-      .iter()
-      .map(|slot| &self.view_li[*slot])
-      .find(|view| view.view_id == oid)
-      .cloned()
+    let slot = *self.view_oid_index.get(&(tenant.get(), db.get(), oid))?;
+    self.view_li.get(slot).cloned()
   }
 
   fn sequence_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<SequenceMeta> {
@@ -141,12 +135,8 @@ impl MetaSource for SnapshotSource {
     if tenant != self.tenant_id {
       return None;
     }
-    let slot_li = self.enum_index.get(&(tenant.get(), db.get()))?;
-    slot_li
-      .iter()
-      .map(|slot| &self.enum_li[*slot])
-      .find(|item| item.pg_oid == oid || item.array_oid == oid)
-      .cloned()
+    let slot = *self.enum_oid_index.get(&(tenant.get(), db.get(), oid))?;
+    self.enum_li.get(slot).cloned()
   }
 
   fn enum_by_name(
@@ -159,10 +149,11 @@ impl MetaSource for SnapshotSource {
     if tenant != self.tenant_id {
       return None;
     }
-    let slot_li = self.enum_index.get(&(tenant.get(), db.get()))?;
+    let key = (tenant.get(), db.get(), schema_id.get(), name_hash(name));
+    let slot_li = self.enum_name_index.get(&key)?;
     slot_li
       .iter()
-      .map(|slot| &self.enum_li[*slot])
+      .filter_map(|slot| self.enum_li.get(*slot))
       .find(|item| item.schema_id == schema_id && item.name.as_str() == name)
       .cloned()
   }
@@ -263,11 +254,11 @@ impl MetaSource for SnapshotSource {
     db: DatabaseId,
     oid: u32,
   ) -> Option<anydb_pg_gen::TriggerMeta> {
+    let slot = *self.trigger_oid_index.get(&(tenant.get(), db.get(), oid))?;
     self
       .trigger_map
       .get(&(tenant.get(), db.get()))?
-      .iter()
-      .find(|trigger| trigger.oid == oid)
+      .get(slot)
       .map(trigger_deparse_meta)
   }
 

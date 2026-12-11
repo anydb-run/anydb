@@ -55,18 +55,14 @@ pub(crate) async fn query_and_write<W: Write>(
   write_set(out, cfg.format, &set)
 }
 
-/// Writes one statement completion tag.
+/// Runs one statement and writes its result or completion tag.
 pub(crate) async fn execute_and_write<W: Write>(
   client: &mut PgClient,
   cfg: &GlobalCfg,
   sql: &str,
   out: &mut W,
 ) -> Result<()> {
-  let tag = client.execute(sql).await?;
-  let set = ResultSet {
-    tag: Some(tag),
-    ..ResultSet::default()
-  };
+  let set = client.query(sql).await?;
   write_set(out, cfg.format, &set)
 }
 
@@ -79,7 +75,8 @@ pub(crate) async fn execute_many_and_write<W: Write>(
 ) -> Result<()> {
   let tag = client.execute_many(sql_li).await?;
   let set = ResultSet {
-    tag: Some(tag),
+    empty_query: tag.is_none(),
+    tag,
     ..ResultSet::default()
   };
   write_set(out, cfg.format, &set)

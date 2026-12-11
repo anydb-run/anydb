@@ -448,6 +448,21 @@ pub(super) fn build_snapshot_source<B: KvClient>(
       }
     }
   }
+  let activity_li = engine.cluster_activity_all_li();
+  let replication_li = engine.cluster_replication_li();
+  let mut tenant_name_map: HashMap<u64, String> = HashMap::new();
+  tenant_name_map.insert(auth.tenant_id.get(), auth.tenant_name.to_string());
+  for tenant_id in activity_li
+    .iter()
+    .map(|row| row.tenant_id)
+    .chain(replication_li.iter().map(|row| row.tenant_id))
+  {
+    if let Some(name) = dir.tenant_name(tenant_id) {
+      tenant_name_map
+        .entry(tenant_id.get())
+        .or_insert_with(|| name.to_string());
+    }
+  }
   source
     .with_enum_li(catalog.enum_li.clone())
     .with_inherit_li_for(auth.db_id, inherit_li)
@@ -459,8 +474,9 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     .with_extension_li(ext_meta_li)
     .with_available_extension_li(avail_meta_li)
     .with_routine_li(routine_li)
-    .with_activity_li(engine.cluster_activity_all_li())
-    .with_replication_li(engine.cluster_replication_li())
+    .with_activity_li(activity_li)
+    .with_replication_li(replication_li)
+    .with_tenant_name_map(tenant_name_map)
     .with_signal_li(Rc::clone(&engine.signal_li))
 }
 
@@ -578,10 +594,11 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
       sys_ctx.setting_li.push((key.clone(), value.clone()));
     }
   }
+  // The synchronous routine host has no executor to drive a parked advisory
+  // request, so it deliberately leaves the distributed facade unattached.
   let sys_ctx = sys_ctx
     .with_listening_channel_li(listening_channel_li.to_vec())
     .with_usage(UsageSnapshot::default())
-    .with_advisory_remote(Rc::new(AdvisoryRemote::new()))
     .with_sequence(Rc::clone(sequence));
   let plugin_reg = build_plugin_reg_for_query(engine, auth.tenant_id, auth.db_id, udf_eval, guc);
   let provider = PgExecProvider::<TiKvClient, UnavailableAdvisory, UnavailableRefill>::base(

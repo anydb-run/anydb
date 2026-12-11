@@ -15,7 +15,9 @@ use std::{
 };
 
 use anydb::{AnyDbConfig, auth::auth_lookup};
-use anydb_base::{EffectiveTimeout, RoleScope, TimeoutBudget, TimeoutCeiling, TimeoutCfg};
+use anydb_base::{
+  EffectiveTimeout, RoleScope, TimeoutBudget, TimeoutCeiling, TimeoutCfg, UsageSlice,
+};
 use anydb_catalog::DatabaseMeta;
 use anydb_diff_tier1::{execute, fail, text_row_li, value};
 use anydb_pg_proto::SqlSessionSpi;
@@ -226,6 +228,7 @@ fn billing_view_is_read_only_and_tenant_scoped() -> TestResult {
     let (beta, beta_db, bob) = engine
       .seed("beta", "beta_db", "bob", TimeoutCeiling::default())
       .await?;
+    let alice_role_id = alice.role_id;
     let mut acme_session = session_for(&engine, acme.clone(), acme_db.clone(), alice);
     let mut beta_session = session_for(&engine, beta.clone(), beta_db, bob);
 
@@ -258,6 +261,46 @@ fn billing_view_is_read_only_and_tenant_scoped() -> TestResult {
       let out = value(execute(&mut beta_session, &format!("SELECT * FROM {view}")).await)?;
       assert!(!out.col_li.is_empty(), "{view} has no columns");
       assert!(out.row_li.is_empty(), "{view} leaked a row across tenants");
+    }
+
+    // A committed usage slice becomes visible in its own tenant's current view
+    // and never in a sibling tenant's.
+    let mut slice = UsageSlice::new(
+      EngineKind::Pg,
+      0,
+      acme.tenant_id,
+      acme_db.db_id,
+      alice_role_id,
+    );
+    slice.read_op_cnt = 11;
+    slice.write_op_cnt = 7;
+    engine.record_usage_compaction(slice);
+    let out = value(
+      execute(
+        &mut acme_session,
+        "SELECT query_cnt, row_write_cnt FROM pg_catalog.pg_billing_current",
+      )
+      .await,
+    )?;
+    let row_li = text_row_li(&out);
+    let row = row_li.first().ok_or("missing current billing row")?;
+    assert_eq!(row.first().map(String::as_str), Some("18"));
+    assert_eq!(row.get(1).map(String::as_str), Some("7"));
+    let out = value(
+      execute(
+        &mut beta_session,
+        "SELECT query_cnt FROM pg_catalog.pg_billing_current",
+      )
+      .await,
+    )?;
+    let beta_row_li = text_row_li(&out);
+    assert!(!beta_row_li.is_empty(), "beta lost its own billing row");
+    for row in beta_row_li {
+      assert_eq!(
+        row.first().map(String::as_str),
+        Some("0"),
+        "a sibling tenant saw the committed slice"
+      );
     }
 
     let out = value(

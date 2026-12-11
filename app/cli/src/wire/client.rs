@@ -181,6 +181,7 @@ impl PgClient {
             }
             Ok(BeMessage::DataRow(field_li)) => set.row_li.push(owned_row(&field_li)),
             Ok(BeMessage::CommandComplete { tag }) => set.tag = Some(String::from(tag)),
+            Ok(BeMessage::EmptyQueryResponse) => set.empty_query = true,
             Ok(BeMessage::ErrorResponse(err)) => error = Some(server_error(&err)),
             Ok(BeMessage::NoticeResponse(notice)) => {
               notice_li.push(String::from(notice.message));
@@ -205,6 +206,13 @@ impl PgClient {
     }
     if let Some(error) = error {
       return Err(error);
+    }
+    // A statement must end with rows, a completion tag, or an explicit empty
+    // query response; a bare `ReadyForQuery` is an incomplete exchange.
+    if set.column_li.is_empty() && set.tag.is_none() && !set.empty_query {
+      return Err(Error::Wire(String::from(
+        "command completed without a CommandComplete tag",
+      )));
     }
     set.notice_li = notice_li;
     Ok(set)
@@ -289,9 +297,15 @@ impl PgClient {
   }
 
   /// Runs one statement and returns its completion tag.
-  pub async fn execute(&mut self, sql: &str) -> Result<String> {
+  ///
+  /// An empty query completes legally with no tag, so the result is `None`
+  /// instead of a fabricated tag.
+  pub async fn execute(&mut self, sql: &str) -> Result<Option<String>> {
     let set = self.query(sql).await?;
-    set.tag.ok_or_else(|| {
+    if set.empty_query {
+      return Ok(None);
+    }
+    set.tag.map(Some).ok_or_else(|| {
       Error::Wire(String::from(
         "command completed without a CommandComplete tag",
       ))
@@ -299,12 +313,17 @@ impl PgClient {
   }
 
   /// Runs several statements in order and returns the last completion tag.
-  pub async fn execute_many(&mut self, sql_li: &[String]) -> Result<String> {
+  pub async fn execute_many(&mut self, sql_li: &[String]) -> Result<Option<String>> {
+    let mut executed = false;
     let mut last = None;
     for sql in sql_li {
-      last = Some(self.execute(sql).await?);
+      last = self.execute(sql).await?;
+      executed = true;
     }
-    last.ok_or_else(|| Error::Invalid(String::from("no statement to execute")))
+    if !executed {
+      return Err(Error::Invalid(String::from("no statement to execute")));
+    }
+    Ok(last)
   }
 
   /// Sends `Terminate` and best-effort closes the transport.

@@ -571,15 +571,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     u64::try_from(self.ctx.backend_pid).unwrap_or(0)
   }
 
-  pub(super) fn advisory_state(&self, function: &str) -> Result<&Rc<RefCell<AdvisoryLockState>>> {
-    self
-      .ctx
-      .advisory
-      .as_ref()
-      .ok_or_else(|| Error::InvalidArgument {
-        function: String::from(function),
-        reason: "advisory lock table is not attached",
-      })
+  pub(super) fn advisory_state(&self, _function: &str) -> Result<&Rc<RefCell<AdvisoryLockState>>> {
+    self.ctx.advisory.as_ref().ok_or(Error::FeatureNotSupported(
+      "advisory locks require a distributed coordination host",
+    ))
   }
 
   /// Cluster lease-store facade attached to this session, when the host wires one.

@@ -140,12 +140,7 @@ impl EmbedRowEval {
         let expr_li = plan.expr_ref_li.get(range).unwrap_or_default();
         let mut out = Vec::with_capacity(expr_li.len());
         for &expr in expr_li {
-          out.push(
-            eval_expr_env(plan, expr, &[], slot, env).map_err(|err| match err {
-              ExecError::SequenceRefill => PlError::SequenceRefill,
-              other => PlError::raise("XX000", other.to_string()),
-            })?,
-          );
+          out.push(eval_expr_env(plan, expr, &[], slot, env).map_err(row_expr_err)?);
         }
         Ok(out)
       }
@@ -162,12 +157,7 @@ impl EmbedRowEval {
           .ok_or_else(|| PlError::raise("XX000", "row expression projection is empty"))?;
         let mut out = Vec::with_capacity(slice.len());
         for item in slice {
-          out.push(
-            eval_expr_env(plan, item.expr, &input_row, slot, env).map_err(|err| match err {
-              ExecError::SequenceRefill => PlError::SequenceRefill,
-              other => PlError::raise("XX000", other.to_string()),
-            })?,
-          );
+          out.push(eval_expr_env(plan, item.expr, &input_row, slot, env).map_err(row_expr_err)?);
         }
         Ok(out)
       }
@@ -544,6 +534,14 @@ fn eval_concat(arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
   let mut out = anydb_plpgsql::format_datum(&left);
   out.push_str(&anydb_plpgsql::format_datum(&right));
   Ok(OwnedDatum::Text(LocalHipStr::from(out)))
+}
+
+/// Maps one executor failure while preserving its SQLSTATE diagnostic.
+fn row_expr_err(err: ExecError) -> PlError {
+  match err {
+    ExecError::SequenceRefill => PlError::SequenceRefill,
+    other => PlError::raise(other.sqlstate(), other.to_string()),
+  }
 }
 
 fn eval_like(case_insensitive: bool, negated: bool, arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {

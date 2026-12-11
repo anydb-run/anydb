@@ -34,6 +34,8 @@ pub struct ResultSet {
   pub row_li: Vec<Row>,
   /// `CommandComplete` tag, when the server sent one.
   pub tag: Option<String>,
+  /// Whether the server answered an empty query with `EmptyQueryResponse`.
+  pub empty_query: bool,
   /// Non-fatal notices collected while the statement ran.
   pub notice_li: Vec<String>,
 }
@@ -60,6 +62,7 @@ impl ResultSet {
       column_li: vec![column],
       row_li,
       tag: None,
+      empty_query: false,
       notice_li: Vec::new(),
     }
   }
@@ -96,6 +99,7 @@ impl ResultSet {
       column_li,
       row_li,
       tag: None,
+      empty_query: false,
       notice_li: Vec::new(),
     }
   }
@@ -107,27 +111,28 @@ pub fn write_result<W: Write + ?Sized>(
   set: &ResultSet,
   format: OutputFormat,
 ) -> Result<()> {
-  if set.column_li.is_empty() && format != OutputFormat::Table {
-    return write_empty(out, set, format);
+  if !set.column_li.is_empty() {
+    return match format {
+      OutputFormat::Table => write_table(out, set),
+      OutputFormat::Csv => write_csv(out, set),
+      OutputFormat::Json => write_json(out, set),
+    };
   }
-  match format {
-    OutputFormat::Table => write_table(out, set)?,
-    OutputFormat::Csv => write_csv(out, set)?,
-    OutputFormat::Json => write_json(out, set)?,
+  // A statement without a row set ends with either `CommandComplete` or
+  // `EmptyQueryResponse`; anything else is an incomplete server response.
+  match set.tag.as_deref() {
+    Some(tag) => write_completion(out, tag, format),
+    None if set.empty_query => Ok(()),
+    None => Err(Error::Wire(String::from(
+      "result set has no completion tag",
+    ))),
   }
-  Ok(())
 }
 
-fn write_empty<W: Write + ?Sized>(
-  out: &mut W,
-  set: &ResultSet,
-  format: OutputFormat,
-) -> Result<()> {
-  let tag = set
-    .tag
-    .as_deref()
-    .ok_or_else(|| Error::Wire(String::from("result set has no completion tag")))?;
+/// Writes one command completion tag in the requested layout.
+fn write_completion<W: Write + ?Sized>(out: &mut W, tag: &str, format: OutputFormat) -> Result<()> {
   match format {
+    OutputFormat::Table => writeln!(out, "{tag}")?,
     OutputFormat::Csv => {
       writeln!(out, "tag")?;
       write_csv_field(out, tag)?;
@@ -137,7 +142,6 @@ fn write_empty<W: Write + ?Sized>(
       let value = sonic_rs::to_string(tag)?;
       writeln!(out, "{{\"tag\":{value}}}")?;
     }
-    OutputFormat::Table => write_tag(out, set)?,
   }
   Ok(())
 }
@@ -156,9 +160,6 @@ pub fn cell_text(column: &Column, raw: &[u8]) -> String {
 }
 
 fn write_table<W: Write + ?Sized>(out: &mut W, set: &ResultSet) -> Result<()> {
-  if set.column_li.is_empty() {
-    return write_tag(out, set);
-  }
   let mut width_li: Vec<usize> = set
     .column_li
     .iter()
@@ -257,9 +258,6 @@ fn write_pad<W: Write + ?Sized>(out: &mut W, mut pad: usize) -> Result<()> {
 }
 
 fn write_csv<W: Write + ?Sized>(out: &mut W, set: &ResultSet) -> Result<()> {
-  if set.column_li.is_empty() {
-    return write_tag(out, set);
-  }
   for (index, column) in set.column_li.iter().enumerate() {
     if index > 0 {
       out.write_all(b",")?;
@@ -316,9 +314,6 @@ fn write_csv_field<W: Write + ?Sized>(out: &mut W, value: &str) -> Result<()> {
 }
 
 fn write_json<W: Write + ?Sized>(out: &mut W, set: &ResultSet) -> Result<()> {
-  if set.column_li.is_empty() {
-    return write_tag(out, set);
-  }
   // Column keys and SQL types are identical on every row, so encode them once.
   let key_li: Vec<String> = set
     .column_li
@@ -451,15 +446,6 @@ fn json_number(text: &str) -> bool {
     }
   }
   index == raw.len()
-}
-
-fn write_tag<W: Write + ?Sized>(out: &mut W, set: &ResultSet) -> Result<()> {
-  if let Some(tag) = &set.tag {
-    writeln!(out, "{tag}")?;
-  } else {
-    out.write_all(b"OK\n")?;
-  }
-  Ok(())
 }
 
 fn hex_digit(value: u8) -> u8 {
