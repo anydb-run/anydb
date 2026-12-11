@@ -1,9 +1,10 @@
 //! Oracle clause binding: hierarchy, sequence pseudocolumns and
 //! pre-projection `ROWNUM`.
 //!
-//! `START WITH` and `CONNECT BY` are bound into the filter, `PRIOR` and `(+)`
-//! are typed expression nodes, `ORDER SIBLINGS BY` becomes a sort key list,
-//! and `ROWNUM`/`LEVEL` stay ordinary column references. This module lowers
+//! `START WITH` and `CONNECT BY` arrive as `QueryStmt::hierarchy`,
+//! `ORDER SIBLINGS BY` arrives as `QueryStmt::sibling_order` alongside the
+//! `order_by_li` it scopes, and `PRIOR` and `(+)` are strong typed expression
+//! nodes. `ROWNUM`/`LEVEL` stay ordinary column references. This module lowers
 //! the typed clause nodes before ordinary name resolution sees them.
 
 use core::mem::take;
