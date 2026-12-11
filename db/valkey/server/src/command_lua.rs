@@ -4,6 +4,7 @@ use core::{
   fmt::Write,
   future::{Future, ready},
   result::Result as CoreResult,
+  str::from_utf8,
 };
 use std::{rc::Rc, time::Instant};
 
@@ -80,6 +81,29 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
     if self.abort.is_aborted() {
       return Err(LuaError::Base(BaseError::Canceled));
     }
+    if cmd_upper.eq_ignore_ascii_case(b"SELECT") {
+      let [raw_db] = raw_arg_li.as_slice() else {
+        return lua_cmd_err(is_pcall, b"ERR wrong number of arguments");
+      };
+      let Some(db_raw) = from_utf8(raw_db).ok().and_then(|raw| raw.parse().ok()) else {
+        return lua_cmd_err(is_pcall, b"ERR DB index is out of range");
+      };
+      if !self.server.backend.db_in_range(db_raw)
+        || !self.policy.allows_command(b"SELECT")
+        || !self.policy.allows_db(db_raw)
+      {
+        return lua_cmd_err(is_pcall, b"NOPERM database is not allowed");
+      }
+      self
+        .server
+        .backend
+        .ensure_db(self.tenant_id, DatabaseId::new(db_raw), false)
+        .await
+        .map_err(|err| LuaError::Base(BaseError::from(SrvError::from(err))))?;
+      let ok = ScriptReply::Simple(b"OK".to_vec());
+      self.db_id = DatabaseId::new(db_raw);
+      return Ok(LuaValue::from_reply(&ok, self.version));
+    }
     if self.read_only && !is_read_only_cmd(&cmd_upper, &raw_arg_li) {
       return lua_cmd_err(
         is_pcall,
@@ -111,6 +135,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
       self.tenant_id,
       self.db_id,
       self.policy,
+      &self.server.watch,
     );
     let mut sink = ReplySink::lua(self.version);
     let result = guarded(

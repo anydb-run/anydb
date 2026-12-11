@@ -237,8 +237,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .drop_deadline_li()
         .iter()
         .any(|deadline| *deadline == current.max_exptime.get());
-      let start = hash_index_start(self.tenant_id, self.db_id, base.version);
-      let end = set_index_end(self.tenant_id, self.db_id, base.version);
+      let start = hash_index_start(self.tenant_id, self.phys_db_id.get(), base.version);
+      let end = set_index_end(self.tenant_id, self.phys_db_id.get(), base.version);
       if touch_min {
         min = self
           .hash_bound_scan(view, &start, &end, &drop_set, false)
@@ -326,7 +326,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Builds the expiry index row removed by one field cleanup.
   #[inline]
   pub(crate) fn hash_index_row(&self, version: u64, deadline: u64, field: &[u8]) -> Vec<u8> {
-    hash_index_key(self.tenant_id, self.db_id, version, deadline, field)
+    hash_index_key(
+      self.tenant_id,
+      self.phys_db_id.get(),
+      version,
+      deadline,
+      field,
+    )
   }
 }
 

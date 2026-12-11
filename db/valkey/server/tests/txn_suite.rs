@@ -205,7 +205,7 @@ fn acl_denied_queued_command_marks_the_transaction_dirty() {
 }
 
 #[test]
-fn select_clears_the_transaction_and_watch_state() {
+fn select_keeps_the_watch_state() {
   let server = server();
   let mut session = session(31);
   run(&server, &mut session, &["WATCH", "k"]);
@@ -213,8 +213,10 @@ fn select_clears_the_transaction_and_watch_state() {
   server.mark_key_changed(0, 0, b"k");
   run(&server, &mut session, &["MULTI"]);
   run(&server, &mut session, &["PING"]);
+  // `SELECT` no longer clears the `WATCH` set, so the changed key aborts the
+  // transaction exactly like any other command would.
   let (out, _) = run(&server, &mut session, &["EXEC"]);
-  assert_eq!(out, b"*1\r\n+PONG\r\n");
+  assert_eq!(out, b"*-1\r\n");
 }
 
 #[test]

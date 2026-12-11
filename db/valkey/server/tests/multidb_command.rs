@@ -1,0 +1,239 @@
+//! Sparse multi-database `SELECT`, `MOVE`, `COPY DB`, `SWAPDB`, `FLUSH` and `INFO keyspace`.
+
+mod support;
+
+use std::rc::Rc;
+
+use anydb_base::{AuthCredential, KeyspaceId};
+use anydb_kv::KeyspaceCodec;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
+use anydb_valkey_server::{SessionControl, ValkeyBackend, ValkeySession};
+use anydb_valkey_store::ValkeyKeyspace;
+use hio::sync::AbortSource;
+use hio_buf::LocalBufMut;
+use support::snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, snapshot};
+
+fn auth_default_nopass() -> MockAuthPlane {
+  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
+  let mut snap = snapshot(&[]);
+  if let Some(role) = snap
+    .role_li
+    .iter_mut()
+    .find(|role| role.name.as_str() == DEFAULT_USER)
+  {
+    role.credential = AuthCredential::None;
+  }
+  auth.install_snapshot(snap).expect("valid ACL snapshot");
+  auth
+}
+
+fn server_with_max(max_databases: u64) -> MockServer {
+  let cluster = MockCluster::new();
+  let keyspace_id = KeyspaceId::new(1).expect("ks");
+  let client = MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, "valkey"));
+  let backend = Rc::new(
+    ValkeyBackend::from_parts(client, keyspace_id, "valkey", 1_024)
+      .with_max_databases(max_databases),
+  );
+  let auth = Rc::new(auth_default_nopass());
+  anydb_valkey_server::ValkeyServer::with_backend(auth, backend)
+}
+
+fn mock_server() -> MockServer {
+  let cluster = MockCluster::new();
+  let keyspace_id = KeyspaceId::new(1).expect("ks");
+  let client = MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, "valkey"));
+  let keyspace = ValkeyKeyspace::new(keyspace_id, "valkey");
+  support::snapshot::server_data(auth_default_nopass(), client, keyspace)
+}
+
+async fn login(server: &MockServer, client_id: u64) -> ValkeySession {
+  let mut session = ValkeySession::new(RespVersion::Resp2, client_id, [7; 16], 0);
+  let (out, _) = run_cmd(server, &mut session, &[b"AUTH", b"default@acme", b""]).await;
+  assert_eq!(out, b"+OK\r\n");
+  session
+}
+
+async fn run_cmd(
+  server: &MockServer,
+  session: &mut ValkeySession,
+  arg_li: &[&[u8]],
+) -> (Vec<u8>, SessionControl) {
+  let owned: Vec<Vec<u8>> = arg_li.iter().map(|arg| arg.to_vec()).collect();
+  let source = AbortSource::new();
+  let mut out = LocalBufMut::new();
+  let control = server
+    .execute(session, &owned, &mut out, &source.token())
+    .await
+    .expect("execute");
+  (out.as_slice().to_vec(), control)
+}
+
+fn bulk(raw: &[u8]) -> RespFrame<'_> {
+  let mut decoder = RespDecoder::new(raw);
+  decoder
+    .next_frame()
+    .expect("valid resp frame")
+    .expect("complete resp frame")
+}
+
+#[hio::test]
+async fn select_inside_multi_replays_and_keeps_the_final_database() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", b"1"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"MULTI"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", b"2"]).await;
+  assert_eq!(out, b"+QUEUED\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"SET", b"k", b"v"]).await;
+  assert_eq!(out, b"+QUEUED\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"EXEC"]).await;
+  assert!(out.starts_with(b"*2\r\n"), "EXEC reply {out:?}");
+  // `EXEC` keeps the database reached by the replayed `SELECT`.
+  let (out, _) = run_cmd(&server, &mut session, &[b"GET", b"k"]).await;
+  assert_eq!(bulk(&out), RespFrame::Bulk(Some(b"v")));
+  let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", b"1"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"GET", b"k"]).await;
+  assert_eq!(bulk(&out), RespFrame::Bulk(None));
+}
+
+#[hio::test]
+async fn discard_cancels_a_queued_select() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", b"1"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"MULTI"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", b"2"]).await;
+  assert_eq!(out, b"+QUEUED\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"DISCARD"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"SET", b"k", b"v"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let mut other = login(&server, 2).await;
+  let (out, _) = run_cmd(&server, &mut other, &[b"SELECT", b"1"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut other, &[b"GET", b"k"]).await;
+  assert_eq!(bulk(&out), RespFrame::Bulk(Some(b"v")));
+}
+
+#[hio::test]
+async fn max_databases_rejects_out_of_range_indexes() {
+  let server = server_with_max(4);
+  let mut session = login(&server, 1).await;
+  let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", b"3"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", b"4"]).await;
+  assert_eq!(out, b"-ERR DB index is out of range\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"SWAPDB", b"0", b"4"]).await;
+  assert_eq!(out, b"-ERR DB index is out of range\r\n");
+}
+
+#[hio::test]
+async fn move_and_copy_cross_databases() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  let (out, _) = run_cmd(&server, &mut session, &[b"SET", b"k", b"v0"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"MOVE", b"k", b"15"]).await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"GET", b"k"]).await;
+  assert_eq!(bulk(&out), RespFrame::Bulk(None));
+  let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", b"15"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"GET", b"k"]).await;
+  assert_eq!(bulk(&out), RespFrame::Bulk(Some(b"v0")));
+  // `MOVE` onto the source database is rejected.
+  let (out, _) = run_cmd(&server, &mut session, &[b"MOVE", b"k", b"15"]).await;
+  assert_eq!(out, b"-ERR source and destination objects are the same\r\n");
+  // `COPY ... DB` duplicates without removing the source.
+  let (out, _) = run_cmd(&server, &mut session, &[b"COPY", b"k", b"k2", b"DB", b"7"]).await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", b"7"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"GET", b"k2"]).await;
+  assert_eq!(bulk(&out), RespFrame::Bulk(Some(b"v0")));
+}
+
+#[hio::test]
+async fn swapdb_swaps_values_and_aborts_a_concurrent_watch() {
+  let server = mock_server();
+  let mut first = login(&server, 1).await;
+  let (..) = run_cmd(&server, &mut first, &[b"SET", b"k", b"zero"]).await;
+  let (out, _) = run_cmd(&server, &mut first, &[b"SELECT", b"1"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (..) = run_cmd(&server, &mut first, &[b"SET", b"k", b"one"]).await;
+  let (out, _) = run_cmd(&server, &mut first, &[b"SELECT", b"0"]).await;
+  assert_eq!(out, b"+OK\r\n");
+
+  let mut watcher = login(&server, 2).await;
+  let (out, _) = run_cmd(&server, &mut watcher, &[b"WATCH", b"k"]).await;
+  assert_eq!(out, b"+OK\r\n");
+
+  let mut admin = login(&server, 3).await;
+  let (out, _) = run_cmd(&server, &mut admin, &[b"SWAPDB", b"0", b"1"]).await;
+  assert_eq!(out, b"+OK\r\n");
+
+  let (out, _) = run_cmd(&server, &mut watcher, &[b"MULTI"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut watcher, &[b"GET", b"k"]).await;
+  assert_eq!(out, b"+QUEUED\r\n");
+  let (out, _) = run_cmd(&server, &mut watcher, &[b"EXEC"]).await;
+  assert_eq!(out, b"*-1\r\n");
+
+  let (out, _) = run_cmd(&server, &mut first, &[b"GET", b"k"]).await;
+  assert_eq!(bulk(&out), RespFrame::Bulk(Some(b"one")));
+}
+
+#[hio::test]
+async fn info_keyspace_reports_real_active_counts() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  let (..) = run_cmd(&server, &mut session, &[b"SET", b"a", b"1"]).await;
+  let (..) = run_cmd(&server, &mut session, &[b"SET", b"b", b"2"]).await;
+  let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", b"3"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (..) = run_cmd(&server, &mut session, &[b"SET", b"c", b"3"]).await;
+  let (out, _) = run_cmd(&server, &mut session, &[b"INFO", b"keyspace"]).await;
+  let text = String::from_utf8_lossy(&out);
+  assert!(text.contains("db0:keys=2"), "INFO keyspace {text}");
+  assert!(text.contains("db3:keys=1"), "INFO keyspace {text}");
+}
+
+#[hio::test]
+async fn lua_select_switches_the_script_database() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  let script = b"redis.call('SELECT', 15)\nredis.call('SET', KEYS[1], 'lua')\nreturn redis.call('GET', KEYS[1])";
+  let (out, _) = run_cmd(&server, &mut session, &[b"EVAL", script, b"1", b"k"]).await;
+  assert_eq!(bulk(&out), RespFrame::Bulk(Some(b"lua")));
+  // The session database is not changed by the script.
+  let (out, _) = run_cmd(&server, &mut session, &[b"GET", b"k"]).await;
+  assert_eq!(bulk(&out), RespFrame::Bulk(None));
+  let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", b"15"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"GET", b"k"]).await;
+  assert_eq!(bulk(&out), RespFrame::Bulk(Some(b"lua")));
+}
+
+#[hio::test]
+async fn flushdb_rotates_and_keeps_the_database_usable() {
+  let server = mock_server();
+  let mut session = login(&server, 1).await;
+  let (out, _) = run_cmd(&server, &mut session, &[b"SELECT", b"15"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (..) = run_cmd(&server, &mut session, &[b"SET", b"k", b"v"]).await;
+  let (out, _) = run_cmd(&server, &mut session, &[b"FLUSHDB", b"ASYNC"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"GET", b"k"]).await;
+  assert_eq!(bulk(&out), RespFrame::Bulk(None));
+  let (out, _) = run_cmd(&server, &mut session, &[b"SET", b"k", b"v2"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"DBSIZE"]).await;
+  assert_eq!(out, b":1\r\n");
+}

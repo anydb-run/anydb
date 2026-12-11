@@ -137,6 +137,18 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
       self.acl_dirty.borrow_mut().insert(tenant_id);
       return Ok(1);
     }
+    if key.starts_with(anydb_valkey_store::SYS_VALKEY_DB_MAP) {
+      let Some((tenant_id, logical_db_id)) = anydb_valkey_store::parse_db_map_key(key) else {
+        return Ok(0);
+      };
+      // A rotation moved the whole logical database onto another physical
+      // range. Every cached engine and `WATCH` snapshot of this core must be
+      // dropped before the next command can read the old range.
+      let db_id = DatabaseId::new(logical_db_id);
+      self.backend.invalidate_db(tenant_id, db_id);
+      self.watch.borrow_mut().touch_db(tenant_id, db_id);
+      return Ok(1);
+    }
     if key.starts_with(&cancel_signal_prefix(self.node_id)) {
       let Some(value) = change.value.as_deref() else {
         return Ok(0);

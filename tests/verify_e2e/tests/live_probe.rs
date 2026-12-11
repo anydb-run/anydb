@@ -324,6 +324,7 @@ fn daemon_config_is_constructible_for_a_loopback_stack() {
     valkey: ValkeyCfg {
       inline_value_max_byte: 1_024,
       gc_batch_size: 256,
+      max_databases: 0,
     },
     plain_listen,
     tls_listen: None,

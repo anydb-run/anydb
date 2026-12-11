@@ -154,7 +154,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       )
       .map_err(|_| Error::TooLarge)?
     } else {
-      let range = zset_score_range(self.tenant_id, self.db_id, meta.version, min, max);
+      let range = zset_score_range(
+        self.tenant_id,
+        self.phys_db_id.get(),
+        meta.version,
+        min,
+        max,
+      );
       match range {
         Some((start, end)) if start < end => self.zset_count_range(&view, &start, &end).await?,
         _ => 0,
@@ -183,7 +189,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       )
       .map_err(|_| Error::TooLarge)?
     } else {
-      let range = zset_lex_range(self.tenant_id, self.db_id, meta.version, min, max);
+      let range = zset_lex_range(
+        self.tenant_id,
+        self.phys_db_id.get(),
+        meta.version,
+        min,
+        max,
+      );
       match range {
         Some((start, end)) if start < end => self.zset_count_range(&view, &start, &end).await?,
         _ => 0,
@@ -329,8 +341,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       zset_item_sort(&mut item_li);
       return Ok(item_li);
     }
-    let Some((start, end)) = zset_score_range(self.tenant_id, self.db_id, meta.version, min, max)
-    else {
+    let Some((start, end)) = zset_score_range(
+      self.tenant_id,
+      self.phys_db_id.get(),
+      meta.version,
+      min,
+      max,
+    ) else {
       return Ok(Vec::new());
     };
     if start >= end {
@@ -404,14 +421,19 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       item_li.sort_by(|left, right| left.member.cmp(&right.member));
       return Ok(item_li);
     }
-    let Some((start, end)) = zset_lex_range(self.tenant_id, self.db_id, meta.version, min, max)
-    else {
+    let Some((start, end)) = zset_lex_range(
+      self.tenant_id,
+      self.phys_db_id.get(),
+      meta.version,
+      min,
+      max,
+    ) else {
       return Ok(Vec::new());
     };
     if start >= end {
       return Ok(Vec::new());
     }
-    let prefix = zset_data_start(self.tenant_id, self.db_id, meta.version);
+    let prefix = zset_data_start(self.tenant_id, self.phys_db_id.get(), meta.version);
     let mut cursor = start.clone();
     let mut out = Vec::new();
     loop {

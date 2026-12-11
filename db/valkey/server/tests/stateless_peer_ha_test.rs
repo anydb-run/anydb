@@ -12,7 +12,9 @@ use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
 use anydb_valkey_proto::RespFrame;
-use anydb_valkey_server::meta_codec::{client_node_id, decode_pubsub_value, pubsub_row_parts};
+use anydb_valkey_server::meta_codec::{
+  client_node_id, db_map_range, decode_pubsub_value, pubsub_row_parts,
+};
 use anydb_valkey_store::{pubsub_end, pubsub_prefix};
 use hio::{net::current_net_core, tcp::TcpStream};
 use peer::{call_tcp, decode_one, spawn_peer_node};
@@ -421,7 +423,7 @@ async fn acl_multi_deluser_single_txn() {
 #[hio::test]
 async fn cross_node_sparse_flushall() {
   let shared = SharedMockValkey::new();
-  let (addr_a, stop_a, _cdc_a) = spawn_peer_node(&shared, 1);
+  let (addr_a, stop_a, cdc_a) = spawn_peer_node(&shared, 1);
   let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&shared, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
@@ -460,6 +462,18 @@ async fn cross_node_sparse_flushall() {
     b"+OK\r\n"
   );
 
+  // Every rotated row reaches the peer through the database map feed. The mock
+  // suite drives the same ordered changes the production consumer applies, so
+  // node A drops its cached physical ranges before the verification commands.
+  for (key, value) in scan_db_map(&shared).await {
+    assert_eq!(
+      cdc_a
+        .apply_cdc_change(&put_change(key, value))
+        .expect("db map row apply"),
+      1
+    );
+  }
+
   for (db, key) in [
     (b"0".as_slice(), b"k0".as_slice()),
     (b"1000000".as_slice(), b"k1m".as_slice()),
@@ -479,6 +493,42 @@ async fn cross_node_sparse_flushall() {
 
   stop_a.trigger();
   stop_b.trigger();
+}
+
+/// Scans every `SYS_VALKEY_DB_MAP` row of the shared tenant.
+async fn scan_db_map(shared: &SharedMockValkey) -> Vec<(Vec<u8>, Vec<u8>)> {
+  let client = shared.data_client("valkey");
+  let ts = client.tso().await.expect("db map tso");
+  let (begin, end) = db_map_range(TenantId::new(1));
+  let mut cursor = begin;
+  let mut out = Vec::new();
+  loop {
+    let page = client
+      .scan(ScanReq {
+        begin: cursor.clone(),
+        end: end.clone(),
+        limit: 64,
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: false,
+        request_source: "test_db_map".into(),
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+      })
+      .await
+      .expect("db map scan");
+    let page_len = page.len();
+    if let Some((last, _)) = page.last() {
+      cursor = last.clone();
+      cursor.push(0);
+    }
+    out.extend(page);
+    if page_len < 64 {
+      break;
+    }
+  }
+  out
 }
 
 /// Scans every `SYS_VALKEY_PUBSUB` row of the shared tenant.

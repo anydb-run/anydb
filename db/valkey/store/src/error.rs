@@ -50,6 +50,9 @@ pub enum Error {
   /// The requested source container does not exist.
   #[error("source key does not exist")]
   NoSuchKey,
+  /// A cross-database move named the database of the source container.
+  #[error("source and destination objects are the same")]
+  SameObject,
   /// The stored bytes are not a signed 64-bit integer.
   #[error("value is not an integer or is out of range")]
   BadInteger,

@@ -211,6 +211,12 @@ fn legacy_keys_allowed(policy: &AclPolicy, name: &[u8], arg_li: &[CmdArg<'_>]) -
       .map_or(len, |count| 2_usize.saturating_add(count).min(len));
     return span_allowed(policy, arg_li, 2, end);
   }
+  // `SWAPDB` only names two database indexes, and the handler validates both
+  // against the ACL database rule; treating an index as a key pattern would
+  // wrongly deny a user that may access both databases.
+  if name.eq_ignore_ascii_case(b"SWAPDB") {
+    return true;
+  }
   if name.eq_ignore_ascii_case(b"RENAME")
     || name.eq_ignore_ascii_case(b"RENAMENX")
     || name.eq_ignore_ascii_case(b"SMOVE")

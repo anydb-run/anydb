@@ -15,17 +15,17 @@ use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_queue::{QueueCfg, Result as QueueResult, ValkeyQueue};
 use anydb_valkey_search::{SEARCH_META_VERSION, SearchEngine};
 use anydb_valkey_store::{
-  Error as StoreError, JsonBlobStore, JsonEdit, Result as StoreResult, STRING_CHUNK_BYTES,
-  ValkeyKeyspace, ValkeyStore,
+  DbMapCache, DbMapEntry, Error as StoreError, JsonBlobStore, JsonEdit, Result as StoreResult,
+  STRING_CHUNK_BYTES, ValkeyKeyspace, ValkeyStore,
 };
 use hio::{
   select,
   sync::{AbortSource, AbortToken},
 };
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashMapExt};
 
-use crate::{acl::AclPolicy, search_hook::SearchHook, session::ValkeySession};
+use crate::{acl::AclPolicy, search_hook::SearchHook, session::ValkeySession, txn::WatchStore};
 
 /// Live connection identity and kill handle tracked per worker core.
 pub(crate) struct ActiveSession {
@@ -175,6 +175,8 @@ pub(crate) struct StoreCtx<'a, B: KvClient + 'static> {
   pub(crate) db_id: DatabaseId,
   /// ACL policy of the issuing session.
   pub(crate) policy: &'a AclPolicy,
+  /// Per-core watched-key stamp registry of the issuing server.
+  pub(crate) watch: &'a Rc<RefCell<WatchStore>>,
   /// Net logical payload bytes written by this command.
   logical_byte: Cell<i64>,
 }
@@ -187,14 +189,26 @@ impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
     tenant_id: TenantId,
     db_id: DatabaseId,
     policy: &'a AclPolicy,
+    watch: &'a Rc<RefCell<WatchStore>>,
   ) -> Self {
     Self {
       backend,
       tenant_id,
       db_id,
       policy,
+      watch,
       logical_byte: Cell::new(0),
     }
+  }
+
+  /// Aborts every watch of one logical database after a rotation.
+  pub(crate) fn touch_watch_db(&self, db_id: DatabaseId) {
+    self.watch.borrow_mut().touch_db(self.tenant_id, db_id);
+  }
+
+  /// Aborts every watch of the tenant after `FLUSHALL`.
+  pub(crate) fn touch_watch_tenant(&self) {
+    self.watch.borrow_mut().touch_tenant(self.tenant_id);
   }
 
   /// Opens the long-lived store of this command.
@@ -411,7 +425,10 @@ pub(crate) type SearchHandle<B> = Rc<SearchEngine<B>>;
 pub struct ValkeyBackend<B: KvClient + 'static> {
   client: B,
   keyspace: ValkeyKeyspace,
-  touched_db: RefCell<HashMap<TenantId, HashSet<u64>>>,
+  /// Per-core cache of the single-track `SYS_VALKEY_DB_MAP` relation.
+  db_map: DbMapCache,
+  /// Upper bound of logical databases; zero keeps the whole sparse `u64` space.
+  max_databases: u64,
   store_map: BoundedLru<StoreKey, StoreHandle<B>>,
   queue_map: BoundedLru<StoreKey, QueueHandle<B>>,
   /// Queues pinned while at least one consumer blocks on them.
@@ -435,7 +452,8 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     Self {
       client,
       keyspace,
-      touched_db: RefCell::new(HashMap::new()),
+      db_map: DbMapCache::new(),
+      max_databases: 0,
       store_map: BoundedLru::with_const_cap::<STORE_CACHE_CAP>(),
       queue_map: BoundedLru::with_const_cap::<QUEUE_CACHE_CAP>(),
       blocked_queue_map: RefCell::new(HashMap::new()),
@@ -470,40 +488,104 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     &self.client
   }
 
-  /// Records a logical database visited by `tenant_id`, returning whether it was newly seen.
-  pub(crate) fn record_db(&self, tenant_id: TenantId, db_id: DatabaseId) -> bool {
-    let mut map = self.touched_db.borrow_mut();
-    map.entry(tenant_id).or_default().insert(db_id.get())
+  /// Builds an engine bound directly to one physical database.
+  ///
+  /// The background GC pass discovers physical scopes from the queue itself,
+  /// so it must not resolve a logical database through the map again.
+  pub(crate) fn physical_store(
+    &self,
+    tenant_id: TenantId,
+    phys_db_id: DatabaseId,
+  ) -> StoreResult<StoreHandle<B>> {
+    Ok(Rc::new(
+      ValkeyStore::new(
+        self.client.clone(),
+        self.keyspace.clone(),
+        tenant_id,
+        phys_db_id,
+      )?
+      .with_inline_max_byte(self.inline_max_byte),
+    ))
   }
 
-  /// Whether `tenant_id` already recorded `db_id` on this core.
-  #[inline]
-  pub(crate) fn has_db(&self, tenant_id: TenantId, db_id: DatabaseId) -> bool {
+  /// Bounds the logical database space to `0..max_databases - 1`.
+  ///
+  /// Zero keeps the default sparse `u64` space. Any other value makes
+  /// `SELECT`, `MOVE`, `COPY DB` and `SWAPDB` reject an identifier at or above
+  /// the bound with `DB index is out of range`.
+  #[must_use]
+  pub fn with_max_databases(mut self, max_databases: u64) -> Self {
+    self.max_databases = max_databases;
     self
-      .touched_db
-      .borrow()
-      .get(&tenant_id)
-      .is_some_and(|set| set.contains(&db_id.get()))
   }
 
-  /// Drops cached local database tracking for `tenant_id` after `FLUSHALL`.
-  pub(crate) fn clear_tenant_db(&self, tenant_id: TenantId) {
-    self.touched_db.borrow_mut().remove(&tenant_id);
+  /// Configured upper bound of the logical database space, or zero.
+  #[inline]
+  #[must_use]
+  pub fn max_databases(&self) -> u64 {
+    self.max_databases
   }
 
-  /// Sorted list of databases touched by `tenant_id`, always including database `0`.
-  pub(crate) fn db_id_li(&self, tenant_id: TenantId) -> Vec<u64> {
-    let map = self.touched_db.borrow();
-    let mut set = HashSet::new();
-    set.insert(0_u64);
-    if let Some(existing) = map.get(&tenant_id) {
-      for db in existing {
-        set.insert(*db);
-      }
+  /// Whether one logical database identifier is inside the configured bound.
+  #[inline]
+  #[must_use]
+  pub fn db_in_range(&self, db_id: u64) -> bool {
+    self.max_databases == 0 || db_id < self.max_databases
+  }
+
+  /// Resolves the physical database of one logical database and refreshes the cache.
+  ///
+  /// `record` is set by a write command of a non-zero database, so the identity
+  /// map row exists before any data row does and `FLUSHALL` can discover the
+  /// database without scanning the user keyspace. A cached engine built from a
+  /// previous map generation is evicted before it can serve a stale physical
+  /// range.
+  pub(crate) async fn ensure_db(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    record: bool,
+  ) -> StoreResult<DbMapEntry> {
+    let entry = self
+      .db_map
+      .resolve(&self.client, &self.keyspace, tenant_id, db_id.get(), record)
+      .await?;
+    let phys = DatabaseId::new(entry.phys_db_id);
+    let key = (tenant_id, db_id);
+    let stale = self
+      .store_map
+      .peek(&key)
+      .is_some_and(|store| store.phys_db_id() != phys || store.db_epoch() != entry.db_epoch)
+      || self
+        .queue_map
+        .peek(&key)
+        .is_some_and(|queue| queue.db_id() != phys)
+      || self.search_map.peek(&key).is_some();
+    if stale {
+      self.evict_db(tenant_id, db_id);
     }
-    let mut li: Vec<u64> = set.into_iter().collect();
-    li.sort_unstable();
-    li
+    Ok(entry)
+  }
+
+  /// Physical database currently backing one logical database.
+  #[inline]
+  fn phys_db(&self, tenant_id: TenantId, db_id: DatabaseId) -> DatabaseId {
+    self
+      .db_map
+      .get(tenant_id, db_id.get())
+      .map_or(db_id, |entry| DatabaseId::new(entry.phys_db_id))
+  }
+
+  /// Drops every cached engine and the map entry of one logical database.
+  pub(crate) fn invalidate_db(&self, tenant_id: TenantId, db_id: DatabaseId) {
+    self.db_map.remove(tenant_id, db_id.get());
+    self.evict_db(tenant_id, db_id);
+  }
+
+  /// Drops every cached engine and map entry of one tenant after `FLUSHALL`.
+  pub(crate) fn invalidate_tenant(&self, tenant_id: TenantId) {
+    self.db_map.remove_tenant(tenant_id);
+    self.evict_tenant(tenant_id);
   }
 
   /// Returns the long-lived [`ValkeyStore`] of `(tenant_id, db_id)`.
@@ -511,12 +593,16 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   /// The cache keeps deferred expiry entries and the sampling seed alive across
   /// commands instead of dropping them with a fresh store on every request.
   pub(crate) fn open(&self, tenant_id: TenantId, db_id: DatabaseId) -> StoreResult<StoreHandle<B>> {
-    self.record_db(tenant_id, db_id);
     if let Some(store) = self.store_map.get(&(tenant_id, db_id)) {
       return Ok(store);
     }
+    let entry = self
+      .db_map
+      .get(tenant_id, db_id.get())
+      .unwrap_or_else(|| DbMapEntry::identity(db_id.get()));
     let store = Rc::new(
       ValkeyStore::new(self.client.clone(), self.keyspace.clone(), tenant_id, db_id)?
+        .with_db_map(entry)
         .with_inline_max_byte(self.inline_max_byte),
     );
     drop(self.store_map.insert((tenant_id, db_id), Rc::clone(&store)));
@@ -534,7 +620,6 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     tenant_id: TenantId,
     db_id: DatabaseId,
   ) -> QueueResult<Rc<ValkeyQueue<B>>> {
-    self.record_db(tenant_id, db_id);
     let key = (tenant_id, db_id);
     if let Some((queue, _)) = self.blocked_queue_map.borrow().get(&key) {
       return Ok(Rc::clone(queue));
@@ -546,11 +631,13 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       inline_max_bytes: self.inline_max_byte.clamp(1, STRING_CHUNK_BYTES),
       ..QueueCfg::default()
     };
+    // The queue engine keys every list, stream and sorted-set row by the
+    // physical database, so a rotation moves its rows with the data plane.
     let queue = Rc::new(ValkeyQueue::new(
       self.client.clone(),
       self.keyspace.clone(),
       tenant_id,
-      db_id,
+      self.phys_db(tenant_id, db_id),
       cfg,
     )?);
     drop(self.queue_map.insert(key, Rc::clone(&queue)));
@@ -617,7 +704,6 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     tenant_id: TenantId,
     db_id: DatabaseId,
   ) -> StoreResult<JsonHandle<B>> {
-    self.record_db(tenant_id, db_id);
     if let Some(engine) = self.json_map.get(&(tenant_id, db_id)) {
       return Ok(engine);
     }
@@ -637,15 +723,16 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   /// cluster. The instance itself only caches the index list of one schema
   /// generation.
   pub(crate) fn open_search(&self, tenant_id: TenantId, db_id: DatabaseId) -> SearchHandle<B> {
-    self.record_db(tenant_id, db_id);
     if let Some(engine) = self.search_map.get(&(tenant_id, db_id)) {
       return engine;
     }
+    // Index rows share the physical database namespace, so a flush rotation
+    // reclaims the search rows together with the data rows.
     let engine = Rc::new(SearchEngine::with_scope(
       self.client.clone(),
       self.keyspace.clone(),
       tenant_id,
-      db_id,
+      self.phys_db(tenant_id, db_id),
       SEARCH_META_VERSION,
     ));
     drop(

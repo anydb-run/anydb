@@ -59,6 +59,8 @@ pub struct ValkeyCfg {
   pub inline_value_max_byte: usize,
   /// Versions reclaimed by one background GC drain.
   pub gc_batch_size: usize,
+  /// Upper bound of the logical database space; zero keeps the sparse `u64` set.
+  pub max_databases: u64,
 }
 
 /// Fully resolved daemon configuration.
@@ -222,6 +224,9 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
   let gc_batch_size = valkey_section
     .and_then(|section| section.gc_batch_size)
     .unwrap_or(DEFAULT_GC_BATCH_SIZE);
+  let max_databases = valkey_section
+    .and_then(|section| section.max_databases)
+    .unwrap_or(0);
   if inline_value_max_byte == 0 {
     return Err(Error::Invalid(String::from(
       "valkey inline_value_max_byte must be greater than zero",
@@ -235,6 +240,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
   let valkey = ValkeyCfg {
     inline_value_max_byte,
     gc_batch_size,
+    max_databases,
   };
   let keyspace_id = match text(matches, "keyspace-id") {
     Some(raw) => Some(parse_keyspace_id(&raw)?),

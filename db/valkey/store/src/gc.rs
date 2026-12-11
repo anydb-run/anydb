@@ -22,7 +22,10 @@ use zerocopy::{
 
 use crate::{
   Error, Result, ValkeyStore,
-  key::{ByteRange, GcKeyTail, KeyValue, SYS_VALKEY_GC, gc_key, gc_queue_end, gc_queue_prefix},
+  key::{
+    ByteRange, GcKeyTail, KeyValue, SYS_VALKEY_GC, db_end, db_prefix, gc_key, gc_queue_end,
+    gc_queue_prefix,
+  },
   store::View,
   system_key::{pubsub_end, pubsub_expired, pubsub_key_ts, pubsub_prefix},
 };
@@ -232,8 +235,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Destroys one version interval with a single range call.
+  ///
+  /// Version zero is the reserved whole-database marker written by
+  /// `FLUSHDB`/`FLUSHALL`; it destroys `[v{tid}{phys}, v{tid}{phys + 1})`,
+  /// covering the metadata rows, every version interval and the search rows in
+  /// one call.
   async fn destroy_version(&self, version: u64) -> Result<()> {
-    let (version_begin, end) = self.version_range(version)?;
+    let (version_begin, end) = if version == 0 {
+      self.db_range()?
+    } else {
+      self.version_range(version)?
+    };
     unsafe_destroy_range(
       &self.backend,
       &version_begin,
@@ -246,23 +258,34 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(())
   }
 
+  /// Range of one whole physical database of the bound tenant.
+  fn db_range(&self) -> Result<ByteRange> {
+    let db_id = self.phys_db_id.get();
+    let begin = db_prefix(self.tenant_id, db_id);
+    let end = db_end(self.tenant_id, db_id);
+    self
+      .keyspace
+      .guard_user_range(self.tenant_id, db_id, &begin, &end)?;
+    Ok((begin, end))
+  }
+
   /// Validates one queued version interval against the bound namespace.
   pub(crate) fn version_range(&self, version: u64) -> Result<ByteRange> {
     self
       .keyspace
-      .validate_version_range(self.tenant_id, self.db_id, version)
+      .validate_version_range(self.tenant_id, self.phys_db_id.get(), version)
   }
 
   /// Scans the bounded GC queue of the bound tenant and database.
   async fn scan_gc(&self, begin: Option<&[u8]>, limit: u32) -> Result<Vec<KeyValue>> {
     let begin = begin.map_or_else(
-      || gc_queue_prefix(self.tenant_id, self.db_id),
+      || gc_queue_prefix(self.tenant_id, self.phys_db_id.get()),
       <[u8]>::to_vec,
     );
-    let end = gc_queue_end(self.tenant_id, self.db_id);
+    let end = gc_queue_end(self.tenant_id, self.phys_db_id.get());
     self
       .keyspace
-      .guard_gc_range(self.tenant_id, self.db_id, &begin, &end)?;
+      .guard_gc_range(self.tenant_id, self.phys_db_id.get(), &begin, &end)?;
     // Every page of one drain shares the TSO observed at its start.
     let ts = self.last_ts();
     Ok(

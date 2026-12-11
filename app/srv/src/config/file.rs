@@ -28,6 +28,8 @@ pub struct ValkeyFileCfg {
   pub inline_value_max_byte: Option<usize>,
   /// Versions reclaimed by one background GC drain.
   pub gc_batch_size: Option<usize>,
+  /// Upper bound of the logical database space; zero keeps the sparse `u64` set.
+  pub max_databases: Option<u64>,
 }
 
 /// Nested `.nt` keys of the TiKV client.

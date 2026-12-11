@@ -205,6 +205,39 @@ impl WatchStore {
     cnt
   }
 
+  /// Bumps every watched scope of one logical database.
+  ///
+  /// `SWAPDB`, `FLUSHDB` and a map invalidation change the physical range
+  /// behind every key of the database at once, so no per-key event exists to
+  /// wake the watchers. Bumping the whole scope prefix aborts each concurrent
+  /// `EXEC` exactly like a rewritten key would.
+  pub(crate) fn touch_db(&mut self, tenant_id: TenantId, db_id: DatabaseId) -> usize {
+    let mut prefix = Vec::with_capacity(SCOPE_HEADER);
+    prefix.extend_from_slice(&tenant_id.get().to_le_bytes());
+    prefix.extend_from_slice(&db_id.get().to_le_bytes());
+    let mut cnt = 0_usize;
+    for (scope, entry) in &mut self.entry {
+      if scope.starts_with(&prefix) {
+        entry.version = entry.version.saturating_add(1);
+        cnt = cnt.saturating_add(1);
+      }
+    }
+    cnt
+  }
+
+  /// Bumps every watched scope of one tenant after `FLUSHALL`.
+  pub(crate) fn touch_tenant(&mut self, tenant_id: TenantId) -> usize {
+    let prefix = tenant_id.get().to_le_bytes();
+    let mut cnt = 0_usize;
+    for (scope, entry) in &mut self.entry {
+      if scope.starts_with(&prefix) {
+        entry.version = entry.version.saturating_add(1);
+        cnt = cnt.saturating_add(1);
+      }
+    }
+    cnt
+  }
+
   /// Current stamp of one scope.
   fn version(&self, scope: &[u8]) -> u64 {
     self.entry.get(scope).map_or(0, |entry| entry.version)

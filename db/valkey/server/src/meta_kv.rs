@@ -1,6 +1,6 @@
 //! Low-level KV snapshot scans, epoch CAS loops, and sparse database directory operations.
 
-use std::{io::Error as IoError, time::Instant};
+use std::time::Instant;
 
 use anydb_base::{
   DatabaseId, Error as BaseError, LeaseOwnerId, TenantId, TimeoutBudget, cas_backoff_wait, strinc,
@@ -8,13 +8,10 @@ use anydb_base::{
 };
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
-use anydb_valkey_search::Error as SearchError;
 use anydb_valkey_store::{
-  DbMapEntry, Error as StoreError, Result as StoreResult, db_end, db_map_encode, db_map_key,
-  parse_db_id_from_user_key, tenant_end, tenant_prefix,
+  Error as StoreError, GcTask, Result as StoreResult, SYS_VALKEY_GC, SYS_VALKEY_GC_END,
 };
 use hio::RemoteWake;
-use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::ValkeyBackend,
@@ -47,15 +44,6 @@ pub(crate) struct EpochScan {
 /// Whether one sync timestamp is still inside a cooldown window.
 pub(crate) fn within_cooldown(last_sync_ms: u64, cooldown_ms: u64, now: u64) -> bool {
   last_sync_ms != 0 && cooldown_ms > 0 && now.saturating_sub(last_sync_ms) < cooldown_ms
-}
-
-/// Maps one search failure onto the store error reported by `FLUSHALL`.
-fn search_to_store(err: SearchError) -> StoreError {
-  match err {
-    SearchError::Base(base) => StoreError::Base(base),
-    SearchError::Kv(kv) => StoreError::Kv(kv),
-    other => StoreError::Base(BaseError::Io(IoError::other(other.to_string()))),
-  }
 }
 
 fn next_scan_key(key: &[u8]) -> Vec<u8> {
@@ -323,50 +311,6 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     Err(Error::Protocol("valkey pubsub commit retry exhausted"))
   }
 
-  /// Records a sparse non-zero database locally and in `SYS_VALKEY_DB_MAP` when first visited.
-  ///
-  /// The local cache is updated only after the KV row commits, so a failed
-  /// write never suppresses the retry on the next command.
-  pub(crate) async fn record_db_kv(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-  ) -> StoreResult<()> {
-    if db_id.get() == 0 || self.has_db(tenant_id, db_id) {
-      return Ok(());
-    }
-    let key = db_map_key(tenant_id, db_id.get());
-    let value = db_map_encode(DbMapEntry::identity(db_id.get()));
-    let res: Result<()> = async {
-      for attempt in 0..META_CAS_MAX_RETRY {
-        let mut txn = TiKvTxn::begin(
-          self.client().clone(),
-          TxnCfg::optimistic(),
-          TimeoutBudget::empty(),
-        )
-        .await
-        .map_err(|err| map_kv_err("valkey db map begin failed", err))?;
-        txn
-          .record_mutation_li(vec![MutationEntry::put(&key, &value)], &key)
-          .map_err(|err| map_kv_err("valkey db map record failed", err))?;
-        match txn.commit().await {
-          Ok(_) => {
-            self.record_db(tenant_id, db_id);
-            return Ok(());
-          }
-          Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
-            cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
-          }
-          Err(err) => return Err(map_kv_err("valkey db map commit failed", err)),
-        }
-      }
-      Err(Error::Protocol("valkey db map commit retry exhausted"))
-    }
-    .await;
-    res.map_err(BaseError::from)?;
-    Ok(())
-  }
-
   /// Writes one trusted cross-node `CLIENT KILL` signal for `target_node_id`.
   ///
   /// The signal lives under the catalog cancel table, never the pub/sub
@@ -414,109 +358,129 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     Err(Error::Protocol("valkey cancel commit retry exhausted"))
   }
 
-  /// Flushes every logical database belonging to `tenant_id` across all nodes.
-  pub(crate) async fn flush_all(&self, tenant_id: TenantId) -> StoreResult<()> {
-    let mut db_set = HashSet::new();
-    for id in self.db_id_li(tenant_id) {
-      db_set.insert(id);
+  /// Logical databases of one tenant recorded in `SYS_VALKEY_DB_MAP`.
+  ///
+  /// Database zero is always included because a tenant starts there and its
+  /// row is only written once a rotation happens. A database that received data
+  /// has an identity row written by [`Self::ensure_db`], so this scan discovers
+  /// the active set without touching any user key.
+  pub(crate) async fn db_logical_li(&self, tenant_id: TenantId) -> StoreResult<Vec<u64>> {
+    let (begin, end) = db_map_range(tenant_id);
+    let ts = self.client().tso().await?;
+    let pair_li = kv_scan_at_ts(self.client(), begin, &end, ts)
+      .await
+      .map_err(BaseError::from)?;
+    let mut db_id_li = Vec::with_capacity(pair_li.len() + 1);
+    db_id_li.push(0_u64);
+    for (raw_key, _) in pair_li {
+      db_id_li.push(db_map_logical_id(&raw_key).map_err(|_| StoreError::CorruptMeta)?);
     }
-    let (dbm_begin, dbm_end) = db_map_range(tenant_id);
-    let client = self.client();
-    let (dbm_key_li, discovered_li) = {
-      let ts = client.tso().await?;
-      let dbm_li = kv_scan_at_ts(client, dbm_begin.clone(), &dbm_end, ts)
-        .await
-        .map_err(BaseError::from)?;
-      let mut extra = Vec::new();
-      let tenant_stop = tenant_end(tenant_id);
-      let mut cursor = tenant_prefix(tenant_id);
-      while cursor < tenant_stop {
-        let page = client
-          .scan(ScanReq {
-            begin: cursor.clone(),
-            end: tenant_stop.clone(),
-            limit: 1,
-            ts,
-            mode: ReadMode::Leader,
-            busy_threshold_ms: 0,
-            not_fill_cache: false,
-            request_source: "internal_valkey_meta".into(),
-            budget: TimeoutBudget::empty(),
-            now: Instant::now(),
-          })
-          .await?;
-        let Some((key, _)) = page.into_iter().next() else {
-          break;
-        };
-        if let Some(found_db) = parse_db_id_from_user_key(tenant_id, &key) {
-          extra.push(found_db);
-          if found_db == u64::MAX {
-            break;
-          }
-          cursor = db_end(tenant_id, DatabaseId::new(found_db));
-        } else {
-          cursor = next_scan_key(&key);
-        }
-      }
-      (dbm_li, extra)
-    };
-    let mut delete_key_li = Vec::with_capacity(dbm_key_li.len());
-    for (raw_key, _) in dbm_key_li {
-      db_set.insert(db_map_logical_id(&raw_key).map_err(|_| StoreError::CorruptMeta)?);
-      delete_key_li.push(raw_key);
-    }
-    for db_id in discovered_li {
-      db_set.insert(db_id);
-    }
-    let mut db_id_li: Vec<u64> = db_set.into_iter().collect();
     db_id_li.sort_unstable();
-    for id in db_id_li {
-      let db_id = DatabaseId::new(id);
-      // Every flushed database also drops its search registry, aliases and
-      // index intervals so no zombie index survives a `FLUSHALL`.
+    db_id_li.dedup();
+    Ok(db_id_li)
+  }
+
+  /// Physical database scopes that still hold queued GC tasks.
+  ///
+  /// The queue key carries the tenant and physical database, and the value
+  /// repeats both fields, so decoding the value yields the exact scope the
+  /// background drain must open. This replaces the former per-core touched
+  /// database list with the durable queue itself.
+  pub(crate) async fn gc_scope_li(&self, tenant_id: TenantId) -> StoreResult<Vec<DatabaseId>> {
+    let mut begin = SYS_VALKEY_GC.to_vec();
+    begin.extend_from_slice(&tenant_id.get().to_be_bytes());
+    let end = match tenant_id.get().checked_add(1) {
+      Some(next_tid) => {
+        let mut end = SYS_VALKEY_GC.to_vec();
+        end.extend_from_slice(&next_tid.to_be_bytes());
+        end
+      }
+      None => SYS_VALKEY_GC_END.to_vec(),
+    };
+    let ts = self.client().tso().await?;
+    let pair_li = kv_scan_at_ts(self.client(), begin, &end, ts)
+      .await
+      .map_err(BaseError::from)?;
+    let mut scope_li: Vec<DatabaseId> = Vec::new();
+    for (_, value) in pair_li {
+      let task = GcTask::decode(&value)?;
+      let db_id = DatabaseId::new(task.db_id.get());
+      if !scope_li.contains(&db_id) {
+        scope_li.push(db_id);
+      }
+    }
+    Ok(scope_li)
+  }
+
+  /// Flushes every logical database belonging to `tenant_id` across all nodes.
+  ///
+  /// Each database is rotated in one metadata write, so no user key is ever
+  /// scanned. The set of databases comes from the single-track
+  /// `SYS_VALKEY_DB_MAP` directory, never from a node-local touched list, so a
+  /// peer that never selected a database still flushes it.
+  pub(crate) async fn flush_all(&self, tenant_id: TenantId) -> StoreResult<()> {
+    for id in self.db_logical_li(tenant_id).await? {
       self
-        .open_search(tenant_id, db_id)
+        .open(tenant_id, DatabaseId::new(id))?
         .flush_db()
-        .await
-        .map_err(search_to_store)?;
-      self.open(tenant_id, db_id)?.flush_db().await?;
+        .await?;
     }
-    if let Some(primary) = delete_key_li.first() {
-      let mutation_li: Vec<MutationEntry> = delete_key_li
-        .iter()
-        .map(|k| MutationEntry::delete(k))
-        .collect();
-      // A concurrent `SELECT`/write of the same database map row makes the
-      // batch conflict; retry the whole delete instead of leaving stale rows.
-      let mut committed = false;
-      for attempt in 0..META_CAS_MAX_RETRY {
-        let mut txn =
-          TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty()).await?;
-        txn.record_mutation_li(mutation_li.clone(), primary)?;
-        match txn.commit().await {
-          Ok(_) => {
-            committed = true;
-            break;
-          }
-          Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
-            cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
-          }
-          Err(err) => return Err(StoreError::Base(BaseError::from(err))),
-        }
-      }
-      if !committed {
-        return Err(StoreError::Base(BaseError::Protocol(
-          "valkey db map flush retry exhausted",
-        )));
-      }
-    }
-    self.clear_tenant_db(tenant_id);
-    self.evict_tenant(tenant_id);
+    self.invalidate_tenant(tenant_id);
     Ok(())
   }
 }
 
 impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+  /// Drains the bounded GC work of one tenant across every known scope.
+  ///
+  /// The logical databases come from `SYS_VALKEY_DB_MAP`, while the physical
+  /// scopes come from the queued tasks themselves. A rotated database is
+  /// therefore reclaimed even after no engine is bound to its old physical
+  /// identifier any more.
+  ///
+  /// Returns the number of scopes whose drain failed.
+  pub(crate) async fn drain_tenant_gc(&self, tenant_id: TenantId, batch: usize) -> usize {
+    let mut failed = 0_usize;
+    let mut drained_phys_li: Vec<DatabaseId> = Vec::new();
+    let db_id_li = match self.backend.db_logical_li(tenant_id).await {
+      Ok(db_id_li) => db_id_li,
+      Err(_) => return 1,
+    };
+    for db_raw in db_id_li {
+      let db_id = DatabaseId::new(db_raw);
+      let Ok(entry) = self.backend.ensure_db(tenant_id, db_id, false).await else {
+        failed = failed.saturating_add(1);
+        continue;
+      };
+      let phys = DatabaseId::new(entry.phys_db_id);
+      if drained_phys_li.contains(&phys) {
+        continue;
+      }
+      drained_phys_li.push(phys);
+      if !self.drain_store_gc(tenant_id, db_id, batch).await {
+        failed = failed.saturating_add(1);
+      }
+    }
+    let scope_li = match self.backend.gc_scope_li(tenant_id).await {
+      Ok(scope_li) => scope_li,
+      Err(_) => return failed.saturating_add(1),
+    };
+    for phys in scope_li {
+      if drained_phys_li.contains(&phys) {
+        continue;
+      }
+      drained_phys_li.push(phys);
+      let Ok(store) = self.backend.physical_store(tenant_id, phys) else {
+        failed = failed.saturating_add(1);
+        continue;
+      };
+      if store.drain_gc(batch).await.is_err() {
+        failed = failed.saturating_add(1);
+      }
+    }
+    failed
+  }
+
   /// Consumes every catalog cancel signal addressed to this node and reclaims
   /// the rows.
   ///
