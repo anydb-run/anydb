@@ -9,13 +9,13 @@
 //! the exact radius or box predicate. `COUNT ... ANY` stops after the first
 //! matching elements instead of ordering the whole result.
 
-use core::{f64::consts::PI, slice::from_ref};
+use core::{f64::consts::PI, result::Result as CoreResult, slice::from_ref};
 
 use anydb_kv::{KvClient, MutationEntry};
 use ihash::HashSet;
 
 use crate::{
-  Error, Result, ValkeyMeta, ValkeyStore,
+  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore,
   geo::{
     EARTH_RADIUS_M, GEO_LAT_MAX, GEO_LAT_MIN, GEO_LON_MAX, GEO_LON_MIN, GeoFrom, GeoPos, GeoResult,
     GeoSearchCfg, GeoShape, GeoSort, GeoUnit, geo_decode, geo_distance_meter, geo_encode,
@@ -86,6 +86,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     cfg: &GeoSearchCfg,
     store_dist: bool,
   ) -> Result<u64> {
+    self
+      .geosearch_store_with_hook(dst, src, cfg, store_dist, &NoHook)
+      .await
+  }
+
+  /// `GEOSEARCHSTORE` with a secondary-index hook running in the same transaction.
+  pub async fn geosearch_store_with_hook<H, E>(
+    &self,
+    dst: &[u8],
+    src: &[u8],
+    cfg: &GeoSearchCfg,
+    store_dist: bool,
+    hook: &H,
+  ) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     validate_from(&cfg.from)?;
     validate_shape(cfg.shape)?;
     let txn = self.begin_txn().await?;
@@ -121,7 +140,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         &mut mutation_li,
       )
       .await?;
-    self.finish_txn(txn, mutation_li).await?;
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[dst], hook)
+      .await?;
     Ok(count)
   }
 

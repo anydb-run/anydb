@@ -34,7 +34,8 @@ use crate::{
   command_string::exec_string_cmd,
   command_zset::exec_zset_cmd,
   error::{Error, Result},
-  reply::{ReplySink, arity_err_body, store_err_body},
+  reply::{ReplySink, arity_err_body, queue_err_body, store_err_body},
+  search_hook::SearchHook,
 };
 
 /// Maximum logical database count advertised via `CONFIG GET databases`.
@@ -60,22 +61,22 @@ pub(crate) fn store_err(sink: &mut ReplySink<'_>, err: StoreError) -> Result<boo
 
 /// Maps one queue engine error onto the matching RESP error string.
 pub(crate) fn queue_err(sink: &mut ReplySink<'_>, err: QueueError) -> Result<bool> {
-  let body = match err {
-    QueueError::WrongType => {
-      b"WRONGTYPE Operation against a key holding the wrong kind of value".to_vec()
-    }
-    QueueError::BadOption => b"ERR syntax error".to_vec(),
-    QueueError::BadIndex => b"ERR index out of range".to_vec(),
-    QueueError::BadCount => b"ERR value is not an integer or out of range".to_vec(),
-    QueueError::InvalidId => b"ERR Invalid stream ID specified as stream command argument".to_vec(),
-    QueueError::NoStream => b"ERR no such key".to_vec(),
-    QueueError::NoGroup => b"NOGROUP No such consumer group or consumer specified".to_vec(),
-    QueueError::BusyGroup => b"BUSYGROUP Consumer Group name already exists".to_vec(),
-    QueueError::Store(err) => return store_err(sink, err),
-    other => format!("ERR {other}").into_bytes(),
-  };
-  sink.error_body(&body)?;
+  sink.error_body(&queue_err_body(err))?;
   Ok(true)
+}
+
+/// Opens the secondary-index hook of the current command.
+pub(crate) fn open_hook<B: KvClient + 'static>(
+  ctx: &StoreCtx<'_, B>,
+  sink: &mut ReplySink<'_>,
+) -> Result<Option<SearchHook<B>>> {
+  match ctx.search_hook() {
+    Ok(hook) => Ok(Some(hook)),
+    Err(err) => {
+      store_err(sink, err)?;
+      Ok(None)
+    }
+  }
 }
 
 /// Writes one unsigned counter as an integer reply, saturating at `i64::MAX`.

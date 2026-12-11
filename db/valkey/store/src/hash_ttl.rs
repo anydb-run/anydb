@@ -6,11 +6,13 @@
 //! `1` when the deadline was stored and `2` when the field was deleted because
 //! the deadline was already in the past.
 
+use core::result::Result as CoreResult;
+
 use anydb_kv::{KvClient, MutationEntry};
 use ihash::HashMap;
 
 use crate::{
-  Error, Result, ValkeyStore,
+  Error, NoHook, Result, TxnHook, ValkeyStore,
   hash::{
     FieldExpireCond, HashViewCtx, field_position, field_position_map, hash_inline_decode,
     hash_inline_live, hash_is_inline, hash_live, unique_field_li,
@@ -64,6 +66,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     cond: FieldExpireCond,
   ) -> Result<Vec<i64>> {
     self
+      .hexpire_with_hook(key, field_li, second, cond, &NoHook)
+      .await
+  }
+
+  /// `HEXPIRE` with a secondary-index hook running in the same transaction.
+  pub async fn hexpire_with_hook<H, E>(
+    &self,
+    key: &[u8],
+    field_li: &[Vec<u8>],
+    second: i64,
+    cond: FieldExpireCond,
+    hook: &H,
+  ) -> CoreResult<Vec<i64>, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
+    self
       .hash_expire_apply(
         key,
         field_li,
@@ -73,6 +94,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           relative: true,
         },
         cond,
+        hook,
       )
       .await
   }
@@ -86,6 +108,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     cond: FieldExpireCond,
   ) -> Result<Vec<i64>> {
     self
+      .hpexpire_with_hook(key, field_li, milli, cond, &NoHook)
+      .await
+  }
+
+  /// `HPEXPIRE` with a secondary-index hook running in the same transaction.
+  pub async fn hpexpire_with_hook<H, E>(
+    &self,
+    key: &[u8],
+    field_li: &[Vec<u8>],
+    milli: i64,
+    cond: FieldExpireCond,
+    hook: &H,
+  ) -> CoreResult<Vec<i64>, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
+    self
       .hash_expire_apply(
         key,
         field_li,
@@ -95,6 +136,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           relative: true,
         },
         cond,
+        hook,
       )
       .await
   }
@@ -108,6 +150,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     cond: FieldExpireCond,
   ) -> Result<Vec<i64>> {
     self
+      .hexpire_at_with_hook(key, field_li, second, cond, &NoHook)
+      .await
+  }
+
+  /// `HEXPIREAT` with a secondary-index hook running in the same transaction.
+  pub async fn hexpire_at_with_hook<H, E>(
+    &self,
+    key: &[u8],
+    field_li: &[Vec<u8>],
+    second: i64,
+    cond: FieldExpireCond,
+    hook: &H,
+  ) -> CoreResult<Vec<i64>, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
+    self
       .hash_expire_apply(
         key,
         field_li,
@@ -117,6 +178,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           relative: false,
         },
         cond,
+        hook,
       )
       .await
   }
@@ -130,6 +192,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     cond: FieldExpireCond,
   ) -> Result<Vec<i64>> {
     self
+      .hpexpire_at_with_hook(key, field_li, milli, cond, &NoHook)
+      .await
+  }
+
+  /// `HPEXPIREAT` with a secondary-index hook running in the same transaction.
+  pub async fn hpexpire_at_with_hook<H, E>(
+    &self,
+    key: &[u8],
+    field_li: &[Vec<u8>],
+    milli: i64,
+    cond: FieldExpireCond,
+    hook: &H,
+  ) -> CoreResult<Vec<i64>, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
+    self
       .hash_expire_apply(
         key,
         field_li,
@@ -139,6 +220,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           relative: false,
         },
         cond,
+        hook,
       )
       .await
   }
@@ -202,13 +284,19 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(status_li)
   }
 
-  async fn hash_expire_apply(
+  async fn hash_expire_apply<H, E>(
     &self,
     key: &[u8],
     field_li: &[Vec<u8>],
     spec: ExpireSpec,
     cond: FieldExpireCond,
-  ) -> Result<Vec<i64>> {
+    hook: &H,
+  ) -> CoreResult<Vec<i64>, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let now = self.now_ms(&view);
@@ -219,7 +307,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     let mut mutation_li = Vec::new();
     let Some(meta) = self.hash_load_view(&view, key, &mut mutation_li).await? else {
-      self.finish_txn(txn, mutation_li).await?;
+      self
+        .finish_txn_with_hook(txn, mutation_li, &[key], hook)
+        .await?;
       return Ok(vec![-2; field_li.len()]);
     };
     if meta.owns_external_rows() && meta.len_mode != 0 {
@@ -246,7 +336,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .hash_expire_external(&ctx, field_li, deadline, cond, &mut mutation_li)
         .await?
     };
-    self.finish_txn(txn, mutation_li).await?;
+    // Only an immediately deleted field changes the indexed document; storing
+    // a future deadline rewrites the field rows without touching the index.
+    if status_li.contains(&2) {
+      self
+        .finish_txn_with_hook(txn, mutation_li, &[key], hook)
+        .await?;
+    } else {
+      self.finish_txn(txn, mutation_li).await?;
+    }
     Ok(status_li)
   }
 

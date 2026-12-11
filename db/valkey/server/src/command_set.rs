@@ -8,9 +8,9 @@ use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::StoreCtx,
-  command_search::{index_err, sync_delete},
-  command_store::{arity_err, bool_reply, integer_reply, parse_i64, store_err, syntax_err},
-  command_zset::wake_pop_waiter,
+  command_store::{
+    arity_err, bool_reply, integer_reply, open_hook, parse_i64, store_err, syntax_err,
+  },
   error::Result,
   reply::ReplySink,
 };
@@ -184,26 +184,21 @@ pub(crate) async fn exec_set_cmd<B: KvClient + 'static>(
       Ok(cnt) => cnt,
       Err(err) => return store_err(sink, err),
     };
+    let Some(hook) = open_hook(ctx, sink)? else {
+      return Ok(true);
+    };
     let res = if name.eq_ignore_ascii_case(b"SDIFFSTORE") {
-      handle.sdiffstore(dst, key_li).await
+      handle.sdiffstore_with_hook(dst, key_li, &hook).await
     } else if name.eq_ignore_ascii_case(b"SINTERSTORE") {
-      handle.sinterstore(dst, key_li).await
+      handle.sinterstore_with_hook(dst, key_li, &hook).await
     } else {
-      handle.sunionstore(dst, key_li).await
+      handle.sunionstore_with_hook(dst, key_li, &hook).await
     };
     return match res {
       Ok(cnt) => {
         let delta =
           i64::try_from(cnt).unwrap_or(i64::MAX) - i64::try_from(before).unwrap_or(i64::MAX);
         ctx.add_logical(delta.saturating_mul(SET_MEMBER_BYTE_EST as i64));
-        if cnt > 0 {
-          wake_pop_waiter(ctx, dst);
-        }
-        // The destination is now a set, so a Hash or JSON document it replaced
-        // must leave the search engine.
-        if let Err(err) = sync_delete(ctx, dst).await {
-          return index_err(sink, err);
-        }
         integer_reply(sink, cnt)
       }
       Err(err) => store_err(sink, err),

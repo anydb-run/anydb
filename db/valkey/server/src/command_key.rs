@@ -4,6 +4,7 @@ use core::result::Result as CoreResult;
 
 use anydb_base::DatabaseId;
 use anydb_kv::KvClient;
+use anydb_valkey_queue::Error as QueueError;
 use anydb_valkey_store::{
   Error as StoreError, KEY_HASH_LEN, ScanCfg, ScanCursor, ValkeyStore, ValkeyType,
 };
@@ -11,10 +12,9 @@ use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::StoreCtx,
-  command_search::{IndexError, index_err, sync_delete, sync_key},
   command_store::{
-    arity_err, cursor_decode, cursor_text, integer_reply, open, parse_i64, parse_positive_count,
-    queue_err, store_err, syntax_err,
+    arity_err, cursor_decode, cursor_text, integer_reply, open, open_hook, parse_i64,
+    parse_positive_count, queue_err, store_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
@@ -60,16 +60,15 @@ pub(crate) async fn exec_key_cmd<B: KvClient + 'static>(
       Ok(queue) => queue,
       Err(err) => return queue_err(sink, err),
     };
-    return match queue.del(&key_li).await {
+    let Some(hook) = open_hook(ctx, sink)? else {
+      return Ok(true);
+    };
+    let res: CoreResult<u64, QueueError> = queue.del_with_hook(&key_li, &hook).await;
+    return match res {
       Ok(cnt) => {
         // Only a successful delete reclaims payload bytes.
         if cnt > 0 {
           ctx.add_removed(removed);
-        }
-        for key in &key_li {
-          if let Err(err) = sync_delete(ctx, key).await {
-            return index_err(sink, err);
-          }
         }
         integer_reply(sink, cnt)
       }
@@ -188,22 +187,17 @@ pub(crate) async fn exec_key_cmd<B: KvClient + 'static>(
     let Some(handle) = open(ctx, sink)? else {
       return Ok(true);
     };
+    let Some(hook) = open_hook(ctx, sink)? else {
+      return Ok(true);
+    };
     if name.eq_ignore_ascii_case(b"RENAMENX") {
-      return match handle.rename_nx(src, dst).await {
-        Ok(ok) => {
-          if ok && let Err(err) = rename_hook(ctx, src, dst).await {
-            return index_err(sink, err);
-          }
-          integer_reply(sink, u64::from(ok))
-        }
+      return match handle.rename_nx_with_hook(src, dst, &hook).await {
+        Ok(ok) => integer_reply(sink, u64::from(ok)),
         Err(err) => store_err(sink, err),
       };
     }
-    return match handle.rename(src, dst).await {
+    return match handle.rename_with_hook(src, dst, &hook).await {
       Ok(()) => {
-        if let Err(err) = rename_hook(ctx, src, dst).await {
-          return index_err(sink, err);
-        }
         sink.status(b"OK")?;
         Ok(true)
       }
@@ -233,27 +227,20 @@ async fn cmd_expire<B: KvClient + 'static>(
   let Some(handle) = open(ctx, sink)? else {
     return Ok(true);
   };
+  let Some(hook) = open_hook(ctx, sink)? else {
+    return Ok(true);
+  };
   let res = if name.eq_ignore_ascii_case(b"EXPIRE") {
-    handle.expire(key, ttl).await
+    handle.expire_with_hook(key, ttl, &hook).await
   } else if name.eq_ignore_ascii_case(b"PEXPIRE") {
-    handle.pexpire(key, ttl).await
+    handle.pexpire_with_hook(key, ttl, &hook).await
   } else if name.eq_ignore_ascii_case(b"EXPIREAT") {
-    handle.expire_at(key, ttl).await
+    handle.expire_at_with_hook(key, ttl, &hook).await
   } else {
-    handle.pexpire_at(key, ttl).await
+    handle.pexpire_at_with_hook(key, ttl, &hook).await
   };
   match res {
-    Ok(ok) => {
-      // A non-positive TTL or a past absolute deadline deletes the key, so any
-      // indexed Hash or JSON document must leave the search engine as well.
-      if ok
-        && ttl <= 0
-        && let Err(err) = sync_delete(ctx, key).await
-      {
-        return index_err(sink, err);
-      }
-      integer_reply(sink, u64::from(ok))
-    }
+    Ok(ok) => integer_reply(sink, u64::from(ok)),
     Err(err) => store_err(sink, err),
   }
 }
@@ -390,34 +377,26 @@ async fn cmd_copy<B: KvClient + 'static>(
     Err(err) => return store_err(sink, err),
   };
   let copied_byte = handle.str_len(src).await.unwrap_or(0);
+  let hook = match ctx.search_hook_db(db_id) {
+    Ok(hook) => hook,
+    Err(err) => return store_err(sink, err),
+  };
   let res = if db_id == ctx.db_id {
-    handle.copy(src, dst, replace).await
+    handle.copy_with_hook(src, dst, replace, &hook).await
   } else {
-    handle.copy_to_db(src, db_id, dst, replace).await
+    handle
+      .copy_to_db_with_hook(src, db_id, dst, replace, &hook)
+      .await
   };
   match res {
     Ok(ok) => {
       if ok {
         ctx.add_written(copied_byte);
-        let dst_ctx = StoreCtx::new(ctx.backend, ctx.tenant_id, db_id, ctx.policy);
-        if let Err(err) = sync_key(&dst_ctx, dst).await {
-          return index_err(sink, err);
-        }
       }
       integer_reply(sink, u64::from(ok))
     }
     Err(err) => store_err(sink, err),
   }
-}
-
-/// Refreshes the source and destination documents of one rename.
-async fn rename_hook<B: KvClient + 'static>(
-  ctx: &StoreCtx<'_, B>,
-  src: &[u8],
-  dst: &[u8],
-) -> CoreResult<(), IndexError> {
-  sync_delete(ctx, src).await?;
-  sync_key(ctx, dst).await
 }
 
 /// Parses one opaque `SCAN` cursor bulk string.

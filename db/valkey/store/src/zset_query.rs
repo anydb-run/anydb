@@ -5,10 +5,12 @@
 //! adaptive tree before streaming the requested span. Rank queries materialize
 //! the tree lazily once a set exceeds [`ZSET_BCT_MIN_CARD`].
 
+use core::result::Result as CoreResult;
+
 use anydb_kv::KvClient;
 
 use crate::{
-  Error, Result, ValkeyMeta, ValkeyStore,
+  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore,
   store::View,
   store_ctx::MetaDst,
   zset::{
@@ -48,6 +50,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     by: &ZRangeBy,
     cfg: ZRangeCfg,
   ) -> Result<u64> {
+    self
+      .zrange_store_with_hook(dst, src, by, cfg, &NoHook)
+      .await
+  }
+
+  /// `ZRANGESTORE` with a secondary-index hook running in the same transaction.
+  pub async fn zrange_store_with_hook<H, E>(
+    &self,
+    dst: &[u8],
+    src: &[u8],
+    by: &ZRangeBy,
+    cfg: ZRangeCfg,
+    hook: &H,
+  ) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     zset_bound_check(by)?;
     if matches!(by, ZRangeBy::Index { .. }) {
       self.zset_bct_ensure(src).await?;
@@ -75,7 +96,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         &mut mutation_li,
       )
       .await?;
-    self.finish_txn(txn, mutation_li).await?;
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[dst], hook)
+      .await?;
     Ok(cnt)
   }
 

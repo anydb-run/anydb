@@ -5,7 +5,7 @@
 //! leaves scan their own ordered posting rows, so evaluating a filter never
 //! touches the document table.
 
-use core::future::Future;
+use core::{future::Future, str::from_utf8};
 
 use anydb_base::TimeoutBudget;
 use anydb_fts::DocSet;
@@ -314,7 +314,16 @@ fn is_empty_query(query: &TsQuery) -> bool {
 /// Resolves one vector parameter.
 pub(crate) fn resolve_param(param_bag: &ParamBag, name: &str, dim: usize) -> Result<Vec<f32>> {
   match param_bag.get(name) {
-    Some(ParamValue::Blob(raw)) => decode_vector(raw, dim),
+    // A binary `dim * 4` byte vector is the standard form. When the blob is
+    // not that exact width, a UTF-8 textual vector such as `[1,2]` is parsed so
+    // both `PARAMS` encodings reach the same validated vector.
+    Some(ParamValue::Blob(raw)) => match decode_vector(raw, dim) {
+      Ok(value) => Ok(value),
+      Err(bin_err) => match from_utf8(raw) {
+        Ok(text) => parse_vector_text(text, dim).map_err(|_| bin_err),
+        Err(_) => Err(bin_err),
+      },
+    },
     Some(ParamValue::Text(text)) => parse_vector_text(text, dim),
     None => Err(Error::MissingParam(Box::from(name))),
   }

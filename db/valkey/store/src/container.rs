@@ -1,16 +1,19 @@
-//! Container-level commands: existence, deletion, expiry and opaque `SCAN`.
+//! Container-level commands: existence, deletion, rename and opaque `SCAN`.
 //!
-//! Deletion and expiry only remove the metadata row in the request path; the
-//! discarded version interval is queued for the bounded GC drain. `SCAN` walks
+//! Deletion only removes the metadata row in the request path; the discarded
+//! version interval is queued for the bounded GC drain. The expiry family lives
+//! in [`crate::container_expire`]. `SCAN` walks
 //! the metadata interval in physical `(hash8, key)` order and continues from
 //! the last examined row, so concurrent inserts and region splits never repeat
 //! or skip a key.
 
-use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
+use core::result::Result as CoreResult;
+
+use anydb_kv::{KvClient, MutationEntry};
 use ihash::HashSet;
 
 use crate::{
-  Error, Result, ValkeyMeta, ValkeyStore, ValkeyType, decode_meta, encode_meta,
+  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType, decode_meta, encode_meta,
   glob::glob_match,
   hash_meta::hash_all_expired,
   key::{KEY_HASH_LEN, meta_db_end, meta_db_prefix},
@@ -137,6 +140,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `DEL`: removes containers and queues their external versions for GC.
   pub async fn del(&self, key_li: &[Vec<u8>]) -> Result<u64> {
+    self.del_with_hook(key_li, &NoHook).await
+  }
+
+  /// `DEL` with a secondary-index hook running in the same transaction.
+  pub async fn del_with_hook<H, E>(&self, key_li: &[Vec<u8>], hook: &H) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     let mut seen: HashSet<&[u8]> = HashSet::default();
     let mut unique_key_li = Vec::with_capacity(key_li.len());
     for key in key_li {
@@ -158,13 +171,26 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         cnt += 1;
       }
     }
-    self.finish_txn(txn, mutation_li).await?;
+    let key_ref_li: Vec<&[u8]> = unique_key_li.iter().map(Vec::as_slice).collect();
+    self
+      .finish_txn_with_hook(txn, mutation_li, &key_ref_li, hook)
+      .await?;
     Ok(cnt)
   }
 
   /// `UNLINK`: background form of `DEL`.
   pub async fn unlink(&self, key_li: &[Vec<u8>]) -> Result<u64> {
-    self.del(key_li).await
+    self.unlink_with_hook(key_li, &NoHook).await
+  }
+
+  /// `UNLINK` with a secondary-index hook running in the same transaction.
+  pub async fn unlink_with_hook<H, E>(&self, key_li: &[Vec<u8>], hook: &H) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
+    self.del_with_hook(key_li, hook).await
   }
 
   /// `TYPE`: stored container kind of one live key.
@@ -174,26 +200,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let kind = meta_li.pop().flatten().map(|meta| meta.kind);
     self.defer_expired(expired_li);
     Ok(kind)
-  }
-
-  /// `EXPIRE`: sets a relative TTL in seconds.
-  pub async fn expire(&self, key: &[u8], seconds: i64) -> Result<bool> {
-    self.expire_ms(key, seconds, 1000).await
-  }
-
-  /// `PEXPIRE`: sets a relative TTL in milliseconds.
-  pub async fn pexpire(&self, key: &[u8], millis: i64) -> Result<bool> {
-    self.expire_ms(key, millis, 1).await
-  }
-
-  /// `EXPIREAT`: sets an absolute Unix-seconds deadline.
-  pub async fn expire_at(&self, key: &[u8], seconds: i64) -> Result<bool> {
-    self.expire_at_ms(key, seconds, 1000).await
-  }
-
-  /// `PEXPIREAT`: sets an absolute Unix-millisecond deadline.
-  pub async fn pexpire_at(&self, key: &[u8], millis: i64) -> Result<bool> {
-    self.expire_at_ms(key, millis, 1).await
   }
 
   /// `TTL`: remaining seconds, `-1` without expiry and `-2` when absent.
@@ -221,6 +227,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     self.defer_expired(expired_li);
     Ok(pttl)
+  }
+
+  /// Buffers one metadata row write of the bound user key.
+  pub fn push_meta(
+    &self,
+    key: &[u8],
+    meta: &ValkeyMeta,
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<()> {
+    let meta_key = self.meta_key_of(key);
+    mutation_li.push(MutationEntry::put(&meta_key, &encode_meta(meta)?));
+    Ok(())
   }
 
   /// `PERSIST`: removes the TTL of one live key.
@@ -353,103 +371,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     })
   }
 
-  async fn expire_ms(&self, key: &[u8], amount: i64, unit_ms: u64) -> Result<bool> {
-    let txn = self.begin_txn().await?;
-    let view = View::Txn(&txn);
-    let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
-    let mut mutation_li = Vec::new();
-    for (expired_key, meta) in &expired_li {
-      self.push_drop(expired_key, meta, &mut mutation_li)?;
-    }
-    let Some(meta) = meta_li.pop().flatten() else {
-      self.finish_txn(txn, mutation_li).await?;
-      return Ok(false);
-    };
-    if amount <= 0 {
-      self.push_drop(key, &meta, &mut mutation_li)?;
-      self.finish_txn(txn, mutation_li).await?;
-      return Ok(true);
-    }
-    let delta = u64::try_from(amount)
-      .map_err(|_| Error::Overflow)?
-      .checked_mul(unit_ms)
-      .ok_or(Error::Overflow)?;
-    let deadline = self
-      .now_ms(&view)
-      .checked_add(delta)
-      .ok_or(Error::Overflow)?;
-    self
-      .store_expire(txn, mutation_li, key, meta, deadline)
-      .await
-  }
-
-  async fn expire_at_ms(&self, key: &[u8], amount: i64, unit_ms: u64) -> Result<bool> {
-    let txn = self.begin_txn().await?;
-    let view = View::Txn(&txn);
-    let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
-    let mut mutation_li = Vec::new();
-    for (expired_key, meta) in &expired_li {
-      self.push_drop(expired_key, meta, &mut mutation_li)?;
-    }
-    let Some(meta) = meta_li.pop().flatten() else {
-      self.finish_txn(txn, mutation_li).await?;
-      return Ok(false);
-    };
-    if amount <= 0 {
-      self.push_drop(key, &meta, &mut mutation_li)?;
-      self.finish_txn(txn, mutation_li).await?;
-      return Ok(true);
-    }
-    let deadline = u64::try_from(amount)
-      .map_err(|_| Error::Overflow)?
-      .checked_mul(unit_ms)
-      .ok_or(Error::Overflow)?;
-    if deadline <= self.now_ms(&view) {
-      self.push_drop(key, &meta, &mut mutation_li)?;
-      self.finish_txn(txn, mutation_li).await?;
-      return Ok(true);
-    }
-    self
-      .store_expire(txn, mutation_li, key, meta, deadline)
-      .await
-  }
-
-  /// Buffers one metadata row write of the bound user key.
-  pub fn push_meta(
-    &self,
-    key: &[u8],
-    meta: &ValkeyMeta,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<()> {
-    let meta_key = self.meta_key_of(key);
-    mutation_li.push(MutationEntry::put(&meta_key, &encode_meta(meta)?));
-    Ok(())
-  }
-
-  async fn store_expire(
-    &self,
-    txn: TiKvTxn<B>,
-    mut mutation_li: Vec<MutationEntry>,
-    key: &[u8],
-    mut meta: ValkeyMeta,
-    deadline: u64,
-  ) -> Result<bool> {
-    meta.expire_at_ms = deadline;
-    self.push_meta(key, &meta, &mut mutation_li)?;
-    self.finish_txn(txn, mutation_li).await?;
-    Ok(true)
-  }
-
-  /// `EXPIRE` with a NX/XX/GT/LT condition.
-  pub async fn expire_cond(&self, key: &[u8], seconds: i64, cond: ExpireCond) -> Result<bool> {
-    self.expire_ms_cond(key, seconds, 1_000, cond).await
-  }
-
-  /// `PEXPIRE` with a NX/XX/GT/LT condition.
-  pub async fn pexpire_cond(&self, key: &[u8], millis: i64, cond: ExpireCond) -> Result<bool> {
-    self.expire_ms_cond(key, millis, 1, cond).await
-  }
-
   /// `EXPIRETIME`: absolute Unix-seconds deadline, `-1` or `-2`.
   pub async fn expire_time(&self, key: &[u8]) -> Result<i64> {
     self.abs_expire_time(key, 1_000).await
@@ -534,54 +455,37 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `RENAME`: moves one container onto another key, replacing the target.
   pub async fn rename(&self, src: &[u8], dst: &[u8]) -> Result<()> {
-    self.rename_inner(src, dst, false).await.map(|_| ())
+    self.rename_with_hook(src, dst, &NoHook).await
+  }
+
+  /// `RENAME` with a secondary-index hook running in the same transaction.
+  pub async fn rename_with_hook<H, E>(&self, src: &[u8], dst: &[u8], hook: &H) -> CoreResult<(), E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
+    self.rename_inner(src, dst, false, hook).await.map(|_| ())
   }
 
   /// `RENAMENX`: moves one container only when the target does not exist.
   pub async fn rename_nx(&self, src: &[u8], dst: &[u8]) -> Result<bool> {
-    self.rename_inner(src, dst, true).await
+    self.rename_nx_with_hook(src, dst, &NoHook).await
   }
 
-  async fn expire_ms_cond(
+  /// `RENAMENX` with a secondary-index hook running in the same transaction.
+  pub async fn rename_nx_with_hook<H, E>(
     &self,
-    key: &[u8],
-    amount: i64,
-    unit_ms: u64,
-    cond: ExpireCond,
-  ) -> Result<bool> {
-    let txn = self.begin_txn().await?;
-    let view = View::Txn(&txn);
-    let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
-    let mut mutation_li = Vec::new();
-    for (expired_key, meta) in &expired_li {
-      self.push_drop(expired_key, meta, &mut mutation_li)?;
-    }
-    let Some(meta) = meta_li.pop().flatten() else {
-      self.finish_txn(txn, mutation_li).await?;
-      return Ok(false);
-    };
-    let now = self.now_ms(&view);
-    let deadline = if amount <= 0 {
-      0
-    } else {
-      u64::try_from(amount)
-        .map_err(|_| Error::Overflow)?
-        .checked_mul(unit_ms)
-        .and_then(|delta| now.checked_add(delta))
-        .ok_or(Error::Overflow)?
-    };
-    if !cond.accepts(meta.expire_at_ms, deadline) {
-      self.finish_txn(txn, mutation_li).await?;
-      return Ok(false);
-    }
-    if deadline == 0 || deadline <= now {
-      self.push_drop(key, &meta, &mut mutation_li)?;
-      self.finish_txn(txn, mutation_li).await?;
-      return Ok(true);
-    }
-    self
-      .store_expire(txn, mutation_li, key, meta, deadline)
-      .await
+    src: &[u8],
+    dst: &[u8],
+    hook: &H,
+  ) -> CoreResult<bool, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
+    self.rename_inner(src, dst, true, hook).await
   }
 
   async fn abs_expire_time(&self, key: &[u8], unit_ms: u64) -> Result<i64> {
@@ -596,7 +500,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(out)
   }
 
-  async fn rename_inner(&self, src: &[u8], dst: &[u8], nx: bool) -> Result<bool> {
+  async fn rename_inner<H, E>(
+    &self,
+    src: &[u8],
+    dst: &[u8],
+    nx: bool,
+    hook: &H,
+  ) -> CoreResult<bool, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     if src == dst {
       let view = self.snapshot_view().await?;
       let (mut meta_li, expired_li) = self.load_meta_view(&view, &[src.to_vec()]).await?;
@@ -605,7 +520,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return match (exists, nx) {
         (true, false) => Ok(true),
         (true, true) => Ok(false),
-        (false, _) => Err(Error::NoSuchKey),
+        (false, _) => Err(Error::NoSuchKey.into()),
       };
     }
     let txn = self.begin_txn().await?;
@@ -618,11 +533,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let dst_meta = meta_li.pop().flatten();
     let Some(src_meta) = meta_li.pop().flatten() else {
-      self.finish_txn(txn, mutation_li).await?;
-      return Err(Error::NoSuchKey);
+      self
+        .finish_txn_with_hook(txn, mutation_li, &[src, dst], hook)
+        .await?;
+      return Err(Error::NoSuchKey.into());
     };
     if nx && dst_meta.is_some() {
-      self.finish_txn(txn, mutation_li).await?;
+      self
+        .finish_txn_with_hook(txn, mutation_li, &[src, dst], hook)
+        .await?;
       return Ok(false);
     }
     if let Some(meta) = &dst_meta {
@@ -633,7 +552,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     // row is dropped without queueing GC: the target now owns that interval.
     let src_meta_key = self.meta_key_of(src);
     mutation_li.push(MutationEntry::delete(&src_meta_key));
-    self.finish_txn(txn, mutation_li).await?;
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[src, dst], hook)
+      .await?;
     Ok(true)
   }
 }

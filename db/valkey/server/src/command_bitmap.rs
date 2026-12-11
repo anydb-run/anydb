@@ -7,8 +7,9 @@ use anydb_valkey_store::{BitFieldOffset, BitFieldOp, BitFieldType, BitOp, BitOve
 
 use crate::{
   backend::StoreCtx,
-  command_search::{index_err, sync_delete},
-  command_store::{arity_err, integer_reply, parse_i64, parse_u64, store_err, syntax_err},
+  command_store::{
+    arity_err, integer_reply, open_hook, parse_i64, parse_u64, store_err, syntax_err,
+  },
   error::Result,
   reply::ReplySink,
 };
@@ -217,14 +218,12 @@ async fn cmd_bitop<B: KvClient + 'static>(
     Ok(handle) => handle,
     Err(err) => return store_err(sink, err),
   };
-  match handle.bit_op(op, dst, src_li).await {
+  let Some(hook) = open_hook(ctx, sink)? else {
+    return Ok(true);
+  };
+  match handle.bit_op_with_hook(op, dst, src_li, &hook).await {
     Ok(len) => {
       ctx.add_written(usize::try_from(len).unwrap_or(usize::MAX));
-      // The destination is now a string, so every indexed document it replaced
-      // must leave the search engine.
-      if let Err(err) = sync_delete(ctx, dst).await {
-        return index_err(sink, err);
-      }
       integer_reply(sink, len)
     }
     Err(err) => store_err(sink, err),

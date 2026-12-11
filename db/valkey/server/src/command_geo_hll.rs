@@ -8,9 +8,9 @@ use anydb_valkey_store::{
 
 use crate::{
   backend::StoreCtx,
-  command_search::{index_err, sync_delete},
   command_store::{
-    arity_err, bool_reply, format_f64, integer_reply, parse_f64, parse_i64, store_err, syntax_err,
+    arity_err, bool_reply, format_f64, integer_reply, open_hook, parse_f64, parse_i64, store_err,
+    syntax_err,
   },
   command_zset::wake_pop_waiter,
   error::Result,
@@ -76,17 +76,15 @@ pub(crate) async fn exec_geo_hll_cmd<B: KvClient + 'static>(
       Ok(_) => 0,
       Err(err) => return store_err(sink, err),
     };
-    return match handle.pfmerge(dst, src_li).await {
+    let Some(hook) = open_hook(ctx, sink)? else {
+      return Ok(true);
+    };
+    return match handle.pfmerge_with_hook(dst, src_li, &hook).await {
       Ok(()) => {
         ctx.add_logical(
           i64::try_from(HLL_DENSE_BYTES).unwrap_or(i64::MAX)
             - i64::try_from(before).unwrap_or(i64::MAX),
         );
-        // The destination is now an HLL, so any indexed container it replaced
-        // must leave the search engine.
-        if let Err(err) = sync_delete(ctx, dst).await {
-          return index_err(sink, err);
-        }
         sink.status(b"OK")?;
         Ok(true)
       }
@@ -332,7 +330,13 @@ async fn cmd_geosearch_store<B: KvClient + 'static>(
     Ok(handle) => handle,
     Err(err) => return store_err(sink, err),
   };
-  match handle.geosearch_store(dst, src, &cfg, store_dist).await {
+  let Some(hook) = open_hook(ctx, sink)? else {
+    return Ok(true);
+  };
+  match handle
+    .geosearch_store_with_hook(dst, src, &cfg, store_dist, &hook)
+    .await
+  {
     Ok(cnt) => {
       if cnt > 0 {
         ctx.add_written(
@@ -341,11 +345,6 @@ async fn cmd_geosearch_store<B: KvClient + 'static>(
             .saturating_mul(GEO_MEMBER_BYTE_EST),
         );
         wake_pop_waiter(ctx, dst);
-      }
-      // The destination is now a sorted set, so a Hash or JSON document it
-      // replaced must leave the search engine.
-      if let Err(err) = sync_delete(ctx, dst).await {
-        return index_err(sink, err);
       }
       integer_reply(sink, cnt)
     }

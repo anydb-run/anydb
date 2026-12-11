@@ -11,6 +11,7 @@ use anydb_valkey_lua::ScriptReply;
 use anydb_valkey_proto::{
   RespVersion, put_array_len, put_bulk, put_error, put_integer, put_map_len, put_null, put_simple,
 };
+use anydb_valkey_queue::Error as QueueError;
 use anydb_valkey_store::Error as StoreError;
 use hio_buf::LocalBufMut;
 
@@ -263,6 +264,24 @@ pub(crate) fn store_err_body(err: StoreError) -> Vec<u8> {
     StoreError::NoSuchKey => b"ERR no such key".to_vec(),
     StoreError::Overflow => b"ERR increment or decrement would overflow".to_vec(),
     StoreError::BadOption => b"ERR syntax error".to_vec(),
+    other => format!("ERR {other}").into_bytes(),
+  }
+}
+
+/// Builds the error body of one queue engine failure.
+pub(crate) fn queue_err_body(err: QueueError) -> Vec<u8> {
+  match err {
+    QueueError::WrongType => {
+      b"WRONGTYPE Operation against a key holding the wrong kind of value".to_vec()
+    }
+    QueueError::BadOption => b"ERR syntax error".to_vec(),
+    QueueError::BadIndex => b"ERR index out of range".to_vec(),
+    QueueError::BadCount => b"ERR value is not an integer or out of range".to_vec(),
+    QueueError::InvalidId => b"ERR Invalid stream ID specified as stream command argument".to_vec(),
+    QueueError::NoStream => b"ERR no such key".to_vec(),
+    QueueError::NoGroup => b"NOGROUP No such consumer group or consumer specified".to_vec(),
+    QueueError::BusyGroup => b"BUSYGROUP Consumer Group name already exists".to_vec(),
+    QueueError::Store(err) => store_err_body(err),
     other => format!("ERR {other}").into_bytes(),
   }
 }

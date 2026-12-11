@@ -7,11 +7,13 @@
 //! full-container reads (`HGETALL`/`HKEYS`/`HVALS`) prune expired field rows
 //! during their own sweep so a later write never has to revisit them.
 
+use core::result::Result as CoreResult;
+
 use anydb_kv::KvClient;
 use ihash::HashSet;
 
 use crate::{
-  Error, Result, ValkeyStore,
+  Error, NoHook, Result, TxnHook, ValkeyStore,
   hash::{
     HashField, HashViewCtx, field_position, field_position_map, hash_inline_decode,
     hash_inline_live, hash_is_inline, hash_live, hash_row_expire, unique_field_li,
@@ -25,6 +27,21 @@ use crate::{
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `HSET`: writes one or more field/value pairs and returns the new field count.
   pub async fn hset(&self, key: &[u8], pair_li: &[KeyValue]) -> Result<u64> {
+    self.hset_with_hook(key, pair_li, &NoHook).await
+  }
+
+  /// `HSET` with a secondary-index hook running in the same transaction.
+  pub async fn hset_with_hook<H, E>(
+    &self,
+    key: &[u8],
+    pair_li: &[KeyValue],
+    hook: &H,
+  ) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     let idx_li = pair_last_index_li(pair_li);
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
@@ -112,7 +129,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .await?
       }
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[key], hook)
+      .await?;
     Ok(new_cnt)
   }
 
@@ -191,6 +210,22 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `HSETNX`: writes one field only when it does not exist.
   pub async fn hsetnx(&self, key: &[u8], field: &[u8], value: &[u8]) -> Result<bool> {
+    self.hsetnx_with_hook(key, field, value, &NoHook).await
+  }
+
+  /// `HSETNX` with a secondary-index hook running in the same transaction.
+  pub async fn hsetnx_with_hook<H, E>(
+    &self,
+    key: &[u8],
+    field: &[u8],
+    value: &[u8],
+    hook: &H,
+  ) -> CoreResult<bool, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
@@ -275,18 +310,38 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .await?
       }
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[key], hook)
+      .await?;
     Ok(applied)
   }
 
   /// `HDEL`: removes fields and drops the container once nothing is left.
   pub async fn hdel(&self, key: &[u8], field_li: &[Vec<u8>]) -> Result<u64> {
+    self.hdel_with_hook(key, field_li, &NoHook).await
+  }
+
+  /// `HDEL` with a secondary-index hook running in the same transaction.
+  pub async fn hdel_with_hook<H, E>(
+    &self,
+    key: &[u8],
+    field_li: &[Vec<u8>],
+    hook: &H,
+  ) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
     let Some(meta) = self.hash_load_view(&view, key, &mut mutation_li).await? else {
-      self.finish_txn(txn, mutation_li).await?;
-      return Ok(0);
+      return self
+        .finish_txn_with_hook(txn, mutation_li, &[key], hook)
+        .await
+        .map(|()| 0)
+        .map_err(E::from);
     };
     if meta.owns_external_rows() && meta.len_mode != 0 {
       self.share_meta(key, &mut mutation_li);
@@ -310,12 +365,30 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .hdel_external(&ctx, &requested, &mut mutation_li)
         .await?
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[key], hook)
+      .await?;
     Ok(cnt)
   }
 
   /// `HINCRBY`: adds a signed integer to one field.
   pub async fn hincrby(&self, key: &[u8], field: &[u8], delta: i64) -> Result<i64> {
+    self.hincrby_with_hook(key, field, delta, &NoHook).await
+  }
+
+  /// `HINCRBY` with a secondary-index hook running in the same transaction.
+  pub async fn hincrby_with_hook<H, E>(
+    &self,
+    key: &[u8],
+    field: &[u8],
+    delta: i64,
+    hook: &H,
+  ) -> CoreResult<i64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
@@ -394,14 +467,34 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .await?
       }
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[key], hook)
+      .await?;
     Ok(next)
   }
 
   /// `HINCRBYFLOAT`: adds a finite float to one field.
   pub async fn hincrbyfloat(&self, key: &[u8], field: &[u8], delta: f64) -> Result<f64> {
+    self
+      .hincrbyfloat_with_hook(key, field, delta, &NoHook)
+      .await
+  }
+
+  /// `HINCRBYFLOAT` with a secondary-index hook running in the same transaction.
+  pub async fn hincrbyfloat_with_hook<H, E>(
+    &self,
+    key: &[u8],
+    field: &[u8],
+    delta: f64,
+    hook: &H,
+  ) -> CoreResult<f64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     if !delta.is_finite() {
-      return Err(Error::BadFloat);
+      return Err(Error::BadFloat.into());
     }
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
@@ -441,7 +534,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           Some(item) => {
             let next = parse_f64(&item.value)? + delta;
             if !next.is_finite() {
-              return Err(Error::Overflow);
+              return Err(Error::Overflow.into());
             }
             item.value = format_float(next).into_bytes();
             next
@@ -482,7 +575,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .await?
       }
     };
-    self.finish_txn(txn, mutation_li).await?;
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[key], hook)
+      .await?;
     Ok(normalize_zero(next))
   }
 

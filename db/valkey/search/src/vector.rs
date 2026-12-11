@@ -105,7 +105,15 @@ pub fn decode_vector(raw: &[u8], dim: usize) -> Result<Vec<f32>> {
 }
 
 /// Decodes a comma or whitespace separated decimal vector.
+///
+/// An enclosing `[...]` pair, the JSON array notation clients commonly send for
+/// a `PARAMS` vector, is accepted as well as the bare list.
 pub fn parse_vector_text(raw: &str, dim: usize) -> Result<Vec<f32>> {
+  let raw = raw.trim();
+  let raw = raw
+    .strip_prefix('[')
+    .and_then(|inner| inner.strip_suffix(']'))
+    .unwrap_or(raw);
   let mut value_li = Vec::with_capacity(dim);
   for part in raw.split([',', ' ', '\t', '\n']) {
     let part = part.trim();

@@ -1,14 +1,19 @@
 //! Cross-key and cross-database container copies.
 //!
 //! Both forms read the source metadata and its version rows through one
-//! transaction and write the destination metadata, the copied rows and the GC
-//! task of a replaced destination in that same batch.
+//! transaction. The copied rows are pre-committed page by page into the target
+//! version interval, so a large container never builds one unbounded write
+//! set; only the target metadata and the deletion of a replaced target are
+//! committed atomically at the end. A failure or a conflicting metadata commit
+//! queues the copied interval for the target database's GC drain.
+
+use core::result::Result as CoreResult;
 
 use anydb_base::DatabaseId;
 use anydb_kv::{KvClient, MutationEntry};
 
 use crate::{
-  Error, Result, ValkeyStore,
+  Error, NoHook, Result, TxnHook, ValkeyStore,
   container::FLUSH_BATCH,
   decode_meta, encode_meta,
   hash_meta::hash_all_expired,
@@ -19,8 +24,24 @@ use crate::{
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `COPY`: duplicates one container, optionally replacing the target.
   pub async fn copy(&self, src: &[u8], dst: &[u8], replace: bool) -> Result<bool> {
+    self.copy_with_hook(src, dst, replace, &NoHook).await
+  }
+
+  /// `COPY` with a secondary-index hook running in the same transaction.
+  pub async fn copy_with_hook<H, E>(
+    &self,
+    src: &[u8],
+    dst: &[u8],
+    replace: bool,
+    hook: &H,
+  ) -> CoreResult<bool, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     if src == dst {
-      return Err(Error::BadOption);
+      return Err(Error::BadOption.into());
     }
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
@@ -32,11 +53,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let dst_meta = meta_li.pop().flatten();
     let Some(src_meta) = meta_li.pop().flatten() else {
-      self.finish_txn(txn, mutation_li).await?;
-      return Err(Error::NoSuchKey);
+      self
+        .finish_txn_with_hook(txn, mutation_li, &[dst], hook)
+        .await?;
+      return Err(Error::NoSuchKey.into());
     };
     if dst_meta.is_some() && !replace {
-      self.finish_txn(txn, mutation_li).await?;
+      self
+        .finish_txn_with_hook(txn, mutation_li, &[dst], hook)
+        .await?;
       return Ok(false);
     }
     let version = self.next_version(&txn, Some(&src_meta)).await?;
@@ -44,7 +69,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .as_ref()
       .is_some_and(|meta| version <= meta.version)
     {
-      return Err(Error::VersionReuse);
+      return Err(Error::VersionReuse.into());
     }
     if let Some(meta) = &dst_meta {
       self.push_drop(dst, meta, &mut mutation_li)?;
@@ -57,28 +82,32 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     // written last, so no reader ever observes a half-copied container.
     if src_meta.owns_external_rows()
       && let Err(err) = self
-        .copy_version_row_li(&view, src_meta.version, version)
+        .copy_version_row_li(&view, src_meta.version, self.db_id, version)
         .await
     {
       // Rows already pre-committed by earlier pages must not leak.
       self.enqueue_gc_version(version).await?;
-      return Err(err);
+      return Err(err.into());
     }
     self.push_meta(dst, &copied, &mut mutation_li)?;
-    if let Err(err) = self.finish_txn(txn, mutation_li).await {
+    if let Err(err) = self
+      .finish_txn_with_hook(txn, mutation_li, &[dst], hook)
+      .await
+    {
       // A conflicting metadata commit leaves the copied rows unreachable.
       self.enqueue_gc_version(version).await?;
-      return Err(err);
+      return Err(err.into());
     }
     Ok(true)
   }
 
   /// `COPY ... DB`: duplicates one container into another database atomically.
   ///
-  /// The source metadata, the destination metadata and every copied version row
-  /// are read and written through one transaction, so no reader ever observes a
-  /// half-copied container. A live destination is replaced only when `replace`
-  /// is set; its discarded version and GC task are written under `dst_db`.
+  /// The source metadata and the target metadata are read through one
+  /// transaction, while the copied rows are pre-committed into the target
+  /// database's new version interval page by page. Only the target metadata
+  /// write and the deletion of the replaced target commit at the end, so a
+  /// large container never materialises its whole payload in one write set.
   pub async fn copy_to_db(
     &self,
     src: &[u8],
@@ -86,14 +115,33 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     dst: &[u8],
     replace: bool,
   ) -> Result<bool> {
+    self
+      .copy_to_db_with_hook(src, dst_db, dst, replace, &NoHook)
+      .await
+  }
+
+  /// `COPY ... DB` with a secondary-index hook bound to the target database.
+  pub async fn copy_to_db_with_hook<H, E>(
+    &self,
+    src: &[u8],
+    dst_db: DatabaseId,
+    dst: &[u8],
+    replace: bool,
+    hook: &H,
+  ) -> CoreResult<bool, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     if dst_db == self.db_id && src == dst {
-      return Err(Error::BadOption);
+      return Err(Error::BadOption.into());
     }
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let (mut src_meta_li, _) = self.load_meta_view(&view, &[src.to_vec()]).await?;
     let Some(src_meta) = src_meta_li.pop().flatten() else {
-      return Err(Error::NoSuchKey);
+      return Err(Error::NoSuchKey.into());
     };
     let dst_meta_key = meta_key(self.tenant_id, dst_db, dst);
     self
@@ -128,66 +176,46 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .as_ref()
       .is_some_and(|meta| version <= meta.version)
     {
-      return Err(Error::VersionReuse);
+      return Err(Error::VersionReuse.into());
     }
     if let Some(meta) = &dst_meta {
       self.push_drop_db(dst_db, dst, meta, &mut mutation_li)?;
     }
     let mut copied = src_meta.clone();
     copied.version = version;
-    if src_meta.owns_external_rows() {
-      self
-        .copy_version_rows_in_txn(&view, src_meta.version, dst_db, version, &mut mutation_li)
-        .await?;
+    if src_meta.owns_external_rows()
+      && let Err(err) = self
+        .copy_version_row_li(&view, src_meta.version, dst_db, version)
+        .await
+    {
+      self.enqueue_gc_version_db(dst_db, version).await?;
+      return Err(err.into());
     }
     let dst_meta_key = meta_key(self.tenant_id, dst_db, dst);
     mutation_li.push(MutationEntry::put(&dst_meta_key, &encode_meta(&copied)?));
-    self.finish_txn_in_db(dst_db, txn, mutation_li).await?;
+    if let Err(err) = self
+      .finish_txn_in_db_with_hook(dst_db, txn, mutation_li, &[dst], hook)
+      .await
+    {
+      self.enqueue_gc_version_db(dst_db, version).await?;
+      return Err(err.into());
+    }
     Ok(true)
   }
 
-  /// Copies one source version interval into another database inside `view`.
-  async fn copy_version_rows_in_txn(
+  /// Copies one source version interval into `dst_db` in bounded pages.
+  ///
+  /// Every page commits on its own, so a large string or a container with
+  /// millions of rows never builds one unbounded write set.
+  async fn copy_version_row_li(
     &self,
     view: &View<'_, B>,
     src_version: u64,
     dst_db: DatabaseId,
     dst_version: u64,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<()> {
-    let src_prefix = version_start(self.tenant_id, self.db_id, src_version);
-    let dst_prefix = version_start(self.tenant_id, dst_db, dst_version);
-    let end = version_end(self.tenant_id, self.db_id, src_version);
-    let mut cursor = src_prefix.clone();
-    loop {
-      let pair_li = self.view_scan(view, &cursor, &end, FLUSH_BATCH).await?;
-      if pair_li.is_empty() {
-        return Ok(());
-      }
-      let page_len = pair_li.len();
-      for (key, value) in pair_li {
-        let tail = key.get(src_prefix.len()..).ok_or(Error::CorruptMeta)?;
-        let mut dst_key = Vec::with_capacity(dst_prefix.len() + tail.len());
-        dst_key.extend_from_slice(&dst_prefix);
-        dst_key.extend_from_slice(tail);
-        mutation_li.push(MutationEntry::put(&dst_key, &value));
-        cursor = key;
-        cursor.push(0);
-      }
-      if page_len < FLUSH_BATCH as usize {
-        return Ok(());
-      }
-    }
-  }
-
-  async fn copy_version_row_li(
-    &self,
-    view: &View<'_, B>,
-    src_version: u64,
-    dst_version: u64,
   ) -> Result<()> {
     let old_prefix = version_start(self.tenant_id, self.db_id, src_version);
-    let new_prefix = version_start(self.tenant_id, self.db_id, dst_version);
+    let new_prefix = version_start(self.tenant_id, dst_db, dst_version);
     let end = version_end(self.tenant_id, self.db_id, src_version);
     let mut cursor = old_prefix.clone();
     loop {
@@ -206,7 +234,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         cursor = key;
         cursor.push(0);
       }
-      self.commit(mutation_li).await?;
+      let txn = self.begin_txn().await?;
+      self.finish_txn_in_db(dst_db, txn, mutation_li).await?;
       if page_len < FLUSH_BATCH as usize {
         break;
       }

@@ -4,14 +4,12 @@ use core::result::Result as CoreResult;
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::{Expire, GetExOpt, SetCfg};
-use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::StoreCtx,
-  command_search::{index_err, sync_delete},
   command_store::{
-    arity_err, bool_reply, format_f64, integer_reply, open, parse_f64, parse_i64, parse_kv_pair_li,
-    parse_u64, store_err, syntax_err,
+    arity_err, bool_reply, format_f64, integer_reply, open, open_hook, parse_f64, parse_i64,
+    parse_kv_pair_li, parse_u64, store_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
@@ -307,18 +305,16 @@ async fn cmd_set<B: KvClient + 'static>(
   let Some(handle) = open(ctx, sink)? else {
     return Ok(true);
   };
-  match handle.set(key, val, cfg).await {
+  let Some(hook) = open_hook(ctx, sink)? else {
+    return Ok(true);
+  };
+  match handle.set_with_hook(key, val, cfg, &hook).await {
     Ok(out) => {
       if out.applied {
         let old_len = out.old.as_ref().map_or(0, Vec::len);
         ctx.add_logical(
           i64::try_from(val.len()).unwrap_or(i64::MAX) - i64::try_from(old_len).unwrap_or(i64::MAX),
         );
-        // An overwrite can replace an indexed Hash or JSON container, so its
-        // search document must leave the engine.
-        if let Err(err) = sync_delete(ctx, key).await {
-          return index_err(sink, err);
-        }
       }
       if cfg.get {
         sink.bulk(out.old.as_deref())?;
@@ -359,13 +355,13 @@ async fn cmd_setex<B: KvClient + 'static>(
   let Some(handle) = open(ctx, sink)? else {
     return Ok(true);
   };
-  match handle.set(key, value, cfg).await {
+  let Some(hook) = open_hook(ctx, sink)? else {
+    return Ok(true);
+  };
+  match handle.set_with_hook(key, value, cfg, &hook).await {
     Ok(out) => {
       if out.applied {
         ctx.add_written(value.len());
-        if let Err(err) = sync_delete(ctx, key).await {
-          return index_err(sink, err);
-        }
         sink.status(b"OK")?;
       } else {
         sink.null()?;
@@ -391,8 +387,11 @@ async fn cmd_mset<B: KvClient + 'static>(
   let Some(handle) = open(ctx, sink)? else {
     return Ok(true);
   };
+  let Some(hook) = open_hook(ctx, sink)? else {
+    return Ok(true);
+  };
   if name.eq_ignore_ascii_case(b"MSETNX") {
-    return match handle.msetnx(&pair_li).await {
+    return match handle.msetnx_with_hook(&pair_li, &hook).await {
       Ok(ok) => {
         if ok {
           ctx.add_written(written);
@@ -402,17 +401,9 @@ async fn cmd_mset<B: KvClient + 'static>(
       Err(err) => store_err(sink, err),
     };
   }
-  match handle.mset(&pair_li).await {
+  match handle.mset_with_hook(&pair_li, &hook).await {
     Ok(()) => {
       ctx.add_written(written);
-      let mut seen: HashSet<&[u8]> = HashSet::new();
-      for (key, _) in &pair_li {
-        if seen.insert(key.as_slice())
-          && let Err(err) = sync_delete(ctx, key).await
-        {
-          return index_err(sink, err);
-        }
-      }
       sink.status(b"OK")?;
       Ok(true)
     }

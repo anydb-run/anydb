@@ -2,15 +2,17 @@
 //!
 //! A command reads through one optimistic transaction, appends its metadata,
 //! data and GC mutations to one batch and commits that batch through the same
-//! transaction. Upper layers may append their secondary-index mutations to the
-//! batch, so a container write and its index stay atomic without a second
-//! transaction.
+//! transaction. [`crate::TxnHook`] runs after the batch is staged and appends
+//! the secondary-index rows through that same transaction, so a container write
+//! and its index commit at one timestamp.
+
+use core::result::Result as CoreResult;
 
 use anydb_base::DatabaseId;
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 
 use crate::{
-  Error, Result, ValkeyMeta, ValkeyStore, ValkeyType, encode_meta,
+  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType, encode_meta,
   gc::GcTask,
   key::{
     STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_GC, SYS_VALKEY_PREFIX_LI, chunk_key, meta_key,
@@ -74,6 +76,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let mut mutation_li = Vec::new();
     self.push_gc_task(version, self.gc_enqueued_ms(), &mut mutation_li)?;
     self.commit(mutation_li).await
+  }
+
+  /// Queues one abandoned container version of `db_id` for background cleanup.
+  pub(crate) async fn enqueue_gc_version_db(&self, db_id: DatabaseId, version: u64) -> Result<()> {
+    let mut mutation_li = Vec::new();
+    self.push_gc_task_db(db_id, version, self.gc_enqueued_ms(), &mut mutation_li)?;
+    let txn = self.begin_txn().await?;
+    self.finish_txn_in_db(db_id, txn, mutation_li).await
   }
 
   /// Appends the GC task of one explicit container version.
@@ -166,30 +176,57 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Commits one mutation batch read through `txn` and closes it.
   pub async fn finish_txn(&self, txn: TiKvTxn<B>, mutation_li: Vec<MutationEntry>) -> Result<()> {
-    self.commit_mutation_txn(txn, mutation_li).await
+    self.finish_txn_in_db(self.db_id, txn, mutation_li).await
   }
 
-  /// Commits a mutation batch assembled by an upper layer.
+  /// Commits one mutation batch after a secondary-index hook ran in `txn`.
   ///
-  /// A command may append the secondary-index mutations produced by
-  /// `SearchEngine` hooks to the same batch and commit both through the one
-  /// transaction it already opened, so the container write and its index stay
-  /// atomic without a second transaction.
-  pub async fn commit_mutation_txn(
+  /// The data mutations are staged first, so the hook reads the post-write
+  /// state through the same transaction and appends its index rows. Data and
+  /// index therefore commit at one timestamp, and the vector indexes reported
+  /// by the hook are flushed only after the commit succeeded.
+  pub async fn finish_txn_with_hook<H>(
     &self,
     txn: TiKvTxn<B>,
     mutation_li: Vec<MutationEntry>,
-  ) -> Result<()> {
-    self.finish_txn_in_db(self.db_id, txn, mutation_li).await
+    key_li: &[&[u8]],
+    hook: &H,
+  ) -> CoreResult<(), H::Error>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+  {
+    self
+      .finish_txn_in_db_with_hook(self.db_id, txn, mutation_li, key_li, hook)
+      .await
   }
 
   /// Commits one mutation batch whose keys belong to `db_id`.
   pub(crate) async fn finish_txn_in_db(
     &self,
     db_id: DatabaseId,
-    mut txn: TiKvTxn<B>,
+    txn: TiKvTxn<B>,
     mutation_li: Vec<MutationEntry>,
   ) -> Result<()> {
+    self
+      .finish_txn_in_db_with_hook(db_id, txn, mutation_li, &[], &NoHook)
+      .await
+  }
+
+  /// Commits one mutation batch of `db_id` after running `hook` in the same
+  /// transaction.
+  pub(crate) async fn finish_txn_in_db_with_hook<H>(
+    &self,
+    db_id: DatabaseId,
+    mut txn: TiKvTxn<B>,
+    mutation_li: Vec<MutationEntry>,
+    key_li: &[&[u8]],
+    hook: &H,
+  ) -> CoreResult<(), H::Error>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+  {
     if mutation_li.is_empty() {
       return Ok(());
     }
@@ -197,8 +234,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let Some(primary) = mutation_li.first().map(|entry| entry.key.clone()) else {
       return Ok(());
     };
-    txn.record_mutation_li(mutation_li, &primary)?;
-    txn.commit().await?;
+    txn
+      .record_mutation_li(mutation_li, &primary)
+      .map_err(Error::from)?;
+    let flush_li = hook.attach(&mut txn, key_li).await?;
+    txn.commit().await.map_err(Error::from)?;
+    hook.after_commit(&flush_li).await?;
     Ok(())
   }
 

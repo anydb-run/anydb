@@ -9,12 +9,10 @@ use core::str::from_utf8;
 
 use anydb_kv::KvClient;
 use anydb_valkey_json::{Error as JsonError, GetCfg, JsonEngine, JsonResp, MSetItem, SetCfg};
-use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::{JsonHandle, JsonStore, StoreCtx},
   command_json_array::exec_json_array_cmd,
-  command_search::{index_err, sync_json_write},
   command_store::{arity_err, parse_i64, store_err, syntax_err},
   error::Result,
   reply::ReplySink,
@@ -130,9 +128,6 @@ async fn cmd_set<B: KvClient + 'static>(
   };
   if res {
     ctx.add_written(value.len());
-    if let Err(err) = sync_json_write(ctx, key).await {
-      return index_err(sink, err);
-    }
     sink.status(b"OK")?;
   } else {
     sink.null()?;
@@ -255,25 +250,8 @@ async fn cmd_mset<B: KvClient + 'static>(
   for item in &item_li {
     ctx.add_written(item.value.len());
   }
-  for key in unique_key_li(&item_li) {
-    if let Err(err) = sync_json_write(ctx, &key).await {
-      return index_err(sink, err);
-    }
-  }
   sink.status(b"OK")?;
   Ok(true)
-}
-
-/// Distinct keys of one `JSON.MSET` batch in first-seen order.
-fn unique_key_li(item_li: &[MSetItem]) -> Vec<Vec<u8>> {
-  let mut seen = HashSet::new();
-  let mut out: Vec<Vec<u8>> = Vec::with_capacity(item_li.len());
-  for item in item_li {
-    if seen.insert(item.key.as_slice()) {
-      out.push(item.key.clone());
-    }
-  }
-  out
 }
 
 /// Serves `JSON.MERGE key path value`.
@@ -295,9 +273,6 @@ async fn cmd_merge<B: KvClient + 'static>(
     return json_err(sink, err);
   }
   ctx.add_written(patch.len());
-  if let Err(err) = sync_json_write(ctx, key).await {
-    return index_err(sink, err);
-  }
   sink.status(b"OK")?;
   Ok(true)
 }
@@ -339,10 +314,6 @@ async fn cmd_del<B: KvClient + 'static>(
       }
       (Some(before), None) => ctx.add_removed(before),
       (None, _) => {}
-    }
-    match sync_json_write(ctx, key).await {
-      Ok(()) => {}
-      Err(err) => return index_err(sink, err),
     }
   }
   sink.integer(i64::try_from(removed).unwrap_or(i64::MAX))?;
@@ -424,10 +395,6 @@ async fn cmd_str_append<B: KvClient + 'static>(
   match engine.str_append(key, path, suffix).await {
     Ok(Some(len)) => {
       ctx.add_written(suffix.len());
-      match sync_json_write(ctx, key).await {
-        Ok(()) => {}
-        Err(err) => return index_err(sink, err),
-      }
       sink.integer(i64::try_from(len).unwrap_or(i64::MAX))?;
       Ok(true)
     }
@@ -471,10 +438,6 @@ async fn cmd_num<B: KvClient + 'static>(
   match res {
     Ok(text) => {
       ctx.add_written(text.len());
-      match sync_json_write(ctx, key).await {
-        Ok(()) => {}
-        Err(err) => return index_err(sink, err),
-      }
       sink.bulk(Some(text.as_bytes()))?;
       Ok(true)
     }
@@ -506,10 +469,6 @@ async fn cmd_toggle<B: KvClient + 'static>(
   };
   match engine.toggle(key, path).await {
     Ok(Some(value)) => {
-      match sync_json_write(ctx, key).await {
-        Ok(()) => {}
-        Err(err) => return index_err(sink, err),
-      }
       sink.integer(i64::from(value))?;
       Ok(true)
     }
@@ -554,10 +513,6 @@ async fn cmd_clear<B: KvClient + 'static>(
       let delta =
         i64::try_from(after).unwrap_or(i64::MAX) - i64::try_from(before).unwrap_or(i64::MAX);
       ctx.add_logical(delta);
-    }
-    match sync_json_write(ctx, key).await {
-      Ok(()) => {}
-      Err(err) => return index_err(sink, err),
     }
   }
   sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
@@ -651,7 +606,7 @@ async fn cmd_resp<B: KvClient + 'static>(
 fn put_resp(sink: &mut ReplySink<'_>, resp: &JsonResp) -> Result<()> {
   match resp {
     JsonResp::Null => sink.null()?,
-    JsonResp::Bool(value) => sink.bulk(Some(if *value { b"true" } else { b"false" }))?,
+    JsonResp::Bool(value) => sink.status(if *value { b"true" } else { b"false" })?,
     JsonResp::Number(text) => match text.parse::<i64>() {
       Ok(value) => sink.integer(value)?,
       Err(_) => sink.bulk(Some(text.as_bytes()))?,

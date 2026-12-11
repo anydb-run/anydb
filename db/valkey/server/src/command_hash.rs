@@ -7,10 +7,9 @@ use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::StoreCtx,
-  command_search::{index_err, sync_hash_write},
   command_store::{
-    arity_err, bool_reply, cursor_decode, cursor_text, format_f64, integer_reply, open, parse_f64,
-    parse_i64, parse_kv_pair_li, parse_positive_count, store_err, syntax_err,
+    arity_err, bool_reply, cursor_decode, cursor_text, format_f64, integer_reply, open, open_hook,
+    parse_f64, parse_i64, parse_kv_pair_li, parse_positive_count, store_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
@@ -33,13 +32,13 @@ pub(crate) async fn exec_hash_cmd<B: KvClient + 'static>(
     let Some(handle) = open(ctx, sink)? else {
       return Ok(true);
     };
-    return match handle.hsetnx(key, field, value).await {
+    let Some(hook) = open_hook(ctx, sink)? else {
+      return Ok(true);
+    };
+    return match handle.hsetnx_with_hook(key, field, value, &hook).await {
       Ok(ok) => {
         if ok {
           ctx.add_written(field.len().saturating_add(value.len()));
-          if let Err(err) = sync_hash_write(ctx, key).await {
-            return index_err(sink, err);
-          }
         }
         bool_reply(sink, ok)
       }
@@ -171,13 +170,11 @@ pub(crate) async fn exec_hash_cmd<B: KvClient + 'static>(
     let Some(handle) = open(ctx, sink)? else {
       return Ok(true);
     };
-    return match handle.hincrby(key, field, delta).await {
-      Ok(val) => {
-        if let Err(err) = sync_hash_write(ctx, key).await {
-          return index_err(sink, err);
-        }
-        sink.integer(val).map(|()| true)
-      }
+    let Some(hook) = open_hook(ctx, sink)? else {
+      return Ok(true);
+    };
+    return match handle.hincrby_with_hook(key, field, delta, &hook).await {
+      Ok(val) => sink.integer(val).map(|()| true),
       Err(err) => store_err(sink, err),
     };
   }
@@ -192,11 +189,14 @@ pub(crate) async fn exec_hash_cmd<B: KvClient + 'static>(
     let Some(handle) = open(ctx, sink)? else {
       return Ok(true);
     };
-    return match handle.hincrbyfloat(key, field, delta).await {
+    let Some(hook) = open_hook(ctx, sink)? else {
+      return Ok(true);
+    };
+    return match handle
+      .hincrbyfloat_with_hook(key, field, delta, &hook)
+      .await
+    {
       Ok(val) => {
-        if let Err(err) = sync_hash_write(ctx, key).await {
-          return index_err(sink, err);
-        }
         let text = format_f64(val);
         sink.bulk(Some(text.as_bytes()))?;
         Ok(true)
@@ -253,13 +253,13 @@ async fn cmd_hset<B: KvClient + 'static>(
   let Some(handle) = open(ctx, sink)? else {
     return Ok(true);
   };
-  return match handle.hset(key, &pair_li).await {
+  let Some(hook) = open_hook(ctx, sink)? else {
+    return Ok(true);
+  };
+  return match handle.hset_with_hook(key, &pair_li, &hook).await {
     Ok(cnt) => {
       if cnt > 0 {
         ctx.add_written(written);
-      }
-      if let Err(err) = sync_hash_write(ctx, key).await {
-        return index_err(sink, err);
       }
       if hmset {
         sink.status(b"OK")?;
@@ -298,7 +298,10 @@ async fn cmd_hdel<B: KvClient + 'static>(
     Ok(old_li) => old_li,
     Err(err) => return store_err(sink, err),
   };
-  match handle.hdel(key, &field_li).await {
+  let Some(hook) = open_hook(ctx, sink)? else {
+    return Ok(true);
+  };
+  match handle.hdel_with_hook(key, &field_li, &hook).await {
     Ok(cnt) => {
       // A repeated field is removed once, so its payload bytes are counted once.
       let removed: usize = old_li
@@ -312,9 +315,6 @@ async fn cmd_hdel<B: KvClient + 'static>(
         .sum();
       if cnt > 0 {
         ctx.add_removed(removed);
-      }
-      if let Err(err) = sync_hash_write(ctx, key).await {
-        return index_err(sink, err);
       }
       integer_reply(sink, cnt)
     }
@@ -469,25 +469,28 @@ async fn cmd_hexpire<B: KvClient + 'static>(
   let Some(handle) = open(ctx, sink)? else {
     return Ok(true);
   };
+  let Some(hook) = open_hook(ctx, sink)? else {
+    return Ok(true);
+  };
   let res = if name.eq_ignore_ascii_case(b"HEXPIRE") {
-    handle.hexpire(key, &field_li, ttl, cond).await
+    handle
+      .hexpire_with_hook(key, &field_li, ttl, cond, &hook)
+      .await
   } else if name.eq_ignore_ascii_case(b"HPEXPIRE") {
-    handle.hpexpire(key, &field_li, ttl, cond).await
+    handle
+      .hpexpire_with_hook(key, &field_li, ttl, cond, &hook)
+      .await
   } else if name.eq_ignore_ascii_case(b"HEXPIREAT") {
-    handle.hexpire_at(key, &field_li, ttl, cond).await
+    handle
+      .hexpire_at_with_hook(key, &field_li, ttl, cond, &hook)
+      .await
   } else {
-    handle.hpexpire_at(key, &field_li, ttl, cond).await
+    handle
+      .hpexpire_at_with_hook(key, &field_li, ttl, cond, &hook)
+      .await
   };
   match res {
     Ok(code_li) => {
-      // A non-positive TTL immediately expires the selected fields, so the
-      // indexed document must be refreshed (and removed when the hash empties).
-      if ttl <= 0
-        && code_li.iter().any(|code| *code > 0)
-        && let Err(err) = sync_hash_write(ctx, key).await
-      {
-        return index_err(sink, err);
-      }
       sink.array_len(code_li.len())?;
       for code in code_li {
         sink.integer(code)?;

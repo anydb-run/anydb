@@ -143,7 +143,7 @@ async fn json_resp_marks_containers_and_types_scalars() {
   let (out, _) = run_cmd(&server, &mut session, &arg_li(&["JSON.RESP", "j", "$"])).await;
   assert_eq!(
     text(&out),
-    "*1\r\n*5\r\n$1\r\n{\r\n$1\r\na\r\n*3\r\n$1\r\n[\r\n:1\r\n:2\r\n$1\r\nb\r\n$4\r\ntrue\r\n"
+    "*1\r\n*5\r\n$1\r\n{\r\n$1\r\na\r\n*3\r\n$1\r\n[\r\n:1\r\n:2\r\n$1\r\nb\r\n+true\r\n"
   );
 }
 

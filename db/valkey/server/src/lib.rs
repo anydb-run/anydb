@@ -44,6 +44,7 @@ mod pubsub_command;
 mod pubsub_hub;
 mod repl_command;
 mod reply;
+mod search_hook;
 mod server;
 mod server_spi;
 mod session;
