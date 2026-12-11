@@ -496,6 +496,15 @@ impl ReplicaClient {
   fn pump_stream(&mut self, action_li: &mut Vec<ReplicaAction>) -> Result<bool> {
     let mut progressed = false;
     while !self.input.is_empty() {
+      // A primary keeps the link warm with bare newline heartbeats. They carry
+      // one replication byte each, so they advance the offset without forming
+      // a command frame.
+      if self.input[0] == b'\n' {
+        self.input.drain(..1);
+        self.offset = self.offset.checked_add(1).ok_or(Error::OffsetOverflow)?;
+        progressed = true;
+        continue;
+      }
       let (arg_li, used) = {
         let mut decoder = RespDecoder::new(&self.input);
         let frame = match decoder.next_frame() {
@@ -552,11 +561,15 @@ impl ReplicaClient {
   }
 
   /// Builds `PSYNC <replid|?> <offset|-1>`.
+  ///
+  /// A replica announces the one-based position of the next byte it expects,
+  /// so the durable last-applied offset is incremented before it is sent.
   fn psync_command(&self) -> Result<Vec<u8>> {
     match self.cfg.checkpoint {
       Some(pos) => {
-        let offset_text = pos.offset.to_string();
-        command(&[CMD_PSYNC, &pos.repl_id, offset_text.as_bytes()])
+        let next = pos.offset.checked_add(1).ok_or(Error::OffsetOverflow)?;
+        let mut offset_text = itoa::Buffer::new();
+        command(&[CMD_PSYNC, &pos.repl_id, offset_text.format(next).as_bytes()])
       }
       None => command(&[CMD_PSYNC, b"?", b"-1"]),
     }

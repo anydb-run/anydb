@@ -17,9 +17,17 @@ workspace = true
 anydb_base.workspace = true
 anydb_cdc.workspace = true
 anydb_engine_spi.workspace = true
-anydb_net.workspace = true
 anydb_valkey_proto.workspace = true
+anydb_valkey_queue.workspace = true
 anydb_valkey_store.workspace = true
+getrandom = "0.4.3"
+hio = { workspace = true, features = ["tcp", "dns"] }
 hio_sync.workspace = true
+ihash.workspace = true
+itoa = "1.0.19"
 thiserror = "2.0.21"
 zerocopy.workspace = true
+zmij = "1.0.23"
+
+[dev-dependencies]
+anydb_frame.workspace = true

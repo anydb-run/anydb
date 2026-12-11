@@ -2,8 +2,13 @@
 
 use anydb_base::{EngineKind, Error, TimeoutBudget, Tso};
 use anydb_engine_spi::{LogicalBatch, ReplSinkSpi};
-use anydb_valkey_proto::{RespFrame, RespVersion, encode_vec};
+use anydb_valkey_proto::RespVersion;
 use hio_sync::AbortToken;
+
+use crate::{
+  error::Error as ReplError,
+  outbound::{OutboundCfg, ValkeyCdcEncoder},
+};
 
 /// Encoded RESP frame plus the number of replicated mutations it carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,27 +20,25 @@ pub struct RespFrameBytes {
 }
 
 /// Outbound Valkey replication emitter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The sink delegates every batch to [`ValkeyCdcEncoder`], so a subscriber sees
+/// exactly the canonical write commands produced for the exported tenant and
+/// database instead of raw physical keys.
+#[derive(Debug)]
 pub struct ValkeyReplSink {
+  encoder: ValkeyCdcEncoder,
   ack: Tso,
   version: RespVersion,
 }
 
-impl Default for ValkeyReplSink {
-  #[inline]
-  fn default() -> Self {
-    Self::new(RespVersion::Resp2)
-  }
-}
-
 impl ValkeyReplSink {
-  /// Builds an emitter for one negotiated dialect.
-  #[inline]
+  /// Builds an emitter for one exported scope and dialect.
   #[must_use]
-  pub const fn new(version: RespVersion) -> Self {
+  pub fn new(cfg: OutboundCfg) -> Self {
     Self {
+      encoder: ValkeyCdcEncoder::new(cfg),
       ack: Tso::ZERO,
-      version,
+      version: cfg.version,
     }
   }
 
@@ -52,6 +55,13 @@ impl ValkeyReplSink {
   pub const fn version(&self) -> RespVersion {
     self.version
   }
+
+  /// Emitted replication byte offset.
+  #[inline]
+  #[must_use]
+  pub const fn offset(&self) -> u64 {
+    self.encoder.offset()
+  }
 }
 
 impl ReplSinkSpi for ValkeyReplSink {
@@ -65,25 +75,9 @@ impl ReplSinkSpi for ValkeyReplSink {
     abort: &'b AbortToken,
   ) -> Result<Option<Self::Frame<'a>>, Error> {
     abort.check().map_err(|_| Error::Canceled)?;
-    // Replica-origin mutations already arrived from an upstream primary and
-    // must never be handed back to one, so they are dropped here as well.
-    let local_li: Vec<_> = batch
-      .mutation_li
-      .iter()
-      .filter(|mutation| !mutation.origin.is_replica())
-      .collect();
-    if local_li.is_empty() {
-      return Ok(None);
-    }
-    let mut frame_li = Vec::with_capacity(local_li.len());
-    for mutation in &local_li {
-      frame_li.push(RespFrame::Bulk(Some(mutation.key)));
-    }
-    let frame = RespFrame::Array(Some(frame_li));
-    Ok(Some(RespFrameBytes {
-      bytes: encode_vec(&frame, self.version)?,
-      mutation_cnt: local_li.len(),
-    }))
+    // The projector already drops replica-origin mutations, so a tagged inbound
+    // write can never echo back to the primary that produced it.
+    self.encoder.encode_batch(batch).map_err(sink_error)
   }
 
   async fn ack_watermark(
@@ -95,5 +89,27 @@ impl ReplSinkSpi for ValkeyReplSink {
     abort.check().map_err(|_| Error::Canceled)?;
     self.ack = confirmed_ts;
     Ok(())
+  }
+}
+
+/// Maps one replication projection failure onto the engine SPI error type.
+fn sink_error(err: ReplError) -> Error {
+  match err {
+    ReplError::Base(err) => err,
+    ReplError::Canceled => Error::Canceled,
+    ReplError::Timeout => Error::Timeout(anydb_base::TimeoutKind::Statement),
+    ReplError::Corrupt
+    | ReplError::Protocol(_)
+    | ReplError::Rdb(_)
+    | ReplError::Aof(_)
+    | ReplError::Store(_)
+    | ReplError::Resp(_) => Error::Codec("valkey CDC projection failed"),
+    ReplError::ReplId
+    | ReplError::Entropy(_)
+    | ReplError::OffsetOverflow
+    | ReplError::Backlog
+    | ReplError::Scope
+    | ReplError::Barrier(_)
+    | ReplError::Link(_) => Error::Protocol("valkey replication state rejected a CDC batch"),
   }
 }

@@ -4,19 +4,24 @@
 //! module decodes the container body of one key record, rejecting every length,
 //! element count or stream identifier that does not fit the configured bound.
 
+use core::str::from_utf8;
+
 use crate::{
   error::{Error, Result},
   rdb::{
     decode::{
       Attempt, Decoded, PREALLOC_CAP, RdbLimit, element_cnt, plain_len, read_string, slice_at,
     },
+    listpack::{decode_intset, decode_listpack},
     model::{
       HashField, SnapshotValue, StreamConsumer, StreamGroup, StreamId, StreamListpack,
       StreamPending, StreamRecord, ZSetItem,
     },
     write::{
-      EXPIRY_NONE, RDB_TYPE_HASH, RDB_TYPE_HASH_2, RDB_TYPE_LIST, RDB_TYPE_SET,
+      EXPIRY_NONE, RDB_TYPE_HASH, RDB_TYPE_HASH_2, RDB_TYPE_HASH_LISTPACK, RDB_TYPE_LIST,
+      RDB_TYPE_LIST_QUICKLIST_2, RDB_TYPE_SET, RDB_TYPE_SET_INTSET, RDB_TYPE_SET_LISTPACK,
       RDB_TYPE_STREAM_LISTPACKS_2, RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING, RDB_TYPE_ZSET_2,
+      RDB_TYPE_ZSET_LISTPACK, read_le_u64,
     },
   },
 };
@@ -38,10 +43,113 @@ pub(super) fn read_body(
     RDB_TYPE_HASH => read_hash(raw, at, limit, false),
     RDB_TYPE_HASH_2 => read_hash(raw, at, limit, true),
     RDB_TYPE_ZSET_2 => read_zset(raw, at, limit),
+    RDB_TYPE_SET_INTSET => read_intset(raw, at, limit),
+    RDB_TYPE_HASH_LISTPACK => read_hash_listpack(raw, at, limit),
+    RDB_TYPE_ZSET_LISTPACK => read_zset_listpack(raw, at, limit),
+    RDB_TYPE_LIST_QUICKLIST_2 => read_quicklist2(raw, at, limit),
+    RDB_TYPE_SET_LISTPACK => read_set_listpack(raw, at, limit),
     RDB_TYPE_STREAM_LISTPACKS_2 => read_stream(raw, at, limit, false),
     RDB_TYPE_STREAM_LISTPACKS_3 => read_stream(raw, at, limit, true),
     _ => Err(Error::Corrupt),
   }
+}
+
+/// Decodes one compact intset body.
+fn read_intset(raw: &[u8], at: usize, limit: &RdbLimit) -> Attempt<SnapshotValue> {
+  let Decoded::Done(blob, next) = read_string(raw, at, limit)? else {
+    return Ok(Decoded::Incomplete);
+  };
+  Ok(Decoded::Done(
+    SnapshotValue::Set(decode_intset(&blob, limit.element_cnt)?),
+    next,
+  ))
+}
+
+/// Decodes one hash stored as a flat listpack of field/value pairs.
+fn read_hash_listpack(raw: &[u8], at: usize, limit: &RdbLimit) -> Attempt<SnapshotValue> {
+  let Decoded::Done(blob, next) = read_string(raw, at, limit)? else {
+    return Ok(Decoded::Incomplete);
+  };
+  let item_li = decode_listpack(&blob, limit.element_cnt)?;
+  if !item_li.len().is_multiple_of(2) {
+    return Err(Error::Corrupt);
+  }
+  let field_li = item_li
+    .as_chunks::<2>()
+    .0
+    .iter()
+    .map(|pair| HashField {
+      field: pair[0].clone(),
+      value: pair[1].clone(),
+      expire_at_ms: None,
+    })
+    .collect();
+  Ok(Decoded::Done(SnapshotValue::Hash(field_li), next))
+}
+
+/// Decodes one sorted set stored as a flat listpack of member/score pairs.
+fn read_zset_listpack(raw: &[u8], at: usize, limit: &RdbLimit) -> Attempt<SnapshotValue> {
+  let Decoded::Done(blob, next) = read_string(raw, at, limit)? else {
+    return Ok(Decoded::Incomplete);
+  };
+  let item_li = decode_listpack(&blob, limit.element_cnt)?;
+  if !item_li.len().is_multiple_of(2) {
+    return Err(Error::Corrupt);
+  }
+  let mut zset_li = Vec::with_capacity(item_li.len() / 2);
+  for pair in item_li.as_chunks::<2>().0 {
+    zset_li.push(ZSetItem {
+      member: pair[0].clone(),
+      score: parse_score(&pair[1])?,
+    });
+  }
+  Ok(Decoded::Done(SnapshotValue::ZSet(zset_li), next))
+}
+
+/// Decodes one set stored as a flat listpack of members.
+fn read_set_listpack(raw: &[u8], at: usize, limit: &RdbLimit) -> Attempt<SnapshotValue> {
+  let Decoded::Done(blob, next) = read_string(raw, at, limit)? else {
+    return Ok(Decoded::Incomplete);
+  };
+  Ok(Decoded::Done(
+    SnapshotValue::Set(decode_listpack(&blob, limit.element_cnt)?),
+    next,
+  ))
+}
+
+/// Decodes one quicklist of plain or listpack nodes.
+fn read_quicklist2(raw: &[u8], at: usize, limit: &RdbLimit) -> Attempt<SnapshotValue> {
+  let Decoded::Done((node_cnt, mut cursor), _) = element_cnt(raw, at, limit)? else {
+    return Ok(Decoded::Incomplete);
+  };
+  let mut element_li = Vec::with_capacity(node_cnt.min(PREALLOC_CAP));
+  for _ in 0..node_cnt {
+    let Decoded::Done((container, body_at), _) = plain_len(raw, cursor)? else {
+      return Ok(Decoded::Incomplete);
+    };
+    let Decoded::Done(node, next) = read_string(raw, body_at, limit)? else {
+      return Ok(Decoded::Incomplete);
+    };
+    cursor = next;
+    match container {
+      // A plain node carries one raw element.
+      1 => element_li.push(node),
+      // A packed node carries a listpack of elements.
+      2 => element_li.extend(decode_listpack(&node, limit.element_cnt)?),
+      _ => return Err(Error::Corrupt),
+    }
+  }
+  Ok(Decoded::Done(SnapshotValue::List(element_li), cursor))
+}
+
+/// Parses one textual sorted-set score.
+fn parse_score(raw: &[u8]) -> Result<f64> {
+  let text = from_utf8(raw).map_err(|_| Error::Corrupt)?;
+  let score = text.parse::<f64>().map_err(|_| Error::Corrupt)?;
+  if score.is_nan() {
+    return Err(Error::Corrupt);
+  }
+  Ok(score)
 }
 
 /// Decodes one list or set body.
@@ -85,11 +193,13 @@ fn read_hash(raw: &[u8], at: usize, limit: &RdbLimit, field_ttl: bool) -> Attemp
     };
     cursor = value_next;
     let expire_at_ms = if field_ttl {
-      let Some(bytes) = slice_at(raw, cursor, 8) else {
+      let Some(rest) = raw.get(cursor..) else {
         return Ok(Decoded::Incomplete);
       };
-      let expire_at_ms = u64::from_le_bytes(bytes.try_into().map_err(|_| Error::Corrupt)?);
-      cursor += 8;
+      let Some((expire_at_ms, width)) = read_le_u64(rest) else {
+        return Ok(Decoded::Incomplete);
+      };
+      cursor += width;
       // Valkey writes -1 for a persistent field.
       (expire_at_ms != EXPIRY_NONE).then_some(expire_at_ms)
     } else {
@@ -114,11 +224,14 @@ fn read_zset(raw: &[u8], at: usize, limit: &RdbLimit) -> Attempt<SnapshotValue> 
     let Decoded::Done(member, member_next) = read_string(raw, cursor, limit)? else {
       return Ok(Decoded::Incomplete);
     };
-    let Some(bytes) = slice_at(raw, member_next, 8) else {
+    let Some(rest) = raw.get(member_next..) else {
       return Ok(Decoded::Incomplete);
     };
-    let score = f64::from_le_bytes(bytes.try_into().map_err(|_| Error::Corrupt)?);
-    cursor = member_next + 8;
+    let Some((score, width)) = read_le_u64(rest) else {
+      return Ok(Decoded::Incomplete);
+    };
+    let score = f64::from_bits(score);
+    cursor = member_next + width;
     item_li.push(ZSetItem { member, score });
   }
   Ok(Decoded::Done(SnapshotValue::ZSet(item_li), cursor))
@@ -245,11 +358,13 @@ fn read_stream_group(
     let Some(raw_id) = slice_at(raw, cursor, 16) else {
       return Ok(Decoded::Incomplete);
     };
-    let Some(time) = slice_at(raw, cursor + 16, 8) else {
+    let Some(rest) = raw.get(cursor + 16..) else {
       return Ok(Decoded::Incomplete);
     };
-    let delivery_time_ms = u64::from_le_bytes(time.try_into().map_err(|_| Error::Corrupt)?);
-    cursor += 24;
+    let Some((delivery_time_ms, width)) = read_le_u64(rest) else {
+      return Ok(Decoded::Incomplete);
+    };
+    cursor += 16 + width;
     let Decoded::Done((delivery_count, count_next), _) = plain_len(raw, cursor)? else {
       return Ok(Decoded::Incomplete);
     };
@@ -299,17 +414,22 @@ fn read_stream_consumer(
   let Decoded::Done(name, mut cursor) = read_string(raw, at, limit)? else {
     return Ok(Decoded::Incomplete);
   };
-  let Some(seen) = slice_at(raw, cursor, 8) else {
+  let Some(rest) = raw.get(cursor..) else {
     return Ok(Decoded::Incomplete);
   };
-  let seen_time_ms = u64::from_le_bytes(seen.try_into().map_err(|_| Error::Corrupt)?);
-  cursor += 8;
+  let Some((seen_time_ms, width)) = read_le_u64(rest) else {
+    return Ok(Decoded::Incomplete);
+  };
+  cursor += width;
   let active_time_ms = if active_time {
-    let Some(active) = slice_at(raw, cursor, 8) else {
+    let Some(rest) = raw.get(cursor..) else {
       return Ok(Decoded::Incomplete);
     };
-    cursor += 8;
-    u64::from_le_bytes(active.try_into().map_err(|_| Error::Corrupt)?)
+    let Some((active_time_ms, width)) = read_le_u64(rest) else {
+      return Ok(Decoded::Incomplete);
+    };
+    cursor += width;
+    active_time_ms
   } else {
     0
   };

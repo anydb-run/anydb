@@ -1353,12 +1353,18 @@ dependencies = [
  "anydb_base",
  "anydb_cdc",
  "anydb_engine_spi",
- "anydb_net",
+ "anydb_frame",
  "anydb_valkey_proto",
+ "anydb_valkey_queue",
  "anydb_valkey_store",
+ "getrandom 0.4.3",
+ "hio",
  "hio_sync",
+ "ihash",
+ "itoa",
  "thiserror",
  "zerocopy",
+ "zmij",
 ]
 
 [[package]]

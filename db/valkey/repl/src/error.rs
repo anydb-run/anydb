@@ -1,5 +1,4 @@
 use core::result::Result as CoreResult;
-use std::io::Error as IoError;
 
 use anydb_base::Error as BaseError;
 use anydb_valkey_proto::Error as RespError;
@@ -23,7 +22,7 @@ pub enum Error {
   ReplId,
   /// The operating system entropy source rejected a read.
   #[error("operating system entropy source failed")]
-  Entropy(#[source] IoError),
+  Entropy(#[source] getrandom::Error),
   /// The replication byte offset overflowed its 64-bit counter.
   #[error("replication offset overflow")]
   OffsetOverflow,

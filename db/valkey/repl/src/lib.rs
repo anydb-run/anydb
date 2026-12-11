@@ -20,6 +20,7 @@ mod inbound;
 mod outbound;
 mod psync;
 mod rdb;
+mod replica;
 mod replid;
 mod score;
 mod sink;
@@ -43,17 +44,21 @@ pub use psync::{
 };
 pub use rdb::{
   Crc64, DEFAULT_RDB_BUFFER_BYTES, DEFAULT_RDB_CHUNK_BYTES, DEFAULT_RDB_ELEMENT_CNT,
-  DEFAULT_RDB_STRING_BYTES, EXPIRY_NONE, HashField, RDB_CHECKSUM_LEN, RDB_MAGIC_LEN,
-  RDB_OPCODE_AUX, RDB_OPCODE_EOF, RDB_OPCODE_EXPIRETIME, RDB_OPCODE_EXPIRETIME_MS,
-  RDB_OPCODE_RESIZEDB, RDB_OPCODE_SELECTDB, RDB_TYPE_HASH, RDB_TYPE_HASH_2, RDB_TYPE_LIST,
-  RDB_TYPE_SET, RDB_TYPE_STREAM_LISTPACKS_2, RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING,
-  RDB_TYPE_ZSET_2, RdbAux, RdbCfg, RdbDecoder, RdbItem, RdbLimit, RdbParser, RdbResize,
-  RdbStreamer, RdbVersion, RdbWriter, SnapshotCursor, SnapshotEntry, SnapshotList, SnapshotValue,
-  StreamConsumer, StreamGroup, StreamId, StreamListpack, StreamPending, StreamRecord, ZSetItem,
-  crc64, decode_snapshot, encode_snapshot,
+  DEFAULT_RDB_STRING_BYTES, EXPIRY_NONE, HashField, INTSET_HEAD_LEN, LISTPACK_HEAD_LEN,
+  RDB_CHECKSUM_LEN, RDB_MAGIC_LEN, RDB_OPCODE_AUX, RDB_OPCODE_EOF, RDB_OPCODE_EXPIRETIME,
+  RDB_OPCODE_EXPIRETIME_MS, RDB_OPCODE_FREQ, RDB_OPCODE_FUNCTION2, RDB_OPCODE_IDLE,
+  RDB_OPCODE_RESIZEDB, RDB_OPCODE_SELECTDB, RDB_OPCODE_SLOT_INFO, RDB_OPCODE_UPDATE, RDB_TYPE_HASH,
+  RDB_TYPE_HASH_2, RDB_TYPE_HASH_LISTPACK, RDB_TYPE_LIST, RDB_TYPE_LIST_QUICKLIST_2, RDB_TYPE_SET,
+  RDB_TYPE_SET_INTSET, RDB_TYPE_SET_LISTPACK, RDB_TYPE_STREAM_LISTPACKS_2,
+  RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING, RDB_TYPE_ZSET_2, RDB_TYPE_ZSET_LISTPACK, RdbAux,
+  RdbCfg, RdbDecoder, RdbItem, RdbLimit, RdbParser, RdbResize, RdbStreamer, RdbVersion, RdbWriter,
+  SnapshotCursor, SnapshotEntry, SnapshotList, SnapshotValue, StreamConsumer, StreamGroup,
+  StreamId, StreamListpack, StreamPending, StreamRecord, ZSetItem, crc64, decode_snapshot,
+  encode_snapshot,
 };
+pub use replica::{ReplicaApply, replicaof_run};
 pub use replid::{REPL_ID_ENTROPY_LEN, ReplIdentity, is_repl_id};
 pub use sink::{RespFrameBytes, ValkeyReplSink};
 pub use source::{
-  REPL_ID_LEN, ReplPos, ValkeyReplSource, peer_of, pipeline_cfg, replay_key, source_tag,
+  REPL_ID_LEN, REPL_SOURCE_TAG, ReplPos, ValkeyReplSource, pipeline_cfg, replay_key, source_tag,
 };

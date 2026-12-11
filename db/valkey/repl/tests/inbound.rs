@@ -1,6 +1,6 @@
 //! Pure-Rust `REPLICAOF` handshake, full resync, stream apply and anti-loop.
 
-use anydb_engine_spi::{CdcOrigin, ReplicaTag};
+use anydb_engine_spi::CdcOrigin;
 use anydb_valkey_proto::{RespFrame, RespVersion, encode_vec};
 use anydb_valkey_repl::{
   Error, RdbVersion, ReplPos, ReplicaAction, ReplicaAuth, ReplicaCfg, ReplicaClient, ReplicaState,
@@ -112,7 +112,7 @@ fn full_resync_snapshot_then_incremental_stream() {
     write,
     &ReplicaWrite {
       arg_li: vec![b"SET".to_vec(), b"user:2".to_vec(), b"two".to_vec()],
-      origin: CdcOrigin::Replica(ReplicaTag::new(4).unwrap()),
+      origin: CdcOrigin::Replica(source_tag()),
     }
   );
   assert_eq!(write.origin, CdcOrigin::Replica(source_tag()));
@@ -201,7 +201,9 @@ fn checkpoint_resumes_with_a_psync_id_and_offset() {
   client.feed(b"+OK\r\n").unwrap();
   let psync = only_send(&client.feed(b"+OK\r\n").unwrap());
   assert!(psync.windows(40).any(|window| window == REPL_ID));
-  assert!(psync.windows(2).any(|window| window == b"99"));
+  // The checkpoint stores the last applied byte, while `PSYNC` announces the
+  // one-based next byte the replica expects.
+  assert_eq!(psync, command(&[b"PSYNC", &REPL_ID, b"100"]));
 }
 
 #[test]
@@ -326,6 +328,21 @@ fn empty_snapshot_payload_fails_instead_of_stalling() {
     Err(Error::Corrupt)
   ));
   assert_eq!(client.state(), ReplicaState::Snapshot);
+}
+
+#[test]
+fn newline_heartbeats_advance_the_stream_offset() {
+  let mut client = begin();
+  handshake(&mut client);
+  client.feed(b"+CONTINUE\r\n").unwrap();
+  assert_eq!(client.offset(), 0);
+  // A bare newline is a keepalive that still occupies one stream byte.
+  assert!(client.feed(b"\n").unwrap().is_empty());
+  assert_eq!(client.offset(), 1);
+  let set = command(&[b"SET", b"k", b"v"]);
+  let action_li = client.feed(&set).unwrap();
+  assert!(matches!(action_li[0], ReplicaAction::Write(_)));
+  assert_eq!(client.offset(), 1 + set.len() as u64);
 }
 
 #[test]

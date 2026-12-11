@@ -9,6 +9,9 @@
 
 use core::result::Result as CoreResult;
 
+use anydb_valkey_proto::{Error as ProtoError, RespDecoder};
+use zerocopy::FromBytes;
+
 use crate::{
   error::{Error, Result},
   rdb::{
@@ -17,7 +20,9 @@ use crate::{
     model::{SnapshotEntry, SnapshotValue},
     write::{
       RDB_CHECKSUM_LEN, RDB_MAGIC_LEN, RDB_OPCODE_AUX, RDB_OPCODE_EOF, RDB_OPCODE_EXPIRETIME,
-      RDB_OPCODE_EXPIRETIME_MS, RDB_OPCODE_RESIZEDB, RDB_OPCODE_SELECTDB, RdbVersion,
+      RDB_OPCODE_EXPIRETIME_MS, RDB_OPCODE_FREQ, RDB_OPCODE_FUNCTION2, RDB_OPCODE_IDLE,
+      RDB_OPCODE_RESIZEDB, RDB_OPCODE_SELECTDB, RDB_OPCODE_SLOT_INFO, RDB_OPCODE_UPDATE, RdbMagic,
+      RdbVersion, read_le_u64,
     },
   },
 };
@@ -206,10 +211,9 @@ impl RdbParser {
           return self.stall();
         }
         let start = self.pos;
-        let magic = self.buf[start..start + RDB_MAGIC_LEN]
-          .try_into()
-          .map_err(|_| Error::Corrupt)?;
-        let version = RdbVersion::from_magic(magic).ok_or(Error::Corrupt)?;
+        let (magic, _) =
+          RdbMagic::ref_from_prefix(&self.buf[start..]).map_err(|_| Error::Corrupt)?;
+        let version = RdbVersion::from_magic(&magic.bytes).ok_or(Error::Corrupt)?;
         self.version = Some(version);
         self.commit(RDB_MAGIC_LEN);
         self.header_done = true;
@@ -219,12 +223,9 @@ impl RdbParser {
           return self.stall();
         }
         let start = self.pos;
-        let stored = u64::from_le_bytes(
-          self.buf[start..start + RDB_CHECKSUM_LEN]
-            .try_into()
-            .map_err(|_| Error::Corrupt)?,
-        );
-        self.pos += RDB_CHECKSUM_LEN;
+        let (stored, width) =
+          read_le_u64(&self.buf[start..start + RDB_CHECKSUM_LEN]).ok_or(Error::Corrupt)?;
+        self.pos += width;
         self.eof_done = true;
         let computed = self.crc.digest();
         if stored != 0 && stored != computed {
@@ -245,6 +246,50 @@ impl RdbParser {
         continue;
       }
       let raw = &self.buf[start + 1..];
+      // Opcodes that annotate the next record or carry out-of-band state are
+      // consumed here and never surface as snapshot items.
+      match opcode {
+        RDB_OPCODE_IDLE => {
+          let Decoded::Done((_, next), _) = plain_len(raw, 0)? else {
+            return self.stall();
+          };
+          self.commit(1 + next);
+          continue;
+        }
+        RDB_OPCODE_FREQ => {
+          if raw.is_empty() {
+            return self.stall();
+          }
+          self.commit(2);
+          continue;
+        }
+        RDB_OPCODE_SLOT_INFO => {
+          let Decoded::Done((_, next), _) = slot_info_len(raw)? else {
+            return self.stall();
+          };
+          self.commit(1 + next);
+          continue;
+        }
+        RDB_OPCODE_FUNCTION2 => {
+          let Decoded::Done(_, next) = read_string(raw, 0, &self.limit)? else {
+            return self.stall();
+          };
+          self.commit(1 + next);
+          continue;
+        }
+        RDB_OPCODE_UPDATE => {
+          // Inline replication commands are only defined from version 81 on.
+          if self.version.is_none_or(|version| version.number() < 81) {
+            return Err(Error::Corrupt);
+          }
+          let Decoded::Done(next, _) = skip_resp_command(raw)? else {
+            return self.stall();
+          };
+          self.commit(1 + next);
+          continue;
+        }
+        _ => {}
+      }
       let item = match opcode {
         RDB_OPCODE_AUX => aux_item(raw, &self.limit),
         RDB_OPCODE_SELECTDB => match plain_len(raw, 0)? {
@@ -542,7 +587,7 @@ fn special_string(raw: &[u8], at: usize, kind: u8, limit: &RdbLimit) -> Attempt<
         return Ok(Decoded::Incomplete);
       };
       let value = i64::from(bytes[0] as i8);
-      Ok(Decoded::Done(value.to_string().into_bytes(), at + 1))
+      Ok(Decoded::Done(int_bytes(value), at + 1))
     }
     1 => {
       let Some(bytes) = slice_at(raw, at, 2) else {
@@ -551,7 +596,7 @@ fn special_string(raw: &[u8], at: usize, kind: u8, limit: &RdbLimit) -> Attempt<
       let value = i64::from(i16::from_le_bytes(
         bytes.try_into().map_err(|_| Error::Corrupt)?,
       ));
-      Ok(Decoded::Done(value.to_string().into_bytes(), at + 2))
+      Ok(Decoded::Done(int_bytes(value), at + 2))
     }
     2 => {
       let Some(bytes) = slice_at(raw, at, 4) else {
@@ -560,7 +605,7 @@ fn special_string(raw: &[u8], at: usize, kind: u8, limit: &RdbLimit) -> Attempt<
       let value = i64::from(i32::from_le_bytes(
         bytes.try_into().map_err(|_| Error::Corrupt)?,
       ));
-      Ok(Decoded::Done(value.to_string().into_bytes(), at + 4))
+      Ok(Decoded::Done(int_bytes(value), at + 4))
     }
     3 => {
       let Decoded::Done((compressed_len, next), _) = plain_len(raw, at)? else {
@@ -581,6 +626,12 @@ fn special_string(raw: &[u8], at: usize, kind: u8, limit: &RdbLimit) -> Attempt<
     }
     _ => Err(Error::Corrupt),
   }
+}
+
+/// Renders one RDB integer string as decimal bytes.
+fn int_bytes(value: i64) -> Vec<u8> {
+  let mut text = itoa::Buffer::new();
+  text.format(value).as_bytes().to_vec()
 }
 
 /// Expands one LZF block into exactly `expected` bytes.
@@ -662,14 +713,40 @@ fn resize_item(raw: &[u8]) -> Attempt<RdbItem> {
   ))
 }
 
+/// Consumes the slot id, key count and expiring count of a `SLOT_INFO` record.
+fn slot_info_len(raw: &[u8]) -> Attempt<(u64, usize)> {
+  let Decoded::Done((slot_id, first), _) = plain_len(raw, 0)? else {
+    return Ok(Decoded::Incomplete);
+  };
+  let Decoded::Done((_, second), _) = plain_len(raw, first)? else {
+    return Ok(Decoded::Incomplete);
+  };
+  let Decoded::Done((_, third), _) = plain_len(raw, second)? else {
+    return Ok(Decoded::Incomplete);
+  };
+  Ok(Decoded::Done((slot_id, third), third))
+}
+
+/// Skips one complete RESP command embedded by the `UPDATE` opcode.
+fn skip_resp_command(raw: &[u8]) -> Attempt<usize> {
+  let mut decoder = RespDecoder::new(raw);
+  match decoder.next_frame() {
+    Ok(Some(_)) => {
+      let used = decoder.position();
+      Ok(Decoded::Done(used, used))
+    }
+    Ok(None) | Err(ProtoError::Incomplete) => Ok(Decoded::Incomplete),
+    Err(_) => Err(Error::Corrupt),
+  }
+}
+
 /// Decodes one millisecond or legacy second expiry.
 fn expire_item(raw: &[u8], millisecond: bool) -> Attempt<RdbItem> {
   if millisecond {
-    let Some(bytes) = slice_at(raw, 0, 8) else {
+    let Some((value, used)) = read_le_u64(raw) else {
       return Ok(Decoded::Incomplete);
     };
-    let value = u64::from_le_bytes(bytes.try_into().map_err(|_| Error::Corrupt)?);
-    Ok(Decoded::Done(RdbItem::ExpireAtMs(value), 8))
+    Ok(Decoded::Done(RdbItem::ExpireAtMs(value), used))
   } else {
     let Some(bytes) = slice_at(raw, 0, 4) else {
       return Ok(Decoded::Incomplete);

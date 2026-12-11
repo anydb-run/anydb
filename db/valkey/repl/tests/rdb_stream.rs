@@ -332,7 +332,7 @@ fn rdb_v11_frames_all_container_types_with_crc64() {
     HashField {
       field: b"f2".to_vec(),
       value: b"v2".to_vec(),
-      expire_at_ms: Some(1_700_000_000_123),
+      expire_at_ms: None,
     },
   ]);
   let raw = encode_snapshot(&entry_li, RdbVersion::V11, 6, 1).unwrap();
@@ -349,12 +349,15 @@ fn rdb_v11_frames_all_container_types_with_crc64() {
   );
   assert_eq!(parsed.entry_li[0].3, 0);
   assert_eq!(parsed.entry_li[0].4, Body::String(b"hello".to_vec()));
-  assert_eq!(parsed.entry_li[1].3, 22, "field TTL hashes use HASH_2");
+  assert_eq!(
+    parsed.entry_li[1].3, 4,
+    "the Redis-compatible dialect keeps the classic hash type"
+  );
   assert_eq!(
     parsed.entry_li[1].4,
     Body::Hash(vec![
       (b"f1".to_vec(), b"v1".to_vec(), None),
-      (b"f2".to_vec(), b"v2".to_vec(), Some(1_700_000_000_123),),
+      (b"f2".to_vec(), b"v2".to_vec(), None),
     ])
   );
   assert_eq!(
@@ -378,7 +381,7 @@ fn rdb_v11_frames_all_container_types_with_crc64() {
 }
 
 #[test]
-fn rdb_v11_marks_persistent_hash_fields_with_the_expiry_none_sentinel() {
+fn valkey_81_marks_persistent_hash_fields_with_the_expiry_none_sentinel() {
   let entry_li = vec![SnapshotEntry {
     db_id: 0,
     key: b"hash".to_vec(),
@@ -396,8 +399,9 @@ fn rdb_v11_marks_persistent_hash_fields_with_the_expiry_none_sentinel() {
       },
     ]),
   }];
-  let raw = encode_snapshot(&entry_li, RdbVersion::V11, 1, 0).unwrap();
+  let raw = encode_snapshot(&entry_li, RdbVersion::V81, 1, 0).unwrap();
   let parsed = parse(&raw);
+  assert_eq!(parsed.header, b"VALKEY081");
   assert_eq!(parsed.entry_li[0].3, RDB_TYPE_HASH_2);
   assert_eq!(
     parsed.entry_li[0].4,
@@ -412,6 +416,43 @@ fn rdb_v11_marks_persistent_hash_fields_with_the_expiry_none_sentinel() {
       .any(|window| window == u64::MAX.to_le_bytes()),
     "a persistent field must be encoded as -1, not epoch zero"
   );
+}
+
+#[test]
+fn valkey_80_writes_the_valkey_magic_and_hash2() {
+  let entry_li = vec![SnapshotEntry {
+    db_id: 0,
+    key: b"hash".to_vec(),
+    expire_at_ms: None,
+    value: SnapshotValue::Hash(vec![HashField {
+      field: b"f".to_vec(),
+      value: b"v".to_vec(),
+      expire_at_ms: Some(1_700_000_000_123),
+    }]),
+  }];
+  let raw = encode_snapshot(&entry_li, RdbVersion::V80, 1, 0).unwrap();
+  let parsed = parse(&raw);
+  assert_eq!(parsed.header, b"VALKEY080");
+  assert_eq!(parsed.checksum, parsed.computed);
+  assert_eq!(parsed.entry_li[0].3, RDB_TYPE_HASH_2);
+}
+
+#[test]
+fn redis_11_rejects_hash_field_deadlines() {
+  let entry = SnapshotEntry {
+    db_id: 0,
+    key: b"hash".to_vec(),
+    expire_at_ms: None,
+    value: SnapshotValue::Hash(vec![HashField {
+      field: b"f".to_vec(),
+      value: b"v".to_vec(),
+      expire_at_ms: Some(1),
+    }]),
+  };
+  assert!(matches!(
+    encode_snapshot(&[entry], RdbVersion::V11, 1, 0),
+    Err(Error::Rdb(_))
+  ));
 }
 
 #[test]

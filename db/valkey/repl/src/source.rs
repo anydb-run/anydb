@@ -1,11 +1,10 @@
 //! Inbound PSYNC2 applier and replication identity.
 
-use core::{net::SocketAddr, result::Result as CoreResult};
+use core::result::Result as CoreResult;
 
 use anydb_base::{DatabaseId, EngineKind, Error, TenantId, Tso};
 use anydb_cdc::PipelineCfg;
 use anydb_engine_spi::{CdcOrigin, LogicalBatch, ReplSourceSpi, ReplicaTag};
-use anydb_net::NetConn;
 use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key};
 use hio_sync::AbortToken;
 
@@ -13,6 +12,8 @@ use crate::error::{Error as ReplError, Result};
 
 /// Width of a Valkey replication identifier.
 pub const REPL_ID_LEN: usize = 40;
+/// Fixed TiKV `txn_source` low byte of every inbound Valkey replication write.
+pub const REPL_SOURCE_TAG: u8 = 1;
 
 /// Durable Valkey `(replid, offset)` checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,19 +52,14 @@ impl ReplPos {
   }
 }
 
-/// Peer address of one replication subscriber transport.
-#[must_use]
-pub fn peer_of(conn: &NetConn) -> Option<SocketAddr> {
-  conn.peer
-}
-
 /// Anti-loop tag written by Valkey inbound replication.
+///
+/// [`REPL_SOURCE_TAG`] is the smallest valid tag, so the constant constructor
+/// [`ReplicaTag::MIN`] needs no runtime validation.
+#[inline]
 #[must_use]
-pub fn source_tag() -> ReplicaTag {
-  match ReplicaTag::new(4) {
-    Ok(tag) => tag,
-    Err(_) => ReplicaTag::MIN,
-  }
+pub const fn source_tag() -> ReplicaTag {
+  ReplicaTag::MIN
 }
 
 /// Inbound Valkey replication applier.

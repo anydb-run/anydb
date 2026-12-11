@@ -1,17 +1,16 @@
 //! Streaming RESP AOF export and incremental replay.
 //!
-//! [`AofWriter`] renders snapshot rows as canonical RESP write commands, while
-//! [`AofReader`] replays such a stream back into [`AofEntry`] values. Both sides
-//! observe an [`AbortToken`] and a [`TimeoutBudget`] at every command boundary,
-//! and both reject a frame above [`MAX_AOF_FRAME_BYTES`] so a malformed payload
-//! cannot drive an unbounded allocation.
+//! [`AofWriter`] renders snapshot rows as canonical RESP commands and
+//! [`AofReader`] replays them into [`AofEntry`] values. Both honor an
+//! [`AbortToken`], a [`TimeoutBudget`] and [`MAX_AOF_FRAME_BYTES`].
 
 use core::str;
 use std::{mem::take, time::Instant};
 
 use anydb_base::TimeoutBudget;
-use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion, encode_vec};
+use anydb_valkey_proto::{RespDecoder, RespFrame};
 use hio_sync::AbortToken;
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
   error::{Error, Result},
@@ -185,8 +184,9 @@ impl AofWriter {
         let written = self.write_body(key, value, budget, abort)?;
         match expire_at_ms {
           Some(expire_at_ms) if written => {
-            let expire_text = expire_at_ms.to_string();
-            self.command(&[CMD_PEXPIREAT, key, expire_text.as_bytes()], budget, abort)
+            let mut expire_text = itoa::Buffer::new();
+            let text = expire_text.format(*expire_at_ms);
+            self.command(&[CMD_PEXPIREAT, key, text.as_bytes()], budget, abort)
           }
           _ => Ok(()),
         }
@@ -194,13 +194,16 @@ impl AofWriter {
     }
   }
 
-  /// Emits `SELECT` when the database changes.
   fn select(&mut self, db_id: u64, budget: TimeoutBudget, abort: &AbortToken) -> Result<()> {
     if self.db_id == Some(db_id) {
       return Ok(());
     }
-    let db_text = db_id.to_string();
-    self.command(&[CMD_SELECT, db_text.as_bytes()], budget, abort)?;
+    let mut db_text = itoa::Buffer::new();
+    self.command(
+      &[CMD_SELECT, db_text.format(db_id).as_bytes()],
+      budget,
+      abort,
+    )?;
     self.db_id = Some(db_id);
     Ok(())
   }
@@ -268,11 +271,16 @@ impl AofWriter {
       AofValue::Stream(entry_li) => {
         let mut written = false;
         for entry in entry_li {
-          let id_text = format!("{}-{}", entry.id.ms, entry.id.seq);
+          let mut id_text = Vec::with_capacity(21);
+          let mut ms_text = itoa::Buffer::new();
+          id_text.extend_from_slice(ms_text.format(entry.id.ms).as_bytes());
+          id_text.push(b'-');
+          let mut seq_text = itoa::Buffer::new();
+          id_text.extend_from_slice(seq_text.format(entry.id.seq).as_bytes());
           let mut arg_li = Vec::with_capacity(3 + entry.field_li.len() * 2);
           arg_li.push(CMD_XADD);
           arg_li.push(key);
-          arg_li.push(id_text.as_bytes());
+          arg_li.push(id_text.as_slice());
           for field in &entry.field_li {
             arg_li.push(field.field.as_slice());
             arg_li.push(field.value.as_slice());
@@ -306,15 +314,16 @@ impl AofWriter {
     self.command(&arg_li, budget, abort)?;
     for field in field_li {
       if let Some(expire_at_ms) = field.expire_at_ms {
-        let expire_text = expire_at_ms.to_string();
+        let mut expire_text = itoa::Buffer::new();
+        let text = expire_text.format(expire_at_ms);
         self.command(
           &[
             CMD_HPEXPIREAT,
             key,
-            expire_text.as_bytes(),
+            text.as_bytes(),
             TOKEN_FIELDS,
             b"1",
-            field.field.as_slice(),
+            &field.field,
           ],
           budget,
           abort,
@@ -324,22 +333,36 @@ impl AofWriter {
     Ok(true)
   }
 
-  /// Appends one encoded command frame.
+  /// Appends one RESP2 command frame straight into the output buffer.
+  ///
+  /// The frame is rendered in place instead of through an intermediate
+  /// [`RespFrame`] tree, so emitting a command never allocates a second copy of
+  /// its arguments.
   fn command(&mut self, arg_li: &[&[u8]], budget: TimeoutBudget, abort: &AbortToken) -> Result<()> {
     checkpoint(budget, abort)?;
-    let element_li = arg_li
-      .iter()
-      .map(|arg| RespFrame::Bulk(Some(*arg)))
-      .collect();
-    let frame = RespFrame::Array(Some(element_li));
-    let bytes = encode_vec(&frame, RespVersion::Resp2)?;
-    if bytes.len() > MAX_AOF_FRAME_BYTES {
+    let frame_len = arg_li.iter().fold(
+      1 + decimal_digit_cnt(arg_li.len() as u64) + 2,
+      |acc, arg| acc + 1 + decimal_digit_cnt(arg.len() as u64) + 2 + arg.len() + 2,
+    );
+    if frame_len > MAX_AOF_FRAME_BYTES {
       return Err(Error::Corrupt);
     }
-    if self.buf.len().saturating_add(bytes.len()) > MAX_AOF_BUFFER_BYTES {
+    if self.buf.len().saturating_add(frame_len) > MAX_AOF_BUFFER_BYTES {
       return Err(Error::Aof("AOF output buffer exceeded its bound"));
     }
-    self.buf.extend_from_slice(&bytes);
+    let mut num = itoa::Buffer::new();
+    self.buf.push(b'*');
+    self
+      .buf
+      .extend_from_slice(num.format(arg_li.len()).as_bytes());
+    self.buf.extend_from_slice(b"\r\n");
+    for arg in arg_li {
+      self.buf.push(b'$');
+      self.buf.extend_from_slice(num.format(arg.len()).as_bytes());
+      self.buf.extend_from_slice(b"\r\n");
+      self.buf.extend_from_slice(arg);
+      self.buf.extend_from_slice(b"\r\n");
+    }
     Ok(())
   }
 }
@@ -392,7 +415,9 @@ impl<'a> AofReader<'a> {
       let mut decoder = RespDecoder::new(&self.raw[self.pos..]);
       let frame = match decoder.next_frame() {
         Ok(Some(frame)) => frame,
-        Ok(None) => return Ok(self.pending.take()),
+        // Trailing bytes that do not form a complete frame are a truncated
+        // payload, never a clean end of stream.
+        Ok(None) => return Err(Error::Corrupt),
         Err(_) => return Err(Error::Corrupt),
       };
       let used = decoder.position();
@@ -499,11 +524,15 @@ impl<'a> AofReader<'a> {
       if pending_key != key {
         return Err(Error::Corrupt);
       }
+      let mut index_map: HashMap<Vec<u8>, usize> = HashMap::with_capacity(hash_li.len());
+      for (index, entry) in hash_li.iter().enumerate() {
+        index_map.insert(entry.field.clone(), index);
+      }
       for field in field_li {
-        let Some(target) = hash_li.iter_mut().find(|entry| entry.field == *field) else {
+        let Some(&index) = index_map.get(field) else {
           return Err(Error::Corrupt);
         };
-        target.expire_at_ms = Some(expire_at_ms);
+        hash_li[index].expire_at_ms = Some(expire_at_ms);
       }
       return Ok(None);
     }
@@ -592,15 +621,20 @@ impl<'a> AofReader<'a> {
     else {
       return Err(Error::Corrupt);
     };
+    let mut index_map: HashMap<Vec<u8>, usize> = HashMap::with_capacity(field_li.len());
+    for (index, entry) in field_li.iter().enumerate() {
+      index_map.insert(entry.field.clone(), index);
+    }
     for field in new_li {
-      match field_li.iter_mut().find(|entry| entry.field == field.field) {
-        Some(target) => {
-          target.value = field.value;
-          if field.expire_at_ms.is_some() {
-            target.expire_at_ms = field.expire_at_ms;
-          }
+      if let Some(&index) = index_map.get(&field.field) {
+        let target = &mut field_li[index];
+        target.value = field.value;
+        if field.expire_at_ms.is_some() {
+          target.expire_at_ms = field.expire_at_ms;
         }
-        None => field_li.push(field),
+      } else {
+        index_map.insert(field.field.clone(), field_li.len());
+        field_li.push(field);
       }
     }
     Ok(None)
@@ -634,10 +668,16 @@ impl<'a> AofReader<'a> {
     else {
       return Err(Error::Corrupt);
     };
+    let mut index_map: HashMap<Vec<u8>, usize> = HashMap::with_capacity(member_li.len());
+    for (index, member) in member_li.iter().enumerate() {
+      index_map.insert(member.clone(), index);
+    }
     for member in new_li {
-      if !member_li.iter().any(|known| known == member) {
-        member_li.push(member.clone());
+      if index_map.contains_key(member) {
+        continue;
       }
+      index_map.insert(member.clone(), member_li.len());
+      member_li.push(member.clone());
     }
     Ok(None)
   }
@@ -654,10 +694,16 @@ impl<'a> AofReader<'a> {
     else {
       return Err(Error::Corrupt);
     };
+    let mut index_map: HashMap<Vec<u8>, usize> = HashMap::with_capacity(item_li.len());
+    for (index, item) in item_li.iter().enumerate() {
+      index_map.insert(item.member.clone(), index);
+    }
     for item in new_li {
-      match item_li.iter_mut().find(|known| known.member == item.member) {
-        Some(target) => target.score = item.score,
-        None => item_li.push(item),
+      if let Some(&index) = index_map.get(&item.member) {
+        item_li[index].score = item.score;
+      } else {
+        index_map.insert(item.member.clone(), item_li.len());
+        item_li.push(item);
       }
     }
     Ok(None)
@@ -711,7 +757,6 @@ fn frame_arg_li(frame: &RespFrame<'_>) -> Result<Vec<Vec<u8>>> {
   Ok(arg_li)
 }
 
-/// Rejects a cancelled or timed-out call.
 fn checkpoint(budget: TimeoutBudget, abort: &AbortToken) -> Result<()> {
   abort.check().map_err(|_| Error::Canceled)?;
   if budget.expired_kind(Instant::now()).is_some() {
@@ -720,7 +765,12 @@ fn checkpoint(budget: TimeoutBudget, abort: &AbortToken) -> Result<()> {
   Ok(())
 }
 
-/// Parses one strict decimal `u64`.
+/// Number of decimal digits of one unsigned value.
+fn decimal_digit_cnt(value: u64) -> usize {
+  let mut text = itoa::Buffer::new();
+  text.format(value).len()
+}
+
 fn parse_u64(raw: &[u8]) -> Result<u64> {
   let text = str::from_utf8(raw).map_err(|_| Error::Corrupt)?;
   if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -739,7 +789,6 @@ fn parse_score(raw: &[u8]) -> Result<f64> {
   Ok(score)
 }
 
-/// Parses one `<ms>-<seq>` stream identifier.
 fn parse_stream_id(raw: &[u8]) -> Result<StreamId> {
   let text = str::from_utf8(raw).map_err(|_| Error::Corrupt)?;
   let (ms, seq) = text.split_once('-').ok_or(Error::Corrupt)?;
